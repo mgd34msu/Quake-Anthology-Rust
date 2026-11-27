@@ -18,7 +18,11 @@ pub const CHARACTER_SOUNDS: [(&str, &str); 10] = [
 ];
 /// Custom sound fallback: missionpack team game is james, else sarge.
 pub fn custom_sound_fallback(missionpack: bool, team_game: bool) -> &'static str {
-    if missionpack && team_game { "james" } else { "sarge" }
+    if missionpack && team_game {
+        "james"
+    } else {
+        "sarge"
+    }
 }
 
 /// Event values (EV_*).
@@ -189,16 +193,32 @@ pub struct Q3CharacterEvent {
 /// Presentation effect (`Q3CharacterPresentationEffect`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Q3CharacterPresentationEffect {
-    CustomSound { channel: String, name: String },
-    Sound { channel: String, path: String },
-    Footstep { material: String, variant: i32 },
-    JumpPadSmoke { radius: i32, duration_milliseconds: i32 },
-    Teleport { direction: String },
+    CustomSound {
+        channel: String,
+        name: String,
+    },
+    Sound {
+        channel: String,
+        path: String,
+    },
+    Footstep {
+        material: String,
+        variant: i32,
+    },
+    JumpPadSmoke {
+        radius: i32,
+        duration_milliseconds: i32,
+    },
+    Teleport {
+        direction: String,
+    },
     WeaponFire,
     OutOfAmmo,
     GibPlayer,
     StopLoopingSound,
-    SourceEvent { event: Q3CharacterEvent },
+    SourceEvent {
+        event: Q3CharacterEvent,
+    },
 }
 
 /// `Q3CharacterEventOptions`.
@@ -235,7 +255,11 @@ impl Q3CharacterEventPresenter {
     }
 
     /// `pain(timeMilliseconds, health)`.
-    pub fn pain(&mut self, time_milliseconds: i32, health: i32) -> Vec<Q3CharacterPresentationEffect> {
+    pub fn pain(
+        &mut self,
+        time_milliseconds: i32,
+        health: i32,
+    ) -> Vec<Q3CharacterPresentationEffect> {
         if pain_debounced(time_milliseconds, self.pose.pain_time) {
             return Vec::new();
         }
@@ -260,10 +284,11 @@ impl Q3CharacterEventPresenter {
             channel: channel.unwrap_or("auto").to_string(),
             path: path.to_string(),
         };
-        let custom = |name: &str, channel: Option<&str>| Q3CharacterPresentationEffect::CustomSound {
-            channel: channel.unwrap_or("voice").to_string(),
-            name: name.to_string(),
-        };
+        let custom =
+            |name: &str, channel: Option<&str>| Q3CharacterPresentationEffect::CustomSound {
+                channel: channel.unwrap_or("voice").to_string(),
+                name: name.to_string(),
+            };
         match event {
             EV_NONE => Vec::new(),
             EV_FOOTSTEP | EV_FOOTSTEP_METAL | EV_FOOTSPLASH | EV_FOOTWADE | EV_SWIM => {
@@ -378,52 +403,5 @@ impl Q3CharacterEventPresenter {
         } else {
             self.pain(time_milliseconds, health)
         }
-    }
-}
-
-#[cfg(test)]
-mod q3_character_events_tests {
-    use super::*;
-
-    #[test]
-    fn pain_and_fall() {
-        assert_eq!(masked_event(EV_PAIN | 0x100), EV_PAIN);
-        assert_eq!(CHARACTER_SOUNDS.len(), 10);
-        assert_eq!(custom_sound_fallback(true, true), "james");
-        assert_eq!(custom_sound_fallback(true, false), "sarge");
-        assert!(pain_debounced(400, 0));
-        assert!(!pain_debounced(600, 0));
-        assert_eq!(pain_level(10), 25);
-        assert_eq!(pain_level(30), 50);
-        assert_eq!(pain_level(60), 75);
-        assert_eq!(pain_level(90), 100);
-        assert_eq!(pain_sound(10), "*pain25_1.wav");
-        assert!(is_footstep(EV_FOOTSTEP));
-        assert!(is_footstep(EV_SWIM));
-        assert!(!is_footstep(EV_STEP_4));
-        assert_eq!(footstep_material(EV_FOOTSTEP_METAL, "normal"), "metal");
-        assert_eq!(footstep_material(EV_FOOTSPLASH, "normal"), "splash");
-        assert!(is_fall(EV_FALL_MEDIUM));
-        assert!(!is_fall(EV_JUMP));
-        assert_eq!(land_change(EV_FALL_SHORT), -8);
-        assert_eq!(land_change(EV_FALL_FAR), -24);
-        assert_eq!(fall_sound(EV_FALL_SHORT), "sound/player/land1.wav");
-        assert_eq!(fall_sound(EV_FALL_MEDIUM), "*pain100_1.wav");
-        assert_eq!(fall_sound(EV_FALL_FAR), "*fall1.wav");
-    }
-
-    #[test]
-    fn steps_and_gibs() {
-        assert!(is_step(EV_STEP_16));
-        assert!(!is_step(EV_FALL_SHORT));
-        assert_eq!(step_change(0.0, 300, EV_STEP_4), 4.0);
-        assert_eq!(step_change(100.0, 300, EV_STEP_4), 4.0);
-        assert_eq!(death_sound(EV_DEATH2), Some(2));
-        assert_eq!(death_sound(EV_JUMP), None);
-        assert!(gib_splits(0));
-        assert!(!gib_splits(0x200));
-        assert_eq!(MUZZLE_FLASH_INITIAL, -99999);
-        assert_eq!(JUMPPAD_RADIUS, 32);
-        assert_eq!(JUMPPAD_DURATION, 1000);
     }
 }

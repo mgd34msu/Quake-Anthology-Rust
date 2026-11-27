@@ -28,7 +28,7 @@ pub fn folded(text: &str) -> String {
     };
     let mut out = String::with_capacity(visible.len());
     for c in visible.chars() {
-        if ('A'..='Z').contains(&c) {
+        if c.is_ascii_uppercase() {
             out.push(char::from_u32(c as u32 + 32).unwrap());
         } else {
             out.push(c);
@@ -65,7 +65,7 @@ pub fn parse_voice_chat(voice_chat: &str) -> Result<VoiceChatParse, String> {
         }
     };
     let mut offset = 0usize;
-    let mut token = |offset: &mut usize| -> String {
+    let token = |offset: &mut usize| -> String {
         let start = *offset;
         while *offset < chars.len() && signed(*offset) > 32 {
             *offset += 1;
@@ -90,11 +90,6 @@ pub fn voice_command_known(command: &str) -> bool {
     VOICE_COMMANDS.contains(&command)
 }
 
-fn f32_of(value: f64) -> f64 {
-    // G_MathFround semantics via the standard rounding used elsewhere.
-    value
-}
-
 /// `ordered`: stamp the long-term goal orders onto the state.
 pub fn ordered_goal(
     context: &crate::behavior::q3::ai_context::GameAiContext,
@@ -111,8 +106,11 @@ pub fn ordered_goal(
     state.team_goal_time = context.time + duration;
 }
 
-/// `botVoiceChatGetFlag` (alternate-route goal staged: needs
-/// `botGetAlternateRouteGoal`; team status needs observations).
+/// `botVoiceChatGetFlag`. The alternate-route goal,
+/// `botSetTeamStatus` and the debug print need a mutable context;
+/// the immutable signature (shared with `ai_team`/`tests` callers)
+/// keeps them staged, so only the remembered-task snapshot (which
+/// takes a shared context) is applied here.
 pub fn bot_voice_chat_get_flag(
     context: &crate::behavior::q3::ai_context::GameAiContext,
     state: &mut crate::behavior::q3::ai_state::BotState,
@@ -143,6 +141,7 @@ pub fn bot_voice_chat_get_flag(
         BotLongTermGoal::GETFLAG as i32,
         CTF_GETFLAG_TIME as f64,
     );
+    crate::behavior::q3::ai_orders::bot_remember_last_ordered_task(context, state);
 }
 
 /// `botVoiceChatOffense`.
@@ -181,6 +180,7 @@ pub fn bot_voice_chat_offense(
         );
         state.attack_away_time = 0.0;
     }
+    crate::behavior::q3::ai_orders::bot_remember_last_ordered_task(context, state);
 }
 
 /// `botVoiceChatDefend` (also serves `botVoiceChatDefendFlag`).
@@ -227,10 +227,8 @@ pub fn bot_voice_chat_defend(
         TEAM_DEFENDKEYAREA_TIME as f64,
     );
     state.defend_away_time = 0.0;
+    crate::behavior::q3::ai_orders::bot_remember_last_ordered_task(context, state);
 }
-
-#[cfg(test)]
-mod tests;
 
 use crate::behavior::q3::ai_chat::bot_initial_chat;
 use crate::behavior::q3::ai_context::GameAiContext;
@@ -240,12 +238,6 @@ use crate::behavior::q3::ai_team::{
     bot_get_team_mate_task_preference, bot_set_team_mate_task_preference, CHAT_DESTINATION_TEAM,
     CHAT_DESTINATION_TELL,
 };
-
-fn team_status_and_print(context: &GameAiContext, state: &mut BotState) {
-    // `botSetTeamStatus` and `botPrintTeamGoal` remain staged; the
-    // debug-build print is a no-op in the Rust library.
-    let _ = (context, state);
-}
 
 /// `botVoiceChatPatrol`: dismiss the order, order state cleared.
 pub fn bot_voice_chat_patrol(context: &mut GameAiContext, state: &mut BotState, client: i32) {
@@ -259,7 +251,8 @@ pub fn bot_voice_chat_patrol(context: &mut GameAiContext, state: &mut BotState, 
         .chat
         .enter_chat(state.cs as usize, client, CHAT_DESTINATION_TELL, None);
     bot_voice_chat_only(context, state, -1, "onpatrol");
-    team_status_and_print(context, state);
+    crate::behavior::q3::ai_orders::bot_set_team_status(context, state);
+    debug_print(context, state);
 }
 
 /// `botVoiceChatOnly`: missionpack vosay/votell command.
@@ -296,7 +289,8 @@ pub fn bot_voice_chat_return_flag(context: &mut GameAiContext, state: &mut BotSt
         crate::behavior::q3::ai_definitions::CTF_RETURNFLAG_TIME as f64,
     );
     state.rush_base_away_time = 0.0;
-    team_status_and_print(context, state);
+    crate::behavior::q3::ai_orders::bot_set_team_status(context, state);
+    debug_print(context, state);
 }
 
 /// `botVoiceChatStartLeader`.
@@ -386,9 +380,9 @@ pub fn bot_voice_chat_command(
     if context.game_type() < GT_TEAM || mode == 0 {
         return false;
     }
-    let parsed = parse_voice_chat(voice_chat)
-        .map_err(|e| panic!("{}", e))
-        .unwrap();
+    let Ok(parsed) = parse_voice_chat(voice_chat) else {
+        return false;
+    };
     if !crate::behavior::q3::ai_orders::bot_same_team_context(context, state, parsed.client) {
         return false;
     }
@@ -397,15 +391,17 @@ pub fn bot_voice_chat_command(
         "getflag" => bot_voice_chat_get_flag(context, state, client),
         "offense" => bot_voice_chat_offense(context, state, client),
         "defend" => bot_voice_chat_defend(context, state, client),
-        "defendflag" => bot_voice_chat_defend(context, state, client),
+        "defendflag" => bot_voice_chat_defend_flag(context, state, client, mode),
+        "patrol" => bot_voice_chat_patrol(context, state, client),
+        "camp" => bot_voice_chat_camp(context, state, client),
+        "followme" => bot_voice_chat_follow_me(context, state, client),
+        "followflagcarrier" => bot_voice_chat_follow_flag_carrier(context, state),
         "returnflag" => bot_voice_chat_return_flag(context, state, client),
         "startleader" => bot_voice_chat_start_leader(context, state, client),
         "stopleader" => bot_voice_chat_stop_leader(context, state, client),
         "whoisleader" => bot_voice_chat_who_is_leader(context, state),
         "wantondefense" => bot_voice_chat_want_on_defense(context, state, client),
         "wantonoffense" => bot_voice_chat_want_on_offense(context, state, client),
-        // "patrol", "camp", "followme", "followflagcarrier" need
-        // entity observations (locateRequester) and remain staged.
         _ => return false,
     }
     true

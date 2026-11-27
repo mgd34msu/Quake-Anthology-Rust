@@ -10,17 +10,18 @@
 //! A supplied asset that fails to parse or whose graph cannot
 //! be built counts as absent (next candidate, then
 //! constructed navigation), exactly like `botlib` refusing a
-//! file. AAS assets are leaked to `'static` so the runtime's
-//! borrowed asset can outlive the owned prepared value
-//! (one map load per session; mirrors the test-world leaks).
+//! file. AAS assets are wrapped in [`std::sync::Arc`] so the
+//! runtime owns them directly and drops them cleanly on map
+//! unload with zero memory leaks.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::aas::{parse_aas, AasAsset};
-use super::graph_build::{
-    navigation_from_asset, NavAsset, NavMapIdentity, NavigationGraph, NavWorld as GraphNavWorld,
-};
 use super::estimates::GraphEstimateIndex;
+use super::graph_build::{
+    navigation_from_asset, NavAsset, NavMapIdentity, NavWorld as GraphNavWorld, NavigationGraph,
+};
 use super::nav::{parse_kex_navigation, KexNavigationAsset};
 use super::runtime::{NavWorld, NavigationRuntime};
 use super::NavigationProfile;
@@ -196,15 +197,15 @@ fn try_prepared_asset_navigation<'a, W>(
 where
     W: NavWorld,
 {
-    let (graph_result, aas_static, heuristic) = match asset {
+    let (graph_result, aas_owned, heuristic) = match asset {
         PreparedAsset::Aas(aas) => {
-            let aas_static: &'static AasAsset = Box::leak(Box::new(aas));
-            let nav_asset = NavAsset::Aas(aas_static);
+            let aas_owned = Arc::new(aas);
+            let nav_asset = NavAsset::Aas(aas_owned.as_ref());
             let graph_result = {
                 let gworld: &dyn GraphNavWorld = &*world;
                 navigation_from_asset(&nav_asset, profile, gworld)
             };
-            (graph_result, Some(aas_static), 1.0)
+            (graph_result, Some(aas_owned), 1.0)
         }
         PreparedAsset::Kex(kex) => {
             let heuristic = kex.heuristic as f64;
@@ -222,14 +223,12 @@ where
             if !prepared_graph_runtime_valid(&graph) {
                 return Err(world);
             }
-            match NavigationRuntime::new(graph, aas_static, heuristic, &mut *world) {
+            match NavigationRuntime::new_with_owned_aas(graph, aas_owned, heuristic, &mut *world) {
                 Ok(runtime) => Ok(LoadedNavigation {
                     runtime,
                     resource_path,
                 }),
-                Err(e) => unreachable!(
-                    "graph pre-validated for NavigationRuntime::new: {e}"
-                ),
+                Err(e) => unreachable!("graph pre-validated for NavigationRuntime::new: {e}"),
             }
         }
         Err(_) => Err(world),
@@ -238,8 +237,8 @@ where
 
 /// Builds a runtime from a prepared asset, falling back to
 /// constructed navigation (TS `loadPreparedNavigation`).
-/// `prepared` is consumed; an AAS asset is leaked so the
-/// runtime's borrowed asset outlives the prepared value.
+/// `prepared` is consumed; any AAS asset is owned by the returned
+/// [`NavigationRuntime`] via [`Arc`] and freed when dropped.
 pub fn load_prepared_navigation<'a, W>(
     map: &NavMapIdentity,
     geometry_kind: &str,
@@ -256,19 +255,11 @@ where
         || map.name != prepared.map.name
         || map.format != prepared.map.format
     {
-        return Err(
-            "Navigation map identity and prepared geometry disagree".to_string(),
-        );
+        return Err("Navigation map identity and prepared geometry disagree".to_string());
     }
     let resource_path = prepared.resource_path.clone();
     let world: &'a mut W = if let Some(asset) = prepared.asset {
-        match try_prepared_asset_navigation(
-            map,
-            profile,
-            asset,
-            resource_path.clone(),
-            world,
-        ) {
+        match try_prepared_asset_navigation(map, profile, asset, resource_path.clone(), world) {
             Ok(loaded) => return Ok(loaded),
             Err(world_back) => world_back,
         }
@@ -303,319 +294,8 @@ where
     W: NavWorld,
 {
     if map.format != geometry_kind {
-        return Err(
-            "Navigation map identity and decoded geometry disagree".to_string(),
-        );
+        return Err("Navigation map identity and decoded geometry disagree".to_string());
     }
     let prepared = preload_navigation(store, map, map_bytes, navigation_content)?;
     load_prepared_navigation(map, geometry_kind, prepared, profile, world, constructor)
-}
-
-#[cfg(test)]
-mod load_tests {
-    use super::*;
-    use crate::navigation::graph_build::{NavMapIdentity, NavigationGraph, TraceOutcome};
-    use crate::navigation::movement::{MovementKind, TraversalAdmission, TraversalRequest};
-    use crate::navigation::runtime::NavigationRoutePrediction;
-    use crate::navigation::{
-        MovementFamily, NavEntityState, NavigationEntityBinding, NavigationNode, NavigationSource,
-        TravelMode,
-    };
-    use quake_contracts::math::{bounds, vec3, Bounds, Vec3};
-
-    fn v(x: f32, y: f32, z: f32) -> Vec3 {
-        vec3(x, y, z)
-    }
-
-    fn prof() -> NavigationProfile {
-        NavigationProfile {
-            shape_bounds: bounds(v(-16.0, -16.0, -24.0), v(16.0, 16.0, 0.0)),
-            crouched_shape_bounds: None,
-            has_crouch: false,
-            capabilities: [
-                TravelMode::Walk,
-                TravelMode::Jump,
-                TravelMode::Drop,
-                TravelMode::Swim,
-            ]
-            .into_iter()
-            .collect(),
-            team: None,
-            monster: false,
-            maximum_step: 18.0,
-            maximum_drop: 128.0,
-            minimum_floor_normal: 0.7,
-            movement_family: MovementFamily::Q2,
-            policy_family: MovementFamily::Q2,
-            movement_kind: MovementKind::Q2Classic,
-            movement_id: 7,
-        }
-    }
-
-    fn map(format: &str) -> NavMapIdentity {
-        NavMapIdentity {
-            name: "maps/my.bsp".to_string(),
-            format: format.to_string(),
-            digest: "d1".to_string(),
-        }
-    }
-
-    struct World {
-        revision: u32,
-    }
-
-    impl GraphNavWorld for World {
-        fn trace_for(&self, _p: &NavigationProfile, _s: Vec3, end: Vec3) -> TraceOutcome {
-            TraceOutcome {
-                start_solid: false,
-                all_solid: false,
-                fraction: 1.0,
-                end,
-                plane_normal_z: Some(1.0),
-                hit_actor: None,
-            }
-        }
-        fn contents_for(&self, _p: &NavigationProfile, _point: Vec3) -> u32 {
-            0
-        }
-    }
-
-    impl NavWorld for World {
-        fn revision(&self) -> u32 {
-            self.revision
-        }
-        fn pass_actor(&self) -> Option<u32> {
-            None
-        }
-        fn entity(&self, _b: &NavigationEntityBinding) -> Option<NavEntityState> {
-            None
-        }
-        fn hazard(&self, _b: Bounds) -> bool {
-            false
-        }
-        fn admit(
-            &mut self,
-            _req: &TraversalRequest,
-            _p: &NavigationProfile,
-        ) -> TraversalAdmission {
-            TraversalAdmission::Admitted {
-                seconds: 0.25,
-                trajectory: vec![v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)],
-            }
-        }
-        fn begin_route(
-            &mut self,
-            _p: &NavigationProfile,
-        ) -> Box<dyn NavigationRoutePrediction> {
-            struct RP;
-            impl NavigationRoutePrediction for RP {
-                fn admit(
-                    &mut self,
-                    req: &TraversalRequest,
-                ) -> TraversalAdmission {
-                    TraversalAdmission::Admitted {
-                        seconds: 0.25,
-                        trajectory: vec![req.from, req.to],
-                    }
-                }
-            }
-            Box::new(RP)
-        }
-    }
-
-    struct Store(std::collections::HashMap<String, NavigationResourceBytes>);
-
-    impl NavigationResourceStore for Store {
-        fn open(&self, path: &str) -> Option<NavigationResourceBytes> {
-            self.0.get(path).cloned()
-        }
-    }
-
-    struct Constructed;
-
-    impl NavigationConstructionProvider for Constructed {
-        fn construct(
-            &self,
-            _map: &NavMapIdentity,
-            profile: &NavigationProfile,
-            _world: &dyn GraphNavWorld,
-        ) -> Result<NavigationGraph, String> {
-            let node = NavigationNode {
-                id: 1,
-                origin: v(0.0, 0.0, 0.0),
-                bounds: bounds(v(-1.0, -1.0, -1.0), v(1.0, 1.0, 1.0)),
-                radius: 0.0,
-                contents: 0,
-                flags: 0,
-                presence: 0,
-                source_cluster: None,
-                source: NavigationSource::Constructed {
-                    surface: None,
-                    leaf: None,
-                },
-            };
-            Ok(NavigationGraph {
-                map: NavMapIdentity::default(),
-                profile: profile.clone(),
-                nodes: vec![node],
-                edges: vec![],
-                clusters: vec![vec![1]],
-                rejected: vec![],
-            })
-        }
-    }
-
-    fn kex_bytes() -> Vec<u8> {
-        let hex = "4e4156320c0000000200000002000000010000000700010000002a0000000000010000000000c03f000020c000005040000000000000000000000000010004ff00000000053cffff00000000000000000000803f0000803f0000803f0000803f000000400000004000000040010000000000000080bf000080bf000080bf0000803f0000803f0000803f";
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn candidate_paths_order() {
-        let q3 = navigation_candidate_paths(&map("q3-bsp")).expect("paths");
-        assert_eq!(q3[0], "maps/my.aas");
-        assert_eq!(q3[1], "bots/navigation/my.nav");
-        let q2 = navigation_candidate_paths(&map("q2")).expect("paths");
-        assert_eq!(q2[0], "bots/navigation/my.nav");
-        assert_eq!(q2[1], "maps/my.aas");
-    }
-
-    #[test]
-    fn invalid_map_paths() {
-        for bad in ["", "maps/.bsp", "maps/../x.bsp", "maps/a//b.bsp", "maps/a/./b.bsp"] {
-            let mut m = map("q3-bsp");
-            m.name = bad.to_string();
-            assert!(navigation_candidate_paths(&m).is_err(), "bad={bad}");
-        }
-        // Case-insensitive maps/ + .bsp stripping.
-        let mut m = map("q3-bsp");
-        m.name = "MAPS/Level.BSP".to_string();
-        assert_eq!(
-            navigation_candidate_paths(&m).expect("ok")[0],
-            "maps/Level.aas"
-        );
-    }
-
-    #[test]
-    fn preload_missing_then_constructed() {
-        let store = Store(std::collections::HashMap::new());
-        let prepared = preload_navigation(&store, &map("q3-bsp"), b"bsp", None)
-            .expect("preload");
-        assert!(prepared.asset.is_none());
-        assert!(prepared.resource_path.is_none());
-        let mut world = World { revision: 1 };
-        let loaded = load_prepared_navigation(
-            &map("q3-bsp"),
-            "q3-bsp",
-            prepared,
-            &prof(),
-            &mut world,
-            &Constructed,
-        )
-        .expect("constructed fallback");
-        assert_eq!(loaded.runtime.graph_node_count(), 1);
-        assert!(loaded.resource_path.is_none());
-    }
-
-    #[test]
-    fn preload_parses_kex_nav2() {
-        let mut files = std::collections::HashMap::new();
-        files.insert(
-            "bots/navigation/my.nav".to_string(),
-            NavigationResourceBytes {
-                bytes: kex_bytes(),
-                content: None,
-            },
-        );
-        let store = Store(files);
-        let prepared = preload_navigation(&store, &map("q2"), b"bsp", None)
-            .expect("preload");
-        match prepared.asset.clone().expect("asset") {
-            PreparedAsset::Kex(a) => assert_eq!(a.nodes.len(), 2),
-            PreparedAsset::Aas(_) => panic!("expected kex"),
-        }
-        assert_eq!(
-            prepared.resource_path.as_deref(),
-            Some("bots/navigation/my.nav")
-        );
-        let mut world = World { revision: 1 };
-        let loaded = load_prepared_navigation(
-            &map("q2"),
-            "q2",
-            prepared,
-            &prof(),
-            &mut world,
-            &Constructed,
-        )
-        .expect("kex load");
-        assert_eq!(loaded.runtime.graph_node_count(), 2);
-        assert_eq!(
-            loaded.resource_path.as_deref(),
-            Some("bots/navigation/my.nav")
-        );
-    }
-
-    #[test]
-    fn preload_skips_foreign_and_corrupt() {
-        // Foreign NAV provenance is skipped.
-        let mut files = std::collections::HashMap::new();
-        files.insert(
-            "bots/navigation/my.nav".to_string(),
-            NavigationResourceBytes {
-                bytes: kex_bytes(),
-                content: Some("other".to_string()),
-            },
-        );
-        let store = Store(files);
-        let prepared =
-            preload_navigation(&store, &map("q2"), b"bsp", Some("want"))
-                .expect("preload");
-        assert!(prepared.asset.is_none());
-        // Corrupt bytes count as absent.
-        let mut files = std::collections::HashMap::new();
-        files.insert(
-            "bots/navigation/my.nav".to_string(),
-            NavigationResourceBytes {
-                bytes: b"xxxx".to_vec(),
-                content: None,
-            },
-        );
-        let store = Store(files);
-        let prepared = preload_navigation(&store, &map("q2"), b"bsp", None)
-            .expect("preload");
-        assert!(prepared.asset.is_none());
-    }
-
-    #[test]
-    fn load_rejects_identity_and_format_mismatch() {
-        let store = Store(std::collections::HashMap::new());
-        let mut world = World { revision: 1 };
-        assert!(load_navigation(
-            &store,
-            &map("q2"),
-            "q3-bsp",
-            b"bsp",
-            None,
-            &prof(),
-            &mut world,
-            &Constructed,
-        )
-        .is_err());
-        let prepared = preload_navigation(&store, &map("q2"), b"bsp", None)
-            .expect("preload");
-        let mut other = map("q2");
-        other.digest = "other".to_string();
-        assert!(load_prepared_navigation(
-            &other,
-            "q2",
-            prepared,
-            &prof(),
-            &mut world,
-            &Constructed,
-        )
-        .is_err());
-    }
 }

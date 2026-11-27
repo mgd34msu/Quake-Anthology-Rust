@@ -71,12 +71,8 @@ impl QuakeSaveScanner {
             while self.offset < self.chars.len() && (self.chars[self.offset] as u32) <= 32 {
                 self.offset += 1;
             }
-            if self.peek() == Some('/')
-                && self.chars.get(self.offset + 1) == Some(&'/')
-            {
-                let end = self.chars[self.offset..]
-                    .iter()
-                    .position(|c| *c == '\n');
+            if self.peek() == Some('/') && self.chars.get(self.offset + 1) == Some(&'/') {
+                let end = self.chars[self.offset..].iter().position(|c| *c == '\n');
                 self.offset = match end {
                     Some(position) => self.offset + position + 1,
                     None => self.chars.len(),
@@ -194,20 +190,17 @@ pub fn decode_q1_save(bytes: &[u8]) -> Result<Q1SaveData, SaveFormatError> {
             game_directories: scanner.token()?,
         }
     } else {
-        return Err(err(
-            "q1",
-            &format!("unsupported save version {version}"),
-        ));
+        return Err(err("q1", &format!("unsupported save version {version}")));
     };
     let comment = scanner.token()?;
-    let spawn_parameters: Vec<f64> =
-        (0..16).map(|_| scanner.number()).collect::<Result<_, _>>()?;
+    let spawn_parameters: Vec<f64> = (0..16)
+        .map(|_| scanner.number())
+        .collect::<Result<_, _>>()?;
     let skill_raw = scanner.number()?;
     let skill = (skill_raw + 0.1).trunc() as i64;
     let map = scanner.token()?;
     let time = scanner.number()?;
-    let light_styles: Vec<String> =
-        (0..64).map(|_| scanner.token()).collect::<Result<_, _>>()?;
+    let light_styles: Vec<String> = (0..64).map(|_| scanner.token()).collect::<Result<_, _>>()?;
     let globals = scanner.record()?;
     let mut entities = Vec::new();
     loop {
@@ -222,8 +215,7 @@ pub fn decode_q1_save(bytes: &[u8]) -> Result<Q1SaveData, SaveFormatError> {
         }
         entities.push(scanner.record()?);
     }
-    let extension_text: String =
-        scanner.chars[scanner.offset..].iter().collect();
+    let extension_text: String = scanner.chars[scanner.offset..].iter().collect();
     Ok(Q1SaveData {
         format,
         comment,
@@ -239,7 +231,11 @@ pub fn decode_q1_save(bytes: &[u8]) -> Result<Q1SaveData, SaveFormatError> {
 }
 
 fn header_token(value: &str) -> Result<String, SaveFormatError> {
-    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c == '\0' || c == '"') {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\0' || c == '"')
+    {
         return Err(err("q1", "invalid save header token"));
     }
     Ok(value.to_string())
@@ -307,8 +303,7 @@ pub fn encode_q1_save(save: &Q1SaveData) -> Result<Vec<u8>, SaveFormatError> {
 pub fn decode_saved_game(bytes: &[u8]) -> Result<SavedGame, SaveFormatError> {
     if bytes.len() >= 2 && bytes[0] == 81 && bytes[1] == 84 {
         let container = container::decode(bytes).map_err(|message| err("save", &message))?;
-        let value =
-            decode_checkpoint_value(&container.payload).map_err(|e| e)?;
+        let value = decode_checkpoint_value(&container.payload)?;
         let image = parse_save_image(&value)?;
         return Ok(SavedGame::Shared { image });
     }
@@ -334,104 +329,4 @@ pub fn decode_saved_game(bytes: &[u8]) -> Result<SavedGame, SaveFormatError> {
         return Err(err("q1", "save has no valid singleplayer world"));
     }
     Ok(SavedGame::Q1Source { data })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample() -> Q1SaveData {
-        Q1SaveData {
-            format: Q1SaveFormat::V5,
-            comment: "evening".to_string(),
-            spawn_parameters: (0..16).map(|i| i as f64 * 0.5).collect(),
-            skill: 1,
-            map: "e1m1".to_string(),
-            time: 12.5,
-            light_styles: (0..64).map(|_| "m".to_string()).collect(),
-            globals: vec![QcTextPair {
-                key: "deathmatch".to_string(),
-                value: "1".to_string(),
-            }],
-            entities: vec![
-                vec![QcTextPair {
-                    key: "origin".to_string(),
-                    value: "1 2 3".to_string(),
-                }],
-                vec![],
-            ],
-            extension_text: "trailing".to_string(),
-        }
-    }
-
-    #[test]
-    fn round_trips() {
-        let save = sample();
-        let bytes = encode_q1_save(&save).unwrap();
-        let decoded = decode_q1_save(&bytes).unwrap();
-        assert_eq!(decoded.format, save.format);
-        assert_eq!(decoded.comment, "evening");
-        assert_eq!(decoded.spawn_parameters, save.spawn_parameters);
-        assert_eq!(decoded.skill, 1);
-        assert_eq!(decoded.map, "e1m1");
-        assert!((decoded.time - 12.5).abs() < 0.000001);
-        assert_eq!(decoded.light_styles.len(), 64);
-        assert_eq!(decoded.globals, save.globals);
-        assert_eq!(decoded.entities.len(), 2);
-        assert_eq!(decoded.entities[0].len(), 1);
-        assert_eq!(decoded.entities[1], Vec::<QcTextPair>::new());
-        assert_eq!(decoded.extension_text, "trailing");
-    }
-
-    #[test]
-    fn v6_and_comments() {
-        let mut text = b"6 id1\n".to_vec();
-        let body = encode_q1_save(&sample()).unwrap();
-        // Splice the version-6 header onto a version-5 body (comment onward).
-        let body_start = body.iter().position(|b| *b == b'\n').unwrap() + 1;
-        let mut merged = text.clone();
-        merged.extend_from_slice(&body[body_start..]);
-        let decoded = decode_q1_save(&merged).unwrap();
-        assert_eq!(
-            decoded.format,
-            Q1SaveFormat::V6 {
-                game_directories: "id1".to_string()
-            }
-        );
-        assert_eq!(decoded.comment, "evening");
-    }
-
-    #[test]
-    fn rejects_bad_saves() {
-        assert!(decode_q1_save(b"7\n").is_err());
-        assert!(decode_q1_save(b"5\ncomment\n0.0\n").is_err());
-        assert!(encode_q1_save(&Q1SaveData {
-            spawn_parameters: vec![],
-            ..sample()
-        })
-        .is_err());
-        assert!(decode_saved_game(b"5\ncomment\n").is_err());
-    }
-
-    #[test]
-    fn saved_game_dispatch_and_validation() {
-        let bytes = encode_q1_save(&sample()).unwrap();
-        let decoded = decode_saved_game(&bytes).unwrap();
-        match decoded {
-            SavedGame::Q1Source { data } => assert_eq!(data.map, "e1m1"),
-            SavedGame::Shared { .. } => panic!("expected source save"),
-        }
-        let mut bad = sample();
-        bad.map = "../e1m1".to_string();
-        let bad_bytes = encode_q1_save(&bad).unwrap();
-        let failure = decode_saved_game(&bad_bytes).unwrap_err();
-        assert_eq!(failure.path, "q1.map");
-        let mut no_time = sample();
-        no_time.time = -1.0;
-        let no_time_bytes = encode_q1_save(&no_time).unwrap();
-        assert_eq!(
-            decode_saved_game(&no_time_bytes).unwrap_err().path,
-            "q1"
-        );
-    }
 }

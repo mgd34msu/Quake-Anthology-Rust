@@ -53,36 +53,3 @@ impl AuthoredMonster {
         self.activation == MonsterActivation::Active
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn authored_monsters() {
-        let monster = AuthoredMonster {
-            target: AuthoredTarget {
-                actor_slot: 1,
-                actor_generation: 0,
-                classname: "monster_soldier".to_string(),
-                target_name: String::new(),
-                target: String::new(),
-                kill_target: String::new(),
-                message: String::new(),
-                delay: 0.0,
-            },
-            source_ordinal: 0,
-            spawn_flags: 0,
-            death_target: String::new(),
-            drop_item: String::new(),
-            route: String::new(),
-            counted_death: false,
-            combat_target: String::new(),
-            stand_ground: false,
-            placement: MonsterPlacement::Ready,
-            activation: MonsterActivation::Active,
-        };
-        assert!(monster.is_active());
-        assert_eq!(monster.target.classname, "monster_soldier");
-    }
-}

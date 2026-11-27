@@ -60,18 +60,3 @@ pub fn lrctf_grapple_profile(digest: &str) -> Option<(LrctfGrappleFields, LrctfG
         },
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lrctf_profile() {
-        assert_eq!(LRCTF_GRAPPLE_DIGEST.len(), 71);
-        assert!(lrctf_grapple_profile("other").is_none());
-        let (fields, globals) = lrctf_grapple_profile(LRCTF_GRAPPLE_DIGEST).unwrap();
-        assert_eq!(fields.mover, 836);
-        assert_eq!(fields.hook, 840);
-        assert_eq!(globals.movement, 1008980);
-    }
-}

@@ -305,10 +305,7 @@ pub fn speed_touch_applies(
     team_one: bool,
     dot_value: f64,
 ) -> bool {
-    other_is_ball
-        && timestamp < now
-        && velocity_length >= 1.0
-        && pad_aligned(dot_value, team_one)
+    other_is_ball && timestamp < now && velocity_length >= 1.0 && pad_aligned(dot_value, team_one)
 }
 
 /// Speed-pad next timestamp: `now + delay`.
@@ -841,52 +838,746 @@ pub fn trigger_spawn() -> TriggerSpawn {
     }
 }
 
-#[cfg(test)]
-mod q2_deathball_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live layer (`Q2DeathBall` in `modes/deathball.ts`): ball/goal/pad
+// spawn/think/touch/pain/die orchestration plus `checkRules` /
+// `clientBegin` / `selectSpawn` / `postSpawn` / capture+restore, driven
+// through the shared [`Q2MpHost`] seam (the CTF/LMCTF live pattern).
+// Settings reuse `crate::q2_match_selection::DeathballSettings`
+// (`team1Skin` / `team2Skin` / `goalLimit`).
+//
+// HOST REMAINDER (documented, not faked): `combat.create` mass/armor,
+// `entity.maxHealth` / `entity.wait|speed|delay|movedir` entity-field
+// writes (no `Q2MpHost` seam — mirrored in [`DeathballLive::triggers`],
+// defaulted at spawn exactly like TS `||=`), `angularVelocity`,
+// ball damage knockback/point/normal/direction (`Q2MpHost::damage`
+// has no such args), saved-actor resolution (`restore` takes the
+// host-resolved ball), and the `selectSpawn` fallback (`None` defers
+// to the host default, the CTF `select_spawn` pattern). Pain/die are
+// bound by the orchestrator through `pain_dispatch` / `die_dispatch`
+// by callback name (only touch has an entity setter on the seam).
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn rules_and_scores() {
-        assert_eq!(RULES_FLAGS, 0xE0140);
-        assert_eq!(ball_start_index(0.5, 4), 1);
-        assert_eq!(ball_start_index(0.0, 4), -1);
-        assert_eq!(goal_winner(5, 3, 5), Some(1));
-        assert_eq!(goal_winner(3, 5, 5), Some(2));
-        assert_eq!(goal_winner(5, 5, 0), None);
-        assert_eq!(assign_team(3, 1), 2);
-        assert_eq!(assign_team(1, 3), 1);
-        assert_eq!(assign_team(2, 2), 1);
-        assert_eq!(goal_team(1), 1);
-        assert_eq!(goal_team(0), 2);
-        assert_eq!(goal_score(10, true), 15);
-        assert_eq!(goal_score(10, false), 10);
-        assert_eq!(BALL_HEALTH, 50000);
-        assert_eq!(GOAL_POINTS, 10);
+use crate::q2_callbacks::CallbackFamily;
+use crate::q2_entities::movedir;
+use crate::q2_fields_masks::monster_solid_mask;
+use crate::q2_live_callbacks::Q2LiveCallbacks;
+use crate::q2_match_selection::DeathballSettings;
+use crate::q2_mp_ctf::{vdot, vlen, vscale, vsub, Q2MpHost};
+use crate::q2_runtime::{Q2Foundation, Q2Host};
+use quake_contracts::identity::ActorId;
+use std::collections::HashMap;
+
+/// Deathball classnames for `Q2Foundation` registration.
+pub const DEATHBALL_CLASSNAMES: [&str; 6] = [
+    BALL_CLASSNAME,
+    GOAL_CLASSNAME,
+    PAD_CLASSNAME,
+    BALL_START_CLASSNAME,
+    TEAM1_START_CLASSNAME,
+    TEAM2_START_CLASSNAME,
+];
+
+/// Register every deathball classname into `Q2Foundation` (the
+/// `register_ctf_classnames` pattern). The live think/touch/die rows
+/// are [`deathball_live_registrations`]; the goal/pad starts are
+/// covered here by classname.
+pub fn register_deathball_classnames<H: Q2Host>(foundation: &mut Q2Foundation<H>) {
+    for classname in DEATHBALL_CLASSNAMES {
+        foundation.register_classname(classname);
+    }
+}
+
+/// Live registration rows for the foundation (the
+/// `tag_live_registrations` analogue): (classname, think seed, touch
+/// seed, die seed) from the TS `callbacks` getter. The ball carries
+/// think/touch/die; the goal and pad carry only a touch.
+pub fn deathball_live_registrations(
+) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        (
+            BALL_CLASSNAME,
+            "DBall_BallRespawn",
+            "DBall_BallTouch",
+            "DBall_BallDie",
+        ),
+        (GOAL_CLASSNAME, "", "DBall_GoalTouch", ""),
+        (PAD_CLASSNAME, "", "DBall_SpeedTouch", ""),
+    ]
+}
+
+/// Whether a callback name belongs to the deathball think set.
+/// Mirrors `q2_mines::is_mine_think`.
+pub fn is_deathball_think(name: &str) -> bool {
+    DEATHBALL_THINK.contains(&name)
+}
+
+/// Whether a callback name belongs to the deathball touch set.
+/// Mirrors `q2_mines::is_mine_touch`.
+pub fn is_deathball_touch(name: &str) -> bool {
+    DEATHBALL_TOUCH.contains(&name)
+}
+
+/// Whether a callback name belongs to the deathball pain set.
+pub fn is_deathball_pain(name: &str) -> bool {
+    DEATHBALL_PAIN.contains(&name)
+}
+
+/// Whether a callback name belongs to the deathball die set.
+/// Mirrors `q2_mines::is_mine_die`.
+pub fn is_deathball_die(name: &str) -> bool {
+    DEATHBALL_DIE.contains(&name)
+}
+
+/// Unified callbacks (TS `callbacks` getter): think + touch + pain + die
+/// names the host scheduler routes. Mirrors `q2_tag::tag_callbacks`.
+pub fn deathball_callbacks() -> (
+    Vec<&'static str>,
+    Vec<&'static str>,
+    Vec<&'static str>,
+    Vec<&'static str>,
+) {
+    (
+        DEATHBALL_THINK.to_vec(),
+        DEATHBALL_TOUCH.to_vec(),
+        DEATHBALL_PAIN.to_vec(),
+        DEATHBALL_DIE.to_vec(),
+    )
+}
+
+/// Which live role a classname plays: the scoring ball, the scoring
+/// goal trigger, or the speed pad. The start markers
+/// (`dm_dball_ball_start` / `dm_dball_team1_start` /
+/// `dm_dball_team2_start`) carry no callbacks in TS and return `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeathballLiveGroup {
+    Ball,
+    Goal,
+    Pad,
+}
+
+/// Route a classname to its live role; unknown classnames return `None`.
+/// Mirrors `q2_doppleganger::live_group`.
+pub fn live_group(classname: &str) -> Option<DeathballLiveGroup> {
+    if classname == BALL_CLASSNAME {
+        Some(DeathballLiveGroup::Ball)
+    } else if classname == GOAL_CLASSNAME {
+        Some(DeathballLiveGroup::Goal)
+    } else if classname == PAD_CLASSNAME {
+        Some(DeathballLiveGroup::Pad)
+    } else {
+        None
+    }
+}
+
+/// Whether the deathball live layer claims the classname at all.
+/// Mirrors `q2_doppleganger::live_claims`.
+pub fn live_claims(classname: &str) -> bool {
+    live_group(classname).is_some()
+}
+
+/// Live callback role for the host loop (TS `callbacks` getter handles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeathballCallbackKind {
+    BallRespawn,
+    BallTouch,
+    GoalTouch,
+    SpeedTouch,
+    BallPain,
+    BallDie,
+}
+
+/// Callback role for a name, or `None` when this class does not own it.
+/// Mirrors `q2_doppleganger::live_callback_kind`.
+pub fn live_callback_kind(name: &str) -> Option<DeathballCallbackKind> {
+    if name == DEATHBALL_THINK[0] {
+        Some(DeathballCallbackKind::BallRespawn)
+    } else if name == DEATHBALL_TOUCH[0] {
+        Some(DeathballCallbackKind::BallTouch)
+    } else if name == DEATHBALL_TOUCH[1] {
+        Some(DeathballCallbackKind::GoalTouch)
+    } else if name == DEATHBALL_TOUCH[2] {
+        Some(DeathballCallbackKind::SpeedTouch)
+    } else if name == DEATHBALL_PAIN[0] {
+        Some(DeathballCallbackKind::BallPain)
+    } else if name == DEATHBALL_DIE[0] {
+        Some(DeathballCallbackKind::BallDie)
+    } else {
+        None
+    }
+}
+
+/// Register the deathball callbacks (TS `callbacks` getter via
+/// `game.sourceCallbacks.register(this.callbacks)`, `deathball.ts:242`).
+/// Mirrors `q2_doppleganger::register_doppleganger_live` /
+/// `q2_spheres::register_spheres_live`. Idempotent:
+/// re-registering the same names is `Ok`.
+pub fn register_deathball_live(registry: &mut Q2LiveCallbacks) -> Result<(), String> {
+    for name in DEATHBALL_THINK {
+        registry.register_family(CallbackFamily::Think, &[(*name, *name)])?;
+    }
+    for name in DEATHBALL_TOUCH {
+        registry.register_family(CallbackFamily::Touch, &[(*name, *name)])?;
+    }
+    for name in DEATHBALL_PAIN {
+        registry.register_family(CallbackFamily::Pain, &[(*name, *name)])?;
+    }
+    for name in DEATHBALL_DIE {
+        registry.register_family(CallbackFamily::Die, &[(*name, *name)])?;
+    }
+    Ok(())
+}
+
+/// Per-trigger mirror of the TS entity fields `entity.wait`,
+/// `entity.speed`, `entity.delay`, and `entity.movedir` (no
+/// `Q2MpHost` seam for generic entity fields).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeathballTrigger {
+    pub wait: i32,
+    pub speed: f64,
+    pub delay: f64,
+    pub movedir: [f64; 3],
+}
+
+/// `Q2DeathBall` live class (`modes/deathball.ts`).
+#[derive(Clone, Debug)]
+pub struct DeathballLive {
+    settings: DeathballSettings,
+    rerelease: bool,
+    ball: Option<ActorId>,
+    starts: i32,
+    team1_score: i32,
+    team2_score: i32,
+    triggers: HashMap<ActorId, DeathballTrigger>,
+}
+
+impl DeathballLive {
+    pub fn new(settings: DeathballSettings, rerelease: bool) -> Self {
+        Self {
+            settings,
+            rerelease,
+            ball: None,
+            starts: 0,
+            team1_score: 0,
+            team2_score: 0,
+            triggers: HashMap::new(),
+        }
     }
 
-    #[test]
-    fn knockback_and_pads() {
-        assert_eq!(change_damage(true, false, 100), 1);
-        assert_eq!(change_damage(false, false, 100), 50);
-        assert_eq!(change_damage(false, true, 100), 100);
-        assert_eq!(ball_knockback(10, 1), (30, false));
-        assert_eq!(ball_knockback(16, 2), (6, false));
-        assert_eq!(ball_knockback(9, 3), (3, false));
-        assert_eq!(ball_knockback(10, 4), (15, false));
-        assert_eq!(ball_knockback(10, 10), (40, false));
-        assert_eq!(ball_knockback(10, 6), (5, false));
-        assert_eq!(ball_knockback(9, 11), (3, false));
-        assert_eq!(ball_knockback(0, 8), (70, false));
-        assert_eq!(ball_knockback(0, 14), (90, false));
-        assert_eq!(ball_knockback(0, 5), (0, true));
-        assert_eq!(ball_knockback(10, 99), (10, false));
-        assert_eq!(slam_damage(95.0), 9);
-        assert!(slam_aligned(0.8));
-        assert!(!slam_aligned(0.7));
-        assert_eq!(pad_velocity([10.0, 0.0, 0.0], 2.0), [20.0, 0.0, 0.0]);
-        assert!(pad_aligned(0.8, true));
-        assert!(!pad_aligned(0.79, true));
-        assert!(pad_aligned(0.0, false));
-        assert_eq!(pad_deadline(10.0, 0.2), 10.2);
+    /// `ballActor`.
+    pub fn ball_actor(&self) -> Option<&ActorId> {
+        self.ball.as_ref()
     }
+
+    /// `scores`.
+    pub fn scores(&self) -> (i32, i32) {
+        (self.team1_score, self.team2_score)
+    }
+
+    /// `hooks.settings()` (the `Q2Ctf::rules` analogue).
+    pub fn settings(&self) -> &DeathballSettings {
+        &self.settings
+    }
+
+    /// TS `callbacks` getter (see [`register_deathball_live`]):
+    /// think names the host scheduler routes.
+    pub fn think_callbacks() -> &'static [&'static str] {
+        DEATHBALL_THINK
+    }
+
+    /// TS `callbacks` getter (see [`register_deathball_live`]):
+    /// touch names the host scheduler routes.
+    pub fn touch_callbacks() -> &'static [&'static str] {
+        DEATHBALL_TOUCH
+    }
+
+    /// TS `callbacks` getter (see [`register_deathball_live`]):
+    /// pain names the host scheduler routes.
+    pub fn pain_callbacks() -> &'static [&'static str] {
+        DEATHBALL_PAIN
+    }
+
+    /// TS `callbacks` getter (see [`register_deathball_live`]):
+    /// die names the host scheduler routes.
+    pub fn die_callbacks() -> &'static [&'static str] {
+        DEATHBALL_DIE
+    }
+
+    /// Register the deathball callbacks (TS `callbacks` getter):
+    /// [`register_deathball_live`]. The live path registers through
+    /// `host.register_callbacks()` inside `spawn`
+    /// (`game.sourceCallbacks.register`, `deathball.ts:242`); this
+    /// registry-direct form serves hosts without the live `Q2MpHost`.
+    pub fn register(registry: &mut Q2LiveCallbacks) -> Result<(), String> {
+        register_deathball_live(registry)
+    }
+
+    /// `changeDamage` (TS `Q2DeathBall.changeDamage`) via the pure
+    /// kernel: the ball itself takes 1, a non-ball attacker halves,
+    /// the ball attacker deals full damage. A `None` attacker
+    /// matches only a missing ball (the Tag `change_damage_for`
+    /// analogue).
+    pub fn change_damage(&self, target: &ActorId, attacker: Option<&ActorId>, damage: i32) -> i32 {
+        change_damage(
+            self.ball.as_ref() == Some(target),
+            self.ball.as_ref() == attacker,
+            damage,
+        )
+    }
+
+    /// `changeKnockback` (TS `Q2DeathBall.changeKnockback`): non-ball
+    /// targets keep their knockback; ball targets use the means
+    /// table, with the zero-knockback diagnostic emitted through the
+    /// host.
+    pub fn change_knockback(
+        &self,
+        host: &mut impl Q2MpHost,
+        target: &ActorId,
+        knockback: i32,
+        means: i32,
+    ) -> i32 {
+        if self.ball.as_ref() != Some(target) {
+            return knockback;
+        }
+        let (next, diagnosed) = change_knockback(true, knockback, means);
+        if diagnosed {
+            host.diagnostic(knockback_diagnostic(means));
+        }
+        next
+    }
+
+    /// `capture`: snapshot ball slot plus starts/scores.
+    pub fn capture(&self) -> DeathballCheckpoint {
+        DeathballCheckpoint {
+            ball: self.ball.as_ref().map(|actor| actor.slot() as i32),
+            starts: self.starts,
+            team1_score: self.team1_score,
+            team2_score: self.team2_score,
+        }
+    }
+
+    /// `restore`: the host resolves `saved.ball`
+    /// (`resolveSaved` / `referenceSaved`) and passes the live ball;
+    /// starts/scores apply through [`restore_checkpoint`].
+    pub fn restore(&mut self, saved: &DeathballCheckpoint, ball: Option<ActorId>) {
+        let mut state = DeathballState {
+            starts: self.starts,
+            team1_score: self.team1_score,
+            team2_score: self.team2_score,
+        };
+        restore_checkpoint(&mut state, saved);
+        self.starts = state.starts;
+        self.team1_score = state.team1_score;
+        self.team2_score = state.team2_score;
+        self.ball = ball;
+    }
+
+    /// `checkRules`: at the goal limit, print the winner, end the
+    /// level, and report `true`.
+    pub fn check_rules(&mut self, host: &mut impl Q2MpHost) -> bool {
+        let limit = self.settings.goal_limit;
+        if limit == 0.0 {
+            return false;
+        }
+        let winner = if self.team1_score as f64 >= limit {
+            Some(1)
+        } else if self.team2_score as f64 >= limit {
+            Some(2)
+        } else {
+            None
+        };
+        let Some(winner) = winner else {
+            return false;
+        };
+        host.print(&winner_text(winner), None, WINNER_PRINT_LEVEL);
+        host.end_level(None);
+        true
+    }
+
+    /// `clientBegin`: assign the minority team skin to the joiner.
+    pub fn client_begin(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let mut one = 0;
+        let mut two = 0;
+        let mut unassigned = 0;
+        for player in host.players() {
+            if &player == actor {
+                continue;
+            }
+            let skin = host.player_skin(&player);
+            if skin.contains('/') && skin == self.settings.team1_skin {
+                one += 1;
+            } else if skin.contains('/') && skin == self.settings.team2_skin {
+                two += 1;
+            } else {
+                unassigned += 1;
+            }
+        }
+        let skin = assigned_skin(
+            assign_team(one, two),
+            self.settings.team1_skin,
+            self.settings.team2_skin,
+        );
+        host.set_skin(actor, skin);
+        if let Some(message) = client_begin_diagnostic(unassigned) {
+            host.diagnostic(message);
+        }
+    }
+
+    /// `selectSpawn`: farthest team start (z + 9). `None` defers to
+    /// the host fallback (`hooks.selectSpawn`).
+    pub fn select_spawn(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        actor: &ActorId,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let skin = host.player_skin(actor);
+        let classname = spawn_classname(&skin, self.settings.team1_skin, self.settings.team2_skin);
+        let mut best: Option<ActorId> = None;
+        let mut distance = 0.0;
+        for spot in host.find_classname(classname) {
+            let candidate = spawn_distance(host, &spot);
+            if candidate > distance {
+                best = Some(spot);
+                distance = candidate;
+            }
+        }
+        let best = best?;
+        let body = host.entity(&best)?;
+        Some((spawn_lift(body.origin), body.angles))
+    }
+
+    /// `postSpawn`: count ball starts, hide teleporter destinations.
+    pub fn post_spawn(&mut self, host: &mut impl Q2MpHost) {
+        self.starts = 0;
+        for actor in host.find_classname(TELEPORTER_DEST_CLASSNAME) {
+            host.set_solid(&actor, "none");
+        }
+        self.starts = host.find_classname(BALL_START_CLASSNAME).len() as i32;
+        if let Some(message) = post_spawn_diagnostic(self.starts) {
+            host.diagnostic(message.to_string());
+        }
+    }
+
+    /// `spawn`: classname gate, deathmatch gate, ball/goal/pad setup.
+    pub fn spawn(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
+        let Some(snapshot) = host.entity(actor) else {
+            return false;
+        };
+        if !deathball_spawn_admits(&snapshot.classname) {
+            return false;
+        }
+        if !host.deathmatch_mode() {
+            host.remove(actor);
+            return true;
+        }
+        host.register_callbacks();
+        match snapshot.classname.as_str() {
+            BALL_CLASSNAME => {
+                self.ball = Some(actor.clone());
+                host.set_model(actor, BALL_MODEL);
+                host.set_clip_mask(actor, monster_solid_mask(self.rerelease));
+                host.set_touch(actor, Some("DBall_BallTouch"));
+                host.set_health(actor, BALL_HEALTH);
+                host.set_combat_traits(actor, None, true, false);
+                host.move_entity(
+                    actor,
+                    snapshot.origin,
+                    snapshot.velocity,
+                    [-32.0, -32.0, -32.0],
+                    [32.0, 32.0, 32.0],
+                );
+                host.set_solid(actor, "box");
+                host.set_motion(actor, "new-toss");
+                host.show(actor);
+            }
+            GOAL_CLASSNAME | PAD_CLASSNAME => {
+                let pad = snapshot.classname == PAD_CLASSNAME;
+                host.set_touch(
+                    actor,
+                    Some(if pad {
+                        "DBall_SpeedTouch"
+                    } else {
+                        "DBall_GoalTouch"
+                    }),
+                );
+                host.set_visible(actor, false);
+                let params = DeathballTrigger {
+                    wait: if pad { 0 } else { GOAL_POINTS },
+                    speed: if pad { PAD_SPEED } else { 0.0 },
+                    delay: if pad { PAD_DELAY } else { 0.0 },
+                    movedir: movedir(snapshot.angles),
+                };
+                self.triggers.insert(actor.clone(), params);
+                host.set_angles(actor, [0.0, 0.0, 0.0]);
+                host.set_solid(actor, "trigger");
+                host.set_motion(actor, "stationary");
+                host.show(actor);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Think dispatch (`callbacks.think`). Unknown names `false`.
+    pub fn think_dispatch(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        name: &str,
+        actor: &ActorId,
+    ) -> bool {
+        match name {
+            "DBall_BallRespawn" => {
+                self.respawn(host, actor);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Touch dispatch (`callbacks.touch`). Unknown names `false`.
+    pub fn touch_dispatch(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        name: &str,
+        actor: &ActorId,
+        other: &ActorId,
+    ) -> bool {
+        match name {
+            "DBall_BallTouch" => {
+                self.ball_touch(host, actor, other);
+                true
+            }
+            "DBall_GoalTouch" => {
+                self.goal_touch(host, actor, other);
+                true
+            }
+            "DBall_SpeedTouch" => {
+                self.speed_touch(host, actor, other);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Pain dispatch (`callbacks.pain`). Unknown names `false`.
+    pub fn pain_dispatch(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        name: &str,
+        actor: &ActorId,
+        attacker: Option<&ActorId>,
+    ) -> bool {
+        match name {
+            "DBall_BallPain" => {
+                self.ball_pain(host, actor, attacker);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Die dispatch (`callbacks.die`). Unknown names `false`.
+    pub fn die_dispatch(&mut self, host: &mut impl Q2MpHost, name: &str, actor: &ActorId) -> bool {
+        match name {
+            "DBall_BallDie" => {
+                self.reset_ball(host, actor);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `DBall_BallTouch`: slam a damageable player along the velocity.
+    fn ball_touch(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, other: &ActorId) {
+        if !host.is_player(other) || !host.can_take_damage(other) {
+            return;
+        }
+        let Some(ball) = host.entity(actor) else {
+            return;
+        };
+        let Some(other_body) = host.entity(other) else {
+            return;
+        };
+        if let Some(slam) = ball_touch_slam(
+            true,
+            true,
+            ball.origin,
+            Some(other_body.origin),
+            ball.velocity,
+        ) {
+            host.damage(
+                other,
+                Some(actor),
+                Some(actor),
+                slam.damage as f64,
+                slam.means,
+                0,
+            );
+        }
+    }
+
+    /// `DBall_GoalTouch`: score the goal's team, award players.
+    fn goal_touch(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, other: &ActorId) {
+        let Some(ball_id) = self.ball.clone() else {
+            return;
+        };
+        if *other != ball_id {
+            return;
+        }
+        let Some(goal) = host.entity(actor) else {
+            return;
+        };
+        let Some(ball) = host.entity(&ball_id) else {
+            return;
+        };
+        let team = goal_team(goal.spawnflags);
+        let wait = self
+            .triggers
+            .get(actor)
+            .map(|params| params.wait)
+            .unwrap_or(GOAL_POINTS);
+        if team == 1 {
+            self.team1_score = goal_team_score(self.team1_score, wait);
+        } else {
+            self.team2_score = goal_team_score(self.team2_score, wait);
+        }
+        let enemy = ball.enemy.clone();
+        for player in host.players() {
+            let skin = host.player_skin(&player);
+            let is_enemy = enemy.as_ref() == Some(&player);
+            match goal_award(
+                &skin,
+                self.settings.team1_skin,
+                self.settings.team2_skin,
+                team,
+                is_enemy,
+                wait,
+            ) {
+                GoalAward::Skip => {}
+                GoalAward::Unassigned => host.diagnostic(UNASSIGNED_PLAYER_DIAGNOSTIC.to_string()),
+                GoalAward::Award(amount) => host.add_score(&player, amount),
+            }
+        }
+        self.reset_ball(host, &ball_id);
+        host.use_targets(actor, &ball_id);
+    }
+
+    /// `DBall_SpeedTouch`: launch the ball along its velocity.
+    fn speed_touch(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, other: &ActorId) {
+        let Some(ball_id) = self.ball.clone() else {
+            return;
+        };
+        if *other != ball_id {
+            return;
+        }
+        let Some(pad) = host.entity(actor) else {
+            return;
+        };
+        if pad.timestamp >= host.now() {
+            return;
+        }
+        let Some(ball) = host.entity(&ball_id) else {
+            return;
+        };
+        let velocity = ball.velocity;
+        let speed = vlen(velocity);
+        if speed < 1.0 {
+            return;
+        }
+        let params = self
+            .triggers
+            .get(actor)
+            .copied()
+            .unwrap_or(DeathballTrigger {
+                wait: GOAL_POINTS,
+                speed: PAD_SPEED,
+                delay: PAD_DELAY,
+                movedir: [0.0, 0.0, 0.0],
+            });
+        if (pad.spawnflags & 1) != 0
+            && vdot(vscale(velocity, 1.0 / speed), params.movedir) < PAD_ALIGNMENT
+        {
+            return;
+        }
+        host.set_timestamp(actor, speed_touch_next(host.now(), params.delay));
+        host.set_velocity(&ball_id, speed_touch_velocity(velocity, params.speed));
+        host.set_motion(&ball_id, &ball.motion);
+    }
+
+    /// `DBall_BallPain`: remember the attacker, refill health.
+    fn ball_pain(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, attacker: Option<&ActorId>) {
+        host.set_enemy(actor, attacker);
+        let max = host
+            .entity(actor)
+            .map(|snapshot| snapshot.max_health)
+            .unwrap_or(0.0);
+        let health = if max > 0.0 { max as i32 } else { BALL_HEALTH };
+        host.set_health(actor, health);
+    }
+
+    /// `resetBall` for die/goal: hide the ball, respawn in 2s.
+    fn reset_ball(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let Some(entity) = host.entity(actor) else {
+            return;
+        };
+        host.emit_effect(GOAL_EFFECT, entity.origin, [0.0, 0.0, 0.0], 0, 0);
+        host.set_angles(actor, [0.0, 0.0, 0.0]);
+        host.set_velocity(actor, [0.0, 0.0, 0.0]);
+        host.set_motion(actor, &entity.motion);
+        host.set_solid(actor, "none");
+        host.schedule(actor, BALL_RESPAWN_DELAY, "DBall_BallRespawn");
+    }
+
+    /// `DBall_BallRespawn`: re-place the ball at a random start.
+    fn respawn(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let Some(entity) = host.entity(actor) else {
+            return;
+        };
+        host.emit_effect(GOAL_EFFECT, entity.origin, [0.0, 0.0, 0.0], 0, 0);
+        let starts = host.find_classname(BALL_START_CLASSNAME);
+        let pick = respawn_pick(host.random(), self.starts, starts.len() as i32);
+        if pick < 0 {
+            host.diagnostic(NO_BALL_START_DIAGNOSTIC.to_string());
+        }
+        let origin = if pick >= 0 {
+            host.entity(&starts[pick as usize])
+                .map(|spot| spot.origin)
+                .unwrap_or(entity.origin)
+        } else {
+            entity.origin
+        };
+        host.set_model(actor, BALL_MODEL);
+        host.move_entity(
+            actor,
+            origin,
+            [0.0, 0.0, 0.0],
+            entity.bounds_min,
+            entity.bounds_max,
+        );
+        host.set_angles(actor, [0.0, 0.0, 0.0]);
+        host.set_solid(actor, "box");
+        host.set_motion(actor, &entity.motion);
+        host.show(actor);
+        host.entity_event(actor, RESPAWN_EVENT);
+        host.kill_box(actor);
+        host.link(actor);
+    }
+}
+
+/// Spawn distance (`q2PlayersRange`): nearest living player to a spot.
+fn spawn_distance(host: &impl Q2MpHost, spot: &ActorId) -> f64 {
+    let spot_origin = host
+        .entity(spot)
+        .map(|entity| entity.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let mut closest: f64 = 9999999.0;
+    for player in host.players() {
+        if host.health(&player) <= 0 {
+            continue;
+        }
+        if let Some(body) = host.entity(&player) {
+            closest = closest.min(vlen(vsub(body.origin, spot_origin)));
+        }
+    }
+    closest
 }

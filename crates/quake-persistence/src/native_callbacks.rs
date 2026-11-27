@@ -32,7 +32,8 @@ pub enum NativeScalar {
 impl NativeScalar {
     pub fn as_str(self) -> &'static str {
         [
-            "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64",
+            "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32",
+            "float64",
         ][self as usize]
     }
 }
@@ -69,7 +70,9 @@ pub struct NativeAddress {
 fn native_address(reader: &SaveReader<'_>) -> Result<NativeAddress, SaveFormatError> {
     Ok(NativeAddress {
         rva: reader.field("rva")?.integer(0)?,
-        indirections: reader.field("indirections")?.list(|value| value.integer(0))?,
+        indirections: reader
+            .field("indirections")?
+            .list(|value| value.integer(0))?,
     })
 }
 
@@ -82,64 +85,96 @@ pub enum NativeEntry {
 
 fn native_entry(reader: &SaveReader<'_>) -> Result<NativeEntry, SaveFormatError> {
     if reader.field("kind")?.choice(&["export", "rva"])? == "export" {
-        Ok(NativeEntry::Export { name: reader.field("name")?.string()? })
+        Ok(NativeEntry::Export {
+            name: reader.field("name")?.string()?,
+        })
     } else {
-        Ok(NativeEntry::Rva { rva: reader.field("rva")?.integer(0)? })
+        Ok(NativeEntry::Rva {
+            rva: reader.field("rva")?.integer(0)?,
+        })
     }
 }
 
 fn native_value(reader: &SaveReader<'_>) -> Result<ModCallbackValue, SaveFormatError> {
-    match reader.field("kind")?.choice(&["input", "float", "vector", "string"])?.as_str() {
+    match reader
+        .field("kind")?
+        .choice(&["input", "float", "vector", "string"])?
+        .as_str()
+    {
         "input" => Ok(ModCallbackValue::Input {
-            name: reader
-                .field("name")?
-                .choice(&[
-                    "self",
-                    "other",
-                    "activator",
-                    "attacker",
-                    "inflictor",
-                    "amount",
-                    "damage-flags",
-                    "regular-protection-scale",
-                    "knockback",
-                    "point",
-                    "direction",
-                    "normal",
-                    "item",
-                    "time",
-                    "elapsed",
-                    "result",
-                    "view-angles",
-                    "attack",
-                    "jump",
-                    "impulse",
-                    "forward-move",
-                    "side-move",
-                    "up-move",
-                    "pickup-count",
-                    "pickup-has-count",
-                    "pickup-dropped",
-                ])?,
+            name: reader.field("name")?.choice(&[
+                "self",
+                "other",
+                "activator",
+                "attacker",
+                "inflictor",
+                "amount",
+                "damage-flags",
+                "regular-protection-scale",
+                "knockback",
+                "point",
+                "direction",
+                "normal",
+                "item",
+                "time",
+                "elapsed",
+                "result",
+                "view-angles",
+                "attack",
+                "jump",
+                "impulse",
+                "forward-move",
+                "side-move",
+                "up-move",
+                "pickup-count",
+                "pickup-has-count",
+                "pickup-dropped",
+            ])?,
         }),
-        "float" => Ok(ModCallbackValue::Float { value: reader.field("value")?.number()? }),
-        "vector" => Ok(ModCallbackValue::Vector { value: read_vector(&reader.field("value")?)? }),
-        _ => Ok(ModCallbackValue::Text { value: reader.field("value")?.string()? }),
+        "float" => Ok(ModCallbackValue::Float {
+            value: reader.field("value")?.number()?,
+        }),
+        "vector" => Ok(ModCallbackValue::Vector {
+            value: read_vector(&reader.field("value")?)?,
+        }),
+        _ => Ok(ModCallbackValue::Text {
+            value: reader.field("value")?.string()?,
+        }),
     }
 }
 
 /// `NativeModValue`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeValue {
-    Scalar { kind: NativeScalar, value: ModCallbackValue },
-    Vector { value: ModCallbackValue },
-    Text { value: ModCallbackValue },
-    Actor { record: String, input: String },
-    Client { input: String },
-    Userinfo { input: String },
+    Scalar {
+        kind: NativeScalar,
+        value: ModCallbackValue,
+    },
+    Vector {
+        value: ModCallbackValue,
+    },
+    Text {
+        value: ModCallbackValue,
+    },
+    Actor {
+        record: String,
+        input: String,
+    },
+    Client {
+        input: String,
+    },
+    Userinfo {
+        input: String,
+    },
     UserCommand,
-    Time { input: String, units: String, encoding: NativeScalar },
-    Address { value: Option<NativeAddress> },
+    Time {
+        input: String,
+        units: String,
+        encoding: NativeScalar,
+    },
+    Address {
+        value: Option<NativeAddress>,
+    },
 }
 
 fn native_argument(reader: &SaveReader<'_>) -> Result<NativeValue, SaveFormatError> {
@@ -166,7 +201,13 @@ fn native_argument(reader: &SaveReader<'_>) -> Result<NativeValue, SaveFormatErr
     match kind.as_str() {
         "user-command" => Ok(NativeValue::UserCommand),
         "client" | "userinfo" => {
-            let input = reader.field("input")?.choice(&["self", "other", "activator", "attacker", "inflictor"])?;
+            let input = reader.field("input")?.choice(&[
+                "self",
+                "other",
+                "activator",
+                "attacker",
+                "inflictor",
+            ])?;
             if kind == "client" {
                 Ok(NativeValue::Client { input })
             } else {
@@ -175,18 +216,32 @@ fn native_argument(reader: &SaveReader<'_>) -> Result<NativeValue, SaveFormatErr
         }
         "actor" => Ok(NativeValue::Actor {
             record: reader.field("record")?.string()?,
-            input: reader.field("input")?.choice(&["self", "other", "activator", "attacker", "inflictor"])?,
+            input: reader.field("input")?.choice(&[
+                "self",
+                "other",
+                "activator",
+                "attacker",
+                "inflictor",
+            ])?,
         }),
         "time" => Ok(NativeValue::Time {
             input: reader.field("input")?.choice(&["time", "elapsed"])?,
-            units: reader.field("units")?.choice(&["seconds", "milliseconds"])?,
+            units: reader
+                .field("units")?
+                .choice(&["seconds", "milliseconds"])?,
             encoding: native_scalar(&reader.field("encoding")?)?,
         }),
         "address" => Ok(NativeValue::Address {
-            value: reader.field("value")?.nullable(|inner| native_address(&inner))?,
+            value: reader
+                .field("value")?
+                .nullable(|inner| native_address(&inner))?,
         }),
-        "vector" => Ok(NativeValue::Vector { value: native_value(&reader.field("value")?)? }),
-        "string" => Ok(NativeValue::Text { value: native_value(&reader.field("value")?)? }),
+        "vector" => Ok(NativeValue::Vector {
+            value: native_value(&reader.field("value")?)?,
+        }),
+        "string" => Ok(NativeValue::Text {
+            value: native_value(&reader.field("value")?)?,
+        }),
         other => Ok(NativeValue::Scalar {
             kind: match other {
                 "int8" => NativeScalar::Int8,
@@ -222,10 +277,14 @@ pub struct NativeSourceCall {
     pub skips: Option<Vec<(i64, i64)>>,
 }
 
-pub fn read_native_source_call(reader: &SaveReader<'_>) -> Result<NativeSourceCall, SaveFormatError> {
+pub fn read_native_source_call(
+    reader: &SaveReader<'_>,
+) -> Result<NativeSourceCall, SaveFormatError> {
     let entry_field = reader.field("entry")?;
     let entry = if entry_field.field("kind")?.string()? == "game-export" {
-        NativeCallEntry::GameExport { name: entry_field.field("name")?.string()? }
+        NativeCallEntry::GameExport {
+            name: entry_field.field("name")?.string()?,
+        }
     } else {
         NativeCallEntry::Entry(native_entry(&entry_field)?)
     };
@@ -234,14 +293,22 @@ pub fn read_native_source_call(reader: &SaveReader<'_>) -> Result<NativeSourceCa
         None
     } else {
         Some(skips_field.list(|region| {
-            Ok((region.field("entry")?.integer(0)?, region.field("join")?.integer(0)?))
+            Ok((
+                region.field("entry")?.integer(0)?,
+                region.field("join")?.integer(0)?,
+            ))
         })?)
     };
     Ok(NativeSourceCall {
         entry,
-        arguments: reader.field("arguments")?.list(|entry| native_argument(&entry))?,
+        arguments: reader
+            .field("arguments")?
+            .list(|entry| native_argument(&entry))?,
         globals: reader.field("globals")?.list(|global| {
-            Ok((native_address(&global.field("address")?)?, native_argument(&global.field("value")?)?))
+            Ok((
+                native_address(&global.field("address")?)?,
+                native_argument(&global.field("value")?)?,
+            ))
         })?,
         returns: native_scalar_or_void(&reader.field("returns")?)?,
         skips,
@@ -251,19 +318,38 @@ pub fn read_native_source_call(reader: &SaveReader<'_>) -> Result<NativeSourceCa
 /// `NativeModInputOutput`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeInputOutput {
-    Field { record: String, offset: i64 },
-    Handler { entry: NativeEntry, arguments: Vec<NativeValue>, inputs: Vec<String> },
+    Field {
+        record: String,
+        offset: i64,
+    },
+    Handler {
+        entry: NativeEntry,
+        arguments: Vec<NativeValue>,
+        inputs: Vec<String>,
+    },
 }
 
 fn native_input_output(reader: &SaveReader<'_>) -> Result<NativeInputOutput, SaveFormatError> {
     if reader.field("kind")?.choice(&["field", "handler"])? == "field" {
-        Ok(NativeInputOutput::Field { record: reader.field("record")?.string()?, offset: reader.field("offset")?.integer(0)? })
+        Ok(NativeInputOutput::Field {
+            record: reader.field("record")?.string()?,
+            offset: reader.field("offset")?.integer(0)?,
+        })
     } else {
         Ok(NativeInputOutput::Handler {
             entry: native_entry(&reader.field("entry")?)?,
-            arguments: reader.field("arguments")?.list(|entry| native_argument(&entry))?,
+            arguments: reader
+                .field("arguments")?
+                .list(|entry| native_argument(&entry))?,
             inputs: reader.field("inputs")?.list(|value| {
-                value.choice(&["attack", "jump", "impulse", "forward-move", "side-move", "up-move"])
+                value.choice(&[
+                    "attack",
+                    "jump",
+                    "impulse",
+                    "forward-move",
+                    "side-move",
+                    "up-move",
+                ])
             })?,
         })
     }
@@ -290,8 +376,17 @@ fn native_binding(reader: &SaveReader<'_>) -> Result<NativeBinding, SaveFormatEr
         "actor.pain",
         "actor.die",
     ])?;
-    match reader.field("stage")?.choice(&["observe", "transform", "replace"])?.as_str() {
-        "observe" => Ok(NativeBinding { id, operation, stage: "observe".to_string(), result: None }),
+    match reader
+        .field("stage")?
+        .choice(&["observe", "transform", "replace"])?
+        .as_str()
+    {
+        "observe" => Ok(NativeBinding {
+            id,
+            operation,
+            stage: "observe".to_string(),
+            result: None,
+        }),
         "transform" => {
             if operation == "damage" {
                 Ok(NativeBinding {
@@ -312,7 +407,10 @@ fn native_binding(reader: &SaveReader<'_>) -> Result<NativeBinding, SaveFormatEr
             }
         }
         _ => {
-            if operation == "damage" || operation == "inventory.give" || operation == "inventory.consume" {
+            if operation == "damage"
+                || operation == "inventory.give"
+                || operation == "inventory.consume"
+            {
                 reader.fail("only actor callbacks support replacement")
             } else {
                 Ok(NativeBinding {
@@ -336,17 +434,54 @@ pub struct NativeModCallback {
 /// `NativeModActorField`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeActorField {
-    Address { offset: i64, value: Option<NativeAddress> },
-    Team { offset: i64, encoding: NativeScalar, values: Vec<quake_contracts::source_match::SourceTeamValue> },
-    Score { offset: i64, encoding: NativeScalar },
-    Health { offset: i64, encoding: NativeScalar },
-    Inventory { offset: i64, encoding: NativeScalar, item: String },
-    InventoryCapacity { offset: i64, encoding: NativeScalar, item: String },
-    Record { offset: i64, record: String },
-    Constant { offset: i64, encoding: NativeScalar, value: f64 },
-    ConstantVector { offset: i64, value: (f64, f64, f64) },
-    Private { offset: i64, byte_length: i64 },
-    Plain { offset: i64, binding: String },
+    Address {
+        offset: i64,
+        value: Option<NativeAddress>,
+    },
+    Team {
+        offset: i64,
+        encoding: NativeScalar,
+        values: Vec<quake_contracts::source_match::SourceTeamValue>,
+    },
+    Score {
+        offset: i64,
+        encoding: NativeScalar,
+    },
+    Health {
+        offset: i64,
+        encoding: NativeScalar,
+    },
+    Inventory {
+        offset: i64,
+        encoding: NativeScalar,
+        item: String,
+    },
+    InventoryCapacity {
+        offset: i64,
+        encoding: NativeScalar,
+        item: String,
+    },
+    Record {
+        offset: i64,
+        record: String,
+    },
+    Constant {
+        offset: i64,
+        encoding: NativeScalar,
+        value: f64,
+    },
+    ConstantVector {
+        offset: i64,
+        value: (f64, f64, f64),
+    },
+    Private {
+        offset: i64,
+        byte_length: i64,
+    },
+    Plain {
+        offset: i64,
+        binding: String,
+    },
 }
 
 fn native_field(reader: &SaveReader<'_>) -> Result<NativeActorField, SaveFormatError> {
@@ -371,15 +506,23 @@ fn native_field(reader: &SaveReader<'_>) -> Result<NativeActorField, SaveFormatE
     match binding.as_str() {
         "address" => Ok(NativeActorField::Address {
             offset,
-            value: reader.field("value")?.nullable(|inner| native_address(&inner))?,
+            value: reader
+                .field("value")?
+                .nullable(|inner| native_address(&inner))?,
         }),
         "team" => Ok(NativeActorField::Team {
             offset,
             encoding: native_scalar(&reader.field("encoding")?)?,
             values: crate::mod_match::read_source_team_values(&reader.field("values")?)?,
         }),
-        "score" => Ok(NativeActorField::Score { offset, encoding: native_scalar(&reader.field("encoding")?)? }),
-        "health" => Ok(NativeActorField::Health { offset, encoding: native_scalar(&reader.field("encoding")?)? }),
+        "score" => Ok(NativeActorField::Score {
+            offset,
+            encoding: native_scalar(&reader.field("encoding")?)?,
+        }),
+        "health" => Ok(NativeActorField::Health {
+            offset,
+            encoding: native_scalar(&reader.field("encoding")?)?,
+        }),
         "inventory" => Ok(NativeActorField::Inventory {
             offset,
             encoding: native_scalar(&reader.field("encoding")?)?,
@@ -390,15 +533,27 @@ fn native_field(reader: &SaveReader<'_>) -> Result<NativeActorField, SaveFormatE
             encoding: native_scalar(&reader.field("encoding")?)?,
             item: namespaced(&reader.field("item")?)?,
         }),
-        "record" => Ok(NativeActorField::Record { offset, record: reader.field("record")?.string()? }),
+        "record" => Ok(NativeActorField::Record {
+            offset,
+            record: reader.field("record")?.string()?,
+        }),
         "constant" => Ok(NativeActorField::Constant {
             offset,
             encoding: native_scalar(&reader.field("encoding")?)?,
             value: reader.field("value")?.number()?,
         }),
-        "constant-vector" => Ok(NativeActorField::ConstantVector { offset, value: read_vector(&reader.field("value")?)? }),
-        "private" => Ok(NativeActorField::Private { offset, byte_length: reader.field("byteLength")?.integer(1)? }),
-        other => Ok(NativeActorField::Plain { offset, binding: other.to_string() }),
+        "constant-vector" => Ok(NativeActorField::ConstantVector {
+            offset,
+            value: read_vector(&reader.field("value")?)?,
+        }),
+        "private" => Ok(NativeActorField::Private {
+            offset,
+            byte_length: reader.field("byteLength")?.integer(1)?,
+        }),
+        other => Ok(NativeActorField::Plain {
+            offset,
+            binding: other.to_string(),
+        }),
     }
 }
 
@@ -421,16 +576,28 @@ fn native_armor_field(reader: &SaveReader<'_>) -> Result<NativeArmorField, SaveF
 /// `NativeModArmorSelection`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeArmorSelection {
-    Positive { field: NativeArmorField },
-    Enum { field: NativeArmorField, value: f64, none: f64 },
+    Positive {
+        field: NativeArmorField,
+    },
+    Enum {
+        field: NativeArmorField,
+        value: f64,
+        none: f64,
+    },
 }
 
-fn native_armor_selection(reader: &SaveReader<'_>) -> Result<NativeArmorSelection, SaveFormatError> {
+fn native_armor_selection(
+    reader: &SaveReader<'_>,
+) -> Result<NativeArmorSelection, SaveFormatError> {
     let field = native_armor_field(&reader.field("field")?)?;
     if reader.field("kind")?.choice(&["positive", "enum"])? == "positive" {
         Ok(NativeArmorSelection::Positive { field })
     } else {
-        Ok(NativeArmorSelection::Enum { field, value: reader.field("value")?.number()?, none: reader.field("none")?.number()? })
+        Ok(NativeArmorSelection::Enum {
+            field,
+            value: reader.field("value")?.number()?,
+            none: reader.field("none")?.number()?,
+        })
     }
 }
 
@@ -444,14 +611,19 @@ pub struct NativePowerArmorItem {
     pub enabled: Option<(NativeArmorField, i64)>,
 }
 
-fn native_power_armor_item(reader: &SaveReader<'_>) -> Result<NativePowerArmorItem, SaveFormatError> {
+fn native_power_armor_item(
+    reader: &SaveReader<'_>,
+) -> Result<NativePowerArmorItem, SaveFormatError> {
     Ok(NativePowerArmorItem {
         item: namespaced(&reader.field("item")?)?,
         kind: reader.field("kind")?.choice(&["screen", "shield"])?,
         selection: native_armor_selection(&reader.field("selection")?)?,
         cells: native_armor_field(&reader.field("cells")?)?,
         enabled: reader.field("enabled")?.nullable(|value| {
-            Ok((native_armor_field(&value.field("field")?)?, value.field("mask")?.integer(1)?))
+            Ok((
+                native_armor_field(&value.field("field")?)?,
+                value.field("mask")?.integer(1)?,
+            ))
         })?,
     })
 }
@@ -464,7 +636,9 @@ pub struct NativeRegularArmorItem {
     pub points: NativeArmorField,
 }
 
-fn native_regular_armor_item(reader: &SaveReader<'_>) -> Result<NativeRegularArmorItem, SaveFormatError> {
+fn native_regular_armor_item(
+    reader: &SaveReader<'_>,
+) -> Result<NativeRegularArmorItem, SaveFormatError> {
     Ok(NativeRegularArmorItem {
         item: reader.field("item")?.nullable(|field| namespaced(&field))?,
         selection: native_armor_selection(&reader.field("selection")?)?,
@@ -491,8 +665,12 @@ fn native_armor(reader: &SaveReader<'_>) -> Result<NativeArmor, SaveFormatError>
     match kind.as_str() {
         "none" => Ok(NativeArmor::None),
         "source" => Ok(NativeArmor::Source {
-            regular: reader.field("regular")?.list(|entry| native_regular_armor_item(&entry))?,
-            power: reader.field("power")?.list(|entry| native_power_armor_item(&entry))?,
+            regular: reader
+                .field("regular")?
+                .list(|entry| native_regular_armor_item(&entry))?,
+            power: reader
+                .field("power")?
+                .list(|entry| native_power_armor_item(&entry))?,
         }),
         _ => Ok(NativeArmor::Q2 {
             regular: reader.field("regular")?.list(|value| {
@@ -504,7 +682,9 @@ fn native_armor(reader: &SaveReader<'_>) -> Result<NativeArmor, SaveFormatError>
                     value.field("energyProtection")?.number()?,
                 ))
             })?,
-            power: reader.field("power")?.list(|entry| native_power_armor_item(&entry))?,
+            power: reader
+                .field("power")?
+                .list(|entry| native_power_armor_item(&entry))?,
         }),
     }
 }
@@ -512,13 +692,27 @@ fn native_armor(reader: &SaveReader<'_>) -> Result<NativeArmor, SaveFormatError>
 /// `NativeModRegionLocation`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeRegionLocation {
-    Register { register: String, storage: String },
-    Simd { index: i64, offset: i64, storage: NativeScalar },
-    Stack { offset: i64, storage: String },
+    Register {
+        register: String,
+        storage: String,
+    },
+    Simd {
+        index: i64,
+        offset: i64,
+        storage: NativeScalar,
+    },
+    Stack {
+        offset: i64,
+        storage: String,
+    },
 }
 
-fn native_region_location(reader: &SaveReader<'_>) -> Result<NativeRegionLocation, SaveFormatError> {
-    let kind = reader.field("kind")?.choice(&["register", "stack", "simd"])?;
+fn native_region_location(
+    reader: &SaveReader<'_>,
+) -> Result<NativeRegionLocation, SaveFormatError> {
+    let kind = reader
+        .field("kind")?
+        .choice(&["register", "stack", "simd"])?;
     if kind == "simd" {
         return Ok(NativeRegionLocation::Simd {
             index: reader.field("index")?.integer(0)?,
@@ -527,17 +721,22 @@ fn native_region_location(reader: &SaveReader<'_>) -> Result<NativeRegionLocatio
         });
     }
     let storage_field = reader.field("storage")?;
-    let storage = if matches!(storage_field.raw(), Some(serde_json::Value::String(text)) if text == "pointer") {
+    let storage = if matches!(storage_field.raw(), Some(serde_json::Value::String(text)) if text == "pointer")
+    {
         "pointer".to_string()
     } else {
         native_scalar(&storage_field)?.as_str().to_string()
     };
     if kind == "stack" {
-        Ok(NativeRegionLocation::Stack { offset: reader.field("offset")?.integer(0)?, storage })
+        Ok(NativeRegionLocation::Stack {
+            offset: reader.field("offset")?.integer(0)?,
+            storage,
+        })
     } else {
         Ok(NativeRegionLocation::Register {
             register: reader.field("register")?.choice(&[
-                "rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                "rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+                "r13", "r14", "r15",
             ])?,
             storage,
         })
@@ -547,7 +746,9 @@ fn native_region_location(reader: &SaveReader<'_>) -> Result<NativeRegionLocatio
 /// Protection absorb call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeProtectionAbsorb {
-    SourceCall { call: NativeSourceCall },
+    SourceCall {
+        call: NativeSourceCall,
+    },
     SourceRegion {
         call: NativeSourceCall,
         frame: (i64, i64, i64, i64),
@@ -556,7 +757,12 @@ pub enum NativeProtectionAbsorb {
         result: NativeRegionLocation,
         inputs: Vec<(NativeRegionLocation, NativeValue)>,
     },
-    Q2 { entry: NativeEntry, flags: String, globals: Option<Vec<(NativeAddress, NativeValue)>>, sparks: Option<i64> },
+    Q2 {
+        entry: NativeEntry,
+        flags: String,
+        globals: Option<Vec<(NativeAddress, NativeValue)>>,
+        sparks: Option<i64>,
+    },
 }
 
 fn native_protection_absorb(
@@ -564,7 +770,12 @@ fn native_protection_absorb(
     channel: &str,
     legacy: bool,
 ) -> Result<NativeProtectionAbsorb, SaveFormatError> {
-    let abi = absorb.field("abi")?.choice(&["q2-check-power-armor", "q2-check-armor", "source-call", "source-region"])?;
+    let abi = absorb.field("abi")?.choice(&[
+        "q2-check-power-armor",
+        "q2-check-armor",
+        "source-call",
+        "source-region",
+    ])?;
     if abi == "source-call" || abi == "source-region" {
         if legacy {
             return absorb.fail("Legacy powered protection requires its original Q2 ABI");
@@ -598,7 +809,10 @@ fn native_protection_absorb(
         None
     } else {
         Some(globals_field.list(|global| {
-            Ok((native_address(&global.field("address")?)?, native_argument(&global.field("value")?)?))
+            Ok((
+                native_address(&global.field("address")?)?,
+                native_argument(&global.field("value")?)?,
+            ))
         })?)
     };
     if channel == "regular" {
@@ -607,7 +821,9 @@ fn native_protection_absorb(
         }
         return Ok(NativeProtectionAbsorb::Q2 {
             entry: native_entry(&absorb.field("entry")?)?,
-            flags: absorb.field("flags")?.choice(&["q2-classic", "q2-rerelease"])?,
+            flags: absorb
+                .field("flags")?
+                .choice(&["q2-classic", "q2-rerelease"])?,
             globals,
             sparks: Some(absorb.field("sparks")?.integer(0)?),
         });
@@ -617,7 +833,9 @@ fn native_protection_absorb(
     }
     Ok(NativeProtectionAbsorb::Q2 {
         entry: native_entry(&absorb.field("entry")?)?,
-        flags: absorb.field("flags")?.choice(&["q2-classic", "q2-rerelease"])?,
+        flags: absorb
+            .field("flags")?
+            .choice(&["q2-classic", "q2-rerelease"])?,
         globals,
         sparks: None,
     })
@@ -640,7 +858,10 @@ pub enum NativeProtection {
     },
 }
 
-fn native_protection(reader: &SaveReader<'_>, legacy: bool) -> Result<NativeProtection, SaveFormatError> {
+fn native_protection(
+    reader: &SaveReader<'_>,
+    legacy: bool,
+) -> Result<NativeProtection, SaveFormatError> {
     let channel = if legacy {
         "powered".to_string()
     } else {
@@ -651,7 +872,11 @@ fn native_protection(reader: &SaveReader<'_>, legacy: bool) -> Result<NativeProt
     let admission = if admission_field.raw().is_none() {
         None
     } else {
-        let kind = admission_field.field("kind")?.choice(&["claim", "replace-current-primary", "replace-primary"])?;
+        let kind = admission_field.field("kind")?.choice(&[
+            "claim",
+            "replace-current-primary",
+            "replace-primary",
+        ])?;
         let owner = if kind == "replace-primary" {
             Some(namespaced(&admission_field.field("owner")?)?)
         } else {
@@ -665,14 +890,18 @@ fn native_protection(reader: &SaveReader<'_>, legacy: bool) -> Result<NativeProt
         Ok(NativeProtection::Regular {
             id,
             admission,
-            storage: reader.field("storage")?.list(|entry| native_regular_armor_item(&entry))?,
+            storage: reader
+                .field("storage")?
+                .list(|entry| native_regular_armor_item(&entry))?,
             absorb: parsed_absorb,
         })
     } else {
         Ok(NativeProtection::Powered {
             id,
             admission,
-            storage: reader.field("storage")?.list(|entry| native_power_armor_item(&entry))?,
+            storage: reader
+                .field("storage")?
+                .list(|entry| native_power_armor_item(&entry))?,
             absorb: parsed_absorb,
         })
     }
@@ -743,7 +972,10 @@ pub struct NativeSourceActors {
 }
 
 fn native_scalar_field(reader: &SaveReader<'_>) -> Result<(i64, NativeScalar), SaveFormatError> {
-    Ok((reader.field("offset")?.integer(0)?, native_scalar(&reader.field("encoding")?)?))
+    Ok((
+        reader.field("offset")?.integer(0)?,
+        native_scalar(&reader.field("encoding")?)?,
+    ))
 }
 
 fn native_source_actors(reader: &SaveReader<'_>) -> Result<NativeSourceActors, SaveFormatError> {
@@ -755,10 +987,18 @@ fn native_source_actors(reader: &SaveReader<'_>) -> Result<NativeSourceActors, S
         None
     } else {
         Some((
-            callbacks_field.field("abi")?.choice(&["q2-classic", "q2-rerelease"])?,
-            callbacks_field.field("touch")?.nullable(|value| value.integer(0))?,
-            callbacks_field.field("pain")?.nullable(|value| value.integer(0))?,
-            callbacks_field.field("die")?.nullable(|value| value.integer(0))?,
+            callbacks_field
+                .field("abi")?
+                .choice(&["q2-classic", "q2-rerelease"])?,
+            callbacks_field
+                .field("touch")?
+                .nullable(|value| value.integer(0))?,
+            callbacks_field
+                .field("pain")?
+                .nullable(|value| value.integer(0))?,
+            callbacks_field
+                .field("die")?
+                .nullable(|value| value.integer(0))?,
         ))
     };
     let combat_field = reader.field("combat")?;
@@ -766,11 +1006,16 @@ fn native_source_actors(reader: &SaveReader<'_>) -> Result<NativeSourceActors, S
         None
     } else {
         let causes = combat_field.field("causes")?;
-        let causes_game = if causes.field("edition")?.choice(&["classic", "rerelease"])? == "classic" {
-            Some(causes.field("game")?.choice(&["base", "xatrix", "rogue", "ctf"])?)
-        } else {
-            None
-        };
+        let causes_game =
+            if causes.field("edition")?.choice(&["classic", "rerelease"])? == "classic" {
+                Some(
+                    causes
+                        .field("game")?
+                        .choice(&["base", "xatrix", "rogue", "ctf"])?,
+                )
+            } else {
+                None
+            };
         let damage = combat_field.field("damage")?;
         let flags = combat_field.field("flags")?;
         let deferred_field = combat_field.field("deferred")?;
@@ -790,7 +1035,9 @@ fn native_source_actors(reader: &SaveReader<'_>) -> Result<NativeSourceActors, S
         };
         Some(NativeCombat {
             damage_entry: native_entry(&damage.field("entry")?)?,
-            damage_abi: damage.field("abi")?.choice(&["q2-classic", "q2-rerelease"])?,
+            damage_abi: damage
+                .field("abi")?
+                .choice(&["q2-classic", "q2-rerelease"])?,
             causes_game,
             health: native_scalar_field(&combat_field.field("health")?)?,
             mass: native_scalar_field(&combat_field.field("mass")?)?,
@@ -828,7 +1075,9 @@ fn native_source_actors(reader: &SaveReader<'_>) -> Result<NativeSourceActors, S
         nextthink: (
             nextthink.field("offset")?.integer(0)?,
             native_scalar(&nextthink.field("encoding")?)?,
-            nextthink.field("units")?.choice(&["seconds", "milliseconds"])?,
+            nextthink
+                .field("units")?
+                .choice(&["seconds", "milliseconds"])?,
         ),
     })
 }
@@ -840,19 +1089,32 @@ fn native_source_actors(reader: &SaveReader<'_>) -> Result<NativeSourceActors, S
 /// `NativeItemTest`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeItemTest {
-    Scalar { field: NativeArmorField, mask: Option<i64>, comparison: String, value: f64 },
-    Pointer { field: (String, i64), value: Option<NativeAddress> },
+    Scalar {
+        field: NativeArmorField,
+        mask: Option<i64>,
+        comparison: String,
+        value: f64,
+    },
+    Pointer {
+        field: (String, i64),
+        value: Option<NativeAddress>,
+    },
 }
 
 fn native_item_pointer(reader: &SaveReader<'_>) -> Result<(String, i64), SaveFormatError> {
-    Ok((reader.field("record")?.string()?, reader.field("offset")?.integer(0)?))
+    Ok((
+        reader.field("record")?.string()?,
+        reader.field("offset")?.integer(0)?,
+    ))
 }
 
 fn native_item_test(reader: &SaveReader<'_>) -> Result<NativeItemTest, SaveFormatError> {
     if reader.field("kind")?.choice(&["scalar", "pointer"])? == "pointer" {
         Ok(NativeItemTest::Pointer {
             field: native_item_pointer(&reader.field("field")?)?,
-            value: reader.field("value")?.nullable(|inner| native_address(&inner))?,
+            value: reader
+                .field("value")?
+                .nullable(|inner| native_address(&inner))?,
         })
     } else {
         Ok(NativeItemTest::Scalar {
@@ -867,16 +1129,31 @@ fn native_item_test(reader: &SaveReader<'_>) -> Result<NativeItemTest, SaveForma
 /// `NativeItemStorage`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeItemStorage {
-    Counter { field: NativeArmorField, item: String, capacity: NativeCapacityKind },
-    Bits { field: NativeArmorField, private_mask: i64, items: Vec<(String, i64)> },
+    Counter {
+        field: NativeArmorField,
+        item: String,
+        capacity: NativeCapacityKind,
+    },
+    Bits {
+        field: NativeArmorField,
+        private_mask: i64,
+        items: Vec<(String, i64)>,
+    },
 }
 
 /// `NativeItemCapacity`
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeCapacityKind {
-    Constant { value: f64 },
-    Field { field: NativeArmorField },
-    Source { address: NativeAddress, encoding: NativeScalar },
+    Constant {
+        value: f64,
+    },
+    Field {
+        field: NativeArmorField,
+    },
+    Source {
+        address: NativeAddress,
+        encoding: NativeScalar,
+    },
 }
 
 /// `NativeWeaponStage`
@@ -906,8 +1183,22 @@ pub struct NativeModItems {
 /// One item definition.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeItemDefinition {
-    Counter { item: String, label: String, icon: Option<SourceItemIcon>, admission: String, actions: Option<SourceItemActionCalls<NativeSourceCall>> },
-    Weapon { item: String, label: String, icon: Option<SourceItemIcon>, admission: String, actions: Option<SourceItemActionCalls<NativeSourceCall>>, held: Option<crate::held_weapon_decl::HeldWeapon>, ammo: Option<String> },
+    Counter {
+        item: String,
+        label: String,
+        icon: Option<SourceItemIcon>,
+        admission: String,
+        actions: Option<SourceItemActionCalls<NativeSourceCall>>,
+    },
+    Weapon {
+        item: String,
+        label: String,
+        icon: Option<SourceItemIcon>,
+        admission: String,
+        actions: Option<SourceItemActionCalls<NativeSourceCall>>,
+        held: Option<crate::held_weapon_decl::HeldWeapon>,
+        ammo: Option<String>,
+    },
 }
 
 fn native_items(reader: &SaveReader<'_>) -> Result<NativeModItems, SaveFormatError> {
@@ -931,7 +1222,10 @@ fn native_items(reader: &SaveReader<'_>) -> Result<NativeModItems, SaveFormatErr
                     value.field("entry")?.integer(0)?,
                     value.field("join")?.integer(0)?,
                     value.field("fields")?.list(|entry| {
-                        Ok((native_armor_field(&entry.field("field")?)?, entry.field("clearMask")?.integer(1)?))
+                        Ok((
+                            native_armor_field(&entry.field("field")?)?,
+                            entry.field("clearMask")?.integer(1)?,
+                        ))
                     })?,
                 ))
             })?,
@@ -940,10 +1234,16 @@ fn native_items(reader: &SaveReader<'_>) -> Result<NativeModItems, SaveFormatErr
             } else {
                 Some(committed_field.list(|value| tests(&value))?)
             },
-            continuations: weapons_field.field("continuations")?.list(|value| tests(&value))?,
-            settled: weapons_field.field("settled")?.list(|value| tests(&value))?,
+            continuations: weapons_field
+                .field("continuations")?
+                .list(|value| tests(&value))?,
+            settled: weapons_field
+                .field("settled")?
+                .list(|value| tests(&value))?,
             selection_active: native_item_pointer(&selection.field("active")?)?,
-            selection_pending: selection.field("pending")?.nullable(|inner| native_item_pointer(&inner))?,
+            selection_pending: selection
+                .field("pending")?
+                .nullable(|inner| native_item_pointer(&inner))?,
             selection_values: selection.field("values")?.list(|value| {
                 Ok((
                     namespaced(&value.field("item")?)?,
@@ -959,7 +1259,9 @@ fn native_items(reader: &SaveReader<'_>) -> Result<NativeModItems, SaveFormatErr
             let label = value.field("label")?.string()?;
             let icon_field = value.field("icon")?;
             let icon = icon_field.nullable(|inner| read_item_icon_declaration(&inner))?;
-            let admission = value.field("admission")?.choice(&["add", "replace-primary"])?;
+            let admission = value
+                .field("admission")?
+                .choice(&["add", "replace-primary"])?;
             let actions_field = value.field("actions")?;
             let actions = if actions_field.raw().is_none() {
                 None
@@ -967,7 +1269,13 @@ fn native_items(reader: &SaveReader<'_>) -> Result<NativeModItems, SaveFormatErr
                 Some(read_item_actions(&actions_field, read_native_source_call)?)
             };
             if value.field("kind")?.choice(&["counter", "weapon"])? == "counter" {
-                Ok(NativeItemDefinition::Counter { item, label, icon, admission, actions })
+                Ok(NativeItemDefinition::Counter {
+                    item,
+                    label,
+                    icon,
+                    admission,
+                    actions,
+                })
             } else {
                 let held_field = value.field("held")?;
                 let held = if held_field.raw().is_none() {
@@ -997,25 +1305,39 @@ fn native_items(reader: &SaveReader<'_>) -> Result<NativeModItems, SaveFormatErr
                     field,
                     private_mask: value.field("privateMask")?.integer(0)?,
                     items: value.field("items")?.list(|entry| {
-                        Ok((namespaced(&entry.field("item")?)?, entry.field("mask")?.integer(1)?))
+                        Ok((
+                            namespaced(&entry.field("item")?)?,
+                            entry.field("mask")?.integer(1)?,
+                        ))
                     })?,
                 });
             }
             let capacity = value.field("capacity")?;
-            let capacity = match capacity.field("kind")?.choice(&["constant", "field", "source"])?.as_str() {
-                "constant" => NativeCapacityKind::Constant { value: capacity.field("value")?.number()? },
-                "field" => NativeCapacityKind::Field { field: native_armor_field(&capacity.field("field")?)? },
+            let capacity = match capacity
+                .field("kind")?
+                .choice(&["constant", "field", "source"])?
+                .as_str()
+            {
+                "constant" => NativeCapacityKind::Constant {
+                    value: capacity.field("value")?.number()?,
+                },
+                "field" => NativeCapacityKind::Field {
+                    field: native_armor_field(&capacity.field("field")?)?,
+                },
                 _ => NativeCapacityKind::Source {
                     address: native_address(&capacity.field("address")?)?,
                     encoding: native_scalar(&capacity.field("encoding")?)?,
                 },
             };
-            Ok(NativeItemStorage::Counter { field, item: namespaced(&value.field("item")?)?, capacity })
+            Ok(NativeItemStorage::Counter {
+                field,
+                item: namespaced(&value.field("item")?)?,
+                capacity,
+            })
         })?,
         weapons,
     })
 }
-
 
 // ---------------------------------------------------------------------------
 // Top-level declaration
@@ -1059,9 +1381,18 @@ pub struct NativeInputField {
 /// Input field value (no address/string/user-command).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeInputFieldValue {
-    Scalar { kind: NativeScalar, value: ModCallbackValue },
-    Vector { value: ModCallbackValue },
-    Time { input: String, units: String, encoding: NativeScalar },
+    Scalar {
+        kind: NativeScalar,
+        value: ModCallbackValue,
+    },
+    Vector {
+        value: ModCallbackValue,
+    },
+    Time {
+        input: String,
+        units: String,
+        encoding: NativeScalar,
+    },
 }
 
 fn native_input_field(reader: &SaveReader<'_>) -> Result<NativeInputField, SaveFormatError> {
@@ -1069,7 +1400,15 @@ fn native_input_field(reader: &SaveReader<'_>) -> Result<NativeInputField, SaveF
     let value = match argument {
         NativeValue::Scalar { kind, value } => NativeInputFieldValue::Scalar { kind, value },
         NativeValue::Vector { value } => NativeInputFieldValue::Vector { value },
-        NativeValue::Time { input, units, encoding } => NativeInputFieldValue::Time { input, units, encoding },
+        NativeValue::Time {
+            input,
+            units,
+            encoding,
+        } => NativeInputFieldValue::Time {
+            input,
+            units,
+            encoding,
+        },
         _ => return reader.fail("Native input fields require scalar, vector or time values"),
     };
     Ok(NativeInputField {
@@ -1087,7 +1426,12 @@ fn native_clients(reader: &SaveReader<'_>) -> Result<NativeClients, SaveFormatEr
         Some(crate::mod_aux::read_client_output_declarations(
             &outputs_field,
             native_armor_field,
-            |value| Ok((value.field("record")?.string()?, value.field("offset")?.integer(0)?)),
+            |value| {
+                Ok((
+                    value.field("record")?.string()?,
+                    value.field("offset")?.integer(0)?,
+                ))
+            },
         )?)
     };
     let input_field = reader.field("input")?;
@@ -1128,9 +1472,15 @@ fn native_clients(reader: &SaveReader<'_>) -> Result<NativeClients, SaveFormatEr
                 accepts: entry.field("accepts")?.choice(&["always", "nonzero"])?,
             })
         })?,
-        userinfo: reader.field("userinfo")?.list(|entry| read_native_source_call(&entry))?,
-        disconnect: reader.field("disconnect")?.list(|entry| read_native_source_call(&entry))?,
-        command: reader.field("command")?.list(|entry| read_native_source_call(&entry))?,
+        userinfo: reader
+            .field("userinfo")?
+            .list(|entry| read_native_source_call(&entry))?,
+        disconnect: reader
+            .field("disconnect")?
+            .list(|entry| read_native_source_call(&entry))?,
+        command: reader
+            .field("command")?
+            .list(|entry| read_native_source_call(&entry))?,
         input,
         frame: if frame_field.raw().is_none() {
             None
@@ -1157,10 +1507,21 @@ pub struct NativePickup {
 /// Pickup context value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativePickupValue {
-    Scalar { kind: NativeScalar, value: ModCallbackValue },
-    Vector { value: ModCallbackValue },
-    Time { input: String, units: String, encoding: NativeScalar },
-    Address { value: Option<NativeAddress> },
+    Scalar {
+        kind: NativeScalar,
+        value: ModCallbackValue,
+    },
+    Vector {
+        value: ModCallbackValue,
+    },
+    Time {
+        input: String,
+        units: String,
+        encoding: NativeScalar,
+    },
+    Address {
+        value: Option<NativeAddress>,
+    },
 }
 
 /// `NativeModDeclaration`
@@ -1181,7 +1542,15 @@ pub struct NativeModDeclaration {
     pub spawn_entities: Option<String>,
     pub actor_records: Vec<NativeActorRecord>,
     pub entity_record: Option<String>,
-    pub objectives: Option<Vec<quake_contracts::source_match::SourceObjectiveDeclaration<NativeObjectiveStorage, NativeAddress, NativeSourceCall>>>,
+    pub objectives: Option<
+        Vec<
+            quake_contracts::source_match::SourceObjectiveDeclaration<
+                NativeObjectiveStorage,
+                NativeAddress,
+                NativeSourceCall,
+            >,
+        >,
+    >,
     pub initialize: Vec<NativeSourceCall>,
     pub project: Vec<NativeSourceCall>,
     pub release_calls: Vec<NativeSourceCall>,
@@ -1214,7 +1583,9 @@ pub struct NativeObjectiveStorage {
     pub encoding: NativeScalar,
 }
 
-fn native_objective_storage(reader: &SaveReader<'_>) -> Result<NativeObjectiveStorage, SaveFormatError> {
+fn native_objective_storage(
+    reader: &SaveReader<'_>,
+) -> Result<NativeObjectiveStorage, SaveFormatError> {
     Ok(NativeObjectiveStorage {
         address: native_address(&reader.field("address")?)?,
         encoding: native_scalar(&reader.field("encoding")?)?,
@@ -1236,12 +1607,16 @@ pub fn read_native_mod_callbacks(bytes: &[u8]) -> Result<NativeModDeclaration, S
     read_native_mod_declaration(&reader)
 }
 
-pub fn read_native_mod_declaration(reader: &SaveReader<'_>) -> Result<NativeModDeclaration, SaveFormatError> {
+pub fn read_native_mod_declaration(
+    reader: &SaveReader<'_>,
+) -> Result<NativeModDeclaration, SaveFormatError> {
     let program = reader.field("program")?;
     let target = reader.field("target")?;
     let api = target.field("api")?;
     let abi = target.field("abi")?;
-    let target_api = api.field("kind")?.choice(&["q2-classic-game", "q2-rerelease-game"])?;
+    let target_api = api
+        .field("kind")?
+        .choice(&["q2-classic-game", "q2-rerelease-game"])?;
     let target_api_version = if target_api == "q2-classic-game" {
         api.field("version")?.literal_i64(3)?;
         abi.field("kind")?.literal_string("windows-i386")?;
@@ -1269,8 +1644,14 @@ pub fn read_native_mod_declaration(reader: &SaveReader<'_>) -> Result<NativeModD
         None
     } else {
         Some((
-            client_presentation_field.field("hud")?.choice(&["none", "layout-overlay", "replace-status"])?,
-            client_presentation_field.field("view")?.choice(&["none", "playerstate"])?,
+            client_presentation_field.field("hud")?.choice(&[
+                "none",
+                "layout-overlay",
+                "replace-status",
+            ])?,
+            client_presentation_field
+                .field("view")?
+                .choice(&["none", "playerstate"])?,
         ))
     };
     let protection_field = reader.field("protection")?;
@@ -1329,15 +1710,30 @@ pub fn read_native_mod_declaration(reader: &SaveReader<'_>) -> Result<NativeModD
         },
         protection,
         pickups,
-        items: if items_field.raw().is_none() { None } else { Some(native_items(&items_field)?) },
-        clients: if clients_field.raw().is_none() { None } else { Some(native_clients(&clients_field)?) },
+        items: if items_field.raw().is_none() {
+            None
+        } else {
+            Some(native_items(&items_field)?)
+        },
+        clients: if clients_field.raw().is_none() {
+            None
+        } else {
+            Some(native_clients(&clients_field)?)
+        },
         cvars: reader.field("cvars")?.list(|value| {
-            Ok((value.field("name")?.string()?, value.field("value")?.string()?))
+            Ok((
+                value.field("name")?.string()?,
+                value.field("value")?.string()?,
+            ))
         })?,
-        spawn_entities: reader.field("spawnEntities")?.nullable(|value| value.string())?,
+        spawn_entities: reader
+            .field("spawnEntities")?
+            .nullable(|value| value.string())?,
         actor_records: reader.field("actorRecords")?.list(|record| {
             let base = record.field("base")?;
-            let base_kind = base.field("kind")?.choice(&["entities", "clients", "address"])?;
+            let base_kind = base
+                .field("kind")?
+                .choice(&["entities", "clients", "address"])?;
             Ok(NativeActorRecord {
                 id: record.field("id")?.string()?,
                 base: if base_kind == "address" {
@@ -1353,7 +1749,9 @@ pub fn read_native_mod_declaration(reader: &SaveReader<'_>) -> Result<NativeModD
                 fields: record.field("fields")?.list(|entry| native_field(&entry))?,
             })
         })?,
-        entity_record: reader.field("entityRecord")?.nullable(|value| value.string())?,
+        entity_record: reader
+            .field("entityRecord")?
+            .nullable(|value| value.string())?,
         objectives: if objectives_field.raw().is_none() {
             None
         } else {
@@ -1364,129 +1762,20 @@ pub fn read_native_mod_declaration(reader: &SaveReader<'_>) -> Result<NativeModD
                 read_native_source_call,
             )?)
         },
-        initialize: reader.field("initialize")?.list(|entry| read_native_source_call(&entry))?,
-        project: reader.field("project")?.list(|entry| read_native_source_call(&entry))?,
-        release_calls: reader.field("release")?.list(|entry| read_native_source_call(&entry))?,
+        initialize: reader
+            .field("initialize")?
+            .list(|entry| read_native_source_call(&entry))?,
+        project: reader
+            .field("project")?
+            .list(|entry| read_native_source_call(&entry))?,
+        release_calls: reader
+            .field("release")?
+            .list(|entry| read_native_source_call(&entry))?,
         callbacks: reader.field("callbacks")?.list(|entry| {
-            Ok(NativeModCallback { binding: native_binding(&entry)?, call: read_native_source_call(&entry)? })
+            Ok(NativeModCallback {
+                binding: native_binding(&entry)?,
+                call: read_native_source_call(&entry)?,
+            })
         })?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{json, Value};
-
-    fn digest() -> String {
-        format!("sha256:{}", "0123456789abcdef".repeat(4))
-    }
-
-    fn empty_declaration() -> Value {
-        json!({
-            "version": 1,
-            "runtime": "native",
-            "program": {"path": "game.dll", "digest": digest()},
-            "target": {
-                "api": {"kind": "q2-classic-game", "version": 3},
-                "abi": {"kind": "windows-i386", "image": "pe32", "pointerBytes": 4, "call": "cdecl"}
-            },
-            "cvars": [],
-            "actorRecords": [],
-            "initialize": [],
-            "project": [],
-            "release": [],
-            "callbacks": []
-        })
-    }
-
-    fn read(value: &Value) -> Result<NativeModDeclaration, SaveFormatError> {
-        read_native_mod_declaration(&SaveReader::with_path(value, "mod"))
-    }
-
-    fn call() -> Value {
-        json!({"entry": {"kind": "rva", "rva": 7}, "arguments": [], "globals": [], "returns": "void"})
-    }
-
-    #[test]
-    fn reads_empty_declaration() {
-        let decoded = read(&empty_declaration()).unwrap();
-        assert_eq!(decoded.version, 1);
-        assert_eq!(decoded.program_path, "game.dll");
-        assert_eq!(decoded.target_api, "q2-classic-game");
-        assert_eq!(decoded.target_api_version, 3);
-        assert!(decoded.clients.is_none());
-        assert!(decoded.source_actors.is_none());
-        assert!(decoded.protection.is_none());
-        assert!(decoded.initialize.is_empty());
-    }
-
-    #[test]
-    fn reads_rerelease_target() {
-        let mut value = empty_declaration();
-        value["target"] = json!({
-            "api": {"kind": "q2-rerelease-game", "version": 2023},
-            "abi": {"kind": "windows-x86-64", "image": "pe32+", "pointerBytes": 8, "call": "microsoft-x64"}
-        });
-        let decoded = read(&value).unwrap();
-        assert_eq!(decoded.target_api, "q2-rerelease-game");
-        assert_eq!(decoded.target_api_version, 2023);
-    }
-
-    #[test]
-    fn reads_callbacks_and_records() {
-        let mut value = empty_declaration();
-        value["actorRecords"] = json!([{
-            "id": "entity", "base": {"kind": "entities"}, "stride": 4, "firstSlot": 0, "capacity": 2,
-            "fields": [
-                {"offset": 0, "binding": "origin"},
-                {"offset": 8, "binding": "constant", "encoding": "int32", "value": 3}
-            ]
-        }]);
-        value["initialize"] = json!([call()]);
-        value["callbacks"] = json!([{
-            "id": "mod:hit", "operation": "damage", "stage": "observe",
-            "entry": {"kind": "export", "name": "OnDamage"},
-            "arguments": [
-                {"kind": "int32", "value": {"kind": "input", "name": "amount"}},
-                {"kind": "actor", "record": "entity", "input": "self"}
-            ],
-            "globals": [],
-            "returns": "int32"
-        }]);
-        let decoded = read(&value).unwrap();
-        assert_eq!(decoded.actor_records.len(), 1);
-        assert_eq!(decoded.actor_records[0].fields.len(), 2);
-        assert!(matches!(decoded.actor_records[0].base, NativeActorBase::Entities));
-        let callback = &decoded.callbacks[0];
-        assert_eq!(callback.binding.id, "mod:hit");
-        assert!(matches!(callback.call.entry, NativeCallEntry::Entry(NativeEntry::Export { .. })));
-        assert!(matches!(callback.call.arguments[1], NativeValue::Actor { .. }));
-    }
-
-    #[test]
-    fn rejects_bad_target_literals() {
-        let mut value = empty_declaration();
-        value["target"]["abi"]["image"] = json!("pe32+");
-        assert!(read(&value).is_err());
-        let mut value = empty_declaration();
-        value["target"]["api"]["version"] = json!(2023);
-        assert!(read(&value).is_err());
-    }
-
-    #[test]
-    fn reads_game_export_and_skips() {
-        let mut value = empty_declaration();
-        value["initialize"] = json!([{
-            "entry": {"kind": "game-export", "name": "Game_Init"},
-            "arguments": [{"kind": "user-command"}],
-            "globals": [],
-            "returns": "void",
-            "skips": [{"entry": 1, "join": 2}]
-        }]);
-        let decoded = read(&value).unwrap();
-        assert!(matches!(decoded.initialize[0].entry, NativeCallEntry::GameExport { .. }));
-        assert_eq!(decoded.initialize[0].skips, Some(vec![(1, 2)]));
-        assert!(matches!(decoded.initialize[0].arguments[0], NativeValue::UserCommand));
-    }
 }

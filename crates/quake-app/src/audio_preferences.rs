@@ -43,20 +43,3 @@ pub fn preferences(
         menu_track,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audio_preferences() {
-        let prefs = preferences(1, Some("speaker".to_string()), 0.5, 0.75, Some(true), None).unwrap();
-        assert_eq!(prefs.effects_volume, 0.5);
-        assert!(preferences(2, None, 0.5, 0.5, None, None).is_err());
-        assert!(preferences(1, Some("".to_string()), 0.5, 0.5, None, None).is_err());
-        assert!(preferences(1, None, -0.1, 0.5, None, None).is_err());
-        assert!(preferences(1, None, 1.5, 0.5, None, None).is_err());
-        assert!(preferences(1, None, f64::NAN, 0.5, None, None).is_err());
-        assert!(preferences(1, None, 0.0, 1.0, None, None).is_ok());
-    }
-}

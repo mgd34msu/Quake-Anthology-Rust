@@ -28,3 +28,8 @@ description = "Quake Anthology Rust port — Quake, Quake II, Quake III Arena in
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

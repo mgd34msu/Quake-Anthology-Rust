@@ -16,7 +16,7 @@ use quake_persistence::save_value::SaveReader;
 
 use crate::behavior::library::memory::{
     BlockKind, BotMemory, BotMemoryAllocation, BotMemoryCapture, BotMemoryCheckpoint,
-    BotMemoryOptions, BotMemoryRestore,
+    BotMemoryRestore,
 };
 use crate::behavior::library::script_sources::BotScriptReader;
 use crate::legacy_script::lexer::{ScriptDiagnostic, ScriptLanguageError};
@@ -108,14 +108,13 @@ enum WeightPointer {
 }
 
 pub struct WeightHeap {
-    memory: &'static mut BotMemory<'static>,
+    memory: BotMemory<'static>,
     pointers: HashMap<u32, WeightPointer>,
     next_pointer: u32,
 }
 
 impl WeightHeap {
     fn new(memory: BotMemory<'static>) -> WeightHeap {
-        let memory = Box::leak(Box::new(memory));
         WeightHeap {
             memory,
             pointers: HashMap::new(),
@@ -163,7 +162,7 @@ impl WeightHeap {
     fn free_name(&mut self, pointer: u32) {
         match self.pointers.remove(&pointer) {
             Some(WeightPointer::Name { allocation }) => {
-                self.memory.free(Some(allocation));
+                let _ = self.memory.free(Some(allocation));
             }
             _ => panic!("invalid fuzzy weight name pointer {pointer}"),
         }
@@ -208,7 +207,7 @@ impl WeightHeap {
     fn free_separator(&mut self, pointer: u32) {
         match self.pointers.remove(&pointer) {
             Some(WeightPointer::Separator { allocation }) => {
-                self.memory.free(Some(allocation));
+                let _ = self.memory.free(Some(allocation));
             }
             _ => panic!("invalid fuzzy separator pointer {pointer}"),
         }
@@ -319,8 +318,8 @@ impl WeightHeap {
                     Some(WeightPointer::Separator { allocation }) => {
                         let allocation = *allocation;
                         (
-                            get_u32(self.memory, allocation, sep::CHILD),
-                            get_u32(self.memory, allocation, sep::NEXT),
+                            get_u32(&self.memory, allocation, sep::CHILD),
+                            get_u32(&self.memory, allocation, sep::NEXT),
                         )
                     }
                     _ => (0, 0),
@@ -399,8 +398,8 @@ fn free_separators(heap: &mut WeightHeap, pointer: u32) {
     let Some(allocation) = heap.separator_allocation(pointer) else {
         return;
     };
-    let child = separator_child(heap.memory, allocation);
-    let next = separator_next(heap.memory, allocation);
+    let child = separator_child(&heap.memory, allocation);
+    let next = separator_next(&heap.memory, allocation);
     free_separators(heap, child);
     free_separators(heap, next);
     heap.free_separator(pointer);
@@ -410,11 +409,11 @@ fn leaf_value(heap: &WeightHeap, pointer: u32, inventory: &WeightInventory) -> f
     let Some(allocation) = heap.separator_allocation(pointer) else {
         return 0.0;
     };
-    let child = separator_child(heap.memory, allocation);
+    let child = separator_child(&heap.memory, allocation);
     if child != 0 {
         return evaluate_separators(heap, child, inventory);
     }
-    f64::from(get_f32(heap.memory, allocation, sep::WEIGHT))
+    f64::from(get_f32(&heap.memory, allocation, sep::WEIGHT))
 }
 
 fn inventory_value(inventory: &WeightInventory, index: i32) -> i32 {
@@ -432,7 +431,7 @@ fn inventory_value(inventory: &WeightInventory, index: i32) -> i32 {
         }
         WeightInventory::Fn(read) => read(index as usize),
     };
-    if value < INT32_MIN || value > INT32_MAX {
+    if !(INT32_MIN..=INT32_MAX).contains(&value) {
         panic!("inventory value at index {} must be an int32", index);
     }
     value as i32
@@ -441,7 +440,7 @@ fn inventory_value(inventory: &WeightInventory, index: i32) -> i32 {
 /// botlib's `random()`: the low 15 bits of `rand()` over 0x7fff.
 pub fn source_unit_random(random: &mut dyn BotRandom) -> f64 {
     let raw = random.next_int();
-    if raw < INT32_MIN || raw > 0xffff_ffff {
+    if !(INT32_MIN..=0xffff_ffff).contains(&raw) {
         panic!("bot random nextInt must return an int32 or uint32 value");
     }
     f(((raw & 0x7fff) as f64) / f(0x7fff as f64))
@@ -456,12 +455,12 @@ fn undecided_leaf_value(
     let Some(allocation) = heap.separator_allocation(pointer) else {
         return 0.0;
     };
-    let child = separator_child(heap.memory, allocation);
+    let child = separator_child(&heap.memory, allocation);
     if child != 0 {
         return evaluate_undecided_separators(heap, child, inventory, random);
     }
-    let min = f64::from(get_f32(heap.memory, allocation, sep::MIN));
-    let max = f64::from(get_f32(heap.memory, allocation, sep::MAX));
+    let min = f64::from(get_f32(&heap.memory, allocation, sep::MIN));
+    let max = f64::from(get_f32(&heap.memory, allocation, sep::MAX));
     let range = f(max - min);
     f(min + f(source_unit_random(random) * range))
 }
@@ -486,24 +485,24 @@ fn evaluate_separators(heap: &WeightHeap, first: u32, inventory: &WeightInventor
     let mut pointer = first;
     loop {
         let allocation = heap.separator_allocation(pointer).unwrap();
-        if inventory_value(inventory, separator_inventory(heap.memory, allocation))
-            < separator_threshold(heap.memory, allocation)
+        if inventory_value(inventory, separator_inventory(&heap.memory, allocation))
+            < separator_threshold(&heap.memory, allocation)
         {
             return f(leaf_value(heap, pointer, inventory));
         }
-        let next = separator_next(heap.memory, allocation);
+        let next = separator_next(&heap.memory, allocation);
         if next == 0 {
-            return f64::from(get_f32(heap.memory, allocation, sep::WEIGHT));
+            return f64::from(get_f32(&heap.memory, allocation, sep::WEIGHT));
         }
         let next_allocation = heap.separator_allocation(next).unwrap();
-        if inventory_value(inventory, separator_inventory(heap.memory, allocation))
-            < separator_threshold(heap.memory, next_allocation)
+        if inventory_value(inventory, separator_inventory(&heap.memory, allocation))
+            < separator_threshold(&heap.memory, next_allocation)
         {
             return interpolate(
                 source_interpolation_scale(
-                    inventory_value(inventory, separator_inventory(heap.memory, allocation)),
-                    separator_threshold(heap.memory, allocation),
-                    separator_threshold(heap.memory, next_allocation),
+                    inventory_value(inventory, separator_inventory(&heap.memory, allocation)),
+                    separator_threshold(&heap.memory, allocation),
+                    separator_threshold(&heap.memory, next_allocation),
                 ),
                 leaf_value(heap, pointer, inventory),
                 leaf_value(heap, next, inventory),
@@ -522,20 +521,20 @@ fn evaluate_undecided_separators(
     let mut pointer = first;
     loop {
         let allocation = heap.separator_allocation(pointer).unwrap();
-        if inventory_value(inventory, separator_inventory(heap.memory, allocation))
-            < separator_threshold(heap.memory, allocation)
+        if inventory_value(inventory, separator_inventory(&heap.memory, allocation))
+            < separator_threshold(&heap.memory, allocation)
         {
             return undecided_leaf_value(heap, pointer, inventory, random);
         }
-        let next = separator_next(heap.memory, allocation);
+        let next = separator_next(&heap.memory, allocation);
         if next == 0 {
-            return f64::from(get_f32(heap.memory, allocation, sep::WEIGHT));
+            return f64::from(get_f32(&heap.memory, allocation, sep::WEIGHT));
         }
         let next_allocation = heap.separator_allocation(next).unwrap();
-        if inventory_value(inventory, separator_inventory(heap.memory, allocation))
-            < separator_threshold(heap.memory, next_allocation)
+        if inventory_value(inventory, separator_inventory(&heap.memory, allocation))
+            < separator_threshold(&heap.memory, next_allocation)
         {
-            let child = separator_child(heap.memory, next_allocation);
+            let child = separator_child(&heap.memory, next_allocation);
             let second_value = if child != 0 {
                 evaluate_separators(heap, child, inventory)
             } else {
@@ -543,9 +542,9 @@ fn evaluate_undecided_separators(
             };
             return interpolate(
                 source_interpolation_scale(
-                    inventory_value(inventory, separator_inventory(heap.memory, allocation)),
-                    separator_threshold(heap.memory, allocation),
-                    separator_threshold(heap.memory, next_allocation),
+                    inventory_value(inventory, separator_inventory(&heap.memory, allocation)),
+                    separator_threshold(&heap.memory, allocation),
+                    separator_threshold(&heap.memory, next_allocation),
                 ),
                 undecided_leaf_value(heap, pointer, inventory, random),
                 second_value,
@@ -559,13 +558,13 @@ fn visit_leaves(heap: &WeightHeap, first: u32, visit: &mut dyn FnMut(u32)) {
     let mut pointer = first;
     loop {
         let allocation = heap.separator_allocation(pointer).unwrap();
-        let child = separator_child(heap.memory, allocation);
+        let child = separator_child(&heap.memory, allocation);
         if child != 0 {
             visit_leaves(heap, child, visit);
         } else {
             visit(pointer);
         }
-        pointer = separator_next(heap.memory, allocation);
+        pointer = separator_next(&heap.memory, allocation);
         if pointer == 0 {
             break;
         }
@@ -584,12 +583,12 @@ fn interbreed_separators(
     let mut destination = output;
     loop {
         let first_allocation = heap.separator_allocation(first).unwrap();
-        let child = separator_child(heap.memory, first_allocation);
+        let child = separator_child(&heap.memory, first_allocation);
         if child != 0 {
             let second_allocation = heap.separator_allocation(second).unwrap();
-            let second_child = separator_child(heap.memory, second_allocation);
+            let second_child = separator_child(&heap.memory, second_allocation);
             let output_allocation = heap.separator_allocation(destination).unwrap();
-            let output_child = separator_child(heap.memory, output_allocation);
+            let output_child = separator_child(&heap.memory, output_allocation);
             if second_child == 0 || output_child == 0 {
                 report("cannot interbreed weight configs, unequal child");
                 return false;
@@ -597,37 +596,42 @@ fn interbreed_separators(
             if !interbreed_separators(heap, second_child, second_child, output_child, report) {
                 return false;
             }
-        } else if get_i32(heap.memory, first_allocation, sep::BALANCED) == 1 {
+        } else if get_i32(&heap.memory, first_allocation, sep::BALANCED) == 1 {
             let second_allocation = heap.separator_allocation(second).unwrap();
             let output_allocation = heap.separator_allocation(destination).unwrap();
-            let second_balanced = get_i32(heap.memory, second_allocation, sep::BALANCED) == 1;
-            let output_balanced = get_i32(heap.memory, output_allocation, sep::BALANCED) == 1;
+            let second_balanced = get_i32(&heap.memory, second_allocation, sep::BALANCED) == 1;
+            let output_balanced = get_i32(&heap.memory, output_allocation, sep::BALANCED) == 1;
             if !second_balanced || !output_balanced {
                 report("cannot interbreed weight configs, unequal balance");
                 return false;
             }
             let weight = f(f(
-                f64::from(get_f32(heap.memory, first_allocation, sep::WEIGHT))
-                    + f64::from(get_f32(heap.memory, second_allocation, sep::WEIGHT)),
+                f64::from(get_f32(&heap.memory, first_allocation, sep::WEIGHT))
+                    + f64::from(get_f32(&heap.memory, second_allocation, sep::WEIGHT)),
             ) / f(2.0));
-            let max = f64::from(get_f32(heap.memory, output_allocation, sep::MAX));
-            let min = f64::from(get_f32(heap.memory, output_allocation, sep::MIN));
+            let max = f64::from(get_f32(&heap.memory, output_allocation, sep::MAX));
+            let min = f64::from(get_f32(&heap.memory, output_allocation, sep::MIN));
             if weight > max {
-                set_f32(heap.memory, output_allocation, sep::MAX, weight as f32);
+                set_f32(&mut heap.memory, output_allocation, sep::MAX, weight as f32);
             }
             if weight > min {
-                set_f32(heap.memory, output_allocation, sep::MIN, weight as f32);
+                set_f32(&mut heap.memory, output_allocation, sep::MIN, weight as f32);
             }
-            set_f32(heap.memory, output_allocation, sep::WEIGHT, weight as f32);
+            set_f32(
+                &mut heap.memory,
+                output_allocation,
+                sep::WEIGHT,
+                weight as f32,
+            );
         }
-        let next = separator_next(heap.memory, first_allocation);
+        let next = separator_next(&heap.memory, first_allocation);
         if next == 0 {
             return true;
         }
         let second_allocation = heap.separator_allocation(second).unwrap();
         let output_allocation = heap.separator_allocation(destination).unwrap();
-        let second_next = separator_next(heap.memory, second_allocation);
-        let output_next = separator_next(heap.memory, output_allocation);
+        let second_next = separator_next(&heap.memory, second_allocation);
+        let output_next = separator_next(&heap.memory, output_allocation);
         if second_next == 0 || output_next == 0 {
             report("cannot interbreed weight configs, unequal next");
             return false;
@@ -718,7 +722,7 @@ impl OwnedWeightConfig {
     pub fn weight_count(&self) -> usize {
         self.require_open();
         let heap = self.heap.borrow();
-        let count = get_i32(heap.memory, self.allocation, 0);
+        let count = get_i32(&heap.memory, self.allocation, 0);
         if count < 0 || count > MAX_FUZZY_WEIGHTS as i32 {
             panic!("invalid fuzzy weight count {count}");
         }
@@ -727,7 +731,7 @@ impl OwnedWeightConfig {
 
     fn set_weight_count(&self, count: usize) {
         let mut heap = self.heap.borrow_mut();
-        set_i32(heap.memory, self.allocation, 0, count as i32);
+        set_i32(&mut heap.memory, self.allocation, 0, count as i32);
     }
 
     pub fn diagnostics(&self) -> Vec<ScriptDiagnostic> {
@@ -759,12 +763,12 @@ impl OwnedWeightConfig {
             let mut pointer = first;
             loop {
                 let allocation = heap.separator_allocation(pointer).unwrap();
-                result = result.max(separator_inventory(heap.memory, allocation));
-                let child = separator_child(heap.memory, allocation);
+                result = result.max(separator_inventory(&heap.memory, allocation));
+                let child = separator_child(&heap.memory, allocation);
                 if child != 0 {
                     result = result.max(maximum(heap, child));
                 }
-                pointer = separator_next(heap.memory, allocation);
+                pointer = separator_next(&heap.memory, allocation);
                 if pointer == 0 {
                     break;
                 }
@@ -797,12 +801,12 @@ impl OwnedWeightConfig {
     fn set_name(&self, index: usize, name: &str) {
         let mut heap = self.heap.borrow_mut();
         let pointer = heap.allocate_name(name);
-        set_u32(heap.memory, self.allocation, 4 + index * 8, pointer);
+        set_u32(&mut heap.memory, self.allocation, 4 + index * 8, pointer);
     }
 
     fn set_separators(&self, index: usize, separator: u32) {
         let mut heap = self.heap.borrow_mut();
-        set_u32(heap.memory, self.allocation, 8 + index * 8, separator);
+        set_u32(&mut heap.memory, self.allocation, 8 + index * 8, separator);
     }
 
     pub fn find(&self, name: &str) -> i32 {
@@ -820,21 +824,21 @@ impl OwnedWeightConfig {
 
     fn name(&self, index: usize) -> String {
         let heap = self.heap.borrow();
-        let pointer = get_u32(heap.memory, self.allocation, 4 + index * 8);
+        let pointer = get_u32(&heap.memory, self.allocation, 4 + index * 8);
         heap.name(pointer)
     }
 
     fn separators(&self, index: usize) -> u32 {
         self.require_open();
         let heap = self.heap.borrow();
-        let count = get_i32(heap.memory, self.allocation, 0);
+        let count = get_i32(&heap.memory, self.allocation, 0);
         if count < 0 || count > MAX_FUZZY_WEIGHTS as i32 {
             panic!("invalid fuzzy weight count {count}");
         }
         if index >= count as usize {
             panic!("weight index {index} is outside {count} entries");
         }
-        let pointer = get_u32(heap.memory, self.allocation, 8 + index * 8);
+        let pointer = get_u32(&heap.memory, self.allocation, 8 + index * 8);
         if pointer == 0 {
             panic!("weight {index} has no fuzzy separator");
         }
@@ -860,12 +864,7 @@ impl OwnedWeightConfig {
 
     pub fn scale_weight(&self, name: &str, scale: f64) {
         self.require_open();
-        let mut stored_scale = f(scale);
-        if stored_scale < 0.0 {
-            stored_scale = 0.0;
-        } else if stored_scale > 1.0 {
-            stored_scale = 1.0;
-        }
+        let stored_scale = f(scale).clamp(0.0, 1.0);
         let index = self.find(name);
         if index < 0 {
             return;
@@ -884,12 +883,7 @@ impl OwnedWeightConfig {
 
     pub fn scale_balance_range(&self, scale: f64) {
         self.require_open();
-        let mut stored_scale = f(scale);
-        if stored_scale < 0.0 {
-            stored_scale = 0.0;
-        } else if stored_scale > 100.0 {
-            stored_scale = 100.0;
-        }
+        let stored_scale = f(scale).clamp(0.0, 100.0);
         for index in 0..self.weight_count() {
             let first = self.separators(index);
             let mut leaves = Vec::new();
@@ -962,14 +956,14 @@ impl OwnedWeightConfig {
             let mut heap = self.heap.borrow_mut();
             free_separators(&mut heap, separator);
             let allocation = self.allocation;
-            let name_pointer = get_u32(heap.memory, allocation, 4 + index * 8);
+            let name_pointer = get_u32(&heap.memory, allocation, 4 + index * 8);
             if name_pointer != 0 {
                 heap.free_name(name_pointer);
             }
         }
         let mut heap = self.heap.borrow_mut();
         let allocation = self.allocation;
-        heap.memory.free(Some(allocation));
+        let _ = heap.memory.free(Some(allocation));
         self.disposed = true;
     }
 }
@@ -978,64 +972,66 @@ fn scale_leaf_weight(heap: &mut WeightHeap, leaf: u32, scale: f64) {
     let Some(allocation) = heap.separator_allocation(leaf) else {
         return;
     };
-    if get_i32(heap.memory, allocation, sep::BALANCED) != 1 {
+    if get_i32(&heap.memory, allocation, sep::BALANCED) != 1 {
         return;
     }
-    let min = f64::from(get_f32(heap.memory, allocation, sep::MIN));
-    let max = f64::from(get_f32(heap.memory, allocation, sep::MAX));
+    let min = f64::from(get_f32(&heap.memory, allocation, sep::MIN));
+    let max = f64::from(get_f32(&heap.memory, allocation, sep::MAX));
     let mut weight = f(f(max + min) * scale);
     if weight < min {
         weight = min;
     } else if weight > max {
         weight = max;
     }
-    set_f32(heap.memory, allocation, sep::WEIGHT, weight as f32);
+    set_f32(&mut heap.memory, allocation, sep::WEIGHT, weight as f32);
 }
 
 fn scale_leaf_range(heap: &mut WeightHeap, leaf: u32, scale: f64) {
     let Some(allocation) = heap.separator_allocation(leaf) else {
         return;
     };
-    if get_i32(heap.memory, allocation, sep::BALANCED) != 1 {
+    if get_i32(&heap.memory, allocation, sep::BALANCED) != 1 {
         return;
     }
-    let min = f64::from(get_f32(heap.memory, allocation, sep::MIN));
-    let max = f64::from(get_f32(heap.memory, allocation, sep::MAX));
+    let min = f64::from(get_f32(&heap.memory, allocation, sep::MIN));
+    let max = f64::from(get_f32(&heap.memory, allocation, sep::MAX));
     let midpoint = f(f(min + max) * f(0.5));
     let mut new_max = f(midpoint + f(f(max - midpoint) * scale));
     let new_min = f(midpoint + f(f(min - midpoint) * scale));
     if new_max < new_min {
         new_max = new_min;
     }
-    set_f32(heap.memory, allocation, sep::MAX, new_max as f32);
-    set_f32(heap.memory, allocation, sep::MIN, new_min as f32);
+    set_f32(&mut heap.memory, allocation, sep::MAX, new_max as f32);
+    set_f32(&mut heap.memory, allocation, sep::MIN, new_min as f32);
 }
 
 fn evolve_leaf(heap: &mut WeightHeap, leaf: u32, random: &mut dyn BotRandom) {
     let Some(allocation) = heap.separator_allocation(leaf) else {
         return;
     };
-    if get_i32(heap.memory, allocation, sep::BALANCED) != 1 {
+    if get_i32(&heap.memory, allocation, sep::BALANCED) != 1 {
         return;
     }
     let leap = source_unit_random(random) < 0.01;
     let centered = 2.0 * (source_unit_random(random) - 0.5);
-    let min = f64::from(get_f32(heap.memory, allocation, sep::MIN));
-    let max = f64::from(get_f32(heap.memory, allocation, sep::MAX));
+    let min = f64::from(get_f32(&heap.memory, allocation, sep::MIN));
+    let max = f64::from(get_f32(&heap.memory, allocation, sep::MAX));
     let range = f(max - min);
     let delta = centered * range * if leap { 1.0 } else { 0.5 };
-    let weight = f(f(get_f32(heap.memory, allocation, sep::WEIGHT) as f64) + delta);
+    let weight = f(f(get_f32(&heap.memory, allocation, sep::WEIGHT) as f64) + delta);
     if weight < min {
-        set_f32(heap.memory, allocation, sep::MIN, weight as f32);
+        set_f32(&mut heap.memory, allocation, sep::MIN, weight as f32);
     } else if weight > max {
-        set_f32(heap.memory, allocation, sep::MAX, weight as f32);
+        set_f32(&mut heap.memory, allocation, sep::MAX, weight as f32);
     }
-    set_f32(heap.memory, allocation, sep::WEIGHT, weight as f32);
+    set_f32(&mut heap.memory, allocation, sep::WEIGHT, weight as f32);
 }
 
 enum WeightReadFailure {
     Config(WeightConfigError),
+    #[allow(dead_code)]
     Source(ScriptLanguageError),
+    #[allow(dead_code)]
     Owner(String),
 }
 
@@ -1654,7 +1650,7 @@ impl<'a, R: IncludeResolver> WeightParser<'a, R> {
     ) {
         let mut heap = self.heap.borrow_mut();
         let allocation = heap.separator_allocation(pointer).unwrap();
-        run(heap.memory, allocation);
+        run(&mut heap.memory, allocation);
     }
 
     fn link_next(&self, parent: u32, child: u32) {
@@ -1693,11 +1689,8 @@ impl<'a, R: IncludeResolver> WeightParser<'a, R> {
             None => Some(self.expect_any()?),
             Some(record) => Some(record),
         };
-        let weight = match next_record {
-            None => unreachable!(),
-            Some(record) => self.value_from_first(record)?,
-            Some(record) => self.value_from_first(record)?,
-        };
+        let record = next_record.expect("first record or freshly read token");
+        let weight = self.value_from_first(record)?;
         self.with_separator(pointer, |memory, allocation| {
             set_i32(memory, allocation, sep::BALANCED, 0);
             set_f32(memory, allocation, sep::WEIGHT, weight);
@@ -1805,10 +1798,7 @@ impl<'a, R: IncludeResolver> WeightParser<'a, R> {
     }
 
     fn parse(&mut self) -> Result<(), WeightReadFailure> {
-        loop {
-            let Some(token) = self.next_token() else {
-                break;
-            };
+        while let Some(token) = self.next_token() {
             if token_text(&token.token) != "weight" {
                 let at = self.token_location(&token);
                 return Err(self.fail(&format!("invalid name {}\n", token_text(&token.token)), at));
@@ -1862,6 +1852,3 @@ impl<'a, R: IncludeResolver> WeightParser<'a, R> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

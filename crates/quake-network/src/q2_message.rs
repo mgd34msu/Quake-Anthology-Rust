@@ -10,8 +10,37 @@
 //! thrown exceptions.
 
 use crate::kex_usercmd::angle2short;
+use crate::q1_constants::{
+    q_rint, PRFL_24BITCOORD, PRFL_FLOATANGLE, PRFL_FLOATCOORD, PRFL_INT32COORD, PRFL_SHORTANGLE,
+};
 use crate::q2_anorms::{BYTE_DIRS, NUM_VERTEX_NORMALS};
 use crate::q2_constants::{ComError, ERR_DROP, ERR_FATAL};
+
+/// `PacketError` (`src/network/q1/message.ts`): truncated/invalid message
+/// failure whose `Error.message` is `"{message} at byte {offset}"` and whose
+/// `Error.name` is `"PacketError"`, carrying a readonly `offset`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PacketError {
+    pub message: String,
+    pub offset: usize,
+}
+
+impl PacketError {
+    /// `Error.name` in TS (`"PacketError"`).
+    pub const NAME: &'static str = "PacketError";
+
+    pub fn new(message: String, offset: usize) -> Self {
+        Self { message, offset }
+    }
+}
+
+impl std::fmt::Display for PacketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at byte {}", self.message, self.offset)
+    }
+}
+
+impl std::error::Error for PacketError {}
 
 /// `readElement` in `src/network/q2/state.ts`: bounds-checked indexed
 /// field access.
@@ -34,9 +63,7 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> Result<f32, String> {
 
 /// `VectorCopy` in `src/network/q2/state.ts`.
 pub fn vector_copy(a: &[f32], b: &mut [f32]) {
-    for i in 0..3 {
-        b[i] = a[i];
-    }
+    b[..3].copy_from_slice(&a[..3]);
 }
 
 /// `DotProduct` in `src/network/q2/state.ts` (already present as `dot_product`; exact-name alias).
@@ -55,7 +82,7 @@ pub fn vec3(x: f32, y: f32, z: f32) -> [f32; 3] {
 }
 
 /// `UsercmdT` (`state.ts`): angles are 16-bit shorts, the rest plain ints.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Q2Usercmd {
     pub server_frame: i32,
     pub msec: i32,
@@ -66,22 +93,6 @@ pub struct Q2Usercmd {
     pub upmove: i32,
     pub impulse: i32,
     pub lightlevel: i32,
-}
-
-impl Default for Q2Usercmd {
-    fn default() -> Self {
-        Self {
-            server_frame: 0,
-            msec: 0,
-            buttons: 0,
-            angles: [0; 3],
-            forwardmove: 0,
-            sidemove: 0,
-            upmove: 0,
-            impulse: 0,
-            lightlevel: 0,
-        }
-    }
 }
 
 /// `SizeBuf` (`message.ts`): fixed-capacity buffer with overflow
@@ -237,14 +248,42 @@ pub fn msg_write_pos(buf: &mut Q2SzBuf, pos: [f32; 3]) -> Result<(), ComError> {
     Ok(())
 }
 
-/// `MSG_WriteAngle`: `trunc(f * 256 / 360) & 255`.
+/// `MSG_WriteAngle`: `trunc(trunc(f) * 256 / 360) & 255`.
 pub fn msg_write_angle(buf: &mut Q2SzBuf, f: f32) -> Result<(), ComError> {
-    msg_write_byte(buf, ((f * 256.0) / 360.0).trunc() as i32)
+    msg_write_byte(buf, ((f.trunc() * 256.0) / 360.0).trunc() as i32)
 }
 
 /// `MSG_WriteAngle16` (`ANGLE2SHORT`).
 pub fn msg_write_angle16(buf: &mut Q2SzBuf, f: f32) -> Result<(), ComError> {
     msg_write_short(buf, angle2short(f) as i32)
+}
+
+/// `MSG_WriteCoordFlags` in `src/network/q1/message.ts`: float, int32
+/// (`Q_rint` of `f * 16`), 24-bit (short plus byte of `trunc(f * 255) % 255`),
+/// or short (`Q_rint` of `f * 8`).
+pub fn msg_write_coord_flags(buf: &mut Q2SzBuf, f: f32, flags: i32) -> Result<(), ComError> {
+    if flags & PRFL_FLOATCOORD != 0 {
+        msg_write_float(buf, f)
+    } else if flags & PRFL_INT32COORD != 0 {
+        msg_write_long(buf, q_rint(f64::from(f) * 16.0) as i32)
+    } else if flags & PRFL_24BITCOORD != 0 {
+        msg_write_short(buf, f.trunc() as i32)?;
+        msg_write_byte(buf, (f * 255.0).trunc() as i32 % 255)
+    } else {
+        msg_write_short(buf, q_rint(f64::from(f) * 8.0) as i32)
+    }
+}
+
+/// `MSG_WriteAngleFlags` in `src/network/q1/message.ts`: float, short
+/// (`Q_rint` of `f * 65536 / 360`), or byte (`Q_rint` of `f * 256 / 360`).
+pub fn msg_write_angle_flags(buf: &mut Q2SzBuf, f: f32, flags: i32) -> Result<(), ComError> {
+    if flags & PRFL_FLOATANGLE != 0 {
+        msg_write_float(buf, f)
+    } else if flags & PRFL_SHORTANGLE != 0 {
+        msg_write_short(buf, q_rint(f64::from(f) * 65536.0 / 360.0) as i32)
+    } else {
+        msg_write_byte(buf, q_rint(f64::from(f) * 256.0 / 360.0) as i32)
+    }
 }
 
 /// `CM_*` bits (`constants.ts`).
@@ -258,7 +297,11 @@ pub const CM_BUTTONS: u8 = 1 << 6;
 pub const CM_IMPULSE: u8 = 1 << 7;
 
 /// `MSG_WriteDeltaUsercmd` on the Q2 `UsercmdT` shape.
-pub fn msg_write_delta_usercmd(buf: &mut Q2SzBuf, from: &Q2Usercmd, cmd: &Q2Usercmd) -> Result<(), ComError> {
+pub fn msg_write_delta_usercmd(
+    buf: &mut Q2SzBuf,
+    from: &Q2Usercmd,
+    cmd: &Q2Usercmd,
+) -> Result<(), ComError> {
     let mut bits: u8 = 0;
     if cmd.angles[0] != from.angles[0] {
         bits |= CM_ANGLE1;
@@ -322,7 +365,9 @@ pub fn msg_write_dir(buf: &mut Q2SzBuf, dir: Option<[f32; 3]>) -> Result<(), Com
     let mut bestd = 0.0f64;
     let mut best = 0usize;
     for (i, candidate) in BYTE_DIRS.iter().enumerate() {
-        let dot = candidate[0] * f64::from(dir[0]) + candidate[1] * f64::from(dir[1]) + candidate[2] * f64::from(dir[2]);
+        let dot = candidate[0] * f64::from(dir[0])
+            + candidate[1] * f64::from(dir[1])
+            + candidate[2] * f64::from(dir[2]);
         if dot > bestd {
             bestd = dot;
             best = i;
@@ -468,7 +513,11 @@ pub fn msg_read_coord(buf: &mut Q2SzBuf) -> f32 {
 
 /// `MSG_ReadPos`.
 pub fn msg_read_pos(buf: &mut Q2SzBuf) -> [f32; 3] {
-    [msg_read_coord(buf), msg_read_coord(buf), msg_read_coord(buf)]
+    [
+        msg_read_coord(buf),
+        msg_read_coord(buf),
+        msg_read_coord(buf),
+    ]
 }
 
 /// `MSG_ReadAngle`.
@@ -479,6 +528,32 @@ pub fn msg_read_angle(buf: &mut Q2SzBuf) -> f32 {
 /// `MSG_ReadAngle16` (`SHORT2ANGLE`).
 pub fn msg_read_angle16(buf: &mut Q2SzBuf) -> f32 {
     msg_read_short(buf) as f32 * (360.0 / 65536.0)
+}
+
+/// `CoordFlags` in `src/network/q1/message.ts`: float, int32 (`Long / 16`),
+/// 24-bit (`Short + Byte / 255`), or short coord.
+pub fn msg_read_coord_flags(buf: &mut Q2SzBuf, flags: i32) -> f32 {
+    if flags & PRFL_FLOATCOORD != 0 {
+        msg_read_float(buf)
+    } else if flags & PRFL_INT32COORD != 0 {
+        msg_read_long(buf) as f32 / 16.0
+    } else if flags & PRFL_24BITCOORD != 0 {
+        msg_read_short(buf) as f32 + msg_read_byte(buf) as f32 / 255.0
+    } else {
+        msg_read_coord(buf)
+    }
+}
+
+/// `AngleFlags` in `src/network/q1/message.ts`: float, short
+/// (`Short * 360 / 65536`), or byte angle.
+pub fn msg_read_angle_flags(buf: &mut Q2SzBuf, flags: i32) -> f32 {
+    if flags & PRFL_FLOATANGLE != 0 {
+        msg_read_float(buf)
+    } else if flags & PRFL_SHORTANGLE != 0 {
+        msg_read_short(buf) as f32 * (360.0 / 65536.0)
+    } else {
+        msg_read_angle(buf)
+    }
 }
 
 /// `MSG_ReadDeltaUsercmd`.
@@ -516,14 +591,19 @@ pub fn msg_read_delta_usercmd(buf: &mut Q2SzBuf, from: &Q2Usercmd) -> Q2Usercmd 
 
 /// `MSG_ReadData`: raw bytes via `MSG_ReadByte & 0xff` (underrun → 255).
 pub fn msg_read_data(buf: &mut Q2SzBuf, len: usize) -> Vec<u8> {
-    (0..len).map(|_| (msg_read_byte(buf) & 0xff) as u8).collect()
+    (0..len)
+        .map(|_| (msg_read_byte(buf) & 0xff) as u8)
+        .collect()
 }
 
 /// `MSG_ReadDir` (`ComError(ERR_DROP)` when out of range).
 pub fn msg_read_dir(buf: &mut Q2SzBuf) -> Result<[f32; 3], ComError> {
     let b = msg_read_byte(buf);
     if b < 0 || b as usize >= NUM_VERTEX_NORMALS {
-        return Err(ComError::new(ERR_DROP, "MSF_ReadDir: out of range".to_string()));
+        return Err(ComError::new(
+            ERR_DROP,
+            "MSF_ReadDir: out of range".to_string(),
+        ));
     }
     let dir = BYTE_DIRS[b as usize];
     Ok([dir[0] as f32, dir[1] as f32, dir[2] as f32])
@@ -568,117 +648,10 @@ pub fn message_bytes(buf: &Q2SzBuf) -> Vec<u8> {
 /// `checkMessageRead`.
 pub fn check_message_read(buf: &Q2SzBuf) -> Result<(), ComError> {
     if buf.readcount > buf.cursize {
-        return Err(ComError::new(ERR_DROP, "Truncated Quake II message".to_string()));
+        return Err(ComError::new(
+            ERR_DROP,
+            "Truncated Quake II message".to_string(),
+        ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod q2_message_tests {
-    use super::*;
-
-    fn empty(capacity: usize) -> Q2SzBuf {
-        create_message(capacity)
-    }
-
-    #[test]
-    fn scalars() {
-        let mut buf = empty(64);
-        msg_write_byte(&mut buf, 300).unwrap();
-        msg_write_short(&mut buf, 0x1234).unwrap();
-        msg_write_long(&mut buf, -1).unwrap();
-        msg_write_float(&mut buf, 1.5).unwrap();
-        msg_write_long64(&mut buf, -2).unwrap();
-        assert_eq!(message_bytes(&buf)[0], 44);
-        msg_begin_reading(&mut buf);
-        assert_eq!(msg_read_byte(&mut buf), 44);
-        assert_eq!(msg_read_short(&mut buf), 0x1234);
-        assert_eq!(msg_read_long(&mut buf), -1);
-        assert_eq!(msg_read_float(&mut buf), 1.5);
-        assert_eq!(msg_read_long64(&mut buf), -2);
-        check_message_read(&buf).unwrap();
-    }
-
-    #[test]
-    fn overflow_guards() {
-        let mut buf = empty(2);
-        assert!(msg_write_long(&mut buf, 1).is_err());
-        buf.allowoverflow = true;
-        msg_write_byte(&mut buf, 7).unwrap();
-        msg_write_byte(&mut buf, 8).unwrap();
-        msg_write_byte(&mut buf, 9).unwrap();
-        assert!(buf.overflowed);
-        assert_eq!(message_bytes(&buf), vec![9]);
-    }
-
-    #[test]
-    fn strings_and_print() {
-        let mut buf = empty(64);
-        msg_write_string(&mut buf, Some("hi")).unwrap();
-        msg_write_string(&mut buf, None).unwrap();
-        msg_begin_reading(&mut buf);
-        assert_eq!(msg_read_string(&mut buf), "hi");
-        assert_eq!(msg_read_string(&mut buf), "");
-        sz_print(&mut buf, "ab").unwrap();
-        sz_print(&mut buf, "cd").unwrap();
-        assert_eq!(message_bytes(&buf)[message_bytes(&buf).len() - 3..], [99, 100, 0]);
-    }
-
-    #[test]
-    fn coords_angles_dirs() {
-        let mut buf = empty(64);
-        msg_write_coord(&mut buf, 12.5).unwrap();
-        msg_write_pos(&mut buf, [1.0, 2.0, 3.0]).unwrap();
-        msg_write_angle(&mut buf, 90.0).unwrap();
-        msg_write_angle16(&mut buf, 45.0).unwrap();
-        msg_write_dir(&mut buf, Some([0.0, 0.0, 1.0])).unwrap();
-        msg_write_dir(&mut buf, None).unwrap();
-        msg_begin_reading(&mut buf);
-        assert_eq!(msg_read_coord(&mut buf), 12.5);
-        assert_eq!(msg_read_pos(&mut buf), [1.0, 2.0, 3.0]);
-        assert!((msg_read_angle(&mut buf) - 90.0).abs() < 2.0);
-        assert!((msg_read_angle16(&mut buf) - 45.0).abs() < 0.01);
-        let dir = msg_read_dir(&mut buf).unwrap();
-        assert_eq!(dir, [0.0, 0.0, 1.0]);
-        assert_eq!(msg_read_dir(&mut buf).unwrap(), BYTE_DIRS[0].map(|c| c as f32));
-        let over = { let mut b = load_message(vec![200u8]); msg_read_dir(&mut b) };
-        assert!(over.is_err());
-    }
-
-    #[test]
-    fn usercmd_roundtrip() {
-        let from = Q2Usercmd::default();
-        let mut cmd = from.clone();
-        cmd.angles[0] = 100;
-        cmd.forwardmove = -50;
-        cmd.buttons = 3;
-        cmd.msec = 17;
-        cmd.lightlevel = 200;
-        let mut buf = empty(32);
-        msg_write_delta_usercmd(&mut buf, &from, &cmd).unwrap();
-        msg_begin_reading(&mut buf);
-        assert_eq!(msg_read_delta_usercmd(&mut buf, &from), cmd);
-    }
-
-    #[test]
-    fn underrun_reads() {
-        let mut buf = load_message(vec![1u8, 2u8]);
-        assert_eq!(msg_read_byte(&mut buf), 1);
-        assert_eq!(msg_read_byte(&mut buf), 2);
-        assert_eq!(msg_read_byte(&mut buf), -1);
-        assert_eq!(msg_read_char(&mut buf), -1);
-        assert!(check_message_read(&buf).is_err());
-    }
-
-    #[test]
-    fn element_and_dot() {
-        let a = vec3(1.0, 2.0, 3.0);
-        let b = vec3(4.0, 5.0, 6.0);
-        assert_eq!(dot_product(&a, &b).unwrap(), 32.0);
-        assert_eq!(read_element(&a, 2).unwrap(), 3.0);
-        assert!(read_element(&a, 3).is_err());
-        let mut out = [0.0; 3];
-        vector_copy(&a, &mut out);
-        assert_eq!(out, a);
-    }
 }

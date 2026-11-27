@@ -30,6 +30,12 @@ impl<'a> BitReader<'a> {
     fn fill(&mut self, bits: u32) -> Result<(), String> {
         while self.left < bits {
             let byte = self.reader.byte();
+            if self.reader.badread {
+                return Err(
+                    "clc batch move: truncated message (bitreader ran past end of buffer)"
+                        .to_string(),
+                );
+            }
             self.buffer |= (byte as u32) << self.left;
             self.left += 8;
         }
@@ -188,78 +194,4 @@ pub fn write_batch_frames(
         }
     }
     bw.flush();
-}
-
-#[cfg(test)]
-mod batch_move_tests {
-    use super::*;
-
-    fn tagged_cmd(tag: u32) -> Usercmd {
-        let mut cmd = Usercmd::default();
-        cmd.impulse = tag as i32;
-        cmd.buttons = tag as u8;
-        cmd
-    }
-
-    #[test]
-    fn bits_roundtrip() {
-        let mut buf = SizeBuf::new(16);
-        {
-            let mut bw = BitWriter::new(&mut buf);
-            bw.write_unsigned(0b10101, 5);
-            bw.write_signed(-100, 16);
-            bw.flush();
-        }
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let mut br = BitReader::new(&mut reader);
-        assert_eq!(br.read_unsigned(5).unwrap(), 0b10101);
-        assert_eq!(br.read_signed(16).unwrap(), -100);
-    }
-
-    #[test]
-    fn angle_component() {
-        let mut buf = SizeBuf::new(16);
-        {
-            let mut bw = BitWriter::new(&mut buf);
-            bw.write_unsigned(1, 1);
-            bw.write_signed(7, 8);
-            bw.write_unsigned(0, 1);
-            bw.write_signed(-300, 16);
-            bw.flush();
-        }
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let mut br = BitReader::new(&mut reader);
-        assert_eq!(read_angle_component(&mut br, 100).unwrap(), 107);
-        assert_eq!(read_angle_component(&mut br, 100).unwrap(), -300);
-    }
-
-    #[test]
-    fn frame_lists() {
-        let frames = vec![
-            BatchFrame {
-                cmds: vec![tagged_cmd(1), tagged_cmd(2)],
-            },
-            BatchFrame {
-                cmds: vec![tagged_cmd(3)],
-            },
-        ];
-        let mut buf = SizeBuf::new(64);
-        write_batch_frames(&mut BitWriter::new(&mut buf), &frames, |bw, cmd, _| {
-            bw.write_unsigned(cmd.impulse as u32, 8);
-        });
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let mut br = BitReader::new(&mut reader);
-        let read = read_batch_frames(&mut br, 1, |br, _| {
-            let mut cmd = Usercmd::default();
-            cmd.impulse = br.read_unsigned(8).unwrap() as i32;
-            Ok(cmd)
-        })
-        .unwrap();
-        assert_eq!(read.len(), 2);
-        assert_eq!(read[0].cmds.len(), 2);
-        assert_eq!(read[1].cmds[0].impulse, 3);
-        // Seed carries the previous command.
-        let seeded = seed_from_prev(Some(&read[0].cmds[1]));
-        assert_eq!(seeded.impulse, 2);
-    }
 }

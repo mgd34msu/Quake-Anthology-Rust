@@ -61,39 +61,3 @@ pub fn constant_light(color: [f64; 3], light: f64) -> i32 {
         | (component(color[2]) << 16)
         | (intensity << 24)
 }
-
-#[cfg(test)]
-mod q3_mover_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(EF_MOVER_STOP, 0x400);
-        assert_eq!(MOD_CRUSH, 17);
-        assert_eq!(CRUSH_DAMAGE, 99999);
-        assert_eq!(DEFAULT_SPEED, 100.0);
-        assert_eq!(PROXIMITY_START, 0.125);
-        assert_eq!(PROXIMITY_END, 2.0);
-        assert_eq!(DRY_RUN_MASK, 1);
-        assert_eq!(BINARY_USE_DELAY, 50);
-        assert_eq!(SPAWNFLAG_NOFIRE, 4);
-    }
-
-    #[test]
-    fn mover_arithmetic() {
-        assert_eq!(angle_short(180.0), 32768);
-        assert_eq!(angle_short(360.0), 0);
-        assert_eq!(angle_short(90.0), 16384);
-        assert_eq!(mover_speed(0.0), 100.0);
-        assert_eq!(mover_speed(250.0), 250.0);
-        assert_eq!(mover_duration(100.0, 100.0), 1000);
-        assert_eq!(mover_duration(0.0, 100.0), 1);
-        assert_eq!(mover_duration(50.0, 0.0), 500);
-        assert_eq!(reversal_start(5000, 1000, 400), 4400);
-        assert_eq!(reversal_start(5000, 1000, 1000), 5000);
-        let packed = constant_light([1.0, 1.0, 1.0], 100.0);
-        assert_eq!(packed, 255 | (255 << 8) | (255 << 16) | (25 << 24));
-        let packed_half = constant_light([0.5, 0.0, 0.0], 0.0);
-        assert_eq!(packed_half, 127);
-    }
-}

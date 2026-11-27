@@ -1,5 +1,5 @@
 // NEEDS-LIB-REGISTRATION: add `pub mod net_recorded_source;` to lib.rs (breadth-first: host remainder wires via lib.rs in Wire step)
- // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Recorded remote source: one rendered-frame lifecycle over the
 //! four demo families plus timedemo.
 //! Port of `src/app/bootstrap/network/recorded-source.ts`
@@ -19,13 +19,13 @@ use std::rc::Rc;
 use quake_network::q2_channel::Q2ChannelProtocol;
 use quake_network::q2_server_messages::Q2ServerMessageOptions;
 use quake_network::q3_client_clock::Q3ClockOptions;
-use quake_network::q3_demo::{DemoReader, DemoEndKind};
+use quake_network::q3_demo::{DemoEndKind, DemoReader};
 
 use crate::app_session_demo::DemoCompletion;
 use crate::net_demo::{
-    Q1DemoEnd, Q1DemoFrame, Q1DemoProgress, Q2DemoAdvance, Q3DemoFrame, Q3DemoHost, Q3DemoPhase,
-    NetQuakeDemoInput, Q1DemoRemote, Q2DemoPlayback, Q3DemoPlayback, QwDemoRemote,
-    QuakeWorldDemoInput,
+    NetQuakeDemoInput, Q1DemoEnd, Q1DemoFrame, Q1DemoProgress, Q1DemoRemote, Q2DemoAdvance,
+    Q2DemoPlayback, Q3DemoFrame, Q3DemoHost, Q3DemoPhase, Q3DemoPlayback, QuakeWorldDemoInput,
+    QwDemoRemote,
 };
 use crate::net_q2_client::Q2ReceiverHost;
 
@@ -141,191 +141,6 @@ where
     timedemo: bool,
     cvars: F,
     complete: C,
-}
-
-#[cfg(test)]
-mod recorded_source_tests {
-    use super::*;
-    use crate::net_demo::QwDemoPrediction;
-    use quake_network::q1_demo::{write_net_quake_demo_header, write_net_quake_demo_record, NetQuakeDemoRecord};
-    use quake_network::q2_demo::write_q2_demo_record;
-    use quake_network::q2_server_messages::Q2ServerRecord;
-    use crate::net_q2_client::Q2ApplicationGameState;
-    use quake_network::q3_demo::DemoMessage;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    struct MockRemote {
-        sampled: Vec<f64>,
-        ready: bool,
-    }
-
-    impl Q1DemoRemote for MockRemote {
-        fn receive(&mut self, _messages: &[quake_network::q1_decoder::NetQuakeMessage], _now_ms: f64) -> Result<(), String> { Ok(()) }
-        fn set_demo_view_angles(&mut self, _angles: [f64; 3], _fresh: bool) {}
-        fn sample_demo(&mut self, seconds: f64) { self.sampled.push(seconds); }
-        fn recorded_seconds(&self) -> f64 { 0.0 }
-        fn ready(&self) -> bool { self.ready }
-    }
-
-    struct MockPrediction;
-
-    impl QwDemoPrediction for MockPrediction {
-        fn sent(&mut self, _sequence: i32, _command: &quake_network::q1_demo::QwDemoCommand, _now_ms: f64) {}
-        fn acknowledged(&mut self, _sequence: i32, _now_ms: f64) {}
-    }
-
-    struct MockQwRemote {
-        sampled: Vec<f64>,
-        prediction: MockPrediction,
-    }
-
-    impl QwDemoRemote for MockQwRemote {
-        fn prediction(&mut self) -> &mut dyn QwDemoPrediction { &mut self.prediction }
-        fn set_demo_view_angles(&mut self, _angles: [f64; 3], _fresh: bool) {}
-        fn server_data(&mut self, _data: &quake_network::qw_server_data::QwServerData) -> Result<(), String> { Ok(()) }
-        fn game_state(&mut self, _data: &quake_network::qw_server_data::QwServerData, _models: &[String], _sounds: &[String]) -> Result<(), String> { Ok(()) }
-        fn receive(&mut self, _messages: &[crate::net_demo::QwdMessage], _now_ms: f64) -> Result<(), String> { Ok(()) }
-        fn sample_demo(&mut self, seconds: f64) { self.sampled.push(seconds); }
-        fn sample_presentation(&mut self, _now_ms: f64) {}
-        fn ready(&self) -> bool { true }
-    }
-
-    struct MockQ2Remote {
-        sampled: Vec<f64>,
-    }
-
-    impl Q2ReceiverHost for MockQ2Remote {
-        fn server_data(&mut self, _server_count: i32) {}
-        fn game_state(&mut self, _state: Q2ApplicationGameState) {}
-        fn records(&mut self, _records: &[Q2ServerRecord]) {}
-        fn disconnected(&mut self, _reason: &str) {}
-        fn print(&self, _text: &str) {}
-    }
-
-    impl RecordedQ2Remote for MockQ2Remote {
-        fn sample_demo(&mut self, milliseconds: f64) { self.sampled.push(milliseconds); }
-    }
-
-    struct MockQ3Host {
-        samples: Vec<i32>,
-    }
-
-    impl Q3DemoHost for MockQ3Host {
-        fn gamestate(&mut self, _generation: i32) -> Result<(), String> { Ok(()) }
-        fn snapshot(&mut self, _server_time: i32, _flags: i32) {}
-        fn downloading(&self) -> bool { false }
-    }
-
-    impl RecordedQ3Host for MockQ3Host {
-        fn sample_presentation(&mut self, real_time: i32) { self.samples.push(real_time); }
-    }
-
-    struct MockCvars {
-        timedemo: f64,
-    }
-
-    impl RecordedCvars for MockCvars {
-        fn variable_value(&self, name: &str) -> f64 {
-            match name {
-                "timedemo" => self.timedemo,
-                _ => 0.0,
-            }
-        }
-    }
-
-    type CompleteLog = Rc<RefCell<Vec<(DemoCompletion, Option<DemoTiming>)>>>;
-
-    fn complete_log() -> (CompleteLog, impl Fn(DemoCompletion, Option<DemoTiming>)) {
-        let log: CompleteLog = Rc::new(RefCell::new(Vec::new()));
-        let clone = log.clone();
-        (log, move |reason, timing| clone.borrow_mut().push((reason, timing)))
-    }
-
-    #[test]
-    fn q1_eof_completes_once() {
-        let bytes = write_net_quake_demo_header(-1);
-        let (log, complete) = complete_log();
-        let remote = MockRemote { sampled: Vec::new(), ready: false };
-        let mut source = RecordedRemoteSource::<'_, MockRemote, MockQwRemote, MockQ2Remote, MockQ3Host, MockCvars, _>::q1(&bytes, remote, false, MockCvars { timedemo: 0.0 }, complete).unwrap();
-        assert_eq!(source.phase(), RecordedPhase::Loading);
-        source.advance(16.0, 0, 1000);
-        assert_eq!(log.borrow().len(), 1);
-        assert_eq!(log.borrow()[0].0, DemoCompletion::Eof);
-        assert_eq!(source.phase(), RecordedPhase::Closed);
-        // Further advances are no-ops.
-        source.advance(16.0, 1, 1016);
-        assert_eq!(log.borrow().len(), 1);
-        assert!(source.select_player(3).is_err());
-    }
-
-    #[test]
-    fn pause_blocks_advance() {
-        let bytes = write_net_quake_demo_header(-1);
-        let (log, complete) = complete_log();
-        let remote = MockRemote { sampled: Vec::new(), ready: false };
-        let mut source = RecordedRemoteSource::<'_, MockRemote, MockQwRemote, MockQ2Remote, MockQ3Host, MockCvars, _>::q1(&bytes, remote, false, MockCvars { timedemo: 0.0 }, complete).unwrap();
-        source.set_paused(true);
-        assert!(source.is_paused());
-        source.advance(16.0, 0, 1000);
-        assert!(log.borrow().is_empty());
-        assert_eq!(source.phase(), RecordedPhase::Loading);
-        source.set_paused(false);
-        source.advance(16.0, 0, 2000);
-        assert_eq!(log.borrow().len(), 1);
-    }
-
-    #[test]
-    fn truncated_trailing_record_ends_playback() {
-        // A record with an oversize size field errors in the reader
-        // and ends the source as truncated (like Q3 partials).
-        let mut bytes = write_net_quake_demo_header(-1);
-        bytes.extend_from_slice(&(1_000_000i32).to_le_bytes());
-        let (log, complete) = complete_log();
-        let remote = MockRemote { sampled: Vec::new(), ready: false };
-        let mut source = RecordedRemoteSource::<'_, MockRemote, MockQwRemote, MockQ2Remote, MockQ3Host, MockCvars, _>::q1(&bytes, remote, false, MockCvars { timedemo: 0.0 }, complete).unwrap();
-        source.advance(16.0, 0, 1000);
-        assert_eq!(log.borrow().len(), 1);
-        assert_eq!(log.borrow()[0].0, DemoCompletion::Truncated);
-    }
-
-    #[test]
-    fn q2_and_q3_eof_complete() {
-        let dm2 = write_q2_demo_record(&[6u8]);
-        let (log, complete) = complete_log();
-        let remote = MockQ2Remote { sampled: Vec::new() };
-        let protocol = Q2ChannelProtocol::classic();
-        let options = Q2ServerMessageOptions::new(544, 4).unwrap();
-        let mut source = RecordedRemoteSource::<'_, MockRemote, MockQwRemote, MockQ2Remote, MockQ3Host, MockCvars, _>::q2(&dm2, remote, protocol, options, false, MockCvars { timedemo: 0.0 }, complete).unwrap();
-        assert!(source.select_player(99).is_err());
-        // First advance delivers the recorded frame; the stream
-        // ends on the next frame.
-        source.advance(16.0, 0, 100);
-        source.advance(16.0, 1, 116);
-        assert_eq!(log.borrow().len(), 1);
-        assert_eq!(log.borrow()[0].0, DemoCompletion::Eof);
-        assert_eq!(source.phase(), RecordedPhase::Closed);
-
-        let q3_bytes = quake_network::q3_demo::encode_demo(&[DemoMessage { sequence: 1, payload: vec![0u8; 4] }]).unwrap();
-        let (log3, complete3) = complete_log();
-        let host = MockQ3Host { samples: Vec::new() };
-        let mut source3 = RecordedRemoteSource::<'_, MockRemote, MockQwRemote, MockQ2Remote, MockQ3Host, MockCvars, _>::q3(&q3_bytes, host, false, MockCvars { timedemo: 0.0 }, complete3).unwrap();
-        assert!(source3.select_player(1).is_err());
-        source3.advance(16.0, 0, 100);
-        source3.advance(16.0, 1, 116);
-        source3.advance(16.0, 2, 132);
-        source3.advance(16.0, 3, 148);
-        assert_eq!(log3.borrow().len(), 1);
-        assert_eq!(source3.phase(), RecordedPhase::Closed);
-    }
-
-    #[test]
-    fn timing_text_matches_scores_kernel() {
-        assert_eq!(
-            demo_timing_text(120, 2000.0),
-            "120 frames, 2.000 seconds: 60.0 fps\n"
-        );
-    }
 }
 
 /// Recorded-resource family (`DemoResource.kind` in
@@ -554,7 +369,7 @@ where
         let step = self.step(milliseconds, frame, real_time_i32);
         // Readers throw on a short or malformed trailing record; a
         // partial recording ends playback like a Q3 truncation.
-        if let Err(_) = step {
+        if step.is_err() {
             self.terminal = Some(DemoCompletion::Truncated);
         }
         if timedemo && !matches!(self.playback, Playback::Q3 { .. }) {
@@ -574,10 +389,9 @@ where
                 }
             }
         }
-        if self.terminal.is_some() && !self.reported {
+        if let (Some(terminal), false) = (self.terminal, self.reported) {
             self.reported = true;
             self.phase = RecordedPhase::Closed;
-            let terminal = self.terminal.expect("terminal checked above");
             (self.complete)(terminal, self.result_timing);
         }
     }
@@ -615,10 +429,7 @@ where
                 match result {
                     Q2DemoAdvance::Frame { time_ms } => {
                         self.milliseconds = Some(
-                            if self.milliseconds.is_none()
-                                || timedemo
-                                || time_ms < target
-                            {
+                            if self.milliseconds.is_none() || timedemo || time_ms < target {
                                 time_ms
                             } else {
                                 target

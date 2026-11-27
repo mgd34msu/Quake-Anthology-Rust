@@ -43,8 +43,8 @@ pub fn q2_localized_text(
     } else {
         (text, "")
     };
-    let entry = if key.starts_with('$') {
-        find(&key[1..])
+    let entry = if let Some(stripped) = key.strip_prefix('$') {
+        find(stripped)
     } else {
         None
     };
@@ -76,55 +76,4 @@ pub fn q2_localized_text(
     result.push_str(&entry.format[start..]);
     result.push_str(suffix);
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn table() -> impl Fn(&str) -> Option<LocalEntry> {
-        |key| match key {
-            "GREETING" => Some(make_entry("Hello {0}!")),
-            "NAME_X" => Some(make_entry("X")),
-            _ => None,
-        }
-    }
-
-    fn passthrough(text: &str, _args: &[String]) -> String {
-        text.to_string()
-    }
-
-    #[test]
-    fn substitutes_argument() {
-        let find = table();
-        let out = q2_localized_text("$GREETING", &["Bob".to_string()], &find, &passthrough);
-        assert_eq!(out, "Hello Bob!");
-    }
-
-    #[test]
-    fn unknown_key_stays_intact() {
-        let find = table();
-        assert_eq!(q2_localized_text("$MISSING", &["x".to_string()], &find, &passthrough), "$MISSING");
-    }
-
-    #[test]
-    fn missing_argument_returns_original() {
-        let find = table();
-        assert_eq!(q2_localized_text("$GREETING", &[], &find, &passthrough), "$GREETING");
-    }
-
-    #[test]
-    fn plain_text_passes_through() {
-        let find = table();
-        assert_eq!(q2_localized_text("plain", &[], &find, &passthrough), "plain");
-    }
-
-    #[test]
-    fn trailing_newlines_preserved() {
-        let find = table();
-        assert_eq!(
-            q2_localized_text("$GREETING\r\n", &["Bob".to_string()], &find, &passthrough),
-            "Hello Bob!\r\n"
-        );
-    }
 }

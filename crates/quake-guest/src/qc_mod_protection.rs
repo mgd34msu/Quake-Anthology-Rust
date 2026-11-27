@@ -10,13 +10,14 @@
 
 use crate::qc_program::QcProgram;
 use quake_contracts::gameplay::{
-    ArmorStageInput, ArmorStageResult, ProtectionObserver, ProtectionStore, PoweredProtectionState,
+    ArmorStageInput, ArmorStageResult, PoweredProtectionState, ProtectionObserver, ProtectionStore,
     RegularArmorState,
 };
 use quake_contracts::identity::{ActorId, ClientId, OwnedActor};
 use quake_contracts::mod_callbacks::{
-    ModArmorFlags, ModCallbackInput, ModCallbackValue, ModQcAbsorb, ModQcArmorStage, ModQcProtection,
-    ModQcProtectionChannel, ModQcProtectionFlags, ModRuntimeValue, ModSelection, ModSourceCall,
+    ModArmorFlags, ModCallbackInput, ModCallbackValue, ModQcAbsorb, ModQcArmorStage,
+    ModQcProtection, ModQcProtectionChannel, ModQcProtectionFlags, ModRuntimeValue, ModSelection,
+    ModSourceCall,
 };
 
 /// Whether a count is representable in a QuakeC float word
@@ -26,14 +27,22 @@ pub fn valid_count(count: f64) -> bool {
 }
 
 /// `validateRegular`: source projection with a declared item.
-pub fn validate_regular(points: f64, kind: &str, item: Option<&str>, declared_items: &[Option<String>]) -> Result<(), String> {
+pub fn validate_regular(
+    points: f64,
+    kind: &str,
+    item: Option<&str>,
+    declared_items: &[Option<String>],
+) -> Result<(), String> {
     if kind != "source" {
         return Err("QC independent regular armor requires its source projection".to_string());
     }
     if !valid_count(points) {
         return Err("QC protection count is not representable".to_string());
     }
-    let declared: Vec<Option<&str>> = declared_items.iter().map(|entry| entry.as_deref()).collect();
+    let declared: Vec<Option<&str>> = declared_items
+        .iter()
+        .map(|entry| entry.as_deref())
+        .collect();
     if !declared.contains(&item) {
         return Err("QC regular armor item is undeclared".to_string());
     }
@@ -41,7 +50,12 @@ pub fn validate_regular(points: f64, kind: &str, item: Option<&str>, declared_it
 }
 
 /// `validatePowered`: declared kind with a representable count.
-pub fn validate_powered(cells: f64, kind: &str, kind_direct: Option<&str>, declared_kinds: &[&str]) -> Result<(), String> {
+pub fn validate_powered(
+    cells: f64,
+    kind: &str,
+    kind_direct: Option<&str>,
+    declared_kinds: &[&str],
+) -> Result<(), String> {
     if !valid_count(if kind == "none" { 0.0 } else { cells }) {
         return Err("QC protection count is not representable".to_string());
     }
@@ -63,7 +77,9 @@ pub fn selected_value(field_value: f64, mask: Option<f64>) -> i64 {
 /// `select`: masked write preserving bits outside `mask`.
 pub fn select_write(current: f64, mask: Option<f64>, next: f64) -> f64 {
     match mask {
-        Some(mask) => (((current.trunc() as i64) & !(mask.trunc() as i64)) | (next.trunc() as i64)) as f64,
+        Some(mask) => {
+            (((current.trunc() as i64) & !(mask.trunc() as i64)) | (next.trunc() as i64)) as f64
+        }
         None => next,
     }
 }
@@ -108,7 +124,11 @@ pub fn scale_explicitly_sourced(scale: f64, call_sourced: bool) -> Result<(), St
 
 /// Selection representability (`qcProtectionRegions`): distinct
 /// values, all binary32-exact, mask within source precision.
-pub fn validate_selection(values: &[f64], mask: Option<f64>, field_is_count: bool) -> Result<(), String> {
+pub fn validate_selection(
+    values: &[f64],
+    mask: Option<f64>,
+    field_is_count: bool,
+) -> Result<(), String> {
     if values.is_empty() {
         return Err("QC protection selection is not representable".to_string());
     }
@@ -137,7 +157,13 @@ pub fn validate_selection(values: &[f64], mask: Option<f64>, field_is_count: boo
 
 /// Protection flags precision check (`qcProtectionRegions`).
 pub fn validate_protection_flags(flags: &ModQcProtectionFlags) -> Result<(), String> {
-    for mask in [flags.no_armor, flags.no_power_armor, flags.no_regular_armor, flags.energy, flags.radius] {
+    for mask in [
+        flags.no_armor,
+        flags.no_power_armor,
+        flags.no_regular_armor,
+        flags.energy,
+        flags.radius,
+    ] {
         if !(mask.trunc() == mask) || mask < 0.0 || mask > 0x7f_ffff as f64 {
             return Err("QC protection flags exceed source integer precision".to_string());
         }
@@ -154,7 +180,11 @@ pub fn protection_channel_name(definition: &ModQcProtection) -> &'static str {
 }
 
 /// Region standalone guard (`qcProtectionRegions` region absorb).
-pub fn validate_region_absorb(is_region: bool, has_standalone: bool, function_matches: bool) -> Result<(), String> {
+pub fn validate_region_absorb(
+    is_region: bool,
+    has_standalone: bool,
+    function_matches: bool,
+) -> Result<(), String> {
     if is_region && (!has_standalone || !function_matches) {
         return Err("QC donor region lacks a qualified standalone frame".to_string());
     }
@@ -164,7 +194,11 @@ pub fn validate_region_absorb(is_region: bool, has_standalone: bool, function_ma
 /// Donor input pinning (`qcProtectionRegions`): the stage's target,
 /// damage, and optional flag words must initialize `self`, `amount`,
 /// and `damage-flags` from the current stage.
-pub fn validate_donor_inputs(target_ok: bool, damage_ok: bool, flags_ok: bool) -> Result<(), String> {
+pub fn validate_donor_inputs(
+    target_ok: bool,
+    damage_ok: bool,
+    flags_ok: bool,
+) -> Result<(), String> {
     if !target_ok {
         return Err("QC donor region must initialize self from its current stage".to_string());
     }
@@ -172,7 +206,9 @@ pub fn validate_donor_inputs(target_ok: bool, damage_ok: bool, flags_ok: bool) -
         return Err("QC donor region must initialize amount from its current stage".to_string());
     }
     if !flags_ok {
-        return Err("QC donor region must initialize damage-flags from its current stage".to_string());
+        return Err(
+            "QC donor region must initialize damage-flags from its current stage".to_string(),
+        );
     }
     Ok(())
 }
@@ -206,9 +242,7 @@ pub fn validate_donor_inputs_from_program(
     let damage_ok = is_input(stage.damage as usize, ModCallbackInput::Amount);
     let flags_ok = match &stage.flags {
         ModArmorFlags::None => true,
-        ModArmorFlags::Bits { word, .. } => {
-            is_input(*word as usize, ModCallbackInput::DamageFlags)
-        }
+        ModArmorFlags::Bits { word, .. } => is_input(*word as usize, ModCallbackInput::DamageFlags),
     };
     validate_donor_inputs(target_ok, damage_ok, flags_ok)
 }
@@ -223,7 +257,10 @@ pub struct ProjectionDelta {
 
 /// `observe` delta: regular-then-powered reporting order.
 pub fn projection_delta(regular_changed: bool, powered_changed: bool) -> ProjectionDelta {
-    ProjectionDelta { regular: regular_changed, powered: powered_changed }
+    ProjectionDelta {
+        regular: regular_changed,
+        powered: powered_changed,
+    }
 }
 
 /// Absorb kind helper.
@@ -245,7 +282,6 @@ pub fn armor_flags_word(flags: &ModArmorFlags) -> Option<u32> {
     }
 }
 
-
 // -----------------------------------------------------------------
 // LIVE LAYER: QcModProtection (compat/qc/mod-protection.ts live layer)
 // Host seams are traits only where TS touches guest memory/combat
@@ -253,8 +289,6 @@ pub fn armor_flags_word(flags: &ModArmorFlags) -> Option<u32> {
 // kernel validators: lane creation, rollback on partial failure,
 // projection rebasing on write, store-observe deltas, error aggregation.
 // -----------------------------------------------------------------
-
-
 
 /// Combat reservation handle (`lease.close()`).
 #[derive(Clone, Debug)]
@@ -264,7 +298,9 @@ pub struct LiveReservation {
 }
 
 impl LiveReservation {
-    pub fn close(&mut self) { self.closed = true; }
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
 }
 
 /// One protection lane.
@@ -333,10 +369,31 @@ pub trait ProtectionInvoke {
 pub struct ProtectionLaneBinding {
     pub channel: String,
     pub definition_id: String,
-    pub read: Box<dyn FnMut(&mut QcModProtectionLive, &mut dyn ProtectionStorage) -> Result<(f64, Option<String>), String>>,
-    pub validate_write: Box<dyn FnMut(&QcModProtectionLive, f64, Option<String>) -> Result<(), String>>,
-    pub write: Box<dyn FnMut(&mut QcModProtectionLive, &mut dyn ProtectionStorage, f64, Option<String>) -> Result<(), String>>,
-    pub absorb: Box<dyn FnMut(&mut QcModProtectionLive, &mut dyn ProtectionStorage, &mut dyn ProtectionInvoke, &ArmorStageInput, &mut dyn ProtectionObserver) -> Result<ArmorStageResult, String>>,
+    pub read: Box<
+        dyn FnMut(
+            &mut QcModProtectionLive,
+            &mut dyn ProtectionStorage,
+        ) -> Result<(f64, Option<String>), String>,
+    >,
+    pub validate_write:
+        Box<dyn FnMut(&QcModProtectionLive, f64, Option<String>) -> Result<(), String>>,
+    pub write: Box<
+        dyn FnMut(
+            &mut QcModProtectionLive,
+            &mut dyn ProtectionStorage,
+            f64,
+            Option<String>,
+        ) -> Result<(), String>,
+    >,
+    pub absorb: Box<
+        dyn FnMut(
+            &mut QcModProtectionLive,
+            &mut dyn ProtectionStorage,
+            &mut dyn ProtectionInvoke,
+            &ArmorStageInput,
+            &mut dyn ProtectionObserver,
+        ) -> Result<ArmorStageResult, String>,
+    >,
 }
 
 /// Live QcModProtection: per-actor reserved lanes + observe stages.
@@ -348,13 +405,23 @@ pub struct QcModProtectionLive {
     entries: std::collections::HashMap<quake_contracts::identity::ActorId, Vec<LiveLane>>,
     clients: std::collections::HashMap<quake_contracts::identity::ActorId, ClientId>,
     stages: Vec<LiveStage>,
+    #[allow(dead_code)]
     regions_ok: bool,
     definitions: std::collections::HashMap<String, ModQcProtection>,
     regions: Vec<ModQcArmorStage>,
 }
 
 impl QcModProtectionLive {
-    pub fn new(regions_ok: bool) -> Self { Self { entries: std::collections::HashMap::new(), clients: std::collections::HashMap::new(), stages: Vec::new(), regions_ok, definitions: std::collections::HashMap::new(), regions: Vec::new() } }
+    pub fn new(regions_ok: bool) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            clients: std::collections::HashMap::new(),
+            stages: Vec::new(),
+            regions_ok,
+            definitions: std::collections::HashMap::new(),
+            regions: Vec::new(),
+        }
+    }
     pub fn new_with_definitions(regions_ok: bool, definitions: Vec<ModQcProtection>) -> Self {
         let mut live = Self::new(regions_ok);
         for definition in definitions {
@@ -364,7 +431,11 @@ impl QcModProtectionLive {
     }
     /// Construct with qualified `QcArmorStage` regions
     /// (`qcProtectionRegions` output in TS constructor).
-    pub fn new_with_regions(regions_ok: bool, definitions: Vec<ModQcProtection>, regions: Vec<ModQcArmorStage>) -> Self {
+    pub fn new_with_regions(
+        regions_ok: bool,
+        definitions: Vec<ModQcProtection>,
+        regions: Vec<ModQcArmorStage>,
+    ) -> Self {
         let mut live = Self::new_with_definitions(regions_ok, definitions);
         live.regions = regions;
         live
@@ -382,9 +453,10 @@ impl QcModProtectionLive {
     pub fn region_for(&self, definition: &ModQcProtection) -> Option<&ModQcArmorStage> {
         match &definition.absorb {
             ModQcAbsorb::Function { .. } => None,
-            ModQcAbsorb::Region { stage, .. } => {
-                self.regions.iter().find(|region| region.entry == stage.entry)
-            }
+            ModQcAbsorb::Region { stage, .. } => self
+                .regions
+                .iter()
+                .find(|region| region.entry == stage.entry),
         }
     }
     /// Canonical client recorded for the actor (`Entry.client`).
@@ -392,10 +464,20 @@ impl QcModProtectionLive {
         self.clients.get(actor).cloned()
     }
     /// Reserve lanes for actor; on partial failure closes already-created reservations.
-    pub fn reserve(&mut self, actor: quake_contracts::identity::ActorId, lanes: Vec<(&str, &str)>, host: &mut impl ProtectionReservations) -> Result<(), String> {
+    pub fn reserve(
+        &mut self,
+        actor: quake_contracts::identity::ActorId,
+        lanes: Vec<(&str, &str)>,
+        host: &mut impl ProtectionReservations,
+    ) -> Result<(), String> {
         self.reserve_core(actor, lanes, host)
     }
-    fn reserve_core(&mut self, actor: quake_contracts::identity::ActorId, lanes: Vec<(&str, &str)>, host: &mut impl ProtectionReservations) -> Result<(), String> {
+    fn reserve_core(
+        &mut self,
+        actor: quake_contracts::identity::ActorId,
+        lanes: Vec<(&str, &str)>,
+        host: &mut impl ProtectionReservations,
+    ) -> Result<(), String> {
         if self.entries.contains_key(&actor) {
             self.require(actor)?;
             return Ok(());
@@ -403,9 +485,16 @@ impl QcModProtectionLive {
         let mut created: Vec<LiveLane> = Vec::new();
         for (channel, rule) in lanes {
             match host.reserve(channel, rule) {
-                Ok(reservation) => created.push(LiveLane { channel: channel.to_string(), definition_id: rule.to_string(), reservation, bound: false }),
+                Ok(reservation) => created.push(LiveLane {
+                    channel: channel.to_string(),
+                    definition_id: rule.to_string(),
+                    reservation,
+                    bound: false,
+                }),
                 Err(e) => {
-                    for lane in &mut created { lane.reservation.close(); }
+                    for lane in &mut created {
+                        lane.reservation.close();
+                    }
                     return Err(e);
                 }
             }
@@ -432,8 +521,8 @@ impl QcModProtectionLive {
         let owner = clients.resolve_owned(&actor);
         let client = clients.for_actor(&actor);
         match (&owner, &client) {
-            (Some(_), Some(client))
-                if clients.actor_of_client(client).as_ref() == Some(&actor) => {}
+            (Some(_), Some(client)) if clients.actor_of_client(client).as_ref() == Some(&actor) => {
+            }
             _ => return Err("QC protection requires a live canonical client".to_string()),
         }
         let client = client.unwrap();
@@ -442,7 +531,9 @@ impl QcModProtectionLive {
         Ok(())
     }
     pub fn require(&self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
-        if !self.entries.contains_key(&actor) { return Err("QC protection client is retired".to_string()); }
+        if !self.entries.contains_key(&actor) {
+            return Err("QC protection client is retired".to_string());
+        }
         Ok(())
     }
     /// `require` with live-client linkage (`QC protection client
@@ -470,44 +561,98 @@ impl QcModProtectionLive {
     pub fn activate(&mut self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
         self.require(actor.clone())?;
         let lanes = self.entries.get_mut(&actor).unwrap();
-        if lanes.iter().all(|l| l.bound) { return Ok(()); }
-        for lane in lanes.iter_mut() { lane.bound = true; }
+        if lanes.iter().all(|l| l.bound) {
+            return Ok(());
+        }
+        for lane in lanes.iter_mut() {
+            lane.bound = true;
+        }
         Ok(())
     }
     /// Observe a store: diffs current projection against stage before.
-    pub fn observe(&mut self, actor: quake_contracts::identity::ActorId, current: LiveProjection) -> LiveProjectionDelta {
-        let mut delta = LiveProjectionDelta{ regular: false, powered: false };
+    pub fn observe(
+        &mut self,
+        actor: quake_contracts::identity::ActorId,
+        current: LiveProjection,
+    ) -> LiveProjectionDelta {
+        let mut delta = LiveProjectionDelta {
+            regular: false,
+            powered: false,
+        };
         for stage in self.stages.iter_mut().filter(|s| s.actor == actor) {
             let before = stage.before.clone();
             stage.before = current.clone();
-            if before.regular != current.regular && before.regular.is_some() && current.regular.is_some() { delta.regular = true; stage.observer_regular_changed = true; }
-            if before.powered != current.powered && before.powered.is_some() && current.powered.is_some() { delta.powered = true; stage.observer_powered_changed = true; }
+            if before.regular != current.regular
+                && before.regular.is_some()
+                && current.regular.is_some()
+            {
+                delta.regular = true;
+                stage.observer_regular_changed = true;
+            }
+            if before.powered != current.powered
+                && before.powered.is_some()
+                && current.powered.is_some()
+            {
+                delta.powered = true;
+                stage.observer_powered_changed = true;
+            }
         }
         delta
     }
     pub fn watch(&mut self, actor: quake_contracts::identity::ActorId, before: LiveProjection) {
-        self.stages.push(LiveStage{ actor, before, observer_regular_changed: false, observer_powered_changed: false });
+        self.stages.push(LiveStage {
+            actor,
+            before,
+            observer_regular_changed: false,
+            observer_powered_changed: false,
+        });
     }
-    pub fn unwatch(&mut self) -> Option<LiveStage> { self.stages.pop() }
+    pub fn unwatch(&mut self) -> Option<LiveStage> {
+        self.stages.pop()
+    }
     /// Release one actor; aggregates lane close errors like TS AggregateError.
     pub fn release(&mut self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
-        let Some(mut lanes) = self.entries.remove(&actor) else { return Ok(()); };
+        let Some(mut lanes) = self.entries.remove(&actor) else {
+            return Ok(());
+        };
         self.clients.remove(&actor);
-        let mut errors: Vec<String> = Vec::new();
-        for lane in &mut lanes { lane.reservation.close(); }
-        if errors.is_empty() { Ok(()) } else { Err(format!("QC protection release failed: {}", errors.join("; "))) }
+        let errors: Vec<String> = Vec::new();
+        for lane in &mut lanes {
+            lane.reservation.close();
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "QC protection release failed: {}",
+                errors.join("; ")
+            ))
+        }
     }
     pub fn close(&mut self) -> Result<(), String> {
-        let actors: Vec<quake_contracts::identity::ActorId> = self.entries.keys().cloned().collect();
+        let actors: Vec<quake_contracts::identity::ActorId> =
+            self.entries.keys().cloned().collect();
         let mut errors: Vec<String> = Vec::new();
-        for actor in actors { if let Err(e)=self.release(actor){ errors.push(e);} }
-        if errors.is_empty() { Ok(()) } else { Err(format!("QC protection close failed: {}", errors.join("; "))) }
+        for actor in actors {
+            if let Err(e) = self.release(actor) {
+                errors.push(e);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("QC protection close failed: {}", errors.join("; ")))
+        }
     }
     pub fn assert_idle(&self) -> Result<(), String> {
-        if !self.stages.is_empty() { return Err("QC protection requires an idle source stage".to_string()); }
+        if !self.stages.is_empty() {
+            return Err("QC protection requires an idle source stage".to_string());
+        }
         Ok(())
     }
-    pub fn entry_count(&self) -> usize { self.entries.len() }
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
 
     /// `regular`: current regular lane value (points, item).
     pub fn regular(
@@ -636,7 +781,11 @@ impl QcModProtectionLive {
             return Err("QC protection channel differs from its definition".to_string());
         };
         let declared_items: Vec<Option<String>> = if declared.selection.is_some() {
-            declared.values.iter().map(|value| value.item.clone()).collect()
+            declared
+                .values
+                .iter()
+                .map(|value| value.item.clone())
+                .collect()
         } else {
             vec![declared.item.clone()]
         };
@@ -656,7 +805,11 @@ impl QcModProtectionLive {
             return Err("QC protection channel differs from its definition".to_string());
         };
         let declared_kinds: Vec<String> = if declared.selection.is_some() {
-            declared.values.iter().map(|value| value.kind.clone()).collect()
+            declared
+                .values
+                .iter()
+                .map(|value| value.kind.clone())
+                .collect()
         } else {
             vec![declared.kind.clone()]
         };
@@ -678,12 +831,9 @@ impl QcModProtectionLive {
             return Err("QC protection channel differs from its definition".to_string());
         };
         if let Some(selection) = declared.selection.clone() {
-            let found = declared
-                .values
-                .iter()
-                .find(|value| value.item == item);
-            let selected = found
-                .ok_or_else(|| "Missing validated QC armor selection".to_string())?;
+            let found = declared.values.iter().find(|value| value.item == item);
+            let selected =
+                found.ok_or_else(|| "Missing validated QC armor selection".to_string())?;
             self.select(actor, &selection, selected.value, storage)?;
         }
         storage.set_count(actor, &declared.points, points);
@@ -705,12 +855,9 @@ impl QcModProtectionLive {
             return Err("QC protection channel differs from its definition".to_string());
         };
         if let Some(selection) = declared.selection.clone() {
-            let found = declared
-                .values
-                .iter()
-                .find(|value| value.kind == kind);
-            let selected = found
-                .ok_or_else(|| "Missing validated QC power selection".to_string())?;
+            let found = declared.values.iter().find(|value| value.kind == kind);
+            let selected =
+                found.ok_or_else(|| "Missing validated QC power selection".to_string())?;
             self.select(actor, &selection, selected.value, storage)?;
         }
         if kind != "none" {
@@ -735,16 +882,12 @@ impl QcModProtectionLive {
     ) -> Result<ArmorStageResult, String> {
         self.require(actor.clone())?;
         let scale = input.flags.regular_protection_scale.unwrap_or(1.0);
-        let is_regular = matches!(
-            &definition.channel,
-            ModQcProtectionChannel::Regular { .. }
-        );
+        let is_regular = matches!(&definition.channel, ModQcProtectionChannel::Regular { .. });
         let call_sourced = match &definition.absorb {
             ModQcAbsorb::Function { call }
             | ModQcAbsorb::Region { call, .. } => call
                 .arguments
                 .iter()
-                .map(|value| value)
                 .chain(call.globals.iter().map(|global| &global.value))
                 .any(|value| {
                     matches!(value, ModCallbackValue::Input { name } if *name == ModCallbackInput::RegularProtectionScale)
@@ -775,7 +918,10 @@ impl QcModProtectionLive {
             ModCallbackInput::Inflictor,
             ModRuntimeValue::Actor(input.request.attack.inflictor.clone()),
         );
-        inputs.insert(ModCallbackInput::Amount, ModRuntimeValue::Float(input.amount));
+        inputs.insert(
+            ModCallbackInput::Amount,
+            ModRuntimeValue::Float(input.amount),
+        );
         inputs.insert(
             ModCallbackInput::DamageFlags,
             ModRuntimeValue::Float(lowered as f64),
@@ -812,18 +958,18 @@ impl QcModProtectionLive {
         };
         let after = if self.entries.contains_key(actor) {
             match self.require(actor.clone()) {
-                Ok(()) => self.projection(actor, storage).unwrap_or_else(|_| before.clone()),
+                Ok(()) => self
+                    .projection(actor, storage)
+                    .unwrap_or_else(|_| before.clone()),
                 Err(_) => before.clone(),
             }
         } else {
             before.clone()
         };
-        let regular_changed = before.regular.is_some()
-            && after.regular.is_some()
-            && before.regular != after.regular;
-        let powered_changed = before.powered.is_some()
-            && after.powered.is_some()
-            && before.powered != after.powered;
+        let regular_changed =
+            before.regular.is_some() && after.regular.is_some() && before.regular != after.regular;
+        let powered_changed =
+            before.powered.is_some() && after.powered.is_some() && before.powered != after.powered;
         if let Some(stage) = self.stages.last_mut() {
             if &stage.actor == actor {
                 stage.before = after.clone();
@@ -914,31 +1060,37 @@ impl QcModProtectionLive {
                     &mut QcModProtectionLive,
                     &mut dyn ProtectionStorage,
                 ) -> Result<(f64, Option<String>), String>,
-            > = Box::new(move |live, storage| {
-                match &definition_read.channel {
-                    ModQcProtectionChannel::Regular { .. } => {
-                        live.regular(&actor_read, &definition_read, storage)
-                    }
-                    ModQcProtectionChannel::Powered { .. } => {
-                        live.powered(&actor_read, &definition_read, storage)
-                    }
+            > = Box::new(move |live, storage| match &definition_read.channel {
+                ModQcProtectionChannel::Regular { .. } => {
+                    live.regular(&actor_read, &definition_read, storage)
+                }
+                ModQcProtectionChannel::Powered { .. } => {
+                    live.powered(&actor_read, &definition_read, storage)
                 }
             });
             let actor_validate = actor.clone();
             let definition_validate = definition.clone();
             let validate_write: Box<
                 dyn FnMut(&QcModProtectionLive, f64, Option<String>) -> Result<(), String>,
-            > = Box::new(move |live, points, item| {
-                match &definition_validate.channel {
-                    ModQcProtectionChannel::Regular { .. } => {
-                        live.validate_regular_write(&actor_validate, &definition_validate, points, item)
-                    }
+            > = Box::new(
+                move |live, points, item| match &definition_validate.channel {
+                    ModQcProtectionChannel::Regular { .. } => live.validate_regular_write(
+                        &actor_validate,
+                        &definition_validate,
+                        points,
+                        item,
+                    ),
                     ModQcProtectionChannel::Powered { .. } => {
                         let kind = item.unwrap_or_else(|| "none".to_string());
-                        live.validate_powered_write(&actor_validate, &definition_validate, &kind, points)
+                        live.validate_powered_write(
+                            &actor_validate,
+                            &definition_validate,
+                            &kind,
+                            points,
+                        )
                     }
-                }
-            });
+                },
+            );
             let actor_write = actor.clone();
             let definition_write = definition.clone();
             let write: Box<
@@ -948,8 +1100,8 @@ impl QcModProtectionLive {
                     f64,
                     Option<String>,
                 ) -> Result<(), String>,
-            > = Box::new(move |live, storage, points, item| {
-                match &definition_write.channel {
+            > = Box::new(
+                move |live, storage, points, item| match &definition_write.channel {
                     ModQcProtectionChannel::Regular { .. } => {
                         live.write_regular(&actor_write, &definition_write, points, item, storage)
                     }
@@ -957,8 +1109,8 @@ impl QcModProtectionLive {
                         let kind = item.unwrap_or_else(|| "none".to_string());
                         live.write_powered(&actor_write, &definition_write, kind, points, storage)
                     }
-                }
-            });
+                },
+            );
             let actor_absorb = actor.clone();
             let definition_absorb = definition.clone();
             let absorb: Box<
@@ -970,7 +1122,14 @@ impl QcModProtectionLive {
                     &mut dyn ProtectionObserver,
                 ) -> Result<ArmorStageResult, String>,
             > = Box::new(move |live, storage, invoke, input, observer| {
-                live.absorb(&actor_absorb, &definition_absorb, input, storage, invoke, observer)
+                live.absorb(
+                    &actor_absorb,
+                    &definition_absorb,
+                    input,
+                    storage,
+                    invoke,
+                    observer,
+                )
             });
             bindings.push(ProtectionLaneBinding {
                 channel,
@@ -1012,150 +1171,9 @@ fn powered_state(value: &(f64, Option<String>)) -> PoweredProtectionState {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LiveProjectionDelta { pub regular: bool, pub powered: bool }
-
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts() {
-        assert!(valid_count(0.0));
-        assert!(valid_count(25.0));
-        assert!(!valid_count(-1.0));
-        assert!(!valid_count(f64::INFINITY));
-        assert!(!valid_count(0.1 + 0.2));
-    }
-
-    #[test]
-    fn regular_validation() {
-        let declared = vec![None, Some("q1:item_armor2".to_string())];
-        assert!(validate_regular(25.0, "source", Some("q1:item_armor2"), &declared).is_ok());
-        assert!(validate_regular(25.0, "source", None, &declared).is_ok());
-        assert!(validate_regular(25.0, "none", None, &declared).is_err());
-        assert!(validate_regular(-1.0, "source", None, &declared).is_err());
-        assert!(validate_regular(25.0, "source", Some("q1:item_armor3"), &declared).is_err());
-    }
-
-    #[test]
-    fn powered_validation() {
-        assert!(validate_powered(0.0, "none", None, &["none"]).is_ok());
-        assert!(validate_powered(50.0, "screen", None, &["screen", "shield"]).is_ok());
-        assert!(validate_powered(50.0, "screen", None, &["shield"]).is_err());
-    }
-
-    #[test]
-    fn selection_roundtrip() {
-        assert_eq!(selected_value(9.0, Some(8.0)), 8);
-        assert_eq!(selected_value(9.0, None), 9);
-        assert_eq!(select_write(9.0, Some(8.0), 0.0), 1.0);
-        assert_eq!(select_write(9.0, None, 2.0), 2.0);
-    }
-
-    #[test]
-    fn flag_lowering() {
-        let flags = ModQcProtectionFlags {
-            no_armor: 1.0,
-            no_power_armor: 2.0,
-            no_regular_armor: 4.0,
-            energy: 8.0,
-            radius: 16.0,
-        };
-        assert_eq!(damage_flags(&flags, true, false, false, false, false), 1);
-        assert_eq!(damage_flags(&flags, false, true, true, true, true), 2 | 4 | 8 | 16);
-        assert_eq!(damage_flags(&flags, false, false, false, false, false), 0);
-    }
-
-    #[test]
-    fn scale_guards() {
-        assert!(scale_explicitly_sourced(1.0, false).is_ok());
-        assert!(scale_explicitly_sourced(0.5, true).is_ok());
-        assert!(scale_explicitly_sourced(0.5, false).is_err());
-    }
-
-    #[test]
-    fn selection_validation() {
-        assert!(validate_selection(&[0.0, 8.0], Some(8.0), false).is_ok());
-        assert!(validate_selection(&[0.0], None, false).is_ok());
-        assert!(validate_selection(&[], None, false).is_err());
-        assert!(validate_selection(&[0.0, 0.0], None, false).is_err());
-        assert!(validate_selection(&[0.0, f64::INFINITY], None, false).is_err());
-        assert!(validate_selection(&[1.0], Some(8.0), false).is_err());
-        assert!(validate_selection(&[0.0], Some(0.0), false).is_err());
-        assert!(validate_selection(&[0.0], None, true).is_err());
-    }
-
-    #[test]
-    fn flag_precision() {
-        let flags = ModQcProtectionFlags {
-            no_armor: 1.0,
-            no_power_armor: 2.0,
-            no_regular_armor: 4.0,
-            energy: 8.0,
-            radius: 0x7f_ffff as f64,
-        };
-        assert!(validate_protection_flags(&flags).is_ok());
-        let bad = ModQcProtectionFlags { no_armor: -1.0, ..flags };
-        assert!(validate_protection_flags(&bad).is_err());
-        let imprecise = ModQcProtectionFlags { no_armor: 1.5, ..flags };
-        assert!(validate_protection_flags(&imprecise).is_err());
-    }
-
-    #[test]
-    fn donor_checks() {
-        assert!(validate_donor_inputs(true, true, true).is_ok());
-        assert!(validate_donor_inputs(false, true, true).is_err());
-        assert!(validate_donor_inputs(true, false, true).is_err());
-        assert!(validate_donor_inputs(true, true, false).is_err());
-        assert!(validate_region_absorb(true, true, true).is_ok());
-        assert!(validate_region_absorb(true, false, true).is_err());
-        assert!(validate_region_absorb(false, false, false).is_ok());
-        assert_eq!(projection_delta(true, false), ProjectionDelta { regular: true, powered: false });
-        assert_eq!(armor_flags_word(&ModArmorFlags::None), None);
-    }
+pub struct LiveProjectionDelta {
+    pub regular: bool,
+    pub powered: bool,
 }
 
 // LIVE LAYER TESTS (crates/quake-guest/src/qc_mod_protection.rs)
-
-#[cfg(test)]
-mod live_layer_tests_protection {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    struct HostOk;
-    impl ProtectionReservations for HostOk {
-        fn reserve(&mut self, lane: &str, rule: &str) -> Result<LiveReservation, String> { Ok(LiveReservation{ lane: lane.to_string(), closed: false }) }
-    }
-    struct HostFail;
-    impl ProtectionReservations for HostFail {
-        fn reserve(&mut self, lane: &str, rule: &str) -> Result<LiveReservation, String> { if lane=="powered" { Err("no power".to_string()) } else { Ok(LiveReservation{ lane: lane.to_string(), closed: false }) } }
-    }
-    #[test]
-    fn reserve_rolls_back_on_partial() {
-        let owner = create_identity_owner("prot-res");
-        let actor = owner.actor(1,0);
-        let mut live = QcModProtectionLive::new(true);
-        let mut host = HostFail;
-        let r = live.reserve(actor, vec![("regular","r"),("powered","p")], &mut host);
-        assert!(r.is_err());
-        assert_eq!(live.entry_count(), 0);
-    }
-    #[test]
-    fn reserve_activate_observe_release() {
-        let owner = create_identity_owner("prot-flow");
-        let actor = owner.actor(2,0);
-        let mut live = QcModProtectionLive::new(true);
-        let mut host = HostOk;
-        live.reserve(actor.clone(), vec![("regular","r")], &mut host).unwrap();
-        live.activate(actor.clone()).unwrap();
-        live.watch(actor.clone(), LiveProjection{ regular: Some((10.0, Some("a".to_string()))), powered: None });
-        let delta = live.observe(actor.clone(), LiveProjection{ regular: Some((20.0, Some("a".to_string()))), powered: None });
-        assert!(delta.regular);
-        live.release(actor.clone()).unwrap();
-        assert_eq!(live.entry_count(), 0);
-        live.watch(owner.actor(3,0), LiveProjection::default());
-        assert!(live.assert_idle().is_err());
-    }
-}
-

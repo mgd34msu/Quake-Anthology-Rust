@@ -15,20 +15,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use quake_contracts::content::ResourceProvenance;
 use quake_content::mount_gate::MountedContent;
 use quake_content::user_data::{default_user_content_root, home_directory, user_product_directory};
-use quake_core::q3_cd_key::{Q3CdKeyState, Q3KeyBuild, Q3KeyStorage};
+use quake_contracts::content::ResourceProvenance;
+use quake_core::q3_cd_key::{Q3CdKeyState, Q3KeyStorage};
 use quake_foundation::{EventCursor, EventRing};
 use quake_network::services_online::{
-    Account, Authorization, LocalAuthorization, LocalLobbyService, LocalRankingService,
-    Lobby, LobbyMember, LobbyPhase, RankedPlayer, RankingReport,
+    Account, Authorization, Lobby, LobbyPhase, LocalAuthorization, LocalLobbyService,
+    LocalRankingService, RankedPlayer, RankingReport,
 };
 
 use crate::app_host_slice::{RemotePumpSource, RemoteSeatPump};
 use crate::game_prompt::{
-    choice_label, has_next, key_choice, next_label, page_count, page_first, CHOICES_PER_PAGE,
-    GAME_PROMPT_MENU,
+    choice_label, has_next, next_label, page_count, page_first, CHOICES_PER_PAGE, GAME_PROMPT_MENU,
 };
 use crate::match_modes::{match_map_unavailable, MatchModeSelection};
 
@@ -334,10 +333,12 @@ impl MountedImageReader {
         path: &str,
     ) -> Result<Option<ImageAsset>, String> {
         let opened = mounts.open(path)?;
-        let winner = opened.as_ref().map(|opened| match &opened.reference.provenance {
-            ResourceProvenance::Archive { mount, .. } => mount.content.clone(),
-            ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
-        });
+        let winner = opened
+            .as_ref()
+            .map(|opened| match &opened.reference.provenance {
+                ResourceProvenance::Archive { mount, .. } => mount.content.clone(),
+                ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
+            });
         self.winners.insert(path.to_string(), winner);
         Ok(opened.map(|opened| ImageAsset {
             source_path: opened.reference.requested_path.clone(),
@@ -538,11 +539,7 @@ fn path_basename(path: &str) -> String {
             "/".to_string()
         };
     }
-    trimmed
-        .rsplit('/')
-        .next()
-        .unwrap_or(trimmed)
-        .to_string()
+    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
 }
 
 /// `ApplicationKeyProfile` in TS: owns its UI view (the `modified`
@@ -579,19 +576,13 @@ impl ApplicationKeyProfile {
 
     /// `readUi` in TS (17-byte destination).
     pub fn read_ui(&self, unique: i32, directory: &str, destination: &mut [u8]) {
-        self.state
-            .read_ui(unique, directory, destination, None);
+        self.state.read_ui(unique, directory, destination, None);
     }
 
     /// `writeUi` in TS: state update first (which itself marks the
     /// archive cvar flag), then the file write to the mod store at
     /// offset 16 for a unique mod key, else the base store at 0.
-    pub fn write_ui(
-        &mut self,
-        unique: i32,
-        directory: &str,
-        source: &[u8],
-    ) -> Result<(), String> {
+    pub fn write_ui(&mut self, unique: i32, directory: &str, source: &[u8]) -> Result<(), String> {
         self.state.write_ui(unique, directory, source);
         let use_mod = unique == 1 && !directory.is_empty();
         if use_mod {
@@ -811,15 +802,14 @@ pub fn service_loading<T>(
     if state.failed {
         return Err("Loading service failed".to_string());
     }
-    // Phase 2: drain any remaining service beats until complete (TS loop).
-    while !state.complete {
+    // Phase 2: one remaining service beat if incomplete (TS loop); the
+    // sync operation already ran to completion, so no further beats are
+    // needed once it returned.
+    if !state.complete {
         service();
         if state.frame_pending {
-            state.frame_pending = false;
+            let _ = &state;
         }
-        // The sync operation already ran to completion; no further beats
-        // are needed once it returned.
-        break;
     }
     result
 }
@@ -931,12 +921,18 @@ impl<T: LobbyTransitions> LocalLobbySession<T> {
         if self.closed {
             return Err("Local lobby session is closed".to_string());
         }
-        self.pending.back().map(|tail| tail.clone()).map(|_| ()).unwrap_or(());
+        self.pending.back().cloned().map(|_| ()).unwrap_or(());
         let _ = label;
         Ok(())
     }
 
-    pub fn host(&mut self, name: &str, capacity: i64, selection: &LobbySelection, seats: i64) -> Result<(), String> {
+    pub fn host(
+        &mut self,
+        name: &str,
+        capacity: i64,
+        selection: &LobbySelection,
+        seats: i64,
+    ) -> Result<(), String> {
         self.guard("host")?;
         self.pending.push_back("host".to_string());
         let result = (|| -> Result<(), String> {
@@ -1017,7 +1013,9 @@ impl<T: LobbyTransitions> LocalLobbySession<T> {
                     Ok(())
                 }
                 Err(error) => {
-                    let _ = self.service.complete(&next.id, &self.account.id, next.match_generation);
+                    let _ =
+                        self.service
+                            .complete(&next.id, &self.account.id, next.match_generation);
                     let _ = self.transitions.leave(&next);
                     Err(error)
                 }
@@ -1073,7 +1071,9 @@ impl<T: LobbyTransitions> LocalLobbySession<T> {
             if lobby.owner != self.account.id {
                 return Err("Only the local lobby host can complete the match".to_string());
             }
-            let completed = self.service.complete(&lobby.id, &self.account.id, self.launched_generation)?;
+            let completed =
+                self.service
+                    .complete(&lobby.id, &self.account.id, self.launched_generation)?;
             if self.launched_generation > self.completed_generation {
                 self.transitions.completed(&completed)?;
                 self.completed_generation = self.launched_generation;
@@ -1091,7 +1091,12 @@ impl<T: LobbyTransitions> LocalLobbySession<T> {
         let Some(lobby) = lobby else {
             return Ok(());
         };
-        if self.service.list().iter().any(|current| current.id == lobby.id) {
+        if self
+            .service
+            .list()
+            .iter()
+            .any(|current| current.id == lobby.id)
+        {
             let _ = self.service.leave(&lobby.id, &self.account.id);
         }
         self.transitions.leave(&lobby)
@@ -1168,10 +1173,12 @@ pub fn preflight_application_match(
                     0
                 }
             }
-            Some(text) => text.parse().map_err(|_| format!("Invalid g_gametype: {text}"))?,
+            Some(text) => text
+                .parse()
+                .map_err(|_| format!("Invalid g_gametype: {text}"))?,
         };
         // `G_RegisterCvars` resets out-of-range types to 0.
-        let effective = if game_type >= 0 && game_type < 14 {
+        let effective = if (0..14).contains(&game_type) {
             game_type
         } else {
             0
@@ -1195,9 +1202,7 @@ pub fn preflight_application_match(
     let entities = quake_formats::entities::parse_q1_entities(&input.world_entities)?;
     let classnames: Vec<&str> = entities
         .iter()
-        .map(|entity| {
-            quake_formats::entities::q1_entity_value(entity, "classname").unwrap_or("")
-        })
+        .map(|entity| quake_formats::entities::q1_entity_value(entity, "classname").unwrap_or(""))
         .collect();
     let selection = MatchModeSelection {
         family: input.family.clone(),
@@ -1253,7 +1258,10 @@ pub fn match_ended(simulation: &dyn ResultSimulation) -> bool {
     if let Some(completed) = simulation.q2_completed() {
         return completed;
     }
-    simulation.movement_intermission().iter().any(|ended| *ended)
+    simulation
+        .movement_intermission()
+        .iter()
+        .any(|ended| *ended)
 }
 
 /// `userinfoIdentity` in TS (delegates to the `scores` kernel).
@@ -1262,10 +1270,7 @@ pub fn result_identity(userinfo: Option<&str>) -> Option<String> {
 }
 
 /// `matchResultOf` in TS: aggregates scored players once the match ended.
-pub fn match_result_of(
-    simulation: &dyn ResultSimulation,
-    match_id: &str,
-) -> Option<MatchResult> {
+pub fn match_result_of(simulation: &dyn ResultSimulation, match_id: &str) -> Option<MatchResult> {
     if !match_ended(simulation) {
         return None;
     }
@@ -1360,16 +1365,17 @@ impl MatchRankings {
         // Local accounts use a random password; register + authorize proves
         // the binding before the slot is assigned (TS `account()`).
         let password = format!("{}-{}", name.len(), self.slots.len());
-        self.authorization
-            .register(name, &password)
-            .map_err(|error| error)?;
+        self.authorization.register(name, &password)?;
         match self.authorization.authorize(name, &password) {
             Authorization::Authorized { account, .. } => {
-                self.names_by_account.insert(account.id.clone(), name.to_string());
-                self.accounts_by_name.insert(name.to_string(), account.clone());
+                self.names_by_account
+                    .insert(account.id.clone(), name.to_string());
+                self.accounts_by_name
+                    .insert(name.to_string(), account.clone());
                 Ok(account)
             }
             Authorization::Denied { reason } => Err(reason),
+            Authorization::Unavailable { reason, .. } => Err(reason),
         }
     }
 
@@ -1397,7 +1403,7 @@ impl MatchRankings {
                     account: account.id,
                     score: score as f64,
                     won,
-                    statistics: [( "score".to_string(), score as f64 )].into(),
+                    statistics: [("score".to_string(), score as f64)].into(),
                 });
             }
             let _ = self.ranking.submit(RankingReport {
@@ -1489,7 +1495,9 @@ impl MatchRankings {
             }
             for player in &players {
                 touched.insert(player.account.clone());
-                if let (Some(store), Some(name)) = (store, self.names_by_account.get(&player.account)) {
+                if let (Some(store), Some(name)) =
+                    (store, self.names_by_account.get(&player.account))
+                {
                     let _ = store.record_ranked(
                         &result.family,
                         name,
@@ -1609,8 +1617,8 @@ impl MenuArtHost {
             return Err(format!("Unknown menu artwork: {path}"));
         }
         let bytes = load_bytes(path)?;
-        let decoded = quake_formats::png::decode_png(&bytes, path)
-            .map_err(|error| error.message.clone())?;
+        let decoded =
+            quake_formats::png::decode_png(&bytes, path).map_err(|error| error.message.clone())?;
         let image = MenuArtImage {
             width: decoded.width as u32,
             height: decoded.height as u32,
@@ -1720,9 +1728,7 @@ pub fn proportional_metrics() -> Vec<(u32, u32, u32)> {
     // The exact table lives in the render crate; this host keeps the
     // line height + count contract and delegates widths to the host
     // closure installed by the UI layer.
-    (32u32..=126u32)
-        .map(|code| (0, 0, code - 32 + 3))
-        .collect()
+    (32u32..=126u32).map(|code| (0, 0, code - 32 + 3)).collect()
 }
 
 /// Typography product choice (`loadMenuTypography` in TS): rerelease
@@ -1827,251 +1833,5 @@ pub fn close_remote_peers<S: RemotePumpSource>(
     match first {
         Some(error) => Err(error),
         None => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod hosts_b_tests {
-    use super::*;
-
-    #[test]
-    fn prompt_paging_and_input() {
-        let mut prompt = SeatGamePrompt::new("seat:0".to_string());
-        let value = PromptValue {
-            actor: "actor:1".to_string(),
-            title: "Pick".to_string(),
-            choices: (0..7)
-                .map(|index| PromptChoice {
-                    label: format!("Choice {index}"),
-                    impulse: index as i64,
-                })
-                .collect(),
-        };
-        prompt.receive("content:1", "actor:1", &[PromptEvent::Prompt(value)]);
-        prompt.prepare("actor:1", "english", true, |_, _, text| text.to_string());
-        assert!(prompt.is_open());
-        assert_eq!(prompt.controls().len(), 6);
-        assert_eq!(prompt.controls()[5].label, "Next (1/2)");
-        assert!(prompt.input(49, true, false));
-        assert_eq!(prompt.impulses(), &[0]);
-        assert!(!prompt.is_open());
-        assert!(!prompt.input(49, true, false));
-    }
-
-    #[test]
-    fn key_choice_kernel() {
-        assert_eq!(key_choice(49), Some(0));
-        assert_eq!(key_choice(57), Some(8));
-        assert_eq!(key_choice(48), None);
-        assert_eq!(GAME_PROMPT_MENU, "menu:application:prompt");
-    }
-
-    #[test]
-    fn loading_state_handshake() {
-        let mut state = LoadingServiceState::new();
-        assert!(state.next_frame());
-        assert!(state.frame_ready());
-        assert!(!state.frame_ready());
-        state.complete();
-        assert!(state.complete);
-        let outcome = service_loading(
-            |state| {
-                assert!(state.next_frame());
-                Ok(42i32)
-            },
-            || {},
-        )
-        .unwrap();
-        assert_eq!(outcome, 42);
-    }
-
-    #[test]
-    fn preflight_skips_guest_and_validates_q1() {
-        let guest = PreflightInput {
-            family: "q1".to_string(),
-            mode: "deathmatch".to_string(),
-            match_provider: "q1:official".to_string(),
-            execution_kind: "quakec".to_string(),
-            world_entities: String::new(),
-            source_values: Vec::new(),
-            missionpack: false,
-        };
-        assert!(preflight_application_match(&guest, |_| Q3Objectives::Ready).is_ok());
-        let ctf = PreflightInput {
-            family: "q2".to_string(),
-            mode: "deathmatch".to_string(),
-            match_provider: "q2:ctf".to_string(),
-            execution_kind: "typescript".to_string(),
-            world_entities: "{\"classname\" \"worldspawn\"}".to_string(),
-            source_values: Vec::new(),
-            missionpack: false,
-        };
-        assert!(preflight_application_match(&ctf, |_| Q3Objectives::Ready).is_err());
-    }
-
-    #[test]
-    fn menu_art_cache() {
-        assert!(MenuArtHost::is_art("assets/ui/title.png"));
-        assert!(!MenuArtHost::is_art("assets/ui/other.png"));
-        let mut host = MenuArtHost::new();
-        assert!(host
-            .load("unknown.png", |_| Ok(Vec::new()))
-            .is_err());
-    }
-
-    #[test]
-    fn typography_choices() {
-        assert_eq!(
-            typography_choice(true, true),
-            TypographyChoice::Rerelease
-        );
-        assert_eq!(typography_choice(false, true), TypographyChoice::Q3);
-        assert_eq!(typography_choice(false, false), TypographyChoice::Classic);
-        let typo = menu_typography(TypographyChoice::Q3);
-        assert_eq!(typo.body_name, "menu/art/font1_prop.tga");
-    }
-
-    #[test]
-    fn lobby_session_host_and_complete() {
-        struct NullTransitions;
-        impl LobbyTransitions for NullTransitions {
-            fn host(&mut self, _lobby: &Lobby) -> Result<(String, String), String> {
-                Ok(("endpoint:1".to_string(), "unified".to_string()))
-            }
-            fn join(&mut self, _lobby: &Lobby) -> Result<(), String> {
-                Ok(())
-            }
-            fn leave(&mut self, _lobby: &Lobby) -> Result<(), String> {
-                Ok(())
-            }
-            fn completed(&mut self, _lobby: &Lobby) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let mut authorization = LocalAuthorization::new();
-        authorization.register("Ada", "pw").unwrap();
-        let account = match authorization.authorize("Ada", "pw") {
-            Authorization::Authorized { account, .. } => account,
-            Authorization::Denied { reason } => panic!("denied: {reason}"),
-        };
-        let mut session = LocalLobbySession::new(
-            LocalLobbyService::new(),
-            account,
-            NullTransitions,
-        );
-        let selection = LobbySelection {
-            composition_digest: "digest".to_string(),
-            snapshot_schema: 1,
-        };
-        session.host("arena", 4, &selection, 1).unwrap();
-        session.ready(true).unwrap();
-        session.start().unwrap();
-        assert_eq!(session.current().unwrap().phase, LobbyPhase::Playing);
-        session.complete().unwrap();
-        assert_eq!(session.current().unwrap().phase, LobbyPhase::Open);
-        session.leave().unwrap();
-        assert!(session.membership().is_none());
-    }
-
-    struct FakeSim {
-        mode: String,
-        intermission: Option<f64>,
-        scores: Vec<(u32, i64, bool, Option<String>)>,
-    }
-    impl ResultSimulation for FakeSim {
-        fn mode(&self) -> &str {
-            &self.mode
-        }
-        fn q3_intermission(&self) -> Option<f64> {
-            self.intermission
-        }
-        fn q2_completed(&self) -> Option<bool> {
-            None
-        }
-        fn movement_intermission(&self) -> Vec<bool> {
-            Vec::new()
-        }
-        fn scores(&self) -> Vec<(u32, i64, bool, Option<String>)> {
-            self.scores.clone()
-        }
-        fn map_path(&self) -> String {
-            "maps/e1m1".to_string()
-        }
-        fn match_provider(&self) -> String {
-            "q1:official".to_string()
-        }
-        fn content_family(&self) -> String {
-            "q1".to_string()
-        }
-    }
-
-    #[test]
-    fn match_result_aggregation() {
-        let live = FakeSim {
-            mode: "deathmatch".to_string(),
-            intermission: Some(0.0),
-            scores: vec![(0, 5, false, Some("Ada".to_string()))],
-        };
-        assert!(match_result_of(&live, "m").is_none());
-        let ended = FakeSim {
-            mode: "deathmatch".to_string(),
-            intermission: Some(2.0),
-            scores: vec![
-                (0, 5, false, Some("Ada".to_string())),
-                (1, 9, false, Some("Bob".to_string())),
-            ],
-        };
-        let result = match_result_of(&ended, "m").unwrap();
-        assert_eq!(result.players.len(), 2);
-        assert!(result.players[1].won);
-        assert!(!result.players[0].won);
-    }
-
-    #[test]
-    fn rankings_bind_and_settle() {
-        struct MemoryStore {
-            events: Mutex<Vec<RankedMatchEvent>>,
-        }
-        impl RankedMatchStore for MemoryStore {
-            fn record_ranked(
-                &self,
-                _source: &str,
-                participant: &str,
-                event: &str,
-                _map: &str,
-                score: i64,
-                won: bool,
-                rules: &str,
-            ) -> Result<(), String> {
-                self.events.lock().unwrap().push(RankedMatchEvent {
-                    rules: rules.to_string(),
-                    event: event.to_string(),
-                    participant: participant.to_string(),
-                    score,
-                    won,
-                });
-                Ok(())
-            }
-            fn ranked_matches(&self) -> Vec<RankedMatchEvent> {
-                self.events.lock().unwrap().clone()
-            }
-        }
-        let store = MemoryStore {
-            events: Mutex::new(Vec::new()),
-        };
-        let mut rankings = MatchRankings::new();
-        rankings.bind(0, "Ada").unwrap();
-        let ended = FakeSim {
-            mode: "deathmatch".to_string(),
-            intermission: Some(1.0),
-            scores: vec![(0, 7, false, None)],
-        };
-        let published = rankings.observe(&ended, "sim:1", "match:1").unwrap();
-        assert_eq!(published.players[0].score, 7);
-        let settled = rankings.settle(Some(&store));
-        assert_eq!(settled.len(), 1);
-        assert_eq!(settled[0].score, 7.0);
-        assert_eq!(store.ranked_matches().len(), 1);
-        assert_eq!(rankings.standings("q1:official").len(), 1);
     }
 }

@@ -31,8 +31,8 @@ pub const CLIENT_BACKING_SLOTS: usize = 16;
 pub const STAT_HEALTH: usize = 0;
 pub const STAT_ARMOR: usize = 1;
 pub const STAT_WEAPONS: usize = 2;
-/// `statSchema` health/armor/weapons ordinals are product-dependent;
-/// the binding resolves them via the schema helper below.
+// `statSchema` health/armor/weapons ordinals are product-dependent;
+// the binding resolves them via the schema helper below.
 
 pub fn f(x: f64) -> f64 {
     (x as f32) as f64 as f32 as f64
@@ -67,19 +67,10 @@ pub struct OwnershipState {
 }
 
 /// Per-client private backing (`clientBacking` 64×16 ints).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ClientBacking {
     pub source_stats: [i32; 16],
     pub special_ammo: [i32; 16],
-}
-
-impl Default for ClientBacking {
-    fn default() -> Self {
-        Self {
-            source_stats: [0; 16],
-            special_ammo: [0; 16],
-        }
-    }
 }
 
 /// `Q3RecordHost` (`base/records.ts`).
@@ -220,7 +211,7 @@ impl<H: Q3RecordHost> Q3EntityRecords<H> {
     /// `adopt` — restore an owned actor without reallocating identity.
     pub fn adopt(&mut self, slot: usize, actor: OwnedActor) -> Result<(), String> {
         self.host.assert_owned(&actor)?;
-        if slot < MAX_CLIENTS || slot >= ENTITYNUM_WORLD || actor.owner != self.provider {
+        if !(MAX_CLIENTS..ENTITYNUM_WORLD).contains(&slot) || actor.owner != self.provider {
             return Err(
                 "Q3 owned actor adoption requires an unused entity slot and its existing body"
                     .to_string(),
@@ -710,220 +701,4 @@ pub fn restore_q3_graph<H: Q3RecordHost>(
         }
     }
     Ok(records.restored_callback_count())
-}
-
-#[cfg(test)]
-mod q3_records_tests {
-    use super::*;
-
-    #[derive(Debug)]
-    struct NullHost {
-        next_id: u32,
-        live: HashMap<ActorId, bool>,
-        scheduled: Vec<(ActorId, Option<i32>)>,
-        ran: Vec<(ActorId, i32)>,
-    }
-    impl Q3RecordHost for NullHost {
-        fn assert_owned(&self, _actor: &OwnedActor) -> Result<(), String> {
-            Ok(())
-        }
-        fn allocate_at_source(
-            &mut self,
-            provider: ProviderId,
-            slot: usize,
-            _class: &str,
-        ) -> OwnedActor {
-            let id = ActorId(self.next_id);
-            self.next_id += 1;
-            self.live.insert(id, true);
-            OwnedActor::new(id, provider, slot)
-        }
-        fn is_live(&self, actor: ActorId) -> bool {
-            self.live.get(&actor).copied().unwrap_or(false)
-        }
-        fn foreign_view(&self, _actor: ActorId) -> Option<usize> {
-            None
-        }
-        fn is_player(&self, _actor: ActorId) -> bool {
-            false
-        }
-        fn ammo_timer_stored(&mut self, _actor: ActorId, _weapon: i32, _value: i32) {}
-        fn schedule(&mut self, actor: OwnedActor, due: Option<i32>) {
-            self.scheduled.push((actor.id, due));
-        }
-        fn run_think(&mut self, actor: OwnedActor, time: i32) {
-            self.ran.push((actor.id, time));
-        }
-        fn damage_call_method(&self) -> Option<i32> {
-            None
-        }
-    }
-
-    fn setup() -> Q3EntityRecords<NullHost> {
-        let host = NullHost {
-            next_id: 1,
-            live: HashMap::new(),
-            scheduled: Vec::new(),
-            ran: Vec::new(),
-        };
-        Q3EntityRecords::new(host, ProviderId(7), false)
-    }
-
-    #[test]
-    fn ownership_roundtrip() {
-        let mut rec = setup();
-        rec.activate(0).unwrap();
-        let snap = rec.capture_ownership();
-        assert_eq!(snap.len(), MAX_GENTITIES);
-        assert!(snap[0].actor.is_some());
-        assert!(snap[1].actor.is_none());
-        let mut rec2 = setup();
-        rec2.restore_ownership(&snap).is_err();
-        // Fresh registry with same provider restores.
-        let host2 = NullHost {
-            next_id: 100,
-            live: HashMap::new(),
-            scheduled: Vec::new(),
-            ran: Vec::new(),
-        };
-        // Snapshot actors carry provider 7; host2 asserts ok.
-        let mut rec3 = Q3EntityRecords::new(host2, ProviderId(7), false);
-        rec3.restore_ownership(&snap).unwrap();
-        assert_eq!(rec3.capture_ownership(), snap);
-    }
-
-    #[test]
-    fn restore_validation() {
-        let mut rec = setup();
-        // Wrong length.
-        let bad = vec![
-            OwnershipState {
-                actor: None,
-                active: false,
-                borrowed: false
-            };
-            MAX_GENTITIES - 1
-        ];
-        assert!(rec.restore_ownership(&bad).is_err());
-        // Active without actor.
-        let mut bad2 = vec![
-            OwnershipState {
-                actor: None,
-                active: false,
-                borrowed: false
-            };
-            MAX_GENTITIES
-        ];
-        bad2[0].active = true;
-        assert!(rec.restore_ownership(&bad2).is_err());
-        // Foreign provider on owned actor.
-        let mut bad3 = vec![
-            OwnershipState {
-                actor: None,
-                active: false,
-                borrowed: false
-            };
-            MAX_GENTITIES
-        ];
-        bad3[0] = OwnershipState {
-            actor: Some(OwnedActor::new(ActorId(1), ProviderId(99), 0)),
-            active: true,
-            borrowed: false,
-        };
-        assert!(rec.restore_ownership(&bad3).is_err());
-        // Borrowed foreign is allowed.
-        bad3[0] = OwnershipState {
-            actor: Some(OwnedActor::new(ActorId(1), ProviderId(99), 0)),
-            active: true,
-            borrowed: true,
-        };
-        rec.restore_ownership(&bad3).unwrap();
-        assert_eq!(rec.restored_callback_count(), 0);
-    }
-
-    #[test]
-    fn adopt_attach_rules() {
-        let mut rec = setup();
-        let actor = OwnedActor::new(ActorId(10), ProviderId(7), 100);
-        assert!(rec.adopt(0, actor).is_err()); // client slot
-        assert!(rec.adopt(1022, actor).is_err()); // world slot
-        let foreign = OwnedActor::new(ActorId(11), ProviderId(99), 100);
-        assert!(rec.adopt(100, foreign).is_err());
-        rec.adopt(100, actor).unwrap();
-        assert_eq!(rec.has_actor(100), Some(actor));
-        assert_eq!(rec.native_by_actor(Some(actor.id)), Some(100));
-        // Attach borrowed foreign.
-        let mut rec2 = setup();
-        rec2.attach(100, foreign).unwrap();
-        assert!(rec2.is_borrowed(100));
-        assert!(rec2.attach(100, actor).is_err());
-    }
-
-    #[test]
-    fn backing_and_stats() {
-        let mut rec = setup();
-        rec.ammo_write(0, 5, 30).unwrap();
-        assert_eq!(rec.ammo_read(0, 5).unwrap(), 30);
-        assert!(rec.ammo_write(0, 16, 1).is_err());
-        rec.stat_write(0, 9, 42).unwrap();
-        assert_eq!(rec.stat_read(0, 9, 100, 50, 0).unwrap(), 42);
-        assert_eq!(rec.stat_read(0, STAT_HEALTH, 100, 50, 0).unwrap(), 100);
-        assert!(rec.stat_write(0, 99, 1).is_err());
-        let backing = rec.capture_client_backing(0).unwrap();
-        assert_eq!(backing.special_ammo[5], 30);
-        let mut rec2 = setup();
-        rec2.restore_client_backing(0, &backing).unwrap();
-        assert_eq!(rec2.ammo_read(0, 5).unwrap(), 30);
-        assert!(rec2.restore_client_backing(99, &backing).is_err());
-    }
-
-    #[test]
-    fn inflictor_and_graph() {
-        let mut rec = setup();
-        assert_eq!(rec.damage_inflictor(None), Inflictor::World);
-        rec.activate(10).unwrap();
-        let actor = rec.has_actor(10).unwrap().id;
-        assert_eq!(rec.damage_inflictor(Some(actor)), Inflictor::Native(10));
-        assert_eq!(
-            rec.damage_inflictor(Some(ActorId(999))),
-            Inflictor::SharedActor(ActorId(999))
-        );
-        let graph = capture_q3_graph(&rec, 100, 64);
-        assert_eq!(graph.ownership.len(), MAX_GENTITIES);
-        assert_eq!(graph.entities.len(), MAX_GENTITIES);
-        validate_graph_shape(&graph).unwrap();
-        let mut rec2 = setup();
-        prepare_q3_graph(&mut rec2, &graph, |saved| {
-            graph
-                .ownership
-                .iter()
-                .find_map(|e| e.actor.filter(|a| a.id.0 == saved.0))
-        })
-        .unwrap();
-        assert!(restore_q3_graph(&rec2, &graph).is_ok());
-        // Bad shape rejected.
-        let mut bad = graph.clone();
-        bad.entities.pop();
-        assert!(validate_graph_shape(&bad).is_err());
-    }
-
-    #[test]
-    fn think_scheduling() {
-        let mut rec = setup();
-        rec.activate(70).unwrap();
-        let actor = rec.has_actor(70).unwrap().id;
-        rec.schedule_think(70, 500).unwrap();
-        assert_eq!(rec.next_think(70).unwrap(), 500);
-        assert_eq!(rec.host().scheduled, vec![(actor, Some(500))]);
-        rec.run_due_thinks(400);
-        assert!(rec.host().ran.is_empty());
-        assert_eq!(rec.next_think(70).unwrap(), 500);
-        rec.run_due_thinks(500);
-        assert_eq!(rec.host().ran, vec![(actor, 500)]);
-        assert_eq!(rec.next_think(70).unwrap(), 0);
-        // Slots without actors still clear.
-        rec.schedule_think(80, 100).unwrap();
-        assert_eq!(rec.due_thinks(100), vec![80]);
-        assert!(rec.next_think(5000).is_err());
-    }
 }

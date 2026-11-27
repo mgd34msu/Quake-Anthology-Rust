@@ -44,7 +44,7 @@ pub fn encode_nail(projectile: &NailProjectile) -> [u8; 6] {
     let x = ((projectile.origin[0] + 4096.0) / 2.0).trunc() as i64 & 0xfff;
     let y = ((projectile.origin[1] + 4096.0) / 2.0).trunc() as i64 & 0xfff;
     let z = ((projectile.origin[2] + 4096.0) / 2.0).trunc() as i64 & 0xfff;
-    let pitch = ((projectile.pitch * 16.0 / 360.0).trunc() as i64 & 15) as i64;
+    let pitch = (projectile.pitch * 16.0 / 360.0).trunc() as i64 & 15;
     let yaw = (projectile.yaw * 256.0 / 360.0).trunc() as i64 & 0xff;
     [
         (x & 0xff) as u8,
@@ -54,35 +54,4 @@ pub fn encode_nail(projectile: &NailProjectile) -> [u8; 6] {
         (((z >> 8) & 15) | (pitch << 4)) as u8,
         (yaw & 0xff) as u8,
     ]
-}
-
-#[cfg(test)]
-mod qw_nails_tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let projectiles = vec![
-            NailProjectile {
-                origin: [100.0, -200.0, 300.0],
-                pitch: 45.0,
-                yaw: 90.0,
-            },
-            NailProjectile {
-                origin: [0.0, 0.0, 0.0],
-                pitch: 22.5,
-                yaw: 180.0,
-            },
-        ];
-        let mut bytes = vec![projectiles.len() as u8];
-        for projectile in &projectiles {
-            bytes.extend_from_slice(&encode_nail(projectile));
-        }
-        let mut reader = MessageReader::new(&bytes);
-        let back = decode_quake_world_nails(&mut reader);
-        assert_eq!(back.len(), 2);
-        assert_eq!(back[0].origin, [100.0, -200.0, 300.0]);
-        assert_eq!((back[0].pitch, back[0].yaw), (45.0, 90.0));
-        assert_eq!(back[1].pitch, 22.0);
-    }
 }

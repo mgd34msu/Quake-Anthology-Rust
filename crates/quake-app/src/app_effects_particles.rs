@@ -79,22 +79,38 @@ pub struct LiveEffectSound {
 
 /// Zero vector (TS `zeroVec3`).
 pub fn zero_vec() -> Vec3 {
-    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }
 }
 
 /// Component-wise add (frame cursors use it for camera origin offset).
 pub fn add_vec(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+    Vec3 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+        z: a.z + b.z,
+    }
 }
 
 /// Component-wise subtract.
 pub fn sub_vec(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+    Vec3 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+        z: a.z - b.z,
+    }
 }
 
 /// Scalar multiply (TS `scale3`).
 pub fn scale_vec(a: Vec3, scale: f32) -> Vec3 {
-    Vec3 { x: a.x * scale, y: a.y * scale, z: a.z * scale }
+    Vec3 {
+        x: a.x * scale,
+        y: a.y * scale,
+        z: a.z * scale,
+    }
 }
 
 /// Vector length.
@@ -243,6 +259,89 @@ pub struct LiveEffectFrame {
     pub sampled: Option<SampledParticles>,
 }
 
+/// Source particle system (`SourceParticles` in
+/// `src/app/bootstrap/effects/particles.ts`).
+///
+/// The concrete Q1/Q2 emission and sampling state machine lives in
+/// `app_effects_host` as [`ParticleBatcher`]; this alias exposes it
+/// under the TS name without duplicating logic. The alias covers
+/// `q1Impact`, `q1Entity`, `q1Trail`, `q1Explosion`,
+/// `q1ColorExplosion`, `q1Splash`, `q2Impact`, `q2Explosion`,
+/// `q2ColorExplosion`, `q2BerserkSlam`, `q2Steam`, `q2ForceWall`,
+/// `q2TrackerTrail`, `q2TrackerShell`, `q2Respawn`, `q2Teleport`,
+/// `q2BigTeleport`, `q2Teleporter`, `q2BlasterTrail`,
+/// `q2DiminishingTrail`, `q2Rail`, `q2Bubbles`, plus `clear` and
+/// `sample` exactly as the batcher implements them.
+pub type SourceParticles = ParticleBatcher;
+
+/// One application effect frame (`ApplicationEffectFrame` in
+/// `src/app/bootstrap/effects.ts`, the `frame(camera, ...)` leg).
+///
+/// The TS shape is `q3Admissions`, `operations`, `lights`, and
+/// `q3Lights`. This crate does not depend on the renderer, so the
+/// frame is generic over the admission, operation, and light types
+/// the host supplies; the live world fills the sampled-light legs
+/// with [`SampledLight`] and leaves admission/operation vectors to
+/// the `EffectsHost` seam (see module docs).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ApplicationEffectFrame<A = (), O = (), L = SampledLight, Q = SampledLight> {
+    /// Q3 scene admissions collected from every Q3 sub-world.
+    pub q3_admissions: Vec<A>,
+    /// Scene operations in source-submission order (statics,
+    /// particle batches, beam batches, then Q3 sub-frames).
+    pub operations: Vec<O>,
+    /// Surface dynamic lights: sampled timed lights plus every Q3
+    /// sub-frame light rebased with `minimum: 0`.
+    pub lights: Vec<L>,
+    /// Q3 dynamic-light budget, capped at [`MAX_FRAME_LIGHTS`].
+    pub q3_lights: Vec<Q>,
+}
+
+impl<A, O, L, Q> ApplicationEffectFrame<A, O, L, Q> {
+    /// New empty frame.
+    pub fn new() -> Self {
+        Self {
+            q3_admissions: Vec::new(),
+            operations: Vec::new(),
+            lights: Vec::new(),
+            q3_lights: Vec::new(),
+        }
+    }
+
+    /// Whether the frame carries no admissions, operations, or lights.
+    pub fn is_empty(&self) -> bool {
+        self.q3_admissions.is_empty()
+            && self.operations.is_empty()
+            && self.lights.is_empty()
+            && self.q3_lights.is_empty()
+    }
+
+    /// Total light count across both legs.
+    pub fn total_lights(&self) -> usize {
+        self.lights.len() + self.q3_lights.len()
+    }
+
+    /// Enforce the TS 32-light Q3 budget (`q3Lights.slice(0, 32)`).
+    pub fn truncate_q3_lights(&mut self) {
+        if self.q3_lights.len() > MAX_FRAME_LIGHTS {
+            self.q3_lights.truncate(MAX_FRAME_LIGHTS);
+        }
+    }
+}
+
+impl ApplicationEffectFrame<(), (), SampledLight, SampledLight> {
+    /// Frame built from the live world's sampled lights; admissions
+    /// and operations stay empty for the host seam to fill.
+    pub fn from_sampled_lights(lights: Vec<SampledLight>, q3_lights: Vec<SampledLight>) -> Self {
+        Self {
+            q3_admissions: Vec::new(),
+            operations: Vec::new(),
+            lights,
+            q3_lights,
+        }
+    }
+}
+
 /// The live `ApplicationEffects` world: owns particle/model batching,
 /// the pending event stream, and the presentation-owner gates.
 pub struct LiveEffectsWorld {
@@ -320,10 +419,7 @@ impl LiveEffectsWorld {
         }
         for event in events {
             if let Some(revision) = event.owner_revision {
-                let key = event
-                    .owner
-                    .clone()
-                    .unwrap_or_else(|| "world".to_string());
+                let key = event.owner.clone().unwrap_or_else(|| "world".to_string());
                 if event.owner_retired {
                     self.retired_owners.insert(key.clone());
                 }
@@ -336,6 +432,11 @@ impl LiveEffectsWorld {
                 }
             }
             if event.recipient_slot.is_some() {
+                if self.sounds.len() >= MAX_SOUNDS {
+                    return Err(format!(
+                        "Event ring capacity exhausted ({MAX_SOUNDS} undrained records); drain before admitting more"
+                    ));
+                }
                 let slot = event.recipient_slot.unwrap_or(0);
                 self.sounds.push(LiveEffectSound {
                     path: event.kind.clone(),
@@ -403,8 +504,10 @@ impl LiveEffectsWorld {
     /// pushes drop-oldest at capacity 32 (`BoundedQueue` in TS).
     pub fn add_light(&mut self, light: LiveTimedLight) {
         if let Some(actor) = light.actor {
-            if let Some(index) =
-                self.lights.iter().position(|older| older.actor == Some(actor))
+            if let Some(index) = self
+                .lights
+                .iter()
+                .position(|older| older.actor == Some(actor))
             {
                 self.lights.remove(index);
             }
@@ -487,8 +590,10 @@ impl LiveEffectsWorld {
             _ => 0.0,
         };
         let live: HashSet<u32> = live_actors.iter().copied().collect();
-        self.bonus_flashes.retain(|actor, until| live.contains(actor) && *until > seconds);
-        self.tracker_pain.retain(|actor, until| live.contains(actor) && *until > seconds);
+        self.bonus_flashes
+            .retain(|actor, until| live.contains(actor) && *until > seconds);
+        self.tracker_pain
+            .retain(|actor, until| live.contains(actor) && *until > seconds);
         self.steams.retain(|steam| steam.end >= seconds);
         if elapsed > 0.0 || self.time.is_none() {
             let mut index = 0;
@@ -505,15 +610,8 @@ impl LiveEffectsWorld {
                     )
                 };
                 if next <= seconds {
-                    self.particles.q2_steam(
-                        origin,
-                        direction,
-                        color,
-                        count,
-                        speed,
-                        seconds,
-                        false,
-                    );
+                    self.particles
+                        .q2_steam(origin, direction, color, count, speed, seconds, false);
                     self.steams[index].next += 0.1;
                 }
                 index += 1;
@@ -584,7 +682,11 @@ impl LiveEffectsWorld {
                     origin: pose.origin,
                     radius: TRACKER_SHELL_RADIUS,
                     minimum: 0.0,
-                    color: Vec3 { x: -1.0, y: -1.0, z: -1.0 },
+                    color: Vec3 {
+                        x: -1.0,
+                        y: -1.0,
+                        z: -1.0,
+                    },
                 });
             }
         }
@@ -634,13 +736,15 @@ impl LiveEffectsWorld {
         if !advance {
             return;
         }
-        let white = Vec3 { x: 1.0, y: 1.0, z: 1.0 };
+        let white = Vec3 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        };
         let prior_trails = std::mem::take(&mut self.q1_trails);
         let mut trails: HashMap<u32, Q1Trail> = HashMap::new();
         for entity in entities {
-            if entity.family != LiveEntityFamily::Q1
-                || entity.view_weapon
-                || entity.path.is_empty()
+            if entity.family != LiveEntityFamily::Q1 || entity.view_weapon || entity.path.is_empty()
             {
                 continue;
             }
@@ -675,37 +779,95 @@ impl LiveEffectsWorld {
             if effects & 2 != 0 {
                 let forward = angles_to_axis(entity.angles).forward;
                 let origin = add_vec(
-                    add_vec(entity.origin, Vec3 { x: 0.0, y: 0.0, z: 16.0 }),
+                    add_vec(
+                        entity.origin,
+                        Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 16.0,
+                        },
+                    ),
                     scale_vec(forward, 18.0),
                 );
                 let radius = 200.0 + (self.random.next_integer() & 31) as f64;
                 self.assign_q1_light(entity.actor, origin, radius, white, 32.0, 0.1, seconds);
             }
             if effects & 4 != 0 {
-                let origin = add_vec(entity.origin, Vec3 { x: 0.0, y: 0.0, z: 16.0 });
+                let origin = add_vec(
+                    entity.origin,
+                    Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 16.0,
+                    },
+                );
                 let radius = 400.0 + (self.random.next_integer() & 31) as f64;
                 self.assign_q1_light(entity.actor, origin, radius, white, 0.0, 0.001, seconds);
             }
             if effects & 8 != 0 {
                 let radius = 200.0 + (self.random.next_integer() & 31) as f64;
-                self.assign_q1_light(entity.actor, entity.origin, radius, white, 0.0, 0.001, seconds);
+                self.assign_q1_light(
+                    entity.actor,
+                    entity.origin,
+                    radius,
+                    white,
+                    0.0,
+                    0.001,
+                    seconds,
+                );
             }
             if entity.rerelease {
                 if effects & 16 != 0 {
                     let radius = 200.0 + (self.random.next_integer() & 31) as f64;
-                    let color = Vec3 { x: 0.25, y: 0.25, z: 1.0 };
-                    self.assign_q1_light(entity.actor, entity.origin, radius, color, 0.0, 0.001, seconds);
+                    let color = Vec3 {
+                        x: 0.25,
+                        y: 0.25,
+                        z: 1.0,
+                    };
+                    self.assign_q1_light(
+                        entity.actor,
+                        entity.origin,
+                        radius,
+                        color,
+                        0.0,
+                        0.001,
+                        seconds,
+                    );
                 }
                 if effects & 32 != 0 {
                     let radius = 200.0 + (self.random.next_integer() & 31) as f64;
-                    let color = Vec3 { x: 1.0, y: 0.25, z: 0.25 };
-                    self.assign_q1_light(entity.actor, entity.origin, radius, color, 0.0, 0.001, seconds);
+                    let color = Vec3 {
+                        x: 1.0,
+                        y: 0.25,
+                        z: 0.25,
+                    };
+                    self.assign_q1_light(
+                        entity.actor,
+                        entity.origin,
+                        radius,
+                        color,
+                        0.0,
+                        0.001,
+                        seconds,
+                    );
                 }
                 if effects & 64 != 0 {
                     let radius = 64.0 + (self.random.next_integer() & 31) as f64;
-                    let color = Vec3 { x: 1.0, y: 192.0 / 255.0, z: 120.0 / 255.0 };
+                    let color = Vec3 {
+                        x: 1.0,
+                        y: 192.0 / 255.0,
+                        z: 120.0 / 255.0,
+                    };
                     let duration = ((seconds + 0.001) as f32 as f64) - seconds;
-                    self.assign_q1_light(entity.actor, entity.origin, radius, color, 0.0, duration, seconds);
+                    self.assign_q1_light(
+                        entity.actor,
+                        entity.origin,
+                        radius,
+                        color,
+                        0.0,
+                        duration,
+                        seconds,
+                    );
                 }
             }
             let flags = entity.model_flags;
@@ -727,10 +889,19 @@ impl LiveEffectsWorld {
                 None
             };
             if let Some(trail) = trail {
-                self.particles.q1_trail(start, entity.origin, trail, seconds);
+                self.particles
+                    .q1_trail(start, entity.origin, trail, seconds);
             }
             if trail == Some(0) {
-                self.assign_q1_light(entity.actor, entity.origin, 200.0, white, 0.0, 0.01, seconds);
+                self.assign_q1_light(
+                    entity.actor,
+                    entity.origin,
+                    200.0,
+                    white,
+                    0.0,
+                    0.01,
+                    seconds,
+                );
             }
         }
         self.q1_trails = trails;
@@ -738,7 +909,12 @@ impl LiveEffectsWorld {
 
     /// `light` in TS `q2Entities`: a sampled light at the entity.
     fn push_entity_light(&mut self, origin: Vec3, radius: f64, color: Vec3) {
-        self.sampled_lights.push(SampledLight { origin, radius, minimum: 0.0, color });
+        self.sampled_lights.push(SampledLight {
+            origin,
+            radius,
+            minimum: 0.0,
+            color,
+        });
     }
 
     /// Q2 entity-driven effects (`q2Entities` in TS): diminishing,
@@ -749,8 +925,16 @@ impl LiveEffectsWorld {
     /// A trail resets on first sight, content change, or a >512
     /// axis jump.
     fn q2_entities(&mut self, entities: &[LiveEntity], seconds: f64, advance: bool) {
-        let orange = Vec3 { x: 1.0, y: 0.5, z: 0.5 };
-        let negative = Vec3 { x: -1.0, y: -1.0, z: -1.0 };
+        let orange = Vec3 {
+            x: 1.0,
+            y: 0.5,
+            z: 0.5,
+        };
+        let negative = Vec3 {
+            x: -1.0,
+            y: -1.0,
+            z: -1.0,
+        };
         let prior_trails = std::mem::take(&mut self.q2_trails);
         let mut trails: HashMap<u32, Q2Trail> = HashMap::new();
         for entity in entities {
@@ -774,8 +958,12 @@ impl LiveEffectsWorld {
             };
             let tracker_until = self.tracker_pain.get(&entity.actor).copied().unwrap_or(0.0);
             if entity.effects != 0 || tracker_until > seconds {
-                let flags =
-                    entity.effects | if tracker_until > seconds { 0x8000_0000 } else { 0 };
+                let flags = entity.effects
+                    | if tracker_until > seconds {
+                        0x8000_0000
+                    } else {
+                        0
+                    };
                 if advance && flags & 0x0002_0000 != 0 {
                     self.particles.q2_teleporter(entity.origin, seconds);
                 }
@@ -789,23 +977,40 @@ impl LiveEffectsWorld {
                             "rocket",
                         );
                     }
-                    self.push_entity_light(entity.origin, 200.0, Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+                    self.push_entity_light(
+                        entity.origin,
+                        200.0,
+                        Vec3 {
+                            x: 1.0,
+                            y: 1.0,
+                            z: 0.0,
+                        },
+                    );
                 } else if flags & 0x08 != 0 {
                     let green = flags & 0x0400_0000 != 0;
                     if advance {
-                        self.particles.q2_blaster_trail(start, entity.origin, seconds, green);
+                        self.particles
+                            .q2_blaster_trail(start, entity.origin, seconds, green);
                     }
                     self.push_entity_light(
                         entity.origin,
                         200.0,
-                        Vec3 { x: if green { 0.0 } else { 1.0 }, y: 1.0, z: 0.0 },
+                        Vec3 {
+                            x: if green { 0.0 } else { 1.0 },
+                            y: 1.0,
+                            z: 0.0,
+                        },
                     );
                 } else if flags & 0x40 != 0 {
                     let green = flags & 0x0400_0000 != 0;
                     self.push_entity_light(
                         entity.origin,
                         200.0,
-                        Vec3 { x: if green { 0.0 } else { 1.0 }, y: 1.0, z: 0.0 },
+                        Vec3 {
+                            x: if green { 0.0 } else { 1.0 },
+                            y: 1.0,
+                            z: 0.0,
+                        },
                     );
                 } else if flags & 0x02 != 0 {
                     if advance {
@@ -835,7 +1040,15 @@ impl LiveEffectsWorld {
                     } else {
                         0.0
                     };
-                    self.push_entity_light(entity.origin, radius, Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+                    self.push_entity_light(
+                        entity.origin,
+                        radius,
+                        Vec3 {
+                            x: 0.0,
+                            y: 1.0,
+                            z: 0.0,
+                        },
+                    );
                 } else if flags & 0x8000_0000 != 0 {
                     if flags & 0x0400_0000 != 0 {
                         let radius = 50.0 + 500.0 * ((seconds * 2.0).sin() + 1.0);
@@ -848,7 +1061,8 @@ impl LiveEffectsWorld {
                     }
                 } else if flags & 0x0400_0000 != 0 {
                     if advance {
-                        self.particles.q2_tracker_trail(start, entity.origin, seconds);
+                        self.particles
+                            .q2_tracker_trail(start, entity.origin, seconds);
                     }
                     self.push_entity_light(entity.origin, 200.0, negative);
                 } else if flags & 0x0020_0000 != 0 {
@@ -862,17 +1076,30 @@ impl LiveEffectsWorld {
                         );
                     }
                 } else if flags & 0x0040_0000 != 0 {
-                    self.push_entity_light(entity.origin, 200.0, Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+                    self.push_entity_light(
+                        entity.origin,
+                        200.0,
+                        Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 1.0,
+                        },
+                    );
                 } else if flags & 0x0100_0000 != 0 {
                     if advance && flags & 0x2000 != 0 {
-                        self.particles.q2_blaster_trail(start, entity.origin, seconds, false);
+                        self.particles
+                            .q2_blaster_trail(start, entity.origin, seconds, false);
                     }
                     self.push_entity_light(entity.origin, 130.0, orange);
                 }
             }
             trails.insert(
                 entity.actor,
-                Q2Trail { content: entity.content.clone(), origin: entity.origin, count },
+                Q2Trail {
+                    content: entity.content.clone(),
+                    origin: entity.origin,
+                    count,
+                },
             );
         }
         self.q2_trails = trails;
@@ -880,15 +1107,26 @@ impl LiveEffectsWorld {
 
     /// Live beams at `now` (infinite lasers survive while tracked).
     pub fn live_beams(&self, now: f64) -> Vec<&LiveBeam> {
-        self.beams
-            .iter()
-            .filter(|beam| beam.die >= now)
-            .collect()
+        self.beams.iter().filter(|beam| beam.die >= now).collect()
     }
 
     /// Sampled lights (`sampledLights` in TS, capped at 32 by admission).
     pub fn sampled_lights(&self) -> &[SampledLight] {
         &self.sampled_lights
+    }
+
+    /// Sample the current frame (`frame(camera, ...)` in TS, minus
+    /// the renderer seam): clones the live sampled lights for both
+    /// legs. The Q3 leg is capped at 32 like the TS
+    /// `q3Lights.slice(0, 32)`. Admissions and operations stay empty
+    /// for the host renderer to fill.
+    pub fn frame(&self) -> ApplicationEffectFrame<(), (), SampledLight, SampledLight> {
+        let mut frame = ApplicationEffectFrame::from_sampled_lights(
+            self.sampled_lights.clone(),
+            self.sampled_lights.clone(),
+        );
+        frame.truncate_q3_lights();
+        frame
     }
 
     /// Pending sounds still queued.
@@ -906,12 +1144,59 @@ impl LiveEffectsWorld {
         self.events_only
     }
 
-    /// Close the world (recipient handle drop in TS).
-    pub fn close(&mut self) {
-        self.closed = true;
+    /// `resetRound` in TS: clears one round of effects (pending
+    /// and unhandled streams, beams, explosions, timed and
+    /// sampled lights, trails, bonus flashes, tracker-pain,
+    /// steams, sounds, poses and particles) and resets the world
+    /// clock. Closed worlds throw. The sequence guard and the
+    /// owner-revision gates survive, as in TS.
+    pub fn reset_round(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Effect world is closed".to_string());
+        }
         self.pending.clear();
-        self.entities.clear();
+        self.unhandled.clear();
+        self.beams.clear();
+        self.explosions.clear();
+        self.lights.clear();
+        self.sampled_lights.clear();
         self.q1_trails.clear();
         self.q2_trails.clear();
+        self.bonus_flashes.clear();
+        self.tracker_pain.clear();
+        self.steams.clear();
+        self.sounds.clear();
+        self.poses.clear();
+        self.entities.clear();
+        self.particles.clear();
+        self.time = None;
+        Ok(())
+    }
+
+    /// `close` in TS: idempotent shutdown. Clears the pending and
+    /// unhandled streams, beams, explosions, timed and sampled
+    /// lights, trails, bonus flashes, tracker-pain, steams,
+    /// sounds and particles (the TS group/image/q3 legs are host
+    /// seams here). The world clock and owner gates are kept, as
+    /// in TS.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.pending.clear();
+        self.unhandled.clear();
+        self.beams.clear();
+        self.explosions.clear();
+        self.lights.clear();
+        self.sampled_lights.clear();
+        self.q1_trails.clear();
+        self.q2_trails.clear();
+        self.bonus_flashes.clear();
+        self.tracker_pain.clear();
+        self.steams.clear();
+        self.sounds.clear();
+        self.entities.clear();
+        self.particles.clear();
     }
 }

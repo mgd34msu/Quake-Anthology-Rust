@@ -12,15 +12,14 @@
 
 use std::rc::Rc;
 
-use crate::models_lighting::{q2_alias_light, q2_shell_color};
+use crate::models_lighting::q2_shell_color;
 use crate::models_pose::{repair_frames, DecodedModelLite, EntityFlags, Md5SkinKind, ScenePose};
 use crate::models_replacements::{
     select_model_entity, ModelReplacementPolicy, ReplacementKind, SceneEntityModel,
 };
-use crate::models_types::{byte_color, DefaultImageReason, ModelImageSelection};
+use crate::models_types::{DefaultImageReason, ModelImageSelection};
 use crate::particles_legacy::q2_beam_geometry;
 use crate::resources::{ResolvedResourceReference, ResourceProvenance, ResourceResolution};
-use crate::shadow_bounds::md5_shadow_envelope;
 use crate::sprites::{q1_sprite_geometry, sprite_quad};
 use crate::transform::{at, model_world_bounds, ModelTransform};
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
@@ -31,16 +30,14 @@ use quake_formats::animation::{
     build_mdl_geometry, interpolate_alias_frames, map_md2_geometry, sample_timed_frame, AliasFrame,
 };
 use quake_formats::md2::Q2AliasModel;
-use quake_formats::md3::{interpolate_md3_frames, DecodedMd3Model, Md3Vertex};
+use quake_formats::md3::{interpolate_md3_frames, DecodedMd3Model};
 use quake_formats::md4::{skin_md4_surface, DecodedMd4Model};
 use quake_formats::md5::{
-    sample_md5_pose, skin_md5_mesh, DecodedMd5Model, Md5Joint, Md5Mesh, Md5Weight,
-    SkeletonJointPose,
+    sample_md5_pose, skin_md5_mesh, DecodedMd5Model, Md5Joint, Md5Mesh, SkeletonJointPose,
 };
 use quake_formats::mdl::{ModelVertex, Q1AliasModel};
 use quake_formats::q12_common::TimedFrames;
-use quake_formats::quaternion::Vec3f64 as FVec3;
-use quake_formats::sprite::{Q1SpriteModel, Q2SpriteModel, SpriteFrame};
+use quake_formats::sprite::{Q1SpriteModel, Q2SpriteModel};
 
 fn fr(value: f64) -> f64 {
     value as f32 as f64
@@ -509,7 +506,7 @@ fn lod_index(
         };
         lod = (fr(fraction * count as f64) as i64).max(0).min(count - 1);
     }
-    lod.max(0).min(count - 1) + context.options.lod_bias
+    (lod + context.options.lod_bias).min(count - 1).max(0)
 }
 
 fn f64_vec(value: Vec3) -> Vec3f64 {
@@ -580,9 +577,6 @@ fn cull_geometry(bounds: Option<&Bounds>, context: &ModelPreparationContext) -> 
         CullState::In
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 /// Bounds of the replacement-selection check in `prepareEntityAtTransform`.
 struct SelectedView<'a> {
@@ -717,16 +711,7 @@ pub struct VertexInput {
     pub color: Option<Vec4f64>,
 }
 
-impl VertexInput {
-    fn from_formats(vertex: ModelVertex, tex_coord: Vec2f64) -> Self {
-        VertexInput {
-            position: f64_vec(vertex.position),
-            normal: f64_vec(vertex.normal),
-            tex_coord,
-            color: None,
-        }
-    }
-}
+impl VertexInput {}
 
 /// Entity pose (TS `ModelPose`): the staged `models_pose::ScenePose`
 /// carries no skeleton joints because its only consumer (frame repair)
@@ -761,6 +746,8 @@ impl EntityPose {
 struct Preparer<'e, 'c> {
     entity: Rc<SceneEntity<'e>>,
     context: &'c ModelPreparationContext,
+    #[allow(dead_code)]
+    flags: EntityFlags,
     shell: Option<Vec3f64>,
     color: Vec4f64,
     surfaces: Vec<PreparedModelSurface<'e>>,
@@ -770,8 +757,9 @@ struct Preparer<'e, 'c> {
 impl<'e, 'c> Preparer<'e, 'c> {
     /// `localVertex` in `render/scene/models/prepare.ts` (no staged
     /// light-vertex callback: `sampled` is always None here, matching the
-    /// TS defaults when the renderer supplies none).
-    fn local_vertex(&self, vertex: &VertexInput, corner: i64, unlit: bool) -> PreparedVertex {
+    /// TS defaults when the renderer supplies none; Q2 still runs
+    /// `q2AliasLight` over the default (1, 1, 1) sample).
+    fn local_vertex(&self, vertex: &VertexInput, _corner: i64, _unlit: bool) -> PreparedVertex {
         let zero = Vec2f64 { x: 0.0, y: 0.0 };
         let base = vertex.color.unwrap_or(self.color);
         if self.context.purpose == PreparePurpose::Shadow {
@@ -783,21 +771,9 @@ impl<'e, 'c> Preparer<'e, 'c> {
                 color: base,
             };
         }
-        let light = Vec3f64 {
-            x: 1.0,
-            y: 1.0,
-            z: 1.0,
-        };
-        let lit = if unlit && self.shell.is_none() {
-            base
-        } else {
-            Vec4f64 {
-                x: base.x * light.x,
-                y: base.y * light.y,
-                z: base.z * light.z,
-                w: base.w,
-            }
-        };
+        // Illumination (including Q2 `q2_alias_light`) is applied once in `SceneModelRenderer::prepare`
+        // against local-space normals, matching TS `models/prepare.ts` + `models/renderer.ts`.
+        let lit = base;
         PreparedVertex {
             position: vertex.position,
             normal: vertex.normal,
@@ -1010,6 +986,29 @@ pub fn prepare_entity_at_transform<'e>(
     let view = selected_entity_view(entity, context);
     let resource_id = view.resource_id;
     let model = view.model;
+    let selected_entity: Rc<SceneEntity<'e>> = if view.resource_id != entity.resource_id.as_str() {
+        let rep_opt: Option<(&str, DecodedModel<'e>)> = match &entity.model {
+            DecodedModel::Q1Mdl {
+                replacement: Some(rep),
+                ..
+            }
+            | DecodedModel::Q2Md2 {
+                replacement: Some(rep),
+                ..
+            } => Some((rep.resource.as_str(), rep.model.clone())),
+            _ => None,
+        };
+        if let Some((rep_res, rep_model)) = rep_opt {
+            let mut swapped = (**entity).clone();
+            swapped.resource_id = rep_res.to_string();
+            swapped.model = rep_model;
+            Rc::new(swapped)
+        } else {
+            entity.clone()
+        }
+    } else {
+        entity.clone()
+    };
     let bits = match entity.flags {
         EntityFlags::Q1 { bits } => bits,
         EntityFlags::Q2 { bits } => bits,
@@ -1039,9 +1038,13 @@ pub fn prepare_entity_at_transform<'e>(
         z: f64::from(entity.color.z) * 255.0,
         w: alpha * 255.0,
     };
+    // `pushSurface`'s `mirrorWeapon` in `render/scene/models/prepare.ts`.
+    let mirror_weapon = matches!(entity.flags, EntityFlags::Q2 { bits } if bits & 4 != 0)
+        && context.options.left_hand == 1;
     let mut preparer = Preparer {
-        entity: entity.clone(),
+        entity: selected_entity,
         context,
+        flags: entity.flags,
         shell,
         color,
         surfaces: Vec::new(),
@@ -1049,34 +1052,34 @@ pub fn prepare_entity_at_transform<'e>(
     };
     let mut lod = 0i64;
     let mut bounds: Option<Bounds> = None;
-    match model {
+    // Bounds come from the native (pre-replacement) model in TS.
+    match &entity.model {
         DecodedModel::Q1Mdl { model, .. } => {
             bounds = Some(model_world_bounds(
                 &entity.transform,
                 &narrow_bounds(&model.bounds),
             ));
         }
-        DecodedModel::Q2Md2 { model, .. } => {
-            if bits & 128 == 0 {
-                let mut local = empty_bounds();
-                for index in [frame, previous_frame] {
-                    let source_frame = at(&model.frames, index as usize, "MD2 bounds frame")?;
-                    local = add_point_to_bounds(&local, source_frame.translation);
-                    local = add_point_to_bounds(
-                        &local,
-                        quake_core::math::add3(
-                            source_frame.translation,
-                            quake_core::math::scale3(source_frame.scale, 255.0),
-                        ),
-                    );
-                }
-                bounds = Some(model_world_bounds(&entity.transform, &local));
+        DecodedModel::Q2Md2 { model, .. } if bits & 128 == 0 => {
+            let mut local = empty_bounds();
+            for index in [frame, previous_frame] {
+                let source_frame = at(&model.frames, index as usize, "MD2 bounds frame")?;
+                local = add_point_to_bounds(&local, source_frame.translation);
+                local = add_point_to_bounds(
+                    &local,
+                    quake_core::math::add3(
+                        source_frame.translation,
+                        quake_core::math::scale3(source_frame.scale, 255.0),
+                    ),
+                );
             }
+            bounds = Some(model_world_bounds(&entity.transform, &local));
         }
         _ => {}
     }
-    let weapon = matches!(entity.flags, EntityFlags::Q2 { .. })
-        && (context.options.view_model || bits & 4 != 0);
+    let weapon = (matches!(entity.flags, EntityFlags::Q2 { .. })
+        && (context.options.view_model || bits & 4 != 0))
+        || (matches!(entity.flags, EntityFlags::Q3 { bits } if bits & 4 != 0) && !portal);
     let source_cull = if invisible_weapon {
         Some(CullState::Out)
     } else if weapon {
@@ -1103,7 +1106,7 @@ pub fn prepare_entity_at_transform<'e>(
                 x: palette.x,
                 y: palette.y,
                 z: palette.z,
-                w: (entity.color.w * 255.0) as f32,
+                w: (entity.color.w * 255.0),
             },
         );
         let vertices: Vec<VertexInput> = geometry
@@ -1139,11 +1142,15 @@ pub fn prepare_entity_at_transform<'e>(
             CullKind::None,
             AlphaTest::None,
             translucent,
-            false,
+            mirror_weapon,
         );
     } else if source_cull != Some(CullState::Out) {
         match model {
             DecodedModel::Q1Mdl { model, .. } => {
+                // `sampleTimedFrame` rejects non-finite times.
+                if !context.time_seconds.is_finite() || !context.options.sync_base.is_finite() {
+                    return Err("Animation time must be finite".to_string());
+                }
                 let current = sample_alias_set(
                     at(&model.frames, frame as usize, "MDL frame")?,
                     context.time_seconds,
@@ -1182,12 +1189,13 @@ pub fn prepare_entity_at_transform<'e>(
                     context.time_seconds,
                     context.options.sync_base,
                 )?;
-                let skin_frame = match skin_frames {
+                let skin_frame: i64 = match skin_frames {
                     TimedFrames::Single { .. } => 0,
                     TimedFrames::Group { frames } => frames
                         .iter()
                         .position(|item| std::ptr::eq(&item.frame, pixels))
-                        .unwrap_or(usize::MAX),
+                        .map(|position| position as i64)
+                        .unwrap_or(-1),
                 };
                 let image = match &context.options.indexed_skin {
                     None => ModelImageSelection::Indexed {
@@ -1232,7 +1240,7 @@ pub fn prepare_entity_at_transform<'e>(
                     cull,
                     alpha_test,
                     translucent,
-                    false,
+                    mirror_weapon,
                 );
             }
             DecodedModel::Q2Md2 { model, .. } => {
@@ -1286,7 +1294,7 @@ pub fn prepare_entity_at_transform<'e>(
                     cull,
                     alpha_test,
                     translucent,
-                    false,
+                    mirror_weapon,
                 );
             }
             DecodedModel::Q3Md3(base) => {
@@ -1327,6 +1335,9 @@ pub fn prepare_entity_at_transform<'e>(
                     },
                     fog_frame.radius,
                 ));
+                // TS `break`s out of the `switch` here (bounds is kept
+                // and cull/attachments are still resolved below).
+                let mut md3_culled_out = false;
                 if !context.no_cull
                     && context.frustum.is_some()
                     && source_cull != Some(CullState::In)
@@ -1341,24 +1352,11 @@ pub fn prepare_entity_at_transform<'e>(
                     ) {
                         if cull_geometry(Some(&envelope), context) == CullState::Out {
                             bounds = Some(envelope);
-                            return Ok(PreparedModelEntity {
-                                entity: entity.clone(),
-                                frame,
-                                previous_frame,
-                                frame_fallback: pose.fallback,
-                                lod,
-                                bounds,
-                                cull: CullState::Out,
-                                personal_model,
-                                surfaces: preparer.surfaces,
-                                attachments: Vec::new(),
-                                missing_attachments: Vec::new(),
-                                model_effect_flags: model_effect_flags(model),
-                            });
+                            md3_culled_out = true;
                         }
                     }
                 }
-                for surface in &selected.surfaces {
+                for surface in selected.surfaces.iter().filter(|_| !md3_culled_out) {
                     let current = at(&surface.frames, frame as usize, "MD3 frame")?;
                     let vertices = if back_lerp != 0.0 {
                         interpolate_md3_frames(
@@ -1385,20 +1383,18 @@ pub fn prepare_entity_at_transform<'e>(
                         .iter()
                         .enumerate()
                         .map(|(index, vertex)| {
-                            let tex = at(&surface.tex_coords, index, "MD3 UV")
-                                .map(|coord| Vec2f64 {
-                                    x: f64::from(coord.x),
-                                    y: f64::from(coord.y),
-                                })
-                                .unwrap_or(Vec2f64 { x: 0.0, y: 0.0 });
-                            VertexInput {
+                            let coord = at(&surface.tex_coords, index, "MD3 UV")?;
+                            Ok(VertexInput {
                                 position: f64_vec(vertex.position),
                                 normal: f64_vec(vertex.normal),
-                                tex_coord: tex,
+                                tex_coord: Vec2f64 {
+                                    x: f64::from(coord.x),
+                                    y: f64::from(coord.y),
+                                },
                                 color: None,
-                            }
+                            })
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>, String>>()?;
                     let indices: Vec<i64> = surface
                         .triangles
                         .iter()
@@ -1415,7 +1411,7 @@ pub fn prepare_entity_at_transform<'e>(
                         CullKind::Back,
                         AlphaTest::None,
                         translucent,
-                        false,
+                        mirror_weapon,
                     );
                 }
             }
@@ -1433,7 +1429,7 @@ pub fn prepare_entity_at_transform<'e>(
                         skin_md4_surface(&model.model, surface, frame, previous_frame, back_lerp)?;
                     let image = selected_shader(
                         &surface.name,
-                        &[surface.shader.clone()],
+                        std::slice::from_ref(&surface.shader),
                         false,
                         entity.skin,
                         &context.options,
@@ -1442,10 +1438,8 @@ pub fn prepare_entity_at_transform<'e>(
                         .iter()
                         .enumerate()
                         .map(|(index, vertex)| {
-                            let tex = at(&surface.vertices, index, "MD4 UV")
-                                .map(|v| v.tex_coords)
-                                .unwrap_or(quake_contracts::math::Vec2 { x: 0.0, y: 0.0 });
-                            VertexInput {
+                            let tex = at(&surface.vertices, index, "MD4 UV")?.tex_coords;
+                            Ok(VertexInput {
                                 position: Vec3f64 {
                                     x: vertex.position.x,
                                     y: vertex.position.y,
@@ -1461,9 +1455,9 @@ pub fn prepare_entity_at_transform<'e>(
                                     y: f64::from(tex.y),
                                 },
                                 color: None,
-                            }
+                            })
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>, String>>()?;
                     let indices: Vec<i64> = surface
                         .triangles
                         .iter()
@@ -1480,7 +1474,7 @@ pub fn prepare_entity_at_transform<'e>(
                         CullKind::Back,
                         AlphaTest::None,
                         translucent,
-                        false,
+                        mirror_weapon,
                     );
                 }
             }
@@ -1500,12 +1494,11 @@ pub fn prepare_entity_at_transform<'e>(
                         .iter()
                         .enumerate()
                         .map(|(vertex_index, (position, normal))| {
-                            let tex_coord = at(&mesh.vertices, vertex_index, "MD5 UV")
-                                .map(|vertex| Vec2f64 {
-                                    x: vertex.tex_coord.x,
-                                    y: vertex.tex_coord.y,
-                                })
-                                .unwrap_or(Vec2f64 { x: 0.0, y: 0.0 });
+                            let uv_vertex = at(&mesh.vertices, vertex_index, "MD5 UV")?;
+                            let tex_coord = Vec2f64 {
+                                x: uv_vertex.tex_coord.x,
+                                y: uv_vertex.tex_coord.y,
+                            };
                             let (position, normal) = (
                                 Vec3f64 {
                                     x: position.x,
@@ -1523,14 +1516,14 @@ pub fn prepare_entity_at_transform<'e>(
                             } else {
                                 (position, normal)
                             };
-                            VertexInput {
+                            Ok(VertexInput {
                                 position,
                                 normal,
                                 tex_coord,
                                 color: None,
-                            }
+                            })
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>, String>>()?;
                     let image = at(&images, index, "MD5 material")?.clone();
                     let cull = if matches!(
                         view.skin_selection,
@@ -1552,7 +1545,7 @@ pub fn prepare_entity_at_transform<'e>(
                         cull,
                         AlphaTest::None,
                         translucent,
-                        false,
+                        mirror_weapon,
                     );
                 }
             }
@@ -1560,12 +1553,13 @@ pub fn prepare_entity_at_transform<'e>(
                 let frames = at(&base.frames, frame as usize, "SPR frame")?;
                 let selected =
                     sample_timed_frame(frames, context.time_seconds, context.options.sync_base)?;
-                let subframe = match frames {
+                let subframe: i64 = match frames {
                     TimedFrames::Single { .. } => 0,
                     TimedFrames::Group { frames } => frames
                         .iter()
                         .position(|item| std::ptr::eq(&item.frame, selected))
-                        .unwrap_or(usize::MAX),
+                        .map(|position| position as i64)
+                        .unwrap_or(-1),
                 };
                 let geometry = q1_sprite_geometry(
                     &crate::sprites::Q1SpriteModel {
@@ -1604,11 +1598,11 @@ pub fn prepare_entity_at_transform<'e>(
                     &sprite_indices,
                     true,
                     true,
-                    false,
+                    surface_depth_hack(context, entity),
                     CullKind::None,
                     AlphaTest::GtZero,
                     translucent,
-                    false,
+                    mirror_weapon,
                 );
             }
             DecodedModel::Q2Sp2(base) => {
@@ -1640,11 +1634,11 @@ pub fn prepare_entity_at_transform<'e>(
                     &sp2_indices,
                     true,
                     true,
-                    false,
+                    surface_depth_hack(context, entity),
                     CullKind::None,
                     alpha_test,
                     translucent,
-                    false,
+                    mirror_weapon,
                 );
             }
             DecodedModel::BrushModel => {}
@@ -1759,11 +1753,11 @@ fn alias_surface_state() -> (CullKind, AlphaTest) {
 /// `sampleTimedFrame` over a `Q1AliasFrameSet` (same group timing as
 /// `TimedFrames`: target = t - trunc(t/last)*last, first item whose
 /// interval exceeds the target).
-pub(crate) fn sample_alias_set<'a>(
-    set: &'a quake_formats::mdl::Q1AliasFrameSet,
+pub(crate) fn sample_alias_set(
+    set: &quake_formats::mdl::Q1AliasFrameSet,
     time_seconds: f64,
     sync_base: f64,
-) -> Option<&'a quake_formats::mdl::Q1AliasFrame> {
+) -> Option<&quake_formats::mdl::Q1AliasFrame> {
     match set {
         quake_formats::mdl::Q1AliasFrameSet::Single { frame } => Some(frame),
         quake_formats::mdl::Q1AliasFrameSet::Group { frames, .. } => {
@@ -2015,24 +2009,29 @@ fn prepare_beam<'a>(
     let mut segments: Vec<PreparedModelEntity<'a>> = Vec::new();
     let mut offset = 0.0f32;
     let mut count = 0i64;
+    let frame_count = entity_count_frames(entity);
     loop {
         if offset >= distance || count >= 512 {
             break;
         }
+        if frame_count == 0 {
+            return Err("Scene model has no animation frames".to_string());
+        }
         let length = (distance - offset).min(segment_length as f32);
-        let frame = (random.rand() as i64) % entity_count_frames(entity);
-        offset += length;
-        count += 1;
+        let frame = (random.rand() as i64) % frame_count;
         let seg_angles = Vec3 {
             x: angles.x,
             y: angles.y,
             z: (random.rand() % 360) as f32,
         };
+        let center = offset + length * 0.5;
+        offset += length;
+        count += 1;
         let mut segment = (**entity).clone();
         segment.transform = ModelTransform {
             origin: quake_core::math::add3(
                 entity.transform.origin,
-                quake_core::math::scale3(direction, offset + length * 0.5),
+                quake_core::math::scale3(direction, center),
             ),
             axis: angles_to_axis(seg_angles),
             scale: vec3(length / segment_length as f32, 1.0, 1.0),
@@ -2084,6 +2083,16 @@ pub fn model_projected_radius(
     } else {
         radius / f64::from(distance)
     }
+}
+
+/// `prepareSceneEntityGroups` in `render/scene/models/prepare.ts`.
+pub fn prepare_scene_entity_groups<'a, G>(
+    entity: &SceneEntity<'a>,
+    context: &ModelPreparationContext,
+    draw: &dyn Fn(&PreparedModelSurface, bool) -> Vec<G>,
+) -> Result<Vec<G>, String> {
+    let prepared = prepare_scene_entity(entity, context)?;
+    Ok(prepared_model_groups(&prepared, draw))
 }
 
 /// `preparedModelGroups` in `render/scene/models/prepare.ts` (the

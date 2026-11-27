@@ -200,7 +200,9 @@ fn grid_float(token: &str) -> f64 {
         .or_else(|| value.strip_prefix('-'))
         .unwrap_or(value.as_str());
     if !unsigned.starts_with("0x") {
-        return fround(value.parse::<f64>().unwrap_or(f64::NAN));
+        // JS Number.parseFloat accepts a trailing decimal point ("12." == 12).
+        let decimal = value.strip_suffix('.').unwrap_or(value.as_str());
+        return fround(decimal.parse::<f64>().unwrap_or(f64::NAN));
     }
     let exponent_index = value.find('p');
     let mantissa_raw = match exponent_index {
@@ -259,9 +261,11 @@ fn scan_grid_number(rest: &str) -> Option<usize> {
         let mut has_digits = int_end > cursor + 2;
         if bytes.get(int_end).is_some_and(|b| *b == b'.') {
             let frac_end = take(int_end + 1, &|b: u8| b.is_ascii_hexdigit());
-            if frac_end > int_end + 1 {
-                has_digits = true;
-                mantissa_end = frac_end;
+            // `[\da-f]+\.?[\da-f]*` and `\.[\da-f]+`: the dot is part of
+            // the token even without following digits.
+            has_digits = has_digits || frac_end > int_end + 1;
+            if has_digits {
+                mantissa_end = frac_end.max(int_end + 1);
             }
         }
         if has_digits {
@@ -287,9 +291,11 @@ fn scan_grid_number(rest: &str) -> Option<usize> {
         let mut has_digits = int_end > cursor;
         if bytes.get(int_end).is_some_and(|b| *b == b'.') {
             let frac_end = take(int_end + 1, &|b: u8| b.is_ascii_digit());
-            if frac_end > int_end + 1 {
-                has_digits = true;
-                mantissa_end = frac_end;
+            // `\d+\.?\d*` and `\.\d+`: the dot is part of the token
+            // even without following digits.
+            has_digits = has_digits || frac_end > int_end + 1;
+            if has_digits {
+                mantissa_end = frac_end.max(int_end + 1);
             }
         }
         if has_digits {
@@ -618,6 +624,3 @@ pub fn setup_entity_lighting(
     );
     output
 }
-
-#[cfg(test)]
-mod tests;

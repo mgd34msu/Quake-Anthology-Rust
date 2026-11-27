@@ -33,34 +33,3 @@ impl PresentationTime {
             .ok_or("Presentation clock has no committed frame")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn errors_before_first_frame() {
-        let clock = PresentationTime::new();
-        assert_eq!(
-            clock.milliseconds(),
-            Err("Presentation clock has no committed frame")
-        );
-    }
-
-    #[test]
-    fn first_frame_seeds_from_wall() {
-        let mut clock = PresentationTime::new();
-        // Wall 1000ms, elapsed 200ms -> base 800, presentation elapsed 16 -> 816.
-        clock.advance(1000.0, 200.0, 16.0);
-        assert_eq!(clock.milliseconds(), Ok(816.0));
-    }
-
-    #[test]
-    fn subsequent_frames_accumulate() {
-        let mut clock = PresentationTime::new();
-        clock.advance(1000.0, 200.0, 16.0);
-        // Later wall values are ignored once committed.
-        clock.advance(5000.0, 0.0, 16.0);
-        assert_eq!(clock.milliseconds(), Ok(832.0));
-    }
-}

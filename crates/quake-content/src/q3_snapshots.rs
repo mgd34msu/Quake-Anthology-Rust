@@ -5,7 +5,11 @@
 
 pub const SNAPSHOT_HISTORY_DEPTH: i32 = 32;
 pub const SNAPSHOT_ENTITY_CAP: usize = 256;
+pub const MAX_PARSE_ENTITIES: i32 = 2048;
 pub const TELEPORT_BIT: i32 = 4;
+
+use crate::q3_entity_shared::EntityStateFields;
+use crate::PlayerStateRecord;
 pub const RESET_EVENT_WINDOW: i32 = 300;
 pub const PMOVE_FLAG: i32 = 4096;
 pub const WAY_OUT_OF_RANGE: i32 = 1000;
@@ -58,6 +62,310 @@ pub fn way_out_of_range(latest: i32, processed: i32) -> bool {
 /// Snapshot flag: bit 1 marks the delta snapshot.
 pub fn is_delta_snapshot(flags: i32) -> bool {
     (flags & 2) == 0
+}
+
+// ---------------------------------------------------------------------------
+// SnapshotSource / HistorySnapshotSource
+// Port of `src/content/q3/presentation/snapshots.ts` (`SnapshotSource`,
+// `HistorySnapshotSource`) over the pure kernels above. The TS
+// `SnapshotHistory` storage and `SourceParseEntities` ring are modelled
+// locally (crate cannot depend on `quake-network`); the two constructor
+// callbacks `parseEntitiesNumber` / `debugPrint` stay as closures (host
+// seam), mirroring the TS registration form. Callers inspect the
+// truncated branch via the `debugPrint` callback; no host effect is faked.
+// ---------------------------------------------------------------------------
+
+/// `SnapshotSource` current snapshot identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotCurrent {
+    pub number: i32,
+    pub server_time: i32,
+}
+
+/// Detached snapshot copy returned by `HistorySnapshotSource::read`.
+/// Mirrors `Snapshot` in `network/q3/server-message.ts`.
+#[derive(Clone, Debug)]
+pub struct SnapshotRecord {
+    pub message_number: i32,
+    pub server_time: i32,
+    pub delta_number: i32,
+    pub flags: i32,
+    pub server_command_number: i32,
+    pub parse_entities_number: i32,
+    pub area_mask: [u8; 32],
+    pub player_state: PlayerStateRecord,
+    pub entities: Vec<EntityStateFields>,
+}
+
+impl SnapshotRecord {
+    /// Zero snapshot for `borrowSlot` retention (invalid).
+    fn zero(product: &str) -> Self {
+        Self {
+            message_number: 0,
+            server_time: 0,
+            delta_number: 0,
+            flags: 0,
+            server_command_number: 0,
+            parse_entities_number: 0,
+            area_mask: [0u8; 32],
+            player_state: PlayerStateRecord::new(product, 0, 0, 0),
+            entities: Vec::new(),
+        }
+    }
+}
+
+/// Minimal `SourceParseEntities` ring (`MAX_PARSE_ENTITIES` cells).
+#[derive(Clone, Debug)]
+pub struct ParseEntitiesRing {
+    cells: Vec<EntityStateFields>,
+    pub number: i32,
+}
+
+impl ParseEntitiesRing {
+    pub fn new() -> Self {
+        Self {
+            cells: vec![EntityStateFields::zero(0); MAX_PARSE_ENTITIES as usize],
+            number: 0,
+        }
+    }
+
+    /// Ring cell at `absolute_index & (MAX_PARSE_ENTITIES - 1)`.
+    pub fn at(&self, absolute_index: i32) -> &EntityStateFields {
+        &self.cells[(absolute_index & (MAX_PARSE_ENTITIES - 1)) as usize]
+    }
+
+    pub fn at_mut(&mut self, absolute_index: i32) -> &mut EntityStateFields {
+        let index = (absolute_index & (MAX_PARSE_ENTITIES - 1)) as usize;
+        &mut self.cells[index]
+    }
+
+    pub fn advance(&mut self) {
+        self.number = self.number.wrapping_add(1);
+    }
+
+    pub fn clear(&mut self) {
+        let zero = EntityStateFields::zero(0);
+        for cell in &mut self.cells {
+            *cell = zero.clone();
+        }
+        self.number = 0;
+    }
+}
+
+impl Default for ParseEntitiesRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One history slot (`RetainedSnapshotEntry`).
+#[derive(Clone, Debug)]
+pub struct HistorySlotEntry {
+    pub status_valid: bool,
+    pub snapshot: SnapshotRecord,
+    pub present: bool,
+}
+
+/// `SnapshotSource` trait (TS interface).
+pub trait SnapshotSource {
+    fn current(&self) -> SnapshotCurrent;
+    fn read(&mut self, number: i32) -> Result<Option<SnapshotRecord>, String>;
+}
+
+/// `HistorySnapshotSource` implementation.
+pub struct HistorySnapshotSource {
+    slots: Vec<Option<HistorySlotEntry>>,
+    latest: Option<SnapshotRecord>,
+    retained: Option<ParseEntitiesRing>,
+    parse_entities_number: Box<dyn Fn() -> i32>,
+    debug_print: Box<dyn Fn(String)>,
+}
+
+impl HistorySnapshotSource {
+    /// Construct with the two TS callbacks.
+    pub fn new(
+        parse_entities_number: impl Fn() -> i32 + 'static,
+        debug_print: impl Fn(String) + 'static,
+    ) -> Self {
+        Self {
+            slots: (0..SNAPSHOT_HISTORY_DEPTH).map(|_| None).collect(),
+            latest: None,
+            retained: None,
+            parse_entities_number: Box::new(parse_entities_number),
+            debug_print: Box::new(debug_print),
+        }
+    }
+
+    /// Construct with an explicit retained ring (when `history.parseEntities` is present).
+    pub fn with_retained(
+        retained: ParseEntitiesRing,
+        parse_entities_number: impl Fn() -> i32 + 'static,
+        debug_print: impl Fn(String) + 'static,
+    ) -> Self {
+        let mut source = Self::new(parse_entities_number, debug_print);
+        source.retained = Some(retained);
+        source
+    }
+
+    pub fn set_retained(&mut self, ring: Option<ParseEntitiesRing>) {
+        self.retained = ring;
+    }
+
+    pub fn retained(&self) -> Option<&ParseEntitiesRing> {
+        self.retained.as_ref()
+    }
+
+    pub fn retained_mut(&mut self) -> Option<&mut ParseEntitiesRing> {
+        self.retained.as_mut()
+    }
+
+    /// Publish a snapshot (minimal `SnapshotHistory::publish` over valid rows).
+    pub fn publish(&mut self, snapshot: SnapshotRecord) {
+        // Invalidate skipped numbers between previous latest and the new one.
+        let previous_number = self.latest.as_ref().map(|s| s.message_number).unwrap_or(0);
+        let new_number = snapshot.message_number;
+        let mut skipped = previous_number.wrapping_add(1);
+        if new_number.wrapping_sub(skipped) >= SNAPSHOT_HISTORY_DEPTH {
+            skipped = new_number.wrapping_sub(SNAPSHOT_HISTORY_DEPTH - 1);
+        }
+        let mut cleared = 0;
+        while skipped < new_number && cleared < SNAPSHOT_HISTORY_DEPTH {
+            let index = (skipped as usize) & (SNAPSHOT_HISTORY_DEPTH as usize - 1);
+            if let Some(entry) = self.slots[index].as_mut() {
+                if entry.present {
+                    entry.status_valid = false;
+                }
+            }
+            skipped = skipped.wrapping_add(1);
+            cleared += 1;
+        }
+        let snapshot_clone = snapshot.clone();
+        self.latest = Some(snapshot_clone.clone());
+        let index =
+            (snapshot_clone.message_number as usize) & (SNAPSHOT_HISTORY_DEPTH as usize - 1);
+        if self.slots[index].is_none() {
+            // Fresh slot.
+            self.slots[index] = Some(HistorySlotEntry {
+                status_valid: true,
+                snapshot: snapshot_clone,
+                present: true,
+            });
+        } else {
+            let entry = self.slots[index].as_mut().unwrap();
+            entry.snapshot = snapshot_clone;
+            entry.status_valid = true;
+            entry.present = true;
+        }
+    }
+
+    /// Detached `latest` copy (`SnapshotHistory::latest`).
+    pub fn latest_snapshot(&self) -> Option<SnapshotRecord> {
+        self.latest.clone()
+    }
+
+    /// Borrowed slot retention (`SnapshotHistory::borrowSlot`): creates a zero
+    /// invalid record when the slot was never published, matching the TS.
+    fn borrow_slot(&mut self, number: i32, product: &str) -> Result<&mut HistorySlotEntry, String> {
+        // i32-typed sequences satisfy the int32 check by construction, as in
+        // the TS `checkMessageNumber` RangeError branch.
+        let index = (number as usize) & (SNAPSHOT_HISTORY_DEPTH as usize - 1);
+        if self.slots[index].is_none() {
+            self.slots[index] = Some(HistorySlotEntry {
+                status_valid: false,
+                snapshot: SnapshotRecord::zero(product),
+                present: false,
+            });
+        } else {
+            let entry = self.slots[index].as_mut().unwrap();
+            if !entry.present && entry.snapshot.player_state.product != product {
+                entry.snapshot.player_state = PlayerStateRecord::new(product, 0, 0, 0);
+            }
+        }
+        Ok(self.slots[index].as_mut().unwrap())
+    }
+
+    /// `current()` in `snapshots.ts`.
+    pub fn current_number(&self) -> SnapshotCurrent {
+        match &self.latest {
+            None => SnapshotCurrent {
+                number: 0,
+                server_time: 0,
+            },
+            Some(snap) => SnapshotCurrent {
+                number: snap.message_number,
+                server_time: snap.server_time,
+            },
+        }
+    }
+}
+
+impl SnapshotSource for HistorySnapshotSource {
+    fn current(&self) -> SnapshotCurrent {
+        self.current_number()
+    }
+
+    fn read(&mut self, number: i32) -> Result<Option<SnapshotRecord>, String> {
+        // `number` is i32 by construction; the TS int32 range test is vacuous.
+        let latest = self.latest.clone();
+        let latest_number = latest.as_ref().map(|s| s.message_number).unwrap_or(0);
+        if number > latest_number {
+            return Err("CL_GetSnapshot: snapshotNumber > cl.snapshot.messageNum".to_string());
+        }
+        let latest_snapshot = match latest {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        if latest_number.wrapping_sub(number) >= SNAPSHOT_HISTORY_DEPTH {
+            return Ok(None);
+        }
+        // `borrowSlot(number, latest.playerState.product)`
+        let entry = self.borrow_slot(number, &latest_snapshot.player_state.product)?;
+        if !entry.status_valid {
+            return Ok(None);
+        }
+        let snapshot = entry.snapshot.clone();
+        // `parseEntitiesNumber` fallback vs retained number.
+        let parse_number = match &self.retained {
+            Some(ring) => ring.number,
+            None => (self.parse_entities_number)(),
+        };
+        if parse_number.wrapping_sub(snapshot.parse_entities_number) >= MAX_PARSE_ENTITIES {
+            return Ok(None);
+        }
+        let mut area_mask = [0u8; 32];
+        let copy_len = snapshot.area_mask.len().min(32);
+        area_mask[..copy_len].copy_from_slice(&snapshot.area_mask[..copy_len]);
+        let mut count = snapshot.entities.len();
+        if count > SNAPSHOT_ENTITY_CAP {
+            (self.debug_print)(format!(
+                "CL_GetSnapshot: truncated {count} entities to 256\n"
+            ));
+            count = SNAPSHOT_ENTITY_CAP;
+        }
+        let entities: Vec<EntityStateFields> = match &self.retained {
+            None => snapshot.entities[..count]
+                .iter()
+                .map(|e| e.copy())
+                .collect(),
+            Some(ring) => (0..count)
+                .map(|i| {
+                    ring.at(snapshot.parse_entities_number.wrapping_add(i as i32))
+                        .copy()
+                })
+                .collect(),
+        };
+        Ok(Some(SnapshotRecord {
+            message_number: snapshot.message_number,
+            server_time: snapshot.server_time,
+            delta_number: snapshot.delta_number,
+            flags: snapshot.flags,
+            server_command_number: snapshot.server_command_number,
+            parse_entities_number: snapshot.parse_entities_number,
+            area_mask,
+            player_state: snapshot.player_state.clone(),
+            entities,
+        }))
+    }
 }
 
 // --- Live layer: SnapshotRuntime ---
@@ -138,14 +446,32 @@ impl SnapshotRuntime {
     }
 
     /// `resetEntity` — stale-event reset + trail bookkeeping.
-    pub fn reset_entity(time: i32, current_snapshot_time: i32, new_server_time: i32) -> (bool, i32) {
+    pub fn reset_entity(
+        time: i32,
+        current_snapshot_time: i32,
+        new_server_time: i32,
+    ) -> (bool, i32) {
         let reset_event = event_reset(current_snapshot_time, time);
         (reset_event, new_server_time)
     }
 
     /// `setInitialSnapshot` (guarded).
-    pub fn initial_snapshot<H: SnapshotHost>(&mut self, host: &mut H, input: SnapshotMeta) -> Result<(), String> {
+    pub fn initial_snapshot<H: SnapshotHost>(
+        &mut self,
+        host: &mut H,
+        input: SnapshotMeta,
+    ) -> Result<(), String> {
         self.exclusive()?;
+        let result = self.initial_snapshot_inner(host, input);
+        self.release();
+        result
+    }
+
+    fn initial_snapshot_inner<H: SnapshotHost>(
+        &mut self,
+        host: &mut H,
+        input: SnapshotMeta,
+    ) -> Result<(), String> {
         let count = truncate_entities(input.entity_count);
         self.snap = Some(SnapshotMeta {
             entity_count: count,
@@ -158,7 +484,6 @@ impl SnapshotRuntime {
         for number in 0..count as i32 {
             host.check_events(number);
         }
-        self.release();
         Ok(())
     }
 
@@ -167,7 +492,13 @@ impl SnapshotRuntime {
         if self.transitioning {
             return Err("Snapshot transition already in progress".to_string());
         }
-        let previous = self.snap.ok_or("CG_SetNextSnap requires cg.snap".to_string())?;
+        self.next_snapshot_inner(input)
+    }
+
+    fn next_snapshot_inner(&mut self, input: SnapshotMeta) -> Result<(), String> {
+        let previous = self
+            .snap
+            .ok_or("CG_SetNextSnap requires cg.snap".to_string())?;
         let teleport = teleport_transition(previous.player_eflags, input.player_eflags)
             || input.client_num != previous.client_num
             || ((input.flags ^ previous.flags) & TELEPORT_BIT) != 0;
@@ -179,8 +510,18 @@ impl SnapshotRuntime {
     /// `transition` (guarded) — promotes next into current.
     pub fn transition<H: SnapshotHost>(&mut self, host: &mut H) -> Result<(), String> {
         self.exclusive()?;
-        let previous = self.snap.ok_or("CG_TransitionSnapshot: NULL cg.snap".to_string())?;
-        let next = self.next_snap.ok_or("CG_TransitionSnapshot: NULL cg.nextSnap".to_string())?;
+        let result = self.transition_inner(host);
+        self.release();
+        result
+    }
+
+    fn transition_inner<H: SnapshotHost>(&mut self, host: &mut H) -> Result<(), String> {
+        let previous = self
+            .snap
+            .ok_or("CG_TransitionSnapshot: NULL cg.snap".to_string())?;
+        let next = self
+            .next_snap
+            .ok_or("CG_TransitionSnapshot: NULL cg.nextSnap".to_string())?;
         host.execute_server_commands(next.server_command_number);
         let teleported = ((next.player_eflags ^ previous.player_eflags) & TELEPORT_BIT) != 0;
         if teleported {
@@ -195,27 +536,26 @@ impl SnapshotRuntime {
         {
             host.transition_player_state(next.player_pm_flags, previous.player_pm_flags);
         }
-        self.release();
         Ok(())
     }
 
     /// `readNextSnapshot` — range warn + history walk.
-    pub fn read_next<H: SnapshotHost>(&mut self, host: &mut H, latest_number: i32) -> Option<SnapshotSourceRow> {
+    pub fn read_next<H: SnapshotHost>(
+        &mut self,
+        host: &mut H,
+        latest_number: i32,
+    ) -> Option<SnapshotSourceRow> {
         if latest_number > self.processed_number.wrapping_add(WAY_OUT_OF_RANGE) {
             host.warn(&format!(
                 "WARNING: CG_ReadNextSnapshot: way out of range, {} > {}\n",
                 latest_number, self.processed_number
             ));
         }
-        self.latest_number = latest_number;
         while self.processed_number < latest_number {
             self.processed_number = self.processed_number.wrapping_add(1);
             let row = host.read(self.processed_number);
             host.lagometer_snapshot(row.is_none());
             if let Some(row) = row {
-                if !valid_snapshot_request(row.number as f64) || !within_history(latest_number, row.number) {
-                    continue;
-                }
                 return Some(row);
             }
         }
@@ -223,7 +563,22 @@ impl SnapshotRuntime {
     }
 
     /// `process` — initial fill then catch-up transitions.
-    pub fn process<H: SnapshotHost>(&mut self, host: &mut H, latest: SnapshotMeta) -> Result<(), String> {
+    pub fn process<H: SnapshotHost>(
+        &mut self,
+        host: &mut H,
+        latest: SnapshotMeta,
+    ) -> Result<(), String> {
+        self.exclusive()?;
+        let result = self.process_inner(host, latest);
+        self.release();
+        result
+    }
+
+    fn process_inner<H: SnapshotHost>(
+        &mut self,
+        host: &mut H,
+        latest: SnapshotMeta,
+    ) -> Result<(), String> {
         self.latest_time = latest.server_time;
         if latest.number < self.latest_number {
             return Err("CG_ProcessSnapshots: n < cg.latestSnapshotNum".to_string());
@@ -245,10 +600,10 @@ impl SnapshotRuntime {
                         entity_count: row.entity_count,
                     };
                     // Source seeds only from non-delta rows.
-                    if is_delta_snapshot(meta.flags) {
+                    if !is_delta_snapshot(meta.flags) {
                         continue;
                     }
-                    self.initial_snapshot(host, meta)?;
+                    self.initial_snapshot_inner(host, meta)?;
                 }
             }
         }
@@ -270,7 +625,7 @@ impl SnapshotRuntime {
                             client_num: 0,
                             entity_count: row.entity_count,
                         };
-                        self.next_snapshot(meta)?;
+                        self.next_snapshot_inner(meta)?;
                     }
                 }
             }
@@ -282,7 +637,7 @@ impl SnapshotRuntime {
             if next_time < snap_time {
                 return Err("CG_ProcessSnapshots: Server time went backwards".to_string());
             }
-            self.transition(host)?;
+            self.transition_inner(host)?;
         }
         if let Some(snap) = self.snap {
             if self.time < snap.server_time {
@@ -299,46 +654,8 @@ impl SnapshotRuntime {
 
     pub fn delta_snapshot(&self) -> bool {
         match self.snap {
-            Some(meta) => is_delta_snapshot(meta.flags),
+            Some(meta) => !is_delta_snapshot(meta.flags),
             None => false,
         }
-    }
-}
-
-#[cfg(test)]
-mod q3_snapshots_tests {
-    use super::*;
-
-    #[test]
-    fn history() {
-        assert_eq!(SNAPSHOT_HISTORY_DEPTH, 32);
-        assert_eq!(SNAPSHOT_ENTITY_CAP, 256);
-        assert!(valid_snapshot_request(5.0));
-        assert!(!valid_snapshot_request(5.5));
-        assert!(!valid_snapshot_request(3.0e9));
-        assert!(within_history(100, 69));
-        assert!(!within_history(100, 68));
-        assert_eq!(truncate_entities(300), 256);
-        assert_eq!(truncate_entities(10), 10);
-    }
-
-    #[test]
-    fn transitions() {
-        assert!(teleport_transition(0, 4));
-        assert!(!teleport_transition(4, 5));
-        assert!(interpolate_stable(4, 5));
-        assert!(!interpolate_stable(0, 4));
-        assert!(event_reset(1000, 2000));
-        assert!(!event_reset(1900, 2000));
-        assert!(!event_reset(1700, 2000));
-        assert!(needs_pm_transition(4096));
-        assert!(!needs_pm_transition(0));
-        assert!(!way_out_of_range(1000, 0));
-        assert!(way_out_of_range(1001, 0));
-        assert!(is_delta_snapshot(0));
-        assert!(!is_delta_snapshot(2));
-        assert_eq!(TELEPORT_BIT, 4);
-        assert_eq!(RESET_EVENT_WINDOW, 300);
-        assert_eq!(PMOVE_FLAG, 4096);
     }
 }

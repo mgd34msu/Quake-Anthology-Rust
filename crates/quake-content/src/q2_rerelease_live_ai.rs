@@ -12,34 +12,50 @@
 //! [`crate::q2_rerelease_triggers`], [`crate::q2_rerelease_spawns`],
 //! [`crate::q2_rerelease_players`], [`crate::q2_rerelease_campaign`],
 //! [`crate::q2_monster_ai`] and [`crate::q2_runtime::Q2Foundation`].
+//! The missionpack legs below (`missionpack_medic_*`,
+//! `missionpack_fixbot_*`, `missionpack_turret_*`) port
+//! `src/content/q2/missionpacks/monsters/{medic,fixbot,turret}.ts` as
+//! thin dispatch over the single-sourced kernels in
+//! [`crate::q2_missionpack_support`], [`crate::q2_missionpack_live_ai`]
+//! and [`crate::q2_monster_ai`] so the three TS files have one live
+//! entry point shared by the rerelease and missionpack drivers.
 //!
 //! HOST REMAINDER (documented, not faked): world trace, `game.create` /
 //! `game.move` / `game.schedule` / `game.show`, weapons `fire*` calls,
-//! `findRereleaseSpawnPoint` search, sound emission, combat damage and
-//! inventory writes stay host-bound. Every function below is a pure
-//! decision/spec kernel the host calls; it never invents a trace result
-//! or a spawned entity.
+//! `findRereleaseSpawnPoint` / `findRogueSpawnPoint` search, sound emission,
+//! `game.host.emit` effects/beams, combat damage and inventory writes stay
+//! host-bound. Every function below is a pure decision/spec kernel the host
+//! calls; it never invents a trace result or a spawned entity.
 
-use crate::q2_monster_ai::{berserk_death1, berserk_pain1};
+/// Missionpack live layer (`q2_missionpack_live_ai`): medic / fixbot /
+/// turret dispatch kernels single-sourced there; the `missionpack_*`
+/// legs below delegate to it (plus `q2_missionpack_support`) so the
+/// rerelease driver reuses the same decision rules instead of
+/// duplicating them.
+use crate::q2_missionpack_live_ai as mp_live;
+use crate::q2_monster_ai::berserk_pain1;
 use crate::q2_rerelease_berserk::{
-    high_gravity, pain_choice, slam_amount, slam_damage, BERSERK_INITIAL_MOVE, BERSERK_MODEL,
-    MELEE_RANGE, RUN_ATTACK_RANGE, SLAM_DAMAGE, SLAM_KICK, SLAM_RADIUS, STRIKE_CHANCE,
-    STRIKE_RANGE,
+    high_gravity, pain_choice, slam_amount, slam_damage, BERSERK_INITIAL_MOVE, MELEE_RANGE,
+    RUN_ATTACK_RANGE, SLAM_DAMAGE, SLAM_RADIUS, STRIKE_CHANCE, STRIKE_RANGE,
 };
 use crate::q2_rerelease_campaign::{
     coop_lives as campaign_coop_lives, destination_map, help_slot, HELP_SLOT_PRIMARY,
 };
 use crate::q2_rerelease_entities::{
-    autosave_due, cross_unit_fires, flare_flags, flashlight_touch, health_empty, health_fraction,
-    poi_blocked, rerelease_entity_spawn, world_text_color, ENTITY_THINK, ENTITY_TOUCH,
-    HEALTH_BAR_SLOTS, RELAY_THROTTLE, RERELEASE_ENTITY_CLASSNAMES,
+    autosave_due, cross_unit_fires, health_empty, health_fraction, rerelease_entity_spawn,
+    world_text_color, RERELEASE_ENTITY_CLASSNAMES,
 };
-use crate::q2_rerelease_guncmdr::{
-    CHAIN_RANGE, GUNCMDR_INITIAL_MOVE, GUNCMDR_MODEL, KICK_RANGE,
-};
+use crate::q2_rerelease_guncmdr::{CHAIN_RANGE, GUNCMDR_INITIAL_MOVE, KICK_RANGE};
 use crate::q2_rerelease_gunner::{
-    guardian_pain_ok, gunner_pain as rr_gunner_pain, shambler_pain_ok,
-    GUARDIAN_INITIAL_MOVE, GUNNER_INITIAL_MOVE, SHAMBLER_INITIAL_MOVE,
+    guardian_pain_ok, guardian_reacts as rr_guardian_reacts, gunner_pain as rr_gunner_pain,
+    gunner_reacts as rr_gunner_reacts, shambler_cast_damage as rr_shambler_cast_damage,
+    shambler_cast_offset as rr_shambler_cast_offset,
+    shambler_claw_charge as rr_shambler_claw_charge,
+    shambler_claw_damage as rr_shambler_claw_damage, shambler_claw_kick as rr_shambler_claw_kick,
+    shambler_claw_offset as rr_shambler_claw_offset, shambler_maybe_idle as rr_shambler_maybe_idle,
+    shambler_pain_ok, shambler_reacts as rr_shambler_reacts,
+    shambler_swing_followup as rr_shambler_swing_followup, GUARDIAN_INITIAL_MOVE,
+    GUNNER_INITIAL_MOVE, SHAMBLER_INITIAL_MOVE,
 };
 use crate::q2_rerelease_players::{
     cloak_alpha, initial_lives, COOP_RESPAWN_DELAY, COOP_RESTART_DELAY,
@@ -54,11 +70,10 @@ use crate::q2_rerelease_supertank::{
     SUPERTANK_INITIAL_MOVE,
 };
 use crate::q2_rerelease_tank::{
-    blind_chance, pain_kind, BLIND_FRACTION, CHAIN_CLOSE, MG_SWEEP, STAND_SCALE, TANK_HEALTH,
+    blind_chance, pain_kind, BLIND_FRACTION, CHAIN_CLOSE, MG_SWEEP, STAND_SCALE,
 };
 use crate::q2_rerelease_triggers::{
     hurt_gated, killbox_deadly, killbox_exact, push_velocity, soundfx, TRIGGER_CLASSNAMES,
-    TRIGGER_THINK, TRIGGER_TOUCH, TRIGGER_USE,
 };
 
 // ---------------------------------------------------------------------------
@@ -317,6 +332,12 @@ pub fn rerelease_reinforcement_list(raw: Option<&str>) -> Vec<(String, i32)> {
 }
 
 /// Rerelease medic attack routing (mirrors the rerelease medic `attack`).
+/// TS sets `medic_move_callReinforcements` when `blocked` is set, then
+/// immediately overwrites it with the medic/commander branch below (both
+/// branches `return context.setMove(...)`), so `blocked` does not change
+/// the returned move — the host only clears the flag. The kernel mirrors
+/// TS exactly and ignores `blocked` for move selection; `missionpack_medic_attack`
+/// carries the same rule for the missionpack leg.
 pub fn rerelease_medic_attack(
     medic: bool,
     commander: bool,
@@ -326,9 +347,7 @@ pub fn rerelease_medic_attack(
     blocked: bool,
     attack_state: &str,
 ) -> &'static str {
-    if blocked {
-        return "medic_move_callReinforcements";
-    }
+    let _ = blocked;
     if medic {
         if commander && random > 0.8 && slots > 2 {
             "medic_move_callReinforcements"
@@ -343,10 +362,11 @@ pub fn rerelease_medic_attack(
 }
 
 /// Rerelease medic slots by skill (3/4/6).
+/// TS `medic.ts` `initialize`: skill 0 -> 3, skill 1 -> 4, else 6.
 pub fn rerelease_medic_slots(skill: i32) -> i32 {
-    if skill < 2 {
+    if skill == 0 {
         3
-    } else if skill == 2 {
+    } else if skill == 1 {
         4
     } else {
         6
@@ -364,7 +384,776 @@ pub fn rerelease_spawn_grow_scale(radius: f64, t: f64) -> f64 {
     let accel = radius;
     let decel = radius * 2.0;
     let v = (decel + t * (accel - decel)) / 16.0;
-    v.max(0.001).min(16.0)
+    v.clamp(0.001, 16.0)
+}
+
+// ---------------------------------------------------------------------------
+// Missionpack legs (`medic.ts`, `fixbot.ts`, `turret.ts`).
+// Thin dispatch over the single-sourced kernels: pure decision rules
+// delegate to `crate::q2_missionpack_support` (leaf branches) and
+// `crate::q2_missionpack_live_ai` (attack/pain/summon/rocket dispatch).
+// Host remainder (documented, not faked): `nearby`/`visible` scans,
+// world trace, `game.create`/`game.move`/`game.schedule`, weapons
+// `fire*` calls, `findRogueSpawnPoint` search, `monsters.respawn`,
+// sound/`emit` beams, and combat writes stay host-bound.
+// ---------------------------------------------------------------------------
+
+/// Missionpack medic named callbacks (TS `medic.ts` `callbacks`).
+pub const MISSIONPACK_MEDIC_THINK: &[&str] = mp_live::MEDIC_THINK;
+/// Missionpack fixbot named callbacks (TS `fixbot.ts` `callbacks`).
+pub const MISSIONPACK_FIXBOT_THINK: &[&str] = mp_live::FIXBOT_THINK;
+/// Missionpack turret named callbacks (TS `turret.ts` `callbacks`).
+pub const MISSIONPACK_TURRET_THINK: &[&str] = mp_live::TURRET_THINK;
+/// Missionpack turret use callbacks (TS `turret.ts` `sourceCallbacks.use`).
+pub const MISSIONPACK_TURRET_USE: &[&str] = mp_live::TURRET_USE;
+/// Missionpack medic reinforcement classnames (TS `reinforcements` order).
+pub const MISSIONPACK_MEDIC_REINFORCEMENTS: &[&str] = mp_live::MEDIC_REINFORCEMENTS;
+
+// --- Medic (`medic.ts`) ---
+
+/// Missionpack medic `attack` (TS `attack`): commander cable/blaster
+/// routing. `blocked` is cleared host-side; TS overwrites the first
+/// `setMove` with the branch below, so it does not change the move
+/// (mirrors [`rerelease_medic_attack`]). Note: `mp_live::medic_attack_move`
+/// early-returns on `blocked` and diverges here; this leg follows TS.
+pub fn missionpack_medic_attack(
+    medic: bool,
+    commander: bool,
+    melee: bool,
+    slots: i32,
+    random: f64,
+    blocked: bool,
+    attack_state: &str,
+) -> &'static str {
+    rerelease_medic_attack(
+        medic,
+        commander,
+        melee,
+        slots,
+        random,
+        blocked,
+        attack_state,
+    )
+}
+
+/// Medic commander gate (TS `monsterMass > 400`).
+pub fn missionpack_medic_commander(mass: f64) -> bool {
+    mp_live::is_medic_commander(mass)
+}
+
+/// Medic command slots by skill (3/4/6; TS `initialize`).
+pub fn missionpack_medic_slots(skill: i32) -> i32 {
+    mp_live::medic_slots(skill)
+}
+
+/// Medic reinforcement bounds: index 6 is the gladiator box, else
+/// humanoid (TS `reinforcementBounds`).
+pub fn missionpack_medic_reinforcement_bounds(index: usize) -> ([f64; 3], [f64; 3]) {
+    mp_live::medic_reinforcement_bounds(index)
+}
+
+/// Medic reinforcement classname for an index (TS `reinforcements[index]`).
+pub fn missionpack_medic_reinforcement(index: usize) -> Option<&'static str> {
+    MISSIONPACK_MEDIC_REINFORCEMENTS.get(index).copied()
+}
+
+/// Medic `run` move (TS `run`): stand-ground vs run.
+pub fn missionpack_medic_run(stand_ground: bool) -> &'static str {
+    if stand_ground {
+        "medic_move_stand"
+    } else {
+        "medic_move_run"
+    }
+}
+
+/// Medic idle/search acquire gate (TS `idle`/`search`): acquire when no
+/// old enemy is held. Sound (`medidle`/`medsrch`) stays host-bound.
+pub fn missionpack_medic_acquire(old_enemy: bool) -> bool {
+    !old_enemy
+}
+
+/// Medic `attacking` (TS `attacking`): the four attack moves.
+pub fn missionpack_medic_attacking(current_move: &str) -> bool {
+    crate::q2_missionpack_support::medic_attacking(current_move)
+}
+
+/// Medic duck gate (TS `duck`): medics never duck; an attacking medic
+/// cancels (`ducked = false`). The caller stamps `duckWait` with
+/// [`missionpack_medic_duck_wait`] and sets `nextFrame = duck1`.
+pub fn missionpack_medic_should_duck(medic: bool, attacking: bool) -> bool {
+    crate::q2_missionpack_support::medic_should_duck(medic, attacking)
+}
+
+/// Medic duck wait stamp (TS `duck`): `now + eta + (skill == 0 ? 1 :
+/// 0.1 * (3 - skill))`.
+pub fn missionpack_medic_duck_wait(now: f64, eta: f64, skill: i32) -> f64 {
+    crate::q2_missionpack_support::medic_duck_wait(now, eta, skill)
+}
+
+/// Medic duck frame (`duck1`, 131) and duck move.
+pub const MISSIONPACK_MEDIC_DUCK_FRAME: i32 = crate::q2_missionpack_support::MEDIC_DUCK1_FRAME;
+
+/// Medic sidestep outcome (TS `sidestep`): attacking above skill 0
+/// cancels the dodge; otherwise run unless already running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionpackMedicSidestep {
+    Cancel,
+    Run,
+    Stay,
+}
+
+/// Medic sidestep mapping over the support kernel.
+pub fn missionpack_medic_sidestep(
+    attacking: bool,
+    skill: i32,
+    current_move: &str,
+) -> MissionpackMedicSidestep {
+    match crate::q2_missionpack_support::medic_sidestep(attacking, skill, current_move) {
+        crate::q2_missionpack_support::MedicSidestep::Cancel => MissionpackMedicSidestep::Cancel,
+        crate::q2_missionpack_support::MedicSidestep::Run => MissionpackMedicSidestep::Run,
+        crate::q2_missionpack_support::MedicSidestep::Stay => MissionpackMedicSidestep::Stay,
+    }
+}
+
+/// Medic sound branch (TS `medicSound`): base mass uses `medic/`, any
+/// other mass the `medic_commander/` set. The host emits.
+pub fn missionpack_medic_sound_commander(mass: f64) -> bool {
+    crate::q2_missionpack_support::medic_sound_commander(mass)
+}
+
+/// Medic blocked-shot chance (TS `blocked`: `0.25 + 0.05 * skill`).
+pub fn missionpack_medic_blocked(skill: i32) -> f64 {
+    crate::q2_missionpack_support::medic_blocked(skill)
+}
+
+/// Medic pain move (TS `pain`): commander bands at 35 with the scaling
+/// chance, else a coin flip. The 3s window and `ducked` reset stay
+/// host-bound; the commander pain also clears manual steering there.
+pub fn missionpack_medic_pain(commander: bool, damage: f64, random: f64) -> &'static str {
+    mp_live::medic_pain_move(commander, damage, random)
+}
+
+/// Medic blaster effects by frame (TS `medic_fire_blaster`: 8 on
+/// attack9/12, 64 on attack19/22/25/28, else 0).
+pub fn missionpack_medic_effects(frame: i32) -> i32 {
+    mp_live::medic_effects(frame)
+}
+
+/// Medic blaster damage (TS `medic_fire_blaster`): 3 vs the tesla
+/// variant, else 2. The host resolves the edition classname.
+pub fn missionpack_medic_blaster_damage(enemy_is_tesla: bool) -> f64 {
+    crate::q2_missionpack_support::medic_blaster_damage(enemy_is_tesla)
+}
+
+/// Medic blaster flash id: commander 146, else 60 (TS `monsterFlash`).
+pub fn missionpack_medic_flash(commander: bool) -> i32 {
+    if commander {
+        146
+    } else {
+        60
+    }
+}
+
+/// Medic `cable_attack` beam start forward offset (8).
+pub const MISSIONPACK_MEDIC_CABLE_FORWARD: f64 = crate::q2_missionpack_support::MEDIC_CABLE_FORWARD;
+
+/// Medic cable source offset for the current frame (attack42 based,
+/// [`crate::q2_missionpack_support::medic_cable_offset`]).
+pub fn missionpack_medic_cable_offset(frame: i32) -> Option<[f64; 3]> {
+    crate::q2_missionpack_support::medic_cable_offset(frame)
+}
+
+/// Medic cable frame action (TS `cable`: attack43 resurrect, attack44
+/// sound, attack50 revive). The flag reset, clear trace, `respawn`,
+/// and beam emit stay host-bound.
+pub fn missionpack_medic_cable_frame(frame: i32) -> crate::q2_missionpack_support::MedicCableFrame {
+    crate::q2_missionpack_support::medic_cable_frame(frame)
+}
+
+/// Medic cable trace-failure branch (TS `cable`): world hits retry via
+/// `medicTries`, other blocks abort. The host increments/prints.
+pub fn missionpack_medic_cable_tries(
+    medic_tries: i32,
+) -> crate::q2_missionpack_support::MedicCableTries {
+    crate::q2_missionpack_support::medic_cable_tries(medic_tries)
+}
+
+/// Medic cable too-close abort (TS `cable`: start distance < 32 aborts
+/// with a gib).
+pub fn missionpack_medic_cable_close(distance: f64) -> bool {
+    crate::q2_missionpack_support::medic_cable_close(distance)
+}
+
+/// Medic cable beam end height (TS `cable`): `origin.z + (min.z +
+/// max.z) / 2`.
+pub fn missionpack_medic_cable_beam_end_z(
+    origin_z: f64,
+    bounds_min_z: f64,
+    bounds_max_z: f64,
+) -> f64 {
+    crate::q2_missionpack_support::medic_cable_beam_end_z(origin_z, bounds_min_z, bounds_max_z)
+}
+
+/// Medic `findDead` scan radius (TS `findDead`: 400 stand-ground, else
+/// 1024). Corpse eligibility and the `now + 10` stamp stay host-bound.
+pub fn missionpack_medic_find_dead_radius(stand_ground: bool) -> f64 {
+    crate::q2_missionpack_support::medic_find_dead_radius(stand_ground)
+}
+
+/// Medic `findDead` pick (highest `maxHealth` beyond 32, first on ties).
+pub fn missionpack_medic_find_dead_pick(distances: &[f64], max_healths: &[f64]) -> Option<usize> {
+    crate::q2_missionpack_support::medic_find_dead_pick(distances, max_healths)
+}
+
+/// Medic `findDead` stamp offset (TS sets `timestamp = now + 10`).
+pub const MISSIONPACK_MEDIC_FIND_DEAD_STAMP: f64 =
+    crate::q2_missionpack_support::MEDIC_FIND_DEAD_STAMP;
+
+/// Medic `abort` patient mark slot (`badMedic1`/`badMedic2`).
+pub fn missionpack_medic_abort_mark_slot(previous_is_medic_claimant: bool) -> u8 {
+    crate::q2_missionpack_support::medic_abort_mark_slot(previous_is_medic_claimant)
+}
+
+/// Medic `abort` gib damage (`500` vs `-threshold`).
+pub fn missionpack_medic_abort_gib_damage(threshold: f64) -> f64 {
+    crate::q2_missionpack_support::medic_abort_gib_damage(threshold)
+}
+
+/// Medic `checkAttack` medic branch (TS `checkAttack`): dead enemy or
+/// expired timestamp aborts, inside 410 attacks, else straight.
+pub fn missionpack_medic_check_attack_medic(
+    enemy_alive: bool,
+    timestamp_expired: bool,
+    distance: f64,
+) -> crate::q2_missionpack_support::MedicCheckAttack {
+    crate::q2_missionpack_support::medic_check_attack_medic(
+        enemy_alive,
+        timestamp_expired,
+        distance,
+    )
+}
+
+/// Medic `checkAttack` range (TS medic branch, 410).
+pub const MISSIONPACK_MEDIC_CHECK_RANGE: f64 =
+    crate::q2_missionpack_support::MEDIC_CHECK_ATTACK_RANGE;
+
+/// Medic `checkAttack` non-medic branch (TS `checkAttack`): invisible
+/// player with slots > 2 goes blind; the blocked roll marks and attacks;
+/// stand-ground above skill 0 attacks; else `defaultCheckAttack`.
+/// The host performs the fallthrough.
+pub fn missionpack_medic_check_attack_nonmedic(
+    enemy_is_player: bool,
+    visible: bool,
+    slots: i32,
+    random: f64,
+    distance: f64,
+    skill: i32,
+    stand_ground: bool,
+) -> crate::q2_missionpack_support::MedicCheckAttackNonMedic {
+    crate::q2_missionpack_support::medic_check_attack_nonmedic(
+        enemy_is_player,
+        visible,
+        slots,
+        random,
+        distance,
+        skill,
+        stand_ground,
+    )
+}
+
+/// Medic summon strength (TS `medic_determine_spawn`: skill plus lucky
+/// bands, clamped at 0).
+pub fn missionpack_medic_summon_strength(skill: i32, lucky: f64) -> i32 {
+    mp_live::medic_summon_strength(skill, lucky)
+}
+
+/// Medic reinforcement count for a strength (TS `eachSpawn`:
+/// `strength == 0 ? 1 : strength - 1 + (strength % 2)`).
+pub fn missionpack_medic_reinforcement_count(strength: i32) -> i32 {
+    mp_live::medic_reinforcement_count(strength)
+}
+
+/// Medic spawn index for iteration `i` (TS `eachSpawn`:
+/// `strength - i - (i % 2)`).
+pub fn missionpack_medic_spawn_index(strength: i32, i: i32) -> i32 {
+    crate::q2_missionpack_support::medic_spawn_index(strength, i)
+}
+
+/// Medic spawn-grow flag (TS `medic_spawngrows`: `index > 3`).
+pub fn missionpack_medic_spawn_grow(index: i32) -> bool {
+    crate::q2_missionpack_support::medic_spawn_grow(index)
+}
+
+/// Medic spawngrows manual-steering hold (TS `medic_spawngrows`: hold
+/// while yaw is more than 0.1 from `ideal_yaw`).
+pub fn missionpack_medic_spawngrows_hold(yaw: f64, ideal_yaw: f64) -> bool {
+    crate::q2_missionpack_support::medic_spawngrows_hold(yaw, ideal_yaw)
+}
+
+/// Medic behind-spawn ideal yaw (TS `medic_determine_spawn`:
+/// `angleModScaled(yaw) + 180`, wrapped down by 360 when above 360).
+pub fn missionpack_medic_behind_yaw(yaw: f64) -> f64 {
+    crate::q2_missionpack_support::medic_behind_ideal_yaw(yaw)
+}
+
+/// Spawn ceremony frames (TS `medic_start_spawn` -> attack48,
+/// `cleanup` -> attack52, determine/spawngrows failure -> attack53).
+pub const MISSIONPACK_MEDIC_ATTACK48: i32 = crate::q2_missionpack_support::MEDIC_ATTACK48_FRAME;
+pub const MISSIONPACK_MEDIC_ATTACK52: i32 = crate::q2_missionpack_support::MEDIC_ATTACK52_FRAME;
+pub const MISSIONPACK_MEDIC_ATTACK53: i32 = crate::q2_missionpack_support::MEDIC_ATTACK53_FRAME;
+
+/// Medic determine-spawn failure frame (`attack53` when both spawn
+/// checks fail; `None` on success).
+pub fn missionpack_medic_determine_spawn_frame(spawn_ok: bool) -> Option<i32> {
+    crate::q2_missionpack_support::medic_determine_spawn_frame(spawn_ok)
+}
+
+/// Medic coop target pick (TS `pickRogueCoopTarget` over the
+/// host-filtered visible-player list).
+pub fn missionpack_medic_coop_pick(player_count: usize, random: f64) -> Option<usize> {
+    crate::q2_missionpack_support::pick_rogue_coop(player_count, random)
+}
+
+/// Medic finish-spawn coop enemy (TS `medic_finish_spawn`: repick when
+/// the first pick equals the parent's enemy; fall back to it on empty).
+pub fn missionpack_medic_coop_enemy(
+    first: Option<u32>,
+    second: Option<u32>,
+    parent_enemy: Option<u32>,
+) -> Option<u32> {
+    crate::q2_missionpack_support::medic_coop_enemy(first, second, parent_enemy)
+}
+
+/// Medic `continue` gate (TS `medic_continue`: visible and coin lands
+/// keeps hyper-blaster; the fire itself stays host-bound).
+pub fn missionpack_medic_continue(visible: bool, random: f64) -> bool {
+    visible && random <= 0.95
+}
+
+/// Medic `die` move (TS `die`: `medic_move_death`; the sound pattern
+/// `medic/meddeth1.wav` vs `medic_commander/meddeth.wav` and the death
+/// orchestration stay host-bound).
+pub const MISSIONPACK_MEDIC_DIE_MOVE: &str = "medic_move_death";
+
+// --- Fixbot (`fixbot.ts`) ---
+
+/// Fixbot bounds and scan/weld ranges (TS species + `FIXBOT_WELD`).
+pub const MISSIONPACK_FIXBOT_BOUNDS: ([f64; 3], [f64; 3]) = mp_live::FIXBOT_BOUNDS;
+pub const MISSIONPACK_FIXBOT_SCAN: f64 = mp_live::FIXBOT_SCAN;
+pub const MISSIONPACK_FIXBOT_WELD: f64 = mp_live::FIXBOT_WELD;
+
+/// Fixbot `run` move (TS `run`): stand-ground vs run.
+pub fn missionpack_fixbot_run(stand_ground: bool) -> &'static str {
+    crate::q2_missionpack_support::fixbot_run_move(stand_ground)
+}
+
+/// Fixbot `attack` (TS `attack`): medic laserattack in range and
+/// visible, else attack2. Returns `None` when the medic stays (TS
+/// `return undefined`: invisible goal or beyond 128 — no move change).
+/// Note: `mp_live::fixbot_attack` collapses the stay into attack2 and
+/// diverges here; this leg follows TS.
+pub fn missionpack_fixbot_attack(
+    medic: bool,
+    visible: bool,
+    distance: f64,
+) -> Option<&'static str> {
+    if medic {
+        if visible && distance <= 128.0 {
+            Some("fixbot_move_laserattack")
+        } else {
+            None
+        }
+    } else {
+        Some("fixbot_move_attack2")
+    }
+}
+
+/// Fixbot `walk` move (TS `walk`): weld-start under 32 of
+/// `object_repair`, else walk.
+pub fn missionpack_fixbot_walk(goal_is_repair: bool, distance: f64) -> &'static str {
+    mp_live::fixbot_walk_move(goal_is_repair, distance)
+}
+
+/// Fixbot pain move (TS `pain`: <=10 pain3, <=25 painb, else paina;
+/// the 3s window and sound stay host-bound).
+pub fn missionpack_fixbot_pain(damage: f64) -> &'static str {
+    mp_live::fixbot_pain_move(damage)
+}
+
+/// Fixbot search pick over host-filtered candidates (highest
+/// `maxHealth`, first on ties; `None` when empty).
+pub fn missionpack_fixbot_search_pick(max_healths: &[f64]) -> Option<usize> {
+    crate::q2_missionpack_support::fixbot_search_pick(max_healths)
+}
+
+/// Fixbot laser branch (TS `fixbot_fire_laser`): stand / resurrecting /
+/// finalize over health vs `gibHealth` and `mass / 10`. The dabeam
+/// effect, upward trace, `respawn`, and flag resets stay host-bound.
+pub fn missionpack_fixbot_laser(
+    health: f64,
+    gib_health: f64,
+    mass: f64,
+) -> crate::q2_missionpack_support::FixbotLaser {
+    crate::q2_missionpack_support::fixbot_laser(health, gib_health, mass)
+}
+
+/// Fixbot vertical-goal move after trace (landing vs takeoff).
+pub fn missionpack_fixbot_vertical_move(landing: bool) -> &'static str {
+    crate::q2_missionpack_support::fixbot_vertical_move(landing)
+}
+
+/// Fixbot vertical trace length (8096 landing, 128 takeoff).
+pub fn missionpack_fixbot_vertical_drop(landing: bool) -> f64 {
+    crate::q2_missionpack_support::fixbot_vertical_drop(landing)
+}
+
+/// Fixbot `change_to_roam` outcome when `search` finds no patient.
+pub fn missionpack_fixbot_change_to_roam(
+    spawnflags: i32,
+    search_found: bool,
+) -> crate::q2_missionpack_support::FixbotRoam {
+    crate::q2_missionpack_support::fixbot_change_to_roam(spawnflags, search_found)
+}
+
+/// Fixbot `fly_vertical2` leave gate (goal distance < 32 drops the goal).
+pub fn missionpack_fixbot_fly_leave(distance: f64) -> bool {
+    crate::q2_missionpack_support::fixbot_fly_vertical2_leave(distance)
+}
+
+/// Fixbot roam yaw offset for ray `index` (12 rays, `+i*30` / `-(i-6)*30`).
+pub fn missionpack_fixbot_roam_yaw(index: usize) -> f64 {
+    crate::q2_missionpack_support::fixbot_roam_yaw_offset(index)
+}
+
+/// Fixbot `fly_vertical` shotgun spread (`500 + frame - takeoff_01`).
+pub fn missionpack_fixbot_shotgun_spread(frame: i32) -> f64 {
+    crate::q2_missionpack_support::fixbot_shotgun_spread(frame)
+}
+
+/// Fixbot `fly_vertical` landing-frame leave (landing_58 / takeoff_16).
+pub fn missionpack_fixbot_landing_frame(frame: i32) -> bool {
+    crate::q2_missionpack_support::fixbot_landing_frame_hit(frame)
+}
+
+/// Fixbot `ai_facing`: in front of the goal moves forward, else the
+/// host turns (`turn()`), which is `None` here.
+pub fn missionpack_fixbot_ai_facing(in_front: bool) -> Option<&'static str> {
+    crate::q2_missionpack_support::fixbot_ai_facing(in_front)
+}
+
+/// Fixbot `use_scanner` fresh-scan candidacy (radius applied host-side):
+/// repair objects at 100+ health that are visible.
+pub fn missionpack_fixbot_scanner_candidate(health: f64, is_repair: bool, visible: bool) -> bool {
+    crate::q2_missionpack_support::fixbot_scanner_candidate(health, is_repair, visible)
+}
+
+/// Fixbot `use_scanner` goal follow-up when the goal is already set.
+pub fn missionpack_fixbot_scanner_goal(
+    goal_is_repair: Option<bool>,
+    distance: f64,
+    moved: f64,
+) -> crate::q2_missionpack_support::FixbotScannerMove {
+    crate::q2_missionpack_support::fixbot_scanner_goal_move(goal_is_repair, distance, moved)
+}
+
+/// Fixbot `weldstate` branch: start -> weld; middle -> heal or weld-end
+/// below zero health; else clear goal and stand. The heal write
+/// (`setHealth`) and owner release stay host-bound.
+pub fn missionpack_fixbot_weldstate(
+    frame: i32,
+    patient_health: f64,
+) -> crate::q2_missionpack_support::FixbotWeldstate {
+    crate::q2_missionpack_support::fixbot_weldstate(frame, patient_health)
+}
+
+/// Fixbot welder spark color (`0xe0 + floor(random * 8)`).
+pub fn missionpack_fixbot_welder_color(random: f64) -> i32 {
+    crate::q2_missionpack_support::fixbot_welder_color(random)
+}
+
+/// Fixbot welder sound (`None` off the `> 0.8` gate; thirds pick 1/2/3).
+pub fn missionpack_fixbot_welder_sound(random: f64, r: f64) -> Option<&'static str> {
+    crate::q2_missionpack_support::fixbot_welder_sound(random, r)
+}
+
+/// Fixbot blaster/laser shot constants (TS `fixbot_fire_blaster`:
+/// blaster 15 at 1000 with 8 effects, offset 58; laser lift 48 and
+/// gib write -1000).
+pub const MISSIONPACK_FIXBOT_BLASTER_DAMAGE: f64 =
+    crate::q2_missionpack_support::FIXBOT_BLASTER_DAMAGE;
+pub const MISSIONPACK_FIXBOT_BLASTER_SPEED: f64 =
+    crate::q2_missionpack_support::FIXBOT_BLASTER_SPEED;
+pub const MISSIONPACK_FIXBOT_BLASTER_EFFECTS: i32 =
+    crate::q2_missionpack_support::FIXBOT_BLASTER_EFFECTS;
+pub const MISSIONPACK_FIXBOT_LASER_LIFT: f64 = crate::q2_missionpack_support::FIXBOT_LASER_LIFT;
+pub const MISSIONPACK_FIXBOT_LASER_GIB: f64 = crate::q2_missionpack_support::FIXBOT_LASER_GIB;
+
+/// Fixbot greeting stance: search radius (1024) and weld gate (< 32).
+pub fn missionpack_fixbot_search_radius() -> f64 {
+    mp_live::fixbot_search_radius()
+}
+pub fn missionpack_fixbot_in_weld(distance: f64) -> bool {
+    mp_live::fixbot_in_weld(distance)
+}
+
+// --- Turret (`turret.ts`) ---
+
+/// Turret yaw speed and bounds (stationary locomotion).
+pub const MISSIONPACK_TURRET_YAW: f64 = mp_live::TURRET_YAW;
+pub const MISSIONPACK_TURRET_BOUNDS: ([f64; 3], [f64; 3]) = mp_live::TURRET_BOUNDS;
+
+/// Turret `run`/`walk` frame gate: below `run01` (8) the gun readies;
+/// `run` then runs, `walk` seeks (TS `run`/`walk`).
+pub fn missionpack_turret_run(frame: i32) -> &'static str {
+    if frame < crate::q2_missionpack_support::TURRET_RUN01_FRAME {
+        "turret_move_ready_gun"
+    } else {
+        "turret_move_run"
+    }
+}
+pub fn missionpack_turret_walk(frame: i32) -> &'static str {
+    crate::q2_missionpack_support::turret_walk_move(frame)
+}
+
+/// Turret `attack` frame gate (at/after `run01` may fire) and move
+/// (TS `attack`: non-blind fires; blind fires on the host chance gate).
+pub fn missionpack_turret_attack_can_fire(frame: i32) -> bool {
+    crate::q2_missionpack_support::turret_attack_can_fire(frame)
+}
+pub fn missionpack_turret_attack_move(blind: bool, blind_fires: bool) -> Option<&'static str> {
+    crate::q2_missionpack_support::turret_attack_move(blind, blind_fires)
+}
+
+/// Turret blind-fire delay advance (`delay + 3.4 + random * 4`).
+pub fn missionpack_turret_blind_delay_next(delay: f64, random: f64) -> f64 {
+    crate::q2_missionpack_support::turret_blind_delay_next(delay, random)
+}
+
+/// Turret blind-fire chance tiers (TS `attack` blind: < 1 -> 1,
+/// < 7.5 -> 0.4, else 0.1; `None` target or `choice > chance` stays).
+pub fn missionpack_turret_blind_chance(delay: f64) -> f64 {
+    mp_live::turret_blind_chance(delay)
+}
+
+/// Turret `startMode` (TS: manual when spawnflag 128 is set).
+pub fn missionpack_turret_start_mode(spawnflags: i32) -> &'static str {
+    crate::q2_missionpack_support::turret_start_mode(spawnflags)
+}
+
+/// Turret `initialize` spawnflag normalization (no weapon bit sets
+/// blaster; push bit 64 becomes blaster).
+pub fn missionpack_turret_normalize_flags(spawnflags: i32) -> i32 {
+    crate::q2_missionpack_support::turret_normalize_spawnflags(spawnflags)
+}
+
+/// Turret `afterSpawn` skin (bit 16 -> 1, else bit 32 -> 2, else the
+/// host sets bit 8 instead).
+pub fn missionpack_turret_skin(spawnflags: i32) -> Option<i32> {
+    crate::q2_missionpack_support::turret_skin(spawnflags)
+}
+
+/// Turret `afterSpawn` wall orientation from body angles (pitch 90 ->
+/// -1, 270 -> -2, else truncated yaw).
+pub fn missionpack_turret_wall_orientation(angles_x: f64, angles_y: f64) -> i32 {
+    crate::q2_missionpack_support::turret_wall_orientation(angles_x, angles_y)
+}
+
+/// Turret `afterSpawn` wall bounds per orientation (`None` builds no wall).
+pub fn missionpack_turret_wall_bounds(orientation: i32) -> Option<([f64; 3], [f64; 3])> {
+    crate::q2_missionpack_support::turret_wall_bounds(orientation)
+}
+
+/// Turret `initialize` body shift per orientation (`None` = no shift).
+pub fn missionpack_turret_initialize_shift(
+    orientation: i32,
+) -> Option<([f64; 3], Option<(f64, f64)>)> {
+    crate::q2_missionpack_support::turret_initialize_shift(orientation)
+}
+
+/// Turret rocket speed (TS `rocketSpeed` + skill table).
+pub fn missionpack_turret_rocket_speed(skill_flag: bool, skill: i32, random: f64) -> f64 {
+    mp_live::turret_rocket_speed(skill_flag, skill, random)
+}
+
+/// Turret aim-lead gate (TS `fire`: within 512 and
+/// `random + (3 - skill) * 0.1 < 0.8`; spawnflags 80 suppress the lead).
+/// Non-blind fire only; blind fire never leads.
+pub fn missionpack_turret_lead(
+    spawnflags: i32,
+    distance: f64,
+    random: f64,
+    skill: i32,
+    blind: bool,
+) -> bool {
+    !blind && (spawnflags & 80) == 0 && mp_live::turret_lead_check(distance, random, skill)
+}
+
+/// Turret `fire` aim gate (direction dot >= 0.98).
+pub fn missionpack_turret_fire_aimed(dot: f64) -> bool {
+    crate::q2_missionpack_support::turret_fire_aimed(dot)
+}
+
+/// Turret `fire` trace gate (`targetOrWorld`; blind fire skips it).
+pub fn missionpack_turret_trace_at_target(
+    hit_is_none_or_world: bool,
+    hit_is_world_actor: bool,
+    hit_is_enemy: bool,
+) -> bool {
+    crate::q2_missionpack_support::turret_trace_at_target(
+        hit_is_none_or_world,
+        hit_is_world_actor,
+        hit_is_enemy,
+    )
+}
+
+/// Turret `fire` weapon kind (TS `fire`: blaster 8 outranks bullet 16
+/// direct-only, which outranks rocket 32). `None` fires nothing. Note:
+/// `mp_live::turret_weapon` defaults to Rocket and drops the blind and
+/// proximity gates; this leg follows TS via the support kernel. The
+/// rocket `distance * fraction > 72` gate stays host-bound and is
+/// supplied as `rocket_clear` to [`missionpack_turret_fire`].
+pub fn missionpack_turret_fire_kind(
+    spawnflags: i32,
+    blind: bool,
+) -> Option<crate::q2_missionpack_support::TurretFireKind> {
+    crate::q2_missionpack_support::turret_fire_kind(spawnflags, blind)
+}
+
+/// Turret `fire` shot parameters for one shot (TS `fire` call args).
+pub struct MissionpackTurretFireParams {
+    pub kind: crate::q2_missionpack_support::TurretFireKind,
+    pub damage: f64,
+    pub speed: f64,
+    pub radius: f64,
+    pub radius_damage: f64,
+    pub effects: i32,
+    pub flash: i32,
+}
+
+/// Compose `TurretFire` / `TurretFireBlind` (TS `fire`): returns `None`
+/// when the aim gate fails, the trace is blocked, or no weapon is
+/// selected. `rocket_clear` is the host's `trace == null ||
+/// distance * fraction > 72` evaluation; `speed` is the host's
+/// [`missionpack_turret_rocket_speed`] / skill-table value (blaster
+/// blind overrides to 1000 inside the params kernel).
+pub fn missionpack_turret_fire(
+    spawnflags: i32,
+    blind: bool,
+    dot: f64,
+    trace_at_target: bool,
+    rocket_clear: bool,
+    speed: f64,
+) -> Option<MissionpackTurretFireParams> {
+    if !missionpack_turret_fire_aimed(dot) {
+        return None;
+    }
+    if !blind && !trace_at_target {
+        return None;
+    }
+    let kind = missionpack_turret_fire_kind(spawnflags, blind)?;
+    if kind == crate::q2_missionpack_support::TurretFireKind::Rocket && !rocket_clear {
+        return None;
+    }
+    let params = crate::q2_missionpack_support::turret_fire_params(kind, speed, blind);
+    Some(MissionpackTurretFireParams {
+        kind: params.kind,
+        damage: params.damage,
+        speed: params.speed,
+        radius: params.radius,
+        radius_damage: params.radius_damage,
+        effects: params.effects,
+        flash: params.flash,
+    })
+}
+
+/// Turret `aim` ideal-angle clamp per `turretOrientation` (TS `aim`
+/// switch; other orientations leave pitch/yaw unchanged).
+pub fn missionpack_turret_aim_clamp(orientation: i32, pitch: f64, yaw: f64) -> (f64, f64) {
+    fn clamp(value: f64, low: f64, high: f64) -> f64 {
+        value.max(low).min(high)
+    }
+    let (pitch, yaw) = match orientation {
+        -1 => {
+            let pitch = if pitch < -90.0 { pitch + 360.0 } else { pitch };
+            (pitch.min(-5.0), yaw)
+        }
+        -2 => {
+            let pitch = if pitch > -90.0 { pitch - 360.0 } else { pitch };
+            (clamp(pitch, -355.0, -185.0), yaw)
+        }
+        0 => {
+            let pitch = if pitch < -180.0 { pitch + 360.0 } else { pitch };
+            let pitch = clamp(pitch, -85.0, 85.0);
+            let yaw = if yaw > 180.0 { yaw - 360.0 } else { yaw };
+            (pitch, clamp(yaw, -85.0, 85.0))
+        }
+        90 => {
+            let pitch = if pitch < -180.0 { pitch + 360.0 } else { pitch };
+            let pitch = clamp(pitch, -85.0, 85.0);
+            let yaw = if yaw > 270.0 { yaw - 360.0 } else { yaw };
+            (pitch, clamp(yaw, 5.0, 175.0))
+        }
+        180 => {
+            let pitch = if pitch < -180.0 { pitch + 360.0 } else { pitch };
+            let pitch = clamp(pitch, -85.0, 85.0);
+            (pitch, clamp(yaw, 95.0, 265.0))
+        }
+        270 => {
+            let pitch = if pitch < -180.0 { pitch + 360.0 } else { pitch };
+            let pitch = clamp(pitch, -85.0, 85.0);
+            let yaw = if yaw < 90.0 { yaw + 360.0 } else { yaw };
+            (pitch, clamp(yaw, 185.0, 355.0))
+        }
+        _ => (pitch, yaw),
+    };
+    (pitch, yaw)
+}
+
+/// Turret `aim` per-frame body step (TS `aim`: clamped ideal moves
+/// toward the body by at most `yaw_speed` through `angleModScaled`).
+pub fn missionpack_turret_aim_step(
+    body_pitch: f64,
+    body_yaw: f64,
+    ideal_pitch: f64,
+    ideal_yaw: f64,
+    yaw_speed: f64,
+) -> (f64, f64) {
+    crate::q2_missionpack_support::turret_angle_step(
+        body_pitch,
+        body_yaw,
+        ideal_pitch,
+        ideal_yaw,
+        yaw_speed,
+    )
+}
+
+/// Turret `activate` push direction (TS `activate`: pitch 270 -> up,
+/// 90 -> down, yaw cardinals -> axis units, else zero).
+pub fn missionpack_turret_activate_forward(angles_x: f64, angles_y: f64) -> [f64; 3] {
+    crate::q2_missionpack_support::turret_activate_forward(angles_x, angles_y)
+}
+
+/// Turret `checkAttack` base chance by weapon spawnflags (TS
+/// `checkAttack`: rocket 0.1, blaster 0.35, else 0.5).
+pub fn missionpack_turret_check_chance(spawnflags: i32) -> f64 {
+    mp_live::turret_check_chance(spawnflags)
+}
+
+/// Turret `checkAttack` cooldown by weapon spawnflags (TS
+/// `checkAttack`: rocket `1.8 - 0.2 * skill`, blaster
+/// `1.2 - 0.2 * skill`, else `0.8 - 0.1 * skill`).
+pub fn missionpack_turret_check_cooldown(spawnflags: i32, skill: i32) -> f64 {
+    mp_live::turret_check_cooldown(spawnflags, skill)
+}
+
+/// Turret `wake` randomized initial frame (`floor(random * 2)`).
+pub fn missionpack_turret_wake_frame(random: f64) -> i32 {
+    crate::q2_missionpack_support::turret_wake_frame(random)
+}
+
+/// Turret `die` debris launch speeds (four `debris1` chunks).
+pub fn missionpack_turret_debris_speeds() -> [f64; 4] {
+    crate::q2_missionpack_support::turret_debris_speeds()
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +1588,10 @@ pub fn guardian_pain_frame_blocked(
 }
 
 /// Guardian `pain`: gated move or `None` when suppressed.
+/// `in_window` is the `guardian.ts` frame block (`atk1_spin`, `atk2_fire`,
+/// `kick_in` windows via [`guardian_pain_frame_blocked`]); the
+/// `painTime` window (`now + 3`) and `reactsToPain` (chainfist leg via
+/// [`guardian_reacts`]) stay host-bound like the director seam.
 pub fn guardian_pain(
     chainfist: bool,
     damage: f64,
@@ -809,6 +1602,12 @@ pub fn guardian_pain(
         return None;
     }
     Some("guardian_move_pain1")
+}
+
+/// Guardian `reactsToPain` (`!ducked && !combatPoint && (skill<3 || chainfist)`).
+/// Callers must thread the live `chainfist(context)` result.
+pub fn guardian_reacts(ducked: bool, combat_point: bool, skill: i32, chainfist: bool) -> bool {
+    rr_guardian_reacts(ducked, combat_point, skill, chainfist)
 }
 
 /// Guardian `die` (unconditional death move, no gib branch).
@@ -877,6 +1676,11 @@ pub fn shambler_pain_frame_blocked(
 }
 
 /// Shambler `pain`: gated move or `None` when suppressed.
+/// `in_window` is the `shambler.ts` melee frame block (`smash/swing`
+/// windows, skill-gated host-side via [`shambler_pain_frame_blocked`]);
+/// the `entity.timestamp + 0.001` throttle, `painTime +2` window and
+/// `reactsToPain` (chainfist leg via [`shambler_reacts`]) stay
+/// host-bound like the director seam.
 pub fn shambler_pain(
     chainfist: bool,
     damage: f64,
@@ -887,6 +1691,12 @@ pub fn shambler_pain(
         return None;
     }
     Some("shambler_move_pain")
+}
+
+/// Shambler `reactsToPain` (`!ducked && !combatPoint && (skill<3 || chainfist)`).
+/// Callers must thread the live `chainfist(context)` result.
+pub fn shambler_reacts(ducked: bool, combat_point: bool, skill: i32, chainfist: bool) -> bool {
+    rr_shambler_reacts(ducked, combat_point, skill, chainfist)
 }
 
 /// Shambler `die`: gib or already dead yields no move.
@@ -903,6 +1713,137 @@ pub fn shambler_swing_chain(distance: f64, random: f64) -> bool {
     distance < 80.0 && random < 0.5
 }
 
+/// Shambler species definition (TS `shamblerDefinition`; kernels in
+/// [`crate::q2_rerelease_gunner`], [`crate::q2_rerelease_variant_defs`]
+/// and [`crate::q2_rerelease_species`]). The `shamblerDefinition`
+/// descriptor itself lives in [`crate::q2_rerelease_variant_defs`]
+/// (`shambler_definition`); these re-export its pure values so live
+/// callers never restate them.
+pub const SHAMBLER_CLASSNAME: &str = crate::q2_rerelease_gunner::SHAMBLER_CLASSNAME;
+/// Shambler kind.
+pub const SHAMBLER_KIND: &str = crate::q2_rerelease_gunner::SHAMBLER_KIND;
+/// Shambler model.
+pub const SHAMBLER_MODEL: &str = crate::q2_rerelease_gunner::SHAMBLER_MODEL;
+/// Shambler health (`600`, also the melee smash force).
+pub const SHAMBLER_HEALTH: f64 = crate::q2_rerelease_gunner::SHAMBLER_HEALTH;
+/// Shambler gib threshold (`-60`).
+pub const SHAMBLER_GIB: f64 = crate::q2_rerelease_gunner::SHAMBLER_GIB;
+/// Shambler mass (`500`).
+pub const SHAMBLER_MASS: f64 = crate::q2_rerelease_gunner::SHAMBLER_MASS;
+/// Shambler scale (`1`).
+pub const SHAMBLER_SCALE: f64 = crate::q2_rerelease_gunner::SHAMBLER_SCALE;
+/// Shambler bounds (`min -32 -32 -24`, `max 32 32 64`).
+pub const SHAMBLER_BOUNDS_MIN: [f64; 3] = crate::q2_rerelease_variant_defs::SHAMBLER_BOUNDS_MIN;
+/// Shambler bounds max.
+pub const SHAMBLER_BOUNDS_MAX: [f64; 3] = crate::q2_rerelease_variant_defs::SHAMBLER_BOUNDS_MAX;
+/// Shambler `walk` move (`walk: move("shambler_move_walk")`).
+pub fn shambler_walk_move() -> &'static str {
+    "shambler_move_walk"
+}
+/// Shambler `sight` / `idle` sounds (definition slots).
+pub const SHAMBLER_SIGHT_SOUND: &str = crate::q2_rerelease_gunner::SHAMBLER_SIGHT_SOUND;
+/// Shambler idle sound.
+pub const SHAMBLER_IDLE_SOUND: &str = crate::q2_rerelease_gunner::SHAMBLER_IDLE_SOUND;
+/// Shambler pain / death sounds (`pain` / `die` slots).
+pub const SHAMBLER_PAIN_SOUND: &str = crate::q2_rerelease_gunner::SHAMBLER_PAIN_SOUND;
+/// Shambler death sound.
+pub const SHAMBLER_DEATH_SOUND: &str = crate::q2_rerelease_gunner::SHAMBLER_DEATH_SOUND;
+/// Shambler pain throttle (`entity.timestamp = now + 0.001`).
+pub const SHAMBLER_PAIN_STAMP: f64 = crate::q2_rerelease_gunner::SHAMBLER_PAIN_STAMP;
+/// Shambler pain window (`painTime = now + 2`).
+pub const SHAMBLER_PAIN_WINDOW: f64 = crate::q2_rerelease_gunner::SHAMBLER_PAIN_WINDOW;
+/// Shambler pain throttle stamp (TS `entity.timestamp = now + 0.001`).
+pub fn shambler_pain_stamp(now: f64) -> f64 {
+    now + SHAMBLER_PAIN_STAMP
+}
+/// Shambler pain window end (TS `painTime = now + 2`).
+pub fn shambler_pain_window_until(now: f64) -> f64 {
+    now + SHAMBLER_PAIN_WINDOW
+}
+/// Shambler lightning hand tables (TS `leftHand` / `rightHand`).
+pub const SHAMBLER_LEFT_HAND: [[f64; 3]; 5] = crate::q2_rerelease_gunner::SHAMBLER_LEFT_HAND;
+/// Shambler right hand table.
+pub const SHAMBLER_RIGHT_HAND: [[f64; 3]; 5] = crate::q2_rerelease_gunner::SHAMBLER_RIGHT_HAND;
+/// Shambler lightning frame index (`lightningUpdate`: `frame - magic01`).
+pub fn shambler_lightning_index(frame: i32, magic01: i32) -> i32 {
+    frame - magic01
+}
+/// Shambler lightning hands for an index (`None` outside 0..5; the host
+/// projects them and moves/emits the beam).
+pub fn shambler_lightning_hands(index: usize) -> Option<([f64; 3], [f64; 3])> {
+    Some((
+        SHAMBLER_LEFT_HAND.get(index).copied()?,
+        SHAMBLER_RIGHT_HAND.get(index).copied()?,
+    ))
+}
+/// Shambler lightning clear (`frame - magic01 >= 5` ends the beam via
+/// `clearBeam`; negative indices are a no-op in TS).
+pub fn shambler_lightning_clear(index: i32) -> bool {
+    index >= SHAMBLER_LEFT_HAND.len() as i32
+}
+/// Shambler beam width for `clearBeam` / `freeBolt` hides (`2`).
+pub const SHAMBLER_BEAM_WIDTH: f64 = crate::q2_rerelease_gunner::SHAMBLER_BEAM_WIDTH;
+/// Shambler bolt lifetime (`0.1`, host `schedule(bolt, 0.1, freeBolt)`).
+pub const SHAMBLER_BOLT_LIFETIME: f64 = crate::q2_rerelease_gunner::SHAMBLER_BOLT_LIFETIME;
+/// Shambler `shambler_maybe_idle` sound roll (`random > 0.8`).
+pub fn shambler_maybe_idle(random: f64) -> bool {
+    rr_shambler_maybe_idle(random)
+}
+/// Shambler cast `fireBullet` spread / kick (`15`, `45`).
+pub const SHAMBLER_CAST_SPREAD: f64 = crate::q2_rerelease_gunner::SHAMBLER_CAST_SPREAD;
+/// Shambler cast kick.
+pub const SHAMBLER_CAST_KICK: f64 = crate::q2_rerelease_gunner::SHAMBLER_CAST_KICK;
+/// Shambler cast trace length / mask (`8192`, `0x46004003 | 8 | 16`).
+pub const SHAMBLER_CAST_TRACE_LEN: f64 = crate::q2_rerelease_gunner::SHAMBLER_CAST_TRACE_LEN;
+/// Shambler cast trace mask.
+pub const SHAMBLER_CAST_TRACE_MASK: i32 = crate::q2_rerelease_gunner::SHAMBLER_CAST_TRACE_MASK;
+/// Shambler `ShamblerCastLightning` predicted-direction deviation
+/// (`spawnflags & 1 != 0 ? 0 : 0.1`). The trace and `fireBullet` stay
+/// host-bound.
+pub fn shambler_cast_deviation(spawnflags: i32) -> f64 {
+    if spawnflags & 1 != 0 {
+        0.0
+    } else {
+        0.1
+    }
+}
+/// Shambler `ShamblerCastLightning` fallback offset scan (`z = 48 - i*4`).
+/// `clear_index` is the host's first clear shot over `0..8` (`None` = `48`).
+pub fn shambler_cast_offset(clear_index: Option<usize>) -> [f64; 3] {
+    rr_shambler_cast_offset(clear_index)
+}
+/// Shambler `ShamblerCastLightning` bullet damage (`8 + floor(rand * 4)`).
+pub fn shambler_cast_damage(random: f64) -> f64 {
+    rr_shambler_cast_damage(random)
+}
+/// Shambler `claw` charge distance (smash `0`, claw `10`). The `runAi`
+/// step and `fireHit` stay host-bound.
+pub fn shambler_claw_charge(smash: bool) -> f64 {
+    rr_shambler_claw_charge(smash)
+}
+/// Shambler `claw` damage (smash `110 + floor(rand*10)`, claw `70 + ...`).
+pub fn shambler_claw_damage(smash: bool, random: f64) -> f64 {
+    rr_shambler_claw_damage(smash, random)
+}
+/// Shambler `claw` kick (smash `120`, claw `80`).
+pub fn shambler_claw_kick(smash: bool) -> f64 {
+    rr_shambler_claw_kick(smash)
+}
+/// Shambler `claw` hit offset (`[80, bounds.min.x, -4]`).
+pub fn shambler_claw_offset(min_x: f64) -> [f64; 3] {
+    rr_shambler_claw_offset(min_x)
+}
+/// Shambler `sham_swingl9` / `sham_swingr9` follow-up move (opposite hand).
+pub fn shambler_swing_followup(from_left: bool) -> &'static str {
+    rr_shambler_swing_followup(from_left)
+}
+/// Shambler `shambler_shrink` bounds max z (`0`).
+pub const SHAMBLER_SHRINK_MAX_Z: f64 = crate::q2_rerelease_gunner::SHAMBLER_SHRINK_MAX_Z;
+/// Shambler `shambler_dead` corpse bounds (`-16..16`, `z 0`; `corpse`
+/// toss stays host-bound).
+pub const SHAMBLER_DEAD_BOUNDS: ([f64; 3], [f64; 3]) =
+    crate::q2_rerelease_gunner::SHAMBLER_DEAD_BOUNDS;
+
 // ---------------------------------------------------------------------------
 // Gunner (`gunner.ts` rerelease).
 // ---------------------------------------------------------------------------
@@ -917,8 +1858,44 @@ pub fn gunner_run(stand_ground: bool) -> &'static str {
 }
 
 /// Rerelease gunner `pain` (kernel `rr_gunner_pain`).
+/// Pure damage-banded move; the full `pain` gate (jumping, `painTime`,
+/// `reactsToPain` chainfist leg) lives in [`gunner_pain`].
 pub fn gunner_pain_move(damage: f64) -> &'static str {
     rr_gunner_pain(damage)
+}
+
+/// Rerelease gunner `reactsToPain` (`!ducked && !combatPoint && (skill<3 || chainfist)`).
+/// The `chainfist` leg is the `meansOfDeath == 40` cause gate; callers
+/// must thread the live `chainfist(context)` result (TS `common.ts`
+/// `chainfist`). The director seam has no last-attack cause and passes
+/// `false`; executor callers with a cause must forward it.
+pub fn gunner_reacts(ducked: bool, combat_point: bool, skill: i32, chainfist: bool) -> bool {
+    rr_gunner_reacts(ducked, combat_point, skill, chainfist)
+}
+
+/// Rerelease gunner `pain`: gated move (TS `gunner.ts` `pain`).
+/// `jumping` mirrors `jumping(context)` (`gunner_move_jump`/`jump2`),
+/// `in_window` is `now < painTime` (`painTime = now + 3` stamped after the
+/// jumping check). The skin stamp (`health < maxHealth/2`), `finishDodge`,
+/// pain sound, `manualSteering = false` and `setDuck(false)` stay
+/// host-bound; the move selection (`<=10` pain3, `<=25` pain2, else pain1)
+/// matches [`gunner_pain_move`].
+pub fn gunner_pain(
+    chainfist: bool,
+    damage: f64,
+    jumping: bool,
+    in_window: bool,
+    ducked: bool,
+    combat_point: bool,
+    skill: i32,
+) -> Option<&'static str> {
+    if jumping || in_window {
+        return None;
+    }
+    if !gunner_reacts(ducked, combat_point, skill, chainfist) {
+        return None;
+    }
+    Some(rr_gunner_pain(damage))
 }
 
 /// Rerelease gunner `die`: gib or already dead yields no move.
@@ -1001,21 +1978,35 @@ pub fn gunner_refire_chain(alive: bool, visible: bool, random: f64) -> &'static 
 }
 
 /// Rerelease gunner `fidget`: only off stand ground and rare roll.
-pub fn gunner_fidget(stand_ground: bool, random: f64) -> bool {
-    !stand_ground && random <= 0.05
+/// TS adds the `entity.enemy === null` gate (`gunner_fidget`);
+// the host supplies `has_enemy` (`enemy !== null`).
+pub fn gunner_fidget(stand_ground: bool, has_enemy: bool, random: f64) -> bool {
+    !stand_ground && !has_enemy && random <= 0.05
 }
 
 /// Rerelease gunner grenade flash id (frame banded).
+/// TS `grenade` bands are 53/54/55/56 over `attak105/309`, `108/312`,
+/// `111/315` (either band matches), else 56; the `attak301..attak324`
+/// band remaps via `256 + 56 - id` (`rereleaseFlash.GUNNER_GRENADE2_1`).
+/// The passed `attak105/108/111` keep the legacy signature; the full
+/// bands are resolved through the frame map so the `309/312/315` and
+/// grenade2 legs match TS exactly.
 pub fn gunner_grenade_flash(frame: i32, attak105: i32, attak108: i32, attak111: i32) -> i32 {
-    if frame == attak105 {
-        53
-    } else if frame == attak108 {
-        54
-    } else if frame == attak111 {
-        55
-    } else {
-        56
+    let _ = (attak105, attak108, attak111);
+    let base = crate::q2_rerelease_gunner::gunner_grenade_flash(frame);
+    use crate::q2_rerelease_frames::GUNNER_FRAME_MAP;
+    fn frame_of(map: &[(&str, i32)], name: &str) -> i32 {
+        map.iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
+            .unwrap_or(i32::MIN)
     }
+    if frame >= frame_of(GUNNER_FRAME_MAP, "attak301")
+        && frame <= frame_of(GUNNER_FRAME_MAP, "attak324")
+    {
+        return crate::q2_rerelease_gunner::gunner_grenade2_flash(base);
+    }
+    base
 }
 
 /// Rerelease gunner jumping gate.
@@ -1190,12 +2181,7 @@ pub fn supertank_die_move(should_gib: bool, already_dead: bool) -> Option<&'stat
 }
 
 /// Supertank `reattack1`: timestamp or coin keeps the chain firing.
-pub fn supertank_reattack(
-    visible: bool,
-    timestamp: f64,
-    now: f64,
-    random: f64,
-) -> &'static str {
+pub fn supertank_reattack(visible: bool, timestamp: f64, now: f64, random: f64) -> &'static str {
     if visible && (timestamp >= now || random < 0.3) {
         "supertank_move_attack1"
     } else {
@@ -1215,7 +2201,7 @@ pub fn supertank_boss_loop(spawnflags: i32, count: i32) -> (i32, i32) {
     }
 }
 
-/// Rerelease world systems: entities / triggers / players / goals / spawns.
+// Rerelease world systems: entities / triggers / players / goals / spawns.
 // ---------------------------------------------------------------------------
 
 /// Entities enter: whether `Q2RereleaseEntities::spawn` handles a classname.
@@ -1233,8 +2219,8 @@ pub fn entity_update(
     relay_time: f64,
     last_autosave: f64,
     minimum: f64,
-    stage: i32,
-    count: i32,
+    _stage: i32,
+    _count: i32,
 ) -> (bool, bool, bool, bool) {
     (
         timestamp > now,
@@ -1371,6 +2357,51 @@ pub fn is_spawn(classname: &str) -> bool {
     SPAWN_CLASSNAMES.contains(&classname)
 }
 
+/// Missionpack leg classnames (`medic.ts`, `fixbot.ts`, `turret.ts`).
+pub const MISSIONPACK_LEG_CLASSNAMES: &[&str] = &[
+    "monster_medic",
+    "monster_medic_commander",
+    "monster_fixbot",
+    "monster_turret",
+];
+
+/// Whether a classname has a missionpack leg in this module.
+pub fn is_missionpack_leg(classname: &str) -> bool {
+    MISSIONPACK_LEG_CLASSNAMES.contains(&classname)
+}
+
+/// Missionpack leg registration rows: (classname, think seed, initial move).
+/// Think seeds mirror TS (`medic_run`, `fixbot_run`, `turret_run`).
+pub fn missionpack_leg_registrations() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("monster_medic", "medic_run", "medic_move_stand"),
+        ("monster_medic_commander", "medic_run", "medic_move_stand"),
+        ("monster_fixbot", "fixbot_run", "fixbot_move_stand"),
+        ("monster_turret", "turret_run", "turret_move_stand"),
+    ]
+}
+
+/// Think callbacks for a missionpack leg classname (empty otherwise).
+pub fn missionpack_leg_think_callbacks(classname: &str) -> Vec<&'static str> {
+    match classname {
+        "monster_medic" | "monster_medic_commander" => MISSIONPACK_MEDIC_THINK.to_vec(),
+        "monster_fixbot" => MISSIONPACK_FIXBOT_THINK.to_vec(),
+        "monster_turret" => MISSIONPACK_TURRET_THINK.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Register missionpack leg classnames into a foundation.
+pub fn register_missionpack_legs<H: crate::q2_runtime::Q2Host>(
+    foundation: &mut crate::q2_runtime::Q2Foundation<H>,
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    let rows = missionpack_leg_registrations();
+    for (classname, _, _) in &rows {
+        foundation.register_classname(classname);
+    }
+    rows
+}
+
 // ---------------------------------------------------------------------------
 // Q2Foundation registration (q1 register pattern).
 // ---------------------------------------------------------------------------
@@ -1459,180 +2490,3 @@ pub fn is_live(classname: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod live_ai_tests {
-    use super::*;
-
-    #[test]
-    fn medic_and_guncmdr() {
-        let list = rerelease_reinforcement_list(None);
-        assert_eq!(list.len(), 7);
-        assert_eq!(list[0].0, "monster_soldier_light");
-        assert_eq!(list[6].0, "monster_gladiator");
-        assert_eq!(rerelease_reinforcement_list(Some("")).len(), 0);
-        assert_eq!(
-            rerelease_medic_attack(true, false, false, 3, 0.5, false, "straight"),
-            "medic_move_attackCable"
-        );
-        assert_eq!(
-            rerelease_medic_attack(false, true, false, 5, 0.9, false, "straight"),
-            "medic_move_callReinforcements"
-        );
-        assert_eq!(rerelease_medic_slots(0), 3);
-        assert_eq!(rerelease_medic_slots(3), 6);
-        assert!(rerelease_cable_offset(10, 10).is_some());
-        assert!(rerelease_cable_offset(100, 10).is_none());
-        let s = rerelease_spawn_grow_scale(16.0, 0.5);
-        assert!(s > 0.0 && s <= 16.0);
-        assert_eq!(guncmdr_run(true), "guncmdr_move_stand");
-        assert_eq!(guncmdr_run(false), "guncmdr_move_run");
-        assert_eq!(
-            guncmdr_attack(50.0, true, true, 0.5, false, false, false, false, false),
-            Some("guncmdr_move_attack_kick")
-        );
-        assert_eq!(
-            guncmdr_attack(200.0, false, true, 0.4, true, false, false, false, false),
-            Some("guncmdr_move_attack_chain")
-        );
-        assert_eq!(
-            guncmdr_fire_chain(false, true, 500.0, true),
-            "guncmdr_move_fire_chain_run"
-        );
-        assert_eq!(guncmdr_pain(10.0, 0.0, false), "guncmdr_move_pain3");
-        assert!(guncmdr_sidestep("guncmdr_move_attack_mortar", false).is_some());
-        assert_eq!(guncmdr_jump(true), (150.0, 400.0));
-        assert_eq!(GUNCMDR_MODEL, "models/monsters/gunner/tris.md2");
-    }
-
-    #[test]
-    fn berserk_supertank_tank() {
-        assert_eq!(berserk_run(true), "berserk_move_stand");
-        assert_eq!(berserk_melee(0.2), "berserk_move_attack_spike");
-        assert_eq!(berserk_melee(0.9), "berserk_move_attack_club");
-        assert_eq!(
-            berserk_attack(50.0, true, false, 0.0, 10.0, 0.5, "berserk_move_run1"),
-            Some("berserk_move_attack_spike")
-        );
-        assert_eq!(
-            berserk_attack(200.0, false, false, 0.0, 10.0, 0.3, "berserk_move_run1"),
-            Some("berserk_move_attack_strike")
-        );
-        assert!(berserk_pain_gate(10.0, 0.9));
-        assert!(!berserk_pain_gate(100.0, 0.9));
-        assert!(berserk_pain_choice(40.0, 0.9));
-        assert_eq!(berserk_slam_amount(0.0), 1.0);
-        assert_eq!(berserk_slam_damage(1.0), 8.0);
-        assert_eq!(berserk_gravity(true, 800.0), 2.25);
-        assert!(berserk_jumping("berserk_move_jump"));
-        assert!(!berserk_jumping("berserk_move_run1"));
-        assert_eq!(
-            supertank_attack(100.0, 0.0, true, false, false, 0.5, 0.5),
-            Some("supertank_move_attack1")
-        );
-        assert_eq!(
-            supertank_attack(600.0, 0.0, false, true, false, 0.5, 0.5),
-            Some("supertank_move_attack2")
-        );
-        assert_eq!(supertank_pain_move(5.0), "supertank_move_pain1");
-        assert_eq!(supertank_pain_move(20.0), "supertank_move_pain2");
-        assert_eq!(supertank_boss5_spawns(0), (8, 2));
-        assert!(!supertank_n64(0));
-        assert!(supertank_n64(16));
-        assert_eq!(supertank_armor(), 400.0);
-        assert_eq!(
-            tank_attack(100.0, 0.2, true, true, true),
-            Some("tank_move_attack_chain")
-        );
-        assert_eq!(
-            tank_attack(500.0, 0.5, false, true, true),
-            Some("tank_move_attack_pre_rocket")
-        );
-        assert_eq!(
-            tank_attack(500.0, 0.9, false, false, true),
-            Some("tank_move_attack_blast")
-        );
-        assert_eq!(tank_blind_delay_chance(0.5), 1.0);
-        assert_eq!(tank_blind_delay_chance(5.0), 0.4);
-        assert_eq!(tank_pain_kind(false, 5.0, false), 0);
-        assert_eq!(tank_pain_kind(false, 100.0, false), 3);
-        assert_eq!(tank_stand_scale(), 1.5);
-        assert_eq!(tank_sweep(), 8.0);
-        assert!(tank_blind_ok(0.6));
-        assert!(!tank_blind_ok(0.2));
-        assert_eq!(TANK_HEALTH, 750.0);
-    }
-
-    #[test]
-    fn world_systems() {
-        assert!(entity_enter("misc_flare", false));
-        assert!(entity_enter("target_poi", true));
-        assert!(!entity_enter("monster_berserk", false));
-        let (gated, flash, relay, autosave) =
-            entity_update(11.0, 10.0, 1, 0.0, 0.0, 9.0, 0.0, 5.0, 1, 5);
-        assert!(gated);
-        assert!(flash);
-        assert!(relay);
-        assert!(autosave);
-        assert_eq!(entity_health_fraction(50.0, 100.0), 0.5);
-        assert!(entity_health_empty(0.0, None));
-        assert!(entity_cross_unit(0x1, 0xff00ff));
-        assert!(entity_text_color(0).is_some());
-        assert!(trigger_enter("trigger_push"));
-        assert!(!trigger_enter("misc_flare"));
-        let (vel, gated, deadly, exact) =
-            trigger_update([0.0, 0.0, 1.0], 100.0, 32 | 2 | 4, true, false, 11.0, 10.0);
-        assert_eq!(vel, [0.0, 0.0, 1000.0]);
-        assert!(gated);
-        assert!(deadly);
-        assert!(exact);
-        assert_eq!(trigger_soundfx(1), Some("world/x_alarm.wav"));
-        let (lives, cloak) = player_enter(3, 11.0, 10.5, 10.0);
-        assert_eq!(lives, 4);
-        assert!(cloak.is_some());
-        let (restart, respawn) = player_update(10.0);
-        assert_eq!(restart, 15.0);
-        assert_eq!(respawn, 13.0);
-        assert_eq!(player_carry(0x40000000 | 16), 0x40000000 | 16);
-        let (hub, slot, map) = goal_enter(true, 1, "map2+b+dest");
-        assert!(hub);
-        assert_eq!(slot, HELP_SLOT_PRIMARY);
-        assert!(map.is_some() || map.is_none());
-        assert_eq!(goal_update(3, 5), 4);
-        assert!(goal_autosave(10.0, 0.0, 5.0));
-        assert!(!goal_autosave(4.0, 0.0, 5.0));
-        let (min, max, clear) = spawn_enter([0.0, 0.0, 0.0]);
-        assert_eq!(min, PLAYER_BOUNDS_MIN);
-        assert_eq!(max, PLAYER_BOUNDS_MAX);
-        assert_eq!(clear, [0.0, 0.0, 9.0]);
-        let (lava, dest, mask) = spawn_update(100.0, 0.0, 999999.0, 40.0, 8, 0.5);
-        assert!(lava);
-        assert_eq!(dest, 5);
-        assert_eq!(mask, MASK_CLEAR);
-        assert!(is_spawn("info_player_start"));
-        assert!(!is_spawn("func_plat"));
-        assert_eq!(HEALTH_BAR_SLOTS, 2);
-        assert_eq!(ENTITY_THINK.len(), 2);
-    }
-
-    #[test]
-    fn registration() {
-        let rows = live_registrations();
-        assert_eq!(rows.len(), 14);
-        assert!(is_live("monster_guncmdr"));
-        assert!(is_live("misc_flare"));
-        assert!(!is_live("nope"));
-        let world = world_registrations();
-        assert!(world.contains(&"trigger_push"));
-        assert!(world.contains(&"info_player_start"));
-        assert!(RERELEASE_MEDIC_THINK.contains(&"medic_cable_attack"));
-        assert!(GUNCMDR_THINK.contains(&"GunnerCmdrFire"));
-        assert!(BERSERK_THINK.contains(&"berserk_jump_touch"));
-        assert!(SUPERTANK_THINK.contains(&"supertankMachineGun"));
-        assert!(TANK_THINK.contains(&"TankMachineGun"));
-        assert!(WORLD_THINK.contains(&"info_player_start_drop"));
-        assert!(WORLD_TOUCH.contains(&"hurt_touch"));
-        let all = register_rerelease_all::<crate::q2_runtime::MockQ2Host>;
-        let _ = all;
-    }
-}

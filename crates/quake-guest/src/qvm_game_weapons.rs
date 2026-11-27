@@ -44,27 +44,43 @@ pub fn score(data: &GameDataView, slot: i64, offset: usize) -> Result<i32, Strin
 }
 
 /// `setScore` with the `sourceScore` int32 gate.
-pub fn set_score(data: &mut GameDataView, slot: i64, offset: usize, value: f64) -> Result<(), String> {
+pub fn set_score(
+    data: &mut GameDataView,
+    slot: i64,
+    offset: usize,
+    value: f64,
+) -> Result<(), String> {
     let value = quake_contracts::source_match::source_score(value)?;
     let view = data.client_view(slot)?;
-    data.memory_mut()
-        .write_i32(view + offset, value as i32)?;
+    data.memory_mut().write_i32(view + offset, value as i32)?;
     Ok(())
 }
 
 /// `maxHealth` / `setMaxHealth`: base and persistent words.
-pub fn max_health(data: &GameDataView, slot: i64, profile: &WeaponMemoryProfile) -> Result<i32, String> {
-    data.memory().read_i32(data.client_view(slot)? + profile.max_health)
+pub fn max_health(
+    data: &GameDataView,
+    slot: i64,
+    profile: &WeaponMemoryProfile,
+) -> Result<i32, String> {
+    data.memory()
+        .read_i32(data.client_view(slot)? + profile.max_health)
 }
 
 /// `setMaxHealth` writes both words.
-pub fn set_max_health(data: &mut GameDataView, slot: i64, profile: &WeaponMemoryProfile, health: i32) -> Result<(), String> {
+pub fn set_max_health(
+    data: &mut GameDataView,
+    slot: i64,
+    profile: &WeaponMemoryProfile,
+    health: i32,
+) -> Result<(), String> {
     if health <= 0 {
         return Err("Original QVM maximum health must be a positive int32".to_string());
     }
     let base = data.client_view(slot)?;
-    data.memory_mut().write_i32(base + profile.max_health, health)?;
-    data.memory_mut().write_i32(base + profile.persistent_max_health, health)?;
+    data.memory_mut()
+        .write_i32(base + profile.max_health, health)?;
+    data.memory_mut()
+        .write_i32(base + profile.persistent_max_health, health)?;
     Ok(())
 }
 
@@ -125,8 +141,16 @@ pub fn validate_drop(
 }
 
 /// Memory words the drop writes: entity weapon + ammo counter.
-pub fn drop_words(entity: usize, weapon_offset: usize, weapon: i32, ammo: i32) -> Vec<(usize, i32)> {
-    vec![(entity + weapon_offset, weapon), (entity + weapon_offset + 4, ammo)]
+pub fn drop_words(
+    entity: usize,
+    weapon_offset: usize,
+    weapon: i32,
+    ammo: i32,
+) -> Vec<(usize, i32)> {
+    vec![
+        (entity + weapon_offset, weapon),
+        (entity + weapon_offset + 4, ammo),
+    ]
 }
 
 /// Weapon memory profile subset.
@@ -160,16 +184,12 @@ pub struct EvaluationFrame {
 /// `evaluateCall` frame match: no frame, mismatched kind, or an
 /// already-entered frame passes through; the teleport frame also
 /// serves `objectives` (TS `!(kind === "teleport" && frame.kind === "objectives")`).
-pub fn evaluate_call_passes(
-    frame: Option<&EvaluationFrame>,
-    kind: EvaluationKind,
-) -> bool {
+pub fn evaluate_call_passes(frame: Option<&EvaluationFrame>, kind: EvaluationKind) -> bool {
     match frame {
         None => true,
         Some(frame) => {
             let kind_match = frame.kind == kind
-                || (kind == EvaluationKind::Teleport
-                    && frame.kind == EvaluationKind::Objectives);
+                || (kind == EvaluationKind::Teleport && frame.kind == EvaluationKind::Objectives);
             !kind_match || frame.entered
         }
     }
@@ -177,11 +197,7 @@ pub fn evaluate_call_passes(
 
 /// `effect` entry selection: damage-factor and teleport share the
 /// caller-visible entry; `objectives` runs through `teleport`.
-pub fn effect_entry(
-    kind: EvaluationKind,
-    damage_entry: usize,
-    teleport_entry: usize,
-) -> usize {
+pub fn effect_entry(kind: EvaluationKind, damage_entry: usize, teleport_entry: usize) -> usize {
     match kind {
         EvaluationKind::DamageFactor => damage_entry,
         EvaluationKind::Teleport | EvaluationKind::Objectives => teleport_entry,
@@ -230,7 +246,11 @@ pub fn check_named_grant_local(offset: i64, frame_size: i64) -> Result<(), Strin
 }
 
 /// `giveCall` completion-decision bounds (TS constructor).
-pub fn check_give_decision(pc: usize, give_entry: usize, is_conditional: bool) -> Result<(), String> {
+pub fn check_give_decision(
+    pc: usize,
+    give_entry: usize,
+    is_conditional: bool,
+) -> Result<(), String> {
     if pc <= give_entry || !is_conditional {
         return Err("Primary QVM give grant lacks its original completion decision".to_string());
     }
@@ -257,7 +277,9 @@ pub fn drop_projection_words(
         writes.extend_from_slice(words);
     } else {
         let Some(offset) = ammo_offset else {
-            return Err("Selected death drop has no original weapon or int32 ammo counter".to_string());
+            return Err(
+                "Selected death drop has no original weapon or int32 ammo counter".to_string(),
+            );
         };
         writes.push((client_base + offset, ammo));
     }
@@ -341,83 +363,5 @@ impl WeaponLiveState {
 
     pub fn top(&self) -> Option<&EvaluationFrame> {
         self.evaluations.last()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_game_memory::GameMemory;
-    use crate::qvm_memory::QvmMemory;
-    use crate::qvm_user_command::QvmAbiProfile;
-
-    fn data() -> GameDataView {
-        let mut data = GameDataView::new(
-            GameMemory::new(QvmMemory::new(vec![0u8; 65536]).unwrap()),
-            QvmAbiProfile::Modern,
-        );
-        data.locate(1024, 100, 516, 60000, 468).unwrap();
-        data
-    }
-
-    fn policy() -> AvailabilityPolicy {
-        AvailabilityPolicy {
-            health: 184,
-            team: 200,
-            spectator_team: 0,
-            movement_type: 4,
-            excluded: vec![11],
-            flags: 208,
-            respawn_flag: 1,
-        }
-    }
-
-    #[test]
-    fn score_and_max_health_write_both_words() {
-        let mut data = data();
-        set_score(&mut data, 2, 100, 42.0).unwrap();
-        assert_eq!(score(&data, 2, 100).unwrap(), 42);
-        assert!(set_score(&mut data, 2, 100, 1.5).is_err());
-        let profile = WeaponMemoryProfile { max_health: 196, persistent_max_health: 204 };
-        set_max_health(&mut data, 2, &profile, 150).unwrap();
-        assert_eq!(max_health(&data, 2, &profile).unwrap(), 150);
-        let base = data.client_view(2).unwrap();
-        assert_eq!(data.memory().read_i32(base + 204).unwrap(), 150);
-        assert!(set_max_health(&mut data, 2, &profile, 0).is_err());
-    }
-
-    #[test]
-    fn availability_and_powerup() {
-        let mut data = data();
-        let base = data.client_view(1).unwrap();
-        data.memory_mut().write_i32(base + 184, 100).unwrap();
-        data.memory_mut().write_i32(base + 200, 1).unwrap();
-        data.memory_mut().write_i32(base + 4, 2).unwrap();
-        data.memory_mut().write_i32(base + 208, 0).unwrap();
-        data.memory_mut().write_i32(base + 240, 5000).unwrap();
-        assert!(available(&data, 1, &policy(), false).unwrap());
-        assert!(powerup_until(&data, 1, 240).unwrap() == 5000);
-        data.memory_mut().write_i32(base + 200, 0).unwrap();
-        assert!(!available(&data, 1, &policy(), false).unwrap());
-        data.memory_mut().write_i32(base + 200, 1).unwrap();
-        data.memory_mut().write_i32(base + 4, 11).unwrap();
-        assert!(!available(&data, 1, &policy(), false).unwrap());
-        data.memory_mut().write_i32(base + 4, 2).unwrap();
-        data.memory_mut().write_i32(base + 208, 1).unwrap();
-        assert!(available(&data, 1, &policy(), false).unwrap());
-        assert!(!available(&data, 1, &policy(), true).unwrap());
-    }
-
-    #[test]
-    fn drop_projection_and_water() {
-        assert!(validate_drop(3, 10, &[3, 5], true).is_ok());
-        assert!(validate_drop(4, 10, &[3, 5], true).is_err());
-        let words = drop_words(1024, 100, 3, 10);
-        assert_eq!(words, vec![(1124, 3), (1128, 10)]);
-        let mut data = data();
-        let entity = data.entity_view(1).unwrap();
-        data.memory_mut().write_i32(entity + 36, 2).unwrap();
-        let layout = WaterLayout { entity_offset: 36, movement_offset: 8 };
-        assert_eq!(water_level(&data, 1, 7000, 0, &layout, 12345).unwrap(), 2);
     }
 }

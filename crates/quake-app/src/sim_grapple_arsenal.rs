@@ -17,6 +17,8 @@
 
 use std::collections::HashMap;
 
+use quake_content::q2_grapple::{create_grapple_weapon_state, GrappleWeaponState};
+
 /// Grapple mechanic source kind (`GrappleSource.kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrappleKind {
@@ -75,7 +77,8 @@ pub fn grapple_input(control: &mut GrappleControl, held: bool) -> Result<(), Str
 }
 
 /// Teleport observation (`observeTeleport`): a changed teleport bit
-/// releases the tether; the new bit is then latched.
+/// clears the control (the `release` control half); the tether half
+/// is `grapple_release_action`. The new bit is then latched.
 pub fn grapple_observe_teleport(control: &mut GrappleControl, bit: i64) -> bool {
     let changed = control.teleport_bit.is_some_and(|old| old != bit);
     if changed {
@@ -146,7 +149,12 @@ pub enum GrappleStep {
 /// non-held actor idles; otherwise edges clear and the mechanic
 /// fires (Q1/Q2-CTF/Q2-LMCTF/Q3-QVM fire branches collapse to
 /// `OffhandFire`, with per-kind detail in `grapple_offhand_detail`).
-pub fn grapple_step(control: Option<&GrappleControl>, kind: GrappleKind, binding: GrappleBinding, enabled: bool) -> GrappleStep {
+pub fn grapple_step(
+    control: Option<&GrappleControl>,
+    kind: GrappleKind,
+    binding: GrappleBinding,
+    enabled: bool,
+) -> GrappleStep {
     let Some(state) = control else {
         return GrappleStep::NoControl;
     };
@@ -204,6 +212,181 @@ pub fn grapple_weapon_item(kind: GrappleKind) -> &'static str {
     }
 }
 
+/// LMCTF pulling from the hook state (`pulling`): hook state 2 holds.
+pub fn grapple_lmctf_pulling(hook_state: i64) -> bool {
+    hook_state == 2
+}
+
+/// Admit failure (`GrappleRuntime.admit`): an unlive actor or a
+/// missing body throws this.
+pub const GRAPPLE_ADMIT_ERROR: &str = "Grapple needs an admitted actor and body";
+
+/// Admit gate: the actor must be live with a body before its
+/// control is installed.
+pub fn grapple_admit_ok(is_live: bool, has_body: bool) -> bool {
+    is_live && has_body
+}
+
+// ---------------------------------------------------------------------------
+// Slot-bound weapon animation (`GrappleWeaponAnimation` in
+// `grapple-runtime.ts`): Q2 start values, kick latch, frame timing,
+// the per-kind slot-step decisions (`stepSlot`), and `weaponView`.
+// ---------------------------------------------------------------------------
+
+/// Slot weapon animation (`GrappleWeaponAnimation`): the Q2 grapple
+/// weapon state plus the next-frame clock and the last kick latch.
+/// The live `Q2GrappleWeapon` instance stays with its owner; this
+/// is the portable clock/kick half.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrappleWeaponAnimation {
+    pub state: GrappleWeaponState,
+    pub next_frame_at: f64,
+    pub kick_origin: [f64; 3],
+    pub kick_pitch: f64,
+}
+
+impl GrappleWeaponAnimation {
+    /// Admit-time start (`bindWeapon` initial animation: fresh weapon
+    /// state, frame 0, zero kick).
+    pub fn initial() -> Self {
+        Self {
+            state: create_grapple_weapon_state(),
+            next_frame_at: 0.0,
+            kick_origin: [0.0; 3],
+            kick_pitch: 0.0,
+        }
+    }
+
+    /// Kick latch (`kick: (origin, pitch) => ...`): the last fire kick.
+    pub fn set_kick(&mut self, origin: [f64; 3], pitch: f64) {
+        self.kick_origin = origin;
+        self.kick_pitch = pitch;
+    }
+}
+
+/// Q1 slot view model (`weaponView` Q1 branch).
+pub const GRAPPLE_Q1_VIEW_MODEL: &str = "progs/v_star.mdl";
+
+/// Slot weapon view (`weaponView`): path, frame, and kick latch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrappleWeaponView {
+    pub path: &'static str,
+    pub frame: i32,
+    pub kick_origin: [f64; 3],
+    pub kick_pitch: f64,
+}
+
+/// Q1 slot view: the threewave view model at the core weapon frame.
+pub fn grapple_q1_view(frame: i32) -> GrappleWeaponView {
+    GrappleWeaponView {
+        path: GRAPPLE_Q1_VIEW_MODEL,
+        frame,
+        kick_origin: [0.0; 3],
+        kick_pitch: 0.0,
+    }
+}
+
+/// Q2 slot view: the weapon definition view model at the animation
+/// frame, carrying the last kick latch.
+pub fn grapple_q2_view(
+    view_model: &'static str,
+    animation: &GrappleWeaponAnimation,
+) -> GrappleWeaponView {
+    GrappleWeaponView {
+        path: view_model,
+        frame: animation.state.animation.frame,
+        kick_origin: animation.kick_origin,
+        kick_pitch: animation.kick_pitch,
+    }
+}
+
+/// Q3 slot-step outcome (`stepSlot` Q3 branch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrappleSlotAction {
+    Release,
+    Fire,
+    Idle,
+}
+
+/// Q3 slot decision: a released edge or a deselected slot releases;
+/// a pressed, available, non-holstered actor fires; anything else
+/// idles.
+pub fn grapple_q3_slot_step(
+    released_edge: bool,
+    selected: bool,
+    available: bool,
+    pressed: bool,
+    holstered: bool,
+) -> GrappleSlotAction {
+    if released_edge || !selected {
+        return GrappleSlotAction::Release;
+    }
+    if selected && available && pressed && !holstered {
+        return GrappleSlotAction::Fire;
+    }
+    GrappleSlotAction::Idle
+}
+
+/// Q1 slot attack gate (`stepSlot` Q1 branch): the weapon attacks on
+/// a selected, held actor. The weapon animate and the core trail
+/// run unconditionally; only the attack is conditional.
+pub fn grapple_q1_slot_attack(selected: bool, held: bool) -> bool {
+    selected && held
+}
+
+/// Q2 slot frame due (`stepSlot` Q2 branch): the rerelease edition
+/// steps every frame; otherwise the next-frame clock must be due.
+pub fn grapple_q2_slot_frames(rerelease: bool, now: f64, next_frame_at: f64) -> bool {
+    rerelease || now + 0.000001 >= next_frame_at
+}
+
+/// Next-frame clock advance (`stepSlot`): 0.1s later, millisecond
+/// rounded.
+pub fn grapple_next_frame(next_frame_at: f64) -> f64 {
+    ((next_frame_at + 0.1) * 1000.0).round() / 1000.0
+}
+
+/// Q2 resume clock (`handoff` resume): the next frame lands 0.1s
+/// after now, millisecond rounded.
+pub fn grapple_resume_next_frame(now: f64) -> f64 {
+    ((now + 0.1) * 1000.0).round() / 1000.0
+}
+
+/// Q2 slot plan (`stepSlot` Q2 branch): whether the weapon frame
+/// steps, and the `weapon.step({ attack: held })` input for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrappleQ2SlotPlan {
+    pub stepped: bool,
+    pub attack: bool,
+}
+
+/// Q2 slot step: a pressed, selected edge latches the attack; a due
+/// frame advances the next-frame clock. The live `weapon.step` and
+/// `weapon.playerFrame` stay with the weapon owner.
+pub fn grapple_q2_slot_step(
+    animation: &mut GrappleWeaponAnimation,
+    pressed: bool,
+    selected: bool,
+    held: bool,
+    now: f64,
+    rerelease: bool,
+) -> GrappleQ2SlotPlan {
+    if pressed && selected {
+        animation.state.animation.latched_attack = true;
+    }
+    if grapple_q2_slot_frames(rerelease, now, animation.next_frame_at) {
+        animation.next_frame_at = grapple_next_frame(animation.next_frame_at);
+        return GrappleQ2SlotPlan {
+            stepped: true,
+            attack: held,
+        };
+    }
+    GrappleQ2SlotPlan {
+        stepped: false,
+        attack: false,
+    }
+}
+
 /// Per-actor grapple controls over one frame, keyed by saved actor.
 #[derive(Clone, Debug, Default)]
 pub struct GrappleRuntime {
@@ -230,12 +413,102 @@ impl GrappleRuntime {
         grapple_input(control, held)
     }
 
-    pub fn step(&mut self, actor: i64, kind: GrappleKind, binding: GrappleBinding, enabled: bool) -> GrappleStep {
+    /// Control-half release (`release`): clears the held edge and
+    /// the prediction suppression but keeps the control. Tether
+    /// dispatch is `grapple_release_action`; full per-slot teardown
+    /// is `release_actor`.
+    pub fn release(&mut self, actor: i64) {
+        if let Some(control) = self.controls.get_mut(&actor) {
+            grapple_release_control(control);
+        }
+    }
+
+    /// Teleport observation (`observeTeleport`): no-op without a
+    /// control; a changed bit clears the control and returns `true`.
+    pub fn observe_teleport(&mut self, actor: i64, bit: i64) -> bool {
+        match self.controls.get_mut(&actor) {
+            Some(control) => grapple_observe_teleport(control, bit),
+            None => false,
+        }
+    }
+
+    /// Jump latch (`jump`).
+    pub fn jump(&self, actor: i64) -> bool {
+        self.controls
+            .get(&actor)
+            .map(|control| control.jump)
+            .unwrap_or(false)
+    }
+
+    /// Jump latch write (`setJump`): no-op without a control.
+    pub fn set_jump(&mut self, actor: i64, jump: bool) {
+        if let Some(control) = self.controls.get_mut(&actor) {
+            control.jump = jump;
+        }
+    }
+
+    /// Held edge (`held`).
+    pub fn held(&self, actor: i64) -> bool {
+        self.controls
+            .get(&actor)
+            .map(|control| control.held)
+            .unwrap_or(false)
+    }
+
+    /// Previous velocity (`previousVelocity`): zero without a control.
+    pub fn previous_velocity(&self, actor: i64) -> [f64; 3] {
+        self.controls
+            .get(&actor)
+            .map(|control| control.previous_velocity)
+            .unwrap_or([0.0; 3])
+    }
+
+    /// Previous velocity write (`setPreviousVelocity`): no-op
+    /// without a control.
+    pub fn set_previous_velocity(&mut self, actor: i64, velocity: [f64; 3]) {
+        if let Some(control) = self.controls.get_mut(&actor) {
+            control.previous_velocity = velocity;
+        }
+    }
+
+    /// Prediction suppression (`prediction`).
+    pub fn prediction(&self, actor: i64) -> bool {
+        self.controls
+            .get(&actor)
+            .map(|control| control.prediction_suppressed)
+            .unwrap_or(false)
+    }
+
+    /// Prediction suppression write (`setPrediction`): no-op
+    /// without a control.
+    pub fn set_prediction(&mut self, actor: i64, suppressed: bool) {
+        if let Some(control) = self.controls.get_mut(&actor) {
+            control.prediction_suppressed = suppressed;
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        actor: i64,
+        kind: GrappleKind,
+        binding: GrappleBinding,
+        enabled: bool,
+    ) -> GrappleStep {
         let step = grapple_step(self.controls.get(&actor), kind, binding, enabled);
         match step {
-            GrappleStep::Release | GrappleStep::QvmRelease => {
+            // The generic release branch clears held/prediction too
+            // (`release`); the Q3-QVM offhand branch clears only the
+            // pressed/released edges before `game.release` and keeps
+            // held/prediction.
+            GrappleStep::Release => {
                 if let Some(control) = self.controls.get_mut(&actor) {
                     grapple_release_control(control);
+                }
+            }
+            GrappleStep::QvmRelease => {
+                if let Some(control) = self.controls.get_mut(&actor) {
+                    control.pressed = false;
+                    control.released = false;
                 }
             }
             GrappleStep::OffhandFire | GrappleStep::Slot => {
@@ -271,7 +544,13 @@ pub enum EquipmentAction {
 /// `equipmentPlayerAvailable`: the strategy doorstep wins when
 /// present; otherwise the actor needs a live, non-intermission,
 /// non-cutscene player with positive health.
-pub fn equipment_player_available(strategy_available: Option<bool>, player_present: bool, intermission: bool, cutscene: bool, health: f64) -> bool {
+pub fn equipment_player_available(
+    strategy_available: Option<bool>,
+    player_present: bool,
+    intermission: bool,
+    cutscene: bool,
+    health: f64,
+) -> bool {
     if let Some(available) = strategy_available {
         return available;
     }
@@ -296,7 +575,11 @@ pub enum EquipmentLifecycle {
 /// Hand-grenade lifecycle for this frame: alive players step alive,
 /// dead players step dead.
 pub fn equipment_lifecycle(available: bool) -> EquipmentLifecycle {
-    if available { EquipmentLifecycle::Alive } else { EquipmentLifecycle::Dead }
+    if available {
+        EquipmentLifecycle::Alive
+    } else {
+        EquipmentLifecycle::Dead
+    }
 }
 
 /// Frame-begin gate: with no grapple and no grenades there is
@@ -326,19 +609,45 @@ pub struct ArsenalStep {
 
 /// Q3 gauntlet gate: active Q3 source weapon 1 with the attack bit
 /// and positive health counts as a gauntlet hit.
-pub fn gauntlet_gate(active: bool, arsenal_q3: bool, source_weapon: i64, buttons: i64, health: f64) -> bool {
+pub fn gauntlet_gate(
+    active: bool,
+    arsenal_q3: bool,
+    source_weapon: i64,
+    buttons: i64,
+    health: f64,
+) -> bool {
     active && arsenal_q3 && source_weapon == 1 && buttons & 1 != 0 && health > 0.0
 }
 
 /// Shared `nativeWeaponStep` / `qvmWeaponStep` command rewrite.
 /// Native zeroes quad/haste; QVM keeps the typed environment. Both
 /// mask bit 0 when inactive.
-pub fn arsenal_step(active: bool, reached_decision: bool, buttons: i64, quad_until: f64, haste: bool, arsenal_q3: bool, source_weapon: i64, health: f64, elapsed_ms: f64) -> ArsenalStep {
+pub fn arsenal_step(
+    active: bool,
+    reached_decision: bool,
+    buttons: i64,
+    quad_until: f64,
+    haste: bool,
+    arsenal_q3: bool,
+    source_weapon: i64,
+    health: f64,
+    elapsed_ms: f64,
+) -> ArsenalStep {
     let effective_active = active && reached_decision;
-    let out_buttons = if effective_active { buttons } else { buttons & !1 };
+    let out_buttons = if effective_active {
+        buttons
+    } else {
+        buttons & !1
+    };
     ArsenalStep {
         buttons: out_buttons,
-        gauntlet_hit: gauntlet_gate(effective_active, arsenal_q3, source_weapon, out_buttons, health),
+        gauntlet_hit: gauntlet_gate(
+            effective_active,
+            arsenal_q3,
+            source_weapon,
+            out_buttons,
+            health,
+        ),
         haste,
         quad_until,
         elapsed_ms,
@@ -372,5 +681,9 @@ pub fn grapple_slot_configures(binding: GrappleBinding) -> bool {
 /// `primaryHandoff` dispatch: the selected arsenal wins over the
 /// strategy when present.
 pub fn primary_handoff_source(selected_arsenal: bool) -> &'static str {
-    if selected_arsenal { "selected-arsenal" } else { "strategy" }
+    if selected_arsenal {
+        "selected-arsenal"
+    } else {
+        "strategy"
+    }
 }

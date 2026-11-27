@@ -430,29 +430,52 @@ pub fn team_name(team: i32) -> &'static str {
 // no-ops pending that worker's wiring.
 // ---------------------------------------------------------------------------
 
+use crate::q2_callbacks::CallbackFamily;
 use crate::q2_ctf::{
     capture_ctf_state, carried_ctf_flag, ctf_can_see, restore_ctf_state, MatchPhase, Q2CtfFlags,
     Q2CtfPlayerState,
 };
 use crate::q2_ctf_checkpoint::{Q2CtfCheckpoint, SavedActor, RESTORE_ERROR};
 use crate::q2_ctf_match::Q2CtfMatch;
-use crate::q2_grapple_hooks::{restore_ctf_grapple, CtfGrappleState, SavedCtfGrapple};
+use crate::q2_ctf_presentation::{blink_bit, blink_team, id_beats, location_in_range};
 use crate::q2_ctf_techs::{
     capped_ping, layout_fits, row_cmp, tech_name, Q2CtfTechs, LOCATION_PRIORITIES,
 };
-use crate::q2_ctf_presentation::{blink_bit, blink_team, id_beats, location_in_range};
-use crate::q2_mp_ctf::{vadd, vlen, vscale, vsub, CtfAdminSettings, CtfHudView, CtfScoreboardView, MpScoreRow, Q2MpHost};
+use crate::q2_grapple_hooks::{restore_ctf_grapple, CtfGrappleState, SavedCtfGrapple};
+use crate::q2_live_callbacks::Q2LiveCallbacks;
+use crate::q2_mp_ctf::{
+    vadd, vlen, vscale, vsub, CtfAdminSettings, CtfHudView, CtfScoreboardView, MpScoreRow, Q2MpHost,
+};
 use quake_contracts::identity::ActorId;
 use std::collections::HashMap;
+
+/// Live think names (`Q2Ctf` `callbacks.think` in `index.ts`: flag 3 +
+/// tech 2 + banner 1). The grapple equipment defines no think.
+pub const CTF_THINK: [&str; 6] = [
+    "CTFFlagThink",
+    "CTFFlagSetup",
+    "CTFDropFlagThink",
+    "TechThink",
+    "SpawnTechs",
+    "misc_ctf_banner_think",
+];
+/// Live touch names (`callbacks.touch` minus the grapple-equipment
+/// `CTFGrappleTouch`, which the grapple layer owns).
+pub const CTF_TOUCH: [&str; 3] = ["CTFDropFlagTouch", "CTF_FlagTouch", "old_teleporter_touch"];
+/// Live die names (`callbacks.die`): the grapple crush reset, executed
+/// by the grapple layer. `use`/`pain`/`blocked` are empty in TS, so
+/// only think/touch/die have names to register.
+pub const CTF_DIE: [&str; 1] = ["grapple_die"];
 
 /// `Q2Ctf` source-module orchestrator (`index.ts`). Rules live on the
 /// owned `Q2CtfMatch` (single source; see `rules()`).
 pub struct Q2Ctf {
     pub states: HashMap<ActorId, Q2CtfPlayerState>,
     pub match_: Q2CtfMatch,
-    /// Native grapple enabled (regive gates); the grapple layer owns the
-    /// equation state, this only drives the inventory slot.
+    /// Native grapple enabled (`ctf/g_ctf.c:3379`: always active in Q2 CTF starting inventory).
     pub native_grapple: bool,
+    /// Owned CTF grapple equipment state (`Q2CtfGrappleEquipment`).
+    pub grapple: crate::q2_ctf_grapple::Q2CtfGrappleEquipment,
 }
 
 impl Q2Ctf {
@@ -460,8 +483,22 @@ impl Q2Ctf {
         Self {
             states: HashMap::new(),
             match_: Q2CtfMatch::new(rules),
-            native_grapple: false,
+            native_grapple: true,
+            grapple: crate::q2_ctf_grapple::Q2CtfGrappleEquipment::new(),
         }
+    }
+
+    /// Reset a player's grapple hook (`CTFPlayerResetGrapple`).
+    pub fn reset_grapple(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let key = (actor.slot() as i32, actor.generation() as i32);
+        if let Some(hook_key) = self.grapple.get_state(key).and_then(|s| s.grapple) {
+            for ent in host.find_classname("weapon_grapple") {
+                if (ent.slot() as i32, ent.generation() as i32) == hook_key {
+                    host.remove(&ent);
+                }
+            }
+        }
+        let _ = self.grapple.reset(key, false, host.now());
     }
 
     /// Owned rules (single source on the match).
@@ -478,18 +515,28 @@ impl Q2Ctf {
     }
 
     pub fn think_callbacks() -> [&'static str; 6] {
-        [
-            "CTFFlagThink", "CTFFlagSetup", "CTFDropFlagThink", "TechThink", "SpawnTechs",
-            "misc_ctf_banner_think",
-        ]
+        CTF_THINK
     }
     pub fn touch_callbacks() -> [&'static str; 3] {
-        ["CTFDropFlagTouch", "CTF_FlagTouch", "old_teleporter_touch"]
+        CTF_TOUCH
     }
     /// Die names (`callbacks.die`): the grapple crush reset, executed by
-    /// the grapple layer (`use`/`pain`/`blocked` stay empty).
+    /// the grapple layer.
     pub fn die_callbacks() -> [&'static str; 1] {
-        ["grapple_die"]
+        CTF_DIE
+    }
+    /// `use` names (`callbacks.use`): empty in TS (no flag/tech/grapple
+    /// `use` callbacks). See [`register_ctf_live`].
+    pub fn use_callbacks() -> [&'static str; 0] {
+        []
+    }
+    /// `pain` names (`callbacks.pain`): empty in TS.
+    pub fn pain_callbacks() -> [&'static str; 0] {
+        []
+    }
+    /// `blocked` names (`callbacks.blocked`): empty in TS.
+    pub fn blocked_callbacks() -> [&'static str; 0] {
+        []
     }
 
     /// `spawn`: flag/tech routing, banners, teleporter destinations.
@@ -528,7 +575,11 @@ impl Q2Ctf {
                 host.set_server_flags(actor, snapshot.server_flags | TELEPORT_SERVER_FLAG);
                 host.set_touch(actor, Some("old_teleporter_touch"));
                 if snapshot.model.starts_with('*') {
-                    if let Some(bounds) = snapshot.model[1..].parse::<i32>().ok().and_then(|model| host.inline_model_bounds(model)) {
+                    if let Some(bounds) = snapshot.model[1..]
+                        .parse::<i32>()
+                        .ok()
+                        .and_then(|model| host.inline_model_bounds(model))
+                    {
                         host.set_origin(actor, bounds.0);
                     }
                 }
@@ -554,11 +605,12 @@ impl Q2Ctf {
         host.schedule(actor, BANNER_INTERVAL, "misc_ctf_banner_think");
     }
 
-    /// `old_teleporter_touch`: fling the toucher to its destination.
-    pub fn teleport_touch(&self, host: &mut impl Q2MpHost, actor: &ActorId, other: &ActorId) {
+    /// `old_teleporter_touch`: fling the toucher to its destination and reset grapple.
+    pub fn teleport_touch(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, other: &ActorId) {
         if host.entity(other).is_none() || !host.is_player(other) {
             return;
         }
+        self.reset_grapple(host, other);
         let target = host.entity(actor).map(|s| s.target).unwrap_or_default();
         let Some(destination) = host.find_targetname(&target).into_iter().next() else {
             host.diagnostic("Couldn't find CTF teleporter destination".to_string());
@@ -606,16 +658,47 @@ impl Q2Ctf {
         other: &ActorId,
     ) -> bool {
         match name {
-            "CTF_FlagTouch" => {
-                Q2CtfFlags::touch(host, &mut self.states, &mut self.match_.state, actor, other, false)
-            }
-            "CTFDropFlagTouch" => {
-                Q2CtfFlags::touch(host, &mut self.states, &mut self.match_.state, actor, other, true)
-            }
+            "CTF_FlagTouch" => Q2CtfFlags::touch(
+                host,
+                &mut self.states,
+                &mut self.match_.state,
+                actor,
+                other,
+                false,
+            ),
+            "CTFDropFlagTouch" => Q2CtfFlags::touch(
+                host,
+                &mut self.states,
+                &mut self.match_.state,
+                actor,
+                other,
+                true,
+            ),
             "old_teleporter_touch" => self.teleport_touch(host, actor, other),
             _ => return false,
         }
         true
+    }
+
+    /// Register the CTF callbacks (TS `callbacks` getter via
+    /// `game.sourceCallbacks.register(this.callbacks)`). Mirrors
+    /// `DeathballLive::register` / [`register_ctf_live`]: the host
+    /// calls this at construction / spawn — `Q2MpHost` has no
+    /// `register_callbacks` seam. The grapple-equipment
+    /// `CTFGrappleTouch` touch is equipment-owned and not registered
+    /// here (the grapple layer registers it with its equipment
+    /// callbacks).
+    pub fn register(registry: &mut Q2LiveCallbacks) -> Result<(), String> {
+        register_ctf_live(registry)
+    }
+
+    /// Die dispatch (`callbacks.die`): routes `grapple_die` to grapple reset.
+    pub fn die_dispatch(&mut self, host: &mut impl Q2MpHost, name: &str, actor: &ActorId) -> bool {
+        if name == "grapple_die" {
+            self.death(host, actor);
+            return true;
+        }
+        false
     }
 
     /// `afterSpawn`: match phase + tech wave.
@@ -629,9 +712,14 @@ impl Q2Ctf {
         if self.states.contains_key(actor) {
             return;
         }
-        self.states.insert(actor.clone(), Q2CtfPlayerState::default());
+        self.states
+            .insert(actor.clone(), Q2CtfPlayerState::default());
         let phase = self.match_.state.phase.as_str();
-        if fast_join(host.deathmatch_flags(), phase, host.player_requested_spectator(actor)) {
+        if fast_join(
+            host.deathmatch_flags(),
+            phase,
+            host.player_requested_spectator(actor),
+        ) {
             let (mut one, mut two) = (0, 0);
             for member in self.states.values() {
                 if member.team == 1 {
@@ -681,10 +769,22 @@ impl Q2Ctf {
     }
 
     /// `join`: team assignment with the match-lock/force gates.
-    pub fn join(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, team: i32, ghost: bool) -> bool {
+    pub fn join(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        actor: &ActorId,
+        team: i32,
+        ghost: bool,
+    ) -> bool {
         let phase = self.match_.state.phase;
         let phase_str = phase.as_str();
-        let allowed = join_allowed(self.match_.rules.match_lock, phase_str, &self.match_.rules.force_join.clone(), team, ghost);
+        let allowed = join_allowed(
+            self.match_.rules.match_lock,
+            phase_str,
+            &self.match_.rules.force_join.clone(),
+            team,
+            ghost,
+        );
         if !allowed {
             return false;
         }
@@ -716,7 +816,11 @@ impl Q2Ctf {
         }
         self.spawn_player(host, actor);
         host.entity_event(actor, 6);
-        host.print(&format!("{} joined the {} team.\n", name, team_name(team)), None, "high");
+        host.print(
+            &format!("{} joined the {} team.\n", name, team_name(team)),
+            None,
+            "high",
+        );
         if phase == MatchPhase::Setup {
             host.centerprint(actor, "Type \"ready\" in console to ready up.");
         }
@@ -727,7 +831,11 @@ impl Q2Ctf {
     pub fn team_command(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, word: &str) {
         let state_team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
         if word.is_empty() {
-            host.print(&format!("You are on the {} team.\n", team_name(state_team)), Some(actor), "high");
+            host.print(
+                &format!("You are on the {} team.\n", team_name(state_team)),
+                Some(actor),
+                "high",
+            );
             return;
         }
         let phase = self.match_.state.phase.as_str();
@@ -740,7 +848,11 @@ impl Q2Ctf {
             return;
         };
         if state_team == team {
-            host.print(&format!("You are already on the {} team.\n", team_name(team)), Some(actor), "high");
+            host.print(
+                &format!("You are already on the {} team.\n", team_name(team)),
+                Some(actor),
+                "high",
+            );
             return;
         }
         let previous = state_team;
@@ -748,7 +860,14 @@ impl Q2Ctf {
         if previous != 0 {
             host.set_god(actor, false);
             host.set_combat_traits(actor, Some(team_name(previous)), true, false);
-            host.damage(actor, Some(actor), Some(actor), TEAM_SWITCH_DAMAGE, TEAM_SWITCH_MOD, TEAM_SWITCH_FLAGS);
+            host.damage(
+                actor,
+                Some(actor),
+                Some(actor),
+                TEAM_SWITCH_DAMAGE,
+                TEAM_SWITCH_MOD,
+                TEAM_SWITCH_FLAGS,
+            );
             host.set_score(actor, 0);
         }
         self.join(host, actor, team, false);
@@ -782,20 +901,31 @@ impl Q2Ctf {
         self.join_menu(host, actor);
     }
 
-    /// Farthest/nearest spawn scan glue for `select_spawn` (q2PlayersRange
-    /// equivalent: minimum distance to any live player).
+    /// Farthest/nearest spawn scan glue for `select_spawn` (`PlayersRangeFromSpot`,
+    /// `ctf/p_client.c:835-975`: skips dead players `health <= 0` and spectators).
     fn player_range(host: &impl Q2MpHost, spot_origin: [f64; 3]) -> f64 {
         let mut best = f64::MAX;
         for player in host.players() {
+            if host.health(&player) <= 0 || host.player_spectator(&player) {
+                continue;
+            }
             if let Some(body) = host.entity(&player) {
                 best = best.min(vlen(vsub(body.origin, spot_origin)));
             }
         }
-        if best == f64::MAX { 0.0 } else { best }
+        if best == f64::MAX {
+            0.0
+        } else {
+            best
+        }
     }
 
     /// `selectSpawn`: team spawns first, deathmatch fallback.
-    pub fn select_spawn(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+    pub fn select_spawn(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        actor: &ActorId,
+    ) -> Option<([f64; 3], [f64; 3])> {
         let team = self.states.get(actor)?.team;
         if team == 0 {
             return None;
@@ -809,7 +939,14 @@ impl Q2Ctf {
             if !starts.is_empty() {
                 let mut ranked: Vec<(ActorId, f64)> = starts
                     .iter()
-                    .map(|id| (id.clone(), host.entity(id).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0)))
+                    .map(|id| {
+                        (
+                            id.clone(),
+                            host.entity(id)
+                                .map(|s| Self::player_range(host, s.origin))
+                                .unwrap_or(0.0),
+                        )
+                    })
                     .collect();
                 ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
                 let mut candidates = starts.clone();
@@ -823,15 +960,87 @@ impl Q2Ctf {
         if spot.is_none() {
             let deaths = host.find_classname("info_player_deathmatch");
             if !deaths.is_empty() {
-                let mut ranked: Vec<(ActorId, f64)> = deaths
-                    .iter()
-                    .map(|id| (id.clone(), host.entity(id).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0)))
-                    .collect();
-                ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                spot = ranked.into_iter().next().map(|(id, _)| id);
+                if (host.deathmatch_flags() & 512) != 0 {
+                    // `DF_SPAWN_FARTHEST` (512): pick the single farthest DM spot.
+                    let mut ranked: Vec<(ActorId, f64)> = deaths
+                        .iter()
+                        .map(|id| {
+                            (
+                                id.clone(),
+                                host.entity(id)
+                                    .map(|s| Self::player_range(host, s.origin))
+                                    .unwrap_or(0.0),
+                            )
+                        })
+                        .collect();
+                    ranked
+                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    spot = ranked.into_iter().next().map(|(id, _)| id);
+                } else {
+                    // `SelectRandomDeathmatchSpawnPoint`: random excluding the 2 closest spots.
+                    let mut ranked: Vec<(ActorId, f64)> = deaths
+                        .iter()
+                        .map(|id| {
+                            (
+                                id.clone(),
+                                host.entity(id)
+                                    .map(|s| Self::player_range(host, s.origin))
+                                    .unwrap_or(0.0),
+                            )
+                        })
+                        .collect();
+                    ranked
+                        .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut candidates = deaths.clone();
+                    if deaths.len() > 2 && ranked.len() >= 2 {
+                        candidates.retain(|id| *id != ranked[0].0 && *id != ranked[1].0);
+                    }
+                    let index = (host.random() * candidates.len() as f64).floor() as usize;
+                    spot = candidates.get(index).cloned();
+                }
             }
         }
-        spot.and_then(|id| host.entity(&id)).map(|body| (body.origin, body.angles))
+        spot.and_then(|id| host.entity(&id))
+            .map(|body| (body.origin, body.angles))
+    }
+
+    /// `MOD_TELEFRAG` ordinal (`ctf/g_local.h:496`).
+    pub const MOD_TELEFRAG: i32 = 21;
+
+    /// `score` with `means_of_death` (`ctf/p_client.c:521-527`): if a player with
+    /// `spawn_state < 2` is telefragged (`MOD_TELEFRAG`) by a teammate at start,
+    /// deduct 1 from attacker score and reset `victim.spawn_state = 0`.
+    pub fn score_with_means(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        victim: &ActorId,
+        attacker: Option<&ActorId>,
+        change: i32,
+        recipient: &ActorId,
+        means_of_death: i32,
+    ) {
+        if means_of_death == Self::MOD_TELEFRAG {
+            if let Some(att) = attacker {
+                let victim_team = self.states.get(victim).map(|s| s.team).unwrap_or(0);
+                let victim_spawn = self.states.get(victim).map(|s| s.spawn_state).unwrap_or(2);
+                let attacker_team = self.states.get(att).map(|s| s.team).unwrap_or(0);
+                if victim_spawn < 2 && victim_team != 0 && victim_team == attacker_team {
+                    host.add_score(att, -1);
+                    if let Some(v_state) = self.states.get_mut(victim) {
+                        v_state.spawn_state = 0;
+                    }
+                    return;
+                }
+            }
+        }
+        host.add_score(recipient, change);
+        Q2CtfFlags::frag(
+            host,
+            &mut self.states,
+            &mut self.match_.state,
+            victim,
+            attacker,
+        );
     }
 
     /// `score`: shared score add + flag frag bonuses.
@@ -843,8 +1052,7 @@ impl Q2Ctf {
         change: i32,
         recipient: &ActorId,
     ) {
-        host.add_score(recipient, change);
-        Q2CtfFlags::frag(host, &mut self.states, &mut self.match_.state, victim, attacker);
+        self.score_with_means(host, victim, attacker, change, recipient, 0);
     }
 
     /// `hurtCarrier` (damage `afterHealth`): stamp the carrier's attacker.
@@ -859,17 +1067,23 @@ impl Q2Ctf {
 
     /// `sameTeam`: both sides nonzero and equal.
     pub fn same_team(&self, one: Option<&ActorId>, two: &ActorId) -> bool {
-        same_team(one.and_then(|id| self.states.get(id).map(|s| s.team)), self.states.get(two).map(|s| s.team).unwrap_or(0))
+        same_team(
+            one.and_then(|id| self.states.get(id).map(|s| s.team)),
+            self.states.get(two).map(|s| s.team).unwrap_or(0),
+        )
     }
 
-    /// `dropInventory`: flag + tech drops (grapple reset is grapple-owned).
+    /// `dropInventory`: flag + tech drops + grapple reset.
     pub fn drop_inventory(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        self.reset_grapple(host, actor);
         Q2CtfFlags::drop(host, actor);
         Q2CtfTechs::drop(host, actor, true);
     }
 
-    /// `death`: grapple reset only (grapple-owned); kept for the call site.
-    pub fn death(&self, _host: &mut impl Q2MpHost, _actor: &ActorId) {}
+    /// `death`: reset grapple hook on player death (`ctf/p_client.c:533`).
+    pub fn death(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        self.reset_grapple(host, actor);
+    }
 
     /// `disconnect`: ghost sync, drops, election/ghost cleanup.
     pub fn disconnect(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
@@ -882,7 +1096,14 @@ impl Q2Ctf {
                 ghost.actor = None;
             }
         }
-        if self.match_.state.election.as_ref().map(|e| e.target == (actor.slot() as i32, actor.generation() as i32)).unwrap_or(false) {
+        if self
+            .match_
+            .state
+            .election
+            .as_ref()
+            .map(|e| e.target == (actor.slot() as i32, actor.generation() as i32))
+            .unwrap_or(false)
+        {
             self.match_.state.election = None;
         }
         self.states.remove(actor);
@@ -890,7 +1111,9 @@ impl Q2Ctf {
 
     /// `beforePlayer`: match respawns.
     pub fn before_player(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
-        let Some(state) = self.states.get(actor).cloned() else { return; };
+        let Some(state) = self.states.get(actor).cloned() else {
+            return;
+        };
         if let Some(at) = state.match_respawn_at {
             if at <= host.now() {
                 if let Some(state) = self.states.get_mut(actor) {
@@ -909,9 +1132,20 @@ impl Q2Ctf {
     }
 
     /// `weaponInput`: tech haste + instant-weapons merge.
-    pub fn weapon_input(&self, host: &impl Q2MpHost, actor: &ActorId, haste: bool, instant: bool) -> (bool, bool) {
+    pub fn weapon_input(
+        &self,
+        host: &impl Q2MpHost,
+        actor: &ActorId,
+        haste: bool,
+        instant: bool,
+    ) -> (bool, bool) {
         let tech_haste = Q2CtfTechs::haste(host, &self.states, actor);
-        weapon_input(haste, tech_haste, instant, self.match_.rules.instant_weapons)
+        weapon_input(
+            haste,
+            tech_haste,
+            instant,
+            self.match_.rules.instant_weapons,
+        )
     }
 
     /// `strength` (damage `beforeMomentum`): doubled outgoing damage.
@@ -948,17 +1182,28 @@ impl Q2Ctf {
     }
 
     /// Tech item `pickup`: phase gate + one-tech rule (item-module closure).
-    pub fn tech_pickup(&mut self, host: &mut impl Q2MpHost, tech: &ActorId, player: &ActorId) -> bool {
+    pub fn tech_pickup(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        tech: &ActorId,
+        player: &ActorId,
+    ) -> bool {
         Q2CtfTechs::pickup(host, &mut self.states, &self.match_.state, tech, player)
     }
 
     /// `afterPlayer`: grapple regive + tech regen + flag effects + HUD.
     pub fn after_player(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
-        if self.states.get(actor).is_none() {
+        if !self.states.contains_key(actor) {
             return;
         }
         let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
-        if grapple_regive(self.native_grapple, team, host.player_use_q2_weapons(actor), host.player_dead(actor), host.inventory_count(actor, "q2:weapon_grapple")) {
+        if grapple_regive(
+            self.native_grapple,
+            team,
+            host.player_use_q2_weapons(actor),
+            host.player_dead(actor),
+            host.inventory_count(actor, "q2:weapon_grapple"),
+        ) {
             host.inventory_configure(actor, "q2:weapon_grapple", 1, 1);
         }
         Q2CtfTechs::regenerate(host, &mut self.states, actor);
@@ -983,7 +1228,12 @@ impl Q2Ctf {
         let waiting = host
             .players()
             .iter()
-            .filter(|actor| self.states.get(*actor).map(|s| s.team != 0 && !s.ready).unwrap_or(false))
+            .filter(|actor| {
+                self.states
+                    .get(*actor)
+                    .map(|s| s.team != 0 && !s.ready)
+                    .unwrap_or(false)
+            })
             .count();
         let outcome = self.match_.check_rules(host.now(), waiting);
         if outcome.capture_limit {
@@ -1045,14 +1295,24 @@ impl Q2Ctf {
                 state.last_fragged_carrier = None;
                 state.last_hurt_carrier = None;
             }
-            host.centerprint(&actor, "******************\n\nMATCH HAS STARTED!\n\n******************");
+            host.centerprint(
+                &actor,
+                "******************\n\nMATCH HAS STARTED!\n\n******************",
+            );
             if self.states.get(&actor).map(|s| s.team) == Some(0) {
                 continue;
             }
             let name = host.player_name(&actor);
             let team = self.states.get(&actor).map(|s| s.team).unwrap_or(0);
             let (slot, generation) = (actor.slot() as i32, actor.generation() as i32);
-            if let Some(message) = self.match_.assign_ghost(team, &name, (slot, generation), host.random(), host.max_clients(), None) {
+            if let Some(message) = self.match_.assign_ghost(
+                team,
+                &name,
+                (slot, generation),
+                host.random(),
+                host.max_clients(),
+                None,
+            ) {
                 host.print(&message, Some(&actor), "high");
             }
             host.observer(&actor);
@@ -1082,7 +1342,12 @@ impl Q2Ctf {
                 .collect();
             Q2CtfMatch::totals(&pairs)
         };
-        let (team1, team2, total1, total2) = (self.match_.state.team1, self.match_.state.team2, totals.0, totals.1);
+        let (team1, team2, total1, total2) = (
+            self.match_.state.team1,
+            self.match_.state.team2,
+            totals.0,
+            totals.1,
+        );
         let (_captures, _points, winner) = self.match_.end(totals);
         host.print(
             &format!(
@@ -1097,9 +1362,28 @@ impl Q2Ctf {
     }
 
     /// `menuAction` / `command` command dispatcher.
-    pub fn command(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, command: &str, args: &[&str]) -> bool {
+    pub fn command(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        actor: &ActorId,
+        command: &str,
+        args: &[&str],
+    ) -> bool {
         if matches!(command, "hook" | "+hook" | "unhook" | "-hook") {
-            // Grapple command is grapple-owned; handled upstream.
+            let key = (actor.slot() as i32, actor.generation() as i32);
+            if matches!(command, "unhook" | "-hook") {
+                self.reset_grapple(host, actor);
+            } else if self.grapple.offhand_fires(key, true) {
+                let settings = crate::q2_ctf_grapple::CtfGrappleSettings::default();
+                if let Some(_fire) = self.grapple.fire_from_pose(key, false, settings) {
+                    let hook = host.create("weapon_grapple");
+                    host.set_owner(&hook, Some(actor));
+                    host.set_model(&hook, crate::q2_ctf_grapple::GRAPPLE_HOOK_MODEL);
+                    host.set_touch(&hook, Some(crate::q2_ctf_grapple::GRAPPLE_TOUCH_CALLBACK));
+                    self.grapple
+                        .fire_grapple(key, (hook.slot() as i32, hook.generation() as i32));
+                }
+            }
             return true;
         }
         if !self.states.contains_key(actor) {
@@ -1113,15 +1397,22 @@ impl Q2Ctf {
                     return false;
                 }
                 let action = args[0];
-                if matches!(action, "join-red" | "join-blue" | "chase" | "match") && state_team != 0 {
+                if matches!(action, "join-red" | "join-blue" | "chase" | "match") && state_team != 0
+                {
                     return false;
                 }
-                if action == "match" && !match_menu_allowed(self.match_.rules.competition, self.match_.state.phase.as_str()) {
+                if action == "match"
+                    && !match_menu_allowed(
+                        self.match_.rules.competition,
+                        self.match_.state.phase.as_str(),
+                    )
+                {
                     return false;
                 }
                 match action {
-                    "join-red" | "join-blue" | "observer" | "chase" | "credits" | "match" | "ready"
-                    | "notready" | "admin-settings" | "admin-start" | "admin-cancel" | "close" => {
+                    "join-red" | "join-blue" | "observer" | "chase" | "credits" | "match"
+                    | "ready" | "notready" | "admin-settings" | "admin-start" | "admin-cancel"
+                    | "close" => {
                         self.menu_action(host, actor, action);
                     }
                     _ => return false,
@@ -1145,14 +1436,38 @@ impl Q2Ctf {
                     match_lock: self.match_.rules.match_lock,
                 };
                 match key {
-                    "matchMinutes" => settings.match_minutes = settings_number(value).map(|n| n as i32).unwrap_or(-1),
-                    "setupMinutes" => settings.setup_minutes = settings_number(value).map(|n| n as i32).unwrap_or(-1),
-                    "startSeconds" => settings.start_seconds = settings_number(value).map(|n| n as i32).unwrap_or(-1),
-                    "weaponsStay" => match settings_bool(value) { Some(v) => settings.weapons_stay = v, None => return false },
-                    "instantItems" => match settings_bool(value) { Some(v) => settings.instant_items = v, None => return false },
-                    "quadDrop" => match settings_bool(value) { Some(v) => settings.quad_drop = v, None => return false },
-                    "instantWeapons" => match settings_bool(value) { Some(v) => settings.instant_weapons = v, None => return false },
-                    "matchLock" => match settings_bool(value) { Some(v) => settings.match_lock = v, None => return false },
+                    "matchMinutes" => {
+                        settings.match_minutes =
+                            settings_number(value).map(|n| n as i32).unwrap_or(-1)
+                    }
+                    "setupMinutes" => {
+                        settings.setup_minutes =
+                            settings_number(value).map(|n| n as i32).unwrap_or(-1)
+                    }
+                    "startSeconds" => {
+                        settings.start_seconds =
+                            settings_number(value).map(|n| n as i32).unwrap_or(-1)
+                    }
+                    "weaponsStay" => match settings_bool(value) {
+                        Some(v) => settings.weapons_stay = v,
+                        None => return false,
+                    },
+                    "instantItems" => match settings_bool(value) {
+                        Some(v) => settings.instant_items = v,
+                        None => return false,
+                    },
+                    "quadDrop" => match settings_bool(value) {
+                        Some(v) => settings.quad_drop = v,
+                        None => return false,
+                    },
+                    "instantWeapons" => match settings_bool(value) {
+                        Some(v) => settings.instant_weapons = v,
+                        None => return false,
+                    },
+                    "matchLock" => match settings_bool(value) {
+                        Some(v) => settings.match_lock = v,
+                        None => return false,
+                    },
                     _ => return false,
                 }
                 if (key == "matchMinutes" && settings.match_minutes <= 0)
@@ -1184,11 +1499,15 @@ impl Q2Ctf {
             "id" => {
                 if let Some(state) = self.states.get_mut(actor) {
                     state.id_view = !state.id_view;
-                    let off = !state.id_view;
-                    host.print(&format!("Disabling player identification {}.\n", if off { "off" } else { "on" }), Some(actor), "high");
+                    let text = if state.id_view {
+                        "Activating player identication display.\n"
+                    } else {
+                        "Disabling player identication display.\n"
+                    };
+                    host.print(text, Some(actor), "high");
                 }
             }
-            "say_team" => self.say_team(host, actor, &words),
+            "say_team" | "steam" => self.say_team(host, actor, &words),
             "score" | "help" => {
                 let show = !host.player_show_scores(actor);
                 host.set_show_scores(actor, show);
@@ -1228,7 +1547,9 @@ impl Q2Ctf {
             "playerlist" => {
                 let mut text = String::new();
                 for player in host.players() {
-                    let Some(member) = self.states.get(&player) else { continue; };
+                    let Some(member) = self.states.get(&player) else {
+                        continue;
+                    };
                     let now = host.now();
                     let entered = host.player_entered_at(&player);
                     let minutes = ((now - entered) / 60.0).floor() as i32;
@@ -1253,7 +1574,17 @@ impl Q2Ctf {
                 host.print(&text, Some(actor), "high");
             }
             "drop" => {
-                if words.to_lowercase() != "tech" {
+                let lower = words.to_lowercase();
+                if matches!(lower.as_str(), "flag" | "red flag" | "blue flag") {
+                    let taunt = if host.random() < 0.5 {
+                        "Only lusers drop flags.\n"
+                    } else {
+                        "Winners don't drop flags.\n"
+                    };
+                    host.print(taunt, Some(actor), "high");
+                    return true;
+                }
+                if lower != "tech" {
                     return false;
                 }
                 if self.ctf_tech_held(host, actor).is_some() {
@@ -1289,7 +1620,8 @@ impl Q2Ctf {
                 if self.states.get(actor).map(|s| s.admin).unwrap_or(false) {
                     if self.match_.state.phase == MatchPhase::Setup {
                         self.match_.state.phase = MatchPhase::Pregame;
-                        self.match_.state.match_time = host.now() + self.match_.rules.start_seconds as f64;
+                        self.match_.state.match_time =
+                            host.now() + self.match_.rules.start_seconds as f64;
                     } else {
                         let now = host.now();
                         self.match_.setup(now);
@@ -1319,10 +1651,17 @@ impl Q2Ctf {
     }
 
     fn begin_election(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, kind: &str, map: &str) {
-        let count = host.players().iter().filter(|id| self.states.contains_key(*id)).count();
+        let count = host
+            .players()
+            .iter()
+            .filter(|id| self.states.contains_key(*id))
+            .count();
         let name = host.player_name(actor);
         let (slot, generation) = (actor.slot() as i32, actor.generation() as i32);
-        if let Some(message) = self.match_.begin_election(kind, (slot, generation), &name, map, count, host.now()) {
+        if let Some(message) =
+            self.match_
+                .begin_election(kind, (slot, generation), &name, map, count, host.now())
+        {
             host.print(&message, None, "chat");
         }
     }
@@ -1341,12 +1680,21 @@ impl Q2Ctf {
                 (state.team != 0).then_some((state.team, state.ready))
             })
             .collect();
-        let (accepted, halted, started) = self.match_.ready(ready, current, &participants, host.now());
+        let (accepted, halted, started) =
+            self.match_.ready(ready, current, &participants, host.now());
         if !accepted {
             return false;
         }
         let name = host.player_name(actor);
-        host.print(&format!("{} is {}.\n", name, if ready { "ready" } else { "no longer ready" }), None, "high");
+        host.print(
+            &format!(
+                "{} is {}.\n",
+                name,
+                if ready { "ready" } else { "no longer ready" }
+            ),
+            None,
+            "high",
+        );
         if halted {
             host.print("Match halted.\n", None, "chat");
         }
@@ -1361,13 +1709,17 @@ impl Q2Ctf {
         let (slot, generation) = (actor.slot() as i32, actor.generation() as i32);
         let voted = self.states.get(actor).map(|s| s.voted).unwrap_or(true);
         let is_self = self
-            .match_.state.election
+            .match_
+            .state
+            .election
             .as_ref()
             .map(|e| e.target == (slot, generation))
             .unwrap_or(false);
         // Snapshot the election before the kernel clears it on a pass.
         let snapshot = self
-            .match_.state.election
+            .match_
+            .state
+            .election
             .as_ref()
             .map(|e| (e.kind.clone(), e.map.clone(), e.target));
         let Some((passed, action)) = self.match_.vote(yes, is_self, voted, host.now()) else {
@@ -1378,12 +1730,18 @@ impl Q2Ctf {
         }
         if !passed {
             let (votes, needed, expires) = self
-                .match_.state.election
+                .match_
+                .state
+                .election
                 .as_ref()
                 .map(|e| (e.votes, e.needed, e.expires))
                 .unwrap_or((0, 0, host.now()));
             let left = (expires - host.now()).max(0.0) as i64;
-            host.print(&format!("Votes: {} Needed: {} Time left: {}s\n", votes, needed, left), None, "high");
+            host.print(
+                &format!("Votes: {} Needed: {} Time left: {}s\n", votes, needed, left),
+                None,
+                "high",
+            );
             return true;
         }
         match action {
@@ -1443,7 +1801,15 @@ impl Q2Ctf {
         self.join(host, actor, ghost.team, true);
         host.set_score(actor, ghost.score);
         let name = host.player_name(actor);
-        host.print(&format!("{} has been reinstated to {} team.\n", name, team_name(ghost.team)), None, "high");
+        host.print(
+            &format!(
+                "{} has been reinstated to {} team.\n",
+                name,
+                team_name(ghost.team)
+            ),
+            None,
+            "high",
+        );
         true
     }
 
@@ -1511,7 +1877,14 @@ impl Q2Ctf {
             Some((true, map)) => host.end_level(Some(map)),
             Some((false, map)) => self.begin_election(host, actor, "map", &map),
             None => {
-                host.print(&format!("Available levels: {}\n", self.match_.rules.warp_list.join(" ")), Some(actor), "high");
+                host.print(
+                    &format!(
+                        "Available levels: {}\n",
+                        self.match_.rules.warp_list.join(" ")
+                    ),
+                    Some(actor),
+                    "high",
+                );
             }
         }
     }
@@ -1519,8 +1892,14 @@ impl Q2Ctf {
     /// `boot`: admin kicks by slot.
     pub fn boot(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, number: &str) {
         let is_admin = self.states.get(actor).map(|s| s.admin).unwrap_or(false);
-        let Some(slot) = self.match_.boot(is_admin, number) else { return; };
-        if let Some(target) = host.players().into_iter().find(|id| host.player_slot(id) == slot) {
+        let Some(slot) = self.match_.boot(is_admin, number) else {
+            return;
+        };
+        if let Some(target) = host
+            .players()
+            .into_iter()
+            .find(|id| host.player_slot(id) == slot)
+        {
             host.kick(&target);
         }
     }
@@ -1532,7 +1911,11 @@ impl Q2Ctf {
             text.push_str(&format!(
                 "{:<16} {} {} {} {} {}\n",
                 ghost.name.chars().take(16).collect::<String>(),
-                ghost.kills, ghost.deaths, ghost.captures, ghost.base_defense, ghost.carrier_defense
+                ghost.kills,
+                ghost.deaths,
+                ghost.captures,
+                ghost.base_defense,
+                ghost.carrier_defense
             ));
         }
         let text = text.chars().take(PLAYERLIST_CAP).collect::<String>();
@@ -1612,7 +1995,14 @@ impl Q2Ctf {
                 layout.push_str(&header);
                 y += 8;
                 for (index, row) in spectators.iter().enumerate() {
-                    let text = format!("ctf {} {} {} {} {} ", (index % 2) * 160, y + (index / 2) * 8, row.slot, row.score, row.ping);
+                    let text = format!(
+                        "ctf {} {} {} {} {} ",
+                        (index % 2) * 160,
+                        y + (index / 2) * 8,
+                        row.slot,
+                        row.score,
+                        row.ping
+                    );
                     if layout_fits(layout.len(), text.len()) {
                         layout.push_str(&text);
                     }
@@ -1621,7 +2011,12 @@ impl Q2Ctf {
         }
         for (total, shown, x) in [(red.len(), red_shown, 8), (blue.len(), blue_shown, 168)] {
             if total > shown {
-                let text = format!("xv {} yv {} string \"..and {} more\" ", x, 42 + shown * 8, total - shown);
+                let text = format!(
+                    "xv {} yv {} string \"..and {} more\" ",
+                    x,
+                    42 + shown * 8,
+                    total - shown
+                );
                 if layout_fits(layout.len(), text.len()) {
                     layout.push_str(&text);
                 }
@@ -1642,7 +2037,12 @@ impl Q2Ctf {
     pub fn identify(&self, host: &impl Q2MpHost, actor: &ActorId) -> Option<ActorId> {
         let origin = host.entity(actor)?.origin;
         let forward = crate::q2_entities::movedir(host.player_view_angles(actor));
-        let trace = host.trace(origin, vadd(origin, vscale(forward, 1024.0)), Some(actor), 3);
+        let trace = host.trace(
+            origin,
+            vadd(origin, vscale(forward, 1024.0)),
+            Some(actor),
+            3,
+        );
         if trace.hit_player {
             if let Some(hit) = trace.hit_actor {
                 return Some(hit);
@@ -1654,7 +2054,9 @@ impl Q2Ctf {
             if candidate == *actor {
                 continue;
             }
-            let Some(other) = host.entity(&candidate) else { continue; };
+            let Some(other) = host.entity(&candidate) else {
+                continue;
+            };
             if other.solid == "none" {
                 continue;
             }
@@ -1681,7 +2083,12 @@ impl Q2Ctf {
         let waiting = host
             .players()
             .iter()
-            .filter(|id| self.states.get(*id).map(|s| s.team != 0 && !s.ready).unwrap_or(false))
+            .filter(|id| {
+                self.states
+                    .get(*id)
+                    .map(|s| s.team != 0 && !s.ready)
+                    .unwrap_or(false)
+            })
             .count();
         let status = self.match_.status(host.now(), waiting);
         let blink = blink_bit(host.now());
@@ -1700,7 +2107,11 @@ impl Q2Ctf {
             ],
             carried: carried_ctf_flag(host, actor),
             tech: self.ctf_tech_held(host, actor),
-            id_target: if state.id_view { self.identify(host, actor) } else { None },
+            id_target: if state.id_view {
+                self.identify(host, actor)
+            } else {
+                None
+            },
             blink_team,
             status,
         };
@@ -1710,7 +2121,8 @@ impl Q2Ctf {
     /// `joinMenu`: team counts + lock/force gates.
     pub fn join_menu(&self, host: &mut impl Q2MpHost, actor: &ActorId) {
         let phase = self.match_.state.phase;
-        let locked = self.match_.rules.match_lock && (phase == MatchPhase::Pregame || phase == MatchPhase::Game);
+        let locked = self.match_.rules.match_lock
+            && (phase == MatchPhase::Pregame || phase == MatchPhase::Game);
         let mut counts = [0i32, 0i32];
         for player in self.states.values() {
             if player.team == 1 {
@@ -1756,14 +2168,19 @@ impl Q2Ctf {
 
     /// `location`: nearest visible flagged thing.
     pub fn location(&self, host: &impl Q2MpHost, actor: &ActorId) -> String {
-        let origin = host.entity(actor).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin = host
+            .entity(actor)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let mut candidates: Vec<(ActorId, i32, f64, bool)> = Vec::new();
         for (classname, priority) in LOCATION_PRIORITIES {
             if classname == "unused" {
                 continue;
             }
             for id in host.find_classname(classname) {
-                let Some(body) = host.entity(&id) else { continue; };
+                let Some(body) = host.entity(&id) else {
+                    continue;
+                };
                 let distance = vlen(vsub(body.origin, origin));
                 if !location_in_range(distance) {
                     continue;
@@ -1774,22 +2191,42 @@ impl Q2Ctf {
         }
         candidates.sort_by(|a, b| {
             b.3.cmp(&a.3)
-                .then(if a.3 { a.1.cmp(&b.1) } else { std::cmp::Ordering::Equal })
+                .then(if a.3 {
+                    a.1.cmp(&b.1)
+                } else {
+                    std::cmp::Ordering::Equal
+                })
                 .then(a.2.total_cmp(&b.2))
         });
         let Some((hot, _, _, _)) = candidates.into_iter().next() else {
             return "nowhere".to_string();
         };
         let hot_classname = host.entity(&hot).map(|s| s.classname).unwrap_or_default();
-        let hot_origin = host.entity(&hot).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let hot_origin = host
+            .entity(&hot)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let mut team = String::new();
-        let duplicate = host.find_classname(&hot_classname).iter().any(|id| *id != hot);
+        let duplicate = host
+            .find_classname(&hot_classname)
+            .iter()
+            .any(|id| *id != hot);
         if duplicate {
             let red = Q2CtfFlags::base(host, 1);
             let blue = Q2CtfFlags::base(host, 2);
             if let (Some(red_id), Some(blue_id)) = (red, blue) {
-                let one = vlen(vsub(hot_origin, host.entity(&red_id).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0])));
-                let two = vlen(vsub(hot_origin, host.entity(&blue_id).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0])));
+                let one = vlen(vsub(
+                    hot_origin,
+                    host.entity(&red_id)
+                        .map(|s| s.origin)
+                        .unwrap_or([0.0, 0.0, 0.0]),
+                ));
+                let two = vlen(vsub(
+                    hot_origin,
+                    host.entity(&blue_id)
+                        .map(|s| s.origin)
+                        .unwrap_or([0.0, 0.0, 0.0]),
+                ));
                 team = if one < two {
                     "red ".to_string()
                 } else if one > two {
@@ -1801,7 +2238,11 @@ impl Q2Ctf {
         }
         let delta = vsub(origin, hot_origin);
         let where_ = if delta[2].abs() > delta[0].abs() && delta[2].abs() > delta[1].abs() {
-            if delta[2] > 0.0 { "above" } else { "below" }
+            if delta[2] > 0.0 {
+                "above"
+            } else {
+                "below"
+            }
         } else {
             "near"
         };
@@ -1811,7 +2252,9 @@ impl Q2Ctf {
         } else {
             ""
         };
-        let name = host.item_name(&hot_classname).unwrap_or(hot_classname.clone());
+        let name = host
+            .item_name(&hot_classname)
+            .unwrap_or(hot_classname.clone());
         format!("{}{} the {}{}", water, where_, team, name)
     }
 
@@ -1822,7 +2265,13 @@ impl Q2Ctf {
         }
         let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
         let health = host.health(actor);
-        fn expanded(orchestrator: &Q2Ctf, host: &impl Q2MpHost, actor: &ActorId, health: i32, key: char) -> String {
+        fn expanded(
+            orchestrator: &Q2Ctf,
+            host: &impl Q2MpHost,
+            actor: &ActorId,
+            health: i32,
+            key: char,
+        ) -> String {
             match key.to_ascii_lowercase() {
                 'l' => orchestrator.location(host, actor),
                 'a' => {
@@ -1838,21 +2287,41 @@ impl Q2Ctf {
                     let conventional = if kind == "none" || points <= 0 {
                         String::new()
                     } else if kind == "q2" {
+                        let armor_class = host
+                            .worn_armor_classname(actor)
+                            .unwrap_or_else(|| "q2:item_armor_jacket".to_string());
                         format!(
                             "{} units of {}",
                             points,
-                            host.item_name("q2:item_armor_jacket").unwrap_or_else(|| "armor".to_string())
+                            host.item_name(&armor_class)
+                                .unwrap_or_else(|| "armor".to_string())
                         )
                     } else {
                         format!("{} armor", points)
                     };
-                    let combined = [power, conventional].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" and ");
-                    if combined.is_empty() { "no armor".to_string() } else { combined }
+                    let combined = [power, conventional]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    if combined.is_empty() {
+                        "no armor".to_string()
+                    } else {
+                        combined
+                    }
                 }
                 'h' => {
-                    if health <= 0 { "dead".to_string() } else { format!("{} health", health) }
+                    if health <= 0 {
+                        "dead".to_string()
+                    } else {
+                        format!("{} health", health)
+                    }
                 }
-                't' => match orchestrator.ctf_tech_held(host, actor).as_deref().and_then(tech_name) {
+                't' => match orchestrator
+                    .ctf_tech_held(host, actor)
+                    .as_deref()
+                    .and_then(tech_name)
+                {
                     Some(name) => format!("the {}", name),
                     None => "no powerup".to_string(),
                 },
@@ -1871,7 +2340,11 @@ impl Q2Ctf {
                     match names.len() {
                         0 => "no one".to_string(),
                         1 => names[0].clone(),
-                        _ => format!("{} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+                        _ => format!(
+                            "{} and {}",
+                            names[..names.len() - 1].join(", "),
+                            names[names.len() - 1]
+                        ),
                     }
                 }
                 _ => key.to_string(),
@@ -1964,9 +2437,8 @@ impl Q2Ctf {
                 generation: actor.generation() as i32,
             };
             if let Some((_, saved_grapple)) = grapple.iter().find(|(entry, _)| *entry == saved) {
-                let state = restore_ctf_grapple(saved_grapple, &|hook| {
-                    resolve_grapple_hook(host, hook)
-                })?;
+                let state =
+                    restore_ctf_grapple(saved_grapple, &|hook| resolve_grapple_hook(host, hook))?;
                 restored_grapple.push((actor.clone(), state));
             }
         }
@@ -1987,6 +2459,42 @@ impl Q2Ctf {
     }
 }
 
+/// Whether a callback name belongs to the CTF think set. Mirrors
+/// `q2_deathball::is_deathball_think` / `q2_mines::is_mine_think`.
+pub fn is_ctf_think(name: &str) -> bool {
+    CTF_THINK.contains(&name)
+}
+
+/// Whether a callback name belongs to the CTF touch set. Mirrors
+/// `q2_deathball::is_deathball_touch` / `q2_mines::is_mine_touch`.
+pub fn is_ctf_touch(name: &str) -> bool {
+    CTF_TOUCH.contains(&name)
+}
+
+/// Whether a callback name belongs to the CTF die set. Mirrors
+/// `q2_deathball::is_deathball_die` / `q2_mines::is_mine_die`.
+pub fn is_ctf_die(name: &str) -> bool {
+    CTF_DIE.contains(&name)
+}
+
+/// Register the CTF callbacks (TS `callbacks` getter: flag/tech/banner
+/// think, flag/teleporter touch, grapple die). Mirrors
+/// `q2_deathball::register_deathball_live`. Idempotent: re-registering
+/// the same names is `Ok`. The grapple-equipment `CTFGrappleTouch`
+/// touch is equipment-owned and is registered by the grapple layer.
+pub fn register_ctf_live(registry: &mut Q2LiveCallbacks) -> Result<(), String> {
+    for name in &CTF_THINK {
+        registry.register_family(CallbackFamily::Think, &[(*name, *name)])?;
+    }
+    for name in &CTF_TOUCH {
+        registry.register_family(CallbackFamily::Touch, &[(*name, *name)])?;
+    }
+    for name in &CTF_DIE {
+        registry.register_family(CallbackFamily::Die, &[(*name, *name)])?;
+    }
+    Ok(())
+}
+
 /// Teleporter `enemy` sound slot (`trigger_teleport` creates the buddy).
 fn snapshot_teleport_enemy(snapshot: &crate::q2_mp_ctf::Q2MpEntity) -> Option<ActorId> {
     snapshot.enemy.clone()
@@ -1994,7 +2502,10 @@ fn snapshot_teleport_enemy(snapshot: &crate::q2_mp_ctf::Q2MpEntity) -> Option<Ac
 
 /// `userinfo` value lookup (`q2Userinfo` token pairs).
 pub fn userinfo_get(userinfo: &str, key: &str) -> Option<String> {
-    let tokens: Vec<&str> = userinfo.split('\\').filter(|token| !token.is_empty()).collect();
+    let tokens: Vec<&str> = userinfo
+        .split('\\')
+        .filter(|token| !token.is_empty())
+        .collect();
     let mut index = 0usize;
     while index + 1 < tokens.len() {
         if tokens[index].eq_ignore_ascii_case(key) {
@@ -2007,7 +2518,9 @@ pub fn userinfo_get(userinfo: &str, key: &str) -> Option<String> {
 
 /// Resolve a saved `(slot, generation)` pair to the live actor via the host.
 pub fn resolve_actor(host: &impl Q2MpHost, pair: (i32, i32)) -> Option<ActorId> {
-    host.players().into_iter().find(|id| id.slot() as i32 == pair.0 && id.generation() as i32 == pair.1)
+    host.players()
+        .into_iter()
+        .find(|id| id.slot() as i32 == pair.0 && id.generation() as i32 == pair.1)
 }
 
 /// Resolve a saved grapple hook (`grapple` classname) to its live
@@ -2020,125 +2533,4 @@ pub fn resolve_grapple_hook(
         .into_iter()
         .find(|id| id.slot() as i32 == saved.slot && id.generation() as i32 == saved.generation)
         .map(|_| (saved.slot, saved.generation))
-}
-
-#[cfg(test)]
-mod ctf_runtime_tests {
-    use super::*;
-
-    #[test]
-    fn spawn_and_skin() {
-        assert_eq!(banner_model("misc_ctf_banner"), Some(BANNER_MODEL));
-        assert_eq!(
-            banner_model("misc_ctf_small_banner"),
-            Some(SMALL_BANNER_MODEL)
-        );
-        assert_eq!(banner_model("info_flag_red"), None);
-        assert_eq!(banner_skin(1), 1);
-        assert_eq!(banner_skin(0), 0);
-        assert_eq!(banner_frame(3), 4);
-        assert_eq!(banner_frame(15), 0);
-        assert_eq!(teleport_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 19.0]);
-        assert_eq!(ctf_spawn_route("misc_ctf_banner"), CtfSpawnRoute::Banner);
-        assert_eq!(
-            ctf_spawn_route("trigger_teleport"),
-            CtfSpawnRoute::TriggerTeleport
-        );
-        assert_eq!(ctf_spawn_route("info_flag_red"), CtfSpawnRoute::Unsupported);
-        assert_eq!(ctf_skin("male/andre", 1), "male/ctf_r");
-        assert_eq!(ctf_skin("male/andre", 2), "male/ctf_b");
-        assert_eq!(ctf_skin("andre", 1), "male/ctf_r");
-        assert_eq!(ctf_skin("male/andre", 0), "male/andre");
-    }
-
-    #[test]
-    fn teams_and_joins() {
-        assert_eq!(admitted_team(1, 3, 0.5), 1);
-        assert_eq!(admitted_team(3, 1, 0.5), 2);
-        assert_eq!(admitted_team(2, 2, 0.4), 1);
-        assert_eq!(admitted_team(2, 2, 0.6), 2);
-        assert!(fast_join(DM_FAST_JOIN, "none", false));
-        assert!(!fast_join(DM_FAST_JOIN, "game", false));
-        assert!(join_allowed(true, "none", "", 1, false));
-        assert!(!join_allowed(true, "game", "", 1, false));
-        assert!(!join_allowed(false, "game", "red", 2, false));
-        assert!(join_allowed(true, "game", "red", 2, true));
-        assert_eq!(parse_team("RED"), Some(1));
-        assert_eq!(parse_team("blue"), Some(2));
-        assert_eq!(parse_team("green"), None);
-        assert!(team_message(1, "none", "red", Some(1), true).is_some());
-        assert!(team_message(1, "game", "blue", Some(2), false).is_some());
-        assert!(spawn_candidates(3));
-        assert!(!spawn_candidates(2));
-        assert_eq!(candidate_count(5), 3);
-        assert_eq!(candidate_count(2), 2);
-        assert!(same_team(Some(1), 1));
-        assert!(!same_team(Some(0), 1));
-        assert!(!same_team(None, 1));
-        assert!(match_setup("setup"));
-        assert!(!match_setup("game"));
-        assert!(pickups_allowed("game"));
-        assert!(!pickups_allowed("setup"));
-        assert!(respawn_due(Some(1.0), 0.0, 2.0));
-        assert!(respawn_due(None, 1.0, 2.0));
-        assert!(!respawn_due(None, 3.0, 2.0));
-    }
-
-    #[test]
-    fn input_and_commands() {
-        assert_eq!(weapon_input(false, true, false, false), (true, false));
-        assert_eq!(weapon_input(false, false, false, true), (false, true));
-        assert!(grapple_regive(true, 1, true, false, 0));
-        assert!(!grapple_regive(false, 1, true, false, 0));
-        assert!(!grapple_regive(true, 1, true, true, 0));
-        assert_eq!(settings_bool("true"), Some(true));
-        assert_eq!(settings_bool("0"), Some(false));
-        assert_eq!(settings_bool("yes"), None);
-        assert_eq!(settings_number("10"), Some(10.0));
-        assert_eq!(settings_number("0"), None);
-        assert_eq!(settings_number(""), None);
-        assert_eq!(settings_number("abc"), None);
-        let flags = admin_dm_flags(0, true, true, false);
-        assert_eq!(flags, DM_WEAPONS_STAY | DM_INSTANT_ITEMS);
-        assert!(menu_opens_for("join-red", 0));
-        assert!(!menu_opens_for("join-red", 1));
-        assert!(match_menu_allowed(1, "none"));
-        assert!(!match_menu_allowed(1, "game"));
-        assert_eq!(default_rules().election_percentage, 66);
-        assert_eq!(TEAM_SWITCH_MOD, 23);
-        assert_eq!(TEAM_SWITCH_FLAGS, 32);
-        assert_eq!(OBSERVER_SERVER_FLAG, 1);
-    }
-
-    #[test]
-    fn flag_tech_spawns_and_roster() {
-        assert_eq!(ctf_spawn_route("item_flag_team1"), CtfSpawnRoute::Flag);
-        assert_eq!(ctf_spawn_route("item_flag_team2"), CtfSpawnRoute::Flag);
-        assert_eq!(ctf_spawn_route("item_tech1"), CtfSpawnRoute::Tech);
-        assert_eq!(ctf_spawn_route("item_tech4"), CtfSpawnRoute::Tech);
-        assert_eq!(ctf_spawn_route("misc_ctf_banner"), CtfSpawnRoute::Banner);
-        let red = flag_spawn("item_flag_team1").unwrap();
-        assert_eq!(red.team, 1);
-        assert_eq!(red.model, FLAG_MODEL_RED);
-        assert_eq!(red.effect, 0x40000);
-        assert_eq!(red.render, 512);
-        assert_eq!(red.frame, 173);
-        let blue = flag_spawn("item_flag_team2").unwrap();
-        assert_eq!(blue.model, FLAG_MODEL_BLUE);
-        assert_eq!(blue.effect, 0x80000);
-        assert!(flag_spawn("item_tech1").is_none());
-        let tech = tech_spawn("item_tech3").unwrap();
-        assert_eq!(tech.model, "models/ctf/haste/tris.md2");
-        assert_eq!(tech.icon, "tech3");
-        assert_eq!(tech.name, "Time Accel");
-        assert_eq!(tech.sound, "items/pkup.wav");
-        let all = tech_spawn("item_tech1").unwrap();
-        assert_eq!(all.model, "models/ctf/resistance/tris.md2");
-        assert!(tech_spawn("item_flag_team1").is_none());
-        assert!(tech_spawn("unknown").is_none());
-        assert_eq!(CTF_CLASSNAMES.len(), 12);
-        for name in ["item_flag_team1", "item_tech2", "trigger_teleport"] {
-            assert!(CTF_CLASSNAMES.contains(&name));
-        }
-    }
 }

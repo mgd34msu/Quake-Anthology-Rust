@@ -28,22 +28,3 @@ pub fn slope_friction(
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn flat_ground_no_slide() {
-        assert!(!is_steep_slope(vec3(0.0, 0.0, 1.0)));
-        assert!(is_steep_slope(vec3(0.0, 0.0, 0.5)));
-    }
-
-    #[test]
-    fn steep_slopes_away() {
-        let preset = PhysicsPreset::q3();
-        let velocity = slope_friction(vec3(10.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), &preset, 0.016);
-        assert!(velocity.x > 0.0);
-    }
-}

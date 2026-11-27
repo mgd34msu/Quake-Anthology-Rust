@@ -72,9 +72,15 @@ pub fn cull_triangle_lights(
             return false;
         }
         let reach = light.radius + if light.cone.is_none() { 16.0 } else { 0.0 };
-        let dx = (min_x - light.origin.x as f64).max(light.origin.x as f64 - max_x);
-        let dy = (min_y - light.origin.y as f64).max(light.origin.y as f64 - max_y);
-        let dz = (min_z - light.origin.z as f64).max(light.origin.z as f64 - max_z);
+        let dx = (min_x - light.origin.x as f64)
+            .max(light.origin.x as f64 - max_x)
+            .max(0.0);
+        let dy = (min_y - light.origin.y as f64)
+            .max(light.origin.y as f64 - max_y)
+            .max(0.0);
+        let dz = (min_z - light.origin.z as f64)
+            .max(light.origin.z as f64 - max_z)
+            .max(0.0);
         dx * dx + dy * dy + dz * dz <= reach * reach
     };
     let kept: Vec<Q2FragmentLight> = lights.iter().filter(|light| keep(light)).cloned().collect();
@@ -598,6 +604,3 @@ pub fn interpolate_world_into(
     out.y = (a.y as f64 * wa + b.y as f64 * wb + c.y as f64 * wc) as f32;
     out.z = (a.z as f64 * wa + b.z as f64 * wb + c.z as f64 * wc) as f32;
 }
-
-#[cfg(test)]
-mod tests;

@@ -14,12 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use quake_contracts::protocol::UserCommand;
 use quake_contracts::session::{ActorCommand, CommandSource};
-use quake_network::unified_packet::{decode_unified_packet, UnifiedChannel, UnifiedDelivery};
+use quake_network::unified_packet::{
+    decode_unified_packet, UnifiedChannel, UnifiedChannelLimits, UnifiedDelivery,
+};
 
 use crate::app_options::ApplicationOptions;
 use crate::network_hosts::{
-    decode_control, decode_frame, decode_handshake, encode_control, encode_handshake, encode_inputs,
-    UnifiedControl, UnifiedFramePayload, UnifiedHandshake, UnifiedInput, UnifiedInputBatch,
+    decode_control, decode_frame, decode_handshake, encode_control, encode_handshake,
+    encode_inputs, UnifiedControl, UnifiedFramePayload, UnifiedHandshake, UnifiedInput,
+    UnifiedInputBatch,
 };
 use crate::prediction_data::{
     AngleSpace, MovementPredictionOptions, MovementPredictionResult, MovementPredictionSnapshot,
@@ -106,6 +109,18 @@ pub struct RemotePollOutcome {
     pub outgoing: Vec<Vec<u8>>,
     pub frames: Vec<UnifiedFramePayload>,
     pub disconnected: Option<String>,
+    /// Resource declarations (`UnifiedControl::Resources`) observed in
+    /// epoch order, for [`UnifiedClientNetwork`] plan narration.
+    pub declared: Vec<(u32, Vec<crate::network_unified::UnifiedResourceKey>)>,
+    /// Component updates (`UnifiedControl::Components`) delivered in
+    /// epoch order.
+    pub components: Vec<(
+        u32,
+        quake_persistence::unified_components::UnifiedComponentUpdate,
+    )>,
+    /// Event batches (`UnifiedControl::Events`) observed in epoch order:
+    /// `(epoch, frame, payload, simulation)` raw bytes for the host codec.
+    pub events: Vec<(u32, i64, Vec<u8>, Vec<u8>)>,
 }
 
 fn session_nonce() -> String {
@@ -119,25 +134,87 @@ fn session_nonce() -> String {
     hex.chars().take(32).collect()
 }
 
+/// Raw `qts-control` events envelope (`unified-control.ts` events leg):
+/// epoch, frame and the presentation/simulation byte blobs, without
+/// resolving identities. The host decodes the blobs with its own
+/// `IdentityOwner` (`decodeUnifiedPresentationEvents`).
+fn decode_wire_events_raw(bytes: &[u8]) -> Result<(u32, i64, Vec<u8>, Vec<u8>), String> {
+    if bytes.len() > crate::network_unified::UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|error| error.message.clone())?;
+    let reader = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    reader
+        .field("schema")
+        .map_err(|error| error.message.clone())?
+        .literal_string(crate::network_unified::UNIFIED_CONTROL_SCHEMA)
+        .map_err(|error| error.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|error| error.message.clone())?
+        .literal_i64(crate::network_unified::UNIFIED_CONTROL_VERSION)
+        .map_err(|error| error.message.clone())?;
+    let inner = reader
+        .field("value")
+        .map_err(|error| error.message.clone())?;
+    let kind = inner
+        .field("kind")
+        .map_err(|error| error.message.clone())?
+        .string()
+        .map_err(|error| error.message.clone())?;
+    if kind != "events" {
+        return Err("unknown unified control".to_string());
+    }
+    let epoch = inner
+        .field("epoch")
+        .map_err(|error| error.message.clone())?
+        .integer(1)
+        .map_err(|error| error.message.clone())?;
+    if epoch > u32::MAX as i64 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    let frame = inner
+        .field("frame")
+        .map_err(|error| error.message.clone())?
+        .integer(0)
+        .map_err(|error| error.message.clone())?;
+    let payload = inner
+        .field("payload")
+        .map_err(|error| error.message.clone())?
+        .bytes()
+        .map_err(|error| error.message.clone())?;
+    let simulation = inner
+        .field("simulation")
+        .map_err(|error| error.message.clone())?
+        .bytes()
+        .map_err(|error| error.message.clone())?;
+    Ok((epoch as u32, frame, payload, simulation))
+}
+
 /// Build the replica `SelectedMovementPrediction` for the admitted seat
 /// (`remote-unified.ts` `correctPrediction`): movement-only, absolute
 /// angle space, with a Q3 profile/seat binding. The authoritative
 /// snapshot sequence tracks `acknowledgedInput`; the stepper is an
 /// identity until the shared movement host drives it.
-fn remote_predictor(binding: &AdmittedBinding, sequence: i64) -> Option<SelectedMovementPrediction> {
+fn remote_predictor(
+    binding: &AdmittedBinding,
+    sequence: i64,
+) -> Option<SelectedMovementPrediction> {
     use quake_contracts::identity::create_identity_owner;
     use quake_contracts::math::{Bounds, Vec3};
     use quake_contracts::movement::{
         ActorAnimationState, AnimationState, ArsenalState, MovementEnvironment, MovementProfile,
-        MovementProfileFields, MovementState, Q3MovementProfile, Q3MovementState, Q3Product, WeaponState,
+        MovementProfileFields, MovementState, Q3MovementProfile, Q3MovementState, Q3Product,
+        WeaponState,
     };
     use quake_contracts::numeric::NumericProfile;
     use quake_contracts::scene_trace::TraceHit;
     use quake_contracts::time::ClockProfile;
     use quake_persistence::recipe::{
-        CampaignSelection, CharacterSelection, EquipmentSelection, ExecutableRecipe, GrappleSelection,
-        HandGrenadeSelection, PresentationSelection, ProviderReference, ResolvedMountPlan,
-        ResolvedResourceReference,
+        CampaignSelection, CharacterSelection, EquipmentSelection, ExecutableRecipe,
+        GrappleSelection, HandGrenadeSelection, PresentationSelection, ProviderReference,
+        ResolvedMountPlan, ResolvedResourceReference,
     };
 
     let owner = create_identity_owner("unified-remote");
@@ -233,15 +310,31 @@ fn remote_predictor(binding: &AdmittedBinding, sequence: i64) -> Option<Selected
             bob_cycle: 0,
             movement_flags: 0,
             movement_time_milliseconds: 0,
-            origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            velocity: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             gravity: 800.0,
             speed: 0,
             delta_angle_words: [0, 0, 0],
             movement_direction: 0,
-            grapple_point: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            grapple_point: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             flags: 0,
-            view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            view_angles: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             view_height: 26.0,
             ground: TraceHit::None,
             predictable_event_sequence: 0,
@@ -279,12 +372,28 @@ fn remote_predictor(binding: &AdmittedBinding, sequence: i64) -> Option<Selected
             gravity_multiplier: 1.0,
         },
         bounds: Bounds {
-            min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-            max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+            min: Vec3 {
+                x: -16.0,
+                y: -16.0,
+                z: -24.0,
+            },
+            max: Vec3 {
+                x: 16.0,
+                y: 16.0,
+                z: 32.0,
+            },
         },
-        view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        view_angles: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         view_height: 26.0,
-        view_offset: Vec3 { x: 0.0, y: 0.0, z: 26.0 },
+        view_offset: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 26.0,
+        },
         contact: None,
         q3_arsenal: None,
     };
@@ -295,8 +404,16 @@ fn remote_predictor(binding: &AdmittedBinding, sequence: i64) -> Option<Selected
         recipe,
         profile,
         standing_bounds: Bounds {
-            min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-            max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+            min: Vec3 {
+                x: -16.0,
+                y: -16.0,
+                z: -24.0,
+            },
+            max: Vec3 {
+                x: 16.0,
+                y: 16.0,
+                z: 32.0,
+            },
         },
         standing_view_height: 26.0,
     };
@@ -307,8 +424,8 @@ fn remote_predictor(binding: &AdmittedBinding, sequence: i64) -> Option<Selected
 fn remote_snapshot(binding: &AdmittedBinding, sequence: i64) -> Option<MovementPredictionSnapshot> {
     use quake_contracts::math::{Bounds, Vec3};
     use quake_contracts::movement::{
-        ActorAnimationState, AnimationState, ArsenalState, MovementEnvironment, MovementState, Q3MovementState,
-        WeaponState,
+        ActorAnimationState, AnimationState, ArsenalState, MovementEnvironment, MovementState,
+        Q3MovementState, WeaponState,
     };
     use quake_contracts::scene_trace::TraceHit;
     let _ = binding;
@@ -321,15 +438,31 @@ fn remote_snapshot(binding: &AdmittedBinding, sequence: i64) -> Option<MovementP
             bob_cycle: 0,
             movement_flags: 0,
             movement_time_milliseconds: 0,
-            origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            velocity: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             gravity: 800.0,
             speed: 0,
             delta_angle_words: [0, 0, 0],
             movement_direction: 0,
-            grapple_point: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            grapple_point: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             flags: 0,
-            view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            view_angles: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             view_height: 26.0,
             ground: TraceHit::None,
             predictable_event_sequence: 0,
@@ -367,12 +500,28 @@ fn remote_snapshot(binding: &AdmittedBinding, sequence: i64) -> Option<MovementP
             gravity_multiplier: 1.0,
         },
         bounds: Bounds {
-            min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-            max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+            min: Vec3 {
+                x: -16.0,
+                y: -16.0,
+                z: -24.0,
+            },
+            max: Vec3 {
+                x: 16.0,
+                y: 16.0,
+                z: 32.0,
+            },
         },
-        view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        view_angles: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         view_height: 26.0,
-        view_offset: Vec3 { x: 0.0, y: 0.0, z: 26.0 },
+        view_offset: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 26.0,
+        },
         contact: None,
         q3_arsenal: None,
     })
@@ -385,7 +534,10 @@ fn remote_identity_stepper(
     snapshot: &MovementPredictionSnapshot,
     _command: &PredictionCommand,
     _first: bool,
-) -> (MovementPredictionSnapshot, Vec<quake_contracts::movement::OrderedMovementEffect>) {
+) -> (
+    MovementPredictionSnapshot,
+    Vec<quake_contracts::movement::OrderedMovementEffect>,
+) {
     (snapshot.clone(), Vec::new())
 }
 
@@ -413,6 +565,16 @@ pub struct UnifiedRemoteSession {
     predicted: Option<MovementPredictionResult>,
     command_time: Option<f64>,
     submitted_at: Option<u64>,
+    /// Channel datagram size (`min(1200, transport.maxDatagramBytes)` in
+    /// `unified-client.ts`): set from the owner transport before the
+    /// challenge leg creates the channel.
+    datagram_bytes: usize,
+    /// Disconnect bytes stashed by `close` for the owner to send
+    /// (`performance.now()` flush in `unified-client.ts` `close`).
+    pending_outgoing: Vec<Vec<u8>>,
+    /// Last `poll` clock (`performance.now` equivalent), for the
+    /// monotonic-consistent `close` flush.
+    last_now: Option<u64>,
 }
 
 impl UnifiedRemoteSession {
@@ -436,6 +598,9 @@ impl UnifiedRemoteSession {
             predicted: None,
             command_time: None,
             submitted_at: None,
+            datagram_bytes: 1200,
+            pending_outgoing: Vec::new(),
+            last_now: None,
         }
     }
 
@@ -465,6 +630,26 @@ impl UnifiedRemoteSession {
 
     pub fn set_userinfo(&mut self, userinfo: impl Into<String>) {
         self.userinfo = userinfo.into();
+    }
+
+    /// Channel datagram size (`min(1200, transport.maxDatagramBytes)`
+    /// in `unified-client.ts`): owners with a live transport call this
+    /// before the challenge leg creates the channel. Setting it after
+    /// the channel exists does not resize the live channel.
+    pub fn set_datagram_bytes(&mut self, max_datagram_bytes: usize) {
+        self.datagram_bytes = max_datagram_bytes.min(1200);
+    }
+
+    /// Channel datagram size (1200 unless set from the transport).
+    pub fn datagram_bytes(&self) -> usize {
+        self.datagram_bytes
+    }
+
+    /// Drain disconnect bytes stashed by [`UnifiedRemoteSession::close`]
+    /// for the owner to send through its transport (`close` in
+    /// `unified-client.ts` flushes the disconnect before retiring).
+    pub fn take_pending_outgoing(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_outgoing)
     }
 
     /// Current predicted snapshot (`predicted` in `remote-unified.ts`).
@@ -541,6 +726,7 @@ impl UnifiedRemoteSession {
         if self.handshake_started.is_none() {
             self.handshake_started = Some(now);
         }
+        self.last_now = Some(now);
         let start = self.handshake_started.unwrap_or(now);
         let handshake_due = self
             .last_handshake
@@ -549,7 +735,9 @@ impl UnifiedRemoteSession {
         if self.composition_digest.is_none() && handshake_due {
             self.last_handshake = Some(now);
             let handshake = match &self.token {
-                None => UnifiedHandshake::Hello { nonce: self.nonce.clone() },
+                None => UnifiedHandshake::Hello {
+                    nonce: self.nonce.clone(),
+                },
                 Some(token) => UnifiedHandshake::Connect {
                     nonce: self.nonce.clone(),
                     token: token.clone(),
@@ -568,17 +756,23 @@ impl UnifiedRemoteSession {
                         }
                         if self.token.is_none() {
                             self.token = Some(token.clone());
+                            let limits = UnifiedChannelLimits {
+                                datagram_bytes: self.datagram_bytes,
+                                ..Default::default()
+                            };
                             self.channel = Some(
-                                UnifiedChannel::new(&token)
+                                UnifiedChannel::with_limits(&token, limits)
                                     .map_err(|_| "Unified channel token is invalid".to_string())?,
                             );
                             self.phase = RemotePhase::Connecting;
                         }
                         self.last_handshake = Some(now);
-                        outcome.outgoing.push(encode_handshake(&UnifiedHandshake::Connect {
-                            nonce: self.nonce.clone(),
-                            token,
-                        }));
+                        outcome
+                            .outgoing
+                            .push(encode_handshake(&UnifiedHandshake::Connect {
+                                nonce: self.nonce.clone(),
+                                token,
+                            }));
                     }
                 }
                 continue;
@@ -595,17 +789,63 @@ impl UnifiedRemoteSession {
                 continue;
             }
             self.last_received = Some(now);
-            let channel = self.channel.as_mut().ok_or("Unified connection has no channel")?;
+            let channel = self
+                .channel
+                .as_mut()
+                .ok_or("Unified connection has no channel")?;
             let deliveries = channel.receive(datagram, now)?;
             for delivery in deliveries {
                 match delivery {
                     UnifiedDelivery::Reliable { payload, .. } => {
-                        let control = decode_control(&payload)?;
+                        let control = match decode_control(&payload) {
+                            Ok(control) => control,
+                            Err(_json_err) => {
+                                // `unified-control.ts` events/components legs
+                                // are `qts-control` checkpoint envelopes
+                                // (`network_unified` wire codec), not the
+                                // JSON wire `network_hosts` uses for
+                                // offer/admitted/resources. Fall back to the
+                                // checkpoint decode; otherwise the control
+                                // is unexpected, mirroring the TS
+                                // `Unexpected unified server control` throw.
+                                if let Ok((epoch, update)) =
+                                    crate::network_unified::decode_components_control(&payload)
+                                {
+                                    if epoch != self.epoch {
+                                        continue;
+                                    }
+                                    outcome.components.push((epoch, update));
+                                    continue;
+                                }
+                                if let Ok((epoch, frame, payload_bytes, simulation_bytes)) =
+                                    decode_wire_events_raw(&payload)
+                                {
+                                    if epoch != self.epoch {
+                                        continue;
+                                    }
+                                    outcome.events.push((
+                                        epoch,
+                                        frame,
+                                        payload_bytes,
+                                        simulation_bytes,
+                                    ));
+                                    continue;
+                                }
+                                self.phase = RemotePhase::Rejected;
+                                self.pending_outgoing.append(&mut outcome.outgoing);
+                                return Err("Unexpected unified server control".to_string());
+                            }
+                        };
                         match control {
                             UnifiedControl::Disconnect { reason } => {
                                 self.phase = RemotePhase::Rejected;
                                 outcome.disconnected = Some(reason);
                                 self.close();
+                                // `close` in `unified-client.ts` sends the
+                                // disconnect reply through the transport;
+                                // here it rides `outgoing` for the owner.
+                                let pending = self.take_pending_outgoing();
+                                outcome.outgoing.extend(pending);
                                 return Ok(outcome);
                             }
                             UnifiedControl::Offer { epoch, digest, .. } => {
@@ -622,7 +862,10 @@ impl UnifiedRemoteSession {
                                 self.last_userinfo = self.userinfo.clone();
                                 self.queue_reliable(&UnifiedControl::Ready {
                                     epoch,
-                                    composition: self.composition_digest.clone().unwrap_or_default(),
+                                    composition: self
+                                        .composition_digest
+                                        .clone()
+                                        .unwrap_or_default(),
                                     userinfo: self.userinfo.clone(),
                                 })?;
                             }
@@ -639,7 +882,26 @@ impl UnifiedRemoteSession {
                                     continue;
                                 }
                                 match other {
-                                    UnifiedControl::Admitted { client_slot, client_generation, actor_slot, actor_generation, source_entity, .. } => {
+                                    UnifiedControl::Admitted {
+                                        client_slot,
+                                        client_generation,
+                                        actor_slot,
+                                        actor_generation,
+                                        source_entity,
+                                        ..
+                                    } => {
+                                        let (
+                                            Ok(client_generation),
+                                            Ok(actor_generation),
+                                            Ok(source_entity),
+                                        ) = (
+                                            u32::try_from(client_generation),
+                                            u32::try_from(actor_generation),
+                                            u32::try_from(source_entity),
+                                        )
+                                        else {
+                                            continue;
+                                        };
                                         self.admitted = Some(AdmittedBinding {
                                             client_slot,
                                             client_generation,
@@ -648,13 +910,20 @@ impl UnifiedRemoteSession {
                                             source_entity,
                                         });
                                     }
-                                    UnifiedControl::Resources { .. } => {
+                                    UnifiedControl::Resources {
+                                        epoch: declared_epoch,
+                                        resources,
+                                    } => {
                                         // Resource declarations resolve through
                                         // the session content store; the lane
                                         // retains them by id until it lands.
+                                        // The keys are captured for the client
+                                        // plan (`declare` host leg).
+                                        outcome.declared.push((declared_epoch, resources.clone()));
                                     }
                                     _ => {
                                         self.phase = RemotePhase::Rejected;
+                                        self.pending_outgoing.append(&mut outcome.outgoing);
                                         return Err("Unexpected unified server control".to_string());
                                     }
                                 }
@@ -698,6 +967,10 @@ impl UnifiedRemoteSession {
         let reference = self.last_received.unwrap_or(start);
         if now.saturating_sub(reference) > 120000 {
             self.phase = RemotePhase::Rejected;
+            // The TS `poll` sends each datagram as it queues it; keep
+            // this tick's outgoing for the owner to send before the
+            // retire disconnect (the `catch` leg in `unified-client.ts`).
+            self.pending_outgoing.append(&mut outcome.outgoing);
             return Err("Unified connection timed out".to_string());
         }
         if self.channel.is_some() {
@@ -743,13 +1016,20 @@ impl UnifiedRemoteSession {
             let CommandSource::LocalSeat { client, .. } = &command.source else {
                 return Err("Unified input belongs to another player".to_string());
             };
-            if client.slot() != binding.client_slot || client.generation() != binding.client_generation {
+            if client.slot() != binding.client_slot
+                || client.generation() != binding.client_generation
+            {
                 return Err("Unified input belongs to another player".to_string());
             }
-            if command.sequence <= self.acknowledged || self.inputs.contains_key(&(command.sequence as u64)) {
+            if command.sequence <= self.acknowledged
+                || self.inputs.contains_key(&(command.sequence as u64))
+            {
                 continue;
             }
-            if !command.sequence.is_finite() || command.sequence < 0.0 || command.sequence.fract() != 0.0 {
+            if !command.sequence.is_finite()
+                || command.sequence < 0.0
+                || command.sequence.fract() != 0.0
+            {
                 return Err("Unified input sequence is invalid".to_string());
             }
             // Ensure the predictor exists and tracks the authoritative clock.
@@ -804,7 +1084,12 @@ impl UnifiedRemoteSession {
     }
 
     /// `componentCommand` (`unified-client.ts`).
-    pub fn component_command(&mut self, owner: &str, generation: u32, args: &[String]) -> Result<(), String> {
+    pub fn component_command(
+        &mut self,
+        owner: &str,
+        generation: u64,
+        args: &[String],
+    ) -> Result<(), String> {
         if self.phase != RemotePhase::Active {
             return Err("Component command requires an active client".to_string());
         }
@@ -831,20 +1116,30 @@ impl UnifiedRemoteSession {
     }
 
     /// `close` (`unified-client.ts`): send disconnect on the lane first
-    /// (best effort), then retire locally.
+    /// (best effort), then retire locally. The flushed disconnect bytes
+    /// are stashed in `pending_outgoing` for the owner to send through
+    /// its transport (the TS `close` sends them directly); `poll`'s
+    /// disconnect leg appends them to the outcome itself.
     pub fn close(&mut self) {
         if self.phase == RemotePhase::Closed {
             return;
         }
-        if self.channel.is_some() && self.epoch != 0 {
+        let channel_open = self
+            .channel
+            .as_ref()
+            .map(|channel| !channel.closed())
+            .unwrap_or(false);
+        if channel_open && self.epoch != 0 {
             let _ = self.queue_reliable(&UnifiedControl::Disconnect {
                 reason: "Client disconnected".to_string(),
             });
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(0);
-            let _ = self.flush(now);
+            // `performance.now()` in the TS `close`: the monotonic poll
+            // clock, not the wall clock (else the channel expire leg
+            // spuriously times out assemblies and drops the flush).
+            let now = self.last_now.unwrap_or(0);
+            if let Ok(flushed) = self.flush(now) {
+                self.pending_outgoing.extend(flushed);
+            }
         }
         self.phase = RemotePhase::Closed;
         if let Some(channel) = &mut self.channel {
@@ -861,7 +1156,9 @@ impl UnifiedRemoteSession {
 
     /// Decode a channel delivery back to its command (verification).
     pub fn queued_command(&self, sequence: f64) -> Option<UserCommand> {
-        self.inputs.get(&(sequence as u64)).map(|input| input.command.clone())
+        self.inputs
+            .get(&(sequence as u64))
+            .map(|input| input.command.clone())
     }
 }
 
@@ -889,10 +1186,11 @@ pub struct TransportSessionLoop<T: crate::net_transports::DatagramTransport> {
 impl<T: crate::net_transports::DatagramTransport> TransportSessionLoop<T> {
     /// Wrap a live session in a transport loop bound to `remote`.
     pub fn new(
-        session: UnifiedRemoteSession,
+        mut session: UnifiedRemoteSession,
         transport: T,
         remote: quake_network::endpoint::NetworkAddress,
     ) -> Self {
+        session.set_datagram_bytes(transport.max_datagram_bytes());
         Self {
             session,
             transport,
@@ -932,10 +1230,7 @@ impl<T: crate::net_transports::DatagramTransport> TransportSessionLoop<T> {
     pub fn step(&mut self, now_millis: u64) -> Result<RemotePollOutcome, String> {
         use quake_network::packet_queue::ReceiveEvent;
         let mut incoming: Vec<Vec<u8>> = Vec::new();
-        loop {
-            let Some(event) = self.transport.poll() else {
-                break;
-            };
+        while let Some(event) = self.transport.poll() {
             let ReceiveEvent::Packet { from, payload, .. } = event else {
                 continue;
             };
@@ -946,7 +1241,21 @@ impl<T: crate::net_transports::DatagramTransport> TransportSessionLoop<T> {
             }
             incoming.push(payload);
         }
-        let outcome = self.session.poll(&incoming, now_millis)?;
+        self.session
+            .set_datagram_bytes(self.transport.max_datagram_bytes());
+        let outcome = match self.session.poll(&incoming, now_millis) {
+            Ok(outcome) => outcome,
+            Err(cause) => {
+                // `catch` leg in `unified-client.ts`: close (disconnect)
+                // and send the stashed outgoing before rethrowing.
+                self.session.close();
+                let pending = self.session.take_pending_outgoing();
+                for datagram in &pending {
+                    let _ = self.transport.send(&self.remote, datagram);
+                }
+                return Err(cause);
+            }
+        };
         for datagram in &outcome.outgoing {
             self.transport
                 .send(&self.remote, datagram)
@@ -960,10 +1269,7 @@ impl<T: crate::net_transports::DatagramTransport> TransportSessionLoop<T> {
     pub fn drain_transport(&mut self) -> Vec<Vec<u8>> {
         use quake_network::packet_queue::ReceiveEvent;
         let mut drained = Vec::new();
-        loop {
-            let Some(event) = self.transport.poll() else {
-                break;
-            };
+        while let Some(event) = self.transport.poll() {
             let ReceiveEvent::Packet { payload, .. } = event else {
                 continue;
             };
@@ -974,8 +1280,14 @@ impl<T: crate::net_transports::DatagramTransport> TransportSessionLoop<T> {
 
     /// `close` (`RemoteApplication.close` transport leg): retire the
     /// session lane first (best-effort disconnect), then the transport.
+    /// The `unified-client.ts` `close` sends the disconnect before the
+    /// transport closes; drain it here best-effort.
     pub fn close(&mut self) {
         self.session.close();
+        let pending = self.session.take_pending_outgoing();
+        for datagram in &pending {
+            let _ = self.transport.send(&self.remote, datagram);
+        }
         self.transport.close();
     }
 }
@@ -989,10 +1301,7 @@ pub fn drain_transport_batch<T: crate::net_transports::DatagramTransport>(
 ) -> Vec<Vec<u8>> {
     use quake_network::packet_queue::ReceiveEvent;
     let mut batch = Vec::new();
-    loop {
-        let Some(event) = transport.poll() else {
-            break;
-        };
+    while let Some(event) = transport.poll() {
         let ReceiveEvent::Packet { payload, .. } = event else {
             continue;
         };
@@ -1020,9 +1329,7 @@ impl FsDownloadSink {
     /// Open a sink rooted at `root`. The root is created lazily on
     /// first publish (parents are made on demand).
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-        }
+        Self { root: root.into() }
     }
 
     /// Content root.
@@ -1212,9 +1519,7 @@ impl UnifiedLiveSession {
     }
 
     /// Component publisher, mutable.
-    pub fn publisher_mut(
-        &mut self,
-    ) -> &mut crate::sim_remote_families::UnifiedComponentPublisher {
+    pub fn publisher_mut(&mut self) -> &mut crate::sim_remote_families::UnifiedComponentPublisher {
         &mut self.publisher
     }
 
@@ -1224,9 +1529,7 @@ impl UnifiedLiveSession {
     }
 
     /// Native component consumers, mutable.
-    pub fn consumers_mut(
-        &mut self,
-    ) -> &mut crate::sim_remote_families::UnifiedNativeConsumers {
+    pub fn consumers_mut(&mut self) -> &mut crate::sim_remote_families::UnifiedNativeConsumers {
         &mut self.consumers
     }
 
@@ -1331,7 +1634,11 @@ pub struct PeerDirectoryAdmission {
 
 impl PeerDirectoryAdmission {
     /// Request admission over `content` for `product`.
-    pub fn request(content: impl Into<String>, product: impl Into<String>, generation: u64) -> Self {
+    pub fn request(
+        content: impl Into<String>,
+        product: impl Into<String>,
+        generation: u64,
+    ) -> Self {
         Self {
             content: content.into(),
             product: product.into(),
@@ -1512,7 +1819,12 @@ impl RemoteApplicationHost {
             .unwrap_or(0))
             ^ ((self.qports.len() as u16) << 8);
         for _ in 0..65536 {
-            if (port & 0xFF) != 0 && !self.qports.iter().any(|value| (value & 0xFF) == (port & 0xFF)) {
+            if (port & 0xFF) != 0
+                && !self
+                    .qports
+                    .iter()
+                    .any(|value| (value & 0xFF) == (port & 0xFF))
+            {
                 break;
             }
             port = port.wrapping_add(1);
@@ -1542,7 +1854,10 @@ impl RemoteApplicationHost {
     /// Publish the in-flight admission
     /// (`PeerDirectoryAdmission.publish`).
     pub fn publish_admission(&mut self) -> Result<(), String> {
-        let admission = self.admission.as_mut().ok_or("Peer directory admission is not in flight".to_string())?;
+        let admission = self
+            .admission
+            .as_mut()
+            .ok_or("Peer directory admission is not in flight".to_string())?;
         admission.publish()
     }
 
@@ -1578,7 +1893,9 @@ impl RemoteApplicationHost {
                 occupied[identity.client_slot] = true;
             }
         }
-        let plan = crate::remote_seat_identities::plan_remote_seat_identities(&retained, &occupied, count)?;
+        let plan = crate::remote_seat_identities::plan_remote_seat_identities(
+            &retained, &occupied, count,
+        )?;
         // Retained identities keep their sessions in place; only the tail
         // (newly allocated) opens fresh peers. Dropped peers retire in
         // reverse seat order (`retirePreviousWorld`).
@@ -1622,7 +1939,11 @@ impl RemoteApplicationHost {
 
     /// Bind the world frontend for the primary world
     /// (`RemoteWorldFrontend` publication).
-    pub fn bind_frontend(&mut self, content: impl Into<String>, map: impl Into<String>) -> Result<(), String> {
+    pub fn bind_frontend(
+        &mut self,
+        content: impl Into<String>,
+        map: impl Into<String>,
+    ) -> Result<(), String> {
         if self.closed {
             return Err("Remote application has retired".to_string());
         }
@@ -1643,7 +1964,11 @@ impl RemoteApplicationHost {
 
     /// Poll every admitted peer once, in seat order. Disconnects are
     /// recorded on the peers and returned in seat order.
-    pub fn poll_all(&mut self, incoming: &[Vec<u8>], now: u64) -> Result<Vec<RemotePollOutcome>, String> {
+    pub fn poll_all(
+        &mut self,
+        incoming: &[Vec<u8>],
+        now: u64,
+    ) -> Result<Vec<RemotePollOutcome>, String> {
         let mut outcomes = Vec::new();
         for peer in &mut self.peers {
             if peer.closed {
@@ -1674,10 +1999,7 @@ impl RemoteApplicationHost {
     ) -> Result<Vec<RemotePollOutcome>, String> {
         use quake_network::packet_queue::ReceiveEvent;
         let mut incoming: Vec<Vec<u8>> = Vec::new();
-        loop {
-            let Some(event) = transport.poll() else {
-                break;
-            };
+        while let Some(event) = transport.poll() {
             let ReceiveEvent::Packet { from, payload, .. } = event else {
                 continue;
             };
@@ -1692,6 +2014,8 @@ impl RemoteApplicationHost {
                 outcomes.push(RemotePollOutcome::default());
                 continue;
             }
+            peer.session
+                .set_datagram_bytes(transport.max_datagram_bytes());
             let outcome = peer.poll(&incoming, now)?;
             for datagram in &outcome.outgoing {
                 transport
@@ -1727,10 +2051,7 @@ impl RemoteApplicationHost {
         }
         use quake_network::packet_queue::ReceiveEvent;
         let mut incoming: Vec<Vec<u8>> = Vec::new();
-        loop {
-            let Some(event) = transport.poll() else {
-                break;
-            };
+        while let Some(event) = transport.poll() {
             let ReceiveEvent::Packet { from, payload, .. } = event else {
                 continue;
             };
@@ -1739,6 +2060,8 @@ impl RemoteApplicationHost {
             }
             incoming.push(payload);
         }
+        peer.session
+            .set_datagram_bytes(transport.max_datagram_bytes());
         let outcome = peer.poll(&incoming, now)?;
         for datagram in &outcome.outgoing {
             transport
@@ -1781,220 +2104,692 @@ impl RemoteApplicationHost {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::protocol::Q3UserCommand;
-    use quake_contracts::session::{ActorCommand, ActorCommandAngleSpace, CommandSource};
+// ---------------------------------------------------------------------------
+// Unified client live network (`unified-client.ts` `UnifiedClientOptions` +
+// `UnifiedClientNetwork`): the `ApplicationNetwork` lane over a
+// [`crate::net_transports::DatagramTransport`] bound to one remote
+// address, driving the retained [`UnifiedRemoteSession`] kernel. Host
+// effects (`UnifiedRemotePresentation` in `remote-unified.ts`:
+// offer/admission/declare/frames/predict/disconnect/close) return as a
+// plan ([`UnifiedClientEffects`]) applied through the
+// [`UnifiedRemotePresentationHost`] seam, following the `foreign_match.rs`
+// strategy-plan pattern. Content load, model load, component/native
+// consumers and `print` stay as documented host remainder behind the
+// seam; they are never faked here.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn lifecycle_fails_closed() {
-        let mut remote = RemoteApplication::new(ApplicationOptions {
-            product: String::new(),
-            map: String::new(),
-            ..Default::default()
-        });
-        assert!(remote.connect().is_err());
-        assert_eq!(remote.state(), RemoteState::Failed);
-        let mut remote = RemoteApplication::new(ApplicationOptions::default());
-        assert!(remote.connect().is_ok());
-        assert_eq!(remote.state(), RemoteState::Connecting);
-        assert!(remote.mark_connected().is_ok());
-        assert_eq!(remote.state(), RemoteState::Connected);
-        assert!(remote.mark_connected().is_err());
+/// Application network role for the unified lane
+/// (`UnifiedClientNetwork.role`).
+pub const UNIFIED_CLIENT_ROLE: &str = "client";
+
+/// `UnifiedClientOptions` (`unified-client.ts`): construction options for
+/// the unified client lane. The TS record carries the transport instance
+/// and the `UnifiedRemotePresentation` host alongside; in Rust the
+/// transport is owned by [`UnifiedClientNetwork`] as its generic
+/// parameter and host effects return as a plan
+/// ([`UnifiedClientEffects`]), so the options retain only the bound
+/// remote address, the current userinfo snapshot (`userinfo()` leg) and
+/// the snapshot schema presented in [`UnifiedClientNetwork::wire`].
+#[derive(Clone, Debug)]
+pub struct UnifiedClientOptions {
+    /// Bound server address (`remote`): only datagrams from this address
+    /// reach the lane (`sameAddress` filter in `poll`).
+    pub remote: quake_network::endpoint::NetworkAddress,
+    /// Current userinfo snapshot: re-read on offer and while active
+    /// (the TS `userinfo()` callback leg). Refresh with
+    /// [`UnifiedClientNetwork::set_userinfo`] or push with
+    /// [`UnifiedClientNetwork::userinfo`].
+    pub userinfo: String,
+    /// Snapshot schema presented in the negotiated wire selection
+    /// (`composition.snapshotSchema`). The Rust offer projection carries
+    /// only the composition digest (see above); the schema is retained
+    /// here rather than re-decoded server-side.
+    pub snapshot_schema: String,
+}
+
+impl UnifiedClientOptions {
+    /// Open options for `remote` with `userinfo` and `snapshot_schema`.
+    pub fn new(
+        remote: quake_network::endpoint::NetworkAddress,
+        userinfo: impl Into<String>,
+        snapshot_schema: impl Into<String>,
+    ) -> Self {
+        Self {
+            remote,
+            userinfo: userinfo.into(),
+            snapshot_schema: snapshot_schema.into(),
+        }
     }
 
-    #[test]
-    fn submit_replays_through_selected_movement_prediction() {
-        use quake_network::endpoint::{NetworkAddress, address_key};
-        use quake_network::session::{composition_identity, CanonicalValue};
-        use crate::network_hosts::{
-            decode_frame, encode_frame, UnifiedApplicationServerHost, UnifiedServerNetwork, frame_payload,
+    /// Current userinfo snapshot (the TS `userinfo()` read leg).
+    pub fn userinfo(&self) -> &str {
+        &self.userinfo
+    }
+}
+
+/// Host seam for the unified client lane (`UnifiedRemotePresentation` in
+/// `remote-unified.ts`): the replica surface the client network drives.
+/// The network itself never loads content, resolves models or publishes
+/// component/native state; it reports each host call as a plan effect
+/// ([`UnifiedClientEffect`]) for the caller to apply with
+/// [`apply_client_effects`]. Content load (`loadContent`), model load,
+/// component/native consumers, presentation `publish` and `print` stay
+/// host remainder behind this seam.
+pub trait UnifiedRemotePresentationHost {
+    /// `UnifiedRemotePresentation.offer` load leg. Returning `Err` fails
+    /// the caller's `poll` apply like the TS `await` throw.
+    fn offer(&mut self, epoch: u32, digest: &str) -> Result<(), String>;
+    /// `UnifiedRemotePresentation.admitted`: seat the admitted player.
+    fn admitted(&mut self, binding: &AdmittedBinding);
+    /// `UnifiedRemotePresentation.declare`: resolve resource keys.
+    fn declare(
+        &mut self,
+        epoch: u32,
+        resources: &[crate::network_unified::UnifiedResourceKey],
+    ) -> Result<(), String>;
+    /// `UnifiedRemotePresentation.receiveComponents`: admit a reliable
+    /// component update (`UnifiedControl::Components`). The TS leg is
+    /// `async` and throws on unqualified sources; `Err` fails the
+    /// caller's `poll` apply like `offer`/`declare`.
+    fn receive_components(
+        &mut self,
+        _epoch: u32,
+        _update: &quake_persistence::unified_components::UnifiedComponentUpdate,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// `UnifiedRemotePresentation.receiveEvents`: buffer one reliable
+    /// event batch (`UnifiedControl::Events`) for the next frame. The
+    /// TS leg is sync; `Ok` acknowledges the lane. Raw payload/simulation
+    /// bytes are the host codec input (`decodeUnifiedPresentationEvents`
+    /// + `readUnifiedSimulationEvent`).
+    fn receive_events(&mut self, _epoch: u32, _frame: i64, _payload: &[u8], _simulation: &[u8]) {}
+    /// `UnifiedRemotePresentation.receiveFrame`: present one frame onto
+    /// the replica. The returned acknowledged input sequence is the
+    /// host's presentation window (`None` = no window); the headless
+    /// session self-acknowledges from the wire value, so this stays
+    /// advisory.
+    fn receive_frame(&mut self, frame: &UnifiedFramePayload) -> Option<f64>;
+    /// `UnifiedRemotePresentation.predict`: replay one timed input
+    /// through the replica predictor (absolute angle space).
+    fn predict(
+        &mut self,
+        sequence: f64,
+        time_milliseconds: f64,
+        command: &UserCommand,
+        arsenal: &Option<quake_contracts::gameplay::ArsenalIntent>,
+    );
+    /// `UnifiedRemotePresentation.disconnected`: the server dropped us
+    /// or the lane failed. `close` follows via
+    /// [`UnifiedClientNetwork::close`].
+    fn disconnected(&mut self, reason: &str);
+    /// `UnifiedRemotePresentation.close`: retire the replica.
+    fn close(&mut self);
+    /// `UnifiedRemotePresentation.commandTimeMilliseconds`: the
+    /// authoritative clock baseline for timed inputs.
+    fn command_time_milliseconds(&self) -> Option<f64>;
+    /// `UnifiedRemotePresentation.player`: the admitted seat binding
+    /// (actor + client) once admitted.
+    fn player_binding(&self) -> Option<AdmittedBinding>;
+}
+
+/// One host call a [`UnifiedClientNetwork`] step requests
+/// (`UnifiedRemotePresentation` effects over `unified-client.ts`).
+#[derive(Clone, Debug)]
+pub enum UnifiedClientEffect {
+    /// `host.offer(control)`: the offer leg of a fresh epoch.
+    Offer { epoch: u32, digest: String },
+    /// `host.admitted(control)`: the admitted seat binding.
+    Admitted { binding: AdmittedBinding },
+    /// `host.declare(epoch, resources)`: resource declarations.
+    Declare {
+        epoch: u32,
+        resources: Vec<crate::network_unified::UnifiedResourceKey>,
+    },
+    /// `host.receiveComponents(epoch, update)`: reliable component update.
+    ReceiveComponents {
+        epoch: u32,
+        update: quake_persistence::unified_components::UnifiedComponentUpdate,
+    },
+    /// `host.receiveEvents(epoch, frame, payload, simulation)`: reliable
+    /// event batch (raw codec bytes).
+    ReceiveEvents {
+        epoch: u32,
+        frame: i64,
+        payload: Vec<u8>,
+        simulation: Vec<u8>,
+    },
+    /// `host.receiveFrame(payload)`: one decoded frame.
+    ReceiveFrame { frame: UnifiedFramePayload },
+    /// `host.predict(...)`: one timed input replayed on the replica.
+    Predict {
+        sequence: f64,
+        time_milliseconds: f64,
+        command: UserCommand,
+        arsenal: Option<quake_contracts::gameplay::ArsenalIntent>,
+    },
+    /// `host.disconnected(reason)`: server drop or lane failure.
+    Disconnected { reason: String },
+    /// `host.close()`: retire the replica.
+    Closed,
+}
+
+/// Returned plan from a [`UnifiedClientNetwork`] step: the host effects
+/// the caller applies through [`UnifiedRemotePresentationHost`] with
+/// [`apply_client_effects`].
+#[derive(Clone, Debug, Default)]
+pub struct UnifiedClientEffects {
+    pub effects: Vec<UnifiedClientEffect>,
+}
+
+impl UnifiedClientEffects {
+    /// Append one effect.
+    pub fn push(&mut self, effect: UnifiedClientEffect) {
+        self.effects.push(effect);
+    }
+}
+
+/// Apply a client plan through the host seam in order.
+pub fn apply_client_effects<H: UnifiedRemotePresentationHost>(
+    plan: &UnifiedClientEffects,
+    host: &mut H,
+) -> Result<(), String> {
+    for effect in &plan.effects {
+        match effect {
+            UnifiedClientEffect::Offer { epoch, digest } => host.offer(*epoch, digest)?,
+            UnifiedClientEffect::Admitted { binding } => host.admitted(binding),
+            UnifiedClientEffect::Declare { epoch, resources } => host.declare(*epoch, resources)?,
+            UnifiedClientEffect::ReceiveComponents { epoch, update } => {
+                host.receive_components(*epoch, update)?
+            }
+            UnifiedClientEffect::ReceiveEvents {
+                epoch,
+                frame,
+                payload,
+                simulation,
+            } => host.receive_events(*epoch, *frame, payload, simulation),
+            UnifiedClientEffect::ReceiveFrame { frame } => {
+                let _ = host.receive_frame(frame);
+            }
+            UnifiedClientEffect::Predict {
+                sequence,
+                time_milliseconds,
+                command,
+                arsenal,
+            } => host.predict(*sequence, *time_milliseconds, command, arsenal),
+            UnifiedClientEffect::Disconnected { reason } => host.disconnected(reason),
+            UnifiedClientEffect::Closed => host.close(),
+        }
+    }
+    Ok(())
+}
+
+/// `UnifiedClientNetwork.poll` outcome: the host plan plus the decoded
+/// frames (the session projection; each frame repeats as a
+/// `ReceiveFrame` effect for the seam).
+#[derive(Clone, Debug, Default)]
+pub struct UnifiedClientPollOutcome {
+    pub effects: UnifiedClientEffects,
+    pub frames: Vec<UnifiedFramePayload>,
+}
+
+/// Authenticated datagram lane for one retained local seat
+/// (`UnifiedClientNetwork` in `unified-client.ts`): drains a live
+/// [`crate::net_transports::DatagramTransport`] bound to one remote
+/// address, drives the retained [`UnifiedRemoteSession`] kernel, sends
+/// every outgoing datagram back through the transport, and reports the
+/// `UnifiedRemotePresentation` host calls as a plan
+/// ([`UnifiedClientEffects`]). `role` is `client` ([`UNIFIED_CLIENT_ROLE`]).
+pub struct UnifiedClientNetwork<T: crate::net_transports::DatagramTransport> {
+    session: UnifiedRemoteSession,
+    transport: T,
+    remote: quake_network::endpoint::NetworkAddress,
+    snapshot_schema: String,
+    generation: u64,
+    command_time: Option<f64>,
+    submitted_at: Option<u64>,
+    disconnected: Option<String>,
+}
+
+impl<T: crate::net_transports::DatagramTransport> UnifiedClientNetwork<T> {
+    /// Open a lane over `transport` for `options.remote`.
+    pub fn new(options: UnifiedClientOptions, transport: T) -> Self {
+        let mut session = UnifiedRemoteSession::new(options.userinfo.clone());
+        session.set_datagram_bytes(transport.max_datagram_bytes());
+        Self {
+            session,
+            transport,
+            remote: options.remote,
+            snapshot_schema: options.snapshot_schema,
+            generation: 0,
+            command_time: None,
+            submitted_at: None,
+            disconnected: None,
+        }
+    }
+
+    /// Application network role (`role = "client"`).
+    pub fn role(&self) -> &'static str {
+        UNIFIED_CLIENT_ROLE
+    }
+
+    /// Current phase (`phase`).
+    pub fn phase(&self) -> RemotePhase {
+        self.session.phase()
+    }
+
+    /// Retirement generation (bumped by `close`): poll/submit operations
+    /// captured a generation must fail their currency check after.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Fail closed once the lane retired (`assertCurrent` in
+    /// `unified-client.ts`): closed/rejected phases or a stale generation
+    /// reject the operation.
+    pub fn assert_current(&self, generation: u64) -> Result<(), String> {
+        if matches!(self.phase(), RemotePhase::Closed | RemotePhase::Rejected)
+            || generation != self.generation
+        {
+            return Err("Unified channel operation was retired".to_string());
+        }
+        Ok(())
+    }
+
+    /// Negotiated wire selection (`wire` in `unified-client.ts`): throws
+    /// until the offer leg lands the composition. TS reports
+    /// `{ kind: "unified", version: 1, composition, snapshotSchema }`;
+    /// the Rust `WireSelection::Unified` carries no version field, and
+    /// the schema is the one retained in the options.
+    pub fn wire(&self) -> Result<quake_network::session::WireSelection, String> {
+        let digest = self
+            .session
+            .composition_digest()
+            .ok_or_else(|| "Unified composition has not been negotiated".to_string())?;
+        Ok(quake_network::session::WireSelection::Unified {
+            composition: digest.to_string(),
+            snapshot_schema: self.snapshot_schema.clone(),
+        })
+    }
+
+    /// Bound server address.
+    pub fn remote(&self) -> &quake_network::endpoint::NetworkAddress {
+        &self.remote
+    }
+
+    /// Current userinfo snapshot (the options `userinfo()` leg).
+    pub fn current_userinfo(&self) -> &str {
+        &self.session.userinfo
+    }
+
+    /// Refresh the userinfo snapshot (`userinfo()` callback update).
+    pub fn set_userinfo(&mut self, userinfo: impl Into<String>) {
+        self.session.set_userinfo(userinfo);
+    }
+
+    /// Admitted seat binding (`host.player` leg), when admitted.
+    pub fn admitted(&self) -> Option<AdmittedBinding> {
+        self.session.admitted()
+    }
+
+    /// Current epoch (offer leg).
+    pub fn epoch(&self) -> u32 {
+        self.session.epoch()
+    }
+
+    /// Acknowledged input sequence (unreliable-window ack).
+    pub fn acknowledged(&self) -> f64 {
+        self.session.acknowledged()
+    }
+
+    /// Queued (unacknowledged) input count.
+    pub fn pending_inputs(&self) -> usize {
+        self.session.pending_inputs()
+    }
+
+    /// Negotiated composition digest, when offered.
+    pub fn composition_digest(&self) -> Option<&str> {
+        self.session.composition_digest()
+    }
+
+    /// Disconnect reason once the server dropped us or the lane failed
+    /// (`host.disconnected` leg; also readable after the `poll` error
+    /// path, which rethrows like the TS catch).
+    pub fn disconnected_reason(&self) -> Option<&str> {
+        self.disconnected.as_deref()
+    }
+
+    /// Underlying wire lane (kernel introspection / test aid).
+    pub fn session(&self) -> &UnifiedRemoteSession {
+        &self.session
+    }
+
+    /// Mutable wire lane.
+    pub fn session_mut(&mut self) -> &mut UnifiedRemoteSession {
+        &mut self.session
+    }
+
+    /// Mutable transport (heartbeat/send control).
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// `poll` (`unified-client.ts`): drain the transport, drive the
+    /// session over the bound remote address, send every outgoing
+    /// datagram and return the host plan. Datagrams from any other
+    /// address are dropped before reaching the lane. Closed/rejected
+    /// phases poll empty. Mirrors the TS catch leg: on session or send
+    /// failure the lane records the reason, retires (rejected,
+    /// `host.disconnected`, `host.close`, transport closed) and returns
+    /// the error.
+    pub fn poll(&mut self, now: u64) -> Result<UnifiedClientPollOutcome, String> {
+        use quake_network::packet_queue::ReceiveEvent;
+        let mut outcome = UnifiedClientPollOutcome::default();
+        if matches!(self.phase(), RemotePhase::Closed | RemotePhase::Rejected) {
+            return Ok(outcome);
+        }
+        let mut incoming: Vec<Vec<u8>> = Vec::new();
+        while let Some(event) = self.transport.poll() {
+            let ReceiveEvent::Packet { from, payload, .. } = event else {
+                continue;
+            };
+            if !quake_network::endpoint::same_address(&from, &self.remote, true) {
+                continue;
+            }
+            incoming.push(payload);
+        }
+        let pre_epoch = self.session.epoch();
+        let pre_admitted = self.session.admitted();
+        self.session
+            .set_datagram_bytes(self.transport.max_datagram_bytes());
+        let session_outcome = match self.session.poll(&incoming, now) {
+            Ok(outcome) => outcome,
+            Err(cause) => {
+                if self.phase() != RemotePhase::Closed {
+                    self.disconnected = Some(cause.clone());
+                    self.retire();
+                }
+                return Err(cause);
+            }
         };
+        let post_epoch = self.session.epoch();
+        if post_epoch > pre_epoch {
+            // Offer leg in `unified-client.ts`: a fresh epoch retires
+            // the timed-input clock alongside the session's inputs.
+            self.command_time = None;
+            self.submitted_at = None;
+            if let Some(digest) = self.session.composition_digest() {
+                outcome.effects.push(UnifiedClientEffect::Offer {
+                    epoch: post_epoch,
+                    digest: digest.to_string(),
+                });
+            }
+        }
+        let post_admitted = self.session.admitted();
+        if post_admitted != pre_admitted {
+            if let Some(binding) = post_admitted {
+                outcome
+                    .effects
+                    .push(UnifiedClientEffect::Admitted { binding });
+            }
+        }
+        for (epoch, resources) in &session_outcome.declared {
+            outcome.effects.push(UnifiedClientEffect::Declare {
+                epoch: *epoch,
+                resources: resources.clone(),
+            });
+        }
+        for (epoch, update) in &session_outcome.components {
+            outcome
+                .effects
+                .push(UnifiedClientEffect::ReceiveComponents {
+                    epoch: *epoch,
+                    update: update.clone(),
+                });
+        }
+        for (epoch, frame, payload, simulation) in &session_outcome.events {
+            outcome.effects.push(UnifiedClientEffect::ReceiveEvents {
+                epoch: *epoch,
+                frame: *frame,
+                payload: payload.clone(),
+                simulation: simulation.clone(),
+            });
+        }
+        for frame in &session_outcome.frames {
+            outcome.effects.push(UnifiedClientEffect::ReceiveFrame {
+                frame: frame.clone(),
+            });
+        }
+        outcome.frames = session_outcome.frames;
+        // Frame-ack resync (`unified-client.ts`): after an acknowledgement
+        // drains the input queue, re-anchor the timed-input clock to the
+        // authoritative baseline (`if (inputs.size === 0) commandTime =
+        // host.commandTimeMilliseconds`) so the next `submit_timed` does
+        // not drift ahead of the host clock. The session clock is the host
+        // proxy (`None` mirrors the TS null assignment).
+        if !outcome.frames.is_empty()
+            && session_outcome.disconnected.is_none()
+            && self.session.pending_inputs() == 0
+        {
+            self.command_time = self.session.command_time_milliseconds();
+        }
+        if let Some(reason) = &session_outcome.disconnected {
+            self.disconnected = Some(reason.clone());
+            outcome.effects.push(UnifiedClientEffect::Disconnected {
+                reason: reason.clone(),
+            });
+            // `close` in `unified-client.ts` flushes the disconnect
+            // reply through the transport (best-effort); it rides
+            // `outgoing`, so send before retiring.
+            for datagram in &session_outcome.outgoing {
+                let _ = self.transport.send(&self.remote, datagram);
+            }
+            self.retire();
+            outcome.effects.push(UnifiedClientEffect::Closed);
+            return Ok(outcome);
+        }
+        let mut send_error: Option<String> = None;
+        for datagram in &session_outcome.outgoing {
+            if let Err(cause) = self.transport.send(&self.remote, datagram) {
+                send_error = Some(format!("Transport send failed: {cause}"));
+                break;
+            }
+        }
+        if let Some(cause) = send_error {
+            self.disconnected = Some(cause.clone());
+            self.retire();
+            return Err(cause);
+        }
+        Ok(outcome)
+    }
 
-        let composition = composition_identity(&CanonicalValue::Text("q2-classic-baseq2".to_string())).unwrap();
-        let mut server = UnifiedServerNetwork::new(
-            UnifiedApplicationServerHost::new(create_identity_owner("host"), 2, "coop").unwrap(),
-            composition,
-        );
-        let client_address = NetworkAddress::Loopback { id: "client".to_string() };
-        let mut client = UnifiedRemoteSession::new("\\name\\Pred");
-        // Handshake -> offer -> ready -> admitted -> active via one publish.
-        let hello_out = client.poll(&[], 0).unwrap();
-        let hello = hello_out.outgoing[0].clone();
-        let challenge_out = server.poll(&[(client_address.clone(), hello)], 0);
-        let challenge = &challenge_out.outgoing[0].1;
-        let connect_out = client.poll(std::slice::from_ref(challenge), 10).unwrap();
-        let connect = &connect_out.outgoing[0];
-        let offer_out = server.poll(&[(client_address.clone(), connect.clone())], 10);
-        let ready_out = client
-            .poll(
-                &offer_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                20,
-            )
-            .unwrap();
-        let admitted_out = server.poll(
-            &ready_out.outgoing.iter().map(|b| (client_address.clone(), b.clone())).collect::<Vec<_>>(),
-            30,
-        );
-        let _admitted_in = client
-            .poll(
-                &admitted_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                40,
-            )
-            .unwrap();
-        let binding = client.admitted().expect("binding");
-        // Publish one frame to become active and install the predictor.
-        let frame_out = server.publish(1, &[], &[], 50).unwrap();
-        assert!(!frame_out.is_empty());
-        let frame_in = client
-            .poll(
-                &frame_out.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                50,
-            )
-            .unwrap();
-        assert_eq!(client.phase(), RemotePhase::Active);
-        assert_eq!(frame_in.frames.len(), 1);
-        // First frame's correctPrediction installed a predictor (replay is
-        // unchanged with no history beyond the ack).
-        assert!(client.predicted().is_some());
-        assert_eq!(client.predicted_status(), Some(crate::prediction_data::PredictionStatus::Unchanged));
-        // Submit one Q3 input: replay should become predicted.
-        let owner = create_identity_owner("pred-client");
-        let command = ActorCommand {
-            actor: owner.actor(binding.actor_slot, binding.actor_generation),
-            source: CommandSource::LocalSeat {
-                seat: owner.seat(0),
-                client: owner.client(binding.client_slot, binding.client_generation),
-            },
-            sequence: 5.0,
-            angle_space: Some(ActorCommandAngleSpace::Absolute),
-            command: UserCommand::Q3(Q3UserCommand {
-                server_time_milliseconds: 100.0,
-                angle_words: [0, 0, 0],
-                buttons: 1.0,
-                weapon: 2.0,
-                forward_move: 10.0,
-                right_move: 0.0,
-                up_move: 0.0,
-            }),
-            arsenal: None,
+    /// `submit` (`unified-client.ts`): elapsed derives from the previous
+    /// submit (`0` before the first); see [`UnifiedClientNetwork::submit_timed`].
+    pub fn submit(
+        &mut self,
+        commands: &[ActorCommand],
+        now: u64,
+    ) -> Result<UnifiedClientEffects, String> {
+        let elapsed = match self.submitted_at {
+            None => 0.0,
+            Some(at) => now.saturating_sub(at) as f64,
         };
-        client.submit(std::slice::from_ref(&command)).unwrap();
-        // The predictor history now holds the submitted command.
-        assert_eq!(client.predicted_status(), Some(crate::prediction_data::PredictionStatus::Predicted));
-        assert_eq!(client.pending_inputs(), 1);
-        assert!(client.command_time_milliseconds().is_some());
-        // A subsequent frame acknowledgement drains the input and
-        // re-anchors the predictor to unchanged.
-        let host_frame = server.host().frame(
-            &server
-                .host()
-                .players()
-                .into_iter()
-                .next()
-                .expect("player"),
-            5.0,
-            2,
-            &[],
-            &[],
-        ).unwrap();
-        let player = server.host().players().into_iter().next().expect("player");
-        let payload = frame_payload(&host_frame, &player);
-        let encoded = encode_frame(&payload);
-        // Simulate server->client delivery via a fresh server publish that acknowledges 5.
-        // Drive through server.publish with lastSubmittedInput set correctly:
-        // set the peer's lastSubmittedInput by polling the queued input first.
-        let input_out = client.poll(&[], 60).unwrap();
-        assert!(!input_out.outgoing.is_empty());
-        let _ = server.poll(
-            &input_out.outgoing.iter().map(|b| (client_address.clone(), b.clone())).collect::<Vec<_>>(),
-            60,
-        );
-        let frame_out2 = server.publish(2, &[], &[], 70).unwrap();
-        let frame_in2 = client
-            .poll(
-                &frame_out2.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                70,
-            )
-            .unwrap();
-        assert_eq!(frame_in2.frames.len(), 1);
-        // After ack=5 the predictor is re-anchored and drains.
-        assert_eq!(client.acknowledged(), 5.0);
-        assert_eq!(client.pending_inputs(), 0);
+        self.submit_timed(commands, now, elapsed)
     }
 
-    #[test]
-    fn prediction_history_exhausted_surfaces() {
-        // A fresh session with no prediction yet reports no status.
-        let mut client = UnifiedRemoteSession::new("\\name\\Empty");
-        assert_eq!(client.predicted_status(), None);
-        // Submit before active is a no-op (returns Ok without prediction).
-        assert!(client.submit(&[]).is_ok());
+    /// `submitTimed` (`unified-client.ts`): queue local-seat inputs with
+    /// authoritative time-stamping and replay each through the replica
+    /// (`host.predict` plan effects). Only accepts inputs while active;
+    /// validation mirrors the TS throws. Q3/Q1-netquake durations use
+    /// `elapsed_milliseconds`; other families use the command's own
+    /// `milliseconds`. The Q3 server time is `trunc(command_time)`; the
+    /// Q1-netquake acknowledged server time is `baseline / 1000`.
+    pub fn submit_timed(
+        &mut self,
+        commands: &[ActorCommand],
+        now: u64,
+        elapsed_milliseconds: f64,
+    ) -> Result<UnifiedClientEffects, String> {
+        use quake_contracts::protocol::{Q1UserCommand, Q3UserCommand};
+        if !elapsed_milliseconds.is_finite() || elapsed_milliseconds < 0.0 {
+            return Err("Unified input needs finite elapsed milliseconds".to_string());
+        }
+        let mut effects = UnifiedClientEffects::default();
+        if self.phase() != RemotePhase::Active {
+            return Ok(effects);
+        }
+        let binding = self
+            .session
+            .admitted()
+            .ok_or_else(|| "Unified input belongs to another player".to_string())?;
+        let mut timed_commands: Vec<ActorCommand> = Vec::new();
+        for command in commands {
+            if command.actor.slot() != binding.actor_slot
+                || command.actor.generation() != binding.actor_generation
+            {
+                return Err("Unified input belongs to another player".to_string());
+            }
+            let CommandSource::LocalSeat { client, .. } = &command.source else {
+                return Err("Unified input belongs to another player".to_string());
+            };
+            if client.slot() != binding.client_slot
+                || client.generation() != binding.client_generation
+            {
+                return Err("Unified input belongs to another player".to_string());
+            }
+            if command.sequence <= self.session.acknowledged()
+                || self.session.inputs.contains_key(&(command.sequence as u64))
+                || timed_commands
+                    .iter()
+                    .any(|staged| staged.sequence == command.sequence)
+            {
+                continue;
+            }
+            if !command.sequence.is_finite()
+                || command.sequence < 0.0
+                || command.sequence.fract() != 0.0
+            {
+                return Err("Unified input sequence is invalid".to_string());
+            }
+            let baseline = self
+                .session
+                .command_time_milliseconds()
+                .ok_or_else(|| "Unified input has no authoritative clock".to_string())?;
+            let duration = match &command.command {
+                UserCommand::Q3(_) | UserCommand::Q1Netquake(_) => elapsed_milliseconds,
+                UserCommand::Q1Quakeworld(command) => command.milliseconds,
+                UserCommand::Q2Classic(command) => command.milliseconds,
+                UserCommand::Q2Rerelease(command) => command.milliseconds,
+            };
+            let synced = self
+                .command_time
+                .map(|time| time.max(baseline))
+                .unwrap_or(baseline);
+            let time = synced + duration;
+            self.command_time = Some(time);
+            self.submitted_at = Some(now);
+            let timed_command = match &command.command {
+                UserCommand::Q3(inner) => UserCommand::Q3(Q3UserCommand {
+                    server_time_milliseconds: time.trunc(),
+                    ..inner.clone()
+                }),
+                UserCommand::Q1Netquake(inner) => UserCommand::Q1Netquake(Q1UserCommand {
+                    acknowledged_server_time_seconds: baseline / 1000.0,
+                    ..inner.clone()
+                }),
+                other => other.clone(),
+            };
+            effects.push(UnifiedClientEffect::Predict {
+                sequence: command.sequence,
+                time_milliseconds: time,
+                command: timed_command.clone(),
+                arsenal: command.arsenal.clone(),
+            });
+            let mut staged = command.clone();
+            staged.command = timed_command;
+            timed_commands.push(staged);
+        }
+        if !timed_commands.is_empty() {
+            self.session.submit(&timed_commands)?;
+        }
+        Ok(effects)
     }
 
-    // -- W13 remote host tests ----------------------------------------------
-
-    #[test]
-    fn host_admits_peers_and_promotes_primary() {
-        let mut host = RemoteApplicationHost::open(ApplicationOptions::default());
-        host.request_admission("q2:base", "q2-classic-baseq2").unwrap();
-        assert_eq!(host.admission().unwrap().phase, PeerAdmissionPhase::Requested);
-        host.publish_admission().unwrap();
-        assert_eq!(host.admission().unwrap().phase, PeerAdmissionPhase::Published);
-        assert_eq!(
-            host.publish_admission(),
-            Err("Peer directory admission is already published".to_string())
+    /// `command` (`unified-client.ts`): Q3-tokenize `text` and route to
+    /// [`UnifiedClientNetwork::player_command`]. Empty input is a no-op.
+    pub fn command(&mut self, text: &str) -> Result<(), String> {
+        let tokens = quake_core::command_text::tokenize_command(
+            text,
+            quake_contracts::common::CommandDialect::Q3,
+            quake_core::command_text::CommandTextMode::Source,
         );
-        host.admit_seats(2).unwrap();
-        assert_eq!(host.peers().len(), 2);
-        // Re-admitting retains the same sessions (no new peers).
-        host.admit_seats(2).unwrap();
-        assert_eq!(host.peers().len(), 2);
-        host.bind_frontend("q2:base", "maps/base1.bsp").unwrap();
-        assert_eq!(host.frontend().unwrap().content, "q2:base");
-        host.promote_primary(1).unwrap();
-        assert_eq!(host.primary().unwrap().seat_index, 1);
-        assert_eq!(host.promote_primary(9), Err("Remote seat is not in the directory".to_string()));
-        // An empty batch polls every peer: each queues a handshake hello.
-        let outcomes = host.poll_all(&[], 0).unwrap();
-        assert_eq!(outcomes.len(), 2);
-        assert!(!outcomes[0].outgoing.is_empty());
-        // Advance completes while open.
-        let advance = host.advance();
-        assert_eq!(advance.outcome, RemoteAdvanceOutcome::Complete);
-        assert!(advance.boundary_signalled);
-        // QPorts never collide in the low byte and never zero it.
-        let first = host.allocate_qport();
-        let second = host.allocate_qport();
-        assert_ne!(first & 0xFF, 0);
-        assert_ne!(second & 0xFF, 0);
-        assert_ne!(first & 0xFF, second & 0xFF);
+        if tokens.argv.is_empty() {
+            return Ok(());
+        }
+        let (name, args) = tokens.argv.split_first().expect("argv is non-empty");
+        self.player_command(name, args)
     }
 
-    #[test]
-    fn host_admission_currency_and_retirement() {
-        let mut host = RemoteApplicationHost::open(ApplicationOptions::default());
-        host.request_admission("q2:base", "q2-classic-baseq2").unwrap();
-        assert!(host.admission().unwrap().assert_current(host.generation()).is_ok());
-        host.cancel_admission().unwrap();
-        assert!(host.admission().is_none());
-        let generation = host.generation();
-        let stale = PeerDirectoryAdmission::request("q2:base", "q2-classic-baseq2", generation - 1);
-        assert_eq!(
-            stale.assert_current(generation),
-            Err("Peer directory admission is stale".to_string())
-        );
-        host.admit_seats(3).unwrap();
-        host.close();
-        assert!(host.is_closed());
-        assert!(host.peers().iter().all(|peer| peer.closed));
-        let advance = host.advance();
-        assert_eq!(
-            advance.outcome,
-            RemoteAdvanceOutcome::Failed("Remote application has retired".to_string())
-        );
-        assert_eq!(host.request_admission("q2:base", "q2-classic-baseq2"), Err("Remote application has retired".to_string()));
+    /// `playerCommand` (`unified-client.ts`): queue a reliable command
+    /// while active.
+    pub fn player_command(&mut self, name: &str, args: &[String]) -> Result<(), String> {
+        self.session.player_command(name, args)
+    }
+
+    /// `componentCommand` (`unified-client.ts`): queue a reliable
+    /// component command; requires an active client.
+    pub fn component_command(
+        &mut self,
+        owner: &str,
+        generation: u64,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.session.component_command(owner, generation, args)
+    }
+
+    /// `userinfo` (`unified-client.ts`): push a userinfo value; queued
+    /// when the lane is past the offer epoch.
+    pub fn userinfo(&mut self, value: impl Into<String>) -> Result<(), String> {
+        self.session.userinfo(value)
+    }
+
+    /// `publish` (`unified-client.ts`): a client cannot publish
+    /// authoritative state; always throws.
+    pub fn publish(&self) -> Result<(), String> {
+        Err("Unified client cannot publish authoritative state".to_string())
+    }
+
+    /// `close` (`unified-client.ts`): retire the lane (best-effort
+    /// disconnect over the channel, then local retirement) and close the
+    /// transport. Returns the `Closed` host effect for the seam.
+    pub fn close(&mut self) -> UnifiedClientEffects {
+        let mut effects = UnifiedClientEffects::default();
+        if self.phase() == RemotePhase::Closed {
+            return effects;
+        }
+        self.retire();
+        effects.push(UnifiedClientEffect::Closed);
+        effects
+    }
+
+    /// Retire locally: best-effort session close, transport close and
+    /// generation bump. Idempotent once the session is closed (the
+    /// transport close itself is repeated-free via the caller's phase
+    /// guard in `close`, and asserted-current rejects further work).
+    /// The `close` in `unified-client.ts` flushes the disconnect
+    /// through the transport first (best-effort); drain the session's
+    /// stashed disconnect bytes here the same way.
+    fn retire(&mut self) {
+        self.generation += 1;
+        if self.session.phase() != RemotePhase::Closed {
+            self.session.close();
+        } else {
+            self.session.clear_prediction();
+        }
+        let pending = self.session.take_pending_outgoing();
+        for datagram in &pending {
+            let _ = self.transport.send(&self.remote, datagram);
+        }
+        self.transport.close();
     }
 }

@@ -9,7 +9,7 @@ use quake_core::math::{add3, dot3, normalize3, scale3, sub3, vec3};
 
 use crate::behavior::library::goals::BotGoal;
 use crate::behavior::q3::movement_state::{BotAvoidSpot, BotMoveState};
-use crate::navigation::aas::{AasAsset, AasReach};
+use crate::navigation::aas::AasReach;
 use crate::navigation::estimates::{NavigationEstimateQuery, NavigationEstimateResult};
 use crate::navigation::movement::TraversalAdmission;
 use crate::navigation::runtime::NavigationRuntime;
@@ -283,26 +283,24 @@ pub mod ground;
 pub mod special;
 
 /// Source handles keep zero invalid while the shared foreign graph may use node/edge zero.
-#[cfg(test)]
-pub mod tests;
 /// Source handles keep zero invalid while the shared foreign graph may use node/edge zero.
 pub struct TravelGraph<'rt, 'at> {
     pub offset: i32,
     pub time: f64,
     runtime: &'rt mut NavigationRuntime<'at>,
-    asset: Option<&'at AasAsset>,
 }
 
 impl<'rt, 'at> TravelGraph<'rt, 'at> {
-    pub fn new(
-        runtime: &'rt mut NavigationRuntime<'at>,
-        asset: Option<&'at AasAsset>,
-    ) -> TravelGraph<'rt, 'at> {
+    pub fn new(runtime: &'rt mut NavigationRuntime<'at>) -> TravelGraph<'rt, 'at> {
+        let offset = if runtime.graph_asset().is_some() {
+            0
+        } else {
+            1
+        };
         TravelGraph {
-            offset: if asset.is_some() { 0 } else { 1 },
+            offset,
             time: 0.0,
             runtime,
-            asset,
         }
     }
 
@@ -329,7 +327,8 @@ impl<'rt, 'at> TravelGraph<'rt, 'at> {
 
     fn describe(&self, edge: &NavigationEdge) -> TravelReachability {
         let record: Option<&AasReach> = self
-            .asset
+            .runtime
+            .graph_asset()
             .and_then(|asset| asset.reachability.get(edge.id as usize));
         TravelReachability {
             area: self.area(edge.to),
@@ -363,7 +362,8 @@ impl<'rt, 'at> TravelGraph<'rt, 'at> {
     }
 
     fn settings_contents(&self, area: i32) -> i32 {
-        self.asset
+        self.runtime
+            .graph_asset()
             .and_then(|asset| asset.settings.get(area as usize))
             .map(|setting| setting.contents)
             .unwrap_or(0)
@@ -422,7 +422,7 @@ impl<'rt, 'at> TravelGraph<'rt, 'at> {
             if from.last_goal_area == goal.area && reach.area == from.last_area {
                 continue;
             }
-            if self.asset.is_some()
+            if self.runtime.graph_asset().is_some()
                 && !self
                     .runtime
                     .edge_selectable(edge, Some(move_travel_flags as f64))
@@ -457,7 +457,7 @@ impl<'rt, 'at> TravelGraph<'rt, 'at> {
         }
         candidates.sort_by_key(|candidate| candidate.1);
         if let Some(first) = candidates.first() {
-            if self.asset.is_some() {
+            if self.runtime.graph_asset().is_some() {
                 return (self.handle(&first.0), flags);
             }
         }

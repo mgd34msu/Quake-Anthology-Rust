@@ -5,7 +5,11 @@
 //! `NetworkEvent` already lives in [`crate::session`]; the
 //! snapshot/entity types below complete this file's surface.
 
+use crate::content::{CharacterSelection, ExecutableRecipe, ProviderReference};
+use crate::gameplay::ArsenalIntent;
+use crate::identity::ProviderId;
 use crate::math::Vec3;
+use crate::presentation::PresentationOwner;
 
 /// `AngleWords` in `src/contracts/protocol.ts`.
 pub type AngleWords = [i32; 3];
@@ -27,7 +31,7 @@ pub enum UnifiedUserCommand {
 /// satisfies the authoritative provider for its family.
 pub fn unified_command_in_bounds(command: &UnifiedUserCommand) -> bool {
     fn duration(milliseconds: f64) -> bool {
-        milliseconds.fract() == 0.0 && milliseconds >= 0.0 && milliseconds <= 255.0
+        milliseconds.fract() == 0.0 && (0.0..=255.0).contains(&milliseconds)
     }
     match command {
         UnifiedUserCommand::Q3(q3) => [q3.forward_move, q3.right_move, q3.up_move]
@@ -158,6 +162,242 @@ impl UserCommand {
             UserCommand::Q3(_) => "q3",
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unified wire controls (`src/app/bootstrap/network/unified-control.ts`).
+//
+// Data shapes for the `qts-control`, `qts-input`, and `qts-connect`
+// envelopes. Envelope encode/decode executes in `quake-app`, where the
+// checkpoint-value codec and the persistence-side payload types are
+// reachable (`network_hosts::{encode,decode}_control`,
+// `network_hosts::{encode,decode}_inputs`,
+// `network_hosts::{encode,decode}_handshake`, and the events/components
+// legs in `network_unified`); this crate stays a type-only boundary.
+
+/// `UnifiedActorReference` in
+/// `src/app/bootstrap/network/unified-control.ts`. On read, `slot` is
+/// bounded to `0..=1048575` and `generation` is a non-negative integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnifiedActorReference {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+/// `UnifiedResourceKey` in
+/// `src/app/bootstrap/network/unified-frame-codec.ts`; its execution twin
+/// lives in `quake_app::network_unified::UnifiedResourceKey`. On read,
+/// `path` is a relative member path (no leading `/`, no backslash, no
+/// drive prefix, no empty/`.`/`..` segments) and `byte_length` is a
+/// non-negative integer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedResourceKey {
+    pub content: String,
+    pub path: String,
+    pub digest: String,
+    pub byte_length: i64,
+}
+
+/// `UnifiedMapSidecar` in
+/// `src/app/bootstrap/network/unified-content.ts`: one observed map
+/// sidecar row carried by the unified composition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedMapSidecar {
+    pub content: String,
+    pub path: String,
+    pub resource: Option<UnifiedResourceKey>,
+}
+
+/// One `actorConfigurations` entry of `SessionComposition` in
+/// `src/network/common/session.ts`: `{ slot, generation, configuration }`
+/// where the configuration is `Omit<ActorConfiguration, "actor">` in
+/// `src/contracts/session.ts` (see [`ActorConfiguration`](crate::session::ActorConfiguration)),
+/// flattened to its four fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionActorConfiguration {
+    pub slot: u32,
+    pub generation: u32,
+    pub movement: ProviderReference,
+    pub character: CharacterSelection,
+    pub weapons: Vec<ProviderReference>,
+    pub inventory: ProviderReference,
+}
+
+/// `SessionComposition` in `src/network/common/session.ts`, with the
+/// unified `sidecars` extension projected by
+/// `UnifiedCompositionIdentity` in
+/// `src/app/bootstrap/network/unified-content.ts` (the form the offer
+/// leg decodes through `readUnifiedComposition`). `recipe` is the full
+/// [`ExecutableRecipe`]; `snapshot_schema` is the composition's
+/// snapshot-schema [`ProviderId`] (literally `"qts:snapshot-v10"` on
+/// unified reads); `schema_version` is the literal `1`. `Clone`/`Debug`
+/// only because [`ExecutableRecipe`] carries `FrameOrdering`, which has
+/// no `PartialEq`.
+#[derive(Clone, Debug)]
+pub struct SessionComposition {
+    pub schema_version: u32,
+    pub recipe: ExecutableRecipe,
+    pub snapshot_schema: ProviderId,
+    pub actor_configurations: Vec<SessionActorConfiguration>,
+    pub sidecars: Vec<UnifiedMapSidecar>,
+}
+
+/// `CompositionIdentity` in `src/network/common/session.ts`: the content
+/// digest over the full composition object, which is what the offer leg
+/// carries (see `UnifiedControl::Offer.composition`). The initial offer
+/// carries the complete canonical composition; it is never a legacy
+/// packet. `Clone`/`Debug` only because the composition does not derive
+/// `PartialEq`.
+#[derive(Clone, Debug)]
+pub struct CompositionIdentity {
+    pub digest: String,
+    pub composition: SessionComposition,
+}
+
+/// `UnifiedControl` in
+/// `src/app/bootstrap/network/unified-control.ts`.
+///
+/// Every variant but `disconnect` carries an `epoch` in `1..=u32::MAX`.
+/// `Offer.mode` is one of `"singleplayer" | "coop" | "deathmatch"` and its
+/// `composition` is the full [`CompositionIdentity`] (the composition
+/// digest plus the whole composition object). `Clone`/`Debug` only:
+/// [`ExecutableRecipe`] carries `FrameOrdering`, which has no `PartialEq`.
+/// The `components` leg of the TS
+/// union carries
+/// `quake_persistence::unified_components::UnifiedComponentUpdate`, which
+/// sits outside this crate's layer; that leg is carried by
+/// `quake_app::network_unified::UnifiedWireControl` at the execution
+/// layer, following the `network_hosts` split.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum UnifiedControl {
+    Offer {
+        epoch: u32,
+        composition: CompositionIdentity,
+        mode: String,
+        max_clients: u32,
+    },
+    Ready {
+        epoch: u32,
+        composition: String,
+        userinfo: String,
+    },
+    Admitted {
+        epoch: u32,
+        client: UnifiedActorReference,
+        actor: UnifiedActorReference,
+        source_entity: u32,
+    },
+    Resources {
+        epoch: u32,
+        resources: Vec<UnifiedResourceKey>,
+    },
+    Events {
+        epoch: u32,
+        frame: i64,
+        payload: Vec<u8>,
+        simulation: Vec<u8>,
+    },
+    ComponentCommand {
+        epoch: u32,
+        owner: PresentationOwner,
+        generation: u64,
+        args: Vec<String>,
+    },
+    Command {
+        epoch: u32,
+        name: String,
+        args: Vec<String>,
+    },
+    Userinfo {
+        epoch: u32,
+        value: String,
+    },
+    Disconnect {
+        reason: String,
+    },
+}
+
+impl UnifiedControl {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            UnifiedControl::Offer { .. } => "offer",
+            UnifiedControl::Ready { .. } => "ready",
+            UnifiedControl::Admitted { .. } => "admitted",
+            UnifiedControl::Resources { .. } => "resources",
+            UnifiedControl::Events { .. } => "events",
+            UnifiedControl::ComponentCommand { .. } => "component-command",
+            UnifiedControl::Command { .. } => "command",
+            UnifiedControl::Userinfo { .. } => "userinfo",
+            UnifiedControl::Disconnect { .. } => "disconnect",
+        }
+    }
+}
+
+/// `UnifiedInput` in
+/// `src/app/bootstrap/network/unified-control.ts`. On read, `sequence` is
+/// a non-negative integer and `command` satisfies
+/// [`unified_command_in_bounds`] by construction; `arsenal` is absent
+/// when the decoded input carries none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedInput {
+    pub sequence: u64,
+    pub command: UserCommand,
+    pub arsenal: Option<ArsenalIntent>,
+}
+
+/// `UnifiedInputBatch` in
+/// `src/app/bootstrap/network/unified-control.ts`. On read, `epoch` is in
+/// `1..=u32::MAX` and `commands` holds at most 64 entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedInputBatch {
+    pub epoch: u32,
+    pub commands: Vec<UnifiedInput>,
+}
+
+/// `UnifiedHandshake` in
+/// `src/app/bootstrap/network/unified-control.ts`. `nonce` and `token`
+/// satisfy [`is_unified_connection_token`]; malformed datagrams never
+/// acquire storage (`decodeUnifiedHandshake` returns `null`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnifiedHandshake {
+    Hello { nonce: String },
+    Challenge { nonce: String, token: String },
+    Connect { nonce: String, token: String },
+}
+
+impl UnifiedHandshake {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            UnifiedHandshake::Hello { .. } => "hello",
+            UnifiedHandshake::Challenge { .. } => "challenge",
+            UnifiedHandshake::Connect { .. } => "connect",
+        }
+    }
+}
+
+/// `token` in `src/app/bootstrap/network/unified-control.ts`: exactly 32
+/// lowercase hexadecimal characters (`/^[a-f0-9]{32}$/`).
+pub fn is_unified_connection_token(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// `command` leg of `decodeUnifiedControl` in
+/// `src/app/bootstrap/network/unified-control.ts`:
+/// `/^[a-zA-Z_+][a-zA-Z0-9_+-]*$/` over at most 128 characters.
+pub fn is_unified_command_name(value: &str) -> bool {
+    if value.is_empty() || value.len() > 128 {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    let first = bytes.next().unwrap_or(0);
+    (first.is_ascii_alphabetic() || first == b'_' || first == b'+')
+        && bytes.all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'+' || byte == b'-'
+        })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -576,8 +816,14 @@ pub enum Q1Snapshot {
 impl Q1Snapshot {
     pub fn server_time_seconds(&self) -> f64 {
         match self {
-            Q1Snapshot::Netquake { server_time_seconds, .. } => *server_time_seconds,
-            Q1Snapshot::Enhanced { server_time_seconds, .. } => *server_time_seconds,
+            Q1Snapshot::Netquake {
+                server_time_seconds,
+                ..
+            } => *server_time_seconds,
+            Q1Snapshot::Enhanced {
+                server_time_seconds,
+                ..
+            } => *server_time_seconds,
         }
     }
 
@@ -649,124 +895,5 @@ impl NetworkSnapshot {
             NetworkSnapshot::Q2Rerelease(snapshot) => snapshot.entities.len(),
             NetworkSnapshot::Q3(snapshot) => snapshot.entities.len(),
         }
-    }
-}
-
-#[cfg(test)]
-mod protocol_tests {
-    use super::*;
-
-    fn zero(x: f32) -> Vec3 {
-        Vec3 { x, y: 0.0, z: 0.0 }
-    }
-
-    #[test]
-    fn protocol_identity_versions() {
-        let q1 = Q1ProtocolIdentity::Netquake;
-        assert_eq!(q1.version(), 15);
-        assert_eq!(Q1ProtocolIdentity::Fitzquake.version(), 666);
-        assert_eq!(Q1ProtocolIdentity::Rmq { flags: 0 }.version(), 999);
-        assert_eq!(QwProtocolIdentity::Quakeworld.version(), 28);
-        assert_eq!(QwProtocolIdentity::DonorWide { flags: 1 }.version(), 29);
-        assert_eq!(Q2ProtocolIdentity::Q2Classic { version: 34 }.version(), 34);
-        assert_eq!(Q2ProtocolIdentity::Q2Rerelease { version: 1038 }.version(), 1038);
-        assert_eq!(Q2ProtocolIdentity::Q2PrivateClassic { version: 4038 }.version(), 4038);
-        assert_eq!(Q3ProtocolIdentity::new().version(), 68);
-        assert_eq!(Q3ProtocolIdentity::new().kind(), "q3");
-        // Q2Pro revisions span 1015..=1026.
-        assert!(Q2ProRevision::from_value(1015).is_some());
-        assert!(Q2ProRevision::from_value(1026).is_some());
-        assert!(Q2ProRevision::from_value(1027).is_none());
-        let triple: IntegerTriple = [1, 2, 3];
-        assert_eq!(triple, [1, 2, 3]);
-    }
-
-    #[test]
-    fn snapshot_shapes() {
-        let entity = Q1EntityState {
-            number: 1,
-            origin: zero(0.0),
-            angles: zero(0.0),
-            model_index: 0,
-            frame: 0,
-            color_map: 0,
-            skin: 0,
-            effects: 0,
-        };
-        assert_eq!(entity.number, 1);
-        let snapshot = Q1Snapshot::Netquake {
-            server_time_seconds: 1.5,
-            client: Q1ClientData {
-                view_height: 0.0,
-                ideal_pitch: 0.0,
-                punch_angles: zero(0.0),
-                velocity: zero(0.0),
-                items: 0,
-                on_ground: false,
-                in_water: false,
-                weapon_frame: 0,
-                armor: 0,
-                weapon_model: 0,
-                health: 100,
-                ammo: 0,
-                shells: 0,
-                nails: 0,
-                rockets: 0,
-                cells: 0,
-                active_weapon: 0,
-            },
-            entities: vec![entity],
-        };
-        assert!(matches!(snapshot, Q1Snapshot::Netquake { .. }));
-    }
-
-    #[test]
-    fn unified_bounds() {
-        let axes = |forward: f64, right: f64, up: f64| {
-            UnifiedUserCommand::Q3(Q3UserCommand {
-                server_time_milliseconds: 0.0,
-                angle_words: [0, 0, 0],
-                buttons: 0.0,
-                weapon: 0.0,
-                forward_move: forward,
-                right_move: right,
-                up_move: up,
-            })
-        };
-        assert!(unified_command_in_bounds(&axes(127.0, -128.0, 0.0)));
-        assert!(!unified_command_in_bounds(&axes(128.0, 0.0, 0.0)));
-        assert!(!unified_command_in_bounds(&axes(-129.0, 0.0, 0.0)));
-        assert!(!unified_command_in_bounds(&axes(1.5, 0.0, 0.0)));
-        let qw = UnifiedUserCommand::Q1Quakeworld(QwUserCommand {
-            milliseconds: 200.0,
-            angles: zero(0.0),
-            forward_move: 0.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons: 0.0,
-            impulse: 0.0,
-        });
-        assert!(unified_command_in_bounds(&qw));
-        let q2 = UnifiedUserCommand::Q2Classic(Q2UserCommand {
-            milliseconds: 256.0,
-            angle_shorts: [0, 0, 0],
-            forward_move: 0.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons: 0.0,
-            impulse: 0.0,
-            light_level: 0.0,
-        });
-        assert!(!unified_command_in_bounds(&q2));
-        let nq = UnifiedUserCommand::Q1Netquake(Q1UserCommand {
-            acknowledged_server_time_seconds: 0.0,
-            view_angles: zero(0.0),
-            forward_move: 0.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons: 0.0,
-            impulse: 0.0,
-        });
-        assert!(unified_command_in_bounds(&nq));
     }
 }

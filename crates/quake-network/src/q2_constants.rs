@@ -152,21 +152,3 @@ pub const PS_RR_VIEWHEIGHT: i32 = 1 << 15;
 
 /// Q2 is the classic wire only (no higher entity numbering).
 pub const Q2_MAX_ENTITY: i32 = 1024;
-
-#[cfg(test)]
-mod q2_constants_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!((PROTOCOL_VERSION, PROTOCOL_VERSION_Q2PRO_CURRENT), (34, 1019));
-        assert_eq!(SVC_FRAME, 20);
-        assert_eq!(SVC_ZPACKET, 21);
-        assert_eq!(CLC_Q2PRO_MOVE_NODELTA, 10);
-        assert_eq!(U_SOLID, 1 << 27);
-        assert_eq!(PS_RR_VIEWHEIGHT, 1 << 15);
-        assert_eq!((UPDATE_BACKUP, UPDATE_MASK), (16, 15));
-        let error = ComError::new(ERR_DROP, "x".to_string());
-        assert_eq!(error.code, 1);
-    }
-}

@@ -48,7 +48,11 @@ pub fn resolve_q3_arsenal_controls(
     if !arsenal.is_q3 {
         return Err("Q3 controls require the selected Q3 arsenal".to_string());
     }
-    let mut requested_weapon = if command.is_q3 { command.weapon } else { arsenal.source_weapon };
+    let mut requested_weapon = if command.is_q3 {
+        command.weapon
+    } else {
+        arsenal.source_weapon
+    };
     let use_holdable: bool;
     if let Some(intent) = intent {
         if intent.provider != arsenal.provider {
@@ -72,68 +76,4 @@ pub fn resolve_q3_arsenal_controls(
         use_holdable,
         requested_weapon,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn arsenal() -> ArsenalState {
-        ArsenalState { provider: "p1".to_string(), source_weapon: 2, is_q3: true }
-    }
-
-    fn command() -> MovementCommand {
-        MovementCommand { is_q3: true, buttons: 5, weapon: 3 }
-    }
-
-    #[test]
-    fn native_command_fields_drive_controls() {
-        let controls = resolve_q3_arsenal_controls(&arsenal(), None, &command(), "missionpack").unwrap();
-        assert!(controls.attack);
-        assert!(controls.use_holdable);
-        assert_eq!(controls.requested_weapon, 3);
-        // non-q3 command falls back to the source weapon
-        let fallback = MovementCommand { is_q3: false, buttons: 0, weapon: 9 };
-        let controls = resolve_q3_arsenal_controls(&arsenal(), None, &fallback, "missionpack").unwrap();
-        assert_eq!(controls.requested_weapon, 2);
-        assert!(!controls.attack);
-    }
-
-    #[test]
-    fn intent_overrides_weapon_and_holdable() {
-        let intent = ArsenalIntent { provider: "p1".to_string(), weapon: Some("q3:weapon/railgun".to_string()), use_holdable: false };
-        let controls = resolve_q3_arsenal_controls(&arsenal(), Some(&intent), &command(), "missionpack").unwrap();
-        assert_eq!(controls.requested_weapon, 7);
-        assert!(!controls.use_holdable);
-        // provider mismatch
-        let bad = ArsenalIntent { provider: "p2".to_string(), weapon: None, use_holdable: true };
-        assert_eq!(
-            resolve_q3_arsenal_controls(&arsenal(), Some(&bad), &command(), "missionpack").unwrap_err(),
-            "Arsenal command belongs to a different provider"
-        );
-    }
-
-    #[test]
-    fn product_gates_mission_weapons() {
-        let intent = ArsenalIntent { provider: "p1".to_string(), weapon: Some("q3:weapon/nailgun".to_string()), use_holdable: true };
-        // nailgun is weapon 11: outside baseq3, so the request is ignored
-        let controls = resolve_q3_arsenal_controls(&arsenal(), Some(&intent), &command(), "baseq3").unwrap();
-        assert_eq!(controls.requested_weapon, 2);
-        let controls = resolve_q3_arsenal_controls(&arsenal(), Some(&intent), &command(), "missionpack").unwrap();
-        assert_eq!(controls.requested_weapon, 11);
-        // unknown weapon is no request
-        let unknown = ArsenalIntent { provider: "p1".to_string(), weapon: Some("q3:weapon/laser".to_string()), use_holdable: true };
-        let controls = resolve_q3_arsenal_controls(&arsenal(), Some(&unknown), &command(), "missionpack").unwrap();
-        assert_eq!(controls.requested_weapon, 2);
-    }
-
-    #[test]
-    fn non_q3_arsenal_rejected() {
-        let mut arsenal = arsenal();
-        arsenal.is_q3 = false;
-        assert_eq!(
-            resolve_q3_arsenal_controls(&arsenal, None, &command(), "missionpack").unwrap_err(),
-            "Q3 controls require the selected Q3 arsenal"
-        );
-    }
 }

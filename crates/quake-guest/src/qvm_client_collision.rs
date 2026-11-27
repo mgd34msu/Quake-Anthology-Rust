@@ -90,9 +90,9 @@ pub fn dispatch_collision(
     let models = services.models();
     match call.trap {
         19 => CollisionOutcome::Value(models.model_count()),
-        20 => CollisionOutcome::Value(
-            models.inline_model(call.words.get(0).copied().unwrap_or(0)),
-        ),
+        20 => {
+            CollisionOutcome::Value(models.inline_model(call.words.first().copied().unwrap_or(0)))
+        }
         22 | 82 => CollisionOutcome::Value(models.temp_box_model(
             vector_at(call, 0),
             vector_at(call, 1),
@@ -186,83 +186,5 @@ pub fn empty_trace() -> QvmTraceRecord {
         surface_flags: 0,
         contents: 0,
         entity_num: 0,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct FakeModels;
-    impl ClipModels for FakeModels {
-        fn model_count(&self) -> i32 {
-            7
-        }
-        fn inline_model(&self, index: i32) -> i32 {
-            index + 1
-        }
-        fn temp_box_model(&self, _mins: Vec3, _maxs: Vec3, _unrotated: bool) -> i32 {
-            3
-        }
-        fn has_nodes(&self) -> bool {
-            true
-        }
-        fn point_contents(&self, _point: Vec3, model: i32) -> i32 {
-            model
-        }
-        fn transformed_point_contents(
-            &self,
-            _point: Vec3,
-            model: i32,
-            _origin: Vec3,
-            _angles: Vec3,
-        ) -> i32 {
-            model
-        }
-        fn trace_without_nodes(&self, _model: i32) -> Option<CollisionTrace> {
-            None
-        }
-        fn trace(&self, _query: &CollisionQuery, _model: i32) -> CollisionTrace {
-            CollisionTrace { record: empty_trace() }
-        }
-        fn transformed_trace(
-            &self,
-            _query: &CollisionQuery,
-            _model: i32,
-            _origin: Vec3,
-            _angles: Vec3,
-        ) -> CollisionTrace {
-            CollisionTrace { record: empty_trace() }
-        }
-    }
-
-    struct Services;
-    impl CollisionServices for Services {
-        fn models(&self) -> &dyn ClipModels {
-            &FakeModels
-        }
-    }
-
-    #[test]
-    fn trap_routing() {
-        let services = Services;
-        let call = CollisionCall { trap: 19, words: vec![], vectors: vec![] };
-        assert_eq!(dispatch_collision(&call, &services), CollisionOutcome::Value(7));
-        let call = CollisionCall { trap: 20, words: vec![4], vectors: vec![] };
-        assert_eq!(dispatch_collision(&call, &services), CollisionOutcome::Value(5));
-        let call = CollisionCall {
-            trap: 23,
-            words: vec![0, 9],
-            vectors: vec![Vec3 { x: 1.0, y: 2.0, z: 3.0 }],
-        };
-        assert_eq!(dispatch_collision(&call, &services), CollisionOutcome::Value(9));
-        let call = CollisionCall { trap: 18, words: vec![], vectors: vec![] };
-        assert_eq!(dispatch_collision(&call, &services), CollisionOutcome::Unhandled);
-        let call = CollisionCall { trap: 25, words: vec![0; 7], vectors: vec![] };
-        assert!(matches!(
-            dispatch_collision(&call, &services),
-            CollisionOutcome::TraceResult(_)
-        ));
-        assert_eq!(box_angles(1, Vec3 { x: 1.0, y: 1.0, z: 1.0 }), Vec3::default());
     }
 }

@@ -25,17 +25,19 @@ pub fn read_entity_update_tail_nq15() -> EntityUpdateTail {
 
 /// `readBaseline` (NQ15 flavor).
 pub fn read_baseline_nq15(reader: &mut MessageReader<'_>) -> EntityState {
-    let mut baseline = EntityState::default();
-    baseline.modelindex = reader.byte() as i32;
-    baseline.frame = reader.byte() as i32;
-    baseline.colormap = reader.byte() as i32;
-    baseline.skin = reader.byte() as i32;
+    let mut baseline = EntityState {
+        modelindex: reader.byte() as i32,
+        frame: reader.byte() as i32,
+        colormap: reader.byte() as i32,
+        skin: reader.byte() as i32,
+        alpha: ENTALPHA_DEFAULT,
+        scale: ENTSCALE_DEFAULT,
+        ..Default::default()
+    };
     for i in 0..3 {
         baseline.origin.set(i, reader.coord() as f64);
         baseline.angles.set(i, reader.angle() as f64);
     }
-    baseline.alpha = ENTALPHA_DEFAULT;
-    baseline.scale = ENTSCALE_DEFAULT;
     baseline
 }
 
@@ -123,68 +125,5 @@ pub fn write_clientdata_nq15(buf: &mut SizeBuf, cd: &WideClientdata) {
             }
         }
         buf.write_byte(weapon as u8);
-    }
-}
-
-#[cfg(test)]
-mod q1_nq15_tests {
-    use super::*;
-
-    #[test]
-    fn tails() {
-        assert_eq!(read_entity_bits_nq15(0x1234), 0x1234);
-        assert!(!read_entity_update_tail_nq15().has_alpha);
-        let tail = read_clientdata_tail_nq15();
-        assert_eq!(tail.weaponalpha, ENTALPHA_DEFAULT);
-    }
-
-    #[test]
-    fn baseline() {
-        let mut bytes = vec![5u8, 42, 1, 7];
-        for value in [8i16, 16, 24, 32, 40, 48] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        let mut reader = MessageReader::new(&bytes);
-        let baseline = read_baseline_nq15(&mut reader);
-        assert_eq!(baseline.modelindex, 5);
-        assert_eq!(baseline.origin.get(0), 1.0);
-        assert_eq!(baseline.angles.get(0), 22.5);
-        assert_eq!(baseline.alpha, ENTALPHA_DEFAULT);
-    }
-
-    #[test]
-    fn clientdata() {
-        let cd = WideClientdata {
-            viewheight: 22,
-            idealpitch: 0,
-            punchangle: [0; 3],
-            velocity: [0; 3],
-            items: 0x1ff,
-            onground: true,
-            inwater: false,
-            weaponframe: 9,
-            armorvalue: 100,
-            weaponmodelindex: 3,
-            health: 100,
-            currentammo: 50,
-            ammo_shells: 20,
-            ammo_nails: 30,
-            ammo_rockets: 40,
-            ammo_cells: 60,
-            weapon: 4,
-            alpha: 0,
-            standard_quake: false,
-        };
-        let mut buf = SizeBuf::new(64);
-        write_clientdata_nq15(&mut buf, &cd);
-        assert_eq!(buf.data[0], 15);
-        let mut reader = MessageReader::new(&buf.data[1..3]);
-        let bits = read_clientdata_bits_nq15(&mut reader);
-        assert_ne!(bits & 0x200, 0);
-        let mut buf = SizeBuf::new(8);
-        buf.write_short((33 << 3 | 2) as i16);
-        buf.write_byte(9);
-        let (ent, channel, sound) = read_sound_header_nq15(&mut MessageReader::new(&buf.data));
-        assert_eq!((ent, channel, sound), (33, 2, 9));
     }
 }

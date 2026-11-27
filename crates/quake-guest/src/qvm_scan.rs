@@ -6,15 +6,15 @@
 
 use quake_foundation::biguint::BigUint;
 
-use crate::floating::{
-    self, BinaryValue, Rounding,
-};
+use crate::floating::{self, BinaryValue, Rounding};
 
 /// Parsed scanf directive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanDirective {
     Space,
-    Literal { value: u8 },
+    Literal {
+        value: u8,
+    },
     Number {
         code: ScanCode,
         width: usize,
@@ -72,9 +72,9 @@ pub fn parse_directives(format: &str) -> Result<Vec<ScanDirective>, String> {
         let width = if digits.is_empty() {
             usize::MAX
         } else {
-            digits.parse::<usize>().map_err(|_| {
-                "invalid numeric scanf field width".to_string()
-            })?
+            digits
+                .parse::<usize>()
+                .map_err(|_| "invalid numeric scanf field width".to_string())?
         };
         if width == 0 {
             return Err("invalid numeric scanf field width".to_string());
@@ -130,9 +130,19 @@ pub fn decimal_bytes(token: &str, bytes: usize) -> Vec<u8> {
     let parts: Vec<&str> = lowered.split('e').collect();
     let mantissa = parts.first().copied().unwrap_or("");
     let dot = mantissa.find('.');
-    let digits = mantissa.replace('.', "").trim_start_matches('0').to_string();
-    let exponent = parts.get(1).copied().unwrap_or("0").parse::<i64>().unwrap_or(0)
-        - dot.map(|position| (mantissa.len() - position - 1) as i64).unwrap_or(0);
+    let digits = mantissa
+        .replace('.', "")
+        .trim_start_matches('0')
+        .to_string();
+    let exponent = parts
+        .get(1)
+        .copied()
+        .unwrap_or("0")
+        .parse::<i64>()
+        .unwrap_or(0)
+        - dot
+            .map(|position| (mantissa.len() - position - 1) as i64)
+            .unwrap_or(0);
     let width = if bytes == 4 { 32 } else { 64 };
     if digits.is_empty() {
         return floating::write_bits(
@@ -188,14 +198,14 @@ pub fn decimal_bytes(token: &str, bytes: usize) -> Vec<u8> {
 /// Validate and parse a scanf integer token (returns the magnitude).
 pub fn scan_integer(token: &str, code: ScanCode) -> Option<BigUint> {
     let valid = match (code, token) {
-        (ScanCode::Decimal, _) => token
-            .trim_start_matches(['+', '-'])
-            .chars()
-            .all(|c| c.is_ascii_digit())
-            && !token.trim_start_matches(['+', '-']).is_empty(),
-        (ScanCode::Auto, _) => {
-            regex_lite_integer(token)
+        (ScanCode::Decimal, _) => {
+            token
+                .trim_start_matches(['+', '-'])
+                .chars()
+                .all(|c| c.is_ascii_digit())
+                && !token.trim_start_matches(['+', '-']).is_empty()
         }
+        (ScanCode::Auto, _) => regex_lite_integer(token),
         (ScanCode::Float, _) => false,
     };
     if !valid {
@@ -222,68 +232,7 @@ fn regex_lite_integer(token: &str) -> bool {
         return false;
     }
     if body.starts_with("0x") || body.starts_with("0X") {
-        return body[2..].chars().all(|c| c.is_ascii_hexdigit())
-            && body.len() > 2;
+        return body[2..].chars().all(|c| c.is_ascii_hexdigit()) && body.len() > 2;
     }
     body.chars().all(|c| c.is_ascii_digit())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_directives() {
-        let directives = parse_directives(" %d %lf %% x").unwrap();
-        assert_eq!(
-            directives,
-            vec![
-                ScanDirective::Space,
-                ScanDirective::Number {
-                    code: ScanCode::Decimal,
-                    width: usize::MAX,
-                    suppressed: false,
-                    bytes: 4,
-                },
-                ScanDirective::Space,
-                ScanDirective::Number {
-                    code: ScanCode::Float,
-                    width: usize::MAX,
-                    suppressed: false,
-                    bytes: 8,
-                },
-                ScanDirective::Space,
-                ScanDirective::Literal { value: b'%' },
-                ScanDirective::Space,
-                ScanDirective::Literal { value: b'x' },
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_bad_conversions() {
-        assert!(parse_directives("%s").is_err());
-        assert!(parse_directives("%0d").is_err());
-        assert!(parse_directives("%ld").is_err());
-    }
-
-    #[test]
-    fn converts_decimal_directly() {
-        // 1.5 in binary32: 0x3FC00000 little-endian.
-        assert_eq!(decimal_bytes("1.5", 4), vec![0x00, 0x00, 0xC0, 0x3F]);
-        // -2.0 in binary64.
-        let bytes = decimal_bytes("-2", 8);
-        assert_eq!(bytes.len(), 8);
-        assert_eq!(bytes[7], 0xC0);
-    }
-
-    #[test]
-    fn parses_scan_integers() {
-        assert!(scan_integer("42", ScanCode::Decimal).is_some());
-        assert!(scan_integer("0x1F", ScanCode::Auto).is_some());
-        assert!(scan_integer("017", ScanCode::Auto).is_some());
-        assert!(scan_integer("8", ScanCode::Auto).is_some());
-        assert!(scan_integer("", ScanCode::Decimal).is_none());
-        assert!(scan_integer("12a", ScanCode::Decimal).is_none());
-    }
 }

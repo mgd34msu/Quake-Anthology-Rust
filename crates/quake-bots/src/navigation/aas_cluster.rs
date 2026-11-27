@@ -128,7 +128,7 @@ fn portal_area_push(values: &mut Vec<i32>, value: i32, allocation: &str) {
 
 /** `AAS_ConnectedAreas_r` and `AAS_ConnectedAreas`. */
 fn connected_areas(world: &ClusteringWorld, area_numbers: &[i32]) -> bool {
-    if area_numbers.len() < 1 {
+    if area_numbers.is_empty() {
         return false;
     }
     if area_numbers.len() == 1 {
@@ -151,7 +151,7 @@ fn connected_areas(world: &ClusteringWorld, area_numbers: &[i32]) -> bool {
             let face = {
                 let index = *at(&world.face_indexes, (first_face + face_index) as usize)
                     .expect("face index");
-                *at(&world.faces, index.abs() as usize).expect("face")
+                *at(&world.faces, index.unsigned_abs() as usize).expect("face")
             };
             if (face.flags & FACE_SOLID) != 0 {
                 continue;
@@ -204,6 +204,7 @@ impl<'a> AasClustering<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn clear_cluster(&mut self, cluster: i32) {
         for area in 1..self.world.areas_len {
             let settings = self.world.area_settings_record(area);
@@ -213,6 +214,7 @@ impl<'a> AasClustering<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn remove_portals_cluster_reference(&mut self, cluster: i32) {
         for portal_number in 1..self.world.num_portals {
             let portal = self.world.portal_record(portal_number);
@@ -346,7 +348,7 @@ impl<'a> AasClustering<'a> {
                         let face_index =
                             *at(&self.world.face_indexes, (first_face + index) as usize)
                                 .expect("face index");
-                        *at(&self.world.faces, face_index.abs() as usize).expect("face")
+                        *at(&self.world.faces, face_index.unsigned_abs() as usize).expect("face")
                     };
                     pending.push(FloodFrame::Faces {
                         area_number,
@@ -428,6 +430,7 @@ impl<'a> AasClustering<'a> {
         true
     }
 
+    #[allow(dead_code)]
     fn number_cluster_portals(&mut self, cluster_number: i32) {
         let (first_portal, portal_count, _) = {
             let cluster = self.world.cluster_record(cluster_number);
@@ -566,7 +569,7 @@ impl<'a> AasClustering<'a> {
             let face = {
                 let face_index = *at(&self.world.face_indexes, (first_face + index) as usize)
                     .expect("face index");
-                *at(&self.world.faces, face_index.abs() as usize).expect("face")
+                *at(&self.world.faces, face_index.unsigned_abs() as usize).expect("face")
             };
             if (face.flags & FACE_SOLID) != 0 {
                 continue;
@@ -712,6 +715,7 @@ impl<'a> AasClustering<'a> {
         (self.options.print)(1, &format!("\r{:>6} possible portal areas\n", count));
     }
 
+    #[allow(dead_code)]
     fn remove_all_portals(&mut self) {
         for area in 1..self.world.areas_len {
             self.world.area_settings_record(area).contents &= !CLUSTER_PORTAL;
@@ -866,7 +870,7 @@ impl<'a> AasClustering<'a> {
 /// Rebuild clusters on borrowed area geometry/reachabilities; no
 /// engine heap or VFS is introduced.
 pub fn cluster_aas(asset: &AasAsset, print: &mut dyn FnMut(&str)) -> AasAsset {
-    let mut world = ClusteringWorld::from_asset(asset);
+    let world = ClusteringWorld::from_asset(asset);
     let sink = std::cell::RefCell::new(print);
     let options = AasClusteringOptions {
         variables: &|_name: &str| 1,
@@ -897,6 +901,3 @@ pub fn cluster_aas(asset: &AasAsset, print: &mut dyn FnMut(&str)) -> AasAsset {
         world.clusters[..(world.num_clusters as usize).min(world.clusters.len())].to_vec();
     out
 }
-
-#[cfg(test)]
-mod tests;

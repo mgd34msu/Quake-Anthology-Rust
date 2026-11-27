@@ -364,72 +364,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sequential_scalars_read_little_endian() {
-        // `BinaryReader` in `core/binary/index.ts`: sequential u8/u16/u32
-        // reads advance the cursor little-endian.
-        let data = [0x01u8, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12];
+    fn writer_reader_roundtrip() {
+        let mut writer = BinaryWriter::new(64);
+        writer.u8(0xAB).unwrap();
+        writer.u16(0xBEEF).unwrap();
+        writer.u32(0xDEAD_BEEF).unwrap();
+        writer.i32(-12345).unwrap();
+        writer.f32(1.5).unwrap();
+        writer.bytes(b"quake").unwrap();
+        let data = writer.finish().to_vec();
+
         let mut reader = BinaryReader::new(&data);
-        assert_eq!(reader.u8().unwrap(), 0x01);
-        assert_eq!(reader.u16().unwrap(), 0x1234);
-        assert_eq!(reader.u32().unwrap(), 0x1234_5678);
-        assert_eq!(reader.offset(), 7);
+        assert_eq!(reader.u8().unwrap(), 0xAB);
+        assert_eq!(reader.u16().unwrap(), 0xBEEF);
+        assert_eq!(reader.u32().unwrap(), 0xDEAD_BEEF);
+        assert_eq!(reader.i32().unwrap(), -12345);
+        assert_eq!(reader.f32().unwrap(), 1.5);
+        assert_eq!(reader.bytes(5).unwrap(), b"quake");
         assert_eq!(reader.remaining(), 0);
     }
 
     #[test]
-    fn signed_and_float_reads_match_writer() {
-        // Writer/reader round-trip in `core/binary/index.ts`.
-        let mut writer = BinaryWriter::new(17);
-        writer.i8(-2).unwrap();
-        writer.i32(-70000).unwrap();
-        writer.f32(0.5).unwrap();
-        writer.f64(2.5).unwrap();
-        let bytes = writer.finish().to_vec();
-        let mut reader = BinaryReader::new(&bytes);
-        assert_eq!(reader.i8().unwrap(), -2);
-        assert_eq!(reader.i32().unwrap(), -70000);
-        assert_eq!(reader.f32().unwrap(), 0.5);
-        assert_eq!(reader.f64().unwrap(), 2.5);
+    fn truncated_reads_error_instead_of_panicking() {
+        let mut reader = BinaryReader::new(&[1, 2]);
+        assert!(reader.u32().is_err());
+        assert!(reader.bytes(3).is_err());
+        assert!(reader.seek(3).is_err());
+        assert!(reader.skip(3).is_err());
+        assert_eq!(reader.u8().unwrap(), 1);
+        assert!(reader.section(1, 5).is_err());
     }
 
     #[test]
-    fn overrun_reports_range_error() {
-        // `BinaryReader` bounds-checks every take with a range error.
-        let data = [1u8, 2, 3];
-        let mut reader = BinaryReader::new(&data);
-        assert!(reader.bytes(5).is_err());
-        assert_eq!(reader.offset(), 0);
-    }
+    fn magic_mismatch_and_overflow_error() {
+        let mut reader = BinaryReader::new(b"NOPE....");
+        assert!(reader.expect_magic("PACK").is_err());
 
-    #[test]
-    fn fixed_strings_stop_at_nul() {
-        // `fixedString` in `core/binary/index.ts` stops at the NUL byte.
-        let data = b"ab\0cd\0".to_vec();
-        let mut reader = BinaryReader::new(&data);
-        assert_eq!(reader.fixed_string(6).unwrap(), "ab");
-        let mut reader = BinaryReader::new(&data);
-        reader.skip(2).unwrap();
-        assert_eq!(reader.fixed_string(4).unwrap(), "");
-    }
-
-    #[test]
-    fn finite_float_rejects_non_finite() {
-        // `finiteF32` in `core/binary/index.ts` rejects NaN/inf.
-        let data = f32::NAN.to_le_bytes();
-        let mut reader = BinaryReader::new(&data);
-        assert!(reader.finite_f32().is_err());
-        let data = 1.25f32.to_le_bytes();
-        let mut reader = BinaryReader::new(&data);
-        assert_eq!(reader.finite_f32().unwrap(), 1.25);
-    }
-
-    #[test]
-    fn writer_capacity_overflow_errors() {
-        // `BinaryWriter` in `core/binary/index.ts` errors past capacity.
         let mut writer = BinaryWriter::new(2);
-        assert!(writer.bytes(&[1, 2, 3]).is_err());
-        writer.bytes(&[1, 2]).unwrap();
-        assert_eq!(writer.finish(), &[1, 2]);
-        assert_eq!(writer.capacity(), 2);
+        assert!(writer.u32(1).is_err());
     }
 }

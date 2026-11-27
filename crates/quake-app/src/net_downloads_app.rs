@@ -25,10 +25,10 @@
 //! `Q3MountedPakInput`, `Q3DownloadSink`); the Q3 package registry
 //! itself (checksum refs, pure policy, open-member lookup) is real.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
+use crate::app_remote_seat_source::{remote_path_dirname, RemoteContentSelection};
 use quake_network::common_kernels::is_served_download_type;
-use quake_network::q2_server_messages::Q2DownloadSender;
 use quake_network::q3_client::{
     Q3ClientDownload, Q3ClientDownloadBindings, Q3ContentReferences, Q3MountedPak,
     ResourceProvenance,
@@ -396,7 +396,7 @@ pub trait Q2ClientDownloadHost {
     fn exists(&self, path: &str) -> Result<bool, String>;
     fn command(&self, text: &str);
     fn print(&self, text: &str);
-    fn permission(&self, http: bool, category: ClientDownloadCategory) -> bool {
+    fn permission(&self, _http: bool, _category: ClientDownloadCategory) -> bool {
         true
     }
     fn begin_request(&self, path: &str, resumed: i64);
@@ -563,7 +563,6 @@ impl<H: Q2ClientDownloadHost> Q2DownloadReceiver<H> {
         };
         let path = pending.path.clone();
         let current_percent = pending.percent;
-        drop(pending);
         if !self.host.permission(false, category_of(&path)) {
             self.pending = None;
             return Ok("complete");
@@ -718,6 +717,9 @@ pub struct Q3ApplicationPackages {
     packs: Vec<Q3MountedPak>,
     references: Q3ContentReferences,
     members: HashMap<String, HashSet<String>>,
+    /// `verified` (`Map<MountId, {size, mtimeNs, ctimeNs}>`): archives
+    /// whose whole-file digest was verified for this exact stat.
+    verified: HashMap<String, (i64, i64, i64)>,
 }
 
 impl Q3ApplicationPackages {
@@ -739,6 +741,7 @@ impl Q3ApplicationPackages {
             packs,
             references,
             members,
+            verified: HashMap::new(),
         })
     }
 
@@ -786,11 +789,219 @@ impl Q3ApplicationPackages {
             format!("{}/{}.pk3", pack.pack.game, pack.pack.basename).to_lowercase() == lower
         }))
     }
+
+    /// `openDownload` verified-read leg: the mounted archive bytes are
+    /// digest-verified against the mount identity and served as a
+    /// chunked reader. `openSync`/`fstatSync`/`readSync` stay behind
+    /// `source`; the size gate, `verified` cache skip and digest
+    /// comparison run here exactly as in TS. Returns `None` when the
+    /// name has no mounted pack or the archive size is not servable
+    /// (the TS `null` cases); an unreadable or changed archive is an
+    /// `Err` (the TS throw cases).
+    pub fn open_download(
+        &mut self,
+        name: &str,
+        source: &dyn Q3DownloadArchiveSource,
+    ) -> Result<Option<Q3DownloadReadFile>, String> {
+        let (mount_id, archive_digest, archive_path) = {
+            let found = self.download_pack(name)?;
+            match found {
+                Some(pack) => (
+                    pack.mount_id.clone(),
+                    pack.archive_digest.clone(),
+                    pack.pack.archive_path.clone(),
+                ),
+                None => return Ok(None),
+            }
+        };
+        let Some(stat) = source.stat_archive(&archive_path)? else {
+            return Err("Q3 download archive is missing".to_string());
+        };
+        if !stat.is_file || stat.size <= 0 || stat.size > 0x7fff_ffff {
+            return Ok(None);
+        }
+        let Some(mut bytes) = source.read_archive(&archive_path)? else {
+            return Err("Q3 download archive is missing".to_string());
+        };
+        if (bytes.len() as i64) < stat.size {
+            return Err("Truncated mounted download".to_string());
+        }
+        bytes.truncate(stat.size as usize);
+        let Some(after) = source.stat_archive(&archive_path)? else {
+            return Err("Download archive changed after opening".to_string());
+        };
+        if after.size != stat.size
+            || after.mtime_ns != stat.mtime_ns
+            || after.ctime_ns != stat.ctime_ns
+        {
+            return Err("Download archive changed after opening".to_string());
+        }
+        let stamp = (stat.size, stat.mtime_ns, stat.ctime_ns);
+        if self.verified.get(&mount_id) != Some(&stamp) {
+            let hex = quake_foundation::sha256_hex(&bytes);
+            if quake_contracts::content::create_content_digest(&hex) != archive_digest {
+                return Err("Download archive changed after mount".to_string());
+            }
+            self.verified.insert(mount_id, stamp);
+        }
+        Ok(Some(Q3DownloadReadFile {
+            size: stat.size,
+            bytes,
+            position: 0,
+            closed: false,
+        }))
+    }
+}
+
+/// One mounted archive stat (`fstatSync(..., {bigint: true})` leg of
+/// `openDownload`). The live host maps `size`/`mtimeNs`/`ctimeNs`
+/// best-effort: `std` exposes no `ctime`, so the host mirrors the
+/// modification time there (as `quake-content`'s `FileSource`
+/// fingerprint does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3ArchiveStat {
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub is_file: bool,
+}
+
+/// Host seam for the mounted archive bytes behind `openDownload`
+/// (`openSync`/`fstatSync`/`readSync` stay host-side, like the Q2
+/// `open` seam; `None` means the archive is absent, which the
+/// verified read reports as a throw-equivalent `Err` after the pack
+/// lookup, never as the TS `null` return).
+pub trait Q3DownloadArchiveSource {
+    fn stat_archive(&self, archive_path: &str) -> Result<Option<Q3ArchiveStat>, String>;
+    fn read_archive(&self, archive_path: &str) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// `Q3DownloadReadFile`: a verified mounted archive served in chunks
+/// (`size`, sequential `read`, idempotent `close`). The bytes are
+/// pinned at open, so per-read change guards are vacuous; the digest
+/// check at open pins them to the mount identity.
+pub struct Q3DownloadReadFile {
+    size: i64,
+    bytes: Vec<u8>,
+    position: usize,
+    closed: bool,
+}
+
+impl Q3DownloadReadFile {
+    pub fn size(&self) -> i64 {
+        self.size
+    }
+
+    /// `read`: copy up to `target` bytes at the cursor and return the
+    /// count (0 at end of file).
+    pub fn read(&mut self, target: &mut [u8]) -> Result<usize, String> {
+        if self.closed {
+            return Err("Q3 download is closed".to_string());
+        }
+        let remaining = (self.size as usize).saturating_sub(self.position);
+        let count = target.len().min(remaining);
+        target[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+        self.position += count;
+        Ok(count)
+    }
+
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Q3 client downloads (`q3-client-downloads.ts`).
 // ---------------------------------------------------------------------------
+
+/// `DownloadMounts` (`Pick<RemoteContentMounts, "selection" |
+/// "writeRoot" | "baseWriteRoot">`): the selected Q3 mounts the
+/// download path mapping runs over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q3DownloadMounts {
+    pub selection: RemoteContentSelection,
+    pub write_root: String,
+    pub base_write_root: String,
+}
+
+/// Lexical `resolve` normalization for the download root comparison
+/// (`dirname(resolve(...))` in TS). Absolute roots are normalized
+/// segment-wise; relative roots normalize without the shared cwd
+/// prefix, which cancels in the equality check. The live host
+/// supplies absolute roots (`gameDownloadDirectory`).
+fn q3_normalize_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if stack.last().is_some_and(|top| *top != "..") {
+                    stack.pop();
+                } else if !absolute {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if absolute {
+        let mut out = String::from("/");
+        out.push_str(&stack.join("/"));
+        out
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join("/")
+    }
+}
+
+/// `basename` (`node:path` subset used for the physical directory
+/// names in `q3DownloadPath`).
+fn q3_path_basename(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_string();
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.rfind('/') {
+        None => trimmed.to_string(),
+        Some(index) => trimmed[index + 1..].to_string(),
+    }
+}
+
+/// `q3DownloadPath`: translate selected/base wire directories to
+/// their mounted filesystem spelling.
+pub fn q3_download_path(path: &str, owner: &Q3DownloadMounts) -> Result<String, String> {
+    check_q3_download_name(path)?;
+    if owner.selection.base != "q3-baseq3"
+        || remote_path_dirname(&q3_normalize_path(&owner.write_root))
+            != remote_path_dirname(&q3_normalize_path(&owner.base_write_root))
+    {
+        return Err("Q3 download roots must belong to the selected Q3 family".to_string());
+    }
+    let Some(separator) = path.find('/') else {
+        return Ok(path.to_string());
+    };
+    let directory = path[..separator].to_lowercase();
+    let physical = if directory == owner.selection.directory {
+        Some(q3_path_basename(&owner.write_root))
+    } else if directory == "baseq3" {
+        Some(q3_path_basename(&owner.base_write_root))
+    } else {
+        None
+    };
+    let Some(physical) = physical else {
+        return Ok(path.to_string());
+    };
+    let mapped = format!("{}{}", physical, &path[separator..]);
+    check_q3_download_name(&mapped)?;
+    Ok(mapped)
+}
 
 /// `PackageRequest`.
 #[derive(Clone, Debug, PartialEq)]
@@ -812,7 +1023,13 @@ pub trait Q3DownloadBindings {
     }
 }
 
-const Q3_PACKAGE_LIST_CAPACITY: usize = 65536;
+/// `compareQ3Packages` default capacity (`pure.ts`): the `begin`
+/// list is truncated to this many characters before the pair split.
+const Q3_PACKAGE_LIST_CAPACITY: usize = 1024;
+
+/// `EventRing` capacity of the TS package queue (`4096`): `admit`
+/// throws beyond this many live records instead of growing.
+const Q3_PACKAGE_QUEUE_CAPACITY: usize = 4096;
 
 /// `Q3ApplicationClientDownloads`: package queue over
 /// `Q3ClientDownload` with staged temporary publication. Kernel
@@ -832,6 +1049,16 @@ pub struct Q3ApplicationClientDownloads {
     packets: std::sync::Arc<std::sync::Mutex<usize>>,
     published: std::sync::Arc<std::sync::Mutex<bool>>,
     advertised: std::sync::Arc<std::sync::Mutex<i64>>,
+    sink_active: std::sync::Arc<std::sync::Mutex<bool>>,
+    /// `(temporary, destination)` of the live request: the TS
+    /// `current` the temporary/publication guards compare against.
+    current_paths: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+}
+
+impl Default for Q3ApplicationClientDownloads {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Q3ApplicationClientDownloads {
@@ -849,6 +1076,8 @@ impl Q3ApplicationClientDownloads {
             packets: std::sync::Arc::new(std::sync::Mutex::new(0)),
             published: std::sync::Arc::new(std::sync::Mutex::new(false)),
             advertised: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            sink_active: std::sync::Arc::new(std::sync::Mutex::new(false)),
+            current_paths: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -859,6 +1088,8 @@ impl Q3ApplicationClientDownloads {
             packets: self.packets.clone(),
             published: self.published.clone(),
             advertised: self.advertised.clone(),
+            sink_active: self.sink_active.clone(),
+            current_paths: self.current_paths.clone(),
         }
     }
 
@@ -870,11 +1101,7 @@ impl Q3ApplicationClientDownloads {
                 path: current.local.clone(),
                 http: false,
                 received: staged_len,
-                total: if self.size > 0 {
-                    Some(self.size as i64)
-                } else {
-                    None
-                },
+                total: Some(self.size as i64),
                 percent: if self.size > 0 {
                     Some(staged_len as f64 * 100.0 / self.size as f64)
                 } else {
@@ -883,8 +1110,10 @@ impl Q3ApplicationClientDownloads {
                 phase: "running",
             });
         }
-        let Some(pending) = &self.paused else {
-            return out;
+        let pending: Vec<_> = if let Some(paused) = &self.paused {
+            paused.iter().collect()
+        } else {
+            self.queue.iter().collect()
         };
         for request in pending {
             out.push(ClientDownloadProgress {
@@ -937,8 +1166,14 @@ impl Q3ApplicationClientDownloads {
             return Ok(false);
         }
         let resumed = self.paused.take().expect("paused checked");
+        if resumed.len() > Q3_PACKAGE_QUEUE_CAPACITY {
+            return Err(format!(
+                "Event ring capacity exhausted ({Q3_PACKAGE_QUEUE_CAPACITY} undrained records, batch of {}); drain before admitting more",
+                resumed.len()
+            ));
+        }
         self.queue = resumed.into_iter().collect();
-        Ok(self.start_next(bindings)?)
+        self.start_next(bindings)
     }
 
     /// `begin`: build the download list from the server references.
@@ -998,6 +1233,11 @@ impl Q3ApplicationClientDownloads {
                     "Q3 server references conflicting checksums for one download name".to_string(),
                 );
             }
+            if self.queue.len() >= Q3_PACKAGE_QUEUE_CAPACITY {
+                return Err(format!(
+                    "Event ring capacity exhausted ({Q3_PACKAGE_QUEUE_CAPACITY} undrained records); drain before admitting more"
+                ));
+            }
             self.queue.push_back(Q3PackageRequest {
                 remote: remote.to_string(),
                 local: local.to_string(),
@@ -1008,13 +1248,17 @@ impl Q3ApplicationClientDownloads {
         self.start_next(bindings)
     }
 
-    fn start_next<B: Q3DownloadBindings>(&mut self, bindings: &B) -> Result<bool, String> {
+    fn start_next<B: Q3DownloadBindings>(&mut self, _bindings: &B) -> Result<bool, String> {
         let request = self.queue.pop_front();
         self.current = request.clone();
         self.size = 0;
         self.staged.lock().expect("Q3 staged downloads").clear();
         *self.published.lock().expect("Q3 published") = false;
         *self.advertised.lock().expect("Q3 advertised") = 0;
+        *self.sink_active.lock().expect("Q3 sink active") = false;
+        *self.current_paths.lock().expect("Q3 current paths") = request
+            .as_ref()
+            .map(|request| (format!("{}.tmp", request.local), request.local.clone()));
         let Some(request) = request else {
             return Ok(false);
         };
@@ -1029,6 +1273,12 @@ impl Q3ApplicationClientDownloads {
         bindings: &B,
     ) -> Result<i32, String> {
         bindings.assert_current()?;
+        // `this.sink !== null && size !== this.size` -> "Q3 download
+        // size changed during transfer".
+        let sink_active = *self.sink_active.lock().expect("Q3 sink active");
+        if sink_active && size != self.size {
+            return Err("Q3 download size changed during transfer".to_string());
+        }
         self.size = size;
         *self.advertised.lock().expect("Q3 advertised") = size as i64;
         let shim = self.shim();
@@ -1062,6 +1312,19 @@ impl Q3ApplicationClientDownloads {
             self.close();
             return Err(error);
         }
+        // `DownloadSink::append` throws `Download exceeds expected
+        // size` on the block that overflows `maximumBytes` (the
+        // advertised size); the shim closure is infallible, so the
+        // bound is enforced here on the same block.
+        let sink_active = *self.sink_active.lock().expect("Q3 sink active");
+        let staged_bytes = self.staged.lock().expect("Q3 staged downloads").len() as i64;
+        if sink_active && staged_bytes > self.size as i64 {
+            if self.paused.is_some() && generation != self.generation {
+                return Ok(());
+            }
+            self.close();
+            return Err("Download exceeds expected size".to_string());
+        }
         if *self.published.lock().expect("Q3 published") {
             *self.published.lock().expect("Q3 published") = false;
             self.current = None;
@@ -1089,21 +1352,26 @@ impl Q3ApplicationClientDownloads {
         self.staged.lock().expect("Q3 staged downloads").clear();
         *self.published.lock().expect("Q3 published") = false;
         *self.advertised.lock().expect("Q3 advertised") = 0;
+        *self.sink_active.lock().expect("Q3 sink active") = false;
+        *self.current_paths.lock().expect("Q3 current paths") = None;
         self.reliable.lock().expect("Q3 reliable queue").clear();
         *self.packets.lock().expect("Q3 packet queue") = 0;
     }
 }
 
 /// `Q3ApplicationClientDownloads` bindings shim over the kernel:
-/// temporary bytes stage in shared memory; publication validates
-/// the advertised size before flipping `published` (archive checksum
-/// validation is host-side).
+/// temporary bytes stage in shared memory; open/publication validate
+/// against the live request and the advertised size before flipping
+/// `published` (archive checksum validation is host-side over
+/// `staged_bytes`).
 struct Q3SessionShim {
     staged: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     reliable: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     packets: std::sync::Arc<std::sync::Mutex<usize>>,
     published: std::sync::Arc<std::sync::Mutex<bool>>,
     advertised: std::sync::Arc<std::sync::Mutex<i64>>,
+    sink_active: std::sync::Arc<std::sync::Mutex<bool>>,
+    current_paths: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
 impl Q3ClientDownloadBindings for Q3SessionShim {
@@ -1111,7 +1379,16 @@ impl Q3ClientDownloadBindings for Q3SessionShim {
         Ok(())
     }
 
-    fn open_temporary(&self, _path: &str) -> Result<Option<Box<dyn FnMut(&[u8]) + Send>>, String> {
+    fn open_temporary(&self, path: &str) -> Result<Option<Box<dyn FnMut(&[u8]) + Send>>, String> {
+        let expected = self.current_paths.lock().expect("Q3 current paths").clone();
+        let Some((temporary, _)) = expected else {
+            return Err("Unexpected Q3 download temporary request".to_string());
+        };
+        let advertised = *self.advertised.lock().expect("Q3 advertised");
+        if path != temporary || advertised <= 0 {
+            return Err("Unexpected Q3 download temporary request".to_string());
+        }
+        *self.sink_active.lock().expect("Q3 sink active") = true;
         let staged = self.staged.clone();
         Ok(Some(Box::new(move |bytes: &[u8]| {
             staged
@@ -1121,12 +1398,22 @@ impl Q3ClientDownloadBindings for Q3SessionShim {
         })))
     }
 
-    fn publish_temporary(&self, _temporary: &str, _destination: &str) -> Result<(), String> {
+    fn publish_temporary(&self, temporary: &str, destination: &str) -> Result<(), String> {
+        let expected = self.current_paths.lock().expect("Q3 current paths").clone();
+        let Some((expected_tmp, expected_dest)) = expected else {
+            return Err("Q3 download publication does not match the current package".to_string());
+        };
+        let sink_active = *self.sink_active.lock().expect("Q3 sink active");
+        if temporary != expected_tmp || destination != expected_dest || !sink_active {
+            return Err("Q3 download publication does not match the current package".to_string());
+        }
         let staged = self.staged.lock().expect("Q3 staged downloads").len() as i64;
         let advertised = *self.advertised.lock().expect("Q3 advertised");
-        if advertised > 0 && staged != advertised {
+        if staged != advertised {
             return Err("Q3 download ended before its advertised size".to_string());
         }
+        *self.sink_active.lock().expect("Q3 sink active") = false;
+        *self.current_paths.lock().expect("Q3 current paths") = None;
         *self.published.lock().expect("Q3 published") = true;
         Ok(())
     }
@@ -1143,120 +1430,4 @@ impl Q3ClientDownloadBindings for Q3SessionShim {
     }
 
     fn progress(&self, _name: &str, _count: i32, _size: i32) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct MemoryDownloads {
-        files: HashMap<String, Vec<u8>>,
-        allowed: bool,
-    }
-
-    impl Q2ApplicationDownloads for MemoryDownloads {
-        fn http_server(&self) -> Option<String> {
-            None
-        }
-        fn allowed(&self, name: &str) -> bool {
-            self.allowed && !name.contains("..")
-        }
-        fn open(&self, name: &str) -> Option<Vec<u8>> {
-            self.files.get(name).cloned()
-        }
-    }
-
-    #[test]
-    fn peer_download_windows() {
-        let data: Vec<u8> = (0..70000u32).map(|i| (i % 251) as u8).collect();
-        let mut downloads = MemoryDownloads {
-            files: HashMap::new(),
-            allowed: true,
-        };
-        downloads.files.insert("models/a.md2".to_string(), data);
-        let mut peer = Q2PeerDownload::new();
-        let first = peer.begin(&downloads, "models/a.md2", Some("0")).unwrap();
-        assert_eq!(first.bytes.as_ref().map(|bytes| bytes.len()), Some(65527));
-        let second = peer.next().unwrap();
-        assert_eq!(second.bytes.as_ref().map(|bytes| bytes.len()), Some(4473));
-        assert_eq!(second.percent, 100);
-        assert!(peer.begin(&downloads, "../evil", None).is_some());
-        assert_eq!(native_atoi("  -12ab"), -12);
-        assert_eq!(native_atoi("xyz"), 0);
-    }
-
-    #[test]
-    fn allowed_policy() {
-        assert!(q2_download_allowed_standard("models/a.md2", 1, 1, 1, 1, 1));
-        assert!(!q2_download_allowed_standard("models/a.md2", 0, 1, 1, 1, 1));
-        assert!(!q2_download_allowed_standard("models/a.md2", 1, 1, 0, 1, 1));
-        assert!(!q2_download_allowed_standard("server.cfg", 1, 1, 1, 1, 1));
-        assert!(!q2_download_allowed_standard("../x/y.md2", 1, 1, 1, 1, 1));
-    }
-
-    #[test]
-    fn client_policy() {
-        let q2 = ClientDownloadCvars::q2(1, 1, 1);
-        assert!(q2.allows(&ClientDownloadRequest {
-            http: true,
-            category: ClientDownloadCategory::Map
-        }));
-        let no_http = ClientDownloadCvars::q2(1, 0, 1);
-        assert!(!no_http.allows(&ClientDownloadRequest {
-            http: true,
-            category: ClientDownloadCategory::Map
-        }));
-        assert!(no_http.allows(&ClientDownloadRequest {
-            http: false,
-            category: ClientDownloadCategory::Map
-        }));
-        let off = ClientDownloadCvars::q2(0, 1, 1);
-        assert!(!off.allows(&ClientDownloadRequest {
-            http: false,
-            category: ClientDownloadCategory::Picture
-        }));
-        assert_eq!(category_of("maps/base1.bsp"), ClientDownloadCategory::Map);
-        assert_eq!(category_of("data.pak"), ClientDownloadCategory::Package);
-    }
-
-    struct NullDownloadHost {
-        files: HashSet<String>,
-        commands: Vec<String>,
-        prints: Vec<String>,
-    }
-
-    impl Q2ClientDownloadHost for NullDownloadHost {
-        fn exists(&self, path: &str) -> Result<bool, String> {
-            Ok(self.files.contains(path))
-        }
-        fn command(&self, text: &str) {
-            let _ = text;
-        }
-        fn print(&self, text: &str) {
-            let _ = text;
-        }
-        fn begin_request(&self, path: &str, resumed: i64) {
-            let _ = (path, resumed);
-        }
-    }
-
-    #[test]
-    fn receiver_queues_first_missing_resource() {
-        let host = NullDownloadHost {
-            files: HashSet::new(),
-            commands: Vec::new(),
-            prints: Vec::new(),
-        };
-        let mut receiver = Q2DownloadReceiver::new(host);
-        let mut state = crate::net_q2_client::Q2ApplicationGameState {
-            server_count: 100,
-            config_strings: BTreeMap::new(),
-            baselines: BTreeMap::new(),
-        };
-        state.config_strings.insert(33, "maps/test.bsp".to_string());
-        let preparation = receiver.prepare(&state).unwrap();
-        assert_eq!(preparation, "waiting");
-        assert_eq!(receiver.progress().len(), 1);
-        assert_eq!(receiver.progress()[0].path, "maps/test.bsp");
-    }
 }

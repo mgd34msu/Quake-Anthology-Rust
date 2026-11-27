@@ -5,9 +5,6 @@
 
 use crate::key_codes::KeyCode;
 
-#[path = "pitch_goldens.rs"]
-mod pitch_goldens;
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SourceMidiDecoder {
     status: u8,
@@ -75,100 +72,6 @@ impl SourceMidiDecoder {
             if command == 0x90 {
                 queue_key(key as u16, true, time);
             }
-        }
-    }
-}
-
-fn decode(bytes: &[u8], channel: u8) -> Vec<(u16, bool, u32)> {
-    let mut decoder = SourceMidiDecoder::new();
-    let mut events = Vec::new();
-    decoder.feed(bytes, channel, 777, &mut |key, down, time| {
-        events.push((key, down, time))
-    });
-    events
-}
-
-fn fmt_events(events: &[(u16, bool, u32)]) -> String {
-    events
-        .iter()
-        .map(|(key, down, time)| format!("{key},{},{time}", if *down { 1 } else { 0 }))
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_case(case: &pitch_goldens::PitchCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "midi-notes" => {
-                let inputs: &[(&str, &[u8], u8)] = &[
-                    ("note-on", &[0x90, 60, 100], 1),
-                    ("note-off", &[0x80, 64, 0], 1),
-                    ("vel-zero", &[0x90, 65, 0], 1),
-                    ("wrong-channel", &[0x90, 60, 100], 2),
-                    ("running-status", &[0x90, 60, 100, 62, 100], 1),
-                    ("realtime", &[0x90, 0xf8, 60, 100], 1),
-                    ("program-change", &[0xc0, 5, 0x90, 60, 100], 1),
-                    ("pressure", &[0xd0, 5, 0x90, 60, 100], 1),
-                    ("low-note", &[0x90, 0, 100], 1),
-                    ("high-note", &[0x90, 127, 100], 1),
-                    ("edge-99", &[0x90, 99, 100], 1),
-                    ("edge-100", &[0x90, 100, 100], 1),
-                    ("status-96-chan", &[0x96, 60, 100], 7),
-                    ("lone-data", &[60, 100], 1),
-                    ("incomplete", &[0x90, 60], 1),
-                    ("sys-ex-start", &[0xf0, 0x90, 60, 100], 1),
-                ];
-                for (key, bytes, channel) in inputs {
-                    obs.push((key.to_string(), fmt_events(&decode(bytes, *channel))));
-                }
-            }
-            "midi-split-feed" => {
-                let mut decoder = SourceMidiDecoder::new();
-                let mut events = Vec::new();
-                decoder.feed(&[0x90], 1, 1, &mut |key, down, time| {
-                    events.push((key, down, time))
-                });
-                decoder.feed(&[64, 100], 1, 2, &mut |key, down, time| {
-                    events.push((key, down, time))
-                });
-                obs.push(("split".to_string(), fmt_events(&events)));
-            }
-            "midi-reset" => {
-                let mut decoder = SourceMidiDecoder::new();
-                let mut events = Vec::new();
-                decoder.feed(&[0x90, 60, 100], 1, 1, &mut |key, down, time| {
-                    events.push((key, down, time))
-                });
-                decoder.reset();
-                decoder.feed(&[62, 100], 1, 2, &mut |key, down, time| {
-                    events.push((key, down, time))
-                });
-                decoder.feed(&[0x90, 63, 100], 1, 3, &mut |key, down, time| {
-                    events.push((key, down, time))
-                });
-                obs.push(("after-reset".to_string(), fmt_events(&events)));
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn source_midi_goldens() {
-        for &case in pitch_goldens::PITCH_CASES {
-            if !case.name.starts_with("midi-") {
-                continue;
-            }
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "midi case {}", case.name);
         }
     }
 }

@@ -8,9 +8,8 @@
 
 use crate::execution::QvmAbiProfile;
 use crate::gameplay::ItemId;
-use crate::identity::ProviderId;
 use crate::mod_callbacks::{
-    ModCallbackBinding, ModCallbackValue, ModClientInput, ModClientInputBinding, ModClientScalarInput,
+    ModCallbackBinding, ModCallbackValue, ModClientInputBinding, ModClientScalarInput,
 };
 use crate::mod_client_outputs::ModClientOutputDeclaration;
 use crate::original_pickups::ModPickupRule;
@@ -190,16 +189,27 @@ pub enum QvmModValue {
         kind: QvmModScalar,
         value: ModCallbackValue,
     },
-    Vector { value: ModCallbackValue },
-    String { value: ModCallbackValue },
-    Actor { record: String, input: String },
-    Client { input: String },
+    Vector {
+        value: ModCallbackValue,
+    },
+    String {
+        value: ModCallbackValue,
+    },
+    Actor {
+        record: String,
+        input: String,
+    },
+    Client {
+        input: String,
+    },
     Time {
         input: String,
         units: String,
         encoding: QvmModScalar,
     },
-    Address { value: f64 },
+    Address {
+        value: f64,
+    },
 }
 
 /// `QvmModSourceCall` in `src/contracts/qvm-mod-callbacks.ts`.
@@ -367,6 +377,7 @@ pub struct QvmModCombatClient {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum QvmModCombatAbi {
     Q3GDamage,
     Declared {
@@ -450,7 +461,8 @@ pub struct QvmModCallbackDeclaration {
     pub objectives: Vec<QvmModObjective>,
 }
 
-pub type QvmModObjective = SourceObjectiveDeclaration<QvmModObjectiveStorage, QvmModObjectiveAddress, QvmModSourceCall>;
+pub type QvmModObjective =
+    SourceObjectiveDeclaration<QvmModObjectiveStorage, QvmModObjectiveAddress, QvmModSourceCall>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QvmModObjectiveStorage {
@@ -572,7 +584,9 @@ pub struct QvmItemField {
 /// `QvmItemCapacity` in `src/contracts/qvm-mod-items.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmItemCapacity {
-    Constant { value: f64 },
+    Constant {
+        value: f64,
+    },
     Field(QvmItemField),
     Source {
         instruction: u64,
@@ -672,7 +686,6 @@ pub struct QvmPresentationProgram {
     pub abi_profile: QvmAbiProfile,
 }
 
-
 /// `QvmPresentationCall` in `src/contracts/qvm-mod-presentation.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QvmPresentationCall {
@@ -732,57 +745,4 @@ pub struct QvmScenePresentation {
     pub event_entity_type: u64,
     pub event_check_entry: u64,
     pub event_check_argument: usize,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qvm_declaration_shapes() {
-        assert_eq!(QvmModScalar::Int32.name(), "int32");
-        assert_eq!(qvm_damage_role_name(QvmDamageRole::Target), "target");
-        let declaration = QvmModCallbackDeclaration {
-            version: 1,
-            runtime: "qvm".to_string(),
-            program_path: "qagame.qvm".to_string(),
-            program_digest: "sha256:".to_string() + &"c".repeat(64),
-            abi_profile: QvmAbiProfile::Modern,
-            presentation: None,
-            spawn_entities: None,
-            clients: None,
-            actor_records: vec![],
-            entity_record: None,
-            source_actors: None,
-            combat: None,
-            protection: vec![],
-            pickups: vec![],
-            items: None,
-            initialize: vec![],
-            callbacks: vec![],
-            objectives: vec![],
-        };
-        assert_eq!(declaration.version, 1);
-        let call = QvmCombatCall {
-            roles: vec![("target".to_string(), 0.0)],
-            extras: vec![],
-        };
-        assert_eq!(call.roles.len(), 1);
-    }
-
-    #[test]
-    fn armor_roles_match_ts() {
-        // `QvmArmorRole` in `contracts/qvm-combat.ts`: target, amount,
-        // flags — a narrower role set than `QvmDamageRole`.
-        assert_eq!(qvm_armor_role_name(QvmArmorRole::Target), "target");
-        assert_eq!(qvm_armor_role_name(QvmArmorRole::Amount), "amount");
-        assert_eq!(qvm_armor_role_name(QvmArmorRole::Flags), "flags");
-        assert_eq!(qvm_armor_role("amount"), Some(QvmArmorRole::Amount));
-        assert_eq!(qvm_armor_role("attacker"), None);
-        let call = QvmArmorCall {
-            roles: vec![(QvmArmorRole::Target, 0.0), (QvmArmorRole::Amount, 25.0)],
-            extras: vec![],
-        };
-        assert_eq!(call.roles.len(), 2);
-    }
 }

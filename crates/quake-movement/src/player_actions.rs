@@ -3,6 +3,8 @@
 //! Pure core of `src/movement/q1/player-actions.ts` (`q1PlayerJump`).
 //! The trace-dependent water-jump half is deferred with its callers.
 
+use quake_contracts::movement::Q1MovementState;
+
 /// Q1 movement flags (`src/movement/q1/types.ts`).
 pub const Q1_FLAG_ONGROUND: u32 = 512;
 pub const Q1_FLAG_WATERJUMP: u32 = 2048;
@@ -18,6 +20,13 @@ pub enum JumpAction {
     None,
     Jump,
     Swim,
+}
+
+/// Port of `Q1JumpResult`: `q1PlayerJump`'s resulting state and action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Q1JumpResult {
+    pub state: Q1MovementState,
+    pub action: JumpAction,
 }
 
 /// Port of `q1PlayerJump`: swim kick in deep water, ground jump on
@@ -61,6 +70,9 @@ pub struct WaterTrace {
 /// `q1CheckWaterJump` decision core: the traces themselves are supplied by
 /// the caller (scene traces in the live host). `bounds_max_z` is the
 /// state bounds max z; `time` is the frame time in seconds.
+/// Returns `Some((flags, velocity, direction, teleport_time_override))`,
+/// where `teleport_time_override` is `None` if `high_fraction != 1.0` so
+/// active `teleport_time` is not clobbered (matching `client.qc:874-888`).
 pub fn q1_check_water_jump(
     flags: u32,
     velocity: [f32; 3],
@@ -69,78 +81,23 @@ pub fn q1_check_water_jump(
     high_fraction: f32,
     bounds_max_z: f32,
     time: f64,
-) -> Option<(u32, [f32; 3], [f32; 3], f64)> {
+) -> Option<(u32, [f32; 3], [f32; 3], Option<f64>)> {
     if low_fraction == 1.0 {
         return None;
     }
-    let direction = [-50.0 * low_plane[0], -50.0 * low_plane[1], -50.0 * low_plane[2]];
+    let direction = [
+        -50.0 * low_plane[0],
+        -50.0 * low_plane[1],
+        -50.0 * low_plane[2],
+    ];
     if high_fraction != 1.0 {
-        return Some((flags, velocity, direction, 0.0));
+        return Some((flags, velocity, direction, None));
     }
     let _ = bounds_max_z;
     Some((
         (flags | Q1_FLAG_WATERJUMP) & !Q1_FLAG_JUMPRELEASED,
         [velocity[0], velocity[1], 225.0],
         direction,
-        time + 2.0,
+        Some(time + 2.0),
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn waterjump_blocks_jump() {
-        let (flags, z, action) =
-            q1_player_jump(Q1_FLAG_ONGROUND | Q1_FLAG_JUMPRELEASED | Q1_FLAG_WATERJUMP, 0, 0, 5.0);
-        assert_eq!(action, JumpAction::None);
-        assert_eq!(flags, Q1_FLAG_ONGROUND | Q1_FLAG_JUMPRELEASED | Q1_FLAG_WATERJUMP);
-        assert_eq!(z, 5.0);
-    }
-
-    #[test]
-    fn swim_velocities() {
-        assert_eq!(
-            q1_player_jump(0, 2, Q1_CONTENTS_WATER, 0.0),
-            (0, 100.0, JumpAction::Swim)
-        );
-        assert_eq!(
-            q1_player_jump(0, 3, Q1_CONTENTS_SLIME, 0.0),
-            (0, 80.0, JumpAction::Swim)
-        );
-        assert_eq!(q1_player_jump(0, 2, -5, 0.0), (0, 50.0, JumpAction::Swim));
-        assert_eq!(q1_player_jump(0, 1, Q1_CONTENTS_WATER, 7.0).2, JumpAction::None);
-    }
-
-    #[test]
-    fn jump_clears_flags_and_adds_270() {
-        let (flags, z, action) = q1_player_jump(Q1_FLAG_ONGROUND | Q1_FLAG_JUMPRELEASED, 0, 0, 10.0);
-        assert_eq!(action, JumpAction::Jump);
-        assert_eq!(flags, 0);
-        assert_eq!(z, 280.0);
-        assert_eq!(q1_player_jump(Q1_FLAG_ONGROUND, 0, 0, 10.0).2, JumpAction::None);
-        assert_eq!(q1_player_jump(0, 0, 0, 10.0).2, JumpAction::None);
-    }
-}
-
-#[cfg(test)]
-mod water_jump_tests {
-    use super::*;
-
-    #[test]
-    fn decisions_follow_traces() {
-        // Low trace clear: no action.
-        assert_eq!(q1_check_water_jump(0, [0.0, 0.0, 0.0], 1.0, [0.0, 0.0, 1.0], 1.0, 64.0, 1.0), None);
-        // High trace hit: direction only, no state change.
-        let out = q1_check_water_jump(0, [1.0, 2.0, 3.0], 0.5, [1.0, 0.0, 0.0], 0.9, 64.0, 1.0).unwrap();
-        assert_eq!(out.0, 0);
-        assert_eq!(out.1, [1.0, 2.0, 3.0]);
-        assert_eq!(out.2, [-50.0, 0.0, 0.0]);
-        // Both traces hit: the 225 impulse with waterjump flags set.
-        let out = q1_check_water_jump(0, [1.0, 2.0, 3.0], 0.5, [0.0, 1.0, 0.0], 1.0, 64.0, 1.0).unwrap();
-        assert_eq!(out.0, Q1_FLAG_WATERJUMP);
-        assert_eq!(out.1, [1.0, 2.0, 225.0]);
-        assert_eq!(out.3, 3.0);
-    }
 }

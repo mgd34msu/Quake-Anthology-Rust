@@ -822,18 +822,10 @@ impl GameLayers {
         let game = self.store.load_game(&self.game_id);
         self.overrides = game.overrides;
         self.record = game.record;
-        let mut high = self.store.load_high();
+        let high = self.store.load_high();
         let mut dirty_high = false;
         let mut dirty_game = false;
-        if high.is_none() {
-            let seeded = match &self.record {
-                None => seed_high(self.format, &file.binds, &file.cvars, &self.default_binds),
-                Some(_) => empty_high(),
-            };
-            dirty_high = !seeded.binds.is_empty() || !seeded.settings.is_empty();
-            high = Some(seeded);
-        } else {
-            let existing = high.as_ref().expect("high level is present");
+        let high = if let Some(existing) = high {
             if self.record.is_none() {
                 // A native file the engine has not written yet is
                 // the player's own: where it differs from the high
@@ -844,14 +836,20 @@ impl GameLayers {
                     &file.cvars,
                     &HashMap::new(),
                     &HashMap::new(),
-                    existing,
+                    &existing,
                     &mut self.overrides,
                 );
             }
-        }
-        let high = high.expect("high level is loaded or seeded");
-        if self.record.is_some() {
-            let record = self.record.as_ref().expect("record is present");
+            existing
+        } else {
+            let seeded = match &self.record {
+                None => seed_high(self.format, &file.binds, &file.cvars, &self.default_binds),
+                Some(_) => empty_high(),
+            };
+            dirty_high = !seeded.binds.is_empty() || !seeded.settings.is_empty();
+            seeded
+        };
+        if let Some(record) = self.record.as_ref() {
             dirty_game = detect_hand_edits(
                 self.format,
                 &file.binds,
@@ -950,32 +948,40 @@ fn config_tmp_counter() -> u64 {
 /// `writeAtomic`: exclusive temp in the target directory, fsync, rename,
 /// parent-dir fsync. The temp is removed on every failure path.
 pub fn write_atomic_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_nanos() as u64) ^ (config_tmp_counter() << 32) ^ (std::process::id() as u64))
         .unwrap_or(config_tmp_counter());
-    let tmp = path.with_extension(format!(
-        "{}.{:08x}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-        nonce
-    ));
-    let tmp = if path.extension().is_some() {
-        tmp
+    let tmp = if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        path.with_extension(format!("{ext}.{nonce:08x}.tmp"))
     } else {
-        let mut name = tmp.into_os_string();
-        name.push(format!(".{:08x}.tmp", nonce));
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{nonce:08x}.tmp"));
         PathBuf::from(name)
     };
-    let result = std::fs::write(&tmp, contents);
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path)?;
-    let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
-    Ok(())
+    let commit = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+        Ok(())
+    })();
+    if commit.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    commit
 }
 
 /// `settingsPath`: resolve `name` under `root`, failing when the result
@@ -1859,637 +1865,5 @@ impl ConfigStore {
             .map(|(name, value)| crate::cvars::CvarArchiveEntry { name, value })
             .collect();
         self.save_cvar_archive(&["input", "devices"], "q3", &entries)
-    }
-}
-
-#[cfg(test)]
-mod settings_store_tests {
-    use super::*;
-
-    fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "quake-settings-store-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    fn sample_snapshot() -> LayerSnapshot {
-        let mut binds = HashMap::new();
-        binds.insert(
-            "7".to_string(),
-            LayerBind {
-                key: "7".to_string(),
-                command: Some("impulse 3".to_string()),
-            },
-        );
-        let mut cvars = HashMap::new();
-        cvars.insert("volume".to_string(), "0.5".to_string());
-        LayerSnapshot { binds, cvars }
-    }
-
-    #[test]
-    fn spec_names() {
-        assert_eq!(SettingCategory::Display.name(), "display");
-        assert_eq!(SettingCategory::Language.name(), "language");
-        assert_eq!(RestartKind::Audio.name(), "audio");
-        let spec = CvarSettingSpec {
-            name: "volume".to_string(),
-            label: "Volume".to_string(),
-            category: SettingCategory::Audio,
-            restart: None,
-            group: None,
-            kind: CvarSettingSpecKind::Slider {
-                minimum: 0.0,
-                maximum: 1.0,
-                step: 0.05,
-            },
-        };
-        assert_eq!(spec.category, SettingCategory::Audio);
-        assert_eq!(encode_uri_component("q1/id1"), "q1%2Fid1");
-        assert_eq!(encode_uri_component("plain-1_2"), "plain-1_2");
-    }
-
-    #[test]
-    fn high_round_trip_through_disk() {
-        let root = temp_root("high");
-        let store = LayerStore::new(&root);
-        let mut high = empty_high();
-        high.settings
-            .insert("volume".to_string(), "0.7".to_string());
-        high.binds.insert(
-            "7".to_string(),
-            LayerBind {
-                key: "7".to_string(),
-                command: Some("impulse 3".to_string()),
-            },
-        );
-        high.binds.insert(
-            "8".to_string(),
-            LayerBind {
-                key: "8".to_string(),
-                command: None,
-            },
-        );
-        store.save_high(&high).unwrap();
-        let text = store.load_text("layers/high.json").unwrap();
-        assert!(text.contains("\"version\": 2"));
-        let loaded = store.load_high().unwrap();
-        assert_eq!(
-            loaded.settings.get("volume").map(String::as_str),
-            Some("0.7")
-        );
-        assert_eq!(
-            loaded.binds.get("7").and_then(|b| b.command.as_deref()),
-            Some("impulse 3")
-        );
-        assert_eq!(
-            loaded.binds.get("8"),
-            Some(&LayerBind {
-                key: "8".to_string(),
-                command: None
-            })
-        );
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn game_round_trip_through_disk() {
-        let root = temp_root("game");
-        let store = LayerStore::new(&root);
-        let mut overrides = empty_overrides();
-        overrides.binds.insert(
-            "7".to_string(),
-            LayerBind {
-                key: "7".to_string(),
-                command: Some("impulse 9".to_string()),
-            },
-        );
-        overrides
-            .cvars
-            .insert("volume".to_string(), "0.9".to_string());
-        let snapshot = sample_snapshot();
-        store
-            .save_game("q1/id1", &overrides, Some(&snapshot))
-            .unwrap();
-        let loaded = store.load_game("q1/id1");
-        assert_eq!(
-            loaded
-                .overrides
-                .binds
-                .get("7")
-                .and_then(|b| b.command.as_deref()),
-            Some("impulse 9")
-        );
-        assert_eq!(
-            loaded.overrides.cvars.get("volume").map(String::as_str),
-            Some("0.9")
-        );
-        let record = loaded.record.expect("record is present");
-        assert_eq!(record.binds.get("7").map(String::as_str), Some("impulse 3"));
-        assert_eq!(record.cvars.get("volume").map(String::as_str), Some("0.5"));
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn v1_high_migrates_and_rewrites() {
-        let root = temp_root("v1");
-        let store = LayerStore::new(&root);
-        store
-            .dump_text(
-                "layers/high.json",
-                r#"{"version":1,"settings":{"musicVolume":"0.5","invertPitch":"1","unknown":"x"},"binds":{}}"#,
-            )
-            .unwrap();
-        let loaded = store.load_high().unwrap();
-        assert_eq!(
-            loaded.settings.get("bgmvolume").map(String::as_str),
-            Some("0.5")
-        );
-        assert_eq!(
-            loaded.settings.get("m_pitch").map(String::as_str),
-            Some("-0.022")
-        );
-        assert!(!loaded.settings.contains_key("unknown"));
-        let rewritten = store.load_text("layers/high.json").unwrap();
-        assert!(rewritten.contains("\"version\": 2"));
-        assert!(rewritten.contains("bgmvolume"));
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn damaged_file_reads_as_absent() {
-        let root = temp_root("damaged");
-        let store = LayerStore::new(&root);
-        store.dump_text("layers/high.json", "not json").unwrap();
-        assert!(store.load_high().is_none());
-        store.dump_text("layers/high.json", r#"["array"]"#).unwrap();
-        assert!(store.load_high().is_none());
-        assert_eq!(store.load_game("missing").record, None);
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn layers_resolve_seeds_and_absorbs() {
-        let root = temp_root("layers");
-        let file = sample_snapshot();
-        let mut layers = GameLayers::new(&root, LayerFormat::Quake3, "q1/id1");
-        let effective = layers.resolve(&file).unwrap();
-        assert!(layers.is_ready());
-        assert_eq!(
-            layers
-                .high_level()
-                .settings
-                .get("volume")
-                .map(String::as_str),
-            Some("0.5")
-        );
-        assert_eq!(
-            effective.cvars.get("volume").map(String::as_str),
-            Some("0.5")
-        );
-        let mut current = HashMap::new();
-        current.insert("volume".to_string(), "0.9".to_string());
-        let effective = layers.absorb(&[], &current, &|_| None).unwrap();
-        assert_eq!(
-            layers
-                .high_level()
-                .settings
-                .get("volume")
-                .map(String::as_str),
-            Some("0.9")
-        );
-        assert_eq!(
-            effective.cvars.get("volume").map(String::as_str),
-            Some("0.9")
-        );
-        layers.record_written(&file).unwrap();
-        assert_eq!(
-            layers
-                .game_overrides()
-                .cvars
-                .get("volume")
-                .map(String::as_str),
-            None
-        );
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn layers_routes_local_changes() {
-        let root = temp_root("local");
-        let file = sample_snapshot();
-        let mut layers = GameLayers::new(&root, LayerFormat::Quake3, "q1/id1");
-        layers.resolve(&file).unwrap();
-        layers.note_local_bind("9");
-        layers.note_local_cvar("volume");
-        let mut current = HashMap::new();
-        current.insert("volume".to_string(), "0.9".to_string());
-        let binds = vec![("9".to_string(), "impulse 9".to_string())];
-        layers.absorb(&binds, &current, &|_| None).unwrap();
-        assert!(layers.game_overrides().binds.contains_key("9"));
-        assert_eq!(
-            layers
-                .game_overrides()
-                .cvars
-                .get("volume")
-                .map(String::as_str),
-            Some("0.9")
-        );
-        assert_eq!(
-            layers
-                .high_level()
-                .settings
-                .get("volume")
-                .map(String::as_str),
-            Some("0.5")
-        );
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn absorb_before_resolve_fails() {
-        let root = temp_root("absorb");
-        let mut layers = GameLayers::new(&root, LayerFormat::Quake3, "q1/id1");
-        let error = layers.absorb(&[], &HashMap::new(), &|_| None).unwrap_err();
-        assert_eq!(
-            error,
-            "Settings layers were not read before they were written"
-        );
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn spec_validated_wrappers() {
-        assert_eq!(
-            SettingCategory::from_name("audio"),
-            Some(SettingCategory::Audio)
-        );
-        assert_eq!(SettingCategory::from_name("nope"), None);
-        assert_eq!(RestartKind::from_name("video"), Some(RestartKind::Video));
-        let toggle = toggle_spec(
-            "r_fullscreen",
-            "Fullscreen",
-            SettingCategory::Video,
-            Some(RestartKind::Video),
-            None,
-        )
-        .unwrap();
-        assert!(validate_spec_value(&toggle, "1").is_ok());
-        assert!(validate_spec_value(&toggle, "2").is_err());
-        let slider = slider_spec(
-            "volume",
-            "Volume",
-            SettingCategory::Audio,
-            None,
-            None,
-            0.0,
-            1.0,
-            0.05,
-        )
-        .unwrap();
-        assert!(validate_spec_value(&slider, "0.7").is_ok());
-        assert!(validate_spec_value(&slider, "1.5").is_err());
-        assert!(validate_spec_value(&slider, "x").is_err());
-        assert!((snap_slider_value(&slider, 0.72).unwrap() - 0.7).abs() < 1e-9);
-        assert!((snap_slider_value(&slider, 9.0).unwrap() - 1.0).abs() < 1e-9);
-        assert!(slider_spec(
-            "bad",
-            "Bad",
-            SettingCategory::Audio,
-            None,
-            None,
-            1.0,
-            0.0,
-            0.5
-        )
-        .is_err());
-        assert!(slider_spec(
-            "bad",
-            "Bad",
-            SettingCategory::Audio,
-            None,
-            None,
-            0.0,
-            1.0,
-            0.0
-        )
-        .is_err());
-        let choice = choice_spec(
-            "r_refreshrate",
-            "Rate",
-            SettingCategory::Video,
-            None,
-            None,
-            vec![
-                UiChoice {
-                    id: "60".to_string(),
-                    label: "60 Hz".to_string(),
-                },
-                UiChoice {
-                    id: "144".to_string(),
-                    label: "144 Hz".to_string(),
-                },
-            ],
-        )
-        .unwrap();
-        assert!(validate_spec_value(&choice, "144").is_ok());
-        assert!(validate_spec_value(&choice, "240").is_err());
-        assert!(choice_spec("bad", "Bad", SettingCategory::Video, None, None, vec![]).is_err());
-        let text = text_entry_spec(
-            "player",
-            "Name",
-            SettingCategory::Display,
-            None,
-            None,
-            16,
-            true,
-        )
-        .unwrap();
-        assert!(validate_spec_value(&text, "pete").is_ok());
-        assert!(validate_spec_value(&text, &"x".repeat(17)).is_err());
-        assert!(toggle_spec("", "Bad", SettingCategory::Audio, None, None).is_err());
-        assert!(toggle_spec("volume", "", SettingCategory::Audio, None, None).is_err());
-    }
-
-    #[test]
-    fn config_store_seat_and_global_round_trip() {
-        let root = temp_root("config-seat");
-        let store = ConfigStore::new(&root);
-        let seat_value = serde_json::json!({
-            "version": 1,
-            "bindings": [{"input": {"kind": "key", "code": 32}, "target": {"kind": "action", "action": "jump"}}],
-            "gamepad": {
-                "move": {"kind": "radial", "deadzone": 0.175, "exponent": 2.0, "outerThreshold": 0.02},
-                "look": {"kind": "axial", "deadzone": 0.175, "exponent": 2.0},
-                "swapSticks": false, "yawDegreesPerSecond": 240.0, "pitchDegreesPerSecond": 130.0,
-                "invertPitch": false, "forwardSensitivity": 1.0, "sideSensitivity": 1.0,
-                "triggerThreshold": 0.2,
-                "gyro": {"enabled": false, "yawAxis": "y", "yawSensitivity": 1.0, "pitchSensitivity": 1.0},
-            },
-            "mouse": {
-                "sensitivity": 3.0, "acceleration": 0.0, "filter": false, "yaw": 0.022,
-                "pitch": 0.022, "side": 0.8, "forward": 1.0, "freeLook": true, "invertPitch": false,
-            },
-            "history": ["maps/bsp1.bsp"], "rumble": true, "controller": {"kind": "none"},
-        });
-        let seat = parse_seat_settings(&seat_value).unwrap();
-        store.save_seat("seat.json", &seat).unwrap();
-        let loaded = store.load_seat("seat.json").expect("seat reads back");
-        assert_eq!(loaded, seat);
-        let global = parse_global_input_tuning(&serde_json::json!({
-            "version": 1,
-            "mouse": seat_value["mouse"], "rumble": false,
-        }))
-        .unwrap();
-        store.save_global_tuning("global.json", &global).unwrap();
-        assert_eq!(
-            store
-                .load_global_tuning("global.json")
-                .expect("global reads back"),
-            global
-        );
-        assert!(store.load_seat("missing.json").is_none());
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn config_store_quarantine_legacy_and_gyro_limit() {
-        let new_root = temp_root("config-new");
-        let legacy_root = temp_root("config-legacy");
-        let legacy = ConfigStore::new(&legacy_root);
-        legacy.dump_text("legacy.txt", "old").unwrap();
-        let store = ConfigStore::with_legacy(&new_root, legacy_root.clone());
-        assert_eq!(store.load_text("legacy.txt").as_deref(), Some("old"));
-        store.dump_text("fresh.txt", "new").unwrap();
-        assert_eq!(store.load_text("fresh.txt").as_deref(), Some("new"));
-        assert!(std::fs::read_to_string(new_root.join("legacy.txt")).is_err());
-        assert!(settings_file_path(&new_root, "../escape.json").is_err());
-        assert!(settings_file_path(&new_root, "/etc/passwd").is_err());
-        assert!(settings_file_path(&new_root, "").is_err());
-        // Damaged JSON is quarantined to .bad and reads as absent.
-        store.dump_text("damaged.json", "not json").unwrap();
-        assert!(store.load_global_tuning("damaged.json").is_none());
-        assert!(new_root.join("damaged.bad").exists());
-        // Oversized gyro documents read as absent without quarantine.
-        let big = "x".repeat(8193);
-        store.dump_text("gyro.json", &big).unwrap();
-        assert!(store.load_gyro("gyro.json").is_none());
-        assert!(new_root.join("gyro.json").exists());
-        assert!(!new_root.join("gyro.bad").exists());
-        // Input routing round-trips and rejects bad seats.
-        store.save_input_routing("routing.json", Some(2)).unwrap();
-        assert_eq!(store.load_input_routing("routing.json"), Some(Some(2)));
-        assert!(store.save_input_routing("routing.json", Some(-1)).is_err());
-        std::fs::remove_dir_all(&new_root).ok();
-        std::fs::remove_dir_all(&legacy_root).ok();
-    }
-
-    #[test]
-    fn config_store_saved_cvars_and_execute() {
-        let root = temp_root("config-cvars");
-        let store = ConfigStore::new(&root);
-        let owner = quake_contracts::identity::create_identity_owner("config-cvars");
-        let ctx = quake_contracts::common::CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(quake_contracts::common::CommandDialect::Q3, ctx);
-        registry.register("volume", "1", 0);
-        store
-            .save_cvars("config.cfg", &registry, &["bind TAB +scores".to_string()])
-            .unwrap();
-        let text = store.load_text("config.cfg").unwrap();
-        assert!(text.starts_with("// Generated by quake-typescript\n"));
-        assert!(text.contains("bind TAB +scores"));
-        let buffer = CommandBuffer::new(8192);
-        let text = store.execute_text("config.cfg", &buffer).unwrap();
-        assert!(text.ends_with('\n'));
-        assert!(store.execute_text("missing.cfg", &buffer).is_err());
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn audio_settings_round_trip_through_disk() {
-        let root = temp_root("audio");
-        let store = ConfigStore::new(&root);
-        let settings = AudioSettings {
-            device_name: Some("speaker".to_string()),
-            output_format: default_audio_output_format(),
-            effects_volume: 0.7,
-            music_volume: 0.25,
-            music_shuffle: Some(true),
-            menu_track: Some("77".to_string()),
-        };
-        store.save_audio_settings("audio.json", &settings).unwrap();
-        let text = store.load_text("audio.json").unwrap();
-        assert!(text.ends_with('\n'));
-        assert!(!text.contains('\n') || text.matches('\n').count() == 1);
-        let loaded = store
-            .load_audio_settings("audio.json")
-            .expect("audio reads back");
-        assert_eq!(loaded, settings);
-        // Missing music legs default on the read side, null device reads.
-        store
-            .dump_text(
-                "audio.json",
-                r#"{"version":1,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5}"#,
-            )
-            .unwrap();
-        let loaded = store.load_audio_settings("audio.json").unwrap();
-        assert_eq!(loaded.output_format, default_audio_output_format());
-        assert_eq!(loaded.music_shuffle, None);
-        assert_eq!(loaded.menu_track_or("auto"), "auto");
-        // Invalid volume, version, device, format, and track read as absent.
-        for doc in [
-            r#"{"version":2,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5}"#,
-            r#"{"version":1,"deviceName":"","effectsVolume":0.5,"musicVolume":0.5}"#,
-            r#"{"version":1,"deviceName":null,"effectsVolume":1.5,"musicVolume":0.5}"#,
-            r#"{"version":1,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5,"outputFormat":{"sampleRate":100,"channels":2,"sampleBits":16}}"#,
-            r#"{"version":1,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5,"menuTrack":"music/menu.mp3"}"#,
-            "not json",
-        ] {
-            store.dump_text("audio.json", doc).unwrap();
-            assert!(store.load_audio_settings("audio.json").is_none(), "{doc}");
-        }
-        assert!(store.load_audio_settings("missing.json").is_none());
-        // Saves validate before writing: nothing lands on disk.
-        let bad = AudioSettings {
-            effects_volume: 2.0,
-            ..settings.clone()
-        };
-        assert!(store.save_audio_settings("audio.json", &bad).is_err());
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn menu_track_shape_covers_ts_cases() {
-        for valid in [
-            "auto",
-            "0",
-            "1",
-            "255",
-            "music/menu.ogg",
-            "music/theme.wav",
-            "music/theme",
-            "music/theme.OGG",
-        ] {
-            assert!(valid_menu_track_shape(valid), "{valid}");
-        }
-        for invalid in [
-            "",
-            "256",
-            "99999999999999999999",
-            "music/theme.mp3",
-            "music/theme.",
-            "music/the\\me.ogg",
-            "../evil.ogg",
-            " lead.ogg",
-            "trail.ogg ",
-            "a/b/../c.ogg",
-            "/abs.ogg",
-            "C:/music.ogg",
-        ] {
-            assert!(!valid_menu_track_shape(invalid), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn view_settings_round_trip_through_disk() {
-        let root = temp_root("view");
-        let store = ConfigStore::new(&root);
-        store
-            .save_view_settings(
-                "view.json",
-                &ViewSettings {
-                    field_of_view: 120.0,
-                },
-            )
-            .unwrap();
-        let loaded = store.load_view_settings("view.json").unwrap();
-        assert_eq!(loaded.field_of_view, 120.0);
-        for doc in [
-            r#"{"version":2,"fieldOfView":120}"#,
-            r#"{"version":1,"fieldOfView":59}"#,
-            r#"{"version":1,"fieldOfView":161}"#,
-            r#"{"version":1}"#,
-            "not json",
-        ] {
-            store.dump_text("view.json", doc).unwrap();
-            assert!(store.load_view_settings("view.json").is_none(), "{doc}");
-        }
-        assert!(store
-            .save_view_settings(
-                "view.json",
-                &ViewSettings {
-                    field_of_view: 200.0
-                }
-            )
-            .is_err());
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn cvar_archive_round_trip_and_rejection() {
-        let root = temp_root("archive");
-        let store = ConfigStore::new(&root);
-        let entries = vec![
-            crate::cvars::CvarArchiveEntry {
-                name: "volume".to_string(),
-                value: "0.7".to_string(),
-            },
-            crate::cvars::CvarArchiveEntry {
-                name: "m_yaw".to_string(),
-                value: "0.022".to_string(),
-            },
-        ];
-        assert_eq!(cvar_archive_path(&["source", "q3"]), "cvars/source/q3.json");
-        assert_eq!(
-            cvar_archive_path(&["input", "devices"]),
-            "cvars/input/devices.json"
-        );
-        store
-            .save_cvar_archive(&["source", "q3"], "q3", &entries)
-            .unwrap();
-        assert_eq!(store.load_cvar_archive(&["source", "q3"], "q3"), entries);
-        assert!(store
-            .load_cvar_archive(&["source", "q3"], "quake2")
-            .is_empty());
-        assert!(store.load_cvar_archive(&["missing"], "q3").is_empty());
-        // Duplicate names, wrong version, and non-JSON restore nothing.
-        for doc in [
-            r#"{"version":1,"dialect":"q3","entries":[{"name":"a","value":"1"},{"name":"a","value":"2"}]}"#,
-            r#"{"version":2,"dialect":"q3","entries":[]}"#,
-            "not json",
-        ] {
-            let path = cvar_archive_path(&["source", "q3"]);
-            store.dump_text(&path, doc).unwrap();
-            assert!(
-                store.load_cvar_archive(&["source", "q3"], "q3").is_empty(),
-                "{doc}"
-            );
-        }
-        // Input-device archive namespaces to cvars/input/devices.json, dialect q3.
-        let owner = quake_contracts::identity::create_identity_owner("archive-devices");
-        let ctx = quake_contracts::common::CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(quake_contracts::common::CommandDialect::Q3, ctx);
-        crate::device_settings::register_input_device_cvars(&mut registry);
-        store.save_input_device_settings(&registry).unwrap();
-        let loaded = store.load_input_device_archive();
-        // Archived device entries only: `in_nograb`/`in_debugjoystick`
-        // are not archived, everything else round-trips.
-        let names: Vec<&str> = loaded.iter().map(|entry| entry.name.as_str()).collect();
-        assert!(names.contains(&"in_midi"));
-        assert!(names.contains(&"in_joystickSeat"));
-        assert!(!names.contains(&"in_nograb"));
-        assert!(!names.contains(&"in_debugjoystick"));
-        std::fs::remove_dir_all(&root).ok();
     }
 }

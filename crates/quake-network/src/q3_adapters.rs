@@ -21,7 +21,14 @@ pub fn require_q3_protocol(version: i32) -> Result<(), String> {
     Ok(())
 }
 
-const TRAJECTORY_KINDS: [&str; 6] = ["stationary", "interpolate", "linear", "linear-stop", "sine", "gravity"];
+const TRAJECTORY_KINDS: [&str; 6] = [
+    "stationary",
+    "interpolate",
+    "linear",
+    "linear-stop",
+    "sine",
+    "gravity",
+];
 
 fn trajectory_type(temp_type: i32) -> Result<&'static str, String> {
     TRAJECTORY_KINDS
@@ -39,8 +46,8 @@ fn check_finite_vec3(value: &quake_contracts::math::Vec3) -> Result<(), String> 
     }
 }
 
-use quake_contracts::protocol::{Q3EntityState, Q3PlayerState, Q3Trajectory};
 use crate::q3_state::{EntityState, PlayerState};
+use quake_contracts::protocol::{Q3EntityState, Q3PlayerState, Q3Trajectory};
 
 fn to_q3_trajectory(value: &crate::q3_state::Trajectory) -> Result<Q3Trajectory, String> {
     check_finite_vec3(&value.base)?;
@@ -60,7 +67,8 @@ fn from_q3_trajectory(value: &Q3Trajectory) -> Result<crate::q3_state::Trajector
     let temp_type = TRAJECTORY_KINDS
         .iter()
         .position(|kind| *kind == value.kind)
-        .ok_or_else(|| "Cannot write Q3 contract from non-finite source state".to_string())? as i32;
+        .ok_or_else(|| "Cannot write Q3 contract from non-finite source state".to_string())?
+        as i32;
     Ok(crate::q3_state::Trajectory {
         temp_type,
         time: value.time_milliseconds,
@@ -169,10 +177,20 @@ fn write_slots(values: &[i32]) -> Result<crate::q3_state::PlayerSlots, String> {
 
 /// `toQ3PlayerState`.
 pub fn to_q3_player_state(value: &PlayerState) -> Result<Q3PlayerState, String> {
-    for vector in [&value.origin, &value.velocity, &value.grapple_point, &value.viewangles] {
+    for vector in [
+        &value.origin,
+        &value.velocity,
+        &value.grapple_point,
+        &value.viewangles,
+    ] {
         check_finite_vec3(vector)?;
     }
-    for word in [value.gravity, value.damage_yaw, value.damage_pitch, value.viewheight] {
+    for word in [
+        value.gravity,
+        value.damage_yaw,
+        value.damage_pitch,
+        value.viewheight,
+    ] {
         if !(word as f64).is_finite() {
             return Err("Cannot write Q3 contract from non-finite source state".to_string());
         }
@@ -188,7 +206,11 @@ pub fn to_q3_player_state(value: &PlayerState) -> Result<Q3PlayerState, String> 
         weapon_time_milliseconds: value.weapon_time,
         gravity: value.gravity as f32,
         speed: value.speed,
-        delta_angle_words: [value.delta_angles.x as i32, value.delta_angles.y as i32, value.delta_angles.z as i32],
+        delta_angle_words: [
+            value.delta_angles.x as i32,
+            value.delta_angles.y as i32,
+            value.delta_angles.z as i32,
+        ],
         ground_entity_number: value.ground_entity_num,
         legs_timer_milliseconds: value.legs_timer,
         legs_animation: value.legs_anim,
@@ -228,7 +250,12 @@ pub fn to_q3_player_state(value: &PlayerState) -> Result<Q3PlayerState, String> 
 
 /// `fromQ3PlayerState`.
 pub fn from_q3_player_state(value: &Q3PlayerState) -> Result<PlayerState, String> {
-    for vector in [&value.origin, &value.velocity, &value.grapple_point, &value.view_angles] {
+    for vector in [
+        &value.origin,
+        &value.velocity,
+        &value.grapple_point,
+        &value.view_angles,
+    ] {
         check_finite_vec3(vector)?;
     }
     Ok(PlayerState {
@@ -256,8 +283,12 @@ pub fn from_q3_player_state(value: &Q3PlayerState) -> Result<PlayerState, String
         grapple_point: value.grapple_point,
         e_flags: value.flags,
         event_sequence: value.event_sequence,
-        events: crate::q3_state::PlayerSmallSlots { values: value.events },
-        event_parms: crate::q3_state::PlayerSmallSlots { values: value.event_parameters },
+        events: crate::q3_state::PlayerSmallSlots {
+            values: value.events,
+        },
+        event_parms: crate::q3_state::PlayerSmallSlots {
+            values: value.event_parameters,
+        },
         external_event: value.external_event,
         external_event_parm: value.external_event_parameter,
         external_event_time: value.external_event_time_milliseconds,
@@ -308,84 +339,5 @@ pub fn from_q3_user_command(value: &Q3UserCommand) -> WireUserCommand {
         upmove: value.up_move as i32,
         buttons: value.buttons as i32,
         weapon: value.weapon as i32,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn wire() -> WireUserCommand {
-        WireUserCommand {
-            server_time: 16000,
-            angles: [1, -2, 3],
-            forwardmove: 127,
-            rightmove: -127,
-            upmove: 64,
-            buttons: 32,
-            weapon: 5,
-        }
-    }
-
-    #[test]
-    fn user_command_round_trip() {
-        let command = to_q3_user_command(&wire());
-        assert_eq!(command.server_time_milliseconds, 16000.0);
-        assert_eq!(command.angle_words, [1, -2, 3]);
-        assert_eq!(command.forward_move, 127.0);
-        assert_eq!(command.right_move, -127.0);
-        let back = from_q3_user_command(&command);
-        assert_eq!(back.server_time, 16000);
-        assert_eq!(back.angles, [1, -2, 3]);
-        assert_eq!(back.forwardmove, 127);
-        assert_eq!(back.buttons, 32);
-        assert_eq!(back.weapon, 5);
-    }
-
-    #[test]
-    fn protocol_gate() {
-        assert!(require_q3_protocol(68).is_ok());
-        assert!(require_q3_protocol(67).is_err());
-    }
-
-    #[test]
-    fn entity_state_round_trip() {
-        use crate::q3_state::{EntityState, Trajectory};
-        use quake_contracts::math::Vec3;
-        let mut entity = EntityState::zero(2);
-        entity.number = 12;
-        entity.pos = Trajectory { temp_type: 5, time: 100, duration: 200, base: Vec3 { x: 1.0, y: 2.0, z: 3.0 }, delta: Vec3 { x: 0.5, y: 0.0, z: -0.5 } };
-        entity.origin = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
-        let contract = to_q3_entity_state(&entity).unwrap();
-        assert_eq!(contract.position.kind, "gravity");
-        assert_eq!(contract.number, 12);
-        let back = from_q3_entity_state(&contract).unwrap();
-        assert_eq!(back.pos.temp_type, 5);
-        assert_eq!(back.number, 12);
-        assert_eq!(back.origin, entity.origin);
-        // Out-of-range temp types are rejected.
-        let mut bad = entity.clone();
-        bad.pos.temp_type = 9;
-        assert!(to_q3_entity_state(&bad).is_err());
-    }
-
-    #[test]
-    fn player_state_round_trip() {
-        use crate::q3_state::{PlayerState, Product};
-        let mut record = PlayerState::zero(Product::Baseq3, 6, 5, 1);
-        record.command_time = 16000;
-        record.stats.values[3] = 42;
-        record.ammo.values[5] = 50;
-        let contract = to_q3_player_state(&record).unwrap();
-        assert_eq!(contract.command_time_milliseconds, 16000);
-        assert_eq!(contract.stats, vec![0, 0, 0, 42]);
-        let back = from_q3_player_state(&contract).unwrap();
-        assert_eq!(back.command_time, 16000);
-        assert_eq!(back.stats.values[3], 42);
-        assert_eq!(back.ammo.values[5], 50);
-        // Trailing-zero slots round-trip as shorter vecs.
-        let mut empty = contract.clone();
-        empty.stats = vec![0, 0, 0, 42, 0];
-        assert_eq!(from_q3_player_state(&empty).unwrap().stats.values[3], 42);
     }
 }

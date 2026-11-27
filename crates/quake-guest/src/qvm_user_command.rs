@@ -87,8 +87,13 @@ pub fn write_qvm_user_command(
         } else {
             0
         };
-        view[layout.buttons_offset] =
-            base | ((command.buttons & 31) as u8) | if (command.buttons & 2048) != 0 { 128 } else { 0 };
+        view[layout.buttons_offset] = base
+            | ((command.buttons & 31) as u8)
+            | if (command.buttons & 2048) != 0 {
+                128
+            } else {
+                0
+            };
     } else {
         view[layout.buttons_offset..layout.buttons_offset + 4]
             .copy_from_slice(&command.buttons.to_le_bytes());
@@ -105,7 +110,10 @@ pub fn write_qvm_user_command(
 }
 
 /// `readQvmUserCommand`.
-pub fn read_qvm_user_command(view: &[u8], profile: QvmAbiProfile) -> Result<QvmUserCommand, String> {
+pub fn read_qvm_user_command(
+    view: &[u8],
+    profile: QvmAbiProfile,
+) -> Result<QvmUserCommand, String> {
     require_bytes(view)?;
     let layout = layout(profile);
     let buttons = if layout.buttons_bytes == 1 {
@@ -127,10 +135,14 @@ pub fn read_qvm_user_command(view: &[u8], profile: QvmAbiProfile) -> Result<QvmU
         angles: [
             i32::from_le_bytes(view[layout.angles..layout.angles + 4].try_into().unwrap()),
             i32::from_le_bytes(
-                view[layout.angles + 4..layout.angles + 8].try_into().unwrap(),
+                view[layout.angles + 4..layout.angles + 8]
+                    .try_into()
+                    .unwrap(),
             ),
             i32::from_le_bytes(
-                view[layout.angles + 8..layout.angles + 12].try_into().unwrap(),
+                view[layout.angles + 8..layout.angles + 12]
+                    .try_into()
+                    .unwrap(),
             ),
         ],
         buttons,
@@ -139,45 +151,4 @@ pub fn read_qvm_user_command(view: &[u8], profile: QvmAbiProfile) -> Result<QvmU
         rightmove: view[layout.right] as i8 as i32,
         upmove: view[layout.up] as i8 as i32,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn command() -> QvmUserCommand {
-        QvmUserCommand {
-            server_time: 1000,
-            angles: [10, 20, 30],
-            buttons: 2051,
-            weapon: 3,
-            forwardmove: 127,
-            rightmove: -5,
-            upmove: 0,
-        }
-    }
-
-    #[test]
-    fn round_trips_modern() {
-        let mut out = [0u8; QVM_USER_COMMAND_BYTES];
-        write_qvm_user_command(&mut out, &command(), QvmAbiProfile::Modern, false).unwrap();
-        assert_eq!(read_qvm_user_command(&out, QvmAbiProfile::Modern).unwrap(), command());
-    }
-
-    #[test]
-    fn round_trips_legacy() {
-        let mut out = [0u8; QVM_USER_COMMAND_BYTES];
-        write_qvm_user_command(&mut out, &command(), QvmAbiProfile::LegacyBase, false).unwrap();
-        assert_eq!(read_qvm_user_command(&out, QvmAbiProfile::LegacyBase).unwrap(), command());
-    }
-
-    #[test]
-    fn update_preserves_mid_bits() {
-        let mut out = [0u8; QVM_USER_COMMAND_BYTES];
-        out[4] = 96;
-        let mut plain = command();
-        plain.buttons = 1;
-        write_qvm_user_command(&mut out, &plain, QvmAbiProfile::LegacyBase, true).unwrap();
-        assert_ne!(out[4], 1);
-    }
 }

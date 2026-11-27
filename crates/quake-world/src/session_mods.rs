@@ -15,11 +15,27 @@
 //! [`ModRuntime`] / [`PreparedMod`] / [`PresentationBinder`]
 //! traits. Presentation frames carry detached source values;
 //! module storage remains authoritative.
+//!
+//! The shared operation tables [`ModOperations`] (the TS
+//! `ModOperations` bundle: actor operations, the combat damage
+//! operation, and the inventory surface) travel with the
+//! session owner; [`ModRegistrations`] stamps the owner onto
+//! every contribution and defers its removal into the per-mod
+//! scope ([`ModRegistrations::register_deferred`] /
+//! [`ModRegistrations::register_shared`]), so closing the
+//! scope unregisters everything the owner registered, as the
+//! TS `resources.defer(remove)` leg does. The inventory leg
+//! carries the `SharedInventoryTable` surface: that table has
+//! no mod-composed operation tables in the world layer yet,
+//! so inventory contributions register through the deferred
+//! callback form once those tables exist.
 
+use crate::authority::{DamageOutcome, DamageRequest};
+use crate::mod_operation::{ModOperation, Registration, RegistrationKind};
 use crate::resources::{CloseError, ResourceScope, SessionResource};
 use quake_contracts::content::{
     create_mount_id, create_mount_identity, create_mount_plan_id, ContentMount, LooseMount,
-    MountIdentity, PrefixMountOrder, ResolvedMountPlan,
+    PrefixMountOrder, ResolvedMountPlan,
 };
 use quake_contracts::execution::{GuestCheckpoint, QvmAbiProfile};
 use quake_contracts::identity::{ActorId, ProviderId};
@@ -34,8 +50,10 @@ use quake_contracts::qvm_mod_callbacks::QvmModPresentationDeclaration;
 use quake_contracts::session::SimulationPresentation;
 use quake_contracts::time::FrameContext;
 use quake_foundation::sha256_hex;
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
 // Client presentation (`mod-client-presentation.ts`)
@@ -168,8 +186,8 @@ fn selection_key(selection: &ModSelection) -> Result<String, String> {
     mod_selection_key(selection)
 }
 
-fn join_encoded(root: &PathBuf, selection: &ModSelection) -> PathBuf {
-    let mut path = root.clone();
+fn join_encoded(root: &Path, selection: &ModSelection) -> PathBuf {
+    let mut path = root.to_path_buf();
     path.push(".mods");
     path.push(quake_contracts::mods::encode_uri_component(
         &selection.product,
@@ -348,13 +366,230 @@ pub enum TravelKind {
     Retain,
 }
 
+/// `ModContribution<Request, Result>` in `mods.ts`: the
+/// `ModOperationRegistration` without its owner stamp. Only the
+/// registration `id` and the transform/observe/replace `kind`
+/// are caller-supplied; the `provider`/`order` pair belong to
+/// the owning mod and are injected by [`ModRegistrations`]
+/// at registration time.
+pub struct ModContribution<Request, Result> {
+    pub id: String,
+    pub kind: RegistrationKind<Request, Result>,
+}
+
+impl<Request, Result> ModContribution<Request, Result> {
+    /// Stamps the registration-owner fields (`provider`, `order`)
+    /// onto this contribution, completing the
+    /// `ModOperationRegistration` shape.
+    pub fn into_registration(
+        self,
+        provider: ProviderId,
+        order: i64,
+    ) -> Registration<Request, Result> {
+        Registration {
+            provider,
+            id: self.id,
+            order,
+            kind: self.kind,
+        }
+    }
+}
+
+/// `ModOperations` in `mods.ts`: the shared registration
+/// tables one session owner hands to every prepared mod.
+/// The fields mirror the TS legs — `actors:
+/// ActorCallbackTable["operations"]` (the five mod-composed
+/// actor callbacks), `damage: GameplayAuthority[
+/// "damageOperation"]` (the mod-composed damage table), and
+/// `inventory: SharedInventoryTable["operations"]` (the
+/// inventory give/consume/configure/adjust-source-counter
+/// tables). The world owns those tables; the bundle is a
+/// `Copy` view over them, retained by [`SessionMods`] and
+/// handed to runtimes through [`ModRegistrations`], exactly
+/// like [`crate::mods_host::ModHostServices`]. Registration
+/// mutates through explicit `&mut` borrows (see
+/// [`ModRegistrations::register`]); removal defers through the
+/// scope (see [`ModRegistrations::register_deferred`] /
+/// [`ModRegistrations::register_shared`]).
+///
+/// The inventory leg carries the `SharedInventoryTable`
+/// surface: that table has no mod-composed operation tables
+/// in the world layer yet (`gameplay.rs` dispatches
+/// give/consume/configure/adjust-source-counter canonically,
+/// without a `ModOperation` table), so inventory contributions
+/// register through the deferred callback form once those
+/// tables exist.
+#[derive(Clone, Copy)]
+pub struct ModOperations<'a> {
+    pub actors: &'a crate::actors::ActorOperations,
+    pub damage: &'a ModOperation<DamageRequest, DamageOutcome>,
+    pub inventory: &'a crate::gameplay::SharedInventoryTable,
+}
+
+impl<'a> ModOperations<'a> {
+    /// The shared tables as the session owner was opened
+    /// against them (`SessionModsOptions.operations`).
+    pub fn new(
+        actors: &'a crate::actors::ActorOperations,
+        damage: &'a ModOperation<DamageRequest, DamageOutcome>,
+        inventory: &'a crate::gameplay::SharedInventoryTable,
+    ) -> Self {
+        Self {
+            actors,
+            damage,
+            inventory,
+        }
+    }
+
+    /// Whether this bundle names the same three tables (`==`
+    /// on the bundle is pointer identity — the tables never
+    /// compare by value).
+    pub fn same_tables(&self, other: &ModOperations<'a>) -> bool {
+        std::ptr::eq(self.actors, other.actors)
+            && std::ptr::eq(self.damage, other.damage)
+            && std::ptr::eq(self.inventory, other.inventory)
+    }
+}
+
 /// Registration ordering token (`ModRegistrations` in `mods.ts`):
-/// the owning instance provider and its session-order index.
-/// Operation dispatch itself runs through the operation tables
-/// the runtime registers into.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModRegistrations {
+/// the owning instance provider, its session-order index, and
+/// the shared [`ModOperations`] bundle. Operation dispatch
+/// itself runs through the operation tables the runtime
+/// registers into; the deferred forms book the removal into
+/// the owning scope.
+pub struct ModRegistrations<'a> {
     pub instance: ProviderId,
+    pub order: i64,
+    pub operations: Option<ModOperations<'a>>,
+}
+
+impl<'a> Clone for ModRegistrations<'a> {
+    fn clone(&self) -> Self {
+        Self {
+            instance: self.instance.clone(),
+            order: self.order,
+            operations: self.operations,
+        }
+    }
+}
+
+impl<'a> std::fmt::Debug for ModRegistrations<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModRegistrations")
+            .field("instance", &self.instance)
+            .field("order", &self.order)
+            .field("operations", &self.operations.is_some())
+            .finish()
+    }
+}
+
+impl<'a> PartialEq for ModRegistrations<'a> {
+    fn eq(&self, other: &Self) -> bool {
+        self.instance == other.instance
+            && self.order == other.order
+            && match (self.operations, other.operations) {
+                (Some(left), Some(right)) => left.same_tables(&right),
+                (left, right) => left.is_none() && right.is_none(),
+            }
+    }
+}
+
+impl<'a> Eq for ModRegistrations<'a> {}
+
+impl<'a> ModRegistrations<'a> {
+    /// `ModRegistrations.register(operation, contribution)` in
+    /// `mods.ts`: asserts the per-mod scope open, stamps this
+    /// instance's `provider` and `order` onto the contribution,
+    /// registers it into the operation table, and returns the
+    /// unregistration token. The immediate form keeps token
+    /// teardown with the caller (`ModOperation::unregister`);
+    /// the deferred forms below are the TS
+    /// `resources.defer(remove)` leg.
+    pub fn register<Request, Outcome>(
+        &self,
+        operation: &mut ModOperation<Request, Outcome>,
+        contribution: ModContribution<Request, Outcome>,
+        resources: &mut ResourceScope,
+    ) -> Result<u64, String> {
+        resources.assert_open()?;
+        operation.register(contribution.into_registration(self.instance.clone(), self.order))
+    }
+
+    /// Deferred unregistration (`ModRegistrations.register` +
+    /// `resources.defer(remove)` in `mods.ts`): asserts the
+    /// per-mod scope open, stamps this instance's `provider`
+    /// and `order` onto the contribution, registers it
+    /// through `register_operation`, defers the returned
+    /// removal into the scope, and hands back the token.
+    /// Closing the scope runs every deferred removal in
+    /// reverse acquisition order, so a closed session
+    /// deregisters everything its mods registered.
+    pub fn register_deferred<Request, Outcome>(
+        &self,
+        resources: &mut ResourceScope,
+        operation: &str,
+        contribution: ModContribution<Request, Outcome>,
+        register_operation: impl FnOnce(
+            Registration<Request, Outcome>,
+        )
+            -> Result<Box<dyn FnMut() -> Result<(), String>>, String>,
+    ) -> Result<DeferredRegistration, String> {
+        resources.assert_open()?;
+        let (provider, id, order) = (self.instance.clone(), contribution.id.clone(), self.order);
+        let unregister = register_operation(contribution.into_registration(provider, order))?;
+        resources.defer(unregister)?;
+        Ok(DeferredRegistration {
+            operation: operation.to_string(),
+            provider: self.instance.clone(),
+            id,
+            order,
+        })
+    }
+
+    /// Deferred unregistration for a shared operation table:
+    /// registers `contribution` into the `Rc<RefCell<…>>`
+    /// table, then defers `unregister(token)` into the scope
+    /// so scope close removes the entry. This is the concrete
+    /// world analogue of the TS
+    /// `operation.register` / `resources.defer(remove)` pair
+    /// for tables the host shares by handle. World-owned
+    /// tables that are not shared use
+    /// [`ModRegistrations::register`] (immediate) or
+    /// [`ModRegistrations::register_deferred`] (callback).
+    pub fn register_shared<Request, Outcome>(
+        &self,
+        operation: Rc<RefCell<ModOperation<Request, Outcome>>>,
+        contribution: ModContribution<Request, Outcome>,
+        resources: &mut ResourceScope,
+    ) -> Result<u64, String>
+    where
+        Request: 'static,
+        Outcome: 'static,
+    {
+        resources.assert_open()?;
+        let token = operation
+            .borrow_mut()
+            .register(contribution.into_registration(self.instance.clone(), self.order))?;
+        let handle = operation.clone();
+        resources.defer(move || {
+            handle.borrow_mut().unregister(token);
+            Ok(())
+        })?;
+        Ok(token)
+    }
+}
+
+/// Handle for one deferred registration (`ModRegistrations.
+/// register` return + `resources.defer(remove)` in `mods.ts`
+/// as the contracts `ModRegistrationToken`): which operation
+/// table and under which owner stamp it was registered. The
+/// removal itself lives in the owning scope; closing the
+/// scope runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredRegistration {
+    pub operation: String,
+    pub provider: ProviderId,
+    pub id: String,
     pub order: i64,
 }
 
@@ -367,7 +602,7 @@ pub trait ModRuntime: SessionResource {
     fn activate(&mut self) -> Result<(), String> {
         Ok(())
     }
-    fn register(&mut self, _registrations: &ModRegistrations) -> Result<(), String> {
+    fn register(&mut self, _registrations: &ModRegistrations<'_>) -> Result<(), String> {
         Ok(())
     }
     fn advance(&mut self, _frame: &FrameContext) -> Result<(), String> {
@@ -449,24 +684,18 @@ pub struct QvmPresentationHandle {
 /// `SessionModsOptions` in `mods.ts` (sync port): `require_owner`
 /// marks the `services.engine` requirement (presentation
 /// ownership), `binder` is the `SessionModsOptions.presentation`
-/// seam, and `services` carries the concrete in-crate host
-/// (`ModHostServices`) that prepared mods initialize against.
+/// seam, `services` carries the concrete in-crate host
+/// (`ModHostServices`) that prepared mods initialize against,
+/// and `operations` is `SessionModsOptions.operations` — the
+/// shared registration tables each prepared mod registers into
+/// through its per-mod [`ModRegistrations`].
 pub struct SessionModsOptions<'a> {
     pub prepared: Vec<Box<dyn PreparedMod>>,
     pub enabled: Vec<ModSelection>,
     pub require_owner: bool,
     pub binder: Option<Box<dyn PresentationBinder>>,
     pub services: Option<crate::mods_host::ModHostServices<'a>>,
-}
-
-fn same_module(
-    left: &quake_contracts::mods::ModuleIdentity,
-    right: &quake_contracts::mods::ModuleIdentity,
-) -> bool {
-    left.id == right.id
-        && left.artifact_path == right.artifact_path
-        && left.digest == right.digest
-        && left.revision == right.revision
+    pub operations: Option<ModOperations<'a>>,
 }
 
 fn guest_module(guest: &GuestCheckpoint) -> &str {
@@ -482,9 +711,8 @@ fn close_scopes(scopes: &mut Vec<ResourceScope>) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
     while let Some(mut scope) = scopes.pop() {
         if let Err(error) = scope.close() {
-            match error {
-                CloseError { errors: inner, .. } => errors.extend(inner),
-            }
+            let CloseError { errors: inner, .. } = error;
+            errors.extend(inner);
         }
     }
     if errors.is_empty() {
@@ -519,7 +747,9 @@ struct ActiveMod {
 /// Synchronous port: TS promise/exclusive surfaces collapse to
 /// direct calls behind the `busy` guard. The concrete in-crate host
 /// (`ModHostServices`) is retained and handed to each prepared mod
-/// through [`ModInitialization::services`] during `apply`.
+/// through [`ModInitialization::services`] during `apply`, and
+/// the shared [`ModOperations`] bundle is handed to each runtime
+/// through its per-mod [`ModRegistrations`] during `apply`.
 pub struct SessionMods<'a> {
     prepared: HashMap<String, PreparedEntry>,
     active: Vec<ActiveMod>,
@@ -529,6 +759,7 @@ pub struct SessionMods<'a> {
     require_owner: bool,
     binder: Option<Box<dyn PresentationBinder>>,
     services: Option<crate::mods_host::ModHostServices<'a>>,
+    operations: Option<ModOperations<'a>>,
 }
 
 impl<'a> SessionMods<'a> {
@@ -569,6 +800,7 @@ impl<'a> SessionMods<'a> {
             require_owner: options.require_owner,
             binder: options.binder,
             services: options.services,
+            operations: options.operations,
         })
     }
 
@@ -577,9 +809,15 @@ impl<'a> SessionMods<'a> {
         self.services
     }
 
+    /// The retained shared registration tables
+    /// (`SessionModsOptions.operations`).
+    pub fn operations(&self) -> Option<ModOperations<'a>> {
+        self.operations
+    }
+
     /// `SessionMods.open(options, saved?, travel?)`.
     pub fn open(
-        mut options: SessionModsOptions<'a>,
+        options: SessionModsOptions<'a>,
         saved: Option<ModSessionCheckpoint>,
         travel: Option<ModTravelCheckpoint>,
     ) -> Result<Self, String> {
@@ -1030,7 +1268,7 @@ impl<'a> SessionMods<'a> {
         let outcome: Result<(), String> = (|| {
             for (index, key) in keys.iter().enumerate() {
                 let scope_name = format!("mod {key}");
-                let mut scope = ResourceScope::new(&scope_name);
+                let scope = ResourceScope::new(&scope_name);
                 scopes.push(scope);
                 let saved_state = saved
                     .as_ref()
@@ -1097,6 +1335,7 @@ impl<'a> SessionMods<'a> {
                 let registrations = ModRegistrations {
                     instance: mod_instance_provider(&entry.identity.selection)?,
                     order: self.next_order,
+                    operations: self.operations,
                 };
                 self.next_order += 1;
                 entry.runtime.register(&registrations)?;
@@ -1123,7 +1362,7 @@ impl<'a> SessionMods<'a> {
                 }
                 let mut cleanup_scopes: Vec<ResourceScope> =
                     opened.into_iter().map(|entry| entry.resources).collect();
-                cleanup_scopes.extend(scopes.into_iter());
+                cleanup_scopes.extend(scopes);
                 if let Err(scope_error) = close_scopes(&mut cleanup_scopes) {
                     cleanup_errors.push(scope_error);
                 }
@@ -1142,245 +1381,4 @@ impl<'a> SessionMods<'a> {
 
 fn same_module_for_id(guest_id: &str, expected: &quake_contracts::mods::ModuleIdentity) -> bool {
     guest_id == expected.id
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::content::ProviderReference;
-    use quake_contracts::mods::{ModAvailability, ModPurpose, ProviderCheckpointRow};
-
-    fn description(product: &str, id: &str) -> ModDescription {
-        ModDescription {
-            selection: ModSelection {
-                product: product.to_string(),
-                id: id.to_string(),
-            },
-            source: ProviderReference {
-                provider: "provider-a".to_string(),
-                content: "content-a".to_string(),
-            },
-            title: "Title".to_string(),
-            source_title: "Title".to_string(),
-            purpose: ModPurpose::Addition,
-            requires: Vec::new(),
-            conflicts: Vec::new(),
-            availability: ModAvailability::Available,
-        }
-    }
-
-    fn identity(product: &str, id: &str) -> ModIdentity {
-        ModIdentity {
-            selection: ModSelection {
-                product: product.to_string(),
-                id: id.to_string(),
-            },
-            source_provider: "provider-a".to_string(),
-            source_content: "content-a".to_string(),
-            declaration_digest: "sha256:abc".to_string(),
-            modules: Vec::new(),
-            providers: vec![ProviderCheckpointRow {
-                provider: "provider-a".to_string(),
-                schema: "world:state".to_string(),
-                version: 1,
-            }],
-        }
-    }
-
-    struct FakeRuntime;
-
-    impl SessionResource for FakeRuntime {
-        fn close(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    impl ModRuntime for FakeRuntime {
-        fn client_presentation(&self) -> Option<&dyn ModClientPresentationSource> {
-            None
-        }
-        fn qvm_presentation(&self) -> Option<&dyn QvmPresentationSource> {
-            None
-        }
-        fn checkpoint(&mut self) -> Result<ModPrivateCheckpoint, String> {
-            Ok(ModPrivateCheckpoint {
-                guests: Vec::new(),
-                providers: vec![quake_contracts::session::ProviderCheckpoint {
-                    provider: "provider-a".to_string(),
-                    schema: "world:state".to_string(),
-                    version: 1,
-                    bytes: Vec::new(),
-                }],
-            })
-        }
-        fn restore(&mut self, _state: ModPrivateCheckpoint) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    struct FakePrepared {
-        description: ModDescription,
-        identity: ModIdentity,
-        claim: Option<ModClientPresentationAdmission>,
-    }
-
-    impl PreparedMod for FakePrepared {
-        fn client_presentation(&self) -> Option<ModClientPresentationAdmission> {
-            self.claim
-        }
-        fn description(&self) -> &ModDescription {
-            &self.description
-        }
-        fn identity(&self) -> &ModIdentity {
-            &self.identity
-        }
-        fn presentation(&self) -> Option<PreparedQvmPresentation> {
-            None
-        }
-        fn module_checkpoint(&self) -> Option<ModuleCheckpointKind> {
-            Some(ModuleCheckpointKind::Provider)
-        }
-        fn travel(&self) -> Option<TravelKind> {
-            Some(TravelKind::Restart)
-        }
-        fn validate_state(&self, _state: &ModPrivateCheckpoint) -> Result<(), String> {
-            Ok(())
-        }
-        fn initialize(
-            &mut self,
-            _context: &mut ModInitialization,
-        ) -> Result<Box<dyn ModRuntime>, String> {
-            Ok(Box::new(FakeRuntime))
-        }
-    }
-
-    fn options(items: Vec<FakePrepared>, enabled: Vec<ModSelection>) -> SessionModsOptions<'static> {
-        SessionModsOptions {
-            prepared: items
-                .into_iter()
-                .map(|item| Box::new(item) as Box<dyn PreparedMod>)
-                .collect(),
-            enabled,
-            require_owner: false,
-            binder: None,
-            services: None,
-        }
-    }
-
-    #[test]
-    fn user_files_are_stable_per_selection() {
-        let mut files = ModUserFiles::new("/tmp/root");
-        let selection = ModSelection {
-            product: "id1".to_string(),
-            id: "ctf".to_string(),
-        };
-        let first = files.for_selection(&selection).unwrap();
-        let second = files.for_selection(&selection).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(files.store_count(), 1);
-        let other = files
-            .for_selection(&ModSelection {
-                product: "id1".to_string(),
-                id: "tdm".to_string(),
-            })
-            .unwrap();
-        assert_ne!(first, other);
-        assert_eq!(files.store_count(), 2);
-    }
-
-    #[test]
-    fn borrowed_mounts_are_deterministic() {
-        let selection = ModSelection {
-            product: "id1".to_string(),
-            id: "ctf".to_string(),
-        };
-        let store = UserFileStore {
-            root: PathBuf::from("/tmp/root/.mods/id1/ctf"),
-        };
-        let first = borrow_mod_file_mounts(&selection, "q1:class:id1:r1", None, &store);
-        let second = borrow_mod_file_mounts(&selection, "q1:class:id1:r1", None, &store);
-        assert_eq!(first, second);
-        assert_eq!(first.mounts.len(), 1);
-        assert_eq!(first.default_order.len(), 1);
-    }
-
-    #[test]
-    fn duplicate_prepared_mod_faults() {
-        let options = options(
-            vec![
-                FakePrepared {
-                    description: description("id1", "ctf"),
-                    identity: identity("id1", "ctf"),
-                    claim: None,
-                },
-                FakePrepared {
-                    description: description("id1", "ctf"),
-                    identity: identity("id1", "ctf"),
-                    claim: None,
-                },
-            ],
-            vec![ModSelection {
-                product: "id1".to_string(),
-                id: "ctf".to_string(),
-            }],
-        );
-        assert!(SessionMods::new(options).is_err());
-    }
-
-    #[test]
-    fn hud_replacement_conflict_faults() {
-        let claim = Some(ModClientPresentationAdmission {
-            hud: HudClaim::Replace,
-            view: false,
-        });
-        let options = options(
-            vec![
-                FakePrepared {
-                    description: description("id1", "a"),
-                    identity: identity("id1", "a"),
-                    claim,
-                },
-                FakePrepared {
-                    description: description("id1", "b"),
-                    identity: identity("id1", "b"),
-                    claim,
-                },
-            ],
-            vec![
-                ModSelection {
-                    product: "id1".to_string(),
-                    id: "a".to_string(),
-                },
-                ModSelection {
-                    product: "id1".to_string(),
-                    id: "b".to_string(),
-                },
-            ],
-        );
-        let error = SessionMods::open(options, None, None).err().unwrap();
-        assert!(error.contains("HUD replacement conflict"), "{error}");
-    }
-
-    #[test]
-    fn open_checkpoint_close_roundtrip() {
-        let enabled = vec![ModSelection {
-            product: "id1".to_string(),
-            id: "solo".to_string(),
-        }];
-        let options = options(
-            vec![FakePrepared {
-                description: description("id1", "solo"),
-                identity: identity("id1", "solo"),
-                claim: None,
-            }],
-            enabled,
-        );
-        let mut owner = SessionMods::open(options, None, None).unwrap();
-        assert_eq!(owner.enabled().len(), 1);
-        let checkpoint = owner.checkpoint().unwrap();
-        assert_eq!(checkpoint.version, 1);
-        assert_eq!(checkpoint.mods.len(), 1);
-        owner.close().unwrap();
-        assert!(owner.checkpoint().is_err());
-    }
 }

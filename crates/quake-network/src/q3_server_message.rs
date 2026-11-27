@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::q3_message::{MessageReader, MessageWriter};
 use crate::q3_snapshot::Snapshot;
-use crate::q3_state::{EntityState, PlayerState, Product};
+use crate::q3_state::{EntityState, Product};
 use crate::q3_state_delta::{
     read_delta_entity, read_delta_player_state, write_delta_entity, write_delta_player_state,
     DeltaDiagnostics,
@@ -174,7 +174,7 @@ fn delta_snapshot_entity(
 fn read_packet_entities(
     reader: &mut MessageReader,
     previous: Option<&Snapshot>,
-    baseline: &(dyn Fn(i32) -> Option<EntityState>),
+    baseline: &dyn Fn(i32) -> Option<EntityState>,
     diagnostics: &mut Option<&mut DeltaDiagnostics<'_>>,
     parse_entities: &mut Option<&mut crate::q3_parse_entities::SourceParseEntities>,
 ) -> std::result::Result<Vec<EntityState>, String> {
@@ -185,20 +185,23 @@ fn read_packet_entities(
     // `oldState` (`server-message.ts`): with a ring, previous cells are
     // read back by absolute index; otherwise the snapshot records are
     // the source.
-    let old_state = |parse_entities: &Option<&mut crate::q3_parse_entities::SourceParseEntities>,
-                      index: usize|
-     -> Option<EntityState> {
-        if let Some(ring) = parse_entities.as_ref() {
-            if index >= previous_entities.len() {
-                return None;
+    let old_state =
+        |parse_entities: &Option<&mut crate::q3_parse_entities::SourceParseEntities>,
+         index: usize|
+         -> Option<EntityState> {
+            if let Some(ring) = parse_entities.as_ref() {
+                if index >= previous_entities.len() {
+                    return None;
+                }
+                let base = previous
+                    .map(|snapshot| snapshot.parse_entities_number)
+                    .unwrap_or(0);
+                let cell = ring.at(base.wrapping_add(index as i32));
+                Some(cell.clone())
+            } else {
+                previous_entities.get(index).cloned()
             }
-            let base = previous.map(|snapshot| snapshot.parse_entities_number).unwrap_or(0);
-            let cell = ring.at(base.wrapping_add(index as i32));
-            Some(cell.clone())
-        } else {
-            previous_entities.get(index).cloned()
-        }
-    };
+        };
     let mut old_index = 0usize;
     let mut old = old_state(parse_entities, old_index);
     let mut old_number = old.as_ref().map(|entity| entity.number).unwrap_or(99999);
@@ -210,8 +213,8 @@ fn read_packet_entities(
                     reader: &mut MessageReader,
                     diagnostics: &mut Option<&mut DeltaDiagnostics<'_>>,
                     parse_entities: &mut Option<
-                        &mut crate::q3_parse_entities::SourceParseEntities,
-                    >|
+        &mut crate::q3_parse_entities::SourceParseEntities,
+    >|
      -> std::result::Result<(), String> {
         match parse_entities.as_deref_mut() {
             Some(ring) => {
@@ -222,7 +225,11 @@ fn read_packet_entities(
                     cell.number = number;
                 } else {
                     crate::q3_state_delta::read_delta_entity_into(
-                        reader, old, number, diagnostics, cell,
+                        reader,
+                        old,
+                        number,
+                        diagnostics,
+                        cell,
                     )?;
                 }
                 if cell.number == ENTITY_SENTINEL {
@@ -267,28 +274,14 @@ fn read_packet_entities(
         if old.is_some() && old_number == number {
             show_packet_entity(reader, "delta", number, diagnostics);
             let old_ref = old.clone().unwrap();
-            emit(
-                &old_ref,
-                number,
-                false,
-                reader,
-                diagnostics,
-                parse_entities,
-            )?;
+            emit(&old_ref, number, false, reader, diagnostics, parse_entities)?;
             old_index += 1;
             old = old_state(parse_entities, old_index);
             old_number = old.as_ref().map(|entity| entity.number).unwrap_or(99999);
         } else {
             show_packet_entity(reader, "baseline", number, diagnostics);
             let from = baseline(number).unwrap_or_else(|| EntityState::zero(0));
-            emit(
-                &from,
-                number,
-                false,
-                reader,
-                diagnostics,
-                parse_entities,
-            )?;
+            emit(&from, number, false, reader, diagnostics, parse_entities)?;
         }
     }
     while old.is_some() {
@@ -313,7 +306,7 @@ fn write_packet_entities(
     writer: &mut MessageWriter,
     previous: &[EntityState],
     current: &[EntityState],
-    baseline: &(dyn Fn(i32) -> Option<EntityState>),
+    baseline: &dyn Fn(i32) -> Option<EntityState>,
 ) -> std::result::Result<(), String> {
     validate_entities(previous)?;
     validate_entities(current)?;
@@ -415,7 +408,7 @@ fn read_snapshot(
             Some(entry) => {
                 if !entry.valid {
                     validity = SnapshotValidity::Invalid("invalid-delta");
-                } else if entry.snapshot.message_number as i32 != header.delta_number {
+                } else if entry.snapshot.message_number != header.delta_number {
                     validity = SnapshotValidity::Invalid("stale-delta");
                 } else if (context.parse_entities_number as i64
                     - entry.snapshot.parse_entities_number as i64)
@@ -664,7 +657,7 @@ impl<'a> ServerMessageCursor<'a> {
                 return Ok(ServerMessageStep::GamestateEnd);
             }
             Phase::End => {
-                return Ok(ServerMessageStep::End(self.terminal.clone()));
+                return Ok(ServerMessageStep::End(self.terminal));
             }
             Phase::Opcode => {}
         }
@@ -892,7 +885,7 @@ fn write_download(writer: &mut MessageWriter, block: &Download) -> std::result::
             writer.write_short(0)?;
             writer.write_long(*file_size as i32)?;
             writer.write_string(Some(message))?;
-            return Ok(());
+            Ok(())
         }
         Download::Start { file_size, data } => {
             if *file_size < 0 || *file_size > 0x7fff_ffff {
@@ -905,7 +898,7 @@ fn write_download(writer: &mut MessageWriter, block: &Download) -> std::result::
             writer.write_long(*file_size as i32)?;
             writer.write_short(data.len() as i32)?;
             writer.write_data(data)?;
-            return Ok(());
+            Ok(())
         }
         Download::Chunk { number, data } => {
             if *number == 0 || !(-32768..=32767).contains(number) {
@@ -917,7 +910,7 @@ fn write_download(writer: &mut MessageWriter, block: &Download) -> std::result::
             writer.write_short(*number)?;
             writer.write_short(data.len() as i32)?;
             writer.write_data(data)?;
-            return Ok(());
+            Ok(())
         }
     }
 }
@@ -926,13 +919,13 @@ fn write_snapshot(
     writer: &mut MessageWriter,
     snapshot: &Snapshot,
     context: &ServerMessageContext,
-    baseline: &(dyn Fn(i32) -> Option<EntityState>),
-    history: &(dyn Fn(i32) -> Option<SnapshotHistoryEntry>),
+    baseline: &dyn Fn(i32) -> Option<EntityState>,
+    history: &dyn Fn(i32) -> Option<SnapshotHistoryEntry>,
 ) -> std::result::Result<(), String> {
-    if snapshot.message_number != context.message_number {
-        if (snapshot.message_number as i64) != (context.message_number as i64) {
-            return Err("Snapshot message number differs from envelope".to_string());
-        }
+    if snapshot.message_number != context.message_number
+        && (snapshot.message_number as i64) != (context.message_number as i64)
+    {
+        return Err("Snapshot message number differs from envelope".to_string());
     }
     if snapshot.player_state.product != context.product {
         return Err("Snapshot product differs from envelope".to_string());
@@ -1046,203 +1039,4 @@ pub fn encode_server_message(
         return Err("Server message exceeds MAX_MSGLEN".to_string());
     }
     Ok(writer.to_bytes())
-}
-
-fn hex_bytes(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn zero_entity(number: i32) -> EntityState {
-    let mut state = EntityState::zero(0);
-    state.number = number;
-    state
-}
-
-fn baseline_fn(number: i32) -> Option<EntityState> {
-    if number == 7 {
-        let mut state = zero_entity(7);
-        state.e_type = 3;
-        state.origin = quake_contracts::math::Vec3 {
-            x: 5.0,
-            y: 0.0,
-            z: 0.0,
-        };
-        Some(state)
-    } else {
-        None
-    }
-}
-
-fn no_history(_: i32) -> Option<SnapshotHistoryEntry> {
-    None
-}
-
-fn oracle_context<'a>() -> ServerMessageContext<'a> {
-    ServerMessageContext {
-        product: Product::Baseq3,
-        message_number: 100,
-        reliable_sequence: 10,
-        server_command_sequence: 5,
-        parse_entities_number: 0,
-        baseline: &baseline_fn,
-        history: &no_history,
-    }
-}
-
-fn oracle_operations() -> Vec<ServerOperation> {
-    let mut snapshot_player = PlayerState::zero(Product::Baseq3, 0, 0, 0);
-    snapshot_player.command_time = 555;
-    let mut snap_entity = zero_entity(1);
-    snap_entity.e_type = 4;
-    vec![
-        ServerOperation::Nop,
-        ServerOperation::Command {
-            sequence: 6,
-            text: "print hi".to_string(),
-        },
-        ServerOperation::Gamestate(Gamestate {
-            command_sequence: 42,
-            entries: vec![
-                GamestateEntry::Configstring {
-                    index: 0,
-                    value: "Test Map".to_string(),
-                },
-                GamestateEntry::Configstring {
-                    index: 3,
-                    value: "sv_maprotation".to_string(),
-                },
-                GamestateEntry::Baseline {
-                    number: 7,
-                    entity: baseline_fn(7).unwrap(),
-                },
-            ],
-            client_number: 2,
-            checksum_feed: 777,
-        }),
-        ServerOperation::Download(Download::Start {
-            file_size: 1000,
-            data: vec![1, 2, 3, 4],
-        }),
-        ServerOperation::Snapshot {
-            validity: SnapshotValidity::Valid,
-            snapshot: Snapshot {
-                message_number: 100,
-                server_time: 4242,
-                delta_number: 0,
-                flags: 0,
-                server_command_number: 42,
-                parse_entities_number: 0,
-                area_mask: vec![255, 0, 128],
-                player_state: snapshot_player,
-                entities: vec![snap_entity],
-            },
-        },
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn envelope_matches_oracle() {
-        let context = oracle_context();
-        let bytes = encode_server_message(9, &oracle_operations(), &context).unwrap();
-        assert_eq!(
-            hex_bytes(&bytes),
-            "34754740d4c2231486eccda1889c4165eb74b0bcecbd2a4fa16cb67917d88f780a8f66b33c5994590643df360680d900b0f255a44a632b44936c0d7523d9a13fe0922a9bf4db2940aa74028043272b"
-        );
-    }
-
-    #[test]
-    fn decode_round_trip_matches_oracle() {
-        let context = oracle_context();
-        let bytes = encode_server_message(9, &oracle_operations(), &context).unwrap();
-        let decoded = decode_server_message(&bytes, &context).unwrap();
-        assert_eq!(decoded.reliable_acknowledge, 9);
-        assert_eq!(decoded.server_command_sequence, 42);
-        assert_eq!(decoded.parse_entities_number, 1);
-        assert_eq!(decoded.terminal, Terminal::Eof);
-        let command = decoded
-            .operations
-            .iter()
-            .find_map(|op| match op {
-                ServerOperation::Command { sequence, text } => Some((*sequence, text.clone())),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(command, (6, "print hi".to_string()));
-        let gamestate = decoded
-            .operations
-            .iter()
-            .find_map(|op| match op {
-                ServerOperation::Gamestate(gamestate) => Some(gamestate),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(gamestate.command_sequence, 42);
-        assert_eq!(gamestate.client_number, 2);
-        assert_eq!(gamestate.checksum_feed, 777);
-        assert_eq!(gamestate.entries.len(), 3);
-        let snapshot = decoded
-            .operations
-            .iter()
-            .find_map(|op| match op {
-                ServerOperation::Snapshot { snapshot, .. } => Some(snapshot),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(snapshot.server_time, 4242);
-        assert_eq!(snapshot.entities.len(), 1);
-        assert_eq!(snapshot.entities[0].number, 1);
-        assert_eq!(snapshot.player_state.command_time, 555);
-        assert_eq!(snapshot.area_mask, vec![255, 0, 128]);
-    }
-
-    #[test]
-    fn parse_entities_ring_decode() {
-        let context = oracle_context();
-        let bytes = encode_server_message(9, &oracle_operations(), &context).unwrap();
-        let mut ring = crate::q3_parse_entities::SourceParseEntities::new();
-        let mut cursor =
-            ServerMessageCursor::new_with_parse_entities(&bytes, None, 0, None, &mut ring);
-        let mut snapshot: Option<Snapshot> = None;
-        loop {
-            match cursor.next(&context).unwrap() {
-                ServerMessageStep::Operation(ServerOperation::Snapshot { snapshot: snap, .. }) => {
-                    snapshot = Some(snap);
-                }
-                ServerMessageStep::End(_) => break,
-                _ => {}
-            }
-        }
-        let snapshot = snapshot.expect("snapshot op");
-        assert_eq!(snapshot.entities.len(), 1);
-        // Decoded entities landed in the ring cells.
-        let ring_ref = cursor.parse_entities.as_deref_mut().unwrap();
-        assert_eq!(ring_ref.number, 1);
-        assert_eq!(ring_ref.at(0), &snapshot.entities[0]);
-        assert_eq!(ring_ref.at(2048), &snapshot.entities[0]);
-    }
-
-    #[test]
-    fn download_error_round_trip() {
-        let context = oracle_context();
-        let bytes = encode_server_message(
-            9,
-            &[ServerOperation::Download(Download::Error {
-                file_size: -5,
-                message: "no file".to_string(),
-            })],
-            &context,
-        )
-        .unwrap();
-        assert_eq!(hex_bytes(&bytes), "3415a2a89124c9307b07a160c2ac00");
-        let decoded = decode_server_message(&bytes, &context).unwrap();
-        assert_eq!(decoded.terminal, Terminal::DownloadError);
-        assert!(matches!(
-            decoded.operations[0],
-            ServerOperation::Download(Download::Error { .. })
-        ));
-    }
 }

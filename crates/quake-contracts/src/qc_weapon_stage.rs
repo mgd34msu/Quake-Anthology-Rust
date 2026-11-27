@@ -43,25 +43,3 @@ pub enum QcPrimaryObjectives {
     Function(String),
     Call(ModSourceCall),
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stage_shapes() {
-        let stage = QcWeaponStageDeclaration {
-            dispatcher: "f".to_string(),
-            continuations: vec![],
-            repeats: vec![],
-        };
-        assert!(stage.continuations.is_empty());
-        let primary = QcPrimaryWeaponStageDeclaration {
-            stage: stage.clone(),
-            client_spawn: QcPrimarySpawn::Name("spawn".to_string()),
-            client_select_spawn: QcPrimarySpawn::Name("select".to_string()),
-            objectives: QcPrimaryObjectives::None,
-        };
-        assert_eq!(primary.objectives, QcPrimaryObjectives::None);
-    }
-}

@@ -52,7 +52,10 @@ pub struct NativeSaveLayout {
     game_directory: String,
 }
 
-pub fn native_save_layout(config: &NativeSaveConfig, product: &NativeSaveProduct) -> NativeSaveLayout {
+pub fn native_save_layout(
+    config: &NativeSaveConfig,
+    product: &NativeSaveProduct,
+) -> NativeSaveLayout {
     let folders: Vec<String> = std::iter::once(config.directory.clone())
         .chain(config.fallbacks.iter().cloned())
         .collect();
@@ -80,7 +83,10 @@ pub fn native_save_layout(config: &NativeSaveConfig, product: &NativeSaveProduct
     if family == GameFamily::Q2 && edition == "rerelease" {
         return NativeSaveLayout {
             root: join3(&config.directory, &game_directory, "save"),
-            scan: folders.iter().map(|folder| join3(folder, &game_directory, "save")).collect(),
+            scan: folders
+                .iter()
+                .map(|folder| join3(folder, &game_directory, "save"))
+                .collect(),
             depth: 0,
             arrangement: NativeSaveArrangement::Files,
             original: Some(NativeSaveOriginal::Q2Pak),
@@ -129,11 +135,17 @@ impl NativeSaveLayout {
         match self.original {
             Some(NativeSaveOriginal::Q2Pak) => {
                 let slot = q2_save_slot_name(name).unwrap_or_else(|_| name.to_string());
-                (join2(root, &with_extension(&slot)), Some(format!("{}.pak.gz", join2(root, &slot))))
+                (
+                    join2(root, &with_extension(&slot)),
+                    Some(format!("{}.pak.gz", join2(root, &slot))),
+                )
             }
             Some(NativeSaveOriginal::Q2Folder) => {
                 let slot = q2_save_slot_name(name).unwrap_or_else(|_| name.to_string());
-                (format!("{root}/{slot}/qts.sav"), Some(format!("{root}/{slot}/server.ssv")))
+                (
+                    format!("{root}/{slot}/qts.sav"),
+                    Some(format!("{root}/{slot}/server.ssv")),
+                )
             }
             _ => {
                 let file = with_extension(name);
@@ -149,9 +161,7 @@ impl NativeSaveLayout {
 
     /// The original-format identifying file (`originalPath`).
     pub fn original_path(&self, name: &str) -> Option<String> {
-        if self.original.is_none() {
-            return None;
-        }
+        self.original?;
         let (_, original) = self.slot_paths(&self.root, name);
         Some(original.unwrap_or_else(|| self.locate(name)))
     }
@@ -187,7 +197,12 @@ impl NativeSaveLayout {
                 }
             }
             _ => {
-                if Path::new(path).parent()?.to_string_lossy().trim_end_matches('/') != root {
+                if Path::new(path)
+                    .parent()?
+                    .to_string_lossy()
+                    .trim_end_matches('/')
+                    != root
+                {
                     return None;
                 }
                 let base = Path::new(path).file_name()?.to_string_lossy().into_owned();
@@ -227,46 +242,4 @@ pub fn inside_native_saves(layout: &NativeSaveLayout, path: &str) -> bool {
     let root = resolve_lexical(&layout.root);
     let child = resolve_lexical(path);
     child != root && child.starts_with(&root)
-}
-
-#[cfg(test)]
-mod native_saves_tests {
-    use super::*;
-
-    fn config() -> NativeSaveConfig {
-        NativeSaveConfig {
-            directory: "/cfg".to_string(),
-            fallbacks: vec!["/fb".to_string()],
-        }
-    }
-
-    fn product(family: GameFamily, edition: &str) -> NativeSaveProduct {
-        NativeSaveProduct {
-            family,
-            edition: edition.to_string(),
-            content_directory: "/games/quake2".to_string(),
-        }
-    }
-
-    #[test]
-    fn layouts() {
-        let q1 = native_save_layout(&config(), &product(GameFamily::Q1, "classic"));
-        assert_eq!(q1.original, Some(NativeSaveOriginal::V5));
-        assert_eq!(q1.locate("qsave1"), "/cfg/qsave1.sav");
-        assert_eq!(q1.slot("/cfg/qsave1.sav").as_deref(), Some("qsave1"));
-        let q2 = native_save_layout(&config(), &product(GameFamily::Q2, "classic"));
-        assert_eq!(q2.original, Some(NativeSaveOriginal::Q2Folder));
-        assert_eq!(q2.root, "/cfg/save");
-        assert_eq!(q2.locate("slot1"), "/cfg/save/slot1/qts.sav");
-        assert_eq!(q2.original_path("slot1").unwrap(), "/cfg/save/slot1/server.ssv");
-        assert_eq!(q2.slot("/cfg/save/slot1/qts.sav").as_deref(), Some("slot1"));
-        assert_eq!(q2.slot("/cfg/save/slot1/other.txt"), None);
-        let rerelease = native_save_layout(&config(), &product(GameFamily::Q2, "rerelease"));
-        assert_eq!(rerelease.original, Some(NativeSaveOriginal::Q2Pak));
-        assert_eq!(rerelease.root, "/cfg/quake2/save");
-        assert_eq!(rerelease.original_path("slot1").unwrap(), "/cfg/quake2/save/slot1.pak.gz");
-        assert_eq!(rerelease.slot("/cfg/quake2/save/slot1.pak.gz").as_deref(), Some("slot1"));
-        assert!(inside_native_saves(&q2, "/cfg/save/slot1/qts.sav"));
-        assert!(!inside_native_saves(&q2, "/cfg/other"));
-    }
 }

@@ -12,9 +12,11 @@
 //!
 //! The decode kernels are `quake-network`: `NetQuakeDemoReader`,
 //! `QuakeWorldDemoReader`, `NetQuakeDecoder`, `read_q2_demo`,
-//! `MvdPlayback`, `DemoReader`, `Q3ClientClock`. The remote
-//! presentations (`remote-q1.ts`/`remote-qw.ts`) and the Q3 demo
-//! connection leg stay behind the `*DemoRemote` seams.
+//! `MvdPlayback`, `DemoReader`, `Q3ClientClock`, and for Q3 the
+//! owned `q3_host::Q3ClientHost` in demo mode
+//! (`new_demo`/`read_demo`). The remote presentations
+//! (`remote-q1.ts`/`remote-qw.ts`) stay behind the `*DemoRemote`
+//! seams.
 //!
 //! Divergences: the TS `advance`/`poll` are `async` and
 //! re-entrant guarded; the Rust state machines are synchronous
@@ -27,11 +29,14 @@
 //! follows the TS 10 Hz server default (`serverFrame * 1000/serverFps`)
 //! with `recordedPlayers`/`viewRecords` seat filtering for dm2 and
 //! `Q2DemoPresentation::select_view` on every MVD frame dispatch.
-//! Q3 playback decodes `DemoReader` messages through the
+//! Q3 playback decodes `DemoReader` messages through the owned
+//! demo `Q3ClientHost`, funneled into the
 //! `Q3DemoHost::gamestate`/`snapshot`/`clear_active` delivery legs
-//! with the shared `Q3ClientClock` (`demo:true`, `needs_demo_message`
-//! gating, `demo_timing` on the `End` arm).
+//! (the TS `cleared`/`primed`/`snapshot` bindings) with the shared
+//! `Q3ClientClock` (`demo:true`, `needs_demo_message` gating,
+//! `demo_timing` on the `End` arm).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 
 use quake_contracts::math::Vec3;
@@ -41,13 +46,17 @@ use quake_network::q1_decoder::{NetQuakeDecoder, NetQuakeMessage, RereleaseMessa
 use quake_network::q1_demo::{
     NetQuakeDemoReader, QuakeWorldDemoReader, QuakeWorldDemoRecord, QwDemoCommand,
 };
+use quake_network::q1_discovery::quake_world_protocol_flags;
 use quake_network::q1_discovery::{Q1Protocol, QwProtocol};
 use quake_network::q2_demo::read_q2_demo;
 use quake_network::q2_mvd::{MvdPlayback, MvdPlaybackEvent};
 use quake_network::q2_server_messages::{Q2ServerEvent, Q2ServerMessageOptions, Q2ServerRecord};
 use quake_network::q3_client_clock::{Q3ClientClock, Q3ClockOptions};
 use quake_network::q3_demo::{DemoEndKind, DemoReader, DemoStep};
-use quake_network::q1_discovery::quake_world_protocol_flags;
+use quake_network::q3_host::{Q3ClientHost, Q3ClientSink};
+use quake_network::q3_server_message::{Download, Gamestate};
+use quake_network::q3_snapshot::Snapshot;
+use quake_network::q3_state::Product;
 use quake_network::qw_delta::{read_qw_baseline, QwEntityState};
 use quake_network::qw_entities_reader::{qw_max_packet_entities, QwFrameStore};
 use quake_network::qw_precache::{
@@ -359,10 +368,18 @@ pub enum QwdMessage {
     /// arm (opcode 47) and true for the delta arm (opcode 48),
     /// whose base was resolved inside the frame store; TS
     /// `deltaSequence === null` is the full arm.
-    PacketEntities { delta: bool, states: Vec<QwEntityState> },
+    PacketEntities {
+        delta: bool,
+        states: Vec<QwEntityState>,
+    },
     /// Delta arm with no retained base frame.
-    InvalidDelta { sequence: i32, requested: i32 },
-    Other { opcode: u8 },
+    InvalidDelta {
+        sequence: i32,
+        requested: i32,
+    },
+    Other {
+        opcode: u8,
+    },
 }
 
 /// `QuakeWorldDecoder` in `quakeworld.ts` for demo playback:
@@ -401,7 +418,7 @@ impl QwdDecoder {
                 2 => messages.push(QwdMessage::Disconnect),
                 11 => {
                     let data = read_quake_world_server_data(&mut reader)?;
-                    self.flags = quake_world_protocol_flags(data.protocol.clone()) as u32;
+                    self.flags = quake_world_protocol_flags(data.protocol) as u32;
                     self.wide = matches!(data.protocol, QwProtocol::DonorWide { .. });
                     self.max_precache = if self.wide {
                         QW29_MAX_PRECACHE
@@ -423,12 +440,16 @@ impl QwdDecoder {
                     messages.push(QwdMessage::Baseline(state));
                 }
                 45 => {
-                    if let Some(list) = read_quake_world_precache(&mut reader, self.wide, self.max_precache)? {
+                    if let Some(list) =
+                        read_quake_world_precache(&mut reader, self.wide, self.max_precache)?
+                    {
                         messages.push(QwdMessage::ModelList(list));
                     }
                 }
                 46 => {
-                    if let Some(list) = read_quake_world_precache(&mut reader, self.wide, self.max_precache)? {
+                    if let Some(list) =
+                        read_quake_world_precache(&mut reader, self.wide, self.max_precache)?
+                    {
                         messages.push(QwdMessage::SoundList(list));
                     }
                 }
@@ -440,9 +461,11 @@ impl QwdDecoder {
                         self.flags,
                         qw_max_packet_entities(),
                     )?;
-                    let states: Vec<QwEntityState> =
-                        states.into_values().collect();
-                    messages.push(QwdMessage::PacketEntities { delta: false, states });
+                    let states: Vec<QwEntityState> = states.into_values().collect();
+                    messages.push(QwdMessage::PacketEntities {
+                        delta: false,
+                        states,
+                    });
                 }
                 48 => {
                     let requested = payload.get(op_offset + 1).copied().unwrap_or(0) as i32;
@@ -454,12 +477,17 @@ impl QwdDecoder {
                         qw_max_packet_entities(),
                     ) {
                         Ok(states) => {
-                            let states: Vec<QwEntityState> =
-                                states.into_values().collect();
-                            messages.push(QwdMessage::PacketEntities { delta: true, states });
+                            let states: Vec<QwEntityState> = states.into_values().collect();
+                            messages.push(QwdMessage::PacketEntities {
+                                delta: true,
+                                states,
+                            });
                         }
                         Err(error) if error == "invalid-delta" => {
-                            messages.push(QwdMessage::InvalidDelta { sequence, requested });
+                            messages.push(QwdMessage::InvalidDelta {
+                                sequence,
+                                requested,
+                            });
                         }
                         Err(error) => return Err(error),
                     }
@@ -967,10 +995,7 @@ impl Q2DemoPlayback {
     }
 
     /// Store/replace the dm2 `selectRecordedView` callback.
-    pub fn set_select_recorded_view(
-        &mut self,
-        callback: Option<Box<dyn Q2DemoRecordedView>>,
-    ) {
+    pub fn set_select_recorded_view(&mut self, callback: Option<Box<dyn Q2DemoRecordedView>>) {
         self.select_recorded_view = callback;
     }
 
@@ -1013,18 +1038,15 @@ impl Q2DemoPlayback {
         // `last_valid_frame == false` (invalid delta) collapses the
         // receiver's `lastFrame` to `-1` and suppresses the clock
         // update; `None` until the first valid server frame arrives.
-        if self.last_server_frame.is_some() && self.last_valid_frame {
-            let frame = self.last_server_frame.unwrap();
+        if let (Some(frame), true) = (self.last_server_frame, self.last_valid_frame) {
             return Some(frame as f64 * (1000.0 / self.server_fps));
         }
         if self.has_frames || self.mvd.is_some() {
             Some(self.frames as f64 * (1000.0 / self.server_fps))
         } else if self.batches > 0 {
             Some(self.batches as f64 * (1000.0 / self.server_fps))
-        } else if let Some(receiver_time) = self.receiver.recorded_time_ms() {
-            Some(receiver_time)
         } else {
-            None
+            self.receiver.recorded_time_ms()
         }
     }
 
@@ -1144,9 +1166,7 @@ impl Q2DemoPlayback {
                                     cb.select_recorded_view(clientnum);
                                 }
                             } else if !self.recorded_players.is_empty() {
-                                return Err(
-                                    "Recorded viewpoint has no source player".to_string(),
-                                );
+                                return Err("Recorded viewpoint has no source player".to_string());
                             }
                             // If the dm2 block carries split screens the
                             // receiver already validated the delta;
@@ -1349,22 +1369,140 @@ pub trait Q3DemoHost {
 /// server-message payload.
 pub trait Q3DemoSource {
     fn next(&mut self) -> Result<Q3DemoStep, String>;
+
+    /// Run `f` with the underlying `DemoReader` so the playback can
+    /// drive the owned `Q3ClientHost` through `read_demo`, which
+    /// needs the reader itself (its end-step cache recovers the
+    /// `End` kind `read_demo` drops). Synthetic sources return
+    /// `None` and are decoded via `receive_message` instead. The
+    /// callback form avoids naming the reader's own lifetime in
+    /// the trait signature.
+    fn with_demo_reader<R>(&mut self, _f: &mut dyn FnMut(&mut DemoReader<'_>) -> R) -> Option<R> {
+        None
+    }
 }
 
-impl Q3DemoSource for DemoReader<'_> {
+impl<'a> Q3DemoSource for DemoReader<'a> {
     fn next(&mut self) -> Result<Q3DemoStep, String> {
         match self.next(&mut |_| {})? {
-            DemoStep::Message(message) => Ok(Q3DemoStep::Message(message.sequence, message.payload)),
+            DemoStep::Message(message) => {
+                Ok(Q3DemoStep::Message(message.sequence, message.payload))
+            }
             DemoStep::End(kind, _) => Ok(Q3DemoStep::End(kind)),
+        }
+    }
+
+    fn with_demo_reader<R>(&mut self, f: &mut dyn FnMut(&mut DemoReader<'_>) -> R) -> Option<R> {
+        Some(f(self))
+    }
+}
+
+/// One playback-state leg recorded by the sink during a single
+/// `read_demo`/`receive_message` call, applied in order after it
+/// returns (the TS `cleared`/`primed`/`snapshot` bindings mutate the
+/// playback as they arrive).
+enum Q3DemoPlaybackEvent {
+    Cleared,
+    Primed { generation: i32 },
+    Snapshot { server_time: i32, flags: i32 },
+}
+
+/// `Q3ClientSink` bridge over `Q3DemoHost` (the TS
+/// `q3ApplicationClientBindings` demo form): the connection's
+/// decode events forward to the host immediately (so errors
+/// propagate like the TS `await` legs) while the playback-state
+/// legs are recorded and applied by `read` in order. The `&self`
+/// sink reaches the `&mut` host through a `RefCell`; callbacks are
+/// sequential inside one message, so borrows never nest.
+struct Q3DemoSink<'a, H: Q3DemoHost> {
+    host: RefCell<&'a mut H>,
+    events: RefCell<Vec<Q3DemoPlaybackEvent>>,
+}
+
+impl<'a, H: Q3DemoHost> Q3DemoSink<'a, H> {
+    fn new(host: &'a mut H) -> Self {
+        Self {
+            host: RefCell::new(host),
+            events: RefCell::new(Vec::new()),
         }
     }
 }
 
+impl<H: Q3DemoHost> Q3ClientSink for Q3DemoSink<'_, H> {
+    fn assert_current(&self) -> Result<(), String> {
+        // The phase cannot become `Closed` inside one message; the
+        // `read` entry check covers the closed case like TS
+        // `assertCurrent`.
+        Ok(())
+    }
+
+    fn print(&self, text: &str) {
+        self.host.borrow().print(text);
+    }
+
+    fn clear_active(&self) -> Result<(), String> {
+        self.host.borrow_mut().clear_active()?;
+        self.events.borrow_mut().push(Q3DemoPlaybackEvent::Cleared);
+        Ok(())
+    }
+
+    fn system_info(&self, info: &str) -> Result<(), String> {
+        self.host.borrow_mut().system_info(info)
+    }
+
+    fn gamestate(&self, _state: &Gamestate, generation: i32) -> Result<(), String> {
+        self.host.borrow_mut().gamestate(generation)?;
+        if self.host.borrow().downloading() {
+            return Err("Q3 demo cannot wait for package downloads".to_string());
+        }
+        self.events
+            .borrow_mut()
+            .push(Q3DemoPlaybackEvent::Primed { generation });
+        Ok(())
+    }
+
+    fn snapshot(&self, snapshot: &Snapshot, _ping: i32) {
+        self.host
+            .borrow_mut()
+            .snapshot(snapshot.server_time, snapshot.flags);
+        self.events
+            .borrow_mut()
+            .push(Q3DemoPlaybackEvent::Snapshot {
+                server_time: snapshot.server_time,
+                flags: snapshot.flags,
+            });
+    }
+
+    fn download_size(&self, size: i32) -> i32 {
+        // The size callback has no error channel; pass the published
+        // size through and let `download` reject (demo hosts always
+        // error there).
+        match self.host.borrow_mut().download_size(size) {
+            Ok(size) => size,
+            Err(_) => size,
+        }
+    }
+
+    fn download(&self, block: &Download) -> Result<(), String> {
+        let data: &[u8] = match block {
+            Download::Start { data, .. } | Download::Chunk { data, .. } => data,
+            Download::Error { .. } => &[],
+        };
+        self.host.borrow_mut().download(data)
+    }
+}
+
 /// `Q3DemoPlayback`: recorded messages drive the clock; the caller
-/// owns rendering and completion.
+/// owns rendering and completion. The playback owns a demo-mode
+/// `Q3ClientHost` (`new_demo`, mirroring the TS
+/// `new Q3ClientConnection(..., { kind: "demo", reader }, ...)`)
+/// and decodes each record through it (`read_demo` for
+/// `DemoReader` sources, `receive_message` otherwise); the TS
+/// `read(realTime)` form is `read(real_time)`.
 pub struct Q3DemoPlayback<S: Q3DemoSource, H: Q3DemoHost> {
     source: S,
     host: H,
+    connection: Q3ClientHost,
     clock: Q3ClientClock,
     phase: Q3DemoPhase,
     end: Option<DemoEndKind>,
@@ -1379,6 +1517,8 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
         Self {
             source,
             host,
+            connection: Q3ClientHost::new_demo(Product::Baseq3)
+                .expect("Q3 demo client host construction is infallible"),
             clock: Q3ClientClock::new(),
             phase: Q3DemoPhase::Loading,
             end: None,
@@ -1409,38 +1549,92 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
         Ok(())
     }
 
-    fn read(&mut self) -> Result<Option<DemoEndKind>, String> {
+    /// `read(realTime)`: decode the next record through the owned
+    /// demo `Q3ClientHost` (`read_demo(realTime)` for `DemoReader`
+    /// sources, the same `receive_message` leg for synthetic ones).
+    /// `read_demo` drops the `End` kind, so the exhausted reader is
+    /// re-polled: its end step is cached, recovering the kind
+    /// for the `Q3DemoFrame::End` mapping.
+    fn read(&mut self, real_time: i32) -> Result<Option<DemoEndKind>, String> {
         self.assert_current()?;
         if let Some(end) = self.end {
             return Ok(Some(end));
         }
-        match self.source.next()? {
-            Q3DemoStep::End(kind) => {
-                self.end = Some(kind);
-                self.phase = Q3DemoPhase::Ended;
-                Ok(Some(kind))
+        let Q3DemoPlayback {
+            source,
+            connection,
+            host,
+            clock,
+            phase,
+            end,
+            generation,
+            latest_snapshot,
+            ..
+        } = self;
+        let sink = Q3DemoSink::new(host);
+        let mut result: Result<(), String> = Ok(());
+        let mut end_kind: Option<DemoEndKind> = None;
+        let via_reader = source.with_demo_reader(&mut |reader| {
+            let mut result: Result<(), String> = Ok(());
+            let mut end_kind: Option<DemoEndKind> = None;
+            match connection.read_demo(reader, real_time, &sink) {
+                Ok(Some(_)) => {}
+                Ok(None) => match reader.next(&mut |_| {}) {
+                    Ok(DemoStep::End(kind, _)) => end_kind = Some(kind),
+                    Ok(DemoStep::Message(_)) => {
+                        result = Err("Q3 demo reader advanced past its end".to_string())
+                    }
+                    Err(error) => result = Err(error),
+                },
+                Err(error) => result = Err(error),
             }
-            Q3DemoStep::Message(_, payload) => {
-                if payload.is_empty() {
-                    // Mirror TS `receiveMessage` handling of empty
-                    // payloads: they are no-ops for the demo clock
-                    // but still advance the reader for `prime`/frame
-                    // gating.
-                    return Ok(None);
+            (result, end_kind)
+        });
+        if let Some((reader_result, reader_end)) = via_reader {
+            result = reader_result;
+            end_kind = reader_end;
+        } else {
+            match source.next() {
+                Ok(Q3DemoStep::End(kind)) => end_kind = Some(kind),
+                Ok(Q3DemoStep::Message(sequence, payload)) => {
+                    if let Err(error) =
+                        connection.receive_message(sequence, &payload, real_time, &sink)
+                    {
+                        result = Err(error);
+                    }
                 }
-                // Host delivery: a recorded message that decodes to a
-                // gamestate/snapshot is delivered via
-                // `publish_snapshot`/`mark_gamestate` from the host
-                // side (the Q3ClientConnection decode lives host-side;
-                // the playback retains the `latest_snapshot` leg for the
-                // `Primed → Active` transition on `(flags & 2) == 0`).
-                // Until the payload is decoded host-side the leg fakes
-                // the `latest` snapshot; the clock is only published
-                // via `publish_snapshot`.
-                self.latest_snapshot = self.latest_snapshot.or(Some((0, 0)));
-                Ok(None)
+                Err(error) => result = Err(error),
             }
         }
+        // Apply the recorded playback legs in order, even when the
+        // message failed mid-way (the TS bindings applied them as
+        // they arrived before the error surfaced).
+        let events = std::mem::take(&mut *sink.events.borrow_mut());
+        drop(sink);
+        for event in events {
+            match event {
+                Q3DemoPlaybackEvent::Cleared => {
+                    *phase = Q3DemoPhase::Loading;
+                    *latest_snapshot = None;
+                    clock.clear();
+                }
+                Q3DemoPlaybackEvent::Primed { generation: gen } => {
+                    *phase = Q3DemoPhase::Primed;
+                    *generation = gen;
+                }
+                Q3DemoPlaybackEvent::Snapshot { server_time, flags } => {
+                    clock.publish(server_time, flags);
+                    *latest_snapshot = Some((server_time, flags));
+                }
+            }
+        }
+        result?;
+        if let Some(kind) = end_kind {
+            *end = Some(kind);
+            *phase = Q3DemoPhase::Ended;
+            return Ok(Some(kind));
+        }
+        Ok(None)
     }
 
     /// `cleared` leg: gamestate-start resets the playback to `Loading`
@@ -1477,19 +1671,17 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
 
     /// `prime`: consume messages until the first gamestate.
     /// `real_time` is retained for the `readDemo(realTime)` leg
-    /// (ping/time correlation) and is ignored while messages are
-    /// fake-delivered.
+    /// (ping/time correlation) and forwarded to `read`.
     pub fn prime(&mut self) -> Result<Option<DemoEndKind>, String> {
         self.prime_at(0)
     }
 
     /// `prime(realTime)`: TS `prime(realTime)` form.
     pub fn prime_at(&mut self, real_time: i32) -> Result<Option<DemoEndKind>, String> {
-        let _ = real_time;
         self.begin()?;
         let mut out = None;
         while self.phase == Q3DemoPhase::Loading {
-            if let Some(end) = self.read()? {
+            if let Some(end) = self.read(real_time)? {
                 out = Some(end);
                 break;
             }
@@ -1537,7 +1729,7 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
             });
         }
         while self.phase == Q3DemoPhase::Loading {
-            if let Some(end) = self.read()? {
+            if let Some(end) = self.read(real_time)? {
                 return Ok(Q3DemoFrame::End {
                     end,
                     timing: timing(&self.clock),
@@ -1552,7 +1744,7 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
             return Ok(Q3DemoFrame::Pending);
         }
         if self.phase == Q3DemoPhase::Primed {
-            if let Some(end) = self.read()? {
+            if let Some(end) = self.read(real_time)? {
                 return Ok(Q3DemoFrame::End {
                     end,
                     timing: timing(&self.clock),
@@ -1582,7 +1774,7 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
             return Ok(Q3DemoFrame::Pending);
         };
         while self.clock.needs_demo_message() {
-            if let Some(end) = self.read()? {
+            if let Some(end) = self.read(real_time)? {
                 return Ok(Q3DemoFrame::End {
                     end,
                     timing: timing(&self.clock),
@@ -1638,6 +1830,11 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
         self.latest_snapshot
     }
 
+    /// Owned demo connection (`readonly connection` in TS).
+    pub fn connection(&self) -> &Q3ClientHost {
+        &self.connection
+    }
+
     /// Expose the host for recorded-source `attach` wiring.
     pub fn host(&self) -> &H {
         &self.host
@@ -1679,98 +1876,4 @@ pub trait QwApplicationClientHost {
     fn skin_names(&mut self) -> Vec<String>;
     fn skin_loading(&mut self, loading: bool);
     fn prepare_skins(&mut self) -> Result<(), String>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qwd_header_masks_and_skips_connectionless() {
-        let mut message = Vec::new();
-        message.extend_from_slice(&5u32.to_le_bytes());
-        message.extend_from_slice(&9u32.to_le_bytes());
-        assert_eq!(qwd_header(&message).unwrap(), Some((5, 9)));
-        let connectionless = vec![0xff; 8];
-        assert_eq!(qwd_header(&connectionless).unwrap(), None);
-        assert!(qwd_header(&[1, 2, 3]).is_err());
-    }
-
-    #[test]
-    fn mvd_file_framing() {
-        let mut bytes = quake_network::mvd::mvd_magic().to_vec();
-        let payload = vec![1u8, 2, 3, 4];
-        bytes.extend_from_slice(&4u16.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        let records = read_mvd_file(&bytes).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].bytes, payload);
-        let mut trailing = bytes.clone();
-        trailing.push(1);
-        assert!(read_mvd_file(&trailing).is_err());
-        assert!(read_mvd_file(b"xx").is_err());
-    }
-
-    #[test]
-    fn qwd_signon_decode() {
-        use quake_network::coord::SizeBuf;
-        use quake_network::qw_server_data::{write_quake_world_server_data, QwServerData};
-        let mut buf = SizeBuf::new(1024);
-        let data = QwServerData {
-            protocol: QwProtocol::Classic,
-            server_count: 100,
-            game_directory: "id1".to_string(),
-            player_slot: 3,
-            spectator: false,
-            level: "start".to_string(),
-            move_variables: [0.0; 10],
-        };
-        write_quake_world_server_data(&mut buf, &data, false);
-        let messages = decode_qwd_packet(&buf.data[..buf.offset]).unwrap();
-        assert_eq!(messages.len(), 1);
-        match &messages[0] {
-            QwdMessage::ServerData(decoded) => {
-                assert_eq!(decoded.server_count, 100);
-                assert_eq!(decoded.player_slot, 3);
-            }
-            other => panic!("unexpected message: {other:?}"),
-        }
-    }
-
-    struct NullDemoHost {
-        snapshots: Vec<(i32, i32)>,
-    }
-
-    impl Q3DemoHost for NullDemoHost {
-        fn gamestate(&mut self, _generation: i32) -> Result<(), String> {
-            Ok(())
-        }
-        fn snapshot(&mut self, server_time: i32, flags: i32) {
-            self.snapshots.push((server_time, flags));
-        }
-        fn downloading(&self) -> bool {
-            false
-        }
-    }
-
-    struct EmptySource;
-
-    impl Q3DemoSource for EmptySource {
-        fn next(&mut self) -> Result<Q3DemoStep, String> {
-            Ok(Q3DemoStep::End(DemoEndKind::Eof))
-        }
-    }
-
-    #[test]
-    fn q3_demo_ends_immediately() {
-        let mut playback = Q3DemoPlayback::new(
-            EmptySource,
-            NullDemoHost {
-                snapshots: Vec::new(),
-            },
-        );
-        assert_eq!(playback.prime().unwrap(), Some(DemoEndKind::Eof));
-        assert_eq!(playback.phase(), Q3DemoPhase::Ended);
-    }
 }

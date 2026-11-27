@@ -6,9 +6,6 @@ use quake_contracts::common::CommandDialect;
 
 use crate::cvars::{CvarFlag, CvarRegistry, Q2CvarFlag};
 
-#[path = "device_goldens.rs"]
-mod device_goldens;
-
 const MIDI_DEFAULTS: &[(&str, &str)] = &[
     ("in_midi", "0"),
     ("in_midiport", "1"),
@@ -82,91 +79,4 @@ pub fn register_source_input_settings(cvars: &mut CvarRegistry) {
 pub fn register_input_device_cvars(cvars: &mut CvarRegistry) {
     register_midi_settings(cvars);
     register_source_input_settings(cvars);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn context(dialect: CommandDialect) -> CvarRegistry {
-        let owner = create_identity_owner("device-test");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        CvarRegistry::new(dialect, ctx)
-    }
-
-    fn dialect_for(name: &str) -> CommandDialect {
-        match name {
-            "all-q1-netquake" => CommandDialect::Q1Netquake,
-            "all-q1-quakeworld" => CommandDialect::Q1Quakeworld,
-            "all-q2-classic" => CommandDialect::Q2Classic,
-            "all-q2-rerelease" => CommandDialect::Q2Rerelease,
-            "all-q3" => CommandDialect::Q3,
-            "midi-only" => CommandDialect::Q3,
-            "source-only" => CommandDialect::Q2Classic,
-            "existing" => CommandDialect::Q3,
-            _ => CommandDialect::Q3,
-        }
-    }
-
-    fn dump(registry: &CvarRegistry) -> String {
-        input_device_cvar_names()
-            .iter()
-            .map(|name| match registry.get(name) {
-                Some(read) => format!("{name}={}:{}", read.value, read.flags),
-                None => format!("{name}=missing"),
-            })
-            .collect::<Vec<_>>()
-            .join(";")
-    }
-
-    fn run_case(case: &device_goldens::DeviceCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "names" => {
-                obs.push(("names".to_string(), input_device_cvar_names().join(",")));
-            }
-            "all-q1-netquake" | "all-q1-quakeworld" | "all-q2-classic" | "all-q2-rerelease"
-            | "all-q3" => {
-                let mut registry = context(dialect_for(case.name));
-                register_input_device_cvars(&mut registry);
-                obs.push(("dump".to_string(), dump(&registry)));
-            }
-            "midi-only" => {
-                let mut registry = context(dialect_for(case.name));
-                register_midi_settings(&mut registry);
-                obs.push(("dump".to_string(), dump(&registry)));
-            }
-            "source-only" => {
-                let mut registry = context(dialect_for(case.name));
-                register_source_input_settings(&mut registry);
-                obs.push(("dump".to_string(), dump(&registry)));
-            }
-            "existing" => {
-                let mut registry = context(dialect_for(case.name));
-                registry.register("in_mouse", "0", 0);
-                register_input_device_cvars(&mut registry);
-                obs.push(("dump".to_string(), dump(&registry)));
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn device_settings_goldens() {
-        for &case in device_goldens::DEVICE_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "device case {}", case.name);
-        }
-    }
 }

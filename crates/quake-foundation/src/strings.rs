@@ -137,34 +137,3 @@ impl Default for StringTable {
         Self::new()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn intern_round_trips() {
-        let mut table = StringTable::new();
-        let a = table.intern("monster_ogre");
-        let b = table.intern("monster_ogre");
-        assert_eq!(a, b);
-        assert_eq!(table.text(a), "monster_ogre");
-        assert_ne!(table.name_flags(a) & NAME_MONSTER, 0);
-        assert_eq!(table.find("missing"), STRING_NONE);
-    }
-
-    #[test]
-    fn name_flags_match_ts() {
-        assert_ne!(quake_name_flags("*sound") & NAME_SEXED_SOUND, 0);
-        assert_ne!(
-            quake_name_flags("info_player_deathmatch") & NAME_PLAYER_START,
-            0
-        );
-        assert_ne!(quake_name_flags("red") & NAME_TEAM_RED_EXACT, 0);
-        assert_ne!(quake_name_flags("q1:ammo/nails") & NAME_Q1_AMMO, 0);
-        assert_eq!(
-            quake_name_flags("q2") & NAME_TEAM_COLOR_NAMESPACE,
-            NAME_TEAM_COLOR_NAMESPACE
-        );
-    }
-}

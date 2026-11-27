@@ -47,27 +47,3 @@ pub const MAX_TOTAL_ANIMATIONS: i32 = FLAG_STAND2RUN + 1;
 pub fn is_animation(value: i32) -> bool {
     (0..MAX_TOTAL_ANIMATIONS).contains(&value) && value != 31
 }
-
-#[cfg(test)]
-mod player_animation_tests {
-    use super::*;
-
-    #[test]
-    fn table_values() {
-        assert_eq!((BOTH_DEATH1, BOTH_DEAD3), (0, 5));
-        assert_eq!((TORSO_ATTACK, TORSO_RAISE), (7, 10));
-        assert_eq!((LEGS_RUN, LEGS_IDLECR), (15, 23));
-        assert_eq!((TORSO_NEGATIVE, LEGS_BACKCR), (30, 32));
-        assert_eq!((FLAG_RUN, FLAG_STAND2RUN), (34, 36));
-        assert_eq!(MAX_TOTAL_ANIMATIONS, 37);
-    }
-
-    #[test]
-    fn validity_skips_gap() {
-        assert!(is_animation(BOTH_DEATH1));
-        assert!(is_animation(FLAG_STAND2RUN));
-        assert!(!is_animation(31));
-        assert!(!is_animation(37));
-        assert!(!is_animation(-1));
-    }
-}

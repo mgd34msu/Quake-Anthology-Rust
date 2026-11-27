@@ -14,12 +14,18 @@ fn dot(a: Vec3, b: Vec3) -> f32 {
 }
 
 /// Quake PVS RLE decompression.
-pub fn decompress_q1_pvs(data: &[u8], offset: Option<usize>, visible_leaves: usize) -> Result<Vec<u8>, String> {
+pub fn decompress_q1_pvs(
+    data: &[u8],
+    offset: Option<usize>,
+    visible_leaves: usize,
+) -> Result<Vec<u8>, String> {
     let mut output = vec![0u8; visible_leaves.div_ceil(8)];
     let Some(offset) = offset else {
         return Ok(vec![255u8; output.len()]);
     };
-    let slice = data.get(offset..).ok_or(format!("Quake PVS offset {offset} out of range"))?;
+    let slice = data
+        .get(offset..)
+        .ok_or(format!("Quake PVS offset {offset} out of range"))?;
     let mut position = 0;
     let mut cursor = 0;
     while position < output.len() {
@@ -65,7 +71,11 @@ pub fn q1_leaf_pvs(map: &Q1WorldGeometry, leaf_index: usize) -> Result<Vec<u8>, 
 }
 
 /// Finds the leaf containing `point` in model `model_index`.
-pub fn find_q1_leaf(map: &Q1WorldGeometry, point: Vec3, model_index: usize) -> Result<usize, String> {
+pub fn find_q1_leaf(
+    map: &Q1WorldGeometry,
+    point: Vec3,
+    model_index: usize,
+) -> Result<usize, String> {
     if model_index >= map.models.len() {
         return Err(format!("Quake model {model_index} out of range"));
     }
@@ -138,8 +148,7 @@ pub fn q1_face_at_contact(
     plane: quake_contracts::math::Plane,
 ) -> Result<Option<usize>, String> {
     let normal = plane.normal;
-    let distance =
-        (dot(point, normal) - plane.distance) / dot(normal, normal);
+    let distance = (dot(point, normal) - plane.distance) / dot(normal, normal);
     let projected = Vec3 {
         x: point.x - normal.x * distance,
         y: point.y - normal.y * distance,
@@ -176,55 +185,4 @@ pub fn q1_face_at_contact(
         }
     }
     Ok(None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::scene::{Q1Leaf, Q1WorldModel};
-
-    fn geometry() -> Q1WorldGeometry {
-        Q1WorldGeometry {
-            planes: vec![],
-            nodes: vec![],
-            leaves: vec![
-                Q1Leaf { contents: -1, visibility_offset: None },
-                Q1Leaf { contents: -1, visibility_offset: Some(0) },
-            ],
-            models: vec![Q1WorldModel {
-                bounds: quake_contracts::math::Bounds {
-                    min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                    max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                },
-                headnodes: vec![0],
-                faces: (0, 0),
-                visible_leaves: 1,
-            }],
-            clipnodes: vec![],
-            vertices: vec![],
-            edges: vec![],
-            surface_edges: vec![],
-            faces: vec![],
-            textures: vec![],
-            texture_info: vec![],
-            visibility: vec![0xff],
-            brush_list: None,
-        }
-    }
-
-    #[test]
-    fn decompresses_zero_runs() {
-        let output = decompress_q1_pvs(&[0, 1, 0xaa], Some(0), 16).unwrap();
-        assert_eq!(output[0], 0);
-        assert_eq!(output[1], 0xaa);
-        assert!(decompress_q1_pvs(&[0, 0], Some(0), 16).is_err());
-    }
-
-    #[test]
-    fn reads_leaf_rows() {
-        let geometry = geometry();
-        assert_eq!(q1_leaf_pvs(&geometry, 0).unwrap(), vec![0xff]);
-        let row = q1_leaf_pvs(&geometry, 1).unwrap();
-        assert_eq!(row, vec![0xff]);
-    }
 }

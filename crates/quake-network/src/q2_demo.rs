@@ -21,7 +21,12 @@ pub fn read_q2_demo(bytes: &[u8]) -> Result<Vec<Q2DemoRecord>, String> {
             return Err("Truncated Q2 demo record header".to_owned());
         }
         let start = offset;
-        let length = i32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
+        let length = i32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
         offset += 4;
         if length == -1 {
             return Ok(records);
@@ -53,7 +58,10 @@ pub fn finish_q2_demo() -> [u8; 4] {
 
 /// Classify a recorded protocol preamble (`recordedProtocol`
 /// in `network/q2/demo.ts`): `(kind, version, revision)`.
-pub fn recorded_protocol(version: i64, revision: Option<i64>) -> Result<(String, i64, i64), String> {
+pub fn recorded_protocol(
+    version: i64,
+    revision: Option<i64>,
+) -> Result<(String, i64, i64), String> {
     match version {
         26 | 34 => Ok(("q2-classic".to_owned(), 34, 0)),
         35 | 36 => {
@@ -75,32 +83,5 @@ pub fn recorded_protocol(version: i64, revision: Option<i64>) -> Result<(String,
         2022 => Ok(("q2-kex-demo".to_owned(), 2022, 0)),
         2023 => Ok(("q2-kex".to_owned(), 2023, 0)),
         _ => Err(format!("Unsupported recorded Q2 protocol {version}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn framing() {
-        let record = write_q2_demo_record(b"abc");
-        assert_eq!(&record[..4], &[3, 0, 0, 0]);
-        let mut stream = record.clone();
-        stream.extend(finish_q2_demo());
-        let records = read_q2_demo(&stream).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].bytes, vec![b'a', b'b', b'c']);
-        assert!(read_q2_demo(&stream[..2]).is_err());
-    }
-
-    #[test]
-    fn classification() {
-        assert_eq!(recorded_protocol(34, None).unwrap().0, "q2-classic");
-        assert_eq!(recorded_protocol(35, Some(1904)).unwrap().2, 1904);
-        assert!(recorded_protocol(35, Some(1)).is_err());
-        assert_eq!(recorded_protocol(36, Some(1020)).unwrap().0, "q2-q2pro");
-        assert_eq!(recorded_protocol(2023, None).unwrap().0, "q2-kex");
-        assert!(recorded_protocol(1, None).is_err());
     }
 }

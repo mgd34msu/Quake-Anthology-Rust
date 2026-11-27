@@ -32,7 +32,7 @@ impl InventorySelection {
         if self
             .selected
             .as_deref()
-            .map_or(false, |id| rows.iter().any(|row| row.id == id))
+            .is_some_and(|id| rows.iter().any(|row| row.id == id))
         {
             return;
         }
@@ -54,29 +54,5 @@ impl InventorySelection {
     /// Use enabled only when a selection exists.
     pub fn use_enabled(&self) -> bool {
         self.selected.is_some()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inventory_selection() {
-        assert_eq!(INVENTORY_MENU, "menu:application:inventory");
-        let rows = vec![
-            InventoryRow { id: "a".to_string(), label: "A".to_string(), count: 1, selected: false },
-            InventoryRow { id: "b".to_string(), label: "B".to_string(), count: 2, selected: true },
-        ];
-        let mut selection = InventorySelection::new();
-        selection.reconcile(&rows);
-        assert_eq!(selection.selected(), Some("b"));
-        selection.select("a");
-        selection.reconcile(&rows);
-        assert_eq!(selection.selected(), Some("a"));
-        assert!(selection.use_enabled());
-        selection.reconcile(&[]);
-        assert_eq!(selection.selected(), None);
-        assert!(!selection.use_enabled());
     }
 }

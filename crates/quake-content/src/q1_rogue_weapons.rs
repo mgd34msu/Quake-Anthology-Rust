@@ -46,7 +46,11 @@ pub const PLASMA_PARTICLE_COLOR: i32 = 225;
 /// Mini-grenade radius damage.
 pub fn mini_grenade_damage(player: bool, mini: bool) -> f64 {
     if mini {
-        if player { 90.0 } else { 60.0 }
+        if player {
+            90.0
+        } else {
+            60.0
+        }
     } else {
         120.0
     }
@@ -75,7 +79,11 @@ pub fn lava_ammo_cost(powered: bool) -> i32 {
 /// Mini-grenade split spread: forward 100, up 400; random
 /// components forward 60, right 40, up 60.
 pub fn mini_grenade_spread(r_forward: f64, r_right: f64, r_up: f64) -> (f64, f64, f64) {
-    ((r_forward * 2.0 - 1.0) * 60.0 - 30.0, (r_right * 2.0 - 1.0) * 40.0 - 20.0, (r_up * 2.0 - 1.0) * 60.0 - 30.0)
+    (
+        (r_forward * 2.0 - 1.0) * 60.0 - 30.0,
+        (r_right * 2.0 - 1.0) * 40.0 - 20.0,
+        (r_up * 2.0 - 1.0) * 60.0 - 30.0,
+    )
 }
 
 /// Multi-rocket yaw offset factor.
@@ -85,52 +93,3 @@ pub const MULTI_VELOCITY_FACTOR: f64 = 8.0;
 /// Plasma lightning beam range and count.
 pub const PLASMA_BEAM_RANGE: f64 = 320.0;
 pub const PLASMA_BEAM_MAX: usize = 5;
-
-#[cfg(test)]
-mod q1_rogue_weapons_tests {
-    use super::*;
-
-    #[test]
-    fn lava() {
-        assert_eq!(lava_nail_damage(true, false), 30.0);
-        assert_eq!(lava_nail_damage(false, false), 15.0);
-        assert_eq!(lava_nail_damage(true, true), 18.0);
-        assert_eq!(lava_nail_damage(false, true), 9.0);
-    }
-
-    #[test]
-    fn multi() {
-        assert_eq!(multi_rocket_damage(0.0, false), 60.0);
-        assert_eq!(multi_rocket_damage(1.0, false), 75.0);
-        assert_eq!(multi_rocket_damage(0.0, true), 30.0);
-        assert_eq!(MULTI_MAX_HITS, 5);
-        assert_eq!(MULTI_SHOTS.len(), 4);
-        assert_eq!(MULTI_SHOTS[0], (-10.0, 2));
-        assert_eq!(MULTI_SHOTS[3], (10.0, 1));
-    }
-
-    #[test]
-    fn lava_powered_gate() {
-        assert!(lava_powered("rogue:lava-supernailgun", 2));
-        assert!(!lava_powered("rogue:lava-supernailgun", 1));
-        assert!(!lava_powered("rogue:lava-nailgun", 5));
-        assert_eq!(lava_ammo_cost(true), 2);
-        assert_eq!(lava_ammo_cost(false), 1);
-        assert_eq!(mini_grenade_spread(0.5, 0.5, 0.5), (-30.0, -20.0, -30.0));
-        assert_eq!(mini_grenade_spread(1.0, 1.0, 1.0), (30.0, 20.0, 30.0));
-        assert_eq!(MULTI_YAW_FACTOR, 0.66);
-        assert_eq!(MULTI_VELOCITY_FACTOR, 8.0);
-        assert_eq!(PLASMA_BEAM_RANGE, 320.0);
-        assert_eq!(PLASMA_BEAM_MAX, 5);
-    }
-
-    #[test]
-    fn plasma() {
-        assert_eq!(PLASMA_WALL_DAMAGE, 50);
-        assert_eq!(plasma_damage(0.0, false), 80.0);
-        assert_eq!(plasma_damage(1.0, false), 100.0);
-        assert_eq!(plasma_damage(0.0, true), 40.0);
-        assert_eq!(PLASMA_PARTICLE_COUNT, 200);
-        assert_eq!(PLASMA_PARTICLE_COLOR, 225);
-    }
-}

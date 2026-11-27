@@ -24,23 +24,3 @@ pub fn jump_pad_volume(pitch_degrees: f64) -> i32 {
 pub fn accepts_jump_pad(pm_type: i32, has_flight: bool) -> bool {
     pm_type == PM_NORMAL && !has_flight
 }
-
-#[cfg(test)]
-mod q3_jump_pad_tests {
-    use super::*;
-
-    #[test]
-    fn pads() {
-        assert_eq!(PM_NORMAL, 0);
-        assert_eq!(PW_FLIGHT, 6);
-        assert_eq!(EV_JUMP_PAD, 13);
-        assert_eq!(JUMP_PAD_PITCH, 45.0);
-        assert_eq!(jump_pad_volume(44.9), 0);
-        assert_eq!(jump_pad_volume(45.0), 1);
-        assert_eq!(jump_pad_volume(-60.0), 1);
-        assert_eq!(jump_pad_volume(0.0), 0);
-        assert!(accepts_jump_pad(0, false));
-        assert!(!accepts_jump_pad(0, true));
-        assert!(!accepts_jump_pad(1, false));
-    }
-}

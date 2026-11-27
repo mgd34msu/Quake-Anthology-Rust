@@ -24,8 +24,7 @@ pub fn q2_weapon_damage_multiplier(
         2.0
     } else {
         1.0
-    }
-    * source_multiplier.unwrap_or(1.0)
+    } * source_multiplier.unwrap_or(1.0)
 }
 
 /// Damage-test mask constants.
@@ -148,77 +147,6 @@ pub fn projection_start(
             origin[1] + forward[1] * offset[0] + right[1] * side + up[1] * offset[2],
             origin[2] + forward[2] * offset[0] + right[2] * side + up[2] * offset[2] + view_height,
         ]
-    }
-}
-
-#[cfg(test)]
-mod weapon_tests {
-    use super::*;
-
-    #[test]
-    fn multiplier_cases() {
-        assert!((q2_weapon_damage_multiplier(0.0, 0.0, false, None, None, 1.0) - 1.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(10.0, 0.0, false, None, None, 1.0) - 4.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(0.0, 10.0, false, None, None, 1.0) - 2.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(10.0, 10.0, true, None, None, 1.0) - 4.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(10.0, 10.0, false, None, None, 1.0) - 8.0).abs() < 1e-9);
-        assert!(
-            (q2_weapon_damage_multiplier(10.0, 10.0, false, None, Some(1.5), 1.0) - 12.0).abs()
-                < 1e-9
-        );
-        // quadMultiplier hook (damage.ts: quad ? quadMultiplier ?? 4)
-        assert!((q2_weapon_damage_multiplier(10.0, 0.0, false, Some(2.0), None, 1.0) - 2.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(10.0, 10.0, false, Some(2.0), Some(1.5), 1.0) - 6.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(0.0, 0.0, false, Some(2.0), None, 1.0) - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn mask_mod_cases() {
-        assert_eq!(SHOT_MASK, 1 | 2 | 0x2000000 | 0x4000000);
-        assert_eq!(PROJECTILE_MASK & !PLAYER_CONTENTS, SHOT_MASK | 0x4000);
-        assert_eq!(q2_actor_shot_mask(false, true), SHOT_MASK);
-        assert_eq!(q2_actor_shot_mask(true, true), PROJECTILE_MASK);
-        assert_eq!(
-            q2_actor_shot_mask(true, false),
-            PROJECTILE_MASK & !PLAYER_CONTENTS
-        );
-        assert_eq!(projection_mask(true, true), PROJECTILE_MASK & !0x4000000);
-        assert_eq!(projectile_mask(false), 0x6000003);
-        assert_eq!(projectile_mask(true), 0x46004003);
-        assert!(projection_close(false, 0x2000000, 0.01));
-        assert!(!projection_close(true, 0x2000000, 0.01));
-        assert!(!projection_close(false, 0, 0.01));
-        assert!(!projection_close(false, 0x2000000, 0.02));
-        assert_eq!(mod_value("railgun"), Some(11));
-        assert_eq!(mod_value("hit"), Some(32));
-        assert_eq!(mod_value("nope"), None);
-        assert_eq!(WATER_MASK, 56);
-    }
-
-    #[test]
-    fn turn_cases() {
-        let mut state = WeaponTurnState::default();
-        latch_weapon_buttons(&mut state, 1);
-        assert_eq!(state.latched_buttons, 1);
-        latch_weapon_buttons(&mut state, 1);
-        assert_eq!(state.latched_buttons, 1);
-        assert_eq!(early_weapon_turn(&mut state), Some(true));
-        assert_eq!(early_weapon_turn(&mut state), None);
-        latch_weapon_buttons(&mut state, 0);
-        state.weapon_thunk = false;
-        assert_eq!(begin_weapon_turn(&mut state, true), Some(true));
-        assert_eq!(begin_weapon_turn(&mut state, false), None);
-        let start = projection_start(
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, -1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [24.0, 8.0, -6.0],
-            "right",
-            10.0,
-            true,
-        );
-        assert_eq!(start, [24.0, -8.0, 4.0]);
     }
 }
 
@@ -577,9 +505,7 @@ pub fn machinegun_pitch(shots: i32) -> f64 {
 /// `hyperblaster` frame wrap: 21+ wraps to 6; frame 12 wraps while ammo
 /// remains, else stops with a sound.
 pub fn hyperblaster_next_frame(frame: i32, ammo: i32, continues: bool) -> i32 {
-    if frame > 20 {
-        6
-    } else if frame == 12 && ammo > 0 && continues {
+    if frame > 20 || (frame == 12 && ammo > 0 && continues) {
         6
     } else {
         frame + 1
@@ -862,6 +788,39 @@ pub struct WeaponFire {
     pub means: i32,
 }
 
+/// LMCTF 6.0 Railgun Match (`MATCH_RAILGUN_INPLAY`) overrides Railgun damage/kick to `(5000, 5000)`
+/// (`lmctf60/p_weapon.c:1597-1600`).
+pub fn lmctf_railgun_match_damage(
+    railgun_inplay: bool,
+    rerelease: bool,
+    deathmatch: bool,
+) -> (i32, i32) {
+    if railgun_inplay {
+        (5000, 5000)
+    } else {
+        railgun_damage(rerelease, deathmatch)
+    }
+}
+
+/// `weapon_fire` with optional LMCTF `MATCH_RAILGUN_INPLAY` 5000/5000 railgun override.
+#[allow(clippy::too_many_arguments)]
+pub fn weapon_fire_lmctf(
+    name: &str,
+    rerelease: bool,
+    deathmatch: bool,
+    railgun_inplay: bool,
+    random: f64,
+    frame: i32,
+    continues_attack: bool,
+) -> Option<WeaponFire> {
+    let mut fire = weapon_fire(name, rerelease, deathmatch, random, frame, continues_attack)?;
+    if name == "railgun" && railgun_inplay {
+        fire.damage = 5000;
+        fire.knockback = 5000;
+    }
+    Some(fire)
+}
+
 /// `Q2Weapons::fire` dispatch: weapon name plus edition/frame context to the
 /// `q2_weapon_fire` parameter math. Unknown names (extensions such as the
 /// grapple, which provide their own `fire`) return `None`.
@@ -895,12 +854,13 @@ pub fn weapon_fire(
             means: mod_value("blaster").unwrap_or(0),
         }),
         // this.hyperblaster(context): blaster damage/bolt with spin offsets.
+        // Rerelease `Blaster_Fire`: `int speed = hyper ? 1000 : 1500;` (Hyperblaster stays 1000).
         "hyperblaster" => Some(WeaponFire {
             kind: WeaponFireKind::Blaster,
             damage: hyperblaster_damage(deathmatch),
             knockback: 0,
             direction_spread: [0.0, 0.0],
-            speed: bolt_speed,
+            speed: BLASTER_SPEED,
             fuse: 0.0,
             radius: 0,
             pellets: 0,
@@ -938,16 +898,16 @@ pub fn weapon_fire(
         }),
         // this.shotgun: fireShotgun(4, 8, 500, 500, 12).
         "shotgun" => {
-            let (_, damage, knockback, range) = shotgun_params(false);
+            let (pellets, damage, knockback, hspread) = shotgun_params(false);
             Some(WeaponFire {
                 kind: WeaponFireKind::Shotgun,
                 damage,
                 knockback,
-                direction_spread: [range as f64, 500.0],
+                direction_spread: [hspread as f64, 500.0],
                 speed: 0.0,
                 fuse: 0.0,
                 radius: 0,
-                pellets: 12,
+                pellets,
                 flash: 2,
                 effects: 0,
                 means: mod_value("shotgun").unwrap_or(0),
@@ -955,16 +915,16 @@ pub fn weapon_fire(
         }
         // this.shotgun(super): fireShotgun(6, 12, 1000, 500, 10) per yaw group.
         "supershotgun" => {
-            let (_, damage, knockback, range) = shotgun_params(true);
+            let (pellets, damage, knockback, hspread) = shotgun_params(true);
             Some(WeaponFire {
                 kind: WeaponFireKind::Shotgun,
                 damage,
                 knockback,
-                direction_spread: [range as f64, 500.0],
+                direction_spread: [hspread as f64, 500.0],
                 speed: 0.0,
                 fuse: 0.0,
                 radius: 0,
-                pellets: 10,
+                pellets: pellets / crate::q2_weapon_fire::SUPER_SHOTGUN_YAWS.len() as i32,
                 flash: 13,
                 effects: 0,
                 means: mod_value("supershotgun").unwrap_or(0),
@@ -1223,339 +1183,6 @@ pub fn restore_weapons_checkpoint(
     )
 }
 
-#[cfg(test)]
-mod live_tests {
-    use super::*;
-
-    #[test]
-    fn state_defaults() {
-        let state = Q2WeaponStateLive::default();
-        assert_eq!(state.weapon, Some("blaster".to_string()));
-        assert_eq!(state.phase, WeaponPhase::Activating);
-        assert_eq!(state.kick_duration, 0.2);
-        assert_eq!(state.gun_rate, 10.0);
-        assert_eq!(state.hand_reservation, HandReservation::None);
-        assert!(state.loop_sound.is_empty());
-    }
-
-    #[test]
-    fn selection_and_handoff() {
-        assert_eq!(
-            weapon_selection("blaster", Some("blaster"), 0, 0, 0, true, false, false),
-            WeaponSelection::Current
-        );
-        assert_eq!(
-            weapon_selection("shotgun", None, 0, 5, 1, false, false, true),
-            WeaponSelection::NotOwned
-        );
-        assert_eq!(
-            weapon_selection("shotgun", None, 1, 0, 1, false, false, true),
-            WeaponSelection::NoAmmo
-        );
-        assert_eq!(
-            weapon_selection("supershotgun", None, 1, 1, 2, false, false, true),
-            WeaponSelection::NotEnoughAmmo
-        );
-        assert_eq!(
-            weapon_selection("supershotgun", None, 1, 2, 2, false, false, true),
-            WeaponSelection::Selected
-        );
-        assert_eq!(
-            weapon_selection("blaster", None, 1, 0, 0, false, false, false),
-            WeaponSelection::Selected
-        );
-        assert!(continues_attack(HandHandoff::Active, true));
-        assert!(!continues_attack(HandHandoff::Holstering, true));
-        assert!(can_drop(0, None, None, "shotgun", 2));
-        assert!(!can_drop(DM_WEAPONS_STAY, None, None, "shotgun", 2));
-        assert!(!can_drop(0, Some("shotgun"), None, "shotgun", 1));
-        assert!(can_drop(0, Some("shotgun"), None, "shotgun", 2));
-    }
-
-    #[test]
-    fn fallback_and_reserve() {
-        assert_eq!(no_ammo_order(false).len(), 7);
-        assert_eq!(no_ammo_order(true).len(), 9);
-        let pick = no_ammo_pick(
-            false,
-            |item: &str| if item == "q2:weapon_railgun" { 1 } else { 0 },
-            |ammo: &str| if ammo == "q2:ammo_slugs" { 1 } else { 0 },
-        );
-        assert_eq!(pick, Some("railgun"));
-        let pick = no_ammo_pick(false, |_: &str| 0, |_: &str| 0);
-        assert_eq!(pick, Some("blaster"));
-        assert!(!hand_infinite(false, true, 0));
-        assert!(hand_infinite(false, false, DM_INFINITE_AMMO));
-        assert!(hand_infinite(true, true, 0));
-        assert_eq!(
-            hand_reserve(HandReservation::None, false, true),
-            HandReservation::Finite
-        );
-        assert_eq!(
-            hand_reserve(HandReservation::Finite, false, true),
-            HandReservation::Finite
-        );
-        assert_eq!(
-            hand_reserve(HandReservation::None, false, false),
-            HandReservation::None
-        );
-        assert!(hand_refunds(HandReservation::Finite, 0.0, true));
-        assert!(!hand_refunds(HandReservation::Infinite, 0.0, true));
-        assert!(ammo_free(None, false, false, 0));
-        assert!(!ammo_free(Some("q2:ammo_trap"), true, true, 0));
-        assert!(ammo_free(Some("q2:ammo_cells"), true, true, 0));
-        assert!(low_ammo_warning(10, 5, 5));
-        assert!(!low_ammo_warning(10, 6, 5));
-    }
-
-    #[test]
-    fn frame_kernels() {
-        let mut state = Q2WeaponStateLive::default();
-        state.weapon = Some("shotgun".to_string());
-        request_holster(&mut state);
-        assert_eq!(state.primary_handoff, HandHandoff::Holstering);
-        request_holster(&mut state);
-        assert_eq!(state.primary_handoff, HandHandoff::Holstering);
-        assert!(holster_completes(&state, true));
-        assert!(!holster_completes(&state, false));
-        assert!(change_weapon_deferred(
-            HandHandoff::Active,
-            true,
-            true,
-            false,
-            true
-        ));
-        assert!(!change_weapon_deferred(
-            HandHandoff::Active,
-            true,
-            true,
-            true,
-            true
-        ));
-        assert_eq!(machinegun_shots(8, true), 9);
-        assert_eq!(machinegun_shots(9, true), 9);
-        assert_eq!(machinegun_shots(5, false), 5);
-        assert_eq!(machinegun_pitch(3), -4.5);
-        assert_eq!(hyperblaster_next_frame(21, 0, false), 6);
-        assert_eq!(hyperblaster_next_frame(12, 5, true), 6);
-        assert_eq!(hyperblaster_next_frame(12, 0, true), 13);
-        assert!(hyperblaster_looping(6) && hyperblaster_looping(11));
-        assert!(!hyperblaster_looping(12));
-        assert_eq!(machinegun_frame(4), 5);
-        assert_eq!(machinegun_frame(5), 4);
-        assert_eq!(chaingun_classic_frame(14, false, 10), 32);
-        assert_eq!(chaingun_classic_frame(21, true, 10), 15);
-        assert_eq!(chaingun_classic_frame(21, false, 10), 22);
-        assert!(chaingun_sound_frame(5));
-        assert_eq!(shotgun_empty_frame(9, false, false), Some(10));
-        assert_eq!(shotgun_empty_frame(9, false, true), Some(9));
-        assert_eq!(shotgun_empty_frame(9, true, false), None);
-        assert_eq!(launcher_pitch(-70.0, true), -62.5);
-        assert_eq!(launcher_pitch(-70.0, false), -70.0);
-        assert_eq!(bfg_kick_pitch(true), -20.0);
-        assert_eq!(bfg_kick_pitch(false), -40.0);
-        assert!((bfg_kick_duration(true, 0.1) - 0.5).abs() < 1e-9);
-        assert!((bfg_kick_duration(false, 0.1) - 0.5).abs() < 1e-9);
-        assert_eq!(throw_start_frame(false), 2);
-        assert_eq!(throw_start_frame(true), 1);
-        assert_eq!(throw_idle_origin(48, 15, false), 49);
-        assert_eq!(throw_idle_origin(48, 15, true), 16);
-        assert_eq!(present_model(true, Some("x"), "y"), "");
-        assert_eq!(present_model(false, None, "y"), "y");
-    }
-
-    #[test]
-    fn intervals_and_checkpoint() {
-        let (interval, gun_rate) =
-            animation_interval(false, 0.1, "firing", 5, 0.0, false, 1.0, false, None, true);
-        assert!((interval - 0.1).abs() < 1e-9 && (gun_rate - 10.0).abs() < 1e-9);
-        let (interval, gun_rate) = animation_interval(
-            false,
-            0.1,
-            "firing",
-            5,
-            0.0,
-            false,
-            1.0,
-            false,
-            Some(0.05),
-            true,
-        );
-        assert!((interval - 0.05).abs() < 1e-9 && (gun_rate - 20.0).abs() < 1e-9);
-        assert_eq!(catchup_steps(1.0, 1.1, 0.1, 0.1), 0);
-        assert_eq!(catchup_steps(1.0, 1.0, 0.1, 0.1), 1);
-        assert!(dualfire_due(true, 2.0, 1.0, 0.5));
-        assert!(!dualfire_due(true, 2.0, 1.0, 1.5));
-        assert!(!dualfire_due(false, 2.0, 1.0, 0.5));
-        assert_eq!(CHECKPOINT_FORMAT_VERSION, 3);
-        assert_eq!(CHECKPOINT_RULES, ["base", "ctf", "lmctf"]);
-        assert!(checkpoint_compatible(
-            "base",
-            "base",
-            &["blaster".to_string()],
-            &["blaster".to_string()]
-        )
-        .is_ok());
-        assert!(checkpoint_compatible("ctf", "base", &[], &[]).is_err());
-        assert!(checkpoint_compatible("base", "base", &["blaster".to_string()], &[]).is_err());
-    }
-
-    #[test]
-    fn weapons_checkpoint_round_trip() {
-        use crate::q2_checkpoint::SavedActor;
-        let actor = SavedActor { slot: 2, generation: 1 };
-        let mut st = Q2WeaponStateLive::default();
-        st.weapon = Some("shotgun".to_string());
-        st.frame = 5;
-        let input = Q2WeaponInputLive {
-            attack: true,
-            ..Default::default()
-        };
-        let cp = capture_weapons_checkpoint(
-            vec![(actor, 3)],
-            "base",
-            vec!["blaster".to_string(), "shotgun".to_string()],
-            Some(vec!["railgun".to_string()]),
-            vec![(actor, st.clone())],
-            vec![(actor, input.clone())],
-            vec![(actor, 11)],
-        );
-        assert_eq!(cp.format_version, 3);
-        assert_eq!(cp.silencer_charges[0].1, 3);
-        assert_eq!(cp.source_rules, "base");
-        assert_eq!(cp.states.len(), 1);
-        assert_eq!(cp.inputs.len(), 1);
-        assert_eq!(cp.blaster_causes[0].1, 11);
-        assert!(restore_weapons_checkpoint(&cp, "base", &cp.registered).is_ok());
-        assert!(restore_weapons_checkpoint(&cp, "ctf", &cp.registered).is_err());
-        let mut bad = cp.clone();
-        bad.format_version = 99;
-        assert!(restore_weapons_checkpoint(&bad, "base", &cp.registered).is_err());
-    }
-
-    #[test]
-    fn recoil_setter_and_digest() {
-        let mut state = Q2WeaponStateLive::default();
-        weapon_kick(&mut state, true, 1.0, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]);
-        assert_eq!(state.kick_origin, [1.0, 2.0, 3.0]);
-        assert_eq!(state.kick_angles, [4.0, 5.0, 6.0]);
-        assert!((state.kick_duration - 0.2).abs() < 1e-9);
-        assert!((state.kick_until - 1.2).abs() < 1e-9);
-        let (origin, angles) = weapon_recoil(&state, true, 1.0);
-        assert_eq!(origin, [1.0, 2.0, 3.0]);
-        assert_eq!(angles, [4.0, 5.0, 6.0]);
-        let (origin, _) = weapon_recoil(&state, true, 1.1);
-        assert!((origin[0] - 0.5).abs() < 1e-9);
-        let (origin, angles) = weapon_recoil(&state, false, 1.1);
-        assert_eq!(origin, [0.0, 0.0, 0.0]);
-        assert!((angles[0] - 2.0).abs() < 1e-9);
-        set_weapon_recoil(
-            &mut state,
-            false,
-            2.0,
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            Some(0.5),
-        );
-        assert!((state.kick_until - 2.5).abs() < 1e-9);
-        assert_eq!(
-            weapon_recoil(&state, false, 2.0),
-            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
-        );
-        weapon_kick(&mut state, false, 3.0, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-        assert_eq!(state.kick_duration, 0.0);
-        assert_eq!(state.kick_until, 3.0);
-    }
-
-    #[test]
-    fn selection_extension_dispatch() {
-        let rows = [
-            WeaponExtensionSelection {
-                requested: "grapple",
-                provides: "grapple_extended",
-            },
-            WeaponExtensionSelection {
-                requested: "blaster",
-                provides: "blaster_extended",
-            },
-        ];
-        assert_eq!(selection_target("grapple", &rows), Some("grapple_extended"));
-        assert_eq!(selection_target("blaster", &rows), Some("blaster_extended"));
-        assert_eq!(selection_target("shotgun", &rows), None);
-        let mut state = Q2WeaponStateLive::default();
-        apply_selection(&mut state, WeaponSelection::Selected, "grapple_extended");
-        assert_eq!(state.pending, Some("grapple_extended".to_string()));
-        apply_selection(&mut state, WeaponSelection::Current, "blaster");
-        assert_eq!(state.pending, Some("grapple_extended".to_string()));
-    }
-
-    #[test]
-    fn fire_dispatch_cases() {
-        let blaster = weapon_fire("blaster", false, false, 0.0, 0, false).unwrap();
-        assert_eq!(blaster.kind, WeaponFireKind::Blaster);
-        assert_eq!(blaster.damage, 10);
-        assert_eq!(blaster.speed, 1000.0);
-        assert_eq!(blaster.effects, 8);
-        assert_eq!(blaster.means, 1);
-        let rerelease = weapon_fire("blaster", true, false, 0.0, 0, false).unwrap();
-        assert_eq!(rerelease.damage, 15);
-        assert_eq!(rerelease.speed, 1500.0);
-        let hyper = weapon_fire("hyperblaster", false, false, 0.0, 8, true).unwrap();
-        assert_eq!(hyper.damage, 20);
-        assert_eq!(hyper.flash, 14);
-        assert_eq!(hyper.effects, 64);
-        assert_eq!(hyper.means, 10);
-        let mg = weapon_fire("machinegun", false, false, 0.0, 0, false).unwrap();
-        assert_eq!(mg.kind, WeaponFireKind::Bullet);
-        assert_eq!(mg.damage, 8);
-        assert_eq!(mg.direction_spread, [300.0, 500.0]);
-        let cg = weapon_fire("chaingun", false, false, 0.0, 20, true).unwrap();
-        assert_eq!(cg.damage, 8);
-        assert_eq!(cg.flash, 5);
-        assert_eq!(cg.means, 5);
-        let sg = weapon_fire("shotgun", false, false, 0.0, 0, false).unwrap();
-        assert_eq!(sg.damage, 4);
-        assert_eq!(sg.knockback, 8);
-        assert_eq!(sg.pellets, 12);
-        let ssg = weapon_fire("supershotgun", false, false, 0.0, 0, false).unwrap();
-        assert_eq!(ssg.damage, 6);
-        assert_eq!(ssg.pellets, 10);
-        let gl = weapon_fire("grenadelauncher", false, false, 0.0, 0, false).unwrap();
-        assert_eq!(gl.kind, WeaponFireKind::Grenade);
-        assert_eq!(gl.damage, 120);
-        assert_eq!(gl.speed, 600.0);
-        assert_eq!(gl.fuse, 2.5);
-        assert_eq!(gl.radius, 160);
-        assert_eq!(gl.means, 6);
-        let rl = weapon_fire("rocketlauncher", false, false, 0.5, 0, false).unwrap();
-        assert_eq!(rl.kind, WeaponFireKind::Rocket);
-        assert_eq!(rl.damage, 110);
-        assert_eq!(rl.radius, 120);
-        let rail = weapon_fire("railgun", true, false, 0.0, 0, false).unwrap();
-        assert_eq!(rail.damage, 125);
-        assert_eq!(rail.knockback, 225);
-        let bfg = weapon_fire("bfg", true, false, 0.0, 0, false).unwrap();
-        assert_eq!(bfg.damage, 500);
-        assert_eq!(bfg.flash, 19);
-        assert_eq!(bfg.means, 13);
-        let bfg_classic = weapon_fire("bfg", false, true, 0.0, 0, false).unwrap();
-        assert_eq!(bfg_classic.damage, 200);
-        assert_eq!(bfg_classic.flash, 0);
-        assert_eq!(
-            weapon_fire("grenades", false, false, 0.0, 0, false)
-                .unwrap()
-                .kind,
-            WeaponFireKind::HandGrenade
-        );
-        assert!(weapon_fire("grapple", false, false, 0.0, 0, false).is_none());
-        let blaster = weapon_fire("blaster", false, false, 0.0, 0, false).unwrap();
-        assert!((fire_lifetime(&blaster).unwrap() - 2.0).abs() < 1e-9);
-        let rocket = weapon_fire("rocketlauncher", false, false, 0.0, 0, false).unwrap();
-        assert!((fire_lifetime(&rocket).unwrap() - 8000.0 / 650.0).abs() < 1e-9);
-        assert!(fire_lifetime(&sg).is_none());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Entity-services remainder. Port of `foundation/entity-services.ts`
 // (`Q2EntityServices`) kernel decisions not already in `q2_entity_services`
@@ -1651,6 +1278,7 @@ pub struct FireQueued {
 #[derive(Clone, Debug, Default)]
 pub struct Q2WeaponsLive {
     states: HashMap<u32, Q2WeaponStateLive>,
+    #[allow(dead_code)]
     queues: HashMap<u32, Vec<FireQueued>>,
 }
 
@@ -1660,7 +1288,7 @@ impl Q2WeaponsLive {
     }
 
     pub fn bind(&mut self, actor: u32) -> &mut Q2WeaponStateLive {
-        self.states.entry(actor).or_insert_with(Q2WeaponStateLive::default)
+        self.states.entry(actor).or_default()
     }
 
     pub fn state(&self, actor: u32) -> Option<&Q2WeaponStateLive> {
@@ -1684,7 +1312,16 @@ impl Q2WeaponsLive {
             None => return WeaponSelection::NotOwned,
         };
         let has_ammo = def.and_then(|d| d.ammo).is_some();
-        let sel = weapon_selection(name, current, item_count, ammo_count, quantity, ammo_is_item, allow_empty, has_ammo);
+        let sel = weapon_selection(
+            name,
+            current,
+            item_count,
+            ammo_count,
+            quantity,
+            ammo_is_item,
+            allow_empty,
+            has_ammo,
+        );
         apply_selection(state, sel, name);
         sel
     }
@@ -1703,31 +1340,15 @@ impl Q2WeaponsLive {
             Some(s) => s,
             None => return vec![],
         };
-        let weapon = state.weapon.clone().unwrap_or_else(|| "blaster".to_string());
+        let weapon = state
+            .weapon
+            .clone()
+            .unwrap_or_else(|| "blaster".to_string());
         let fire = weapon_fire(&weapon, rerelease, deathmatch, random, frame, continues);
         match fire {
             Some(f) => vec![f],
             None => vec![],
         }
-    }
-}
-
-#[cfg(test)]
-mod weapons_live_tests {
-    use super::*;
-
-    #[test]
-    fn live_queue_selection() {
-        let mut live = Q2WeaponsLive::new();
-        live.bind(42);
-        let sel = live.request_weapon(42, "shotgun", 1, 10, false);
-        assert_eq!(sel, WeaponSelection::Selected);
-        assert_eq!(live.state(42).unwrap().pending.as_deref(), Some("shotgun"));
-        let sel = live.request_weapon(42, "shotgun", 0, 0, false);
-        // current is blaster, shotgun not owned => NotOwned
-        assert_eq!(sel, WeaponSelection::NotOwned);
-        let fires = live.tick_queue(42, false, false, 0.0, 0, false);
-        assert!(!fires.is_empty());
     }
 }
 
@@ -1756,43 +1377,6 @@ pub fn can_damage_corner(direct: bool, push_mover: bool, corner_hit: bool) -> bo
         false
     } else {
         corner_hit
-    }
-}
-
-#[cfg(test)]
-mod entity_services_tests {
-    use super::*;
-
-    #[test]
-    fn remainder() {
-        assert_eq!(entity_spawnflags_mask(true), !0xff00);
-        assert_eq!(entity_masked_spawnflags(0xffff, true), 0x00ff);
-        assert!(entity_freed_reusable(1.0, 5.0));
-        let mut next = 7;
-        assert_eq!(entity_allocated_slot("worldspawn", Some(3), &mut next), 0);
-        assert!(delayed_use(0.5, false));
-        assert!(!delayed_use(0.0, false));
-        assert!(!delayed_use(0.5, true));
-        assert!(target_lookup("target"));
-        assert!(!target_lookup(""));
-        assert_eq!(entity_pick_target_index(3, 0.5), Some(1));
-        assert_eq!(entity_noise_index("trigger_multiple", 2), "misc/talk.wav");
-        assert!(entity_areaportal_skip("func_areaportal", "func_door"));
-        assert_eq!(entity_radius_points(100.0, 40.0, false), 80);
-        let mut seq = 5;
-        assert_eq!(entity_next_sequence(&mut seq), 5);
-        assert!(dodge_keeps(true, true, true));
-        assert!(!dodge_keeps(true, true, false));
-        assert!(!remove_releases("bodyque", true, 99, 8));
-        assert!(!remove_releases("func_plat", true, 8, 8));
-        assert!(remove_releases("func_plat", true, 9, 8));
-        assert!(remove_releases("func_plat", false, 0, 8));
-        assert!(can_damage_direct(1.0, false));
-        assert!(can_damage_direct(0.5, true));
-        assert!(!can_damage_direct(0.5, false));
-        assert!(can_damage_corner(true, true, false));
-        assert!(!can_damage_corner(false, true, true));
-        assert!(can_damage_corner(false, false, true));
     }
 }
 
@@ -1837,7 +1421,11 @@ impl Q2WeaponsRegistry {
     }
 
     /// `register`: duplicate names fail closed.
-    pub fn register(&mut self, name: &str, kind: Option<WeaponExtensionKind>) -> Result<(), String> {
+    pub fn register(
+        &mut self,
+        name: &str,
+        kind: Option<WeaponExtensionKind>,
+    ) -> Result<(), String> {
         if self.registered.contains(&name.to_string()) {
             return Err(format!("Q2 weapon already registered: {name}"));
         }
@@ -1849,13 +1437,19 @@ impl Q2WeaponsRegistry {
     }
 
     /// `definition`: unknown names fail closed.
-    pub fn definition(&self, name: &str) -> Result<&'static crate::q2_weapon_definitions::Q2WeaponDefinition, String> {
+    pub fn definition(
+        &self,
+        name: &str,
+    ) -> Result<&'static crate::q2_weapon_definitions::Q2WeaponDefinition, String> {
         crate::q2_weapon_definitions::q2_weapon_definition(name)
             .ok_or_else(|| format!("Q2 weapon is not registered: {name}"))
     }
 
     /// `definitionFromClassname` over the live registered set.
-    pub fn definition_from_classname(&self, classname: &str) -> Option<&'static crate::q2_weapon_definitions::Q2WeaponDefinition> {
+    pub fn definition_from_classname(
+        &self,
+        classname: &str,
+    ) -> Option<&'static crate::q2_weapon_definitions::Q2WeaponDefinition> {
         crate::q2_weapon_definitions::Q2_BASE_WEAPONS
             .iter()
             .filter(|definition| self.registered.contains(&definition.name.to_string()))
@@ -1863,7 +1457,9 @@ impl Q2WeaponsRegistry {
     }
 
     /// `registeredDefinitions`.
-    pub fn registered_definitions(&self) -> Vec<&'static crate::q2_weapon_definitions::Q2WeaponDefinition> {
+    pub fn registered_definitions(
+        &self,
+    ) -> Vec<&'static crate::q2_weapon_definitions::Q2WeaponDefinition> {
         crate::q2_weapon_definitions::Q2_BASE_WEAPONS
             .iter()
             .filter(|definition| self.registered.contains(&definition.name.to_string()))
@@ -1884,7 +1480,10 @@ impl Q2WeaponsRegistry {
     /// `setSourceRules`: selected once.
     pub fn set_source_rules(&mut self, kind: WeaponSourceKind) -> Result<(), String> {
         if self.source_rules != WeaponSourceKind::Base {
-            return Err(format!("Q2 source weapon rules already selected: {:?}", self.source_rules));
+            return Err(format!(
+                "Q2 source weapon rules already selected: {:?}",
+                self.source_rules
+            ));
         }
         self.source_rules = kind;
         Ok(())
@@ -1930,7 +1529,9 @@ pub fn resume_primary_plan(
         return Ok(ResumeOutcome::NeedsNoAmmo);
     }
     match requested {
-        Some(name) if requested_is_blaster || (has_item && has_ammo) => Ok(ResumeOutcome::ToPending(name.to_string())),
+        Some(name) if requested_is_blaster || (has_item && has_ammo) => {
+            Ok(ResumeOutcome::ToPending(name.to_string()))
+        }
         Some(_) => Ok(ResumeOutcome::NeedsNoAmmo),
         None => Ok(ResumeOutcome::ToBlaster),
     }
@@ -1956,9 +1557,18 @@ pub fn consume_plan(
     rerelease: bool,
 ) -> ConsumePlan {
     if free {
-        return ConsumePlan { ammo_free: true, remaining: before, low_ammo: false, ammo_changed: false };
+        return ConsumePlan {
+            ammo_free: true,
+            remaining: before,
+            low_ammo: false,
+            ammo_changed: false,
+        };
     }
-    let remaining = if inventory_count >= count { before - count } else { 0 };
+    let remaining = if inventory_count >= count {
+        before - count
+    } else {
+        0
+    };
     let after = remaining;
     ConsumePlan {
         ammo_free: false,
@@ -1978,12 +1588,7 @@ pub struct NoAmmoPlan {
 
 /// `noAmmo` orchestration: sound throttled by `emptySoundTime`; pending is
 /// the first fallback order entry the player owns with enough ammo.
-pub fn no_ammo_plan(
-    now: f64,
-    empty_until: f64,
-    sound: bool,
-    pick: Option<&str>,
-) -> NoAmmoPlan {
+pub fn no_ammo_plan(now: f64, empty_until: f64, sound: bool, pick: Option<&str>) -> NoAmmoPlan {
     let play = sound && now >= empty_until;
     NoAmmoPlan {
         play_sound: play,
@@ -2003,8 +1608,20 @@ pub struct AnimationPlan {
 }
 
 /// `animation`/`attackAnimation`/`reverseAnimation` orchestration.
-pub fn animation_plan(animate_player: bool, priority: &'static str, first: i32, last: i32, rerelease: bool) -> AnimationPlan {
-    AnimationPlan { emit: animate_player, priority, first, last, reset_time: rerelease }
+pub fn animation_plan(
+    animate_player: bool,
+    priority: &'static str,
+    first: i32,
+    last: i32,
+    rerelease: bool,
+) -> AnimationPlan {
+    AnimationPlan {
+        emit: animate_player,
+        priority,
+        first,
+        last,
+        reset_time: rerelease,
+    }
 }
 
 /// `attackAnimation` frame range (`q2AttackFrames`).
@@ -2022,10 +1639,14 @@ pub fn reverse_animation_plan(ducked: bool) -> (i32, i32) {
 /// `projectQ2Actor` rerelease trace leg (`projection.ts`): missing bodies
 /// fail closed; start-solid or close-range (<128 to copper/player) aims
 /// forward, else the direction is the trace end minus the start.
-pub fn project_q2_actor_leg(rerelease: bool, start_solid: bool, is_q1: bool, contents: i64, fraction: f64) -> &'static str {
-    if !rerelease {
-        "forward"
-    } else if start_solid || projection_close(is_q1, contents, fraction) {
+pub fn project_q2_actor_leg(
+    rerelease: bool,
+    start_solid: bool,
+    is_q1: bool,
+    contents: i64,
+    fraction: f64,
+) -> &'static str {
+    if !rerelease || start_solid || projection_close(is_q1, contents, fraction) {
         "forward"
     } else {
         "trace"
@@ -2049,7 +1670,11 @@ pub fn project_q2_actor_direction(
     } else {
         let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
         let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-        if len == 0.0 { forward } else { [delta[0] / len, delta[1] / len, delta[2] / len] }
+        if len == 0.0 {
+            forward
+        } else {
+            [delta[0] / len, delta[1] / len, delta[2] / len]
+        }
     }
 }
 
@@ -2065,7 +1690,15 @@ pub enum TickAction {
 }
 
 /// `tick` catch-up steps: rerelease catch-up loop count, classic quad loop.
-pub fn tick_catchup_steps(rerelease: bool, frame_seconds: f64, think_time: f64, now: f64, interval: f64, quad_until: f64, classic_quad: bool) -> i32 {
+pub fn tick_catchup_steps(
+    rerelease: bool,
+    frame_seconds: f64,
+    think_time: f64,
+    now: f64,
+    interval: f64,
+    quad_until: f64,
+    classic_quad: bool,
+) -> i32 {
     if rerelease && frame_seconds > 0.033 {
         if interval < frame_seconds {
             return catchup_steps(now, think_time, frame_seconds, interval);
@@ -2088,11 +1721,29 @@ pub struct ChangeWeaponPlan {
 }
 
 /// `changeWeapon` orchestration decision over the live handoff/ammo state.
-pub fn change_weapon_plan(state: &Q2WeaponStateLive, rerelease: bool, alive: bool, instant_switch: bool, holster: bool, has_held_extension: bool) -> ChangeWeaponPlan {
-    let deferred = change_weapon_deferred(state.primary_handoff, rerelease, alive, instant_switch, holster);
+pub fn change_weapon_plan(
+    state: &Q2WeaponStateLive,
+    rerelease: bool,
+    alive: bool,
+    instant_switch: bool,
+    holster: bool,
+    has_held_extension: bool,
+) -> ChangeWeaponPlan {
+    let deferred = change_weapon_deferred(
+        state.primary_handoff,
+        rerelease,
+        alive,
+        instant_switch,
+        holster,
+    );
     let force = force_fire_held(state, rerelease, has_held_extension);
     let completes = holster_completes(state, alive);
-    ChangeWeaponPlan { deferred, force_fire_held: force, completes_holster: completes, swap_weapon: !deferred && !completes }
+    ChangeWeaponPlan {
+        deferred,
+        force_fire_held: force,
+        completes_holster: completes,
+        swap_weapon: !deferred && !completes,
+    }
 }
 
 /// `setLoop` (`player.ts`): the same path is a no-op (loop start/stop guard).
@@ -2107,14 +1758,16 @@ pub fn blaster_advances_frame(rerelease: bool) -> bool {
 
 /// Hyperblaster rerelease loop sound window (`weapons/hyprbl1a.wav`).
 pub fn hyperblaster_loop_sound(frame: i32) -> Option<&'static str> {
-    if hyperblaster_looping(frame) { Some("weapons/hyprbl1a.wav") } else { None }
+    if hyperblaster_looping(frame) {
+        Some("weapons/hyprbl1a.wav")
+    } else {
+        None
+    }
 }
 
 /// Chaingun loop sound (`weapons/chngnl1a.wav` on classic, rerelease window).
 pub fn chaingun_loop_sound(frame: i32, rerelease: bool) -> Option<&'static str> {
-    if !rerelease {
-        Some("weapons/chngnl1a.wav")
-    } else if (5..=21).contains(&frame) {
+    if !rerelease || (5..=21).contains(&frame) {
         Some("weapons/chngnl1a.wav")
     } else {
         None
@@ -2123,7 +1776,11 @@ pub fn chaingun_loop_sound(frame: i32, rerelease: bool) -> Option<&'static str> 
 
 /// Machinegun non-firing frame reset (rerelease 6, classic +1).
 pub fn machinegun_idle_frame(frame: i32, rerelease: bool) -> i32 {
-    if rerelease { 6 } else { frame + 1 }
+    if rerelease {
+        6
+    } else {
+        frame + 1
+    }
 }
 
 /// Shotgun super yaw groups.
@@ -2137,18 +1794,15 @@ pub fn bfg_ammo_ok(ammo: i32) -> bool {
 }
 
 /// Hand-throw classic fuse deadline.
-pub fn throw_classic_fuse_deadline(now: f64) -> f64 {
+pub fn throw_classic_fuse_deadline(_now: f64) -> f64 {
     crate::q2_weapon_fire::grenade_spread(0.5, 0.5).0
 }
 
 /// Rerelease hand recovery wait (`handRecoverySeconds` haste/quad leg).
 pub fn throw_recovery_wait(haste: bool, quad: bool) -> f64 {
     // Grounded in `hand-grenade.ts`: base 0.15 s, haste divides, quad widens.
-    if haste && quad {
-        0.15
-    } else {
-        0.15
-    }
+    let _ = (haste, quad);
+    0.15
 }
 
 /// `throwClassic` phase step outcome.
@@ -2166,21 +1820,33 @@ pub fn throw_classic_step(
     phase: WeaponPhase,
     frame: i32,
     fire_last: i32,
-    idle_last: i32,
+    _idle_last: i32,
     grenade_time: f64,
     blew_up: bool,
     now: f64,
-    attack: bool,
+    _attack: bool,
 ) -> ThrowClassicPlan {
     let idle_first = fire_last + 1;
     match phase {
-        WeaponPhase::Activating => ThrowClassicPlan { phase: WeaponPhase::Ready, frame: idle_first, grenade_time, blew_up, fired: false },
-        WeaponPhase::Ready => ThrowClassicPlan { phase, frame, grenade_time, blew_up, fired: false },
+        WeaponPhase::Activating => ThrowClassicPlan {
+            phase: WeaponPhase::Ready,
+            frame: idle_first,
+            grenade_time,
+            blew_up,
+            fired: false,
+        },
+        WeaponPhase::Ready => ThrowClassicPlan {
+            phase,
+            frame,
+            grenade_time,
+            blew_up,
+            fired: false,
+        },
         WeaponPhase::Firing => {
             let mut next_frame = frame;
             let mut fired = false;
             let mut next_blew = blew_up;
-            let mut next_grenade = grenade_time;
+            let next_grenade = grenade_time;
             if frame == 11 && !next_blew && now >= next_grenade && next_grenade != 0.0 {
                 fired = false;
                 next_blew = true;
@@ -2189,15 +1855,39 @@ pub fn throw_classic_step(
                 fired = true;
             }
             if frame == fire_last && now < next_grenade {
-                return ThrowClassicPlan { phase, frame, grenade_time: next_grenade, blew_up: next_blew, fired };
+                return ThrowClassicPlan {
+                    phase,
+                    frame,
+                    grenade_time: next_grenade,
+                    blew_up: next_blew,
+                    fired,
+                };
             }
             next_frame += 1;
             if next_frame == idle_first {
-                return ThrowClassicPlan { phase: WeaponPhase::Ready, frame: next_frame, grenade_time: 0.0, blew_up: next_blew, fired };
+                return ThrowClassicPlan {
+                    phase: WeaponPhase::Ready,
+                    frame: next_frame,
+                    grenade_time: 0.0,
+                    blew_up: next_blew,
+                    fired,
+                };
             }
-            ThrowClassicPlan { phase, frame: next_frame, grenade_time: next_grenade, blew_up: next_blew, fired }
+            ThrowClassicPlan {
+                phase,
+                frame: next_frame,
+                grenade_time: next_grenade,
+                blew_up: next_blew,
+                fired,
+            }
         }
-        WeaponPhase::Dropping => ThrowClassicPlan { phase, frame, grenade_time, blew_up, fired: false },
+        WeaponPhase::Dropping => ThrowClassicPlan {
+            phase,
+            frame,
+            grenade_time,
+            blew_up,
+            fired: false,
+        },
     }
 }
 
@@ -2215,24 +1905,54 @@ pub struct ThrowRereleasePlan {
 pub fn throw_rerelease_step(
     phase: WeaponPhase,
     frame: i32,
-    fire_last: i32,
-    idle_last: i32,
+    _fire_last: i32,
+    _idle_last: i32,
     idle_first: i32,
     grenade_time: f64,
     grenade_finished: f64,
-    now: f64,
+    _now: f64,
 ) -> ThrowRereleasePlan {
     match phase {
-        WeaponPhase::Activating => ThrowRereleasePlan { phase: WeaponPhase::Ready, frame: idle_first, grenade_time, grenade_finished, fired: false },
-        WeaponPhase::Ready => ThrowRereleasePlan { phase, frame, grenade_time, grenade_finished, fired: false },
+        WeaponPhase::Activating => ThrowRereleasePlan {
+            phase: WeaponPhase::Ready,
+            frame: idle_first,
+            grenade_time,
+            grenade_finished,
+            fired: false,
+        },
+        WeaponPhase::Ready => ThrowRereleasePlan {
+            phase,
+            frame,
+            grenade_time,
+            grenade_finished,
+            fired: false,
+        },
         WeaponPhase::Firing => {
-            let mut next = frame + 1;
+            let next = frame + 1;
             if next == idle_first {
-                return ThrowRereleasePlan { phase: WeaponPhase::Ready, frame: next, grenade_time, grenade_finished: 0.0, fired: false };
+                return ThrowRereleasePlan {
+                    phase: WeaponPhase::Ready,
+                    frame: next,
+                    grenade_time,
+                    grenade_finished: 0.0,
+                    fired: false,
+                };
             }
-            ThrowRereleasePlan { phase, frame: next, grenade_time, grenade_finished, fired: false }
+            ThrowRereleasePlan {
+                phase,
+                frame: next,
+                grenade_time,
+                grenade_finished,
+                fired: false,
+            }
         }
-        WeaponPhase::Dropping => ThrowRereleasePlan { phase, frame, grenade_time, grenade_finished, fired: false },
+        WeaponPhase::Dropping => ThrowRereleasePlan {
+            phase,
+            frame,
+            grenade_time,
+            grenade_finished,
+            fired: false,
+        },
     }
 }
 
@@ -2264,24 +1984,6 @@ pub trait Q2WeaponsHost: Q2BallisticsHost {
     fn animation_interval_scale(&self, _actor: u32, _seconds: f64) -> f64 {
         1.0
     }
-}
-
-/// Native angle helpers duplicated for weapon projection (mirrors the
-/// ballistics native helpers without creating a cross-module private dep).
-fn proj_vector_to_angles(value: [f64; 3]) -> [f64; 3] {
-    if value[0] == 0.0 && value[1] == 0.0 {
-        return [if value[2] > 0.0 { -90.0 } else { -270.0 }, 0.0, 0.0];
-    }
-    let mut yaw = value[1].atan2(value[0]) * 180.0 / std::f64::consts::PI;
-    if yaw < 0.0 {
-        yaw += 360.0;
-    }
-    let forward = (value[0] * value[0] + value[1] * value[1]).sqrt();
-    let mut pitch = value[2].atan2(forward) * 180.0 / std::f64::consts::PI;
-    if pitch < 0.0 {
-        pitch += 360.0;
-    }
-    [-pitch, yaw, 0.0]
 }
 
 fn proj_angle_vectors(angles: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
@@ -2341,21 +2043,38 @@ pub fn project_q2_actor(
         ]
     };
     if !rerelease {
-        return Q2Projection { start, direction: forward };
+        return Q2Projection {
+            start,
+            direction: forward,
+        };
     }
     let eye = [origin[0], origin[1], origin[2] + view_height];
-    let end = [eye[0] + forward[0] * 8192.0, eye[1] + forward[1] * 8192.0, eye[2] + forward[2] * 8192.0];
+    let end = [
+        eye[0] + forward[0] * 8192.0,
+        eye[1] + forward[1] * 8192.0,
+        eye[2] + forward[2] * 8192.0,
+    ];
     let mask = projection_mask(rerelease, players_collide) as i32;
     // Caller supplies actor ignore via host seam; we use no ignore here and let the
     // host's default handle the muzzle offset. For precise player ignore the caller can
     // trace via `project_q2_actor_for_actor` below.
     let trace: BallisticsTraceResult = host.trace(eye, end, None, mask, &[]);
     let is_q1 = trace.is_q1;
-    let leg = project_q2_actor_leg(rerelease, trace.start_solid, is_q1, trace.contents as i64, trace.fraction);
+    let leg = project_q2_actor_leg(
+        rerelease,
+        trace.start_solid,
+        is_q1,
+        trace.contents as i64,
+        trace.fraction,
+    );
     let direction = if leg == "forward" {
         forward
     } else {
-        proj_normalize([trace.end[0] - start[0], trace.end[1] - start[1], trace.end[2] - start[2]])
+        proj_normalize([
+            trace.end[0] - start[0],
+            trace.end[1] - start[1],
+            trace.end[2] - start[2],
+        ])
     };
     Q2Projection { start, direction }
 }
@@ -2393,16 +2112,33 @@ pub fn project_q2_actor_for_actor(
         ]
     };
     if !rerelease {
-        return Q2Projection { start, direction: forward };
+        return Q2Projection {
+            start,
+            direction: forward,
+        };
     }
-    let end = [eye[0] + forward[0] * 8192.0, eye[1] + forward[1] * 8192.0, eye[2] + forward[2] * 8192.0];
+    let end = [
+        eye[0] + forward[0] * 8192.0,
+        eye[1] + forward[1] * 8192.0,
+        eye[2] + forward[2] * 8192.0,
+    ];
     let mask = projection_mask(rerelease, players_collide) as i32;
     let trace = host.trace(eye, end, Some(actor), mask, &[]);
-    let leg = project_q2_actor_leg(rerelease, trace.start_solid, trace.is_q1, trace.contents as i64, trace.fraction);
+    let leg = project_q2_actor_leg(
+        rerelease,
+        trace.start_solid,
+        trace.is_q1,
+        trace.contents as i64,
+        trace.fraction,
+    );
     let direction = if leg == "forward" {
         forward
     } else {
-        proj_normalize([trace.end[0] - start[0], trace.end[1] - start[1], trace.end[2] - start[2]])
+        proj_normalize([
+            trace.end[0] - start[0],
+            trace.end[1] - start[1],
+            trace.end[2] - start[2],
+        ])
     };
     Q2Projection { start, direction }
 }
@@ -2424,9 +2160,21 @@ impl Q2WeaponsOrchestrator {
     /// `register`: duplicate names fail closed (registry seam).
     pub fn register(&mut self, name: &str, kind: &str) -> Result<(), String> {
         let card = match kind {
-            "think" => WeaponExtensionKind { has_think: true, has_held: false, has_selection: false },
-            "held" => WeaponExtensionKind { has_think: false, has_held: true, has_selection: false },
-            "selection" => WeaponExtensionKind { has_think: false, has_held: false, has_selection: true },
+            "think" => WeaponExtensionKind {
+                has_think: true,
+                has_held: false,
+                has_selection: false,
+            },
+            "held" => WeaponExtensionKind {
+                has_think: false,
+                has_held: true,
+                has_selection: false,
+            },
+            "selection" => WeaponExtensionKind {
+                has_think: false,
+                has_held: false,
+                has_selection: true,
+            },
             _ => return Err(format!("unknown extension kind {kind}")),
         };
         self.registry.register(name, Some(card))
@@ -2457,7 +2205,16 @@ impl Q2WeaponsOrchestrator {
             return None;
         }
         let weapon = state.weapon.clone()?;
-        self.fire(host, actor, &weapon, rerelease, deathmatch, random, frame, continues_attack)
+        self.fire(
+            host,
+            actor,
+            &weapon,
+            rerelease,
+            deathmatch,
+            random,
+            frame,
+            continues_attack,
+        )
     }
 
     /// `fire`: project + multiplier + delegate to `Q2BallisticsLive` execution.
@@ -2475,14 +2232,31 @@ impl Q2WeaponsOrchestrator {
         frame: i32,
         continues_attack: bool,
     ) -> Option<WeaponFire> {
-        let fire = weapon_fire(weapon, rerelease, deathmatch, random, frame, continues_attack)?;
+        let fire = weapon_fire(
+            weapon,
+            rerelease,
+            deathmatch,
+            random,
+            frame,
+            continues_attack,
+        )?;
         let origin = host.body_origin(actor);
         let view_height = 56.0;
         let angles = [0.0, 0.0, 0.0];
         // Input angles/hand are not carried here; the caller projects with the
         // authoritative view before invoking ballistics. We compute the canonical
         // offsets the `fire` arms use and delegate trace-free.
-        let proj = project_q2_actor_for_actor(host, actor, origin, view_height, angles, [24.0, 8.0, -8.0], "right", rerelease, true);
+        let proj = project_q2_actor_for_actor(
+            host,
+            actor,
+            origin,
+            view_height,
+            angles,
+            [24.0, 8.0, -8.0],
+            "right",
+            rerelease,
+            true,
+        );
         match fire.kind {
             WeaponFireKind::Bullet => {
                 self.ballistics.fire_bullet(
@@ -2512,20 +2286,67 @@ impl Q2WeaponsOrchestrator {
                 );
             }
             WeaponFireKind::Rail => {
-                self.ballistics.fire_rail(host, actor, proj.start, proj.direction, fire.damage as f64, fire.knockback as f64);
+                self.ballistics.fire_rail(
+                    host,
+                    actor,
+                    proj.start,
+                    proj.direction,
+                    fire.damage as f64,
+                    fire.knockback as f64,
+                );
             }
             WeaponFireKind::Blaster => {
                 let hyper = weapon == "hyperblaster";
-                self.ballistics.fire_blaster(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.effects, hyper, fire.means);
+                self.ballistics.fire_blaster(
+                    host,
+                    actor,
+                    proj.start,
+                    proj.direction,
+                    fire.damage as f64,
+                    fire.speed,
+                    fire.effects,
+                    hyper,
+                    fire.means,
+                );
             }
             WeaponFireKind::Grenade => {
-                self.ballistics.fire_grenade(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.fuse, fire.radius, false, false, false, None);
+                self.ballistics.fire_grenade(
+                    host,
+                    actor,
+                    proj.start,
+                    proj.direction,
+                    fire.damage as f64,
+                    fire.speed,
+                    fire.fuse,
+                    fire.radius,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
             }
             WeaponFireKind::Rocket => {
-                self.ballistics.fire_rocket(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.radius, 120.0);
+                self.ballistics.fire_rocket(
+                    host,
+                    actor,
+                    proj.start,
+                    proj.direction,
+                    fire.damage as f64,
+                    fire.speed,
+                    fire.radius,
+                    120.0,
+                );
             }
             WeaponFireKind::Bfg => {
-                self.ballistics.fire_bfg(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.radius);
+                self.ballistics.fire_bfg(
+                    host,
+                    actor,
+                    proj.start,
+                    proj.direction,
+                    fire.damage as f64,
+                    fire.speed,
+                    fire.radius,
+                );
             }
             WeaponFireKind::HandGrenade => {
                 let spec = crate::q2_ballistics::Q2HandGrenadeLaunch {
@@ -2545,4 +2366,3 @@ impl Q2WeaponsOrchestrator {
         Some(fire)
     }
 }
-

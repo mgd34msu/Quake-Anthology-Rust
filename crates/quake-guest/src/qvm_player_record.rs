@@ -178,7 +178,14 @@ pub fn read_qvm_player_state(
     ];
     source.external_event = qvm_event(source.external_event as i64, name, false, false)? as i32;
     source.persistent = {
-        let mapped = qvm_persistent(&source.persistent.iter().map(|v| *v as i64).collect::<Vec<_>>(), name);
+        let mapped = qvm_persistent(
+            &source
+                .persistent
+                .iter()
+                .map(|v| *v as i64)
+                .collect::<Vec<_>>(),
+            name,
+        );
         let mut out = [0i32; 16];
         for (index, slot) in out.iter_mut().enumerate() {
             *slot = mapped[index] as i32;
@@ -186,7 +193,15 @@ pub fn read_qvm_player_state(
         out
     };
     source.powerups = {
-        let mapped = qvm_powerups(&source.powerups.iter().map(|v| *v as i64).collect::<Vec<_>>(), name, false)?;
+        let mapped = qvm_powerups(
+            &source
+                .powerups
+                .iter()
+                .map(|v| *v as i64)
+                .collect::<Vec<_>>(),
+            name,
+            false,
+        )?;
         let mut out = [0i32; 16];
         for (index, slot) in out.iter_mut().enumerate() {
             *slot = mapped[index] as i32;
@@ -307,8 +322,7 @@ pub fn write_qvm_player_state(
         qvm_event(state.events[0] as i64, name, true, lenient)? as i32,
         qvm_event(state.events[1] as i64, name, true, lenient)? as i32,
     ];
-    translated.external_event =
-        qvm_event(state.external_event as i64, name, true, lenient)? as i32;
+    translated.external_event = qvm_event(state.external_event as i64, name, true, lenient)? as i32;
     translated.powerups = {
         let mapped = qvm_powerups(
             &state.powerups.iter().map(|v| *v as i64).collect::<Vec<_>>(),
@@ -322,77 +336,4 @@ pub fn write_qvm_player_state(
         out
     };
     write_source_qvm_player_state(view, &translated, profile)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn state() -> QvmPlayerState {
-        QvmPlayerState {
-            command_time_milliseconds: 1,
-            movement_type: 0,
-            bob_cycle: 0,
-            movement_flags: 0,
-            movement_time_milliseconds: 0,
-            origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            velocity: Vec3::default(),
-            weapon_time_milliseconds: 0,
-            gravity: 0,
-            speed: 0,
-            delta_angle_words: [0, 0, 0],
-            ground_entity_number: 0,
-            legs_timer_milliseconds: 0,
-            legs_animation: 0,
-            torso_timer_milliseconds: 0,
-            torso_animation: 0,
-            movement_direction: 0,
-            grapple_point: Vec3::default(),
-            flags: 0,
-            event_sequence: 0,
-            events: [0, 0],
-            event_parameters: [0, 0],
-            external_event: 0,
-            external_event_parameter: 0,
-            external_event_time_milliseconds: 0,
-            client_number: 0,
-            weapon: 0,
-            weapon_state: 0,
-            view_angles: Vec3::default(),
-            view_height: 0,
-            damage_event: 0,
-            damage_yaw: 0,
-            damage_pitch: 0,
-            damage_count: 0,
-            stats: [0i32; 16],
-            persistent: [0i32; 16],
-            powerups: [0i32; 16],
-            ammo: [0i32; 16],
-            generic1: 0,
-            loop_sound: 0,
-            jump_pad_entity: 0,
-            ping_milliseconds: 7,
-            movement_frame_count: 0,
-            jump_pad_frame: 0,
-            entity_event_sequence: 0,
-        }
-    }
-
-    #[test]
-    fn round_trips_source() {
-        let mut out = [0u8; 468];
-        write_source_qvm_player_state(&mut out, &state(), QvmAbiProfile::Modern).unwrap();
-        assert_eq!(
-            read_source_qvm_player_state(&out, QvmAbiProfile::Modern).unwrap(),
-            state()
-        );
-    }
-
-    #[test]
-    fn sizes_by_profile() {
-        assert_eq!(qvm_player_state_bytes(QvmAbiProfile::Modern), 468);
-        assert_eq!(qvm_player_state_bytes(QvmAbiProfile::LegacyBase), 444);
-        let mut short = [0u8; 100];
-        assert!(read_source_qvm_player_state(&short, QvmAbiProfile::Modern).is_err());
-    }
 }

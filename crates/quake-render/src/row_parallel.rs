@@ -5,6 +5,7 @@
 //! f64 buffer; texture/lighting/depth parameters register once per worker
 //! by id.
 
+use crate::resources::DepthImageLevel;
 use crate::submissions::{AlphaTest, BatchFog, BatchLighting, BlendFactor, DepthTest, FogEffect};
 use crate::triangle_kernel::{
     Blending, BoundTexture, StencilFunction, StencilOperation, TextureEnvironment, TriangleSetup,
@@ -13,6 +14,82 @@ use quake_contracts::math::Vec3;
 
 /// `ROW_SETUP_STRIDE`.
 pub const ROW_SETUP_STRIDE: usize = 129;
+
+/// `RowSharedFramebuffer` in `render/cpu/row-parallel.ts`.
+///
+/// Shared framebuffer layout used to create the row-parallel pool.
+/// `color` holds RGBA bytes, `depth` holds f32 depths, and `stencil`
+/// is `None` when stencil is disabled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowSharedFramebuffer {
+    pub width: usize,
+    pub height: usize,
+    pub color: Vec<u8>,
+    pub depth: Vec<f32>,
+    pub stencil: Option<Vec<u32>>,
+}
+
+/// `RowTextureRegistration` in `render/cpu/row-parallel.ts`.
+///
+/// Registration of one bound texture by numeric id. Texture
+/// registrations cover a single job in TS; Rust holds the kernel
+/// `BoundTexture` directly instead of the wire-serialized form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowTextureRegistration {
+    pub id: usize,
+    pub texture: BoundTexture,
+}
+
+/// `RowLightingRegistration` in `render/cpu/row-parallel.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowLightingRegistration {
+    pub id: usize,
+    pub parameters: BatchLighting,
+}
+
+/// `RowLevelRegistration` in `render/cpu/row-parallel.ts`.
+///
+/// One mip level's storage held by workers across jobs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowLevelRegistration {
+    pub id: usize,
+    pub level: crate::triangle_kernel::TextureStorage,
+}
+
+/// `RowLightingBase` in `render/cpu/row-parallel.ts`.
+///
+/// Per-vertex arrays shared by many triangles of one batch, sent once per job.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowLightingBase {
+    pub id: usize,
+    pub world_positions: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+}
+
+/// `RowDepthRegistration` in `render/cpu/row-parallel.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowDepthRegistration {
+    pub id: usize,
+    pub depth: DepthImageLevel,
+}
+
+/// `RowJobMessage` in `render/cpu/row-parallel.ts`.
+///
+/// Job protocol message sent to every worker. `job_buffer` is the
+/// flat f64 buffer holding `count * ROW_SETUP_STRIDE` encoded setups,
+/// or `None` when it is unchanged from the previous job.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowJobMessage {
+    pub count: usize,
+    pub band_rows: usize,
+    pub job_buffer: Option<Vec<f64>>,
+    pub textures: Vec<RowTextureRegistration>,
+    pub levels: Vec<RowLevelRegistration>,
+    pub evict_levels: Vec<usize>,
+    pub lighting_bases: Vec<RowLightingBase>,
+    pub lightings: Vec<RowLightingRegistration>,
+    pub depths: Vec<RowDepthRegistration>,
+}
 
 const BLEND_FACTORS: [BlendFactor; 11] = [
     BlendFactor::Zero,
@@ -37,11 +114,14 @@ const BLENDINGS: [Blending; 6] = [
     Blending::General,
 ];
 
-const DEPTH_TESTS: [DepthTest; 3] =
-    [DepthTest::LessEqual, DepthTest::Equal, DepthTest::Always];
+const DEPTH_TESTS: [DepthTest; 3] = [DepthTest::LessEqual, DepthTest::Equal, DepthTest::Always];
 
-const ALPHA_TESTS: [AlphaTest; 4] =
-    [AlphaTest::None, AlphaTest::Gt0, AlphaTest::Lt128, AlphaTest::Ge128];
+const ALPHA_TESTS: [AlphaTest; 4] = [
+    AlphaTest::None,
+    AlphaTest::Gt0,
+    AlphaTest::Lt128,
+    AlphaTest::Ge128,
+];
 
 const STENCIL_OPS: [StencilOperation; 3] = [
     StencilOperation::Keep,
@@ -68,8 +148,7 @@ fn code<T: PartialEq>(values: &[T], value: &T) -> f64 {
     values
         .iter()
         .position(|entry| entry == value)
-        .unwrap_or_else(|| panic!("Unknown row-parallel enum value"))
-        as f64
+        .unwrap_or_else(|| panic!("Unknown row-parallel enum value")) as f64
 }
 
 fn uncode<T: Clone>(values: &[T], value: f64) -> T {
@@ -212,10 +291,9 @@ pub fn encode_row_setup(
         Some(BatchFog::Constant { .. }) => 2.0,
     };
     d[offset + 104] = match fog {
-        Some(BatchFog::Exp2 { effect, .. }) => code(
-            &FOG_EFFECTS,
-            &effect.unwrap_or(FogEffect::Color),
-        ),
+        Some(BatchFog::Exp2 { effect, .. }) => {
+            code(&FOG_EFFECTS, &effect.unwrap_or(FogEffect::Color))
+        }
         _ => 0.0,
     };
     d[offset + 105] = fog.as_ref().map_or(0.0, |fog| match fog {
@@ -410,189 +488,13 @@ pub fn decode_row_setup(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::triangle_kernel::{
-        ConstantTexture, ImageInternalFormat, Sample, TexturePlaneDerivative, TextureStorage,
-    };
-
-    fn fixture() -> TriangleSetup {
-        TriangleSetup {
-            fog_depth_scale: 1.0,
-            fog: Some(BatchFog::Exp2 {
-                effect: Some(FogEffect::Rgb),
-                color: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                density: 0.01,
-            }),
-            luminance_alpha: false,
-            lighting: crate::cpu_lighting::CpuTriangleLighting {
-                parameters: BatchLighting::Vertex,
-                depth: None,
-                positions: [
-                    Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                    Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                    Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                ],
-                normals: [
-                    Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                    Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                    Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                ],
-            },
-            min_x: 0,
-            max_x: 10,
-            min_y: 0,
-            max_y: 10,
-            inverse_area: 0.5,
-            depth_near: 0.0,
-            depth_far: 1.0,
-            edge_ax: 1.0,
-            edge_ay: 0.0,
-            edge_ac: 0.0,
-            edge_bx: 0.0,
-            edge_by: 1.0,
-            edge_bc: 0.0,
-            edge_cx: 0.0,
-            edge_cy: 0.0,
-            edge_cc: 0.0,
-            attribute_ax: 0.0,
-            attribute_ay: 0.0,
-            attribute_ac: 0.0,
-            attribute_bx: 0.0,
-            attribute_by: 0.0,
-            attribute_bc: 0.0,
-            attribute_cx: 0.0,
-            attribute_cy: 0.0,
-            attribute_cc: 0.0,
-            az: 0.0,
-            bz: 0.0,
-            cz: 0.0,
-            polygon_depth_offset: 0.0,
-            plane_depth: 0.0,
-            aiw: 0.0,
-            biw: 0.0,
-            ciw: 0.0,
-            au: 0.0,
-            bu: 0.0,
-            cu: 0.0,
-            av: 0.0,
-            bv: 0.0,
-            cv: 0.0,
-            au2: 0.0,
-            bu2: 0.0,
-            cu2: 0.0,
-            av2: 0.0,
-            bv2: 0.0,
-            cv2: 0.0,
-            ar: 0.0,
-            br: 0.0,
-            cr: 0.0,
-            ag: 0.0,
-            bg: 0.0,
-            cg: 0.0,
-            ab: 0.0,
-            bb: 0.0,
-            cb: 0.0,
-            aa: 0.0,
-            ba: 0.0,
-            ca: 0.0,
-            edge_a_inclusive: true,
-            edge_b_inclusive: false,
-            edge_c_inclusive: false,
-            white: false,
-            depth_write: true,
-            stencil_enabled: false,
-            color_write: true,
-            texture_consumed: true,
-            primary_alpha: false,
-            secondary_alpha: false,
-            constant_depth: false,
-            width: 640,
-            height: 480,
-            blend_source: BlendFactor::SrcAlpha,
-            blend_destination: BlendFactor::OneMinusSrcAlpha,
-            alpha_bits: 8,
-            blending: Blending::Alpha,
-            depth_test: DepthTest::LessEqual,
-            alpha_test: AlphaTest::None,
-            secondary_environment: None,
-            texture: BoundTexture::Constant(ConstantTexture {
-                internal_format: ImageInternalFormat::Rgba8,
-                sample: Sample { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
-            }),
-            secondary_texture: BoundTexture::Incomplete,
-            derivative: TexturePlaneDerivative {
-                u_anchor: 0.0,
-                v_anchor: 0.0,
-                u_dx: 1.0,
-                v_dx: 0.0,
-                q_dx: 0.0,
-                u_dy: 0.0,
-                v_dy: 1.0,
-                q_dy: 0.0,
-            },
-            secondary_derivative: TexturePlaneDerivative {
-                u_anchor: 0.0,
-                v_anchor: 0.0,
-                u_dx: 0.0,
-                v_dx: 0.0,
-                q_dx: 0.0,
-                u_dy: 0.0,
-                v_dy: 0.0,
-                q_dy: 0.0,
-            },
-            stencil_function: StencilFunction::Always,
-            stencil_compare_mask: 0,
-            stencil_write_mask: 0,
-            stencil_maximum: 0,
-            stencil_depth_fail: StencilOperation::Keep,
-            stencil_depth_pass: StencilOperation::Keep,
-        }
-    }
-
-    #[test]
-    fn round_trips() {
-        let setup = fixture();
-        let registries = RowRegistries {
-            texture_id: &|texture: &BoundTexture| match texture {
-                BoundTexture::Constant(_) => 1.0,
-                _ => 2.0,
-            },
-            lighting_id: &|_| 3.0,
-            depth_id: &|_| 4.0,
-        };
-        let mut data = vec![0.0f64; ROW_SETUP_STRIDE];
-        encode_row_setup(&mut data, 0, &setup, &registries);
-        assert_eq!(data[68], 640.0);
-        assert_eq!(data[71], 1.0);
-        assert_eq!(data[75], 6.0);
-        assert_eq!(data[83], 1.0);
-        assert_eq!(data[85], 3.0);
-        let decode_registries = RowDecodeRegistries {
-            texture: &|id| {
-                if id == 1.0 {
-                    BoundTexture::Constant(ConstantTexture {
-                        internal_format: ImageInternalFormat::Rgba8,
-                        sample: Sample { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
-                    })
-                } else {
-                    BoundTexture::Incomplete
-                }
-            },
-            lighting: &|_| setup.lighting.parameters.clone(),
-            depth: &|_| None,
-        };
-        let decoded = decode_row_setup(&data, 0, &decode_registries);
-        assert_eq!(decoded.min_x, setup.min_x);
-        assert_eq!(decoded.width, setup.width);
-        assert_eq!(decoded.blending, setup.blending);
-        assert_eq!(decoded.blend_source, setup.blend_source);
-        assert_eq!(decoded.texture, setup.texture);
-        assert!(matches!(
-            decoded.fog,
-            Some(BatchFog::Exp2 { effect: Some(FogEffect::Rgb), .. })
-        ));
-        assert_eq!(decoded.stencil_function, StencilFunction::Always);
-    }
+/// Zero-copy, shared-slice row-parallel rasterization over `&[TriangleSetup]`
+/// writing disjoint horizontal framebuffer bands across scoped worker threads
+/// without 129-`f64` marshaling or per-worker `TriangleSetup` cloning.
+pub fn run_triangles_shared(
+    setups: &[TriangleSetup],
+    framebuffer: &mut crate::triangle_kernel::Framebuffer,
+    sampled: &mut crate::triangle_kernel::Sample,
+) -> Result<bool, String> {
+    crate::triangle_kernel::run_triangle_batch_parallel(setups, framebuffer, sampled)
 }

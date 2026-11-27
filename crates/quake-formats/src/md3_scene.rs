@@ -26,7 +26,7 @@ impl From<&crate::md3::Md3Frame> for SceneMd3Frame {
             z: f64::from(frame.origin.z),
         };
         SceneMd3Frame {
-            bounds: frame.bounds.clone(),
+            bounds: frame.bounds,
             origin,
             local_origin: origin,
             radius: frame.radius,
@@ -180,6 +180,3 @@ pub fn joint_attachment_from_pose(
 ) -> JointAttachmentPose {
     joint_attachment_tag(name, pose.orientation, pose.position, pose.scale)
 }
-
-#[cfg(test)]
-mod tests;

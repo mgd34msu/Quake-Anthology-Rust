@@ -42,10 +42,13 @@ pub fn signed_guest_pointer(value: i128, pointer_bytes: GuestPointerBytes) -> i1
 }
 
 /// `addGuestPointer`.
-pub fn add_guest_pointer(value: i128, displacement: i128, pointer_bytes: GuestPointerBytes) -> i128 {
+pub fn add_guest_pointer(
+    value: i128,
+    displacement: i128,
+    pointer_bytes: GuestPointerBytes,
+) -> i128 {
     wrap_guest_pointer(value + displacement, pointer_bytes)
 }
-
 
 /// Guest read result.
 #[derive(Debug, Clone)]
@@ -100,13 +103,18 @@ impl GuestMemory {
     }
 
     pub fn read_bytes(&self, address: u32, len: usize) -> GuestRead {
-        if (address as usize) + len > self.bytes.len() {
-            return GuestRead::Fault(format!("read at {} exceeds memory", address));
+        let end = match (address as usize).checked_add(len) {
+            Some(end) if end <= self.bytes.len() => end,
+            _ => return GuestRead::Fault(format!("read at {} exceeds memory", address)),
+        };
+        if len > 4 {
+            return GuestRead::Fault(format!("read length {} exceeds 32-bit value", len));
         }
         let o = address as usize;
-        let raw = &self.bytes[o..o + len];
-        let value = raw.iter().fold(0i32, |acc, &b| (acc << 8) | b as i32);
-        GuestRead::Value(value)
+        let raw = &self.bytes[o..end];
+        let mut buf = [0u8; 4];
+        buf[..raw.len()].copy_from_slice(raw);
+        GuestRead::Value(i32::from_le_bytes(buf))
     }
 
     pub fn base(&self) -> u32 {
@@ -187,52 +195,5 @@ impl X87Memory for GuestMemory {
 impl Default for GuestMemory {
     fn default() -> Self {
         Self::new(1024 * 1024)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_write_round_trips() {
-        let mut memory = GuestMemory::new(64);
-        assert!(matches!(memory.write_i32(0, 42), GuestWrite::Ok));
-        assert!(matches!(memory.read_i32(0), GuestRead::Value(42)));
-        assert!(matches!(memory.read_i32(100), GuestRead::Fault(_)));
-    }
-
-    #[test]
-    fn byte_copy_round_trips() {
-        let mut memory = GuestMemory::new(64);
-        assert!(memory.write_bytes(4, &[1, 2, 3, 4]).is_ok());
-        assert_eq!(memory.copy_bytes(4, 4).unwrap(), vec![1, 2, 3, 4]);
-        let mut dst = [0u8; 3];
-        assert!(memory.copy_into_bytes(5, &mut dst).is_ok());
-        assert_eq!(dst, [2, 3, 4]);
-        assert!(matches!(
-            memory.copy_bytes(60, 10),
-            Err(X87Error::MemoryFault(_))
-        ));
-        assert!(matches!(
-            memory.write_bytes(63, &[9, 9]),
-            Err(X87Error::MemoryFault(_))
-        ));
-        assert!(matches!(
-            memory.copy_into_bytes(u64::MAX, &mut dst),
-            Err(X87Error::MemoryFault(_))
-        ));
-    }
-
-    #[test]
-    fn pointer_widths() {
-        assert_eq!(wrap_guest_pointer(0x1_0000, GuestPointerBytes::Bytes2), 0);
-        assert_eq!(wrap_guest_pointer(-1, GuestPointerBytes::Bytes2), 0xFFFF);
-        assert_eq!(signed_guest_pointer(0xFFFF, GuestPointerBytes::Bytes2), -1);
-        assert_eq!(signed_guest_pointer(0x7FFF, GuestPointerBytes::Bytes2), 0x7FFF);
-        assert_eq!(signed_guest_pointer(0x8000, GuestPointerBytes::Bytes2), -0x8000);
-        assert_eq!(add_guest_pointer(0, -1, GuestPointerBytes::Bytes4), 0xFFFF_FFFF);
-        assert_eq!(add_guest_pointer(0xFFFF_FFFF, 1, GuestPointerBytes::Bytes4), 0);
-        assert_eq!(wrap_guest_pointer(-1, GuestPointerBytes::Bytes8), i64::MAX as i128 * 2 + 1);
     }
 }

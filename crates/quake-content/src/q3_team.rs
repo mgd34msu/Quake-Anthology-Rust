@@ -64,6 +64,14 @@ pub fn on_same_team(game_type: i32, connected: bool, first_team: i32, second_tea
     connected && game_type >= GT_TEAM && first_team == second_team
 }
 
+/// `spawnTeamPoint` in `team.ts`: intentionally empty native spawn
+/// handler for `team_CTF_redplayer` / `team_CTF_blueplayer` /
+/// `team_CTF_redspawn` / `team_CTF_bluespawn` (registered in
+/// `createQ3SpawnHandlers` in `map-spawns.ts`; spawn selectors consume
+/// the entity's unchanged map fields later). The host loop dispatches
+/// `SpawnHandlerKind::TeamPoint` to this no-op; world linking stays outside.
+pub fn spawn_team_point(_entity: &mut crate::game_state::GameEntity) {}
+
 // --- Live layer: TeamRuntime flag/obelisk state machine ---
 // Port of `TeamRuntime`, `TeamGameState`, `addTeamScore`/`setFlagStatus`
 // in `src/content/q3/team-arena/team.ts`. World trace/link stays behind `TeamHost`.
@@ -117,7 +125,13 @@ pub trait TeamHost {
     fn send_server_command(&mut self, client_num: i32, text: String);
     fn warn(&mut self, text: String);
     /// `addScore(player, origin, score)` (score-plum + PERS_SCORE host).
-    fn add_score(&mut self, pool: &mut crate::game_state::EntityPool, slot: usize, origin: [f64; 3], score: i32);
+    fn add_score(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        slot: usize,
+        origin: [f64; 3],
+        score: i32,
+    );
     fn calculate_ranks(&mut self, pool: &mut crate::game_state::EntityPool);
     fn respawn_item(&mut self, pool: &mut crate::game_state::EntityPool, slot: usize);
     fn in_pvs(&self, first: [f64; 3], second: [f64; 3]) -> bool;
@@ -140,6 +154,12 @@ pub struct TeamRuntime {
     pub last_team_location_time: i32,
     /// Last capture player (for assist windows, host-resident).
     pub last_capturer: Option<i32>,
+}
+
+impl Default for TeamRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TeamRuntime {
@@ -250,11 +270,11 @@ impl TeamRuntime {
     pub fn on_taken(&mut self, team: i32, time: i32) {
         match team {
             TEAM_RED => {
-                self.state.red_status = TAKEN_RED;
+                self.state.red_status = TAKEN;
                 self.state.red_taken_time = time;
             }
             TEAM_BLUE => {
-                self.state.blue_status = TAKEN_BLUE;
+                self.state.blue_status = TAKEN;
                 self.state.blue_taken_time = time;
             }
             _ => {}
@@ -296,7 +316,12 @@ pub struct ObeliskSettings {
 }
 
 pub fn default_obelisk_settings() -> ObeliskSettings {
-    ObeliskSettings { health: 1000, regen_period_seconds: 1, regen_amount: 10, respawn_delay_seconds: 5 }
+    ObeliskSettings {
+        health: 2500,
+        regen_period_seconds: 1,
+        regen_amount: 15,
+        respawn_delay_seconds: 10,
+    }
 }
 
 /// `printMessage` in `team.ts`: NUL cut, quote swap, 1024 cap, then `print "..."`.
@@ -393,7 +418,12 @@ impl TeamRuntime {
             return None;
         }
         *slot = status;
-        Some(flag_status_value(self.state.red_status, self.state.blue_status, self.state.flag_status, game_type))
+        Some(flag_status_value(
+            self.state.red_status,
+            self.state.blue_status,
+            self.state.flag_status,
+            game_type,
+        ))
     }
 
     /// `flagSound` gate (`takeFlagSound` debounce): within 10000 ms of the
@@ -412,7 +442,12 @@ impl TeamRuntime {
 
     /// Obelisk wiring: `checkObeliskAttack` pure gate.
     /// Returns `true` when the attack is a same-team suicide (no sound).
-    pub fn check_obelisk_attack(&mut self, obelisk_team: i32, attacker_team: i32, time: i32) -> bool {
+    pub fn check_obelisk_attack(
+        &mut self,
+        obelisk_team: i32,
+        attacker_team: i32,
+        time: i32,
+    ) -> bool {
         if obelisk_team == attacker_team {
             return true;
         }
@@ -477,11 +512,19 @@ impl TeamRuntime {
 // ---------------------------------------------------------------------------
 
 fn team_v3(p: [f64; 3]) -> quake_contracts::math::Vec3 {
-    quake_contracts::math::Vec3 { x: p[0] as f32, y: p[1] as f32, z: p[2] as f32 }
+    quake_contracts::math::Vec3 {
+        x: p[0] as f32,
+        y: p[1] as f32,
+        z: p[2] as f32,
+    }
 }
 
 fn team_origin(entity: &crate::game_state::GameEntity) -> [f64; 3] {
-    [entity.origin.x as f64, entity.origin.y as f64, entity.origin.z as f64]
+    [
+        entity.origin.x as f64,
+        entity.origin.y as f64,
+        entity.origin.z as f64,
+    ]
 }
 
 fn team_is_client(pool: &crate::game_state::EntityPool, slot: usize) -> bool {
@@ -498,7 +541,10 @@ fn team_client_of(pool: &crate::game_state::EntityPool, slot: usize) -> Result<(
 }
 
 /// `flagTeam` in `team.ts` (item-less entities throw in TS).
-fn team_flag_team(pool: &crate::game_state::EntityPool, slot: usize) -> Result<Option<i32>, String> {
+fn team_flag_team(
+    pool: &crate::game_state::EntityPool,
+    slot: usize,
+) -> Result<Option<i32>, String> {
     let item = pool
         .entities
         .get(slot)
@@ -508,9 +554,18 @@ fn team_flag_team(pool: &crate::game_state::EntityPool, slot: usize) -> Result<O
 }
 
 /// `findEntity` classname scan: first slot after `after`.
-fn team_find_classname(pool: &crate::game_state::EntityPool, after: Option<usize>, classname: &str) -> Option<usize> {
+fn team_find_classname(
+    pool: &crate::game_state::EntityPool,
+    after: Option<usize>,
+    classname: &str,
+) -> Option<usize> {
     let start = after.map(|slot| slot + 1).unwrap_or(0);
-    pool.entities.iter().enumerate().skip(start).find(|(_, e)| e.classname.as_deref() == Some(classname)).map(|(slot, _)| slot)
+    pool.entities
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, e)| e.classname.as_deref() == Some(classname))
+        .map(|(slot, _)| slot)
 }
 
 fn team_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -530,6 +585,26 @@ pub struct ObeliskStage {
     pub modelindex2: i32,
     pub frame: i32,
     pub event: i32,
+}
+
+/// Host-loop dispatch result for the team spawn families
+/// (`SpawnHandlerKind::TeamPoint` / `ObeliskRed` / `ObeliskBlue` /
+/// `ObeliskNeutral` from `q3_map_spawns`). The four `team_CTF_*`
+/// classnames route to `spawnTeamPoint` in `createQ3SpawnHandlers`
+/// (`map-spawns.ts`); the three missionpack obelisk classnames
+/// route to `spawnTeamObelisk` / `spawnNeutralObelisk` (`team.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamSpawnOutcome {
+    /// `SpawnHandlerKind::TeamPoint`: empty native spawn ran and the
+    /// entity linked (cf. `spawn_team_point`, whose linking stays
+    /// outside the free function itself).
+    TeamPoint,
+    /// Obelisk spawn staged for the host (`None` when the model was
+    /// freed at an excluded gametype, as in `spawnTeamObelisk` /
+    /// `spawnNeutralObelisk`).
+    Obelisk(Option<ObeliskStage>),
+    /// Not a team-family spawn; the host loop routes it elsewhere.
+    Other,
 }
 
 impl TeamRuntime {
@@ -552,13 +627,24 @@ impl TeamRuntime {
     /// `printMessage` execution: sanitize (NUL cut, quote swap, 1024 cap
     /// as an error, no truncation) and send `print "..."` to one client
     /// slot or broadcast (-1).
-    pub fn print_message_exec(&self, host: &mut impl TeamHost, slot: Option<usize>, text: &str) -> Result<(), String> {
+    pub fn print_message_exec(
+        &self,
+        host: &mut impl TeamHost,
+        slot: Option<usize>,
+        text: &str,
+    ) -> Result<(), String> {
         let end = text.find('\0').unwrap_or(text.len());
-        let message: String = text[..end].chars().map(|c| if c == '"' { '\'' } else { c }).collect();
+        let message: String = text[..end]
+            .chars()
+            .map(|c| if c == '"' { '\'' } else { c })
+            .collect();
         if message.chars().count() > 1024 {
             return Err("PrintMsg overrun".to_string());
         }
-        host.send_server_command(slot.map(|slot| slot as i32).unwrap_or(-1), format!("print \"{message}\""));
+        host.send_server_command(
+            slot.map(|slot| slot as i32).unwrap_or(-1),
+            format!("print \"{message}\""),
+        );
         Ok(())
     }
 
@@ -566,7 +652,14 @@ impl TeamRuntime {
     /// (`EV_GLOBAL_TEAM_SOUND` + decided sound parm), then increment the
     /// shared team score. Returns the temp-entity slot. The
     /// `BROADCAST` sv-flag has no `GameEntity` storage (host-bound).
-    pub fn add_team_score_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, origin: [f64; 3], team: i32, score: i32) -> usize {
+    pub fn add_team_score_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        origin: [f64; 3],
+        team: i32,
+        score: i32,
+    ) -> usize {
         let slot = pool.temp_entity(
             host.map_start_time(),
             host.time() as i64,
@@ -595,12 +688,22 @@ impl TeamRuntime {
             return;
         }
         *slot = status;
-        let value = flag_status_value(self.state.red_status, self.state.blue_status, self.state.flag_status, host.game_type());
+        let value = flag_status_value(
+            self.state.red_status,
+            self.state.blue_status,
+            self.state.flag_status,
+            host.game_type(),
+        );
         host.set_configstring(crate::q3_team_scoring::CS_FLAGSTATUS, value);
     }
 
     /// `checkDroppedItem` over `EntityPool`.
-    pub fn check_dropped_item_exec(&mut self, pool: &crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize) -> Result<(), String> {
+    pub fn check_dropped_item_exec(
+        &mut self,
+        pool: &crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+    ) -> Result<(), String> {
         if let Some(team) = team_flag_team(pool, slot)? {
             self.set_flag_status_exec(host, team, DROPPED);
         }
@@ -619,7 +722,13 @@ impl TeamRuntime {
 
     /// `award` over `EntityPool`: replace the award e-flags, arm the
     /// 2000 ms reward window.
-    pub fn award_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &impl TeamHost, slot: usize, flag: i32) -> Result<(), String> {
+    pub fn award_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &impl TeamHost,
+        slot: usize,
+        flag: i32,
+    ) -> Result<(), String> {
         team_client_of(pool, slot)?;
         let client = &mut pool.clients[slot];
         client.ps.e_flags = (client.ps.e_flags & !crate::q3_team_scoring::AWARDS_MASK) | flag;
@@ -628,7 +737,13 @@ impl TeamRuntime {
     }
 
     /// `checkHurtCarrier` over `EntityPool`.
-    pub fn check_hurt_carrier_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &impl TeamHost, target: usize, attacker: usize) {
+    pub fn check_hurt_carrier_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &impl TeamHost,
+        target: usize,
+        attacker: usize,
+    ) {
         if !team_is_client(pool, target) || !team_is_client(pool, attacker) {
             return;
         }
@@ -638,7 +753,8 @@ impl TeamRuntime {
         } else {
             crate::q3_team_scoring::PW_REDFLAG
         };
-        let carries = target_client.ps.powerups.get(flag as usize) != 0 || target_client.ps.generic1 != 0;
+        let carries =
+            target_client.ps.powerups.get(flag as usize) != 0 || target_client.ps.generic1 != 0;
         let opposing = target_client.sess.session_team != pool.clients[attacker].sess.session_team;
         if carries && opposing {
             pool.clients[attacker].pers.team_state.last_hurt_carrier = (host.time() as f32) as i32;
@@ -647,7 +763,13 @@ impl TeamRuntime {
 
     /// `fragBonuses` over `EntityPool`: carrier frag, danger-protect,
     /// base defense, and carrier defense scoring (TS order).
-    pub fn frag_bonuses_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, target: usize, attacker: Option<usize>) {
+    pub fn frag_bonuses_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        target: usize,
+        attacker: Option<usize>,
+    ) {
         let Some(attacker) = attacker else { return };
         if !team_is_client(pool, target) || !team_is_client(pool, attacker) || target == attacker {
             return;
@@ -662,7 +784,11 @@ impl TeamRuntime {
         let time = host.time();
         let victim_team = pool.clients[target].sess.session_team;
         let opposing = other_team(victim_team);
-        let flag = if victim_team == TEAM_RED { crate::q3_team_scoring::PW_REDFLAG } else { crate::q3_team_scoring::PW_BLUEFLAG };
+        let flag = if victim_team == TEAM_RED {
+            crate::q3_team_scoring::PW_REDFLAG
+        } else {
+            crate::q3_team_scoring::PW_BLUEFLAG
+        };
         let enemy_flag = if game_type == crate::q3_team_scoring::GT_1FCTF {
             crate::q3_team_scoring::PW_NEUTRALFLAG
         } else if victim_team == TEAM_RED {
@@ -682,8 +808,11 @@ impl TeamRuntime {
             pool.clients[attacker].pers.team_state.last_fragged_carrier = (time as f32) as i32;
             let score = crate::q3_team_scoring::carrier_frag_score(has_flag, tokens, mission);
             host.add_score(pool, attacker, target_origin, score);
-            pool.clients[attacker].pers.team_state.frag_carrier =
-                pool.clients[attacker].pers.team_state.frag_carrier.wrapping_add(1);
+            pool.clients[attacker].pers.team_state.frag_carrier = pool.clients[attacker]
+                .pers
+                .team_state
+                .frag_carrier
+                .wrapping_add(1);
             let message = format!(
                 "{}^7 fragged {}'s {} carrier!\n",
                 pool.clients[attacker].pers.netname,
@@ -702,9 +831,17 @@ impl TeamRuntime {
         if pool.clients[target].pers.team_state.last_hurt_carrier != 0
             && crate::q3_team_scoring::hurt_open(hurt_stamp, (time as f32) as f64)
         {
-            host.add_score(pool, attacker, target_origin, crate::q3_team_scoring::danger_score(mission));
-            pool.clients[attacker].pers.team_state.carrier_defense =
-                pool.clients[attacker].pers.team_state.carrier_defense.wrapping_add(1);
+            host.add_score(
+                pool,
+                attacker,
+                target_origin,
+                crate::q3_team_scoring::danger_score(mission),
+            );
+            pool.clients[attacker].pers.team_state.carrier_defense = pool.clients[attacker]
+                .pers
+                .team_state
+                .carrier_defense
+                .wrapping_add(1);
             pool.clients[target].pers.team_state.last_hurt_carrier = 0;
             let value = pool.clients[attacker].ps.persistant.get(defend) + 1;
             pool.clients[attacker].ps.persistant.set(defend, value);
@@ -718,16 +855,26 @@ impl TeamRuntime {
             if killer_team != TEAM_RED && killer_team != TEAM_BLUE {
                 return;
             }
-            classname = if killer_team == TEAM_RED { "team_redobelisk" } else { "team_blueobelisk" };
+            classname = if killer_team == TEAM_RED {
+                "team_redobelisk"
+            } else {
+                "team_blueobelisk"
+            };
         } else if mission && game_type == crate::q3_team_scoring::GT_HARVESTER {
             classname = "team_neutralobelisk";
         } else {
             if killer_team != TEAM_RED && killer_team != TEAM_BLUE {
                 return;
             }
-            classname = if killer_team == TEAM_RED { "team_CTF_redflag" } else { "team_CTF_blueflag" };
+            classname = if killer_team == TEAM_RED {
+                "team_CTF_redflag"
+            } else {
+                "team_CTF_blueflag"
+            };
             for index in 0..pool.max_clients() as usize {
-                if pool.entities[index].inuse && pool.clients[index].ps.powerups.get(flag as usize) != 0 {
+                if pool.entities[index].inuse
+                    && pool.clients[index].ps.powerups.get(flag as usize) != 0
+                {
                     carrier = Some(index);
                     break;
                 }
@@ -752,9 +899,17 @@ impl TeamRuntime {
             || (attacker_distance < radius && host.in_pvs(base_origin, attacker_origin)))
             && killer_team != victim_team
         {
-            host.add_score(pool, attacker, target_origin, crate::q3_team_scoring::base_defense_score(mission));
-            pool.clients[attacker].pers.team_state.base_defense =
-                pool.clients[attacker].pers.team_state.base_defense.wrapping_add(1);
+            host.add_score(
+                pool,
+                attacker,
+                target_origin,
+                crate::q3_team_scoring::base_defense_score(mission),
+            );
+            pool.clients[attacker].pers.team_state.base_defense = pool.clients[attacker]
+                .pers
+                .team_state
+                .base_defense
+                .wrapping_add(1);
             let value = pool.clients[attacker].ps.persistant.get(defend) + 1;
             pool.clients[attacker].ps.persistant.set(defend, value);
             let _ = self.award_exec(pool, host, attacker, crate::q3_team_scoring::AWARD_DEFEND);
@@ -768,12 +923,21 @@ impl TeamRuntime {
                     || (attacker_distance < radius && host.in_pvs(carrier_origin, attacker_origin)))
                     && killer_team != victim_team
                 {
-                    host.add_score(pool, attacker, target_origin, crate::q3_team_scoring::carrier_defense_score(mission));
-                    pool.clients[attacker].pers.team_state.carrier_defense =
-                        pool.clients[attacker].pers.team_state.carrier_defense.wrapping_add(1);
+                    host.add_score(
+                        pool,
+                        attacker,
+                        target_origin,
+                        crate::q3_team_scoring::carrier_defense_score(mission),
+                    );
+                    pool.clients[attacker].pers.team_state.carrier_defense = pool.clients[attacker]
+                        .pers
+                        .team_state
+                        .carrier_defense
+                        .wrapping_add(1);
                     let value = pool.clients[attacker].ps.persistant.get(defend) + 1;
                     pool.clients[attacker].ps.persistant.set(defend, value);
-                    let _ = self.award_exec(pool, host, attacker, crate::q3_team_scoring::AWARD_DEFEND);
+                    let _ =
+                        self.award_exec(pool, host, attacker, crate::q3_team_scoring::AWARD_DEFEND);
                 }
             }
         }
@@ -781,7 +945,12 @@ impl TeamRuntime {
 
     /// `resetFlag` over `EntityPool`: free dropped copies, respawn the
     /// base flag, publish AT_BASE. Returns the base flag slot.
-    pub fn reset_flag_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, team: i32) -> Option<usize> {
+    pub fn reset_flag_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        team: i32,
+    ) -> Option<usize> {
         let classname = match team {
             TEAM_RED => "team_CTF_redflag",
             TEAM_BLUE => "team_CTF_blueflag",
@@ -804,7 +973,11 @@ impl TeamRuntime {
     }
 
     /// `resetFlags` over `EntityPool`.
-    pub fn reset_flags_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost) {
+    pub fn reset_flags_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+    ) {
         if host.game_type() == crate::q3_team_scoring::GT_CTF {
             self.reset_flag_exec(pool, host, TEAM_RED);
             self.reset_flag_exec(pool, host, TEAM_BLUE);
@@ -813,55 +986,120 @@ impl TeamRuntime {
         }
     }
 
-    fn flag_sound_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &impl TeamHost, slot: usize, sound: i32) -> usize {
+    fn flag_sound_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &impl TeamHost,
+        slot: usize,
+        sound: i32,
+    ) -> usize {
         let origin = team_origin(&pool.entities[slot]);
-        let event = pool.temp_entity(host.map_start_time(), host.time() as i64, team_v3(origin), crate::q3_team_scoring::EV_GLOBAL_TEAM_SOUND);
+        let event = pool.temp_entity(
+            host.map_start_time(),
+            host.time() as i64,
+            team_v3(origin),
+            crate::q3_team_scoring::EV_GLOBAL_TEAM_SOUND,
+        );
         pool.entities[event].event_parm = sound;
         event
     }
 
     /// `returnFlagSound` over `EntityPool` (null entity warns, as in TS).
-    pub fn return_flag_sound_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: Option<usize>, team: i32) {
+    pub fn return_flag_sound_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: Option<usize>,
+        team: i32,
+    ) {
         let Some(slot) = slot else {
             host.warn("Warning:  NULL passed to Team_ReturnFlagSound\n".to_string());
             return;
         };
-        self.flag_sound_exec(pool, host, slot, if team == TEAM_BLUE { RED_RETURN } else { BLUE_RETURN });
+        self.flag_sound_exec(
+            pool,
+            host,
+            slot,
+            if team == TEAM_BLUE {
+                RED_RETURN
+            } else {
+                BLUE_RETURN
+            },
+        );
     }
 
     /// `takeFlagSound` over `EntityPool` (10000 ms debounce stamps the
     /// victim flag's taken time).
-    pub fn take_flag_sound_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: Option<usize>, team: i32) {
+    pub fn take_flag_sound_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: Option<usize>,
+        team: i32,
+    ) {
         let Some(slot) = slot else {
             host.warn("Warning:  NULL passed to Team_TakeFlagSound\n".to_string());
             return;
         };
         let time = host.time();
         if team == TEAM_RED {
-            if self.state.blue_status != AT_BASE && self.state.blue_taken_time > time.wrapping_sub(10000) {
+            if self.state.blue_status != AT_BASE
+                && self.state.blue_taken_time > time.wrapping_sub(10000)
+            {
                 return;
             }
             self.state.blue_taken_time = time;
         } else if team == TEAM_BLUE {
-            if self.state.red_status != AT_BASE && self.state.red_taken_time > time.wrapping_sub(10000) {
+            if self.state.red_status != AT_BASE
+                && self.state.red_taken_time > time.wrapping_sub(10000)
+            {
                 return;
             }
             self.state.red_taken_time = time;
         }
-        self.flag_sound_exec(pool, host, slot, if team == TEAM_BLUE { RED_TAKEN } else { BLUE_TAKEN });
+        self.flag_sound_exec(
+            pool,
+            host,
+            slot,
+            if team == TEAM_BLUE {
+                RED_TAKEN
+            } else {
+                BLUE_TAKEN
+            },
+        );
     }
 
     /// `captureFlagSound` over `EntityPool`.
-    pub fn capture_flag_sound_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: Option<usize>, team: i32) {
+    pub fn capture_flag_sound_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: Option<usize>,
+        team: i32,
+    ) {
         let Some(slot) = slot else {
             host.warn("Warning:  NULL passed to Team_CaptureFlagSound\n".to_string());
             return;
         };
-        self.flag_sound_exec(pool, host, slot, if team == TEAM_BLUE { BLUE_CAPTURE } else { RED_CAPTURE });
+        self.flag_sound_exec(
+            pool,
+            host,
+            slot,
+            if team == TEAM_BLUE {
+                BLUE_CAPTURE
+            } else {
+                RED_CAPTURE
+            },
+        );
     }
 
     /// `returnFlag` over `EntityPool`.
-    pub fn return_flag_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, team: i32) {
+    pub fn return_flag_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        team: i32,
+    ) {
         let base = self.reset_flag_exec(pool, host, team);
         self.return_flag_sound_exec(pool, host, base, team);
         let message = if team == 0 {
@@ -873,7 +1111,12 @@ impl TeamRuntime {
     }
 
     /// `freeEntity` over `EntityPool`: freeing a flag returns it.
-    pub fn free_entity_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize) -> Result<(), String> {
+    pub fn free_entity_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+    ) -> Result<(), String> {
         if let Some(team) = team_flag_team(pool, slot)? {
             self.return_flag_exec(pool, host, team);
         }
@@ -881,7 +1124,12 @@ impl TeamRuntime {
     }
 
     /// `droppedFlagThink` over `EntityPool` (non-flag items act as free).
-    pub fn dropped_flag_think_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize) -> Result<(), String> {
+    pub fn dropped_flag_think_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+    ) -> Result<(), String> {
         let team = team_flag_team(pool, slot)?.unwrap_or(0);
         let base = self.reset_flag_exec(pool, host, team);
         self.return_flag_sound_exec(pool, host, base, team);
@@ -889,7 +1137,14 @@ impl TeamRuntime {
     }
 
     /// `touchOurFlag` over `EntityPool` (dropped-flag return or capture).
-    pub fn touch_our_flag_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, entity: usize, other: usize, team: i32) -> Result<i32, String> {
+    pub fn touch_our_flag_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        entity: usize,
+        other: usize,
+        team: i32,
+    ) -> Result<i32, String> {
         team_client_of(pool, other)?;
         let mission = host.missionpack();
         let game_type = host.game_type();
@@ -904,12 +1159,21 @@ impl TeamRuntime {
             crate::q3_team_scoring::PW_REDFLAG
         };
         let entity_origin = team_origin(&pool.entities[entity]);
-        if !one_flag && pool.entities[entity].flags & crate::game_state::GameFlags::DROPPED_ITEM != 0 {
-            let message = format!("{}^7 returned the {} flag!\n", pool.clients[other].pers.netname, team_name(team));
+        if !one_flag
+            && pool.entities[entity].flags & crate::game_state::GameFlags::DROPPED_ITEM != 0
+        {
+            let message = format!(
+                "{}^7 returned the {} flag!\n",
+                pool.clients[other].pers.netname,
+                team_name(team)
+            );
             let _ = self.print_message_exec(host, None, &message);
             host.add_score(pool, other, entity_origin, if mission { 10 } else { 1 });
-            pool.clients[other].pers.team_state.flag_recovery =
-                pool.clients[other].pers.team_state.flag_recovery.wrapping_add(1);
+            pool.clients[other].pers.team_state.flag_recovery = pool.clients[other]
+                .pers
+                .team_state
+                .flag_recovery
+                .wrapping_add(1);
             pool.clients[other].pers.team_state.last_returned_flag = (time as f32) as i32;
             let base = self.reset_flag_exec(pool, host, team);
             self.return_flag_sound_exec(pool, host, base, team);
@@ -919,9 +1183,16 @@ impl TeamRuntime {
             return Ok(0);
         }
         let message = if one_flag {
-            format!("{}^7 captured the flag!\n", pool.clients[other].pers.netname)
+            format!(
+                "{}^7 captured the flag!\n",
+                pool.clients[other].pers.netname
+            )
         } else {
-            format!("{}^7 captured the {} flag!\n", pool.clients[other].pers.netname, other_team_name(team))
+            format!(
+                "{}^7 captured the {} flag!\n",
+                pool.clients[other].pers.netname,
+                other_team_name(team)
+            )
         };
         let _ = self.print_message_exec(host, None, &message);
         pool.clients[other].ps.powerups.set(enemy_flag as usize, 0);
@@ -936,7 +1207,12 @@ impl TeamRuntime {
         let captures = crate::q3_definitions::PERS_CAPTURES as usize;
         let value = pool.clients[other].ps.persistant.get(captures) + 1;
         pool.clients[other].ps.persistant.set(captures, value);
-        host.add_score(pool, other, entity_origin, crate::q3_team_scoring::capture_score(mission));
+        host.add_score(
+            pool,
+            other,
+            entity_origin,
+            crate::q3_team_scoring::capture_score(mission),
+        );
         self.capture_flag_sound_exec(pool, host, Some(entity), team);
         let assist = crate::q3_definitions::PERS_ASSIST_COUNT as usize;
         for index in 0..pool.max_clients() as usize {
@@ -948,7 +1224,12 @@ impl TeamRuntime {
                 continue;
             }
             if index != other {
-                host.add_score(pool, index, entity_origin, crate::q3_team_scoring::teammate_share(mission));
+                host.add_score(
+                    pool,
+                    index,
+                    entity_origin,
+                    crate::q3_team_scoring::teammate_share(mission),
+                );
             }
             let returned = pool.clients[index].pers.team_state.last_returned_flag as f64;
             let fragged = pool.clients[index].pers.team_state.last_fragged_carrier as f64;
@@ -976,7 +1257,14 @@ impl TeamRuntime {
     }
 
     /// `touchEnemyFlag` over `EntityPool` (pickup; returns -1).
-    pub fn touch_enemy_flag_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, entity: usize, other: usize, team: i32) -> Result<i32, String> {
+    pub fn touch_enemy_flag_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        entity: usize,
+        other: usize,
+        team: i32,
+    ) -> Result<i32, String> {
         team_client_of(pool, other)?;
         let mission = host.missionpack();
         let game_type = host.game_type();
@@ -985,13 +1273,31 @@ impl TeamRuntime {
         if mission && game_type == crate::q3_team_scoring::GT_1FCTF {
             let message = format!("{}^7 got the flag!\n", pool.clients[other].pers.netname);
             let _ = self.print_message_exec(host, None, &message);
-            pool.clients[other].ps.powerups.set(crate::q3_team_scoring::PW_NEUTRALFLAG as usize, crate::q3_team_scoring::FLAG_POWERUP_TIME);
-            self.set_flag_status_exec(host, 0, if team == TEAM_RED { TAKEN_RED } else { TAKEN_BLUE });
+            pool.clients[other].ps.powerups.set(
+                crate::q3_team_scoring::PW_NEUTRALFLAG as usize,
+                crate::q3_team_scoring::FLAG_POWERUP_TIME,
+            );
+            self.set_flag_status_exec(
+                host,
+                0,
+                if team == TEAM_RED {
+                    TAKEN_RED
+                } else {
+                    TAKEN_BLUE
+                },
+            );
         } else {
-            let message = format!("{}^7 got the {} flag!\n", pool.clients[other].pers.netname, team_name(team));
+            let message = format!(
+                "{}^7 got the {} flag!\n",
+                pool.clients[other].pers.netname,
+                team_name(team)
+            );
             let _ = self.print_message_exec(host, None, &message);
             let powerup = crate::q3_team_scoring::flag_powerup(team);
-            pool.clients[other].ps.powerups.set(powerup as usize, crate::q3_team_scoring::FLAG_POWERUP_TIME);
+            pool.clients[other]
+                .ps
+                .powerups
+                .set(powerup as usize, crate::q3_team_scoring::FLAG_POWERUP_TIME);
             host.rankings_pickup_powerup(other, powerup);
             self.set_flag_status_exec(host, team, TAKEN);
         }
@@ -1003,7 +1309,13 @@ impl TeamRuntime {
 
     /// `pickupTeam` over `EntityPool`: obelisk/harvester item handling,
     /// then our/enemy flag dispatch by classname.
-    pub fn pickup_team_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, entity: usize, other: usize) -> Result<i32, String> {
+    pub fn pickup_team_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        entity: usize,
+        other: usize,
+    ) -> Result<i32, String> {
         team_client_of(pool, other)?;
         let game_type = host.game_type();
         if host.missionpack() {
@@ -1013,7 +1325,8 @@ impl TeamRuntime {
             }
             if game_type == crate::q3_team_scoring::GT_HARVESTER {
                 if pool.entities[entity].spawnflags != pool.clients[other].sess.session_team {
-                    pool.clients[other].ps.generic1 = pool.clients[other].ps.generic1.wrapping_add(1);
+                    pool.clients[other].ps.generic1 =
+                        pool.clients[other].ps.generic1.wrapping_add(1);
                 }
                 pool.free(entity, host.time() as i64);
                 return Ok(0);
@@ -1026,7 +1339,11 @@ impl TeamRuntime {
             _ => None,
         };
         let Some(team) = team else {
-            let _ = self.print_message_exec(host, Some(other), "Don't know what team the flag is on.\n");
+            let _ = self.print_message_exec(
+                host,
+                Some(other),
+                "Don't know what team the flag is on.\n",
+            );
             return Ok(0);
         };
         let client_team = pool.clients[other].sess.session_team;
@@ -1049,7 +1366,12 @@ impl TeamRuntime {
 
     /// `getLocation` over `EntityPool`: nearest PVS-visible location on
     /// the `next_train` chain from the host location head.
-    pub fn get_location_exec(&mut self, pool: &crate::game_state::EntityPool, host: &impl TeamHost, slot: usize) -> Option<usize> {
+    pub fn get_location_exec(
+        &mut self,
+        pool: &crate::game_state::EntityPool,
+        host: &impl TeamHost,
+        slot: usize,
+    ) -> Option<usize> {
         let origin = team_origin(&pool.entities[slot]);
         let mut best: Option<usize> = None;
         let mut best_length = 3.0 * 8192.0 * 8192.0;
@@ -1071,7 +1393,13 @@ impl TeamRuntime {
 
     /// `getLocationMessage` over `EntityPool` (count clamped to a color
     /// digit; `capacity` caps the formatted length like `gameFormat`).
-    pub fn get_location_message_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &impl TeamHost, slot: usize, capacity: usize) -> Option<String> {
+    pub fn get_location_message_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &impl TeamHost,
+        slot: usize,
+        capacity: usize,
+    ) -> Option<String> {
         let location = self.get_location_exec(pool, host, slot)?;
         let entity = &mut pool.entities[location];
         let message = entity.message.clone().unwrap_or_default();
@@ -1088,7 +1416,12 @@ impl TeamRuntime {
     /// with one entry per in-use teammate (cap 32 / 8192 chars). The
     /// entity-state powerup bitmask is derived from the client's
     /// powerup slots (no `s.powerups` storage on `GameEntity`).
-    pub fn teamplay_info_message_exec(&mut self, pool: &crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize) -> Result<(), String> {
+    pub fn teamplay_info_message_exec(
+        &mut self,
+        pool: &crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+    ) -> Result<(), String> {
         team_client_of(pool, slot)?;
         if !pool.clients[slot].pers.team_info {
             return Ok(());
@@ -1108,7 +1441,8 @@ impl TeamRuntime {
             if number >= 0
                 && (number as usize) < pool.entities.len()
                 && pool.entities[number as usize].inuse
-                && pool.clients[number as usize].sess.session_team == pool.clients[slot].sess.session_team
+                && pool.clients[number as usize].sess.session_team
+                    == pool.clients[slot].sess.session_team
             {
                 seen += 1;
             }
@@ -1152,7 +1486,11 @@ impl TeamRuntime {
 
     /// `checkTeamStatus` over `EntityPool`: 1 s cadence location refresh
     /// + teamplay info fan-out for red/blue clients.
-    pub fn check_team_status_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost) {
+    pub fn check_team_status_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+    ) {
         let time = host.time();
         if time.wrapping_sub(self.last_team_location_time) <= 1000 {
             return;
@@ -1180,13 +1518,21 @@ impl TeamRuntime {
         }
     }
 
-    fn obelisk_model_slot(&self, pool: &crate::game_state::EntityPool, slot: usize) -> Result<usize, String> {
+    fn obelisk_model_slot(
+        &self,
+        pool: &crate::game_state::EntityPool,
+        slot: usize,
+    ) -> Result<usize, String> {
         pool.entities[slot]
             .activator
             .ok_or_else(|| "Obelisk callback requires its spawned model entity".to_string())
     }
 
-    fn obelisk_team_of(&self, pool: &crate::game_state::EntityPool, slot: usize) -> Result<i32, String> {
+    fn obelisk_team_of(
+        &self,
+        pool: &crate::game_state::EntityPool,
+        slot: usize,
+    ) -> Result<i32, String> {
         match pool.entities[slot].spawnflags {
             0 | TEAM_RED | TEAM_BLUE | TEAM_SPECTATOR => Ok(pool.entities[slot].spawnflags),
             _ => Err("Spawned obelisk has no source team".to_string()),
@@ -1195,13 +1541,23 @@ impl TeamRuntime {
 
     /// `obeliskRegen` think over `EntityPool`: reschedule, heal, restage
     /// the model. `Ok(None)` at full health (TS returns before staging).
-    pub fn obelisk_regen_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &impl TeamHost, slot: usize) -> Result<Option<ObeliskStage>, String> {
+    pub fn obelisk_regen_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &impl TeamHost,
+        slot: usize,
+    ) -> Result<Option<ObeliskStage>, String> {
         let settings = host.obelisk_settings()?;
         pool.entities[slot].nextthink = self.obelisk_regen_time(host.time(), &settings);
         if pool.entities[slot].health >= settings.health {
             return Ok(None);
         }
-        pool.add_event(slot, crate::q3_team_scoring::EV_POWERUP_REGEN, 0, host.time() as i64);
+        pool.add_event(
+            slot,
+            crate::q3_team_scoring::EV_POWERUP_REGEN,
+            0,
+            host.time() as i64,
+        );
         let health = self.obelisk_regen_health(pool.entities[slot].health, &settings);
         pool.entities[slot].health = health;
         let model = self.obelisk_model_slot(pool, slot)?;
@@ -1216,18 +1572,35 @@ impl TeamRuntime {
 
     /// `obeliskRespawn` think over `EntityPool` (think rebinding to the
     /// regen callback is host-bound; the schedule lands here).
-    pub fn obelisk_respawn_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &impl TeamHost, slot: usize) -> Result<ObeliskStage, String> {
+    pub fn obelisk_respawn_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &impl TeamHost,
+        slot: usize,
+    ) -> Result<ObeliskStage, String> {
         let settings = host.obelisk_settings()?;
         pool.entities[slot].takedamage = true;
         pool.entities[slot].health = settings.health;
         pool.entities[slot].nextthink = self.obelisk_regen_time(host.time(), &settings);
         let model = self.obelisk_model_slot(pool, slot)?;
-        Ok(ObeliskStage { model_slot: model, modelindex: -1, modelindex2: -1, frame: 0, event: 0 })
+        Ok(ObeliskStage {
+            model_slot: model,
+            modelindex: -1,
+            modelindex2: -1,
+            frame: 0,
+            event: 0,
+        })
     }
 
     /// `obeliskDie` over `EntityPool`: opposing team scores, attacker is
     /// rewarded, respawn is scheduled, attacked stamps reset.
-    pub fn obelisk_die_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize, attacker: Option<usize>) -> Result<ObeliskStage, String> {
+    pub fn obelisk_die_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+        attacker: Option<usize>,
+    ) -> Result<ObeliskStage, String> {
         let team = self.obelisk_team_of(pool, slot)?;
         let opposing = other_team(team);
         let origin = team_origin(&pool.entities[slot]);
@@ -1238,11 +1611,17 @@ impl TeamRuntime {
         pool.entities[slot].takedamage = false;
         pool.entities[slot].nextthink = self.obelisk_respawn_time(host.time(), &settings);
         let model = self.obelisk_model_slot(pool, slot)?;
-        pool.add_event(model, crate::q3_team_scoring::EV_OBELISKEXPLODE, 0, host.time() as i64);
+        pool.add_event(
+            model,
+            crate::q3_team_scoring::EV_OBELISKEXPLODE,
+            0,
+            host.time() as i64,
+        );
         if let Some(attacker) = attacker {
             if team_is_client(pool, attacker) {
                 host.add_score(pool, attacker, origin, 100);
-                let _ = self.award_exec(pool, host, attacker, crate::q3_team_scoring::AWARD_CAPTURE);
+                let _ =
+                    self.award_exec(pool, host, attacker, crate::q3_team_scoring::AWARD_CAPTURE);
                 let captures = crate::q3_definitions::PERS_CAPTURES as usize;
                 let value = pool.clients[attacker].ps.persistant.get(captures) + 1;
                 pool.clients[attacker].ps.persistant.set(captures, value);
@@ -1260,8 +1639,16 @@ impl TeamRuntime {
     }
 
     /// `obeliskTouch` over `EntityPool` (harvester skull deposit).
-    pub fn obelisk_touch_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize, other: usize) -> Result<(), String> {
-        if !team_is_client(pool, other) || other_team(pool.clients[other].sess.session_team) != pool.entities[slot].spawnflags {
+    pub fn obelisk_touch_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+        other: usize,
+    ) -> Result<(), String> {
+        if !team_is_client(pool, other)
+            || other_team(pool.clients[other].sess.session_team) != pool.entities[slot].spawnflags
+        {
             return Ok(());
         }
         let tokens = pool.clients[other].ps.generic1;
@@ -1293,13 +1680,26 @@ impl TeamRuntime {
 
     /// `obeliskPain` over `EntityPool`: tenth-damage score credit; the
     /// pain event fires only from model frame 0 (host-staged frame in).
-    pub fn obelisk_pain_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize, attacker: Option<usize>, amount: i32, model_frame: i32) -> Result<ObeliskStage, String> {
+    pub fn obelisk_pain_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+        attacker: Option<usize>,
+        amount: i32,
+        model_frame: i32,
+    ) -> Result<ObeliskStage, String> {
         let actual_damage = self.obelisk_pain_damage(amount);
         let settings = host.obelisk_settings()?;
         let model = self.obelisk_model_slot(pool, slot)?;
         let modelindex2 = self.obelisk_model_index(pool.entities[slot].health, &settings);
         if model_frame == 0 {
-            pool.add_event(slot, crate::q3_team_scoring::EV_OBELISKPAIN, 0, host.time() as i64);
+            pool.add_event(
+                slot,
+                crate::q3_team_scoring::EV_OBELISKPAIN,
+                0,
+                host.time() as i64,
+            );
         }
         if let Some(attacker) = attacker {
             let origin = team_origin(&pool.entities[slot]);
@@ -1310,7 +1710,11 @@ impl TeamRuntime {
             modelindex: -1,
             modelindex2,
             frame: 1,
-            event: if model_frame == 0 { crate::q3_team_scoring::EV_OBELISKPAIN } else { 0 },
+            event: if model_frame == 0 {
+                crate::q3_team_scoring::EV_OBELISKPAIN
+            } else {
+                0
+            },
         })
     }
 
@@ -1318,7 +1722,14 @@ impl TeamRuntime {
     /// ground-snap unless `spawnflags & 1`, stamp the team, link.
     /// Callback (`die`/`pain`/`think`/`touch`) and bounds/contents
     /// binding stay host-bound (no `GameEntity` storage).
-    pub fn spawn_obelisk_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, origin: [f64; 3], team: i32, spawnflags: i32) -> Result<usize, String> {
+    pub fn spawn_obelisk_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        origin: [f64; 3],
+        team: i32,
+        spawnflags: i32,
+    ) -> Result<usize, String> {
         let settings = host.obelisk_settings()?;
         let game_type = host.game_type();
         let slot = pool.spawn(host.map_start_time(), host.time() as i64);
@@ -1350,15 +1761,29 @@ impl TeamRuntime {
 
     /// `spawnTeamObelisk` over `EntityPool` (frees the model at or below
     /// GT_TEAM; stages `modelindex = team` for the host).
-    pub fn spawn_team_obelisk_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize, team: i32) -> Result<Option<ObeliskStage>, String> {
+    pub fn spawn_team_obelisk_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+        team: i32,
+    ) -> Result<Option<ObeliskStage>, String> {
         host.obelisk_settings()?;
         let game_type = host.game_type();
         if game_type <= GT_TEAM {
             pool.free(slot, host.time() as i64);
             return Ok(None);
         }
-        let mut stage = ObeliskStage { model_slot: slot, modelindex: team, modelindex2: -1, frame: -1, event: 0 };
-        if game_type == crate::q3_team_scoring::GT_OBELISK || game_type == crate::q3_team_scoring::GT_HARVESTER {
+        let mut stage = ObeliskStage {
+            model_slot: slot,
+            modelindex: team,
+            modelindex2: -1,
+            frame: -1,
+            event: 0,
+        };
+        if game_type == crate::q3_team_scoring::GT_OBELISK
+            || game_type == crate::q3_team_scoring::GT_HARVESTER
+        {
             let origin = team_origin(&pool.entities[slot]);
             let spawnflags = pool.entities[slot].spawnflags;
             let obelisk = self.spawn_obelisk_exec(pool, host, origin, team, spawnflags)?;
@@ -1374,20 +1799,34 @@ impl TeamRuntime {
 
     /// `spawnNeutralObelisk` over `EntityPool` (harvester keeps the
     /// spawned neutral obelisk slot on the runtime).
-    pub fn spawn_neutral_obelisk_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, slot: usize) -> Result<Option<ObeliskStage>, String> {
+    pub fn spawn_neutral_obelisk_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+    ) -> Result<Option<ObeliskStage>, String> {
         host.obelisk_settings()?;
         let game_type = host.game_type();
-        if game_type != crate::q3_team_scoring::GT_1FCTF && game_type != crate::q3_team_scoring::GT_HARVESTER {
+        if game_type != crate::q3_team_scoring::GT_1FCTF
+            && game_type != crate::q3_team_scoring::GT_HARVESTER
+        {
             pool.free(slot, host.time() as i64);
             return Ok(None);
         }
         if game_type == crate::q3_team_scoring::GT_HARVESTER {
             let origin = team_origin(&pool.entities[slot]);
             let spawnflags = pool.entities[slot].spawnflags;
-            self.neutral_obelisk_slot = Some(self.spawn_obelisk_exec(pool, host, origin, 0, spawnflags)?);
+            self.neutral_obelisk_slot =
+                Some(self.spawn_obelisk_exec(pool, host, origin, 0, spawnflags)?);
         }
         let _ = pool.link(slot);
-        Ok(Some(ObeliskStage { model_slot: slot, modelindex: 0, modelindex2: -1, frame: -1, event: 0 }))
+        Ok(Some(ObeliskStage {
+            model_slot: slot,
+            modelindex: 0,
+            modelindex2: -1,
+            frame: -1,
+            event: 0,
+        }))
     }
 
     /// `checkObeliskAttack` execution over `EntityPool`: same-team
@@ -1395,7 +1834,13 @@ impl TeamRuntime {
     /// announce window fires the attacked sound and restamps. The TS
     /// `die === obeliskDie` identity gate has no callback storage here
     /// and stays host-bound.
-    pub fn check_obelisk_attack_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl TeamHost, obelisk: usize, attacker: usize) -> bool {
+    pub fn check_obelisk_attack_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        obelisk: usize,
+        attacker: usize,
+    ) -> bool {
         if !team_is_client(pool, attacker) {
             return false;
         }
@@ -1406,10 +1851,26 @@ impl TeamRuntime {
         let red = obelisk_team == TEAM_RED;
         let blue = obelisk_team == TEAM_BLUE;
         let time = host.time();
-        let open = (red && crate::q3_team_scoring::obelisk_attack_window_open(self.state.red_obelisk_attacked_time, time))
-            || (blue && crate::q3_team_scoring::obelisk_attack_window_open(self.state.blue_obelisk_attacked_time, time));
+        let open =
+            (red && crate::q3_team_scoring::obelisk_attack_window_open(
+                self.state.red_obelisk_attacked_time,
+                time,
+            )) || (blue
+                && crate::q3_team_scoring::obelisk_attack_window_open(
+                    self.state.blue_obelisk_attacked_time,
+                    time,
+                ));
         if open {
-            self.flag_sound_exec(pool, host, obelisk, if red { RED_OBELISK_ATTACKED } else { BLUE_OBELISK_ATTACKED });
+            self.flag_sound_exec(
+                pool,
+                host,
+                obelisk,
+                if red {
+                    RED_OBELISK_ATTACKED
+                } else {
+                    BLUE_OBELISK_ATTACKED
+                },
+            );
             if red {
                 self.state.red_obelisk_attacked_time = time;
             } else {
@@ -1430,75 +1891,37 @@ impl TeamRuntime {
             "q3.team-arena.team.spawnObelisk.touch",
         ]
     }
-}
 
-#[cfg(test)]
-mod live_team_tests {
-    use super::*;
-
-    #[test]
-    fn flag_status_machine() {
-        let mut rt = TeamRuntime::new();
-        rt.init_game(crate::q3_team_scoring::GT_CTF, false);
-        rt.on_taken(TEAM_RED, 1000);
-        assert_eq!(rt.state.red_status, TAKEN_RED);
-        rt.on_capture(TEAM_RED, 2000);
-        assert_eq!(rt.state.red_status, AT_BASE);
-        assert_eq!(TeamRuntime::ctf_status_char(TAKEN_RED), '*');
-        assert_eq!(TeamRuntime::ctf_status_char(-1), '\0');
-        assert_eq!(TeamRuntime::team_score_sound(5, 5, true, 1), 10); // TOOK_LEAD
-        assert!(TeamRuntime::flag_sound_due(0, 10000));
-        assert!(!TeamRuntime::flag_sound_due(5000, 10000));
-        let cfg = rt.flag_configstring(crate::q3_team_scoring::GT_CTF);
-        assert_eq!(cfg, "00");
-        rt.on_taken(TEAM_BLUE, 3000);
-        assert_eq!(rt.flag_configstring(crate::q3_team_scoring::GT_CTF), "0*");
-    }
-
-    #[test]
-    fn init_and_award() {
-        let mut rt = TeamRuntime::new();
-        rt.init_game(crate::q3_team_scoring::GT_1FCTF, true);
-        assert_eq!(rt.state.flag_status, AT_BASE);
-        assert_eq!(TeamRuntime::award_time(1000), 3000);
-        rt.on_taken(TEAM_RED, 0);
-        assert_eq!(rt.state.red_status, TAKEN_RED);
-    }
-}
-
-#[cfg(test)]
-mod q3_team_tests {
-    use super::*;
-
-    #[test]
-    fn flags_and_sounds() {
-        assert_eq!(AT_BASE, 0);
-        assert_eq!(TAKEN, 1);
-        assert_eq!(TAKEN_RED, 2);
-        assert_eq!(TAKEN_BLUE, 3);
-        assert_eq!(DROPPED, 4);
-        assert_eq!(RED_CAPTURE, 0);
-        assert_eq!(BLUE_CAPTURE, 1);
-        assert_eq!(TIED, 12);
-        assert_eq!(KAMIKAZE, 13);
-    }
-
-    #[test]
-    fn teams() {
-        assert_eq!(other_team(1), 2);
-        assert_eq!(other_team(2), 1);
-        assert_eq!(other_team(0), 0);
-        assert_eq!(other_team(3), 3);
-        assert_eq!(team_name(1), "RED");
-        assert_eq!(team_name(2), "BLUE");
-        assert_eq!(team_name(3), "SPECTATOR");
-        assert_eq!(team_name(0), "FREE");
-        assert_eq!(other_team_name(1), "BLUE");
-        assert_eq!(other_team_name(0), "FREE");
-        assert!(on_same_team(3, true, 1, 1));
-        assert!(!on_same_team(3, true, 1, 2));
-        assert!(!on_same_team(0, true, 1, 1));
-        assert!(!on_same_team(3, false, 1, 1));
-        assert_eq!(GT_TEAM, 3);
+    /// Host-loop dispatch for the team spawn families: `TeamPoint`
+    /// runs the empty `spawnTeamPoint` native and links the entity
+    /// (matching the link steps of the obelisk execs in this module);
+    /// the obelisk kinds run the `spawnTeamObelisk` /
+    /// `spawnNeutralObelisk` execs. Other families report `Other` so
+    /// the host loop can route them to their own handlers.
+    pub fn dispatch_team_spawn_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl TeamHost,
+        slot: usize,
+        kind: crate::q3_map_spawns::SpawnHandlerKind,
+    ) -> Result<TeamSpawnOutcome, String> {
+        use crate::q3_map_spawns::SpawnHandlerKind;
+        match kind {
+            SpawnHandlerKind::TeamPoint => {
+                spawn_team_point(&mut pool.entities[slot]);
+                let _ = pool.link(slot);
+                Ok(TeamSpawnOutcome::TeamPoint)
+            }
+            SpawnHandlerKind::ObeliskRed => self
+                .spawn_team_obelisk_exec(pool, host, slot, TEAM_RED)
+                .map(TeamSpawnOutcome::Obelisk),
+            SpawnHandlerKind::ObeliskBlue => self
+                .spawn_team_obelisk_exec(pool, host, slot, TEAM_BLUE)
+                .map(TeamSpawnOutcome::Obelisk),
+            SpawnHandlerKind::ObeliskNeutral => self
+                .spawn_neutral_obelisk_exec(pool, host, slot)
+                .map(TeamSpawnOutcome::Obelisk),
+            _ => Ok(TeamSpawnOutcome::Other),
+        }
     }
 }

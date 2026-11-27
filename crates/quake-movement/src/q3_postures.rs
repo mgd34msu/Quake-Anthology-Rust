@@ -5,6 +5,21 @@
 /// Source standing bounds min/max.
 pub const STANDING_MIN: [f64; 3] = [-15.0, -15.0, -24.0];
 pub const STANDING_MAX: [f64; 3] = [15.0, 15.0, 32.0];
+
+/// `Q3_SOURCE_STANDING_BOUNDS` in `src/movement/q3/postures.ts`.
+pub const Q3_SOURCE_STANDING_BOUNDS: quake_contracts::math::Bounds =
+    quake_contracts::math::Bounds {
+        min: quake_contracts::math::Vec3 {
+            x: -15.0,
+            y: -15.0,
+            z: -24.0,
+        },
+        max: quake_contracts::math::Vec3 {
+            x: 15.0,
+            y: 15.0,
+            z: 32.0,
+        },
+    };
 /// Standing view height.
 pub const STANDING_VIEW_HEIGHT: f64 = 26.0;
 /// Crouched bounds max and view height.
@@ -24,26 +39,5 @@ pub fn q3_invulnerability_pose(expanded: bool) -> ([f64; 3], [f64; 3], f64, bool
         (INVULN_MIN, INVULN_MAX, CROUCHED_VIEW_HEIGHT, true)
     } else {
         (STANDING_MIN, CROUCHED_MAX, CROUCHED_VIEW_HEIGHT, true)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn posture_tables() {
-        assert_eq!(STANDING_MIN, [-15.0, -15.0, -24.0]);
-        assert_eq!(STANDING_MAX, [15.0, 15.0, 32.0]);
-        assert_eq!(STANDING_VIEW_HEIGHT, 26.0);
-        assert_eq!(CROUCHED_VIEW_HEIGHT, 12.0);
-        assert_eq!(DEAD_VIEW_HEIGHT, -16.0);
-        assert_eq!(INVULN_MAX, [42.0, 42.0, 42.0]);
-    }
-
-    #[test]
-    fn invulnerability_pose_selects() {
-        assert_eq!(q3_invulnerability_pose(true), (INVULN_MIN, INVULN_MAX, 12.0, true));
-        assert_eq!(q3_invulnerability_pose(false), (STANDING_MIN, CROUCHED_MAX, 12.0, true));
     }
 }

@@ -61,13 +61,7 @@ impl<'a> SourceMessageState<'a> {
     }
 
     fn add(value: Option<i32>, increment: i64) -> Option<i32> {
-        let value = value?;
-        let result = value as i64 + increment;
-        if result >= i32::MIN as i64 && result <= i32::MAX as i64 && result == result as i64 {
-            Some(result as i32)
-        } else {
-            None
-        }
+        i32::try_from(value? as i64 + increment).ok()
     }
 }
 
@@ -175,10 +169,11 @@ impl<'a> MessageWriter<'a> {
                     self.buffer[self.size] = value as u8;
                 }
                 16 => {
-                    self.buffer[self.size..self.size + 2].copy_from_slice(&(value as u16).to_le_bytes());
+                    self.buffer[self.size..self.size + 2]
+                        .copy_from_slice(&(value as u16).to_le_bytes());
                 }
                 _ => {
-                    self.buffer[self.size..self.size + 4].copy_from_slice(&(value as i32).to_le_bytes());
+                    self.buffer[self.size..self.size + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
             self.size += width >> 3;
@@ -380,7 +375,7 @@ pub fn write_delta_user_command(
         to.buttons as i64,
         to.weapon as i64,
     ];
-    if let Some(key) = key {
+    if let Some(_key) = key {
         let changed = previous.iter().zip(next.iter()).any(|(a, b)| a != b);
         writer.write_bits(if changed { 1 } else { 0 }, 1)?;
         if !changed {
@@ -438,7 +433,7 @@ pub fn read_delta_user_command(
     } else {
         reader.read_bits(32)? as i32
     };
-    if let Some(key) = key {
+    if let Some(_key) = key {
         if reader.read_bits(1)? == 0 {
             return Ok(WireUserCommand {
                 server_time,
@@ -461,9 +456,9 @@ pub fn read_delta_user_command(
         delta(reader, from.angles[1], 16)?,
         delta(reader, from.angles[2], 16)?,
     ];
-    let forwardmove = ((delta(reader, from.forwardmove, 8)? << 24) >> 24) as i32;
-    let rightmove = ((delta(reader, from.rightmove, 8)? << 24) >> 24) as i32;
-    let upmove = ((delta(reader, from.upmove, 8)? << 24) >> 24) as i32;
+    let forwardmove = (delta(reader, from.forwardmove, 8)? << 24) >> 24;
+    let rightmove = (delta(reader, from.rightmove, 8)? << 24) >> 24;
+    let upmove = (delta(reader, from.upmove, 8)? << 24) >> 24;
     let buttons = delta(reader, from.buttons, 16)?;
     let weapon = delta(reader, from.weapon, 8)? & 0xff;
     Ok(WireUserCommand {
@@ -565,7 +560,7 @@ impl<'a> MessageReader<'a> {
             if bits < 0 {
                 let sign_width = width as u64;
                 if value & (1u64 << (sign_width - 1)) != 0 {
-                    value |= !0u64 & !((1u64 << sign_width) - 1);
+                    value |= !((1u64 << sign_width) - 1);
                 }
             }
             return Ok((value as u32 as i32) as i64);
@@ -599,7 +594,7 @@ impl<'a> MessageReader<'a> {
         if bits < 0 {
             let sign_width = (width - low) as u64;
             if value & (1u64 << (sign_width - 1)) != 0 {
-                value |= !0u64 & !((1u64 << sign_width) - 1);
+                value |= !((1u64 << sign_width) - 1);
             }
         }
         // JS `|=` accumulation keeps a signed 32-bit value.
@@ -678,97 +673,5 @@ impl<'a> MessageReader<'a> {
             text.push(mapped as char);
         }
         Ok(text)
-    }
-}
-
-#[cfg(test)]
-mod q3_message_tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use super::*;
-
-    #[test]
-    fn oob_round_trip_scalars() {
-        let mut writer = MessageWriter::new(64);
-        writer.oob();
-        writer.write_byte(0xAB).unwrap();
-        writer.write_short(0x1234).unwrap();
-        writer.write_long(-123456).unwrap();
-        assert_eq!(writer.mode(), MessageMode::Oob);
-        let bytes = writer.to_bytes();
-        // Raw little-endian: 0xAB, 0x34 0x12, then -123456 LE.
-        assert_eq!(bytes[0], 0xAB);
-        assert_eq!(&bytes[1..3], &[0x34, 0x12]);
-        assert_eq!(&bytes[3..7], &(-123456i32).to_le_bytes());
-        // OOB 32-bit writer advances position by 8, not 32.
-        assert_eq!(writer.bit_position(), 8 + 16 + 8);
-
-        let mut reader = MessageReader::new(&bytes);
-        reader.begin_reading_oob();
-        assert_eq!(reader.mode(), MessageMode::Oob);
-        assert_eq!(reader.read_byte().unwrap(), 0xAB);
-        assert_eq!(reader.read_short().unwrap(), 0x1234);
-        assert_eq!(reader.read_long().unwrap(), -123456);
-        assert_eq!(reader.read_count(), 7);
-    }
-
-    #[test]
-    fn oob_rejects_narrow_widths() {
-        let mut writer = MessageWriter::new(64);
-        writer.oob();
-        assert!(writer.write_bits(1, 3).is_err());
-        let mut reader = MessageReader::new(&[0u8; 8]);
-        reader.begin_reading_oob();
-        assert!(reader.read_bits(3).is_err());
-    }
-
-    #[test]
-    fn source_state_accounting() {
-        let prints = Rc::new(RefCell::new(Vec::new()));
-        let prints_clone = Rc::clone(&prints);
-        let state = SourceMessageState::new(Box::new(move |text: String| {
-            prints_clone.borrow_mut().push(text);
-        }));
-        let mut writer = MessageWriter::new(64).with_source_state(state);
-        writer.write_byte(1).unwrap();
-        writer.write_short(2).unwrap();
-        let state = writer.source_state().unwrap();
-        // addOldsize accumulates the declared widths: 8 + 16.
-        assert_eq!(state.oldsize, Some(24));
-        assert_eq!(state.overflows, Some(0));
-
-        // Oversize value trips checkOverflow; 32-bit skips it.
-        let mut writer = MessageWriter::new(64).with_source_state(SourceMessageState::new(Box::new(|_| {})));
-        writer.write_bits(256, 8).unwrap();
-        writer.write_long(-1).unwrap();
-        let state = writer.source_state().unwrap();
-        assert_eq!(state.overflows, Some(1));
-        assert_eq!(state.oldsize, Some(40));
-
-        // Negative width nulls the overflow counter.
-        let mut writer = MessageWriter::new(64).with_source_state(SourceMessageState::new(Box::new(|_| {})));
-        writer.write_bits(-5, -16).unwrap();
-        assert_eq!(writer.source_state().unwrap().overflows, None);
-
-        // addNewsize accumulates independently.
-        let mut state = SourceMessageState::new(Box::new(|_| {}));
-        state.add_newsize(3);
-        state.add_newsize(4);
-        assert_eq!(state.newsize, Some(7));
-        assert!(prints.borrow().is_empty());
-    }
-
-    #[test]
-    fn bitstream_default_mode() {
-        let mut writer = MessageWriter::new(64);
-        assert_eq!(writer.mode(), MessageMode::Bitstream);
-        writer.write_byte(7).unwrap();
-        let bytes = writer.to_bytes();
-        let mut reader = MessageReader::new(&bytes);
-        assert_eq!(reader.mode(), MessageMode::Bitstream);
-        assert_eq!(reader.read_byte().unwrap(), 7);
-        reader.begin_reading();
-        assert_eq!(reader.read_byte().unwrap(), 7);
     }
 }

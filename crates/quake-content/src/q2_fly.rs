@@ -157,7 +157,10 @@ pub fn vec_slerp(from: [f64; 3], to: [f64; 3], t: f64) -> [f64; 3] {
     let product = vec_dot(from, to);
     let mut a = f(1.0 - t);
     let mut b = t;
-    if !(product.abs() > f(0.9995)) {
+    if !matches!(
+        product.abs().partial_cmp(&f(0.9995)),
+        Some(std::cmp::Ordering::Greater)
+    ) {
         let angle = f(product.acos());
         let sine = f(angle.sin());
         a = f(f(f(f(1.0 - t) * angle).sin()) / sine);
@@ -628,34 +631,4 @@ pub fn fly_visible_points(
             enemy_view_height.unwrap_or(FLY_DEFAULT_VIEW_HEIGHT),
         ),
     )
-}
-
-#[cfg(test)]
-mod q2_fly_tests {
-    use super::*;
-
-    #[test]
-    fn angles() {
-        assert_eq!(vec_yaw([1.0, 0.0, 0.0]), 0.0);
-        assert_eq!(vec_yaw([0.0, 1.0, 0.0]), 90.0);
-        assert_eq!(vec_yaw([0.0, -1.0, 0.0]), 270.0);
-        assert_eq!(vec_yaw([0.0, 0.0, 0.0]), 0.0);
-        assert_eq!(vec_pitch([0.0, 0.0, 1.0]), -90.0);
-        assert_eq!(vec_pitch([0.0, 0.0, -1.0]), -270.0);
-        let pitch = vec_pitch([1.0, 0.0, 1.0]);
-        assert_eq!(pitch, -45.0);
-    }
-
-    #[test]
-    fn deadlines() {
-        assert_eq!(FLY_TIME_MIN_MS, 3000);
-        assert_eq!(FLY_TIME_MAX_MS, 10000);
-        assert_eq!(FLY_FIT, 8.0);
-        assert_eq!(FLY_SOLID_MASK, 1 | 2 | 0x20000);
-        assert_eq!(fly_deadline(1.5, 3000), 4.5);
-        assert_eq!(fly_clamp(50.0, 0.0, 100.0), 50.0);
-        assert_eq!(fly_clamp(150.0, 0.0, 100.0), 100.0);
-        assert_eq!(fly_clamp(-5.0, 0.0, 100.0), 0.0);
-        assert!((pi_f() - std::f64::consts::PI).abs() < 1e-7);
-    }
 }

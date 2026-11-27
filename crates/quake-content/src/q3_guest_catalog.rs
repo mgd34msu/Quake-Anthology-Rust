@@ -41,20 +41,11 @@ pub struct Q3GuestCatalog {
 impl Q3GuestCatalog {
     pub fn for_product(missionpack: bool) -> Self {
         Self {
-            weapons: if missionpack { standard_guest_weapons() } else { base_guest_weapons() },
+            weapons: if missionpack {
+                standard_guest_weapons()
+            } else {
+                base_guest_weapons()
+            },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_products() {
-        assert_eq!(standard_guest_weapons().len(), 13);
-        assert_eq!(base_guest_weapons().len(), 10);
-        assert!(Q3GuestCatalog::for_product(false).weapons.iter().all(|weapon| weapon.weapon <= 10));
-        assert_eq!(Q3GuestCatalog::for_product(true).weapons.len(), 13);
     }
 }

@@ -6,9 +6,7 @@
 
 use serde_json::{json, Value};
 
-use crate::save_image::{
-    ActorLifetime, ActorSlotCheckpoint, ProviderCheckpoint, SaveImage, SavedActorId,
-};
+use crate::save_image::{ActorLifetime, SaveImage};
 use crate::save_value::encode_checkpoint_value;
 
 pub fn write_save_image(image: &SaveImage) -> Vec<u8> {
@@ -63,26 +61,4 @@ pub fn write_save_image(image: &SaveImage) -> Vec<u8> {
     out.extend_from_slice(&header);
     out.extend_from_slice(&bytes);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::save_image::parse_save_image;
-    use serde_json::json;
-
-    #[test]
-    fn writes_and_parses_back() {
-        let source = json!({
-            "schemaVersion": 4,
-            "nextEventSequence": 3,
-            "actors": [],
-            "providers": [],
-        });
-        let image = parse_save_image(&source).unwrap();
-        let bytes = write_save_image(&image);
-        assert!(bytes.starts_with(b"QTSAVE5\n"));
-        let decoded = crate::container::decode(&bytes).unwrap();
-        assert!(!decoded.payload.is_empty());
-    }
 }

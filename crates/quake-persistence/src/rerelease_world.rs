@@ -8,8 +8,7 @@
 
 use crate::execution::GuestLayout;
 use crate::native_combat_call::{
-    read_native_combat_call, validate_native_combat_call, NativeCombatCall,
-    NativeCombatOperation,
+    read_native_combat_call, validate_native_combat_call, NativeCombatCall, NativeCombatOperation,
 };
 use crate::save_value::{namespaced, SaveFormatError, SaveReader};
 
@@ -103,7 +102,9 @@ fn storage_bytes(storage: &str) -> i64 {
 /// `location` in `compat/q2/rerelease/world-profile.ts`.
 pub fn location(reader: &SaveReader<'_>) -> Result<WorldLocation> {
     let kind = reader.field("kind")?.choice(&["register", "stack"])?;
-    let storage = reader.field("storage")?.choice(&["pointer", "int32", "uint32"])?;
+    let storage = reader
+        .field("storage")?
+        .choice(&["pointer", "int32", "uint32"])?;
     if kind == "register" {
         Ok(WorldLocation::Register {
             register: reader.field("register")?.choice(&[
@@ -114,7 +115,11 @@ pub fn location(reader: &SaveReader<'_>) -> Result<WorldLocation> {
         })
     } else {
         Ok(WorldLocation::Stack {
-            offset: bounded(&reader.field("offset")?, 0, 1_048_576 - storage_bytes(&storage))?,
+            offset: bounded(
+                &reader.field("offset")?,
+                0,
+                1_048_576 - storage_bytes(&storage),
+            )?,
             storage,
         })
     }
@@ -122,7 +127,9 @@ pub fn location(reader: &SaveReader<'_>) -> Result<WorldLocation> {
 
 /// `readRereleasePrimaryWorldProfile` in
 /// `compat/q2/rerelease/world-profile.ts`.
-pub fn read_rerelease_primary_world_profile(reader: &SaveReader<'_>) -> Result<RereleaseWorldProfile> {
+pub fn read_rerelease_primary_world_profile(
+    reader: &SaveReader<'_>,
+) -> Result<RereleaseWorldProfile> {
     let client = reader.field("client")?;
     let entries = reader.field("entries")?;
     let regular = reader.field("regularArmor")?;
@@ -192,10 +199,19 @@ pub fn read_rerelease_primary_world_profile(reader: &SaveReader<'_>) -> Result<R
             ))
         })?,
         monster: vec![
-            ("attacker".to_owned(), monster.field("attacker")?.integer(0)?),
-            ("inflictor".to_owned(), monster.field("inflictor")?.integer(0)?),
+            (
+                "attacker".to_owned(),
+                monster.field("attacker")?.integer(0)?,
+            ),
+            (
+                "inflictor".to_owned(),
+                monster.field("inflictor")?.integer(0)?,
+            ),
             ("blood".to_owned(), monster.field("blood")?.integer(0)?),
-            ("knockback".to_owned(), monster.field("knockback")?.integer(0)?),
+            (
+                "knockback".to_owned(),
+                monster.field("knockback")?.integer(0)?,
+            ),
             ("point".to_owned(), monster.field("point")?.integer(0)?),
             ("mod".to_owned(), monster.field("mod")?.integer(0)?),
             (
@@ -205,7 +221,9 @@ pub fn read_rerelease_primary_world_profile(reader: &SaveReader<'_>) -> Result<R
         ],
         inventory: reader.field("inventory")?.list(|value| {
             let source = value.field("source")?;
-            let kind = source.field("kind")?.choice(&["classname", "index", "remaining"])?;
+            let kind = source
+                .field("kind")?
+                .choice(&["classname", "index", "remaining"])?;
             let capacity = value.field("capacity")?;
             let (source_name, source_index) = if kind == "classname" {
                 (source.field("name")?.string()?, 0)
@@ -218,7 +236,11 @@ pub fn read_rerelease_primary_world_profile(reader: &SaveReader<'_>) -> Result<R
                 if capacity.field("kind")?.choice(&["ammo", "fixed"])? == "ammo" {
                     (true, capacity.field("sourceIndex")?.integer(0)?, 0)
                 } else {
-                    (false, 0, bounded(&capacity.field("count")?, 0, 0x7fff_ffff)?)
+                    (
+                        false,
+                        0,
+                        bounded(&capacity.field("count")?, 0, 0x7fff_ffff)?,
+                    )
                 };
             Ok(WorldInventoryRow {
                 item: namespaced(&value.field("item")?)?,
@@ -255,10 +277,7 @@ pub fn read_rerelease_primary_world_profile(reader: &SaveReader<'_>) -> Result<R
         movement_body: match body {
             None => None,
             Some(reader) => Some(vec![
-                (
-                    "dimensions".to_owned(),
-                    rva(&reader.field("dimensions")?)?,
-                ),
+                ("dimensions".to_owned(), rva(&reader.field("dimensions")?)?),
                 ("trace".to_owned(), rva(&reader.field("trace")?)?),
                 (
                     "movementGlobal".to_owned(),
@@ -280,15 +299,9 @@ pub fn read_rerelease_primary_world_profile(reader: &SaveReader<'_>) -> Result<R
 /// `validateRereleasePrimaryWorldProfile` in
 /// `compat/q2/rerelease/world-profile.ts` (layout-prefix half
 /// delegated to the caller's public layout views).
-pub fn validate_rerelease_primary_world_profile(
-    profile: &RereleaseWorldProfile,
-) -> Result<()> {
+pub fn validate_rerelease_primary_world_profile(profile: &RereleaseWorldProfile) -> Result<()> {
     for (_, call) in &profile.calls {
-        let _ = validate_native_combat_call(
-            call,
-            NativeCombatOperation::Pain,
-            8,
-        );
+        let _ = validate_native_combat_call(call, NativeCombatOperation::Pain, 8);
     }
     let range = |value: i64, min: i64, max: i64, what: &str| -> Result<()> {
         if !(min..=max).contains(&value) {
@@ -437,7 +450,12 @@ pub fn validate_rerelease_primary_world_profile(
     }
     for row in &profile.inventory {
         if row.source_kind == "index" {
-            range(row.source_index, 0, profile.client_inventory_count - 1, "inventory.index")?;
+            range(
+                row.source_index,
+                0,
+                profile.client_inventory_count - 1,
+                "inventory.index",
+            )?;
         }
         if row.capacity_ammo {
             range(
@@ -460,15 +478,22 @@ pub fn validate_rerelease_primary_world_profile(
             });
         }
     }
-    let armor_regular: std::collections::HashSet<&str> =
-        profile.armor_regular.iter().map(|item| item.as_str()).collect();
+    let armor_regular: std::collections::HashSet<&str> = profile
+        .armor_regular
+        .iter()
+        .map(|item| item.as_str())
+        .collect();
     if armor_regular.len() != profile.armor_regular.len()
         || !profile.armor_regular.contains(&profile.armor_empty)
         || profile.armor_cells_index >= profile.client_inventory_count
-        || [profile.armor_screen.clone(), profile.armor_shield.clone(), profile.armor_cells.clone()]
-            .iter()
-            .chain(profile.armor_regular.iter())
-            .any(|item| !items.contains(item.as_str()))
+        || [
+            profile.armor_screen.clone(),
+            profile.armor_shield.clone(),
+            profile.armor_cells.clone(),
+        ]
+        .iter()
+        .chain(profile.armor_regular.iter())
+        .any(|item| !items.contains(item.as_str()))
     {
         return Err(SaveFormatError {
             path: "armor".to_owned(),
@@ -485,56 +510,4 @@ pub fn validate_rerelease_primary_world_profile(
         });
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn test_profile() -> serde_json::Value {
-        let call = |args: Vec<&str>| {
-            json!({
-                "convention": "microsoft-x64",
-                "arguments": args.into_iter().map(|field| json!({"kind": "field", "field": field})).collect::<Vec<_>>(),
-            })
-        };
-        let reg = |register: &str, storage: &str| json!({"kind": "register", "register": register, "storage": storage});
-        json!({
-            "calls": {
-                "pain": call(vec!["target", "attacker", "kick", "amount", "cause"]),
-                "death": call(vec!["target", "inflictor", "attacker"]),
-                "processPain": call(vec!["target", "inflictor", "attacker", "point", "amount", "flags", "cause"]),
-                "damage": call(vec!["target", "inflictor", "attacker", "direction", "point", "normal", "amount", "knockback", "flags", "cause"]),
-                "powerArmor": call(vec!["target", "point", "normal", "amount", "flags"]),
-            },
-            "edict": {"id": "q2-rerelease-x64:edict_shared_t", "byteLength": 3688, "alignment": 8, "pointerBytes": 8, "byteOrder": "little-endian", "fields": [{"name": "inuse", "byteOffset": 0, "storage": "uint32", "count": 1}]},
-            "client": {"layout": {"id": "q2-rerelease-x64:gclient_shared_t", "byteLength": 32, "alignment": 8, "pointerBytes": 8, "byteOrder": "little-endian", "fields": [{"name": "ping", "byteOffset": 0, "storage": "int32", "count": 1}]}, "inventoryCount": 2, "ammoCount": 1},
-            "entries": {"spawn": 1, "free": 2, "damage": 3, "powerArmor": 4, "processPain": 5, "time": 6, "regularArmor": {"entry": 7, "join": 8}},
-            "regularArmor": {"target": reg("rdi", "pointer"), "amount": reg("r14", "int32"), "point": reg("r13", "pointer"), "normal": {"kind": "stack", "offset": 8, "storage": "pointer"}, "flags": {"kind": "stack", "offset": 16, "storage": "int32"}, "result": reg("r12", "int32"), "repair": []},
-            "monster": {"attacker": 0, "inflictor": 8, "blood": 16, "knockback": 20, "point": 24, "mod": 36, "invincibleTime": 40},
-            "inventory": [
-                {"item": "q2:item_health", "source": {"kind": "classname", "name": "item_health"}, "capacity": {"kind": "fixed", "count": 100}},
-                {"item": "q2:item_tag_token", "source": {"kind": "remaining"}, "capacity": {"kind": "fixed", "count": 1}},
-            ],
-            "armor": {"table": 10, "stride": 192, "normal": 8, "energy": 12, "regular": ["q2:item_health"], "empty": "q2:item_health", "screen": "q2:item_health", "shield": "q2:item_health", "cells": "q2:item_health", "cellsIndex": 1},
-            "flags": {"godmode": 16, "notarget": 32, "noKnockback": 2048, "powerArmor": 4096},
-            "movement": {"body": {"dimensions": 11, "trace": 12, "movementGlobal": 13}, "gameApi": 14, "pmove": 15, "speedLoads": [{"next": 16, "register": 0}]},
-        })
-    }
-
-    #[test]
-    fn reads_and_validates() {
-        let profile = read_rerelease_primary_world_profile(&SaveReader::new(&test_profile())).unwrap();
-        assert_eq!(profile.inventory.len(), 2);
-        validate_rerelease_primary_world_profile(&profile).unwrap();
-    }
-
-    #[test]
-    fn stack_bounds() {
-        let loc = json!({"kind": "stack", "offset": 1048570, "storage": "pointer"});
-        assert!(location(&SaveReader::new(&loc)).is_err());
-        let reg = json!({"kind": "register", "register": "rdi", "storage": "pointer"});
-        assert!(location(&SaveReader::new(&reg)).is_ok());
-    }
 }

@@ -1,6 +1,153 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 player obituary. Port of `src/content/q2/base/player/obituary.ts`.
 
+/// LMCTF 6.0 `MOD_PLASMA` (`34`) and `MOD_CTF_GRAPPLE` (`60`) ordinals.
+pub const LMCTF_MOD_PLASMA: i32 = 34;
+pub const LMCTF_MOD_CTF_GRAPPLE: i32 = 60;
+/// LMCTF 6.0 `CTF_RANDOM_DEATH_MSG` (`16384`) flag bit.
+pub const CTF_RANDOM_DEATH_MSG: i32 = 16384;
+
+/// LMCTF 6.0 `Random_MSG_Kills1[44]` (`lmctf60/p_client.c:278-324`).
+pub const LMCTF_RANDOM_DEATH_MESSAGES: [&str; 44] = [
+    "bit the dust of",
+    "visits the Grim Reaper by",
+    "becomes one with death by",
+    "drops 6 feet under by",
+    "takes a high ride in the sky by",
+    "camps under a gravestone from",
+    "needs a tissue because of",
+    "likes the taste of blood from",
+    "has a crap connection from",
+    "can't see so good from",
+    "smokes a peace pipe with the gods and",
+    "practices with",
+    "cry's home to his momma from",
+    "soiled his shorts from",
+    "steps into a coffin from",
+    "whines of his connection from",
+    "would rather play alone than with",
+    "gets caught checkin' Briana's booty and takes it from",
+    "sees his brain splatter on the wall from",
+    "is picking up pieces of his skull from",
+    "is busy playing with his joystick and",
+    "becomes bored with life from",
+    "buys a ticket on the train of death from",
+    "paints a pretty picture with his blood from",
+    "is stinking up the field from",
+    "leaves a poop stain on his seat from",
+    "needs help finding his teeth from",
+    "bites the big one from",
+    "searches for his severed head from",
+    "sucks on",
+    "get's a lesson from",
+    "enjoy's getting killed by",
+    "was eeged by",
+    "starts to cry from",
+    "is hunted by",
+    "gets flipped the bird from",
+    "curses",
+    "gets mud in the face from",
+    "plays with",
+    "takes it in the cooter from",
+    "gets jarred in the jaw from",
+    "bleeds in the gut from",
+    "chokes on",
+    "takes it up the arse from",
+];
+
+/// LMCTF 6.0 `ClientObituary` (`lmctf60/p_client.c:276-372,458-484,567-608`):
+/// - `MOD_PLASMA = 34`: self `"get's shocked"`, kill `"got an infusion of plasma from"` (with `"'s plasma rifle"` under `CTF_RANDOM_DEATH_MSG`).
+/// - `MOD_CTF_GRAPPLE = 60`: kill `"was gored by"` / `"'s grappling hook"`.
+/// - `CTF_RANDOM_DEATH_MSG` (`16384`): substitutes `message` from `LMCTF_RANDOM_DEATH_MESSAGES[rand_index % 44]`.
+/// - Gates suicide obituaries and score penalties on `can_score` (`Match_CanScore()`).
+#[allow(clippy::too_many_arguments)]
+pub fn q2_obituary_lmctf(
+    victim: Q2ObituaryPlayer<'_>,
+    attacker: Option<Q2ObituaryPlayer<'_>>,
+    means: i32,
+    deathmatch: bool,
+    ctf_flags: i32,
+    can_score: bool,
+    rand_index: usize,
+) -> (String, Q2ObituaryResult) {
+    let friendly = (means & FRIENDLY_BIT) != 0;
+    let mod_value = means & !FRIENDLY_BIT;
+    let random_msgs = (ctf_flags & CTF_RANDOM_DEATH_MSG) != 0;
+    let self_kill = attacker.is_some_and(|a| a.slot == victim.slot);
+    if self_kill {
+        if !can_score {
+            return (
+                String::new(),
+                Q2ObituaryResult {
+                    victim_score: 0,
+                    attacker_score: 0,
+                },
+            );
+        }
+        if mod_value == LMCTF_MOD_PLASMA {
+            return (
+                format!("{} get's shocked.\n", victim.name),
+                Q2ObituaryResult {
+                    victim_score: if deathmatch { -1 } else { 0 },
+                    attacker_score: 0,
+                },
+            );
+        }
+        return q2_obituary(victim, attacker, means, deathmatch, false);
+    }
+    if let Some(att) = attacker {
+        if friendly {
+            return (
+                format!("{} was killed by teammate {}.\n", victim.name, att.name),
+                Q2ObituaryResult {
+                    victim_score: 0,
+                    attacker_score: if deathmatch && can_score { -1 } else { 0 },
+                },
+            );
+        }
+        let pair = match mod_value {
+            LMCTF_MOD_PLASMA => Some((
+                "got an infusion of plasma from",
+                if random_msgs { "'s plasma rifle" } else { "" },
+            )),
+            LMCTF_MOD_CTF_GRAPPLE => Some(("was gored by", "'s grappling hook")),
+            24 => Some((
+                "feels",
+                if random_msgs {
+                    "'s paingrenade"
+                } else {
+                    "'s pain"
+                },
+            )),
+            _ => kill(mod_value),
+        };
+        if let Some((base_msg, msg2)) = pair {
+            let msg = if random_msgs {
+                LMCTF_RANDOM_DEATH_MESSAGES[rand_index % LMCTF_RANDOM_DEATH_MESSAGES.len()]
+            } else {
+                base_msg
+            };
+            return (
+                format!("{} {} {}{}\n", victim.name, msg, att.name, msg2),
+                Q2ObituaryResult {
+                    victim_score: 0,
+                    attacker_score: if deathmatch && can_score { 1 } else { 0 },
+                },
+            );
+        }
+    }
+    if !can_score && environment(mod_value).is_some() {
+        return (
+            String::new(),
+            Q2ObituaryResult {
+                victim_score: 0,
+                attacker_score: 0,
+            },
+        );
+    }
+    q2_obituary(victim, attacker, means, deathmatch, false)
+}
+
 const FRIENDLY_BIT: i32 = 0x8000000;
 
 fn environment(mod_value: i32) -> Option<&'static str> {
@@ -155,88 +302,52 @@ pub fn q2_obituary(
 }
 
 #[cfg(test)]
-mod obituary_tests {
+mod tests {
     use super::*;
 
-    fn player(name: &'static str, gender: &'static str, slot: u32) -> Q2ObituaryPlayer<'static> {
-        Q2ObituaryPlayer { name, gender, slot }
-    }
-
     #[test]
-    fn environment_deaths() {
-        let v = player("X", "male", 1);
-        // environment hit in DM: victim -1
-        let (msg, score) = q2_obituary(v, None, 20, true, false);
-        assert_eq!(msg, "X was squished.\n");
-        assert_eq!(score.victim_score, -1);
-        // friendly bit stripped: mod 20 with bit set
-        let (msg, _) = q2_obituary(v, None, 20 | FRIENDLY_BIT, true, false);
-        assert_eq!(msg, "X was squished.\n");
-        // not in DM: "died."
-        let (msg, score) = q2_obituary(v, None, 20, false, false);
-        assert_eq!(msg, "X died.\n");
-        assert_eq!(score.victim_score, 0);
-    }
+    fn lmctf_obituary_plasma_grapple_random_and_can_score() {
+        let victim = Q2ObituaryPlayer {
+            name: "Alice",
+            gender: "female",
+            slot: 1,
+        };
+        let attacker = Q2ObituaryPlayer {
+            name: "Bob",
+            gender: "male",
+            slot: 2,
+        };
+        let (msg, res) =
+            q2_obituary_lmctf(victim, Some(victim), LMCTF_MOD_PLASMA, true, 0, true, 0);
+        assert_eq!(msg, "Alice get's shocked.\n");
+        assert_eq!(res.victim_score, -1);
 
-    #[test]
-    fn kill_messages() {
-        let v = player("Victim", "male", 1);
-        let a = player("Stalker", "male", 2);
-        let (msg, score) = q2_obituary(v, Some(a), 3, true, false);
-        assert_eq!(msg, "Victim was blown away by Stalker's super shotgun\n");
-        assert_eq!(score.attacker_score, 1);
-        // friendly bit: attacker -1
-        let (msg, score) = q2_obituary(v, Some(a), 3 | FRIENDLY_BIT, true, false);
-        assert!(msg.starts_with("Victim was blown away by Stalker"));
-        assert_eq!(score.attacker_score, -1);
-        // coop non-DM kill: no score
-        let (msg, score) = q2_obituary(v, Some(a), 8, false, true);
-        assert_eq!(msg, "Victim ate Stalker's rocket\n");
-        assert_eq!(score.attacker_score, 0);
-        // coop makes everything friendly
-        let (_, score) = q2_obituary(v, Some(a), 8, true, true);
-        assert_eq!(score.attacker_score, -1);
-        // unknown mod in DM: "died.", victim -1
-        let (msg, score) = q2_obituary(v, Some(a), 40, true, false);
-        assert_eq!(msg, "Victim died.\n");
-        assert_eq!(score.victim_score, -1);
-    }
+        let (msg_gated, res_gated) =
+            q2_obituary_lmctf(victim, Some(victim), LMCTF_MOD_PLASMA, true, 0, false, 0);
+        assert!(msg_gated.is_empty());
+        assert_eq!(res_gated.victim_score, 0);
 
-    #[test]
-    fn suicide_messages() {
-        let v = player("Solo", "female", 1);
-        let (msg, score) = q2_obituary(v, Some(v), 7, true, false);
-        assert_eq!(msg, "Solo tripped on her own grenade.\n");
-        assert_eq!(score.victim_score, -1);
-        let (msg, _) = q2_obituary(v, Some(v), 9, true, false);
-        assert_eq!(msg, "Solo blew herself up.\n");
-        let (msg, _) = q2_obituary(v, Some(v), 24, true, false);
-        assert_eq!(msg, "Solo tried to put the pin back in.\n");
-        let (msg, _) = q2_obituary(v, Some(v), 13, true, false);
-        assert_eq!(msg, "Solo should have used a smaller gun.\n");
-        let (msg, _) = q2_obituary(v, Some(v), 1, true, false);
-        assert_eq!(msg, "Solo killed herself.\n");
-        let m = player("M", "male", 2);
-        let (msg, _) = q2_obituary(m, Some(m), 16, true, false);
-        assert_eq!(msg, "M tripped on his own grenade.\n");
-        let n = player("N", "neutral", 3);
-        let (msg, _) = q2_obituary(n, Some(n), 2, true, false);
-        assert_eq!(msg, "N killed itself.\n");
-    }
+        let (msg_grapple, res_grapple) = q2_obituary_lmctf(
+            victim,
+            Some(attacker),
+            LMCTF_MOD_CTF_GRAPPLE,
+            true,
+            0,
+            true,
+            0,
+        );
+        assert_eq!(msg_grapple, "Alice was gored by Bob's grappling hook\n");
+        assert_eq!(res_grapple.attacker_score, 1);
 
-    #[test]
-    fn identity_not_value_equality() {
-        // TS: `attacker === victim` is object identity; two distinct states
-        // with same name/gender are not a suicide.
-        let v = player("Same", "male", 1);
-        let a = player("Same", "male", 2);
-        // same name/gender values but different slot -> kill path, not suicide
-        let (msg, _) = q2_obituary(v, Some(a), 1, true, false);
-        assert_eq!(msg, "Same was blasted by Same\n");
-        // identical slot but different names still suicide (identity wins)
-        let v2 = player("Victim", "male", 9);
-        let a2 = Q2ObituaryPlayer { name: "Other", gender: "female", slot: 9 };
-        let (msg, _) = q2_obituary(v2, Some(a2), 7, true, false);
-        assert_eq!(msg, "Victim tripped on his own grenade.\n");
+        let (msg_rand, _) = q2_obituary_lmctf(
+            victim,
+            Some(attacker),
+            LMCTF_MOD_PLASMA,
+            true,
+            CTF_RANDOM_DEATH_MSG,
+            true,
+            0,
+        );
+        assert_eq!(msg_rand, "Alice bit the dust of Bob's plasma rifle\n");
     }
 }

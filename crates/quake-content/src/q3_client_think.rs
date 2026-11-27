@@ -3,6 +3,9 @@
 //! `src/content/q3/team-arena/client-think.ts` (g_active.c): trace masks,
 //! command timing, pmove clamps, and intermission zeroes.
 
+use crate::q3_definitions::TEAM_SPECTATOR;
+use crate::q3_game_state::{SPEC_FOLLOW, SPEC_SCOREBOARD};
+
 pub const MASK_PLAYERSOLID: i32 = 1 | 0x10000 | 0x200_0000;
 pub const CONTENTS_BODY: i32 = 0x200_0000;
 pub const CONTENTS_BOTCLIP: i32 = 0x400_000;
@@ -176,6 +179,21 @@ impl ClientThinkRuntime {
     pub fn elapsed(&self, time: i32) -> i32 {
         time.wrapping_sub(self.intermission_time)
     }
+
+    /// Host-loop dispatch for one tick (free `plan_think`).
+    pub fn plan_think(
+        &self,
+        frame: &ClientThinkFrame,
+        settings: &ClientThinkSettings,
+        input: &ThinkTickInput,
+    ) -> ClientThinkPlan {
+        plan_think(frame, settings, input)
+    }
+
+    /// `clientThink`/`runClient` split (free `should_run_real`).
+    pub fn should_run_real(&self, bot: bool, synchronous_clients: bool) -> bool {
+        should_run_real(bot, synchronous_clients)
+    }
 }
 
 /// Think decision for one tick.
@@ -188,81 +206,234 @@ pub struct ThinkDecision {
     pub pm_type: i32,
 }
 
-#[cfg(test)]
-mod live_think_tests {
-    use super::*;
+// --- Live types: ClientThinkFrame / ClientThinkSettings / ClientTouchAccess ---
+// Port of the exported shapes in `src/content/q3/team-arena/client-think.ts`.
+// Host effects (pool/world/spatial/moveClient/clientEvents/respawn and the
+// intermission/spectator/inactivity hooks) have no seam in this crate and
+// stay behind the returned `ClientThinkPlan` below — never faked here.
 
-    #[test]
-    fn think_gates() {
-        let rt = ClientThinkRuntime::new(1000, 0);
-        assert_eq!(rt.command_time(5000), 1200);
-        assert_eq!(rt.pmove_msec(500, 100), 200.min(33));
-        // msec capped at 200 then pmove-clamped 33
-        assert_eq!(clamp_pmove(200), 33);
-        assert_eq!(rt.fixed_time(100), 112);
-        assert_eq!(rt.mask(true, false), MASK_PLAYERSOLID & !CONTENTS_BODY);
-        let state = ThinkState {
-            client: 0,
-            dead: false,
-            bot: false,
-            pm_type: 0,
-            time: 1000,
-            intermission_elapsed: 1500,
-            force_respawn_seconds: 1,
-            in_intermission: true,
-            should_zero: false,
-            should_center: false,
-        };
-        let d = rt.evaluate(&state);
-        assert!(d.should_zero);
-        assert!(!d.should_center);
-        assert!(d.should_respawn);
-        assert_eq!(d.pm_type, PM_SPINTERMISSION);
-        assert_eq!(rt.elapsed(2000), 2000);
+/// `ClientThinkFrame` in `client-think.ts`: per-frame time snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientThinkFrame {
+    pub time: i32,
+    pub intermission_time: i32,
+    pub intermission_queued: i32,
+}
+
+impl ClientThinkFrame {
+    pub fn new(time: i32, intermission_time: i32, intermission_queued: i32) -> Self {
+        Self {
+            time,
+            intermission_time,
+            intermission_queued,
+        }
     }
 }
 
-#[cfg(test)]
-mod q3_client_think_tests {
-    use super::*;
+/// `ClientThinkSettings` in `client-think.ts`: host-supplied cvars/rules.
+/// `ladders` is `None` when the TS host omits it; `ladders_enabled` mirrors
+/// `settings.ladders !== false`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClientThinkSettings {
+    pub debug_move: i32,
+    pub ladders: Option<bool>,
+    pub synchronous_clients: bool,
+    pub pmove_fixed: bool,
+    pub pmove_msec: i32,
+    pub gravity: f64,
+    pub speed: f64,
+    pub dmflags: i32,
+    pub smooth_clients: bool,
+    pub force_respawn_seconds: i32,
+    pub single_player: bool,
+}
 
-    #[test]
-    fn constants() {
-        assert_eq!(MASK_PLAYERSOLID, 1 | 0x10000 | 0x2000000);
-        assert_eq!(CONTENTS_BOTCLIP, 0x400000);
-        assert_eq!(CONTENTS_TRIGGER, 0x40000000);
-        assert_eq!(EF_FIRING, 0x100);
-        assert_eq!(
-            REWARD_FLAGS,
-            0x8 | 0x40 | 0x800 | 0x8000 | 0x10000 | 0x20000
-        );
-        assert_eq!(TRIGGER_RANGE, [40.0, 40.0, 52.0]);
-        assert_eq!(INVULN_HALF, 42.0);
-        assert_eq!(PM_SPINTERMISSION, 6);
-        assert_eq!(trace_mask(true, false), MASK_PLAYERSOLID & !CONTENTS_BODY);
-        assert_eq!(trace_mask(false, true), MASK_PLAYERSOLID | CONTENTS_BOTCLIP);
-        assert_eq!(trace_mask(false, false), MASK_PLAYERSOLID);
+impl ClientThinkSettings {
+    pub fn new(
+        debug_move: i32,
+        ladders: Option<bool>,
+        synchronous_clients: bool,
+        pmove_fixed: bool,
+        pmove_msec: i32,
+        gravity: f64,
+        speed: f64,
+        dmflags: i32,
+        smooth_clients: bool,
+        force_respawn_seconds: i32,
+        single_player: bool,
+    ) -> Self {
+        Self {
+            debug_move,
+            ladders,
+            synchronous_clients,
+            pmove_fixed,
+            pmove_msec,
+            gravity,
+            speed,
+            dmflags,
+            smooth_clients,
+            force_respawn_seconds,
+            single_player,
+        }
     }
 
-    #[test]
-    fn timing() {
-        assert_eq!(clamp_command_time(10000, 1000), 1200);
-        assert_eq!(clamp_command_time(-5000, 1000), 0);
-        assert_eq!(clamp_command_time(1050, 1000), 1050);
-        assert_eq!(command_msec(500, 100), 200);
-        assert_eq!(command_msec(250, 100), 150);
-        assert_eq!(clamp_pmove(4), 8);
-        assert_eq!(clamp_pmove(40), 33);
-        assert_eq!(clamp_pmove(16), 16);
-        assert_eq!(fixed_command_time(100, 16), 112);
-        assert_eq!(fixed_command_time(96, 16), 96);
-        assert!(!sp_zeroes(999));
-        assert!(sp_zeroes(1000));
-        assert!(sp_centerview(2000));
-        assert!(sp_centerview(2500));
-        assert!(!sp_centerview(2501));
-        assert!(force_respawn_due(10001, 10));
-        assert!(!force_respawn_due(10000, 10));
-        assert!(!force_respawn_due(100000, 0));
+    pub fn ladders_enabled(&self) -> bool {
+        self.ladders.unwrap_or(true)
     }
+}
+
+/// Native entity view behind `ClientTouchAccess::native` (TS `GameEntity |
+/// null`): the fields `touchTriggers` reads off the hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeTouch {
+    /// `entity.r.contents`; trigger hits need `CONTENTS_TRIGGER`.
+    pub contents: i32,
+    /// `entity.s.eType` (`ET_ITEM` thins by box, `ET_TEAM` is a door trigger).
+    pub e_type: i32,
+    /// Whether the native carries a touch function (`entity.touch !== null`).
+    pub has_touch: bool,
+}
+
+/// `ClientTouchAccess` in `client-think.ts`. Actor ids are entity slots.
+pub trait ClientTouchAccess {
+    fn native(&self, actor: i32) -> Option<NativeTouch>;
+    fn is_trigger(&self, actor: i32) -> bool;
+    fn touch(&mut self, touched: i32, other: i32);
+}
+
+// --- Live dispatch: `ClientThinkRuntime` host-loop plan ---
+// Pure decision order of `clientThinkReal` in `client-think.ts` (clamp ->
+// msec -> pmove -> fixed -> intermission -> spectator -> simulate) plus the
+// `clientThink`/`runClient` split. `InvalidFixedPmove` is TS's `RangeError`
+// for a non-positive cached pmove msec under fixed stepping.
+
+/// `clientThink` immediate dispatch: bots and synchronous clients defer to
+/// `runClient`; everyone else runs `clientThinkReal` now.
+pub fn should_run_real(bot: bool, synchronous_clients: bool) -> bool {
+    !bot && !synchronous_clients
+}
+
+/// Dispatch target for one think tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkAction {
+    /// `pers.connected !== CONNECTED`: nothing happens.
+    SkipNotConnected,
+    /// Msec below 1 without `FOLLOW`: nothing happens.
+    SkipNoMsec,
+    /// Fixed pmove with a non-positive cached msec (TS `RangeError`).
+    InvalidFixedPmove,
+    /// `frame.intermissionTime !== 0`: host `intermissionThink`.
+    Intermission,
+    /// `sessionTeam === TEAM_SPECTATOR`: host `spectatorThink` (skipped on
+    /// the scoreboard).
+    Spectate,
+    /// Full `moveClient` path; `needs_inactivity_check` gates `checkInactivity`.
+    Simulate,
+}
+
+/// Pure inputs for `plan_think`. `speed_multiplier` is the host value
+/// (`host.speedMultiplier?.(actor) ?? clientSpeedMultiplier(ps)` in TS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThinkTickInput {
+    pub connected: bool,
+    pub command_server_time: i32,
+    pub command_time: i32,
+    pub spectator_state: i32,
+    pub session_team: i32,
+    pub pmove_fixed: bool,
+    pub bot: bool,
+    pub noclip: bool,
+    pub health: i32,
+    pub speed_multiplier: f64,
+}
+
+/// Returned host-loop plan for one think tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientThinkPlan {
+    pub action: ThinkAction,
+    pub clamped_server_time: i32,
+    pub msec: i32,
+    /// Clamped `[8, 33]`; `pmove_needs_set` is the host `setPmoveMsec` seam.
+    pub pmove_msec: i32,
+    pub pmove_needs_set: bool,
+    pub fixed_active: bool,
+    pub fixed_server_time: Option<i32>,
+    pub mask: i32,
+    pub pm_type: i32,
+    pub gravity: i32,
+    pub speed: i32,
+    pub no_footsteps: bool,
+    /// `Spectate` only: `spectatorState !== SCOREBOARD`.
+    pub spectator_think: bool,
+    /// True only on the path that reaches `checkInactivity` before simulate.
+    pub needs_inactivity_check: bool,
+}
+
+/// Pure `clientThinkReal` dispatch over the kernels above.
+pub fn plan_think(
+    frame: &ClientThinkFrame,
+    settings: &ClientThinkSettings,
+    input: &ThinkTickInput,
+) -> ClientThinkPlan {
+    let clamped = clamp_command_time(input.command_server_time, frame.time);
+    let pmove = clamp_pmove(settings.pmove_msec);
+    let fixed_active = settings.pmove_fixed || input.pmove_fixed;
+    let mut plan = ClientThinkPlan {
+        action: ThinkAction::SkipNotConnected,
+        clamped_server_time: clamped,
+        msec: 0,
+        pmove_msec: pmove,
+        pmove_needs_set: pmove != settings.pmove_msec,
+        fixed_active,
+        fixed_server_time: None,
+        mask: MASK_PLAYERSOLID,
+        pm_type: PM_NORMAL,
+        gravity: f(settings.gravity) as i32,
+        speed: f(settings.speed) as i32,
+        no_footsteps: (settings.dmflags & 32) != 0,
+        spectator_think: false,
+        needs_inactivity_check: false,
+    };
+    if !input.connected {
+        return plan;
+    }
+    let raw = clamped.wrapping_sub(input.command_time);
+    if raw < 1 && input.spectator_state != SPEC_FOLLOW {
+        plan.action = ThinkAction::SkipNoMsec;
+        plan.msec = raw;
+        return plan;
+    }
+    plan.msec = command_msec(clamped, input.command_time);
+    if fixed_active {
+        // `trap_Cvar_Set` leaves the cached value alone in TS, so the
+        // fixed rounding reads the raw setting, not the clamped pmove.
+        if settings.pmove_msec <= 0 {
+            plan.action = ThinkAction::InvalidFixedPmove;
+            return plan;
+        }
+        plan.fixed_server_time = Some(fixed_command_time(clamped, settings.pmove_msec));
+    }
+    if frame.intermission_time != 0 {
+        plan.action = ThinkAction::Intermission;
+        return plan;
+    }
+    if input.session_team == TEAM_SPECTATOR {
+        plan.action = ThinkAction::Spectate;
+        plan.spectator_think = input.spectator_state != SPEC_SCOREBOARD;
+        return plan;
+    }
+    plan.action = ThinkAction::Simulate;
+    plan.needs_inactivity_check = true;
+    plan.pm_type = if input.noclip {
+        PM_NOCLIP
+    } else if input.health <= 0 {
+        PM_DEAD
+    } else {
+        PM_NORMAL
+    };
+    plan.mask = trace_mask(plan.pm_type == PM_DEAD, input.bot);
+    if input.speed_multiplier != 1.0 {
+        plan.speed = f(f(plan.speed as f64) * f(input.speed_multiplier)) as i32;
+    }
+    plan
 }

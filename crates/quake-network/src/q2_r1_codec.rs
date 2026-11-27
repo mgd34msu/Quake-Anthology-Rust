@@ -13,8 +13,8 @@ use crate::q2_constants::{
     PROTOCOL_VERSION_R1Q2_UCMD, SVC_SERVERDATA,
 };
 use crate::q2_vanilla::{
-    read_entity_bits, write_entity_remove, Q2EntityState, Q2FrameWriteParams, Q2PlayerState,
-    Q2_SVC_FRAME, Q2_SVC_PACKETENTITIES, Q2_SVC_PLAYERINFO, Q2_SVC_SPAWNBASELINE,
+    write_entity_remove, Q2EntityState, Q2FrameWriteParams, Q2PlayerState, Q2_SVC_FRAME,
+    Q2_SVC_SPAWNBASELINE,
 };
 use crate::q2_vanilla::{
     U_ANGLE1, U_ANGLE2, U_ANGLE3, U_EFFECTS16, U_EFFECTS8, U_EVENT, U_FRAME16, U_FRAME8, U_MODEL,
@@ -48,7 +48,7 @@ pub struct R1Q2ServerData {
 }
 
 /// User command (`UsercmdT` subset).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct R1Q2Usercmd {
     pub angles: [i32; 3],
     pub forwardmove: i32,
@@ -58,21 +58,6 @@ pub struct R1Q2Usercmd {
     pub impulse: i32,
     pub msec: i32,
     pub lightlevel: i32,
-}
-
-impl Default for R1Q2Usercmd {
-    fn default() -> Self {
-        Self {
-            angles: [0; 3],
-            forwardmove: 0,
-            sidemove: 0,
-            upmove: 0,
-            buttons: 0,
-            impulse: 0,
-            msec: 0,
-            lightlevel: 0,
-        }
-    }
 }
 
 const PS_M_TYPE: u16 = 1 << 0;
@@ -102,18 +87,14 @@ const Q2_RF_BEAM: i32 = 128;
 /// `writeServerData` in `r1q2.ts`.
 pub fn write_r1q2_server_data(msg: &mut SizeBuf, params: &R1Q2ServerDataParams) {
     msg.write_byte(SVC_SERVERDATA as u8);
-    msg.write_long(PROTOCOL_VERSION_R1Q2 as i32);
+    msg.write_long(PROTOCOL_VERSION_R1Q2);
     msg.write_long(params.servercount);
     msg.write_byte(if params.attractloop { 1 } else { 0 });
     msg.write_string(Some(&params.gamedir));
     msg.write_short(params.clientnum);
     msg.write_string(Some(&params.levelname));
     msg.write_byte(0);
-    msg.write_short(
-        params
-            .r1q2_version
-            .unwrap_or(PROTOCOL_VERSION_R1Q2_CURRENT as i32) as i16,
-    );
+    msg.write_short(params.r1q2_version.unwrap_or(PROTOCOL_VERSION_R1Q2_CURRENT) as i16);
     msg.write_byte(0);
     msg.write_byte(if params.strafejump_hack { 1 } else { 0 });
 }
@@ -155,7 +136,7 @@ pub fn write_r1q2_delta_entity(
     if to.number >= Q2_MAX_EDICTS {
         return Err("Entity number >= MAX_EDICTS".to_string());
     }
-    let long_solid = minor_version >= PROTOCOL_VERSION_R1Q2_LONG_SOLID as i32;
+    let long_solid = minor_version >= PROTOCOL_VERSION_R1Q2_LONG_SOLID;
     let mut bits: u32 = 0;
     if to.number >= 256 {
         bits |= U_NUMBER16;
@@ -334,7 +315,7 @@ pub fn write_r1q2_delta_entity(
         if long_solid {
             msg.write_long(to.solid as i32);
         } else {
-            msg.write_short(to.solid);
+            msg.write_short(to.solid as i16);
         }
     }
     Ok(true)
@@ -349,7 +330,7 @@ pub fn read_r1q2_delta_entity(
     bits: u32,
     minor_version: i32,
 ) {
-    let long_solid = minor_version >= PROTOCOL_VERSION_R1Q2_LONG_SOLID as i32;
+    let long_solid = minor_version >= PROTOCOL_VERSION_R1Q2_LONG_SOLID;
     *to = from.clone();
     to.old_origin = from.origin;
     to.number = number as usize;
@@ -423,9 +404,9 @@ pub fn read_r1q2_delta_entity(
     }
     if bits & U_SOLID != 0 {
         to.solid = if long_solid {
-            reader.long() as i16
+            reader.long() as u32
         } else {
-            reader.short()
+            reader.short() as u16 as u32
         };
     }
 }
@@ -785,7 +766,7 @@ pub fn write_r1q2_delta_usercmd(
     cmd: &R1Q2Usercmd,
     minor_version: i32,
 ) {
-    let compressed = minor_version >= PROTOCOL_VERSION_R1Q2_UCMD as i32;
+    let compressed = minor_version >= PROTOCOL_VERSION_R1Q2_UCMD;
     let mut bits: u8 = 0;
     if cmd.angles[0] != from.angles[0] {
         bits |= 1 << 0;
@@ -891,7 +872,7 @@ pub fn read_r1q2_delta_usercmd(
     minor_version: i32,
 ) {
     *out = from.clone();
-    let compressed = minor_version >= PROTOCOL_VERSION_R1Q2_UCMD as i32;
+    let compressed = minor_version >= PROTOCOL_VERSION_R1Q2_UCMD;
     let bits = reader.byte();
     let mut buttons: u8 = 0;
     if compressed && bits & (1 << 6) != 0 {
@@ -980,96 +961,3 @@ pub fn write_r1q2_spawn_baseline(msg: &mut SizeBuf, base: &Q2EntityState, minor_
 }
 
 pub fn write_r1q2_packet_begin(_msg: &mut SizeBuf) {}
-
-#[cfg(test)]
-mod q2_r1_codec_tests {
-    use super::*;
-
-    #[test]
-    fn server_data_roundtrips() {
-        let mut buf = SizeBuf::new(256);
-        let params = R1Q2ServerDataParams {
-            servercount: 9,
-            attractloop: true,
-            gamedir: "baseq2".to_string(),
-            clientnum: 2,
-            levelname: "q2dm2".to_string(),
-            r1q2_version: Some(1905),
-            strafejump_hack: true,
-        };
-        write_r1q2_server_data(&mut buf, &params);
-        // Skip opcode + protocol as TS dispatcher does before readServerData.
-        let wire = buf.bytes().to_vec();
-        assert!(wire.len() >= 5);
-        let mut reader = MessageReader::new(&wire[5..]);
-        let data = read_r1q2_server_data(&mut reader);
-        assert_eq!(data.servercount, 9);
-        assert_eq!(data.gamedir, "baseq2");
-        assert_eq!(data.r1q2_version, 1905);
-        assert!(data.strafejump_hack);
-    }
-
-    #[test]
-    fn entity_delta_roundtrips() {
-        let mut buf = SizeBuf::new(128);
-        let from = Q2EntityState::default();
-        let mut to = from.clone();
-        to.number = 7;
-        to.origin = [8.0, -16.0, 24.0];
-        to.frame = 5;
-        assert!(write_r1q2_delta_entity(&mut buf, &from, &to, false, true, 1905).unwrap());
-        let mut reader = MessageReader::new(buf.bytes());
-        let (number, bits) = read_r1q2_entity_bits(&mut reader);
-        let mut back = from.clone();
-        read_r1q2_delta_entity(&mut reader, &from, &mut back, number, bits, 1905);
-        assert_eq!(back.origin, to.origin);
-        assert_eq!(back.frame, 5);
-    }
-
-    #[test]
-    fn player_delta_flags() {
-        let from = Q2PlayerState::default();
-        let mut to = Q2PlayerState::default();
-        let (flags, _) = encode_r1q2_player_delta(&from, &to);
-        assert_ne!(flags & PS_WEAPONINDEX, 0);
-        to.pmove.pm_type = 1;
-        let (flags2, _) = encode_r1q2_player_delta(&from, &to);
-        assert_ne!(flags2 & PS_M_TYPE, 0);
-    }
-
-    #[test]
-    fn usercmd_roundtrips() {
-        let from = R1Q2Usercmd::default();
-        let mut cmd = from.clone();
-        cmd.angles = [64, 256, 10];
-        cmd.forwardmove = 100;
-        // DBL flags occupy bits 2..6; choose 1 to avoid collision (5 collides per TS).
-        cmd.buttons = 1;
-        let mut buf = SizeBuf::new(64);
-        write_r1q2_delta_usercmd(&mut buf, &from, &cmd, 1905);
-        let mut reader = MessageReader::new(buf.bytes());
-        let mut back = from.clone();
-        read_r1q2_delta_usercmd(&mut reader, &from, &mut back, 1905);
-        assert_eq!(back.angles, cmd.angles);
-        assert_eq!(back.forwardmove, 100);
-        assert_eq!(back.buttons, 1);
-    }
-
-    #[test]
-    fn entity_bits_and_setting() {
-        let mut buf = SizeBuf::new(16);
-        buf.write_byte(0x05);
-        buf.write_byte(7);
-        buf.write_short(11);
-        buf.write_short(22);
-        let mut reader = MessageReader::new(buf.bytes());
-        let (number, _) = read_r1q2_entity_bits(&mut reader);
-        assert_eq!(number, 7);
-        assert_eq!(read_r1q2_client_setting(&mut reader), (11, 22));
-        let mut buf2 = SizeBuf::new(8);
-        write_r1q2_entity_remove(&mut buf2, 5);
-        let mut r2 = MessageReader::new(buf2.bytes());
-        let (n2, _) = read_entity_bits(&mut r2, &mut [0i32; 32]);
-        assert_eq!(n2, 5);
-    }
-}

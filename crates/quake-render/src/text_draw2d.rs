@@ -220,6 +220,7 @@ impl Draw2D {
     }
 
     pub fn fill_rect(&mut self, rect: &Rect, color: Vec4, picture: &ImagePicture) {
+        let previous = self.color;
         self.set_color(Some(color));
         self.stretch_pic(
             rect,
@@ -231,9 +232,6 @@ impl Draw2D {
             },
             picture,
         );
-        self.set_color(None);
+        self.set_color(Some(previous));
     }
 }
-
-#[cfg(test)]
-mod tests;

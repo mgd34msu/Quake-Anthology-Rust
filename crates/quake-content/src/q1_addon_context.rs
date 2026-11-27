@@ -17,13 +17,48 @@
 
 use std::collections::HashMap;
 
-use crate::q1_addon_commands::mg3_rune_count;
 use crate::q1_entity::{f, Q1Actor};
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
+// Addons `index.ts` re-export surface that fits this context file.
+// Each item delegates to its owning sibling module instead of duplicating
+// behavior; the register legs live in their own modules (see
+// `register_q1_campaign_addons` and the `register_*` wrappers below).
+pub use crate::q1_addon_commands::{
+    frame_addon_player as frame_q1_addon_player, handle_addon_impulse as handle_q1_addon_impulse,
+    is_developer_impulse as is_q1_addon_developer_impulse, omnicide_addons as omnicide_q1_addons,
+    Q1AddonCommandServices,
+};
+pub use crate::q1_addon_commands::{
+    mg1_clear_last_sigil, mg1_last_sigil, mg3_rune_count, BLOODY_ACTIVE, BLOODY_DISCOVERED,
+    BLOODY_NEWGAME, MG1_ALL_SIGILS, MG1_LAST_SIGIL_SHIFT, MG3_RUNE_MASK,
+};
+pub use crate::q1_addon_ctf_runtime::{
+    register_ctf, register_ctf_with_shared, Q1Ctf, Q1CtfServices,
+};
+pub use crate::q1_addon_heavy::{register_mg3_heavy, Q1Mg3Heavy};
+pub use crate::q1_addon_horde_runtime::{register_q1_horde, Q1Horde, Q1HordeServices};
+pub use crate::q1_addon_monsters::{register_mg3_demodog, register_mg3_infected};
+pub use crate::q1_live_classes::Q1Demodog;
+pub use crate::q1_spawns2::restore_coop_weapons;
+pub use crate::q1_travel::{
+    admit_q1_addon_travel_live as admit_q1_addon_travel,
+    capture_q1_addon_travel_live as capture_q1_addon_travel,
+    decode_q1_addon_travel_live as decode_q1_addon_travel,
+    new_q1_addon_travel_live as new_q1_addon_travel,
+};
+pub use crate::q1_types::{Q1AddonProgram, Q1AddonServices};
+
+/// TS `BLOODY_NIGHTMARE_ACTIVE` (`campaign.ts`) alias of `BLOODY_ACTIVE`.
+pub const BLOODY_NIGHTMARE_ACTIVE: i32 = BLOODY_ACTIVE;
+/// TS `BLOODY_NIGHTMARE_DISCOVERED` alias of `BLOODY_DISCOVERED`.
+pub const BLOODY_NIGHTMARE_DISCOVERED: i32 = BLOODY_DISCOVERED;
+/// TS `BLOODY_NIGHTMARE_NEWGAME` alias of `BLOODY_NEWGAME`.
+pub const BLOODY_NIGHTMARE_NEWGAME: i32 = BLOODY_NEWGAME;
+
 /// Addon source programs (`Q1AddonProgram`).
 pub fn program_valid(program: &str) -> bool {
-    matches!(program, "dopa" | "mg1" | "mg3" | "ctf")
+    matches!(program, "dopa" | "mg1" | "mg3" | "ctf" | "quake64")
 }
 
 /// Source word name for the frame tick callback.
@@ -45,13 +80,22 @@ pub struct Q1AddonEvent {
 
 impl Q1AddonEvent {
     pub fn new(kind: &str, detail: &str) -> Q1AddonEvent {
-        Q1AddonEvent { kind: kind.to_string(), detail: detail.to_string(), token: None, at: [0.0, 0.0, 0.0] }
+        Q1AddonEvent {
+            kind: kind.to_string(),
+            detail: detail.to_string(),
+            token: None,
+            at: [0.0, 0.0, 0.0],
+        }
     }
 }
 
 /// MG3 item start routing (`game.sourceItemStart` installed for mg3).
 /// Returns the place/use callback names for a spawnflag word.
-pub fn item_start(program: &str, removed: bool, spawnflags: i32) -> Option<(&'static str, Option<&'static str>)> {
+pub fn item_start(
+    program: &str,
+    removed: bool,
+    spawnflags: i32,
+) -> Option<(&'static str, Option<&'static str>)> {
     if removed {
         return None;
     }
@@ -74,12 +118,12 @@ pub struct ProgramSwitches {
     pub message_all_players: bool,
 }
 
-/// `new Q1AddonContext` program switches.
+/// `new Q1AddonContext` program switches (`dopa` uses `quakec_mg1`).
 pub fn program_switches(program: &str) -> ProgramSwitches {
     ProgramSwitches {
         no_mega_rot: program == "ctf",
-        door_keys: program == "mg1" || program == "mg3",
-        grenade_fix: program == "mg1" || program == "mg3",
+        door_keys: matches!(program, "dopa" | "mg1" | "mg3"),
+        grenade_fix: matches!(program, "dopa" | "mg1" | "mg3"),
         mg3_pickups: program == "mg3",
         message_all_players: program == "mg3",
     }
@@ -134,11 +178,20 @@ impl Q1AddonContext {
 
     /// `playerReference`: missing reads as `None`.
     pub fn player_reference(&self, actor: u64, name: &str) -> Option<u64> {
-        self.player_references.get(&actor)?.get(name).copied().flatten()
+        self.player_references
+            .get(&actor)?
+            .get(name)
+            .copied()
+            .flatten()
     }
 
     /// `setPlayerReference`.
-    pub fn set_player_reference(&mut self, actor: u64, name: &str, target: Option<u64>) -> Result<(), String> {
+    pub fn set_player_reference(
+        &mut self,
+        actor: u64,
+        name: &str,
+        target: Option<u64>,
+    ) -> Result<(), String> {
         let references = self.player_references.entry(actor).or_default();
         references.insert(name.to_string(), target);
         Ok(())
@@ -146,7 +199,9 @@ impl Q1AddonContext {
 
     /// `setNumber`: writes a numeric field in binary32 form.
     pub fn set_number(actor: &mut Q1Actor, name: &str, value: f64) {
-        actor.fields.insert(name.to_string(), format!("{}", f(value)));
+        actor
+            .fields
+            .insert(name.to_string(), format!("{}", f(value)));
     }
 
     /// `setVector`: writes an `x y z` field, each component binary32.
@@ -248,7 +303,12 @@ impl Q1AddonContext {
 
     /// `removedOutsideCoop`: coop inhibits the 131072 bit, solo removes on
     /// the 32768 bit. Removes the entity when its bit is set.
-    pub fn removed_outside_coop(game: &mut Q1EntityServices, token: u64, coop: bool, inhibit_coop: bool) -> bool {
+    pub fn removed_outside_coop(
+        game: &mut Q1EntityServices,
+        token: u64,
+        coop: bool,
+        inhibit_coop: bool,
+    ) -> bool {
         let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
         let removed = if coop {
             inhibit_coop && (spawnflags & 131072) != 0
@@ -263,7 +323,12 @@ impl Q1AddonContext {
 
     /// `removedForRunes`: MG3 removes entities whose spawnflag carries the
     /// `262144 * 2^runeCount` bit.
-    pub fn removed_for_runes(game: &mut Q1EntityServices, token: u64, program: &str, campaign_flags: i32) -> bool {
+    pub fn removed_for_runes(
+        game: &mut Q1EntityServices,
+        token: u64,
+        program: &str,
+        campaign_flags: i32,
+    ) -> bool {
         if program != "mg3" {
             return false;
         }
@@ -287,7 +352,9 @@ impl Q1AddonContext {
     /// Mark an actor's frame tick callback name (`addon.frameTick` field).
     pub fn mark_frame_tick(game: &mut Q1EntityServices, token: u64, name: &str) {
         if let Some(actor) = game.entity_mut(token) {
-            actor.fields.insert(FRAME_TICK_FIELD.to_string(), name.to_string());
+            actor
+                .fields
+                .insert(FRAME_TICK_FIELD.to_string(), name.to_string());
         }
     }
 
@@ -317,7 +384,10 @@ impl Q1AddonContext {
             if !game.is_live(token) {
                 continue;
             }
-            let name = game.entity(token).map(|e| e.text(FRAME_TICK_FIELD)).unwrap_or_default();
+            let name = game
+                .entity(token)
+                .map(|e| e.text(FRAME_TICK_FIELD))
+                .unwrap_or_default();
             if name.is_empty() {
                 continue;
             }
@@ -376,7 +446,10 @@ impl Q1AddonContext {
                     let name = parts.next().unwrap_or_default().to_string();
                     let value = parts.next().and_then(|v| v.parse::<f64>().ok());
                     if let (Some(token), Some(value)) = (token, value) {
-                        self.player_words.entry(token).or_default().insert(name, value);
+                        self.player_words
+                            .entry(token)
+                            .or_default()
+                            .insert(name, value);
                     }
                 }
                 "ref" => {
@@ -388,7 +461,10 @@ impl Q1AddonContext {
                         None => None,
                     };
                     if let Some(token) = token {
-                        self.player_references.entry(token).or_default().insert(name, target);
+                        self.player_references
+                            .entry(token)
+                            .or_default()
+                            .insert(name, target);
                     }
                 }
                 "tick" => {
@@ -402,88 +478,82 @@ impl Q1AddonContext {
     }
 }
 
+/// `registerQ1CampaignAddons` (`addons/index.ts`): create the context and
+/// install every campaign addon register leg. The composition itself
+/// delegates to [`crate::q1_addon_registers::register_q1_campaign_addons`]
+/// (worldspawn carpet for mg3, campaign/triggers/brushes/effects/fog/
+/// lights/corpses/monsters, coop spawns when not `dopa`, ropes + mg3
+/// items for mg3) so the worldspawn `isHordeMode` / `cheats_allowed`
+/// carpet and the program gates stay in one place.
+pub fn register_q1_campaign_addons(
+    game: &mut Q1EntityServices,
+    program: &str,
+) -> Result<Q1AddonContext, String> {
+    let context = Q1AddonContext::new(program)?;
+    crate::q1_addon_registers::register_q1_campaign_addons(game, program)?;
+    Ok(context)
+}
+
+/// `registerQ1CampaignAddons` context-first form: same composition over
+/// an existing context (TS `new Q1AddonContext(base, program, services)`
+/// then install). Delegates to [`register_q1_campaign_addons`].
+pub fn register_q1_campaign_addons_with(
+    context: &Q1AddonContext,
+    game: &mut Q1EntityServices,
+) -> Result<(), String> {
+    crate::q1_addon_registers::register_q1_campaign_addons(game, &context.program)
+}
+
 #[cfg(test)]
-mod q1_addon_context_tests {
+mod tests {
     use super::*;
-    use crate::q1_entity_services::Q1EntityServices;
+    use crate::q1_addon_commands::is_developer_impulse;
+    use crate::q1_entity_services::{NullQ1Host, Q1FoundationHost};
+    use crate::q1_live_classes::Q1OrdinaryMonster;
+    use std::sync::Arc;
 
-    #[test]
-    fn programs_and_switches() {
-        assert!(program_valid("mg3"));
-        assert!(!program_valid("rogue"));
-        assert!(Q1AddonContext::new("bogus").is_err());
-        assert!(program_switches("ctf").no_mega_rot);
-        assert!(program_switches("mg3").mg3_pickups && program_switches("mg3").message_all_players);
-        assert!(program_switches("mg1").door_keys && program_switches("mg1").grenade_fix);
-        assert!(!program_switches("dopa").door_keys);
-        assert_eq!(item_start("mg3", false, 4), Some(("mg3:items:place", Some("mg3:items:regenerate"))));
-        assert_eq!(item_start("mg3", false, 0), Some(("PlaceItem", None)));
-        assert_eq!(item_start("mg1", true, 0), None);
+    struct PlayerHost {
+        player_token: u64,
+    }
+
+    impl Q1FoundationHost for PlayerHost {
+        fn is_player(&self, token: u64) -> bool {
+            token == self.player_token
+        }
     }
 
     #[test]
-    fn words_references_ticks() {
-        let mut ctx = Q1AddonContext::new("mg3").unwrap();
-        ctx.set_player_number(7, "killspree", 3.0).unwrap();
-        assert_eq!(ctx.player_number(7, "killspree"), 3.0);
-        assert_eq!(ctx.player_word(7, "missing"), None);
-        assert_eq!(ctx.player_number(7, "missing"), 0.0);
-        ctx.set_player_reference(7, "enemy", Some(9)).unwrap();
-        assert_eq!(ctx.player_reference(7, "enemy"), Some(9));
-        ctx.set_player_reference(7, "enemy", None).unwrap();
-        assert_eq!(ctx.player_reference(7, "enemy"), None);
-        ctx.set_player_number(7, "killspree", 4.0).unwrap();
-        let saved = ctx.capture();
-        let mut restored = Q1AddonContext::new("mg3").unwrap();
-        restored.restore(&saved);
-        assert_eq!(restored.player_number(7, "killspree"), 4.0);
-        assert_eq!(restored.capture(), saved);
-        restored.on_actor_released(7);
-        assert_eq!(restored.player_number(7, "killspree"), 0.0);
+    fn dopa_inherits_mg1_switches_impulses_and_spawns() {
+        assert_eq!(program_switches("dopa"), program_switches("mg1"));
+        let switches = program_switches("dopa");
+        assert!(switches.door_keys);
+        assert!(switches.grenade_fix);
+        assert!(!switches.mg3_pickups);
+        assert!(!switches.message_all_players);
+        assert!(!switches.no_mega_rot);
+
+        let ctx = Q1AddonContext::new("dopa").expect("dopa context");
+        assert_eq!(ctx.switches(), program_switches("mg1"));
+
+        assert!(is_developer_impulse("dopa", 219));
+        assert!(is_developer_impulse("mg1", 219));
+        assert!(!is_developer_impulse("dopa", 101));
+
+        let mut game = Q1EntityServices::with_host(Arc::new(NullQ1Host));
+        register_q1_campaign_addons(&mut game, "dopa").expect("dopa addons");
+        assert!(game.has_spawn("info_player_coop"));
+        assert!(game.has_spawn("trigger_activate_coop_spawns"));
     }
 
     #[test]
-    fn removal_predicates() {
-        let mut game = Q1EntityServices::default();
-        let token = game.create("info_horde_item", None, None);
-        if let Some(actor) = game.entity_mut(token) {
-            actor.spawnflags = 32768.0;
-        }
-        assert!(Q1AddonContext::removed_outside_coop(&mut game, token, false, true));
-        assert!(!game.is_live(token));
-        let token2 = game.create("item_health", None, None);
-        if let Some(actor) = game.entity_mut(token2) {
-            actor.spawnflags = 131072.0;
-        }
-        assert!(!Q1AddonContext::removed_outside_coop(&mut game, token2, true, false));
-        assert!(Q1AddonContext::removed_outside_coop(&mut game, token2, true, true));
-        let token3 = game.create("item_health", None, None);
-        if let Some(actor) = game.entity_mut(token3) {
-            actor.spawnflags = 262144.0;
-        }
-        assert!(Q1AddonContext::removed_for_runes(&mut game, token3, "mg3", 0));
-        assert!(!game.is_live(token3));
-    }
+    fn dopa_infected_use_monster_requires_player_like_mg1() {
+        let mut game = Q1EntityServices::with_host(Arc::new(PlayerHost { player_token: 42 }));
+        let monster = game.create("monster_army", None, None);
+        let non_player = game.create("trigger_once", None, None);
+        assert_ne!(non_player, 42);
 
-    #[test]
-    fn frame_ticks_dispatch() {
-        use std::sync::Arc;
-        use crate::q1_callbacks::Q1CallbackHandlers;
-        let mut game = Q1EntityServices::default();
-        let mut handlers = Q1CallbackHandlers::none();
-        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fired_clone = fired.clone();
-        handlers.action = Some(Arc::new(move |_game, _token| {
-            fired_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }));
-        game.named.register("mg1:horde:tick", handlers).unwrap();
-        let token = game.create("horde_manager", None, None);
-        Q1AddonContext::mark_frame_tick(&mut game, token, "mg1:horde:tick");
-        let mut ctx = Q1AddonContext::new("mg1").unwrap();
-        ctx.add_frame_tick(token, "mg1:horde:tick");
-        ctx.frame(&mut game, 0.5).unwrap();
-        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(ctx.frame_time, 0.5);
+        let mut dopa_monster = Q1OrdinaryMonster::new(monster, "army", "dopa", "army_stand1");
+        assert!(!dopa_monster.use_monster(&mut game, Some(non_player)));
+        assert!(dopa_monster.use_monster(&mut game, Some(42)));
     }
 }

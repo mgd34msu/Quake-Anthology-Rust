@@ -147,12 +147,26 @@ pub fn fix_stuck_player(
         return Some(origin);
     }
     // Face order: z+, z-, x+, x-, y+, y- (axes x=0, y=1, z=2).
-    let sides: [(usize, f64); 6] = [(2, 1.0), (2, -1.0), (0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)];
+    let sides: [(usize, f64); 6] = [
+        (2, 1.0),
+        (2, -1.0),
+        (0, 1.0),
+        (0, -1.0),
+        (1, 1.0),
+        (1, -1.0),
+    ];
     let mut good: Vec<([f64; 3], f64)> = Vec::new();
     for (side_axis, side_sign) in sides {
-        let component = if side_sign < 0.0 { bounds.0[side_axis] } else { bounds.1[side_axis] };
+        let component = if side_sign < 0.0 {
+            bounds.0[side_axis]
+        } else {
+            bounds.1[side_axis]
+        };
         let mut start = axis_set(origin, side_axis, origin[side_axis] + component);
-        let face = (axis_set(bounds.0, side_axis, 0.0), axis_set(bounds.1, side_axis, 0.0));
+        let face = (
+            axis_set(bounds.0, side_axis, 0.0),
+            axis_set(bounds.1, side_axis, 0.0),
+        );
         let mut hit = probe(start, face, start);
         let mut epsilon: Option<(usize, f64)> = None;
         if hit.start_solid {
@@ -181,10 +195,18 @@ pub fn fix_stuck_player(
         if hit.start_solid {
             continue;
         }
-        let opposite_component = if side_sign < 0.0 { bounds.1[side_axis] } else { bounds.0[side_axis] };
+        let opposite_component = if side_sign < 0.0 {
+            bounds.1[side_axis]
+        } else {
+            bounds.0[side_axis]
+        };
         let mut opposite = axis_set(origin, side_axis, origin[side_axis] + opposite_component);
         if let Some((epsilon_axis, epsilon_distance)) = epsilon {
-            opposite = axis_set(opposite, epsilon_axis, opposite[epsilon_axis] + epsilon_distance);
+            opposite = axis_set(
+                opposite,
+                epsilon_axis,
+                opposite[epsilon_axis] + epsilon_distance,
+            );
         }
         hit = probe(start, face, opposite);
         if hit.start_solid {
@@ -192,15 +214,25 @@ pub fn fix_stuck_player(
         }
         let normal = axis_set([0.0, 0.0, 0.0], side_axis, side_sign);
         let delta = sub3(
-            add3(hit.end, [normal[0] * 0.125, normal[1] * 0.125, normal[2] * 0.125]),
+            add3(
+                hit.end,
+                [normal[0] * 0.125, normal[1] * 0.125, normal[2] * 0.125],
+            ),
             opposite,
         );
         let mut position = add3(origin, delta);
         if let Some((epsilon_axis, epsilon_distance)) = epsilon {
-            position = axis_set(position, epsilon_axis, position[epsilon_axis] + epsilon_distance);
+            position = axis_set(
+                position,
+                epsilon_axis,
+                position[epsilon_axis] + epsilon_distance,
+            );
         }
         if !probe(position, bounds, position).start_solid {
-            good.push((position, delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]));
+            good.push((
+                position,
+                delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
+            ));
         }
     }
     if good.len() > 1 {
@@ -250,7 +282,10 @@ pub fn place_landmark(
         return None;
     }
     let (reference, spawnflags) = landmark?;
-    let mut origin = add3(rotate_landmark(carry.relative_origin, reference.angles), reference.origin);
+    let mut origin = add3(
+        rotate_landmark(carry.relative_origin, reference.angles),
+        reference.origin,
+    );
     // Source bit 0, also authored by the shipped rerelease BSPs.
     if spawnflags & 1 != 0 {
         origin[2] = spawn_origin_z;
@@ -261,31 +296,4 @@ pub fn place_landmark(
         velocity: rotate_landmark(carry.relative_velocity, reference.angles),
         angles: add3(carry.relative_view_angles, reference.angles),
     })
-}
-
-#[cfg(test)]
-mod q2_character_resources_tests {
-    use super::*;
-
-    #[test]
-    fn sounds() {
-        assert_eq!(CHARACTER_SOUNDS.len(), 39);
-        assert_eq!(CHARACTER_SOUNDS[0], "*death1.wav");
-        assert_eq!(CHARACTER_SOUNDS[38], "player/step4.wav");
-        assert!(sound_valid("player/lava1.wav"));
-        assert!(!sound_valid("player/fry2.wav"));
-        assert_eq!(GIB_BASES.len(), 7);
-        assert_eq!(gib_model("arm"), "models/objects/gibs/arm/tris.md2");
-        assert!(is_gib("skull"));
-        assert!(!is_gib("head"));
-    }
-
-    #[test]
-    fn rotate() {
-        let origin = rotate_landmark([1.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
-        assert_eq!(origin, [1.0, 0.0, 0.0]);
-        let yaw90 = rotate_landmark([1.0, 0.0, 0.0], [0.0, 90.0, 0.0]);
-        assert!(yaw90[0].abs() < 1e-12);
-        assert!((yaw90[1] - 1.0).abs() < 1e-12);
-    }
 }

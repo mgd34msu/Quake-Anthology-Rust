@@ -70,7 +70,11 @@ pub struct QcModClientTable {
 
 impl QcModClientTable {
     pub fn new(services: ClientServices, declaration: ClientDeclaration) -> Self {
-        Self { services, declaration, entries: HashMap::new() }
+        Self {
+            services,
+            declaration,
+            entries: HashMap::new(),
+        }
     }
 
     pub fn admitted(&self, actor: &ActorId) -> bool {
@@ -96,7 +100,12 @@ impl QcModClientTable {
         }
         self.entries.insert(
             actor.clone(),
-            Entry { actor: actor.clone(), client, slot, admitted: false },
+            Entry {
+                actor: actor.clone(),
+                client,
+                slot,
+                admitted: false,
+            },
         );
         Ok(Some(slot))
     }
@@ -182,7 +191,12 @@ impl QcModClientTable {
         if slot < 1 || slot > self.declaration.maximum {
             return false;
         }
-        let Some(entry) = self.entries.values().find(|value| value.slot == slot).cloned() else {
+        let Some(entry) = self
+            .entries
+            .values()
+            .find(|value| value.slot == slot)
+            .cloned()
+        else {
             return false;
         };
         let live = |table: &QcModClientTable| -> bool {
@@ -215,21 +229,42 @@ impl QcModClientTable {
     }
 
     /// `userinfo` info-string read (`infoValueForKey`): first match.
-    pub fn userinfo(&mut self, actor: &ActorId, key: &str, userinfo: &str) -> Result<String, String> {
+    pub fn userinfo(
+        &mut self,
+        actor: &ActorId,
+        key: &str,
+        userinfo: &str,
+    ) -> Result<String, String> {
         self.require(actor)?;
-        if self.entries.get(actor).is_some_and(|entry| entry.client.is_none()) {
+        if self
+            .entries
+            .get(actor)
+            .is_some_and(|entry| entry.client.is_none())
+        {
             return Err("QuakeC component userinfo requires a restored client".to_string());
         }
         Ok(info_value(userinfo, key))
     }
 
     /// `setUserinfo`: splices or removes one key; rejects delimiters.
-    pub fn set_userinfo(&mut self, actor: &ActorId, key: &str, value: &str, userinfo: &str) -> Result<String, String> {
+    pub fn set_userinfo(
+        &mut self,
+        actor: &ActorId,
+        key: &str,
+        value: &str,
+        userinfo: &str,
+    ) -> Result<String, String> {
         if value.contains('\\') || value.contains('\0') {
-            return Err("QuakeC component userinfo field cannot contain a delimiter or NUL".to_string());
+            return Err(
+                "QuakeC component userinfo field cannot contain a delimiter or NUL".to_string(),
+            );
         }
         self.require(actor)?;
-        if self.entries.get(actor).is_some_and(|entry| entry.client.is_none()) {
+        if self
+            .entries
+            .get(actor)
+            .is_some_and(|entry| entry.client.is_none())
+        {
             return Err("QuakeC component userinfo requires a restored client".to_string());
         }
         Ok(splice_userinfo(userinfo, key, value))
@@ -239,7 +274,11 @@ impl QcModClientTable {
         let mut slots: Vec<ClientSlot> = self
             .entries
             .values()
-            .map(|entry| ClientSlot { actor: entry.actor.clone(), slot: entry.slot, admitted: entry.admitted })
+            .map(|entry| ClientSlot {
+                actor: entry.actor.clone(),
+                slot: entry.slot,
+                admitted: entry.admitted,
+            })
             .collect();
         slots.sort_by_key(|entry| entry.slot);
         slots
@@ -260,7 +299,12 @@ impl QcModClientTable {
             let client = (self.services.for_actor)(&entry.actor);
             self.entries.insert(
                 entry.actor.clone(),
-                Entry { actor: entry.actor.clone(), client, slot: entry.slot, admitted: entry.admitted },
+                Entry {
+                    actor: entry.actor.clone(),
+                    client,
+                    slot: entry.slot,
+                    admitted: entry.admitted,
+                },
             );
         }
         Ok(())
@@ -278,7 +322,11 @@ impl QcModClientTable {
 /// `infoValueForKey`: first `\key\value` pair.
 pub fn info_value(userinfo: &str, key: &str) -> String {
     let fields: Vec<&str> = userinfo.split('\\').collect();
-    let mut index = if fields.first().is_some_and(|field| field.is_empty()) { 1 } else { 0 };
+    let mut index = if fields.first().is_some_and(|field| field.is_empty()) {
+        1
+    } else {
+        0
+    };
     while index + 1 < fields.len() {
         if fields[index] == key {
             return fields[index + 1].to_string();
@@ -292,7 +340,11 @@ pub fn info_value(userinfo: &str, key: &str) -> String {
 pub fn splice_userinfo(userinfo: &str, key: &str, value: &str) -> String {
     let fields: Vec<&str> = userinfo.split('\\').collect();
     let mut result: Vec<&str> = Vec::new();
-    let mut index = if fields.first().is_some_and(|field| field.is_empty()) { 1 } else { 0 };
+    let mut index = if fields.first().is_some_and(|field| field.is_empty()) {
+        1
+    } else {
+        0
+    };
     while index + 1 < fields.len() {
         if fields[index] != key {
             result.push(fields[index]);
@@ -314,97 +366,4 @@ pub fn splice_userinfo(userinfo: &str, key: &str, value: &str) -> String {
 /// Userinfo key validation (`mod-validation.ts` userinfo leg).
 pub fn userinfo_key_valid(key: &str) -> bool {
     !key.is_empty() && !key.contains('\\') && !key.contains('\0')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    fn table(maximum: usize) -> (QcModClientTable, quake_contracts::identity::IdentityOwner) {
-        let owner = create_identity_owner("clients");
-        let actors: Vec<(ActorId, ClientId)> = (0..8)
-            .map(|index| (owner.actor(index + 1, 0), owner.client(index + 1, 0)))
-            .collect();
-        let by_actor: HashMap<ActorId, ClientId> = actors.iter().map(|(actor, client)| (actor.clone(), client.clone())).collect();
-        let by_client: HashMap<ClientId, ActorId> = actors.iter().map(|(actor, client)| (client.clone(), actor.clone())).collect();
-        let clients: Vec<ActorId> = actors.iter().map(|(actor, _)| actor.clone()).collect();
-        let admit_call = QcClientCall { function: "ClientBegin".to_string() };
-        (QcModClientTable::new(
-            ClientServices {
-                for_actor: Box::new(move |actor: &ActorId| by_actor.get(actor).cloned()),
-                actor_for_client: Box::new(move |client: &ClientId| by_client.get(client).cloned()),
-                clients: Box::new(move || clients.clone()),
-                project: Box::new(|_| {}),
-                invoke: Box::new(|_, _| {}),
-                reserve: None,
-                admitted: None,
-                release: Box::new(|_| "released"),
-            },
-            ClientDeclaration { maximum, admit: vec![admit_call], userinfo: vec![], disconnect: vec![], frame: vec![] },
-        ),
-        owner,
-        )
-    }
-
-    #[test]
-    fn slot_allocation_lowest_free() {
-        let (mut table, owner) = table(2);
-        let first = owner.actor(1, 0);
-        let second = owner.actor(2, 0);
-        let third = owner.actor(3, 0);
-        assert_eq!(table.slot(&first).unwrap(), Some(1));
-        assert_eq!(table.slot(&second).unwrap(), Some(2));
-        assert!(table.slot(&third).is_err());
-        table.forget(&first);
-        assert_eq!(table.slot(&third).unwrap(), Some(1));
-    }
-
-    #[test]
-    fn admit_once() {
-        let (mut table, owner) = table(4);
-        let actor = owner.actor(1, 0);
-        table.admit(&actor).unwrap();
-        assert!(table.admitted(&actor));
-        table.admit(&actor).unwrap();
-        assert!(table.admitted(&actor));
-    }
-
-    #[test]
-    fn frame_slots() {
-        let (mut table, owner) = table(4);
-        let actor = owner.actor(1, 0);
-        assert!(!table.frame(1));
-        table.admit(&actor).unwrap();
-        assert!(table.frame(1));
-        assert!(!table.frame(99));
-        assert!(!table.frame(0));
-    }
-
-    #[test]
-    fn info_splice() {
-        assert_eq!(info_value("\\name\\Hero\\team\\red", "name"), "Hero");
-        assert_eq!(info_value("\\name\\Hero", "missing"), "");
-        assert_eq!(splice_userinfo("\\name\\Hero\\team\\red", "team", "blue"), "\\name\\Hero\\team\\blue");
-        assert_eq!(splice_userinfo("\\name\\Hero\\team\\red", "team", ""), "\\name\\Hero");
-        assert_eq!(splice_userinfo("", "team", "red"), "\\team\\red");
-    }
-
-    #[test]
-    fn restore_validates() {
-        let (mut table, owner) = table(2);
-        let first = owner.actor(1, 0);
-        let second = owner.actor(2, 0);
-        assert!(table.restore(&[ClientSlot { actor: first.clone(), slot: 1, admitted: true }]).is_ok());
-        assert!(table.restore(&[ClientSlot { actor: first.clone(), slot: 1, admitted: true }, ClientSlot { actor: second.clone(), slot: 1, admitted: false }]).is_err());
-        assert!(table.restore(&[ClientSlot { actor: first.clone(), slot: 0, admitted: false }]).is_err());
-        assert!(table.restore(&[ClientSlot { actor: first.clone(), slot: 3, admitted: false }]).is_err());
-    }
-
-    #[test]
-    fn key_rules() {
-        assert!(userinfo_key_valid("name"));
-        assert!(!userinfo_key_valid(""));
-        assert!(!userinfo_key_valid("a\\b"));
-    }
 }

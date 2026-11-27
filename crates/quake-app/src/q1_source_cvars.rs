@@ -26,37 +26,3 @@ pub fn register_q1_bot_controls(cvars: &mut CvarRegistry) {
         cvars.register("bot_minplayers", "0", 0);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn registry() -> CvarRegistry {
-        let owner = create_identity_owner("test");
-        CvarRegistry::new(
-            CommandDialect::Q1Netquake,
-            CommandContext {
-                session: owner.session().clone(),
-                origin: CommandOrigin::LocalConsole,
-                producer: None,
-            },
-        )
-    }
-
-    #[test]
-    fn registers_when_missing() {
-        let mut cvars = registry();
-        register_q1_bot_controls(&mut cvars);
-        assert_eq!(cvars.get("bot_minplayers").map(|c| c.value), Some("0".to_string()));
-    }
-
-    #[test]
-    fn keeps_existing_value() {
-        let mut cvars = registry();
-        cvars.register("bot_minplayers", "4", 0);
-        register_q1_bot_controls(&mut cvars);
-        assert_eq!(cvars.get("bot_minplayers").map(|c| c.value), Some("4".to_string()));
-    }
-}

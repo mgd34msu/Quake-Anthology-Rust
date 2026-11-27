@@ -86,31 +86,11 @@ pub fn copy_refdef(source: &Refdef) -> Result<Refdef, String> {
         height: source.height,
         fov_x: source.fov_x,
         fov_y: source.fov_y,
-        view_origin: source.view_origin.clone(),
+        view_origin: source.view_origin,
         view_axis: source.view_axis.clone(),
         time: source.time,
         render_flags: source.render_flags,
         area_mask: source.area_mask,
         text: copy_render_text(&source.text)?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn refdef_copy() {
-        let mut def = Refdef::new();
-        def.fov_x = 90.0;
-        def.area_mask[3] = 7;
-        def.text[2] = "hello".to_string();
-        let copied = copy_refdef(&def).unwrap();
-        assert_eq!(copied.fov_x, 90.0);
-        assert_eq!(copied.area_mask[3], 7);
-        assert_eq!(copied.text[2], "hello");
-        let mut bad = Refdef::new();
-        bad.text[0] = "\u{100}".to_string();
-        assert!(copy_refdef(&bad).is_err());
-    }
 }

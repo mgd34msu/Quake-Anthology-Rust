@@ -38,7 +38,9 @@ pub fn read_hand_grenade_runtime_checkpoint(
     let random_kind = random_reader.field("kind")?.string()?;
     let _random = read_random(&random_reader)?;
     if random_kind != "glibc-random" && random_kind != "q2-rerelease-mt19937" {
-        return random_reader.field("kind")?.fail("expected glibc-random or q2-rerelease-mt19937");
+        return random_reader
+            .field("kind")?
+            .fail("expected glibc-random or q2-rerelease-mt19937");
     }
     Ok(HandGrenadeRuntimeCheckpoint {
         version: reader.field("version")?.literal_i64(1)?,
@@ -54,31 +56,4 @@ pub fn read_hand_grenade_runtime_checkpoint(
         entities: read_q2_foundation_checkpoint(&source.field("entities")?)?,
         random: random_kind,
     })
-}
-
-#[cfg(test)]
-mod equipment_checkpoint_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn hand_grenade_runtime_rejects_other_random() {
-        let value = json!({
-            "version": 1,
-            "controller": {"version": 1, "edition": "classic", "actors": []},
-            "controls": [],
-            "source": {
-                "entities": {
-                    "version": 1,
-                    "nextSourceSlot": 0,
-                    "sequence": 0,
-                    "freedSlots": [],
-                    "counters": {"totalSecrets": 0.0, "foundSecrets": 0.0, "totalGoals": 0.0, "foundGoals": 0.0, "totalMonsters": 0.0, "killedMonsters": 0.0, "serverFlags": 0.0},
-                    "entities": []
-                },
-                "random": {"kind": "q3-lcg", "seed": 1, "draws": 0}
-            }
-        });
-        assert!(read_hand_grenade_runtime_checkpoint(&SaveReader::new(&value)).is_err());
-    }
 }

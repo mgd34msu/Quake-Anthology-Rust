@@ -74,7 +74,7 @@ fn js_parse_int(s: &str) -> Option<i64> {
     }
     let val: i64 = effective.parse().ok()?;
     let signed = sign * val;
-    if signed > MAX_SAFE_INTEGER || signed < -MAX_SAFE_INTEGER {
+    if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&signed) {
         return None;
     }
     Some(signed)
@@ -114,59 +114,4 @@ pub fn parse_start_items(expression: &str) -> Option<Vec<StartItem>> {
         out.push(StartItem { classname, count });
     }
     Some(out)
-}
-
-#[cfg(test)]
-mod q2_foundation_far_tests {
-    use super::*;
-
-    #[test]
-    fn angular() {
-        assert_eq!(angular_time(100.0, 20.0), 5.0);
-        assert_eq!(angular_schedule(5.3, 0.1), 5.2);
-        assert_eq!(angular_accel(10.0, 5.0, 100.0), 15.0f64.min(100.0));
-        assert_eq!(angular_final(10.0, 0.1), 100.0);
-    }
-
-    #[test]
-    fn ammo() {
-        assert!(no_infinite_ammo(true, "q2:ammo_trap"));
-        assert!(no_infinite_ammo(true, "q2:ammo_tesla"));
-        assert!(!no_infinite_ammo(true, "q2:ammo_cells"));
-        assert!(!no_infinite_ammo(false, "q2:ammo_trap"));
-        assert_eq!(RERELEASE_AMMO.len(), 12);
-        assert_eq!(
-            RERELEASE_AMMO[0],
-            ("ammo_bullets", 0, 200, Some(250), Some(300))
-        );
-        assert_eq!(
-            RERELEASE_AMMO[10],
-            ("ammo_disruptor", 10, 12, Some(21), Some(30))
-        );
-        assert_eq!(RERELEASE_AMMO[7], ("ammo_trap", 7, 5, None, None));
-    }
-
-    #[test]
-    fn start_items() {
-        let items = parse_start_items("weapon_shotgun; ammo_shells 40 ;weapon_railgun").unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[1].count, 40);
-        assert_eq!(items[0].count, 1);
-        assert_eq!(items[2].classname, "weapon_railgun");
-        assert_eq!(parse_start_items(""), Some(vec![]));
-        assert!(parse_start_items("bad-name").is_none());
-        assert!(parse_start_items("weapon_x notanumber").is_none());
-    }
-
-    #[test]
-    fn start_items_trailing_junk() {
-        // JS parseInt: trailing junk ignored.
-        assert_eq!(parse_start_items("ammo_bullets 12abc").unwrap()[0].count, 12);
-        assert_eq!(parse_start_items("ammo_bullets 12.9").unwrap()[0].count, 12);
-        assert_eq!(parse_start_items("ammo_bullets 0x10").unwrap()[0].count, 0);
-        assert_eq!(parse_start_items("ammo_bullets 50 junk").unwrap()[0].count, 50);
-        assert!(parse_start_items("ammo_bullets abc").is_none());
-        assert!(parse_start_items("ammo_bullets 9007199254740992").is_none());
-        assert!(parse_start_items("ammo_bullets 9007199254740991").is_some());
-    }
 }

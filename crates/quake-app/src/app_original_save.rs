@@ -15,12 +15,15 @@ use quake_contracts::content::GameFamily;
 use quake_persistence::kex_q2_save::parse_kex_q2_save_archive;
 use quake_persistence::q1_save::{decode_saved_game, Q1SaveData, SavedGame};
 use quake_persistence::q2_rerelease_native_save::Q2RereleaseNativeImport;
+use quake_persistence::q2_save_folder::read_q2_classic_folder;
 use quake_persistence::save_image::SaveImage;
 use quake_persistence::save_select::{
-    q2_saved_settings, select_q1_save_product, select_q2_save_product, InstalledCatalog, Q2SavedSettings,
+    q2_saved_settings, select_q1_save_product, select_q2_save_product, InstalledCatalog,
+    Q2SavedSettings,
 };
-use quake_persistence::save_sidecar::{decode_save_sidecar, digest_bytes, q2_files_digest, SIDECAR_EXTENSION};
-use quake_persistence::q2_save_folder::read_q2_classic_folder;
+use quake_persistence::save_sidecar::{
+    decode_save_sidecar, digest_bytes, q2_files_digest, SIDECAR_EXTENSION,
+};
 
 use crate::app_options::{ApplicationOptions, GameMode, MatchRules, NetworkConfig};
 use crate::native_q2_rerelease_pak::read_q2_rerelease_pak;
@@ -466,8 +469,7 @@ pub fn prepare_rerelease_pak(
             });
         }
     }
-    let imported =
-        read_q2_rerelease_pak(compressed).map_err(|error| error.message.clone())?;
+    let imported = read_q2_rerelease_pak(compressed).map_err(|error| error.message.clone())?;
     let game_directory = archive
         .info
         .game_directory
@@ -583,8 +585,7 @@ pub fn prepare_application_save(
                     })
                 }
                 SavedGame::Q1Source { data } => {
-                    let product =
-                        select_q1_save_product(catalog, &data, path, source_product)?;
+                    let product = select_q1_save_product(catalog, &data, path, source_product)?;
                     let restored =
                         restored_q1_options(load_options, &product.expectation.id, &data)?;
                     let run = q1_import_run(&restored, &data);

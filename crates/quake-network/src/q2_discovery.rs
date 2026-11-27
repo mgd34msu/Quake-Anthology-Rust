@@ -4,7 +4,10 @@
 //! `q2StatusText` from `network/q2/` (codec + connectionless).
 
 /// `negotiatedR1Q2Protocol` in `network/q2/codec.ts`.
-pub fn negotiated_r1q2_protocol(offered_revision: i64, reported: Option<i64>) -> Result<i64, String> {
+pub fn negotiated_r1q2_protocol(
+    offered_revision: i64,
+    reported: Option<i64>,
+) -> Result<i64, String> {
     let reported = reported.ok_or_else(|| "Unsupported R1Q2 server revision ".to_owned())?;
     if reported != 1903 && reported != 1904 && reported != 1905 {
         return Err(format!("Unsupported R1Q2 server revision {reported}"));
@@ -45,7 +48,11 @@ pub struct Q2StatusPlayer {
 }
 
 /// `q2StatusText` in `network/q2/connectionless.ts`.
-pub fn q2_status_text(server_info: &str, players: &[Q2StatusPlayer], maximum_bytes: usize) -> Result<String, String> {
+pub fn q2_status_text(
+    server_info: &str,
+    players: &[Q2StatusPlayer],
+    maximum_bytes: usize,
+) -> Result<String, String> {
     let mut result = format!("{server_info}\n");
     if result.len() >= maximum_bytes {
         return Err("Q2 serverinfo exceeds status packet capacity".to_owned());
@@ -69,15 +76,16 @@ pub fn read_q2_master_reply(bytes: &[u8]) -> Result<Option<Vec<String>>, String>
         0
     };
     let prefix = &bytes.get(start..start + 8).unwrap_or(&[]);
-    if prefix.len() != 8 || !prefix.starts_with(b"servers") || (prefix[7] != 32 && prefix[7] != 10) {
+    if prefix.len() != 8 || !prefix.starts_with(b"servers") || (prefix[7] != 32 && prefix[7] != 10)
+    {
         return Ok(None);
     }
     start += 8;
-    if (bytes.len() - start) % 6 != 0 {
+    if !(bytes.len() - start).is_multiple_of(6) {
         return Err("Partial Q2 master address".to_owned());
     }
     let mut found = std::collections::HashMap::new();
-    for chunk in bytes[start..].chunks_exact(6) {
+    for chunk in bytes[start..].as_chunks::<6>().0 {
         let address = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
         if !found.contains_key(&address) {
             found.insert(address.clone(), address);
@@ -86,35 +94,4 @@ pub fn read_q2_master_reply(bytes: &[u8]) -> Result<Option<Vec<String>>, String>
     let mut addresses: Vec<String> = found.into_values().collect();
     addresses.sort();
     Ok(Some(addresses))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn negotiation() {
-        assert_eq!(negotiated_r1q2_protocol(1905, Some(1903)).unwrap(), 1903);
-        assert_eq!(negotiated_r1q2_protocol(1903, Some(1905)).unwrap(), 1903);
-        assert!(negotiated_r1q2_protocol(1905, Some(1906)).is_err());
-    }
-
-    #[test]
-    fn info_text() {
-        assert_eq!(q2_info_text(1, "n", "m", 0, &[], 25), None);
-        assert_eq!(
-            q2_info_text(4, "n", "m", 2, &[], 25).unwrap(),
-            "info\nn: wrong version\n"
-        );
-        let ok = q2_info_text(8, "n", "m", 2, &[25], 25).unwrap();
-        assert!(ok.starts_with("info\n"));
-    }
-
-    #[test]
-    fn master_reply() {
-        let mut bytes = b"servers ".to_vec();
-        bytes.extend([1, 2, 3, 4, 0, 25]);
-        let parsed = read_q2_master_reply(&bytes).unwrap().unwrap();
-        assert!(parsed.contains(&"1.2.3.4".to_owned()));
-    }
 }

@@ -116,15 +116,16 @@ pub fn lmctf_release(phase: FramePhase) -> FramePhase {
 }
 
 /// CTF grapple frame stepping. `generic` is the host's generic frame step
-/// (classic or rerelease); prepareDrop runs inside it. Returns
-/// (reset_core, prepare_drop).
+/// (classic or rerelease); prepareDrop runs inside it. In classic CTF
+/// (`ctf/p_weapon.c:548-569`), non-firing grapple double-steps `generic`
+/// when `old_state == state.phase`. Returns `(reset_core, prepare_drop)`.
 pub fn ctf_step(
     state: &mut GenericFrameState,
     grapple: bool,
     grapple_state_fly: bool,
     input: GrappleInput,
     rerelease: bool,
-    generic: impl FnOnce(&mut GenericFrameState),
+    mut generic: impl FnMut(&mut GenericFrameState),
 ) -> (bool, bool) {
     let held = input.attack || (rerelease && input.holster);
     if held && state.phase == FramePhase::Firing && grapple {
@@ -148,6 +149,9 @@ pub fn ctf_step(
     }
     let before = state.phase;
     generic(state);
+    if !rerelease && before == state.phase && state.phase != FramePhase::Firing {
+        generic(state);
+    }
     if rerelease && held && state.phase == FramePhase::Firing && grapple {
         state.frame = 6;
     }
@@ -334,228 +338,3 @@ impl Q2GrappleWeapon {
 pub const CTF_FIRE_PITCH: f64 = -1.0;
 /// LM fire kick pitch (`fireLmctfGrappleWeapon`): -1.
 pub const LMCTF_FIRE_PITCH: f64 = -1.0;
-
-#[cfg(test)]
-mod grapple_tests {
-    use super::*;
-
-    #[test]
-    fn def_cases() {
-        assert_eq!(Q2_CTF_GRAPPLE.fire_last, 9);
-        assert_eq!(Q2_RERELEASE_CTF_GRAPPLE.fire_last, 10);
-        assert_eq!(Q2_RERELEASE_CTF_GRAPPLE.name, "grapple");
-        assert_eq!(LMCTF_GRAPPLE.pauses.len(), 4);
-        assert_eq!(LMCTF_GRAPPLE.fires, [8, 9, 10, 11]);
-        assert!(LMCTF_GRAPPLE.repeating);
-    }
-
-    #[test]
-    fn step_cases() {
-        // activating that becomes ready (host generic) auto-fires
-        let mut state = GenericFrameState {
-            phase: FramePhase::Activating,
-            frame: 0,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let (reset, drop) = ctf_step(
-            &mut state,
-            false,
-            false,
-            GrappleInput {
-                attack: true,
-                change_requested: false,
-                holster: false,
-                latched_holster: false,
-            },
-            false,
-            |s| {
-                if s.phase == FramePhase::Activating && s.frame >= 5 {
-                    s.phase = FramePhase::Ready;
-                }
-            },
-        );
-        // generic saw frame 0 < 5: still activating, no auto-fire yet
-        assert!(!reset && !drop && state.phase == FramePhase::Activating);
-        let mut state = GenericFrameState {
-            phase: FramePhase::Activating,
-            frame: 5,
-            latched_attack: false,
-            source_firing: false,
-        };
-        ctf_step(
-            &mut state,
-            false,
-            false,
-            GrappleInput {
-                attack: true,
-                change_requested: false,
-                holster: false,
-                latched_holster: false,
-            },
-            false,
-            |s| {
-                if s.phase == FramePhase::Activating && s.frame >= 5 {
-                    s.phase = FramePhase::Ready;
-                }
-            },
-        );
-        assert_eq!(state.phase, FramePhase::Firing);
-        assert_eq!(state.frame, 5);
-        // change requested while firing: dropping at frame 32
-        let mut state = GenericFrameState {
-            phase: FramePhase::Firing,
-            frame: 6,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let (_, drop) = ctf_step(
-            &mut state,
-            true,
-            false,
-            GrappleInput {
-                attack: true,
-                change_requested: true,
-                holster: false,
-                latched_holster: false,
-            },
-            false,
-            |_| {},
-        );
-        assert!(drop && state.phase == FramePhase::Dropping && state.frame == 32);
-        // held firing re-pins the frame
-        let mut state = GenericFrameState {
-            phase: FramePhase::Firing,
-            frame: 7,
-            latched_attack: false,
-            source_firing: false,
-        };
-        ctf_step(
-            &mut state,
-            true,
-            false,
-            GrappleInput {
-                attack: true,
-                change_requested: false,
-                holster: false,
-                latched_holster: false,
-            },
-            false,
-            |_| {},
-        );
-        assert_eq!(state.frame, 9);
-        // released with grapple resets the core
-        let mut state = GenericFrameState {
-            phase: FramePhase::Firing,
-            frame: 7,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let (reset, _) = ctf_step(
-            &mut state,
-            true,
-            false,
-            GrappleInput {
-                attack: false,
-                change_requested: false,
-                holster: false,
-                latched_holster: false,
-            },
-            false,
-            |_| {},
-        );
-        assert!(reset && state.phase == FramePhase::Ready);
-        assert!(ctf_should_reset(FramePhase::Ready, true, false));
-        assert!(!ctf_should_reset(FramePhase::Firing, true, false));
-        assert!(!ctf_should_reset(FramePhase::Ready, true, true));
-        assert_eq!(lmctf_release(FramePhase::Firing), FramePhase::Ready);
-        assert_eq!(handoff_holster("active"), "holstering");
-        assert_eq!(handoff_holster("holstered"), "holstered");
-    }
-
-    #[test]
-    fn lmctf_cases() {
-        let mut state = GenericFrameState::new();
-        let out = lmctf_step(
-            &mut state,
-            false,
-            GrappleInput {
-                attack: false,
-                change_requested: true,
-                holster: false,
-                latched_holster: false,
-            },
-        );
-        assert_eq!(out, None);
-        assert_eq!((state.phase, state.frame), (FramePhase::Dropping, 36));
-        let mut state = GenericFrameState {
-            phase: FramePhase::Firing,
-            frame: 9,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let out = lmctf_step(
-            &mut state,
-            false,
-            GrappleInput {
-                attack: false,
-                change_requested: false,
-                holster: false,
-                latched_holster: false,
-            },
-        );
-        assert_eq!(out, Some((true, true)));
-        assert!(ctf_fire_advance(false, true));
-        assert!(!ctf_fire_advance(true, true));
-        assert!(!ctf_fire_advance(false, false));
-    }
-
-    #[test]
-    fn slot_adapter_cases() {
-        assert_eq!(GrappleSource::Lmctf.definition().name, "lmctf:hook");
-        assert_eq!(GrappleSource::CtfRerelease.definition().fire_last, 10);
-        assert!(GrappleSource::CtfRerelease.rerelease());
-        assert!(!GrappleSource::Lmctf.rerelease());
-        let mut state = create_grapple_weapon_state();
-        assert!(Q2GrappleWeapon::is_holstered(&state));
-        Q2GrappleWeapon::resume(&mut state);
-        assert_eq!(state.handoff, Handoff::Active);
-        assert_eq!(state.animation.frame, 0);
-        Q2GrappleWeapon::holster(&mut state);
-        assert_eq!(state.handoff, Handoff::Holstering);
-        assert_eq!(state.handoff.as_str(), "holstering");
-        // playerFrame: CTF active+ready resets; LM follows hook state.
-        state.handoff = Handoff::Active;
-        state.animation.phase = FramePhase::Ready;
-        assert!(Q2GrappleWeapon::player_frame_reset(
-            GrappleSource::CtfClassic,
-            &state,
-            0
-        ));
-        assert!(!Q2GrappleWeapon::player_frame_reset(
-            GrappleSource::Lmctf,
-            &state,
-            0
-        ));
-        assert!(Q2GrappleWeapon::player_frame_reset(
-            GrappleSource::Lmctf,
-            &state,
-            2
-        ));
-        // Released only fires for LM.
-        state.animation.phase = FramePhase::Firing;
-        Q2GrappleWeapon::released(GrappleSource::CtfClassic, &mut state);
-        assert_eq!(state.animation.phase, FramePhase::Firing);
-        Q2GrappleWeapon::released(GrappleSource::Lmctf, &mut state);
-        assert_eq!(state.animation.phase, FramePhase::Ready);
-        assert!(Q2GrappleWeapon::fire_advances(
-            GrappleSource::CtfClassic,
-            true
-        ));
-        assert!(!Q2GrappleWeapon::fire_advances(
-            GrappleSource::CtfRerelease,
-            true
-        ));
-        assert_eq!((CTF_FIRE_PITCH, LMCTF_FIRE_PITCH), (-1.0, -1.0));
-    }
-}

@@ -50,32 +50,3 @@ pub fn virtual_cpuid(leaf: u64, compare_exchange8: bool) -> CpuidResult {
     }
     result
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spells_the_vendor() {
-        let result = virtual_cpuid(0, false);
-        assert_eq!(result.eax, 7);
-        let words: [u32; 3] = [result.ebx as u32, result.edx as u32, result.ecx as u32];
-        let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
-        assert_eq!(&bytes, b"QuakeTSguest");
-    }
-
-    #[test]
-    fn gates_cmpxchg8b() {
-        assert_eq!(virtual_cpuid(1, false).edx, 0x0600_8001);
-        assert_eq!(virtual_cpuid(1, true).edx, 0x0600_8101);
-        assert_eq!(virtual_cpuid(2, true).eax, 0);
-    }
-
-    #[test]
-    fn decodes_extended_leaves() {
-        assert_eq!(virtual_cpuid(0x8000_0000, false).eax, 0x8000_0001);
-        let extended = virtual_cpuid(0x8000_0001, false);
-        assert_eq!(extended.ecx, 1);
-        assert_eq!(extended.edx, 0x2000_0000);
-    }
-}

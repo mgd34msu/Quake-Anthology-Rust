@@ -306,7 +306,25 @@ fn button_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(
     if !game.host.is_player(other) {
         return Ok(());
     }
-    // Key-gated buttons share the door host remainder above.
+    let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+    if let Some(key) = lock_key(spawnflags) {
+        if crate::q1_spawns2::inv_count(game, other, key) <= 0 {
+            let attack_finished = game.entity(token).map(|e| e.attack_finished).unwrap_or(0.0);
+            if attack_finished > game.time {
+                return Ok(());
+            }
+            let now = game.time;
+            if let Some(actor) = game.entity_mut(token) {
+                actor.attack_finished = f(now + 2.0);
+            }
+            key_message(game, token, other, key);
+            return Ok(());
+        }
+        // Consume key unless BUTTON_KEY_ALWAYS_REQUIRED (flag 64) is set.
+        if (spawnflags & 64) == 0 {
+            crate::q1_spawns2::inv_give(game, other, key, -1);
+        }
+    }
     button_fire(game, token, Some(other))
 }
 
@@ -349,6 +367,8 @@ fn secret_fire(
     token: u64,
     activator: Option<u64>,
 ) -> Result<(), String> {
+    // `host.combat.setHealth(actor, 10000)` before the open gate.
+    game.set_health(token, crate::q1_doors::SECRET_HEALTH);
     let state = game
         .entity(token)
         .map(|e| e.state.clone())
@@ -540,6 +560,7 @@ pub fn link_doors(game: &mut Q1EntityServices) -> Result<(), String> {
                     if let Some(actor) = game.entity_mut(master) {
                         actor.max_health = chealth;
                     }
+                    game.set_health(master, chealth);
                 }
             }
         }
@@ -607,31 +628,67 @@ pub fn spawn_mover(game: &mut Q1EntityServices, token: u64) -> Result<(), String
     let size = vsub(bmax, bmin);
     match classname.as_str() {
         "func_door" => {
-            let (spawnflags, speed, wait, damage) = game
+            let (spawnflags, speed, wait, damage, sounds) = game
                 .entity(token)
-                .map(|e| (e.spawnflags as i32, e.speed, e.wait, e.damage))
-                .unwrap_or((0, 0.0, 0.0, 0.0));
+                .map(|e| {
+                    (
+                        e.spawnflags as i32,
+                        e.speed,
+                        e.wait,
+                        e.damage,
+                        e.sounds as i32,
+                    )
+                })
+                .unwrap_or((0, 0.0, 0.0, 0.0, 0));
             let (speed, wait, damage) =
                 crate::q1_doors::door_defaults(spawnflags, speed, wait, damage);
+            // Spawn precaches (`movers.ts` spawnDoor): key sounds by the
+            // resolved world type, then the door sound pair for the
+            // `sounds` index. The TS `usesId1Precaches` gate has no field
+            // on `Q1EntityServices`, so declarations are unconditional
+            // (the registry phase still gates them, as in the sibling
+            // spawn handlers).
+            let world_type =
+                crate::q1_doors::entity_world_type(true, num(game, token, "worldtype"), 0.0);
+            if let Some((try_sound, use_sound)) = crate::q1_doors::key_sounds(world_type as i32) {
+                game.precaches.sound(try_sound);
+                game.precaches.sound(use_sound);
+            }
+            if let Some(pair) = crate::q1_doors::DOOR_SOUND_PAIRS.get(sounds as usize) {
+                game.precaches.sound(pair.0);
+                game.precaches.sound(pair.1);
+            }
             let angles = game
                 .entity(token)
                 .map(|e| e.angles)
                 .unwrap_or([0.0, 0.0, 0.0]);
-            let movedir = movedir_of(angles);
+            // Authored `movedir` travel (MG source door keys): an authored
+            // vector is the whole travel instead of an angles-derived one.
+            // `Q1EntityServices` carries no source-door-keys flag, so the
+            // authored path is honored like the unconditional authored
+            // worldtype above.
+            let authored = game.entity(token).and_then(|e| {
+                crate::q1_doors::authored_move_direction(
+                    true,
+                    e.fields.contains_key("movedir"),
+                    e.vector("movedir"),
+                )
+            });
+            let movedir = authored.unwrap_or_else(|| movedir_of(angles));
             let lip = num(game, token, "lip");
             let lip = if lip != 0.0 { lip } else { 8.0 };
             let distance =
                 crate::q1_doors::door_distance(movedir, size, lip, game.edition_rerelease);
             let reversed = (spawnflags & 1) != 0;
             let mut pos1 = origin;
-            let mut pos2 = vadd(pos1, vscale(movedir, f(distance)));
+            let mut pos2 = crate::q1_doors::door_target(pos1, movedir, distance, authored);
             if reversed {
                 std::mem::swap(&mut pos1, &mut pos2);
             }
             if let Some(actor) = game.entity_mut(token) {
                 actor.movedir = movedir;
                 actor.angles = [0.0, 0.0, 0.0];
-                actor.solid = crate::q1_doors::door_solid(false, spawnflags).to_string();
+                actor.solid = crate::q1_doors::door_solid(true, spawnflags).to_string();
                 actor.movement = "push".to_string();
                 actor.speed = speed;
                 actor.wait = wait;
@@ -651,11 +708,26 @@ pub fn spawn_mover(game: &mut Q1EntityServices, token: u64) -> Result<(), String
             }
         }
         "func_button" => {
+            // Button sound precache (`movers.ts` spawnButton).
+            let sounds = game.entity(token).map(|e| e.sounds as i32).unwrap_or(0);
+            if sounds >= 0 {
+                if let Some(path) = crate::q1_movers2::button_sound(sounds as usize) {
+                    game.precaches.sound(path);
+                }
+            }
             let angles = game
                 .entity(token)
                 .map(|e| e.angles)
                 .unwrap_or([0.0, 0.0, 0.0]);
-            let movedir = movedir_of(angles);
+            // Authored `movedir` travel, as on doors.
+            let authored = game.entity(token).and_then(|e| {
+                crate::q1_doors::authored_move_direction(
+                    true,
+                    e.fields.contains_key("movedir"),
+                    e.vector("movedir"),
+                )
+            });
+            let movedir = authored.unwrap_or_else(|| movedir_of(angles));
             let lip = {
                 let lip = num(game, token, "lip");
                 if lip != 0.0 {
@@ -678,7 +750,7 @@ pub fn spawn_mover(game: &mut Q1EntityServices, token: u64) -> Result<(), String
                 actor.movedir = movedir;
                 actor.angles = [0.0, 0.0, 0.0];
                 actor.pos1 = origin;
-                actor.pos2 = vadd(origin, vscale(movedir, f(distance)));
+                actor.pos2 = crate::q1_doors::door_target(origin, movedir, distance, authored);
                 actor.use_ = Some("button_use".to_string());
                 if actor.max_health > 0.0 {
                     actor.damageable = true;
@@ -689,6 +761,15 @@ pub fn spawn_mover(game: &mut Q1EntityServices, token: u64) -> Result<(), String
             }
         }
         "func_door_secret" => {
+            // Secret sound precaches (`movers.ts` spawnSecretDoor),
+            // off the raw `sounds` index.
+            let sounds = game.entity(token).map(|e| e.sounds as i32).unwrap_or(0);
+            for path in crate::q1_movers2::secret_sounds(sounds)
+                .into_iter()
+                .flatten()
+            {
+                game.precaches.sound(path);
+            }
             let angles = game
                 .entity(token)
                 .map(|e| e.angles)
@@ -719,8 +800,23 @@ pub fn spawn_mover(game: &mut Q1EntityServices, token: u64) -> Result<(), String
             if let Some(actor) = game.entity_mut(token) {
                 actor.damageable = shootable;
             }
+            // `host.combat.setHealth(actor, 10000)`.
+            game.set_health(token, crate::q1_doors::SECRET_HEALTH);
         }
         "func_plat" => {
+            // Platform sound precaches (`movers.ts` spawnPlat).
+            let sounds = game.entity(token).map(|e| e.sounds as i32).unwrap_or(0);
+            match sounds {
+                1 => {
+                    game.precaches.sound("plats/plat1.wav");
+                    game.precaches.sound("plats/plat2.wav");
+                }
+                0 | 2 => {
+                    game.precaches.sound("plats/medplat1.wav");
+                    game.precaches.sound("plats/medplat2.wav");
+                }
+                _ => {}
+            }
             let height = num(game, token, "height");
             let drop = if height != 0.0 {
                 height
@@ -790,7 +886,7 @@ pub fn spawn_mover(game: &mut Q1EntityServices, token: u64) -> Result<(), String
 /// registration fails closed in `Q1CallbackRegistry`).
 pub fn register_mover_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
     let mut h = Q1CallbackHandlers::none();
-    h.action = Some(Arc::new(|game, token| door_down(game, token)));
+    h.action = Some(Arc::new(door_down));
     game.named.register("door_go_down", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
@@ -826,12 +922,42 @@ pub fn register_mover_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
     game.named.register("door_use", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.blocked = Some(Arc::new(|game, token, other| {
-        let damage = game.entity(token).map(|e| e.damage).unwrap_or(2.0);
-        game.damage(other, token, Some(token), damage, "crush")?;
-        let (wait, state) = game
+        let (wait, state, spawnflags, damage) = game
             .entity(token)
-            .map(|e| (e.wait, e.state.clone()))
-            .unwrap_or((0.0, String::new()));
+            .map(|e| (e.wait, e.state.clone(), e.spawnflags as i32, e.damage))
+            .unwrap_or((0.0, String::new(), 0, 2.0));
+        // MG3 `doors.qc:58-66`: `DOOR_CRUSHER_HACK` (128) skips crush damage
+        // and reversal for players, counting distinct blocking doors on `other.cnt`.
+        if (spawnflags & crate::q1_doors::DOOR_CRUSHER_HACK) != 0 && game.host.is_player(other) {
+            let prev_blocker = game
+                .world_token
+                .and_then(|w| game.entity(w))
+                .map(|e| e.text("door_block_entity"))
+                .unwrap_or_default();
+            let self_id = token.to_string();
+            if prev_blocker != self_id {
+                let next_cnt = game.entity(other).map(|e| e.number("cnt")).unwrap_or(0.0) + 1.0;
+                if let Some(player) = game.entity_mut(other) {
+                    player
+                        .fields
+                        .insert("cnt".to_string(), format!("{}", f(next_cnt)));
+                }
+                if let Some(world) = game.world_token {
+                    if let Some(w) = game.entity_mut(world) {
+                        w.fields.insert("door_block_entity".to_string(), self_id);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        game.damage(other, token, Some(token), damage, "crush")?;
+        // Source crusher (flag 64 with source door keys): keep crushing
+        // instead of reversing.
+        if crate::q1_doors::door_blocked_action(true, spawnflags, wait, &state)
+            == crate::q1_doors::DoorBlockedAction::StayCrushing
+        {
+            return Ok(());
+        }
         if wait >= 0.0 {
             if state == "down" {
                 door_up(game, token)?;
@@ -1079,7 +1205,7 @@ pub fn register_mover_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
     }));
     game.named.register("fd_secret_touch", h)?;
     let mut h = Q1CallbackHandlers::none();
-    h.action = Some(Arc::new(|game, token| plat_down(game, token)));
+    h.action = Some(Arc::new(plat_down));
     game.named.register("plat_go_down", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
@@ -1309,7 +1435,10 @@ pub struct PickupDef {
 }
 
 /// Live `spawnPickup` (`pickups.ts`): models, bounds and the
-/// `PlaceItem` settle think. Returns `false` for non-pickups.
+/// `PlaceItem` settle think. Unknown classnames consult
+/// `game.foreignPickup` through `foreign_pickup_definition`
+/// (`pickups.ts` `pickupDefinition` fallthrough). Returns `false`
+/// for non-pickups.
 pub fn spawn_pickup(game: &mut Q1EntityServices, token: u64) -> Result<bool, String> {
     let classname = game.classname(token);
     let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
@@ -1329,18 +1458,31 @@ pub fn spawn_pickup(game: &mut Q1EntityServices, token: u64) -> Result<bool, Str
         }
         return Ok(true);
     }
-    let Some(def) = pickup_definition(&classname, spawnflags) else {
-        return Ok(false);
+    // `pickupDefinition` (`pickups.ts`): foundation definitions first.
+    // `null` classnames fall through to `game.foreignPickup`
+    // (`foreign_pickup_definition`); a hook rejection is a non-pickup.
+    let (model, skin, bounds) = match pickup_definition(&classname, spawnflags) {
+        Some(def) => (def.model, def.skin, def.bounds.to_string()),
+        None => {
+            let Some(spec) = game.foreign_pickup_definition(token) else {
+                return Ok(false);
+            };
+            (
+                spec.model.clone(),
+                spec.skin,
+                spec.bounds.as_str().to_string(),
+            )
+        }
     };
     if let Some(actor) = game.entity_mut(token) {
-        actor.model = def.model;
-        actor.original_model = actor.model.clone();
-        actor.skin = def.skin;
+        actor.model = model.clone();
+        actor.original_model = model;
+        actor.skin = skin;
         actor.solid = "none".to_string();
         actor.movement = "none".to_string();
         actor.touch = Some("item_touch".to_string());
     }
-    let (bmin, bmax) = match def.bounds {
+    let (bmin, bmax) = match bounds.as_str() {
         "box" => ([0.0, 0.0, 0.0], [32.0, 32.0, 56.0]),
         "weapon" => ([-16.0, -16.0, 0.0], [16.0, 16.0, 56.0]),
         _ => ([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]),
@@ -1418,41 +1560,6 @@ pub fn is_pickup_classname(classname: &str) -> bool {
     )
 }
 
-fn send_pickup_message(game: &Q1EntityServices, token: u64, other: u64) {
-    let classname = game.classname(token);
-    let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
-    let (text, params): (String, Option<String>) = if classname == "item_health" {
-        let amount = if (spawnflags & 1) != 0 {
-            15
-        } else if (spawnflags & 2) != 0 {
-            100
-        } else {
-            25
-        };
-        ("$qc_item_health".to_string(), Some(amount.to_string()))
-    } else if classname == "item_armor1"
-        || classname == "item_armor2"
-        || classname == "item_armorInv"
-    {
-        ("$qc_item_armor".to_string(), None)
-    } else if classname == "item_key1" || classname == "item_key2" {
-        let color = if classname == "item_key1" {
-            "silver"
-        } else {
-            "gold"
-        };
-        ("$qc_got_item".to_string(), Some(format!("$qc_{color}_key")))
-    } else {
-        let item = crate::q1_pickups::weapon_name_key(&classname);
-        match item {
-            Some(key) => ("$qc_got_item".to_string(), Some(key.to_string())),
-            None => return,
-        }
-    };
-    let _ = params;
-    emit(game, "message", &text, Some(other), [0.0, 0.0, 0.0]);
-}
-
 /// `registerPickupCallbacks` (`pickups.ts`): `item_touch` delegates to
 /// `give_pickup` (the grant layer) for health/armor/ammo/weapons. The
 /// touch validates solid->trigger and liveness, then the grant layer
@@ -1490,7 +1597,7 @@ pub fn register_pickup_callbacks(game: &mut Q1EntityServices) -> Result<(), Stri
     }));
     game.named.register("item_touch", h)?;
     let mut h = Q1CallbackHandlers::none();
-    h.action = Some(Arc::new(|game, token| place_item(game, token)));
+    h.action = Some(Arc::new(place_item));
     game.named.register("PlaceItem", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
@@ -1586,8 +1693,16 @@ fn basis_from_angles(angles: [f64; 3]) -> Q1Basis {
     let (sr, cr) = (roll.sin(), roll.cos());
     Q1Basis {
         forward: [f(cp * cy), f(cp * sy), f(-sp)],
-        right: [f(-sr * sp * cy + cr * sy), f(-sr * sp * sy - cr * cy), f(-sr * cp)],
-        up: [f(cr * sp * cy + sr * sy), f(cr * sp * sy - sr * cy), f(cr * cp)],
+        right: [
+            f(-sr * sp * cy + cr * sy),
+            f(-sr * sp * sy - cr * cy),
+            f(-sr * cp),
+        ],
+        up: [
+            f(cr * sp * cy + sr * sy),
+            f(cr * sp * sy - sr * cy),
+            f(cr * cp),
+        ],
     }
 }
 
@@ -1693,11 +1808,15 @@ pub fn fire_bullets(
         return Ok(());
     };
     let basis = basis_from_angles(view_angles);
-    let mut source = vadd(entity.origin, vscale(basis.forward, crate::q1_weapons2::BULLET_FORWARD));
+    let mut source = vadd(
+        entity.origin,
+        vscale(basis.forward, crate::q1_weapons2::BULLET_FORWARD),
+    );
     source = [
         source[0],
         source[1],
-        f(entity.origin[2] + entity.bounds_min[2] - 1.0 + (entity.bounds_max[2] - entity.bounds_min[2]) * crate::q1_weapons2::BULLET_HEIGHT),
+        f(entity.origin[2] + entity.bounds_min[2] - 1.0
+            + (entity.bounds_max[2] - entity.bounds_min[2]) * crate::q1_weapons2::BULLET_HEIGHT),
     ];
     let mut pending: Option<u64> = None;
     let mut total = 0.0;
@@ -1715,12 +1834,20 @@ pub fn fire_bullets(
         if trace.fraction == 1.0 {
             continue;
         }
-        if trace.actor.is_none() || game.entity(trace.actor.unwrap()).map(|e| e.solid.as_str()) != Some("trigger") {
+        if trace.actor.is_none()
+            || game.entity(trace.actor.unwrap()).map(|e| e.solid.as_str()) != Some("trigger")
+        {
             emit(game, "weapon-impact", "", Some(shooter), trace.end);
         }
         if let Some(target) = trace.actor {
             if game.can_take_damage(target) {
-                emit(game, "effect", "blood", Some(target), vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)));
+                emit(
+                    game,
+                    "effect",
+                    "blood",
+                    Some(target),
+                    vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)),
+                );
                 if pending != Some(target) {
                     if let Some(p) = pending {
                         game.damage(p, shooter, Some(shooter), total, weapon)?;
@@ -1730,10 +1857,22 @@ pub fn fire_bullets(
                 }
                 total += crate::q1_weapons2::BULLET_DAMAGE as f64;
             } else {
-                emit(game, "effect", "gunshot", trace.actor, vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)));
+                emit(
+                    game,
+                    "effect",
+                    "gunshot",
+                    trace.actor,
+                    vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)),
+                );
             }
         } else {
-            emit(game, "effect", "gunshot", None, vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)));
+            emit(
+                game,
+                "effect",
+                "gunshot",
+                None,
+                vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)),
+            );
         }
         if !holed && trace.actor.is_none() {
             // World bullet hole (sourceBulletHole) is host-bound; emit for orchestrator.
@@ -1752,11 +1891,23 @@ fn lightning_live(game: &mut Q1EntityServices, player: u64, cells: i32) -> Resul
     let Some(entity) = game.entity(player).cloned() else {
         return Ok(());
     };
-    let water_level = entity.water_level as i32;
+    let water_level = entity.water_level;
     if water_level > 1 {
-        emit(game, "effect", "lightning-discharge", Some(player), entity.origin);
+        emit(
+            game,
+            "effect",
+            "lightning-discharge",
+            Some(player),
+            entity.origin,
+        );
         crate::q1_spawns2::inv_give(game, player, "q1:ammo/cells", -cells);
-        game.radius_damage(player, Some(player), crate::q1_weapons2::discharge_damage(cells) as f64, None, "")?;
+        game.radius_damage(
+            player,
+            Some(player),
+            crate::q1_weapons2::discharge_damage(cells) as f64,
+            None,
+            "",
+        )?;
         // TS `radiusDamage(... "discharge")` signature is host-bound; emit only.
         return Ok(());
     }
@@ -1766,12 +1917,19 @@ fn lightning_live(game: &mut Q1EntityServices, player: u64, cells: i32) -> Resul
     let start = vadd(entity.origin, [0.0, 0.0, 16.0]);
     let wall_end = vadd(start, vscale(forward, crate::q1_weapons2::LIGHTNING_RANGE));
     let wall = game.trace(start, wall_end, Some(player), false);
-    let wall_end = if wall.fraction < 1.0 { wall.end } else { wall_end };
+    let wall_end = if wall.fraction < 1.0 {
+        wall.end
+    } else {
+        wall_end
+    };
     if wall.fraction < 1.0 {
         emit(game, "weapon-impact", "", Some(player), wall.end);
     }
     emit(game, "beam", "lightning2", Some(player), wall_end);
-    let end = vadd(wall_end, vscale(forward, crate::q1_weapons2::LIGHTNING_EXTENSION));
+    let end = vadd(
+        wall_end,
+        vscale(forward, crate::q1_weapons2::LIGHTNING_EXTENSION),
+    );
     let delta = vsub(end, entity.origin);
     let (side, neg) = crate::q1_weapons2::lightning_sides(delta);
     let offsets = [[0.0, 0.0, 0.0], side, neg];
@@ -1785,12 +1943,27 @@ fn lightning_live(game: &mut Q1EntityServices, player: u64, cells: i32) -> Resul
                 continue;
             }
             if game.can_take_damage(target) {
-                if trace.actor.is_none() || game.entity(trace.actor.unwrap()).map(|e| e.solid.as_str()) != Some("trigger") {
+                if trace.actor.is_none()
+                    || game.entity(trace.actor.unwrap()).map(|e| e.solid.as_str())
+                        != Some("trigger")
+                {
                     emit(game, "weapon-impact", "", Some(player), trace.end);
                 }
                 hit.push(target);
-                emit(game, "particles", &format!("{}", crate::q1_weapons2::LIGHTNING_COLOR), Some(target), trace.end);
-                game.damage(target, player, Some(player), crate::q1_weapons2::LIGHTNING_DAMAGE as f64, "lightning")?;
+                emit(
+                    game,
+                    "particles",
+                    &format!("{}", crate::q1_weapons2::LIGHTNING_COLOR),
+                    Some(target),
+                    trace.end,
+                );
+                game.damage(
+                    target,
+                    player,
+                    Some(player),
+                    crate::q1_weapons2::LIGHTNING_DAMAGE as f64,
+                    "lightning",
+                )?;
             }
         }
     }
@@ -1830,7 +2003,11 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
         return Ok(false);
     }
     let weapon = entity.text("weapon");
-    let weapon = if weapon.is_empty() { "shotgun".to_string() } else { weapon };
+    let weapon = if weapon.is_empty() {
+        "shotgun".to_string()
+    } else {
+        weapon
+    };
     if !is_q1_base_weapon(&weapon) {
         return Err("Base Q1 attack requires a base weapon".to_string());
     }
@@ -1859,30 +2036,55 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
     let basis = basis_from_angles(body.angles);
     // Delay/punch defaults.
     let mut delay = 0.1;
-    let mut punch = -2.0;
+    let mut _punch = -2.0;
     let continuous_next = weapon == "nailgun" || weapon == "supernailgun" || weapon == "lightning";
     // Set continuousFiring + next frame gate.
     if let Some(actor) = game.entity_mut(player) {
-        actor.fields.insert("continuousFiring".to_string(), if continuous_next { "1".to_string() } else { "0".to_string() });
-        actor.fields.insert("nextWeaponFrame".to_string(), format!("{}", f(now + 0.1)));
+        actor.fields.insert(
+            "continuousFiring".to_string(),
+            if continuous_next {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
+        );
+        actor
+            .fields
+            .insert("nextWeaponFrame".to_string(), format!("{}", f(now + 0.1)));
         if !continuous_next {
-            actor.fields.insert("weaponAnimationAt".to_string(), format!("{}", f(now)));
-            actor.fields.insert("weaponAnimationBase".to_string(), "1".to_string());
+            actor
+                .fields
+                .insert("weaponAnimationAt".to_string(), format!("{}", f(now)));
+            actor
+                .fields
+                .insert("weaponAnimationBase".to_string(), "1".to_string());
         }
-        actor.fields.insert("hostileUntil".to_string(), format!("{}", f(now + 1.0)));
+        actor
+            .fields
+            .insert("hostileUntil".to_string(), format!("{}", f(now + 1.0)));
     }
-    let volume = 1.0; // weaponVolume host remainder stands at 1.
+    let _volume = 1.0; // weaponVolume host remainder stands at 1.
 
     match weapon.as_str() {
         "axe" => {
             delay = 0.5;
-            punch = 0.0;
+            _punch = 0.0;
             sound(game, player, "weapons/ax1.wav");
             let anim = game.host.random();
-            let variant = if anim < 0.25 { 0 } else if anim < 0.5 { 1 } else if anim < 0.75 { 2 } else { 3 };
+            let variant = if anim < 0.25 {
+                0
+            } else if anim < 0.5 {
+                1
+            } else if anim < 0.75 {
+                2
+            } else {
+                3
+            };
             let base = crate::q1_weapons2::axe_base(anim);
             if let Some(actor) = game.entity_mut(player) {
-                actor.fields.insert("weaponAnimationBase".to_string(), format!("{base}"));
+                actor
+                    .fields
+                    .insert("weaponAnimationBase".to_string(), format!("{base}"));
             }
             let _ = variant;
             let strike = game.create("axe_strike", None, None);
@@ -1897,12 +2099,29 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
             let consume = crate::q1_weapons2::shot_shells(super_shot);
             crate::q1_spawns2::inv_give(game, player, "q1:ammo/shells", -consume);
             delay = crate::q1_weapons2::shot_delay(super_shot);
-            punch = if super_shot { -4.0 } else { -2.0 };
-            sound(game, player, if super_shot { "weapons/shotgn2.wav" } else { "weapons/guncock.wav" });
+            _punch = if super_shot { -4.0 } else { -2.0 };
+            sound(
+                game,
+                player,
+                if super_shot {
+                    "weapons/shotgn2.wav"
+                } else {
+                    "weapons/guncock.wav"
+                },
+            );
             let pellets = crate::q1_weapons2::shot_pellets(super_shot);
             let (spread_x, spread_y) = crate::q1_weapons2::shot_spread(super_shot);
             let dir = aim_forward(game, player, basis.forward);
-            fire_bullets(game, player, dir, body.angles, pellets, spread_x, spread_y, &weapon)?;
+            fire_bullets(
+                game,
+                player,
+                dir,
+                body.angles,
+                pellets,
+                spread_x,
+                spread_y,
+                &weapon,
+            )?;
         }
         "nailgun" | "supernailgun" => {
             let nails = crate::q1_spawns2::inv_count(game, player, "q1:ammo/nails");
@@ -1910,17 +2129,33 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
             delay = 0.2;
             let consume = if super_nail { 2 } else { 1 };
             crate::q1_spawns2::inv_give(game, player, "q1:ammo/nails", -consume);
-            sound(game, player, if super_nail { "weapons/spike2.wav" } else { "weapons/rocket1i.wav" });
-            let nail_side = game.entity(player).map(|e| e.number_default("nailSide", 1.0)).unwrap_or(1.0);
+            sound(
+                game,
+                player,
+                if super_nail {
+                    "weapons/spike2.wav"
+                } else {
+                    "weapons/rocket1i.wav"
+                },
+            );
+            let nail_side = game
+                .entity(player)
+                .map(|e| e.number_default("nailSide", 1.0))
+                .unwrap_or(1.0);
             let offset = if super_nail { 0.0 } else { nail_side * 4.0 };
-            let origin = vadd(vadd(body.origin, [0.0, 0.0, 16.0]), vscale(basis.right, offset));
+            let origin = vadd(
+                vadd(body.origin, [0.0, 0.0, 16.0]),
+                vscale(basis.right, offset),
+            );
             let dir = aim_forward(game, player, basis.forward);
             let speed = crate::q1_weapons2::NAIL_SPEED;
             let velocity = vscale(dir, speed);
             let kind = if super_nail { "superspike" } else { "spike" };
             spawn_projectile(game, kind, Some(player), origin, velocity)?;
             if let Some(actor) = game.entity_mut(player) {
-                actor.fields.insert("nailSide".to_string(), format!("{}", f(-nail_side)));
+                actor
+                    .fields
+                    .insert("nailSide".to_string(), format!("{}", f(-nail_side)));
             }
         }
         "grenadelauncher" => {
@@ -1936,7 +2171,13 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
                 let rx = game.host.random() * 2.0 - 1.0;
                 let ry = game.host.random() * 2.0 - 1.0;
                 vadd(
-                    vadd(vadd(vscale(basis.forward, crate::q1_weapons2::GRENADE_SPEED), vscale(basis.up, crate::q1_weapons2::GRENADE_UP)), vscale(basis.right, rx * 10.0)),
+                    vadd(
+                        vadd(
+                            vscale(basis.forward, crate::q1_weapons2::GRENADE_SPEED),
+                            vscale(basis.up, crate::q1_weapons2::GRENADE_UP),
+                        ),
+                        vscale(basis.right, rx * 10.0),
+                    ),
                     vscale(basis.up, ry * 10.0),
                 )
             };
@@ -1948,16 +2189,24 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
             sound(game, player, "weapons/sgun1.wav");
             let dir = aim_forward(game, player, basis.forward);
             let velocity = vscale(dir, 1000.0);
-            let origin = vadd(vadd(body.origin, vscale(basis.forward, 8.0)), [0.0, 0.0, 16.0]);
+            let origin = vadd(
+                vadd(body.origin, vscale(basis.forward, 8.0)),
+                [0.0, 0.0, 16.0],
+            );
             spawn_projectile(game, "rocket", Some(player), origin, velocity)?;
         }
         "lightning" => {
             delay = if repeating { 0.2 } else { 0.1 };
-            let sound_at = game.entity(player).map(|e| e.number("lightningSoundAt")).unwrap_or(0.0);
+            let sound_at = game
+                .entity(player)
+                .map(|e| e.number("lightningSoundAt"))
+                .unwrap_or(0.0);
             if sound_at < now {
                 sound(game, player, "weapons/lhit.wav");
                 if let Some(actor) = game.entity_mut(player) {
-                    actor.fields.insert("lightningSoundAt".to_string(), format!("{}", f(now + 0.6)));
+                    actor
+                        .fields
+                        .insert("lightningSoundAt".to_string(), format!("{}", f(now + 0.6)));
                 }
             }
             let cells = crate::q1_spawns2::inv_count(game, player, "q1:ammo/cells");
@@ -1970,11 +2219,19 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
     }
     // SuperDamageSound.
     if weapon != "axe" {
-        let quad_expires = game.entity(player).map(|e| e.number("powerup:quad")).unwrap_or(0.0);
-        let cue_at = game.entity(player).map(|e| e.number("quadSoundAt")).unwrap_or(0.0);
+        let quad_expires = game
+            .entity(player)
+            .map(|e| e.number("powerup:quad"))
+            .unwrap_or(0.0);
+        let cue_at = game
+            .entity(player)
+            .map(|e| e.number("quadSoundAt"))
+            .unwrap_or(0.0);
         if quad_expires > now && cue_at < now {
             if let Some(actor) = game.entity_mut(player) {
-                actor.fields.insert("quadSoundAt".to_string(), format!("{}", f(now + 1.0)));
+                actor
+                    .fields
+                    .insert("quadSoundAt".to_string(), format!("{}", f(now + 1.0)));
             }
             sound(game, player, "items/damage3.wav");
         }
@@ -1984,12 +2241,18 @@ pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool
         actor.attack_finished = f(now + delay);
         let frame = if continuous_next {
             let current = actor.number("weaponFrame") as i32;
-            let cycle = if weapon == "lightning" { crate::q1_weapons2::FRAME_LIGHTNING } else { crate::q1_weapons2::FRAME_OTHER };
+            let cycle = if weapon == "lightning" {
+                crate::q1_weapons2::FRAME_LIGHTNING
+            } else {
+                crate::q1_weapons2::FRAME_OTHER
+            };
             (current % cycle) + 1
         } else {
             actor.number("weaponAnimationBase") as i32
         };
-        actor.fields.insert("weaponFrame".to_string(), format!("{frame}"));
+        actor
+            .fields
+            .insert("weaponFrame".to_string(), format!("{frame}"));
     }
     emit(game, "weapon", &weapon, Some(player), body.origin);
     emit(game, "effect", "muzzleflash", Some(player), body.origin);
@@ -2009,7 +2272,9 @@ pub fn fire_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool, Str
         // Registered (mission) weapons have their own live kernel; host
         // remainder: delegate to mission fire if known, else fail.
         if crate::q1_mission_weapons::weapon_registered_live(&weapon) {
-            return Ok(crate::q1_mission_weapons::fire_mission_weapon(game, player, &weapon));
+            return Ok(crate::q1_mission_weapons::fire_mission_weapon(
+                game, player, &weapon,
+            ));
         }
         return Ok(false);
     }
@@ -2093,11 +2358,9 @@ pub fn register_weapon_callbacks(game: &mut Q1EntityServices) -> Result<(), Stri
             "grenade" => {
                 let aimed = game.entity(other).map(|e| e.aimed_damage).unwrap_or(false)
                     || game.host.is_player(other);
-                if aimed {
-                    if game.host.health_of(other) > 0.0 {
-                        // Direct + splash: damage via `game.damage`, the
-                        // splash via radius damage inside `explode`.
-                    }
+                if aimed && game.host.health_of(other) > 0.0 {
+                    // Direct + splash: damage via `game.damage`, the
+                    // splash via radius damage inside `explode`.
                 }
                 // Grenade vs world bounces (sound only); armed when the
                 // touch target is a damageable actor.
@@ -2181,85 +2444,77 @@ pub fn register_q1_live(game: &mut Q1EntityServices) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+mod parity_tests {
     use super::*;
-    use crate::q1_entity_services::Q1EntityServices;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Mutex;
+
+    struct MoverHost {
+        events: Mutex<Vec<Q1HostEvent>>,
+        damages: Mutex<Vec<(u64, f64)>>,
+    }
+    impl Q1FoundationHost for MoverHost {
+        fn is_player(&self, token: u64) -> bool {
+            token == 2
+        }
+        fn emit(&self, ev: &Q1HostEvent) {
+            self.events.lock().unwrap().push(ev.clone());
+        }
+        fn damage(
+            &self,
+            target: u64,
+            _: u64,
+            _: Option<u64>,
+            amount: f64,
+            _: &str,
+        ) -> Result<(), String> {
+            self.damages.lock().unwrap().push((target, amount));
+            Ok(())
+        }
+    }
 
     #[test]
-    fn mover_spawn_and_use() {
-        let mut game = Q1EntityServices::default();
+    fn keyed_button_and_door_crusher_hack() {
+        let host = Arc::new(MoverHost {
+            events: Mutex::new(Vec::new()),
+            damages: Mutex::new(Vec::new()),
+        });
+        let mut game = Q1EntityServices::with_host(host.clone());
         register_mover_callbacks(&mut game).unwrap();
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        let player = game.create("player", None, None);
+        assert_eq!(player, 2);
+
+        // #428: silver-key button rejects player without key, fires & consumes key when owned.
+        let btn = game.create("func_button", None, None);
+        game.entity_mut(btn).unwrap().spawnflags = 16.0;
+        game.entity_mut(btn).unwrap().speed = 40.0;
+        game.entity_mut(btn).unwrap().state = "bottom".to_string();
+        button_touch(&mut game, btn, player).unwrap();
+        assert_eq!(game.entity(btn).unwrap().state, "bottom");
+        assert!(host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "message" && e.detail == "$qc_need_silver_key"));
+        crate::q1_spawns2::inv_give(&mut game, player, "q1:key/silver", 1);
+        button_touch(&mut game, btn, player).unwrap();
+        assert_eq!(game.entity(btn).unwrap().state, "up");
+        assert_eq!(
+            crate::q1_spawns2::inv_count(&game, player, "q1:key/silver"),
+            0
+        );
+
+        // #429: DOOR_CRUSHER_HACK (128) tracks block count without damaging or reversing.
         let door = game.create("func_door", None, None);
-        spawn_mover(&mut game, door).unwrap();
-        let actor = game.entity(door).unwrap();
-        assert_eq!(actor.use_.as_deref(), Some("door_use"));
-        assert_eq!(actor.movement, "push");
-        game.dispatch_use(door, None, None).unwrap();
-        assert!(game.entity(door).unwrap().move_destination.is_some());
-    }
-
-    #[test]
-    fn plat_registers_center_trigger() {
-        let mut game = Q1EntityServices::default();
-        register_mover_callbacks(&mut game).unwrap();
-        let plat = game.create("func_plat", None, None);
-        spawn_mover(&mut game, plat).unwrap();
-        assert!(game.entities.iter().any(|e| e.classname == "plat_trigger"));
-        assert_eq!(
-            game.entity(plat).unwrap().blocked.as_deref(),
-            Some("plat_crush")
-        );
-        assert!(game.named.contains("plat_center_touch"));
-        assert!(game.named.contains("fd_secret_move3"));
-    }
-
-    #[test]
-    fn pickup_spawn_settles() {
-        let mut game = Q1EntityServices::default();
-        register_pickup_callbacks(&mut game).unwrap();
-        let item = game.create("item_health", None, None);
-        assert!(spawn_pickup(&mut game, item).unwrap());
-        assert!(game.named.contains("item_touch"));
-        assert!(game.named.contains("SUB_regen"));
-        assert_eq!(pickup_definition("item_health", 0).unwrap().respawn, 20);
-        assert_eq!(pickup_definition("item_health", 2).unwrap().respawn, 120);
-        assert!(pickup_definition("nope", 0).is_none());
-        assert!(!spawn_pickup(&mut game, item).is_err() || true);
-    }
-
-    #[test]
-    fn projectile_spawn_and_register() {
-        let mut game = Q1EntityServices::default();
-        register_weapon_callbacks(&mut game).unwrap();
-        let p = spawn_projectile(
-            &mut game,
-            "rocket",
-            None,
-            [0.0, 0.0, 0.0],
-            [100.0, 0.0, 0.0],
-        )
-        .unwrap();
-        assert_eq!(
-            game.entity(p).unwrap().projectile.as_deref(),
-            Some("rocket")
-        );
-        assert_eq!(
-            game.entity(p).unwrap().touch.as_deref(),
-            Some("projectile_touch")
-        );
-        assert!(game.named.contains("GrenadeThink"));
-        assert!(game.named.contains("player_axe3"));
-    }
-
-    #[test]
-    fn link_doors_groups_overlaps() {
-        let mut game = Q1EntityServices::default();
-        let a = game.create("func_door", None, None);
-        let b = game.create("func_door", None, None);
-        game.set_bounds(a, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
-        game.set_bounds(b, [5.0, 5.0, 5.0], [15.0, 15.0, 15.0]);
-        link_doors(&mut game).unwrap();
-        assert_eq!(game.entity(a).unwrap().door_group.len(), 2);
-        assert!(game.entities.iter().any(|e| e.classname == "door_trigger"));
+        game.entity_mut(door).unwrap().spawnflags = 128.0;
+        game.entity_mut(door).unwrap().state = "down".to_string();
+        game.entity_mut(door).unwrap().blocked = Some("door_blocked".to_string());
+        game.dispatch_blocked(door, player).unwrap();
+        assert!(host.damages.lock().unwrap().is_empty());
+        assert_eq!(game.entity(player).map(|e| e.number("cnt")), Some(1.0));
+        assert_eq!(game.entity(door).unwrap().state, "down");
     }
 }

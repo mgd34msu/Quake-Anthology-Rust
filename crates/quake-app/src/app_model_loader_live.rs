@@ -39,8 +39,8 @@ use quake_contracts::scene::{
 use quake_formats::indexed::decode_qpic;
 use quake_formats::md3::parse_md3;
 use quake_formats::md3_replacements::{
-    md2_replacement_skins, md5_paths_for, q1_mesh_skin_groups, q1_md5_animation_timing,
-    Q1SkinKind, Q1TimedSkin,
+    md2_replacement_skins, md5_paths_for, q1_md5_animation_timing, q1_mesh_skin_groups, Q1SkinKind,
+    Q1TimedSkin,
 };
 use quake_formats::md3_scene::{to_scene_md3, DecodedSceneMd3};
 use quake_formats::md5::{
@@ -136,7 +136,10 @@ impl ApplicationDecodedModel {
 
 /// Decode `.md3` through the scene reshape, everything else through the
 /// Q1/Q2 model dispatch (the `loadApplicationModel` decode leg).
-pub fn decode_application_model(path: &str, bytes: &[u8]) -> Result<ApplicationDecodedModel, String> {
+pub fn decode_application_model(
+    path: &str,
+    bytes: &[u8],
+) -> Result<ApplicationDecodedModel, String> {
     if path.to_lowercase().ends_with(".md3") {
         let parsed = parse_md3(bytes, path).map_err(|e| e.to_string())?;
         let source_model = quake_formats::md3::Md3Model {
@@ -281,9 +284,9 @@ impl From<quake_formats::md3_replacements::ReplacementAnimationTiming> for Q1Rep
             quake_formats::md3_replacements::ReplacementAnimationTiming::EntityFrame => {
                 Q1ReplacementTiming::EntityFrame
             }
-            quake_formats::md3_replacements::ReplacementAnimationTiming::ElapsedTime { frame_rate } => {
-                Q1ReplacementTiming::ElapsedTime { frame_rate }
-            }
+            quake_formats::md3_replacements::ReplacementAnimationTiming::ElapsedTime {
+                frame_rate,
+            } => Q1ReplacementTiming::ElapsedTime { frame_rate },
         }
     }
 }
@@ -300,8 +303,12 @@ pub struct Q2ReplacementSkinSelection {
 /// Replacement skin selection discriminator (`Md5Model.skinSelection`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReplacementSkinSelection {
-    Q1 { selection: Q1ReplacementSkinSelection },
-    Q2 { selection: Q2ReplacementSkinSelection },
+    Q1 {
+        selection: Q1ReplacementSkinSelection,
+    },
+    Q2 {
+        selection: Q2ReplacementSkinSelection,
+    },
     MeshShaders,
 }
 
@@ -367,7 +374,11 @@ pub fn q1_replacement<M: ModelMounts, T: ModelTextures>(
     else {
         return Ok(None);
     };
-    let shaders: Vec<String> = mesh_file.meshes.iter().map(|mesh| mesh.shader.clone()).collect();
+    let shaders: Vec<String> = mesh_file
+        .meshes
+        .iter()
+        .map(|mesh| mesh.shader.clone())
+        .collect();
     let meshes = mesh_file.meshes.clone();
     // RangeError leg (mesh/animation joint counts differ) keeps the MDL.
     let Ok(decoded) = create_md5_model(mesh_file, parsed_anim) else {
@@ -422,7 +433,9 @@ pub fn q1_replacement<M: ModelMounts, T: ModelTextures>(
         if decode_qpic(&skin.bytes, &sidecar_path).is_err() {
             return Ok(None);
         }
-        provider.textures.load(&sidecar_path, GameFamily::Q1, "skin")?;
+        provider
+            .textures
+            .load(&sidecar_path, GameFamily::Q1, "skin")?;
     }
     Ok(Some(ModelReplacement {
         resource: mesh.reference,
@@ -579,7 +592,10 @@ pub struct ApplicationModelVariants {
 
 impl ApplicationModelVariants {
     /// Open variants for one Q1 alias resource.
-    pub fn new_q1(resource: ResolvedResourceReference, alias: &quake_formats::mdl::Q1AliasModel) -> Self {
+    pub fn new_q1(
+        resource: ResolvedResourceReference,
+        alias: &quake_formats::mdl::Q1AliasModel,
+    ) -> Self {
         Self {
             resource,
             native: NativeAlias::Q1(alias.clone()),
@@ -588,7 +604,10 @@ impl ApplicationModelVariants {
     }
 
     /// Open variants for one Q2 alias resource.
-    pub fn new_q2(resource: ResolvedResourceReference, alias: &quake_formats::md2::Q2AliasModel) -> Self {
+    pub fn new_q2(
+        resource: ResolvedResourceReference,
+        alias: &quake_formats::md2::Q2AliasModel,
+    ) -> Self {
         Self {
             resource,
             native: NativeAlias::Q2(alias.clone()),
@@ -597,7 +616,10 @@ impl ApplicationModelVariants {
     }
 
     /// Open variants from a decoded model; `None` for non-alias models.
-    pub fn from_decoded(resource: ResolvedResourceReference, model: &ApplicationDecodedModel) -> Option<Self> {
+    pub fn from_decoded(
+        resource: ResolvedResourceReference,
+        model: &ApplicationDecodedModel,
+    ) -> Option<Self> {
         match model {
             ApplicationDecodedModel::Q1Alias(alias) => Some(Self::new_q1(resource, alias)),
             ApplicationDecodedModel::Q2Alias(alias) => Some(Self::new_q2(resource, alias)),
@@ -606,10 +628,17 @@ impl ApplicationModelVariants {
     }
 
     /// Open variants from a format model dispatch.
-    pub fn from_q12(resource: ResolvedResourceReference, model: &quake_formats::q12_model::Q12Model) -> Option<Self> {
+    pub fn from_q12(
+        resource: ResolvedResourceReference,
+        model: &quake_formats::q12_model::Q12Model,
+    ) -> Option<Self> {
         match model {
-            quake_formats::q12_model::Q12Model::Q1Alias(alias) => Some(Self::new_q1(resource, alias)),
-            quake_formats::q12_model::Q12Model::Q2Alias(alias) => Some(Self::new_q2(resource, alias)),
+            quake_formats::q12_model::Q12Model::Q1Alias(alias) => {
+                Some(Self::new_q1(resource, alias))
+            }
+            quake_formats::q12_model::Q12Model::Q2Alias(alias) => {
+                Some(Self::new_q2(resource, alias))
+            }
             _ => None,
         }
     }
@@ -711,7 +740,8 @@ pub fn load_application_model<M: ModelMounts, T: ModelTextures>(
     let path = &asset.reference.requested_path;
     let model = decode_application_model(path, &asset.bytes)?;
     let family = provider.family;
-    let matches_alias = (family == GameFamily::Q1 && matches!(model, ApplicationDecodedModel::Q1Alias(_)))
+    let matches_alias = (family == GameFamily::Q1
+        && matches!(model, ApplicationDecodedModel::Q1Alias(_)))
         || (family == GameFamily::Q2 && matches!(model, ApplicationDecodedModel::Q2Alias(_)));
     if matches_alias {
         let mut variants = ApplicationModelVariants::from_decoded(asset.reference.clone(), &model)
@@ -819,9 +849,9 @@ fn contract_timed<T, U>(
     map: impl Fn(&T) -> U,
 ) -> ContractTimedFrames<U> {
     match timed {
-        quake_formats::q12_common::TimedFrames::Single { frame } => ContractTimedFrames::Single {
-            frame: map(frame),
-        },
+        quake_formats::q12_common::TimedFrames::Single { frame } => {
+            ContractTimedFrames::Single { frame: map(frame) }
+        }
         quake_formats::q12_common::TimedFrames::Group { frames } => ContractTimedFrames::Group {
             frames: frames
                 .iter()
@@ -839,12 +869,22 @@ fn contract_q1_frame(frame: &quake_formats::mdl::Q1AliasFrame) -> ContractQ1Alia
         name: frame.name.clone(),
         bounds: contract_bounds(frame.bounds),
         origin: frame.origin,
-        vertices: frame.vertices.iter().cloned().map(contract_vertex).collect(),
+        vertices: frame
+            .vertices
+            .iter()
+            .cloned()
+            .map(contract_vertex)
+            .collect(),
         compressed_bounds: [
             contract_packed(frame.compressed_bounds[0]),
             contract_packed(frame.compressed_bounds[1]),
         ],
-        compressed_vertices: frame.compressed_vertices.iter().cloned().map(contract_packed).collect(),
+        compressed_vertices: frame
+            .compressed_vertices
+            .iter()
+            .cloned()
+            .map(contract_packed)
+            .collect(),
     }
 }
 
@@ -862,7 +902,11 @@ pub fn contract_q1_alias(alias: &quake_formats::mdl::Q1AliasModel) -> ContractQ1
         size: alias.size,
         skin_width: alias.skin_width as i32,
         skin_height: alias.skin_height as i32,
-        skins: alias.skins.iter().map(|skin| contract_timed(skin, |bytes| bytes.clone())).collect(),
+        skins: alias
+            .skins
+            .iter()
+            .map(|skin| contract_timed(skin, |bytes| bytes.clone()))
+            .collect(),
         texture_coordinates: alias
             .texture_coordinates
             .iter()
@@ -877,7 +921,11 @@ pub fn contract_q1_alias(alias: &quake_formats::mdl::Q1AliasModel) -> ContractQ1
             .iter()
             .map(|tri| Q1AliasTriangle {
                 front: tri.front,
-                vertices: [tri.vertices[0] as i32, tri.vertices[1] as i32, tri.vertices[2] as i32],
+                vertices: [
+                    tri.vertices[0] as i32,
+                    tri.vertices[1] as i32,
+                    tri.vertices[2] as i32,
+                ],
             })
             .collect(),
         frames: alias
@@ -924,8 +972,16 @@ pub fn contract_q2_alias(alias: &quake_formats::md2::Q2AliasModel) -> ContractQ2
             .triangles
             .iter()
             .map(|tri| Q2AliasTriangle {
-                vertices: [tri.vertices[0] as i32, tri.vertices[1] as i32, tri.vertices[2] as i32],
-                tex_coords: [tri.tex_coords[0] as i32, tri.tex_coords[1] as i32, tri.tex_coords[2] as i32],
+                vertices: [
+                    tri.vertices[0] as i32,
+                    tri.vertices[1] as i32,
+                    tri.vertices[2] as i32,
+                ],
+                tex_coords: [
+                    tri.tex_coords[0] as i32,
+                    tri.tex_coords[1] as i32,
+                    tri.tex_coords[2] as i32,
+                ],
             })
             .collect(),
         frames: alias
@@ -935,7 +991,12 @@ pub fn contract_q2_alias(alias: &quake_formats::md2::Q2AliasModel) -> ContractQ2
                 name: frame.name.clone(),
                 bounds: contract_bounds(frame.bounds),
                 origin: frame.origin,
-                vertices: frame.vertices.iter().cloned().map(contract_vertex).collect(),
+                vertices: frame
+                    .vertices
+                    .iter()
+                    .cloned()
+                    .map(contract_vertex)
+                    .collect(),
                 scale: frame.scale,
                 translation: frame.translation,
                 compressed_vertices: frame
@@ -946,7 +1007,11 @@ pub fn contract_q2_alias(alias: &quake_formats::md2::Q2AliasModel) -> ContractQ2
                     .collect(),
             })
             .collect(),
-        gl_commands: alias.gl_commands.iter().map(|value| *value as i32).collect(),
+        gl_commands: alias
+            .gl_commands
+            .iter()
+            .map(|value| *value as i32)
+            .collect(),
     }
 }
 
@@ -1094,11 +1159,9 @@ fn contract_skin_selection(selection: &ReplacementSkinSelection) -> Md5SkinSelec
             flags: selection.flags,
             timing: match selection.timing {
                 Q1ReplacementTiming::EntityFrame => Md5SkinTiming::EntityFrame,
-                Q1ReplacementTiming::ElapsedTime { frame_rate } => {
-                    Md5SkinTiming::ElapsedTime {
-                        frame_rate: frame_rate as i32,
-                    }
-                }
+                Q1ReplacementTiming::ElapsedTime { frame_rate } => Md5SkinTiming::ElapsedTime {
+                    frame_rate: frame_rate as i32,
+                },
             },
         },
         ReplacementSkinSelection::Q2 { selection } => Md5SkinSelection::Q2Md2Replacement {
@@ -1171,7 +1234,9 @@ pub fn contract_md5_model(replacement: &ModelReplacement) -> ContractMd5Model {
 }
 
 /// Strip a resolved reference to the contract replacement surface.
-pub fn stripped_reference(resource: &ResolvedResourceReference) -> ResolvedResourceReferenceStripped {
+pub fn stripped_reference(
+    resource: &ResolvedResourceReference,
+) -> ResolvedResourceReferenceStripped {
     ResolvedResourceReferenceStripped {
         id: resource.id.clone(),
         requested_path: resource.requested_path.clone(),
@@ -1211,6 +1276,8 @@ pub fn contract_decoded_model(loaded: &LoadedApplicationModel) -> ContractDecode
         ApplicationDecodedModel::Q2Sprite(sprite) => {
             ContractDecodedModel::Sprite(SpriteModel::Q2(contract_q2_sprite(sprite)))
         }
-        ApplicationDecodedModel::Q3Md3(model) => ContractDecodedModel::Q3Mesh(contract_q3_mesh(model)),
+        ApplicationDecodedModel::Q3Md3(model) => {
+            ContractDecodedModel::Q3Mesh(contract_q3_mesh(model))
+        }
     }
 }

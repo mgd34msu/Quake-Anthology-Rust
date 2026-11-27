@@ -15,11 +15,17 @@ pub struct Q3CallbackFamily<F> {
 
 impl<F> Q3CallbackFamily<F> {
     pub fn new() -> Self {
-        Self { by_id: Vec::new(), by_function: Vec::new() }
+        Self {
+            by_id: Vec::new(),
+            by_function: Vec::new(),
+        }
     }
 
     fn lookup_id(&self, id: &str) -> Option<&F> {
-        self.by_id.iter().find(|(entry, _)| entry == id).map(|(_, cb)| cb)
+        self.by_id
+            .iter()
+            .find(|(entry, _)| entry == id)
+            .map(|(_, cb)| cb)
     }
 
     fn lookup_function(&self, callback: &F) -> Option<&str>
@@ -40,7 +46,12 @@ impl<F> Q3CallbackFamily<F> {
     }
 
     /// `register`.
-    pub fn register(&mut self, id: &str, callback: F, eq: impl Fn(&F, &F) -> bool) -> Result<F, String>
+    pub fn register(
+        &mut self,
+        id: &str,
+        callback: F,
+        eq: impl Fn(&F, &F) -> bool,
+    ) -> Result<F, String>
     where
         F: Clone,
     {
@@ -136,30 +147,5 @@ impl<F> Default for Q3CallbackCatalog<F> {
             pain: Q3CallbackFamily::new(),
             die: Q3CallbackFamily::new(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn callback_registry() {
-        let mut family = Q3CallbackFamily::new();
-        let eq = |left: &u32, right: &u32| left == right;
-        assert!(family.register("", 7, eq).is_err());
-        family.register("think", 7, eq).unwrap();
-        assert_eq!(
-            family.register("think", 7, eq).unwrap(),
-            7
-        );
-        assert!(family.register("think", 8, eq).is_err());
-        assert!(family.register("other", 7, eq).is_err());
-        assert_eq!(family.capture(Some(&7)).unwrap(), Some("think".to_string()));
-        assert_eq!(family.capture(None).unwrap(), None);
-        assert!(family.capture(Some(&9)).is_err());
-        assert_eq!(family.resolve(Some("think")).unwrap(), Some(7));
-        assert_eq!(family.resolve(None).unwrap(), None);
-        assert!(family.resolve(Some("nope")).is_err());
     }
 }

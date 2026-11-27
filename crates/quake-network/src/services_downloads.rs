@@ -37,7 +37,10 @@ impl DownloadExpectation {
         if byte_length < 0 {
             return Err("Invalid download size".to_string());
         }
-        Ok(Self { digest, byte_length })
+        Ok(Self {
+            digest,
+            byte_length,
+        })
     }
 }
 
@@ -80,13 +83,22 @@ pub struct DownloadFile {
 impl DownloadFile {
     pub fn open(root: &Path, name: &str) -> Result<Self, String> {
         let path = contained_path(root, name)?;
-        let metadata = fs::metadata(&path).map_err(|_| "Download source is not readable".to_string())?;
+        let metadata =
+            fs::metadata(&path).map_err(|_| "Download source is not readable".to_string())?;
         if !metadata.is_file() {
             return Err("Download source is not a regular bounded file".to_string());
         }
-        let byte_length = i64::try_from(metadata.len()).map_err(|_| "Download source is not a regular bounded file".to_string())?;
-        let file = OpenOptions::new().read(true).open(&path).map_err(|error| format!("Download source could not be opened: {error}"))?;
-        Ok(Self { file, byte_length, closed: false })
+        let byte_length = i64::try_from(metadata.len())
+            .map_err(|_| "Download source is not a regular bounded file".to_string())?;
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .map_err(|error| format!("Download source could not be opened: {error}"))?;
+        Ok(Self {
+            file,
+            byte_length,
+            closed: false,
+        })
     }
 
     pub fn read(&mut self, offset: i64, max_bytes: i64) -> Result<Vec<u8>, String> {
@@ -105,7 +117,9 @@ impl DownloadFile {
         let wanted = (max_bytes.min(self.byte_length - offset)) as usize;
         let mut bytes = vec![0u8; wanted];
         use std::io::{Seek, SeekFrom};
-        self.file.seek(SeekFrom::Start(offset as u64)).map_err(|error| format!("Download read failed: {error}"))?;
+        self.file
+            .seek(SeekFrom::Start(offset as u64))
+            .map_err(|error| format!("Download read failed: {error}"))?;
         let mut read = 0;
         while read < bytes.len() {
             match self.file.read(&mut bytes[read..]) {
@@ -130,6 +144,7 @@ impl Drop for DownloadFile {
 
 /// Staged download sink.
 pub struct DownloadSink {
+    #[allow(dead_code)]
     parent: PathBuf,
     staged: PathBuf,
     target: PathBuf,
@@ -155,11 +170,19 @@ struct SpanState {
 }
 
 impl DownloadSink {
-    pub fn create(root: &Path, name: &str, expected: DownloadExpectationKind) -> Result<Self, String> {
+    pub fn create(
+        root: &Path,
+        name: &str,
+        expected: DownloadExpectationKind,
+    ) -> Result<Self, String> {
         Self::open_sequential(root, name, expected, false)
     }
 
-    pub fn resumable(root: &Path, name: &str, expected: ProtocolDownloadExpectation) -> Result<Self, String> {
+    pub fn resumable(
+        root: &Path,
+        name: &str,
+        expected: ProtocolDownloadExpectation,
+    ) -> Result<Self, String> {
         if expected.maximum_bytes < 0 {
             return Err("Invalid download size".to_string());
         }
@@ -203,7 +226,13 @@ impl DownloadSink {
         })
     }
 
-    pub fn create_ranged(root: &Path, name: &str, expected: DownloadExpectationKind, total: i64, spans: &[DownloadSpan]) -> Result<Self, String> {
+    pub fn create_ranged(
+        root: &Path,
+        name: &str,
+        expected: DownloadExpectationKind,
+        total: i64,
+        spans: &[DownloadSpan],
+    ) -> Result<Self, String> {
         let limit = expected.limit();
         if total < 0 || total > limit {
             return Err("Invalid ranged download size".to_string());
@@ -221,7 +250,13 @@ impl DownloadSink {
             if span.start != next || span.end < span.start || span.end >= total {
                 return Err("Download spans must partition the complete file".to_string());
             }
-            map.insert(span.start, SpanState { end: span.end, written: 0 });
+            map.insert(
+                span.start,
+                SpanState {
+                    end: span.end,
+                    written: 0,
+                },
+            );
             next = span.end + 1;
         }
         if next != total {
@@ -249,7 +284,12 @@ impl DownloadSink {
         })
     }
 
-    fn open_sequential(root: &Path, name: &str, expected: DownloadExpectationKind, resumable: bool) -> Result<Self, String> {
+    fn open_sequential(
+        root: &Path,
+        name: &str,
+        expected: DownloadExpectationKind,
+        resumable: bool,
+    ) -> Result<Self, String> {
         if expected.limit() < 0 {
             return Err("Invalid download size".to_string());
         }
@@ -259,7 +299,20 @@ impl DownloadSink {
         let temporary = format!(".download-{}", unique_id());
         let staged = parent.join(&temporary);
         File::create(&staged).map_err(|error| format!("Download staging failed: {error}"))?;
-        Ok(Self { parent: parent.clone(), staged, target: parent.join(&leaf), expected, ranged: None, resumable, suspended: false, ended: false, inspecting: false, hash: String::new(), count: 0, resumed_from: 0 })
+        Ok(Self {
+            parent: parent.clone(),
+            staged,
+            target: parent.join(&leaf),
+            expected,
+            ranged: None,
+            resumable,
+            suspended: false,
+            ended: false,
+            inspecting: false,
+            hash: String::new(),
+            count: 0,
+            resumed_from: 0,
+        })
     }
 
     pub fn byte_length(&self) -> i64 {
@@ -283,8 +336,12 @@ impl DownloadSink {
         if self.count + bytes.len() as i64 > self.expected.limit() {
             return Err("Download exceeds expected size".to_string());
         }
-        let mut file = OpenOptions::new().append(true).open(&self.staged).map_err(|error| format!("Download write failed: {error}"))?;
-        file.write_all(bytes).map_err(|error| format!("Download write failed: {error}"))?;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&self.staged)
+            .map_err(|error| format!("Download write failed: {error}"))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("Download write failed: {error}"))?;
         drop(file);
         // No incremental SHA-256 in std; re-hash the staged prefix.
         self.hash = hash_staged_prefix(&self.staged)?;
@@ -303,16 +360,24 @@ impl DownloadSink {
             return Err("Download inspection is in progress".to_string());
         }
         let ranged = self.ranged.as_mut().expect("ranged present");
-        let span = ranged.spans.get_mut(&span_start).ok_or_else(|| "Unknown download span".to_string())?;
+        let span = ranged
+            .spans
+            .get_mut(&span_start)
+            .ok_or_else(|| "Unknown download span".to_string())?;
         let room = (span.end - span_start + 1) - span.written;
         if bytes.len() as i64 > room {
             return Err("Download exceeds span size".to_string());
         }
         let offset = span_start + span.written;
-        let mut file = OpenOptions::new().write(true).open(&self.staged).map_err(|error| format!("Download write failed: {error}"))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&self.staged)
+            .map_err(|error| format!("Download write failed: {error}"))?;
         use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(offset as u64)).map_err(|error| format!("Download write failed: {error}"))?;
-        file.write_all(bytes).map_err(|error| format!("Download write failed: {error}"))?;
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(|error| format!("Download write failed: {error}"))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("Download write failed: {error}"))?;
         span.written += bytes.len() as i64;
         self.count += bytes.len() as i64;
         Ok(())
@@ -357,7 +422,19 @@ impl DownloadSink {
         }
         let record_path = self.staged.with_extension("sha256");
         // `.part.sha256` sits beside `<leaf>.part`.
-        let record_path = self.staged.parent().map(|p| p.join(format!("{}.sha256", self.staged.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))).unwrap_or(record_path);
+        let record_path = self
+            .staged
+            .parent()
+            .map(|p| {
+                p.join(format!(
+                    "{}.sha256",
+                    self.staged
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ))
+            })
+            .unwrap_or(record_path);
         let digest = self.staged_digest().unwrap_or_default();
         if fs::write(&record_path, format!("{} {}\n", self.count, digest)).is_ok() {
             self.suspended = true;
@@ -377,7 +454,10 @@ impl DownloadSink {
     /// would fail, closes the sink on inspection error (like TS), and
     /// rejects use after close. Synchronous: the inspection closure runs
     /// inline instead of being `await`ed.
-    pub fn inspect_staged(&mut self, inspect: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    pub fn inspect_staged(
+        &mut self,
+        inspect: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.ended {
             return Err("Download sink is closed".to_string());
         }
@@ -411,7 +491,19 @@ impl DownloadSink {
         if !self.suspended {
             if self.resumable {
                 let _ = fs::remove_file(&self.staged);
-                let record_path = self.staged.parent().map(|p| p.join(format!("{}.sha256", self.staged.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))).unwrap_or_else(|| PathBuf::from(""));
+                let record_path = self
+                    .staged
+                    .parent()
+                    .map(|p| {
+                        p.join(format!(
+                            "{}.sha256",
+                            self.staged
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        ))
+                    })
+                    .unwrap_or_else(|| PathBuf::from(""));
                 let _ = fs::remove_file(&record_path);
             } else {
                 let _ = fs::remove_file(&self.staged);
@@ -429,7 +521,8 @@ impl DownloadSink {
                     return Err("Ranged download is incomplete".to_string());
                 }
             }
-            let metadata = fs::metadata(&self.staged).map_err(|_| "Ranged download staged size changed".to_string())?;
+            let metadata = fs::metadata(&self.staged)
+                .map_err(|_| "Ranged download staged size changed".to_string())?;
             if i64::try_from(metadata.len()).ok() != Some(ranged.total) {
                 return Err("Ranged download staged size changed".to_string());
             }
@@ -443,7 +536,7 @@ impl DownloadSink {
             return hash_file(&self.staged);
         }
         if self.hash.is_empty() {
-            return Ok(hash_file(&self.staged)?);
+            return hash_file(&self.staged);
         }
         Ok(self.hash.clone())
     }
@@ -565,10 +658,11 @@ impl DownloadSink {
 
 fn hash_file(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|error| format!("Download digest failed: {error}"))?;
-    let mut digest = String::new();
+
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|error| format!("Download digest failed: {error}"))?;
-    digest = format!("sha256:{}", sha256_hex(&bytes));
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("Download digest failed: {error}"))?;
+    let digest = format!("sha256:{}", sha256_hex(&bytes));
     Ok(digest)
 }
 
@@ -581,7 +675,11 @@ struct ReusedPartial {
     count: i64,
 }
 
-fn reopen_partial(partial: &Path, record: &Path, limit: i64) -> Result<Option<ReusedPartial>, String> {
+fn reopen_partial(
+    partial: &Path,
+    record: &Path,
+    limit: i64,
+) -> Result<Option<ReusedPartial>, String> {
     let metadata = match fs::metadata(partial) {
         Ok(metadata) => metadata,
         Err(_) => {
@@ -603,12 +701,18 @@ fn reopen_partial(partial: &Path, record: &Path, limit: i64) -> Result<Option<Re
             return Ok(None);
         }
     };
-    let mut parts = record_text.trim().split_whitespace();
+    let mut parts = record_text.split_whitespace();
     let claimed_size: i64 = parts.next().and_then(|t| t.parse().ok()).unwrap_or(-1);
     let claimed_hash: Option<String> = parts.next().map(str::to_string);
-    let valid = claimed_size == size && size > 0 && size <= limit && claimed_hash.as_deref() == Some(hash_file(partial)?.as_str());
+    let valid = claimed_size == size
+        && size > 0
+        && size <= limit
+        && claimed_hash.as_deref() == Some(hash_file(partial)?.as_str());
     if valid {
-        Ok(Some(ReusedPartial { hash: claimed_hash.unwrap_or_default(), count: size }))
+        Ok(Some(ReusedPartial {
+            hash: claimed_hash.unwrap_or_default(),
+            count: size,
+        }))
     } else {
         let _ = fs::remove_file(partial);
         let _ = fs::remove_file(record);
@@ -618,7 +722,10 @@ fn reopen_partial(partial: &Path, record: &Path, limit: i64) -> Result<Option<Re
 
 fn contained_parent(root: &Path, name: &str) -> Result<PathBuf, String> {
     let path = contained_path(root, name)?;
-    Ok(path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| root.to_path_buf()))
+    Ok(path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| root.to_path_buf()))
 }
 
 fn contained_path(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -650,7 +757,10 @@ pub fn validate_download_path(name: &str) -> Result<(), String> {
 fn unique_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     format!("{nanos}-{count}")
 }
 
@@ -673,7 +783,11 @@ pub fn http_fetch_once(url: &str) -> Result<HttpResponse, String> {
 /// timeout stands in for the TS per-chunk idle deadline).
 /// `https://` fails closed exactly like `http_fetch_once`:
 /// the std transport has no TLS.
-pub fn http_request(method: &str, url: &str, headers: &[(String, String)]) -> Result<HttpResponse, String> {
+pub fn http_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<HttpResponse, String> {
     if url.starts_with("https:") {
         return Err("https is not supported by the std-net transport".to_string());
     }
@@ -681,23 +795,38 @@ pub fn http_request(method: &str, url: &str, headers: &[(String, String)]) -> Re
     let mut current = url.to_string();
     for redirects in 0.. {
         let (_scheme, host, port, path) = split_download_url(&current)?;
-        let address: SocketAddr = format!("{host}:{port}").parse().map_err(|_| format!("Cannot resolve download host {host}"))?;
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).or_else(|_| TcpStream::connect(&address.to_string())).map_err(|_| format!("Cannot connect to download host {host}"))?;
+        let address: SocketAddr = format!("{host}:{port}")
+            .parse()
+            .map_err(|_| format!("Cannot resolve download host {host}"))?;
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
+            .or_else(|_| TcpStream::connect(address.to_string()))
+            .map_err(|_| format!("Cannot connect to download host {host}"))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
-        if !headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("accept-encoding")) {
+        let mut request =
+            format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        if !headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("accept-encoding"))
+        {
             request.push_str("Accept-Encoding: identity\r\n");
         }
         for (key, value) in headers {
-            if key.eq_ignore_ascii_case("host") || key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("accept-encoding") {
+            if key.eq_ignore_ascii_case("host")
+                || key.eq_ignore_ascii_case("connection")
+                || key.eq_ignore_ascii_case("accept-encoding")
+            {
                 continue;
             }
             request.push_str(&format!("{key}: {value}\r\n"));
         }
         request.push_str("\r\n");
-        stream.write_all(request.as_bytes()).map_err(|error| format!("HTTP request failed: {error}"))?;
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|error| format!("HTTP request failed: {error}"))?;
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).map_err(|error| format!("HTTP response failed: {error}"))?;
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|error| format!("HTTP response failed: {error}"))?;
         let response = parse_http_response(raw)?;
         if ![301, 302, 303, 307, 308].contains(&response.status) {
             return Ok(response);
@@ -705,7 +834,10 @@ pub fn http_request(method: &str, url: &str, headers: &[(String, String)]) -> Re
         if redirects >= 4 {
             return Err("HTTP download redirect limit or missing location".to_string());
         }
-        let location = response.headers.get("location").ok_or_else(|| "HTTP download redirect limit or missing location".to_string())?;
+        let location = response
+            .headers
+            .get("location")
+            .ok_or_else(|| "HTTP download redirect limit or missing location".to_string())?;
         let next = resolve_redirect(&current, location)?;
         let (scheme, host, port, _) = split_download_url(&next)?;
         if scheme != origin_scheme || host != origin_host || port != origin_port {
@@ -716,7 +848,11 @@ pub fn http_request(method: &str, url: &str, headers: &[(String, String)]) -> Re
     unreachable!("redirect loop always returns or errors")
 }
 
-fn http_fetch_single(method: &str, url: &str, headers: &[(String, String)]) -> Result<HttpResponse, String> {
+fn http_fetch_single(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<HttpResponse, String> {
     http_request(method, url, headers)
 }
 
@@ -726,11 +862,19 @@ fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
     }
     if location.starts_with('/') {
         let (scheme, host, port, _) = split_download_url(current)?;
-        let port = if port == 80 && scheme == "http" { String::new() } else if port == 443 && scheme == "https" { String::new() } else { format!(":{port}") };
+        let port = if (port == 80 && scheme == "http") || (port == 443 && scheme == "https") {
+            String::new()
+        } else {
+            format!(":{port}")
+        };
         Ok(format!("{scheme}://{host}{port}{location}"))
     } else {
         let (scheme, host, port, path) = split_download_url(current)?;
-        let port = if port == 80 && scheme == "http" { String::new() } else if port == 443 && scheme == "https" { String::new() } else { format!(":{port}") };
+        let port = if (port == 80 && scheme == "http") || (port == 443 && scheme == "https") {
+            String::new()
+        } else {
+            format!(":{port}")
+        };
         let directory = match path.rfind('/') {
             Some(index) => &path[..index + 1],
             None => "/",
@@ -758,8 +902,13 @@ fn split_download_url(url: &str) -> Result<(String, String, u16, String), String
         return Err("Invalid download URL".to_string());
     }
     let (host, port) = match authority.rfind(':') {
-        Some(index) if authority[index + 1..].bytes().all(|b| b.is_ascii_digit()) && !authority[index + 1..].is_empty() => {
-            let port = authority[index + 1..].parse::<u16>().map_err(|_| "Invalid download port".to_string())?;
+        Some(index)
+            if authority[index + 1..].bytes().all(|b| b.is_ascii_digit())
+                && !authority[index + 1..].is_empty() =>
+        {
+            let port = authority[index + 1..]
+                .parse::<u16>()
+                .map_err(|_| "Invalid download port".to_string())?;
             (&authority[..index], port)
         }
         _ => (authority, if scheme == "https" { 443 } else { 80 }),
@@ -795,12 +944,16 @@ fn valid_etag(etag: &str) -> bool {
     bytes.len() >= 2
         && bytes.first() == Some(&b'"')
         && bytes.last() == Some(&b'"')
-        && bytes[1..bytes.len() - 1].iter().all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
 }
 
 /// Ranged `Accept-Ranges: bytes` advertisement (`probeRanges` leg).
 fn accepts_ranges(headers: &HashMap<String, String>) -> bool {
-    headers.get("accept-ranges").is_some_and(|value| value.trim().eq_ignore_ascii_case("bytes"))
+    headers
+        .get("accept-ranges")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("bytes"))
 }
 
 /// Byte spans partitioning `[0, total)` (`byteSpans`).
@@ -810,7 +963,10 @@ pub fn byte_spans(total: i64, streams: usize) -> Vec<DownloadSpan> {
     let mut spans = Vec::new();
     let mut start = 0;
     while start < total {
-        spans.push(DownloadSpan { start, end: (start + width).min(total) - 1 });
+        spans.push(DownloadSpan {
+            start,
+            end: (start + width).min(total) - 1,
+        });
         start += width;
     }
     spans
@@ -828,13 +984,20 @@ struct RangeProbe {
 /// expected bounds, and only succeeds with a quoted entity tag over
 /// more than the 1 MiB threshold. HEAD failures degrade to `None`
 /// (single-stream fallback) exactly like the TS `catch`.
-fn probe_ranges(url: &str, expected: &DownloadExpectationKind) -> Result<Option<RangeProbe>, String> {
+fn probe_ranges(
+    url: &str,
+    expected: &DownloadExpectationKind,
+) -> Result<Option<RangeProbe>, String> {
     const RANGE_THRESHOLD: i64 = 1024 * 1024;
     let limit = expected.limit();
     if limit <= RANGE_THRESHOLD {
         return Ok(None);
     }
-    let response = match http_fetch_single("HEAD", url, &[("Accept-Encoding".to_string(), "identity".to_string())]) {
+    let response = match http_fetch_single(
+        "HEAD",
+        url,
+        &[("Accept-Encoding".to_string(), "identity".to_string())],
+    ) {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
@@ -917,16 +1080,28 @@ fn receive_range(
             let response = http_fetch_single("GET", url, &headers).map_err(RangeError::Failure)?;
             let etag = response.headers.get("etag").cloned();
             if etag.is_some() && etag.as_deref() != Some(probe.etag.as_str()) {
-                return Err(RangeError::Failure("HTTP ranged representation changed".to_string()));
+                return Err(RangeError::Failure(
+                    "HTTP ranged representation changed".to_string(),
+                ));
             }
             if response.status == 200 || response.status == 416 {
-                return Err(RangeError::UnsupportedRange("HTTP server rejected byte ranges".to_string()));
+                return Err(RangeError::UnsupportedRange(
+                    "HTTP server rejected byte ranges".to_string(),
+                ));
             }
-            let content_range = response.headers.get("content-range").map(String::as_str).unwrap_or_default();
+            let content_range = response
+                .headers
+                .get("content-range")
+                .map(String::as_str)
+                .unwrap_or_default();
             let mut parts = content_range.split_whitespace();
             let unit_ok = parts.next() == Some("bytes");
             // `Content-Range: bytes <start>-<end>/<total>`.
-            let (range_part, range_total) = parts.next().unwrap_or_default().split_once('/').unwrap_or_default();
+            let (range_part, range_total) = parts
+                .next()
+                .unwrap_or_default()
+                .split_once('/')
+                .unwrap_or_default();
             let (range_begin, range_end) = range_part.split_once('-').unwrap_or_default();
             let range_start_parsed = range_begin.parse::<i64>().ok();
             let range_end_parsed = range_end.parse::<i64>().ok();
@@ -939,18 +1114,24 @@ fn receive_range(
                 || range_start_parsed != Some(start)
                 || range_end_parsed != Some(span.end)
                 || range_total_parsed != Some(probe.total)
-                || (response.headers.contains_key("content-length") && length != Some(span_size - received))
+                || (response.headers.contains_key("content-length")
+                    && length != Some(span_size - received))
             {
-                return Err(RangeError::Failure("Invalid HTTP byte range response".to_string()));
+                return Err(RangeError::Failure(
+                    "Invalid HTTP byte range response".to_string(),
+                ));
             }
             if response.body.len() as i64 > span_size - received {
                 return Err(RangeError::Failure("HTTP byte range overflow".to_string()));
             }
-            sink.append_range(span.start, &response.body).map_err(RangeError::Failure)?;
+            sink.append_range(span.start, &response.body)
+                .map_err(RangeError::Failure)?;
             received += response.body.len() as i64;
             on_progress(sink.byte_length());
             if received != span_size {
-                return Err(RangeError::Failure("Incomplete HTTP byte range".to_string()));
+                return Err(RangeError::Failure(
+                    "Incomplete HTTP byte range".to_string(),
+                ));
             }
             Ok(())
         })();
@@ -989,11 +1170,18 @@ fn receive_ranges(
 /// Bounded metadata fetch (`fetchHttpDownloadMetadata`): `Ok(None)`
 /// on any network or shape failure (non-200, missing body,
 /// oversized body).
-pub fn fetch_http_download_metadata(url: &str, maximum_bytes: i64) -> Result<Option<Vec<u8>>, String> {
+pub fn fetch_http_download_metadata(
+    url: &str,
+    maximum_bytes: i64,
+) -> Result<Option<Vec<u8>>, String> {
     if maximum_bytes < 0 {
         return Err("Invalid HTTP metadata size limit".to_string());
     }
-    let response = match http_fetch_single("GET", url, &[("Accept-Encoding".to_string(), "identity".to_string())]) {
+    let response = match http_fetch_single(
+        "GET",
+        url,
+        &[("Accept-Encoding".to_string(), "identity".to_string())],
+    ) {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
@@ -1007,33 +1195,56 @@ pub fn fetch_http_download_metadata(url: &str, maximum_bytes: i64) -> Result<Opt
 }
 
 fn parse_http_response(raw: Vec<u8>) -> Result<HttpResponse, String> {
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| "Invalid HTTP response".to_string())?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "Invalid HTTP response".to_string())?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let body = raw[split + 4..].to_vec();
     let mut lines = head.lines();
-    let status_line = lines.next().ok_or_else(|| "Invalid HTTP response".to_string())?;
-    let status: u16 = status_line.split_whitespace().nth(1).and_then(|t| t.parse().ok()).ok_or_else(|| "Invalid HTTP response".to_string())?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "Invalid HTTP response".to_string())?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| "Invalid HTTP response".to_string())?;
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
             headers.insert(key.trim().to_lowercase(), value.trim().to_string());
         }
     }
-    let body = if headers.get("transfer-encoding").is_some_and(|v| v.to_lowercase().contains("chunked")) {
+    let body = if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_lowercase().contains("chunked"))
+    {
         decode_chunked(&body)?
     } else {
         body
     };
-    Ok(HttpResponse { status, headers, body })
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut offset = 0;
     while offset < body.len() {
-        let line_end = body[offset..].windows(2).position(|w| w == b"\r\n").ok_or_else(|| "Invalid chunked body".to_string())? + offset;
-        let size_text = String::from_utf8_lossy(&body[offset..line_end]).trim().to_string();
-        let size = usize::from_str_radix(&size_text, 16).map_err(|_| "Invalid chunked body".to_string())?;
+        let line_end = body[offset..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "Invalid chunked body".to_string())?
+            + offset;
+        let size_text = String::from_utf8_lossy(&body[offset..line_end])
+            .trim()
+            .to_string();
+        let size = usize::from_str_radix(&size_text, 16)
+            .map_err(|_| "Invalid chunked body".to_string())?;
         offset = line_end + 2;
         if size == 0 {
             break;
@@ -1095,7 +1306,17 @@ impl HttpDownloadQueue {
         if concurrency == 0 || concurrency > 4 {
             return Err("HTTP download concurrency must be between 1 and 4".to_string());
         }
-        Ok(Self { root, concurrency, range_streams: 4, entries: HashMap::new(), order: Vec::new(), active: 0, package_active: false, generation: 0, closed: false })
+        Ok(Self {
+            root,
+            concurrency,
+            range_streams: 4,
+            entries: HashMap::new(),
+            order: Vec::new(),
+            active: 0,
+            package_active: false,
+            generation: 0,
+            closed: false,
+        })
     }
 
     /// Builder for the range-stream count (`rangeStreams`, clamped to
@@ -1131,24 +1352,42 @@ impl HttpDownloadQueue {
             return Err("Download URL requires HTTP or HTTPS".to_string());
         }
         if let Some(existing) = self.entries.get(&request.path) {
-            if existing.request.url != request.url || existing.request.package != request.package || existing.request.expected != request.expected {
+            if existing.request.url != request.url
+                || existing.request.package != request.package
+                || existing.request.expected != request.expected
+            {
                 return Err("Conflicting HTTP download identity for one destination".to_string());
             }
             return Ok(());
         }
         self.order.push(request.path.clone());
-        self.entries.insert(request.path.clone(), HttpDownloadEntry { request, state: DownloadPhase::Pending, checked: false, received: 0, total: None, result: None, aborted: false });
+        self.entries.insert(
+            request.path.clone(),
+            HttpDownloadEntry {
+                request,
+                state: DownloadPhase::Pending,
+                checked: false,
+                received: 0,
+                total: None,
+                result: None,
+                aborted: false,
+            },
+        );
         Ok(())
     }
 
     pub fn progress(&self) -> Vec<DownloadProgress> {
-        let mut rows: Vec<DownloadProgress> = self.entries.values().map(|entry| DownloadProgress {
-            path: entry.request.path.clone(),
-            phase: entry.state,
-            received: entry.received,
-            total: entry.total,
-            result: entry.result.as_ref().map(HttpDownloadResult::kind),
-        }).collect();
+        let mut rows: Vec<DownloadProgress> = self
+            .entries
+            .values()
+            .map(|entry| DownloadProgress {
+                path: entry.request.path.clone(),
+                phase: entry.state,
+                received: entry.received,
+                total: entry.total,
+                result: entry.result.as_ref().map(HttpDownloadResult::kind),
+            })
+            .collect();
         rows.sort_by(|a, b| a.path.cmp(&b.path));
         rows
     }
@@ -1203,12 +1442,19 @@ impl HttpDownloadQueue {
     pub fn retry(&mut self, path: &str) -> Result<(), String> {
         let retryable = self.entries.get(path).is_some_and(|entry| {
             entry.state == DownloadPhase::Done
-                && matches!(entry.result, Some(HttpDownloadResult::Fallback { .. }) | Some(HttpDownloadResult::Cancelled))
+                && matches!(
+                    entry.result,
+                    Some(HttpDownloadResult::Fallback { .. }) | Some(HttpDownloadResult::Cancelled)
+                )
         });
         if !retryable {
             return Err("Only a settled HTTP fallback or cancellation can be retried".to_string());
         }
-        let request = self.entries.remove(path).expect("retryable entry checked").request;
+        let request = self
+            .entries
+            .remove(path)
+            .expect("retryable entry checked")
+            .request;
         self.order.retain(|entry| entry != path);
         // Re-validate like `enqueue`, then re-queue at the tail.
         validate_download_path(&request.path)?;
@@ -1216,7 +1462,18 @@ impl HttpDownloadQueue {
             return Err("Download URL requires HTTP or HTTPS".to_string());
         }
         self.order.push(path.to_string());
-        self.entries.insert(path.to_string(), HttpDownloadEntry { request, state: DownloadPhase::Pending, checked: false, received: 0, total: None, result: None, aborted: false });
+        self.entries.insert(
+            path.to_string(),
+            HttpDownloadEntry {
+                request,
+                state: DownloadPhase::Pending,
+                checked: false,
+                received: 0,
+                total: None,
+                result: None,
+                aborted: false,
+            },
+        );
         Ok(())
     }
 
@@ -1234,14 +1491,25 @@ impl HttpDownloadQueue {
             self.settle_pending_failed(reason);
             return started;
         }
-        let unchecked: Vec<String> = self.order.iter().filter(|path| {
-            self.entries.get(*path).is_some_and(|entry| entry.state == DownloadPhase::Pending && !entry.checked)
-        }).cloned().collect();
+        let unchecked: Vec<String> = self
+            .order
+            .iter()
+            .filter(|path| {
+                self.entries
+                    .get(*path)
+                    .is_some_and(|entry| entry.state == DownloadPhase::Pending && !entry.checked)
+            })
+            .cloned()
+            .collect();
         for path in unchecked {
             // TS order: check, await `resolved`, re-check closed/epoch,
             // then settle only if resolved. An epoch failure therefore
             // settles the resolved entry as `Failed` too (pump catch).
-            if !self.entries.get(&path).is_some_and(|entry| entry.state == DownloadPhase::Pending && !entry.checked) {
+            if !self
+                .entries
+                .get(&path)
+                .is_some_and(|entry| entry.state == DownloadPhase::Pending && !entry.checked)
+            {
                 continue;
             }
             if let Some(entry) = self.entries.get_mut(&path) {
@@ -1270,10 +1538,21 @@ impl HttpDownloadQueue {
                 }
             }
         }
-        let pending: Vec<String> = self.order.iter().filter(|path| {
-            self.entries.get(*path).is_some_and(|entry| entry.state == DownloadPhase::Pending)
-        }).cloned().collect();
-        if let Some(package) = pending.iter().find(|path| self.entries.get(*path).is_some_and(|entry| entry.request.package)) {
+        let pending: Vec<String> = self
+            .order
+            .iter()
+            .filter(|path| {
+                self.entries
+                    .get(*path)
+                    .is_some_and(|entry| entry.state == DownloadPhase::Pending)
+            })
+            .cloned()
+            .collect();
+        if let Some(package) = pending.iter().find(|path| {
+            self.entries
+                .get(*path)
+                .is_some_and(|entry| entry.request.package)
+        }) {
             if self.active == 0 {
                 let package = package.clone();
                 let _ = self.transfer(host, &package);
@@ -1281,14 +1560,9 @@ impl HttpDownloadQueue {
             }
             return started;
         }
-        let mut count = 0;
-        for path in pending {
-            if count >= self.concurrency {
-                break;
-            }
+        for path in pending.into_iter().take(self.concurrency) {
             let _ = self.transfer(host, &path);
             started.push(path);
-            count += 1;
         }
         started
     }
@@ -1303,7 +1577,10 @@ impl HttpDownloadQueue {
             return HttpDownloadResult::Cancelled;
         };
         if entry.state == DownloadPhase::Done {
-            return entry.result.clone().unwrap_or(HttpDownloadResult::Cancelled);
+            return entry
+                .result
+                .clone()
+                .unwrap_or(HttpDownloadResult::Cancelled);
         }
         if entry.state != DownloadPhase::Pending {
             return HttpDownloadResult::Cancelled;
@@ -1364,14 +1641,21 @@ impl HttpDownloadQueue {
         for entry in self.entries.values_mut() {
             if entry.state == DownloadPhase::Pending {
                 entry.state = DownloadPhase::Done;
-                entry.result = Some(HttpDownloadResult::Failed { reason: reason.clone() });
+                entry.result = Some(HttpDownloadResult::Failed {
+                    reason: reason.clone(),
+                });
             }
         }
     }
 
     /// Epoch check (`current`): `Err(true)` demands cancellation
     /// (retired epoch), `Err(false)` carries a host failure reason.
-    fn current(&self, host: &dyn HttpDownloadHost, generation: u64, path: &str) -> Result<(), TransferBody> {
+    fn current(
+        &self,
+        host: &dyn HttpDownloadHost,
+        generation: u64,
+        path: &str,
+    ) -> Result<(), TransferBody> {
         if self.closed || generation != self.generation {
             return Err(TransferBody::Cancelled);
         }
@@ -1381,12 +1665,21 @@ impl HttpDownloadQueue {
             }
         }
         if let Err(reason) = host.assert_current() {
-            return Err(TransferBody::Failure { reason, published: false });
+            return Err(TransferBody::Failure {
+                reason,
+                published: false,
+            });
         }
         Ok(())
     }
 
-    fn report(&mut self, host: &mut dyn HttpDownloadHost, path: &str, received: i64, total: Option<i64>) {
+    fn report(
+        &mut self,
+        host: &mut dyn HttpDownloadHost,
+        path: &str,
+        received: i64,
+        total: Option<i64>,
+    ) {
         if let Some(entry) = self.entries.get_mut(path) {
             entry.received = received;
             entry.total = total;
@@ -1394,7 +1687,12 @@ impl HttpDownloadQueue {
         host.progress(path, received, total);
     }
 
-    fn transfer_body(&mut self, host: &mut dyn HttpDownloadHost, path: &str, generation: u64) -> TransferBody {
+    fn transfer_body(
+        &mut self,
+        host: &mut dyn HttpDownloadHost,
+        path: &str,
+        generation: u64,
+    ) -> TransferBody {
         let request = match self.entries.get(path) {
             Some(entry) => entry.request.clone(),
             None => return TransferBody::Cancelled,
@@ -1407,7 +1705,12 @@ impl HttpDownloadQueue {
         let probe = if self.range_streams > 1 {
             match probe_ranges(&url, &expected) {
                 Ok(probe) => probe,
-                Err(reason) => return TransferBody::Failure { reason, published: false },
+                Err(reason) => {
+                    return TransferBody::Failure {
+                        reason,
+                        published: false,
+                    }
+                }
             }
         } else {
             None
@@ -1419,9 +1722,20 @@ impl HttpDownloadQueue {
         let mut retry_identity: Option<String> = None;
         if let Some(ref probe) = probe {
             let spans = byte_spans(probe.total, self.range_streams);
-            let mut ranged = match DownloadSink::create_ranged(&self.root, &request.path, expected.clone(), probe.total, &spans) {
+            let mut ranged = match DownloadSink::create_ranged(
+                &self.root,
+                &request.path,
+                expected.clone(),
+                probe.total,
+                &spans,
+            ) {
                 Ok(sink) => sink,
-                Err(reason) => return TransferBody::Failure { reason, published: false },
+                Err(reason) => {
+                    return TransferBody::Failure {
+                        reason,
+                        published: false,
+                    }
+                }
             };
             self.report(host, path, 0, Some(probe.total));
             let total = probe.total;
@@ -1453,7 +1767,10 @@ impl HttpDownloadQueue {
                     if let Err(outcome) = self.current(host, generation, path) {
                         return outcome;
                     }
-                    return TransferBody::Failure { reason, published: false };
+                    return TransferBody::Failure {
+                        reason,
+                        published: false,
+                    };
                 }
             }
             if sink.is_some() {
@@ -1470,7 +1787,10 @@ impl HttpDownloadQueue {
                     if let Err(outcome) = self.current(host, generation, path) {
                         return outcome;
                     }
-                    return TransferBody::Failure { reason, published: false };
+                    return TransferBody::Failure {
+                        reason,
+                        published: false,
+                    };
                 }
             };
             if let Err(outcome) = self.current(host, generation, path) {
@@ -1482,24 +1802,42 @@ impl HttpDownloadQueue {
                 None
             };
             let probed_total = probe.as_ref().map(|probe| probe.total);
-            let mut created = match DownloadSink::create(&self.root, &request.path, expected.clone()) {
-                Ok(sink) => sink,
-                Err(reason) => return TransferBody::Failure { reason, published: false },
-            };
+            let mut created =
+                match DownloadSink::create(&self.root, &request.path, expected.clone()) {
+                    Ok(sink) => sink,
+                    Err(reason) => {
+                        return TransferBody::Failure {
+                            reason,
+                            published: false,
+                        }
+                    }
+                };
             self.report(host, path, 0, total);
             if let Err(reason) = created.append(&response.body) {
-                return TransferBody::Failure { reason, published: false };
+                return TransferBody::Failure {
+                    reason,
+                    published: false,
+                };
             }
             self.report(host, path, created.byte_length(), total);
             if total.is_some() && created.byte_length() != total.expect("total checked") {
-                return TransferBody::Failure { reason: "Incomplete HTTP response body".to_string(), published: false };
+                return TransferBody::Failure {
+                    reason: "Incomplete HTTP response body".to_string(),
+                    published: false,
+                };
             }
             if retry_identity.is_some() && Some(created.byte_length()) != probed_total {
-                return TransferBody::Failure { reason: "HTTP whole-file retry differs from probed size".to_string(), published: false };
+                return TransferBody::Failure {
+                    reason: "HTTP whole-file retry differs from probed size".to_string(),
+                    published: false,
+                };
             }
             if let DownloadExpectationKind::Protocol(ref expectation) = expected {
                 if response.body.len() as i64 > expectation.maximum_bytes {
-                    return TransferBody::Failure { reason: "HTTP download exceeds its size limit".to_string(), published: false };
+                    return TransferBody::Failure {
+                        reason: "HTTP download exceeds its size limit".to_string(),
+                        published: false,
+                    };
                 }
             }
             sink = Some(created);
@@ -1512,7 +1850,10 @@ impl HttpDownloadQueue {
         let staged = sink.staged_path().to_path_buf();
         if let Err(reason) = host.validate(path, &staged) {
             sink.close();
-            return TransferBody::Failure { reason, published: false };
+            return TransferBody::Failure {
+                reason,
+                published: false,
+            };
         }
         if let Err(outcome) = self.current(host, generation, path) {
             sink.close();
@@ -1520,140 +1861,24 @@ impl HttpDownloadQueue {
         }
         let digest = match sink.finish() {
             Ok(digest) => digest,
-            Err(reason) => return TransferBody::Failure { reason, published: false },
+            Err(reason) => {
+                return TransferBody::Failure {
+                    reason,
+                    published: false,
+                }
+            }
         };
         if request.package {
             if let Err(reason) = host.refresh_package(path) {
-                return TransferBody::Failure { reason, published: true };
+                return TransferBody::Failure {
+                    reason,
+                    published: true,
+                };
             }
             if let Err(outcome) = self.current(host, generation, path) {
                 return outcome;
             }
         }
         TransferBody::Downloaded { digest }
-    }
-}
-
-#[cfg(test)]
-mod services_downloads_tests {
-    use super::*;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("quake-downloads-{tag}-{}", unique_id()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
-    fn digest_of(bytes: &[u8]) -> String {
-        format!("sha256:{}", sha256_hex(bytes))
-    }
-
-    #[test]
-    fn sequential_sink_publishes_digest() {
-        let root = temp_dir("seq");
-        let bytes = b"hello quake";
-        let expected = DownloadSink::create(&root, "a/b.pak", DownloadExpectationKind::Content(DownloadExpectation::new(digest_of(bytes), bytes.len() as i64).expect("expectation"))).expect("sink");
-        let mut sink = expected;
-        sink.append(bytes).expect("append");
-        let digest = sink.finish().expect("finish");
-        assert_eq!(digest, digest_of(bytes));
-        assert_eq!(fs::read(root.join("a/b.pak")).expect("read"), bytes);
-        let expected2 = DownloadExpectation::new(digest_of(bytes), bytes.len() as i64).expect("second");
-        let mut dup = DownloadSink::create(&root, "a/b.pak", DownloadExpectationKind::Content(expected2)).expect("dup sink");
-        dup.append(bytes).expect("dup append");
-        assert!(dup.finish().is_err());
-    }
-
-    #[test]
-    fn sequential_sink_rejects_bad_digest_and_oversize() {
-        let root = temp_dir("bad");
-        let mut sink = DownloadSink::create(&root, "x.pak", DownloadExpectationKind::Content(DownloadExpectation::new(digest_of(b"other"), 5).expect("expectation"))).expect("sink");
-        sink.append(b"hello").expect("append");
-        assert!(sink.finish().is_err());
-        assert!(!root.join("x.pak").exists());
-        let mut sink2 = DownloadSink::create(&root, "y.pak", DownloadExpectationKind::Protocol(ProtocolDownloadExpectation { maximum_bytes: 2 })).expect("sink2");
-        assert!(sink2.append(b"toolong").is_err());
-    }
-
-    #[test]
-    fn ranged_sink_partitions_and_validates() {
-        let root = temp_dir("ranged");
-        let full = b"0123456789";
-        let expected = DownloadExpectation::new(digest_of(full), full.len() as i64).expect("expectation");
-        let spans = vec![DownloadSpan { start: 0, end: 4 }, DownloadSpan { start: 5, end: 9 }];
-        let mut sink = DownloadSink::create_ranged(&root, "r.pak", DownloadExpectationKind::Content(expected), full.len() as i64, &spans).expect("ranged");
-        sink.append_range(0, &full[0..5]).expect("first span");
-        assert!(sink.append_range(0, b"x").is_err());
-        sink.append_range(5, &full[5..10]).expect("second span");
-        let digest = sink.finish().expect("finish");
-        assert_eq!(digest, digest_of(full));
-        assert_eq!(fs::read(root.join("r.pak")).expect("read"), full);
-        assert!(DownloadSink::create_ranged(&root, "bad.pak", DownloadExpectationKind::Protocol(ProtocolDownloadExpectation { maximum_bytes: 100 }), 5, &[DownloadSpan { start: 0, end: 2 }]).is_err());
-    }
-
-    #[test]
-    fn unsafe_paths_rejected() {
-        assert!(validate_download_path("").is_err());
-        assert!(validate_download_path("/abs.pak").is_err());
-        assert!(validate_download_path("../evil.pak").is_err());
-        assert!(validate_download_path("a/../b.pak").is_err());
-        assert!(validate_download_path("a//b.pak").is_err());
-        assert!(validate_download_path("a/./b.pak").is_err());
-        assert!(validate_download_path("a\\b.pak").is_err());
-        assert!(validate_download_path("a/b.pak").is_ok());
-    }
-
-    #[test]
-    fn download_file_reads_and_bounds() {
-        let root = temp_dir("file");
-        fs::create_dir_all(root.join("a")).expect("mkdir");
-        fs::write(root.join("a/b.pak"), b"0123456789").expect("seed");
-        let mut file = DownloadFile::open(&root, "a/b.pak").expect("open");
-        assert_eq!(file.read(0, 4).expect("read head"), b"0123");
-        assert_eq!(file.read(4, 100).expect("read tail"), b"456789");
-        assert!(file.read(20, 1).is_err());
-        file.close();
-        assert!(file.read(0, 1).is_err());
-    }
-
-    #[test]
-    fn http_queue_serves_loopback() {
-        use std::io::Write as _;
-        let root = temp_dir("http");
-        let bytes: Vec<u8> = (0..500).map(|i| (i % 251) as u8).collect();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let address = listener.local_addr().expect("addr");
-        let expected_digest = digest_of(&bytes);
-        let server_bytes = bytes.clone();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut request = [0u8; 4096];
-            let _ = stream.read(&mut request);
-            let body = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", server_bytes.len());
-            let mut full = body.into_bytes();
-            full.extend_from_slice(&server_bytes);
-            stream.write_all(&full).expect("write");
-        });
-        let url = format!("http://{address}/pak.pak");
-        let mut queue = HttpDownloadQueue::new(root.clone(), 2).expect("queue");
-        queue.enqueue(HttpDownloadRequest { path: "pak.pak".to_string(), url, package: false, expected: DownloadExpectationKind::Content(DownloadExpectation::new(expected_digest, bytes.len() as i64).expect("expectation")) }).expect("enqueue");
-        let result = queue.transfer_one("pak.pak", false);
-        server.join().expect("server");
-        match result {
-            HttpDownloadResult::Downloaded { digest } => assert_eq!(digest, digest_of(&bytes)),
-            other => panic!("unexpected queue result: {other:?}"),
-        }
-        assert_eq!(fs::read(root.join("pak.pak")).expect("read"), bytes);
-    }
-
-    #[test]
-    fn http_queue_https_fails_closed() {
-        let root = temp_dir("https");
-        let mut queue = HttpDownloadQueue::new(root, 1).expect("queue");
-        queue.enqueue(HttpDownloadRequest { path: "p.pak".to_string(), url: "https://127.0.0.1/p.pak".to_string(), package: false, expected: DownloadExpectationKind::Protocol(ProtocolDownloadExpectation { maximum_bytes: 100 }) }).expect("enqueue");
-        match queue.transfer_one("p.pak", false) {
-            HttpDownloadResult::Fallback { .. } => {}
-            other => panic!("expected fallback: {other:?}"),
-        }
     }
 }

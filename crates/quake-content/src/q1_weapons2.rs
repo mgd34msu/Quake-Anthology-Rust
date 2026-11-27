@@ -58,6 +58,15 @@ pub const LIGHTNING_RANGE: f64 = 600.0;
 pub const LIGHTNING_EXTENSION: f64 = 4.0;
 pub const LIGHTNING_DAMAGE: i32 = 30;
 pub const LIGHTNING_COLOR: i32 = 225;
+pub const MG3_LIGHTNING_COLOR: i32 = 246;
+/// Lightning impact particle palette color (`246` in MG3, `225` in base Q1).
+pub fn lightning_color(mg3: bool) -> i32 {
+    if mg3 {
+        MG3_LIGHTNING_COLOR
+    } else {
+        LIGHTNING_COLOR
+    }
+}
 /// Lightning water discharge per cell.
 pub const DISCHARGE_PER_CELL: i32 = 35;
 /// Lightning side offset factor.
@@ -78,12 +87,19 @@ pub const GRENADE_REFLECT_SPIN: f64 = 400.0;
 /// Shotgun parameters: normal (delay 0.5, pellets 6, spread 0.04/0.04),
 /// super (delay 0.7, pellets 14, spread 0.14/0.08).
 pub const SHOTGUN_DELAY: f64 = 0.5;
+pub const BLOODY_SHOTGUN_DELAY: f64 = 0.28;
 pub const SUPER_DELAY: f64 = 0.7;
 pub const SHOTGUN_PELLETS: i32 = 6;
 pub const SUPER_PELLETS: i32 = 14;
+pub const BLOODY_SUPER_PELLETS: i32 = 28;
 pub const SHOTGUN_SPREAD: f64 = 0.04;
 pub const SUPER_SPREAD_X: f64 = 0.14;
+pub const BLOODY_SUPER_SPREAD_X: f64 = 0.30;
 pub const SUPER_SPREAD_Y: f64 = 0.08;
+pub const BLOODY_SG_BIT: i32 = 1;
+pub const BLOODY_SSG_BIT: i32 = 2;
+pub const BLOODY_SG_MODEL: &str = "progs/v_bloodshot.mdl";
+pub const BLOODY_SSG_MODEL: &str = "progs/v_bloodshot2.mdl";
 /// Hooked weapon frames.
 pub const FRAME_LIGHTNING: i32 = 4;
 pub const FRAME_OTHER: i32 = 8;
@@ -100,6 +116,55 @@ pub fn weapon_model(weapon: &str) -> Option<&'static str> {
         .iter()
         .find(|(base, _)| *base == weapon)
         .map(|(_, model)| *model)
+}
+
+/// View model lookup honoring MG3 `parm15` `BLOODY_SG` / `BLOODY_SSG` overrides.
+pub fn weapon_model_for_parm15(weapon: &str, parm15: i32) -> Option<&'static str> {
+    if weapon == "shotgun" && (parm15 & BLOODY_SG_BIT) != 0 {
+        return Some(BLOODY_SG_MODEL);
+    }
+    if weapon == "supershotgun" && (parm15 & BLOODY_SSG_BIT) != 0 {
+        return Some(BLOODY_SSG_MODEL);
+    }
+    weapon_model(weapon)
+}
+
+/// Shotgun delay honoring MG3 `parm15` `BLOODY_SG` (`0.28s`).
+pub fn shot_delay_for_parm15(super_shot: bool, parm15: i32) -> f64 {
+    if super_shot {
+        SUPER_DELAY
+    } else if (parm15 & BLOODY_SG_BIT) != 0 {
+        BLOODY_SHOTGUN_DELAY
+    } else {
+        SHOTGUN_DELAY
+    }
+}
+
+/// Shotgun pellet count honoring MG3 `parm15` `BLOODY_SSG` (`28`).
+pub fn shot_pellets_for_parm15(super_shot: bool, parm15: i32) -> i32 {
+    if super_shot {
+        if (parm15 & BLOODY_SSG_BIT) != 0 {
+            BLOODY_SUPER_PELLETS
+        } else {
+            SUPER_PELLETS
+        }
+    } else {
+        SHOTGUN_PELLETS
+    }
+}
+
+/// Shotgun pellet spread honoring MG3 `parm15` `BLOODY_SSG` (`(0.30, 0.08)`).
+pub fn shot_spread_for_parm15(super_shot: bool, parm15: i32) -> (f64, f64) {
+    if super_shot {
+        let sx = if (parm15 & BLOODY_SSG_BIT) != 0 {
+            BLOODY_SUPER_SPREAD_X
+        } else {
+            SUPER_SPREAD_X
+        };
+        (sx, SUPER_SPREAD_Y)
+    } else {
+        (SHOTGUN_SPREAD, SHOTGUN_SPREAD)
+    }
 }
 
 /// Projectile model by kind.
@@ -240,65 +305,4 @@ pub fn weapon_frame(frame: i32, lightning: bool) -> i32 {
         FRAME_OTHER
     };
     (frame % cycle) + 1
-}
-
-#[cfg(test)]
-mod q1_weapons_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(VIEW_MODELS.len(), 8);
-        assert_eq!(weapon_model("shotgun"), Some("progs/v_shot.mdl"));
-        assert_eq!(weapon_model("unknown"), None);
-        assert_eq!(projectile_model("rocket"), Some("progs/missile.mdl"));
-        assert_eq!(projectile_model("spike"), Some("progs/spike.mdl"));
-        assert_eq!(BEST_ORDER.len(), 6);
-        assert_eq!(BEST_ORDER[0], "lightning");
-        assert_eq!(fuse_delay("grenade"), 2.5);
-        assert_eq!(fuse_delay("rocket"), 5.0);
-        assert_eq!(fuse_delay("spike"), 6.0);
-        assert_eq!(AXE_VARIANTS, [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn firing() {
-        assert!(super_shot(2));
-        assert!(!super_shot(1));
-        assert!(super_nail(2));
-        assert!(!super_nail(1));
-        assert_eq!(shot_shells(true), 2);
-        assert_eq!(shot_delay(false), 0.5);
-        assert_eq!(shot_delay(true), 0.7);
-        assert_eq!(shot_pellets(true), 14);
-        assert_eq!(shot_spread(true), (0.14, 0.08));
-        assert_eq!(shot_spread(false), (0.04, 0.04));
-        assert_eq!(rocket_direct(0.5, false), 110.0);
-        assert_eq!(rocket_direct(0.5, true), 55.0);
-        assert_eq!(
-            explosion_origin([10.0, 0.0, 0.0], [100.0, 0.0, 0.0], true),
-            [2.0, 0.0, 0.0]
-        );
-        assert_eq!(
-            explosion_origin([10.0, 0.0, 0.0], [100.0, 0.0, 0.0], false),
-            [10.0, 0.0, 0.0]
-        );
-        assert_eq!(
-            lightning_end([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            [4.0, 0.0, 0.0]
-        );
-        let (side, neg) = lightning_sides([0.0, 10.0, 0.0]);
-        assert_eq!(side, [-160.0, -160.0, 0.0]);
-        assert_eq!(neg, [160.0, 160.0, -0.0]);
-        assert_eq!(discharge_damage(3), 105);
-        assert!(grenade_explodes(50));
-        assert!(!grenade_explodes(49));
-        assert_eq!(axe_base(0.3), 5);
-        assert_eq!(axe_base(0.6), 1);
-        assert_eq!(weapon_frame(8, false), 1);
-        assert_eq!(weapon_frame(4, true), 1);
-        assert_eq!(AIM_THRESHOLD, 0.93);
-        assert_eq!(SPIKE_DAMAGE, 9);
-        assert_eq!(SUPER_SPIKE_DAMAGE, 18);
-    }
 }

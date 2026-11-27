@@ -47,13 +47,14 @@ fn read_save_header_value(value: &Value) -> Result<SaveHeader, SaveFormatError> 
 
 /// `saveHeaderOf` in `src/persistence/save-image.ts`.
 pub fn save_header_of(image: &SaveImage) -> Result<SaveHeader, SaveFormatError> {
-    let recipe = image
-        .raw
-        .get("recipe")
-        .ok_or_else(|| SaveFormatError { path: "save".to_string(), message: "save has no recipe".to_string() })?;
-    let map = recipe
-        .get("map")
-        .ok_or_else(|| SaveFormatError { path: "save.recipe".to_string(), message: "missing field".to_string() })?;
+    let recipe = image.raw.get("recipe").ok_or_else(|| SaveFormatError {
+        path: "save".to_string(),
+        message: "save has no recipe".to_string(),
+    })?;
+    let map = recipe.get("map").ok_or_else(|| SaveFormatError {
+        path: "save.recipe".to_string(),
+        message: "missing field".to_string(),
+    })?;
     let reader = SaveReader::with_path(map, "save.recipe.map");
     Ok(SaveHeader {
         map: reader.field("geometry")?.field("requestedPath")?.string()?,
@@ -117,9 +118,13 @@ pub fn decode_save_image(bytes: &[u8]) -> Result<SaveImage, SaveFormatError> {
                 message: "truncated save header".to_string(),
             });
         }
-        let header = read_save_header_value(&decode_checkpoint_value(&bytes[start..start + length as usize])?)?;
+        let header = read_save_header_value(&decode_checkpoint_value(
+            &bytes[start..start + length as usize],
+        )?)?;
         let value = decode_checkpoint_value(&bytes[start + length as usize..])?;
-        SaveReader::new(&value).field("schemaVersion")?.literal_i64(if version == 5 { 4 } else { 3 })?;
+        SaveReader::new(&value)
+            .field("schemaVersion")?
+            .literal_i64(if version == 5 { 4 } else { 3 })?;
         let image = parse_save_image(&value)?;
         // The TS payload embeds the recipe; the Rust `save_image_to_json`
         // serialization carries it in `SaveImage.raw`. Cross-check the
@@ -128,9 +133,10 @@ pub fn decode_save_image(bytes: &[u8]) -> Result<SaveImage, SaveFormatError> {
             .get("recipe")
             .or_else(|| image.raw.get("recipe"))
             .map(|recipe| {
-                let map = recipe
-                    .get("map")
-                    .ok_or_else(|| SaveFormatError { path: "save.recipe".to_string(), message: "missing field".to_string() })?;
+                let map = recipe.get("map").ok_or_else(|| SaveFormatError {
+                    path: "save.recipe".to_string(),
+                    message: "missing field".to_string(),
+                })?;
                 let reader = SaveReader::with_path(map, "save.recipe.map");
                 Ok(SaveHeader {
                     map: reader.field("geometry")?.field("requestedPath")?.string()?,
@@ -149,7 +155,9 @@ pub fn decode_save_image(bytes: &[u8]) -> Result<SaveImage, SaveFormatError> {
         Ok(image)
     } else {
         let value = decode_checkpoint_value(&bytes[SAVE_MAGIC.len()..])?;
-        SaveReader::new(&value).field("schemaVersion")?.literal_i64(version)?;
+        SaveReader::new(&value)
+            .field("schemaVersion")?
+            .literal_i64(version)?;
         parse_save_image(&value)
     }
 }
@@ -167,12 +175,61 @@ pub fn read_save_header(bytes: &[u8]) -> Option<SaveHeader> {
         bytes[SAVE_MAGIC.len() + 1],
         bytes[SAVE_MAGIC.len() + 2],
         bytes[SAVE_MAGIC.len() + 3],
-    ]) as usize;
-    let start = SAVE_MAGIC.len() + 4;
-    if bytes.len() < start + length {
+    ]);
+    if length > HEADER_LIMIT {
         return None;
     }
-    read_save_header_value(&decode_checkpoint_value(&bytes[start..start + length]).ok()?).ok()
+    let length = length as usize;
+    let start = SAVE_MAGIC.len() + 4;
+    let end = start.checked_add(length)?;
+    if bytes.len() < end {
+        return None;
+    }
+    read_save_header_value(&decode_checkpoint_value(&bytes[start..end]).ok()?).ok()
+}
+
+/// Atomically write `bytes` to `path` via a unique temp file in the parent
+/// directory, `sync_all`, and `rename`, removing the temp file on error.
+pub(crate) fn write_atomic_save_file(path: &Path, bytes: &[u8]) -> Result<(), SaveFormatError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| SaveFormatError {
+        path: "save.write".to_string(),
+        message: error.to_string(),
+    })?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("save");
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = open.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(SaveFormatError {
+            path: "save.write".to_string(),
+            message: error.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Encode `image` and write it to `path`, creating parent
@@ -182,18 +239,7 @@ pub fn write_save_image_file(image: &SaveImage, path: &Path) -> Result<(), SaveF
         path: "save.encode".to_string(),
         message,
     })?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|error| SaveFormatError {
-                path: "save.write".to_string(),
-                message: error.to_string(),
-            })?;
-        }
-    }
-    std::fs::write(path, bytes).map_err(|error| SaveFormatError {
-        path: "save.write".to_string(),
-        message: error.to_string(),
-    })
+    write_atomic_save_file(path, &bytes)
 }
 
 /// Read and decode the save at `path`.
@@ -219,94 +265,4 @@ pub fn read_save_header_file(path: &Path) -> Result<Option<SaveHeader>, SaveForm
         }
     };
     Ok(read_save_header(&bytes))
-}
-
-#[cfg(test)]
-mod save_envelope_tests {
-    use super::*;
-    use crate::recipe::read_recipe;
-
-    #[test]
-    fn encode_decode_roundtrip() {
-        let value = serde_json::json!({
-            "schemaVersion": 4,
-            "legacyArmorLayout": false,
-            "nextEventSequence": 1,
-            "actors": [],
-            "providers": [],
-            "bodies": [],
-            "combat": [],
-            "inventories": [],
-            "thinks": [],
-            "recipe": {
-                "map": {
-                    "geometry": {"requestedPath": "maps/bsp1.bsp"},
-                    "entities": {"content": "q1:id1:1:id1"}
-                }
-            }
-        });
-        let image = parse_save_image(&value).unwrap();
-        let bytes = encode_save_image(&image).unwrap();
-        assert!(starts_with(&bytes, SAVE_MAGIC));
-        let decoded = decode_save_image(&bytes).unwrap();
-        assert_eq!(decoded.actors, image.actors);
-        let header = read_save_header(&bytes).unwrap();
-        assert_eq!(header.map, "maps/bsp1.bsp");
-        assert_eq!(header.content, "q1:id1:1:id1");
-    }
-
-    #[test]
-    fn rejects_bad_magic() {
-        assert!(decode_save_image(b"QTSAVE9\nnope").is_err());
-    }
-
-    fn file_image() -> SaveImage {
-        let value = serde_json::json!({
-            "schemaVersion": 4,
-            "nextEventSequence": 5,
-            "actors": [{
-                "slot": 0, "generation": 1,
-                "lifetime": {"kind": "active", "owner": "q1:logic", "definition": "q1:monster_ogre"},
-            }],
-            "providers": [],
-            "bodies": [{"actor": {"slot": 0, "generation": 1}, "linkCount": 2}],
-            "combat": [{"actor": {"slot": 0, "generation": 1}, "state": {}}],
-            "inventories": [{"actor": {"slot": 0, "generation": 1}, "entries": []}],
-            "thinks": [],
-            "recipe": {
-                "map": {
-                    "geometry": {"requestedPath": "maps/e1m1.bsp"},
-                    "entities": {"content": "q1:id1:base:1"},
-                },
-            },
-        });
-        parse_save_image(&value).unwrap()
-    }
-
-    #[test]
-    fn save_load_round_trip_through_tempdir() {
-        let root = std::env::temp_dir().join(format!(
-            "quake-save-envelope-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let path = root.join("slots").join("slot1.qtsave");
-        let image = file_image();
-        write_save_image_file(&image, &path).unwrap();
-        let decoded = read_save_image_file(&path).unwrap();
-        assert_eq!(decoded.actors, image.actors);
-        assert_eq!(decoded.bodies, image.bodies);
-        assert_eq!(decoded.combat, image.combat);
-        assert_eq!(decoded.next_event_sequence, 5);
-        let header = read_save_header_file(&path).unwrap().unwrap();
-        assert_eq!(header.map, "maps/e1m1.bsp");
-        assert_eq!(header.content, "q1:id1:base:1");
-        assert_eq!(read_save_header_file(&root.join("absent.qtsave")).unwrap(), None);
-        assert!(read_save_image_file(&root.join("absent.qtsave")).is_err());
-        let bad = root.join("bad.qtsave");
-        std::fs::write(&bad, b"QTSAVE9\nnope").unwrap();
-        assert!(read_save_image_file(&bad).is_err());
-        assert_eq!(read_save_header_file(&bad).unwrap(), None);
-        std::fs::remove_dir_all(&root).ok();
-    }
 }

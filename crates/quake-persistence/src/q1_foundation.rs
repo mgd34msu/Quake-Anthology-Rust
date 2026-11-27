@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 
 use crate::save_image::SavedActorId;
 use crate::save_profiles::{read_bounds, read_vector};
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader,
+};
 
 /// All Q1 weapon ids (base + modules).
 pub const Q1_WEAPON_IDS: [&str; 20] = [
@@ -376,9 +378,19 @@ fn read_source_state(reader: &SaveReader<'_>) -> Result<Q1EntitySourceState, Sav
         frame: n("frame")?,
         skin: n("skin")?,
         effects: n("effects")?,
-        solid: reader.field("solid")?.choice(&["none", "trigger", "bbox", "slidebox", "bsp", "corpse"])?,
+        solid: reader
+            .field("solid")?
+            .choice(&["none", "trigger", "bbox", "slidebox", "bsp", "corpse"])?,
         movement: reader.field("movement")?.choice(&[
-            "none", "push", "step", "toss", "bounce", "fly", "flymissile", "noclip", "gib",
+            "none",
+            "push",
+            "step",
+            "toss",
+            "bounce",
+            "fly",
+            "flymissile",
+            "noclip",
+            "gib",
         ])?,
         target: s("target")?,
         targetname: s("targetname")?,
@@ -400,35 +412,46 @@ fn read_source_state(reader: &SaveReader<'_>) -> Result<Q1EntitySourceState, Sav
         dest2: v("dest2")?,
         movedir: v("movedir")?,
         mangle: v("mangle")?,
-        state: reader.field("state")?.choice(&["bottom", "up", "top", "down"])?,
+        state: reader
+            .field("state")?
+            .choice(&["bottom", "up", "top", "down"])?,
         trigger_bounds: reader
             .field("triggerBounds")?
             .nullable(|v| read_bounds3(&v))?,
         attack_finished: n("attackFinished")?,
         count: n("count")?,
         activated: reader.field("activated")?.boolean()?,
-        projectile: reader.field("projectile")?.nullable(|r| {
-            r.choice(&["rocket", "grenade", "spike", "superspike"])
-        })?,
+        projectile: reader
+            .field("projectile")?
+            .nullable(|r| r.choice(&["rocket", "grenade", "spike", "superspike"]))?,
         projectile_weapon: reader
             .field("projectileWeapon")?
             .nullable(|r| r.choice(&Q1_WEAPON_IDS))?,
         angular_velocity: v("angularVelocity")?,
         water_level: n("waterLevel")?,
-        water_type: reader.field("waterType")?.choice_i64(&[0, -1, -2, -3, -4, -5, -6])?,
+        water_type: reader
+            .field("waterType")?
+            .choice_i64(&[0, -1, -2, -3, -4, -5, -6])?,
         movement_flags: n("movementFlags")?,
         ideal_yaw: n("idealYaw")?,
         yaw_speed: n("yawSpeed")?,
-        attack_state: reader.field("attackState")?.choice(&["straight", "melee", "missile", "dodging"])?,
+        attack_state: reader
+            .field("attackState")?
+            .choice(&["straight", "melee", "missile", "dodging"])?,
     })
 }
 
 /// Version 5 monsters carried the grunt and dog sequence cursor; version 6
 /// keeps that animation state in the base controller.
-fn read_saved_monster(reader: &SaveReader<'_>, legacy: bool) -> Result<Q1SavedMonster, SaveFormatError> {
+fn read_saved_monster(
+    reader: &SaveReader<'_>,
+    legacy: bool,
+) -> Result<Q1SavedMonster, SaveFormatError> {
     let species = reader.field("species")?.choice(&Q1_MONSTER_SPECIES)?;
     let enemy = reader.field("enemy")?.nullable(|v| read_saved_actor(&v))?;
-    let old_enemy = reader.field("oldEnemy")?.nullable(|v| read_saved_actor(&v))?;
+    let old_enemy = reader
+        .field("oldEnemy")?
+        .nullable(|v| read_saved_actor(&v))?;
     let path = reader.field("path")?.string()?;
     let pause_until = reader.field("pauseUntil")?.number()?;
     let attack_finished = reader.field("attackFinished")?.number()?;
@@ -450,7 +473,9 @@ fn read_saved_monster(reader: &SaveReader<'_>, legacy: bool) -> Result<Q1SavedMo
             legacy_animation: None,
         });
     }
-    let full = reader.field("mode")?.choice(&["stand", "walk", "run", "attack", "leap", "pain", "death"])?;
+    let full = reader
+        .field("mode")?
+        .choice(&["stand", "walk", "run", "attack", "leap", "pain", "death"])?;
     let _ = reader.field("deathDrop")?.boolean()?;
     let _ = reader.field("sequence")?.list(|frame| frame.number())?;
     let mode = if full == "stand" || full == "walk" {
@@ -477,14 +502,19 @@ fn read_saved_monster(reader: &SaveReader<'_>, legacy: bool) -> Result<Q1SavedMo
     })
 }
 
-fn read_saved_entity(reader: &SaveReader<'_>, legacy: bool) -> Result<Q1SavedEntity, SaveFormatError> {
+fn read_saved_entity(
+    reader: &SaveReader<'_>,
+    legacy: bool,
+) -> Result<Q1SavedEntity, SaveFormatError> {
     let callbacks = reader.field("callbacks")?;
-    let name = |key: &str| callbacks.field(key).and_then(|f| f.nullable(|v| v.string()));
+    let name = |key: &str| {
+        callbacks
+            .field(key)
+            .and_then(|f| f.nullable(|v| v.string()))
+    };
     Ok(Q1SavedEntity {
         actor: read_saved_actor(&reader.field("actor")?)?,
-        source_slot: reader
-            .field("sourceSlot")?
-            .nullable(|v| v.integer(0))?,
+        source_slot: reader.field("sourceSlot")?.nullable(|v| v.integer(0))?,
         actor_provider: namespaced(&reader.field("actorProvider")?)?,
         classname: reader.field("classname")?.string()?,
         source_ordinal: reader
@@ -504,8 +534,12 @@ fn read_saved_entity(reader: &SaveReader<'_>, legacy: bool) -> Result<Q1SavedEnt
             })
         })?,
         owner: reader.field("owner")?.nullable(|v| read_saved_actor(&v))?,
-        activator: reader.field("activator")?.nullable(|v| read_saved_actor(&v))?,
-        door_group: reader.field("doorGroup")?.list(|entry| read_saved_actor(&entry))?,
+        activator: reader
+            .field("activator")?
+            .nullable(|v| read_saved_actor(&v))?,
+        door_group: reader
+            .field("doorGroup")?
+            .list(|entry| read_saved_actor(&entry))?,
         monster: reader
             .field("monster")?
             .nullable(|v| read_saved_monster(&v, legacy))?,
@@ -569,7 +603,9 @@ fn read_saved_player(reader: &SaveReader<'_>) -> Result<Q1SavedPlayer, SaveForma
             drown_damage: n("drownDamage")?,
             drown_at: n("drownAt")?,
             hazard_at: n("hazardAt")?,
-            auto_switch: state.field("autoSwitch")?.choice(&["always", "new", "never"])?,
+            auto_switch: state
+                .field("autoSwitch")?
+                .choice(&["always", "new", "never"])?,
         },
         powerups: reader.field("powerups")?.list(|entry| {
             Ok(Q1SavedPowerup {
@@ -615,7 +651,9 @@ pub fn read_q1_foundation_checkpoint(
         world_type: n("worldType")?,
         map_name: reader.field("mapName")?.string()?,
         world: reader.field("world")?.nullable(|v| read_saved_actor(&v))?,
-        sight_entity: reader.field("sightEntity")?.nullable(|v| read_saved_actor(&v))?,
+        sight_entity: reader
+            .field("sightEntity")?
+            .nullable(|v| read_saved_actor(&v))?,
         sight_time: n("sightTime")?,
         intermission: reader.field("intermission")?.nullable(|value| {
             Ok(Q1Intermission {
@@ -627,7 +665,9 @@ pub fn read_q1_foundation_checkpoint(
         entities: reader
             .field("entities")?
             .list(|entry| read_saved_entity(&entry, legacy))?,
-        players: reader.field("players")?.list(|entry| read_saved_player(&entry))?,
+        players: reader
+            .field("players")?
+            .list(|entry| read_saved_player(&entry))?,
         extensions: reader.field("extensions")?.list(|entry| {
             Ok(Q1Extension {
                 id: entry.field("id")?.string()?,
@@ -878,240 +918,16 @@ impl Q1FoundationCheckpoint {
 }
 
 /// Encode a q1-foundation checkpoint.
-pub fn encode_q1_foundation_checkpoint(checkpoint: &Q1FoundationCheckpoint) -> Result<Vec<u8>, SaveFormatError> {
+pub fn encode_q1_foundation_checkpoint(
+    checkpoint: &Q1FoundationCheckpoint,
+) -> Result<Vec<u8>, SaveFormatError> {
     encode_checkpoint_value(&checkpoint.to_value())
 }
 
 /// Decode a q1-foundation checkpoint.
-pub fn decode_q1_foundation_checkpoint(bytes: &[u8]) -> Result<Q1FoundationCheckpoint, SaveFormatError> {
+pub fn decode_q1_foundation_checkpoint(
+    bytes: &[u8],
+) -> Result<Q1FoundationCheckpoint, SaveFormatError> {
     let value = decode_checkpoint_value(bytes)?;
     read_q1_foundation_checkpoint(&SaveReader::with_path(&value, "q1-foundation"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn vec3(x: f64, y: f64, z: f64) -> Q1Vec3 {
-        Q1Vec3 { x, y, z }
-    }
-
-    fn source_state() -> Q1EntitySourceState {
-        Q1EntitySourceState {
-            model: "progs/army.mdl".to_string(),
-            frame: 1.0,
-            skin: 0.0,
-            effects: 0.0,
-            solid: "bbox".to_string(),
-            movement: "step".to_string(),
-            target: "".to_string(),
-            targetname: "army1".to_string(),
-            killtarget: "".to_string(),
-            message: "".to_string(),
-            delay: 0.0,
-            spawnflags: 0.0,
-            sounds: 0.0,
-            wait: 0.0,
-            speed: 0.0,
-            damage: 0.0,
-            max_health: 20.0,
-            aimed_damage: false,
-            next_think: 0.0,
-            original_model: "".to_string(),
-            pos1: vec3(0.0, 0.0, 0.0),
-            pos2: vec3(0.0, 0.0, 0.0),
-            dest1: vec3(0.0, 0.0, 0.0),
-            dest2: vec3(0.0, 0.0, 0.0),
-            movedir: vec3(0.0, 0.0, 0.0),
-            mangle: vec3(0.0, 0.0, 0.0),
-            state: "bottom".to_string(),
-            trigger_bounds: Some(Q1Bounds {
-                min: vec3(-16.0, -16.0, -24.0),
-                max: vec3(16.0, 16.0, 32.0),
-            }),
-            attack_finished: 0.0,
-            count: 0.0,
-            activated: false,
-            projectile: None,
-            projectile_weapon: None,
-            angular_velocity: vec3(0.0, 0.0, 0.0),
-            water_level: 0.0,
-            water_type: 0,
-            movement_flags: 0.0,
-            ideal_yaw: 90.0,
-            yaw_speed: 0.0,
-            attack_state: "straight".to_string(),
-        }
-    }
-
-    fn sample(version: i64) -> Q1FoundationCheckpoint {
-        let monster = Q1SavedMonster {
-            species: "army".to_string(),
-            mode: if version == 5 { "run".to_string() } else { "walk".to_string() },
-            enemy: Some(SavedActorId {
-                slot: 1,
-                generation: 0,
-            }),
-            old_enemy: None,
-            path: "path1".to_string(),
-            pause_until: 1.5,
-            attack_finished: 2.5,
-            pain_finished: 3.5,
-            search_until: 4.5,
-            refired: false,
-            legacy_animation: if version == 5 {
-                Some(Q1LegacyAnimation {
-                    mode: "leap".to_string(),
-                    first_frame: 3.0,
-                    frame_index: 1.0,
-                })
-            } else {
-                None
-            },
-        };
-        Q1FoundationCheckpoint {
-            provider: "q1:official".to_string(),
-            format: "q1-foundation".to_string(),
-            version,
-            precaches: Q1PrecacheTables {
-                phase: "frozen".to_string(),
-                models: vec!["progs/player.mdl".to_string()],
-                sounds: vec!["misc/talk.wav".to_string()],
-            },
-            edition: "classic".to_string(),
-            time: 12.0,
-            frame_seconds: 0.1,
-            force_retouch: 0.0,
-            basis: Q1Basis {
-                forward: vec3(1.0, 0.0, 0.0),
-                right: vec3(0.0, 1.0, 0.0),
-                up: vec3(0.0, 0.0, 1.0),
-            },
-            sequence: 4,
-            next_dynamic_slot: 9,
-            total_secrets: 3.0,
-            found_secrets: 1.0,
-            total_monsters: 42.0,
-            killed_monsters: 7.0,
-            world_type: 0.0,
-            map_name: "maps/e1m1.bsp".to_string(),
-            world: None,
-            sight_entity: None,
-            sight_time: 0.0,
-            intermission: None,
-            entities: vec![Q1SavedEntity {
-                actor: SavedActorId {
-                    slot: 2,
-                    generation: 0,
-                },
-                source_slot: None,
-                actor_provider: "q1:official".to_string(),
-                classname: "monster_army".to_string(),
-                source_ordinal: None,
-                state: source_state(),
-                fields: vec![Q1FieldPair {
-                    key: "health".to_string(),
-                    value: "20".to_string(),
-                }],
-                references: vec![],
-                owner: None,
-                activator: None,
-                door_group: vec![],
-                monster: Some(monster),
-                saved_move: None,
-                callbacks: Q1SavedCallbacks {
-                    think: None,
-                    use_: None,
-                    touch: None,
-                    pain: None,
-                    die: None,
-                    blocked: None,
-                    path_end: None,
-                },
-            }],
-            players: vec![Q1SavedPlayer {
-                actor: SavedActorId {
-                    slot: 1,
-                    generation: 0,
-                },
-                actor_provider: "q1:official".to_string(),
-                state: Q1SavedPlayerState {
-                    alpha: 0.0,
-                    scale: 0.0,
-                    weapon: "shotgun".to_string(),
-                    primary_holstered: false,
-                    attack_held: false,
-                    jump_held: false,
-                    teleport_until: 0.0,
-                    attack_finished: 0.0,
-                    weapon_frame: 0.0,
-                    weapon_animation_at: 0.0,
-                    weapon_animation_base: 0.0,
-                    continuous_firing: false,
-                    next_weapon_frame: 0.0,
-                    lightning_sound_at: 0.0,
-                    punch_angles: vec3(0.0, 0.0, 0.0),
-                    nail_side: 0.0,
-                    max_health: 100.0,
-                    mega_rot_at: 0.0,
-                    hostile_until: 0.0,
-                    view_angles: vec3(0.0, 90.0, 0.0),
-                    water_level: 0.0,
-                    air_finished: 0.0,
-                    drown_damage: 0.0,
-                    drown_at: 0.0,
-                    hazard_at: 0.0,
-                    auto_switch: "new".to_string(),
-                },
-                powerups: vec![Q1SavedPowerup {
-                    kind: "quad".to_string(),
-                    expires: 30.0,
-                }],
-            }],
-            extensions: vec![Q1Extension {
-                id: "test".to_string(),
-                bytes: vec![1, 2, 3],
-            }],
-        }
-    }
-
-    #[test]
-    fn round_trips_v6() {
-        let checkpoint = sample(6);
-        let bytes = encode_q1_foundation_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q1_foundation_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-    }
-
-    #[test]
-    fn round_trips_v5_legacy() {
-        let checkpoint = sample(5);
-        let bytes = encode_q1_foundation_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q1_foundation_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-        let monster = decoded.entities[0].monster.as_ref().unwrap();
-        assert_eq!(monster.mode, "run");
-        assert_eq!(monster.legacy_animation.as_ref().unwrap().mode, "leap");
-    }
-
-    #[test]
-    fn readers_validate() {
-        assert_eq!(Q1_WEAPON_IDS.len(), 20);
-        assert_eq!(Q1_POWERUP_IDS.len(), 12);
-        assert_eq!(Q1_MONSTER_SPECIES.len(), 28);
-        let checkpoint = sample(6);
-        let mut value = checkpoint.to_value();
-        value["version"] = json!(7);
-        let reader = SaveReader::with_path(&value, "q1-foundation");
-        assert!(read_q1_foundation_checkpoint(&reader).is_err());
-        let mut value = checkpoint.to_value();
-        value["entities"][0]["monster"]["species"] = json!("dragon2");
-        let reader = SaveReader::with_path(&value, "q1-foundation");
-        assert!(read_q1_foundation_checkpoint(&reader).is_err());
-        let mut value = checkpoint.to_value();
-        value["players"][0]["state"]["alpha"] = json!(0.5);
-        let reader = SaveReader::with_path(&value, "q1-foundation");
-        let decoded = read_q1_foundation_checkpoint(&reader).unwrap();
-        assert_eq!(decoded.players[0].state.alpha, 0.5);
-    }
 }

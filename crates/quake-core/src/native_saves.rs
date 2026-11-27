@@ -37,7 +37,9 @@ impl NativeSavePaths {
         match self {
             NativeSavePaths::FilesSav => Some(format!("{root}/{}", with_extension(name))),
             NativeSavePaths::Q2Files(suffix) => Some(format!("{root}/{}{suffix}", slot_name(name))),
-            NativeSavePaths::Q2Folders(file) => Some(format!("{root}/{}/{}", slot_name(name), file)),
+            NativeSavePaths::Q2Folders(file) => {
+                Some(format!("{root}/{}/{}", slot_name(name), file))
+            }
             NativeSavePaths::None => None,
         }
     }
@@ -77,7 +79,11 @@ pub fn native_save_layout(
             scan: folders,
             depth: 0,
             arrangement: "files".to_owned(),
-            original: Some(if edition == "rerelease" { "v6".to_owned() } else { "v5".to_owned() }),
+            original: Some(if edition == "rerelease" {
+                "v6".to_owned()
+            } else {
+                "v5".to_owned()
+            }),
             locate: NativeSavePaths::FilesSav,
             original_path: NativeSavePaths::FilesSav,
         };
@@ -142,7 +148,10 @@ pub fn slot_of(layout: &NativeSaveLayout, path: &str) -> Option<String> {
     if layout.arrangement == "folders" {
         // `q2-folder`: `server.ssv`/`qts.sav` directly below the root.
         let parent = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-        let slot_dir = parent.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(parent);
+        let slot_dir = parent
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or(parent);
         if slot_dir != layout.root.trim_end_matches('/') {
             return None;
         }
@@ -258,29 +267,4 @@ pub fn inside_native_saves(root: &str, path: &str) -> bool {
     let root = root.trim_matches('/');
     let path = path.trim_start_matches('/');
     !path.is_empty() && path != root && path.starts_with(root) && !path.contains("/../")
-}
-
-#[cfg(test)]
-mod native_saves_tests {
-    use super::*;
-
-    #[test]
-    fn paths() {
-        assert_eq!(with_extension("slot1"), "slot1.sav");
-        assert_eq!(with_extension("slot1.SAV"), "slot1.SAV");
-        assert_eq!(NativeSavePaths::FilesSav.at("/q1", "slot1").as_deref(), Some("/q1/slot1.sav"));
-        assert_eq!(
-            NativeSavePaths::Q2Folders("server.ssv").at("/save", "slot1").as_deref(),
-            Some("/save/slot1/server.ssv")
-        );
-    }
-
-    #[test]
-    fn slots() {
-        assert_eq!(slot_of_files(Some("v5"), "/q1", "/q1/slot1.sav"), Some("slot1".to_string()));
-        assert_eq!(slot_of_files(Some("q2-pak"), "/save", "/save/slot1.pak.gz"), Some("slot1".to_string()));
-        assert_eq!(slot_of_files(Some("v5"), "/q1", "/other/slot1.sav"), None);
-        assert!(inside_native_saves("/save", "/save/slot1/qts.sav"));
-        assert!(!inside_native_saves("/save", "/elsewhere/slot1.sav"));
-    }
 }

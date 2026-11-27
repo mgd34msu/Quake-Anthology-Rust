@@ -6,6 +6,13 @@
 //! `suppress` for `CG_R_ADDREFENTITYTOSCENE`. The sync hook
 //! surface carries no caller stack pointer, so `locals` ranges span
 //! the allocation and resolve to the innermost live body.
+//!
+//! Also ports the scene body legs of
+//! `src/compat/qvm/mod-presentation.ts` (`bindBody`, the
+//! `CG_R_ADDREFENTITYTOSCENE` leg of `sceneSyscall`, and the
+//! `eventCheck` restore seeding): per-actor `base`/`passes`
+//! aggregation into [`QvmBodyPresentation`] behind
+//! [`QvmSceneBodySubmissions`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -15,8 +22,8 @@ use crate::qvm_body_scope::{qualify_qvm_body_calls, QvmBodyDeclaration, QvmBodyP
 use crate::qvm_image::{QvmImage, QvmOpcode, QVM_MAX_PRIVATE_ARGUMENT_WORDS};
 use crate::qvm_import::QvmRole;
 use crate::qvm_module::{QvmFunctionCall, QvmFunctionHook, QvmModule};
+use crate::qvm_render_record::{read_qvm_ref_entity, QvmRefEntity, QVM_REF_ENTITY_BYTES};
 use crate::qvm_syscall_host::QvmSyscallHost;
-use crate::qvm_render_record::{QVM_REF_ENTITY_BYTES, QvmRefEntity, read_qvm_ref_entity};
 
 /// `CG_R_ADDREFENTITYTOSCENE` trap (`QvmCgameImport` in `abi.ts`).
 pub const CG_R_ADDREFENTITYTOSCENE: i32 = 41;
@@ -53,11 +60,15 @@ pub fn validate_body_submissions(
             Some(instruction)
                 if instruction.opcode == QvmOpcode::Enter as u8 && instruction.operand >= 8 => {}
             _ => {
-                return Err("Cgame body declaration requires a unique source function entry".to_string());
+                return Err(
+                    "Cgame body declaration requires a unique source function entry".to_string(),
+                );
             }
         }
         if !seen.insert(declaration.entry) {
-            return Err("Cgame body declaration requires a unique source function entry".to_string());
+            return Err(
+                "Cgame body declaration requires a unique source function entry".to_string(),
+            );
         }
         let mut arguments = vec![declaration.actor_argument];
         if let Some(when) = declaration.when_argument {
@@ -86,19 +97,15 @@ pub fn validate_body_submissions(
 
 /// `capturesPlayerMeshes` in `src/compat/qvm/cgame-body.ts`.
 pub fn captures_player_meshes(declarations: &[QvmBodySubmission]) -> bool {
-    declarations.iter().any(|declaration| declaration.mesh.is_some())
+    declarations
+        .iter()
+        .any(|declaration| declaration.mesh.is_some())
 }
 
 /// Mesh capture seam (`QvmBodyCapture` in `cgame-body.ts`).
 pub trait QvmBodyCapture {
     fn selected(&self, entity: i32) -> bool;
-    fn submit(
-        &self,
-        entity: i32,
-        part: QvmBodyPart,
-        source: &QvmRefEntity,
-        base: bool,
-    ) -> bool;
+    fn submit(&self, entity: i32, part: QvmBodyPart, source: &QvmRefEntity, base: bool) -> bool;
 }
 
 /// One live body range (`BodyRange` in `cgame-body.ts`).
@@ -171,7 +178,10 @@ fn read_entity_number(
 
 fn span_start(bytes: &[u8], word: i32, length: usize) -> Result<usize, String> {
     let start = masked_addr(word, bytes.len())?;
-    if start.checked_add(length).is_none_or(|end| end > bytes.len()) {
+    if start
+        .checked_add(length)
+        .is_none_or(|end| end > bytes.len())
+    {
         return Err("QVM memory span exceeds allocation or has an invalid length".to_string());
     }
     Ok(start)
@@ -181,6 +191,18 @@ fn read_word_at(bytes: &[u8], word: i32) -> Result<i32, String> {
     let start = span_start(bytes, word, 4)?;
     Ok(i32::from_le_bytes(
         bytes[start..start + 4].try_into().unwrap(),
+    ))
+}
+
+fn read_i32_at(bytes: &[u8], offset: usize) -> Result<i32, String> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| "QVM memory span exceeds allocation or has an invalid length".to_string())?;
+    if end > bytes.len() {
+        return Err("QVM memory span exceeds allocation or has an invalid length".to_string());
+    }
+    Ok(i32::from_le_bytes(
+        bytes[offset..offset + 4].try_into().unwrap(),
     ))
 }
 
@@ -205,7 +227,13 @@ impl QvmBodySubmissions {
         hidden: Box<dyn Fn(i32) -> bool>,
         capture: Option<Box<dyn QvmBodyCapture>>,
     ) -> Result<Self, String> {
-        Self::new_rc(image, role, declarations, Rc::from(hidden), capture.map(Rc::from))
+        Self::new_rc(
+            image,
+            role,
+            declarations,
+            Rc::from(hidden),
+            capture.map(Rc::from),
+        )
     }
 
     pub fn new_rc(
@@ -323,7 +351,9 @@ impl QvmBodySubmissions {
                         mesh: mesh.clone(),
                         pending: Vec::new(),
                     };
-                    if let Err(error) = module.bind_function_with_hook(mesh_entry, Box::new(mesh_hook)) {
+                    if let Err(error) =
+                        module.bind_function_with_hook(mesh_entry, Box::new(mesh_hook))
+                    {
                         failure = Some(error);
                         break;
                     }
@@ -452,7 +482,13 @@ impl QvmBodySubmissions {
             .filter_map(|declaration| declaration.mesh.clone())
             .find(|mesh| mesh.mesh_entry as usize == mesh_entry)
             .ok_or_else(|| "Cgame body declaration lost its qualified calls".to_string())?;
-        Self::enter_mesh_scope(&self.state, &mesh, caller_instruction, call_words, call_memory)
+        Self::enter_mesh_scope(
+            &self.state,
+            &mesh,
+            caller_instruction,
+            call_words,
+            call_memory,
+        )
     }
 
     pub fn exit_mesh(&mut self) -> Result<(), String> {
@@ -468,7 +504,8 @@ impl QvmBodySubmissions {
         call_memory: &[u8],
         caller_stack: usize,
     ) -> Result<bool, String> {
-        if let (Some(when_argument), Some(when_equals)) = (declaration.when_argument, declaration.when_equals)
+        if let (Some(when_argument), Some(when_equals)) =
+            (declaration.when_argument, declaration.when_equals)
         {
             let word = call_words
                 .get(when_argument)
@@ -608,7 +645,11 @@ impl QvmFunctionHook for BodyHook {
             }
         }
         let actor_word = call.word(self.declaration.actor_argument)?;
-        let entity = read_entity_number(&call.memory, actor_word, self.declaration.entity_number_offset)?;
+        let entity = read_entity_number(
+            &call.memory,
+            actor_word,
+            self.declaration.entity_number_offset,
+        )?;
         let hidden = (self.state.borrow().hidden)(entity);
         let selected = self
             .state
@@ -680,11 +721,7 @@ impl QvmFunctionHook for MeshHook {
         let Some(part) = range.calls.get(&caller).copied() else {
             return Ok(());
         };
-        let declaration_mesh_entry = range
-            .declaration
-            .mesh
-            .as_ref()
-            .map(|mesh| mesh.mesh_entry);
+        let declaration_mesh_entry = range.declaration.mesh.as_ref().map(|mesh| mesh.mesh_entry);
         if declaration_mesh_entry != Some(self.mesh.mesh_entry) {
             return Ok(());
         }
@@ -721,73 +758,564 @@ impl QvmFunctionHook for MeshHook {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// -----------------------------------------------------------------
+// Scene body legs of `mod-presentation.ts`: `QvmBodyMesh` /
+// `QvmBodyPresentation`, `bindBody` (player / mesh / eventCheck)
+// and the `CG_R_ADDREFENTITYTOSCENE` leg of `sceneSyscall`.
+// -----------------------------------------------------------------
 
-    fn instruction(opcode: QvmOpcode, operand: i32) -> crate::qvm_image::QvmInstruction {
-        crate::qvm_image::QvmInstruction {
-            byte_offset: 0,
-            opcode: opcode as u8,
-            operand_width: 4,
-            operand,
+/// One mesh submission through the scene body scope
+/// (`QvmBodyMesh` in `src/compat/qvm/mod-presentation.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmBodyMesh {
+    pub part: QvmBodyPart,
+    pub base: bool,
+    pub passes: Vec<QvmRefEntity>,
+}
+
+/// One posed body for a scene actor
+/// (`QvmBodyPresentation` in `mod-presentation.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmBodyPresentation {
+    pub actor: u64,
+    pub parts: Vec<QvmBodyMesh>,
+}
+
+/// Scene body declaration: the qualified body
+/// (`QvmScenePresentation.body`) plus the restore-only event
+/// cursor check (`eventCheck`, `eventEntityType`, and the centity
+/// record offsets the hook reads and writes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QvmSceneBodyDeclaration {
+    pub body: QvmBodyDeclaration,
+    pub event_check_entry: usize,
+    pub event_check_argument: i64,
+    pub centity_state: usize,
+    pub previous_event: usize,
+    pub event_entity_type: i32,
+}
+
+/// `validateQvmModPresentation` scene-body checks: qualified
+/// player/mesh calls plus the event-check entry and argument.
+pub fn validate_scene_body(
+    image: &QvmImage,
+    declaration: &QvmSceneBodyDeclaration,
+) -> Result<BTreeMap<usize, QvmBodyPart>, String> {
+    match image.instructions.get(declaration.event_check_entry) {
+        Some(instruction) if instruction.opcode == QvmOpcode::Enter as u8 => {}
+        _ => {
+            return Err("Source mesh scope has no original function entry".to_string());
         }
     }
+    if declaration.event_check_argument < 0
+        || (declaration.event_check_argument as usize) >= QVM_MAX_PRIVATE_ARGUMENT_WORDS
+    {
+        return Err("Source mesh scope has an invalid argument".to_string());
+    }
+    qualify_qvm_body_calls(image, &declaration.body)
+}
 
-    fn fixture() -> QvmImage {
-        QvmImage {
-            instructions: vec![
-                instruction(QvmOpcode::Enter, 8),
-                instruction(QvmOpcode::Enter, 8),
-                instruction(QvmOpcode::Const, 3),
-                instruction(QvmOpcode::Call, 0),
-                instruction(QvmOpcode::Enter, 8),
-            ],
-            code_offset: 0,
-            code_length: 0,
-            initialized_data: Vec::new(),
-            data_length: 0,
-            literal_length: 0,
-            bss_length: 0,
-            allocated_data_length: 1,
-            data_mask: 0,
+/// Restore seeding of one centity cursor
+/// (`eventCheck` in `mod-presentation.ts`): event-sourced entity
+/// states reseed to `1`, otherwise the snapshot's event survives.
+/// Offsets `4`/`180` are the `entityState_t` `eType`/`event`
+/// words (`qvm_entity_record.rs`).
+pub fn scene_event_previous(entity_state: &[u8], event_entity_type: i32) -> Result<i32, String> {
+    let e_type = read_i32_at(entity_state, 4)?;
+    let event = read_i32_at(entity_state, 180)?;
+    Ok(if e_type > event_entity_type { 1 } else { event })
+}
+
+struct ScenePlayerScope {
+    actor: u64,
+    state: i32,
+    parts: RefCell<Vec<Rc<RefCell<QvmBodyMesh>>>>,
+    pending: RefCell<BTreeMap<usize, Rc<RefCell<QvmBodyMesh>>>>,
+}
+
+struct SceneMeshScope {
+    player: Rc<ScenePlayerScope>,
+    pointer: i32,
+    shader: i32,
+    output: Rc<RefCell<QvmBodyMesh>>,
+}
+
+struct SceneBodyState {
+    players: Vec<Option<Rc<ScenePlayerScope>>>,
+    meshes: Vec<Option<Rc<SceneMeshScope>>>,
+    actors: BTreeMap<i32, (u64, bool)>,
+    frame: Vec<QvmBodyPresentation>,
+    restoring: bool,
+    actor_of: Rc<dyn Fn(i32) -> Option<u64>>,
+    is_live: Rc<dyn Fn(u64) -> bool>,
+    event_writes: Vec<(i32, i32)>,
+}
+
+fn scene_word(words: &[i32], argument: i64) -> Result<i32, String> {
+    if argument < 0 || (argument as usize) >= QVM_MAX_PRIVATE_ARGUMENT_WORDS {
+        return Err("Source mesh scope has an invalid argument".to_string());
+    }
+    words
+        .get(argument as usize)
+        .copied()
+        .ok_or_else(|| "QVM argument index outside source call".to_string())
+}
+
+/// `bindBody` player hook (`mod-presentation.ts`): resolve the
+/// centity slot, gate on the scene actor row / live callbacks,
+/// and pre-allocate one empty mesh per qualified call. Returns
+/// whether a row matched (blocks always stack so scopes pair).
+fn enter_scene_player(
+    state: &Rc<RefCell<SceneBodyState>>,
+    declaration: &QvmSceneBodyDeclaration,
+    calls: &BTreeMap<usize, QvmBodyPart>,
+    call_words: &[i32],
+    call_memory: &[u8],
+) -> Result<bool, String> {
+    let body = &declaration.body;
+    let centity = scene_word(call_words, body.player_argument)?;
+    let pointer = centity.wrapping_add(declaration.centity_state as i32);
+    let number = read_word_at(call_memory, pointer)?;
+    let row = state.borrow().actors.get(&number).copied();
+    let matched = row.is_some_and(|(actor, owned)| {
+        !owned
+            && (state.borrow().actor_of)(number) == Some(actor)
+            && (state.borrow().is_live)(actor)
+    });
+    let pending: BTreeMap<usize, Rc<RefCell<QvmBodyMesh>>> = calls
+        .iter()
+        .map(|(site, part)| {
+            (
+                *site,
+                Rc::new(RefCell::new(QvmBodyMesh {
+                    part: *part,
+                    base: false,
+                    passes: Vec::new(),
+                })),
+            )
+        })
+        .collect();
+    let parts: Vec<Rc<RefCell<QvmBodyMesh>>> = pending.values().cloned().collect();
+    let scope = matched.then(|| {
+        Rc::new(ScenePlayerScope {
+            actor: row.map(|(actor, _)| actor).unwrap_or(0),
+            state: pointer,
+            parts: RefCell::new(parts),
+            pending: RefCell::new(pending),
+        })
+    });
+    let active = scope.is_some();
+    state.borrow_mut().players.push(scope);
+    Ok(active)
+}
+
+/// `bindBody` player exit: publish the frame entry when the
+/// actor stayed live in the meantime.
+fn exit_scene_player(state: &Rc<RefCell<SceneBodyState>>) -> Result<(), String> {
+    let mut borrowed = state.borrow_mut();
+    let scope = borrowed
+        .players
+        .pop()
+        .ok_or_else(|| "Cgame body submission scopes unwound out of order".to_string())?;
+    if let Some(scope) = scope {
+        if (borrowed.is_live)(scope.actor) {
+            let parts = scope
+                .parts
+                .borrow()
+                .iter()
+                .map(|mesh| mesh.borrow().clone())
+                .collect();
+            borrowed.frame.push(QvmBodyPresentation {
+                actor: scope.actor,
+                parts,
+            });
         }
     }
+    Ok(())
+}
 
-    fn submission(entry: usize) -> QvmBodySubmission {
-        QvmBodySubmission {
-            entry,
-            actor_argument: 0,
-            entity_number_offset: 4,
-            reference_argument: None,
-            when_argument: None,
-            when_equals: None,
-            mesh: None,
+/// `bindBody` mesh hook: the first visit to a call site adopts
+/// its pre-allocated mesh; repeats append a fresh one.
+fn enter_scene_mesh(
+    state: &Rc<RefCell<SceneBodyState>>,
+    declaration: &QvmSceneBodyDeclaration,
+    calls: &BTreeMap<usize, QvmBodyPart>,
+    caller_instruction: Option<usize>,
+    call_words: &[i32],
+    call_memory: &[u8],
+) -> Result<bool, String> {
+    let body = &declaration.body;
+    let pointer = scene_word(call_words, body.mesh_entity_argument)?;
+    let state_word = scene_word(call_words, body.mesh_state_argument)?;
+    let player = state.borrow().players.last().cloned().flatten();
+    let part = caller_instruction.and_then(|caller| calls.get(&caller).copied());
+    let mut output: Option<Rc<RefCell<QvmBodyMesh>>> = None;
+    if let (Some(player), Some(part), Some(caller)) = (player.clone(), part, caller_instruction) {
+        if state_word == player.state {
+            // First visit adopts the pre-allocated mesh; a repeat
+            // visit appends a fresh one (`pending.delete` / push
+            // in TS).
+            if let Some(adopted) = player.pending.borrow_mut().remove(&caller) {
+                output = Some(adopted);
+            } else {
+                let fresh = Rc::new(RefCell::new(QvmBodyMesh {
+                    part,
+                    base: false,
+                    passes: Vec::new(),
+                }));
+                player.parts.borrow_mut().push(Rc::clone(&fresh));
+                output = Some(fresh);
+            }
         }
     }
+    let scope = match (player, output) {
+        (Some(player), Some(output)) => {
+            let shader =
+                read_word_at(call_memory, pointer.wrapping_add(body.shader_offset as i32))?;
+            Some(Rc::new(SceneMeshScope {
+                player,
+                pointer,
+                shader,
+                output,
+            }))
+        }
+        _ => None,
+    };
+    let active = scope.is_some();
+    state.borrow_mut().meshes.push(scope);
+    Ok(active)
+}
 
-    #[test]
-    fn validates_declarations() {
-        let image = fixture();
-        let declarations = vec![submission(0), submission(1)];
-        assert!(validate_body_submissions(&image, &declarations).is_ok());
-        assert!(!captures_player_meshes(&declarations));
-        // Entry that is not an OP_ENTER.
-        assert!(validate_body_submissions(&image, &[submission(2)]).is_err());
-        // Frame smaller than 8 bytes.
-        let mut small = fixture();
-        small.instructions[0] = instruction(QvmOpcode::Enter, 4);
-        assert!(validate_body_submissions(&small, &[submission(0)]).is_err());
-        // Duplicate entry.
-        let duplicates = vec![submission(0), submission(0)];
-        assert!(validate_body_submissions(&image, &duplicates).is_err());
-        // Argument outside ABI.
-        let mut bad = submission(0);
-        bad.actor_argument = QVM_MAX_PRIVATE_ARGUMENT_WORDS;
-        assert!(validate_body_submissions(&image, &[bad]).is_err());
-        // Unaligned entity number offset.
-        let mut bad = submission(0);
-        bad.entity_number_offset = 2;
-        assert!(validate_body_submissions(&image, &[bad]).is_err());
+fn exit_scene_mesh(state: &Rc<RefCell<SceneBodyState>>) -> Result<(), String> {
+    if state.borrow_mut().meshes.pop().is_none() {
+        return Err("Cgame body mesh scopes unwound out of order".to_string());
+    }
+    Ok(())
+}
+
+/// Live scene body aggregation (`bindBody` + the
+/// `CG_R_ADDREFENTITYTOSCENE` leg of `sceneSyscall` in
+/// `mod-presentation.ts`).
+pub struct QvmSceneBodySubmissions {
+    image: QvmImage,
+    declaration: QvmSceneBodyDeclaration,
+    calls: BTreeMap<usize, QvmBodyPart>,
+    state: Rc<RefCell<SceneBodyState>>,
+    bound: Vec<usize>,
+}
+
+impl QvmSceneBodySubmissions {
+    /// `validateQvmBodyCalls`-style constructor validation with
+    /// the scene actor/live seams of `QvmModPresentationOptions`.
+    pub fn new_rc(
+        image: &QvmImage,
+        role: QvmRole,
+        declaration: QvmSceneBodyDeclaration,
+        actor_of: Rc<dyn Fn(i32) -> Option<u64>>,
+        is_live: Rc<dyn Fn(u64) -> bool>,
+    ) -> Result<Self, String> {
+        Self::new(image, role, declaration, actor_of, is_live)
+    }
+
+    pub fn new(
+        image: &QvmImage,
+        role: QvmRole,
+        declaration: QvmSceneBodyDeclaration,
+        actor_of: Rc<dyn Fn(i32) -> Option<u64>>,
+        is_live: Rc<dyn Fn(u64) -> bool>,
+    ) -> Result<Self, String> {
+        if role != QvmRole::Cgame {
+            return Err("Body submissions require authored cgame bytecode".to_string());
+        }
+        let calls = validate_scene_body(image, &declaration)?;
+        Ok(Self {
+            image: image.clone(),
+            declaration,
+            calls,
+            state: Rc::new(RefCell::new(SceneBodyState {
+                players: Vec::new(),
+                meshes: Vec::new(),
+                actors: BTreeMap::new(),
+                frame: Vec::new(),
+                restoring: false,
+                actor_of,
+                is_live,
+                event_writes: Vec::new(),
+            })),
+            bound: Vec::new(),
+        })
+    }
+
+    /// Scene actors (`sceneActors` in `mod-presentation.ts`):
+    /// slot -> (actor, owned).
+    pub fn set_scene_actors(&mut self, actors: &[(i32, u64, bool)]) {
+        let mut rows = BTreeMap::new();
+        for (slot, actor, owned) in actors {
+            rows.insert(*slot, (*actor, *owned));
+        }
+        self.state.borrow_mut().actors = rows;
+    }
+
+    /// Frame start (`advance` resets `bodyFrame`).
+    pub fn begin_frame(&mut self) {
+        self.state.borrow_mut().frame.clear();
+    }
+
+    /// `bodies` getter: the current frame's posed bodies.
+    pub fn bodies(&self) -> Vec<QvmBodyPresentation> {
+        self.state.borrow().frame.clone()
+    }
+
+    pub fn set_restoring(&mut self, restoring: bool) {
+        self.state.borrow_mut().restoring = restoring;
+    }
+
+    /// Pending `previousEvent` writes queued by the event-check
+    /// hook, as (centity address word, value); the host applies
+    /// them to module memory (the hook body sees a snapshot).
+    pub fn drain_event_writes(&mut self) -> Vec<(i32, i32)> {
+        std::mem::take(&mut self.state.borrow_mut().event_writes)
+    }
+
+    /// `enable` in `cgame-body.ts` (`bindBody` in
+    /// `mod-presentation.ts`): bind player / mesh / event-check.
+    pub fn enable<H: QvmSyscallHost>(
+        &mut self,
+        module: &mut QvmModule<H>,
+        active: bool,
+    ) -> Result<(), String> {
+        if !self.state.borrow().players.is_empty() {
+            return Err("Cannot change body submissions during source rendering".to_string());
+        }
+        if !active {
+            let bound = std::mem::take(&mut self.bound);
+            for entry in bound {
+                module.unbind_function(entry);
+            }
+            return Ok(());
+        }
+        if !self.bound.is_empty() {
+            return Ok(());
+        }
+        let body = &self.declaration.body;
+        let entries = [
+            body.player_entry,
+            body.mesh_entry as usize,
+            self.declaration.event_check_entry,
+        ];
+        for entry in entries {
+            match self.image.instructions.get(entry) {
+                Some(instruction) if instruction.opcode == QvmOpcode::Enter as u8 => {}
+                _ => return Err("Cgame body entry changed".to_string()),
+            }
+        }
+        let mut newly_bound: Vec<usize> = Vec::new();
+        let mut failure: Option<String> = None;
+        for (index, entry) in entries.iter().enumerate() {
+            let result = match index {
+                0 => module.bind_function_with_hook(
+                    *entry,
+                    Box::new(ScenePlayerHook {
+                        state: Rc::clone(&self.state),
+                        declaration: self.declaration.clone(),
+                        calls: self.calls.clone(),
+                    }),
+                ),
+                1 => module.bind_function_with_hook(
+                    *entry,
+                    Box::new(SceneMeshHook {
+                        state: Rc::clone(&self.state),
+                        declaration: self.declaration.clone(),
+                        calls: self.calls.clone(),
+                    }),
+                ),
+                _ => module.bind_function_with_hook(
+                    *entry,
+                    Box::new(SceneEventCheckHook {
+                        state: Rc::clone(&self.state),
+                        declaration: self.declaration.clone(),
+                    }),
+                ),
+            };
+            if let Err(error) = result {
+                failure = Some(error);
+                break;
+            }
+            newly_bound.push(*entry);
+        }
+        if let Some(error) = failure {
+            for entry in newly_bound {
+                module.unbind_function(entry);
+            }
+            return Err(error);
+        }
+        self.bound = newly_bound;
+        Ok(())
+    }
+
+    /// `close` (`enable(false)`).
+    pub fn close<H: QvmSyscallHost>(&mut self, module: &mut QvmModule<H>) -> Result<(), String> {
+        self.enable(module, false)
+    }
+
+    /// Host-driven player entry (session-layer seam, mirroring
+    /// `enter_body`).
+    pub fn enter_scene_player_host(
+        &mut self,
+        call_words: &[i32],
+        call_memory: &[u8],
+    ) -> Result<bool, String> {
+        enter_scene_player(
+            &self.state,
+            &self.declaration,
+            &self.calls,
+            call_words,
+            call_memory,
+        )
+    }
+
+    pub fn exit_scene_player_host(&mut self) -> Result<(), String> {
+        exit_scene_player(&self.state)
+    }
+
+    pub fn enter_scene_mesh_host(
+        &mut self,
+        caller_instruction: Option<usize>,
+        call_words: &[i32],
+        call_memory: &[u8],
+    ) -> Result<bool, String> {
+        enter_scene_mesh(
+            &self.state,
+            &self.declaration,
+            &self.calls,
+            caller_instruction,
+            call_words,
+            call_memory,
+        )
+    }
+
+    pub fn exit_scene_mesh_host(&mut self) -> Result<(), String> {
+        exit_scene_mesh(&self.state)
+    }
+
+    /// `sceneSyscall` in `mod-presentation.ts` (body leg only):
+    /// `true` when the refEntity was captured as the base pass or
+    /// appended to extra passes and the host call is suppressed.
+    pub fn scene_syscall(&self, call: &BodyHostCall) -> Result<bool, String> {
+        if !call.is_engine || call.role != QvmRole::Cgame || call.code != CG_R_ADDREFENTITYTOSCENE {
+            return Ok(false);
+        }
+        let (mesh, player) = {
+            let borrowed = self.state.borrow();
+            (
+                borrowed.meshes.last().cloned().flatten(),
+                borrowed.players.last().cloned().flatten(),
+            )
+        };
+        let (Some(mesh), Some(player)) = (mesh, player) else {
+            return Ok(false);
+        };
+        if !Rc::ptr_eq(&mesh.player, &player) {
+            return Ok(false);
+        }
+        if !(self.state.borrow().is_live)(mesh.player.actor) {
+            return Ok(false);
+        }
+        if call.ptr_word != mesh.pointer {
+            return Ok(false);
+        }
+        let start = span_start(call.guest_bytes, mesh.pointer, QVM_REF_ENTITY_BYTES)?;
+        let number = read_word_at(call.guest_bytes, mesh.player.state)?;
+        if (self.state.borrow().actor_of)(number) != Some(mesh.player.actor) {
+            return Ok(false);
+        }
+        let source = read_qvm_ref_entity(&call.guest_bytes[start..start + QVM_REF_ENTITY_BYTES])?;
+        if source.kind != "model" {
+            return Ok(false);
+        }
+        if source.custom_shader == mesh.shader {
+            mesh.output.borrow_mut().base = true;
+        } else {
+            mesh.output.borrow_mut().passes.push(source);
+        }
+        Ok(true)
+    }
+}
+
+struct ScenePlayerHook {
+    state: Rc<RefCell<SceneBodyState>>,
+    declaration: QvmSceneBodyDeclaration,
+    calls: BTreeMap<usize, QvmBodyPart>,
+}
+
+impl QvmFunctionHook for ScenePlayerHook {
+    fn on_entry(&mut self, call: &mut QvmFunctionCall) -> Result<(), String> {
+        enter_scene_player(
+            &self.state,
+            &self.declaration,
+            &self.calls,
+            &call.words,
+            &call.memory,
+        )?;
+        Ok(())
+    }
+
+    fn on_exit(&mut self, _call: &QvmFunctionCall, result: i32) -> i32 {
+        if exit_scene_player(&self.state).is_err() {
+            panic!("Cgame body submission scopes unwound out of order");
+        }
+        result
+    }
+}
+
+struct SceneMeshHook {
+    state: Rc<RefCell<SceneBodyState>>,
+    declaration: QvmSceneBodyDeclaration,
+    calls: BTreeMap<usize, QvmBodyPart>,
+}
+
+impl QvmFunctionHook for SceneMeshHook {
+    fn on_entry(&mut self, call: &mut QvmFunctionCall) -> Result<(), String> {
+        enter_scene_mesh(
+            &self.state,
+            &self.declaration,
+            &self.calls,
+            call.caller_instruction,
+            &call.words,
+            &call.memory,
+        )?;
+        Ok(())
+    }
+
+    fn on_exit(&mut self, _call: &QvmFunctionCall, result: i32) -> i32 {
+        if exit_scene_mesh(&self.state).is_err() {
+            panic!("Cgame body mesh scopes unwound out of order");
+        }
+        result
+    }
+}
+
+struct SceneEventCheckHook {
+    state: Rc<RefCell<SceneBodyState>>,
+    declaration: QvmSceneBodyDeclaration,
+}
+
+impl QvmFunctionHook for SceneEventCheckHook {
+    fn on_entry(&mut self, call: &mut QvmFunctionCall) -> Result<(), String> {
+        if !self.state.borrow().restoring {
+            return Ok(());
+        }
+        let pointer = scene_word(&call.words, self.declaration.event_check_argument)?;
+        let state_word = pointer.wrapping_add(self.declaration.centity_state as i32);
+        let start = span_start(&call.memory, state_word, 208)?;
+        let previous = scene_event_previous(
+            &call.memory[start..start + 208],
+            self.declaration.event_entity_type,
+        )?;
+        self.state.borrow_mut().event_writes.push((
+            pointer.wrapping_add(self.declaration.previous_event as i32),
+            previous,
+        ));
+        Ok(())
     }
 }

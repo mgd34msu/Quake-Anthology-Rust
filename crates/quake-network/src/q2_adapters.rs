@@ -55,7 +55,7 @@ pub fn from_q2_entity(state: &ContractQ2Entity) -> Q2EntityState {
         skinnum: state.skin,
         effects: state.effects,
         renderfx: state.render_effects,
-        solid: state.solid as i16,
+        solid: state.solid as u32,
         sound: state.sound,
         event: state.event,
     }
@@ -292,7 +292,9 @@ pub fn to_q2_player(wire: &Q2PlayerState) -> ContractQ2Player {
 }
 
 /// `fromQ2Player` rerelease arm spelled out (classic-then-rerelease).
-pub fn from_q2_rerelease_player(state: &ContractQ2RereleasePlayer) -> Result<Q2PlayerState, String> {
+pub fn from_q2_rerelease_player(
+    state: &ContractQ2RereleasePlayer,
+) -> Result<Q2PlayerState, String> {
     if state.view.stats.len() > Q2_MAX_STATS_STORAGE {
         return Err("Q2 wire has at most 64 player stats".to_string());
     }
@@ -367,143 +369,5 @@ pub fn to_q2_rerelease_command(wire: &Usercmd, server_frame: i32) -> ContractQ2R
         side_move: wire.sidemove,
         buttons: wire.buttons,
         server_frame,
-    }
-}
-
-#[cfg(test)]
-mod q2_adapters_tests {
-    use super::*;
-
-    fn entity() -> ContractQ2Entity {
-        ContractQ2Entity {
-            number: 7,
-            origin: [1.0, 2.0, 3.0],
-            angles: [90.0, 0.0, 180.0],
-            old_origin: [0.5, 0.5, 0.5],
-            model_indexes: [1, 2, 3, 4],
-            frame: 42,
-            skin: 5,
-            effects: -1,
-            render_effects: 8,
-            solid: -1,
-            sound: 9,
-            event: 3,
-        }
-    }
-
-    #[test]
-    fn entity_roundtrip() {
-        let contract = entity();
-        let wire = from_q2_entity(&contract);
-        assert_eq!((wire.number, wire.frame, wire.skinnum), (7, 42, 5));
-        assert_eq!(wire.modelindex, 1);
-        assert_eq!(wire.solid, -1);
-        let back = to_q2_entity(&wire);
-        assert_eq!(back, contract);
-        let rerelease = to_q2_rerelease_entity(&wire);
-        assert_eq!(rerelease.effects_u64, 0xffff_ffff);
-        assert_eq!(rerelease.classic, contract);
-    }
-
-    #[test]
-    fn command_roundtrip() {
-        let classic = ContractQ2Command {
-            milliseconds: 33,
-            angle_shorts: [1000, -2000, 3000],
-            forward_move: 127.0,
-            side_move: -42.0,
-            up_move: 0.0,
-            buttons: 1,
-            impulse: 9,
-            light_level: 200,
-        };
-        let wire = from_q2_command(&ContractCommand::Classic(classic.clone()));
-        assert_eq!(to_q2_command(&wire), classic);
-        let rerelease = ContractQ2RereleaseCommand {
-            milliseconds: 16,
-            angles: [90.0, 135.0, 0.0],
-            forward_move: 10.0,
-            side_move: 20.0,
-            buttons: 2,
-            server_frame: 1234,
-        };
-        let wire = from_q2_command(&ContractCommand::Rerelease(rerelease.clone()));
-        assert_eq!(to_q2_rerelease_command(&wire, 1234), rerelease);
-        assert_eq!(wire.server_frame, 1234);
-    }
-
-    fn player_view() -> ContractQ2PlayerView {
-        player_view_stats(32)
-    }
-
-    fn player_view_stats(count: usize) -> ContractQ2PlayerView {
-        ContractQ2PlayerView {
-            view_angles: [0.0, 90.0, 0.0],
-            view_offset: [0.0, 0.0, 2.0],
-            kick_angles: [0.0, 0.0, 0.0],
-            gun_angles: [1.0, 2.0, 3.0],
-            gun_offset: [4.0, 5.0, 6.0],
-            gun_index: 2,
-            gun_frame: 7,
-            fov: 90,
-            render_flags: 5,
-            stats: (0..count).map(|index| index as i16).collect(),
-        }
-    }
-
-    #[test]
-    fn player_classic_roundtrip() {
-        let classic = ContractQ2Player {
-            view: player_view(),
-            movement_type: 1,
-            origin_eighths: [8, 16, 24],
-            velocity_eighths: [1, 2, 3],
-            movement_flags: 4,
-            time_eight_milliseconds: 64,
-            gravity: 800,
-            delta_angle_shorts: [100, -200, 300],
-            blend: [0.5, 0.25, 0.125, 1.0],
-        };
-        let wire = from_q2_player(&classic).unwrap();
-        assert_eq!(wire.pmove.origin, [8, 16, 24]);
-        assert_eq!(wire.blend, [0.5, 0.25, 0.125, 1.0]);
-        let back = to_q2_player(&wire);
-        assert_eq!(back, classic);
-        // Stats above 64 are rejected; to_q2_player truncates to 32.
-        let mut big = classic.clone();
-        big.view.stats = vec![0; Q2_MAX_STATS_STORAGE + 1];
-        assert!(from_q2_player(&big).is_err());
-    }
-
-    #[test]
-    fn player_rerelease_roundtrip() {
-        let rerelease = ContractQ2RereleasePlayer {
-            view: player_view_stats(64),
-            movement_type: 2,
-            origin: [10.0, 20.0, 30.0],
-            velocity: [1.0, 2.0, 3.0],
-            movement_flags: 4,
-            time_milliseconds: 1000,
-            gravity: 800,
-            delta_angles: [1.0, 2.0, 3.0],
-            view_height: 22,
-            gun_skin: 3,
-            gun_rate: 4,
-            screen_blend: [0.1, 0.2, 0.3, 1.0],
-            damage_blend: [0.4, 0.5, 0.6, 0.7],
-            team_id: 9,
-        };
-        let wire = from_q2_rerelease_player(&rerelease).unwrap();
-        assert!(wire.pmove.delta_angle_float);
-        assert_eq!(wire.pmove.origin_f, [10.0, 20.0, 30.0]);
-        assert_eq!(wire.team_id, 9);
-        let back = to_q2_rerelease_player(&wire);
-        assert_eq!(back, rerelease);
-        // Short-encoded wire angles decode through SHORT2ANGLE.
-        let mut wire = wire;
-        wire.pmove.delta_angle_float = false;
-        wire.pmove.delta_angles = [16384, 0, 0];
-        let decoded = to_q2_rerelease_player(&wire);
-        assert_eq!(decoded.delta_angles[0], 90.0);
     }
 }

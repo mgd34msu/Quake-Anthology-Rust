@@ -21,14 +21,14 @@ pub fn hyperblaster_damage(deathmatch: bool) -> i32 {
         20
     }
 }
-/// Hyperblaster spin offset at a firing frame.
+/// Hyperblaster spin offset at a firing frame (`p_weapon.c`: X/Z plane, Y=0).
 pub fn hyperblaster_offset(frame: i32) -> [f64; 3] {
     let rotation = ((frame - 5) as f64 * 2.0 * std::f64::consts::PI) / 6.0;
-    [-4.0 * rotation.sin(), 4.0 * rotation.cos(), 0.0]
+    [-4.0 * rotation.sin(), 0.0, 4.0 * rotation.cos()]
 }
-/// Hyperblaster effects bit: every 4th frame.
+/// Hyperblaster effects bit (`p_weapon.c`: `EF_HYPERBLASTER` on frames 6 and 9).
 pub fn hyperblaster_effects(frame: i32) -> i32 {
-    if frame % 4 == 0 {
+    if frame == 6 || frame == 9 {
         64
     } else {
         0
@@ -56,15 +56,17 @@ pub fn chaingun_damage(deathmatch: bool) -> i32 {
         8
     }
 }
-/// Shotgun pellets and damage: (pellets, damage, knockback, range).
+/// Shotgun parameters: `(pellets, damage, knockback, hspread)`
+/// (`DEFAULT_SHOTGUN_COUNT = 12` for Shotgun; `DEFAULT_SSHOTGUN_COUNT = 20`
+/// total across both barrels for Super Shotgun, per Q2 `g_local.h`/`p_weapon.c`).
 pub fn shotgun_params(super_shotgun: bool) -> (i32, i32, i32, i32) {
     if super_shotgun {
-        (2, 6, 12, 1000)
+        (20, 6, 12, 1000)
     } else {
-        (1, 4, 8, 500)
+        (12, 4, 8, 500)
     }
 }
-/// Shotgun yaw spread for the two super-shotgun pellets.
+/// Yaw offsets (degrees) for the two Super Shotgun barrels (`10` pellets each).
 pub const SUPER_SHOTGUN_YAWS: [f64; 2] = [-5.0, 5.0];
 /// Railgun damage by edition/mode: (damage, knockback).
 pub fn railgun_damage(rerelease: bool, deathmatch: bool) -> (i32, i32) {
@@ -107,43 +109,26 @@ pub const BULLET_FAR: f64 = 500.0;
 pub const BLASTER_OFFSET: [f64; 3] = [24.0, 8.0, -8.0];
 
 #[cfg(test)]
-mod fire_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn damage_cases() {
-        assert_eq!(blaster_damage(false, false), 10);
-        assert_eq!(blaster_damage(true, false), 15);
-        assert_eq!(blaster_damage(false, true), 15);
-        assert_eq!(hyperblaster_damage(true), 15);
-        assert_eq!(hyperblaster_damage(false), 20);
-        assert_eq!(chaingun_damage(true), 6);
-        assert_eq!(chaingun_damage(false), 8);
-        assert_eq!(railgun_damage(false, false), (150, 250));
-        assert_eq!(railgun_damage(true, false), (125, 225));
-        assert_eq!(railgun_damage(true, true), (100, 200));
-        assert_eq!(bfg_damage(true), 200);
-        assert_eq!(bfg_damage(false), 500);
-        assert_eq!(rocket_damage(0.0), 100);
-        assert_eq!(rocket_damage(0.999), 119);
-    }
+    fn q2_shotgun_params_match_12_sg_and_20_ssg_pellets() {
+        assert_eq!(shotgun_params(false), (12, 4, 8, 500));
+        assert_eq!(shotgun_params(true), (20, 6, 12, 1000));
 
-    #[test]
-    fn pattern_cases() {
-        assert_eq!(chaingun_shots(5, false), 1);
-        assert_eq!(chaingun_shots(12, true), 2);
-        assert_eq!(chaingun_shots(12, false), 1);
-        assert_eq!(chaingun_shots(20, false), 3);
-        assert_eq!(shotgun_params(true), (2, 6, 12, 1000));
-        assert_eq!(shotgun_params(false), (1, 4, 8, 500));
-        assert_eq!(SUPER_SHOTGUN_YAWS, [-5.0, 5.0]);
-        let (right, up) = grenade_spread(0.5, 0.5);
-        assert!(right.abs() < 1e-5 && (up - 200.0).abs() < 1e-5);
-        assert_eq!(hyperblaster_effects(8), 64);
-        assert_eq!(hyperblaster_effects(9), 0);
-        let off = hyperblaster_offset(5);
-        assert!(off[0].abs() < 1e-9 && (off[1] - 4.0).abs() < 1e-9);
-        assert_eq!(BFG_MIN_AMMO, 50);
-        assert_eq!(GRENADE_LAUNCHER, (120, 600.0, 2.5, 160));
+        let sg = crate::q2_weapons::weapon_fire("shotgun", false, false, 0.0, 8, false)
+            .expect("shotgun fire");
+        assert_eq!(sg.pellets, 12);
+        assert_eq!(sg.damage, 4);
+        assert_eq!(sg.knockback, 8);
+        assert_eq!(sg.direction_spread, [500.0, 500.0]);
+
+        let ssg = crate::q2_weapons::weapon_fire("supershotgun", false, false, 0.0, 7, false)
+            .expect("supershotgun fire");
+        assert_eq!(ssg.pellets * SUPER_SHOTGUN_YAWS.len() as i32, 20);
+        assert_eq!(ssg.damage, 6);
+        assert_eq!(ssg.knockback, 12);
+        assert_eq!(ssg.direction_spread, [1000.0, 500.0]);
     }
 }

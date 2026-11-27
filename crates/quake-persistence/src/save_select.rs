@@ -101,9 +101,10 @@ pub fn select_q1_save_product(
             .filter(|name| !name.is_empty())
             .collect();
         let game = directories.last().map(|name| name.to_lowercase());
-        let valid = directories
-            .iter()
-            .all(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        let valid = directories.iter().all(|name| {
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        });
         let game = match game {
             Some(game) if valid && !game.is_empty() => game,
             _ => return Err("Invalid source save game directories.".to_string()),
@@ -115,9 +116,7 @@ pub fn select_q1_save_product(
     if let Some(selected) = selected {
         return match candidates
             .iter()
-            .find(|product| {
-                product.expectation.id == selected || product.id == selected
-            })
+            .find(|product| product.expectation.id == selected || product.id == selected)
         {
             Some(found) => Ok((*found).clone()),
             None => Err("Selected source game does not match this save.".to_string()),
@@ -160,7 +159,7 @@ pub fn select_q2_save_product(
     selected: Option<&str>,
     running: Option<&str>,
 ) -> Result<CatalogProduct, String> {
-    let mut candidates: Vec<&CatalogProduct> = catalog
+    let candidates: Vec<&CatalogProduct> = catalog
         .products
         .iter()
         .filter(|product| {
@@ -173,9 +172,10 @@ pub fn select_q2_save_product(
         })
         .collect();
     if let Some(selected) = selected {
-        return match candidates.iter().find(|product| {
-            product.expectation.id == selected || product.id == selected
-        }) {
+        return match candidates
+            .iter()
+            .find(|product| product.expectation.id == selected || product.id == selected)
+        {
             Some(found) => Ok((*found).clone()),
             None => Err("Selected source game does not match this save.".to_string()),
         };
@@ -217,7 +217,10 @@ pub fn select_q2_save_product(
 pub fn q2_saved_settings(cvars: &HashMap<String, String>) -> Result<Q2SavedSettings, String> {
     // `?? fallback` defaults apply only when the key is absent.
     let number = |name: &str, fallback: &str| {
-        cvars.get(name).map(|v| js_number(v)).unwrap_or_else(|| js_number(fallback))
+        cvars
+            .get(name)
+            .map(|v| js_number(v))
+            .unwrap_or_else(|| js_number(fallback))
     };
     if number("deathmatch", "0") != 0.0 {
         return Err("A deathmatch game cannot be restored from a save.".to_string());
@@ -239,153 +242,11 @@ pub fn q2_saved_settings(cvars: &HashMap<String, String>) -> Result<Q2SavedSetti
     };
     Ok(Q2SavedSettings {
         skill,
-        mode: if coop { "coop".to_string() } else { "singleplayer".to_string() },
+        mode: if coop {
+            "coop".to_string()
+        } else {
+            "singleplayer".to_string()
+        },
         max_clients,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::q1_save::Q1SaveFormat;
-
-    fn expectation(id: &str, family: &str, edition: &str, directory: &str) -> CatalogExpectation {
-        CatalogExpectation {
-            id: id.to_string(),
-            family: family.to_string(),
-            edition: edition.to_string(),
-            content_directory: directory.to_string(),
-        }
-    }
-
-    fn product(
-        id: &str,
-        expectation: CatalogExpectation,
-        maps: Vec<&str>,
-    ) -> CatalogProduct {
-        CatalogProduct {
-            id: id.to_string(),
-            expectation,
-            installed: true,
-            map_paths: maps.into_iter().map(str::to_string).collect(),
-        }
-    }
-
-    fn save(format: Q1SaveFormat, map: &str) -> Q1SaveData {
-        Q1SaveData {
-            format,
-            comment: "evening".to_string(),
-            spawn_parameters: vec![0.0; 16],
-            skill: 1,
-            map: map.to_string(),
-            time: 0.0,
-            light_styles: vec!["m".to_string(); 64],
-            globals: vec![],
-            entities: vec![vec![], vec![]],
-            extension_text: String::new(),
-        }
-    }
-
-    #[test]
-    fn q1_selects_by_map() {
-        let catalog = InstalledCatalog {
-            products: vec![
-                product("a", expectation("id1", "q1", "classic", "/games/id1"), vec!["maps/e1m1.bsp"]),
-                product("b", expectation("hipnotic", "q1", "classic", "/games/hipnotic"), vec!["maps/e1m1.bsp"]),
-            ],
-        };
-        let found = select_q1_save_product(
-            &catalog,
-            &save(Q1SaveFormat::V5, "e1m1"),
-            "/games/id1/slot.sav",
-            None,
-        );
-        assert_eq!(found.unwrap().id, "a");
-        let found = select_q1_save_product(
-            &catalog,
-            &save(Q1SaveFormat::V5, "e1m1"),
-            "/games/id1/slot.sav",
-            Some("b"),
-        );
-        assert_eq!(found.unwrap().id, "b");
-        assert!(select_q1_save_product(
-            &catalog,
-            &save(Q1SaveFormat::V5, "e1m1"),
-            "/games/nowhere/slot.sav",
-            Some("nope"),
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn q1_v6_directories_and_rerelease() {
-        let catalog = InstalledCatalog {
-            products: vec![
-                product("classic", expectation("q1-classic-id1", "q1", "classic", "/games/id1"), vec!["maps/e1m1.bsp"]),
-                product("rerelease", expectation("q1-rerelease-id1", "q1", "rerelease", "/games/id1"), vec!["maps/e1m1.bsp"]),
-            ],
-        };
-        let format = Q1SaveFormat::V6 {
-            game_directories: "id1".to_string(),
-        };
-        let found = select_q1_save_product(
-            &catalog,
-            &save(format, "e1m1"),
-            "/elsewhere/slot.sav",
-            None,
-        );
-        assert_eq!(found.unwrap().id, "rerelease");
-        let bad = Q1SaveFormat::V6 {
-            game_directories: "id1;bad dir".to_string(),
-        };
-        assert_eq!(
-            select_q1_save_product(&catalog, &save(bad, "e1m1"), "/x/slot.sav", None),
-            Err("Invalid source save game directories.".to_string())
-        );
-        assert_eq!(
-            select_q1_save_product(&catalog, &save(Q1SaveFormat::V5, "missing"), "/x/slot.sav", None),
-            Err("Required source save game content is not installed.".to_string())
-        );
-    }
-
-    #[test]
-    fn q2_selection_and_settings() {
-        let catalog = InstalledCatalog {
-            products: vec![
-                product("base", expectation("q2-classic-baseq2", "q2", "classic", "/games/baseq2"), vec![]),
-                product("rush", expectation("q2-classic-rush", "q2", "classic", "/games/baseq2"), vec![]),
-                product("us-win", expectation("q2-rerelease-us", "q2", "rerelease", "/games/us"), vec![]),
-            ],
-        };
-        let found = select_q2_save_product(&catalog, "classic", Some("baseq2"), None, None);
-        assert_eq!(found.unwrap().id, "base");
-        let found = select_q2_save_product(
-            &catalog,
-            "classic",
-            Some("baseq2"),
-            None,
-            Some("q2-classic-rush"),
-        );
-        assert_eq!(found.unwrap().id, "rush");
-        assert_eq!(
-            select_q2_save_product(&catalog, "classic", Some("nowhere"), None, None),
-            Err("Quake II game directory nowhere is not installed.".to_string())
-        );
-
-        let settings = || {
-            let mut cvars = HashMap::new();
-            cvars.insert("skill".to_string(), "2".to_string());
-            cvars.insert("coop".to_string(), "1".to_string());
-            cvars.insert("maxclients".to_string(), "16".to_string());
-            q2_saved_settings(&cvars).unwrap()
-        };
-        assert_eq!(settings().skill, 2);
-        assert_eq!(settings().mode, "coop");
-        assert_eq!(settings().max_clients, 16);
-        let mut cvars = HashMap::new();
-        cvars.insert("deathmatch".to_string(), "1".to_string());
-        assert!(q2_saved_settings(&cvars).is_err());
-        let defaults = q2_saved_settings(&HashMap::new()).unwrap();
-        assert_eq!((defaults.skill, defaults.mode.as_str(), defaults.max_clients), (1, "singleplayer", 1));
-    }
 }

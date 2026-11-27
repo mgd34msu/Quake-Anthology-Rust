@@ -20,7 +20,11 @@ use crate::q3_grapple::{
 pub use crate::q3_grapple::can_damage as q3_can_damage;
 
 fn entity_origin(entity: &crate::game_state::GameEntity) -> [f64; 3] {
-    [entity.origin.x as f64, entity.origin.y as f64, entity.origin.z as f64]
+    [
+        entity.origin.x as f64,
+        entity.origin.y as f64,
+        entity.origin.z as f64,
+    ]
 }
 
 fn damageable_candidate(entity: &crate::game_state::GameEntity, slot: usize) -> bool {
@@ -58,9 +62,8 @@ pub fn q3_radius_damage_live(
     radius: f64,
     ignore: Option<usize>,
 ) -> bool {
-    let mut always_clear = |_start: [f64; 3], _end: [f64; 3]| -> (f64, Option<usize>) {
-        (1.0, None)
-    };
+    let mut always_clear =
+        |_start: [f64; 3], _end: [f64; 3]| -> (f64, Option<usize>) { (1.0, None) };
     q3_radius_damage_live_with_trace(pool, origin, amount, radius, ignore, &mut always_clear)
 }
 
@@ -100,7 +103,12 @@ where
         }
         let points = radius_points(amount, distance, radius);
         let direction = radius_direction(target_origin, origin);
-        candidates.push(Candidate { slot, points, target_origin, direction });
+        candidates.push(Candidate {
+            slot,
+            points,
+            target_origin,
+            direction,
+        });
     }
     let mut hit_client = false;
     for candidate in candidates {

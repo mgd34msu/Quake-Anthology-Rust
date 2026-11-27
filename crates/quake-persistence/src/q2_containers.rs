@@ -76,17 +76,27 @@ pub fn pack_configstrings(
     ordered.sort_by_key(|(index, _)| *index);
     for (index, value) in ordered {
         if *index >= count {
-            return Err(err("q2.configstring", "configstring index outside the source range"));
+            return Err(err(
+                "q2.configstring",
+                "configstring index outside the source range",
+            ));
         }
         if value.contains('\0') {
-            return Err(err("q2.configstring", "configstring contains an interior NUL"));
+            return Err(err(
+                "q2.configstring",
+                "configstring contains an interior NUL",
+            ));
         }
-        let bytes = text_bytes(value).map_err(|_| err("q2.configstring", "configstring is not byte-valued"))?;
+        let bytes = text_bytes(value)
+            .map_err(|_| err("q2.configstring", "configstring is not byte-valued"))?;
         let start = index * width;
         if start + bytes.len() >= memory.len() {
-            return Err(err("q2.configstring", "configstring runs past the configstring array"));
+            return Err(err(
+                "q2.configstring",
+                "configstring runs past the configstring array",
+            ));
         }
-        let fill_end = (start + bytes.len().max(0).max(width) + 1).min(memory.len());
+        let fill_end = (start + bytes.len().max(width) + 1).min(memory.len());
         memory[start..fill_end].fill(0);
         memory[start..start + bytes.len()].copy_from_slice(&bytes);
     }
@@ -130,7 +140,10 @@ pub fn classic_portal_bytes(portals: &[(usize, bool)]) -> Result<Vec<u8>, SaveFo
 /// default and is not listed.
 pub fn classic_portals_from(bytes: &[u8]) -> Result<Vec<(usize, bool)>, SaveFormatError> {
     if bytes.len() != Q2_CLASSIC_AREA_PORTALS * 4 {
-        return Err(err("q2.portals", "classic portal state must hold MAX_MAP_AREAPORTALS ints"));
+        return Err(err(
+            "q2.portals",
+            "classic portal state must hold MAX_MAP_AREAPORTALS ints",
+        ));
     }
     let mut portals = Vec::new();
     for portal in 0..Q2_CLASSIC_AREA_PORTALS {
@@ -159,7 +172,10 @@ pub fn rerelease_portal_bytes(
     let mut bytes = vec![0u8; count];
     for (portal, open) in portals {
         if *portal >= count {
-            return Err(err("q2.portals", "area portal outside the map's portal count"));
+            return Err(err(
+                "q2.portals",
+                "area portal outside the map's portal count",
+            ));
         }
         bytes[*portal] = if *open { 1 } else { 0 };
     }
@@ -185,7 +201,8 @@ fn read_length_string(reader: &mut ContainerReader) -> Result<String, SaveFormat
 }
 
 fn write_length_string(out: &mut Vec<u8>, value: &str) -> Result<(), SaveFormatError> {
-    let bytes = text_bytes(value).map_err(|_| err("q2-rerelease", "save string is not byte-valued"))?;
+    let bytes =
+        text_bytes(value).map_err(|_| err("q2-rerelease", "save string is not byte-valued"))?;
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&bytes);
     Ok(())
@@ -226,17 +243,30 @@ pub fn encode_q2_classic_server(save: &Q2ClassicServerSave) -> Result<Vec<u8>, S
 pub fn decode_q2_classic_level_metadata(bytes: &[u8]) -> Result<Q2LevelMetadata, SaveFormatError> {
     let size = Q2_CLASSIC_CONFIGSTRINGS * Q2_CLASSIC_CONFIGSTRING_WIDTH;
     if bytes.len() < size {
-        return Err(err("q2.sv2", "classic level metadata is shorter than the configstring array"));
+        return Err(err(
+            "q2.sv2",
+            "classic level metadata is shorter than the configstring array",
+        ));
     }
     Ok(Q2LevelMetadata {
-        configstrings: unpack_configstrings(&bytes[..size], Q2_CLASSIC_CONFIGSTRINGS, Q2_CLASSIC_CONFIGSTRING_WIDTH),
+        configstrings: unpack_configstrings(
+            &bytes[..size],
+            Q2_CLASSIC_CONFIGSTRINGS,
+            Q2_CLASSIC_CONFIGSTRING_WIDTH,
+        ),
         portal_bytes: bytes[size..].to_vec(),
     })
 }
 
 /// Encode classic level metadata.
-pub fn encode_q2_classic_level_metadata(save: &Q2LevelMetadata) -> Result<Vec<u8>, SaveFormatError> {
-    let mut out = pack_configstrings(&save.configstrings, Q2_CLASSIC_CONFIGSTRINGS, Q2_CLASSIC_CONFIGSTRING_WIDTH)?;
+pub fn encode_q2_classic_level_metadata(
+    save: &Q2LevelMetadata,
+) -> Result<Vec<u8>, SaveFormatError> {
+    let mut out = pack_configstrings(
+        &save.configstrings,
+        Q2_CLASSIC_CONFIGSTRINGS,
+        Q2_CLASSIC_CONFIGSTRING_WIDTH,
+    )?;
     out.extend_from_slice(&save.portal_bytes);
     Ok(out)
 }
@@ -279,7 +309,9 @@ pub fn decode_q2_rerelease_server(bytes: &[u8]) -> Result<Q2RereleaseServerSave,
 }
 
 /// Encode a rerelease `server.ssv`.
-pub fn encode_q2_rerelease_server(save: &Q2RereleaseServerSave) -> Result<Vec<u8>, SaveFormatError> {
+pub fn encode_q2_rerelease_server(
+    save: &Q2RereleaseServerSave,
+) -> Result<Vec<u8>, SaveFormatError> {
     let mut out = EVAS.to_vec();
     out.push(save.kind);
     write_length_string(&mut out, &save.comment)?;
@@ -299,7 +331,9 @@ pub fn encode_q2_rerelease_server(save: &Q2RereleaseServerSave) -> Result<Vec<u8
 /// Decode rerelease level metadata: `index u32, length u8, text` per
 /// non-empty slot, an index of -1, then the portal count (u16) and one
 /// byte per portal.
-pub fn decode_q2_rerelease_level_metadata(bytes: &[u8]) -> Result<Q2LevelMetadata, SaveFormatError> {
+pub fn decode_q2_rerelease_level_metadata(
+    bytes: &[u8],
+) -> Result<Q2LevelMetadata, SaveFormatError> {
     let mut reader = ContainerReader::new(bytes, "q2-rerelease/level.sv2");
     let mut memory = vec![0u8; Q2_RERELEASE_CONFIGSTRINGS * Q2_RERELEASE_CONFIGSTRING_WIDTH];
     loop {
@@ -323,14 +357,24 @@ pub fn decode_q2_rerelease_level_metadata(bytes: &[u8]) -> Result<Q2LevelMetadat
         return Err(err("q2-rerelease", "trailing level metadata"));
     }
     Ok(Q2LevelMetadata {
-        configstrings: unpack_configstrings(&memory, Q2_RERELEASE_CONFIGSTRINGS, Q2_RERELEASE_CONFIGSTRING_WIDTH),
+        configstrings: unpack_configstrings(
+            &memory,
+            Q2_RERELEASE_CONFIGSTRINGS,
+            Q2_RERELEASE_CONFIGSTRING_WIDTH,
+        ),
         portal_bytes,
     })
 }
 
 /// Encode rerelease level metadata.
-pub fn encode_q2_rerelease_level_metadata(save: &Q2LevelMetadata) -> Result<Vec<u8>, SaveFormatError> {
-    let memory = pack_configstrings(&save.configstrings, Q2_RERELEASE_CONFIGSTRINGS, Q2_RERELEASE_CONFIGSTRING_WIDTH)?;
+pub fn encode_q2_rerelease_level_metadata(
+    save: &Q2LevelMetadata,
+) -> Result<Vec<u8>, SaveFormatError> {
+    let memory = pack_configstrings(
+        &save.configstrings,
+        Q2_RERELEASE_CONFIGSTRINGS,
+        Q2_RERELEASE_CONFIGSTRING_WIDTH,
+    )?;
     let width = Q2_RERELEASE_CONFIGSTRING_WIDTH;
     let mut slots: Vec<(usize, usize)> = Vec::new();
     for index in 0..Q2_RERELEASE_CONFIGSTRINGS {
@@ -407,96 +451,8 @@ impl<'a> ContainerReader<'a> {
         let take = width.min(remaining);
         // Zero-pad short tails so read_fixed sees the NUL terminator.
         let mut padded = self.bytes[self.offset..self.offset + take].to_vec();
-        padded.extend(std::iter::repeat(0).take(width - take));
+        padded.extend(std::iter::repeat_n(0, width - take));
         self.offset += take;
         read_fixed(&padded, width)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn configstrings_round_trip() {
-        let entries = vec![
-            (0usize, "base1".to_string()),
-            (13, "hello".to_string()),
-            (14, "world".to_string()),
-        ];
-        let memory = pack_configstrings(&entries, 2080, 64).unwrap();
-        let back = unpack_configstrings(&memory, 2080, 64);
-        assert_eq!(back, entries);
-        // A string spanning slots covers the following slot starts.
-        let long = "x".repeat(70);
-        let memory = pack_configstrings(&[(0, long.clone())], 4, 64).unwrap();
-        let back = unpack_configstrings(&memory, 4, 64);
-        assert_eq!(back, vec![(0, long)]);
-        assert!(pack_configstrings(&[(2080, "nope".to_string())], 2080, 64).is_err());
-        assert!(pack_configstrings(&[(0, "a\0b".to_string())], 2080, 64).is_err());
-    }
-
-    #[test]
-    fn portals_round_trip() {
-        let bytes = classic_portal_bytes(&[(0, true), (1023, true)]).unwrap();
-        assert_eq!(classic_portals_from(&bytes).unwrap(), vec![(0, true), (1023, true)]);
-        assert!(classic_portals_from(&[0u8; 10]).is_err());
-        let bytes = rerelease_portal_bytes(&[(1, true)], 3).unwrap();
-        assert_eq!(rerelease_portals_from(&bytes), vec![(1, true)]);
-        assert!(rerelease_portal_bytes(&[(3, true)], 3).is_err());
-    }
-
-    #[test]
-    fn classic_server_round_trip() {
-        let save = Q2ClassicServerSave {
-            comment: "evening".to_string(),
-            map_command: "base1".to_string(),
-            cvars: vec![SavedCvar {
-                name: "skill".to_string(),
-                value: "2".to_string(),
-            }],
-        };
-        let bytes = encode_q2_classic_server(&save).unwrap();
-        assert_eq!(decode_q2_classic_server(&bytes).unwrap(), save);
-    }
-
-    #[test]
-    fn classic_level_round_trip() {
-        let meta = Q2LevelMetadata {
-            configstrings: vec![(0, "base1".to_string())],
-            portal_bytes: classic_portal_bytes(&[(5, true)]).unwrap(),
-        };
-        let bytes = encode_q2_classic_level_metadata(&meta).unwrap();
-        assert_eq!(decode_q2_classic_level_metadata(&bytes).unwrap(), meta);
-        assert!(decode_q2_classic_level_metadata(&[0u8; 10]).is_err());
-    }
-
-    #[test]
-    fn rerelease_server_round_trip() {
-        let save = Q2RereleaseServerSave {
-            comment: "evening".to_string(),
-            map_command: "base1$start".to_string(),
-            cvars: vec![SavedCvar {
-                name: "skill".to_string(),
-                value: "2".to_string(),
-            }],
-            timestamp: 1_700_000_000,
-            kind: 1,
-        };
-        let bytes = encode_q2_rerelease_server(&save).unwrap();
-        assert!(bytes.starts_with(b"EVAS"));
-        assert_eq!(decode_q2_rerelease_server(&bytes).unwrap(), save);
-        assert!(decode_q2_rerelease_server(b"nope").is_err());
-    }
-
-    #[test]
-    fn rerelease_level_round_trip() {
-        let meta = Q2LevelMetadata {
-            configstrings: vec![(0, "base1".to_string()), (100, "q2".to_string())],
-            portal_bytes: vec![1, 0, 1],
-        };
-        let bytes = encode_q2_rerelease_level_metadata(&meta).unwrap();
-        assert_eq!(decode_q2_rerelease_level_metadata(&bytes).unwrap(), meta);
-    }
-}
-

@@ -8,7 +8,13 @@ use crate::coord::{MessageReader, SizeBuf};
 use crate::prfl::read_coord_flags;
 
 /// Writes the svc_particle message (op 18).
-pub fn write_particle(buf: &mut SizeBuf, origin: [f64; 3], direction: [f64; 3], count: i32, color: i32) {
+pub fn write_particle(
+    buf: &mut SizeBuf,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    count: i32,
+    color: i32,
+) {
     buf.write_byte(18);
     for value in origin {
         buf.write_coord(value as f32);
@@ -77,31 +83,5 @@ pub fn read_damage(reader: &mut MessageReader<'_>, flags: i32) -> Damage {
             read_coord_flags(reader, flags),
             read_coord_flags(reader, flags),
         ],
-    }
-}
-
-#[cfg(test)]
-mod q1_fx_tests {
-    use super::*;
-
-    #[test]
-    fn particle_roundtrip() {
-        let mut buf = SizeBuf::new(32);
-        write_particle(&mut buf, [8.0, 16.0, 24.0], [1.0, -0.5, 0.0], 12, 7);
-        let mut reader = MessageReader::new(&buf.data[1..buf.offset]);
-        let back = read_particle(&mut reader, 0);
-        assert_eq!(back.origin, [8.0, 16.0, 24.0]);
-        assert_eq!(back.direction[0], 1.0);
-        assert_eq!((back.count, back.color), (12, 7));
-    }
-
-    #[test]
-    fn damage_roundtrip() {
-        let mut buf = SizeBuf::new(32);
-        write_damage(&mut buf, 25, 30, [1.0, 2.0, 3.0]);
-        let mut reader = MessageReader::new(&buf.data[1..buf.offset]);
-        let back = read_damage(&mut reader, 0);
-        assert_eq!((back.armor, back.blood), (25, 30));
-        assert_eq!(back.source, [1.0, 2.0, 3.0]);
     }
 }

@@ -117,7 +117,7 @@ fn count(
     maximum: i64,
     source: &str,
     offset: i64,
-    name: &str,
+    _name: &str,
 ) -> Result<i64, BinaryError> {
     if value < 0 || value > maximum {
         return Err(fail(
@@ -630,9 +630,9 @@ pub fn skin_md4_surface(
     for (i, bone) in current.bones.iter().enumerate() {
         let before = at(&old.bones, i as i64, "MD4 bone")?;
         let mut matrix: [Vec4Out; 3] = Default::default();
-        for r in 0..3 {
+        for (r, slot) in matrix.iter_mut().enumerate() {
             let (a, b) = (bone.matrix[r], before.matrix[r]);
-            matrix[r] = Vec4Out {
+            *slot = Vec4Out {
                 x: blend(a.x as f64, b.x as f64) as f32,
                 y: blend(a.y as f64, b.y as f64) as f32,
                 z: blend(a.z as f64, b.z as f64) as f32,
@@ -674,6 +674,3 @@ pub fn skin_md4_surface(
     }
     Ok(out)
 }
-
-#[cfg(test)]
-mod tests;

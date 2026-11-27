@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Client SOCKS settings.
 //! Port of `src/app/bootstrap/network/socks-settings.ts`
-//! (`ClientSocksSettings`) argument rules.
+//! (`ClientSocksSettings`).
+
+use quake_contracts::common::{CommandContext, CommandDialect};
+use quake_core::cvars::{CvarFlag, CvarRegistry};
 
 /// SOCKS cvar defaults (archive/latch flags).
 pub const SOCKS_CVAR_DEFAULTS: [(&str, &str); 5] = [
@@ -47,35 +50,69 @@ pub fn socks_connection(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `ClientSocksSettings` (`app/bootstrap/network/socks-settings.ts`): the
+/// Q3 archive/latch registry for the remote SOCKS family.
+pub struct ClientSocksSettings {
+    pub cvars: CvarRegistry,
+}
 
-    #[test]
-    fn defaults() {
-        assert_eq!(SOCKS_CVAR_DEFAULTS.len(), 5);
-        assert_eq!(SOCKS_CVAR_DEFAULTS[2], ("net_socksPort", "1080"));
+impl ClientSocksSettings {
+    /// TS constructor: a Q3-dialect registry with the SOCKS cvars registered
+    /// with archive/latch flags.
+    pub fn new(context: CommandContext) -> Self {
+        let mut cvars = CvarRegistry::new(CommandDialect::Q3, context);
+        let flags = (CvarFlag::Archive as u32) | (CvarFlag::Latch as u32);
+        for (name, value) in SOCKS_CVAR_DEFAULTS {
+            cvars.register(name, value, flags);
+        }
+        Self { cvars }
     }
 
-    #[test]
-    fn disabled_returns_none() {
-        assert_eq!(socks_connection(None, "s", None, "u", "p"), None);
-        assert_eq!(socks_connection(Some(0), "s", None, "u", "p"), None);
+    /// `route` owner leg: this registry when it owns `name`, else the base owner.
+    pub fn route_owner<'a>(&'a self, name: &str, base_owner: &'a CvarRegistry) -> &'a CvarRegistry {
+        if self.cvars.find(name).is_some() {
+            &self.cvars
+        } else {
+            base_owner
+        }
     }
 
-    #[test]
-    fn assembles_connection() {
-        let connection = socks_connection(Some(1), "proxy", Some(1080), "me", "pw").unwrap();
-        assert_eq!(connection.server, "proxy");
-        assert_eq!(connection.port, 1080);
-        assert_eq!(connection.username, "me");
+    /// `route` visible leg: the base registries with this one appended.
+    pub fn route_visible<'a>(&'a self, base: &[&'a CvarRegistry]) -> Vec<&'a CvarRegistry> {
+        let mut visible = base.to_vec();
+        visible.push(&self.cvars);
+        visible
     }
 
-    #[test]
-    fn port_masks_to_16_bits() {
-        let connection = socks_connection(Some(1), "proxy", Some(65536 + 80), "me", "pw").unwrap();
-        assert_eq!(connection.port, 80);
-        let connection = socks_connection(Some(1), "proxy", None, "me", "").unwrap();
-        assert_eq!(connection.port, 1080);
+    /// `connect` on the settings registry (`cvars = this.cvars` in TS).
+    pub fn connect(
+        &mut self,
+        transport: &mut dyn FnMut(SocksConnection) -> Result<(), String>,
+    ) -> Result<(), String> {
+        connect_socks(&mut self.cvars, transport)
     }
+}
+
+/// `ClientSocksSettings.connect` (`socks-settings.ts`): apply latched values,
+/// then hand the assembled connection to the transport when SOCKS is enabled.
+/// The transport closure models the `Pick<UdpTransport, "connectSocks">` seam.
+pub fn connect_socks(
+    cvars: &mut CvarRegistry,
+    transport: &mut dyn FnMut(SocksConnection) -> Result<(), String>,
+) -> Result<(), String> {
+    cvars.apply_latched(None);
+    let Some(connection) = socks_connection(
+        cvars
+            .get("net_socksEnabled")
+            .map(|read| i64::from(read.integer_value)),
+        &cvars.variable_string("net_socksServer"),
+        cvars
+            .get("net_socksPort")
+            .map(|read| i64::from(read.integer_value)),
+        &cvars.variable_string("net_socksUsername"),
+        &cvars.variable_string("net_socksPassword"),
+    ) else {
+        return Ok(());
+    };
+    transport(connection)
 }

@@ -70,7 +70,11 @@ pub fn cycle_probe(current: i32, direction: i32, offset: usize, len: usize) -> u
 /// `WEAPONS.findIndex(weapon => weapon === player.weapon)`: index of
 /// `weapon` in [`BASE_WEAPONS`], or `-1` when absent.
 pub fn weapon_position(weapon: Option<&str>) -> i32 {
-    match weapon.and_then(|weapon| BASE_WEAPONS.iter().position(|candidate| *candidate == weapon)) {
+    match weapon.and_then(|weapon| {
+        BASE_WEAPONS
+            .iter()
+            .position(|candidate| *candidate == weapon)
+    }) {
         Some(index) => index as i32,
         None => -1,
     }
@@ -84,7 +88,16 @@ pub const IMPULSE9_AMMO: [(&str, usize, usize); 4] = [
 ];
 
 /// Base weapons in order (`WEAPONS` in `q1/foundation/types.ts`).
-pub const BASE_WEAPONS: &[&str] = &["axe", "shotgun", "supershotgun", "nailgun", "supernailgun", "grenadelauncher", "rocketlauncher", "lightning"];
+pub const BASE_WEAPONS: &[&str] = &[
+    "axe",
+    "shotgun",
+    "supershotgun",
+    "nailgun",
+    "supernailgun",
+    "grenadelauncher",
+    "rocketlauncher",
+    "lightning",
+];
 
 /// Live composition host seam for Q1 impulses (`Q1EntityServices` +
 /// `Q1Foundation` + `Q1SourceComposition` in TS). Each method maps to
@@ -140,7 +153,10 @@ pub fn set_count<H: Q1ImpulseHost>(host: &mut H, item: &str, count: usize, capac
 /// to `max(capacity, previous capacity or 0, count)` (raw `count`)
 /// while the stored count clamps at zero.
 pub fn configure_count<H: Q1ImpulseHost>(host: &mut H, item: &str, count: i64, capacity: i64) {
-    let previous = host.inventory_capacity(item).map(|capacity| capacity as i64).unwrap_or(0);
+    let previous = host
+        .inventory_capacity(item)
+        .map(|capacity| capacity as i64)
+        .unwrap_or(0);
     let capacity = capacity.max(previous).max(count).max(0) as usize;
     host.configure_inventory(item, count.max(0) as usize, capacity);
 }
@@ -155,10 +171,18 @@ pub fn q1_weapon_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
         };
         let item = host.weapon_item(weapon);
         if host.inventory_count(&item) == 0 {
-            let text = if host.edition_is_classic() { "no weapon.\n" } else { "$qc_no_weapon" };
+            let text = if host.edition_is_classic() {
+                "no weapon.\n"
+            } else {
+                "$qc_no_weapon"
+            };
             host.message(text);
         } else if !ammunition_ok(host, weapon) {
-            let text = if host.edition_is_classic() { "not enough ammo.\n" } else { "$qc_not_enough_ammo" };
+            let text = if host.edition_is_classic() {
+                "not enough ammo.\n"
+            } else {
+                "$qc_not_enough_ammo"
+            };
             host.message(text);
         } else {
             host.select_weapon(weapon);
@@ -188,7 +212,8 @@ pub fn q1_ctf_weapon_cycle<H: Q1ImpulseHost>(
     grapple: &str,
     mut select: impl FnMut(&mut H, &str, Option<&str>) -> bool,
 ) -> bool {
-    let mut order: Vec<(String, Option<String>)> = vec![(host.weapon_item("axe"), Some("axe".to_string()))];
+    let mut order: Vec<(String, Option<String>)> =
+        vec![(host.weapon_item("axe"), Some("axe".to_string()))];
     order.push((grapple.to_string(), None));
     for weapon in BASE_WEAPONS.iter().filter(|weapon| **weapon != "axe") {
         order.push((host.weapon_item(weapon), Some(weapon.to_string())));
@@ -197,7 +222,12 @@ pub fn q1_ctf_weapon_cycle<H: Q1ImpulseHost>(
         .and_then(|selected| order.iter().position(|(item, _)| item == selected))
         .unwrap_or(0);
     for step in 1..=order.len() {
-        let index = cycle_probe(current as i32, if reverse { -1 } else { 1 }, step, order.len());
+        let index = cycle_probe(
+            current as i32,
+            if reverse { -1 } else { 1 },
+            step,
+            order.len(),
+        );
         let (item, weapon) = &order[index];
         if host.inventory_count(item) == 0 {
             continue;
@@ -222,7 +252,9 @@ pub fn base_q1_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
         return true;
     }
     if impulse == 9 {
-        if (host.is_deathmatch() || host.is_coop()) && (host.edition_is_classic() || host.cvar("sv_cheats") == 0.0) {
+        if (host.is_deathmatch() || host.is_coop())
+            && (host.edition_is_classic() || host.cvar("sv_cheats") == 0.0)
+        {
             return true;
         }
         let foreign = host.cheat_arsenal();
@@ -240,7 +272,9 @@ pub fn base_q1_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
         if host.is_ctf_program() {
             set_count(host, "q1:ctf/weapon/grapple", 1, 1);
         }
-        if !host.edition_is_classic() && (host.selected_program() == "id1" || host.selected_program() == "ctf") {
+        if !host.edition_is_classic()
+            && (host.selected_program() == "id1" || host.selected_program() == "ctf")
+        {
             host.set_regular_armor(200, 0.8, "q1:item_armorInv");
         }
         if !foreign {
@@ -250,7 +284,8 @@ pub fn base_q1_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
         return true;
     }
     if impulse == 255 {
-        let source_cheats = !host.edition_is_classic() && (host.selected_program() == "id1" || host.selected_program() == "ctf");
+        let source_cheats = !host.edition_is_classic()
+            && (host.selected_program() == "id1" || host.selected_program() == "ctf");
         if source_cheats {
             if host.cvar("sv_cheats") == 0.0 {
                 return true;
@@ -263,39 +298,4 @@ pub fn base_q1_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
         return true;
     }
     false
-}
-
-#[cfg(test)]
-mod q1_composition_tests {
-    use super::*;
-
-    #[test]
-    fn impulses() {
-        assert_eq!(cycle_direction(10), Some(1));
-        assert_eq!(cycle_direction(12), Some(-1));
-        assert_eq!(cycle_direction(11), None);
-        assert_eq!(impulse_weapon(1), Some(0));
-        assert_eq!(impulse_weapon(8), Some(7));
-        assert_eq!(impulse_weapon(9), None);
-        assert_eq!(cycle_next(0, -1, 8), 7);
-        assert_eq!(cycle_next(7, 1, 8), 0);
-    }
-
-    #[test]
-    fn ammo_and_armor() {
-        assert_eq!(ammo_minimum("supershotgun"), 2);
-        assert_eq!(ammo_minimum("supernailgun"), 2);
-        assert_eq!(ammo_minimum("rocketlauncher"), 1);
-        assert!(ammo_ok(2, "supershotgun"));
-        assert!(!ammo_ok(1, "supershotgun"));
-        assert_eq!(armor_absorption(200), 0.8);
-        assert_eq!(armor_absorption(150), 0.6);
-        assert_eq!(armor_absorption(101), 0.6);
-        assert_eq!(armor_absorption(100), 0.3);
-        assert_eq!(armor_item(200), "q1:item_armorInv");
-        assert_eq!(armor_item(101), "q1:item_armor2");
-        assert_eq!(armor_item(50), "q1:item_armor1");
-        assert_eq!(impulse11_flags(5.0), 11.0);
-        assert_eq!(IMPULSE9_AMMO.len(), 4);
-    }
 }

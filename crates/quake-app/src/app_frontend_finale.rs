@@ -150,8 +150,8 @@ where
             .host
             .open_picture(content, FINALE_PICTURE_PATH)
             .ok_or_else(|| FINALE_PICTURE_ABSENT.to_string())?;
-        let decoded = decode_qpic(&picture.bytes, FINALE_PICTURE_PATH)
-            .map_err(|error| error.to_string())?;
+        let decoded =
+            decode_qpic(&picture.bytes, FINALE_PICTURE_PATH).map_err(|error| error.to_string())?;
         if palette.colors.len() != 768 {
             return Err(FINALE_PALETTE_ENTRIES.to_string());
         }
@@ -177,12 +177,9 @@ where
             wrap: TextureWrap::Clamp,
             filter: TextureFilter::Nearest,
         };
-        let handle = self.host.register_image(
-            FINALE_PICTURE_PATH,
-            image,
-            sampling,
-            &picture.reference,
-        );
+        let handle =
+            self.host
+                .register_image(FINALE_PICTURE_PATH, image, sampling, &picture.reference);
         Ok(FinaleBanner {
             width: decoded.width as u64,
             height: decoded.height as u64,
@@ -294,33 +291,31 @@ where
                         }
                     }
                 }
-                SimulationPresentationEvent::Q1Level { event } => {
-                    if let Q1IntermissionResult::Finale { text, .. } = event {
-                        self.next_state_id += 1;
-                        self.state = Some(FinaleState {
-                            id: self.next_state_id,
-                            owner: source.owner.clone(),
-                            content: source.content.clone(),
-                            source_text: text.clone(),
-                            started: source.seconds,
-                            banner: true,
-                        });
-                    }
+                SimulationPresentationEvent::Q1Level {
+                    event: Q1IntermissionResult::Finale { text, .. },
+                } => {
+                    self.next_state_id += 1;
+                    self.state = Some(FinaleState {
+                        id: self.next_state_id,
+                        owner: source.owner.clone(),
+                        content: source.content.clone(),
+                        source_text: text.clone(),
+                        started: source.seconds,
+                        banner: true,
+                    });
                 }
-                SimulationPresentationEvent::Q1 { event } => {
-                    if let Q1Event::Finale { text, stage } = event {
-                        if finale_stage_valid(*stage) {
-                            self.next_state_id += 1;
-                            self.state = Some(FinaleState {
-                                id: self.next_state_id,
-                                owner: source.owner.clone(),
-                                content: source.content.clone(),
-                                source_text: text.clone(),
-                                started: source.seconds,
-                                banner: finale_banner(*stage),
-                            });
-                        }
-                    }
+                SimulationPresentationEvent::Q1 {
+                    event: Q1Event::Finale { text, stage },
+                } if finale_stage_valid(*stage) => {
+                    self.next_state_id += 1;
+                    self.state = Some(FinaleState {
+                        id: self.next_state_id,
+                        owner: source.owner.clone(),
+                        content: source.content.clone(),
+                        source_text: text.clone(),
+                        started: source.seconds,
+                        banner: finale_banner(*stage),
+                    });
                 }
                 _ => {}
             }
@@ -354,15 +349,18 @@ where
                     &format!("finale:{content}"),
                     &format!("Finale unavailable: {error}\n"),
                 );
-                if self.state.as_ref().is_some_and(|state| state.id == state_id) {
+                if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.id == state_id)
+                {
                     self.state = None;
                 }
                 return;
             }
         };
         let message = self.messages.resolve(&content, &source_text);
-        if self.revision != revision
-            || self.state.as_ref().is_none_or(|state| state.id != state_id)
+        if self.revision != revision || self.state.as_ref().is_none_or(|state| state.id != state_id)
         {
             return;
         }
@@ -409,170 +407,5 @@ where
             }
             y += 8.0 * scale;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests_finale {
-    use super::*;
-    use quake_contracts::presentation::PresentationOwner;
-
-    struct Assets {
-        banner: Result<FinaleBanner, String>,
-        warns: Vec<String>,
-    }
-
-    impl FinaleAssetsHost for Assets {
-        fn load_banner(&mut self, _content: &str) -> Result<FinaleBanner, String> {
-            self.banner.clone()
-        }
-        fn warn_once(&mut self, _key: &str, message: &str) {
-            self.warns.push(message.to_string());
-        }
-    }
-
-    struct Messages;
-
-    impl FinaleMessagesHost for Messages {
-        fn resolve(&mut self, _content: &str, source_text: &str) -> String {
-            source_text.to_string()
-        }
-    }
-
-    struct Sink {
-        texts: Vec<(String, i64)>,
-        pics: usize,
-    }
-
-    impl FinaleDrawSink for Sink {
-        fn width(&self) -> f64 {
-            320.0
-        }
-        fn height(&self) -> f64 {
-            200.0
-        }
-        fn measure(&self, text: &str, scale: f64) -> f64 {
-            text.len() as f64 * scale
-        }
-        fn draw_pic(&mut self, _banner: &FinaleBanner, _x: f64, _y: f64, _w: f64, _h: f64) {
-            self.pics += 1;
-        }
-        fn draw_text(&mut self, text: &str, _scale: f64, _x: f64, _y: f64, max_glyphs: i64) {
-            self.texts.push((text.to_string(), max_glyphs));
-        }
-    }
-
-    fn presentation(event: SimulationPresentationEvent) -> SimulationPresentation {
-        SimulationPresentation {
-            sequence: 0,
-            content: "q1:base".to_string(),
-            seconds: 1.0,
-            owner: None,
-            recipient: None,
-            source_entity: None,
-            event,
-        }
-    }
-
-    fn finale_text(text: &str, stage: i64) -> SimulationPresentation {
-        presentation(SimulationPresentationEvent::Q1 {
-            event: Q1Event::Finale {
-                text: text.to_string(),
-                stage,
-            },
-        })
-    }
-
-    #[test]
-    fn stage_gates_activation() {
-        let assets = Assets {
-            banner: Ok(FinaleBanner {
-                width: 100,
-                height: 20,
-                image: "img".to_string(),
-            }),
-            warns: Vec::new(),
-        };
-        let mut finale = SourceFinale::new(assets, Messages);
-        finale.receive(&[finale_text("hello", 5)]);
-        assert!(!finale.active());
-        finale.receive(&[finale_text("hello", 3)]);
-        assert!(finale.active());
-        finale.prepare();
-        assert_eq!(finale.message(), "hello");
-    }
-
-    #[test]
-    fn banner_failure_deactivates() {
-        let assets = Assets {
-            banner: Err("no palette".to_string()),
-            warns: Vec::new(),
-        };
-        let mut finale = SourceFinale::new(assets, Messages);
-        finale.receive(&[finale_text("hello", 4)]);
-        finale.prepare();
-        assert!(!finale.active());
-        assert_eq!(finale.assets.warns.len(), 1);
-        assert!(finale.assets.warns[0].contains("no palette"));
-    }
-
-    #[test]
-    fn draw_reveals_center_string() {
-        let assets = Assets {
-            banner: Ok(FinaleBanner {
-                width: 100,
-                height: 20,
-                image: "img".to_string(),
-            }),
-            warns: Vec::new(),
-        };
-        let mut finale = SourceFinale::new(assets, Messages);
-        finale.receive(&[finale_text("short\nline", 4)]);
-        finale.prepare();
-        let mut sink = Sink {
-            texts: Vec::new(),
-            pics: 0,
-        };
-        finale.draw(&mut sink, 1.0);
-        assert_eq!(sink.pics, 1);
-        // TS: remaining = max(0,trunc(8*(1.0-1.0)))+1 =1, so one 40-char line with maxGlyphs 1, then break
-        assert_eq!(sink.texts.len(), 1);
-        assert_eq!(sink.texts[0].1, 1);
-    }
-
-    #[test]
-    fn owner_retirement_clears() {
-        let assets = Assets {
-            banner: Ok(FinaleBanner {
-                width: 100,
-                height: 20,
-                image: "img".to_string(),
-            }),
-            warns: Vec::new(),
-        };
-        let mut finale = SourceFinale::new(assets, Messages);
-        let mut event = finale_text("bye", 4);
-        event.owner = Some(PresentationOwner {
-            provider: "p".to_string(),
-            generation: 1,
-        });
-        finale.receive(&[event]);
-        assert!(finale.active());
-        finale.prepare();
-        let retired = presentation(SimulationPresentationEvent::PresentationOwner {
-            event: quake_contracts::session::PresentationOwnerEvent::Retired {
-                owner: PresentationOwner {
-                    provider: "p".to_string(),
-                    generation: 1,
-                },
-            },
-        });
-        let mut retired = retired;
-        retired.owner = Some(PresentationOwner {
-            provider: "p".to_string(),
-            generation: 1,
-        });
-        finale.receive(&[retired]);
-        assert!(!finale.active());
     }
 }

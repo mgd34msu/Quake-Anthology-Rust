@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use quake_contracts::math::{Bounds, Vec3};
+use quake_contracts::scene_trace::{TraceQuery, TraceResult};
 use quake_core::math::vector_to_angles_rule;
 use quake_core::math::{
     add3, cross3, dot3, length3, normalize3, scale3, sub3, vec3, VectorToAnglesRule,
@@ -106,13 +107,86 @@ pub enum TravelWeaponMode {
     Grapple,
 }
 
-/// Rich prediction from the selected movement provider.
+/// Mover-model kind (`BotTravelModel.kind` union in
+/// `bots/behavior/q3/travel/types.ts`: `"elevator" | "bobbing" | "door"
+/// | "train" | "static"`). The struct field stays `&'static str` for
+/// compatibility with construction sites in other crates; `kind_enum`
+/// maps it onto these typed arms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotTravelModelKind {
+    Elevator,
+    Bobbing,
+    Door,
+    Train,
+    Static,
+}
+
+impl BotTravelModelKind {
+    /// Map a stored kind string onto its typed arm; `None` for
+    /// non-union strings (e.g. the `"none"` fallback for unknown models).
+    pub fn from_str(kind: &str) -> Option<Self> {
+        match kind {
+            "elevator" => Some(BotTravelModelKind::Elevator),
+            "bobbing" => Some(BotTravelModelKind::Bobbing),
+            "door" => Some(BotTravelModelKind::Door),
+            "train" => Some(BotTravelModelKind::Train),
+            "static" => Some(BotTravelModelKind::Static),
+            _ => None,
+        }
+    }
+
+    /// Exact union spelling as in the TS interface.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BotTravelModelKind::Elevator => "elevator",
+            BotTravelModelKind::Bobbing => "bobbing",
+            BotTravelModelKind::Door => "door",
+            BotTravelModelKind::Train => "train",
+            BotTravelModelKind::Static => "static",
+        }
+    }
+}
+
+/// Rich prediction from the selected movement provider (full
+/// `BotTravelPredictionResult` from `travel/types.ts`). Travel
+/// decisions read `end`, `velocity`, `frames`, `stop_event`, and
+/// `end_area`; the `trajectory`/`seconds`/`grounded`/`water_level`/
+/// `trace`/`bounds` fields mirror `BotMovementProjectionResult` in
+/// `behavior/prediction.rs`, and `from_projection` carries all of
+/// them across.
 pub struct BotTravelPredictionResult {
     pub end: Vec3,
     pub velocity: Vec3,
     pub frames: i32,
     pub stop_event: i32,
     pub end_area: Option<i32>,
+    pub trajectory: Vec<Vec3>,
+    pub seconds: f64,
+    pub grounded: bool,
+    pub water_level: i32,
+    pub trace: Option<(TraceQuery, TraceResult)>,
+    pub bounds: Option<Bounds>,
+}
+
+impl BotTravelPredictionResult {
+    /// Carry the full replay output into the travel result shape.
+    pub fn from_projection(
+        source: &crate::behavior::prediction::BotMovementProjectionResult,
+    ) -> Self {
+        BotTravelPredictionResult {
+            end: source.end,
+            velocity: source.velocity,
+            frames: source.frames,
+            stop_event: source.stop_event,
+            end_area: source.end_area,
+            trajectory: source.trajectory.clone(),
+            seconds: source.seconds,
+            grounded: source.grounded,
+            water_level: source.water_level,
+            trace: source.trace.clone(),
+            bounds: source.bounds,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +195,14 @@ pub struct BotTravelModel {
     pub origin: Vec3,
     pub bounds: Bounds,
     pub kind: &'static str,
+}
+
+impl BotTravelModel {
+    /// Typed view of [`BotTravelModel::kind`]; `None` for strings
+    /// outside the `BotTravelModelKind` union.
+    pub fn kind_enum(&self) -> Option<BotTravelModelKind> {
+        BotTravelModelKind::from_str(self.kind)
+    }
 }
 
 /// Execution host for the travel controller (subset of
@@ -147,6 +229,99 @@ pub trait BotTravelHost: Clone {
         pass_entity: i32,
         mask: i32,
     ) -> crate::behavior::q3::navigation::ServerTrace;
+}
+
+/// Cvar-name union in `travel/types.ts`: the move-state libvars a travel
+/// decision can read. The string-keyed `variable`/`variable_str` lookups
+/// spell the same names directly; `name`/`from_name` map between the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotMovementVariableName {
+    SvMaxStep,
+    SvMaxBarrier,
+    SvGravity,
+    RocketLauncherIndex,
+    BfgIndex,
+    GrappleIndex,
+    MissileEntityType,
+    OffhandGrapple,
+    GrappleOnCommand,
+    GrappleOffCommand,
+}
+
+impl BotMovementVariableName {
+    /// Exact cvar name as spelled in the TS union.
+    pub fn name(self) -> &'static str {
+        match self {
+            BotMovementVariableName::SvMaxStep => "svMaxStep",
+            BotMovementVariableName::SvMaxBarrier => "svMaxBarrier",
+            BotMovementVariableName::SvGravity => "svGravity",
+            BotMovementVariableName::RocketLauncherIndex => "rocketLauncherIndex",
+            BotMovementVariableName::BfgIndex => "bfgIndex",
+            BotMovementVariableName::GrappleIndex => "grappleIndex",
+            BotMovementVariableName::MissileEntityType => "missileEntityType",
+            BotMovementVariableName::OffhandGrapple => "offhandGrapple",
+            BotMovementVariableName::GrappleOnCommand => "grappleOnCommand",
+            BotMovementVariableName::GrappleOffCommand => "grappleOffCommand",
+        }
+    }
+
+    /// Map a cvar name back onto its variant; `None` outside the union.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "svMaxStep" => Some(BotMovementVariableName::SvMaxStep),
+            "svMaxBarrier" => Some(BotMovementVariableName::SvMaxBarrier),
+            "svGravity" => Some(BotMovementVariableName::SvGravity),
+            "rocketLauncherIndex" => Some(BotMovementVariableName::RocketLauncherIndex),
+            "bfgIndex" => Some(BotMovementVariableName::BfgIndex),
+            "grappleIndex" => Some(BotMovementVariableName::GrappleIndex),
+            "missileEntityType" => Some(BotMovementVariableName::MissileEntityType),
+            "offhandGrapple" => Some(BotMovementVariableName::OffhandGrapple),
+            "grappleOnCommand" => Some(BotMovementVariableName::GrappleOnCommand),
+            "grappleOffCommand" => Some(BotMovementVariableName::GrappleOffCommand),
+            _ => None,
+        }
+    }
+}
+
+/// Travel-decision context from `travel/types.ts` (`BotTravelContext`).
+/// The source `TravelStep` class implements this interface; in the Rust
+/// port the structural members (`host`, `actions`) stay on the struct, so
+/// this trait covers the behavioral surface only. The TS `variable` returns
+/// the live `BotMoveVariable` record; the Rust port narrows it to the
+/// numeric value, with `TravelStep::variable_str` covering the string
+/// payload, matching the existing string-keyed helpers.
+pub trait BotTravelContext {
+    fn variable(&self, name: BotMovementVariableName) -> f32;
+    fn time(&self) -> f64;
+    fn print(&self, severity: u8, text: &str);
+    fn area_presence(&self, area: i32) -> i32;
+    fn point_area(&self, point: Vec3) -> i32;
+    fn point_contents(&self, point: Vec3) -> i32;
+    fn reachability(&self, number: i32) -> Option<TravelReachability>;
+    fn model_info(&self, model: i32) -> Option<BotTravelModel>;
+    fn on_mover(&self, state: &BotMoveState, reach: &TravelReachability) -> bool;
+    fn mover_down(&self, reach: &TravelReachability) -> bool;
+    fn weapon(&self, client: i32, mode: TravelWeaponMode) -> i32;
+    fn vector_to_angles(&self, direction: Vec3) -> Vec3;
+    fn gap_distance(&self, origin: Vec3, direction: Vec3, entity: i32) -> f64;
+    fn check_barrier_jump(&mut self, state: &mut BotMoveState, direction: Vec3, speed: f64)
+        -> bool;
+    fn check_blocked(
+        &mut self,
+        state: &mut BotMoveState,
+        direction: Vec3,
+        bottom: bool,
+        result: &mut BotMoveResult,
+    );
+    fn jump_run_start(&self, state: &BotMoveState, reach: &TravelReachability) -> Vec3;
+    fn jump_speed(
+        &self,
+        state: &BotMoveState,
+        start: Vec3,
+        end: Vec3,
+        initial_vertical_velocity: f64,
+    ) -> (bool, f64);
+    fn air_control(&self, state: &BotMoveState, goal: Vec3) -> (bool, Vec3, f64);
 }
 
 type SharedNavigation<'a, H> = Rc<SourceBotNavigation<'a, H>>;
@@ -180,8 +355,7 @@ impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> TravelStep<'a, 's, H> {
 
     fn with_graph<R>(&self, think: impl FnOnce(&mut TravelGraph<'_, 'a>) -> R) -> R {
         let mut guard = self.runtime.borrow_mut();
-        let asset = guard.graph_asset();
-        let mut graph = TravelGraph::new(&mut guard, asset);
+        let mut graph = TravelGraph::new(&mut guard);
         graph.time = f(BotTravelHost::time(&self.host));
         think(&mut graph)
     }
@@ -204,6 +378,17 @@ impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> TravelStep<'a, 's, H> {
 
     pub fn variable_str(&self, name: &'static str) -> String {
         self.host.lib_var_str(name)
+    }
+
+    /// Typed form of `variable` mirroring `BotTravelContext.variable`; the
+    /// existing string-literal call sites are unchanged.
+    pub fn variable_named(&self, name: BotMovementVariableName) -> f32 {
+        self.variable(name.name())
+    }
+
+    /// Typed string form for variants whose payload is a command string.
+    pub fn variable_str_named(&self, name: BotMovementVariableName) -> String {
+        self.variable_str(name.name())
     }
 
     pub fn point_contents(&self, point: Vec3) -> i32 {
@@ -289,17 +474,18 @@ impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> TravelStep<'a, 's, H> {
 
     fn against_ladder(&self, state: &BotMoveState) -> bool {
         let runtime = self.runtime_client(state.client());
-        let profile = runtime.borrow().profile().clone();
+        let (profile, has_aas) = {
+            let rt = runtime.borrow();
+            (rt.profile().clone(), rt.graph_asset().is_some())
+        };
         if !profile.capabilities.contains(&TravelMode::Ladder) {
             return false;
         }
-        let asset = runtime.borrow().graph_asset();
         let origin = state.origin();
-        if asset.is_none() {
+        if !has_aas {
             let merged = runtime.borrow().world_contents_for(&profile, origin);
             return (merged & 0x20000000) != 0;
         }
-        let asset = asset.expect("AAS ladder check needs asset");
         let mut number = 0;
         for offset in [
             zero(),
@@ -313,6 +499,8 @@ impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> TravelStep<'a, 's, H> {
                 break;
             }
         }
+        let rt = runtime.borrow();
+        let asset = rt.graph_asset().expect("AAS ladder check needs asset");
         let Some(area) = asset.areas.get(number as usize).copied() else {
             return false;
         };
@@ -991,12 +1179,12 @@ impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> TravelStep<'a, 's, H> {
             let entity = self.on_top_of_entity(state);
             if entity != -1 {
                 let model_number = BotTravelHost::entity_model_index(&self.host, entity);
-                let kind = self
-                    .model_info(model_number)
-                    .map(|m| m.kind)
-                    .unwrap_or("none");
-                if kind == "elevator" || kind == "bobbing" {
-                    let type_ = if kind == "elevator" {
+                let kind = self.model_info(model_number).and_then(|m| m.kind_enum());
+                if matches!(
+                    kind,
+                    Some(BotTravelModelKind::Elevator) | Some(BotTravelModelKind::Bobbing)
+                ) {
+                    let type_ = if kind == Some(BotTravelModelKind::Elevator) {
                         travel_type::ELEVATOR
                     } else {
                         travel_type::FUNCBOB
@@ -1020,12 +1208,15 @@ impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> TravelStep<'a, 's, H> {
                             f(self.time()) + reachability_time(&described)
                         ));
                     }
-                    result.flags |= if kind == "elevator" {
+                    result.flags |= if kind == Some(BotTravelModelKind::Elevator) {
                         BotMoveResultFlag::OnTopOfElevator as i32
                     } else {
                         BotMoveResultFlag::OnTopOfFuncBob as i32
                     };
-                } else if kind == "door" || kind == "static" {
+                } else if matches!(
+                    kind,
+                    Some(BotTravelModelKind::Door) | Some(BotTravelModelKind::Static)
+                ) {
                     state.set_area(
                         self.navigation
                             .fuzzy_point_reachability_area(state.origin()),
@@ -1207,6 +1398,99 @@ impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> TravelStep<'a, 's, H> {
             state.set_reachability_time(f(state.reachability_time() as f64 - blocked_time));
         }
         state.set_last_origin(state.origin());
+    }
+}
+
+impl<'a, 's, H: BotTravelHost + SourceBotNavigationHost> BotTravelContext
+    for TravelStep<'a, 's, H>
+{
+    fn variable(&self, name: BotMovementVariableName) -> f32 {
+        self.variable_named(name)
+    }
+
+    fn time(&self) -> f64 {
+        self.time()
+    }
+
+    fn print(&self, severity: u8, text: &str) {
+        self.print(severity, text)
+    }
+
+    fn area_presence(&self, area: i32) -> i32 {
+        self.area_presence(area)
+    }
+
+    fn point_area(&self, point: Vec3) -> i32 {
+        self.point_area(point)
+    }
+
+    fn point_contents(&self, point: Vec3) -> i32 {
+        self.point_contents(point)
+    }
+
+    fn reachability(&self, number: i32) -> Option<TravelReachability> {
+        self.reachability(number)
+    }
+
+    fn model_info(&self, model: i32) -> Option<BotTravelModel> {
+        self.model_info(model)
+    }
+
+    fn on_mover(&self, state: &BotMoveState, reach: &TravelReachability) -> bool {
+        self.on_mover(state, reach)
+    }
+
+    fn mover_down(&self, reach: &TravelReachability) -> bool {
+        self.mover_down(reach)
+    }
+
+    fn weapon(&self, client: i32, mode: TravelWeaponMode) -> i32 {
+        self.weapon(client, mode)
+    }
+
+    fn vector_to_angles(&self, direction: Vec3) -> Vec3 {
+        self.vector_to_angles(direction)
+    }
+
+    fn gap_distance(&self, origin: Vec3, direction: Vec3, entity: i32) -> f64 {
+        self.gap_distance(origin, direction, entity)
+    }
+
+    fn check_barrier_jump(
+        &mut self,
+        state: &mut BotMoveState,
+        direction: Vec3,
+        speed: f64,
+    ) -> bool {
+        self.check_barrier_jump(state, direction, speed)
+    }
+
+    fn check_blocked(
+        &mut self,
+        state: &mut BotMoveState,
+        direction: Vec3,
+        bottom: bool,
+        result: &mut BotMoveResult,
+    ) {
+        self.check_blocked(state, direction, bottom, result)
+    }
+
+    fn jump_run_start(&self, state: &BotMoveState, reach: &TravelReachability) -> Vec3 {
+        self.jump_run_start(state, reach)
+    }
+
+    fn jump_speed(
+        &self,
+        _state: &BotMoveState,
+        start: Vec3,
+        end: Vec3,
+        initial_vertical_velocity: f64,
+    ) -> (bool, f64) {
+        self.jump_speed(start, end, initial_vertical_velocity)
+    }
+
+    fn air_control(&self, state: &BotMoveState, goal: Vec3) -> (bool, Vec3, f64) {
+        self.air_control(state, goal)
     }
 }
 

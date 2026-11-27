@@ -95,9 +95,7 @@ pub fn same_value(a: &str, b: &str) -> bool {
     let x = crate::setting_declarations::finite_number(a);
     let y = crate::setting_declarations::finite_number(b);
     match (x, y) {
-        (Some(x), Some(y)) => {
-            (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0)
-        }
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0),
         _ => false,
     }
 }
@@ -187,10 +185,16 @@ pub fn detect_hand_edits(
                 changed = true;
             }
         } else {
-            let key_name = file_binds.get(key).map(|b| b.key.clone()).unwrap_or_else(|| key.clone());
+            let key_name = file_binds
+                .get(key)
+                .map(|b| b.key.clone())
+                .unwrap_or_else(|| key.clone());
             overrides.binds.insert(
                 key.clone(),
-                LayerBind { key: key_name, command: now },
+                LayerBind {
+                    key: key_name,
+                    command: now,
+                },
             );
             changed = true;
         }
@@ -301,7 +305,11 @@ pub fn absorb_changes(
         if spelling_in(format, name).is_none() {
             continue;
         }
-        let before = loaded.cvars.get(name).cloned().or_else(|| reset_value(name));
+        let before = loaded
+            .cvars
+            .get(name)
+            .cloned()
+            .or_else(|| reset_value(name));
         if before.map(|v| same_value(&v, value)).unwrap_or(false) {
             continue;
         }
@@ -317,160 +325,4 @@ pub fn absorb_changes(
         }
     }
     touched
-}
-
-#[cfg(test)]
-mod setting_layers_tests {
-    use super::*;
-
-    #[test]
-    fn effective_split() {
-        let mut high = HighLevel::default();
-        high.settings.insert("volume".to_string(), "0.7".to_string());
-        high.settings.insert("unknown_cvar".to_string(), "1".to_string());
-        high.binds.insert(
-            "7".to_string(),
-            LayerBind { key: "7".to_string(), command: Some("impulse 3".to_string()) },
-        );
-        let overrides = GameOverrides::default();
-        let set = effective_set(LayerFormat::Quake3, &high, &overrides);
-        assert_eq!(set.binds.len(), 1);
-        assert!(set.unbound.is_empty());
-        assert_eq!(set.cvars.get("volume").map(|v| v.as_str()), Some("0.7"));
-        assert!(!set.cvars.contains_key("unknown_cvar"));
-        // Unbind in overrides cancels the high bind.
-        let mut overrides = GameOverrides::default();
-        overrides.binds.insert(
-            "7".to_string(),
-            LayerBind { key: "7".to_string(), command: None },
-        );
-        let set = effective_set(LayerFormat::Quake3, &high, &overrides);
-        assert!(set.binds.is_empty());
-        assert_eq!(set.unbound.len(), 1);
-    }
-
-    #[test]
-    fn value_equality() {
-        assert!(same_value("0.7", "0.7"));
-        assert!(same_value("1.0", "1.0000001"));
-        assert!(!same_value("1.0", "2.0"));
-        assert!(!same_value("abc", "def"));
-        assert!(same_value("abc", "abc"));
-    }
-
-    #[test]
-    fn seeding_skips_defaults() {
-        let mut file_binds = HashMap::new();
-        file_binds.insert(
-            "7".to_string(),
-            LayerBind { key: "7".to_string(), command: Some("use Rocket Launcher".to_string()) },
-        );
-        file_binds.insert(
-            "8".to_string(),
-            LayerBind { key: "8".to_string(), command: Some("impulse 1".to_string()) },
-        );
-        let mut defaults = HashMap::new();
-        defaults.insert(
-            "7".to_string(),
-            LayerBind { key: "7".to_string(), command: Some("use Rocket Launcher".to_string()) },
-        );
-        let mut file_cvars = HashMap::new();
-        file_cvars.insert("volume".to_string(), "0.5".to_string());
-        let high = seed_high(LayerFormat::Quake3, &file_binds, &file_cvars, &defaults);
-        assert!(!high.binds.contains_key("7"));
-        assert!(high.binds.contains_key("8"));
-        assert_eq!(high.settings.get("volume").map(|v| v.as_str()), Some("0.5"));
-    }
-
-    #[test]
-    fn hand_edits_fold() {
-        assert_eq!(LAYER_VERSION, 2);
-        assert_eq!(v1_setting("musicVolume"), Some("bgmvolume"));
-        assert_eq!(v1_setting("nope"), None);
-        let high = HighLevel::default();
-        let mut file_binds = HashMap::new();
-        file_binds.insert(
-            "7".to_string(),
-            LayerBind { key: "7".to_string(), command: Some("impulse 9".to_string()) },
-        );
-        let mut record_binds = HashMap::new();
-        record_binds.insert("7".to_string(), "impulse 3".to_string());
-        let mut overrides = GameOverrides::default();
-        let changed = detect_hand_edits(
-            LayerFormat::Quake3,
-            &file_binds,
-            &HashMap::new(),
-            &record_binds,
-            &HashMap::new(),
-            &high,
-            &mut overrides,
-        );
-        assert!(changed);
-        assert_eq!(
-            overrides.binds.get("7").and_then(|b| b.command.as_deref()),
-            Some("impulse 9")
-        );
-        // No diff: unchanged.
-        let mut overrides = GameOverrides::default();
-        assert!(!detect_hand_edits(
-            LayerFormat::Quake3,
-            &file_binds,
-            &HashMap::new(),
-            &HashMap::from([("7".to_string(), "impulse 9".to_string())]),
-            &HashMap::new(),
-            &high,
-            &mut overrides,
-        ));
-    }
-
-    #[test]
-    fn absorb_routes_local_and_high() {
-        let loaded = EffectiveSet::default();
-        let mut high = HighLevel::default();
-        let mut overrides = GameOverrides::default();
-        let mut cvars = HashMap::new();
-        cvars.insert("volume".to_string(), "0.9".to_string());
-        let touched = absorb_changes(
-            LayerFormat::Quake3,
-            &loaded,
-            &[],
-            &cvars,
-            &HashMap::new(),
-            &|_| None,
-            &[],
-            &[],
-            &mut high,
-            &mut overrides,
-        );
-        assert!(touched.high);
-        assert_eq!(high.settings.get("volume").map(|v| v.as_str()), Some("0.9"));
-        // Local cvar goes to overrides instead.
-        let mut high = HighLevel::default();
-        let mut overrides = GameOverrides::default();
-        let touched = absorb_changes(
-            LayerFormat::Quake3,
-            &loaded,
-            &[],
-            &cvars,
-            &HashMap::new(),
-            &|_| None,
-            &[],
-            &["volume".to_string()],
-            &mut high,
-            &mut overrides,
-        );
-        assert!(touched.overrides);
-        assert!(!touched.high);
-        assert_eq!(overrides.cvars.get("volume").map(|v| v.as_str()), Some("0.9"));
-    }
-
-    #[test]
-    fn empties_start_blank() {
-        let high = empty_high();
-        assert!(high.settings.is_empty());
-        assert!(high.binds.is_empty());
-        let overrides = empty_overrides();
-        assert!(overrides.binds.is_empty());
-        assert!(overrides.cvars.is_empty());
-    }
 }

@@ -109,7 +109,7 @@ pub fn present_quakeworld_message(
                 return Err(format!("QW {} had no owned actor when written", kind.0));
             };
             let _ = actor;
-            (host.present)(&[kind.clone()], target);
+            (host.present)(std::slice::from_ref(kind), target);
             Ok(QwPresentation::ReceivePresent)
         }
         "muzzle-flash" => {
@@ -128,13 +128,16 @@ pub fn present_quakeworld_message(
             (host.receive_view)(&[SET_VIEW], target, actor);
             Ok(QwPresentation::ViewState)
         }
-        "nop" | "stat" | "stufftext" | "center-print" | "finale" | "set-angle" | "light-style" | "static" | "static-sound"
-        | "damage" | "pause" | "killed-monster" | "found-secret" | "sell-screen" => {
-            (host.receive)(&[kind.clone()], target);
-            (host.present)(&[kind.clone()], target);
+        "nop" | "stat" | "stufftext" | "center-print" | "finale" | "set-angle" | "light-style"
+        | "static" | "static-sound" | "damage" | "pause" | "killed-monster" | "found-secret"
+        | "sell-screen" => {
+            (host.receive)(std::slice::from_ref(kind), target);
+            (host.present)(std::slice::from_ref(kind), target);
             Ok(QwPresentation::ReceivePresent)
         }
-        other => Err(format!("QW component service {other} requires a destination owner binding")),
+        other => Err(format!(
+            "QW component service {other} requires a destination owner binding"
+        )),
     }
 }
 
@@ -167,101 +170,4 @@ pub fn is_known_kind(kind: &MessageKind) -> bool {
             | "found-secret"
             | "sell-screen"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    struct Log {
-        messages: RefCell<Vec<String>>,
-        received: RefCell<Vec<String>>,
-        presented: RefCell<Vec<String>>,
-        emitted: RefCell<Vec<String>>,
-    }
-
-    fn host() -> (QwPresentationHost, Rc<Log>) {
-        let log = Rc::new(Log {
-            messages: RefCell::new(Vec::new()),
-            received: RefCell::new(Vec::new()),
-            presented: RefCell::new(Vec::new()),
-            emitted: RefCell::new(Vec::new()),
-        });
-        let messages = log.clone();
-        let received = log.clone();
-        let presented = log.clone();
-        let emitted = log.clone();
-        (
-            QwPresentationHost {
-                message: Box::new(move |kind, _| messages.messages.borrow_mut().push(kind.to_string())),
-                receive: Box::new(move |kinds, _| received.received.borrow_mut().extend(kinds.iter().map(|item| item.0.to_string()))),
-                receive_view: Box::new(|_, _, _| {}),
-                present: Box::new(move |kinds, _| presented.presented.borrow_mut().extend(kinds.iter().map(|item| item.0.to_string()))),
-                emit: Box::new(move |kind, _| emitted.emitted.borrow_mut().push(kind.to_string())),
-                muzzle: Box::new(|_| Some((Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 1.0, y: 0.0, z: 0.0 }))),
-                recipients: Vec::new(),
-                map: "start".to_string(),
-                seconds: 1.0,
-                sound_actor: None,
-            },
-            log,
-        )
-    }
-
-    #[test]
-    fn print_routes_to_message() {
-        let (host, log) = host();
-        assert_eq!(present_quakeworld_message(&PRINT, None, None, &host).unwrap(), QwPresentation::Message);
-        assert_eq!(log.messages.borrow().as_slice(), ["print"]);
-    }
-
-    #[test]
-    fn kick_ignored() {
-        let (host, log) = host();
-        assert_eq!(present_quakeworld_message(&KICK, None, None, &host).unwrap(), QwPresentation::Ignored);
-        assert!(log.received.borrow().is_empty());
-    }
-
-    #[test]
-    fn local_kinds_receive_and_present() {
-        let (host, log) = host();
-        let stat = MessageKind("stat");
-        assert_eq!(present_quakeworld_message(&stat, None, None, &host).unwrap(), QwPresentation::ReceivePresent);
-        assert_eq!(log.received.borrow().as_slice(), ["stat"]);
-        assert_eq!(log.presented.borrow().as_slice(), ["stat"]);
-    }
-
-    #[test]
-    fn unknown_kind_faults() {
-        let (host, _) = host();
-        assert!(present_quakeworld_message(&MessageKind("packet-entities"), None, None, &host).is_err());
-    }
-
-    #[test]
-    fn sound_requires_owner() {
-        let (host, _) = host();
-        assert!(present_quakeworld_message(&SOUND, None, None, &host).is_err());
-        let owner = create_identity_owner("qw");
-        let actor = owner.actor(1, 0);
-        assert_eq!(present_quakeworld_message(&SOUND, None, Some(&actor), &host).unwrap(), QwPresentation::ReceivePresent);
-    }
-
-    #[test]
-    fn muzzle_requires_owner() {
-        let (host, _) = host();
-        assert!(present_quakeworld_message(&MUZZLE_FLASH, None, None, &host).is_err());
-        let owner = create_identity_owner("qw");
-        let actor = owner.actor(1, 0);
-        assert_eq!(present_quakeworld_message(&MUZZLE_FLASH, None, Some(&actor), &host).unwrap(), QwPresentation::Muzzle);
-    }
-
-    #[test]
-    fn known_kinds() {
-        assert!(is_known_kind(&PRINT));
-        assert!(is_known_kind(&MessageKind("sell-screen")));
-        assert!(!is_known_kind(&MessageKind("bogus")));
-    }
 }

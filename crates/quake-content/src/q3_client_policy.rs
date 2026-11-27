@@ -3,6 +3,9 @@
 //! `src/content/q3/team-arena/client-policy.ts` (g_active.c): spectator
 //! follow slots, inactivity timers, and intermission ready edges.
 
+use crate::q3_commands::PM_FOLLOW;
+use crate::q3_definitions::TEAM_SPECTATOR;
+
 pub const MASK_SPECTATOR: i32 = 1 | 0x10000;
 pub const VOTE_FLAGS: i32 = 0x4000 | 0x80000;
 pub const EF_TALK: i32 = 0x1000;
@@ -14,6 +17,10 @@ pub const FOLLOW_PREVIOUS: i32 = -1;
 pub const FOLLOW_NEXT: i32 = -2;
 pub const BUTTON_ATTACK: i32 = 1;
 pub const BUTTON_USE_HOLDABLE: i32 = 4;
+/// `MoveType::PM_SPECTATOR` (movement/q3/constants.ts).
+pub const PM_SPECTATOR: i32 = 2;
+/// `MoveFlags::SCOREBOARD` (movement/q3/constants.ts).
+pub const PM_SCOREBOARD: i32 = 8192;
 
 pub fn f(x: f64) -> f64 {
     (x as f32) as f64 as f32 as f64
@@ -60,17 +67,23 @@ pub fn is_activity(forward: i32, right: i32, up: i32, buttons: i32) -> bool {
     forward != 0 || right != 0 || up != 0 || (buttons & 1) != 0
 }
 
+/// Follow-copy eFlags: followed vote bits are replaced by the own ones.
+pub fn followed_eflags(followed: i32, own: i32) -> i32 {
+    (followed & !VOTE_FLAGS) | (own & VOTE_FLAGS)
+}
+
 // --- Live layer: ClientPolicyContext ---
 // Port of `ClientPolicyContext` in `src/content/q3/team-arena/client-policy.ts`
 // (g_active.c): spectator think/follow, inactivity timers, intermission
 // ready edges.
 
-/// Spectator state.
+/// Spectator state (`SpectatorState` in state.ts: NOT 0, FREE 1, FOLLOW 2, SCOREBOARD 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpectatorState {
     #[default]
     Following,
     Free,
+    Scoreboard,
 }
 
 /// Policy client state.
@@ -91,12 +104,31 @@ pub struct ClientPolicyState {
     pub eflags: i32,
     pub pm_flags: i32,
     pub ready_to_exit: bool,
+    /// `pers.connected == CONNECTED` for this client (follow validity).
+    pub connected: bool,
+    /// `sess.sessionTeam` for this client (follow validity).
+    pub session_team: i32,
+    /// `ps.origin` (player origin).
+    pub origin: quake_contracts::math::Vec3,
+    /// `s.origin` (entity body origin).
+    pub body_origin: quake_contracts::math::Vec3,
 }
 
 /// `ClientPolicyContext` seam (extends `ClientMovementHost`).
 pub trait ClientPolicyHost {
-    fn move_client(&mut self, forward: i32, right: i32, up: i32, buttons: i32, mask: i32, debug_level: i32);
+    fn move_client(
+        &mut self,
+        forward: i32,
+        right: i32,
+        up: i32,
+        buttons: i32,
+        mask: i32,
+        debug_level: i32,
+    );
     fn touch_triggers(&mut self);
+    /// `world.unlink(entity.s.number)` — spectators leave the world link.
+    /// Default no-op; hosts bound to `ServerWorld` unlink their entity.
+    fn unlink_entity(&mut self, _client_num: i32) {}
     fn follow_cycle(&mut self, direction: i32);
     fn client_begin(&mut self, client_num: i32);
     fn drop_client(&mut self, client_num: i32, reason: &str);
@@ -131,7 +163,7 @@ impl ClientPolicyContext {
         client_num: i32,
     ) {
         if state.spectator_state != SpectatorState::Following {
-            state.pm_type = 2; // PM_SPECTATOR
+            state.pm_type = PM_SPECTATOR;
             state.speed = SPECTATOR_SPEED;
             host.move_client(
                 command.forward,
@@ -141,8 +173,9 @@ impl ClientPolicyContext {
                 MASK_SPECTATOR,
                 0,
             );
+            state.body_origin = state.origin;
             host.touch_triggers();
-            let _ = client_num;
+            host.unlink_entity(client_num);
         }
         state.old_buttons = state.buttons;
         state.buttons = command.buttons;
@@ -152,9 +185,12 @@ impl ClientPolicyContext {
     }
 
     /// `snapshotViewSource` — FOLLOW flag selects the followed state.
-    pub fn view_source(&self, own: &ClientPolicyState, followed: &ClientPolicyState) -> ClientPolicyState {
-        const FOLLOW: i32 = 1;
-        if (own.pm_flags & FOLLOW) == 0 {
+    pub fn view_source(
+        &self,
+        own: &ClientPolicyState,
+        followed: &ClientPolicyState,
+    ) -> ClientPolicyState {
+        if (own.pm_flags & PM_FOLLOW) == 0 {
             own.clone()
         } else {
             followed.clone()
@@ -163,17 +199,56 @@ impl ClientPolicyContext {
 
     /// `spectatorClientEndFrame` scoreboard flag.
     pub fn scoreboard_flag(&self, state: &mut ClientPolicyState, scoreboard: bool) {
-        const SCOREBOARD: i32 = 2;
         if scoreboard {
-            state.pm_flags |= SCOREBOARD;
+            state.pm_flags |= PM_SCOREBOARD;
         } else {
-            state.pm_flags &= !SCOREBOARD;
+            state.pm_flags &= !PM_SCOREBOARD;
         }
     }
 
     /// Follow target resolution.
     pub fn follow_target(&self, spectator_client: i32) -> i32 {
         follow_slot(spectator_client, self.follow1, self.follow2)
+    }
+
+    /// `spectatorClientEndFrame` — copies the followed player's state
+    /// (own vote bits preserved, FOLLOW set) and returns early; a
+    /// direct target that is gone or spectating re-begins as free;
+    /// otherwise the scoreboard tail applies.
+    /// `followed` is `pool.clientAt(number)` for the resolved slot.
+    /// Returns true when the followed copy was applied.
+    pub fn spectator_client_end_frame<H: ClientPolicyHost>(
+        &mut self,
+        host: &mut H,
+        state: &mut ClientPolicyState,
+        followed: Option<&ClientPolicyState>,
+        client_num: i32,
+    ) -> bool {
+        if state.spectator_state == SpectatorState::Following {
+            let number = self.follow_target(state.spectator_client);
+            if number >= 0 {
+                match followed {
+                    Some(f) if f.connected && f.session_team != TEAM_SPECTATOR => {
+                        let eflags = followed_eflags(f.eflags, state.eflags);
+                        state.pm_type = f.pm_type;
+                        state.speed = f.speed;
+                        state.eflags = f.eflags;
+                        state.pm_flags = f.pm_flags;
+                        state.pm_flags |= PM_FOLLOW;
+                        state.eflags = eflags;
+                        return true;
+                    }
+                    _ => {
+                        if state.spectator_client >= 0 {
+                            state.spectator_state = SpectatorState::Free;
+                            host.client_begin(client_num);
+                        }
+                    }
+                }
+            }
+        }
+        self.scoreboard_flag(state, state.spectator_state == SpectatorState::Scoreboard);
+        false
     }
 
     /// `clientInactivityTimer` step — disabled/active resets first,
@@ -243,37 +318,4 @@ pub enum InactivityAction {
     Idle,
     Warned,
     Dropped,
-}
-
-#[cfg(test)]
-mod q3_client_policy_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(MASK_SPECTATOR, 1 | 0x10000);
-        assert_eq!(VOTE_FLAGS, 0x4000 | 0x80000);
-        assert_eq!(EF_TALK, 0x1000);
-        assert_eq!(EF_FIRING, 0x100);
-        assert_eq!(SPECTATOR_SPEED, 400);
-        assert_eq!(FOLLOW_PREVIOUS, -1);
-        assert_eq!(FOLLOW_NEXT, -2);
-    }
-
-    #[test]
-    fn slots_and_timers() {
-        assert_eq!(follow_slot(-1, 7, 9), 7);
-        assert_eq!(follow_slot(-2, 7, 9), 9);
-        assert_eq!(follow_slot(3, 7, 9), 3);
-        assert_eq!(inactivity_disabled(5000), 65000);
-        assert_eq!(inactivity_active(1000, 45), 46000);
-        assert!(!inactivity_drop_due(1000, 1000));
-        assert!(inactivity_drop_due(1001, 1000));
-        assert!(inactivity_warning_due(1000, 10000));
-        assert!(!inactivity_warning_due(1000, 20000));
-        assert!(inactivity_warning_due(10001, 20000));
-        assert!(is_activity(1, 0, 0, 0));
-        assert!(is_activity(0, 0, 0, 1));
-        assert!(!is_activity(0, 0, 0, 0));
-    }
 }

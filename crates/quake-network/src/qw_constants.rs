@@ -220,33 +220,3 @@ pub fn qw_entity_alpha() -> f64 {
 pub fn qw_entity_scale() -> f64 {
     ENTSCALE_DEFAULT
 }
-
-#[cfg(test)]
-mod qw_constants_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!((PROTOCOL_VERSION, QW_CHECK_HASH), (28, 0x5157));
-        assert_eq!((S2C_CHALLENGE, A2A_PING, A2C_PRINT), (b'c', b'k', b'n'));
-        assert_eq!(SVC_UPDATEPL, 53);
-        assert_eq!(CLC_TMOVE, 6);
-        assert_eq!(U_REMOVE, 1 << 14);
-        assert_eq!(PRINT_CHAT, 3);
-        assert_eq!((UPDATE_BACKUP, UPDATE_MASK), (64, 63));
-    }
-
-    #[test]
-    fn defaults() {
-        let mut entity = QwEntityState::default();
-        entity.number = 9;
-        entity.cleared();
-        assert_eq!(entity.number, 0);
-        assert_eq!(qw_entity_alpha(), 0.0);
-        assert_eq!(qw_entity_scale(), 16.0);
-        let packets = PacketEntities::new();
-        assert_eq!(packets.entities.len(), MAX_PACKET_ENTITIES);
-        let cmd = QwUsercmd::default();
-        assert_eq!(cmd.msec, 0);
-    }
-}

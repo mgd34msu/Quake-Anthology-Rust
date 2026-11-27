@@ -20,7 +20,12 @@ pub struct CplaneT {
 
 impl Default for CplaneT {
     fn default() -> Self {
-        Self { normal: [0.0, 0.0, 0.0], dist: 0.0, kind: 0, signbits: 0 }
+        Self {
+            normal: [0.0, 0.0, 0.0],
+            dist: 0.0,
+            kind: 0,
+            signbits: 0,
+        }
     }
 }
 
@@ -85,7 +90,7 @@ pub struct ClassicCommand {
 }
 
 /// `ClassicPmove` with host trace closures.
-pub struct ClassicPmove {
+pub struct ClassicPmove<'a> {
     pub state: ClassicPmoveState,
     pub cmd: ClassicCommand,
     pub snapinitial: bool,
@@ -102,8 +107,8 @@ pub struct ClassicPmove {
     pub character_bounds: quake_contracts::math::Bounds,
     pub body_bounds: Option<quake_contracts::math::Bounds>,
     pub previous_bounds: Option<quake_contracts::math::Bounds>,
-    pub trace: Box<dyn FnMut(Vec3, Vec3, Vec3, Vec3) -> TraceT>,
-    pub pointcontents: Box<dyn Fn(Vec3) -> i32>,
+    pub trace: Box<dyn FnMut(Vec3, Vec3, Vec3, Vec3) -> TraceT + 'a>,
+    pub pointcontents: Box<dyn Fn(Vec3) -> i32 + 'a>,
 }
 
 /// Default plane.
@@ -130,7 +135,10 @@ pub struct PmConfigT {
 }
 
 /// Default config.
-pub const PM_CONFIG_DEFAULT: PmConfigT = PmConfigT { airaccel: 0.0, n64_physics: false };
+pub const PM_CONFIG_DEFAULT: PmConfigT = PmConfigT {
+    airaccel: 0.0,
+    n64_physics: false,
+};
 
 /// `KexPmTypeT` in `src/movement/q2/types.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +163,7 @@ pub enum WaterLevelT {
 
 /// `KexPmoveT` in `src/movement/q2/types.ts`.
 /// The host `trace`/`pointcontents` closures live with the caller.
-pub struct KexPmoveT {
+pub struct KexPmoveT<'a> {
     pub state: KexPmoveState,
     pub cmd: KexPmoveCmd,
     pub snapinitial: bool,
@@ -177,8 +185,38 @@ pub struct KexPmoveT {
     pub character_bounds: quake_contracts::math::Bounds,
     pub body_bounds: Option<quake_contracts::math::Bounds>,
     pub previous_bounds: Option<quake_contracts::math::Bounds>,
-    pub trace: Box<dyn FnMut(Vec3, Vec3, Vec3, Vec3) -> TraceT + 'static>,
-    pub pointcontents: Box<dyn Fn(Vec3) -> i32 + 'static>,
+    pub trace: Box<dyn FnMut(Vec3, Vec3, Vec3, Vec3, Option<MovementEntity>, i32) -> TraceT + 'a>,
+    pub clip: Box<dyn FnMut(Vec3, Vec3, Vec3, Vec3, i32) -> TraceT + 'a>,
+    pub pointcontents: Box<dyn Fn(Vec3) -> i32 + 'a>,
+}
+
+impl KexPmoveT<'_> {
+    /// Mask-taking trace (`KexPmoveT.trace` in `src/movement/q2/types.ts`:
+    /// `trace(start, mins, maxs, end, pass, mask)`), called by the driver's
+    /// `PM_Trace` with the computed contents mask and the pass entity
+    /// (`src/movement/q2/rerelease.ts`). Forwards `pass` and `mask` to
+    /// the host `trace` closure (`types.ts:78`).
+    pub fn trace_with_mask(
+        &mut self,
+        start: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+        end: Vec3,
+        pass: Option<MovementEntity>,
+        mask: i32,
+    ) -> TraceT {
+        (self.trace)(start, mins, maxs, end, pass, mask)
+    }
+
+    /// World-only clip with mask (`KexPmoveT.clip` in
+    /// `src/movement/q2/types.ts`: `clip(start, mins, maxs, end, mask)`),
+    /// called by the driver's `PM_Clip` (`src/movement/q2/rerelease.ts`);
+    /// the TS host routes it through the scene trace with the world-only
+    /// flag (`src/movement/q2/index.ts`). Forwards `mask` to the host
+    /// `clip` closure (`types.ts:79`).
+    pub fn clip(&mut self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, mask: i32) -> TraceT {
+        (self.clip)(start, mins, maxs, end, mask)
+    }
 }
 
 /// Touch list (`KexTouchListT`): num plus dedup traces.
@@ -194,7 +232,11 @@ impl TouchListT {
             return;
         }
         if let Some(ent) = &trace.ent {
-            if self.traces.iter().any(|prior| prior.ent.as_ref() == Some(ent)) {
+            if self
+                .traces
+                .iter()
+                .any(|prior| prior.ent.as_ref() == Some(ent))
+            {
                 return;
             }
         }

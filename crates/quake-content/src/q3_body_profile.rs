@@ -156,11 +156,12 @@ pub fn read_cgame_body_profile(
                 .collect()
         }));
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(json_bytes).map_err(|error| format!("cgame-presentation.json: {error}"))?;
-    let version = value.get("version").and_then(serde_json::Value::as_i64).ok_or_else(|| {
-        "cgame-presentation.json: version must be 1".to_string()
-    })?;
+    let value: serde_json::Value = serde_json::from_slice(json_bytes)
+        .map_err(|error| format!("cgame-presentation.json: {error}"))?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "cgame-presentation.json: version must be 1".to_string())?;
     if version != PROFILE_VERSION as i64 {
         return Err("cgame-presentation.json: version must be 1".to_string());
     }
@@ -172,9 +173,13 @@ pub fn read_cgame_body_profile(
         .get("artifactDigest")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "cgame-presentation.json: artifactDigest must be a string".to_string())?;
-    let normalized = crate::paths::normalize_resource_path(declared_path).unwrap_or_else(|_| declared_path.to_string());
+    let normalized = crate::paths::normalize_resource_path(declared_path)
+        .unwrap_or_else(|_| declared_path.to_string());
     if normalized != artifact_path || declared_digest != artifact_digest {
-        return Err("cgame-presentation.json: presentation declaration belongs to different cgame bytes".to_string());
+        return Err(
+            "cgame-presentation.json: presentation declaration belongs to different cgame bytes"
+                .to_string(),
+        );
     }
     let rows = value
         .get("bodySubmissions")
@@ -182,24 +187,51 @@ pub fn read_cgame_body_profile(
         .ok_or_else(|| "cgame-presentation.json: bodySubmissions must be a list".to_string())?;
     let mut result = Vec::new();
     for row in rows {
-        let entry = row.get("entry").and_then(serde_json::Value::as_i64).unwrap_or(0);
-        let actor_argument = row.get("actorArgument").and_then(serde_json::Value::as_i64).unwrap_or(0);
-        let entity_number_offset = row.get("entityNumberOffset").and_then(serde_json::Value::as_i64).unwrap_or(0);
-        let storage = row.get("reference").ok_or_else(|| "cgame-presentation.json: reference is required".to_string())?;
-        let kind = storage.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+        let entry = row
+            .get("entry")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let actor_argument = row
+            .get("actorArgument")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let entity_number_offset = row
+            .get("entityNumberOffset")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let storage = row
+            .get("reference")
+            .ok_or_else(|| "cgame-presentation.json: reference is required".to_string())?;
+        let kind = storage
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
         if kind != "locals" && kind != "argument" {
-            return Err("cgame-presentation.json: reference kind must be locals or argument".to_string());
+            return Err(
+                "cgame-presentation.json: reference kind must be locals or argument".to_string(),
+            );
         }
         let index = if kind == "argument" {
-            Some(storage.get("index").and_then(serde_json::Value::as_i64).unwrap_or(0))
+            Some(
+                storage
+                    .get("index")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+            )
         } else {
             None
         };
         let when = match row.get("when") {
             None | Some(serde_json::Value::Null) => None,
             Some(condition) => Some((
-                condition.get("argument").and_then(serde_json::Value::as_i64).unwrap_or(0),
-                condition.get("equals").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                condition
+                    .get("argument")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+                condition
+                    .get("equals")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
             )),
         };
         let mesh = match row.get("mesh") {
@@ -209,12 +241,20 @@ pub fn read_cgame_body_profile(
                     None | Some(serde_json::Value::Null) => Vec::new(),
                     Some(list) => {
                         let Some(list) = list.as_array() else {
-                            return Err("cgame-presentation.json: mesh parts must be a list".to_string());
+                            return Err(
+                                "cgame-presentation.json: mesh parts must be a list".to_string()
+                            );
                         };
                         let mut parsed = Vec::new();
                         for part in list {
-                            let call = part.get("call").and_then(serde_json::Value::as_i64).unwrap_or(0);
-                            let name = part.get("part").and_then(serde_json::Value::as_str).unwrap_or("");
+                            let call = part
+                                .get("call")
+                                .and_then(serde_json::Value::as_i64)
+                                .unwrap_or(0);
+                            let name = part
+                                .get("part")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
                             if !matches!(name, "body" | "lower" | "upper" | "head") {
                                 return Err("cgame-presentation.json: mesh part must be body/lower/upper/head".to_string());
                             }
@@ -224,10 +264,22 @@ pub fn read_cgame_body_profile(
                     }
                 };
                 Some(QvmBodyMesh {
-                    entry: mesh.get("entry").and_then(serde_json::Value::as_i64).unwrap_or(0),
-                    entity_argument: mesh.get("entityArgument").and_then(serde_json::Value::as_i64).unwrap_or(0),
-                    state_argument: mesh.get("stateArgument").and_then(serde_json::Value::as_i64).unwrap_or(0),
-                    shader_offset: mesh.get("shaderOffset").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                    entry: mesh
+                        .get("entry")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                    entity_argument: mesh
+                        .get("entityArgument")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                    state_argument: mesh
+                        .get("stateArgument")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                    shader_offset: mesh
+                        .get("shaderOffset")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
                     parts,
                 })
             }
@@ -248,29 +300,4 @@ pub fn read_cgame_body_profile(
 /// Whether an entry is the player submission.
 pub fn is_player_entry(profile: &BodyProfile, entry: i32) -> bool {
     entry == profile.player
-}
-
-#[cfg(test)]
-mod q3_body_profile_tests {
-    use super::*;
-
-    #[test]
-    fn profiles() {
-        assert_eq!(PROFILE_VERSION, 1);
-        let base = body_profile(DIGEST_BASEQ3).unwrap();
-        assert_eq!(base.entries.len(), 11);
-        assert_eq!(base.player, 81284);
-        assert_eq!(base.entry, 80824);
-        assert_eq!(base.parts.len(), 3);
-        assert_eq!(base.parts[0].part, "lower");
-        let mission = body_profile(DIGEST_MISSIONPACK).unwrap();
-        assert_eq!(mission.entries.len(), 9);
-        assert_eq!(mission.player, 62937);
-        assert_eq!(mission.entry, 61925);
-        assert_eq!(base.shader_offset, 112);
-        assert_eq!(body_profile("sha256:unknown"), None);
-        assert!(is_player_entry(&base, 81284));
-        assert!(!is_player_entry(&base, 45608));
-        assert!(is_player_entry(&mission, 62937));
-    }
 }

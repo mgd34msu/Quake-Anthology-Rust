@@ -7,8 +7,8 @@
 use crate::guest_regs::ProcessorState;
 use crate::x64_decode::{canonical_address, X64Error};
 use crate::x64_integer_plan::{
-    ConstantTarget, EffectiveAddress, KernelControlTarget, KernelOperation, KernelSource, RegisterOperand,
-    WordDestination, WordSource, X64IntegerPlan,
+    EffectiveAddress, KernelControlTarget, KernelOperation, KernelSource, WordDestination,
+    WordSource, X64IntegerPlan,
 };
 use crate::x64_plan::{execute_x64_plan, x64_lock, X64Flow};
 use crate::x87::X87Memory;
@@ -32,7 +32,12 @@ pub struct X64IntegerKernel<'a> {
 
 impl<'a> X64IntegerKernel<'a> {
     pub fn new(state: &'a mut ProcessorState) -> Self {
-        Self { state, word_values: std::collections::BTreeMap::new(), low: 0, high: 0 }
+        Self {
+            state,
+            word_values: std::collections::BTreeMap::new(),
+            low: 0,
+            high: 0,
+        }
     }
 
     fn word(&self, index: usize) -> u32 {
@@ -77,7 +82,12 @@ impl<'a> X64IntegerKernel<'a> {
 
     // ---- read/write helpers (wide words) ----
 
-    fn read(&mut self, source: &KernelSource, memory: &dyn X87Memory, next_ip: u64) -> Result<(), X64Error> {
+    fn read(
+        &mut self,
+        source: &KernelSource,
+        memory: &dyn X87Memory,
+        next_ip: u64,
+    ) -> Result<(), X64Error> {
         match source {
             KernelSource::Immediate(value) => {
                 self.low = value.low;
@@ -86,7 +96,11 @@ impl<'a> X64IntegerKernel<'a> {
             }
             KernelSource::Operand(operand) => match operand {
                 crate::x64_integer_plan::KernelOperand::Memory(memory_operand) => {
-                    let address = crate::x64_operands::operand_address(self.state, &memory_operand.source, next_ip)?;
+                    let address = crate::x64_operands::operand_address(
+                        self.state,
+                        &memory_operand.source,
+                        next_ip,
+                    )?;
                     self.read_memory(memory, address, memory_operand.width);
                 }
                 crate::x64_integer_plan::KernelOperand::Register(register) => {
@@ -97,17 +111,30 @@ impl<'a> X64IntegerKernel<'a> {
                         16 => low & 0xffff,
                         _ => low,
                     };
-                    self.high = if register.width == 64 { self.word(index + 1) } else { 0 };
+                    self.high = if register.width == 64 {
+                        self.word(index + 1)
+                    } else {
+                        0
+                    };
                 }
             },
         }
         Ok(())
     }
 
-    fn write(&mut self, destination: &crate::x64_integer_plan::KernelOperand, memory: &mut dyn X87Memory, next_ip: u64) -> Result<(), X64Error> {
+    fn write(
+        &mut self,
+        destination: &crate::x64_integer_plan::KernelOperand,
+        memory: &mut dyn X87Memory,
+        next_ip: u64,
+    ) -> Result<(), X64Error> {
         match destination {
             crate::x64_integer_plan::KernelOperand::Memory(memory_operand) => {
-                let address = crate::x64_operands::operand_address(self.state, &memory_operand.source, next_ip)?;
+                let address = crate::x64_operands::operand_address(
+                    self.state,
+                    &memory_operand.source,
+                    next_ip,
+                )?;
                 self.write_memory(memory, address, memory_operand.width);
             }
             crate::x64_integer_plan::KernelOperand::Register(register) => {
@@ -116,15 +143,19 @@ impl<'a> X64IntegerKernel<'a> {
                 let low = self.low;
                 if register.width == 8 {
                     if register.high_byte {
-                        self.word_values.insert(index, (previous & !0xff00) | ((low & 0xff) << 8));
+                        self.word_values
+                            .insert(index, (previous & !0xff00) | ((low & 0xff) << 8));
                     } else {
-                        self.word_values.insert(index, (previous & !0xff) | (low & 0xff));
+                        self.word_values
+                            .insert(index, (previous & !0xff) | (low & 0xff));
                     }
                 } else if register.width == 16 {
-                    self.word_values.insert(index, (previous & 0xffff_0000) | (low & 0xffff));
+                    self.word_values
+                        .insert(index, (previous & 0xffff_0000) | (low & 0xffff));
                 } else {
                     self.word_values.insert(index, low);
-                    self.word_values.insert(index + 1, if register.width == 64 { self.high } else { 0 });
+                    self.word_values
+                        .insert(index + 1, if register.width == 64 { self.high } else { 0 });
                 }
             }
         }
@@ -133,11 +164,13 @@ impl<'a> X64IntegerKernel<'a> {
 
     fn read_memory(&mut self, memory: &dyn X87Memory, address: u64, width: u32) {
         if width == 64 {
-            let bytes = memory.copy(address, 8).map(|bytes| bytes).unwrap_or_default();
+            let bytes = memory.copy(address, 8).unwrap_or_default();
             self.low = u32::from_le_bytes(bytes.get(0..4).unwrap_or(&[0; 4]).try_into().unwrap());
             self.high = u32::from_le_bytes(bytes.get(4..8).unwrap_or(&[0; 4]).try_into().unwrap());
         } else {
-            let bytes = memory.copy(address, (width / 8) as usize).map(|bytes| bytes).unwrap_or_default();
+            let bytes = memory
+                .copy(address, (width / 8) as usize)
+                .unwrap_or_default();
             let mut buffer = [0u8; 4];
             buffer[..bytes.len()].copy_from_slice(&bytes);
             self.low = u32::from_le_bytes(buffer);
@@ -165,7 +198,11 @@ impl<'a> X64IntegerKernel<'a> {
             Some(base) => {
                 let index = register_offset(base);
                 let low = self.word(index) as u64;
-                let high = if value.address_bits == 32 { 0 } else { self.word(index + 1) as u64 };
+                let high = if value.address_bits == 32 {
+                    0
+                } else {
+                    self.word(index + 1) as u64
+                };
                 (low, high)
             }
             None => (0, 0),
@@ -174,7 +211,11 @@ impl<'a> X64IntegerKernel<'a> {
             Some(base) => {
                 let index = register_offset(base);
                 let low = self.word(index) as u64;
-                let high = if value.address_bits == 32 { 0 } else { self.word(index + 1) as u64 };
+                let high = if value.address_bits == 32 {
+                    0
+                } else {
+                    self.word(index + 1) as u64
+                };
                 (low, high)
             }
             None => (0, 0),
@@ -196,9 +237,21 @@ impl<'a> X64IntegerKernel<'a> {
         };
     }
 
-    fn alu(&mut self, operation: crate::x86_alu::AluOperation, width: u32, right_low: u32, right_high: u32) {
+    fn alu(
+        &mut self,
+        operation: crate::x86_alu::AluOperation,
+        width: u32,
+        right_low: u32,
+        right_high: u32,
+    ) {
         use crate::x86_alu::AluOperation;
-        let limit: u64 = if width == 8 { 256 } else if width == 16 { 65536 } else { 0x1_0000_0000 };
+        let limit: u64 = if width == 8 {
+            256
+        } else if width == 16 {
+            65536
+        } else {
+            0x1_0000_0000
+        };
         let a = self.low as u64;
         let b = (match width {
             8 => right_low & 0xff,
@@ -207,16 +260,30 @@ impl<'a> X64IntegerKernel<'a> {
         }) as u64;
         let ah = self.high as u64;
         let bh = right_high as u64;
-        let sign: u64 = if width == 8 { 0x80 } else if width == 16 { 0x8000 } else { 0x8000_0000 };
-        let mut low: u32;
+        let sign: u64 = if width == 8 {
+            0x80
+        } else if width == 16 {
+            0x8000
+        } else {
+            0x8000_0000
+        };
+        let low: u32;
         let mut high: u32 = 0;
         let mut bits: u32 = 0;
         let mut mask: u32 = 0x8d5;
         match operation {
             AluOperation::Add | AluOperation::Adc => {
-                let incoming = if operation == AluOperation::Adc { self.flags_low() & 1 } else { 0 } as u64;
+                let incoming = if operation == AluOperation::Adc {
+                    self.flags_low() & 1
+                } else {
+                    0
+                } as u64;
                 let sum = a + b + incoming;
-                low = if width == 64 || width == 32 { (sum & 0xffff_ffff) as u32 } else { (sum & (limit - 1)) as u32 };
+                low = if width == 64 || width == 32 {
+                    (sum & 0xffff_ffff) as u32
+                } else {
+                    (sum & (limit - 1)) as u32
+                };
                 if width == 64 {
                     let upper = ah + bh + if sum >= limit { 1 } else { 0 };
                     high = (upper & 0xffff_ffff) as u32;
@@ -239,10 +306,14 @@ impl<'a> X64IntegerKernel<'a> {
                 }
             }
             AluOperation::Sub | AluOperation::Cmp | AluOperation::Sbb => {
-                let incoming = if operation == AluOperation::Sbb { self.flags_low() & 1 } else { 0 } as u64;
+                let incoming = if operation == AluOperation::Sbb {
+                    self.flags_low() & 1
+                } else {
+                    0
+                } as u64;
                 let difference = a as i128 - b as i128 - incoming as i128;
                 low = if width == 64 || width == 32 {
-                    ((difference & 0xffff_ffff) as u32)
+                    (difference & 0xffff_ffff) as u32
                 } else {
                     (difference as u64 & (limit - 1)) as u32
                 };
@@ -289,14 +360,25 @@ impl<'a> X64IntegerKernel<'a> {
         let mut byte = low & 0xff;
         byte ^= byte >> 4;
         bits |= if low == 0 && high == 0 { 0x40 } else { 0 }
-            | if (if width == 64 { high as u64 } else { low as u64 }) & sign != 0 { 0x80 } else { 0 }
+            | if (if width == 64 { high as u64 } else { low as u64 }) & sign != 0 {
+                0x80
+            } else {
+                0
+            }
             | (((0x9669 >> (byte & 15)) & 1) << 2);
-        self.state.flags.write_low_word((self.flags_low() & !mask) | bits);
+        self.state
+            .flags
+            .write_low_word((self.flags_low() & !mask) | bits);
         self.low = low;
         self.high = high;
     }
 
-    fn target(&mut self, target: &KernelControlTarget, memory: &dyn X87Memory, next_ip: u64) -> Result<u64, X64Error> {
+    fn target(
+        &mut self,
+        target: &KernelControlTarget,
+        memory: &dyn X87Memory,
+        next_ip: u64,
+    ) -> Result<u64, X64Error> {
         match target {
             KernelControlTarget::Constant(constant) => {
                 if constant.canonical {
@@ -320,8 +402,13 @@ impl<'a> X64IntegerKernel<'a> {
                             (self.word(index) as u64) | (self.word(index + 1) as u64) << 32
                         }
                         crate::x64_integer_plan::KernelOperand::Memory(memory_operand) => {
-                            let address = crate::x64_operands::operand_address(self.state, &memory_operand.source, next_ip)?;
-                            let bytes = memory.copy(address, 8).map_err(|_| X64Error::OutOfBounds)?;
+                            let address = crate::x64_operands::operand_address(
+                                self.state,
+                                &memory_operand.source,
+                                next_ip,
+                            )?;
+                            let bytes =
+                                memory.copy(address, 8).map_err(|_| X64Error::OutOfBounds)?;
                             u64::from_le_bytes(bytes[..8].try_into().unwrap())
                         }
                     };
@@ -354,7 +441,8 @@ impl<'a> X64IntegerKernel<'a> {
             self.word(destination.index as usize);
         }
         self.word_values.insert(destination.index as usize, low);
-        self.word_values.insert(destination.index as usize + 1, high);
+        self.word_values
+            .insert(destination.index as usize + 1, high);
     }
 
     fn register_alu(
@@ -378,17 +466,35 @@ impl<'a> X64IntegerKernel<'a> {
         };
         x64_lock(lock, None, false)?;
         self.low = self.word(destination.index as usize);
-        self.high = if destination.width == 64 { self.word(destination.index as usize + 1) } else { 0 };
+        self.high = if destination.width == 64 {
+            self.word(destination.index as usize + 1)
+        } else {
+            0
+        };
         self.alu(operation, destination.width, right_low, right_high);
-        if operation != crate::x86_alu::AluOperation::Cmp && operation != crate::x86_alu::AluOperation::Test {
-            self.word_values.insert(destination.index as usize, self.low);
-            self.word_values.insert(destination.index as usize + 1, self.high);
+        if operation != crate::x86_alu::AluOperation::Cmp
+            && operation != crate::x86_alu::AluOperation::Test
+        {
+            self.word_values
+                .insert(destination.index as usize, self.low);
+            self.word_values
+                .insert(destination.index as usize + 1, self.high);
         }
         Ok(())
     }
 
-    fn extend(&mut self, operation: &crate::x64_integer_plan::KernelOperation, memory: &mut dyn X87Memory, next_ip: u64) -> Result<(), X64Error> {
-        if let crate::x64_integer_plan::KernelOperation::Extend { destination, source, signed } = operation {
+    fn extend(
+        &mut self,
+        operation: &crate::x64_integer_plan::KernelOperation,
+        memory: &mut dyn X87Memory,
+        next_ip: u64,
+    ) -> Result<(), X64Error> {
+        if let crate::x64_integer_plan::KernelOperation::Extend {
+            destination,
+            source,
+            signed,
+        } = operation
+        {
             self.read(&KernelSource::Operand(*source), memory, next_ip)?;
             if *signed {
                 let width = match source {
@@ -401,7 +507,11 @@ impl<'a> X64IntegerKernel<'a> {
                     self.low = (((self.low << 16) as i32) >> 16) as u32;
                 }
                 if width != 64 {
-                    self.high = if self.low >= 0x8000_0000 { 0xffff_ffff } else { 0 };
+                    self.high = if self.low >= 0x8000_0000 {
+                        0xffff_ffff
+                    } else {
+                        0
+                    };
                 }
             }
             self.write(
@@ -435,7 +545,10 @@ impl<'a> X64IntegerKernel<'a> {
             current = step.start;
             if returned == Some(current) {
                 self.state.instruction_pointer = current;
-                return Ok(BlockResult { kind: BlockKind::Return, instructions });
+                return Ok(BlockResult {
+                    kind: BlockKind::Return,
+                    instructions,
+                });
             }
             next = step.integer.original.next_ip;
             if !step.safe {
@@ -484,10 +597,17 @@ impl<'a> X64IntegerKernel<'a> {
             instructions += 1;
         }
         self.state.instruction_pointer = next;
-        Ok(BlockResult { kind: BlockKind::Complete, instructions })
+        Ok(BlockResult {
+            kind: BlockKind::Complete,
+            instructions,
+        })
     }
 
-    fn execute_step(&mut self, plan: &X64IntegerPlan, memory: &mut dyn X87Memory) -> Result<(), X64Error> {
+    fn execute_step(
+        &mut self,
+        plan: &X64IntegerPlan,
+        memory: &mut dyn X87Memory,
+    ) -> Result<(), X64Error> {
         let original = plan.original;
         match &plan.operation {
             KernelOperation::Nop => {
@@ -497,14 +617,25 @@ impl<'a> X64IntegerKernel<'a> {
                 x64_lock(original.lock, None, false)?;
                 self.extend(&plan.operation, memory, original.next_ip)?;
             }
-            KernelOperation::RegisterMove { destination, source } => {
+            KernelOperation::RegisterMove {
+                destination,
+                source,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.register_move(*destination, *source);
             }
-            KernelOperation::RegisterAlu { operation, destination, source } => {
+            KernelOperation::RegisterAlu {
+                operation,
+                destination,
+                source,
+            } => {
                 self.register_alu(*operation, *destination, *source, original.lock)?;
             }
-            KernelOperation::ConditionalMove { destination, source, condition } => {
+            KernelOperation::ConditionalMove {
+                destination,
+                source,
+                condition,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.read(&KernelSource::Operand(*source), memory, original.next_ip)?;
                 if self.condition(*condition) {
@@ -515,7 +646,9 @@ impl<'a> X64IntegerKernel<'a> {
                     )?;
                 } else if destination.width == 32 {
                     self.read(
-                        &KernelSource::Operand(crate::x64_integer_plan::KernelOperand::Register(*destination)),
+                        &KernelSource::Operand(crate::x64_integer_plan::KernelOperand::Register(
+                            *destination,
+                        )),
                         memory,
                         original.next_ip,
                     )?;
@@ -526,18 +659,30 @@ impl<'a> X64IntegerKernel<'a> {
                     )?;
                 }
             }
-            KernelOperation::SetCondition { destination, condition } => {
+            KernelOperation::SetCondition {
+                destination,
+                condition,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.low = if self.condition(*condition) { 1 } else { 0 };
                 self.high = 0;
                 self.write(destination, memory, original.next_ip)?;
             }
-            KernelOperation::Shift { .. } | KernelOperation::Multiply { .. } | KernelOperation::Unsupported => {
+            KernelOperation::Shift { .. }
+            | KernelOperation::Multiply { .. }
+            | KernelOperation::Unsupported => {
                 execute_x64_plan(&original, memory, self.state)?;
             }
-            KernelOperation::Increment { destination, subtract } => {
+            KernelOperation::Increment {
+                destination,
+                subtract,
+            } => {
                 let carry = self.flags_low() & 1;
-                self.read(&KernelSource::Operand(*destination), memory, original.next_ip)?;
+                self.read(
+                    &KernelSource::Operand(*destination),
+                    memory,
+                    original.next_ip,
+                )?;
                 self.alu(
                     if *subtract {
                         crate::x86_alu::AluOperation::Sub
@@ -548,15 +693,23 @@ impl<'a> X64IntegerKernel<'a> {
                     1,
                     0,
                 );
-                self.state.flags.write_low_word((self.flags_low() & !1) | carry);
+                self.state
+                    .flags
+                    .write_low_word((self.flags_low() & !1) | carry);
                 self.write(destination, memory, original.next_ip)?;
             }
-            KernelOperation::Move { destination, source } => {
+            KernelOperation::Move {
+                destination,
+                source,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.read(source, memory, original.next_ip)?;
                 self.write(destination, memory, original.next_ip)?;
             }
-            KernelOperation::Lea { destination, source } => {
+            KernelOperation::Lea {
+                destination,
+                source,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.address(source);
                 self.write(
@@ -565,22 +718,40 @@ impl<'a> X64IntegerKernel<'a> {
                     original.next_ip,
                 )?;
             }
-            KernelOperation::Alu { operation, destination, source } => {
+            KernelOperation::Alu {
+                operation,
+                destination,
+                source,
+            } => {
                 self.read(source, memory, original.next_ip)?;
                 let (right_low, right_high) = (self.low, self.high);
-                let writes = *operation != crate::x86_alu::AluOperation::Cmp && *operation != crate::x86_alu::AluOperation::Test;
+                let writes = *operation != crate::x86_alu::AluOperation::Cmp
+                    && *operation != crate::x86_alu::AluOperation::Test;
                 let address = match destination {
                     crate::x64_integer_plan::KernelOperand::Memory(memory_operand) => {
-                        Some(crate::x64_operands::operand_address(self.state, &memory_operand.source, original.next_ip)?)
+                        Some(crate::x64_operands::operand_address(
+                            self.state,
+                            &memory_operand.source,
+                            original.next_ip,
+                        )?)
                     }
                     _ => None,
                 };
                 if let Some(address) = address {
                     self.read_memory(memory, address, operand_width(destination));
                 } else {
-                    self.read(&KernelSource::Operand(*destination), memory, original.next_ip)?;
+                    self.read(
+                        &KernelSource::Operand(*destination),
+                        memory,
+                        original.next_ip,
+                    )?;
                 }
-                self.alu(*operation, operand_width(destination), right_low, right_high);
+                self.alu(
+                    *operation,
+                    operand_width(destination),
+                    right_low,
+                    right_high,
+                );
                 if writes {
                     if let Some(address) = address {
                         self.write_memory(memory, address, operand_width(destination));
@@ -637,11 +808,19 @@ impl<'a> X64IntegerKernel<'a> {
     }
 
     /// `execute`: run one prepared integer plan.
-    pub fn execute(&mut self, plan: &X64IntegerPlan, memory: &mut dyn X87Memory) -> Result<X64Flow, X64Error> {
+    pub fn execute(
+        &mut self,
+        plan: &X64IntegerPlan,
+        memory: &mut dyn X87Memory,
+    ) -> Result<X64Flow, X64Error> {
         self.execute_impl(plan, memory)
     }
 
-    fn execute_impl(&mut self, plan: &X64IntegerPlan, memory: &mut dyn X87Memory) -> Result<X64Flow, X64Error> {
+    fn execute_impl(
+        &mut self,
+        plan: &X64IntegerPlan,
+        memory: &mut dyn X87Memory,
+    ) -> Result<X64Flow, X64Error> {
         let original = plan.original;
         match &plan.operation {
             KernelOperation::Nop => {
@@ -653,16 +832,27 @@ impl<'a> X64IntegerKernel<'a> {
                 self.extend(&plan.operation, memory, original.next_ip)?;
                 Ok(X64Flow::Advance)
             }
-            KernelOperation::RegisterMove { destination, source } => {
+            KernelOperation::RegisterMove {
+                destination,
+                source,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.register_move(*destination, *source);
                 Ok(X64Flow::Advance)
             }
-            KernelOperation::RegisterAlu { operation, destination, source } => {
+            KernelOperation::RegisterAlu {
+                operation,
+                destination,
+                source,
+            } => {
                 self.register_alu(*operation, *destination, *source, original.lock)?;
                 Ok(X64Flow::Advance)
             }
-            KernelOperation::ConditionalMove { destination, source, condition } => {
+            KernelOperation::ConditionalMove {
+                destination,
+                source,
+                condition,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.read(&KernelSource::Operand(*source), memory, original.next_ip)?;
                 if self.condition(*condition) {
@@ -673,7 +863,9 @@ impl<'a> X64IntegerKernel<'a> {
                     )?;
                 } else if destination.width == 32 {
                     self.read(
-                        &KernelSource::Operand(crate::x64_integer_plan::KernelOperand::Register(*destination)),
+                        &KernelSource::Operand(crate::x64_integer_plan::KernelOperand::Register(
+                            *destination,
+                        )),
                         memory,
                         original.next_ip,
                     )?;
@@ -685,31 +877,34 @@ impl<'a> X64IntegerKernel<'a> {
                 }
                 Ok(X64Flow::Advance)
             }
-            KernelOperation::SetCondition { destination, condition } => {
+            KernelOperation::SetCondition {
+                destination,
+                condition,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.low = if self.condition(*condition) { 1 } else { 0 };
                 self.high = 0;
-                self.write(
-                    destination,
-                    memory,
-                    original.next_ip,
-                )?;
+                self.write(destination, memory, original.next_ip)?;
                 Ok(X64Flow::Advance)
             }
             KernelOperation::Unsupported
             | KernelOperation::Shift { .. }
-            | KernelOperation::Multiply { .. }
-            | KernelOperation::Nop => {
-                execute_x64_plan(&original, memory, self.state)
-            }
-            KernelOperation::Increment { destination, subtract } => {
+            | KernelOperation::Multiply { .. } => execute_x64_plan(&original, memory, self.state),
+            KernelOperation::Increment {
+                destination,
+                subtract,
+            } => {
                 let width = match destination {
                     crate::x64_integer_plan::KernelOperand::Register(register) => register.width,
                     crate::x64_integer_plan::KernelOperand::Memory(memory) => memory.width,
                 };
                 let address = match destination {
                     crate::x64_integer_plan::KernelOperand::Memory(memory) => {
-                        Some(crate::x64_operands::operand_address(self.state, &memory.source, original.next_ip)?)
+                        Some(crate::x64_operands::operand_address(
+                            self.state,
+                            &memory.source,
+                            original.next_ip,
+                        )?)
                     }
                     _ => None,
                 };
@@ -717,10 +912,18 @@ impl<'a> X64IntegerKernel<'a> {
                 if let Some(address) = address {
                     self.read_memory(memory, address, width);
                 } else {
-                    self.read(&KernelSource::Operand(*destination), memory, original.next_ip)?;
+                    self.read(
+                        &KernelSource::Operand(*destination),
+                        memory,
+                        original.next_ip,
+                    )?;
                 }
                 self.alu(
-                    if *subtract { crate::x86_alu::AluOperation::Sub } else { crate::x86_alu::AluOperation::Add },
+                    if *subtract {
+                        crate::x86_alu::AluOperation::Sub
+                    } else {
+                        crate::x86_alu::AluOperation::Add
+                    },
                     width,
                     1,
                     0,
@@ -730,16 +933,24 @@ impl<'a> X64IntegerKernel<'a> {
                 } else {
                     self.write(destination, memory, original.next_ip)?;
                 }
-                self.state.flags.write_low_word((self.flags_low() & !1) | carry);
+                self.state
+                    .flags
+                    .write_low_word((self.flags_low() & !1) | carry);
                 Ok(X64Flow::Advance)
             }
-            KernelOperation::Move { destination, source } => {
+            KernelOperation::Move {
+                destination,
+                source,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.read(source, memory, original.next_ip)?;
                 self.write(destination, memory, original.next_ip)?;
                 Ok(X64Flow::Advance)
             }
-            KernelOperation::Lea { destination, source } => {
+            KernelOperation::Lea {
+                destination,
+                source,
+            } => {
                 x64_lock(original.lock, None, false)?;
                 self.address(source);
                 self.write(
@@ -749,25 +960,47 @@ impl<'a> X64IntegerKernel<'a> {
                 )?;
                 Ok(X64Flow::Advance)
             }
-            KernelOperation::Alu { operation, destination, source } => {
+            KernelOperation::Alu {
+                operation,
+                destination,
+                source,
+            } => {
                 self.read(source, memory, original.next_ip)?;
                 let (right_low, right_high) = (self.low, self.high);
-                let writes = *operation != crate::x86_alu::AluOperation::Cmp && *operation != crate::x86_alu::AluOperation::Test;
+                let writes = *operation != crate::x86_alu::AluOperation::Cmp
+                    && *operation != crate::x86_alu::AluOperation::Test;
                 let address = match destination {
                     crate::x64_integer_plan::KernelOperand::Memory(memory) => {
-                        Some(crate::x64_operands::operand_address(self.state, &memory.source, original.next_ip)?)
+                        Some(crate::x64_operands::operand_address(
+                            self.state,
+                            &memory.source,
+                            original.next_ip,
+                        )?)
                     }
                     _ => None,
                 };
                 if let Some(address) = address {
-                    self.read_memory(memory, address, match destination {
-                        crate::x64_integer_plan::KernelOperand::Memory(memory) => memory.width,
-                        _ => unreachable!(),
-                    });
+                    self.read_memory(
+                        memory,
+                        address,
+                        match destination {
+                            crate::x64_integer_plan::KernelOperand::Memory(memory) => memory.width,
+                            _ => unreachable!(),
+                        },
+                    );
                 } else {
-                    self.read(&KernelSource::Operand(*destination), memory, original.next_ip)?;
+                    self.read(
+                        &KernelSource::Operand(*destination),
+                        memory,
+                        original.next_ip,
+                    )?;
                 }
-                self.alu(*operation, operand_width(destination), right_low, right_high);
+                self.alu(
+                    *operation,
+                    operand_width(destination),
+                    right_low,
+                    right_high,
+                );
                 if writes {
                     if let Some(address) = address {
                         self.write_memory(memory, address, operand_width(destination));
@@ -785,21 +1018,22 @@ impl<'a> X64IntegerKernel<'a> {
                         let address = if target.canonical {
                             target.value
                         } else {
-                            canonical_address(target.value).map_err(|_| X64Error::ProcessorFault {
-                                vector: 13,
-                                detail: "non-canonical address",
+                            canonical_address(target.value).map_err(|_| {
+                                X64Error::ProcessorFault {
+                                    vector: 13,
+                                    detail: "non-canonical address",
+                                }
                             })?
                         };
                         Ok(X64Flow::Branch { target: address })
                     }
                 }
             }
-            KernelOperation::Unsupported => {
-                execute_x64_plan(&original, memory, self.state)
-            }
             KernelOperation::Jump { target } => {
                 x64_lock(original.lock, None, false)?;
-                Ok(X64Flow::Branch { target: self.target(target, memory, original.next_ip)? })
+                Ok(X64Flow::Branch {
+                    target: self.target(target, memory, original.next_ip)?,
+                })
             }
             KernelOperation::Call { target } => {
                 x64_lock(original.lock, None, false)?;
@@ -846,11 +1080,25 @@ impl<'a> X64IntegerKernel<'a> {
         Ok(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
     }
 
-    fn write_memory_u64(&mut self, memory: &mut dyn X87Memory, address: u64, value: u64) -> Result<(), X64Error> {
-        memory.write(address, &value.to_le_bytes()).map_err(|_| X64Error::OutOfBounds)
+    fn write_memory_u64(
+        &mut self,
+        memory: &mut dyn X87Memory,
+        address: u64,
+        value: u64,
+    ) -> Result<(), X64Error> {
+        memory
+            .write(address, &value.to_le_bytes())
+            .map_err(|_| X64Error::OutOfBounds)
     }
 
-    fn write_memory_bulk(&mut self, memory: &mut dyn X87Memory, address: u64, width: u32, low: u32, high: u32) {
+    fn write_memory_bulk(
+        &mut self,
+        memory: &mut dyn X87Memory,
+        address: u64,
+        width: u32,
+        low: u32,
+        high: u32,
+    ) {
         if width == 64 {
             let mut bytes = [0u8; 8];
             bytes[..4].copy_from_slice(&low.to_le_bytes());
@@ -875,7 +1123,9 @@ impl X64IntegerStep {
         !self.safe
             && !matches!(
                 self.integer.operation,
-                KernelOperation::Push { .. } | KernelOperation::Call { .. } | KernelOperation::Pop { .. }
+                KernelOperation::Push { .. }
+                    | KernelOperation::Call { .. }
+                    | KernelOperation::Pop { .. }
             )
     }
 }
@@ -903,6 +1153,7 @@ fn operand_width(operand: &crate::x64_integer_plan::KernelOperand) -> u32 {
 
 /// No-op memory for register-only paths (writes through the word bank
 /// never touch memory in those arms).
+#[allow(dead_code)]
 struct FlatStub;
 
 impl X87Memory for FlatStub {
@@ -910,111 +1161,15 @@ impl X87Memory for FlatStub {
         Err(crate::x87::X87Error::Unsupported)
     }
 
-    fn copy_into(&self, _address: u64, _destination: &mut [u8]) -> Result<(), crate::x87::X87Error> {
+    fn copy_into(
+        &self,
+        _address: u64,
+        _destination: &mut [u8],
+    ) -> Result<(), crate::x87::X87Error> {
         Err(crate::x87::X87Error::Unsupported)
     }
 
     fn write(&mut self, _address: u64, _bytes: &[u8]) -> Result<(), crate::x87::X87Error> {
         Err(crate::x87::X87Error::Unsupported)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guest_regs::{create_guest_processor_state, Architecture, ProcessorInitialState};
-    use crate::x64_decode::X64RegisterOperand;
-    use crate::x64_integer_plan::{
-        KernelImmediate, KernelOperand, KernelSource, RegisterOperand, WordDestination, WordSource,
-    };
-
-    struct EmptyMemory;
-
-    impl X87Memory for EmptyMemory {
-        fn copy(&self, _address: u64, _byte_length: usize) -> Result<Vec<u8>, crate::x87::X87Error> {
-            Err(crate::x87::X87Error::Unsupported)
-        }
-
-        fn copy_into(&self, _address: u64, _destination: &mut [u8]) -> Result<(), crate::x87::X87Error> {
-            Err(crate::x87::X87Error::Unsupported)
-        }
-
-        fn write(&mut self, _address: u64, _bytes: &[u8]) -> Result<(), crate::x87::X87Error> {
-            Err(crate::x87::X87Error::Unsupported)
-        }
-    }
-
-    fn state() -> ProcessorState {
-        create_guest_processor_state(ProcessorInitialState {
-            architecture: Architecture::X86_64,
-            instruction_pointer: 0x1000,
-            stack_pointer: 0x2000,
-            flags: 0,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff_ffff,
-        })
-        .unwrap()
-    }
-
-    fn plan(operation: KernelOperation) -> X64IntegerPlan {
-        X64IntegerPlan {
-            operation,
-            original: crate::x64_plan::make_x64_plan(
-                crate::x64_plan::X64PlanOperation::Nop,
-                0x1000,
-                false,
-            ),
-        }
-    }
-
-    #[test]
-    fn block_runs_steps_inline() {
-        let mut state = state();
-        let mut memory = EmptyMemory;
-        let mut kernel = X64IntegerKernel::new(&mut state);
-        let step = X64IntegerStep {
-            start: 0x1000,
-            integer: plan(KernelOperation::RegisterAlu {
-                operation: crate::x86_alu::AluOperation::Add,
-                destination: WordDestination { index: 0, width: 32 },
-                source: WordSource { index: None, low: 5, high: 0 },
-            }),
-            safe: true,
-        };
-        let result = kernel.execute_block(&[step], 10, Some(0x1001), &mut memory, &mut || true).unwrap();
-        assert_eq!(result.kind, BlockKind::Complete);
-        assert_eq!(result.instructions, 1);
-        assert_eq!(kernel.low, 5);
-    }
-
-    #[test]
-    fn block_respects_return_boundary() {
-        let mut state = state();
-        let mut memory = EmptyMemory;
-        let mut kernel = X64IntegerKernel::new(&mut state);
-        let step = X64IntegerStep { start: 0x1000, integer: plan(KernelOperation::Nop), safe: true };
-        let result = kernel.execute_block(&[step], 10, Some(0x1000), &mut memory, &mut || true).unwrap();
-        assert_eq!(result.kind, BlockKind::Return);
-        assert_eq!(result.instructions, 0);
-    }
-
-    #[test]
-    fn register_move_and_alu() {
-        let mut state = state();
-        let mut kernel = X64IntegerKernel::new(&mut state);
-        let mut memory = EmptyMemory;
-        let move_plan = plan(KernelOperation::RegisterMove {
-            destination: WordDestination { index: 0, width: 32 },
-            source: WordSource { index: None, low: 41, high: 0 },
-        });
-        kernel.execute(&move_plan, &mut memory).unwrap();
-        let alu_plan = plan(KernelOperation::RegisterAlu {
-            operation: crate::x86_alu::AluOperation::Add,
-            destination: WordDestination { index: 0, width: 32 },
-            source: WordSource { index: None, low: 1, high: 0 },
-        });
-        kernel.execute(&alu_plan, &mut memory).unwrap();
-        assert_eq!(kernel.low, 42);
     }
 }

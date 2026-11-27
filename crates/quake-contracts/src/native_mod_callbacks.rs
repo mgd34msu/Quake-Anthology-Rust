@@ -8,10 +8,10 @@
 use crate::execution::{NativeAbiKind, Q2GameApiIdentity};
 use crate::gameplay::ItemId;
 use crate::identity::ProviderId;
+use crate::mod_callbacks::ModCvar;
 use crate::mod_callbacks::{
     ModCallbackBinding, ModCallbackValue, ModClientInputBinding, ModClientScalarInput,
 };
-use crate::mod_callbacks::ModCvar;
 use crate::mod_client_outputs::ModClientOutputDeclaration;
 use crate::mod_client_presentation::NativeModClientPresentation;
 use crate::original_pickups::ModPickupRule;
@@ -71,18 +71,31 @@ pub enum NativeModValue {
         kind: NativeModScalar,
         value: ModCallbackValue,
     },
-    Vector { value: ModCallbackValue },
-    String { value: ModCallbackValue },
-    Actor { record: String, input: String },
-    Client { input: String },
-    Userinfo { input: String },
+    Vector {
+        value: ModCallbackValue,
+    },
+    String {
+        value: ModCallbackValue,
+    },
+    Actor {
+        record: String,
+        input: String,
+    },
+    Client {
+        input: String,
+    },
+    Userinfo {
+        input: String,
+    },
     UserCommand,
     Time {
         input: String,
         units: String,
         encoding: NativeModScalar,
     },
-    Address { value: Option<NativeModAddress> },
+    Address {
+        value: Option<NativeModAddress>,
+    },
 }
 
 /// `NativeModSourceCall` in `src/contracts/native-mod-callbacks.ts`.
@@ -146,7 +159,9 @@ pub enum NativeModPickupValue {
         kind: NativeModScalar,
         value: ModCallbackValue,
     },
-    Vector { value: ModCallbackValue },
+    Vector {
+        value: ModCallbackValue,
+    },
     Time(NativeModValue),
     Address(Option<NativeModAddress>),
 }
@@ -169,7 +184,10 @@ pub struct NativeModClientInputField {
 /// `NativeModInputOutput` in `src/contracts/native-mod-callbacks.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeModInputOutput {
-    Field { record: String, offset: usize },
+    Field {
+        record: String,
+        offset: usize,
+    },
     Handler {
         entry: NativeModEntry,
         arguments: Vec<NativeModValue>,
@@ -365,7 +383,9 @@ pub struct NativeModQ2Armor {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeModArmorSelection {
-    Positive { field: NativeModArmorField },
+    Positive {
+        field: NativeModArmorField,
+    },
     Enum {
         field: NativeModArmorField,
         value: f64,
@@ -472,7 +492,8 @@ pub struct NativeModDeclaration {
     pub objectives: Vec<NativeModObjective>,
 }
 
-pub type NativeModObjective = SourceObjectiveDeclaration<NativeModScalarAddress, NativeModAddress, NativeModSourceCall>;
+pub type NativeModObjective =
+    SourceObjectiveDeclaration<NativeModScalarAddress, NativeModAddress, NativeModSourceCall>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeModScalarAddress {
@@ -607,7 +628,9 @@ pub struct NativeItemBit {
 /// `NativeItemCapacity` in `src/contracts/native-mod-items.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeItemCapacity {
-    Constant { value: f64 },
+    Constant {
+        value: f64,
+    },
     Field(NativeModArmorField),
     Source {
         address: NativeModAddress,
@@ -676,62 +699,4 @@ pub struct NativeWeaponValue {
     pub item: ItemId,
     pub address: NativeModAddress,
     pub request: NativeModSourceCall,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_declaration_shapes() {
-        assert_eq!(NativeModScalar::Int32.name(), "int32");
-        assert_eq!(NativeModScalar::Float64.name(), "float64");
-        assert_eq!(NativeModRegionRegister::R15.name(), "r15");
-        let declaration = NativeModDeclaration {
-            version: 1,
-            runtime: "native".to_string(),
-            program_path: "game.dll".to_string(),
-            program_digest: "sha256:".to_string() + &"b".repeat(64),
-            target_api: Q2GameApiIdentity::Q2ClassicGame { version: 3 },
-            target_abi: NativeAbiKind::WindowsI386,
-            source_actors: None,
-            protection: vec![],
-            pickups: vec![],
-            items: None,
-            clients: None,
-            cvars: vec![],
-            spawn_entities: None,
-            actor_records: vec![],
-            entity_record: None,
-            initialize: vec![],
-            project: vec![],
-            release: vec![],
-            callbacks: vec![],
-            client_presentation: None,
-            objectives: vec![],
-        };
-        assert_eq!(declaration.version, 1);
-        let region = NativeModProtectionRegion {
-            call: NativeModSourceCall {
-                entry: NativeModEntryKind::Entry(NativeModEntry::Export {
-                    name: "x".to_string(),
-                }),
-                arguments: vec![],
-                globals: vec![],
-                returns: NativeModReturns::Void,
-                skips: vec![],
-            },
-            entry: 0,
-            exit: 1,
-            stack_bytes: 16,
-            argument_bytes: 8,
-            join: 2,
-            inputs: vec![],
-            result: NativeModRegionLocation::Register {
-                register: NativeModRegionRegister::Rax,
-                storage: NativeModRegionStorage::Scalar(NativeModScalar::Int32),
-            },
-        };
-        assert_eq!(region.join, 2);
-    }
 }

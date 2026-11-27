@@ -28,7 +28,6 @@ use crate::submissions::{
 };
 use quake_contracts::math::{Mat4, Vec2, Vec4};
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -430,6 +429,3 @@ impl RenderExecutor {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

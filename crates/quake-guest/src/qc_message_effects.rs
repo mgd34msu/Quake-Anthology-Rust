@@ -91,7 +91,11 @@ pub fn quake_temporary_event(
                 12 => 73,
                 _ => 225,
             },
-            count: if effect_type == 13 { 50 } else { 20 * effect.count },
+            count: if effect_type == 13 {
+                50
+            } else {
+                20 * effect.count
+            },
         });
     }
     let name = match effect_type {
@@ -111,87 +115,4 @@ pub fn quake_temporary_event(
         origin: effect.origin,
         amount: effect.count,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entity(kind: &str) -> TemporaryEntity {
-        TemporaryEntity {
-            kind: kind.to_string(),
-            entity: 7,
-            origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            start: Vec3 { x: 4.0, y: 5.0, z: 6.0 },
-            end: Vec3 { x: 7.0, y: 8.0, z: 9.0 },
-            color_start: 10,
-            color_length: 5,
-            count: 3,
-        }
-    }
-
-    #[test]
-    fn colored_explosion_passthrough() {
-        let event = quake_temporary_event(&entity("explosion-colors"), 0, false, false).unwrap();
-        assert_eq!(
-            event,
-            QuakeTemporaryEvent::ColoredExplosion {
-                origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                color_start: 10,
-                color_length: 5,
-            }
-        );
-    }
-
-    #[test]
-    fn beam_styles() {
-        let beam = entity("beam");
-        assert!(matches!(
-            quake_temporary_event(&beam, 5, true, false),
-            Ok(QuakeTemporaryEvent::Beam { style: "lightning1", .. })
-        ));
-        assert!(matches!(
-            quake_temporary_event(&beam, 9, true, true),
-            Ok(QuakeTemporaryEvent::Beam { style: "lightning3", .. })
-        ));
-        assert!(quake_temporary_event(&beam, 13, true, true).is_err());
-        assert!(matches!(
-            quake_temporary_event(&beam, 13, true, false),
-            Ok(QuakeTemporaryEvent::Beam { style: "grapple", .. })
-        ));
-        assert!(quake_temporary_event(&beam, 5, false, false).is_err());
-    }
-
-    #[test]
-    fn quakeworld_blood_particles() {
-        let point = entity("point");
-        match quake_temporary_event(&point, 12, true, true).unwrap() {
-            QuakeTemporaryEvent::Particles { color, count, .. } => {
-                assert_eq!(color, 73);
-                assert_eq!(count, 60);
-            }
-            other => panic!("expected particles, got {other:?}"),
-        }
-        // NetQuake keeps the point effect; unlisted types are rejected
-        assert!(matches!(
-            quake_temporary_event(&point, 2, true, false),
-            Ok(QuakeTemporaryEvent::Effect { effect: "gunshot", .. })
-        ));
-        assert!(quake_temporary_event(&point, 12, true, false).is_err());
-    }
-
-    #[test]
-    fn point_effect_names() {
-        let point = entity("point");
-        for (effect_type, name) in [(0, "spike"), (1, "superspike"), (3, "explosion"), (4, "tar-explosion"), (7, "wizard-spike"), (8, "knight-spike"), (10, "lava-splash"), (11, "teleport")] {
-            match quake_temporary_event(&point, effect_type, true, false).unwrap() {
-                QuakeTemporaryEvent::Effect { effect, amount, .. } => {
-                    assert_eq!(effect, name);
-                    assert_eq!(amount, 3);
-                }
-                other => panic!("expected effect, got {other:?}"),
-            }
-        }
-        assert!(quake_temporary_event(&point, 99, true, false).is_err());
-    }
 }

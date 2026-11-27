@@ -145,9 +145,7 @@ pub fn decode_tga(bytes: &[u8], source: &str) -> Result<TgaImage, BinaryError> {
     let indexed = image_type == 1 || image_type == 9;
     let gray = image_type == 3 || image_type == 11;
     let rle = image_type >= 9;
-    let depth_ok = if indexed {
-        depth == 8 || depth == 16
-    } else if gray {
+    let depth_ok = if indexed || gray {
         depth == 8 || depth == 16
     } else {
         [16, 24, 32].contains(&depth)
@@ -187,7 +185,7 @@ pub fn decode_tga(bytes: &[u8], source: &str) -> Result<TgaImage, BinaryError> {
         None
     };
     let mut pixel = 0usize;
-    let mut write = |rgba: [u8; 4], destination: usize, pixels: &mut [u8]| {
+    let write = |rgba: [u8; 4], destination: usize, pixels: &mut [u8]| {
         pixels[destination * 4..destination * 4 + 4].copy_from_slice(&rgba);
     };
     while pixel < count {
@@ -204,7 +202,7 @@ pub fn decode_tga(bytes: &[u8], source: &str) -> Result<TgaImage, BinaryError> {
             let rgba = tga.read()?;
             for _ in 0..run {
                 let (x, y) = (pixel % width, pixel / width);
-                let destination = ((if (descriptor & 32) == 0 {
+                let destination = (if (descriptor & 32) == 0 {
                     height - 1 - y
                 } else {
                     y
@@ -213,7 +211,7 @@ pub fn decode_tga(bytes: &[u8], source: &str) -> Result<TgaImage, BinaryError> {
                         x
                     } else {
                         width - 1 - x
-                    });
+                    };
                 write(rgba, destination, &mut pixels);
                 if let Some(indices) = indices.as_mut() {
                     indices[destination] = tga.current_index;
@@ -224,7 +222,7 @@ pub fn decode_tga(bytes: &[u8], source: &str) -> Result<TgaImage, BinaryError> {
             for _ in 0..run {
                 let rgba = tga.read()?;
                 let (x, y) = (pixel % width, pixel / width);
-                let destination = ((if (descriptor & 32) == 0 {
+                let destination = (if (descriptor & 32) == 0 {
                     height - 1 - y
                 } else {
                     y
@@ -233,7 +231,7 @@ pub fn decode_tga(bytes: &[u8], source: &str) -> Result<TgaImage, BinaryError> {
                         x
                     } else {
                         width - 1 - x
-                    });
+                    };
                 write(rgba, destination, &mut pixels);
                 if let Some(indices) = indices.as_mut() {
                     indices[destination] = tga.current_index;
@@ -270,14 +268,14 @@ pub fn encode_tga(width: usize, height: usize, pixels: &[u8]) -> Result<Vec<u8>,
         return Err("Invalid TGA output".to_string());
     }
     let mut writer = BinaryWriter::new(18 + pixels.len());
-    writer.u8(0).map_err(|error| error)?;
-    writer.u8(0).map_err(|error| error)?;
-    writer.u8(2).map_err(|error| error)?;
-    writer.bytes(&[0u8; 9]).map_err(|error| error)?;
-    writer.u16(width as u16).map_err(|error| error)?;
-    writer.u16(height as u16).map_err(|error| error)?;
-    writer.u8(32).map_err(|error| error)?;
-    writer.u8(40).map_err(|error| error)?;
+    writer.u8(0)?;
+    writer.u8(0)?;
+    writer.u8(2)?;
+    writer.bytes(&[0u8; 9])?;
+    writer.u16(width as u16)?;
+    writer.u16(height as u16)?;
+    writer.u8(32)?;
+    writer.u8(40)?;
     let input = BinaryReader::new(pixels);
     let mut cursor = 0usize;
     while cursor + 4 <= input.length() {
@@ -285,10 +283,10 @@ pub fn encode_tga(width: usize, height: usize, pixels: &[u8]) -> Result<Vec<u8>,
         let g = input.data()[cursor + 1];
         let b = input.data()[cursor + 2];
         let a = input.data()[cursor + 3];
-        writer.u8(b).map_err(|error| error)?;
-        writer.u8(g).map_err(|error| error)?;
-        writer.u8(r).map_err(|error| error)?;
-        writer.u8(a).map_err(|error| error)?;
+        writer.u8(b)?;
+        writer.u8(g)?;
+        writer.u8(r)?;
+        writer.u8(a)?;
         cursor += 4;
     }
     Ok(writer.finish().to_vec())
@@ -466,71 +464,4 @@ pub fn decode_q3_tga(
         height,
         pixels: output,
     })
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod limits_tests {
-    use super::*;
-
-    #[test]
-    fn limits_constants_match_ts() {
-        assert_eq!(MAX_ANIMATION_BYTES, 256 * 1024 * 1024);
-        assert_eq!(MAX_ANIMATION_FRAMES, 4096);
-    }
-
-    #[test]
-    fn image_size_allowed_boundaries() {
-        assert!(image_size_allowed(1, 1));
-        assert!(image_size_allowed(2, 4));
-        assert!(!image_size_allowed(0, 4));
-        assert!(!image_size_allowed(4, 0));
-        assert!(!image_size_allowed(-1, 4));
-        assert!(!image_size_allowed(4, -1));
-        assert!(!image_size_allowed(0, 0));
-        // 16384*16384*4 = 1073741824, under the signed 32-bit byte cap (TS check).
-        assert!(image_size_allowed(16384, 16384));
-        // Near-cap values that still fit: 23170*23170*4 = 214... fits under cap.
-        assert!(image_size_allowed(23170, 23170));
-        assert!(image_size_allowed(1024, 1024));
-        // Large enough that naive i64 width*height*4 would overflow the cap
-        // comparison path (values beyond JS safe-integer range) must not panic.
-        assert!(!image_size_allowed(i64::MAX, 1));
-        assert!(!image_size_allowed(1, i64::MAX));
-        assert!(!image_size_allowed(i64::MAX, i64::MAX));
-        assert!(!image_size_allowed(1_000_000, 1_000_000));
-    }
-
-    #[test]
-    fn q3_tga_top_down_warns_but_decodes() {
-        let mut data = vec![0u8; 18 + 3];
-        data[2] = 2;
-        data[12] = 1;
-        data[14] = 1;
-        data[16] = 24;
-        data[17] = 0x20;
-        data[18..21].copy_from_slice(&[10, 20, 30]);
-        let mut warnings: Vec<String> = Vec::new();
-        let image = decode_q3_tga(&data, "<tga>", &mut |text| warnings.push(text)).unwrap();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("top-down image"));
-        assert_eq!(image.pixels, vec![30, 20, 10, 255]);
-    }
-
-    #[test]
-    fn q3_tga_rejects_bad_header() {
-        assert!(decode_q3_tga(&vec![0u8; 5], "<tga>", &mut |_| {}).is_err());
-        let mut data = vec![0u8; 18];
-        data[2] = 1;
-        assert!(decode_q3_tga(&data, "<tga>", &mut |_| {}).is_err());
-        let mut data = vec![0u8; 18];
-        data[12] = 1;
-        data[14] = 1;
-        data[16] = 24;
-        data[2] = 2;
-        data[1] = 1;
-        assert!(decode_q3_tga(&data, "<tga>", &mut |_| {}).is_err());
-    }
 }

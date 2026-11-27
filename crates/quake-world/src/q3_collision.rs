@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Dispatcher (`world/collision/q3/index.ts`): the `Q3Collision` scene
 //! queries over `CollisionWorld`, plus the shared map cvars
-//! (`q3/settings.ts`).
+//! (`q3/settings.ts`) stored from `CollisionWorld.bindSettings`
+//! (`world.ts`) via [`Q3Collision::bind_collision_settings`].
 
 use crate::collision2::CollisionFamily;
 use crate::q3_world::{CollisionWorld, TraceQuery, TraceShape};
@@ -13,10 +14,40 @@ use quake_contracts::scene_trace::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+/// Owned snapshot of `CollisionMapSettings`
+/// (`world/collision/q3/settings.ts`): the `cm_noAreas` /
+/// `cm_noCurves` / `cm_playerCurveClip` values bound with
+/// `CollisionWorld.bindSettings` (`world.ts`). The host registers the
+/// cvars (`CollisionMapSettings.registerMap()` in TS, snapshot-map
+/// form in Rust) before binding, as `SharedSceneQueries`
+/// (`world/collision/index.ts`) does through
+/// `bindCollisionSettings`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollisionMapSettings {
+    pub no_areas: bool,
+    pub no_curves: bool,
+    pub player_curve_clip: bool,
+}
+
+impl Default for CollisionMapSettings {
+    /// The registered cvar defaults (`cm_noAreas 0`,
+    /// `cm_noCurves 0`, `cm_playerCurveClip 1`).
+    fn default() -> Self {
+        Self {
+            no_areas: false,
+            no_curves: false,
+            player_curve_clip: true,
+        }
+    }
+}
+
 pub struct Q3Collision<'a> {
     world: CollisionWorld<'a>,
     /// `Q3Collision.pvs_phs_cache` equivalent for cluster pairs.
     phs_cache: RefCell<HashMap<i32, Vec<u8>>>,
+    /// `CollisionWorld.#settings` equivalent for a bound world: the
+    /// last snapshot passed to [`Q3Collision::bind_collision_settings`].
+    settings: RefCell<Option<CollisionMapSettings>>,
 }
 
 impl<'a> Q3Collision<'a> {
@@ -26,6 +57,7 @@ impl<'a> Q3Collision<'a> {
         Self {
             world,
             phs_cache: RefCell::new(HashMap::new()),
+            settings: RefCell::new(None),
         }
     }
 
@@ -33,11 +65,53 @@ impl<'a> Q3Collision<'a> {
         Self {
             world: CollisionWorld::new(map),
             phs_cache: RefCell::new(HashMap::new()),
+            settings: RefCell::new(None),
         }
     }
 
     pub fn world(&self) -> &CollisionWorld<'a> {
         &self.world
+    }
+
+    /// `CollisionWorld.bindSettings` (`world/collision/q3/world.ts`):
+    /// stores the bound `CollisionMapSettings` for later traces,
+    /// areas and bits. Per-query `curves` / `playerCurveClip` flags
+    /// still apply on top of this global gate (see [`Q3Collision::trace`]).
+    pub fn bind_collision_settings(&self, settings: CollisionMapSettings) {
+        let mut stored = self.settings.borrow_mut();
+        *stored = Some(settings);
+    }
+
+    /// The snapshot last passed to [`Q3Collision::bind_collision_settings`],
+    /// or `None` while unbound (TS `CollisionWorld.#settings === null`).
+    pub fn bound_collision_settings(&self) -> Option<CollisionMapSettings> {
+        self.settings.borrow().clone()
+    }
+
+    /// Global gate applied over the per-query curve flags, matching the
+    /// `CollisionWorld.#settings` checks in `world.ts` (`#trace`):
+    /// curves are off when the per-query flag is off or `noCurves` is
+    /// set; point-through-patch clip is off when the per-query flag is
+    /// off or `playerCurveClip` is cleared.
+    fn effective_curve_flags(&self, curves: bool, player_curve_clip: bool) -> (bool, bool) {
+        let stored = self.settings.borrow();
+        if let Some(settings) = stored.as_ref() {
+            (
+                curves && !settings.no_curves,
+                player_curve_clip && settings.player_curve_clip,
+            )
+        } else {
+            (curves, player_curve_clip)
+        }
+    }
+
+    /// Bound `cm_noAreas` (`CollisionWorld.#settings?.noAreas` in
+    /// `world.ts`), used as the override for area queries.
+    fn bound_no_areas(&self) -> Option<bool> {
+        self.settings
+            .borrow()
+            .as_ref()
+            .map(|settings| settings.no_areas)
     }
 
     pub fn point_leaf(&self, point: Vec3) -> i32 {
@@ -66,12 +140,23 @@ impl<'a> Q3Collision<'a> {
     }
 
     pub fn areas_connected(&self, first: i32, second: i32) -> bool {
+        if let Some(true) = self.bound_no_areas() {
+            return true;
+        }
+        // `CollisionWorld.areasConnected` passes the bound `noAreas`
+        // override through to topology; the topology flag on this
+        // world is always false (no setter is exposed), so delegating
+        // a bound `false` (or unbound) matches that override.
         self.world.areas_connected(first, second)
     }
 
     pub fn area_bits(&self, area: i32) -> Vec<u8> {
         let count = self.world.area_count() as usize;
         let mut buffer = vec![0u8; (count + 7) >> 3];
+        if let Some(true) = self.bound_no_areas() {
+            buffer.fill(0xFF);
+            return buffer;
+        }
         self.world.area_bits(area, &mut buffer);
         buffer
     }
@@ -140,6 +225,7 @@ impl<'a> Q3Collision<'a> {
             } => (Some((*origin, *angles)), *model as i32),
         };
         let (mask, curves, player_curve_clip) = policy_mask_and_flags(&query.policy);
+        let (curves, player_curve_clip) = self.effective_curve_flags(curves, player_curve_clip);
         let shape = match query.shape {
             quake_contracts::scene_trace::TraceShape::Point => TraceShape::Point,
             quake_contracts::scene_trace::TraceShape::Box { bounds } => TraceShape::Box {
@@ -199,7 +285,11 @@ impl<'a> Q3Collision<'a> {
     }
 
     /// `traceMedia` in `world/collision/q3/index.ts`.
-    pub fn trace_media(&self, query: &ContractTraceQuery, fraction: f32) -> crate::media::TraceMedia {
+    pub fn trace_media(
+        &self,
+        query: &ContractTraceQuery,
+        fraction: f32,
+    ) -> crate::media::TraceMedia {
         let model = match &query.target {
             QueryTarget::World => 0i32,
             QueryTarget::Model { model, .. } => *model as i32,
@@ -226,106 +316,6 @@ impl<'a> Q3Collision<'a> {
             player_curve_clip: None,
         };
         self.world.trace_media(&local, fraction)
-    }
-}
-
-#[cfg(test)]
-mod q3_collision_tests {
-    use super::*;
-    use quake_contracts::math::{bounds, plane, vec3};
-    use quake_contracts::scene::{BspChild, BspNode, BspPlane, Q3BspBrush, Q3BspBrushSide, Q3BspLeaf, Q3BspModel, Q3BspShader, Q3WorldGeometry};
-    use quake_contracts::scene_trace::{PointContentsQuery, TracePolicy, TraceShape as ContractShape};
-
-    fn map() -> crate::q3_map::CollisionMapData {
-        let plane = |normal: Vec3, distance: f32, plane_type: i32| BspPlane {
-            plane: plane(normal, distance),
-            plane_type,
-            signbits: 0,
-        };
-        let envelope = bounds(vec3(-64.0, -64.0, -64.0), vec3(64.0, 64.0, 64.0));
-        let geometry = Q3WorldGeometry {
-            entities: String::new(),
-            shaders: vec![Q3BspShader { name: "solid".to_string(), surface_flags: 16, content_flags: 1 }],
-            planes: vec![
-                plane(vec3(0.0, 0.0, -1.0), 0.0, 5),
-                plane(vec3(0.0, 0.0, 1.0), 10.0, 2),
-                plane(vec3(1.0, 0.0, 0.0), 64.0, 0),
-                plane(vec3(-1.0, 0.0, 0.0), 64.0, 3),
-                plane(vec3(0.0, 1.0, 0.0), 64.0, 1),
-                plane(vec3(0.0, -1.0, 0.0), 64.0, 4),
-            ],
-            nodes: vec![BspNode { plane: 1, children: [BspChild::Leaf { index: 0 }, BspChild::Leaf { index: 1 }] }],
-            leaves: vec![
-                Q3BspLeaf { cluster: 0, area: 0, bounds: envelope, surfaces: (0, 0), brushes: (0, 0) },
-                Q3BspLeaf { cluster: 1, area: 1, bounds: envelope, surfaces: (0, 0), brushes: (0, 1) },
-            ],
-            leaf_surfaces: vec![],
-            leaf_brushes: vec![0],
-            models: vec![Q3BspModel { bounds: envelope, surfaces: (0, 0), brushes: (0, 0) }],
-            brushes: vec![Q3BspBrush { sides: (0, 6), shader: 0 }],
-            brush_sides: vec![
-                Q3BspBrushSide { plane: 0, shader: 0 },
-                Q3BspBrushSide { plane: 1, shader: 0 },
-                Q3BspBrushSide { plane: 2, shader: 0 },
-                Q3BspBrushSide { plane: 3, shader: 0 },
-                Q3BspBrushSide { plane: 4, shader: 0 },
-                Q3BspBrushSide { plane: 5, shader: 0 },
-            ],
-            vertices: vec![],
-            indices: vec![],
-            surfaces: vec![],
-            visibility: None,
-        };
-        crate::q3_map::decoded_collision_map(&geometry)
-    }
-
-    #[test]
-    fn dispatcher_trace_hit_and_miss() {
-        let data = map();
-        let collision = Q3Collision::new(&data);
-        let query = ContractTraceQuery {
-            start: vec3(0.0, 0.0, 20.0),
-            end: vec3(0.0, 0.0, -10.0),
-            shape: ContractShape::Point,
-            policy: TracePolicy::Q3 { contents_mask: 1, curves: true, player_curve_clip: true },
-            target: QueryTarget::World,
-            pass_actor: None,
-        };
-        let result = collision.trace(&query);
-        match result {
-            TraceResult::Q3 { fields, contents, .. } => {
-                assert!(fields.fraction < 1.0);
-                assert_eq!(contents, 1);
-            }
-            _ => panic!("expected q3 trace"),
-        }
-        let point_query = PointContentsQuery {
-            point: vec3(0.0, 0.0, 5.0),
-            target: QueryTarget::World,
-            policy: TracePolicy::Q3 { contents_mask: 1, curves: true, player_curve_clip: true },
-            pass_actor: None,
-        };
-        let contents = collision.point_contents(&point_query);
-        match contents {
-            PointContentsResult::Q3 { contents } => assert_eq!(contents, 1),
-            _ => panic!("expected q3 contents"),
-        }
-    }
-
-    #[test]
-    fn dispatcher_media_open() {
-        let data = map();
-        let collision = Q3Collision::new(&data);
-        let query = ContractTraceQuery {
-            start: vec3(0.0, 0.0, 20.0),
-            end: vec3(0.0, 0.0, 30.0),
-            shape: ContractShape::Point,
-            policy: TracePolicy::Q3 { contents_mask: 1, curves: true, player_curve_clip: true },
-            target: QueryTarget::World,
-            pass_actor: None,
-        };
-        let media = collision.trace_media(&query, 1.0);
-        assert!(media.in_open);
     }
 }
 

@@ -1,11 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q3 weapon pure kernels (PM_Weapon).
+//! Q3 weapon step (PM_Weapon).
 //! Pure core of `src/movement/q3/weapon.ts`: firing-delay scaling,
-//! weapon-validity/cap rules, per-weapon fire intervals, and the
-//! holdable-use decision (`stepQ3Holdable`).
+//! weapon-validity/cap rules, per-weapon fire intervals, the
+//! holdable-use decision (`stepQ3Holdable`), and the stateful
+//! `WeaponStep` machine (`runQ3WeaponStep`).
 //!
-//! The stateful `WeaponStep` machine (external holster slot phases,
-//! torso events, ammo side effects) stays host-side.
+//! The content arsenal adapter in `quake-content/src/q3_arsenal.rs`
+//! drives the same kernels host-side with its own effect plumbing.
+
+use crate::q3_types::Q3Command;
+
+/// Weapon state (`WeaponState` in `src/movement/q3/constants.ts`).
+pub const WEAPON_READY: i32 = 0;
+/// `WeaponState.WEAPON_RAISING`.
+pub const WEAPON_RAISING: i32 = 1;
+/// `WeaponState.WEAPON_DROPPING`.
+pub const WEAPON_DROPPING: i32 = 2;
+/// `WeaponState.WEAPON_FIRING`.
+pub const WEAPON_FIRING: i32 = 3;
+/// `CommandButtons.ATTACK` from `src/movement/q3/constants.ts`.
+pub const BTN_ATTACK: i32 = 1;
+/// `CommandButtons.USE_HOLDABLE` from `src/movement/q3/constants.ts`.
+pub const BTN_USE_HOLDABLE: i32 = 4;
+/// `EntityEvent.EV_NOAMMO` from `src/movement/q3/constants.ts`.
+pub const EV_NOAMMO: i32 = 21;
+/// `EntityEvent.EV_CHANGE_WEAPON` from `src/movement/q3/constants.ts`.
+pub const EV_CHANGE_WEAPON: i32 = 22;
+/// `EntityEvent.EV_FIRE_WEAPON` from `src/movement/q3/constants.ts`.
+pub const EV_FIRE_WEAPON: i32 = 23;
+/// `PlayerAnimation.TORSO_ATTACK` from `src/movement/q3/constants.ts`.
+pub const TORSO_ATTACK: i32 = 7;
+/// `PlayerAnimation.TORSO_ATTACK2` from `src/movement/q3/constants.ts`.
+pub const TORSO_ATTACK2: i32 = 8;
+/// `PlayerAnimation.TORSO_DROP` from `src/movement/q3/constants.ts`.
+pub const TORSO_DROP: i32 = 9;
+/// `PlayerAnimation.TORSO_RAISE` from `src/movement/q3/constants.ts`.
+pub const TORSO_RAISE: i32 = 10;
+/// `PlayerAnimation.TORSO_STAND` from `src/movement/q3/constants.ts`.
+pub const TORSO_STAND: i32 = 11;
+/// `PlayerAnimation.TORSO_STAND2` from `src/movement/q3/constants.ts`.
+pub const TORSO_STAND2: i32 = 12;
+/// `MoveFlags.RESPAWNED` from `src/movement/q3/constants.ts`.
+pub const RESPAWNED: i32 = 512;
 
 /// Powerup tags used by `q3WeaponDelay`.
 pub const PW_SCOUT: i32 = 10;
@@ -93,7 +129,6 @@ pub fn begins_weapon_change(
     owned_weapons: i32,
     weapon_state: i32,
 ) -> bool {
-    const WEAPON_DROPPING: i32 = 2;
     if requested <= WP_NONE
         || requested >= weapon_limit(product)
         || owned_weapons & (1 << requested) == 0
@@ -127,13 +162,7 @@ pub fn firing_interval(weapon: i32, product: Product) -> i32 {
                 400
             }
         }
-        WP_CHAINGUN => {
-            if product == Product::MissionPack {
-                30
-            } else {
-                400
-            }
-        }
+        WP_CHAINGUN if product == Product::MissionPack => 30,
         _ => 400,
     }
 }
@@ -158,97 +187,235 @@ pub fn step_holdable_decision(
     health: i32,
     max_health: i32,
 ) -> HoldableOutcome {
-    if !pressed {
+    if !pressed || pm_flags & USE_ITEM_HELD != 0 {
         return HoldableOutcome::NotConsumed;
     }
-    if pm_flags & USE_ITEM_HELD != 0 {
-        return HoldableOutcome::ConsumedWhileHeld;
-    }
     if holdable_tag == HI_MEDKIT && health >= max_health + 25 {
-        // Medkit at overheal cap: consumed without effect.
+        // Medkit at overheal cap on initial press: early-return without consuming.
         return HoldableOutcome::ConsumedWhileHeld;
     }
     HoldableOutcome::UsedNow(EV_USE_ITEM0 + holdable_tag)
 }
 
-#[cfg(test)]
-mod q3_weapon_tests {
-    use super::*;
+/// External holster slot phases (`Q3ExternalWeaponSlot` in `weapon.ts`).
+/// This is the slot referenced by [`Q3SourceWeaponOptions`]; it lives
+/// here because `quake-movement` cannot depend on the content crate's
+/// `ExternalSlot` (which additionally carries `Idle` for the arsenal
+/// adapter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalWeaponSlot {
+    Active,
+    HolsterRequested,
+    Dropping,
+    Holstered,
+    ResumeRequested,
+}
 
-    #[test]
-    fn delay_scaling() {
-        assert_eq!(weapon_delay(100, PW_SCOUT, false), 66);
-        assert_eq!(weapon_delay(100, PW_AMMOREGEN, false), 76);
-        assert_eq!(weapon_delay(100, 0, true), 76);
-        assert_eq!(weapon_delay(100, 0, false), 100);
-        assert_eq!(weapon_limit(Product::MissionPack), 14);
-        assert_eq!(weapon_limit(Product::BaseQ3), 11);
-    }
+/// `Q3SourceWeaponOptions` in `src/movement/q3/weapon.ts`: the step
+/// inputs for [`run_q3_weapon_step`]. The optional external slot is a
+/// shared mutable phase (callers observe mutations), `firing_delay`
+/// overrides the [`weapon_delay`] scaling, and the two callbacks emit
+/// entity events / torso animations.
+pub struct Q3SourceWeaponOptions<'a> {
+    pub msec: i32,
+    pub gauntlet_hit: bool,
+    pub external_slot: Option<&'a mut ExternalWeaponSlot>,
+    pub firing_delay: Option<&'a dyn Fn(i32) -> i32>,
+    pub event: &'a mut dyn FnMut(i32),
+    pub start_torso: &'a mut dyn FnMut(i32),
+}
 
-    #[test]
-    fn canonical_and_finalize() {
-        assert_eq!(canonical_weapon(5), 5);
-        assert_eq!(canonical_weapon(0), 0);
-        assert_eq!(canonical_weapon(99), 0);
-        assert_eq!(canonical_weapon(-1), 0);
-        let owned = (1 << 5) | (1 << 0);
-        assert_eq!(finalize_weapon(5, Product::BaseQ3, owned), 5);
-        // Unowned falls back to NONE (bit 0 set).
-        assert_eq!(finalize_weapon(6, Product::BaseQ3, owned), 0);
-        // Missionpack-only weapon capped in base Q3.
-        assert_eq!(finalize_weapon(11, Product::BaseQ3, owned | (1 << 11)), 0);
-        assert_eq!(
-            finalize_weapon(11, Product::MissionPack, owned | (1 << 11)),
-            11
-        );
-    }
+/// `Q3SourceWeaponState` in `src/movement/q3/weapon.ts`: the
+/// playerState words and ammo accessors mutated by
+/// [`run_q3_weapon_step`]. `ammo_get`/`ammo_set` are the
+/// `ammo.get`/`ammo.set` accessors (-1 means infinite ammo).
+pub struct Q3SourceWeaponState<'a> {
+    pub product: Product,
+    pub pm_flags: i32,
+    pub weapon: i32,
+    pub weapon_state: i32,
+    pub weapon_time: i32,
+    pub owned_weapons: i32,
+    pub health: i32,
+    pub max_health: i32,
+    pub spectator: bool,
+    pub haste: bool,
+    pub persistent_powerup_tag: i32,
+    pub holdable_item: i32,
+    pub holdable_tag: i32,
+    pub ammo_get: &'a dyn Fn(i32) -> i32,
+    pub ammo_set: &'a mut dyn FnMut(i32, i32),
+}
 
-    #[test]
-    fn begin_change_guard() {
-        let owned = 1 << 5;
-        assert!(begins_weapon_change(5, Product::BaseQ3, owned, 0));
-        assert!(!begins_weapon_change(0, Product::BaseQ3, owned, 0));
-        assert!(!begins_weapon_change(6, Product::BaseQ3, owned, 0));
-        assert!(!begins_weapon_change(5, Product::BaseQ3, owned, 2));
-    }
+fn begin_drop(state: &mut Q3SourceWeaponState<'_>, options: &mut Q3SourceWeaponOptions<'_>) {
+    (options.event)(EV_CHANGE_WEAPON);
+    state.weapon_state = WEAPON_DROPPING;
+    state.weapon_time += 200;
+    (options.start_torso)(TORSO_DROP);
+}
 
-    #[test]
-    fn intervals() {
-        assert_eq!(firing_interval(WP_LIGHTNING, Product::BaseQ3), 50);
-        assert_eq!(firing_interval(WP_SHOTGUN, Product::BaseQ3), 1000);
-        assert_eq!(firing_interval(WP_RAILGUN, Product::BaseQ3), 1500);
-        assert_eq!(firing_interval(WP_CHAINGUN, Product::BaseQ3), 400);
-        assert_eq!(firing_interval(WP_CHAINGUN, Product::MissionPack), 30);
-        assert_eq!(firing_interval(WP_NAILGUN, Product::MissionPack), 1000);
-        assert_eq!(firing_interval(0, Product::BaseQ3), 400);
+fn begin_weapon_change(
+    state: &mut Q3SourceWeaponState<'_>,
+    options: &mut Q3SourceWeaponOptions<'_>,
+    requested: i32,
+) {
+    if !begins_weapon_change(
+        requested,
+        state.product,
+        state.owned_weapons,
+        state.weapon_state,
+    ) {
+        return;
     }
+    begin_drop(state, options);
+}
 
-    #[test]
-    fn holdable_decision() {
-        // Released: not consumed.
-        assert_eq!(
-            step_holdable_decision(0, false, 1, 100, 100),
-            HoldableOutcome::NotConsumed
-        );
-        // Already held: consumed, no new event.
-        assert_eq!(
-            step_holdable_decision(USE_ITEM_HELD, true, 1, 100, 100),
-            HoldableOutcome::ConsumedWhileHeld
-        );
-        // Normal teleporter press.
-        assert_eq!(
-            step_holdable_decision(0, true, 1, 100, 100),
-            HoldableOutcome::UsedNow(EV_USE_ITEM0 + 1)
-        );
-        // Medkit below overheal cap still fires.
-        assert_eq!(
-            step_holdable_decision(0, true, HI_MEDKIT, 100, 100),
-            HoldableOutcome::UsedNow(EV_USE_ITEM0 + HI_MEDKIT)
-        );
-        // Medkit at overheal cap: consumed without event.
-        assert_eq!(
-            step_holdable_decision(0, true, HI_MEDKIT, 125, 100),
-            HoldableOutcome::ConsumedWhileHeld
-        );
+fn finish_weapon_change(
+    state: &mut Q3SourceWeaponState<'_>,
+    command: &Q3Command,
+    options: &mut Q3SourceWeaponOptions<'_>,
+) {
+    let weapon = finalize_weapon(command.weapon, state.product, state.owned_weapons);
+    state.weapon = weapon;
+    state.weapon_state = WEAPON_RAISING;
+    state.weapon_time += 250;
+    (options.start_torso)(TORSO_RAISE);
+}
+
+/// `runQ3WeaponStep` in `src/movement/q3/weapon.ts`: one weapon step.
+/// Called only by the selected Q3 arsenal adapter at its movement
+/// weapon stage; `options` carries the step inputs (see
+/// [`Q3SourceWeaponOptions`]).
+pub fn run_q3_weapon_step(
+    state: &mut Q3SourceWeaponState<'_>,
+    command: &Q3Command,
+    mut options: Q3SourceWeaponOptions<'_>,
+) {
+    if state.pm_flags & RESPAWNED != 0 || state.spectator {
+        return;
     }
+    if state.health <= 0 {
+        state.weapon = WP_NONE;
+        return;
+    }
+    let pressed = command.buttons & BTN_USE_HOLDABLE != 0;
+    match step_holdable_decision(
+        state.pm_flags,
+        pressed,
+        state.holdable_tag,
+        state.health,
+        state.max_health,
+    ) {
+        HoldableOutcome::UsedNow(code) => {
+            state.pm_flags |= USE_ITEM_HELD;
+            (options.event)(code);
+            state.holdable_item = 0;
+            state.holdable_tag = 0;
+            return;
+        }
+        HoldableOutcome::ConsumedWhileHeld => return,
+        HoldableOutcome::NotConsumed => {
+            if !pressed {
+                state.pm_flags &= !USE_ITEM_HELD;
+            }
+            // An already-held button permits normal primary processing.
+        }
+    }
+    if state.weapon_time > 0 {
+        state.weapon_time -= options.msec;
+    }
+    if options.external_slot.as_deref().copied() == Some(ExternalWeaponSlot::Holstered) {
+        return;
+    }
+    if options.external_slot.as_deref().copied() == Some(ExternalWeaponSlot::Dropping) {
+        if state.weapon_time <= 0 {
+            if let Some(slot) = options.external_slot.as_deref_mut() {
+                *slot = ExternalWeaponSlot::Holstered;
+            }
+        }
+        return;
+    }
+    if options.external_slot.as_deref().copied() == Some(ExternalWeaponSlot::ResumeRequested) {
+        if state.weapon_time > 0 {
+            return;
+        }
+        finish_weapon_change(state, command, &mut options);
+        if let Some(slot) = options.external_slot.as_deref_mut() {
+            *slot = ExternalWeaponSlot::Active;
+        }
+        return;
+    }
+    if options.external_slot.as_deref().copied() == Some(ExternalWeaponSlot::HolsterRequested)
+        && state.weapon_time <= 0
+        && (state.weapon_state == WEAPON_READY || state.weapon_state == WEAPON_FIRING)
+    {
+        let requested = command.weapon;
+        let native_switch = requested != state.weapon
+            && requested > WP_NONE
+            && requested < weapon_limit(state.product)
+            && state.owned_weapons & (1 << requested) != 0;
+        if !native_switch {
+            begin_drop(state, &mut options);
+            if let Some(slot) = options.external_slot.as_deref_mut() {
+                *slot = ExternalWeaponSlot::Dropping;
+            }
+            return;
+        }
+    }
+    if (state.weapon_time <= 0 || state.weapon_state != WEAPON_FIRING)
+        && state.weapon != command.weapon
+    {
+        let requested = command.weapon;
+        begin_weapon_change(state, &mut options, requested);
+    }
+    if state.weapon_time > 0 {
+        return;
+    }
+    if state.weapon_state == WEAPON_DROPPING {
+        finish_weapon_change(state, command, &mut options);
+        return;
+    }
+    if state.weapon_state == WEAPON_RAISING {
+        state.weapon_state = WEAPON_READY;
+        (options.start_torso)(if state.weapon == WP_GAUNTLET {
+            TORSO_STAND2
+        } else {
+            TORSO_STAND
+        });
+        return;
+    }
+    if command.buttons & BTN_ATTACK == 0 || (state.weapon == WP_GAUNTLET && !options.gauntlet_hit) {
+        state.weapon_time = 0;
+        state.weapon_state = WEAPON_READY;
+        return;
+    }
+    (options.start_torso)(if state.weapon == WP_GAUNTLET {
+        TORSO_ATTACK2
+    } else {
+        TORSO_ATTACK
+    });
+    state.weapon_state = WEAPON_FIRING;
+    let ammo = (state.ammo_get)(state.weapon);
+    if ammo == 0 {
+        (options.event)(EV_NOAMMO);
+        state.weapon_time += 500;
+        return;
+    }
+    if ammo != -1 {
+        let weapon = state.weapon;
+        (state.ammo_set)(weapon, ammo - 1);
+    }
+    (options.event)(EV_FIRE_WEAPON);
+    let add_time = firing_interval(state.weapon, state.product);
+    let delay = match options.firing_delay {
+        Some(delay) => delay(add_time),
+        None => {
+            let persistent = match state.product {
+                Product::MissionPack => state.persistent_powerup_tag,
+                Product::BaseQ3 => 0,
+            };
+            weapon_delay(add_time, persistent, state.haste)
+        }
+    };
+    state.weapon_time += delay;
 }

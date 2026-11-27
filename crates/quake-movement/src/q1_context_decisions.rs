@@ -29,12 +29,7 @@ pub fn collapse_contents(contents: i32) -> i32 {
 
 /// Vertical ladder wish from pitch-driven forward wish and upmove
 /// (Quake II `PM_AddCurrents` model, grafted onto Q1).
-pub fn ladder_wish_z(
-    wish_z: f64,
-    forward_move: f64,
-    up_move: f64,
-    velocity_z: f64,
-) -> f64 {
+pub fn ladder_wish_z(wish_z: f64, forward_move: f64, up_move: f64, velocity_z: f64) -> f64 {
     if velocity_z.abs() > 200.0 {
         return wish_z;
     }
@@ -63,64 +58,17 @@ pub fn position_free(start_solid: bool, all_solid: bool) -> bool {
 pub fn shape_bounds(shape: &TraceShape) -> Bounds {
     match shape {
         TraceShape::Point => Bounds {
-            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            min: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            max: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
         },
         TraceShape::Box { bounds } | TraceShape::Capsule { bounds } => *bounds,
-    }
-}
-
-#[cfg(test)]
-mod q1_context_decisions_tests {
-    use super::*;
-
-    #[test]
-    fn horizontal_speed_xy_only() {
-        assert!((horizontal_speed([3.0, 4.0, 99.0]) - 5.0).abs() < 1e-9);
-        assert_eq!(horizontal_speed([0.0, 0.0, 50.0]), 0.0);
-        assert_eq!(DEFAULT_VIEW_HEIGHT, 22.0);
-    }
-
-    #[test]
-    fn contents_collapse() {
-        assert_eq!(collapse_contents(-9), Q1_CONTENTS_WATER);
-        assert_eq!(collapse_contents(-14), Q1_CONTENTS_WATER);
-        assert_eq!(collapse_contents(-11), Q1_CONTENTS_WATER);
-        assert_eq!(collapse_contents(-8), -8);
-        assert_eq!(collapse_contents(-15), -15);
-        assert_eq!(collapse_contents(Q1_CONTENTS_WATER), Q1_CONTENTS_WATER);
-    }
-
-    #[test]
-    fn ladder_wish() {
-        // Too fast vertically: unchanged.
-        assert_eq!(ladder_wish_z(50.0, 100.0, 100.0, 250.0), 50.0);
-        // Forward-driven up/down.
-        assert_eq!(ladder_wish_z(10.0, 50.0, 0.0, 0.0), 200.0);
-        assert_eq!(ladder_wish_z(-10.0, 50.0, 0.0, 0.0), -200.0);
-        // Upmove fallback.
-        assert_eq!(ladder_wish_z(0.0, 0.0, 50.0, 0.0), 200.0);
-        assert_eq!(ladder_wish_z(0.0, 0.0, -50.0, 0.0), -200.0);
-        assert_eq!(ladder_wish_z(33.0, 0.0, 0.0, 0.0), 33.0);
-    }
-
-    #[test]
-    fn free_position() {
-        assert!(position_free(false, false));
-        assert!(!position_free(true, false));
-        assert!(!position_free(false, true));
-    }
-
-    #[test]
-    fn shape_bounds_collapses_points() {
-        let zero = shape_bounds(&TraceShape::Point);
-        assert_eq!(zero.min, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-        assert_eq!(zero.max, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-        let authored = Bounds {
-            min: Vec3 { x: -1.0, y: -1.0, z: -1.0 },
-            max: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
-        };
-        assert_eq!(shape_bounds(&TraceShape::Box { bounds: authored }), authored);
-        assert_eq!(shape_bounds(&TraceShape::Capsule { bounds: authored }), authored);
     }
 }

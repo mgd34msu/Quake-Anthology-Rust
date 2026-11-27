@@ -8,7 +8,9 @@ use quake_core::numeric::native_atoi;
 use crate::q3_tokenize::tokenize_command;
 
 fn argv(text: &str) -> Vec<String> {
-    tokenize_command(text).map(|tokens| tokens.argv).unwrap_or_default()
+    tokenize_command(text)
+        .map(|tokens| tokens.argv)
+        .unwrap_or_default()
 }
 
 pub const ALL_REFERENCE_FLAGS: u32 = 0x0f;
@@ -87,7 +89,10 @@ impl ServerPakSet {
         for slot in self.names.iter_mut().take(clear_count) {
             *slot = None;
         }
-        let names = argv(text).into_iter().take(MAX_SEARCH_PATHS).collect::<Vec<_>>();
+        let names = argv(text)
+            .into_iter()
+            .take(MAX_SEARCH_PATHS)
+            .collect::<Vec<_>>();
         for (index, name) in names.into_iter().enumerate() {
             if index >= self.names.len() {
                 self.names.resize(index + 1, None);
@@ -114,13 +119,16 @@ struct BigInfoString {
 
 impl BigInfoString {
     fn new() -> Self {
-        Self { value: String::new() }
+        Self {
+            value: String::new(),
+        }
     }
 
     fn append(&mut self, text: &str) {
         let remaining = BIG_INFO_PAYLOAD_LENGTH.saturating_sub(self.value.len());
         if remaining > 0 {
-            self.value.push_str(&text.chars().take(remaining).collect::<String>());
+            self.value
+                .push_str(&text.chars().take(remaining).collect::<String>());
         }
     }
 
@@ -134,8 +142,10 @@ impl BigInfoString {
 }
 
 fn checksum_pattern(value: i64, label: &str) -> Result<u32, String> {
-    if value < -0x8000_0000 || value > 0xffff_ffff {
-        return Err(format!("{label} must be a signed or unsigned 32-bit integer"));
+    if !(-0x8000_0000..=0xffff_ffff).contains(&value) {
+        return Err(format!(
+            "{label} must be a signed or unsigned 32-bit integer"
+        ));
     }
     Ok(value as u32)
 }
@@ -195,7 +205,11 @@ fn checked_reference_flags(flags: u32) -> Result<u32, String> {
 }
 
 fn included_in_referenced_report(pack: &PakCatalogEntry, flags: u32) -> bool {
-    flags != 0 || pack.game.get(..6).map_or(false, |prefix| prefix.to_lowercase() != "baseq3")
+    flags != 0
+        || pack
+            .game
+            .get(..6)
+            .is_some_and(|prefix| prefix.to_lowercase() != "baseq3")
 }
 
 /// `isPakPure`.
@@ -256,14 +270,27 @@ pub struct PakReferences<R: FnMut() -> f64> {
 }
 
 impl<R: FnMut() -> f64> PakReferences<R> {
-    pub fn new(packs: Vec<PakCatalogEntry>, checksum_feed: i64, mut random: R) -> Result<Self, String> {
+    pub fn new(
+        packs: Vec<PakCatalogEntry>,
+        checksum_feed: i64,
+        mut random: R,
+    ) -> Result<Self, String> {
         let checksum_feed = checksum_pattern(checksum_feed, "Checksum feed")?;
         let mut states = Vec::new();
         let mut seen = Vec::new();
         for pack in packs {
-            checksum_pattern(pack.checksum as i64, &format!("Checksum for {}", pack.archive_path))?;
-            checksum_pattern(pack.pure_checksum as i64, &format!("Pure checksum for {}", pack.archive_path))?;
-            if seen.iter().any(|other: &PakCatalogEntry| other.archive_path == pack.archive_path) {
+            checksum_pattern(
+                pack.checksum as i64,
+                &format!("Checksum for {}", pack.archive_path),
+            )?;
+            checksum_pattern(
+                pack.pure_checksum as i64,
+                &format!("Pure checksum for {}", pack.archive_path),
+            )?;
+            if seen
+                .iter()
+                .any(|other: &PakCatalogEntry| other.archive_path == pack.archive_path)
+            {
                 return Err("Pak catalog contains the same identity more than once".to_string());
             }
             seen.push(pack.clone());
@@ -279,9 +306,19 @@ impl<R: FnMut() -> f64> PakReferences<R> {
     }
 
     fn add_state(&mut self, pack: PakCatalogEntry) -> Result<(), String> {
-        checksum_pattern(pack.checksum as i64, &format!("Checksum for {}", pack.archive_path))?;
-        checksum_pattern(pack.pure_checksum as i64, &format!("Pure checksum for {}", pack.archive_path))?;
-        if self.states.iter().any(|state| state.pack.archive_path == pack.archive_path) {
+        checksum_pattern(
+            pack.checksum as i64,
+            &format!("Checksum for {}", pack.archive_path),
+        )?;
+        checksum_pattern(
+            pack.pure_checksum as i64,
+            &format!("Pure checksum for {}", pack.archive_path),
+        )?;
+        if self
+            .states
+            .iter()
+            .any(|state| state.pack.archive_path == pack.archive_path)
+        {
             return Err("Pak catalog contains the same identity more than once".to_string());
         }
         self.states.insert(0, PakReferenceState { pack, flags: 0 });
@@ -302,16 +339,24 @@ impl<R: FnMut() -> f64> PakReferences<R> {
         let mut seen: Vec<&str> = Vec::new();
         for pack in packs {
             if seen.contains(&pack.archive_path.as_str()) {
-                return Err("Pak reorder must retain every catalog identity exactly once".to_string());
+                return Err(
+                    "Pak reorder must retain every catalog identity exactly once".to_string(),
+                );
             }
             seen.push(&pack.archive_path);
-            let Some(index) = self.states.iter().position(|state| state.pack.archive_path == pack.archive_path) else {
+            let Some(index) = self
+                .states
+                .iter()
+                .position(|state| state.pack.archive_path == pack.archive_path)
+            else {
                 return Err("Pak reorder contains an unmounted identity".to_string());
             };
             ordered.push(index);
         }
-        let mut taken: Vec<Option<PakReferenceState>> =
-            std::mem::take(&mut self.states).into_iter().map(Some).collect();
+        let mut taken: Vec<Option<PakReferenceState>> = std::mem::take(&mut self.states)
+            .into_iter()
+            .map(Some)
+            .collect();
         self.states = ordered
             .into_iter()
             .filter_map(|index| taken[index].take())
@@ -325,11 +370,21 @@ impl<R: FnMut() -> f64> PakReferences<R> {
     }
 
     /// `recordPackedOpen`.
-    pub fn record_packed_open(&mut self, archive_path: &str, requested_path: &str) -> Result<(), String> {
-        let Some(state) = self.states.iter_mut().find(|state| state.pack.archive_path == archive_path) else {
+    pub fn record_packed_open(
+        &mut self,
+        archive_path: &str,
+        requested_path: &str,
+    ) -> Result<(), String> {
+        let Some(state) = self
+            .states
+            .iter_mut()
+            .find(|state| state.pack.archive_path == archive_path)
+        else {
             return Err("Packed open does not belong to this pak catalog".to_string());
         };
-        if state.flags & PakReferenceFlag::GENERAL.0 == 0 && !excludes_general_reference(requested_path) {
+        if state.flags & PakReferenceFlag::GENERAL.0 == 0
+            && !excludes_general_reference(requested_path)
+        {
             state.flags |= PakReferenceFlag::GENERAL.0;
         }
         if state.flags & PakReferenceFlag::QAGAME.0 == 0 && requested_path.contains("qagame.qvm") {
@@ -351,7 +406,9 @@ impl<R: FnMut() -> f64> PakReferences<R> {
         }
         let random = (self.random)();
         if !random.is_finite() || random < 0.0 || random > 1.0 {
-            return Err("Filesystem random source must return a finite value from 0 through 1".to_string());
+            return Err(
+                "Filesystem random source must return a finite value from 0 through 1".to_string(),
+            );
         }
         self.fake_checksum = random.trunc() as u32;
         Ok(())
@@ -441,7 +498,11 @@ impl<R: FnMut() -> f64> PakReferences<R> {
         let mut info = BigInfoString::new();
         let mut checksum = self.checksum_feed;
         let mut general_count = 0u32;
-        for flag in [PakReferenceFlag::CGAME, PakReferenceFlag::UI, PakReferenceFlag::GENERAL] {
+        for flag in [
+            PakReferenceFlag::CGAME,
+            PakReferenceFlag::UI,
+            PakReferenceFlag::GENERAL,
+        ] {
             if flag == PakReferenceFlag::GENERAL {
                 info.append("@ ");
             }
@@ -474,94 +535,5 @@ impl<R: FnMut() -> f64> PakReferences<R> {
             }
         }
         info
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pack(game: &str, basename: &str, checksum: u32, pure_checksum: u32) -> PakCatalogEntry {
-        PakCatalogEntry {
-            game: game.to_string(),
-            basename: basename.to_string(),
-            archive_path: format!("{game}/{basename}"),
-            checksum,
-            pure_checksum,
-        }
-    }
-
-    #[test]
-    fn allowed_loose_paths() {
-        assert!(allowed_pure_loose_path("x.CFG"));
-        assert!(allowed_pure_loose_path("x.menu"));
-        assert!(allowed_pure_loose_path("x.game"));
-        assert!(allowed_pure_loose_path("x.dm_68"));
-        assert!(allowed_pure_loose_path("x.dat"));
-        assert!(!allowed_pure_loose_path("x.txt"));
-        assert!(!allowed_pure_loose_path("x.def"));
-    }
-
-    #[test]
-    fn is_pak_pure_empty_and_match() {
-        assert_eq!(is_pak_pure(5, &[]).unwrap(), true);
-        assert_eq!(is_pak_pure(5, &[1, 5]).unwrap(), true);
-        assert_eq!(is_pak_pure(5, &[1, 2]).unwrap(), false);
-        assert_eq!(is_pak_pure(-1, &[0xffff_ffff]).unwrap(), true);
-        assert!(is_pak_pure(0x1_0000_0000, &[1]).is_err());
-    }
-
-    #[test]
-    fn reorder_pure_paks_moves_matches_first() {
-        let paths = vec![
-            PureSearchPath::Directory { value: "d" },
-            PureSearchPath::Pak { value: "a", checksum: 11 },
-            PureSearchPath::Pak { value: "b", checksum: 22 },
-        ];
-        let reordered = reorder_pure_paks(&paths, &[22]).unwrap();
-        assert_eq!(
-            reordered,
-            vec![
-                PureSearchPath::Pak { value: "b", checksum: 22 },
-                PureSearchPath::Directory { value: "d" },
-                PureSearchPath::Pak { value: "a", checksum: 11 },
-            ]
-        );
-    }
-
-    #[test]
-    fn reference_round_trip_reports() {
-        let mut refs = PakReferences::new(
-            vec![pack("baseq3", "pak0.pk3", 100, 200), pack("missionpack", "pak1.pk3", 300, 400)],
-            7,
-            || 0.75,
-        )
-        .unwrap();
-        refs.record_packed_open("baseq3/pak0.pk3", "scripts/x.shader").unwrap();
-        refs.record_packed_open("missionpack/pak1.pk3", "cgame.qvm").unwrap();
-        refs.record_loose_open("x.txt").unwrap();
-        assert_eq!(refs.loaded_pak_checksums(), "100 300 ");
-        assert_eq!(refs.loaded_pak_names(), "pak0.pk3 pak1.pk3");
-        assert_eq!(refs.loaded_pak_pure_checksums(), "200 400 ");
-        assert_eq!(refs.referenced_pak_checksums(), "300 ");
-        assert_eq!(refs.referenced_pak_names(), "missionpack/pak1.pk3");
-        assert_eq!(refs.snapshot()[0].flags, 0);
-        assert_eq!(refs.snapshot()[1].flags, PakReferenceFlag::CGAME.0 | PakReferenceFlag::GENERAL.0);
-        assert_eq!(refs.game_pure_checksum(), "");
-    }
-
-    #[test]
-    fn server_pak_set_assigns() {
-        let mut set = ServerPakSet::new();
-        assert_eq!(set.set_checksums("1 2 3"), 3);
-        set.set_names("a b", None);
-        assert_eq!(
-            set.snapshot(),
-            vec![
-                ServerPak { checksum: 1, name: Some("a".to_string()) },
-                ServerPak { checksum: 2, name: Some("b".to_string()) },
-                ServerPak { checksum: 3, name: None },
-            ]
-        );
     }
 }

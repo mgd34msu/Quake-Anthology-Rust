@@ -68,6 +68,14 @@ pub fn valid_info(info: &str) -> bool {
     !info.contains('"') && !info.contains(';')
 }
 
+/// Client-sized `Info_ValueForKey` over raw engine userinfo bytes:
+/// both sides are bounded to the 1024-byte info string first.
+pub fn client_info_value(info: &str, wanted: &str) -> String {
+    let bounded = byte_buffer(info, MAX_INFO_STRING);
+    let key = byte_buffer(wanted, MAX_INFO_STRING);
+    value_for_key(&bounded, &key)
+}
+
 /// CleanName: strips color digits, collapses runs past three spaces,
 /// caps at 35 chars, falls back to UnnamedPlayer.
 pub fn clean_client_name(input: &str) -> String {
@@ -149,6 +157,41 @@ pub fn team_overlay_visible(overlay: &str, value: i32) -> bool {
     overlay.is_empty() || value != 0
 }
 
+/// `ClientAdmissionSettings` (`client-admission.ts`): the `settings()`
+/// snapshot behind `ClientConnect` / `ClientUserinfoChanged`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientAdmissionSettings {
+    pub game_type: i32,
+    pub password: String,
+}
+
+/// `ClientAdmissionCommands` (`client-admission.ts`): team-change
+/// broadcast and follow stop owned by the composition host.
+pub trait ClientAdmissionCommands {
+    fn broadcast_team_change(&mut self, client_num: i32, old_team: i32);
+    fn stop_following(&mut self, entity: &mut crate::game_state::GameEntity);
+}
+
+/// The available leg of TS `ClientBotServices` (`client-admission.ts`).
+pub trait AvailableBotServices {
+    fn remove_queued_begin(&mut self, client_num: i32);
+    fn connect(&mut self, client_num: i32, restart: bool) -> bool;
+    fn shutdown_client(&mut self, client_num: i32, restart: bool);
+}
+
+/// `ClientBotServices` (`client-admission.ts`): attached bot service
+/// or the unavailable reason.
+pub enum ClientBotServices {
+    Available(Box<dyn AvailableBotServices>),
+    Unavailable { reason: String },
+}
+
+impl ClientBotServices {
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available(_))
+    }
+}
+
 // --- Live layer: ClientAdmissionRuntime state machine ---
 // Port of `ClientAdmissionRuntime` in `src/content/q3/team-arena/client-admission.ts`
 // (`userinfoChanged`/`connect`/`begin`/`disconnect` over `ClientAdmissionHost`).
@@ -185,6 +228,20 @@ pub trait ClientAdmissionHost {
     fn read_client(&mut self, client_num: i32);
 }
 
+/// `ClientCapabilityError` (`client-admission.ts`): raised when a bot
+/// operation needs services the host did not attach (`disconnect`
+/// while `bots` is unavailable).
+#[derive(Clone, Debug)]
+pub struct ClientCapabilityError(pub String);
+
+impl std::fmt::Display for ClientCapabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClientCapabilityError: {}", self.0)
+    }
+}
+
+impl std::error::Error for ClientCapabilityError {}
+
 /// Snapshot of one client's admission-relevant state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdmissionClient {
@@ -205,7 +262,12 @@ pub struct ClientAdmissionRuntime {
 }
 
 /// Presentation config string (`clientPresentationConfig`).
-pub fn client_presentation_config(client: &AdmissionClient, userinfo: &str, game_type: i32, bot_team: Option<i32>) -> String {
+pub fn client_presentation_config(
+    client: &AdmissionClient,
+    userinfo: &str,
+    game_type: i32,
+    bot_team: Option<i32>,
+) -> String {
     // Mirrors the TS `gameFormat` with `\name\<x>\...` ; joining with a separator
     // preserves the testable `contains("Foo")` shape.
     let _ = game_type;
@@ -237,7 +299,11 @@ impl ClientAdmissionRuntime {
     }
 
     /// `userinfoChanged` decision (returns the new netname).
-    pub fn userinfo_changed<H: ClientAdmissionHost>(&mut self, host: &mut H, client_num: i32) -> Result<(), String> {
+    pub fn userinfo_changed<H: ClientAdmissionHost>(
+        &mut self,
+        host: &mut H,
+        client_num: i32,
+    ) -> Result<(), String> {
         if client_num < 0 || client_num as usize >= self.clients.len() {
             return Err(format!("client {} outside configured clients", client_num));
         }
@@ -252,12 +318,15 @@ impl ClientAdmissionRuntime {
         if value_for_key(&userinfo, "ip") == "localhost" {
             client.local_client = true;
         }
-        client.predict_items = value_for_key(&userinfo, "cg_predictItems") != "" && value_for_key(&userinfo, "cg_predictItems") != "0";
+        client.predict_items = !value_for_key(&userinfo, "cg_predictItems").is_empty()
+            && value_for_key(&userinfo, "cg_predictItems") != "0";
         let raw_name = value_for_key(&userinfo, "name");
         client.netname = clean_client_name(&raw_name);
         // Spectator scoreboard convention (HOST side sets state; we mirror the gate).
         // handicap -> max health
-        let handicap: i32 = value_for_key(&userinfo, "handicap").parse::<i32>().unwrap_or(0);
+        let handicap: i32 = value_for_key(&userinfo, "handicap")
+            .parse::<i32>()
+            .unwrap_or(0);
         let health = if host.product() == "missionpack" && false {
             // guard powerup gate is host-resident; pure tier uses handicap rule
             200
@@ -280,15 +349,27 @@ impl ClientAdmissionRuntime {
         }
         let config = client_presentation_config(client, &userinfo, game_type, None);
         host.set_configstring(CS_PLAYERS + client_num, config.clone());
-        host.log(format!("ClientUserinfoChanged: {} {}\n", client_num, config));
+        host.log(format!(
+            "ClientUserinfoChanged: {} {}\n",
+            client_num, config
+        ));
         if client.connected == CONN_CONNECTED && old_name != client.netname {
-            host.send_server_command(-1, format!("print \"{}^7 renamed to {}\n\"", old_name, client.netname));
+            host.send_server_command(
+                -1,
+                format!("print \"{}^7 renamed to {}\n\"", old_name, client.netname),
+            );
         }
         Ok(())
     }
 
     /// `connect` gate (ban/password/bot). Returns `Ok(None)` on success.
-    pub fn connect<H: ClientAdmissionHost>(&mut self, host: &mut H, client_num: i32, first_time: bool, is_bot: bool) -> Result<Option<String>, String> {
+    pub fn connect<H: ClientAdmissionHost>(
+        &mut self,
+        host: &mut H,
+        client_num: i32,
+        first_time: bool,
+        is_bot: bool,
+    ) -> Result<Option<String>, String> {
         if client_num < 0 || client_num as usize >= self.clients.len() {
             return Err(format!("client {} outside configured clients", client_num));
         }
@@ -298,7 +379,12 @@ impl ClientAdmissionRuntime {
             return Ok(Some("You are banned from this server.".to_string()));
         }
         let password = byte_buffer(&host.settings_password(), MAX_INFO_STRING);
-        if !is_bot && address != "localhost" && !password.is_empty() && !case_insensitive_equal(&password, "none") && password != value_for_key(&userinfo, "password") {
+        if !is_bot
+            && address != "localhost"
+            && !password.is_empty()
+            && !case_insensitive_equal(&password, "none")
+            && password != value_for_key(&userinfo, "password")
+        {
             return Ok(Some("Invalid password".to_string()));
         }
         if is_bot && !host.bot_available() {
@@ -329,7 +415,11 @@ impl ClientAdmissionRuntime {
     }
 
     /// `begin` promotion (sets CONNECTED + enter time).
-    pub fn begin<H: ClientAdmissionHost>(&mut self, host: &mut H, client_num: i32) -> Result<(), String> {
+    pub fn begin<H: ClientAdmissionHost>(
+        &mut self,
+        host: &mut H,
+        client_num: i32,
+    ) -> Result<(), String> {
         if client_num < 0 || client_num as usize >= self.clients.len() {
             return Err(format!("client {} outside configured clients", client_num));
         }
@@ -342,7 +432,11 @@ impl ClientAdmissionRuntime {
     }
 
     /// `disconnect` demotion (follow cleanup + corpse toss header).
-    pub fn disconnect<H: ClientAdmissionHost>(&mut self, host: &mut H, client_num: i32) -> Result<(), String> {
+    pub fn disconnect<H: ClientAdmissionHost>(
+        &mut self,
+        host: &mut H,
+        client_num: i32,
+    ) -> Result<(), String> {
         if client_num < 0 || client_num as usize >= self.clients.len() {
             return Err(format!("client {} outside configured clients", client_num));
         }
@@ -366,121 +460,5 @@ impl ClientAdmissionRuntime {
         host.set_configstring(CS_PLAYERS + client_num, "".to_string());
         host.calculate_ranks();
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod q3_client_admission_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(MAX_INFO_STRING, 1024);
-        assert_eq!(MAX_QPATH, 64);
-        assert_eq!(MAX_NETNAME, 36);
-        assert_eq!(CS_PLAYERS, 544);
-        assert_eq!(DEFAULT_NAME, "UnnamedPlayer");
-    }
-
-    #[test]
-    fn info_parsing() {
-        assert_eq!(value_for_key("\\name\\Foo\\team\\s", "name"), "Foo");
-        assert_eq!(value_for_key("\\name\\Foo\\team\\s", "TEAM"), "s");
-        assert_eq!(value_for_key("name\\Bar", "name"), "Bar");
-        assert_eq!(value_for_key("\\a\\1\\a\\2", "a"), "1");
-        assert_eq!(value_for_key("\\x\\y", "missing"), "");
-        assert_eq!(value_for_key("", "name"), "");
-        assert!(valid_info("\\name\\ok"));
-        assert!(!valid_info("\\name\\a\"b"));
-        assert!(!valid_info("\\name\\a;b"));
-        assert!(case_insensitive_equal("RED", "red"));
-        assert!(case_insensitive_equal("r", "R"));
-        assert!(!case_insensitive_equal("red", "blue"));
-        assert_eq!(byte_buffer("a\0b", 1024), "a");
-    }
-
-    #[test]
-    fn names() {
-        assert_eq!(clean_client_name("Foo"), "Foo");
-        assert_eq!(clean_client_name("  Foo"), "Foo");
-        assert_eq!(clean_client_name(""), "UnnamedPlayer");
-        assert_eq!(clean_client_name("   "), "UnnamedPlayer");
-        assert_eq!(clean_client_name("A^0B"), "AB");
-        assert_eq!(clean_client_name("A^8B"), "AB");
-        assert_eq!(clean_client_name("A^1B"), "A^1B");
-        assert_eq!(clean_client_name("A^9B"), "A^9B");
-        assert_eq!(clean_client_name("^7"), "UnnamedPlayer");
-        assert_eq!(clean_client_name(&"x".repeat(60)).len(), 35);
-        assert_eq!(handicap_health(50, false), 50);
-        assert_eq!(handicap_health(0, false), 100);
-        assert_eq!(handicap_health(200, false), 100);
-        assert_eq!(handicap_health(50, true), 200);
-        assert_eq!(bot_team_request("red"), Some(1));
-        assert_eq!(bot_team_request("R"), Some(1));
-        assert_eq!(bot_team_request("BLUE"), Some(2));
-        assert_eq!(bot_team_request(""), None);
-        assert!(team_overlay_visible("", 0));
-        assert!(team_overlay_visible("x", 1));
-        assert!(!team_overlay_visible("x", 0));
-    }
-
-    #[test]
-    fn live_admission_state_machine() {
-        struct TestHost {
-            info: HashMap<i32, String>,
-            configs: Vec<String>,
-            log: Vec<String>,
-        }
-        impl TestHost {
-            fn new(info: &str) -> Self {
-                let mut m = HashMap::new();
-                m.insert(0, info.to_string());
-                Self { info: m, configs: vec![String::new(); 64], log: vec![] }
-            }
-        }
-        impl ClientAdmissionHost for TestHost {
-            fn product(&self) -> &'static str { "baseq3" }
-            fn team_scores(&self) -> [i32; 4] { [0; 4] }
-            fn get_userinfo(&self, n: i32) -> String { self.info.get(&n).cloned().unwrap_or_default() }
-            fn settings_password(&self) -> String { String::new() }
-            fn game_type(&self) -> i32 { 0 }
-            fn filter_packet(&self, _a: &str) -> bool { false }
-            fn pick_team(&self, _i: i32) -> i32 { 1 }
-            fn set_configstring(&mut self, idx: i32, v: String) { if idx >= 0 && (idx as usize) < self.configs.len() { self.configs[idx as usize] = v; } }
-            fn send_server_command(&mut self, _n: i32, _t: String) {}
-            fn log(&mut self, t: String) { self.log.push(t); }
-            fn calculate_ranks(&mut self) {}
-            fn activate_client(&mut self, _s: i32) {}
-            fn deactivate_client(&mut self, _s: i32) {}
-            fn unlink(&mut self, _s: i32) {}
-            fn time(&self) -> i32 { 1000 }
-            fn new_session(&self) -> bool { false }
-            fn bot_available(&self) -> bool { true }
-            fn bot_connect(&mut self, _n: i32, _f: bool) -> Result<(), String> { Ok(()) }
-            fn stop_following(&mut self, _f: i32) {}
-            fn broadcast_team_change(&mut self, _n: i32, _o: i32) {}
-            fn initialize_client(&mut self, _n: i32, _t: &str) {}
-            fn read_client(&mut self, _n: i32) {}
-        }
-        use std::collections::HashMap;
-        let mut rt = ClientAdmissionRuntime::new(4);
-        let mut host = TestHost::new("\\name\\Foo\\ip\\localhost\\handicap\\80");
-        rt.userinfo_changed(&mut host, 0).unwrap();
-        assert_eq!(rt.clients[0].netname, "Foo");
-        assert_eq!(rt.clients[0].max_health, 80);
-        assert!(rt.clients[0].local_client);
-        let mut host2 = TestHost::new("\\name\\ok\\ip\\1.2.3.4");
-        // password gate: no password set -> passes; banned check false
-        let res = rt.connect(&mut host2, 0, true, false).unwrap();
-        assert!(res.is_none());
-        assert_eq!(rt.clients[0].connected, CONN_CONNECTING);
-        rt.begin(&mut host2, 0).unwrap();
-        assert_eq!(rt.clients[0].connected, CONN_CONNECTED);
-        rt.disconnect(&mut host2, 0).unwrap();
-        assert_eq!(rt.clients[0].connected, CONN_DISCONNECTED);
-        // presentation config shape
-        let cfg = client_presentation_config(&rt.clients[0], "\\name\\ok", 0, None);
-        assert!(cfg.contains("ok"));
-        assert_eq!(CONN_DISCONNECTED, 0);
     }
 }

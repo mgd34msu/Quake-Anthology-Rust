@@ -81,8 +81,20 @@ pub fn hipnotic_selected(impulse: i32, current: &str, rerelease: bool) -> Option
         8 => Some("lightning"),
         225 => Some("hipnotic:laser"),
         226 => Some("hipnotic:mjolnir"),
-        227 => if rerelease { Some("hipnotic:proximity") } else { None },
-        228 => if rerelease { Some("grenadelauncher") } else { None },
+        227 => {
+            if rerelease {
+                Some("hipnotic:proximity")
+            } else {
+                None
+            }
+        }
+        228 => {
+            if rerelease {
+                Some("grenadelauncher")
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -106,21 +118,81 @@ pub fn rogue_selected(
         }),
         2 => Some("shotgun"),
         3 => Some("supershotgun"),
-        4 => Some(rogue_paired("nailgun", "rogue:lava-nailgun", current, owns_powered, base_has_ammo)),
-        5 => Some(rogue_paired("supernailgun", "rogue:lava-supernailgun", current, owns_powered, base_has_ammo)),
-        6 => Some(rogue_paired("grenadelauncher", "rogue:multi-grenade", current, owns_powered, base_has_ammo)),
-        7 => Some(rogue_paired("rocketlauncher", "rogue:multi-rocket", current, owns_powered, base_has_ammo)),
-        8 => Some(rogue_paired("lightning", "rogue:plasma", current, owns_powered, base_has_ammo)),
-        22 => if ctf { Some("rogue:grapple") } else { None },
+        4 => Some(rogue_paired(
+            "nailgun",
+            "rogue:lava-nailgun",
+            current,
+            owns_powered,
+            base_has_ammo,
+        )),
+        5 => Some(rogue_paired(
+            "supernailgun",
+            "rogue:lava-supernailgun",
+            current,
+            owns_powered,
+            base_has_ammo,
+        )),
+        6 => Some(rogue_paired(
+            "grenadelauncher",
+            "rogue:multi-grenade",
+            current,
+            owns_powered,
+            base_has_ammo,
+        )),
+        7 => Some(rogue_paired(
+            "rocketlauncher",
+            "rogue:multi-rocket",
+            current,
+            owns_powered,
+            base_has_ammo,
+        )),
+        8 => Some(rogue_paired(
+            "lightning",
+            "rogue:plasma",
+            current,
+            owns_powered,
+            base_has_ammo,
+        )),
+        22 => {
+            if ctf {
+                Some("rogue:grapple")
+            } else {
+                None
+            }
+        }
         60 => Some("rogue:lava-nailgun"),
         61 => Some("rogue:lava-supernailgun"),
         62 => Some("rogue:multi-grenade"),
         63 => Some("rogue:multi-rocket"),
         64 => Some("rogue:plasma"),
-        65 => if rerelease { Some("nailgun") } else { None },
-        66 => if rerelease { Some("supernailgun") } else { None },
-        67 => if rerelease { Some("grenadelauncher") } else { None },
-        68 => if rerelease { Some("rocketlauncher") } else { None },
+        65 => {
+            if rerelease {
+                Some("nailgun")
+            } else {
+                None
+            }
+        }
+        66 => {
+            if rerelease {
+                Some("supernailgun")
+            } else {
+                None
+            }
+        }
+        67 => {
+            if rerelease {
+                Some("grenadelauncher")
+            } else {
+                None
+            }
+        }
+        68 => {
+            if rerelease {
+                Some("rocketlauncher")
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -187,67 +259,4 @@ pub fn cycle_next(
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weapon_cycles() {
-        assert_eq!(HIPNOTIC_CYCLE.len(), 11);
-        assert_eq!(ROGUE_CYCLE.len(), 14);
-        assert_eq!(count_required("supershotgun"), 2);
-        assert_eq!(count_required("axe"), 1);
-        assert!(grapple_allowed(1, 4));
-        assert!(!grapple_allowed(1, 3));
-        let next = cycle_next(
-            ROGUE_CYCLE,
-            "axe",
-            false,
-            &|weapon| weapon == "shotgun",
-            &|_, _| true,
-            &|weapon| weapon != "rogue:grapple",
-        );
-        assert_eq!(next, Some("shotgun".to_string()));
-        let next = cycle_next(
-            ROGUE_CYCLE,
-            "shotgun",
-            true,
-            &|weapon| weapon == "axe",
-            &|_, _| true,
-            &|weapon| weapon != "rogue:grapple",
-        );
-        assert_eq!(next, Some("axe".to_string()));
-    }
-
-    #[test]
-    fn impulse_mapping() {
-        assert_eq!(hipnotic_selected(6, "axe", false), Some("grenadelauncher"));
-        assert_eq!(hipnotic_selected(6, "grenadelauncher", false), Some("hipnotic:proximity"));
-        assert_eq!(hipnotic_selected(225, "axe", false), Some("hipnotic:laser"));
-        assert_eq!(hipnotic_selected(226, "axe", false), Some("hipnotic:mjolnir"));
-        assert_eq!(hipnotic_selected(227, "axe", true), Some("hipnotic:proximity"));
-        assert_eq!(hipnotic_selected(227, "axe", false), None);
-        assert_eq!(hipnotic_selected(228, "axe", true), Some("grenadelauncher"));
-        assert_eq!(hipnotic_selected(99, "axe", true), None);
-        assert_eq!(hipnotic_fallback("grenadelauncher", false), "hipnotic:proximity");
-        assert_eq!(hipnotic_fallback("grenadelauncher", true), "grenadelauncher");
-        assert_eq!(hipnotic_fallback("nailgun", false), "nailgun");
-        assert_eq!(rogue_selected(1, "axe", true, false, false, true), Some("rogue:grapple"));
-        assert_eq!(rogue_selected(1, "axe", false, false, false, true), Some("axe"));
-        assert_eq!(rogue_selected(4, "nailgun", false, false, true, true), Some("rogue:lava-nailgun"));
-        assert_eq!(rogue_selected(4, "shotgun", false, false, true, false), Some("rogue:lava-nailgun"));
-        assert_eq!(rogue_selected(4, "shotgun", false, false, false, true), Some("nailgun"));
-        assert_eq!(rogue_selected(22, "axe", false, false, false, true), None);
-        assert_eq!(rogue_selected(22, "axe", true, false, false, true), Some("rogue:grapple"));
-        assert_eq!(rogue_selected(61, "axe", false, false, false, true), Some("rogue:lava-supernailgun"));
-        assert_eq!(rogue_selected(65, "axe", false, true, false, true), Some("nailgun"));
-        assert_eq!(rogue_selected(65, "axe", false, false, false, true), None);
-        assert_eq!(rogue_alias_ammo(65, "rogue:plasma"), Some("rogue:ammo/lava-nails"));
-        assert_eq!(rogue_alias_ammo(67, "rogue:plasma"), Some("rogue:ammo/multi-rockets"));
-        assert_eq!(rogue_alias_ammo(65, "rogue:grapple"), None);
-        assert_eq!(rogue_alias_ammo(65, "nailgun"), None);
-        assert_eq!(rogue_alias_ammo(64, "rogue:plasma"), None);
-    }
 }

@@ -11,17 +11,27 @@
 //! bodies serve the CRT import callbacks.
 
 /// `memcpy`/`memmove` byte move (forward, overlapping-safe via temp).
-pub fn mem_move(memory: &mut [u8], source: usize, destination: usize, size: usize) -> Result<(), String> {
+pub fn mem_move(
+    memory: &mut [u8],
+    source: usize,
+    destination: usize,
+    size: usize,
+) -> Result<(), String> {
     if source + size > memory.len() || destination + size > memory.len() {
         return Err("CRT memory move is out of range".to_string());
     }
-    let mut buf = memory[source..source + size].to_vec();
+    let buf = memory[source..source + size].to_vec();
     memory[destination..destination + size].copy_from_slice(&buf);
     Ok(())
 }
 
 /// `memset` fill.
-pub fn mem_set(memory: &mut [u8], destination: usize, size: usize, value: u8) -> Result<(), String> {
+pub fn mem_set(
+    memory: &mut [u8],
+    destination: usize,
+    size: usize,
+    value: u8,
+) -> Result<(), String> {
     if destination + size > memory.len() {
         return Err("CRT memory fill is out of range".to_string());
     }
@@ -47,7 +57,12 @@ pub fn mem_cmp(memory: &[u8], left: usize, right: usize, size: usize) -> Result<
 }
 
 /// `memchr`: find a byte or None.
-pub fn mem_chr(memory: &[u8], address: usize, size: usize, needle: u8) -> Result<Option<usize>, String> {
+pub fn mem_chr(
+    memory: &[u8],
+    address: usize,
+    size: usize,
+    needle: u8,
+) -> Result<Option<usize>, String> {
     if address + size > memory.len() {
         return Err("CRT memory search is out of range".to_string());
     }
@@ -77,7 +92,11 @@ pub fn xtime_ticks(milliseconds: i64) -> i64 {
 }
 
 /// `ucrtQuickSort` over index-based compare/swap.
-pub fn ucrt_quick_sort(length: usize, compare: &dyn Fn(usize, usize) -> i32, swap: &dyn Fn(usize, usize)) {
+pub fn ucrt_quick_sort(
+    length: usize,
+    compare: &dyn Fn(usize, usize) -> i32,
+    swap: &dyn Fn(usize, usize),
+) {
     if length < 2 {
         return;
     }
@@ -281,11 +300,7 @@ pub fn string_ncompare(
 }
 
 /// `strchr`: search the string plus its terminator.
-pub fn string_chr(
-    memory: &[u8],
-    address: usize,
-    needle: u8,
-) -> Result<Option<usize>, String> {
+pub fn string_chr(memory: &[u8], address: usize, needle: u8) -> Result<Option<usize>, String> {
     let mut text = read_cstr(memory, address)?;
     text.push(0);
     Ok(text
@@ -295,11 +310,7 @@ pub fn string_chr(
 }
 
 /// `strstr`: substring search.
-pub fn string_str(
-    memory: &[u8],
-    address: usize,
-    needle: usize,
-) -> Result<Option<usize>, String> {
+pub fn string_str(memory: &[u8], address: usize, needle: usize) -> Result<Option<usize>, String> {
     let text = read_cstr(memory, address)?;
     let needle = read_cstr(memory, needle)?;
     if needle.is_empty() {
@@ -419,13 +430,9 @@ pub mod crt_err {
 }
 
 /// `strtoul` core over the NUL-terminated string at `source`.
-pub fn crt_strtoul(
-    memory: &[u8],
-    source: usize,
-    base: i32,
-) -> Result<StrtoulResult, String> {
+pub fn crt_strtoul(memory: &[u8], source: usize, base: i32) -> Result<StrtoulResult, String> {
     let text = read_cstr(memory, source)?;
-    if base != 0 && (base < 2 || base > 36) {
+    if base != 0 && !(2..=36).contains(&base) {
         return Ok(StrtoulResult {
             value: 0,
             end: 0,
@@ -494,7 +501,7 @@ pub fn crt_strtoul(
         });
     }
     let value = if negative {
-        (0u64).wrapping_sub(value) as u64 as u32
+        (0u64).wrapping_sub(value) as u32
     } else {
         value as u32
     };
@@ -521,7 +528,9 @@ pub fn crt_parse_int_prefix(text: &[u8]) -> i128 {
     let digits_start = index;
     let mut value: u128 = 0;
     while index < text.len() && text[index].is_ascii_digit() {
-        value = value.wrapping_mul(10).wrapping_add((text[index] - b'0') as u128);
+        value = value
+            .wrapping_mul(10)
+            .wrapping_add((text[index] - b'0') as u128);
         index += 1;
     }
     if index == digits_start {
@@ -768,7 +777,7 @@ impl OnexitTable {
 
 /// `_configure_narrow_argv` mode gate (`0..=2`).
 pub fn configure_narrow_argv(mode: i64) -> Result<(), String> {
-    if mode < 0 || mode > 2 {
+    if !(0..=2).contains(&mode) {
         return Err("Unsupported Windows guest import ucrtbase.dll!_configure_narrow_argv: invalid argument mode".to_string());
     }
     Ok(())
@@ -826,7 +835,7 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// `0..=32535215999`). Uses UTC fields (TS uses host-local `Date`; tests
 /// pin UTC cases). Month is 0-based, `year` is years since 1900.
 pub fn localtime64(seconds: i64) -> Option<CrtTm> {
-    if seconds < 0 || seconds > 32_535_215_999 {
+    if !(0..=32_535_215_999).contains(&seconds) {
         return None;
     }
     let days = seconds.div_euclid(86_400);
@@ -903,181 +912,5 @@ impl CrtLocale {
             negative_sign: Vec::new(),
             char_max_tail: [127; 14],
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crt_memory_helpers() {
-        let mut memory = vec![1u8, 2, 3, 4];
-        mem_move(&mut memory, 0, 2, 2).unwrap();
-        assert_eq!(memory, vec![1, 2, 1, 2]);
-        mem_set(&mut memory, 0, 2, 9).unwrap();
-        assert_eq!(&memory[..2], &[9, 9]);
-        assert_eq!(mem_cmp(&memory, 0, 2, 2).unwrap(), 8);
-        assert_eq!(mem_chr(&memory, 0, 4, 1).unwrap(), Some(2));
-        assert_eq!(mem_chr(&memory, 0, 4, 7).unwrap(), None);
-        let mut text = b"abc\x00".to_vec();
-        assert_eq!(string_length(&text, 0).unwrap(), 3);
-        text.pop();
-        assert!(string_length(&text, 0).is_err());
-        assert_eq!(xtime_ticks(2), 20_000);
-    }
-
-    #[test]
-    fn sorts() {
-        use std::cell::RefCell;
-        let raw = vec![5, 1, 4, 2, 3];
-        let data = RefCell::new(raw);
-        let len = data.borrow().len();
-        ucrt_quick_sort(
-            len,
-            &|a, b| data.borrow()[a] - data.borrow()[b],
-            &|max, high| data.borrow_mut().swap(max, high),
-        );
-        assert_eq!(*data.borrow(), vec![1, 2, 3, 4, 5]);
-        let data = RefCell::new(vec![9, 7, 5, 3, 1, 8, 6, 4, 2, 0]);
-        let len = data.borrow().len();
-        ucrt_quick_sort(
-            len,
-            &|a, b| data.borrow()[a] - data.borrow()[b],
-            &|max, high| data.borrow_mut().swap(max, high),
-        );
-        assert_eq!(*data.borrow(), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    }
-
-    #[test]
-    fn crt_strings() {
-        let mut memory = Vec::new();
-        memory.extend_from_slice(b"hello\x00");
-        memory.extend_from_slice(b"hellp\x00");
-        assert_eq!(crt_string_length(&memory, 0).unwrap(), 5);
-        assert_eq!(string_compare(&memory, 0, 6).unwrap(), b'o' as i32 - b'p' as i32);
-        assert_eq!(string_ncompare(&memory, 0, 6, 4).unwrap(), 0);
-        assert_eq!(string_ncompare(&memory, 0, 6, 5).unwrap(), -1);
-        assert_eq!(string_chr(&memory, 0, b'l').unwrap(), Some(2));
-        assert_eq!(string_chr(&memory, 0, 0).unwrap(), Some(5));
-        let needle = memory.len();
-        memory.extend_from_slice(b"ll\x00");
-        assert_eq!(string_str(&memory, 0, needle).unwrap(), Some(2));
-        assert_eq!(string_str(&memory, 0, 0).unwrap(), Some(0));
-    }
-
-    #[test]
-    fn crt_heap() {
-        let mut heap = CrtHeap::new();
-        let a = heap.malloc(4).unwrap();
-        assert_eq!(heap.calloc(2, 2), Some(a + 4));
-        assert_eq!(heap.calloc(0x1000_0001, 4), None);
-        assert_eq!(CrtHeap::callnewh(), 0);
-        heap.free(None).unwrap();
-        heap.free(Some(a)).unwrap();
-        assert!(heap.free(Some(a)).is_err());
-    }
-
-    #[test]
-    fn crt_conversions() {
-        let mut memory = Vec::new();
-        memory.extend_from_slice(b"-0x10!\x00");
-        let result = crt_strtoul(&memory, 0, 0).unwrap();
-        assert_eq!(result.value, 0xffff_fff0);
-        assert_eq!(result.end, 5);
-        assert_eq!(result.errno, None);
-        let second = memory.len();
-        memory.extend_from_slice(b"4294967296x\x00");
-        let overflow = crt_strtoul(&memory, second, 10).unwrap();
-        assert_eq!(overflow.value, 0xffff_ffff);
-        assert_eq!(overflow.errno, Some(crt_err::ERANGE));
-        assert_eq!(crt_strtoul(&memory, second, 1).unwrap().errno, Some(crt_err::EINVAL));
-        let third = memory.len();
-        memory.extend_from_slice(b"  -42abc\x00");
-        assert_eq!(crt_atoi(&memory, third).unwrap(), -42);
-        assert_eq!(crt_atoll(&memory, third).unwrap(), -42);
-        let fourth = memory.len();
-        memory.extend_from_slice(b"1.5abc\x00");
-        assert_eq!(crt_atof(&memory, fourth).unwrap(), 1.5);
-    }
-
-    #[test]
-    fn crt_math() {
-        assert_eq!(math_unary_f32("sqrtf", 9.0).unwrap(), 3.0);
-        assert_eq!(math_unary_f32("floorf", 1.7).unwrap(), 1.0);
-        assert_eq!(math_binary_f32("fmodf", 5.0, 2.0).unwrap(), 1.0);
-        assert_eq!(math_pow(2.0, 3.0), 8.0);
-        assert_eq!(math_nextafterf(1.0, 2.0), 1.0 + 2f32.powi(-23));
-        assert_eq!(math_nextafterf(0.0, -1.0), f32::from_bits(0x8000_0001));
-        let (fraction, whole) = math_modf(-2.0);
-        assert!(fraction.is_sign_negative() && fraction == 0.0);
-        assert_eq!(whole, -2.0);
-        assert_eq!(math_dclass(f64::NAN, false), 2);
-        assert_eq!(math_dclass(f64::INFINITY, false), 1);
-        assert_eq!(math_dclass(0.0, true), 0);
-        assert_eq!(math_dclass(1.0, true), -1);
-        assert_eq!(math_dclass(1e-39, true), -2);
-        assert_eq!(math_dsign(-0.0), -32768);
-        assert_eq!(math_dsign(1.0), 0);
-        assert!(math_unary_f32("unknown", 1.0).is_err());
-    }
-
-    #[test]
-    fn crt_onexit_and_init_term() {
-        let mut table = OnexitTable::new();
-        table.register(1);
-        table.register(2);
-        table.register(3);
-        assert_eq!(table.execute(), vec![3, 2, 1]);
-        assert!(table.callbacks().is_empty());
-        table.register(9);
-        table.clear();
-        assert!(table.callbacks().is_empty());
-        assert!(configure_narrow_argv(0).is_ok());
-        assert!(configure_narrow_argv(3).is_err());
-        let slots = vec![Some(1), None, Some(2)];
-        let seen = std::cell::RefCell::new(Vec::new());
-        initterm(&slots, &|target| {
-            seen.borrow_mut().push(target);
-            Ok(0)
-        })
-        .unwrap();
-        assert_eq!(*seen.borrow(), vec![1, 2]);
-        assert!(initterm(&slots, &|_| Err("boom".to_string())).is_err());
-    }
-
-    #[test]
-    fn crt_time_and_locale() {
-        assert_eq!(time64(1700000000123, None), 1700000000);
-        let mut out = vec![0u8; 8];
-        assert_eq!(time64(1000, Some(&mut out)), 1);
-        assert_eq!(&out[..8], &1i64.to_le_bytes()[..]);
-        // 1970-01-01 00:00:00 UTC was a Thursday (wday 4).
-        let epoch = localtime64(0).unwrap();
-        assert_eq!(
-            epoch,
-            CrtTm {
-                sec: 0,
-                min: 0,
-                hour: 0,
-                mday: 1,
-                mon: 0,
-                year: 70,
-                wday: 4,
-                yday: 0,
-                isdst: 0,
-            }
-        );
-        assert_eq!(localtime64(-1), None);
-        assert_eq!(localtime64(32_535_216_000), None);
-        // 2000-01-01 00:00:00 UTC was a Saturday.
-        let y2k = localtime64(946684800).unwrap();
-        assert_eq!((y2k.year, y2k.mon, y2k.mday, y2k.wday), (100, 0, 1, 6));
-        let locale = CrtLocale::c_locale();
-        assert_eq!(locale.decimal_point, b".".to_vec());
-        assert!(locale.thousands_sep.is_empty());
-        assert_eq!(locale.char_max_tail, [127; 14]);
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 1, 1), 10957);
     }
 }

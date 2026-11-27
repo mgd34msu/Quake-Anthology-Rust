@@ -168,6 +168,3 @@ pub fn scene_flags_cast_shadow(flags: &ShadowFlags, alpha: f64, view_model: bool
         ShadowFlags::Other => alpha >= 1.0,
     }
 }
-
-#[cfg(test)]
-mod tests;

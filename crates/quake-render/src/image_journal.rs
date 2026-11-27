@@ -4,7 +4,7 @@
 //! updates are copied because buffers are rewritten by the owner later.
 //! Copyright (C) 1996-2005 Id Software, Inc. GPL-2.0-or-later.
 
-use crate::resources::{ImageResourceOperation, RendererImage};
+use crate::resources::ImageResourceOperation;
 use std::collections::HashMap;
 
 /// `ResidentImage` in `render/image-journal.ts`.
@@ -118,7 +118,7 @@ impl RenderImageJournal {
     pub fn describe(&self) -> Vec<Describe> {
         self.resident
             .iter()
-            .map(|(ordinal, record)| {
+            .map(|(_ordinal, record)| {
                 let level0 = match record.updates.get(&0) {
                     Some(ImageResourceOperation::UpdateImage { content, .. }) => match content {
                         crate::resources::ImageContentLevel::Pixels(level) => {
@@ -184,10 +184,6 @@ impl RenderImageJournal {
     }
 }
 
-fn ordinal_of(image: &std::rc::Rc<RendererImage>) -> u64 {
-    image.ordinal
-}
-
 fn updates_in_level_order(record: &ResidentImage) -> Vec<&ImageResourceOperation> {
     let mut levels: Vec<&ImageResourceOperation> = record.updates.values().collect();
     levels.sort_by_key(|update| match update {
@@ -196,6 +192,3 @@ fn updates_in_level_order(record: &ResidentImage) -> Vec<&ImageResourceOperation
     });
     levels
 }
-
-#[cfg(test)]
-mod tests;

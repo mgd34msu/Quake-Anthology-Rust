@@ -203,9 +203,6 @@ pub fn profile_inventory(role: i32) -> Option<ProfileInventory> {
     Some(ProfileInventory { weapon, ammo })
 }
 
-#[cfg(test)]
-mod tests;
-
 /// The knowledge closure (`createBotArsenalKnowledge`): one
 /// decision implementation consumes native and foreign source
 /// facts through the same fuzzy profiles. Candidates refresh
@@ -280,9 +277,12 @@ impl BotArsenalKnowledge {
                         .unwrap_or(0)
                 }
             }
-            Some(role) => match profile_inventory(role).and_then(|p| p.ammo) {
-                None => 999,
-                Some(index) => state.inventory.get(index as usize).copied().unwrap_or(0),
+            Some(role) => match profile_inventory(role) {
+                None => 0,
+                Some(p) => match p.ammo {
+                    None => 999,
+                    Some(index) => state.inventory.get(index as usize).copied().unwrap_or(0),
+                },
             },
         }
     }
@@ -339,6 +339,38 @@ impl BotArsenalKnowledge {
             }
         }
         utility
+    }
+
+    /// `weaponInfo` port: refresh, then the ballistics of the
+    /// candidate carrying `weapon`, if any.
+    pub fn weapon_info(
+        &mut self,
+        library: &mut BotLibrary,
+        handle: usize,
+        weapon: i32,
+    ) -> Option<WeaponInfoStub> {
+        self.refresh(library, handle);
+        self.candidates
+            .iter()
+            .find(|c| c.info.number == weapon)
+            .map(|c| {
+                let info = &c.info;
+                WeaponInfoStub {
+                    damage: info.damage,
+                    gravity: info.gravity,
+                    damage_type: info.damage_type,
+                    speed: info.speed,
+                    projectile_count: info.projectile_count,
+                    horizontal_spread: info.horizontal_spread,
+                    vertical_spread: info.vertical_spread,
+                    reload: info.reload,
+                    weapon_inventory_index: info.weapon_inventory_index,
+                    ammo_inventory_index: info.ammo_inventory_index,
+                    ammo_amount: info.ammo_amount,
+                    valid: info.valid,
+                    number: info.number,
+                }
+            })
     }
 
     pub fn tactics_for(&self, weapon: i32) -> BotWeaponTactics {

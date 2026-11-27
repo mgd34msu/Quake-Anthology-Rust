@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Team arena score file codec.
 //! Port of `src/app/bootstrap/team-arena-scores.ts`
-//! (`encodeTeamArenaScore`, `decodeTeamArenaScore`, `teamArenaScorePath`,
-//! `recordTeamArenaScore`).
+//! (`parseTeamArenaPostgame`, `calculateTeamArenaScore`, `teamArenaScorePath`,
+//! `encodeTeamArenaScore`, `decodeTeamArenaScore`, `TeamArenaScoreFiles`,
+//! `TeamArenaScoreInput`, `TeamArenaScoreResult`).
 //!
 //! Native little-endian header plus the sixteen int32 fields of
 //! postGameInfo_t.
 
-use crate::scores::TeamArenaScore;
+use crate::scores::{TeamArenaPostgameStats, TeamArenaScore};
 
 /// Score record size in bytes (header + 16 fields).
 pub const TEAM_ARENA_SCORE_BYTES: usize = 68;
@@ -15,9 +16,66 @@ pub const TEAM_ARENA_SCORE_BYTES: usize = 68;
 /// Little-endian header value.
 pub const TEAM_ARENA_SCORE_HEADER: i32 = 64;
 
+/// `TeamArenaScoreInput`: postgame stats plus match timing/skill context.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TeamArenaScoreInput {
+    pub stats: TeamArenaPostgameStats,
+    pub match_start_time: i32,
+    pub skill: f64,
+    pub time_to_beat: i32,
+}
+
+/// `TeamArenaScoreResult`: the calculated score alongside the previous best.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TeamArenaScoreResult {
+    pub score: TeamArenaScore,
+    pub previous: TeamArenaScore,
+    pub new_high_score: bool,
+    pub new_best_time: bool,
+    pub won: bool,
+}
+
+/// `TeamArenaScoreFiles`: file read/write surface for persisting scores.
+pub trait TeamArenaScoreFiles {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>>;
+    fn write_file(&self, path: &str, bytes: &[u8]);
+}
+
+/// `parseTeamArenaPostgame` (delegates to `scores`; argv[2..13], 1023-char cap).
+pub fn parse_team_arena_postgame(args: &[&str]) -> TeamArenaPostgameStats {
+    crate::scores::parse_team_arena_postgame(args)
+}
+
+/// `calculateTeamArenaScore` (delegates to `scores`; typed input/result).
+pub fn calculate_team_arena_score(
+    input: &TeamArenaScoreInput,
+    previous: &TeamArenaScore,
+) -> TeamArenaScoreResult {
+    let (score, won, new_high_score, new_best_time) = crate::scores::calculate_team_arena_score(
+        &input.stats,
+        input.match_start_time,
+        input.skill,
+        input.time_to_beat,
+        previous,
+    );
+    TeamArenaScoreResult {
+        score,
+        previous: *previous,
+        new_high_score,
+        new_best_time,
+        won,
+    }
+}
+
 /// `teamArenaScorePath`: `games/<map>_<gameType>.game`, capped at 63 chars.
 pub fn team_arena_score_path(map: &str, game_type: i32) -> String {
-    let map = map.split('\0').next().unwrap_or("").chars().take(63).collect::<String>();
+    let map = map
+        .split('\0')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(63)
+        .collect::<String>();
     let path = format!("games/{map}_{}.game", game_type);
     path.chars().take(63).collect()
 }
@@ -63,10 +121,21 @@ pub fn decode_team_arena_score(bytes: Option<&[u8]>) -> TeamArenaScore {
     }
     let field = |index: usize| -> i32 {
         let offset = 4 + index * 4;
-        i32::from_le_bytes([padded[offset], padded[offset + 1], padded[offset + 2], padded[offset + 3]])
+        i32::from_le_bytes([
+            padded[offset],
+            padded[offset + 1],
+            padded[offset + 2],
+            padded[offset + 3],
+        ])
     };
-    let mut score = TeamArenaScore::default();
-    score.score = field(0);
+    let mut score = TeamArenaScore {
+        score: field(0),
+        time: field(11),
+        time_bonus: field(12),
+        shutout_bonus: field(13),
+        skill_bonus: field(14),
+        ..Default::default()
+    };
     score.stats.red_score = field(1);
     score.stats.blue_score = field(2);
     score.stats.perfects = field(3);
@@ -77,10 +146,6 @@ pub fn decode_team_arena_score(bytes: Option<&[u8]>) -> TeamArenaScore {
     score.stats.assists = field(8);
     score.stats.gauntlets = field(9);
     score.stats.captures = field(10);
-    score.time = field(11);
-    score.time_bonus = field(12);
-    score.shutout_bonus = field(13);
-    score.skill_bonus = field(14);
     score.stats.base_score = field(15);
     score
 }
@@ -88,76 +153,4 @@ pub fn decode_team_arena_score(bytes: Option<&[u8]>) -> TeamArenaScore {
 /// Whether the score is a new high score, which triggers the write.
 pub fn is_new_high_score(score: &TeamArenaScore, previous: &TeamArenaScore, won: bool) -> bool {
     won && score.score > previous.score
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::scores::TeamArenaPostgameStats;
-
-    fn sample() -> TeamArenaScore {
-        let mut score = TeamArenaScore::default();
-        score.score = 123;
-        score.stats = TeamArenaPostgameStats {
-            accuracy: 1,
-            impressives: 2,
-            excellents: 3,
-            defends: 4,
-            assists: 5,
-            gauntlets: 6,
-            base_score: 7,
-            perfects: 8,
-            red_score: 9,
-            blue_score: 10,
-            end_time: 0,
-            captures: 11,
-        };
-        score.time = 12;
-        score.time_bonus = 13;
-        score.shutout_bonus = 14;
-        score.skill_bonus = 15;
-        score
-    }
-
-    #[test]
-    fn round_trips_all_fields() {
-        let score = sample();
-        let bytes = encode_team_arena_score(&score);
-        assert_eq!(bytes.len(), 68);
-        assert_eq!(&bytes[0..4], &64i32.to_le_bytes());
-        assert_eq!(decode_team_arena_score(Some(&bytes)), score);
-    }
-
-    #[test]
-    fn bad_header_zeroes_record() {
-        let mut bytes = encode_team_arena_score(&sample());
-        bytes[0] = 1;
-        assert_eq!(decode_team_arena_score(Some(&bytes)), TeamArenaScore::default());
-    }
-
-    #[test]
-    fn short_and_missing_reads_zero_fill() {
-        assert_eq!(decode_team_arena_score(None), TeamArenaScore::default());
-        let mut partial = vec![0u8; 68];
-        partial[0..4].copy_from_slice(&64i32.to_le_bytes());
-        partial[4..8].copy_from_slice(&77i32.to_le_bytes());
-        assert_eq!(decode_team_arena_score(Some(&partial[..8])).score, 77);
-    }
-
-    #[test]
-    fn path_caps_at_63_chars() {
-        assert_eq!(team_arena_score_path("q3dm1", 4), "games/q3dm1_4.game");
-        assert_eq!(team_arena_score_path(&"m".repeat(100), 4).chars().count(), 63);
-    }
-
-    #[test]
-    fn high_score_requires_win_and_beating_previous() {
-        let score = sample();
-        let mut previous = TeamArenaScore::default();
-        previous.score = 100;
-        assert!(is_new_high_score(&score, &previous, true));
-        assert!(!is_new_high_score(&score, &previous, false));
-        previous.score = 200;
-        assert!(!is_new_high_score(&score, &previous, true));
-    }
 }

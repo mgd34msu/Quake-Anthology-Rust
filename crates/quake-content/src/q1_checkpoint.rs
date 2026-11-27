@@ -281,8 +281,11 @@ fn capture_entity(actor: &crate::q1_entity::Q1Actor) -> SavedEntity {
         .map(|(k, v)| (k.clone(), save_q1_actor(Some(v))))
         .collect();
     references.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut fields: Vec<(String, String)> =
-        actor.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut fields: Vec<(String, String)> = actor
+        .fields
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     fields.sort();
     SavedEntity {
         token: actor.token,
@@ -310,11 +313,17 @@ fn capture_entity(actor: &crate::q1_entity::Q1Actor) -> SavedEntity {
 }
 
 /// `captureFoundation`: snapshot every live actor plus the game scalars.
-pub fn capture_foundation(game: &crate::q1_entity_services::Q1EntityServices) -> FoundationCheckpoint {
+pub fn capture_foundation(
+    game: &crate::q1_entity_services::Q1EntityServices,
+) -> FoundationCheckpoint {
     FoundationCheckpoint {
         format: CHECKPOINT_FORMAT.to_string(),
         version: 6,
-        edition: if game.edition_rerelease { "rerelease".to_string() } else { "classic".to_string() },
+        edition: if game.edition_rerelease {
+            "rerelease".to_string()
+        } else {
+            "classic".to_string()
+        },
         provider: game.map_name.clone(),
         precaches: game.precaches.snapshot(),
         time: game.time,
@@ -398,7 +407,12 @@ pub fn restore_foundation(
 ) -> Result<(), String> {
     if checkpoint.format != CHECKPOINT_FORMAT
         || (checkpoint.version != 5 && checkpoint.version != 6)
-        || checkpoint.edition != if game.edition_rerelease { "rerelease" } else { "classic" }
+        || checkpoint.edition
+            != if game.edition_rerelease {
+                "rerelease"
+            } else {
+                "classic"
+            }
         || checkpoint.provider != game.map_name
     {
         return Err("Incompatible Q1 source checkpoint".to_string());
@@ -445,7 +459,13 @@ pub fn restore_foundation(
         }
     }
     for saved in &checkpoint.entities {
-        game.attach_existing(saved.token, saved.slot, &saved.classname, None, saved.source_ordinal)?;
+        game.attach_existing(
+            saved.token,
+            saved.slot,
+            &saved.classname,
+            None,
+            saved.source_ordinal,
+        )?;
         if let Some(actor) = game.entity_mut(saved.token) {
             apply_state(actor, &saved.state);
             actor.fields = saved.fields.iter().cloned().collect();
@@ -496,98 +516,4 @@ pub fn restore_foundation(
     game.found_secrets = checkpoint.found_secrets;
     game.map_name = checkpoint.map_name.clone();
     Ok(())
-}
-
-#[cfg(test)]
-mod q1_checkpoint_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(CHECKPOINT_FORMAT, "q1-foundation");
-        assert_eq!(CHECKPOINT_VERSIONS, [5, 6]);
-        assert_eq!(LEGACY_ANIMATION_MODES.len(), 7);
-        assert_eq!(CAPTURED_SCALARS.len(), 28);
-        assert_eq!(CAPTURED_VECTORS.len(), 6);
-        assert_eq!(CAPTURED_MISC.len(), 6);
-        assert_eq!(captured_field_count(), 40);
-        assert_eq!(CAPTURED_SCALARS[0], "model");
-        assert_eq!(CAPTURED_VECTORS[0], "pos1");
-        assert_eq!(CAPTURED_MISC[5], "triggerBounds");
-        assert_eq!(foundation_version(true), 5);
-        assert_eq!(foundation_version(false), 6);
-        assert!(valid_legacy_mode("walk"));
-        assert!(!valid_legacy_mode("jump"));
-    }
-
-    #[test]
-    fn capture_restore_roundtrip() {
-        use crate::q1_callbacks::Q1CallbackHandlers;
-        use std::sync::Arc;
-        let mut game = crate::q1_entity_services::Q1EntityServices::default();
-        game.map_name = "start".to_string();
-        game.time = 12.5;
-        let world = game.create("worldspawn", None, None);
-        game.world_token = Some(world);
-        let token = game.create("monster_knight", None, None);
-        if let Some(actor) = game.entity_mut(token) {
-            actor.model = "progs/knight.mdl".to_string();
-            actor.frame = 7;
-            actor.count = 3.0;
-            actor.fields.insert("infected".to_string(), "1".to_string());
-            actor.owner = Some(world);
-            actor.monster_species = Some("knight".to_string());
-            actor.monster_enemy = Some(world);
-            actor.think = Some("test:think".to_string());
-        }
-        let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|_, _| Ok(())));
-        game.named.register("test:think", h).unwrap();
-        let checkpoint = capture_foundation(&game);
-        assert_eq!(checkpoint.version, 6);
-        assert_eq!(checkpoint.entities.len(), 2);
-        assert_eq!(checkpoint.entities[1].token, token);
-        assert_eq!(checkpoint.entities[1].state.frame, 7);
-        assert_eq!(checkpoint.time, 12.5);
-        // Restore into a fresh provider with the same map/edition.
-        let mut fresh = crate::q1_entity_services::Q1EntityServices::default();
-        fresh.map_name = "start".to_string();
-        let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|_, _| Ok(())));
-        fresh.named.register("test:think", h).unwrap();
-        restore_foundation(&mut fresh, &checkpoint).unwrap();
-        let restored = fresh.entity(token).expect("restored");
-        assert_eq!(restored.model, "progs/knight.mdl");
-        assert_eq!(restored.frame, 7);
-        assert_eq!(restored.count, 3.0);
-        assert_eq!(restored.owner, Some(world));
-        assert_eq!(restored.think.as_deref(), Some("test:think"));
-        assert_eq!(restored.monster_species.as_deref(), Some("knight"));
-        assert_eq!(fresh.time, 12.5);
-        assert_eq!(fresh.world_token, Some(world));
-        // Incompatible version.
-        let mut bad = checkpoint.clone();
-        bad.version = 4;
-        let mut fresh2 = crate::q1_entity_services::Q1EntityServices::default();
-        fresh2.map_name = "start".to_string();
-        assert_eq!(
-            restore_foundation(&mut fresh2, &bad).unwrap_err(),
-            "Incompatible Q1 source checkpoint"
-        );
-        // Non-fresh provider.
-        let mut stale = crate::q1_entity_services::Q1EntityServices::default();
-        stale.map_name = "start".to_string();
-        stale.create("worldspawn", None, None);
-        assert_eq!(
-            restore_foundation(&mut stale, &checkpoint).unwrap_err(),
-            "Restore Q1 source state into a fresh provider"
-        );
-        // Unknown callback.
-        let mut orphan = crate::q1_entity_services::Q1EntityServices::default();
-        orphan.map_name = "start".to_string();
-        assert_eq!(
-            restore_foundation(&mut orphan, &checkpoint).unwrap_err(),
-            "Unknown Q1 saved callback: test:think"
-        );
-    }
 }

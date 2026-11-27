@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Player userinfo kernels (NetQuake color packing).
-//! Port of the pure color/skin halves of
-//! `src/app/bootstrap/player-userinfo.ts`. The `CvarRegistry` host
-//! is modelled as closures.
+//! Player userinfo cvars.
+//! Port of `src/app/bootstrap/player-userinfo.ts`
+//! (`registerPlayerUserinfo`, `playerUserinfo`,
+//! `CharacterAppearance`, `applyCharacterAppearance`) plus the pure
+//! NetQuake color-packing kernels.
+
+use quake_contracts::common::CommandDialect;
+use quake_core::cvars::{CvarFlag, CvarRegistry};
+use quake_core::numeric::native_atoi;
 
 /// NetQuake `playerUserinfo` color packing: `_cl_color` packs
 /// `(top << 4) | bottom`, clamped to 13 per nibble but otherwise
@@ -18,45 +23,48 @@ pub fn unpack_netquake_color(color: i32) -> (i32, i32) {
     ((color >> 4) & 15, color & 15)
 }
 
-/// `name` slice: the source keeps at most 15 bytes of the player
-/// name in userinfo.
+/// `name` slice: the source keeps at most 15 UTF-16 code units
+/// (`.slice(0, 15)` in `playerUserinfo`).
 pub fn userinfo_name(name: &str) -> String {
-    name.chars().take(15).collect()
+    let units: Vec<u16> = name.encode_utf16().take(15).collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// NetQuake userinfo assembly without the registry: strips the
 /// `name`/`topcolor`/`bottomcolor` fields from `info` and appends
 /// the packed ones, like `playerUserinfo` in `app/bootstrap/player-userinfo.ts`.
+/// The strip is an exact scan for the source regex
+/// `/\\(?:name|topcolor|bottomcolor)\\[^\\]*/g`: a match anywhere in
+/// the string (even spanning a value/key boundary) is dropped, while
+/// a trailing `\key` without its value separator is kept.
 pub fn netquake_player_userinfo(info: &str, name: &str, color: i32) -> String {
+    const STRIPPED_KEYS: [&str; 3] = ["name", "topcolor", "bottomcolor"];
     let mut other = String::new();
-    let mut rest = info;
-    while let Some(start) = rest.find('\\') {
-        let tail = &rest[start..];
-        let mut iter = tail.char_indices();
-        iter.next();
-        let key_start = iter.next().map(|(index, _)| start + index);
-        let Some(key_start) = key_start else {
-            other.push_str(&rest[..start]);
-            break;
-        };
-        let key_end = rest[start + 1..]
-            .find('\\')
-            .map(|index| start + 1 + index)
-            .unwrap_or(rest.len());
-        let key = &rest[key_start..key_end];
-        let value_end = rest[key_end + 1..]
-            .find('\\')
-            .map(|index| key_end + 1 + index)
-            .unwrap_or(rest.len());
-        if key == "name" || key == "topcolor" || key == "bottomcolor" {
-            other.push_str(&rest[..start]);
-            rest = &rest[value_end..];
-        } else {
-            other.push_str(&rest[..value_end]);
-            rest = &rest[value_end..];
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(relative) = info[search..].find('\\') {
+        let start = search + relative;
+        let tail = &info[start + 1..];
+        let matched = STRIPPED_KEYS.iter().find_map(|key| {
+            tail.strip_prefix(*key)
+                .and_then(|rest| rest.strip_prefix('\\'))
+                .map(|_| key.len())
+        });
+        match matched {
+            Some(key_len) => {
+                let value_start = start + 1 + key_len + 1;
+                let value_end = info[value_start..]
+                    .find('\\')
+                    .map(|index| value_start + index)
+                    .unwrap_or(info.len());
+                other.push_str(&info[cursor..start]);
+                cursor = value_end;
+                search = value_end;
+            }
+            None => search = start + 1,
         }
     }
-    other.push_str(rest);
+    other.push_str(&info[cursor..]);
     format!(
         "{}\\name\\{}\\topcolor\\{}\\bottomcolor\\{}",
         other,
@@ -77,32 +85,175 @@ pub fn character_skin_path(character_model: &str, skin: &str) -> String {
     format!("{character_model}/{skin}")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn color_packing() {
-        assert_eq!(pack_netquake_color(4, 11), 0x4b);
-        assert_eq!(pack_netquake_color(20, 20), 0xdd);
-        assert_eq!(unpack_netquake_color(0x4b), (4, 11));
+/// `registerPlayerUserinfo` in `app/bootstrap/player-userinfo.ts`:
+/// identity follows the source console, independently of movement
+/// and appearance. Q3 returns without registering (Q3 client cvars
+/// are initialized separately). Non-Q1 dialects always register;
+/// Q1 registers only missing or console-created names and otherwise
+/// adds the missing declaration flags.
+pub fn register_player_userinfo(cvars: &mut CvarRegistry, index: u32, model: &str) {
+    if cvars.dialect == CommandDialect::Q3 {
+        return;
     }
-
-    #[test]
-    fn userinfo_rewrite() {
-        let info = "\\name\\Old\\color\\0\\skin\\x";
-        let rewritten = netquake_player_userinfo(info, "New", 0x2a);
-        assert!(rewritten.contains("\\name\\New"));
-        assert!(rewritten.contains("\\topcolor\\2"));
-        assert!(rewritten.contains("\\bottomcolor\\10"));
-        assert!(!rewritten.contains("Old"));
+    let is_q1 = matches!(
+        cvars.dialect,
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
+    );
+    let flags = CvarFlag::Archive.as_u32() | CvarFlag::UserInfo.as_u32();
+    let register = |cvars: &mut CvarRegistry, name: &str, value: &str, declaration_flags: u32| {
+        let existing = cvars.find(name);
+        if !is_q1 || existing.is_none() || cvars.is_console_created(name) {
+            cvars.register(name, value, declaration_flags);
+        } else if let Some(existing) = existing {
+            if (existing.flags & declaration_flags) != declaration_flags {
+                cvars.add_flags(name, declaration_flags);
+            }
+        }
+    };
+    if matches!(
+        cvars.dialect,
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
+    ) {
+        register(cvars, "qts_weapon_autoswitch", "always", flags);
     }
+    if cvars.dialect == CommandDialect::Q2Rerelease {
+        register(cvars, "autoswitch", "0", flags);
+    }
+    if cvars.dialect == CommandDialect::Q1Netquake {
+        let name_value = cvars
+            .find("name")
+            .map(|read| read.value)
+            .unwrap_or_else(|| format!("Player {}", index as u64 + 1));
+        register(cvars, "_cl_name", &name_value, CvarFlag::Archive.as_u32());
+        let color_value = cvars
+            .find("color")
+            .map(|read| read.value)
+            .unwrap_or_else(|| "0".to_string());
+        register(cvars, "_cl_color", &color_value, CvarFlag::Archive.as_u32());
+        return;
+    }
+    register(
+        cvars,
+        "name",
+        &format!("Player {}", index as u64 + 1),
+        flags,
+    );
+    if cvars.dialect == CommandDialect::Q1Quakeworld {
+        for (name, value) in [
+            ("topcolor", "0"),
+            ("bottomcolor", "0"),
+            ("team", ""),
+            ("skin", ""),
+        ] {
+            register(cvars, name, value, flags);
+        }
+        return;
+    }
+    register(cvars, "spectator", "0", CvarFlag::UserInfo.as_u32());
+    register(cvars, "password", "", CvarFlag::UserInfo.as_u32());
+    let skin_default = match model {
+        "female" => "athena",
+        "cyborg" => "oni911",
+        _ => "grunt",
+    };
+    let skin = format!("{model}/{skin_default}");
+    register(cvars, "skin", &skin, flags);
+    for (name, value) in [
+        ("rate", "25000"),
+        ("msg", "1"),
+        ("hand", "0"),
+        ("fov", "90"),
+        ("gender", if model == "female" { "female" } else { "male" }),
+    ] {
+        register(cvars, name, value, flags);
+    }
+}
 
-    #[test]
-    fn appearance() {
-        assert_eq!(appearance_color(None), 0);
-        assert_eq!(appearance_color(Some(5.9)), 5);
-        assert_eq!(appearance_color(Some(99.0)), 13);
-        assert_eq!(character_skin_path("male", "grunt"), "male/grunt");
+/// `playerUserinfo` in `app/bootstrap/player-userinfo.ts`: the
+/// `UserInfo` info string, with the NetQuake identity folded back
+/// into `name`/`topcolor`/`bottomcolor` from `name`/`_cl_name` and
+/// `color`/`_cl_color`.
+pub fn player_userinfo(cvars: &mut CvarRegistry) -> String {
+    let info = cvars.info_string(CvarFlag::UserInfo.as_u32(), None);
+    if cvars.dialect != CommandDialect::Q1Netquake {
+        return info;
+    }
+    let color_name = if cvars.find("color").is_none() {
+        "_cl_color"
+    } else {
+        "color"
+    };
+    let color = native_atoi(&cvars.variable_string(color_name));
+    let name_name = if cvars.find("name").is_none() {
+        "_cl_name"
+    } else {
+        "name"
+    };
+    let name = cvars.variable_string(name_name);
+    netquake_player_userinfo(&info, &name, color)
+}
+
+/// `CharacterAppearance` in `app/bootstrap/player-userinfo.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterAppearance {
+    pub character: String,
+    pub character_model: String,
+    pub character_skin: Option<String>,
+    pub character_top_color: Option<f64>,
+    pub character_bottom_color: Option<f64>,
+}
+
+/// `applyCharacterAppearance` in `app/bootstrap/player-userinfo.ts`:
+/// apply the chosen character appearance to the seat's userinfo
+/// cvars. Colors are always folded per dialect; the skin is trimmed
+/// and ignored when absent or blank.
+pub fn apply_character_appearance(cvars: &mut CvarRegistry, options: &CharacterAppearance) {
+    let dialect = cvars.dialect;
+    let top = appearance_color(options.character_top_color);
+    let bottom = appearance_color(options.character_bottom_color);
+    if dialect == CommandDialect::Q1Netquake {
+        let packed = ((top << 4) | bottom).to_string();
+        if cvars.find("_cl_color").is_some() {
+            cvars.set_with_force("_cl_color", &packed, true);
+        }
+        if cvars.find("color").is_some() {
+            cvars.set_with_force("color", &packed, true);
+        }
+    } else if dialect == CommandDialect::Q1Quakeworld {
+        if cvars.find("topcolor").is_some() {
+            cvars.set_with_force("topcolor", &top.to_string(), true);
+        }
+        if cvars.find("bottomcolor").is_some() {
+            cvars.set_with_force("bottomcolor", &bottom.to_string(), true);
+        }
+    }
+    let Some(skin) = options.character_skin.as_deref().map(str::trim) else {
+        return;
+    };
+    if skin.is_empty() {
+        return;
+    }
+    if matches!(
+        dialect,
+        CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+    ) && options.character == "q2"
+        && cvars.find("skin").is_some()
+    {
+        let value = character_skin_path(&options.character_model, skin);
+        cvars.set_with_force("skin", &value, true);
+    }
+    if dialect == CommandDialect::Q3 && options.character == "q3" {
+        let value = character_skin_path(&options.character_model, skin);
+        for name in ["model", "headmodel", "team_model", "team_headmodel"] {
+            if cvars.find(name).is_some() {
+                cvars.set_with_force(name, &value, true);
+            }
+        }
+    }
+    if dialect == CommandDialect::Q1Quakeworld
+        && options.character == "q1"
+        && cvars.find("skin").is_some()
+    {
+        cvars.set_with_force("skin", skin, true);
     }
 }

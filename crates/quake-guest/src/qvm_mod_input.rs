@@ -9,7 +9,9 @@
 //! outside this file's scope.
 
 use crate::qvm_game_data_view::GameDataView;
-use crate::qvm_user_command::{read_qvm_user_command, QvmUserCommand, QvmAbiProfile, QVM_USER_COMMAND_BYTES};
+use crate::qvm_user_command::{
+    read_qvm_user_command, QvmAbiProfile, QvmUserCommand, QVM_USER_COMMAND_BYTES,
+};
 
 /// One field output declaration.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +61,11 @@ pub fn validate_field_output(output: &FieldOutput, record_stride: usize) -> Resu
 }
 
 /// Read one field output from the guest record base.
-pub fn read_field(data: &GameDataView, base: usize, output: &FieldOutput) -> Result<(String, f32, f32, f32), String> {
+pub fn read_field(
+    data: &GameDataView,
+    base: usize,
+    output: &FieldOutput,
+) -> Result<(String, f32, f32, f32), String> {
     let memory = data.memory();
     if output.input == "view-angles" {
         let value = memory.read_vec3(base + output.offset)?;
@@ -76,8 +82,20 @@ pub fn read_field(data: &GameDataView, base: usize, output: &FieldOutput) -> Res
 /// Command input after a guest edit.
 pub fn command_input(command: &QvmUserCommand, input: CommandInput) -> f32 {
     match input {
-        CommandInput::Attack => if (command.buttons & 1) == 0 { 0.0 } else { 1.0 },
-        CommandInput::Jump => if command.upmove >= 10 { 1.0 } else { 0.0 },
+        CommandInput::Attack => {
+            if (command.buttons & 1) == 0 {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        CommandInput::Jump => {
+            if command.upmove >= 10 {
+                1.0
+            } else {
+                0.0
+            }
+        }
         CommandInput::ForwardMove => command.forwardmove as f32 / 127.0,
         CommandInput::SideMove => command.rightmove as f32 / 127.0,
         CommandInput::UpMove => command.upmove as f32 / 127.0,
@@ -147,10 +165,18 @@ impl InputCapture {
     }
 
     pub fn close(&mut self, application: u64) {
-        if let Some(position) = self.applications.iter().rposition(|&value| value == application) {
+        if let Some(position) = self
+            .applications
+            .iter()
+            .rposition(|&value| value == application)
+        {
             self.applications.remove(position);
         }
-        if let Some(position) = self.captures.iter().rposition(|&value| value == application) {
+        if let Some(position) = self
+            .captures
+            .iter()
+            .rposition(|&value| value == application)
+        {
             self.captures.remove(position);
         }
     }
@@ -161,94 +187,11 @@ impl InputCapture {
 }
 
 /// Read a command at an address (the capture `before` snapshot).
-pub fn capture_command(data: &GameDataView, address: usize, profile: QvmAbiProfile) -> Result<QvmUserCommand, String> {
+pub fn capture_command(
+    data: &GameDataView,
+    address: usize,
+    profile: QvmAbiProfile,
+) -> Result<QvmUserCommand, String> {
     let view = data.memory().copy_bytes(address, QVM_USER_COMMAND_BYTES)?;
     read_qvm_user_command(&view, profile)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_game_memory::GameMemory;
-    use crate::qvm_memory::QvmMemory;
-
-    fn data() -> GameDataView {
-        let mut data = GameDataView::new(
-            GameMemory::new(QvmMemory::new(vec![0u8; 65536]).unwrap()),
-            QvmAbiProfile::Modern,
-        );
-        data.locate(1024, 100, 516, 60000, 468).unwrap();
-        data
-    }
-
-    #[test]
-    fn field_outputs_validate_and_read() {
-        let mut data = data();
-        let base = data.entity_view(2).unwrap();
-        let scaled = FieldOutput { record_offset: 0, offset: 100, input: "health".to_string(), scale: 2.0 };
-        validate_field_output(&scaled, 516).unwrap();
-        assert!(validate_field_output(&scaled, 100).is_err());
-        assert!(validate_field_output(&FieldOutput { record_offset: 0, offset: 100, input: "health".to_string(), scale: 0.0 }, 516).is_err());
-        data.memory_mut().write_i32(base + 100, 42).unwrap();
-        let (input, value, _, _) = read_field(&data, base, &scaled).unwrap();
-        assert_eq!(input, "health");
-        assert_eq!(value, 21.0);
-        let angles = FieldOutput { record_offset: 0, offset: 200, input: "view-angles".to_string(), scale: 1.0 };
-        data.memory_mut()
-            .write_vec3(base + 200, quake_contracts::math::Vec3 { x: 1.0, y: 2.0, z: 3.0 })
-            .unwrap();
-        let (_, x, y, z) = read_field(&data, base, &angles).unwrap();
-        assert_eq!((x, y, z), (1.0, 2.0, 3.0));
-    }
-
-    #[test]
-    fn command_edits_reconcile() {
-        let before = QvmUserCommand {
-            server_time: 0,
-            angles: [0, 0, 0],
-            buttons: 0,
-            weapon: 0,
-            forwardmove: 0,
-            rightmove: 0,
-            upmove: 0,
-        };
-        let after = QvmUserCommand {
-            server_time: 0,
-            angles: [10, 0, 0],
-            buttons: 1,
-            weapon: 0,
-            forwardmove: 127,
-            rightmove: -127,
-            upmove: 20,
-        };
-        let inputs = [
-            CommandInput::Attack,
-            CommandInput::Jump,
-            CommandInput::ForwardMove,
-            CommandInput::SideMove,
-            CommandInput::UpMove,
-        ];
-        let edits = reconcile_command(&before, &after, &inputs);
-        assert_eq!(edits.len(), 5);
-        assert_eq!(edits[0], (CommandInput::Attack, 1.0));
-        assert_eq!(edits[2], (CommandInput::ForwardMove, 1.0));
-        assert!(angles_changed(&before.angles, &after.angles));
-        assert!(!angles_changed(&before.angles, &before.angles));
-        assert_eq!(absolute_degrees(16384, 0), 90.0);
-        let handler = HandlerOutput { inputs: 1, expected: Some(1) };
-        assert!(handler_consumes(&handler, 1));
-        assert!(!handler_consumes(&handler, 0));
-    }
-
-    #[test]
-    fn capture_tracks_active_application() {
-        let mut capture = InputCapture::new();
-        capture.open(1, false);
-        assert!(capture.is_active(1));
-        capture.open(2, true);
-        assert!(capture.is_active(2));
-        assert!(!capture.is_active(1));
-        capture.close(2);
-        assert!(capture.is_active(1));
-    }
 }

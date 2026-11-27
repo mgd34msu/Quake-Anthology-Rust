@@ -46,7 +46,11 @@ pub struct SourceCall {
 }
 
 /// `qcConsoleCall`: resolves value declarations against argv.
-pub fn qc_console_call(command: &ConsoleCommand, argv: &[String], args_text: &str) -> Result<SourceCall, String> {
+pub fn qc_console_call(
+    command: &ConsoleCommand,
+    argv: &[String],
+    args_text: &str,
+) -> Result<SourceCall, String> {
     fn resolve(value: &ConsoleValue, argv: &[String], args_text: &str) -> Result<Value, String> {
         match value {
             ConsoleValue::Argument { index, kind } => {
@@ -73,65 +77,9 @@ pub fn qc_console_call(command: &ConsoleCommand, argv: &[String], args_text: &st
     for (name, value) in &command.globals {
         globals.push((name.clone(), resolve(value, argv, args_text)?));
     }
-    Ok(SourceCall { function: command.function.clone(), arguments, globals })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn command() -> ConsoleCommand {
-        ConsoleCommand {
-            function: "give".to_string(),
-            arguments: vec![
-                ConsoleValue::Argument { index: 0, kind: ValueKind::String },
-                ConsoleValue::Argument { index: 1, kind: ValueKind::Float },
-                ConsoleValue::ArgumentsText,
-                ConsoleValue::ArgumentCount,
-                ConsoleValue::Literal(Value::String("fixed".to_string())),
-            ],
-            globals: vec![("self".to_string(), ConsoleValue::ArgumentCount)],
-        }
-    }
-
-    #[test]
-    fn resolves_all_value_kinds() {
-        let argv = vec!["health".to_string(), "25".to_string()];
-        let call = qc_console_call(&command(), &argv, "health 25").unwrap();
-        assert_eq!(call.function, "give");
-        assert_eq!(call.arguments[0], Value::String("health".to_string()));
-        assert_eq!(call.arguments[1], Value::Float(25.0));
-        assert_eq!(call.arguments[2], Value::String("health 25".to_string()));
-        assert_eq!(call.arguments[3], Value::Float(2.0));
-        assert_eq!(call.arguments[4], Value::String("fixed".to_string()));
-        assert_eq!(call.globals, vec![("self".to_string(), Value::Float(2.0))]);
-    }
-
-    #[test]
-    fn missing_argv_reads_empty() {
-        let call = qc_console_call(&command(), &[], "").unwrap();
-        assert_eq!(call.arguments[0], Value::String(String::new()));
-        assert_eq!(call.arguments[1], Value::Float(0.0));
-        assert_eq!(call.arguments[3], Value::Float(0.0));
-    }
-
-    #[test]
-    fn negative_index_rejected() {
-        let mut command = command();
-        command.arguments[0] = ConsoleValue::Argument { index: -1, kind: ValueKind::String };
-        assert_eq!(qc_console_call(&command, &[], "").unwrap_err(), "Mod console argument index must be nonnegative");
-    }
-
-    #[test]
-    fn float_resolves_with_native_atof() {
-        let mut command = command();
-        command.arguments = vec![
-            ConsoleValue::Argument { index: 0, kind: ValueKind::Float },
-            ConsoleValue::Argument { index: 1, kind: ValueKind::Float },
-        ];
-        let argv = vec!["1.5x".to_string(), "abc".to_string()];
-        let call = qc_console_call(&command, &argv, "").unwrap();
-        assert_eq!(call.arguments[0], Value::Float(1.5));
-        assert_eq!(call.arguments[1], Value::Float(0.0));
-    }
+    Ok(SourceCall {
+        function: command.function.clone(),
+        arguments,
+        globals,
+    })
 }

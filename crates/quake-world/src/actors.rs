@@ -161,7 +161,7 @@ impl LiveActorRegistry {
     /// `nextActorGeneration` over this session's generation map.
     fn reserve_generation(&mut self, slot: u32, minimum: u32) -> Result<u32, String> {
         let generation = std::cmp::max(minimum, self.generations.get(&slot).copied().unwrap_or(0));
-        if generation >= u32::MAX {
+        if generation == u32::MAX {
             return Err("Actor generation is exhausted".to_string());
         }
         self.generations.insert(slot, generation + 1);
@@ -338,9 +338,7 @@ impl LiveActorRegistry {
             return None;
         }
         let slot = self.slots.get(actor.slot() as usize)?;
-        if slot.actor.is_none() {
-            return None;
-        }
+        slot.actor.as_ref()?;
         slot.observation.clone()
     }
 
@@ -1700,7 +1698,7 @@ impl LiveBodyTable {
             link_count: record.link_count,
             linked: record.linked.as_ref().map(|linked| LinkedBodySnapshot {
                 state: linked.state.clone(),
-                absolute_bounds: linked.absolute_bounds.clone(),
+                absolute_bounds: linked.absolute_bounds,
             }),
         })
     }

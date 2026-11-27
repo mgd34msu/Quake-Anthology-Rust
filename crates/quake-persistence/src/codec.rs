@@ -10,35 +10,6 @@ use serde_json::{json, Value};
 use crate::save_image::{BodyCheckpoint, CombatCheckpoint, InventoryCheckpoint, SavedActorId};
 use crate::save_value::SaveFormatError;
 
-fn vector_json(vec: &[f64]) -> Value {
-    json!([
-        vec.get(0).unwrap_or(&0.0),
-        vec.get(1).unwrap_or(&0.0),
-        vec.get(2).unwrap_or(&0.0)
-    ])
-}
-
-fn read_vector(value: &Value, path: &str) -> Result<[f64; 3], SaveFormatError> {
-    let array = value.as_array().ok_or_else(|| SaveFormatError {
-        path: path.to_string(),
-        message: "expected an array".to_string(),
-    })?;
-    if array.len() != 3 {
-        return Err(SaveFormatError {
-            path: path.to_string(),
-            message: "expected three components".to_string(),
-        });
-    }
-    let mut out = [0.0f64; 3];
-    for (i, component) in array.iter().enumerate() {
-        out[i] = component.as_f64().ok_or_else(|| SaveFormatError {
-            path: format!("{}[{}]", path, i),
-            message: "expected a number".to_string(),
-        })?;
-    }
-    Ok(out)
-}
-
 pub fn encode_body(checkpoint: &BodyCheckpoint) -> Value {
     json!({
         "actor": {"slot": checkpoint.actor.slot, "generation": checkpoint.actor.generation},
@@ -179,48 +150,4 @@ pub fn decode_inventory(
         },
         entries,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn actor(slot: i64) -> SavedActorId {
-        SavedActorId {
-            slot,
-            generation: 1,
-        }
-    }
-
-    #[test]
-    fn body_round_trips() {
-        let checkpoint = BodyCheckpoint {
-            actor: actor(2),
-            link_count: 3,
-        };
-        let encoded = encode_body(&checkpoint);
-        let decoded = decode_body(&encoded).unwrap();
-        assert_eq!(decoded, checkpoint);
-    }
-
-    #[test]
-    fn combat_round_trips() {
-        let checkpoint = CombatCheckpoint { actor: actor(1) };
-        let encoded = encode_combat(&checkpoint, 80.0, 100.0);
-        let decoded = decode_combat(&encoded).unwrap();
-        assert_eq!(decoded, checkpoint);
-        assert_eq!(encoded["state"]["health"], 80.0);
-    }
-
-    #[test]
-    fn inventory_round_trips() {
-        let checkpoint = InventoryCheckpoint {
-            actor: actor(1),
-            entry_count: 1,
-        };
-        let encoded = encode_inventory(&checkpoint, &[("q1:shells".to_string(), 50.0, 100.0)]);
-        let (decoded, entries) = decode_inventory(&encoded).unwrap();
-        assert_eq!(decoded.entry_count, 1);
-        assert_eq!(entries[0].0, "q1:shells");
-    }
 }

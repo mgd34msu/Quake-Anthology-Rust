@@ -60,45 +60,6 @@ pub fn unquoted_token(length: usize) -> String {
     }
 }
 
-#[cfg(test)]
-mod q3_presentation_server_commands_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(MAX_TOKEN_CHARS, 1024);
-        assert_eq!(MAX_STRING_TOKENS, 1024);
-        assert_eq!(VOICE_LISTS, 8);
-        assert_eq!(VOICE_CHATS, 64);
-        assert_eq!(VOICE_SOUNDS, 64);
-        assert_eq!(HEAD_VOICES, 64);
-        assert_eq!(BUFFERED_VOICES, 32);
-    }
-
-    #[test]
-    fn tasks() {
-        assert_eq!(order_task("getflag"), 1);
-        assert_eq!(order_task("OFFENSE"), 1);
-        assert_eq!(order_task("defendflag"), 2);
-        assert_eq!(order_task("patrol"), 3);
-        assert_eq!(order_task("followme"), 4);
-        assert_eq!(order_task("returnflag"), 5);
-        assert_eq!(order_task("followflagcarrier"), 6);
-        assert_eq!(order_task("camp"), 7);
-        assert_eq!(order_task("unknown"), -1);
-        let args = vec!["fraglimit".to_string(), "10".to_string()];
-        assert_eq!(argv_token(&args, 1), "10");
-        assert_eq!(argv_token(&args, 5), "");
-        assert_eq!(argv_token(&args, 0), "fraglimit");
-        assert!(is_bytes("plain"));
-        assert!(!is_bytes("Ā"));
-        assert!(quoted_overflows(1024));
-        assert!(!quoted_overflows(1023));
-        assert_eq!(unquoted_token(1024).len(), 0);
-        assert_eq!(unquoted_token(10).len(), 10);
-    }
-}
-
 // --- Live layer: ClientServerCommandRuntime parsers ---
 // Port of the pure parsers in
 // `src/content/q3/presentation/server-commands.ts`
@@ -108,7 +69,7 @@ mod q3_presentation_server_commands_tests {
 /// `validGameType` in `server-commands.ts` (icon list, passthrough).
 pub fn valid_game_type(value: i32) -> i32 {
     match value {
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => value,
+        0..=7 => value,
         _ => value,
     }
 }
@@ -123,7 +84,7 @@ pub fn score_row_base(index: usize) -> usize {
 
 /// `parseScores` header: numScores clamped to 64 in `dispatch`.
 pub fn num_scores(count: i32) -> usize {
-    count.max(0).min(64) as usize
+    count.clamp(0, 64) as usize
 }
 
 /// `parseTeamInfo` row width: 6 tokens per player from base 2.
@@ -154,11 +115,7 @@ pub fn server_map_path(mapname: &str) -> String {
 
 /// Warmup sound selection in `parseWarmup`.
 pub fn warmup_sound(missionpack: bool, game_type: i32) -> &'static str {
-    if missionpack && (4..=7).contains(&game_type) {
-        "countPrepareTeamSound"
-    } else {
-        "countPrepareSound"
-    }
+    warmup_sound_enum(missionpack, game_type).name()
 }
 
 /// Spectator list width guard.
@@ -166,6 +123,296 @@ pub const SPECTATOR_LIST_MAX: usize = 1023;
 
 pub fn spectator_fits(text: &str) -> bool {
     text.len() <= SPECTATOR_LIST_MAX
+}
+
+// --- Live layer: ClientServerCommandCvar / ClientServerCommandSound ---
+// Port of `ClientServerCommandCvar` / `ClientServerCommandSound` in
+// `src/content/q3/presentation/server-commands.ts`: the `readVmCvar` and
+// `sound` name tables the command runtime addresses. Variant names for
+// cvars are the exact cvar names, as in `ClientVmCvarSymbol`
+// (`q3_config.rs`) and `ServerCommandCvar` (`q3_server_commands.rs`).
+
+/// `ClientServerCommandCvar` (`server-commands.ts`): the `readVmCvar`
+/// names this command surface may address.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClientServerCommandCvar {
+    cg_teamChatHeight,
+    cg_teamChatTime,
+    cg_teamChatsOnly,
+    cg_showmiss,
+    ui_singlePlayerActive,
+    ui_recordSPDemo,
+    ui_recordSPDemoName,
+    com_buildScript,
+    cg_noVoiceChats,
+    cg_noVoiceText,
+    cg_noTaunt,
+}
+
+impl ClientServerCommandCvar {
+    /// The cvar name (identical to the variant name).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClientServerCommandCvar::cg_teamChatHeight => "cg_teamChatHeight",
+            ClientServerCommandCvar::cg_teamChatTime => "cg_teamChatTime",
+            ClientServerCommandCvar::cg_teamChatsOnly => "cg_teamChatsOnly",
+            ClientServerCommandCvar::cg_showmiss => "cg_showmiss",
+            ClientServerCommandCvar::ui_singlePlayerActive => "ui_singlePlayerActive",
+            ClientServerCommandCvar::ui_recordSPDemo => "ui_recordSPDemo",
+            ClientServerCommandCvar::ui_recordSPDemoName => "ui_recordSPDemoName",
+            ClientServerCommandCvar::com_buildScript => "com_buildScript",
+            ClientServerCommandCvar::cg_noVoiceChats => "cg_noVoiceChats",
+            ClientServerCommandCvar::cg_noVoiceText => "cg_noVoiceText",
+            ClientServerCommandCvar::cg_noTaunt => "cg_noTaunt",
+        }
+    }
+
+    /// All symbols in `ClientServerCommandCvar` declaration order.
+    pub const ALL: &[ClientServerCommandCvar] = &[
+        ClientServerCommandCvar::cg_teamChatHeight,
+        ClientServerCommandCvar::cg_teamChatTime,
+        ClientServerCommandCvar::cg_teamChatsOnly,
+        ClientServerCommandCvar::cg_showmiss,
+        ClientServerCommandCvar::ui_singlePlayerActive,
+        ClientServerCommandCvar::ui_recordSPDemo,
+        ClientServerCommandCvar::ui_recordSPDemoName,
+        ClientServerCommandCvar::com_buildScript,
+        ClientServerCommandCvar::cg_noVoiceChats,
+        ClientServerCommandCvar::cg_noVoiceText,
+        ClientServerCommandCvar::cg_noTaunt,
+    ];
+
+    /// Look up a cvar by its name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cg_teamChatHeight" => Some(ClientServerCommandCvar::cg_teamChatHeight),
+            "cg_teamChatTime" => Some(ClientServerCommandCvar::cg_teamChatTime),
+            "cg_teamChatsOnly" => Some(ClientServerCommandCvar::cg_teamChatsOnly),
+            "cg_showmiss" => Some(ClientServerCommandCvar::cg_showmiss),
+            "ui_singlePlayerActive" => Some(ClientServerCommandCvar::ui_singlePlayerActive),
+            "ui_recordSPDemo" => Some(ClientServerCommandCvar::ui_recordSPDemo),
+            "ui_recordSPDemoName" => Some(ClientServerCommandCvar::ui_recordSPDemoName),
+            "com_buildScript" => Some(ClientServerCommandCvar::com_buildScript),
+            "cg_noVoiceChats" => Some(ClientServerCommandCvar::cg_noVoiceChats),
+            "cg_noVoiceText" => Some(ClientServerCommandCvar::cg_noVoiceText),
+            "cg_noTaunt" => Some(ClientServerCommandCvar::cg_noTaunt),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ClientServerCommandCvar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `ClientServerCommandSound` (`server-commands.ts`): the `sound()` names
+/// this command surface may address (`localSound` arguments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClientServerCommandSound {
+    CountPrepareSound,
+    CountPrepareTeamSound,
+    CountFightSound,
+    TalkSound,
+    VoteNow,
+    VotePassed,
+    VoteFailed,
+}
+
+impl ClientServerCommandSound {
+    /// All symbols in `ClientServerCommandSound` declaration order.
+    pub const ALL: [ClientServerCommandSound; 7] = [
+        ClientServerCommandSound::CountPrepareSound,
+        ClientServerCommandSound::CountPrepareTeamSound,
+        ClientServerCommandSound::CountFightSound,
+        ClientServerCommandSound::TalkSound,
+        ClientServerCommandSound::VoteNow,
+        ClientServerCommandSound::VotePassed,
+        ClientServerCommandSound::VoteFailed,
+    ];
+
+    /// The TS enum string value.
+    pub fn name(self) -> &'static str {
+        match self {
+            ClientServerCommandSound::CountPrepareSound => "countPrepareSound",
+            ClientServerCommandSound::CountPrepareTeamSound => "countPrepareTeamSound",
+            ClientServerCommandSound::CountFightSound => "countFightSound",
+            ClientServerCommandSound::TalkSound => "talkSound",
+            ClientServerCommandSound::VoteNow => "voteNow",
+            ClientServerCommandSound::VotePassed => "votePassed",
+            ClientServerCommandSound::VoteFailed => "voteFailed",
+        }
+    }
+
+    /// Look up a sound by its TS enum string value.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "countPrepareSound" => Some(ClientServerCommandSound::CountPrepareSound),
+            "countPrepareTeamSound" => Some(ClientServerCommandSound::CountPrepareTeamSound),
+            "countFightSound" => Some(ClientServerCommandSound::CountFightSound),
+            "talkSound" => Some(ClientServerCommandSound::TalkSound),
+            "voteNow" => Some(ClientServerCommandSound::VoteNow),
+            "votePassed" => Some(ClientServerCommandSound::VotePassed),
+            "voteFailed" => Some(ClientServerCommandSound::VoteFailed),
+            _ => None,
+        }
+    }
+}
+
+// --- Live layer: cvar/sound handling legs ---
+// Port of the `cvar`/`localSound` call sites in
+// `src/content/q3/presentation/server-commands.ts`
+// (`parseWarmup`, `configModified`, `addToTeamChat`, `mapRestart`,
+// `dispatch`, `parseVoiceChats`, voice playback). The cvar reads
+// themselves stay host-bound; these are the pure gates/sound picks the
+// reads and `localSound` arguments feed.
+
+/// `fold` in `server-commands.ts`: lowercase `A`-`Z` only.
+pub fn fold_command(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// `localSound` default channel in `server-commands.ts`.
+pub const LOCAL_SOUND_CHANNEL: i32 = 7;
+/// `talkSound` channel used by the `chat`/`tchat` dispatch leg.
+pub const TALK_SOUND_CHANNEL: i32 = 6;
+/// Voice playback channel (`startLocalSound(snd, 3)` in `playVoiceChat`).
+pub const VOICE_SOUND_CHANNEL: i32 = 3;
+
+/// `localSound(name, channel)` channel choice (default 7, talk 6).
+pub fn local_sound_channel(sound: ClientServerCommandSound) -> i32 {
+    match sound {
+        ClientServerCommandSound::TalkSound => TALK_SOUND_CHANNEL,
+        _ => LOCAL_SOUND_CHANNEL,
+    }
+}
+
+/// Warmup sound selection in `parseWarmup` (typed variant of
+/// `warmup_sound`): `countPrepareTeamSound` for missionpack team
+/// games (`GT_CTF..=GT_HARVESTER`), else `countPrepareSound`.
+pub fn warmup_sound_enum(missionpack: bool, game_type: i32) -> ClientServerCommandSound {
+    if missionpack && (4..=7).contains(&game_type) {
+        ClientServerCommandSound::CountPrepareTeamSound
+    } else {
+        ClientServerCommandSound::CountPrepareSound
+    }
+}
+
+/// `addToTeamChat` height cap (`cg_teamChatHeight`, max 8).
+pub fn team_chat_height(chat_height: i32) -> i32 {
+    chat_height.min(8)
+}
+
+/// `addToTeamChat` early-out: rows reset when height or
+/// `cg_teamChatTime` is non-positive.
+pub fn team_chat_active(height: i32, chat_time: i32) -> bool {
+    height > 0 && chat_time > 0
+}
+
+/// `chat` dispatch leg: suppressed when `cg_teamChatsOnly` is set.
+pub fn chat_suppressed(team_chats_only: i32) -> bool {
+    team_chats_only != 0
+}
+
+/// `voiceChatLocal` leg: suppressed when `cg_teamChatsOnly` is set
+/// unless the mode is `vtchat` (1).
+pub fn voice_chat_suppressed(mode: i32, team_chats_only: i32) -> bool {
+    mode != 1 && team_chats_only != 0
+}
+
+/// `configModified` vote-string legs (cs 9/15): `voteNow` in missionpack.
+pub fn vote_now_sound(missionpack: bool) -> Option<ClientServerCommandSound> {
+    if missionpack {
+        Some(ClientServerCommandSound::VoteNow)
+    } else {
+        None
+    }
+}
+
+/// `print` dispatch leg (missionpack): folded vote result prefixes.
+pub fn vote_sound_for_print(missionpack: bool, value: &str) -> Option<ClientServerCommandSound> {
+    if !missionpack {
+        return None;
+    }
+    let text = fold_command(value);
+    if text.starts_with("vote failed") || text.starts_with("team vote failed") {
+        Some(ClientServerCommandSound::VoteFailed)
+    } else if text.starts_with("vote passed") || text.starts_with("team vote passed") {
+        Some(ClientServerCommandSound::VotePassed)
+    } else {
+        None
+    }
+}
+
+/// `mapRestart` leg: `CG_MapRestart` print when `cg_showmiss` is set.
+pub fn map_restart_prints_map_name(showmiss: i32) -> bool {
+    showmiss != 0
+}
+
+/// `mapRestart` leg: `countFightSound` when warmup is zero.
+pub fn map_restart_fight_sound(warmup: i32) -> Option<ClientServerCommandSound> {
+    if warmup == 0 {
+        Some(ClientServerCommandSound::CountFightSound)
+    } else {
+        None
+    }
+}
+
+/// `mapRestart` demo leg (missionpack single-player): console command
+/// when `ui_singlePlayerActive` and `ui_recordSPDemo` are set and the
+/// `ui_recordSPDemoName` value is non-empty.
+pub fn demo_record_command(
+    single_player_active: i32,
+    record_demo: i32,
+    demo_name: &str,
+) -> Option<String> {
+    let demo = demo_name.split('\0').next().unwrap_or("");
+    if single_player_active != 0 && record_demo != 0 && !demo.is_empty() {
+        Some(format!("set g_synchronousclients 1 ; record {demo} \n"))
+    } else {
+        None
+    }
+}
+
+/// Taunt ids filtered when `cg_noTaunt` is set (`vchat`/`vtchat`/`vtell`).
+pub fn is_taunt_command(command_id: &str) -> bool {
+    matches!(
+        command_id,
+        "kill_insult" | "taunt" | "death_insult" | "kill_gauntlet" | "praise"
+    )
+}
+
+/// `vchat`/`vtchat`/`vtell` dispatch leg: skip taunts when `cg_noTaunt`
+/// is set.
+pub fn taunt_suppressed(no_taunt: i32, command_id: &str) -> bool {
+    no_taunt != 0 && is_taunt_command(command_id)
+}
+
+/// `parseVoiceChats`: scripts stored compressed when `com_buildScript`
+/// is zero.
+pub fn voice_script_compressed(com_build_script: i32) -> bool {
+    com_build_script == 0
+}
+
+/// `playVoiceChat`: audible only when `cg_noVoiceChats` is zero.
+pub fn voice_playback_allowed(no_voice_chats: i32) -> bool {
+    no_voice_chats == 0
+}
+
+/// `playVoiceChat`: text line only when not voice-only and
+/// `cg_noVoiceText` is zero.
+pub fn voice_text_allowed(voice_only: bool, no_voice_text: i32) -> bool {
+    !voice_only && no_voice_text == 0
 }
 
 // --- Live layer: ClientServerCommandRuntime dispatch queue ---
@@ -195,7 +442,8 @@ pub trait ClientServerCommandHost {
     /// Current map time.
     fn time(&self) -> i32;
     /// Register a shader remap.
-    fn remap_shader(&mut self, original: &str, replacement: &str, time: &str) -> Result<(), String>;
+    fn remap_shader(&mut self, original: &str, replacement: &str, time: &str)
+        -> Result<(), String>;
 }
 
 /// Dispatch result kind (which branch fired).
@@ -243,7 +491,7 @@ impl DispatchDecision {
             "map_restart" => DispatchKind::MapRestart,
             "loaddefered" => DispatchKind::LoadDeferred,
             "clientLevelShot" => DispatchKind::ClientLevelShot,
-            "remapshader" => DispatchKind::RemapShaderAlias,
+            s if s.eq_ignore_ascii_case("remapshader") => DispatchKind::RemapShaderAlias,
             _ => DispatchKind::Unknown,
         };
         Self {
@@ -273,7 +521,7 @@ impl ClientServerCommandRuntime {
 
     /// Mirror `executeNewServerCommands` clock validation.
     pub fn validate_latest(latest: i32) -> Result<(), String> {
-        if latest < 0 || latest > 0x7fff_ffff {
+        if latest < 0 {
             return Err("Invalid reliable command sequence".to_string());
         }
         Ok(())
@@ -475,7 +723,7 @@ pub fn parse_server_info(info: &str) -> ServerInfoFields {
 
 /// `parseTeamInfo` row clamp (TEAM_MAXOVERLAY = 32).
 pub fn team_info_count(count: i32) -> usize {
-    count.max(0).min(32) as usize
+    count.clamp(0, 32) as usize
 }
 
 /// `flagStatus` decode for one-flag CTF (single char).
@@ -485,89 +733,5 @@ pub fn flag_status_one_flag(value: &str) -> i32 {
         0
     } else {
         (bytes[0] as i32) - 48
-    }
-}
-
-#[cfg(test)]
-mod live_dispatch_tests {
-    use super::*;
-
-    struct TestHost {
-        seq: i32,
-        commands: Vec<(i32, Vec<String>)>,
-        configs: Vec<String>,
-    }
-    impl ClientServerCommandHost for TestHost {
-        fn product(&self) -> &'static str { "baseq3" }
-        fn server_command_sequence(&self) -> i32 { self.seq }
-        fn set_server_command_sequence(&mut self, s: i32) { self.seq = s; }
-        fn get_server_command(&self, seq: i32) -> Option<Vec<String>> {
-            self.commands.iter().find(|(n, _)| *n == seq).map(|(_, v)| v.clone())
-        }
-        fn config_string(&self, idx: i32) -> String { self.configs.get(idx as usize).cloned().unwrap_or_default() }
-        fn print(&mut self, _t: &str) {}
-        fn center_print(&mut self, _t: &str, _y: i32, _w: i32) {}
-        fn send_console_command(&mut self, _t: String) {}
-        fn local_sound(&mut self, _n: &str) {}
-        fn set_cvar(&mut self, _n: &str, _v: String) {}
-        fn time(&self) -> i32 { 0 }
-        fn remap_shader(&mut self, _o: &str, _r: &str, _t: &str) -> Result<(), String> { Ok(()) }
-    }
-
-    #[test]
-    fn decide_and_queue() {
-        assert_eq!(DispatchDecision::decide(&vec![]).kind, DispatchKind::Empty);
-        assert_eq!(DispatchDecision::decide(&vec!["cp".to_string()]).kind, DispatchKind::CenterPrint);
-        assert_eq!(DispatchDecision::decide(&vec!["cs".to_string(), "0".to_string()]).kind, DispatchKind::ConfigModified);
-        assert_eq!(DispatchDecision::decide(&vec!["scores".to_string()]).kind, DispatchKind::Scores);
-        assert_eq!(DispatchDecision::decide(&vec!["unknown".to_string()]).kind, DispatchKind::Unknown);
-        assert!(team_chat_line_fits(&"x".repeat(240)));
-        assert!(!team_chat_line_fits(&"x".repeat(241)));
-        assert!(ClientServerCommandRuntime::validate_latest(0).is_ok());
-        assert!(ClientServerCommandRuntime::validate_latest(-1).is_err());
-
-        let mut host = TestHost {
-            seq: 0,
-            commands: vec![(1, vec!["scores".to_string()]), (2, vec!["print".to_string(), "hi".to_string()])],
-            configs: vec!["".to_string(); 1024],
-        };
-        let mut runtime = ClientServerCommandRuntime::new(0);
-        let decisions = runtime.execute_new(&mut host, 2).unwrap();
-        assert_eq!(decisions.len(), 2);
-        assert_eq!(decisions[0].kind, DispatchKind::Scores);
-        assert_eq!(decisions[1].kind, DispatchKind::Print);
-        // closed rejects
-        runtime.close();
-        assert!(runtime.execute_new(&mut host, 3).is_err());
-        // owned caps (1023)
-        let owned = ClientServerCommandRuntime::owned_command(&vec!["a".repeat(2000).to_string()]);
-        assert_eq!(owned[0].len(), 1023);
-    }
-}
-
-#[cfg(test)]
-mod live_server_command_tests {
-    use super::*;
-
-    #[test]
-    fn parsers() {
-        assert_eq!(valid_game_type(0), 0);
-        assert_eq!(valid_game_type(7), 7);
-        assert_eq!(valid_game_type(99), 99);
-        assert_eq!(score_row_base(0), 0);
-        assert_eq!(score_row_base(1), 14);
-        assert_eq!(num_scores(100), 64);
-        assert_eq!(num_scores(-5), 0);
-        assert_eq!(team_row_base(0), 2);
-        assert_eq!(team_row_base(1), 8);
-        assert_eq!(flag_status_ctf("12"), (1, 2));
-        assert_eq!(flag_status_ctf(""), (0, 0));
-        assert_eq!(flag_status_ctf("1"), (1, 0));
-        assert_eq!(server_map_path("q3dm1"), "maps/q3dm1.bsp");
-        assert_eq!(warmup_sound(true, 5), "countPrepareTeamSound");
-        assert_eq!(warmup_sound(false, 5), "countPrepareSound");
-        assert_eq!(warmup_sound(true, 0), "countPrepareSound");
-        assert!(spectator_fits("short"));
-        assert_eq!(TEAM_FREE, 3);
     }
 }

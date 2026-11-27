@@ -203,11 +203,14 @@ impl IdIndex {
         }
         let removed = self.entry_count - write;
         self.entry_count = write;
+        if self.buckets.is_empty() {
+            return removed;
+        }
         for b in self.buckets.iter_mut() {
             *b = NO_ENTRY;
         }
         let mask = self.buckets.len() - 1;
-        for entry in (0..self.entry_count).rev() {
+        for entry in 0..self.entry_count {
             let bucket = hash_of(self.keys[entry], self.discriminators[entry], mask);
             self.next_entry[entry] = self.buckets[bucket];
             self.buckets[bucket] = entry as i32;
@@ -234,30 +237,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reservation_and_lookup() {
+    fn retain_on_empty_index_does_not_underflow_and_preserves_order() {
+        let mut empty = IdIndex::new();
+        assert_eq!(empty.retain(|_, _, _| true), 0);
+
         let mut idx = IdIndex::new();
-        idx.reserve(4);
-        idx.insert(10, 1, 100);
-        idx.insert(10, 1, 101);
-        idx.insert(20, 2, 200);
-        assert_eq!(idx.count(), 3);
-        assert_eq!(idx.find(10, 1), 101);
-        assert_eq!(idx.find(20, 2), 200);
-        assert_eq!(idx.find(99, 9), -1);
-        let mut cur = idx.begin(10, 1);
-        assert_eq!(idx.next(&mut cur), 101);
-        assert_eq!(idx.next(&mut cur), 100);
-        assert_eq!(idx.next(&mut cur), -1);
+        idx.reserve(8);
+        idx.insert(7, 1, 10);
+        idx.insert(7, 1, 20);
+        idx.insert(7, 1, 30);
+        assert_eq!(idx.retain(|_, _, v| v != 20), 1);
+
+        let mut cursor = idx.begin(7, 1);
+        assert_eq!(idx.next(&mut cursor), 30);
+        assert_eq!(idx.next(&mut cursor), 10);
+        assert_eq!(idx.next(&mut cursor), -1);
     }
 
     #[test]
-    fn reserve_growth() {
-        let mut idx = IdIndex::new();
-        idx.reserve(2);
-        idx.insert(1, 0, 10);
-        idx.reserve(100);
-        idx.insert(2, 0, 20);
-        assert_eq!(idx.find(1, 0), 10);
-        assert_eq!(idx.find(2, 0), 20);
+    fn cleanup_stack_runs_in_reverse_on_drop() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let log = Rc::new(RefCell::new(Vec::new()));
+        {
+            let mut stack = crate::cleanup::CleanupStack::new();
+            let l1 = log.clone();
+            stack.push(move || l1.borrow_mut().push(1));
+            let l2 = log.clone();
+            stack.push(move || l2.borrow_mut().push(2));
+        }
+        assert_eq!(*log.borrow(), vec![2, 1]);
     }
 }

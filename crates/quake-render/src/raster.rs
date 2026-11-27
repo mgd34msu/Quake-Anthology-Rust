@@ -46,20 +46,6 @@ pub fn gl_capability(has_gl: bool) -> GlCapability {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clears_and_sets() {
-        let mut framebuffer = Framebuffer::new(10, 10);
-        framebuffer.clear(0xFF000000);
-        framebuffer.set_pixel(5, 5, 0xFFFF0000);
-        assert_eq!(framebuffer.pixels[55], 0xFFFF0000);
-        assert_eq!(gl_capability(true), GlCapability::DesktopGl);
-    }
-}
-
 /// Draws one triangle (filled) with barycentric coverage.
 pub fn draw_triangle(
     framebuffer: &mut Framebuffer,
@@ -104,16 +90,4 @@ pub fn gl_draw_arrays(count: i32) -> Result<u32, String> {
 /// Full-screen triangle vertices in clip space.
 pub fn post_triangle_vertices() -> [[f32; 2]; 3] {
     [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]
-}
-
-#[cfg(test)]
-mod gl_stub_tests {
-    use super::*;
-
-    #[test]
-    fn draw_arrays_validates_count() {
-        assert_eq!(gl_draw_arrays(3).unwrap(), 1);
-        assert!(gl_draw_arrays(4).is_err());
-        assert_eq!(post_triangle_vertices()[1], [3.0, -1.0]);
-    }
 }

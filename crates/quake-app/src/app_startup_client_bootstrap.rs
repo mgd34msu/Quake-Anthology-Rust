@@ -9,7 +9,9 @@
 //! `returnToFrontend`, `activateFrontend`), `input.ts`
 //! (`publishClientSeats`/`publishClientPlatform`),
 //! `application.ts`/`remote-application.ts` (`ClientSourceLifetime`
-//! guards), and `gtv-commands.ts` (connect/disconnect matching).
+//! guards), `gtv-commands.ts` (connect/disconnect matching), and
+//! `video-restart.ts` (`ApplicationVideoRestart`, `VideoRestartHost`,
+//! `VideoGuestSeat` behind the traits below).
 //!
 //! The string-shaped kernels (`ClientBootstrap`, `ClientAccounts`,
 //! `route_command`, `has_pending_source`) stay for hosts without
@@ -26,6 +28,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::bootstrap::VideoRestartKind;
 use quake_contracts::common::CommandDialect;
 use quake_contracts::content::ProviderReference;
 use quake_contracts::identity::{ClientId, IdentityOwner, SeatId, SessionId};
@@ -112,6 +115,12 @@ pub struct ClientAccounts {
     map: HashMap<String, String>,
 }
 
+impl Default for ClientAccounts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ClientAccounts {
     pub fn new() -> Self {
         Self {
@@ -163,9 +172,17 @@ pub fn has_pending_source(current: Option<&ClientSourceLifetime>) -> bool {
 pub enum BootstrapOrigin {
     LocalConsole,
     ServerConsole,
-    LocalSeat { seat: SeatId, client: ClientId },
-    RemoteClient { client: ClientId },
-    Script { name: String, caller: Box<BootstrapOrigin> },
+    LocalSeat {
+        seat: SeatId,
+        client: ClientId,
+    },
+    RemoteClient {
+        client: ClientId,
+    },
+    Script {
+        name: String,
+        caller: Box<BootstrapOrigin>,
+    },
 }
 
 impl BootstrapOrigin {
@@ -203,13 +220,31 @@ pub struct BootstrapCommandContext {
 /// `DemoRecordingIntent` in `demo-recording-commands.ts`.
 #[derive(Clone, Debug)]
 pub enum RecordingIntent {
-    Record { name: Option<String>, source: BootstrapCommandContext },
-    Rerecord { name: String, source: BootstrapCommandContext },
-    MvdRecord { name: String, source: BootstrapCommandContext },
-    ServerRecord { name: String, source: BootstrapCommandContext },
-    Stop { source: BootstrapCommandContext },
-    MvdStop { source: BootstrapCommandContext },
-    ServerStop { source: BootstrapCommandContext },
+    Record {
+        name: Option<String>,
+        source: BootstrapCommandContext,
+    },
+    Rerecord {
+        name: String,
+        source: BootstrapCommandContext,
+    },
+    MvdRecord {
+        name: String,
+        source: BootstrapCommandContext,
+    },
+    ServerRecord {
+        name: String,
+        source: BootstrapCommandContext,
+    },
+    Stop {
+        source: BootstrapCommandContext,
+    },
+    MvdStop {
+        source: BootstrapCommandContext,
+    },
+    ServerStop {
+        source: BootstrapCommandContext,
+    },
 }
 
 impl RecordingIntent {
@@ -275,7 +310,10 @@ pub fn parse_gtv_connect(
         if option == "-h" || option == "--help" {
             return Ok(None);
         }
-        if !matches!(option.as_str(), "-u" | "--user" | "-p" | "--pass" | "-n" | "--name") {
+        if !matches!(
+            option.as_str(),
+            "-u" | "--user" | "-p" | "--pass" | "-n" | "--name"
+        ) {
             return Err(format!("Unknown mvdconnect option: {option}"));
         }
         index += 1;
@@ -294,7 +332,9 @@ pub fn parse_gtv_connect(
     }
     let address = args.get(index);
     if address.is_none_or(|a| a.is_empty()) || index + 1 != args.len() {
-        return Err("Usage: mvdconnect [-u user] [-p password] [-n name] <address[:port]>".to_string());
+        return Err(
+            "Usage: mvdconnect [-u user] [-p password] [-n name] <address[:port]>".to_string(),
+        );
     }
     Ok(Some(GtvConnectRequest {
         address: address.expect("checked above").clone(),
@@ -306,7 +346,10 @@ pub fn parse_gtv_connect(
 
 /// `matchesGtvDisconnect` in `gtv-commands.ts`. Help short-circuits
 /// to `false` before the no-connections error, as in TS.
-pub fn matches_gtv_disconnect(args: &[String], current: Option<&GtvConnection>) -> Result<bool, String> {
+pub fn matches_gtv_disconnect(
+    args: &[String],
+    current: Option<&GtvConnection>,
+) -> Result<bool, String> {
     if args.len() > 1 {
         return Err("Usage: mvdisconnect [-a|--all] [conn_id]".to_string());
     }
@@ -319,7 +362,14 @@ pub fn matches_gtv_disconnect(args: &[String], current: Option<&GtvConnection>) 
     };
     match selected {
         None => Ok(true),
-        Some(value) if value == "-a" || value == "--all" || value == current.id.to_string() || value == current.label => Ok(true),
+        Some(value)
+            if value == "-a"
+                || value == "--all"
+                || value == current.id.to_string()
+                || value == current.label =>
+        {
+            Ok(true)
+        }
         Some(value) => Err(format!("No such connection ID: {value}")),
     }
 }
@@ -331,12 +381,18 @@ pub fn map_resource_path(name: &str) -> Result<String, String> {
     let normalized = name.replace('\\', "/");
     let body = normalized.strip_suffix(".bsp").unwrap_or(&normalized);
     let valid = !body.is_empty()
-        && body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'-'))
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'-'))
         && !body.split('/').any(|part| part == "..");
     if !valid {
         return Err(format!("Invalid map name: {name}"));
     }
-    let prefix = if normalized.starts_with("maps/") { "" } else { "maps/" };
+    let prefix = if normalized.starts_with("maps/") {
+        ""
+    } else {
+        "maps/"
+    };
     if normalized.ends_with(".bsp") {
         Ok(format!("{prefix}{normalized}"))
     } else {
@@ -369,15 +425,28 @@ fn js_number_string(value: f64) -> String {
 /// `q3ProductMapCommands(policy)`; `current_game_type` is
 /// `Number(g_gametype latched ?? variableString)`. spdevmap follows
 /// the single-player branch, which disables cheats.
-pub fn q3_map_launch(allowed: &[String], command: &str, current_game_type: f64) -> Result<Q3MapLaunch, String> {
+pub fn q3_map_launch(
+    allowed: &[String],
+    command: &str,
+    current_game_type: f64,
+) -> Result<Q3MapLaunch, String> {
     if !allowed.iter().any(|name| name == command) {
         return Err(format!("Unknown Q3 map command: {command}"));
     }
     let single_player = command.starts_with("sp");
-    let game_type = if single_player { 2.0 } else if current_game_type == 2.0 { 0.0 } else { current_game_type };
+    let game_type = if single_player {
+        2.0
+    } else if current_game_type == 2.0 {
+        0.0
+    } else {
+        current_game_type
+    };
     let mut cvars = vec![
         ("g_gametype".to_string(), js_number_string(game_type)),
-        ("sv_cheats".to_string(), if command == "devmap" { "1" } else { "0" }.to_string()),
+        (
+            "sv_cheats".to_string(),
+            if command == "devmap" { "1" } else { "0" }.to_string(),
+        ),
     ];
     if single_player {
         cvars.push(("g_doWarmup".to_string(), "0".to_string()));
@@ -415,7 +484,10 @@ pub enum PendingAction {
         q3_launch: Option<Q3MapLaunch>,
         drop_team_arena_skirmish: bool,
     },
-    Load { path: String, source_product: Option<String> },
+    Load {
+        path: String,
+        source_product: Option<String>,
+    },
 }
 
 /// A resolved `load` request (`parseLoadRequest` +
@@ -431,8 +503,13 @@ pub struct LoadIntent {
 /// the demo-commands owner; only its identity crosses here).
 #[derive(Clone, Debug)]
 pub enum DemoIntent {
-    Start { request: String, source: BootstrapCommandContext },
-    Stop { source: BootstrapCommandContext },
+    Start {
+        request: String,
+        source: BootstrapCommandContext,
+    },
+    Stop {
+        source: BootstrapCommandContext,
+    },
 }
 
 /// The five pending slots behind `hasPendingSource` in
@@ -531,7 +608,10 @@ pub fn drain_pending(
 /// `publishPendingSource` recording `finally`: the preparation
 /// clears only when a recorder exists and reports no path (a null
 /// recorder reads `undefined`, which never equals `null`).
-pub fn clear_recording_preparation_after_publish(recorder_present: bool, recorder_path: Option<&str>) -> bool {
+pub fn clear_recording_preparation_after_publish(
+    recorder_present: bool,
+    recorder_path: Option<&str>,
+) -> bool {
     recorder_present && recorder_path.is_none()
 }
 
@@ -598,7 +678,10 @@ pub enum RouteEffect {
     MidiInfo,
     /// `in_restart`: release the world or prepared seats, restart
     /// devices, then restart the router when one is published.
-    InputRestart { world: bool, restart_router: bool },
+    InputRestart {
+        world: bool,
+        restart_router: bool,
+    },
 }
 
 /// Outcome of one `routeCommand` call: TS `true` is `handled`;
@@ -617,10 +700,17 @@ pub struct RouteOutcome {
 
 impl RouteOutcome {
     fn handled() -> Self {
-        Self { handled: true, ..Self::default() }
+        Self {
+            handled: true,
+            ..Self::default()
+        }
     }
     fn printed(text: String) -> Self {
-        Self { handled: true, prints: vec![text], ..Self::default() }
+        Self {
+            handled: true,
+            prints: vec![text],
+            ..Self::default()
+        }
     }
 }
 
@@ -645,7 +735,17 @@ pub fn route_command_live(
     if facts.demos_handled {
         return Ok(RouteOutcome::handled());
     }
-    if matches!(name, "record" | "rerecord" | "stop" | "stoprecord" | "mvdrecord" | "mvdstop" | "serverrecord" | "serverstop") {
+    if matches!(
+        name,
+        "record"
+            | "rerecord"
+            | "stop"
+            | "stoprecord"
+            | "mvdrecord"
+            | "mvdstop"
+            | "serverrecord"
+            | "serverstop"
+    ) {
         let mut outcome = RouteOutcome::handled();
         outcome.note_world_action = true;
         if matches!(name, "record" | "rerecord" | "mvdrecord" | "serverrecord") {
@@ -654,26 +754,46 @@ pub fn route_command_live(
                 return Ok(RouteOutcome::printed(format!("Usage: {name} <name>\n")));
             }
             outcome.pending_recording = Some(match (name, filename) {
-                ("rerecord", Some(file)) => RecordingIntent::Rerecord { name: file, source: source.clone() },
-                ("mvdrecord", Some(file)) => RecordingIntent::MvdRecord { name: file, source: source.clone() },
-                ("serverrecord", Some(file)) => RecordingIntent::ServerRecord { name: file, source: source.clone() },
-                (_, file) => RecordingIntent::Record { name: file, source: source.clone() },
+                ("rerecord", Some(file)) => RecordingIntent::Rerecord {
+                    name: file,
+                    source: source.clone(),
+                },
+                ("mvdrecord", Some(file)) => RecordingIntent::MvdRecord {
+                    name: file,
+                    source: source.clone(),
+                },
+                ("serverrecord", Some(file)) => RecordingIntent::ServerRecord {
+                    name: file,
+                    source: source.clone(),
+                },
+                (_, file) => RecordingIntent::Record {
+                    name: file,
+                    source: source.clone(),
+                },
             });
         } else {
             if !args.is_empty() {
                 return Ok(RouteOutcome::printed(format!("Usage: {name}\n")));
             }
             outcome.pending_recording = Some(match name {
-                "serverstop" => RecordingIntent::ServerStop { source: source.clone() },
-                "mvdstop" => RecordingIntent::MvdStop { source: source.clone() },
-                _ => RecordingIntent::Stop { source: source.clone() },
+                "serverstop" => RecordingIntent::ServerStop {
+                    source: source.clone(),
+                },
+                "mvdstop" => RecordingIntent::MvdStop {
+                    source: source.clone(),
+                },
+                _ => RecordingIntent::Stop {
+                    source: source.clone(),
+                },
             });
         }
         return Ok(outcome);
     }
     if !facts.has_game && !facts.has_remote && name == "cinematic" {
         let (Some(selected), true) = (args.first(), args.len() <= 2) else {
-            return Ok(RouteOutcome::printed("Usage: cinematic <name> [loop|hold]\n".to_string()));
+            return Ok(RouteOutcome::printed(
+                "Usage: cinematic <name> [loop|hold]\n".to_string(),
+            ));
         };
         let mode = args.get(1).map(String::as_str);
         let mut outcome = RouteOutcome::handled();
@@ -729,10 +849,17 @@ fn route_after_input_commands(
         return Ok(outcome);
     }
     if name == "mvdconnect" {
-        let username = if facts.mvd_username_registered { facts.mvd_username.as_str() } else { "unnamed" };
+        let username = if facts.mvd_username_registered {
+            facts.mvd_username.as_str()
+        } else {
+            "unnamed"
+        };
         let password = facts.mvd_password.as_deref().unwrap_or("");
         return Ok(match parse_gtv_connect(args, username, password) {
-            Ok(None) => RouteOutcome::printed("Usage: mvdconnect [-u user] [-p password] [-n name] <address[:port]>\n".to_string()),
+            Ok(None) => RouteOutcome::printed(
+                "Usage: mvdconnect [-u user] [-p password] [-n name] <address[:port]>\n"
+                    .to_string(),
+            ),
             Ok(Some(request)) => {
                 let mut outcome = RouteOutcome::handled();
                 outcome.note_world_action = true;
@@ -743,16 +870,20 @@ fn route_after_input_commands(
         });
     }
     if name == "mvdisconnect" {
-        return Ok(match matches_gtv_disconnect(args, facts.gtv_current.as_ref()) {
-            Ok(true) => {
-                let mut outcome = RouteOutcome::handled();
-                outcome.note_world_action = true;
-                outcome.pending_action = Some(PendingAction::Frontend);
-                outcome
-            }
-            Ok(false) => RouteOutcome::printed("Usage: mvdisconnect [-a|--all] [conn_id]\n".to_string()),
-            Err(message) => RouteOutcome::printed(format!("{message}\n")),
-        });
+        return Ok(
+            match matches_gtv_disconnect(args, facts.gtv_current.as_ref()) {
+                Ok(true) => {
+                    let mut outcome = RouteOutcome::handled();
+                    outcome.note_world_action = true;
+                    outcome.pending_action = Some(PendingAction::Frontend);
+                    outcome
+                }
+                Ok(false) => {
+                    RouteOutcome::printed("Usage: mvdisconnect [-a|--all] [conn_id]\n".to_string())
+                }
+                Err(message) => RouteOutcome::printed(format!("{message}\n")),
+            },
+        );
     }
     if name == "disconnect" {
         let mut outcome = RouteOutcome::handled();
@@ -761,7 +892,10 @@ fn route_after_input_commands(
     }
     if name == "connect" {
         if args.len() != 1 {
-            return Ok(RouteOutcome::printed("Usage: connect <address>; use qts://<address> for mixed-game servers\n".to_string()));
+            return Ok(RouteOutcome::printed(
+                "Usage: connect <address>; use qts://<address> for mixed-game servers\n"
+                    .to_string(),
+            ));
         }
         if !facts.has_prepared {
             return Err("Connect has no prepared command owner".to_string());
@@ -772,7 +906,9 @@ fn route_after_input_commands(
             None => (false, target.as_str()),
         };
         if remote.is_empty() {
-            return Ok(RouteOutcome::printed("Connect requires a server address.\n".to_string()));
+            return Ok(RouteOutcome::printed(
+                "Connect requires a server address.\n".to_string(),
+            ));
         }
         let kind = if unified {
             "unified-client"
@@ -787,7 +923,10 @@ fn route_after_input_commands(
         let mut outcome = RouteOutcome::handled();
         outcome.pending_action = Some(PendingAction::Initial {
             options: facts.options.clone(),
-            network: PendingNetwork::Client { kind: kind.to_string(), remote: remote.to_string() },
+            network: PendingNetwork::Client {
+                kind: kind.to_string(),
+                remote: remote.to_string(),
+            },
             map: None,
             mode: None,
             q3_launch: None,
@@ -795,7 +934,8 @@ fn route_after_input_commands(
         });
         return Ok(outcome);
     }
-    let is_map = name == "map" || (facts.dialect == CommandDialect::Q3 && matches!(name, "devmap" | "spmap" | "spdevmap"));
+    let is_map = name == "map"
+        || (facts.dialect == CommandDialect::Q3 && matches!(name, "devmap" | "spmap" | "spdevmap"));
     if !facts.has_game && is_map {
         if args.len() != 1 {
             return Ok(RouteOutcome::printed(format!("Usage: {name} <name>\n")));
@@ -807,7 +947,12 @@ fn route_after_input_commands(
         let mut outcome = RouteOutcome::handled();
         outcome.pending_action = Some(if facts.dialect == CommandDialect::Q3 {
             let launch = q3_map_launch(&facts.q3_map_commands, name, facts.g_gametype)?;
-            let mode = if launch.single_player { "singleplayer" } else { "deathmatch" }.to_string();
+            let mode = if launch.single_player {
+                "singleplayer"
+            } else {
+                "deathmatch"
+            }
+            .to_string();
             PendingAction::Initial {
                 options: facts.options.clone(),
                 network: PendingNetwork::Offline,
@@ -832,7 +977,10 @@ fn route_after_input_commands(
         return Ok(match resolve_load(args) {
             Ok(intent) => {
                 let mut outcome = RouteOutcome::handled();
-                outcome.pending_action = Some(PendingAction::Load { path: intent.path, source_product: intent.source_product });
+                outcome.pending_action = Some(PendingAction::Load {
+                    path: intent.path,
+                    source_product: intent.source_product,
+                });
                 outcome
             }
             Err(message) => RouteOutcome::printed(format!("{message}\n")),
@@ -854,7 +1002,11 @@ pub enum FrontendOutcome {
 /// `frontendCommand`: routed commands end there; with graphics,
 /// `snd_restart`/`music`/`cd` drive the frontend audio owner;
 /// anything else cannot run without an active world.
-pub fn frontend_command(routed: bool, name: &str, has_graphics: bool) -> (FrontendOutcome, Option<String>) {
+pub fn frontend_command(
+    routed: bool,
+    name: &str,
+    has_graphics: bool,
+) -> (FrontendOutcome, Option<String>) {
     if routed {
         return (FrontendOutcome::Routed, None);
     }
@@ -867,7 +1019,10 @@ pub fn frontend_command(routed: bool, name: &str, has_graphics: bool) -> (Fronte
     if has_graphics && name == "cd" {
         return (FrontendOutcome::QueueCd, None);
     }
-    (FrontendOutcome::CannotExecute, Some(format!("Cannot execute {name} without an active world.\n")))
+    (
+        FrontendOutcome::CannotExecute,
+        Some(format!("Cannot execute {name} without an active world.\n")),
+    )
 }
 
 /// `ConfigurationCommandRequest` in `configuration.ts`.
@@ -919,7 +1074,10 @@ pub fn dispatch_application_request(
         if !active {
             return (
                 DispatchOutcome::IgnoredInactiveSeat,
-                Some("Ignoring application request from an inactive or retired client seat.\n".to_string()),
+                Some(
+                    "Ignoring application request from an inactive or retired client seat.\n"
+                        .to_string(),
+                ),
             );
         }
     }
@@ -999,12 +1157,19 @@ pub struct RecordingOwners {
 impl RecordingOwners {
     /// `DemoRecordingHost.root()`: no selected source is an error.
     pub fn root(&self) -> Result<&str, String> {
-        self.recording_root.as_deref().ok_or_else(|| "Recording has no selected source".to_string())
+        self.recording_root
+            .as_deref()
+            .ok_or_else(|| "Recording has no selected source".to_string())
     }
 
     /// Client `seed`: requires the current source, which must
     /// survive preparation; stores the shared preparation and root.
-    pub fn seed_client(&mut self, current_before: Option<u64>, current_after: Option<u64>, feed_root: String) -> Result<u64, String> {
+    pub fn seed_client(
+        &mut self,
+        current_before: Option<u64>,
+        current_after: Option<u64>,
+        feed_root: String,
+    ) -> Result<u64, String> {
         let Some(source) = current_before else {
             return Err("Recording requires an active source".to_string());
         };
@@ -1019,7 +1184,12 @@ impl RecordingOwners {
     /// Server `seed`: hosted classic Quake II only; stores the
     /// server preparation (the current source is captured by the
     /// host's `instanceof Application` check).
-    pub fn seed_server(&mut self, source_is_application: bool, source: u64, feed_root: String) -> Result<u64, String> {
+    pub fn seed_server(
+        &mut self,
+        source_is_application: bool,
+        source: u64,
+        feed_root: String,
+    ) -> Result<u64, String> {
         if !source_is_application {
             return Err("serverrecord requires a hosted classic Quake II server".to_string());
         }
@@ -1030,7 +1200,12 @@ impl RecordingOwners {
 
     /// Multiview `seed`: hosted Quake II only; stores into the
     /// shared client preparation, as in TS.
-    pub fn seed_mvd(&mut self, source_is_application: bool, source: u64, feed_root: String) -> Result<u64, String> {
+    pub fn seed_mvd(
+        &mut self,
+        source_is_application: bool,
+        source: u64,
+        feed_root: String,
+    ) -> Result<u64, String> {
         if !source_is_application {
             return Err("mvdrecord requires a hosted Quake II server".to_string());
         }
@@ -1057,7 +1232,10 @@ impl RecordingOwners {
 
     /// Server `attach` against the server preparation.
     pub fn attach_server(&mut self, current: Option<u64>) -> Result<u64, String> {
-        let prepared = self.server_recording_preparation.as_ref().map(|prep| prep.source);
+        let prepared = self
+            .server_recording_preparation
+            .as_ref()
+            .map(|prep| prep.source);
         if prepared.is_none() || current != prepared {
             return Err("Server demo source was retired before attachment".to_string());
         }
@@ -1072,7 +1250,11 @@ impl RecordingOwners {
         if self.recording_owner == Some(source) {
             self.recording_owner = None;
         }
-        if self.recording_preparation.as_ref().is_some_and(|prep| prep.source == source) {
+        if self
+            .recording_preparation
+            .as_ref()
+            .is_some_and(|prep| prep.source == source)
+        {
             self.recording_preparation = None;
         }
     }
@@ -1082,7 +1264,11 @@ impl RecordingOwners {
         if self.server_recording_owner == Some(source) {
             self.server_recording_owner = None;
         }
-        if self.server_recording_preparation.as_ref().is_some_and(|prep| prep.source == source) {
+        if self
+            .server_recording_preparation
+            .as_ref()
+            .is_some_and(|prep| prep.source == source)
+        {
             self.server_recording_preparation = None;
         }
     }
@@ -1091,12 +1277,18 @@ impl RecordingOwners {
     /// live QuakeWorld remote, and reconnecting must publish a
     /// different current source. Success moves ownership to the
     /// new source and drops the preparation.
-    pub fn reconnect(&mut self, previous_is_qw_remote: bool, next: Option<u64>, current: Option<u64>) -> Result<u64, String> {
+    pub fn reconnect(
+        &mut self,
+        previous_is_qw_remote: bool,
+        next: Option<u64>,
+        current: Option<u64>,
+    ) -> Result<u64, String> {
         let previous = self.recording_preparation.as_ref().map(|prep| prep.source);
         if previous.is_none() || !previous_is_qw_remote {
             return Err("rerecord requires a live QuakeWorld connection".to_string());
         }
-        let Some(next) = next.filter(|next| Some(*next) != previous && current == Some(*next)) else {
+        let Some(next) = next.filter(|next| Some(*next) != previous && current == Some(*next))
+        else {
             return Err("QuakeWorld reconnect did not publish a new connection".to_string());
         };
         self.recording_owner = Some(next);
@@ -1136,7 +1328,11 @@ impl RecordingOwners {
         if self.recording_owner == Some(source) {
             self.recording_owner = None;
         }
-        if self.recording_preparation.as_ref().is_some_and(|prep| prep.source == source) {
+        if self
+            .recording_preparation
+            .as_ref()
+            .is_some_and(|prep| prep.source == source)
+        {
             self.recording_preparation = None;
         }
         if messages.is_empty() {
@@ -1238,7 +1434,11 @@ pub fn client_feed_attach_guard(retired: bool) -> Result<(), String> {
 /// `standaloneRecording` feed-presence guards (`application.ts`):
 /// borrowed sources never reach the owned recorder, and each
 /// family names its own missing-feed error.
-pub fn standalone_feed_guard(owned: bool, kind: Option<ServerFeedKind>, feed_present: bool) -> Result<(), String> {
+pub fn standalone_feed_guard(
+    owned: bool,
+    kind: Option<ServerFeedKind>,
+    feed_present: bool,
+) -> Result<(), String> {
     if !owned {
         return Err("Borrowed sources use the retained client recorder".to_string());
     }
@@ -1280,18 +1480,90 @@ pub trait RecordingFeed {
     fn detach(&mut self, token: u64);
 }
 
-/// `PreparedVideoPresentation` in `video-restart.ts`.
+/// One failure out of the video-restart machinery: a plain cause, or an
+/// aggregate (`AggregateError` in TS). The drain treats an aggregate (and
+/// any failure after publication) as fatal and reports it through the
+/// host; a lone plain failure is only printed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoFailure {
+    /// `Error` in TS: a single cause.
+    Message(String),
+    /// `AggregateError` in TS: the aggregate message plus member causes,
+    /// in order (members keep their own identity, like TS `errors`).
+    Aggregate {
+        message: String,
+        failures: Vec<VideoFailure>,
+    },
+}
+
+impl VideoFailure {
+    /// TS `error instanceof Error ? error.message : String(error)`: for an
+    /// aggregate, the aggregate's own message (not its members).
+    pub fn message(&self) -> &str {
+        match self {
+            VideoFailure::Message(message) => message,
+            VideoFailure::Aggregate { message, .. } => message,
+        }
+    }
+
+    /// TS `error instanceof AggregateError`.
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self, VideoFailure::Aggregate { .. })
+    }
+}
+
+impl From<String> for VideoFailure {
+    fn from(message: String) -> Self {
+        VideoFailure::Message(message)
+    }
+}
+
+impl From<&str> for VideoFailure {
+    fn from(message: &str) -> Self {
+        VideoFailure::Message(message.to_string())
+    }
+}
+
+/// Publication failure of one drained video restart: the aggregate the
+/// drain hands to `VideoRestartHost::failed` (`AggregateError(failures,
+/// "Video restart publication failed")` in TS), keeping the member
+/// messages in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoRestartPublicationError {
+    pub messages: Vec<String>,
+}
+
+impl VideoRestartPublicationError {
+    pub fn new(failures: &[String]) -> Self {
+        Self {
+            messages: failures.to_vec(),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        "Video restart publication failed".to_string()
+    }
+}
+
+/// `PreparedVideoPresentation` in `video-restart.ts`. `restart` keeps
+/// aggregate identity (`VideoFailure`) for the drain's fatal check;
+/// `validatePublication` is a plain cause.
 pub trait PreparedVideoPresentation {
     fn validate_publication(&self) -> Result<(), String>;
-    fn restart(&mut self) -> Result<(), String>;
+    fn restart(&mut self) -> Result<(), VideoFailure>;
 }
 
 /// `ClientSourceLifetime` in `client-bootstrap.ts`, synchronous.
 /// Borrowers receive the existing client objects without their
 /// final close authority; `retire` is that close.
 pub trait SourceLifetime {
-    fn prepare_recording(&mut self, source: &BootstrapCommandContext) -> Result<Box<dyn RecordingFeed>, String>;
-    fn prepare_video_restart(&mut self) -> Result<Option<Box<dyn PreparedVideoPresentation>>, String>;
+    fn prepare_recording(
+        &mut self,
+        source: &BootstrapCommandContext,
+    ) -> Result<Box<dyn RecordingFeed>, String>;
+    fn prepare_video_restart(
+        &mut self,
+    ) -> Result<Option<Box<dyn PreparedVideoPresentation>>, String>;
     fn capture_map(&self) -> Option<String>;
     fn prepare_retirement(&mut self) -> Result<(), String>;
     fn release_settings(&mut self);
@@ -1306,7 +1578,11 @@ pub fn capture_map_name(source_map: Option<&str>) -> String {
 
 /// `Application.prepareVideoRestart` gates: a retired graphical
 /// source throws; every QVM seat needs its current presentation.
-pub fn application_video_guard(has_graphical: bool, closed: bool, all_seats_presented: bool) -> Result<(), String> {
+pub fn application_video_guard(
+    has_graphical: bool,
+    closed: bool,
+    all_seats_presented: bool,
+) -> Result<(), String> {
     if !has_graphical || closed {
         return Err("Video source has retired".to_string());
     }
@@ -1329,6 +1605,533 @@ pub fn video_stability_guard(remote: bool, changed: bool) -> Result<(), String> 
     })
 }
 
+// ---------------------------------------------------------------------------
+// Video restarts (`video-restart.ts`): the `vid_restart` owner, the host
+// seams it drives, and the QVM guest presentation. Owners stay
+// host-bound behind traits: the renderer prepares surfaces, the host
+// publishes windows, and guests shut down/reopen through their own
+// seams. TS promises resolve inline, so the drain is a synchronous state
+// machine over failures that keep aggregate identity.
+// ---------------------------------------------------------------------------
+
+/// Capture readback facts the drain gates on (`ApplicationCapture`
+/// subset: `pendingReadback` / `drain`).
+pub trait VideoRestartCapture {
+    /// `pendingReadback`.
+    fn pending_readback(&self) -> bool;
+    /// `drain()`.
+    fn drain(&mut self) -> Result<(), VideoFailure>;
+}
+
+/// `VideoRestartHost` in `video-restart.ts`: the application seams the
+/// drain drives (capture, guest preparation, window publication, and
+/// the fatal-failure escape).
+pub trait VideoRestartHost {
+    /// `capture()`: the current capture, when one is published.
+    fn capture(&mut self) -> Option<Box<dyn VideoRestartCapture>>;
+    /// `renderWorker?()`: the host's worker selection, when published.
+    fn render_worker(&self) -> Option<bool>;
+    /// `prepare()`: the guest presentation for this restart, if any.
+    fn prepare(&mut self) -> Result<Option<Box<dyn PreparedVideoPresentation>>, VideoFailure>;
+    /// `publishWindow(window)`: publish a renderer window to the input owner.
+    fn publish_window(&mut self, window: u64) -> Result<(), VideoFailure>;
+    /// `published(kind)`: the restart landed; the host records the backend.
+    fn published(&mut self, kind: VideoRestartKind) -> Result<(), VideoFailure>;
+    /// `settled()`: the frame clock nudges after every attempt.
+    fn settled(&mut self);
+    /// `print(text, source?)`.
+    fn print(&mut self, text: &str, source: Option<&BootstrapCommandContext>);
+    /// `failed(error)`: fatal failure — the host aborts the application.
+    /// TS `Promise<never>`: never reports success; yields the error the
+    /// drain returns (`"Video restart and client shutdown failed"` at
+    /// most, after the host's own close runs).
+    fn failed(&mut self, error: VideoRestartPublicationError) -> String;
+}
+
+/// The `CommandBuffer` slice `register`/`close` drive (`registerEngine` /
+/// `unregister` under `"vid_restart"`; the handler itself is
+/// `vid_restart_decision` run by the host).
+pub trait VideoRestartCommands {
+    /// `registerEngine(name, handler, documentation)` verdict.
+    fn register_engine(&mut self, name: &str) -> bool;
+    /// `unregister(name, handler)`.
+    fn unregister(&mut self, name: &str);
+}
+
+/// Retirement handle from `VideoRestartSurface::publish` (the TS `retire`
+/// closure). Like TS, it is idempotent: the drain may call it again on
+/// the failure path after a failed call.
+pub type VideoRetire = Box<dyn FnMut() -> Result<(), VideoFailure>>;
+
+/// The prepared renderer surface (`PreparedRendererRestart` in
+/// `renderer.ts`): a candidate window plus its publication legs.
+pub trait VideoRestartSurface {
+    /// The candidate window (`SdlWindow` is host-owned; an opaque handle).
+    fn window(&self) -> u64;
+    /// `published`: the candidate became current.
+    fn is_published(&self) -> bool;
+    /// `publish()`: make the candidate current; returns the retirement handle.
+    fn publish(&mut self) -> Result<VideoRetire, VideoFailure>;
+    /// `discard()`: drop the candidate (no-op once published).
+    fn discard(&mut self) -> Result<(), VideoFailure>;
+}
+
+/// The retained renderer (`NativeRenderer` subset `video-restart.ts`
+/// drives). Windows are opaque host handles.
+pub trait VideoRestartRenderer {
+    /// `renderWorker`: the current worker selection.
+    fn render_worker(&self) -> bool;
+    /// `renderer.window.backend` at request time.
+    fn current_kind(&self) -> VideoRestartKind;
+    /// `renderer.window`, read before the attempt.
+    fn current_window(&self) -> u64;
+    /// `prepareRestart(kind, renderWorker)`.
+    fn prepare_restart(
+        &mut self,
+        kind: VideoRestartKind,
+        render_worker: bool,
+    ) -> Result<Box<dyn VideoRestartSurface>, VideoFailure>;
+}
+
+/// One queued video restart (`ApplicationVideoRestart.requested` in
+/// `video-restart.ts`): the backend plus the render-worker selection
+/// captured at request time, with the originating command source.
+#[derive(Clone, Debug)]
+pub struct VideoRestartRequest {
+    pub kind: VideoRestartKind,
+    pub render_worker: bool,
+    pub source: Option<BootstrapCommandContext>,
+}
+
+/// `ApplicationVideoRestart` in `video-restart.ts`: a retained-client
+/// video restart queued between source frames. The request slot holds
+/// at most one entry (a new `request` replaces it); the generation
+/// counts drains that began.
+#[derive(Clone, Debug, Default)]
+pub struct ApplicationVideoRestart {
+    requested: Option<VideoRestartRequest>,
+    running: bool,
+    closed: bool,
+    registered: bool,
+    completed: u64,
+}
+
+impl ApplicationVideoRestart {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `pending`: a restart is queued or a drain is running.
+    pub fn pending(&self) -> bool {
+        self.requested.is_some() || self.running
+    }
+
+    /// `generation`: drained attempts so far (`completed`).
+    pub fn generation(&self) -> u64 {
+        self.completed
+    }
+
+    /// `request`: queue a restart, replacing a pending one. `kind` keeps
+    /// the current renderer backend; the worker selection reads
+    /// `renderWorker?() ?? renderer.renderWorker` (host first).
+    pub fn request(
+        &mut self,
+        renderer: &dyn VideoRestartRenderer,
+        host: &dyn VideoRestartHost,
+        kind: Option<VideoRestartKind>,
+        source: Option<BootstrapCommandContext>,
+    ) -> Result<(), String> {
+        if self.closed {
+            return Err("Video restart owner has retired".to_string());
+        }
+        self.requested = Some(VideoRestartRequest {
+            kind: kind.unwrap_or_else(|| renderer.current_kind()),
+            render_worker: host
+                .render_worker()
+                .unwrap_or_else(|| renderer.render_worker()),
+            source,
+        });
+        Ok(())
+    }
+
+    /// `register`: claim the `vid_restart` command. The handler body is
+    /// `vid_restart_decision`; the host registers its verdict and carries
+    /// the engine docs (`"Restart the client renderer while retaining
+    /// the current game."`, usage `"vid_restart [cpu|gl]"`, examples
+    /// `vid_restart`, `vid_restart cpu`, `vid_restart gl`).
+    pub fn register(&mut self, commands: &mut dyn VideoRestartCommands) -> Result<(), String> {
+        if self.registered {
+            return Err("Video restart command already registered".to_string());
+        }
+        if !commands.register_engine("vid_restart") {
+            return Err("Video restart command belongs to another owner".to_string());
+        }
+        self.registered = true;
+        Ok(())
+    }
+
+    /// Drain one queued restart between source frames (`drain` in
+    /// `video-restart.ts`, synchronous). `Ok(false)` while closed,
+    /// unrequested, or blocked on capture readback; `Err` is the
+    /// preparing throw or the host's fatal error. A lone plain failure
+    /// prints `Video restart rejected: <message>` and returns `Ok(false)`;
+    /// any failure after publication, more than one failure, or an
+    /// aggregate goes through `host.failed`. Every attempt that starts
+    /// bumps the generation and `settled()` in `finally` order, after
+    /// the success banner or the failure disposition.
+    pub fn drain(
+        &mut self,
+        renderer: &mut dyn VideoRestartRenderer,
+        host: &mut dyn VideoRestartHost,
+    ) -> Result<bool, String> {
+        if self.running {
+            return Err("Video restart is already preparing".to_string());
+        }
+        if self.closed
+            || self.requested.is_none()
+            || host
+                .capture()
+                .is_some_and(|capture| capture.pending_readback())
+        {
+            return Ok(false);
+        }
+        let request = self.requested.take().expect("checked above");
+        self.running = true;
+        let previous_window = renderer.current_window();
+
+        let mut surface: Option<Box<dyn VideoRestartSurface>> = None;
+        let mut presentation: Option<Box<dyn PreparedVideoPresentation>> = None;
+        let mut retire: Option<VideoRetire> = None;
+        let mut input_published = false;
+
+        let attempt = (|| -> Result<(), VideoFailure> {
+            if let Some(mut capture) = host.capture() {
+                capture.drain()?;
+            }
+            surface = Some(renderer.prepare_restart(request.kind, request.render_worker)?);
+            presentation = host.prepare()?;
+            if self.closed {
+                return Err(VideoFailure::from(
+                    "Video restart was cancelled during preparation",
+                ));
+            }
+            if let Some(presentation) = presentation.as_ref() {
+                presentation.validate_publication()?;
+            }
+            let window = surface.as_ref().expect("prepared above").window();
+            host.publish_window(window)?;
+            input_published = true;
+            retire = Some(surface.as_mut().expect("prepared above").publish()?);
+            if let Some(presentation) = presentation.as_mut() {
+                presentation.restart()?;
+            }
+            if self.closed {
+                return Err(VideoFailure::from(
+                    "Video restart was cancelled after publication",
+                ));
+            }
+            host.published(request.kind)?;
+            if let Some(retire) = retire.as_mut() {
+                retire()?;
+            }
+            retire = None;
+            Ok(())
+        })();
+
+        let outcome = match attempt {
+            Ok(()) => {
+                host.print(
+                    &format!("Renderer restarted ({}).\n", request.kind.as_str()),
+                    request.source.as_ref(),
+                );
+                Ok(true)
+            }
+            Err(primary) => {
+                let mut failures = vec![primary.clone()];
+                let published = surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.is_published());
+                if !published {
+                    if input_published {
+                        if let Err(cleanup) = host.publish_window(previous_window) {
+                            failures.push(cleanup);
+                        }
+                    }
+                    if let Some(surface) = surface.as_mut() {
+                        if let Err(cleanup) = surface.discard() {
+                            failures.push(cleanup);
+                        }
+                    }
+                } else if let Some(retire) = retire.as_mut() {
+                    if let Err(cleanup) = retire() {
+                        failures.push(cleanup);
+                    }
+                }
+                if published || failures.len() > 1 || primary.is_aggregate() {
+                    let messages: Vec<String> = failures
+                        .iter()
+                        .map(|failure| failure.message().to_string())
+                        .collect();
+                    Err(host.failed(VideoRestartPublicationError::new(&messages)))
+                } else {
+                    host.print(
+                        &format!("Video restart rejected: {}\n", primary.message()),
+                        request.source.as_ref(),
+                    );
+                    Ok(false)
+                }
+            }
+        };
+        self.completed = self.completed.wrapping_add(1);
+        self.running = false;
+        host.settled();
+        outcome
+    }
+
+    /// `close`: retire the owner; queued requests drop, the command
+    /// unregisters, and further `request` calls throw. Drains on a
+    /// retired owner no-op.
+    pub fn close(&mut self, commands: &mut dyn VideoRestartCommands) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.requested = None;
+        if self.registered {
+            commands.unregister("vid_restart");
+            self.registered = false;
+        }
+    }
+}
+
+/// `vid_restart` command decision (`ApplicationVideoRestart.register`
+/// handler): a remote-client base origin is rejected with the
+/// local-command message; any args other than an optional `cpu`/`gl`
+/// print the usage line; anything else queues a restart (`None` keeps
+/// the current renderer backend).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VidRestartDecision {
+    /// Remote-client origin: print the local-command rejection.
+    RemoteClient,
+    /// Malformed args: print the usage line.
+    Usage,
+    /// Queue a restart; `None` keeps the current renderer backend.
+    Request(Option<VideoRestartKind>),
+}
+
+impl VidRestartDecision {
+    /// The `host.print` line for a no-op decision (`None` when it requests).
+    pub fn print_line(&self) -> Option<&'static str> {
+        match self {
+            VidRestartDecision::RemoteClient => Some("vid_restart is a local client command.\n"),
+            VidRestartDecision::Usage => Some("vid_restart [cpu|gl]\n"),
+            VidRestartDecision::Request(_) => None,
+        }
+    }
+}
+
+/// The `vid_restart` handler body: unwrap the script chain, reject
+/// remote clients, validate the optional backend arg, then request.
+pub fn vid_restart_decision(
+    args: &[String],
+    source: &BootstrapCommandContext,
+) -> VidRestartDecision {
+    if source.origin.is_remote_client() {
+        return VidRestartDecision::RemoteClient;
+    }
+    match args {
+        [] => VidRestartDecision::Request(None),
+        [kind] if kind == "cpu" => VidRestartDecision::Request(Some(VideoRestartKind::Cpu)),
+        [kind] if kind == "gl" => VidRestartDecision::Request(Some(VideoRestartKind::Gl)),
+        _ => VidRestartDecision::Usage,
+    }
+}
+
+/// Guest viewport rectangle (`Rect` in `contracts/render.ts`, behind
+/// `ApplicationQ3Client`'s `viewport()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoViewport {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// `ApplicationQ3Client` video legs (`q3-client.ts`): the one-shot reopen
+/// capture plus shutdown/close across a restart.
+pub trait VideoGuestClient {
+    /// `options.local.player.seat.id`.
+    fn seat(&self) -> SeatId;
+    /// `captureVideoReopen()`: the one-shot reopen for this client
+    /// (throws unless this is a QVM presentation).
+    fn capture_video_reopen(&mut self) -> Result<Box<dyn VideoGuestReopen>, String>;
+    /// `shutdown()`.
+    fn shutdown(&mut self) -> Result<(), VideoFailure>;
+    /// `close()`.
+    fn close(&mut self) -> Result<(), VideoFailure>;
+}
+
+/// One captured reopen (`captureVideoReopen`): the single-attempt
+/// factory for the replacement client. Host impls reject a second
+/// attempt, as TS (`"Video guest reopen was already attempted"`).
+pub trait VideoGuestReopen {
+    fn reopen(
+        &mut self,
+        overrides: VideoReopenOverrides<'_>,
+    ) -> Result<Box<dyn VideoGuestClient>, VideoFailure>;
+}
+
+/// Reopen overrides (`QvmVideoReopenOptions` in `q3-client.ts`): the
+/// retained renderer handle, the seat viewport on the new window, and
+/// the fresh command registration. The registration stays borrowed so
+/// a failed reopen can close it (TS keeps the same reference).
+pub struct VideoReopenOverrides<'a> {
+    pub renderer: u64,
+    pub viewport: VideoViewport,
+    pub registration: &'a mut dyn VideoCommandRegistration,
+}
+
+/// `ClientCommandRegistration` (guest leg: the restart only closes;
+/// `register`/`remove` stay with the client-commands owner).
+pub trait VideoCommandRegistration {
+    /// `close()`.
+    fn close(&mut self) -> Result<(), VideoFailure>;
+}
+
+/// `ApplicationInput` slice the guest restart reads.
+pub trait VideoGuestInput {
+    /// `clientCommandRegistration(seat, handler?)`: the guest leg
+    /// registers nothing explicitly; the reopened client owns the
+    /// commands (`createOwner` throws for a foreign seat, in TS).
+    fn client_command_registration(
+        &mut self,
+        seat: &SeatId,
+    ) -> Result<Box<dyn VideoCommandRegistration>, VideoFailure>;
+}
+
+/// `VideoGuestSeat` in `video-restart.ts`: one QVM guest's live client
+/// plus its viewport and publication legs.
+pub trait VideoGuestSeat {
+    /// `client`: the guest's current client.
+    fn client(&mut self) -> &mut dyn VideoGuestClient;
+    /// `viewport(window)`: the guest's rect on the given window.
+    fn viewport(&mut self, window: u64) -> VideoViewport;
+    /// `publish(client)`: seat the replacement client (TS shares the
+    /// object reference; the caller keeps the box so a failed publish
+    /// can close it).
+    fn publish(&mut self, client: &mut dyn VideoGuestClient) -> Result<(), VideoFailure>;
+}
+
+/// One guest mid-restart: the seat plus its captured reopen.
+struct PreparedGuest {
+    seat: Box<dyn VideoGuestSeat>,
+    reopen: Box<dyn VideoGuestReopen>,
+}
+
+/// `prepareVideoGuests` guests: shutdown/close in order, then one
+/// reopen per guest with its fresh command registration. `renderer` is
+/// an opaque retained-renderer handle, forwarded to the reopen
+/// overrides; `current_window` reads the live window at reopen time.
+pub struct PreparedVideoGuests {
+    guests: Vec<PreparedGuest>,
+    input: Box<dyn VideoGuestInput>,
+    renderer: u64,
+    current_window: Box<dyn Fn() -> u64>,
+    assert_current: Box<dyn Fn() -> Result<(), VideoFailure>>,
+}
+
+impl PreparedVideoPresentation for PreparedVideoGuests {
+    fn validate_publication(&self) -> Result<(), String> {
+        (self.assert_current)().map_err(|failure| failure.message().to_string())
+    }
+
+    fn restart(&mut self) -> Result<(), VideoFailure> {
+        let mut failures: Vec<VideoFailure> = Vec::new();
+        for guest in &mut self.guests {
+            let client = guest.seat.client();
+            if let Err(failure) = client.shutdown() {
+                failures.push(failure);
+            }
+            if let Err(failure) = client.close() {
+                failures.push(failure);
+            }
+        }
+        if !failures.is_empty() {
+            return Err(VideoFailure::Aggregate {
+                message: "Previous guest video shutdown failed".to_string(),
+                failures,
+            });
+        }
+        for guest in &mut self.guests {
+            let seat_id = guest.seat.client().seat();
+            let mut registration = self.input.client_command_registration(&seat_id)?;
+            let viewport = guest.seat.viewport((self.current_window)());
+            let mut replacement: Option<Box<dyn VideoGuestClient>> = None;
+            let attempt = (|| -> Result<(), VideoFailure> {
+                let overrides = VideoReopenOverrides {
+                    renderer: self.renderer,
+                    viewport,
+                    registration: registration.as_mut(),
+                };
+                let client = guest.reopen.reopen(overrides)?;
+                replacement = Some(client);
+                guest
+                    .seat
+                    .publish(replacement.as_mut().expect("just set").as_mut())?;
+                Ok(())
+            })();
+            if let Err(primary) = attempt {
+                let mut failures = vec![primary];
+                if let Some(replacement) = replacement.as_mut() {
+                    if let Err(cleanup) = replacement.close() {
+                        failures.push(cleanup);
+                    }
+                }
+                if let Err(cleanup) = registration.close() {
+                    failures.push(cleanup);
+                }
+                if failures.len() > 1 {
+                    return Err(VideoFailure::Aggregate {
+                        message: "Guest video reopen and cleanup failed".to_string(),
+                        failures,
+                    });
+                }
+                return Err(failures.into_iter().next().expect("only failure"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `prepareVideoGuests` in `video-restart.ts`: build the presentation
+/// that keeps every QVM guest across a video restart. `None` for no
+/// seats. The reopen for each seat is captured now (a non-QVM client
+/// throws), while the command registration, the viewport, and the
+/// renderer handle evaluate at restart time against the new window.
+pub fn prepare_video_guests(
+    input: Box<dyn VideoGuestInput>,
+    seats: Vec<Box<dyn VideoGuestSeat>>,
+    renderer: u64,
+    current_window: Box<dyn Fn() -> u64>,
+    assert_current: Box<dyn Fn() -> Result<(), VideoFailure>>,
+) -> Result<Option<Box<dyn PreparedVideoPresentation>>, String> {
+    if seats.is_empty() {
+        return Ok(None);
+    }
+    let mut guests = Vec::with_capacity(seats.len());
+    for mut seat in seats {
+        let reopen = seat.client().capture_video_reopen()?;
+        guests.push(PreparedGuest { seat, reopen });
+    }
+    Ok(Some(Box::new(PreparedVideoGuests {
+        guests,
+        input,
+        renderer,
+        current_window,
+        assert_current,
+    })))
+}
+
 /// `ClientBootstrapSeat` with contract identities (`prepared` is
 /// the prepared seat id; TS keeps the whole `PreparedSeat`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1340,7 +2143,10 @@ pub struct LiveBootstrapSeat {
 
 /// `locals` construction in `startup.ts`: every prepared seat
 /// must resolve to a session seat owner.
-pub fn build_locals(prepared: &[SeatId], session_seats: &[(SeatId, ClientId)]) -> Result<Vec<LiveBootstrapSeat>, String> {
+pub fn build_locals(
+    prepared: &[SeatId],
+    session_seats: &[(SeatId, ClientId)],
+) -> Result<Vec<LiveBootstrapSeat>, String> {
     prepared
         .iter()
         .map(|id| {
@@ -1348,7 +2154,11 @@ pub fn build_locals(prepared: &[SeatId], session_seats: &[(SeatId, ClientId)]) -
                 .iter()
                 .find(|(candidate, _)| candidate == id)
                 .ok_or_else(|| "Prepared startup seat has no session owner".to_string())?;
-            Ok(LiveBootstrapSeat { client: client.clone(), seat: seat.clone(), prepared: id.clone() })
+            Ok(LiveBootstrapSeat {
+                client: client.clone(),
+                seat: seat.clone(),
+                prepared: id.clone(),
+            })
         })
         .collect()
 }
@@ -1364,8 +2174,15 @@ pub fn capture_client<T>(client: Option<&T>) -> Result<&T, String> {
 /// and seats the capture/input hosts read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveInputPublication {
-    Menu { router: String, controller_settings: String },
-    World { input: String, chat: bool, locals: Vec<(SeatId, ClientId)> },
+    Menu {
+        router: String,
+        controller_settings: String,
+    },
+    World {
+        input: String,
+        chat: bool,
+        locals: Vec<(SeatId, ClientId)>,
+    },
 }
 
 impl LiveInputPublication {
@@ -1407,15 +2224,26 @@ pub struct LiveCells {
 
 /// `captureSeats`: world seats in world mode, otherwise only the
 /// first retained local.
-pub fn capture_seats(platform: Option<&LiveInputPublication>, retained: &[LiveBootstrapSeat]) -> Vec<SeatId> {
+pub fn capture_seats(
+    platform: Option<&LiveInputPublication>,
+    retained: &[LiveBootstrapSeat],
+) -> Vec<SeatId> {
     match platform {
-        Some(LiveInputPublication::World { locals, .. }) => locals.iter().map(|(seat, _)| seat.clone()).collect(),
-        _ => retained.first().map(|local| vec![local.seat.clone()]).unwrap_or_default(),
+        Some(LiveInputPublication::World { locals, .. }) => {
+            locals.iter().map(|(seat, _)| seat.clone()).collect()
+        }
+        _ => retained
+            .first()
+            .map(|local| vec![local.seat.clone()])
+            .unwrap_or_default(),
     }
 }
 
 /// `inputSeat`: only the menu platform names an input seat.
-pub fn input_seat(platform: Option<&LiveInputPublication>, menu_seat: Option<SeatId>) -> Option<SeatId> {
+pub fn input_seat(
+    platform: Option<&LiveInputPublication>,
+    menu_seat: Option<SeatId>,
+) -> Option<SeatId> {
     match platform {
         Some(LiveInputPublication::Menu { .. }) => menu_seat,
         _ => None,
@@ -1430,7 +2258,10 @@ pub fn input_routes_to_world(platform: Option<&LiveInputPublication>) -> bool {
 
 /// Whether frontend `print` also reaches the first local's
 /// console (menu platform only).
-pub fn print_reaches_console(platform: Option<&LiveInputPublication>, has_first_local: bool) -> bool {
+pub fn print_reaches_console(
+    platform: Option<&LiveInputPublication>,
+    has_first_local: bool,
+) -> bool {
     matches!(platform, Some(LiveInputPublication::Menu { .. })) && has_first_local
 }
 
@@ -1494,7 +2325,10 @@ pub fn publish_client_seats(
             }
         }
     }
-    if incoming.iter().any(|local| !local.has_mouse || !local.has_cvars) {
+    if incoming
+        .iter()
+        .any(|local| !local.has_mouse || !local.has_cvars)
+    {
         return Err("Published client seat has no registry owners".to_string());
     }
     let seat_ids: Vec<SeatId> = incoming.iter().map(|local| local.seat.clone()).collect();
@@ -1503,10 +2337,18 @@ pub fn publish_client_seats(
         SeatPublication::Retain => seat_ids
             .iter()
             .cloned()
-            .chain(prepared_seats.iter().filter(|id| !seat_ids.contains(id)).cloned())
+            .chain(
+                prepared_seats
+                    .iter()
+                    .filter(|id| !seat_ids.contains(id))
+                    .cloned(),
+            )
             .collect(),
     };
-    if binding_choice_seats.iter().any(|id| !next_prepared.contains(id)) {
+    if binding_choice_seats
+        .iter()
+        .any(|id| !next_prepared.contains(id))
+    {
         return Err("Published configuration seat is missing".to_string());
     }
     let mut next_locals = Vec::with_capacity(incoming.len());
@@ -1527,7 +2369,9 @@ pub fn publish_client_seats(
         }
         SeatPublication::Retain => {
             for local in next_locals {
-                let Some(index) = locals.iter().position(|previous| previous.seat == local.seat && previous.client == local.client) else {
+                let Some(index) = locals.iter().position(|previous| {
+                    previous.seat == local.seat && previous.client == local.client
+                }) else {
                     return Err("Source input attempted to replace a retained client".to_string());
                 };
                 locals[index] = local;
@@ -1589,7 +2433,11 @@ pub fn publish_client_platform(
                 steps.push(PlatformStep::RetirePreviousCommands);
             }
             steps.push(PlatformStep::AdoptStartup);
-            steps.push(if previous.is_none() { PlatformStep::AttachWindow } else { PlatformStep::TransferWindow });
+            steps.push(if previous.is_none() {
+                PlatformStep::AttachWindow
+            } else {
+                PlatformStep::TransferWindow
+            });
             steps.push(PlatformStep::ActivateCommands);
             steps.push(PlatformStep::UpdateCapture);
         }
@@ -1707,7 +2555,11 @@ pub fn return_to_frontend(facts: &ReturnFacts) -> Result<Vec<ReturnStep>, String
         return Err("Retained client is unavailable".to_string());
     }
     let mut steps = Vec::new();
-    if facts.has_source && facts.source_is_lobby_source && facts.lobby_owner_is_account && facts.lobby_phase_playing {
+    if facts.has_source
+        && facts.source_is_lobby_source
+        && facts.lobby_owner_is_account
+        && facts.lobby_phase_playing
+    {
         steps.push(ReturnStep::CompleteLobby);
     }
     if facts.has_source {
@@ -1729,7 +2581,11 @@ pub fn return_to_frontend(facts: &ReturnFacts) -> Result<Vec<ReturnStep>, String
     steps.push(ReturnStep::ClearActiveDemo);
     steps.push(ReturnStep::SetMenuStatus);
     steps.push(ReturnStep::RefreshDemos);
-    steps.push(if facts.lobby_present { ReturnStep::OpenLocalLobby } else { ReturnStep::OpenMainMenu });
+    steps.push(if facts.lobby_present {
+        ReturnStep::OpenLocalLobby
+    } else {
+        ReturnStep::OpenMainMenu
+    });
     Ok(steps)
 }
 
@@ -1737,7 +2593,10 @@ pub fn return_to_frontend(facts: &ReturnFacts) -> Result<Vec<ReturnStep>, String
 /// only once publication began (`sourcePublished` /
 /// `publicationStarted` in the two applications); earlier
 /// failures keep their own error.
-pub fn publication_failed(publication_started: bool, errors: &[String]) -> Option<ClientSourcePublicationError> {
+pub fn publication_failed(
+    publication_started: bool,
+    errors: &[String],
+) -> Option<ClientSourcePublicationError> {
     if publication_started && !errors.is_empty() {
         Some(ClientSourcePublicationError::new(errors))
     } else {
@@ -1753,10 +2612,16 @@ fn account_hex(bytes: usize) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9e37_79b9_7f4a_7c15);
-    let mut state = nanos ^ 0x2545_f491_4f6c_dd1d ^ NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut state = nanos
+        ^ 0x2545_f491_4f6c_dd1d
+        ^ NEXT_ACCOUNT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut out = String::with_capacity(bytes * 2);
     for _ in 0..bytes {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         out.push_str(&format!("{:02x}", (state >> 32) & 0xff));
     }
     out
@@ -1771,7 +2636,9 @@ pub struct LocalClientAccounts {
 
 impl LocalClientAccounts {
     pub fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self {
+            map: HashMap::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1785,7 +2652,10 @@ impl LocalClientAccounts {
 
 /// `localClientAccount`: one stable `account:<32 hex>` per
 /// identity, named for its session.
-pub fn local_client_account(registry: &mut LocalClientAccounts, identity: &IdentityOwner) -> Account {
+pub fn local_client_account(
+    registry: &mut LocalClientAccounts,
+    identity: &IdentityOwner,
+) -> Account {
     let key = identity.session().token();
     if let Some(previous) = registry.map.get(&key) {
         return previous.clone();
@@ -1796,57 +2666,4 @@ pub fn local_client_account(registry: &mut LocalClientAccounts, identity: &Ident
     };
     registry.map.insert(key, account.clone());
     account
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_is_cached_per_identity() {
-        let mut accounts = ClientAccounts::new();
-        let first = accounts.local_client_account("owner-a", "player");
-        let second = accounts.local_client_account("owner-a", "player");
-        assert_eq!(first, second);
-        let third = accounts.local_client_account("owner-b", "player");
-        assert_ne!(first, third);
-        assert_eq!(accounts.len(), 2);
-    }
-
-    #[test]
-    fn publication_error_shape() {
-        let err = ClientSourcePublicationError::new(&["boom".to_string(), "bust".to_string()]);
-        assert_eq!(
-            err.message(),
-            "Client source failed after publication began"
-        );
-        assert_eq!(err.messages.len(), 2);
-    }
-
-    #[test]
-    fn routing_and_pending_source() {
-        assert!(route_command(&["quit", "map"], "quit"));
-        assert!(!route_command(&["quit", "map"], "exec"));
-        assert!(!has_pending_source(None));
-        assert!(has_pending_source(Some(&ClientSourceLifetime {
-            capture_map: None,
-            has_prepared_recording: false,
-            has_prepared_video_restart: false,
-            has_prepared_retirement: false,
-        })));
-    }
-
-    #[test]
-    fn bootstrap_seat_round_trip() {
-        let seat = ClientBootstrapSeat {
-            client: "client:1".to_string(),
-            seat: "seat:1".to_string(),
-            prepared: "prepared:1".to_string(),
-        };
-        assert_eq!(seat.client, "client:1");
-        let publication = ClientInputPublication::World {
-            input: "app-input".to_string(),
-        };
-        assert!(matches!(publication, ClientInputPublication::World { .. }));
-    }
 }

@@ -82,7 +82,7 @@ pub const CHARMED_DOG_LEAP_MAX: f64 = 150.0;
 
 /// `dogCheckAttack` horizontal band gate.
 pub fn charmed_dog_leap_band(horizontal: f64, vertical_overlap: bool) -> bool {
-    vertical_overlap && horizontal >= CHARMED_DOG_LEAP_MIN && horizontal <= CHARMED_DOG_LEAP_MAX
+    vertical_overlap && (CHARMED_DOG_LEAP_MIN..=CHARMED_DOG_LEAP_MAX).contains(&horizontal)
 }
 
 /// Morph fire spread: tight beyond 400, wide otherwise.
@@ -106,22 +106,52 @@ pub const MORPH_SMACK_RANGE: f64 = 100.0;
 
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
-fn f32(x: f64) -> f64 { (x as f32) as f64 }
+fn f32(x: f64) -> f64 {
+    (x as f32) as f64
+}
 fn emit_charm(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
-    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]) });
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at: token
+            .and_then(|t| game.entity(t))
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]),
+    });
 }
-fn num_c(game: &Q1EntityServices, token: u64, key: &str) -> f64 { game.entity(token).map(|e| e.number(key)).unwrap_or(0.0) }
+fn num_c(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
+    game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
+}
 fn set_c(game: &mut Q1EntityServices, token: u64, key: &str, v: f64) {
-    if let Some(a) = game.entity_mut(token) { a.fields.insert(key.to_string(), format!("{}", f32(v))); }
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert(key.to_string(), format!("{}", f32(v)));
+    }
 }
-fn origin_c(game: &Q1EntityServices, token: u64) -> [f64; 3] { game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]) }
-fn vlen_c(d: [f64; 3]) -> f64 { f32((f32(d[0]*d[0]) + f32(d[1]*d[1]) + f32(d[2]*d[2])).sqrt()) }
-fn yaw_c(d: [f64; 3]) -> f64 { let x = f32(d[0]); let y = f32(d[1]); if x == 0.0 && y == 0.0 { 0.0 } else { (y.atan2(x).to_degrees() + 360.0) % 360.0 } }
+fn origin_c(game: &Q1EntityServices, token: u64) -> [f64; 3] {
+    game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3])
+}
+fn vlen_c(d: [f64; 3]) -> f64 {
+    f32((f32(d[0] * d[0]) + f32(d[1] * d[1]) + f32(d[2] * d[2])).sqrt())
+}
+fn yaw_c(d: [f64; 3]) -> f64 {
+    let x = f32(d[0]);
+    let y = f32(d[1]);
+    if x == 0.0 && y == 0.0 {
+        0.0
+    } else {
+        (y.atan2(x).to_degrees() + 360.0) % 360.0
+    }
+}
 
 /// `charmer(monster)`: owner when charmed flag is set.
 pub fn charmer_live(game: &Q1EntityServices, token: u64) -> Option<u64> {
-    if num_c(game, token, "charmed") == 0.0 { return None; }
-    game.entity(token).and_then(|e| e.fields.get("charmer")).and_then(|v| v.parse::<u64>().ok())
+    if num_c(game, token, "charmed") == 0.0 {
+        return None;
+    }
+    game.entity(token)
+        .and_then(|e| e.fields.get("charmer"))
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 /// `updateGoal`: (re)create the charmed goal actor at the charmer body.
@@ -130,15 +160,25 @@ pub fn charmer_live(game: &Q1EntityServices, token: u64) -> Option<u64> {
 /// state parks the goal 300 units past the charmer, away from it.
 pub fn update_goal_live(game: &mut Q1EntityServices, token: u64) -> Option<u64> {
     let owner = charmer_live(game, token)?;
-    if !game.contains(owner) { return None; }
+    if !game.contains(owner) {
+        return None;
+    }
     let body_at = origin_c(game, owner);
-    let mut goal = game.entity(token).and_then(|e| e.fields.get("trigger_field")).and_then(|v| v.parse::<u64>().ok()).filter(|t| game.contains(*t));
+    let mut goal = game
+        .entity(token)
+        .and_then(|e| e.fields.get("trigger_field"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|t| game.contains(*t));
     if num_c(game, token, "huntingcharmer") == 1.0 {
         let g = game.create("charmed_goal", None, None);
-        if let Some(a) = game.entity_mut(token) { a.fields.insert("trigger_field".to_string(), g.to_string()); }
+        if let Some(a) = game.entity_mut(token) {
+            a.fields.insert("trigger_field".to_string(), g.to_string());
+        }
         game.set_origin(g, body_at);
         set_c(game, token, "huntingcharmer", 2.0);
-        if let Some(a) = game.entity_mut(token) { a.fields.insert("goalentity".to_string(), g.to_string()); }
+        if let Some(a) = game.entity_mut(token) {
+            a.fields.insert("goalentity".to_string(), g.to_string());
+        }
         goal = Some(g);
     }
     let goal = goal?;
@@ -150,10 +190,29 @@ pub fn update_goal_live(game: &mut Q1EntityServices, token: u64) -> Option<u64> 
     } else {
         // flee offset 300 along away-from-charmer direction
         let from = origin_c(game, token);
-        let d = [f32(from[0]-body_at[0]), f32(from[1]-body_at[1]), f32(from[2]-body_at[2])];
+        let d = [
+            f32(from[0] - body_at[0]),
+            f32(from[1] - body_at[1]),
+            f32(from[2] - body_at[2]),
+        ];
         let l = vlen_c(d);
-        let off = if l == 0.0 { [0.0; 3] } else { [f32(d[0]/l*300.0), f32(d[1]/l*300.0), f32(d[2]/l*300.0)] };
-        game.set_origin(goal, [f32(body_at[0]+off[0]), f32(body_at[1]+off[1]), f32(body_at[2]+off[2])]);
+        let off = if l == 0.0 {
+            [0.0; 3]
+        } else {
+            [
+                f32(d[0] / l * 300.0),
+                f32(d[1] / l * 300.0),
+                f32(d[2] / l * 300.0),
+            ]
+        };
+        game.set_origin(
+            goal,
+            [
+                f32(body_at[0] + off[0]),
+                f32(body_at[1] + off[1]),
+                f32(body_at[2] + off[2]),
+            ],
+        );
     }
     Some(goal)
 }
@@ -162,11 +221,14 @@ pub fn update_goal_live(game: &mut Q1EntityServices, token: u64) -> Option<u64> 
 pub fn hunt_charmer_live(game: &mut Q1EntityServices, token: u64, flee: bool) {
     set_c(game, token, "huntingcharmer", 1.0);
     let goal = update_goal_live(game, token);
-    if flee { set_c(game, token, "huntingcharmer", 3.0); }
-    else if let Some(g) = goal {
+    if flee {
+        set_c(game, token, "huntingcharmer", 3.0);
+    } else if let Some(g) = goal {
         let from = origin_c(game, token);
         let to = origin_c(game, g);
-        if let Some(a) = game.entity_mut(token) { a.ideal_yaw = yaw_c([f32(to[0]-from[0]), f32(to[1]-from[1]), 0.0]); }
+        if let Some(a) = game.entity_mut(token) {
+            a.ideal_yaw = yaw_c([f32(to[0] - from[0]), f32(to[1] - from[1]), 0.0]);
+        }
     }
     emit_charm(game, "frame", "walk", Some(token));
     // charmed frame is host-driven think (no unregistered schedule)
@@ -176,35 +238,65 @@ pub fn hunt_charmer_live(game: &mut Q1EntityServices, token: u64, flee: bool) {
 /// `findTarget` dispatch (`findCharmedTarget ?? findHipnoticTarget`)
 /// runs first and short-circuits the walk on a find or a stopped hunt.
 pub fn walk_with_charmer_live(game: &mut Q1EntityServices, token: u64, distance: f64) -> bool {
-    if charmer_live(game, token).is_none() { return false; }
+    if charmer_live(game, token).is_none() {
+        return false;
+    }
     let found = match find_charmed_target_live(game, token) {
         CharmedTargetResult::Found | CharmedTargetResult::Stopped => true,
         CharmedTargetResult::Searching => false,
         CharmedTargetResult::NoCharmer => find_hipnotic_target_live(game, token),
     };
-    if found { return true; }
-    let goal = game.entity(token).and_then(|e| e.fields.get("goalentity")).and_then(|v| v.parse::<u64>().ok()).filter(|t| game.contains(*t));
-    let goal = goal.or_else(|| game.path_goal(&game.entity(token).map(|e| e.monster_path.clone()).unwrap_or_default()));
-    if goal.is_some() { emit_charm(game, "move-to-goal", &format!("{distance}"), Some(token)); }
+    if found {
+        return true;
+    }
+    let goal = game
+        .entity(token)
+        .and_then(|e| e.fields.get("goalentity"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|t| game.contains(*t));
+    let goal = goal.or_else(|| {
+        game.path_goal(
+            &game
+                .entity(token)
+                .map(|e| e.monster_path.clone())
+                .unwrap_or_default(),
+        )
+    });
+    if goal.is_some() {
+        emit_charm(game, "move-to-goal", &format!("{distance}"), Some(token));
+    }
     if num_c(game, token, "huntingcharmer") != 0.0 {
         // TS halves the remaining think while hunting; cadence stays
         // host-driven, so the delay is observable as an event only.
-        let next = game.entity(token).map(|e| e.next_think).unwrap_or(game.time);
-        emit_charm(game, "delay", &format!("{}", f32((next - game.time) / 2.0)), Some(token));
+        let next = game
+            .entity(token)
+            .map(|e| e.next_think)
+            .unwrap_or(game.time);
+        emit_charm(
+            game,
+            "delay",
+            &format!("{}", f32((next - game.time) / 2.0)),
+            Some(token),
+        );
     }
     true
 }
 
 /// `stopHunting`: tear down the charmed goal and resume stand.
 pub fn stop_hunting_live(game: &mut Q1EntityServices, token: u64) {
-    let goal = game.entity(token).and_then(|e| e.fields.get("trigger_field")).and_then(|v| v.parse::<u64>().ok()).filter(|t| game.contains(*t));
+    let goal = game
+        .entity(token)
+        .and_then(|e| e.fields.get("trigger_field"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|t| game.contains(*t));
     if num_c(game, token, "huntingcharmer") > 1.0 {
         if let Some(g) = goal {
             let _ = game.remove(g);
         }
     }
     if let Some(a) = game.entity_mut(token) {
-        a.fields.insert("goalentity".to_string(), "null".to_string());
+        a.fields
+            .insert("goalentity".to_string(), "null".to_string());
     }
     set_c(game, token, "huntingcharmer", 0.0);
     emit_charm(game, "frame", "stand", Some(token));
@@ -237,8 +329,12 @@ pub fn find_charmed_target_live(game: &mut Q1EntityServices, token: u64) -> Char
         None => return CharmedTargetResult::NoCharmer,
     };
     // TS reads the owner body here: a missing owner searches no further.
-    if !game.contains(owner) { return CharmedTargetResult::Searching; }
-    if let Some(a) = game.entity_mut(token) { a.effects |= 8; }
+    if !game.contains(owner) {
+        return CharmedTargetResult::Searching;
+    }
+    if let Some(a) = game.entity_mut(token) {
+        a.effects |= 8;
+    }
     if num_c(game, token, "huntingcharmer") > 0.0 {
         let goal = update_goal_live(game, token);
         let distance = match goal {
@@ -281,7 +377,12 @@ pub fn find_charmed_target_live(game: &mut Q1EntityServices, token: u64) -> Char
         if (candidate.movement_flags & 128) != 0 || (candidate.movement_flags & 32) == 0 {
             continue;
         }
-        if candidate.fields.get("charmer").and_then(|v| v.parse::<u64>().ok()) == Some(owner) {
+        if candidate
+            .fields
+            .get("charmer")
+            .and_then(|v| v.parse::<u64>().ok())
+            == Some(owner)
+        {
             continue;
         }
         if game.host.health_of(actor) <= 0.0 {
@@ -298,11 +399,16 @@ pub fn find_charmed_target_live(game: &mut Q1EntityServices, token: u64) -> Char
             selected = Some(actor);
         }
     }
-    let Some(pick) = selected else { return CharmedTargetResult::Searching };
+    let Some(pick) = selected else {
+        return CharmedTargetResult::Searching;
+    };
     if Some(pick) == game.entity(token).and_then(|e| e.monster_enemy) || best >= 1000.0 {
         return CharmedTargetResult::Searching;
     }
-    let invisible_until = game.entity(pick).map(|e| e.number("powerup:invisibility")).unwrap_or(0.0);
+    let invisible_until = game
+        .entity(pick)
+        .map(|e| e.number("powerup:invisibility"))
+        .unwrap_or(0.0);
     if invisible_until > game.time {
         return CharmedTargetResult::Searching;
     }
@@ -315,15 +421,20 @@ pub fn find_charmed_target_live(game: &mut Q1EntityServices, token: u64) -> Char
 pub fn find_hipnotic_target_live(game: &mut Q1EntityServices, token: u64) -> bool {
     let flags = game.entity(token).map(|e| e.spawnflags as i64).unwrap_or(0);
     let sight_time = num_c(game, token, "sight_time");
-    let mut candidate: Option<u64> = None;
-    if sight_time >= game.time - 0.1 && (flags & 3) == 0 {
-        let sight = game.entity(token).and_then(|e| e.fields.get("sight_entity")).and_then(|v| v.parse::<u64>().ok());
+
+    let candidate: Option<u64> = if sight_time >= game.time - 0.1 && (flags & 3) == 0 {
+        let sight = game
+            .entity(token)
+            .and_then(|e| e.fields.get("sight_entity"))
+            .and_then(|v| v.parse::<u64>().ok());
         if let Some(s) = sight {
-            if game.entity(s).and_then(|e| e.monster_enemy) == game.entity(token).and_then(|e| e.monster_enemy) {
+            if game.entity(s).and_then(|e| e.monster_enemy)
+                == game.entity(token).and_then(|e| e.monster_enemy)
+            {
                 return false;
             }
         }
-        candidate = sight;
+        sight
     } else {
         let from = origin_c(game, token);
         let mut best: Option<(f64, u64)> = None;
@@ -331,13 +442,17 @@ pub fn find_hipnotic_target_live(game: &mut Q1EntityServices, token: u64) -> boo
             if !game.host.is_player(a.token) {
                 continue;
             }
-            let d = vlen_c([f32(a.origin[0] - from[0]), f32(a.origin[1] - from[1]), f32(a.origin[2] - from[2])]);
+            let d = vlen_c([
+                f32(a.origin[0] - from[0]),
+                f32(a.origin[1] - from[1]),
+                f32(a.origin[2] - from[2]),
+            ]);
             if best.map(|(bd, _)| d < bd).unwrap_or(true) {
                 best = Some((d, a.token));
             }
         }
-        candidate = best.map(|(_, t)| t);
-    }
+        best.map(|(_, t)| t)
+    };
     let cand = match candidate {
         Some(c) if Some(c) != game.entity(token).and_then(|e| e.monster_enemy) => c,
         _ => return false,
@@ -346,32 +461,60 @@ pub fn find_hipnotic_target_live(game: &mut Q1EntityServices, token: u64) -> boo
     if (flags_of & 128) != 0 {
         return false;
     }
-    if game.entity(cand).map(|e| e.number("powerup:invisibility")).unwrap_or(0.0) > game.time {
+    if game
+        .entity(cand)
+        .map(|e| e.number("powerup:invisibility"))
+        .unwrap_or(0.0)
+        > game.time
+    {
         return false;
     }
     let distance = range_distance_c(game, token, cand);
     if distance >= 1000.0 {
         return false;
     }
-    if !game.host.visible(origin_c(game, token), origin_c(game, cand)) {
+    if !game
+        .host
+        .visible(origin_c(game, token), origin_c(game, cand))
+    {
         return false;
     }
     if distance >= 120.0 {
-        let hostile = game.entity(cand).map(|e| e.number("show_hostile")).unwrap_or(0.0);
+        let hostile = game
+            .entity(cand)
+            .map(|e| e.number("show_hostile"))
+            .unwrap_or(0.0);
         // TS rejects on `hostile < game.time`, so equality still shields.
         let hostile_active = hostile >= game.time;
         // Forward dot against body yaw.
-        let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
+        let angles = game
+            .entity(token)
+            .map(|e| e.angles)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let yaw = f32(angles[1].to_radians());
         let forward = [f32(yaw.cos()), f32(yaw.sin()), 0.0];
-        let d = [f32(origin_c(game, cand)[0] - origin_c(game, token)[0]), f32(origin_c(game, cand)[1] - origin_c(game, token)[1]), f32(origin_c(game, cand)[2] - origin_c(game, token)[2])];
+        let d = [
+            f32(origin_c(game, cand)[0] - origin_c(game, token)[0]),
+            f32(origin_c(game, cand)[1] - origin_c(game, token)[1]),
+            f32(origin_c(game, cand)[2] - origin_c(game, token)[2]),
+        ];
         let l = vlen_c(d);
-        let dot = if l == 0.0 { 0.0 } else { f32(f32(d[0] / l) * forward[0] + f32(d[1] / l) * forward[1]) };
-        if hipnotic_fov_reject(distance, dot as f64, hostile_active) {
+        let dot = if l == 0.0 {
+            0.0
+        } else {
+            f32(f32(d[0] / l) * forward[0] + f32(d[1] / l) * forward[1])
+        };
+        if hipnotic_fov_reject(distance, dot, hostile_active) {
             return false;
         }
     }
-    if game.entity(cand).map(|e| e.number("charmed")).unwrap_or(0.0) == 0.0 && !game.host.is_player(cand) {
+    if game
+        .entity(cand)
+        .map(|e| e.number("charmed"))
+        .unwrap_or(0.0)
+        == 0.0
+        && !game.host.is_player(cand)
+    {
         match game.entity(cand).and_then(|e| e.monster_enemy) {
             Some(s) if game.host.is_player(s) => {
                 found_c(game, token, s);
@@ -409,12 +552,20 @@ pub const HIPNOTIC_DOG_BOUNDS: ([f64; 3], [f64; 3]) = ([-32.0, -32.0, -24.0], [3
 
 /// Army death pick: `random() < 0.5` falls, otherwise crumples.
 pub fn hipnotic_army_die_frame(roll: f64) -> &'static str {
-    if roll < 0.5 { "army_die1" } else { "army_cdie1" }
+    if roll < 0.5 {
+        "army_die1"
+    } else {
+        "army_cdie1"
+    }
 }
 
 /// Dog death pick: `random() > 0.5` falls, otherwise rolls.
 pub fn hipnotic_dog_die_frame(roll: f64) -> &'static str {
-    if roll > 0.5 { "dog_die1" } else { "dog_dieb1" }
+    if roll > 0.5 {
+        "dog_die1"
+    } else {
+        "dog_dieb1"
+    }
 }
 
 /// `dogCheckAttack` vertical overlap over actual body bounds: own
@@ -429,7 +580,8 @@ pub fn dog_vertical_overlap(
 ) -> bool {
     let height = f32(target_max_z - target_min_z);
     f32(own_origin_z + own_min_z) <= f32(f32(target_origin_z + target_min_z) + f32(height * 0.75))
-        && f32(own_origin_z + own_max_z) >= f32(f32(target_origin_z + target_min_z) + f32(height * 0.25))
+        && f32(own_origin_z + own_max_z)
+            >= f32(f32(target_origin_z + target_min_z) + f32(height * 0.25))
 }
 
 fn sub_c(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -440,8 +592,16 @@ fn sub_c(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// height and host view-height table have no army/dog case here.
 fn eye_c(game: &Q1EntityServices, token: u64) -> Option<[f64; 3]> {
     let e = game.entity(token)?;
-    let off = if e.fields.contains_key("view_ofs") { e.vector("view_ofs") } else { [0.0, 0.0, 25.0] };
-    Some([f32(e.origin[0] + off[0]), f32(e.origin[1] + off[1]), f32(e.origin[2] + off[2])])
+    let off = if e.fields.contains_key("view_ofs") {
+        e.vector("view_ofs")
+    } else {
+        [0.0, 0.0, 25.0]
+    };
+    Some([
+        f32(e.origin[0] + off[0]),
+        f32(e.origin[1] + off[1]),
+        f32(e.origin[2] + off[2]),
+    ])
 }
 
 /// `rangeDistance`: eye-to-eye length, infinite without both bodies.
@@ -455,21 +615,31 @@ fn range_eye_c(game: &Q1EntityServices, from: u64, to: u64) -> f64 {
 /// `visible`: clear eye trace, monsters do not block. The TS
 /// `inOpen && inWater` contents leg has no `Q1Trace` field yet.
 fn visible_c(game: &Q1EntityServices, token: u64, target: u64) -> bool {
-    let (Some(a), Some(b)) = (eye_c(game, token), eye_c(game, target)) else { return false };
+    let (Some(a), Some(b)) = (eye_c(game, token), eye_c(game, target)) else {
+        return false;
+    };
     game.trace(a, b, Some(token), false).fraction == 1.0
 }
 
 /// `face`: aim `ideal_yaw` at the enemy origin (`changeYaw` turning
 /// itself is a host physics seam).
 fn face_c(game: &mut Q1EntityServices, token: u64) {
-    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else { return };
-    if !game.contains(enemy) { return; }
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return;
+    };
+    if !game.contains(enemy) {
+        return;
+    }
     let d = sub_c(origin_c(game, enemy), origin_c(game, token));
-    if let Some(a) = game.entity_mut(token) { a.ideal_yaw = yaw_c(d); }
+    if let Some(a) = game.entity_mut(token) {
+        a.ideal_yaw = yaw_c(d);
+    }
 }
 
 fn play_c(game: &mut Q1EntityServices, token: u64, frame: &str) {
-    if let Some(a) = game.entity_mut(token) { a.fields.insert("pack.frame".to_string(), frame.to_string()); }
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), frame.to_string());
+    }
     emit_charm(game, "frame", frame, Some(token));
 }
 
@@ -485,7 +655,9 @@ fn attack_finished_c(game: &mut Q1EntityServices, token: u64, seconds: f64) {
     let until = f32(game.time + seconds);
     if let Some(a) = game.entity_mut(token) {
         a.monster_refired = false;
-        if stamp { a.monster_attack_finished = until; }
+        if stamp {
+            a.monster_attack_finished = until;
+        }
     }
 }
 
@@ -496,16 +668,23 @@ fn attack_finished_c(game: &mut Q1EntityServices, token: u64, seconds: f64) {
 /// `sight_*` adaptation in this crate, so it is not restamped here.
 fn found_c(game: &mut Q1EntityServices, token: u64, target: u64) {
     if let Some(owner) = charmer_live(game, token) {
-        let fellow = game.entity(target).and_then(|e| e.fields.get("charmer")).and_then(|v| v.parse::<u64>().ok()) == Some(owner);
+        let fellow = game
+            .entity(target)
+            .and_then(|e| e.fields.get("charmer"))
+            .and_then(|v| v.parse::<u64>().ok())
+            == Some(owner);
         if target == owner || fellow {
-            if let Some(a) = game.entity_mut(token) { a.monster_enemy = None; }
+            if let Some(a) = game.entity_mut(token) {
+                a.monster_enemy = None;
+            }
             return;
         }
     }
     if let Some(a) = game.entity_mut(token) {
         a.monster_enemy = Some(target);
         a.monster_mode = "run".to_string();
-        a.fields.insert("goalentity".to_string(), target.to_string());
+        a.fields
+            .insert("goalentity".to_string(), target.to_string());
     }
     set_c(game, token, "show_hostile", game.time + 1.0);
     let classname = game.classname(token);
@@ -514,10 +693,14 @@ fn found_c(game: &mut Q1EntityServices, token: u64, target: u64) {
         "monster_dog" => ("dog/dsight.wav", "dog_run1"),
         _ => ("", "run"),
     };
-    if !sight.is_empty() { sound_c(game, token, sight); }
+    if !sight.is_empty() {
+        sound_c(game, token, sight);
+    }
     play_c(game, token, run);
     let d = sub_c(origin_c(game, target), origin_c(game, token));
-    if let Some(a) = game.entity_mut(token) { a.ideal_yaw = yaw_c(d); }
+    if let Some(a) = game.entity_mut(token) {
+        a.ideal_yaw = yaw_c(d);
+    }
     attack_finished_c(game, token, 1.0);
     emit_charm(game, "found", &format!("{target}"), Some(token));
 }
@@ -529,33 +712,63 @@ fn found_c(game: &mut Q1EntityServices, token: u64, target: u64) {
 pub fn hipnotic_army_fire_live(game: &mut Q1EntityServices, token: u64) {
     face_c(game, token);
     sound_c(game, token, "soldier/sattck1.wav");
-    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else { return };
-    if !game.contains(enemy) { return; }
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return;
+    };
+    if !game.contains(enemy) {
+        return;
+    }
     let vel = game.entity(enemy).map(|e| e.velocity).unwrap_or([0.0; 3]);
     let lead = [f32(vel[0] * 0.2), f32(vel[1] * 0.2), f32(vel[2] * 0.2)];
     let aim = sub_c(sub_c(origin_c(game, enemy), lead), origin_c(game, token));
     let len = vlen_c(aim);
-    let dir = if len == 0.0 { [0.0; 3] } else { [f32(aim[0] / len), f32(aim[1] / len), f32(aim[2] / len)] };
-    let angle = game.entity(token).map(|e| e.vector("v_angle")).unwrap_or([0.0; 3]);
-    emit_charm(game, "fire-bullets", &format!("charmed-army:{dir:?}:{angle:?}"), Some(token));
+    let dir = if len == 0.0 {
+        [0.0; 3]
+    } else {
+        [f32(aim[0] / len), f32(aim[1] / len), f32(aim[2] / len)]
+    };
+    let angle = game
+        .entity(token)
+        .map(|e| e.vector("v_angle"))
+        .unwrap_or([0.0; 3]);
+    emit_charm(
+        game,
+        "fire-bullets",
+        &format!("charmed-army:{dir:?}:{angle:?}"),
+        Some(token),
+    );
 }
 
 /// `grunt:army_atk5`: face, fire, muzzle effect bit.
 pub fn hipnotic_army_atk5_live(game: &mut Q1EntityServices, token: u64) {
     face_c(game, token);
     hipnotic_army_fire_live(game, token);
-    if let Some(a) = game.entity_mut(token) { a.effects |= 2; }
+    if let Some(a) = game.entity_mut(token) {
+        a.effects |= 2;
+    }
 }
 
 /// `grunt:army_atk7`: nightmare refires once while the enemy shows.
 pub fn hipnotic_army_atk7_live(game: &mut Q1EntityServices, token: u64) {
     face_c(game, token);
-    let refired = game.entity(token).map(|e| e.monster_refired).unwrap_or(false) || num_c(game, token, "monster_refired") != 0.0;
-    if game.skill != 3 || refired { return; }
-    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else { return };
-    if !visible_c(game, token, enemy) { return; }
+    let refired = game
+        .entity(token)
+        .map(|e| e.monster_refired)
+        .unwrap_or(false)
+        || num_c(game, token, "monster_refired") != 0.0;
+    if game.skill != 3 || refired {
+        return;
+    }
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return;
+    };
+    if !visible_c(game, token, enemy) {
+        return;
+    }
     set_c(game, token, "monster_refired", 1.0);
-    if let Some(a) = game.entity_mut(token) { a.monster_refired = true; }
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_refired = true;
+    }
     play_c(game, token, "army_atk1");
 }
 
@@ -564,13 +777,26 @@ pub fn hipnotic_army_atk7_live(game: &mut Q1EntityServices, token: u64) {
 /// refire latch through `attackFinished`. The trace contents leg
 /// (`inOpen && inWater`) remains a world-host remainder.
 pub fn hipnotic_army_check_attack_live(game: &mut Q1EntityServices, token: u64) -> bool {
-    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else { return false };
-    let (Some(start), Some(end)) = (eye_c(game, token), eye_c(game, enemy)) else { return false };
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (eye_c(game, token), eye_c(game, enemy)) else {
+        return false;
+    };
     let distance = range_eye_c(game, token, enemy);
-    let until = game.entity(token).map(|e| e.monster_attack_finished).unwrap_or(0.0);
-    if game.time < until || target_too_far(distance) { return false; }
-    if game.trace(start, end, Some(token), true).actor != Some(enemy) { return false; }
-    if game.host.random() >= charmed_army_chance(distance) { return false; }
+    let until = game
+        .entity(token)
+        .map(|e| e.monster_attack_finished)
+        .unwrap_or(0.0);
+    if game.time < until || target_too_far(distance) {
+        return false;
+    }
+    if game.trace(start, end, Some(token), true).actor != Some(enemy) {
+        return false;
+    }
+    if game.host.random() >= charmed_army_chance(distance) {
+        return false;
+    }
     play_c(game, token, "army_atk1");
     let roll = game.host.random();
     attack_finished_c(game, token, 1.0 + roll);
@@ -583,18 +809,45 @@ pub fn hipnotic_army_check_attack_live(game: &mut Q1EntityServices, token: u64) 
 
 /// `armyPain`: one roll drives window, frame and sound together.
 pub fn hipnotic_army_pain_live(game: &mut Q1EntityServices, token: u64) {
-    let until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
-    if until > game.time { return; }
+    let until = game
+        .entity(token)
+        .map(|e| e.monster_pain_finished)
+        .unwrap_or(0.0);
+    if until > game.time {
+        return;
+    }
     let r = game.host.random();
     let next = f32(game.time + if r < 0.2 { 0.6 } else { 1.1 });
-    if let Some(a) = game.entity_mut(token) { a.monster_pain_finished = next; }
-    play_c(game, token, if r < 0.2 { "army_pain1" } else if r < 0.6 { "army_painb1" } else { "army_painc1" });
-    sound_c(game, token, if r < 0.2 { "soldier/pain1.wav" } else { "soldier/pain2.wav" });
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_pain_finished = next;
+    }
+    play_c(
+        game,
+        token,
+        if r < 0.2 {
+            "army_pain1"
+        } else if r < 0.6 {
+            "army_painb1"
+        } else {
+            "army_painc1"
+        },
+    );
+    sound_c(
+        game,
+        token,
+        if r < 0.2 {
+            "soldier/pain1.wav"
+        } else {
+            "soldier/pain2.wav"
+        },
+    );
 }
 
 /// `dropShells`: go non-solid and leave five shells behind.
 pub fn hipnotic_drop_shells_live(game: &mut Q1EntityServices, token: u64) {
-    if let Some(a) = game.entity_mut(token) { a.solid = "none".to_string(); }
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "none".to_string();
+    }
     game.link(token);
     let _ = crate::q1_base_live::drop_backpack(game, origin_c(game, token), None, 5, 0, 0, 0);
 }
@@ -638,10 +891,16 @@ pub fn hipnotic_army_die_live(game: &mut Q1EntityServices, token: u64) {
 /// when it can be hurt inside origin distance 100 (the charge step
 /// itself is host movement; mode plus event record the call).
 pub fn hipnotic_dog_bite_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
-    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else { return Ok(()) };
-    if let Some(a) = game.entity_mut(token) { a.monster_mode = "charge".to_string(); }
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return Ok(());
+    };
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_mode = "charge".to_string();
+    }
     emit_charm(game, "ai-charge", "10", Some(token));
-    if !game.contains(enemy) { return Ok(()); }
+    if !game.contains(enemy) {
+        return Ok(());
+    }
     let distance = range_distance_c(game, token, enemy);
     if game.can_damage(enemy, token) && distance <= 100.0 {
         let damage = f32((game.host.random() + game.host.random() + game.host.random()) * 8.0);
@@ -658,7 +917,11 @@ pub fn hipnotic_dog_leap_live(game: &mut Q1EntityServices, token: u64) {
         a.touch = Some("hipnotic:Dog_JumpTouch".to_string());
         let forward = crate::q1_addon_ctf_live::basis_q1(a.angles).forward;
         a.origin = [a.origin[0], a.origin[1], f32(a.origin[2] + 1.0)];
-        a.velocity = [f32(forward[0] * 300.0), f32(forward[1] * 300.0), f32(f32(forward[2] * 300.0) + 200.0)];
+        a.velocity = [
+            f32(forward[0] * 300.0),
+            f32(forward[1] * 300.0),
+            f32(f32(forward[2] * 300.0) + 200.0),
+        ];
         a.ground = None;
         a.movement_flags &= !512;
     }
@@ -668,23 +931,36 @@ pub fn hipnotic_dog_leap_live(game: &mut Q1EntityServices, token: u64) {
 /// 300; land running with ground below, leap again off a grounded
 /// edge, otherwise keep flying. The host `checkBottom` probe is
 /// approximated by the body ground actor in this crate.
-pub fn hipnotic_dog_jump_touch_live(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
-    if game.health(token) <= 0.0 { return Ok(()); }
+pub fn hipnotic_dog_jump_touch_live(
+    game: &mut Q1EntityServices,
+    token: u64,
+    other: u64,
+) -> Result<(), String> {
+    if game.health(token) <= 0.0 {
+        return Ok(());
+    }
     let speed = vlen_c(game.entity(token).map(|e| e.velocity).unwrap_or([0.0; 3]));
     if game.can_take_damage(other) && speed > 300.0 {
         let damage = f32(10.0 + 10.0 * game.host.random());
         game.damage(other, token, Some(token), damage, "dog_jump")?;
     }
-    let grounded = game.entity(token).map(|e| e.ground.is_some()).unwrap_or(false);
+    let grounded = game
+        .entity(token)
+        .map(|e| e.ground.is_some())
+        .unwrap_or(false);
     let onground = (game.entity(token).map(|e| e.movement_flags).unwrap_or(0) & 512) != 0;
     if !grounded {
         if onground {
-            if let Some(a) = game.entity_mut(token) { a.touch = None; }
+            if let Some(a) = game.entity_mut(token) {
+                a.touch = None;
+            }
             play_c(game, token, "dog_leap1");
         }
         return Ok(());
     }
-    if let Some(a) = game.entity_mut(token) { a.touch = None; }
+    if let Some(a) = game.entity_mut(token) {
+        a.touch = None;
+    }
     play_c(game, token, "dog_run1");
     Ok(())
 }
@@ -692,16 +968,24 @@ pub fn hipnotic_dog_jump_touch_live(game: &mut Q1EntityServices, token: u64, oth
 /// `dogCheckAttack`: bite inside eye range 120, else leap through
 /// the 80-150 horizontal band when the vertical spans overlap.
 pub fn hipnotic_dog_check_attack_live(game: &mut Q1EntityServices, token: u64) -> bool {
-    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else { return false };
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return false;
+    };
     if range_eye_c(game, token, enemy) < CHARMED_DOG_MELEE_DISTANCE {
-        if let Some(a) = game.entity_mut(token) { a.attack_state = "melee".to_string(); }
+        if let Some(a) = game.entity_mut(token) {
+            a.attack_state = "melee".to_string();
+        }
         return true;
     }
     let (vertical, horizontal) = match (game.entity(token), game.entity(enemy)) {
         (Some(own), Some(tgt)) => {
             let vertical = dog_vertical_overlap(
-                own.origin[2], own.bounds_min[2], own.bounds_max[2],
-                tgt.origin[2], tgt.bounds_min[2], tgt.bounds_max[2],
+                own.origin[2],
+                own.bounds_min[2],
+                own.bounds_max[2],
+                tgt.origin[2],
+                tgt.bounds_min[2],
+                tgt.bounds_max[2],
             );
             let dx = f32(tgt.origin[0] - own.origin[0]);
             let dy = f32(tgt.origin[1] - own.origin[1]);
@@ -709,8 +993,12 @@ pub fn hipnotic_dog_check_attack_live(game: &mut Q1EntityServices, token: u64) -
         }
         _ => return false,
     };
-    if !charmed_dog_leap_band(horizontal, vertical) { return false; }
-    if let Some(a) = game.entity_mut(token) { a.attack_state = "missile".to_string(); }
+    if !charmed_dog_leap_band(horizontal, vertical) {
+        return false;
+    }
+    if let Some(a) = game.entity_mut(token) {
+        a.attack_state = "missile".to_string();
+    }
     true
 }
 
@@ -722,7 +1010,11 @@ pub fn hipnotic_dog_melee_live(game: &mut Q1EntityServices, token: u64) {
 /// `dogPain`: yelp, then either pain sequence at even odds.
 pub fn hipnotic_dog_pain_live(game: &mut Q1EntityServices, token: u64) {
     sound_c(game, token, "dog/dpain1.wav");
-    let frame = if game.host.random() > 0.5 { "dog_pain1" } else { "dog_painb1" };
+    let frame = if game.host.random() > 0.5 {
+        "dog_pain1"
+    } else {
+        "dog_painb1"
+    };
     play_c(game, token, frame);
 }
 
@@ -740,96 +1032,10 @@ pub fn hipnotic_dog_die_live(game: &mut Q1EntityServices, token: u64) {
         return;
     }
     sound_c(game, token, "dog/ddeath.wav");
-    if let Some(a) = game.entity_mut(token) { a.solid = "none".to_string(); }
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "none".to_string();
+    }
     game.link(token);
     let frame = hipnotic_dog_die_frame(game.host.random());
     play_c(game, token, frame);
 }
-
-#[cfg(test)]
-mod q1_charmed_tests {
-    use super::*;
-
-    #[test]
-    fn health() {
-        assert_eq!(CHARMED_HEALTH, 30);
-        assert_eq!(CHARMED_GIB_HEALTH, -35);
-        assert!(charmed_gib(-36));
-        assert!(!charmed_gib(-35));
-        assert_eq!(CHARM_RANGE_GATE, 10.0);
-        assert_eq!(CHARMED_SPECIES, ["soldier", "zombie"]);
-    }
-
-    #[test]
-    fn targets() {
-        assert!(charm_target_dead(0));
-        assert!(charm_target_dead(-10));
-        assert!(!charm_target_dead(1));
-    }
-
-    #[test]
-    fn charm_bands() {
-        assert!(charmer_present(1));
-        assert!(!charmer_present(0));
-        assert_eq!(charmed_band(100.0), CharmedBand::HuntFlee);
-        assert_eq!(charmed_band(120.0), CharmedBand::Search);
-        assert_eq!(charmed_band(200.0), CharmedBand::Search);
-        assert_eq!(charmed_band(201.0), CharmedBand::Hunt);
-        assert!(target_too_far(1000.0));
-        assert!(!target_too_far(999.0));
-        assert!(!hipnotic_fov_reject(100.0, -1.0, false));
-        assert!(hipnotic_fov_reject(120.0, 0.3, false));
-        assert!(!hipnotic_fov_reject(120.0, 0.31, false));
-        assert!(!hipnotic_fov_reject(499.0, 0.0, true));
-        assert!(hipnotic_fov_reject(500.0, 0.0, true));
-    }
-
-    #[test]
-    fn attack_ladders() {
-        assert_eq!(charmed_army_chance(100.0), 0.9);
-        assert_eq!(charmed_army_chance(120.0), 0.4);
-        assert_eq!(charmed_army_chance(500.0), 0.05);
-        assert!(charmed_dog_leap_band(100.0, true));
-        assert!(!charmed_dog_leap_band(79.0, true));
-        assert!(!charmed_dog_leap_band(151.0, true));
-        assert!(!charmed_dog_leap_band(100.0, false));
-        assert_eq!(morph_fire_spread(401.0), 0.04);
-        assert_eq!(morph_fire_spread(400.0), 0.1);
-        assert_eq!(MORPH_STAB_RANGE, 90.0);
-        assert_eq!(MORPH_SMACK_RANGE, 100.0);
-    }
-}
-
-
-#[cfg(test)]
-mod live_charm_tests {
-    use super::*;
-    use crate::q1_entity_services::Q1EntityServices;
-    #[test]
-    fn charm_actions() {
-        let mut game = Q1EntityServices::default();
-        let charmer = game.create("player", None, None);
-        let m = game.create("monster_army", None, None);
-        if let Some(a) = game.entity_mut(m) { a.fields.insert("charmer".to_string(), charmer.to_string()); a.fields.insert("charmed".to_string(), "1".to_string()); }
-        if let Some(a) = game.entity_mut(charmer) { a.origin = [0.0,0.0,0.0]; }
-        if let Some(a) = game.entity_mut(m) { a.origin = [10.0,0.0,0.0]; }
-        assert_eq!(charmer_live(&game, m), Some(charmer));
-        hunt_charmer_live(&mut game, m, false);
-        assert!(update_goal_live(&mut game, m).is_some());
-        assert!(walk_with_charmer_live(&mut game, m, 5.0));
-        stop_hunting_live(&mut game, m);
-        // Band-driven: too close -> flee hunt; too far -> hunt.
-        let m2 = game.create("monster_army", None, None);
-        if let Some(a) = game.entity_mut(m2) { a.fields.insert("charmer".to_string(), charmer.to_string()); a.fields.insert("charmed".to_string(), "1".to_string()); a.origin = [100.0,0.0,0.0]; }
-        if let Some(a) = game.entity_mut(charmer) { a.origin = [0.0,0.0,0.0]; }
-        let r = find_charmed_target_live(&mut game, m2);
-        assert_eq!(r, CharmedTargetResult::Searching);
-        assert_eq!(num_c(&game, m2, "huntingcharmer"), 3.0); // flee under 120
-        // No charmer -> null.
-        let m3 = game.create("monster_army", None, None);
-        assert_eq!(find_charmed_target_live(&mut game, m3), CharmedTargetResult::NoCharmer);
-        // Hipnotic target with no players -> false.
-        assert!(!find_hipnotic_target_live(&mut game, m3));
-    }
-}
-

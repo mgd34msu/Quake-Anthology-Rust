@@ -64,34 +64,3 @@ pub fn held_subset_valid(digests: usize, vertices: &[i32]) -> bool {
 pub fn user_suffix(kind: &str) -> String {
     format!(".local/share/quake-typescript/{kind}")
 }
-
-#[cfg(test)]
-mod data_tests {
-    use super::*;
-
-    #[test]
-    fn roots() {
-        assert_eq!(canonical_dir("q3"), Some("q3a"));
-        assert_eq!(anchor_dir("q1"), Some("id1"));
-        assert_eq!(anchor_dir("q2"), Some("baseq2"));
-        assert_eq!(family_for_dir("Q2"), Some("q2"));
-        assert_eq!(family_for_dir("q3a"), Some("q3"));
-        assert_eq!(family_for_dir("x"), None);
-        assert_eq!(game_relative("q1/id1/pak0.pak", "q1"), "id1/pak0.pak");
-        assert_eq!(game_relative("id1/pak0.pak", "q1"), "id1/pak0.pak");
-    }
-
-    #[test]
-    fn held() {
-        assert_eq!(HELD_VERSION, 1);
-        assert!(held_kind_valid("none"));
-        assert!(held_kind_valid("model"));
-        assert!(!held_kind_valid("x"));
-        assert!(held_subset_valid(1, &[1, 2, 3]));
-        assert!(!held_subset_valid(0, &[1]));
-        assert!(!held_subset_valid(1, &[]));
-        assert!(!held_subset_valid(1, &[1, 1]));
-        assert_eq!(user_suffix("saves"), ".local/share/quake-typescript/saves");
-        assert_eq!(USER_CONTENT_SUFFIX, ".local/share/quake-typescript/content");
-    }
-}

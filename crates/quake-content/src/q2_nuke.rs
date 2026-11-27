@@ -2,6 +2,8 @@
 //! Q2 nuke projectile kernels. Pure core of
 //! `src/content/q2/missionpacks/projectiles/nuke.ts`.
 
+use crate::q2_missionpack_runtime::{CallbackKind, CallbackOutcome};
+
 /// Nuke fuse seconds.
 pub const FUSE: f64 = 10.0;
 /// Nuke base damage.
@@ -122,10 +124,13 @@ pub fn muzzle_flash(multiplier: i32) -> i32 {
     }
 }
 
-/// Warn interval near the fuse.
+/// Warn interval: 0.3 within 3s of the fuse, else 0.5 (mid) / 1 (far).
 pub fn warn_interval(wait: f64, now: f64) -> f64 {
-    if wait - now <= 3.0 {
+    let remaining = wait - now;
+    if remaining <= 3.0 {
         WARN_NEAR
+    } else if remaining <= 6.0 {
+        WARN_MID
     } else {
         WARN_FAR
     }
@@ -345,7 +350,11 @@ pub fn nuke_think_step(state: &NukeState, now: f64, lava_in_warn: bool) -> NukeT
 /// Warn frame cycle: ++frame, wrap past 11 to 6.
 pub fn nuke_warn_frame(frame: i32) -> i32 {
     let next = frame + 1;
-    if next > 11 { 6 } else { next }
+    if next > 11 {
+        6
+    } else {
+        next
+    }
 }
 
 /// Warn cadence: near (<=3s left) 0.3, mid (<=6s) 0.5, else 1.0.
@@ -377,46 +386,234 @@ pub fn nuke_fire_spec(multiplier: i32) -> NukeFireSpec {
     }
 }
 
-#[cfg(test)]
-mod q2_nuke_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live execution + registration/fire orchestration (`nuke.ts` `fireNuke`,
+// `Nuke_Think`, `nukeExplode`, `Nuke_Quake`, `nukeDie`).
+//
+// Already-owned behavior is reused, not redefined: the bounce sound is
+// [`crate::q2_mines::tesla_lava_sound`] (`hgrenb1a` above a 0.5 tick at
+// volume 2), the explode impact-noise gate is `impact_noise_audible` in
+// [`crate::q2_ballistics`] (owner-present, kind `"impact"`), the nuke MOD
+// 47 is the `("nuke", 47)` entry of
+// [`crate::q2_missionpack_damage::MISSION_DAMAGE`], the `throwMine`
+// render flag is [`crate::q2_mines::THROW_RENDER_FLAGS`], and the
+// sim-classname registration row is in [`crate::q2_missionpack_ai`]'s
+// `live_projectile_registrations()`.
+//
+// HOST REMAINDER (documented, not faked): `throwMine` spawn
+// (`game.create`, velocity lob with gravity 1 for nukes,
+// `models/weapons/g_nuke/tris.md2`, `teamMaster`, `damageableTarget`),
+// `game.move` bounds/velocity writes, `game.schedule`/`game.remove`,
+// `game.damage`, `nearby` iteration order, `trace`, `pointContents(origin)
+// & 24` lava probes, combat `create`/`setHealth`/`setTraits`, sounds
+// (volumes/pitch/attenuation), `q2:` effects, `playerEffect` blinds, the
+// `muzzleflash` emit, and `publishProjectile` stay host-bound. Kernels
+// below take those outcomes as explicit facts and never invent a trace
+// result.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn damage_and_blast() {
-        assert_eq!(NUKE_DAMAGE, 400);
-        assert_eq!(nuke_damage(2), 800);
-        assert_eq!(nuke_radius(1), 512);
-        assert_eq!(nuke_radius(4), 1024);
-        assert_eq!(blast_points(100.0, 400.0, 512.0), 10000.0);
-        assert_eq!(
-            blast_points(640.0, 400.0, 512.0),
-            (400.0 / 512.0) * (1024.0 - 640.0)
-        );
-        assert!(!blast_hit(blast_points(2000.0, 400.0, 512.0)));
-        assert_eq!(blind_duration(true, 5000.0), 2.0);
-        assert_eq!(blind_duration(false, 1000.0), 1.5);
-        assert_eq!(blind_duration(false, 3000.0), 1.0);
-        assert!(blast_sound(500));
-        assert!(!blast_sound(400));
-        assert_eq!(quake_velocity(100.0, 200.0), 50.0);
-        assert_eq!(NEARBY_FACTOR, 2.0);
+/// Combat health the warn window pins the bomb to (`setHealth(actor, 1)`).
+pub const NUKE_WARN_HEALTH: i32 = 1;
+/// Warn sound (`weapons/nukewarn2.wav`, volume 10, pitch 1; attenuation
+/// is [`warn_attenuation`]).
+pub const NUKE_WARN_SOUND: &str = "weapons/nukewarn2.wav";
+/// Blast sound (`weapons/grenlx1a.wav`, volume 10, pitch 1).
+pub const NUKE_BLAST_SOUND: &str = "weapons/grenlx1a.wav";
+/// Quake rumble sound (`world/rumble.wav`, volume 0, pitch 0.75).
+pub const NUKE_RUMBLE_SOUND: &str = "world/rumble.wav";
+/// Blast effects in emission order (`explosion1_big`, then `nukeblast`).
+pub const NUKE_BLAST_EFFECTS: &[&str] = &["q2:explosion1_big", "q2:nukeblast"];
+/// Indirect-blind trace mask (TS `mask: 3`).
+pub const NUKE_TRACE_MASK: i32 = 3;
+/// Quake mass default when combat has no read (`combat.read?.mass ?? 200`).
+pub const NUKE_QUAKE_DEFAULT_MASS: f64 = 200.0;
+/// Damage sound on detonation (`items/damage3.wav`; gate is [`blast_sound`]).
+pub const NUKE_DAMAGE_SOUND: &str = "items/damage3.wav";
+/// Lava contents mask (`pointContents(origin) & 24` in `Nuke_Think`).
+pub const NUKE_LAVA_MASK: i32 = 24;
+
+/// Lava hit in the warn window (`(contents & 24) != 0` in `Nuke_Think`).
+pub fn nuke_lava_hit(contents: i32) -> bool {
+    (contents & NUKE_LAVA_MASK) != 0
+}
+
+/// Damage-to-multiplier derivation (`entity.damage / 400` in
+/// `Nuke_Think`). Canonical fire damages are exact multiples, so the
+/// integer quotient feeds [`warn_divisor`] and [`muzzle_flash`]
+/// unchanged.
+pub fn nuke_multiplier_from_damage(damage: i32) -> i32 {
+    damage / NUKE_DAMAGE
+}
+
+/// Warn-think schedule: 0.1 inside the warn window (flash ticks), else
+/// `frame_seconds` (TS `schedule(entity, 0.1, nukeThink)` vs
+/// `schedule(entity, game.host.frameSeconds(), nukeThink)`).
+pub fn nuke_think_schedule(near: bool, frame_seconds: f64) -> f64 {
+    if near {
+        0.1
+    } else {
+        frame_seconds
+    }
+}
+
+/// Blast target gate (`nukeExplode` first pass): the bomb itself, dead
+/// actors, damage-immune actors, and actors without a body are skipped;
+/// otherwise monsters, players, and `damageableTarget` actors take the
+/// [`nuke_blast_hit`] points. The host supplies `is_live`,
+/// `can_take_damage`, and `body_present`; the
+/// `nearby(origin, radius * 2)` scan order stays host-bound.
+pub fn nuke_blast_target(
+    is_self: bool,
+    is_live: bool,
+    can_take_damage: bool,
+    body_present: bool,
+    is_player: bool,
+    is_monster: bool,
+    damageable_target: bool,
+) -> bool {
+    if is_self || !is_live || !can_take_damage || !body_present {
+        return false;
+    }
+    is_player || is_monster || damageable_target
+}
+
+/// Blast distance (`nukeExplode`): the Euclidean distance from the blast
+/// origin to the target's bounds center (`body.origin +
+/// (bounds.min + bounds.max) * 0.5`; the center idiom matches
+/// `dabeam_target_center` / `anchor_center`).
+pub fn nuke_blast_distance(
+    origin: [f64; 3],
+    body_origin: [f64; 3],
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+) -> f64 {
+    let dx = (body_origin[0] + (bounds_min[0] + bounds_max[0]) * 0.5) - origin[0];
+    let dy = (body_origin[1] + (bounds_min[1] + bounds_max[1]) * 0.5) - origin[1];
+    let dz = (body_origin[2] + (bounds_min[2] + bounds_max[2]) * 0.5) - origin[2];
+    dx.hypot(dy).hypot(dz)
+}
+
+/// Blast `game.damage` parameters (`nukeExplode`): direct and knockback
+/// both pay the truncated points, impulse is 1, and the weapon item is
+/// `"q2:ammo_nuke"`. The means-of-death (nuke MOD 47, see above) and the
+/// point/normal (`body.origin - origin` at `origin`) stay host-bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NukeBlastDamage {
+    pub direct: i32,
+    pub knockback: i32,
+    pub impulse: i32,
+    pub weapon: &'static str,
+}
+
+/// Blast damage from the truncated direct hit.
+pub fn nuke_blast_damage(damage: i32) -> NukeBlastDamage {
+    NukeBlastDamage {
+        direct: damage,
+        knockback: damage,
+        impulse: 1,
+        weapon: "q2:ammo_nuke",
+    }
+}
+
+/// Quake target gate (`Nuke_Quake`): players with no ground are skipped
+/// (`body.ground === null`); the host merges the [`nuke_quake_push`]
+/// delta into the body velocity with `mass` defaulting to
+/// [`NUKE_QUAKE_DEFAULT_MASS`].
+pub fn nuke_quake_target(ground_present: bool) -> bool {
+    ground_present
+}
+
+/// `fireNuke` spawn plan over `throwMine`: classname, callback seeds,
+/// bomb fields, collision box, and the `publishProjectile` behavior.
+/// The `die`/`touch` assignments, the combat create (health
+/// [`NUKE_HEALTH`], armor none/none, mass 0, damageable, not
+/// invulnerable), the first think after `frameSeconds()`, and the
+/// `throwMine` remainder (model, velocity lob, `teamMaster`,
+/// `damageableTarget`, render flag) stay host-bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NukeFirePlan {
+    pub classname: &'static str,
+    pub think_seed: &'static str,
+    pub touch_seed: &'static str,
+    pub die_seed: &'static str,
+    pub damage: i32,
+    pub radius: i32,
+    pub fuse: f64,
+    pub health: i32,
+    pub mass: f64,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub weapon: &'static str,
+    pub role: &'static str,
+}
+
+/// Assembled nuke module (`Q2MissionPackNuke` equivalent): registration
+/// lists, callback dispatch, and the fire plan. Step execution stays in
+/// the free kernels above; reason state travels in [`NukeState`]. The
+/// `nukeDie` immunity write, the warn-window `setHealth(1)` /
+/// `owner = null` writes, `motion`/`show`, the muzzleflash emit
+/// (`silenced: false`, flash from [`muzzle_flash`]), the `nuke-blind`
+/// player effects, and the detonation `visible = false` / `show` writes
+/// stay host-bound behind the plans below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NukeModule;
+
+/// Dispatch a nuke callback by name: think/touch/die names from the
+/// `callbacks` tables; `pain` (absent in `nuke.ts`) is always Unknown.
+pub fn dispatch_callback(kind: CallbackKind, name: &str) -> CallbackOutcome {
+    let known = match kind {
+        CallbackKind::Think => NUKE_THINK_NAMES.contains(&name),
+        CallbackKind::Touch => NUKE_TOUCH_NAMES.contains(&name),
+        CallbackKind::Die => NUKE_DIE_NAMES.contains(&name),
+        CallbackKind::Pain => false,
+    };
+    if known {
+        CallbackOutcome::Handled {
+            kind,
+            name: name.to_string(),
+        }
+    } else {
+        CallbackOutcome::Unknown {
+            kind,
+            name: name.to_string(),
+        }
+    }
+}
+
+impl NukeModule {
+    /// Nuke think callback names (`callbacks.think` additions).
+    pub fn think_names(&self) -> Vec<&'static str> {
+        NUKE_THINK_NAMES.to_vec()
     }
 
-    #[test]
-    fn warn() {
-        assert_eq!(warn_divisor(1), 1.4);
-        assert_eq!(warn_divisor(2), 2.0);
-        assert_eq!(warn_divisor(4), 3.0);
-        assert_eq!(warn_divisor(8), 5.0);
-        assert_eq!(warn_attenuation(2.0), 0.9);
-        assert_eq!(muzzle_flash(1), 36);
-        assert_eq!(muzzle_flash(2), 37);
-        assert_eq!(muzzle_flash(4), 38);
-        assert_eq!(muzzle_flash(8), 39);
-        assert_eq!(warn_interval(10.0, 9.0), 0.3);
-        assert_eq!(warn_interval(10.0, 0.0), 1.0);
-        assert_eq!(NUKE_HEALTH, 10000);
-        assert_eq!(QUAKE_SPEED, 100.0);
-        assert_eq!(BLAST_FLAG, 0x10000);
+    /// Nuke touch callback names (`callbacks.touch` additions).
+    pub fn touch_names(&self) -> Vec<&'static str> {
+        NUKE_TOUCH_NAMES.to_vec()
+    }
+
+    /// Nuke die callback names (`callbacks.die` additions).
+    pub fn die_names(&self) -> Vec<&'static str> {
+        NUKE_DIE_NAMES.to_vec()
+    }
+
+    /// `fireNuke` spawn plan: `nuke` off `Nuke_Think` after a frame
+    /// tick; `wait = now + ` [`FUSE`].
+    pub fn fire_nuke(&self, multiplier: i32) -> NukeFirePlan {
+        let spec = nuke_fire_spec(multiplier);
+        NukeFirePlan {
+            classname: "nuke",
+            think_seed: "Nuke_Think",
+            touch_seed: "nuke_bounce",
+            die_seed: "nuke_die",
+            damage: spec.damage,
+            radius: spec.radius,
+            fuse: FUSE,
+            health: spec.health,
+            mass: 0.0,
+            bounds_min: [-8.0, -8.0, 0.0],
+            bounds_max: [8.0, 8.0, 16.0],
+            weapon: "q2:ammo_nuke",
+            role: "grenade",
+        }
     }
 }

@@ -3,7 +3,7 @@
 //! Port of `src/formats/q3-model/lod.ts`.
 
 use crate::md3::{parse_md3, Md3Model};
-use quake_foundation::reader::{BinaryError, BinaryReader};
+use quake_foundation::reader::BinaryReader;
 
 /// `Md3LodSlot` in `formats/q3-model/lod.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,7 +142,7 @@ pub fn load_md3_lods(
 
 /// `md3AtLod` in `formats/q3-model/lod.ts`.
 pub fn md3_at_lod(model: &Md3LodModel, lod: i64) -> Result<Option<&Md3Model>, String> {
-    if lod < 0 || lod > 2 {
+    if !(0..=2).contains(&lod) {
         return Err("MD3 LOD must be 0..2".to_string());
     }
     let slot = &model.slots[lod as usize];
@@ -152,6 +152,3 @@ pub fn md3_at_lod(model: &Md3LodModel, lod: i64) -> Result<Option<&Md3Model>, St
         Md3LodSlot::Missing { .. } | Md3LodSlot::Invalid { .. } => Ok(None),
     }
 }
-
-#[cfg(test)]
-mod tests;

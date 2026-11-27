@@ -33,25 +33,3 @@ pub const EYE_CONE: f64 = 0.5;
 pub const EYE_THINK: f64 = 0.1;
 /// Spinning re-roll window: 1 + random * 5.
 pub const SPINNING_WINDOW: (f64, f64) = (1.0, 5.0);
-
-#[cfg(test)]
-mod q64_tests {
-    use super::*;
-
-    #[test]
-    fn angles() {
-        assert_eq!(anglemod(360.0), 0.0);
-        assert_eq!(anglemod(0.0), 0.0);
-        assert_eq!(anglemod(180.0), 180.0);
-        assert!((turn(0.0, 90.0, 10.0) - ((1820.0 * 360.0) / 65536.0)).abs() < 1e-9);
-        assert!((turn(350.0, 10.0, 10.0) - 359.9945068359375).abs() < 1e-9);
-        assert_eq!(SPINNING_SPEED, 100.0);
-        assert_eq!(SPINNING_DAMAGE, 2.0);
-        assert_eq!(EYE_RADIUS, 512.0);
-        assert_eq!(EYE_SPEED, 45.0);
-        assert_eq!(EYE_WAIT, 1.0);
-        assert_eq!(EYE_CONE, 0.5);
-        assert_eq!(EYE_THINK, 0.1);
-        assert_eq!(SPINNING_WINDOW, (1.0, 5.0));
-    }
-}

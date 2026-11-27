@@ -37,6 +37,7 @@ use quake_contracts::session::{ActorCommand, CommandSource};
 use quake_contracts::ui::{InputAction, InputBinding};
 
 use quake_core::haptics::{SeatHaptics, SeatHapticsOptions};
+use quake_core::input_buttons::InputButton;
 use quake_core::mouse::{MouseInput, MouseTuning};
 use quake_core::pitch_drift::PitchDriftState;
 use quake_core::router::{
@@ -47,8 +48,11 @@ use quake_core::user_command::{
     InputCommandBuilder, SeatInputSample, SourceAction, UserCommandFrame, UserCommandFrameFull,
 };
 
-use crate::app_input_host::{ApplicationInputHost, CandidateProgram};
+use crate::app_config_scripts::ConsoleScriptFiles;
+use crate::app_input_host::{ApplicationInputHost, BindingCapabilities, CandidateProgram};
 use crate::input_profile;
+use quake_core::command_buffer::{CommandBuffer, CommandCvarRouting};
+use quake_core::cvars::CvarRegistry;
 
 /// `LocalPlayer` (`input.ts`): a local seat plus its
 /// simulation actor. The TS `seat` is a `SessionSeat` carrying
@@ -96,6 +100,24 @@ pub trait InputActions {
     /// for the Q3 and Q2-rerelease dialects. Absent in TS when
     /// the host omits it; the default mirrors that absence.
     fn arsenal_impulse_provider(&self, _seat: &SeatId) -> Option<ProviderId> {
+        None
+    }
+    /// `localPlayerCapacity` (`input.ts`): maximum local
+    /// players. Absent in TS when the host omits it; the live
+    /// class falls back to 4.
+    fn local_player_capacity(&self) -> Option<usize> {
+        None
+    }
+    /// `canRemoveLocalPlayer` (`input.ts`): whether the host
+    /// allows dropping a seat. Absent in TS when the host omits
+    /// it; the live class allows removal.
+    fn can_remove_local_player(&self, _seat: &SeatId) -> Option<bool> {
+        None
+    }
+    /// `bindingCapabilities` (`input.ts`): binding feature
+    /// matrix. Absent in TS when the host omits it; the live
+    /// class derives it from the network kind via the host.
+    fn binding_capabilities(&self) -> Option<BindingCapabilities> {
         None
     }
 }
@@ -159,6 +181,82 @@ pub struct Q3CommandSelection {
     pub sensitivity: f64,
 }
 
+/// `ApplicationInputCommandOwner` (`input.ts`): the retained
+/// client-source owner carried into `ApplicationInput.open` /
+/// `adoptClientSource`. The TS interface carries two optional
+/// registries over a required source registry; the optional
+/// `scripts` and `inputSettings` members are required only on
+/// the `adoptClientSource` path (`owner & { scripts }`).
+///
+/// `movement`/`fallback` overlay `cvars`: when absent the
+/// caller reads `cvars` instead (`owner.movement ?? owner.cvars`
+/// in TS). `input_settings` stands in for `MouseSettings`
+/// (`inputSettings?.cvars` in TS): the registry the seat mouse
+/// tuning reads from via `MouseSettings::read`. `routing` is
+/// the console cvar routing (`CommandCvarRouting`).
+pub struct ApplicationInputCommandOwner {
+    /// Movement registry (`movement?: CvarRegistry` in TS).
+    pub movement: Option<CvarRegistry>,
+    /// Fallback registry (`fallback?: CvarRegistry` in TS).
+    pub fallback: Option<CvarRegistry>,
+    /// Console script owner (`scripts?: ConsoleScriptFiles` in TS).
+    pub scripts: Option<ConsoleScriptFiles>,
+    /// Source registry (`cvars: CvarRegistry` in TS).
+    pub cvars: CvarRegistry,
+    /// Command buffer (`commands: CommandBuffer` in TS).
+    pub commands: CommandBuffer,
+    /// Console routing (`routing: CommandCvarRouting` in TS).
+    pub routing: Rc<dyn CommandCvarRouting>,
+    /// Seat mouse settings registry (`inputSettings?: MouseSettings`
+    /// in TS, exposed here as its underlying `CvarRegistry`).
+    pub input_settings: Option<CvarRegistry>,
+}
+
+impl ApplicationInputCommandOwner {
+    /// Movement registry (`owner.movement ?? owner.cvars` in TS).
+    pub fn movement_registry(&self) -> &CvarRegistry {
+        self.movement.as_ref().unwrap_or(&self.cvars)
+    }
+
+    /// Fallback registry (`owner.fallback ?? owner.cvars` in TS).
+    pub fn fallback_registry(&self) -> &CvarRegistry {
+        self.fallback.as_ref().unwrap_or(&self.cvars)
+    }
+
+    /// Whether the owner carries a mouse settings registry
+    /// (`owner.inputSettings !== undefined` in TS).
+    pub fn has_input_settings(&self) -> bool {
+        self.input_settings.is_some()
+    }
+
+    /// Validate the owner against a movement dialect
+    /// (`adoptClientSource` / constructor dialect gate in TS):
+    /// movement must match the live dialect, fallback must
+    /// share the source dialect.
+    pub fn validate_for_dialect(&self, dialect: CommandDialect) -> Result<(), String> {
+        if self.movement_registry().dialect != dialect
+            || self.fallback_registry().dialect != self.cvars.dialect
+        {
+            return Err(
+                "Input command owner does not match its movement and console dialects".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ApplicationInputCommandOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplicationInputCommandOwner")
+            .field("movement_dialect", &self.movement_registry().dialect)
+            .field("fallback_dialect", &self.fallback_registry().dialect)
+            .field("cvars_dialect", &self.cvars.dialect)
+            .field("has_scripts", &self.scripts.is_some())
+            .field("has_input_settings", &self.input_settings.is_some())
+            .finish()
+    }
+}
+
 /// One local seat's live input (`LocalInput` in `input.ts`).
 pub struct LiveSeat {
     pub player: LocalPlayer,
@@ -171,44 +269,18 @@ pub struct LiveSeat {
     pub client_captures: bool,
     pub q3_selection: Option<Q3CommandSelection>,
     pub arsenal: Option<ArsenalSelection>,
-    pub offhand: HashMap<String, OffhandButton>,
+    pub offhand: HashMap<String, InputButton>,
     pub ui: Option<Box<dyn SeatUi>>,
 }
 
-/// Offhand grapple/grenade edge button (`InputButton` in
-/// `input/buttons.ts`, as tracked per seat in `input.ts`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct OffhandButton {
-    pub active: bool,
-    pub key: &'static str,
-}
-
-impl OffhandButton {
-    fn down(&mut self, key: &'static str) {
-        if !self.active {
-            self.active = true;
-            self.key = key;
-        }
-    }
-
-    fn up(&mut self, key: &str) -> bool {
-        if key == "console" || self.key == key {
-            self.active = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn release(&mut self) -> bool {
-        if self.active {
-            self.active = false;
-            true
-        } else {
-            false
-        }
-    }
-}
+// Offhand grapple/grenade edge buttons are the kernel
+// `InputButton` (`quake_core::input_buttons`, port of
+// `InputButton` in `input/buttons.ts`) tracked per seat,
+// exactly as `input.ts` tracks them; the multi-source set,
+// press-duration accounting and sampling are the kernel's,
+// not re-implemented here. The stored `HashMap` is keyed by
+// the command suffix (`"grapple"` / `"grenade"`), which is
+// how `input.ts` addresses `offhandButtons`.
 
 /// Staged client command (`stagedCommands` in `input.ts`).
 #[derive(Clone, Debug, PartialEq)]
@@ -248,9 +320,11 @@ pub struct ApplicationInputLive<W: PlatformWindow, C: PlatformControllers, A: In
     staged: Vec<StagedCommand>,
     commands_active: bool,
     owns_controllers: bool,
+    archive_persistence: bool,
     haptic_load: Rc<dyn Fn(&quake_contracts::content::ResourceRequest) -> Option<Vec<u8>>>,
     player_view: Option<PlayerViewSource>,
     closed: bool,
+    command_owner: Option<ApplicationInputCommandOwner>,
 }
 
 impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInputLive<W, C, A> {
@@ -265,9 +339,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         owner: IdentityOwner,
         keyboard_seat: Option<usize>,
     ) -> Result<Self, String> {
-        let dialect = host
-            .dialect()
-            .to_string();
+        let dialect = host.dialect().to_string();
         let dialect = match dialect.as_str() {
             "q1-netquake" => CommandDialect::Q1Netquake,
             "q1-quakeworld" => CommandDialect::Q1Quakeworld,
@@ -293,15 +365,73 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             staged: Vec::new(),
             commands_active: false,
             owns_controllers: true,
+            archive_persistence: false,
             haptic_load: Rc::new(|_| None),
             player_view: None,
             closed: false,
+            command_owner: None,
         })
     }
 
     /// Command dialect.
     pub fn dialect(&self) -> CommandDialect {
         self.dialect
+    }
+
+    /// Maximum local players (`localPlayerCapacity` in
+    /// `input.ts`): the actions override, else 4.
+    pub fn local_player_capacity(&self) -> usize {
+        self.actions.local_player_capacity().unwrap_or(4)
+    }
+
+    /// Whether a local player can be removed
+    /// (`canRemoveLocalPlayer` in `input.ts`): with only one
+    /// seat left removal is never allowed; otherwise the
+    /// actions may forbid it.
+    pub fn can_remove_local_player(&self, seat_index: usize) -> bool {
+        if self.seats.len() <= 1 {
+            return false;
+        }
+        let seat_id = self.owner.seat(seat_index as u32);
+        self.actions
+            .can_remove_local_player(&seat_id)
+            .unwrap_or(true)
+    }
+
+    /// Binding capabilities (`bindingCapabilities` in
+    /// `input.ts`): the actions override, else derived from
+    /// the network kind.
+    pub fn binding_capabilities(&self) -> BindingCapabilities {
+        self.actions
+            .binding_capabilities()
+            .unwrap_or_else(|| self.host.binding_capabilities())
+    }
+
+    /// Published shared cvars owner (`sharedCvars` in
+    /// `input.ts`), when one has been published.
+    pub fn shared_cvars(&self) -> Option<&str> {
+        self.host.shared_owner()
+    }
+
+    /// Script owner (`scripts` in `input.ts`), when a client
+    /// source has been adopted. Before adoption the owner is
+    /// created from settings roots, which is host-bound.
+    pub fn scripts(&self) -> Option<&ConsoleScriptFiles> {
+        self.command_owner
+            .as_ref()
+            .and_then(|owner| owner.scripts.as_ref())
+    }
+
+    /// Enable cvar-archive persistence (`enableArchivePersistence`
+    /// in `input.ts`).
+    pub fn enable_archive_persistence(&mut self) {
+        self.archive_persistence = true;
+    }
+
+    /// Whether cvar-archive persistence is enabled
+    /// (`archivePersistence` in `input.ts`).
+    pub fn archive_persistence(&self) -> bool {
+        self.archive_persistence
     }
 
     /// Store the player-view source (`simulation` in TS,
@@ -325,11 +455,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         if self.closed {
             return Err("Application input has retired".to_string());
         }
-        if self
-            .seats
-            .iter()
-            .any(|seat| seat.seat_index == seat_index)
-        {
+        if self.seats.iter().any(|seat| seat.seat_index == seat_index) {
             return Err("Input seat is already registered".to_string());
         }
         let seat_id = self.owner.seat(seat_index as u32);
@@ -382,12 +508,14 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             now: now_ms,
         });
         haptics.set_active(true);
-        self.host
-            .register_seat(
-                seat_index,
-                client_slot,
-                baseline.iter().map(|binding| format!("{binding:?}")).collect(),
-            )?;
+        self.host.register_seat(
+            seat_index,
+            client_slot,
+            baseline
+                .iter()
+                .map(|binding| format!("{binding:?}"))
+                .collect(),
+        )?;
         self.seats.push(LiveSeat {
             player: LocalPlayer {
                 seat: seat_id,
@@ -483,7 +611,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             }
         }
         self.source_joystick = instance;
-        self.source_joystick_seat = instance.and_then(|_| seat_index);
+        self.source_joystick_seat = instance.and(seat_index);
         Ok(())
     }
 
@@ -502,6 +630,49 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
     /// (`publishCandidateCommands` in TS).
     pub fn publish_candidate(&mut self) -> Result<(), String> {
         self.host.publish_candidate()
+    }
+
+    /// Adopt a retained client source (`adoptClientSource` in TS):
+    /// the owner must carry scripts and its movement/fallback
+    /// dialects must match the live dialect and source dialect.
+    /// On success the owner becomes the live command owner
+    /// (`cvarOwner` / `consoleCvars` / `externalRouting` /
+    /// `scriptOwner` in TS).
+    pub fn adopt_client_source(
+        &mut self,
+        owner: ApplicationInputCommandOwner,
+    ) -> Result<(), String> {
+        if owner.scripts.is_none() {
+            return Err(
+                "Client input requires matching movement and source registries".to_string(),
+            );
+        }
+        owner.validate_for_dialect(self.dialect)?;
+        self.command_owner = Some(owner);
+        Ok(())
+    }
+
+    /// Retained command owner, when adopted
+    /// (`cvarOwner` / `consoleCvars` / `externalRouting` /
+    /// `scriptOwner` in TS).
+    pub fn command_owner(&self) -> Option<&ApplicationInputCommandOwner> {
+        self.command_owner.as_ref()
+    }
+
+    /// Publish shared cvars (`publishSharedCvars` in TS): the
+    /// alias is recorded on the host kernel.
+    pub fn publish_shared_cvars(&mut self, owner: impl Into<String>) {
+        self.host.publish_shared_cvars(owner);
+    }
+
+    /// Adopt a candidate cvar owner into a retained registry
+    /// (`adoptCvarOwner` in TS).
+    pub fn adopt_cvar_owner(
+        &mut self,
+        candidate: impl Into<String>,
+        retained: impl Into<String>,
+    ) -> Result<(), String> {
+        self.host.adopt_cvar_owner(candidate, retained)
     }
 
     /// Mark the next release as a profile change
@@ -526,7 +697,11 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
     /// is attached.
     pub fn wheel(&mut self, seat_index: usize, mode: &str, down: bool) -> Result<String, String> {
         let folded = self.host.wheel(seat_index, mode, down)?;
-        if let Some(seat) = self.seats.iter_mut().find(|seat| seat.seat_index == seat_index) {
+        if let Some(seat) = self
+            .seats
+            .iter_mut()
+            .find(|seat| seat.seat_index == seat_index)
+        {
             if let Some(ui) = seat.ui.as_deref_mut() {
                 ui.wheel(mode, down);
             }
@@ -538,7 +713,11 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
     /// in TS): `false` when no UI handles it.
     pub fn cycle_weapon(&mut self, seat_index: usize, direction: i32) -> Result<bool, String> {
         self.host.cycle_weapon(seat_index, direction)?;
-        let Some(seat) = self.seats.iter_mut().find(|seat| seat.seat_index == seat_index) else {
+        let Some(seat) = self
+            .seats
+            .iter_mut()
+            .find(|seat| seat.seat_index == seat_index)
+        else {
             return Ok(false);
         };
         Ok(match seat.ui.as_deref_mut() {
@@ -556,7 +735,11 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         second: usize,
     ) -> Result<bool, String> {
         self.host.switch_weapon(seat_index, first, second)?;
-        let Some(seat) = self.seats.iter_mut().find(|seat| seat.seat_index == seat_index) else {
+        let Some(seat) = self
+            .seats
+            .iter_mut()
+            .find(|seat| seat.seat_index == seat_index)
+        else {
             return Ok(false);
         };
         Ok(match seat.ui.as_deref_mut() {
@@ -700,7 +883,9 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             // `InputActions::execute` through `execute_commands`.
             let _ = text;
         } else {
-            self.staged.push(StagedCommand::Console { text: text.to_string() });
+            self.staged.push(StagedCommand::Console {
+                text: text.to_string(),
+            });
         }
     }
 
@@ -709,7 +894,9 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         if self.commands_active && dispatch {
             let _ = text;
         } else {
-            self.staged.push(StagedCommand::Reliable { text: text.to_string() });
+            self.staged.push(StagedCommand::Reliable {
+                text: text.to_string(),
+            });
         }
     }
 
@@ -791,7 +978,8 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
                     continue;
                 }
             }
-            seat.haptics.set_active(seat.input.focus() == SeatInputFocus::Game);
+            seat.haptics
+                .set_active(seat.input.focus() == SeatInputFocus::Game);
             // The tactile pattern load is host-bound (content
             // mounts); the gate above is the orchestration.
             fired = true;
@@ -801,7 +989,10 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
 
     /// `bindHaptics` (`input.ts`): replace the tactile loader
     /// and invalidate per-seat caches.
-    pub fn bind_haptics(&mut self, load: Rc<dyn Fn(&quake_contracts::content::ResourceRequest) -> Option<Vec<u8>>>) {
+    pub fn bind_haptics(
+        &mut self,
+        load: Rc<dyn Fn(&quake_contracts::content::ResourceRequest) -> Option<Vec<u8>>>,
+    ) {
         for seat in &mut self.seats {
             seat.haptics.invalidate_assets();
         }
@@ -812,6 +1003,10 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
     /// `-grenade` in `activateCommands`, `input.ts`): the
     /// capability gate drops `+` presses when the session has
     /// no selected offhand action; edges execute the command.
+    /// `key` is the command argument, or `"console"` when the
+    /// command carried none (the TS default); a `-` press
+    /// without an argument releases every source,
+    /// `now_ms` is `this.now()` in TS.
     pub fn offhand_press(
         &mut self,
         seat_index: usize,
@@ -819,10 +1014,12 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         capability: bool,
         key: &'static str,
         pressed: bool,
+        now_ms: f64,
     ) -> Result<bool, String> {
         if !offhand_allowed(capability, pressed) {
             if pressed {
-                self.actions.print("This session has no selected offhand action.\n");
+                self.actions
+                    .print("This session has no selected offhand action.\n");
             }
             return Ok(false);
         }
@@ -833,15 +1030,15 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
                 .find(|seat| seat.seat_index == seat_index)
                 .ok_or_else(|| "Command selection has no local seat".to_string())?;
             let button = seat.offhand.entry(name.to_string()).or_default();
-            let was_active = button.active;
+            let was_active = button.active();
             if pressed {
-                button.down(key);
+                button.down(key, now_ms);
             } else if key == "console" {
-                button.release();
+                button.release(now_ms);
             } else {
-                button.up(key);
+                button.up(key, now_ms);
             }
-            (was_active != button.active, seat.player.seat.clone())
+            (was_active != button.active(), seat.player.seat.clone())
         };
         if changed {
             let command = if pressed {
@@ -856,6 +1053,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
 
     /// Release offhand buttons (`releaseOffhand` in TS).
     fn release_offhand(&mut self, all: bool) {
+        let now_ms = self.window.ticks() as f64;
         let mut released: Vec<(SeatId, String)> = Vec::new();
         for seat in &mut self.seats {
             if !all && seat.input.focused() && seat.input.focus() == SeatInputFocus::Game {
@@ -864,7 +1062,8 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             let names: Vec<String> = seat.offhand.keys().cloned().collect();
             for name in names {
                 if let Some(button) = seat.offhand.get_mut(&name) {
-                    if button.release() {
+                    if button.active() {
+                        button.release(now_ms);
                         released.push((seat.player.seat.clone(), name));
                     }
                 }
@@ -926,7 +1125,8 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             }
         }
         for seat in &mut self.seats {
-            seat.haptics.set_active(seat.input.focus() == SeatInputFocus::Game);
+            seat.haptics
+                .set_active(seat.input.focus() == SeatInputFocus::Game);
             let _ = seat.haptics.update();
         }
     }
@@ -944,10 +1144,15 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         };
         let now = self.window.ticks() as f64 / 1000.0;
         let seat_event = match event {
-            PlatformEvent::Key { timestamp, down, scancode, .. } => SeatInputEvent::Key {
+            PlatformEvent::Key {
+                timestamp,
+                down,
+                scancode,
+                ..
+            } => SeatInputEvent::Key {
                 seat: seat_id,
                 time_ms: f64::from(*timestamp) / 1000.0,
-                code: (*scancode as u32).max(0),
+                code: (*scancode as u32),
                 down: *down,
             },
             PlatformEvent::Text { timestamp, text } => SeatInputEvent::Text {
@@ -955,19 +1160,30 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
                 time_ms: f64::from(*timestamp) / 1000.0,
                 text: text.clone(),
             },
-            PlatformEvent::MouseMotion { timestamp, dx, dy, .. } => SeatInputEvent::MouseMotion {
+            PlatformEvent::MouseMotion {
+                timestamp, dx, dy, ..
+            } => SeatInputEvent::MouseMotion {
                 seat: seat_id,
                 time_ms: f64::from(*timestamp) / 1000.0,
                 position: (0.0, 0.0),
                 delta: (f64::from(*dx), f64::from(*dy)),
             },
-            PlatformEvent::MouseButton { timestamp, down, button, .. } => SeatInputEvent::MouseButton {
+            PlatformEvent::MouseButton {
+                timestamp,
+                down,
+                button,
+                ..
+            } => SeatInputEvent::MouseButton {
                 seat: seat_id,
                 time_ms: f64::from(*timestamp) / 1000.0,
                 button: u32::from(*button),
                 down: *down,
             },
-            PlatformEvent::MouseWheel { timestamp, precise_y, .. } => SeatInputEvent::MouseWheel {
+            PlatformEvent::MouseWheel {
+                timestamp,
+                precise_y,
+                ..
+            } => SeatInputEvent::MouseWheel {
                 seat: seat_id,
                 time_ms: f64::from(*timestamp) / 1000.0,
                 delta: (0.0, f64::from(*precise_y)),
@@ -975,9 +1191,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             _ => return,
         };
         let _ = now;
-        let seat_index = self
-            .keyboard_seat
-            .expect("seat resolved above");
+        let seat_index = self.keyboard_seat.expect("seat resolved above");
         let position = self
             .seats
             .iter()
@@ -997,7 +1211,12 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
                     seat.input.gamepad_cancel_calibration();
                 }
             }
-            ControllerEvent::Axis { instance, axis, value, .. } => {
+            ControllerEvent::Axis {
+                instance,
+                axis,
+                value,
+                ..
+            } => {
                 let _ = (instance, axis, value);
                 // Axis state folds into the seat gamepad on
                 // the next sample; the routing table records
@@ -1297,7 +1516,11 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
     }
 
     /// Set mouse tuning for one seat.
-    pub fn set_mouse_tuning(&mut self, seat_index: usize, tuning: MouseTuning) -> Result<(), String> {
+    pub fn set_mouse_tuning(
+        &mut self,
+        seat_index: usize,
+        tuning: MouseTuning,
+    ) -> Result<(), String> {
         let seat = self
             .seats
             .iter_mut()
@@ -1423,14 +1646,29 @@ fn dispatch_seat_input<A: InputActions>(
 }
 
 /// `Number(text)` for command arguments (`executeUiCommand` in
-/// `input.ts`): blank text is zero, unparseable text is NaN.
+/// `input.ts`): blank text is zero, unparseable text is NaN,
+/// and non-decimal integer literals (`0x`/`0b`/`0o`) count,
+/// as they do under `Number`.
 fn js_number(text: &str) -> f64 {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        0.0
-    } else {
-        trimmed.parse::<f64>().unwrap_or(f64::NAN)
+        return 0.0;
     }
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0b", 2),
+        ("0B", 2),
+        ("0o", 8),
+        ("0O", 8),
+    ] {
+        if let Some(digits) = trimmed.strip_prefix(prefix) {
+            return i64::from_str_radix(digits, radix)
+                .map(|value| value as f64)
+                .unwrap_or(f64::NAN);
+        }
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// Offhand capability gate (`+grapple`/`+grenade` in

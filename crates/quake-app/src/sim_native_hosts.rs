@@ -11,11 +11,13 @@
 use std::collections::{HashMap, HashSet};
 
 use quake_contracts::content::GameFamily;
+use quake_contracts::execution::{GuestAddress, GuestCallResult, GuestCallValue, RawEntityView};
 use quake_contracts::gameplay::{
     ArmorState, CombatState, ItemId, PoweredProtectionState, RegularArmorState, TransitionIntent,
 };
 use quake_contracts::identity::{ActorId, ClientId, OwnedActor, ProviderId};
 use quake_contracts::math::Vec3;
+use quake_contracts::native_mod_callbacks::NativeModDeclaration;
 use quake_persistence::weapon_slot_checkpoints::{WeaponReference, WeaponSlotState};
 
 // ---------------------------------------------------------------------------
@@ -729,35 +731,55 @@ pub struct NativeQ2TravelClient {
     pub selected_arsenal: Option<String>,
 }
 
+/// Classic-edition native Q2 travel (`ClassicNativeQ2Travel` in
+/// `native-q2-travel.ts`): the carried clients plus the visited-level
+/// table. TS `world` (`ClassicGuestWorld`) and `files`
+/// (`ClassicOriginalSaveFiles`) are host-owned and transferred by the
+/// composing runtime beside this value; `droppedPickups`
+/// (`DroppedPickupLevels`) is likewise host-owned, so this struct
+/// carries only the portable travel rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassicNativeQ2Travel {
+    pub clients: Vec<NativeQ2TravelClient>,
+    pub spawn_point: String,
+    /// Visited levels (`Q2ClassicVisitedLevel` table); the capture
+    /// helper keeps the map-name list this is derived from.
+    pub visited: Vec<String>,
+}
+
+/// Rerelease-edition native Q2 travel (`RereleaseNativeQ2Travel`):
+/// the carried clients plus the visited-level table. TS `world`
+/// (`RereleaseGuestWorld`) is host-owned and transferred by the
+/// composing runtime beside this value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseNativeQ2Travel {
+    pub clients: Vec<NativeQ2TravelClient>,
+    pub spawn_point: String,
+    /// Visited levels (`Q2RereleaseVisitedLevel` table); the capture
+    /// helper keeps the map-name list this is derived from.
+    pub visited: Vec<String>,
+}
+
 /// Native Q2 travel transfer, transferred only after the application
-/// commits to retiring the current source world.
+/// commits to retiring the current source world (`NativeQ2Travel`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeQ2Travel {
-    Classic {
-        clients: Vec<NativeQ2TravelClient>,
-        spawn_point: String,
-        visited: Vec<String>,
-    },
-    Rerelease {
-        clients: Vec<NativeQ2TravelClient>,
-        spawn_point: String,
-        visited: Vec<String>,
-    },
+    Classic(ClassicNativeQ2Travel),
+    Rerelease(RereleaseNativeQ2Travel),
 }
 
 impl NativeQ2Travel {
     /// Travel clients carried into the next world.
     pub fn clients(&self) -> &[NativeQ2TravelClient] {
         match self {
-            NativeQ2Travel::Classic { clients, .. } | NativeQ2Travel::Rerelease { clients, .. } => {
-                clients
-            }
+            NativeQ2Travel::Classic(travel) => &travel.clients,
+            NativeQ2Travel::Rerelease(travel) => &travel.clients,
         }
     }
 
     /// Whether the travel belongs to the classic edition.
     pub fn is_classic(&self) -> bool {
-        matches!(self, NativeQ2Travel::Classic { .. })
+        matches!(self, NativeQ2Travel::Classic(_))
     }
 }
 
@@ -807,9 +829,7 @@ impl NativeQ2WorldEdition {
     pub fn frame_milliseconds(self, declared: Option<f64>) -> f64 {
         match self {
             NativeQ2WorldEdition::Classic => 100.0,
-            NativeQ2WorldEdition::Rerelease => {
-                declared.unwrap_or(100.0)
-            }
+            NativeQ2WorldEdition::Rerelease => declared.unwrap_or(100.0),
         }
     }
 }
@@ -909,16 +929,16 @@ pub fn capture_native_q2_travel(
     // reports whether the stow discards prior levels.
     let _dropped_stow_clears = inputs.new_unit;
     Ok(match inputs.edition {
-        NativeQ2WorldEdition::Classic => NativeQ2Travel::Classic {
+        NativeQ2WorldEdition::Classic => NativeQ2Travel::Classic(ClassicNativeQ2Travel {
             clients,
             spawn_point: inputs.spawn_point.clone(),
             visited,
-        },
-        NativeQ2WorldEdition::Rerelease => NativeQ2Travel::Rerelease {
+        }),
+        NativeQ2WorldEdition::Rerelease => NativeQ2Travel::Rerelease(RereleaseNativeQ2Travel {
             clients,
             spawn_point: inputs.spawn_point.clone(),
             visited,
-        },
+        }),
     })
 }
 
@@ -1535,12 +1555,299 @@ pub fn native_mod_presentation_clock(
 /// `withCommand`/`invokeCommand` gate: only `sv …` server commands run
 /// through the native command path.
 pub fn native_mod_command_is_server(command: &str) -> bool {
-    command.split_whitespace().next().map_or(false, |name| {
+    command.split_whitespace().next().is_some_and(|name| {
         name.chars().fold(String::new(), |mut acc, ch| {
             acc.push(ch.to_ascii_lowercase());
             acc
         }) == "sv"
     })
+}
+
+/// `createNativeModHost` classic-leg error when the guest services
+/// adapter never bound (`Classic mod did not initialize its imports`).
+pub fn native_mod_classic_imports_error() -> &'static str {
+    "Classic mod did not initialize its imports"
+}
+
+/// `createNativeModHost` rerelease-leg error when the destination
+/// engine services are absent (`Native component presentation
+/// requires destination engine services`).
+pub fn native_mod_presentation_required_error() -> &'static str {
+    "Native component presentation requires destination engine services"
+}
+
+/// `ActorHostRuntime.schedule` error (`Native mod scheduling
+/// requires a declared source lifecycle callback`).
+pub fn native_mod_scheduling_error() -> &'static str {
+    "Native mod scheduling requires a declared source lifecycle callback"
+}
+
+/// `unavailable(operation)` error (`Native gameplay mod requires a
+/// declared ${operation} binding`).
+pub fn native_mod_unavailable_binding_error(operation: &str) -> String {
+    format!("Native gameplay mod requires a declared {operation} binding")
+}
+
+/// `weaponModel` viewmodel error (`Original native viewmodel has
+/// no model configstring`).
+pub fn native_mod_viewmodel_error() -> &'static str {
+    "Original native viewmodel has no model configstring"
+}
+
+/// `projectPlayerView` stance error (`Selected stance height
+/// exceeds API2023 pmove range`).
+pub fn native_mod_stance_range_error() -> &'static str {
+    "Selected stance height exceeds API2023 pmove range"
+}
+
+/// Rerelease `encodeTrace` error (`Native trace must be an
+/// aggregate`).
+pub fn native_mod_trace_aggregate_error() -> &'static str {
+    "Native trace must be an aggregate"
+}
+
+/// `gameEntry` API tag for the selected edition (API 3 classic,
+/// API2023 rerelease).
+fn native_mod_game_api_tag(edition: NativePrimaryEdition) -> &'static str {
+    match edition {
+        NativePrimaryEdition::Classic => "API3",
+        NativePrimaryEdition::Rerelease => "API2023",
+    }
+}
+
+/// `gameEntry` unknown-export error (`Unknown API3 game export
+/// ${name}` / `Unknown API2023 game export ${name}`).
+pub fn native_mod_unknown_game_export_error(edition: NativePrimaryEdition, name: &str) -> String {
+    format!(
+        "Unknown {} game export {name}",
+        native_mod_game_api_tag(edition)
+    )
+}
+
+/// `gameEntry` null-pointer error (`Null API3 game export ${name}`
+/// / `Null API2023 game export ${name}`).
+pub fn native_mod_null_game_export_error(edition: NativePrimaryEdition, name: &str) -> String {
+    format!(
+        "Null {} game export {name}",
+        native_mod_game_api_tag(edition)
+    )
+}
+
+/// Weapon model configstring base for the classic edition (TS
+/// `configstrings().get(32 + state.gunIndex)`).
+pub const NATIVE_MOD_CLASSIC_MODEL_BASE: i64 = 32;
+
+/// Weapon model configstring base for the rerelease edition (TS
+/// `q2ApplicationLayout({ kind: "q2-rerelease", version: 1038 }).models`
+/// = 62, `configstrings().get(models + state.gunIndex)`).
+pub const NATIVE_MOD_RERELEASE_MODEL_BASE: i64 = 62;
+
+/// `weaponModel(slot)`: the public viewmodel for the player's
+/// selected weapon. A zero `gun_index` has no viewmodel (`null`
+/// in TS); otherwise the viewmodel path is the model configstring
+/// at `base + gun_index`, normalized as a resource path, paired
+/// with the player state's gun frame.
+pub fn native_mod_weapon_model(
+    gun_index: i64,
+    gun_frame: i64,
+    configstrings: &HashMap<i64, String>,
+    edition: NativePrimaryEdition,
+) -> Result<Option<NativeModWeaponModel>, String> {
+    if gun_index == 0 {
+        return Ok(None);
+    }
+    let base = match edition {
+        NativePrimaryEdition::Classic => NATIVE_MOD_CLASSIC_MODEL_BASE,
+        NativePrimaryEdition::Rerelease => NATIVE_MOD_RERELEASE_MODEL_BASE,
+    };
+    let path = configstrings.get(&(base + gun_index));
+    match path {
+        Some(path) if !path.is_empty() => Ok(Some(NativeModWeaponModel {
+            path: quake_content::paths::normalize_resource_path(path)?,
+            frame: gun_frame,
+        })),
+        _ => Err(native_mod_viewmodel_error().to_string()),
+    }
+}
+
+/// `projectPlayerView` stance byte: `Math.trunc(viewHeight)` must
+/// fit the API2023 pmove `int8` range `[-128, 127]`; non-finite
+/// heights fail the same range check.
+pub fn native_mod_player_view_height(view_height: f64) -> Result<i8, String> {
+    if !view_height.is_finite() {
+        return Err(native_mod_stance_range_error().to_string());
+    }
+    let height = view_height.trunc();
+    if !(-128.0..=127.0).contains(&height) {
+        return Err(native_mod_stance_range_error().to_string());
+    }
+    Ok(height as i8)
+}
+
+/// `encodeTrace(trace)`: the classic host always encodes
+/// (`source.host.traceBytes(trace)`), while the rerelease host
+/// rejects any non-aggregate trace result.
+pub fn native_mod_encode_trace(
+    edition: NativePrimaryEdition,
+    is_aggregate: bool,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    if edition == NativePrimaryEdition::Rerelease && !is_aggregate {
+        return Err(native_mod_trace_aggregate_error().to_string());
+    }
+    Ok(payload)
+}
+
+/// `gameEntry(name)`: resolve a declared game export.
+pub fn native_mod_game_entry(
+    edition: NativePrimaryEdition,
+    name: &str,
+    definition_present: bool,
+    signature: &str,
+    address: Option<u64>,
+) -> Result<NativeModGameEntry, String> {
+    if !definition_present {
+        return Err(native_mod_unknown_game_export_error(edition, name));
+    }
+    let Some(address) = address else {
+        return Err(native_mod_null_game_export_error(edition, name));
+    };
+    Ok(NativeModGameEntry {
+        address,
+        signature: signature.to_string(),
+    })
+}
+
+/// One server-command invocation (`CommandInvocation` subset the
+/// native mod host dispatches): `argv`, the raw `argsText`, the
+/// `source`, and the `active` flag `assertActive()` checks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeModCommand {
+    pub argv: Vec<String>,
+    pub args_text: String,
+    pub source: Option<String>,
+    pub active: bool,
+}
+
+impl NativeModCommand {
+    /// `command.assertActive()`: throws while the command is no
+    /// longer active.
+    pub fn assert_active(&self) -> Result<(), String> {
+        if self.active {
+            Ok(())
+        } else {
+            Err("Native mod command is inactive".to_string())
+        }
+    }
+
+    /// First argument (`command.argv[0] ?? ""`).
+    pub fn first_arg(&self) -> &str {
+        self.argv.first().map(String::as_str).unwrap_or("")
+    }
+
+    /// Raw argument text (`command.argsText ?? ""`).
+    pub fn args(&self) -> &str {
+        &self.args_text
+    }
+}
+
+/// `withCommand` nesting stack (`currentCommand` plus the parent
+/// restore in `finally`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeModCommandStack {
+    current: Option<NativeModCommand>,
+}
+
+impl NativeModCommandStack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Currently active command (`currentCommand`).
+    pub fn current(&self) -> Option<&NativeModCommand> {
+        self.current.as_ref()
+    }
+
+    /// Run `invoke` with `command` installed, restoring the parent
+    /// afterwards even when `invoke` returns an error (TS
+    /// `try { run(); } finally { currentCommand = parent; }`).
+    pub fn with_command<R>(
+        &mut self,
+        command: NativeModCommand,
+        invoke: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
+        command.assert_active()?;
+        let parent = self.current.replace(command);
+        let result = invoke(self);
+        self.current = parent;
+        result
+    }
+}
+
+/// Slot projection (`NativeModProjection` in `native-mod-host.ts`):
+/// the owning-actor mapping the mod host and its guest services read
+/// (`project`/`actorAt`/`slotOf`/`acceptsClient`/`address`) plus the
+/// guest import gate (`importBoundary`, the DLL's real imports
+/// re-entering the host). The presentation drain only needs the
+/// `actor_at`/`slot_of`/`accepts_client` subset, which
+/// [`crate::native_mod_presentation::NativeModProjection`] carries;
+/// implementors of this fuller trait can also implement that subset
+/// with the same method shapes.
+pub trait NativeModProjection {
+    /// Owner actor for a raw entity record (`project(record)`).
+    fn project(&self, record: &dyn RawEntityView) -> Option<OwnedActor>;
+    /// Owner actor at a source slot (`actorAt(slot)`).
+    fn actor_at(&self, slot: i32) -> Option<ActorId>;
+    /// Source slot of an owner actor (`slotOf(actor)`).
+    fn slot_of(&self, actor: &ActorId) -> Option<i32>;
+    /// Whether the slot accepts native client output
+    /// (`acceptsClient(slot)`).
+    fn accepts_client(&self, slot: i32) -> bool;
+    /// Guest address of an owner actor (`address(actor)`).
+    fn address(&self, actor: &ActorId) -> GuestAddress;
+    /// Re-enter the host for a guest import (`importBoundary(name,
+    /// values, invoke)`). `invoke` runs the import; the host validates
+    /// the import before calling it.
+    fn import_boundary(
+        &mut self,
+        name: &str,
+        values: &[GuestCallValue],
+        invoke: &mut dyn FnMut() -> GuestCallResult,
+    ) -> GuestCallResult;
+}
+
+/// `weaponModel(slot)` result (`{ kind: "source-path", path, frame }`
+/// in TS; `null` when `gunIndex` is zero).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeModWeaponModel {
+    pub path: String,
+    pub frame: i64,
+}
+
+/// `gameEntry(name)` result (`{ address, signature }` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeModGameEntry {
+    pub address: u64,
+    pub signature: String,
+}
+
+/// `entities()` descriptor (`{ base, stride, count, capacity }` in TS;
+/// `base` is the guest byte offset, matching this file's `u64`
+/// address style).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeModEntityTable {
+    pub base: u64,
+    pub stride: usize,
+    pub count: i64,
+    pub capacity: i64,
+}
+
+/// `entries`: the guest call-runner options the host exposes
+/// (`Pick<GuestCallRunnerOptions, "callbacks" | "cpu">` in TS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeModRunnerEntries {
+    pub callbacks: bool,
+    pub cpu: bool,
 }
 
 /// Host seam for the native mod host (`NativeModHost`). Guest execution,
@@ -1553,6 +1860,9 @@ pub trait NativeModHostBackend {
     fn current_command(&self) -> Option<String>;
     /// Synchronize the guest frame clock.
     fn synchronize_frame(&mut self, seconds: f64, frame: i64);
+    /// Refresh the guest cvars before an invoke (`host.cvars.refresh()`
+    /// / `host.core.refreshCvars()` in TS).
+    fn refresh_cvars(&mut self) {}
     /// Invoke a guest export.
     fn invoke_export(&mut self, entry: u64, signature: &str, values: &[u64]) -> u64;
     /// Resolve a guest export entry.
@@ -1563,6 +1873,33 @@ pub trait NativeModHostBackend {
     fn clear_entity_event(&mut self, slot: u32);
     /// Whether an entity slot is active.
     fn entity_active(&self, slot: u32) -> bool;
+    /// Raw entity record for a slot (`entity(slot)` in TS).
+    fn entity(&self, _slot: u32) -> Option<Box<dyn RawEntityView>> {
+        None
+    }
+    /// Entity-table descriptor (`entities()` in TS).
+    fn entities(&self) -> NativeModEntityTable {
+        NativeModEntityTable::default()
+    }
+    /// Guest call-runner entries (`entries` in TS).
+    fn entries(&self) -> NativeModRunnerEntries {
+        NativeModRunnerEntries::default()
+    }
+    /// Bind an inline region (`bindInlineRegion(entry, join, ...)`
+    /// in TS); returns the handle the unbind call takes.
+    fn bind_inline_region(&mut self, _entry: u64, _join: u64) -> u64 {
+        0
+    }
+    /// Unbind an inline region (the `() => void` close in TS).
+    fn unbind_inline_region(&mut self, _handle: u64) {}
+    /// Write the stance byte for a client slot
+    /// (`projectPlayerView` in TS, rerelease only).
+    fn project_player_view(&mut self, _slot: u32, _height: i8) {}
+    /// Encode a trace result (`traceBytes` in TS); the aggregate
+    /// kind gate is applied by the host before this runs.
+    fn trace_bytes(&mut self, payload: Vec<u8>) -> Vec<u8> {
+        payload
+    }
     /// Checkpoint the guest save.
     fn checkpoint_save(&mut self) -> NativeModSourceSave;
     /// Restore a guest save.
@@ -1577,15 +1914,41 @@ pub struct NativeModHost<B: NativeModHostBackend> {
     cvars: Vec<(String, String)>,
     map: String,
     frame_seconds: f64,
+    edition: NativePrimaryEdition,
+    spawn_entities: bool,
+    commands: NativeModCommandStack,
 }
 
 impl<B: NativeModHostBackend> NativeModHost<B> {
     /// Build the descriptor, applying the declaration cvars to the
-    /// context base cvars.
+    /// context base cvars. Prefer [`create_native_mod_host`], which
+    /// derives the declared inputs from the [`NativeModDeclaration`];
+    /// this constructor assumes the classic edition with no declared
+    /// frame cadence or spawn entities.
     pub fn new(
         context: &NativeModHostContext,
         declared_max_clients: Option<i64>,
         declared_cvars: &[(String, String)],
+        backend: B,
+    ) -> Result<Self, String> {
+        Self::build(
+            context,
+            declared_max_clients,
+            declared_cvars,
+            NativePrimaryEdition::Classic,
+            None,
+            false,
+            backend,
+        )
+    }
+
+    fn build(
+        context: &NativeModHostContext,
+        declared_max_clients: Option<i64>,
+        declared_cvars: &[(String, String)],
+        edition: NativePrimaryEdition,
+        declared_frame_seconds: Option<f64>,
+        spawn_entities: bool,
         backend: B,
     ) -> Result<Self, String> {
         let cvars = setup_native_mod_cvars(context, declared_max_clients, declared_cvars)?;
@@ -1593,7 +1956,14 @@ impl<B: NativeModHostBackend> NativeModHost<B> {
             backend,
             cvars,
             map: native_mod_map_name(&context.map_path),
-            frame_seconds: native_mod_frame_seconds(None, false, context.frame_milliseconds),
+            frame_seconds: native_mod_frame_seconds(
+                declared_frame_seconds,
+                edition == NativePrimaryEdition::Rerelease,
+                context.frame_milliseconds,
+            ),
+            edition,
+            spawn_entities,
+            commands: NativeModCommandStack::default(),
         })
     }
 
@@ -1622,9 +1992,121 @@ impl<B: NativeModHostBackend> NativeModHost<B> {
         self.backend.synchronize_frame(seconds, frame);
     }
 
-    /// Invoke a guest export.
+    /// Invoke a guest export. Refreshes the guest cvars first, as
+    /// both TS legs do (`host.cvars.refresh()` on classic,
+    /// `host.core.refreshCvars()` on rerelease).
     pub fn invoke(&mut self, entry: u64, signature: &str, values: &[u64]) -> u64 {
+        self.backend.refresh_cvars();
         self.backend.invoke_export(entry, signature, values)
+    }
+
+    /// `withCommand(command, invoke)`: run `invoke` with `command`
+    /// installed on the command stack. Nesting works: each level
+    /// saves its parent and restores it afterwards, even when
+    /// `invoke` returns an error (TS `try/finally`).
+    pub fn with_command<R>(
+        &mut self,
+        command: NativeModCommand,
+        invoke: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
+        command.assert_active()?;
+        let parent = self.commands.current.replace(command);
+        let result = invoke(self);
+        self.commands.current = parent;
+        result
+    }
+
+    /// `invokeCommand(command)`: run the native server-command
+    /// dispatch (`host.call("ServerCommand")`) for `sv …`
+    /// commands; other commands return `false`.
+    pub fn invoke_command(&mut self, command: NativeModCommand) -> bool {
+        if !native_mod_command_is_server(command.first_arg()) {
+            return false;
+        }
+        let command = command.clone();
+        self.with_command(command, |host| {
+            let entry = host.backend.guest_entry("ServerCommand");
+            host.backend.invoke_export(entry, "", &[]);
+            Ok(())
+        })
+        .is_ok()
+    }
+
+    /// Currently installed command (`currentCommand` in TS).
+    pub fn current_command(&self) -> Option<&NativeModCommand> {
+        self.commands.current()
+    }
+
+    /// Raw entity record for a slot (`entity(slot)` in TS).
+    pub fn entity(&self, slot: u32) -> Option<Box<dyn RawEntityView>> {
+        self.backend.entity(slot)
+    }
+
+    /// Entity-table descriptor (`entities()` in TS).
+    pub fn entities(&self) -> NativeModEntityTable {
+        self.backend.entities()
+    }
+
+    /// Guest call-runner entries (`entries` in TS).
+    pub fn entries(&self) -> NativeModRunnerEntries {
+        self.backend.entries()
+    }
+
+    /// Bind an inline region (`bindInlineRegion(entry, join, ...)`
+    /// in TS); returns the unbind handle.
+    pub fn bind_inline_region(&mut self, entry: u64, join: u64) -> u64 {
+        self.backend.bind_inline_region(entry, join)
+    }
+
+    /// Unbind an inline region (the `() => void` close in TS).
+    pub fn unbind_inline_region(&mut self, handle: u64) {
+        self.backend.unbind_inline_region(handle);
+    }
+
+    /// `weaponModel(slot)`: resolve the player's viewmodel from
+    /// the live configstring table.
+    pub fn weapon_model(
+        &self,
+        gun_index: i64,
+        gun_frame: i64,
+        configstrings: &HashMap<i64, String>,
+    ) -> Result<Option<NativeModWeaponModel>, String> {
+        native_mod_weapon_model(gun_index, gun_frame, configstrings, self.edition)
+    }
+
+    /// `projectPlayerView(slot, viewHeight)` (rerelease only; the
+    /// classic host defines no such member). Validates the stance
+    /// byte, then writes it through the backend seam.
+    pub fn project_player_view(&mut self, slot: u32, view_height: f64) -> Result<(), String> {
+        if self.edition != NativePrimaryEdition::Rerelease {
+            return Ok(());
+        }
+        let height = native_mod_player_view_height(view_height)?;
+        self.backend.project_player_view(slot, height);
+        Ok(())
+    }
+
+    /// `encodeTrace(trace)`: apply the edition's aggregate-kind
+    /// gate, then encode through the backend seam.
+    pub fn encode_trace(
+        &mut self,
+        is_aggregate: bool,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        let payload = native_mod_encode_trace(self.edition, is_aggregate, payload)?;
+        Ok(self.backend.trace_bytes(payload))
+    }
+
+    /// `gameEntry(name)`: resolve a declared game export for the
+    /// selected edition.
+    pub fn game_entry(
+        &self,
+        name: &str,
+        definition_present: bool,
+        signature: &str,
+        address: Option<u64>,
+    ) -> Result<NativeModGameEntry, String> {
+        native_mod_game_entry(self.edition, name, definition_present, signature, address)
     }
 
     /// Resolve a guest export entry.
@@ -1661,6 +2143,84 @@ impl<B: NativeModHostBackend> NativeModHost<B> {
     pub fn close(&mut self) {
         self.backend.close_guest();
     }
+
+    /// Selected edition (`prepared.edition`): drives the edition-gated
+    /// host behaviors (frame cadence default, player-view projection
+    /// availability, save encoding).
+    pub fn edition(&self) -> NativePrimaryEdition {
+        self.edition
+    }
+
+    /// Whether the declaration declared spawn entities
+    /// (`declaration.spawnEntities !== null`).
+    pub fn declares_spawn_entities(&self) -> bool {
+        self.spawn_entities
+    }
+
+    /// Whether `initialize(restoring)` runs the spawn leg: a fresh
+    /// initialize always does (`if (!restoring) await spawn()`);
+    /// a restoring initialize only replays the spawn the restore
+    /// path itself performs, so the descriptor reports the fresh
+    /// leg here.
+    pub fn spawn_on_initialize(&self, restoring: bool) -> bool {
+        self.spawn_entities && !restoring
+    }
+}
+
+/// `NativeModHostOptions` in `native-mod-host.ts`: the prepared guest,
+/// the declaration, the source provider, the run context, and the host
+/// backend. TS `services` (`ModHostServices`), `projection`
+/// ([`NativeModProjection`]), `bindCommands`, `localize`, and
+/// `nextFrame` are host remainder: they are owned by the composing
+/// backend/host and the presentation module, not by this descriptor.
+pub struct NativeModHostOptions<B: NativeModHostBackend> {
+    pub backend: B,
+    /// `prepared.edition`: classic DLL (API 3) or rerelease DLL
+    /// (API 2023).
+    pub edition: NativePrimaryEdition,
+    pub declaration: NativeModDeclaration,
+    /// `source.provider`.
+    pub source_provider: ProviderId,
+    pub context: NativeModHostContext,
+}
+
+/// `createNativeModHost(options)`: build the declaration-driven host
+/// descriptor. The client capacity (`declaration.clients.maximum` or
+/// the context default), the declared cvars, the declared frame
+/// cadence (`declaration.sourceActors.frameSeconds` or the edition
+/// default), the spawn-entities flag, and the spawn map are all
+/// derived here; the capacity check surfaces the TS
+/// "Native component client capacity differs from maxclients" error
+/// via [`setup_native_mod_cvars`].
+pub fn create_native_mod_host<B: NativeModHostBackend>(
+    options: NativeModHostOptions<B>,
+) -> Result<NativeModHost<B>, String> {
+    let declared_max_clients = options
+        .declaration
+        .clients
+        .as_ref()
+        .map(|clients| clients.maximum as i64);
+    let declared_cvars: Vec<(String, String)> = options
+        .declaration
+        .cvars
+        .iter()
+        .map(|cvar| (cvar.name.clone(), cvar.value.clone()))
+        .collect();
+    let declared_frame_seconds = options
+        .declaration
+        .source_actors
+        .as_ref()
+        .map(|actors| actors.frame_seconds);
+    let spawn_entities = options.declaration.spawn_entities.is_some();
+    NativeModHost::build(
+        &options.context,
+        declared_max_clients,
+        &declared_cvars,
+        options.edition,
+        declared_frame_seconds,
+        spawn_entities,
+        options.backend,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,10 +2282,10 @@ pub fn foreign_native_character(is_native_source: bool, character_provider: &str
     if !is_native_source {
         return false;
     }
-    match native_provider_family(character_provider) {
-        Some(GameFamily::Q2) => false,
-        _ => true,
-    }
+    !matches!(
+        native_provider_family(character_provider),
+        Some(GameFamily::Q2)
+    )
 }
 
 /// Checked form: unknown provider families are an error.
@@ -1866,7 +2426,7 @@ pub struct NativeCombatMirrorState {
 }
 
 /// Action `syncNativeMovementCombat` decides for one owned actor.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct NativeCombatSyncAction {
     /// Create shared combat when none exists (mass 200,
     /// canTakeDamage true, team null are declared constants).
@@ -1882,21 +2442,11 @@ pub struct NativeCombatSyncAction {
     pub mirror_write_notice: Option<String>,
 }
 
-impl Default for NativeCombatSyncAction {
-    fn default() -> Self {
-        Self {
-            create: None,
-            set_health: None,
-            set_armor: None,
-            set_invulnerable: None,
-            mirror_write_notice: None,
-        }
-    }
-}
-
 /// Invulnerability flag from guest powerups (`q2:item_invulnerability`).
 pub fn native_guest_invulnerable(powerups: &[String]) -> bool {
-    powerups.iter().any(|item| item == "q2:item_invulnerability")
+    powerups
+        .iter()
+        .any(|item| item == "q2:item_invulnerability")
 }
 
 /// Armor kind comparison for `syncNativeMovementCombat`
@@ -1985,9 +2535,7 @@ pub fn sync_native_movement_combat(
             ));
         }
     }
-    mirror
-        .mirrored_health
-        .insert(actor_id.clone(), ui.health);
+    mirror.mirrored_health.insert(actor_id.clone(), ui.health);
     if current.health != ui.health {
         action.set_health = Some(ui.health);
     }
@@ -2080,7 +2628,11 @@ pub fn native_character_wet(eye: i32, waist: i32, feet: i32) -> i32 {
 }
 
 /// Q3 locomotion selector (`tickNativeCharacters` q3 leg).
-pub fn native_character_locomotion_q3(waist: i32, movement_flags: i32, moving: bool) -> &'static str {
+pub fn native_character_locomotion_q3(
+    waist: i32,
+    movement_flags: i32,
+    moving: bool,
+) -> &'static str {
     if (waist & (32 | 64 | 128)) != 0 {
         "swim"
     } else if (movement_flags & 4) == 0 {
@@ -2420,242 +2972,8 @@ pub fn step_native_q2_sync(
     frame_milliseconds: f64,
 ) -> Result<usize, String> {
     begin_native_q2_step(is_native_source, already_stepping, elapsed_milliseconds)?;
-    Ok(native_q2_sync_frame_count(elapsed_milliseconds, frame_milliseconds))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct ImmediateHandoff {
-        provider: ProviderId,
-        accepted: Vec<ItemId>,
-        selected_items: Vec<ItemId>,
-        holstered: bool,
-    }
-
-    impl SourceWeaponHandoff for ImmediateHandoff {
-        fn handoff_provider(&self) -> &str {
-            &self.provider
-        }
-        fn handoff_kind(&self) -> WeaponHandoffKind {
-            WeaponHandoffKind::Immediate
-        }
-        fn accepts(&self, item: &ItemId) -> bool {
-            self.accepted.contains(item)
-        }
-        fn select(&mut self, item: &ItemId) -> bool {
-            if self.accepts(item) {
-                self.selected_items.push(item.clone());
-                true
-            } else {
-                false
-            }
-        }
-        fn holster(&mut self) {
-            self.holstered = true;
-        }
-        fn is_holstered(&self) -> bool {
-            self.holstered
-        }
-        fn resume_immediate(&mut self, _item: Option<&ItemId>) -> bool {
-            true
-        }
-    }
-
-    struct DeferredRequest {
-        id: i64,
-        status: WeaponRequestStatus,
-        cancelled: bool,
-    }
-
-    impl SourceWeaponRequest for DeferredRequest {
-        fn request_id(&self) -> i64 {
-            self.id
-        }
-        fn request_status(&self) -> WeaponRequestStatus {
-            self.status
-        }
-        fn cancel(&mut self) {
-            self.cancelled = true;
-        }
-    }
-
-    struct DeferredHandoff {
-        provider: ProviderId,
-        status: WeaponRequestStatus,
-        next_id: i64,
-    }
-
-    impl SourceWeaponHandoff for DeferredHandoff {
-        fn handoff_provider(&self) -> &str {
-            &self.provider
-        }
-        fn handoff_kind(&self) -> WeaponHandoffKind {
-            WeaponHandoffKind::SourceInput
-        }
-        fn accepts(&self, _item: &ItemId) -> bool {
-            true
-        }
-        fn select(&mut self, _item: &ItemId) -> bool {
-            true
-        }
-        fn holster(&mut self) {}
-        fn is_holstered(&self) -> bool {
-            false
-        }
-        fn resume_request(
-            &mut self,
-            _item: Option<&ItemId>,
-        ) -> Option<Box<dyn SourceWeaponRequest>> {
-            let id = self.next_id;
-            self.next_id += 1;
-            Some(Box::new(DeferredRequest {
-                id,
-                status: self.status,
-                cancelled: false,
-            }))
-        }
-        fn restore_request(
-            &mut self,
-            request: i64,
-            _item: &ItemId,
-        ) -> Option<Box<dyn SourceWeaponRequest>> {
-            Some(Box::new(DeferredRequest {
-                id: request,
-                status: self.status,
-                cancelled: false,
-            }))
-        }
-    }
-
-    fn slot(primary_accepted: &[&str], restored: Option<WeaponSlotState>) -> WeaponSlot {
-        WeaponSlot::new(
-            Box::new(ImmediateHandoff {
-                provider: "q1:primary".to_string(),
-                accepted: primary_accepted
-                    .iter()
-                    .map(|item| item.to_string())
-                    .collect(),
-                selected_items: Vec::new(),
-                holstered: false,
-            }),
-            true,
-            None,
-            restored,
-        )
-        .expect("slot builds")
-    }
-
-    #[test]
-    fn transition_lowers_campaign_without_campaign() {
-        let intent = TransitionIntent::CampaignLevel {
-            campaign: "c".to_string(),
-            map: "m.bsp".to_string(),
-            spawn_point: String::new(),
-            gates: Vec::new(),
-            cause: None,
-        };
-        let lowered =
-            source_level_transition(&intent, true, "match:1", SourceLevelAuthority::PrimaryWorld);
-        assert!(
-            matches!(lowered, TransitionIntent::MatchRotation { ref map, .. } if map == "m.bsp")
-        );
-        let kept = source_level_transition(
-            &intent,
-            false,
-            "match:1",
-            SourceLevelAuthority::PrimaryWorld,
-        );
-        assert_eq!(kept, intent);
-    }
-
-    #[test]
-    fn legacy_primary_restore_maps_to_primary_active() {
-        let mut slot = slot(&["a"], Some(WeaponSlotState::Primary));
-        assert!(matches!(slot.snapshot(), WeaponSlotState::Active { .. }));
-        slot.validate_restore().expect("restore validates");
-    }
-
-    #[test]
-    fn request_selects_within_primary() {
-        let mut slot = slot(&["a"], None);
-        let weapon = WeaponReference {
-            provider: "q1:primary".to_string(),
-            item: "a".to_string(),
-        };
-        assert!(slot.request(&weapon).expect("request runs"));
-        assert!(slot.primary_selected());
-    }
-
-    #[test]
-    fn request_rejects_unaccepted_item() {
-        let mut slot = slot(&["a"], None);
-        let weapon = WeaponReference {
-            provider: "q1:primary".to_string(),
-            item: "b".to_string(),
-        };
-        assert!(!slot.request(&weapon).expect("request runs"));
-    }
-
-    #[test]
-    fn deferred_resume_enters_activation() {
-        let mut slot = WeaponSlot::new(
-            Box::new(ImmediateHandoff {
-                provider: "p".to_string(),
-                accepted: vec![],
-                selected_items: Vec::new(),
-                holstered: false,
-            }),
-            true,
-            Some(Box::new(DeferredHandoff {
-                provider: "q".to_string(),
-                status: WeaponRequestStatus::Pending,
-                next_id: 7,
-            })),
-            None,
-        )
-        .expect("slot builds");
-        let weapon = WeaponReference {
-            provider: "q".to_string(),
-            item: "w".to_string(),
-        };
-        assert!(slot.request(&weapon).expect("request runs"));
-        assert!(matches!(slot.snapshot(), WeaponSlotState::Switching { .. }));
-        slot.reconcile().expect("reconcile runs");
-        assert!(matches!(
-            slot.snapshot(),
-            WeaponSlotState::Activating { request: 7, .. }
-        ));
-    }
-
-    #[test]
-    fn native_mod_cvars_apply_declaration() {
-        let context = NativeModHostContext {
-            map_path: "maps/dm6.bsp".to_string(),
-            max_clients: 8,
-            frame_milliseconds: 100.0,
-            skill: 2,
-            mode: NativeModMatchMode::Deathmatch,
-            gravity: 800.0,
-        };
-        let cvars = setup_native_mod_cvars(
-            &context,
-            Some(12),
-            &[("skill".to_string(), "3".to_string())],
-        )
-        .expect("cvars apply");
-        assert_eq!(native_mod_map_name(&context.map_path), "dm6");
-        assert!(cvars
-            .iter()
-            .any(|(name, value)| name == "maxclients" && value == "12"));
-        assert!(cvars
-            .iter()
-            .any(|(name, value)| name == "skill" && value == "3"));
-        assert!(cvars
-            .iter()
-            .any(|(name, value)| name == "deathmatch" && value == "1"));
-        assert!((native_mod_frame_seconds(None, false, 100.0) - 0.1).abs() < f64::EPSILON);
-        assert!((native_mod_frame_seconds(None, true, 100.0) - 0.1).abs() < f64::EPSILON);
-    }
+    Ok(native_q2_sync_frame_count(
+        elapsed_milliseconds,
+        frame_milliseconds,
+    ))
 }

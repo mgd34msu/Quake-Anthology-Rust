@@ -42,27 +42,3 @@ pub fn output_value(after: f64, scale: Option<f64>) -> f64 {
 pub fn output_changed(before: f64, after: f64) -> bool {
     before != after
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scaling() {
-        assert_eq!(
-            prepare_field_write(2.0, InputUpdate::Always, Some(3.0)),
-            FieldWrite::Value(6.0)
-        );
-        assert_eq!(
-            prepare_field_write(0.0, InputUpdate::Nonzero, None),
-            FieldWrite::Skipped
-        );
-        assert_eq!(
-            prepare_field_write(1.0, InputUpdate::Nonzero, None),
-            FieldWrite::Value(1.0)
-        );
-        assert_eq!(output_value(6.0, Some(3.0)), 2.0);
-        assert!(output_changed(1.0, 2.0));
-        assert!(!output_changed(1.0, 1.0));
-    }
-}

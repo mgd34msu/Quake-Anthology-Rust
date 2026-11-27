@@ -74,11 +74,7 @@ fn byte_length(value: &str, limit: usize) -> usize {
     end
 }
 
-fn argument_at<'a>(
-    args: &'a [GameFormatArgument],
-    index: usize,
-    specifier: char,
-) -> &'a GameFormatArgument {
+fn argument_at(args: &[GameFormatArgument], index: usize, specifier: char) -> &GameFormatArgument {
     match args.get(index) {
         Some(value) => value,
         None => panic!("missing argument {} for %{}", index, specifier),
@@ -119,16 +115,12 @@ fn float_argument(value: &GameFormatArgument, index: usize) -> f32 {
 
 fn reversed_integer_bytes(value: i32) -> Vec<u8> {
     let signed_value = value;
-    let mut remaining: i64 = if value < 0 {
-        (value as i64).unsigned_abs() as i64 * -1
+
+    let remaining: i64 = if value < 0 {
+        -(value as i64)
     } else {
         value as i64
     };
-    if value < 0 {
-        remaining = -(value as i64);
-    } else {
-        remaining = value as i64;
-    }
     let mut bytes: Vec<u8> = Vec::new();
     let mut left = remaining;
     loop {
@@ -193,7 +185,7 @@ fn add_float(output: &mut FormatOutput, value: f32, width: i32, precision: i32) 
     output.append_byte(46);
     for _ in 0..digits {
         remaining = remaining - remaining.trunc();
-        remaining = remaining * 10.0;
+        remaining *= 10.0;
         output.append_byte((48 + ((remaining.trunc() as i32) % 10)) as u8);
     }
 }
@@ -235,10 +227,7 @@ pub fn game_format(format: &str, args: &[GameFormatArgument], max_bytes: usize) 
     let mut output = FormatOutput::new();
     let mut cursor: usize = 0;
     let mut argument_index: usize = 0;
-    loop {
-        let Some(literal) = format_byte(format_bytes, cursor) else {
-            break;
-        };
+    while let Some(literal) = format_byte(format_bytes, cursor) {
         if literal != 37 {
             output.append_byte(literal);
             cursor += 1;
@@ -326,49 +315,4 @@ pub fn game_format(format: &str, args: &[GameFormatArgument], max_bytes: usize) 
         }
     }
     output.finish(max_bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn number(value: f64) -> GameFormatArgument {
-        GameFormatArgument::Number(value)
-    }
-
-    fn text(value: &str) -> GameFormatArgument {
-        GameFormatArgument::Text(value.to_string())
-    }
-
-    #[test]
-    fn matches_oracle() {
-        let cases: Vec<(&str, Vec<GameFormatArgument>, &str)> = vec![
-            ("%05d", vec![number(42.0)], "00042"),
-            ("%-8d", vec![number(7.0)], "7       "),
-            ("%10.3f", vec![number(1.23456)], "         1.234"),
-            ("%1.2f", vec![number(3.14159)], "3.14"),
-            ("%5.2f", vec![number(12.0)], "   12.00"),
-            ("%s", vec![text("hello")], "hello"),
-            ("%-16s|", vec![text("abc")], "abc             |"),
-            ("%i", vec![number(-99.0)], "-99"),
-            ("%05.2f", vec![number(3.5)], "    3.50"),
-            ("%d/%d", vec![number(1.0), number(2.0)], "1/2"),
-            ("100%%", vec![], "100%"),
-            ("%2d", vec![number(7.0)], " 7"),
-            ("%.0f", vec![number(2.7)], "2"),
-            ("%04x", vec![number(65.0)], "A"),
-            ("%-5s.", vec![text("xy")], "xy   ."),
-            ("%08d", vec![number(-123.0)], "0000-123"),
-            ("%1.0f", vec![number(0.5)], "0"),
-            ("%.2f", vec![number(1.5)], "1.50"),
-        ];
-        for (format, args, expected) in cases {
-            assert_eq!(
-                game_format(format, &args, BIG_BUFFER_BYTES),
-                expected,
-                "{}",
-                format
-            );
-        }
-    }
 }

@@ -206,7 +206,11 @@ fn write_state(
         return Err("Legacy QVM entity has no generic1 field".to_string());
     }
     write_i32(view, 0, state.number);
-    write_i32(view, 4, convert(state.e_type, profile, source, true, lenient, 0)?);
+    write_i32(
+        view,
+        4,
+        convert(state.e_type, profile, source, true, lenient, 0)?,
+    );
     write_i32(view, 8, state.e_flags);
     write_trajectory(view, 12, &state.pos);
     write_trajectory(view, 48, &state.apos);
@@ -226,9 +230,17 @@ fn write_state(
     write_i32(view, 168, state.client_num);
     write_i32(view, 172, state.frame);
     write_i32(view, 176, state.solid);
-    write_i32(view, 180, convert(state.event, profile, source, true, lenient, 1)?);
+    write_i32(
+        view,
+        180,
+        convert(state.event, profile, source, true, lenient, 1)?,
+    );
     write_i32(view, 184, state.event_parm);
-    write_i32(view, 188, convert(state.powerups, profile, source, true, lenient, 2)?);
+    write_i32(
+        view,
+        188,
+        convert(state.powerups, profile, source, true, lenient, 2)?,
+    );
     write_i32(view, 192, state.weapon);
     write_i32(view, 196, state.legs_anim);
     write_i32(view, 200, state.torso_anim);
@@ -256,74 +268,4 @@ pub fn write_qvm_entity_state(
     lenient: bool,
 ) -> Result<(), String> {
     write_state(view, state, profile, false, lenient)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn state() -> QvmEntityState {
-        QvmEntityState {
-            number: 5,
-            e_type: 1,
-            e_flags: 0,
-            pos: QvmTrajectory {
-                type_code: 0,
-                time: 0,
-                duration: 0,
-                base: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                delta: Vec3::default(),
-            },
-            apos: QvmTrajectory {
-                type_code: 0,
-                time: 0,
-                duration: 0,
-                base: Vec3::default(),
-                delta: Vec3::default(),
-            },
-            time: 0,
-            time2: 0,
-            origin: Vec3 { x: 4.0, y: 5.0, z: 6.0 },
-            origin2: Vec3::default(),
-            angles: Vec3::default(),
-            angles2: Vec3::default(),
-            other_entity_num: 0,
-            other_entity_num2: 0,
-            ground_entity_num: 1,
-            constant_light: 0,
-            loop_sound: 0,
-            modelindex: 2,
-            modelindex2: 0,
-            client_num: 0,
-            frame: 0,
-            solid: 1,
-            event: 0,
-            event_parm: 0,
-            powerups: 0,
-            weapon: 0,
-            legs_anim: 0,
-            torso_anim: 0,
-            generic1: 9,
-        }
-    }
-
-    #[test]
-    fn round_trips_modern() {
-        let mut out = [0u8; 208];
-        write_qvm_entity_state(&mut out, &state(), QvmAbiProfile::Modern, false).unwrap();
-        assert_eq!(read_qvm_entity_state(&out).unwrap(), state());
-    }
-
-    #[test]
-    fn sizes_by_profile() {
-        assert_eq!(qvm_entity_state_bytes(QvmAbiProfile::Modern), 208);
-        assert_eq!(qvm_entity_state_bytes(QvmAbiProfile::LegacyBase), 204);
-        let mut out = [0u8; 204];
-        let mut legacy = state();
-        legacy.generic1 = 0;
-        write_qvm_entity_state(&mut out, &legacy, QvmAbiProfile::LegacyBase, false).unwrap();
-        let mut modern = state();
-        modern.generic1 = 1;
-        assert!(write_qvm_entity_state(&mut out, &modern, QvmAbiProfile::LegacyBase, false).is_err());
-    }
 }

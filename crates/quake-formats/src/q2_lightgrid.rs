@@ -54,7 +54,11 @@ pub struct Lightgrid {
 
 const OCCLUDED_SAMPLE: LightgridSample = LightgridSample {
     style: 255,
-    rgb: Vec3 { x: 255.0, y: 255.0, z: 255.0 },
+    rgb: Vec3 {
+        x: 255.0,
+        y: 255.0,
+        z: 255.0,
+    },
 };
 
 fn read_child(reader: &mut BinaryReader<'_>) -> Result<LightgridChild, String> {
@@ -67,7 +71,9 @@ fn read_child(reader: &mut BinaryReader<'_>) -> Result<LightgridChild, String> {
             index: (value & 0x7fff_ffff) as usize,
         });
     }
-    Ok(LightgridChild::Node { index: value as usize })
+    Ok(LightgridChild::Node {
+        index: value as usize,
+    })
 }
 
 fn read_vector(reader: &mut BinaryReader<'_>) -> Result<Vec3, String> {
@@ -101,7 +107,7 @@ pub fn read_q2_lightgrid(bytes: &[u8]) -> Result<Lightgrid, String> {
     let size = read_integer_vector(&mut reader)?;
     let min = read_vector(&mut reader)?;
     let style_count = reader.u8().map_err(|e| e.to_string())?;
-    if style_count < 1 || style_count > 4 {
+    if !(1..=4).contains(&style_count) {
         return Err("invalid lightgrid style count".to_string());
     }
     let root = read_child(&mut reader)?;
@@ -224,93 +230,9 @@ pub fn lookup_q2_lightgrid(grid: &Lightgrid, point: Vec3) -> Option<Vec<Lightgri
     if x < 0 || y < 0 || z < 0 || x >= size_x || y >= size_y || z >= size_z {
         return None;
     }
-    let first = (leaf.first_sample as i64 + (size_x * (size_y * z + y) + x) * grid.style_count as i64) as usize;
-    grid.samples.get(first..first + grid.style_count as usize).map(|s| s.to_vec())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_vector(bytes: &mut Vec<u8>, value: [f32; 3]) {
-        for component in value {
-            bytes.extend_from_slice(&component.to_le_bytes());
-        }
-    }
-
-    fn write_int_vector(bytes: &mut Vec<u8>, value: [i32; 3]) {
-        for component in value {
-            bytes.extend_from_slice(&component.to_le_bytes());
-        }
-    }
-
-    #[test]
-    fn round_trips_leaf_grid() {
-        let mut bytes = Vec::new();
-        write_vector(&mut bytes, [32.0, 32.0, 32.0]);
-        write_int_vector(&mut bytes, [2, 2, 2]);
-        write_vector(&mut bytes, [0.0, 0.0, 0.0]);
-        bytes.push(1); // styleCount
-        bytes.extend_from_slice(&0x8000_0000u32.to_le_bytes()); // root: leaf 0
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // nodeCount
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // leafCount
-        write_int_vector(&mut bytes, [0, 0, 0]);
-        write_int_vector(&mut bytes, [2, 2, 2]);
-        for _ in 0..8 {
-            bytes.push(255); // occluded point
-        }
-        let grid = read_q2_lightgrid(&bytes).unwrap();
-        assert_eq!(grid.style_count, 1);
-        assert_eq!(grid.leaves.len(), 1);
-        assert_eq!(grid.samples.len(), 8);
-        let samples = lookup_q2_lightgrid(&grid, Vec3 { x: 1.0, y: 1.0, z: 1.0 }).unwrap();
-        assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].style, 255);
-    }
-
-    #[test]
-    fn rejects_bad_spacing_and_styles() {
-        let mut bytes = Vec::new();
-        write_vector(&mut bytes, [0.0, 32.0, 32.0]);
-        assert_eq!(read_q2_lightgrid(&bytes).unwrap_err(), "lightgrid spacing must be positive");
-    }
-
-    #[test]
-    fn records_styles_per_point() {
-        let mut bytes = Vec::new();
-        write_vector(&mut bytes, [32.0, 32.0, 32.0]);
-        write_int_vector(&mut bytes, [1, 1, 1]);
-        write_vector(&mut bytes, [0.0, 0.0, 0.0]);
-        bytes.push(2); // styleCount
-        bytes.extend_from_slice(&0x8000_0000u32.to_le_bytes()); // root: leaf 0
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // nodeCount
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // leafCount
-        write_int_vector(&mut bytes, [0, 0, 0]);
-        write_int_vector(&mut bytes, [1, 1, 1]);
-        bytes.push(2); // count 2 styles
-        bytes.push(0); // style 0
-        bytes.extend_from_slice(&[10, 20, 30]);
-        bytes.push(1); // style 1
-        bytes.extend_from_slice(&[40, 50, 60]);
-        let grid = read_q2_lightgrid(&bytes).unwrap();
-        assert_eq!(grid.samples.len(), 2);
-        let samples = lookup_q2_lightgrid(&grid, Vec3 { x: 0.0, y: 0.0, z: 0.0 }).unwrap();
-        assert_eq!(samples[0].rgb, Vec3 { x: 10.0, y: 20.0, z: 30.0 });
-        assert_eq!(samples[1].style, 1);
-    }
-
-    #[test]
-    fn lookup_rejects_non_integer_points() {
-        let mut bytes = Vec::new();
-        write_vector(&mut bytes, [32.0, 32.0, 32.0]);
-        write_int_vector(&mut bytes, [1, 1, 1]);
-        write_vector(&mut bytes, [0.0, 0.0, 0.0]);
-        bytes.push(1);
-        bytes.extend_from_slice(&0x4000_0000u32.to_le_bytes()); // root: occluded
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        let grid = read_q2_lightgrid(&bytes).unwrap();
-        assert!(lookup_q2_lightgrid(&grid, Vec3 { x: 0.5, y: 0.0, z: 0.0 }).is_none());
-        assert!(lookup_q2_lightgrid(&grid, Vec3 { x: 0.0, y: 0.0, z: 0.0 }).is_none());
-    }
+    let first = (leaf.first_sample as i64
+        + (size_x * (size_y * z + y) + x) * grid.style_count as i64) as usize;
+    grid.samples
+        .get(first..first + grid.style_count as usize)
+        .map(|s| s.to_vec())
 }

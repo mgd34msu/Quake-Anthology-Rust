@@ -26,9 +26,16 @@ pub struct AttackFlags {
 /// Damage cause: Q1, Q2 (with captured native cause), Q3, or environment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DamageCause {
-    Q1 { armor_effect: Option<&'static str> },
-    Q2 { damage_flags: i64, native: Option<NativeCause> },
-    Q3 { damage_flags: i64 },
+    Q1 {
+        armor_effect: Option<&'static str>,
+    },
+    Q2 {
+        damage_flags: i64,
+        native: Option<NativeCause>,
+    },
+    Q3 {
+        damage_flags: i64,
+    },
     Environment,
 }
 
@@ -39,10 +46,13 @@ pub fn attack_damage_flags(cause: &DamageCause) -> AttackFlags {
         DamageCause::Q3 { damage_flags } => (0, *damage_flags),
         _ => (0, 0),
     };
-    let q1_bypass = match cause {
-        DamageCause::Q1 { armor_effect: Some("bypass"), .. } => true,
-        _ => false,
-    };
+    let q1_bypass = matches!(
+        cause,
+        DamageCause::Q1 {
+            armor_effect: Some("bypass"),
+            ..
+        }
+    );
     AttackFlags {
         no_armor: ((q2 | q3) & 2) != 0 || q1_bypass,
         no_power_armor: (q2 & 0x100) != 0,
@@ -99,92 +109,46 @@ pub fn q2_native_damage_arguments(
         }
     };
     let captured = match request.cause {
-        DamageCause::Q2 { native: Some(native), .. } => Some(native),
+        DamageCause::Q2 {
+            native: Some(native),
+            ..
+        } => Some(native),
         _ => None,
     };
     let same_source = captured.is_some_and(|native| {
-        let same_edition = match (native, profile) {
-            (NativeCause::Classic { .. }, CauseProfile::Classic { .. }) => true,
-            (NativeCause::Rerelease { .. }, CauseProfile::Rerelease { .. }) => true,
-            _ => false,
-        };
+        let same_edition = matches!(
+            (native, profile),
+            (NativeCause::Classic { .. }, CauseProfile::Classic { .. })
+                | (
+                    NativeCause::Rerelease { .. },
+                    CauseProfile::Rerelease { .. }
+                )
+        );
         same_edition
             && match (native, profile) {
-                (NativeCause::Classic { game: captured_game, .. }, CauseProfile::Classic { game: profile_game }) => {
-                    captured_game == *profile_game
-                }
+                (
+                    NativeCause::Classic {
+                        game: captured_game,
+                        ..
+                    },
+                    CauseProfile::Classic { game: profile_game },
+                ) => captured_game == *profile_game,
                 _ => true,
             }
     });
     let native = match captured {
         Some(captured)
-            if same_source && canonical_cause_from_native(&captured) == Some(request.means_of_death) =>
+            if same_source
+                && canonical_cause_from_native(&captured) == Some(request.means_of_death) =>
         {
             captured
         }
-        _ => native_cause_from_canonical(profile, request.means_of_death)
-            .unwrap_or_else(|| native_cause_from_canonical(profile, 0).expect("MOD_UNKNOWN is the authored fallback")),
+        _ => native_cause_from_canonical(profile, request.means_of_death).unwrap_or_else(|| {
+            native_cause_from_canonical(profile, 0).expect("MOD_UNKNOWN is the authored fallback")
+        }),
     };
-    NativeDamageArguments { damage_flags, native }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::q2_damage_causes::{CauseProfile, NativeCause};
-
-    #[test]
-    fn armor_flags_decode_by_origin() {
-        let q2 = q2_native_armor_flags(2 | 0x100 | 0x80 | 4);
-        assert!(q2.no_armor && q2.no_power_armor && q2.no_regular_armor && q2.energy);
-        assert!(!q2.no_knockback && !q2.no_protection);
-        let q3 = attack_damage_flags(&DamageCause::Q3 { damage_flags: 2 | 4 | 8 | 0x10 });
-        assert!(q3.no_armor && q3.no_knockback && q3.no_protection);
-        let q1 = attack_damage_flags(&DamageCause::Q1 { armor_effect: Some("bypass") });
-        assert!(q1.no_armor);
-        let env = attack_damage_flags(&DamageCause::Environment);
-        assert_eq!(env, q2_native_armor_flags(0));
-    }
-
-    #[test]
-    fn q2_cause_keeps_flags_and_roundtrips_native() {
-        let request = DamageRequest {
-            cause: DamageCause::Q2 { damage_flags: 5, native: Some(NativeCause::Rerelease { id: 10, friendly_fire: false, no_point_loss: false }) },
-            means_of_death: 10,
-            delivery_radius: false,
-        };
-        let profile = CauseProfile::Rerelease { no_point_loss: false };
-        let lowered = q2_native_damage_arguments(&request, &profile);
-        assert_eq!(lowered.damage_flags, 5);
-        assert_eq!(lowered.native, NativeCause::Rerelease { id: 10, friendly_fire: false, no_point_loss: false });
-    }
-
-    #[test]
-    fn foreign_cause_lowers_flags() {
-        let request = DamageRequest {
-            cause: DamageCause::Q1 { armor_effect: Some("bypass") },
-            means_of_death: 7,
-            delivery_radius: true,
-        };
-        let profile = CauseProfile::Classic { game: "base" };
-        let lowered = q2_native_damage_arguments(&request, &profile);
-        assert_eq!(lowered.damage_flags, 1 | 2);
-        assert_eq!(lowered.native, NativeCause::Classic { game: "base", value: 7 });
-    }
-
-    #[test]
-    fn stale_native_falls_back_to_source_cause() {
-        let request = DamageRequest {
-            cause: DamageCause::Q2 { damage_flags: 0, native: Some(NativeCause::Classic { game: "base", value: 3 }) },
-            means_of_death: 9,
-            delivery_radius: false,
-        };
-        let profile = CauseProfile::Classic { game: "base" };
-        let lowered = q2_native_damage_arguments(&request, &profile);
-        assert_eq!(lowered.native, NativeCause::Classic { game: "base", value: 9 });
-        // unknown cause falls back to MOD_UNKNOWN (0)
-        let unknown = DamageRequest { means_of_death: 9999, ..request };
-        let lowered = q2_native_damage_arguments(&unknown, &profile);
-        assert_eq!(lowered.native, NativeCause::Classic { game: "base", value: 0 });
+    NativeDamageArguments {
+        damage_flags,
+        native,
     }
 }

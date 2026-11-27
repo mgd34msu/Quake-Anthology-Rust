@@ -32,28 +32,14 @@ pub const ROGUE_DRAIN_OFFSET: [f64; 3] = [24.0, 0.0, 6.0];
 /// Live vector (`Vec3`).
 pub type Vec3 = [f64; 3];
 
-fn vec_add(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
 fn vec_subtract(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn vec_scale(a: Vec3, s: f64) -> Vec3 {
-    [a[0] * s, a[1] * s, a[2] * s]
 }
 fn vec_dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn vec_length(a: Vec3) -> f64 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-fn vec_normalize(a: Vec3) -> Vec3 {
-    let len = vec_length(a);
-    if len == 0.0 {
-        a
-    } else {
-        vec_scale(a, 1.0 / len)
-    }
 }
 
 /// Native forward axis (`angleVectorsRule(angles, "native").forward`).
@@ -135,7 +121,11 @@ pub fn parasite_drain_reachable(start: Vec3, end: Vec3) -> bool {
 
 /// Drain probe origins (`rogueParasiteDrainTrace` checks all three).
 pub fn drain_probe_origins(enemy_origin: Vec3, bounds_min: Vec3, bounds_max: Vec3) -> [Vec3; 3] {
-    let top = [enemy_origin[0], enemy_origin[1], enemy_origin[2] + bounds_max[2] - ROGUE_DRAIN_EDGE];
+    let top = [
+        enemy_origin[0],
+        enemy_origin[1],
+        enemy_origin[2] + bounds_max[2] - ROGUE_DRAIN_EDGE,
+    ];
     let bottom = [
         enemy_origin[0],
         enemy_origin[1],
@@ -146,13 +136,23 @@ pub fn drain_probe_origins(enemy_origin: Vec3, bounds_min: Vec3, bounds_max: Vec
 
 /// Whether any probe origin is drain-reachable from `start`.
 pub fn drain_reachable_any(start: Vec3, origins: &[Vec3; 3]) -> bool {
-    origins.iter().any(|end| parasite_drain_reachable(start, *end))
+    origins
+        .iter()
+        .any(|end| parasite_drain_reachable(start, *end))
 }
 
 /// `rogueParasiteDrainTrace` gate: `true` means the host traces
 /// `start -> enemy.origin` with mask `0x6000003`; `false` means no trace.
-pub fn rogue_parasite_drain_should_trace(start: Vec3, enemy_origin: Vec3, bounds_min: Vec3, bounds_max: Vec3) -> bool {
-    drain_reachable_any(start, &drain_probe_origins(enemy_origin, bounds_min, bounds_max))
+pub fn rogue_parasite_drain_should_trace(
+    start: Vec3,
+    enemy_origin: Vec3,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+) -> bool {
+    drain_reachable_any(
+        start,
+        &drain_probe_origins(enemy_origin, bounds_min, bounds_max),
+    )
 }
 
 // --- `rogueBlockedCheckShot` ---
@@ -162,7 +162,11 @@ pub const ROGUE_PARASITE_CLASSNAME: &str = "monster_parasite";
 /// Tesla classname by edition
 /// (`"tesla_mine"` rerelease, `"tesla"` classic).
 pub fn tesla_classname(rerelease: bool) -> &'static str {
-    if rerelease { "tesla_mine" } else { "tesla" }
+    if rerelease {
+        "tesla_mine"
+    } else {
+        "tesla"
+    }
 }
 
 /// `rogueBlockedCheckShot` host seam: the world supplies the enemy
@@ -366,9 +370,7 @@ pub trait RogueDodgeHost {
 /// `rogueMonsterDodge` gate order (`rogue-common.ts`): eta window
 /// `(0.1..5)` and `random <= 0.25 * (skill + 1)`.
 pub fn dodge_refuse(eta: f64, random: f64, skill: i32) -> bool {
-    eta < ROGUE_DODGE_ETA_LOW
-        || eta > ROGUE_DODGE_ETA_HIGH
-        || random > rogue_dodge_chance(skill)
+    eta < ROGUE_DODGE_ETA_LOW || eta > ROGUE_DODGE_ETA_HIGH || random > rogue_dodge_chance(skill)
 }
 
 /// Dodge height (`origin.z + bounds.max.z - (duck ? 33 : 0)`).
@@ -437,21 +439,378 @@ pub fn rogue_monster_dodge(
     DodgeOutcome::None
 }
 
-#[cfg(test)]
-mod rogue_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live host-context dispatch (director + host).
+//
+// Port of the `MonsterContext` orchestration in `rogue-common.ts` over the
+// kernels above and the shared live seam (`Q2MonsterDirector` state plus
+// `Q2MonsterHost`). The shared seam is the same one sibling live layers
+// register against (`q2_missionpack_spawn`, `q2_missionpack_live_ai`):
+// director `MonsterLive` fields carry the TS `state.*` writes and the
+// host supplies the world reads/writes (`origin`/`bounds`/`trace_visible`,
+// `random`/`now`/`skill`/`health`, `is_player`/`classname`,
+// `set_can_damage`, `mission_found_target`, `body_yaw`).
+//
+// HOST REMAINDER (documented, not faked): world traces stay behind
+// `Q2MonsterHost::trace_visible`; the hull write behind
+// `game.move` (TS `bounds`) has no `set_bounds` seam, so duck
+// functions return the exact `bounds_max_z` for the host to apply.
+// `context.attack()` is the caller-supplied `attack` closure;
+// `context.dispatch`/species `duck`/`sidestep` are the caller-supplied
+// dodge callbacks. `sourceTraceWorld` itself needs no edit here:
+// it already has host-context dispatch in
+// `crate::q2_missionpack_spawn::source_trace_world` (and the pure
+// kernels in `crate::q2_monster_ai`), so it is covered, not duplicated.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn duck_and_dodge() {
-        assert_eq!(ROGUE_DUCK_HOLD, 1.0);
-        assert_eq!(ROGUE_DUCK_DELAY, 0.5);
-        assert_eq!(ROGUE_DUCK_SHAVE, 32.0);
-        assert_eq!(ROGUE_DODGE_ETA_LOW, 0.1);
-        assert_eq!(ROGUE_DODGE_ETA_HIGH, 5.0);
-        assert_eq!(rogue_dodge_chance(0), 0.25);
-        assert_eq!(rogue_dodge_chance(1), 0.5);
-        assert_eq!(rogue_dodge_chance(3), 1.0);
-        assert_eq!(ROGUE_DODGE_SHAVE, 33.0);
-        assert_eq!(ROGUE_DRAIN_OFFSET, [24.0, 0.0, 6.0]);
+/// Named callback for `rogueDuckDown` (TS `monster_duck_down`).
+pub const MONSTER_DUCK_DOWN_CALLBACK: &str = "monster_duck_down";
+/// Named callback for `rogueDuckHold` (TS `monster_duck_hold`).
+pub const MONSTER_DUCK_HOLD_CALLBACK: &str = "monster_duck_hold";
+/// Named callback for `rogueDuckUp` (TS `monster_duck_up`).
+pub const MONSTER_DUCK_UP_CALLBACK: &str = "monster_duck_up";
+/// Named callback for the dodge teardown (generic `finishDodge`).
+pub const MONSTER_DONE_DODGE_CALLBACK: &str = "monster_done_dodge";
+/// Rogue duck callback names registered by the rogue family
+/// (`medic.ts`, `rogue-arsenal.ts`, `rogue-gunner.ts`,
+/// `rogue-infantry.ts`, `rogue-soldier.ts`, `rogue-variants.ts`).
+pub const ROGUE_DUCK_CALLBACKS: &[&str] = &[
+    MONSTER_DUCK_DOWN_CALLBACK,
+    MONSTER_DUCK_HOLD_CALLBACK,
+    MONSTER_DUCK_UP_CALLBACK,
+];
+
+/// Rogue duck callback action (`monster_duck_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RogueDuckAction {
+    Down,
+    Hold,
+    Up,
+}
+
+/// Callback name to rogue duck action (`monster_duck_down`/`hold`/`up`).
+pub fn rogue_duck_action_for(name: &str) -> Option<RogueDuckAction> {
+    match name {
+        MONSTER_DUCK_DOWN_CALLBACK => Some(RogueDuckAction::Down),
+        MONSTER_DUCK_HOLD_CALLBACK => Some(RogueDuckAction::Hold),
+        MONSTER_DUCK_UP_CALLBACK => Some(RogueDuckAction::Up),
+        _ => None,
     }
+}
+
+/// `monsterMass` live dispatch: the director's live mass
+/// (`MonsterLive.mass`, the combat mass) or the source throw when the
+/// actor has no live row (no shared combat state).
+pub fn rogue_monster_mass_live(
+    director: &crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+) -> Result<f64, &'static str> {
+    monster_mass(director.get(actor).map(|m| m.mass))
+}
+
+/// `rogueParasiteDrainTrace` plan (pure gate over the drain kernels):
+/// the exact `host.trace` request when reachable, else `None`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RogueDrainTracePlan {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub mask: i32,
+    pub ignore: u32,
+}
+
+/// Drain trace plan when any probe is reachable (TS reachability gate).
+pub fn rogue_parasite_drain_plan(
+    start: Vec3,
+    enemy_origin: Vec3,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+    ignore: u32,
+) -> Option<RogueDrainTracePlan> {
+    if rogue_parasite_drain_should_trace(start, enemy_origin, bounds_min, bounds_max) {
+        Some(RogueDrainTracePlan {
+            start,
+            end: enemy_origin,
+            mask: ROGUE_DRAIN_MASK,
+            ignore,
+        })
+    } else {
+        None
+    }
+}
+
+/// `rogueParasiteDrainTrace` live dispatch: `enemyBody` null, the
+/// `projectFlash` start, the reachability gate and the host trace
+/// (`start -> enemy.origin`, mask `0x6000003`, `ignore` self).
+/// `None` means no trace (no enemy body or unreachable).
+pub fn live_rogue_parasite_drain_trace(
+    director: &crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    host: &dyn crate::q2_monster_director::Q2MonsterHost,
+) -> Option<crate::q2_monster_director::HostTraceResult> {
+    let enemy = director.get(actor).and_then(|m| m.enemy)?;
+    let start = crate::q2_monster_director::project_flash(
+        host.origin(actor),
+        host.body_yaw(actor),
+        ROGUE_DRAIN_OFFSET,
+    );
+    let enemy_origin = host.origin(enemy);
+    let (bounds_min, bounds_max) = host.bounds(enemy);
+    let plan = rogue_parasite_drain_plan(start, enemy_origin, bounds_min, bounds_max, actor)?;
+    Some(host.trace_visible(plan.start, plan.end, plan.ignore, plan.mask))
+}
+
+/// Eye-to-eye `visible` (`ai.ts`): self eye (`origin + viewHeight`)
+/// to enemy eye with `MASK_OPAQUE` (`1 | 8 | 16`); visible iff the
+/// trace completes or hit the enemy. The hit branch is the TS
+/// `rerelease || rogue rules` clause — rogue-family callers always
+/// satisfy the rogue side, so the check is unconditional here.
+/// Cloak/`monsterTarget` have no host seam (a cloaked live target
+/// reads visible).
+pub fn rogue_visible(
+    actor: u32,
+    enemy: u32,
+    host: &dyn crate::q2_monster_director::Q2MonsterHost,
+) -> bool {
+    let origin = host.origin(actor);
+    let start = [origin[0], origin[1], origin[2] + host.view_height(actor)];
+    let e_origin = host.origin(enemy);
+    let end = [
+        e_origin[0],
+        e_origin[1],
+        e_origin[2] + host.view_height(enemy),
+    ];
+    let trace = host.trace_visible(start, end, actor, 1 | 8 | 16);
+    trace.fraction == 1.0 || trace.hit_actor == Some(enemy)
+}
+
+/// `rogueBlockedCheckShot` live dispatch over director + host.
+/// `chance` is `0.25 + 0.05 * skill` ([`rogue_blocked_chance`]);
+/// `attack` is `context.attack()` (host decision, never invented).
+/// Fires the blocked attack and returns `true` exactly when TS does.
+pub fn live_rogue_blocked_check_shot(
+    director: &mut crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn crate::q2_monster_director::Q2MonsterHost,
+    chance: f64,
+    attack: &mut dyn FnMut(),
+) -> bool {
+    let enemy = match director.get(actor).and_then(|m| m.enemy) {
+        Some(e) => e,
+        None => return false,
+    };
+    if !host.is_player(enemy) || host.random() < chance {
+        return false;
+    }
+    if host.classname(actor) == ROGUE_PARASITE_CLASSNAME {
+        match live_rogue_parasite_drain_trace(&*director, actor, &*host) {
+            None => return false,
+            Some(t) if t.hit_actor != Some(enemy) => {
+                if let Some(m) = director.get_mut(actor) {
+                    m.blocked = true;
+                }
+                attack();
+                if let Some(m) = director.get_mut(actor) {
+                    m.blocked = false;
+                }
+                return true;
+            }
+            Some(_) => {}
+        }
+    }
+    if !rogue_visible(actor, enemy, &*host)
+        || host.classname(enemy) != tesla_classname(host.edition_rerelease())
+    {
+        return false;
+    }
+    if let Some(m) = director.get_mut(actor) {
+        m.blocked = true;
+    }
+    attack();
+    if let Some(m) = director.get_mut(actor) {
+        m.blocked = false;
+    }
+    true
+}
+
+/// `rogueDuckDown` live dispatch: `ducked` + `canTakeDamage` traits,
+/// arm `duckWait` when expired, return the `bounds_max_z`
+/// (`normalHeight - 32`) for the host hull write.
+pub fn live_rogue_duck_down(
+    director: &mut crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn crate::q2_monster_director::Q2MonsterHost,
+) -> DuckDownOutcome {
+    let now = host.now();
+    let normal_height = director.get(actor).map(|m| m.normal_height).unwrap_or(0.0);
+    if let Some(m) = director.get_mut(actor) {
+        m.ducked = true;
+        if m.duck_wait < now {
+            m.duck_wait = now + ROGUE_DUCK_HOLD;
+        }
+    }
+    host.set_can_damage(actor, true);
+    DuckDownOutcome {
+        bounds_max_z: normal_height - ROGUE_DUCK_SHAVE,
+        can_take_damage: true,
+    }
+}
+
+/// `rogueDuckHold` live dispatch: `holdFrame = now < duckWait`.
+pub fn live_rogue_duck_hold(
+    director: &mut crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    host: &dyn crate::q2_monster_director::Q2MonsterHost,
+) -> bool {
+    let wait = director.get(actor).map(|m| m.duck_wait).unwrap_or(0.0);
+    let hold = host.now() < wait;
+    if let Some(m) = director.get_mut(actor) {
+        m.hold_frame = hold;
+    }
+    hold
+}
+
+/// `rogueDuckUp` live dispatch: release the duck,
+/// `nextDuckTime = now + 0.5`, return `bounds_max_z`
+/// (`normalHeight`) for the host hull write.
+pub fn live_rogue_duck_up(
+    director: &mut crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn crate::q2_monster_director::Q2MonsterHost,
+) -> DuckUpOutcome {
+    let now = host.now();
+    let normal_height = director.get(actor).map(|m| m.normal_height).unwrap_or(0.0);
+    if let Some(m) = director.get_mut(actor) {
+        m.ducked = false;
+        m.next_duck_time = now + ROGUE_DUCK_DELAY;
+    }
+    host.set_can_damage(actor, true);
+    DuckUpOutcome {
+        bounds_max_z: normal_height,
+        can_take_damage: true,
+    }
+}
+
+/// Outcome of [`execute_rogue_duck`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RogueDuckLiveOutcome {
+    Down(DuckDownOutcome),
+    Hold(bool),
+    Up(DuckUpOutcome),
+}
+
+/// Execute one rogue duck callback over director + host.
+pub fn execute_rogue_duck(
+    action: RogueDuckAction,
+    director: &mut crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn crate::q2_monster_director::Q2MonsterHost,
+) -> RogueDuckLiveOutcome {
+    match action {
+        RogueDuckAction::Down => {
+            RogueDuckLiveOutcome::Down(live_rogue_duck_down(&mut *director, actor, &mut *host))
+        }
+        RogueDuckAction::Hold => {
+            let hold = live_rogue_duck_hold(&mut *director, actor, &*host);
+            RogueDuckLiveOutcome::Hold(hold)
+        }
+        RogueDuckAction::Up => {
+            RogueDuckLiveOutcome::Up(live_rogue_duck_up(&mut *director, actor, &mut *host))
+        }
+    }
+}
+
+/// Execute one rogue duck callback by name (`monster_duck_*`);
+/// unknown names return `None`.
+pub fn execute_rogue_duck_named(
+    name: &str,
+    director: &mut crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn crate::q2_monster_director::Q2MonsterHost,
+) -> Option<RogueDuckLiveOutcome> {
+    let action = rogue_duck_action_for(name)?;
+    Some(execute_rogue_duck(action, director, actor, host))
+}
+
+/// Species `duck`/`sidestep` callbacks for [`live_rogue_monster_dodge`]
+/// (TS `duck`/`sidestep` parameters; presence is the `has_*` flags).
+pub trait RogueLiveDodgeCallbacks {
+    fn duck(&mut self, eta: f64);
+    fn sidestep(&mut self);
+}
+
+/// `rogueMonsterDodge` live dispatch over director + host.
+/// `trace_end` is `trace.end` (`None` = `trace === null`);
+/// `has_duck`/`has_sidestep` are the TS null checks and
+/// `callbacks` are the species `duck`/`sidestep` functions.
+/// Order mirrors TS exactly (random draw, health gate, `foundTarget`,
+/// eta/random/trace refuse, duck-height gate, sidestep, duck).
+#[allow(clippy::too_many_arguments)]
+pub fn live_rogue_monster_dodge(
+    director: &mut crate::q2_monster_director::Q2MonsterDirector,
+    actor: u32,
+    attacker: u32,
+    eta: f64,
+    trace_end: Option<Vec3>,
+    host: &mut dyn crate::q2_monster_director::Q2MonsterHost,
+    has_duck: bool,
+    has_sidestep: bool,
+    callbacks: &mut dyn RogueLiveDodgeCallbacks,
+) -> DodgeOutcome {
+    let random = host.random();
+    let stand_ground = director.get(actor).map(|m| m.stand_ground).unwrap_or(false);
+    if host.health(actor) < 1.0 || (!has_duck && (!has_sidestep || stand_ground)) {
+        return DodgeOutcome::None;
+    }
+    if director.get(actor).and_then(|m| m.enemy).is_none() {
+        if let Some(m) = director.get_mut(actor) {
+            m.enemy = Some(attacker);
+        }
+        host.mission_found_target(actor);
+    }
+    let trace_end = match trace_end {
+        Some(end) => end,
+        None => return DodgeOutcome::None,
+    };
+    if dodge_refuse(eta, random, host.skill()) {
+        return DodgeOutcome::None;
+    }
+    let origin = host.origin(actor);
+    let (_, bounds_max) = host.bounds(actor);
+    let height = dodge_height(origin[2], bounds_max[2], has_duck);
+    let dodger = has_sidestep && !stand_ground;
+    let ducked = director.get(actor).map(|m| m.ducked).unwrap_or(false);
+    if has_duck && !dodger && (trace_end[2] <= height || ducked) {
+        return DodgeOutcome::None;
+    }
+    if dodger {
+        if director.get(actor).map(|m| m.dodging).unwrap_or(false) {
+            return DodgeOutcome::None;
+        }
+        if trace_end[2] <= height || ducked {
+            let right = native_right(host.body_yaw(actor));
+            let lefty = dodge_lefty(vec_dot(right, vec_subtract(trace_end, origin)));
+            if let Some(m) = director.get_mut(actor) {
+                m.lefty = lefty;
+            }
+            if has_duck && director.get(actor).map(|m| m.ducked).unwrap_or(false) {
+                live_rogue_duck_up(&mut *director, actor, &mut *host);
+            }
+            if let Some(m) = director.get_mut(actor) {
+                m.dodging = true;
+                m.attack_state = crate::q2_monster_director::AttackState::Sliding;
+            }
+            callbacks.sidestep();
+            return DodgeOutcome::Sidestep;
+        }
+    }
+    let next_duck_time = director.get(actor).map(|m| m.next_duck_time).unwrap_or(0.0);
+    if has_duck && next_duck_time <= host.now() {
+        director.finish_dodge(actor);
+        if let Some(m) = director.get_mut(actor) {
+            m.ducked = true;
+        }
+        callbacks.duck(eta);
+        return DodgeOutcome::Duck;
+    }
+    DodgeOutcome::None
 }

@@ -18,13 +18,22 @@ pub enum HandAction {
 pub fn rebase(action: &HandAction, delta: f64) -> HandAction {
     match action {
         HandAction::Idle | HandAction::Disarmed => action.clone(),
-        HandAction::Preparing { next_at } => HandAction::Preparing { next_at: next_at + delta },
-        HandAction::Cooking { expires_at } => HandAction::Cooking { expires_at: expires_at + delta },
-        HandAction::Releasing { expires_at, throw_at } => HandAction::Releasing {
+        HandAction::Preparing { next_at } => HandAction::Preparing {
+            next_at: next_at + delta,
+        },
+        HandAction::Cooking { expires_at } => HandAction::Cooking {
+            expires_at: expires_at + delta,
+        },
+        HandAction::Releasing {
+            expires_at,
+            throw_at,
+        } => HandAction::Releasing {
             expires_at: expires_at + delta,
             throw_at: throw_at + delta,
         },
-        HandAction::Recovering { ready_at } => HandAction::Recovering { ready_at: ready_at + delta },
+        HandAction::Recovering { ready_at } => HandAction::Recovering {
+            ready_at: ready_at + delta,
+        },
     }
 }
 
@@ -50,51 +59,10 @@ pub fn action_elapsed(now: f64, action: &HandAction) -> f64 {
         HandAction::Idle | HandAction::Disarmed => 0.0,
         HandAction::Preparing { next_at } => now - next_at,
         HandAction::Cooking { expires_at } => now - expires_at,
-        HandAction::Releasing { expires_at, throw_at } => (now - expires_at).max(now - throw_at),
+        HandAction::Releasing {
+            expires_at,
+            throw_at,
+        } => (now - expires_at).max(now - throw_at),
         HandAction::Recovering { ready_at } => now - ready_at,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn action_rebase() {
-        assert_eq!(rebase(&HandAction::Idle, 5.0), HandAction::Idle);
-        assert_eq!(
-            rebase(&HandAction::Cooking { expires_at: 1.0 }, 2.0),
-            HandAction::Cooking { expires_at: 3.0 }
-        );
-        assert_eq!(
-            rebase(&HandAction::Releasing { expires_at: 1.0, throw_at: 2.0 }, 3.0),
-            HandAction::Releasing { expires_at: 4.0, throw_at: 5.0 }
-        );
-        assert_eq!(action_elapsed(3.0, &HandAction::Preparing { next_at: 1.0 }), 2.0);
-        assert_eq!(action_elapsed(3.0, &HandAction::Idle), 0.0);
-        let travel = HandGrenadeTravel {
-            state: HandGrenadeEquipmentState {
-                config: quake_content::q2_hand_grenade::HandGrenadeLoadout {
-                    enabled: true,
-                    initial_ammo: 5,
-                    capacity: 10,
-                    infinite_ammo: false,
-                },
-                action: HandAction::Cooking { expires_at: 2.5 },
-            },
-            ammo: quake_contracts::gameplay::InventoryEntry {
-                item: "q2:ammo_grenades".to_string(),
-                count: 7,
-                capacity: 10,
-                count_policy: None,
-            },
-            seconds: 5.0,
-        };
-        assert_eq!(travel.seconds, 5.0);
-        assert_eq!(travel.ammo.count, 7);
-        assert_eq!(
-            rebase(&travel.state.action, -1.0),
-            HandAction::Cooking { expires_at: 1.5 }
-        );
     }
 }

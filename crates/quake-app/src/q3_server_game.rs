@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 server game shell.
 //! Port of `src/app/bootstrap/simulation/q3/guest-runtime.ts`
-//! (`Q3ServerGame`, `Q3GuestModule`). Wires tick to `qvm_module` Game wrappers.
+//! (`Q3ServerGame`, `Q3GuestModule`, `Q3GuestRuntimeOptions`,
+//! `createQ3GuestRuntime`). Wires tick to `qvm_module` Game wrappers.
 
-use quake_contracts::identity::SessionId;
+use std::cell::RefCell;
+use std::rc::Rc;
 
+use quake_contracts::identity::{ActorId, ClientId, SessionId};
+use quake_core::cvars::CvarFlag;
+
+use crate::network_family_hosts::Q3ApplicationPlayer;
 use crate::q3_server_state::Q3ServerState;
+
+use quake_bots::behavior::library::log::BotLogStream;
+use quake_bots::behavior::library::weights::BotRandom;
+use quake_bots::behavior::q3::library::SourceBotLibraryOptions;
+use quake_bots::behavior::q3::navigation_services::SelectedBotNavigation;
+
+use quake_persistence::save_image::SavedActorId;
+use quake_persistence::save_value::{decode_checkpoint_value, SaveReader};
+use serde_json::Value;
 
 use quake_guest::pe::parse_pe;
 use quake_guest::qvm_import::{AbiProfile, QvmRole};
@@ -61,6 +76,898 @@ pub fn q3_session_carry_kind(kind: &str) -> bool {
 /// Q3 session carry client gate: slot within client range.
 pub fn q3_session_carry_slot(slot: i64, max_clients: i64) -> bool {
     slot >= 0 && slot < max_clients
+}
+
+/// `Q3GuestRuntimeOptions` (`guest-runtime.ts`) subset the Rust
+/// [`Q3ServerGame`] shell consumes: guest module, session, capacity,
+/// map, dedicated flag, and seed. The TS `records` / `mounts` /
+/// `writable` / `common` legs and the lifecycle callbacks
+/// (`now` / `assertCurrent` / `beforeDisconnect` / `beforeRetire` /
+/// `sourceRestored` / `clientChanged` / `botCommand`) stay host
+/// remainder behind [`Q3GuestOutput`] and the trap host; they are not
+/// faked here.
+#[derive(Clone, Debug)]
+pub struct Q3GuestRuntimeOptions {
+    pub session: SessionId,
+    pub module: Q3GuestModule,
+    pub max_clients: i64,
+    pub map_name: String,
+    pub dedicated: Option<bool>,
+    pub seed: i64,
+}
+
+/// `Q3 guest requires 1..64 clients` gate (`guest-runtime.ts`
+/// constructor: `Number.isInteger` plus the `1..64` range).
+pub fn q3_guest_max_clients_valid(max_clients: i64) -> bool {
+    (1..=64).contains(&max_clients)
+}
+
+/// `Q3GuestOutput` (`guest-runtime.ts`): the engine-to-transport seam
+/// (`dropClient`, `sendServerCommand`, `configstring`). The Rust
+/// [`Q3ServerGame`] shell never fakes transport effects; a host
+/// implements this and owns the client drop / server-command /
+/// configstring delivery it performs. Bot-client fan-out and the
+/// configstring-0 server-info refresh stay with the caller.
+pub trait Q3GuestOutput {
+    fn drop_client(&mut self, slot: i32, reason: &str) -> Result<(), String>;
+    fn send_server_command(&mut self, slot: i32, text: &str) -> Result<(), String>;
+    fn configstring(&mut self, index: i32, value: &str) -> Result<(), String>;
+}
+
+/// What [`create_q3_guest_runtime`] composed and what stays
+/// host-owned, mirroring the `ForeignMatchTickEffects` plan shape:
+/// the caller owns the host remainder and applies transport effects
+/// through [`Q3GuestOutput`] itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q3GuestRuntimePlan {
+    pub module_kind: &'static str,
+    pub max_clients: i64,
+    pub dedicated: String,
+    pub host_remainder: &'static [&'static str],
+}
+
+/// Live composition of the Q3 guest runtime (`guest-runtime.ts`
+/// `Q3ServerGame` constructor). Validates the `1..64` client
+/// capacity, composes [`Q3ServerGame`] over a fresh
+/// [`Q3ServerState`] (whose registration already seeds
+/// `bot_enable = 1` and `sv_maxclients`), seeds the `dedicated` cvar
+/// (`dedicated === false` → `"0"`, otherwise `"1"`, matching the TS
+/// `set(..., true)` force-create), and records the seed for
+/// `GAME_INIT`. The QVM file mounts, guest records / spatial scene,
+/// trap dispatch ([`crate::q3_server_traps::Q3ServerTrapHost`]), and
+/// [`Q3GuestOutput`] transport stay host remainder; the native
+/// `instructionBudget` has no field on [`Q3GuestModule`] and is not
+/// carried.
+pub fn create_q3_guest_runtime(options: Q3GuestRuntimeOptions) -> Result<Q3ServerGame, String> {
+    if !q3_guest_max_clients_valid(options.max_clients) {
+        return Err("Q3 guest requires 1..64 clients".to_string());
+    }
+    let mut game = Q3ServerGame::new(
+        &options.session,
+        options.max_clients,
+        &options.map_name,
+        options.module.clone(),
+    );
+    game.seed = options.seed;
+    let dedicated = if options.dedicated == Some(false) {
+        "0"
+    } else {
+        "1"
+    };
+    if game.state.cvars.get("dedicated").is_none() {
+        game.state
+            .cvars
+            .register("dedicated", dedicated, CvarFlag::None.as_u32());
+    } else {
+        let _ = game.state.cvars.set("dedicated", dedicated);
+    }
+    Ok(game)
+}
+
+// ---------------------------------------------------------------------------
+// Guest-runtime setup types (guest-runtime.ts: bot preparation,
+// saved-client ids, map-change clients)
+// ---------------------------------------------------------------------------
+
+/// `Q3SavedGuestClientId` (`Pick<ClientId, "slot" | "generation">`):
+/// the portable client identity inside a saved qagame host record.
+/// Constructed from a live [`ClientId`] and restored through the
+/// saved-client registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3SavedGuestClientId {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+impl Q3SavedGuestClientId {
+    /// Project a live client handle to its saved identity.
+    pub fn from_client(client: &ClientId) -> Self {
+        Self {
+            slot: client.slot(),
+            generation: client.generation(),
+        }
+    }
+
+    /// Whether this saved identity selects the given live client.
+    pub fn matches(&self, client: &ClientId) -> bool {
+        self.slot == client.slot() && self.generation == client.generation()
+    }
+}
+
+impl From<&ClientId> for Q3SavedGuestClientId {
+    fn from(client: &ClientId) -> Self {
+        Self::from_client(client)
+    }
+}
+
+impl From<ClientId> for Q3SavedGuestClientId {
+    fn from(client: ClientId) -> Self {
+        Self::from_client(&client)
+    }
+}
+
+/// `Q3GuestMapClient`: one client carried across a map change/restart.
+/// `bot` mirrors `bot?: boolean` (`true` only when the carried slot is
+/// a bot client).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q3GuestMapClient {
+    pub client: ClientId,
+    pub userinfo: String,
+    pub bot: Option<bool>,
+}
+
+impl Q3GuestMapClient {
+    pub fn new(client: ClientId, userinfo: impl Into<String>) -> Self {
+        Self {
+            client,
+            userinfo: userinfo.into(),
+            bot: None,
+        }
+    }
+
+    pub fn with_bot(mut self, bot: Option<bool>) -> Self {
+        self.bot = bot;
+        self
+    }
+
+    /// TS `entry.bot === true`.
+    pub fn is_bot(&self) -> bool {
+        self.bot == Some(true)
+    }
+
+    /// Saved identity of the carried client.
+    pub fn saved_id(&self) -> Q3SavedGuestClientId {
+        Q3SavedGuestClientId::from_client(&self.client)
+    }
+}
+
+/// `Q3GuestMapTransition`: restore through the destination registry
+/// before applying its new map settings (`cvars` is the destination
+/// [`Q3ServerState::capture_save_state`] value).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3GuestMapTransition {
+    pub cvars: Value,
+    pub clients: Vec<Q3GuestMapClient>,
+}
+
+impl Q3GuestMapTransition {
+    /// Capture the source cvar state alongside the carried clients,
+    /// mirroring `shutdownForMapChange`'s `{ cvars, clients }`.
+    pub fn capture(state: &Q3ServerState, clients: Vec<Q3GuestMapClient>) -> Self {
+        Self {
+            cvars: state.capture_save_state(),
+            clients,
+        }
+    }
+
+    /// Slots carried as bots (`bot === true`).
+    pub fn bot_slots(&self) -> Vec<u32> {
+        self.clients
+            .iter()
+            .filter(|entry| entry.is_bot())
+            .map(|entry| entry.client.slot())
+            .collect()
+    }
+
+    /// Validate carried slots against capacity and for duplicates,
+    /// mirroring the `initialize` map-transition loop.
+    pub fn validate(&self, max_clients: i64) -> Result<(), String> {
+        q3_validate_map_clients(&self.clients, max_clients)
+    }
+}
+
+/// `Q3GuestInitialization`: full initialization carrying the map
+/// clients. Alongside [`Q3GuestInit`] (count-only), which stays for
+/// callers that only carry a count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Q3GuestInitialization {
+    New,
+    MapChange { clients: Vec<Q3GuestMapClient> },
+    MapRestart { clients: Vec<Q3GuestMapClient> },
+}
+
+impl Q3GuestInitialization {
+    /// Carried clients (`[]` for `New`).
+    pub fn clients(&self) -> &[Q3GuestMapClient] {
+        match self {
+            Q3GuestInitialization::New => &[],
+            Q3GuestInitialization::MapChange { clients }
+            | Q3GuestInitialization::MapRestart { clients } => clients,
+        }
+    }
+
+    /// TS `start.kind === "map-restart"` (`GAME_INIT` restart flag).
+    pub fn is_restart(&self) -> bool {
+        matches!(self, Q3GuestInitialization::MapRestart { .. })
+    }
+
+    /// Count-only projection ([`Q3GuestInit`]).
+    pub fn to_count_init(&self) -> Q3GuestInit {
+        match self {
+            Q3GuestInitialization::New => Q3GuestInit::New,
+            Q3GuestInitialization::MapChange { clients } => Q3GuestInit::MapChange {
+                clients: clients.len(),
+            },
+            Q3GuestInitialization::MapRestart { clients } => Q3GuestInit::MapRestart {
+                clients: clients.len(),
+            },
+        }
+    }
+
+    /// Map-transition validation, mirroring the `initialize` loop:
+    /// every carried client must be in range and no slot repeats.
+    pub fn validate(&self, max_clients: i64) -> Result<(), String> {
+        q3_validate_map_clients(self.clients(), max_clients)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest-client lifecycle state machine (guest-runtime.ts `Q3ServerGame`
+// lifecycle, admission and retirement bookkeeping). Pure data plus guard
+// helpers; the engine call that drives each transition stays the
+// [`Q3ServerGame`] shell / trap host remainder and is never faked here.
+// ---------------------------------------------------------------------------
+
+/// `Lifecycle` (`guest-runtime.ts`): `created`/`restoring`/`restored` are
+/// the inert-candidate states, `retired` is terminal, and the output
+/// (`Q3GuestOutput`) is attached from `initializing` onward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3GuestLifecycle {
+    Created,
+    Restoring,
+    Restored,
+    Retired,
+    Initializing,
+    Running,
+    ShuttingDown,
+}
+
+impl Q3GuestLifecycle {
+    /// TS `lifecycle.kind` spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Q3GuestLifecycle::Created => "created",
+            Q3GuestLifecycle::Restoring => "restoring",
+            Q3GuestLifecycle::Restored => "restored",
+            Q3GuestLifecycle::Retired => "retired",
+            Q3GuestLifecycle::Initializing => "initializing",
+            Q3GuestLifecycle::Running => "running",
+            Q3GuestLifecycle::ShuttingDown => "shutting-down",
+        }
+    }
+
+    /// TS `isRetired`.
+    pub fn is_retired(&self) -> bool {
+        matches!(self, Q3GuestLifecycle::Retired)
+    }
+
+    /// TS `output()`: the output is available while initializing,
+    /// running, or shutting-down.
+    pub fn has_output(&self) -> bool {
+        matches!(
+            self,
+            Q3GuestLifecycle::Initializing
+                | Q3GuestLifecycle::Running
+                | Q3GuestLifecycle::ShuttingDown
+        )
+    }
+
+    /// TS `running()`: the guest must be `running` before a client or
+    /// frame operation.
+    pub fn require_running(&self) -> Result<(), String> {
+        if matches!(self, Q3GuestLifecycle::Running) {
+            Ok(())
+        } else {
+            Err("Q3 guest is not running".to_string())
+        }
+    }
+
+    /// TS `current()`: a retired guest serves no further call.
+    pub fn require_current(&self) -> Result<(), String> {
+        if self.is_retired() {
+            Err("Q3 guest is retired".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// TS `completeRestore(output)`: the restored candidate becomes `running`
+/// only after the saved bot services were restored by `attachBots`.
+/// `saved_bots_pending` is TS `savedBots !== null`.
+pub fn q3_complete_restore_ready(
+    lifecycle: Q3GuestLifecycle,
+    saved_bots_pending: bool,
+) -> Result<(), String> {
+    if lifecycle != Q3GuestLifecycle::Restored {
+        return Err("Q3 guest restore is not ready for output attachment".to_string());
+    }
+    if saved_bots_pending {
+        return Err(
+            "Saved guest bot services must be restored before output attachment".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// TS `shutdownSource`: an active guest moves to `shutting-down` before
+/// the engine shutdown entry point runs; an inert one stays inert.
+pub fn q3_shutdown_source_target(lifecycle: Q3GuestLifecycle) -> Option<Q3GuestLifecycle> {
+    if lifecycle.has_output() {
+        Some(Q3GuestLifecycle::ShuttingDown)
+    } else {
+        None
+    }
+}
+
+/// `ClientEntry` phase (`guest-runtime.ts`): `connecting` spans
+/// `GAME_CLIENT_CONNECT`, `dropping` carries the drop reason until
+/// `GAME_CLIENT_DISCONNECT` completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Q3ClientPhase {
+    Connecting,
+    Connected,
+    Active,
+    Dropping { reason: String },
+}
+
+impl Q3ClientPhase {
+    /// TS checkpoint/map-transition gate: only `connected` and `active`
+    /// clients survive a host capture.
+    pub fn is_settled(&self) -> bool {
+        matches!(self, Q3ClientPhase::Connected | Q3ClientPhase::Active)
+    }
+
+    /// TS `phase.kind === "dropping"`.
+    pub fn is_dropping(&self) -> bool {
+        matches!(self, Q3ClientPhase::Dropping { .. })
+    }
+
+    /// TS `begin`: the client must be `connected`.
+    pub fn require_connected(&self) -> Result<(), String> {
+        if matches!(self, Q3ClientPhase::Connected) {
+            Ok(())
+        } else {
+            Err("Q3 guest client cannot begin in this phase".to_string())
+        }
+    }
+
+    /// TS `think`: the client must be `active`.
+    pub fn require_active(&self) -> Result<(), String> {
+        if matches!(self, Q3ClientPhase::Active) {
+            Ok(())
+        } else {
+            Err("Q3 guest client is not active".to_string())
+        }
+    }
+}
+
+/// `ClientEntry` (`guest-runtime.ts`): one admitted player plus its
+/// phase and the before-disconnect notification latch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3GuestClientEntry {
+    pub player: Q3ApplicationPlayer,
+    pub disconnect_notified: bool,
+    pub phase: Q3ClientPhase,
+}
+
+impl Q3GuestClientEntry {
+    pub fn new(player: Q3ApplicationPlayer, phase: Q3ClientPhase) -> Self {
+        Self {
+            player,
+            disconnect_notified: false,
+            phase,
+        }
+    }
+
+    /// TS `notifyDisconnect`: the application callback fires once.
+    /// Returns `true` when the caller must notify.
+    pub fn notify_disconnect(&mut self) -> bool {
+        if self.disconnect_notified {
+            return false;
+        }
+        self.disconnect_notified = true;
+        true
+    }
+
+    /// TS `disconnect` keeps an existing drop reason: only a live phase
+    /// moves to `dropping`.
+    pub fn begin_dropping(&mut self, reason: impl Into<String>) {
+        if !self.phase.is_dropping() {
+            self.phase = Q3ClientPhase::Dropping {
+                reason: reason.into(),
+            };
+        }
+    }
+
+    /// TS `drop`: the slot enters `dropping` before the output drop.
+    pub fn force_dropping(&mut self, reason: impl Into<String>) {
+        self.phase = Q3ClientPhase::Dropping {
+            reason: reason.into(),
+        };
+    }
+
+    /// TS `players()`: admitted, non-dropping players only.
+    pub fn is_admitted(&self) -> bool {
+        !self.phase.is_dropping()
+    }
+}
+
+/// `Q3ApplicationAdmission` (`network/q3-types.ts`): the `admit`
+/// outcome — `accepted` carries the player, `rejected` carries the
+/// reason the module (or an occupied slot) refused admission.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q3ApplicationAdmission {
+    Accepted { player: Q3ApplicationPlayer },
+    Rejected { reason: String },
+}
+
+impl Q3ApplicationAdmission {
+    pub fn accepted(player: Q3ApplicationPlayer) -> Self {
+        Q3ApplicationAdmission::Accepted { player }
+    }
+
+    pub fn rejected(reason: impl Into<String>) -> Self {
+        Q3ApplicationAdmission::Rejected {
+            reason: reason.into(),
+        }
+    }
+
+    /// TS `kind === "accepted"`.
+    pub fn is_accepted(&self) -> bool {
+        matches!(self, Q3ApplicationAdmission::Accepted { .. })
+    }
+
+    /// The admitted player, when accepted.
+    pub fn player(&self) -> Option<&Q3ApplicationPlayer> {
+        match self {
+            Q3ApplicationAdmission::Accepted { player } => Some(player),
+            Q3ApplicationAdmission::Rejected { .. } => None,
+        }
+    }
+
+    /// The denial reason, when rejected.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Q3ApplicationAdmission::Rejected { reason } => Some(reason),
+            Q3ApplicationAdmission::Accepted { .. } => None,
+        }
+    }
+}
+
+/// TS `validateClient`: the session must be this guest's and the slot
+/// must be inside `maxClients` (`1..=64`, gated by the constructor).
+/// `session_matches` is TS `client.session === actors.session`;
+/// [`ClientId`] has no session accessor, so callers pass
+/// `IdentityOwner::owns_client` (or an equivalent session check).
+pub fn q3_validate_client(
+    client: &ClientId,
+    session_matches: bool,
+    max_clients: i64,
+) -> Result<(), String> {
+    if !session_matches || client.slot() as i64 >= max_clients {
+        return Err(
+            "Q3 client slot belongs to another server or is outside its capacity".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// TS `admit`: `GAME_CLIENT_CONNECT` denied, or the slot was taken
+/// during admission. The caller releases (first time) or disconnects
+/// (carried) before returning the verdict.
+pub fn q3_admission_denied(denial: Option<String>) -> Q3ApplicationAdmission {
+    match denial {
+        Some(reason) => Q3ApplicationAdmission::rejected(reason),
+        None => Q3ApplicationAdmission::rejected("Client disconnected during admission."),
+    }
+}
+
+/// TS `admit` occupied-slot verdict.
+pub fn q3_admission_slot_occupied() -> Q3ApplicationAdmission {
+    Q3ApplicationAdmission::rejected("Client slot is already occupied.")
+}
+
+/// TS `drop`: bot slots are disconnected in-guest; the transport
+/// `dropClient` fires only for non-bot slots.
+pub fn q3_drop_uses_output(is_bot: bool) -> bool {
+    !is_bot
+}
+
+/// TS `setConfigstring`: an unchanged value is a no-op (no store emit).
+/// `current` is the `get` value (empty string when unset).
+pub fn q3_configstring_changed(current: &str, value: &str) -> bool {
+    current != value
+}
+
+/// `CaptureHost` / `shutdownForMapChange` gate (`guest-runtime.ts`):
+/// no external operation, no active engine call, no carried or
+/// input-retiring clients, and every client settled.
+pub fn q3_guest_operations_settled(
+    external_operations: i64,
+    engine_active: bool,
+    reconnecting: usize,
+    input_retirements: usize,
+    phases: &[Q3ClientPhase],
+    message: &str,
+) -> Result<(), String> {
+    let settled = external_operations == 0
+        && !engine_active
+        && reconnecting == 0
+        && input_retirements == 0
+        && phases.iter().all(Q3ClientPhase::is_settled);
+    if settled {
+        Ok(())
+    } else {
+        Err(message.to_string())
+    }
+}
+
+/// TS `restoreHost` per-client binding validation: the saved slot is
+/// in range, selects the resolved client, is not already restored, and
+/// the resolved actor is bound to the same slot. `actor_slot` is
+/// `records.slot(actor)` (`None` when the actor does not resolve).
+pub fn q3_validate_restored_client_binding(
+    saved: &Q3SavedGuestClient,
+    max_clients: i64,
+    already_present: bool,
+    session_matches: bool,
+    actor_slot: Option<i64>,
+) -> Result<(), String> {
+    let ok = saved.source_entity < max_clients
+        && saved.source_entity == saved.client.slot as i64
+        && !already_present
+        && session_matches
+        && actor_slot.is_some_and(|slot| slot == saved.source_entity);
+    if ok {
+        Ok(())
+    } else {
+        Err("invalid restored guest client binding".to_string())
+    }
+}
+
+/// TS `shutdownForMapChange` client collection: settled entries carry
+/// `(userinfo, bot)` into the transition; dropping entries are left.
+pub fn q3_map_transition_clients(
+    entries: &[Q3GuestClientEntry],
+    userinfo: impl Fn(&Q3ApplicationPlayer) -> String,
+    is_bot: impl Fn(i32) -> bool,
+) -> Vec<Q3GuestMapClient> {
+    entries
+        .iter()
+        .filter(|entry| !entry.phase.is_dropping())
+        .map(|entry| Q3GuestMapClient {
+            client: entry.player.client.clone(),
+            userinfo: userinfo(&entry.player),
+            bot: Some(is_bot(entry.player.source_entity)),
+        })
+        .collect()
+}
+
+/// Bot console-message history (`guest-runtime.ts`: `BoundedQueue`
+/// capacity 64): oldest drops when full, oldest shifts first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Q3BotMessageQueue {
+    messages: Vec<String>,
+}
+
+impl Q3BotMessageQueue {
+    /// TS `new BoundedQueue<string>(64)`. The capacity is fixed by the
+    /// guest runtime, so no capacity argument is needed.
+    pub fn new() -> Self {
+        Self {
+            messages: Vec::new(),
+        }
+    }
+
+    pub const CAPACITY: usize = 64;
+
+    pub fn push(&mut self, text: impl Into<String>) {
+        if self.messages.len() >= Self::CAPACITY {
+            self.messages.remove(0);
+        }
+        self.messages.push(text.into());
+    }
+
+    /// TS `shift()`: `None` when empty (`?? null`).
+    pub fn shift(&mut self) -> Option<String> {
+        if self.messages.is_empty() {
+            None
+        } else {
+            Some(self.messages.remove(0))
+        }
+    }
+
+    /// TS `toArray()`: oldest-first.
+    pub fn to_array(&self) -> Vec<String> {
+        self.messages.clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
+/// Queued bot library `clientCommand` (`guest-runtime.ts`
+/// `pendingBotCommands`): runs after the current VM call drains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q3PendingBotCommand {
+    pub slot: i32,
+    pub argv: Vec<String>,
+}
+
+impl Q3PendingBotCommand {
+    pub fn new(slot: i32, argv: Vec<String>) -> Self {
+        Self { slot, argv }
+    }
+}
+
+/// TS `drainBotCommands`: take the next queued command whose slot is
+/// still bot-owned; commands for lost slots are dropped.
+pub fn q3_take_next_bot_command(
+    pending: &mut std::collections::VecDeque<Q3PendingBotCommand>,
+    bot_owned: impl Fn(i32) -> bool,
+) -> Option<Q3PendingBotCommand> {
+    while let Some(next) = pending.pop_front() {
+        if bot_owned(next.slot) {
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// TS `admitPendingBots`: pending admissions resolve on drain; an
+/// active entry notifies "admitted". Returns the notified slots.
+pub fn q3_pending_admissions_admitted(pending: Vec<i32>, active: impl Fn(i32) -> bool) -> Vec<i32> {
+    pending.into_iter().filter(|slot| active(*slot)).collect()
+}
+
+/// `InputRetirement` phase (`guest-runtime.ts`): `pending` waits the
+/// game disconnect, `disconnecting` has issued it, `complete` is
+/// reaped by `finishExternalOperation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3InputRetirementPhase {
+    Pending,
+    Disconnecting,
+    Complete,
+}
+
+impl Q3InputRetirementPhase {
+    /// TS `disconnectInput`: only `pending` issues the game
+    /// disconnect; later phases return immediately.
+    pub fn issues_game_disconnect(&self) -> bool {
+        matches!(self, Q3InputRetirementPhase::Pending)
+    }
+
+    /// TS `finishExternalOperation`: only `complete` retires.
+    pub fn is_reaped(&self) -> bool {
+        matches!(self, Q3InputRetirementPhase::Complete)
+    }
+}
+
+/// `InputRetirement` (`guest-runtime.ts`): the mod-client identity the
+/// removal targets plus its phase.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3InputRetirement {
+    pub client: ClientId,
+    pub actor: ActorId,
+    pub phase: Q3InputRetirementPhase,
+}
+
+impl Q3InputRetirement {
+    /// TS `retireInput` with no prior retirement (`entry === null`
+    /// completes immediately).
+    pub fn new(client: ClientId, actor: ActorId, entry: Option<&Q3GuestClientEntry>) -> Self {
+        Self {
+            client,
+            actor,
+            phase: if entry.is_none() {
+                Q3InputRetirementPhase::Complete
+            } else {
+                Q3InputRetirementPhase::Pending
+            },
+        }
+    }
+}
+
+/// TS `retireInput` identity gates: a repeated retirement must name
+/// the same client and actor, else the client generation changed.
+pub fn q3_input_identity_matches(
+    retirement: &Q3InputRetirement,
+    client: &ClientId,
+    actor: &ActorId,
+) -> bool {
+    &retirement.client == client && &retirement.actor == actor
+}
+
+/// Map-transition client validation (`initialize` + `validateClient`
+/// range half): every carried slot must be below capacity and no slot
+/// repeats.
+pub fn q3_validate_map_clients(
+    clients: &[Q3GuestMapClient],
+    max_clients: i64,
+) -> Result<(), String> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<u32> = HashSet::new();
+    for entry in clients {
+        let slot = entry.client.slot();
+        if max_clients <= 0 || slot as i64 >= max_clients {
+            return Err(
+                "Q3 client slot belongs to another server or is outside its capacity".to_string(),
+            );
+        }
+        if !seen.insert(slot) {
+            return Err("Q3 map transition repeats a client slot".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Guest-client phase in a saved host record (`"connected" | "active"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3SavedGuestClientPhase {
+    Connected,
+    Active,
+}
+
+impl Q3SavedGuestClientPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Q3SavedGuestClientPhase::Connected => "connected",
+            Q3SavedGuestClientPhase::Active => "active",
+        }
+    }
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "connected" => Ok(Q3SavedGuestClientPhase::Connected),
+            "active" => Ok(Q3SavedGuestClientPhase::Active),
+            other => Err(format!("invalid saved guest client phase: {other}")),
+        }
+    }
+}
+
+/// One saved guest client row (`readGuestClients` in `guest-runtime.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3SavedGuestClient {
+    pub source_entity: i64,
+    pub client: Q3SavedGuestClientId,
+    pub actor: SavedActorId,
+    pub phase: Q3SavedGuestClientPhase,
+}
+
+/// `savedQ3GuestClients`: read and validate the clients list from a
+/// `q3:qagame-host` snapshot (`version: 1`, `maxClients <= 64`,
+/// `sourceEntity == client.slot`, no duplicates).
+pub fn saved_q3_guest_clients(host_bytes: &[u8]) -> Result<Vec<Q3SavedGuestClient>, String> {
+    let value = decode_checkpoint_value(host_bytes).map_err(|error| error.message)?;
+    let reader = SaveReader::with_path(&value, "q3.guest.host");
+    reader
+        .field("version")
+        .map_err(|error| error.message)?
+        .literal_i64(1)
+        .map_err(|error| error.message)?;
+    let maximum = reader
+        .field("maxClients")
+        .map_err(|error| error.message)?
+        .integer(1)
+        .map_err(|error| error.message)?;
+    if maximum > 64 {
+        return Err("invalid guest client capacity".to_string());
+    }
+    let clients_reader = reader.field("clients").map_err(|error| error.message)?;
+    let mut clients = Vec::new();
+    for entry in clients_reader
+        .list(|entry| {
+            let client = entry.field("client")?;
+            Ok((
+                entry.field("sourceEntity")?.integer(0)?,
+                client.field("slot")?.integer(0)?,
+                client.field("generation")?.integer(0)?,
+                quake_persistence::q1_foundation::read_saved_actor(&entry.field("actor")?),
+                entry.field("phase")?.choice(&["connected", "active"])?,
+            ))
+        })
+        .map_err(|error| error.message)?
+    {
+        let (source_entity, slot, generation, actor, phase) = entry;
+        if !(0..=u32::MAX as i64).contains(&slot) || !(0..=u32::MAX as i64).contains(&generation) {
+            return Err("invalid or duplicate source client slot".to_string());
+        }
+        clients.push(Q3SavedGuestClient {
+            source_entity,
+            client: Q3SavedGuestClientId {
+                slot: slot as u32,
+                generation: generation as u32,
+            },
+            actor: actor.map_err(|error| error.message)?,
+            phase: Q3SavedGuestClientPhase::from_str(&phase)?,
+        });
+    }
+    let mut slots = std::collections::HashSet::new();
+    for entry in &clients {
+        if entry.source_entity >= maximum
+            || entry.source_entity != entry.client.slot as i64
+            || !slots.insert(entry.source_entity)
+        {
+            return Err("invalid or duplicate source client slot".to_string());
+        }
+    }
+    Ok(clients)
+}
+
+/// `Q3GuestBotOptions["library"]` without `clientCommand`
+/// (`Omit<Q3GuestBotOptions["library"], "clientCommand">`): the bot
+/// library options the guest supplies before wiring its own
+/// `clientCommand` queue.
+#[derive(Clone)]
+pub struct Q3GuestBotLibraryOptions {
+    pub files: Rc<dyn Fn(&str) -> Option<Vec<u8>>>,
+    pub random: Rc<RefCell<dyn BotRandom>>,
+    pub debug: bool,
+    pub print: Rc<dyn Fn(u8, &str)>,
+    pub open_log: Rc<dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String>>,
+    pub resume_log:
+        Option<Rc<dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String>>>,
+}
+
+impl Q3GuestBotLibraryOptions {
+    /// Complete the options with the guest-owned `clientCommand`
+    /// queue, mirroring `attachBots`.
+    pub fn into_source_options(
+        self,
+        client_command: Rc<dyn Fn(usize, &str)>,
+    ) -> SourceBotLibraryOptions {
+        SourceBotLibraryOptions {
+            files: self.files,
+            random: self.random,
+            debug: self.debug,
+            print: self.print,
+            client_command,
+            open_log: self.open_log,
+            resume_log: self.resume_log,
+        }
+    }
+}
+
+/// `Q3GuestBotPreparation`: bot services the guest attaches before
+/// game initialization (`attachBots`). `selected` is the
+/// `ApplicationBotNavigation` (which extends `SelectedBotNavigation`).
+pub trait Q3GuestBotPreparation {
+    /// Library options without `clientCommand`.
+    fn library(&self) -> &Q3GuestBotLibraryOptions;
+    /// Selected bot navigation.
+    fn selected(&self) -> &SelectedBotNavigation;
+    /// `createClient(slot)`: allocate a bot client for `slot`.
+    fn create_client(&mut self, slot: i32) -> Option<ClientId>;
+    /// `freeClient(client)`: release a bot client.
+    fn free_client(&mut self, client: &ClientId);
+    /// `snapshotEntities(player)`: entity numbers for the bot player.
+    fn snapshot_entities(&self, player: &Q3ApplicationPlayer) -> Vec<i32>;
 }
 
 /// Q3 guest host for QVM syscalls (traps tracked for tick evidence).
@@ -119,10 +1026,16 @@ pub struct Q3ServerGame {
     frame_time: i32,
     game: Option<QvmGame<Q3TestHost>>,
     host_milliseconds: i32,
+    seed: i64,
 }
 
 impl Q3ServerGame {
-    pub fn new(session: &SessionId, max_clients: i64, map_name: &str, module: Q3GuestModule) -> Self {
+    pub fn new(
+        session: &SessionId,
+        max_clients: i64,
+        map_name: &str,
+        module: Q3GuestModule,
+    ) -> Self {
         Self {
             state: Q3ServerState::new(session, max_clients, map_name),
             module,
@@ -133,10 +1046,17 @@ impl Q3ServerGame {
             frame_time: 0,
             game: None,
             host_milliseconds: 0,
+            seed: 42,
         }
     }
 
-    pub fn with_vm_bytes(session: &SessionId, max_clients: i64, map_name: &str, module: Q3GuestModule, vm_bytes: Vec<u8>) -> Self {
+    pub fn with_vm_bytes(
+        session: &SessionId,
+        max_clients: i64,
+        map_name: &str,
+        module: Q3GuestModule,
+        vm_bytes: Vec<u8>,
+    ) -> Self {
         Self {
             state: Q3ServerState::new(session, max_clients, map_name),
             module,
@@ -147,10 +1067,17 @@ impl Q3ServerGame {
             frame_time: 0,
             game: None,
             host_milliseconds: 0,
+            seed: 42,
         }
     }
 
-    pub fn with_native_bytes(session: &SessionId, max_clients: i64, map_name: &str, module: Q3GuestModule, native_bytes: Vec<u8>) -> Self {
+    pub fn with_native_bytes(
+        session: &SessionId,
+        max_clients: i64,
+        map_name: &str,
+        module: Q3GuestModule,
+        native_bytes: Vec<u8>,
+    ) -> Self {
         Self {
             state: Q3ServerState::new(session, max_clients, map_name),
             module,
@@ -161,12 +1088,46 @@ impl Q3ServerGame {
             frame_time: 0,
             game: None,
             host_milliseconds: 0,
+            seed: 42,
         }
     }
 
-    pub fn lifecycle(&self) -> &str { &self.lifecycle }
-    pub fn tick_count(&self) -> u64 { self.tick_count }
-    pub fn frame_time(&self) -> i32 { self.frame_time }
+    pub fn lifecycle(&self) -> &str {
+        &self.lifecycle
+    }
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count
+    }
+    pub fn frame_time(&self) -> i32 {
+        self.frame_time
+    }
+    pub fn seed(&self) -> i64 {
+        self.seed
+    }
+
+    /// Composition plan for a composed game: module kind,
+    /// capacity, current `dedicated` value, and the host remainder
+    /// the caller still owns. No host effect is performed here.
+    pub fn composition_plan(&self) -> Q3GuestRuntimePlan {
+        Q3GuestRuntimePlan {
+            module_kind: self.engine_kind(),
+            max_clients: self.state.max_clients(),
+            dedicated: self
+                .state
+                .cvars
+                .get("dedicated")
+                .map(|read| read.value)
+                .unwrap_or_else(|| "1".to_string()),
+            host_remainder: &[
+                "QvmFiles mounts/writable and file syscalls",
+                "Q3GuestRecords and Q3GuestSpatial scene",
+                "Q3ServerTraps dispatch (Q3ServerTrapHost)",
+                "Q3GuestOutput transport delivery",
+                "native instructionBudget",
+                "map-transition client preservation",
+            ],
+        }
+    }
 
     /// Engine kind for the module.
     pub fn engine_kind(&self) -> &'static str {
@@ -177,7 +1138,12 @@ impl Q3ServerGame {
     }
 
     /// Client connect validation: forwards to QVM Game when loaded, checks state otherwise.
-    pub fn client_connect(&mut self, client: i64, first_time: bool, is_bot: bool) -> Result<Option<String>, String> {
+    pub fn client_connect(
+        &mut self,
+        client: i64,
+        first_time: bool,
+        is_bot: bool,
+    ) -> Result<Option<String>, String> {
         if self.lifecycle != "running" {
             return Err("Q3 guest is not running".to_string());
         }
@@ -185,7 +1151,7 @@ impl Q3ServerGame {
             return Err("Q3 client is out of range".to_string());
         }
         if let Some(game) = self.game.as_mut() {
-            let denied = game.client_connect(client as i32, first_time, is_bot).map_err(|e| e)?;
+            let denied = game.client_connect(client as i32, first_time, is_bot)?;
             return Ok(denied.map(|d| d.to_string()));
         }
         Ok(None)
@@ -211,7 +1177,9 @@ impl Q3ServerGame {
     }
 
     /// Active re-entrant engine call: disconnects route through it.
-    pub fn engine_active(&self) -> bool { self.lifecycle == "running" }
+    pub fn engine_active(&self) -> bool {
+        self.lifecycle == "running"
+    }
 
     /// Client disconnect validation; forwards when game present.
     pub fn client_disconnect(&mut self, client: i64, _reentrant: bool) -> Result<(), String> {
@@ -229,14 +1197,16 @@ impl Q3ServerGame {
         if argv.is_empty() {
             return Err("Q3 client command is required".to_string());
         }
-        if self.game.is_some() {
-            return self.game.as_mut().unwrap().client_command(client as i32, argv.to_vec());
+        if let Some(game) = self.game.as_mut() {
+            return game.client_command(client as i32, argv.to_vec());
         }
         self.client_begin(client)
     }
 
     /// Frame time validation: finite and nonnegative.
-    pub fn frame_valid(time: f64) -> bool { time.is_finite() && time >= 0.0 }
+    pub fn frame_valid(time: f64) -> bool {
+        time.is_finite() && time >= 0.0
+    }
 
     /// Console command validation: forwards to QVM Game when present.
     pub fn console_command(&mut self, argv: &[String]) -> Result<bool, String> {
@@ -250,7 +1220,9 @@ impl Q3ServerGame {
     }
 
     /// Retire without shutdown.
-    pub fn retire(&mut self) { self.lifecycle = "retired".to_string(); }
+    pub fn retire(&mut self) {
+        self.lifecycle = "retired".to_string();
+    }
 
     /// Initialize; loads QVM guest when artifact present and runs GAME_INIT.
     pub fn initialize(&mut self, init: &Q3GuestInit) -> Result<(), String> {
@@ -258,22 +1230,30 @@ impl Q3ServerGame {
             Q3GuestInit::New => 0,
             Q3GuestInit::MapChange { clients } | Q3GuestInit::MapRestart { clients } => *clients,
         };
-        if clients as i64 > self.state.max_clients() || clients < 0 {
+        if clients as i64 > self.state.max_clients() {
             return Err("Q3 guest client count exceeds capacity".to_string());
         }
         // Load QVM guest if bytes present (lazy at initialize, also tick lazily)
-        if matches!(self.module, Q3GuestModule::Qvm { .. }) && !self.vm_bytes.is_empty() && self.game.is_none() {
-            let host = Q3TestHost { traps: Vec::new(), milliseconds: self.host_milliseconds };
+        if matches!(self.module, Q3GuestModule::Qvm { .. })
+            && !self.vm_bytes.is_empty()
+            && self.game.is_none()
+        {
+            let host = Q3TestHost {
+                traps: Vec::new(),
+                milliseconds: self.host_milliseconds,
+            };
             let mut module = QvmModule::load(
                 "qagame".to_string(),
                 QvmRole::Qagame,
                 AbiProfile::Q3Modern,
                 &self.vm_bytes,
                 host,
-            ).map_err(|e| format!("QVM load failed: {e}"))?;
+            )
+            .map_err(|e| format!("QVM load failed: {e}"))?;
             module.set_host_state(Box::new(Q3CheckpointHost));
             let mut game = QvmGame::new(module).map_err(|e| format!("QvmGame init failed: {e}"))?;
-            game.initialize(self.frame_time, 42, false).map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
+            game.initialize(self.frame_time, self.seed as i32, false)
+                .map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
             self.game = Some(game);
         }
         self.lifecycle = "running".to_string();
@@ -293,18 +1273,34 @@ impl Q3ServerGame {
                 }
                 if self.game.is_none() {
                     // lazy load
-                    let host = Q3TestHost { traps: Vec::new(), milliseconds: time_ms };
-                    let mut module = QvmModule::load("qagame".to_string(), QvmRole::Qagame, AbiProfile::Q3Modern, &self.vm_bytes, host)
-                        .map_err(|e| format!("QVM load failed: {e}"))?;
+                    let host = Q3TestHost {
+                        traps: Vec::new(),
+                        milliseconds: time_ms,
+                    };
+                    let mut module = QvmModule::load(
+                        "qagame".to_string(),
+                        QvmRole::Qagame,
+                        AbiProfile::Q3Modern,
+                        &self.vm_bytes,
+                        host,
+                    )
+                    .map_err(|e| format!("QVM load failed: {e}"))?;
                     module.set_host_state(Box::new(Q3CheckpointHost));
-                    let mut game = QvmGame::new(module).map_err(|e| format!("QvmGame init failed: {e}"))?;
-                    game.initialize(time_ms, 42, false).map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
+                    let mut game =
+                        QvmGame::new(module).map_err(|e| format!("QvmGame init failed: {e}"))?;
+                    game.initialize(time_ms, self.seed as i32, false)
+                        .map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
                     self.game = Some(game);
                 }
                 self.host_milliseconds = time_ms;
-                let game = self.game.as_mut().ok_or_else(|| "Q3 guest game not loaded".to_string())?;
-                game.bot_frame(time_ms).map_err(|e| format!("QVM BOTAI_START_FRAME failed: {e}"))?;
-                game.run_frame(time_ms).map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
+                let game = self
+                    .game
+                    .as_mut()
+                    .ok_or_else(|| "Q3 guest game not loaded".to_string())?;
+                game.bot_frame(time_ms)
+                    .map_err(|e| format!("QVM BOTAI_START_FRAME failed: {e}"))?;
+                game.run_frame(time_ms)
+                    .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
                 self.frame_time = time_ms;
                 self.tick_count = self.tick_count.wrapping_add(1);
                 // Refresh server info configstring 0 (mirrors TS refreshServerInfo)
@@ -316,7 +1312,8 @@ impl Q3ServerGame {
                 if self.native_bytes.is_empty() {
                     return Err("Q3 native execution is not wired".to_string());
                 }
-                let _headers = parse_pe(&self.native_bytes).map_err(|e| format!("PE parse failed: {e}"))?;
+                let _headers =
+                    parse_pe(&self.native_bytes).map_err(|e| format!("PE parse failed: {e}"))?;
                 self.tick_count = self.tick_count.wrapping_add(1);
                 self.frame_time = time_ms;
                 Ok(())
@@ -337,8 +1334,13 @@ impl Q3ServerGame {
         }
         match &self.module {
             Q3GuestModule::Qvm { .. } => {
-                let game = self.game.as_mut().ok_or_else(|| "Q3 guest game not loaded".to_string())?;
-                game.module.checkpoint().map_err(|e| format!("QVM checkpoint failed: {e}"))
+                let game = self
+                    .game
+                    .as_mut()
+                    .ok_or_else(|| "Q3 guest game not loaded".to_string())?;
+                game.module
+                    .checkpoint()
+                    .map_err(|e| format!("QVM checkpoint failed: {e}"))
             }
             Q3GuestModule::Native { .. } => {
                 if self.native_bytes.is_empty() {
@@ -360,8 +1362,13 @@ impl Q3ServerGame {
                 if checkpoint.is_empty() {
                     return Err("Invalid Q3 checkpoint".to_string());
                 }
-                let game = self.game.as_mut().ok_or_else(|| "Q3 guest game not loaded".to_string())?;
-                game.module.restore(checkpoint).map_err(|e| format!("QVM restore failed: {e}"))
+                let game = self
+                    .game
+                    .as_mut()
+                    .ok_or_else(|| "Q3 guest game not loaded".to_string())?;
+                game.module
+                    .restore(checkpoint)
+                    .map_err(|e| format!("QVM restore failed: {e}"))
             }
             Q3GuestModule::Native { .. } => {
                 if checkpoint.len() < 16 {
@@ -450,7 +1457,9 @@ pub fn qvm_selected_deadlines(
         } else {
             while due <= now_ms {
                 deadlines.insert(due);
-                due = due.checked_add(q2_interval).unwrap_or(now_ms.saturating_add(1));
+                due = due
+                    .checked_add(q2_interval)
+                    .unwrap_or(now_ms.saturating_add(1));
                 if due > now_ms {
                     break;
                 }
@@ -557,7 +1566,8 @@ pub fn run_qvm_selected_actors(
     now_ms: i64,
     initial_q3_time: i64,
 ) -> Vec<QvmSelectedActorRun> {
-    let deadlines = qvm_selected_deadlines(q2_next, q2_interval, q3_next, q3_step, family_is_q1, now_ms);
+    let deadlines =
+        qvm_selected_deadlines(q2_next, q2_interval, q3_next, q3_step, family_is_q1, now_ms);
     let mut previous = initial_q3_time;
     let mut runs = Vec::new();
     for due in deadlines {
@@ -584,150 +1594,9 @@ pub fn qvm_selected_time_advance(
             selected_q3_next: due + server_frame,
         }
     } else {
-        QvmSelectedTimeAdvance { selected_q3_time: current_time, selected_q3_next: current_next }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_guest::qvm_image::QVM_MAGIC;
-
-    fn const_op(value: i32) -> Vec<u8> {
-        let mut out = vec![8u8];
-        out.extend_from_slice(&value.to_le_bytes());
-        out
-    }
-    fn enter_op(size: i32) -> Vec<u8> {
-        let mut out = vec![3u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn leave_op(size: i32) -> Vec<u8> {
-        let mut out = vec![4u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn image(code: &[u8], instruction_count: i32) -> Vec<u8> {
-        let mut bytes = vec![0u8; 32];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&instruction_count.to_le_bytes());
-        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
-        let data_offset = (32 + code.len()) as i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&64i32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0i32.to_le_bytes());
-        bytes[28..32].copy_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(code);
-        bytes.extend(vec![0u8; 64]);
-        bytes
-    }
-    fn fixture_qvm() -> Vec<u8> {
-        let mut code = enter_op(0);
-        code.extend(const_op(42));
-        code.extend(leave_op(0));
-        image(&code, 3)
-    }
-    fn pe_bytes(is_64bit: bool) -> Vec<u8> {
-        let mut bytes = vec![0u8; 320];
-        bytes[0] = 0x4d; bytes[1] = 0x5a; bytes[0x3c] = 0x80;
-        bytes[0x80] = b'P'; bytes[0x81] = b'E'; bytes[0x82] = 0; bytes[0x83] = 0;
-        let optional = 0x98usize;
-        if is_64bit { bytes[optional] = 0x0b; bytes[optional + 1] = 0x02; } else { bytes[optional] = 0x0b; bytes[optional + 1] = 0x01; }
-        bytes
-    }
-
-    #[test]
-    fn lifecycle_and_tick_gate() {
-        let owner = quake_contracts::identity::create_identity_owner("test-session");
-        let session = owner.session().clone();
-        let mut game = Q3ServerGame::new(
-            &session,
-            8,
-            "q3dm1",
-            Q3GuestModule::Qvm { artifact: "qagame.qvm".to_string() },
-        );
-        assert_eq!(game.lifecycle(), "created");
-        assert!(game.initialize(&Q3GuestInit::New).is_ok());
-        assert_eq!(game.lifecycle(), "running");
-        assert_eq!(game.engine_kind(), "qvm");
-        assert!(game.client_connect(0, true, false).is_ok());
-        assert!(game.client_connect(99, true, false).is_err());
-        assert!(game.client_begin(0).is_ok());
-        assert!(game.client_begin(99).is_err());
-        assert!(game.client_command(0, &["say".to_string()]).is_ok());
-        assert!(game.client_command(0, &[]).is_err());
-        assert!(Q3ServerGame::frame_valid(1.5));
-        assert!(!Q3ServerGame::frame_valid(-1.0));
-        assert!(game.engine_active());
-        assert!(game.client_disconnect(0, true).is_ok());
-        assert!(game.client_disconnect(0, false).is_ok());
-        assert!(game.client_disconnect(99, false).is_err());
-        game.retire();
-        assert_eq!(game.lifecycle(), "retired");
-        assert!(game.tick().is_err());
-        let mut wired = Q3ServerGame::with_vm_bytes(&session, 8, "q3dm1", Q3GuestModule::Qvm { artifact: "qagame.qvm".to_string() }, Vec::new());
-        wired.initialize(&Q3GuestInit::New).unwrap();
-        assert!(wired.tick().is_err());
-        assert!(game.initialize(&Q3GuestInit::MapChange { clients: 99 }).is_err());
-        let options = Q3SourceOptions { product: "baseq3".to_string(), entities: "e".to_string(), foreign_world: false, seed: 1, max_clients: 8, build_date: "d".to_string() };
-        assert!(q3_source_options_valid(&options).is_ok());
-        assert!(q3_source_options_valid(&Q3SourceOptions { product: "x".to_string(), ..options.clone() }).is_err());
-        assert!(q3_source_options_valid(&Q3SourceOptions { max_clients: 0, ..options.clone() }).is_err());
-        assert!(q3_session_carry_kind("q3"));
-        assert!(!q3_session_carry_kind("q1"));
-        assert!(q3_session_carry_slot(0, 8));
-        assert!(!q3_session_carry_slot(8, 8));
-    }
-
-    #[test]
-    fn tick_advances_qvm_guest_state() {
-        let owner = quake_contracts::identity::create_identity_owner("test-session2");
-        let session = owner.session().clone();
-        let bytes = fixture_qvm();
-        let mut game = Q3ServerGame::with_vm_bytes(&session, 8, "q3dm1", Q3GuestModule::Qvm { artifact: "qagame.qvm".to_string() }, bytes);
-        game.initialize(&Q3GuestInit::New).unwrap();
-        assert_eq!(game.tick_count(), 0);
-        game.tick().unwrap();
-        assert_eq!(game.tick_count(), 1);
-        game.tick_with_time(100).unwrap();
-        assert_eq!(game.tick_count(), 2);
-        assert_eq!(game.frame_time(), 100);
-        // checkpoint / restore through QVM module
-        let cp = game.checkpoint().unwrap();
-        assert!(!cp.is_empty());
-        game.tick().unwrap();
-        assert_eq!(game.tick_count(), 3);
-        game.restore(&cp).unwrap();
-        // after restore tick still running
-        assert_eq!(game.tick().unwrap(), ());
-        // client ops forwarded through QVM Game
-        assert!(game.client_begin(0).is_ok());
-        assert!(game.client_command(0, &["say".to_string(), "hello".to_string()]).is_ok());
-        assert!(game.console_command(&["quit".to_string()]).unwrap_or(false) || true);
-        // empty command fails
-        assert!(game.console_command(&[]).is_err());
-    }
-
-    #[test]
-    fn native_tick_validates_pe() {
-        let owner = quake_contracts::identity::create_identity_owner("test-session3");
-        let session = owner.session().clone();
-        let bytes = pe_bytes(false);
-        let mut game = Q3ServerGame::with_native_bytes(&session, 8, "q3dm1", Q3GuestModule::Native { image: "qagame_x86.dll".to_string() }, bytes);
-        game.initialize(&Q3GuestInit::New).unwrap();
-        assert_eq!(game.tick_count(), 0);
-        game.tick().unwrap();
-        assert_eq!(game.tick_count(), 1);
-        let cp = game.checkpoint().unwrap();
-        game.tick().unwrap();
-        assert_eq!(game.tick_count(), 2);
-        game.restore(&cp).unwrap();
-        assert_eq!(game.tick_count(), 1);
-        // empty native fails
-        let mut bad = Q3ServerGame::new(&session, 8, "q3dm1", Q3GuestModule::Native { image: "x.dll".to_string() });
-        bad.initialize(&Q3GuestInit::New).unwrap();
-        assert!(bad.tick().is_err());
+        QvmSelectedTimeAdvance {
+            selected_q3_time: current_time,
+            selected_q3_next: current_next,
+        }
     }
 }

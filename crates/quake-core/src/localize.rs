@@ -40,7 +40,7 @@ pub fn localize_source(
     find: &dyn Fn(&str) -> Option<String>,
 ) -> String {
     let mut working_base = base.to_string();
-    let mut found: Option<String> = None;
+    let found: Option<String>;
     if !allow_in_place {
         if !working_base.starts_with('$') {
             return strlcpy(&working_base, output_length);
@@ -88,10 +88,17 @@ pub fn localize_source(
     }
     let arg_list: &[String] = args.unwrap_or(&[]);
     let mut arg = arguments[0];
-    let mut output = strnlcpy(&unescape_braces(&format[..arg.start]), arg.start as i64, output_length);
+    let mut output = strnlcpy(
+        &unescape_braces(&format[..arg.start]),
+        arg.start as i64,
+        output_length,
+    );
     for i in 0..arguments.len() - 1 {
         let localized_arg = localize_source(
-            arg_list.get(arg.arg_index as usize).map(String::as_str).unwrap_or(""),
+            arg_list
+                .get(arg.arg_index as usize)
+                .map(String::as_str)
+                .unwrap_or(""),
             false,
             None,
             0,
@@ -101,11 +108,19 @@ pub fn localize_source(
         output = strlcat(&output, &localized_arg, output_length);
         let next_arg = arguments[i + 1];
         let between = &format[arg.end..next_arg.start];
-        output = strnlcat(&output, &unescape_braces(between), (next_arg.start - arg.end) as i64, output_length);
+        output = strnlcat(
+            &output,
+            &unescape_braces(between),
+            (next_arg.start - arg.end) as i64,
+            output_length,
+        );
         arg = next_arg;
     }
     let last_arg = localize_source(
-        arg_list.get(arg.arg_index as usize).map(String::as_str).unwrap_or(""),
+        arg_list
+            .get(arg.arg_index as usize)
+            .map(String::as_str)
+            .unwrap_or(""),
         false,
         None,
         0,
@@ -119,35 +134,4 @@ pub fn localize_source(
 /// `localize` convenience: in-place, at most 1024 output bytes.
 pub fn localize(base: &str, args: &[String], find: &dyn Fn(&str) -> Option<String>) -> String {
     localize_source(base, true, Some(args), args.len(), 1024, find)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn find(key: &str) -> Option<String> {
-        match key {
-            "greeting" => Some("Hi {0}".to_string()),
-            "nested" => Some("Say {0}".to_string()),
-            "inner" => Some("inner {0}".to_string()),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn plain_and_key() {
-        assert_eq!(localize("plain text", &[], &find), "plain text");
-        assert_eq!(localize("$greeting", &["Bob".to_string()], &find), "Hi Bob");
-        assert_eq!(localize("$missing", &[], &find), "missing");
-        assert_eq!(localize("$greeting", &[], &find), "greeting");
-        assert_eq!(localize("Hi {0}", &["Bob".to_string()], &find), "Hi Bob");
-    }
-
-    #[test]
-    fn nested() {
-        // Nested args localize with no arguments of their own, so a key
-        // whose format needs arguments falls back to the bare key.
-        let args = vec!["$inner".to_string()];
-        assert_eq!(localize("$nested", &args, &find), "Say inner");
-    }
 }

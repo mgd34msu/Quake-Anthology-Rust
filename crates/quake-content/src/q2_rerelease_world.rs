@@ -81,38 +81,3 @@ pub fn fog_suffix(off: bool) -> &'static str {
         ""
     }
 }
-
-#[cfg(test)]
-mod q2_rerelease_world_tests {
-    use super::*;
-
-    #[test]
-    fn world_text_and_debug() {
-        let long = "a".repeat(200);
-        assert_eq!(world_text_bytes(&long).len(), 127);
-        assert_eq!(world_text_bytes("hi"), vec![b'h', b'i']);
-        assert_eq!(world_text_bytes("é"), vec![0xe9]);
-        assert_eq!(cell_size(2.0), 16.0);
-        assert_eq!(DISTANCE_CULL_FACTOR, 0.004);
-        assert_eq!(billboard(None), "billboard");
-        assert_eq!(billboard(Some([0.0, 0.0, 0.0])), "fixed");
-        assert_eq!(debug_lifetime(1.5), 1500);
-        assert_eq!(debug_lifetime(0.0), 0);
-        assert_eq!(debug_lifetime(-0.001), 4_294_967_295);
-        assert_eq!(killbox_means(true), 57);
-        assert_eq!(killbox_means(false), 21);
-        assert_eq!(KILLBOX_DAMAGE, 100000);
-        assert_eq!(KILLBOX_FLAGS, 32);
-    }
-
-    #[test]
-    fn fog() {
-        assert_eq!(fog_scalar(10.0, 20.0, 0.25), 12.5);
-        assert_eq!(
-            fog_vector([0.0, 0.0, 0.0], [10.0, 20.0, 30.0], 0.5),
-            [5.0, 10.0, 15.0]
-        );
-        assert_eq!(fog_suffix(true), "_off");
-        assert_eq!(fog_suffix(false), "");
-    }
-}

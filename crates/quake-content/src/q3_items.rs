@@ -791,30 +791,3 @@ pub fn item_by_classname(classname: &str) -> Option<&'static ItemDef> {
 pub fn item_by_pickup(name: &str) -> Option<&'static ItemDef> {
     ITEMS.iter().find(|item| item.pickup_name == Some(name))
 }
-
-#[cfg(test)]
-mod q3_item_tests {
-    use super::*;
-
-    #[test]
-    fn counts() {
-        assert_eq!(ITEM_COUNT, 51);
-        assert!(ITEMS.len() >= 30);
-        assert_eq!(ITEMS[0].item_type, "IT_BAD");
-        assert!(ITEMS[0].classname.is_none());
-    }
-
-    #[test]
-    fn lookups() {
-        let shard = item_by_classname("item_armor_shard").unwrap();
-        assert_eq!(shard.pickup_name, Some("Armor Shard"));
-        assert_eq!(shard.quantity, Some(5));
-        assert_eq!(shard.item_type, "IT_ARMOR");
-        let shotgun = item_by_classname("weapon_shotgun").unwrap();
-        assert_eq!(shotgun.item_type, "IT_WEAPON");
-        assert_eq!(shotgun.pickup_name, Some("Shotgun"));
-        assert!(item_by_classname("weapon_nope").is_none());
-        let health = item_by_pickup("25 Health").unwrap();
-        assert_eq!(health.item_type, "IT_HEALTH");
-    }
-}

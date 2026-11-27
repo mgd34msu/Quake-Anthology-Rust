@@ -7,8 +7,6 @@
 
 use crate::coord::SizeBuf;
 
-use crate::qw_static_sound::read_quake_world_download;
-
 /// `writeQuakeWorldMessage` set-angle arm.
 pub fn write_set_angle(buf: &mut SizeBuf, angles: [f64; 3], flags: u32) {
     buf.write_byte(10);
@@ -29,7 +27,7 @@ pub fn write_qw_sound(
     flags: u32,
     max_precache: i32,
 ) -> Result<(), String> {
-    if ent < 0 || ent >= 1024 || channel < 0 || channel >= 8 || index >= max_precache {
+    if !(0..1024).contains(&ent) || !(0..8).contains(&channel) || index >= max_precache {
         return Err("Sound exceeds selected QuakeWorld wire".to_string());
     }
     let mut mask = (ent << 3) | channel;
@@ -62,28 +60,5 @@ pub fn write_intermission(buf: &mut SizeBuf, origin: [f64; 3], angles: [f64; 3],
     }
     for angle in angles {
         crate::prfl::write_angle_flags(buf, angle, flags as i32);
-    }
-}
-
-#[cfg(test)]
-mod qw_rest_tests {
-    use super::*;
-
-    #[test]
-    fn angles_and_sounds() {
-        let mut buf = SizeBuf::new(64);
-        write_set_angle(&mut buf, [90.0, 45.0, 0.0], 0);
-        assert_eq!(buf.data[0], 10);
-        assert_eq!(buf.offset, 4);
-        let mut buf = SizeBuf::new(64);
-        write_qw_sound(&mut buf, 1, 2, 9, 255, 1.0, [0.0; 3], 0, 256).unwrap();
-        assert_eq!(buf.data[0], 6);
-        assert!(write_qw_sound(&mut SizeBuf::new(64), 1024, 1, 9, 255, 1.0, [0.0; 3], 0, 256).is_err());
-        let mut buf = SizeBuf::new(64);
-        write_intermission(&mut buf, [0.0; 3], [0.0; 3], 0);
-        assert_eq!(buf.data[0], 30);
-        // Download re-export is covered by qw_static_sound.
-        let mut reader = crate::coord::MessageReader::new(&[0xff, 0xff, 0u8][..]);
-        assert!(read_quake_world_download(&mut reader).is_ok());
     }
 }

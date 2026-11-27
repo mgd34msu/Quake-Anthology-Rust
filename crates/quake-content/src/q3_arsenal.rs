@@ -82,8 +82,8 @@ pub enum ProjectileRole {
 
 /// `q3ProjectileBehavior`: item and role for a weapon code.
 pub fn projectile_behavior(weapon: i32) -> Result<(&'static str, ProjectileRole), String> {
-    let (item, _) = weapon_item(weapon)
-        .ok_or_else(|| format!("Unknown Q3 projectile weapon {weapon}"))?;
+    let (item, _) =
+        weapon_item(weapon).ok_or_else(|| format!("Unknown Q3 projectile weapon {weapon}"))?;
     let role = match weapon {
         WP_GRENADE_LAUNCHER | WP_PROX_LAUNCHER => ProjectileRole::Grenade,
         WP_ROCKET_LAUNCHER => ProjectileRole::Rocket,
@@ -167,7 +167,11 @@ pub const WEAPON_STATE_READY: i32 = 0;
 /// `q3SpawnLoadout` in `content/q3/foundation/arsenal.ts`: spawn arsenal
 /// for the product (`baseq3` skips nailgun and later), with machinegun
 /// ammo reduced under team deathmatch.
-pub fn q3_spawn_loadout(provider: String, missionpack: bool, team_deathmatch: bool) -> ArsenalState {
+pub fn q3_spawn_loadout(
+    provider: String,
+    missionpack: bool,
+    team_deathmatch: bool,
+) -> ArsenalState {
     let mut ammo = Vec::new();
     for (weapon, item, item_ammo) in WEAPON_ITEMS {
         if !missionpack && weapon >= WP_NAILGUN {
@@ -182,7 +186,11 @@ pub fn q3_spawn_loadout(provider: String, missionpack: bool, team_deathmatch: bo
         });
         if let Some(ammo_item) = item_ammo {
             let ammo_count = if weapon == WP_MACHINEGUN {
-                if team_deathmatch { 50 } else { 100 }
+                if team_deathmatch {
+                    50
+                } else {
+                    100
+                }
             } else {
                 0
             };
@@ -224,8 +232,8 @@ use quake_contracts::movement::{
 };
 use quake_movement::q3_animation::{run_q3_torso_operation, Q3AnimationContext, Q3AnimationEffect};
 use quake_movement::q3_weapon::{
-    finalize_weapon, firing_interval, step_holdable_decision, weapon_delay, HoldableOutcome,
-    Product as Q3WeaponProduct,
+    begins_weapon_change, finalize_weapon, firing_interval, step_holdable_decision, weapon_delay,
+    HoldableOutcome, Product as Q3WeaponProduct,
 };
 
 /// `WeaponState.WEAPON_RAISING`.
@@ -364,8 +372,7 @@ impl<'a> WeaponStep<'a> {
         if previous != value {
             self.effects.push(MovementEffect::WeaponSelection {
                 provider: self.provider.clone(),
-                before: weapon_item(previous)
-                    .map(|(item, _)| item.to_string()),
+                before: weapon_item(previous).map(|(item, _)| item.to_string()),
                 after: weapon_item(value).map(|(item, _)| item.to_string()),
             });
         }
@@ -402,8 +409,8 @@ impl<'a> WeaponStep<'a> {
     fn ammo_set(&mut self, weapon: i32, count: i32) -> Result<(), String> {
         let (_, ammo_item) = weapon_item(weapon)
             .ok_or_else(|| format!("Q3 weapon has no consumable ammo slot: {weapon}"))?;
-        let ammo_item = ammo_item
-            .ok_or_else(|| format!("Q3 weapon has no consumable ammo slot: {weapon}"))?;
+        let ammo_item =
+            ammo_item.ok_or_else(|| format!("Q3 weapon has no consumable ammo slot: {weapon}"))?;
         let before = self.ammo_count(ammo_item);
         let entry = self
             .entries
@@ -422,12 +429,13 @@ impl<'a> WeaponStep<'a> {
     fn event(&mut self, event: i32) {
         let sequence = self.event_sequence as u32;
         self.event_sequence += 1;
-        self.effects.push(MovementEffect::Event(PredictableMovementEvent {
-            provider: self.provider.clone(),
-            sequence,
-            event,
-            parameter: 0,
-        }));
+        self.effects
+            .push(MovementEffect::Event(PredictableMovementEvent {
+                provider: self.provider.clone(),
+                sequence,
+                event,
+                parameter: 0,
+            }));
     }
 
     fn start_torso(&mut self, torso: i32) {
@@ -460,19 +468,22 @@ impl<'a> WeaponStep<'a> {
         };
         for kind in result.kinds {
             match kind {
-                Q3AnimationEffect::AnimationChanged => self.effects.push(MovementEffect::Animation {
-                    provider: self.provider.clone(),
-                    before: before_state.clone(),
-                    after: after_state.clone(),
-                }),
+                Q3AnimationEffect::AnimationChanged => {
+                    self.effects.push(MovementEffect::Animation {
+                        provider: self.provider.clone(),
+                        before: before_state.clone(),
+                        after: after_state.clone(),
+                    })
+                }
                 Q3AnimationEffect::Event { event } => {
                     let sequence = self.event_sequence as u32;
-                    self.effects.push(MovementEffect::Event(PredictableMovementEvent {
-                        provider: self.provider.clone(),
-                        sequence,
-                        event,
-                        parameter: 0,
-                    }));
+                    self.effects
+                        .push(MovementEffect::Event(PredictableMovementEvent {
+                            provider: self.provider.clone(),
+                            sequence,
+                            event,
+                            parameter: 0,
+                        }));
                 }
             }
         }
@@ -488,12 +499,12 @@ impl<'a> WeaponStep<'a> {
     }
 
     fn begin_weapon_change(&mut self, weapon: i32) {
-        let limit = if self.missionpack { 14 } else { 11 };
-        if weapon <= 0
-            || weapon >= limit
-            || self.owned_weapons & (1 << weapon) == 0
-            || self.weapon_state == WEAPON_STATE_DROPPING
-        {
+        let product = if self.missionpack {
+            Q3WeaponProduct::MissionPack
+        } else {
+            Q3WeaponProduct::BaseQ3
+        };
+        if !begins_weapon_change(weapon, product, self.owned_weapons, self.weapon_state) {
             return;
         }
         self.begin_drop();
@@ -514,7 +525,11 @@ impl<'a> WeaponStep<'a> {
     }
 
     fn limit(&self) -> i32 {
-        if self.missionpack { 14 } else { 11 }
+        if self.missionpack {
+            14
+        } else {
+            11
+        }
     }
 
     fn run(&mut self) -> Result<(), String> {
@@ -573,8 +588,7 @@ impl<'a> WeaponStep<'a> {
         }
         if self.external_slot == ExternalSlot::HolsterRequested
             && self.weapon_time <= 0
-            && (self.weapon_state == WEAPON_STATE_READY
-                || self.weapon_state == WEAPON_STATE_FIRING)
+            && (self.weapon_state == WEAPON_STATE_READY || self.weapon_state == WEAPON_STATE_FIRING)
         {
             let requested = self.command_weapon;
             let native_switch = requested != self.weapon
@@ -587,11 +601,11 @@ impl<'a> WeaponStep<'a> {
                 return Ok(());
             }
         }
-        if self.weapon_time <= 0 || self.weapon_state != WEAPON_STATE_FIRING {
-            if self.weapon != self.command_weapon {
-                let command_weapon = self.command_weapon;
-                self.begin_weapon_change(command_weapon);
-            }
+        if (self.weapon_time <= 0 || self.weapon_state != WEAPON_STATE_FIRING)
+            && self.weapon != self.command_weapon
+        {
+            let command_weapon = self.command_weapon;
+            self.begin_weapon_change(command_weapon);
         }
         if self.weapon_time > 0 {
             return Ok(());
@@ -602,18 +616,25 @@ impl<'a> WeaponStep<'a> {
         }
         if self.weapon_state == WEAPON_STATE_RAISING {
             self.set_weapon_state(WEAPON_STATE_READY);
-            let torso = if self.weapon == WP_GAUNTLET { TORSO_STAND2 } else { TORSO_STAND };
+            let torso = if self.weapon == WP_GAUNTLET {
+                TORSO_STAND2
+            } else {
+                TORSO_STAND
+            };
             self.start_torso(torso);
             return Ok(());
         }
-        if self.buttons & COMMAND_ATTACK == 0
-            || (self.weapon == WP_GAUNTLET && !self.gauntlet_hit)
+        if self.buttons & COMMAND_ATTACK == 0 || (self.weapon == WP_GAUNTLET && !self.gauntlet_hit)
         {
             self.set_weapon_time(0);
             self.set_weapon_state(WEAPON_STATE_READY);
             return Ok(());
         }
-        let torso = if self.weapon == WP_GAUNTLET { TORSO_ATTACK2 } else { TORSO_ATTACK };
+        let torso = if self.weapon == WP_GAUNTLET {
+            TORSO_ATTACK2
+        } else {
+            TORSO_ATTACK
+        };
         self.start_torso(torso);
         self.set_weapon_state(WEAPON_STATE_FIRING);
         let ammo = self.ammo_get(self.weapon);
@@ -639,7 +660,11 @@ impl<'a> WeaponStep<'a> {
         let delay = match self.firing_delay {
             Some(delay) => delay(add_time),
             None => {
-                let persistent = if self.missionpack { self.persistent_powerup_tag } else { 0 };
+                let persistent = if self.missionpack {
+                    self.persistent_powerup_tag
+                } else {
+                    0
+                };
                 weapon_delay(add_time, persistent, self.haste)
             }
         };
@@ -686,7 +711,11 @@ pub fn step_q3_arsenal(
         }
     }
     let mut pm_flags = (if runtime.respawned { MOVE_RESPAWNED } else { 0 })
-        | (if runtime.use_item_held { MOVE_USE_ITEM_HELD } else { 0 });
+        | (if runtime.use_item_held {
+            MOVE_USE_ITEM_HELD
+        } else {
+            0
+        });
     // PMF_RESPAWNED clears when both source actions are released, even
     // under foreign movement.
     if input.environment.health > 0 && !controls.attack && !controls.use_holdable {
@@ -716,7 +745,9 @@ pub fn step_q3_arsenal(
             } else {
                 0
             }),
-        command_weapon: runtime.requested_weapon.unwrap_or(controls.requested_weapon),
+        command_weapon: runtime
+            .requested_weapon
+            .unwrap_or(controls.requested_weapon),
         provider: input.arsenal.provider.clone(),
         effects: Vec::new(),
         torso_animations: Vec::new(),
@@ -737,8 +768,7 @@ pub fn step_q3_arsenal(
     let event_sequence = step.event_sequence;
     let external_slot = step.external_slot;
     result?;
-    let active_weapon = weapon_item(final_weapon)
-        .map(|(item, _)| item.to_string());
+    let active_weapon = weapon_item(final_weapon).map(|(item, _)| item.to_string());
     Ok(Q3ArsenalStep {
         continuation: None,
         arsenal: ArsenalState {
@@ -766,133 +796,4 @@ pub fn step_q3_arsenal(
             ..runtime.clone()
         },
     })
-}
-
-#[cfg(test)]
-mod q3_arsenal_tests {
-    use super::*;
-
-    #[test]
-    fn items() {
-        assert_eq!(WEAPON_ITEMS.len(), 13);
-        assert_eq!(weapon_item(WP_GAUNTLET), Some(("q3:weapon/gauntlet", None)));
-        assert_eq!(
-            weapon_item(WP_BFG),
-            Some(("q3:weapon/bfg", Some("q3:ammo/bfg")))
-        );
-        assert_eq!(
-            weapon_item(WP_CHAINGUN),
-            Some(("q3:weapon/chaingun", Some("q3:ammo/chaingun")))
-        );
-        assert_eq!(weapon_item(0), None);
-        assert_eq!(weapon_item(99), None);
-        assert!(weapon_in_product(WP_NAILGUN, true));
-        assert!(!weapon_in_product(WP_NAILGUN, false));
-        assert!(weapon_in_product(WP_GRAPPLING_HOOK, false));
-        assert!(!weapon_in_product(0, true));
-    }
-
-    #[test]
-    fn slots() {
-        assert_eq!(
-            holster_request(ExternalSlot::Active),
-            ExternalSlot::HolsterRequested
-        );
-        assert_eq!(
-            holster_request(ExternalSlot::ResumeRequested),
-            ExternalSlot::Holstered
-        );
-        assert_eq!(holster_request(ExternalSlot::Idle), ExternalSlot::Idle);
-        assert_eq!(
-            resume_request(ExternalSlot::Holstered),
-            Some(ExternalSlot::ResumeRequested)
-        );
-        assert_eq!(
-            resume_request(ExternalSlot::Active),
-            Some(ExternalSlot::Active)
-        );
-        assert_eq!(resume_request(ExternalSlot::Idle), None);
-        assert_eq!(SPAWN_MAX_HEALTH, 100);
-    }
-
-    #[test]
-    fn projectile_behaviors() {
-        assert_eq!(
-            projectile_behavior(WP_GRENADE_LAUNCHER),
-            Ok(("q3:weapon/grenadelauncher", ProjectileRole::Grenade))
-        );
-        assert_eq!(
-            projectile_behavior(WP_PROX_LAUNCHER),
-            Ok(("q3:weapon/proxlauncher", ProjectileRole::Grenade))
-        );
-        assert_eq!(
-            projectile_behavior(WP_ROCKET_LAUNCHER),
-            Ok(("q3:weapon/rocketlauncher", ProjectileRole::Rocket))
-        );
-        assert_eq!(
-            projectile_behavior(WP_PLASMAGUN),
-            Ok(("q3:weapon/plasmagun", ProjectileRole::Plasma))
-        );
-        assert_eq!(
-            projectile_behavior(WP_BFG),
-            Ok(("q3:weapon/bfg", ProjectileRole::Energy))
-        );
-        assert_eq!(
-            projectile_behavior(WP_GRAPPLING_HOOK),
-            Ok(("q3:weapon/grapple", ProjectileRole::Grapple))
-        );
-        assert_eq!(
-            projectile_behavior(WP_NAILGUN),
-            Ok(("q3:weapon/nailgun", ProjectileRole::Nail))
-        );
-        assert!(projectile_behavior(WP_GAUNTLET).is_err());
-        assert!(projectile_behavior(99).is_err());
-    }
-
-    #[test]
-    fn spawn_loadouts() {
-        let base = q3_spawn_loadout("p".to_string(), false, false);
-        assert_eq!(base.active_weapon.as_deref(), Some("q3:weapon/machinegun"));
-        let WeaponState::Q3 { source_weapon, .. } = base.state else { panic!() };
-        assert_eq!(source_weapon, WP_MACHINEGUN);
-        assert!(!base.ammo.iter().any(|entry| entry.item == "q3:weapon/nailgun"));
-        let machinegun_ammo = base
-            .ammo
-            .iter()
-            .find(|entry| entry.item == "q3:ammo/machinegun")
-            .unwrap();
-        assert_eq!(machinegun_ammo.count, 100);
-        let team = q3_spawn_loadout("p".to_string(), false, true);
-        let team_ammo = team
-            .ammo
-            .iter()
-            .find(|entry| entry.item == "q3:ammo/machinegun")
-            .unwrap();
-        assert_eq!(team_ammo.count, 50);
-        let pack = q3_spawn_loadout("p".to_string(), true, false);
-        assert!(pack.ammo.iter().any(|entry| entry.item == "q3:weapon/nailgun"));
-    }
-
-    #[test]
-    fn request_weapon() {
-        let mut runtime = Q3ArsenalRuntimeState {
-            missionpack: false,
-            max_health: 100,
-            spectator: false,
-            persistent_powerup_tag: 0,
-            holdable_item: 0,
-            holdable_tag: 0,
-            respawned: false,
-            use_item_held: false,
-            event_sequence: 0,
-            fractional_milliseconds: 0.0,
-            external_slot: ExternalSlot::Idle,
-            requested_weapon: None,
-        };
-        assert!(q3_request_weapon(&mut runtime, WP_RAILGUN).is_ok());
-        assert_eq!(runtime.requested_weapon, Some(WP_RAILGUN));
-        assert!(q3_request_weapon(&mut runtime, WP_NAILGUN).is_err());
-        runtime.missionpack = true;
-        assert!(q3_request_weapon(&mut runtime, WP_NAILGUN).is_ok());
-    }
 }

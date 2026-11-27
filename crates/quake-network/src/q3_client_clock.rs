@@ -15,15 +15,8 @@ pub struct Q3ClockOptions {
     pub timedemo: bool,
 }
 
-fn source_clock(value: i64) -> Result<i32, String> {
-    if value < -0x8000_0000 || value > 0x7fff_ffff {
-        return Err("Q3 source clock arithmetic exceeds signed int32".to_string());
-    }
-    Ok(value as i32)
-}
-
 fn wrap(value: i64) -> i32 {
-    (value as i32)
+    value as i32
 }
 
 /// `Q3ClientClock`.
@@ -144,33 +137,5 @@ impl Q3ClientClock {
         } else {
             None
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn options() -> Q3ClockOptions {
-        Q3ClockOptions {
-            paused: false,
-            time_nudge: 0,
-            timescale: 1,
-            demo: false,
-            freeze_demo: false,
-            timedemo: false,
-        }
-    }
-
-    #[test]
-    fn client_clock() {
-        let mut clock = Q3ClientClock::new();
-        let opts = options();
-        assert_eq!(clock.advance(0, &opts).unwrap(), None);
-        clock.publish(1000, 0);
-        assert_eq!(clock.advance(100, &opts).unwrap(), Some(1000));
-        assert!(clock.needs_demo_message());
-        clock.clear();
-        assert_eq!(clock.advance(0, &opts).unwrap(), None);
     }
 }

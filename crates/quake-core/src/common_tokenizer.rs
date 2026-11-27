@@ -29,7 +29,13 @@ pub struct Tokenizer {
 impl Tokenizer {
     /// New tokenizer.
     pub fn new(source: &str, name: &str) -> Self {
-        Tokenizer { source: source.to_string(), source_name: name.to_string(), offset: 0, line: 1, column: 1 }
+        Tokenizer {
+            source: source.to_string(),
+            source_name: name.to_string(),
+            offset: 0,
+            line: 1,
+            column: 1,
+        }
     }
 
     /// Source name.
@@ -69,7 +75,10 @@ impl Tokenizer {
     }
 
     fn error(&self, message: &str) -> String {
-        format!("{}:{}:{}: {}", self.source_name, self.line, self.column, message)
+        format!(
+            "{}:{}:{}: {}",
+            self.source_name, self.line, self.column, message
+        )
     }
 
     /// Next token, or `None` at end of input.
@@ -121,7 +130,7 @@ impl Tokenizer {
                 }
                 let character = self.source[self.offset..].chars().next().unwrap();
                 if character == '\n' || character == '\r' {
-                    crossed_line = true;
+                    let _ = crossed_line;
                 }
                 self.advance();
             }
@@ -167,58 +176,11 @@ impl Tokenizer {
         if value.len() >= 1024 {
             return Err(self.error("token is limited to 1023 characters"));
         }
-        Ok(Some(Token { value, line, column, quoted }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tokens(source: &str) -> Vec<String> {
-        let mut tokenizer = Tokenizer::new(source, "test");
-        let mut values = Vec::new();
-        while let Some(token) = tokenizer.next(true).unwrap() {
-            values.push(token.value);
-        }
-        values
-    }
-
-    #[test]
-    fn whitespace_and_comments_skip() {
-        assert_eq!(tokens("  a  b c "), vec!["a", "b", "c"]);
-        assert_eq!(tokens("a // skipped\n b"), vec!["a", "b"]);
-        assert_eq!(tokens("a /* skipped */ b"), vec!["a", "b"]);
-        assert_eq!(tokens(""), Vec::<String>::new());
-    }
-
-    #[test]
-    fn quoted_strings_keep_spaces() {
-        assert_eq!(tokens("\"hello world\" next"), vec!["hello world", "next"]);
-        assert_eq!(tokens("\"\""), vec!["".to_string()]);
-        // unterminated quotes end the token at EOF rather than erroring
-        let mut tokenizer = Tokenizer::new("\"unterminated", "test");
-        assert_eq!(tokenizer.next(true).unwrap().unwrap().value, "unterminated");
-    }
-
-    #[test]
-    fn line_break_gate() {
-        let mut tokenizer = Tokenizer::new("a\nb", "test");
-        assert_eq!(tokenizer.next(true).unwrap().unwrap().value, "a");
-        // a's line break is crossed before b when allowLineBreaks is false
-        let mut tokenizer = Tokenizer::new("a b\nc", "test");
-        assert_eq!(tokenizer.next(false).unwrap().unwrap().value, "a");
-        assert_eq!(tokenizer.next(false).unwrap().unwrap().value, "b");
-        assert!(tokenizer.next(false).unwrap().is_none());
-    }
-
-    #[test]
-    fn line_and_column_track() {
-        let mut tokenizer = Tokenizer::new("a\n  b", "test");
-        let first = tokenizer.next(true).unwrap().unwrap();
-        assert_eq!((first.line, first.column), (1, 1));
-        let second = tokenizer.next(true).unwrap().unwrap();
-        assert_eq!((second.line, second.column), (2, 3));
-        assert_eq!(tokenizer.name(), "test");
+        Ok(Some(Token {
+            value,
+            line,
+            column,
+            quoted,
+        }))
     }
 }

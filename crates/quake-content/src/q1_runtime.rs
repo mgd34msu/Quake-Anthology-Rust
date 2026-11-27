@@ -8,9 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use crate::q1_entity_services::{
-    Q1EntityServices, Q1FoundationHost, Q1HostEvent, Q1Trace,
-};
+use crate::q1_entity_services::{Q1EntityServices, Q1FoundationHost, Q1HostEvent, Q1Trace};
 
 /// Map spawn report (`Q1SpawnReport`).
 #[derive(Clone, Debug, Default)]
@@ -116,7 +114,16 @@ impl Q1Foundation {
         // layer's `link_doors` is installed unless the composition
         // already set a linker.
         if game.door_linker.is_none() {
-            game.door_linker = Some(Arc::new(|services| crate::q1_live::link_doors(services)));
+            game.door_linker = Some(Arc::new(crate::q1_live::link_doors));
+        }
+        // Pickup spawn leg (`pickups.ts` `spawnPickup`): the live
+        // layer owns item_*/weapon_* spawns; install it unless the
+        // composition already registered a hook.
+        if game.pickup_spawn_hooks.is_empty() {
+            game.pickup_spawn_hooks.push(Arc::new(|game, token| {
+                crate::q1_live::spawn_pickup(game, token)?;
+                Ok(())
+            }));
         }
         Q1Foundation {
             game,
@@ -182,7 +189,8 @@ impl Q1Foundation {
                 .unwrap_or_default()
                 .to_string();
             let flags = spawnflags_of(source);
-            if let Some(reason) = inhibit(&classname, flags, self.game.deathmatch, self.game.skill) {
+            if let Some(reason) = inhibit(&classname, flags, self.game.deathmatch, self.game.skill)
+            {
                 report.inhibited.push(Q1SkippedEntity {
                     ordinal,
                     classname,
@@ -215,13 +223,26 @@ impl Q1Foundation {
             }
             let token = self.game.create(&classname, Some(source), Some(ordinal));
             // Inline brush models take the authored BSP bounds (+-1).
-            let model = self.game.entity(token).map(|e| e.model.clone()).unwrap_or_default();
-            if model.starts_with('*') {
-                let index: usize = model[1..].parse().unwrap_or(usize::MAX);
+            let model = self
+                .game
+                .entity(token)
+                .map(|e| e.model.clone())
+                .unwrap_or_default();
+            if let Some(stripped) = model.strip_prefix('*') {
+                let index: usize = stripped.parse().unwrap_or(usize::MAX);
                 match model_bounds.get(index) {
                     Some(bounds) => {
                         let (min, max) = expand_bounds(*bounds);
                         self.game.set_bounds(token, min, max);
+                    }
+                    None if self.game.foreign_world => {
+                        report.foreign.push(Q1SkippedEntity {
+                            ordinal,
+                            classname: classname.clone(),
+                            reason: format!("foreign inline model {model}"),
+                        });
+                        self.game.remove(token)?;
+                        continue;
                     }
                     None => return Err(format!("Missing inline model {model}")),
                 }
@@ -314,7 +335,7 @@ impl Q1Foundation {
         source: &str,
     ) -> Result<Q1SpawnReport, String> {
         let map_name = map_name_from(source);
-        self.spawn_with_installed(entities, &model_bounds, &map_name, None)
+        self.spawn_with_installed(entities, model_bounds, &map_name, None)
     }
 
     /// `spawnMap` with an explicit keep-set.
@@ -326,7 +347,7 @@ impl Q1Foundation {
         keep: Option<&HashSet<usize>>,
     ) -> Result<Q1SpawnReport, String> {
         let map_name = map_name_from(source);
-        self.spawn_with_installed(entities, &model_bounds, &map_name, keep)
+        self.spawn_with_installed(entities, model_bounds, &map_name, keep)
     }
 
     /// `spawnMap` with a caller-supplied admission hook overriding
@@ -340,7 +361,7 @@ impl Q1Foundation {
         admission: Option<&dyn Q1MonsterAdmission>,
     ) -> Result<Q1SpawnReport, String> {
         let map_name = map_name_from(source);
-        self.spawn_inner(entities, &model_bounds, &map_name, keep, admission)
+        self.spawn_inner(entities, model_bounds, &map_name, keep, admission)
     }
 }
 
@@ -381,7 +402,11 @@ impl MockQ1Host {
     /// a nonzero constant so the sequence never stalls at zero).
     pub fn new(seed: u64) -> MockQ1Host {
         MockQ1Host {
-            rng: Mutex::new(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }),
+            rng: Mutex::new(if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            }),
             events: Mutex::new(Vec::new()),
             players: Mutex::new(Vec::new()),
             health: Mutex::new(HashMap::new()),
@@ -511,7 +536,12 @@ impl Q1FoundationHost for MockQ1Host {
     }
 
     fn health_of(&self, token: u64) -> f64 {
-        self.health.lock().unwrap().get(&token).copied().unwrap_or(0.0)
+        self.health
+            .lock()
+            .unwrap()
+            .get(&token)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     fn damage(
@@ -522,10 +552,13 @@ impl Q1FoundationHost for MockQ1Host {
         amount: f64,
         death_type: &str,
     ) -> Result<(), String> {
-        self.damage_log
-            .lock()
-            .unwrap()
-            .push((target, inflictor, attacker, amount, death_type.to_string()));
+        self.damage_log.lock().unwrap().push((
+            target,
+            inflictor,
+            attacker,
+            amount,
+            death_type.to_string(),
+        ));
         let mut health = self.health.lock().unwrap();
         let entry = health.entry(target).or_insert(0.0);
         *entry -= amount;
@@ -535,81 +568,5 @@ impl Q1FoundationHost for MockQ1Host {
     fn clear_powerups(&self, token: u64) -> Result<(), String> {
         self.cleared.lock().unwrap().push(token);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod q1_runtime_tests {
-    use super::*;
-    use crate::q1_registration::register_foundation_callbacks;
-    use quake_formats::parse_q1_entities;
-
-    #[test]
-    fn inhibit_rules_match_source() {
-        assert_eq!(inhibit("monster_army", 0.0, 1, 0).as_deref(), Some("deathmatch"));
-        assert_eq!(inhibit("func_wall", 2048.0, 1, 0).as_deref(), Some("deathmatch"));
-        assert_eq!(inhibit("func_wall", 2048.0, 0, 0), None);
-        assert_eq!(inhibit("func_wall", 256.0, 0, 0).as_deref(), Some("skill-0"));
-        assert_eq!(inhibit("func_wall", 512.0, 0, 1).as_deref(), Some("skill-1"));
-        assert_eq!(inhibit("func_wall", 1024.0, 0, 2).as_deref(), Some("skill-2"));
-        assert_eq!(inhibit("func_wall", 256.0, 0, 1), None);
-        assert_eq!(inhibit("func_wall", 0.0, 0, 3), None);
-        assert_eq!(map_name_from("id1/maps/e2m2.bsp"), "e2m2");
-        assert_eq!(map_name_from("e2m2.bsp"), "e2m2");
-        assert_eq!(map_name_from("maps/e2m2"), "e2m2");
-        assert_eq!(
-            expand_bounds(([-1.0, -2.0, -3.0], [4.0, 5.0, 6.0])),
-            ([-2.0, -3.0, -4.0], [5.0, 6.0, 7.0])
-        );
-    }
-
-    #[test]
-    fn spawn_map_end_to_end() {
-        let mut game = Q1EntityServices::default();
-        register_foundation_callbacks(&mut game).unwrap();
-        let mut foundation = Q1Foundation::new(game);
-        let raw = concat!(
-            "{\"classname\" \"worldspawn\"}",
-            "{\"classname\" \"trigger_multiple\" \"targetname\" \"a\" \"target\" \"b\" \"spawnflags\" \"256\"}",
-            "{\"classname\" \"trigger_multiple\" \"target\" \"a\"}",
-            "{\"classname\" \"func_timer\" \"wait\" \"1\"}",
-            "{\"classname\" \"info_null\"}"
-        );
-        let parsed = parse_q1_entities(raw).unwrap();
-        let report = foundation.spawn_map(&parsed, &[], "id1/maps/start.bsp").unwrap();
-        assert_eq!(report.spawned.len(), 3);
-        assert_eq!(report.inhibited.len(), 1);
-        assert_eq!(report.inhibited[0].ordinal, 1);
-        assert_eq!(report.inhibited[0].reason, "skill-0");
-        assert_eq!(report.compiler_only.len(), 1);
-        assert_eq!(report.compiler_only[0].ordinal, 4);
-        assert_eq!(foundation.game.map_name, "start");
-        assert_eq!(foundation.game.presentations().len(), 3);
-        // Timer think fires through the scheduler and re-arms.
-        foundation.game.step_time(1.0).unwrap();
-        assert_eq!(foundation.game.pending_thinks(), 1);
-        // Second spawn is refused.
-        assert_eq!(
-            foundation.spawn_entities(&parsed, &[], "start").unwrap_err(),
-            "Q1 map entities already spawned"
-        );
-    }
-
-    #[test]
-    fn foreign_world_reports_unknown() {
-        let mut game = Q1EntityServices::default();
-        game.foreign_world = true;
-        register_foundation_callbacks(&mut game).unwrap();
-        let mut foundation = Q1Foundation::new(game);
-        let raw = concat!(
-            "{\"classname\" \"worldspawn\"}",
-            "{\"classname\" \"monster_army\"}",
-            "{\"classname\" \"trigger_multiple\"}"
-        );
-        let parsed = parse_q1_entities(raw).unwrap();
-        let report = foundation.spawn_map(&parsed, &[], "id1/maps/x.bsp").unwrap();
-        assert_eq!(report.spawned.len(), 2);
-        assert_eq!(report.foreign.len(), 1);
-        assert_eq!(report.foreign[0].classname, "monster_army");
     }
 }

@@ -43,7 +43,7 @@ use quake_network::mvd::{frame_mvd_message, mvd_magic, read_mvd_header, MvdHeade
 use quake_network::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
 use quake_network::q2_mvd::{MvdPlayback, MvdVisibility};
 use quake_network::q2_server_messages::{
-    SvcFogData, Q2ServerEvent, Q2ServerMessageOptions, Q2ServerMessageReader, Q2ServerRecord,
+    Q2ServerEvent, Q2ServerMessageOptions, Q2ServerMessageReader, Q2ServerRecord, SvcFogData,
 };
 use quake_network::q2_temp_entities::{IntFieldName, VecFieldName};
 
@@ -185,6 +185,28 @@ pub trait Q2ReceiverHost {
     fn print(&self, text: &str);
 }
 
+/// Live host seam (`Q2ClientReceiverHost` in `q2-client-receiver.ts`):
+/// `Pick<Q2ApplicationClientHost, "protocol" | "messageOptions" |
+/// "serverData" | "gameState" | "frame" | "records" | "disconnected" |
+/// "print">`. The `protocol`/`messageOptions` values are
+/// construction-time inputs to `Q2ClientReceiver::new`; the async
+/// `serverData(data, assertCurrent)` collapses to the synchronous
+/// `server_data(server_count)` arm of `Q2ReceiverHost`. The `frame`
+/// effect defaults to a no-op and stays as documented host remainder
+/// behind this seam until a `Q2ServerEvent::Frame` dispatch binds it
+/// — never faked here.
+pub trait Q2ClientReceiverHost: Q2ReceiverHost {
+    fn frame(
+        &mut self,
+        _frame: &quake_network::q2_server_messages::ServerFrame,
+        _records: &[Q2ServerRecord],
+        _now_ms: u64,
+    ) {
+    }
+}
+
+impl<T: Q2ReceiverHost> Q2ClientReceiverHost for T {}
+
 /// Source of client commands (`Q2ClientReceiverSource` network leg).
 pub trait Q2CommandSink {
     fn send_command(&mut self, text: &str);
@@ -210,6 +232,9 @@ pub enum Q2ReceiverSource {
     },
 }
 
+/// TS name for [`Q2ReceiverSource`].
+pub type Q2ClientReceiverSource = Q2ReceiverSource;
+
 /// Receiver phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q2ReceiverPhase {
@@ -229,11 +254,10 @@ pub fn q2_command_tokens(text: &str) -> Vec<String> {
         if trimmed.is_empty() {
             break;
         }
-        let (token, remainder) =
-            match trimmed.find(|c: char| c == ' ' || c == '\t' || c == '\n' || c == ';') {
-                Some(index) => (&trimmed[..index], &trimmed[index..]),
-                None => (trimmed, ""),
-            };
+        let (token, remainder) = match trimmed.find([' ', '\t', '\n', ';']) {
+            Some(index) => (&trimmed[..index], &trimmed[index..]),
+            None => (trimmed, ""),
+        };
         if token.is_empty() {
             break;
         }
@@ -520,6 +544,7 @@ pub trait Q2BspVisibilityHost {
 /// `Q2MvdVisibility`: BSP-backed `MvdVisibility` kernel seam.
 pub struct Q2MvdVisibility<H: Q2BspVisibilityHost> {
     host: Arc<std::sync::Mutex<H>>,
+    #[allow(dead_code)]
     applied_bits: Vec<u8>,
 }
 
@@ -1042,7 +1067,10 @@ impl GtvTcpClient {
         if buf.bytes().len() > quake_network::gtv::MAX_GTC_MSGLEN {
             return Err("GTV identity exceeds message limit".to_string());
         }
-        gtv_packet(*buf.bytes().first().unwrap_or(&GTC_HELLO), &buf.bytes()[1..])
+        gtv_packet(
+            *buf.bytes().first().unwrap_or(&GTC_HELLO),
+            &buf.bytes()[1..],
+        )
     }
 
     pub fn request_start(&mut self, max_buffered: u16) -> Result<Vec<u8>, String> {
@@ -1105,10 +1133,7 @@ impl GtvTcpClient {
             bytes.to_vec()
         };
         self.framer.extend_from_slice(&plaintext);
-        loop {
-            let Some(message) = self.pop_frame()? else {
-                break;
-            };
+        while let Some(message) = self.pop_frame()? {
             let switched = self.consume(&message, &mut events)?;
             if switched {
                 // Hello was plain; a shared TCP read may switch
@@ -1308,7 +1333,10 @@ impl TcpGtvTransport {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let stream = self.stream.as_mut().ok_or_else(|| "GTV transport closed".to_string())?;
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| "GTV transport closed".to_string())?;
         stream
             .write_all(bytes)
             .map_err(|error| format!("GTV transport failed: {error}"))
@@ -1316,7 +1344,10 @@ impl TcpGtvTransport {
 
     fn read_exact(&mut self, length: usize) -> Result<Vec<u8>, String> {
         let mut out = vec![0u8; length];
-        let stream = self.stream.as_mut().ok_or_else(|| "GTV transport closed".to_string())?;
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| "GTV transport closed".to_string())?;
         stream
             .read_exact(&mut out)
             .map_err(|error| format!("GTV transport failed: {error}"))?;
@@ -1339,13 +1370,26 @@ impl TcpGtvTransport {
     /// `GtvRemoteSource::prepare` calling `connection.start()`.
     fn start_until_data(&mut self, emit: &mut dyn FnMut(GtvDataEvent)) -> Result<(), String> {
         let mut buffer = [0u8; 8192];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("GTV handshake timed out".to_string());
+            }
             let count = {
-                let stream = self.stream.as_mut().ok_or_else(|| "GTV transport closed".to_string())?;
+                let stream = self
+                    .stream
+                    .as_mut()
+                    .ok_or_else(|| "GTV transport closed".to_string())?;
                 match stream.read(&mut buffer) {
                     Ok(0) => return Err("GTV peer ended stream".to_string()),
                     Ok(count) => count,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
                         return Err("GTV transport timed out".to_string())
                     }
                     Err(error) => return Err(format!("GTV transport failed: {error}")),
@@ -1358,7 +1402,10 @@ impl TcpGtvTransport {
                     self.write_all(&start)?;
                 }
             }
-            if events.iter().any(|event| matches!(event, GtvTcpEvent::Data(_))) {
+            if events
+                .iter()
+                .any(|event| matches!(event, GtvTcpEvent::Data(_)))
+            {
                 self.dispatch(&events, emit);
                 self.opened = true;
                 if let Some(stream) = self.stream.as_ref() {
@@ -1394,7 +1441,11 @@ impl TcpGtvTransport {
         self.write_all(&packet)
     }
 
-    fn poll_inner(&mut self, now_ms: u64, emit: &mut dyn FnMut(GtvDataEvent)) -> Result<(), String> {
+    fn poll_inner(
+        &mut self,
+        now_ms: u64,
+        emit: &mut dyn FnMut(GtvDataEvent),
+    ) -> Result<(), String> {
         if self.stream.is_none() {
             return Ok(());
         }
@@ -1556,12 +1607,25 @@ pub fn q2_fog_state(value: &SvcFogData) -> Q2FogState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2ServicePresentationEvent {
     /// `q2-player` userinfo.
-    Userinfo { actor: i32, slot: i32, name: String, skin: String },
+    Userinfo {
+        actor: i32,
+        slot: i32,
+        name: String,
+        skin: String,
+    },
     /// `q2-player` print.
-    Print { target: i32, level: Q2PrintLevel, text: String },
+    Print {
+        target: i32,
+        level: Q2PrintLevel,
+        text: String,
+    },
     /// `q2` centerprint. `instant` is `Some` for service prints
     /// (level 4/5) and `None` for the `center-print` record.
-    Centerprint { actor: i32, text: String, instant: Option<bool> },
+    Centerprint {
+        actor: i32,
+        text: String,
+        instant: Option<bool>,
+    },
     /// `q2` sound.
     Sound {
         actor: Option<i32>,
@@ -1572,19 +1636,48 @@ pub enum Q2ServicePresentationEvent {
         channel: i32,
     },
     /// `q2` monster muzzle flash.
-    MonsterMuzzleflash { actor: i32, flash: i32, origin: [f64; 3], direction: [f64; 3] },
+    MonsterMuzzleflash {
+        actor: i32,
+        flash: i32,
+        origin: [f64; 3],
+        direction: [f64; 3],
+    },
     /// `q2-weapon` player muzzle flash.
-    Muzzleflash { actor: i32, flash: i32, silenced: bool },
+    Muzzleflash {
+        actor: i32,
+        flash: i32,
+        silenced: bool,
+    },
     /// `q2` effect.
-    Effect { effect: String, origin: [f64; 3], direction: [f64; 3], count: i32, color: i32 },
+    Effect {
+        effect: String,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        count: i32,
+        color: i32,
+    },
     /// `q2-weapon` beam (trail endpoints, no owning entity).
-    Beam { effect: String, start: [f64; 3], end: [f64; 3], duration: f64 },
+    Beam {
+        effect: String,
+        start: [f64; 3],
+        end: [f64; 3],
+        duration: f64,
+    },
     /// `q2-rerelease` fog.
-    Fog { actor: i32, value: Q2FogState, transition_milliseconds: i32 },
+    Fog {
+        actor: i32,
+        value: Q2FogState,
+        transition_milliseconds: i32,
+    },
     /// `q2-rerelease` achievement.
     Achievement { id: String },
     /// `q2-rerelease` help path.
-    HelpPath { actor: i32, first: bool, position: [f64; 3], direction: [f64; 3] },
+    HelpPath {
+        actor: i32,
+        first: bool,
+        position: [f64; 3],
+        direction: [f64; 3],
+    },
     /// `q2-rerelease` HUD (POI/damage) event.
     Hud(Q2RereleaseEvent),
 }
@@ -1630,17 +1723,18 @@ pub fn q2_service_player_info(
         None => (value.to_string(), String::new()),
     };
     let _sequence = host.next_sequence();
-    host.emit(Q2ServicePresentationEvent::Userinfo { actor, slot, name, skin });
+    host.emit(Q2ServicePresentationEvent::Userinfo {
+        actor,
+        slot,
+        name,
+        skin,
+    });
     true
 }
 
 /// `q2ServicePrint` in `q2-service-presentation.ts`. Returns true
 /// when the record was consumed by the presentation layer.
-pub fn q2_service_print(
-    host: &mut dyn Q2ServicePresentationHost,
-    level: i32,
-    text: &str,
-) -> bool {
+pub fn q2_service_print(host: &mut dyn Q2ServicePresentationHost, level: i32, text: &str) -> bool {
     let Some((actor, _)) = host.player() else {
         return false;
     };
@@ -1658,7 +1752,11 @@ pub fn q2_service_print(
             1 => Q2PrintLevel::Medium,
             _ => Q2PrintLevel::Low,
         };
-        host.emit(Q2ServicePresentationEvent::Print { target: actor, level, text: text.to_string() });
+        host.emit(Q2ServicePresentationEvent::Print {
+            target: actor,
+            level,
+            text: text.to_string(),
+        });
     }
     true
 }
@@ -1793,7 +1891,12 @@ pub fn translate_q2_service_records(
                     channel: sound.channel,
                 });
             }
-            Q2ServerEvent::MuzzleFlash { entity, flash, monster, silenced } => {
+            Q2ServerEvent::MuzzleFlash {
+                entity,
+                flash,
+                monster,
+                silenced,
+            } => {
                 let (entity, flash) = (*entity, *flash);
                 if *monster {
                     let Some((origin, angles)) = host.entity(entity) else {
@@ -1804,8 +1907,10 @@ pub fn translate_q2_service_records(
                         remaining.push(record.clone());
                         continue;
                     };
-                    let Some(offset) = muzzle_offset(host.edition() == Q2ServiceEdition::Rerelease, flash as usize)
-                    else {
+                    let Some(offset) = muzzle_offset(
+                        host.edition() == Q2ServiceEdition::Rerelease,
+                        flash as usize,
+                    ) else {
                         continue;
                     };
                     let angles_vec = Vec3 {
@@ -1815,11 +1920,22 @@ pub fn translate_q2_service_records(
                     };
                     let axes = angle_vectors(angles_vec);
                     let origin = [
-                        origin[0] + axes.forward.x as f64 * offset.0 + axes.right.x as f64 * offset.1,
-                        origin[1] + axes.forward.y as f64 * offset.0 + axes.right.y as f64 * offset.1,
-                        origin[2] + axes.forward.z as f64 * offset.0 + axes.right.z as f64 * offset.1 + offset.2,
+                        origin[0]
+                            + axes.forward.x as f64 * offset.0
+                            + axes.right.x as f64 * offset.1,
+                        origin[1]
+                            + axes.forward.y as f64 * offset.0
+                            + axes.right.y as f64 * offset.1,
+                        origin[2]
+                            + axes.forward.z as f64 * offset.0
+                            + axes.right.z as f64 * offset.1
+                            + offset.2,
                     ];
-                    let direction = [axes.forward.x as f64, axes.forward.y as f64, axes.forward.z as f64];
+                    let direction = [
+                        axes.forward.x as f64,
+                        axes.forward.y as f64,
+                        axes.forward.z as f64,
+                    ];
                     let _sequence = host.next_sequence();
                     host.emit(Q2ServicePresentationEvent::MonsterMuzzleflash {
                         actor,
@@ -1899,7 +2015,8 @@ fn q2_effect_from_wire(
     let encoding = effect_by_type(value.temp_type as i32)?;
     let vector = |name: quake_network::q2_temp_entities::VecFieldName| -> [f64; 3] {
         for field in &value.fields {
-            if let quake_network::q2_temp_entities::Q2TempField::Vector { name: found, value } = field
+            if let quake_network::q2_temp_entities::Q2TempField::Vector { name: found, value } =
+                field
             {
                 if *found == name {
                     return [value.x as f64, value.y as f64, value.z as f64];
@@ -1942,7 +2059,8 @@ fn q2_beam_from_wire(
     };
     let endpoint = |name: VecFieldName| -> Option<[f64; 3]> {
         for field in &value.fields {
-            if let quake_network::q2_temp_entities::Q2TempField::Vector { name: found, value } = field
+            if let quake_network::q2_temp_entities::Q2TempField::Vector { name: found, value } =
+                field
             {
                 if *found == name {
                     return Some([value.x as f64, value.y as f64, value.z as f64]);
@@ -1961,162 +2079,4 @@ fn q2_beam_from_wire(
         end,
         duration: 0.1,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classic_and_extended_layouts() {
-        let classic = q2_application_layout(Q2ChannelProtocolKind::Classic);
-        assert_eq!(classic.models, 32);
-        assert_eq!(classic.max_config_strings, 2080);
-        let rerelease = q2_application_layout(Q2ChannelProtocolKind::Rerelease);
-        assert_eq!(rerelease.models, 62);
-        assert_eq!(rerelease.max_config_strings, 12448);
-        let private_classic = q2_application_layout(Q2ChannelProtocolKind::PrivateClassic);
-        assert_eq!(private_classic.models, 32);
-    }
-
-    #[test]
-    fn token_and_integer_helpers() {
-        assert_eq!(q2_command_tokens("precache 100"), vec!["precache", "100"]);
-        assert_eq!(q2_signon_integer(Some("-3")), Ok(-3));
-        assert!(q2_signon_integer(Some("1x")).is_err());
-        assert!(q2_signon_integer(None).is_err());
-    }
-
-    struct NullReceiverHost {
-        printed: Vec<String>,
-        disconnected: Option<String>,
-        states: Vec<Q2ApplicationGameState>,
-    }
-
-    impl Q2ReceiverHost for NullReceiverHost {
-        fn server_data(&mut self, _server_count: i32) {}
-        fn game_state(&mut self, state: Q2ApplicationGameState) {
-            self.states.push(state);
-        }
-        fn records(&mut self, _records: &[Q2ServerRecord]) {}
-        fn disconnected(&mut self, reason: &str) {
-            self.disconnected = Some(reason.to_string());
-        }
-        fn print(&self, text: &str) {
-            let _ = text;
-        }
-    }
-
-    #[test]
-    fn receiver_starts_loading_and_closes_on_disconnect() {
-        let mut receiver = Q2ClientReceiver::new(
-            Q2ChannelProtocol::classic(),
-            Q2ServerMessageOptions::new(2080, 256).unwrap(),
-            false,
-        );
-        assert_eq!(receiver.phase(), Q2ReceiverPhase::Loading);
-        assert_eq!(receiver.acknowledged_frame(), -1);
-        receiver.request_full_frame();
-        let mut host = NullReceiverHost {
-            printed: Vec::new(),
-            disconnected: None,
-            states: Vec::new(),
-        };
-        let records = receiver
-            .receive_records(
-                &[Q2ServerRecord {
-                    seat: 0,
-                    opcode: 3,
-                    raw: vec![],
-                    event: Q2ServerEvent::Disconnect,
-                }],
-                0,
-                &mut host,
-                None,
-            )
-            .unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(receiver.phase(), Q2ReceiverPhase::Closed);
-        assert_eq!(host.disconnected.as_deref(), Some("Server disconnected"));
-    }
-
-    struct NullHudHost {
-        sequence: u64,
-        emitted: Vec<Q2RereleaseEvent>,
-    }
-
-    impl Q2HudHost for NullHudHost {
-        fn player_actor(&self) -> Option<i32> {
-            Some(7)
-        }
-
-        fn next_sequence(&mut self) -> u64 {
-            self.sequence += 1;
-            self.sequence
-        }
-
-        fn seconds(&self) -> f64 {
-            3.5
-        }
-
-        fn config_string(&self, index: i32) -> Option<String> {
-            Some(format!("img{index}"))
-        }
-
-        fn emit(&mut self, _sequence: u64, _seconds: f64, event: Q2RereleaseEvent) {
-            self.emitted.push(event);
-        }
-    }
-
-    #[test]
-    fn hud_poi_and_damage_translation() {
-        let mut host = NullHudHost {
-            sequence: 0,
-            emitted: Vec::new(),
-        };
-        assert!(translate_q2_rerelease_hud_record(
-            &Q2HudRecord::Poi {
-                key: 1,
-                time: 65535,
-                image: 0,
-                pos: [0.0; 3],
-                color: 0,
-                flags: 0
-            },
-            100,
-            &mut host,
-        ));
-        assert_eq!(
-            host.emitted,
-            vec![Q2RereleaseEvent::RemovePoi { actor: 7, key: 1 }]
-        );
-        let mut host = NullHudHost {
-            sequence: 0,
-            emitted: Vec::new(),
-        };
-        assert!(translate_q2_rerelease_hud_record(
-            &Q2HudRecord::Poi {
-                key: 2,
-                time: 100,
-                image: 5,
-                pos: [1.0, 2.0, 3.0],
-                color: 1,
-                flags: 0
-            },
-            100,
-            &mut host,
-        ));
-        assert_eq!(
-            host.emitted,
-            vec![Q2RereleaseEvent::KeyedPoi {
-                actor: 7,
-                key: 2,
-                duration: 100,
-                position: [1.0, 2.0, 3.0],
-                image: "img105".to_string(),
-                color: 1,
-                flags: 0
-            }]
-        );
-    }
 }

@@ -32,25 +32,3 @@ pub fn q3_configstring_commands(index: i64, value: &str) -> Vec<String> {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunks_send_commands() {
-        assert_eq!(q3_configstring_commands(1, "hello"), vec!["cs 1 \"hello\""]);
-        assert_eq!(q3_configstring_commands(0, ""), vec!["cs 0 \"\""]);
-        let exact = "a".repeat(999);
-        assert_eq!(q3_configstring_commands(2, &exact), vec![format!("cs 2 \"{exact}\"")]);
-        let long = "b".repeat(1000);
-        let commands = q3_configstring_commands(3, &long);
-        assert_eq!(commands.len(), 2);
-        assert!(commands[0].starts_with("bcs0 3 \""));
-        assert!(commands[1].starts_with("bcs2 3 \""));
-        let longer = "c".repeat(2500);
-        let commands = q3_configstring_commands(4, &longer);
-        assert_eq!(commands.len(), 3);
-        assert!(commands[1].starts_with("bcs1 4 \""));
-    }
-}

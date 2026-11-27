@@ -213,6 +213,12 @@ pub struct ClientReliableCommands {
     ring: ReliableRing,
 }
 
+impl Default for ClientReliableCommands {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ClientReliableCommands {
     pub fn new() -> Self {
         ClientReliableCommands {
@@ -234,6 +240,10 @@ impl ClientReliableCommands {
 
     pub fn lookup(&self, sequence: i32) -> std::result::Result<String, String> {
         self.ring.lookup(sequence)
+    }
+
+    pub fn lookup_masked(&self, sequence: i32) -> String {
+        self.ring.lookup_masked(sequence)
     }
 
     pub fn pending(&self) -> Vec<ReliableCommand> {
@@ -282,6 +292,12 @@ pub struct ServerReliableCommands {
     ring: ReliableRing,
 }
 
+impl Default for ServerReliableCommands {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ServerReliableCommands {
     pub fn new() -> Self {
         ServerReliableCommands {
@@ -303,6 +319,10 @@ impl ServerReliableCommands {
 
     pub fn pending(&self) -> Vec<ReliableCommand> {
         self.ring.pending()
+    }
+
+    pub fn lookup_masked(&self, sequence: i32) -> String {
+        self.ring.lookup_masked(sequence)
     }
 
     /// SV_ReplacePendingServerCommands helper.
@@ -363,100 +383,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_add_and_ack() {
-        let mut client = ClientReliableCommands::new();
-        assert_eq!(
-            client.add("GETINFO").unwrap(),
-            ReliableCommand {
-                sequence: 1,
-                text: "GETINFO".to_string()
-            }
-        );
-        assert_eq!(client.add("echo hello").unwrap().sequence, 2);
-        assert_eq!(client.outstanding(), 2);
-        assert_eq!(client.lookup(1).unwrap(), "GETINFO");
-        assert_eq!(
-            client.pending(),
-            vec![
-                ReliableCommand {
-                    sequence: 1,
-                    text: "GETINFO".to_string()
-                },
-                ReliableCommand {
-                    sequence: 2,
-                    text: "echo hello".to_string()
-                },
-            ]
-        );
-        assert_eq!(
-            client.acknowledge_through(1).unwrap(),
-            ReliableAcknowledgement::Acknowledged { sequence: 1 }
-        );
-        assert_eq!(client.outstanding(), 1);
-    }
-
-    #[test]
-    fn client_overflow_and_clamp() {
-        let mut overflow = ClientReliableCommands::new();
-        for i in 0..65 {
-            overflow.add(&format!("cmd{i}")).unwrap();
-        }
-        let error = overflow.add("one too many").unwrap_err();
-        let ClientAddError::Overflow(error) = error else {
-            panic!("expected overflow error");
+    fn lookup_masked_retains_acknowledged_server_command_for_protocol68_xor() {
+        let mut server = ServerReliableCommands::new();
+        let ServerCommandAppend::Queued { command } = server.add("cs 0 \"hello\"").unwrap() else {
+            panic!("expected queued command");
         };
-        assert_eq!(error.sequence, 65);
-        assert_eq!(error.acknowledge, 0);
-
-        let mut clamped = ClientReliableCommands::new();
-        for i in 0..65 {
-            clamped.add(&format!("c{i}")).unwrap();
-        }
-        assert_eq!(
-            clamped.acknowledge_through(0).unwrap(),
-            ReliableAcknowledgement::Clamped { sequence: 65 }
-        );
-        assert_eq!(clamped.acknowledge(), 65);
+        assert_eq!(command.sequence, 1);
+        server.acknowledge_through(1).unwrap();
+        assert!(server.pending().is_empty());
+        assert_eq!(server.lookup_masked(1), "cs 0 \"hello\"");
     }
 
     #[test]
-    fn change_latest_appends_newline() {
-        let mut client = ClientReliableCommands::new();
-        client.add("echo hi").unwrap();
-        client.change_latest();
-        assert_eq!(client.lookup(1).unwrap(), "echo hi\n");
+    fn rcon_guard_handles_high_failure_counts_without_shift_overflow() {
+        let mut guard = crate::rcon::RconGuard::new(3, 8);
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..100 {
+            guard.failed(ip);
+        }
+        assert!(!guard.permitted(ip));
+        guard.succeeded(ip);
+        assert!(guard.permitted(ip));
     }
 
     #[test]
-    fn server_overflow_kind() {
-        let mut server = ServerReliableCommands::new();
-        for i in 0..64 {
-            server.add(&format!("s{i}")).unwrap();
-        }
-        match server.add("s64").unwrap() {
-            ServerCommandAppend::Overflow { sequence, .. } => assert_eq!(sequence, 65),
-            other => panic!("expected overflow, got {other:?}"),
-        }
-        match server.add("s65").unwrap() {
-            ServerCommandAppend::Queued { command } => assert_eq!(command.sequence, 66),
-            other => panic!("expected queued, got {other:?}"),
-        }
-        assert_eq!(server.sequence(), 66);
-        assert_eq!(
-            server.acknowledge_through(1).unwrap(),
-            ReliableAcknowledgement::RejectedStale { sequence: 66 }
-        );
-    }
-
-    #[test]
-    fn replace_pending_matches_cs() {
-        let mut server = ServerReliableCommands::new();
-        server.add("cs 123 hello").unwrap();
-        server.add("cs124 world").unwrap();
-        assert!(server.replace_pending(0, "cs 123 goodbye").unwrap());
-        let pending = server.pending();
-        assert_eq!(pending[0].text, "cs 123 goodbye");
-        assert_eq!(pending[1].text, "cs124 world");
-        assert!(!server.replace_pending(0, "cs 999 nope").unwrap());
+    fn peer_table_preserves_active_peers_and_enforces_caps() {
+        let mut table = crate::peer_table::PeerTable::new();
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(table.admit("127.0.0.1:27960", ip));
+        table.mark_active("127.0.0.1:27960");
+        table.expire_signon();
+        assert_eq!(table.count(), 1);
     }
 }

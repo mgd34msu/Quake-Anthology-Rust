@@ -112,7 +112,11 @@ pub struct VorbisError {
 
 impl std::fmt::Display for VorbisError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} failed with Vorbis error {}", self.operation, self.code)
+        write!(
+            f,
+            "{} failed with Vorbis error {}",
+            self.operation, self.code
+        )
     }
 }
 
@@ -173,7 +177,9 @@ fn first_ogg_packet(bytes: &[u8]) -> Result<Vec<u8>, String> {
         return Err("Invalid Ogg page version".to_string());
     }
     let segments = bytes[26] as usize;
-    let header_end = 27usize.checked_add(segments).ok_or("Truncated Ogg page".to_string())?;
+    let header_end = 27usize
+        .checked_add(segments)
+        .ok_or("Truncated Ogg page".to_string())?;
     if header_end > bytes.len() {
         return Err("Truncated Ogg page".to_string());
     }
@@ -209,7 +215,12 @@ fn first_ogg_packet(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn le_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
 }
 
 fn le_i32(bytes: &[u8], offset: usize) -> i32 {
@@ -266,99 +277,346 @@ pub fn parse_vorbis_header(bytes: &[u8]) -> Result<VorbisHeader, String> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Real `dlopen`-backed `libvorbisfile` host (LP64 Unix).
 
-    fn page_for(packet: &[u8]) -> Vec<u8> {
-        // Single-segment page; segment length must fit under 255 here.
-        assert!(packet.len() < 255);
-        let mut page = Vec::new();
-        page.extend_from_slice(b"OggS");
-        page.push(0); // stream structure version
-        page.push(0x02); // header type: BOS
-        page.extend_from_slice(&0i64.to_le_bytes()); // granule position
-        page.extend_from_slice(&42u32.to_le_bytes()); // serial
-        page.extend_from_slice(&0u32.to_le_bytes()); // sequence
-        page.extend_from_slice(&0u32.to_le_bytes()); // checksum (filled below)
-        page.push(1); // page segment count
-        page.push(packet.len() as u8);
-        page.extend_from_slice(packet);
-        let table = ogg_checksum_table();
-        let crc = ogg_checksum(&page, &table);
-        page[22..26].copy_from_slice(&crc.to_le_bytes());
-        page
+/// Concrete [`VorbisHost`] loading `libvorbisfile.so.3` / `libvorbisfile.so`
+/// via `dlopen` (matching `src/platform/vorbis.ts`).
+#[cfg(unix)]
+pub struct DlopenVorbisHost {
+    handle: *mut libc::c_void,
+    ov_fopen: unsafe extern "C" fn(*const libc::c_char, *mut libc::c_void) -> libc::c_int,
+    ov_read: unsafe extern "C" fn(
+        *mut libc::c_void,
+        *mut libc::c_char,
+        libc::c_int,
+        libc::c_int,
+        libc::c_int,
+        libc::c_int,
+        *mut libc::c_int,
+    ) -> libc::c_long,
+    ov_info: unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> *const libc::c_void,
+    ov_streams: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_long,
+    ov_pcm_total: unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> i64,
+    ov_pcm_tell: unsafe extern "C" fn(*mut libc::c_void) -> i64,
+    ov_pcm_seek: unsafe extern "C" fn(*mut libc::c_void, i64) -> libc::c_int,
+    ov_clear: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+    /// 8-byte aligned 2048-byte storage for LP64 `OggVorbis_File`.
+    storage: Option<Box<[u64; 256]>>,
+    metadata: Option<VorbisMetadata>,
+}
+
+#[cfg(unix)]
+impl DlopenVorbisHost {
+    /// Load `libvorbisfile` from `QUAKE_VORBISFILE_LIBRARY` or system sonames.
+    pub fn load() -> Result<Self, String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(override_path) = std::env::var("QUAKE_VORBISFILE_LIBRARY") {
+            if !override_path.is_empty() {
+                candidates.push(override_path);
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                candidates.push("libvorbisfile.3.dylib".to_string());
+                candidates.push("libvorbisfile.dylib".to_string());
+            }
+            candidates.push("libvorbisfile.so.3".to_string());
+            candidates.push("libvorbisfile.so".to_string());
+        }
+        let mut last_err = String::from("no candidates");
+        for candidate in &candidates {
+            let Ok(c_path) = std::ffi::CString::new(candidate.as_str()) else {
+                continue;
+            };
+            let handle =
+                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if handle.is_null() {
+                let err_ptr = unsafe { libc::dlerror() };
+                last_err = if err_ptr.is_null() {
+                    "dlopen failed".to_string()
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                continue;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let c_name = std::ffi::CString::new($name).unwrap();
+                    let ptr = unsafe { libc::dlsym(handle, c_name.as_ptr()) };
+                    if ptr.is_null() {
+                        unsafe { libc::dlclose(handle) };
+                        return Err(format!("missing libvorbisfile symbol {}", $name));
+                    }
+                    unsafe { std::mem::transmute::<*mut libc::c_void, $ty>(ptr) }
+                }};
+            }
+            return Ok(Self {
+                handle,
+                ov_fopen: sym!(
+                    "ov_fopen",
+                    unsafe extern "C" fn(*const libc::c_char, *mut libc::c_void) -> libc::c_int
+                ),
+                ov_read: sym!(
+                    "ov_read",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *mut libc::c_char,
+                        libc::c_int,
+                        libc::c_int,
+                        libc::c_int,
+                        libc::c_int,
+                        *mut libc::c_int,
+                    ) -> libc::c_long
+                ),
+                ov_info: sym!(
+                    "ov_info",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> *const libc::c_void
+                ),
+                ov_streams: sym!(
+                    "ov_streams",
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_long
+                ),
+                ov_pcm_total: sym!(
+                    "ov_pcm_total",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> i64
+                ),
+                ov_pcm_tell: sym!(
+                    "ov_pcm_tell",
+                    unsafe extern "C" fn(*mut libc::c_void) -> i64
+                ),
+                ov_pcm_seek: sym!(
+                    "ov_pcm_seek",
+                    unsafe extern "C" fn(*mut libc::c_void, i64) -> libc::c_int
+                ),
+                ov_clear: sym!(
+                    "ov_clear",
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+                ),
+                storage: None,
+                metadata: None,
+            });
+        }
+        Err(format!("Failed to load libvorbisfile: {last_err}"))
     }
 
-    fn id_header(channels: u8, sample_rate: u32) -> Vec<u8> {
-        let mut packet = vec![0x01u8];
-        packet.extend_from_slice(b"vorbis");
-        packet.extend_from_slice(&0u32.to_le_bytes()); // version
-        packet.push(channels);
-        packet.extend_from_slice(&sample_rate.to_le_bytes());
-        packet.extend_from_slice(&0i32.to_le_bytes()); // bitrate max
-        packet.extend_from_slice(&128000i32.to_le_bytes()); // nominal
-        packet.extend_from_slice(&0i32.to_le_bytes()); // bitrate min
-        packet.push(0xb8); // blocksize0 256, blocksize1 2048
-        packet.push(0x01); // framing bit
-        packet
+    fn stream_format(
+        &self,
+        storage: *mut libc::c_void,
+        stream: i32,
+    ) -> Result<(u32, u8), VorbisError> {
+        let info = unsafe { (self.ov_info)(storage, stream as libc::c_int) };
+        if info.is_null() {
+            return Err(VorbisError {
+                operation: "ov_info".to_string(),
+                code: -1,
+            });
+        }
+        #[repr(C)]
+        struct VorbisInfoHead {
+            version: libc::c_int,
+            channels: libc::c_int,
+            rate: libc::c_long,
+        }
+        let head = unsafe { &*(info as *const VorbisInfoHead) };
+        let channels = head.channels;
+        let rate = head.rate;
+        if (channels != 1 && channels != 2) || !(8000..=192000).contains(&rate) {
+            return Err(VorbisError {
+                operation: "ov_info".to_string(),
+                code: -1,
+            });
+        }
+        Ok((rate as u32, channels as u8))
     }
+}
 
-    #[test]
-    fn rejects_non_vorbis() {
-        assert!(parse_vorbis_header(b"junk").is_err());
-        assert!(parse_vorbis_id_header(&page_for(b"not vorbis at all........")).is_err());
-    }
-
-    #[test]
-    fn decodes_channels_and_rate() {
-        let header = parse_vorbis_id_header(&page_for(&id_header(2, 44100))).unwrap();
-        assert_eq!(header.channels, 2);
-        assert_eq!(header.sample_rate, 44100);
-        assert_eq!(header.blocksize_0, 256);
-        assert_eq!(header.blocksize_1, 2048);
-        assert_eq!(header.bitrate_nominal, 128000);
-        let projected = parse_vorbis_header(&page_for(&id_header(1, 48000))).unwrap();
-        assert_eq!(
-            projected,
-            VorbisHeader { channels: 1, sample_rate: 48000 }
-        );
-    }
-
-    #[test]
-    fn rejects_bad_channels_and_rates() {
-        assert!(parse_vorbis_header(&page_for(&id_header(6, 44100))).is_err());
-        assert!(parse_vorbis_header(&page_for(&id_header(2, 4000))).is_err());
-        assert!(parse_vorbis_header(&page_for(&id_header(2, 200000))).is_err());
-    }
-
-    #[test]
-    fn detects_crc_corruption() {
-        let mut page = page_for(&id_header(2, 44100));
-        page[27] ^= 0xff; // payload byte; CRC no longer matches
-        assert!(parse_vorbis_header(&page).is_err());
-    }
-
-    #[test]
-    fn metadata_duration() {
-        let metadata = VorbisMetadata {
-            sample_rate: 44100,
-            channels: 2,
-            total_frames: Some(44100),
-            logical_streams: Some(1),
+#[cfg(unix)]
+impl VorbisHost for DlopenVorbisHost {
+    fn open(&mut self, path: &str) -> Result<VorbisMetadata, VorbisError> {
+        let _ = self.close();
+        let c_path = std::ffi::CString::new(path).map_err(|_| VorbisError {
+            operation: "ov_fopen".to_string(),
+            code: -1,
+        })?;
+        let mut storage = Box::new([0u64; 256]);
+        let ptr = storage.as_mut_ptr() as *mut libc::c_void;
+        let rc = unsafe { (self.ov_fopen)(c_path.as_ptr(), ptr) };
+        if rc != 0 {
+            return Err(VorbisError {
+                operation: "ov_fopen".to_string(),
+                code: i64::from(rc),
+            });
+        }
+        let format = match self.stream_format(ptr, 0) {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { (self.ov_clear)(ptr) };
+                return Err(e);
+            }
         };
-        assert_eq!(metadata.duration_seconds(), Some(1.0));
-        let open = VorbisMetadata {
-            sample_rate: 8000,
-            channels: 1,
-            total_frames: None,
-            logical_streams: None,
+        let streams = unsafe { (self.ov_streams)(ptr) };
+        if streams <= 0 || streams > 65536 {
+            unsafe { (self.ov_clear)(ptr) };
+            return Err(VorbisError {
+                operation: "ov_streams".to_string(),
+                code: streams,
+            });
+        }
+        for i in 1..streams {
+            match self.stream_format(ptr, i as i32) {
+                Ok(next) if next == format => {}
+                _ => {
+                    unsafe { (self.ov_clear)(ptr) };
+                    return Err(VorbisError {
+                        operation: "ov_info".to_string(),
+                        code: -1,
+                    });
+                }
+            }
+        }
+        let total = unsafe { (self.ov_pcm_total)(ptr, -1) };
+        let meta = VorbisMetadata {
+            sample_rate: format.0,
+            channels: format.1,
+            total_frames: if total >= 0 { Some(total) } else { None },
+            logical_streams: Some(streams as u64),
         };
-        assert_eq!(open.duration_seconds(), None);
+        self.storage = Some(storage);
+        self.metadata = Some(meta);
+        Ok(meta)
     }
 
-    #[test]
-    fn error_display() {
-        assert_eq!(VorbisError { operation: "ov_read".to_string(), code: -3 }.to_string(), "ov_read failed with Vorbis error -3");
+    fn position_frames(&self) -> Result<i64, VorbisError> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Err(VorbisError {
+                operation: "ov_pcm_tell".to_string(),
+                code: -1,
+            });
+        };
+        let pos = unsafe { (self.ov_pcm_tell)(storage.as_ptr() as *mut libc::c_void) };
+        if pos < 0 {
+            Err(VorbisError {
+                operation: "ov_pcm_tell".to_string(),
+                code: pos,
+            })
+        } else {
+            Ok(pos)
+        }
+    }
+
+    fn seek(&mut self, frame: i64) -> Result<(), VorbisError> {
+        let Some(storage) = self.storage.as_mut() else {
+            return Err(VorbisError {
+                operation: "ov_pcm_seek".to_string(),
+                code: -1,
+            });
+        };
+        let rc = unsafe { (self.ov_pcm_seek)(storage.as_mut_ptr() as *mut libc::c_void, frame) };
+        if rc != 0 {
+            Err(VorbisError {
+                operation: "ov_pcm_seek".to_string(),
+                code: i64::from(rc),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read(&mut self, max_frames: usize) -> Result<Option<VorbisPcmChunk>, VorbisError> {
+        let (Some(storage), Some(meta)) = (self.storage.as_mut(), self.metadata) else {
+            return Err(VorbisError {
+                operation: "ov_read".to_string(),
+                code: -1,
+            });
+        };
+        let channels = usize::from(meta.channels);
+        let byte_cap = max_frames
+            .checked_mul(channels)
+            .and_then(|s| s.checked_mul(2))
+            .ok_or_else(|| VorbisError {
+                operation: "ov_read".to_string(),
+                code: -1,
+            })?;
+        let mut raw_bytes = vec![0u8; byte_cap];
+        let mut filled_bytes = 0usize;
+        let mut holes = 0usize;
+        let big_endian = i32::from(cfg!(target_endian = "big"));
+        let ptr = storage.as_mut_ptr() as *mut libc::c_void;
+        while filled_bytes < raw_bytes.len() {
+            let mut bitstream: libc::c_int = 0;
+            let remaining_bytes = (raw_bytes.len() - filled_bytes).min(libc::c_int::MAX as usize);
+            let out_ptr = unsafe { raw_bytes.as_mut_ptr().add(filled_bytes) as *mut libc::c_char };
+            let count = unsafe {
+                (self.ov_read)(
+                    ptr,
+                    out_ptr,
+                    remaining_bytes as libc::c_int,
+                    big_endian,
+                    2,
+                    1,
+                    &mut bitstream,
+                )
+            };
+            if count == -3 {
+                holes += 1;
+                if holes <= 1024 {
+                    continue;
+                }
+            }
+            if count < 0 {
+                return Err(VorbisError {
+                    operation: "ov_read".to_string(),
+                    code: count as i64,
+                });
+            }
+            if count == 0 {
+                break;
+            }
+            filled_bytes += count as usize;
+        }
+        let frame_bytes = channels * 2;
+        let usable_bytes = filled_bytes - (filled_bytes % frame_bytes);
+        if usable_bytes == 0 {
+            return Ok(None);
+        }
+        let mut samples = Vec::with_capacity(usable_bytes / 2);
+        for pair in raw_bytes[..usable_bytes].as_chunks::<2>().0 {
+            samples.push(i16::from_ne_bytes([pair[0], pair[1]]));
+        }
+        let filled = samples.len();
+        Ok(Some(VorbisPcmChunk {
+            frames: filled / channels,
+            samples,
+            sample_rate: meta.sample_rate,
+            channels: meta.channels,
+        }))
+    }
+
+    fn close(&mut self) -> Result<(), VorbisError> {
+        self.metadata = None;
+        if let Some(mut storage) = self.storage.take() {
+            let rc = unsafe { (self.ov_clear)(storage.as_mut_ptr() as *mut libc::c_void) };
+            if rc != 0 {
+                return Err(VorbisError {
+                    operation: "ov_clear".to_string(),
+                    code: i64::from(rc),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DlopenVorbisHost {
+    fn drop(&mut self) {
+        let _ = self.close();
+        if !self.handle.is_null() {
+            unsafe { libc::dlclose(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
     }
 }

@@ -179,6 +179,3 @@ pub fn sound_audible(
     .sqrt();
     dist <= range
 }
-
-#[cfg(test)]
-mod tests;

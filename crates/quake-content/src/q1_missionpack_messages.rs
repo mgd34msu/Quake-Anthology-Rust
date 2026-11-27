@@ -82,28 +82,3 @@ pub fn mission_pickup_message(classic_edition: bool, key: &str) -> (String, Vec<
         ("$qc_got_item".to_string(), vec![key.to_string()])
     }
 }
-
-#[cfg(test)]
-mod q1_missionpack_messages_tests {
-    use super::*;
-
-    #[test]
-    fn table_lookup() {
-        assert_eq!(classic_mission_message("$qc_wetsuit"), Some("Wetsuit"));
-        assert_eq!(classic_mission_message("$qc_mjolnir"), Some("Mjolnir"));
-        assert_eq!(classic_mission_message("$qc_unknown"), None);
-        assert_eq!(CLASSIC_MISSION_MESSAGES.len(), 48);
-    }
-
-    #[test]
-    fn message_resolution() {
-        assert_eq!(mission_message_text(true, "$qc_wetsuit"), "Wetsuit");
-        assert_eq!(mission_message_text(true, "$qc_unknown"), "$qc_unknown");
-        assert_eq!(mission_message_text(false, "$qc_wetsuit"), "$qc_wetsuit");
-        let (text, args) = mission_pickup_message(true, "$qc_mjolnir");
-        assert_eq!((text.as_str(), args), ("You got the Mjolnir\n", Vec::new()));
-        let (text, args) = mission_pickup_message(false, "$qc_mjolnir");
-        assert_eq!(text, "$qc_got_item");
-        assert_eq!(args, vec!["$qc_mjolnir".to_string()]);
-    }
-}

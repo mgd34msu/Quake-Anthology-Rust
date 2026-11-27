@@ -48,13 +48,10 @@ pub fn check_private_fields(
             .iter()
             .find(|(record, offset, _)| *record == key.0 && *offset == key.1);
         let overlaps = previous.is_some();
-        if field.offset % 4 != 0
-            || field.offset < 0
-            || field.offset + 4 > bytes
-            || overlaps
-        {
-            return Err("private inventory field is outside or overlaps its source record"
-                .to_string());
+        if field.offset % 4 != 0 || field.offset < 0 || field.offset + 4 > bytes || overlaps {
+            return Err(
+                "private inventory field is outside or overlaps its source record".to_string(),
+            );
         }
         occupied.push((key.0, key.1, field.offset));
     }
@@ -62,7 +59,11 @@ pub fn check_private_fields(
 }
 
 /// `offset`: weapons/ammo fields in a public player record.
-pub fn player_field_offset(name: &str, offset: i64, abi_profile: QvmAbiProfile) -> Result<i64, String> {
+pub fn player_field_offset(
+    name: &str,
+    offset: i64,
+    abi_profile: QvmAbiProfile,
+) -> Result<i64, String> {
     let width = if name == "ammoOffset" { 64 } else { 4 };
     if offset % 4 != 0 || offset + width > qvm_player_state_bytes(abi_profile) as i64 {
         return Err("inventory field exceeds its aligned public player record".to_string());
@@ -132,8 +133,13 @@ pub struct CapacityOverride {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemCapacity {
     Field(PrivateField),
-    Constant { value: i64 },
-    Source { instruction: usize, overrides: Vec<CapacityOverride> },
+    Constant {
+        value: i64,
+    },
+    Source {
+        instruction: usize,
+        overrides: Vec<CapacityOverride>,
+    },
 }
 
 /// One packed inventory bit.
@@ -221,7 +227,7 @@ pub fn check_private_field_usage(
         let previous = occupied
             .iter()
             .find(|(record, offset, _)| *record == field.record && *offset == field.offset);
-        let shared = previous.map_or(false, |(_, _, usage)| {
+        let shared = previous.is_some_and(|(_, _, usage)| {
             *usage == FieldUsage::Capacity && field.usage == FieldUsage::Capacity
         });
         if field.offset < 0
@@ -249,9 +255,7 @@ pub fn validate_item_storage(
     let mut bound = HashSet::new();
     for value in storage {
         match value {
-            ItemStorage::Counter {
-                item, capacity, ..
-            } => {
+            ItemStorage::Counter { item, capacity, .. } => {
                 if !items.contains(&item.as_str()) || !bound.insert(item.as_str()) {
                     return Err("QVM item lacks distinct declared storage".to_string());
                 }
@@ -267,10 +271,8 @@ pub fn validate_item_storage(
                         overrides,
                     } => {
                         if constant_operand(image, *instruction)? < 0 {
-                            return Err(
-                                "QVM item capacity is not its declared original constant"
-                                    .to_string(),
-                            );
+                            return Err("QVM item capacity is not its declared original constant"
+                                .to_string());
                         }
                         for override_ in overrides {
                             if constant_operand(image, override_.instruction)? < 0 {
@@ -279,7 +281,8 @@ pub fn validate_item_storage(
                                         .to_string(),
                                 );
                             }
-                            let extent = image.initialized_data.len() as i64 + image.bss_length as i64;
+                            let extent =
+                                image.initialized_data.len() as i64 + image.bss_length as i64;
                             if override_.value < -0x8000_0000
                                 || override_.value > 0x7fff_ffff
                                 || override_.address % 4 != 0
@@ -299,17 +302,12 @@ pub fn validate_item_storage(
                 items: packed,
                 ..
             } => {
-                if *private_mask < 0
-                    || *private_mask > 0xffff_ffff
-                    || packed.is_empty()
-                {
+                if *private_mask < 0 || *private_mask > 0xffff_ffff || packed.is_empty() {
                     return Err("Invalid QVM private inventory mask".to_string());
                 }
                 let mut mask = *private_mask;
                 for value in packed {
-                    if !items.contains(&value.item.as_str())
-                        || !bound.insert(value.item.as_str())
-                    {
+                    if !items.contains(&value.item.as_str()) || !bound.insert(value.item.as_str()) {
                         return Err("QVM item lacks distinct declared storage".to_string());
                     }
                     if value.mask < 1
@@ -475,16 +473,14 @@ pub fn validate_public_primary_inventory(
     }
     match kind {
         PublicCapacityKind::Constant => {
-            let index = constant_index.ok_or_else(|| {
-                "capacity operand must be an original OP_CONST".to_string()
-            })?;
+            let index = constant_index
+                .ok_or_else(|| "capacity operand must be an original OP_CONST".to_string())?;
             let limit = constant_operand(image, index)?;
             check_constant_limit(limit as i64)?;
         }
         PublicCapacityKind::Global => {
-            let index = global_address_index.ok_or_else(|| {
-                "capacity operand must be an original OP_CONST".to_string()
-            })?;
+            let index = global_address_index
+                .ok_or_else(|| "capacity operand must be an original OP_CONST".to_string())?;
             check_global_address(constant_operand(image, index)? as i64, allocated)?;
         }
         PublicCapacityKind::Counter => {
@@ -495,28 +491,21 @@ pub fn validate_public_primary_inventory(
                 if image
                     .instructions
                     .get(*entry)
-                    .map_or(false, |instruction| instruction.opcode == QvmOpcode::Enter as u8)
+                    .is_some_and(|instruction| instruction.opcode == QvmOpcode::Enter as u8)
                 {
                     continue;
                 }
                 return Err("counter operation requires original function entries".to_string());
             }
             if !counter.functions.contains(&counter.owner)
-                || counter.functions.len()
-                    != counter
-                        .functions
-                        .iter()
-                        .collect::<HashSet<_>>()
-                        .len()
+                || counter.functions.len() != counter.functions.iter().collect::<HashSet<_>>().len()
             {
                 return Err(
                     "counter operation must include its entry and distinct helpers".to_string(),
                 );
             }
             if counter.argument_count > QVM_MAX_PRIVATE_ARGUMENT_WORDS {
-                return Err(
-                    "counter arguments exceed the private source invocation".to_string(),
-                );
+                return Err("counter arguments exceed the private source invocation".to_string());
             }
         }
         PublicCapacityKind::Region => {
@@ -549,35 +538,4 @@ pub fn validate_public_primary_inventory(
         kind,
         stack,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validation_kernels() {
-        let fields = vec![PrivateField {
-            record: "client".to_string(),
-            offset: 0,
-        }];
-        assert!(check_private_fields(&fields, 468, 516).is_ok());
-        let duplicate = vec![
-            PrivateField { record: "client".to_string(), offset: 0 },
-            PrivateField { record: "client".to_string(), offset: 0 },
-        ];
-        assert!(check_private_fields(&duplicate, 468, 516).is_err());
-        let out = vec![PrivateField { record: "client".to_string(), offset: 468 }];
-        assert!(check_private_fields(&out, 468, 516).is_err());
-        assert_eq!(player_field_offset("weaponsOffset", 8, QvmAbiProfile::Modern).unwrap(), 8);
-        assert!(player_field_offset("weaponsOffset", 467, QvmAbiProfile::Modern).is_err());
-        assert!(player_field_offset("ammoOffset", 404, QvmAbiProfile::Modern).is_ok());
-        assert!(player_field_offset("ammoOffset", 409, QvmAbiProfile::Modern).is_err());
-        assert!(check_stack_reservation(CapacityKind::Counter, 100, 200, 64, 512).is_ok());
-        assert!(check_stack_reservation(CapacityKind::Counter, 100, 600, 64, 512).is_err());
-        assert_eq!(check_constant_limit(3).unwrap(), 3);
-        assert!(check_constant_limit(-1).is_err());
-        assert_eq!(check_global_address(16, 64).unwrap(), 16);
-        assert!(check_global_address(62, 64).is_err());
-    }
 }

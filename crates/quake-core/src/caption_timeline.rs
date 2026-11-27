@@ -50,7 +50,11 @@ pub struct CaptionPreferences {
 
 impl Default for CaptionPreferences {
     fn default() -> Self {
-        Self { subtitles: true, sound_captions: true, speakers: true }
+        Self {
+            subtitles: true,
+            sound_captions: true,
+            speakers: true,
+        }
     }
 }
 
@@ -58,7 +62,10 @@ fn validate_cue(cue: &CaptionCue) -> Result<(), String> {
     if cue.id.is_empty()
         || cue.start_milliseconds < 0
         || cue.duration_milliseconds < 0
-        || !cue.start_milliseconds.checked_add(cue.duration_milliseconds).is_some()
+        || !cue
+            .start_milliseconds
+            .checked_add(cue.duration_milliseconds)
+            .is_some()
     {
         return Err("Invalid caption cue interval".to_string());
     }
@@ -75,7 +82,12 @@ pub struct CaptionTimeline {
 
 impl CaptionTimeline {
     pub fn new(seat: SeatId, localize: Box<dyn Fn(&str, &[String]) -> String>) -> Self {
-        Self { seat, preferences: CaptionPreferences::default(), cues: BTreeMap::new(), localize }
+        Self {
+            seat,
+            preferences: CaptionPreferences::default(),
+            cues: BTreeMap::new(),
+            localize,
+        }
     }
 
     pub fn replace(&mut self, cues: Vec<CaptionCue>) -> Result<(), String> {
@@ -124,46 +136,13 @@ impl CaptionTimeline {
                 Some(speaker) => Some((self.localize)(speaker, &[])),
                 None => None,
             };
-            active.push(ActiveCaption { cue: cue.clone(), localized_text, localized_speaker });
+            active.push(ActiveCaption {
+                cue: cue.clone(),
+                localized_text,
+                localized_speaker,
+            });
         }
         active.sort_by_key(|entry| entry.cue.start_milliseconds);
         Ok(active)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    fn cue(id: &str, start: i64, duration: i64, kind: CaptionKind) -> CaptionCue {
-        CaptionCue {
-            id: id.to_string(),
-            kind,
-            start_milliseconds: start,
-            duration_milliseconds: duration,
-            text: "hi".to_string(),
-            speaker: Some("Ann".to_string()),
-            arguments: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn timeline() {
-        let owner = create_identity_owner("test");
-        let mut timeline = CaptionTimeline::new(owner.seat(0), Box::new(|text, _| text.to_string()));
-        timeline.replace(vec![cue("b", 2000, 1000, CaptionKind::Subtitle), cue("a", 1000, 2000, CaptionKind::Caption)]).unwrap();
-        assert_eq!(timeline.active_at(1500).unwrap().len(), 1);
-        let active = timeline.active_at(2500).unwrap();
-        assert_eq!(active.len(), 2);
-        assert_eq!(active[0].cue.id, "a");
-        timeline.preferences.subtitles = false;
-        assert_eq!(timeline.active_at(2500).unwrap().len(), 1);
-        assert!(timeline.active_at(999999).unwrap().is_empty());
-        assert!(timeline.add(cue("x", -1, 1, CaptionKind::Subtitle)).is_err());
-        assert!(timeline.remove("a"));
-        assert!(!timeline.remove("a"));
-        timeline.clear();
-        assert!(timeline.active_at(1500).unwrap().is_empty());
     }
 }

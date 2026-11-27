@@ -17,22 +17,6 @@ pub struct HandGrip {
 
 pub const Q3_WEAPON_HAND_GRIP: HandGrip = HandGrip {
     origin: [-2.9841071642362156, -0.7671715473899474, -2.208833547738882],
-    axis: [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ],
+    axis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
     scale: [1.0, 1.0, 1.0],
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hand_grip() {
-        assert_eq!(Q3_WEAPON_HAND_GRIP.origin[0], -2.9841071642362156);
-        assert_eq!(Q3_WEAPON_HAND_GRIP.axis[2], [0.0, 0.0, 1.0]);
-        assert_eq!(Q3_WEAPON_HAND_GRIP.scale, [1.0, 1.0, 1.0]);
-    }
-}

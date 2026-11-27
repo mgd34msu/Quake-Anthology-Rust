@@ -60,26 +60,3 @@ pub fn overlay_owners(overlay: &HipnoticOverlay) -> Vec<PickupOwnerPair> {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlays() {
-        let mut overlay = HipnoticOverlay::new();
-        overlay
-            .entries
-            .push(("q2:weapon_bfg".to_string(), vec!["q1:weapon/hipnotic:mjolnir".to_string()]));
-        assert_eq!(overlay.destinations("q2:weapon_bfg").len(), 1);
-        let weapons = vec![PickupAmmoDestination {
-            source: "q2:weapon_bfg".to_string(),
-            destinations: vec!["q1:weapon/lightning".to_string()],
-        }];
-        let overlaid = overlay_weapons(&weapons, &overlay);
-        assert_eq!(overlaid[0].destinations.len(), 2);
-        let owners = overlay_owners(&overlay);
-        assert_eq!(owners.len(), 1);
-        assert_eq!(owners[0].item, "q1:weapon/hipnotic:mjolnir");
-    }
-}

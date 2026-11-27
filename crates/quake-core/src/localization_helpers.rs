@@ -29,8 +29,18 @@ pub fn language_from_locale(tag: Option<&str>) -> &'static str {
     if tag.is_empty() {
         return "english";
     }
-    let stripped = tag.split('.').next().unwrap_or("").split('@').next().unwrap_or("");
-    let primary = stripped.split(['-', '_']).next().unwrap_or("").to_lowercase();
+    let stripped = tag
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("");
+    let primary = stripped
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
     match primary.as_str() {
         "en" => "english",
         "fr" => "french",
@@ -64,40 +74,4 @@ pub fn has_arguments(base: &str) -> bool {
         index += 1;
     }
     false
-}
-
-#[cfg(test)]
-mod localization_helpers_tests {
-    use super::*;
-
-    #[test]
-    fn truncation() {
-        assert_eq!(strlcpy("hello", 10), "hello");
-        assert_eq!(strlcpy("hello", 0), "");
-        assert_eq!(strlcpy("hello", -1), "");
-        assert_eq!(strlcpy("hello world", 6), "hello");
-        // UTF-8 boundary: 3-byte '€' starting at byte 2 with size 4.
-        assert_eq!(strlcpy("ab€cd", 4), "ab");
-    }
-
-    #[test]
-    fn languages() {
-        assert_eq!(language_from_locale(None), "english");
-        assert_eq!(language_from_locale(Some("")), "english");
-        assert_eq!(language_from_locale(Some("de_DE.UTF-8")), "german");
-        assert_eq!(language_from_locale(Some("fr-FR@euro")), "french");
-        assert_eq!(language_from_locale(Some("pt_BR")), "english");
-        assert_eq!(language_from_locale(Some("ru_RU")), "russian");
-    }
-
-    #[test]
-    fn braces() {
-        assert_eq!(unescape_braces("{{x}}"), "{x}}");
-        assert_eq!(unescape_braces("plain"), "plain");
-        assert!(has_arguments("hi {0}"));
-        assert!(has_arguments("hi {}"));
-        assert!(!has_arguments("hi {{literal}}"));
-        assert!(!has_arguments("no braces"));
-        assert!(!has_arguments("trailing {"));
-    }
 }

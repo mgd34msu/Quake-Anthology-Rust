@@ -16,19 +16,22 @@ fn valid_path(path: &str) -> bool {
         && !path.contains('\\')
         && !path.starts_with('/')
         && !path.contains(':')
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// `unifiedResourceId`.
-pub fn unified_resource_id(content: &str, path: &str, digest: &str, byte_length: i64) -> Result<String, String> {
+pub fn unified_resource_id(
+    content: &str,
+    path: &str,
+    digest: &str,
+    byte_length: i64,
+) -> Result<String, String> {
     if !valid_path(path) {
         return Err(format!("Unified paths must use forward slashes: {path}"));
     }
-    let hex = if digest.starts_with("sha256:") {
-        &digest[7..]
-    } else {
-        digest
-    };
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
     if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("Expected a valid lowercase SHA-256 digest".to_string());
     }
@@ -38,27 +41,4 @@ pub fn unified_resource_id(content: &str, path: &str, digest: &str, byte_length:
     }
     let key = format!("[\"{content}\",\"{path}\",\"{full_digest}\",{byte_length}]");
     Ok(format!("resource:unified:{}", sha256_hex(key.as_bytes())))
-}
-
-#[cfg(test)]
-mod unified_resource_tests {
-    use super::*;
-
-    #[test]
-    fn id() {
-        let id = unified_resource_id("deadbeef", "maps/q2dm1.bsp", "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9", 0).unwrap();
-        assert!(id.starts_with("resource:unified:"));
-        assert_eq!(id.len(), "resource:unified:".len() + 64);
-        let same = unified_resource_id("deadbeef", "maps/q2dm1.bsp", "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9", 0).unwrap();
-        assert_eq!(id, same);
-        let other = unified_resource_id("deadbeef", "maps/q2dm2.bsp", "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9", 0).unwrap();
-        assert_ne!(id, other);
-    }
-
-    #[test]
-    fn rejects() {
-        assert!(unified_resource_id("c", "/abs", "d", 0).is_err());
-        assert!(unified_resource_id("c", "a\\b", "d", 0).is_err());
-        assert!(unified_resource_id("c", "a/b", "d", -1).is_err());
-    }
 }

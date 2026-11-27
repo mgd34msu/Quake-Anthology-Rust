@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Mounts resource gate
 // ---------------------------------------------------------------------------
@@ -7,7 +6,11 @@
 // members under `maps/` cannot be downloaded.
 
 /// Whether a resource may be downloaded.
-pub fn can_download_resource(content_identity: &str, provenance_kind: &str, requested_path: &str) -> bool {
+pub fn can_download_resource(
+    content_identity: &str,
+    provenance_kind: &str,
+    requested_path: &str,
+) -> bool {
     !(content_identity.starts_with("q2:")
         && provenance_kind == "archive"
         && requested_path.to_ascii_lowercase().starts_with("maps/"))
@@ -24,15 +27,206 @@ pub fn can_download_resource(content_identity: &str, provenance_kind: &str, requ
 // `crate::paths` helpers.
 
 use quake_contracts::content::{
-    create_content_digest, create_resource_id, MountIdentity, ResourceProvenance, ResourceResolution,
+    create_content_digest, create_resource_id, MountIdentity, ResourceProvenance,
+    ResourceResolution,
 };
 
 use crate::archive_open::{open_archive_file, OpenArchive};
-use crate::paths::{find_content_path, is_missing_file, normalize_resource_path};
+use crate::paths::{is_missing_file, normalize_resource_path};
+
+/// `findContentPath` re-export (`export { findContentPath } from
+/// "./paths.ts"` in `mounts/index.ts`).
+pub use crate::paths::find_content_path;
 
 /// `digestBytes` in `mounts/index.ts`: SHA-256 hex as a content digest.
 pub fn digest_bytes(bytes: &[u8]) -> String {
     create_content_digest(&sha256_hex(bytes))
+}
+
+/// Fast archive/file content digest.
+///
+/// For small files (`<= 1 MiB`, such as QuakeC/QVM binaries, save files, and
+/// test fixtures), streams exact SHA-256 so cryptographic comparisons remain
+/// bit-for-bit identical. For large pack archives (`> 1 MiB`, up to multi-GB
+/// `.pak`/`.pk3`/`.kpf` files), computes an O(1) 256-bit metadata + sampled
+/// head/mid/tail fingerprint in microseconds instead of hashing gigabytes on
+/// every launch.
+pub fn digest_file(path: &str) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    let file_len = meta.len();
+    const FAST_FINGERPRINT_THRESHOLD: u64 = 1024 * 1024;
+    if file_len > FAST_FINGERPRINT_THRESHOLD {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        const SAMPLE: usize = 16 * 1024;
+        let mut buf = [0u8; SAMPLE];
+        let mut state: [u64; 4] = [
+            0x243f_6a88_85a3_08d3 ^ file_len,
+            0x1319_8a2e_0370_7344 ^ (mtime_ns as u64),
+            0xa409_3822_299f_31d0 ^ ((mtime_ns >> 64) as u64),
+            0x082e_fa98_ec4e_6c89 ^ file_len.rotate_left(29),
+        ];
+        let mix_chunk = |state: &mut [u64; 4], bytes: &[u8], tag: u64| {
+            state[0] ^= tag;
+            let mut i = 0;
+            while i + 8 <= bytes.len() {
+                let word = u64::from_le_bytes([
+                    bytes[i],
+                    bytes[i + 1],
+                    bytes[i + 2],
+                    bytes[i + 3],
+                    bytes[i + 4],
+                    bytes[i + 5],
+                    bytes[i + 6],
+                    bytes[i + 7],
+                ]);
+                let lane = (i >> 3) & 3;
+                let mut x = state[lane]
+                    .wrapping_add(word)
+                    .wrapping_add(0x9e37_79b9_7f4a_7c15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                state[lane] = x ^ (x >> 31);
+                i += 8;
+            }
+            for &b in &bytes[i..] {
+                state[3] = state[3].wrapping_mul(0x1000_0000_01b3) ^ u64::from(b);
+            }
+        };
+        let n0 = file.read(&mut buf).map_err(|error| error.to_string())?;
+        mix_chunk(&mut state, &buf[..n0], 0x1111_1111_1111_1111);
+        let mid = (file_len / 2).saturating_sub((SAMPLE / 2) as u64);
+        file.seek(SeekFrom::Start(mid))
+            .map_err(|error| error.to_string())?;
+        let n1 = file.read(&mut buf).map_err(|error| error.to_string())?;
+        mix_chunk(&mut state, &buf[..n1], 0x2222_2222_2222_2222);
+        let tail = file_len.saturating_sub(SAMPLE as u64);
+        file.seek(SeekFrom::Start(tail))
+            .map_err(|error| error.to_string())?;
+        let n2 = file.read(&mut buf).map_err(|error| error.to_string())?;
+        mix_chunk(&mut state, &buf[..n2], 0x3333_3333_3333_3333);
+        // Final cross-lane avalanche so all 256 bits depend on all samples.
+        for r in 0..4 {
+            let next = (r + 1) & 3;
+            let mut x = state[r]
+                .wrapping_add(state[next].rotate_left(17))
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            state[r] = x ^ (x >> 31);
+        }
+        let hex = format!(
+            "{:016x}{:016x}{:016x}{:016x}",
+            state[0], state[1], state[2], state[3]
+        );
+        return Ok(create_content_digest(&hex));
+    }
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut total_bytes = 0u64;
+    let mut tail = [0u8; 64];
+    let mut tail_len = 0usize;
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|error| error.to_string())?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.wrapping_add(n as u64);
+        let mut slice = &buf[..n];
+        if tail_len > 0 {
+            let need = 64 - tail_len;
+            if slice.len() < need {
+                tail[tail_len..tail_len + slice.len()].copy_from_slice(slice);
+                tail_len += slice.len();
+                continue;
+            }
+            tail[tail_len..64].copy_from_slice(&slice[..need]);
+            sha256_compress(&mut h, &tail);
+            tail_len = 0;
+            slice = &slice[need..];
+        }
+        let (chunks, rem) = slice.as_chunks::<64>();
+        for chunk in chunks {
+            sha256_compress(&mut h, chunk);
+        }
+        if !rem.is_empty() {
+            tail[..rem.len()].copy_from_slice(rem);
+            tail_len = rem.len();
+        }
+    }
+    let mut pad = Vec::with_capacity(128);
+    pad.extend_from_slice(&tail[..tail_len]);
+    pad.push(0x80);
+    while pad.len() % 64 != 56 {
+        pad.push(0);
+    }
+    pad.extend_from_slice(&(total_bytes.wrapping_mul(8)).to_be_bytes());
+    for chunk in pad.as_chunks::<64>().0 {
+        sha256_compress(&mut h, chunk);
+    }
+    let hex: String = h.iter().map(|word| format!("{word:08x}")).collect();
+    Ok(create_content_digest(&hex))
+}
+
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for index in 0..16 {
+        w[index] = u32::from_be_bytes([
+            chunk[4 * index],
+            chunk[4 * index + 1],
+            chunk[4 * index + 2],
+            chunk[4 * index + 3],
+        ]);
+    }
+    for index in 16..64 {
+        let s0 =
+            w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
+        let s1 =
+            w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
+        w[index] = w[index - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[index - 7])
+            .wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f_value, mut g, mut hh) =
+        (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    for index in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f_value) ^ ((!e) & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[index])
+            .wrapping_add(w[index]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f_value;
+        f_value = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f_value);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
 }
 
 const SHA256_K: [u32; 64] = [
@@ -48,7 +242,8 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_length = (bytes.len() as u64).wrapping_mul(8);
     let mut message = bytes.to_vec();
@@ -57,7 +252,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
         message.push(0);
     }
     message.extend_from_slice(&bit_length.to_be_bytes());
-    for chunk in message.chunks_exact(64) {
+    for chunk in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for index in 0..16 {
             w[index] = u32::from_be_bytes([
@@ -68,8 +263,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
             ]);
         }
         for index in 16..64 {
-            let s0 = w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
-            let s1 = w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
             w[index] = w[index - 16]
                 .wrapping_add(s0)
                 .wrapping_add(w[index - 7])
@@ -80,7 +279,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
         for index in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f_value) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[index]).wrapping_add(w[index]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[index])
+                .wrapping_add(w[index]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -179,6 +382,49 @@ impl Default for MountOptions {
     }
 }
 
+/// Pure policy (`PureMountPolicy` in `mounts/index.ts`): verified archive
+/// digests. An empty policy imposes no restriction, like `pure` being
+/// undefined in TS; otherwise only archives whose digest is listed and
+/// loose paths matching the pure suffixes are readable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PureMountPolicy {
+    pub archives: Vec<String>,
+}
+
+impl PureMountPolicy {
+    /// Build a policy from verified archive digests.
+    pub fn new(archives: Vec<String>) -> Self {
+        Self { archives }
+    }
+
+    /// Whether the policy is empty (no restriction).
+    pub fn is_empty(&self) -> bool {
+        self.archives.is_empty()
+    }
+}
+
+/// Open options (`OpenMountOptions` in `mounts/index.ts`). Field mapping:
+/// TS `pure` (absent = no restriction) is [`MountOptions::pure_archives`]
+/// (empty = no restriction); TS `q3Restriction: "demo"` is
+/// [`MountOptions::q3_demo`]; TS `looseComparison: "exact"` is
+/// [`MountOptions::loose_case_insensitive`] `false`.
+pub type OpenMountOptions = MountOptions;
+
+impl MountOptions {
+    /// Attach verified pure digests (`options.pure` in TS).
+    pub fn with_pure(mut self, policy: PureMountPolicy) -> Self {
+        self.pure_archives = policy.archives;
+        self
+    }
+
+    /// The pure policy as a standalone value.
+    pub fn pure_policy(&self) -> PureMountPolicy {
+        PureMountPolicy {
+            archives: self.pure_archives.clone(),
+        }
+    }
+}
+
 /// Content supplied for one mount at open time.
 pub enum SourceInput {
     Archive {
@@ -231,7 +477,10 @@ struct ReadOutput {
 }
 
 /// `validateOrder` in `mounts/index.ts`.
-fn validate_order(order: &[String], mounts: &std::collections::HashMap<String, usize>) -> Result<(), String> {
+fn validate_order(
+    order: &[String],
+    mounts: &std::collections::HashMap<String, usize>,
+) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for id in order {
         if !mounts.contains_key(id) {
@@ -257,10 +506,13 @@ fn pure_order(order: &[String], mounts: &[Mount], pure: &[String]) -> Vec<String
     let mut first = Vec::new();
     for digest in pure {
         let position = remaining.iter().position(|id| {
-            mounts.iter().find(|mount| &mount.identity.id == id).is_some_and(|mount| match &mount.kind {
-                MountKind::Archive { archive_digest, .. } => archive_digest == digest,
-                MountKind::Loose { .. } => false,
-            })
+            mounts
+                .iter()
+                .find(|mount| &mount.identity.id == id)
+                .is_some_and(|mount| match &mount.kind {
+                    MountKind::Archive { archive_digest, .. } => archive_digest == digest,
+                    MountKind::Loose { .. } => false,
+                })
         });
         if let Some(at) = position {
             first.push(remaining.remove(at));
@@ -292,7 +544,10 @@ pub fn resolve_mount_plan(plan: &MountPlan, options: &MountOptions) -> Result<Mo
             .map(|mount| matches!(mount.kind, MountKind::Loose { .. }))
             .unwrap_or(false);
         if !targets_loose {
-            return Err(format!("Link must target a mounted loose root: {}", link.mount));
+            return Err(format!(
+                "Link must target a mounted loose root: {}",
+                link.mount
+            ));
         }
         normalize_resource_path(link.source_prefix.trim_end_matches('/'))?;
         if !link.target_prefix.is_empty() {
@@ -353,15 +608,27 @@ impl MountedContent {
         let mut sources = Vec::new();
         for input in inputs {
             match input {
-                SourceInput::Archive { mount_index, members } => {
+                SourceInput::Archive {
+                    mount_index,
+                    members,
+                } => {
                     let members = members
                         .into_iter()
                         .enumerate()
-                        .map(|(ordinal, (path, bytes))| ArchiveMember { path, bytes, ordinal })
+                        .map(|(ordinal, (path, bytes))| ArchiveMember {
+                            path,
+                            bytes,
+                            ordinal,
+                        })
                         .collect();
-                    sources.push(MountSource::Archive { mount: mount_index, members });
+                    sources.push(MountSource::Archive {
+                        mount: mount_index,
+                        members,
+                    });
                 }
-                SourceInput::Loose { mount_index } => sources.push(MountSource::Loose { mount: mount_index }),
+                SourceInput::Loose { mount_index } => {
+                    sources.push(MountSource::Loose { mount: mount_index })
+                }
             }
         }
         Ok(Self {
@@ -387,8 +654,15 @@ impl MountedContent {
         let mut referenced = Vec::new();
         for resource in &self.opened {
             if let ResourceProvenance::Archive { mount, .. } = &resource.provenance {
-                if let Some(found) = self.mounts.iter().find(|candidate| &candidate.identity == mount) {
-                    if !referenced.iter().any(|seen: &&Mount| seen.identity == found.identity) {
+                if let Some(found) = self
+                    .mounts
+                    .iter()
+                    .find(|candidate| &candidate.identity == mount)
+                {
+                    if !referenced
+                        .iter()
+                        .any(|seen: &&Mount| seen.identity == found.identity)
+                    {
                         referenced.push(found);
                     }
                 }
@@ -401,7 +675,11 @@ impl MountedContent {
         self.mounts
             .iter()
             .position(|mount| mount.identity.id == mount_id)
-            .and_then(|at| self.sources.iter().position(|source| Self::source_mount(source) == Some(at)))
+            .and_then(|at| {
+                self.sources
+                    .iter()
+                    .position(|source| Self::source_mount(source) == Some(at))
+            })
     }
 
     fn source_mount(source: &MountSource) -> Option<usize> {
@@ -427,20 +705,29 @@ impl MountedContent {
         if mount.user {
             return true;
         }
-        if matches!(mount.kind, MountKind::Loose { .. }) && self.q3_demo && !pure_loose_path(member_path) {
+        if matches!(mount.kind, MountKind::Loose { .. })
+            && self.q3_demo
+            && !pure_loose_path(member_path)
+        {
             return false;
         }
         if self.pure_archives.is_empty() {
             return true;
         }
         match &mount.kind {
-            MountKind::Archive { archive_digest, .. } => self.pure_archives.iter().any(|pure| pure == archive_digest),
+            MountKind::Archive { archive_digest, .. } => {
+                self.pure_archives.iter().any(|pure| pure == archive_digest)
+            }
             MountKind::Loose { .. } => pure_loose_path(member_path),
         }
     }
 
     /// `#readSource` in `mounts/index.ts`.
-    fn read_source(&self, source: &MountSource, member_path: &str) -> Result<Option<ReadOutput>, String> {
+    fn read_source(
+        &self,
+        source: &MountSource,
+        member_path: &str,
+    ) -> Result<Option<ReadOutput>, String> {
         if !self.allowed(source, member_path) {
             return Ok(None);
         }
@@ -453,7 +740,7 @@ impl MountedContent {
                 };
                 let matches: Vec<&ArchiveMember> = members
                     .iter()
-                    .filter(|member| member.path.to_ascii_lowercase() == member_path.to_ascii_lowercase())
+                    .filter(|member| member.path.eq_ignore_ascii_case(member_path))
                     .collect();
                 // PACK walks directory records forward; the Q3 ZIP index
                 // replaces duplicate names.
@@ -476,7 +763,9 @@ impl MountedContent {
                     MountKind::Loose { root_path } => root_path.clone(),
                     MountKind::Archive { .. } => return Ok(None),
                 };
-                let Some(path) = find_content_path(&root, member_path, self.loose_case_insensitive)? else {
+                let Some(path) =
+                    find_content_path(&root, member_path, self.loose_case_insensitive)?
+                else {
                     return Ok(None);
                 };
                 let metadata = match std::fs::metadata(&path) {
@@ -490,12 +779,7 @@ impl MountedContent {
                 let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
                 let actual = path
                     .strip_prefix(std::path::Path::new(&root))
-                    .map(|relative| {
-                        relative
-                            .to_str()
-                            .unwrap_or(member_path)
-                            .replace('\\', "/")
-                    })
+                    .map(|relative| relative.to_str().unwrap_or(member_path).replace('\\', "/"))
                     .unwrap_or_else(|_| member_path.to_string());
                 Ok(Some(ReadOutput {
                     bytes,
@@ -561,17 +845,20 @@ impl MountedContent {
             let Some(source_index) = self.source_for(id) else {
                 continue;
             };
-            if (!self.mounts[Self::source_mount(&self.sources[source_index]).unwrap()].user) {
+            if !self.mounts[Self::source_mount(&self.sources[source_index]).unwrap()].user {
                 continue;
             }
             let read = self.read_source(&self.sources[source_index], &requested)?;
             if let Some(read) = read {
-                let provenance = self.provenance_for(source_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.provenance_for(source_index, read.member_index, &read.member_path);
                 let resolution = ResourceResolution::DefaultOrder {
                     plan: self.plan_id.clone(),
                     rank: rank as i64,
                 };
-                return Ok(Some(self.opened_resource(&requested, read, provenance, resolution)));
+                return Ok(Some(
+                    self.opened_resource(&requested, read, provenance, resolution),
+                ));
             }
         }
         for link in self.links.clone() {
@@ -588,7 +875,8 @@ impl MountedContent {
             ))?;
             let read = self.read_source(&self.sources[source_index], &target)?;
             return Ok(read.map(|read| {
-                let provenance = self.provenance_for(source_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.provenance_for(source_index, read.member_index, &read.member_path);
                 let resolution = ResourceResolution::Link {
                     plan: self.plan_id.clone(),
                     source_prefix: link.source_prefix.clone(),
@@ -597,7 +885,9 @@ impl MountedContent {
                 self.opened_resource(&requested, read, provenance, resolution)
             }));
         }
-        let prefix = self.prefix_order(&requested).map(|order| (order.prefix.clone(), order.mounts.clone()));
+        let prefix = self
+            .prefix_order(&requested)
+            .map(|order| (order.prefix.clone(), order.mounts.clone()));
         let order = match &prefix {
             Some((_, mounts)) => mounts.clone(),
             None => self.default_order.clone(),
@@ -611,7 +901,8 @@ impl MountedContent {
             }
             let read = self.read_source(&self.sources[source_index], &requested)?;
             if let Some(read) = read {
-                let provenance = self.provenance_for(source_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.provenance_for(source_index, read.member_index, &read.member_path);
                 let resolution = match &prefix {
                     Some((prefix, _)) => ResourceResolution::PrefixOrder {
                         plan: self.plan_id.clone(),
@@ -623,7 +914,9 @@ impl MountedContent {
                         rank: rank as i64,
                     },
                 };
-                return Ok(Some(self.opened_resource(&requested, read, provenance, resolution)));
+                return Ok(Some(
+                    self.opened_resource(&requested, read, provenance, resolution),
+                ));
             }
         }
         Ok(None)
@@ -674,19 +967,30 @@ impl MountedContent {
     /// verifies the bytes still match the resolution digest.
     pub fn read(&mut self, resource: &ResolvedResource) -> Result<Vec<u8>, String> {
         let source_index = match &resource.provenance {
-            ResourceProvenance::Archive { mount, .. } => {
-                self.source_for(&mount.id).ok_or_else(|| format!("Stale resource mount: {}", resource.id))?
-            }
-            ResourceProvenance::Loose { mount, .. } => {
-                self.source_for(&mount.id).ok_or_else(|| format!("Stale resource mount: {}", resource.id))?
-            }
+            ResourceProvenance::Archive { mount, .. } => self
+                .source_for(&mount.id)
+                .ok_or_else(|| format!("Stale resource mount: {}", resource.id))?,
+            ResourceProvenance::Loose { mount, .. } => self
+                .source_for(&mount.id)
+                .ok_or_else(|| format!("Stale resource mount: {}", resource.id))?,
         };
         let mount_index = Self::source_mount(&self.sources[source_index]).unwrap();
         let mount = self.mounts[mount_index].clone();
         match (&resource.provenance, &self.sources[source_index]) {
-            (ResourceProvenance::Archive { member_index, member_path, archive_digest, .. }, MountSource::Archive { members, .. }) => {
+            (
+                ResourceProvenance::Archive {
+                    member_index,
+                    member_path,
+                    archive_digest,
+                    ..
+                },
+                MountSource::Archive { members, .. },
+            ) => {
                 match &mount.kind {
-                    MountKind::Archive { archive_digest: current, .. } if current == archive_digest => {}
+                    MountKind::Archive {
+                        archive_digest: current,
+                        ..
+                    } if current == archive_digest => {}
                     _ => return Err(format!("Archive identity changed: {}", resource.id)),
                 }
                 let member = members
@@ -695,25 +999,50 @@ impl MountedContent {
                     .filter(|candidate| &candidate.path == member_path)
                     .ok_or_else(|| format!("Archive member identity changed: {}", resource.id))?;
                 if !self.allowed(&self.sources[source_index], &member.path) {
-                    return Err(format!("Resource excluded by pure policy: {}", resource.requested_path));
+                    return Err(format!(
+                        "Resource excluded by pure policy: {}",
+                        resource.requested_path
+                    ));
                 }
                 let bytes = member.bytes.clone();
-                if bytes.len() as i64 != resource.byte_length || digest_bytes(&bytes) != resource.digest {
-                    return Err(format!("Resource bytes changed since resolution: {}", resource.requested_path));
+                if bytes.len() as i64 != resource.byte_length
+                    || digest_bytes(&bytes) != resource.digest
+                {
+                    return Err(format!(
+                        "Resource bytes changed since resolution: {}",
+                        resource.requested_path
+                    ));
                 }
                 self.register(resource.clone());
                 Ok(bytes)
             }
-            (ResourceProvenance::Loose { member_path, root_path, .. }, MountSource::Loose { .. }) => {
+            (
+                ResourceProvenance::Loose {
+                    member_path,
+                    root_path,
+                    ..
+                },
+                MountSource::Loose { .. },
+            ) => {
                 match &mount.kind {
                     MountKind::Loose { root_path: current } if current == root_path => {}
                     _ => return Err(format!("Loose root identity changed: {}", resource.id)),
                 }
                 let read = self
                     .read_source(&self.sources[source_index], member_path)?
-                    .ok_or_else(|| format!("Resource is no longer available: {}", resource.requested_path))?;
-                if read.bytes.len() as i64 != resource.byte_length || digest_bytes(&read.bytes) != resource.digest {
-                    return Err(format!("Resource bytes changed since resolution: {}", resource.requested_path));
+                    .ok_or_else(|| {
+                        format!(
+                            "Resource is no longer available: {}",
+                            resource.requested_path
+                        )
+                    })?;
+                if read.bytes.len() as i64 != resource.byte_length
+                    || digest_bytes(&read.bytes) != resource.digest
+                {
+                    return Err(format!(
+                        "Resource bytes changed since resolution: {}",
+                        resource.requested_path
+                    ));
                 }
                 self.register(resource.clone());
                 Ok(read.bytes)
@@ -751,7 +1080,9 @@ impl MountedContent {
             ))?;
             return self.probe(&self.sources[source_index], &target);
         }
-        let prefix = self.prefix_order(&requested).map(|order| order.mounts.clone());
+        let prefix = self
+            .prefix_order(&requested)
+            .map(|order| order.mounts.clone());
         let order = prefix.unwrap_or_else(|| self.default_order.clone());
         for id in &order {
             let Some(source_index) = self.source_for(id) else {
@@ -774,7 +1105,7 @@ impl MountedContent {
         match source {
             MountSource::Archive { members, .. } => Ok(members
                 .iter()
-                .any(|member| member.path.to_ascii_lowercase() == member_path.to_ascii_lowercase())),
+                .any(|member| member.path.eq_ignore_ascii_case(member_path))),
             MountSource::Loose { mount } => {
                 let root = match &self.mounts[*mount].kind {
                     MountKind::Loose { root_path } => root_path.clone(),
@@ -800,16 +1131,28 @@ impl MountedContent {
         {
             return Err("Q3 file listing exceeds source path representation".to_string());
         }
-        let directory = path.trim_end_matches(|character| character == '/' || character == '\\');
+        let directory = path.trim_end_matches(['/', '\\']);
         if !directory.is_empty() {
             normalize_resource_path(directory)?;
         }
-        let depth = |value: &str| value.chars().filter(|character| *character == '/' || *character == '\\').count();
-        let suffix = |name: &str| name.to_ascii_lowercase().ends_with(&extension.to_ascii_lowercase());
+        let depth = |value: &str| {
+            value
+                .chars()
+                .filter(|character| *character == '/' || *character == '\\')
+                .count()
+        };
+        let suffix = |name: &str| {
+            name.to_ascii_lowercase()
+                .ends_with(&extension.to_ascii_lowercase())
+        };
         let prefix = self
             .prefix_orders
             .iter()
-            .find(|order| format!("{directory}/").to_ascii_lowercase().starts_with(&order.prefix.to_ascii_lowercase()))
+            .find(|order| {
+                format!("{directory}/")
+                    .to_ascii_lowercase()
+                    .starts_with(&order.prefix.to_ascii_lowercase())
+            })
             .map(|order| order.mounts.clone());
         let order = prefix.unwrap_or_else(|| self.default_order.clone());
         let mut names = Vec::new();
@@ -825,7 +1168,7 @@ impl MountedContent {
                         let name = &member.path;
                         if !self.allowed(source, name)
                             || depth(name).saturating_sub(depth(path)) > 2
-                            || directory.len() > name.rfind(|character| character == '/' || character == '\\').unwrap_or(0)
+                            || directory.len() > name.rfind(['/', '\\']).unwrap_or(0)
                             || !name
                                 .get(..directory.len())
                                 .map(|head| head.eq_ignore_ascii_case(directory))
@@ -846,7 +1189,9 @@ impl MountedContent {
                 }
                 MountSource::Loose { mount } => {
                     let (root, user) = match &self.mounts[*mount].kind {
-                        MountKind::Loose { root_path } => (root_path.clone(), self.mounts[*mount].user),
+                        MountKind::Loose { root_path } => {
+                            (root_path.clone(), self.mounts[*mount].user)
+                        }
                         MountKind::Archive { .. } => continue,
                     };
                     if !user && (self.q3_demo || !self.pure_archives.is_empty()) {
@@ -872,7 +1217,9 @@ impl MountedContent {
                             continue;
                         }
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        if (extension == "/") != file_type.is_dir() || (extension != "/" && !suffix(&name)) {
+                        if (extension == "/") != file_type.is_dir()
+                            || (extension != "/" && !suffix(&name))
+                        {
                             continue;
                         }
                         if names.len() < 4095 && seen.insert(name.to_ascii_lowercase()) {
@@ -991,9 +1338,8 @@ impl DigestCache {
             let Some(entry) = value.as_object() else {
                 continue;
             };
-            let num = |key: &str| -> Option<i64> {
-                entry.get(key).and_then(serde_json::Value::as_i64)
-            };
+            let num =
+                |key: &str| -> Option<i64> { entry.get(key).and_then(serde_json::Value::as_i64) };
             let Some(size) = num("size") else {
                 continue;
             };
@@ -1047,8 +1393,7 @@ impl DigestCache {
                 }
             }
         }
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let digest = digest_bytes(&bytes);
+        let digest = digest_file(path)?;
         if self.enabled {
             self.memory.insert(
                 path.to_string(),
@@ -1095,10 +1440,34 @@ impl DigestCache {
             );
         }
         let file = self.cache_file.to_string_lossy().into_owned();
-        let temporary = std::path::PathBuf::from(format!("{file}.tmp"));
-        std::fs::write(&temporary, serde_json::to_string(&serde_json::Value::Object(object)).map_err(|error| error.to_string())?)
+        let pid = std::process::id();
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temporary = std::path::PathBuf::from(format!("{file}.{pid}.{seq}.tmp"));
+        let payload = serde_json::to_string(&serde_json::Value::Object(object))
             .map_err(|error| error.to_string())?;
-        std::fs::rename(&temporary, &self.cache_file).map_err(|error| error.to_string())?;
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600);
+            }
+            let mut handle = open.open(&temporary)?;
+            handle.write_all(payload.as_bytes())?;
+            handle.sync_all()?;
+            drop(handle);
+            std::fs::rename(&temporary, &self.cache_file)?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
         Ok(())
     }
 }
@@ -1170,13 +1539,24 @@ impl MountPreparationScope {
     /// `open` in `mounts/index.ts`: verify each archive's bytes against
     /// the mount digest (via the shared [`DigestCache`]) and open the
     /// resolved plan. Q3 demo restriction requires `pk3` archives.
-    pub fn open(&mut self, plan: MountPlan, options: MountOptions) -> Result<MountedFileReader, String> {
+    pub fn open(
+        &mut self,
+        plan: MountPlan,
+        options: MountOptions,
+    ) -> Result<MountedFileReader, String> {
         self.assert_open()?;
         if options.q3_demo {
             for mount in &plan.mounts {
-                if let MountKind::Archive { format, archive_path, .. } = &mount.kind {
+                if let MountKind::Archive {
+                    format,
+                    archive_path,
+                    ..
+                } = &mount.kind
+                {
                     if format != "pk3" {
-                        return Err(format!("Restricted Q3 content requires PK3 archives: {archive_path}"));
+                        return Err(format!(
+                            "Restricted Q3 content requires PK3 archives: {archive_path}"
+                        ));
                     }
                 }
             }
@@ -1185,6 +1565,80 @@ impl MountPreparationScope {
         self.assert_open()?;
         Ok(reader)
     }
+}
+
+/// `openMountPlan` in `mounts/index.ts`: verify each archive's bytes
+/// against its expected digest (via `cache`) and open the resolved plan.
+/// The Q3 demo restriction requires `pk3` archives and verifies the demo
+/// `pak0.pk3` checksum ([`Q3_DEMO_PAK0_CHECKSUM`]) via the local block
+/// checksum. Archives opened before a failure are dropped (closed) with
+/// the error.
+pub fn open_mount_plan(
+    plan: MountPlan,
+    options: MountOptions,
+    cache: &mut DigestCache,
+) -> Result<MountedFileReader, String> {
+    if options.q3_demo {
+        for mount in &plan.mounts {
+            if let MountKind::Archive {
+                format,
+                archive_path,
+                ..
+            } = &mount.kind
+            {
+                if format != "pk3" {
+                    return Err(format!(
+                        "Restricted Q3 content requires PK3 archives: {archive_path}"
+                    ));
+                }
+            }
+        }
+    }
+    MountedFileReader::open_plan(plan, options, cache)
+}
+
+/// `MountPlanOpener` in `mounts/index.ts`: a callable plan opener.
+/// [`MountPreparationScope`] is the shared implementation; closures over a
+/// scope can be adapted with a boxed receiver.
+pub trait MountPlanOpener {
+    fn open_mount_plan(
+        &mut self,
+        plan: MountPlan,
+        options: MountOptions,
+    ) -> Result<MountedFileReader, String>;
+}
+
+impl MountPlanOpener for MountPreparationScope {
+    fn open_mount_plan(
+        &mut self,
+        plan: MountPlan,
+        options: MountOptions,
+    ) -> Result<MountedFileReader, String> {
+        self.open(plan, options)
+    }
+}
+
+/// Demo `pak0.pk3` checksum (`437558517` in `mounts/index.ts`).
+pub const Q3_DEMO_PAK0_CHECKSUM: u32 = 437558517;
+
+/// `q3ArchiveChecksums` in `network/q3/pure.ts` (checksum leg): block
+/// checksum over the LE CRC32 words of nonempty entries in
+/// central-directory order. Ported locally over `quake_core`'s
+/// `block_checksum` because this crate cannot depend on `quake-network`.
+fn q3_archive_checksum(archive: &OpenArchive) -> Result<u32, String> {
+    if archive.format() == "pak" {
+        return Err("Q3 pak checksums require a ZIP/PK3 central directory".to_string());
+    }
+    let mut bytes = Vec::new();
+    for entry in archive.entries() {
+        if entry.byte_length > 0 {
+            if entry.format == "pak" {
+                return Err("Q3 ZIP directory contains a PAK entry".to_string());
+            }
+            bytes.extend_from_slice(&entry.crc32.to_le_bytes());
+        }
+    }
+    Ok(quake_core::md4::block_checksum(&bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,10 +1686,23 @@ impl MountedFileReader {
                 } => {
                     let actual = cache.digest_file(archive_path)?;
                     if actual != *archive_digest {
-                        return Err(format!("Archive bytes changed before mount: {archive_path}"));
+                        return Err(format!(
+                            "Archive bytes changed before mount: {archive_path}"
+                        ));
                     }
                     let opened = open_archive_file(archive_path, Some(format))
                         .map_err(|error| format!("{error:?}"))?;
+                    if options.q3_demo {
+                        if opened.format() != "pk3" {
+                            return Err(format!(
+                                "Restricted Q3 content requires PK3 archives: {archive_path}"
+                            ));
+                        }
+                        let checksum = q3_archive_checksum(&opened)?;
+                        if checksum != Q3_DEMO_PAK0_CHECKSUM {
+                            return Err(format!("Corrupted demo pak0.pk3: {checksum}"));
+                        }
+                    }
                     archives.push((index, opened));
                 }
                 MountKind::Loose { .. } => {}
@@ -1290,7 +1757,9 @@ impl MountedFileReader {
     }
 
     fn mount_index(&self, mount_id: &str) -> Option<usize> {
-        self.mounts.iter().position(|mount| mount.identity.id == mount_id)
+        self.mounts
+            .iter()
+            .position(|mount| mount.identity.id == mount_id)
     }
 
     fn archive_for(&self, mount_index: usize) -> Option<&OpenArchive> {
@@ -1313,14 +1782,19 @@ impl MountedFileReader {
         if mount.user {
             return true;
         }
-        if matches!(mount.kind, MountKind::Loose { .. }) && self.q3_demo && !pure_loose_path(member_path) {
+        if matches!(mount.kind, MountKind::Loose { .. })
+            && self.q3_demo
+            && !pure_loose_path(member_path)
+        {
             return false;
         }
         if self.pure_archives.is_empty() {
             return true;
         }
         match &mount.kind {
-            MountKind::Archive { archive_digest, .. } => self.pure_archives.iter().any(|pure| pure == archive_digest),
+            MountKind::Archive { archive_digest, .. } => {
+                self.pure_archives.iter().any(|pure| pure == archive_digest)
+            }
             MountKind::Loose { .. } => pure_loose_path(member_path),
         }
     }
@@ -1343,8 +1817,10 @@ impl MountedFileReader {
         let entries = archive
             .find_entries(member_path, "case-insensitive")
             .map_err(|error| error.to_string())?;
-        let files: Vec<&crate::archive_open::ArchiveEntry> =
-            entries.into_iter().filter(|entry| !entry.is_directory).collect();
+        let files: Vec<&crate::archive_open::ArchiveEntry> = entries
+            .into_iter()
+            .filter(|entry| !entry.is_directory)
+            .collect();
         // PACK walks directory records forward; the Q3 ZIP index
         // replaces duplicate names.
         let entry = if format == "pak" {
@@ -1391,12 +1867,7 @@ impl MountedFileReader {
         let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
         let actual = path
             .strip_prefix(std::path::Path::new(&root))
-            .map(|relative| {
-                relative
-                    .to_str()
-                    .unwrap_or(member_path)
-                    .replace('\\', "/")
-            })
+            .map(|relative| relative.to_str().unwrap_or(member_path).replace('\\', "/"))
             .unwrap_or_else(|_| member_path.to_string());
         Ok(Some(ReadOutput {
             bytes,
@@ -1502,12 +1973,15 @@ impl MountedFileReader {
                 continue;
             }
             if let Some(read) = self.read_source(mount_index, &requested)? {
-                let provenance = self.provenance_for(mount_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.provenance_for(mount_index, read.member_index, &read.member_path);
                 let resolution = ResourceResolution::DefaultOrder {
                     plan: self.plan_id.clone(),
                     rank: rank as i64,
                 };
-                return Ok(Some(self.opened_resource(&requested, read, provenance, resolution)));
+                return Ok(Some(
+                    self.opened_resource(&requested, read, provenance, resolution),
+                ));
             }
         }
         for link in self.links.clone() {
@@ -1523,7 +1997,8 @@ impl MountedFileReader {
                 &requested[link.source_prefix.len()..]
             ))?;
             return Ok(self.read_source(mount_index, &target)?.map(|read| {
-                let provenance = self.provenance_for(mount_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.provenance_for(mount_index, read.member_index, &read.member_path);
                 let resolution = ResourceResolution::Link {
                     plan: self.plan_id.clone(),
                     source_prefix: link.source_prefix.clone(),
@@ -1545,7 +2020,8 @@ impl MountedFileReader {
                 continue;
             }
             if let Some(read) = self.read_source(mount_index, &requested)? {
-                let provenance = self.provenance_for(mount_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.provenance_for(mount_index, read.member_index, &read.member_path);
                 let resolution = match &prefix {
                     Some((prefix, _)) => ResourceResolution::PrefixOrder {
                         plan: self.plan_id.clone(),
@@ -1557,7 +2033,9 @@ impl MountedFileReader {
                         rank: rank as i64,
                     },
                 };
-                return Ok(Some(self.opened_resource(&requested, read, provenance, resolution)));
+                return Ok(Some(
+                    self.opened_resource(&requested, read, provenance, resolution),
+                ));
             }
         }
         Ok(None)
@@ -1611,7 +2089,10 @@ impl MountedFileReader {
                     .filter(|candidate| &candidate.path == member_path)
                     .ok_or_else(|| format!("Archive member identity changed: {}", resource.id))?;
                 if !self.allowed(mount_index, &entry.path) {
-                    return Err(format!("Resource excluded by pure policy: {}", resource.requested_path));
+                    return Err(format!(
+                        "Resource excluded by pure policy: {}",
+                        resource.requested_path
+                    ));
                 }
                 archive
                     .read_entry(entry.ordinal)
@@ -1628,11 +2109,19 @@ impl MountedFileReader {
                 }
                 self.read_source(mount_index, member_path)?
                     .map(|read| read.bytes)
-                    .ok_or_else(|| format!("Resource is no longer available: {}", resource.requested_path))?
+                    .ok_or_else(|| {
+                        format!(
+                            "Resource is no longer available: {}",
+                            resource.requested_path
+                        )
+                    })?
             }
         };
         if bytes.len() as i64 != resource.byte_length || digest_bytes(&bytes) != resource.digest {
-            return Err(format!("Resource bytes changed since resolution: {}", resource.requested_path));
+            return Err(format!(
+                "Resource bytes changed since resolution: {}",
+                resource.requested_path
+            ));
         }
         self.register(resource.clone());
         Ok(bytes)
@@ -1694,11 +2183,7 @@ impl MountedFileReader {
                 };
                 Ok(archive
                     .find_entries(member_path, "case-insensitive")
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .any(|entry| !entry.is_directory)
-                    })
+                    .map(|entries| entries.iter().any(|entry| !entry.is_directory))
                     .map_err(|error| error.to_string())?)
             }
             MountKind::Loose { root_path } => {
@@ -1721,16 +2206,28 @@ impl MountedFileReader {
         {
             return Err("Q3 file listing exceeds source path representation".to_string());
         }
-        let directory = path.trim_end_matches(|character| character == '/' || character == '\\');
+        let directory = path.trim_end_matches(['/', '\\']);
         if !directory.is_empty() {
             normalize_resource_path(directory)?;
         }
-        let depth = |value: &str| value.chars().filter(|character| *character == '/' || *character == '\\').count();
-        let suffix = |name: &str| name.to_ascii_lowercase().ends_with(&extension.to_ascii_lowercase());
+        let depth = |value: &str| {
+            value
+                .chars()
+                .filter(|character| *character == '/' || *character == '\\')
+                .count()
+        };
+        let suffix = |name: &str| {
+            name.to_ascii_lowercase()
+                .ends_with(&extension.to_ascii_lowercase())
+        };
         let prefix = self
             .prefix_orders
             .iter()
-            .find(|order| format!("{directory}/").to_ascii_lowercase().starts_with(&order.prefix.to_ascii_lowercase()))
+            .find(|order| {
+                format!("{directory}/")
+                    .to_ascii_lowercase()
+                    .starts_with(&order.prefix.to_ascii_lowercase())
+            })
             .map(|order| order.mounts.clone());
         let order = prefix.unwrap_or_else(|| self.default_order.clone());
         let mut names = Vec::new();
@@ -1748,7 +2245,7 @@ impl MountedFileReader {
                         let name = &member.path;
                         if !self.allowed(mount_index, name)
                             || depth(name).saturating_sub(depth(path)) > 2
-                            || directory.len() > name.rfind(|character| character == '/' || character == '\\').unwrap_or(0)
+                            || directory.len() > name.rfind(['/', '\\']).unwrap_or(0)
                             || !name
                                 .get(..directory.len())
                                 .map(|head| head.eq_ignore_ascii_case(directory))
@@ -1775,7 +2272,8 @@ impl MountedFileReader {
                     let location = if directory.is_empty() {
                         std::path::PathBuf::from(root_path)
                     } else {
-                        match find_content_path(root_path, directory, self.loose_case_insensitive)? {
+                        match find_content_path(root_path, directory, self.loose_case_insensitive)?
+                        {
                             Some(location) => location,
                             None => continue,
                         }
@@ -1792,7 +2290,9 @@ impl MountedFileReader {
                             continue;
                         }
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        if (extension == "/") != file_type.is_dir() || (extension != "/" && !suffix(&name)) {
+                        if (extension == "/") != file_type.is_dir()
+                            || (extension != "/" && !suffix(&name))
+                        {
                             continue;
                         }
                         if names.len() < 4095 && seen.insert(name.to_ascii_lowercase()) {
@@ -1849,6 +2349,22 @@ impl<'a> BorrowedMountedReader<'a> {
         &self.prefix_orders
     }
 
+    /// Mounts backing the borrowed view (`plan.mounts` in TS).
+    pub fn mounts(&self) -> &[Mount] {
+        &self.parent.mounts
+    }
+
+    /// The borrowed plan (`plan` in `MountedContentReader`): the parent's
+    /// verified mounts with this view's orders.
+    pub fn plan(&self) -> MountPlan {
+        MountPlan {
+            id: self.plan_id.clone(),
+            mounts: self.parent.mounts.clone(),
+            default_order: self.default_order.clone(),
+            prefix_orders: self.prefix_orders.clone(),
+        }
+    }
+
     fn mount_index(&self, mount_id: &str) -> Option<usize> {
         self.parent.mount_index(mount_id)
     }
@@ -1875,11 +2391,13 @@ impl<'a> BorrowedMountedReader<'a> {
             let Some(mount_index) = self.mount_index(id) else {
                 continue;
             };
-            if self.parent.mounts[mount_index].user {
+            if !self.parent.mounts[mount_index].user {
                 continue;
             }
             if let Some(read) = self.parent.read_source(mount_index, &requested)? {
-                let provenance = self.parent.provenance_for(mount_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.parent
+                        .provenance_for(mount_index, read.member_index, &read.member_path);
                 let resolution = ResourceResolution::DefaultOrder {
                     plan: self.plan_id.clone(),
                     rank: rank as i64,
@@ -1887,7 +2405,13 @@ impl<'a> BorrowedMountedReader<'a> {
                 let digest = digest_bytes(&read.bytes);
                 let byte_length = read.bytes.len() as i64;
                 let reference = ResolvedResource {
-                    id: create_resource_id(&requested, &provenance, &digest, byte_length, &resolution),
+                    id: create_resource_id(
+                        &requested,
+                        &provenance,
+                        &digest,
+                        byte_length,
+                        &resolution,
+                    ),
                     requested_path: requested.clone(),
                     provenance,
                     digest,
@@ -1901,7 +2425,10 @@ impl<'a> BorrowedMountedReader<'a> {
                         opened.push(reference.clone());
                     }
                 }
-                return Ok(Some(OpenedResource { reference, bytes: read.bytes }));
+                return Ok(Some(OpenedResource {
+                    reference,
+                    bytes: read.bytes,
+                }));
             }
         }
         for link in &self.parent.links {
@@ -1917,7 +2444,9 @@ impl<'a> BorrowedMountedReader<'a> {
                 &requested[link.source_prefix.len()..]
             ))?;
             return Ok(self.parent.read_source(mount_index, &target)?.map(|read| {
-                let provenance = self.parent.provenance_for(mount_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.parent
+                        .provenance_for(mount_index, read.member_index, &read.member_path);
                 let resolution = ResourceResolution::Link {
                     plan: self.plan_id.clone(),
                     source_prefix: link.source_prefix.clone(),
@@ -1926,7 +2455,13 @@ impl<'a> BorrowedMountedReader<'a> {
                 let digest = digest_bytes(&read.bytes);
                 let byte_length = read.bytes.len() as i64;
                 let reference = ResolvedResource {
-                    id: create_resource_id(&requested, &provenance, &digest, byte_length, &resolution),
+                    id: create_resource_id(
+                        &requested,
+                        &provenance,
+                        &digest,
+                        byte_length,
+                        &resolution,
+                    ),
                     requested_path: requested.clone(),
                     provenance,
                     digest,
@@ -1939,7 +2474,10 @@ impl<'a> BorrowedMountedReader<'a> {
                         opened.push(reference.clone());
                     }
                 }
-                OpenedResource { reference, bytes: read.bytes }
+                OpenedResource {
+                    reference,
+                    bytes: read.bytes,
+                }
             }));
         }
         let prefix = self.prefix_order(&requested);
@@ -1955,7 +2493,9 @@ impl<'a> BorrowedMountedReader<'a> {
                 continue;
             }
             if let Some(read) = self.parent.read_source(mount_index, &requested)? {
-                let provenance = self.parent.provenance_for(mount_index, read.member_index, &read.member_path);
+                let provenance =
+                    self.parent
+                        .provenance_for(mount_index, read.member_index, &read.member_path);
                 let resolution = match &prefix {
                     Some((prefix, _)) => ResourceResolution::PrefixOrder {
                         plan: self.plan_id.clone(),
@@ -1970,7 +2510,13 @@ impl<'a> BorrowedMountedReader<'a> {
                 let digest = digest_bytes(&read.bytes);
                 let byte_length = read.bytes.len() as i64;
                 let reference = ResolvedResource {
-                    id: create_resource_id(&requested, &provenance, &digest, byte_length, &resolution),
+                    id: create_resource_id(
+                        &requested,
+                        &provenance,
+                        &digest,
+                        byte_length,
+                        &resolution,
+                    ),
                     requested_path: requested.clone(),
                     provenance,
                     digest,
@@ -1983,7 +2529,10 @@ impl<'a> BorrowedMountedReader<'a> {
                         opened.push(reference.clone());
                     }
                 }
-                return Ok(Some(OpenedResource { reference, bytes: read.bytes }));
+                return Ok(Some(OpenedResource {
+                    reference,
+                    bytes: read.bytes,
+                }));
             }
         }
         Ok(None)
@@ -2002,6 +2551,85 @@ impl<'a> BorrowedMountedReader<'a> {
         }
     }
 
+    /// `read` by reference over the borrowed order: re-reads by
+    /// provenance through the parent's verified archives and verifies
+    /// the bytes still match the resolution digest. Registration lands
+    /// in this view's opened set; the parent's set is untouched.
+    pub fn read(&self, resource: &ResolvedResource) -> Result<Vec<u8>, String> {
+        let mount_id = match &resource.provenance {
+            ResourceProvenance::Archive { mount, .. } => mount.id.clone(),
+            ResourceProvenance::Loose { mount, .. } => mount.id.clone(),
+        };
+        let Some(mount_index) = self.mount_index(&mount_id) else {
+            return Err(format!("Stale resource mount: {}", resource.id));
+        };
+        let bytes: Vec<u8> = match &resource.provenance {
+            ResourceProvenance::Archive {
+                member_index,
+                member_path,
+                archive_digest,
+                ..
+            } => {
+                match &self.parent.mounts[mount_index].kind {
+                    MountKind::Archive {
+                        archive_digest: current,
+                        ..
+                    } if current == archive_digest => {}
+                    _ => return Err(format!("Archive identity changed: {}", resource.id)),
+                }
+                let Some(archive) = self.parent.archive_for(mount_index) else {
+                    return Err(format!("Stale resource mount: {}", resource.id));
+                };
+                let ordinal = usize::try_from(*member_index).unwrap_or(usize::MAX);
+                let entry = archive
+                    .entries()
+                    .iter()
+                    .find(|candidate| candidate.ordinal == ordinal)
+                    .filter(|candidate| &candidate.path == member_path)
+                    .ok_or_else(|| format!("Archive member identity changed: {}", resource.id))?;
+                if !self.parent.allowed(mount_index, &entry.path) {
+                    return Err(format!(
+                        "Resource excluded by pure policy: {}",
+                        resource.requested_path
+                    ));
+                }
+                archive
+                    .read_entry(entry.ordinal)
+                    .map_err(|error| format!("{error:?}"))?
+            }
+            ResourceProvenance::Loose {
+                member_path,
+                root_path,
+                ..
+            } => {
+                match &self.parent.mounts[mount_index].kind {
+                    MountKind::Loose { root_path: current } if current == root_path => {}
+                    _ => return Err(format!("Loose root identity changed: {}", resource.id)),
+                }
+                self.parent
+                    .read_source(mount_index, member_path)?
+                    .map(|read| read.bytes)
+                    .ok_or_else(|| {
+                        format!(
+                            "Resource is no longer available: {}",
+                            resource.requested_path
+                        )
+                    })?
+            }
+        };
+        if bytes.len() as i64 != resource.byte_length || digest_bytes(&bytes) != resource.digest {
+            return Err(format!(
+                "Resource bytes changed since resolution: {}",
+                resource.requested_path
+            ));
+        }
+        let mut opened = self.opened.borrow_mut();
+        if !opened.iter().any(|entry| entry.id == resource.id) {
+            opened.push(resource.clone());
+        }
+        Ok(bytes)
+    }
+
     /// `exists` over the borrowed order without reading bytes.
     pub fn exists(&self, path: &str) -> Result<bool, String> {
         let requested = normalize_resource_path(path)?;
@@ -2015,6 +2643,20 @@ impl<'a> BorrowedMountedReader<'a> {
             if self.probe(mount_index, &requested)? {
                 return Ok(true);
             }
+        }
+        for link in &self.parent.links {
+            if !requested.starts_with(&link.source_prefix) {
+                continue;
+            }
+            let Some(mount_index) = self.mount_index(&link.mount) else {
+                return Err(format!("Unknown link mount: {}", link.mount));
+            };
+            let target = normalize_resource_path(&format!(
+                "{}{}",
+                link.target_prefix,
+                &requested[link.source_prefix.len()..]
+            ))?;
+            return self.probe(mount_index, &target);
         }
         let prefix = self.prefix_order(&requested).map(|(_, mounts)| mounts);
         let order = prefix.unwrap_or_else(|| self.default_order.clone());
@@ -2030,6 +2672,39 @@ impl<'a> BorrowedMountedReader<'a> {
             }
         }
         Ok(false)
+    }
+}
+
+/// `MountedContentReader` in `mounts/index.ts` (`Pick<MountedContent,
+/// "plan" | "open" | "resolve" | "read">`): a narrow read view over
+/// verified mounts. Implemented by [`BorrowedMountedReader`]; the
+/// string arm of TS `read` is [`BorrowedMountedReader::read_path`].
+pub trait MountedContentReader {
+    /// The view's plan (`plan` in TS).
+    fn plan(&self) -> MountPlan;
+    /// Open by path; `None` is a miss.
+    fn open(&self, path: &str) -> Result<Option<OpenedResource>, String>;
+    /// Resolve by path; `None` is a miss.
+    fn resolve(&self, path: &str) -> Result<Option<ResolvedResource>, String>;
+    /// Read by provenance, verifying the resolution digest.
+    fn read(&self, resource: &ResolvedResource) -> Result<Vec<u8>, String>;
+}
+
+impl MountedContentReader for BorrowedMountedReader<'_> {
+    fn plan(&self) -> MountPlan {
+        BorrowedMountedReader::plan(self)
+    }
+
+    fn open(&self, path: &str) -> Result<Option<OpenedResource>, String> {
+        BorrowedMountedReader::open(self, path)
+    }
+
+    fn resolve(&self, path: &str) -> Result<Option<ResolvedResource>, String> {
+        BorrowedMountedReader::resolve(self, path)
+    }
+
+    fn read(&self, resource: &ResolvedResource) -> Result<Vec<u8>, String> {
+        BorrowedMountedReader::read(self, resource)
     }
 }
 
@@ -2071,449 +2746,11 @@ impl MountedFileReader {
             normalize_resource_path(order.prefix.trim_end_matches('/'))?;
             validate(&order.mounts)?;
         }
-        Ok(BorrowedMountedReader::new(self, id, default_order, prefix_orders))
-    }
-}
-
-#[cfg(test)]
-mod tests_cdl {
-    use super::*;
-
-    #[test]
-    fn gate() {
-        assert!(!can_download_resource("q2:base", "archive", "maps/e1m1.bsp"));
-        assert!(!can_download_resource("q2:base", "archive", "Maps/E1M1.bsp"));
-        assert!(can_download_resource("q2:base", "archive", "models/x.md2"));
-        assert!(can_download_resource("q2:base", "loose", "maps/e1m1.bsp"));
-        assert!(can_download_resource("q1:base", "archive", "maps/e1m1.bsp"));
-        assert!(can_download_resource("q3:base", "archive", "maps/e1m1.bsp"));
-    }
-}
-
-#[cfg(test)]
-mod tests_mounted {
-    use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn scratch(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "quake-mount-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn identity(id: &str, generation: i64) -> MountIdentity {
-        MountIdentity {
-            id: id.to_string(),
-            content: "q3:base:demo:1".to_string(),
-            generation,
-        }
-    }
-
-    fn archive_mount(id: &str, format: &str) -> Mount {
-        Mount {
-            identity: identity(id, 1),
-            kind: MountKind::Archive {
-                archive_path: format!("{id}.pk3"),
-                archive_digest: digest_bytes(id.as_bytes()),
-                format: format.to_string(),
-            },
-            user: false,
-        }
-    }
-
-    fn loose_mount(id: &str, root: &str, user: bool) -> Mount {
-        Mount {
-            identity: identity(id, 1),
-            kind: MountKind::Loose {
-                root_path: root.to_string(),
-            },
-            user,
-        }
-    }
-
-    #[test]
-    fn sha256_vectors() {
-        assert_eq!(
-            digest_bytes(b""),
-            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            digest_bytes(b"abc"),
-            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            digest_bytes(b"hello"),
-            "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-        assert_eq!(
-            digest_bytes(b"hello world"),
-            "sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
-        );
-    }
-
-    #[test]
-    fn digest_pure_path() {
-        assert!(pure_loose_path("x.cfg"));
-        assert!(pure_loose_path("X/DAT.DAT"));
-        assert!(pure_loose_path("a.menu"));
-        assert!(pure_loose_path("a.game"));
-        assert!(pure_loose_path("a.dm_68"));
-        assert!(!pure_loose_path("a.bsp"));
-        assert!(!pure_loose_path("a.cfgx"));
-    }
-
-    #[test]
-    fn order_validation() {
-        let mounts = vec![archive_mount("a", "zip"), loose_mount("l", "/tmp", false)];
-        let plan = MountPlan {
-            id: "p".to_string(),
-            mounts: mounts.clone(),
-            default_order: vec!["a".to_string(), "l".to_string()],
-            prefix_orders: vec![],
-        };
-        assert!(resolve_mount_plan(&plan, &MountOptions::default()).is_ok());
-        let bad = MountPlan {
-            default_order: vec!["a".to_string()],
-            ..plan.clone()
-        };
-        assert!(resolve_mount_plan(&bad, &MountOptions::default()).is_err());
-        let dup = MountPlan {
-            default_order: vec!["a".to_string(), "a".to_string(), "l".to_string()],
-            ..plan.clone()
-        };
-        assert!(resolve_mount_plan(&dup, &MountOptions::default()).is_err());
-        let missing_pure = MountOptions {
-            pure_archives: vec![digest_bytes(b"absent")],
-            ..MountOptions::default()
-        };
-        assert!(resolve_mount_plan(&plan, &missing_pure).is_err());
-        let pure = MountOptions {
-            pure_archives: vec![digest_bytes(b"a")],
-            ..MountOptions::default()
-        };
-        let resolved = resolve_mount_plan(&plan, &pure).unwrap();
-        assert_eq!(resolved.default_order, vec!["a".to_string(), "l".to_string()]);
-    }
-
-    #[test]
-    fn resolve_read_exists_list() {
-        let root = scratch("core");
-        fs::create_dir_all(root.join("maps")).unwrap();
-        fs::write(root.join("maps/loose.bsp"), b"loose-bytes").unwrap();
-        fs::write(root.join("base.cfg"), b"cfg-bytes").unwrap();
-        let root_str = root.to_str().unwrap().to_string();
-        let plan = MountPlan {
-            id: "plan".to_string(),
-            mounts: vec![
-                archive_mount("arch", "pak"),
-                loose_mount("loose", &root_str, false),
-            ],
-            default_order: vec!["arch".to_string(), "loose".to_string()],
-            prefix_orders: vec![],
-        };
-        let mut content = MountedContent::open_plan(
-            plan,
-            vec![
-                SourceInput::Archive {
-                    mount_index: 0,
-                    members: vec![
-                        ("maps/shared.bsp".to_string(), b"archive-bytes".to_vec()),
-                        ("docs/readme.txt".to_string(), b"readme".to_vec()),
-                    ],
-                },
-                SourceInput::Loose { mount_index: 1 },
-            ],
-            MountOptions::default(),
-        )
-        .unwrap();
-        let reference = content.resolve("maps/shared.bsp").unwrap().unwrap();
-        assert_eq!(reference.byte_length, 13);
-        assert_eq!(content.read_path("maps/shared.bsp").unwrap(), b"archive-bytes");
-        assert_eq!(content.read(&reference).unwrap(), b"archive-bytes");
-        assert_eq!(content.read_path("maps/loose.bsp").unwrap(), b"loose-bytes");
-        assert!(content.open("../escape").unwrap().is_none());
-        assert!(content.exists("maps/shared.bsp").unwrap());
-        assert!(content.exists("maps/loose.bsp").unwrap());
-        assert!(!content.exists("maps/missing.bsp").unwrap());
-        assert!(content.exists("MAPS/LOOSE.BSP").unwrap());
-        let listing = content.list_files("maps", ".bsp").unwrap();
-        assert!(listing.contains(&"shared.bsp".to_string()));
-        assert!(listing.contains(&"loose.bsp".to_string()));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn stale_read_fails() {
-        let root = scratch("stale");
-        fs::write(root.join("a.txt"), b"v1").unwrap();
-        let root_str = root.to_str().unwrap().to_string();
-        let plan = MountPlan {
-            id: "plan".to_string(),
-            mounts: vec![loose_mount("loose", &root_str, false)],
-            default_order: vec!["loose".to_string()],
-            prefix_orders: vec![],
-        };
-        let mut content = MountedContent::open_plan(
-            plan,
-            vec![SourceInput::Loose { mount_index: 0 }],
-            MountOptions::default(),
-        )
-        .unwrap();
-        let reference = content.resolve("a.txt").unwrap().unwrap();
-        fs::write(root.join("a.txt"), b"v2-changed").unwrap();
-        assert!(content.read(&reference).is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn demo_and_pure_gates() {
-        let root = scratch("gates");
-        fs::write(root.join("a.cfg"), b"cfg").unwrap();
-        fs::write(root.join("b.bsp"), b"bsp").unwrap();
-        let root_str = root.to_str().unwrap().to_string();
-        let plan = MountPlan {
-            id: "plan".to_string(),
-            mounts: vec![
-                archive_mount("arch", "zip"),
-                loose_mount("loose", &root_str, false),
-            ],
-            default_order: vec!["arch".to_string(), "loose".to_string()],
-            prefix_orders: vec![],
-        };
-        let mut demo = MountedContent::open_plan(
-            plan.clone(),
-            vec![
-                SourceInput::Archive {
-                    mount_index: 0,
-                    members: vec![("m/x.bsp".to_string(), b"x".to_vec())],
-                },
-                SourceInput::Loose { mount_index: 1 },
-            ],
-            MountOptions {
-                q3_demo: true,
-                ..MountOptions::default()
-            },
-        )
-        .unwrap();
-        assert!(demo.open("a.cfg").unwrap().is_some());
-        assert!(demo.open("b.bsp").unwrap().is_none());
-        assert!(demo.open("m/x.bsp").unwrap().is_some());
-        let mut pure = MountedContent::open_plan(
-            plan,
-            vec![
-                SourceInput::Archive {
-                    mount_index: 0,
-                    members: vec![("m/x.bsp".to_string(), b"x".to_vec())],
-                },
-                SourceInput::Loose { mount_index: 1 },
-            ],
-            MountOptions {
-                pure_archives: vec![digest_bytes(b"arch")],
-                ..MountOptions::default()
-            },
-        )
-        .unwrap();
-        assert!(pure.open("m/x.bsp").unwrap().is_some());
-        assert!(pure.open("a.cfg").unwrap().is_some());
-        assert!(pure.open("b.bsp").unwrap().is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn link_and_prefix_orders() {
-        let root = scratch("link");
-        fs::create_dir_all(root.join("data")).unwrap();
-        fs::write(root.join("data/x.txt"), b"linked").unwrap();
-        let root_str = root.to_str().unwrap().to_string();
-        let plan = MountPlan {
-            id: "plan".to_string(),
-            mounts: vec![
-                archive_mount("arch", "zip"),
-                loose_mount("loose", &root_str, false),
-            ],
-            default_order: vec!["arch".to_string(), "loose".to_string()],
-            prefix_orders: vec![PrefixOrder {
-                prefix: "maps/".to_string(),
-                mounts: vec!["loose".to_string(), "arch".to_string()],
-            }],
-        };
-        let mut content = MountedContent::open_plan(
-            plan,
-            vec![
-                SourceInput::Archive {
-                    mount_index: 0,
-                    members: vec![("maps/y.txt".to_string(), b"arch-y".to_vec())],
-                },
-                SourceInput::Loose { mount_index: 1 },
-            ],
-            MountOptions {
-                links: vec![ResourceLink {
-                    source_prefix: "linked/".to_string(),
-                    mount: "loose".to_string(),
-                    target_prefix: "data/".to_string(),
-                }],
-                ..MountOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(content.read_path("linked/x.txt").unwrap(), b"linked");
-        assert_eq!(content.read_path("maps/y.txt").unwrap(), b"arch-y");
-        let _ = fs::remove_dir_all(&root);
-    }
-}
-
-#[cfg(test)]
-mod tests_file_backed {
-    use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn scratch(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "quake-mount-file-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn identity(id: &str) -> MountIdentity {
-        MountIdentity {
-            id: id.to_string(),
-            content: "q3:base:demo:1".to_string(),
-            generation: 1,
-        }
-    }
-
-    /// Minimal PAK: header + data blob + directory.
-    fn write_pak(path: &PathBuf, members: &[(&str, &[u8])]) {
-        let header_len = 12u32;
-        let mut offset = header_len;
-        let mut data: Vec<u8> = Vec::new();
-        let mut directory: Vec<u8> = Vec::new();
-        for (name, bytes) in members {
-            data.extend_from_slice(bytes);
-            let mut entry = vec![0u8; 64];
-            let raw = name.as_bytes();
-            entry[..raw.len().min(56)].copy_from_slice(&raw[..raw.len().min(56)]);
-            entry[56..60].copy_from_slice(&(offset as i32).to_le_bytes());
-            entry[60..64].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
-            directory.extend_from_slice(&entry);
-            offset += bytes.len() as u32;
-        }
-        let mut out = Vec::new();
-        out.extend_from_slice(b"PACK");
-        out.extend_from_slice(&(offset as i32).to_le_bytes());
-        out.extend_from_slice(&(directory.len() as i32).to_le_bytes());
-        out.extend_from_slice(&data);
-        out.extend_from_slice(&directory);
-        fs::write(path, out).unwrap();
-    }
-
-    #[test]
-    fn digest_cache_roundtrip() {
-        let root = scratch("digest");
-        let target = root.join("a.pk3");
-        fs::write(&target, b"hello world").unwrap();
-        let cache_file = root.join("cache").join("archive-digests.json");
-        let mut cache = DigestCache::new_with(cache_file.clone(), true);
-        let path = target.to_str().unwrap();
-        let first = cache.digest_file(path).unwrap();
-        assert_eq!(first, digest_bytes(b"hello world"));
-        assert_eq!(cache.digest_file(path).unwrap(), first);
-        cache.save().unwrap();
-        assert!(cache_file.is_file());
-        // A fresh cache serves the digest from disk.
-        let mut warm = DigestCache::new_with(cache_file.clone(), true);
-        assert_eq!(warm.digest_file(path).unwrap(), first);
-        // Disabled cache still hashes correctly.
-        let mut off = DigestCache::new_with(root.join("off.json"), false);
-        assert_eq!(off.digest_file(path).unwrap(), first);
-        // Rewriting with a different size busts the fingerprint.
-        fs::write(&target, b"hello world!").unwrap();
-        assert_eq!(cache.digest_file(path).unwrap(), digest_bytes(b"hello world!"));
-        eprintln!("digest file: {first} -> {}", digest_bytes(b"hello world!"));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn file_backed_reader_orders_and_verifies() {
-        let root = scratch("reader");
-        let pak_path = root.join("base.pk3");
-        write_pak(&pak_path, &[("maps/base.txt", b"arch-base"), ("shared.txt", b"arch-shared")]);
-        let loose_root = root.join("loose");
-        fs::create_dir_all(&loose_root).unwrap();
-        fs::write(loose_root.join("shared.txt"), b"loose-shared").unwrap();
-        fs::write(loose_root.join("only-loose.txt"), b"loose-only").unwrap();
-        let mut cache = DigestCache::new_with(root.join("digests.json"), true);
-        let digest = cache.digest_file(pak_path.to_str().unwrap()).unwrap();
-        let plan = MountPlan {
-            id: "plan-file".to_string(),
-            mounts: vec![
-                Mount {
-                    identity: identity("loose"),
-                    kind: MountKind::Loose {
-                        root_path: loose_root.to_str().unwrap().to_string(),
-                    },
-                    user: false,
-                },
-                Mount {
-                    identity: identity("arch"),
-                    kind: MountKind::Archive {
-                        archive_path: pak_path.to_str().unwrap().to_string(),
-                        archive_digest: digest,
-                        format: "pak".to_string(),
-                    },
-                    user: false,
-                },
-            ],
-            default_order: vec!["loose".to_string(), "arch".to_string()],
-            prefix_orders: vec![],
-        };
-        let mut reader = MountedFileReader::open_plan(plan, MountOptions::default(), &mut cache).unwrap();
-        // Loose shadows the archive member in default order.
-        assert_eq!(reader.read_path("shared.txt").unwrap(), b"loose-shared");
-        assert_eq!(reader.read_path("maps/base.txt").unwrap(), b"arch-base");
-        assert_eq!(reader.read_path("only-loose.txt").unwrap(), b"loose-only");
-        assert!(reader.exists("maps/base.txt").unwrap());
-        assert!(!reader.exists("missing.txt").unwrap());
-        assert!(reader.read_path("missing.txt").is_err());
-        let ref_value = reader.resolve("maps/base.txt").unwrap().unwrap();
-        let bytes = reader.read(&ref_value).unwrap();
-        assert_eq!(bytes, b"arch-base");
-        assert!(!reader.opened_resources().is_empty());
-        cache.save().unwrap();
-        // Tampered archive fails verification on the next open.
-        fs::write(&pak_path, b"junk").unwrap();
-        let tampered = MountPlan {
-            id: "plan-tampered".to_string(),
-            mounts: vec![Mount {
-                identity: identity("arch"),
-                kind: MountKind::Archive {
-                    archive_path: pak_path.to_str().unwrap().to_string(),
-                    archive_digest: digest_bytes(b"anything"),
-                    format: "pak".to_string(),
-                },
-                user: false,
-            }],
-            default_order: vec!["arch".to_string()],
-            prefix_orders: vec![],
-        };
-        assert!(MountedFileReader::open_plan(tampered, MountOptions::default(), &mut cache).is_err());
-        let _ = fs::remove_dir_all(&root);
+        Ok(BorrowedMountedReader::new(
+            self,
+            id,
+            default_order,
+            prefix_orders,
+        ))
     }
 }

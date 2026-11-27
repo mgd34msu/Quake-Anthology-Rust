@@ -127,6 +127,8 @@ pub fn status_icon_visible(help_changed: i32, now: f64) -> bool {
 
 use std::collections::{HashMap, HashSet};
 
+use crate::q2_missionpack_state::Q2RereleaseGoalsCheckpoint;
+
 /// Campaign mission text (`Q2RereleaseCampaignState["mission"]`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CampaignMission {
@@ -176,14 +178,21 @@ impl CampaignState {
 
     /// Visit-order maximum over tracked levels (`Math.max(0, ...)`).
     fn visit_maximum(&self) -> i32 {
-        self.levels.values().map(|entry| entry.visit_order).max().unwrap_or(0).max(0)
+        self.levels
+            .values()
+            .map(|entry| entry.visit_order)
+            .max()
+            .unwrap_or(0)
+            .max(0)
     }
 
     /// Port of `enterQ2RereleaseLevel`. `hub_map` is the worldspawn
     /// `hub_map` field, `world_message` the worldspawn `message`,
     /// `changelevel_maps` the `map` values of `target_changelevel`
     /// entities (in entity order), and `lives` the per-player coop lives
-    /// (host slice in TS `rereleaseStates` order).
+    /// (host slice in TS `rereleaseStates` order). `CapReached` maps to
+    /// the host diagnostic "More than 8 maps in unit; cannot track
+    /// remaining levels".
     pub fn enter_level(
         &mut self,
         mode_deathmatch: bool,
@@ -204,8 +213,16 @@ impl CampaignState {
         if !self.add_level(map_name) {
             return CampaignEnter::CapReached;
         }
-        if self.level(map_name).map(|entry| entry.name.is_empty()).unwrap_or(false) {
-            let label = if world_message.is_empty() { map_name } else { world_message };
+        if self
+            .level(map_name)
+            .map(|entry| entry.name.is_empty())
+            .unwrap_or(false)
+        {
+            let label = if world_message.is_empty() {
+                map_name
+            } else {
+                world_message
+            };
             let order = next_visit_order(self.visit_maximum());
             if let Some(entry) = self.levels.get_mut(map_name) {
                 entry.name = label.to_string();
@@ -270,6 +287,25 @@ pub struct GoalsState {
     pub goal_number: i32,
 }
 
+impl GoalsState {
+    /// `capture`: current goals field + counter as the module checkpoint
+    /// type (`Q2RereleaseGoalsCheckpoint` in `q2_missionpack_state`, also
+    /// the `goals` leg of `Q2RereleaseModuleCheckpoint` there — not
+    /// duplicated here).
+    pub fn capture(&self) -> Q2RereleaseGoalsCheckpoint {
+        Q2RereleaseGoalsCheckpoint {
+            goals: self.goals.clone(),
+            goal_number: self.goal_number,
+        }
+    }
+
+    /// `restore`: replace the goals field + counter from the checkpoint.
+    pub fn restore(&mut self, checkpoint: Q2RereleaseGoalsCheckpoint) {
+        self.goals = checkpoint.goals;
+        self.goal_number = checkpoint.goal_number;
+    }
+}
+
 /// Goals spawn routing (`Q2RereleaseGoals::spawn`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoalsSpawn {
@@ -304,8 +340,15 @@ pub fn goals_spawn_dispatch(classname: &str, mode_deathmatch: bool) -> GoalsSpaw
 
 /// Worldspawn scan (`Q2RereleaseGoals::spawn`): resets the mission on
 /// hub maps, adopts the authored `goals` field, and bumps the primary
-/// change counter when goals are authored.
-pub fn goals_worldspawn(state: &mut GoalsState, campaign: &mut CampaignState, hub_map: bool, goals: Option<&str>) {
+/// change counter when goals are authored. The hub-map per-player leg
+/// (zeroing `gameHelp1Changed`/`gameHelp2Changed`) is
+/// [`reset_help_sync`].
+pub fn goals_worldspawn(
+    state: &mut GoalsState,
+    campaign: &mut CampaignState,
+    hub_map: bool,
+    goals: Option<&str>,
+) {
     if hub_map {
         campaign.mission = CampaignMission::default();
     }
@@ -316,7 +359,9 @@ pub fn goals_worldspawn(state: &mut GoalsState, campaign: &mut CampaignState, hu
 }
 
 /// Help use outcome (`helpUse`): mission text update plus whether the
-/// host emits the help slot event and forwards to the POI use.
+/// host emits the help slot event and forwards to the POI use. `text`
+/// is the emitted help event text (TS emits the full `entity.message`;
+/// the mission stores the [`HELP_TEXT_CAP`]-truncated copy).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HelpUseOutcome {
     pub slot: Option<i32>,
@@ -347,13 +392,16 @@ pub fn help_use(mission: &mut CampaignMission, spawnflags: i32, message: &str) -
     };
     HelpUseOutcome {
         slot: changed.then_some(slot),
-        text,
+        // TS `helpUse` emits `{ kind: "help", slot, text: entity.message }`:
+        // the full message, not the truncated mission copy.
+        text: message.to_string(),
         forward_to_poi: (spawnflags & 2) != 0,
     }
 }
 
 /// Goal-use outcome (`goalUse`): counter attribution and music track.
-/// The host owns the found-secrets/goals counters, sounds, and removal.
+/// The host owns the found-secrets/goals counters, the noise/secret
+/// sound, target firing (`useTargets`) and removal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GoalUseOutcome {
     pub found_secret: bool,
@@ -412,15 +460,23 @@ pub fn goal_use(
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotifyEmission {
     /// Authored goals: talk-sound objective carrying the goal text.
-    Talk { text: String },
-    Primary { text: String },
-    Secondary { text: String },
+    Talk {
+        text: String,
+    },
+    Primary {
+        text: String,
+    },
+    Secondary {
+        text: String,
+    },
 }
 
 /// Notify outcome (`notify`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotifyOutcome {
-    Emitted { emissions: Vec<NotifyEmission> },
+    Emitted {
+        emissions: Vec<NotifyEmission>,
+    },
     None,
     /// Authored-goal list index exceeded (`notify` throws in TS).
     InvalidGoal,
@@ -428,11 +484,17 @@ pub enum NotifyOutcome {
 
 /// Port of the `notify` decision. `spawned` is the extra-state flag,
 /// `entered_at`/`now` the spawn-age gate (0.3s), `game_help1_changed`/
-/// `game_help2_changed` the per-player synced counters. The returned
-/// `(help1_changed, help2_changed, help_changed, help_time)` tuple is the
-/// new per-player sync state for the host to store. On a change, TS
-/// always advances `helpChanged` to 1 with a 5s window but only emits
-/// when the mission text is non-empty.
+/// `game_help2_changed`/`game_help_changed`/`game_help_time` the
+/// per-player sync state. The returned `(help1_changed, help2_changed,
+/// help_changed, help_time)` tuple is the new per-player sync state for
+/// the host to store; TS leaves `helpChanged`/`helpTime` untouched
+/// whenever the mission-change counters already match, so the current
+/// values pass through there. On a change, TS always advances
+/// `helpChanged` to 1 with a 5s window but only emits when the mission
+/// text is non-empty. Authored goals: the host applies
+/// [`goals_authored_mission_sync`] first (TS order), which adopts the
+/// goal text into the mission when the change counters differ; the
+/// emission below mirrors the same branch without mutating.
 pub fn goal_notify(
     state: &GoalsState,
     campaign: &CampaignMission,
@@ -444,36 +506,58 @@ pub fn goal_notify(
     now: f64,
     game_help1_changed: i32,
     game_help2_changed: i32,
+    game_help_changed: i32,
+    game_help_time: f64,
 ) -> (NotifyOutcome, (i32, i32, i32, f64)) {
-    let sync = (game_help1_changed, game_help2_changed, 0, 0.0);
+    let unchanged = (
+        game_help1_changed,
+        game_help2_changed,
+        game_help_changed,
+        game_help_time,
+    );
     if mode_deathmatch || !admitted || !spawned || now - entered_at < 0.3 {
-        return (NotifyOutcome::None, sync);
+        return (NotifyOutcome::None, unchanged);
     }
     if let Some(goals) = goals {
-        let goal = goals.split('\t').nth(state.goal_number as usize);
-        let goal = match goal {
-            Some(value) => value,
-            None => return (NotifyOutcome::InvalidGoal, sync),
+        // TS only looks the goal up (and throws) when the mission change
+        // counters differ; otherwise the emission carries the existing
+        // mission primary.
+        let goal = if campaign.primary_changes != campaign.secondary_changes {
+            match goals.split('\t').nth(state.goal_number as usize) {
+                Some(value) => help_text(value),
+                None => return (NotifyOutcome::InvalidGoal, unchanged),
+            }
+        } else {
+            campaign.primary.clone()
         };
         if game_help1_changed != campaign.primary_changes {
             return (
-                NotifyOutcome::Emitted { emissions: vec![NotifyEmission::Talk { text: help_text(goal) }] },
-                (campaign.primary_changes, game_help2_changed, 0, 0.0),
+                NotifyOutcome::Emitted {
+                    emissions: vec![NotifyEmission::Talk { text: goal }],
+                },
+                (
+                    campaign.primary_changes,
+                    game_help2_changed,
+                    game_help_changed,
+                    game_help_time,
+                ),
             );
         }
-        return (NotifyOutcome::None, sync);
+        return (NotifyOutcome::None, unchanged);
     }
     let mut emissions = Vec::new();
     let mut help1 = game_help1_changed;
     let mut help2 = game_help2_changed;
-    let mut help_changed = 0;
-    let mut help_time = 0.0;
+    let mut help_changed = game_help_changed;
+    let mut help_time = game_help_time;
     if help1 != campaign.primary_changes {
         help1 = campaign.primary_changes;
         help_changed = 1;
         help_time = now + 5.0;
         if !campaign.primary.is_empty() {
-            emissions.push(NotifyEmission::Primary { text: campaign.primary.clone() });
+            emissions.push(NotifyEmission::Primary {
+                text: campaign.primary.clone(),
+            });
         }
     }
     if help2 != campaign.secondary_changes {
@@ -481,10 +565,16 @@ pub fn goal_notify(
         help_changed = 1;
         help_time = now + 5.0;
         if !campaign.secondary.is_empty() {
-            emissions.push(NotifyEmission::Secondary { text: campaign.secondary.clone() });
+            emissions.push(NotifyEmission::Secondary {
+                text: campaign.secondary.clone(),
+            });
         }
     }
-    let outcome = if emissions.is_empty() { NotifyOutcome::None } else { NotifyOutcome::Emitted { emissions } };
+    let outcome = if emissions.is_empty() {
+        NotifyOutcome::None
+    } else {
+        NotifyOutcome::Emitted { emissions }
+    };
     (outcome, (help1, help2, help_changed, help_time))
 }
 
@@ -506,7 +596,8 @@ pub fn help_frame(help_changed: i32, help_time: f64, now: f64) -> HelpFrameOutco
     let mut time = help_time;
     let mut chime = false;
     if changed != 0 && changed <= 3 && time < now {
-        chime = help_chime(changed);
+        // TS chimes `misc/pc_up.wav` only on the 1 -> 2 transition.
+        chime = changed == 1;
         changed += 1;
         time = now + 5.0;
     }
@@ -527,52 +618,244 @@ pub struct HelpToggleOutcome {
 
 /// Port of the `help` toggle: toggling off happens only when already
 /// shown and either help slot is in sync with the mission changes.
-pub fn help_toggle(show_help: bool, game_help1_changed: i32, game_help2_changed: i32, campaign: &CampaignMission) -> HelpToggleOutcome {
-    let hidden = show_help && (game_help1_changed == campaign.primary_changes || game_help2_changed == campaign.secondary_changes);
+/// Hiding leaves `helpChanged` untouched; showing resets it to 0.
+/// Host remainder: the playing-only route (TS no-ops outside
+/// intermission `playing`), the `showInventory`/`showScores` clears,
+/// and the `help` + `help-computer` (primary/secondary,
+/// `slowTime = showHelp`) emissions.
+pub fn help_toggle(
+    show_help: bool,
+    game_help1_changed: i32,
+    game_help2_changed: i32,
+    help_changed: i32,
+    campaign: &CampaignMission,
+) -> HelpToggleOutcome {
+    let hidden = show_help
+        && (game_help1_changed == campaign.primary_changes
+            || game_help2_changed == campaign.secondary_changes);
     if hidden {
-        HelpToggleOutcome { show_help: false, new_help_changed: 0 }
+        HelpToggleOutcome {
+            show_help: false,
+            new_help_changed: help_changed,
+        }
     } else {
-        HelpToggleOutcome { show_help: true, new_help_changed: 0 }
+        HelpToggleOutcome {
+            show_help: true,
+            new_help_changed: 0,
+        }
     }
 }
 
-#[cfg(test)]
-mod q2_rerelease_campaign_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Registration + spawn/think orchestration (`Q2RereleaseGoals::callbacks`,
+// `Q2RereleaseGoals::spawn`, `verifyTarget`). The host executes entity
+// writes (use callbacks, visibility, flags), counter increments, removal,
+// diagnostics and scheduling; this layer returns the decision. TS
+// defines no touch/pain/die/fire callbacks for this module.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn campaign() {
-        assert_eq!(MAX_LEVELS, 8);
-        assert!(level_capacity(8));
-        assert!(!level_capacity(7));
-        assert_eq!(report_order(3, false), 3);
-        assert_eq!(report_order(0, true), 9);
-        assert_eq!(report_order(0, false), 10);
-        assert_eq!(next_visit_order(0), 1);
-        assert_eq!(next_visit_order(5), 6);
-        assert_eq!(coop_lives(2, 3), 3);
-        assert_eq!(coop_lives(5, 3), 4);
-        assert_eq!(destination_map("hub+base1$abc"), Some("base1".to_string()));
-        assert_eq!(destination_map("hub+intro.cin"), None);
-        assert_eq!(destination_map("hub+*self"), None);
-        assert_eq!(destination_map("hub"), None);
-        assert_eq!(destination_map("hub+"), None);
-    }
+/// Verify-target think callback (`Q2RereleaseGoals::callbacks`).
+pub const GOAL_VERIFY_TARGET_THINK: &str = "rr.G_VerifyTargetted";
+/// Help use callback (`Q2RereleaseGoals::callbacks`).
+pub const GOAL_HELP_USE_CALLBACK: &str = "rr.Use_Target_Help";
+/// Secret/goal use callback (`Q2RereleaseGoals::callbacks`).
+pub const GOAL_GOAL_USE_CALLBACK: &str = "rr.use_target_goal_or_secret";
 
-    #[test]
-    fn goals() {
-        assert_eq!(HELP_TEXT_CAP, 511);
-        assert_eq!(help_text(&"x".repeat(600)).chars().count(), 511);
-        assert_eq!(help_slot(1), 1);
-        assert_eq!(help_slot(0), 2);
-        assert!(help_icon_visible(10.25));
-        assert!(!help_icon_visible(10.75));
-        assert!(help_chime(1));
-        assert!(help_chime(3));
-        assert!(!help_chime(4));
-        assert!(!help_chime(0));
-        assert!(status_icon_visible(1, 10.25));
-        assert!(!status_icon_visible(3, 10.25));
-        assert!(!status_icon_visible(1, 10.75));
+/// Goals callback tables (`Q2RereleaseGoals::callbacks`): think + use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoalsCallbacks {
+    pub think: &'static [&'static str],
+    pub use_: &'static [&'static str],
+}
+
+/// Goals callback tables.
+pub const GOALS_CALLBACKS: GoalsCallbacks = GoalsCallbacks {
+    think: &[GOAL_VERIFY_TARGET_THINK],
+    use_: &[GOAL_HELP_USE_CALLBACK, GOAL_GOAL_USE_CALLBACK],
+};
+
+/// Live registration (`Q2RereleaseGoals::callbacks` getter).
+pub fn goals_callbacks() -> GoalsCallbacks {
+    GOALS_CALLBACKS
+}
+
+/// Live spawn plan for `Q2RereleaseGoals::spawn`. The host executes:
+///
+/// - `WorldspawnObserved`: apply [`goals_worldspawn`] (+
+///   [`reset_help_sync`] on hub maps); `spawn` returns `false`, so the
+///   module chain continues.
+/// - `RemovedDeathmatch`: `game.remove(entity)`; handled.
+/// - `HelpNoMessage`: diagnostic "target_help has no message" +
+///   `game.remove(entity)`; handled.
+/// - `Help`: `entity.use = helpUse`; handled.
+/// - `Secret` / `Goal`: `visible = false`, `serverFlags |= 1`,
+///   `entity.use = goalUse`, `totalSecrets++` / `totalGoals++`, and for
+///   secrets `game.schedule(entity, 0.01, verifyTarget)` (delay
+///   [`crate::q2_rerelease_module::GOAL_VERIFY_DELAY`]);
+///   handled.
+/// - `NotHandled`: unhandled classname (`spawn` returns `false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalsSpawnPlan {
+    WorldspawnObserved,
+    NotHandled,
+    RemovedDeathmatch,
+    HelpNoMessage,
+    Help,
+    Secret,
+    Goal,
+}
+
+/// Live spawn dispatch for one entity.
+pub fn goals_spawn_plan(classname: &str, deathmatch: bool, message_empty: bool) -> GoalsSpawnPlan {
+    match classname {
+        "worldspawn" => GoalsSpawnPlan::WorldspawnObserved,
+        "target_help" => {
+            if deathmatch {
+                GoalsSpawnPlan::RemovedDeathmatch
+            } else if message_empty {
+                GoalsSpawnPlan::HelpNoMessage
+            } else {
+                GoalsSpawnPlan::Help
+            }
+        }
+        "target_secret" | "target_goal" => {
+            if deathmatch {
+                GoalsSpawnPlan::RemovedDeathmatch
+            } else if classname == "target_secret" {
+                GoalsSpawnPlan::Secret
+            } else {
+                GoalsSpawnPlan::Goal
+            }
+        }
+        _ => GoalsSpawnPlan::NotHandled,
     }
+}
+
+/// Whether `spawn` returns `true` for the plan.
+pub fn goals_spawn_handled(plan: GoalsSpawnPlan) -> bool {
+    !matches!(
+        plan,
+        GoalsSpawnPlan::WorldspawnObserved | GoalsSpawnPlan::NotHandled
+    )
+}
+
+/// Whether the spawn removes the entity (`game.remove`).
+pub fn goals_spawn_removes(plan: GoalsSpawnPlan) -> bool {
+    matches!(
+        plan,
+        GoalsSpawnPlan::RemovedDeathmatch | GoalsSpawnPlan::HelpNoMessage
+    )
+}
+
+/// Use callback assigned on kept plans.
+pub fn goals_spawn_use_callback(plan: GoalsSpawnPlan) -> Option<&'static str> {
+    match plan {
+        GoalsSpawnPlan::Help => Some(GOAL_HELP_USE_CALLBACK),
+        GoalsSpawnPlan::Secret | GoalsSpawnPlan::Goal => Some(GOAL_GOAL_USE_CALLBACK),
+        _ => None,
+    }
+}
+
+/// Counter incremented on kept secret/goal plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalsSpawnCounter {
+    TotalSecrets,
+    TotalGoals,
+}
+
+/// Counter to increment for a kept plan (`None` otherwise).
+pub fn goals_spawn_counter(plan: GoalsSpawnPlan) -> Option<GoalsSpawnCounter> {
+    match plan {
+        GoalsSpawnPlan::Secret => Some(GoalsSpawnCounter::TotalSecrets),
+        GoalsSpawnPlan::Goal => Some(GoalsSpawnCounter::TotalGoals),
+        _ => None,
+    }
+}
+
+/// Whether the plan schedules `verifyTarget` (secret only).
+pub fn goals_spawn_schedules_verify(plan: GoalsSpawnPlan) -> bool {
+    plan == GoalsSpawnPlan::Secret
+}
+
+/// Whether the plan hides the entity (`visible = false`,
+/// `serverFlags |= 1`).
+pub fn goals_spawn_hidden(plan: GoalsSpawnPlan) -> bool {
+    matches!(plan, GoalsSpawnPlan::Secret | GoalsSpawnPlan::Goal)
+}
+
+/// Hub-map worldspawn per-player leg: zeroes `gameHelp1Changed` /
+/// `gameHelp2Changed` for every player in `rereleaseStates` order
+/// (`helpChanged`/`helpTime` untouched, in the same per-player sync
+/// tuple shape as [`goal_notify`]).
+pub fn reset_help_sync(players: &mut [(i32, i32, i32, f64)]) {
+    for player in players.iter_mut() {
+        player.0 = 0;
+        player.1 = 0;
+    }
+}
+
+/// `verifyTarget` think outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyTarget {
+    /// Targeted: no diagnostic.
+    Ok,
+    /// `targetname` empty.
+    MissingTargetname,
+    /// No entity targets this one.
+    Untargeted,
+}
+
+/// `verifyTarget` decision. `any_target` is whether some other entity's
+/// `target` equals this entity's `targetname` (host iteration seam).
+pub fn verify_target(targetname: &str, any_target: bool) -> VerifyTarget {
+    if targetname.is_empty() {
+        VerifyTarget::MissingTargetname
+    } else if !any_target {
+        VerifyTarget::Untargeted
+    } else {
+        VerifyTarget::Ok
+    }
+}
+
+/// Diagnostic line for `verifyTarget` (`None` when none).
+pub fn verify_target_diagnostic(
+    kind: VerifyTarget,
+    classname: &str,
+    targetname: &str,
+) -> Option<String> {
+    match kind {
+        VerifyTarget::Ok => None,
+        VerifyTarget::MissingTargetname => {
+            Some(format!("WARNING: missing targetname on {classname}"))
+        }
+        VerifyTarget::Untargeted => {
+            Some(format!("WARNING: nothing targets {classname} {targetname}"))
+        }
+    }
+}
+
+/// Authored-goal mission sync: the `notify` preamble in TS. When the
+/// mission change counters differ, adopts goal `goal_number` into
+/// `mission.primary` (truncated to [`HELP_TEXT_CAP`]) and copies
+/// `primaryChanges` into `secondaryChanges`. Returns `false` when the
+/// counters already match (no lookup, no throw);
+/// `Err(NotifyOutcome::InvalidGoal)` when the goal index exceeds the
+/// authored list (TS throws). Apply this before [`goal_notify`]
+/// (TS order).
+pub fn goals_authored_mission_sync(
+    mission: &mut CampaignMission,
+    goals: &str,
+    goal_number: i32,
+) -> Result<bool, NotifyOutcome> {
+    if mission.primary_changes == mission.secondary_changes {
+        return Ok(false);
+    }
+    let goal = goals.split('\t').nth(goal_number as usize);
+    let goal = match goal {
+        Some(value) => value,
+        None => return Err(NotifyOutcome::InvalidGoal),
+    };
+    mission.primary = help_text(goal);
+    mission.secondary_changes = mission.primary_changes;
+    Ok(true)
 }

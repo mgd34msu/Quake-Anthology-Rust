@@ -25,8 +25,8 @@ use crate::submissions::{
     CullMode, DrawBatch, Rect, RenderOperation, RenderState, RenderVertex, TextureBinding,
 };
 use crate::triangle_kernel::{
-    clamp, color_word, run_triangle_rows, texture_has_alpha, Blending, BoundTexture, Framebuffer,
-    Sample, TexturePlaneDerivative, TriangleSetup,
+    clamp, color_word, run_triangle_batch_parallel, run_triangle_rows, texture_has_alpha, Blending,
+    BoundTexture, Framebuffer, Sample, TexturePlaneDerivative, TriangleSetup,
 };
 use quake_contracts::math::{Mat4, Vec2, Vec3, Vec4};
 use std::rc::Rc;
@@ -234,12 +234,54 @@ fn narrow4(values: [f64; 4]) -> Vec4 {
     }
 }
 
-/// `clipPolygon` in `render/cpu/rasterizer.ts` (six indexed planes plus
-/// an optional portal plane, homogeneous-origin filter last).
-fn clip_polygon(vertices: &[CpuVertex], extra_plane: Option<Vec4>) -> Vec<CpuVertex> {
-    let mut polygon = vertices.to_vec();
+/// Stack-allocated polygon clip result (at most 3 + 7 = 10 vertices for a triangle
+/// clipped by 6 frustum planes + 1 portal plane) — zero heap allocations on hot paths (Item 9).
+struct ClippedPoly {
+    verts: [CpuVertex; 16],
+    len: usize,
+}
+
+impl ClippedPoly {
+    #[inline]
+    fn as_slice(&self) -> &[CpuVertex] {
+        &self.verts[..self.len]
+    }
+}
+
+/// Zero-allocation stack-based `clipPolygon` with fast trivial-accept check.
+fn clip_polygon_stack(vertices: &[CpuVertex], extra_plane: Option<Vec4>) -> ClippedPoly {
+    let mut out = ClippedPoly {
+        verts: [vertices[0]; 16],
+        len: 0,
+    };
+    // Fast trivial-accept: ~90% of triangles are strictly inside all 6 clip planes.
+    if extra_plane.is_none() && vertices.len() <= 16 {
+        let mut all_inside = true;
+        for v in vertices {
+            let p = v.position;
+            let w = p.w as f64;
+            if !(w > 0.0
+                && (p.x as f64).abs() <= w
+                && (p.y as f64).abs() <= w
+                && (p.z as f64).abs() <= w
+                && w <= f64::MAX / 4.0)
+            {
+                all_inside = false;
+                break;
+            }
+        }
+        if all_inside {
+            out.verts[..vertices.len()].copy_from_slice(vertices);
+            out.len = vertices.len();
+            return out;
+        }
+    }
+    let mut cur = [vertices[0]; 16];
+    let mut cur_len = vertices.len().min(16);
+    cur[..cur_len].copy_from_slice(&vertices[..cur_len]);
+
     let mut magnitude = 0.0f64;
-    for vertex in &polygon {
+    for vertex in &cur[..cur_len] {
         let p = vertex.position;
         magnitude = magnitude
             .max((p.x as f64).abs())
@@ -248,62 +290,91 @@ fn clip_polygon(vertices: &[CpuVertex], extra_plane: Option<Vec4>) -> Vec<CpuVer
             .max((p.w as f64).abs());
     }
     if magnitude > f64::MAX / 4.0 {
-        polygon = polygon
-            .iter()
-            .map(|vertex| {
-                let mut scaled = *vertex;
-                scaled.position = narrow4([
-                    (vertex.position.x as f64) / magnitude,
-                    (vertex.position.y as f64) / magnitude,
-                    (vertex.position.z as f64) / magnitude,
-                    (vertex.position.w as f64) / magnitude,
-                ]);
-                scaled
-            })
-            .collect();
-    }
-    let clip_one = |polygon: Vec<CpuVertex>, plane: ClipPlane| -> Vec<CpuVertex> {
-        let distances: Vec<f64> = polygon.iter().map(|v| plane_distance(v, plane)).collect();
-        if distances.iter().all(|d| *d >= 0.0) {
-            return polygon;
+        for vertex in &mut cur[..cur_len] {
+            vertex.position = narrow4([
+                (vertex.position.x as f64) / magnitude,
+                (vertex.position.y as f64) / magnitude,
+                (vertex.position.z as f64) / magnitude,
+                (vertex.position.w as f64) / magnitude,
+            ]);
         }
-        let mut output = Vec::new();
-        let mut previous = polygon[polygon.len() - 1];
-        let mut previous_distance = distances[distances.len() - 1];
-        for (index, current) in polygon.iter().enumerate() {
-            let distance = distances[index];
-            if (distance >= 0.0) != (previous_distance >= 0.0) {
-                output.push(intersect(
-                    &previous,
-                    current,
-                    previous_distance,
-                    distance,
-                    plane,
-                ));
+    }
+
+    let mut next = [vertices[0]; 16];
+    let mut distances = [0.0f64; 16];
+    let clip_one = |src: &mut [CpuVertex; 16],
+                    src_len: &mut usize,
+                    dst: &mut [CpuVertex; 16],
+                    dists: &mut [f64; 16],
+                    plane: ClipPlane| {
+        if *src_len == 0 {
+            return;
+        }
+        let mut all_in = true;
+        let mut any_in = false;
+        for i in 0..*src_len {
+            let d = plane_distance(&src[i], plane);
+            dists[i] = d;
+            if d < 0.0 {
+                all_in = false;
+            } else {
+                any_in = true;
             }
-            if distance >= 0.0 {
-                output.push(*current);
+        }
+        if all_in {
+            return;
+        }
+        if !any_in {
+            *src_len = 0;
+            return;
+        }
+        let mut dst_len = 0usize;
+        let mut previous = src[*src_len - 1];
+        let mut previous_distance = dists[*src_len - 1];
+        for i in 0..*src_len {
+            let current = src[i];
+            let distance = dists[i];
+            if (distance >= 0.0) != (previous_distance >= 0.0) && dst_len < 16 {
+                dst[dst_len] = intersect(&previous, &current, previous_distance, distance, plane);
+                dst_len += 1;
             }
-            previous = *current;
+            if distance >= 0.0 && dst_len < 16 {
+                dst[dst_len] = current;
+                dst_len += 1;
+            }
+            previous = current;
             previous_distance = distance;
         }
-        output
+        src[..dst_len].copy_from_slice(&dst[..dst_len]);
+        *src_len = dst_len;
     };
+
     for plane in CLIP_PLANES {
-        if polygon.is_empty() {
-            return polygon;
+        if cur_len == 0 {
+            return out;
         }
-        polygon = clip_one(polygon, plane);
+        clip_one(&mut cur, &mut cur_len, &mut next, &mut distances, plane);
     }
     if let Some(extra) = extra_plane {
-        if !polygon.is_empty() {
-            polygon = clip_one(polygon, ClipPlane::Custom(extra));
+        if cur_len > 0 {
+            clip_one(
+                &mut cur,
+                &mut cur_len,
+                &mut next,
+                &mut distances,
+                ClipPlane::Custom(extra),
+            );
         }
     }
-    if polygon.iter().any(|v| v.position.w as f64 <= 0.0) {
-        polygon.retain(|v| v.position.w as f64 > 0.0);
+    let mut write = 0usize;
+    for vertex in cur.iter().take(cur_len) {
+        if (vertex.position.w as f64) > 0.0 {
+            out.verts[write] = *vertex;
+            write += 1;
+        }
     }
-    polygon
+    out.len = write;
+    out
 }
 
 /// `validateDimensions` in `render/cpu/rasterizer.ts`.
@@ -355,7 +426,11 @@ pub struct SoftwareRenderer {
     sampled: Sample,
     closed: bool,
     gamma_table: Option<Vec<u8>>,
+    underwater_warp: f32,
+    underwater_time: f64,
     output_pixels: Option<Vec<u8>>,
+    /// Reusable pre-allocated triangle setup buffer for zero-allocation batch-parallel rasterization (Items 7 & 9).
+    batch_setups: Vec<TriangleSetup>,
 }
 
 /// `polygonMode` in `render/cpu/rasterizer.ts`.
@@ -470,20 +545,11 @@ impl SoftwareRenderer {
             },
             closed: false,
             gamma_table: None,
+            underwater_warp: 0.0,
+            underwater_time: 0.0,
             output_pixels: None,
+            batch_setups: Vec::with_capacity(256),
         })
-    }
-
-    /// Test-visible `assertOpen` projection.
-    #[cfg(test)]
-    pub fn assert_open_debug(&self) -> Result<(), String> {
-        self.assert_open()
-    }
-
-    /// Test-visible stencil gate.
-    #[cfg(test)]
-    pub fn stencil_enabled_for_test(&self) -> bool {
-        self.stencil_enabled
     }
 
     fn assert_open(&self) -> Result<(), String> {
@@ -612,12 +678,19 @@ impl SoftwareRenderer {
         self.assert_open()?;
         match quake_formats::palette::output_gamma_table(gamma) {
             Ok(table) => {
-                self.output_pixels = if table.is_some() {
-                    Some(self.framebuffer.pixels.clone())
-                } else {
-                    None
-                };
                 self.gamma_table = table;
+                let need_output = self.gamma_table.is_some() || self.underwater_warp > 0.0;
+                if need_output {
+                    if self
+                        .output_pixels
+                        .as_ref()
+                        .is_none_or(|buf| buf.len() != self.framebuffer.pixels.len())
+                    {
+                        self.output_pixels = Some(self.framebuffer.pixels.clone());
+                    }
+                } else {
+                    self.output_pixels = None;
+                }
             }
             Err(quake_formats::palette::PaletteError::Range { message }) => {
                 return Err(range_error(message));
@@ -626,19 +699,122 @@ impl SoftwareRenderer {
         self.finish()
     }
 
+    /// Configure opt-in underwater sinusoidal pixel warp post-processing for
+    /// the CPU framebuffer. When `strength <= 0.0`, no warp is applied and
+    /// Classic non-underwater rendering remains 100% pixel-identical.
+    pub fn set_underwater_warp(&mut self, strength: f32, time_seconds: f64) -> Result<(), String> {
+        self.assert_open()?;
+        self.underwater_warp = if strength.is_finite() && strength > 0.0 {
+            strength.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        self.underwater_time = if time_seconds.is_finite() {
+            time_seconds
+        } else {
+            0.0
+        };
+        let need_output = self.gamma_table.is_some() || self.underwater_warp > 0.0;
+        if need_output {
+            if self
+                .output_pixels
+                .as_ref()
+                .is_none_or(|buf| buf.len() != self.framebuffer.pixels.len())
+            {
+                self.output_pixels = Some(vec![0u8; self.framebuffer.pixels.len()]);
+            }
+        } else {
+            self.output_pixels = None;
+        }
+        Ok(())
+    }
+
     /// `finish` in `render/cpu/rasterizer.ts`.
     pub fn finish(&mut self) -> Result<(), String> {
         self.assert_open()?;
-        let (Some(table), Some(output)) = (&self.gamma_table, self.output_pixels.as_mut()) else {
+        // Triangle writes land in packed color words; the byte plane
+        // (presentation/readback) aliases them in TS, so recompose it
+        // before any post-process/gamma copy reads pixels.
+        self.framebuffer.sync_pixels_to_words();
+        let Some(output) = self.output_pixels.as_mut() else {
             return Ok(());
         };
-        for offset in 0..self.framebuffer.pixels.len() {
-            let value = self.framebuffer.pixels[offset];
-            output[offset] = if offset % 4 == 3 {
+        if self.underwater_warp > 0.0 {
+            crate::output_gamma::apply_underwater_warp_rgba(
+                &self.framebuffer.pixels,
+                output,
+                self.width,
+                self.height,
+                self.underwater_time,
+                self.underwater_warp,
+            );
+            if let Some(table) = &self.gamma_table {
+                for (offset, dst) in output.iter_mut().enumerate() {
+                    if offset % 4 != 3 {
+                        *dst = table[*dst as usize];
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let Some(table) = &self.gamma_table else {
+            return Ok(());
+        };
+        for (offset, (&value, dst)) in self
+            .framebuffer
+            .pixels
+            .iter()
+            .zip(output.iter_mut())
+            .enumerate()
+        {
+            *dst = if offset % 4 == 3 {
                 value
             } else {
                 table[value as usize]
             };
+        }
+        Ok(())
+    }
+
+    /// Resize the CPU framebuffer in place while preserving all uploaded
+    /// textures (`self.images`) and active output gamma table.
+    pub fn resize(&mut self, width: usize, height: usize) -> Result<(), String> {
+        self.assert_open()?;
+        validate_dimensions(width, height)?;
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
+        let mut framebuffer = Framebuffer {
+            width,
+            height,
+            pixels: vec![0u8; width * height * 4],
+            color_words: vec![0i32; width * height],
+            depth: vec![1.0; width * height],
+            stencil: if self.stencil_bits == 0 {
+                None
+            } else {
+                Some(vec![0u32; width * height])
+            },
+            origin_x: 0,
+            origin_y: 0,
+            stride: width,
+        };
+        if self.alpha_bits == 0 {
+            framebuffer.color_words.fill(color_word(0.0, 0.0, 0.0, 1.0));
+            framebuffer.sync_pixels_to_words();
+        }
+        self.width = width;
+        self.height = height;
+        self.framebuffer = framebuffer;
+        self.opacity_framebuffer = None;
+        self.viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: width as f64,
+            height: height as f64,
+        };
+        if self.gamma_table.is_some() || self.underwater_warp > 0.0 {
+            self.output_pixels = Some(self.framebuffer.pixels.clone());
         }
         Ok(())
     }
@@ -940,9 +1116,8 @@ impl SoftwareRenderer {
                 for y in y0..y1 {
                     let image_row = y * image_width;
                     let target_row = (image_height - 1 - y) * image_width;
-                    for x in x0..x1 {
-                        target.framebuffer.depth[target_row + x] = pixels[image_row + x] as f64;
-                    }
+                    target.framebuffer.depth[(target_row + x0)..(target_row + x1)]
+                        .copy_from_slice(&pixels[(image_row + x0)..(image_row + x1)]);
                 }
             }
         }
@@ -1007,9 +1182,9 @@ impl SoftwareRenderer {
             for y in y0..y1 {
                 let image_row = y * image_width;
                 let target_row = (image_height - 1 - y) * image_width;
-                for x in x0..x1 {
-                    pixels[image_row + x] = target.framebuffer.depth[target_row + x] as f32;
-                }
+                pixels[(image_row + x0)..(image_row + x1)].copy_from_slice(
+                    &target.framebuffer.depth[(target_row + x0)..(target_row + x1)],
+                );
             }
         }
         // TS mutates the registered level through shared memory; the
@@ -1128,7 +1303,7 @@ impl SoftwareRenderer {
             if begin >= end {
                 continue;
             }
-            self.framebuffer.depth[begin..end].fill(self.clear_depth);
+            self.framebuffer.depth[begin..end].fill(self.clear_depth as f32);
             if stencil {
                 if let Some(stencil_buf) = self.framebuffer.stencil.as_mut() {
                     stencil_buf[begin..end].fill(0);
@@ -1182,7 +1357,7 @@ impl SoftwareRenderer {
         let Some(value) = self.framebuffer.depth.get(index) else {
             return Err(range_error("Missing CPU depth pixel"));
         };
-        Ok((*value as f32) as f64)
+        Ok(f64::from(*value))
     }
 
     /// `selectDrawBuffer` in `render/cpu/rasterizer.ts`.
@@ -1255,10 +1430,9 @@ impl SoftwareRenderer {
             BatchLighting::Q2World { atlas, .. } => atlas
                 .as_ref()
                 .and_then(|atlas| self.images.depth_image_ordinal(atlas.id as u64).ok()),
-            BatchLighting::Q2ModelShadow { atlas, .. } => self
-                .images
-                .depth_image_ordinal(atlas.id as u64)
-                .ok(),
+            BatchLighting::Q2ModelShadow { atlas, .. } => {
+                self.images.depth_image_ordinal(atlas.id as u64).ok()
+            }
         };
         CpuLighting {
             parameters: batch.lighting.clone(),
@@ -1456,7 +1630,7 @@ pub fn validate_batch(batch: &DrawBatch) -> Result<(), String> {
         BatchPrimitive::Lines { .. } => 2,
         BatchPrimitive::Triangles => 3,
     };
-    if batch.indices.len() % step != 0 {
+    if !batch.indices.len().is_multiple_of(step) {
         return Err(range_error("Incomplete CPU primitive indices"));
     }
     if let BatchPrimitive::Lines { line_width } = &*batch.primitive {
@@ -1518,12 +1692,13 @@ impl SoftwareRenderer {
         } else {
             1.0
         };
-        let polygon = clip_polygon(&original, self.clip_plane);
+        let clipped = clip_polygon_stack(&original, self.clip_plane);
+        let polygon = clipped.as_slice();
         let Some(first) = polygon.first() else {
             return Ok(());
         };
         if self.polygon_mode == PolygonMode::Line {
-            return self.draw_polygon_outline(&polygon, batch, texture, secondary);
+            return self.draw_polygon_outline(polygon, batch, texture, secondary);
         }
         let mut interpolation: Option<[ScreenVertex; 3]> = None;
         if original.iter().all(|vertex| {
@@ -1603,15 +1778,45 @@ impl SoftwareRenderer {
         invariants: &BatchSetupConstants,
     ) -> Result<(), String> {
         self.assert_open()?;
+        // Assemble setup and rasterize immediately for single-triangle API callers.
+        let mut setup = self.build_triangle_setup(
+            a,
+            b,
+            c,
+            batch,
+            texture,
+            secondary,
+            interpolation,
+            invariants,
+        )?;
+        if let Some(ref mut setup) = setup {
+            run_triangle_rows(setup, &mut self.framebuffer, &mut self.sampled, None, None)?;
+        }
+        Ok(())
+    }
+
+    /// Pure setup assembly for one projected triangle (returns `None` when culled/degenerate).
+    #[allow(clippy::too_many_arguments)]
+    fn build_triangle_setup(
+        &self,
+        a: ScreenVertex,
+        b: ScreenVertex,
+        c: ScreenVertex,
+        batch: &DrawBatch,
+        texture: &BoundTexture,
+        secondary: &BoundTexture,
+        interpolation: Option<&[ScreenVertex; 3]>,
+        invariants: &BatchSetupConstants,
+    ) -> Result<Option<TriangleSetup>, String> {
         let (mut b, mut c) = (b, c);
         let mut area = edge(&a, &b, c.x, c.y);
         if !area.is_finite() || area == 0.0 {
-            return Ok(());
+            return Ok(None);
         }
         if (batch.state.cull == CullMode::Back && area > 0.0)
             || (batch.state.cull == CullMode::Front && area < 0.0)
         {
-            return Ok(());
+            return Ok(None);
         }
         if area < 0.0 {
             std::mem::swap(&mut b, &mut c);
@@ -1619,14 +1824,17 @@ impl SoftwareRenderer {
         }
         let (vx, vy) = (self.viewport.x, self.viewport.y);
         let (vw, vh) = (self.viewport.width, self.viewport.height);
-        let min_x = 0.0f64.max(vx).max(a.x.min(b.x).min(c.x).ceil() - 0.5) as i64;
+        let min_x = 0.0f64.max(vx).max((a.x.min(b.x).min(c.x) - 0.5).ceil()) as i64;
         let max_x = ((self.width as f64 - 1.0)
             .min(vx + vw - 1.0)
-            .min(a.x.max(b.x).max(c.x).floor() - 0.5)) as i64;
-        let min_y = 0.0f64.max(vy).max(a.y.min(b.y).min(c.y).ceil() - 0.5) as i64;
+            .min((a.x.max(b.x).max(c.x) - 0.5).floor())) as i64;
+        let min_y = 0.0f64.max(vy).max((a.y.min(b.y).min(c.y) - 0.5).ceil()) as i64;
         let max_y = ((self.height as f64 - 1.0)
             .min(vy + vh - 1.0)
-            .min(a.y.max(b.y).max(c.y).floor() - 0.5)) as i64;
+            .min((a.y.max(b.y).max(c.y) - 0.5).floor())) as i64;
+        if min_x > max_x || min_y > max_y {
+            return Ok(None);
+        }
         let edge_a_inclusive = lower_left(&b, &c);
         let edge_b_inclusive = lower_left(&c, &a);
         let edge_c_inclusive = lower_left(&a, &b);
@@ -1745,7 +1953,7 @@ impl SoftwareRenderer {
                 }
             }
         };
-        let mut setup = TriangleSetup {
+        Ok(Some(TriangleSetup {
             fog_depth_scale: if batch.fog.is_some() {
                 ia.fog_depth_scale
             } else {
@@ -1852,19 +2060,116 @@ impl SoftwareRenderer {
                 StencilOperation::Increment => crate::triangle_kernel::StencilOperation::Increment,
                 StencilOperation::Decrement => crate::triangle_kernel::StencilOperation::Decrement,
             },
+        }))
+    }
+
+    /// Clip, project, and push triangle setups into `out` without rasterizing yet
+    /// (for zero-serialization multi-threaded batch dispatch).
+    #[allow(clippy::too_many_arguments)]
+    fn collect_triangle_setups(
+        &mut self,
+        a: CpuVertex,
+        b: CpuVertex,
+        c: CpuVertex,
+        batch: &DrawBatch,
+        texture: &BoundTexture,
+        secondary: &BoundTexture,
+        invariants: &BatchSetupConstants,
+    ) -> Result<(), String> {
+        let original = [a, b, c];
+        let mut magnitude = 0.0f64;
+        if batch.fog.is_some() {
+            for vertex in &original {
+                let p = vertex.position;
+                magnitude = magnitude
+                    .max((p.x as f64).abs())
+                    .max((p.y as f64).abs())
+                    .max((p.z as f64).abs())
+                    .max((p.w as f64).abs());
+            }
+        }
+        let fog_scale = if magnitude > f64::MAX / 4.0 {
+            magnitude
+        } else {
+            1.0
         };
-        // Row-parallel dispatch is serial-only; run immediately.
-        run_triangle_rows(
-            &mut setup,
-            &mut self.framebuffer,
-            &mut self.sampled,
-            None,
-            None,
-        )?;
+        let clipped = clip_polygon_stack(&original, self.clip_plane);
+        let polygon = clipped.as_slice();
+        let Some(first) = polygon.first() else {
+            return Ok(());
+        };
+        if self.polygon_mode == PolygonMode::Line {
+            return self.draw_polygon_outline(polygon, batch, texture, secondary);
+        }
+        let mut interpolation: Option<[ScreenVertex; 3]> = None;
+        if original.iter().all(|vertex| {
+            let p = vertex.position;
+            (p.w as f64) > 0.0 && (p.z as f64) >= -(p.w as f64) && (p.z as f64) <= (p.w as f64)
+        }) && original.iter().any(|vertex| {
+            let p = vertex.position;
+            (p.x as f64).abs() > (p.w as f64) || (p.y as f64).abs() > (p.w as f64)
+        }) {
+            let scale = (original[0].position.w as f64)
+                .min(original[1].position.w as f64)
+                .min(original[2].position.w as f64);
+            let projected = [
+                project(&original[0], self.viewport, scale, self.subpixel_scale, 1.0),
+                project(&original[1], self.viewport, scale, self.subpixel_scale, 1.0),
+                project(&original[2], self.viewport, scale, self.subpixel_scale, 1.0),
+            ];
+            let area = edge(&projected[0], &projected[1], projected[2].x, projected[2].y);
+            if area.is_finite() && area != 0.0 {
+                interpolation = Some(projected);
+            } else if area == 0.0 {
+                return Ok(());
+            }
+        }
+        for index in 1..polygon.len().saturating_sub(1) {
+            let (second, third) = (polygon[index], polygon[index + 1]);
+            let w_scale = (first.position.w as f64)
+                .min(second.position.w as f64)
+                .min(third.position.w as f64);
+            let (pf, ps, pt) = (
+                project(
+                    first,
+                    self.viewport,
+                    w_scale,
+                    self.subpixel_scale,
+                    fog_scale,
+                ),
+                project(
+                    &second,
+                    self.viewport,
+                    w_scale,
+                    self.subpixel_scale,
+                    fog_scale,
+                ),
+                project(
+                    &third,
+                    self.viewport,
+                    w_scale,
+                    self.subpixel_scale,
+                    fog_scale,
+                ),
+            );
+            if let Some(setup) = self.build_triangle_setup(
+                pf,
+                ps,
+                pt,
+                batch,
+                texture,
+                secondary,
+                interpolation.as_ref(),
+                invariants,
+            )? {
+                self.batch_setups.push(setup);
+            }
+        }
         Ok(())
     }
 
-    /// `drawBatch` (serial dispatch only).
+    /// `drawBatch`: collects triangle setups into reusable `self.batch_setups`
+    /// and dispatches zero-serialization multi-threaded band rasterization across CPU cores (Items 7–9).
     pub fn draw_batch(
         &mut self,
         batch: &DrawBatch,
@@ -1890,6 +2195,7 @@ impl SoftwareRenderer {
             return Ok(());
         }
         let invariants = self.batch_setup_constants(batch, texture, secondary);
+        self.batch_setups.clear();
         let mut offset = 0;
         while offset + 3 <= batch.indices.len() {
             let (a, b, c) = (
@@ -1897,8 +2203,15 @@ impl SoftwareRenderer {
                 indexed_vertex(batch, offset + 1)?,
                 indexed_vertex(batch, offset + 2)?,
             );
-            self.draw_triangle(a, b, c, batch, texture, secondary, &invariants)?;
+            self.collect_triangle_setups(a, b, c, batch, texture, secondary, &invariants)?;
             offset += 3;
+        }
+        if !self.batch_setups.is_empty() {
+            run_triangle_batch_parallel(
+                &self.batch_setups,
+                &mut self.framebuffer,
+                &mut self.sampled,
+            )?;
         }
         Ok(())
     }
@@ -1954,8 +2267,8 @@ impl SoftwareRenderer {
             if error.is_some() {
                 return;
             }
-            fragment.x = fragment.x + vx as i32;
-            fragment.y = fragment.y + vy as i32;
+            fragment.x += vx as i32;
+            fragment.y += vy as i32;
             if fragment.x < 0
                 || fragment.x >= self.width as i32
                 || fragment.y < 0
@@ -1991,7 +2304,7 @@ impl SoftwareRenderer {
             return Err(range_error("Line fragment outside framebuffer"));
         };
         let (near, far) = (clamp(state.depth_range[0]), clamp(state.depth_range[1]));
-        let depth = clamp(fragment.depth) * (far - near) + near;
+        let depth = (clamp(fragment.depth) * (far - near) + near) as f32;
         let depth_passed = !((state.depth_test == crate::submissions::DepthTest::LessEqual
             && depth > previous_depth)
             || (state.depth_test == crate::submissions::DepthTest::Equal
@@ -2280,7 +2593,7 @@ impl SoftwareRenderer {
     /// bandRows)` with `bandRows` floored at one).
     pub fn row_band_count(height: usize, band_rows: usize) -> usize {
         let band_rows = band_rows.max(1);
-        (height + band_rows - 1) / band_rows
+        height.div_ceil(band_rows)
     }
 
     /// Row-parallel job dispatch in `render/cpu/row-worker.ts` (serial
@@ -2301,13 +2614,7 @@ impl SoftwareRenderer {
             let first_y = (band * band_rows) as i64;
             let last_y = ((band * band_rows + band_rows - 1).min(height.saturating_sub(1))) as i64;
             for setup in setups.iter_mut() {
-                run_triangle_rows(
-                    setup,
-                    framebuffer,
-                    sampled,
-                    Some(first_y),
-                    Some(last_y),
-                )?;
+                run_triangle_rows(setup, framebuffer, sampled, Some(first_y), Some(last_y))?;
             }
         }
         Ok(())
@@ -2411,4 +2718,48 @@ impl crate::cpu_commands::CpuBackend for SoftwareRenderer {
 }
 
 #[cfg(test)]
-mod tests;
+mod resize_tests {
+    use super::*;
+    use crate::resources::{
+        rgba_image, ImageLevel, MediaClock, SceneImageRegistry, TextureFilter, TextureSampling,
+    };
+    use quake_contracts::identity::create_identity_owner;
+
+    #[test]
+    fn cpu_resize_preserves_uploaded_textures_and_gamma() {
+        let owner = Rc::new(RendererResourceOwner {
+            session: create_identity_owner("cpu-resize-test").session().clone(),
+            generation: 0,
+        });
+        let registry = SceneImageRegistry::new(owner.clone(), MediaClock::system());
+        let img = registry
+            .register(
+                "*test-tex",
+                rgba_image(ImageLevel {
+                    width: 2,
+                    height: 2,
+                    pixels: vec![255; 16],
+                }),
+                TextureSampling {
+                    filter: TextureFilter::Nearest,
+                    wrap_repeat: false,
+                },
+                None,
+            )
+            .expect("register test texture");
+        let mut cpu = SoftwareRenderer::new(64, 48, owner, 8, 8, 0).expect("cpu renderer");
+        cpu.set_output_gamma(1.25).expect("set gamma");
+        for op in registry.drain_operations().expect("drain ops") {
+            cpu.apply_image_resource(&op).expect("upload op");
+        }
+        assert_eq!(cpu.image_dimensions(img.ordinal as u32), Some((2, 2)));
+
+        // Resize must keep all uploaded textures intact and update output dimensions.
+        cpu.resize(128, 96).expect("resize cpu renderer");
+        assert_eq!(cpu.image_dimensions(img.ordinal as u32), Some((2, 2)));
+        assert_eq!(cpu.pixels().len(), 128 * 96 * 4);
+        assert_eq!(cpu.viewport().width, 128.0);
+        assert_eq!(cpu.viewport().height, 96.0);
+        cpu.finish().expect("finish after resize");
+    }
+}

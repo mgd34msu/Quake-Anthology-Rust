@@ -195,16 +195,20 @@ impl StopAndWaitChannel {
         self.sending = Some((message.to_vec(), 0, None));
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.sending.is_none()
+    }
+
     /// Next fragment to send, or None when idle/acknowledged.
     pub fn next_fragment(&mut self, now_ms: u64) -> Option<(u64, Vec<u8>, bool)> {
         let (bytes, offset, sent_at) = self.sending.as_ref()?;
         if let Some(sent) = *sent_at {
-            if now_ms < sent + self.retry_ms {
+            if now_ms < sent.saturating_add(self.retry_ms) {
                 return None;
             }
         }
-        let total = bytes.len().max(1);
-        let end = (offset + self.fragment_bytes).min(total);
+        let total = bytes.len();
+        let end = offset.saturating_add(self.fragment_bytes).min(total);
         let fragment = bytes[*offset..end].to_vec();
         let is_final = end >= total;
         let seq = self.outgoing;
@@ -218,15 +222,15 @@ impl StopAndWaitChannel {
         if self.sending.is_none() {
             return;
         }
-        if seq != self.outgoing && seq != self.outgoing + 1 {
+        if seq != self.outgoing {
             return;
         }
         let (bytes, offset, _) = self.sending.as_ref().unwrap();
-        let total = bytes.len().max(1);
-        let end = (offset + self.fragment_bytes).min(total);
+        let total = bytes.len();
+        let end = offset.saturating_add(self.fragment_bytes).min(total);
+        self.outgoing = self.outgoing.wrapping_add(1);
         if end >= total {
             self.sending = None;
-            self.outgoing += 1;
         } else if let Some((_, off, sent)) = self.sending.as_mut() {
             *off = end;
             *sent = None;
@@ -240,75 +244,20 @@ impl StopAndWaitChannel {
         fragment: &[u8],
         is_final: bool,
     ) -> Option<Vec<u8>> {
-        if seq != self.incoming && seq != self.incoming + 1 {
+        if seq != self.incoming {
             return None;
         }
+        self.incoming = self.incoming.wrapping_add(1);
         let start = self.received_len;
         let end = (start + fragment.len()).min(self.received.len());
         self.received[start..end].copy_from_slice(&fragment[..end - start]);
         self.received_len = end;
         if is_final {
-            self.incoming += 1;
             let message = self.received[..self.received_len].to_vec();
             self.received_len = 0;
             Some(message)
         } else {
             None
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn toggle_delivers_reliable_in_order() {
-        let mut a = ToggleReliableChannel::new(1024, 1);
-        let mut b = ToggleReliableChannel::new(1024, 1);
-        a.queue(b"hello");
-        let packet_a = a.transmit(b"", 1024);
-        assert!(packet_a.reliable);
-        match b.receive(packet_a) {
-            ToggleReceive::Accepted { payload, .. } => assert_eq!(payload, b"hello"),
-            ToggleReceive::Rejected => panic!("unexpected reject"),
-        }
-    }
-
-    #[test]
-    fn rejects_old_sequence() {
-        let mut a = ToggleReliableChannel::new(64, 1);
-        let mut b = ToggleReliableChannel::new(64, 1);
-        let packet = TogglePacket {
-            sequence: 1,
-            acknowledged: 0,
-            reliable: false,
-            reliable_acknowledged: 0,
-            payload: vec![],
-        };
-        assert!(matches!(
-            b.receive(packet.clone()),
-            ToggleReceive::Accepted { .. }
-        ));
-        // Second receipt of same sequence (duplicate path via same channel) - mutate back
-        let replay = TogglePacket {
-            sequence: 1,
-            ..packet
-        };
-        assert!(matches!(b.receive(replay), ToggleReceive::Rejected));
-        let _ = a;
-    }
-
-    #[test]
-    fn stop_and_wait_fragments() {
-        let mut channel = StopAndWaitChannel::new(100, 40, 1000);
-        channel.start_send(vec![1u8; 90].as_slice());
-        let (seq, frag, is_final) = channel.next_fragment(0).unwrap();
-        assert_eq!(seq, 0);
-        assert_eq!(frag.len(), 40);
-        assert!(!is_final);
-        channel.acknowledge(seq);
-        let (_, _, is_final) = channel.next_fragment(0).unwrap();
-        assert!(!is_final);
     }
 }

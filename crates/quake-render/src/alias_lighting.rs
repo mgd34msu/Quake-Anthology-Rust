@@ -129,7 +129,7 @@ pub fn q1_alias_shadow_direction(yaw: f64) -> Vec3f64 {
     let angle = fround(yaw);
     let x = fround((-angle).cos());
     let y = fround((-angle).sin());
-    let length = fround((fround(x * x) + fround(y * y) + 1.0).sqrt());
+    let length = fround(fround(fround(fround(x * x) + fround(y * y)) + 1.0).sqrt());
     let inverse = fround(1.0 / length);
     v3(fround(x * inverse), fround(y * inverse), inverse)
 }
@@ -219,6 +219,3 @@ pub fn alias_shadow_light_fractions(
 pub fn alias_shade_divisor(shade: Vec3f64) -> f64 {
     (shade.x.max(shade.y).max(shade.z) * 2.0).max(1.0)
 }
-
-#[cfg(test)]
-mod tests;

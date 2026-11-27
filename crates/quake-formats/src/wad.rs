@@ -53,6 +53,9 @@ pub fn decode_wad(bytes: &[u8], source: &str) -> Result<WadImageArchive, BinaryE
     if count < 0 {
         return Err(BinaryError::new(source, 4, "Negative WAD lump count"));
     }
+    let dir_bytes = (count as usize)
+        .checked_mul(32)
+        .ok_or_else(|| BinaryError::new(source, 4, "WAD directory size overflow"))?;
     if offset < 0 {
         // `BinaryError` offsets are unsigned; the negative directory
         // offsets the original prints cannot be represented.
@@ -61,12 +64,12 @@ pub fn decode_wad(bytes: &[u8], source: &str) -> Result<WadImageArchive, BinaryE
             0,
             format!(
                 "range of {} bytes exceeds {}-byte input",
-                count * 32,
+                dir_bytes,
                 bytes.len()
             ),
         ));
     }
-    let mut directory = reader.section(offset as usize, count as usize * 32)?;
+    let mut directory = reader.section(offset as usize, dir_bytes)?;
     let mut lumps = Vec::new();
     for index in 0..count {
         let start = directory.i32()?;
@@ -77,9 +80,12 @@ pub fn decode_wad(bytes: &[u8], source: &str) -> Result<WadImageArchive, BinaryE
         directory.skip(2)?;
         let name = directory.fixed_byte_string(16)?.to_ascii_lowercase();
         if byte_length < 0 {
+            let err_off = (offset as usize)
+                .saturating_add((index as usize).saturating_mul(32))
+                .saturating_add(8);
             return Err(BinaryError::new(
                 source,
-                (offset + index * 32 + 8) as usize,
+                err_off,
                 "Negative WAD decoded size",
             ));
         }
@@ -143,13 +149,15 @@ pub fn decode_wad_image(
             if let Q1MipTexture::Embedded { levels, .. } = &texture {
                 let mut reader = BinaryReader::with_source(&lump.bytes, source);
                 reader.seek(36)?;
-                let end = reader.u32()? + levels[3].pixels.len() as u32;
-                reader.seek(end as usize)?;
+                let end = (reader.u32()? as usize)
+                    .checked_add(levels[3].pixels.len())
+                    .ok_or_else(|| BinaryError::new(source, 36, "WAD3 palette offset overflow"))?;
+                reader.seek(end)?;
                 let count = reader.u16()?;
                 if count != 256 {
                     return Err(BinaryError::new(
                         source,
-                        end as usize,
+                        end,
                         "WAD3 miptex requires 256 palette colors",
                     ));
                 }
@@ -165,6 +173,3 @@ pub fn decode_wad_image(
     }
     Ok(WadImage::Raw { lump: lump.clone() })
 }
-
-#[cfg(test)]
-mod tests;

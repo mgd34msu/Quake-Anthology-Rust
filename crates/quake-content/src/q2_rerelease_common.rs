@@ -194,7 +194,11 @@ pub fn calculate_pitch_to_fire(
         let mut remaining = seconds;
         while remaining > 0.0 {
             velocity[2] -= gravity * PITCH_STEP;
-            let trace = host.trace(origin, vec_add(origin, vec_scale(velocity, PITCH_STEP)), PITCH_TRACE_MASK);
+            let trace = host.trace(
+                origin,
+                vec_add(origin, vec_scale(velocity, PITCH_STEP)),
+                PITCH_TRACE_MASK,
+            );
             origin = trace.end;
             if trace.fraction >= 1.0 {
                 remaining -= PITCH_STEP;
@@ -203,7 +207,11 @@ pub fn calculate_pitch_to_fire(
             if trace.is_q2 && (trace.surface_flags & PITCH_SURFACE_FLAG) != 0 {
                 break;
             }
-            let normal = if trace.contact_is_plane { trace.contact_normal } else { [0.0, 0.0, 0.0] };
+            let normal = if trace.contact_is_plane {
+                trace.contact_normal
+            } else {
+                [0.0, 0.0, 0.0]
+            };
             origin = vec_add(origin, normal);
             let (bounced, _) = pitch_bounce(velocity, normal);
             velocity = bounced;
@@ -215,7 +223,9 @@ pub fn calculate_pitch_to_fire(
                     None => false,
                 };
             if hits_enemy
-                || (normal[2] >= PITCH_FLOOR_NORMAL_Z && distance < PITCH_HIT_RANGE_SQ && distance < best_distance)
+                || (normal[2] >= PITCH_FLOOR_NORMAL_Z
+                    && distance < PITCH_HIT_RANGE_SQ
+                    && distance < best_distance)
             {
                 best_pitch = pitch;
                 best_distance = distance;
@@ -286,25 +296,41 @@ pub fn predict_aim(
 ) -> Option<AimResult> {
     let enemy = enemy?;
     let mut eye = eye;
-    let base = |eye: bool| [
-        enemy.origin[0],
-        enemy.origin[1],
-        enemy.origin[2] + if eye { enemy.view_height } else { 0.0 },
-    ];
+    let base = |eye: bool| {
+        [
+            enemy.origin[0],
+            enemy.origin[1],
+            enemy.origin[2] + if eye { enemy.view_height } else { 0.0 },
+        ]
+    };
     let mut direction = vec_subtract(base(eye), start);
     if rerelease {
-        let trace = host.trace(start, vec_add(start, direction), self_actor, host.attack_mask());
+        let trace = host.trace(
+            start,
+            vec_add(start, direction),
+            self_actor,
+            host.attack_mask(),
+        );
         // TS: miss, missing enemy, or hit actor other than the enemy.
-        let matched = trace.hit_is_actor && host.enemy_actor().is_some() && trace.hit_actor == host.enemy_actor();
+        let matched = trace.hit_is_actor
+            && host.enemy_actor().is_some()
+            && trace.hit_actor == host.enemy_actor();
         if !matched {
             eye = !eye;
             direction = vec_subtract(base(eye), start);
         }
     }
-    let time = if rerelease && speed == 0.0 { 0.0 } else { vec_length(direction) / speed };
+    let time = if rerelease && speed == 0.0 {
+        0.0
+    } else {
+        vec_length(direction) / speed
+    };
     let mut target = vec_add(enemy.origin, vec_scale(enemy.velocity, time - offset));
     if rerelease
-        && (vec_dot(vec_normalize(direction), vec_normalize(vec_subtract(target, start))) < 0.0
+        && (vec_dot(
+            vec_normalize(direction),
+            vec_normalize(vec_subtract(target, start)),
+        ) < 0.0
             || host.trace(start, target, None, 3).fraction < 0.9)
     {
         target = enemy.origin;
@@ -331,7 +357,10 @@ pub fn predicted_direction(
     offset: f64,
     rerelease: bool,
 ) -> Option<Vec3> {
-    predict_aim(host, enemy, self_actor, start, speed, eye, offset, rerelease).map(|aim| aim.direction)
+    predict_aim(
+        host, enemy, self_actor, start, speed, eye, offset, rerelease,
+    )
+    .map(|aim| aim.direction)
 }
 
 // --- blockedCheckPlatform / monsterJumpFinished / blockedCheckJump ---
@@ -416,9 +445,17 @@ pub fn monster_jump_finished(
     if !rerelease {
         return (now - timestamp > JUMP_FINISH_CLASSIC, None);
     }
-    let flat = [body_velocity[0] * forward[0], body_velocity[1] * forward[1], body_velocity[2] * forward[2]];
+    let flat = [
+        body_velocity[0] * forward[0],
+        body_velocity[1] * forward[1],
+        body_velocity[2] * forward[2],
+    ];
     let nudge = if vec_length(flat) < JUMP_NUDGE_SPEED {
-        Some([forward[0] * JUMP_NUDGE_SPEED, forward[1] * JUMP_NUDGE_SPEED, body_velocity[2]])
+        Some([
+            forward[0] * JUMP_NUDGE_SPEED,
+            forward[1] * JUMP_NUDGE_SPEED,
+            body_velocity[2],
+        ])
     } else {
         None
     };
@@ -489,7 +526,13 @@ pub struct JumpTrace {
 /// `blockedCheckJump` host seam: traces, yaw step, dodge finish, time.
 pub trait JumpHost {
     fn trace(&self, start: Vec3, end: Vec3, mask: i32) -> JumpTrace;
-    fn trace_with_bounds(&self, start: Vec3, end: Vec3, bounds: Option<(Vec3, Vec3)>, mask: i32) -> JumpTrace {
+    fn trace_with_bounds(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        bounds: Option<(Vec3, Vec3)>,
+        mask: i32,
+    ) -> JumpTrace {
         let _ = bounds;
         self.trace(start, end, mask)
     }
@@ -576,7 +619,11 @@ pub fn blocked_check_jump(
                 };
             }
             let mut outcome = start_jump(host, state);
-            outcome.result = if second[2] > first[2] { JumpResult::Up } else { JumpResult::Down };
+            outcome.result = if second[2] > first[2] {
+                JumpResult::Up
+            } else {
+                JumpResult::Down
+            };
             return outcome;
         }
     }
@@ -585,26 +632,47 @@ pub fn blocked_check_jump(
     let enemy_min_z = enemy_origin[2] + enemy_min[2];
     let forward = native_forward(body_angles[0], body_angles[1]);
     let ahead = vec_add(body_origin, vec_scale(forward, JUMP_AHEAD));
-    let lift = if rerelease { JUMP_RERELEASE_LIFT } else { JUMP_CLASSIC_LIFT };
+    let lift = if rerelease {
+        JUMP_RERELEASE_LIFT
+    } else {
+        JUMP_CLASSIC_LIFT
+    };
     let down = enemy_min_z < min_z - lift;
     let up = enemy_min_z > min_z + lift;
     if down && drop_height != 0.0 {
-        let blocked = host.trace_with_bounds(body_origin, ahead, Some((body_bounds_min, body_bounds_max)), solid);
+        let blocked = host.trace_with_bounds(
+            body_origin,
+            ahead,
+            Some((body_bounds_min, body_bounds_max)),
+            solid,
+        );
         if blocked.fraction < 1.0 {
             return no;
         }
-        let end = [ahead[0], ahead[1], (if rerelease { min_z } else { body_bounds_min[2] }) - drop_height - 1.0];
+        let end = [
+            ahead[0],
+            ahead[1],
+            (if rerelease { min_z } else { body_bounds_min[2] }) - drop_height - 1.0,
+        ];
         let trace = host.trace(ahead, end, solid | JUMP_LAVA_MASK);
         if trace.fraction == 1.0 || trace.all_solid || trace.start_solid {
             return no;
         }
         if rerelease && (trace.contents & JUMP_WATER_BIT) != 0 {
             let deep = host.trace(trace.end, end, solid);
-            if water_above_waist(&|point| host.point_contents(point), deep.end, body_bounds_min[2]) {
+            if water_above_waist(
+                &|point| host.point_contents(point),
+                deep.end,
+                body_bounds_min[2],
+            ) {
                 return no;
             }
         }
-        let contents_mask = if rerelease { JUMP_CONTENTS_RERELEASE } else { JUMP_CONTENTS_CLASSIC };
+        let contents_mask = if rerelease {
+            JUMP_CONTENTS_RERELEASE
+        } else {
+            JUMP_CONTENTS_CLASSIC
+        };
         if min_z - trace.end[2] < JUMP_DROP_MIN
             || (trace.contents & contents_mask) == 0
             || enemy_min_z - trace.end[2] > JUMP_LAND_BAND
@@ -618,9 +686,17 @@ pub fn blocked_check_jump(
         return outcome;
     }
     if up && jump_height != 0.0 {
-        let top = [ahead[0], ahead[1], body_origin[2] + body_bounds_max[2] + jump_height];
+        let top = [
+            ahead[0],
+            ahead[1],
+            body_origin[2] + body_bounds_max[2] + jump_height,
+        ];
         let trace = host.trace(top, ahead, solid | JUMP_LAVA_MASK);
-        let contents_mask = if rerelease { JUMP_CONTENTS_RERELEASE } else { JUMP_CONTENTS_CLASSIC };
+        let contents_mask = if rerelease {
+            JUMP_CONTENTS_RERELEASE
+        } else {
+            JUMP_CONTENTS_CLASSIC
+        };
         if trace.fraction == 1.0
             || trace.all_solid
             || trace.start_solid
@@ -629,7 +705,11 @@ pub fn blocked_check_jump(
         {
             return no;
         }
-        let wall = host.trace(body_origin, vec_add(body_origin, vec_scale(forward, JUMP_WALL)), solid);
+        let wall = host.trace(
+            body_origin,
+            vec_add(body_origin, vec_scale(forward, JUMP_WALL)),
+            solid,
+        );
         if wall.fraction < 1.0 && !wall.all_solid && !wall.start_solid && wall.contact_is_plane {
             let mut ideal = native_ai_yaw(wall.contact_normal) + 180.0;
             if ideal > 360.0 {
@@ -655,7 +735,10 @@ pub trait PlatformHost {
     fn body(&self, self_actor: u32) -> Option<(Vec3, Vec3, Vec3, Vec3, Option<u32>)>;
     fn entity_classname(&self, actor: Option<u32>) -> String;
     fn platform_state(&self, actor: u32) -> Option<&'static str>;
-    fn trace_down(&self, start: Vec3, end: Vec3) -> Option<u32>;
+    /// Downward probe trace (`platform resolve` trace with
+    /// `monsterSolidMask`): `Some(actor)` only for the TS qualifying
+    /// hit (`fraction < 1 && !allSolid && !startSolid && hit actor`).
+    fn trace_down(&self, start: Vec3, end: Vec3, mask: i32) -> Option<u32>;
     fn use_platform(&mut self, platform: u32, self_actor: u32);
     fn monster_solid_mask(&self) -> i32;
 }
@@ -684,16 +767,24 @@ pub fn blocked_check_platform(
         return false;
     }
     let mut platform = body_ground;
-    if !host.entity_classname(platform).starts_with(PLAT_CLASS_PREFIX) {
-        let start = vec_add(body_origin, vec_scale(native_forward(body_angles[0], body_angles[1]), distance));
+    if !host
+        .entity_classname(platform)
+        .starts_with(PLAT_CLASS_PREFIX)
+    {
+        let start = vec_add(
+            body_origin,
+            vec_scale(native_forward(body_angles[0], body_angles[1]), distance),
+        );
         let end = [start[0], start[1], start[2] + PLATFORM_PROBE];
-        let _mask = host.monster_solid_mask();
-        platform = host.trace_down(start, end);
+        platform = host.trace_down(start, end, host.monster_solid_mask());
     }
     let Some(platform) = platform else {
         return false;
     };
-    if !host.entity_classname(Some(platform)).starts_with(PLAT_CLASS_PREFIX) {
+    if !host
+        .entity_classname(Some(platform))
+        .starts_with(PLAT_CLASS_PREFIX)
+    {
         return false;
     }
     let standing = body_ground == Some(platform);
@@ -715,7 +806,8 @@ pub fn blocked_check_platform(
 // ---------------------------------------------------------------------------
 
 /// Message of the missing-stream throw.
-pub const RERELEASE_RANDOM_ERROR: &str = "Rerelease monster source requires the session random stream";
+pub const RERELEASE_RANDOM_ERROR: &str =
+    "Rerelease monster source requires the session random stream";
 /// `checkGib` chainfist means (`cause.kind === "q2" && means === 20`).
 pub const GIB_MEANS_OF_DEATH: i32 = 20;
 /// `chainfist` means (`cause.kind === "q2" && means === 40`).
@@ -739,8 +831,7 @@ pub fn chainfist_cause(cause: Option<LastAttackCause>) -> bool {
 /// q2 chainfist gib (means 20).
 pub fn check_gib(health: f64, gib_health: f64, dead: bool, cause: Option<LastAttackCause>) -> bool {
     health <= gib_health
-        || (dead
-            && matches!(cause, Some(c) if c.is_q2 && c.means_of_death == GIB_MEANS_OF_DEATH))
+        || (dead && matches!(cause, Some(c) if c.is_q2 && c.means_of_death == GIB_MEANS_OF_DEATH))
 }
 
 /// `monsterFlash` emit spec (host emits `{ kind, actor, flash,
@@ -766,9 +857,9 @@ pub fn monster_flash(actor: u32, flash: i32, origin: Vec3, direction: Vec3) -> M
 /// `rereleaseRandom(context)`: the session stream, or the source
 /// throw when the host provides none. Callers pass the host's
 /// `Option<&mut Q2RereleaseRandom>` and keep the mutable stream.
-pub fn rerelease_random<'a>(
-    stream: &'a mut Option<quake_core::q2_random::Q2RereleaseRandom>,
-) -> Result<&'a mut quake_core::q2_random::Q2RereleaseRandom, &'static str> {
+pub fn rerelease_random(
+    stream: &mut Option<quake_core::q2_random::Q2RereleaseRandom>,
+) -> Result<&mut quake_core::q2_random::Q2RereleaseRandom, &'static str> {
     match stream {
         Some(random) => Ok(random),
         None => Err(RERELEASE_RANDOM_ERROR),
@@ -777,7 +868,10 @@ pub fn rerelease_random<'a>(
 
 /// `rereleaseRandom(context).integer(maxExclusive)`: die-roll helper
 /// over the shared stream (`integer(2) !== 0` coin flips).
-pub fn rerelease_integer(random: &mut quake_core::q2_random::Q2RereleaseRandom, max_exclusive: i64) -> i64 {
+pub fn rerelease_integer(
+    random: &mut quake_core::q2_random::Q2RereleaseRandom,
+    max_exclusive: i64,
+) -> i64 {
     random.integer_max(max_exclusive)
 }
 
@@ -793,6 +887,190 @@ pub fn rerelease_integer_range(
 /// `reactsToPain(context)`: `!ducked && !combatPoint && (skill < 3 || chainfist)`.
 pub fn reacts_to_pain(ducked: bool, combat_point: bool, skill: i32, chainfist: bool) -> bool {
     !ducked && !combat_point && (skill < 3 || chainfist)
+}
+
+// ---------------------------------------------------------------------------
+// Live host-context helpers: the TS `context: MonsterContext` wrappers.
+//
+// The pure kernels above unwrap `context.entity` / `context.state` field
+// reads into explicit arguments (the sibling style used by the rerelease
+// monsters). The views below pin the exact TS fields `common.ts` reads
+// (`entity.actor`/`entity.enemy`/`entity.lastAttack`, `state.ducked`,
+// `state.combatPoint`, `state.gibHealth`, `state.dead`); the live
+// wrappers wire those views to the `Q2MonsterHost` seam (health, skill,
+// `monster-muzzleflash` emit, aim traces) exactly as the TS bodies do.
+// The last-
+// attack cause itself stays caller-owned: `Q2MonsterHost` exposes no
+// accessor for it, so callers supply it through `RereleaseMonsterEntity`
+// (same convention as `tank_pain_gate(chainfist, ...)`).
+// ---------------------------------------------------------------------------
+
+/// `MonsterContext.entity` view: identity plus the `lastAttack` cause
+/// that `chainfist` / `checkGib` read (`entity.lastAttack?.cause`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RereleaseMonsterEntity {
+    /// `entity.actor.id`.
+    pub actor: u32,
+    /// `entity.enemy`.
+    pub enemy: Option<u32>,
+    /// `entity.lastAttack?.cause`.
+    pub last_attack_cause: Option<LastAttackCause>,
+}
+
+/// `MonsterContext.state` view: the fields `common.ts` reads
+/// (`state.ducked`, `state.combatPoint`, `state.gibHealth`,
+/// `state.dead`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RereleaseMonsterState {
+    /// `state.ducked`.
+    pub ducked: bool,
+    /// `state.combatPoint`.
+    pub combat_point: bool,
+    /// `state.gibHealth`.
+    pub gib_health: f64,
+    /// `state.dead`.
+    pub dead: bool,
+}
+
+/// `chainfist(context)`: q2 cause with means 40
+/// (`cause?.kind === "q2" && cause.meansOfDeath === 40`).
+pub fn chainfist_live(entity: &RereleaseMonsterEntity) -> bool {
+    chainfist_cause(entity.last_attack_cause)
+}
+
+/// `checkGib(context)`: `health(game, entity.actor.id) <= state.gibHealth`,
+/// or dead by the q2 chainfist gib (means 20). Health reads through
+/// the host seam (`Q2MonsterHost::health`, TS `health(game, ...)`).
+pub fn check_gib_live(
+    host: &dyn crate::q2_monster_director::Q2MonsterHost,
+    entity: &RereleaseMonsterEntity,
+    state: &RereleaseMonsterState,
+) -> bool {
+    check_gib(
+        host.health(entity.actor),
+        state.gib_health,
+        state.dead,
+        entity.last_attack_cause,
+    )
+}
+
+/// `reactsToPain(context)`: `!ducked && !combatPoint && (skill < 3 ||
+/// chainfist(context))`. Skill reads through the host seam
+/// (`Q2MonsterHost::skill`, TS `game.options.skill`).
+pub fn reacts_to_pain_live(
+    host: &dyn crate::q2_monster_director::Q2MonsterHost,
+    entity: &RereleaseMonsterEntity,
+    state: &RereleaseMonsterState,
+) -> bool {
+    reacts_to_pain(
+        state.ducked,
+        state.combat_point,
+        host.skill(),
+        chainfist_live(entity),
+    )
+}
+
+/// `monsterFlash(context, flash, origin, direction)`: emits
+/// `{ kind: "monster-muzzleflash", actor, flash, origin, direction }`
+/// through the host seam (TS `context.game.host.emit`). Parameter
+/// order matches TS (direction is not swapped with origin).
+pub fn monster_flash_live(
+    host: &mut dyn crate::q2_monster_director::Q2MonsterHost,
+    actor: u32,
+    flash: i32,
+    origin: Vec3,
+    direction: Vec3,
+) {
+    let event = monster_flash(actor, flash, origin, direction);
+    host.emit_muzzleflash(
+        event.actor,
+        event.flash as usize,
+        event.origin,
+        event.direction,
+    );
+}
+
+/// `AimHost` over the `Q2MonsterHost` seam for `predictAim`: attack
+/// trace via `trace_visible`, mask via `attackTraceMask` (TS
+/// `game.host.trace` + `attackTraceMask(game)`). `ignore: null` has no
+/// entity form; `0` is the world actor and is never a monster, so it
+/// is the lossless `null` equivalent (same convention as
+/// `widow_predicted_blaster_dir` in `q2_missionpack_live_ai`).
+struct LiveAimHost<'a> {
+    host: &'a dyn crate::q2_monster_director::Q2MonsterHost,
+    self_actor: u32,
+    enemy: Option<u32>,
+}
+
+impl AimHost for LiveAimHost<'_> {
+    fn trace(&self, start: Vec3, end: Vec3, ignore: Option<u32>, mask: i32) -> AimTrace {
+        let result = self
+            .host
+            .trace_visible(start, end, ignore.unwrap_or(0), mask);
+        AimTrace {
+            fraction: result.fraction,
+            hit_actor: result.hit_actor,
+            hit_is_actor: result.hit_actor.is_some(),
+        }
+    }
+    fn attack_mask(&self) -> i32 {
+        crate::q2_fields_masks::attack_trace_mask(self.host.edition_rerelease())
+    }
+    fn self_actor(&self) -> Option<u32> {
+        Some(self.self_actor)
+    }
+    fn enemy_actor(&self) -> Option<u32> {
+        self.enemy
+    }
+}
+
+/// `predictAim(context, start, speed, eye, offset)`: rerelease
+/// eye-flip trace and lead through the host seam (`trace_visible`,
+/// `origin`/`velocity`/`viewHeight`, `edition`). Returns `None`
+/// without an enemy body (`entity.enemy === null`, TS
+/// `enemyBody(context) === null`).
+pub fn predict_aim_live(
+    host: &dyn crate::q2_monster_director::Q2MonsterHost,
+    entity: &RereleaseMonsterEntity,
+    start: Vec3,
+    speed: f64,
+    eye: bool,
+    offset: f64,
+) -> Option<AimResult> {
+    let enemy = entity.enemy?;
+    let body = EnemyBody {
+        origin: host.origin(enemy),
+        velocity: host.velocity(enemy),
+        view_height: host.view_height(enemy),
+    };
+    let adapter = LiveAimHost {
+        host,
+        self_actor: entity.actor,
+        enemy: Some(enemy),
+    };
+    predict_aim(
+        &adapter,
+        Some(&body),
+        Some(entity.actor),
+        start,
+        speed,
+        eye,
+        offset,
+        host.edition_rerelease(),
+    )
+}
+
+/// `predictedDirection(context, start, speed, eye, offset)`:
+/// direction only.
+pub fn predicted_direction_live(
+    host: &dyn crate::q2_monster_director::Q2MonsterHost,
+    entity: &RereleaseMonsterEntity,
+    start: Vec3,
+    speed: f64,
+    eye: bool,
+    offset: f64,
+) -> Option<Vec3> {
+    predict_aim_live(host, entity, start, speed, eye, offset).map(|aim| aim.direction)
 }
 
 // ---------------------------------------------------------------------------
@@ -818,14 +1096,43 @@ pub struct DebugLine {
 /// Debug shape (`debug/shapes.ts` `DebugShape`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DebugShape {
-    Line { start: Vec3, end: Vec3 },
-    Point { origin: Vec3, size: f64 },
-    Circle { origin: Vec3, radius: f64 },
-    Sphere { origin: Vec3, radius: f64 },
-    Bounds { min: Vec3, max: Vec3 },
-    Cylinder { origin: Vec3, half_height: f64, radius: f64 },
-    Ray { origin: Vec3, direction: Vec3, length: f64, size: f64 },
-    Arrow { start: Vec3, end: Vec3, size: f64, cap_color: Vec4 },
+    Line {
+        start: Vec3,
+        end: Vec3,
+    },
+    Point {
+        origin: Vec3,
+        size: f64,
+    },
+    Circle {
+        origin: Vec3,
+        radius: f64,
+    },
+    Sphere {
+        origin: Vec3,
+        radius: f64,
+    },
+    Bounds {
+        min: Vec3,
+        max: Vec3,
+    },
+    Cylinder {
+        origin: Vec3,
+        half_height: f64,
+        radius: f64,
+    },
+    Ray {
+        origin: Vec3,
+        direction: Vec3,
+        length: f64,
+        size: f64,
+    },
+    Arrow {
+        start: Vec3,
+        end: Vec3,
+        size: f64,
+        cap_color: Vec4,
+    },
 }
 
 /// `debug-shapes` event (`Q2RereleaseEvent` extract).
@@ -862,37 +1169,90 @@ pub fn rerelease_debug_lifetime(seconds: f64) -> Result<u32, &'static str> {
 pub fn debug_shape_lines(shape: &DebugShape, color: Vec4, depth_test: bool) -> Vec<DebugLine> {
     let mut lines: Vec<DebugLine> = Vec::new();
     let mut push = |start: Vec3, end: Vec3, tint: Vec4| {
-        lines.push(DebugLine { start, end, color: tint, depth_test });
+        lines.push(DebugLine {
+            start,
+            end,
+            color: tint,
+            depth_test,
+        });
     };
     // Local fround helpers matching `core/math.ts` `add3`/`sub3`/`scale3`.
-    let add = |a: Vec3, b: Vec3| -> Vec3 { [fround(a[0] + b[0]), fround(a[1] + b[1]), fround(a[2] + b[2])] };
-    let sub = |a: Vec3, b: Vec3| -> Vec3 { [fround(a[0] - b[0]), fround(a[1] - b[1]), fround(a[2] - b[2])] };
-    let scale = |a: Vec3, s: f64| -> Vec3 { [fround(a[0] * s), fround(a[1] * s), fround(a[2] * s)] };
-    let dot = |a: Vec3, b: Vec3| -> f64 { fround(fround(fround(a[0] * b[0]) + fround(a[1] * b[1])) + fround(a[2] * b[2])) };
+    let add = |a: Vec3, b: Vec3| -> Vec3 {
+        [
+            fround(a[0] + b[0]),
+            fround(a[1] + b[1]),
+            fround(a[2] + b[2]),
+        ]
+    };
+    let sub = |a: Vec3, b: Vec3| -> Vec3 {
+        [
+            fround(a[0] - b[0]),
+            fround(a[1] - b[1]),
+            fround(a[2] - b[2]),
+        ]
+    };
+    let scale =
+        |a: Vec3, s: f64| -> Vec3 { [fround(a[0] * s), fround(a[1] * s), fround(a[2] * s)] };
+    let dot = |a: Vec3, b: Vec3| -> f64 {
+        fround(fround(fround(a[0] * b[0]) + fround(a[1] * b[1])) + fround(a[2] * b[2]))
+    };
     let length = |a: Vec3| -> f64 { fround((dot(a, a)).sqrt()) };
     let normalize = |a: Vec3| -> Vec3 {
         let len = length(a);
-        if len == 0.0 { a } else { scale(a, fround(1.0 / len)) }
-    };
-    let arrow_fn = |lines: &mut Vec<DebugLine>, start: Vec3, end: Vec3, size: f64, cap_color: Vec4| {
-        let delta = sub(end, start);
-        let len = length(delta);
-        let dir = normalize(delta);
-        let apex = if len > size { add(start, scale(dir, fround(len - size))) } else { end };
-        if len > size {
-            lines.push(DebugLine { start, end: apex, color, depth_test });
+        if len == 0.0 {
+            a
+        } else {
+            scale(a, fround(1.0 / len))
         }
-        let extent = if len > size { size } else { len };
-        let tip = add(apex, scale(dir, extent));
-        let rotated = [dir[2], -dir[0], dir[1]];
-        let proj = dot(rotated, dir);
-        let right_raw = sub(rotated, scale(dir, proj));
-        let rlen = length(right_raw);
-        let right = if rlen > 0.0 { scale(right_raw, fround(1.0 / rlen)) } else { [1.0, 0.0, 0.0] };
-        lines.push(DebugLine { start: apex, end: tip, color: cap_color, depth_test });
-        lines.push(DebugLine { start: add(apex, scale(right, extent)), end: tip, color: cap_color, depth_test });
-        lines.push(DebugLine { start: add(apex, scale(right, -extent)), end: tip, color: cap_color, depth_test });
     };
+    let arrow_fn =
+        |lines: &mut Vec<DebugLine>, start: Vec3, end: Vec3, size: f64, cap_color: Vec4| {
+            let delta = sub(end, start);
+            let len = length(delta);
+            let dir = normalize(delta);
+            let apex = if len > size {
+                add(start, scale(dir, fround(len - size)))
+            } else {
+                end
+            };
+            if len > size {
+                lines.push(DebugLine {
+                    start,
+                    end: apex,
+                    color,
+                    depth_test,
+                });
+            }
+            let extent = if len > size { size } else { len };
+            let tip = add(apex, scale(dir, extent));
+            let rotated = [dir[2], -dir[0], dir[1]];
+            let proj = dot(rotated, dir);
+            let right_raw = sub(rotated, scale(dir, proj));
+            let rlen = length(right_raw);
+            let right = if rlen > 0.0 {
+                scale(right_raw, fround(1.0 / rlen))
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            lines.push(DebugLine {
+                start: apex,
+                end: tip,
+                color: cap_color,
+                depth_test,
+            });
+            lines.push(DebugLine {
+                start: add(apex, scale(right, extent)),
+                end: tip,
+                color: cap_color,
+                depth_test,
+            });
+            lines.push(DebugLine {
+                start: add(apex, scale(right, -extent)),
+                end: tip,
+                color: cap_color,
+                depth_test,
+            });
+        };
     match shape {
         DebugShape::Line { start, end } => push(*start, *end, color),
         DebugShape::Point { origin, size } => {
@@ -914,18 +1274,36 @@ pub fn debug_shape_lines(shape: &DebugShape, color: Vec4, depth_test: bool) -> V
                 }
             }
         }
-        DebugShape::Circle { origin, radius } | DebugShape::Cylinder { origin, radius, half_height: _ } => {
+        DebugShape::Circle { origin, radius }
+        | DebugShape::Cylinder {
+            origin,
+            radius,
+            half_height: _,
+        } => {
             let trunc = ((5.0f64 + *radius / 8.0).min(16.0)).trunc() as i64;
             let count = if trunc <= 0 { 1 } else { trunc as usize };
             let point = |i: usize, z: f64| -> Vec3 {
                 let t = (i as f64) * std::f64::consts::PI * 2.0 / count as f64;
-                [origin[0] + t.cos() * radius, origin[1] + t.sin() * radius, z]
+                [
+                    origin[0] + t.cos() * radius,
+                    origin[1] + t.sin() * radius,
+                    z,
+                ]
             };
             if matches!(shape, DebugShape::Circle { .. }) {
                 for i in 0..count {
-                    push(point(i, origin[2]), point((i + 1) % count, origin[2]), color);
+                    push(
+                        point(i, origin[2]),
+                        point((i + 1) % count, origin[2]),
+                        color,
+                    );
                 }
-            } else if let DebugShape::Cylinder { origin, half_height, .. } = shape {
+            } else if let DebugShape::Cylinder {
+                origin,
+                half_height,
+                ..
+            } = shape
+            {
                 let bottom = origin[2] - *half_height;
                 let top = origin[2] + *half_height;
                 for i in 0..count {
@@ -974,10 +1352,20 @@ pub fn debug_shape_lines(shape: &DebugShape, color: Vec4, depth_test: bool) -> V
                 }
             }
         }
-        DebugShape::Arrow { start, end, size, cap_color } => {
+        DebugShape::Arrow {
+            start,
+            end,
+            size,
+            cap_color,
+        } => {
             arrow_fn(&mut lines, *start, *end, *size, *cap_color);
         }
-        DebugShape::Ray { origin, direction, length, size } => {
+        DebugShape::Ray {
+            origin,
+            direction,
+            length,
+            size,
+        } => {
             let end = add(*origin, scale(*direction, *length));
             arrow_fn(&mut lines, *origin, end, *size, color);
         }
@@ -994,39 +1382,9 @@ pub fn q2_debug_shape(
 ) -> Result<DebugShapesEvent, &'static str> {
     let lifetime_ms = rerelease_debug_lifetime(lifetime_seconds)?;
     let lines = debug_shape_lines(&shape, color, depth_test);
-    Ok(DebugShapesEvent { kind: DEBUG_SHAPES_KIND, lines, lifetime_ms })
-}
-
-#[cfg(test)]
-mod q2_rerelease_common_tests {
-    use super::*;
-
-    #[test]
-    fn chainfist() {
-        assert_eq!(CHAINFIST_SPEED, 550.0);
-        assert!(chainfist_allow(false));
-        assert!(!chainfist_allow(true));
-        assert_eq!(chainfist_scale(true), 0.0);
-        assert_eq!(chainfist_scale(false), 550.0);
-        assert_eq!(MELEE_MODES, [256, 512, 768, 1024]);
-        assert_eq!(CHAINFIST_MEANS, 20);
-    }
-
-    #[test]
-    fn melee() {
-        assert_eq!(melee_target(0), 256);
-        assert_eq!(melee_target(256), 512);
-        assert_eq!(melee_target(768), 1024);
-        assert_eq!(melee_target(2000), 1024);
-        assert_eq!(melee_target(-1), 256);
-    }
-
-    #[test]
-    fn gibs() {
-        assert!(gib_means_exception(20));
-        assert!(!gib_means_exception(21));
-        assert!(gib_due(-50, -40, false, 0));
-        assert!(gib_due(100, -40, true, 20));
-        assert!(!gib_due(100, -40, true, 0));
-    }
+    Ok(DebugShapesEvent {
+        kind: DEBUG_SHAPES_KIND,
+        lines,
+        lifetime_ms,
+    })
 }

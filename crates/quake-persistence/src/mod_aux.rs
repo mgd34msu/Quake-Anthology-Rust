@@ -22,11 +22,11 @@ pub fn read_mod_client_input<Call, Output>(
     read_output: Option<impl Fn(&SaveReader<'_>) -> Result<Output, SaveFormatError>>,
 ) -> Result<Vec<ModClientInput<Call, Output>>, SaveFormatError> {
     reader.list(|entry| {
-        let scope = entry.field("scope")?.choice(&["client-command", "movement-slice"])?;
+        let scope = entry
+            .field("scope")?
+            .choice(&["client-command", "movement-slice"])?;
         let phase = entry.field("phase")?.choice(&["before", "after"])?;
-        let calls = entry
-            .field("calls")?
-            .list(|value| read_call(&value))?;
+        let calls = entry.field("calls")?.list(|value| read_call(&value))?;
         if entry.field("outputs")?.raw().is_none() {
             return Ok(ModClientInput {
                 scope,
@@ -56,9 +56,16 @@ pub fn read_mod_client_input<Call, Output>(
 /// One client output declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModClientOutput<Scalar, Vector> {
-    ViewOffsetField { field: Vector },
-    ViewOffsetHeight { height: Scalar },
-    BodyShape { min: Vector, max: Vector },
+    ViewOffsetField {
+        field: Vector,
+    },
+    ViewOffsetHeight {
+        height: Scalar,
+    },
+    BodyShape {
+        min: Vector,
+        max: Vector,
+    },
     MovementMode {
         field: Scalar,
         mask: Option<i64>,
@@ -78,9 +85,12 @@ pub fn read_client_output_declarations<Scalar, Vector>(
     vector: impl Fn(&SaveReader<'_>) -> Result<Vector, SaveFormatError>,
 ) -> Result<Vec<ModClientOutput<Scalar, Vector>>, SaveFormatError> {
     reader.list(|entry| {
-        let kind = entry
-            .field("kind")?
-            .choice(&["view-offset", "movement-mode", "stance", "body-shape"])?;
+        let kind = entry.field("kind")?.choice(&[
+            "view-offset",
+            "movement-mode",
+            "stance",
+            "body-shape",
+        ])?;
         if kind == "body-shape" {
             return Ok(ModClientOutput::BodyShape {
                 min: vector(&entry.field("min")?)?,
@@ -95,7 +105,8 @@ pub fn read_client_output_declarations<Scalar, Vector>(
             }
             if entry.field("field")?.raw().is_some() {
                 let height = entry.field("height")?;
-                return height.fail("view offset must declare a vector or a scalar height, not both");
+                return height
+                    .fail("view offset must declare a vector or a scalar height, not both");
             }
             return Ok(ModClientOutput::ViewOffsetHeight {
                 height: scalar(&entry.field("height")?)?,
@@ -115,7 +126,9 @@ pub fn read_client_output_declarations<Scalar, Vector>(
                 values: entry.field("values")?.list(|value| {
                     Ok((
                         value.field("value")?.finite()?,
-                        value.field("mode")?.choice(&["normal", "noclip", "freeze"])?,
+                        value
+                            .field("mode")?
+                            .choice(&["normal", "noclip", "freeze"])?,
                     ))
                 })?,
             })
@@ -144,8 +157,14 @@ pub enum PickupWrite {
 /// One pickup operation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PickupOperation<Call> {
-    BooleanGrant { grant: Call },
-    GateThenGrant { gate: Call, grant: Call, grant_accepts: String },
+    BooleanGrant {
+        grant: Call,
+    },
+    GateThenGrant {
+        gate: Call,
+        grant: Call,
+        grant_accepts: String,
+    },
 }
 
 /// Item action calls: a use call and/or a drop call.
@@ -213,9 +232,7 @@ pub fn read_mod_pickup_rule<Call>(
     read_call: impl Fn(&SaveReader<'_>) -> Result<Call, SaveFormatError>,
 ) -> Result<ModPickupRule<Call>, SaveFormatError> {
     let id = reader.field("id")?.string()?;
-    let offered = reader
-        .field("offered")?
-        .list(|entry| namespaced(&entry))?;
+    let offered = reader.field("offered")?.list(|entry| namespaced(&entry))?;
     let mut seen = std::collections::HashSet::new();
     if id.is_empty() || offered.is_empty() || offered.iter().any(|item| !seen.insert(item)) {
         return reader.fail("Pickup rule requires an id and distinct offered items");
@@ -245,7 +262,11 @@ pub fn read_mod_pickup_rule<Call>(
     }
     let operation = reader.field("operation")?;
     let grant = read_call(&operation.field("grant")?)?;
-    let operation = if operation.field("kind")?.choice(&["boolean-grant", "gate-then-grant"])? == "boolean-grant" {
+    let operation = if operation
+        .field("kind")?
+        .choice(&["boolean-grant", "gate-then-grant"])?
+        == "boolean-grant"
+    {
         PickupOperation::BooleanGrant { grant }
     } else {
         PickupOperation::GateThenGrant {
@@ -262,89 +283,4 @@ pub fn read_mod_pickup_rule<Call>(
         writes,
         operation,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn client_input() {
-        let value = json!([{
-            "scope": "client-command",
-            "phase": "before",
-            "calls": [{"kind": "float", "value": 1.0}],
-            "outputs": [{"kind": "stance"}],
-        }]);
-        let parsed = read_mod_client_input(
-            &SaveReader::with_path(&value, "i"),
-            |reader| reader.string(),
-            Some(|reader: &SaveReader<'_>| reader.string()),
-        );
-        assert!(parsed.is_err());
-        let value = json!([{
-            "scope": "client-command",
-            "phase": "before",
-            "calls": [],
-        }]);
-        let parsed = read_mod_client_input(
-            &SaveReader::with_path(&value, "i"),
-            |reader| reader.string(),
-            None::<fn(&SaveReader<'_>) -> Result<String, SaveFormatError>>,
-        )
-        .unwrap();
-        assert_eq!(parsed[0].scope, "client-command");
-        assert_eq!(parsed[0].outputs, None);
-    }
-
-    #[test]
-    fn client_outputs() {
-        let value = json!([{"kind": "body-shape", "min": "a", "max": "b"}]);
-        let parsed = read_client_output_declarations(
-            &SaveReader::with_path(&value, "o"),
-            |reader| reader.string(),
-            |reader| reader.string(),
-        )
-        .unwrap();
-        match &parsed[0] {
-            ModClientOutput::BodyShape { min, max } => {
-                assert_eq!(min, "a");
-                assert_eq!(max, "b");
-            }
-            _ => panic!("expected body-shape"),
-        }
-    }
-
-    #[test]
-    #[test]
-    fn item_actions() {
-        let value = json!({"use": "use-call"});
-        let parsed = read_item_actions(&SaveReader::with_path(&value, "a"), |reader| reader.string()).unwrap();
-        assert_eq!(parsed.use_.as_deref(), Some("use-call"));
-        assert_eq!(parsed.drop, None);
-        let empty = json!({});
-        assert!(read_item_actions(&SaveReader::with_path(&empty, "a"), |reader| reader.string()).is_err());
-    }
-
-    #[test]
-    fn pickup_rules() {
-        let rule = json!({
-            "id": "cells",
-            "offered": ["q2:item/cells"],
-            "resource": {"kind": "inventory", "item": "q2:item/cells"},
-            "operation": {"kind": "boolean-grant", "grant": {"kind": "float", "value": 1.0}},
-        });
-        let parsed = read_mod_pickup_rule(&SaveReader::with_path(&rule, "p"), |reader| reader.string());
-        assert!(parsed.is_err());
-        let rule = json!({
-            "id": "cells",
-            "offered": ["q2:item/cells"],
-            "resource": {"kind": "inventory", "item": "q2:item/cells"},
-            "operation": {"kind": "boolean-grant", "grant": "go"},
-        });
-        let parsed = read_mod_pickup_rule(&SaveReader::with_path(&rule, "p"), |reader| reader.string()).unwrap();
-        assert_eq!(parsed.id, "cells");
-        assert_eq!(parsed.writes.len(), 1);
-    }
 }

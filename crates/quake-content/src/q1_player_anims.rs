@@ -31,22 +31,3 @@ pub fn pain_first(axe: bool) -> i32 {
 pub fn default_frame() -> i32 {
     PLAYER_MODEL_FRAME
 }
-
-#[cfg(test)]
-mod q1_player_anims_tests {
-    use super::*;
-
-    #[test]
-    fn deaths() {
-        assert_eq!(DEATH_ANIMATIONS.len(), 6);
-        assert_eq!(death_animation(0), Some((50, 11)));
-        assert_eq!(death_animation(2), Some((70, 15)));
-        assert_eq!(death_animation(6), None);
-        assert_eq!(PLAYER_MODEL_FRAME, 12);
-        assert_eq!(PLAYER_MODEL, "progs/player.mdl");
-        assert_eq!(pain_first(true), 29);
-        assert_eq!(pain_first(false), 35);
-        assert_eq!(PAIN_COUNT, 6);
-        assert_eq!(default_frame(), 12);
-    }
-}

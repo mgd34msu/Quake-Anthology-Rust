@@ -220,21 +220,21 @@ pub fn project_dlight_texture(
                 } else {
                     0
                 });
-                let modulate: f64;
-                if distance.z > radius {
+
+                let modulate: f64 = if distance.z > radius {
                     clip |= 16;
-                    modulate = 0.0;
+                    0.0
                 } else if distance.z < -radius {
                     clip |= 32;
-                    modulate = 0.0;
+                    0.0
                 } else {
                     let height = distance.z.abs();
-                    modulate = if height < fround(radius * 0.5) {
+                    if height < fround(radius * 0.5) {
                         1.0
                     } else {
                         fround(fround(2.0 * fround(radius - height)) * scale)
-                    };
-                }
+                    }
+                };
                 clip_bits.push(clip as i64);
                 // Linux myftol is truncation; assignment to byte preserves the low eight bits.
                 let byte =
@@ -310,6 +310,3 @@ pub fn project_dlight_texture(
     }
     batches
 }
-
-#[cfg(test)]
-mod tests;

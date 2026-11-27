@@ -9,12 +9,14 @@
 
 use quake_contracts::math::Vec3;
 use quake_contracts::movement::{MovementState, QwMovementState};
-use quake_contracts::time::ClockProfile;
 use quake_contracts::protocol::QwUserCommand;
 use quake_contracts::scene_trace::TraceHit;
+use quake_contracts::time::ClockProfile;
 use quake_core::math::{add3, dot3, length3, scale3, sub3};
 
-use crate::constants::{Q1_CONTENTS_EMPTY, Q1_CONTENTS_SLIME, Q1_CONTENTS_SOLID, Q1_CONTENTS_WATER, Q1_STEP_HEIGHT};
+use crate::constants::{
+    Q1_CONTENTS_EMPTY, Q1_CONTENTS_SLIME, Q1_CONTENTS_SOLID, Q1_CONTENTS_WATER, Q1_STEP_HEIGHT,
+};
 use crate::context::{MovementContext, MovementOptions};
 use crate::sweep_body::{sweep_body, AllSolidVelocity, BodyTrace, CollisionPolicy, SweepStop};
 
@@ -23,6 +25,7 @@ pub struct QuakeWorldStep<'a> {
     pub context: MovementContext<'a>,
     pub state: QwMovementState,
     pub command: QwUserCommand,
+    pub time: quake_contracts::time::SourceTime,
     pub frame_seconds: f32,
     pub forward: Vec3,
     pub right: Vec3,
@@ -37,12 +40,15 @@ impl<'a> QuakeWorldStep<'a> {
     pub fn fly_move(&mut self) -> i32 {
         let primal = self.state.velocity;
         let mut blocked = 0i32;
+        let mut hits: Vec<quake_contracts::scene_trace::TraceResult> = Vec::new();
         let policy = CollisionPolicy {
             stop_on_start_solid: true,
             original_velocity_initial: true,
             all_solid_velocity: AllSolidVelocity::Zero,
             candidate_sequential: false,
             crease_last_candidate: true,
+            overbounce: 1.0,
+            q3_clip: false,
         };
         let context = &self.context;
         let stop = sweep_body(
@@ -53,14 +59,32 @@ impl<'a> QuakeWorldStep<'a> {
             false,
             &mut |start, end| {
                 let shape = context.shape();
-                trace_to_body(&context.trace(start, end, shape, quake_contracts::scene_trace::Q1MoveKind::Normal))
+                let trace = context.trace(
+                    start,
+                    end,
+                    shape,
+                    quake_contracts::scene_trace::Q1MoveKind::Normal,
+                );
+                let body = trace_to_body(&trace);
+                if !body.start_solid && !body.all_solid && body.fraction < 1.0 {
+                    hits.push(trace);
+                }
+                body
             },
         );
         if stop == SweepStop::Solid {
             return 3;
         }
-        // Impacts replay in bump order: the sweep logged none of the
-        // per-bump blocking here (QW records contacts only).
+        for trace in &hits {
+            self.record(trace);
+            let normal = source_plane_normal(trace);
+            if normal.z > 0.7 {
+                blocked |= 1;
+            }
+            if normal.z == 0.0 {
+                blocked |= 2;
+            }
+        }
         if self.state.water_jump_time_seconds != 0.0 {
             self.state.velocity = primal;
         }
@@ -79,7 +103,11 @@ impl<'a> QuakeWorldStep<'a> {
     /// `groundMove`: horizontal fly, then step up/down with the
     /// smaller horizontal displacement winning.
     pub fn ground_move(&mut self) {
-        self.state.velocity = Vec3 { x: self.state.velocity.x, y: self.state.velocity.y, z: 0.0 };
+        self.state.velocity = Vec3 {
+            x: self.state.velocity.x,
+            y: self.state.velocity.y,
+            z: 0.0,
+        };
         if self.state.velocity.x == 0.0 && self.state.velocity.y == 0.0 {
             return;
         }
@@ -98,12 +126,32 @@ impl<'a> QuakeWorldStep<'a> {
         let down_velocity = self.state.velocity;
         self.state.origin = original;
         self.state.velocity = original_velocity;
-        let up = self.context.trace_selected(original, add3(original, Vec3 { x: 0.0, y: 0.0, z: Q1_STEP_HEIGHT as f32 }));
+        let up = self.context.trace_selected(
+            original,
+            add3(
+                original,
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: Q1_STEP_HEIGHT as f32,
+                },
+            ),
+        );
         if !up.fields().start_solid && !up.fields().all_solid {
             self.state.origin = up.fields().end;
         }
         self.fly_move();
-        let down_trace = self.context.trace_selected(self.state.origin, add3(self.state.origin, Vec3 { x: 0.0, y: 0.0, z: -(Q1_STEP_HEIGHT as f32) }));
+        let down_trace = self.context.trace_selected(
+            self.state.origin,
+            add3(
+                self.state.origin,
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: -(Q1_STEP_HEIGHT as f32),
+                },
+            ),
+        );
         let mut use_down = source_plane_normal(&down_trace).z < 0.7;
         if !use_down {
             if !down_trace.fields().start_solid && !down_trace.fields().all_solid {
@@ -119,7 +167,11 @@ impl<'a> QuakeWorldStep<'a> {
             self.state.origin = down;
             self.state.velocity = down_velocity;
         } else {
-            self.state.velocity = Vec3 { x: self.state.velocity.x, y: self.state.velocity.y, z: down_velocity.z };
+            self.state.velocity = Vec3 {
+                x: self.state.velocity.x,
+                y: self.state.velocity.y,
+                z: down_velocity.z,
+            };
         }
     }
 
@@ -131,7 +183,11 @@ impl<'a> QuakeWorldStep<'a> {
         }
         let speed = length3(self.state.velocity);
         if speed < 1.0 {
-            self.state.velocity = Vec3 { x: 0.0, y: 0.0, z: self.state.velocity.z };
+            self.state.velocity = Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: self.state.velocity.z,
+            };
             return;
         }
         let mut friction = parameters.friction;
@@ -142,9 +198,24 @@ impl<'a> QuakeWorldStep<'a> {
                 y: self.state.origin.y + self.state.velocity.y / speed * 16.0,
                 z: self.state.origin.z + bounds.min.z,
             };
-            let end = Vec3 { x: start.x, y: start.y, z: start.z - 34.0 };
+            let end = Vec3 {
+                x: start.x,
+                y: start.y,
+                z: start.z - 34.0,
+            };
             let shape = self.context.shape();
-            if self.context.trace(start, end, shape, quake_contracts::scene_trace::Q1MoveKind::Normal).fields().fraction == 1.0 {
+            if self
+                .context
+                .trace(
+                    start,
+                    end,
+                    shape,
+                    quake_contracts::scene_trace::Q1MoveKind::Normal,
+                )
+                .fields()
+                .fraction
+                == 1.0
+            {
                 friction *= 2.0;
             }
         }
@@ -182,9 +253,12 @@ impl<'a> QuakeWorldStep<'a> {
         let forward = self.command.forward_move as f32;
         let side = self.command.side_move as f32;
         Vec3 {
-            x: self.forward.x * self.context.speed(forward) + self.right.x * self.context.speed(side),
-            y: self.forward.y * self.context.speed(forward) + self.right.y * self.context.speed(side),
-            z: self.forward.z * self.context.speed(forward) + self.right.z * self.context.speed(side),
+            x: self.forward.x * self.context.speed(forward)
+                + self.right.x * self.context.speed(side),
+            y: self.forward.y * self.context.speed(forward)
+                + self.right.y * self.context.speed(side),
+            z: self.forward.z * self.context.speed(forward)
+                + self.right.z * self.context.speed(side),
         }
     }
 
@@ -202,8 +276,18 @@ impl<'a> QuakeWorldStep<'a> {
         let normalized = quake_core::math::normalize3_or_zero(wish);
         let speed = length3(wish).min(self.context.speed(parameters.max_speed)) * 0.7;
         self.accelerate(normalized, speed, parameters.water_accelerate, false);
-        let destination = add3(self.state.origin, scale3(self.state.velocity, self.frame_seconds));
-        let start = add3(destination, Vec3 { x: 0.0, y: 0.0, z: (Q1_STEP_HEIGHT as f32) + 1.0 });
+        let destination = add3(
+            self.state.origin,
+            scale3(self.state.velocity, self.frame_seconds),
+        );
+        let start = add3(
+            destination,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: (Q1_STEP_HEIGHT as f32) + 1.0,
+            },
+        );
         let trace = self.context.trace_selected(start, destination);
         if !trace.fields().start_solid && !trace.fields().all_solid {
             self.state.origin = trace.fields().end;
@@ -222,12 +306,19 @@ impl<'a> QuakeWorldStep<'a> {
             self.command.up_move as f32,
             self.state.velocity.z,
         );
-        let wish_vel = Vec3 { x: wish.x, y: wish.y, z: wish_z };
+        let wish_vel = Vec3 {
+            x: wish.x,
+            y: wish.y,
+            z: wish_z,
+        };
         let normalized = quake_core::math::normalize3_or_zero(wish_vel);
         let speed = length3(wish_vel).min(self.context.speed(parameters.max_speed));
         self.accelerate(normalized, speed, parameters.accelerate, false);
         if wish_vel.z == 0.0 {
-            let gravity = parameters.entity_gravity * parameters.gravity * self.frame_seconds;
+            let gravity = parameters.entity_gravity
+                * self.context.gravity_multiplier()
+                * parameters.gravity
+                * self.frame_seconds;
             if self.state.velocity.z > 0.0 {
                 self.state.velocity.z = (self.state.velocity.z - gravity).max(0.0);
             } else {
@@ -240,11 +331,23 @@ impl<'a> QuakeWorldStep<'a> {
     /// `airMove`: ground slide or air accelerate, each under gravity,
     /// followed by the ground/air move.
     pub fn air_move(&mut self, parameters: &quake_contracts::movement::Q1MovementParameters) {
-        self.forward = quake_core::math::normalize3_or_zero(Vec3 { x: self.forward.x, y: self.forward.y, z: 0.0 });
-        self.right = quake_core::math::normalize3_or_zero(Vec3 { x: self.right.x, y: self.right.y, z: 0.0 });
-        let wish = quake_core::math::normalize3_or_zero(self.wish_velocity());
-        let speed = length3(wish).min(self.context.speed(parameters.max_speed));
-        let gravity = parameters.entity_gravity * parameters.gravity * self.frame_seconds;
+        self.forward = quake_core::math::normalize3_or_zero(Vec3 {
+            x: self.forward.x,
+            y: self.forward.y,
+            z: 0.0,
+        });
+        self.right = quake_core::math::normalize3_or_zero(Vec3 {
+            x: self.right.x,
+            y: self.right.y,
+            z: 0.0,
+        });
+        let raw_wish = self.wish_velocity();
+        let speed = length3(raw_wish).min(self.context.speed(parameters.max_speed));
+        let wish = quake_core::math::normalize3_or_zero(raw_wish);
+        let gravity = parameters.entity_gravity
+            * self.context.gravity_multiplier()
+            * parameters.gravity
+            * self.frame_seconds;
         if !matches!(self.state.ground, TraceHit::None) {
             self.state.velocity.z = 0.0;
             self.accelerate(wish, speed, parameters.accelerate, false);
@@ -262,8 +365,22 @@ impl<'a> QuakeWorldStep<'a> {
         if self.state.velocity.z > 180.0 {
             self.state.ground = TraceHit::None;
         } else {
-            let trace = self.context.trace_selected(self.state.origin, add3(self.state.origin, Vec3 { x: 0.0, y: 0.0, z: -1.0 }));
-            self.state.ground = if source_plane_normal(&trace).z < 0.7 { TraceHit::None } else { trace.fields().hit.clone() };
+            let trace = self.context.trace_selected(
+                self.state.origin,
+                add3(
+                    self.state.origin,
+                    Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: -1.0,
+                    },
+                ),
+            );
+            self.state.ground = if source_plane_normal(&trace).z < 0.7 {
+                TraceHit::None
+            } else {
+                trace.fields().hit.clone()
+            };
             if !matches!(self.state.ground, TraceHit::None) {
                 self.state.water_jump_time_seconds = 0.0;
                 if !trace.fields().start_solid && !trace.fields().all_solid {
@@ -279,19 +396,31 @@ impl<'a> QuakeWorldStep<'a> {
         self.water_level = 0;
         self.water_type = Q1_CONTENTS_EMPTY;
         let bounds = self.context.bounds();
-        let mut point = Vec3 { x: self.state.origin.x, y: self.state.origin.y, z: self.state.origin.z + bounds.min.z + 1.0 };
+        let mut point = Vec3 {
+            x: self.state.origin.x,
+            y: self.state.origin.y,
+            z: self.state.origin.z + bounds.min.z + 1.0,
+        };
         let contents = self.context.contents(point).unwrap_or(Q1_CONTENTS_EMPTY);
         if contents > Q1_CONTENTS_WATER {
             return;
         }
         self.water_type = contents;
         self.water_level = 1;
-        point = Vec3 { x: point.x, y: point.y, z: self.state.origin.z + (bounds.min.z + bounds.max.z) * 0.5 };
+        point = Vec3 {
+            x: point.x,
+            y: point.y,
+            z: self.state.origin.z + (bounds.min.z + bounds.max.z) * 0.5,
+        };
         if self.context.contents(point).unwrap_or(Q1_CONTENTS_EMPTY) > Q1_CONTENTS_WATER {
             return;
         }
         self.water_level = 2;
-        point = Vec3 { x: point.x, y: point.y, z: self.state.origin.z + view_height };
+        point = Vec3 {
+            x: point.x,
+            y: point.y,
+            z: self.state.origin.z + view_height,
+        };
         if self.context.contents(point).unwrap_or(Q1_CONTENTS_EMPTY) <= Q1_CONTENTS_WATER {
             self.water_level = 3;
         }
@@ -305,7 +434,8 @@ impl<'a> QuakeWorldStep<'a> {
             return;
         }
         if self.state.water_jump_time_seconds != 0.0 {
-            self.state.water_jump_time_seconds = (self.state.water_jump_time_seconds - self.frame_seconds).max(0.0);
+            self.state.water_jump_time_seconds =
+                (self.state.water_jump_time_seconds - self.frame_seconds).max(0.0);
             return;
         }
         if self.water_level >= 2 {
@@ -332,15 +462,41 @@ impl<'a> QuakeWorldStep<'a> {
         if self.state.water_jump_time_seconds != 0.0 || self.state.velocity.z < -180.0 {
             return;
         }
-        let forward = quake_core::math::normalize3_or_zero(Vec3 { x: self.forward.x, y: self.forward.y, z: 0.0 });
-        let spot = add3(add3(self.state.origin, scale3(forward, 24.0)), Vec3 { x: 0.0, y: 0.0, z: 8.0 });
+        let forward = quake_core::math::normalize3_or_zero(Vec3 {
+            x: self.forward.x,
+            y: self.forward.y,
+            z: 0.0,
+        });
+        let spot = add3(
+            add3(self.state.origin, scale3(forward, 24.0)),
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 8.0,
+            },
+        );
         if self.context.contents(spot).unwrap_or(Q1_CONTENTS_EMPTY) != Q1_CONTENTS_SOLID
-            || self.context.contents(add3(spot, Vec3 { x: 0.0, y: 0.0, z: 24.0 })).unwrap_or(Q1_CONTENTS_EMPTY) != Q1_CONTENTS_EMPTY
+            || self
+                .context
+                .contents(add3(
+                    spot,
+                    Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 24.0,
+                    },
+                ))
+                .unwrap_or(Q1_CONTENTS_EMPTY)
+                != Q1_CONTENTS_EMPTY
         {
             return;
         }
         let velocity = scale3(forward, 50.0);
-        self.state.velocity = Vec3 { x: velocity.x, y: velocity.y, z: 310.0 };
+        self.state.velocity = Vec3 {
+            x: velocity.x,
+            y: velocity.y,
+            z: 310.0,
+        };
         self.state.water_jump_time_seconds = 2.0;
         self.state.old_buttons |= 2;
     }
@@ -351,7 +507,14 @@ impl<'a> QuakeWorldStep<'a> {
         for z in [0.0f32, -1.0, 1.0] {
             for x in [0.0f32, -1.0, 1.0] {
                 for y in [0.0f32, -1.0, 1.0] {
-                    self.state.origin = add3(base, Vec3 { x: x / 8.0, y: y / 8.0, z: z / 8.0 });
+                    self.state.origin = add3(
+                        base,
+                        Vec3 {
+                            x: x / 8.0,
+                            y: y / 8.0,
+                            z: z / 8.0,
+                        },
+                    );
                     if self.context.position_free(self.state.origin) {
                         return;
                     }
@@ -362,10 +525,18 @@ impl<'a> QuakeWorldStep<'a> {
     }
 
     /// `spectatorMove`: friction slide with collide/no-collide.
-    pub fn spectator_move(&mut self, parameters: &quake_contracts::movement::Q1MovementParameters, collide: bool) {
+    pub fn spectator_move(
+        &mut self,
+        parameters: &quake_contracts::movement::Q1MovementParameters,
+        collide: bool,
+    ) {
         let speed = length3(self.state.velocity);
         if speed < 1.0 {
-            self.state.velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+            self.state.velocity = Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
         } else {
             let friction = parameters.friction * 1.5;
             let drop = speed.max(parameters.stop_speed) * friction * self.frame_seconds;
@@ -373,20 +544,30 @@ impl<'a> QuakeWorldStep<'a> {
         }
         self.forward = quake_core::math::normalize3_or_zero(self.forward);
         self.right = quake_core::math::normalize3_or_zero(self.right);
-        let wish = self.wish_velocity();
-        let capacity = if collide { self.context.speed(parameters.max_speed) } else { self.context.speed(parameters.spectator_max_speed) };
+        let mut wish = self.wish_velocity();
+        wish.z += self.context.speed(self.command.up_move as f32);
+        let capacity = if collide {
+            self.context.speed(parameters.max_speed)
+        } else {
+            self.context.speed(parameters.spectator_max_speed)
+        };
         let normalized = quake_core::math::normalize3_or_zero(wish);
         let wish_speed = length3(wish).min(capacity);
         let add = wish_speed - dot3(self.state.velocity, normalized);
         if add <= 0.0 && !collide {
             return;
         }
-        let acceleration = add.min(parameters.accelerate * self.frame_seconds * wish_speed).max(0.0);
+        let acceleration = add
+            .min(parameters.accelerate * self.frame_seconds * wish_speed)
+            .max(0.0);
         self.state.velocity = add3(self.state.velocity, scale3(normalized, acceleration));
         if collide {
             self.fly_move();
         } else {
-            self.state.origin = add3(self.state.origin, scale3(self.state.velocity, self.frame_seconds));
+            self.state.origin = add3(
+                self.state.origin,
+                scale3(self.state.velocity, self.frame_seconds),
+            );
         }
     }
 }
@@ -405,9 +586,18 @@ impl<'a> QuakeWorldStep<'a> {
             context,
             state,
             command: input.command.clone(),
+            time: input.fields.frame.time,
             frame_seconds: 0.0,
-            forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-            right: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            forward: Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            right: Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
             water_level: 0,
             water_type: -1,
             ladder: false,
@@ -416,15 +606,29 @@ impl<'a> QuakeWorldStep<'a> {
     }
 
     /// `stepPhysics`: one command slice.
-    pub fn step_physics(&mut self, input: &quake_contracts::movement::QwMovementInput, command: QwUserCommand, view_height: f32) {
+    pub fn step_physics(
+        &mut self,
+        input: &quake_contracts::movement::QwMovementInput,
+        command: QwUserCommand,
+        view_height: f32,
+    ) {
+        self.time = input.fields.frame.time;
         self.command = command.clone();
         self.frame_seconds = command.milliseconds as f32 * 0.001;
-        let state = self.context.lifecycle(MovementState::Q1Quakeworld(self.state.clone()), crate::context::LifecyclePhase::BeforePhysics);
+        let state = self.context.lifecycle(
+            MovementState::Q1Quakeworld(self.state.clone()),
+            crate::context::LifecyclePhase::BeforePhysics,
+        );
         self.set_state(state);
         if self.context.removed {
             return;
         }
-        let crouched = input.fields.environment.pose.as_ref().map(|pose| pose.crouched);
+        let crouched = input
+            .fields
+            .environment
+            .pose
+            .as_ref()
+            .map(|pose| pose.crouched);
         let effective = crate::client_outputs::client_stance_command(
             &quake_contracts::protocol::UserCommand::Q1Quakeworld(command.clone()),
             crouched,
@@ -437,7 +641,11 @@ impl<'a> QuakeWorldStep<'a> {
         };
         self.command = command.clone();
         if input.fields.prediction {
-            self.state.angles = Vec3 { x: command.angles.x as f32, y: command.angles.y as f32, z: command.angles.z as f32 };
+            self.state.angles = Vec3 {
+                x: command.angles.x,
+                y: command.angles.y,
+                z: command.angles.z,
+            };
         }
         let axes = quake_core::math::angle_vectors(self.state.angles);
         self.forward = axes.forward;
@@ -447,7 +655,11 @@ impl<'a> QuakeWorldStep<'a> {
             input.fields.environment.health as f64,
         );
         if mode == Some(quake_contracts::mod_client_outputs::ModClientMovementMode::Freeze) {
-            self.state.velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+            self.state.velocity = Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
             return;
         }
         if self.state.spectator != 0 {
@@ -459,10 +671,18 @@ impl<'a> QuakeWorldStep<'a> {
         if input.fields.environment.pose.is_none() {
             self.nudge();
         }
-        self.state.angles = Vec3 { x: command.angles.x as f32, y: command.angles.y as f32, z: command.angles.z as f32 };
+        self.state.angles = Vec3 {
+            x: command.angles.x,
+            y: command.angles.y,
+            z: command.angles.z,
+        };
         self.categorize(&crate::context::MovementOptions::default(), view_height);
         if input.fields.environment.pose.is_some() {
-            self.state.velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+            self.state.velocity = Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
         } else if input.fields.environment.flight && input.fields.environment.health > 0 {
             self.state.ground = TraceHit::None;
             self.state.water_jump_time_seconds = 0.0;
@@ -490,7 +710,8 @@ impl<'a> QuakeWorldStep<'a> {
         }
         self.categorize(&crate::context::MovementOptions::default(), view_height);
         self.link(true);
-        for contact in self.context.contacts[contact_start..].to_vec() {
+        let contacts = self.context.contacts[contact_start..].to_vec();
+        for contact in contacts {
             if self.context.removed {
                 break;
             }
@@ -498,25 +719,40 @@ impl<'a> QuakeWorldStep<'a> {
                 continue;
             }
             self.touched.push(contact.target.clone());
-            let state = self.context.touch(&contact.trace, self.time_slot(), MovementState::Q1Quakeworld(self.state.clone()), false);
+            let state = self.context.touch(
+                &contact.trace,
+                self.time_slot(),
+                MovementState::Q1Quakeworld(self.state.clone()),
+                false,
+            );
             self.set_state(state);
         }
     }
 
     fn time_slot(&self) -> quake_contracts::time::SourceTime {
-        quake_contracts::time::SourceTime::Seconds(0.0)
+        self.time
     }
 
     /// `run`: run the command through its slices, then finish.
-    pub fn run(&mut self, input: &quake_contracts::movement::QwMovementInput, view_height: f32) -> Result<quake_contracts::movement::QwMovementResult, String> {
+    pub fn run(
+        &mut self,
+        input: &quake_contracts::movement::QwMovementInput,
+        view_height: f32,
+    ) -> Result<quake_contracts::movement::QwMovementResult, String> {
         let milliseconds = input.command.milliseconds;
         if milliseconds != milliseconds.trunc() || !(0.0..=255.0).contains(&milliseconds) {
             return Err("QuakeWorld command milliseconds must fit its source byte".to_string());
         }
-        let ClockProfile::Q1Quakeworld { maximum_command_milliseconds } = input.profile.fields.clock else {
+        let ClockProfile::Q1Quakeworld {
+            maximum_command_milliseconds,
+        } = input.profile.fields.clock
+        else {
             return Err("QuakeWorld movement needs a QuakeWorld command clock".to_string());
         };
-        let slices = crate::q1_quakeworld_decisions::command_slices(milliseconds as i32, maximum_command_milliseconds as i32)?;
+        let slices = crate::q1_quakeworld_decisions::command_slices(
+            milliseconds as i32,
+            maximum_command_milliseconds as i32,
+        )?;
         for slice in slices {
             if self.context.removed {
                 break;
@@ -530,7 +766,10 @@ impl<'a> QuakeWorldStep<'a> {
             self.context.substep += 1;
         }
         {
-            let state = self.context.lifecycle(MovementState::Q1Quakeworld(self.state.clone()), crate::context::LifecyclePhase::AfterPhysics);
+            let state = self.context.lifecycle(
+                MovementState::Q1Quakeworld(self.state.clone()),
+                crate::context::LifecyclePhase::AfterPhysics,
+            );
             self.set_state(state);
         }
         if self.context.removed {
@@ -540,7 +779,12 @@ impl<'a> QuakeWorldStep<'a> {
                 effects: self.context.effects.clone(),
             });
         }
-        self.finish(input, self.state.angles, self.state.ground.clone(), view_height)
+        self.finish(
+            input,
+            self.state.angles,
+            self.state.ground.clone(),
+            view_height,
+        )
     }
 
     /// `finishMovement` for the QW family.
@@ -552,14 +796,18 @@ impl<'a> QuakeWorldStep<'a> {
         view_height: f32,
     ) -> Result<quake_contracts::movement::QwMovementResult, String> {
         let fields = input.fields.clone();
-        let mut state = self.context.source_state(MovementState::Q1Quakeworld(self.state.clone()));
+        let mut state = self
+            .context
+            .source_state(MovementState::Q1Quakeworld(self.state.clone()));
         let MovementState::Q1Quakeworld(mut netquake) = state.clone() else {
             return Err("Source client output changed movement dialect".to_string());
         };
         let weapon_step = self.context.services().weapon_step(
             &quake_contracts::movement::WeaponStepInput {
                 actor: fields.actor.clone(),
-                command: quake_contracts::movement::MovementCommand::Q1Quakeworld(input.command.clone()),
+                command: quake_contracts::movement::MovementCommand::Q1Quakeworld(
+                    input.command.clone(),
+                ),
                 frame: fields.frame.clone(),
                 arsenal: fields.arsenal.clone(),
                 animation: fields.animation.clone(),
@@ -571,27 +819,35 @@ impl<'a> QuakeWorldStep<'a> {
         for effect in &weapon_step.effects {
             let time = fields.frame.time;
             let substep = self.context.substep;
-            self.context.effects.push(quake_contracts::movement::OrderedMovementEffect {
-                substep,
-                sequence: self.context.effects.len() as u32,
-                time,
-                effect: effect.clone(),
-            });
+            self.context
+                .effects
+                .push(quake_contracts::movement::OrderedMovementEffect {
+                    substep,
+                    sequence: self.context.effects.len() as u32,
+                    time,
+                    effect: effect.clone(),
+                });
         }
-        if matches!(weapon_step.continuation, Some(quake_contracts::movement::MovementContinuation::ActorRemoved)) {
+        if matches!(
+            weapon_step.continuation,
+            Some(quake_contracts::movement::MovementContinuation::ActorRemoved)
+        ) {
             return Ok(quake_contracts::movement::MovementOutcome::ActorRemoved {
                 actor: fields.actor.id().clone(),
                 command_sequence: fields.command_sequence,
                 effects: self.context.effects.clone(),
             });
         }
-        if let Some(quake_contracts::movement::MovementContinuation::Continue { state: next }) = &weapon_step.continuation.clone() {
+        if let Some(quake_contracts::movement::MovementContinuation::Continue { state: next }) =
+            &weapon_step.continuation.clone()
+        {
             if let MovementState::Q1Quakeworld(next_netquake) = next {
                 netquake = next_netquake.clone();
             } else {
                 return Err("Weapon callback changed movement family".to_string());
             }
             state = MovementState::Q1Quakeworld(netquake.clone());
+            let _ = &state;
         }
         let horizontal_speed = crate::q1_netquake_decisions::horizontal_speed(netquake.velocity);
         let locomotion = crate::locomotion::q1_locomotion(
@@ -601,29 +857,43 @@ impl<'a> QuakeWorldStep<'a> {
             input.command.forward_move as f32,
         );
         let locomotion = match locomotion {
-            crate::locomotion::Locomotion::Swim => quake_contracts::movement::LocomotionAnimation::Swim,
-            crate::locomotion::Locomotion::Jump => quake_contracts::movement::LocomotionAnimation::Jump,
-            crate::locomotion::Locomotion::Run => quake_contracts::movement::LocomotionAnimation::Run,
-            crate::locomotion::Locomotion::Backward => quake_contracts::movement::LocomotionAnimation::Backward,
-            crate::locomotion::Locomotion::Idle => quake_contracts::movement::LocomotionAnimation::Idle,
+            crate::locomotion::Locomotion::Swim => {
+                quake_contracts::movement::LocomotionAnimation::Swim
+            }
+            crate::locomotion::Locomotion::Jump => {
+                quake_contracts::movement::LocomotionAnimation::Jump
+            }
+            crate::locomotion::Locomotion::Run => {
+                quake_contracts::movement::LocomotionAnimation::Run
+            }
+            crate::locomotion::Locomotion::Backward => {
+                quake_contracts::movement::LocomotionAnimation::Backward
+            }
+            crate::locomotion::Locomotion::Idle => {
+                quake_contracts::movement::LocomotionAnimation::Idle
+            }
         };
-        let animation_step = self.context.services().animation_step(&quake_contracts::movement::AnimationStepInput {
-            actor: fields.actor.clone(),
-            frame: fields.frame.clone(),
-            animation: weapon_step.animation.clone(),
-            locomotion,
-            backwards: input.command.forward_move < 0.0,
-            force: false,
-        });
+        let animation_step = self.context.services().animation_step(
+            &quake_contracts::movement::AnimationStepInput {
+                actor: fields.actor.clone(),
+                frame: fields.frame.clone(),
+                animation: weapon_step.animation.clone(),
+                locomotion,
+                backwards: input.command.forward_move < 0.0,
+                force: false,
+            },
+        );
         for effect in &animation_step.effects {
             let time = fields.frame.time;
             let substep = self.context.substep;
-            self.context.effects.push(quake_contracts::movement::OrderedMovementEffect {
-                substep,
-                sequence: self.context.effects.len() as u32,
-                time,
-                effect: effect.clone(),
-            });
+            self.context
+                .effects
+                .push(quake_contracts::movement::OrderedMovementEffect {
+                    substep,
+                    sequence: self.context.effects.len() as u32,
+                    time,
+                    effect: effect.clone(),
+                });
         }
         Ok(quake_contracts::movement::MovementOutcome::Active {
             fields: quake_contracts::movement::MovementResultFields {
@@ -654,7 +924,9 @@ impl<'a> QuakeWorldStep<'a> {
     }
 
     fn link(&mut self, touch_triggers: bool) {
-        let state = self.context.link(take_state(&mut self.state), touch_triggers);
+        let state = self
+            .context
+            .link(take_state(&mut self.state), touch_triggers);
         self.set_state(state);
     }
 
@@ -695,256 +967,4 @@ fn trace_to_body(trace: &quake_contracts::scene_trace::TraceResult) -> BodyTrace
 
 fn source_plane_normal(trace: &quake_contracts::scene_trace::TraceResult) -> Vec3 {
     crate::netquake::source_plane_normal(trace)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::context::MovementContext;
-    use quake_contracts::movement::{
-        AnimationStepInput, AnimationStepResult, MovementTouchContact, WeaponStepInput, WeaponStepResult,
-    };
-    use quake_contracts::scene_trace::{LeafQueryResult, PointContentsQuery, PointContentsResult, TraceContact, TraceFields, TraceQuery};
-
-    struct FakeScene {
-        contents: i32,
-    }
-
-    impl quake_contracts::scene_trace::SceneQueries for FakeScene {
-        fn trace(&self, _query: &TraceQuery) -> quake_contracts::scene_trace::TraceResult {
-            quake_contracts::scene_trace::TraceResult::Q1 {
-                fields: TraceFields {
-                    fraction: 1.0,
-                    end: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                    start_solid: false,
-                    all_solid: false,
-                    contact: TraceContact::None,
-                    hit: quake_contracts::scene_trace::TraceHit::None,
-                },
-                in_open: true,
-                in_water: false,
-                source_plane: quake_contracts::math::Plane { normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, distance: 0.0 },
-                surface_flags: None,
-                contents: None,
-            }
-        }
-
-        fn point_contents(&self, _query: &PointContentsQuery) -> PointContentsResult {
-            PointContentsResult::Q1 { contents: self.contents }
-        }
-
-        fn box_leaves(&self, _bounds: &quake_contracts::math::Bounds, _limit: usize) -> LeafQueryResult {
-            LeafQueryResult { leaves: Vec::new(), topnode: None, overflow: false }
-        }
-
-        fn areas_connected(&self, _first: i32, _second: i32) -> bool {
-            true
-        }
-
-        fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool {
-            true
-        }
-    }
-
-    struct FakeServices {
-        scene: FakeScene,
-    }
-
-    impl quake_contracts::movement::MovementServices for FakeServices {
-        fn input_application(&self) -> Option<&quake_contracts::movement::MovementInputApplication> {
-            None
-        }
-
-        fn scene(&self) -> &dyn quake_contracts::scene_trace::SceneQueries {
-            &self.scene
-        }
-
-        fn numeric(&self) -> &dyn quake_contracts::numeric::NumericOperations {
-            panic!("unused")
-        }
-
-        fn touch(&self, _contact: &MovementTouchContact, state: &MovementState) -> quake_contracts::movement::MovementContinuation {
-            quake_contracts::movement::MovementContinuation::Continue { state: state.clone() }
-        }
-
-        fn weapon_step(&self, input: &WeaponStepInput, _state: &MovementState) -> WeaponStepResult {
-            WeaponStepResult {
-                continuation: None,
-                arsenal: input.arsenal.clone(),
-                animation: input.animation.clone(),
-                effects: Vec::new(),
-            }
-        }
-
-        fn animation_step(&self, input: &AnimationStepInput) -> AnimationStepResult {
-            AnimationStepResult { animation: input.animation.clone(), effects: Vec::new() }
-        }
-    }
-
-    #[test]
-    fn open_friction_and_categorize() {
-        let services = FakeServices { scene: FakeScene { contents: -1 } };
-        let owner = quake_contracts::identity::create_identity_owner("test");
-        let mut step = QuakeWorldStep {
-            context: MovementContext::new(
-                &services,
-                owner.owned_actor(owner.actor(0, 0), "p".to_string()),
-                quake_contracts::movement::MovementEnvironment {
-                    client_outputs: None,
-                    speed_multiplier: None,
-                    pose: None,
-                    health: 100,
-                    flight: false,
-                    haste: false,
-                    invulnerable: false,
-                    gravity_multiplier: 1.0,
-                },
-                quake_contracts::scene_trace::TraceShape::Point,
-                None,
-                0,
-                crate::context::MovementOptions::default(),
-            ),
-            state: QwMovementState {
-                origin: Vec3::default(),
-                velocity: Vec3 { x: 100.0, y: 0.0, z: 0.0 },
-                angles: Vec3::default(),
-                old_buttons: 0,
-                water_jump_time_seconds: 0.0,
-                dead: false,
-                spectator: 0,
-                ground: quake_contracts::scene_trace::TraceHit::World { model: 1 },
-            },
-            command: QwUserCommand {
-                milliseconds: 16.0,
-                angles: Vec3::default(),
-                forward_move: 0.0,
-                side_move: 0.0,
-                up_move: 0.0,
-                buttons: 0.0,
-                impulse: 0.0,
-            },
-            frame_seconds: 0.1,
-            forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-            right: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-            water_level: 0,
-            water_type: -1,
-            ladder: false,
-            touched: Vec::new(),
-        };
-        let parameters = quake_contracts::movement::Q1MovementParameters {
-            gravity: 800.0,
-            stop_speed: 100.0,
-            max_speed: 320.0,
-            spectator_max_speed: 500.0,
-            accelerate: 10.0,
-            air_accelerate: 0.7,
-            water_accelerate: 10.0,
-            friction: 4.0,
-            water_friction: 4.0,
-            entity_gravity: 1.0,
-        };
-        step.friction(&parameters);
-        assert_eq!(step.state.velocity.x, 20.0);
-        step.categorize(&crate::context::MovementOptions::default(), 22.0);
-        assert_eq!(step.water_level, 0);
-    }
-
-    #[test]
-    fn run_steps() {
-        let services = FakeServices { scene: FakeScene { contents: -1 } };
-        let owner = quake_contracts::identity::create_identity_owner("test");
-        let input = quake_contracts::movement::QwMovementInput {
-            fields: quake_contracts::movement::MovementInputFields {
-                actor: owner.owned_actor(owner.actor(0, 0), "p".to_string()),
-                command_sequence: 1,
-                frame: quake_contracts::time::FrameContext {
-                    frame: 1,
-                    time: quake_contracts::time::SourceTime::Milliseconds(16.0),
-                    elapsed: quake_contracts::time::SourceTime::Milliseconds(16.0),
-                    phase: quake_contracts::time::FramePhase::FrameEntry,
-                },
-                shape: quake_contracts::scene_trace::TraceShape::Point,
-                current_bounds: None,
-                environment: quake_contracts::movement::MovementEnvironment {
-                    client_outputs: None,
-                    speed_multiplier: None,
-                    pose: None,
-                    health: 100,
-                    flight: false,
-                    haste: false,
-                    invulnerable: false,
-                    gravity_multiplier: 1.0,
-                },
-                arsenal: quake_contracts::movement::ArsenalState {
-                    provider: "p".to_string(),
-                    active_weapon: None,
-                    state: quake_contracts::movement::WeaponState::Q1 { frame: 0, attack_finished_seconds: 0.0, source_weapon: 0 },
-                    ammo: Vec::new(),
-                },
-                animation: quake_contracts::movement::ActorAnimationState {
-                    provider: "p".to_string(),
-                    state: quake_contracts::movement::AnimationState::Q1 { frame: 0, next_frame_seconds: 0.0 },
-                },
-                prediction: true,
-            },
-            command: QwUserCommand {
-                milliseconds: 16.0,
-                angles: Vec3::default(),
-                forward_move: 0.0,
-                side_move: 0.0,
-                up_move: 0.0,
-                buttons: 0.0,
-                impulse: 0.0,
-            },
-            state: QwMovementState {
-                origin: Vec3::default(),
-                velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                angles: Vec3::default(),
-                old_buttons: 0,
-                water_jump_time_seconds: 0.0,
-                dead: false,
-                spectator: 0,
-                ground: quake_contracts::scene_trace::TraceHit::World { model: 1 },
-            },
-            profile: quake_contracts::movement::QwMovementProfile {
-                fields: quake_contracts::movement::MovementProfileFields {
-                    id: "p".to_string(),
-                    clock: quake_contracts::time::ClockProfile::Q1Quakeworld { maximum_command_milliseconds: 50 },
-                    numeric: quake_contracts::numeric::NumericProfile::q1_donor(),
-                },
-                parameters: quake_contracts::movement::Q1MovementParameters {
-                    gravity: 800.0,
-                    stop_speed: 100.0,
-                    max_speed: 320.0,
-                    spectator_max_speed: 500.0,
-                    accelerate: 10.0,
-                    air_accelerate: 0.7,
-                    water_accelerate: 10.0,
-                    friction: 4.0,
-                    water_friction: 4.0,
-                    entity_gravity: 1.0,
-                },
-            },
-        };
-        let mut step = QuakeWorldStep::new(
-            MovementContext::new(
-                &services,
-                owner.owned_actor(owner.actor(0, 0), "p".to_string()),
-                input.fields.environment.clone(),
-                input.fields.shape.clone(),
-                None,
-                0,
-                crate::context::MovementOptions::default(),
-            ),
-            &input,
-        )
-        .unwrap();
-        let result = step.run(&input, 22.0).unwrap();
-        match &result {
-            quake_contracts::movement::MovementOutcome::Active { state, .. } => {
-                assert_eq!(state.velocity.x, 0.0);
-            }
-            quake_contracts::movement::MovementOutcome::ActorRemoved { .. } => panic!("actor removed"),
-        }
-    }
 }

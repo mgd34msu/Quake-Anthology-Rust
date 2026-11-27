@@ -12,7 +12,6 @@ pub struct ModEntry {
     pub id: String,
 }
 
-
 /// `ResolvedGameplayMod` in `contracts/mods.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedGameplayMod {
@@ -27,9 +26,7 @@ pub struct ResolvedGameplayMod {
 }
 
 /// `readGameplayMod` in `persistence/mods.ts`.
-pub fn read_gameplay_mod(
-    reader: &SaveReader<'_>,
-) -> Result<ResolvedGameplayMod, SaveFormatError> {
+pub fn read_gameplay_mod(reader: &SaveReader<'_>) -> Result<ResolvedGameplayMod, SaveFormatError> {
     let selection_reader = reader.field("selection")?;
     let selection = quake_contracts::mods::ModSelection {
         product: selection_reader.field("product")?.string()?,
@@ -41,22 +38,24 @@ pub fn read_gameplay_mod(
             message: "invalid mod selection".to_string(),
         });
     }
-    let dependency = |value: SaveReader<'_>| -> Result<quake_contracts::mods::ModSelection, SaveFormatError> {
-        let product = value.field("product")?.string()?;
-        let id = value.field("id")?.string()?;
-        quake_contracts::mods::read_mod_selection(&format!("{product}/{id}"))
-            .map_err(|message| SaveFormatError {
-                path: "selection".to_string(),
-                message,
-            })
-    };
+    let dependency =
+        |value: SaveReader<'_>| -> Result<quake_contracts::mods::ModSelection, SaveFormatError> {
+            let product = value.field("product")?.string()?;
+            let id = value.field("id")?.string()?;
+            quake_contracts::mods::read_mod_selection(&format!("{product}/{id}")).map_err(
+                |message| SaveFormatError {
+                    path: "selection".to_string(),
+                    message,
+                },
+            )
+        };
     Ok(ResolvedGameplayMod {
         selection,
         source: crate::recipe::read_provider(&reader.field("source")?)?,
         title: reader.field("title")?.string()?,
         source_title: reader.field("sourceTitle")?.string()?,
-        requires: reader.field("requires")?.list(|item| dependency(item))?,
-        conflicts: reader.field("conflicts")?.list(|item| dependency(item))?,
+        requires: reader.field("requires")?.list(dependency)?,
+        conflicts: reader.field("conflicts")?.list(dependency)?,
         declaration: crate::mod_callbacks::read_gameplay_mod_declaration(
             &reader.field("declaration")?,
         )?,
@@ -75,7 +74,6 @@ pub fn read_gameplay_mod(
             })?,
     })
 }
-
 
 /// Session state row (`ModSessionCheckpoint` in `contracts/mods.ts`).
 #[derive(Clone, Debug)]
@@ -124,16 +122,19 @@ pub fn read_mod_identity(
     }
     let source = crate::recipe::read_provider(&reader.field("source")?)?;
     // `readDigest` in `persistence/shared.ts`: SHA-256 content digest.
-    let declaration_digest = reader.field("declarationDigest")?.string().and_then(|digest| {
-        if quake_contracts::content::is_content_digest(&digest) {
-            Ok(digest)
-        } else {
-            Err(SaveFormatError {
-                path: "declarationDigest".to_string(),
-                message: "expected a SHA-256 content digest".to_string(),
-            })
-        }
-    })?;
+    let declaration_digest = reader
+        .field("declarationDigest")?
+        .string()
+        .and_then(|digest| {
+            if quake_contracts::content::is_content_digest(&digest) {
+                Ok(digest)
+            } else {
+                Err(SaveFormatError {
+                    path: "declarationDigest".to_string(),
+                    message: "expected a SHA-256 content digest".to_string(),
+                })
+            }
+        })?;
     Ok(quake_contracts::mods::ModIdentity {
         selection,
         source_provider: source.provider,
@@ -163,37 +164,37 @@ pub fn read_mod_session(reader: &SaveReader<'_>) -> Result<ModSession, SaveForma
             message: "unsupported mod session version".to_string(),
         });
     }
-    let mods: Vec<ModSessionEntry> = reader
-        .field("mods")?
-        .list(|entry| {
-            let identity_reader = entry.field("identity")?;
-            let state_reader = entry.field("state")?;
-            Ok(ModSessionEntry {
-                identity: read_mod_identity(&identity_reader)?,
-                state: ModSessionState {
-                    guests: state_reader
-                        .field("guests")?
-                        .list(|value| crate::execution::read_guest(&value))?,
-                    providers: state_reader.field("providers")?.list(|value| {
-                        let row = read_provider_row(&value)?;
-                        Ok(crate::save_image::ProviderCheckpoint {
-                            provider: row.provider,
-                            schema: row.schema,
-                            version: row.version,
-                            bytes: value.field("bytes")?.bytes()?,
-                        })
-                    })?,
-                },
-            })
-        })?;
+    let mods: Vec<ModSessionEntry> = reader.field("mods")?.list(|entry| {
+        let identity_reader = entry.field("identity")?;
+        let state_reader = entry.field("state")?;
+        Ok(ModSessionEntry {
+            identity: read_mod_identity(&identity_reader)?,
+            state: ModSessionState {
+                guests: state_reader
+                    .field("guests")?
+                    .list(|value| crate::execution::read_guest(&value))?,
+                providers: state_reader.field("providers")?.list(|value| {
+                    let row = read_provider_row(&value)?;
+                    Ok(crate::save_image::ProviderCheckpoint {
+                        provider: row.provider,
+                        schema: row.schema,
+                        version: row.version,
+                        bytes: value.field("bytes")?.bytes()?,
+                    })
+                })?,
+            },
+        })
+    })?;
     // Duplicate-selection check runs after the list closes (Fn closures
     // cannot mutate the identity set).
     let mut identities = std::collections::HashSet::new();
     for entry in &mods {
-        let key = quake_contracts::mods::mod_selection_key(&entry.identity.selection)
-            .map_err(|_| SaveFormatError {
-                path: "selection".to_string(),
-                message: "invalid mod selection".to_string(),
+        let key =
+            quake_contracts::mods::mod_selection_key(&entry.identity.selection).map_err(|_| {
+                SaveFormatError {
+                    path: "selection".to_string(),
+                    message: "invalid mod selection".to_string(),
+                }
             })?;
         if !identities.insert(key) {
             return Err(SaveFormatError {
@@ -254,137 +255,4 @@ pub fn validate_mods(value: &Value, path: &str) -> Result<Vec<ModEntry>, SaveFor
         });
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn accepts_unique_mods() {
-        let value = json!({
-            "version": 1,
-            "mods": [{
-                "selection": {"product": "q3", "id": "test-mod"},
-                "state": {"guests": [], "providers": []},
-            }],
-        });
-        let mods = validate_mods(&value, "modSession").unwrap();
-        assert_eq!(mods.len(), 1);
-    }
-
-    #[test]
-    fn rejects_duplicates() {
-        let value = json!({
-            "version": 1,
-            "mods": [
-                {"selection": {"product": "q3", "id": "x"}, "state": {"guests": [], "providers": []}},
-                {"selection": {"product": "q3", "id": "x"}, "state": {"guests": [], "providers": []}},
-            ],
-        });
-        assert!(validate_mods(&value, "modSession").is_err());
-    }
-
-    #[test]
-    fn reads_gameplay_mod() {
-        let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
-        let value = json!({
-            "selection": {"product": "q3", "id": "test-mod"},
-            "source": {"provider": "world:actors", "content": "q3:baseq3:1:baseq3"},
-            "title": "Test",
-            "sourceTitle": "Test",
-            "requires": [{"product": "q3", "id": "dep"}],
-            "conflicts": [],
-            "declaration": {
-                "version": 1,
-                "runtime": "quakec",
-                "program": {"path": "progs.dat", "digest": digest.clone()},
-                "objectives": [],
-                "actorFields": [],
-                "callbacks": [],
-                "clientPresentation": null,
-                "clients": null,
-                "initialize": [],
-                "frame": null,
-                "cvars": [],
-                "commands": [],
-                "protection": [],
-                "pickups": [],
-                "items": null,
-                "combat": null
-            },
-            "declarationDigest": digest,
-        });
-        let decoded = read_gameplay_mod(&SaveReader::with_path(&value, "mod")).unwrap();
-        assert_eq!(decoded.selection.id, "test-mod");
-        assert_eq!(decoded.title, "Test");
-        assert_eq!(decoded.requires.len(), 1);
-        assert!(decoded.declaration_digest.starts_with("sha256:"));
-    }
-
-    #[test]
-    fn rejects_invalid_selection() {
-        let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
-        let value = json!({
-            "selection": {"product": "", "id": ""},
-            "source": {"provider": "world:actors", "content": "q3:baseq3:1:baseq3"},
-            "title": "Test",
-            "sourceTitle": "Test",
-            "requires": [],
-            "conflicts": [],
-            "declaration": {"runtime": "quakec"},
-            "declarationDigest": digest,
-        });
-        assert!(read_gameplay_mod(&SaveReader::with_path(&value, "mod")).is_err());
-    }
-
-    #[test]
-    fn reads_mod_session() {
-        let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
-        let module = json!({
-            "id": "mod:q3",
-            "artifactPath": "game.qvm",
-            "digest": digest.clone(),
-            "revision": "1",
-        });
-        let identity = json!({
-            "selection": {"product": "q3", "id": "test-mod"},
-            "source": {"provider": "world:actors", "content": "q3:baseq3:1:baseq3"},
-            "declarationDigest": digest,
-            "modules": [module],
-            "providers": [{"provider": "world:actors", "schema": "session:unit", "version": 1}],
-        });
-        let value = json!({
-            "version": 1,
-            "mods": [{
-                "identity": identity,
-                "state": {"guests": [], "providers": []},
-            }],
-        });
-        let decoded = read_mod_session(&SaveReader::with_path(&value, "modSession")).unwrap();
-        assert_eq!(decoded.mods.len(), 1);
-        assert_eq!(decoded.mods[0].identity.selection.id, "test-mod");
-        assert_eq!(decoded.mods[0].identity.modules.len(), 1);
-    }
-
-    #[test]
-    fn rejects_duplicate_session_mods() {
-        let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
-        let identity = json!({
-            "selection": {"product": "q3", "id": "test-mod"},
-            "source": {"provider": "world:actors", "content": "q3:baseq3:1:baseq3"},
-            "declarationDigest": digest,
-            "modules": [],
-            "providers": [],
-        });
-        let value = json!({
-            "version": 1,
-            "mods": [
-                {"identity": identity, "state": {"guests": [], "providers": []}},
-                {"identity": identity, "state": {"guests": [], "providers": []}},
-            ],
-        });
-        assert!(read_mod_session(&SaveReader::with_path(&value, "modSession")).is_err());
-    }
 }

@@ -14,10 +14,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use quake_content::q2_player::{q2_userinfo, userinfo_get};
 use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::Vec3;
 use quake_contracts::scene::BspNode;
-use quake_content::q2_player::{q2_userinfo, userinfo_get};
 use quake_core::command_text::{expand_command_macros, CommandTextMode};
 use quake_core::cvars::CvarRegistry;
 use quake_core::md4::block_checksum;
@@ -70,11 +70,11 @@ pub fn rerelease_protocol_gate(protocol: &Q2ChannelProtocol) -> Result<(), Strin
 /// Strip `maps/` + `.bsp` from a guest map path (TS `map` derivation).
 pub fn strip_map_path(map_path: &str) -> String {
     let mut map = map_path;
-    if map.strip_prefix("maps/").is_some() {
-        map = &map[5..];
+    if let Some(stripped) = map.strip_prefix("maps/") {
+        map = stripped;
     }
-    if map.len() >= 4 && map[map.len() - 4..].eq_ignore_ascii_case(".bsp") {
-        map = &map[..map.len() - 4];
+    if let Some(stripped) = map.strip_suffix(".bsp") {
+        map = stripped;
     }
     map.to_string()
 }
@@ -84,7 +84,6 @@ pub fn gamedir_last_segment(content_dir: &str) -> String {
     content_dir
         .split('/')
         .next_back()
-        .filter(|segment| !segment.is_empty())
         .unwrap_or("baseq2")
         .to_string()
 }
@@ -94,6 +93,30 @@ pub fn join_userinfo(info: &[(String, String)]) -> String {
     info.iter()
         .map(|(key, value)| format!("\\{key}\\{value}"))
         .collect()
+}
+
+/// `Map.set` over a userinfo table: overwrite in place or append.
+pub fn set_userinfo(info: &mut Vec<(String, String)>, key: &str, value: String) {
+    if let Some(entry) = info.iter_mut().find(|(k, _)| k == key) {
+        entry.1 = value;
+    } else {
+        info.push((key.to_string(), value));
+    }
+}
+
+/// KEX seat-suffix fold (TS `network-q2-rerelease-native.ts` admit): a
+/// `name_<seat>` entry overwrites/inserts `name` with its value while the
+/// suffixed key itself stays in the table.
+pub fn fold_kex_seat_suffix(info: &mut Vec<(String, String)>, split_seat: Option<u32>) {
+    let suffix = format!("_{}", split_seat.unwrap_or(0));
+    let original = info.clone();
+    for (key, value) in &original {
+        if let Some(base) = key.strip_suffix(suffix.as_str()) {
+            let base = base.to_string();
+            let value = value.clone();
+            set_userinfo(info, &base, value);
+        }
+    }
 }
 
 /// Classic configstring indices (`network-q2-guest.ts` literals).
@@ -129,7 +152,11 @@ pub struct ClassicEntityInfo {
 /// implementation; entity/player state is the `ContractQ2*` semantic
 /// shape `classic-guest-services.ts` projects.
 pub trait ClassicQ2GuestWorld: Q2GuestWorld {
-    fn connect(&mut self, source_entity: i32, userinfo: &str) -> Result<ClassicConnectResult, String>;
+    fn connect(
+        &mut self,
+        source_entity: i32,
+        userinfo: &str,
+    ) -> Result<ClassicConnectResult, String>;
     fn disconnect_source(&mut self, source_entity: i32);
     fn think(&mut self, source_entity: i32, command: &ContractQ2Command);
     fn player_state(&self, source_entity: i32) -> ContractQ2Player;
@@ -232,6 +259,7 @@ fn classic_audience(audience: &ClassicGuestAudience) -> Q2GuestAudience {
                 z: origin[2] as f32,
             };
             let scope = match scope.as_str() {
+                "all" => Q2GuestAudienceScope::All,
                 "phs" => Q2GuestAudienceScope::Phs,
                 _ => Q2GuestAudienceScope::Pvs,
             };
@@ -285,7 +313,10 @@ pub fn classic_view_origin(numeric: &NumericOperations, state: &ContractQ2Player
 }
 
 /// Rerelease view origin: float `origin + viewOffset`.
-pub fn rerelease_view_origin(numeric: &NumericOperations, state: &ContractQ2RereleasePlayer) -> Vec3 {
+pub fn rerelease_view_origin(
+    numeric: &NumericOperations,
+    state: &ContractQ2RereleasePlayer,
+) -> Vec3 {
     Vec3 {
         x: numeric.add(state.origin[0], state.view.view_offset[0]),
         y: numeric.add(state.origin[1], state.view.view_offset[1]),
@@ -416,10 +447,12 @@ where
         let checksum = block_checksum(map_bytes).to_string();
         let max_clients_text = max_clients.to_string();
         let air = core.cvars.variable_string("sv_airaccelerate");
-        core.world.set_configstring(CLASSIC_MAP_CHECKSUM_INDEX, &checksum);
+        core.world
+            .set_configstring(CLASSIC_MAP_CHECKSUM_INDEX, &checksum);
         core.world
             .set_configstring(CLASSIC_MAX_CLIENTS_INDEX, &max_clients_text);
-        core.world.set_configstring(CLASSIC_AIR_ACCELERATE_INDEX, &air);
+        core.world
+            .set_configstring(CLASSIC_AIR_ACCELERATE_INDEX, &air);
         Ok(Self {
             core,
             numeric,
@@ -488,11 +521,13 @@ where
     ) -> Result<ClassicAdmission, Q2GameCallbackError> {
         q2_game_callback(|| -> Result<ClassicAdmission, String> {
             let Some(slot) = self.core.free_slot() else {
-                return Ok(ClassicAdmission::Rejected { reason: "Server is full".to_string() });
+                return Ok(ClassicAdmission::Rejected {
+                    reason: "Server is full".to_string(),
+                });
             };
             let client = session.create_client(slot, false);
             let mut info = q2_userinfo(&request.userinfo);
-            info.push(("ip".to_string(), address_key(from, true)));
+            set_userinfo(&mut info, "ip", address_key(from, true));
             let joined = join_userinfo(&info);
             let result = match self.core.world.connect(slot + 1, &joined) {
                 Ok(result) => result,
@@ -528,9 +563,8 @@ where
         q2_game_callback(|| {
             self.core.require_player(player)?;
             let session_ref = std::cell::RefCell::new(session);
-            let sim_disconnect = |actor: &ActorId| {
-                session_ref.borrow_mut().disconnect_simulation(actor)
-            };
+            let sim_disconnect =
+                |actor: &ActorId| session_ref.borrow_mut().disconnect_simulation(actor);
             let close_client = |client: &ClientId| {
                 session_ref.borrow_mut().close_client(client);
                 Ok(())
@@ -554,7 +588,10 @@ where
                 baselines.insert(state.number as i32, from_q2_entity(&state));
             }
         }
-        let level_name = configs.get(&0).cloned().unwrap_or_else(|| self.core.map.clone());
+        let level_name = configs
+            .get(&0)
+            .cloned()
+            .unwrap_or_else(|| self.core.map.clone());
         Ok(Q2GuestGameState {
             server_count: 1,
             attract_loop: false,
@@ -587,37 +624,50 @@ where
                 continue;
             }
             let info = self.core.world.entity_info(state.number as i32);
-            let visible: bool;
-            if state.number as i32 == player.source_entity {
-                visible = true;
-            } else if !self
-                .core
-                .scene
-                .areas_connected(area, info.areas[0])
-                && !self.core.scene.areas_connected(area, info.areas[1])
+
+            let visible: bool = if state.number as i32 == player.source_entity {
+                true
+            } else if !self.core.scene.areas_connected(area, info.areas[0])
+                && (info.areas[1] == 0 || !self.core.scene.areas_connected(area, info.areas[1]))
             {
                 continue;
             } else if (state.render_effects & 128) != 0 {
-                visible = self.core.scene.cluster_visible(cluster, info.first_cluster, Q2GuestVisibilityScope::Phs);
+                self.core.scene.cluster_visible(
+                    cluster,
+                    info.first_cluster,
+                    Q2GuestVisibilityScope::Phs,
+                )
             } else {
                 let gate = match &info.clusters {
-                    None => self.core.headnode_visible(info.headnode, &clusters, Q2GuestVisibilityScope::Pvs)?,
+                    None => self.core.headnode_visible(
+                        info.headnode,
+                        &clusters,
+                        Q2GuestVisibilityScope::Pvs,
+                    )?,
                     Some(targets) => targets.iter().any(|target| {
                         clusters.iter().any(|from| {
-                            self.core.scene.cluster_visible(*from, *target, Q2GuestVisibilityScope::Pvs)
+                            self.core.scene.cluster_visible(
+                                *from,
+                                *target,
+                                Q2GuestVisibilityScope::Pvs,
+                            )
                         })
                     }),
                 };
                 if !gate {
                     continue;
                 }
-                let distance = numeric_distance(&self.numeric, origin, Vec3 {
-                    x: state.origin[0],
-                    y: state.origin[1],
-                    z: state.origin[2],
-                });
-                visible = state.model_indexes[0] != 0 || distance <= 400.0;
-            }
+                let distance = numeric_distance(
+                    &self.numeric,
+                    origin,
+                    Vec3 {
+                        x: state.origin[0],
+                        y: state.origin[1],
+                        z: state.origin[2],
+                    },
+                );
+                state.model_indexes[0] != 0 || distance <= 400.0
+            };
             if !visible {
                 continue;
             }
@@ -641,8 +691,16 @@ where
     /// `observe`: air-accelerate sync + message buffers.
     pub fn observe(&mut self) {
         let air = self.core.cvars.variable_string("sv_airaccelerate");
-        if self.core.world.configstrings().get(&CLASSIC_AIR_ACCELERATE_INDEX) != Some(&air) {
-            self.core.world.set_configstring(CLASSIC_AIR_ACCELERATE_INDEX, &air);
+        if self
+            .core
+            .world
+            .configstrings()
+            .get(&CLASSIC_AIR_ACCELERATE_INDEX)
+            != Some(&air)
+        {
+            self.core
+                .world
+                .set_configstring(CLASSIC_AIR_ACCELERATE_INDEX, &air);
         }
         self.local_recipients.clear();
         self.local_messages = self.core.world.raw_messages();
@@ -657,15 +715,20 @@ where
     pub fn observe_progress(&mut self) {
         self.local_recipients.clear();
         self.local_messages = self.core.world.raw_messages();
-        self.progressed_messages.extend(self.local_messages.iter().cloned());
+        self.progressed_messages
+            .extend(self.local_messages.iter().cloned());
     }
 
     /// `localMessages`: one delivery per recipient.
-    pub fn local_messages(&self, player: &Q2ApplicationPlayer) -> Result<Vec<ClassicGuestMessage>, String> {
+    pub fn local_messages(
+        &mut self,
+        player: &Q2ApplicationPlayer,
+    ) -> Result<Vec<ClassicGuestMessage>, String> {
         self.core.require_player(player)?;
         if self.local_recipients.contains(&player.client.slot()) {
             return Ok(Vec::new());
         }
+        self.local_recipients.insert(player.client.slot());
         self.player_messages(player, &self.local_messages)
     }
 
@@ -674,7 +737,10 @@ where
     }
 
     /// `rawMessages`: audience-filtered accumulated messages.
-    pub fn raw_messages(&self, player: &Q2ApplicationPlayer) -> Result<Vec<ClassicGuestMessage>, String> {
+    pub fn raw_messages(
+        &self,
+        player: &Q2ApplicationPlayer,
+    ) -> Result<Vec<ClassicGuestMessage>, String> {
         self.player_messages(player, &self.messages)
     }
 
@@ -707,7 +773,12 @@ where
         print: &mut dyn FnMut(String),
     ) -> Option<String> {
         let cvars = &self.core.cvars;
-        expand_command_macros(text, |name| cvars.variable_string(name), print, CommandTextMode::Source)
+        expand_command_macros(
+            text,
+            |name| cvars.variable_string(name),
+            print,
+            CommandTextMode::Source,
+        )
     }
 
     /// `supportsSourceWire` host leg (shared surface).
@@ -729,11 +800,7 @@ where
     }
 
     /// `carriedPlayer` host leg: re-registers a carried client/actor.
-    pub fn carried_player(
-        &mut self,
-        client: ClientId,
-        actor: ActorId,
-    ) -> Q2ApplicationPlayer {
+    pub fn carried_player(&mut self, client: ClientId, actor: ActorId) -> Q2ApplicationPlayer {
         self.core.carried_player(client, actor)
     }
 
@@ -758,11 +825,7 @@ where
     }
 
     /// `commandText` host leg.
-    pub fn command_text(
-        &mut self,
-        player: &Q2ApplicationPlayer,
-        text: &str,
-    ) -> Result<(), String> {
+    pub fn command_text(&mut self, player: &Q2ApplicationPlayer, text: &str) -> Result<(), String> {
         self.core.command_text(player, text)
     }
 }
@@ -894,7 +957,8 @@ where
         let max_clients_text = max_clients.to_string();
         let air = core.cvars.variable_string("sv_airaccelerate");
         core.world.set_configstring(layout.map_checksum, &checksum);
-        core.world.set_configstring(layout.max_clients, &max_clients_text);
+        core.world
+            .set_configstring(layout.max_clients, &max_clients_text);
         core.world.set_configstring(layout.air_accelerate, &air);
         let transcoder = RereleaseNativeTranscoder::new(protocol)?;
         Ok(Self {
@@ -937,7 +1001,10 @@ where
         &*self.downloads
     }
 
-    fn native_state(&self, player: &Q2ApplicationPlayer) -> Result<ContractQ2RereleasePlayer, String> {
+    fn native_state(
+        &self,
+        player: &Q2ApplicationPlayer,
+    ) -> Result<ContractQ2RereleasePlayer, String> {
         self.core.require_player(player)?;
         Ok(self.core.world.player_state(player.source_entity))
     }
@@ -994,28 +1061,17 @@ where
                 });
             }
             let Some(slot) = self.core.free_slot() else {
-                return Ok(RereleaseAdmission::Rejected { reason: "Server is full".to_string() });
+                return Ok(RereleaseAdmission::Rejected {
+                    reason: "Server is full".to_string(),
+                });
             };
             let loopback = matches!(from, NetworkAddress::Loopback { .. });
             let client = session.create_client(slot, loopback);
             let mut info = q2_userinfo(&request.userinfo);
             if request_protocol.kind == Q2ChannelProtocolKind::Kex {
-                let suffix = format!("_{}", request.split_seat.unwrap_or(0));
-                let mut stripped: Vec<(String, String)> = Vec::new();
-                for (key, value) in info {
-                    let base = key
-                        .strip_suffix(suffix.as_str())
-                        .map(|stem| stem.to_string())
-                        .unwrap_or(key);
-                    if let Some((existing, _)) = stripped.iter().find(|(k, _)| *k == base) {
-                        let _ = existing;
-                        continue;
-                    }
-                    stripped.push((base, value));
-                }
-                info = stripped;
+                fold_kex_seat_suffix(&mut info, request.split_seat);
             }
-            info.push(("ip".to_string(), address_key(from, true)));
+            set_userinfo(&mut info, "ip", address_key(from, true));
             let social_id = request.social_ids.first().cloned().unwrap_or_default();
             if !social_id.is_empty() && self.identity.is_none() {
                 session.close_client(&client);
@@ -1024,13 +1080,20 @@ where
                 });
             }
             if let Some(identity) = self.identity.as_mut() {
-                if let Err(error) = identity.bind(&client, request.split_seat.unwrap_or(0), &social_id) {
+                if let Err(error) =
+                    identity.bind(&client, request.split_seat.unwrap_or(0), &social_id)
+                {
+                    identity.unbind(&client);
                     session.close_client(&client);
                     return Err(error);
                 }
             }
             let joined = join_userinfo(&info);
-            let result = match self.core.world.connect(slot + 1, &joined, &social_id, false) {
+            let result = match self
+                .core
+                .world
+                .connect(slot + 1, &joined, &social_id, false)
+            {
                 Ok(result) => result,
                 Err(error) => {
                     if let Some(identity) = self.identity.as_mut() {
@@ -1074,9 +1137,8 @@ where
                 identity.unbind(&client);
             }
             let session_ref = std::cell::RefCell::new(session);
-            let sim_disconnect = |actor: &ActorId| {
-                session_ref.borrow_mut().disconnect_simulation(actor)
-            };
+            let sim_disconnect =
+                |actor: &ActorId| session_ref.borrow_mut().disconnect_simulation(actor);
             let close_client = |client: &ClientId| {
                 session_ref.borrow_mut().close_client(client);
                 Ok(())
@@ -1100,7 +1162,10 @@ where
                 baselines.insert(state.classic.number as i32, from_q2_entity(&state.classic));
             }
         }
-        let level_name = configs.get(&0).cloned().unwrap_or_else(|| self.core.map.clone());
+        let level_name = configs
+            .get(&0)
+            .cloned()
+            .unwrap_or_else(|| self.core.map.clone());
         let frame_ms = self.core.world.frame_milliseconds();
         Ok(Q2GuestGameState {
             server_count: 1,
@@ -1109,7 +1174,7 @@ where
             client_number: player.source_entity - 1,
             level_name,
             server_state: 2,
-            server_fps: if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 },
+            server_fps: 1000.0 / frame_ms,
             config_strings: configs,
             baselines,
         })
@@ -1137,9 +1202,10 @@ where
             }
             let info = self.core.world.entity_info(classic.number as i32);
             let visible: bool;
-            if classic.number as i32 == player.source_entity {
-                visible = true;
-            } else if (info.server_flags & 1024) != 0 || novis {
+            if classic.number as i32 == player.source_entity
+                || (info.server_flags & 1024) != 0
+                || novis
+            {
                 visible = true;
             } else if !self.core.scene.areas_connected(area, info.areas[0])
                 && !self.core.scene.areas_connected(area, info.areas[1])
@@ -1150,9 +1216,9 @@ where
                     match &info.clusters {
                         None => self.core.headnode_visible(info.headnode, &clusters, kind),
                         Some(targets) => Ok(targets.iter().any(|target| {
-                            clusters.iter().any(|from| {
-                                self.core.scene.cluster_visible(*from, *target, kind)
-                            })
+                            clusters
+                                .iter()
+                                .any(|from| self.core.scene.cluster_visible(*from, *target, kind))
                         })),
                     }
                 };
@@ -1166,14 +1232,23 @@ where
                 if !visible_kind(scope)? {
                     continue;
                 }
-                let distance = numeric_distance(&self.numeric, origin, Vec3 {
-                    x: classic.origin[0],
-                    y: classic.origin[1],
-                    z: classic.origin[2],
-                });
+                let distance = numeric_distance(
+                    &self.numeric,
+                    origin,
+                    Vec3 {
+                        x: classic.origin[0],
+                        y: classic.origin[1],
+                        z: classic.origin[2],
+                    },
+                );
                 if classic.sound != 0 {
                     let (attenuation, silent) = sound_attenuation(state.loop_attenuation);
-                    if !silent && self.numeric.multiply(self.numeric.subtract(distance, 80.0), attenuation) > 1.0 {
+                    if !silent
+                        && self
+                            .numeric
+                            .multiply(self.numeric.subtract(distance, 80.0), attenuation)
+                            > 1.0
+                    {
                         visible = has_model && (beam || visible_kind(Q2GuestVisibilityScope::Pvs)?);
                     } else {
                         visible = true;
@@ -1205,8 +1280,16 @@ where
     /// `observe`: air-accelerate sync + transcoded message buffers.
     pub fn observe(&mut self) -> Result<(), String> {
         let air = self.core.cvars.variable_string("sv_airaccelerate");
-        if self.core.world.configstrings().get(&self.layout.air_accelerate) != Some(&air) {
-            self.core.world.set_configstring(self.layout.air_accelerate, &air);
+        if self
+            .core
+            .world
+            .configstrings()
+            .get(&self.layout.air_accelerate)
+            != Some(&air)
+        {
+            self.core
+                .world
+                .set_configstring(self.layout.air_accelerate, &air);
         }
         self.local_recipients.clear();
         self.local_messages = self.collect_messages()?;
@@ -1218,14 +1301,10 @@ where
                 wire: message.wire.clone(),
             })
             .collect();
-        messages.extend(
-            self.local_messages
-                .iter()
-                .map(|message| WireMessage {
-                    source: message.source.clone(),
-                    wire: message.wire.clone(),
-                }),
-        );
+        messages.extend(self.local_messages.iter().map(|message| WireMessage {
+            source: message.source.clone(),
+            wire: message.wire.clone(),
+        }));
         self.messages = messages;
         self.progressed_messages.clear();
         Ok(())
@@ -1235,23 +1314,24 @@ where
     pub fn observe_progress(&mut self) -> Result<(), String> {
         self.local_recipients.clear();
         self.local_messages = self.collect_messages()?;
-        self.progressed_messages.extend(
-            self.local_messages
-                .iter()
-                .map(|message| WireMessage {
-                    source: message.source.clone(),
-                    wire: message.wire.clone(),
-                }),
-        );
+        self.progressed_messages
+            .extend(self.local_messages.iter().map(|message| WireMessage {
+                source: message.source.clone(),
+                wire: message.wire.clone(),
+            }));
         Ok(())
     }
 
     /// `localMessages`: source records for this recipient.
-    pub fn local_messages(&self, player: &Q2ApplicationPlayer) -> Result<Vec<RereleaseGuestMessage>, String> {
+    pub fn local_messages(
+        &mut self,
+        player: &Q2ApplicationPlayer,
+    ) -> Result<Vec<RereleaseGuestMessage>, String> {
         self.core.require_player(player)?;
         if self.local_recipients.contains(&player.client.slot()) {
             return Ok(Vec::new());
         }
+        self.local_recipients.insert(player.client.slot());
         Ok(self
             .player_messages(player, &self.local_messages)?
             .into_iter()
@@ -1264,7 +1344,10 @@ where
     }
 
     /// `rawMessages`: transcoded wire records.
-    pub fn raw_messages(&self, player: &Q2ApplicationPlayer) -> Result<Vec<RereleaseGuestMessage>, String> {
+    pub fn raw_messages(
+        &self,
+        player: &Q2ApplicationPlayer,
+    ) -> Result<Vec<RereleaseGuestMessage>, String> {
         Ok(self
             .player_messages(player, &self.messages)?
             .into_iter()
@@ -1273,7 +1356,10 @@ where
     }
 
     /// `sourceMessages`: untranscoded source records.
-    pub fn source_messages(&self, player: &Q2ApplicationPlayer) -> Result<Vec<RereleaseGuestMessage>, String> {
+    pub fn source_messages(
+        &self,
+        player: &Q2ApplicationPlayer,
+    ) -> Result<Vec<RereleaseGuestMessage>, String> {
         Ok(self
             .player_messages(player, &self.messages)?
             .into_iter()
@@ -1315,7 +1401,12 @@ where
         print: &mut dyn FnMut(String),
     ) -> Option<String> {
         let cvars = &self.core.cvars;
-        expand_command_macros(text, |name| cvars.variable_string(name), print, CommandTextMode::Source)
+        expand_command_macros(
+            text,
+            |name| cvars.variable_string(name),
+            print,
+            CommandTextMode::Source,
+        )
     }
 
     /// `supportsSourceWire` host leg (shared surface).
@@ -1337,11 +1428,7 @@ where
     }
 
     /// `carriedPlayer` host leg: re-registers a carried client/actor.
-    pub fn carried_player(
-        &mut self,
-        client: ClientId,
-        actor: ActorId,
-    ) -> Q2ApplicationPlayer {
+    pub fn carried_player(&mut self, client: ClientId, actor: ActorId) -> Q2ApplicationPlayer {
         self.core.carried_player(client, actor)
     }
 
@@ -1366,11 +1453,7 @@ where
     }
 
     /// `commandText` host leg.
-    pub fn command_text(
-        &mut self,
-        player: &Q2ApplicationPlayer,
-        text: &str,
-    ) -> Result<(), String> {
+    pub fn command_text(&mut self, player: &Q2ApplicationPlayer, text: &str) -> Result<(), String> {
         self.core.command_text(player, text)
     }
 }

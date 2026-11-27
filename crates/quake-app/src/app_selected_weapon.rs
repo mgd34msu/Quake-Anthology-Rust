@@ -29,10 +29,17 @@ use std::collections::HashMap;
 
 use quake_content::q3_animation::{run_lerp_frame, Animation, LerpFrame, RunLerpFrameInput};
 use quake_content::q3_animation_config::PlayerAnimationConfig;
-use quake_content::q3_ref_entity::{RF_DEPTHHACK, RF_FIRST_PERSON, RF_LIGHTING_ORIGIN, RF_MINLIGHT, RF_THIRD_PERSON};
-use quake_content::q3_weapon_pose::{barrel_step, land_offset, torso_weapon_frame as kernel_torso_weapon_frame, view_drift, weapon_bob};
+use quake_content::q3_presentation_runtime::{parse_hardware, Q3Hardware};
+use quake_content::q3_ref_entity::{
+    RF_DEPTHHACK, RF_FIRST_PERSON, RF_LIGHTING_ORIGIN, RF_MINLIGHT, RF_THIRD_PERSON,
+};
+use quake_content::q3_weapon_pose::{
+    barrel_step, q3_weapon_view_pose, torso_weapon_frame as kernel_torso_weapon_frame,
+    Q3WeaponViewMotion,
+};
 use quake_core::game_numeric::GameRandom;
-use quake_core::math::qvm_angle_mod;
+
+use crate::app_mod_presentation::ApplicationModPresentationsOptions;
 
 /// Powerup bit: quad (`1 << Powerup.PW_QUAD`, ordinal 1).
 pub const PW_QUAD_BIT: i32 = 1 << 1;
@@ -63,6 +70,21 @@ fn f(x: f64) -> f64 {
     (x as f32) as f64
 }
 
+/// `qvmAngleMod` (`core/math.ts`): quantize to 360/65536 steps —
+/// `f((trunc(f(f(angle) * f(65536 / 360))) & 65535) * f(360 / 65536))`.
+/// Out-of-int32-range input truncates to `INT_MIN` first (whose low
+/// 16 bits are 0), so it yields 0. The `quake_core` plain `% 360`
+/// mod is not the QVM word quantization the barrel snap needs.
+fn qvm_angle_mod(angle: f64) -> f64 {
+    let scaled = f(f(angle) * f(65536.0 / 360.0));
+    let word = if (-2147483648.0..2147483648.0).contains(&scaled) {
+        (scaled.trunc() as i32) & 0xffff
+    } else {
+        0
+    };
+    f((word as f64) * f(360.0 / 65536.0))
+}
+
 /// World-weapon shader plan (`powerups/invisibility`, battle/quad).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldShaderPlan {
@@ -83,7 +105,11 @@ pub fn world_shader_plan(powerups: i32) -> WorldShaderPlan {
         }
     }
     WorldShaderPlan {
-        gun_shader: if invisible { Some("powerups/invisibility") } else { None },
+        gun_shader: if invisible {
+            Some("powerups/invisibility")
+        } else {
+            None
+        },
         extra_shaders: extra,
     }
 }
@@ -127,16 +153,25 @@ impl WeaponBarrel {
     }
 
     pub fn step(&mut self, time_ms: i64, firing: bool) -> BarrelStep {
-        let (next, stopped) = barrel_step(self.angle, self.spinning, firing, time_ms as i32, self.time as i32);
+        let (next, stopped) = barrel_step(
+            self.angle,
+            self.spinning,
+            firing,
+            time_ms as i32,
+            self.time as i32,
+        );
         // State (`time`/`angle`/`spinning`) only advances on a spin
         // toggle; the stored angle is `qvmAngleMod(angle)` (f32 pipe)
         // while the returned angle stays unmodded.
         if self.spinning != firing {
             self.time = time_ms;
-            self.angle = qvm_angle_mod(next as f32) as f64;
+            self.angle = qvm_angle_mod(next);
             self.spinning = firing;
         }
-        BarrelStep { angle: next, stopped }
+        BarrelStep {
+            angle: next,
+            stopped,
+        }
     }
 }
 
@@ -163,30 +198,43 @@ pub struct WeaponViewPose {
 
 /// Bob sign bit (`(bobCycle & 128) >> 7` into `q3WeaponViewPose`).
 pub fn bob_sign_bit(bob_cycle: i64) -> i32 {
-    ((bob_cycle as i32 & 128) >> 7) as i32
+    (bob_cycle as i32 & 128) >> 7
 }
 
 /// Bob fraction sine (`abs(sin(((bobCycle & 127) / 127) * PI))`).
 pub fn bob_fraction_sine(bob_cycle: i64) -> f64 {
-    (((bob_cycle as i32 & 127) as f64 / 127.0) * std::f64::consts::PI).sin().abs()
+    (((bob_cycle as i32 & 127) as f64 / 127.0) * std::f64::consts::PI)
+        .sin()
+        .abs()
 }
 
 /// Weapon view pose (`CG_CalculateWeaponPosition` via `q3_weapon_pose`).
 ///
 /// `bob_cycle` bits: bit 7 selects the bob sign, bits 0..7 the cycle
 /// fraction (`(bobCycle & 127) / 127 * PI`). Landing uses `landTime 0`.
-pub fn weapon_view_pose(origin: [f64; 3], angles: [f64; 3], time_ms: i64, horizontal_speed: f64, bob_cycle: i64) -> WeaponViewPose {
-    let (pitch, yaw, roll) = weapon_bob(horizontal_speed, bob_sign_bit(bob_cycle), bob_fraction_sine(bob_cycle));
-    let mut out_origin = origin;
-    out_origin[2] += land_offset(time_ms as i32, 0, 0.0);
-    let drift = view_drift(horizontal_speed, time_ms as i32);
+/// Composition delegates to the `q3_weapon_view_pose` kernel so the
+/// `add3` f32 rounding and land-window origin handling match TS
+/// exactly (plain f64 adds do not).
+pub fn weapon_view_pose(
+    origin: [f64; 3],
+    angles: [f64; 3],
+    time_ms: i64,
+    horizontal_speed: f64,
+    bob_cycle: i64,
+) -> WeaponViewPose {
+    let pose = q3_weapon_view_pose(Q3WeaponViewMotion {
+        origin,
+        angles,
+        time_milliseconds: time_ms as i32,
+        horizontal_speed,
+        bob_cycle: bob_sign_bit(bob_cycle),
+        bob_fraction_sine: bob_fraction_sine(bob_cycle),
+        land_time: 0,
+        land_change: 0.0,
+    });
     WeaponViewPose {
-        origin: out_origin,
-        angles: [
-            angles[0] + pitch + drift,
-            angles[1] + yaw + drift,
-            angles[2] + roll + drift,
-        ],
+        origin: pose.origin,
+        angles: pose.angles,
     }
 }
 
@@ -201,24 +249,30 @@ pub fn view_fov_offset(fov: Option<(f64, f64)>, field_of_view: f64) -> f64 {
 /// Hand/attachment placement origin (`add3` chain over the view axis).
 ///
 /// `axis[0..3]` is `qvmAnglesToAxis(angles)`: forward, left, up.
-pub fn weapon_anchor_origin(position: [f64; 3], axis: [[f64; 3]; 3], offset: [f64; 3], fov_offset: f64) -> [f64; 3] {
-    // `scale3(axis[2], fround(offset.z + fovOffset))`: the sum is
-    // f32-rounded before scaling.
+pub fn weapon_anchor_origin(
+    position: [f64; 3],
+    axis: [[f64; 3]; 3],
+    offset: [f64; 3],
+    fov_offset: f64,
+) -> [f64; 3] {
+    // TS: every `scale3`/`add3` frounds, and the z sum is frounded
+    // before scaling: `scale3(axis[2], fround(offset.z + fovOffset))`.
     let z_offset = f(offset[2] + fov_offset);
-    let mut origin = position;
-    for component in 0..3 {
-        origin[component] += axis[0][component] * offset[0];
-        origin[component] += axis[1][component] * offset[1];
-        origin[component] += axis[2][component] * z_offset;
-    }
-    origin
+    let scale =
+        |row: [f64; 3], amount: f64| [f(row[0] * amount), f(row[1] * amount), f(row[2] * amount)];
+    let add = |a: [f64; 3], b: [f64; 3]| [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])];
+    let shifted = add(
+        add(scale(axis[0], offset[0]), scale(axis[1], offset[1])),
+        scale(axis[2], z_offset),
+    );
+    add(position, shifted)
 }
 
 /// Hand model path (`modelAnchor?.path ?? stem_hand.md3`).
 pub fn hand_path(model_anchor: Option<&str>, weapon_path: &str) -> String {
     match model_anchor {
         Some(path) => path.to_string(),
-        None => format!("{}_hand.md3", crate::scores::weapon_stem(weapon_path)),
+        None => format!("{}_hand.md3", selected_weapon_stem(weapon_path)),
     }
 }
 
@@ -233,7 +287,12 @@ pub fn hand_tag_warn(tag: &str) -> String {
 }
 
 /// Torso weapon frame passthrough (`q3TorsoWeaponFrame` kernel rebadge).
-pub fn torso_weapon_frame(frame: i32, drop_first: i32, attack_first: i32, attack2_first: i32) -> i32 {
+pub fn torso_weapon_frame(
+    frame: i32,
+    drop_first: i32,
+    attack_first: i32,
+    attack2_first: i32,
+) -> i32 {
     kernel_torso_weapon_frame(frame, drop_first, attack_first, attack2_first)
 }
 
@@ -246,8 +305,16 @@ pub struct HandFrames {
 }
 
 /// Select hand frames (animation `q3TorsoWeaponFrame` else source frames).
-pub fn select_hand_frames(use_animation: bool, source: HandFrames, torso: HandFrames) -> HandFrames {
-    if use_animation { torso } else { source }
+pub fn select_hand_frames(
+    use_animation: bool,
+    source: HandFrames,
+    torso: HandFrames,
+) -> HandFrames {
+    if use_animation {
+        torso
+    } else {
+        source
+    }
 }
 
 /// Model requirement (`throw new Error("Selected Q3 weapon presentation
@@ -275,6 +342,55 @@ pub struct SelectedPresentationKey {
     pub source_id: u64,
     pub content: String,
     pub generation: u64,
+}
+
+/// Construction options for the supplemental selected-source scene
+/// (`SelectedQ3PresentationOptions` in TS: `ApplicationModPresentationsOptions`
+/// plus `hardware(): "generic" | "ragepro"`). The base carries the
+/// host presence/scalar facts (`assets`/`audio`/`queries`/`print`/
+/// `nextFrame`/`clock`/`renderer`/`input`/`presentationMedia`/
+/// `queueCommand`/`systemCinematics`); `hardware` is the `createQ3ScenePresentation`
+/// discriminant consumed by `initialize`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedQ3PresentationOptions {
+    pub base: ApplicationModPresentationsOptions,
+    pub hardware: Q3Hardware,
+}
+
+impl SelectedQ3PresentationOptions {
+    pub fn new(base: ApplicationModPresentationsOptions, hardware: Q3Hardware) -> Self {
+        Self { base, hardware }
+    }
+
+    /// Build from a `"generic" | "ragepro"` hardware tag (TS literal).
+    pub fn from_hardware_tag(
+        base: ApplicationModPresentationsOptions,
+        tag: &str,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            base,
+            hardware: parse_hardware(tag)?,
+        })
+    }
+
+    /// `hardware()` discriminant for `createQ3ScenePresentation`.
+    pub fn hardware(&self) -> Q3Hardware {
+        self.hardware
+    }
+
+    /// `hardware()` as the TS tag string (`"generic" | "ragepro"`).
+    pub fn hardware_str(&self) -> &'static str {
+        self.hardware.as_str()
+    }
+}
+
+impl Default for SelectedQ3PresentationOptions {
+    fn default() -> Self {
+        Self {
+            base: ApplicationModPresentationsOptions::default(),
+            hardware: Q3Hardware::Generic,
+        }
+    }
 }
 
 /// One seat's supplemental presentation lifecycle.
@@ -311,7 +427,14 @@ impl SelectedQ3Presentation {
 
     /// `owns` (`!closed`, identity/content/generation, same presentation,
     /// same actor, `active && live`).
-    pub fn owns(&self, source: &SelectedPresentationKey, seat: u32, actor: &str, active: bool, live: bool) -> bool {
+    pub fn owns(
+        &self,
+        source: &SelectedPresentationKey,
+        seat: u32,
+        actor: &str,
+        active: bool,
+        live: bool,
+    ) -> bool {
         !self.closed
             && source.source_id == self.key.source_id
             && source.content == self.key.content
@@ -322,7 +445,14 @@ impl SelectedQ3Presentation {
             && live
     }
 
-    pub fn assert_current(&self, source: &SelectedPresentationKey, seat: u32, actor: &str, active: bool, live: bool) -> Result<(), String> {
+    pub fn assert_current(
+        &self,
+        source: &SelectedPresentationKey,
+        seat: u32,
+        actor: &str,
+        active: bool,
+        live: bool,
+    ) -> Result<(), String> {
         if self.owns(source, seat, actor, active, live) {
             Ok(())
         } else {
@@ -410,7 +540,10 @@ pub struct SceneLightPlan {
 
 /// Light mapping (`minimum: 0`, `q3Lights.slice(0, 32)`).
 pub fn scene_light_plan(light_count: usize) -> SceneLightPlan {
-    SceneLightPlan { minimum: 0.0, q3_truncated: light_count.min(Q3_LIGHT_LIMIT) }
+    SceneLightPlan {
+        minimum: 0.0,
+        q3_truncated: light_count.min(Q3_LIGHT_LIMIT),
+    }
 }
 
 /// Collection of seat presentations (`ApplicationSelectedQ3Presentations`).
@@ -440,7 +573,9 @@ impl SelectedPresentations {
 
     fn prepare_guard(&self) -> Result<(), String> {
         if self.closed || self.busy {
-            return Err("Selected Q3 presentation collection is closed or already preparing".to_string());
+            return Err(
+                "Selected Q3 presentation collection is closed or already preparing".to_string(),
+            );
         }
         Ok(())
     }
@@ -472,12 +607,19 @@ impl SelectedPresentations {
     }
 
     /// Retire consumers that do not own the source (`prepare` sweep).
-    pub fn evict_unowned(&mut self, source: Option<&SelectedPresentationKey>, active: bool, live: bool) -> usize {
+    pub fn evict_unowned(
+        &mut self,
+        source: Option<&SelectedPresentationKey>,
+        active: bool,
+        live: bool,
+    ) -> usize {
         let mut evicted = 0;
         self.seats.retain(|_, consumer| {
             let owns = match source {
                 None => false,
-                Some(key) => consumer.owns(key, consumer.seat, consumer.actor.as_str(), active, live),
+                Some(key) => {
+                    consumer.owns(key, consumer.seat, consumer.actor.as_str(), active, live)
+                }
             };
             if !owns {
                 evicted += 1;
@@ -563,7 +705,9 @@ pub struct EvictingCache<V> {
 
 impl<V: Clone> EvictingCache<V> {
     pub fn new() -> Self {
-        Self { entries: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+        }
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -586,7 +730,11 @@ impl<V: Clone> EvictingCache<V> {
 
     /// Cache hit returns the settled value; a miss runs `load` and
     /// stores only on success.
-    pub fn get_or_load(&mut self, key: &str, load: impl FnOnce() -> Result<Option<V>, String>) -> Result<Option<V>, String> {
+    pub fn get_or_load(
+        &mut self,
+        key: &str,
+        load: impl FnOnce() -> Result<Option<V>, String>,
+    ) -> Result<Option<V>, String> {
         if let Some(cached) = self.entries.get(key) {
             return Ok(cached.clone());
         }
@@ -635,7 +783,11 @@ pub enum ModelProbe {
 
 /// Model probe selection for the cached `model()` loader.
 pub fn model_probe(mount_present: bool) -> ModelProbe {
-    if mount_present { ModelProbe::LoadAsset } else { ModelProbe::Absent }
+    if mount_present {
+        ModelProbe::LoadAsset
+    } else {
+        ModelProbe::Absent
+    }
 }
 
 /// One cached model fact (`ModelAsset` identity; bytes stay host-side).
@@ -675,8 +827,16 @@ pub fn frame_load_plan(weapon_path: &str, anchor: Option<&ModelAnchor>) -> Frame
             Some(anchor) => anchor.path.clone(),
             None => selected_hand_path(weapon_path),
         },
-        barrel_path: if anchored { None } else { Some(selected_barrel_path(weapon_path)) },
-        flash_path: if anchored { None } else { Some(selected_flash_path(weapon_path)) },
+        barrel_path: if anchored {
+            None
+        } else {
+            Some(selected_barrel_path(weapon_path))
+        },
+        flash_path: if anchored {
+            None
+        } else {
+            Some(selected_flash_path(weapon_path))
+        },
         load_animation: !anchored,
     }
 }
@@ -707,7 +867,11 @@ pub enum HandSource {
 
 /// Hand fallback selection after the own-hand probe settles.
 pub fn hand_source(own_hand_present: bool) -> HandSource {
-    if own_hand_present { HandSource::Own } else { HandSource::ShotgunFallback }
+    if own_hand_present {
+        HandSource::Own
+    } else {
+        HandSource::ShotgunFallback
+    }
 }
 
 /// Shader clock kind (`shaderTime.kind` in TS part factories).
@@ -737,7 +901,14 @@ pub struct WeaponPartPlan {
     pub shadow_plane: i32,
 }
 
-fn base_part(origin: [f64; 3], previous_origin: [f64; 3], angles: [f64; 3], kind: ShaderTimeKind, flags: i32, lighting: [f64; 3]) -> WeaponPartPlan {
+fn base_part(
+    origin: [f64; 3],
+    previous_origin: [f64; 3],
+    angles: [f64; 3],
+    kind: ShaderTimeKind,
+    flags: i32,
+    lighting: [f64; 3],
+) -> WeaponPartPlan {
     WeaponPartPlan {
         origin,
         previous_origin,
@@ -757,13 +928,35 @@ fn base_part(origin: [f64; 3], previous_origin: [f64; 3], angles: [f64; 3], kind
 }
 
 /// `world` part factory (zero origin, seconds clock, character light).
-pub fn world_part_plan(angles: [f64; 3], personal_model: bool, character_origin: [f64; 3]) -> WeaponPartPlan {
-    base_part([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], angles, ShaderTimeKind::Seconds, world_weapon_flags(personal_model), character_origin)
+pub fn world_part_plan(
+    angles: [f64; 3],
+    personal_model: bool,
+    character_origin: [f64; 3],
+) -> WeaponPartPlan {
+    base_part(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        angles,
+        ShaderTimeKind::Seconds,
+        world_weapon_flags(personal_model),
+        character_origin,
+    )
 }
 
 /// `frame` part factory (previous origin tracks origin, ms clock).
-pub fn frame_part_plan(origin: [f64; 3], angles: [f64; 3], source_origin: [f64; 3]) -> WeaponPartPlan {
-    base_part(origin, origin, angles, ShaderTimeKind::Milliseconds, view_weapon_flags(), source_origin)
+pub fn frame_part_plan(
+    origin: [f64; 3],
+    angles: [f64; 3],
+    source_origin: [f64; 3],
+) -> WeaponPartPlan {
+    base_part(
+        origin,
+        origin,
+        angles,
+        ShaderTimeKind::Milliseconds,
+        view_weapon_flags(),
+        source_origin,
+    )
 }
 
 /// Barrel/flash part angles (`{ x: 0, y: 0, z: angle }`).
@@ -779,7 +972,9 @@ pub struct PassOptions {
 
 /// Pass options for an optional custom shader.
 pub fn pass_options(shader: Option<&'static str>) -> PassOptions {
-    PassOptions { custom_shader: shader }
+    PassOptions {
+        custom_shader: shader,
+    }
 }
 
 /// Torso animation first frames (`config.animations[index]` slots;
@@ -793,7 +988,13 @@ pub struct TorsoFirstFrames {
 
 /// First frames from parsed animation slots (drop/attack/attack2).
 pub fn torso_first_frames(animations: &[Option<Animation>]) -> TorsoFirstFrames {
-    let first = |index: i32| animations.get(index as usize).copied().flatten().map(|a| a.first_frame);
+    let first = |index: i32| {
+        animations
+            .get(index as usize)
+            .copied()
+            .flatten()
+            .map(|a| a.first_frame)
+    };
     TorsoFirstFrames {
         drop: first(TORSO_DROP_INDEX),
         attack: first(TORSO_ATTACK_INDEX),
@@ -824,7 +1025,12 @@ pub fn torso_weapon_frame_checked(frame: i32, first: &TorsoFirstFrames) -> Resul
 
 /// Torso lerp input (`runLerpFrame` arguments in `frame`).
 pub fn torso_lerp_input(time_ms: i64, torso_animation: i64) -> RunLerpFrameInput {
-    RunLerpFrameInput { time_ms, new_animation: torso_animation, speed_scale: 1.0, no_player_animations: false }
+    RunLerpFrameInput {
+        time_ms,
+        new_animation: torso_animation,
+        speed_scale: 1.0,
+        no_player_animations: false,
+    }
 }
 
 /// Hand pose (`animation === null` keeps the source frames with
@@ -838,7 +1044,11 @@ pub fn hand_pose(
     torso: &LerpFrame,
 ) -> Result<HandFrames, String> {
     match animation {
-        None => Ok(HandFrames { frame: source_frame, old_frame: source_old_frame, back_lerp: source_back_lerp.unwrap_or(0.0) }),
+        None => Ok(HandFrames {
+            frame: source_frame,
+            old_frame: source_old_frame,
+            back_lerp: source_back_lerp.unwrap_or(0.0),
+        }),
         Some(first) => Ok(HandFrames {
             frame: torso_weapon_frame_checked(torso.frame, first)?,
             old_frame: torso_weapon_frame_checked(torso.old_frame, first)?,
@@ -942,7 +1152,8 @@ impl SelectedWeaponPresenter {
         path: &str,
         load: impl FnOnce() -> Result<Option<CachedModel>, String>,
     ) -> Result<Option<CachedModel>, String> {
-        self.models.get_or_load(&model_cache_key(content, path), load)
+        self.models
+            .get_or_load(&model_cache_key(content, path), load)
     }
 
     /// Next flash roll (`fround(random.crandom() * 10)`; consumed
@@ -960,7 +1171,12 @@ impl SelectedWeaponPresenter {
         torso_animation: i64,
         prints: &mut Vec<String>,
     ) -> Result<(), String> {
-        run_lerp_frame(animations, &mut self.torso, &torso_lerp_input(time_ms, torso_animation), prints)
+        run_lerp_frame(
+            animations,
+            &mut self.torso,
+            &torso_lerp_input(time_ms, torso_animation),
+            prints,
+        )
     }
 
     /// `world(...)`: third-person gun passes. The hidden/absent guard
@@ -971,8 +1187,16 @@ impl SelectedWeaponPresenter {
             return Vec::new();
         }
         let spin = self.world_barrel.step(input.time_ms, input.firing);
-        let gun_part = world_part_plan([0.0, 0.0, 0.0], input.personal_model, input.character_origin);
-        let barrel_angle = if input.barrel_present { Some(spin.angle) } else { None };
+        let gun_part = world_part_plan(
+            [0.0, 0.0, 0.0],
+            input.personal_model,
+            input.character_origin,
+        );
+        let barrel_angle = if input.barrel_present {
+            Some(spin.angle)
+        } else {
+            None
+        };
         let plan = world_shader_plan(input.powerups);
         let mut passes = vec![WorldPassPlan {
             kind: WorldPassKind::Gun,
@@ -990,14 +1214,26 @@ impl SelectedWeaponPresenter {
                 part: gun_part,
             });
         }
-        if input.flash_present && flash_visible(input.firing, input.weapon, input.time_ms, input.last_fire_ms) && input.gun_has_flash_tag {
+        if input.flash_present
+            && flash_visible(
+                input.firing,
+                input.weapon,
+                input.time_ms,
+                input.last_fire_ms,
+            )
+            && input.gun_has_flash_tag
+        {
             let roll = self.next_flash_roll();
             passes.push(WorldPassPlan {
                 kind: WorldPassKind::Flash,
                 shader: None,
                 barrel_angle: None,
                 flash_roll: Some(roll),
-                part: world_part_plan(spin_angles(roll), input.personal_model, input.character_origin),
+                part: world_part_plan(
+                    spin_angles(roll),
+                    input.personal_model,
+                    input.character_origin,
+                ),
             });
         }
         passes
@@ -1091,16 +1327,41 @@ impl SelectedWeaponPresenter {
     ) -> Result<FrameWeaponOutcome, String> {
         require_view_state(input.view_present)?;
         let loads = frame_load_plan(&input.path, input.anchor.as_ref());
-        let effective = if input.anchor.is_some() { None } else { animations };
+        let effective = if input.anchor.is_some() {
+            None
+        } else {
+            animations
+        };
         let first_frames = effective.map(torso_first_frames);
         if let Some(slots) = effective {
             self.advance_torso(slots, input.time_ms, input.torso_animation, prints)?;
         }
-        let pose = weapon_view_pose(input.origin, input.angles, input.time_ms, input.horizontal_speed, input.bob_cycle);
-        let offset = input.anchor.as_ref().map(|a| a.offset).unwrap_or([0.0, 0.0, 0.0]);
+        let pose = weapon_view_pose(
+            input.origin,
+            input.angles,
+            input.time_ms,
+            input.horizontal_speed,
+            input.bob_cycle,
+        );
+        let offset = input
+            .anchor
+            .as_ref()
+            .map(|a| a.offset)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let fov = input.anchor.as_ref().map(|a| (a.fov_scale, a.fov_above));
-        let hand_origin = weapon_anchor_origin(pose.origin, input.axis, offset, view_fov_offset(fov, input.field_of_view));
-        let hand_frames = hand_pose(first_frames.as_ref(), input.source_frame, input.source_old_frame, input.source_back_lerp, &self.torso)?;
+        let hand_origin = weapon_anchor_origin(
+            pose.origin,
+            input.axis,
+            offset,
+            view_fov_offset(fov, input.field_of_view),
+        );
+        let hand_frames = hand_pose(
+            first_frames.as_ref(),
+            input.source_frame,
+            input.source_old_frame,
+            input.source_back_lerp,
+            &self.torso,
+        )?;
         let tag_name = input
             .anchor
             .as_ref()
@@ -1118,7 +1379,9 @@ impl SelectedWeaponPresenter {
             .iter()
             .map(|attachment| FrameAttachmentPlan {
                 tag: attachment.tag.clone(),
-                kind: FrameAttachmentKind::Model { path: attachment.path.clone() },
+                kind: FrameAttachmentKind::Model {
+                    path: attachment.path.clone(),
+                },
                 part: zero_part([0.0, 0.0, 0.0]),
             })
             .collect();
@@ -1131,7 +1394,15 @@ impl SelectedWeaponPresenter {
                 part: zero_part(spin_angles(spin.angle)),
             });
         }
-        if loads.flash_path.is_some() && input.flash_present && flash_visible(input.firing, input.weapon, input.time_ms, input.last_fire_ms) {
+        if loads.flash_path.is_some()
+            && input.flash_present
+            && flash_visible(
+                input.firing,
+                input.weapon,
+                input.time_ms,
+                input.last_fire_ms,
+            )
+        {
             let roll = self.next_flash_roll();
             attachments.push(FrameAttachmentPlan {
                 tag: FLASH_TAG.to_string(),
@@ -1170,7 +1441,8 @@ pub const MAX_MEMORY_REMAINING: u64 = 0x7fff_ffff;
 /// Cgame cvar script origin name (`selected-q3-cgame`).
 pub const CGAME_SCRIPT_NAME: &str = "selected-q3-cgame";
 /// Primary-view takeover rejection (supplemental output guard).
-pub const TAKEOVER_ERROR: &str = "Supplemental Q3 scene attempted to take over the primary view or UI";
+pub const TAKEOVER_ERROR: &str =
+    "Supplemental Q3 scene attempted to take over the primary view or UI";
 /// Aggregate message for `create` init+cleanup failure.
 pub const INIT_CLEANUP_ERROR: &str = "Selected Q3 presentation initialization and cleanup failed";
 /// Aggregate message for `prepare` frame+cleanup failure.
@@ -1182,10 +1454,18 @@ pub const SEAT_RETIREMENT_ERROR: &str = "Selected Q3 seat retirement failed";
 /// Aggregate message for collection `close` cleanup failure.
 pub const COLLECTION_CLEANUP_ERROR: &str = "Selected Q3 presentation collection cleanup failed";
 /// Error when the collection retires during seat initialization.
-pub const RETIRED_DURING_INIT_ERROR: &str = "Selected Q3 presentation collection retired during initialization";
+pub const RETIRED_DURING_INIT_ERROR: &str =
+    "Selected Q3 presentation collection retired during initialization";
 /// Ordered `close` cleanup steps (unbind, game, renderer,
 /// cinematics, media, audio release-owner frame).
-pub const CLOSE_STEPS: [&str; 6] = ["unbind", "game", "renderer", "cinematics", "media", "release-owner"];
+pub const CLOSE_STEPS: [&str; 6] = [
+    "unbind",
+    "game",
+    "renderer",
+    "cinematics",
+    "media",
+    "release-owner",
+];
 
 /// Collected host failures (`AggregateError` in TS).
 #[derive(Clone, Debug, PartialEq)]
@@ -1199,7 +1479,10 @@ pub fn aggregate(message: &str, failures: Vec<String>) -> Result<(), AggregateFa
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(AggregateFailure { message: message.to_string(), failures })
+        Err(AggregateFailure {
+            message: message.to_string(),
+            failures,
+        })
     }
 }
 
@@ -1322,7 +1605,11 @@ pub struct FallbackLight {
 /// Fallback light for a sampled color (`lightForPoint` miss path).
 pub fn fallback_light(sample_color: [f64; 3]) -> FallbackLight {
     FallbackLight {
-        ambient: [sample_color[0] * 255.0, sample_color[1] * 255.0, sample_color[2] * 255.0],
+        ambient: [
+            sample_color[0] * 255.0,
+            sample_color[1] * 255.0,
+            sample_color[2] * 255.0,
+        ],
         directed: [0.0, 0.0, 0.0],
         direction: [0.0, 0.0, 1.0],
     }
@@ -1349,7 +1636,11 @@ pub struct BaselineEntityPlan {
 pub fn baseline_entity_plan(row: &BaselineRow, baseline_time: i64) -> BaselineEntityPlan {
     BaselineEntityPlan {
         number: row.number,
-        previous_event: if row.entity_type > ET_EVENTS { 1 } else { row.event },
+        previous_event: if row.entity_type > ET_EVENTS {
+            1
+        } else {
+            row.event
+        },
         snapshot_time: baseline_time,
     }
 }
@@ -1357,9 +1648,21 @@ pub fn baseline_entity_plan(row: &BaselineRow, baseline_time: i64) -> BaselineEn
 impl EntityGenerations {
     /// Seed generations from the presentation baseline, returning
     /// the per-entity seeding the host applies before snapshots.
-    pub fn baseline(&mut self, rows: &[BaselineRow], baseline_time: i64) -> Vec<BaselineEntityPlan> {
-        let plans: Vec<BaselineEntityPlan> = rows.iter().map(|row| baseline_entity_plan(row, baseline_time)).collect();
-        self.update(&rows.iter().map(|row| (row.number, row.actor.clone())).collect::<Vec<_>>());
+    pub fn baseline(
+        &mut self,
+        rows: &[BaselineRow],
+        baseline_time: i64,
+    ) -> Vec<BaselineEntityPlan> {
+        let plans: Vec<BaselineEntityPlan> = rows
+            .iter()
+            .map(|row| baseline_entity_plan(row, baseline_time))
+            .collect();
+        self.update(
+            &rows
+                .iter()
+                .map(|row| (row.number, row.actor.clone()))
+                .collect::<Vec<_>>(),
+        );
         plans
     }
 }
@@ -1468,7 +1771,12 @@ pub struct DrawSceneFramePlan {
 
 /// Draw plan for one prepare (`center`, live, engine frame number).
 pub fn draw_scene_frame_plan(state_time: i64, frame: i64) -> DrawSceneFramePlan {
-    DrawSceneFramePlan { server_time: state_time, stereo_center: true, demo_playback: false, engine_frame_number: frame }
+    DrawSceneFramePlan {
+        server_time: state_time,
+        stereo_center: true,
+        demo_playback: false,
+        engine_frame_number: frame,
+    }
 }
 
 /// Regenerated client reset (`prepare` generation sweep per entity:
@@ -1575,7 +1883,9 @@ impl SelectedQ3Presentation {
     ) -> Result<PrepareStep, String> {
         let current = !self.closed && seat == self.seat && actor == self.actor && active && live;
         if !current {
-            return Err("Selected Q3 presentation belongs to a retired source or viewer".to_string());
+            return Err(
+                "Selected Q3 presentation belongs to a retired source or viewer".to_string(),
+            );
         }
         self.prepare_check(self.owns(source, seat, actor, active, live))?;
         if self.should_skip_frame(frame) {
@@ -1728,7 +2038,9 @@ impl SelectedPresentations {
                     seat: *seat,
                     has_consumer: consumer.is_some(),
                     consumer_owns: match (consumer, source) {
-                        (Some(consumer), Some(key)) => consumer.owns(key, *seat, actor.as_str(), active, live),
+                        (Some(consumer), Some(key)) => {
+                            consumer.owns(key, *seat, actor.as_str(), active, live)
+                        }
                         _ => false,
                     },
                     actor_in_clients: *in_clients,

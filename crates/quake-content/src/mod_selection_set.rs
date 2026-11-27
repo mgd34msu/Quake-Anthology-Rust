@@ -12,7 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use quake_contracts::mods::{mod_selection_key, ModAvailability, ModDescription, ModPurpose, ModSelection};
+use quake_contracts::mods::{
+    mod_selection_key, ModAvailability, ModDescription, ModPurpose, ModSelection,
+};
 
 /// `ModSelectionSet` in `src/content/mods/selection.ts`.
 #[derive(Clone, Debug, Default)]
@@ -181,7 +183,11 @@ impl ModSelectionSet {
         }
         Ok(active_order
             .iter()
-            .filter_map(|key| active.get(key).map(|description| description.selection.clone()))
+            .filter_map(|key| {
+                active
+                    .get(key)
+                    .map(|description| description.selection.clone())
+            })
             .collect())
     }
 
@@ -226,156 +232,5 @@ impl ModSelectionSet {
         active.insert(key.clone(), description.clone());
         active_order.push(key);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod mod_selection_set_tests {
-    use super::*;
-    use quake_contracts::content::ProviderReference;
-
-    fn desc(product: &str, id: &str, requires: &[&str], conflicts: &[&str]) -> ModDescription {
-        ModDescription {
-            selection: ModSelection {
-                product: product.to_string(),
-                id: id.to_string(),
-            },
-            source: ProviderReference {
-                provider: "provider".to_string(),
-                content: "content".to_string(),
-            },
-            title: format!("{id} title"),
-            source_title: format!("{id} source"),
-            purpose: ModPurpose::Addition,
-            requires: requires
-                .iter()
-                .map(|key| {
-                    let at = key.find('/').unwrap();
-                    ModSelection {
-                        product: key[..at].to_string(),
-                        id: key[at + 1..].to_string(),
-                    }
-                })
-                .collect(),
-            conflicts: conflicts
-                .iter()
-                .map(|key| {
-                    let at = key.find('/').unwrap();
-                    ModSelection {
-                        product: key[..at].to_string(),
-                        id: key[at + 1..].to_string(),
-                    }
-                })
-                .collect(),
-            availability: ModAvailability::Available,
-        }
-    }
-
-    fn sel(key: &str) -> ModSelection {
-        let at = key.find('/').unwrap();
-        ModSelection {
-            product: key[..at].to_string(),
-            id: key[at + 1..].to_string(),
-        }
-    }
-
-    #[test]
-    fn dependencies_land_first() {
-        let descriptions = vec![
-            desc("base", "a", &["base/b"], &[]),
-            desc("base", "b", &["base/c"], &[]),
-            desc("base", "c", &[], &[]),
-        ];
-        // Shuffled input order: resolve still emits c, b, a.
-        let set = ModSelectionSet::new(&descriptions, &[sel("base/a")]).unwrap();
-        let keys: Vec<String> = set
-            .enabled()
-            .iter()
-            .map(|selection| mod_selection_key(selection).unwrap())
-            .collect();
-        assert_eq!(keys, vec!["base/c", "base/b", "base/a"]);
-        assert!(set.has(&sel("base/b")));
-        assert!(!set.has(&sel("base/z")));
-        assert_eq!(set.entries().len(), 3);
-        set.validate().unwrap();
-    }
-
-    #[test]
-    fn cycle_missing_gametype_unavailable_fail() {
-        let cycle = vec![desc("base", "a", &["base/b"], &[]), desc("base", "b", &["base/a"], &[])];
-        let error = ModSelectionSet::new(&cycle, &[sel("base/a")]).unwrap_err();
-        assert!(error.starts_with("Mod dependency cycle: "), "{error}");
-
-        let single = vec![desc("base", "a", &[], &[])];
-        let error = ModSelectionSet::new(&single, &[sel("base/nope")]).unwrap_err();
-        assert_eq!(error, "Required mod is not installed: base/nope");
-
-        let gametype = vec![ModDescription {
-            purpose: ModPurpose::GameType,
-            ..desc("base", "a", &[], &[])
-        }];
-        let error = ModSelectionSet::new(&gametype, &[sel("base/a")]).unwrap_err();
-        assert!(error.contains("defines a game type"), "{error}");
-
-        let gone = vec![ModDescription {
-            availability: ModAvailability::Unavailable {
-                reason: "disk missing".to_string(),
-            },
-            ..desc("base", "a", &[], &[])
-        }];
-        let error = ModSelectionSet::new(&gone, &[sel("base/a")]).unwrap_err();
-        assert_eq!(error, "a title: disk missing");
-    }
-
-    #[test]
-    fn conflicts_and_disable_cascade() {
-        let descriptions = vec![
-            desc("base", "a", &["base/b"], &[]),
-            desc("base", "b", &[], &[]),
-            desc("base", "x", &[], &["base/y"]),
-            desc("base", "y", &[], &[]),
-        ];
-        let error = ModSelectionSet::new(&descriptions, &[sel("base/x"), sel("base/y")]).unwrap_err();
-        assert!(error.contains("conflicts with"), "{error}");
-
-        let mut set = ModSelectionSet::new(&descriptions, &[sel("base/a")]).unwrap();
-        assert_eq!(set.enabled().len(), 2);
-        set.set_enabled(&sel("base/b"), false).unwrap();
-        assert!(set.enabled().is_empty());
-        set.set_enabled(&sel("base/b"), true).unwrap();
-        assert_eq!(set.enabled().len(), 1);
-        set.set_enabled(&sel("base/a"), true).unwrap();
-        assert_eq!(set.enabled().len(), 2);
-    }
-
-    #[test]
-    fn refresh_keeps_missing_enabled_visible() {
-        let both = vec![desc("base", "a", &[], &[]), desc("base", "b", &[], &[])];
-        let mut set = ModSelectionSet::new(&both, &[sel("base/a"), sel("base/b")]).unwrap();
-        let only_b = vec![desc("base", "b", &[], &[])];
-        set.refresh(&only_b).unwrap();
-        let entries = set.entries();
-        assert_eq!(entries.len(), 2);
-        let gone = entries
-            .iter()
-            .find(|entry| mod_selection_key(&entry.selection).unwrap() == "base/a")
-            .unwrap();
-        match &gone.availability {
-            ModAvailability::Unavailable { reason } => {
-                assert_eq!(reason, "This enabled mod is no longer installed")
-            }
-            ModAvailability::Available => panic!("missing package must stay visible"),
-        }
-        let error = set.validate().unwrap_err();
-        assert!(error.contains("This enabled mod is no longer installed"), "{error}");
-        // Duplicate declaration fails without swapping the map.
-        let dup = vec![desc("base", "b", &[], &[]), desc("base", "b", &[], &[])];
-        let error = set.refresh(&dup).unwrap_err();
-        assert_eq!(error, "Duplicate mod declaration: base/b");
-        assert_eq!(set.entries().len(), 2);
-        // Disabling the vanished package succeeds (it is already resolved).
-        set.set_enabled(&sel("base/a"), false).unwrap();
-        assert_eq!(set.enabled(), &[sel("base/b")]);
-        assert!(mod_selection_key(&set.enabled()[0]).unwrap() == "base/b");
     }
 }

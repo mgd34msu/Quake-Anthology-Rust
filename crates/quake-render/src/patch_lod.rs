@@ -334,8 +334,6 @@ fn create_mesh(rows: Vec<Vec<BspVertex>>, width_error: &[f64], height_error: &[f
     }
 }
 
-
-
 /// `transpose` in `render/scene/patch.ts`.
 fn transpose(rows: &[Vec<BspVertex>]) -> Vec<Vec<BspVertex>> {
     let height = rows.len();
@@ -379,10 +377,7 @@ pub fn tessellate_patch(
                 let b = row[x + 1].position;
                 let c = row[x + 2].position;
                 // fround((a + 2b + c) * 0.25 - a) is the curve deviation.
-                let curve = sub3(
-                    scale3(add3(add3(a, scale3(b, 2.0)), c), 0.25),
-                    a,
-                );
+                let curve = sub3(scale3(add3(add3(a, scale3(b, 2.0)), c), 0.25), a);
                 let line = normalize3(sub3(c, a));
                 let distance = sub3(curve, scale3(line, dot3(curve, line)));
                 maximum = maximum.max(dot3(distance, distance));
@@ -415,6 +410,7 @@ pub fn tessellate_patch(
     }
     let mut width = rows[0].len() as i64;
     let mut height = rows.len() as i64;
+    #[allow(clippy::needless_range_loop)]
     for x in 0..width as usize {
         for y in (1..height as usize).step_by(2) {
             let point = rows[y][x];
@@ -427,7 +423,10 @@ pub fn tessellate_patch(
     for row in &mut rows {
         for x in (1..row.len()).step_by(2) {
             let point = row[x];
-            row[x] = midpoint(&midpoint(&point, &row[x + 1]), &midpoint(&point, &row[x - 1]));
+            row[x] = midpoint(
+                &midpoint(&point, &row[x + 1]),
+                &midpoint(&point, &row[x - 1]),
+            );
         }
     }
     let mut width_error = errors[0].to_vec();
@@ -690,6 +689,16 @@ pub fn prepare_patch_grids(
         .collect()
 }
 
+/// Stitch adjacent Q3 Bezier patch LOD grids in the same LOD group
+/// (`R_StitchAllPatches` + `R_FixSharedVertexLodError`) so shared edges match
+/// vertex-for-vertex with zero T-junction seam cracks.
+pub fn stitch_patch_lods(grids: Vec<PatchGrid>) -> Vec<PatchGrid> {
+    if grids.len() < 2 {
+        return grids;
+    }
+    prepare_patch_grids(grids, &mut |_| {}, &mut |_, _| {})
+}
+
 /// `selectPatchLod` in `render/scene/patch-lod.ts`.
 pub fn select_patch_lod(
     grid: &PatchGrid,
@@ -860,6 +869,3 @@ impl PatchAllocator for DiagnosticPatchAllocator {
 pub fn patch_grid_block_bytes(width: i64, height: i64) -> usize {
     92 + (width * height * 44) as usize
 }
-
-#[cfg(test)]
-mod tests;

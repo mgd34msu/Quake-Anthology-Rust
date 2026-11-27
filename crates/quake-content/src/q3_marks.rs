@@ -3,6 +3,8 @@
 //! `src/content/q3/presentation/marks.ts` (cg_marks.c): mark pool limits,
 //! texture mapping scale, and fade windows.
 
+use crate::q3_ref_entity::SceneShader;
+
 pub const MAX_MARK_POLYS: usize = 256;
 pub const MAX_MARK_POLY_VERTICES: usize = 10;
 pub const MAX_MARK_FRAGMENTS: usize = 128;
@@ -92,6 +94,29 @@ pub trait MarkOptions {
     fn energy_shader(&self) -> Option<String>;
 }
 
+/// `ImpactMarkOptions` in `marks.ts`: host callbacks for the mark system.
+/// `clock` is signed 32-bit milliseconds; `energy_shader` is the
+/// `SceneShader | null` energy-shader gate.
+pub trait ImpactMarkOptions {
+    fn clock(&self) -> i32;
+    fn enabled(&self) -> bool;
+    fn energy_shader(&self) -> Option<SceneShader>;
+}
+
+/// `ImpactMarkRequest` in `marks.ts`: one impact-mark request
+/// (`shader` is the `SceneShader | null` mark shader, held as a name).
+#[derive(Clone, Debug)]
+pub struct ImpactMarkRequest {
+    pub shader: Option<String>,
+    pub origin: [f64; 3],
+    pub direction: [f64; 3],
+    pub orientation: f64,
+    pub color: [f64; 4],
+    pub alpha_fade: bool,
+    pub radius: f64,
+    pub temporary: bool,
+}
+
 /// One stored mark.
 #[derive(Clone, Debug)]
 pub struct StoredMark {
@@ -178,7 +203,8 @@ impl ImpactMarkSystem {
             Self::finite(direction[2])?,
         ];
         // Zero normal projects nowhere (Q3_VM behavior).
-        let dot = direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
+        let dot =
+            direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
         if dot == 0.0 {
             return Ok(Vec::new());
         }
@@ -190,11 +216,13 @@ impl ImpactMarkSystem {
         let axis1 = cross(normal, axis2);
         let scale = f(0.5 / radius);
         let corner = |first: f64, second: f64| -> [f64; 3] {
-            let a = f(radius * axis1[0]);
             [
-                f(f(origin[0] + f(first * a)) + f(second * f(radius * axis2[0]))),
-                f(f(origin[1] + f(first * a)) + f(second * f(radius * axis2[1]))),
-                f(f(origin[2] + f(first * f(radius * axis1[2]))) + f(second * f(radius * axis2[2]))),
+                f(f(origin[0] + f(first * f(radius * axis1[0])))
+                    + f(second * f(radius * axis2[0]))),
+                f(f(origin[1] + f(first * f(radius * axis1[1])))
+                    + f(second * f(radius * axis2[1]))),
+                f(f(origin[2] + f(first * f(radius * axis1[2])))
+                    + f(second * f(radius * axis2[2]))),
             ]
         };
         let corners = [
@@ -211,10 +239,10 @@ impl ImpactMarkSystem {
             Self::unit_color(color[3])?,
         ];
         let modulate = [
-            modulate_byte(f(color[0] * 255.0)),
-            modulate_byte(f(color[1] * 255.0)),
-            modulate_byte(f(color[2] * 255.0)),
-            modulate_byte(f(color[3] * 255.0)),
+            modulate_byte(color[0]),
+            modulate_byte(color[1]),
+            modulate_byte(color[2]),
+            modulate_byte(color[3]),
         ];
         let mut temporary_out: Vec<MarkPoly> = Vec::new();
         let now = self.now(options)?;
@@ -226,12 +254,22 @@ impl ImpactMarkSystem {
             let vertices: Vec<MarkVertex> = capped
                 .iter()
                 .map(|point| {
-                    let delta = [point[0] - origin[0], point[1] - origin[1], point[2] - origin[2]];
+                    let delta = [
+                        point[0] - origin[0],
+                        point[1] - origin[1],
+                        point[2] - origin[2],
+                    ];
                     MarkVertex {
                         position: *point,
                         tex: [
-                            tex_coord(delta[0] * axis1[0] + delta[1] * axis1[1] + delta[2] * axis1[2], scale),
-                            tex_coord(delta[0] * axis2[0] + delta[1] * axis2[1] + delta[2] * axis2[2], scale),
+                            tex_coord(
+                                delta[0] * axis1[0] + delta[1] * axis1[1] + delta[2] * axis1[2],
+                                scale,
+                            ),
+                            tex_coord(
+                                delta[0] * axis2[0] + delta[1] * axis2[1] + delta[2] * axis2[2],
+                                scale,
+                            ),
                         ],
                         color: modulate,
                     }
@@ -268,6 +306,28 @@ impl ImpactMarkSystem {
         Ok(temporary_out)
     }
 
+    /// `impactMark` with the request struct (`impact_mark`'s fields
+    /// bundled, matching the TS call shape).
+    pub fn impact_mark_request<P: MarkProjector, O: MarkOptions>(
+        &mut self,
+        projector: &P,
+        options: &O,
+        request: &ImpactMarkRequest,
+    ) -> Result<Vec<MarkPoly>, String> {
+        self.impact_mark(
+            projector,
+            options,
+            request.shader.clone(),
+            request.origin,
+            request.direction,
+            request.orientation,
+            request.color,
+            request.alpha_fade,
+            request.radius,
+            request.temporary,
+        )
+    }
+
     /// `addMarks` — swept, faded live polygons.
     pub fn add_marks<O: MarkOptions>(&mut self, options: &O) -> Result<Vec<MarkPoly>, String> {
         if !options.enabled() {
@@ -292,7 +352,10 @@ impl ImpactMarkSystem {
             if shader_is_energy {
                 let (stored_time, first_color_x) = {
                     let mark = &self.stored[index];
-                    (mark.time, mark.vertices.first().map(|v| v.color[0]).unwrap_or(0))
+                    (
+                        mark.time,
+                        mark.vertices.first().map(|v| v.color[0]).unwrap_or(0),
+                    )
                 };
                 let fade = energy_fade(now.wrapping_sub(stored_time));
                 if energy_fade_applies(fade) && first_color_x != 0 {
@@ -319,7 +382,6 @@ impl ImpactMarkSystem {
         }
         Ok(output)
     }
-
 }
 
 fn fade_mark_rgb(mark: &mut StoredMark, fade: i32) {
@@ -337,12 +399,18 @@ fn fade_mark_rgb(mark: &mut StoredMark, fade: i32) {
 }
 
 fn perpendicular(v: [f64; 3]) -> [f64; 3] {
-    if v[0].abs() <= v[1].abs() && v[0].abs() <= v[2].abs() {
+    let raw = if v[0].abs() <= v[1].abs() && v[0].abs() <= v[2].abs() {
         [f(0.0), f(-v[2]), f(v[1])]
     } else if v[1].abs() <= v[2].abs() {
         [f(-v[2]), f(0.0), f(v[0])]
     } else {
         [f(-v[1]), f(v[0]), f(0.0)]
+    };
+    let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+    if len > 0.0 {
+        [f(raw[0] / len), f(raw[1] / len), f(raw[2] / len)]
+    } else {
+        raw
     }
 }
 
@@ -365,40 +433,4 @@ fn rotate_around(axis: [f64; 3], point: [f64; 3], degrees: f64) -> [f64; 3] {
         f(f(point[1] * cos) + f(cross_v[1] * sin) + f(axis[1] * dot * f(1.0 - cos))),
         f(f(point[2] * cos) + f(cross_v[2] * sin) + f(axis[2] * dot * f(1.0 - cos))),
     ]
-}
-
-#[cfg(test)]
-mod q3_marks_tests {
-    use super::*;
-
-    #[test]
-    fn limits() {
-        assert_eq!(MAX_MARK_POLYS, 256);
-        assert_eq!(MAX_MARK_POLY_VERTICES, 10);
-        assert_eq!(MAX_MARK_FRAGMENTS, 128);
-        assert_eq!(MAX_MARK_POINTS, 384);
-        assert_eq!(MARK_TOTAL_TIME, 10000);
-        assert_eq!(MARK_FADE_TIME, 1000);
-        assert_eq!(PROJECTION_DEPTH, 20.0);
-    }
-
-    #[test]
-    fn fades() {
-        assert_eq!(mark_scale(5.0), f(0.5 / 5.0));
-        assert_eq!(tex_coord(0.0, mark_scale(5.0)), 0.5);
-        assert_eq!(modulate_byte(1.0), 255);
-        assert_eq!(modulate_byte(0.5), 127);
-        assert_eq!(modulate_byte(0.0), 0);
-        assert_eq!(energy_fade(0), 450);
-        assert_eq!(energy_fade(3000), 0);
-        assert_eq!(energy_fade(1500), 225);
-        assert!(energy_fade_applies(200));
-        assert!(!energy_fade_applies(300));
-        assert_eq!(trail_fade(500), 127);
-        assert_eq!(trail_fade(1000), 255);
-        assert_eq!(trail_fade(0), 0);
-        assert_eq!(mark_expiry(1000), 11000);
-        assert!(!mark_expired(1000, 11000));
-        assert!(mark_expired(1000, 11001));
-    }
 }

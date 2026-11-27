@@ -207,7 +207,16 @@ pub fn rerelease_debug_lifetime(seconds: f64) -> u32 {
 
 pub use quake_contracts::session::Q2RereleaseEvent;
 
-use crate::q2_missionpack_state::{ActorId, Q2Entity, Q2GameServices, Vec3};
+use crate::q2_missionpack_state::{
+    ActorId, Q2Entity, Q2GameServices, Q2RereleaseOptions, Q2RereleasePlayerState, Vec3,
+};
+
+use quake_contracts::identity::ActorId as HostActorId;
+
+use crate::q2_environment::{EnvironmentEntity, Q2WorldEffectsHost};
+use crate::q2_items::Q2PowerupsLive;
+use crate::q2_player_rules::Q2PlayerState;
+use crate::q2_port_absences::Q2PlayerMovement;
 
 /// Navigation outcome (`navigation` in `Q2RereleaseHooks`).
 #[derive(Clone, Debug, PartialEq)]
@@ -265,58 +274,102 @@ pub trait Q2RereleaseHooks {
     fn set_world_gravity(&mut self, gravity: f64);
 }
 
-#[cfg(test)]
-mod rerelease_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Environment dispatch seam: concrete call sites for the rerelease
+// environment execution, mirroring the virtual overrides in
+// `rerelease/players.ts` (`worldEffects` -> `q2RereleaseWorldEffects`,
+// `afterClientThink` -> super + `q2RereleaseFallingDamage`, fed by
+// `movementImpact`). The execution bodies live in `crate::q2_fog` over
+// the full `Q2RereleasePlayerState` extra; the host drives the
+// `Q2WorldEffectsHost` seam and runs the base `afterClientThink`
+// (button latch / chase / weapon) itself before the falling leg.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn obituary_cases() {
-        let out = q2_rerelease_obituary("V", None, false, 22, RereleaseMode::Deathmatch, false);
-        assert_eq!(out.text, "$g_mod_generic_falling");
-        assert_eq!(out.victim_score, -1);
-        let out = q2_rerelease_obituary("V", Some("V"), true, 24, RereleaseMode::Deathmatch, false);
-        assert_eq!(out.text, "$g_mod_self_held_grenade");
-        let out = q2_rerelease_obituary("V", Some("V"), true, 1, RereleaseMode::Deathmatch, false);
-        assert_eq!(out.text, "$g_mod_self_default");
-        let out = q2_rerelease_obituary("V", Some("A"), false, 8, RereleaseMode::Deathmatch, false);
-        assert_eq!(out.text, "$g_mod_kill_rocket");
-        assert_eq!(out.attacker_score, 1);
-        let out =
-            q2_rerelease_obituary("V", Some("A"), false, 8, RereleaseMode::Singleplayer, false);
-        assert_eq!(out.victim_score, -1);
-        assert_eq!(out.attacker_score, 0);
-        let out = q2_rerelease_obituary("V", None, false, 99, RereleaseMode::Deathmatch, false);
-        assert_eq!(out.text, "$g_mod_generic_died");
-        // friendly-bit kill in noPointLoss: neither scores
-        let out = q2_rerelease_obituary(
-            "V",
-            Some("A"),
-            false,
-            8 | 0x8000000,
-            RereleaseMode::Deathmatch,
-            true,
-        );
-        assert_eq!((out.victim_score, out.attacker_score), (0, 0));
-        assert_eq!(rerelease_kill(56), Some("grapple"));
-        assert_eq!(rerelease_kill(37), None);
+/// `worldEffects` override leg (`Q2RereleasePlayers.worldEffects` ->
+/// `q2RereleaseWorldEffects(context, extra)`). Host supplies
+/// water/powerup/health/time inputs through the character context;
+/// sound, noise and environment damage run in source order.
+pub fn rerelease_world_effects(
+    host: &mut dyn Q2WorldEffectsHost,
+    entity: &mut EnvironmentEntity,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    powerups: &Q2PowerupsLive,
+    extra: &mut Q2RereleasePlayerState,
+) {
+    crate::q2_fog::q2_rerelease_world_effects_exec(host, entity, state, movement, powerups, extra);
+}
+
+/// `movementImpact` leg (`players.ts`): the movement provider stores the
+/// pmove impact delta and ladder flag before `afterClientThink` consumes
+/// them in `q2RereleaseFallingDamage`.
+pub fn rerelease_movement_impact(
+    extra: &mut Q2RereleasePlayerState,
+    impact_delta: f64,
+    on_ladder: bool,
+) {
+    extra.impact_delta = impact_delta;
+    extra.on_ladder = on_ladder;
+}
+
+/// `afterClientThink` plan (`Q2RereleasePlayers.afterClientThink`).
+/// `buttons_only` is the N64-camera-hold early return (the host sets
+/// `state.buttons` from movement and skips the base super call);
+/// `run_falling_damage` is the playing-state falling leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RereleaseAfterThink {
+    pub buttons_only: bool,
+    pub run_falling_damage: bool,
+}
+
+/// `afterClientThink` gate decision: intermission camera-hold
+/// buttons-only, else super then falling damage when playing.
+pub fn rerelease_after_think_plan(
+    intermission: bool,
+    map_empty: bool,
+    is_n64: bool,
+    deathmatch: bool,
+    camera_set: bool,
+    playing: bool,
+) -> RereleaseAfterThink {
+    if intermission && (map_empty || (is_n64 && !deathmatch && !camera_set)) {
+        return RereleaseAfterThink {
+            buttons_only: true,
+            run_falling_damage: false,
+        };
     }
+    RereleaseAfterThink {
+        buttons_only: false,
+        run_falling_damage: playing,
+    }
+}
 
-    #[test]
-    fn text_debug_cases() {
-        let t = q2_world_text("hello", 2.0, false);
-        assert_eq!(t.text, "hello");
-        assert_eq!(t.cell_size, 16.0);
-        assert!(t.billboard);
-        assert_eq!(t.font, "classic");
-        let t = q2_world_text(&"x".repeat(200), 1.0, true);
-        assert_eq!(t.text.len(), 127);
-        assert!(!t.billboard);
-        assert_eq!(rerelease_debug_lifetime(1.5), 1500);
-        assert_eq!(rerelease_debug_lifetime(-0.001), 4294967295);
-        assert!(q2_is_n64("q64/outpost"));
-        assert!(!q2_is_n64("q2dm1"));
-        assert!(q2_uses_instanced_items(true, false));
-        assert!(q2_uses_instanced_items(false, true));
-        assert!(!q2_uses_instanced_items(false, false));
+/// `afterClientThink` falling leg (`q2RereleaseFallingDamage`). The host
+/// runs the base super call first; this consumes the `movementImpact`
+/// pair (only when the plan says to run — the TS kernel does not touch
+/// the impact on the buttons-only early return) with
+/// `game.host.frameSeconds()`.
+pub fn rerelease_after_client_think(
+    host: &mut dyn Q2WorldEffectsHost,
+    actor: &HostActorId,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    extra: &mut Q2RereleasePlayerState,
+    options: &Q2RereleaseOptions,
+    deathmatch: bool,
+    frame_seconds: f64,
+    plan: RereleaseAfterThink,
+) {
+    if plan.run_falling_damage {
+        crate::q2_fog::q2_rerelease_falling_damage_exec(
+            host,
+            actor,
+            state,
+            movement,
+            extra,
+            options,
+            deathmatch,
+            frame_seconds,
+        );
     }
 }

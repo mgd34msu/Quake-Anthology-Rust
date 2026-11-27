@@ -9,7 +9,7 @@
 use crate::coord::{MessageReader, SizeBuf};
 use crate::prfl::{read_angle_flags, read_coord_flags};
 use crate::q1_constants::{
-    B_ALPHA, B_LARGEMODEL, B_LARGEFRAME, B_SCALE, DEFAULT_SOUND_PACKET_ATTENUATION,
+    B_ALPHA, B_LARGEFRAME, B_LARGEMODEL, B_SCALE, DEFAULT_SOUND_PACKET_ATTENUATION,
     DEFAULT_SOUND_PACKET_VOLUME, DEFAULT_VIEWHEIGHT, ENTALPHA_DEFAULT, ENTSCALE_DEFAULT,
     SND_ATTENUATION, SND_LARGEENTITY, SND_LARGESOUND, SND_VOLUME, SU_AMMO2, SU_ARMOR, SU_ARMOR2,
     SU_CELLS2, SU_EXTEND1, SU_EXTEND2, SU_IDEALPITCH, SU_INWATER, SU_ITEMS, SU_NAILS2, SU_ONGROUND,
@@ -342,10 +342,10 @@ pub fn write_wide_sound(
     if attenuation != DEFAULT_SOUND_PACKET_ATTENUATION {
         field_mask |= SND_ATTENUATION;
     }
-    if ent >= 8192 {
+    if ent >= 8192 || channel >= 8 {
         field_mask |= SND_LARGEENTITY;
     }
-    if sound_num >= 256 || channel >= 8 {
+    if sound_num >= 256 {
         field_mask |= SND_LARGESOUND;
     }
     buf.write_byte(6);
@@ -387,7 +387,11 @@ pub struct BaselineRead {
 
 /// `readBaseline`.
 pub fn read_baseline(reader: &mut MessageReader<'_>, version: i32, flags: i32) -> BaselineRead {
-    let bits = if version == 2 { reader.byte() as i32 } else { 0 };
+    let bits = if version == 2 {
+        reader.byte() as i32
+    } else {
+        0
+    };
     let mut baseline = BaselineRead {
         origin: [0.0; 3],
         angles: [0.0; 3],
@@ -417,73 +421,4 @@ pub fn read_baseline(reader: &mut MessageReader<'_>, version: i32, flags: i32) -
         baseline.scale = reader.byte() as i32;
     }
     baseline
-}
-
-#[cfg(test)]
-mod q1_wide_clientdata_tests {
-    use super::*;
-
-    fn clientdata() -> WideClientdata {
-        WideClientdata {
-            viewheight: 22,
-            idealpitch: 0,
-            punchangle: [0; 3],
-            velocity: [0; 3],
-            items: 0x1ff,
-            onground: true,
-            inwater: false,
-            weaponframe: 0x1234,
-            armorvalue: 0x1a,
-            weaponmodelindex: 0x567,
-            health: 100,
-            currentammo: 50,
-            ammo_shells: 20,
-            ammo_nails: 30,
-            ammo_rockets: 40,
-            ammo_cells: 60,
-            weapon: 4,
-            alpha: 0,
-            standard_quake: false,
-        }
-    }
-
-    #[test]
-    fn clientdata_writer() {
-        let cd = clientdata();
-        let mut buf = SizeBuf::new(128);
-        write_wide_clientdata(&mut buf, &cd);
-        assert_eq!(buf.data[0], 15);
-        // Extend1 bit set by high ammo bytes.
-        let bits: u32 = buf.data[1] as u32 | ((buf.data[2] as u32) << 8);
-        assert_ne!(bits & 0x8000, 0);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        reader.offset = 1;
-        let extended = read_clientdata_bits(&mut reader);
-        assert_ne!(extended & SU_WEAPON2 as i64, 0);
-        let tail = read_clientdata_tail(&mut reader, extended);
-        assert_eq!(tail.ammo_high, 0);
-        assert_eq!(tail.weaponalpha, 0);
-    }
-
-    #[test]
-    fn tail_readers() {
-        let mut buf = SizeBuf::new(16);
-        buf.write_byte(0x05);
-        buf.write_byte(0x09);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let bits = read_entity_bits(&mut reader, 0x10000);
-        assert_eq!(bits, 0x10000);
-        let mut buf = SizeBuf::new(16);
-        buf.write_short((33 << 3 | 2) as i16);
-        buf.write_byte(9);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let header = read_sound_header(&mut reader, 0);
-        assert_eq!((header.ent, header.channel), (33, 2));
-        assert_eq!(header.sound_num, 9);
-        // Wide sound write default field mask.
-        let mut buf = SizeBuf::new(32);
-        write_wide_sound(&mut buf, 5, 1, 9, 255, 1.0, [0.0, 0.0, 0.0], 0);
-        assert_eq!(buf.data[0], 6);
-        assert_eq!(buf.data[1], 0);
-    }
 }

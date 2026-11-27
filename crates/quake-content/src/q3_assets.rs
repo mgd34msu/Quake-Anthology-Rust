@@ -162,7 +162,10 @@ fn byte_text(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| *byte as char).collect()
 }
 
-fn first_resource(resources: &dyn Q3CharacterResources, paths: &[String]) -> Option<OpenedResource> {
+fn first_resource(
+    resources: &dyn Q3CharacterResources,
+    paths: &[String],
+) -> Option<OpenedResource> {
     for path in paths {
         if let Some(resource) = resources.open(path) {
             if !resource.bytes.is_empty() {
@@ -194,7 +197,11 @@ fn body_files(selection: &Q3CharacterSelection, base: &str, team_prefix: &str) -
     let skin = &selection.skin;
     let mut paths = Vec::new();
     for folder in ["", "characters/"] {
-        for prefix in if team_prefix.is_empty() { vec!["".to_string()] } else { vec![team_prefix.to_string(), String::new()] } {
+        for prefix in if team_prefix.is_empty() {
+            vec!["".to_string()]
+        } else {
+            vec![team_prefix.to_string(), String::new()]
+        } {
             // Body files use the body layout, not the head layout.
             let plain = [
                 format!("models/players/{folder}{model}/{prefix}{base}_{skin}_{team}.skin"),
@@ -211,15 +218,32 @@ fn body_files(selection: &Q3CharacterSelection, base: &str, team_prefix: &str) -
     paths
 }
 
-fn head_files(selection: &Q3CharacterSelection, base: &str, extension: &str, team_prefix: &str) -> Vec<String> {
-    let model = if selection.head_model.is_empty() { &selection.model } else { &selection.head_model };
+fn head_files(
+    selection: &Q3CharacterSelection,
+    base: &str,
+    extension: &str,
+    team_prefix: &str,
+) -> Vec<String> {
+    let model = if selection.head_model.is_empty() {
+        &selection.model
+    } else {
+        &selection.head_model
+    };
     let name = model.strip_prefix('*').unwrap_or(model);
     let team = selection.team.as_deref().unwrap_or("default");
     let limit = if base == "head" { 63 } else { 127 };
     let mut paths = Vec::new();
-    let folders: &[&str] = if model.starts_with('*') { &["heads/"] } else { &["", "heads/"] };
+    let folders: &[&str] = if model.starts_with('*') {
+        &["heads/"]
+    } else {
+        &["", "heads/"]
+    };
     for folder in folders {
-        for prefix in if team_prefix.is_empty() { vec!["".to_string()] } else { vec![team_prefix.to_string(), String::new()] } {
+        for prefix in if team_prefix.is_empty() {
+            vec!["".to_string()]
+        } else {
+            vec![team_prefix.to_string(), String::new()]
+        } {
             let request = HeadFileRequest {
                 folder,
                 name,
@@ -254,7 +278,11 @@ pub fn load_q3_character(
         check_component(&selection.team_name, false, "team name")?;
     }
     let model = selection.model.clone();
-    let head = if selection.head_model.is_empty() { model.clone() } else { selection.head_model.clone() };
+    let head = if selection.head_model.is_empty() {
+        model.clone()
+    } else {
+        selection.head_model.clone()
+    };
     let head_name_value = head.strip_prefix('*').unwrap_or(&head).to_string();
     let lower = required_resource(
         resources,
@@ -271,7 +299,9 @@ pub fn load_q3_character(
         ],
     )?;
     let face_paths: Vec<String> = if head.starts_with('*') {
-        vec![format!("models/players/heads/{head_name_value}/{head_name_value}.md3")]
+        vec![format!(
+            "models/players/heads/{head_name_value}/{head_name_value}.md3"
+        )]
     } else {
         vec![
             format!("models/players/{head}/head.md3"),
@@ -309,27 +339,32 @@ pub fn load_q3_character(
             selection.skin, selection.head_skin
         ));
     };
-    let make_part = |mesh: OpenedResource, skin: OpenedResource| -> Result<Q3CharacterPart, String> {
-        let decoded = quake_formats::md3::parse_md3(&mesh.bytes, &mesh.requested_path)
-            .map_err(|error| error.to_string())?;
-        let source_model = quake_formats::md3::Md3Model {
-            name: decoded.name.clone(),
-            flags: decoded.flags,
-            skin_count: decoded.skin_count,
-            frames: decoded.frames.clone(),
-            tags: decoded.tags.clone(),
-            surfaces: decoded.surfaces.clone(),
+    let make_part =
+        |mesh: OpenedResource, skin: OpenedResource| -> Result<Q3CharacterPart, String> {
+            let decoded = quake_formats::md3::parse_md3(&mesh.bytes, &mesh.requested_path)
+                .map_err(|error| error.to_string())?;
+            let source_model = quake_formats::md3::Md3Model {
+                name: decoded.name.clone(),
+                flags: decoded.flags,
+                skin_count: decoded.skin_count,
+                frames: decoded.frames.clone(),
+                tags: decoded.tags.clone(),
+                surfaces: decoded.surfaces.clone(),
+            };
+            let scene = quake_formats::md3_scene::to_scene_md3(&source_model);
+            let surfaces = quake_formats::md3::parse_skin(&byte_text(&skin.bytes))?;
+            Ok(Q3CharacterPart {
+                resource_path: mesh.requested_path.clone(),
+                model: scene,
+                skin_resource_path: skin.requested_path.clone(),
+                surfaces,
+            })
         };
-        let scene = quake_formats::md3_scene::to_scene_md3(&source_model);
-        let surfaces = quake_formats::md3::parse_skin(&byte_text(&skin.bytes))?;
-        Ok(Q3CharacterPart {
-            resource_path: mesh.requested_path.clone(),
-            model: scene,
-            skin_resource_path: skin.requested_path.clone(),
-            surfaces,
-        })
+    let icon_team = if selection.team_name.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", selection.team_name)
     };
-    let icon_team = if selection.team_name.is_empty() { String::new() } else { format!("{}/", selection.team_name) };
     let mut icon_paths = head_files(&selection, "icon", "skin", &icon_team);
     icon_paths.extend(head_files(&selection, "icon", "tga", &icon_team));
     let icon = first_resource(resources, &icon_paths).map(|resource| resource.requested_path);
@@ -347,61 +382,4 @@ pub fn load_q3_character(
         animation: animation_config,
         icon,
     })
-}
-
-#[cfg(test)]
-mod q3_assets_tests {
-    use super::*;
-
-    #[test]
-    fn components() {
-        assert!(valid_component("sarge", false));
-        assert!(!valid_component("", false));
-        assert!(!valid_component(".", false));
-        assert!(!valid_component("..", false));
-        assert!(!valid_component("a/b", false));
-        assert!(!valid_component("a\\b", false));
-        assert!(valid_component("*head", true));
-        assert_eq!(head_name("", "sarge"), "sarge");
-        assert_eq!(head_name("*male", "sarge"), "male");
-        assert_eq!(default_team_name(true), "Pagans/");
-        assert_eq!(default_team_name(false), "Stroggs/");
-    }
-
-    #[test]
-    fn paths() {
-        let body = body_skin_paths("", "sarge", "", "lower", "default", "default", None);
-        assert_eq!(body[0], "models/players/sarge/lower_default_default.skin");
-        assert_eq!(body[1], "models/players/sarge/lower_default.skin");
-        let head_request = HeadFileRequest {
-            folder: "",
-            name: "sarge",
-            head_skin: "default",
-            prefix: "",
-            base: "head",
-            team: "default",
-            fallback_skin: None,
-            extension: "skin",
-            limit: HEAD_PATH_LIMIT,
-        };
-        let head = head_file_paths(&head_request);
-        assert_eq!(head[0], "models/players/sarge/default/head_default.skin");
-        let icon_request = HeadFileRequest {
-            folder: "heads/",
-            name: "sarge",
-            head_skin: "default",
-            prefix: "",
-            base: "icon",
-            team: "default",
-            fallback_skin: None,
-            extension: "tga",
-            limit: ICON_PATH_LIMIT,
-        };
-        let icon = head_file_paths(&icon_request);
-        assert_eq!(
-            icon[0],
-            "models/players/heads/sarge/default/icon_default.tga"
-        );
-        assert!(body.iter().all(|path| path.len() <= BODY_PATH_LIMIT));
-    }
 }

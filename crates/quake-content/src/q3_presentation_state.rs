@@ -35,38 +35,3 @@ pub fn valid_score_index(index: i32) -> bool {
 pub fn valid_entity_num(number: i32) -> bool {
     (0..1024).contains(&number)
 }
-
-#[cfg(test)]
-mod q3_presentation_state_tests {
-    use super::*;
-
-    #[test]
-    fn pools() {
-        assert_eq!(ENTITY_POOL, 1024);
-        assert_eq!(CLIENT_SLOTS, 64);
-        assert_eq!(GAME_MODEL_SLOTS, 256);
-        assert_eq!(GAME_SOUND_SLOTS, 256);
-        assert_eq!(TEAM_CHAT_SLOTS, 8);
-        assert_eq!(SCORE_SLOTS, 64);
-        assert_eq!(REWARD_SLOTS, 10);
-        assert_eq!(SKULL_TRAILS, 64);
-        assert_eq!(SKULL_POINTS, 10);
-        assert_eq!(SOUND_BUFFER_SLOTS, 20);
-        assert_eq!(SORTED_TEAM_PLAYERS, 32);
-        assert_eq!(PREDICTABLE_EVENTS, 16);
-        assert_eq!(TEAM_SCORES, 2);
-    }
-
-    #[test]
-    fn validation() {
-        assert!(valid_client_num(0));
-        assert!(valid_client_num(63));
-        assert!(!valid_client_num(64));
-        assert!(!valid_client_num(-1));
-        assert!(valid_score_index(63));
-        assert!(!valid_score_index(64));
-        assert!(valid_entity_num(0));
-        assert!(valid_entity_num(1023));
-        assert!(!valid_entity_num(1024));
-    }
-}

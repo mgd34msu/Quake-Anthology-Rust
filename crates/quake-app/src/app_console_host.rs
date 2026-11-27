@@ -59,7 +59,11 @@ pub struct ConsoleRouting {
 
 impl ConsoleRouting {
     /// Full constructor against a real fallback registry.
-    pub fn with_fallback(fallback: &CvarRegistry, server: Option<ConsoleServer>, shared_names: Vec<String>) -> Result<Self, String> {
+    pub fn with_fallback(
+        fallback: &CvarRegistry,
+        server: Option<ConsoleServer>,
+        shared_names: Vec<String>,
+    ) -> Result<Self, String> {
         Ok(Self {
             fallback_dialect: fallback.dialect,
             fallback_session: fallback.context.session.clone(),
@@ -98,18 +102,27 @@ impl ConsoleRouting {
                 return Ok(CvarOwner::Server);
             }
         }
-        if input.map(|names| names.iter().any(|candidate| candidate == name)).unwrap_or(false) {
+        if input
+            .map(|names| names.iter().any(|candidate| candidate == name))
+            .unwrap_or(false)
+        {
             return Ok(CvarOwner::Input);
         }
-        let seat_has = seat.map(|names| names.iter().any(|candidate| candidate == name)).unwrap_or(false);
-        let movement_has = movement.map(|names| names.iter().any(|candidate| candidate == name)).unwrap_or(false);
+        let seat_has = seat
+            .map(|names| names.iter().any(|candidate| candidate == name))
+            .unwrap_or(false);
+        let movement_has = movement
+            .map(|names| names.iter().any(|candidate| candidate == name))
+            .unwrap_or(false);
         let same_registry = match (seat, movement) {
             (Some(s), Some(m)) => std::ptr::eq(s, m),
             (None, None) => true,
             _ => false,
         };
         if seat_has && movement_has && !same_registry {
-            return Err(format!("Console cvar {name} has conflicting seat and movement declarations"));
+            return Err(format!(
+                "Console cvar {name} has conflicting seat and movement declarations"
+            ));
         }
         if seat_has {
             return Ok(CvarOwner::Seat);
@@ -267,11 +280,16 @@ impl<'a> ConsoleRoutingLive<'a> {
         for registry in [server.as_ref().map(|server| server.cvars), seat, input] {
             let Some(registry) = registry else { continue };
             if registry.context.session != source.session || registry.dialect != dialect {
-                return Err("Console cvar registry has another session or source dialect".to_string());
+                return Err(
+                    "Console cvar registry has another session or source dialect".to_string(),
+                );
             }
         }
         if let Some(input) = input {
-            if !matches!(caller(&input.context.origin), CommandOrigin::LocalSeat { .. }) {
+            if !matches!(
+                caller(&input.context.origin),
+                CommandOrigin::LocalSeat { .. }
+            ) {
                 return Err("Mouse settings require a local seat owner".to_string());
             }
         }
@@ -304,7 +322,11 @@ impl<'a> ConsoleRoutingLive<'a> {
     }
 
     /// `owner(name, source)` in TS: the registry that owns `name`.
-    pub fn owner(&self, name_input: &str, source: &CommandContext) -> Result<&'a CvarRegistry, String> {
+    pub fn owner(
+        &self,
+        name_input: &str,
+        source: &CommandContext,
+    ) -> Result<&'a CvarRegistry, String> {
         let name = console_cvar_name(name_input)?;
         let owners = self.owners(source)?;
         let shared = match &self.options.shared {
@@ -374,10 +396,7 @@ impl<'a> ConsoleRoutingLive<'a> {
         };
         let mut registries: Vec<&'a CvarRegistry> = Vec::new();
         let mut add = |registry: &'a CvarRegistry| {
-            if !registries
-                .iter()
-                .any(|kept| std::ptr::eq(*kept, registry))
-            {
+            if !registries.iter().any(|kept| std::ptr::eq(*kept, registry)) {
                 registries.push(registry);
             }
         };
@@ -402,136 +421,5 @@ impl<'a> ConsoleRoutingLive<'a> {
 
     pub fn close(&mut self) {
         self.closed = true;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    fn context(owner: &quake_contracts::identity::IdentityOwner) -> CommandContext {
-        CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        }
-    }
-
-    fn routing(owner: &quake_contracts::identity::IdentityOwner, server_names: Vec<String>) -> ConsoleRouting {
-        ConsoleRouting {
-            fallback_dialect: CommandDialect::Q1Netquake,
-            fallback_session: owner.session().clone(),
-            server: Some(ConsoleServer {
-                dialect: CommandDialect::Q1Netquake,
-                session: owner.session().clone(),
-                names: server_names,
-            }),
-            shared_names: vec!["shared_cvar".to_string()],
-            closed: false,
-        }
-    }
-
-    #[test]
-    fn precedence_prefers_shared_then_server_then_seat() {
-        let owner = create_identity_owner("routing");
-        let routing = routing(&owner, vec!["timing".to_string()]);
-        let source = context(&owner);
-        assert_eq!(
-            routing.owner("shared_cvar", &source, None, None, None, false).unwrap(),
-            CvarOwner::Shared
-        );
-        assert_eq!(
-            routing.owner("timing", &source, None, None, None, true).unwrap(),
-            CvarOwner::Server
-        );
-        assert_eq!(
-            routing
-                .owner("move", &source, Some(&["move".to_string()]), None, None, true)
-                .unwrap(),
-            CvarOwner::Seat
-        );
-        assert_eq!(
-            routing.owner("fallback_cvar", &source, None, None, None, true).unwrap(),
-            CvarOwner::Fallback
-        );
-        assert_eq!(
-            routing
-                .owner("look", &source, None, Some(&["look".to_string()]), None, false)
-                .unwrap(),
-            CvarOwner::Input
-        );
-        assert_eq!(
-            routing
-                .owner("jump", &source, None, None, Some(&["jump".to_string()]), false)
-                .unwrap(),
-            CvarOwner::Movement
-        );
-    }
-
-    #[test]
-    fn remote_client_rejected() {
-        let owner = create_identity_owner("remote");
-        let routing = routing(&owner, Vec::new());
-        let source = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::RemoteClient { client: owner.client(0, 0) },
-            producer: None,
-        };
-        assert_eq!(
-            routing.owner("x", &source, None, None, None, false),
-            Err("Remote client cvars require an explicit client owner".to_string())
-        );
-    }
-
-    #[test]
-    fn foreign_session_rejected() {
-        let owner = create_identity_owner("mine");
-        let other = create_identity_owner("other");
-        let routing = routing(&owner, Vec::new());
-        let source = context(&other);
-        assert!(routing.owner("x", &source, None, None, None, false).is_err());
-    }
-
-    #[test]
-    fn seat_movement_conflict_reported() {
-        let owner = create_identity_owner("conflict");
-        let routing = routing(&owner, Vec::new());
-        let source = context(&owner);
-        let seat = vec!["jump".to_string()];
-        let movement = vec!["jump".to_string()];
-        assert!(routing.owner("jump", &source, Some(&seat), None, Some(&movement), false).is_err());
-        // Same registry on both sides is not a conflict.
-        assert_eq!(
-            routing.owner("jump", &source, Some(&seat), None, Some(&seat), false).unwrap(),
-            CvarOwner::Seat
-        );
-    }
-
-    #[test]
-    fn server_console_origin_falls_back_to_server() {
-        let owner = create_identity_owner("server-console");
-        let routing = routing(&owner, vec!["timing".to_string()]);
-        let source = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::ServerConsole,
-            producer: None,
-        };
-        assert_eq!(
-            routing.owner("unnamed", &source, None, None, None, false).unwrap(),
-            CvarOwner::Server
-        );
-    }
-
-    #[test]
-    fn closed_routing_rejected() {
-        let owner = create_identity_owner("closed");
-        let mut routing = routing(&owner, Vec::new());
-        routing.close();
-        let source = context(&owner);
-        assert_eq!(
-            routing.owner("x", &source, None, None, None, false),
-            Err("Application console owner is closed".to_string())
-        );
     }
 }

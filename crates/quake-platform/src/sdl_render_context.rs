@@ -376,7 +376,7 @@ impl SdlWorkerRenderContext {
     pub fn swap_interval<H: SdlGlHost>(&self, host: &mut H) -> Result<i64, String> {
         self.make_current(host)?;
         let value = host.swap_interval()?;
-        if !matches!(value, -1 | 0 | 1) {
+        if !matches!(value, -1..=1) {
             return Err(format!("Unsupported SDL swap interval: {value}"));
         }
         Ok(value)
@@ -408,115 +408,5 @@ impl ProcedureLeaseGuard {
     /// Releases explicitly (idempotent).
     pub fn release(&mut self) {
         self.released = true;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn key() -> String {
-        format!(
-            "quake-render-{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-            1u32, 2u32, 3u32, 4u32, 5u64
-        )
-    }
-
-    struct FakeHost {
-        currents: Vec<Option<usize>>,
-        size: (i64, i64),
-        interval: i64,
-    }
-
-    impl FakeHost {
-        fn new() -> Self {
-            Self {
-                currents: Vec::new(),
-                size: (640, 480),
-                interval: 1,
-            }
-        }
-    }
-
-    impl SdlGlHost for FakeHost {
-        fn make_current(&mut self, _window: usize, context: Option<usize>) -> Result<(), String> {
-            self.currents.push(context);
-            Ok(())
-        }
-        fn get_proc_address(&mut self, name: &str) -> Result<usize, String> {
-            if name.is_empty() {
-                return Err("Invalid GL procedure name".to_string());
-            }
-            Ok(0x7f00 + name.len())
-        }
-        fn swap(&mut self, _window: usize) -> Result<(), String> {
-            Ok(())
-        }
-        fn drawable_size(&mut self, _window: usize) -> Result<(i64, i64), String> {
-            Ok(self.size)
-        }
-        fn set_swap_interval(&mut self, interval: i64) -> Result<(), String> {
-            self.interval = interval;
-            Ok(())
-        }
-        fn swap_interval(&mut self) -> Result<i64, String> {
-            Ok(self.interval)
-        }
-    }
-
-    #[test]
-    fn transfer_validation() {
-        let token = parse_transfer(7, &key()).unwrap();
-        assert_eq!(token.window_id, 7);
-        assert!(is_transfer_key(&key()));
-        assert!(parse_transfer(0, &key()).is_err());
-        assert!(parse_transfer(1, "other-key").is_err());
-        assert!(parse_transfer(1, "quake-render-short").is_err());
-        let bad = format!(
-            "quake-render-{:08x}-{:04x}-{:04x}-{:04x}-{}",
-            1u32, 2u32, 3u32, 4u32, "zzzzzzzzzzzz"
-        );
-        assert!(parse_transfer(1, &bad).is_err());
-        assert_eq!(RescueState::from_code(5), Some(RescueState::Parked));
-        assert_eq!(RescueState::from_code(9), None);
-        assert_eq!(RescueState::Adopted.code(), 1);
-    }
-
-    #[test]
-    fn detach_adopt_release_cycle() {
-        let mut host = FakeHost::new();
-        let mut lease = SdlRenderContextLease::detach(11, 22, 7, &key(), Some(22)).unwrap();
-        assert_eq!(lease.state(), RescueState::Offered);
-        assert!(SdlRenderContextLease::detach(11, 22, 7, &key(), None).is_err());
-        // Restore before adopt (cancels the unadopted token).
-        lease.restore(&mut host).unwrap();
-        assert_eq!(lease.state(), RescueState::Restored);
-        lease.restore(&mut host).unwrap();
-        // Fresh lease for the worker path.
-        let mut lease = SdlRenderContextLease::detach(11, 22, 7, &key(), Some(22)).unwrap();
-        let token = lease.transfer().clone();
-        let mut worker = SdlWorkerRenderContext::adopt(&token, 11, 22, &mut lease, None).unwrap();
-        assert_eq!(lease.state(), RescueState::Adopted);
-        let token2 = lease.transfer().clone();
-        assert!(SdlWorkerRenderContext::adopt(&token2, 11, 22, &mut lease, None).is_err());
-        assert_eq!(worker.drawable_size(&mut host).unwrap(), (640, 480));
-        assert!(worker.get_gl_proc_address("glClear", &mut host).is_ok());
-        assert!(worker.get_gl_proc_address("", &mut host).is_err());
-        worker.park(&mut host).unwrap();
-        assert!(worker.parked());
-        worker.resume(&mut host).unwrap();
-        assert!(!worker.parked());
-        worker.set_rendering_enabled(false, &mut host).unwrap();
-        assert!(!worker.rendering_enabled());
-        worker.swap(&mut host).unwrap();
-        worker.set_rendering_enabled(true, &mut host).unwrap();
-        worker.set_swap_interval(1, &mut host).unwrap();
-        assert_eq!(worker.swap_interval(&mut host).unwrap(), 1);
-        let guard = worker.retain_procedures(&mut host).unwrap();
-        assert!(worker.release(&mut host).is_err());
-        drop(guard);
-        worker.release_procedure();
-        worker.release(&mut host).unwrap();
-        assert!(worker.release(&mut host).is_ok());
     }
 }

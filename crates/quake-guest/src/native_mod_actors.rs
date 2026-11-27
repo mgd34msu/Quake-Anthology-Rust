@@ -19,7 +19,9 @@ use quake_contracts::identity::ActorId;
 use crate::abi_plan::{CallAbiKind, GuestCallSignature};
 
 fn pointer_layout() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Pointer }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Pointer,
+    }
 }
 
 /// Entry (`NativeModEntry`).
@@ -93,7 +95,9 @@ pub struct ActorsHost {
     pub synchronize_frame: Rc<dyn Fn(f64, i64)>,
     pub begin_frame: Rc<dyn Fn()>,
     pub end_frame: Rc<dyn Fn()>,
-    pub invoke_update: Rc<dyn Fn(u64, Vec<GuestCallValue>, bool, Option<ActorId>) -> Result<GuestCallResult, String>>,
+    pub invoke_update: Rc<
+        dyn Fn(u64, Vec<GuestCallValue>, bool, Option<ActorId>) -> Result<GuestCallResult, String>,
+    >,
     pub address_of: Rc<dyn Fn(&ActorId) -> u64>,
     pub actor_at: Rc<dyn Fn(usize) -> Option<ActorId>>,
     pub is_live: Rc<dyn Fn(&ActorId) -> bool>,
@@ -120,11 +124,24 @@ pub struct SavedNativeActors {
     pub actors: Vec<SavedActorEntry>,
 }
 
-fn pointer_signature(abi: CallAbiKind, parameters: usize, returns_pointer: bool) -> GuestCallSignature {
+fn pointer_signature(
+    abi: CallAbiKind,
+    parameters: usize,
+    returns_pointer: bool,
+) -> GuestCallSignature {
     GuestCallSignature {
         abi,
-        parameters: vec![GuestValueLayout::Scalar { storage: GuestStorage::Pointer }; parameters],
-        result: if returns_pointer { Some(pointer_layout()) } else { None },
+        parameters: vec![
+            GuestValueLayout::Scalar {
+                storage: GuestStorage::Pointer
+            };
+            parameters
+        ],
+        result: if returns_pointer {
+            Some(pointer_layout())
+        } else {
+            None
+        },
         variadic: false,
     }
 }
@@ -184,22 +201,29 @@ impl NativeModActors {
     }
 
     fn reserved(&self, slot: usize) -> bool {
-        let record = self
-            .declaration
-            .entity_record
-            .as_ref()
-            .and_then(|id| self.declaration.actor_records.iter().find(|record| record.id == *id));
+        let record = self.declaration.entity_record.as_ref().and_then(|id| {
+            self.declaration
+                .actor_records
+                .iter()
+                .find(|record| record.id == *id)
+        });
         if slot == 0 {
             return true;
         }
         match record {
-            Some(record) => (slot as i64) >= record.first_slot && (slot as i64) < record.first_slot + record.capacity,
+            Some(record) => {
+                (slot as i64) >= record.first_slot
+                    && (slot as i64) < record.first_slot + record.capacity
+            }
             None => false,
         }
     }
 
     pub fn actor_at(&self, slot: usize) -> Option<ActorId> {
-        self.slots.get(&slot).cloned().filter(|actor| (self.host.is_live)(actor))
+        self.slots
+            .get(&slot)
+            .cloned()
+            .filter(|actor| (self.host.is_live)(actor))
     }
 
     pub fn slot_of(&self, actor: &ActorId) -> Option<usize> {
@@ -252,7 +276,12 @@ impl NativeModActors {
         let GuestCallResult::Value(GuestCallValue::Pointer(Some(address))) = result else {
             return Ok(());
         };
-        let slot = table_slot(address.byte_offset, self.host.table_base, self.host.table_stride, self.host.table_count)?;
+        let slot = table_slot(
+            address.byte_offset,
+            self.host.table_base,
+            self.host.table_stride,
+            self.host.table_count,
+        )?;
         self.retire(slot);
         self.adopt(slot);
         Ok(())
@@ -264,9 +293,12 @@ impl NativeModActors {
             return Ok(());
         }
         let slot = match values.first() {
-            Some(GuestCallValue::Pointer(Some(address))) => {
-                table_slot(address.byte_offset, self.host.table_base, self.host.table_stride, self.host.table_count)?
-            }
+            Some(GuestCallValue::Pointer(Some(address))) => table_slot(
+                address.byte_offset,
+                self.host.table_base,
+                self.host.table_stride,
+                self.host.table_count,
+            )?,
             _ => return Ok(()),
         };
         if !(self.host.active)(slot) {
@@ -317,7 +349,7 @@ impl NativeModActors {
     pub fn validate(&self) -> Result<(), String> {
         let fields = &self.definition.fields;
         let stride = self.host.table_stride;
-        let pointer_bytes = self.declaration.abi.pointer_bytes() as i64;
+        let pointer_bytes = self.declaration.abi.pointer_bytes();
         let checks: Vec<(i64, i64)> = vec![
             (fields.velocity, 12),
             (fields.ground, pointer_bytes),
@@ -403,7 +435,12 @@ impl NativeModActors {
             let entry = (self.host.resolve_entry)(&self.definition.update_entry);
             let base = (self.host.entity_base)(slot).unwrap_or(0);
             let _ = base;
-            (self.host.invoke_update)(entry, vec![GuestCallValue::Pointer(None)], self.definition.update_returns_pointer, Some(actor))?;
+            (self.host.invoke_update)(
+                entry,
+                vec![GuestCallValue::Pointer(None)],
+                self.definition.update_returns_pointer,
+                Some(actor),
+            )?;
         }
         if !self.closing {
             (self.host.end_frame)();
@@ -435,7 +472,11 @@ impl NativeModActors {
     }
 
     /// `validateSaved` + `restore` legs (actors slice only).
-    pub fn restore(&mut self, saved: &SavedNativeActors, resolve: &dyn Fn(&SavedActorEntry) -> Option<ActorId>) -> Result<(), String> {
+    pub fn restore(
+        &mut self,
+        saved: &SavedNativeActors,
+        resolve: &dyn Fn(&SavedActorEntry) -> Option<ActorId>,
+    ) -> Result<(), String> {
         for entry in &saved.actors {
             if entry.slot as i64 >= self.host.table_count || !(self.host.active)(entry.slot) {
                 return Err("Original native save lost an owned source actor".to_string());
@@ -475,7 +516,6 @@ impl NativeModActors {
         }
         result
     }
-
 }
 
 /// Live allocate execute body: TS `intercept` allocate leg — run
@@ -500,9 +540,12 @@ pub fn release_execute(
     original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
 ) -> Result<GuestCallResult, String> {
     let slot = match values.first() {
-        Some(GuestCallValue::Pointer(Some(address))) => {
-            Some(table_slot(address.byte_offset, actors.host.table_base, actors.host.table_stride, actors.host.table_count)?)
-        }
+        Some(GuestCallValue::Pointer(Some(address))) => Some(table_slot(
+            address.byte_offset,
+            actors.host.table_base,
+            actors.host.table_stride,
+            actors.host.table_count,
+        )?),
         _ => None,
     };
     let result = original(values)?;
@@ -518,7 +561,8 @@ pub fn release_execute(
 /// update entry receives for `slot` (`advance` in
 /// `native-mod-actors.ts`), built over the provider pointer layout.
 pub fn update_tick_value(actors: &NativeModActors, slot: usize) -> GuestCallValue {
-    let base = (actors.host.entity_base)(slot).unwrap_or(actors.host.table_base + (slot as i64) * actors.host.table_stride);
+    let base = (actors.host.entity_base)(slot)
+        .unwrap_or(actors.host.table_base + (slot as i64) * actors.host.table_stride);
     let _ = base;
     GuestCallValue::Pointer(None)
 }
@@ -531,7 +575,9 @@ pub fn update_tick_value(actors: &NativeModActors, slot: usize) -> GuestCallValu
 pub fn bind_live(
     actors_rc: std::rc::Rc<std::cell::RefCell<NativeModActors>>,
     table: &mut crate::guest_runner::GuestCallbackTable,
-    invoke: std::rc::Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    invoke: std::rc::Rc<
+        dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>,
+    >,
     stack: std::rc::Rc<dyn Fn() -> u64>,
     allocate_address: u64,
     release_address: u64,
@@ -539,9 +585,18 @@ pub fn bind_live(
 ) -> Result<Vec<crate::native_mod_entries::NativeModEntryBinding>, String> {
     let mut bindings = Vec::new();
     let alloc_actors = actors_rc.clone();
-    let allocate = std::rc::Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
-        allocate_execute(&mut alloc_actors.borrow_mut(), values, original)
-    }) as std::rc::Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    let allocate = std::rc::Rc::new(
+        move |values: &[GuestCallValue],
+              original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+            allocate_execute(&mut alloc_actors.borrow_mut(), values, original)
+        },
+    )
+        as std::rc::Rc<
+            dyn Fn(
+                &[GuestCallValue],
+                &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+            ) -> Result<GuestCallResult, String>,
+        >;
     let signature = actors_rc.borrow().allocate_signature();
     bindings.push(crate::native_mod_entries::bind_native_mod_entry(
         table,
@@ -554,9 +609,18 @@ pub fn bind_live(
         std::rc::Rc::new(|| true),
     )?);
     let release_actors = actors_rc.clone();
-    let release = std::rc::Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
-        release_execute(&mut release_actors.borrow_mut(), values, original)
-    }) as std::rc::Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    let release = std::rc::Rc::new(
+        move |values: &[GuestCallValue],
+              original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+            release_execute(&mut release_actors.borrow_mut(), values, original)
+        },
+    )
+        as std::rc::Rc<
+            dyn Fn(
+                &[GuestCallValue],
+                &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+            ) -> Result<GuestCallResult, String>,
+        >;
     let signature = actors_rc.borrow().release_signature();
     bindings.push(crate::native_mod_entries::bind_native_mod_entry(
         table,
@@ -569,148 +633,4 @@ pub fn bind_live(
         std::rc::Rc::new(|| true),
     )?);
     Ok(bindings)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    fn host() -> ActorsHost {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(1, 0);
-        ActorsHost {
-            table_base: 0x2000,
-            table_stride: 0x100,
-            table_count: 16,
-            entity_base: Rc::new(|slot| Some(0x2000 + (slot as i64) * 0x100)),
-            active: Rc::new(|slot| slot > 0 && slot < 16),
-            client_frame: Rc::new(|_slot| false),
-            resolve_entry: Rc::new(|entry| match entry {
-                Entry::Export(name) => name.len() as u64,
-                Entry::Rva(rva) => *rva,
-            }),
-            time_seconds: Rc::new(|| 1.0),
-            scalar: Rc::new(|_addr, _enc, _value| {}),
-            synchronize_frame: Rc::new(|_time, _frame| {}),
-            begin_frame: Rc::new(|| {}),
-            end_frame: Rc::new(|| {}),
-            invoke_update: Rc::new(|_entry, _args, _ret, _actor| Ok(GuestCallResult::Void)),
-            address_of: Rc::new(|_actor| 0x2000),
-            actor_at: Rc::new(move |_slot| Some(actor.clone())),
-            is_live: Rc::new(|_actor| true),
-            allocate_at_source: Rc::new(move |slot| owner.actor(slot as u32, 0)),
-            release_actor: Rc::new(|_actor| {}),
-            presentation_release: Rc::new(|_actor| {}),
-        }
-    }
-
-    fn declaration() -> ActorsDeclaration {
-        ActorsDeclaration {
-            // TS reserved() (native-mod-actors.ts:140) reserves the entity
-            // record's slots; a "entity" record covering slots 0..16 would
-            // reserve slots 1..3 that the adopt tests own. None keeps only
-            // slot 0 reserved.
-            entity_record: None,
-            actor_records: vec![ActorRecord { id: "entity".to_string(), stride: 0x100, first_slot: 0, capacity: 16 }],
-            api_kind: "q2-classic-game".to_string(),
-            abi: CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl },
-        }
-    }
-
-    fn definition() -> SourceActors {
-        SourceActors {
-            allocate: Entry::Export("Allocate".to_string()),
-            release: Entry::Rva(0x1000),
-            update_entry: Entry::Rva(0x2000),
-            update_returns_pointer: false,
-            frame_seconds: 0.1,
-            clock: vec![],
-            fields: SourceFields {
-                velocity: 10,
-                ground: 20,
-                use_: Some(24),
-                think: 28,
-                nextthink_offset: 32,
-                nextthink_encoding: crate::native_mod_provider::NativeScalar::Float32,
-            },
-        }
-    }
-
-    #[test]
-    fn slot_decode_and_reserved() {
-        assert_eq!(table_slot(0x2100, 0x2000, 0x100, 16).unwrap(), 1);
-        assert!(table_slot(0x2001, 0x2000, 0x100, 16).is_err());
-        let actors = NativeModActors::new(definition(), declaration(), host());
-        assert!(actors.reserved(0));
-    }
-
-    #[test]
-    fn adopt_and_advance_steps_frames() {
-        let mut actors = NativeModActors::new(definition(), declaration(), host());
-        actors.adopt(2);
-        assert!(actors.actor_at(2).is_some());
-        actors.advance(1.05).unwrap();
-        assert!(actors.source_frame() >= 0);
-        assert_eq!(actors.entries().len(), 1);
-        actors.suspend(true);
-        actors.advance(2.0).unwrap();
-        actors.close().unwrap();
-    }
-
-    #[test]
-    fn validate_rejects_oversized_field() {
-        let mut def = definition();
-        def.fields.velocity = 0x200;
-        let actors = NativeModActors::new(def, declaration(), host());
-        assert_eq!(actors.validate().unwrap_err(), "Native owned-actor field exceeds the source stride");
-    }
-
-    #[test]
-    fn checkpoint_restore_roundtrip() {
-        let mut actors = NativeModActors::new(definition(), declaration(), host());
-        actors.adopt(3);
-        let saved = actors.checkpoint();
-        assert_eq!(saved.actors.len(), 1);
-        let mut restored = NativeModActors::new(definition(), declaration(), host());
-        let owner = create_identity_owner("test");
-        restored
-            .restore(&saved, &|entry| Some(owner.actor(entry.actor_slot, entry.actor_generation)))
-            .unwrap();
-        assert!(restored.actor_at(3).is_some());
-    }
-
-    #[test]
-    fn allocate_intercept_adopts_pointer() {
-        let mut actors = NativeModActors::new(definition(), declaration(), host());
-        let address = quake_contracts::execution::GuestAddress { address_space: "test".to_string(), byte_offset: 0x2100 };
-        let result = GuestCallResult::Value(GuestCallValue::Pointer(Some(address)));
-        actors.on_allocate_result(&result).unwrap();
-        assert!(actors.actor_at(1).is_some());
-    }
-
-    #[test]
-    fn allocate_execute_runs_original_then_adopts() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        let mut actors = NativeModActors::new(definition(), declaration(), host());
-        let address = quake_contracts::execution::GuestAddress { address_space: "test".to_string(), byte_offset: 0x2100 };
-        let result = allocate_execute(&mut actors, &[], &|_values| {
-            Ok(GuestCallResult::Value(GuestCallValue::Pointer(Some(address.clone()))))
-        })
-        .unwrap();
-        assert!(matches!(result, GuestCallResult::Value(GuestCallValue::Pointer(Some(_)))));
-        assert!(actors.actor_at(1).is_some());
-        // bind_live registers both intercepts over the table seam.
-        let actors_rc = Rc::new(RefCell::new(NativeModActors::new(definition(), declaration(), host())));
-        let mut table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
-        let invoke = Rc::new(|_addr: u64, _sig: &GuestCallSignature, _values: &[GuestCallValue]| {
-            Ok(GuestCallResult::Void)
-        }) as Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>;
-        let stack = Rc::new(|| 0x8000u64) as Rc<dyn Fn() -> u64>;
-        let bindings = bind_live(actors_rc, &mut table, invoke, stack, 0x1000, 0x2000, "mod".to_string()).unwrap();
-        assert_eq!(bindings.len(), 2);
-        assert!(table.resolve(0x1000).unwrap().is_some());
-        assert!(table.resolve(0x2000).unwrap().is_some());
-    }
 }

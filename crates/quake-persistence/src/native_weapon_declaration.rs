@@ -18,8 +18,8 @@ use quake_contracts::content::create_content_digest;
 use quake_contracts::mods::ModuleIdentity;
 use quake_contracts::native_weapon::{
     NativeWeaponAllocate, NativeWeaponBehaviorDeclaration, NativeWeaponCallGroup,
-    NativeWeaponClientFields, NativeWeaponCommand, NativeWeaponCvar, NativeWeaponEntry,
-    NativeWeaponEntityFields, NativeWeaponEquippedWeapon, NativeWeaponFree, NativeWeaponRegistration,
+    NativeWeaponClientFields, NativeWeaponCommand, NativeWeaponCvar, NativeWeaponEntityFields,
+    NativeWeaponEntry, NativeWeaponEquippedWeapon, NativeWeaponFree, NativeWeaponRegistration,
     NativeWeaponRegistrationLayout, NativeWeaponThink, NativeWeaponTime,
 };
 
@@ -78,7 +78,12 @@ impl Fields {
         })
     }
 
-    fn field(&mut self, reader: &SaveReader<'_>, name: &str, width: i64) -> Result<i64, SaveFormatError> {
+    fn field(
+        &mut self,
+        reader: &SaveReader<'_>,
+        name: &str,
+        width: i64,
+    ) -> Result<i64, SaveFormatError> {
         let field = reader.field(name)?;
         let start = uint(&field, 0)?;
         let end = start + width;
@@ -86,7 +91,11 @@ impl Fields {
         if end > self.byte_length || start % alignment != 0 {
             return field.fail("field exceeds record or violates its storage alignment");
         }
-        if self.used.iter().any(|(other_start, other_end)| start < *other_end && *other_start < end) {
+        if self
+            .used
+            .iter()
+            .any(|(other_start, other_end)| start < *other_end && *other_start < end)
+        {
             return field.fail("overlapping declared fields");
         }
         self.used.push((start, end));
@@ -94,7 +103,9 @@ impl Fields {
     }
 }
 
-fn registration(reader: &SaveReader<'_>) -> Result<NativeWeaponRegistrationLayout, SaveFormatError> {
+fn registration(
+    reader: &SaveReader<'_>,
+) -> Result<NativeWeaponRegistrationLayout, SaveFormatError> {
     keys(reader, &["byteLength", "name", "tag", "callback"])?;
     let mut record = Fields::new(reader)?;
     Ok(NativeWeaponRegistrationLayout {
@@ -125,7 +136,9 @@ fn entry(reader: &SaveReader<'_>) -> Result<NativeWeaponEntry, SaveFormatError> 
 
 fn command(reader: &SaveReader<'_>) -> Result<NativeWeaponCommand, SaveFormatError> {
     keys(reader, &["arguments", "tail"])?;
-    let arguments = reader.field("arguments")?.list(|value| text(&value, true))?;
+    let arguments = reader
+        .field("arguments")?
+        .list(|value| text(&value, true))?;
     if arguments.is_empty() || arguments[0].is_empty() {
         return reader.fail("command requires a name");
     }
@@ -141,7 +154,10 @@ fn cvars(reader: &SaveReader<'_>) -> Result<Vec<NativeWeaponCvar>, SaveFormatErr
     let values = reader.list(|value| {
         keys(&value, &["name", "value"])?;
         let name = text(&value.field("name")?, false)?;
-        let valid = name.chars().next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
             return value.fail("invalid cvar name");
@@ -152,7 +168,10 @@ fn cvars(reader: &SaveReader<'_>) -> Result<Vec<NativeWeaponCvar>, SaveFormatErr
         })
     })?;
     for cvar in &values {
-        if seen.iter().any(|prior| prior.to_lowercase() == cvar.name.to_lowercase()) {
+        if seen
+            .iter()
+            .any(|prior| prior.to_lowercase() == cvar.name.to_lowercase())
+        {
             return reader.fail("duplicate cvar name");
         }
         seen.push(cvar.name.clone());
@@ -236,17 +255,23 @@ pub fn read_native_weapon_declaration(
         &["byteLength", "callback", "expected"],
     )?;
     keys(&reader.field("time")?, &["storage", "rva"])?;
-    keys(&reader.field("think")?, &["signature", "tag", "registration"])?;
+    keys(
+        &reader.field("think")?,
+        &["signature", "tag", "registration"],
+    )?;
     keys(&reader.field("allocate")?, &["signature", "entry"])?;
     keys(&reader.field("free")?, &["signature", "entry"])?;
     let artifact_raw = text(&reader.field("artifactPath")?, false)?;
-    let artifact_path = normalize_resource_path(&artifact_raw).map_err(|error| SaveFormatError {
-        path: "native-weapon-profile.artifactPath".to_string(),
-        message: error,
-    })?;
+    let artifact_path =
+        normalize_resource_path(&artifact_raw).map_err(|error| SaveFormatError {
+            path: "native-weapon-profile.artifactPath".to_string(),
+            message: error,
+        })?;
     let digest = reader.field("artifactDigest")?.string()?;
     if !is_canonical_sha256(&digest) {
-        return reader.field("artifactDigest")?.fail("expected canonical SHA256 identity");
+        return reader
+            .field("artifactDigest")?
+            .fail("expected canonical SHA256 identity");
     }
     let artifact_digest = create_content_digest(&digest[7..]);
     if let Some(module) = module {
@@ -284,7 +309,9 @@ pub fn read_native_weapon_declaration(
     };
     let equip = calls(&reader.field("equip")?)?;
     let launch = calls(&reader.field("launch")?)?;
-    let activate_rva = reader.field("activateRva")?.nullable(|value| uint(&value, 1))?;
+    let activate_rva = reader
+        .field("activateRva")?
+        .nullable(|value| uint(&value, 1))?;
     let fire_rva = uint(&reader.field("fireRva")?, 1)?;
     if let Some(rva) = activate_rva {
         if !equip.calls.iter().any(|call| call.rva == rva) {
@@ -297,7 +324,10 @@ pub fn read_native_weapon_declaration(
     let initialization_classes = reader
         .field("initializationClasses")?
         .list(|value| text(&value, false))?;
-    let worldspawn = initialization_classes.iter().filter(|name| *name == "worldspawn").count();
+    let worldspawn = initialization_classes
+        .iter()
+        .filter(|name| *name == "worldspawn")
+        .count();
     let mut unique = initialization_classes.clone();
     unique.sort();
     unique.dedup();
@@ -306,13 +336,17 @@ pub fn read_native_weapon_declaration(
     }
     let profile = NativeWeaponBehaviorDeclaration {
         version: reader.field("version")?.literal_i64(1)?,
-        kind: reader.field("kind")?.literal_string("q2-api2023-trajectory")?,
+        kind: reader
+            .field("kind")?
+            .literal_string("q2-api2023-trajectory")?,
         abi: reader.field("abi")?.literal_string("windows-x86-64")?,
         artifact_path,
         artifact_digest,
         id: namespaced(&reader.field("id")?)?,
         title: text(&reader.field("title")?, false)?,
-        role: reader.field("role")?.choice(&["rocket", "grenade", "nail", "bolt", "plasma", "energy", "grapple"])?,
+        role: reader.field("role")?.choice(&[
+            "rocket", "grenade", "nail", "bolt", "plasma", "energy", "grapple",
+        ])?,
         aspect: reader.field("aspect")?.literal_string("trajectory")?,
         entity: entity_fields,
         client: client_fields,
@@ -363,7 +397,9 @@ pub fn read_native_weapon_declaration(
         || profile.entity.client != EDICT_CLIENT
         || profile.entity.owner != EDICT_OWNER
     {
-        return reader.field("entity")?.fail("declared fields differ from the public API2023 edict prefix");
+        return reader
+            .field("entity")?
+            .fail("declared fields differ from the public API2023 edict prefix");
     }
     Ok(profile)
 }
@@ -371,7 +407,9 @@ pub fn read_native_weapon_declaration(
 fn is_canonical_sha256(value: &str) -> bool {
     value.len() == 7 + 64
         && value.starts_with("sha256:")
-        && value[7..].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        && value[7..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
 /// `captureNativeWeaponDeclaration`: declaration back to the save JSON shape.
@@ -396,18 +434,14 @@ pub fn capture_native_weapon_declaration(value: &NativeWeaponBehaviorDeclaration
         };
         json!({ "rva": entry.rva, "registration": registration })
     };
-    let command_json = |command: &NativeWeaponCommand| {
-        json!({ "arguments": command.arguments, "tail": command.tail })
-    };
+    let command_json = |command: &NativeWeaponCommand| json!({ "arguments": command.arguments, "tail": command.tail });
     let cvars_json = |cvars: &[NativeWeaponCvar]| {
         cvars
             .iter()
             .map(|cvar| json!({ "name": cvar.name, "value": cvar.value }))
             .collect::<Vec<_>>()
     };
-    let calls_json = |calls: &NativeWeaponCallGroup| {
-        json!({ "signature": calls.signature, "calls": calls.calls.iter().map(&entry_json).collect::<Vec<_>>() })
-    };
+    let calls_json = |calls: &NativeWeaponCallGroup| json!({ "signature": calls.signature, "calls": calls.calls.iter().map(&entry_json).collect::<Vec<_>>() });
     json!({
         "version": value.version,
         "kind": value.kind,

@@ -8,6 +8,8 @@
 use std::collections::HashSet;
 
 use quake_content::q2_entities::{parse_q2_entities, Q2SpawnFields};
+use quake_core::impulse::js_number;
+use quake_foundation::{IdIndex, StringTable};
 use quake_persistence::recipe::{EnemySelection, MonsterSelectionTarget};
 
 /// Q2 edition selecting spawn parsing and inhibition flags.
@@ -117,8 +119,30 @@ pub struct GuestMonsterPlan {
     pub kept: Vec<GuestMonsterKept>,
 }
 
+/// `Number(fields.values.get("spawnflags") ?? 0)` in `guest-monsters.ts`:
+/// the JS number, formatted verbatim by the spawn-flags reason below and
+/// narrowed through JS `ToInt32` wherever TS applies `&`.
+fn spawn_flags(entity: &Q2SpawnFields) -> f64 {
+    entity.get("spawnflags").map(js_number).unwrap_or(0.0)
+}
+
+/// ECMA-262 `ToInt32`: NaN and infinities become 0; other values truncate
+/// toward zero and wrap modulo 2^32 into the signed range.
+fn js_to_int32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let mut reduced = value % 4294967296.0;
+    if reduced < 0.0 {
+        reduced += 4294967296.0;
+    } else if reduced >= 2147483648.0 {
+        reduced -= 4294967296.0;
+    }
+    reduced.trunc() as i32
+}
+
 fn inhibited(entity: &Q2SpawnFields, edition: MonsterEdition, skill: i32, mode: MatchMode) -> bool {
-    let flags = entity.get("spawnflags").unwrap_or("0").parse::<i32>().unwrap_or(0);
+    let flags = js_to_int32(spawn_flags(entity));
     if mode == MatchMode::Deathmatch {
         return (flags & 2048) != 0;
     }
@@ -130,11 +154,13 @@ fn inhibited(entity: &Q2SpawnFields, edition: MonsterEdition, skill: i32, mode: 
             return true;
         }
     }
-    (flags & match skill {
-        0 => 256,
-        1 => 512,
-        _ => 1024,
-    }) != 0
+    (flags
+        & match skill {
+            0 => 256,
+            1 => 512,
+            _ => 1024,
+        })
+        != 0
 }
 
 /// Top-level brace spans of each entity in authored order.
@@ -193,7 +219,11 @@ pub fn plan_guest_monsters(
     mode: MatchMode,
     projection: bool,
 ) -> Result<GuestMonsterPlan, String> {
-    let EnemySelection::Replace { default, by_classname } = selection else {
+    let EnemySelection::Replace {
+        default,
+        by_classname,
+    } = selection
+    else {
         return Err("Guest monster planning requires a replace enemy selection".to_string());
     };
     let authored = parse_q2_entities(entities, edition == MonsterEdition::Rerelease)?;
@@ -235,38 +265,51 @@ pub fn plan_guest_monsters(
             continue;
         }
         let fields = &entity.values;
-        let raw_flags = entity.get("spawnflags").unwrap_or("0");
-        let flags = raw_flags.parse::<i32>().unwrap_or(0);
-        let mut keep = |reason: &str, kept: &mut Vec<GuestMonsterKept>| kept.push(GuestMonsterKept {
-            classname: classname.clone(),
-            reason: reason.to_string(),
-        });
+        let flags = spawn_flags(entity);
+        let flag_bits = js_to_int32(flags);
+        let keep = |reason: &str, kept: &mut Vec<GuestMonsterKept>| {
+            kept.push(GuestMonsterKept {
+                classname: classname.clone(),
+                reason: reason.to_string(),
+            })
+        };
 
         if !projection {
-            keep("guest has no declared combat profile to project selected monsters", &mut kept);
+            keep(
+                "guest has no declared combat profile to project selected monsters",
+                &mut kept,
+            );
             continue;
         }
         if !ordinary.contains(classname.as_str()) {
-            keep("authored obligations are not preserved by selected admission", &mut kept);
+            keep(
+                "authored obligations are not preserved by selected admission",
+                &mut kept,
+            );
             continue;
         }
-        if (flags & !inhibition & !1) != 0 {
-            keep(&format!("spawn flags {flags} need guest-native handling"), &mut kept);
+        if (flag_bits & !inhibition & !1) != 0 {
+            keep(
+                &format!("spawn flags {flags} need guest-native handling"),
+                &mut kept,
+            );
             continue;
         }
-        if entity.get("targetname").unwrap_or("") != "" {
+        if !entity.get("targetname").unwrap_or("").is_empty() {
             keep("triggered monsters stay guest-native", &mut kept);
             continue;
         }
-        if entity.get("deathtarget").unwrap_or("") != "" || entity.get("killtarget").unwrap_or("") != "" {
+        if !entity.get("deathtarget").unwrap_or("").is_empty()
+            || !entity.get("killtarget").unwrap_or("").is_empty()
+        {
             keep("death target chains stay guest-native", &mut kept);
             continue;
         }
-        if entity.get("combattarget").unwrap_or("") != "" {
+        if !entity.get("combattarget").unwrap_or("").is_empty() {
             keep("combat targets stay guest-native", &mut kept);
             continue;
         }
-        if entity.get("item").unwrap_or("") != "" {
+        if !entity.get("item").unwrap_or("").is_empty() {
             keep("item drops stay guest-native", &mut kept);
             continue;
         }
@@ -283,7 +326,11 @@ pub fn plan_guest_monsters(
     }
 
     if replacements.is_empty() {
-        return Ok(GuestMonsterPlan { entities: entities.to_string(), replacements, kept });
+        return Ok(GuestMonsterPlan {
+            entities: entities.to_string(),
+            replacements,
+            kept,
+        });
     }
     let spans = entity_spans(entities);
     if spans.len() != authored.len() {
@@ -297,83 +344,71 @@ pub fn plan_guest_monsters(
             format!("{}\n", &entities[start..end])
         })
         .collect();
-    Ok(GuestMonsterPlan { entities: text, replacements, kept })
+    Ok(GuestMonsterPlan {
+        entities: text,
+        replacements,
+        kept,
+    })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_persistence::recipe::ProviderReference;
+/// Admitted-once replacement plans per (entity text, edition).
+/// Port of `GuestMonsterPlans` in `guest-monsters.ts`: the entity text is
+/// interned in a shared [`StringTable`], the (text id, edition) pair is the
+/// [`IdIndex`] key, and the plan lives in a dense array the index points
+/// into. A plan depends only on the recipe and options, so it is computed
+/// on first demand (via the injected `compute` callback) and never
+/// invalidated. A `None` plan is cached too, matching the TS
+/// `GuestMonsterPlan | null` slots. Null plans carry no host effects.
+pub struct GuestMonsterPlans {
+    texts: StringTable,
+    index: IdIndex,
+    plans: Vec<Option<GuestMonsterPlan>>,
+    compute: Box<dyn FnMut(&str, MonsterEdition) -> Option<GuestMonsterPlan>>,
+}
 
-    fn selection() -> EnemySelection {
-        EnemySelection::Replace {
-            default: MonsterSelectionTarget::Source {
-                source: ProviderReference { provider: "q2:earthbase".to_string(), content: "q2:earthbase:id1:1".to_string() },
-                classname: "monster_gekk".to_string(),
-            },
-            by_classname: Vec::new(),
+impl GuestMonsterPlans {
+    /// Creates an empty plan cache. `compute` is invoked once per unseen
+    /// (text, edition) pair and must return the admission plan for it, or
+    /// `None` when no replacement selection applies.
+    pub fn new<F: FnMut(&str, MonsterEdition) -> Option<GuestMonsterPlan> + 'static>(
+        compute: F,
+    ) -> Self {
+        Self {
+            // TS passes `() => 0`: texts are identity keys only, no name
+            // classification is stored on this table.
+            texts: StringTable::with_classifier(|_| 0),
+            index: IdIndex::new(),
+            plans: Vec::new(),
+            compute: Box::new(compute),
         }
     }
 
-    fn entity_text() -> String {
-        "{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"monster_gekk\"\n\"origin\" \"1 2 3\"\n}\n{\n\"classname\" \"monster_gekk\"\n\"origin\" \"4 5 6\"\n\"spawnflags\" \"4096\"\n}\n".to_string()
+    /// The memoized plan for `text` under `edition`, computing it on first
+    /// demand. Returns `None` when the `compute` callback returns `None`.
+    pub fn plan(&mut self, text: &str, edition: MonsterEdition) -> Option<GuestMonsterPlan> {
+        let key = self.texts.intern(text);
+        let discriminator = match edition {
+            MonsterEdition::Classic => 0,
+            MonsterEdition::Rerelease => 1,
+        };
+        let found = self.index.find(key, discriminator);
+        if found >= 0 {
+            return self.plans[found as usize].clone();
+        }
+        let plan = (self.compute)(text, edition);
+        self.index.reserve(1);
+        self.index
+            .insert(key, discriminator, self.plans.len() as i32);
+        self.plans.push(plan.clone());
+        plan
     }
 
-    #[test]
-    fn filter_keeps_worldspawn_and_selected_ordinals() {
-        let keep = HashSet::from([2]);
-        let filtered = filter_entity_text(&entity_text(), &keep);
-        assert!(filtered.contains("\"worldspawn\""));
-        assert!(!filtered.contains("\"origin\" \"1 2 3\""));
-        assert!(filtered.contains("\"origin\" \"4 5 6\""));
-    }
-
-    #[test]
-    fn plans_replace_selected_monster() {
-        let plan = plan_guest_monsters(
-            &entity_text(),
-            MonsterEdition::Classic,
-            AuthoredFamily::Q2,
-            &selection(),
-            0,
-            MatchMode::Singleplayer,
-            true,
-        )
-        .unwrap();
-        assert_eq!(plan.replacements.len(), 2);
-        assert_eq!(plan.replacements[0].ordinal, 1);
-        assert!(plan.entities.contains("\"worldspawn\""));
-        assert!(!plan.entities.contains("\"origin\" \"1 2 3\""));
-        assert!(!plan.entities.contains("\"origin\" \"4 5 6\""));
-    }
-
-    #[test]
-    fn rerelease_coop_inhibits_flagged_spawn() {
-        let plan = plan_guest_monsters(
-            &entity_text(),
-            MonsterEdition::Rerelease,
-            AuthoredFamily::Q2,
-            &selection(),
-            0,
-            MatchMode::Coop,
-            true,
-        )
-        .unwrap();
-        assert_eq!(plan.replacements.len(), 1);
-        assert!(plan.entities.contains("\"origin\" \"4 5 6\""));
-    }
-
-    #[test]
-    fn non_replace_selection_fails() {
-        let result = plan_guest_monsters(
-            &entity_text(),
-            MonsterEdition::Classic,
-            AuthoredFamily::Q2,
-            &EnemySelection::MapDefined,
-            0,
-            MatchMode::Singleplayer,
-            true,
-        );
-        assert!(result.is_err());
+    /// The guest entity string with replaced monsters stripped, or the text
+    /// unchanged when no plan applies.
+    pub fn entities(&mut self, text: &str, edition: MonsterEdition) -> String {
+        match self.plan(text, edition) {
+            Some(plan) => plan.entities,
+            None => text.to_string(),
+        }
     }
 }

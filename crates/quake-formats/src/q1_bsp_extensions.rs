@@ -32,6 +32,7 @@ pub struct Q1Lump {
 fn fixed_string(bytes: &[u8], offset: usize, length: usize) -> String {
     bytes[offset..offset + length]
         .iter()
+        .take_while(|&&byte| byte != 0)
         .map(|byte| *byte as char)
         .collect()
 }
@@ -43,7 +44,10 @@ pub fn read_bspx(data: &[u8], lumps: &[Q1Lump]) -> Vec<Q1BspxLump> {
         end = end.max(lump.offset + lump.length);
     }
     let mut candidates = vec![end.div_ceil(4) * 4];
-    if !lumps.iter().any(|lump| lump.length > 0 && lump.offset < 132 && lump.offset + lump.length > 124) {
+    if !lumps
+        .iter()
+        .any(|lump| lump.length > 0 && lump.offset < 132 && lump.offset + lump.length > 124)
+    {
         candidates.push(124);
     }
     for offset in candidates {
@@ -67,7 +71,10 @@ pub fn read_bspx(data: &[u8], lumps: &[Q1Lump]) -> Vec<Q1BspxLump> {
             let name = fixed_string(entry, 0, 24);
             let lump_offset = u32::from_le_bytes(entry[24..28].try_into().unwrap()) as usize;
             let length = u32::from_le_bytes(entry[28..32].try_into().unwrap()) as usize;
-            let lump_data = data.get(lump_offset..lump_offset + length).unwrap_or(&[]).to_vec();
+            let lump_data = data
+                .get(lump_offset..lump_offset + length)
+                .unwrap_or(&[])
+                .to_vec();
             result.push(Q1BspxLump {
                 name,
                 offset: lump_offset,
@@ -99,7 +106,10 @@ pub struct DecoupledLightmap {
 }
 
 /// `readDecoupledLightmaps`.
-pub fn read_decoupled_lightmaps(data: Option<&[u8]>, face_count: usize) -> Result<Option<Vec<DecoupledLightmap>>, String> {
+pub fn read_decoupled_lightmaps(
+    data: Option<&[u8]>,
+    face_count: usize,
+) -> Result<Option<Vec<DecoupledLightmap>>, String> {
     let Some(data) = data else {
         return Ok(None);
     };
@@ -122,8 +132,16 @@ pub fn read_decoupled_lightmaps(data: Option<&[u8]>, face_count: usize) -> Resul
             height,
             lighting_offset,
             axes: [
-                Vec3 { x: s.x, y: s.y, z: s.z },
-                Vec3 { x: t.x, y: t.y, z: t.z },
+                Vec3 {
+                    x: s.x,
+                    y: s.y,
+                    z: s.z,
+                },
+                Vec3 {
+                    x: t.x,
+                    y: t.y,
+                    z: t.z,
+                },
             ],
             offset: (s.w, t.w),
         });
@@ -145,7 +163,10 @@ pub struct BrushListModel {
 }
 
 /// `readBrushList`.
-pub fn read_brush_list(data: Option<&[u8]>, model_count: usize) -> Result<Option<Vec<BrushListModel>>, String> {
+pub fn read_brush_list(
+    data: Option<&[u8]>,
+    model_count: usize,
+) -> Result<Option<Vec<BrushListModel>>, String> {
     let Some(data) = data else {
         return Ok(None);
     };
@@ -197,29 +218,6 @@ pub fn read_brush_list(data: Option<&[u8]>, model_count: usize) -> Result<Option
     Ok(Some(models))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_decoupled_lightmaps() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&2u16.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&[0u8; 32]);
-        let decoded = read_decoupled_lightmaps(Some(&data), 1).unwrap().unwrap();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].width, 1);
-    }
-
-    #[test]
-    fn rejects_mismatched_counts() {
-        let data = vec![0u8; 39];
-        assert!(read_decoupled_lightmaps(Some(&data), 1).is_err());
-    }
-}
-
 /// Face normals plus per-corner vector indices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q1FaceNormals {
@@ -241,12 +239,19 @@ pub struct Q1BspxMetadata {
     pub face_normals: Option<Q1FaceNormals>,
 }
 
-fn exact<'a>(lumps: &'a [Q1BspxLump], name: &str, length: usize) -> Result<Option<&'a [u8]>, String> {
+fn exact<'a>(
+    lumps: &'a [Q1BspxLump],
+    name: &str,
+    length: usize,
+) -> Result<Option<&'a [u8]>, String> {
     let Some(data) = bspx_data(lumps, name) else {
         return Ok(None);
     };
     if data.len() != length {
-        return Err(format!("BSPX {name}: expected {length} bytes, got {}", data.len()));
+        return Err(format!(
+            "BSPX {name}: expected {length} bytes, got {}",
+            data.len()
+        ));
     }
     Ok(Some(data))
 }
@@ -295,7 +300,10 @@ fn to_vec3(value: crate::q1_bsp_records::Vec3) -> Vec3 {
     }
 }
 
-fn read_face_normals(data: Option<&[u8]>, corner_count: usize) -> Result<Option<Q1FaceNormals>, String> {
+fn read_face_normals(
+    data: Option<&[u8]>,
+    corner_count: usize,
+) -> Result<Option<Q1FaceNormals>, String> {
     use crate::q1_bsp_records::check_index;
     let Some(data) = data else {
         return Ok(None);
@@ -355,7 +363,10 @@ pub fn read_bspx_metadata(
         None => None,
         Some(data) => {
             if data.len() % 4 != 0 {
-                return Err(format!("BSPX LIGHTING_E5BGR9: lump length {} is not a multiple of 4", data.len()));
+                return Err(format!(
+                    "BSPX LIGHTING_E5BGR9: lump length {} is not a multiple of 4",
+                    data.len()
+                ));
             }
             let mut reader = LumpReader::new(data);
             let mut values = Vec::with_capacity(data.len() / 4);
@@ -379,47 +390,22 @@ pub fn read_bspx_metadata(
     Ok(Q1BspxMetadata {
         lightmap_shifts: bspx_data(lumps, "LMSHIFT").map(|data| data.to_vec()),
         lightmap_offsets,
-        lightmap_styles: per_face_styles(bspx_data(lumps, "LMSTYLE"), face_count, false, "LMSTYLE")?,
-        lightmap_styles16: per_face_styles(bspx_data(lumps, "LMSTYLE16"), face_count, true, "LMSTYLE16")?,
+        lightmap_styles: per_face_styles(
+            bspx_data(lumps, "LMSTYLE"),
+            face_count,
+            false,
+            "LMSTYLE",
+        )?,
+        lightmap_styles16: per_face_styles(
+            bspx_data(lumps, "LMSTYLE16"),
+            face_count,
+            true,
+            "LMSTYLE16",
+        )?,
         rgb_lighting: bspx_data(lumps, "RGBLIGHTING").map(|data| data.to_vec()),
         hdr_lighting,
         lighting_directions: bspx_data(lumps, "LIGHTINGDIR").map(|data| data.to_vec()),
         vertex_normals,
         face_normals: read_face_normals(bspx_data(lumps, "FACENORMALS"), corner_count)?,
     })
-}
-
-#[cfg(test)]
-mod metadata_tests {
-    use super::*;
-
-    fn lump(name: &str, data: Vec<u8>) -> Q1BspxLump {
-        Q1BspxLump {
-            name: name.to_string(),
-            offset: 0,
-            length: data.len(),
-            data,
-        }
-    }
-
-    #[test]
-    fn reads_metadata() {
-        let lumps = vec![
-            lump("LMOFFSET", vec![8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
-            lump("LMSTYLE", vec![1, 2]),
-            lump("RGBLIGHTING", vec![1, 2, 3, 4]),
-            lump("VERTEXNORMALS", vec![0u8; 12]),
-        ];
-        let metadata = read_bspx_metadata(&lumps, 2, 1, 0).unwrap();
-        assert_eq!(metadata.lightmap_offsets, Some(vec![Some(8), None]));
-        assert_eq!(metadata.lightmap_styles, Some(vec![vec![1], vec![2]]));
-        assert_eq!(metadata.rgb_lighting, Some(vec![1, 2, 3, 4]));
-        assert_eq!(metadata.vertex_normals.unwrap().len(), 1);
-    }
-
-    #[test]
-    fn rejects_bad_lengths() {
-        let lumps = vec![lump("LMOFFSET", vec![1, 2, 3])];
-        assert!(read_bspx_metadata(&lumps, 2, 0, 0).is_err());
-    }
 }

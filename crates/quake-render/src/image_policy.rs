@@ -96,6 +96,3 @@ pub fn image_policy_from_controls(
 pub fn default_image_policy() -> ImagePolicy {
     image_policy_from_controls(1, -1, "png jpg tga jpeg bmp gif")
 }
-
-#[cfg(test)]
-mod tests;

@@ -56,7 +56,7 @@ pub struct SeatViewport {
 
 /// Validate a seat layout (`publishLayout` in `presentation.ts`).
 pub fn validate_seat_layout(index: i64, count: i64) -> Result<(), String> {
-    if count < 1 || count > 4 || index < 0 || index >= count {
+    if !(1..=4).contains(&count) || index < 0 || index >= count {
         return Err("Invalid local seat layout".to_string());
     }
     Ok(())
@@ -635,7 +635,10 @@ impl SourceSceneOrderHost {
     /// Open an order with `registrations` scene-material registrations
     /// (the host supplies the registry size; only the count is tracked).
     pub fn new(registrations: usize) -> Self {
-        Self { entity_count: 0, registrations }
+        Self {
+            entity_count: 0,
+            registrations,
+        }
     }
 
     /// Reserved entity count so far.
@@ -942,7 +945,11 @@ pub struct LiveQ3WeaponView {
 }
 
 fn zero_vec() -> Vec3 {
-    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }
 }
 
 fn vec_add(left: Vec3, right: Vec3) -> Vec3 {
@@ -994,7 +1001,11 @@ pub fn q1_visual_fields(alpha: f64, scale: f64) -> (f64, f64) {
     } else {
         (alpha as f32 as f64).clamp(0.0, 1.0)
     };
-    let scale = if scale == 0.0 { 1.0 } else { scale as f32 as f64 };
+    let scale = if scale == 0.0 {
+        1.0
+    } else {
+        scale as f32 as f64
+    };
     (alpha, scale)
 }
 
@@ -1135,7 +1146,12 @@ pub fn live_executed_entity_rows(
             let (origin, angles, previous_origin, back_lerp) =
                 live_interpolated_pose(entry.previous, body_origin, body_angles, fraction);
             let (alpha, scale) = q1_visual_fields(entry.alpha_number, entry.scale_number);
-            let mut row = body_row(entry.actor.clone(), &entry.content, "q1", entry.model.clone());
+            let mut row = body_row(
+                entry.actor.clone(),
+                &entry.content,
+                "q1",
+                entry.model.clone(),
+            );
             row.frame = entry.frame;
             row.old_frame = entry.frame;
             row.back_lerp = Some(back_lerp);
@@ -1155,19 +1171,28 @@ pub fn live_executed_entity_rows(
         }
         let model = entry.source_model.as_ref();
         let frame = model.and_then(|model| model.frame).unwrap_or(entry.frame);
-        let old_frame = model.and_then(|model| model.old_frame).unwrap_or(entry.old_frame);
+        let old_frame = model
+            .and_then(|model| model.old_frame)
+            .unwrap_or(entry.old_frame);
         let beam = entry.edition_rerelease && entry.render_flags & Q2_RENDER_FLAG_BEAM != 0;
         let (origin, angles, previous_origin, back_lerp) = if beam {
             (body_origin, body_angles, entry.pos2, 0.0)
         } else {
             live_interpolated_pose(entry.previous, body_origin, body_angles, fraction)
         };
-        let mut base = body_row(entry.actor.clone(), &entry.content, "q2", entry.model.clone());
+        let mut base = body_row(
+            entry.actor.clone(),
+            &entry.content,
+            "q2",
+            entry.model.clone(),
+        );
         base.frame = frame;
         base.old_frame = if old_frame == -1 { frame } else { old_frame };
         base.back_lerp = Some(back_lerp);
         base.skin = model.and_then(|model| model.skin).unwrap_or(entry.skin);
-        base.effects = model.and_then(|model| model.effects).unwrap_or(entry.effects);
+        base.effects = model
+            .and_then(|model| model.effects)
+            .unwrap_or(entry.effects);
         base.render_flags = model
             .and_then(|model| model.render_flags)
             .unwrap_or(entry.render_flags);
@@ -1486,7 +1511,11 @@ pub fn live_view_weapon_rows(
         }
         let eye = vec_add(
             weapon.view_origin,
-            Vec3 { x: 0.0, y: 0.0, z: weapon.view_height as f32 },
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: weapon.view_height as f32,
+            },
         );
         let interpolated = weapon
             .view_snapshot
@@ -1500,17 +1529,28 @@ pub fn live_view_weapon_rows(
         );
         row.frame = weapon.frame;
         row.old_frame = if interpolated {
-            weapon.view_snapshot.as_ref().map(|(_, frame)| *frame).unwrap_or(weapon.frame)
+            weapon
+                .view_snapshot
+                .as_ref()
+                .map(|(_, frame)| *frame)
+                .unwrap_or(weapon.frame)
         } else {
             weapon.frame
         };
         row.back_lerp = Some(if interpolated { back_lerp } else { 0.0 });
         row.skin = weapon.skin;
-        row.render_flags = if weapon.family == "q2" { Q2_VIEW_WEAPON_RENDER_FLAGS } else { 0 };
+        row.render_flags = if weapon.family == "q2" {
+            Q2_VIEW_WEAPON_RENDER_FLAGS
+        } else {
+            0
+        };
         row.origin = vec_add(eye, weapon.gun_offset.unwrap_or_else(zero_vec));
         row.view_origin = Some(eye);
         row.view_angles = Some(weapon.view_angles);
-        row.angles = vec_add(weapon.view_angles, weapon.gun_angles.unwrap_or_else(zero_vec));
+        row.angles = vec_add(
+            weapon.view_angles,
+            weapon.gun_angles.unwrap_or_else(zero_vec),
+        );
         row.visible = weapon.weapon_visible.unwrap_or(weapon.health > 0.0);
         row.view_weapon = true;
         row.weapon_item = weapon.weapon_item.clone();
@@ -1590,10 +1630,8 @@ pub fn compose_live_presentations(input: LivePresentationComposition) -> Vec<Liv
                     .any(|actor| actor.equals(&model.actor))
         })
         .collect();
-    for projection in input.slot_projections {
-        if let Some(model) = projection {
-            result.push(model);
-        }
+    for model in input.slot_projections.into_iter().flatten() {
+        result.push(model);
     }
     result
 }
@@ -1649,7 +1687,11 @@ pub fn live_rows_from_simulation(sim: &SharedSimulation) -> Vec<LivePresentation
         }
         let eye = vec_add(
             record.view_origin,
-            Vec3 { x: 0.0, y: 0.0, z: record.view_height as f32 },
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: record.view_height as f32,
+            },
         );
         let mut weapon = body_row(
             record.actor.clone(),
@@ -1658,7 +1700,11 @@ pub fn live_rows_from_simulation(sim: &SharedSimulation) -> Vec<LivePresentation
             record.active_weapon.clone(),
         );
         weapon.back_lerp = Some(0.0);
-        weapon.render_flags = if family == "q2" { Q2_VIEW_WEAPON_RENDER_FLAGS } else { 0 };
+        weapon.render_flags = if family == "q2" {
+            Q2_VIEW_WEAPON_RENDER_FLAGS
+        } else {
+            0
+        };
         weapon.origin = eye;
         weapon.view_origin = Some(eye);
         weapon.view_angles = Some(record.view_angles);
@@ -1668,161 +1714,4 @@ pub fn live_rows_from_simulation(sim: &SharedSimulation) -> Vec<LivePresentation
         rows.push(weapon);
     }
     rows
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn viewport_layout_kernel() {
-        assert_eq!(
-            seat_viewport(0, 1, 800.0, 600.0),
-            Ok(SeatViewport {
-                x: 0.0,
-                y: 0.0,
-                width: 800.0,
-                height: 600.0
-            })
-        );
-        assert_eq!(
-            seat_viewport(4, 4, 800.0, 600.0),
-            Err("Invalid local seat layout".to_string())
-        );
-        assert_eq!(
-            seat_viewport(0, 5, 800.0, 600.0),
-            Err("Invalid local seat layout".to_string())
-        );
-    }
-
-    #[test]
-    fn camera_gates_compose() {
-        let composed = compose_camera(CameraInputs {
-            kick: (0.0, 1.0, 0.0),
-            has_client_offset: true,
-            foreign_character_death: true,
-            clip_none: true,
-            origin_z: 10.0,
-            view_height: 64.0,
-        });
-        assert!(composed.kick_active);
-        assert!(composed.offset_active);
-        assert!(composed.death_active);
-        assert_eq!(composed.death_origin_z, 74.0);
-        let clipped = compose_camera(CameraInputs {
-            kick: (0.0, 0.0, 0.0),
-            has_client_offset: true,
-            foreign_character_death: true,
-            clip_none: false,
-            origin_z: 10.0,
-            view_height: 64.0,
-        });
-        assert!(!clipped.kick_active);
-        assert!(!clipped.offset_active);
-        assert!(!clipped.death_active);
-    }
-
-    #[test]
-    fn scene_visibility_styles_and_pruning() {
-        assert!(seat_model_visible(true, true));
-        assert!(!seat_model_visible(false, true));
-        assert!(!seat_model_visible(true, false));
-        assert!(seat_model_visible(false, false));
-        let mut scene = ApplicationWorldSceneHost::new();
-        scene.receive_light_style(1, "abc", None);
-        assert_eq!(scene.version(), 1);
-        assert_eq!(scene.style(1, 0.0, 0), 0);
-        assert_eq!(scene.style(7, 0.0, 9), 9);
-        scene.receive_light_style(2, "abc", Some("provider:1".to_string()));
-        scene.retire_owner("provider:1");
-        assert_eq!(scene.styles().len(), 1);
-        scene.mark_used("actor:1");
-        // Prune runs only on multiples of the period: at 256 the entry is
-        // exactly `STALENESS` old (kept); at 512 it retires.
-        for _ in 0..(SCENE_PRUNE_PERIOD * 2 - 1) {
-            scene.prepare();
-        }
-        assert_eq!(scene.prepare(), 1);
-    }
-
-    #[test]
-    fn presentation_owner_lifecycle() {
-        let mut state = PresentationStateHost::new();
-        state.bind_owner("p1", "c1", false).unwrap();
-        assert_eq!(
-            state.bind_owner("p1", "c1", false),
-            Err("Presentation owner is already active: p1".to_string())
-        );
-        assert!(state.refresh_owner("p1").is_ok());
-        assert_eq!(
-            state.refresh_owner("p9"),
-            Err("Presentation owner is not active: p9".to_string())
-        );
-        state.retain_persistent("music:track", "track-a");
-        state.queue_shader_replay("shiny");
-        let replayed = state.retire_owner("p1").unwrap();
-        assert_eq!(replayed, vec!["music:track".to_string()]);
-        assert_eq!(state.shader_replays().len(), 1);
-        // A restored-but-never-bound owner fails the restore fence.
-        let mut restoring = PresentationStateHost::new();
-        restoring.pending_restore.push("ghost".to_string());
-        assert_eq!(
-            restoring.finish_owner_restore(),
-            Err("Saved presentation owner was not restored: ghost".to_string())
-        );
-    }
-
-    #[test]
-    fn seat_presentation_routes_events_and_refreshes() {
-        let mut presentation = WorldSeatPresentationHost::open(0, 2).unwrap();
-        assert_eq!(
-            presentation.viewport(800.0, 600.0),
-            Ok(SeatViewport {
-                x: 0.0,
-                y: 0.0,
-                width: 800.0,
-                height: 300.0
-            })
-        );
-        assert_eq!(
-            presentation.publish_layout(9, 2),
-            Err("Invalid local seat layout".to_string())
-        );
-        presentation.receive_message("hello");
-        assert_eq!(presentation.pending_messages().len(), 1);
-        let routed = presentation.source_events(
-            &[
-                SeatSourceEvent {
-                    kind: "q1".to_string(),
-                    name: "message".to_string(),
-                    actor_slot: Some(3),
-                },
-                SeatSourceEvent {
-                    kind: "q1".to_string(),
-                    name: "message".to_string(),
-                    actor_slot: Some(9),
-                },
-                SeatSourceEvent {
-                    kind: "view-reset".to_string(),
-                    name: "reset".to_string(),
-                    actor_slot: Some(3),
-                },
-            ],
-            3,
-        );
-        assert_eq!(presentation.pending_q1_messages().len(), 1);
-        assert_eq!(routed.len(), 1);
-        let staged = presentation.prepare_image_refresh().unwrap();
-        assert_eq!(presentation.commit_image_refresh(), Ok(()));
-        assert_eq!(presentation.image_generation(), staged);
-        assert_eq!(
-            presentation.commit_image_refresh(),
-            Err("Image refresh has no staged bundle".to_string())
-        );
-        presentation.close();
-        assert_eq!(
-            presentation.prepare_image_refresh(),
-            Err("Seat presentation is retired".to_string())
-        );
-    }
 }

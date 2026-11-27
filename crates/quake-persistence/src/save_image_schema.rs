@@ -87,15 +87,15 @@ pub fn parse_random(value: &Value) -> Result<Vec<RandomEntry>, SaveFormatError> 
 }
 
 /// `configurations` leg of `parseSaveImage`.
-pub fn parse_configurations(
-    value: &Value,
-) -> Result<Vec<ConfigurationEntry>, SaveFormatError> {
+pub fn parse_configurations(value: &Value) -> Result<Vec<ConfigurationEntry>, SaveFormatError> {
     SaveReader::with_path(value, "save.configurations").list(|entry| {
         Ok(ConfigurationEntry {
             actor: read_saved_actor(&entry.field("actor")?)?,
             movement: read_provider(&entry.field("movement")?)?,
             character: read_character(&entry.field("character")?)?,
-            weapons: entry.field("weapons")?.list(|weapon| read_provider(&weapon))?,
+            weapons: entry
+                .field("weapons")?
+                .list(|weapon| read_provider(&weapon))?,
             inventory: read_provider(&entry.field("inventory")?)?,
         })
     })
@@ -104,9 +104,7 @@ pub fn parse_configurations(
 fn read_execution_provider(reader: &SaveReader<'_>) -> Result<Option<String>, SaveFormatError> {
     match reader.field("executionProvider") {
         Ok(field) => {
-            if field.raw().is_none() {
-                Ok(None)
-            } else if field.raw() == Some(&Value::Null) {
+            if matches!(field.raw(), None | Some(Value::Null)) {
                 Ok(None)
             } else {
                 Ok(Some(namespaced(&field)?))
@@ -125,9 +123,11 @@ pub fn parse_thinks_full(value: &Value) -> Result<Vec<ThinkEntryFull>, SaveForma
             actor: read_saved_actor(&entry.field("actor")?)?,
             callback: namespaced(&entry.field("callback")?)?,
             due: read_time(&entry.field("due")?)?,
-            boundary: entry
-                .field("boundary")?
-                .choice(&["before-physics", "during-physics", "after-physics"])?,
+            boundary: entry.field("boundary")?.choice(&[
+                "before-physics",
+                "during-physics",
+                "after-physics",
+            ])?,
             provider: namespaced(&entry.field("provider")?)?,
             sequence: entry.field("sequence")?.integer(0)?,
         })
@@ -155,9 +155,7 @@ pub struct RemainingSchemaTables {
 /// Decodes every remaining leg at once from a `SaveImage` value.
 /// Each leg is optional in the envelope; a missing leg decodes to
 /// the empty list, matching `parseSaveImage` list defaults.
-pub fn parse_remaining_tables(
-    value: &Value,
-) -> Result<RemainingSchemaTables, SaveFormatError> {
+pub fn parse_remaining_tables(value: &Value) -> Result<RemainingSchemaTables, SaveFormatError> {
     let reader = SaveReader::with_path(value, "save");
     let clocks = match reader.field("clocks") {
         Ok(field) => field.list(|entry| {
@@ -196,9 +194,11 @@ pub fn parse_remaining_tables(
                 actor: read_saved_actor(&entry.field("actor")?)?,
                 callback: namespaced(&entry.field("callback")?)?,
                 due: read_time(&entry.field("due")?)?,
-                boundary: entry
-                    .field("boundary")?
-                    .choice(&["before-physics", "during-physics", "after-physics"])?,
+                boundary: entry.field("boundary")?.choice(&[
+                    "before-physics",
+                    "during-physics",
+                    "after-physics",
+                ])?,
                 provider: namespaced(&entry.field("provider")?)?,
                 sequence: entry.field("sequence")?.integer(0)?,
             })

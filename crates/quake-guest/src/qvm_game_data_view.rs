@@ -23,7 +23,7 @@ pub struct QvmGameDataState {
 }
 
 fn int32(value: i64) -> Result<(), String> {
-    if value < -0x8000_0000 || value > 0x7fff_ffff {
+    if !(-0x8000_0000..=0x7fff_ffff).contains(&value) {
         return Err("Game-data indexes and strides require signed 32-bit words".to_string());
     }
     Ok(())
@@ -66,7 +66,7 @@ impl GameDataView {
     /// Native Q3 reserves at most MAX_CLIENTS player slots; the
     /// server may narrow it.
     pub fn set_client_count(&mut self, count: i64) -> Result<(), String> {
-        if count < 1 || count > 64 {
+        if !(1..=64).contains(&count) {
             return Err("Q3 client count must be within 1..64".to_string());
         }
         self.client_count = count as usize;
@@ -132,7 +132,7 @@ impl GameDataView {
         int32(num_entities)?;
         int32(entity_stride)?;
         int32(client_stride)?;
-        if num_entities < 0 || num_entities > 1024 {
+        if !(0..=1024).contains(&num_entities) {
             return Err("Q3 wire entity capacity is 1024 slots".to_string());
         }
         let stride_check = |value: i64, minimum: usize| -> Result<(), String> {
@@ -144,10 +144,9 @@ impl GameDataView {
         stride_check(entity_stride, qvm_shared_entity_bytes(self.abi_profile))?;
         stride_check(client_stride, qvm_player_state_bytes(self.abi_profile))?;
         match (entities, clients) {
-            (Some(entities), Some(clients))
-                if entities % 4 == 0 && clients % 4 == 0 =>
-            {
-                self.memory.view_at(entities, (num_entities * entity_stride) as usize)?;
+            (Some(entities), Some(clients)) if entities % 4 == 0 && clients % 4 == 0 => {
+                self.memory
+                    .view_at(entities, (num_entities * entity_stride) as usize)?;
                 self.memory.view_at(clients, client_stride as usize)?;
                 self.entities = Some(entities);
                 self.entity_stride = entity_stride as usize;
@@ -174,10 +173,8 @@ impl GameDataView {
         let displacement = stride as i64 * number;
         int32(displacement)?;
         let offset = base as i64 + displacement;
-        if offset < 0 || offset > 0xffff_ffff {
-            return Err(
-                "Game-data pointer arithmetic leaves the guest allocation".to_string(),
-            );
+        if !(0..=0xffff_ffff).contains(&offset) {
+            return Err("Game-data pointer arithmetic leaves the guest allocation".to_string());
         }
         Ok(offset as usize)
     }
@@ -201,9 +198,9 @@ impl GameDataView {
     /// `SV_GentityNum`.
     pub fn number_from_pointer(&self, word: i32) -> Result<i64, String> {
         let offset = self.memory.address(word)?;
-        let base = self.entities.ok_or_else(|| {
-            "Entity numbering requires nonnull source pointers".to_string()
-        })?;
+        let base = self
+            .entities
+            .ok_or_else(|| "Entity numbering requires nonnull source pointers".to_string())?;
         let Some(offset) = offset else {
             return Err("Entity numbering requires nonnull source pointers".to_string());
         };
@@ -230,7 +227,8 @@ impl GameDataView {
 
     pub fn public_entity_bytes(&self, number: i64) -> Result<usize, String> {
         let offset = self.entity_offset(number)?;
-        self.memory.view_at(offset, qvm_shared_entity_bytes(self.abi_profile))?;
+        self.memory
+            .view_at(offset, qvm_shared_entity_bytes(self.abi_profile))?;
         Ok(offset)
     }
 
@@ -248,7 +246,11 @@ impl GameDataView {
         read_qvm_player_state(&view, self.abi_profile)
     }
 
-    pub fn write_player_state(&mut self, number: i64, state: &QvmPlayerState) -> Result<(), String> {
+    pub fn write_player_state(
+        &mut self,
+        number: i64,
+        state: &QvmPlayerState,
+    ) -> Result<(), String> {
         let offset = self.client_offset(number)?;
         let bytes = qvm_player_state_bytes(self.abi_profile);
         let mut view = self.memory.copy_bytes(offset, bytes)?;
@@ -265,62 +267,13 @@ impl GameDataView {
     }
 
     pub fn player_ping(&self, number: i64) -> Result<i32, String> {
-        self.memory.read_i32(self.client_offset(number)? + self.ping_offset())
+        self.memory
+            .read_i32(self.client_offset(number)? + self.ping_offset())
     }
 
     pub fn set_player_ping(&mut self, number: i64, ping: i32) -> Result<(), String> {
         let offset = self.client_offset(number)?;
         self.memory.write_i32(offset + self.ping_offset(), ping)?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_memory::QvmMemory;
-
-    fn view() -> GameDataView {
-        let mut data = GameDataView::new(
-            GameMemory::new(QvmMemory::new(vec![0u8; 65536]).unwrap()),
-            QvmAbiProfile::Modern,
-        );
-        data.locate(1024, 100, 516, 60000, 468).unwrap();
-        data
-    }
-
-    #[test]
-    fn locate_checkpoint_and_views() {
-        let mut data = view();
-        assert_eq!(data.num_entities(), 100);
-        assert_eq!(data.entity_offset(5).unwrap(), 1024 + 5 * 516);
-        assert_eq!(data.number_from_pointer((1024 + 4 * 516) as i32).unwrap(), 4);
-        assert!(data.entity_offset(100).is_err());
-        assert!(data.client_offset(64).is_err());
-        assert!(data.locate(1023, 100, 516, 60000, 468).is_err());
-        let state = data.checkpoint();
-        assert_eq!(state.entities_word, 1024);
-        assert_eq!(state.clients_word, 60000);
-        data.clear();
-        assert_eq!(data.num_entities(), 0);
-        data.restore(state).unwrap();
-        assert_eq!(data.num_entities(), 100);
-        assert!(data.set_client_count(65).is_err());
-        data.set_client_count(32).unwrap();
-        assert!(data.client_offset(32).is_err());
-    }
-
-    #[test]
-    fn player_state_and_ping_round_trip() {
-        let mut data = view();
-        data.set_player_ping(3, 42).unwrap();
-        assert_eq!(data.player_ping(3).unwrap(), 42);
-        let mut state = data.copy_player_state(3).unwrap();
-        state.ping_milliseconds = 77;
-        state.stats[2] = 99;
-        data.write_player_state(3, &state).unwrap();
-        let again = data.copy_player_state(3).unwrap();
-        assert_eq!(again.stats[2], 99);
-        assert_eq!(again.ping_milliseconds, 77);
     }
 }

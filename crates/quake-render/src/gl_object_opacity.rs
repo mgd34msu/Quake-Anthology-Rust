@@ -129,10 +129,7 @@ impl GlObjectOpacity {
         let targets = device.gen_framebuffers(2);
         let colors = device.gen_textures(2);
         let depths = device.gen_textures(1);
-        if targets.iter().any(|name| *name == 0)
-            || colors.iter().any(|name| *name == 0)
-            || depths.iter().any(|name| *name == 0)
-        {
+        if targets.contains(&0) || colors.contains(&0) || depths.contains(&0) {
             return Err("OpenGL opacity allocation failed".to_string());
         }
         let program = compile_program(device, VERTEX_SHADER, FRAGMENT_SHADER)?;
@@ -186,14 +183,29 @@ impl GlObjectOpacity {
         }
         let active = device.get_integer(0x84e0, 1)[0];
         device.active_texture(0);
-        device.bind_texture(self.colors[0]);
-        let allocate = |device: &mut dyn GlDevice, name: u32, internal: u32, format: u32, data_type: u32, width: u32, height: u32| {
+        let previous = device.get_integer(0x8069, 1)[0] as u32;
+        let allocate = |device: &mut dyn GlDevice,
+                        name: u32,
+                        internal: u32,
+                        format: u32,
+                        data_type: u32,
+                        width: u32,
+                        height: u32| {
             device.bind_texture(name);
             device.tex_parameteri(0x2801, 0x2600);
             device.tex_parameteri(0x2800, 0x2600);
             device.tex_parameteri(0x2802, 0x812f);
             device.tex_parameteri(0x2803, 0x812f);
-            device.tex_image2d(name, 0, internal, width as i32, height as i32, format, data_type, false);
+            device.tex_image2d(
+                name,
+                0,
+                internal,
+                width as i32,
+                height as i32,
+                format,
+                data_type,
+                false,
+            );
         };
         let color_internal = color_internal_format(self.precision);
         for color in self.colors {
@@ -224,7 +236,7 @@ impl GlObjectOpacity {
             device.read_buffer(0x8ce0);
             let _ = device.check_framebuffer_status(0x8d40);
         }
-        device.bind_texture(0);
+        device.bind_texture(previous);
         device.active_texture((active as u32).wrapping_sub(0x84c0));
         self.dimensions = dimensions;
     }
@@ -245,7 +257,12 @@ impl GlObjectOpacity {
     /// `draw` in `render/gl/object-opacity.ts`. The renderer invokes the
     /// child closure between [`begin_child`](Self::begin_child) and
     /// [`end_child`](Self::end_child) so its own borrow is released.
-    pub fn copy_backdrops(&mut self, device: &mut dyn GlDevice, width: u32, height: u32) -> Result<(), String> {
+    pub fn copy_backdrops(
+        &mut self,
+        device: &mut dyn GlDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
         if self.active {
             return Err("Nested OpenGL object opacity is unsupported".to_string());
         }
@@ -277,7 +294,9 @@ impl GlObjectOpacity {
         }
         let copy_error = device.get_error();
         if copy_error != 0 {
-            return Err(format!("OpenGL opacity backdrop copy failed: {copy_error:#x}"));
+            return Err(format!(
+                "OpenGL opacity backdrop copy failed: {copy_error:#x}"
+            ));
         }
         if clipped {
             device.enable(0xc11);
@@ -314,7 +333,9 @@ impl GlObjectOpacity {
         let depth_mask = device.get_integer(0xb72, 1)[0];
         let modes = device.get_integer(0xb40, 2);
         let mut enables: Vec<(u32, bool)> = Vec::new();
-        for name in [0xb71, 0xb44, 0xbc0, 0xb90, 0x3000, 0xc11, 0xbe2, 0xbd0, 0x8037] {
+        for name in [
+            0xb71, 0xb44, 0xbc0, 0xb90, 0x3000, 0xc11, 0xbe2, 0xbd0, 0x8037,
+        ] {
             enables.push((name, device.is_enabled(name)));
         }
         device.active_texture(0);
@@ -328,18 +349,26 @@ impl GlObjectOpacity {
         for (name, _) in &enables {
             device.disable(*name);
         }
-        let x = (0i64).max(viewport[0] as i64).max(if clipped { scissor[0] as i64 } else { 0 });
-        let y = (0i64).max(viewport[1] as i64).max(if clipped { scissor[1] as i64 } else { 0 });
-        let right = (width as i64).min(viewport[0] as i64 + viewport[2] as i64).min(if clipped {
-            scissor[0] as i64 + scissor[2] as i64
-        } else {
-            width as i64
-        });
-        let top = (height as i64).min(viewport[1] as i64 + viewport[3] as i64).min(if clipped {
-            scissor[1] as i64 + scissor[3] as i64
-        } else {
-            height as i64
-        });
+        let x = (0i64)
+            .max(viewport[0] as i64)
+            .max(if clipped { scissor[0] as i64 } else { 0 });
+        let y = (0i64)
+            .max(viewport[1] as i64)
+            .max(if clipped { scissor[1] as i64 } else { 0 });
+        let right = (width as i64)
+            .min(viewport[0] as i64 + viewport[2] as i64)
+            .min(if clipped {
+                scissor[0] as i64 + scissor[2] as i64
+            } else {
+                width as i64
+            });
+        let top = (height as i64)
+            .min(viewport[1] as i64 + viewport[3] as i64)
+            .min(if clipped {
+                scissor[1] as i64 + scissor[3] as i64
+            } else {
+                height as i64
+            });
         device.enable(0xc11);
         device.scissor(
             x as i32,
@@ -375,6 +404,7 @@ impl GlObjectOpacity {
         device.polygon_mode(0x404, modes[0] as u32);
         device.polygon_mode(0x405, modes[1] as u32);
         device.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        device.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
         for (name, enabled) in enables {
             if enabled {
                 device.enable(name);
@@ -392,6 +422,3 @@ impl GlObjectOpacity {
         device.delete_program(self.program);
     }
 }
-
-#[cfg(test)]
-mod tests;

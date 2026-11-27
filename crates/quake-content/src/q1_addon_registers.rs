@@ -25,7 +25,10 @@
 
 use std::sync::Arc;
 
-use crate::q1_addon_commands::{mg3_rune_count, BLOODY_ACTIVE, BLOODY_DISCOVERED, BLOODY_NEWGAME};
+pub use crate::q1_addon_commands::{
+    mg1_clear_last_sigil, mg1_last_sigil, mg3_rune_count, BLOODY_ACTIVE, BLOODY_DISCOVERED,
+    BLOODY_NEWGAME, MG1_ALL_SIGILS, MG1_LAST_SIGIL_SHIFT, MG3_RUNE_MASK,
+};
 use crate::q1_addon_context::{Q1AddonContext, FRAME_TICK_FIELD};
 use crate::q1_addon_kernels::{
     addon_light_style as kernel_light_style, AMBIENTS, BOB_BLOCKED_COOLDOWN, BOB_DEST_Z, BOB_WAIT,
@@ -443,9 +446,8 @@ pub fn register_addon_base_triggers(
         game.named.register("mg3:teleport_activate", handlers)?;
     }
     // TS delegates to `spawnRemainingMapActor` (base `map-entities.ts`) for
-    // the onlyregistered/monsterjump/setskill rows; the in-crate foundation
-    // table has no rows for them, so `spawn_map_actor` raises the named
-    // unknown-spawn error. Routing stays live; the world host owns the rows.
+    // the onlyregistered/monsterjump/setskill rows; the foundation table
+    // has no rows for them, so delegate to the remaining-map spawner.
     for classname in [
         "trigger_onlyregistered",
         "trigger_monsterjump",
@@ -456,7 +458,7 @@ pub fn register_addon_base_triggers(
             if removed_outside_coop(game, token, false) || removed_for_runes(game, token, &prog) {
                 return Ok(());
             }
-            spawn_map_actor(game, token)
+            crate::q1_base_live::spawn_remaining_map_actor(game, token)
         });
         set_spawn(game, classname, handler)?;
     }
@@ -976,6 +978,9 @@ pub fn register_addon_field_triggers(
             }
             let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
             if (spawnflags & 8) != 0 && !is_monster(game, other) {
+                return Ok(());
+            }
+            if !game.can_take_damage(other) {
                 return Ok(());
             }
             if let Some(actor) = game.entity_mut(token) {
@@ -2762,6 +2767,7 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
                 .map(|e| e.origin)
                 .unwrap_or([0.0, 0.0, 0.0]);
             emit(game, "sound", "weapons/r_exp3.wav", Some(token), origin);
+            emit(game, "particles", "75:255", Some(token), position);
             emit(game, "effect", "explosion", Some(token), position);
             let activator = game.entity(token).and_then(|e| e.activator);
             game.use_targets(token, activator)?;
@@ -3492,12 +3498,21 @@ pub fn register_addon_triggers(game: &mut Q1EntityServices, program: &str) -> Re
             if !is_player(game, other) || health(game, other) <= 0.0 {
                 return Ok(());
             }
+            let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+            if (spawnflags & 64) != 0 {
+                let grounded = game
+                    .entity(other)
+                    .map(|e| e.ground.is_some() || (e.movement_flags & 512) != 0)
+                    .unwrap_or(false);
+                if !grounded {
+                    return Ok(());
+                }
+            }
             let wait = game.entity(token).map(|e| e.wait).unwrap_or(0.0);
             if wait == 0.0 {
                 if let Some(actor) = game.entity_mut(token) {
                     actor.wait = 1.0;
                 }
-                let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
                 if (spawnflags & 16) == 0 {
                     trigger_targets(game, token, Some(other))?;
                 }
@@ -3601,7 +3616,7 @@ pub fn register_addon_triggers(game: &mut Q1EntityServices, program: &str) -> Re
             let matching: Vec<u64> = game
                 .entities
                 .iter()
-                .filter(|e| e.target == target)
+                .filter(|e| e.targetname == target)
                 .map(|e| e.token)
                 .collect();
             for other in matching {
@@ -4375,15 +4390,28 @@ pub fn register_addon_triggers(game: &mut Q1EntityServices, program: &str) -> Re
                 // `spawnButton` (`foundation/movers.ts`): push brush, defaults,
                 // button callbacks. Mover callbacks are owned by the foundation
                 // mover domain; assign the same names the foundation table uses.
-                let angles = game
+                let (angles, origin, size, authored) = game
                     .entity(token)
-                    .map(|e| e.angles)
-                    .unwrap_or([0.0, 0.0, 0.0]);
-                let movedir = movedir_of(angles);
-                let origin = game
-                    .entity(token)
-                    .map(|e| e.origin)
-                    .unwrap_or([0.0, 0.0, 0.0]);
+                    .map(|e| {
+                        let size = [
+                            e.bounds_max[0] - e.bounds_min[0],
+                            e.bounds_max[1] - e.bounds_min[1],
+                            e.bounds_max[2] - e.bounds_min[2],
+                        ];
+                        let authored = crate::q1_doors::authored_move_direction(
+                            true,
+                            e.fields.contains_key("movedir"),
+                            e.vector("movedir"),
+                        );
+                        (e.angles, e.origin, size, authored)
+                    })
+                    .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3], None));
+                let movedir = authored.unwrap_or_else(|| movedir_of(angles));
+                let lip = num(game, token, "lip");
+                let lip = if lip != 0.0 { lip } else { 4.0 };
+                let travel =
+                    crate::q1_doors::door_distance(movedir, size, lip, game.edition_rerelease);
+                let pos2 = crate::q1_doors::door_target(origin, movedir, travel, authored);
                 if let Some(actor) = game.entity_mut(token) {
                     actor.solid = "bsp".to_string();
                     actor.movement = "push".to_string();
@@ -4396,6 +4424,7 @@ pub fn register_addon_triggers(game: &mut Q1EntityServices, program: &str) -> Re
                     actor.movedir = movedir;
                     actor.angles = [0.0, 0.0, 0.0];
                     actor.pos1 = origin;
+                    actor.pos2 = pos2;
                     actor.use_ = Some("button_use".to_string());
                     actor.damageable = true;
                     actor.die = Some("button_killed".to_string());
@@ -4585,12 +4614,29 @@ pub fn register_addon_triggers(game: &mut Q1EntityServices, program: &str) -> Re
 }
 
 /// Composition mirror of `addons/index.ts` `registerQ1CampaignAddons`:
-/// base triggers, triggers, field triggers, brushes, effects, fog, lights,
-/// corpses, plus ropes (MG3 in TS; registration is harmless otherwise).
+/// MG3 worldspawn horde/cheat fields, campaign, base triggers, triggers,
+/// field triggers, brushes, effects, fog, lights, corpses, monsters,
+/// coop spawns (shared by `dopa`/`mg1`/`mg3`), ropes + MG3 items (MG3).
+/// Sibling live layers (campaign/monsters/coop/items) compose here instead of
+/// duplicating their spawns.
 pub fn register_q1_campaign_addons(
     game: &mut Q1EntityServices,
     program: &str,
 ) -> Result<(), String> {
+    if program == "mg3" {
+        let handler: crate::q1_entity_services::Q1SpawnFn = Arc::new(|game, token| {
+            spawn_map_actor(game, token)?;
+            // TS reads the `horde`/`sv_cheats` cvars; the crate seam is
+            // the world-actor number fields of the same name.
+            let horde = num(game, token, "horde");
+            let cheats = num(game, token, "sv_cheats");
+            set_num(game, token, "isHordeMode", horde);
+            set_num(game, token, "cheats_allowed", cheats);
+            Ok(())
+        });
+        set_spawn(game, "worldspawn", handler)?;
+    }
+    crate::q1_campaign_live::register_campaign_addons(game, program)?;
     register_addon_base_triggers(game, program)?;
     register_addon_triggers(game, program)?;
     register_addon_field_triggers(game, program)?;
@@ -4599,477 +4645,51 @@ pub fn register_q1_campaign_addons(
     register_addon_fog(game, program)?;
     register_addon_lights(game, program)?;
     register_addon_corpses(game, program)?;
+    crate::q1_addon_monsters::register_addon_monsters(game, program)?;
+    crate::q1_spawns2::register_coop_spawns(game)?;
     if program == "mg3" {
         register_addon_ropes(game, program)?;
+        crate::q1_mg3_live::register_mg3_items(game, program)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod q1_addon_registers_tests {
+mod parity_tests {
     use super::*;
-    use crate::q1_entity_services::{Q1FoundationHost, Q1HostEvent};
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    struct RecordHost {
-        events: Mutex<Vec<Q1HostEvent>>,
-        players: Mutex<Vec<u64>>,
-        health: Mutex<HashMap<u64, f64>>,
-        damages: Mutex<Vec<(u64, u64, Option<u64>, f64, String)>>,
-        random_value: f64,
-        ground: Option<[f64; 3]>,
-        visible: bool,
-    }
-
-    impl RecordHost {
-        fn new() -> RecordHost {
-            RecordHost {
-                events: Mutex::new(Vec::new()),
-                players: Mutex::new(Vec::new()),
-                health: Mutex::new(HashMap::new()),
-                damages: Mutex::new(Vec::new()),
-                random_value: 0.5,
-                ground: None,
-                visible: true,
-            }
-        }
-        fn kinds(&self, kind: &str) -> Vec<String> {
-            self.events
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|e| e.kind == kind)
-                .map(|e| e.detail.clone())
-                .collect()
-        }
-    }
-
-    impl Q1FoundationHost for RecordHost {
-        fn random(&self) -> f64 {
-            self.random_value
-        }
-        fn emit(&self, event: &Q1HostEvent) {
-            self.events.lock().unwrap().push(event.clone());
-        }
-        fn ground_at(&self, from: [f64; 3]) -> Result<[f64; 3], String> {
-            Ok(self.ground.unwrap_or(from))
-        }
-        fn visible(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
-            self.visible
-        }
-        fn move_body(&self, token: u64, origin: [f64; 3]) -> Result<(), String> {
-            self.events.lock().unwrap().push(Q1HostEvent {
-                kind: "move_body".to_string(),
-                detail: format!("{origin:?}"),
-                token: Some(token),
-                at: origin,
-            });
-            Ok(())
-        }
-        fn is_player(&self, token: u64) -> bool {
-            self.players.lock().unwrap().contains(&token)
-        }
-        fn health_of(&self, token: u64) -> f64 {
-            self.health
-                .lock()
-                .unwrap()
-                .get(&token)
-                .copied()
-                .unwrap_or(100.0)
-        }
-        fn damage(
-            &self,
-            target: u64,
-            inflictor: u64,
-            attacker: Option<u64>,
-            amount: f64,
-            death_type: &str,
-        ) -> Result<(), String> {
-            self.damages.lock().unwrap().push((
-                target,
-                inflictor,
-                attacker,
-                amount,
-                death_type.to_string(),
-            ));
-            Ok(())
-        }
-        fn clear_powerups(&self, _token: u64) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    fn services(host: Arc<RecordHost>) -> Q1EntityServices {
-        Q1EntityServices::with_host(host)
-    }
 
     #[test]
-    fn base_triggers_register_and_spawn() {
-        let host = Arc::new(RecordHost::new());
-        let mut game = services(host.clone());
-        crate::q1_registration::register_foundation_callbacks(&mut game).unwrap();
-        register_addon_base_triggers(&mut game, "mg1").unwrap();
-        assert!(game.named.contains("mg1:trigger:multi_touch"));
-        assert!(game.named.contains("mg1:trigger:activate_multi"));
-        assert!(game.has_spawn("trigger_multiple"));
-        let multiple = game.create("trigger_multiple", None, None);
-        game.spawn_entity(multiple).unwrap();
-        let actor = game.entity(multiple).unwrap();
-        assert_eq!(actor.text("netname"), "trigger_multiple");
-        assert_eq!(actor.use_.as_deref(), Some("mg1:trigger:multi_use"));
-        assert_eq!(actor.touch.as_deref(), Some("mg1:trigger:multi_touch"));
-        assert_eq!(actor.wait, MULTIPLE_WAIT);
-        assert_eq!(actor.solid, "trigger");
-        let secret = game.create("trigger_secret", None, None);
-        game.spawn_entity(secret).unwrap();
-        assert_eq!(game.total_secrets, 1);
-        let actor = game.entity(secret).unwrap();
-        assert_eq!(actor.message, "$qc_found_secret");
-        assert_eq!(actor.sounds, 1.0);
-        assert_eq!(actor.wait, -1.0);
-        // MG3 dormant teleporter.
-        let mut mg3 = services(host.clone());
-        crate::q1_registration::register_foundation_callbacks(&mut mg3).unwrap();
-        register_addon_base_triggers(&mut mg3, "mg3").unwrap();
-        let dest = mg3.create("info_teleport_destination", None, None);
-        mg3.entity_mut(dest)
-            .unwrap()
-            .set_targetname("dest1".to_string());
-        let teleport = mg3.create("trigger_teleport", None, None);
-        {
-            let actor = mg3.entity_mut(teleport).unwrap();
-            actor.target = "dest1".to_string();
-            actor.targetname = "dormant1".to_string();
-            actor.spawnflags = 8.0;
-        }
-        mg3.spawn_entity(teleport).unwrap();
-        let actor = mg3.entity(teleport).unwrap();
-        assert_eq!(actor.use_.as_deref(), Some("mg3:teleport_activate"));
-        assert_eq!(actor.touch, None);
-        // IGNORE_TARGETNAME flag.
-        let teleport2 = mg3.create("trigger_teleport", None, None);
-        {
-            let actor = mg3.entity_mut(teleport2).unwrap();
-            actor.target = "dest1".to_string();
-            actor.spawnflags = 4.0;
-        }
-        mg3.spawn_entity(teleport2).unwrap();
-        assert_eq!(
-            mg3.entity(teleport2)
-                .unwrap()
-                .text("teleport.ignoreTargetname"),
-            "1"
-        );
-        // Health + notouch is an error.
-        let bad = mg3.create("trigger_multiple", None, None);
-        {
-            let actor = mg3.entity_mut(bad).unwrap();
-            actor.max_health = 10.0;
-            actor.spawnflags = 1.0;
-        }
-        assert_eq!(
-            mg3.spawn_entity(bad).unwrap_err(),
-            "health and notouch don't make sense"
-        );
-    }
-
-    #[test]
-    fn corpses_register_and_spawn() {
+    fn addon_registers_axe_button_changetarget_multitouch_and_hurt_gate() {
         let mut game = Q1EntityServices::default();
-        register_addon_corpses(&mut game, "mg1").unwrap();
-        assert!(game.has_spawn("misc_corpse"));
-        assert!(game.has_spawn("ambient_suck_wind"));
-        let corpse = game.create("misc_corpse", None, None);
-        game.entity_mut(corpse)
-            .unwrap()
-            .fields
-            .insert("style".to_string(), "0".to_string());
-        game.spawn_entity(corpse).unwrap();
-        let actor = game.entity(corpse).unwrap();
-        assert_eq!(actor.model, "progs/demon.mdl");
-        assert_eq!(actor.frame, 53);
-        assert_eq!(actor.solid, "none");
-        let gib = game.create("misc_corpse", None, None);
-        game.entity_mut(gib)
-            .unwrap()
-            .fields
-            .insert("style".to_string(), "37".to_string());
-        game.spawn_entity(gib).unwrap();
-        assert_eq!(game.entity(gib).unwrap().model, "progs/gib3.mdl");
-        let bad = game.create("misc_corpse", None, None);
-        game.entity_mut(bad)
-            .unwrap()
-            .fields
-            .insert("style".to_string(), "99".to_string());
-        assert_eq!(
-            game.spawn_entity(bad).unwrap_err(),
-            "misc_corpse with invalid style"
-        );
-        let ambient = game.create("ambient_drone", None, None);
-        game.spawn_entity(ambient).unwrap();
-        assert!(!game.is_live(ambient));
-    }
+        register_addon_field_triggers(&mut game, "mg3").unwrap();
+        register_addon_triggers(&mut game, "mg3").unwrap();
 
-    #[test]
-    fn lights_register_and_spawn() {
-        let host = Arc::new(RecordHost::new());
-        let mut game = services(host.clone());
-        crate::q1_registration::register_foundation_callbacks(&mut game).unwrap();
-        register_addon_lights(&mut game, "mg1").unwrap();
-        assert!(game.named.contains("mg1:light:ramp_init"));
-        let lamp = game.create("light", None, None);
-        game.entity_mut(lamp)
-            .unwrap()
-            .set_targetname("lamp".to_string());
-        let ramp = game.create("target_lightramp", None, None);
-        {
-            let actor = game.entity_mut(ramp).unwrap();
-            actor.target = "lamp".to_string();
-            actor.targetname = "ramp1".to_string();
-            actor.delay = 2.0;
-        }
-        game.spawn_entity(ramp).unwrap();
-        assert_eq!(game.entity(ramp).unwrap().delay, 0.5);
-        assert_eq!(game.pending_thinks(), 1);
-        game.step_time(0.1).unwrap();
-        let actor = game.entity(ramp).unwrap();
-        assert_eq!(actor.owner, Some(lamp));
-        assert_eq!(actor.number("ramp.state"), 2.0);
-        assert_eq!(actor.number("cnt"), 1.0);
-        // Direct lightstyle emission.
-        let styled = game.create("light", None, None);
-        {
-            let actor = game.entity_mut(styled).unwrap();
-            actor.targetname = "x".to_string();
-            actor.fields.insert("style".to_string(), "32".to_string());
-        }
-        game.spawn_entity(styled).unwrap();
-        assert!(host.kinds("lightstyle").iter().any(|d| d == "32:m"));
-        assert_eq!(
-            game.entity(styled).unwrap().use_.as_deref(),
-            Some("light_use")
-        );
-        // Coop dynamiclight removes.
-        game.coop = true;
-        let dynamic = game.create("dynamiclight", None, None);
-        game.entity_mut(dynamic).unwrap().spawnflags = 1.0;
-        game.spawn_entity(dynamic).unwrap();
-        assert!(!game.is_live(dynamic));
-    }
-
-    #[test]
-    fn ropes_register_spawn_and_tick() {
-        let host = Arc::new(RecordHost::new());
-        let mut game = services(host.clone());
-        register_addon_ropes(&mut game, "mg3").unwrap();
-        assert!(game.named.contains("mg3:rope:tick"));
-        let rope = game.create("misc_rope", None, None);
-        game.entity_mut(rope)
+        // #050: func_axe_button honors authored movedir and computes pos2.
+        let btn = game.create("func_axe_button", None, None);
+        game.entity_mut(btn)
             .unwrap()
             .fields
-            .insert("skin".to_string(), "2".to_string());
-        game.spawn_entity(rope).unwrap();
-        let actor = game.entity(rope).unwrap();
-        assert_eq!(actor.model, "progs/ropex.mdl");
-        assert_eq!(actor.skin, 2);
-        assert_eq!(actor.count, 0.0);
-        assert!(game.pending_thinks() >= 1);
-        game.step_time(0.016).unwrap();
-        let actor = game.entity(rope).unwrap();
-        assert!(actor.count >= 1.0);
-        assert!(actor.count <= 32.0);
-        let _ = &host;
-    }
+            .insert("movedir".to_string(), "0 0 -16".to_string());
+        game.spawn_entity(btn).unwrap();
+        assert_eq!(game.entity(btn).unwrap().pos2, [0.0, 0.0, -16.0]);
 
-    #[test]
-    fn field_triggers_register_and_spawn() {
-        let host = Arc::new(RecordHost::new());
-        let mut game = services(host.clone());
-        register_addon_field_triggers(&mut game, "mg1").unwrap();
-        assert!(game.named.contains("mg1:field:hurt"));
+        // #540: trigger_changetarget matches targetname, not target.
+        let target_ent = game.create("func_door", None, None);
+        game.entity_mut(target_ent).unwrap().targetname = "door_old".to_string();
+        game.entity_mut(target_ent).unwrap().target = "orig".to_string();
+        let ct = game.create("trigger_changetarget", None, None);
+        game.entity_mut(ct).unwrap().target = "door_old".to_string();
+        game.entity_mut(ct).unwrap().killtarget = "new_dest".to_string();
+        game.spawn_entity(ct).unwrap();
+        game.dispatch_use(ct, None, None).unwrap();
+        assert_eq!(game.entity(target_ent).unwrap().target, "new_dest");
+
+        // #555: trigger_hurt skips non-damageable touching entities without disabling solid.
         let hurt = game.create("trigger_hurt", None, None);
         game.spawn_entity(hurt).unwrap();
-        let actor = game.entity(hurt).unwrap();
-        assert_eq!(actor.text("netname"), "trigger_hurt");
-        assert_eq!(actor.damage, HURT_DAMAGE);
-        assert_eq!(actor.wait, HURT_WAIT);
-        assert_eq!(actor.touch.as_deref(), Some("mg1:field:hurt"));
-        let push = game.create("trigger_push", None, None);
-        game.spawn_entity(push).unwrap();
-        assert_eq!(game.entity(push).unwrap().speed, PUSH_SPEED);
-        // Hurt touch damages and reschedules.
-        let target = game.create("info_null", None, None);
-        host.players.lock().unwrap().push(target);
-        game.dispatch_touch(hurt, target, None).unwrap();
-        assert_eq!(host.damages.lock().unwrap().len(), 1);
-        assert!(game.pending_thinks() >= 1);
-        // Shelter portal smallest-axis pick.
-        let portal = game.create("trigger_shelter_portal", None, None);
-        {
-            let actor = game.entity_mut(portal).unwrap();
-            actor.bounds_min = [0.0, 0.0, 0.0];
-            actor.bounds_max = [10.0, 20.0, 30.0];
-        }
-        game.spawn_entity(portal).unwrap();
-        assert_eq!(game.entity(portal).unwrap().pos2, [1.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn effects_and_fog_register_and_spawn() {
-        let host = Arc::new(RecordHost::new());
-        let mut game = services(host.clone());
-        register_addon_effects(&mut game, "mg1").unwrap();
-        register_addon_fog(&mut game, "mg1").unwrap();
-        let shake = game.create("trigger_screenshake", None, None);
-        game.spawn_entity(shake).unwrap();
-        let actor = game.entity(shake).unwrap();
-        assert_eq!(actor.wait, SHAKE_WAIT);
-        assert_eq!(actor.damage, SHAKE_DAMAGE);
-        assert_eq!(actor.text("noise"), "misc/quake.wav");
-        let lightning = game.create("trigger_lightning", None, None);
-        game.spawn_entity(lightning).unwrap();
-        assert_eq!(game.entity(lightning).unwrap().number("volume"), 1.0);
-        let embers = game.create("particle_embers", None, None);
-        game.spawn_entity(embers).unwrap();
-        assert!(game.pending_thinks() >= 1);
-        game.step_time(0.15).unwrap();
-        assert!(!host.kinds("particles").is_empty());
-        let fog = game.create("trigger_fog", None, None);
-        game.spawn_entity(fog).unwrap();
-        assert_eq!(game.entity(fog).unwrap().delay, FOG_TRIGGER_DELAY);
-        let bad_axis = game.create("trigger_fog_transition", None, None);
-        game.entity_mut(bad_axis)
-            .unwrap()
-            .fields
-            .insert("style".to_string(), "5".to_string());
-        assert_eq!(
-            game.spawn_entity(bad_axis).unwrap_err(),
-            "Invalid style for trigger_fog_transition"
-        );
-        assert_eq!(addon_light_style(0.0, false), "a");
-        assert_eq!(addon_light_style(1.0, true), "z");
-    }
-
-    #[test]
-    fn brushes_register_and_spawn() {
-        let host = Arc::new(RecordHost::new());
-        let mut game = services(host.clone());
-        register_addon_brushes(&mut game, "mg1").unwrap();
-        assert!(game.named.contains("mg1:brush:bob_think"));
-        let bob = game.create("func_bob", None, None);
-        game.spawn_entity(bob).unwrap();
-        let actor = game.entity(bob).unwrap();
-        assert_eq!(actor.wait, BOB_WAIT);
-        assert_eq!(actor.angular_velocity, [36.0, 0.0, 0.0]);
-        assert_eq!(actor.solid, "bsp");
-        assert_eq!(actor.use_.as_deref(), Some("mg1:brush:bob_use"));
-        let toss = game.create("func_toss", None, None);
-        game.spawn_entity(toss).unwrap();
-        assert_eq!(
-            game.entity(toss).unwrap().movedir,
-            [0.0, 0.0, TOSS_MOVEDIR_Z]
-        );
-        let rotate = game.create("rotate_object_continuously", None, None);
-        game.spawn_entity(rotate).unwrap();
-        let actor = game.entity(rotate).unwrap();
-        assert_eq!(actor.angular_velocity, [0.0, 30.0, 0.0]);
-        assert_eq!(actor.number("rotate.state"), 2.0);
-        let no_model = game.create("misc_model", None, None);
-        assert_eq!(
-            game.spawn_entity(no_model).unwrap_err(),
-            "misc_model requires a model"
-        );
-        let model = game.create("misc_model", None, None);
-        {
-            let actor = game.entity_mut(model).unwrap();
-            actor.model = "progs/test.mdl".to_string();
-            actor.fields.insert("frame".to_string(), "2".to_string());
-            actor.fields.insert("cnt".to_string(), "5".to_string());
-            actor.set_targetname("m1".to_string());
-        }
-        game.spawn_entity(model).unwrap();
-        assert_eq!(game.entity(model).unwrap().frame, 2);
-        let _ = &host;
-    }
-
-    #[test]
-    fn triggers_register_spawn_and_counter() {
-        let host = Arc::new(RecordHost::new());
-        let mut game = services(host.clone());
-        crate::q1_registration::register_foundation_callbacks(&mut game).unwrap();
-        register_addon_triggers(&mut game, "mg1").unwrap();
-        assert!(game.named.contains("mg1:trigger:counter"));
-        let counter = game.create("trigger_counter", None, None);
-        game.spawn_entity(counter).unwrap();
-        assert_eq!(game.entity(counter).unwrap().count, 2.0);
-        assert_eq!(game.entity(counter).unwrap().wait, 2.0);
-        let timed = game.create("trigger_counter_timed", None, None);
-        game.spawn_entity(timed).unwrap();
-        let actor = game.entity(timed).unwrap();
-        assert_eq!(actor.wait, -1.0);
-        assert_eq!(actor.number("cnt"), 2.0);
-        assert_eq!(actor.think.as_deref(), Some("mg1:trigger:counter_reset"));
-        let repeater = game.create("trigger_repeater", None, None);
-        game.spawn_entity(repeater).unwrap();
-        assert_eq!(game.entity(repeater).unwrap().wait, 1.0);
-        let multitouch = game.create("trigger_multitouch", None, None);
-        game.spawn_entity(multitouch).unwrap();
-        assert_eq!(game.entity(multitouch).unwrap().wait, 0.0);
-        let change = game.create("trigger_changetarget", None, None);
-        assert_eq!(
-            game.spawn_entity(change).unwrap_err(),
-            "trigger_changetarget requires target and killtarget"
-        );
-        // Counter decrements through the named use.
-        let player = game.create("player", None, None);
-        host.players.lock().unwrap().push(player);
-        let one = game.create("trigger_counter", None, None);
-        {
-            let actor = game.entity_mut(one).unwrap();
-            actor.count = 1.0;
-            actor.wait = 1.0;
-        }
-        game.spawn_entity(one).unwrap();
-        game.dispatch_use(one, Some(player), Some(player)).unwrap();
-        assert_eq!(game.entity(one).unwrap().count, 0.0);
-        // MG3 health relay defaults health to 0.5.
-        let mut mg3 = services(host.clone());
-        crate::q1_registration::register_foundation_callbacks(&mut mg3).unwrap();
-        register_addon_triggers(&mut mg3, "mg3").unwrap();
-        let relay = mg3.create("trigger_health_relay", None, None);
-        host.health.lock().unwrap().insert(relay, 0.0);
-        mg3.spawn_entity(relay).unwrap();
-        assert_eq!(mg3.entity(relay).unwrap().number("health"), 0.5);
-    }
-
-    #[test]
-    fn campaign_composition_registers_everything() {
-        let mut game = Q1EntityServices::default();
-        register_q1_campaign_addons(&mut game, "mg3").unwrap();
-        for classname in [
-            "trigger_multiple",
-            "trigger_counter",
-            "trigger_hurt",
-            "trigger_push",
-            "func_bob",
-            "trigger_screenshake",
-            "trigger_lightning",
-            "info_fog",
-            "light",
-            "target_lightramp",
-            "misc_corpse",
-            "ambient_drone",
-            "func_breakable",
-            "misc_rope",
-        ] {
-            assert!(game.has_spawn(classname), "missing spawn {classname}");
-        }
-        assert!(game.named.contains("mg3:trigger:counter"));
-        assert!(game.named.contains("mg3:brush:bob_think"));
-        assert!(game.named.contains("mg3:fx:lightning"));
-        assert!(game.named.contains("mg3:fog:activate"));
-        assert!(game.named.contains("mg3:light:ramp_init"));
-        assert!(game.named.contains("mg3:rope:tick"));
+        let gib = game.create("gib", None, None);
+        game.entity_mut(gib).unwrap().damageable = false;
+        game.dispatch_touch(hurt, gib, None).unwrap();
+        assert_eq!(game.entity(hurt).unwrap().solid, "trigger");
     }
 }

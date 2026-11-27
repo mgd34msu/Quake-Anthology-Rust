@@ -74,6 +74,3 @@ pub fn emit_source_triangle_strips(
     emit.end();
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

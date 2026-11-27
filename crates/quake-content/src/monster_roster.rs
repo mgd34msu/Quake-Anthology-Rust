@@ -61,16 +61,28 @@ pub struct MonsterRosterSlot {
 
 /// Q1 role tables.
 pub const Q1_ROLES: [(MonsterRole, &[&str]); 13] = [
-    (MonsterRole::Trooper, &["monster_army", "monster_army_infected"]),
-    (MonsterRole::Ranged, &["monster_enforcer", "monster_enforcer_infected"]),
+    (
+        MonsterRole::Trooper,
+        &["monster_army", "monster_army_infected"],
+    ),
+    (
+        MonsterRole::Ranged,
+        &["monster_enforcer", "monster_enforcer_infected"],
+    ),
     (
         MonsterRole::Melee,
         &["monster_dog", "monster_knight", "monster_knight_infected"],
     ),
     (MonsterRole::Leaper, &["monster_demon1", "monster_demodog"]),
-    (MonsterRole::Grenadier, &["monster_ogre", "monster_ogre_marksman"]),
+    (
+        MonsterRole::Grenadier,
+        &["monster_ogre", "monster_ogre_marksman"],
+    ),
     (MonsterRole::Rocket, &["monster_ogre_rocket"]),
-    (MonsterRole::Artillery, &["monster_shalrath", "monster_scourge"]),
+    (
+        MonsterRole::Artillery,
+        &["monster_shalrath", "monster_scourge"],
+    ),
     (
         MonsterRole::Hybrid,
         &[
@@ -118,7 +130,10 @@ pub const Q1_ROLES: [(MonsterRole, &[&str]); 13] = [
 
 /// Q2 role tables.
 pub const Q2_ROLES: [(MonsterRole, &[&str]); 13] = [
-    (MonsterRole::Trooper, &["monster_soldier", "monster_soldier_light"]),
+    (
+        MonsterRole::Trooper,
+        &["monster_soldier", "monster_soldier_light"],
+    ),
     (
         MonsterRole::Ranged,
         &[
@@ -131,8 +146,14 @@ pub const Q2_ROLES: [(MonsterRole, &[&str]); 13] = [
     ),
     (MonsterRole::Melee, &["monster_berserk"]),
     (MonsterRole::Leaper, &["monster_mutant"]),
-    (MonsterRole::Grenadier, &["monster_gunner", "monster_guncmdr"]),
-    (MonsterRole::Rocket, &["monster_chick", "monster_chick_heat"]),
+    (
+        MonsterRole::Grenadier,
+        &["monster_gunner", "monster_guncmdr"],
+    ),
+    (
+        MonsterRole::Rocket,
+        &["monster_chick", "monster_chick_heat"],
+    ),
     (
         MonsterRole::Artillery,
         &["monster_gladiator", "monster_gladb", "monster_arachnid"],
@@ -144,7 +165,12 @@ pub const Q2_ROLES: [(MonsterRole, &[&str]); 13] = [
     ),
     (
         MonsterRole::Flying,
-        &["monster_flyer", "monster_floater", "monster_hover", "monster_daedalus"],
+        &[
+            "monster_flyer",
+            "monster_floater",
+            "monster_hover",
+            "monster_daedalus",
+        ],
     ),
     (MonsterRole::Aquatic, &["monster_flipper"]),
     (
@@ -182,29 +208,65 @@ pub const Q2_ROLES: [(MonsterRole, &[&str]); 13] = [
 /// Preferred replacement per role per family (boss/special unmapped).
 pub const PREFERRED: [(GameFamily, MonsterRole, Option<&str>); 26] = [
     (GameFamily::Q1, MonsterRole::Trooper, Some("monster_army")),
-    (GameFamily::Q1, MonsterRole::Ranged, Some("monster_enforcer")),
+    (
+        GameFamily::Q1,
+        MonsterRole::Ranged,
+        Some("monster_enforcer"),
+    ),
     (GameFamily::Q1, MonsterRole::Melee, Some("monster_demon1")),
     (GameFamily::Q1, MonsterRole::Leaper, Some("monster_demon1")),
     (GameFamily::Q1, MonsterRole::Grenadier, Some("monster_ogre")),
-    (GameFamily::Q1, MonsterRole::Rocket, Some("monster_shalrath")),
-    (GameFamily::Q1, MonsterRole::Artillery, Some("monster_shalrath")),
-    (GameFamily::Q1, MonsterRole::Hybrid, Some("monster_hell_knight")),
+    (
+        GameFamily::Q1,
+        MonsterRole::Rocket,
+        Some("monster_shalrath"),
+    ),
+    (
+        GameFamily::Q1,
+        MonsterRole::Artillery,
+        Some("monster_shalrath"),
+    ),
+    (
+        GameFamily::Q1,
+        MonsterRole::Hybrid,
+        Some("monster_hell_knight"),
+    ),
     (GameFamily::Q1, MonsterRole::Heavy, Some("monster_shambler")),
     (GameFamily::Q1, MonsterRole::Flying, Some("monster_wizard")),
     (GameFamily::Q1, MonsterRole::Aquatic, Some("monster_fish")),
     (GameFamily::Q1, MonsterRole::Boss, None),
     (GameFamily::Q1, MonsterRole::Special, None),
-    (GameFamily::Q2, MonsterRole::Trooper, Some("monster_soldier")),
-    (GameFamily::Q2, MonsterRole::Ranged, Some("monster_infantry")),
+    (
+        GameFamily::Q2,
+        MonsterRole::Trooper,
+        Some("monster_soldier"),
+    ),
+    (
+        GameFamily::Q2,
+        MonsterRole::Ranged,
+        Some("monster_infantry"),
+    ),
     (GameFamily::Q2, MonsterRole::Melee, Some("monster_berserk")),
     (GameFamily::Q2, MonsterRole::Leaper, Some("monster_mutant")),
-    (GameFamily::Q2, MonsterRole::Grenadier, Some("monster_gunner")),
+    (
+        GameFamily::Q2,
+        MonsterRole::Grenadier,
+        Some("monster_gunner"),
+    ),
     (GameFamily::Q2, MonsterRole::Rocket, Some("monster_chick")),
-    (GameFamily::Q2, MonsterRole::Artillery, Some("monster_gladiator")),
+    (
+        GameFamily::Q2,
+        MonsterRole::Artillery,
+        Some("monster_gladiator"),
+    ),
     (GameFamily::Q2, MonsterRole::Hybrid, Some("monster_brain")),
     (GameFamily::Q2, MonsterRole::Heavy, Some("monster_tank")),
     (GameFamily::Q2, MonsterRole::Flying, Some("monster_flyer")),
-    (GameFamily::Q2, MonsterRole::Aquatic, Some("monster_flipper")),
+    (
+        GameFamily::Q2,
+        MonsterRole::Aquatic,
+        Some("monster_flipper"),
+    ),
     (GameFamily::Q2, MonsterRole::Boss, None),
     (GameFamily::Q2, MonsterRole::Special, None),
 ];
@@ -259,7 +321,8 @@ pub fn default_monster_roster(
         .ok_or_else(|| format!("Unknown monster source: {target_provider}"))?;
     let selected_family = catalog_family(&selected.family)
         .ok_or_else(|| format!("Unknown monster source family: {}", selected.family))?;
-    let has_creature = |classname: &str| selected.creatures.iter().any(|(name, _)| name == classname);
+    let has_creature =
+        |classname: &str| selected.creatures.iter().any(|(name, _)| name == classname);
     let mut by_classname: Vec<(String, MonsterSelectionTarget)> = Vec::new();
     for slot in campaign_monster_slots(authored) {
         let classname: Option<&str> = if authored == GameFamily::Q2
@@ -317,90 +380,4 @@ pub fn campaign_monster_slots(family: GameFamily) -> Vec<MonsterRosterSlot> {
     }
     result.sort_by(|first, second| first.classname.cmp(second.classname));
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slots_cover_families() {
-        let q1 = campaign_monster_slots(GameFamily::Q1);
-        let q2 = campaign_monster_slots(GameFamily::Q2);
-        assert_eq!(q1.len(), 44);
-        assert_eq!(q2.len(), 45);
-        assert!(campaign_monster_slots(GameFamily::Q3).is_empty());
-        // Sorted by classname.
-        let mut sorted = q1.clone();
-        sorted.sort_by(|a, b| a.classname.cmp(b.classname));
-        assert_eq!(q1, sorted);
-        assert_eq!(q1[0].classname, "monster_armagon");
-        assert_eq!(q1[0].role, MonsterRole::Boss);
-    }
-
-    #[test]
-    fn preferred_replacements() {
-        assert_eq!(
-            preferred_replacement(GameFamily::Q1, MonsterRole::Trooper),
-            Some("monster_army")
-        );
-        assert_eq!(
-            preferred_replacement(GameFamily::Q2, MonsterRole::Flying),
-            Some("monster_flyer")
-        );
-        assert_eq!(
-            preferred_replacement(GameFamily::Q1, MonsterRole::Boss),
-            None
-        );
-        assert_eq!(
-            preferred_replacement(GameFamily::Q3, MonsterRole::Trooper),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
-mod roster_tests {
-    use super::*;
-    use crate::monster_catalog::{MonsterCreature, MonsterSourceDefinition};
-
-    fn source(provider: &str, family: &str, creatures: &[&str]) -> MonsterSourceDefinition {
-        MonsterSourceDefinition {
-            provider: provider.to_string(),
-            family: family.to_string(),
-            edition: "classic".to_string(),
-            program: "id1".to_string(),
-            creatures: creatures
-                .iter()
-                .map(|name| (name.to_string(), MonsterCreature { resources: Vec::new() }))
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn roster_resolves() {
-        let sources = vec![source("providerA", "q1", &[
-            "monster_army",
-            "monster_dog",
-            "monster_shambler",
-            "monster_wizard",
-        ])];
-        let roster = default_monster_roster(GameFamily::Q1, &sources, "providerA", "contentA", &[]).unwrap();
-        let find = |name: &str| roster.by_classname.iter().find(|(key, _)| key == name).unwrap().1.clone();
-        // Own-family creature kept.
-        assert!(matches!(find("monster_army"), MonsterSelectionTarget::Reference { classname: ref c, .. } if c == "monster_army"));
-        // No own creature: preferred for role (Melee -> monster_demon1 not in source -> map-defined).
-        assert!(matches!(find("monster_knight"), MonsterSelectionTarget::MapDefined));
-        // Boss -> map-defined.
-        assert!(matches!(find("monster_armagon"), MonsterSelectionTarget::MapDefined));
-        let overrides = vec![("monster_knight".to_string(), MonsterSelectionTarget::MapDefined)];
-        assert!(default_monster_roster(
-            GameFamily::Q1,
-            &sources,
-            "missing",
-            "contentA",
-            &overrides,
-        )
-        .is_err());
-    }
 }

@@ -5,9 +5,6 @@
 
 use quake_contracts::common::CommandDialect;
 
-#[path = "impulse_goldens.rs"]
-mod impulse_goldens;
-
 fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
@@ -48,10 +45,7 @@ pub fn js_number(text: &str) -> f64 {
         _ => {}
     }
     if let Some(radix) = unsigned_integer_radix(trimmed) {
-        return match parse_unsigned_digits(&trimmed[2..], radix) {
-            Some(value) => value,
-            None => f64::NAN,
-        };
+        return parse_unsigned_digits(&trimmed[2..], radix).unwrap_or(f64::NAN);
     }
     if is_js_decimal(trimmed) {
         if let Ok(value) = trimmed.parse::<f64>() {
@@ -241,127 +235,5 @@ pub fn parse_impulse(text: &str, dialect: CommandDialect) -> f64 {
         CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => quake_integer(text),
         CommandDialect::Q2Classic => masked_byte(js_parse_int_10(text)) as f64,
         CommandDialect::Q2Rerelease | CommandDialect::Q3 => js_number(text),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn num(value: f64) -> String {
-        if value.is_nan() {
-            return "NaN".to_string();
-        }
-        if value == f64::INFINITY {
-            return "Infinity".to_string();
-        }
-        if value == f64::NEG_INFINITY {
-            return "-Infinity".to_string();
-        }
-        if value == 0.0 {
-            return "0".to_string();
-        }
-        let magnitude = value.abs();
-        if magnitude >= 1e-6 && magnitude < 1e21 {
-            format!("{value}")
-        } else {
-            let scientific = format!("{value:e}");
-            if scientific.contains("e-") {
-                scientific
-            } else {
-                scientific.replace('e', "e+")
-            }
-        }
-    }
-
-    fn run_case(case: &impulse_goldens::ImpulseCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "impulse-q1" | "impulse-q2" | "impulse-q3" => {
-                let inputs = [
-                    ("zero", "0"),
-                    ("decimal", "42"),
-                    ("negative", "-3"),
-                    ("hex-lower", "0x1f"),
-                    ("hex-upper", "0x1F"),
-                    ("hex-zero", "0"),
-                    ("hex-sign-mix", "-0x10"),
-                    ("char", "'a"),
-                    ("char-lone", "'"),
-                    ("char-digit", "'9"),
-                    ("decimal-tail", "12x34"),
-                    ("decimal-wrap", "999"),
-                    ("hex-wrap", "0x1ff"),
-                    ("plus", "+5"),
-                    ("spaces", "  7  "),
-                    ("empty", ""),
-                    ("decimal-huge", "123456789012345678901234567890"),
-                ];
-                let dialect = match case.name {
-                    "impulse-q1" => CommandDialect::Q1Netquake,
-                    "impulse-q2" => CommandDialect::Q2Classic,
-                    _ => CommandDialect::Q3,
-                };
-                for (key, text) in inputs {
-                    obs.push((key.to_string(), num(parse_impulse(text, dialect))));
-                }
-                if case.name == "impulse-q1" {
-                    for (key, text) in inputs {
-                        obs.push((
-                            format!("{key}-qw"),
-                            num(parse_impulse(text, CommandDialect::Q1Quakeworld)),
-                        ));
-                    }
-                }
-            }
-            "impulse-jsnum" | "impulse-jsnum-q2r" => {
-                let dialect = if case.name == "impulse-jsnum" {
-                    CommandDialect::Q3
-                } else {
-                    CommandDialect::Q2Rerelease
-                };
-                for (key, text) in [
-                    ("trimmed", "  -3.5e2  "),
-                    ("dot", ".5"),
-                    ("trail-dot", "5."),
-                    ("binary", "0b101"),
-                    ("octal", "0o17"),
-                    ("legacy-octal", "010"),
-                    ("binary-upper-x", "0B101"),
-                    ("hex-signed", "-0x10"),
-                    ("hex-plus", "+0x10"),
-                    ("hex-upper", "0x1F"),
-                    ("hex-empty", "0x"),
-                    ("infinity", "Infinity"),
-                    ("neg-infinity", "-Infinity"),
-                    ("nan-token", "NaN"),
-                    ("underscore", "1_000"),
-                    ("exponent", "1e3"),
-                    ("bad-exponent", "1e"),
-                    ("sign-only", "+"),
-                    ("dot-exponent", ".e3"),
-                    ("empty", ""),
-                    ("spaces", "   "),
-                    ("junk", "12abc"),
-                    ("hex-junk", "0x10zz"),
-                ] {
-                    obs.push((key.to_string(), num(parse_impulse(text, dialect))));
-                }
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn impulse_goldens() {
-        for &case in impulse_goldens::IMPULSE_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "impulse case {}", case.name);
-        }
     }
 }

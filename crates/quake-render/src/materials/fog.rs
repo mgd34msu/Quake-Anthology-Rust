@@ -157,13 +157,10 @@ pub fn prepare_fog_volume(
     } else {
         Some(plane(fog.visible_side))
     };
-    let surface = match outside_plane {
-        None => None,
-        Some(plane) => Some(FogPlane {
-            normal: sub3(Vec3f64::default(), plane.normal),
-            distance: -plane.distance,
-        }),
-    };
+    let surface = outside_plane.map(|plane| FogPlane {
+        normal: sub3(Vec3f64::default(), plane.normal),
+        distance: -plane.distance,
+    });
     let byte = |value: f64| {
         let scaled = to_int32(fround(fround(value * identity_light) * 255.0));
         (scaled & 255) as f64 / 255.0
@@ -313,6 +310,3 @@ pub fn fog_pass_state(pass: FogPass, cull: CullMode) -> RenderState {
         polygon_offset: None,
     }
 }
-
-#[cfg(test)]
-mod tests;

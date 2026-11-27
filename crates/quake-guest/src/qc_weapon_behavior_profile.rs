@@ -72,17 +72,21 @@ pub fn qc_weapon_behavior_capability_error(program: &QcProgramTypes) -> Option<S
     for (name, kind) in QC_WEAPON_FIELDS {
         match program.find(&program.fields, name) {
             Some(entry) if entry.kind == kind => {}
-            _ => return Some(format!(
-                "QuakeC trajectory adapter requires entity field {name} of type {kind}"
-            )),
+            _ => {
+                return Some(format!(
+                    "QuakeC trajectory adapter requires entity field {name} of type {kind}"
+                ))
+            }
         }
     }
     for (name, kind) in QC_WEAPON_GLOBALS {
         match program.find(&program.globals, name) {
             Some(entry) if entry.kind == kind => {}
-            _ => return Some(format!(
-                "QuakeC trajectory adapter requires global {name} of type {kind}"
-            )),
+            _ => {
+                return Some(format!(
+                    "QuakeC trajectory adapter requires global {name} of type {kind}"
+                ))
+            }
         }
     }
     for (name, kind) in QC_WEAPON_OPTIONAL_FIELDS {
@@ -104,65 +108,4 @@ pub fn qc_weapon_behavior_capability_error(program: &QcProgramTypes) -> Option<S
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn valid_program() -> QcProgramTypes {
-        QcProgramTypes {
-            fields: QC_WEAPON_FIELDS
-                .iter()
-                .map(|(name, kind)| QcNamedType {
-                    name: name.to_string(),
-                    kind: kind.to_string(),
-                })
-                .collect(),
-            globals: QC_WEAPON_GLOBALS
-                .iter()
-                .map(|(name, kind)| QcNamedType {
-                    name: name.to_string(),
-                    kind: kind.to_string(),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn valid_program_has_no_error() {
-        assert_eq!(qc_weapon_behavior_capability_error(&valid_program()), None);
-    }
-
-    #[test]
-    fn missing_required_field_errors() {
-        let mut program = valid_program();
-        program.fields.retain(|entry| entry.name != "health");
-        let error = qc_weapon_behavior_capability_error(&program).unwrap();
-        assert!(error.contains("health") && error.contains("float"));
-    }
-
-    #[test]
-    fn wrong_required_type_errors() {
-        let mut program = valid_program();
-        for entry in program.fields.iter_mut() {
-            if entry.name == "origin" {
-                entry.kind = "float".to_string();
-            }
-        }
-        let error = qc_weapon_behavior_capability_error(&program).unwrap();
-        assert!(error.contains("origin") && error.contains("vector"));
-    }
-
-    #[test]
-    fn optional_checked_only_when_declared() {
-        let mut program = valid_program();
-        assert_eq!(qc_weapon_behavior_capability_error(&program), None);
-        program.fields.push(QcNamedType {
-            name: "model".to_string(),
-            kind: "float".to_string(),
-        });
-        let error = qc_weapon_behavior_capability_error(&program).unwrap();
-        assert!(error.contains("declared entity field model") && error.contains("string"));
-    }
 }

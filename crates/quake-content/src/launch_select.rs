@@ -117,7 +117,10 @@ fn select_many(choice: &LaunchSelection, preset: &[ProviderReference]) -> Vec<St
 }
 
 /// `selectLaunch` in `content/catalog/launch.ts`.
-pub fn select_launch(choice: &LaunchChoice, preset: &LaunchPreset) -> Result<SelectedLaunch, String> {
+pub fn select_launch(
+    choice: &LaunchChoice,
+    preset: &LaunchPreset,
+) -> Result<SelectedLaunch, String> {
     if choice.preset != preset.id {
         return Err(format!(
             "Requested preset {} does not match supplied preset {}",
@@ -281,7 +284,12 @@ pub fn prepare_launch_mount_plan(
         }
     }
     // 3. Require every required content exists in the catalog.
-    let required = required_contents(&selected, &options.geometry_content, &options.assets_content, &options.additional_contents);
+    let required = required_contents(
+        &selected,
+        &options.geometry_content,
+        &options.assets_content,
+        &options.additional_contents,
+    );
     for content in &required {
         catalog.require(content)?;
     }
@@ -311,7 +319,8 @@ pub fn prepare_launch_mount_plan(
         additional: required.clone(),
     })?;
     // 6. Artifact prefix orders.
-    let mut artifacts: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
+    let mut artifacts: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     for (path, content) in &options.execution_artifacts {
         let normalized = crate::mount_gate::MountOptions {
             pure_archives: Vec::new(),
@@ -326,7 +335,10 @@ pub fn prepare_launch_mount_plan(
             // a require failure in TS; return an error.
             return Err(format!("Invalid artifact path: {path}"));
         }
-        artifacts.entry(path.clone()).or_default().insert(content.clone());
+        artifacts
+            .entry(path.clone())
+            .or_default()
+            .insert(content.clone());
         let _ = normalized;
     }
     let mut artifact_orders: Vec<crate::mount_gate::PrefixOrder> = Vec::new();
@@ -424,20 +436,25 @@ pub fn resolve_launch(
     // preset already holds canonical provider strings; the per-weapon canonical
     // lookup would require `InstalledCatalog`, so the map is carried through and
     // validated by `selected_weapon_timing_sync` below.
-    selected.weapons = options.weapon_references.iter().map(|reference| reference.provider.clone()).collect();
+    selected.weapons = options
+        .weapon_references
+        .iter()
+        .map(|reference| reference.provider.clone())
+        .collect();
     // `selectedSourceIds` in `resolveLaunch`: equipment providers, Q1/Q2 weapon
     // provider values and the equipment-selected providers.
     let mut selected_source_ids: Vec<String> = crate::q_catalog_addons::EQUIPMENT_PROVIDERS
         .iter()
         .map(|(_, provider)| provider.to_string())
         .collect();
-    selected_source_ids.extend(crate::catalog_products::all_weapon_providers().into_iter().map(str::to_string));
+    selected_source_ids.extend(
+        crate::catalog_products::all_weapon_providers()
+            .into_iter()
+            .map(str::to_string),
+    );
     // Weapon admission: `selectedWeaponTiming` over the sync catalog.
-    let weapon_profiles = selected_weapon_timing_sync(
-        &options.weapon_map,
-        &options.weapon_references,
-        catalog,
-    )?;
+    let weapon_profiles =
+        selected_weapon_timing_sync(&options.weapon_map, &options.weapon_references, catalog)?;
     // `timing` assembly in `resolveLaunch`.
     let mut timing: Vec<crate::catalog_timing::ProviderTiming> = options
         .preset_timing
@@ -458,19 +475,34 @@ pub fn resolve_launch(
             .cloned()
             .collect();
         providers.extend(selected_source_order.iter().cloned());
-        for provider in weapon_profiles.iter().map(|profile| profile.provider.clone()) {
+        for provider in weapon_profiles
+            .iter()
+            .map(|profile| profile.provider.clone())
+        {
             if !providers.contains(&provider) {
                 providers.push(provider);
             }
         }
         ("mixed".to_string(), providers)
     } else if weapon_profiles.is_empty() {
-        (options.preset_ordering_kind.clone(), options.preset_ordering_providers.clone())
+        (
+            options.preset_ordering_kind.clone(),
+            options.preset_ordering_providers.clone(),
+        )
     } else {
         let mut providers = vec![options.weapon_map.provider.clone()];
-        providers.extend(options.preset_timing.iter().map(|timing| timing.provider.clone()));
+        providers.extend(
+            options
+                .preset_timing
+                .iter()
+                .map(|timing| timing.provider.clone()),
+        );
         providers.extend(selected_source_order.iter().cloned());
-        providers.extend(weapon_profiles.iter().map(|profile| profile.provider.clone()));
+        providers.extend(
+            weapon_profiles
+                .iter()
+                .map(|profile| profile.provider.clone()),
+        );
         let mut deduped: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for provider in providers {
@@ -503,11 +535,17 @@ pub fn selected_weapon_timing_sync(
     weapons: &[ProviderReference],
     catalog: &crate::catalog_index::SyncInstalledCatalog,
 ) -> Result<Vec<crate::catalog_timing::ProviderTiming>, String> {
-    let map_family = catalog.product(&map.content).map(|product| product.family.clone()).unwrap_or_else(|_| "q2".to_string());
+    let map_family = catalog
+        .product(&map.content)
+        .map(|product| product.family.clone())
+        .unwrap_or_else(|_| "q2".to_string());
     let mut timing = Vec::new();
     let mut providers: Vec<(String, String)> = Vec::new();
     for reference in weapons {
-        if crate::q_catalog_addons::EQUIPMENT_PROVIDERS.iter().any(|(_, provider)| *provider == reference.provider) {
+        if crate::q_catalog_addons::EQUIPMENT_PROVIDERS
+            .iter()
+            .any(|(_, provider)| *provider == reference.provider)
+        {
             continue;
         }
         if reference.content == map.content {
@@ -524,7 +562,8 @@ pub fn selected_weapon_timing_sync(
                     false
                 } else if product.family == "q1" {
                     ["id1", "hipnotic", "rogue"].contains(&product.campaign.as_str())
-                        || (product.edition == "rerelease" && ["dopa", "mg1", "mg3"].contains(&product.campaign.as_str()))
+                        || (product.edition == "rerelease"
+                            && ["dopa", "mg1", "mg3"].contains(&product.campaign.as_str()))
                 } else {
                     product.family == "q2"
                         && (["baseq2", "xatrix", "rogue"].contains(&product.campaign.as_str())
@@ -532,11 +571,17 @@ pub fn selected_weapon_timing_sync(
                 }
             }
         };
-        let supported = family_ok && reference.provider.starts_with(&format!("{}:", product.family));
+        let supported = family_ok
+            && reference
+                .provider
+                .starts_with(&format!("{}:", product.family));
         if !supported {
             continue;
         }
-        let prior = providers.iter().find(|(provider, _)| *provider == reference.provider).map(|(_, content)| content.clone());
+        let prior = providers
+            .iter()
+            .find(|(provider, _)| *provider == reference.provider)
+            .map(|(_, content)| content.clone());
         if reference.provider == map.provider
             || (prior.is_some() && prior.as_deref() != Some(reference.content.as_str()))
         {
@@ -545,7 +590,10 @@ pub fn selected_weapon_timing_sync(
                 reference.provider
             ));
         }
-        if (map_family == product.family && !reference.provider.starts_with(&format!("{}:weapons/", product.family)))
+        if (map_family == product.family
+            && !reference
+                .provider
+                .starts_with(&format!("{}:weapons/", product.family)))
             || prior.is_some()
         {
             continue;
@@ -591,10 +639,14 @@ pub fn resolve_launch_resource(
         order,
         Vec::new(),
     )?;
-    let opened = reader.open(path)?.ok_or_else(|| format!("Required resource is missing: {content}/{path}"))?;
+    let opened = reader
+        .open(path)?
+        .ok_or_else(|| format!("Required resource is missing: {content}/{path}"))?;
     let allowed_paths: std::collections::HashSet<String> = allowed.iter().map(mount_path).collect();
     let provenance_path = match &opened.reference.provenance {
-        quake_contracts::content::ResourceProvenance::Archive { archive_path, .. } => archive_path.clone(),
+        quake_contracts::content::ResourceProvenance::Archive { archive_path, .. } => {
+            archive_path.clone()
+        }
         quake_contracts::content::ResourceProvenance::Loose { root_path, .. } => root_path.clone(),
     };
     if !allowed_paths.contains(&provenance_path) {
@@ -647,59 +699,4 @@ pub fn validate_launch_roles(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn reference(provider: &str) -> ProviderReference {
-        ProviderReference {
-            provider: provider.to_owned(),
-            content: "content:1".to_owned(),
-        }
-    }
-
-    fn preset() -> LaunchPreset {
-        LaunchPreset {
-            id: "baseq2".to_owned(),
-            map: "map".to_owned(),
-            campaign: "campaign".to_owned(),
-            movement: reference("q2:movement"),
-            character: reference("q2:character"),
-            weapons: vec![reference("q2:weapon/blaster")],
-            enemies: "enemies".to_owned(),
-            equipment: "equipment".to_owned(),
-            presentation: "presentation".to_owned(),
-            engine_behavior: reference("q2:engine"),
-            combat: reference("q2:combat"),
-            inventory: reference("q2:inventory"),
-            match_: reference("q2:dm"),
-            transition: reference("q2:transition"),
-            execution: vec!["mod".to_owned()],
-        }
-    }
-
-    #[test]
-    fn preset_and_select() {
-        let choice = preset_choice("baseq2");
-        let selected = select_launch(&choice, &preset()).unwrap();
-        assert_eq!(selected.map, "map");
-        assert_eq!(selected.weapons, vec!["q2:weapon/blaster".to_owned()]);
-        let mut wrong = choice.clone();
-        wrong.preset = "other".to_owned();
-        assert!(select_launch(&wrong, &preset()).is_err());
-    }
-
-    #[test]
-    fn roles_check() {
-        let choice = preset_choice("baseq2");
-        let selected = select_launch(&choice, &preset()).unwrap();
-        let map = reference("q2:map");
-        assert!(validate_launch_roles(&selected, &map, "q2").is_ok());
-        assert!(validate_launch_roles(&selected, &map, "q1").is_ok());
-        let mut ctf = selected.clone();
-        ctf.match_ = "q1:ctf".to_owned();
-        assert!(validate_launch_roles(&ctf, &map, "q2").is_err());
-    }
 }

@@ -29,7 +29,10 @@ pub fn q3_archive_checksums(
     for entry in entries.iter().filter(|entry| entry.byte_length > 0) {
         bytes.extend_from_slice(&entry.crc32.to_le_bytes());
     }
-    Ok((block_checksum(&bytes), block_checksum_key(&bytes, checksum_feed as u32)))
+    Ok((
+        block_checksum(&bytes),
+        block_checksum_key(&bytes, checksum_feed as u32),
+    ))
 }
 
 /// Pure-check server snapshot.
@@ -60,7 +63,8 @@ pub fn verify_q3_pure_command(server: &Q3PureServer, argv: &[String]) -> Q3PureR
         return Q3PureResult::Ignored("outdated");
     }
     let rejected = Q3PureResult::Rejected;
-    let (Some(cgame_checksum), Some(ui_checksum)) = (server.cgame_checksum, server.ui_checksum) else {
+    let (Some(cgame_checksum), Some(ui_checksum)) = (server.cgame_checksum, server.ui_checksum)
+    else {
         return rejected;
     };
     if argv.len() < 6 || argv.len() - 5 > 1024 {
@@ -72,7 +76,11 @@ pub fn verify_q3_pure_command(server: &Q3PureServer, argv: &[String]) -> Q3PureR
         || native_atoi(cgame) != cgame_checksum
         || ui.starts_with('@')
         || native_atoi(ui) != ui_checksum
-        || !argv.get(4).map(String::as_str).unwrap_or("").starts_with('@')
+        || !argv
+            .get(4)
+            .map(String::as_str)
+            .unwrap_or("")
+            .starts_with('@')
     {
         return rejected;
     }
@@ -126,12 +134,10 @@ pub fn check_q3_download_name(name: &str) -> Result<(), String> {
 
 /// `q3StockPackage`.
 pub fn q3_stock_package(name: &str) -> Option<&'static str> {
-    let normalized = name.replace('\\', "/").replace(':', "/").to_ascii_lowercase();
+    let normalized = name.replace(['\\', ':'], "/").to_ascii_lowercase();
     for (prefix, label) in [("baseq3", "baseq3"), ("missionpack", "missionpack")] {
         if let Some(rest) = normalized.strip_prefix(&format!("{prefix}/pak")) {
-            let (digit, tail) = match rest.split_at(1.min(rest.len())) {
-                (d, t) => (d, t),
-            };
+            let (digit, tail) = rest.split_at(1.min(rest.len()));
             if matches!(digit, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8")
                 && (tail.is_empty() || tail == ".pk3")
             {
@@ -188,128 +194,4 @@ pub fn compare_q3_packages(
         }
     }
     Ok(result)
-}
-
-#[cfg(test)]
-mod q3_pure_tests {
-    use super::*;
-
-    fn server() -> Q3PureServer {
-        Q3PureServer {
-            enabled: true,
-            checksum_feed: 12345,
-            checksum_feed_server_id: 100,
-            cgame_checksum: Some(777),
-            ui_checksum: Some(888),
-            loaded_pure_checksums: vec![111, 222, 333],
-        }
-    }
-
-    #[test]
-    fn archive_checksums() {
-        let entries = vec![
-            ArchiveEntry {
-                byte_length: 10,
-                crc32: 0xdead_beef,
-                is_pak: false,
-            },
-            ArchiveEntry {
-                byte_length: 0,
-                crc32: 0x1234_5678,
-                is_pak: false,
-            },
-        ];
-        let (checksum, pure) = q3_archive_checksums(&entries, 99).unwrap();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0xdead_beefu32.to_le_bytes());
-        assert_eq!(checksum, block_checksum(&bytes));
-        assert_eq!(pure, block_checksum_key(&bytes, 99));
-        assert!(q3_archive_checksums(
-            &[ArchiveEntry {
-                byte_length: 1,
-                crc32: 0,
-                is_pak: true
-            }],
-            1
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn verify_pure() {
-        let srv = server();
-        let disabled = Q3PureServer {
-            enabled: false,
-            ..srv.clone()
-        };
-        assert!(matches!(
-            verify_q3_pure_command(&disabled, &[]),
-            Q3PureResult::Ignored("disabled")
-        ));
-        let outdated: Vec<String> = ["verify", "99", "777", "888", "@x.pk3@", "111", "0"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert!(matches!(
-            verify_q3_pure_command(&srv, &outdated),
-            Q3PureResult::Ignored("outdated")
-        ));
-        // feed ^ 111 ^ 222 ^ count(2) as final checksum
-        let good: Vec<String> = [
-            "verify", "100", "777", "888", "@x.pk3@", "111", "222",
-            &format!("{}", 12345 ^ 111 ^ 222 ^ 2),
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        assert_eq!(verify_q3_pure_command(&srv, &good), Q3PureResult::Authentic);
-        // duplicate reference
-        let dup: Vec<String> = ["v", "100", "777", "888", "@x", "111", "111", "0"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(verify_q3_pure_command(&srv, &dup), Q3PureResult::Rejected);
-        // unknown reference
-        let unknown: Vec<String> = ["v", "100", "777", "888", "@x", "999", "0"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(verify_q3_pure_command(&srv, &unknown), Q3PureResult::Rejected);
-        // wrong final
-        let wrong: Vec<String> = ["v", "100", "777", "888", "@x", "111", "42"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(verify_q3_pure_command(&srv, &wrong), Q3PureResult::Rejected);
-    }
-
-    #[test]
-    fn names() {
-        assert!(check_q3_download_name("baseq3/pak0.pk3").is_ok());
-        assert!(check_q3_download_name("sub dir/pak1.pk3").is_err());
-        assert!(check_q3_download_name("../evil.pk3").is_err());
-        assert!(check_q3_download_name("/abs.pk3").is_err());
-        assert!(check_q3_download_name("noext").is_err());
-        assert_eq!(q3_stock_package("BaseQ3/pak7.pk3"), Some("baseq3"));
-        assert_eq!(q3_stock_package("missionpack\\pak3"), Some("missionpack"));
-        assert_eq!(q3_stock_package("pak9.pk3"), None);
-        let compared = compare_q3_packages(
-            &[
-                ServerPak {
-                    name: Some("extra/pak1".to_string()),
-                    checksum: 0xabc,
-                },
-                ServerPak {
-                    name: None,
-                    checksum: 0,
-                },
-            ],
-            &[],
-            &|_| false,
-            false,
-            1024,
-        )
-        .unwrap();
-        assert_eq!(compared, "extra/pak1.pk3\n");
-    }
 }

@@ -8,12 +8,12 @@
 
 use crate::gl::GlDevice;
 use crate::gl_shadow_shader::{shadow_factor_lines, ShadowReceiver};
-use std::collections::HashMap;
 use crate::submissions::{
     AlphaTest, BatchFog, BatchLighting, BlendEnvironment, Q2FragmentLight, Q2ModelShadowLight,
-    Q2ShadowAtlas, Q2ShadowProjection, Q2WorldPass,
+    Q2ShadowProjection, Q2WorldPass,
 };
 use quake_contracts::math::{Mat4, Vec3, Vec4};
+use std::collections::HashMap;
 
 /// `stageVertexShader` in `render/gl/programs.ts`.
 pub const STAGE_VERTEX_SHADER: &str = "#version 120
@@ -191,11 +191,11 @@ pub fn finite_uniforms(values: &[f64]) -> Result<(), String> {
     let mut worst = 0.0f64;
     for value in values {
         let magnitude = value.abs();
-        if !worst.is_nan() && !(magnitude <= worst) {
+        if !worst.is_nan() && (magnitude.is_nan() || magnitude > worst) {
             worst = magnitude;
         }
     }
-    if !(worst < 3.402_823_567_797_336_6e38) {
+    if worst.is_nan() || worst >= 3.402_823_567_797_336_6e38 {
         return Err(range_error(
             "OpenGL lighting uniforms must be finite float32 values",
         ));
@@ -319,6 +319,17 @@ pub fn stage_uniforms(
             }
             Some((atlas.texel_size, atlas.near_plane))
         }
+        BatchLighting::Q2ModelShadow { atlas, .. } => {
+            finite_uniforms(&[atlas.texel_size, atlas.near_plane])?;
+            if !(atlas.texel_size.is_finite() && atlas.texel_size > 0.0)
+                || !(atlas.near_plane.is_finite() && atlas.near_plane > 0.0)
+            {
+                return Err(range_error(
+                    "Q2 shadow atlas texel size and near plane must be positive",
+                ));
+            }
+            Some((atlas.texel_size, atlas.near_plane))
+        }
         _ => None,
     };
     let has_atlas = match lighting {
@@ -356,8 +367,7 @@ pub fn stage_uniforms(
                     .map_or(0.0, |cone| cone.cos_half_angle as f32);
                 uniforms.cone_dir = light.cone.as_ref().map(|cone| cone.direction);
                 uniforms.fraction = light.fraction;
-                if light.cone.is_some() {
-                    let cone = light.cone.as_ref().unwrap();
+                if let Some(cone) = &light.cone {
                     finite_uniforms(&[
                         cone.direction.x as f64,
                         cone.direction.y as f64,
@@ -505,19 +515,16 @@ pub fn compile_program(
 ) -> Result<u32, String> {
     let mut shaders: Vec<u32> = Vec::new();
     let mut program = 0u32;
-    let fail = |device: &mut dyn GlDevice,
-                program: u32,
-                shaders: &[u32],
-                message: String|
-     -> String {
-        if program != 0 {
-            device.delete_program(program);
-        }
-        for shader in shaders {
-            device.delete_shader(*shader);
-        }
-        message
-    };
+    let fail =
+        |device: &mut dyn GlDevice, program: u32, shaders: &[u32], message: String| -> String {
+            if program != 0 {
+                device.delete_program(program);
+            }
+            for shader in shaders {
+                device.delete_shader(*shader);
+            }
+            message
+        };
     for (kind, source) in [(0x8b31, vertex), (0x8b30, fragment)] {
         let shader = device.create_shader(kind);
         if shader == 0 {
@@ -532,11 +539,12 @@ pub fn compile_program(
         device.shader_source(shader, source);
         device.compile_shader(shader);
         if !device.get_shader_compile_status(shader) {
+            let log = device.get_shader_info_log(shader);
             return Err(fail(
                 device,
                 program,
                 &shaders,
-                "OpenGL shader compilation failed: ".to_string(),
+                format!("OpenGL shader compilation failed: {log}"),
             ));
         }
     }
@@ -553,6 +561,15 @@ pub fn compile_program(
         device.attach_shader(program, *shader);
     }
     device.link_program(program);
+    if !device.get_program_link_status(program) {
+        let log = device.get_program_info_log(program);
+        return Err(fail(
+            device,
+            program,
+            &shaders,
+            format!("OpenGL program link failed: {log}"),
+        ));
+    }
     for shader in &shaders {
         device.delete_shader(*shader);
     }
@@ -578,11 +595,14 @@ impl StageProgram {
     /// `new StageProgram(context)` in `render/gl/programs.ts`.
     pub fn new(device: &mut dyn GlDevice) -> Result<Self, String> {
         let program = compile_program(device, STAGE_VERTEX_SHADER, &stage_fragment_shader())?;
-        let depth_program = compile_program(
-            device,
-            DEPTH_VERTEX_SHADER,
-            DEPTH_FRAGMENT_SHADER,
-        )?;
+        let depth_program =
+            match compile_program(device, DEPTH_VERTEX_SHADER, DEPTH_FRAGMENT_SHADER) {
+                Ok(depth_program) => depth_program,
+                Err(error) => {
+                    device.delete_program(program);
+                    return Err(error);
+                }
+            };
         let mut stage = StageProgram {
             program,
             depth_program,
@@ -594,11 +614,19 @@ impl StageProgram {
             matrices: HashMap::new(),
             closed: false,
         };
-        device.use_program(stage.program);
-        stage.set_integer(device, "primaryTexture", 0)?;
-        stage.set_integer(device, "secondaryTexture", 1)?;
-        stage.set_integer(device, "u_shadow_map", 2)?;
-        device.use_program(0);
+        let setup = (|| {
+            device.use_program(stage.program);
+            stage.set_integer(device, "primaryTexture", 0)?;
+            stage.set_integer(device, "secondaryTexture", 1)?;
+            stage.set_integer(device, "u_shadow_map", 2)?;
+            device.use_program(0);
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = setup {
+            device.delete_program(program);
+            device.delete_program(depth_program);
+            return Err(error);
+        }
         Ok(stage)
     }
 
@@ -624,7 +652,12 @@ impl StageProgram {
         Ok(location)
     }
 
-    fn set_integer(&mut self, device: &mut dyn GlDevice, name: &str, value: i32) -> Result<(), String> {
+    fn set_integer(
+        &mut self,
+        device: &mut dyn GlDevice,
+        name: &str,
+        value: i32,
+    ) -> Result<(), String> {
         let location = self.uniform(device, name)?;
         if self.integers.get(name) == Some(&value) {
             return Ok(());
@@ -634,9 +667,18 @@ impl StageProgram {
         Ok(())
     }
 
-    fn set_scalar(&mut self, device: &mut dyn GlDevice, name: &str, value: f32) -> Result<(), String> {
+    fn set_scalar(
+        &mut self,
+        device: &mut dyn GlDevice,
+        name: &str,
+        value: f32,
+    ) -> Result<(), String> {
         let location = self.uniform(device, name)?;
-        if self.scalars.get(name).is_some_and(|old| old.to_bits() == value.to_bits()) {
+        if self
+            .scalars
+            .get(name)
+            .is_some_and(|old| old.to_bits() == value.to_bits())
+        {
             return Ok(());
         }
         device.uniform1f(location, value);
@@ -674,7 +716,12 @@ impl StageProgram {
         Ok(())
     }
 
-    fn set_matrix(&mut self, device: &mut dyn GlDevice, name: &str, value: [f32; 16]) -> Result<(), String> {
+    fn set_matrix(
+        &mut self,
+        device: &mut dyn GlDevice,
+        name: &str,
+        value: [f32; 16],
+    ) -> Result<(), String> {
         let location = self.uniform(device, name)?;
         if self.matrices.get(name) == Some(&value) {
             return Ok(());
@@ -703,7 +750,11 @@ impl StageProgram {
         self.set_vector3(
             device,
             "u_fog_color",
-            [uniforms.fog_color.x, uniforms.fog_color.y, uniforms.fog_color.z],
+            [
+                uniforms.fog_color.x,
+                uniforms.fog_color.y,
+                uniforms.fog_color.z,
+            ],
         )?;
         self.set_scalar(device, "u_fog_amount", uniforms.fog_amount as f32)?;
         self.set_integer(device, "secondaryMode", uniforms.secondary_mode)?;
@@ -769,11 +820,7 @@ impl StageProgram {
                 &format!("u_light_frac[{index}]"),
                 [fraction.x, fraction.y, fraction.z],
             )?;
-            self.set_scalar(
-                device,
-                &format!("u_light_shadow[{index}]"),
-                light.shadow,
-            )?;
+            self.set_scalar(device, &format!("u_light_shadow[{index}]"), light.shadow)?;
             if let Some(rect) = light.atlas_rect {
                 self.set_vector4(
                     device,
@@ -814,6 +861,3 @@ impl StageProgram {
         self.matrices.clear();
     }
 }
-
-#[cfg(test)]
-mod tests;

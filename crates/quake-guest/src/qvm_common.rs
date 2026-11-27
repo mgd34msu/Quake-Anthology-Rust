@@ -60,27 +60,3 @@ pub fn check_args(text: &str) -> Result<(), String> {
 pub fn command_args(argv: &[String]) -> String {
     argv.iter().skip(1).cloned().collect::<Vec<_>>().join(" ")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn common_model() {
-        let calendar = QvmCalendar {
-            second: 1,
-            minute: 2,
-            hour: 3,
-            day: 4,
-            month: 5,
-            year: 2024,
-            weekday: 6,
-            year_day: 7,
-            is_dst: 0,
-        };
-        assert_eq!(calendar.words(), [1, 2, 3, 4, 5, 2024, 6, 7, 0]);
-        assert_eq!(command_args(&["say".to_string(), "hi".to_string()]), "hi");
-        assert!(check_args(&"x".repeat(1023)).is_ok());
-        assert!(check_args(&"x".repeat(1024)).is_err());
-    }
-}

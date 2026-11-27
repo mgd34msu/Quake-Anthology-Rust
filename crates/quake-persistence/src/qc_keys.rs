@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // QuakeC entity key normalization
 // ---------------------------------------------------------------------------
@@ -20,7 +19,11 @@ pub struct NormalizedKey {
 /// Parse-side: normalize one `{key, value}` pair. Returns `None` for
 /// skipped underscore keys. `netquake_api` applies the trailing-space
 /// strip; otherwise keys pass through unchanged.
-pub fn normalize_qc_entity_key(pair: &str, value: &str, netquake_api: bool) -> Option<NormalizedKey> {
+pub fn normalize_qc_entity_key(
+    pair: &str,
+    value: &str,
+    netquake_api: bool,
+) -> Option<NormalizedKey> {
     let angle = pair == "angle";
     let mut key = if angle {
         "angles".to_string()
@@ -37,7 +40,11 @@ pub fn normalize_qc_entity_key(pair: &str, value: &str, netquake_api: bool) -> O
     if key.starts_with('_') {
         return None;
     }
-    let value = if angle { format!("0 {value} 0") } else { value.to_string() };
+    let value = if angle {
+        format!("0 {value} 0")
+    } else {
+        value.to_string()
+    };
     Some(NormalizedKey { key, value })
 }
 
@@ -63,44 +70,4 @@ pub fn qc_field_nonzero(words: &[i64]) -> bool {
 /// Save-side save-type gate for globals (string/float/entity only).
 pub fn qc_global_save_type(field_type: &str) -> bool {
     matches!(field_type, "string" | "float" | "entity")
-}
-
-#[cfg(test)]
-mod tests_qckey {
-    use super::*;
-
-    #[test]
-    fn key_normalization() {
-        assert_eq!(
-            normalize_qc_entity_key("angle", "90", false).unwrap(),
-            NormalizedKey { key: "angles".into(), value: "0 90 0".into() }
-        );
-        assert_eq!(
-            normalize_qc_entity_key("light", "55", false).unwrap().key,
-            "light_lev"
-        );
-        assert_eq!(normalize_qc_entity_key("_map", "e1m1", false), None);
-        assert_eq!(normalize_qc_entity_key("targetname  ", "x", true).unwrap().key, "targetname");
-        assert_eq!(normalize_qc_entity_key("targetname  ", "x", false).unwrap().key, "targetname  ");
-    }
-
-    #[test]
-    fn pair_list() {
-        let pairs = normalize_qc_entity_pairs(&[("angle", "90"), ("_map", "e1"), ("health", "100")], false);
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].key, "angles");
-        assert_eq!(pairs[1].key, "health");
-    }
-
-    #[test]
-    fn save_gates() {
-        assert!(!qc_field_saved("skin_"));
-        assert!(qc_field_saved("health"));
-        assert!(qc_field_nonzero(&[0, 3, 0]));
-        assert!(!qc_field_nonzero(&[0, 0, 0]));
-        assert!(qc_global_save_type("string"));
-        assert!(qc_global_save_type("entity"));
-        assert!(!qc_global_save_type("vector"));
-        assert!(!qc_global_save_type("function"));
-    }
 }

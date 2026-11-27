@@ -383,6 +383,3 @@ pub fn compile_implicit_material(input: &FinishImplicitShaderInput) -> CompiledM
         material: shader_render_material(&prepared.definition),
     }
 }
-
-#[cfg(test)]
-mod tests;

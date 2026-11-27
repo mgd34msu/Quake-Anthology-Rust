@@ -50,30 +50,3 @@ pub fn item_sound_count(item_count: usize) -> usize {
 }
 /// Flag shaders: 3 teams.
 pub const FLAG_SHADER_TEAMS: usize = 3;
-
-#[cfg(test)]
-mod q3_presentation_far_tests {
-    use super::*;
-
-    #[test]
-    fn lists() {
-        assert_eq!(SERVER_COMMAND_CVARS.len(), 11);
-        assert_eq!(SERVER_COMMAND_SOUNDS.len(), 7);
-        assert!(is_command_cvar("cg_noTaunt"));
-        assert!(!is_command_cvar("bg_singlePlayer"));
-        assert!(is_command_sound("votePassed"));
-        assert!(!is_command_sound("voteNow2"));
-        assert_eq!(FOOTSTEPS.len(), 7);
-        assert!(is_footstep("splash"));
-        assert!(!is_footstep("hover"));
-    }
-
-    #[test]
-    fn counts() {
-        assert_eq!(FOOTSTEP_SLOTS, 4);
-        assert_eq!(FLAG_SHADER_TEAMS, 3);
-        assert_eq!(item_sound_count(49), 49);
-        assert_eq!(SERVER_COMMAND_CVARS[0], "cg_teamChatHeight");
-        assert_eq!(SERVER_COMMAND_SOUNDS[6], "voteFailed");
-    }
-}

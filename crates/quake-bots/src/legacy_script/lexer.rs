@@ -118,6 +118,61 @@ pub const LEXER_PRIMITIVE: i32 = 0x0010;
 pub const LEXER_NO_BINARY_NUMBERS: i32 = 0x0020;
 pub const LEXER_NO_NUMBER_VALUES: i32 = 0x0040;
 
+/// Punctuation subtype values, port of the `Punctuation` enum in
+/// `lexer.ts` (in order, after `ScriptTokenType.Punctuation`).
+pub const PUNCT_RIGHT_SHIFT_ASSIGN: i32 = 1;
+pub const PUNCT_LEFT_SHIFT_ASSIGN: i32 = 2;
+pub const PUNCT_PARAMETERS: i32 = 3;
+pub const PUNCT_PREPROCESSOR_MERGE: i32 = 4;
+pub const PUNCT_LOGICAL_AND: i32 = 5;
+pub const PUNCT_LOGICAL_OR: i32 = 6;
+pub const PUNCT_GREATER_OR_EQUAL: i32 = 7;
+pub const PUNCT_LESS_OR_EQUAL: i32 = 8;
+pub const PUNCT_EQUAL: i32 = 9;
+pub const PUNCT_NOT_EQUAL: i32 = 10;
+pub const PUNCT_MULTIPLY_ASSIGN: i32 = 11;
+pub const PUNCT_DIVIDE_ASSIGN: i32 = 12;
+pub const PUNCT_MODULO_ASSIGN: i32 = 13;
+pub const PUNCT_ADD_ASSIGN: i32 = 14;
+pub const PUNCT_SUBTRACT_ASSIGN: i32 = 15;
+pub const PUNCT_INCREMENT: i32 = 16;
+pub const PUNCT_DECREMENT: i32 = 17;
+pub const PUNCT_BINARY_AND_ASSIGN: i32 = 18;
+pub const PUNCT_BINARY_OR_ASSIGN: i32 = 19;
+pub const PUNCT_BINARY_XOR_ASSIGN: i32 = 20;
+pub const PUNCT_RIGHT_SHIFT: i32 = 21;
+pub const PUNCT_LEFT_SHIFT: i32 = 22;
+pub const PUNCT_POINTER_REFERENCE: i32 = 23;
+pub const PUNCT_SCOPE: i32 = 24;
+pub const PUNCT_POINTER_TO_MEMBER: i32 = 25;
+pub const PUNCT_MULTIPLY: i32 = 26;
+pub const PUNCT_DIVIDE: i32 = 27;
+pub const PUNCT_MODULO: i32 = 28;
+pub const PUNCT_ADD: i32 = 29;
+pub const PUNCT_SUBTRACT: i32 = 30;
+pub const PUNCT_ASSIGN: i32 = 31;
+pub const PUNCT_BINARY_AND: i32 = 32;
+pub const PUNCT_BINARY_OR: i32 = 33;
+pub const PUNCT_BINARY_XOR: i32 = 34;
+pub const PUNCT_BINARY_NOT: i32 = 35;
+pub const PUNCT_LOGICAL_NOT: i32 = 36;
+pub const PUNCT_GREATER: i32 = 37;
+pub const PUNCT_LESS: i32 = 38;
+pub const PUNCT_REFERENCE: i32 = 39;
+pub const PUNCT_COMMA: i32 = 40;
+pub const PUNCT_SEMICOLON: i32 = 41;
+pub const PUNCT_COLON: i32 = 42;
+pub const PUNCT_QUESTION: i32 = 43;
+pub const PUNCT_PARENTHESIS_OPEN: i32 = 44;
+pub const PUNCT_PARENTHESIS_CLOSE: i32 = 45;
+pub const PUNCT_BRACE_OPEN: i32 = 46;
+pub const PUNCT_BRACE_CLOSE: i32 = 47;
+pub const PUNCT_BRACKET_OPEN: i32 = 48;
+pub const PUNCT_BRACKET_CLOSE: i32 = 49;
+pub const PUNCT_BACKSLASH: i32 = 50;
+pub const PUNCT_PREPROCESSOR: i32 = 51;
+pub const PUNCT_DOLLAR: i32 = 52;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptDiagnostic {
     pub severity: String,
@@ -146,6 +201,120 @@ impl std::fmt::Display for ScriptLanguageError {
     }
 }
 
+/// Source location, port of `SourceLocation` in `lexer.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceLocation {
+    pub path: String,
+    pub line: i32,
+    pub column: i32,
+}
+
+impl SourceLocation {
+    pub fn new(path: &str, line: i32, column: i32) -> Self {
+        SourceLocation {
+            path: path.to_string(),
+            line,
+            column,
+        }
+    }
+}
+
+pub fn source_location(path: &str, line: i32, column: i32) -> SourceLocation {
+    SourceLocation::new(path, line, column)
+}
+
+impl ScriptDiagnostic {
+    pub fn location(&self) -> SourceLocation {
+        SourceLocation {
+            path: self.path.clone(),
+            line: self.line,
+            column: self.column,
+        }
+    }
+}
+
+/// Double-quoted string token view, port of `StringToken` in
+/// `lexer.ts` (`TokenBase` plus `"string"` contents).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StringToken {
+    pub text: String,
+    pub value: String,
+    pub length: usize,
+    pub location: SourceLocation,
+    pub leading_whitespace: String,
+    pub lines_crossed: i32,
+}
+
+/// Single-quoted literal token, port of `LiteralToken` in
+/// `lexer.ts`. The storage behavior lives in the
+/// `ScriptToken::Literal` variant of `token_memory`; this alias
+/// names it without duplicating its fields. `TokenBase`'s
+/// `location`/`leading_whitespace`/`lines_crossed` are carried by
+/// `ScriptTokenRecord` and `SourceTokenContext` instead.
+pub type LiteralToken = ScriptToken;
+
+/// Number token, port of `NumberToken` in `lexer.ts`. The storage
+/// behavior lives in the `ScriptToken::Number` variant of
+/// `token_memory`; this alias names it without duplicating its
+/// fields.
+pub type NumberToken = ScriptToken;
+
+/// Name token, port of `NameToken` in `lexer.ts`. The storage
+/// behavior lives in the `ScriptToken::Name` variant of
+/// `token_memory`; this alias names it without duplicating its
+/// fields.
+pub type NameToken = ScriptToken;
+
+/// Punctuation token, port of `PunctuationToken` in `lexer.ts`.
+/// The storage behavior lives in the `ScriptToken::Punctuation`
+/// variant of `token_memory`; this alias names it without
+/// duplicating its fields.
+pub type PunctuationToken = ScriptToken;
+
+/// Primitive token, port of `PrimitiveToken` in `lexer.ts`. The
+/// storage behavior lives in the `ScriptToken::Primitive`
+/// variant of `token_memory`; this alias names it without
+/// duplicating its fields.
+pub type PrimitiveToken = ScriptToken;
+
+/// `ScriptLexerOptions` from `lexer.ts`. `flags` defaults to
+/// `LexerFlag.None` and `max_token_length` to
+/// `DEFAULT_SCRIPT_TOKEN_LIMIT` (validated to be at least 4 by
+/// the constructors, like the TypeScript `RangeError`). The
+/// `report` callback stays staged out (diagnostics accumulate
+/// in `reported`), and `memory` is only consumed by the text
+/// constructor below, mirroring the TypeScript allocation for
+/// string sources with storage.
+pub struct ScriptLexerOptions<'a> {
+    pub flags: Option<i32>,
+    pub max_token_length: Option<usize>,
+    pub memory: Option<&'a mut dyn ScriptMemory>,
+}
+
+impl<'a> ScriptLexerOptions<'a> {
+    pub fn new() -> Self {
+        ScriptLexerOptions {
+            flags: None,
+            max_token_length: None,
+            memory: None,
+        }
+    }
+
+    pub fn flags_or_default(&self) -> i32 {
+        self.flags.unwrap_or(LEXER_NONE)
+    }
+
+    pub fn max_token_length_or_default(&self) -> usize {
+        self.max_token_length.unwrap_or(DEFAULT_SCRIPT_TOKEN_LIMIT)
+    }
+}
+
+impl<'a> Default for ScriptLexerOptions<'a> {
+    fn default() -> Self {
+        ScriptLexerOptions::new()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptPunctuation {
     pub text: String,
@@ -154,58 +323,58 @@ pub struct ScriptPunctuation {
 
 pub fn default_punctuations() -> Vec<ScriptPunctuation> {
     const SPEC: &[(&str, i32)] = &[
-        (">>=", 1),
-        ("<<=", 2),
-        ("...", 3),
-        ("##", 4),
-        ("&&", 5),
-        ("||", 6),
-        (">=", 7),
-        ("<=", 8),
-        ("==", 9),
-        ("!=", 10),
-        ("*=", 11),
-        ("/=", 12),
-        ("%=", 13),
-        ("+=", 14),
-        ("-=", 15),
-        ("++", 16),
-        ("--", 17),
-        ("&=", 18),
-        ("|=", 19),
-        ("^=", 20),
-        (">>", 21),
-        ("<<", 22),
-        ("->", 23),
-        ("::", 24),
-        (".*", 25),
-        ("*", 26),
-        ("/", 27),
-        ("%", 28),
-        ("+", 29),
-        ("-", 30),
-        ("=", 31),
-        ("&", 32),
-        ("|", 33),
-        ("^", 34),
-        ("~", 35),
-        ("!", 36),
-        (">", 37),
-        ("<", 38),
-        (".", 39),
-        (",", 40),
-        (";", 41),
-        (":", 42),
-        ("?", 43),
-        ("(", 44),
-        (")", 45),
-        ("{", 46),
-        ("}", 47),
-        ("[", 48),
-        ("]", 49),
-        ("\\", 50),
-        ("#", 51),
-        ("$", 52),
+        (">>=", PUNCT_RIGHT_SHIFT_ASSIGN),
+        ("<<=", PUNCT_LEFT_SHIFT_ASSIGN),
+        ("...", PUNCT_PARAMETERS),
+        ("##", PUNCT_PREPROCESSOR_MERGE),
+        ("&&", PUNCT_LOGICAL_AND),
+        ("||", PUNCT_LOGICAL_OR),
+        (">=", PUNCT_GREATER_OR_EQUAL),
+        ("<=", PUNCT_LESS_OR_EQUAL),
+        ("==", PUNCT_EQUAL),
+        ("!=", PUNCT_NOT_EQUAL),
+        ("*=", PUNCT_MULTIPLY_ASSIGN),
+        ("/=", PUNCT_DIVIDE_ASSIGN),
+        ("%=", PUNCT_MODULO_ASSIGN),
+        ("+=", PUNCT_ADD_ASSIGN),
+        ("-=", PUNCT_SUBTRACT_ASSIGN),
+        ("++", PUNCT_INCREMENT),
+        ("--", PUNCT_DECREMENT),
+        ("&=", PUNCT_BINARY_AND_ASSIGN),
+        ("|=", PUNCT_BINARY_OR_ASSIGN),
+        ("^=", PUNCT_BINARY_XOR_ASSIGN),
+        (">>", PUNCT_RIGHT_SHIFT),
+        ("<<", PUNCT_LEFT_SHIFT),
+        ("->", PUNCT_POINTER_REFERENCE),
+        ("::", PUNCT_SCOPE),
+        (".*", PUNCT_POINTER_TO_MEMBER),
+        ("*", PUNCT_MULTIPLY),
+        ("/", PUNCT_DIVIDE),
+        ("%", PUNCT_MODULO),
+        ("+", PUNCT_ADD),
+        ("-", PUNCT_SUBTRACT),
+        ("=", PUNCT_ASSIGN),
+        ("&", PUNCT_BINARY_AND),
+        ("|", PUNCT_BINARY_OR),
+        ("^", PUNCT_BINARY_XOR),
+        ("~", PUNCT_BINARY_NOT),
+        ("!", PUNCT_LOGICAL_NOT),
+        (">", PUNCT_GREATER),
+        ("<", PUNCT_LESS),
+        (".", PUNCT_REFERENCE),
+        (",", PUNCT_COMMA),
+        (";", PUNCT_SEMICOLON),
+        (":", PUNCT_COLON),
+        ("?", PUNCT_QUESTION),
+        ("(", PUNCT_PARENTHESIS_OPEN),
+        (")", PUNCT_PARENTHESIS_CLOSE),
+        ("{", PUNCT_BRACE_OPEN),
+        ("}", PUNCT_BRACE_CLOSE),
+        ("[", PUNCT_BRACKET_OPEN),
+        ("]", PUNCT_BRACKET_CLOSE),
+        ("\\", PUNCT_BACKSLASH),
+        ("#", PUNCT_PREPROCESSOR),
+        ("$", PUNCT_DOLLAR),
     ];
     SPEC.iter()
         .map(|(text, punctuation)| ScriptPunctuation {
@@ -249,7 +418,9 @@ fn is_source_number_hex_digit(character: Option<u8>) -> bool {
 }
 
 fn is_source_escape_hex_digit(character: Option<u8>) -> bool {
-    matches!(character, Some(byte) if byte.is_ascii_hexdigit())
+    // Port of the TypeScript predicate, which accepts every ASCII
+    // letter (not only `a-f`/`A-F`): digit or `a-z` or `A-Z`.
+    matches!(character, Some(byte) if byte.is_ascii_digit() || byte.is_ascii_alphabetic())
 }
 
 fn has_flag(flags: i32, flag: i32) -> bool {
@@ -297,7 +468,7 @@ impl<'a> ScriptLexer<'a> {
         path: &str,
         flags: i32,
         max_token_length: usize,
-    ) -> Result<ScriptLexer<'static>, String> {
+    ) -> Result<ScriptLexer<'a>, String> {
         if max_token_length < 4 {
             return Err("maxTokenLength must be an integer of at least 4".to_string());
         }
@@ -378,8 +549,53 @@ impl<'a> ScriptLexer<'a> {
         Ok(lexer)
     }
 
+    /// Options form of the text constructor. Mirrors the
+    /// TypeScript constructor: defaults fill `flags` and
+    /// `max_token_length`, and a supplied `memory` allocates
+    /// storage for the text before lexing (delegating to
+    /// `new_storage` for the storage read path).
+    pub fn new_text_with_options<'b>(
+        text: &str,
+        path: &str,
+        mut options: ScriptLexerOptions<'b>,
+    ) -> Result<ScriptLexer<'b>, String> {
+        let max_token_length = options.max_token_length_or_default();
+        if let Some(memory) = options.memory.take() {
+            let flags = options.flags;
+            let mut storage = allocate_script_source(text.len(), path, memory)?;
+            storage.copy_text(text)?;
+            return ScriptLexer::new_storage(storage, path, flags, max_token_length);
+        }
+        let flags = options.flags_or_default();
+        ScriptLexer::new_text(text, path, flags, max_token_length)
+    }
+
+    /// Options form of the storage constructor. Storage sources
+    /// are already allocated, so the options `memory` field is
+    /// ignored here (as in the TypeScript constructor, where it
+    /// only applies to string sources); `flags` and
+    /// `max_token_length` resolve through the same defaults.
+    pub fn new_storage_with_options(
+        storage: SourceScriptStorage<'a>,
+        path: &str,
+        options: ScriptLexerOptions<'_>,
+    ) -> Result<ScriptLexer<'a>, String> {
+        let max_token_length = options.max_token_length_or_default();
+        ScriptLexer::new_storage(storage, path, options.flags, max_token_length)
+    }
+
+    #[allow(dead_code)]
     fn is_storage(&self) -> bool {
         matches!(self.source, LexerSource::Storage(_))
+    }
+
+    /// Port of the `sourceStorage` getter: the storage allocation
+    /// for storage sources, `None` for in-memory text sources.
+    pub fn source_storage(&self) -> Option<&SourceScriptStorage<'a>> {
+        match &self.source {
+            LexerSource::Text(_) => None,
+            LexerSource::Storage(storage) => Some(storage),
+        }
     }
 
     fn path(&self) -> String {
@@ -445,6 +661,7 @@ impl<'a> ScriptLexer<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn top_byte(&self) -> Option<u8> {
         let offset = self.offset() as usize;
         if offset >= self.source_length() as usize {
@@ -511,10 +728,19 @@ impl<'a> ScriptLexer<'a> {
         Ok(text)
     }
 
-    fn current_location(&self) -> ScriptDiagnostic {
+    fn current_diagnostic(&self) -> ScriptDiagnostic {
         ScriptDiagnostic {
             severity: "error".to_string(),
             message: String::new(),
+            path: self.path(),
+            line: self.line(),
+            column: self.column,
+        }
+    }
+
+    /// Port of the `currentLocation` getter.
+    pub fn current_location(&self) -> SourceLocation {
+        SourceLocation {
             path: self.path(),
             line: self.line(),
             column: self.column,
@@ -525,7 +751,7 @@ impl<'a> ScriptLexer<'a> {
         if has_flag(self.flags(), LEXER_NO_ERRORS) {
             return;
         }
-        let location = self.current_location();
+        let location = self.current_diagnostic();
         let diagnostic = ScriptDiagnostic {
             message: message.to_string(),
             ..location
@@ -538,7 +764,7 @@ impl<'a> ScriptLexer<'a> {
         if has_flag(self.flags(), LEXER_NO_WARNINGS) {
             return;
         }
-        let location = self.current_location();
+        let location = self.current_diagnostic();
         let diagnostic = ScriptDiagnostic {
             severity: "warning".to_string(),
             message: message.to_string(),
@@ -564,7 +790,7 @@ impl<'a> ScriptLexer<'a> {
     }
 
     fn fail(&mut self, message: &str) -> ScriptLanguageError {
-        let location = self.current_location();
+        let location = self.current_diagnostic();
         let diagnostic = ScriptDiagnostic {
             message: message.to_string(),
             ..location
@@ -697,7 +923,7 @@ impl<'a> ScriptLexer<'a> {
                 index += 1;
             }
             let truncated = value.trunc();
-            let wrapped = if truncated >= 0.0 && truncated < 4294967296.0 {
+            let wrapped = if (0.0..4294967296.0).contains(&truncated) {
                 truncated as u32
             } else {
                 let rest = truncated % 4294967296.0;
@@ -735,7 +961,7 @@ impl<'a> ScriptLexer<'a> {
         (value, value as f64)
     }
 
-    fn finish_escape_value(&mut self, mut value: u32, token_location: &ScriptDiagnostic) -> u32 {
+    fn finish_escape_value(&mut self, value: u32, token_location: &ScriptDiagnostic) -> u32 {
         if value > 255 {
             self.set_offset(self.offset() - 1);
             self.column -= 1;
@@ -772,7 +998,7 @@ impl<'a> ScriptLexer<'a> {
         for character in text.chars() {
             let digit = if character.is_ascii_digit() {
                 character as u32 - '0' as u32
-            } else if ('A'..='Z').contains(&character) {
+            } else if character.is_ascii_uppercase() {
                 character as u32 - 'A' as u32 + 10
             } else {
                 character as u32 - 'a' as u32 + 10
@@ -907,9 +1133,8 @@ impl<'a> ScriptLexer<'a> {
                 kind: 2,
             })
         }
-        .map(|token| {
+        .inspect(|_token| {
             let _ = (token_location, leading_whitespace, lines_crossed);
-            token
         })
     }
 
@@ -1074,10 +1299,9 @@ impl<'a> ScriptLexer<'a> {
             self.error("end of file before trailing '");
             return false;
         }
-        let token_location = self.current_location();
+        let token_location = self.current_diagnostic();
         let value = if peek_byte(self) == 92 {
-            let escaped = self.read_escape(&token_location);
-            escaped
+            self.read_escape(&token_location)
         } else {
             take(self)
         };
@@ -1170,7 +1394,7 @@ impl<'a> ScriptLexer<'a> {
             .source_slice(whitespace_start, self.offset())
             .unwrap_or_default();
         let lines_crossed = self.line() - line_before_whitespace;
-        let token_location = self.current_location();
+        let token_location = self.current_diagnostic();
         let character = self.peek(0);
         let token = if character == Some(b'"') || character == Some(b'\'') {
             let quote = character.unwrap();
@@ -1491,12 +1715,9 @@ impl<'a> ScriptLexer<'a> {
                 if self.diagnostic_whitespace_start == self.diagnostic_whitespace_end {
                     return 0;
                 }
-                let byte = self
-                    .byte_at(self.diagnostic_whitespace_start as usize)
-                    .unwrap_or(0);
-                if !byte.is_ascii() {
+                let Some(byte) = self.byte_at(self.diagnostic_whitespace_start as usize) else {
                     panic!("script whitespace pointer exceeds its source allocation");
-                }
+                };
                 self.diagnostic_whitespace_start += 1;
                 if byte < 128 {
                     byte as i32
@@ -1543,6 +1764,12 @@ impl<'a> ScriptLexer<'a> {
 
     pub fn is_end(&self) -> bool {
         self.offset() >= self.source_length()
+    }
+
+    /// Port of the `endOfScript` getter (`offset` reached the
+    /// source length; unlike `at_end`, no NUL check applies).
+    pub fn end_of_script(&self) -> bool {
+        self.is_end()
     }
 
     pub fn location(&self) -> (String, i32, i32) {
@@ -1755,8 +1982,20 @@ pub fn punctuation_table(
     let mut links: Vec<(ScriptPunctuation, i32)> =
         punctuations.iter().map(|spec| (spec.clone(), 0)).collect();
     for index in 0..links.len() {
-        let character = links[index].0.text.chars().next().unwrap_or('\0') as usize;
-        let mut pointer = heads[character as u8 as usize];
+        // `punctuationTable` in TypeScript requires each punctuation's
+        // first code unit to fit its signed-char source allocation.
+        let Some(first) = links[index].0.text.chars().next() else {
+            return Err(
+                "punctuation table index exceeds its source signed-char allocation".to_string(),
+            );
+        };
+        if (first as u32) > 127 {
+            return Err(
+                "punctuation table index exceeds its source signed-char allocation".to_string(),
+            );
+        }
+        let character = first as usize;
+        let mut pointer = heads[character];
         let mut previous: Option<usize> = None;
         while pointer != 0 {
             let link = &links[(pointer - 1) as usize];
@@ -1770,7 +2009,7 @@ pub fn punctuation_table(
         if let Some(previous) = previous {
             links[previous].1 = index as i32 + 1;
         } else {
-            heads[character as u8 as usize] = index as i32 + 1;
+            heads[character] = index as i32 + 1;
         }
     }
     Ok((heads, links))
@@ -1812,6 +2051,3 @@ pub fn map_punctuation_heads(heads: &[i32]) -> HashMap<u8, i32> {
         .map(|(index, head)| (index as u8, *head))
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

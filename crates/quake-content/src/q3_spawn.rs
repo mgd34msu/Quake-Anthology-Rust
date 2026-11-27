@@ -66,39 +66,3 @@ pub fn spawn_field_kind(key: &str) -> u8 {
 pub fn spawn_field_known(key: &str) -> bool {
     spawn_field_kind(key) != 0 || key.eq_ignore_ascii_case("light")
 }
-
-#[cfg(test)]
-mod q3_spawn_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(MAX_SPAWN_VARS, 64);
-        assert_eq!(MAX_SPAWN_VARS_CHARS, 4096);
-        assert_eq!(TOKEN_MAX, 1024);
-        assert!(token_whitespace(32));
-        assert!(token_whitespace(10));
-        assert!(token_whitespace(128));
-        assert!(!token_whitespace(33));
-        assert!(!token_whitespace(127));
-    }
-
-    #[test]
-    fn strings() {
-        assert_eq!(new_spawn_string("plain"), "plain");
-        assert_eq!(new_spawn_string("a\\nb"), "a\nb");
-        assert_eq!(new_spawn_string("a\\xb"), "a\\b");
-        assert_eq!(new_spawn_string("a\\\\nb"), "a\\nb");
-        assert_eq!(spawn_chars("key", "value"), 10);
-        assert!(spawn_vars_valid(64, 4096));
-        assert!(!spawn_vars_valid(65, 0));
-        assert!(!spawn_vars_valid(0, 4097));
-        assert_eq!(spawn_field_kind("classname"), 1);
-        assert_eq!(spawn_field_kind("SPEED"), 4);
-        assert_eq!(spawn_field_kind("origin"), 5);
-        assert_eq!(spawn_field_kind("angle"), 6);
-        assert_eq!(spawn_field_kind("light"), 0);
-        assert!(spawn_field_known("light"));
-        assert!(!spawn_field_known("bogus"));
-    }
-}

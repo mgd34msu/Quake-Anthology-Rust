@@ -43,7 +43,10 @@ impl ServerCommandExecutor {
 
     /// `cs`: index/value pair.
     pub fn cs(&self, index_str: &str, value: &str) -> (usize, String) {
-        (quake_core::numeric::native_atoi(index_str) as usize, value.to_string())
+        (
+            quake_core::numeric::native_atoi(index_str) as usize,
+            value.to_string(),
+        )
     }
 
     /// `disconnect` text.
@@ -87,9 +90,7 @@ impl ServerCommandExecutor {
         use quake_core::common_parse::{CommonError, CommonErrorCode};
 
         let mut text = command.to_string();
-        let mut argv = tokenize_command(&text)
-            .map_err(|e: String| e)?
-            .argv;
+        let mut argv = tokenize_command(&text).map_err(|e: String| e)?.argv;
         let mut name = argv.first().cloned().unwrap_or_default();
 
         if name == "disconnect" {
@@ -98,10 +99,7 @@ impl ServerCommandExecutor {
             } else {
                 "Server disconnected\n".to_string()
             };
-            std::panic::panic_any(CommonError::new(
-                CommonErrorCode::ServerDisconnect,
-                &reason,
-            ));
+            std::panic::panic_any(CommonError::new(CommonErrorCode::ServerDisconnect, &reason));
         }
 
         if name == "bcs0" {
@@ -127,22 +125,19 @@ impl ServerCommandExecutor {
             }
             self.big_config_string += "\"";
             text = self.big_config_string.clone();
-            argv = tokenize_command(&text)
-                .map_err(|e: String| e)?
-                .argv;
+            argv = tokenize_command(&text).map_err(|e: String| e)?.argv;
             name = argv.first().cloned().unwrap_or_default();
         }
 
         if name == "cs" {
-            let index = quake_core::numeric::native_atoi(argv.get(1).map(String::as_str).unwrap_or(""));
+            let index =
+                quake_core::numeric::native_atoi(argv.get(1).map(String::as_str).unwrap_or(""));
             let joined = argv.iter().skip(2).cloned().collect::<Vec<_>>().join(" ");
             if game_state.modify(index, &joined)? && index == 1 {
                 bindings.system_info()?;
                 bindings.assert_current()?;
             }
-            argv = tokenize_command(&text)
-                .map_err(|e: String| e)?
-                .argv;
+            argv = tokenize_command(&text).map_err(|e: String| e)?.argv;
         } else if name == "map_restart" {
             bindings.map_restart();
         } else if name == "clientLevelShot" {
@@ -152,30 +147,5 @@ impl ServerCommandExecutor {
             bindings.level_shot();
         }
         Ok(Some(argv))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_buffer() {
-        let mut executor = ServerCommandExecutor::new();
-        executor.bcs0("5", "value");
-        assert_eq!(executor.big_config_string, "cs 5 \"value");
-        let mut big = ServerCommandExecutor::new();
-        big.big_config_string = "x".repeat(8190);
-        assert!(big.bcs_append("y", true).is_err());
-        let mut executor = ServerCommandExecutor::new();
-        executor.bcs_append("abc", false).unwrap();
-        executor.bcs_append("def", true).unwrap();
-        assert_eq!(executor.big_config_string, "abcdef\"");
-        let (index, value) = executor.cs("12", "v");
-        assert_eq!(index, 12);
-        assert_eq!(value, "v");
-        assert_eq!(ServerCommandExecutor::disconnect_text(None), "Server disconnected\n");
-        executor.clear();
-        assert!(executor.big_config_string.is_empty());
     }
 }

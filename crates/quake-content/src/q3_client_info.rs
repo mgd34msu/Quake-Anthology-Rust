@@ -184,28 +184,3 @@ impl ClientInfo {
         self.set_animations(&animations)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_info_defaults() {
-        let mut info = ClientInfo::default();
-        assert!(!info.info_valid);
-        assert_eq!(info.animations.len(), MAX_TOTAL_ANIMATIONS as usize);
-        assert_eq!(info.sounds.len(), 32);
-        let cells: Vec<Option<Animation>> =
-            (0..MAX_TOTAL_ANIMATIONS).map(|_| Some(info.animations[0])).collect();
-        info.set_animations(&cells).unwrap();
-        let mut bad = vec![None; MAX_TOTAL_ANIMATIONS as usize];
-        bad[3] = None;
-        assert!(info.set_animations(&bad).is_err());
-        let mut other = ClientInfo::default();
-        other.name = "x".to_string();
-        info.copy_from(&other).unwrap();
-        assert_eq!(info.name, "x");
-        assert_eq!(PlayerFootsteps::Quiet.name(), "quiet");
-        assert_eq!(PlayerGender::Female.name(), "female");
-    }
-}

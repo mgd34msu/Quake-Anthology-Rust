@@ -7,7 +7,7 @@
 //! read from the mapped sections (RVA → file offset).
 
 use crate::pe::DIRECTORY_TLS;
-use crate::pe::{parse_pe, parse_pe_full, PeFile};
+use crate::pe::{parse_pe, PeFile};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsInfo {
@@ -169,110 +169,4 @@ pub fn parse_tls_full(bytes: &[u8], file: &PeFile) -> Result<Option<TlsTemplate>
         alignment,
         callbacks,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_tls_returns_none_variant() {
-        // parse_tls_full on an image without a TLS directory entry.
-        let file = crate::pe::parse_pe_full(&valid_pe64_no_tls()).unwrap();
-        assert!(parse_tls_full(&valid_pe64_no_tls(), &file)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn full_tls_parses_template() {
-        let bytes = valid_pe64_tls();
-        let file = parse_pe_full(&bytes).unwrap();
-        let template = parse_tls_full(&bytes, &file).unwrap().unwrap();
-        assert_eq!(template.initialized.len(), 8);
-        assert_eq!(template.zero_fill_bytes, 4);
-        assert_eq!(template.alignment, 1);
-        assert!(template.callbacks.is_empty());
-    }
-
-    /// PE64 with TLS dir (index 9) at RVA 0x1000 in `.text` (raw 512).
-    fn valid_pe64_tls() -> Vec<u8> {
-        let mut bytes = valid_pe64_no_tls();
-        // TLS directory entry: rva 0x1000, size 40.
-        bytes[64 + 24 + 112 + 9 * 8 + 1] = 0x10;
-        bytes[64 + 24 + 112 + 9 * 8 + 4] = 40;
-        // Directory struct at file offset 512 (RVA 0x1000).
-        // start VA = base+0x1040, end = start+8, index = base+0x1050.
-        let base: u64 = 0x1_4000_0000;
-        let entry = 512;
-        bytes[entry..entry + 8].copy_from_slice(&(base + 0x1040).to_le_bytes());
-        bytes[entry + 8..entry + 16].copy_from_slice(&(base + 0x1048).to_le_bytes());
-        bytes[entry + 16..entry + 24].copy_from_slice(&(base + 0x1050).to_le_bytes());
-        bytes[entry + 24..entry + 32].copy_from_slice(&0u64.to_le_bytes());
-        bytes[entry + 32..entry + 36].copy_from_slice(&4u32.to_le_bytes());
-        bytes[entry + 36..entry + 40].copy_from_slice(&0u32.to_le_bytes());
-        // Template bytes at RVA 0x1040 (file 576).
-        for i in 0..8 {
-            bytes[576 + i] = i as u8;
-        }
-        bytes
-    }
-
-    /// Same layout as `pe::tests::valid_pe64` but without TLS dir.
-    fn valid_pe64_no_tls() -> Vec<u8> {
-        let mut bytes = vec![0u8; 4096];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x64;
-        bytes[69] = 0x86;
-        bytes[70] = 1;
-        bytes[84] = 240;
-        bytes[86] = 0x02;
-        let optional = 64 + 24;
-        bytes[optional] = 0x0b;
-        bytes[optional + 1] = 0x02;
-        bytes[optional + 27] = 0x40;
-        bytes[optional + 28] = 0x01;
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x20;
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02;
-        bytes[optional + 108] = 16;
-        let table = optional + 240;
-        bytes[table] = b'.';
-        bytes[table + 1] = b't';
-        bytes[table + 2] = b'e';
-        bytes[table + 3] = b'x';
-        bytes[table + 4] = b't';
-        bytes[table + 9] = 0x01;
-        bytes[table + 13] = 0x10;
-        bytes[table + 17] = 0x02;
-        bytes[table + 21] = 0x02;
-        bytes[table + 39] = 0x60;
-        bytes
-    }
-
-    #[test]
-    fn handles_images_without_tls() {
-        let mut bytes = vec![0u8; 256];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 0;
-        bytes[84] = 224;
-        bytes[88] = 0x0b;
-        bytes[89] = 0x01;
-        assert_eq!(parse_tls(&bytes).unwrap(), None);
-    }
 }

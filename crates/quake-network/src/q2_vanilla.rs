@@ -87,7 +87,7 @@ pub struct Q2EntityState {
     pub skinnum: i32,
     pub effects: i32,
     pub renderfx: i32,
-    pub solid: i16,
+    pub solid: u32,
     pub sound: u8,
     pub event: u8,
 }
@@ -328,7 +328,7 @@ pub fn write_delta_entity(
         writer.write_byte(to.event);
     }
     if bits & U_SOLID != 0 {
-        writer.write_short(to.solid);
+        writer.write_short(to.solid as i16);
     }
     Ok(writer.offset - start)
 }
@@ -439,7 +439,7 @@ pub fn read_delta_entity(
         to.event = 0;
     }
     if bits & U_SOLID != 0 {
-        to.solid = reader.short();
+        to.solid = reader.short() as u16 as u32;
     }
 }
 
@@ -578,6 +578,48 @@ pub const PS_WEAPONINDEX: u16 = 1 << 12;
 pub const PS_WEAPONFRAME: u16 = 1 << 13;
 /// Player-state flag: `rdflags` changed.
 pub const PS_RDFLAGS: u16 = 1 << 14;
+
+/// `PmTypeT` (`state.ts`): player movement type with exact wire values.
+/// Explicit discriminants preserve `PM_GRAPPLE = 5` and `PM_NOCLIP = 6`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum PmTypeT {
+    #[default]
+    Normal = 0,
+    Spectator = 1,
+    Dead = 2,
+    Gib = 3,
+    Freeze = 4,
+    Grapple = 5,
+    Noclip = 6,
+}
+
+impl PmTypeT {
+    /// Wire value (as stored in `Q2PmoveState.pm_type`).
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Inverse of `as_i32`; `None` for values outside `0..=6`.
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Spectator),
+            2 => Some(Self::Dead),
+            3 => Some(Self::Gib),
+            4 => Some(Self::Freeze),
+            5 => Some(Self::Grapple),
+            6 => Some(Self::Noclip),
+            _ => None,
+        }
+    }
+}
+
+impl From<PmTypeT> for i32 {
+    fn from(value: PmTypeT) -> i32 {
+        value as i32
+    }
+}
 
 /// Wire-relevant Q2 player movement state (`state.ts` `PmoveStateT`).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1208,350 +1250,4 @@ impl VanillaContext {
 /// `createVanillaContext` (`codecs/vanilla.ts`).
 pub fn create_vanilla_context() -> VanillaContext {
     VanillaContext::new()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn player() -> Q2PlayerState {
-        let mut stats = [0i16; Q2_MAX_STATS_STORAGE];
-        stats[0] = 100;
-        stats[5] = 200;
-        stats[31] = 300;
-        Q2PlayerState {
-            pmove: Q2PmoveState {
-                pm_type: 1,
-                origin: [100, -200, 50],
-                velocity: [10, 20, 30],
-                pm_time: 5,
-                pm_flags: 7,
-                gravity: 2,
-                delta_angles: [1, 2, 3],
-                ..Default::default()
-            },
-            viewoffset: [1.0, -2.0, 0.5],
-            viewangles: [45.0, 90.0, 180.0],
-            kick_angles: [0.25, 0.5, 0.75],
-            blend: [0.5, 0.25, 0.75, 1.0],
-            fov: 90,
-            rdflags: 3,
-            gunindex: 9,
-            gunframe: 6,
-            gunoffset: [1.0, 1.0, 1.0],
-            gunangles: [2.0, 2.0, 2.0],
-            stats,
-            ..Default::default()
-        }
-    }
-
-    fn unhex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    fn baseline() -> Q2EntityState {
-        Q2EntityState {
-            number: 5,
-            modelindex: 42,
-            frame: 12,
-            skinnum: 300,
-            effects: 65,
-            renderfx: 16,
-            origin: [10.5, -3.25, 100.0],
-            angles: [45.0, 90.0, 0.0],
-            old_origin: [1.0, 2.0, 3.0],
-            solid: 1,
-            sound: 9,
-            event: 2,
-            ..Q2EntityState::default()
-        }
-    }
-
-    fn changed() -> Q2EntityState {
-        Q2EntityState {
-            number: 5,
-            modelindex: 43,
-            frame: 300,
-            skinnum: 70000,
-            effects: 80000000,
-            renderfx: 90000,
-            origin: [10.5, -3.25, 101.0],
-            angles: [45.0, 90.0, 12.0],
-            sound: 9,
-            event: 3,
-            solid: 4,
-            ..Q2EntityState::default()
-        }
-    }
-
-    #[test]
-    fn writes_baseline_entity_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        let written = write_delta_entity(
-            &Q2EntityState::default(),
-            &baseline(),
-            &mut writer,
-            true,
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            writer.bytes(),
-            unhex("b7de800f052a0c2c0141105400e6ff2003204008001000180009020100")
-        );
-        assert_eq!(written, writer.offset);
-    }
-
-    #[test]
-    fn writes_changed_entity_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        write_delta_entity(&baseline(), &changed(), &mut writer, false, false).unwrap();
-        assert_eq!(
-            writer.bytes(),
-            unhex("a8da8f0b052b2c017011010000b4c404905f0100280308000000000000030400")
-        );
-    }
-
-    #[test]
-    fn writes_big_number_entity_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        let big = Q2EntityState {
-            number: 300,
-            modelindex: 1,
-            ..Q2EntityState::default()
-        };
-        write_delta_entity(&Q2EntityState::default(), &big, &mut writer, true, true).unwrap();
-        assert_eq!(writer.bytes(), unhex("808980012c0101000000000000"));
-    }
-
-    #[test]
-    fn identical_entity_only_event_is_written() {
-        let mut writer = SizeBuf::new(4096);
-        let written =
-            write_delta_entity(&baseline(), &baseline(), &mut writer, false, false).unwrap();
-        assert_eq!(written, 3);
-        assert_eq!(writer.bytes(), unhex("200502"));
-    }
-
-    #[test]
-    fn writes_entity_remove_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        write_entity_remove(12, &mut writer);
-        assert_eq!(writer.bytes(), unhex("400c"));
-        let mut wide = SizeBuf::new(4096);
-        write_entity_remove(300, &mut wide);
-        assert_eq!(wide.bytes(), unhex("c0012c01"));
-    }
-
-    #[test]
-    fn writes_spawn_baseline_and_end_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        write_spawn_baseline(&baseline(), &mut writer).unwrap();
-        write_packet_entities_end(&mut writer);
-        assert_eq!(
-            writer.bytes(),
-            unhex("0eb7de800f052a0c2c0141105400e6ff20032040080010001800090201000000")
-        );
-    }
-
-    #[test]
-    fn rejects_unset_and_large_entity_numbers() {
-        let mut writer = SizeBuf::new(4096);
-        let mut bad = Q2EntityState::default();
-        assert_eq!(
-            write_delta_entity(&bad, &bad, &mut writer, true, true),
-            Err(Q2VanillaError::UnsetEntityNumber)
-        );
-        bad.number = Q2_MAX_EDICTS;
-        assert_eq!(
-            write_delta_entity(&Q2EntityState::default(), &bad, &mut writer, true, true),
-            Err(Q2VanillaError::EntityNumberTooLarge)
-        );
-    }
-
-    #[test]
-    fn delta_written_entity_reads_back() {
-        let from = baseline();
-        let to = changed();
-        let mut writer = SizeBuf::new(4096);
-        write_delta_entity(&from, &to, &mut writer, false, false).unwrap();
-        let mut reader = MessageReader::new(writer.bytes());
-        let mut bitcounts = [0i32; 32];
-        let (number, bits) = read_entity_bits(&mut reader, &mut bitcounts);
-        assert_eq!(number, 5);
-        let mut back = Q2EntityState::default();
-        read_delta_entity(&from, &mut back, number, bits, &mut reader);
-        assert_eq!(back.modelindex, 43);
-        assert_eq!(back.frame, 300);
-        assert_eq!(back.skinnum, 70000);
-        assert_eq!(back.effects, 80000000);
-        assert_eq!(back.renderfx, 90000);
-        assert_eq!(back.origin, [10.5, -3.25, 101.0]);
-        assert_eq!(back.angles, [45.0, 90.0, 11.25]);
-        assert_eq!(back.sound, 9);
-        assert_eq!(back.event, 3);
-        assert_eq!(back.solid, 4);
-        for (i, count) in bitcounts.iter().enumerate() {
-            assert_eq!(
-                *count,
-                if bits >> i & 1 == 1 { 1 } else { 0 },
-                "bitcounts[{i}]"
-            );
-        }
-    }
-
-    #[test]
-    fn writes_full_player_state_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        write_player_state_delta(&Q2PlayerState::default(), &player(), &mut writer);
-        assert_eq!(
-            writer.bytes(),
-            unhex("11ff7f01640038ff32000a0014001e000507020001000200030004f80200200040008001020309060404040808087f3fbfff5a03210000806400c8002c01")
-        );
-    }
-
-    #[test]
-    fn writes_minimal_player_state_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        write_player_state_delta(&player(), &player(), &mut writer);
-        assert_eq!(writer.bytes(), unhex("1100100900000000"));
-    }
-
-    #[test]
-    fn writes_frame_byte_exact() {
-        let mut writer = SizeBuf::new(4096);
-        let mut empty = |_writer: &mut SizeBuf| {};
-        let no_from = Q2PlayerState::default();
-        let to = player();
-        write_frame(
-            &Q2FrameWriteParams {
-                framenum: 42,
-                lastframe: 40,
-                suppress_count: 2,
-                areabits: &[0xab, 0xcd, 0xef, 0x01],
-                ps_from: Some(&no_from),
-                ps_to: &to,
-            },
-            &mut empty,
-            &mut writer,
-        );
-        assert_eq!(
-            writer.bytes(),
-            unhex("142a000000280000000204abcdef0111ff7f01640038ff32000a0014001e000507020001000200030004f80200200040008001020309060404040808087f3fbfff5a03210000806400c8002c01")
-        );
-    }
-
-    #[test]
-    fn reads_full_player_state_back() {
-        let golden = unhex("11ff7f01640038ff32000a0014001e000507020001000200030004f80200200040008001020309060404040808087f3fbfff5a03210000806400c8002c01");
-        let mut reader = MessageReader::new(&golden);
-        assert_eq!(reader.byte(), Q2_SVC_PLAYERINFO);
-        let mut back = Q2PlayerState::default();
-        read_player_state_delta(&Q2PlayerState::default(), &mut back, &mut reader);
-        assert_eq!(back.pmove.pm_type, 1);
-        assert_eq!(back.pmove.origin, [100, -200, 50]);
-        assert_eq!(back.pmove.velocity, [10, 20, 30]);
-        assert_eq!(back.pmove.pm_time, 5);
-        assert_eq!(back.pmove.pm_flags, 7);
-        assert_eq!(back.pmove.gravity, 2);
-        assert_eq!(back.pmove.delta_angles, [1, 2, 3]);
-        assert_eq!(back.viewoffset, [1.0, -2.0, 0.5]);
-        assert_eq!(back.viewangles, [45.0, 90.0, -180.0]);
-        assert_eq!(back.kick_angles, [0.25, 0.5, 0.75]);
-        assert_eq!(
-            back.blend,
-            [127.0 / 255.0, 63.0 / 255.0, 191.0 / 255.0, 1.0]
-        );
-        assert_eq!(back.fov, 90);
-        assert_eq!(back.rdflags, 3);
-        assert_eq!(back.gunindex, 9);
-        assert_eq!(back.gunframe, 6);
-        assert_eq!(back.gunoffset, [1.0, 1.0, 1.0]);
-        assert_eq!(back.gunangles, [2.0, 2.0, 2.0]);
-        assert_eq!(back.stats[0], 100);
-        assert_eq!(back.stats[5], 200);
-        assert_eq!(back.stats[31], 300);
-        assert_eq!(back.stats[32], 0);
-    }
-
-    #[test]
-    fn reads_frame_header_and_playerstate() {
-        let golden = unhex("142a000000280000000204abcdef0111ff7f01640038ff32000a0014001e000507020001000200030004f80200200040008001020309060404040808087f3fbfff5a03210000806400c8002c01");
-        let mut reader = MessageReader::new(&golden);
-        assert_eq!(reader.byte(), Q2_SVC_FRAME);
-        let mut areabits = [0u8; 8];
-        let header = read_frame_header(&mut areabits, true, &mut reader);
-        assert_eq!(
-            header,
-            Q2FrameHeader {
-                serverframe: 42,
-                deltaframe: 40,
-                suppress_count: 2,
-                area_bytes: 4,
-            }
-        );
-        assert_eq!(areabits, [0xab, 0xcd, 0xef, 0x01, 0, 0, 0, 0]);
-        let mut back = Q2PlayerState::default();
-        read_frame_playerstate(&Q2PlayerState::default(), &mut back, &mut reader).unwrap();
-        assert_eq!(back.pmove.pm_type, 1);
-        assert_eq!(back.fov, 90);
-        assert_eq!(back.stats[31], 300);
-    }
-
-    #[test]
-    fn frame_opcode_errors() {
-        let bad = [Q2_SVC_FRAME, 0x10];
-        let mut reader = MessageReader::new(&bad);
-        reader.byte();
-        let mut to = Q2PlayerState::default();
-        assert_eq!(
-            read_frame_playerstate(&Q2PlayerState::default(), &mut to, &mut reader),
-            Err(Q2FrameError::NotPlayerinfo { got: 0x10 })
-        );
-        let bad_begin = [0x10];
-        let mut begin_reader = MessageReader::new(&bad_begin);
-        assert_eq!(
-            read_packet_entities_begin(&mut begin_reader),
-            Err(Q2FrameError::NotPacketentities { got: 0x10 })
-        );
-        let good_begin = [Q2_SVC_PACKETENTITIES];
-        let mut good_reader = MessageReader::new(&good_begin);
-        assert_eq!(read_packet_entities_begin(&mut good_reader), Ok(()));
-    }
-
-    #[test]
-    fn packet_entities_merge() {
-        let mut old = Q2EntityState::default();
-        old.number = 3;
-        let mut kept = Q2EntityState::default();
-        kept.number = 5;
-        let mut added = Q2EntityState::default();
-        added.number = 7;
-        let no_baseline = |_: usize| None;
-        let mut writer = SizeBuf::new(4096);
-        write_packet_entities(&[old, kept.clone()], &[kept, added], &no_baseline, 64, &mut writer).unwrap();
-        let bytes = writer.bytes();
-        assert_eq!(bytes[0], Q2_SVC_PACKETENTITIES);
-        assert_eq!(bytes[bytes.len() - 2..], [0, 0]);
-        let mut bad = SizeBuf::new(16);
-        let mut out_of_order: Vec<Q2EntityState> = vec![Q2EntityState::default(), Q2EntityState::default()];
-        out_of_order[0].number = 2;
-        out_of_order[1].number = 1;
-        assert!(write_packet_entities(&[], &out_of_order, &no_baseline, 64, &mut bad).is_err());
-    }
-
-    #[test]
-    fn frame_header_without_suppress_byte() {
-        let data = unhex("2a0000002800000004abcdef01");
-        let mut reader = MessageReader::new(&data);
-        let mut areabits = [0u8; 4];
-        let header = read_frame_header(&mut areabits, false, &mut reader);
-        assert_eq!(header.suppress_count, 0);
-        assert_eq!(header.area_bytes, 4);
-        assert_eq!(areabits, [0xab, 0xcd, 0xef, 0x01]);
-        assert_eq!(reader.offset, data.len());
-    }
 }

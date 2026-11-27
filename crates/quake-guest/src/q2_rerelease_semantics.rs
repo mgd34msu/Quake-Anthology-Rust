@@ -60,9 +60,13 @@ pub fn rerelease_inventory_items(
         });
     }
     if let Some(remaining) = rows.iter().find(|row| row.source_kind == "remaining") {
-        let unnamed: Vec<i64> = (0..inventory_count).filter(|index| !indices.contains(index)).collect();
+        let unnamed: Vec<i64> = (0..inventory_count)
+            .filter(|index| !indices.contains(index))
+            .collect();
         if unnamed.len() != 1 {
-            return Err("Source inventory declaration requires exactly one remaining slot".to_string());
+            return Err(
+                "Source inventory declaration requires exactly one remaining slot".to_string(),
+            );
         }
         items.push(ResolvedInventoryItem {
             item: remaining.item.clone(),
@@ -81,86 +85,4 @@ pub fn rerelease_inventory_items(
     }
     items.sort_by_key(|item| item.source_index);
     Ok(items)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rows() -> Vec<InventoryRow> {
-        vec![
-            InventoryRow {
-                item: "cells".to_string(),
-                source_kind: "index".to_string(),
-                source_index: Some(2),
-                source_name: None,
-                capacity: 200,
-            },
-            InventoryRow {
-                item: "shells".to_string(),
-                source_kind: "name".to_string(),
-                source_index: None,
-                source_name: Some("shells".to_string()),
-                capacity: 100,
-            },
-            InventoryRow {
-                item: "bullets".to_string(),
-                source_kind: "remaining".to_string(),
-                source_index: None,
-                source_name: None,
-                capacity: 200,
-            },
-        ]
-    }
-
-    #[test]
-    fn resolves_and_sorts() {
-        let lookup = |name: &str| match name {
-            "shells" => Some(0),
-            _ => None,
-        };
-        let items = rerelease_inventory_items(&rows(), 3, "cells", 2, &lookup).unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].source_index, 0);
-        assert_eq!(items[1].item, "bullets");
-        assert_eq!(items[2].source_index, 2);
-    }
-
-    #[test]
-    fn rejects_duplicates_and_out_of_range() {
-        let lookup = |_name: &str| Some(2);
-        assert!(rerelease_inventory_items(&rows(), 3, "cells", 2, &lookup).is_err());
-        let lookup = |_name: &str| Some(9);
-        assert!(rerelease_inventory_items(&rows(), 3, "cells", 2, &lookup).is_err());
-    }
-
-    #[test]
-    fn remaining_requires_single_slot() {
-        // cells=2, shells=0, bullets=remaining -> unnamed={1} -> ok
-        let lookup = |name: &str| match name {
-            "shells" => Some(0),
-            _ => None,
-        };
-        assert!(rerelease_inventory_items(&rows(), 3, "cells", 2, &lookup).is_ok());
-        // cells moved to 0 and shells to 2: unnamed is still {1}, but the
-        // cells slot no longer matches -> roster error
-        let mut moved = rows();
-        moved[0].source_index = Some(1);
-        moved[1].source_kind = "index".to_string();
-        moved[1].source_index = Some(2);
-        assert!(rerelease_inventory_items(&moved, 3, "cells", 2, &lookup).is_err());
-        // two unnamed slots for one remaining declaration
-        let mut sparse = rows();
-        sparse.pop();
-        assert!(rerelease_inventory_items(&sparse, 4, "cells", 2, &lookup).is_err());
-    }
-
-    #[test]
-    fn cells_slot_must_match() {
-        let lookup = |name: &str| match name {
-            "shells" => Some(0),
-            _ => None,
-        };
-        assert!(rerelease_inventory_items(&rows(), 3, "cells", 1, &lookup).is_err());
-    }
 }

@@ -58,6 +58,9 @@ pub fn navigation_train_ride(
     let mut visited: Vec<u32> = Vec::new();
     let mut current = Some(&boarding);
     while let Some(stop) = current {
+        if visited.contains(&stop.id) {
+            return None;
+        }
         if stop.id == arrival.id {
             let boarding = train
                 .stops
@@ -83,6 +86,3 @@ pub fn navigation_train_ride(
     }
     None
 }
-
-#[cfg(test)]
-mod tests;

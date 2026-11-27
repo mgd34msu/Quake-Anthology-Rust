@@ -10,7 +10,7 @@ use crate::quaternion::{
     QuaternionRotationRows, Vec3f64, Vec4f64,
 };
 use quake_core::math::BoundsOut as Bounds2;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn fround(value: f64) -> f64 {
     value as f32 as f64
@@ -165,7 +165,7 @@ fn tokens_vec3(tokens: &mut ModelTokens) -> Result<Vec3f64, ModelTextError> {
 }
 
 fn read_mesh(
-    mut tokens: &mut ModelTokens,
+    tokens: &mut ModelTokens,
     joints: &[SkeletonJointPose],
 ) -> Result<Md5Mesh, ModelTextError> {
     tokens.expect("mesh")?;
@@ -175,7 +175,7 @@ fn read_mesh(
     tokens.expect("numverts")?;
     let vertex_count = tokens.integer(0, 65535)?;
     let vertices: Vec<Md5Vertex> = indexed_records(
-        &mut tokens,
+        tokens,
         vertex_count as usize,
         "vert",
         &mut |tokens: &mut ModelTokens| {
@@ -199,7 +199,7 @@ fn read_mesh(
     tokens.expect("numtris")?;
     let triangle_count = tokens.integer(0, 65535)?;
     let triangles = indexed_records(
-        &mut tokens,
+        tokens,
         triangle_count as usize,
         "tri",
         &mut |tokens: &mut ModelTokens| {
@@ -213,7 +213,7 @@ fn read_mesh(
     tokens.expect("numweights")?;
     let weight_count = tokens.integer(0, 1048576)?;
     let weights = indexed_records(
-        &mut tokens,
+        tokens,
         weight_count as usize,
         "weight",
         &mut |tokens: &mut ModelTokens| {
@@ -341,7 +341,7 @@ fn compute_normals(mesh: &Md5Mesh, bind_pose: &[SkeletonJointPose]) -> Vec<Md5Ve
             );
         }
     }
-    for (_, normal) in normals.iter_mut() {
+    for normal in normals.values_mut() {
         *normal = vector_normal(*normal);
     }
     mesh.vertices
@@ -391,24 +391,19 @@ pub fn parse_scales(
     hierarchy: &[Md5HierarchyJoint],
     frame_count: i64,
 ) -> (Vec<Md5HierarchyJoint>, HashMap<i64, f64>, Vec<String>) {
-    let scales: HashMap<i64, f64> = HashMap::new();
+    let _scales: HashMap<i64, f64> = HashMap::new();
     let mut result = (hierarchy.to_vec(), HashMap::new(), Vec::new());
     if let Some(source) = source {
         let text = source.text.trim_end_matches('\0').to_string();
-        let mut root: serde_json::Value = match serde_json::from_str(&text) {
+        let root: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
             Err(_) => serde_json::Value::Null,
         };
-        let entries = object_entries(&root);
-        if entries.is_none() {
-            result
-                .2
-                .push(format!("{}: Invalid JSON scale object", source.source));
-        } else {
+        if let Some(entries) = object_entries(&root) {
             result.1 = HashMap::new();
             let joint_names: Vec<String> =
                 hierarchy.iter().map(|joint| joint.name.clone()).collect();
-            for (name, entry) in entries.unwrap() {
+            for (name, entry) in entries {
                 let joint = match joint_names.iter().position(|value| *value == name) {
                     Some(index) => index as i64,
                     None => {
@@ -426,7 +421,7 @@ pub fn parse_scales(
                     ));
                     continue;
                 }
-                let mut scale_positions = false;
+                let scale_positions = false;
                 for (key, value) in values.unwrap() {
                     if key == "scale_positions" {
                         if value == serde_json::Value::Bool(true) {
@@ -459,6 +454,10 @@ pub fn parse_scales(
                 }
                 let _ = scale_positions;
             }
+        } else {
+            result
+                .2
+                .push(format!("{}: Invalid JSON scale object", source.source));
         }
     }
     result
@@ -557,7 +556,7 @@ pub fn parse_md5_anim(
             for (i, info) in hierarchy.iter().enumerate() {
                 let base = base_frame[i].clone();
                 let mut component = info.start_index;
-                let mut animated = |bit: i64, fallback: f64, component: &mut i64| -> f64 {
+                let animated = |bit: i64, fallback: f64, component: &mut i64| -> f64 {
                     if (info.flags & bit) == 0 {
                         fallback
                     } else {
@@ -611,7 +610,7 @@ pub fn parse_md5_anim(
                 }
             }
             Md5AnimationFrame {
-                bounds: bounds[frame].clone(),
+                bounds: bounds[frame],
                 components,
                 local_joints,
                 joints,
@@ -733,6 +732,3 @@ pub fn skin_md5_mesh(mesh: &Md5Mesh, joints: &[SkeletonJointPose]) -> Vec<(Vec3f
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

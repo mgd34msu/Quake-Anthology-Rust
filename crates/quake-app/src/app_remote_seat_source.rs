@@ -14,7 +14,11 @@
 //! content swap (`loadQ3World`), pure-check messaging and the
 //! close/retire state.
 
+use crate::app_options::ApplicationOptions;
+use crate::net_q2_client::Q2ApplicationGameState;
 use crate::net_q3_client::{q3_info_value, Q3ClientContent};
+use crate::sim_remote_families::Q1RemoteWorld;
+use quake_contracts::session::SimulationOutput;
 use quake_network::q3_pak_references::ServerPakSet;
 use quake_network::q3_pure::{compare_q3_packages, ServerPak as PureServerPak};
 
@@ -87,10 +91,8 @@ pub fn validate_remote_seat(
                 return Err("Native Q3 remote requires IPv4".to_string());
             }
         }
-        RemoteSeatFamily::Q2 => {
-            if !download_permission_present {
-                return Err("Q2 remote client has no download policy".to_string());
-            }
+        RemoteSeatFamily::Q2 if !download_permission_present => {
+            return Err("Q2 remote client has no download policy".to_string());
         }
         _ => {}
     }
@@ -401,6 +403,116 @@ pub fn unified_player_command(is_unified_network: bool) -> bool {
 /// Q3 time nudge (`cl_timeNudge` integer value, 0 when unset).
 pub fn q3_time_nudge(cvar_value: Option<i64>) -> i64 {
     cvar_value.unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// `RemoteSeatSourceHooks` (`RemoteSeatSourceHooks` in TS: the host
+// seams the source forwards to — options, content mounts, content
+// selection/refresh, per-family world loads, Q3 initialize/shutdown,
+// the cinematic owner, publish/disconnect/print sinks and the demo
+// recording flag). Live content, mounts and cinematics stay
+// host-owned; the token structs below carry their identity and
+// write roots, and the seam trait dispatches every hook. Async TS
+// legs are synchronous Rust methods taking the same `assertCurrent`
+// guard the source passes across its async selection boundary.
+// ---------------------------------------------------------------------------
+
+/// Selected content mounts (`RemoteContentMounts` subset: identity
+/// token standing in for the object identity TS compares, plus its
+/// write roots).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSeatContentMounts {
+    pub token: u64,
+    pub write_root: String,
+    pub base_write_root: String,
+}
+
+/// Loaded application content (`LoadedApplicationContent` subset:
+/// identity token plus its mounts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSeatLoadedContent {
+    pub token: u64,
+    pub mounts: RemoteSeatContentMounts,
+}
+
+/// Host cinematic owner (`cinematic` in TS hooks: async `start`,
+/// sync `stop`).
+pub trait RemoteSeatCinematicHooks {
+    fn start(&mut self, name: &str, ended: &dyn Fn()) -> Result<(), String>;
+    fn stop(&mut self);
+}
+
+/// Host seams the remote seat source forwards to
+/// (`RemoteSeatSourceHooks` in TS).
+pub trait RemoteSeatSourceHooks {
+    /// `options()`: current `ApplicationOptions`.
+    fn options(&self) -> ApplicationOptions;
+    /// `mounts()`: current content mounts.
+    fn mounts(&self) -> RemoteSeatContentMounts;
+    /// `content()`: current loaded content.
+    fn content(&self) -> RemoteSeatLoadedContent;
+    /// `currentContent()`: current mounts, or `None` when absent.
+    fn current_content(&self) -> Option<RemoteSeatContentMounts>;
+    /// `selectContent(selection, assertCurrent)`: install the
+    /// selected remote content, checking `assertCurrent` around
+    /// the selection boundary.
+    fn select_content(
+        &mut self,
+        selection: &RemoteContentSelection,
+        assert_current: &dyn Fn() -> Result<(), String>,
+    ) -> Result<RemoteSeatContentMounts, String>;
+    /// `refreshContent(assertCurrent)`: refresh the current remote
+    /// content, checking `assertCurrent` around the refresh.
+    fn refresh_content(
+        &mut self,
+        assert_current: &dyn Fn() -> Result<(), String>,
+    ) -> Result<RemoteSeatContentMounts, String>;
+    /// `loadQ1World(world, refreshContent)` (QW passes `true`, Q1
+    /// `false`).
+    fn load_q1_world(
+        &mut self,
+        world: &Q1RemoteWorld,
+        refresh_content: bool,
+    ) -> Result<RemoteSeatLoadedContent, String>;
+    /// `loadQ2World(state)`.
+    fn load_q2_world(
+        &mut self,
+        state: &Q2ApplicationGameState,
+    ) -> Result<RemoteSeatLoadedContent, String>;
+    /// `loadQ3World(world, connection, preparedContent)`.
+    fn load_q3_world(
+        &mut self,
+        world: &Q1RemoteWorld,
+        connection: &RemoteQ3ConnectionInfo,
+        prepared_content: &RemoteSeatLoadedContent,
+    ) -> Result<RemoteSeatLoadedContent, String>;
+    /// `initializeQ3(connection)`.
+    fn initialize_q3(&mut self, connection: &RemoteQ3ConnectionInfo) -> Result<(), String>;
+    /// `shutdownQ3()`.
+    fn shutdown_q3(&mut self) -> Result<(), String>;
+    /// `cinematic` owner (Q2 presentation seam).
+    fn cinematic(&mut self) -> &mut dyn RemoteSeatCinematicHooks;
+    /// `publish(output)`.
+    fn publish(&mut self, output: &SimulationOutput);
+    /// `disconnected(reason)`.
+    fn disconnected(&mut self, reason: &str);
+    /// `print(text)`.
+    fn print(&mut self, text: &str);
+    /// `recording()` (QW `demoRecording` leg).
+    fn recording(&self) -> bool;
+}
+
+/// QW `mapChecksum` leg (`quakeWorldMapChecksum2` over the current
+/// content's `mounts.read(world.map)` bytes).
+pub fn qw_map_checksum(map_bytes: &[u8]) -> Result<i32, String> {
+    quake_network::checksum::quake_world_map_checksum2(map_bytes)
+}
+
+/// QW `demoRecording` leg (`() => hooks.recording()`; the
+/// `demoPlayback` leg stays the unconditional `false` in
+/// `qw_demo_playback`).
+pub fn qw_demo_recording(recording: bool) -> bool {
+    recording
 }
 
 // ---------------------------------------------------------------------------

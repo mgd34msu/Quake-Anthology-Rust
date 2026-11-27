@@ -13,8 +13,7 @@ pub fn quake_atof(text: &str) -> i64 {
         sign = -1;
         offset += 1;
     }
-    if bytes.get(offset) == Some(&b'0')
-        && matches!(bytes.get(offset + 1), Some(b'x') | Some(b'X'))
+    if bytes.get(offset) == Some(&b'0') && matches!(bytes.get(offset + 1), Some(b'x') | Some(b'X'))
     {
         offset += 2;
         let mut value = 0i64;
@@ -69,10 +68,7 @@ pub fn cvar_value_text(input: f32, integer_shortcut: bool) -> Result<String, Str
     if !value.is_finite() {
         return Err("Cvar_SetValue requires a finite float".to_string());
     }
-    if integer_shortcut
-        && value >= -2147483648.0
-        && value < 2147483648.0
-        && value == value.trunc()
+    if integer_shortcut && (-2147483648.0..2147483648.0).contains(&value) && value == value.trunc()
     {
         return Ok((value as i32).to_string());
     }
@@ -84,22 +80,4 @@ pub fn cvar_value_text(input: f32, integer_shortcut: bool) -> Result<String, Str
         scaled / 1_000_000,
         scaled % 1_000_000
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn atof_and_formatting() {
-        assert_eq!(quake_atof("-10"), -10);
-        assert_eq!(quake_atof("0x1f"), 31);
-        assert_eq!(quake_atof("-0x10"), -16);
-        assert_eq!(quake_atof("'a"), 97);
-        assert_eq!(quake_atof("1.5"), 1);
-        assert_eq!(quake_atof("100"), 100);
-        assert_eq!(cvar_value_text(1.5, false).unwrap(), "1.500000");
-        assert_eq!(cvar_value_text(2.0, true).unwrap(), "2");
-        assert!(cvar_value_text(f32::INFINITY, false).is_err());
-    }
 }

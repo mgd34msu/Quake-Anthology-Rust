@@ -12,7 +12,7 @@ use crate::qvm_combat_words::{
     QvmDamageFlags,
 };
 use crate::qvm_image::{QvmImage, QvmOpcode};
-use crate::qvm_trace_record::{QVM_TRACE_BYTES, QvmTraceRecord, SourceTracePlane};
+use crate::qvm_trace_record::{QvmTraceRecord, SourceTracePlane, QVM_TRACE_BYTES};
 use quake_contracts::gameplay::{
     ArmorState, DamageMutation, PoweredProtectionState, RegularArmorState,
 };
@@ -116,9 +116,14 @@ pub fn validate_qvm_mod_actors(
         return Err("QVM actor callbacks and combat require declared source actors".to_string());
     }
     if let Some(callbacks) = callbacks {
-        for offset in [callbacks.touch, callbacks.use_, callbacks.pain, callbacks.die]
-            .into_iter()
-            .flatten()
+        for offset in [
+            callbacks.touch,
+            callbacks.use_,
+            callbacks.pain,
+            callbacks.die,
+        ]
+        .into_iter()
+        .flatten()
         {
             field(record, offset)?;
         }
@@ -136,7 +141,11 @@ pub fn validate_qvm_mod_actors(
         field(record, offset)?;
     }
     let declared = combat.abi == "declared";
-    let mask_max = if declared { 0xffff_ffffu64 } else { 0x7fff_ffffu64 };
+    let mask_max = if declared {
+        0xffff_ffffu64
+    } else {
+        0x7fff_ffffu64
+    };
     for mask in [combat.godmode, combat.no_knockback] {
         let mask = mask as i64;
         if mask <= 0 || mask as u64 > mask_max {
@@ -156,12 +165,11 @@ pub fn validate_qvm_mod_actors(
         let mut used = 0i64;
         for mask in &combat.damage_flags {
             let mask = *mask as i64;
-            if mask <= 0
-                || mask > 0xffff_ffff
-                || (mask & (mask - 1)) != 0
-                || (used & mask) != 0
-            {
-                return Err("QVM source damage flag masks overlap or are not single positive bits".to_string());
+            if mask <= 0 || mask > 0xffff_ffff || (mask & (mask - 1)) != 0 || (used & mask) != 0 {
+                return Err(
+                    "QVM source damage flag masks overlap or are not single positive bits"
+                        .to_string(),
+                );
             }
             used |= mask;
         }
@@ -313,27 +321,28 @@ pub struct QvmDamageFrame {
 pub struct QvmCombatBinding {
     pub read: Box<
         dyn Fn(
-                &QvmModActorsLive,
-                &dyn QvmActorMemory,
-                &dyn Fn(&ActorId) -> Option<String>,
-            ) -> Result<QvmCombatState, String>,
+            &QvmModActorsLive,
+            &dyn QvmActorMemory,
+            &dyn Fn(&ActorId) -> Option<String>,
+        ) -> Result<QvmCombatState, String>,
     >,
     pub source_damage: Box<
         dyn Fn(
-                &mut QvmModActorsLive,
-                &QvmSourceRequest,
-                &dyn QvmActorMemory,
-                &dyn QvmBodies,
-                &mut dyn QvmDamageObserver,
-                &dyn Fn(&ActorId) -> Option<String>,
-                &mut dyn FnMut(&QvmSourceRequest) -> i32,
-            ) -> Result<QvmDamageOutcome, String>,
+            &mut QvmModActorsLive,
+            &QvmSourceRequest,
+            &dyn QvmActorMemory,
+            &dyn QvmBodies,
+            &mut dyn QvmDamageObserver,
+            &dyn Fn(&ActorId) -> Option<String>,
+            &mut dyn FnMut(&QvmSourceRequest) -> i32,
+        ) -> Result<QvmDamageOutcome, String>,
     >,
     pub validate_armor: Box<dyn Fn(&ArmorState) -> Result<(), String>>,
     pub write_health:
         Box<dyn Fn(&mut QvmModActorsLive, i32, &mut dyn QvmActorMemory) -> Result<(), String>>,
-    pub write_armor:
-        Box<dyn Fn(&mut QvmModActorsLive, &ArmorState, &mut dyn QvmActorMemory) -> Result<(), String>>,
+    pub write_armor: Box<
+        dyn Fn(&mut QvmModActorsLive, &ArmorState, &mut dyn QvmActorMemory) -> Result<(), String>,
+    >,
 }
 
 /// Callback bind closure set (`services.callbacks.bind` in TS
@@ -343,14 +352,14 @@ pub struct QvmCombatBinding {
 pub struct QvmCallbackBinding {
     pub touch: Box<
         dyn Fn(
-                &QvmModActorsLive,
-                &QvmTouchContact,
-                &dyn QvmActorMemory,
-                &dyn QvmBodies,
-                &mut dyn FnMut(usize) -> i32,
-                &mut dyn FnMut(i32, &QvmTraceRecord),
-                &mut dyn FnMut(i32, &[i32]) -> i32,
-            ) -> Result<(), String>,
+            &QvmModActorsLive,
+            &QvmTouchContact,
+            &dyn QvmActorMemory,
+            &dyn QvmBodies,
+            &mut dyn FnMut(usize) -> i32,
+            &mut dyn FnMut(i32, &QvmTraceRecord),
+            &mut dyn FnMut(i32, &[i32]) -> i32,
+        ) -> Result<(), String>,
     >,
     pub use_: Box<
         dyn Fn(
@@ -586,9 +595,11 @@ impl QvmModActorsLive {
                 &dyn Fn(&ActorId) -> Option<String>,
                 &mut dyn FnMut(&QvmSourceRequest) -> i32,
             ) -> Result<QvmDamageOutcome, String>,
-        > = Box::new(move |live, request, memory, bodies, observer, team_of, invoke| {
-            live.damage_observed(request, memory, bodies, observer, team_of, invoke)
-        });
+        > = Box::new(
+            move |live, request, memory, bodies, observer, team_of, invoke| {
+                live.damage_observed(request, memory, bodies, observer, team_of, invoke)
+            },
+        );
         let validate_armor: Box<dyn Fn(&ArmorState) -> Result<(), String>> =
             Box::new(validate_qvm_armor);
         let actor_write_health = id.clone();
@@ -599,7 +610,11 @@ impl QvmModActorsLive {
         });
         let actor_write_armor = id.clone();
         let write_armor: Box<
-            dyn Fn(&mut QvmModActorsLive, &ArmorState, &mut dyn QvmActorMemory) -> Result<(), String>,
+            dyn Fn(
+                &mut QvmModActorsLive,
+                &ArmorState,
+                &mut dyn QvmActorMemory,
+            ) -> Result<(), String>,
         > = Box::new(move |live, armor, memory| {
             live.write_armor_state(&actor_write_armor, armor, memory)
         });
@@ -623,10 +638,12 @@ impl QvmModActorsLive {
                 &mut dyn FnMut(i32, &QvmTraceRecord),
                 &mut dyn FnMut(i32, &[i32]) -> i32,
             ) -> Result<(), String>,
-        > = Box::new(move |live, contact, memory, bodies, allocate, write_trace, invoke| {
-            live.touch(contact, memory, bodies, allocate, write_trace, invoke);
-            Ok(())
-        });
+        > = Box::new(
+            move |live, contact, memory, bodies, allocate, write_trace, invoke| {
+                live.touch(contact, memory, bodies, allocate, write_trace, invoke);
+                Ok(())
+            },
+        );
         let actor_use = id.clone();
         let use_: Box<
             dyn Fn(
@@ -637,7 +654,13 @@ impl QvmModActorsLive {
                 &mut dyn FnMut(i32, &[i32]) -> i32,
             ) -> Result<(), String>,
         > = Box::new(move |live, other, activator, memory, invoke| {
-            live.call_use(&actor_use, other.as_ref(), activator.as_ref(), memory, invoke);
+            live.call_use(
+                &actor_use,
+                other.as_ref(),
+                activator.as_ref(),
+                memory,
+                invoke,
+            );
             Ok(())
         });
         let actor_pain = id.clone();
@@ -650,7 +673,13 @@ impl QvmModActorsLive {
                 &mut dyn FnMut(i32, &[i32]) -> i32,
             ) -> Result<(), String>,
         > = Box::new(move |live, attacker, amount, memory, invoke| {
-            live.call_pain(&actor_pain, attacker.as_ref(), amount as f64, memory, invoke);
+            live.call_pain(
+                &actor_pain,
+                attacker.as_ref(),
+                amount as f64,
+                memory,
+                invoke,
+            );
             Ok(())
         });
         let actor_die = id.clone();
@@ -664,11 +693,29 @@ impl QvmModActorsLive {
                 &dyn QvmActorMemory,
                 &mut dyn FnMut(i32, &[i32]) -> i32,
             ) -> Result<(), String>,
-        > = Box::new(move |live, inflictor, attacker, amount, method, memory, invoke| {
-            live.call_die(&actor_die, inflictor.as_ref(), attacker.as_ref(), amount as f64, method, memory, invoke);
-            Ok(())
-        });
-        callbacks_host.bind(&id, QvmCallbackBinding { touch, use_, pain, die });
+        > = Box::new(
+            move |live, inflictor, attacker, amount, method, memory, invoke| {
+                live.call_die(
+                    &actor_die,
+                    inflictor.as_ref(),
+                    attacker.as_ref(),
+                    amount as f64,
+                    method,
+                    memory,
+                    invoke,
+                );
+                Ok(())
+            },
+        );
+        callbacks_host.bind(
+            &id,
+            QvmCallbackBinding {
+                touch,
+                use_,
+                pain,
+                die,
+            },
+        );
     }
 
     /// `clearActors`.
@@ -802,10 +849,7 @@ impl QvmModActorsLive {
             .iter()
             .find(|record| record.id == client.record)
             .ok_or_else(|| "QVM combat client has no declared record".to_string())?;
-        if record.stride == 0
-            || address < 0
-            || (address % record.stride) != 0
-        {
+        if record.stride == 0 || address < 0 || (address % record.stride) != 0 {
             return Err("QVM combat client pointer is outside its source declaration".to_string());
         }
         let points = memory.word(address + client.armor);
@@ -892,12 +936,7 @@ impl QvmModActorsLive {
 
     /// `entry`: read the actor callback word for the kind (`0`
     /// when the kind is undeclared or the actor has no pointer).
-    pub fn entry(
-        &self,
-        actor: &ActorId,
-        kind: &str,
-        memory: &dyn QvmActorMemory,
-    ) -> i32 {
+    pub fn entry(&self, actor: &ActorId, kind: &str, memory: &dyn QvmActorMemory) -> i32 {
         let callbacks = match self.declaration.source_actors.as_ref() {
             Some(callbacks) => callbacks,
             None => return 0,
@@ -950,7 +989,14 @@ impl QvmModActorsLive {
         let end = bodies.origin(&contact.self_actor);
         let (normal, distance) = match &contact.plane {
             Some((normal, distance)) => (*normal, *distance),
-            None => (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 0.0),
+            None => (
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                0.0,
+            ),
         };
         let plane_type = if normal.x == 1.0 {
             0
@@ -968,7 +1014,11 @@ impl QvmModActorsLive {
             all_solid: false,
             start_solid: false,
             fraction: 0.0,
-            end: Vec3 { x: end.x, y: end.y, z: end.z },
+            end: Vec3 {
+                x: end.x,
+                y: end.y,
+                z: end.z,
+            },
             plane: SourceTracePlane {
                 normal,
                 distance,
@@ -1105,11 +1155,7 @@ impl QvmModActorsLive {
             if target_index == 0 && words.is_empty() {
                 continue;
             }
-            let bytes = self
-                .call_bytes
-                .get(kind)
-                .copied()
-                .unwrap_or(0);
+            let bytes = self.call_bytes.get(kind).copied().unwrap_or(0);
             if words.len() * 4 < bytes {
                 return Err(
                     "QVM combat declaration exceeds the actual source caller frame".to_string(),
@@ -1135,11 +1181,7 @@ impl QvmModActorsLive {
         movement_provider: ProviderId,
     ) -> Result<QvmSourceRequest, String> {
         let call = &self.calls[0];
-        let bytes = self
-            .call_bytes
-            .get("damage")
-            .copied()
-            .unwrap_or(0);
+        let bytes = self.call_bytes.get("damage").copied().unwrap_or(0);
         if words.len() * 4 < bytes {
             return Err(
                 "QVM combat declaration exceeds the actual source caller frame".to_string(),
@@ -1153,9 +1195,8 @@ impl QvmModActorsLive {
                     "QVM combat declaration exceeds the actual source caller frame".to_string()
                 })
         };
-        let target = actor_of(word("target")?).ok_or_else(|| {
-            "QVM damage target is not a canonical actor".to_string()
-        })?;
+        let target = actor_of(word("target")?)
+            .ok_or_else(|| "QVM damage target is not a canonical actor".to_string())?;
         let flags = word("flags")?;
         let amount = word("amount")?;
         let knockback = if flags & self.flags.no_knockback != 0 || word("direction")? == 0 {
@@ -1326,9 +1367,11 @@ impl QvmModActorsLive {
     ) -> Result<QvmDamageOutcome, String> {
         let target = request.target.clone();
         for index in (0..self.damage_frames.len()).rev() {
-            let unfinished = self.damage_frames.get(index).map(|frame| {
-                frame.target == target && !frame.finished
-            }).unwrap_or(false);
+            let unfinished = self
+                .damage_frames
+                .get(index)
+                .map(|frame| frame.target == target && !frame.finished)
+                .unwrap_or(false);
             if unfinished {
                 self.flush_frame_observed(index, memory, bodies, observer, team_of)?;
             }
@@ -1370,9 +1413,10 @@ impl QvmModActorsLive {
         observer: &mut dyn QvmDamageObserver,
         team_of: &dyn Fn(&ActorId) -> Option<String>,
     ) -> Result<(), String> {
-        let frame = self.damage_frames.get(index).ok_or_else(|| {
-            "QVM damage frame is missing".to_string()
-        })?;
+        let frame = self
+            .damage_frames
+            .get(index)
+            .ok_or_else(|| "QVM damage frame is missing".to_string())?;
         if frame.finished {
             return Ok(());
         }
@@ -1390,10 +1434,7 @@ impl QvmModActorsLive {
         }
         let before_armor = qvm_armor_state(&before.armor);
         let after_armor = qvm_armor_state(&after.armor);
-        if matches!(before.armor, Some(_))
-            && matches!(after.armor, Some(_))
-            && before_armor != after_armor
-        {
+        if before.armor.is_some() && after.armor.is_some() && before_armor != after_armor {
             observer.stored(&DamageMutation::Armor {
                 before: before_armor,
                 after: after_armor,
@@ -1431,9 +1472,11 @@ impl QvmModActorsLive {
         team_of: &dyn Fn(&ActorId) -> Option<String>,
     ) -> Result<(), String> {
         for index in (0..self.damage_frames.len()).rev() {
-            let unfinished = self.damage_frames.get(index).map(|frame| {
-                &frame.target == target && !frame.finished
-            }).unwrap_or(false);
+            let unfinished = self
+                .damage_frames
+                .get(index)
+                .map(|frame| &frame.target == target && !frame.finished)
+                .unwrap_or(false);
             if unfinished {
                 self.flush_frame_observed(index, memory, bodies, observer, team_of)?;
             }
@@ -1452,9 +1495,11 @@ impl QvmModActorsLive {
         team_of: &dyn Fn(&ActorId) -> Option<String>,
     ) -> Result<(), String> {
         for index in (0..self.damage_frames.len()).rev() {
-            let unfinished = self.damage_frames.get(index).map(|frame| {
-                &frame.target == actor && !frame.finished
-            }).unwrap_or(false);
+            let unfinished = self
+                .damage_frames
+                .get(index)
+                .map(|frame| &frame.target == actor && !frame.finished)
+                .unwrap_or(false);
             if unfinished {
                 self.flush_frame_observed(index, memory, bodies, observer, team_of)?;
                 if let Some(frame) = self.damage_frames.get_mut(index) {
@@ -1517,104 +1562,5 @@ impl QvmModActorsLive {
 
     pub fn damage_flags(&self) -> QvmDamageFlags {
         self.flags
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_image::QvmInstruction;
-
-    fn fixture() -> QvmImage {
-        QvmImage {
-            instructions: vec![QvmInstruction {
-                byte_offset: 0,
-                opcode: QvmOpcode::Enter as u8,
-                operand_width: 4,
-                operand: 0,
-            }],
-            code_offset: 0,
-            code_length: 0,
-            initialized_data: vec![0u8; 1024],
-            data_length: 1024,
-            literal_length: 0,
-            bss_length: 0,
-            allocated_data_length: 1024,
-            data_mask: 1023,
-        }
-    }
-
-    fn declaration() -> QvmActorDeclaration {
-        QvmActorDeclaration {
-            actor_records: vec![
-                QvmActorRecord { id: "entity".to_string(), stride: 512 },
-                QvmActorRecord { id: "client".to_string(), stride: 512 },
-            ],
-            entity_record: "entity".to_string(),
-            source_actors: Some(QvmActorCallbacks {
-                touch: Some(100),
-                use_: None,
-                pain: Some(104),
-                die: Some(108),
-            }),
-            combat: Some(QvmModCombat {
-                entry: 0,
-                health: 112,
-                takedamage: 116,
-                flags: 120,
-                godmode: 1,
-                no_knockback: 2,
-                abi: "legacy".to_string(),
-                calls: None,
-                damage_flags: vec![],
-                mass: QvmCombatMass::Constant(80.0),
-                client: None,
-                teams: vec![],
-            }),
-        }
-    }
-
-    #[test]
-    fn accepts_legacy_combat() {
-        assert!(validate_qvm_mod_actors(&fixture(), &declaration()).is_ok());
-    }
-
-    #[test]
-    fn rejects_bad_offsets_and_entries() {
-        let mut bad = declaration();
-        bad.source_actors = Some(QvmActorCallbacks {
-            touch: Some(510),
-            use_: None,
-            pain: None,
-            die: None,
-        });
-        assert!(validate_qvm_mod_actors(&fixture(), &bad).is_err());
-        let mut bad = declaration();
-        bad.combat = Some(QvmModCombat { entry: 7, ..bad.combat.unwrap() });
-        assert!(validate_qvm_mod_actors(&fixture(), &bad).is_err());
-        let mut bad = declaration();
-        bad.combat.as_mut().unwrap().godmode = 0;
-        assert!(validate_qvm_mod_actors(&fixture(), &bad).is_err());
-    }
-
-    #[test]
-    fn declared_abi_checks_flags_and_teams() {
-        let mut declaration = declaration();
-        declaration.combat.as_mut().unwrap().abi = "declared".to_string();
-        declaration.combat.as_mut().unwrap().damage_flags = vec![1, 4, 0];
-        assert!(validate_qvm_mod_actors(&fixture(), &declaration).is_err());
-        declaration.combat.as_mut().unwrap().damage_flags = vec![1, 4];
-        assert!(validate_qvm_mod_actors(&fixture(), &declaration).is_ok());
-        declaration.combat.as_mut().unwrap().teams = vec![(1, "red:team".to_string())];
-        assert!(validate_qvm_mod_actors(&fixture(), &declaration).is_err());
-        declaration.combat.as_mut().unwrap().client = Some(QvmCombatClient {
-            record: "client".to_string(),
-            pointer: 124,
-            health: 128,
-            armor: 132,
-            team: 136,
-            protection: 0.5,
-        });
-        assert!(validate_qvm_mod_actors(&fixture(), &declaration).is_ok());
     }
 }

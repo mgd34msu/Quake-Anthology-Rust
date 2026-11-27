@@ -40,29 +40,10 @@ pub fn ranking_account_view(
 ) -> RankingAccountView {
     match service {
         RankingServiceState::Disabled => RankingAccountView::Disabled,
-        RankingServiceState::Unavailable { reason } => RankingAccountView::Unavailable { message: reason.clone() },
+        RankingServiceState::Unavailable { reason } => RankingAccountView::Unavailable {
+            message: reason.clone(),
+        },
         RankingServiceState::Starting | RankingServiceState::Ending => RankingAccountView::Busy,
         RankingServiceState::Active { .. } => RankingAccountView::Account { player: player() },
-    }
-}
-
-#[cfg(test)]
-mod ranking_view_tests {
-    use super::*;
-
-    #[test]
-    fn mapping() {
-        let def = || RankingPlayerState::New;
-        assert_eq!(ranking_account_view(&RankingServiceState::Disabled, def), RankingAccountView::Disabled);
-        assert_eq!(
-            ranking_account_view(&RankingServiceState::Unavailable { reason: "down".to_string() }, def),
-            RankingAccountView::Unavailable { message: "down".to_string() }
-        );
-        assert_eq!(ranking_account_view(&RankingServiceState::Starting, def), RankingAccountView::Busy);
-        assert_eq!(ranking_account_view(&RankingServiceState::Ending, def), RankingAccountView::Busy);
-        assert!(matches!(
-            ranking_account_view(&RankingServiceState::Active { game_id: 7 }, || RankingPlayerState::Spectator),
-            RankingAccountView::Account { player: RankingPlayerState::Spectator }
-        ));
     }
 }

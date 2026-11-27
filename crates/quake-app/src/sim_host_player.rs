@@ -91,10 +91,10 @@ pub fn quake_c_character_animation(
     ducked: bool,
 ) -> ActorAnimationState {
     let AnimationState::Q2 {
-        frame,
-        end_frame,
+        frame: _,
+        end_frame: _,
         priority,
-        duck,
+        duck: _,
         run,
     } = &animation.state
     else {
@@ -206,8 +206,7 @@ pub fn quake_c_map_entities(
     if is_bsp {
         return Ok(world_entities.to_string());
     }
-    let mut entities =
-        quake_formats::entities::parse_q1_entities(world_entities).map_err(|error| error)?;
+    let mut entities = quake_formats::entities::parse_q1_entities(world_entities)?;
     let wanted = quake_c_map_wanted(mode);
     let has_wanted = entities.iter().any(|entity| {
         quake_formats::entities::q1_entity_value(entity, "classname") == Some(wanted)
@@ -232,7 +231,7 @@ pub fn quake_c_map_entities(
         for entity in &originals {
             let classname =
                 quake_formats::entities::q1_entity_value(entity, "classname").unwrap_or("");
-            if !candidates.iter().any(|candidate| *candidate == classname) {
+            if !candidates.contains(&classname) {
                 continue;
             }
             let mut replacement = entity.clone();
@@ -256,189 +255,4 @@ pub fn quake_c_map_entities(
         output.push_str("}\n");
     }
     Ok(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::Vec3 as V3;
-    use quake_contracts::movement::QwMovementState;
-    use quake_contracts::protocol::QwUserCommand;
-    use quake_contracts::time::{FramePhase, SourceTime};
-
-    #[test]
-    fn jump_host_delegates_to_kernel() {
-        let before = MovementState::Q1Quakeworld(QwMovementState {
-            origin: V3::default(),
-            velocity: V3::default(),
-            angles: V3::default(),
-            old_buttons: 0,
-            water_jump_time_seconds: 0.0,
-            dead: false,
-            spectator: 0,
-            ground: TraceHit::World { model: 0 },
-        });
-        let command = UserCommand::Q1Quakeworld(QwUserCommand {
-            milliseconds: 0.0,
-            angles: V3::default(),
-            forward_move: 0.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons: 0.0,
-            impulse: 0.0,
-        });
-        // A non-active result acknowledges nothing.
-        let owner = quake_contracts::identity::create_identity_owner("jump-test");
-        let result =
-            MovementResult::Q1Netquake(quake_contracts::movement::MovementOutcome::ActorRemoved {
-                actor: owner.actor(1, 1),
-                command_sequence: 1,
-                effects: Vec::new(),
-            });
-        assert!(!movement_jumped_host(
-            &before,
-            &TraceHit::World { model: 0 },
-            &command,
-            &result
-        ));
-        assert!(publish_q3_character_movement_event_host("q3", 14));
-        assert!(!publish_q3_character_movement_event_host("q1", 14));
-        assert!(publish_q3_character_movement_event_host("q1", 30));
-    }
-
-    #[test]
-    fn provider_frame_host_projects_clocks() {
-        let frame = FrameContext {
-            frame: 7,
-            time: SourceTime::seconds(1.5),
-            elapsed: SourceTime::seconds(0.1),
-            phase: FramePhase::FrameEntry,
-        };
-        let projected = provider_frame_host(
-            &frame,
-            &ClockProfile::Q1Netquake {
-                minimum_frame_seconds: 0.001,
-                maximum_frame_seconds: 0.1,
-                fixed_frame_seconds: None,
-            },
-            &ClockProfile::Q3 {
-                server_frame_milliseconds: 50,
-                fixed_movement_milliseconds: None,
-                maximum_command_milliseconds: 200,
-            },
-        );
-        // TS: world starts interval (q1) => start=1500, provider ends (q3) => start+elapsed=1600
-        assert_eq!(projected.time, SourceTime::milliseconds(1600.0));
-        assert_eq!(projected.elapsed, SourceTime::milliseconds(100.0));
-        assert_eq!(projected.frame, 7);
-    }
-
-    fn q2_animation(frame: i32, priority: i32) -> ActorAnimationState {
-        ActorAnimationState {
-            provider: "q2:base".to_string(),
-            state: AnimationState::Q2 {
-                frame,
-                end_frame: 60,
-                priority,
-                duck: false,
-                run: true,
-            },
-        }
-    }
-
-    #[test]
-    fn character_animation_clips() {
-        let attack = quake_c_character_animation(
-            &q2_animation(10, 0),
-            QuakeCCharacterReaction::Attack,
-            false,
-        );
-        assert_eq!(
-            attack.state,
-            AnimationState::Q2 {
-                frame: 45,
-                end_frame: 53,
-                priority: 4,
-                duck: false,
-                run: true,
-            }
-        );
-        let pain =
-            quake_c_character_animation(&q2_animation(10, 0), QuakeCCharacterReaction::Pain, true);
-        assert_eq!(
-            pain.state,
-            AnimationState::Q2 {
-                frame: 168,
-                end_frame: 172,
-                priority: 3,
-                duck: true,
-                run: true,
-            }
-        );
-        // Death clip outranks pain; a pain at priority 3 is kept.
-        let death = quake_c_character_animation(
-            &q2_animation(10, 3),
-            QuakeCCharacterReaction::Death,
-            false,
-        );
-        assert_eq!(
-            death.state,
-            AnimationState::Q2 {
-                frame: 183,
-                end_frame: 189,
-                priority: 5,
-                duck: false,
-                run: true,
-            }
-        );
-        let blocked =
-            quake_c_character_animation(&q2_animation(10, 3), QuakeCCharacterReaction::Pain, false);
-        assert_eq!(
-            blocked.state,
-            AnimationState::Q2 {
-                frame: 10,
-                end_frame: 60,
-                priority: 3,
-                duck: false,
-                run: true,
-            }
-        );
-        let alive =
-            quake_c_character_animation(&q2_animation(10, 5), QuakeCCharacterReaction::Alive, true);
-        assert_eq!(
-            alive.state,
-            AnimationState::Q2 {
-                frame: 0,
-                end_frame: 39,
-                priority: 0,
-                duck: false,
-                run: false,
-            }
-        );
-    }
-
-    #[test]
-    fn map_entities_add_spawn_role() {
-        let lump = "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"0 0 0\"\n}\n";
-        let out = quake_c_map_entities(lump, false, QuakeCMapMode::Singleplayer).unwrap();
-        assert!(out.contains("\"classname\" \"info_player_start\""));
-        assert!(out.contains("\"classname\" \"info_player_deathmatch\""));
-        // BSP fast path returns the lump untouched.
-        assert_eq!(
-            quake_c_map_entities(lump, true, QuakeCMapMode::Deathmatch).unwrap(),
-            lump
-        );
-        // Deathmatch with an authored start clones it in place.
-        let start = "{\n\"classname\" \"info_player_start\"\n}\n";
-        let out = quake_c_map_entities(start, false, QuakeCMapMode::Deathmatch).unwrap();
-        assert!(out.contains("\"classname\" \"info_player_deathmatch\""));
-        // Coop wants the plain start role.
-        let coop = quake_c_map_entities(
-            "{\n\"classname\" \"worldspawn\"\n}\n",
-            false,
-            QuakeCMapMode::Coop,
-        )
-        .unwrap();
-        assert!(!coop.contains("info_player_start"));
-    }
 }

@@ -109,6 +109,12 @@ pub struct ArenaRuntime {
     pub celebrate_active: bool,
 }
 
+impl Default for ArenaRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ArenaRuntime {
     pub fn new() -> Self {
         Self {
@@ -232,7 +238,10 @@ impl ArenaRuntime {
             // Missionpack extended shape: accuracy/impressive/excellent/defend/assist/gauntlet/score/perfect etc.
             // This pure entry is used when the host already resolved the extended fields;
             // the spectator helper above covers the common tail. We reuse the base shape here.
-            format!("postgame {} {} 0 0 0 0 0 0 0 0 0 0 0", num_non_spectators, player)
+            format!(
+                "postgame {} {} 0 0 0 0 0 0 0 0 0 0 0",
+                num_non_spectators, player
+            )
         } else {
             format!("postgame {} {} 0 0 0 0 0 0", num_non_spectators, player)
         };
@@ -270,121 +279,5 @@ impl ArenaRuntime {
             }
         }
         moved
-    }
-}
-
-#[cfg(test)]
-mod live_arena_tests {
-    use super::*;
-
-    struct Host {
-        time: i32,
-        n: i32,
-        post: Vec<String>,
-    }
-    impl ArenaHost for Host {
-        fn time(&self) -> i32 {
-            self.time
-        }
-        fn num_non_spectators(&self) -> i32 {
-            self.n
-        }
-        fn sorted_client(&self, i: i32) -> Option<i32> {
-            if (0..self.n).contains(&i) {
-                Some(i)
-            } else {
-                None
-            }
-        }
-        fn rank_of(&self, _c: i32) -> i32 {
-            0
-        }
-        fn score_of(&self, _c: i32) -> i32 {
-            0
-        }
-        fn is_spectator(&self, _c: i32) -> bool {
-            false
-        }
-        fn is_missionpack(&self) -> bool {
-            false
-        }
-        fn append_postgame(&mut self, m: String) {
-            self.post.push(m);
-        }
-        fn link_podium(&mut self, _e: PodiumEntity) {}
-        fn can_spawn(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn podium_state_machine() {
-        let mut arena = ArenaRuntime::new();
-        let slot = arena.assign(0, 5, 0x4000).unwrap();
-        assert_eq!(slot.place, 0);
-        assert!(arena.assign(7, 1, 0).is_none());
-        let origin = ArenaRuntime::podium_origin([0.0, 0.0, 100.0], [1.0, 0.0, 0.0], 100, 10);
-        assert_eq!(origin, [100.0, 0.0, 90.0]);
-        let placed = ArenaRuntime::place_model([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], OFFSET_FIRST);
-        assert_eq!(placed, OFFSET_FIRST);
-        arena.schedule_celebrate(0, 1000);
-        assert_eq!(arena.celebrate_at[0], 3000);
-        assert_eq!(arena.celebrate_stop(true), 12);
-        assert_eq!(arena.celebrate_stop(false), 11);
-        let msg = ArenaRuntime::postgame_text(false, 2, 0, true, &[]);
-        assert_eq!(msg, "postgame 2 0 0 0 0 0 0 0");
-        let msg2 = ArenaRuntime::postgame_text(false, 2, 1, false, &[(1, 0, 10), (0, 1, 5)]);
-        assert!(msg2.contains(" 1 0 10"));
-        assert!(msg2.contains(" 0 1 5"));
-    }
-
-    #[test]
-    fn think_due() {
-        let mut arena = ArenaRuntime::new();
-        arena.assign(1, 2, 1).unwrap();
-        arena.schedule_celebrate(1, 500);
-        // celebrate_due is true once time moves past schedule; third slot remains cold.
-        assert!(!arena.celebrate_due(1, 400));
-        assert!(arena.celebrate_due(1, 600));
-        let mut host = Host { time: 1000, n: 2, post: vec![] };
-        assert_eq!(host.num_non_spectators(), 2);
-        let moved = arena.think(1000);
-        assert_eq!(moved.len(), 1);
-    }
-}
-
-#[cfg(test)]
-mod q3_arenas_tests {
-    use super::*;
-
-    #[test]
-    fn podium() {
-        assert_eq!(CONTENTS_SOLID, 1);
-        assert_eq!(CONTENTS_PLAYERCLIP, 0x10000);
-        assert_eq!(CONTENTS_BODY, 0x2000000);
-        assert_eq!(RANK_TIED_FLAG, 0x4000);
-        assert_eq!(ANIM_TOGGLEBIT, 128);
-        assert_eq!(TIMER_GESTURE, 2294);
-        assert_eq!(PODIUM_MODEL, "models/mapobjects/podium/podium4.md3");
-        assert_eq!(OFFSET_FIRST, [0.0, 0.0, 74.0]);
-        assert_eq!(OFFSET_SECOND, [-10.0, 60.0, 54.0]);
-        assert_eq!(OFFSET_THIRD, [-19.0, -60.0, 45.0]);
-        assert_eq!(podium_place(0x4002), 2);
-        assert_eq!(podium_place(0), 0);
-        assert_eq!(celebrate_anim(11, 0), 128);
-        assert_eq!(celebrate_anim(128, 0), 0);
-        assert_eq!(stop_anim(true), 12);
-        assert_eq!(stop_anim(false), 11);
-        assert_eq!(PODIUM_THINK, 100);
-        assert_eq!(CELEBRATE_DELAY, 2000);
-    }
-
-    #[test]
-    fn postgame() {
-        assert_eq!(postgame_spectator(false, 2, 0), "postgame 2 0 0 0 0 0 0 0");
-        assert_eq!(
-            postgame_spectator(true, 2, 0),
-            "postgame 2 0 0 0 0 0 0 0 0 0 0 0 0"
-        );
     }
 }

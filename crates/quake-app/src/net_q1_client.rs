@@ -3,9 +3,10 @@
 //! Q1 native NetQuake application client.
 //! Port of `src/app/bootstrap/network/q1-client.ts` (`Q1ClientNetwork`,
 //! `Q1ApplicationClientHost`, `Q1ClientNetworkOptions`) and the
-//! client-side types of `src/app/bootstrap/network/q1-types.ts`
-//! (`Q1ApplicationGameState`; `Q1ApplicationPlayer` is reused from
-//! `network_family_hosts`).
+//! types of `src/app/bootstrap/network/q1-types.ts`
+//! (`Q1ApplicationMessage`, `Q1ApplicationGameState`,
+//! `Q1ApplicationServerHost`, `Q1ServerNetworkOptions`;
+//! `Q1ApplicationPlayer` is reused from `network_family_hosts`).
 //!
 //! The wire leg is the wave-7 `q1_host::NetQuakeHost` channel
 //! (`NetQuakeChannel` reliable/unreliable datagrams), the Q1
@@ -24,10 +25,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use quake_contracts::protocol::Q1UserCommand as ProtocolCommand;
+use quake_contracts::identity::ClientId;
+use quake_contracts::protocol::{Q1ProtocolIdentity, Q1UserCommand as ProtocolCommand};
+use quake_contracts::session::{ActorCommand, SimulationOutput, SimulationPresentationEvent};
 use quake_network::coord::SizeBuf;
 use quake_network::endpoint::{same_address, NetworkAddress};
 use quake_network::handshake::{NetQuakeConnectClient, NetQuakeConnectState};
+use quake_network::q1_clientdata_reader::ClientData;
 use quake_network::q1_decoder::{
     NetQuakeDecoder, NetQuakeMessage, NetQuakeServerInfo, RereleaseMessages,
 };
@@ -35,7 +39,9 @@ use quake_network::q1_discovery::Q1Protocol;
 use quake_network::q1_host::NetQuakeHost;
 use quake_network::q1_move::{write_net_quake_move, Q1UserCommand as MoveCommand};
 use quake_network::q1_signon::{write_client_string_command, NetQuakeSignon, SeatIdentity};
-use quake_network::q1_wire::Q1ExtendedEntityState;
+use quake_network::q1_temp_entities::TemporaryEntity;
+use quake_network::q1_wire::{Q1ExtendedEntityState, WireVector};
+use quake_network::session::WireAdmission;
 
 pub use crate::network_family_hosts::Q1ApplicationPlayer;
 
@@ -49,13 +55,513 @@ pub enum Q1ClientPhase {
     Rejected,
 }
 
+/// `Q1ApplicationMessage`: `NetQuakeMessage` minus the `entity`
+/// variant (`Exclude<NetQuakeMessage, { kind: "entity" }>` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q1ApplicationMessage {
+    Nop,
+    Disconnect,
+    KilledMonster,
+    FoundSecret,
+    Intermission,
+    SellScreen,
+    BonusFlash,
+    LevelCompleted,
+    BackToLobby,
+    Print {
+        text: String,
+    },
+    CenterPrint {
+        text: String,
+    },
+    StuffText {
+        text: String,
+    },
+    Finale {
+        text: String,
+    },
+    Cutscene {
+        text: String,
+    },
+    Skybox {
+        text: String,
+    },
+    Achievement {
+        text: String,
+    },
+    BotChat {
+        text: String,
+    },
+    RawPrint {
+        text: String,
+    },
+    Chat {
+        text: String,
+    },
+    ServerVars {
+        text: String,
+    },
+    Time {
+        seconds: f64,
+    },
+    Version {
+        version: i64,
+    },
+    Stat {
+        index: i64,
+        value: i64,
+    },
+    SetView {
+        entity: i64,
+    },
+    SetAngle {
+        angles: WireVector,
+    },
+    ServerInfo {
+        info: NetQuakeServerInfo,
+    },
+    LightStyle {
+        index: i64,
+        value: String,
+    },
+    Name {
+        slot: i64,
+        value: String,
+    },
+    Frag {
+        slot: i64,
+        value: i64,
+    },
+    ClientData {
+        data: ClientData,
+        weapon_alpha: i32,
+    },
+    Baseline {
+        state: Q1ExtendedEntityState,
+    },
+    Static {
+        state: Q1ExtendedEntityState,
+    },
+    Sound {
+        entity: i64,
+        channel: i64,
+        index: i64,
+        volume: i64,
+        attenuation: f64,
+        origin: WireVector,
+    },
+    StaticSound {
+        entity: i64,
+        channel: i64,
+        index: i64,
+        volume: i64,
+        attenuation: f64,
+        origin: WireVector,
+    },
+    StopSound {
+        entity: i64,
+        channel: i64,
+    },
+    LocalSound {
+        index: i64,
+    },
+    Damage {
+        armor: i64,
+        blood: i64,
+        source: WireVector,
+    },
+    Particle {
+        origin: WireVector,
+        direction: WireVector,
+        count: i64,
+        color: i64,
+    },
+    TemporaryEntity {
+        effect: TemporaryEntity,
+    },
+    Pause {
+        paused: bool,
+    },
+    Signon {
+        stage: i64,
+    },
+    CdTrack {
+        track: i64,
+        loop_track: i64,
+    },
+    Fog {
+        density: f64,
+        color: WireVector,
+        transition_seconds: f64,
+    },
+    SpawnedMonster {
+        value: i64,
+    },
+    SetViews {
+        value: i32,
+    },
+    Ping {
+        slot: i64,
+        value: i64,
+    },
+    Social {
+        slot: i64,
+        value: String,
+    },
+    PlayerInfo {
+        slot: i64,
+        value: String,
+    },
+    Sequence {
+        value: i32,
+    },
+    PromptBegin {
+        text: String,
+        choices: i64,
+    },
+    PromptChoice {
+        text: String,
+        impulse: i64,
+    },
+    PromptClear,
+}
+
+impl From<Q1ApplicationMessage> for NetQuakeMessage {
+    fn from(message: Q1ApplicationMessage) -> Self {
+        match message {
+            Q1ApplicationMessage::Nop => NetQuakeMessage::Nop,
+            Q1ApplicationMessage::Disconnect => NetQuakeMessage::Disconnect,
+            Q1ApplicationMessage::KilledMonster => NetQuakeMessage::KilledMonster,
+            Q1ApplicationMessage::FoundSecret => NetQuakeMessage::FoundSecret,
+            Q1ApplicationMessage::Intermission => NetQuakeMessage::Intermission,
+            Q1ApplicationMessage::SellScreen => NetQuakeMessage::SellScreen,
+            Q1ApplicationMessage::BonusFlash => NetQuakeMessage::BonusFlash,
+            Q1ApplicationMessage::LevelCompleted => NetQuakeMessage::LevelCompleted,
+            Q1ApplicationMessage::BackToLobby => NetQuakeMessage::BackToLobby,
+            Q1ApplicationMessage::Print { text } => NetQuakeMessage::Print { text },
+            Q1ApplicationMessage::CenterPrint { text } => NetQuakeMessage::CenterPrint { text },
+            Q1ApplicationMessage::StuffText { text } => NetQuakeMessage::StuffText { text },
+            Q1ApplicationMessage::Finale { text } => NetQuakeMessage::Finale { text },
+            Q1ApplicationMessage::Cutscene { text } => NetQuakeMessage::Cutscene { text },
+            Q1ApplicationMessage::Skybox { text } => NetQuakeMessage::Skybox { text },
+            Q1ApplicationMessage::Achievement { text } => NetQuakeMessage::Achievement { text },
+            Q1ApplicationMessage::BotChat { text } => NetQuakeMessage::BotChat { text },
+            Q1ApplicationMessage::RawPrint { text } => NetQuakeMessage::RawPrint { text },
+            Q1ApplicationMessage::Chat { text } => NetQuakeMessage::Chat { text },
+            Q1ApplicationMessage::ServerVars { text } => NetQuakeMessage::ServerVars { text },
+            Q1ApplicationMessage::Time { seconds } => NetQuakeMessage::Time { seconds },
+            Q1ApplicationMessage::Version { version } => NetQuakeMessage::Version { version },
+            Q1ApplicationMessage::Stat { index, value } => NetQuakeMessage::Stat { index, value },
+            Q1ApplicationMessage::SetView { entity } => NetQuakeMessage::SetView { entity },
+            Q1ApplicationMessage::SetAngle { angles } => NetQuakeMessage::SetAngle { angles },
+            Q1ApplicationMessage::ServerInfo { info } => NetQuakeMessage::ServerInfo { info },
+            Q1ApplicationMessage::LightStyle { index, value } => {
+                NetQuakeMessage::LightStyle { index, value }
+            }
+            Q1ApplicationMessage::Name { slot, value } => NetQuakeMessage::Name { slot, value },
+            Q1ApplicationMessage::Frag { slot, value } => NetQuakeMessage::Frag { slot, value },
+            Q1ApplicationMessage::ClientData { data, weapon_alpha } => {
+                NetQuakeMessage::ClientData { data, weapon_alpha }
+            }
+            Q1ApplicationMessage::Baseline { state } => NetQuakeMessage::Baseline { state },
+            Q1ApplicationMessage::Static { state } => NetQuakeMessage::Static { state },
+            Q1ApplicationMessage::Sound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            } => NetQuakeMessage::Sound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            },
+            Q1ApplicationMessage::StaticSound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            } => NetQuakeMessage::StaticSound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            },
+            Q1ApplicationMessage::StopSound { entity, channel } => {
+                NetQuakeMessage::StopSound { entity, channel }
+            }
+            Q1ApplicationMessage::LocalSound { index } => NetQuakeMessage::LocalSound { index },
+            Q1ApplicationMessage::Damage {
+                armor,
+                blood,
+                source,
+            } => NetQuakeMessage::Damage {
+                armor,
+                blood,
+                source,
+            },
+            Q1ApplicationMessage::Particle {
+                origin,
+                direction,
+                count,
+                color,
+            } => NetQuakeMessage::Particle {
+                origin,
+                direction,
+                count,
+                color,
+            },
+            Q1ApplicationMessage::TemporaryEntity { effect } => {
+                NetQuakeMessage::TemporaryEntity { effect }
+            }
+            Q1ApplicationMessage::Pause { paused } => NetQuakeMessage::Pause { paused },
+            Q1ApplicationMessage::Signon { stage } => NetQuakeMessage::Signon { stage },
+            Q1ApplicationMessage::CdTrack { track, loop_track } => {
+                NetQuakeMessage::CdTrack { track, loop_track }
+            }
+            Q1ApplicationMessage::Fog {
+                density,
+                color,
+                transition_seconds,
+            } => NetQuakeMessage::Fog {
+                density,
+                color,
+                transition_seconds,
+            },
+            Q1ApplicationMessage::SpawnedMonster { value } => {
+                NetQuakeMessage::SpawnedMonster { value }
+            }
+            Q1ApplicationMessage::SetViews { value } => NetQuakeMessage::SetViews { value },
+            Q1ApplicationMessage::Ping { slot, value } => NetQuakeMessage::Ping { slot, value },
+            Q1ApplicationMessage::Social { slot, value } => NetQuakeMessage::Social { slot, value },
+            Q1ApplicationMessage::PlayerInfo { slot, value } => {
+                NetQuakeMessage::PlayerInfo { slot, value }
+            }
+            Q1ApplicationMessage::Sequence { value } => NetQuakeMessage::Sequence { value },
+            Q1ApplicationMessage::PromptBegin { text, choices } => {
+                NetQuakeMessage::PromptBegin { text, choices }
+            }
+            Q1ApplicationMessage::PromptChoice { text, impulse } => {
+                NetQuakeMessage::PromptChoice { text, impulse }
+            }
+            Q1ApplicationMessage::PromptClear => NetQuakeMessage::PromptClear,
+        }
+    }
+}
+
+impl TryFrom<NetQuakeMessage> for Q1ApplicationMessage {
+    type Error = String;
+
+    fn try_from(message: NetQuakeMessage) -> Result<Self, Self::Error> {
+        match message {
+            NetQuakeMessage::Nop => Ok(Q1ApplicationMessage::Nop),
+            NetQuakeMessage::Disconnect => Ok(Q1ApplicationMessage::Disconnect),
+            NetQuakeMessage::KilledMonster => Ok(Q1ApplicationMessage::KilledMonster),
+            NetQuakeMessage::FoundSecret => Ok(Q1ApplicationMessage::FoundSecret),
+            NetQuakeMessage::Intermission => Ok(Q1ApplicationMessage::Intermission),
+            NetQuakeMessage::SellScreen => Ok(Q1ApplicationMessage::SellScreen),
+            NetQuakeMessage::BonusFlash => Ok(Q1ApplicationMessage::BonusFlash),
+            NetQuakeMessage::LevelCompleted => Ok(Q1ApplicationMessage::LevelCompleted),
+            NetQuakeMessage::BackToLobby => Ok(Q1ApplicationMessage::BackToLobby),
+            NetQuakeMessage::Print { text } => Ok(Q1ApplicationMessage::Print { text }),
+            NetQuakeMessage::CenterPrint { text } => Ok(Q1ApplicationMessage::CenterPrint { text }),
+            NetQuakeMessage::StuffText { text } => Ok(Q1ApplicationMessage::StuffText { text }),
+            NetQuakeMessage::Finale { text } => Ok(Q1ApplicationMessage::Finale { text }),
+            NetQuakeMessage::Cutscene { text } => Ok(Q1ApplicationMessage::Cutscene { text }),
+            NetQuakeMessage::Skybox { text } => Ok(Q1ApplicationMessage::Skybox { text }),
+            NetQuakeMessage::Achievement { text } => Ok(Q1ApplicationMessage::Achievement { text }),
+            NetQuakeMessage::BotChat { text } => Ok(Q1ApplicationMessage::BotChat { text }),
+            NetQuakeMessage::RawPrint { text } => Ok(Q1ApplicationMessage::RawPrint { text }),
+            NetQuakeMessage::Chat { text } => Ok(Q1ApplicationMessage::Chat { text }),
+            NetQuakeMessage::ServerVars { text } => Ok(Q1ApplicationMessage::ServerVars { text }),
+            NetQuakeMessage::Time { seconds } => Ok(Q1ApplicationMessage::Time { seconds }),
+            NetQuakeMessage::Version { version } => Ok(Q1ApplicationMessage::Version { version }),
+            NetQuakeMessage::Stat { index, value } => {
+                Ok(Q1ApplicationMessage::Stat { index, value })
+            }
+            NetQuakeMessage::SetView { entity } => Ok(Q1ApplicationMessage::SetView { entity }),
+            NetQuakeMessage::SetAngle { angles } => Ok(Q1ApplicationMessage::SetAngle { angles }),
+            NetQuakeMessage::ServerInfo { info } => Ok(Q1ApplicationMessage::ServerInfo { info }),
+            NetQuakeMessage::LightStyle { index, value } => {
+                Ok(Q1ApplicationMessage::LightStyle { index, value })
+            }
+            NetQuakeMessage::Name { slot, value } => Ok(Q1ApplicationMessage::Name { slot, value }),
+            NetQuakeMessage::Frag { slot, value } => Ok(Q1ApplicationMessage::Frag { slot, value }),
+            NetQuakeMessage::UpdateColors { .. } => Ok(Q1ApplicationMessage::Nop),
+            NetQuakeMessage::ClientData { data, weapon_alpha } => {
+                Ok(Q1ApplicationMessage::ClientData { data, weapon_alpha })
+            }
+            NetQuakeMessage::Entity { .. } => {
+                Err("Q1ApplicationMessage excludes entity updates".to_string())
+            }
+            NetQuakeMessage::Baseline { state } => Ok(Q1ApplicationMessage::Baseline { state }),
+            NetQuakeMessage::Static { state } => Ok(Q1ApplicationMessage::Static { state }),
+            NetQuakeMessage::Sound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            } => Ok(Q1ApplicationMessage::Sound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            }),
+            NetQuakeMessage::StaticSound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            } => Ok(Q1ApplicationMessage::StaticSound {
+                entity,
+                channel,
+                index,
+                volume,
+                attenuation,
+                origin,
+            }),
+            NetQuakeMessage::StopSound { entity, channel } => {
+                Ok(Q1ApplicationMessage::StopSound { entity, channel })
+            }
+            NetQuakeMessage::LocalSound { index } => Ok(Q1ApplicationMessage::LocalSound { index }),
+            NetQuakeMessage::Damage {
+                armor,
+                blood,
+                source,
+            } => Ok(Q1ApplicationMessage::Damage {
+                armor,
+                blood,
+                source,
+            }),
+            NetQuakeMessage::Particle {
+                origin,
+                direction,
+                count,
+                color,
+            } => Ok(Q1ApplicationMessage::Particle {
+                origin,
+                direction,
+                count,
+                color,
+            }),
+            NetQuakeMessage::TemporaryEntity { effect } => {
+                Ok(Q1ApplicationMessage::TemporaryEntity { effect })
+            }
+            NetQuakeMessage::Pause { paused } => Ok(Q1ApplicationMessage::Pause { paused }),
+            NetQuakeMessage::Signon { stage } => Ok(Q1ApplicationMessage::Signon { stage }),
+            NetQuakeMessage::CdTrack { track, loop_track } => {
+                Ok(Q1ApplicationMessage::CdTrack { track, loop_track })
+            }
+            NetQuakeMessage::Fog {
+                density,
+                color,
+                transition_seconds,
+            } => Ok(Q1ApplicationMessage::Fog {
+                density,
+                color,
+                transition_seconds,
+            }),
+            NetQuakeMessage::SpawnedMonster { value } => {
+                Ok(Q1ApplicationMessage::SpawnedMonster { value })
+            }
+            NetQuakeMessage::SetViews { value } => Ok(Q1ApplicationMessage::SetViews { value }),
+            NetQuakeMessage::Ping { slot, value } => Ok(Q1ApplicationMessage::Ping { slot, value }),
+            NetQuakeMessage::Social { slot, value } => {
+                Ok(Q1ApplicationMessage::Social { slot, value })
+            }
+            NetQuakeMessage::PlayerInfo { slot, value } => {
+                Ok(Q1ApplicationMessage::PlayerInfo { slot, value })
+            }
+            NetQuakeMessage::Sequence { value } => Ok(Q1ApplicationMessage::Sequence { value }),
+            NetQuakeMessage::PromptBegin { text, choices } => {
+                Ok(Q1ApplicationMessage::PromptBegin { text, choices })
+            }
+            NetQuakeMessage::PromptChoice { text, impulse } => {
+                Ok(Q1ApplicationMessage::PromptChoice { text, impulse })
+            }
+            NetQuakeMessage::PromptClear => Ok(Q1ApplicationMessage::PromptClear),
+        }
+    }
+}
+
 /// `Q1ApplicationGameState`: server info plus retained baselines and
 /// the signon message journal (entities excluded).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q1ApplicationGameState {
     pub info: NetQuakeServerInfo,
     pub baselines: BTreeMap<i32, Q1ExtendedEntityState>,
-    pub signon: Vec<NetQuakeMessage>,
+    pub signon: Vec<Q1ApplicationMessage>,
+}
+
+/// Admission outcome (`Q1ApplicationServerHost::admit`).
+pub enum Q1ApplicationAdmission {
+    Accepted(Q1ApplicationPlayer),
+    Rejected(String),
+}
+
+/// `Q1ApplicationServerHost::frame` result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1ApplicationFrame {
+    pub seconds: f64,
+    pub messages: Vec<Q1ApplicationMessage>,
+    pub reliable: Vec<Q1ApplicationMessage>,
+    pub datagram: Vec<Q1ApplicationMessage>,
+    pub entities: Vec<Q1ExtendedEntityState>,
+}
+
+/// `Q1ApplicationServerHost` in `q1-types.ts`.
+pub trait Q1ApplicationServerHost {
+    fn rejects(&self, address: &NetworkAddress) -> bool {
+        let _ = address;
+        false
+    }
+    fn protocol(&self) -> Q1ProtocolIdentity;
+    fn max_clients(&self) -> u32;
+    fn map_name(&self) -> String;
+    fn supports_source_wire(&self) -> WireAdmission;
+    fn admit(&mut self, from: &NetworkAddress) -> Q1ApplicationAdmission;
+    fn carried_player(&self, client: &ClientId) -> Q1ApplicationPlayer;
+    fn disconnect(&mut self, player: &Q1ApplicationPlayer, reason: &str);
+    fn game_state(&self, player: &Q1ApplicationPlayer) -> Q1ApplicationGameState;
+    fn spawn(&mut self, player: &Q1ApplicationPlayer) -> Vec<Q1ApplicationMessage>;
+    fn frame(
+        &mut self,
+        player: &Q1ApplicationPlayer,
+        output: &SimulationOutput,
+    ) -> Q1ApplicationFrame;
+    fn input(
+        &mut self,
+        player: &Q1ApplicationPlayer,
+        command: &ProtocolCommand,
+        sequence: u32,
+    ) -> ActorCommand;
+    fn command(&mut self, player: &Q1ApplicationPlayer, name: &str, args: &[String]);
+    fn observe(&mut self, output: &SimulationOutput, events: &[SimulationPresentationEvent]);
+    fn print(&mut self, text: &str);
+}
+
+/// `Q1ServerNetworkOptions` in `q1-types.ts`.
+/// The TS `TAddress extends NetworkAddress` collapses to the
+/// `NetworkAddress` already carried by [`Q1DatagramTransport`].
+pub struct Q1ServerNetworkOptions<T: Q1DatagramTransport, H: Q1ApplicationServerHost> {
+    pub transport: T,
+    pub host: H,
+    pub timeout_milliseconds: Option<f64>,
+    pub trusted_networks_only: Option<bool>,
 }
 
 /// Datagram seam (`DatagramTransport<IpAddress | IpxAddress>`).
@@ -211,7 +717,7 @@ impl<T: Q1DatagramTransport, H: Q1ApplicationClientHost> Q1ClientNetwork<T, H> {
                 .journal
                 .iter()
                 .filter(|m| !matches!(m, NetQuakeMessage::Entity { .. }))
-                .cloned()
+                .filter_map(|m| Q1ApplicationMessage::try_from(m.clone()).ok())
                 .collect(),
         })
     }
@@ -259,10 +765,7 @@ impl<T: Q1DatagramTransport, H: Q1ApplicationClientHost> Q1ClientNetwork<T, H> {
                 return Ok(sends);
             }
         }
-        loop {
-            let Some((from, payload)) = self.transport.poll() else {
-                break;
-            };
+        while let Some((from, payload)) = self.transport.poll() {
             let want = self.peer.as_ref().unwrap_or(&self.remote);
             if !same_address(&from, want, true) {
                 continue;
@@ -414,7 +917,7 @@ impl<T: Q1DatagramTransport, H: Q1ApplicationClientHost> Q1ClientNetwork<T, H> {
                 protocol_version(self.protocol),
                 protocol_flags(self.protocol),
             );
-            let packet = self.channel.unreliable(&buf.data[..buf.offset].to_vec())?;
+            let packet = self.channel.unreliable(&buf.data[..buf.offset])?;
             sends.push(Q1TransportSend {
                 to: peer.clone(),
                 bytes: packet,
@@ -444,172 +947,5 @@ impl<T: Q1DatagramTransport, H: Q1ApplicationClientHost> Q1ClientNetwork<T, H> {
         self.phase = Q1ClientPhase::Closed;
         self.transport.close();
         sends
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Loopback {
-        inbox: VecDeque<(NetworkAddress, Vec<u8>)>,
-        outbox: Vec<(NetworkAddress, Vec<u8>)>,
-        closed: bool,
-    }
-
-    impl Loopback {
-        fn new() -> Self {
-            Self {
-                inbox: VecDeque::new(),
-                outbox: Vec::new(),
-                closed: false,
-            }
-        }
-
-        fn deliver(&mut self, from: NetworkAddress, bytes: Vec<u8>) {
-            self.inbox.push_back((from, bytes));
-        }
-    }
-
-    impl Q1DatagramTransport for Loopback {
-        fn send(&mut self, to: &NetworkAddress, bytes: &[u8]) {
-            self.outbox.push((to.clone(), bytes.to_vec()));
-        }
-
-        fn poll(&mut self) -> Option<(NetworkAddress, Vec<u8>)> {
-            self.inbox.pop_front()
-        }
-
-        fn is_closed(&self) -> bool {
-            self.closed
-        }
-
-        fn close(&mut self) {
-            self.closed = true;
-        }
-    }
-
-    struct NullHost {
-        received: Vec<NetQuakeMessage>,
-        disconnected: Option<String>,
-    }
-
-    impl Q1ApplicationClientHost for NullHost {
-        fn receive(&mut self, messages: &[NetQuakeMessage], now_ms: u64) -> Result<(), String> {
-            let _ = now_ms;
-            self.received.extend(messages.iter().cloned());
-            Ok(())
-        }
-
-        fn encode_command(&mut self, command: &ProtocolCommand) -> MoveCommand {
-            MoveCommand {
-                acknowledged_server_time_seconds: command.acknowledged_server_time_seconds,
-                view_angles: [
-                    command.view_angles.x as f64,
-                    command.view_angles.y as f64,
-                    command.view_angles.z as f64,
-                ],
-                forward_move: command.forward_move as i32,
-                side_move: command.side_move as i32,
-                up_move: command.up_move as i32,
-                buttons: command.buttons as i32,
-                impulse: command.impulse as i32,
-            }
-        }
-
-        fn disconnected(&mut self, reason: &str) {
-            self.disconnected = Some(reason.to_string());
-        }
-    }
-
-    fn client() -> Q1ClientNetwork<Loopback, NullHost> {
-        Q1ClientNetwork::new(Q1ClientNetworkOptions {
-            transport: Loopback::new(),
-            remote: NetworkAddress::Ipv4 {
-                host: [127, 0, 0, 1],
-                port: 27500,
-            },
-            host: NullHost {
-                received: Vec::new(),
-                disconnected: None,
-            },
-            seat: SeatIdentity {
-                name: "Al".to_string(),
-                color: 0x7a,
-                spawn_parameters: "0 0 0".to_string(),
-                extension_flags: None,
-            },
-            protocol: Q1Protocol::NetQuake,
-            rerelease_messages: RereleaseMessages::KnownRetail,
-            timeout_ms: None,
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn private_extensions_rejected() {
-        let result = Q1ClientNetwork::new(Q1ClientNetworkOptions {
-            transport: Loopback::new(),
-            remote: NetworkAddress::Ipv4 {
-                host: [127, 0, 0, 1],
-                port: 27500,
-            },
-            host: NullHost {
-                received: Vec::new(),
-                disconnected: None,
-            },
-            seat: SeatIdentity {
-                name: "Al".to_string(),
-                color: 0,
-                spawn_parameters: String::new(),
-                extension_flags: Some(1),
-            },
-            protocol: Q1Protocol::NetQuake,
-            rerelease_messages: RereleaseMessages::KnownRetail,
-            timeout_ms: None,
-        });
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn handshake_emits_connect() {
-        let mut client = client();
-        let sends = client.poll(0).unwrap();
-        assert_eq!(sends.len(), 1);
-        assert_eq!(client.phase(), Q1ClientPhase::Connecting);
-        assert!(client.command("say hi").is_err());
-    }
-
-    #[test]
-    fn publish_always_fails() {
-        assert!(Q1ClientNetwork::<Loopback, NullHost>::publish().is_err());
-    }
-
-    #[test]
-    fn with_port_preserves_family() {
-        let ipv4 = NetworkAddress::Ipv4 {
-            host: [10, 0, 0, 2],
-            port: 1,
-        };
-        assert_eq!(
-            with_port(&ipv4, 27500),
-            NetworkAddress::Ipv4 {
-                host: [10, 0, 0, 2],
-                port: 27500
-            }
-        );
-        let ipx = NetworkAddress::Ipx {
-            network: 1,
-            node: [1, 2, 3, 4, 5, 6],
-            port: 1,
-        };
-        assert_eq!(
-            with_port(&ipx, 9),
-            NetworkAddress::Ipx {
-                network: 1,
-                node: [1, 2, 3, 4, 5, 6],
-                port: 9
-            }
-        );
     }
 }

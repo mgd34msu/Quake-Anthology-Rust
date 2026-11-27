@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 rerelease spawn selection kernels. Pure core of
-//! `src/content/q2/rerelease/spawns.ts`: bounds, lava-spawn search,
-//! and spawn-clear checks.
+//! Q2 rerelease spawn selection kernels plus live spawn/select
+//! execution. Pure core of `src/content/q2/rerelease/spawns.ts`:
+//! bounds, lava-spawn search, spawn-clear checks, and the host-seam
+//! execution/composition legs below.
 
 /// Player bounds.
 pub const PLAYER_BOUNDS_MIN: [f64; 3] = [-16.0, -16.0, -24.0];
@@ -13,6 +14,8 @@ pub const DM_SPOT_MAX: [f64; 3] = [32.0, 32.0, -16.0];
 pub const MASK_CLEAR: i32 = 0x42000000;
 pub const MASK_PLAYER_CHECK: i32 = 0x42010003;
 pub const MASK_COOP: i32 = 0x2010003;
+/// Spawn-entry stuck-check trace mask (TS literal `mask: 1`).
+pub const MASK_STUCK: i32 = 1;
 /// Lava spawn search cap.
 pub const LAVA_SPOT_CAP: usize = 64;
 /// Lava clearance above the surface.
@@ -57,11 +60,12 @@ pub fn consideration_index(_sorted_len: usize, position: usize, _farthest: bool)
 }
 
 // ---------------------------------------------------------------------------
-// Live wiring (`spawns.ts` `q2RereleaseSpawns.spawn`,
-// `q2RereleaseSingleSpawn`, `lavaSpawn`, `selectQ2RereleaseSpawn`).
-// Kernels above are the pure checks; this layer owns dispatch and spot
-// ordering. Traces, stuck-player fixing, and entity removal stay host
-// seams; values arrive as slices.
+// Pure dispatch + selection kernels (`spawns.ts`
+// `q2RereleaseSpawns.spawn` routing, `q2RereleaseSingleSpawn`,
+// `lavaSpawn`, `selectQ2RereleaseSpawn` legs). Traces, stuck-player
+// fixing, and entity removal stay host seams; values arrive as slices.
+// Live execution over the [`RereleaseSpawnHost`] seam lives after
+// [`uses_lava_spawns`].
 // ---------------------------------------------------------------------------
 
 /// Think callback name for the N64 start-drop (`startDrop`).
@@ -81,9 +85,10 @@ pub enum RereleaseSpawnDispatch {
         /// N64 (`q2IsN64`) schedules `START_DROP_THINK` after a frame.
         schedule_drop: bool,
     },
-    /// `info_player_coop`: stuck trace only.
+    /// `info_player_coop`: stuck trace + N64 drop schedule.
     Coop,
-    /// `info_player_coop_lava`: no stuck trace, no drop.
+    /// `info_player_coop_lava`: stuck trace only; TS skips the drop
+    /// schedule for lava spots (`name !== "info_player_coop_lava"`).
     CoopLava,
     /// `info_player_intermission`: accepted, no body changes.
     Intermission,
@@ -97,18 +102,36 @@ pub enum RereleaseSpawnDispatch {
 
 /// `q2RereleaseSpawns.spawn` routing. `is_n64` is `q2IsN64(game)`
 /// (`mapName` starts with `q64/`).
-pub fn rerelease_spawn_dispatch(classname: &str, mode: &str, is_n64: bool) -> RereleaseSpawnDispatch {
+pub fn rerelease_spawn_dispatch(
+    classname: &str,
+    mode: &str,
+    is_n64: bool,
+) -> RereleaseSpawnDispatch {
     match classname {
-        "info_player_start" => RereleaseSpawnDispatch::Start { schedule_drop: is_n64 },
+        "info_player_start" => RereleaseSpawnDispatch::Start {
+            schedule_drop: is_n64,
+        },
         "info_player_coop" => {
-            if mode != "coop" { RereleaseSpawnDispatch::Remove } else { RereleaseSpawnDispatch::Coop }
+            if mode != "coop" {
+                RereleaseSpawnDispatch::Remove
+            } else {
+                RereleaseSpawnDispatch::Coop
+            }
         }
         "info_player_coop_lava" => {
-            if mode != "coop" { RereleaseSpawnDispatch::Remove } else { RereleaseSpawnDispatch::CoopLava }
+            if mode != "coop" {
+                RereleaseSpawnDispatch::Remove
+            } else {
+                RereleaseSpawnDispatch::CoopLava
+            }
         }
         "info_player_intermission" => RereleaseSpawnDispatch::Intermission,
         "info_player_deathmatch" => {
-            if mode != "deathmatch" { RereleaseSpawnDispatch::Remove } else { RereleaseSpawnDispatch::DeathmatchSpot }
+            if mode != "deathmatch" {
+                RereleaseSpawnDispatch::Remove
+            } else {
+                RereleaseSpawnDispatch::DeathmatchSpot
+            }
         }
         _ => RereleaseSpawnDispatch::Unsupported,
     }
@@ -119,13 +142,20 @@ pub fn rerelease_spawn_dispatch(classname: &str, mode: &str, is_n64: bool) -> Re
 /// parallel to the host's `info_player_start` entities.
 pub fn single_spawn_index(targetnames: &[&str], spawn_point: &str) -> Option<usize> {
     let want = spawn_point.to_ascii_lowercase();
-    if let Some(index) = targetnames.iter().position(|name| name.to_ascii_lowercase() == want) {
+    if let Some(index) = targetnames
+        .iter()
+        .position(|name| name.to_ascii_lowercase() == want)
+    {
         return Some(index);
     }
     if let Some(index) = targetnames.iter().position(|name| name.is_empty()) {
         return Some(index);
     }
-    if targetnames.is_empty() { None } else { Some(0) }
+    if targetnames.is_empty() {
+        None
+    } else {
+        Some(0)
+    }
 }
 
 /// Lava surface top (`lavaSpawn`): the highest `func_water` top among
@@ -138,7 +168,11 @@ pub fn lava_surface_top(waters: &[(f64, bool, bool)]) -> Option<f64> {
             top = z;
         }
     }
-    if top == LAVA_TOP_NONE { None } else { Some(top) }
+    if top == LAVA_TOP_NONE {
+        None
+    } else {
+        Some(top)
+    }
 }
 
 /// Lava spot choice (`lavaSpawn`): the lowest `info_player_coop_lava`
@@ -163,9 +197,17 @@ pub fn lava_spot_index(zs: &[f64], ranges: &[f64], lava_top: f64) -> Option<usiz
 /// [`random_destination`] destinations) and the head two slots are
 /// appended reversed. `randoms[i]` feeds swap `i`; the host supplies at
 /// least `len - 3` draws. Returns spot indices into `ranges`.
-pub fn deathmatch_consideration_order(ranges: &[f64], farthest: bool, randoms: &[f64]) -> Vec<usize> {
+pub fn deathmatch_consideration_order(
+    ranges: &[f64],
+    farthest: bool,
+    randoms: &[f64],
+) -> Vec<usize> {
     let mut order: Vec<usize> = (0..ranges.len()).collect();
-    order.sort_by(|left, right| ranges[*left].partial_cmp(&ranges[*right]).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|left, right| {
+        ranges[*left]
+            .partial_cmp(&ranges[*right])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     if farthest {
         order.reverse();
         return order;
@@ -267,7 +309,11 @@ pub fn coop_spot_acceptable(trace: &CoopSpotTrace) -> bool {
 /// (phase 0 has `second_phase == false`). Returns the accepted index.
 pub fn coop_spot_index(candidates: &[usize], traces: &[CoopSpotTrace]) -> Option<usize> {
     for (position, index) in candidates.iter().enumerate() {
-        let trace = traces.get(position).copied().unwrap_or(CoopSpotTrace { fraction_one: false, hit_player: false, second_phase: false });
+        let trace = traces.get(position).copied().unwrap_or(CoopSpotTrace {
+            fraction_one: false,
+            hit_player: false,
+            second_phase: false,
+        });
         if coop_spot_acceptable(&trace) {
             return Some(*index);
         }
@@ -278,14 +324,625 @@ pub fn coop_spot_index(candidates: &[usize], traces: &[CoopSpotTrace]) -> Option
 /// Coop fallback when no candidate accepts (`selectQ2RereleaseSpawn`
 /// tail): the start spot is used when forced or when players do not
 /// collide with each other.
-pub fn coop_spot_fallback(first: Option<usize>, force: bool, coop_player_collision: bool) -> Option<usize> {
-    if force || !coop_player_collision { first } else { None }
+pub fn coop_spot_fallback(
+    first: Option<usize>,
+    force: bool,
+    coop_player_collision: bool,
+) -> Option<usize> {
+    if force || !coop_player_collision {
+        first
+    } else {
+        None
+    }
 }
 
 /// Whether the coop branch stops before the candidate loop
 /// (`rmine2` short-circuits to `lavaSpawn`).
 pub fn uses_lava_spawns(map_name: &str) -> bool {
     map_name.eq_ignore_ascii_case("rmine2")
+}
+
+// ---------------------------------------------------------------------------
+// Live execution + `selectSpawn` composition (`spawns.ts`
+// `q2RereleaseSpawns.spawn`, `selectQ2RereleaseSpawn`; composition
+// `rerelease/players.ts` `putInServer`). The pure kernels above stay;
+// this layer is the live execution the host runs over the
+// [`RereleaseSpawnHost`] seam. Stuck-player fixing is the
+// `q2_character_resources::fix_stuck_player` port of
+// `fixQ2StuckPlayer` (its internal probes run under mask `0x2010003`
+// with `exclude` = just the moving player, as in TS); the spawn
+// entry trace and the model/solid/schedule writes stay host-side.
+// ---------------------------------------------------------------------------
+
+use crate::q2_character_resources::{fix_stuck_player, LandmarkTraceHit};
+
+/// Spawn entity view (`Q2Entity` + `BodyState` subset). Lists arrive
+/// in `game.entities` order so the TS scan order (`q2EntitiesNamed`
+/// slot sort) is preserved. `bounds_min`/`bounds_max` carry the body
+/// bounds the lava scan reads (center, top); only `func_water` bodies
+/// are read that way by selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseSpawnSpot {
+    /// `entity.actor.id`.
+    pub actor: u32,
+    /// `entity.classname`.
+    pub classname: String,
+    /// `entity.targetname`.
+    pub targetname: String,
+    /// `game.body(entity).origin`.
+    pub origin: [f64; 3],
+    /// `game.body(entity).angles`.
+    pub angles: [f64; 3],
+    /// `game.body(entity).bounds.min`.
+    pub bounds_min: [f64; 3],
+    /// `game.body(entity).bounds.max`.
+    pub bounds_max: [f64; 3],
+    /// `entity.spawnflags` (`func_water` lava flag bit 2).
+    pub spawnflags: i32,
+}
+
+/// One `game.host.trace` request the spawn/select legs issue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnTraceRequest {
+    pub start: [f64; 3],
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub end: [f64; 3],
+    pub ignore: u32,
+    pub mask: i32,
+    /// `exclude` covers all players (`checkPlayers == false`) instead
+    /// of just `ignore` (`game.host.players()` in TS).
+    pub exclude_all_players: bool,
+}
+
+/// One `game.host.trace` answer. `hit_player` is
+/// `hit.kind === "actor" && game.host.isPlayer(hit.actor)` in TS.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnTrace {
+    pub start_solid: bool,
+    pub fraction: f64,
+    pub end: [f64; 3],
+    pub hit_player: bool,
+}
+
+/// Host seam for the live rerelease spawn module (`q2RereleaseSpawns`,
+/// `Q2GameServices` + `Q2FoundationHost` subset). Entity views arrive
+/// in `game.entities` order; traces, stuck fixing, and write legs
+/// stay host-owned.
+pub trait RereleaseSpawnHost {
+    /// `game.options.mode`.
+    fn mode(&self) -> &str;
+    /// `game.options.mapName`.
+    fn map_name(&self) -> &str;
+    /// `q2IsN64` (`mapName` starts with `q64/`).
+    fn is_n64(&self) -> bool {
+        self.map_name().starts_with("q64/")
+    }
+    /// `q2EntitiesNamed(game, classname)` in slot order.
+    fn spots_named(&self, classname: &str) -> Vec<RereleaseSpawnSpot>;
+    /// `q2PlayersRange` for a spot origin (nearest live player body).
+    fn players_range(&self, origin: [f64; 3]) -> f64;
+    /// `game.host.pointContents`.
+    fn point_contents(&self, point: [f64; 3]) -> i32;
+    /// `game.host.trace`.
+    fn spawn_trace(&self, request: &SpawnTraceRequest) -> SpawnTrace;
+    /// `game.host.random()`.
+    fn random(&mut self) -> f64;
+    /// `game.remove(entity)`.
+    fn remove(&mut self, actor: u32);
+    /// Deathmatch-spot body writes (model, skin, bounds, `solid("box")`,
+    /// `show`).
+    fn set_dm_spot(&mut self, actor: u32);
+    /// `game.move(entity, { origin })`.
+    fn set_origin(&mut self, actor: u32, origin: [f64; 3]);
+    /// `game.schedule(entity, game.host.frameSeconds(), startDrop)`
+    /// (N64 only).
+    fn schedule_drop(&mut self, actor: u32);
+    /// `game.body(entity).origin`.
+    fn body_origin(&self, actor: u32) -> [f64; 3];
+}
+
+/// `q2RereleaseSpawns.spawn` execution plan. `accepted` is the TS
+/// return value (`true` claims the spawn, including removals); the
+/// host has already executed the dispatch legs through
+/// [`Q2RereleaseSpawns::spawn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RereleaseSpawnExecution {
+    pub accepted: bool,
+    pub dispatch: RereleaseSpawnDispatch,
+}
+
+/// `fixQ2StuckPlayer` over the spawn seam (internal probes under mask
+/// `0x2010003`, `exclude` = just the moving actor, as in TS).
+fn fix_spawn_stuck(
+    host: &dyn RereleaseSpawnHost,
+    actor: u32,
+    origin: [f64; 3],
+    bounds: ([f64; 3], [f64; 3]),
+) -> Option<[f64; 3]> {
+    fix_stuck_player(actor as i64, origin, bounds, |request| {
+        let trace = host.spawn_trace(&SpawnTraceRequest {
+            start: request.start,
+            bounds_min: request.bounds_min,
+            bounds_max: request.bounds_max,
+            end: request.end,
+            ignore: request.ignore as u32,
+            mask: request.mask,
+            exclude_all_players: false,
+        });
+        LandmarkTraceHit {
+            start_solid: trace.start_solid,
+            end: trace.end,
+        }
+    })
+}
+
+/// Live rerelease player spawn module (`q2RereleaseSpawns`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q2RereleaseSpawns;
+
+impl Q2RereleaseSpawns {
+    /// Empty module.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// `q2RereleaseSpawns.spawn` execution: claims the known
+    /// classnames, removes wrong-mode coop/deathmatch spots, stamps
+    /// the dmspot body, runs the stuck trace + `fixQ2StuckPlayer`,
+    /// and schedules the N64 start drop (`start`/`coop` only).
+    pub fn spawn(
+        &self,
+        host: &mut dyn RereleaseSpawnHost,
+        actor: u32,
+        classname: &str,
+    ) -> RereleaseSpawnExecution {
+        let dispatch = rerelease_spawn_dispatch(classname, host.mode(), host.is_n64());
+        match dispatch {
+            RereleaseSpawnDispatch::Unsupported => RereleaseSpawnExecution {
+                accepted: false,
+                dispatch,
+            },
+            RereleaseSpawnDispatch::Remove => {
+                host.remove(actor);
+                RereleaseSpawnExecution {
+                    accepted: true,
+                    dispatch,
+                }
+            }
+            RereleaseSpawnDispatch::Intermission => RereleaseSpawnExecution {
+                accepted: true,
+                dispatch,
+            },
+            RereleaseSpawnDispatch::DeathmatchSpot => {
+                host.set_dm_spot(actor);
+                RereleaseSpawnExecution {
+                    accepted: true,
+                    dispatch,
+                }
+            }
+            RereleaseSpawnDispatch::Start { .. }
+            | RereleaseSpawnDispatch::Coop
+            | RereleaseSpawnDispatch::CoopLava => {
+                let origin = host.body_origin(actor);
+                let stuck = host.spawn_trace(&SpawnTraceRequest {
+                    start: origin,
+                    bounds_min: PLAYER_BOUNDS_MIN,
+                    bounds_max: PLAYER_BOUNDS_MAX,
+                    end: origin,
+                    ignore: actor,
+                    mask: MASK_STUCK,
+                    exclude_all_players: false,
+                });
+                if stuck.start_solid {
+                    if let Some(fixed) =
+                        fix_spawn_stuck(host, actor, origin, (PLAYER_BOUNDS_MIN, PLAYER_BOUNDS_MAX))
+                    {
+                        host.set_origin(actor, fixed);
+                    }
+                }
+                if matches!(dispatch, RereleaseSpawnDispatch::CoopLava) {
+                    // TS: lava spots never schedule the drop.
+                } else if host.is_n64() {
+                    host.schedule_drop(actor);
+                }
+                RereleaseSpawnExecution {
+                    accepted: true,
+                    dispatch,
+                }
+            }
+        }
+    }
+
+    /// `selectQ2RereleaseSpawn` execution over the host seam. Returns
+    /// the picked spot body `origin`/`angles` (`putInServer` applies
+    /// its own z-nudge and pitch-third rule outside the selection).
+    /// `player` is the spawning player actor, `bounds` the standing
+    /// bounds, `spawn_point` the rules spawn point, `force` the
+    /// awaiting-timeout flag, `farthest` `deathmatchSpawnFarthest`,
+    /// `coop_player_collision` `coopPlayerCollision`. The
+    /// deathmatch no-spots TS throw has no throw in Rust: it is
+    /// `None` (no spot), which `putInServer` turns into the awaiting
+    /// camera hold.
+    pub fn select_spawn(
+        &self,
+        host: &mut dyn RereleaseSpawnHost,
+        player: u32,
+        bounds: ([f64; 3], [f64; 3]),
+        spawn_point: &str,
+        force: bool,
+        farthest: bool,
+        coop_player_collision: bool,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        match host.mode() {
+            "singleplayer" => {
+                let starts = host.spots_named("info_player_start");
+                let names: Vec<&str> = starts.iter().map(|spot| spot.targetname.as_str()).collect();
+                let index = single_spawn_index(&names, spawn_point)?;
+                Some((starts[index].origin, starts[index].angles))
+            }
+            "deathmatch" => {
+                let mut spots = host.spots_named("info_player_deathmatch");
+                if spots.is_empty() {
+                    spots = host.spots_named("info_player_team1");
+                    spots.extend(host.spots_named("info_player_team2"));
+                }
+                if spots.is_empty() {
+                    spots = host
+                        .spots_named("info_player_start")
+                        .into_iter()
+                        .take(1)
+                        .collect();
+                }
+                if spots.is_empty() {
+                    return None;
+                }
+                let ranges: Vec<f64> = spots
+                    .iter()
+                    .map(|spot| host.players_range(spot.origin))
+                    .collect();
+                let clear: Vec<bool> = spots
+                    .iter()
+                    .map(|spot| {
+                        let origin = clear_origin(spot.origin);
+                        !host
+                            .spawn_trace(&SpawnTraceRequest {
+                                start: origin,
+                                bounds_min: bounds.0,
+                                bounds_max: bounds.1,
+                                end: origin,
+                                ignore: spot.actor,
+                                mask: MASK_CLEAR,
+                                exclude_all_players: false,
+                            })
+                            .start_solid
+                    })
+                    .collect();
+                // Shuffle draws first (TS loop order), then the
+                // forced-pick draw; `deathmatch_spot_index` reads the
+                // forced draw from `randoms.last()`.
+                let draws = if farthest {
+                    if force {
+                        1
+                    } else {
+                        0
+                    }
+                } else if force {
+                    spots.len().saturating_sub(2)
+                } else {
+                    spots.len().saturating_sub(3)
+                };
+                let randoms: Vec<f64> = (0..draws).map(|_| host.random()).collect();
+                let index = deathmatch_spot_index(&ranges, &clear, farthest, &randoms, force)?;
+                Some((spots[index].origin, spots[index].angles))
+            }
+            _ => {
+                if uses_lava_spawns(host.map_name()) {
+                    let waters = host.spots_named("func_water");
+                    let inputs: Vec<(f64, bool, bool)> = waters
+                        .iter()
+                        .map(|water| {
+                            let center = [
+                                water.origin[0] + (water.bounds_min[0] + water.bounds_max[0]) * 0.5,
+                                water.origin[1] + (water.bounds_min[1] + water.bounds_max[1]) * 0.5,
+                                water.origin[2] + (water.bounds_min[2] + water.bounds_max[2]) * 0.5,
+                            ];
+                            (
+                                water.origin[2] + water.bounds_max[2],
+                                (water.spawnflags & 2) != 0,
+                                (host.point_contents(center) & 56) != 0,
+                            )
+                        })
+                        .collect();
+                    let top = lava_surface_top(&inputs)?;
+                    let lavas = host.spots_named("info_player_coop_lava");
+                    let zs: Vec<f64> = lavas
+                        .iter()
+                        .take(LAVA_SPOT_CAP)
+                        .map(|spot| spot.origin[2])
+                        .collect();
+                    let ranges: Vec<f64> = lavas
+                        .iter()
+                        .take(LAVA_SPOT_CAP)
+                        .map(|spot| host.players_range(spot.origin))
+                        .collect();
+                    let index = lava_spot_index(&zs, &ranges, top)?;
+                    Some((lavas[index].origin, lavas[index].angles))
+                } else {
+                    self.select_coop_spawn(
+                        host,
+                        player,
+                        bounds,
+                        spawn_point,
+                        force,
+                        coop_player_collision,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Coop leg of [`Q2RereleaseSpawns::select_spawn`]: `[first,
+    /// ...candidates]` per phase (`checkPlayers` true, then false).
+    fn select_coop_spawn(
+        &self,
+        host: &mut dyn RereleaseSpawnHost,
+        player: u32,
+        bounds: ([f64; 3], [f64; 3]),
+        spawn_point: &str,
+        force: bool,
+        coop_player_collision: bool,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let starts = host.spots_named("info_player_start");
+        let start_names: Vec<&str> = starts.iter().map(|spot| spot.targetname.as_str()).collect();
+        let first =
+            single_spawn_index(&start_names, spawn_point).map(|index| starts[index].clone());
+        let coop = host.spots_named("info_player_coop");
+        let coop_names: Vec<&str> = coop.iter().map(|spot| spot.targetname.as_str()).collect();
+        let candidates = coop_candidate_indices(&coop_names, spawn_point);
+        let mut legs: Vec<RereleaseSpawnSpot> = first.iter().cloned().collect();
+        legs.extend(candidates.iter().map(|index| coop[*index].clone()));
+        let leg_indices: Vec<usize> = (0..legs.len()).collect();
+        for check_players in [true, false] {
+            let traces: Vec<CoopSpotTrace> =
+                legs.iter()
+                    .map(|spot| {
+                        coop_phase_trace(host, spot.origin, player, bounds, check_players)
+                            .unwrap_or(CoopSpotTrace {
+                                fraction_one: false,
+                                hit_player: false,
+                                second_phase: !check_players,
+                            })
+                    })
+                    .collect();
+            if let Some(index) = coop_spot_index(&leg_indices, &traces) {
+                return Some((legs[index].origin, legs[index].angles));
+            }
+        }
+        let first_leg = if first.is_some() { Some(0) } else { None };
+        let index = coop_spot_fallback(first_leg, force, coop_player_collision)?;
+        Some((legs[index].origin, legs[index].angles))
+    }
+}
+
+/// One coop spot/phase probe (`selectQ2RereleaseSpawn` inner body):
+/// the nudge/fix retried trace, or `None` when `fixQ2StuckPlayer`
+/// failed (TS `continue`).
+fn coop_phase_trace(
+    host: &dyn RereleaseSpawnHost,
+    spot_origin: [f64; 3],
+    player: u32,
+    bounds: ([f64; 3], [f64; 3]),
+    check_players: bool,
+) -> Option<CoopSpotTrace> {
+    let mask = if check_players {
+        MASK_PLAYER_CHECK
+    } else {
+        MASK_COOP
+    };
+    let probe = |origin: [f64; 3]| {
+        host.spawn_trace(&SpawnTraceRequest {
+            start: origin,
+            bounds_min: bounds.0,
+            bounds_max: bounds.1,
+            end: origin,
+            ignore: player,
+            mask,
+            exclude_all_players: !check_players,
+        })
+    };
+    let mut origin = spot_origin;
+    let mut result = probe(origin);
+    if result.start_solid && !result.hit_player {
+        origin = [origin[0], origin[1], origin[2] + NUDGE_Z];
+        result = probe(origin);
+    }
+    if result.start_solid && !result.hit_player {
+        origin = fix_spawn_stuck(host, player, origin, bounds)?;
+        result = probe(origin);
+    }
+    Some(CoopSpotTrace {
+        fraction_one: result.fraction == 1.0,
+        hit_player: result.hit_player,
+        second_phase: !check_players,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot [`RereleaseSpawnHost`] + player-hooks `selectSpawn`
+// composition (`rerelease/players.ts` `putInServer`). The snapshot
+// holds the entity views and player bodies the selection reads (in
+// `game.entities` order, so the TS scan order is preserved);
+// `contents`/`traces` record exact-request host answers, any other
+// request reads the defaults; `remove` records the `game.remove`
+// target in `removed` instead of deleting; the live session host
+// deletes. `random` replays `randoms` in order (`0.0` past the end).
+// ---------------------------------------------------------------------------
+
+/// Owned snapshot [`RereleaseSpawnHost`]: the views the spawn/select
+/// legs need, held by value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseSpawnHostData {
+    pub mode: String,
+    pub map: String,
+    pub spots: Vec<RereleaseSpawnSpot>,
+    /// `(body origin, combat health)` for `q2PlayersRange`.
+    pub players: Vec<([f64; 3], f64)>,
+    pub contents: Vec<([f64; 3], i32)>,
+    pub default_contents: i32,
+    pub traces: Vec<(SpawnTraceRequest, SpawnTrace)>,
+    pub default_trace: SpawnTrace,
+    pub randoms: Vec<f64>,
+    pub random_cursor: usize,
+    pub removed: Vec<u32>,
+    pub dmspots: Vec<u32>,
+    pub moved: Vec<(u32, [f64; 3])>,
+    pub drop_scheduled: Vec<u32>,
+}
+
+impl RereleaseSpawnHostData {
+    /// Snapshot host with no recorded contents, traces, or removals.
+    pub fn new(
+        mode: &str,
+        map: &str,
+        spots: Vec<RereleaseSpawnSpot>,
+        players: Vec<([f64; 3], f64)>,
+    ) -> Self {
+        RereleaseSpawnHostData {
+            mode: mode.to_string(),
+            map: map.to_string(),
+            spots,
+            players,
+            contents: Vec::new(),
+            default_contents: 0,
+            traces: Vec::new(),
+            default_trace: SpawnTrace {
+                start_solid: false,
+                fraction: 1.0,
+                end: [0.0, 0.0, 0.0],
+                hit_player: false,
+            },
+            randoms: Vec::new(),
+            random_cursor: 0,
+            removed: Vec::new(),
+            dmspots: Vec::new(),
+            moved: Vec::new(),
+            drop_scheduled: Vec::new(),
+        }
+    }
+}
+
+impl RereleaseSpawnHost for RereleaseSpawnHostData {
+    fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    fn map_name(&self) -> &str {
+        &self.map
+    }
+
+    fn is_n64(&self) -> bool {
+        self.map.starts_with("q64/")
+    }
+
+    fn spots_named(&self, classname: &str) -> Vec<RereleaseSpawnSpot> {
+        self.spots
+            .iter()
+            .filter(|spot| spot.classname == classname)
+            .cloned()
+            .collect()
+    }
+
+    fn players_range(&self, origin: [f64; 3]) -> f64 {
+        let mut closest: f64 = 9999999.0;
+        for (player_origin, health) in &self.players {
+            if *health > 0.0 {
+                let dx = player_origin[0] - origin[0];
+                let dy = player_origin[1] - origin[1];
+                let dz = player_origin[2] - origin[2];
+                closest = closest.min((dx * dx + dy * dy + dz * dz).sqrt());
+            }
+        }
+        closest
+    }
+
+    fn point_contents(&self, point: [f64; 3]) -> i32 {
+        for (contents_point, contents) in &self.contents {
+            if *contents_point == point {
+                return *contents;
+            }
+        }
+        self.default_contents
+    }
+
+    fn spawn_trace(&self, request: &SpawnTraceRequest) -> SpawnTrace {
+        for (trace_request, trace) in &self.traces {
+            if *trace_request == *request {
+                return *trace;
+            }
+        }
+        self.default_trace
+    }
+
+    fn random(&mut self) -> f64 {
+        let value = self.randoms.get(self.random_cursor).copied().unwrap_or(0.0);
+        self.random_cursor += 1;
+        value
+    }
+
+    fn remove(&mut self, actor: u32) {
+        self.removed.push(actor);
+    }
+
+    fn set_dm_spot(&mut self, actor: u32) {
+        self.dmspots.push(actor);
+    }
+
+    fn set_origin(&mut self, actor: u32, origin: [f64; 3]) {
+        self.moved.push((actor, origin));
+    }
+
+    fn schedule_drop(&mut self, actor: u32) {
+        self.drop_scheduled.push(actor);
+    }
+
+    fn body_origin(&self, actor: u32) -> [f64; 3] {
+        self.spots
+            .iter()
+            .find(|spot| spot.actor == actor)
+            .map(|spot| spot.origin)
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+}
+
+/// Player-hooks `selectSpawn` composition (`rerelease/players.ts`
+/// `putInServer`): the squad-spawn hooks leg
+/// (`this.hooks.selectSpawn` / `squadSpawns`) wins; the
+/// `selectQ2RereleaseSpawn` leg runs only when `hooks_spawn` is
+/// `None`.
+pub fn compose_rerelease_select_spawn(
+    hooks_spawn: Option<([f64; 3], [f64; 3])>,
+    spawns: &Q2RereleaseSpawns,
+    host: &mut dyn RereleaseSpawnHost,
+    player: u32,
+    bounds: ([f64; 3], [f64; 3]),
+    spawn_point: &str,
+    force: bool,
+    farthest: bool,
+    coop_player_collision: bool,
+) -> Option<([f64; 3], [f64; 3])> {
+    if let Some(picked) = hooks_spawn {
+        return Some(picked);
+    }
+    spawns.select_spawn(
+        host,
+        player,
+        bounds,
+        spawn_point,
+        force,
+        farthest,
+        coop_player_collision,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +1014,12 @@ pub fn drop_to_floor(
     if host.trace_ground(start, start, 0, mask).start_solid {
         start = [start[0], start[1], f32r(start[2] + PLACEMENT_START_LIFT)];
     }
-    let trace = host.trace_ground(start, [start[0], start[1], f32r(start[2] - PLACEMENT_DROP)], 0, mask);
+    let trace = host.trace_ground(
+        start,
+        [start[0], start[1], f32r(start[2] - PLACEMENT_DROP)],
+        0,
+        mask,
+    );
     if trace.fraction == 1.0 || trace.all_solid || trace.start_solid {
         None
     } else {
@@ -379,7 +1041,11 @@ fn placement_trace(
     use quake_contracts::scene_trace::{TraceContact, TraceFields, TraceHit, TraceResult};
     use quake_movement::q2_types::{plane, TraceT};
     let trace = host.trace_ground(from, end, 0, mask);
-    let end32 = ContractVec3 { x: trace.end[0] as f32, y: trace.end[1] as f32, z: trace.end[2] as f32 };
+    let end32 = ContractVec3 {
+        x: trace.end[0] as f32,
+        y: trace.end[1] as f32,
+        z: trace.end[2] as f32,
+    };
     TraceT {
         all_solid: trace.all_solid,
         start_solid: trace.start_solid,
@@ -403,7 +1069,14 @@ fn placement_trace(
             contents: 0,
             surface: None,
             source_plane: BspPlane {
-                plane: Plane { normal: ContractVec3 { x: 0.0, y: 0.0, z: 0.0 }, distance: 0.0 },
+                plane: Plane {
+                    normal: ContractVec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    distance: 0.0,
+                },
                 plane_type: 0,
                 signbits: 0,
             },
@@ -502,7 +1175,9 @@ pub fn check_rerelease_ground_spawn_point(
     for x in [f32r(center[0] - half[0]), f32r(center[0] + half[0])] {
         for y in [f32r(center[1] - half[1]), f32r(center[1] + half[1])] {
             let corner = host.trace_ground([x, y, bottom], [x, y, stop_z], 0, mask);
-            if corner.fraction == 1.0 || f32r(trace.end[2] - corner.end[2]) > PLACEMENT_GROUND_TOLERANCE {
+            if corner.fraction == 1.0
+                || f32r(trace.end[2] - corner.end[2]) > PLACEMENT_GROUND_TOLERANCE
+            {
                 return false;
             }
         }
@@ -567,7 +1242,7 @@ pub fn rerelease_spawn_grow_spec(
         skin: 1,
         accel: radius,
         decel: radius * 2.0,
-        scale: (radius / 16.0).max(0.001).min(8.0),
+        scale: (radius / 16.0).clamp(0.001, 8.0),
         wait: MEDIC_SPAWNGROW_LIFE,
         timestamp: now + MEDIC_SPAWNGROW_LIFE,
         solid: "none",
@@ -600,8 +1275,15 @@ pub struct RereleaseSpawnGrowState {
 /// moves, rescales, shows, and reschedules after `delay`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RereleaseSpawnGrowThinkStep {
-    Remove { remove_beam: bool },
-    Continue { angles: [f64; 3], scale: f64, alpha: f64, delay: f64 },
+    Remove {
+        remove_beam: bool,
+    },
+    Continue {
+        angles: [f64; 3],
+        scale: f64,
+        alpha: f64,
+        delay: f64,
+    },
 }
 
 /// Medic `spawnGrowThink`: at `timestamp` the growth (and its beam)
@@ -614,7 +1296,9 @@ pub fn rerelease_spawn_grow_think(
 ) -> RereleaseSpawnGrowThinkStep {
     let now = host.now();
     if now >= state.timestamp {
-        return RereleaseSpawnGrowThinkStep::Remove { remove_beam: state.has_beam };
+        return RereleaseSpawnGrowThinkStep::Remove {
+            remove_beam: state.has_beam,
+        };
     }
     let frame_seconds = host.frame_seconds();
     let angles = [
@@ -623,7 +1307,7 @@ pub fn rerelease_spawn_grow_think(
         state.angles[2] + state.angular_velocity[2] * frame_seconds,
     ];
     let t = 1.0 - (now - (state.timestamp - state.wait)) / state.wait;
-    let scale = ((state.decel + t * (state.accel - state.decel)) / 16.0).max(0.001).min(16.0);
+    let scale = ((state.decel + t * (state.accel - state.decel)) / 16.0).clamp(0.001, 16.0);
     RereleaseSpawnGrowThinkStep::Continue {
         angles,
         scale,
@@ -660,34 +1344,8 @@ pub fn rerelease_spawn_grow_laser_think(
         beam_origin[1] + phi.sin() * theta.sin() * reach,
         beam_origin[2] + phi.cos() * reach,
     ];
-    RereleaseSpawnGrowLaserStep::Continue { pos2, delay: MEDIC_SPAWNGROW_LASER_INTERVAL }
-}
-
-#[cfg(test)]
-mod q2_rerelease_spawns_tests {
-    use super::*;
-
-    #[test]
-    fn bounds_and_masks() {
-        assert_eq!(PLAYER_BOUNDS_MIN, [-16.0, -16.0, -24.0]);
-        assert_eq!(PLAYER_BOUNDS_MAX, [16.0, 16.0, 32.0]);
-        assert_eq!(DM_SPOT_MAX, [32.0, 32.0, -16.0]);
-        assert_eq!(MASK_CLEAR, 0x42000000);
-        assert_eq!(MASK_PLAYER_CHECK, 0x42010003);
-        assert_eq!(MASK_COOP, 0x2010003);
-        assert_eq!(LAVA_SPOT_CAP, 64);
-        assert_eq!(clear_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 12.0]);
-        assert_eq!(nudged_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 4.0]);
-    }
-
-    #[test]
-    fn lava_and_random() {
-        assert!(lava_candidate(100.0, 0.0, 999999.0, 40.0));
-        assert!(!lava_candidate(60.0, 0.0, 999999.0, 40.0));
-        assert!(!lava_candidate(100.0, 0.0, 50.0, 40.0));
-        assert!(!lava_candidate(100.0, 0.0, 999999.0, 32.0));
-        assert_eq!(random_destination(8, 0.5), 5);
-        assert_eq!(random_destination(2, 0.5), 2);
-        assert_eq!(consideration_index(5, 2, true), 2);
+    RereleaseSpawnGrowLaserStep::Continue {
+        pos2,
+        delay: MEDIC_SPAWNGROW_LASER_INTERVAL,
     }
 }

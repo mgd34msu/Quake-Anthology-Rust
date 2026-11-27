@@ -30,8 +30,16 @@ use crate::signal_hint::require_no_signal_handlers;
 /// Process-wide single-owner flag (`SdlControllers.owner` in TS).
 static CONTROLLER_OWNER: AtomicBool = AtomicBool::new(false);
 
-const fn csym(name: &'static str, args: &'static [&'static str], returns: &'static str) -> SdlSymbol {
-    SdlSymbol { name, args, returns }
+const fn csym(
+    name: &'static str,
+    args: &'static [&'static str],
+    returns: &'static str,
+) -> SdlSymbol {
+    SdlSymbol {
+        name,
+        args,
+        returns,
+    }
 }
 
 /// SDL2 controller symbol table (`loadControllers` in `controller.ts`).
@@ -67,16 +75,44 @@ pub const SDL2_CONTROLLER_SYMBOLS: &[SdlSymbol] = &[
     csym("SDL_GameControllerHasRumble", &["ptr"], "i32"),
     csym("SDL_GameControllerHasRumbleTriggers", &["ptr"], "i32"),
     csym("SDL_GameControllerHasLED", &["ptr"], "i32"),
-    csym("SDL_GameControllerRumble", &["ptr", "u16", "u16", "u32"], "i32"),
-    csym("SDL_GameControllerRumbleTriggers", &["ptr", "u16", "u16", "u32"], "i32"),
-    csym("SDL_GameControllerSetLED", &["ptr", "u8", "u8", "u8"], "i32"),
+    csym(
+        "SDL_GameControllerRumble",
+        &["ptr", "u16", "u16", "u32"],
+        "i32",
+    ),
+    csym(
+        "SDL_GameControllerRumbleTriggers",
+        &["ptr", "u16", "u16", "u32"],
+        "i32",
+    ),
+    csym(
+        "SDL_GameControllerSetLED",
+        &["ptr", "u8", "u8", "u8"],
+        "i32",
+    ),
     csym("SDL_GameControllerGetNumTouchpads", &["ptr"], "i32"),
     csym("SDL_GameControllerHasSensor", &["ptr", "i32"], "i32"),
-    csym("SDL_GameControllerSetSensorEnabled", &["ptr", "i32", "i32"], "i32"),
+    csym(
+        "SDL_GameControllerSetSensorEnabled",
+        &["ptr", "i32", "i32"],
+        "i32",
+    ),
     csym("SDL_GameControllerIsSensorEnabled", &["ptr", "i32"], "i32"),
-    csym("SDL_GameControllerGetSensorDataRate", &["ptr", "i32"], "f32"),
-    csym("SDL_GameControllerGetSensorData", &["ptr", "i32", "buffer", "i32"], "i32"),
-    csym("SDL_PeepEvents", &["buffer", "i32", "i32", "u32", "u32"], "i32"),
+    csym(
+        "SDL_GameControllerGetSensorDataRate",
+        &["ptr", "i32"],
+        "f32",
+    ),
+    csym(
+        "SDL_GameControllerGetSensorData",
+        &["ptr", "i32", "buffer", "i32"],
+        "i32",
+    ),
+    csym(
+        "SDL_PeepEvents",
+        &["buffer", "i32", "i32", "u32", "u32"],
+        "i32",
+    ),
 ];
 
 /// SDL2 virtual joystick symbol table (`loadVirtualControllers`).
@@ -153,7 +189,10 @@ pub fn c_string_bytes(value: &str) -> Result<Vec<u8>, String> {
 /// bytes are read up to the first NUL.
 pub fn native_string(value: Option<&[u8]>) -> Option<String> {
     let bytes = value?;
-    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
     Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
@@ -411,8 +450,14 @@ impl TouchpadPhase {
 /// `ControllerEvent` in `controller.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControllerEvent {
-    Connected { timestamp: u32, device: ControllerDevice },
-    Remapped { timestamp: u32, device: ControllerDevice },
+    Connected {
+        timestamp: u32,
+        device: ControllerDevice,
+    },
+    Remapped {
+        timestamp: u32,
+        device: ControllerDevice,
+    },
     Assignment {
         timestamp: u32,
         slot: usize,
@@ -506,7 +551,10 @@ pub enum SensorReadResult {
 /// rules; this kernel only parses).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DecodedControllerEvent {
-    Added { timestamp: u32, device_index: i32 },
+    Added {
+        timestamp: u32,
+        device_index: i32,
+    },
     Axis {
         timestamp: u32,
         instance: i32,
@@ -519,8 +567,14 @@ pub enum DecodedControllerEvent {
         button: u8,
         down: bool,
     },
-    Removed { timestamp: u32, instance: i32 },
-    Remapped { timestamp: u32, instance: i32 },
+    Removed {
+        timestamp: u32,
+        instance: i32,
+    },
+    Remapped {
+        timestamp: u32,
+        instance: i32,
+    },
     Touchpad {
         timestamp: u32,
         instance: i32,
@@ -578,7 +632,10 @@ pub fn decode_controller_event(bytes: &[u8]) -> Result<DecodedControllerEvent, S
     let timestamp = bytes_u32(bytes, 4);
     let instance = bytes_i32(bytes, 8);
     Ok(match event_type {
-        SDL_CONTROLLER_EVENT_ADDED => DecodedControllerEvent::Added { timestamp, device_index: instance },
+        SDL_CONTROLLER_EVENT_ADDED => DecodedControllerEvent::Added {
+            timestamp,
+            device_index: instance,
+        },
         SDL_CONTROLLER_EVENT_AXIS => DecodedControllerEvent::Axis {
             timestamp,
             instance,
@@ -593,8 +650,14 @@ pub fn decode_controller_event(bytes: &[u8]) -> Result<DecodedControllerEvent, S
                 down: event_type == SDL_CONTROLLER_EVENT_BUTTON_DOWN,
             }
         }
-        SDL_CONTROLLER_EVENT_REMOVED => DecodedControllerEvent::Removed { timestamp, instance },
-        SDL_CONTROLLER_EVENT_REMAPPED => DecodedControllerEvent::Remapped { timestamp, instance },
+        SDL_CONTROLLER_EVENT_REMOVED => DecodedControllerEvent::Removed {
+            timestamp,
+            instance,
+        },
+        SDL_CONTROLLER_EVENT_REMAPPED => DecodedControllerEvent::Remapped {
+            timestamp,
+            instance,
+        },
         SDL_CONTROLLER_EVENT_TOUCHPAD_DOWN
         | SDL_CONTROLLER_EVENT_TOUCHPAD_MOTION
         | SDL_CONTROLLER_EVENT_TOUCHPAD_UP => DecodedControllerEvent::Touchpad {
@@ -919,7 +982,13 @@ pub trait ControllerHost {
     /// `SDL_GameControllerHasLED`.
     fn game_controller_has_led(&mut self, handle: usize) -> i32;
     /// `SDL_GameControllerRumble`.
-    fn game_controller_rumble(&mut self, handle: usize, low: u16, high: u16, duration_ms: u32) -> i32;
+    fn game_controller_rumble(
+        &mut self,
+        handle: usize,
+        low: u16,
+        high: u16,
+        duration_ms: u32,
+    ) -> i32;
     /// `SDL_GameControllerRumbleTriggers`.
     fn game_controller_rumble_triggers(
         &mut self,
@@ -935,16 +1004,31 @@ pub trait ControllerHost {
     /// `SDL_GameControllerHasSensor`.
     fn game_controller_has_sensor(&mut self, handle: usize, sensor: i32) -> i32;
     /// `SDL_GameControllerSetSensorEnabled`.
-    fn game_controller_set_sensor_enabled(&mut self, handle: usize, sensor: i32, enabled: bool) -> i32;
+    fn game_controller_set_sensor_enabled(
+        &mut self,
+        handle: usize,
+        sensor: i32,
+        enabled: bool,
+    ) -> i32;
     /// `SDL_GameControllerIsSensorEnabled`.
     fn game_controller_is_sensor_enabled(&mut self, handle: usize, sensor: i32) -> i32;
     /// `SDL_GameControllerGetSensorDataRate`.
     fn game_controller_get_sensor_data_rate(&mut self, handle: usize, sensor: i32) -> f32;
     /// `SDL_GameControllerGetSensorData` (three floats).
-    fn game_controller_get_sensor_data(&mut self, handle: usize, sensor: i32, values: &mut [f32; 3]) -> i32;
+    fn game_controller_get_sensor_data(
+        &mut self,
+        handle: usize,
+        sensor: i32,
+        values: &mut [f32; 3],
+    ) -> i32;
     /// `SDL_PeepEvents` with `SDL_GETEVENT` (one event per call).
     /// Returns the peeked count (0 or 1) or a negative SDL error.
-    fn peep_events(&mut self, bytes: &mut [u8; CONTROLLER_EVENT_BYTES], min_type: u32, max_type: u32) -> i32;
+    fn peep_events(
+        &mut self,
+        bytes: &mut [u8; CONTROLLER_EVENT_BYTES],
+        min_type: u32,
+        max_type: u32,
+    ) -> i32;
     /// `process.env["SDL_NO_SIGNAL_HANDLERS"]` (`signal-hint.ts`).
     fn no_signal_handlers_env(&self) -> Option<String>;
 }
@@ -966,7 +1050,8 @@ pub trait VirtualControllerHost {
     /// `SDL_JoystickAttachVirtualEx` (the binding may rewrite the
     /// name/callback pointer fields of the descriptor with live
     /// pointers before the call; `name` is the NUL-free text).
-    fn attach_virtual_ex(&mut self, descriptor: &[u8; VIRTUAL_DESCRIPTOR_BYTES], name: &str) -> i32;
+    fn attach_virtual_ex(&mut self, descriptor: &[u8; VIRTUAL_DESCRIPTOR_BYTES], name: &str)
+        -> i32;
     /// `SDL_JoystickDetachVirtual`.
     fn detach_virtual(&mut self, index: i32) -> i32;
     /// `SDL_JoystickOpen` (`None` for a null pointer).
@@ -1084,8 +1169,9 @@ impl<H: ControllerHost> SdlControllers<H> {
             host,
         };
         // `initialize()` in TS runs before the owner exists, so an
-        // init failure releases the owner flag without shutdown.
+        // init failure releases the owner flag without running Drop::close().
         if let Err(error) = owner.initialize() {
+            owner.closed = true;
             CONTROLLER_OWNER.store(false, Ordering::Release);
             return Err(error);
         }
@@ -1143,21 +1229,19 @@ impl<H: ControllerHost> SdlControllers<H> {
     /// `capabilities` in `controller.ts`.
     fn capabilities(&mut self, handle: usize) -> Result<ControllerCapabilities, String> {
         let mut axes = [false; CONTROLLER_AXIS_COUNT];
-        for axis in 0..CONTROLLER_AXIS_COUNT {
-            axes[axis] = self.host.game_controller_has_axis(handle, axis as i32) != 0;
+        for (axis, slot) in axes.iter_mut().enumerate() {
+            *slot = self.host.game_controller_has_axis(handle, axis as i32) != 0;
         }
         let mut buttons = [false; CONTROLLER_BUTTON_COUNT];
-        for button in 0..CONTROLLER_BUTTON_COUNT {
-            buttons[button] = self.host.game_controller_has_button(handle, button as i32) != 0;
+        for (button, slot) in buttons.iter_mut().enumerate() {
+            *slot = self.host.game_controller_has_button(handle, button as i32) != 0;
         }
         let rumble = self.host.game_controller_has_rumble(handle) != 0;
         let trigger_rumble = self.host.game_controller_has_rumble_triggers(handle) != 0;
         let led = self.host.game_controller_has_led(handle) != 0;
         let touchpads_value = self.host.game_controller_get_num_touchpads(handle);
-        let touchpads = self.host_checked(
-            touchpads_value as i64,
-            "SDL_GameControllerGetNumTouchpads",
-        )?;
+        let touchpads =
+            self.host_checked(touchpads_value as i64, "SDL_GameControllerGetNumTouchpads")?;
         let mut sensors = Vec::new();
         for sensor in CONTROLLER_SENSORS {
             if self.host.game_controller_has_sensor(handle, sensor.code()) == 0 {
@@ -1165,8 +1249,13 @@ impl<H: ControllerHost> SdlControllers<H> {
             }
             sensors.push(ControllerSensorInfo {
                 kind: sensor,
-                enabled: self.host.game_controller_is_sensor_enabled(handle, sensor.code()) != 0,
-                rate_hz: self.host.game_controller_get_sensor_data_rate(handle, sensor.code()),
+                enabled: self
+                    .host
+                    .game_controller_is_sensor_enabled(handle, sensor.code())
+                    != 0,
+                rate_hz: self
+                    .host
+                    .game_controller_get_sensor_data_rate(handle, sensor.code()),
             });
         }
         Ok(ControllerCapabilities {
@@ -1239,14 +1328,20 @@ impl<H: ControllerHost> SdlControllers<H> {
     /// counted and skipped (a later hotplug event retries).
     fn open_device(&mut self, timestamp: u32, index: i32) {
         let instance = self.host.joystick_device_instance_id(index);
-        if instance < 0 || self.opened.contains_key(&instance) || self.host.is_game_controller(index) == 0 {
+        if instance < 0
+            || self.opened.contains_key(&instance)
+            || self.host.is_game_controller(index) == 0
+        {
             return;
         }
         let Some(handle) = self.host.game_controller_open(index) else {
             self.open_failures += 1;
             return;
         };
-        if self.finish_open(handle, instance, index, timestamp).is_err() {
+        if self
+            .finish_open(handle, instance, index, timestamp)
+            .is_err()
+        {
             self.host.game_controller_close(handle);
             self.open_failures += 1;
         }
@@ -1278,12 +1373,12 @@ impl<H: ControllerHost> SdlControllers<H> {
             .collect();
         let ordinal = smallest_free_ordinal(&used);
         let mut axes = [0i16; CONTROLLER_AXIS_COUNT];
-        for axis in 0..CONTROLLER_AXIS_COUNT {
-            axes[axis] = self.host.game_controller_get_axis(handle, axis as i32);
+        for (axis, slot) in axes.iter_mut().enumerate() {
+            *slot = self.host.game_controller_get_axis(handle, axis as i32);
         }
         let mut buttons = [false; CONTROLLER_BUTTON_COUNT];
-        for button in 0..CONTROLLER_BUTTON_COUNT {
-            buttons[button] = self.host.game_controller_get_button(handle, button as i32) != 0;
+        for (button, slot) in buttons.iter_mut().enumerate() {
+            *slot = self.host.game_controller_get_button(handle, button as i32) != 0;
         }
         let device = OwnedController {
             handle,
@@ -1357,11 +1452,9 @@ impl<H: ControllerHost> SdlControllers<H> {
         self.host.game_controller_update();
         loop {
             let mut bytes = [0u8; CONTROLLER_EVENT_BYTES];
-            let count_value = self.host.peep_events(
-                &mut bytes,
-                CONTROLLER_EVENT_MIN,
-                CONTROLLER_EVENT_MAX,
-            );
+            let count_value =
+                self.host
+                    .peep_events(&mut bytes, CONTROLLER_EVENT_MIN, CONTROLLER_EVENT_MAX);
             let count = self.host_checked(count_value as i64, "SDL_PeepEvents controller")?;
             if count == 0 {
                 break;
@@ -1371,10 +1464,18 @@ impl<H: ControllerHost> SdlControllers<H> {
                 // ADDED carries a device index. Opening the whole final
                 // device list here would open later arrivals before queued
                 // removals release their ordinals.
-                DecodedControllerEvent::Added { timestamp, device_index } => {
+                DecodedControllerEvent::Added {
+                    timestamp,
+                    device_index,
+                } => {
                     self.discover(timestamp, Some(device_index))?;
                 }
-                DecodedControllerEvent::Axis { timestamp, instance, axis, value } => {
+                DecodedControllerEvent::Axis {
+                    timestamp,
+                    instance,
+                    axis,
+                    value,
+                } => {
                     if (axis as usize) < CONTROLLER_AXIS_COUNT
                         && self.opened.contains_key(&instance)
                     {
@@ -1390,7 +1491,12 @@ impl<H: ControllerHost> SdlControllers<H> {
                         });
                     }
                 }
-                DecodedControllerEvent::Button { timestamp, instance, button, down } => {
+                DecodedControllerEvent::Button {
+                    timestamp,
+                    instance,
+                    button,
+                    down,
+                } => {
                     if (button as usize) < CONTROLLER_BUTTON_COUNT
                         && self.opened.contains_key(&instance)
                     {
@@ -1406,25 +1512,30 @@ impl<H: ControllerHost> SdlControllers<H> {
                         });
                     }
                 }
-                DecodedControllerEvent::Removed { timestamp, instance } => {
+                DecodedControllerEvent::Removed {
+                    timestamp,
+                    instance,
+                } => {
                     if self.opened.contains_key(&instance) {
                         self.remove(instance, timestamp);
                     }
                 }
-                DecodedControllerEvent::Remapped { timestamp, instance } => {
+                DecodedControllerEvent::Remapped {
+                    timestamp,
+                    instance,
+                } => {
                     let Some(handle) = self.opened.get(&instance).map(|device| device.handle)
                     else {
                         continue;
                     };
                     let fields = self.identity(handle);
                     let mut axes = [0i16; CONTROLLER_AXIS_COUNT];
-                    for axis in 0..CONTROLLER_AXIS_COUNT {
-                        axes[axis] = self.host.game_controller_get_axis(handle, axis as i32);
+                    for (axis, slot) in axes.iter_mut().enumerate() {
+                        *slot = self.host.game_controller_get_axis(handle, axis as i32);
                     }
                     let mut buttons = [false; CONTROLLER_BUTTON_COUNT];
-                    for button in 0..CONTROLLER_BUTTON_COUNT {
-                        buttons[button] =
-                            self.host.game_controller_get_button(handle, button as i32) != 0;
+                    for (button, slot) in buttons.iter_mut().enumerate() {
+                        *slot = self.host.game_controller_get_button(handle, button as i32) != 0;
                     }
                     if let Some(device) = self.opened.get_mut(&instance) {
                         device.guid = fields.guid;
@@ -1438,10 +1549,22 @@ impl<H: ControllerHost> SdlControllers<H> {
                         Some(snapshot) => self.describe_owned(&snapshot)?,
                         None => continue,
                     };
-                    self.pending.push(ControllerEvent::Remapped { timestamp, device: description });
+                    self.pending.push(ControllerEvent::Remapped {
+                        timestamp,
+                        device: description,
+                    });
                     self.resolve(timestamp);
                 }
-                DecodedControllerEvent::Touchpad { timestamp, instance, phase, touchpad, finger, x, y, pressure } => {
+                DecodedControllerEvent::Touchpad {
+                    timestamp,
+                    instance,
+                    phase,
+                    touchpad,
+                    finger,
+                    x,
+                    y,
+                    pressure,
+                } => {
                     if self.opened.contains_key(&instance) {
                         self.pending.push(ControllerEvent::Touchpad {
                             timestamp,
@@ -1456,7 +1579,15 @@ impl<H: ControllerHost> SdlControllers<H> {
                         });
                     }
                 }
-                DecodedControllerEvent::Sensor { timestamp, instance, sensor, x, y, z, timestamp_us } => {
+                DecodedControllerEvent::Sensor {
+                    timestamp,
+                    instance,
+                    sensor,
+                    x,
+                    y,
+                    z,
+                    timestamp_us,
+                } => {
                     if self.opened.contains_key(&instance) {
                         self.pending.push(ControllerEvent::Sensor {
                             timestamp,
@@ -1470,7 +1601,12 @@ impl<H: ControllerHost> SdlControllers<H> {
                         });
                     }
                 }
-                DecodedControllerEvent::Unrecognized { timestamp, instance, event_type, bytes } => {
+                DecodedControllerEvent::Unrecognized {
+                    timestamp,
+                    instance,
+                    event_type,
+                    bytes,
+                } => {
                     if self.opened.contains_key(&instance) {
                         self.pending.push(ControllerEvent::Unrecognized {
                             timestamp,
@@ -1488,7 +1624,11 @@ impl<H: ControllerHost> SdlControllers<H> {
         let handles: Vec<(i32, usize)> = self
             .order
             .iter()
-            .filter_map(|instance| self.opened.get(instance).map(|device| (*instance, device.handle)))
+            .filter_map(|instance| {
+                self.opened
+                    .get(instance)
+                    .map(|device| (*instance, device.handle))
+            })
             .collect();
         let mut detached = Vec::new();
         for (instance, handle) in handles {
@@ -1638,7 +1778,11 @@ impl<H: ControllerHost> SdlControllers<H> {
                 });
             }
         };
-        let name = self.opened.get(&instance).map(|device| device.name.clone()).unwrap_or_default();
+        let name = self
+            .opened
+            .get(&instance)
+            .map(|device| device.name.clone())
+            .unwrap_or_default();
         let support = self.capabilities(handle)?;
         let supported = match capability {
             Capability::Rumble => support.rumble,
@@ -1658,7 +1802,10 @@ impl<H: ControllerHost> SdlControllers<H> {
         let error = self.host.get_error();
         Ok(ControllerOperationResult::Failed {
             reason: if error.is_empty() {
-                format!("SDL controller {} failed without an SDL error message", capability.label())
+                format!(
+                    "SDL controller {} failed without an SDL error message",
+                    capability.label()
+                )
             } else {
                 error
             },
@@ -1691,7 +1838,12 @@ impl<H: ControllerHost> SdlControllers<H> {
         let left_magnitude = rumble_amplitude(left)?;
         let right_magnitude = rumble_amplitude(right)?;
         self.operate(instance, Capability::TriggerRumble, &mut |host, handle| {
-            host.game_controller_rumble_triggers(handle, left_magnitude, right_magnitude, duration_ms)
+            host.game_controller_rumble_triggers(
+                handle,
+                left_magnitude,
+                right_magnitude,
+                duration_ms,
+            )
         })
     }
 
@@ -1773,7 +1925,8 @@ impl<H: ControllerHost> SdlControllers<H> {
         self.pending.clear();
         self.routes.clear();
         self.selections.clear();
-        self.host.game_controller_event_state(self.previous_event_state);
+        self.host
+            .game_controller_event_state(self.previous_event_state);
         self.host.quit_subsystem(SDL_CONTROLLER_SUBSYSTEM);
         self.closed = true;
         CONTROLLER_OWNER.store(false, Ordering::Release);
@@ -1914,7 +2067,12 @@ impl<H: VirtualControllerHost> VirtualSdlController<H> {
     /// `setAxis` in `controller.ts`.
     pub fn set_axis(&mut self, axis: i32, value: i16) -> Result<(), String> {
         let handle = self.opened()?;
-        check_integer(axis as i64, 0, (CONTROLLER_AXIS_COUNT - 1) as i64, "Controller axis")?;
+        check_integer(
+            axis as i64,
+            0,
+            (CONTROLLER_AXIS_COUNT - 1) as i64,
+            "Controller axis",
+        )?;
         check_integer(value as i64, -32768, 32767, "Controller axis value")?;
         let set = self.host.set_virtual_axis(handle, axis, value);
         self.host_checked(set, "SDL_JoystickSetVirtualAxis")?;
@@ -1981,1576 +2139,5 @@ impl<H: VirtualControllerHost> VirtualSdlController<H> {
 impl<H: VirtualControllerHost> Drop for VirtualSdlController<H> {
     fn drop(&mut self) {
         let _ = self.close();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
-
-    // Serialize tests that `open` a provider (process-wide owner).
-    static OPEN_LOCK: Mutex<()> = Mutex::new(());
-    fn open_lock() -> MutexGuard<'static, ()> {
-        OPEN_LOCK.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    const GUID_A: &str = "03000000000000000000000000000000";
-    const GUID_B: &str = "05000000000000000000000000000000";
-
-    #[derive(Clone, Debug)]
-    struct FakeSensor {
-        code: i32,
-        enabled: bool,
-        rate: f32,
-        data: [f32; 3],
-    }
-
-    #[derive(Clone, Debug)]
-    struct FakeDevice {
-        instance: i32,
-        is_controller: bool,
-        open_fails: bool,
-        virtual_device: bool,
-        name: Option<Vec<u8>>,
-        serial: Option<Vec<u8>>,
-        mapping: Option<Vec<u8>>,
-        attached: bool,
-        axes_has: Vec<bool>,
-        buttons_has: Vec<bool>,
-        axes: Vec<i16>,
-        buttons: Vec<bool>,
-        rumble: bool,
-        trigger_rumble: bool,
-        led: bool,
-        touchpads: i32,
-        sensors: Vec<FakeSensor>,
-        op_result: i32,
-        num_touchpads_fail: bool,
-        joystick_id_override: Option<i32>,
-    }
-
-    impl FakeDevice {
-        fn controller(instance: i32, guid: &str, name: &str, serial: Option<&str>) -> Self {
-            Self {
-                instance,
-                is_controller: true,
-                open_fails: false,
-                virtual_device: false,
-                name: Some(name.as_bytes().to_vec()),
-                serial: serial.map(|text| text.as_bytes().to_vec()),
-                mapping: Some(format!("{guid},{name},b3,").into_bytes()),
-                attached: true,
-                axes_has: vec![true; CONTROLLER_AXIS_COUNT],
-                buttons_has: vec![true; CONTROLLER_BUTTON_COUNT],
-                axes: vec![0; CONTROLLER_AXIS_COUNT],
-                buttons: vec![false; CONTROLLER_BUTTON_COUNT],
-                rumble: true,
-                trigger_rumble: false,
-                led: false,
-                touchpads: 0,
-                sensors: Vec::new(),
-                op_result: 0,
-                num_touchpads_fail: false,
-                joystick_id_override: None,
-            }
-        }
-
-        fn joystick(instance: i32) -> Self {
-            Self {
-                instance,
-                is_controller: false,
-                open_fails: false,
-                virtual_device: false,
-                name: Some(format!("joystick-{instance}").into_bytes()),
-                serial: None,
-                mapping: None,
-                attached: true,
-                axes_has: vec![false; CONTROLLER_AXIS_COUNT],
-                buttons_has: vec![false; CONTROLLER_BUTTON_COUNT],
-                axes: vec![0; CONTROLLER_AXIS_COUNT],
-                buttons: vec![false; CONTROLLER_BUTTON_COUNT],
-                rumble: false,
-                trigger_rumble: false,
-                led: false,
-                touchpads: 0,
-                sensors: Vec::new(),
-                op_result: 0,
-                num_touchpads_fail: false,
-                joystick_id_override: None,
-            }
-        }
-    }
-
-    struct FakeControllerHost {
-        devices: Vec<FakeDevice>,
-        handles: HashMap<usize, usize>,
-        joystick_handles: HashMap<usize, usize>,
-        joystick_by_controller: HashMap<usize, usize>,
-        next_handle: usize,
-        next_joystick: usize,
-        events: VecDeque<[u8; CONTROLLER_EVENT_BYTES]>,
-        ticks: u32,
-        error: String,
-        hint_result: i32,
-        init_result: i32,
-        env: Option<String>,
-        event_state_value: i32,
-        version: [u8; 3],
-        revision: String,
-        rumble_calls: Vec<(i32, u16, u16, u32)>,
-        trigger_calls: Vec<(i32, u16, u16, u32)>,
-        led_calls: Vec<(i32, u8, u8, u8)>,
-        sensor_enabled_calls: Vec<(i32, i32, bool)>,
-        sensor_data_calls: Vec<(i32, i32)>,
-        added_mappings: Vec<Vec<u8>>,
-        add_mapping_result: i32,
-        update_calls: usize,
-        main_ready_calls: usize,
-        quit_calls: usize,
-        init_calls: usize,
-        last_peep: Option<(u32, u32)>,
-    }
-
-    impl FakeControllerHost {
-        fn new() -> Self {
-            Self {
-                devices: Vec::new(),
-                handles: HashMap::new(),
-                joystick_handles: HashMap::new(),
-                joystick_by_controller: HashMap::new(),
-                next_handle: 1,
-                next_joystick: 100,
-                events: VecDeque::new(),
-                ticks: 100,
-                error: String::new(),
-                hint_result: 1,
-                init_result: 0,
-                env: None,
-                event_state_value: 1,
-                version: [2, 0, 17],
-                revision: "rev-x".to_string(),
-                rumble_calls: Vec::new(),
-                trigger_calls: Vec::new(),
-                led_calls: Vec::new(),
-                sensor_enabled_calls: Vec::new(),
-                sensor_data_calls: Vec::new(),
-                added_mappings: Vec::new(),
-                add_mapping_result: 1,
-                update_calls: 0,
-                main_ready_calls: 0,
-                quit_calls: 0,
-                init_calls: 0,
-                last_peep: None,
-            }
-        }
-
-        fn device(&self, handle: usize) -> &FakeDevice {
-            &self.devices[self.handles[&handle]]
-        }
-
-        fn device_mut(&mut self, handle: usize) -> &mut FakeDevice {
-            let index = self.handles[&handle];
-            &mut self.devices[index]
-        }
-
-        fn push_event(&mut self, bytes: [u8; CONTROLLER_EVENT_BYTES]) {
-            self.events.push_back(bytes);
-        }
-    }
-
-    fn raw_event(event_type: u32, timestamp: u32, instance: i32) -> [u8; CONTROLLER_EVENT_BYTES] {
-        let mut bytes = [0u8; CONTROLLER_EVENT_BYTES];
-        bytes[0..4].copy_from_slice(&event_type.to_le_bytes());
-        bytes[4..8].copy_from_slice(&timestamp.to_le_bytes());
-        bytes[8..12].copy_from_slice(&instance.to_le_bytes());
-        bytes
-    }
-
-    fn open_with(devices: Vec<FakeDevice>) -> SdlControllers<FakeControllerHost> {
-        let mut host = FakeControllerHost::new();
-        host.devices = devices;
-        SdlControllers::open(host).unwrap()
-    }
-
-    impl ControllerHost for FakeControllerHost {
-        fn set_main_ready(&mut self) {
-            self.main_ready_calls += 1;
-        }
-
-        fn set_hint(&mut self, _name: &str, _value: &str) -> i32 {
-            self.hint_result
-        }
-
-        fn get_error(&mut self) -> String {
-            self.error.clone()
-        }
-
-        fn init_subsystem(&mut self, _subsystem: u32) -> i32 {
-            self.init_calls += 1;
-            self.init_result
-        }
-
-        fn quit_subsystem(&mut self, _subsystem: u32) {
-            self.quit_calls += 1;
-        }
-
-        fn get_version(&mut self) -> [u8; 3] {
-            self.version
-        }
-
-        fn get_revision(&mut self) -> String {
-            self.revision.clone()
-        }
-
-        fn get_ticks(&mut self) -> u32 {
-            self.ticks
-        }
-
-        fn num_joysticks(&mut self) -> i32 {
-            self.devices.len() as i32
-        }
-
-        fn joystick_device_instance_id(&mut self, index: i32) -> i32 {
-            self.devices[index as usize].instance
-        }
-
-        fn joystick_instance_id(&mut self, handle: usize) -> i32 {
-            let index = self.joystick_handles[&handle];
-            self.devices[index]
-                .joystick_id_override
-                .unwrap_or(self.devices[index].instance)
-        }
-
-        fn joystick_is_virtual(&mut self, index: i32) -> i32 {
-            i32::from(self.devices[index as usize].virtual_device)
-        }
-
-        fn is_game_controller(&mut self, index: i32) -> i32 {
-            i32::from(self.devices[index as usize].is_controller)
-        }
-
-        fn game_controller_open(&mut self, index: i32) -> Option<usize> {
-            if self.devices[index as usize].open_fails {
-                return None;
-            }
-            let handle = self.next_handle;
-            self.next_handle += 1;
-            let joystick = self.next_joystick;
-            self.next_joystick += 1;
-            self.handles.insert(handle, index as usize);
-            self.joystick_handles.insert(joystick, index as usize);
-            self.joystick_by_controller.insert(handle, joystick);
-            Some(handle)
-        }
-
-        fn game_controller_close(&mut self, handle: usize) {
-            self.handles.remove(&handle);
-        }
-
-        fn game_controller_get_joystick(&mut self, handle: usize) -> Option<usize> {
-            self.joystick_by_controller.get(&handle).copied()
-        }
-
-        fn game_controller_get_attached(&mut self, handle: usize) -> i32 {
-            i32::from(self.device(handle).attached)
-        }
-
-        fn game_controller_name(&mut self, handle: usize) -> Option<Vec<u8>> {
-            self.device(handle).name.clone()
-        }
-
-        fn game_controller_serial(&mut self, handle: usize) -> Option<Vec<u8>> {
-            self.device(handle).serial.clone()
-        }
-
-        fn game_controller_mapping(&mut self, handle: usize) -> Option<Vec<u8>> {
-            self.device(handle).mapping.clone()
-        }
-
-        fn game_controller_add_mapping(&mut self, mapping: &[u8]) -> i32 {
-            self.added_mappings.push(mapping.to_vec());
-            self.add_mapping_result
-        }
-
-        fn game_controller_update(&mut self) {
-            self.update_calls += 1;
-        }
-
-        fn game_controller_event_state(&mut self, state: i32) -> i32 {
-            if state == -1 {
-                return self.event_state_value;
-            }
-            let previous = self.event_state_value;
-            self.event_state_value = state;
-            previous
-        }
-
-        fn game_controller_has_axis(&mut self, handle: usize, axis: i32) -> i32 {
-            i32::from(self.device(handle).axes_has[axis as usize])
-        }
-
-        fn game_controller_has_button(&mut self, handle: usize, button: i32) -> i32 {
-            i32::from(self.device(handle).buttons_has[button as usize])
-        }
-
-        fn game_controller_get_axis(&mut self, handle: usize, axis: i32) -> i16 {
-            self.device(handle).axes[axis as usize]
-        }
-
-        fn game_controller_get_button(&mut self, handle: usize, button: i32) -> u8 {
-            self.device(handle).buttons[button as usize] as u8
-        }
-
-        fn game_controller_has_rumble(&mut self, handle: usize) -> i32 {
-            i32::from(self.device(handle).rumble)
-        }
-
-        fn game_controller_has_rumble_triggers(&mut self, handle: usize) -> i32 {
-            i32::from(self.device(handle).trigger_rumble)
-        }
-
-        fn game_controller_has_led(&mut self, handle: usize) -> i32 {
-            i32::from(self.device(handle).led)
-        }
-
-        fn game_controller_rumble(
-            &mut self,
-            handle: usize,
-            low: u16,
-            high: u16,
-            duration_ms: u32,
-        ) -> i32 {
-            let instance = self.device(handle).instance;
-            let result = self.device(handle).op_result;
-            self.rumble_calls.push((instance, low, high, duration_ms));
-            result
-        }
-
-        fn game_controller_rumble_triggers(
-            &mut self,
-            handle: usize,
-            left: u16,
-            right: u16,
-            duration_ms: u32,
-        ) -> i32 {
-            let instance = self.device(handle).instance;
-            let result = self.device(handle).op_result;
-            self.trigger_calls.push((instance, left, right, duration_ms));
-            result
-        }
-
-        fn game_controller_set_led(&mut self, handle: usize, red: u8, green: u8, blue: u8) -> i32 {
-            let instance = self.device(handle).instance;
-            let result = self.device(handle).op_result;
-            self.led_calls.push((instance, red, green, blue));
-            result
-        }
-
-        fn game_controller_get_num_touchpads(&mut self, handle: usize) -> i32 {
-            let device = self.device(handle);
-            if device.num_touchpads_fail {
-                -1
-            } else {
-                device.touchpads
-            }
-        }
-
-        fn game_controller_has_sensor(&mut self, handle: usize, sensor: i32) -> i32 {
-            let found = self
-                .device(handle)
-                .sensors
-                .iter()
-                .any(|entry| entry.code == sensor);
-            i32::from(found)
-        }
-
-        fn game_controller_set_sensor_enabled(&mut self, handle: usize, sensor: i32, enabled: bool) -> i32 {
-            let instance = self.device(handle).instance;
-            let result = self.device(handle).op_result;
-            self.sensor_enabled_calls.push((instance, sensor, enabled));
-            result
-        }
-
-        fn game_controller_is_sensor_enabled(&mut self, handle: usize, sensor: i32) -> i32 {
-            let found = self
-                .device(handle)
-                .sensors
-                .iter()
-                .find(|entry| entry.code == sensor);
-            i32::from(found.is_some_and(|entry| entry.enabled))
-        }
-
-        fn game_controller_get_sensor_data_rate(&mut self, handle: usize, sensor: i32) -> f32 {
-            self.device(handle)
-                .sensors
-                .iter()
-                .find(|entry| entry.code == sensor)
-                .map(|entry| entry.rate)
-                .unwrap_or(0.0)
-        }
-
-        fn game_controller_get_sensor_data(
-            &mut self,
-            handle: usize,
-            sensor: i32,
-            values: &mut [f32; 3],
-        ) -> i32 {
-            let instance = self.device(handle).instance;
-            self.sensor_data_calls.push((instance, sensor));
-            if let Some(entry) = self
-                .device(handle)
-                .sensors
-                .iter()
-                .find(|entry| entry.code == sensor)
-            {
-                *values = entry.data;
-            }
-            self.device(handle).op_result
-        }
-
-        fn peep_events(
-            &mut self,
-            bytes: &mut [u8; CONTROLLER_EVENT_BYTES],
-            min_type: u32,
-            max_type: u32,
-        ) -> i32 {
-            self.last_peep = Some((min_type, max_type));
-            match self.events.pop_front() {
-                Some(event) => {
-                    *bytes = event;
-                    1
-                }
-                None => 0,
-            }
-        }
-
-        fn no_signal_handlers_env(&self) -> Option<String> {
-            self.env.clone()
-        }
-    }
-
-    #[test]
-    fn symbol_tables_match_ts() {
-        assert_eq!(SDL2_CONTROLLER_SYMBOLS.len(), 41);
-        assert_eq!(SDL2_VIRTUAL_SYMBOLS.len(), 7);
-        assert_eq!(SDL_CONTROLLER_SUBSYSTEM, 0x2000);
-        assert_eq!(
-            SDL2_CONTROLLER_SYMBOLS[13],
-            SdlSymbol {
-                name: "SDL_GameControllerOpen",
-                args: &["i32"],
-                returns: "ptr",
-            }
-        );
-        assert_eq!(SDL2_CONTROLLER_SYMBOLS[40].name, "SDL_PeepEvents");
-        assert_eq!(SDL2_VIRTUAL_SYMBOLS[0].name, "SDL_JoystickAttachVirtualEx");
-        assert_eq!(SDL2_VIRTUAL_SYMBOLS[6].name, "SDL_JoystickUpdate");
-    }
-
-    #[test]
-    fn validation_kernels() {
-        assert_eq!(c_string_bytes("abc").unwrap(), b"abc\0".to_vec());
-        assert_eq!(
-            c_string_bytes("a\0b").unwrap_err(),
-            "SDL controller text contains NUL"
-        );
-        assert_eq!(native_string(None), None);
-        assert_eq!(native_string(Some(b"pad\0rest")).as_deref(), Some("pad"));
-        assert_eq!(native_string(Some(b"pad")).as_deref(), Some("pad"));
-        assert_eq!(checked(3, "SDL_Op", "err").unwrap(), 3);
-        assert_eq!(checked(-1, "SDL_Op", "boom").unwrap_err(), "SDL_Op: boom");
-        assert_eq!(required(Some(5u8), "Op", "e").unwrap(), 5);
-        assert_eq!(required(None::<u8>, "Op", "e").unwrap_err(), "Op: e");
-        assert!(check_integer(0, 0, 0x7fff_ffff, "Controller ordinal").is_ok());
-        assert_eq!(
-            check_integer(-1, 0, 0x7fff_ffff, "Controller ordinal").unwrap_err(),
-            "Controller ordinal must be an integer in 0..2147483647"
-        );
-        assert_eq!(rumble_amplitude(0.0).unwrap(), 0);
-        assert_eq!(rumble_amplitude(1.0).unwrap(), 65535);
-        assert_eq!(rumble_amplitude(0.5).unwrap(), 32768);
-        assert!(rumble_amplitude(-0.01).is_err());
-        assert!(rumble_amplitude(1.01).is_err());
-        assert!(rumble_amplitude(f64::NAN).is_err());
-        assert!(rumble_amplitude(f64::INFINITY).is_err());
-    }
-
-    #[test]
-    fn guid_and_mapping_kernels() {
-        assert_eq!(
-            normalize_guid("03000000000000000000000000000000").as_deref(),
-            Some("03000000000000000000000000000000")
-        );
-        assert_eq!(
-            normalize_guid("0123456789ABCDEF0123456789ABCDEF").as_deref(),
-            Some("0123456789abcdef0123456789abcdef")
-        );
-        assert_eq!(normalize_guid("short"), None);
-        assert_eq!(normalize_guid("gg000000000000000000000000000000"), None);
-        assert_eq!(
-            mapping_guid("03000000000000000000000000000000,Pad,b3,").as_deref(),
-            Some("03000000000000000000000000000000")
-        );
-        assert_eq!(mapping_guid("not-a-guid,Pad,b3,"), None);
-        assert!(validate_mapping("03000000000000000000000000000000,Pad,b3,").is_ok());
-        assert!(validate_mapping("03000000000000000000000000000000,Pad Name,a0,b1").is_ok());
-        assert!(validate_mapping("03000000000000000000000000000000,Pad").is_err());
-        assert!(validate_mapping("03000000000000000000000000000000,,b0").is_err());
-        assert!(validate_mapping("xyz,Pad,b0").is_err());
-        assert_eq!(
-            validate_mapping("").unwrap_err(),
-            "SDL controller mapping requires a GUID, name and bindings"
-        );
-    }
-
-    #[test]
-    fn sensor_table() {
-        assert_eq!(ControllerSensor::Gyro.code(), 2);
-        assert_eq!(ControllerSensor::GyroRight.code(), 6);
-        assert_eq!(ControllerSensor::from_code(6), Some(ControllerSensor::GyroRight));
-        assert_eq!(ControllerSensor::from_code(0), None);
-        assert_eq!(ControllerSensor::from_code(7), None);
-        assert_eq!(ControllerSensor::AccelerometerLeft.name(), "accelerometer-left");
-        assert_eq!(
-            ControllerSensor::from_name("gyro-left"),
-            Some(ControllerSensor::GyroLeft)
-        );
-        assert_eq!(ControllerSensor::from_name("nope"), None);
-        assert_eq!(CONTROLLER_SENSORS.len(), 6);
-        for sensor in CONTROLLER_SENSORS {
-            assert_eq!(ControllerSensor::from_code(sensor.code()), Some(sensor));
-            assert_eq!(ControllerSensor::from_name(sensor.name()), Some(sensor));
-        }
-    }
-
-    #[test]
-    fn selection_validation() {
-        assert!(validate_selection(&ControllerSelection::Automatic).is_ok());
-        assert!(validate_selection(&ControllerSelection::None).is_ok());
-        assert!(validate_selection(&ControllerSelection::Device {
-            guid: GUID_A.to_string(),
-            ordinal: 0
-        })
-        .is_ok());
-        assert_eq!(
-            validate_selection(&ControllerSelection::Device {
-                guid: "bad".to_string(),
-                ordinal: 0
-            })
-            .unwrap_err(),
-            "Controller assignment GUID requires 32 hexadecimal digits"
-        );
-        assert_eq!(
-            validate_selection(&ControllerSelection::Device {
-                guid: GUID_A.to_string(),
-                ordinal: -1
-            })
-            .unwrap_err(),
-            "Controller ordinal must be an integer in 0..2147483647"
-        );
-        assert!(validate_selection(&ControllerSelection::Serial {
-            guid: GUID_A.to_string(),
-            serial: "S1".to_string()
-        })
-        .is_ok());
-        assert_eq!(
-            validate_selection(&ControllerSelection::Serial {
-                guid: GUID_A.to_string(),
-                serial: String::new()
-            })
-            .unwrap_err(),
-            "Controller serial must be nonempty and contain no NUL"
-        );
-        assert_eq!(
-            normalize_selection(&ControllerSelection::Device {
-                guid: "0123456789ABCDEF0123456789ABCDEF".to_string(),
-                ordinal: 2
-            }),
-            ControllerSelection::Device {
-                guid: "0123456789abcdef0123456789abcdef".to_string(),
-                ordinal: 2
-            }
-        );
-    }
-
-    fn assignment_device(instance: i32, guid: &str, ordinal: i32, serial: Option<&str>) -> AssignmentDevice {
-        AssignmentDevice {
-            instance,
-            guid: Some(guid.to_string()),
-            ordinal,
-            serial: serial.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn assignment_resolution() {
-        let devices = vec![
-            assignment_device(11, GUID_A, 0, Some("s1")),
-            assignment_device(12, GUID_A, 1, Some("s2")),
-            assignment_device(13, GUID_B, 0, None),
-        ];
-        assert_eq!(
-            resolve_assignments(&devices, &[ControllerSelection::Device {
-                guid: GUID_A.to_string(),
-                ordinal: 1
-            }]),
-            vec![Some(12)]
-        );
-        assert_eq!(
-            resolve_assignments(&devices, &[ControllerSelection::Serial {
-                guid: GUID_A.to_string(),
-                serial: "s2".to_string()
-            }]),
-            vec![Some(12)]
-        );
-        assert_eq!(
-            resolve_assignments(&devices, &[ControllerSelection::Serial {
-                guid: GUID_A.to_string(),
-                serial: "s9".to_string()
-            }]),
-            vec![None]
-        );
-        assert_eq!(
-            resolve_assignments(&devices, &[ControllerSelection::Automatic]),
-            vec![Some(11)]
-        );
-        assert_eq!(
-            resolve_assignments(
-                &devices,
-                &[ControllerSelection::Automatic, ControllerSelection::Automatic]
-            ),
-            vec![Some(11), Some(12)]
-        );
-        // Explicit claims win regardless of slot order (TS two loops).
-        assert_eq!(
-            resolve_assignments(
-                &devices,
-                &[
-                    ControllerSelection::Automatic,
-                    ControllerSelection::Device {
-                        guid: GUID_A.to_string(),
-                        ordinal: 0
-                    }
-                ]
-            ),
-            vec![Some(12), Some(11)]
-        );
-        assert_eq!(
-            resolve_assignments(
-                &devices,
-                &[ControllerSelection::None, ControllerSelection::Automatic]
-            ),
-            vec![None, Some(11)]
-        );
-        // Two identical serials are ambiguous: no unique match.
-        let dup = vec![
-            assignment_device(21, GUID_A, 0, Some("dup")),
-            assignment_device(22, GUID_A, 1, Some("dup")),
-        ];
-        assert_eq!(
-            resolve_assignments(&dup, &[ControllerSelection::Serial {
-                guid: GUID_A.to_string(),
-                serial: "dup".to_string()
-            }]),
-            vec![None]
-        );
-        assert_eq!(smallest_free_ordinal(&[]), 0);
-        assert_eq!(smallest_free_ordinal(&[1]), 0);
-        assert_eq!(smallest_free_ordinal(&[0]), 1);
-        assert_eq!(smallest_free_ordinal(&[0, 1, 2]), 3);
-        assert_eq!(
-            assignment_changes(&[Some(11)], &[Some(12)]),
-            vec![AssignmentChange { slot: 0, previous: Some(11), instance: Some(12) }]
-        );
-        assert_eq!(assignment_changes(&[Some(11)], &[Some(11)]), Vec::<AssignmentChange>::new());
-        assert_eq!(
-            assignment_changes(&[], &[Some(11)]),
-            vec![AssignmentChange { slot: 0, previous: None, instance: Some(11) }]
-        );
-    }
-
-    #[test]
-    fn event_decode_kernel() {
-        let axis = raw_event(SDL_CONTROLLER_EVENT_AXIS, 10, 1011);
-        let mut bytes = axis;
-        bytes[12] = 3;
-        bytes[16..18].copy_from_slice(&(-1234i16).to_le_bytes());
-        assert_eq!(
-            decode_controller_event(&bytes).unwrap(),
-            DecodedControllerEvent::Axis { timestamp: 10, instance: 1011, axis: 3, value: -1234 }
-        );
-        let mut down = raw_event(SDL_CONTROLLER_EVENT_BUTTON_DOWN, 11, 1011);
-        down[12] = 7;
-        assert_eq!(
-            decode_controller_event(&down).unwrap(),
-            DecodedControllerEvent::Button { timestamp: 11, instance: 1011, button: 7, down: true }
-        );
-        let mut up = raw_event(SDL_CONTROLLER_EVENT_BUTTON_UP, 12, 1011);
-        up[12] = 7;
-        assert_eq!(
-            decode_controller_event(&up).unwrap(),
-            DecodedControllerEvent::Button { timestamp: 12, instance: 1011, button: 7, down: false }
-        );
-        assert_eq!(
-            decode_controller_event(&raw_event(SDL_CONTROLLER_EVENT_ADDED, 13, 4)).unwrap(),
-            DecodedControllerEvent::Added { timestamp: 13, device_index: 4 }
-        );
-        assert_eq!(
-            decode_controller_event(&raw_event(SDL_CONTROLLER_EVENT_REMOVED, 14, 1011)).unwrap(),
-            DecodedControllerEvent::Removed { timestamp: 14, instance: 1011 }
-        );
-        let mut touch = raw_event(SDL_CONTROLLER_EVENT_TOUCHPAD_DOWN, 15, 1011);
-        touch[12..16].copy_from_slice(&1i32.to_le_bytes());
-        touch[16..20].copy_from_slice(&2i32.to_le_bytes());
-        touch[20..24].copy_from_slice(&0.25f32.to_le_bytes());
-        touch[24..28].copy_from_slice(&0.5f32.to_le_bytes());
-        touch[28..32].copy_from_slice(&0.75f32.to_le_bytes());
-        assert_eq!(
-            decode_controller_event(&touch).unwrap(),
-            DecodedControllerEvent::Touchpad {
-                timestamp: 15,
-                instance: 1011,
-                phase: TouchpadPhase::Down,
-                touchpad: 1,
-                finger: 2,
-                x: 0.25,
-                y: 0.5,
-                pressure: 0.75,
-            }
-        );
-        let mut sensor = raw_event(SDL_CONTROLLER_EVENT_SENSOR, 16, 1011);
-        sensor[12..16].copy_from_slice(&2i32.to_le_bytes());
-        sensor[16..20].copy_from_slice(&1.0f32.to_le_bytes());
-        sensor[20..24].copy_from_slice(&2.0f32.to_le_bytes());
-        sensor[24..28].copy_from_slice(&3.0f32.to_le_bytes());
-        sensor[32..40].copy_from_slice(&987_654u64.to_le_bytes());
-        assert_eq!(
-            decode_controller_event(&sensor).unwrap(),
-            DecodedControllerEvent::Sensor {
-                timestamp: 16,
-                instance: 1011,
-                sensor: ControllerSensor::Gyro,
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-                timestamp_us: 987_654,
-            }
-        );
-        let mut unknown_sensor = raw_event(SDL_CONTROLLER_EVENT_SENSOR, 17, 1011);
-        unknown_sensor[12..16].copy_from_slice(&99i32.to_le_bytes());
-        match decode_controller_event(&unknown_sensor).unwrap() {
-            DecodedControllerEvent::Unrecognized { event_type, bytes, .. } => {
-                assert_eq!(event_type, SDL_CONTROLLER_EVENT_SENSOR);
-                assert_eq!(bytes.len(), CONTROLLER_EVENT_BYTES);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        match decode_controller_event(&raw_event(0x777, 18, 1011)).unwrap() {
-            DecodedControllerEvent::Unrecognized { event_type, .. } => assert_eq!(event_type, 0x777),
-            other => panic!("unexpected {other:?}"),
-        }
-        assert_eq!(
-            decode_controller_event(&[0u8; 10]).unwrap_err(),
-            "Truncated SDL controller event"
-        );
-    }
-
-    #[test]
-    fn virtual_descriptor_and_arch() {
-        let read_u16 = |bytes: &[u8; VIRTUAL_DESCRIPTOR_BYTES], offset: usize| {
-            u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-        };
-        let read_u32 = |bytes: &[u8; VIRTUAL_DESCRIPTOR_BYTES], offset: usize| {
-            u32::from_le_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ])
-        };
-        let read_u64 = |bytes: &[u8; VIRTUAL_DESCRIPTOR_BYTES], offset: usize| {
-            u64::from_le_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-                bytes[offset + 4],
-                bytes[offset + 5],
-                bytes[offset + 6],
-                bytes[offset + 7],
-            ])
-        };
-        let plain = build_virtual_descriptor(0x1122_3344_5566_7788, None);
-        assert_eq!(read_u16(&plain, 0), 1);
-        assert_eq!(read_u16(&plain, 2), 1);
-        assert_eq!(read_u16(&plain, 4), CONTROLLER_AXIS_COUNT as u16);
-        assert_eq!(read_u16(&plain, 6), CONTROLLER_BUTTON_COUNT as u16);
-        assert_eq!(read_u32(&plain, 16), (1u32 << 21) - 1);
-        assert_eq!(read_u32(&plain, 20), (1u32 << 6) - 1);
-        assert_eq!(read_u64(&plain, 24), 0x1122_3344_5566_7788);
-        assert_eq!(read_u64(&plain, 56), 0);
-        assert_eq!(read_u64(&plain, 64), 0);
-        let with_callbacks = build_virtual_descriptor(1, Some((0xAAAA, 0xBBBB)));
-        assert_eq!(read_u64(&with_callbacks, 56), 0xAAAA);
-        assert_eq!(read_u64(&with_callbacks, 64), 0xBBBB);
-        assert!(is_64bit_host("x64"));
-        assert!(is_64bit_host("arm64"));
-        assert!(is_64bit_host("x86_64"));
-        assert!(is_64bit_host("aarch64"));
-        assert!(!is_64bit_host("arm"));
-        assert!(!is_64bit_host("x32"));
-        assert_eq!(VIRTUAL_TRIGGER_AXES, [4, 5]);
-        assert_eq!(VIRTUAL_TRIGGER_UNPRESSED, -32768);
-        assert_eq!(VirtualRumbleKind::Rumble.as_str(), "rumble");
-        assert_eq!(VirtualRumbleKind::TriggerRumble.as_str(), "trigger-rumble");
-        assert_eq!(TouchpadPhase::Motion.as_str(), "motion");
-        assert_eq!(MappingOutcome::Added.as_str(), "added");
-        assert_eq!(MappingOutcome::Updated.as_str(), "updated");
-        assert_eq!(ControllerOperationResult::Accepted.kind(), "accepted");
-        assert_eq!(
-            ControllerOperationResult::Failed { reason: "r".to_string() }.reason(),
-            "r"
-        );
-        let mut host = FakeControllerHost::new();
-        assert_eq!(
-            controller_runtime(&mut host),
-            ControllerRuntime { version: "2.0.17".to_string(), revision: "rev-x".to_string() }
-        );
-    }
-
-    #[test]
-    fn open_discovers_with_ordinals_and_defaults() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![
-            FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1")),
-            FakeDevice::joystick(2001),
-            FakeDevice::controller(1012, GUID_A, "Pad A", Some("S1")),
-        ]);
-        assert!(!provider.is_closed());
-        assert_eq!(provider.open_failures, 0);
-        assert_eq!(provider.version().unwrap(), "2.0.17");
-        let devices = provider.devices().unwrap();
-        assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0].instance, 1011);
-        assert_eq!(devices[0].ordinal, 0);
-        assert_eq!(devices[1].instance, 1012);
-        assert_eq!(devices[1].ordinal, 1);
-        assert_eq!(devices[0].guid.as_deref(), Some(GUID_A));
-        assert_eq!(devices[0].name, "Pad A");
-        assert!(devices[0].capabilities.rumble);
-        assert!(devices[0].capabilities.axes.iter().all(|axis| *axis));
-        assert_eq!(devices[0].capabilities.touchpads, 0);
-        let events = provider.poll_events().unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(
-            events[0],
-            ControllerEvent::Connected { timestamp: 100, .. }
-        ));
-        // Queue drains.
-        assert!(provider.poll_events().unwrap().is_empty());
-        assert_eq!(provider.host().last_peep, Some((0x650, 0x66f)));
-        provider.close();
-        assert!(provider.is_closed());
-    }
-
-    #[test]
-    fn snapshot_reflects_buffered_state() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"))]);
-        provider.poll_events().unwrap(); // drain Connected
-        // `snapshot` returns the buffered state (`device.axes` in TS),
-        // so drive it through axis/button events.
-        let mut axis = raw_event(SDL_CONTROLLER_EVENT_AXIS, 500, 1011);
-        axis[12] = 0;
-        axis[16..18].copy_from_slice(&1234i16.to_le_bytes());
-        let mut down = raw_event(SDL_CONTROLLER_EVENT_BUTTON_DOWN, 501, 1011);
-        down[12] = 3;
-        provider.host_mut().push_event(axis);
-        provider.host_mut().push_event(down);
-        provider.poll_events().unwrap();
-        let state = provider.snapshot(1011).unwrap().unwrap();
-        assert_eq!(state.axes[0], 1234);
-        assert!(state.buttons[3]);
-        assert!(provider.snapshot(999).unwrap().is_none());
-        // Detached devices snapshot to null.
-        let any_handle = provider.host_mut().handles.keys().next().copied().unwrap();
-        provider.host_mut().device_mut(any_handle).attached = false;
-        assert!(provider.snapshot(1011).unwrap().is_none());
-        provider.close();
-    }
-
-    #[test]
-    fn assignments_route_and_silence_vacated() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![
-            FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1")),
-            FakeDevice::controller(1012, GUID_A, "Pad A", Some("S1")),
-        ]);
-        // Uppercase GUID folds to lowercase (TS normalization).
-        provider
-            .set_assignments(&[ControllerSelection::Device {
-                guid: "03000000000000000000000000000000".to_string(),
-                ordinal: 1,
-            }])
-            .unwrap();
-        assert_eq!(provider.assignments().unwrap(), vec![Some(1012)]);
-        let events = provider.poll_events().unwrap();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ControllerEvent::Assignment {
-                slot: 0,
-                previous: None,
-                instance: Some(1012),
-                ..
-            }
-        )));
-        // Automatic reclaims the first unclaimed; the vacated route rumbles to zero.
-        provider.set_assignments(&[ControllerSelection::Automatic]).unwrap();
-        assert_eq!(provider.assignments().unwrap(), vec![Some(1011)]);
-        assert!(provider
-            .host()
-            .rumble_calls
-            .iter()
-            .any(|(instance, low, high, duration)| *instance == 1012 && *low == 0 && *high == 0 && *duration == 0));
-        provider.close();
-    }
-
-    #[test]
-    fn serial_selection_and_ambiguity() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![
-            FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1")),
-            FakeDevice::controller(1012, GUID_A, "Pad A", Some("S2")),
-        ]);
-        provider
-            .set_assignments(&[ControllerSelection::Serial {
-                guid: GUID_A.to_string(),
-                serial: "S2".to_string(),
-            }])
-            .unwrap();
-        assert_eq!(provider.assignments().unwrap(), vec![Some(1012)]);
-        // Invalid selection fails before re-resolution.
-        assert_eq!(
-            provider
-                .set_assignments(&[ControllerSelection::Device {
-                    guid: "bad".to_string(),
-                    ordinal: 0
-                }])
-                .unwrap_err(),
-            "Controller assignment GUID requires 32 hexadecimal digits"
-        );
-        assert_eq!(provider.assignments().unwrap(), vec![Some(1012)]);
-        provider.close();
-    }
-
-    #[test]
-    fn axis_button_events_update_state() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"))]);
-        provider.poll_events().unwrap(); // drain Connected
-        let mut axis = raw_event(SDL_CONTROLLER_EVENT_AXIS, 200, 1011);
-        axis[12] = 2;
-        axis[16..18].copy_from_slice(&(-1000i16).to_le_bytes());
-        // Out-of-range axis, unknown instance, and a button pair.
-        let mut bad_axis = raw_event(SDL_CONTROLLER_EVENT_AXIS, 201, 1011);
-        bad_axis[12] = 9;
-        let mut ghost = raw_event(SDL_CONTROLLER_EVENT_AXIS, 202, 9999);
-        ghost[12] = 0;
-        let mut down = raw_event(SDL_CONTROLLER_EVENT_BUTTON_DOWN, 203, 1011);
-        down[12] = 4;
-        let mut up = raw_event(SDL_CONTROLLER_EVENT_BUTTON_UP, 204, 1011);
-        up[12] = 4;
-        provider.host_mut().push_event(axis);
-        provider.host_mut().push_event(bad_axis);
-        provider.host_mut().push_event(ghost);
-        provider.host_mut().push_event(down);
-        provider.host_mut().push_event(up);
-        let events = provider.poll_events().unwrap();
-        assert_eq!(events.len(), 3);
-        assert!(matches!(
-            events[0],
-            ControllerEvent::Axis { axis: 2, value: -1000, instance: 1011, .. }
-        ));
-        assert!(matches!(
-            events[1],
-            ControllerEvent::Button { button: 4, down: true, .. }
-        ));
-        assert!(matches!(
-            events[2],
-            ControllerEvent::Button { button: 4, down: false, .. }
-        ));
-        let state = provider.snapshot(1011).unwrap().unwrap();
-        assert_eq!(state.axes[2], -1000);
-        assert!(!state.buttons[4]);
-        provider.close();
-    }
-
-    #[test]
-    fn touchpad_sensor_and_unrecognized_events() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"))]);
-        provider.poll_events().unwrap();
-        let mut touch = raw_event(SDL_CONTROLLER_EVENT_TOUCHPAD_MOTION, 300, 1011);
-        touch[12..16].copy_from_slice(&0i32.to_le_bytes());
-        touch[16..20].copy_from_slice(&5i32.to_le_bytes());
-        touch[20..24].copy_from_slice(&0.1f32.to_le_bytes());
-        touch[24..28].copy_from_slice(&0.2f32.to_le_bytes());
-        touch[28..32].copy_from_slice(&0.9f32.to_le_bytes());
-        let mut sensor = raw_event(SDL_CONTROLLER_EVENT_SENSOR, 301, 1011);
-        sensor[12..16].copy_from_slice(&1i32.to_le_bytes());
-        sensor[16..20].copy_from_slice(&(1.5f32).to_le_bytes());
-        sensor[20..24].copy_from_slice(&(2.5f32).to_le_bytes());
-        sensor[24..28].copy_from_slice(&(3.5f32).to_le_bytes());
-        sensor[32..40].copy_from_slice(&123u64.to_le_bytes());
-        let mut unknown_sensor = raw_event(SDL_CONTROLLER_EVENT_SENSOR, 302, 1011);
-        unknown_sensor[12..16].copy_from_slice(&99i32.to_le_bytes());
-        provider.host_mut().push_event(touch);
-        provider.host_mut().push_event(sensor);
-        provider.host_mut().push_event(unknown_sensor);
-        provider.host_mut().push_event(raw_event(0x777, 303, 1011));
-        let events = provider.poll_events().unwrap();
-        assert_eq!(events.len(), 4);
-        assert!(matches!(
-            events[0],
-            ControllerEvent::Touchpad { phase: TouchpadPhase::Motion, finger: 5, .. }
-        ));
-        assert!(matches!(
-            events[1],
-            ControllerEvent::Sensor { sensor: ControllerSensor::Accelerometer, x: 1.5, z: 3.5, timestamp_us: 123, .. }
-        ));
-        assert!(matches!(
-            &events[2],
-            ControllerEvent::Unrecognized { event_type: 0x659, bytes, .. } if bytes.len() == 56
-        ));
-        assert!(matches!(
-            &events[3],
-            ControllerEvent::Unrecognized { event_type: 0x777, .. }
-        ));
-        provider.close();
-    }
-
-    #[test]
-    fn removed_remapped_and_added_flow() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![
-            FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1")),
-            FakeDevice::controller(1012, GUID_A, "Pad A", Some("S1")),
-        ]);
-        provider.set_assignments(&[ControllerSelection::Automatic]).unwrap();
-        provider.poll_events().unwrap();
-        // Remap the first pad: name + live axes resync.
-        let target: usize = provider
-            .host()
-            .handles
-            .iter()
-            .find_map(|(handle, index)| {
-                if provider.host().devices[*index].instance == 1011 {
-                    Some(*handle)
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        provider.host_mut().device_mut(target).name = Some(b"Renamed".to_vec());
-        provider.host_mut().device_mut(target).axes[1] = 77;
-        provider.host_mut().push_event(raw_event(SDL_CONTROLLER_EVENT_REMAPPED, 400, 1011));
-        let events = provider.poll_events().unwrap();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ControllerEvent::Remapped { device, .. } if device.name == "Renamed"
-        )));
-        assert_eq!(provider.snapshot(1011).unwrap().unwrap().axes[1], 77);
-        // Removal: disconnect plus automatic reclaim by the second pad.
-        provider.host_mut().push_event(raw_event(SDL_CONTROLLER_EVENT_REMOVED, 401, 1011));
-        let events = provider.poll_events().unwrap();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ControllerEvent::Disconnected { instance: 1011, slot: Some(0), .. }
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ControllerEvent::Assignment { previous: Some(1011), instance: Some(1012), .. }
-        )));
-        assert_eq!(provider.devices().unwrap().len(), 1);
-        // Hotplug: new device arrives via ADDED (device index 2).
-        provider.host_mut().devices.push(FakeDevice::controller(1013, GUID_B, "Pad B", None));
-        provider.host_mut().push_event(raw_event(SDL_CONTROLLER_EVENT_ADDED, 402, 2));
-        let events = provider.poll_events().unwrap();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ControllerEvent::Connected { device, .. } if device.instance == 1013
-        )));
-        provider.close();
-    }
-
-    #[test]
-    fn detached_tail_removes_without_event() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"))]);
-        provider.poll_events().unwrap();
-        let any_handle = provider.host_mut().handles.keys().next().copied().unwrap();
-        provider.host_mut().device_mut(any_handle).attached = false;
-        let events = provider.poll_events().unwrap();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            events[0],
-            ControllerEvent::Disconnected { instance: 1011, timestamp: 100, .. }
-        ));
-        assert!(provider.devices().unwrap().is_empty());
-        provider.close();
-    }
-
-    #[test]
-    fn add_mapping_outcomes() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"))]);
-        let mapping = format!("{GUID_B},Pad B,b3,");
-        assert_eq!(provider.add_mapping(&mapping).unwrap(), MappingOutcome::Added);
-        assert_eq!(provider.host().added_mappings.len(), 1);
-        provider.host_mut().add_mapping_result = 0;
-        assert_eq!(provider.add_mapping(&mapping).unwrap(), MappingOutcome::Updated);
-        assert_eq!(
-            provider.add_mapping("no-guid,Pad,b3,").unwrap_err(),
-            "SDL controller mapping requires a GUID, name and bindings"
-        );
-        assert_eq!(
-            provider.add_mapping("03000000000000000000000000000000,Pa\0d,b3,").unwrap_err(),
-            "SDL controller text contains NUL"
-        );
-        provider.close();
-    }
-
-    #[test]
-    fn rumble_led_and_trigger_operations() {
-        let _guard = open_lock();
-        let mut provider = open_with(vec![FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"))]);
-        assert_eq!(
-            provider.rumble(1011, 0.5, 1.0, 100).unwrap(),
-            ControllerOperationResult::Accepted
-        );
-        assert!(provider
-            .host()
-            .rumble_calls
-            .iter()
-            .any(|(instance, low, high, duration)| *instance == 1011 && *low == 32768 && *high == 65535 && *duration == 100));
-        // Bad amplitudes are RangeErrors before any host call.
-        assert_eq!(
-            provider.rumble(1011, 2.0, 0.0, 0).unwrap_err(),
-            "Rumble amplitude must be finite and in 0..1"
-        );
-        // Trigger rumble is unsupported on this device.
-        assert_eq!(
-            provider.rumble_triggers(1011, 0.5, 0.5, 0).unwrap(),
-            ControllerOperationResult::Unsupported {
-                reason: "Pad A does not support triggerRumble".to_string()
-            }
-        );
-        // Unknown instance is disconnected.
-        assert_eq!(
-            provider.rumble(999, 0.5, 0.5, 0).unwrap(),
-            ControllerOperationResult::Disconnected {
-                reason: "SDL controller 999 is not connected".to_string()
-            }
-        );
-        // Failing host operation with no SDL error text falls back.
-        let any_handle = provider.host_mut().handles.keys().next().copied().unwrap();
-        provider.host_mut().device_mut(any_handle).op_result = -1;
-        assert_eq!(
-            provider.rumble(1011, 0.5, 0.5, 0).unwrap(),
-            ControllerOperationResult::Failed {
-                reason: "SDL controller rumble failed without an SDL error message".to_string()
-            }
-        );
-        // With SDL error text, the text wins.
-        provider.host_mut().error = "rumble boom".to_string();
-        assert_eq!(
-            provider.rumble(1011, 0.5, 0.5, 0).unwrap(),
-            ControllerOperationResult::Failed { reason: "rumble boom".to_string() }
-        );
-        // LED support flip.
-        provider.host_mut().device_mut(any_handle).op_result = 0;
-        assert!(matches!(
-            provider.set_led(1011, 255, 128, 0).unwrap(),
-            ControllerOperationResult::Unsupported { .. }
-        ));
-        provider.host_mut().device_mut(any_handle).led = true;
-        assert_eq!(
-            provider.set_led(1011, 255, 128, 0).unwrap(),
-            ControllerOperationResult::Accepted
-        );
-        assert_eq!(provider.host().led_calls.last(), Some(&(1011, 255, 128, 0)));
-        provider.host_mut().device_mut(any_handle).trigger_rumble = true;
-        assert_eq!(
-            provider.rumble_triggers(1011, 0.25, 0.75, 50).unwrap(),
-            ControllerOperationResult::Accepted
-        );
-        assert!(provider
-            .host()
-            .trigger_calls
-            .iter()
-            .any(|(instance, left, right, duration)| *instance == 1011 && *left == 16384 && *right == 49151 && *duration == 50));
-        provider.close();
-    }
-
-    #[test]
-    fn sensor_operations() {
-        let _guard = open_lock();
-        let mut device = FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"));
-        device.sensors.push(FakeSensor { code: 2, enabled: false, rate: 100.0, data: [1.0, 2.0, 3.0] });
-        let mut provider = open_with(vec![device]);
-        // The capability lists the gyro with its rate.
-        let devices = provider.devices().unwrap();
-        assert_eq!(devices[0].capabilities.sensors.len(), 1);
-        assert_eq!(devices[0].capabilities.sensors[0].kind, ControllerSensor::Gyro);
-        assert_eq!(devices[0].capabilities.sensors[0].rate_hz, 100.0);
-        assert!(!devices[0].capabilities.sensors[0].enabled);
-        assert_eq!(
-            provider.set_sensor_enabled(1011, ControllerSensor::Gyro, true).unwrap(),
-            ControllerOperationResult::Accepted
-        );
-        assert_eq!(
-            provider.read_sensor(1011, ControllerSensor::Gyro).unwrap(),
-            SensorReadResult::Sample { x: 1.0, y: 2.0, z: 3.0 }
-        );
-        assert_eq!(
-            provider.set_sensor_enabled(1011, ControllerSensor::Accelerometer, true).unwrap(),
-            ControllerOperationResult::Unsupported {
-                reason: "Pad A does not support accelerometer".to_string()
-            }
-        );
-        assert_eq!(
-            provider.read_sensor(1011, ControllerSensor::Accelerometer).unwrap(),
-            SensorReadResult::Outcome(ControllerOperationResult::Unsupported {
-                reason: "Pad A does not support accelerometer".to_string()
-            })
-        );
-        provider.close();
-    }
-
-    #[test]
-    fn open_failures_are_counted() {
-        let _guard = open_lock();
-        let mut failing = FakeDevice::controller(1011, GUID_A, "Pad A", None);
-        failing.open_fails = true;
-        let mut mismatched = FakeDevice::controller(1012, GUID_A, "Pad A", None);
-        mismatched.joystick_id_override = Some(999);
-        let mut touchpad = FakeDevice::controller(1013, GUID_A, "Pad A", None);
-        touchpad.num_touchpads_fail = true;
-        let mut provider = open_with(vec![failing, mismatched, touchpad, FakeDevice::controller(1014, GUID_B, "Pad B", None)]);
-        assert_eq!(provider.open_failures, 3);
-        let devices = provider.devices().unwrap();
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].instance, 1014);
-        provider.close();
-    }
-
-    #[test]
-    fn lifecycle_errors_and_single_owner() {
-        let _guard = open_lock();
-        // Init failure: error propagates and the owner is released.
-        let mut bad_host = FakeControllerHost::new();
-        bad_host.init_result = -1;
-        bad_host.error = "no init".to_string();
-        assert_eq!(
-            SdlControllers::open(bad_host).err().unwrap(),
-            "SDL_InitSubSystem controller: no init"
-        );
-        // Hint failure.
-        let mut hint_host = FakeControllerHost::new();
-        hint_host.hint_result = 0;
-        assert_eq!(
-            SdlControllers::open(hint_host).err().unwrap(),
-            "SDL must leave signal handling to the Unix signal owner"
-        );
-        // A fresh open still works after both failures.
-        let mut provider = open_with(vec![FakeDevice::controller(1011, GUID_A, "Pad A", Some("S1"))]);
-        // Second open while owned fails.
-        let second = FakeControllerHost::new();
-        assert_eq!(
-            SdlControllers::open(second).err().unwrap(),
-            "SDL controller events already have an owner"
-        );
-        provider.close();
-        assert!(provider.is_closed());
-        // Closed provider rejects operations with the TS message.
-        assert_eq!(provider.devices().unwrap_err(), "SDL controller provider is closed");
-        assert_eq!(provider.poll_events().unwrap_err(), "SDL controller provider is closed");
-        assert_eq!(provider.assignments().unwrap_err(), "SDL controller provider is closed");
-        assert_eq!(provider.version().unwrap_err(), "SDL controller provider is closed");
-        assert_eq!(provider.snapshot(1011).unwrap_err(), "SDL controller provider is closed");
-        assert_eq!(
-            provider.rumble(1011, 0.5, 0.5, 0).unwrap_err(),
-            "SDL controller provider is closed"
-        );
-        provider.close();
-    }
-
-    #[test]
-    fn close_restores_event_state_and_quits() {
-        let _guard = open_lock();
-        let mut host = FakeControllerHost::new();
-        host.event_state_value = 0;
-        let mut provider = SdlControllers::open(host).unwrap();
-        assert_eq!(provider.host().event_state_value, 1);
-        provider.close();
-        assert_eq!(provider.host().event_state_value, 0);
-        assert_eq!(provider.host().quit_calls, 1);
-        provider.close();
-        assert_eq!(provider.host().quit_calls, 1);
-    }
-
-    // --- virtual controller ---
-
-    struct FakeVirtualHost {
-        descriptor: Option<[u8; VIRTUAL_DESCRIPTOR_BYTES]>,
-        attached_name: Option<String>,
-        hint_result: i32,
-        init_result: i32,
-        env: Option<String>,
-        error: String,
-        instance: i32,
-        handle: usize,
-        attach_result: i32,
-        open_fails: bool,
-        set_axis_result: i32,
-        detach_result: i32,
-        num_joysticks: i32,
-        device_ids: Vec<i32>,
-        axis_calls: Vec<(i32, i16)>,
-        button_calls: Vec<(i32, bool)>,
-        update_calls: usize,
-        quit_calls: usize,
-        main_ready_calls: usize,
-        detach_calls: Vec<i32>,
-        close_calls: usize,
-        rumble_buffer: Vec<VirtualControllerRumble>,
-    }
-
-    impl FakeVirtualHost {
-        fn new() -> Self {
-            Self {
-                descriptor: None,
-                attached_name: None,
-                hint_result: 1,
-                init_result: 0,
-                env: None,
-                error: String::new(),
-                instance: 555,
-                handle: 42,
-                attach_result: 3,
-                open_fails: false,
-                set_axis_result: 0,
-                detach_result: 0,
-                num_joysticks: 3,
-                device_ids: vec![100, 555, 200],
-                axis_calls: Vec::new(),
-                button_calls: Vec::new(),
-                update_calls: 0,
-                quit_calls: 0,
-                main_ready_calls: 0,
-                detach_calls: Vec::new(),
-                close_calls: 0,
-                rumble_buffer: Vec::new(),
-            }
-        }
-
-        fn simulate_rumble(&mut self, kind: VirtualRumbleKind, low: u16, high: u16) {
-            self.rumble_buffer.push(VirtualControllerRumble { kind, low, high });
-        }
-    }
-
-    impl VirtualControllerHost for FakeVirtualHost {
-        fn set_main_ready(&mut self) {
-            self.main_ready_calls += 1;
-        }
-
-        fn set_hint(&mut self, _name: &str, _value: &str) -> i32 {
-            self.hint_result
-        }
-
-        fn get_error(&mut self) -> String {
-            self.error.clone()
-        }
-
-        fn init_subsystem(&mut self, _subsystem: u32) -> i32 {
-            self.init_result
-        }
-
-        fn quit_subsystem(&mut self, _subsystem: u32) {
-            self.quit_calls += 1;
-        }
-
-        fn attach_virtual_ex(&mut self, descriptor: &[u8; VIRTUAL_DESCRIPTOR_BYTES], name: &str) -> i32 {
-            self.descriptor = Some(*descriptor);
-            self.attached_name = Some(name.to_string());
-            self.attach_result
-        }
-
-        fn detach_virtual(&mut self, index: i32) -> i32 {
-            self.detach_calls.push(index);
-            self.detach_result
-        }
-
-        fn joystick_open(&mut self, _index: i32) -> Option<usize> {
-            if self.open_fails {
-                None
-            } else {
-                Some(self.handle)
-            }
-        }
-
-        fn joystick_close(&mut self, _handle: usize) {
-            self.close_calls += 1;
-        }
-
-        fn joystick_instance_id(&mut self, _handle: usize) -> i32 {
-            self.instance
-        }
-
-        fn set_virtual_axis(&mut self, _handle: usize, axis: i32, value: i16) -> i32 {
-            self.axis_calls.push((axis, value));
-            self.set_axis_result
-        }
-
-        fn set_virtual_button(&mut self, _handle: usize, button: i32, down: bool) -> i32 {
-            self.button_calls.push((button, down));
-            0
-        }
-
-        fn joystick_update(&mut self) {
-            self.update_calls += 1;
-        }
-
-        fn num_joysticks(&mut self) -> i32 {
-            self.num_joysticks
-        }
-
-        fn device_instance_id(&mut self, index: i32) -> i32 {
-            self.device_ids.get(index as usize).copied().unwrap_or(-1)
-        }
-
-        fn no_signal_handlers_env(&self) -> Option<String> {
-            self.env.clone()
-        }
-
-        fn take_rumble_effects(&mut self) -> Vec<VirtualControllerRumble> {
-            std::mem::take(&mut self.rumble_buffer)
-        }
-    }
-
-    #[test]
-    fn virtual_attach_parks_triggers() {
-        let mut controller = VirtualSdlController::attach(
-            FakeVirtualHost::new(),
-            VirtualAttachOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(controller.instance, 555);
-        assert!(!controller.is_closed());
-        assert_eq!(
-            controller.host().attached_name.as_deref(),
-            Some(DEFAULT_VIRTUAL_CONTROLLER_NAME)
-        );
-        let descriptor = controller.host().descriptor.unwrap();
-        assert_eq!(u16::from_le_bytes([descriptor[4], descriptor[5]]), CONTROLLER_AXIS_COUNT as u16);
-        assert_eq!(u16::from_le_bytes([descriptor[6], descriptor[7]]), CONTROLLER_BUTTON_COUNT as u16);
-        assert_ne!(u64::from_le_bytes(descriptor[24..32].try_into().unwrap()), 0);
-        assert_eq!(
-            controller.host().axis_calls,
-            vec![(4, VIRTUAL_TRIGGER_UNPRESSED), (5, VIRTUAL_TRIGGER_UNPRESSED)]
-        );
-        assert_eq!(controller.host().main_ready_calls, 1);
-        assert_eq!(controller.host().quit_calls, 0);
-        controller.set_axis(0, 1000).unwrap();
-        controller.set_axis(5, -1).unwrap();
-        controller.set_button(1, true).unwrap();
-        controller.set_button(2, false).unwrap();
-        assert_eq!(controller.host().update_calls, 1 + 4);
-        assert_eq!(
-            controller.set_axis(6, 0).unwrap_err(),
-            "Controller axis must be an integer in 0..5"
-        );
-        assert_eq!(
-            controller.set_axis(-1, 0).unwrap_err(),
-            "Controller axis must be an integer in 0..5"
-        );
-        assert_eq!(
-            controller.set_button(21, true).unwrap_err(),
-            "Controller button must be an integer in 0..20"
-        );
-        controller.close().unwrap();
-        assert!(controller.is_closed());
-        assert_eq!(controller.host().detach_calls, vec![1]);
-        assert_eq!(controller.host().close_calls, 1);
-        assert_eq!(controller.host().quit_calls, 1);
-        assert_eq!(
-            controller.set_axis(0, 0).unwrap_err(),
-            "SDL virtual controller is closed"
-        );
-        assert_eq!(
-            controller.drain_rumble().unwrap_err(),
-            "SDL virtual controller is closed"
-        );
-        controller.close().unwrap();
-        assert_eq!(controller.host().detach_calls, vec![1]);
-    }
-
-    #[test]
-    fn virtual_attach_failures_clean_up() {
-        // NUL name.
-        let error = VirtualSdlController::attach(
-            FakeVirtualHost::new(),
-            VirtualAttachOptions { name: Some("bad\0name".to_string()), rumble: false },
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error, "SDL controller text contains NUL");
-        // Attach failure: no detach, subsystem quit.
-        let mut host = FakeVirtualHost::new();
-        host.attach_result = -1;
-        host.error = "no virtual".to_string();
-        assert_eq!(
-            VirtualSdlController::attach(host, VirtualAttachOptions::default()).err().unwrap(),
-            "SDL_JoystickAttachVirtualEx: no virtual"
-        );
-        // Open failure: detach + quit, no joystick close.
-        let mut host = FakeVirtualHost::new();
-        host.open_fails = true;
-        host.error = "no open".to_string();
-        assert_eq!(
-            VirtualSdlController::attach(host, VirtualAttachOptions::default()).err().unwrap(),
-            "SDL_JoystickOpen virtual: no open"
-        );
-    }
-
-    #[test]
-    fn virtual_rumble_drains_through_bounded_queue() {
-        let mut controller = VirtualSdlController::attach(
-            FakeVirtualHost::new(),
-            VirtualAttachOptions { name: Some("Diag pad".to_string()), rumble: true },
-        )
-        .unwrap();
-        assert_eq!(controller.host().attached_name.as_deref(), Some("Diag pad"));
-        for index in 0..4100u16 {
-            controller.host_mut().simulate_rumble(VirtualRumbleKind::Rumble, index, 7);
-        }
-        let drained = controller.drain_rumble().unwrap();
-        assert_eq!(drained.len(), VIRTUAL_CONTROLLER_CAPACITY);
-        // Drop-oldest: the four earliest effects are gone.
-        assert_eq!(drained[0].low, 4);
-        assert_eq!(drained[4095].low, 4099);
-        assert!(controller.drain_rumble().unwrap().is_empty());
-        controller.host_mut().simulate_rumble(VirtualRumbleKind::TriggerRumble, 11, 22);
-        assert_eq!(
-            controller.drain_rumble().unwrap(),
-            vec![VirtualControllerRumble {
-                kind: VirtualRumbleKind::TriggerRumble,
-                low: 11,
-                high: 22,
-            }]
-        );
-        controller.close().unwrap();
     }
 }

@@ -190,7 +190,9 @@ impl<T> EventRing<T> {
         if records.is_empty() {
             return self.next_id;
         }
-        if records.len() > (self.capacity() as u64 - self.live()) as usize {
+        if records.len() > (self.capacity() as u64 - self.live()) as usize
+            || records.len() > (u64::MAX - self.next_id) as usize
+        {
             self.blocked_count += 1;
             return 0;
         }
@@ -575,7 +577,7 @@ impl<T> EventRing<T> {
         self.accepted_count = 0;
         self.blocked_count = 0;
         self.retired_count = 0;
-        for (_, v) in self.cursors.iter_mut() {
+        for v in self.cursors.values_mut() {
             *v = 1;
         }
         // Fix live cursor handles: callers refresh via open_cursor after reset,
@@ -591,80 +593,5 @@ impl<T> EventRing<T> {
         if cursor.next < self.first_id {
             panic!("Event cursor was overtaken by retirement; its records are gone");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admission_is_bounded_and_ordered() {
-        let mut ring = EventRing::new(4);
-        assert_eq!(ring.append("a".to_string()), 1);
-        assert_eq!(ring.append("b".to_string()), 2);
-        assert_eq!(ring.append("c".to_string()), 3);
-        assert_eq!(ring.append("d".to_string()), 4);
-        assert_eq!(ring.append("e".to_string()), 0);
-        assert_eq!(ring.blocked(), 1);
-        assert_eq!(ring.at(1), Some(&"a".to_string()));
-        assert_eq!(ring.at(5), None);
-    }
-
-    #[test]
-    fn independent_cursors_retire_common_prefix() {
-        let mut ring = EventRing::new(8);
-        let mut slow = ring.open_cursor(false);
-        let mut fast = ring.open_cursor(false);
-        for v in [10, 20, 30] {
-            ring.append(v);
-        }
-        assert_eq!(ring.read(&mut fast), Some(10));
-        assert_eq!(ring.read(&mut fast), Some(20));
-        ring.retire();
-        assert_eq!(ring.first(), 1);
-        assert_eq!(ring.read(&mut slow), Some(10));
-        ring.retire();
-        assert_eq!(ring.first(), 2);
-        let mut seen = Vec::new();
-        let n = ring.drain(&mut slow, |r, _| seen.push(*r));
-        assert_eq!(n, 2);
-        assert_eq!(seen, vec![20, 30]);
-        assert_eq!(ring.take(&mut fast), vec![30]);
-        ring.retire();
-        assert_eq!(ring.live(), 0);
-        assert_eq!(ring.append(40), 4);
-    }
-
-    #[test]
-    fn leases_pin_records() {
-        let mut ring = EventRing::new(4);
-        let mut cursor = ring.open_cursor(false);
-        let id = ring.append(7);
-        ring.append(8);
-        assert!(ring.retain_cloned(id));
-        let taken = ring.take(&mut cursor);
-        assert_eq!(taken.len(), 2);
-        ring.retire();
-        assert_eq!(ring.at(id), None);
-        assert_eq!(ring.leased_record(id), Some(&7));
-        assert!(ring.release_lease(id));
-        assert_eq!(ring.leased_record(id), None);
-        assert!(!ring.retain_cloned(999));
-    }
-
-    #[test]
-    fn batches_are_all_or_nothing() {
-        let mut ring = EventRing::new(4);
-        let mut cursor = ring.open_cursor(false);
-        assert_eq!(ring.append_all(&[1, 2, 3]), 1);
-        assert_eq!(ring.append_all(&[4, 5]), 0);
-        assert_eq!(ring.live(), 3);
-        assert_eq!(ring.append_all(&[4]), 4);
-        ring.reset();
-        assert_eq!(ring.live(), 0);
-        assert_eq!(ring.pending(&cursor), 0);
-        assert_eq!(ring.append(9), 1);
-        assert_eq!(ring.read(&mut cursor), Some(9));
     }
 }

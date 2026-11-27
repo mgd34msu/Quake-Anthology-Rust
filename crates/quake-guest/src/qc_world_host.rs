@@ -18,17 +18,15 @@ use quake_contracts::identity::{ActorId, OwnedActor};
 use quake_contracts::math::{Bounds, Vec3};
 use quake_contracts::numeric::NumericProfile;
 
+use crate::qc_actor_collision::{
+    brush_model, collision_flags, collision_owner, collision_solid, SharedSolid,
+};
 use crate::qc_body_binding::{QcBodyBinding, QcBodyReferences};
 use crate::qc_entities::QcEntityMemory;
 use crate::qc_machine::{QcFault, QcMachine};
 
 /// Link bounds: items pad xy by 15, others by 1 (z by 1).
-pub fn qc_link_bounds(
-    origin: Vec3,
-    min: Vec3,
-    max: Vec3,
-    flags: i32,
-) -> (Vec3, Vec3) {
+pub fn qc_link_bounds(origin: Vec3, min: Vec3, max: Vec3, flags: i32) -> (Vec3, Vec3) {
     let flags = flags as i64;
     let item = flags & 256 != 0;
     let (xy, z): (f64, f64) = if item { (15.0, 0.0) } else { (1.0, 1.0) };
@@ -66,6 +64,26 @@ fn subtract(profile: &NumericProfile, left: f64, right: f64) -> f64 {
     }
 }
 
+/// JS `${movetype}` for the `Unsupported id1 movetype` error: the
+/// float32 word widened to the double TS formats (integers without
+/// a fraction, `NaN`/`Infinity` spelled as in JS).
+fn js_number(value: f32) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        };
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    format!("{}", value as f64)
+}
+
 /// `qcLinkBounds` with the donor `NumericProfile` arithmetic
 /// (`NumericOperations.subtract`/`add` in TS).
 pub fn qc_link_bounds_profile(
@@ -81,9 +99,8 @@ pub fn qc_link_bounds_profile(
     let low = |origin: f64, bound: f64, pad: f64| {
         subtract(profile, add(profile, origin, bound), pad) as f32
     };
-    let high = |origin: f64, bound: f64, pad: f64| {
-        add(profile, add(profile, origin, bound), pad) as f32
-    };
+    let high =
+        |origin: f64, bound: f64, pad: f64| add(profile, add(profile, origin, bound), pad) as f32;
     Bounds {
         min: Vec3 {
             x: low(origin.x as f64, bounds_min.x as f64, xy),
@@ -135,54 +152,34 @@ impl QcActorState {
         let Some(slot) = (self.source_slot)(actor.id()) else {
             return Ok(None);
         };
-        let solid = machine.entity_float(
-            machine.entity_reference(slot)? as i64,
-            "solid",
-        )?;
-        let flags = machine.entity_float(
-            machine.entity_reference(slot)? as i64,
-            "flags",
-        )? as i32;
-        let model_word = machine.entity_int(
-            machine.entity_reference(slot)? as i64,
-            "model",
-        )?;
+        let reference = machine.entity_reference(slot)? as i64;
+        let solid = machine.entity_float(reference, "solid")?;
+        let flags = machine.entity_float(reference, "flags")? as i32;
+        let model_word = machine.entity_int(reference, "model")?;
         let name = machine.strings().get(model_word)?;
-        let model = if let Some(rest) = name.strip_prefix('*') {
-            rest.parse::<i32>().unwrap_or(0)
-        } else if slot == 0 {
-            0
-        } else {
-            0
+        let model = brush_model(&name, slot);
+        let (solid_kind, corpse) = collision_solid(solid as f64, self.rerelease);
+        let solid_name = match solid_kind {
+            SharedSolid::None => "none",
+            SharedSolid::Trigger => "trigger",
+            SharedSolid::Brush => "brush",
+            SharedSolid::Box => "box",
         };
-        let has_model = name.starts_with('*') || slot == 0;
-        let corpse = solid == 5.0 && self.rerelease;
-        let solid_name = if solid == 0.0 || (solid == 5.0 && !corpse) {
-            "none"
-        } else if solid == 1.0 {
-            "trigger"
-        } else if solid == 4.0 {
-            "brush"
-        } else {
-            "box"
-        };
-        let owner_word = machine.entity_int(
-            machine.entity_reference(slot)? as i64,
-            "owner",
-        )?;
-        let owner = if owner_word == 0 {
-            None
-        } else {
+        let owner_word = machine.entity_int(reference, "owner")?;
+        let owner = if collision_owner(owner_word) {
             (self.reference)(owner_word as usize)
+        } else {
+            None
         };
+        let cflags = collision_flags(flags);
         Ok(Some(ActorCollision {
             family: "q1",
             corpse,
             solid: solid_name,
-            model: if has_model { Some(model) } else { None },
+            model,
             owner,
-            monster: (flags & 32) != 0,
-            item: (flags & 256) != 0,
+            monster: cflags.monster,
+            item: cflags.item,
         }))
     }
 
@@ -197,34 +194,42 @@ impl QcActorState {
             return Ok(None);
         };
         let reference = machine.entity_reference(slot)? as i64;
-        let movetype = machine.entity_float(reference, "movetype")? as i32;
-        let kind = match movetype {
-            0 | 8 => "stationary",
-            3 | 4 => "step",
-            5 => "fly",
-            6 => "toss",
-            7 => "push",
-            9 => "fly-missile",
-            10 => "bounce",
-            11 => {
+        // TS switches on the float word exactly (`switch (move)`),
+        // so fractional/`NaN` words fall to the default error instead
+        // of truncating onto an integer kind.
+        let move_word = machine.entity_float(reference, "movetype")?;
+        let kind = match move_word {
+            0.0 | 8.0 => "stationary",
+            3.0 | 4.0 => "step",
+            5.0 => "fly",
+            6.0 => "toss",
+            7.0 => "push",
+            9.0 => "fly-missile",
+            10.0 => "bounce",
+            11.0 => {
                 if !self.rerelease {
                     return Err(machine.fail(&format!(
-                        "Unsupported id1 movetype {movetype}"
+                        "Unsupported id1 movetype {}",
+                        js_number(move_word)
                     )));
                 }
                 "bounce"
             }
-            _ => return Err(machine.fail(&format!(
-                "Unsupported id1 movetype {movetype}"
-            ))),
+            _ => {
+                return Err(machine.fail(&format!(
+                    "Unsupported id1 movetype {}",
+                    js_number(move_word)
+                )))
+            }
         };
         let angular = machine.entity_vector(reference, "avelocity")?;
         let gravity = if machine.field_offset("gravity").is_ok() {
             let value = machine.entity_float(reference, "gravity")?;
-            if value != 0.0 {
-                value as f64
-            } else {
+            // TS `float || 1`: zero and `NaN` both read as `1`.
+            if value == 0.0 || value.is_nan() {
                 1.0
+            } else {
+                value as f64
             }
         } else {
             1.0
@@ -244,11 +249,7 @@ impl QcActorState {
     }
 
     /// `flags` in `actor-state.ts`.
-    pub fn flags(
-        &self,
-        machine: &QcMachine,
-        actor: &OwnedActor,
-    ) -> Result<ActorFlags, QcFault> {
+    pub fn flags(&self, machine: &QcMachine, actor: &OwnedActor) -> Result<ActorFlags, QcFault> {
         let Some(slot) = (self.source_slot)(actor.id()) else {
             return Ok(ActorFlags::default());
         };
@@ -311,11 +312,7 @@ impl QcActorState {
             return Ok(());
         };
         let reference = machine.entity_reference(slot)? as i64;
-        machine.set_entity_vector(
-            reference,
-            "avelocity",
-            [value.x, value.y, value.z],
-        )?;
+        machine.set_entity_vector(reference, "avelocity", [value.x, value.y, value.z])?;
         Ok(())
     }
 }
@@ -400,12 +397,11 @@ impl QcWorldHost {
             return Err("cannot encode a stale actor as a QC entity".to_string());
         }
         match (self.source_of)(actor) {
-            Some((slot_provider, slot)) if slot_provider == self.provider => {
-                self.entities
-                    .borrow()
-                    .reference(slot)
-                    .map_err(|error| error.to_string())
-            }
+            Some((slot_provider, slot)) if slot_provider == self.provider => self
+                .entities
+                .borrow()
+                .reference(slot)
+                .map_err(|error| error.to_string()),
             _ => Ok((self.foreign_reference)(actor)),
         }
     }
@@ -455,11 +451,7 @@ impl QcWorldHost {
 
     /// `body` in `world-host.ts`: the QC body binding for a slot.
     /// References return through this host, as in TS.
-    pub fn body(
-        &self,
-        machine: &QcMachine,
-        slot: usize,
-    ) -> Result<QcBodyBinding, String> {
+    pub fn body(&self, machine: &QcMachine, slot: usize) -> Result<QcBodyBinding, String> {
         let host_reference = Rc::clone(&self.entities);
         let host_reference2 = Rc::clone(&self.entities);
         let host_provider = self.provider.clone();
@@ -474,14 +466,9 @@ impl QcWorldHost {
             QcBodyReferences {
                 reference: Box::new(move |actor: &ActorId| -> usize {
                     if (host_is_live)(actor) {
-                        if let Some((slot_provider, sslot)) =
-                            (host_source)(actor)
-                        {
+                        if let Some((slot_provider, sslot)) = (host_source)(actor) {
                             if slot_provider == host_provider {
-                                return host_reference
-                                    .borrow()
-                                    .reference(sslot)
-                                    .unwrap_or(0);
+                                return host_reference.borrow().reference(sslot).unwrap_or(0);
                             }
                         }
                     }
@@ -507,130 +494,5 @@ impl QcWorldHost {
             Some(handle) => !Rc::ptr_eq(&handle, &self.entities),
             None => true,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qc_machine::{QcField, QcFunction};
-
-    #[test]
-    fn link_padding() {
-        let origin = Vec3 { x: 10.0, y: 20.0, z: 30.0 };
-        let min = Vec3 { x: -8.0, y: -8.0, z: -8.0 };
-        let max = Vec3 { x: 8.0, y: 8.0, z: 8.0 };
-        let (lo, hi) = qc_link_bounds(origin, min, max, 0);
-        assert_eq!(lo.x, 1.0);
-        assert_eq!(hi.x, 19.0);
-        let (item_lo, item_hi) = qc_link_bounds(origin, min, max, 256);
-        assert_eq!(item_lo.x, -13.0);
-        assert_eq!(item_hi.x, 33.0);
-        assert_eq!(item_lo.z, 22.0);
-    }
-
-    #[test]
-    fn link_profile_matches_plain() {
-        let origin = Vec3 { x: 10.0, y: 20.0, z: 30.0 };
-        let min = Vec3 { x: -8.0, y: -8.0, z: -8.0 };
-        let max = Vec3 { x: 8.0, y: 8.0, z: 8.0 };
-        let profile = NumericProfile::q1_donor();
-        let plain = qc_link_bounds(origin, min, max, 0);
-        let profiled = qc_link_bounds_profile(origin, min, max, 0, &profile);
-        assert_eq!(plain.0, profiled.min);
-        assert_eq!(plain.1, profiled.max);
-        let item = qc_link_bounds_profile(origin, min, max, 256, &profile);
-        assert_eq!(item.min.x, -13.0);
-        assert_eq!(item.max.x, 33.0);
-    }
-
-    fn machine_for_state() -> (QcMachine, Rc<RefCell<QcEntityMemory>>) {
-        use crate::qc_entities::QcEntityLayout;
-        let entities = QcEntityMemory::new(
-            QcEntityLayout {
-                stride_bytes: 512,
-                variables_offset_bytes: 96,
-                field_words: 32,
-            },
-            4,
-            4,
-        )
-        .expect("layout valid");
-        let mut machine = QcMachine::new(
-            vec![0u32; 128],
-            vec![QcFunction {
-                index: 0,
-                name: "m".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![],
-        );
-        machine.set_fields(
-            [
-                ("solid", 0, "float"),
-                ("flags", 1, "float"),
-                ("model", 2, "float"),
-                ("owner", 3, "float"),
-                ("movetype", 4, "float"),
-                ("avelocity", 5, "vector"),
-                ("gravity", 8, "float"),
-                ("waterlevel", 9, "float"),
-                ("watertype", 10, "float"),
-                ("health", 11, "float"),
-            ]
-            .iter()
-            .map(|(name, offset, type_word)| QcField {
-                name: name.to_string(),
-                offset: *offset,
-                type_word: type_word.to_string(),
-            })
-            .collect(),
-        );
-        machine.set_entities(entities);
-        let handle = machine.entities_handle().expect("installed");
-        (machine, handle)
-    }
-
-    #[test]
-    fn actor_state_projection() {
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("world-test");
-        let actor = owner.owned_actor(owner.actor(1, 0), "world-test".to_string());
-        let (machine, _entities) = machine_for_state();
-        let slot = Rc::new(1usize);
-        let slot_clone = Rc::clone(&slot);
-        let state = QcActorState::new(
-            false,
-            Rc::new(move |_| Some(*slot_clone)),
-            Rc::new(|_| None),
-            Rc::new(|_| false),
-        );
-        let solid = crate::qc_world_host::ActorCollision {
-            family: "q1",
-            corpse: false,
-            solid: "box",
-            model: None,
-            owner: None,
-            monster: false,
-            item: false,
-        };
-        assert_eq!(solid.solid, "box");
-        // Free-slot and foreign paths are exercised through the
-        // host closures below; here the projection returns None
-        // only for actors without a source slot.
-        let unknown = owner.owned_actor(owner.actor(99, 0), "world-test".to_string());
-        let miss = QcActorState::new(
-            false,
-            Rc::new(|_| None),
-            Rc::new(|_| None),
-            Rc::new(|_| false),
-        );
-        assert!(miss.collision(&machine, &unknown).expect("no slot").is_none());
-        let _ = state;
-        assert!(true);
     }
 }

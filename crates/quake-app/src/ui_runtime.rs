@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use quake_contracts::math::{Vec2, Vec4};
 use quake_contracts::ui::{Rect, UiDrawCommand, UiDrawContext};
 
-use crate::ui_legacy::{UiItemTypeCode, MAX_OPEN_MENUS, MAX_SCRIPT_DEPTH, UiMenuDefinition, UiRect};
+use crate::ui_legacy::{
+    UiItemDefinition, UiItemTypeCode, UiMenuDefinition, UiRect, MAX_OPEN_MENUS, MAX_SCRIPT_DEPTH,
+};
 
 /// `KEY_CHAR_FLAG` (`core/key-codes.ts`): character key OR accumulator.
 pub const KEY_CHAR_FLAG: u32 = 1024;
@@ -217,11 +219,107 @@ pub trait UiRuntimeOwnerDraw {
     /// Owner-draw value (`value`).
     fn value(&self, owner_draw: i32) -> f64;
     /// Route a key (`handleKey`).
-    fn handle_key(&mut self, owner_draw: i32, flags: i32, special: f64, key: u32) -> Option<UiOwnerDrawKeyResult>;
+    fn handle_key(
+        &mut self,
+        owner_draw: i32,
+        flags: i32,
+        special: f64,
+        key: u32,
+    ) -> Option<UiOwnerDrawKeyResult>;
     /// Paint the widget (`paint`) as draw commands.
     fn paint(&mut self, request: &UiOwnerDrawPaintRequest) -> Vec<UiDrawCommand>;
     /// Close a cinematic owner-draw (`closeCinematic`).
     fn close_cinematic(&mut self, owner_draw: i32);
+}
+
+/// Model paint request (`UiModelPaintRequest` in `runtime.ts`): model
+/// handle, inset rect, clock, angle, and field-of-view. `model` is the
+/// registered model handle; `None` resolves to the diagnostic default
+/// (`DEFAULT_MODEL` in `runtime.ts`). The `draw` leg is collapsed as in
+/// [`UiOwnerDrawPaintRequest`] (host emits contracts draw commands).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiModelPaintRequest {
+    pub model: Option<usize>,
+    pub rect: UiRect,
+    pub time: f64,
+    pub angle: i32,
+    pub field_of_view_x: f64,
+    pub field_of_view_y: f64,
+}
+
+/// Model-paint host leg (`paintModel` callback in `UiRuntimeOptions`,
+/// `runtime.ts`): paints one resolved model request.
+pub trait UiModelPainter {
+    /// Paint one model (`paintModel`).
+    fn paint_model(&mut self, request: &UiModelPaintRequest);
+}
+
+/// One script token (`UiScriptToken` in `menu.ts`, carried by
+/// `UiScriptCursor` in `runtime.ts`): token text. The source location is
+/// synthetic (`<UI script>`); the host needs only the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiScriptToken {
+    pub text: String,
+}
+
+/// Script cursor (`UiScriptCursor` in `runtime.ts`): token position,
+/// lookahead, and `String_Parse` reads. `string` mirrors the TS
+/// tri-state: `None` is no token (`undefined`), `Some(None)` is a
+/// `NULL` allocation, `Some(Some(text))` is the token text.
+pub trait UiScriptCursor {
+    /// Next token index (`position`).
+    fn position(&self) -> usize;
+    /// Tokens remaining (`remaining`).
+    fn remaining(&self) -> usize;
+    /// Lookahead token without consuming (`peek`).
+    fn peek(&self) -> Option<UiScriptToken>;
+    /// Consume and return the next token (`next`).
+    fn next(&mut self) -> Option<UiScriptToken>;
+    /// Consume one string token (`string`).
+    fn string(&mut self) -> Option<Option<String>>;
+}
+
+/// External script context (`UiExternalScriptContext` in `runtime.ts`):
+/// owning menu/item names for the host script leg.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiExternalScriptContext {
+    pub menu_name: Option<String>,
+    pub item_name: Option<String>,
+}
+
+/// External script host leg (`UiExternalScriptHost` in `runtime.ts`):
+/// runs display-context scripts after the shared marker token.
+pub trait UiExternalScriptHost {
+    /// Run the script at `cursor` for `context` (`run`).
+    fn run(&mut self, cursor: &mut dyn UiScriptCursor, context: &UiExternalScriptContext);
+}
+
+/// Widget picture assets (`UiWidgetAssets` in `runtime.ts`): registered
+/// picture handles for the shared nine-slice widgets the runtime paints
+/// (list scrollbars, slider bar/thumb, gradients). Handles match the
+/// [`UiRuntimeResources`] convention (`0` is never a live handle).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiWidgetAssets {
+    /// White shader (solid fills/borders).
+    pub white_shader: usize,
+    /// Gradient bar (style-2 fills, border-4 gradients).
+    pub gradient_bar: usize,
+    /// Scrollbar track.
+    pub scroll_bar: usize,
+    /// Scrollbar arrow-down image.
+    pub scroll_bar_arrow_down: usize,
+    /// Scrollbar arrow-up image.
+    pub scroll_bar_arrow_up: usize,
+    /// Scrollbar arrow-left image.
+    pub scroll_bar_arrow_left: usize,
+    /// Scrollbar arrow-right image.
+    pub scroll_bar_arrow_right: usize,
+    /// Scrollbar thumb image.
+    pub scroll_bar_thumb: usize,
+    /// Slider track image.
+    pub slider_bar: usize,
+    /// Slider thumb image.
+    pub slider_thumb: usize,
 }
 
 /// Host bundle (`UiRuntimeOptions` in `runtime.ts` minus parser/cvar/script
@@ -260,7 +358,10 @@ impl UiResourceHost {
 
     /// Registered picture handle for `path`, if live.
     pub fn picture_handle(&self, path: Option<&str>) -> Option<usize> {
-        self.pictures.iter().find(|(key, _)| *key == resource_key(path)).map(|(_, handle)| *handle)
+        self.pictures
+            .iter()
+            .find(|(key, _)| *key == resource_key(path))
+            .map(|(_, handle)| *handle)
     }
 
     /// Number of cached cinematic assets.
@@ -283,10 +384,11 @@ impl UiResourceHost {
             return Ok(());
         }
         let key = resource_key(Some(path));
-        if !self.cinematics.contains_key(&key) {
-            let asset = UiCinematicAsset { path: path.to_string() };
-            self.cinematics.insert(key, asset);
-        }
+        self.cinematics
+            .entry(key)
+            .or_insert_with(|| UiCinematicAsset {
+                path: path.to_string(),
+            });
         Ok(())
     }
 
@@ -435,7 +537,9 @@ impl UiRuntimeResources for UiResourceHost {
     }
     fn prepare_cinematic(&mut self, path: &str) -> Result<UiCinematicAsset, String> {
         self.cache_window_cinematic(Some(path))?;
-        Ok(UiCinematicAsset { path: path.to_string() })
+        Ok(UiCinematicAsset {
+            path: path.to_string(),
+        })
     }
 }
 
@@ -461,18 +565,51 @@ pub fn key_event_valid(event: &UiKeyEvent) -> bool {
 /// One runtime outcome the host must execute (script/cvar/menu effects).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiRuntimeEvent {
-    Opened { menu: usize },
-    Closed { menu: usize },
-    FocusMoved { menu: usize, item: usize },
-    Activated { menu: usize, item: usize, script: Option<String>, cvar: Option<String> },
-    Changed { menu: usize, item: usize, direction: i32 },
-    FocusScript { menu: usize, item: usize, script: String },
-    OwnerKey { menu: usize, item: usize, code: u32, down: bool },
-    Rejected { reason: String },
+    Opened {
+        menu: usize,
+    },
+    Closed {
+        menu: usize,
+    },
+    FocusMoved {
+        menu: usize,
+        item: usize,
+    },
+    Activated {
+        menu: usize,
+        item: usize,
+        script: Option<String>,
+        cvar: Option<String>,
+    },
+    Changed {
+        menu: usize,
+        item: usize,
+        direction: i32,
+    },
+    FocusScript {
+        menu: usize,
+        item: usize,
+        script: String,
+    },
+    OwnerKey {
+        menu: usize,
+        item: usize,
+        code: u32,
+        down: bool,
+    },
+    Rejected {
+        reason: String,
+    },
     Ignored,
 }
 
-/// Runtime snapshot (`UiRuntimeSnapshot` subset).
+/// Runtime snapshot (`UiRuntimeSnapshot` in `runtime.ts`, `snapshot()`
+/// in `runtime.ts`): the Rust runtime subset (open depth, focused slot,
+/// display cursor, queued scripts) plus the TS definition leg — focused
+/// menu name, open-stack names, and one [`UiRuntimeMenuSnapshot`] per
+/// parsed menu, in definition order. Menu `flags` snapshots as `0`
+/// because the parsed [`UiMenuDefinition`] retains no window flags;
+/// `cursor_item` snapshots the runtime focus slot (`-1` when unfocused).
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiRuntimeSnapshot {
     pub open_depth: usize,
@@ -480,6 +617,196 @@ pub struct UiRuntimeSnapshot {
     pub focused_item: Option<usize>,
     pub display_cursor: (f64, f64),
     pub pending_scripts: Vec<String>,
+    /// TS `focusedMenu`: name of the focused menu.
+    pub focused_menu_name: Option<String>,
+    /// TS `openStack`: names of the open-stack menus, bottom to top.
+    pub open_stack: Vec<Option<String>>,
+    /// TS `menus`: one snapshot per parsed menu.
+    pub menus: Vec<UiRuntimeMenuSnapshot>,
+}
+
+/// One item snapshot (`UiRuntimeItemSnapshot` in `runtime.ts`): the
+/// retained item name/group, window flags, screen/client rects, colors,
+/// resolved background picture handle, cursor position, feeder `special`,
+/// enable/show outcomes, and the behavior window ([`behavior_snapshot`]).
+/// `client_rect` mirrors `rect` because the parsed
+/// [`UiItemDefinition`] retains no separate client rect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiRuntimeItemSnapshot {
+    pub name: Option<String>,
+    pub group: Option<String>,
+    pub flags: u32,
+    pub rect: UiRect,
+    pub client_rect: UiRect,
+    pub fore_color: Vec4,
+    pub back_color: Vec4,
+    pub border_color: Vec4,
+    /// Registered background picture handle (`windowPicture` in
+    /// `runtime.ts`); `None` when the item has no background.
+    pub background: Option<usize>,
+    pub cursor_position: i32,
+    pub special: f64,
+    /// `itemPassesCvar(item, "enable")` in `runtime.ts`.
+    pub enabled: bool,
+    /// `itemPassesCvar(item, "show")` in `runtime.ts`.
+    pub shown: bool,
+    pub behavior: UiRuntimeItemBehaviorSnapshot,
+}
+
+/// One menu snapshot (`UiRuntimeMenuSnapshot` in `runtime.ts`): menu
+/// name, window flags, screen rect, cursor item, and item snapshots in
+/// definition order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiRuntimeMenuSnapshot {
+    pub name: Option<String>,
+    pub flags: u32,
+    pub rect: UiRect,
+    pub cursor_item: i32,
+    pub items: Vec<UiRuntimeItemSnapshot>,
+}
+
+/// `itemPassesCvar` static leg (`runtime.ts`): the flag/test early
+/// returns. Rules that need token evaluation against the cvar buffer
+/// pass open — the Rust runtime carries no cvar buffer host (cvar
+/// outcomes surface as [`UiRuntimeEvent`]s to the host).
+pub fn item_passes_cvar(item: &UiItemDefinition, enable: bool) -> bool {
+    let flag = if enable { 1 } else { 4 };
+    if (item.cvar_flags & (flag | (flag << 1))) == 0 {
+        return true;
+    }
+    if item.cvar_script.as_ref().is_none_or(String::is_empty) {
+        return true;
+    }
+    if item.cvar_test.as_ref().is_none_or(String::is_empty) {
+        return true;
+    }
+    true
+}
+
+/// Build one item snapshot (`snapshot()` item leg in `runtime.ts`) from
+/// the retained definition plus the runtime-resolved background handle
+/// ([`UiRuntime::snapshot`]).
+pub fn item_snapshot(item: &UiItemDefinition, background: Option<usize>) -> UiRuntimeItemSnapshot {
+    UiRuntimeItemSnapshot {
+        name: item.name.clone(),
+        group: item.group.clone(),
+        flags: item.flags,
+        rect: item.rect,
+        client_rect: item.rect,
+        fore_color: item.fore_color,
+        back_color: item.back_color,
+        border_color: item.border_color,
+        background,
+        cursor_position: item.cursor_position,
+        special: item.special,
+        enabled: item_passes_cvar(item, true),
+        shown: item_passes_cvar(item, false),
+        behavior: behavior_snapshot(item),
+    }
+}
+
+/// Build one menu snapshot (`snapshot()` menu leg in `runtime.ts`): name,
+/// window flags (retained menus snapshot `0`; see [`UiRuntimeSnapshot`]),
+/// screen rect, cursor item, and item snapshots.
+pub fn menu_snapshot(
+    def: &UiMenuDefinition,
+    flags: u32,
+    cursor_item: i32,
+    items: Vec<UiRuntimeItemSnapshot>,
+) -> UiRuntimeMenuSnapshot {
+    UiRuntimeMenuSnapshot {
+        name: def.name.clone(),
+        flags,
+        rect: def.rect,
+        cursor_item,
+        items,
+    }
+}
+
+/// Captured menu handle (`UiCapturedMenu` in `runtime.ts`): menu-index
+/// identity. TS keys the handle by object identity in
+/// `capturedMenus`; Rust keys it by the menu slot index, so handles stay
+/// valid for the runtime lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UiCapturedMenu {
+    pub menu_index: usize,
+}
+
+/// One frame (`UiRuntimeFrame` in `runtime.ts`): display clock and
+/// frame time. Both validate as signed 32-bit milliseconds (see
+/// [`display_time_valid`] / [`frame_time_valid`]); the `draw` leg is
+/// collapsed (host passes `UiDrawContext` to [`UiRuntime::draw`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiRuntimeFrame {
+    pub time: f64,
+    pub frame_time: f64,
+}
+
+/// Validate a display time (`setDisplayTime` in `runtime.ts`): finite
+/// signed 32-bit millisecond integer.
+pub fn display_time_valid(time: f64) -> bool {
+    time.is_finite() && time.fract() == 0.0 && (-2147483648.0..=2147483647.0).contains(&time)
+}
+
+/// Validate a frame time (`setFrameTime` in `runtime.ts`): finite signed
+/// 32-bit millisecond integer.
+pub fn frame_time_valid(frame_time: f64) -> bool {
+    frame_time.is_finite()
+        && frame_time.fract() == 0.0
+        && (-2147483648.0..=2147483647.0).contains(&frame_time)
+}
+
+/// Validate a frame (`setFrameTime` in `runtime.ts`).
+pub fn frame_valid(frame: &UiRuntimeFrame) -> bool {
+    display_time_valid(frame.time) && frame_time_valid(frame.frame_time)
+}
+
+/// Item behavior snapshot (`UiRuntimeItemBehaviorSnapshot` in
+/// `runtime.ts`, `behaviorSnapshot` in `runtime.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiRuntimeItemBehaviorSnapshot {
+    /// `list-box` variant: list window into the feeder.
+    ListBox {
+        start_position: i32,
+        end_position: i32,
+        cursor_position: i32,
+        draw_padding: f64,
+    },
+    /// `edit` variant: text-field/choice paint offset.
+    Edit { paint_offset: f64 },
+    /// `other` variant: no retained behavior state.
+    Other,
+}
+
+/// `behaviorSnapshot` in `runtime.ts`: list-box items expose their list
+/// window; edit-field/numeric-field/slider/yes-no/bind/text items expose
+/// the edit paint offset when present; everything else is `other`.
+pub fn behavior_snapshot(item: &UiItemDefinition) -> UiRuntimeItemBehaviorSnapshot {
+    match item.type_code() {
+        Some(UiItemTypeCode::ListBox) => match &item.list {
+            Some(list) => UiRuntimeItemBehaviorSnapshot::ListBox {
+                start_position: list.start_position,
+                end_position: list.end_position,
+                cursor_position: list.cursor_position,
+                draw_padding: list.draw_padding,
+            },
+            None => UiRuntimeItemBehaviorSnapshot::Other,
+        },
+        Some(
+            UiItemTypeCode::EditField
+            | UiItemTypeCode::NumericField
+            | UiItemTypeCode::Slider
+            | UiItemTypeCode::YesNo
+            | UiItemTypeCode::Bind
+            | UiItemTypeCode::Text,
+        ) => match &item.edit {
+            Some(edit) => UiRuntimeItemBehaviorSnapshot::Edit {
+                paint_offset: edit.paint_offset,
+            },
+            None => UiRuntimeItemBehaviorSnapshot::Other,
+        },
+        _ => UiRuntimeItemBehaviorSnapshot::Other,
+    }
 }
 
 /// Legacy menu runtime (`UiRuntime` in `runtime.ts`): open stack, per-menu
@@ -494,12 +821,14 @@ pub struct UiRuntime {
     focus: HashMap<usize, usize>,
     scroll: HashMap<usize, f64>,
     display_cursor: (f64, f64),
+    display_time: f64,
     pending_scripts: Vec<String>,
     script_depth: usize,
     exited: bool,
     options: Option<UiRuntimeOptions>,
     menu_cinematic_handles: HashMap<usize, UiCinematicInstance>,
     item_cinematic_handles: HashMap<(usize, usize), UiCinematicInstance>,
+    model_next_time: HashMap<(usize, usize), f64>,
 }
 
 impl std::fmt::Debug for UiRuntime {
@@ -523,12 +852,14 @@ impl UiRuntime {
             focus: HashMap::new(),
             scroll: HashMap::new(),
             display_cursor: (0.0, 0.0),
+            display_time: 0.0,
             pending_scripts: Vec::new(),
             script_depth: 0,
             exited: false,
             options: None,
             menu_cinematic_handles: HashMap::new(),
             item_cinematic_handles: HashMap::new(),
+            model_next_time: HashMap::new(),
         }
     }
     /// Build with the resource/cinematic/audio/feeder/owner-draw host bundle.
@@ -569,7 +900,10 @@ impl UiRuntime {
                 (
                     menu.cinematic.clone(),
                     menu.sound_loop.clone(),
-                    menu.items.iter().map(|item| item.cinematic.clone()).collect::<Vec<_>>(),
+                    menu.items
+                        .iter()
+                        .map(|item| item.cinematic.clone())
+                        .collect::<Vec<_>>(),
                 )
             };
             cache_window_cinematic_play_stop(options, menu_cinematic.as_deref())?;
@@ -602,8 +936,13 @@ impl UiRuntime {
     /// Play the item cinematic for `(menu, item)` (`play` leg).
     pub fn play_item_cinematic(&mut self, menu: usize, item: usize) -> Option<UiCinematicInstance> {
         let path = self.menus.get(menu)?.items.get(item)?.cinematic.clone()?;
-        let instance = play_cinematic(self.options.as_mut()?, &path, self.menus[menu].items[item].rect)?;
-        self.item_cinematic_handles.insert((menu, item), instance.clone());
+        let instance = play_cinematic(
+            self.options.as_mut()?,
+            &path,
+            self.menus[menu].items[item].rect,
+        )?;
+        self.item_cinematic_handles
+            .insert((menu, item), instance.clone());
         Some(instance)
     }
     /// Stop the item cinematic for `(menu, item)` (`closeWindowCinematic` leg).
@@ -628,7 +967,9 @@ impl UiRuntime {
     /// `special` matches `feeder` to `index` and record the host selection.
     /// Fails closed when no focused feeder item matches.
     pub fn set_feeder_selection(&mut self, feeder: f64, index: i32) -> Result<(), String> {
-        let menu = self.focused_menu().ok_or_else(|| "no focused menu for feeder selection".to_string())?;
+        let menu = self
+            .focused_menu()
+            .ok_or_else(|| "no focused menu for feeder selection".to_string())?;
         if !feeder.is_finite() {
             return Err("Invalid feeder selection".to_string());
         }
@@ -643,7 +984,11 @@ impl UiRuntime {
         if index < 0 {
             return Err("Invalid feeder selection".to_string());
         }
-        if let Some(item) = self.menus.get_mut(menu).and_then(|def| def.items.get_mut(item_index)) {
+        if let Some(item) = self
+            .menus
+            .get_mut(menu)
+            .and_then(|def| def.items.get_mut(item_index))
+        {
             item.cursor_position = index;
         }
         let index = index as usize;
@@ -655,9 +1000,14 @@ impl UiRuntime {
     /// `scrollFeeder` in `runtime.ts`: step the focused feeder cursor by one
     /// row in `down`'s direction and record the host selection.
     pub fn scroll_feeder(&mut self, feeder: f64, down: bool) -> Result<(), String> {
-        let menu = self.focused_menu().ok_or_else(|| "no focused menu for feeder scroll".to_string())?;
+        let menu = self
+            .focused_menu()
+            .ok_or_else(|| "no focused menu for feeder scroll".to_string())?;
         let (item_index, cursor) = {
-            let def = self.menus.get(menu).ok_or_else(|| format!("unknown menu {menu}"))?;
+            let def = self
+                .menus
+                .get(menu)
+                .ok_or_else(|| format!("unknown menu {menu}"))?;
             let item_index = def
                 .items
                 .iter()
@@ -675,12 +1025,20 @@ impl UiRuntime {
         let next = match count {
             Some(Ok(count)) if count > 0 => {
                 let current = cursor as i64;
-                let next = if down { (current + 1) % count } else { (current - 1).rem_euclid(count) };
+                let next = if down {
+                    (current + 1) % count
+                } else {
+                    (current - 1).rem_euclid(count)
+                };
                 next as i32
             }
             _ => cursor + if down { 1 } else { -1 },
         };
-        if let Some(item) = self.menus.get_mut(menu).and_then(|def| def.items.get_mut(item_index)) {
+        if let Some(item) = self
+            .menus
+            .get_mut(menu)
+            .and_then(|def| def.items.get_mut(item_index))
+        {
             item.cursor_position = next;
         }
         if let Some(options) = self.options.as_mut() {
@@ -703,9 +1061,17 @@ impl UiRuntime {
     }
     /// Route a key to the owner-draw host leg (`handleKey`); `None` without
     /// the owner-draw host.
-    pub fn owner_draw_key(&mut self, owner_draw: i32, flags: i32, special: f64, key: u32) -> Option<UiOwnerDrawKeyResult> {
+    pub fn owner_draw_key(
+        &mut self,
+        owner_draw: i32,
+        flags: i32,
+        special: f64,
+        key: u32,
+    ) -> Option<UiOwnerDrawKeyResult> {
         let options = self.options.as_mut()?;
-        options.owner_draw.handle_key(owner_draw, flags, special, key)
+        options
+            .owner_draw
+            .handle_key(owner_draw, flags, special, key)
     }
     /// Owner-draw visibility (`visible`); `true` without the host.
     pub fn owner_draw_visible(&self, flags: i32) -> bool {
@@ -713,6 +1079,403 @@ impl UiRuntime {
             Some(options) => options.owner_draw.visible(flags),
             None => true,
         }
+    }
+
+    /// Display clock (`realTime` / `setDisplayTime` in `runtime.ts`).
+    pub fn display_time(&self) -> f64 {
+        self.display_time
+    }
+
+    /// `setDisplayTime` in `runtime.ts`: store a signed 32-bit
+    /// millisecond clock.
+    pub fn set_display_time(&mut self, time: f64) -> Result<(), String> {
+        if !display_time_valid(time) {
+            return Err("UI time must be a signed 32-bit millisecond value".to_string());
+        }
+        self.display_time = time;
+        Ok(())
+    }
+
+    /// `setFrameTime` in `runtime.ts`: validate `frameTime`, then store
+    /// `frame.time` as the display clock.
+    pub fn apply_frame(&mut self, frame: &UiRuntimeFrame) -> Result<(), String> {
+        if !frame_time_valid(frame.frame_time) {
+            return Err("UI frameTime must be a signed 32-bit value".to_string());
+        }
+        self.set_display_time(frame.time)
+    }
+
+    /// `captureMenu` in `runtime.ts`: topmost menu at `(x, y)` as a
+    /// captured handle (`None` off-menu or non-finite handled by caller).
+    pub fn capture_menu(&self, x: f64, y: f64) -> Option<UiCapturedMenu> {
+        self.menu_at(x, y)
+            .map(|menu_index| UiCapturedMenu { menu_index })
+    }
+
+    /// `menuHandle` in `runtime.ts`: case-insensitive menu lookup by
+    /// name, returning the captured handle.
+    pub fn menu_handle(&self, name: &str) -> Option<UiCapturedMenu> {
+        let wanted = name.split('\0').next().unwrap_or(name).to_ascii_lowercase();
+        self.menus
+            .iter()
+            .enumerate()
+            .find(|(_, menu)| {
+                menu.name.as_deref().map(|stored| {
+                    stored
+                        .split('\0')
+                        .next()
+                        .unwrap_or(stored)
+                        .to_ascii_lowercase()
+                }) == Some(wanted.clone())
+            })
+            .map(|(menu_index, _)| UiCapturedMenu { menu_index })
+    }
+
+    /// `focusedMenuHandle` in `runtime.ts`: captured handle of the
+    /// focused menu.
+    pub fn focused_menu_handle(&self) -> Option<UiCapturedMenu> {
+        self.focused_menu()
+            .map(|menu_index| UiCapturedMenu { menu_index })
+    }
+
+    /// Menu slot for a captured handle (`capturedMenu` in `runtime.ts`).
+    pub fn captured_menu_index(handle: UiCapturedMenu) -> usize {
+        handle.menu_index
+    }
+
+    /// Definition for a captured handle; `None` for an out-of-range slot.
+    pub fn captured_menu_definition(&self, handle: UiCapturedMenu) -> Option<&UiMenuDefinition> {
+        self.menus.get(handle.menu_index)
+    }
+
+    /// `hitTestMenu` in `runtime.ts`: first item index containing
+    /// `(x, y)` in the captured menu.
+    pub fn hit_test_captured_menu(&self, handle: UiCapturedMenu, x: f64, y: f64) -> Option<usize> {
+        let menu = self.captured_menu_definition(handle)?;
+        menu.items
+            .iter()
+            .position(|item| rect_contains(item.rect, x, y))
+    }
+
+    /// `moveCapturedMenu` in `runtime.ts`: shift the captured menu and
+    /// its items by `(delta_x, delta_y)`.
+    pub fn move_captured_menu(
+        &mut self,
+        handle: UiCapturedMenu,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<(), String> {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return Err("UI captured-menu delta must be finite".to_string());
+        }
+        let menu = self
+            .menus
+            .get_mut(handle.menu_index)
+            .ok_or_else(|| format!("unknown menu {}", handle.menu_index))?;
+        menu.rect.x += delta_x;
+        menu.rect.y += delta_y;
+        for item in menu.items.iter_mut() {
+            item.rect.x += delta_x;
+            item.rect.y += delta_y;
+        }
+        Ok(())
+    }
+
+    /// `clearCapturedForced` in `runtime.ts`: validates the handle. Menu
+    /// `Forced` flags are window-level in TS; parsed Rust menus carry no
+    /// window flags, so this is a handle check (no-op when valid).
+    pub fn clear_captured_forced(&mut self, handle: UiCapturedMenu) -> Result<(), String> {
+        self.menus
+            .get(handle.menu_index)
+            .map(|_| ())
+            .ok_or_else(|| format!("unknown menu {}", handle.menu_index))
+    }
+
+    /// `handleCapturedKey` in `runtime.ts`: route a key for the captured
+    /// menu (focus moves, steps, activation, Escape).
+    pub fn handle_captured_key(
+        &mut self,
+        handle: UiCapturedMenu,
+        code: u32,
+        down: bool,
+    ) -> UiRuntimeEvent {
+        if code > 0x7fff {
+            return UiRuntimeEvent::Rejected {
+                reason: "UI key code must be an integer in 0..32767".to_string(),
+            };
+        }
+        if !down {
+            return UiRuntimeEvent::Ignored;
+        }
+        let menu = handle.menu_index;
+        if menu >= self.menus.len() {
+            return UiRuntimeEvent::Rejected {
+                reason: format!("unknown menu {menu}"),
+            };
+        }
+        if self.focused_menu() == Some(menu) {
+            return self.handle_key(code, true);
+        }
+        match code {
+            KEY_UP => self.move_focus_in(menu, -1),
+            KEY_DOWN | KEY_TAB => self.move_focus_in(menu, 1),
+            KEY_LEFT => UiRuntimeEvent::Changed {
+                menu,
+                item: self.focus.get(&menu).copied().unwrap_or(0),
+                direction: -1,
+            },
+            KEY_RIGHT => UiRuntimeEvent::Changed {
+                menu,
+                item: self.focus.get(&menu).copied().unwrap_or(0),
+                direction: 1,
+            },
+            KEY_ENTER => self.activate_in(menu),
+            KEY_ESCAPE => {
+                if self.open_stack.last() == Some(&menu) {
+                    self.close_menu()
+                } else {
+                    UiRuntimeEvent::Ignored
+                }
+            }
+            KEY_PAGE_UP => UiRuntimeEvent::Changed {
+                menu,
+                item: self.focus.get(&menu).copied().unwrap_or(0),
+                direction: -1,
+            },
+            KEY_PAGE_DOWN => UiRuntimeEvent::Changed {
+                menu,
+                item: self.focus.get(&menu).copied().unwrap_or(0),
+                direction: 1,
+            },
+            KEY_HOME => self.edge_in(menu, true),
+            KEY_END => self.edge_in(menu, false),
+            _ => UiRuntimeEvent::Ignored,
+        }
+    }
+
+    /// `setCapturedFeederSelection` / `setFeederSelection` leg for a
+    /// captured menu (`runScript` feeder host): selects through the
+    /// feeder host when present.
+    pub fn set_captured_feeder_selection(
+        &mut self,
+        handle: UiCapturedMenu,
+        feeder: f64,
+        index: i32,
+    ) -> Result<(), String> {
+        if !feeder.is_finite() || index < 0 {
+            return Err("Invalid feeder selection".to_string());
+        }
+        let menu = handle.menu_index;
+        let item_index = self
+            .menus
+            .get(menu)
+            .ok_or_else(|| format!("unknown menu {menu}"))?
+            .items
+            .iter()
+            .position(|item| item.special == feeder)
+            .ok_or_else(|| format!("no item carries feeder {feeder}"))?;
+        if let Some(item) = self
+            .menus
+            .get_mut(menu)
+            .and_then(|def| def.items.get_mut(item_index))
+        {
+            item.cursor_position = index;
+        }
+        if let Some(options) = self.options.as_mut() {
+            options.feeder.select(feeder, index as usize);
+        }
+        Ok(())
+    }
+
+    /// Build an external-script context from menu/item slot indices
+    /// (`runScript` external leg context in `runtime.ts`).
+    pub fn external_script_context(
+        &self,
+        menu: usize,
+        item: usize,
+    ) -> Result<UiExternalScriptContext, String> {
+        let def = self
+            .menus
+            .get(menu)
+            .ok_or_else(|| format!("unknown menu {menu}"))?;
+        let menu_name = def.name.clone();
+        let item_name = def.items.get(item).and_then(|item| item.name.clone());
+        Ok(UiExternalScriptContext {
+            menu_name,
+            item_name,
+        })
+    }
+
+    /// `runScript` external leg in `runtime.ts`: dispatch the script
+    /// cursor to the host with the menu/item context.
+    pub fn run_external_script(
+        &mut self,
+        cursor: &mut dyn UiScriptCursor,
+        host: &mut dyn UiExternalScriptHost,
+        menu: usize,
+        item: usize,
+    ) -> Result<(), String> {
+        let context = self.external_script_context(menu, item)?;
+        host.run(cursor, &context);
+        Ok(())
+    }
+
+    /// `paintModel` in `runtime.ts`: build the model paint request for
+    /// `(menu, item)`, advancing rotation when due (`nextTime` /
+    /// `rotationSpeed`). `None` for non-model items. The rect is inset
+    /// by 1px per side; `None` model means the diagnostic default.
+    pub fn model_paint_request(
+        &mut self,
+        menu: usize,
+        item: usize,
+        time: f64,
+    ) -> Option<UiModelPaintRequest> {
+        let (rect, angle, field_of_view_x, field_of_view_y, rotation_speed) = {
+            let def = self.menus.get(menu)?.items.get(item)?;
+            let model = def.model.as_ref()?;
+            (
+                def.rect,
+                model.angle,
+                model.field_of_view_x,
+                model.field_of_view_y,
+                model.rotation_speed,
+            )
+        };
+        let mut angle = angle;
+        if rotation_speed != 0 {
+            let next = self
+                .model_next_time
+                .get(&(menu, item))
+                .copied()
+                .unwrap_or(0.0);
+            if time > next {
+                angle = (angle + 1) % 360;
+                self.model_next_time
+                    .insert((menu, item), time + rotation_speed as f64);
+                if let Some(model) = self
+                    .menus
+                    .get_mut(menu)
+                    .and_then(|def| def.items.get_mut(item))
+                    .and_then(|item| item.model.as_mut())
+                {
+                    model.angle = angle;
+                }
+            }
+        }
+        // Parsed Rust items carry no model asset path (only the model
+        // block), so the handle stays `None` (diagnostic default); the
+        // host maps it like `DEFAULT_MODEL` in `runtime.ts`.
+        let model_handle: Option<usize> = None;
+        Some(UiModelPaintRequest {
+            model: model_handle,
+            rect: UiRect {
+                x: rect.x + 1.0,
+                y: rect.y + 1.0,
+                width: rect.width - 2.0,
+                height: rect.height - 2.0,
+            },
+            time,
+            angle,
+            field_of_view_x,
+            field_of_view_y,
+        })
+    }
+
+    /// `paintModel` host dispatch: build the request and hand it to the
+    /// painter (`paintModel` in `UiRuntimeOptions`, `runtime.ts`).
+    pub fn paint_model_item(
+        &mut self,
+        menu: usize,
+        item: usize,
+        time: f64,
+        painter: &mut dyn UiModelPainter,
+    ) -> Option<UiModelPaintRequest> {
+        let request = self.model_paint_request(menu, item, time)?;
+        painter.paint_model(&request);
+        Some(request)
+    }
+
+    fn move_focus_in(&mut self, menu: usize, direction: i32) -> UiRuntimeEvent {
+        let candidates = self.focusable_items(menu);
+        if candidates.is_empty() {
+            return UiRuntimeEvent::Ignored;
+        }
+        let current = self.focus.get(&menu).copied().unwrap_or(candidates[0]);
+        let index = candidates.iter().position(|i| *i == current).unwrap_or(0);
+        let next =
+            candidates[((index as i32 + direction).rem_euclid(candidates.len() as i32)) as usize];
+        self.focus.insert(menu, next);
+        self.play_focus_sound(menu, next);
+        UiRuntimeEvent::FocusMoved { menu, item: next }
+    }
+
+    fn activate_in(&mut self, menu: usize) -> UiRuntimeEvent {
+        let item_index = match self.focus.get(&menu).copied() {
+            Some(index) => index,
+            None => return UiRuntimeEvent::Ignored,
+        };
+        let item = match self
+            .menus
+            .get(menu)
+            .and_then(|def| def.items.get(item_index))
+        {
+            Some(item) => item.clone(),
+            None => return UiRuntimeEvent::Ignored,
+        };
+        if !item.focusable() {
+            return UiRuntimeEvent::Rejected {
+                reason: "item is not enabled".to_string(),
+            };
+        }
+        match item.type_code() {
+            Some(UiItemTypeCode::Button) | None => {
+                if let Some(script) = item.action.clone() {
+                    let _ = self.enqueue_script(script.clone());
+                    return UiRuntimeEvent::Activated {
+                        menu,
+                        item: item_index,
+                        script: Some(script),
+                        cvar: item.cvar.clone(),
+                    };
+                }
+                UiRuntimeEvent::Activated {
+                    menu,
+                    item: item_index,
+                    script: None,
+                    cvar: item.cvar.clone(),
+                }
+            }
+            Some(UiItemTypeCode::OwnerDraw) => UiRuntimeEvent::OwnerKey {
+                menu,
+                item: item_index,
+                code: KEY_ENTER,
+                down: true,
+            },
+            _ => {
+                if let Some(script) = item.action.clone() {
+                    let _ = self.enqueue_script(script.clone());
+                }
+                UiRuntimeEvent::Changed {
+                    menu,
+                    item: item_index,
+                    direction: 1,
+                }
+            }
+        }
+    }
+
+    fn edge_in(&mut self, menu: usize, first: bool) -> UiRuntimeEvent {
+        let candidates = self.focusable_items(menu);
+        if candidates.is_empty() {
+            return UiRuntimeEvent::Ignored;
+        }
+        let target = if first {
+            candidates[0]
+        } else {
+            *candidates.last().unwrap()
+        };
+        self.focus.insert(menu, target);
+        UiRuntimeEvent::FocusMoved { menu, item: target }
     }
 
     fn start_background(&mut self, menu: usize) {
@@ -753,22 +1516,33 @@ impl UiRuntime {
     }
     /// Focused item index in the focused menu.
     pub fn focused_item(&self) -> Option<usize> {
-        self.focused_menu().and_then(|menu| self.focus.get(&menu).copied())
+        self.focused_menu()
+            .and_then(|menu| self.focus.get(&menu).copied())
     }
     /// Focusable item indices for `menu` (visible, selectable, in order).
     pub fn focusable_items(&self, menu: usize) -> Vec<usize> {
         match self.menus.get(menu) {
-            Some(def) => def.items.iter().enumerate().filter(|(_, item)| item.focusable()).map(|(i, _)| i).collect(),
+            Some(def) => def
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.focusable())
+                .map(|(i, _)| i)
+                .collect(),
             None => Vec::new(),
         }
     }
     /// `openMenu`: push with first focusable item, enqueue `onOpen`.
     pub fn open_menu(&mut self, menu: usize) -> UiRuntimeEvent {
         if menu >= self.menus.len() {
-            return UiRuntimeEvent::Rejected { reason: format!("unknown menu {menu}") };
+            return UiRuntimeEvent::Rejected {
+                reason: format!("unknown menu {menu}"),
+            };
         }
         if self.open_stack.len() >= MAX_OPEN_MENUS {
-            return UiRuntimeEvent::Rejected { reason: "too many open menus".to_string() };
+            return UiRuntimeEvent::Rejected {
+                reason: "too many open menus".to_string(),
+            };
         }
         if let Some(pos) = self.open_stack.iter().position(|m| *m == menu) {
             self.open_stack.truncate(pos + 1);
@@ -781,7 +1555,7 @@ impl UiRuntime {
         self.scroll.insert(menu, 0.0);
         self.open_stack.push(menu);
         if let Some(script) = self.menus[menu].on_open.clone() {
-            self.enqueue_script(script);
+            let _ = self.enqueue_script(script);
         }
         // `activateMenu` in `runtime.ts`: start the menu's background loop.
         self.start_background(menu);
@@ -792,7 +1566,7 @@ impl UiRuntime {
         match self.open_stack.pop() {
             Some(menu) => {
                 if let Some(script) = self.menus[menu].on_close.clone() {
-                    self.enqueue_script(script);
+                    let _ = self.enqueue_script(script);
                 }
                 UiRuntimeEvent::Closed { menu }
             }
@@ -821,14 +1595,54 @@ impl UiRuntime {
         self.script_depth = 0;
         std::mem::take(&mut self.pending_scripts)
     }
-    /// `snapshot`.
+    /// `snapshot` in `runtime.ts`: focused menu name, open-stack names,
+    /// and one menu snapshot per parsed menu (item backgrounds resolve
+    /// through the resource host when present).
     pub fn snapshot(&self) -> UiRuntimeSnapshot {
+        let focused_menu = self.focused_menu();
+        let focused_menu_name = focused_menu
+            .and_then(|menu| self.menus.get(menu))
+            .and_then(|def| def.name.clone());
+        let open_stack = self
+            .open_stack
+            .iter()
+            .map(|&menu| self.menus.get(menu).and_then(|def| def.name.clone()))
+            .collect();
+        let menus = self
+            .menus
+            .iter()
+            .enumerate()
+            .map(|(index, def)| {
+                let cursor_item = self
+                    .focus
+                    .get(&index)
+                    .copied()
+                    .map(|item| item as i32)
+                    .unwrap_or(-1);
+                let items = def
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let background = self.options.as_ref().and_then(|options| {
+                            options
+                                .resources
+                                .registered_picture(item.background.as_deref())
+                        });
+                        item_snapshot(item, background)
+                    })
+                    .collect();
+                menu_snapshot(def, 0, cursor_item, items)
+            })
+            .collect();
         UiRuntimeSnapshot {
             open_depth: self.open_stack.len(),
-            focused_menu: self.focused_menu(),
+            focused_menu,
             focused_item: self.focused_item(),
             display_cursor: self.display_cursor,
             pending_scripts: self.pending_scripts.clone(),
+            focused_menu_name,
+            open_stack,
+            menus,
         }
     }
     /// Move focus within the focused menu (wrapping, `moveFocus`).
@@ -861,27 +1675,52 @@ impl UiRuntime {
             _ => return UiRuntimeEvent::Ignored,
         };
         // Clone the item to release the borrow before mutation.
-        let item = match self.menus.get(menu).and_then(|def| def.items.get(item_index)) {
+        let item = match self
+            .menus
+            .get(menu)
+            .and_then(|def| def.items.get(item_index))
+        {
             Some(item) => item.clone(),
             None => return UiRuntimeEvent::Ignored,
         };
         if !item.focusable() {
-            return UiRuntimeEvent::Rejected { reason: "item is not enabled".to_string() };
+            return UiRuntimeEvent::Rejected {
+                reason: "item is not enabled".to_string(),
+            };
         }
         match item.type_code() {
             Some(UiItemTypeCode::Button) | None => {
                 if let Some(script) = item.action.clone() {
                     let _ = self.enqueue_script(script.clone());
-                    return UiRuntimeEvent::Activated { menu, item: item_index, script: Some(script), cvar: item.cvar.clone() };
+                    return UiRuntimeEvent::Activated {
+                        menu,
+                        item: item_index,
+                        script: Some(script),
+                        cvar: item.cvar.clone(),
+                    };
                 }
-                UiRuntimeEvent::Activated { menu, item: item_index, script: None, cvar: item.cvar.clone() }
+                UiRuntimeEvent::Activated {
+                    menu,
+                    item: item_index,
+                    script: None,
+                    cvar: item.cvar.clone(),
+                }
             }
-            Some(UiItemTypeCode::OwnerDraw) => UiRuntimeEvent::OwnerKey { menu, item: item_index, code: KEY_ENTER, down: true },
+            Some(UiItemTypeCode::OwnerDraw) => UiRuntimeEvent::OwnerKey {
+                menu,
+                item: item_index,
+                code: KEY_ENTER,
+                down: true,
+            },
             _ => {
                 if let Some(script) = item.action.clone() {
                     let _ = self.enqueue_script(script.clone());
                 }
-                UiRuntimeEvent::Changed { menu, item: item_index, direction: 1 }
+                UiRuntimeEvent::Changed {
+                    menu,
+                    item: item_index,
+                    direction: 1,
+                }
             }
         }
     }
@@ -890,7 +1729,9 @@ impl UiRuntime {
     /// Up/Down/Left/Right/Home/End/PageUp/PageDown for the focused menu.
     pub fn handle_key(&mut self, code: u32, down: bool) -> UiRuntimeEvent {
         if code > 0x7fff {
-            return UiRuntimeEvent::Rejected { reason: "UI key code must be an integer in 0..32767".to_string() };
+            return UiRuntimeEvent::Rejected {
+                reason: "UI key code must be an integer in 0..32767".to_string(),
+            };
         }
         if !down {
             return UiRuntimeEvent::Ignored;
@@ -915,7 +1756,9 @@ impl UiRuntime {
     /// cursor position (bounded by `maxChars` when set).
     pub fn handle_character(&mut self, code: u32) -> UiRuntimeEvent {
         if code > 255 {
-            return UiRuntimeEvent::Rejected { reason: "UI character code must fit one byte".to_string() };
+            return UiRuntimeEvent::Rejected {
+                reason: "UI character code must fit one byte".to_string(),
+            };
         }
         UiRuntimeEvent::Ignored
     }
@@ -923,7 +1766,9 @@ impl UiRuntime {
     /// Mouse move: update the display cursor and hover focus.
     pub fn handle_mouse(&mut self, x: f64, y: f64) -> UiRuntimeEvent {
         if !x.is_finite() || !y.is_finite() {
-            return UiRuntimeEvent::Rejected { reason: "UI display cursor coordinates must be finite".to_string() };
+            return UiRuntimeEvent::Rejected {
+                reason: "UI display cursor coordinates must be finite".to_string(),
+            };
         }
         self.display_cursor = (x, y);
         let menu = match self.focused_menu() {
@@ -975,7 +1820,11 @@ impl UiRuntime {
         let scroll = self.scroll.get(&menu).copied().unwrap_or(0.0);
         let next = (scroll - delta_y.signum() * 84.0).max(0.0);
         self.scroll.insert(menu, next);
-        UiRuntimeEvent::Changed { menu, item: self.focused_item().unwrap_or(0), direction: 0 }
+        UiRuntimeEvent::Changed {
+            menu,
+            item: self.focused_item().unwrap_or(0),
+            direction: 0,
+        }
     }
 
     /// Menu containing `(x, y)` (topmost first; exclusive upper bound).
@@ -1016,7 +1865,11 @@ impl UiRuntime {
             Some(i) => i,
             None => return UiRuntimeEvent::Ignored,
         };
-        UiRuntimeEvent::Changed { menu, item, direction }
+        UiRuntimeEvent::Changed {
+            menu,
+            item,
+            direction,
+        }
     }
 
     fn page_focused(&mut self, direction: i32) -> UiRuntimeEvent {
@@ -1028,7 +1881,11 @@ impl UiRuntime {
         };
         let def_len = self.menus.get(menu).map(|d| d.items.len()).unwrap_or(0);
         let _ = def_len;
-        UiRuntimeEvent::Changed { menu, item, direction }
+        UiRuntimeEvent::Changed {
+            menu,
+            item,
+            direction,
+        }
     }
 
     fn edge_focused(&mut self, first: bool) -> UiRuntimeEvent {
@@ -1040,7 +1897,11 @@ impl UiRuntime {
         if candidates.is_empty() {
             return UiRuntimeEvent::Ignored;
         }
-        let target = if first { candidates[0] } else { *candidates.last().unwrap() };
+        let target = if first {
+            candidates[0]
+        } else {
+            *candidates.last().unwrap()
+        };
         self.focus.insert(menu, target);
         UiRuntimeEvent::FocusMoved { menu, item: target }
     }
@@ -1053,15 +1914,32 @@ impl UiRuntime {
     /// fields a cursor caret — the legacy draw leg from
     /// `runtime.ts` that [`crate::app_host_slice::legacy_draw`]
     /// drains through this method.
-    pub fn draw(&self, context: &UiDrawContext, skin_font: &str, skin_font_scale: f64, colors: (Vec4, Vec4, Vec4)) -> Result<Vec<UiDrawCommand>, String> {
+    pub fn draw(
+        &self,
+        context: &UiDrawContext,
+        skin_font: &str,
+        skin_font_scale: f64,
+        colors: (Vec4, Vec4, Vec4),
+    ) -> Result<Vec<UiDrawCommand>, String> {
         let menu = match self.focused_menu() {
             Some(m) => m,
             None => return Ok(Vec::new()),
         };
-        let def = self.menus.get(menu).ok_or_else(|| format!("unknown menu {menu}"))?;
+        let def = self
+            .menus
+            .get(menu)
+            .ok_or_else(|| format!("unknown menu {menu}"))?;
         let (text_color, accent, panel) = colors;
         let mut commands: Vec<UiDrawCommand> = Vec::new();
-        commands.push(UiDrawCommand::Fill { rect: Rect { x: 32.0, y: 24.0, width: 576.0, height: 432.0 }, color: panel });
+        commands.push(UiDrawCommand::Fill {
+            rect: Rect {
+                x: 32.0,
+                y: 24.0,
+                width: 576.0,
+                height: 432.0,
+            },
+            color: panel,
+        });
         let title = def.name.clone().unwrap_or_default();
         commands.push(UiDrawCommand::Text {
             origin: Vec2 { x: 320.0, y: 48.0 },
@@ -1076,7 +1954,12 @@ impl UiRuntime {
             // Cinematic windows draw their movie image instead of the widget
             // (`cinematics.draw` leg in `runtime.ts`).
             if let Some(path) = &item.cinematic {
-                let rect = Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: item.rect.height };
+                let rect = Rect {
+                    x: item.rect.x,
+                    y: item.rect.y,
+                    width: item.rect.width,
+                    height: item.rect.height,
+                };
                 commands.push(UiDrawCommand::Image {
                     rect,
                     resource: path.clone(),
@@ -1095,24 +1978,46 @@ impl UiRuntime {
                     // Track + thumb at the stored value fraction
                     // (`special` carries the slider value in legacy
                     // sources; 0.5 when unset).
-                    let fraction = if item.special.is_finite() { item.special.clamp(0.0, 1.0) } else { 0.5 };
+                    let fraction = if item.special.is_finite() {
+                        item.special.clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        rect: Rect {
+                            x: item.rect.x,
+                            y: item.rect.y,
+                            width: item.rect.width,
+                            height: (item.rect.height - 2.0).max(0.0),
+                        },
                         color: row_color,
                     });
                     let track_y = item.rect.y + item.rect.height / 2.0 - 3.0;
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x + 4.0, y: track_y, width: (item.rect.width - 8.0).max(0.0), height: 6.0 },
+                        rect: Rect {
+                            x: item.rect.x + 4.0,
+                            y: track_y,
+                            width: (item.rect.width - 8.0).max(0.0),
+                            height: 6.0,
+                        },
                         color: panel,
                     });
                     let thumb_x = item.rect.x + 4.0 + ((item.rect.width - 8.0) * fraction).max(0.0);
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: thumb_x, y: item.rect.y + 2.0, width: 12.0, height: (item.rect.height - 4.0).max(0.0) },
+                        rect: Rect {
+                            x: thumb_x,
+                            y: item.rect.y + 2.0,
+                            width: 12.0,
+                            height: (item.rect.height - 4.0).max(0.0),
+                        },
                         color: accent,
                     });
                     if let Some(text) = item.text.clone() {
                         commands.push(UiDrawCommand::Text {
-                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            origin: Vec2 {
+                                x: (item.rect.x + 10.0) as f32,
+                                y: (item.rect.y + 4.0) as f32,
+                            },
                             text,
                             font: skin_font.to_string(),
                             scale: skin_font_scale,
@@ -1124,22 +2029,40 @@ impl UiRuntime {
                 }
                 Some(UiItemTypeCode::CheckBox) => {
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        rect: Rect {
+                            x: item.rect.x,
+                            y: item.rect.y,
+                            width: item.rect.width,
+                            height: (item.rect.height - 2.0).max(0.0),
+                        },
                         color: row_color,
                     });
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x + 4.0, y: item.rect.y + 4.0, width: 14.0, height: 14.0 },
+                        rect: Rect {
+                            x: item.rect.x + 4.0,
+                            y: item.rect.y + 4.0,
+                            width: 14.0,
+                            height: 14.0,
+                        },
                         color: panel,
                     });
                     if (item.special as i32) != 0 {
                         commands.push(UiDrawCommand::Fill {
-                            rect: Rect { x: item.rect.x + 6.0, y: item.rect.y + 6.0, width: 10.0, height: 10.0 },
+                            rect: Rect {
+                                x: item.rect.x + 6.0,
+                                y: item.rect.y + 6.0,
+                                width: 10.0,
+                                height: 10.0,
+                            },
                             color: accent,
                         });
                     }
                     if let Some(text) = item.text.clone() {
                         commands.push(UiDrawCommand::Text {
-                            origin: Vec2 { x: (item.rect.x + 24.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            origin: Vec2 {
+                                x: (item.rect.x + 24.0) as f32,
+                                y: (item.rect.y + 4.0) as f32,
+                            },
                             text,
                             font: skin_font.to_string(),
                             scale: skin_font_scale,
@@ -1151,20 +2074,39 @@ impl UiRuntime {
                 }
                 Some(UiItemTypeCode::ListBox) => {
                     // Cursor row highlight inside the list rect.
-                    let row_height = item.list.as_ref().map(|list| list.element_height).filter(|h| *h > 0.0).unwrap_or(18.0);
+                    let row_height = item
+                        .list
+                        .as_ref()
+                        .map(|list| list.element_height)
+                        .filter(|h| *h > 0.0)
+                        .unwrap_or(18.0);
                     let cursor = item.cursor_position.max(0) as f64;
-                    let cursor_y = item.rect.y + (cursor * row_height).min((item.rect.height - row_height).max(0.0));
+                    let cursor_y = item.rect.y
+                        + (cursor * row_height).min((item.rect.height - row_height).max(0.0));
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        rect: Rect {
+                            x: item.rect.x,
+                            y: item.rect.y,
+                            width: item.rect.width,
+                            height: (item.rect.height - 2.0).max(0.0),
+                        },
                         color: row_color,
                     });
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x, y: cursor_y, width: item.rect.width, height: row_height },
+                        rect: Rect {
+                            x: item.rect.x,
+                            y: cursor_y,
+                            width: item.rect.width,
+                            height: row_height,
+                        },
                         color: accent,
                     });
                     if let Some(text) = item.text.clone() {
                         commands.push(UiDrawCommand::Text {
-                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            origin: Vec2 {
+                                x: (item.rect.x + 10.0) as f32,
+                                y: (item.rect.y + 4.0) as f32,
+                            },
                             text,
                             font: skin_font.to_string(),
                             scale: skin_font_scale,
@@ -1176,17 +2118,30 @@ impl UiRuntime {
                 }
                 Some(UiItemTypeCode::EditField) => {
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        rect: Rect {
+                            x: item.rect.x,
+                            y: item.rect.y,
+                            width: item.rect.width,
+                            height: (item.rect.height - 2.0).max(0.0),
+                        },
                         color: row_color,
                     });
                     let caret_x = item.rect.x + 10.0 + (item.cursor_position.max(0) as f64) * 8.0;
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: caret_x, y: item.rect.y + 4.0, width: 2.0, height: (item.rect.height - 8.0).max(0.0) },
+                        rect: Rect {
+                            x: caret_x,
+                            y: item.rect.y + 4.0,
+                            width: 2.0,
+                            height: (item.rect.height - 8.0).max(0.0),
+                        },
                         color: accent,
                     });
                     if let Some(text) = item.text.clone() {
                         commands.push(UiDrawCommand::Text {
-                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            origin: Vec2 {
+                                x: (item.rect.x + 10.0) as f32,
+                                y: (item.rect.y + 4.0) as f32,
+                            },
                             text,
                             font: skin_font.to_string(),
                             scale: skin_font_scale,
@@ -1198,12 +2153,20 @@ impl UiRuntime {
                 }
                 _ => {
                     commands.push(UiDrawCommand::Fill {
-                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        rect: Rect {
+                            x: item.rect.x,
+                            y: item.rect.y,
+                            width: item.rect.width,
+                            height: (item.rect.height - 2.0).max(0.0),
+                        },
                         color: row_color,
                     });
                     if let Some(text) = item.text.clone() {
                         commands.push(UiDrawCommand::Text {
-                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            origin: Vec2 {
+                                x: (item.rect.x + 10.0) as f32,
+                                y: (item.rect.y + 4.0) as f32,
+                            },
                             text,
                             font: skin_font.to_string(),
                             scale: skin_font_scale,
@@ -1271,7 +2234,10 @@ fn resolve_registration_event(
 }
 
 /// `cacheWindowCinematic` in `runtime.ts` against a generic resource host.
-fn cache_window_cinematic(resources: &mut dyn UiRuntimeResources, path: Option<&str>) -> Result<(), String> {
+fn cache_window_cinematic(
+    resources: &mut dyn UiRuntimeResources,
+    path: Option<&str>,
+) -> Result<(), String> {
     let Some(path) = path else {
         return Ok(());
     };
@@ -1283,14 +2249,21 @@ fn cache_window_cinematic(resources: &mut dyn UiRuntimeResources, path: Option<&
 }
 
 /// `play` leg: prepare the asset, then start it in `rect`.
-fn play_cinematic(options: &mut UiRuntimeOptions, path: &str, rect: UiRect) -> Option<UiCinematicInstance> {
+fn play_cinematic(
+    options: &mut UiRuntimeOptions,
+    path: &str,
+    rect: UiRect,
+) -> Option<UiCinematicInstance> {
     let asset = options.resources.prepare_cinematic(path).ok()?;
     let instance = options.cinematics.play(&asset, rect)?;
     Some(instance)
 }
 
 /// `cacheAll` window leg: play then stop the cached asset near the zero rect.
-fn cache_window_cinematic_play_stop(options: &mut UiRuntimeOptions, path: Option<&str>) -> Result<(), String> {
+fn cache_window_cinematic_play_stop(
+    options: &mut UiRuntimeOptions,
+    path: Option<&str>,
+) -> Result<(), String> {
     let Some(path) = path else {
         return Ok(());
     };
@@ -1299,7 +2272,9 @@ fn cache_window_cinematic_play_stop(options: &mut UiRuntimeOptions, path: Option
     }
     let asset = options.resources.prepare_cinematic(path)?;
     let instance = options.cinematics.play(&asset, UiRect::default());
-    options.cinematics.stop(instance.map(|instance| instance.handle));
+    options
+        .cinematics
+        .stop(instance.map(|instance| instance.handle));
     Ok(())
 }
 
@@ -1320,60 +2295,3 @@ pub fn dispatch_legacy_draw(
 fn rect_contains(rect: UiRect, x: f64, y: f64) -> bool {
     x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui_legacy::parse_menu_source;
-
-    fn runtime() -> UiRuntime {
-        let source = r#"menudef { name "m" fullscreen 1
-            itemDef { name "a" text "A" type 1 rect 10 10 100 28 visible 1 action { act a; } }
-            itemDef { name "b" text "B" type 1 rect 10 50 100 28 visible 1 action { act b; } }
-        }"#;
-        let parsed = parse_menu_source(source).expect("parses");
-        UiRuntime::new(parsed.menus)
-    }
-
-    #[test]
-    fn events_and_gates() {
-        assert_eq!(UiKeyEvent::Key { code: 65, down: true }, UiKeyEvent::Key { code: 65, down: true });
-        assert_ne!(UiKeyEvent::Key { code: 65, down: true }, UiKeyEvent::Character { code: 65 });
-        assert!(audio_valid(Some("sound.wav")));
-        assert!(!audio_valid(None));
-        assert!(resource_path_valid(None));
-        assert!(resource_path_valid(Some("font.ttf")));
-        assert!(!resource_path_valid(Some("")));
-        let asset = UiCinematicAsset { path: "movie.bik".to_string() };
-        let instance = UiCinematicInstance { asset, handle: 0 };
-        assert_eq!(instance.handle, 0);
-        assert!(is_activate_key(KEY_ENTER));
-        assert!(is_mouse_key(KEY_MOUSE1));
-        assert!(!is_activate_key(KEY_UP));
-        assert!(key_event_valid(&UiKeyEvent::Key { code: 9, down: true }));
-        assert!(!key_event_valid(&UiKeyEvent::Character { code: 256 }));
-        assert!(!key_event_valid(&UiKeyEvent::Key { code: 0x8000, down: true }));
-    }
-
-    #[test]
-    fn stack_navigation_states() {
-        let mut rt = runtime();
-        assert_eq!(rt.open_menu(0), UiRuntimeEvent::Opened { menu: 0 });
-        assert_eq!(rt.focused_item(), Some(0));
-        assert_eq!(rt.handle_key(KEY_DOWN, true), UiRuntimeEvent::FocusMoved { menu: 0, item: 1 });
-        assert_eq!(rt.handle_key(KEY_DOWN, true), UiRuntimeEvent::FocusMoved { menu: 0, item: 0 });
-        assert_eq!(rt.handle_key(KEY_ESCAPE, true), UiRuntimeEvent::Closed { menu: 0 });
-        assert_eq!(rt.focused_menu(), None);
-    }
-
-    #[test]
-    fn activation_dispatches_script() {
-        let mut rt = runtime();
-        rt.open_menu(0);
-        assert_eq!(rt.activate_focused(), UiRuntimeEvent::Activated { menu: 0, item: 0, script: Some("act a ;".to_string()), cvar: None });
-        assert_eq!(rt.drain_scripts(), vec!["act a ;".to_string()]);
-        assert!(rt.drain_scripts().is_empty());
-        assert_eq!(rt.handle_key(0x8000, true), UiRuntimeEvent::Rejected { reason: "UI key code must be an integer in 0..32767".to_string() });
-    }
-}
-

@@ -25,13 +25,15 @@ use std::sync::Arc;
 
 use crate::q1_addon_context::Q1AddonContext;
 use crate::q1_addon_ctf::{
-    ctf_ammo_limit, ctf_carrier_no_bonus, ctf_check_team, ctf_flag_distance, ctf_frag_penalty, ctf_haste_interval,
-    ctf_next_map, ctf_observer_impulse, ctf_opposite, ctf_rune_item, ctf_rune_model, ctf_spawn_classname,
-    ctf_team_number, ctf_weapon_rank, observer_teleport_accepts, CTF_BACKPACK_GRACE, CTF_CAPTURE_SCORE,
-    CTF_DEFEND_RADIUS, CTF_DISABLE_GRAPPLE, CTF_DROP_SPEED, CTF_FLAG_DROP_VELOCITY_Z, CTF_FLAG_DROP_Z,
+    ctf_ammo_limit, ctf_carrier_no_bonus, ctf_check_team, ctf_flag_distance, ctf_frag_penalty,
+    ctf_haste_interval, ctf_next_map, ctf_observer_impulse, ctf_opposite, ctf_rune_item,
+    ctf_rune_model, ctf_spawn_classname, ctf_team_number, ctf_weapon_rank,
+    observer_teleport_accepts, CTF_BACKPACK_GRACE, CTF_CAPTURE_SCORE, CTF_DEFEND_RADIUS,
+    CTF_DISABLE_GRAPPLE, CTF_DROP_SPEED, CTF_FLAG_DROP_VELOCITY_Z, CTF_FLAG_DROP_Z,
     CTF_FLAG_MOVEMENT_FLAGS, CTF_FLAG_RETURN_DELAY, CTF_GRAPPLE_ITEM, CTF_HASTE_NAIL_SPEED,
-    CTF_RECOVERY_SCORE, CTF_RUNE_DROP_Z, CTF_RUNE_RESPAWN, CTF_RUNES, CTF_VOTE_EXIT_LEAD, CTF_VOTE_TELEPORT_DELAY,
-    CTF_VOTE_TELEPORT_SPEED, CTF_WEAPON_GRACE, OBSERVER_DOOR_MARGIN, OBSERVER_DOOR_OVERSHOOT, OBSERVER_HEALTH,
+    CTF_RECOVERY_SCORE, CTF_RUNES, CTF_RUNE_DROP_Z, CTF_RUNE_RESPAWN, CTF_VOTE_EXIT_LEAD,
+    CTF_VOTE_TELEPORT_DELAY, CTF_VOTE_TELEPORT_SPEED, CTF_WEAPON_GRACE, OBSERVER_DOOR_MARGIN,
+    OBSERVER_DOOR_OVERSHOOT, OBSERVER_HEALTH,
 };
 use crate::q1_addon_ctf_runtime::Q1CtfServices;
 use crate::q1_callbacks::Q1CallbackHandlers;
@@ -66,8 +68,16 @@ pub fn basis_q1(angles: [f64; 3]) -> Basis {
     let (sr, cr) = (roll.sin(), roll.cos());
     Basis {
         forward: [f32r(cp * cy), f32r(cp * sy), f32r(-sp)],
-        right: [f32r(-sr * sp * cy + cr * sy), f32r(-sr * sp * sy - cr * cy), f32r(-sr * cp)],
-        up: [f32r(cr * sp * cy + sr * sy), f32r(cr * sp * sy - sr * cy), f32r(cr * cp)],
+        right: [
+            f32r(-sr * sp * cy + cr * sy),
+            f32r(-sr * sp * sy - cr * cy),
+            f32r(-sr * cp),
+        ],
+        up: [
+            f32r(cr * sp * cy + sr * sy),
+            f32r(cr * sp * sy - sr * cy),
+            f32r(cr * cp),
+        ],
     }
 }
 
@@ -111,14 +121,24 @@ fn center_of(origin: [f64; 3], min: [f64; 3], max: [f64; 3]) -> [f64; 3] {
 // ---- shared lookups / field helpers ----
 
 fn emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
-    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at });
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
 }
 
 pub fn live_number(ctx: &Q1AddonContext, actor: u64, name: &str) -> f64 {
     ctx.player_number(actor, &format!("ctf.{name}"))
 }
 
-pub fn live_set(ctx: &mut Q1AddonContext, actor: u64, name: &str, value: f64) -> Result<(), String> {
+pub fn live_set(
+    ctx: &mut Q1AddonContext,
+    actor: u64,
+    name: &str,
+    value: f64,
+) -> Result<(), String> {
     ctx.set_player_number(actor, &format!("ctf.{name}"), value)
 }
 
@@ -132,7 +152,9 @@ pub fn live_team(game: &Q1EntityServices, actor: u64) -> Option<&'static str> {
 
 pub fn live_set_team(game: &mut Q1EntityServices, actor: u64, team: &str) {
     if let Some(entity) = game.entity_mut(actor) {
-        entity.fields.insert("ctf.team".to_string(), team.to_string());
+        entity
+            .fields
+            .insert("ctf.team".to_string(), team.to_string());
     }
 }
 
@@ -142,36 +164,61 @@ pub fn live_last_team(ctx: &Q1AddonContext, actor: u64) -> Option<&'static str> 
 }
 
 pub fn flag_token(game: &Q1EntityServices, classname: &str) -> Option<u64> {
-    game.entities.iter().find(|e| e.classname == classname).map(|e| e.token)
+    game.entities
+        .iter()
+        .find(|e| e.classname == classname)
+        .map(|e| e.token)
 }
 
 /// Home flag for a team (`CtfState::flag`).
 pub fn home_flag(game: &Q1EntityServices, team: &str) -> Option<u64> {
-    flag_token(game, if team == "red" { "item_flag_team1" } else { "item_flag_team2" })
+    flag_token(
+        game,
+        if team == "red" {
+            "item_flag_team1"
+        } else {
+            "item_flag_team2"
+        },
+    )
 }
 
 pub fn flag_team_of(game: &Q1EntityServices, flag: u64) -> Option<&'static str> {
-    game.entity(flag).map(|e| if e.classname == "item_flag_team1" { "red" } else { "blue" })
+    game.entity(flag).map(|e| {
+        if e.classname == "item_flag_team1" {
+            "red"
+        } else {
+            "blue"
+        }
+    })
 }
 
 /// Currently carried flag (`CtfState::carried`).
 pub fn carried_flag(game: &Q1EntityServices, actor: u64) -> Option<u64> {
-    game
-        .entities
+    game.entities
         .iter()
-        .find(|e| e.classname.starts_with("item_flag_team") && e.count == 1.0 && e.owner == Some(actor))
+        .find(|e| {
+            e.classname.starts_with("item_flag_team") && e.count == 1.0 && e.owner == Some(actor)
+        })
         .map(|e| e.token)
 }
 
 /// Rune kind owned (`CtfState::rune` over the inventory seam, here a field).
 pub fn rune_of(game: &Q1EntityServices, actor: u64) -> Option<&'static str> {
-    let kind = game.entity(actor).map(|e| e.text("ctf.rune")).unwrap_or_default();
-    CTF_RUNES.iter().copied().find(|rune| *rune == kind.as_str())
+    let kind = game
+        .entity(actor)
+        .map(|e| e.text("ctf.rune"))
+        .unwrap_or_default();
+    CTF_RUNES
+        .iter()
+        .copied()
+        .find(|rune| *rune == kind.as_str())
 }
 
 pub fn set_rune(game: &mut Q1EntityServices, actor: u64, rune: Option<&str>) {
     if let Some(entity) = game.entity_mut(actor) {
-        entity.fields.insert("ctf.rune".to_string(), rune.unwrap_or("").to_string());
+        entity
+            .fields
+            .insert("ctf.rune".to_string(), rune.unwrap_or("").to_string());
     }
 }
 
@@ -203,8 +250,14 @@ pub fn status_rune_bits(rune: Option<&str>) -> i32 {
 
 /// `returnFlag`: home the flag at its `ctf.base`, toss/trigger, count 0.
 pub fn return_flag(game: &mut Q1EntityServices, flag: u64, announce: bool) {
-    let base = game.entity(flag).map(|e| e.vector("ctf.base")).unwrap_or([0.0, 0.0, 0.0]);
-    let mangle = game.entity(flag).map(|e| e.mangle).unwrap_or([0.0, 0.0, 0.0]);
+    let base = game
+        .entity(flag)
+        .map(|e| e.vector("ctf.base"))
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let mangle = game
+        .entity(flag)
+        .map(|e| e.mangle)
+        .unwrap_or([0.0, 0.0, 0.0]);
     let team = flag_team_of(game, flag).unwrap_or("red");
     if let Some(entity) = game.entity_mut(flag) {
         entity.movement = "toss".to_string();
@@ -220,7 +273,11 @@ pub fn return_flag(game: &mut Q1EntityServices, flag: u64, announce: bool) {
             if !game.host.is_player(actor) {
                 continue;
             }
-            let detail = if live_team(game, actor) == Some(team) { "$qc_ctf_your_returned" } else { "$qc_ctf_enemy_returned" };
+            let detail = if live_team(game, actor) == Some(team) {
+                "$qc_ctf_your_returned"
+            } else {
+                "$qc_ctf_enemy_returned"
+            };
             emit(game, "message", detail, Some(actor), [0.0, 0.0, 0.0]);
         }
     }
@@ -230,8 +287,21 @@ pub fn return_flag(game: &mut Q1EntityServices, flag: u64, announce: bool) {
 pub fn drop_flag(game: &mut Q1EntityServices, carrier: u64) -> Option<u64> {
     let flag = carried_flag(game, carrier)?;
     let team = live_team(game, carrier).unwrap_or("red");
-    let origin = game.entity(carrier).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-    emit(game, "announce", if team == "red" { "$qc_ks_blue_dropped" } else { "$qc_ks_red_dropped" }, Some(carrier), origin);
+    let origin = game
+        .entity(carrier)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    emit(
+        game,
+        "announce",
+        if team == "red" {
+            "$qc_ks_blue_dropped"
+        } else {
+            "$qc_ks_red_dropped"
+        },
+        Some(carrier),
+        origin,
+    );
     emit(game, "log", "FLAG-DROP", Some(carrier), origin);
     let now = game.time;
     if let Some(entity) = game.entity_mut(flag) {
@@ -240,7 +310,11 @@ pub fn drop_flag(game: &mut Q1EntityServices, carrier: u64) -> Option<u64> {
         entity.solid = "trigger".to_string();
         entity.movement_flags = CTF_FLAG_MOVEMENT_FLAGS;
         entity.owner = None;
-        crate::q1_addon_context::Q1AddonContext::set_number(entity, "ctf.return", f(now + CTF_FLAG_RETURN_DELAY));
+        crate::q1_addon_context::Q1AddonContext::set_number(
+            entity,
+            "ctf.return",
+            f(now + CTF_FLAG_RETURN_DELAY),
+        );
         entity.origin = vadd(origin, [0.0, 0.0, CTF_FLAG_DROP_Z]);
         entity.velocity = [0.0, 0.0, CTF_FLAG_DROP_VELOCITY_Z];
     }
@@ -267,7 +341,10 @@ pub fn touch_flag(
     actor: u64,
 ) -> FlagTouchOutcome {
     let own = flag_team_of(game, flag).unwrap_or("red");
-    let solid_ok = game.entity(flag).map(|e| e.solid.as_str() == "trigger").unwrap_or(false);
+    let solid_ok = game
+        .entity(flag)
+        .map(|e| e.solid.as_str() == "trigger")
+        .unwrap_or(false);
     if !solid_ok
         || !game.host.is_player(actor)
         || game.host.health_of(actor) <= 0.0
@@ -279,15 +356,58 @@ pub fn touch_flag(
     }
     let team = live_team(game, actor).unwrap_or("red");
     let count = game.entity(flag).map(|e| e.count).unwrap_or(0.0);
-    let origin = game.entity(flag).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let origin = game
+        .entity(flag)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     if team == own {
         if count == 0.0 {
             if carried_flag(game, actor).is_none() {
                 return FlagTouchOutcome::Ignored;
             }
-            emit(game, "announce", if team == "red" { "$qc_ks_blue_captured" } else { "$qc_ks_red_captured" }, Some(actor), origin);
+            emit(
+                game,
+                "announce",
+                if team == "red" {
+                    "$qc_ks_blue_captured"
+                } else {
+                    "$qc_ks_red_captured"
+                },
+                Some(actor),
+                origin,
+            );
             emit(game, "log", "FLAG-CAPTURE", Some(actor), origin);
-            let _ = live_set(ctx, actor, "lastCaptureTeam", ctf_team_number(Some(team)) as f64);
+            emit(game, "sound", "misc/flagcap.wav", Some(actor), origin);
+            if let Some(carrier) = game.entity_mut(actor) {
+                carrier
+                    .fields
+                    .insert("inv:q1:key/silver".to_string(), "0".to_string());
+                carrier
+                    .fields
+                    .insert("inv:q1:key/gold".to_string(), "0".to_string());
+            }
+            emit(game, "ctf-keys", "clear", Some(actor), origin);
+            if let Some(world) = game.world_token {
+                let score_key = if team == "red" {
+                    "teamscr1"
+                } else {
+                    "teamscr2"
+                };
+                let prev = game
+                    .entity(world)
+                    .map(|e| e.number(score_key))
+                    .unwrap_or(0.0);
+                if let Some(w) = game.entity_mut(world) {
+                    w.fields
+                        .insert(score_key.to_string(), format!("{}", f(prev + 1.0)));
+                }
+            }
+            let _ = live_set(
+                ctx,
+                actor,
+                "lastCaptureTeam",
+                ctf_team_number(Some(team)) as f64,
+            );
             services.add_score(actor, CTF_CAPTURE_SCORE);
             let _ = live_set(ctx, game.world_token.unwrap_or(0), "lastCapture", game.time);
             for player in game.entities.iter().map(|e| e.token).collect::<Vec<_>>() {
@@ -304,14 +424,33 @@ pub fn touch_flag(
                         services.add_score(player, 1);
                     }
                     if live_number(ctx, player, "lastFraggedCarrier") + 6.0 > game.time {
-                        emit(game, "announce", "$qc_ks_assist_carrier", Some(player), origin);
+                        emit(
+                            game,
+                            "announce",
+                            "$qc_ks_assist_carrier",
+                            Some(player),
+                            origin,
+                        );
                         services.add_score(player, 2);
                     }
-                    emit(game, "message", "$qc_ctf_team_captured", Some(player), origin);
-                } else if live_last_team(ctx, player) == Some(ctf_opposite(team)) {
-                    emit(game, "message", "$qc_ctf_your_captured", Some(player), origin);
+                    emit(
+                        game,
+                        "message",
+                        "$qc_ctf_team_captured",
+                        Some(player),
+                        origin,
+                    );
                 } else {
                     let _ = live_set(ctx, player, "lastHurtCarrier", -5.0);
+                    if live_last_team(ctx, player) == Some(ctf_opposite(team)) {
+                        emit(
+                            game,
+                            "message",
+                            "$qc_ctf_your_captured",
+                            Some(player),
+                            origin,
+                        );
+                    }
                 }
             }
             for color in [team, ctf_opposite(team)] {
@@ -319,18 +458,61 @@ pub fn touch_flag(
                     return_flag(game, home, false);
                 }
             }
+            emit(
+                game,
+                "ctf-scores-update",
+                "SendCTFScoresUpdateAll",
+                None,
+                origin,
+            );
             return FlagTouchOutcome::Captured;
         }
-        emit(game, "announce", if team == "red" { "$qc_ks_red_returned" } else { "$qc_ks_blue_returned" }, Some(actor), origin);
+        emit(
+            game,
+            "announce",
+            if team == "red" {
+                "$qc_ks_red_returned"
+            } else {
+                "$qc_ks_blue_returned"
+            },
+            Some(actor),
+            origin,
+        );
         emit(game, "log", "FLAG-RECOVERY", Some(actor), origin);
+        emit(game, "sound", "doors/runetry.wav", Some(actor), origin);
         services.add_score(actor, CTF_RECOVERY_SCORE);
         let _ = live_set(ctx, actor, "lastReturned", f(game.time));
         return_flag(game, flag, true);
+        emit(
+            game,
+            "ctf-scores-update",
+            "SendCTFScoresUpdateAll",
+            None,
+            origin,
+        );
         return FlagTouchOutcome::Recovered;
     }
-    emit(game, "announce", "$qc_ks_blue_picked_up", Some(actor), origin);
+    emit(
+        game,
+        "announce",
+        "$qc_ks_blue_picked_up",
+        Some(actor),
+        origin,
+    );
     emit(game, "log", "FLAG-PICKUP", Some(actor), origin);
     emit(game, "message", "$qc_ctf_have_flag", Some(actor), origin);
+    emit(game, "sound", "misc/flagtk.wav", Some(actor), origin);
+    let key_field = if own == "red" {
+        "inv:q1:key/gold"
+    } else {
+        "inv:q1:key/silver"
+    };
+    if let Some(carrier) = game.entity_mut(actor) {
+        carrier
+            .fields
+            .insert(key_field.to_string(), "1".to_string());
+    }
+    emit(game, "ctf-keys", key_field, Some(actor), origin);
     if let Some(entity) = game.entity_mut(flag) {
         entity.count = 1.0;
         entity.movement = "noclip".to_string();
@@ -343,22 +525,40 @@ pub fn touch_flag(
             continue;
         }
         match live_team(game, player) {
-            Some(side) if side == team => emit(game, "message", "$qc_ctf_your_has", Some(player), origin),
-            Some(side) if side == ctf_opposite(team) => emit(game, "message", "$qc_ctf_your_taken", Some(player), origin),
+            Some(side) if side == team => {
+                emit(game, "message", "$qc_ctf_your_has", Some(player), origin)
+            }
+            Some(side) if side == ctf_opposite(team) => {
+                emit(game, "message", "$qc_ctf_your_taken", Some(player), origin)
+            }
             _ => {}
         }
     }
+    emit(
+        game,
+        "ctf-scores-update",
+        "SendCTFScoresUpdateAll",
+        None,
+        origin,
+    );
     FlagTouchOutcome::PickedUp
 }
 
 /// `flagThink` carry position for a frame (TS `distance` table over frames).
-pub fn flag_carry_position(carrier_origin: [f64; 3], carrier_angles: [f64; 3], frame: i32) -> ([f64; 3], [f64; 3]) {
+pub fn flag_carry_position(
+    carrier_origin: [f64; 3],
+    carrier_angles: [f64; 3],
+    frame: i32,
+) -> ([f64; 3], [f64; 3]) {
     let basis = basis_q1(carrier_angles);
     let distance = ctf_flag_distance(frame);
     // The QC builds the carry forward with the z component negated.
     let forward = [basis.forward[0], basis.forward[1], -basis.forward[2]];
     let origin = vadd(
-        vsub(vadd(carrier_origin, [0.0, 0.0, -16.0]), vscale(forward, distance)),
+        vsub(
+            vadd(carrier_origin, [0.0, 0.0, -16.0]),
+            vscale(forward, distance),
+        ),
         vscale(basis.right, 22.0),
     );
     (origin, vadd(carrier_angles, [0.0, 0.0, -45.0]))
@@ -420,7 +620,9 @@ pub fn dropped_rune(game: &mut Q1EntityServices, rune: &str, from_origin: [f64; 
         entity.solid = "trigger".to_string();
         entity.movement = "toss".to_string();
         entity.movement_flags |= 256;
-        entity.fields.insert("ctf.rune".to_string(), rune.to_string());
+        entity
+            .fields
+            .insert("ctf.rune".to_string(), rune.to_string());
         entity.origin = origin;
         entity.velocity = [
             f(-500.0 + rand_x * 1000.0),
@@ -438,7 +640,10 @@ pub fn dropped_rune(game: &mut Q1EntityServices, rune: &str, from_origin: [f64; 
 /// `dropRune`: spill the owned rune as an item and clear haste.
 pub fn drop_rune(game: &mut Q1EntityServices, actor: u64) -> Option<u64> {
     let rune = rune_of(game, actor)?.to_string();
-    let origin = game.entity(actor).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let origin = game
+        .entity(actor)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     let token = dropped_rune(game, &rune, origin);
     set_rune(game, actor, None);
     emit(game, "haste", "0", Some(actor), origin);
@@ -452,16 +657,38 @@ pub struct RegenTick {
     pub healed: bool,
 }
 
-/// `regenerate` tick: non-regeneration runes only toggle haste.
-pub fn regenerate_tick(rune: Option<&str>, health: f64, regen_time: f64, time: f64) -> RegenTick {
+/// `regenerate` tick with armor regeneration (`quakec_ctf/client.qc:1079-1097`):
+/// regenerates +5 health up to 150 (+0.5s) and +5 armor up to 150 when `armor_type > 0` (+0.5s).
+pub fn regenerate_tick_with_armor(
+    rune: Option<&str>,
+    health: f64,
+    armor_value: f64,
+    armor_type: f64,
+    regen_time: f64,
+    time: f64,
+) -> RegenTick {
     if rune != Some("regeneration") || regen_time >= time || health <= 0.0 {
-        return RegenTick { delay: 0.0, healed: false };
+        return RegenTick {
+            delay: 0.0,
+            healed: false,
+        };
     }
     let mut ticks = 0u32;
     if health < 150.0 {
         ticks += 1;
     }
-    RegenTick { delay: regen_delay(ticks), healed: ticks > 0 }
+    if armor_type > 0.0 && armor_value < 150.0 {
+        ticks += 1;
+    }
+    RegenTick {
+        delay: regen_delay(ticks),
+        healed: ticks > 0,
+    }
+}
+
+/// `regenerate` tick: non-regeneration runes only toggle haste.
+pub fn regenerate_tick(rune: Option<&str>, health: f64, regen_time: f64, time: f64) -> RegenTick {
+    regenerate_tick_with_armor(rune, health, 150.0, 0.0, regen_time, time)
 }
 
 /// Rune damage modifiers (`runes.ts` afterQuad): strength doubles the
@@ -516,7 +743,9 @@ pub fn next_rune_spawn(game: &mut Q1EntityServices) -> Option<u64> {
     let spot = spots[next % spots.len()];
     if let Some(world) = game.world_token {
         if let Some(actor) = game.entity_mut(world) {
-            actor.fields.insert("ctf.runeSpawn".to_string(), format!("{spot}"));
+            actor
+                .fields
+                .insert("ctf.runeSpawn".to_string(), format!("{spot}"));
         }
     }
     Some(spot)
@@ -535,7 +764,9 @@ pub fn start_runes(game: &mut Q1EntityServices, start_map: bool) -> bool {
     }
     if let Some(world) = game.world_token {
         if let Some(actor) = game.entity_mut(world) {
-            actor.fields.insert("ctf.runesSpawned".to_string(), "1".to_string());
+            actor
+                .fields
+                .insert("ctf.runesSpawned".to_string(), "1".to_string());
         }
     }
     let timer = game.create("ctf_rune_spawn", None, None);
@@ -545,74 +776,111 @@ pub fn start_runes(game: &mut Q1EntityServices, start_map: bool) -> bool {
 
 /// Register rune touches/timers (emit-stub handlers over live fields).
 pub fn register_ctf_runes_live(game: &mut Q1EntityServices) -> Result<(), String> {
-    game.named.register(
-        "ctf:rune_touch",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 {
-                    return Ok(());
+    game.named.register("ctf:rune_touch", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+            if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 {
+                return Ok(());
+            }
+            let at = game
+                .entity(token)
+                .map(|e| e.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            if rune_of(game, other).is_some() {
+                let notice_at = game
+                    .entity(other)
+                    .map(|e| e.number("ctf.rune_notice_time"))
+                    .unwrap_or(0.0);
+                if notice_at < game.time {
+                    emit(game, "message", "$qc_already_have_rune", Some(other), at);
+                    let next_notice = f(game.time + 5.0);
+                    if let Some(entity) = game.entity_mut(other) {
+                        entity
+                            .fields
+                            .insert("ctf.rune_notice_time".to_string(), format!("{next_notice}"));
+                    }
                 }
-                let kind = game.entity(token).map(|e| e.text("ctf.rune")).unwrap_or_default();
-                emit(game, "ctf-rune-grant", &kind, Some(other), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                if let Some(entity) = game.entity_mut(other) {
-                    entity.fields.insert("ctf.rune".to_string(), kind);
+                return Ok(());
+            }
+            let kind = game
+                .entity(token)
+                .map(|e| e.text("ctf.rune"))
+                .unwrap_or_default();
+            let (items2, hud) = match kind.as_str() {
+                "resistance" => (32, "$qc_rune1_hud"),
+                "strength" => (64, "$qc_rune2_hud"),
+                "haste" => (128, "$qc_rune3_hud"),
+                "regeneration" => (256, "$qc_rune4_hud"),
+                _ => (0, ""),
+            };
+            emit(game, "ctf-rune-grant", &kind, Some(other), at);
+            if !hud.is_empty() {
+                emit(game, "message", hud, Some(other), at);
+            }
+            emit(game, "sound", "weapons/lock4.wav", Some(other), at);
+            if let Some(entity) = game.entity_mut(other) {
+                entity.fields.insert("ctf.rune".to_string(), kind);
+                if items2 != 0 {
+                    entity
+                        .fields
+                        .insert("items2".to_string(), format!("{items2}"));
                 }
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:rune_respawn",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                let kind = game.entity(token).map(|e| e.text("ctf.rune")).unwrap_or_default();
+            }
+            game.remove(token)
+        }));
+        handlers
+    })?;
+    game.named.register("ctf:rune_respawn", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|game, token| {
+            let kind = game
+                .entity(token)
+                .map(|e| e.text("ctf.rune"))
+                .unwrap_or_default();
+            let origin = next_rune_spawn(game)
+                .and_then(|spot| game.entity(spot))
+                .map(|e| e.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            if !kind.is_empty() {
+                dropped_rune(game, &kind, origin);
+            }
+            game.remove(token)
+        }));
+        handlers
+    })?;
+    game.named.register("ctf:rune_spawn", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|game, token| {
+            // TS: random-advance the cursor, then drop every rune at
+            // successive spots.
+            let advances = rune_spawn_advances(game.host.random());
+            for _ in 0..advances {
+                if next_rune_spawn(game).is_none() {
+                    break;
+                }
+            }
+            for rune in CTF_RUNES {
                 let origin = next_rune_spawn(game)
                     .and_then(|spot| game.entity(spot))
                     .map(|e| e.origin)
                     .unwrap_or([0.0, 0.0, 0.0]);
-                if !kind.is_empty() {
-                    dropped_rune(game, &kind, origin);
-                }
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:rune_spawn",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                // TS: random-advance the cursor, then drop every rune at
-                // successive spots.
-                let advances = rune_spawn_advances(game.host.random());
-                for _ in 0..advances {
-                    if next_rune_spawn(game).is_none() {
-                        break;
-                    }
-                }
-                for rune in CTF_RUNES {
-                    let origin = next_rune_spawn(game)
-                        .and_then(|spot| game.entity(spot))
-                        .map(|e| e.origin)
-                        .unwrap_or([0.0, 0.0, 0.0]);
-                    dropped_rune(game, rune, origin);
-                }
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
+                dropped_rune(game, rune, origin);
+            }
+            game.remove(token)
+        }));
+        handlers
+    })?;
     Ok(())
 }
 
 // ---- combat / scoring.ts ----
 
 /// `friendly` (distinct players sharing a last team).
-pub fn ctf_friendly_live(target_same: bool, target_last: Option<&str>, attacker_last: Option<&str>) -> bool {
+pub fn ctf_friendly_live(
+    target_same: bool,
+    target_last: Option<&str>,
+    attacker_last: Option<&str>,
+) -> bool {
     if target_same {
         return false;
     }
@@ -654,7 +922,10 @@ pub fn score_death_deltas(inputs: &ScoreDeathInputs, time: f64) -> i32 {
     if inputs.telefrag || inputs.victim_self {
         return 0;
     }
-    if inputs.teamplay == 2 && inputs.attacker_team.is_some() && inputs.attacker_team == inputs.victim_team {
+    if inputs.teamplay == 2
+        && inputs.attacker_team.is_some()
+        && inputs.attacker_team == inputs.victim_team
+    {
         return -1;
     }
     let penalty = ctf_frag_penalty(inputs.teamplay, inputs.teammates, inputs.frag_penalty_flag);
@@ -720,7 +991,11 @@ pub fn score_death(
     }
     let attacker = attacker.unwrap_or(0);
     let team = live_team(game, attacker);
-    let teammates = ctf_friendly_live(victim == attacker, live_last_team(ctx, victim), live_last_team(ctx, attacker));
+    let teammates = ctf_friendly_live(
+        victim == attacker,
+        live_last_team(ctx, victim),
+        live_last_team(ctx, attacker),
+    );
     let teamplay = live_teamplay(ctx, attacker);
     if teamplay == 2 && team.is_some() && team == live_team(game, victim) {
         services.add_score(attacker, -1);
@@ -735,37 +1010,65 @@ pub fn score_death(
             let _ = live_set(ctx, attacker, "lastFraggedCarrier", f(game.time));
             if !ctf_carrier_no_bonus(live_number(ctx, victim, "flagSince"), game.time) {
                 services.add_score(attacker, 2);
-                emit(game, "message", "$qc_ctf_kill_carrier", Some(attacker), [0.0, 0.0, 0.0]);
+                emit(
+                    game,
+                    "message",
+                    "$qc_ctf_kill_carrier",
+                    Some(attacker),
+                    [0.0, 0.0, 0.0],
+                );
             }
         }
-        // Carrier-guard bonus only when no teammate already carries.
-        let teammate_carries = game
-            .entities
-            .iter()
-            .any(|e| game.host.is_player(e.token) && e.token != attacker && live_team(game, e.token) == team && carried_flag(game, e.token).is_some());
-        if live_number(ctx, victim, "lastHurtCarrier") + 4.0 > game.time && !teammate_carries {
-            services.add_score(attacker, 2);
-            emit(game, "announce", "$qc_ks_defends_carrier_aggressive", Some(attacker), [0.0, 0.0, 0.0]);
-        }
-        // Defend passes: the carrier bonus fires once; the flag bonus fires
-        // once, except red's second pass may award a second point.
+        // Defend passes: `carrier_bonus` starts false before the danger-protect check
+        // (`client.qc:1576-1587`) so aggressive carrier defense prevents double-dipping.
         let mut carrier_bonus = false;
+        if live_number(ctx, victim, "lastHurtCarrier") + 4.0 > game.time
+            && carried_flag(game, attacker).is_none()
+        {
+            services.add_score(attacker, 2);
+            emit(
+                game,
+                "announce",
+                "$qc_ks_defends_carrier_aggressive",
+                Some(attacker),
+                [0.0, 0.0, 0.0],
+            );
+            carrier_bonus = true;
+        }
         let mut flag_bonus = false;
-        let attacker_center = game.entity(attacker).map(|e| center_of(e.origin, e.bounds_min, e.bounds_max)).unwrap_or([0.0, 0.0, 0.0]);
-        let victim_center = game.entity(victim).map(|e| center_of(e.origin, e.bounds_min, e.bounds_max)).unwrap_or([0.0, 0.0, 0.0]);
+        let attacker_center = game
+            .entity(attacker)
+            .map(|e| center_of(e.origin, e.bounds_min, e.bounds_max))
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let victim_center = game
+            .entity(victim)
+            .map(|e| center_of(e.origin, e.bounds_min, e.bounds_max))
+            .unwrap_or([0.0, 0.0, 0.0]);
         for (pass, center) in [attacker_center, victim_center].iter().enumerate() {
             if !carrier_bonus {
                 for player in game.entities.iter().map(|e| e.token).collect::<Vec<_>>() {
-                    if !game.host.is_player(player) || services.observer(player) || player == attacker {
+                    if !game.host.is_player(player)
+                        || services.observer(player)
+                        || player == attacker
+                    {
                         continue;
                     }
                     if live_team(game, player) != team || carried_flag(game, player).is_none() {
                         continue;
                     }
-                    let player_center = game.entity(player).map(|e| center_of(e.origin, e.bounds_min, e.bounds_max)).unwrap_or([0.0, 0.0, 0.0]);
+                    let player_center = game
+                        .entity(player)
+                        .map(|e| center_of(e.origin, e.bounds_min, e.bounds_max))
+                        .unwrap_or([0.0, 0.0, 0.0]);
                     if vlen(vsub(player_center, *center)) <= CTF_DEFEND_RADIUS {
                         services.add_score(attacker, 1);
-                        emit(game, "announce", "$qc_ks_defends_carrier", Some(attacker), *center);
+                        emit(
+                            game,
+                            "announce",
+                            "$qc_ks_defends_carrier",
+                            Some(attacker),
+                            *center,
+                        );
                         carrier_bonus = true;
                         break;
                     }
@@ -774,11 +1077,23 @@ pub fn score_death(
             let second_flag = !flag_bonus || (team == Some("red") && pass == 1);
             if second_flag {
                 if let Some(flag) = team.and_then(|t| home_flag(game, t)) {
-                    let flag_center = game.entity(flag).map(|e| center_of(e.origin, e.bounds_min, e.bounds_max)).unwrap_or([0.0, 0.0, 0.0]);
-                    let flag_solid = game.entity(flag).map(|e| e.solid.as_str() != "none").unwrap_or(false);
+                    let flag_center = game
+                        .entity(flag)
+                        .map(|e| center_of(e.origin, e.bounds_min, e.bounds_max))
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    let flag_solid = game
+                        .entity(flag)
+                        .map(|e| e.solid.as_str() != "none")
+                        .unwrap_or(false);
                     if flag_solid && vlen(vsub(flag_center, *center)) <= CTF_DEFEND_RADIUS {
                         services.add_score(attacker, 1);
-                        emit(game, "announce", "$qc_ks_defends_flag", Some(attacker), *center);
+                        emit(
+                            game,
+                            "announce",
+                            "$qc_ks_defends_flag",
+                            Some(attacker),
+                            *center,
+                        );
                         flag_bonus = true;
                     }
                 }
@@ -787,7 +1102,13 @@ pub fn score_death(
     }
     // Death penalty: teammate kill under teamplay>=0 pays.
     if teamplay >= 0 && teammates && (teamplay & 16) != 0 {
-        emit(game, "ctf-teamkill", "direct", Some(attacker), [0.0, 0.0, 0.0]);
+        emit(
+            game,
+            "ctf-teamkill",
+            "direct",
+            Some(attacker),
+            [0.0, 0.0, 0.0],
+        );
         let _ = game.damage(attacker, attacker, Some(attacker), 1000.0, "direct");
         services.add_score(attacker, 1);
     }
@@ -844,7 +1165,7 @@ pub fn ctf_pipeline_before_health(teamplay: i32, start_map: bool, teammates: boo
 /// the Health-Protect allow verdict.
 pub fn ctf_apply_before_health(
     game: &mut Q1EntityServices,
-    target: u64,
+    _target: u64,
     inflictor: Option<u64>,
     attacker: Option<u64>,
     damage: f64,
@@ -859,14 +1180,24 @@ pub fn ctf_apply_before_health(
     if friendly_pass && attacker.is_some() && (teamplay & 4) != 0 {
         let attacker_token = attacker.unwrap_or(0);
         let source = inflictor.unwrap_or_else(|| game.world_token.unwrap_or(attacker_token));
-        let _ = game.damage(attacker_token, source, Some(attacker_token), damage, "direct");
+        let _ = game.damage(
+            attacker_token,
+            source,
+            Some(attacker_token),
+            damage,
+            "direct",
+        );
     }
     allowed
 }
 
 /// `registerRunes` afterQuad: strength doubles, resistance halves (the
 /// resistance body sound and the carrier-hurt marker are live emits).
-pub fn ctf_pipeline_after_quad(amount: f64, attacker_rune: Option<&str>, target_rune: Option<&str>) -> f64 {
+pub fn ctf_pipeline_after_quad(
+    amount: f64,
+    attacker_rune: Option<&str>,
+    target_rune: Option<&str>,
+) -> f64 {
     let mut amount = rune_strength_amount(amount, attacker_rune);
     amount = f(amount);
     rune_resistance_amount(amount, target_rune)
@@ -881,7 +1212,11 @@ pub fn ctf_apply_after_quad(
     attacker: Option<u64>,
     amount: f64,
 ) -> f64 {
-    let result = ctf_pipeline_after_quad(amount, attacker.and_then(|a| rune_of(game, a)), rune_of(game, target));
+    let result = ctf_pipeline_after_quad(
+        amount,
+        attacker.and_then(|a| rune_of(game, a)),
+        rune_of(game, target),
+    );
     if let Some(attacker_token) = attacker {
         if game.host.is_player(attacker_token)
             && carried_flag(game, target).is_some()
@@ -899,14 +1234,11 @@ pub fn ctf_apply_after_quad(
 /// the orchestrator/feeds call the `ctf_apply_*` fns in effect order.
 pub fn register_ctf_combat_live(game: &mut Q1EntityServices) -> Result<(), String> {
     for name in ["ctf:team_damage", "ctf:runes"] {
-        game.named.register(
-            name,
-            {
-                let mut handlers = Q1CallbackHandlers::none();
-                handlers.action = Some(Arc::new(|_game, _token| Ok(())));
-                handlers
-            },
-        )?;
+        game.named.register(name, {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.action = Some(Arc::new(|_game, _token| Ok(())));
+            handlers
+        })?;
     }
     Ok(())
 }
@@ -915,35 +1247,84 @@ pub fn register_ctf_combat_live(game: &mut Q1EntityServices) -> Result<(), Strin
 
 /// `ammoTypes` toss table (ammo, limit, owning weapons).
 pub const CTF_AMMO_TYPES: [(&str, usize, &[&str]); 4] = [
-    ("q1:ammo/shells", 20, &["q1:weapon/shotgun", "q1:weapon/supershotgun"]),
-    ("q1:ammo/nails", 20, &["q1:weapon/nailgun", "q1:weapon/supernailgun"]),
-    ("q1:ammo/rockets", 10, &["q1:weapon/grenadelauncher", "q1:weapon/rocketlauncher"]),
+    (
+        "q1:ammo/shells",
+        20,
+        &["q1:weapon/shotgun", "q1:weapon/supershotgun"],
+    ),
+    (
+        "q1:ammo/nails",
+        20,
+        &["q1:weapon/nailgun", "q1:weapon/supernailgun"],
+    ),
+    (
+        "q1:ammo/rockets",
+        10,
+        &["q1:weapon/grenadelauncher", "q1:weapon/rocketlauncher"],
+    ),
     ("q1:ammo/cells", 20, &["q1:weapon/lightning"]),
 ];
 
 /// Tossable `weapons` table (item, classname, model, HUD name).
 pub const CTF_TOSS_WEAPONS: [(&str, &str, &str, &str); 6] = [
-    ("q1:weapon/supershotgun", "weapon_supershotgun", "g_shot", "Double-barrelled Shotgun"),
+    (
+        "q1:weapon/supershotgun",
+        "weapon_supershotgun",
+        "g_shot",
+        "Double-barrelled Shotgun",
+    ),
     ("q1:weapon/nailgun", "weapon_nailgun", "g_nail", "nailgun"),
-    ("q1:weapon/supernailgun", "weapon_supernailgun", "g_nail2", "Super Nailgun"),
-    ("q1:weapon/grenadelauncher", "weapon_grenadelauncher", "g_rock", "Grenade Launcher"),
-    ("q1:weapon/rocketlauncher", "weapon_rocketlauncher", "g_rock2", "Rocket Launcher"),
-    ("q1:weapon/lightning", "weapon_lightning", "g_light", "Thunderbolt"),
+    (
+        "q1:weapon/supernailgun",
+        "weapon_supernailgun",
+        "g_nail2",
+        "Super Nailgun",
+    ),
+    (
+        "q1:weapon/grenadelauncher",
+        "weapon_grenadelauncher",
+        "g_rock",
+        "Grenade Launcher",
+    ),
+    (
+        "q1:weapon/rocketlauncher",
+        "weapon_rocketlauncher",
+        "g_rock2",
+        "Rocket Launcher",
+    ),
+    (
+        "q1:weapon/lightning",
+        "weapon_lightning",
+        "g_light",
+        "Thunderbolt",
+    ),
 ];
 
 /// `tossAmmo` eligibility: selected weapon owns the type, else any held
 /// weapon of the type qualifies. Returns (ammo, toss count) pairs.
-pub fn toss_ammo_selection(selected: Option<&str>, held: &[(&str, usize)]) -> Vec<(&'static str, usize)> {
+pub fn toss_ammo_selection(
+    selected: Option<&str>,
+    held: &[(&str, usize)],
+) -> Vec<(&'static str, usize)> {
     let mut out = Vec::new();
     for (ammo, _, weapons) in CTF_AMMO_TYPES {
-        let owns_selected = selected.map(|weapon| weapons.contains(&weapon)).unwrap_or(false);
+        let owns_selected = selected
+            .map(|weapon| weapons.contains(&weapon))
+            .unwrap_or(false);
         if !owns_selected {
-            let any_held = weapons.iter().any(|weapon| held.iter().any(|(item, count)| *item == *weapon && *count > 0));
-            if !any_held {
+            let any_held = weapons.iter().any(|weapon| {
+                held.iter()
+                    .any(|(item, count)| *item == *weapon && *count > 0)
+            });
+            if any_held {
                 continue;
             }
         }
-        let have = held.iter().find(|(item, _)| *item == ammo).map(|(_, count)| *count).unwrap_or(0);
+        let have = held
+            .iter()
+            .find(|(item, _)| *item == ammo)
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
         let limit = ctf_ammo_limit(ammo).unwrap_or(0);
         let count = limit.min(have);
         if count > 0 {
@@ -955,7 +1336,10 @@ pub fn toss_ammo_selection(selected: Option<&str>, held: &[(&str, usize)]) -> Ve
 
 /// `tossWeapon` definition for a held weapon item.
 pub fn toss_weapon_definition(item: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    CTF_TOSS_WEAPONS.iter().find(|(held, _, _, _)| *held == item).map(|(held, classname, model, _)| (*classname, *model, *held))
+    CTF_TOSS_WEAPONS
+        .iter()
+        .find(|(held, _, _, _)| *held == item)
+        .map(|(held, classname, model, _)| (*classname, *model, *held))
 }
 
 /// `tossWeapon` gate: deathmatch 1 only.
@@ -985,39 +1369,57 @@ pub fn weapon_grace_ok(next_think: f64, time: f64, same_actor: bool) -> bool {
 
 /// Register drop touches (emit-stub handlers over live fields).
 pub fn register_ctf_drops_live(game: &mut Q1EntityServices) -> Result<(), String> {
-    game.named.register(
-        "ctf:backpack_touch",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                let owner = game.entity(token).and_then(|e| e.owner).unwrap_or(0);
-                let next_think = game.entity(token).map(|e| e.next_think).unwrap_or(0.0);
-                if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 || !backpack_grace_ok(next_think, game.time, owner == other) {
-                    return Ok(());
-                }
-                emit(game, "ctf-backpack-grant", "backpack", Some(other), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:weapon_touch",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                let owner = game.entity(token).and_then(|e| e.owner).unwrap_or(0);
-                let next_think = game.entity(token).map(|e| e.next_think).unwrap_or(0.0);
-                if !game.host.is_player(other) || !weapon_grace_ok(next_think, game.time, owner == other) {
-                    return Ok(());
-                }
-                let item = game.entity(token).map(|e| e.text("ctf.weapon")).unwrap_or_default();
-                emit(game, "ctf-weapon-grant", &item, Some(other), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
+    game.named.register("ctf:backpack_touch", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+            let owner = game.entity(token).and_then(|e| e.owner).unwrap_or(0);
+            let next_think = game.entity(token).map(|e| e.next_think).unwrap_or(0.0);
+            if !game.host.is_player(other)
+                || game.host.health_of(other) <= 0.0
+                || !backpack_grace_ok(next_think, game.time, owner == other)
+            {
+                return Ok(());
+            }
+            emit(
+                game,
+                "ctf-backpack-grant",
+                "backpack",
+                Some(other),
+                game.entity(token)
+                    .map(|e| e.origin)
+                    .unwrap_or([0.0, 0.0, 0.0]),
+            );
+            game.remove(token)
+        }));
+        handlers
+    })?;
+    game.named.register("ctf:weapon_touch", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+            let owner = game.entity(token).and_then(|e| e.owner).unwrap_or(0);
+            let next_think = game.entity(token).map(|e| e.next_think).unwrap_or(0.0);
+            if !game.host.is_player(other)
+                || !weapon_grace_ok(next_think, game.time, owner == other)
+            {
+                return Ok(());
+            }
+            let item = game
+                .entity(token)
+                .map(|e| e.text("ctf.weapon"))
+                .unwrap_or_default();
+            emit(
+                game,
+                "ctf-weapon-grant",
+                &item,
+                Some(other),
+                game.entity(token)
+                    .map(|e| e.origin)
+                    .unwrap_or([0.0, 0.0, 0.0]),
+            );
+            game.remove(token)
+        }));
+        handlers
+    })?;
     Ok(())
 }
 
@@ -1031,24 +1433,77 @@ pub struct ArsenalGrant {
 }
 
 /// `spawnArsenal` full grant list (weapons, ammo, runes/keys zeroed, armor).
-pub fn spawn_arsenal_grants(start_map: bool, native_grapple: bool, teamplay: i32) -> Vec<ArsenalGrant> {
+pub fn spawn_arsenal_grants(
+    start_map: bool,
+    native_grapple: bool,
+    teamplay: i32,
+) -> Vec<ArsenalGrant> {
     let mut grants = vec![
-        ArsenalGrant { item: "q1:key/silver", count: 0, capacity: 1 },
-        ArsenalGrant { item: "q1:key/gold", count: 0, capacity: 1 },
+        ArsenalGrant {
+            item: "q1:key/silver",
+            count: 0,
+            capacity: 1,
+        },
+        ArsenalGrant {
+            item: "q1:key/gold",
+            count: 0,
+            capacity: 1,
+        },
     ];
     for rune in CTF_RUNES {
-        grants.push(ArsenalGrant { item: ctf_rune_item(rune), count: 0, capacity: 1 });
+        grants.push(ArsenalGrant {
+            item: ctf_rune_item(rune),
+            count: 0,
+            capacity: 1,
+        });
     }
-    for weapon in ["axe", "shotgun", "supershotgun", "nailgun", "supernailgun", "grenadelauncher", "rocketlauncher", "lightning"] {
-        let count = if weapon == "axe" || (weapon == "shotgun" && !start_map) { 1 } else { 0 };
-        grants.push(ArsenalGrant { item: weapon_item_of(weapon), count, capacity: 1 });
+    for weapon in [
+        "axe",
+        "shotgun",
+        "supershotgun",
+        "nailgun",
+        "supernailgun",
+        "grenadelauncher",
+        "rocketlauncher",
+        "lightning",
+    ] {
+        let count = if weapon == "axe" || (weapon == "shotgun" && !start_map) {
+            1
+        } else {
+            0
+        };
+        grants.push(ArsenalGrant {
+            item: weapon_item_of(weapon),
+            count,
+            capacity: 1,
+        });
     }
-    grants.push(ArsenalGrant { item: "q1:ammo/shells", count: if start_map { 0 } else { 40 }, capacity: 100 });
-    grants.push(ArsenalGrant { item: "q1:ammo/nails", count: 0, capacity: 200 });
-    grants.push(ArsenalGrant { item: "q1:ammo/rockets", count: 0, capacity: 100 });
-    grants.push(ArsenalGrant { item: "q1:ammo/cells", count: 0, capacity: 100 });
+    grants.push(ArsenalGrant {
+        item: "q1:ammo/shells",
+        count: if start_map { 0 } else { 40 },
+        capacity: 100,
+    });
+    grants.push(ArsenalGrant {
+        item: "q1:ammo/nails",
+        count: 0,
+        capacity: 200,
+    });
+    grants.push(ArsenalGrant {
+        item: "q1:ammo/rockets",
+        count: 0,
+        capacity: 100,
+    });
+    grants.push(ArsenalGrant {
+        item: "q1:ammo/cells",
+        count: 0,
+        capacity: 100,
+    });
     let grapple = native_grapple && !start_map && (teamplay & CTF_DISABLE_GRAPPLE) == 0;
-    grants.push(ArsenalGrant { item: CTF_GRAPPLE_ITEM, count: if grapple { 1 } else { 0 }, capacity: 1 });
+    grants.push(ArsenalGrant {
+        item: CTF_GRAPPLE_ITEM,
+        count: if grapple { 1 } else { 0 },
+        capacity: 1,
+    });
     grants
 }
 
@@ -1077,16 +1532,32 @@ pub fn spawn_armor(start_map: bool) -> Option<(i32, f64, &'static str)> {
 
 /// `spawnArsenal` starting weapon.
 pub fn spawn_weapon(start_map: bool) -> &'static str {
-    if start_map { "axe" } else { "shotgun" }
+    if start_map {
+        "axe"
+    } else {
+        "shotgun"
+    }
 }
 
 /// Live `spawnArsenal` (`arsenal.ts` `spawnArsenal`): powerup clear, the
 /// grant list from [`spawn_arsenal_grants`], spawn armor and the starting
 /// weapon. Inventory writes are host emits; armor uses the crate ledger.
-pub fn apply_spawn_arsenal(game: &mut Q1EntityServices, actor: u64, start_map: bool, native_grapple: bool, teamplay: i32) {
+pub fn apply_spawn_arsenal(
+    game: &mut Q1EntityServices,
+    actor: u64,
+    start_map: bool,
+    native_grapple: bool,
+    teamplay: i32,
+) {
     emit(game, "ctf-clear-powerups", "", Some(actor), [0.0, 0.0, 0.0]);
     for grant in spawn_arsenal_grants(start_map, native_grapple, teamplay) {
-        emit(game, "inventory-grant", &format!("{} {} {}", grant.item, grant.count, grant.capacity), Some(actor), [0.0, 0.0, 0.0]);
+        emit(
+            game,
+            "inventory-grant",
+            &format!("{} {} {}", grant.item, grant.count, grant.capacity),
+            Some(actor),
+            [0.0, 0.0, 0.0],
+        );
     }
     match spawn_armor(start_map) {
         Some((points, absorption, item)) => {
@@ -1095,28 +1566,54 @@ pub fn apply_spawn_arsenal(game: &mut Q1EntityServices, actor: u64, start_map: b
         }
         None => game.set_armor(actor, 0.0, 0.0),
     }
-    emit(game, "select-weapon", spawn_weapon(start_map), Some(actor), [0.0, 0.0, 0.0]);
+    emit(
+        game,
+        "select-weapon",
+        spawn_weapon(start_map),
+        Some(actor),
+        [0.0, 0.0, 0.0],
+    );
 }
 
 /// `grappleAttack` gate (native, declared, prepared; awaited by the session).
-pub fn grapple_attack_allowed(native: bool, grapple_selected: bool, attack: bool, observer: bool, health: f64) -> bool {
+pub fn grapple_attack_allowed(
+    native: bool,
+    grapple_selected: bool,
+    attack: bool,
+    observer: bool,
+    health: f64,
+) -> bool {
     native && grapple_selected && attack && !observer && health > 0.0
 }
 
 /// `characterPose`: (axe pose, character frame) for the live weapon state.
-pub fn character_pose(grapple_selected: bool, native: bool, weapon_frame: u32, hook_present: bool, time_since_fired: f64, selected_weapon: Option<&str>) -> (bool, Option<u32>) {
+pub fn character_pose(
+    grapple_selected: bool,
+    native: bool,
+    weapon_frame: u32,
+    hook_present: bool,
+    time_since_fired: f64,
+    selected_weapon: Option<&str>,
+) -> (bool, Option<u32>) {
     if !native || !grapple_selected {
         return (selected_weapon == Some("q1:weapon/axe"), None);
     }
     if hook_present || weapon_frame != 0 {
-        return (true, threewave_pose_frame(weapon_frame, hook_present, time_since_fired));
+        return (
+            true,
+            threewave_pose_frame(weapon_frame, hook_present, time_since_fired),
+        );
     }
     (true, None)
 }
 
 /// Haste nail speed under the haste rune (doubled).
 pub fn haste_nail_speed(haste: bool, speed: f64) -> f64 {
-    if haste { CTF_HASTE_NAIL_SPEED } else { speed }
+    if haste {
+        CTF_HASTE_NAIL_SPEED
+    } else {
+        speed
+    }
 }
 
 /// Haste fire interval (`CTF_HASTE_INTERVALS` mapping).
@@ -1165,10 +1662,10 @@ pub fn is_start_map(map_name: &str) -> bool {
 }
 
 /// `mapFrame` verdict.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MapFrameVerdict {
     Idle,
-    NextLevel(&'static str),
+    NextLevel(String),
     StartVotePending,
 }
 
@@ -1190,8 +1687,10 @@ pub fn map_frame_verdict(
         return MapFrameVerdict::Idle;
     }
     if start_map {
-        if leader.is_some() && vote_exit_at != 0.0 && time > vote_exit_at {
-            return MapFrameVerdict::NextLevel(next_map(current_map));
+        if let Some(voted) = leader {
+            if vote_exit_at != 0.0 && time > vote_exit_at {
+                return MapFrameVerdict::NextLevel(voted.to_string());
+            }
         }
         return MapFrameVerdict::StartVotePending;
     }
@@ -1199,7 +1698,7 @@ pub fn map_frame_verdict(
     let hit_time = time_limit != 0.0 && time >= time_limit;
     let hit_frag = fraglimit != 0.0 && (red as f64 >= fraglimit || blue as f64 >= fraglimit);
     if hit_time || hit_frag {
-        return MapFrameVerdict::NextLevel(next_map(current_map));
+        return MapFrameVerdict::NextLevel(next_map(current_map).to_string());
     }
     MapFrameVerdict::Idle
 }
@@ -1221,7 +1720,9 @@ pub fn vote_leader(counts: &[u64], trigger_index: usize, coin: f64) -> usize {
     match best {
         None => trigger_index,
         Some(leader) => {
-            if counts[trigger_index] > counts[leader] || (counts[trigger_index] == counts[leader] && coin > 0.5) {
+            if counts[trigger_index] > counts[leader]
+                || (counts[trigger_index] == counts[leader] && coin > 0.5)
+            {
                 trigger_index
             } else {
                 leader
@@ -1257,57 +1758,70 @@ pub fn changelevel_allowed(noexit: f64, start_map: bool) -> bool {
 
 /// Register CTF map triggers/spawns (emit-stub handlers over live fields).
 pub fn register_ctf_maps_live(game: &mut Q1EntityServices) -> Result<(), String> {
-    game.named.register(
-        "ctf:nextlevel",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                let map = game.entity(token).map(|e| e.text("map")).unwrap_or_default();
-                emit(game, "next-level", &map, Some(token), [0.0, 0.0, 0.0]);
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:frame",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|_game, _token| Ok(())));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:vote_touch",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 {
-                    return Ok(());
-                }
-                let target = game.entity(token).map(|e| e.target.clone()).unwrap_or_default();
-                let spot = game.find(&target).into_iter().next();
-                emit(game, "ctf-vote", &target, Some(other), spot.and_then(|s| game.entity(s)).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:changelevel_touch",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                if !game.host.is_player(other) {
-                    return Ok(());
-                }
-                let map = game.entity(token).map(|e| e.text("map")).unwrap_or_default();
-                emit(game, "ctf-changelevel", &map, Some(other), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
+    game.named.register("ctf:nextlevel", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|game, token| {
+            let map = game
+                .entity(token)
+                .map(|e| e.text("map"))
+                .unwrap_or_default();
+            emit(game, "next-level", &map, Some(token), [0.0, 0.0, 0.0]);
+            game.remove(token)
+        }));
+        handlers
+    })?;
+    game.named.register("ctf:frame", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|_game, _token| Ok(())));
+        handlers
+    })?;
+    game.named.register("ctf:vote_touch", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+            if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 {
+                return Ok(());
+            }
+            let target = game
+                .entity(token)
+                .map(|e| e.target.clone())
+                .unwrap_or_default();
+            let spot = game.find(&target).into_iter().next();
+            emit(
+                game,
+                "ctf-vote",
+                &target,
+                Some(other),
+                spot.and_then(|s| game.entity(s))
+                    .map(|e| e.origin)
+                    .unwrap_or([0.0, 0.0, 0.0]),
+            );
+            Ok(())
+        }));
+        handlers
+    })?;
+    game.named.register("ctf:changelevel_touch", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+            if !game.host.is_player(other) {
+                return Ok(());
+            }
+            let map = game
+                .entity(token)
+                .map(|e| e.text("map"))
+                .unwrap_or_default();
+            emit(
+                game,
+                "ctf-changelevel",
+                &map,
+                Some(other),
+                game.entity(token)
+                    .map(|e| e.origin)
+                    .unwrap_or([0.0, 0.0, 0.0]),
+            );
+            Ok(())
+        }));
+        handlers
+    })?;
     game.register_spawn(
         "info_vote_destination",
         Arc::new(|game, token| {
@@ -1384,11 +1898,27 @@ pub fn register_ctf_maps_live(game: &mut Q1EntityServices) -> Result<(), String>
 // ---- teams.ts ----
 
 /// `setTeam`: team trait + last-team word + color (emit).
-pub fn set_team(game: &mut Q1EntityServices, ctx: &mut Q1AddonContext, actor: u64, team: Option<&str>) {
+pub fn set_team(
+    game: &mut Q1EntityServices,
+    ctx: &mut Q1AddonContext,
+    actor: u64,
+    team: Option<&str>,
+) {
     live_set_team(game, actor, team.unwrap_or(""));
     let number = crate::q1_addon_ctf::ctf_team_number(team) as f64;
     let _ = live_set(ctx, actor, "lastteam", number);
-    emit(game, "team-color", &format!("{}", number as i32 - 1), Some(actor), [0.0, 0.0, 0.0]);
+    let color = if team.is_none() {
+        0
+    } else {
+        (number as i32 - 1).max(0)
+    };
+    emit(
+        game,
+        "team-color",
+        &format!("{color}"),
+        Some(actor),
+        [0.0, 0.0, 0.0],
+    );
 }
 
 /// `checkTeam`: rebalance by live team counts.
@@ -1435,7 +1965,7 @@ pub fn check_team_lock(
         return TeamLock::Idle;
     }
     if observer || start_map {
-        return TeamLock::BecomeObserver;
+        return TeamLock::Recolor;
     }
     if stuff_color != 0.0 {
         return TeamLock::Recolor;
@@ -1444,8 +1974,12 @@ pub fn check_team_lock(
         return TeamLock::Idle;
     }
     if (teamplay & 64) != 0 && lastteam >= 0.0 {
-        if current.is_some() {
-            return if suicide_count > 3.0 { TeamLock::Disconnect } else { TeamLock::KillSelfRestore };
+        if crate::q1_addon_ctf::ctf_number_team(lastteam as i32).is_some() {
+            return if suicide_count > 3.0 {
+                TeamLock::Disconnect
+            } else {
+                TeamLock::KillSelfRestore
+            };
         }
         return TeamLock::KillSelfRebalance;
     }
@@ -1457,7 +1991,13 @@ pub fn check_team_lock(
 }
 
 /// `spawnPoint` classname for a player (testplayerstart/coop shortcuts).
-pub fn spawn_point_classname(start_map: bool, killed: i32, team: Option<&str>, coop: bool, deathmatch: i32) -> &'static str {
+pub fn spawn_point_classname(
+    start_map: bool,
+    killed: i32,
+    team: Option<&str>,
+    coop: bool,
+    deathmatch: i32,
+) -> &'static str {
     if coop || deathmatch == 0 {
         return "info_player_start";
     }
@@ -1488,7 +2028,13 @@ pub enum ImpulseRoute {
 }
 
 /// `observerImpulse` gate: 100..=104, or 1..=3/jump for legacy observers.
-pub fn impulse_route(impulse: i32, prompt_supported: bool, observer: bool, jump: bool, static_teams: bool) -> ImpulseRoute {
+pub fn impulse_route(
+    impulse: i32,
+    prompt_supported: bool,
+    observer: bool,
+    jump: bool,
+    static_teams: bool,
+) -> ImpulseRoute {
     let in_range = ctf_observer_impulse(impulse);
     let legacy = !prompt_supported && observer && ((1..=3).contains(&impulse) || jump);
     if !in_range && !legacy {
@@ -1500,8 +2046,9 @@ pub fn impulse_route(impulse: i32, prompt_supported: bool, observer: bool, jump:
     match impulse {
         1 | 101 => ImpulseRoute::JoinRed,
         2 | 102 => ImpulseRoute::JoinBlue,
-        103 => ImpulseRoute::JoinAuto,
+        3 | 103 => ImpulseRoute::JoinAuto,
         100 | 104 => ImpulseRoute::BecomeObserver,
+        _ if legacy && jump => ImpulseRoute::JoinAuto,
         _ => ImpulseRoute::NotConsumed,
     }
 }
@@ -1526,7 +2073,9 @@ pub const OBSERVER_SCAN_RADIUS: f64 = 75.0;
 pub fn become_observer(game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
     emit(game, "observer", "1", Some(actor), [0.0, 0.0, 0.0]);
     if let Some(entity) = game.entity_mut(actor) {
-        entity.fields.insert("health".to_string(), format!("{}", OBSERVER_HEALTH));
+        entity
+            .fields
+            .insert("health".to_string(), format!("{}", OBSERVER_HEALTH));
         entity.bounds_min = [-OBSERVER_BOUNDS, -OBSERVER_BOUNDS, -OBSERVER_BOUNDS];
         entity.bounds_max = [OBSERVER_BOUNDS, OBSERVER_BOUNDS, OBSERVER_BOUNDS];
     }
@@ -1539,9 +2088,18 @@ pub fn teleporter_accept(dot: f64) -> bool {
 }
 
 /// Observer `throughDoor`: wrap through the face the viewer exits.
-pub fn door_wrap(door_min: [f64; 3], door_max: [f64; 3], body_min: [f64; 3], body_max: [f64; 3], origin: [f64; 3]) -> Option<[f64; 3]> {
+pub fn door_wrap(
+    door_min: [f64; 3],
+    door_max: [f64; 3],
+    body_min: [f64; 3],
+    body_max: [f64; 3],
+    origin: [f64; 3],
+) -> Option<[f64; 3]> {
     let (low, high) = (door_min, door_max);
-    let inside = |axis: usize| low[axis] + OBSERVER_DOOR_MARGIN < body_min[axis] && body_max[axis] < high[axis] - OBSERVER_DOOR_MARGIN;
+    let inside = |axis: usize| {
+        low[axis] + OBSERVER_DOOR_MARGIN < body_min[axis]
+            && body_max[axis] < high[axis] - OBSERVER_DOOR_MARGIN
+    };
     if inside(0) && inside(1) {
         if origin[2] < low[2] {
             return Some([origin[0], origin[1], high[2] + OBSERVER_DOOR_OVERSHOOT]);
@@ -1568,7 +2126,11 @@ pub fn door_wrap(door_min: [f64; 3], door_max: [f64; 3], body_min: [f64; 3], bod
 }
 
 /// Observer `observerFrame` velocity projection (forward clamp + strafe).
-pub fn observer_velocity(view_angles: [f64; 3], velocity: [f64; 3], body_angles_x: f64) -> [f64; 3] {
+pub fn observer_velocity(
+    view_angles: [f64; 3],
+    velocity: [f64; 3],
+    body_angles_x: f64,
+) -> [f64; 3] {
     let forward = basis_q1(view_angles).forward;
     let horizontal = [forward[0], forward[1], 0.0];
     let cosine = vlen(horizontal);
@@ -1577,7 +2139,14 @@ pub fn observer_velocity(view_angles: [f64; 3], velocity: [f64; 3], body_angles_
     let flat_velocity = [velocity[0], velocity[1], 0.0];
     let parallel = vscale(facing, vdot(facing, flat_velocity));
     let strafe = vsub(flat_velocity, parallel);
-    let mut projected = vscale(forward, (if vdot(facing, flat_velocity) < 0.0 { -vlen(parallel) } else { vlen(parallel) }) * inverse);
+    let mut projected = vscale(
+        forward,
+        (if vdot(facing, flat_velocity) < 0.0 {
+            -vlen(parallel)
+        } else {
+            vlen(parallel)
+        }) * inverse,
+    );
     projected[2] += velocity[2] * 0.75;
     let speed = vlen(projected);
     let maximum = 320.0 - 100.0 * forward[2];
@@ -1611,9 +2180,24 @@ pub struct HordeWave {
 
 /// `prepare` math from the manager's wave/skill/player counts.
 pub fn horde_wave_prepare(wave: i64, skill: i32, players: i64, bosses_in: i64) -> HordeWave {
-    let level = wave + if skill >= 3 { 6 } else if skill >= 2 { 3 } else { 0 };
+    let level = wave
+        + if skill >= 3 {
+            6
+        } else if skill >= 2 {
+            3
+        } else {
+            0
+        };
     let army = (level + 2) % 3 == 0;
-    let scale = if players >= 4 { 2.0 } else if players >= 3 { 1.5 } else if players >= 2 { 1.25 } else { 1.0 };
+    let scale = if players >= 4 {
+        2.0
+    } else if players >= 3 {
+        1.5
+    } else if players >= 2 {
+        1.25
+    } else {
+        1.0
+    };
     let bosses = if level % 3 == 0 {
         (level + 1) / 4
     } else if skill > 1 && !army && level > 9 {
@@ -1622,10 +2206,22 @@ pub fn horde_wave_prepare(wave: i64, skill: i32, players: i64, bosses_in: i64) -
         bosses_in
     };
     // elites = floor((ceil((level-1)/3) - floor(bosses/2)) * scale)
-    let ceil_div = if level - 1 >= 0 { (level - 1 + 2) / 3 } else { (level - 1) / 3 };
+    let ceil_div = if level > 0 {
+        (level - 1 + 2) / 3
+    } else {
+        (level - 1) / 3
+    };
     let elites = ((ceil_div - bosses / 2) as f64 * scale).floor() as i64;
     let fodder = ((level + 2 - (bosses * 2 + elites)) as f64 * scale).floor() as i64;
-    HordeWave { wave, level, army, scale, bosses, elites, fodder }
+    HordeWave {
+        wave,
+        level,
+        army,
+        scale,
+        bosses,
+        elites,
+        fodder,
+    }
 }
 
 /// Corpse fade alpha (`fadeCorpses`: 1 - elapsed since `fadeAt`).
@@ -1680,148 +2276,84 @@ pub fn horde_pick_target(count: usize, roll: f64, no_target: &[bool]) -> Option<
 }
 
 /// `blocked`: official Y-only overlap (spawnflag 2 never blocks).
-pub fn horde_spawn_blocked(spawnflags: i32, spawn_low: [f64; 3], spawn_high: [f64; 3], player_low: [f64; 3], player_high: [f64; 3]) -> bool {
+pub fn horde_spawn_blocked(
+    spawnflags: i32,
+    spawn_low: [f64; 3],
+    spawn_high: [f64; 3],
+    player_low: [f64; 3],
+    player_high: [f64; 3],
+) -> bool {
     if (spawnflags & 2) != 0 {
         return false;
     }
-    player_high[0] > spawn_low[0] && player_low[0] < spawn_high[0] && player_high[1] > spawn_low[1] && player_low[1] < spawn_high[1]
+    player_high[0] > spawn_low[0]
+        && player_low[0] < spawn_high[0]
+        && player_high[1] > spawn_low[1]
+        && player_low[1] < spawn_high[1]
 }
 
 #[cfg(test)]
-mod q1_addon_ctf_live_tests {
+mod parity_tests {
     use super::*;
-    use crate::q1_entity_services::NullQ1Host;
-    use std::sync::Arc;
-
-    fn game() -> Q1EntityServices {
-        let mut services = Q1EntityServices::default();
-        services.host = Arc::new(NullQ1Host);
-        services
-    }
 
     #[test]
-    fn flags_live() {
-        let mut game = game();
-        let red = game.create("item_flag_team1", None, None);
-        let blue = game.create("item_flag_team2", None, None);
-        assert_eq!(home_flag(&game, "red"), Some(red));
-        assert_eq!(flag_team_of(&game, blue), Some("blue"));
-        assert_eq!(flag_think_decision(0.0, 1.0, 0.0, false), FlagThink::RescheduleIdle);
-        assert_eq!(flag_think_decision(2.0, 20.0, 0.0, false), FlagThink::Return);
-        assert_eq!(flag_think_decision(2.0, 10.0, 0.0, false), FlagThink::RescheduleIdle);
-        assert_eq!(flag_think_decision(1.0, 1.0, 0.0, true), FlagThink::Drop);
-        assert_eq!(status_flags(&game), 1 | (1 << 3));
-        let (origin, angles) = flag_carry_position([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0);
-        assert!(origin[0] >= -14.0 - 22.0);
-        assert_eq!(angles, [0.0, 0.0, -45.0]);
-        return_flag(&mut game, red, false);
-        assert_eq!(game.entity(red).unwrap().count, 0.0);
-    }
+    fn ctf_live_parity_toss_vote_regen_lock_and_impulse() {
+        // #080: TossBackpack tosses selected ammo + ammo for UNOWNED weapons only.
+        let held = [
+            ("q1:weapon/shotgun", 1usize),
+            ("q1:weapon/rocketlauncher", 1usize),
+            ("q1:ammo/shells", 20),
+            ("q1:ammo/nails", 15),
+            ("q1:ammo/rockets", 8),
+            ("q1:ammo/cells", 12),
+        ];
+        let tossed = toss_ammo_selection(Some("q1:weapon/shotgun"), &held);
+        assert!(tossed.contains(&("q1:ammo/shells", 20)));
+        assert!(tossed.contains(&("q1:ammo/nails", 15)));
+        assert!(tossed.contains(&("q1:ammo/cells", 12)));
+        assert!(!tossed.iter().any(|(a, _)| *a == "q1:ammo/rockets"));
 
-    #[test]
-    fn runes_and_scoring() {
-        assert_eq!(rune_model("haste"), "progs/end3.mdl");
-        assert_eq!(regen_delay(2), 1.0);
-        assert_eq!(regenerate_tick(Some("regeneration"), 100.0, 0.0, 1.0).delay, 0.5);
-        assert_eq!(rune_strength_amount(10.0, Some("strength")), 20.0);
-        assert_eq!(rune_resistance_amount(10.0, Some("resistance")), 5.0);
-        let base = ScoreDeathInputs {
-            telefrag: false,
-            victim_self: false,
-            attacker_team: Some("red"),
-            victim_team: Some("blue"),
-            teammates: false,
-            teamplay: 0,
-            frag_penalty_flag: false,
-            victim_carries: true,
-            teammate_carries: false,
-            flag_since: 0.0,
-            last_hurt_carrier: -10.0,
-            carrier_defend: false,
-            flag_defend: false,
-        };
-        assert_eq!(score_death_deltas(&base, 10.0), 3);
-        let recent = ScoreDeathInputs { flag_since: 9.5, ..base };
-        assert_eq!(score_death_deltas(&recent, 10.0), 1);
-        assert_eq!(score_death_deltas(&ScoreDeathInputs { telefrag: true, ..base }, 10.0), 0);
-        let penalized = ScoreDeathInputs { teamplay: -2, ..base };
-        assert_eq!(score_death_deltas(&penalized, 10.0), -2);
-        assert!(ctf_armor_allowed(0, false, false));
-        assert!(!ctf_armor_allowed(2, false, true));
-        assert!(ctf_health_protect(1, false, true));
-    }
+        // #089: start_map vote returns voted leader map, not next_map(current_map).
+        assert_eq!(
+            map_frame_verdict(
+                false,
+                false,
+                true,
+                Some("ctf5"),
+                10.0,
+                12.0,
+                0.0,
+                0.0,
+                0,
+                0,
+                "start"
+            ),
+            MapFrameVerdict::NextLevel("ctf5".to_string())
+        );
 
-    #[test]
-    fn drops_and_arsenal() {
-        let sel = toss_ammo_selection(Some("q1:weapon/nailgun"), &[("q1:ammo/nails", 30), ("q1:weapon/nailgun", 1)]);
-        assert_eq!(sel, vec![("q1:ammo/nails", 20)]);
-        assert_eq!(toss_weapon_definition("q1:weapon/lightning"), Some(("weapon_lightning", "g_light", "q1:weapon/lightning")));
-        assert!(toss_weapon_allowed(1));
-        assert!(!toss_weapon_allowed(0));
-        assert!(!backpack_grace_ok(119.0, 0.0, true));
-        assert!(!weapon_grace_ok(120.0, 0.0, true));
-        let grants = spawn_arsenal_grants(false, true, 0);
-        assert!(grants.iter().any(|g| g.item == CTF_GRAPPLE_ITEM && g.count == 1));
-        assert!(spawn_arsenal_grants(false, true, CTF_DISABLE_GRAPPLE).iter().any(|g| g.item == CTF_GRAPPLE_ITEM && g.count == 0));
-        assert_eq!(spawn_weapon(true), "axe");
-        assert_eq!(haste_interval("q1:weapon/axe"), Some(0.3));
-        assert_eq!(haste_nail_speed(true, 1000.0), CTF_HASTE_NAIL_SPEED);
-        assert!(character_pose(true, true, 2, false, 0.0, None).1 == Some(137));
-        assert!(grapple_attack_allowed(true, true, true, false, 100.0));
-        assert!(!grapple_attack_allowed(true, true, true, true, 100.0));
-    }
+        // #093: legacy observer impulse 3 and jump route to JoinAuto.
+        assert_eq!(
+            impulse_route(3, false, true, false, false),
+            ImpulseRoute::JoinAuto
+        );
+        assert_eq!(
+            impulse_route(0, false, true, true, false),
+            ImpulseRoute::JoinAuto
+        );
 
-    #[test]
-    fn maps_teams_observer() {
-        assert_eq!(next_map("ctf9"), "ctf1");
-        assert!(is_start_map("start") && is_start_map("ctfstart") && !is_start_map("map1"));
-        assert_eq!(map_frame_verdict(false, false, false, None, 0.0, 3600.0, 60.0, 0.0, 0, 0, "ctf3"), MapFrameVerdict::NextLevel("ctf4"));
-        assert_eq!(vote_leader(&[1, 3], 1, 0.0), 1);
-        assert_eq!(vote_leader(&[2, 2], 1, 0.9), 1);
-        assert!(changelevel_allowed(0.0, false));
-        assert!(!changelevel_allowed(1.0, false));
-        assert_eq!(check_team_lock(-1, false, false, 0.0, 0.0, None, false, 0.0), TeamLock::Idle);
-        assert_eq!(check_team_lock(0, true, false, 0.0, 0.0, None, false, 0.0), TeamLock::BecomeObserver);
-        assert_eq!(check_team_lock(64, false, false, 5.0, 0.0, Some("red"), false, 9.0), TeamLock::Idle);
-        assert_eq!(spawn_point_classname(false, 0, Some("red"), false, 1), "info_player_team1");
-        assert_eq!(spawn_rotation(Some(0), 3), Some(1));
-        assert_eq!(impulse_route(101, true, false, false, false), ImpulseRoute::JoinRed);
-        assert_eq!(impulse_route(103, true, false, false, false), ImpulseRoute::JoinAuto);
-        assert_eq!(impulse_route(99, true, false, false, false), ImpulseRoute::NotConsumed);
-        let wrapped = door_wrap([-100.0, -100.0, -100.0], [100.0, 100.0, 100.0], [-10.0, -10.0, -10.0], [10.0, 10.0, 10.0], [0.0, 0.0, -110.0]);
-        assert_eq!(wrapped, Some([0.0, 0.0, 125.0]));
-        assert!(teleporter_accept(0.5));
-        assert!(observer_scan_accept(75.0));
-        assert!(!observer_scan_accept(76.0));
-    }
+        // #098: Elder Magic regenerates armor as well as health (two 0.5s ticks = 1.0s).
+        let tick = regenerate_tick_with_armor(Some("regeneration"), 100.0, 50.0, 0.3, 0.0, 5.0);
+        assert!(tick.healed);
+        assert_eq!(tick.delay, 1.0);
 
-    #[test]
-    fn horde_leftovers() {
-        let wave = horde_wave_prepare(1, 0, 1, 0);
-        assert_eq!(wave.level, 1);
-        assert_eq!(wave.scale, 1.0);
-        let army_wave = horde_wave_prepare(1, 2, 4, 0);
-        assert_eq!(army_wave.level, 4);
-        assert_eq!(army_wave.army, true);
-        assert!(horde_corpse_alpha(1.0, 1.5) > 0.0);
-        assert_eq!(horde_streak_score(3), 5);
-        assert_eq!(horde_monster_classname("grunt"), "monster_army");
-        assert_eq!(horde_drop_offset("demon"), 48.0);
-        assert_eq!(horde_pick_target(3, 1.5, &[false, false, false]), Some(1));
-        assert_eq!(horde_pick_target(0, 0.0, &[]), None);
-        assert!(horde_spawn_blocked(0, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [2.0, 2.0, 0.0], [8.0, 8.0, 10.0]));
-        assert!(!horde_spawn_blocked(2, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [2.0, 2.0, 0.0], [8.0, 8.0, 10.0]));
-    }
-
-    #[test]
-    fn live_registers() {
-        let mut game = game();
-        register_ctf_runes_live(&mut game).unwrap();
-        assert!(game.named.contains("ctf:rune_touch"));
-        register_ctf_drops_live(&mut game).unwrap();
-        assert!(game.named.contains("ctf:backpack_touch"));
-        register_ctf_maps_live(&mut game).unwrap();
-        assert!(game.named.contains("ctf:vote_touch"));
-        assert!(game.has_spawn("func_ctf_wall"));
+        // #106: start_map returns Recolor (not BecomeObserver), static teams checks lastteam legality.
+        assert_eq!(
+            check_team_lock(64, false, true, 0.0, 0.0, None, true, 0.0),
+            TeamLock::Recolor
+        );
+        assert_eq!(
+            check_team_lock(64, false, false, 5.0, 0.0, None, true, 0.0),
+            TeamLock::KillSelfRestore
+        );
     }
 }

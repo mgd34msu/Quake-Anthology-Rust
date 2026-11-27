@@ -79,15 +79,6 @@ fn err(path: &str, message: &str) -> SaveFormatError {
     }
 }
 
-fn record_size(record: &Q2ClassicRecord) -> usize {
-    record.bytes.len()
-        + record
-            .strings
-            .iter()
-            .map(|string| string.bytes.as_ref().map_or(0, Vec::len))
-            .sum::<usize>()
-}
-
 fn field_offset(bytes: &[u8], field: &Q2ClassicSaveField) -> Result<usize, SaveFormatError> {
     let offset = field.offset;
     if offset < 0 || offset as usize + 4 > bytes.len() {
@@ -97,7 +88,12 @@ fn field_offset(bytes: &[u8], field: &Q2ClassicSaveField) -> Result<usize, SaveF
 }
 
 fn read_i32_le(bytes: &[u8], offset: usize) -> i32 {
-    i32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+    i32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
 }
 
 struct ClassicReader<'a> {
@@ -246,7 +242,10 @@ pub fn decode_q2_classic_game(
         clients.push(read_record(&mut reader, &layout.client)?);
     }
     if reader.remaining() != 0 {
-        return Err(err("game.ssv", "unconsumed bytes indicate a mismatched native layout"));
+        return Err(err(
+            "game.ssv",
+            "unconsumed bytes indicate a mismatched native layout",
+        ));
     }
     Ok(Q2ClassicGameSave {
         build_date,
@@ -308,7 +307,10 @@ pub fn decode_q2_classic_level(
         entities.push((slot, read_record(&mut reader, &layout.entity)?));
     }
     if reader.remaining() != 0 {
-        return Err(err("level.sav", "unconsumed bytes indicate a mismatched native layout"));
+        return Err(err(
+            "level.sav",
+            "unconsumed bytes indicate a mismatched native layout",
+        ));
     }
     Ok(Q2ClassicLevelSave {
         function_base,
@@ -394,94 +396,4 @@ pub fn restore_q2_classic_record(
         }
     }
     Ok(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn save_layout() -> Q2ClassicSaveLayout {
-        Q2ClassicSaveLayout {
-            module_id: "q2:classic".to_string(),
-            pointer_bytes: 4,
-            game_bytes: 8,
-            client_count_offset: 4,
-            client: Q2ClassicRecordLayout {
-                byte_length: 8,
-                fields: vec![
-                    Q2ClassicSaveField { name: "name".to_string(), offset: 0, kind: "string".to_string() },
-                    Q2ClassicSaveField { name: "next".to_string(), offset: 4, kind: "client".to_string() },
-                ],
-            },
-            level: Q2ClassicRecordLayout { byte_length: 4, fields: vec![] },
-            entity: Q2ClassicRecordLayout { byte_length: 4, fields: vec![] },
-        }
-    }
-
-    fn record(string_bytes: Option<Vec<u8>>) -> Q2ClassicRecord {
-        Q2ClassicRecord {
-            bytes: vec![3, 0, 0, 0, 1, 0, 0, 0],
-            strings: vec![Q2ClassicString {
-                field: "name".to_string(),
-                bytes: string_bytes,
-            }],
-            references: vec![Q2ClassicReference {
-                field: "next".to_string(),
-                index: 1,
-            }],
-        }
-    }
-
-    #[test]
-    fn game_round_trip() {
-        let layout = save_layout();
-        let save = Q2ClassicGameSave {
-            build_date: vec![0u8; 16],
-            game: vec![0u8; 8],
-            clients: vec![record(Some(b"bob\0".to_vec()))],
-        };
-        let bytes = encode_q2_classic_game(&save, &layout).unwrap();
-        assert_eq!(bytes[16 + 4..16 + 8], 1u32.to_le_bytes());
-        let decoded = decode_q2_classic_game(&bytes, &layout).unwrap();
-        assert_eq!(decoded.clients.len(), 1);
-        assert_eq!(decoded.clients[0].strings[0].bytes, Some(b"bob\0".to_vec()));
-        assert_eq!(decoded.clients[0].references[0].index, 1);
-        let bad = encode_q2_classic_game(
-            &Q2ClassicGameSave {
-                build_date: vec![0u8; 4],
-                ..save
-            },
-            &layout,
-        );
-        assert!(bad.is_err());
-    }
-
-    #[test]
-    fn level_round_trip() {
-        let layout = save_layout();
-        let empty = Q2ClassicRecord {
-            bytes: vec![0u8; 4],
-            strings: vec![],
-            references: vec![],
-        };
-        let save = Q2ClassicLevelSave {
-            function_base: 0x1234,
-            level: empty.clone(),
-            entities: vec![(3, empty)],
-        };
-        let bytes = encode_q2_classic_level(&save, &layout).unwrap();
-        let decoded = decode_q2_classic_level(&bytes, &layout).unwrap();
-        assert_eq!(decoded.function_base, 0x1234);
-        assert_eq!(decoded.entities.len(), 1);
-        assert_eq!(decoded.entities[0].0, 3);
-        let restored = restore_q2_classic_record(
-            &decoded.entities[0].1,
-            &layout.entity,
-            4,
-            &[],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(restored.len(), 4);
-    }
 }

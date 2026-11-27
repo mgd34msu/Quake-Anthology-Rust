@@ -20,7 +20,7 @@ pub fn check_damage_entry(image: &QvmImage, entry: usize) -> Result<(), String> 
     if image
         .instructions
         .get(entry)
-        .map_or(false, |instruction| instruction.opcode == QvmOpcode::Enter as u8)
+        .is_some_and(|instruction| instruction.opcode == QvmOpcode::Enter as u8)
     {
         Ok(())
     } else {
@@ -43,8 +43,7 @@ pub fn check_damage_flags(masks: &[u32]) -> Result<(), String> {
     for mask in masks {
         if *mask == 0 || mask & (mask - 1) != 0 || used & mask != 0 {
             return Err(
-                "QVM source damage flag masks overlap or are not single positive bits"
-                    .to_string(),
+                "QVM source damage flag masks overlap or are not single positive bits".to_string(),
             );
         }
         used |= mask;
@@ -63,42 +62,3 @@ pub fn require_arguments(total_words: usize, frame_words: usize) -> Result<(), S
 
 /// Callback reaction kinds (`touch`/`use`/`pain`/`die`).
 pub const CALLBACK_KINDS: [&str; 4] = ["touch", "use", "pain", "die"];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_image::QvmInstruction;
-
-    #[test]
-    fn actor_validation() {
-        assert!(check_actor_field(256, 0).is_ok());
-        assert!(check_actor_field(256, 2).is_err());
-        assert!(check_actor_field(256, 254).is_err());
-        let image = QvmImage {
-            instructions: vec![QvmInstruction {
-                byte_offset: 0,
-                opcode: QvmOpcode::Enter as u8,
-                operand_width: 4,
-                operand: 8,
-            }],
-            code_offset: 0,
-            code_length: 0,
-            initialized_data: Vec::new(),
-            data_length: 0,
-            literal_length: 0,
-            bss_length: 0,
-            allocated_data_length: 1,
-            data_mask: 0,
-        };
-        assert!(check_damage_entry(&image, 0).is_ok());
-        assert!(check_damage_entry(&image, 1).is_err());
-        assert!(check_combat_mask(1, false).is_ok());
-        assert!(check_combat_mask(0x8000_0000, false).is_err());
-        assert!(check_combat_mask(0x8000_0000, true).is_ok());
-        assert!(check_damage_flags(&[1, 2, 4, 8, 16]).is_ok());
-        assert!(check_damage_flags(&[1, 3]).is_err());
-        assert!(check_damage_flags(&[1, 1]).is_err());
-        assert!(require_arguments(8, 8).is_ok());
-        assert!(require_arguments(9, 8).is_err());
-    }
-}

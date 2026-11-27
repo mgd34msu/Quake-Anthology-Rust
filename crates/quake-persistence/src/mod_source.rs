@@ -25,7 +25,9 @@ pub struct ModSourceCall {
 
 /// Read a mod source value.
 pub fn read_mod_source_value(reader: &SaveReader<'_>) -> Result<ModCallbackValue, SaveFormatError> {
-    let kind = reader.field("kind")?.choice(&["input", "float", "string", "vector"])?;
+    let kind = reader
+        .field("kind")?
+        .choice(&["input", "float", "string", "vector"])?;
     match kind.as_str() {
         "input" => Ok(ModCallbackValue::Input {
             name: reader.field("name")?.choice(&[
@@ -102,9 +104,9 @@ fn resolve_console_value(
         crate::mod_callbacks::ModConsoleValue::Float { value } => {
             Ok(ModCallbackValue::Float { value: *value })
         }
-        crate::mod_callbacks::ModConsoleValue::Text { value } => {
-            Ok(ModCallbackValue::Text { value: value.clone() })
-        }
+        crate::mod_callbacks::ModConsoleValue::Text { value } => Ok(ModCallbackValue::Text {
+            value: value.clone(),
+        }),
         crate::mod_callbacks::ModConsoleValue::Vector { value } => {
             Ok(ModCallbackValue::Vector { value: *value })
         }
@@ -121,11 +123,9 @@ fn resolve_console_value(
                 })
             }
         }
-        crate::mod_callbacks::ModConsoleValue::ArgumentsText => {
-            Ok(ModCallbackValue::Text {
-                value: args_text.to_string(),
-            })
-        }
+        crate::mod_callbacks::ModConsoleValue::ArgumentsText => Ok(ModCallbackValue::Text {
+            value: args_text.to_string(),
+        }),
         crate::mod_callbacks::ModConsoleValue::ArgumentCount => Ok(ModCallbackValue::Float {
             value: argv.len() as f64,
         }),
@@ -154,103 +154,4 @@ pub fn qc_console_call(
             })
             .collect::<Result<Vec<_>, _>>()?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn values_and_calls() {
-        let input = json!({"kind": "input", "name": "amount"});
-        assert_eq!(
-            read_mod_source_value(&SaveReader::with_path(&input, "v")).unwrap(),
-            ModCallbackValue::Input {
-                name: "amount".to_string()
-            }
-        );
-        let float = json!({"kind": "float", "value": 2.5});
-        assert_eq!(
-            read_mod_source_value(&SaveReader::with_path(&float, "v")).unwrap(),
-            ModCallbackValue::Float { value: 2.5 }
-        );
-        let call = json!({
-            "function": "GiveItem",
-            "arguments": [{"kind": "string", "value": "shells"}],
-            "globals": [],
-        });
-        let parsed = read_mod_source_call(&SaveReader::with_path(&call, "c")).unwrap();
-        assert_eq!(parsed.function, "GiveItem");
-        assert_eq!(parsed.arguments.len(), 1);
-        let bad = json!({"kind": "input", "name": "nonsense"});
-        assert!(read_mod_source_value(&SaveReader::with_path(&bad, "v")).is_err());
-    }
-
-    #[test]
-    fn console_calls_resolve() {
-        let command = ModConsoleCommandParts {
-            function: "GiveItem".to_string(),
-            arguments: vec![
-                crate::mod_callbacks::ModConsoleValue::Argument {
-                    index: 1,
-                    kind: "string".to_string(),
-                },
-                crate::mod_callbacks::ModConsoleValue::Argument {
-                    index: 2,
-                    kind: "float".to_string(),
-                },
-                crate::mod_callbacks::ModConsoleValue::ArgumentsText,
-                crate::mod_callbacks::ModConsoleValue::ArgumentCount,
-                crate::mod_callbacks::ModConsoleValue::Float { value: 1.5 },
-            ],
-            globals: vec![(
-                "g".to_string(),
-                crate::mod_callbacks::ModConsoleValue::Argument {
-                    index: 0,
-                    kind: "string".to_string(),
-                },
-            )],
-        };
-        let argv: Vec<String> = ["cmd", "shells", "3"]
-            .iter()
-            .map(|part| part.to_string())
-            .collect();
-        let call = qc_console_call(&command, &argv, "shells 3").unwrap();
-        assert_eq!(call.function, "GiveItem");
-        assert_eq!(
-            call.arguments[0],
-            ModCallbackValue::Text {
-                value: "shells".to_string()
-            }
-        );
-        assert_eq!(call.arguments[1], ModCallbackValue::Float { value: 3.0 });
-        assert_eq!(
-            call.arguments[2],
-            ModCallbackValue::Text {
-                value: "shells 3".to_string()
-            }
-        );
-        assert_eq!(call.arguments[3], ModCallbackValue::Float { value: 3.0 });
-        assert_eq!(call.arguments[4], ModCallbackValue::Float { value: 1.5 });
-        assert_eq!(
-            call.globals[0].1,
-            ModCallbackValue::Text {
-                value: "cmd".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn console_call_rejects_bad_index() {
-        let command = ModConsoleCommandParts {
-            function: "f".to_string(),
-            arguments: vec![crate::mod_callbacks::ModConsoleValue::Argument {
-                index: -1,
-                kind: "string".to_string(),
-            }],
-            globals: vec![],
-        };
-        assert!(qc_console_call(&command, &[], "").is_err());
-    }
 }

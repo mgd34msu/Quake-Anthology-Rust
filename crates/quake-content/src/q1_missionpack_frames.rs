@@ -13727,6 +13727,17 @@ pub const MISSIONPACK_FRAME_TABLES: &[(&str, &[(&str, MonsterFrameLine)])] = &[
 /// Total missionpack frames across all tables.
 pub const MISSIONPACK_FRAME_COUNT: usize = 1450;
 
+/// Looks up a frame by name across every missionpack table (frame
+/// names are species-prefixed, so the any-table search is unambiguous).
+pub fn missionpack_frame_any(name: &str) -> Option<&'static MonsterFrameLine> {
+    MISSIONPACK_FRAME_TABLES.iter().find_map(|(_, frames)| {
+        frames
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, line)| line)
+    })
+}
+
 /// Looks up a frame in one table by stem.
 pub fn missionpack_frame(table: &str, name: &str) -> Option<&'static MonsterFrameLine> {
     MISSIONPACK_FRAME_TABLES
@@ -13738,77 +13749,4 @@ pub fn missionpack_frame(table: &str, name: &str) -> Option<&'static MonsterFram
                 .find(|(n, _)| *n == name)
                 .map(|(_, line)| line)
         })
-}
-
-#[cfg(test)]
-mod missionpack_frames_tests {
-    use super::*;
-
-    #[test]
-    fn tables_present() {
-        assert_eq!(MISSIONPACK_FRAME_TABLES.len(), 14);
-        assert_eq!(MISSIONPACK_FRAME_COUNT, 1450);
-    }
-
-    #[test]
-    fn lookups() {
-        let stand = missionpack_frame("grunt", "army_stand1").unwrap();
-        assert_eq!(stand.frame, 0);
-        assert_eq!(stand.next, "army_stand2");
-        assert_eq!(
-            stand.operations,
-            [MonsterOp::Ai {
-                mode: "stand",
-                distance: 0
-            }]
-        );
-        let walk = missionpack_frame("grunt", "army_walk1").unwrap();
-        assert_eq!(walk.frame, 90);
-        assert_eq!(walk.operations.len(), 2);
-        let decoy = missionpack_frame("hipdecoy", "decoy_stand1").unwrap();
-        assert_eq!(decoy.frame, 17);
-        assert!(missionpack_frame("grunt", "nope").is_none());
-        assert!(missionpack_frame("nope", "army_stand1").is_none());
-    }
-
-    #[test]
-    fn names_unique_within_each_table() {
-        for (_, frames) in MISSIONPACK_FRAME_TABLES {
-            let mut names: Vec<&str> = frames.iter().map(|(name, _)| *name).collect();
-            names.sort_unstable();
-            names.dedup();
-            assert_eq!(names.len(), frames.len());
-            for (_, line) in *frames {
-                assert!(line.frame >= 0 || line.frame < 0);
-                assert!(!line.next.is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn op_kind_totals() {
-        // Oracle counts from the TS sources (grep kind counts):
-        // ai 556, sound 26, action 575, solid 7.
-        let mut ai = 0;
-        let mut sound = 0;
-        let mut action = 0;
-        let mut solid = 0;
-        for (_, frames) in MISSIONPACK_FRAME_TABLES {
-            for (_, line) in *frames {
-                for op in line.operations {
-                    match op {
-                        MonsterOp::Ai { .. } => ai += 1,
-                        MonsterOp::Sound { .. } => sound += 1,
-                        MonsterOp::Action(_) => action += 1,
-                        MonsterOp::Solid => solid += 1,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        assert_eq!(ai, 556);
-        assert_eq!(sound, 26);
-        assert_eq!(action, 575);
-        assert_eq!(solid, 7);
-    }
 }

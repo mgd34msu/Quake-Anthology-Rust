@@ -80,11 +80,26 @@ pub struct FamilyResolution {
 /// family with the QW flag.
 pub fn resolve_family(network_kind: &str, selected: Option<&str>) -> FamilyResolution {
     match selected {
-        Some("qw") => FamilyResolution { family: RemoteFamily::Q1, qw: true },
-        Some("q1") => FamilyResolution { family: RemoteFamily::Q1, qw: false },
-        Some("q3") => FamilyResolution { family: RemoteFamily::Q3, qw: false },
-        Some("q2") => FamilyResolution { family: RemoteFamily::Q2, qw: false },
-        Some(_) => FamilyResolution { family: RemoteFamily::Q2, qw: false },
+        Some("qw") => FamilyResolution {
+            family: RemoteFamily::Q1,
+            qw: true,
+        },
+        Some("q1") => FamilyResolution {
+            family: RemoteFamily::Q1,
+            qw: false,
+        },
+        Some("q3") => FamilyResolution {
+            family: RemoteFamily::Q3,
+            qw: false,
+        },
+        Some("q2") => FamilyResolution {
+            family: RemoteFamily::Q2,
+            qw: false,
+        },
+        Some(_) => FamilyResolution {
+            family: RemoteFamily::Q2,
+            qw: false,
+        },
         None => {
             let qw = network_kind == "qw-client";
             let q1 = network_kind == "q1-client" || qw;
@@ -106,11 +121,7 @@ pub fn resolve_family(network_kind: &str, selected: Option<&str>) -> FamilyResol
 /// Connect port (`resolveApplicationAddress` default in
 /// `openSource`): unified 27960, qw 27500, q1 26000, q3 27960,
 /// Q2 KEX 5069, else 27910.
-pub fn remote_connect_port(
-    resolution: &FamilyResolution,
-    unified: bool,
-    q2_kex: bool,
-) -> u32 {
+pub fn remote_connect_port(resolution: &FamilyResolution, unified: bool, q2_kex: bool) -> u32 {
     if unified {
         27960
     } else if resolution.qw {
@@ -129,7 +140,11 @@ pub fn remote_connect_port(
 /// `beforeFrame`/attach address gate (`resolveApplicationAddress`
 /// host for remote: `::` on IPv6 listeners).
 pub fn remote_bind_host(is_ipv6: bool) -> &'static str {
-    if is_ipv6 { "::" } else { "0.0.0.0" }
+    if is_ipv6 {
+        "::"
+    } else {
+        "0.0.0.0"
+    }
 }
 
 /// Recorded playback needs the retained browser (`openSource`).
@@ -155,7 +170,11 @@ pub fn validate_native_address(
 }
 
 /// Q2 character gate (`openSource` native passes).
-pub fn validate_q2_character(family: RemoteFamily, unified: bool, character_model: &str) -> Result<(), String> {
+pub fn validate_q2_character(
+    family: RemoteFamily,
+    unified: bool,
+    character_model: &str,
+) -> Result<(), String> {
     if family != RemoteFamily::Q2 || unified {
         return Ok(());
     }
@@ -260,7 +279,11 @@ pub enum RemoteLaunch {
         qw: bool,
     },
     /// Recorded playback.
-    Recorded { path: String, kind: String, timedemo: bool },
+    Recorded {
+        path: String,
+        kind: String,
+        timedemo: bool,
+    },
     /// GTV spectating.
     Gtv { label: String },
 }
@@ -314,9 +337,15 @@ pub fn connect_message(launch: &RemoteLaunch, address_key: Option<&str>) -> Stri
 /// reads the demo resource kind.
 pub fn launch_family(launch: &RemoteLaunch) -> FamilyResolution {
     match launch {
-        RemoteLaunch::Live { family, qw, .. } => FamilyResolution { family: *family, qw: *qw },
+        RemoteLaunch::Live { family, qw, .. } => FamilyResolution {
+            family: *family,
+            qw: *qw,
+        },
         RemoteLaunch::Recorded { kind, .. } => resolve_family("", Some(kind)),
-        RemoteLaunch::Gtv { .. } => FamilyResolution { family: RemoteFamily::Q2, qw: false },
+        RemoteLaunch::Gtv { .. } => FamilyResolution {
+            family: RemoteFamily::Q2,
+            qw: false,
+        },
     }
 }
 
@@ -347,9 +376,18 @@ pub struct SourceCommandHandler {
 /// `skins` and `allskins`, plus `color` with its source.
 pub fn qw_source_handlers() -> [SourceCommandHandler; 3] {
     [
-        SourceCommandHandler { name: "skins", forwards_source: false },
-        SourceCommandHandler { name: "allskins", forwards_source: false },
-        SourceCommandHandler { name: "color", forwards_source: true },
+        SourceCommandHandler {
+            name: "skins",
+            forwards_source: false,
+        },
+        SourceCommandHandler {
+            name: "allskins",
+            forwards_source: false,
+        },
+        SourceCommandHandler {
+            name: "color",
+            forwards_source: true,
+        },
     ]
 }
 
@@ -357,8 +395,14 @@ pub fn qw_source_handlers() -> [SourceCommandHandler; 3] {
 /// `follow` and `chase` queue against the recorded source.
 pub fn q2_recorded_source_handlers() -> [SourceCommandHandler; 2] {
     [
-        SourceCommandHandler { name: "follow", forwards_source: false },
-        SourceCommandHandler { name: "chase", forwards_source: false },
+        SourceCommandHandler {
+            name: "follow",
+            forwards_source: false,
+        },
+        SourceCommandHandler {
+            name: "chase",
+            forwards_source: false,
+        },
     ]
 }
 
@@ -575,7 +619,11 @@ pub fn remote_content_product(selection: &RemoteContentSelection) -> Result<Stri
         .iter()
         .find(|product| product.id == context.base)
         .ok_or_else(|| format!("Missing remote base product {}", context.base))?;
-    let directory = format!("{}/{}", content_dirname(base.content_directory), context.directory);
+    let directory = format!(
+        "{}/{}",
+        content_dirname(base.content_directory),
+        context.directory
+    );
     let known = EXPECTED_PRODUCTS.iter().find(|product| {
         product.content_directory.eq_ignore_ascii_case(&directory)
             && product.family == base.family
@@ -597,7 +645,10 @@ pub fn remote_content_product(selection: &RemoteContentSelection) -> Result<Stri
                     .base_product
                     .and_then(|id| EXPECTED_PRODUCTS.iter().find(|product| product.id == id));
             }
-            Err(format!("Remote product {} does not inherit {}", known.id, base.id))
+            Err(format!(
+                "Remote product {} does not inherit {}",
+                known.id, base.id
+            ))
         }
         None => Ok(format!("{}-mod-{}", base.id, context.directory)),
     }
@@ -617,9 +668,13 @@ pub fn recorded_family(resource_kind: &str) -> &'static str {
 /// `netQuakeProduct` leg): the current product survives
 /// only as a classic Q1 expectation.
 pub fn netquake_product(current_product: &str) -> String {
-    let selected = EXPECTED_PRODUCTS.iter().find(|product| product.id == current_product);
+    let selected = EXPECTED_PRODUCTS
+        .iter()
+        .find(|product| product.id == current_product);
     match selected {
-        Some(product) if product.family == "q1" && product.edition == "classic" => product.id.to_string(),
+        Some(product) if product.family == "q1" && product.edition == "classic" => {
+            product.id.to_string()
+        }
         _ => "q1-classic-id1".to_string(),
     }
 }
@@ -664,7 +719,11 @@ pub fn recorded_selection(
 /// `characterModel` leg): the current model survives a
 /// matching character provider, otherwise the family
 /// stock model applies.
-pub fn recorded_character_model(current_character: &str, current_model: &str, family: &str) -> String {
+pub fn recorded_character_model(
+    current_character: &str,
+    current_model: &str,
+    family: &str,
+) -> String {
     if current_character == family {
         current_model.to_string()
     } else {
@@ -749,7 +808,11 @@ pub fn gtv_options(
 ) -> Result<(ApplicationOptions, RemoteContentSelection), String> {
     validate_gtv_protocol(protocol_kind)?;
     let selection = RemoteContentSelection::new(
-        if rerelease { "q2-rerelease-baseq2" } else { "q2-classic-baseq2" },
+        if rerelease {
+            "q2-rerelease-baseq2"
+        } else {
+            "q2-classic-baseq2"
+        },
         gamedir,
     )?;
     let mut selected = options.clone();
@@ -809,7 +872,10 @@ pub struct RemoteVideoRestart {
 
 impl RemoteVideoRestart {
     pub fn new(render_worker: bool) -> Self {
-        RemoteVideoRestart { pending: false, render_worker }
+        RemoteVideoRestart {
+            pending: false,
+            render_worker,
+        }
     }
 
     pub fn is_pending(&self) -> bool {
@@ -838,7 +904,12 @@ pub fn client_commands_blocked(pending_readback: bool, video_pending: bool) -> b
 }
 
 /// `finished` (`stopping || closed || frames >= frameLimit`).
-pub fn remote_finished(stopping: bool, closed: bool, frame_limit: Option<u64>, frames: u64) -> bool {
+pub fn remote_finished(
+    stopping: bool,
+    closed: bool,
+    frame_limit: Option<u64>,
+    frames: u64,
+) -> bool {
     stopping || closed || frame_limit.is_some_and(|limit| frames >= limit)
 }
 
@@ -851,7 +922,11 @@ pub fn remote_finished(stopping: bool, closed: bool, frame_limit: Option<u64>, f
 
 /// Run the remote graphical shell to completion (headless bound:
 /// frame limit when set, first tick when clear).
-pub fn run_remote_graphical<H, F>(host: &mut H, frame_limit: Option<u64>, mut on_frame: F) -> Result<u64, String>
+pub fn run_remote_graphical<H, F>(
+    host: &mut H,
+    frame_limit: Option<u64>,
+    mut on_frame: F,
+) -> Result<u64, String>
 where
     H: WindowHost,
     F: FnMut(u64),

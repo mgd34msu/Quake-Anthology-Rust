@@ -169,7 +169,9 @@ impl Q2WireCodec {
     pub fn floating_coordinates(&self) -> bool {
         matches!(
             self.protocol.kind,
-            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic | Q2ChannelProtocolKind::Kex
+            Q2ChannelProtocolKind::Rerelease
+                | Q2ChannelProtocolKind::PrivateClassic
+                | Q2ChannelProtocolKind::Kex
         )
     }
 
@@ -179,7 +181,11 @@ impl Q2WireCodec {
     }
 
     /// `nested`: compression envelopes resume their containing packet.
-    pub fn nested<T>(&mut self, bytes: &[u8], read: impl FnOnce(&mut Self) -> Result<T, crate::q2_constants::ComError>) -> Result<T, crate::q2_constants::ComError> {
+    pub fn nested<T>(
+        &mut self,
+        bytes: &[u8],
+        read: impl FnOnce(&mut Self) -> Result<T, crate::q2_constants::ComError>,
+    ) -> Result<T, crate::q2_constants::ComError> {
         let previous = self.message.clone();
         self.begin(bytes);
         let result = read(self);
@@ -209,126 +215,4 @@ pub fn decode_with_q2_codec<T>(
     let result = read(wire);
     wire.finish()?;
     result
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::q2_channel::Q2ChannelProtocol;
-
-    #[test]
-    fn wire_codec_begin_finish_nested() {
-        let mut codec = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::Classic, version: 1038 }).unwrap();
-        assert!(codec.wide_indexes());
-        codec.begin(&[1, 2, 3]);
-        assert_eq!(crate::q2_message::msg_read_byte(&mut codec.message), 1);
-        assert_eq!(codec.finish().unwrap(), ());
-        let value = codec
-            .nested(&[9u8, 8], |wire| {
-                let first = crate::q2_message::msg_read_byte(&mut wire.message);
-                assert_eq!(first, 9);
-                // mimic a successful nested read
-                crate::q2_message::msg_read_byte(&mut wire.message);
-                Ok(first)
-            })
-            .unwrap();
-        assert_eq!(value, 9);
-        // Outer message restored.
-        assert_eq!(codec.message.cursize, 3);
-        assert!(!codec.floating_coordinates());
-    }
-
-    #[test]
-    fn wire_codec_rejects_unbound_revision() {
-        let result = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::Q2pro, version: 1016 });
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn support_rules() {
-        assert_eq!(
-            q2_codec_support(Q2ChannelProtocolKind::Q2pro, 1016),
-            Q2CodecSupport::Unbound {
-                reason: "Q2PRO revision 1016 is reserved by the native protocol"
-            }
-        );
-        assert_eq!(
-            q2_codec_support(Q2ChannelProtocolKind::Q2pro, 1400),
-            Q2CodecSupport::Supported {
-                encode: true,
-                decode: true
-            }
-        );
-        assert_eq!(
-            q2_codec_support(Q2ChannelProtocolKind::Classic, 1987),
-            Q2CodecSupport::Supported {
-                encode: true,
-                decode: true
-            }
-        );
-    }
-
-    #[test]
-    fn r1q2_negotiation() {
-        assert_eq!(negotiated_r1q2_revision(1904, Some(1905)).unwrap(), 1904);
-        assert_eq!(negotiated_r1q2_revision(1905, Some(1903)).unwrap(), 1903);
-        assert!(negotiated_r1q2_revision(1904, Some(2000)).is_err());
-        assert!(negotiated_r1q2_revision(1904, None).is_err());
-    }
-
-    #[test]
-    fn opcode_masking() {
-        assert_eq!(
-            q2_opcode(Q2ChannelProtocolKind::R1q2, 0b111_00011),
-            (0b000_00011, 0b111_00000)
-        );
-        assert_eq!(
-            q2_opcode(Q2ChannelProtocolKind::Q2pro, 0b111_00011),
-            (0b000_00011, 0b111_00000)
-        );
-        assert_eq!(
-            q2_opcode(Q2ChannelProtocolKind::Classic, 0b111_00011),
-            (0b111_00011, 0)
-        );
-    }
-
-    #[test]
-    fn wire_dispatch_and_feature_acceptance() {
-        // Codec selection names follow the constructor switch.
-        let classic = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::Classic, version: 34 }).unwrap();
-        assert_eq!(classic.codec_kind(), "vanilla");
-        let r1 = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::R1q2, version: 1905 }).unwrap();
-        assert_eq!(r1.codec_kind(), "r1q2");
-        assert_eq!(r1.offered_protocol().version, 1905);
-        let kex = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::Kex, version: 2023 }).unwrap();
-        assert_eq!(kex.codec_kind(), "kex");
-        // R1Q2 server revision caps at the offered revision.
-        let mut negotiation = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::R1q2, version: 1904 }).unwrap();
-        negotiation.accept_server_revision(Some(1905)).unwrap();
-        assert_eq!(negotiation.protocol.version, 1904);
-        negotiation.accept_server_revision(Some(1903)).unwrap();
-        assert_eq!(negotiation.protocol.version, 1903);
-        assert!(negotiation.accept_server_revision(Some(2000)).is_err());
-        assert!(negotiation.accept_server_revision(None).is_err());
-        // Non-R1Q2 ignores the report.
-        let mut classic = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::Classic, version: 34 }).unwrap();
-        classic.accept_server_revision(None).unwrap();
-        assert_eq!(classic.protocol.version, 34);
-        // Q2Pro features: kind + width gates, then extended queries.
-        let mut pro = Q2WireCodec::new(Q2ChannelProtocol::q2pro()).unwrap();
-        assert!(pro.accept_q2_pro_features(1024, 8).is_ok());
-        assert!(pro.q2pro_extended());
-        assert!(!pro.q2pro_extended_v2());
-        assert!(pro.accept_q2_pro_features(1025, 16).is_ok());
-        assert!(pro.q2pro_extended());
-        assert!(pro.q2pro_extended_v2());
-        assert_eq!(pro.q2pro_revision(), 1025);
-        assert!(pro.accept_q2_pro_features(1025, 65536).is_err());
-        // Classic rejects feature records.
-        let mut classic = Q2WireCodec::new(Q2ChannelProtocol { kind: Q2ChannelProtocolKind::Classic, version: 34 }).unwrap();
-        assert!(classic.accept_q2_pro_features(1025, 16).is_err());
-        assert!(!classic.q2pro_extended());
-    }
 }

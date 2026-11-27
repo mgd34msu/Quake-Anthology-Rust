@@ -113,7 +113,11 @@ pub fn ammo_pickup<H: Q2Q3PickupHost>(
         return false;
     };
     host.ensure_inventory(destination, capacity);
-    let count = if entity_count != 0 { entity_count } else { quantity };
+    let count = if entity_count != 0 {
+        entity_count
+    } else {
+        quantity
+    };
     host.give_inventory(destination, count) != 0
 }
 
@@ -140,7 +144,11 @@ pub fn weapon_pickup<H: Q2Q3PickupHost>(
         }
         let capacity = host.native_capacity(&grant.item, false);
         host.ensure_inventory(&grant.item, capacity);
-        let count = if entity_count != 0 { entity_count } else { grant.amount };
+        let count = if entity_count != 0 {
+            entity_count
+        } else {
+            grant.amount
+        };
         ammo_given += host.give_inventory(&grant.item, count);
     }
     if previous == 0 {
@@ -150,13 +158,13 @@ pub fn weapon_pickup<H: Q2Q3PickupHost>(
 }
 
 /// `powerupPickup` in `composition/q2-q3-items.ts`.
-pub fn powerup_pickup<H: Q2Q3PickupHost>(
-    host: &mut H,
-    tag: i32,
-    persistent: bool,
-) -> bool {
+pub fn powerup_pickup<H: Q2Q3PickupHost>(host: &mut H, tag: i32, persistent: bool) -> bool {
     let now = host.now();
-    let duration = if persistent { PERSISTENT_DURATION } else { POWERUP_DURATION };
+    let duration = if persistent {
+        PERSISTENT_DURATION
+    } else {
+        POWERUP_DURATION
+    };
     match tag {
         PW_QUAD | PW_DOUBLER => {
             host.powers().quad_until = extend_until(host.powers().quad_until, now, duration);

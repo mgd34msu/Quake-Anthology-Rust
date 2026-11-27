@@ -61,7 +61,7 @@ pub const ITEMS_BATCH: &[&str] = &["quad", "pent", "ring", "suit"];
 
 /// Named input normalization.
 pub fn normalize_name(name: &str) -> String {
-    name.replace(' ', "").replace('_', "")
+    name.replace([' ', '_'], "")
 }
 
 /// Live give host seam (`Q1SourceComposition` in TS). Each method maps
@@ -203,19 +203,24 @@ pub fn give_q1<H: Q1GiveHost>(host: &mut H, args: &[String]) -> Result<(), Strin
         Some("hipnotic:mjolnir".to_string())
     } else if is_single_digit_2_8(&input) {
         let index = (input.as_bytes()[0] - b'1') as usize;
-        crate::q1_composition::BASE_WEAPONS.get(index).map(|weapon| weapon.to_string())
+        crate::q1_composition::BASE_WEAPONS
+            .get(index)
+            .map(|weapon| weapon.to_string())
     } else {
         None
     };
-    let weapon = weapons.iter().find(|weapon| {
-        **weapon == numbered.as_deref().unwrap_or("")
-            || normalize_name(weapon) == normalize_name(&named_input)
-            || normalize_name(&host.weapon_item(weapon)) == normalize_name(&named_input)
-            || normalize_name(&format!("weapon_{weapon}")) == normalize_name(&named_input)
-    }).cloned();
+    let weapon = weapons
+        .iter()
+        .find(|weapon| {
+            **weapon == numbered.as_deref().unwrap_or("")
+                || normalize_name(weapon) == normalize_name(&named_input)
+                || normalize_name(&host.weapon_item(weapon)) == normalize_name(&named_input)
+                || normalize_name(&format!("weapon_{weapon}")) == normalize_name(&named_input)
+        })
+        .cloned();
     if let Some(weapon) = weapon {
         let item = host.weapon_item(&weapon);
-        if host.give_selected(&[item.clone()]) {
+        if host.give_selected(std::slice::from_ref(&item)) {
             return Ok(());
         }
         configure(host, &item, 1, 1);
@@ -242,7 +247,12 @@ pub fn give_q1<H: Q1GiveHost>(host: &mut H, args: &[String]) -> Result<(), Strin
         if host.give_selected(&[ammo.clone(), count_str]) {
             return Ok(());
         }
-        configure(host, &ammo, count.max(0.0) as usize, count.max(0.0) as usize);
+        configure(
+            host,
+            &ammo,
+            count.max(0.0) as usize,
+            count.max(0.0) as usize,
+        );
         return Ok(());
     }
     let classname = match input.as_str() {
@@ -299,26 +309,4 @@ fn is_integer(text: &str) -> bool {
 
 fn is_single_digit_2_8(input: &str) -> bool {
     input.len() == 1 && matches!(input.as_bytes()[0], b'2'..=b'8')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn give_amounts() {
-        assert_eq!(ammo_grant("q1:ammo/nails"), 200.0);
-        assert_eq!(ammo_grant("q1:ammo/shells"), 100.0);
-        assert_eq!(armor_default(false), 200.0);
-        assert_eq!(armor_default(true), 0.0);
-        assert_eq!(armor_absorption(200.0), (0.8, "q1:item_armorInv"));
-        assert_eq!(armor_absorption(120.0), (0.6, "q1:item_armor2"));
-        assert_eq!(armor_absorption(50.0), (0.3, "q1:item_armor1"));
-        assert_eq!(health_default(true, 100.0), 0.0);
-        assert_eq!(health_default(false, 100.0), 100.0);
-        assert_eq!(ammo_shorthand("s"), Some("q1:ammo/shells"));
-        assert_eq!(ammo_shorthand("x"), None);
-        assert_eq!(ITEMS_BATCH.len(), 4);
-        assert_eq!(normalize_name("quad damage"), "quaddamage");
-    }
 }

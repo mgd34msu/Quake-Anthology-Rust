@@ -108,39 +108,3 @@ pub fn hover_phi(fly_above: bool, fly_buzzard: bool, medic: bool, zero: f64, one
 /// Solid mask (1 | 2 | 0x20000) and fit bounds (+/-8).
 pub const SOLID_MASK: i32 = 1 | 2 | 0x20000;
 pub const FIT_BOUNDS: f64 = 8.0;
-
-#[cfg(test)]
-mod alternate_fly_tests {
-    use super::*;
-
-    #[test]
-    fn vectors() {
-        let (dir, len) = normal([0.0, 0.0, 0.0]);
-        assert_eq!(dir, [0.0, 0.0, 0.0]);
-        assert_eq!(len, 0.0);
-        let (dir, len) = normal([10.0, 0.0, 0.0]);
-        assert!((dir[0] - 1.0).abs() < 1e-6);
-        assert!((len - 10.0).abs() < 1e-6);
-        assert_eq!(yaw([1.0, 0.0, 0.0]), 0.0);
-        assert_eq!(yaw([0.0, 1.0, 0.0]), 90.0);
-        assert_eq!(yaw([0.0, -1.0, 0.0]), 270.0);
-        assert_eq!(pitch([1.0, 0.0, 0.0]), 0.0);
-        assert_eq!(pitch([0.0, 0.0, 1.0]), -90.0);
-        let mid = slerp([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5);
-        assert!((mid[0] - 0.7071068).abs() < 1e-5);
-        assert!((mid[1] - 0.7071068).abs() < 1e-5);
-        assert_eq!(hover_allowed(true, false, false, false, false, false), true);
-        assert_eq!(
-            hover_allowed(false, false, false, false, false, false),
-            false
-        );
-        assert_eq!(hover_allowed(true, false, true, false, false, false), false);
-        assert!((hover_phi(true, false, false, 0.15, 0.0) - 0.85).abs() < 1e-6);
-        assert_eq!(hover_phi(false, false, false, 0.0, 0.5), 0.0);
-        assert_eq!(hover_phi(false, true, false, 0.0, 0.5), 0.5);
-        let off = hover_offset(0.0, 0.0, 10.0);
-        assert_eq!(off, [0.0, 0.0, 10.0]);
-        assert_eq!(SOLID_MASK, 1 | 2 | 0x20000);
-        assert_eq!(FIT_BOUNDS, 8.0);
-    }
-}

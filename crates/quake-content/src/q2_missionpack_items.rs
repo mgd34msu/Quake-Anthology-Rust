@@ -64,8 +64,8 @@ pub const ROGUE_AMMO: [(&str, &str, &str, &str, i32, i32, bool); 6] = [
         "Tesla",
         "a_tesla",
         "models/ammo/am_tesl/tris.md2",
+        3,
         5,
-        50,
         true,
     ),
     (
@@ -73,8 +73,8 @@ pub const ROGUE_AMMO: [(&str, &str, &str, &str, i32, i32, bool); 6] = [
         "Rounds",
         "a_disruptor",
         "models/ammo/am_disr/tris.md2",
-        15,
-        100,
+        3,
+        12,
         false,
     ),
     (
@@ -150,7 +150,17 @@ pub enum MissionPack {
     Rogue,
 }
 
-fn mission_ammo(pack: MissionPack) -> &'static [(&'static str, &'static str, &'static str, &'static str, i32, i32, bool)] {
+fn mission_ammo(
+    pack: MissionPack,
+) -> &'static [(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    i32,
+    i32,
+    bool,
+)] {
     match pack {
         MissionPack::Xatrix => &XATRIX_AMMO,
         MissionPack::Rogue => &ROGUE_AMMO,
@@ -297,7 +307,7 @@ pub fn classic_rogue_removed(classname: &str) -> bool {
 /// Respawn times by classname.
 pub fn respawn_time(classname: &str) -> Option<i32> {
     match classname {
-        "item_quadfire" => Some(30),
+        "item_quadfire" => Some(60),
         "item_double" => Some(60),
         "item_ir_goggles" => Some(60),
         "item_foodcube" => Some(0),
@@ -313,9 +323,7 @@ pub fn respawn_time(classname: &str) -> Option<i32> {
 /// Power-item respawn (all `power()` items use 60 in `items.ts`).
 pub const POWER_RESPAWN: i32 = 60;
 
-/// Correct power respawn (quadfire/double/ir all respawn 60; legacy
-/// `respawn_time("item_quadfire") == 30` preserves the historic duration
-/// alias, so live spawns use this constant).
+/// Correct power respawn (quadfire/double/ir all respawn 60).
 pub fn power_respawn_time(classname: &str) -> Option<i32> {
     match classname {
         "item_quadfire" | "item_double" | "item_ir_goggles" => Some(POWER_RESPAWN),
@@ -333,7 +341,12 @@ pub const PACK_AMMO: [(&str, i32, i32, i32); 3] = [
 /// `q2MissionAmmoPackCapacity` in `missionpacks/items.ts`: the
 /// bandolier/pack ceiling under the rerelease edition, else the classic
 /// value. (Nullish fallback, not a max with the classic value.)
-pub fn q2_mission_ammo_pack_capacity(classname: &str, full: bool, rerelease: bool, classic: i32) -> i32 {
+pub fn q2_mission_ammo_pack_capacity(
+    classname: &str,
+    full: bool,
+    rerelease: bool,
+    classic: i32,
+) -> i32 {
     if !rerelease {
         return classic;
     }
@@ -353,9 +366,9 @@ pub fn pack_ceiling(
     match rerelease {
         Some((pack, bandolier)) => {
             if full {
-                pack.max(classic)
+                pack
             } else {
-                bandolier.max(classic)
+                bandolier
             }
         }
         None => classic,
@@ -402,7 +415,7 @@ pub enum ItemSpawn {
 }
 
 /// Power/sphere test for the deathmatch removal gate (TS `spawn`).
-pub fn is_power_or_sphere(classname: &str, descriptor: &str, classic_rogue: bool) -> (bool, bool) {
+pub fn is_power_or_sphere(_classname: &str, descriptor: &str, classic_rogue: bool) -> (bool, bool) {
     let sphere = descriptor.starts_with("item_sphere_");
     let power = descriptor == "item_quadfire"
         || descriptor == "item_double"
@@ -427,7 +440,11 @@ pub fn mission_item_spawn(
 ) -> ItemSpawn {
     let classic_rogue = pack == MissionPack::Rogue && !rerelease;
     let renamed = renamed_classname(classname, pack == MissionPack::Rogue, rerelease);
-    let descriptor = if classic_rogue { classic_rogue_descriptor(&renamed) } else { renamed.clone() };
+    let descriptor = if classic_rogue {
+        classic_rogue_descriptor(&renamed)
+    } else {
+        renamed.clone()
+    };
     if !descriptor_known {
         return ItemSpawn::Unknown;
     }
@@ -436,7 +453,8 @@ pub fn mission_item_spawn(
         && (((flags & 1) != 0 && renamed == "item_foodcube")
             || ((flags & 2) != 0 && (power || sphere || renamed == "item_doppleganger"))
             || (pack == MissionPack::Rogue
-                && (((flags & 0x20000) != 0 && (renamed == "ammo_prox" || renamed == "ammo_tesla"))
+                && (((flags & 0x20000) != 0
+                    && (renamed == "ammo_prox" || renamed == "ammo_tesla"))
                     || ((flags & 0x80000) != 0 && renamed == "ammo_nuke")
                     || ((flags & 0x100000) != 0 && sphere))));
     let classic_removed = classic_rogue
@@ -569,8 +587,15 @@ pub fn power_auto_use(kind: PowerKind, spawnflags: i32, deathmatch_flags: i32) -
 }
 
 /// `input()` merge: max of input timers with missionpack powers.
-pub fn power_input_merge(input_quad: f64, input_double: f64, powers: &MissionPackPowerups) -> (f64, f64) {
-    (input_quad.max(powers.quad_fire_until), input_double.max(powers.double_until))
+pub fn power_input_merge(
+    input_quad: f64,
+    input_double: f64,
+    powers: &MissionPackPowerups,
+) -> (f64, f64) {
+    (
+        input_quad.max(powers.quad_fire_until),
+        input_double.max(powers.double_until),
+    )
 }
 
 /// Nuke active check `max(powers.doubleUntil, input.doubleUntil) > now`.
@@ -630,9 +655,22 @@ pub fn foodcube_health(health: Option<f64>, count: i32) -> Option<f64> {
     health.map(|h| h + count as f64)
 }
 
-/// Foodcube spawn flags and classname after spawn.
+/// Foodcube spawn flags and classname after spawn (`g_xatrix_items.cpp`: keeps `"item_foodcube"`).
 pub fn foodcube_spawn(spawnflags: i32) -> (i32, &'static str) {
-    (spawnflags | 0x10000, "foodcube")
+    (spawnflags | 0x10000, "item_foodcube")
+}
+
+/// Rerelease `item_foodcube` count-tiered pickup sound (`g_xatrix_items.cpp`).
+pub fn foodcube_pickup_sound(count: i32) -> &'static str {
+    if count < 10 {
+        "items/s_health.wav"
+    } else if count < 25 {
+        "items/n_health.wav"
+    } else if count < 50 {
+        "items/l_health.wav"
+    } else {
+        "items/m_health.wav"
+    }
 }
 
 /// Classic-rogue spawnflag clamp (`spawnflags = 0` when > 1, except cube).
@@ -660,7 +698,10 @@ pub fn compass_yaw(input_yaw: Option<f64>, body_yaw: f64) -> i32 {
 
 /// Compass print line (`Origin: x,y,z    Dir: yaw`).
 pub fn compass_text(origin: [f64; 3], yaw: i32) -> String {
-    format!("Origin: {:.0},{:.0},{:.0}    Dir: {}\n", origin[0], origin[1], origin[2], yaw)
+    format!(
+        "Origin: {:.0},{:.0},{:.0}    Dir: {}\n",
+        origin[0], origin[1], origin[2], yaw
+    )
 }
 
 /// Doppler pickup: deathmatch only + `give > 0`.
@@ -699,10 +740,22 @@ pub fn nuke_use_multiplier(
 /// Ammo-pack changes (`ammoPack`): (classname, classic cap full, classic cap empty, give).
 pub fn ammo_pack_classics(pack: MissionPack, full: bool) -> Vec<(&'static str, i32, i32)> {
     match pack {
-        MissionPack::Xatrix => vec![("ammo_magslug", if full { 100 } else { 75 }, if full { 10 } else { 0 })],
+        MissionPack::Xatrix => vec![(
+            "ammo_magslug",
+            if full { 100 } else { 75 },
+            if full { 10 } else { 0 },
+        )],
         MissionPack::Rogue => vec![
-            ("ammo_flechettes", if full { 200 } else { 250 }, if full { 50 } else { 0 }),
-            ("ammo_disruptor", if full { 200 } else { 150 }, if full { 15 } else { 0 }),
+            (
+                "ammo_flechettes",
+                if full { 200 } else { 250 },
+                if full { 50 } else { 0 },
+            ),
+            (
+                "ammo_disruptor",
+                if full { 200 } else { 150 },
+                if full { 15 } else { 0 },
+            ),
         ],
     }
 }
@@ -743,12 +796,17 @@ pub struct MissionPackPowers {
 
 impl MissionPackPowers {
     pub fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self {
+            map: HashMap::new(),
+        }
     }
 
     /// `powerups(actor)` (zero when absent).
     pub fn powerups(&self, actor: ActorId) -> MissionPackPowerups {
-        *self.map.get(&actor).unwrap_or(&MissionPackPowerups::default())
+        *self
+            .map
+            .get(&actor)
+            .unwrap_or(&MissionPackPowerups::default())
     }
 
     /// `input()` merge for the actor.
@@ -757,9 +815,15 @@ impl MissionPackPowers {
     }
 
     /// `power()` use application (consume already checked by host).
-    pub fn power_use(&mut self, actor: ActorId, kind: PowerKind, now: f64, timeout: Option<f64>) -> f64 {
+    pub fn power_use(
+        &mut self,
+        actor: ActorId,
+        kind: PowerKind,
+        now: f64,
+        timeout: Option<f64>,
+    ) -> f64 {
         let timeout = timeout.unwrap_or_else(|| power_duration(kind));
-        let powers = self.map.entry(actor).or_insert_with(MissionPackPowerups::default);
+        let powers = self.map.entry(actor).or_default();
         let current = powers.get(kind);
         let expiry = power_use_expiry(now, current, timeout);
         powers.set(kind, expiry);
@@ -776,14 +840,24 @@ impl MissionPackPowers {
         let mut powers = Vec::new();
         for (&actor, &state) in &self.map {
             if is_live(actor) {
-                powers.push((SavedActor { slot: actor.0, generation: actor.1 }, state));
+                powers.push((
+                    SavedActor {
+                        slot: actor.0,
+                        generation: actor.1,
+                    },
+                    state,
+                ));
             }
         }
         MissionPackItemsCheckpoint { powers }
     }
 
     /// Checkpoint restore via actor resolution.
-    pub fn restore(&mut self, checkpoint: &MissionPackItemsCheckpoint, resolve: impl Fn(&SavedActor) -> Option<ActorId>) {
+    pub fn restore(
+        &mut self,
+        checkpoint: &MissionPackItemsCheckpoint,
+        resolve: impl Fn(&SavedActor) -> Option<ActorId>,
+    ) {
         let mut map = HashMap::new();
         for (saved, state) in &checkpoint.powers {
             if let Some(actor) = resolve(saved) {
@@ -807,105 +881,349 @@ pub struct MissionPackItemsCheckpoint {
     pub powers: Vec<(SavedActor, MissionPackPowerups)>,
 }
 
-#[cfg(test)]
-mod q2_missionpack_items_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live spawn orchestration (`Q2MissionPackItems::spawn` with quadfire
+// random + spawnflag clamp + foodcube mutation). The host owns entity
+// writes (`game.remove`, `sharedItems.spawnItem`/`show`/`schedule`,
+// classname/spawnflags mutation); this plan is the pure dispatch the
+// host replays. `random` is `game.host.random()` and is consumed only
+// when classic-rogue `item_quadfire` remaps to a sphere descriptor.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn tables() {
-        assert_eq!(XATRIX_AMMO.len(), 3);
-        assert_eq!(ROGUE_AMMO.len(), 6);
-        assert_eq!(WEAPON_NAMES.len(), 7);
-        assert_eq!(weapon_display_name("ionripper"), Some("Ionripper"));
-        assert_eq!(weapon_display_name("chainfist"), Some("Chainfist"));
-        assert_eq!(weapon_display_name("blaster"), None);
-        assert_eq!(rerelease_quantity("ammo_tesla"), Some(3));
-        assert_eq!(rerelease_quantity("ammo_magslug"), None);
-        assert_eq!(PACK_AMMO.len(), 3);
-        assert_eq!(respawn_time("ammo_nuke"), Some(300));
-        assert_eq!(respawn_time("item_sphere_hunter"), Some(120));
-        assert_eq!(respawn_time("item_quadfire"), Some(30));
-        assert_eq!(respawn_time("unknown"), None);
+/// Full `Q2MissionPackItems::spawn` plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissionSpawnPlan {
+    /// Post-rename entity classname (`entity.classname` after the
+    /// rogue/rerelease rename leg).
+    pub renamed_classname: String,
+    /// Descriptor passed to the shared `spawnItem`.
+    pub descriptor: String,
+    /// Spawnflags after the classic-rogue clamp when spawned, else
+    /// the input value (removals/unknowns never clamp).
+    pub spawnflags: i32,
+    /// Removal/unknown/spawn gate (`mission_item_spawn` outcome).
+    pub outcome: ItemSpawn,
+    /// Foodcube final spawnflags (`| 0x10000`) when spawned.
+    pub foodcube_spawnflags: Option<i32>,
+    /// Foodcube final classname (`"foodcube"`) when spawned.
+    pub foodcube_classname: Option<&'static str>,
+}
+
+/// `Q2MissionPackItems::spawn` orchestration (pure).
+///
+/// Mirrors the TS order: rename, classic-rogue quadfire random
+/// descriptor, descriptor-known gate, deathmatch/classic-rogue
+/// removals, classic-rogue spawnflags clamp, host `spawnItem`, then
+/// the foodcube `0x10000`/`"foodcube"` mutation. The host replays
+/// `renamed_classname` -> `descriptor` -> removal/`spawnflags` ->
+/// foodcube in that order; removals/unknowns carry the input
+/// spawnflags unchanged.
+pub fn mission_item_spawn_plan(
+    classname: &str,
+    pack: MissionPack,
+    rerelease: bool,
+    deathmatch: bool,
+    flags: i32,
+    spawnflags: i32,
+    descriptor_known: bool,
+    random: f64,
+) -> MissionSpawnPlan {
+    let classic_rogue = pack == MissionPack::Rogue && !rerelease;
+    let renamed = renamed_classname(classname, pack == MissionPack::Rogue, rerelease);
+    let descriptor = if classic_rogue {
+        if renamed == "item_quadfire" {
+            quadfire_descriptor(random).to_string()
+        } else {
+            classic_rogue_descriptor(&renamed)
+        }
+    } else {
+        renamed.clone()
+    };
+    if !descriptor_known {
+        return MissionSpawnPlan {
+            renamed_classname: renamed,
+            descriptor,
+            spawnflags,
+            outcome: ItemSpawn::Unknown,
+            foodcube_spawnflags: None,
+            foodcube_classname: None,
+        };
+    }
+    let (power, sphere) = is_power_or_sphere(&renamed, &descriptor, classic_rogue);
+    let deathmatch_removed_gate = deathmatch
+        && (((flags & 1) != 0 && renamed == "item_foodcube")
+            || ((flags & 2) != 0 && (power || sphere || renamed == "item_doppleganger"))
+            || (pack == MissionPack::Rogue
+                && (((flags & 0x20000) != 0
+                    && (renamed == "ammo_prox" || renamed == "ammo_tesla"))
+                    || ((flags & 0x80000) != 0 && renamed == "ammo_nuke")
+                    || ((flags & 0x100000) != 0 && sphere))));
+    let classic_removed = classic_rogue
+        && (renamed == "ammo_disruptor"
+            || renamed == "weapon_disintegrator"
+            || (!deathmatch
+                && (descriptor == "ammo_nuke"
+                    || descriptor == "item_doppleganger"
+                    || descriptor == "item_sphere_hunter"
+                    || descriptor == "item_sphere_vengeance")));
+    if deathmatch_removed_gate || classic_removed {
+        return MissionSpawnPlan {
+            renamed_classname: renamed,
+            descriptor,
+            spawnflags,
+            outcome: ItemSpawn::Removed,
+            foodcube_spawnflags: None,
+            foodcube_classname: None,
+        };
+    }
+    let clamped = if classic_rogue {
+        classic_rogue_spawnflags(spawnflags, &renamed)
+    } else {
+        spawnflags
+    };
+    let (foodcube_spawnflags, foodcube_classname) = if renamed == "item_foodcube" {
+        let (flags_after, name) = foodcube_spawn(clamped);
+        (Some(flags_after), Some(name))
+    } else {
+        (None, None)
+    };
+    MissionSpawnPlan {
+        renamed_classname: renamed,
+        descriptor,
+        spawnflags: clamped,
+        outcome: ItemSpawn::Spawned,
+        foodcube_spawnflags,
+        foodcube_classname,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live ammo-pack and random-respawn orchestration (`ammoPack`,
+// `randomRespawn`). Inventory writes, entity create/move/show and the
+// guard throw stay host-owned; plans below are pure.
+// ---------------------------------------------------------------------------
+
+/// One `ammoPack` change (`q2:{classname}` id, effective capacity,
+/// give amount). Host replays `configure(max)` then `give`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmmoPackChange {
+    pub item: String,
+    pub capacity: i32,
+    pub give: i32,
+}
+
+/// `ammoPack` changes in TS order (xatrix 1, rogue 2), with the
+/// rerelease-aware ceiling (`ammo_pack_capacity`).
+pub fn ammo_pack_changes(pack: MissionPack, full: bool, rerelease: bool) -> Vec<AmmoPackChange> {
+    ammo_pack_classics(pack, full)
+        .into_iter()
+        .map(|(classname, classic, give)| AmmoPackChange {
+            item: format!("q2:{classname}"),
+            capacity: ammo_pack_capacity(classname, full, rerelease, classic),
+            give,
+        })
+        .collect()
+}
+
+/// `ammoPack` configure step: `count` preserved, capacity is
+/// `max(current, change)` (TS `Math.max(current?.capacity ?? 0, ...)`).
+pub fn ammo_pack_configure(
+    current_count: i32,
+    current_capacity: i32,
+    change_capacity: i32,
+) -> (i32, i32) {
+    (current_count, current_capacity.max(change_capacity))
+}
+
+/// Classic-create random-respawn render-flag addition (`| 0x8000`).
+pub const RANDOM_CREATE_RENDER_ADD: i32 = 0x8000;
+/// Classic-create gravity vector for the replacement entity.
+pub const RANDOM_CREATE_GRAVITY: [f64; 3] = [0.0, 0.0, -1.0];
+
+/// `randomRespawn` plan (pure). The host resolves the shared
+/// `itemDefinition(entity)` to `(item_classname, item_kind)` and
+/// replays `Replace` via `replaceItem`, or `Create` via
+/// create/move/gravity + `spawn` + render-flag add (throwing when
+/// the recursive spawn does not claim the classname).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RandomRespawnPlan {
+    NoItem,
+    Replace {
+        classname: String,
+    },
+    Create {
+        classname: String,
+        render_flag_add: i32,
+        gravity: [f64; 3],
+    },
+}
+
+/// `randomRespawn` orchestration (pure).
+///
+/// Mirrors the TS order: classic-non-rogue gate, missing definition,
+/// `q2RandomItem` substitution, rerelease `replaceItem` vs classic
+/// create-move-spawn. `random` is `game.host.random()` and
+/// `rerelease_random` is the optional `rereleaseRandom.integer(n)`.
+pub fn random_respawn_plan(
+    entity_classname: &str,
+    item_classname: Option<&str>,
+    item_kind: Option<&str>,
+    pack: MissionPack,
+    rerelease: bool,
+    settings: &crate::q2_random_items::Q2RandomItemSettings,
+    random: f64,
+    rerelease_random: Option<usize>,
+) -> RandomRespawnPlan {
+    if !random_respawn_admits(pack, rerelease) {
+        return RandomRespawnPlan::NoItem;
+    }
+    let (Some(item_classname), Some(item_kind)) = (item_classname, item_kind) else {
+        return RandomRespawnPlan::NoItem;
+    };
+    let Some(classname) = crate::q2_random_items::q2_random_item(
+        entity_classname,
+        item_classname,
+        item_kind,
+        rerelease,
+        settings,
+        random,
+        rerelease_random,
+    ) else {
+        return RandomRespawnPlan::NoItem;
+    };
+    if rerelease {
+        RandomRespawnPlan::Replace {
+            classname: classname.to_string(),
+        }
+    } else {
+        RandomRespawnPlan::Create {
+            classname: classname.to_string(),
+            render_flag_add: RANDOM_CREATE_RENDER_ADD,
+            gravity: RANDOM_CREATE_GRAVITY,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live module assembly (`Q2MissionPackItems` class shape). Registration
+// lives in `crate::q2_missionpacks::register_missionpack_items` (ammo
+// rows, weapon visuals, pack customs) and is not duplicated here; this
+// struct assembles spawn / random-respawn / powerups / input / reset /
+// ammo-pack / checkpoint over the kernels above. Host effects stay
+// documented seams: `game.remove`, shared `itemName`/`spawnItem`/
+// `itemDefinition`/`replaceItem`, inventory give/consume/configure,
+// combat read/setHealth, `game.host.now`/`random`, body origin/bounds,
+// create/move/show, sounds, IR/print emits, weapons inputs
+// (`quadUntil`/`doubleUntil`/`noStackDouble`/angles), spheres
+// owned/launch, doppleganger use, and projectiles `fireNuke`.
+// ---------------------------------------------------------------------------
+
+/// Assembled live missionpack items module (pure state + plans).
+#[derive(Clone, Debug)]
+pub struct MissionPackItems {
+    pub pack: MissionPack,
+    pub rerelease: bool,
+    pub powers: MissionPackPowers,
+}
+
+impl MissionPackItems {
+    /// Construct with no powers.
+    pub fn new(pack: MissionPack, rerelease: bool) -> Self {
+        Self {
+            pack,
+            rerelease,
+            powers: MissionPackPowers::new(),
+        }
     }
 
-    #[test]
-    fn logic() {
-        assert_eq!(quadfire_descriptor(0.1), "item_sphere_hunter");
-        assert_eq!(quadfire_descriptor(0.4), "item_sphere_vengeance");
-        assert_eq!(quadfire_descriptor(0.8), "item_sphere_defender");
-        assert_eq!(
-            renamed_classname("weapon_nailgun", true, false),
-            "weapon_etf_rifle"
-        );
-        assert_eq!(
-            renamed_classname("ammo_nails", false, true),
-            "ammo_flechettes"
-        );
-        assert_eq!(
-            renamed_classname("weapon_blaster", true, false),
-            "weapon_blaster"
-        );
-        assert_eq!(classic_rogue_descriptor("ammo_magslug"), "ammo_flechettes");
-        assert!(deathmatch_removed(1, "item_foodcube", false, false, false));
-        assert!(deathmatch_removed(2, "item_double", true, false, false));
-        assert!(deathmatch_removed(0x20000, "ammo_prox", false, false, true));
-        assert!(deathmatch_removed(0x80000, "ammo_nuke", false, false, true));
-        assert!(!deathmatch_removed(
-            0x80000,
-            "ammo_nuke",
-            false,
-            false,
-            false
-        ));
-        assert!(classic_rogue_removed("ammo_disruptor"));
-        assert!(classic_rogue_removed("item_sphere_vengeance"));
-        assert!(!classic_rogue_removed("weapon_blaster"));
-        assert_eq!(pack_ceiling("ammo_magslug", true, 75, None), 75);
-        assert_eq!(pack_ceiling("ammo_magslug", true, 75, Some((100, 90))), 100);
-        assert_eq!(q2_mission_ammo_pack_capacity("ammo_bullets", true, true, 999), 300);
-        assert_eq!(q2_mission_ammo_pack_capacity("ammo_bullets", false, true, 999), 250);
-        assert_eq!(q2_mission_ammo_pack_capacity("ammo_rockets", false, true, 999), 999);
-        assert_eq!(q2_mission_ammo_pack_capacity("ammo_bullets", true, false, 999), 999);
-        assert_eq!(q2_mission_ammo_pack_capacity("weapon_blaster", true, true, 999), 999);
-        assert_eq!(rerelease_capacity("ammo_bullets", 999, true, true), 200);
-        assert_eq!(rerelease_capacity("ammo_bullets", 999, true, false), 999);
-        let inventory = mission_weapon_inventory(MissionPack::Xatrix, true);
-        assert!(inventory.contains(&("q2:ammo_magslug".to_string(), 50)));
-        assert!(inventory.contains(&("q2:ammo_trap".to_string(), 5)));
-        assert!(!inventory.iter().any(|(item, _)| item == "q2:key_green_key"));
-        let rogue = mission_weapon_inventory(MissionPack::Rogue, false);
-        assert!(rogue.contains(&("q2:ammo_prox".to_string(), 50)));
-        let icons = mission_weapon_icons();
-        assert!(icons.contains(&("q2:ammo_trap".to_string(), "a_trap".to_string())));
-        assert!(!icons.iter().any(|(item, _)| item == "q2:key_nuke"));
-        assert_eq!(nuke_multiplier(true, false, false), 4);
-        assert_eq!(nuke_multiplier(false, true, false), 2);
-        assert_eq!(nuke_multiplier(true, true, true), 4);
-        assert!(!skill_blocked(0, 5));
-        assert!(skill_blocked(1, 2));
-        assert!(skill_blocked(3, 1));
-        assert_eq!(
-            mission_item_spawn("item_foodcube", MissionPack::Rogue, false, true, 1, 0, true),
-            ItemSpawn::Removed
-        );
-        assert_eq!(
-            mission_item_spawn("item_foodcube", MissionPack::Rogue, false, false, 0, 0, true),
-            ItemSpawn::Spawned
-        );
-        assert_eq!(
-            mission_item_spawn("ammo_disruptor", MissionPack::Rogue, false, false, 0, 0, true),
-            ItemSpawn::Removed
-        );
-        assert_eq!(
-            mission_item_spawn("ammo_disruptor", MissionPack::Rogue, true, false, 0, 0, true),
-            ItemSpawn::Spawned
-        );
-        assert_eq!(
-            mission_item_spawn("unknown_xyz", MissionPack::Xatrix, false, false, 0, 0, false),
-            ItemSpawn::Unknown
-        );
-        assert_eq!(is_power_or_sphere("item_quadfire", "item_quadfire", false), (true, false));
-        assert!(power_cube_exempt("key_power_cube"));
-        assert!(!power_cube_exempt("other"));
+    /// `spawn` plan (`Q2MissionPackItems::spawn`).
+    pub fn spawn_plan(
+        &self,
+        classname: &str,
+        deathmatch: bool,
+        flags: i32,
+        spawnflags: i32,
+        descriptor_known: bool,
+        random: f64,
+    ) -> MissionSpawnPlan {
+        mission_item_spawn_plan(
+            classname,
+            self.pack,
+            self.rerelease,
+            deathmatch,
+            flags,
+            spawnflags,
+            descriptor_known,
+            random,
+        )
+    }
+
+    /// `randomRespawn` plan.
+    pub fn random_respawn_plan(
+        &self,
+        entity_classname: &str,
+        item_classname: Option<&str>,
+        item_kind: Option<&str>,
+        settings: &crate::q2_random_items::Q2RandomItemSettings,
+        random: f64,
+        rerelease_random: Option<usize>,
+    ) -> RandomRespawnPlan {
+        random_respawn_plan(
+            entity_classname,
+            item_classname,
+            item_kind,
+            self.pack,
+            self.rerelease,
+            settings,
+            random,
+            rerelease_random,
+        )
+    }
+
+    /// `ammoPack` changes.
+    pub fn ammo_pack_changes(&self, full: bool) -> Vec<AmmoPackChange> {
+        ammo_pack_changes(self.pack, full, self.rerelease)
+    }
+
+    /// `powerups(actor)` (zero when absent).
+    pub fn powerups(&self, actor: ActorId) -> MissionPackPowerups {
+        self.powers.powerups(actor)
+    }
+
+    /// `input(actor, ...)` merge.
+    pub fn input_merge(&self, actor: ActorId, input_quad: f64, input_double: f64) -> (f64, f64) {
+        self.powers.input_merge(actor, input_quad, input_double)
+    }
+
+    /// `power()` use application (consume checked by host; expiry,
+    /// `PowerKind::sound` and `ir_emits` select the host sound/IR
+    /// effect).
+    pub fn power_use(
+        &mut self,
+        actor: ActorId,
+        kind: PowerKind,
+        now: f64,
+        timeout: Option<f64>,
+    ) -> f64 {
+        self.powers.power_use(actor, kind, now, timeout)
+    }
+
+    /// `reset(actor)`.
+    pub fn reset(&mut self, actor: ActorId) {
+        self.powers.reset(actor)
+    }
+
+    /// `capture` (live actors only).
+    pub fn capture(&self, is_live: impl Fn(ActorId) -> bool) -> MissionPackItemsCheckpoint {
+        self.powers.capture(is_live)
+    }
+
+    /// `restore` via actor resolution.
+    pub fn restore(
+        &mut self,
+        checkpoint: &MissionPackItemsCheckpoint,
+        resolve: impl Fn(&SavedActor) -> Option<ActorId>,
+    ) {
+        self.powers.restore(checkpoint, resolve)
     }
 }

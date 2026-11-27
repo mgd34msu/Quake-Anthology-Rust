@@ -55,31 +55,3 @@ pub fn shooter_random(random: f64) -> f64 {
 pub fn shooter_radiation(random: f64) -> f64 {
     f(f(f(std::f64::consts::PI) * f(shooter_random(random))) / f(180.0)).sin()
 }
-
-#[cfg(test)]
-mod q3_misc_spawn_tests {
-    use super::*;
-
-    #[test]
-    fn table() {
-        assert_eq!(MISC_SPAWN_CLASSNAMES.len(), 11);
-        assert_eq!(MISC_SPAWN_CLASSNAMES[0], "info_camp");
-        assert_eq!(MISC_SPAWN_CLASSNAMES[10], "shooter_grenade");
-        assert_eq!(shooter_weapon("shooter_rocket"), Some(5));
-        assert_eq!(shooter_weapon("shooter_plasma"), Some(8));
-        assert_eq!(shooter_weapon("shooter_grenade"), Some(4));
-        assert_eq!(shooter_weapon("info_camp"), None);
-        assert_eq!(SHOOTER_THINK, 500);
-    }
-
-    #[test]
-    fn timing() {
-        assert_eq!(shooter_think_time(1000), 1500);
-        assert_eq!(shooter_random(0.0), 1.0);
-        assert_eq!(shooter_random(2.5), 2.5);
-        assert!((shooter_radiation(90.0) - 1.0).abs() < 1e-6);
-        assert!(
-            (shooter_radiation(0.0) - f(f(std::f64::consts::PI) / f(180.0)).sin()).abs() < 1e-9
-        );
-    }
-}

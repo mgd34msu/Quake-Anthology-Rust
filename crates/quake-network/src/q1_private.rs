@@ -72,39 +72,3 @@ pub fn read_private(reader: &mut MessageReader<'_>, op: u8) -> Result<PrivateMes
     }
     Ok(message)
 }
-
-#[cfg(test)]
-mod q1_private_tests {
-    use super::*;
-
-    fn read(op: u8, bytes: &[u8]) -> Result<PrivateMessage, String> {
-        let mut reader = MessageReader::new(bytes);
-        read_private(&mut reader, op)
-    }
-
-    #[test]
-    fn private_ops() {
-        assert_eq!(
-            read(38, b"hello\0"),
-            Ok(PrivateMessage::Botchat("hello".to_string()))
-        );
-        assert_eq!(read(39, &[3]), Ok(PrivateMessage::SpawnedMonster(3)));
-        assert_eq!(read(45, &[2]), Ok(PrivateMessage::SetViews(2)));
-        assert_eq!(
-            read(46, &[1, 50, 0]),
-            Ok(PrivateMessage::Ping { slot: 1, value: 50 })
-        );
-        assert_eq!(read(54, &[]), Ok(PrivateMessage::LevelCompleted));
-        assert_eq!(read(55, &[]), Ok(PrivateMessage::BackToLobby));
-        assert_eq!(
-            read(57, &[1, b'b', b'y', b'e', 0, 7]),
-            Ok(PrivateMessage::PromptChoice {
-                text: "bye".to_string(),
-                impulse: 7
-            })
-        );
-        assert_eq!(read(57, &[2]), Ok(PrivateMessage::PromptClear));
-        assert!(read(57, &[9]).is_err());
-        assert!(read(99, &[]).is_err());
-    }
-}

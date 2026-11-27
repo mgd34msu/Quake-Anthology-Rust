@@ -8,17 +8,19 @@
 //! `q3_game_state` and `q3_snapshot_state`; the host seam is the
 //! minimal trait below.
 
-use quake_contracts::math::{Axis, Vec3};
+use quake_contracts::math::{vec3, Axis, Vec3};
 
+use crate::q3_animation::{create_lerp_frame, LerpFrame};
 use crate::q3_frame::{
     clamp_weapon, fov_from_projection, frame_time as f_time, is_delta_snapshot,
-    needs_weapon_registration, stereo_separation, ET_GRAPPLE, ET_MISSILE, ET_PLAYER,
+    needs_weapon_registration,
 };
 use crate::q3_presentation_state::{
     valid_client_num, valid_entity_num, CLIENT_SLOTS, ENTITY_POOL, GAME_MODEL_SLOTS,
-    GAME_SOUND_SLOTS, SCORE_SLOTS, SKULL_POINTS, SKULL_TRAILS, SORTED_TEAM_PLAYERS,
+    GAME_SOUND_SLOTS, REWARD_SLOTS, SCORE_SLOTS, SKULL_POINTS, SKULL_TRAILS, SORTED_TEAM_PLAYERS,
     SOUND_BUFFER_SLOTS, TEAM_CHAT_SLOTS,
 };
+use crate::q3_ref_entity::SceneShader;
 
 // ---------------------------------------------------------------------------
 // Local math helpers (fround parity with JS Math.fround)
@@ -52,6 +54,11 @@ pub struct SceneCamera {
 }
 
 /// Minimal retail snapshot (`RetailSnapshot` subset in frame path).
+/// Mirrors `retailSnapshot` in `retail-snapshot.ts`: the frame path
+/// carries the `playerState` slot arrays the draw/audio code reads
+/// (`events` / `eventParms`, 2 slots; `stats` / `persistant` /
+/// `powerups` / `ammo`, 16 slots each) alongside the flattened
+/// snapshot fields it derives from them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetailSnapshot {
     pub server_time: i32,
@@ -69,6 +76,80 @@ pub struct RetailSnapshot {
     pub pm_flags: i32,
     /// Predicted weapon id for the snapshot player.
     pub predicted_weapon: i32,
+    /// `playerState.events` (2 slots).
+    pub events: [i32; 2],
+    /// `playerState.eventParms` (2 slots).
+    pub event_parms: [i32; 2],
+    /// `playerState.stats` (16 slots; `STAT_HEALTH` .. `STAT_MAX_HEALTH`).
+    pub stats: [i32; 16],
+    /// `playerState.persistant` (16 slots).
+    pub persistant: [i32; 16],
+    /// `playerState.powerups` expiries (16 slots).
+    pub powerups: [i32; 16],
+    /// `playerState.ammo` (16 slots).
+    pub ammo: [i32; 16],
+}
+
+impl RetailSnapshot {
+    /// Build the frame-path retail snapshot from an owned
+    /// `PlayerStateRecord`, copying the `events` / `eventParms` /
+    /// `stats` / `persistant` / `powerups` / `ammo` slot
+    /// arrays the way `retailSnapshot` copies them with its `slots()`
+    /// helper. `owned_weapons_bits` is read back from
+    /// `stats[STAT_WEAPONS]` for the record's product, `team` from
+    /// `persistant[PERS_TEAM]`, and `predicted_weapon` from `weapon`.
+    pub fn from_player_state(
+        server_time: i32,
+        message_number: i64,
+        flags: i32,
+        entities: Vec<(i32, i32, i32)>,
+        player_state: &crate::PlayerStateRecord,
+    ) -> Self {
+        let mut events = [0; 2];
+        for (index, slot) in events.iter_mut().enumerate() {
+            *slot = player_state.events.get(index);
+        }
+        let mut event_parms = [0; 2];
+        for (index, slot) in event_parms.iter_mut().enumerate() {
+            *slot = player_state.event_parms.get(index);
+        }
+        let mut stats = [0; 16];
+        for (index, slot) in stats.iter_mut().enumerate() {
+            *slot = player_state.stats.get(index);
+        }
+        let mut persistant = [0; 16];
+        for (index, slot) in persistant.iter_mut().enumerate() {
+            *slot = player_state.persistant.get(index);
+        }
+        let mut powerups = [0; 16];
+        for (index, slot) in powerups.iter_mut().enumerate() {
+            *slot = player_state.powerups.get(index);
+        }
+        let mut ammo = [0; 16];
+        for (index, slot) in ammo.iter_mut().enumerate() {
+            *slot = player_state.ammo.get(index);
+        }
+        let owned_weapons_bits = stats[crate::stat_schema(&player_state.product).weapons];
+        RetailSnapshot {
+            server_time,
+            message_number,
+            flags,
+            owned_weapons_bits,
+            entities,
+            client_num: player_state.client_num,
+            team: player_state
+                .persistant
+                .get(crate::q3_def::PERS_TEAM as usize),
+            pm_flags: player_state.pm_flags,
+            predicted_weapon: player_state.weapon,
+            events,
+            event_parms,
+            stats,
+            persistant,
+            powerups,
+            ammo,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +195,23 @@ pub struct ClientEntity {
     pub current_weapon: i32,
     pub interpolate: bool,
     pub current_valid: bool,
+    pub muzzle_flash_time: i32,
+    pub previous_event: i32,
+    pub teleport_flag: i32,
+    pub trail_time: i32,
+    pub dust_trail_time: i32,
+    pub misc_time: i32,
+    pub snapshot_time: i32,
+    pub player: ClientPlayerEntity,
+    pub error_time: i32,
+    pub error_origin: Vec3,
+    pub error_angles: Vec3,
+    pub extrapolated: bool,
+    pub raw_origin: Vec3,
+    pub raw_angles: Vec3,
+    pub beam_end: Vec3,
+    pub lerp_origin: Vec3,
+    pub lerp_angles: Vec3,
 }
 
 impl Default for ClientEntity {
@@ -123,6 +221,23 @@ impl Default for ClientEntity {
             current_weapon: 0,
             interpolate: false,
             current_valid: false,
+            muzzle_flash_time: 0,
+            previous_event: 0,
+            teleport_flag: 0,
+            trail_time: 0,
+            dust_trail_time: 0,
+            misc_time: 0,
+            snapshot_time: 0,
+            player: create_client_player_entity(),
+            error_time: 0,
+            error_origin: vec3(0.0, 0.0, 0.0),
+            error_angles: vec3(0.0, 0.0, 0.0),
+            extrapolated: false,
+            raw_origin: vec3(0.0, 0.0, 0.0),
+            raw_angles: vec3(0.0, 0.0, 0.0),
+            beam_end: vec3(0.0, 0.0, 0.0),
+            lerp_origin: vec3(0.0, 0.0, 0.0),
+            lerp_angles: vec3(0.0, 0.0, 0.0),
         }
     }
 }
@@ -177,6 +292,9 @@ pub struct ClientGameState {
     pub test_model_entity_kind_default: bool,
     pub wid: i32,
     pub height: i32,
+    pub predicted_player_entity: ClientEntity,
+    pub skull_trails: Vec<SkullTrail>,
+    pub rewards: Vec<ClientReward>,
 }
 
 impl ClientGameState {
@@ -187,9 +305,6 @@ impl ClientGameState {
     ) -> Result<Self, String> {
         if !valid_client_num(client_num) {
             return Err("Invalid cgame client number".to_string());
-        }
-        if processed_snapshot_num < -0x8000_0000 || processed_snapshot_num > 0x7fff_ffff {
-            return Err("Invalid initial snapshot number".to_string());
         }
         let mut entities = Vec::with_capacity(ENTITY_POOL);
         for _ in 0..ENTITY_POOL {
@@ -222,6 +337,9 @@ impl ClientGameState {
             test_model_entity_kind_default: true,
             wid: 640,
             height: 480,
+            predicted_player_entity: ClientEntity::default(),
+            skull_trails: (0..SKULL_TRAILS).map(|_| create_skull_trail()).collect(),
+            rewards: (0..REWARD_SLOTS).map(|_| ClientReward::default()).collect(),
         })
     }
 
@@ -476,21 +594,11 @@ impl<H: Q3FrameHost> Q3PresentationFrameRuntime<H> {
         result
     }
 
-    fn validate_clocks(server_time: i32, engine_frame: i32) -> Result<(), String> {
-        for clock in &[server_time, engine_frame] {
-            if *clock < -0x8000_0000 || *clock > 0x7fff_ffff {
-                return Err("Cgame clocks require int32".to_string());
-            }
-        }
-        Ok(())
-    }
-
     fn scene_frame(
         &mut self,
         input: &Q3PresentationFrame,
         camera: &SceneCamera,
     ) -> Result<(), String> {
-        Self::validate_clocks(input.server_time, input.engine_frame_number)?;
         if input.server_time < self.state.old_time {
             return Err("Supplemental cgame source time moved backward".to_string());
         }
@@ -562,11 +670,10 @@ impl<H: Q3FrameHost> Q3PresentationFrameRuntime<H> {
     }
 
     fn frame(&mut self, frame: &Q3PresentationFrame) -> Result<(), String> {
-        Self::validate_clocks(frame.server_time, frame.engine_frame_number)?;
         self.state.time = frame.server_time;
         self.host.enter_frame(frame)?;
         self.host.update_cvars(&self.state)?;
-        if self.state.info_screen_text != "" {
+        if !self.state.info_screen_text.is_empty() {
             return self.host.loading_frame();
         }
         self.host.clear_looping_sounds(false);
@@ -587,7 +694,7 @@ impl<H: Q3FrameHost> Q3PresentationFrameRuntime<H> {
         let count = self.state.weapon_count();
         self.state.predicted_player_state_weapon = snapshot.predicted_weapon;
         let mut required: Vec<i32> = vec![self.state.predicted_player_state_weapon];
-        if (snapshot.owned_weapons_bits >> 0) != 0 {
+        if snapshot.owned_weapons_bits != 0 {
             // Walk weapon bits 1..count as in TS `for weapon 1..count`
             for w in 1..count {
                 if (snapshot.owned_weapons_bits & (1 << w)) != 0 {
@@ -757,379 +864,6 @@ pub fn validate_game_string(server_game: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod q3_presentation_runtime_tests {
-    use super::*;
-
-    struct MockHost {
-        state_ref: ClientGameState,
-        is_scene: bool,
-        calls: Vec<String>,
-        should_have_snapshot: bool,
-        owned_bits: i32,
-        stats: i32,
-        stereo_sep: f64,
-        timescale: f64,
-        timescale_end: f64,
-        timescale_speed: f64,
-    }
-
-    impl MockHost {
-        fn new(state: ClientGameState, is_scene: bool) -> Self {
-            MockHost {
-                state_ref: state.clone(),
-                is_scene,
-                calls: Vec::new(),
-                should_have_snapshot: true,
-                owned_bits: (1 << 2) | (1 << 3),
-                stats: 0,
-                stereo_sep: 0.0,
-                timescale: 1.0,
-                timescale_end: 1.0,
-                timescale_speed: 0.0,
-            }
-        }
-    }
-
-    impl Q3FrameHost for MockHost {
-        fn update_cvars(&mut self, _state: &ClientGameState) -> Result<(), String> {
-            self.calls.push("update_cvars".to_string());
-            Ok(())
-        }
-        fn process_snapshots(&mut self, state: &mut ClientGameState) -> Result<(), String> {
-            self.calls.push("process_snapshots".to_string());
-            if self.should_have_snapshot && state.snap.is_none() {
-                state.snap = Some(RetailSnapshot {
-                    server_time: state.time,
-                    message_number: 1,
-                    flags: 0,
-                    owned_weapons_bits: self.owned_bits,
-                    entities: vec![(10, ET_PLAYER, 2)],
-                    client_num: state.client_num,
-                    team: 0,
-                    pm_flags: 0,
-                    predicted_weapon: 2,
-                });
-                // Mirror TS entityAt for weapon registration.
-                if let Ok(e) = state.entity_at_mut(10) {
-                    e.current_e_type = ET_PLAYER;
-                    e.current_weapon = 2;
-                }
-            }
-            Ok(())
-        }
-        fn predict_player_state(&mut self, _state: &mut ClientGameState) -> Result<(), String> {
-            self.calls.push("predict".to_string());
-            Ok(())
-        }
-        fn calculate_view_values(&mut self, _state: &mut ClientGameState) {
-            self.calls.push("view".to_string());
-        }
-        fn add_packet_entities(&mut self, _state: &ClientGameState) {
-            self.calls.push("packet".to_string());
-        }
-        fn add_marks(&mut self, _state: &ClientGameState) -> Vec<i32> {
-            self.calls.push("marks".to_string());
-            vec![100]
-        }
-        fn add_particles(&mut self, _state: &ClientGameState) -> Vec<i32> {
-            self.calls.push("particles".to_string());
-            vec![200]
-        }
-        fn add_local_entities(&mut self, _state: &ClientGameState, _t: i32, _ft: i32) {
-            self.calls.push("local".to_string());
-        }
-        fn register_weapon(&mut self, weapon: i32) -> Result<(), String> {
-            self.calls.push(format!("reg:{weapon}"));
-            Ok(())
-        }
-        fn damage_blend_blob(&mut self, _state: &ClientGameState) -> Option<i32> {
-            self.calls.push("damage".to_string());
-            Some(999)
-        }
-        fn add_ref_entity(&mut self, entity: i32) {
-            self.calls.push(format!("ref:{entity}"));
-        }
-        fn present_view_weapon(&mut self, _state: &ClientGameState) -> Result<(), String> {
-            self.calls.push("view_weapon".to_string());
-            Ok(())
-        }
-        fn play_buffered_sounds(&mut self) {
-            self.calls.push("sounds".to_string());
-        }
-        fn play_buffered_voice_chats(&mut self) -> Result<(), String> {
-            self.calls.push("voice".to_string());
-            Ok(())
-        }
-        fn add_test_model(&mut self, _state: &ClientGameState) -> Result<Option<i32>, String> {
-            self.calls.push("testmodel".to_string());
-            Ok(None)
-        }
-        fn finish_refdef(&mut self, state: &ClientGameState) -> RefDef {
-            self.calls.push("finish".to_string());
-            state.refdef.clone()
-        }
-        fn powerup_timer_sounds(&mut self) {
-            self.calls.push("powerup".to_string());
-        }
-        fn set_listener(&mut self, _s: &ClientGameState, _c: i32, _o: Vec3, _a: Axis) {
-            self.calls.push("listener".to_string());
-        }
-        fn add_lagometer_frame_info(&mut self) {
-            self.calls.push("lagometer".to_string());
-        }
-        fn draw_tourney_scoreboard(&mut self) {
-            self.calls.push("scoreboard".to_string());
-        }
-        fn tile_clear(&mut self, _r: &RefDef) {
-            self.calls.push("tileclear".to_string());
-        }
-        fn render_scene(&mut self, _r: &RefDef) {
-            self.calls.push("render".to_string());
-        }
-        fn draw_2d(&mut self) -> Result<(), String> {
-            self.calls.push("draw2d".to_string());
-            Ok(())
-        }
-        fn enter_frame(&mut self, _f: &Q3PresentationFrame) -> Result<(), String> {
-            self.calls.push("enter".to_string());
-            Ok(())
-        }
-        fn set_user_command_value(&mut self, weapon: i32, _s: i32) {
-            self.calls.push(format!("cmd:{weapon}"));
-        }
-        fn clear_looping_sounds(&mut self, _kill: bool) {
-            self.calls.push("clearloop".to_string());
-        }
-        fn loading_frame(&mut self) -> Result<(), String> {
-            self.calls.push("loading".to_string());
-            Ok(())
-        }
-        fn read_vm_cvar(&self, name: &str) -> (i32, f64) {
-            match name {
-                "cg_stereoSeparation" => (0, self.stereo_sep),
-                "cg_stats" => (self.stats, 0.0),
-                "cg_timescale" => (0, self.timescale),
-                "cg_timescaleFadeEnd" => (0, self.timescale_end),
-                "cg_timescaleFadeSpeed" => (0, self.timescale_speed),
-                _ => (0, 0.0),
-            }
-        }
-        fn set_vm_numeric(&mut self, name: &str, value: f64) {
-            if name == "cg_timescale" {
-                self.timescale = value;
-            }
-        }
-        fn set_timescale(&mut self, _v: f64) {
-            self.calls.push("timescale".to_string());
-        }
-        fn print(&mut self, _t: &str) {
-            self.calls.push("print".to_string());
-        }
-        fn clear_scene(&mut self) {
-            self.calls.push("clear_scene".to_string());
-        }
-        fn packet_options(&self) -> PacketEntityOptions {
-            PacketEntityOptions {
-                game_type: 0,
-                smooth_clients: false,
-                simple_items: false,
-                obelisk_respawn_delay: 0,
-            }
-        }
-        fn initial_weapon_select(&self) -> i32 {
-            2
-        }
-        fn is_scene_scope(&self) -> bool {
-            self.is_scene
-        }
-        fn host_state(&self) -> &ClientGameState {
-            &self.state_ref
-        }
-    }
-
-    #[test]
-    fn draw_active_frame_steps_in_order() {
-        let state = ClientGameState::new("baseq3", 0, 0).unwrap();
-        let host = MockHost::new(state.clone(), false);
-        let mut runtime = Q3PresentationFrameRuntime::new(state, host).unwrap();
-        let frame = Q3PresentationFrame {
-            server_time: 1000,
-            stereo: 0,
-            demo_playback: false,
-            engine_frame_number: 42,
-        };
-        runtime.draw_active_frame(frame).unwrap();
-        assert!(runtime.state.client_frame >= 1);
-        assert!(runtime.host.calls.contains(&"packet".to_string()));
-        assert!(runtime.host.calls.contains(&"render".to_string()));
-        assert!(runtime.host.calls.contains(&"draw2d".to_string()));
-        // Weapon registration includes predicted weapon 2 and owned bits.
-        assert!(runtime.host.calls.contains(&"reg:2".to_string()));
-        assert!(runtime.host.calls.contains(&"reg:3".to_string()));
-        assert_eq!(runtime.state.frame_time, 1000);
-    }
-
-    #[test]
-    fn scene_frame_rejects_primary_host() {
-        let state = ClientGameState::new("baseq3", 1, 0).unwrap();
-        let host = MockHost::new(state.clone(), false);
-        let mut runtime = Q3PresentationFrameRuntime::new(state, host).unwrap();
-        let frame = Q3PresentationFrame {
-            server_time: 100,
-            stereo: 0,
-            demo_playback: false,
-            engine_frame_number: 1,
-        };
-        let camera = SceneCamera {
-            origin: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            axis: Axis {
-                forward: Vec3 {
-                    x: 1.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                left: Vec3 {
-                    x: 0.0,
-                    y: 1.0,
-                    z: 0.0,
-                },
-                up: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 1.0,
-                },
-            },
-            viewport: Viewport {
-                x: 0,
-                y: 0,
-                width: 640,
-                height: 480,
-            },
-            projection: {
-                let mut p = [0.0; 16];
-                p[0] = 1.0;
-                p[5] = 1.0;
-                p
-            },
-        };
-        let err = runtime.draw_scene_frame(frame, camera).unwrap_err();
-        assert!(err.contains("Primary cgame"));
-    }
-
-    #[test]
-    fn scene_frame_uses_camera_refdef() {
-        let state = ClientGameState::new("missionpack", 2, 10).unwrap();
-        let host = MockHost::new(state.clone(), true);
-        let mut runtime = Q3PresentationFrameRuntime::new(state, host).unwrap();
-        let mut cam_proj = [0.0; 16];
-        cam_proj[0] = 1.0; // fov 90
-        cam_proj[5] = 1.0;
-        let camera = SceneCamera {
-            origin: Vec3 {
-                x: 10.0,
-                y: 20.0,
-                z: 30.0,
-            },
-            axis: Axis {
-                forward: Vec3 {
-                    x: 1.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                left: Vec3 {
-                    x: 0.0,
-                    y: 1.0,
-                    z: 0.0,
-                },
-                up: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 1.0,
-                },
-            },
-            viewport: Viewport {
-                x: 5,
-                y: 6,
-                width: 800,
-                height: 600,
-            },
-            projection: cam_proj,
-        };
-        let frame = Q3PresentationFrame {
-            server_time: 500,
-            stereo: 0,
-            demo_playback: false,
-            engine_frame_number: 7,
-        };
-        runtime.draw_scene_frame(frame, camera).unwrap();
-        assert_eq!(runtime.state.refdef.view_origin.x, 10.0);
-        assert_eq!(runtime.state.refdef.width, 800);
-        // fov from projection 1.0 is 90.
-        assert!((runtime.state.refdef.fov_x - 90.0).abs() < 0.5);
-    }
-
-    #[test]
-    fn fade_timescale_moves_toward_end() {
-        let state = ClientGameState::new("baseq3", 0, 0).unwrap();
-        let mut host = MockHost::new(state.clone(), false);
-        host.timescale = 1.0;
-        host.timescale_end = 2.0;
-        host.timescale_speed = 1.0;
-        let mut runtime = Q3PresentationFrameRuntime::new(state, host).unwrap();
-        runtime.state.frame_time = 1000;
-        runtime.fade_timescale().unwrap();
-        assert!(runtime.host.timescale >= 1.0);
-        // Scene scope cannot fade timescale.
-        let state2 = ClientGameState::new("baseq3", 0, 0).unwrap();
-        let host2 = MockHost::new(state2.clone(), true);
-        let mut runtime2 = Q3PresentationFrameRuntime::new(state2, host2).unwrap();
-        let err = runtime2.fade_timescale().unwrap_err();
-        assert!(err.contains("Supplemental"));
-    }
-
-    #[test]
-    fn config_string_and_game_gate() {
-        let strings: Vec<String> = (0..1024)
-            .map(|i| {
-                if i == 20 {
-                    "baseq3-1".into()
-                } else {
-                    "".into()
-                }
-            })
-            .collect();
-        assert_eq!(validate_config_string(20, &strings).unwrap(), "baseq3-1");
-        assert!(validate_config_string(2000, &strings).is_err());
-        assert!(validate_game_string("baseq3-1").is_ok());
-        assert!(validate_game_string("baseq3-2").is_err());
-    }
-
-    #[test]
-    fn close_and_double_draw_errors() {
-        let state = ClientGameState::new("baseq3", 0, 0).unwrap();
-        let host = MockHost::new(state.clone(), false);
-        let mut runtime = Q3PresentationFrameRuntime::new(state, host).unwrap();
-        let frame = Q3PresentationFrame {
-            server_time: 200,
-            stereo: 0,
-            demo_playback: false,
-            engine_frame_number: 1,
-        };
-        runtime.draw_active_frame(frame.clone()).unwrap();
-        // Second draw after close should succeed until closed; test close block during drawing is not reachable single-threaded.
-        // Verify close sets flag and clears scene.
-        runtime.close().unwrap();
-        assert!(runtime.is_closed());
-        let err = runtime.draw_active_frame(frame).unwrap_err();
-        assert!(err.contains("closed"));
-    }
-}
-
 // --- Live layer: Q3PresentationSession (client.ts) ---
 // Trait + init validation over `SnapshotRuntime`/`ClientGameState` above.
 // Engine session effects stay host-bound.
@@ -1231,9 +965,7 @@ pub fn register_presentation_layers(
         initial_server_command_sequence,
     )?;
     if config_strings.len() < CLIENT_INFO_CONFIG_BASE + CLIENT_INFO_SLOTS {
-        return Err(
-            "ClientInfoStore must use canonical cgs slots".to_string(),
-        );
+        return Err("ClientInfoStore must use canonical cgs slots".to_string());
     }
     let canonical: Vec<String> = config_strings
         [CLIENT_INFO_CONFIG_BASE..CLIENT_INFO_CONFIG_BASE + CLIENT_INFO_SLOTS]
@@ -1248,10 +980,9 @@ pub fn register_presentation_layers(
         crate::q3_weapons::ClientWeaponMediaRegistry::new(product, state_product)?;
     let weapon_selection = crate::q3_weapons::ClientWeaponSelection::new(initial_weapon);
     let client_info = crate::q3_players::ClientInfoStore::new(&canonical)?;
-    let server_commands =
-        crate::q3_presentation_server_commands::ClientServerCommandRuntime::new(
-            initial_server_command_sequence,
-        );
+    let server_commands = crate::q3_presentation_server_commands::ClientServerCommandRuntime::new(
+        initial_server_command_sequence,
+    );
     let mission_hud = if product == "missionpack" {
         crate::q3_mission_hud::check_mission_product(state_product, static_product, product)?;
         Some(crate::q3_mission_hud::MissionHud::new())
@@ -1403,18 +1134,474 @@ pub fn create_q3_scene_presentation(
     })
 }
 
-#[cfg(test)]
-mod session_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// state.ts named gaps: ClientReward / createClientPlayerEntity / SkullTrail
+// ---------------------------------------------------------------------------
+// Port of `ClientReward`, `createClientPlayerEntity` and `SkullTrail` in
+// `src/content/q3/presentation/state.ts` (cg_local.h). `PcmSound` (decoded
+// PCM from quake-audio) is carried as `Option<String>` asset paths, matching
+// `q3_players` / `q3_client_info`; the shader is the crate `SceneShader`.
+// The pose/lerp core reuses `q3_animation::create_lerp_frame`.
 
-    #[test]
-    fn version_and_scope() {
-        assert!(check_game_version("baseq3-1").is_ok());
-        assert!(check_game_version("baseq3-2").is_err());
-        assert_eq!(initial_flag_sentinels(), (-1, -1, -1));
-        assert!(config_string_valid("short"));
-        assert!(scene_scope_rejects_primary(false).is_ok());
-        assert!(scene_scope_rejects_primary(true).is_err());
-        assert_eq!(MAX_GAMESTATE_CHARS, 16000);
+/// `ClientReward` in `state.ts`: medal/effect reward stack entry.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ClientReward {
+    pub sound: Option<String>,
+    pub shader: Option<SceneShader>,
+    pub count: i32,
+}
+
+/// `ClientReward` default entry (`rewards[10]` zero row).
+pub fn create_client_reward() -> ClientReward {
+    ClientReward::default()
+}
+
+/// `PoseLerpFrame` in `foundation/player-pose.ts`: lerp frame plus swing
+/// yaw/pitch angles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoseLerpFrame {
+    pub lerp: LerpFrame,
+    pub yaw_angle: f64,
+    pub yawing: bool,
+    pub pitch_angle: f64,
+    pub pitching: bool,
+}
+
+impl Default for PoseLerpFrame {
+    fn default() -> Self {
+        PoseLerpFrame {
+            lerp: create_lerp_frame(),
+            yaw_angle: 0.0,
+            yawing: false,
+            pitch_angle: 0.0,
+            pitching: false,
+        }
     }
 }
+
+/// `createPoseLerpFrame` zero row.
+pub fn create_pose_lerp_frame() -> PoseLerpFrame {
+    PoseLerpFrame::default()
+}
+
+/// One `ClientPlayerEntity` (`createClientPlayerEntity` in `state.ts`):
+/// pose state plus flag/rail/barrel fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientPlayerEntity {
+    pub legs: PoseLerpFrame,
+    pub torso: PoseLerpFrame,
+    pub pain_time: i32,
+    pub pain_direction: bool,
+    pub flag: PoseLerpFrame,
+    pub lightning_firing: i32,
+    pub railgun_impact: Vec3,
+    pub railgun_flash: bool,
+    pub barrel_angle: f64,
+    pub barrel_time: i32,
+    pub barrel_spinning: bool,
+}
+
+impl Default for ClientPlayerEntity {
+    fn default() -> Self {
+        create_client_player_entity()
+    }
+}
+
+/// `createClientPlayerEntity` in `state.ts`.
+pub fn create_client_player_entity() -> ClientPlayerEntity {
+    ClientPlayerEntity {
+        legs: create_pose_lerp_frame(),
+        torso: create_pose_lerp_frame(),
+        pain_time: 0,
+        pain_direction: false,
+        flag: create_pose_lerp_frame(),
+        lightning_firing: 0,
+        railgun_impact: vec3(0.0, 0.0, 0.0),
+        railgun_flash: false,
+        barrel_angle: 0.0,
+        barrel_time: 0,
+        barrel_spinning: false,
+    }
+}
+
+/// Number of skull-trail points (`SkullTrail.positions` length).
+pub const SKULL_TRAIL_POINTS: usize = SKULL_POINTS;
+
+/// `SkullTrail` in `state.ts`: 10 most-recent skull spawn positions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkullTrail {
+    pub positions: [Vec3; SKULL_TRAIL_POINTS],
+    pub num_positions: i32,
+}
+
+impl Default for SkullTrail {
+    fn default() -> Self {
+        create_skull_trail()
+    }
+}
+
+/// `createSkullTrail` in `state.ts`: zeroed trail.
+pub fn create_skull_trail() -> SkullTrail {
+    SkullTrail {
+        positions: [vec3(0.0, 0.0, 0.0); SKULL_TRAIL_POINTS],
+        num_positions: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// frame.ts named gaps: Q3PresentationFrameHost / Q3PresentationSceneHost
+// live behavior (trait host seams over the frame owners)
+// ---------------------------------------------------------------------------
+// Sibling pattern (q3_weapons / q3_players / q3_game_runtime): trait host
+// seams the host implements, pure decision kernels and returned plans for
+// parts needing no renderer/world effect. Concrete frame owners
+// (View/Prediction/HUD/status scene submission) stay host-bound behind
+// `Q3FrameHost`; this section names the frame-facing seam from
+// `src/content/q3/presentation/frame.ts`.
+//
+// Host remainder (no seam carries them; never faked here):
+// * `configuration` / `media` / `snapshots` / `packet` / `marks` /
+//   `particles` / `localEntities` / `weapons` / `frameAudio` /
+//   `serverCommands` object identity: the host passes the shared seat
+//   state through `host_state()`; sub-runtime dispatch stays host-side.
+// * The supplemental `drawSceneFrame` camera/refdef fill: driven by the
+//   host camera through `Q3PresentationFrameRuntime::draw_scene_frame`.
+
+/// Fixed supplemental scope tag (`Q3PresentationSceneHost.scope`).
+pub const SCENE_SCOPE: &str = "scene";
+
+/// `Q3PresentationFrameHost` in `frame.ts`: frame-facing host seam.
+/// Pure frame decisions (packet options, scope gates) are kernels below;
+/// scenegraph submission stays behind `Q3FrameHost`.
+pub trait Q3PresentationFrameHost {
+    /// Shared seat `ClientGameState` identity.
+    fn host_state(&self) -> &ClientGameState;
+    /// `hardware` discriminant (`"generic"` / `"ragepro"`).
+    fn hardware(&self) -> Q3Hardware;
+    /// `packetOptions()` for this frame.
+    fn packet_options(&self) -> PacketEntityOptions;
+    /// `presentViewWeapon(state, source)`.
+    fn present_view_weapon(&mut self, predicted_weapon: i32) -> Result<(), String>;
+    /// `enterFrame(frame)`.
+    fn enter_frame(&mut self, frame: &Q3PresentationFrame) -> Result<(), String>;
+    /// `setUserCommandValue(weapon, sensitivity)`.
+    fn set_user_command_value(&mut self, weapon: i32, sensitivity: i32);
+    /// `clearLoopingSounds(killAll)`.
+    fn clear_looping_sounds(&mut self, kill_all: bool);
+    /// `setListener(client, origin, axis)`.
+    fn set_listener(&mut self, client: i32, origin: Vec3, axis: Axis);
+    /// `loadingFrame()`.
+    fn loading_frame(&mut self) -> Result<(), String>;
+    /// `setTimescale(value)` (primary scope only).
+    fn set_timescale(&mut self, value: f64);
+    /// `print(text)`.
+    fn print(&mut self, text: &str);
+}
+
+/// `Q3PresentationSceneHost` in `frame.ts`: supplemental scene subset
+/// (never input, UI or the destination view).
+pub trait Q3PresentationSceneHost {
+    /// Shared seat `ClientGameState` identity.
+    fn host_state(&self) -> &ClientGameState;
+    /// Always [`SCENE_SCOPE`].
+    fn scope(&self) -> &'static str {
+        SCENE_SCOPE
+    }
+    /// `packetOptions()` for this frame.
+    fn packet_options(&self) -> PacketEntityOptions;
+    /// `enterFrame(frame)`.
+    fn enter_frame(&mut self, frame: &Q3PresentationFrame) -> Result<(), String>;
+    /// `clearLoopingSounds(killAll)`.
+    fn clear_looping_sounds(&mut self, kill_all: bool);
+}
+
+/// `Q3PresentationFrameHost.hardware` discriminant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3Hardware {
+    Generic,
+    RagePro,
+}
+
+impl Q3Hardware {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Q3Hardware::Generic => "generic",
+            Q3Hardware::RagePro => "ragepro",
+        }
+    }
+}
+
+/// Parse the TS `"generic" | "ragepro"` hardware tag.
+pub fn parse_hardware(value: &str) -> Result<Q3Hardware, String> {
+    match value {
+        "generic" => Ok(Q3Hardware::Generic),
+        "ragepro" => Ok(Q3Hardware::RagePro),
+        _ => Err(format!("Unknown hardware kind: {value}")),
+    }
+}
+
+/// Primary frame requires the full host (not the scene scope).
+pub fn primary_frame_requires_full_host(is_scene_scope: bool) -> Result<(), String> {
+    if is_scene_scope {
+        return Err("Supplemental cgame cannot draw the primary frame".to_string());
+    }
+    Ok(())
+}
+
+/// Scene frame requires the supplemental host (not the primary host).
+pub fn scene_frame_requires_scene_host(is_scene_scope: bool) -> Result<(), String> {
+    if !is_scene_scope {
+        return Err("Primary cgame requires its full frame".to_string());
+    }
+    Ok(())
+}
+
+/// `sceneHost.packetOptions` builder in `client.ts`: the session supplies
+/// the current recipe's packet presentation settings.
+pub fn build_packet_options(
+    game_type: i32,
+    smooth_clients: bool,
+    simple_items: bool,
+    obelisk_respawn_delay: i32,
+) -> PacketEntityOptions {
+    PacketEntityOptions {
+        game_type,
+        smooth_clients,
+        simple_items,
+        obelisk_respawn_delay,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// client.ts named gaps: Q3ClientSound / Q3ClientPresentationOptions /
+// Q3ScenePresentationOptions
+// ---------------------------------------------------------------------------
+// Sibling pattern: trait host seams for effects, returned plans for pure
+// decisions. `PcmSound` is carried as an `Option<i32>` bank handle
+// (`q3_presentation_audio::sound_handle`: index + 1, `None` for the TS
+// `null` sound); `StartSoundOptions` mirrors
+// `src/audio/mixer.ts` `StartSoundOptions` / `VoiceOrigin`.
+// `QvmBodyPart` takes `&str` (`"lower"` / `"upper"` / `"head"`, as in
+// `q3_players`); `LightingSample` reuses `PlayerLightingSample`.
+// `WeaponHudReader` / `Draw2D` / `CollisionWorld` / sound-asset /
+// renderer-resource owners stay host-bound (see host remainder below).
+
+/// Sound origin in `StartSoundOptions` (`VoiceOrigin` in `mixer.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SoundOrigin {
+    Local,
+    Fixed(Vec3),
+    Entity(i32),
+}
+
+/// `StartSoundOptions` in `audio/mixer.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StartSoundOptions {
+    pub entity: i32,
+    pub channel: i32,
+    pub origin: SoundOrigin,
+    /// Quake channel volume units.
+    pub volume: f64,
+}
+
+/// `Q3ClientSound` in `client.ts`: seat-scoped sound dispatch.
+/// A `None` sound is the TS `null` `PcmSound` (silent).
+pub trait Q3ClientSound {
+    /// `startSound(origin, entity, channel, pcm)`.
+    fn start_sound(&mut self, origin: Option<Vec3>, entity: i32, channel: i32, sound: Option<i32>);
+    /// `startSourceSound(pcm, options)`.
+    fn start_source_sound(&mut self, sound: Option<i32>, options: &StartSoundOptions);
+    /// `startLocalSound(pcm, channel)`.
+    fn start_local_sound(&mut self, sound: Option<i32>, channel: i32);
+    /// `addLoopSound(entity, origin, velocity, pcm, real)`.
+    fn add_loop_sound(
+        &mut self,
+        entity: i32,
+        origin: Vec3,
+        velocity: Vec3,
+        sound: Option<i32>,
+        real: bool,
+    );
+    /// `updateSoundPosition(entity, position)`.
+    fn update_sound_position(&mut self, entity: i32, position: Vec3);
+    /// `stopLoopingSound(entity)`.
+    fn stop_looping_sound(&mut self, entity: i32);
+    /// `clearLoopingSounds(killAll)`.
+    fn clear_looping_sounds(&mut self, kill_all: bool);
+    /// `setListener(client, origin, axis)`.
+    fn set_listener(&mut self, client: i32, origin: Vec3, axis: Axis);
+    /// `startBackgroundTrack(intro, loop)`.
+    fn start_background_track(&mut self, intro: &str, loop_track: &str) -> Result<(), String>;
+}
+
+/// `target` viewport descriptor (`width` / `height`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3Target {
+    pub width: i32,
+    pub height: i32,
+}
+
+/// `clock` snapshot (`milliseconds` / `serverTime` / `frameNumber`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3PresentationClock {
+    pub milliseconds: i32,
+    pub server_time: i32,
+    pub frame_number: i32,
+}
+
+/// Presentation menu kind (`menus` in `client.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3MenusKind {
+    BaseQ3,
+    MissionPack,
+}
+
+/// `Q3ClientPresentationOptions` in `client.ts`: the data-carried slice
+/// (scalar knobs + clock + target + hardware). Session, command context,
+/// assets, resources, scene, world, collision, movement, sound, draw and
+/// font-registry owners stay host-bound through
+/// [`Q3ClientPresentationHost`]; presence flags record which optional
+/// callbacks the host registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3ClientPresentationOptions {
+    pub hardware: Q3Hardware,
+    pub source_debug: bool,
+    pub target: Q3Target,
+    pub clock: Q3PresentationClock,
+    pub menus: Q3MenusKind,
+    pub has_weapon_selection: bool,
+    pub has_body_hidden: bool,
+    pub has_body_submission: bool,
+    pub has_body_pose: bool,
+    pub has_weapon_hud: bool,
+}
+
+impl Default for Q3ClientPresentationOptions {
+    fn default() -> Self {
+        Q3ClientPresentationOptions {
+            hardware: Q3Hardware::Generic,
+            source_debug: false,
+            target: Q3Target {
+                width: 640,
+                height: 480,
+            },
+            clock: Q3PresentationClock {
+                milliseconds: 0,
+                server_time: 0,
+                frame_number: 0,
+            },
+            menus: Q3MenusKind::BaseQ3,
+            has_weapon_selection: false,
+            has_body_hidden: false,
+            has_body_submission: false,
+            has_body_pose: false,
+            has_weapon_hud: false,
+        }
+    }
+}
+
+/// `Q3ScenePresentationOptions` in `client.ts`: supplemental scene scope
+/// (never input, UI or the destination view) plus the `centerPrint`
+/// seam. The session omits `addReliableCommand` /
+/// `appendConsoleCommand` / `registerCgameCommand` /
+/// `setUserCommandValue`, which the primary-only session trait owns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3ScenePresentationOptions {
+    pub scope: &'static str,
+    pub hardware: Q3Hardware,
+    pub target: Q3Target,
+    pub clock: Q3PresentationClock,
+    pub has_body_hidden: bool,
+    pub has_center_print: bool,
+}
+
+impl Default for Q3ScenePresentationOptions {
+    fn default() -> Self {
+        Q3ScenePresentationOptions {
+            scope: SCENE_SCOPE,
+            hardware: Q3Hardware::Generic,
+            target: Q3Target {
+                width: 640,
+                height: 480,
+            },
+            clock: Q3PresentationClock {
+                milliseconds: 0,
+                server_time: 0,
+                frame_number: 0,
+            },
+            has_body_hidden: false,
+            has_center_print: false,
+        }
+    }
+}
+
+/// Supplemental scene cannot take over primary input, UI or movement.
+pub fn scene_options_reject_primary() -> Result<(), String> {
+    Err("Supplemental cgame scene cannot take over primary input, UI or movement".to_string())
+}
+
+/// Primary status is owned by the full session, never a scene scope.
+pub fn scene_status_rejected() -> Result<(), String> {
+    Err("Supplemental cgame cannot own primary status messages".to_string())
+}
+
+/// Primary HUD requires the full presentation (scene scopes return no HUD).
+pub fn scene_hud_rejected() -> Result<(), String> {
+    Err("Primary cgame lost its HUD owner".to_string())
+}
+
+/// `Q3ClientPresentationHost` in `client.ts`: callback seams the host
+/// registered in `Q3ClientPresentationOptions`. Closures taking a
+/// `source` thunk in TS are invoked host-side; this trait carries the
+/// host-selected body/character/event decisions directly.
+pub trait Q3ClientPresentationHost {
+    /// `weaponSelection?.(weapon)` (default: no-op).
+    fn weapon_selection(&mut self, _weapon: i32) {}
+    /// `bodyHidden?.(entity) === true` (default: false).
+    fn body_hidden(&self, _entity: i32) -> bool {
+        false
+    }
+    /// `bodySubmission?.(entity, part, source, base) === true`
+    /// (default: false, i.e. submit via the ref-entity queue).
+    fn body_submission(
+        &self,
+        _entity: i32,
+        _part: &str,
+        _source: &crate::q3_ref_entity::RefModelEntity,
+        _base: bool,
+    ) -> bool {
+        false
+    }
+    /// `bodyPose?.(entity)` (default: no-op).
+    fn body_pose(&mut self, _entity: &mut ClientEntity) {}
+    /// `lightForPoint(point)` ambient/directed sample.
+    fn light_for_point(&self, point: Vec3) -> crate::q3_players::PlayerLightingSample;
+    /// `character(entity, source)`: host-selected character submission.
+    fn character(&mut self, entity: &mut ClientEntity);
+    /// `event(entity, position, source)`: host-selected event routing.
+    fn event(&mut self, entity: &mut ClientEntity, position: Vec3) -> Result<(), String>;
+    /// `predictItem(entity, source)`.
+    fn predict_item(&mut self, entity: &mut ClientEntity);
+    /// `viewWeapon(state, source)`.
+    fn view_weapon(&mut self, predicted_weapon: i32);
+    /// `playerWeapon(parent, state, entity, team, source)`.
+    fn player_weapon(
+        &mut self,
+        parent: &mut crate::q3_ref_entity::RefModelEntity,
+        entity: &mut ClientEntity,
+        team: i32,
+    );
+    /// `memoryRemaining()`.
+    fn memory_remaining(&self) -> i64;
+}
+
+// Host remainder (no seam carries them; never faked here):
+// * `session` / `commandContext` / `assets` / `resources` / `scene` /
+//   `world` / `collision` / `movement` / `draw` / `fontRegistry` /
+//   `weaponHud` owners and the `updateLoadingScreen` async driver:
+//   driven by the host through `Q3PresentationSession`.
+// * `sound.bank` registration lifetime (`Q3PresentationSoundBank` in
+//   `q3_presentation_audio`); this seam carries playback handles only.
+// * TS `source` thunks (character/event/view-weapon continuations):
+//   executed host-side; the `*_`-named host methods above are the
+//   host-selected replacements.

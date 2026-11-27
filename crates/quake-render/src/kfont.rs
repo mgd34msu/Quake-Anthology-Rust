@@ -85,12 +85,13 @@ pub fn parse_kfont(text: &str) -> Option<ParsedKfont> {
 
 fn parse_int(token: &str) -> f64 {
     // JS `parseInt(token, 10)`: leading whitespace/sign/digits.
-    let bytes = token.bytes();
+    let trimmed = token.trim_start();
+    let bytes = trimmed.bytes();
     let mut digits = String::new();
     for b in bytes {
-        if b.is_ascii_digit() && digits.len() < 15 {
-            digits.push(b as char);
-        } else if digits.is_empty() && (b == b'-' || b == b'+') {
+        if (b.is_ascii_digit() && digits.len() < 18)
+            || (digits.is_empty() && (b == b'-' || b == b'+'))
+        {
             digits.push(b as char);
         } else {
             break;
@@ -115,15 +116,14 @@ pub struct Kfont {
 /// `SCR_KFontLookup` in `text/kfont.ts`.
 pub fn scr_kfont_lookup(font: &Kfont, codepoint: i64) -> Option<KfontChar> {
     let index = codepoint - KFONT_ASCII_MIN;
-    if index < 0 || index >= KFONT_NUM_CHARS {
-        return None;
+    if (0..KFONT_NUM_CHARS).contains(&index) {
+        if let Some(Some(ch)) = font.chars.get(index as usize).copied() {
+            if ch.w != 0.0 {
+                return Some(ch);
+            }
+        }
     }
-    let ch = font.chars.get(index as usize).copied()?;
-    let ch = ch?;
-    if ch.w == 0.0 {
-        return None;
-    }
-    Some(ch)
+    kfont_glyph(font, codepoint)
 }
 
 /// `kfontGlyph` in `text/kfont.ts`.
@@ -134,6 +134,3 @@ pub fn kfont_glyph(font: &Kfont, codepoint: i64) -> Option<KfontChar> {
     }
     Some(ch)
 }
-
-#[cfg(test)]
-mod tests;

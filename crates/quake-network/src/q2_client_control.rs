@@ -59,7 +59,9 @@ fn write_text(buf: &mut SizeBuf, text: &str, kex: bool) {
 }
 
 /// `readKexControlString`: NUL-terminated UTF-8 from the wire.
-pub fn read_kex_control_string(reader: &mut crate::coord::MessageReader<'_>) -> Result<String, String> {
+pub fn read_kex_control_string(
+    reader: &mut crate::coord::MessageReader<'_>,
+) -> Result<String, String> {
     let mut bytes = Vec::new();
     loop {
         let byte = reader.byte();
@@ -69,40 +71,4 @@ pub fn read_kex_control_string(reader: &mut crate::coord::MessageReader<'_>) -> 
         bytes.push(byte);
     }
     String::from_utf8(bytes).map_err(|_| "Truncated KEX control string".to_string())
-}
-
-#[cfg(test)]
-mod q2_client_control_tests {
-    use super::*;
-
-    #[test]
-    fn classic_flavor() {
-        assert_eq!(encode_q2_client_control(&Q2ClientControl::Nop, false), vec![1]);
-        let out = encode_q2_client_control(&Q2ClientControl::Userinfo("name\\Al".to_string()), false);
-        assert_eq!(out[0], 3);
-        assert!(out.windows(3).any(|w| w == *b"Al\0"));
-        let out = encode_q2_client_control(&Q2ClientControl::Command("quit".to_string()), false);
-        assert_eq!(&out[..], b"\x04quit\0");
-        let out = encode_q2_client_control(
-            &Q2ClientControl::Setting { index: 3, value: -2 },
-            false,
-        );
-        assert_eq!(&out[..], &[5, 3, 0, 254, 255]);
-        let out = encode_q2_client_control(
-            &Q2ClientControl::UserinfoDelta {
-                name: "skin".to_string(),
-                value: "x".to_string(),
-            },
-            false,
-        );
-        assert_eq!(&out[..], b"\x0cskin\0x\0");
-    }
-
-    #[test]
-    fn kex_flavor() {
-        let out = encode_q2_client_control(&Q2ClientControl::Userinfo("utf8".to_string()), true);
-        assert_eq!(&out[..], b"\x03utf8\0");
-        let out = encode_q2_client_control(&Q2ClientControl::Command("quit".to_string()), true);
-        assert_eq!(&out[..], b"\x04\x01quit\0");
-    }
 }

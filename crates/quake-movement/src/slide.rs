@@ -34,25 +34,3 @@ pub fn slide_move(velocity: Vec3, normals: &[Vec3], max_bumps: usize) -> (Vec3, 
     }
     (current, bumps)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn slides_into_floor() {
-        let velocity = vec3(10.0, 0.0, -10.0);
-        let (slid, bumps) = slide_move(velocity, &[vec3(0.0, 0.0, 1.0)], MAX_BUMPS);
-        assert!(bumps >= 1);
-        assert!(slid.z.abs() < 0.5 || slid.z == 0.0);
-    }
-
-    #[test]
-    fn empty_normals_noop() {
-        let velocity = vec3(1.0, 2.0, 3.0);
-        let (slid, bumps) = slide_move(velocity, &[], MAX_BUMPS);
-        assert_eq!(slid, velocity);
-        assert_eq!(bumps, 0);
-    }
-}

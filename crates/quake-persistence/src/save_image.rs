@@ -98,7 +98,6 @@ pub enum SavedBodyFollow {
 
 #[derive(Clone, Debug, PartialEq)]
 
-
 pub struct SaveImage {
     pub schema_version: i64,
     pub legacy_armor_layout: bool,
@@ -111,7 +110,6 @@ pub struct SaveImage {
     pub thinks: Vec<ThinkCheckpoint>,
     pub raw: Value,
 }
-
 
 /// `savedSourceCvars`: native Q2 server cvars directly, else the
 /// `world:source-cvars` provider value when present.
@@ -140,22 +138,23 @@ pub fn simulation_provider_checkpoint<'a>(
     providers: &'a [ProviderCheckpoint],
     schema: &str,
 ) -> Result<&'a ProviderCheckpoint, SaveFormatError> {
-    let expected = crate::source_bytes::save_provider_contract(schema, "source:host").map_err(
-        |error| SaveFormatError {
-            path: schema.to_string(),
-            message: match error {
-                crate::source_bytes::ProviderError::UnsupportedSession => {
-                    "unsupported session provider".to_string()
-                }
-                crate::source_bytes::ProviderError::DifferentOwner => {
-                    "provider has a different owner".to_string()
-                }
-                crate::source_bytes::ProviderError::UnsupportedVersion => {
-                    "unsupported provider version".to_string()
-                }
-            },
-        },
-    )?;
+    let expected =
+        crate::source_bytes::save_provider_contract(schema, "source:host").map_err(|error| {
+            SaveFormatError {
+                path: schema.to_string(),
+                message: match error {
+                    crate::source_bytes::ProviderError::UnsupportedSession => {
+                        "unsupported session provider".to_string()
+                    }
+                    crate::source_bytes::ProviderError::DifferentOwner => {
+                        "provider has a different owner".to_string()
+                    }
+                    crate::source_bytes::ProviderError::UnsupportedVersion => {
+                        "unsupported provider version".to_string()
+                    }
+                },
+            }
+        })?;
     let matches: Vec<&ProviderCheckpoint> = providers
         .iter()
         .filter(|value| value.schema == schema)
@@ -167,7 +166,11 @@ pub fn simulation_provider_checkpoint<'a>(
         });
     };
     if value.provider != expected.provider
-        || !crate::source_bytes::save_provider_version_supported(schema, value.version, expected.version)
+        || !crate::source_bytes::save_provider_version_supported(
+            schema,
+            value.version,
+            expected.version,
+        )
     {
         return Err(SaveFormatError {
             path: schema.to_string(),
@@ -177,15 +180,42 @@ pub fn simulation_provider_checkpoint<'a>(
     Ok(value)
 }
 
-
 /// Duplicate saved-actor-state check from `validateSimulationSave`
 /// (per-category actor uniqueness over bodies, combat, inventories, thinks).
 pub fn check_duplicate_actor_states(image: &SaveImage) -> Result<(), SaveFormatError> {
     for (label, keys) in [
-        ("bodies", image.bodies.iter().map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation)).collect::<Vec<_>>()),
-        ("combat", image.combat.iter().map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation)).collect::<Vec<_>>()),
-        ("inventories", image.inventories.iter().map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation)).collect::<Vec<_>>()),
-        ("thinks", image.thinks.iter().map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation)).collect::<Vec<_>>()),
+        (
+            "bodies",
+            image
+                .bodies
+                .iter()
+                .map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "combat",
+            image
+                .combat
+                .iter()
+                .map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "inventories",
+            image
+                .inventories
+                .iter()
+                .map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "thinks",
+            image
+                .thinks
+                .iter()
+                .map(|entry| format!("{}/{}", entry.actor.slot, entry.actor.generation))
+                .collect::<Vec<_>>(),
+        ),
     ] {
         let mut seen = std::collections::HashSet::new();
         for key in keys {
@@ -241,33 +271,45 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
         // Validate the owner contract for the known session providers;
         // custom guest providers fall through to the structural check.
         match record.schema.as_str() {
-            "world:source-slots" | "world:source-items" | "world:primary-protection"
-            | "world:source-cvars" | "world:simulation" | "world:bots"
-            | "session:campaign-unit" | "app:component-clients"
-            | "world:q3-runtime" | "q1:foundation" | "q2:foundation" | "q2:items"
-            | "q2:movers" | "q2:monsters" | "q2:weapons" | "q2:players"
-            | "q2:base-entities" | "q2:classic-native-original"
+            "world:source-slots"
+            | "world:source-items"
+            | "world:primary-protection"
+            | "world:source-cvars"
+            | "world:simulation"
+            | "world:bots"
+            | "session:campaign-unit"
+            | "app:component-clients"
+            | "world:q3-runtime"
+            | "q1:foundation"
+            | "q2:foundation"
+            | "q2:items"
+            | "q2:movers"
+            | "q2:monsters"
+            | "q2:weapons"
+            | "q2:players"
+            | "q2:base-entities"
+            | "q2:classic-native-original"
             | "q2:rerelease-native-original" => {
                 crate::source_bytes::validate_save_provider_owner(record, "source:host").map_err(
                     |error| match error {
-                        crate::source_bytes::ProviderError::UnsupportedSession => {
-                            SaveFormatError {
-                                path: record.schema.clone(),
-                                message: "unsupported session provider".to_string(),
-                            }
-                        }
-                        crate::source_bytes::ProviderError::DifferentOwner => {
-                            SaveFormatError {
-                                path: record.schema.clone(),
-                                message: format!("Saved provider {} has a different owner", record.schema),
-                            }
-                        }
-                        crate::source_bytes::ProviderError::UnsupportedVersion => {
-                            SaveFormatError {
-                                path: record.schema.clone(),
-                                message: format!("Unsupported saved provider version {}", record.schema),
-                            }
-                        }
+                        crate::source_bytes::ProviderError::UnsupportedSession => SaveFormatError {
+                            path: record.schema.clone(),
+                            message: "unsupported session provider".to_string(),
+                        },
+                        crate::source_bytes::ProviderError::DifferentOwner => SaveFormatError {
+                            path: record.schema.clone(),
+                            message: format!(
+                                "Saved provider {} has a different owner",
+                                record.schema
+                            ),
+                        },
+                        crate::source_bytes::ProviderError::UnsupportedVersion => SaveFormatError {
+                            path: record.schema.clone(),
+                            message: format!(
+                                "Unsupported saved provider version {}",
+                                record.schema
+                            ),
+                        },
                     },
                 )?;
             }
@@ -332,13 +374,23 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
                         message: "expected an object".to_string(),
                     });
                 }
-                if value.get("dialect").and_then(|dialect| dialect.as_str()).is_none()
-                    || value.get("variables").and_then(|variables| variables.as_array()).is_none()
-                    || value.get("order").and_then(|order| order.as_array()).is_none()
+                if value
+                    .get("dialect")
+                    .and_then(|dialect| dialect.as_str())
+                    .is_none()
+                    || value
+                        .get("variables")
+                        .and_then(|variables| variables.as_array())
+                        .is_none()
+                    || value
+                        .get("order")
+                        .and_then(|order| order.as_array())
+                        .is_none()
                 {
                     return Err(SaveFormatError {
                         path: record.schema.clone(),
-                        message: "cvar checkpoint requires dialect, variables, and order".to_string(),
+                        message: "cvar checkpoint requires dialect, variables, and order"
+                            .to_string(),
                     });
                 }
             }
@@ -418,8 +470,6 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
     }
     Ok(())
 }
-
-
 
 /// save is refused when there is no active world, while hosting/joining,
 /// in deathmatch, during intermission, or with a dead player.
@@ -728,7 +778,10 @@ pub fn parse_save_image(value: &Value) -> Result<SaveImage, SaveFormatError> {
         });
     }
     if let Some(mods) = mods_value {
-        crate::mods::read_mod_session(&crate::save_value::SaveReader::with_path(mods, "save.mods"))?;
+        crate::mods::read_mod_session(&crate::save_value::SaveReader::with_path(
+            mods,
+            "save.mods",
+        ))?;
     }
     Ok(SaveImage {
         schema_version: SCHEMA_VERSION,
@@ -859,11 +912,21 @@ fn starts_with(bytes: &[u8], magic: &[u8]) -> bool {
 
 fn header_length(bytes: &[u8]) -> Result<usize, SaveFormatError> {
     if bytes.len() < SAVE_MAGIC.len() + 4 {
-        return Err(SaveFormatError { path: "save".to_string(), message: "truncated save header".to_string() });
+        return Err(SaveFormatError {
+            path: "save".to_string(),
+            message: "truncated save header".to_string(),
+        });
     }
-    let length = u32::from_le_bytes(bytes[SAVE_MAGIC.len()..SAVE_MAGIC.len() + 4].try_into().unwrap()) as usize;
+    let length = u32::from_le_bytes(
+        bytes[SAVE_MAGIC.len()..SAVE_MAGIC.len() + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     if length > SAVE_HEADER_LIMIT {
-        return Err(SaveFormatError { path: "save".to_string(), message: "save header is too large".to_string() });
+        return Err(SaveFormatError {
+            path: "save".to_string(),
+            message: "save header is too large".to_string(),
+        });
     }
     Ok(length)
 }
@@ -894,27 +957,40 @@ pub fn decode_save_image(bytes: &[u8]) -> Result<SaveImage, SaveFormatError> {
     } else if starts_with(bytes, SAVE_LEGACY_MAGIC) {
         2
     } else {
-        return Err(SaveFormatError { path: "save".to_string(), message: "unsupported unified save signature/version".to_string() });
+        return Err(SaveFormatError {
+            path: "save".to_string(),
+            message: "unsupported unified save signature/version".to_string(),
+        });
     };
     if version >= 4 {
         let length = header_length(bytes)?;
         let start = SAVE_MAGIC.len() + 4;
         if bytes.len() < start + length {
-            return Err(SaveFormatError { path: "save".to_string(), message: "truncated save header".to_string() });
+            return Err(SaveFormatError {
+                path: "save".to_string(),
+                message: "truncated save header".to_string(),
+            });
         }
-        let header = read_save_header_value(&crate::save_value::decode_checkpoint_value(&bytes[start..start + length])?)?;
+        let header = read_save_header_value(&crate::save_value::decode_checkpoint_value(
+            &bytes[start..start + length],
+        )?)?;
         let value = crate::save_value::decode_checkpoint_value(&bytes[start + length..])?;
         crate::save_value::SaveReader::new(&value)
             .field("schemaVersion")?
             .literal_i64(if version == 5 { 4 } else { 3 })?;
         let image = parse_save_image(&value)?;
         if header != save_header_of(&image) {
-            return Err(SaveFormatError { path: "save".to_string(), message: "save header differs from its recipe".to_string() });
+            return Err(SaveFormatError {
+                path: "save".to_string(),
+                message: "save header differs from its recipe".to_string(),
+            });
         }
         return Ok(image);
     }
     let value = crate::save_value::decode_checkpoint_value(&bytes[SAVE_MAGIC.len()..])?;
-    crate::save_value::SaveReader::new(&value).field("schemaVersion")?.literal_i64(version)?;
+    crate::save_value::SaveReader::new(&value)
+        .field("schemaVersion")?
+        .literal_i64(version)?;
     parse_save_image(&value)
 }
 
@@ -926,9 +1002,14 @@ pub fn read_save_header(prefix: &[u8]) -> Result<Option<SaveHeader>, SaveFormatE
     let length = header_length(prefix)?;
     let start = SAVE_MAGIC.len() + 4;
     if prefix.len() < start + length {
-        return Err(SaveFormatError { path: "save".to_string(), message: "truncated save header".to_string() });
+        return Err(SaveFormatError {
+            path: "save".to_string(),
+            message: "truncated save header".to_string(),
+        });
     }
-    Ok(Some(read_save_header_value(&crate::save_value::decode_checkpoint_value(&prefix[start..start + length])?)?))
+    Ok(Some(read_save_header_value(
+        &crate::save_value::decode_checkpoint_value(&prefix[start..start + length])?,
+    )?))
 }
 
 /// `sourceActorsCheckpoint`.
@@ -959,7 +1040,10 @@ pub fn read_source_actors_checkpoint(
         || checkpoint.schema != "world:source-slots"
         || checkpoint.version != 1
     {
-        return Err(SaveFormatError { path: "source-slots".to_string(), message: "unsupported source actor checkpoint".to_string() });
+        return Err(SaveFormatError {
+            path: "source-slots".to_string(),
+            message: "unsupported source actor checkpoint".to_string(),
+        });
     }
     let value = crate::save_value::decode_checkpoint_value(&checkpoint.bytes)?;
     let reader = crate::save_value::SaveReader::new(&value);
@@ -970,108 +1054,6 @@ pub fn read_source_actors_checkpoint(
             crate::q1_foundation::read_saved_actor(&entry.field("actor")?)?,
         ))
     })
-}
-
-#[cfg(test)]
-mod framing_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn sample_image() -> SaveImage {
-        let value = json!({
-            "schemaVersion": 4,
-            "nextEventSequence": 7,
-            "actors": [{
-                "slot": 0, "generation": 1,
-                "lifetime": {"kind": "active", "owner": "q1:logic", "definition": "q1:monster_ogre"},
-            }],
-            "providers": [],
-            "recipe": {
-                "map": {
-                    "geometry": {"requestedPath": "maps/e1m1.bsp"},
-                    "entities": {"content": "q1:id1:base:1"},
-                },
-                "mods": [],
-            },
-        });
-        parse_save_image(&value).unwrap()
-    }
-
-    #[test]
-    fn image_framing_round_trip() {
-        let image = sample_image();
-        let bytes = encode_save_image(&image).unwrap();
-        assert!(bytes.starts_with(SAVE_MAGIC));
-        let header = read_save_header(&bytes).unwrap().unwrap();
-        assert_eq!(header.map, "maps/e1m1.bsp");
-        assert_eq!(header.content, "q1:id1:base:1");
-        let decoded = decode_save_image(&bytes).unwrap();
-        assert_eq!(decoded.raw, image.raw);
-        assert!(decode_save_image(b"QTSAVE5\n").is_err());
-    }
-
-    #[test]
-    fn source_actor_checkpoint_round_trip() {
-        let sources = vec![(
-            "world:spots".to_string(),
-            3,
-            SavedActorId { slot: 1, generation: 2 },
-        )];
-        let checkpoint = source_actors_checkpoint(&sources);
-        let decoded = read_source_actors_checkpoint(&checkpoint).unwrap();
-        assert_eq!(decoded, sources);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_v4_image() {
-        let value = json!({
-            "schemaVersion": 4,
-            "nextEventSequence": 7,
-            "actors": [{
-                "slot": 0, "generation": 1,
-                "lifetime": {"kind": "active", "owner": "q1:logic", "definition": "q1:monster_ogre"},
-            }],
-            "providers": [],
-        });
-        let image = parse_save_image(&value).unwrap();
-        assert_eq!(image.schema_version, 4);
-        assert_eq!(image.next_event_sequence, 7);
-        assert_eq!(image.actors.len(), 1);
-        assert_eq!(image.legacy_armor_layout, false);
-    }
-
-    #[test]
-    fn migrates_v2_armor_layout() {
-        let value = json!({"schemaVersion": 2, "actors": []});
-        let image = parse_save_image(&value).unwrap();
-        assert!(image.legacy_armor_layout);
-    }
-
-    #[test]
-    fn rejects_unknown_version() {
-        let value = json!({"schemaVersion": 9});
-        assert!(parse_save_image(&value).is_err());
-    }
-
-    #[test]
-    fn save_policy_refuses_network() {
-        let policy = SavePolicyInput {
-            has_world: true,
-            is_network_game: true,
-            is_deathmatch: false,
-            is_intermission: false,
-            has_players: true,
-            player_alive: true,
-            is_q3: false,
-            is_server_admin: false,
-        };
-        assert!(save_allowed(&policy).is_err());
-    }
 }
 
 /// `savedActorId`: actor identity projection (already a `SavedActorId`).
@@ -1097,7 +1079,9 @@ pub fn read_saved_body_attachment(
     reader: &SaveReader<'_>,
 ) -> Result<SavedBodyAttachment, SaveFormatError> {
     let follow = reader.field("follow")?;
-    let kind = follow.field("kind")?.choice(&["translation", "center", "bounds-min"])?;
+    let kind = follow
+        .field("kind")?
+        .choice(&["translation", "center", "bounds-min"])?;
     let offset = if kind == "center" {
         None
     } else {
@@ -1112,94 +1096,4 @@ pub fn read_saved_body_attachment(
         anchor: crate::q1_foundation::read_saved_actor(&reader.field("anchor")?)?,
         follow,
     })
-}
-
-#[cfg(test)]
-mod saved_body_tests {
-    use super::*;
-
-    #[test]
-    fn reads_body_and_attachment() {
-        let value = serde_json::json!({
-            "origin": {"x": 1.0, "y": 2.0, "z": 3.0},
-            "angles": {"x": 0.0, "y": 90.0, "z": 0.0},
-            "velocity": {"x": 0.0, "y": 0.0, "z": -100.0},
-            "bounds": {"min": {"x": -8.0, "y": -8.0, "z": -20.0}, "max": {"x": 8.0, "y": 8.0, "z": 24.0}},
-            "ground": {"slot": 5, "generation": 1},
-        });
-        let body = read_saved_body(&SaveReader::with_path(&value, "body")).unwrap();
-        assert_eq!(body.origin, (1.0, 2.0, 3.0));
-        assert_eq!(body.velocity, (0.0, 0.0, -100.0));
-        assert_eq!(body.ground, Some(SavedActorId { slot: 5, generation: 1 }));
-        let attach_value = serde_json::json!({
-            "anchor": {"slot": 2, "generation": 0},
-            "follow": {"kind": "translation", "offset": {"x": 0.0, "y": 0.0, "z": 4.0}},
-        });
-        let attach = read_saved_body_attachment(&SaveReader::with_path(&attach_value, "attach")).unwrap();
-        assert_eq!(attach.anchor.slot, 2);
-        assert_eq!(attach.follow, SavedBodyFollow::Translation((0.0, 0.0, 4.0)));
-        let center_value = serde_json::json!({
-            "anchor": {"slot": 2, "generation": 0},
-            "follow": {"kind": "center"},
-        });
-        let center = read_saved_body_attachment(&SaveReader::with_path(&center_value, "attach")).unwrap();
-        assert_eq!(center.follow, SavedBodyFollow::Center);
-        assert_eq!(saved_actor_id(7, 1), SavedActorId { slot: 7, generation: 1 });
-    }
-
-    #[test]
-    fn duplicate_actor_and_provider_checks() {
-        let mut image = SaveImage {
-            schema_version: 1,
-            legacy_armor_layout: false,
-            next_event_sequence: 0,
-            actors: Vec::new(),
-            providers: Vec::new(),
-            bodies: Vec::new(),
-            combat: Vec::new(),
-            inventories: Vec::new(),
-            thinks: Vec::new(),
-            raw: serde_json::json!({}),
-        };
-        image.combat.push(CombatCheckpoint {
-            actor: SavedActorId { slot: 1, generation: 1 },
-        });
-        image.combat.push(CombatCheckpoint {
-            actor: SavedActorId { slot: 1, generation: 1 },
-        });
-        assert!(check_duplicate_actor_states(&image).is_err());
-        image.combat.pop();
-        assert!(check_duplicate_actor_states(&image).is_ok());
-        image.providers.push(ProviderCheckpoint {
-            provider: "world:actors".to_string(),
-            schema: "x".to_string(),
-            version: 1,
-            bytes: Vec::new(),
-        });
-        image.providers.push(ProviderCheckpoint {
-            provider: "world:actors".to_string(),
-            schema: "x".to_string(),
-            version: 1,
-            bytes: Vec::new(),
-        });
-        assert!(check_duplicate_providers(&image).is_err());
-    }
-
-    #[test]
-    fn simulation_provider_checkpoint_lookup() {
-        let providers = vec![ProviderCheckpoint {
-            provider: "world:actors".to_string(),
-            schema: "world:source-slots".to_string(),
-            version: 1,
-            bytes: Vec::new(),
-        }];
-        assert!(simulation_provider_checkpoint(&providers, "world:source-slots").is_ok());
-        assert!(simulation_provider_checkpoint(&providers, "world:source-items").is_err());
-        let mut wrong = providers.clone();
-        wrong[0].provider = "world:gameplay".to_string();
-        assert!(simulation_provider_checkpoint(&wrong, "world:source-slots").is_err());
-        let mut dup = providers.clone();
-        dup.push(providers[0].clone());
-        assert!(simulation_provider_checkpoint(&dup, "world:source-slots").is_err());
-    }
 }

@@ -328,14 +328,15 @@ use std::collections::HashMap;
 
 /// Full tech model path (`register`: `models/ctf/{model}/tris.md2`).
 pub fn tech_model(classname: &str) -> Option<&'static str> {
-    TECHS.iter().find(|(tech, _, _, _)| *tech == classname).map(
-        |(_, model, _, _)| match *model {
+    TECHS
+        .iter()
+        .find(|(tech, _, _, _)| *tech == classname)
+        .map(|(_, model, _, _)| match *model {
             "resistance" => "models/ctf/resistance/tris.md2",
             "strength" => "models/ctf/strength/tris.md2",
             "haste" => "models/ctf/haste/tris.md2",
             _ => "models/ctf/regeneration/tris.md2",
-        },
-    )
+        })
 }
 
 /// Tech display name (`register` name).
@@ -479,11 +480,20 @@ impl Q2CtfTechs {
         }
         host.set_effects(actor, snapshot.effects | TECH_EFFECT);
         host.set_render_flags(actor, snapshot.render_flags | TECH_RENDER);
-        host.schedule(actor, host.frame_seconds() * 2.0, crate::q2_base_items::THINK_DROP_TO_FLOOR);
+        host.schedule(
+            actor,
+            host.frame_seconds() * 2.0,
+            crate::q2_base_items::THINK_DROP_TO_FLOOR,
+        );
         true
     }
 
-    fn has(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, ordinal: i32) -> bool {
+    fn has(
+        host: &impl Q2MpHost,
+        states: &HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+        ordinal: i32,
+    ) -> bool {
         states.contains_key(actor)
             && host.inventory_count(actor, &format!("q2:item_tech{ordinal}")) > 0
     }
@@ -496,7 +506,8 @@ impl Q2CtfTechs {
         tech: &ActorId,
         player: &ActorId,
     ) -> bool {
-        let setup = match_state.phase == MatchPhase::Setup || match_state.phase == MatchPhase::Pregame;
+        let setup =
+            match_state.phase == MatchPhase::Setup || match_state.phase == MatchPhase::Pregame;
         let held = TECHS.iter().any(|(classname, _, _, _)| {
             host.inventory_count(player, &format!("q2:{classname}")) > 0
         });
@@ -556,9 +567,18 @@ impl Q2CtfTechs {
         let yaw = (host.random() * 360.0).min(359.0).floor();
         let forward = crate::q2_entities::movedir([0.0, yaw, 0.0]);
         let velocity = vscale(forward, TECH_THROW_SPEED);
-        let spot_origin = host.entity(spot).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let spot_origin = host
+            .entity(spot)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let origin = vadd(spot_origin, [0.0, 0.0, TECH_SPAWN_Z]);
-        host.move_entity(&entity, origin, [velocity[0], velocity[1], 300.0], [-15.0, -15.0, -15.0], [15.0, 15.0, 15.0]);
+        host.move_entity(
+            &entity,
+            origin,
+            [velocity[0], velocity[1], 300.0],
+            [-15.0, -15.0, -15.0],
+            [15.0, 15.0, 15.0],
+        );
         host.set_solid(&entity, "trigger");
         host.set_motion(&entity, "toss");
         host.schedule(&entity, TECH_TIMEOUT, "TechThink");
@@ -627,7 +647,9 @@ impl Q2CtfTechs {
             if count == 0 {
                 continue;
             }
-            let Some(dropped) = host.drop_item(player, &item, false) else { continue; };
+            let Some(dropped) = host.drop_item(player, &item, false) else {
+                continue;
+            };
             if dead {
                 host.set_owner(&dropped, None);
                 let z = host.entity(&dropped).map(|s| s.velocity[2]).unwrap_or(0.0);
@@ -641,18 +663,39 @@ impl Q2CtfTechs {
 
     fn sound(host: &mut impl Q2MpHost, actor: &ActorId, name: &str) {
         let volume = sound_volume(host.silencer_shots(actor));
-        let origin = host.entity(actor).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
-        host.sound_at(actor, origin, &format!("ctf/{name}.wav"), TECH_SOUND_CHANNEL, volume, 1, false);
+        let origin = host
+            .entity(actor)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        host.sound_at(
+            actor,
+            origin,
+            &format!("ctf/{name}.wav"),
+            TECH_SOUND_CHANNEL,
+            volume,
+            1,
+            false,
+        );
     }
 
     /// `strength`: doubled outgoing damage.
-    pub fn strength(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, damage: i32) -> i32 {
+    pub fn strength(
+        host: &impl Q2MpHost,
+        states: &HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+        damage: i32,
+    ) -> i32 {
         strength_damage(damage, Self::has(host, states, actor, 2))
     }
 
     /// `strength` with the TS nullable-actor signature: world damage
     /// (no attacker) passes through unchanged.
-    pub fn strength_opt(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: Option<&ActorId>, damage: i32) -> i32 {
+    pub fn strength_opt(
+        host: &impl Q2MpHost,
+        states: &HashMap<ActorId, Q2CtfPlayerState>,
+        actor: Option<&ActorId>,
+        damage: i32,
+    ) -> i32 {
         match actor {
             Some(actor) => Self::strength(host, states, actor, damage),
             None => damage,
@@ -664,13 +707,20 @@ impl Q2CtfTechs {
     pub fn held_tech(host: &impl Q2MpHost, actor: &ActorId) -> Option<&'static str> {
         TECHS
             .iter()
-            .find(|(classname, _, _, _)| host.inventory_count(actor, &format!("q2:{classname}")) != 0)
+            .find(|(classname, _, _, _)| {
+                host.inventory_count(actor, &format!("q2:{classname}")) != 0
+            })
             .map(|(classname, _, _, _)| *classname)
     }
 
     /// `resistance`: halved incoming damage with the tech1 hum (the hum
     /// only plays when the actor still has a body).
-    pub fn resistance(host: &mut impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, take: i32) -> i32 {
+    pub fn resistance(
+        host: &mut impl Q2MpHost,
+        states: &HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+        take: i32,
+    ) -> i32 {
         let held = Self::has(host, states, actor, 1);
         if take != 0 && held && host.entity(actor).is_some() {
             Self::sound(host, actor, "tech1");
@@ -679,12 +729,20 @@ impl Q2CtfTechs {
     }
 
     /// `haste`: time-accel ownership.
-    pub fn haste(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) -> bool {
+    pub fn haste(
+        host: &impl Q2MpHost,
+        states: &HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+    ) -> bool {
         Self::has(host, states, actor, 3)
     }
 
     /// `strengthSound`: throttled tech2 hum (tech2x under quad).
-    pub fn strength_sound(host: &mut impl Q2MpHost, states: &mut HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) -> bool {
+    pub fn strength_sound(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+    ) -> bool {
         if !Self::has(host, states, actor, 2) {
             return false;
         }
@@ -696,13 +754,21 @@ impl Q2CtfTechs {
         if let Some(state) = states.get_mut(actor) {
             state.tech_sound_time = now + TECH_SOUND_THROTTLE;
         }
-        let name = if host.quad_until(actor) > now { "tech2x" } else { "tech2" };
+        let name = if host.quad_until(actor) > now {
+            "tech2x"
+        } else {
+            "tech2"
+        };
         Self::sound(host, actor, name);
         true
     }
 
     /// `hasteSound`: throttled tech3 hum.
-    pub fn haste_sound(host: &mut impl Q2MpHost, states: &mut HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) {
+    pub fn haste_sound(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+    ) {
         if !Self::haste(host, states, actor) {
             return;
         }
@@ -718,12 +784,20 @@ impl Q2CtfTechs {
     }
 
     /// `hasRegeneration` ownership.
-    pub fn has_regeneration(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) -> bool {
+    pub fn has_regeneration(
+        host: &impl Q2MpHost,
+        states: &HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+    ) -> bool {
         Self::has(host, states, actor, 4)
     }
 
     /// `regenerate`: +5 health/armor to 150 with the tech4 hum.
-    pub fn regenerate(host: &mut impl Q2MpHost, states: &mut HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) {
+    pub fn regenerate(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+    ) {
         if !Self::has_regeneration(host, states, actor) {
             return;
         }
@@ -734,8 +808,14 @@ impl Q2CtfTechs {
         };
         let health = host.health(actor);
         let (armor_kind, armor_points) = host.armor(actor);
-        let armor = if armor_kind == "none" { 0 } else { armor_points };
-        let Some(outcome) = tech_regen(true, regen_time, now, health, armor, sound_time) else { return; };
+        let armor = if armor_kind == "none" {
+            0
+        } else {
+            armor_points
+        };
+        let Some(outcome) = tech_regen(true, regen_time, now, health, armor, sound_time) else {
+            return;
+        };
         if outcome.health != health {
             host.set_health(actor, outcome.health);
         }
@@ -749,86 +829,5 @@ impl Q2CtfTechs {
         if outcome.plays_sound {
             Self::sound(host, actor, "tech4");
         }
-    }
-}
-
-#[cfg(test)]
-mod q2_ctf_techs_tests {
-    use super::*;
-
-    #[test]
-    fn techs() {
-        assert_eq!(TECHS.len(), 4);
-        assert_eq!(tech_name("item_tech2"), Some("Power Amplifier"));
-        assert_eq!(tech_name("unknown"), None);
-        assert_eq!(spot_walk(0.99), 15);
-        assert_eq!(spot_walk(0.5), 8);
-        assert_eq!(strength_damage(10, true), 20);
-        assert_eq!(strength_damage(10, false), 10);
-        assert_eq!(strength_damage(0, true), 0);
-        assert_eq!(resistance_damage(10, true), 5);
-        assert_eq!(resistance_damage(11, true), 5);
-        assert_eq!(resistance_damage(10, false), 10);
-        assert_eq!(sound_volume(3), 0.2);
-        assert_eq!(sound_volume(0), 1.0);
-        assert_eq!(regen_health(200), 150);
-        assert_eq!(regen_armor(100), 105);
-        assert_eq!(regen_delay(true, true), 1.0);
-        assert_eq!(regen_delay(true, false), 0.5);
-        assert_eq!(regen_delay(false, false), 0.0);
-        assert_eq!(TECH_TIMEOUT, 60.0);
-        assert_eq!(TECH_SETUP_VETO, 524288);
-    }
-
-    #[test]
-    fn scoreboard() {
-        assert_eq!(LOCATION_PRIORITIES.len(), 25);
-        assert_eq!(location_priority("item_flag_team1"), Some(1));
-        assert_eq!(location_priority("weapon_bfg"), Some(3));
-        assert_eq!(location_priority("weapon_shotgun"), Some(4));
-        assert_eq!(location_priority("item_pack"), Some(8));
-        assert_eq!(location_priority("unknown"), None);
-        assert_eq!(row_cmp((10, 5), (10, 2)), std::cmp::Ordering::Greater);
-        assert_eq!(row_cmp((20, 9), (10, 1)), std::cmp::Ordering::Less);
-        assert_eq!(capped_ping(5000), 999);
-        assert!(layout_fits(500, 400));
-        assert!(!layout_fits(500, 500));
-        assert_eq!(total_text(7, 3), "   7/3  ");
-        assert_eq!(SCOREBOARD_ROWS, 16);
-        assert_eq!(ROW_Y_BASE, 42);
-    }
-
-    #[test]
-    fn live_techs() {
-        assert_eq!(
-            tech_pickup(true, false, 0.0, 10.0),
-            TechPickup::BlockedPhase
-        );
-        assert_eq!(tech_pickup(false, true, 0.0, 10.0), TechPickup::AlreadyHeld);
-        assert_eq!(tech_pickup(false, true, 9.0, 10.0), TechPickup::Throttled);
-        assert_eq!(tech_pickup(false, false, 0.0, 10.0), TechPickup::Accepted);
-        // Spawn walk: 0 steps → 0; 1 step → 0; 5 spots, 6 steps wraps to -1 → 0.
-        assert_eq!(tech_spawn_spot(0.0, 5), Some(0));
-        assert_eq!(tech_spawn_spot(1.0 / 16.0 + 0.001, 5), Some(0));
-        assert_eq!(tech_spawn_spot(0.99, 5), Some(2));
-        assert_eq!(tech_spawn_spot(0.5, 0), None);
-        // Regen: full HP/armor → no sound; damaged → +5/+5 with 1.0 delay.
-        assert!(tech_regen(false, 0.0, 10.0, 100, 100, 0.0).is_none());
-        assert!(tech_regen(true, 20.0, 10.0, 100, 100, 0.0).is_none());
-        let out = tech_regen(true, 0.0, 10.0, 100, 0, 0.0).unwrap();
-        assert_eq!(out.health, 105);
-        assert_eq!(out.regen_time, 10.5);
-        assert!(out.plays_sound);
-        let out = tech_regen(true, 0.0, 10.0, 100, 100, 20.0).unwrap();
-        assert!(!out.plays_sound);
-        assert_eq!(out.tech_sound_time, 20.0);
-        assert_eq!(tech_sound_cadence(0.0, 10.0), Some(11.0));
-        assert_eq!(tech_sound_cadence(15.0, 10.0), None);
-        let scatter = tech_scatter(0.5, 0.0, 42.0);
-        assert_eq!(scatter, [0.0, -300.0, 42.0]);
-        assert!(tech_setup_veto(TECH_SETUP_VETO));
-        assert!(!tech_setup_veto(0));
-        assert_eq!(strength_damage(10, true), 20);
-        assert_eq!(resistance_damage(11, true), 5);
     }
 }

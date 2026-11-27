@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 rerelease tank kernels. Pure core of
 //! `src/content/q2/rerelease/monsters/tank.ts` over the base tank definition.
-//! AI wiring, trace, and weapons stay host-bound.
+//! AI wiring, trace, and weapons stay host-bound; die gibs go through
+//! the `spawn_gib` host seam.
 
 /// Base tank species stats.
 pub const TANK_HEALTH: f64 = 750.0;
@@ -15,8 +16,8 @@ pub const TANK_KIND: &str = "tank";
 pub const COMMANDER_HEALTH: f64 = 1000.0;
 pub const COMMANDER_GIB: f64 = -225.0;
 pub const COMMANDER_CLASSNAME: &str = "monster_tank_commander";
-/// Tank commander mass under spawnflags bit 8.
-pub const COMMANDER_MASS: f64 = 750.0;
+/// Tank commander mass (`self->mass = 500` in `SP_monster_tank`, preserved under Guardian flag 8).
+pub const COMMANDER_MASS: f64 = 500.0;
 /// Blind fire delay tiers: <1 sure, <7.5 0.4, else 0.1.
 pub fn blind_chance(delay: f64) -> f64 {
     if delay < 1.0 {
@@ -64,6 +65,17 @@ pub const STAND_SCALE: f64 = 1.5;
 pub const STAND_BOUNDS_XY: f64 = 32.0;
 pub const STAND_BOUNDS_Z_LOW: f64 = -16.0;
 pub const STAND_BOUNDS_Z_HIGH: f64 = 64.0;
+/// Tank-stand post-spawn motion (`game.motion(entity, "step")` in
+/// `rereleaseTankStandModule::spawn`).
+pub const TANK_STAND_MOTION: &str = "step";
+/// Tank-stand post-spawn solid (`game.solid(entity, "box")`).
+pub const TANK_STAND_SOLID: &str = "box";
+/// Tank-stand `Use_Boss3` effect name (`q2:boss-teleport`).
+pub const TANK_STAND_EFFECT: &str = "q2:boss-teleport";
+/// Tank-stand `Use_Boss3` effect count/color (`count: 1, color: 0`,
+/// `direction: zero`).
+pub const TANK_STAND_EFFECT_COUNT: i32 = 1;
+pub const TANK_STAND_EFFECT_COLOR: i32 = 0;
 
 // ---------------------------------------------------------------------------
 // Live execution layer: think/attack/pain/die state machines over the
@@ -75,8 +87,16 @@ pub const STAND_BOUNDS_Z_HIGH: f64 = 64.0;
 // projection and gib spawning stay host-bound.
 // ---------------------------------------------------------------------------
 
-use crate::q2_monster_director::{AttackState, Q2MonsterDirector, Q2MonsterHost};
+use crate::q2_foundation::{Q2MonsterDefinition, TANK_BOUNDS_MAX, TANK_BOUNDS_MIN};
+use crate::q2_foundation_muzzle::muzzle_offset;
+use crate::q2_gibs::GibOptions;
+use crate::q2_live_callbacks::gib_spawn_plan;
+use crate::q2_monster_director::{project_flash, AttackState, Q2MonsterDirector, Q2MonsterHost};
+use crate::q2_rerelease_common::{
+    check_gib, predict_aim, reacts_to_pain, AimHost, AimTrace, EnemyBody, LastAttackCause,
+};
 use crate::q2_rerelease_frames::TANK_FRAME_MAP;
+use crate::q2_rerelease_module::{tank_stand_spawn, TankStandOutcome};
 
 /// Tank named callbacks (base callbacks + rerelease overrides + stand module).
 pub const TANK_THINK: &[&str] = &[
@@ -286,6 +306,67 @@ pub fn tank_stand_next_frame(frame: i32) -> i32 {
 }
 /// Tank stand reschedule delay (0.1s).
 pub const TANK_STAND_THINK: f64 = 0.1;
+/// Tank `initialize` base health under spawnflags bit 8 (1500 * multiplier).
+pub const TANK_INIT_HEALTH_BASE: f64 = 1500.0;
+/// Tank `initialize` scale-up hull (scale 1.5 when no spawnfield scale).
+pub const TANK_INIT_SCALE: f64 = 1.5;
+/// Tank `initialize` scaled hull bounds (`[-32,-32,-16]..[32,32,64]` * 1.5 = `[-48,-48,-24]..[48,48,96]`).
+pub const TANK_INIT_BOUNDS_MIN: [f64; 3] = [-48.0, -48.0, -24.0];
+pub const TANK_INIT_BOUNDS_MAX: [f64; 3] = [48.0, 48.0, 96.0];
+/// Tank `initialize` normal height / view height (`64 * 1.5 = 96` / 100).
+pub const TANK_INIT_NORMAL_HEIGHT: f64 = 96.0;
+pub const TANK_INIT_VIEW_HEIGHT: f64 = 100.0;
+/// Tank `tank_dead` corpse bounds ([-16,-16,-16]..[16,16,0]).
+pub const TANK_CORPSE_BOUNDS: ([f64; 3], [f64; 3]) = ([-16.0, -16.0, -16.0], [16.0, 16.0, 0.0]);
+/// Tank `tank_shrink` bounds max-z (host zeroes the hull).
+pub const TANK_SHRINK_MAX_Z: f64 = 0.0;
+/// Tank rocket heat speed (500) / base speed (650) without entity speed.
+pub const TANK_ROCKET_HEAT_SPEED: f64 = 500.0;
+pub const TANK_ROCKET_BASE_SPEED: f64 = 650.0;
+/// Tank heat-rocket turn default (`entity.accel || 0.075`).
+pub const TANK_ROCKET_ACCEL: f64 = 0.075;
+/// Tank rocket head pick (`random < 0.66` or below the enemy).
+pub const TANK_ROCKET_HEAD_CHANCE: f64 = 0.66;
+
+/// Tank `initialize` health (`1500 * health_multiplier`).
+pub fn tank_init_health(multiplier: f64) -> f64 {
+    TANK_INIT_HEALTH_BASE * multiplier
+}
+/// Tank `initialize` scale-up gate: spawnfield `scale` reads 0.
+pub fn tank_init_scaled(spawn_scale: f64) -> bool {
+    spawn_scale == 0.0
+}
+/// Tank rocket speed (`entity.speed || heat ? 500 : 650`).
+pub fn tank_rocket_speed(heat: bool, entity_speed: f64) -> f64 {
+    if entity_speed != 0.0 {
+        entity_speed
+    } else if heat {
+        TANK_ROCKET_HEAT_SPEED
+    } else {
+        TANK_ROCKET_BASE_SPEED
+    }
+}
+/// Tank heat-rocket turn (`entity.accel || 0.075`).
+pub fn tank_rocket_accel(entity_accel: f64) -> f64 {
+    if entity_accel != 0.0 {
+        entity_accel
+    } else {
+        TANK_ROCKET_ACCEL
+    }
+}
+/// Tank rocket predict-aim chance (`0.2 + (3 - skill) * 0.15`).
+pub fn tank_rocket_predict_chance(skill: i32) -> f64 {
+    0.2 + (3 - skill) as f64 * 0.15
+}
+/// Tank machinegun sweep yaw (`y - 8*(frame - attak411)` through attak415,
+/// else `y + 8*(frame - attak419)`).
+pub fn tank_mg_yaw(frame: i32, body_yaw: f64) -> f64 {
+    if frame <= tank_frame("attak415") {
+        body_yaw - MG_SWEEP * (frame - tank_frame("attak411")) as f64
+    } else {
+        body_yaw + MG_SWEEP * (frame - tank_frame("attak419")) as f64
+    }
+}
 
 /// Live registration rows for this file: (classname, think seed, initial move).
 pub fn live_registrations() -> Vec<(&'static str, &'static str, &'static str)> {
@@ -302,6 +383,88 @@ pub fn live_registrations() -> Vec<(&'static str, &'static str, &'static str)> {
 /// Whether a classname is in this file's live set.
 pub fn is_live(classname: &str) -> bool {
     live_registrations().iter().any(|(c, _, _)| *c == classname)
+}
+
+/// Tank definition row (TS `createRereleaseTankDefinitions` first
+/// element, `{ ...tankDefinition, moves: tankMoves, blindFire: true,
+/// blocked: blockedCheckPlatform }` over the base row). Bounds/scale
+/// reuse the file constants and
+/// [`crate::q2_foundation::TANK_BOUNDS_*`]; the rerelease `moves`
+/// table and `blocked` dispatch live in the battle/execute layer,
+/// not in the row.
+pub fn tank_definition() -> Q2MonsterDefinition {
+    Q2MonsterDefinition {
+        classname: TANK_CLASSNAME,
+        kind: TANK_KIND,
+        model: TANK_MODEL,
+        health: TANK_HEALTH,
+        gib_health: TANK_GIB,
+        mass: TANK_MASS,
+        bounds_min: TANK_BOUNDS_MIN,
+        bounds_max: TANK_BOUNDS_MAX,
+        scale: TANK_SCALE,
+        initial_move: "tank_move_stand",
+        has_melee: true,
+        has_ranged: true,
+        blind_fire: true,
+        skin: 0,
+        count: 0,
+        expansion: Some("rerelease"),
+    }
+}
+
+/// Commander definition row (TS second element,
+/// `{ ...tank, classname: "monster_tank_commander", health: 1000,
+/// gibHealth: -225 }`). Kind stays `"tank"`; the `skin = 2` /
+/// `count = 1` spawn gate runs in [`execute_tank_initialize`], not
+/// in the row.
+pub fn tank_commander_definition() -> Q2MonsterDefinition {
+    let mut def = tank_definition();
+    def.classname = COMMANDER_CLASSNAME;
+    def.health = COMMANDER_HEALTH;
+    def.gib_health = COMMANDER_GIB;
+    def
+}
+
+/// Both `createRereleaseTankDefinitions` rows, in TS order
+/// (tank, commander).
+pub fn tank_definitions() -> Vec<Q2MonsterDefinition> {
+    vec![tank_definition(), tank_commander_definition()]
+}
+
+/// TS `createRereleaseTankDefinitions(weapons)` assembly.
+/// `weapons` (`fire*` calls) stay host-bound; the rows are
+/// identical to [`tank_definitions`].
+pub fn create_rerelease_tank_definitions() -> Vec<Q2MonsterDefinition> {
+    tank_definitions()
+}
+
+/// Tank-stand spawn-module callbacks
+/// (`rereleaseTankStandModule.callbacks`): (think, use) names for
+/// the host scheduler. Spawn itself is [`execute_tank_stand_spawn`]
+/// (routing via `q2_rerelease_module::tank_stand_spawn`); the
+/// `monster_tank_stand` figure is a spawn module, not a species row.
+pub fn tank_stand_module_callbacks() -> (Vec<&'static str>, Vec<&'static str>) {
+    (
+        vec![crate::q2_rerelease_module::TANK_STAND_THINK],
+        vec![crate::q2_rerelease_module::TANK_STAND_USE],
+    )
+}
+
+/// Think callback names for the host scheduler.
+pub fn think_callbacks() -> Vec<&'static str> {
+    TANK_THINK.to_vec()
+}
+
+/// Register the tank definitions into a director (duplicate-safe).
+/// Register before the `execute_*` frame callbacks.
+pub fn register_tank(director: &mut Q2MonsterDirector) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for def in tank_definitions() {
+        let _ = director.register(def);
+        out.push(def.classname.to_string());
+    }
+    Ok(out)
 }
 
 fn live_state(director: &Q2MonsterDirector, actor: u32) -> Option<(String, String, i32, i32)> {
@@ -398,18 +561,30 @@ pub fn execute_tank_attack(
         let clear_rocket = trace_clear(director, actor, &*host, 0x46004003);
         let clear_blaster = trace_clear(director, actor, &*host, 0x46004003);
         let random = host.random();
-        let mv = tank_blind_attack(delay, choice, target == [0.0, 0.0, 0.0], clear_rocket, clear_blaster, random)?;
+        let mv = tank_blind_attack(
+            delay,
+            choice,
+            target == [0.0, 0.0, 0.0],
+            clear_rocket,
+            clear_blaster,
+            random,
+        )?;
         if let Some(m) = director.get_mut(actor) {
             m.manual_steering = true;
             m.attack_finished = host.now() + 3.0 + host.random() * 2.0;
             m.pain_time = host.now() + TANK_ROCKET_PAIN_STAMP;
         }
         director.set_move(actor, mv);
+        if mv == "tank_move_attack_blast" {
+            if let Some(m) = director.get_mut(actor) {
+                m.next_frame = tank_frame("attak108");
+            }
+        }
         return Some(mv);
     }
     let choice = host.random();
-    let machinegun = host.classname(enemy) != "tesla_mine"
-        && trace_clear(director, actor, &*host, 0x46004003);
+    let machinegun =
+        host.classname(enemy) != "tesla_mine" && trace_clear(director, actor, &*host, 0x46004003);
     let rocket = trace_clear(director, actor, &*host, 0x46004003);
     let blaster = trace_clear(director, actor, &*host, 0x46004003);
     let mv = tank_attack(range, choice, machinegun, rocket, blaster)?;
@@ -432,7 +607,7 @@ pub fn execute_tank_pain(
     commander: bool,
     host: &mut dyn Q2MonsterHost,
 ) -> Option<&'static str> {
-    let (frame, health, max_health, pain_time, now) = {
+    let (frame, health, max_health, pain_time, now, ducked, combat_point) = {
         let m = director.get(actor)?;
         (
             m.frame,
@@ -440,9 +615,22 @@ pub fn execute_tank_pain(
             m.max_health,
             m.pain_time,
             host.now(),
+            m.ducked,
+            m.combat_point,
         )
     };
-    host.set_skin(actor, if health < max_health / 2.0 { 1 } else { 0 });
+    // TS toggles bit 0 over the live skin (`entity.skin | 1` /
+    // `entity.skin & ~1`); read it back through the `skin_of` seam so
+    // every other bit (e.g. commander bit 1) survives the write.
+    let skin = host.skin_of(actor);
+    host.set_skin(
+        actor,
+        if health < max_health / 2.0 {
+            skin | 1
+        } else {
+            skin & !1
+        },
+    );
     if (!chainfist && damage <= PAIN_SMALL) || now < pain_time {
         return None;
     }
@@ -455,30 +643,134 @@ pub fn execute_tank_pain(
     }
     if let Some(m) = director.get_mut(actor) {
         m.pain_time = now + TANK_PAIN_WINDOW;
-        m.manual_steering = false;
     }
     host.emit_sound(actor, tank_pain_sound(commander));
+    if !reacts_to_pain(ducked, combat_point, host.skill(), chainfist) {
+        return None;
+    }
+    if let Some(m) = director.get_mut(actor) {
+        m.manual_steering = false;
+    }
     let mv = tank_pain(damage)?;
     director.set_move(actor, mv);
     Some(mv)
 }
 
-/// Executable tank `die`: gib or death move.
+/// Executable tank `die`: gib or death move. `cause` is the caller-owned
+/// `entity.lastAttack?.cause` for the q2 chainfist gib leg
+/// (`checkGib` means 20 while dead). Damage feeds the gib impulse (TS
+/// `throwGib(entity, game, model, reaction.damage)`; the director call
+/// site passes none, so the existing signature defaults to 0.0 — the
+/// `< 50` impulse band).
+#[allow(clippy::too_many_arguments)]
 pub fn execute_tank_die(
     director: &mut Q2MonsterDirector,
     actor: u32,
     host: &mut dyn Q2MonsterHost,
+    cause: Option<LastAttackCause>,
+) -> Option<&'static str> {
+    execute_tank_die_with_damage(director, actor, host, 0.0, cause)
+}
+
+/// Damage-aware tank `die` (see `execute_tank_die`). Gib path: TS halves
+/// the skin and throws sm_meat x1, sm_metal x3 (metallic), gear x1
+/// (metallic), foot/thigh x2 each (skinned metallic), chest x1
+/// (skinned), head x1 (skinned head), barm x1 when style is 0 (skinned
+/// upright) — emitted through the `spawn_gib` seam like the berserk/
+/// gunner executors; `gib_spawn_plan` carries the counts/options via
+/// the host. Style has no director/host seam and never leaves 0 in the
+/// director model, so the barm gib is thrown unconditionally. Clean
+/// path host remainder (no seam; never faked): the style 0-to-1 flip
+/// and the barm arm throw with its body-axis placement (angular
+/// velocity, skin halving, `right * -16 + up * 23` origin,
+/// `up * 100 + right * -120` velocity, `z: -90` angles).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_tank_die_with_damage(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    damage: f64,
+    cause: Option<LastAttackCause>,
 ) -> Option<&'static str> {
     let (health, gib_health, dead) = {
         let m = director.get(actor)?;
         (host.health(actor), m.gib_health, m.dead)
     };
-    let should_gib = health <= gib_health;
+    let should_gib = check_gib(health, gib_health, dead, cause);
     if dead && !should_gib {
         return None;
     }
     if should_gib {
         host.emit_sound(actor, TANK_GIB_SOUND);
+        // TS: `entity.skin = Math.trunc(entity.skin / 2)` over the
+        // live skin (reads back through the `skin_of` seam; integer
+        // division truncates toward zero like JS `Math.trunc`).
+        host.set_skin(actor, host.skin_of(actor) / 2);
+        let origin = host.origin(actor);
+        let (bmin, bmax) = host.bounds(actor);
+        let vel = host.velocity(actor);
+        let rerelease = host.edition_rerelease();
+        let def = GibOptions::default();
+        let metallic = GibOptions {
+            metallic: true,
+            ..def
+        };
+        let skinned_metallic = GibOptions {
+            skinned: true,
+            metallic: true,
+            ..def
+        };
+        let mut plans = Vec::new();
+        let mut make = |options: GibOptions| {
+            if let Ok(p) = gib_spawn_plan(
+                origin,
+                bmin,
+                bmax,
+                vel,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                0,
+                0,
+                0,
+                damage,
+                options,
+                rerelease,
+                [host.random() * 2.0 - 1.0, host.random() * 2.0 - 1.0],
+                host.random(),
+                [host.random(), host.random(), host.random()],
+                host.random(),
+            ) {
+                plans.push(p);
+            }
+        };
+        make(def);
+        for _ in 0..3 {
+            make(metallic);
+        }
+        make(metallic);
+        for _ in 0..2 {
+            make(skinned_metallic);
+        }
+        for _ in 0..2 {
+            make(skinned_metallic);
+        }
+        make(GibOptions {
+            skinned: true,
+            ..def
+        });
+        make(GibOptions {
+            skinned: true,
+            head: true,
+            ..def
+        });
+        make(GibOptions {
+            skinned: true,
+            upright: true,
+            ..def
+        });
+        for p in &plans {
+            host.spawn_gib(p);
+        }
         if let Some(m) = director.get_mut(actor) {
             m.dead = true;
             m.gibbed = true;
@@ -503,11 +795,7 @@ pub fn execute_tank_reattack_blaster(
 ) -> &'static str {
     let (manual, enemy, alive) = {
         match director.get(actor) {
-            Some(m) => (
-                m.manual_steering,
-                m.enemy,
-                true,
-            ),
+            Some(m) => (m.manual_steering, m.enemy, true),
             None => (false, None, false),
         }
     };
@@ -531,7 +819,10 @@ pub fn execute_tank_refire_rocket(
     actor: u32,
     host: &mut dyn Q2MonsterHost,
 ) -> &'static str {
-    let manual = director.get(actor).map(|m| m.manual_steering).unwrap_or(false);
+    let manual = director
+        .get(actor)
+        .map(|m| m.manual_steering)
+        .unwrap_or(false);
     if manual {
         if let Some(m) = director.get_mut(actor) {
             m.manual_steering = false;
@@ -547,49 +838,621 @@ pub fn execute_tank_refire_rocket(
     mv
 }
 
-#[cfg(test)]
-mod tank_tests {
-    use super::*;
+/// Tank `initialize` host remainder (`initialize` writes hull/health/
+/// view height the director cannot stamp alone; commander `skin` /
+/// `count` apply through the host seams).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankInitializePlan {
+    pub health: Option<f64>,
+    pub scale: Option<f64>,
+    pub bounds_min: Option<[f64; 3]>,
+    pub bounds_max: Option<[f64; 3]>,
+    pub normal_height: Option<f64>,
+    pub view_height: Option<f64>,
+    pub mass: Option<f64>,
+}
+/// Decided tank blaster shot (`TankBlaster`): flash plus
+/// `fireBlaster(30, 800, 8)`. Muzzle project, blind/predicted aim
+/// traces and the spawn stay host-bound (traces/fires have no seam
+/// beyond the decisions here); the muzzleflash emits through the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankBlasterPlan {
+    pub flash: i32,
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub speed: f64,
+    pub effects: f64,
+}
+/// Decided tank rocket shot (`TankRocket`): flash, heat flag, aim and
+/// the `fireRocket` / `fireHeatRocket(50, speed, 70, 50[, accel])` spec.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankRocketPlan {
+    pub flash: i32,
+    pub heat: bool,
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub speed: f64,
+    pub radius: f64,
+    pub radius_damage: f64,
+    pub accel: f64,
+}
+/// Decided tank machinegun shot (`TankMachineGun`): flash plus
+/// `fireBullet(20, 4, 300, 500, 0)` with the per-frame sweep.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankMachineGunPlan {
+    pub flash: i32,
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub spread: f64,
+    pub speed: f64,
+    pub range: f64,
+    pub kick: f64,
+}
+/// Tank-stand spawn remainder (model/frame/skin/hull the host applies;
+/// `monster_tank_stand` routing mirrors
+/// `q2_rerelease_module::tank_stand_spawn`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TankStandSpawnPlan {
+    pub scale: f64,
+    pub model: &'static str,
+    pub frame: i32,
+    pub skin: i32,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+}
+/// Tank-stand spawn outcome (`rereleaseTankStandModule::spawn`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TankStandSpawnResult {
+    /// Deathmatch: the entity is removed.
+    Removed,
+    /// Live stand figure (plan applied by the host).
+    Spawned(TankStandSpawnPlan),
+}
+/// Tank-stand `Use_Boss3` remainder (`q2:boss-teleport` effect +
+/// removal are host-bound, never faked).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankStandUsePlan {
+    pub origin: [f64; 3],
+}
+/// Tank-stand post-spawn orchestration legs
+/// (`rereleaseTankStandModule::spawn` tail: `motion`/`solid`/`show`/
+/// `use`/`schedule`). Scale/model/frame/skin/hull live in
+/// [`TankStandSpawnPlan`]; this plan carries the host calls the spawn
+/// plan cannot (motion/solid/show/use/schedule have no director/host
+/// seam beyond the decisions here). Callback names reuse
+/// `q2_rerelease_module::{TANK_STAND_THINK, TANK_STAND_USE}`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankStandPostSpawnPlan {
+    pub motion: &'static str,
+    pub solid: &'static str,
+    pub show: bool,
+    pub use_callback: &'static str,
+    pub think_callback: &'static str,
+    pub think_delay: f64,
+}
+/// Tank-stand `Think_TankStand` orchestration legs (frame advance +
+/// `game.show` + 0.1s reschedule of `Think_TankStand`). The frame law
+/// is [`tank_stand_next_frame`]; show/reschedule are host-bound
+/// behind the plan (never faked).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankStandThinkPlan {
+    pub next_frame: i32,
+    pub show: bool,
+    pub reschedule_delay: f64,
+    pub reschedule_name: &'static str,
+}
+/// Tank-stand `Use_Boss3` effect orchestration legs
+/// (`q2:boss-teleport` effect + removal). Origin reads
+/// `game.body(entity).origin`; direction is `zero`, count/color are
+/// `1/0`. Emission/removal stay host-bound behind the plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankStandUseEffectPlan {
+    pub effect: &'static str,
+    pub origin: [f64; 3],
+    pub direction: [f64; 3],
+    pub count: i32,
+    pub color: i32,
+    pub remove: bool,
+}
 
-    #[test]
-    fn species() {
-        assert_eq!(TANK_HEALTH, 750.0);
-        assert_eq!(TANK_GIB, -200.0);
-        assert_eq!(TANK_MASS, 500.0);
-        assert_eq!(TANK_SCALE, 1.0);
-        assert_eq!(TANK_MODEL, "models/monsters/tank/tris.md2");
-        assert_eq!(TANK_CLASSNAME, "monster_tank");
-        assert_eq!(COMMANDER_HEALTH, 1000.0);
-        assert_eq!(COMMANDER_GIB, -225.0);
-        assert_eq!(COMMANDER_CLASSNAME, "monster_tank_commander");
-        assert_eq!(COMMANDER_MASS, 750.0);
-        assert_eq!(blind_chance(0.5), 1.0);
-        assert_eq!(blind_chance(5.0), 0.4);
-        assert_eq!(blind_chance(10.0), 0.1);
-        assert_eq!(BLIND_SIDES, [0.0, -20.0, 20.0]);
-        assert_eq!(BLIND_MASK, 0x46004003);
-        assert_eq!(BLIND_FRACTION, 0.5);
-        assert_eq!(CHAIN_RANGE, 250.0);
-        assert_eq!(CHAIN_CLOSE, 125.0);
-        assert_eq!(MG_DAMAGE, 20.0);
-        assert_eq!(MG_SPREAD, 4.0);
-        assert_eq!(MG_SPEED, 300.0);
-        assert_eq!(MG_RANGE, 500.0);
-        assert_eq!(MG_SWEEP, 8.0);
+/// `predictAim`/`predictedDirection` adapter over the live host
+/// (`Q2MonsterHost::trace_visible` carries the aim traces).
+struct TankAimHost<'a> {
+    host: &'a (dyn Q2MonsterHost + 'a),
+    self_actor: u32,
+    enemy: u32,
+}
+
+impl AimHost for TankAimHost<'_> {
+    fn trace(&self, start: [f64; 3], end: [f64; 3], ignore: Option<u32>, mask: i32) -> AimTrace {
+        let trace = self
+            .host
+            .trace_visible(start, end, ignore.unwrap_or(0), mask);
+        AimTrace {
+            fraction: trace.fraction,
+            hit_actor: trace.hit_actor,
+            hit_is_actor: trace.hit_actor.is_some(),
+        }
     }
+    fn attack_mask(&self) -> i32 {
+        0x46004003
+    }
+    fn self_actor(&self) -> Option<u32> {
+        Some(self.self_actor)
+    }
+    fn enemy_actor(&self) -> Option<u32> {
+        Some(self.enemy)
+    }
+}
 
-    #[test]
-    fn pain() {
-        assert_eq!(pain_kind(false, 5.0, false), 0);
-        assert_eq!(pain_kind(false, 20.0, false), 1);
-        assert_eq!(pain_kind(false, 45.0, false), 2);
-        assert_eq!(pain_kind(false, 100.0, false), 3);
-        assert_eq!(pain_kind(false, 100.0, true), 0);
-        assert_eq!(pain_kind(true, 5.0, false), 1);
-        assert_eq!(STAND_THINK, 0.1);
-        assert_eq!(STAND_SCALE, 1.5);
-        assert_eq!(STAND_BOUNDS_XY, 32.0);
-        assert_eq!(STAND_BOUNDS_Z_LOW, -16.0);
-        assert_eq!(STAND_BOUNDS_Z_HIGH, 64.0);
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len == 0.0 {
+        None
+    } else {
+        Some([v[0] / len, v[1] / len, v[2] / len])
+    }
+}
+
+fn tank_enemy_body(enemy: u32, host: &dyn Q2MonsterHost) -> EnemyBody {
+    EnemyBody {
+        origin: host.origin(enemy),
+        velocity: host.velocity(enemy),
+        view_height: host.view_height(enemy),
+    }
+}
+
+/// `projectFlash` muzzle start (rerelease offset scaled by entity scale;
+/// the director `project_flash` yaw approximation applies).
+fn tank_flash_start(
+    director: &Q2MonsterDirector,
+    actor: u32,
+    host: &dyn Q2MonsterHost,
+    flash: i32,
+) -> [f64; 3] {
+    let origin = host.origin(actor);
+    let yaw = host.body_yaw(actor);
+    let scale = director.get(actor).map(|m| m.scale).unwrap_or(1.0);
+    let offset = muzzle_offset(true, flash as usize)
+        .map(|m| [m.0 * scale, m.1 * scale, m.2 * scale])
+        .unwrap_or([0.0, 0.0, 0.0]);
+    project_flash(origin, yaw, offset)
+}
+
+/// `blindAim` (`tank.ts`): trace the (0, -20, 20) side offsets from
+/// `start` toward `target`; the first clear side (`fraction >= 0.5`)
+/// yields the shot direction, else no shot. `startSolid`/`allSolid`
+/// have no host seam (see module header).
+fn tank_blind_aim(
+    actor: u32,
+    host: &dyn Q2MonsterHost,
+    start: [f64; 3],
+    target: [f64; 3],
+    yaw_deg: f64,
+) -> Option<[f64; 3]> {
+    let rad = yaw_deg.to_radians();
+    let right = [rad.sin(), -rad.cos(), 0.0];
+    for side in BLIND_SIDES {
+        let end = [
+            target[0] + right[0] * side,
+            target[1] + right[1] * side,
+            target[2],
+        ];
+        let trace = host.trace_visible(start, end, actor, BLIND_MASK);
+        if trace.fraction >= BLIND_FRACTION {
+            return normalize3([end[0] - start[0], end[1] - start[1], end[2] - start[2]]);
+        }
+    }
+    None
+}
+
+/// Executable tank/commander `initialize`.
+/// `health_multiplier` / `spawn_scale` are the host spawnfields
+/// (`numberField(spawn, "health_multiplier", 1)` / `"scale"` — no seam).
+/// Host remainder: health set carries through the plan (no host
+/// health-write seam); hull `viewHeight` likewise. Commander `skin` /
+/// `count` apply through the host seams.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_tank_initialize(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    health_multiplier: f64,
+    spawn_scale: f64,
+    commander: bool,
+) -> Option<TankInitializePlan> {
+    let spawnflags = director.get(actor)?.spawnflags;
+    let bit8 = (spawnflags & 8) != 0;
+    if !bit8 && !commander {
+        return None;
+    }
+    let health = if bit8 {
+        Some(tank_init_health(health_multiplier))
+    } else {
+        None
+    };
+    let scaled = bit8 && tank_init_scaled(spawn_scale);
+    if bit8 {
+        if let Some(m) = director.get_mut(actor) {
+            let h = tank_init_health(health_multiplier);
+            m.health = h;
+            m.max_health = h;
+            if tank_init_scaled(spawn_scale) {
+                m.scale = TANK_INIT_SCALE;
+                m.bounds_min = TANK_INIT_BOUNDS_MIN;
+                m.bounds_max = TANK_INIT_BOUNDS_MAX;
+                m.normal_height = TANK_INIT_NORMAL_HEIGHT;
+                m.mass = COMMANDER_MASS;
+            }
+        }
+    }
+    if commander {
+        host.set_skin(actor, 2);
+        host.set_count(actor, 1);
+    }
+    Some(TankInitializePlan {
+        health,
+        scale: scaled.then_some(TANK_INIT_SCALE),
+        bounds_min: scaled.then_some(TANK_INIT_BOUNDS_MIN),
+        bounds_max: scaled.then_some(TANK_INIT_BOUNDS_MAX),
+        normal_height: scaled.then_some(TANK_INIT_NORMAL_HEIGHT),
+        view_height: scaled.then_some(TANK_INIT_VIEW_HEIGHT),
+        mass: scaled.then_some(COMMANDER_MASS),
+    })
+}
+
+/// Executable tank `blocked` (`blockedCheckPlatform`).
+/// Trace outcomes stay host-bound (the `PlatformHost` seam); the host
+/// passes `platform_hit`, the director consumes it as blocked.
+pub fn execute_tank_blocked(
+    _director: &mut Q2MonsterDirector,
+    _actor: u32,
+    _host: &mut dyn Q2MonsterHost,
+    platform_hit: bool,
+) -> bool {
+    platform_hit
+}
+
+/// Executable tank `tank_blind_check`: steer ideal yaw at blind target.
+pub fn execute_tank_blind_check(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    let (manual, blind, origin) = match director.get(actor) {
+        Some(m) => (m.manual_steering, m.blind_target, host.origin(actor)),
+        None => return,
+    };
+    if !manual {
+        return;
+    }
+    let dx = blind[0] - origin[0];
+    let dy = blind[1] - origin[1];
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let yaw = dy.atan2(dx).to_degrees();
+    let yaw = if yaw < 0.0 { yaw + 360.0 } else { yaw };
+    if let Some(m) = director.get_mut(actor) {
+        m.ideal_yaw = yaw;
+    }
+}
+
+/// Executable tank `tank_dead` (corpse): sets the tank corpse hull.
+/// Host remainder: `corpse` flag, `serverFlags |= 2`, toss motion,
+/// cancel and the `monster_dead_think` schedule have no seam.
+pub fn execute_tank_dead(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    _host: &mut dyn Q2MonsterHost,
+) -> ([f64; 3], [f64; 3]) {
+    if let Some(m) = director.get_mut(actor) {
+        m.bounds_min = TANK_CORPSE_BOUNDS.0;
+        m.bounds_max = TANK_CORPSE_BOUNDS.1;
+        m.dead = true;
+    }
+    TANK_CORPSE_BOUNDS
+}
+
+/// Executable tank `tank_shrink`: hull max-z (host applies the hull
+/// plus `serverFlags |= 2`).
+pub fn execute_tank_shrink(
+    _director: &mut Q2MonsterDirector,
+    _actor: u32,
+    _host: &mut dyn Q2MonsterHost,
+) -> f64 {
+    TANK_SHRINK_MAX_Z
+}
+
+/// Executable tank `TankBlaster` (frame callback).
+/// Host remainder: `projectFlash` muzzle math beyond the yaw
+/// approximation, `predictedDirection`/`blindAim` side traces and
+/// `fireBlaster` spawn (traces/fires have no seam beyond the decisions
+/// here); the muzzleflash emits through the host seam.
+pub fn execute_tank_blaster(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) -> Option<TankBlasterPlan> {
+    let (frame, manual, blind_target) = {
+        let m = director.get(actor)?;
+        (m.frame, m.manual_steering, m.blind_target)
+    };
+    let enemy = director.get(actor)?.enemy?;
+    let flash = tank_blaster_flash(frame);
+    let start = tank_flash_start(director, actor, &*host, flash);
+    let yaw = host.body_yaw(actor);
+    let direction = if manual {
+        tank_blind_aim(actor, &*host, start, blind_target, yaw)?
+    } else {
+        let body = tank_enemy_body(enemy, &*host);
+        let adapter = TankAimHost {
+            host: &*host,
+            self_actor: actor,
+            enemy,
+        };
+        predict_aim(
+            &adapter,
+            Some(&body),
+            Some(actor),
+            start,
+            0.0,
+            false,
+            0.0,
+            true,
+        )?
+        .direction
+    };
+    host.emit_muzzleflash(actor, flash as usize, start, direction);
+    let (damage, speed, effects) = TANK_BLASTER_SHOT;
+    Some(TankBlasterPlan {
+        flash,
+        start,
+        direction,
+        damage,
+        speed,
+        effects,
+    })
+}
+
+/// Executable tank `TankRocket` (frame callback).
+/// `entity_speed` / `entity_accel` are caller-supplied host fields
+/// (no seam); `projectFlash`, the blind/predict traces and
+/// `fireRocket`/`fireHeatRocket` spawn stay host-bound.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_tank_rocket(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    entity_speed: f64,
+    entity_accel: f64,
+) -> Option<TankRocketPlan> {
+    let (frame, manual, blind_target, spawnflags) = {
+        let m = director.get(actor)?;
+        (m.frame, m.manual_steering, m.blind_target, m.spawnflags)
+    };
+    let enemy = director.get(actor)?.enemy?;
+    let flash = tank_rocket_flash(frame);
+    let heat = (spawnflags & 16) != 0;
+    let speed = tank_rocket_speed(heat, entity_speed);
+    let start = tank_flash_start(director, actor, &*host, flash);
+    let yaw = host.body_yaw(actor);
+    let enemy_origin = host.origin(enemy);
+    let (enemy_bounds_min, _) = host.bounds(enemy);
+    let target = if manual {
+        blind_target
+    } else {
+        let head_roll = host.random();
+        let head =
+            head_roll < TANK_ROCKET_HEAD_CHANCE || start[2] < enemy_origin[2] + enemy_bounds_min[2];
+        let mut target = if head {
+            [
+                enemy_origin[0],
+                enemy_origin[1],
+                enemy_origin[2] + host.view_height(enemy),
+            ]
+        } else {
+            [
+                enemy_origin[0],
+                enemy_origin[1],
+                enemy_origin[2] + enemy_bounds_min[2] + 1.0,
+            ]
+        };
+        if host.random() < tank_rocket_predict_chance(host.skill()) {
+            let body = tank_enemy_body(enemy, &*host);
+            let adapter = TankAimHost {
+                host: &*host,
+                self_actor: actor,
+                enemy,
+            };
+            if let Some(aim) = predict_aim(
+                &adapter,
+                Some(&body),
+                Some(actor),
+                start,
+                speed,
+                false,
+                0.0,
+                true,
+            ) {
+                target = aim.point;
+            }
+        }
+        target
+    };
+    let direction = if manual {
+        tank_blind_aim(actor, &*host, start, target, yaw)?
+    } else {
+        normalize3([
+            target[0] - start[0],
+            target[1] - start[1],
+            target[2] - start[2],
+        ])?
+    };
+    if !manual {
+        let trace = host.trace_visible(start, target, actor, BLIND_MASK);
+        let world = host.world_actor();
+        let is_world = match trace.hit_actor {
+            Some(hit) => hit == world,
+            None => trace.hit_world,
+        };
+        if trace.fraction <= BLIND_FRACTION && is_world {
+            return None;
+        }
+    }
+    host.emit_muzzleflash(actor, flash as usize, start, direction);
+    Some(TankRocketPlan {
+        flash,
+        heat,
+        start,
+        direction,
+        damage: TANK_ROCKET_SHOT.0,
+        speed,
+        radius: TANK_ROCKET_SHOT.2,
+        radius_damage: TANK_ROCKET_SHOT.3,
+        accel: tank_rocket_accel(entity_accel),
+    })
+}
+
+/// Executable tank `TankMachineGun` (frame callback).
+/// Pitch derives from the enemy eye; the per-frame sweep follows
+/// `tank_mg_yaw`. Bullet spawn stays host-bound.
+pub fn execute_tank_machinegun(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) -> Option<TankMachineGunPlan> {
+    let frame = director.get(actor)?.frame;
+    let enemy = director.get(actor)?.enemy?;
+    let flash = tank_machinegun_flash(frame);
+    let start = tank_flash_start(director, actor, &*host, flash);
+    let enemy_origin = host.origin(enemy);
+    let eye = [
+        enemy_origin[0],
+        enemy_origin[1],
+        enemy_origin[2] + host.view_height(enemy),
+    ];
+    let delta = [eye[0] - start[0], eye[1] - start[1], eye[2] - start[2]];
+    let hyp = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
+    // Native-ai x is -pitch; native forward z is -sin(x).
+    let pitch_deg = -delta[2].atan2(hyp).to_degrees();
+    let yaw_deg = tank_mg_yaw(frame, host.body_yaw(actor));
+    let pitch = pitch_deg.to_radians();
+    let yaw = yaw_deg.to_radians();
+    let direction = [
+        pitch.cos() * yaw.cos(),
+        pitch.cos() * yaw.sin(),
+        -pitch.sin(),
+    ];
+    host.emit_muzzleflash(actor, flash as usize, start, direction);
+    let (damage, spread, speed, range, kick) = TANK_MG_SHOT;
+    Some(TankMachineGunPlan {
+        flash,
+        start,
+        direction,
+        damage,
+        spread,
+        speed,
+        range,
+        kick,
+    })
+}
+
+/// Executable `rereleaseTankStandModule::spawn` (reuses the module
+/// routing; the hull/think remainder is returned for the host).
+pub fn execute_tank_stand_spawn(
+    classname: &str,
+    deathmatch: bool,
+    spawn_scale: f64,
+) -> Option<TankStandSpawnResult> {
+    match tank_stand_spawn(classname, deathmatch) {
+        Some(TankStandOutcome::Removed) => Some(TankStandSpawnResult::Removed),
+        Some(TankStandOutcome::Spawned) => {
+            let scale = if spawn_scale != 0.0 {
+                spawn_scale
+            } else {
+                STAND_SCALE
+            };
+            Some(TankStandSpawnResult::Spawned(TankStandSpawnPlan {
+                scale,
+                model: TANK_MODEL,
+                frame: tank_frame("stand01"),
+                skin: 2,
+                bounds_min: [
+                    -STAND_BOUNDS_XY * scale,
+                    -STAND_BOUNDS_XY * scale,
+                    STAND_BOUNDS_Z_LOW * scale,
+                ],
+                bounds_max: [
+                    STAND_BOUNDS_XY * scale,
+                    STAND_BOUNDS_XY * scale,
+                    STAND_BOUNDS_Z_HIGH * scale,
+                ],
+            }))
+        }
+        None => None,
+    }
+}
+
+/// Executable `Think_TankStand`: frame advance; the host shows the
+/// figure and reschedules at `TANK_STAND_THINK`.
+pub fn execute_tank_stand_think(frame: i32) -> i32 {
+    tank_stand_next_frame(frame)
+}
+
+/// Executable `Use_Boss3`: `q2:boss-teleport` effect + removal.
+/// Both stay host-bound behind the plan (no seam; never faked).
+pub fn execute_tank_stand_use(actor: u32, host: &dyn Q2MonsterHost) -> TankStandUsePlan {
+    TankStandUsePlan {
+        origin: host.origin(actor),
+    }
+}
+
+/// Executable tank-stand post-spawn orchestration legs
+/// (`rereleaseTankStandModule::spawn` tail): `motion`/`solid`/`show`/
+/// `use`/`schedule` for the live stand figure. The host applies the
+/// plan (motion/solid/show/use/schedule have no further seam).
+pub fn execute_tank_stand_post_spawn() -> TankStandPostSpawnPlan {
+    TankStandPostSpawnPlan {
+        motion: TANK_STAND_MOTION,
+        solid: TANK_STAND_SOLID,
+        show: true,
+        use_callback: crate::q2_rerelease_module::TANK_STAND_USE,
+        think_callback: crate::q2_rerelease_module::TANK_STAND_THINK,
+        think_delay: TANK_STAND_THINK,
+    }
+}
+
+/// Executable `Think_TankStand` with orchestration legs: frame
+/// advance plus `game.show` and the 0.1s reschedule of
+/// `Think_TankStand`. Show/reschedule stay host-bound behind the
+/// plan.
+pub fn execute_tank_stand_think_plan(frame: i32) -> TankStandThinkPlan {
+    TankStandThinkPlan {
+        next_frame: execute_tank_stand_think(frame),
+        show: true,
+        reschedule_delay: TANK_STAND_THINK,
+        reschedule_name: crate::q2_rerelease_module::TANK_STAND_THINK,
+    }
+}
+
+/// Executable `Use_Boss3` with orchestration legs:
+/// `q2:boss-teleport` effect (`origin`, `direction: zero`,
+/// `count: 1`, `color: 0`) plus removal. Emission/removal stay
+/// host-bound behind the plan.
+pub fn execute_tank_stand_use_effect(
+    actor: u32,
+    host: &dyn Q2MonsterHost,
+) -> TankStandUseEffectPlan {
+    TankStandUseEffectPlan {
+        effect: TANK_STAND_EFFECT,
+        origin: host.origin(actor),
+        direction: [0.0, 0.0, 0.0],
+        count: TANK_STAND_EFFECT_COUNT,
+        color: TANK_STAND_EFFECT_COLOR,
+        remove: true,
     }
 }

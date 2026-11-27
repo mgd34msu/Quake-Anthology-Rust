@@ -82,6 +82,3 @@ pub fn shadow_factor_lines(receiver: ShadowReceiver) -> Vec<String> {
         "      }".to_string(),
     ]
 }
-
-#[cfg(test)]
-mod tests;

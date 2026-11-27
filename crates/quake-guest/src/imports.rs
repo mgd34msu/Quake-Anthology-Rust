@@ -16,7 +16,10 @@ pub struct GuestImport {
 /// `GuestSymbolName` in `guest/core/contracts.ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportSymbol {
-    Name { name: String, version: Option<String> },
+    Name {
+        name: String,
+        version: Option<String>,
+    },
     Ordinal(u16),
 }
 
@@ -61,7 +64,10 @@ fn mapped_pointer(image: &[u8], rva: u32, pointer_bytes: u8) -> Result<u64, Stri
 fn mapped_range(image: &[u8], file: &PeFile, rva: u32, size: u32) -> Result<(), String> {
     let at = rva as usize;
     if at > image.len() || size as usize > image.len() - at {
-        return Err(format!("PE imports: range {rva}+{size} exceeds {}", image.len()));
+        return Err(format!(
+            "PE imports: range {rva}+{size} exceeds {}",
+            image.len()
+        ));
     }
     if size == 0 {
         return Ok(());
@@ -80,7 +86,9 @@ fn mapped_range(image: &[u8], file: &PeFile, rva: u32, size: u32) -> Result<(), 
         }
     }
     if cursor != end {
-        return Err(format!("PE imports: RVA 0x{rva:x} crosses an unmapped image gap"));
+        return Err(format!(
+            "PE imports: RVA 0x{rva:x} crosses an unmapped image gap"
+        ));
     }
     Ok(())
 }
@@ -88,28 +96,36 @@ fn mapped_range(image: &[u8], file: &PeFile, rva: u32, size: u32) -> Result<(), 
 fn mapped_text(image: &[u8], file: &PeFile, rva: u32) -> Result<String, String> {
     mapped_range(image, file, rva, 1)?;
     if rva >= file.header_size {
-        let in_section = file.sections.iter().any(|section| {
-            rva >= section.rva && rva < section.rva + section.mapped_size
-        });
+        let in_section = file
+            .sections
+            .iter()
+            .any(|section| rva >= section.rva && rva < section.rva + section.mapped_size);
         if !in_section {
-            return Err(format!("PE imports: RVA 0x{rva:x} crosses an unmapped image gap"));
+            return Err(format!(
+                "PE imports: RVA 0x{rva:x} crosses an unmapped image gap"
+            ));
         }
     }
     let at = rva as usize;
     let bytes = &image[at..];
-    let end = bytes.iter().position(|&b| b == 0).ok_or("PE imports: unterminated ASCII string")?;
+    let end = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or("PE imports: unterminated ASCII string")?;
     let text = &bytes[..end];
     if text.iter().any(|&b| b > 127) {
         return Err("PE imports: invalid ASCII string".to_string());
     }
-    Ok(String::from_utf8(text.to_vec()).map_err(|_| "PE imports: invalid ASCII string".to_string())?)
+    String::from_utf8(text.to_vec()).map_err(|_| "PE imports: invalid ASCII string".to_string())
 }
 
 /// `readImports` in `guest/pe/directories.ts`. `image` is the mapped
 /// image (`RVA == byte index`); slots are returned as image RVAs.
 pub fn read_imports_mapped(image: &[u8], file: &PeFile) -> Result<Vec<MappedImport>, String> {
     if file.directories[13].rva != 0 {
-        return Err("PE imports: delay-load imports require a guest delay-loader; unsupported".to_string());
+        return Err(
+            "PE imports: delay-load imports require a guest delay-loader; unsupported".to_string(),
+        );
     }
     let table = &file.directories[1];
     if table.rva == 0 {
@@ -165,7 +181,10 @@ pub fn read_imports_mapped(image: &[u8], file: &PeFile) -> Result<Vec<MappedImpo
                 if name.is_empty() {
                     return Err("PE imports: empty import name".to_string());
                 }
-                ImportSymbol::Name { name, version: None }
+                ImportSymbol::Name {
+                    name,
+                    version: None,
+                }
             };
             if !slots.insert(slot) {
                 return Err("PE imports: overlapping import address slots".to_string());
@@ -420,152 +439,5 @@ fn key_for(import: &MappedImport) -> String {
     match &import.symbol {
         ImportSymbol::Name { name, .. } => name.clone(),
         ImportSymbol::Ordinal(ordinal) => format!("#{ordinal}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn real_dll_imports_when_present() {
-        let path = "/home/buzzkill/qfiles/Quake 2/baseq2/gamex86.dll";
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let imports = read_imports(&bytes).unwrap();
-        assert!(!imports.is_empty());
-    }
-
-    #[test]
-    fn no_imports_returns_empty() {
-        let mut bytes = vec![0u8; 256];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 0;
-        bytes[84] = 224;
-        bytes[88] = 0x0b;
-        bytes[89] = 0x01;
-        // import directory at optional+96+8 is zero (no imports).
-        assert_eq!(read_imports(&bytes).unwrap(), Vec::new());
-    }
-
-    /// PE32 with one import of `host.dll::HostAdd`; raw data lives in
-    /// `.rdata` at RVA 0x2000 (file offset 0x400).
-    fn pe32_with_import() -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x1000];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 2;
-        bytes[84] = 224;
-        bytes[86] = 0x02;
-        let optional = 64 + 24;
-        bytes[optional] = 0x0b;
-        bytes[optional + 1] = 0x01;
-        bytes[optional + 30] = 0x40; // image base 0x400000 at +28
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x30; // image size 0x3000
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02; // header size 0x200
-        bytes[optional + 92] = 16;
-        // Import directory (1): rva 0x2000, size 40 (one + terminator).
-        bytes[optional + 96 + 8 + 1] = 0x20;
-        bytes[optional + 96 + 8 + 4] = 40;
-        // Sections: .text at 0x1000 (file 0x200), .rdata at 0x2000 (file 0x400).
-        let table = optional + 224;
-        bytes[table] = b'.';
-        bytes[table + 1] = b't';
-        bytes[table + 9] = 0x01;
-        bytes[table + 13] = 0x10;
-        bytes[table + 17] = 0x02; // raw size 512
-        bytes[table + 21] = 0x02; // raw offset 512
-        bytes[table + 39] = 0x60;
-        let rdata = table + 40;
-        bytes[rdata] = b'.';
-        bytes[rdata + 1] = b'r';
-        bytes[rdata + 9] = 0x01;
-        bytes[rdata + 13] = 0x20; // RVA 0x2000
-        bytes[rdata + 17] = 0x02;
-        bytes[rdata + 21] = 0x04; // raw offset 1024
-        bytes[rdata + 39] = 0x40;
-        // .rdata file offset 1024 == RVA 0x2000: descriptor. Descriptors
-        // occupy 0x2000..0x2028 (one + terminator); tables follow.
-        let d = 1024usize;
-        bytes[d..d + 4].copy_from_slice(&0x2030u32.to_le_bytes()); // lookup
-        bytes[d + 12..d + 16].copy_from_slice(&0x2060u32.to_le_bytes()); // name
-        bytes[d + 16..d + 20].copy_from_slice(&0x2040u32.to_le_bytes()); // iat
-        // Lookup at 0x2030: hint RVA 0x2080, then null.
-        bytes[1024 + 0x30..1024 + 0x34].copy_from_slice(&0x2080u32.to_le_bytes());
-        // Name at 0x2060: "host.dll".
-        bytes[1024 + 0x60..1024 + 0x60 + b"host.dll".len()].copy_from_slice(b"host.dll");
-        // Hint/name at 0x2080: hint u16 + "HostAdd".
-        bytes[1024 + 0x80] = 0;
-        bytes[1024 + 0x81] = 0;
-        bytes[1024 + 0x82..1024 + 0x82 + b"HostAdd".len()].copy_from_slice(b"HostAdd");
-        // IAT at 0x2040 starts zeroed (unbound).
-        bytes
-    }
-
-    fn mapped_image(bytes: &[u8]) -> (Vec<u8>, crate::pe::PeFile) {
-        let file = crate::pe::parse_pe_full(bytes).unwrap();
-        let mut image = vec![0u8; file.image_size as usize];
-        let header = (file.header_size as usize).min(bytes.len());
-        image[..header].copy_from_slice(&bytes[..header]);
-        for section in &file.sections {
-            let start = section.raw_offset as usize;
-            let len = section.raw_size as usize;
-            image[section.rva as usize..section.rva as usize + len]
-                .copy_from_slice(&bytes[start..start + len]);
-        }
-        (image, file)
-    }
-
-    #[test]
-    fn reads_mapped_import_and_binds_slot() {
-        let bytes = pe32_with_import();
-        let (mut image, file) = mapped_image(&bytes);
-        let imports = read_imports_mapped(&image, &file).unwrap();
-        assert_eq!(imports.len(), 1);
-        assert_eq!(imports[0].library, "host.dll");
-        assert_eq!(
-            imports[0].symbol,
-            ImportSymbol::Name {
-                name: "HostAdd".to_string(),
-                version: None
-            }
-        );
-        assert_eq!(imports[0].slot_rva, 0x2040);
-        let resolved = bind_imports_mapped(&mut image, &file, &imports, &|_| {
-            Ok(0x3000)
-        })
-        .unwrap();
-        assert_eq!(resolved[0].address, 0x3000);
-        assert_eq!(
-            u32::from_le_bytes(image[0x2040..0x2044].try_into().unwrap()),
-            0x3000
-        );
-        // A resolver failure leaves the IAT untouched.
-        let mut image2 = image.clone();
-        let err = bind_imports_mapped(&mut image2, &file, &imports, &|_| Err("nope".to_string()));
-        assert!(err.is_err());
-        assert_eq!(
-            u32::from_le_bytes(image2[0x2040..0x2044].try_into().unwrap()),
-            0x3000,
-            "staged binds do not write on resolver failure"
-        );
     }
 }

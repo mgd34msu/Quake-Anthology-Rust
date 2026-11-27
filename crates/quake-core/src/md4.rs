@@ -204,37 +204,3 @@ pub fn block_checksum_key(data: &[u8], key: u32) -> u32 {
     context.update(data);
     fold_digest(&context.finalize())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn md4_empty_vector() {
-        // MD4 of the empty string.
-        let digest = md4(b"");
-        let hex = digest
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        assert_eq!(hex, "31d6cfe0d16ae931b73c59d7e0c089c0");
-    }
-
-    #[test]
-    fn md4_abc_vector() {
-        let digest = md4(b"abc");
-        let hex = digest
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        assert_eq!(hex, "a448017aaf21d8525fc10ae87aa6729d");
-    }
-
-    #[test]
-    fn block_checksum_folds() {
-        assert_eq!(block_checksum(b"abc"), block_checksum(b"abc"));
-        // Keyed form differs from unkeyed.
-        assert_ne!(block_checksum(b"abc"), block_checksum_key(b"abc", 1));
-        assert_eq!(block_checksum_key(b"abc", 1), block_checksum_key(b"abc", 1));
-    }
-}

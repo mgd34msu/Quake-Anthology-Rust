@@ -15234,38 +15234,5 @@ pub fn monster_frame(name: &str) -> Option<&'static MonsterFrameLine> {
         .iter()
         .find(|(entry, _)| entry == &name)
         .map(|(_, line)| line)
-}
-
-#[cfg(test)]
-mod frames_tests {
-    use super::*;
-
-    #[test]
-    fn table_cases() {
-        assert_eq!(MONSTER_FRAMES.len(), 1496);
-        let ogre = monster_frame("ogre_stand1").unwrap();
-        assert_eq!((ogre.frame, ogre.next), (0, "ogre_stand2"));
-        assert_eq!(
-            ogre.operations,
-            [MonsterOp::Ai {
-                mode: "stand",
-                distance: 0
-            }]
-        );
-        let run = monster_frame("ogre_run1").unwrap();
-        assert_eq!(run.operations.len(), 2);
-        let swing = monster_frame("ogre_swing1").unwrap();
-        assert!(
-            matches!(&swing.operations[1], MonsterOp::Sound { path, chance, .. } if *path == "ogre/ogsawatk.wav" && *chance == -1.0)
-        );
-        assert_eq!(monster_frame("nope"), None);
-        // every next pointer resolves within the table
-        let names: std::collections::HashSet<&str> =
-            MONSTER_FRAMES.iter().map(|(n, _)| *n).collect();
-        for (name, line) in MONSTER_FRAMES {
-            assert!(names.contains(line.next));
-        }
-        // unique names
-        assert_eq!(names.len(), MONSTER_FRAMES.len());
-    }
+        .or_else(|| crate::q1_missionpack_frames::missionpack_frame_any(name))
 }

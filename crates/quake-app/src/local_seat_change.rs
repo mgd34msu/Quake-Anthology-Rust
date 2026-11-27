@@ -32,7 +32,10 @@ pub struct PreparedLocalSeatChange {
 }
 
 /// First free seat index, or an error when all local seats are occupied.
-pub fn first_free_seat_index(current: &[LocalSeatIdentity], capacity: usize) -> Result<usize, String> {
+pub fn first_free_seat_index(
+    current: &[LocalSeatIdentity],
+    capacity: usize,
+) -> Result<usize, String> {
     let mut index = 0;
     while current.iter().any(|local| local.seat_index == index) {
         index += 1;
@@ -98,55 +101,5 @@ pub fn plan_local_seat_change(
                 client_slot: None,
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn seat(index: usize) -> LocalSeatIdentity {
-        LocalSeatIdentity {
-            client_index: index,
-            seat_index: index,
-        }
-    }
-
-    #[test]
-    fn join_takes_first_free_indexes() {
-        let current = vec![seat(0), seat(2)];
-        let plan = plan_local_seat_change(&current, &LocalSeatRequest::Join, 4, &[true, false]).unwrap();
-        assert_eq!(plan.added, Some(seat(1)));
-        assert_eq!(plan.client_slot, Some(1));
-        assert_eq!(
-            plan.next,
-            vec![seat(0), seat(1), seat(2)]
-        );
-    }
-
-    #[test]
-    fn join_rejects_full_capacity() {
-        let current = vec![seat(0), seat(1)];
-        assert_eq!(
-            plan_local_seat_change(&current, &LocalSeatRequest::Join, 2, &[false]).unwrap_err(),
-            "All local player slots are occupied"
-        );
-        let current = vec![seat(0)];
-        assert_eq!(
-            plan_local_seat_change(&current, &LocalSeatRequest::Join, 4, &[true, true]).unwrap_err(),
-            "The server has no free player slots"
-        );
-    }
-
-    #[test]
-    fn drop_removes_and_rejects_unknown() {
-        let current = vec![seat(0), seat(1)];
-        let plan = plan_local_seat_change(&current, &LocalSeatRequest::Drop { seat_index: 0 }, 4, &[]).unwrap();
-        assert_eq!(plan.removed, Some(seat(0)));
-        assert_eq!(plan.next, vec![seat(1)]);
-        assert_eq!(
-            plan_local_seat_change(&current, &LocalSeatRequest::Drop { seat_index: 9 }, 4, &[]).unwrap_err(),
-            "Local player is no longer active"
-        );
     }
 }

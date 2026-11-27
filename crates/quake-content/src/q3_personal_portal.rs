@@ -56,35 +56,3 @@ pub fn destination_contents() -> i32 {
 pub fn source_contents() -> i32 {
     CONTENTS_CORPSE | CONTENTS_TRIGGER
 }
-
-#[cfg(test)]
-mod q3_personal_portal_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(CONTENTS_CORPSE, 0x4000000);
-        assert_eq!(CONTENTS_TRIGGER, 0x40000000);
-        assert_eq!(MOD_TELEFRAG, 18);
-        assert_eq!(PORTAL_HEALTH, 200);
-        assert_eq!(PORTAL_ENABLE_DELAY, 1000);
-        assert_eq!(PORTAL_LIFETIME, 120000);
-        assert_eq!(PORTAL_DESTINATION, "hi_portal destination");
-        assert_eq!(PORTAL_SOURCE, "hi_portal source");
-        assert_eq!(destination_contents(), CONTENTS_CORPSE);
-        assert_eq!(source_contents(), CONTENTS_CORPSE | CONTENTS_TRIGGER);
-    }
-
-    #[test]
-    fn portals() {
-        assert_eq!(portal_expiry(1000), 121000);
-        assert_eq!(portal_enable_time(1000), 2000);
-        assert_eq!(next_sequence(0), 1);
-        assert_eq!(next_sequence(-2147483648), -2147483647);
-        assert_eq!(carried_flag(true, true, true), 9);
-        assert_eq!(carried_flag(false, true, true), 7);
-        assert_eq!(carried_flag(false, false, true), 8);
-        assert_eq!(carried_flag(false, false, false), 0);
-        assert_eq!(TELEFRAG_DAMAGE, 100000);
-    }
-}

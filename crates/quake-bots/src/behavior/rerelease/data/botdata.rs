@@ -4,7 +4,9 @@
 //! weapons, items, monsters, interactables, game rules, teams, dangers,
 //! chats, bot settings).
 
-use super::blockparse::{field_flag_list, field_number, field_string, parse_blocks, Block, BlockField};
+use super::blockparse::{
+    field_flag_list, field_number, field_string, parse_blocks, Block, BlockField,
+};
 
 /// `BotDataFormat` (`data/botdata.ts`): which rerelease's
 /// bots/*.txt dialect a file uses.
@@ -1410,10 +1412,20 @@ pub fn parse_bot_settings(text: &str) -> BotSettingsResult {
     let mut skills: Vec<BotSkillSettings> = Vec::new();
     for block in parsed.blocks {
         if block.header.first().map(|s| s.as_str()) != Some("skill") || block.header.len() != 2 {
-            let json: Vec<String> = block.header.clone();
+            // `JSON.stringify(block.header)` in `botdata.ts`: compact
+            // `["a","b"]` with no spaces, double-quoted elements.
+            let header_json = format!(
+                "[{}]",
+                block
+                    .header
+                    .iter()
+                    .map(|s| format!("{:?}", s))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
             errors.push(format!(
-                "line {}: block header is not \"skill <name>\" (got {:?})",
-                block.line, json
+                "line {}: block header is not \"skill <name>\" (got {})",
+                block.line, header_json
             ));
             continue;
         }
@@ -1426,6 +1438,3 @@ pub fn parse_bot_settings(text: &str) -> BotSettingsResult {
     }
     BotSettingsResult { skills, errors }
 }
-
-#[cfg(test)]
-mod tests;

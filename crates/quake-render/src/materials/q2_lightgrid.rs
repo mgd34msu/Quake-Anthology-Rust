@@ -115,10 +115,7 @@ fn scale3(value: Vec3, scale: f64) -> Vec3 {
 
 /// `lookupQ2Lightgrid` in `materials/q2-lightgrid.ts`. The map decoder
 /// validates the octree; the source uint32 leaf offset is preserved.
-pub fn lookup_q2_lightgrid<'a>(
-    grid: &'a Q2Lightgrid,
-    point: Vec3,
-) -> Option<&'a [Q2LightgridSample]> {
+pub fn lookup_q2_lightgrid(grid: &Q2Lightgrid, point: Vec3) -> Option<&[Q2LightgridSample]> {
     let mut child = grid.root;
     loop {
         match child {
@@ -161,6 +158,17 @@ pub struct Q2LightingAdjustment {
     pub add: f64,
     pub modulate: f64,
     pub saturation: f64,
+}
+
+impl Default for Q2LightingAdjustment {
+    /// The `q2LightGridPoint` default `{ add: 0, modulate: 1, saturation: 1 }`.
+    fn default() -> Self {
+        Self {
+            add: 0.0,
+            modulate: 1.0,
+            saturation: 1.0,
+        }
+    }
 }
 
 /// `adjustQ2Lighting` in `materials/q2-lightgrid.ts`.
@@ -214,7 +222,7 @@ pub fn q2_light_grid_point(
         z: 0.0,
     };
     let mut count = 0i64;
-    for i in 0..8 {
+    for (i, corner_slot) in corners.iter_mut().enumerate() {
         let corner_point = Vec3 {
             x: base[0].wrapping_add((i & 1) as u32) as f32,
             y: base[1].wrapping_add(((i >> 1) & 1) as u32) as f32,
@@ -236,14 +244,14 @@ pub fn q2_light_grid_point(
                 };
                 // q2repro white is monochrome intensity; vanilla Q2 white
                 // is the RGB sum.
-                color = add3(color, scale3(sample.rgb, f64::from(style.rgb.x)));
+                color = add3(color, scale3(sample.rgb, style.rgb.x));
                 valid = true;
             }
         }
         if valid {
             count += 1;
             average = add3(average, color);
-            corners[i] = Some(color);
+            *corner_slot = Some(color);
         }
     }
     if count == 0 {
@@ -275,6 +283,3 @@ pub fn q2_light_grid_point(
         adjustment,
     ))
 }
-
-#[cfg(test)]
-mod tests;

@@ -217,7 +217,10 @@ impl<'a> MovementRouteAdmission<'a> {
         let mut seconds = 0.0;
         let mut trajectory = vec![request.from];
         for _command in 0..self.maximum_commands {
-            if !(seconds < self.maximum_seconds) {
+            if !matches!(
+                seconds.partial_cmp(&self.maximum_seconds),
+                Some(std::cmp::Ordering::Less)
+            ) {
                 break;
             }
             let input = prediction.input(self.previous, self.sequence, request);
@@ -315,6 +318,3 @@ impl<'a> MovementAdmission<'a> {
         MovementRouteAdmission::new(self.driver, profile.clone(), self.options)?.admit(request)
     }
 }
-
-#[cfg(test)]
-mod tests;

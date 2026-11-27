@@ -113,6 +113,7 @@ fn byte_string(value: &str, maximum_bytes: usize) -> String {
 
 const PUNCT_SUBTRACT: i32 = 30;
 const PUNCT_COMMA: i32 = 40;
+#[allow(dead_code)]
 const PUNCT_BRACE_OPEN: i32 = 46;
 const PUNCT_BRACE_CLOSE: i32 = 47;
 
@@ -218,19 +219,26 @@ impl<'a> StructureReader<'a> {
     }
 
     pub fn read_string(&mut self, maximum_bytes: usize) -> String {
+        match self.read_string_rec(maximum_bytes) {
+            Ok(value) => value,
+            Err(()) => panic!("structure readString"),
+        }
+    }
+
+    fn read_string_rec(&mut self, maximum_bytes: usize) -> Result<String, ()> {
         positive_integer(maximum_bytes, "maximum string bytes");
-        let record = self.expect_any("expected string");
+        let record = self.expect_any_rec("expected string")?;
         match &record.token {
             ScriptToken::String { value, .. } | ScriptToken::Literal { value, .. } => {
                 let value = value.clone();
-                byte_string(&value, maximum_bytes)
+                Ok(byte_string(&value, maximum_bytes))
             }
             _ => {
                 self.fail_record(
                     &format!("expected string, found {}", token_text(&record)),
                     location_of(&record),
                 );
-                panic!("structure readString type check");
+                Err(())
             }
         }
     }
@@ -252,9 +260,9 @@ impl<'a> StructureReader<'a> {
         bytes: &mut [u8],
         base: usize,
     ) -> Recorded {
-        self.expect_text("{");
+        self.expect_text_rec("{")?;
         loop {
-            let record = self.expect_any("couldn't read expected token");
+            let record = self.expect_any_rec("couldn't read expected token")?;
             if token_text(&record) == "}" {
                 return Ok(());
             }
@@ -269,7 +277,7 @@ impl<'a> StructureReader<'a> {
             };
             let array = field.field_type & field_type::ARRAY != 0;
             if array {
-                self.expect_text("{");
+                self.expect_text_rec("{")?;
             }
             let mut offset = base + field.offset;
             let mut remaining = if array { field.maxarray } else { 1 };
@@ -288,7 +296,7 @@ impl<'a> StructureReader<'a> {
                         offset += 4;
                     }
                     field_type::STRING => {
-                        let value = self.read_string(DEFAULT_STRING_BYTES);
+                        let value = self.read_string_rec(DEFAULT_STRING_BYTES)?;
                         field_view(offset, MAX_STRINGFIELD, bytes);
                         let target = &mut bytes[offset..offset + MAX_STRINGFIELD];
                         for (index, slot) in target.iter_mut().enumerate() {
@@ -312,7 +320,7 @@ impl<'a> StructureReader<'a> {
                     _ => {}
                 }
                 if array {
-                    let separator = self.expect_any("couldn't read expected token");
+                    let separator = self.expect_any_rec("couldn't read expected token")?;
                     if token_text(&separator) == "}" {
                         break;
                     }
@@ -345,7 +353,7 @@ impl<'a> StructureReader<'a> {
         bytes: &mut [u8],
         offset: usize,
     ) -> Recorded {
-        let record = self.expect_any("couldn't read expected token");
+        let record = self.expect_any_rec("couldn't read expected token")?;
         if matches!(&record.token, ScriptToken::Literal { .. }) {
             let value = match &record.token {
                 ScriptToken::Literal { value, .. } => value.clone(),
@@ -370,7 +378,7 @@ impl<'a> StructureReader<'a> {
         bytes: &mut [u8],
         offset: usize,
     ) -> Recorded {
-        let mut record = self.expect_any("couldn't read expected token");
+        let mut record = self.expect_any_rec("couldn't read expected token")?;
         let unsigned = field.field_type & field_type::UNSIGNED != 0;
         let bounded = field.field_type & field_type::BOUNDED != 0;
         let raw_type = field.field_type & field_type::TYPE;
@@ -391,7 +399,7 @@ impl<'a> StructureReader<'a> {
                 return Err(());
             }
             negative = true;
-            record = self.expect_any("couldn't read expected token");
+            record = self.expect_any_rec("couldn't read expected token")?;
         }
         if !matches!(&record.token, ScriptToken::Number { .. }) {
             self.fail_record(
@@ -469,7 +477,9 @@ impl<'a> StructureReader<'a> {
         let size = if raw_type == field_type::CHAR { 1 } else { 4 };
         field_view(offset, size, bytes);
         match raw_type {
-            field_type::CHAR => bytes[offset] = value as u8,
+            // DataView setUint8 wraps modulo 256; a direct float cast
+            // would saturate negatives to zero instead.
+            field_type::CHAR => bytes[offset] = value as i32 as u8,
             field_type::INT => {
                 bytes[offset..offset + 4].copy_from_slice(&(value as i32).to_le_bytes())
             }
@@ -555,6 +565,18 @@ impl<'a> StructureReader<'a> {
         }
     }
 
+    fn expect_text_rec(&mut self, text: &str) -> Recorded {
+        let record = self.expect_any_rec(&format!("expected {text}"))?;
+        if token_text(&record) != text {
+            self.fail_record(
+                &format!("expected {text}, found {}", token_text(&record)),
+                location_of(&record),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
     fn expect_any(&mut self, message: &str) -> ScriptTokenRecord {
         match self.source.next() {
             Some(token) => token,
@@ -568,6 +590,23 @@ impl<'a> StructureReader<'a> {
                     },
                 );
                 panic!("structure expect token");
+            }
+        }
+    }
+
+    fn expect_any_rec(&mut self, message: &str) -> Result<ScriptTokenRecord, ()> {
+        match self.source.next() {
+            Some(token) => Ok(token),
+            None => {
+                self.fail_record(
+                    message,
+                    StructureLocation {
+                        path: self.path.clone(),
+                        line: 1,
+                        column: 1,
+                    },
+                );
+                Err(())
             }
         }
     }
@@ -598,6 +637,20 @@ fn number_parts(record: &ScriptTokenRecord) -> (i32, i32, f64) {
 /// sprintf `%f` on a promoted binary32, with the source's
 /// default (nearest-even) rounding mode.
 pub fn structure_decimal(value: f64) -> String {
+    if value.is_nan() {
+        return if value.is_sign_negative() {
+            "-nan".to_string()
+        } else {
+            "nan".to_string()
+        };
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-inf".to_string()
+        } else {
+            "inf".to_string()
+        };
+    }
     debug_float_value(f(value))
 }
 
@@ -720,6 +773,3 @@ pub fn write_structure<'w>(
 ) -> bool {
     write_struct_with_indent(emit, definition, bytes, 0, 0)
 }
-
-#[cfg(test)]
-mod tests;

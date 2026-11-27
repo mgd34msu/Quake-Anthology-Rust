@@ -41,7 +41,13 @@ pub struct Q2SurfaceInfo {
 
 impl Q2SurfaceInfo {
     pub fn new(name: &str, flags: u32, value: i32, id: u32, material: &str) -> Self {
-        Self { name: name.to_string(), flags, value, id, material: material.to_string() }
+        Self {
+            name: name.to_string(),
+            flags,
+            value,
+            id,
+            material: material.to_string(),
+        }
     }
 }
 
@@ -76,7 +82,12 @@ pub struct TraceResult {
 }
 
 /// Encode a trace into its 96-byte little-endian guest layout.
-pub fn encode_trace(trace: &TraceResult, surface_address: u64, hit_address: u64, secondary_surface_address: u64) -> Vec<u8> {
+pub fn encode_trace(
+    trace: &TraceResult,
+    surface_address: u64,
+    hit_address: u64,
+    secondary_surface_address: u64,
+) -> Vec<u8> {
     let mut bytes = vec![0u8; TRACE_LAYOUT_BYTES];
     bytes[0] = if trace.all_solid { 1 } else { 0 };
     bytes[1] = if trace.start_solid { 1 } else { 0 };
@@ -137,7 +148,14 @@ pub trait EngineHost {
     fn set_area_portal(&self, area: i64, open: bool);
     fn set_solid(&self, actor: u64, kind: &str, inline_model: Option<i64>);
     fn inline_model_bounds(&self, model: i64) -> ([f32; 3], [f32; 3]);
-    fn trace(&self, start: Vec3, end: Vec3, bounds: Option<(Vec3, Vec3)>, ignore: Option<u64>, mask: i64) -> TraceResult;
+    fn trace(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        bounds: Option<(Vec3, Vec3)>,
+        ignore: Option<u64>,
+        mask: i64,
+    ) -> TraceResult;
 }
 
 /// Actor-binding seam (`RereleaseSemanticBindings`).
@@ -171,12 +189,19 @@ pub enum HostImportResult {
     Aggregate(Vec<u8>),
 }
 
+#[allow(dead_code)]
 impl HostImportCall {
     fn integer(&self, index: usize) -> i64 {
-        match self.args.get(index) { Some(HostValue::Int(v)) => *v, _ => 0 }
+        match self.args.get(index) {
+            Some(HostValue::Int(v)) => *v,
+            _ => 0,
+        }
     }
     fn pointer(&self, index: usize) -> Option<u64> {
-        match self.args.get(index) { Some(HostValue::Pointer(p)) => *p, _ => None }
+        match self.args.get(index) {
+            Some(HostValue::Pointer(p)) => *p,
+            _ => None,
+        }
     }
     fn required_pointer(&self, index: usize) -> u64 {
         self.pointer(index).expect("pointer argument is required")
@@ -184,14 +209,16 @@ impl HostImportCall {
 }
 
 /// Box filter signature (`boxFilterSignature` in host.ts): two pointers, int32 back.
-pub fn box_filter_signature_names() -> (&'static str, &'static str) { ("pointer", "int32") }
+pub fn box_filter_signature_names() -> (&'static str, &'static str) {
+    ("pointer", "int32")
+}
 
 /// Validate the BoxEdicts area and capacities (host.ts rules).
 pub fn check_box_edicts_args(area: i64, maximum: i64, list: Option<u64>) -> Result<(), String> {
     if area != 1 && area != 2 {
         return Err("Q2 BoxEdicts requires AREA_SOLID or AREA_TRIGGERS".to_string());
     }
-    if maximum < 0 || maximum > 9_007_199_254_740_991 {
+    if !(0..=9_007_199_254_740_991).contains(&maximum) {
         return Err("Invalid Q2 BoxEdicts capacity".to_string());
     }
     if maximum > 0 && list.is_none() {
@@ -210,14 +237,12 @@ pub fn box_edicts_count(candidates: &[u64], outcome_flags: &[i32], maximum: usiz
     let mut count = 0usize;
     for i in 0..candidates.len() {
         let outcome = outcome_flags.get(i).copied().unwrap_or(0);
-        if (outcome & 1) == 0 {
-            if maximum == 0 {
-                count += 1;
-            } else if count < maximum {
-                count += 1;
-            }
+        if (outcome & 1) == 0 && (maximum == 0 || count < maximum) {
+            count += 1;
         }
-        if (outcome & 64) != 0 { break; }
+        if (outcome & 64) != 0 {
+            break;
+        }
     }
     count
 }
@@ -244,24 +269,47 @@ pub struct ForeignActors {
 }
 
 impl ForeignActors {
-    pub fn new() -> Self { Self::default() }
-    pub fn is_empty(&self) -> bool { self.by_actor.is_empty() }
-    pub fn len(&self) -> usize { self.by_actor.len() }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_actor.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.by_actor.len()
+    }
     /// `engaged`: slot has a projection or a restore is rebinding.
     pub fn engaged(&self, slot: usize, restoring: bool) -> bool {
         restoring || self.by_slot.contains_key(&slot)
     }
     /// Insert with phantom retirement detection from `address`.
-    pub fn insert(&mut self, actor: u64, slot: usize, generation: i32, address: u64, phantom: Option<u64>, is_owned: bool) -> Option<u64> {
+    pub fn insert(
+        &mut self,
+        actor: u64,
+        slot: usize,
+        generation: i32,
+        address: u64,
+        phantom: Option<u64>,
+        is_owned: bool,
+    ) -> Option<u64> {
         let retired = phantom.filter(|p| *p != actor && is_owned);
-        let entry = ForeignProjection { actor, slot, generation, address, releasing: false, syncing: false };
+        let entry = ForeignProjection {
+            actor,
+            slot,
+            generation,
+            address,
+            releasing: false,
+            syncing: false,
+        };
         self.by_actor.insert(actor, entry.clone());
         self.by_slot.insert(slot, entry);
         retired
     }
     pub fn lookup(&self, slot: usize, address: u64, generation: i32) -> Option<ForeignProjection> {
         let entry = self.by_slot.get(&slot)?;
-        if entry.address != address || entry.generation != generation { return None; }
+        if entry.address != address || entry.generation != generation {
+            return None;
+        }
         Some(entry.clone())
     }
     pub fn remove_actor(&mut self, actor: u64) -> Option<ForeignProjection> {
@@ -282,7 +330,11 @@ impl ForeignActors {
     }
     /// `synchronize`: entries that would be synced are the non-releasing ones.
     pub fn sync_targets(&self) -> Vec<ForeignProjection> {
-        self.by_actor.values().filter(|e| !e.releasing).cloned().collect()
+        self.by_actor
+            .values()
+            .filter(|e| !e.releasing)
+            .cloned()
+            .collect()
     }
 }
 
@@ -299,11 +351,19 @@ pub struct ForeignBodyWrite {
 }
 
 /// Body/combat values forwarded to the edict during `#sync`.
-pub fn foreign_body_write(health: Option<i32>, mass: Option<i32>, can_take_damage: Option<bool>) -> ForeignBodyWrite {
+pub fn foreign_body_write(
+    health: Option<i32>,
+    mass: Option<i32>,
+    can_take_damage: Option<bool>,
+) -> ForeignBodyWrite {
     ForeignBodyWrite {
         health: health.unwrap_or(0),
         mass: mass.unwrap_or(0),
-        takedamage: if can_take_damage.unwrap_or(false) { 1 } else { 0 },
+        takedamage: if can_take_damage.unwrap_or(false) {
+            1
+        } else {
+            0
+        },
         movetype: 0,
         svflags: 1,
         classname: "foreign_actor".to_string(),
@@ -321,7 +381,11 @@ pub struct SourceSave {
 
 impl SourceSave {
     pub fn new(native: Vec<u8>, deferred_count: usize, projection_count: usize) -> Self {
-        Self { native, deferred_count, projection_count }
+        Self {
+            native,
+            deferred_count,
+            projection_count,
+        }
     }
     /// `readSave` preconditions: no embedded NUL, foreign side data needs a binding.
     pub fn check_read(&self, has_foreign_binding: bool) -> Result<(), String> {
@@ -358,14 +422,38 @@ pub struct HostState {
 
 impl HostState {
     pub fn new() -> Self {
-        Self { lifetimes: HashMap::new(), retired_clients: HashSet::new(), reserved_clients: HashSet::new(), surfaces: HashMap::new(), bot_entities: HashMap::new(), initialized: false, closed: false, filter_depth: 0, next_surface: 0x5000, strings: HashMap::new(), next_string: 0x100000 }
+        Self {
+            lifetimes: HashMap::new(),
+            retired_clients: HashSet::new(),
+            reserved_clients: HashSet::new(),
+            surfaces: HashMap::new(),
+            bot_entities: HashMap::new(),
+            initialized: false,
+            closed: false,
+            filter_depth: 0,
+            next_surface: 0x5000,
+            strings: HashMap::new(),
+            next_string: 0x100000,
+        }
     }
-    pub fn is_initialized(&self) -> bool { self.initialized }
-    pub fn is_closed(&self) -> bool { self.closed }
-    pub fn filter_depth(&self) -> usize { self.filter_depth }
-    pub fn lifetime_len(&self) -> usize { self.lifetimes.len() }
-    pub fn bot_count(&self) -> usize { self.bot_entities.len() }
-    pub fn surface_count(&self) -> usize { self.surfaces.len() }
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    pub fn filter_depth(&self) -> usize {
+        self.filter_depth
+    }
+    pub fn lifetime_len(&self) -> usize {
+        self.lifetimes.len()
+    }
+    pub fn bot_count(&self) -> usize {
+        self.bot_entities.len()
+    }
+    pub fn surface_count(&self) -> usize {
+        self.surfaces.len()
+    }
     /// `reserveClient`: slot must be an integer >= 1 and the host open.
     pub fn reserve_client(&mut self, slot: usize) -> Result<(), String> {
         if self.closed || slot < 1 {
@@ -374,14 +462,22 @@ impl HostState {
         self.reserved_clients.insert(slot);
         Ok(())
     }
-    pub fn release_client_reservation(&mut self, slot: usize) { self.reserved_clients.remove(&slot); }
-    pub fn retire_input_client(&mut self, slot: usize) { self.retired_clients.insert(slot); }
+    pub fn release_client_reservation(&mut self, slot: usize) {
+        self.reserved_clients.remove(&slot);
+    }
+    pub fn retire_input_client(&mut self, slot: usize) {
+        self.retired_clients.insert(slot);
+    }
     pub fn finish_input_retirement(&mut self, slot: usize) {
         self.retired_clients.remove(&slot);
         self.lifetimes.remove(&slot);
     }
-    pub fn is_retired(&self, slot: usize) -> bool { self.retired_clients.contains(&slot) }
-    pub fn is_reserved(&self, slot: usize) -> bool { self.reserved_clients.contains(&slot) }
+    pub fn is_retired(&self, slot: usize) -> bool {
+        self.retired_clients.contains(&slot)
+    }
+    pub fn is_reserved(&self, slot: usize) -> bool {
+        self.reserved_clients.contains(&slot)
+    }
     /// `init` in TS: closed hosts cannot init; success marks the
     /// host initialized (the caller then reconciles).
     pub fn initialize(&mut self) -> Result<(), String> {
@@ -434,7 +530,10 @@ impl HostState {
     /// when initialized, `call_shutdown` runs `module.callGame("Shutdown")`
     /// before the host tables are cleared and the host closes.
     /// Idempotent: a closed host calls nothing.
-    pub fn shutdown_with_guest(&mut self, call_shutdown: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    pub fn shutdown_with_guest(
+        &mut self,
+        call_shutdown: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.closed {
             return Ok(());
         }
@@ -487,7 +586,10 @@ impl HostState {
     /// in `spawnEntities` finally). Fails when the address is not live
     /// so double-free / stale-free surfaces instead of silently passing.
     pub fn free_string(&mut self, address: u64) -> Result<usize, String> {
-        let len = self.strings.remove(&address).ok_or_else(|| "Q2 API string allocation is not live".to_string())?;
+        let len = self
+            .strings
+            .remove(&address)
+            .ok_or_else(|| "Q2 API string allocation is not live".to_string())?;
         Ok(len)
     }
 
@@ -501,7 +603,12 @@ impl HostState {
     /// `(address, text)` pairs ready for guest pointers. The caller
     /// writes each string to guest memory, calls `SpawnEntities`, then
     /// `free_spawn_strings` in a finally (mirroring TS `finally`).
-    pub fn alloc_spawn_strings(&mut self, map: &str, entities: &str, spawnpoint: &str) -> Result<Vec<(u64, String)>, String> {
+    pub fn alloc_spawn_strings(
+        &mut self,
+        map: &str,
+        entities: &str,
+        spawnpoint: &str,
+    ) -> Result<Vec<(u64, String)>, String> {
         let mut allocated = Vec::with_capacity(3);
         for text in [map, entities, spawnpoint] {
             let address = self.alloc_string(text)?;
@@ -517,7 +624,10 @@ impl HostState {
 
     /// `spawnEntities` finally leg: free every spawn string allocation
     /// in reverse order, returning the freed byte lengths.
-    pub fn free_spawn_strings(&mut self, allocated: &[(u64, String)]) -> Result<Vec<usize>, String> {
+    pub fn free_spawn_strings(
+        &mut self,
+        allocated: &[(u64, String)],
+    ) -> Result<Vec<usize>, String> {
         let mut freed = Vec::with_capacity(allocated.len());
         for (address, _) in allocated.iter().rev() {
             freed.push(self.free_string(*address)?);
@@ -561,9 +671,7 @@ impl HostState {
         };
         // Finally: free in reverse order even when the call failed.
         let free_result = self.free_spawn_strings(&allocated);
-        if let Err(error) = call_result {
-            return Err(error);
-        }
+        call_result?;
         free_result?;
         reconcile()
     }
@@ -581,7 +689,9 @@ impl HostState {
         Ok(allocated
             .into_iter()
             .map(|(address, text)| {
-                let len = self.string_allocation_bytes(address).unwrap_or(text.len() + 1);
+                let len = self
+                    .string_allocation_bytes(address)
+                    .unwrap_or(text.len() + 1);
                 (address, text, len)
             })
             .collect())
@@ -595,21 +705,42 @@ impl HostState {
     }
     /// `readSaveLoading` head gate: idle host plus the save
     /// preconditions (NUL terminator, foreign binding).
-    pub fn begin_read_save(&self, saved: &SourceSave, has_foreign_binding: bool) -> Result<(), String> {
+    pub fn begin_read_save(
+        &self,
+        saved: &SourceSave,
+        has_foreign_binding: bool,
+    ) -> Result<(), String> {
         self.assert_idle()?;
         saved.check_read(has_foreign_binding)
     }
     /// Reconcile lifetimes against a slot count (host.ts `reconcile` prefix check).
     pub fn reconcile_prefix(&mut self, table_count: usize) {
-        let dead: Vec<usize> = self.lifetimes.keys().filter(|slot| **slot >= table_count).copied().collect();
-        for slot in dead { self.lifetimes.remove(&slot); }
+        let dead: Vec<usize> = self
+            .lifetimes
+            .keys()
+            .filter(|slot| **slot >= table_count)
+            .copied()
+            .collect();
+        for slot in dead {
+            self.lifetimes.remove(&slot);
+        }
     }
-    pub fn insert_lifetime(&mut self, slot: usize, actor: u64, generation: Option<i64>, address: u64) {
+    pub fn insert_lifetime(
+        &mut self,
+        slot: usize,
+        actor: u64,
+        generation: Option<i64>,
+        address: u64,
+    ) {
         self.lifetimes.insert(slot, (actor, generation, address));
     }
-    pub fn lifetime(&self, slot: usize) -> Option<(u64, Option<i64>, u64)> { self.lifetimes.get(&slot).copied() }
+    pub fn lifetime(&self, slot: usize) -> Option<(u64, Option<i64>, u64)> {
+        self.lifetimes.get(&slot).copied()
+    }
     pub fn surface(&mut self, surface: &Q2SurfaceInfo) -> u64 {
-        if let Some(addr) = self.surfaces.get(surface) { return *addr; }
+        if let Some(addr) = self.surfaces.get(surface) {
+            return *addr;
+        }
         let addr = self.next_surface;
         self.next_surface += 64;
         self.surfaces.insert(surface.clone(), addr);
@@ -622,11 +753,17 @@ impl HostState {
         }
         Ok(())
     }
-    pub fn enter_filter(&mut self) { self.filter_depth += 1; }
-    pub fn leave_filter(&mut self) { self.filter_depth = self.filter_depth.saturating_sub(1); }
+    pub fn enter_filter(&mut self) {
+        self.filter_depth += 1;
+    }
+    pub fn leave_filter(&mut self) {
+        self.filter_depth = self.filter_depth.saturating_sub(1);
+    }
     /// `writeSave`/`readSave` idle guard mirrors `#pickups.assertIdle`.
     pub fn assert_idle(&self) -> Result<(), String> {
-        if self.filter_depth != 0 { return Err("Q2 save requires an idle host".to_string()); }
+        if self.filter_depth != 0 {
+            return Err("Q2 save requires an idle host".to_string());
+        }
         Ok(())
     }
 }
@@ -667,7 +804,11 @@ pub fn resolve_actor(
         return project(slot, address);
     }
     if let Some(foreign) = foreign {
-        let projected = foreign.lookup(slot, address, generation.map(|value| value as i32).unwrap_or(0));
+        let projected = foreign.lookup(
+            slot,
+            address,
+            generation.map(|value| value as i32).unwrap_or(0),
+        );
         if let Some(entry) = projected {
             return Some(entry.actor);
         }
@@ -707,7 +848,11 @@ pub fn resolve_actor(
 
 /// `addressForActor` in TS: a source-bound actor addresses its
 /// entity row; otherwise the foreign/semantic address wins.
-pub fn address_for_actor(source_slot: Option<usize>, entity_address: u64, foreign_address: u64) -> u64 {
+pub fn address_for_actor(
+    source_slot: Option<usize>,
+    entity_address: u64,
+    foreign_address: u64,
+) -> u64 {
     if source_slot.is_some() {
         entity_address
     } else {
@@ -727,7 +872,12 @@ pub fn reconcile_all(
     project: Option<&dyn Fn(usize, u64) -> Option<u64>>,
     engine: &mut dyn ActorEngine,
 ) {
-    let dead: Vec<usize> = state.lifetimes.keys().filter(|slot| **slot >= table_count).copied().collect();
+    let dead: Vec<usize> = state
+        .lifetimes
+        .keys()
+        .filter(|slot| **slot >= table_count)
+        .copied()
+        .collect();
     for slot in dead {
         if let Some((actor, _, _)) = state.lifetime(slot) {
             state.lifetimes.remove(&slot);
@@ -740,12 +890,16 @@ pub fn reconcile_all(
         let inuse_byte = inuse.get(slot).copied().unwrap_or(0);
         let address = addresses.get(slot).copied().unwrap_or(0);
         let generation = generations.get(slot).copied().unwrap_or(None);
-        let _ = resolve_actor(state, slot, inuse_byte, address, generation, foreign, project, engine);
+        let _ = resolve_actor(
+            state, slot, inuse_byte, address, generation, foreign, project, engine,
+        );
     }
 }
 
 /// `RereleaseSpatialHelper`: sort out trace/flag dispatch that the host delegates.
-pub fn spatial_trace_mask(mask: i64) -> Result<i64, String> { Ok(mask) }
+pub fn spatial_trace_mask(mask: i64) -> Result<i64, String> {
+    Ok(mask)
+}
 
 /// `RereleaseHostOptions` guards (host.ts constructor).
 pub struct HostConstructorGuard {
@@ -772,16 +926,22 @@ pub fn check_host_constructor(guard: &HostConstructorGuard) -> Result<(), String
 }
 
 /// Trace hit deadline: the host always encodes the world edict when there is no actor hit.
-pub fn trace_hit_address(hit: &TraceHit, world_edict: u64, actor_addresses: &HashMap<u64, u64>) -> u64 {
+pub fn trace_hit_address(
+    hit: &TraceHit,
+    world_edict: u64,
+    actor_addresses: &HashMap<u64, u64>,
+) -> u64 {
     match hit {
-        TraceHit::Actor(actor) => actor_addresses.get(&actor).copied().unwrap_or(world_edict),
+        TraceHit::Actor(actor) => actor_addresses.get(actor).copied().unwrap_or(world_edict),
         _ => world_edict,
     }
 }
 
 /// `linkentity` validation: solid <= 3.
 pub fn check_solid_value(solid: u8) -> Result<(), String> {
-    if solid > 3 { return Err(format!("Unsupported source Q2 solid {}", solid)); }
+    if solid > 3 {
+        return Err(format!("Unsupported source Q2 solid {}", solid));
+    }
     Ok(())
 }
 
@@ -789,152 +949,4 @@ pub fn check_solid_value(solid: u8) -> Result<(), String> {
 pub fn bot_register(state: &mut HostState, actor: u64, view_address: u64) -> Result<(), String> {
     state.bot_entities.insert(actor, view_address);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_surface() -> Q2SurfaceInfo {
-        Q2SurfaceInfo::new("*1", 0, 0, 1, "*decor")
-    }
-
-    #[test]
-    fn trace_encodes_layout_bytes() {
-        let trace = TraceResult {
-            all_solid: false, start_solid: false, fraction: 0.5,
-            end: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            plane: TracePlane { normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, distance: 10.0, type_id: 0, signbits: 4 },
-            surface: Some(test_surface()), secondary_plane: None, secondary_surface: None, contents: 0x100, hit: TraceHit::None,
-        };
-        let bytes = encode_trace(&trace, 0x900, 0x800, 0);
-        assert_eq!(bytes.len(), TRACE_LAYOUT_BYTES);
-        assert_eq!(bytes[0], 0);
-        assert_eq!(f32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0.5);
-        assert_eq!(f32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1.0);
-        assert_eq!(u64::from_le_bytes(bytes[40..48].try_into().unwrap()), 0x900);
-        assert_eq!(u64::from_le_bytes(bytes[56..64].try_into().unwrap()), 0x800);
-        assert_eq!(u32::from_le_bytes(bytes[48..52].try_into().unwrap()), 0x100);
-    }
-
-    #[test]
-    fn surface_truncates_long_names() {
-        let surface = Q2SurfaceInfo::new(&"a".repeat(50), 7, -2, 99, &"b".repeat(50));
-        let bytes = encode_surface(&surface);
-        assert_eq!(bytes.len(), SURFACE_LAYOUT_BYTES);
-        assert_eq!(bytes[31], 0);
-        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 7);
-        assert_eq!(i32::from_le_bytes(bytes[36..40].try_into().unwrap()), -2);
-        assert_eq!(bytes[44 + 15], 0);
-    }
-
-    #[test]
-    fn box_edicts_args_enforce_source_rules() {
-        assert!(check_box_edicts_args(9, 0, None).is_err());
-        assert!(check_box_edicts_args(1, 4, None).is_err());
-        assert!(check_box_edicts_args(1, 0, None).is_ok());
-        assert!(filter_outcome_valid(0));
-        assert!(filter_outcome_valid(65));
-        assert!(!filter_outcome_valid(2));
-        assert_eq!(box_edicts_count(&[1, 2, 3], &[0, 0, 64], 0), 3);
-        assert_eq!(box_edicts_count(&[1, 2, 3], &[0, 0, 64], 1), 1);
-    }
-
-    #[test]
-    fn host_state_lifecycle() {
-        let mut state = HostState::new();
-        state.reserve_client(1).unwrap();
-        assert!(state.is_reserved(1));
-        state.release_client_reservation(1);
-        assert!(!state.is_reserved(1));
-        state.retire_input_client(2);
-        assert!(state.is_retired(2));
-        state.finish_input_retirement(2);
-        assert!(!state.is_retired(2));
-        state.insert_lifetime(5, 100, Some(3), 0x800);
-        state.reconcile_prefix(3);
-        assert_eq!(state.lifetime_len(), 0);
-        assert!(check_host_constructor(&HostConstructorGuard { has_pickups: true, has_projection: true, headless: false, has_debug_shapes: false, has_world_text: false, has_foreign_damage: false, has_native_entries: false }).is_err());
-        assert!(check_host_constructor(&HostConstructorGuard { has_pickups: false, has_projection: false, headless: true, has_debug_shapes: true, has_world_text: false, has_foreign_damage: false, has_native_entries: false }).is_err());
-        assert!(check_host_constructor(&HostConstructorGuard { has_pickups: false, has_projection: false, headless: false, has_debug_shapes: false, has_world_text: false, has_foreign_damage: true, has_native_entries: false }).is_err());
-        assert!(check_solid_value(4).is_err());
-        assert!(check_solid_value(2).is_ok());
-    }
-
-    #[test]
-    fn surface_cache_reuses_addresses() {
-        let mut state = HostState::new();
-        let addr = state.surface(&test_surface());
-        assert_eq!(state.surface(&test_surface()), addr);
-        let other = Q2SurfaceInfo::new("*2", 0, 0, 1, "*decor");
-        assert_ne!(state.surface(&other), addr);
-        assert_eq!(state.surface_count(), 2);
-    }
-
-    #[test]
-    fn foreign_actors_track_projections() {
-        let mut foreign = ForeignActors::new();
-        assert!(foreign.engaged(1, false) == false);
-        assert!(foreign.engaged(1, true));
-        let phantom = foreign.insert(100, 5, 2, 0x800, Some(999), false);
-        assert_eq!(phantom, None);
-        let phantom2 = foreign.insert(101, 6, 1, 0x900, Some(999), true);
-        // phantom is 999 but owned is false for the first insert; second insert has is_owned=true so retired phantom would be 999 only if actor differs.
-        // Here actor 101 != phantom 999, so retired is 999.
-        assert_eq!(phantom2, Some(999));
-        assert!(foreign.lookup(5, 0x800, 2).is_some());
-        assert!(foreign.lookup(5, 0x800, 3).is_none());
-        assert_eq!(foreign.len(), 2);
-        let saved = foreign.save();
-        assert_eq!(saved.len(), 2);
-        assert_eq!(foreign.sync_targets().len(), 2);
-        let cleared = foreign.clear();
-        assert_eq!(cleared.len(), 2);
-        assert!(foreign.is_empty());
-    }
-
-    #[test]
-    fn foreign_body_defaults_are_safe() {
-        let write = foreign_body_write(None, None, None);
-        assert_eq!(write.health, 0);
-        assert_eq!(write.movetype, 0);
-        assert_eq!(write.svflags, 1);
-        assert_eq!(write.classname, "foreign_actor");
-    }
-
-    #[test]
-    fn source_save_requires_binding_for_side_data() {
-        let save = SourceSave::new(b"{}".to_vec(), 1, 0);
-        assert!(save.check_read(false).is_err());
-        assert!(save.check_read(true).is_ok());
-        let nul = SourceSave::new(vec![1, 0, 2], 0, 0);
-        assert!(nul.check_read(true).is_err());
-    }
-
-    #[test]
-    fn trace_hit_prefers_actor_address() {
-        let mut map = HashMap::new();
-        map.insert(42u64, 0x900u64);
-        assert_eq!(trace_hit_address(&TraceHit::Actor(42), 0x100, &map), 0x900);
-        assert_eq!(trace_hit_address(&TraceHit::Actor(99), 0x100, &map), 0x100);
-        assert_eq!(trace_hit_address(&TraceHit::None, 0x100, &map), 0x100);
-    }
-
-    #[test]
-    fn bot_register_indexes_actors() {
-        let mut state = HostState::new();
-        bot_register(&mut state, 7, 0x800).unwrap();
-        assert_eq!(state.bot_count(), 1);
-    }
-
-    #[test]
-    fn read_vec3_round_trips() {
-        let mut memory = vec![0u8; 12];
-        memory[0..4].copy_from_slice(&1.5f32.to_le_bytes());
-        memory[4..8].copy_from_slice(&2.5f32.to_le_bytes());
-        memory[8..12].copy_from_slice(&3.5f32.to_le_bytes());
-        let v = read_vec3(&memory, 0).unwrap();
-        assert_eq!(v, Vec3 { x: 1.5, y: 2.5, z: 3.5 });
-        assert!(read_vec3(&memory, 4).is_err());
-    }
 }

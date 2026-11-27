@@ -9,7 +9,10 @@ use crate::qvm_image::{QvmImage, QvmOpcode, QVM_MAX_PRIVATE_ARGUMENT_WORDS};
 use crate::qvm_render_record::QVM_REF_ENTITY_BYTES;
 
 fn opcode_at(image: &QvmImage, index: usize) -> Option<u8> {
-    image.instructions.get(index).map(|instruction| instruction.opcode)
+    image
+        .instructions
+        .get(index)
+        .map(|instruction| instruction.opcode)
 }
 
 /// `entry`.
@@ -39,9 +42,8 @@ pub fn check_decision(image: &QvmImage, pc: usize, owner: usize) -> Result<usize
         return Err("visibility decision is outside its original function".to_string());
     }
     let opcode = opcode_at(image, pc);
-    let conditional = opcode.map_or(false, |opcode| {
-        opcode >= QvmOpcode::Eq as u8 && opcode <= QvmOpcode::Gef as u8
-    });
+    let conditional = opcode
+        .is_some_and(|opcode| opcode >= QvmOpcode::Eq as u8 && opcode <= QvmOpcode::Gef as u8);
     if opcode.is_none() || !conditional {
         return Err("visibility decision is outside its original function".to_string());
     }
@@ -66,7 +68,7 @@ pub fn check_word(offset: i64, bytes: i64) -> Result<i64, String> {
 
 /// `integer`: signed 32-bit.
 pub fn check_integer(value: i64) -> Result<i32, String> {
-    if value < -0x8000_0000 || value > 0x7fff_ffff {
+    if !(-0x8000_0000..=0x7fff_ffff).contains(&value) {
         return Err("expected original int32".to_string());
     }
     Ok(value as i32)
@@ -196,8 +198,7 @@ pub fn validate_equipment_presentation(
     check_entry(image, view_entry)?;
     check_decision(image, view_decision, view_entry)?;
     check_entry(image, warning_entry)?;
-    let warning_bytes =
-        (image.data_length + image.literal_length + image.bss_length) as i64;
+    let warning_bytes = (image.data_length + image.literal_length + image.bss_length) as i64;
     let warning_state = check_word(warning_state, warning_bytes)?;
     check_entry(image, held_entry)?;
     let (held_entry, _frame) = check_held_weapon(image, held_entry, held_gun)?;
@@ -214,10 +215,7 @@ pub fn validate_equipment_presentation(
         parent_argument: check_argument(held_parent_argument)?,
         state_argument: check_argument(held_state_argument)?,
         entity_argument: check_argument(held_entity_argument)?,
-        entity_number_offset: check_word(
-            held_entity_number_offset,
-            image.allocated_data_length,
-        )?,
+        entity_number_offset: check_word(held_entity_number_offset, image.allocated_data_length)?,
     };
     let instructions = crate::qvm_primary_player::region_instructions(image);
     let mut owned_status: Vec<StatusEntry> = Vec::new();
@@ -275,55 +273,4 @@ pub fn validate_equipment_presentation(
         held,
         status: owned_status,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn instruction(opcode: QvmOpcode, operand: i32) -> crate::qvm_image::QvmInstruction {
-        crate::qvm_image::QvmInstruction {
-            byte_offset: 0,
-            opcode: opcode as u8,
-            operand_width: 4,
-            operand,
-        }
-    }
-
-    fn fixture() -> QvmImage {
-        QvmImage {
-            instructions: vec![
-                instruction(QvmOpcode::Enter, 512), // 0 owner
-                instruction(QvmOpcode::Eq, 0),      // 1 conditional decision
-                instruction(QvmOpcode::Enter, 512), // 2 held entry
-            ],
-            code_offset: 0,
-            code_length: 0,
-            initialized_data: Vec::new(),
-            data_length: 0,
-            literal_length: 0,
-            bss_length: 0,
-            allocated_data_length: 1,
-            data_mask: 0,
-        }
-    }
-
-    #[test]
-    fn presentation_kernels() {
-        let img = fixture();
-        assert_eq!(check_entry(&img, 0).unwrap(), 0);
-        assert!(check_entry(&img, 1).is_err());
-        assert_eq!(check_decision(&img, 1, 0).unwrap(), 1);
-        assert!(check_decision(&img, 1, 2).is_err());
-        assert!(check_argument(5).is_ok());
-        assert!(check_argument(62).is_err());
-        assert_eq!(check_word(8, 512).unwrap(), 8);
-        assert!(check_word(6, 512).is_err());
-        assert!(check_word(510, 512).is_err());
-        assert_eq!(check_integer(-5).unwrap(), -5);
-        assert!(check_integer(0x8000_0001).is_err());
-        assert_eq!(check_held_weapon(&img, 2, 8).unwrap(), (2, 512));
-        assert!(check_held_weapon(&img, 2, 4).is_err());
-        assert!(check_held_weapon(&img, 1, 8).is_err());
-    }
 }

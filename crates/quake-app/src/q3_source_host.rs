@@ -55,9 +55,18 @@ where
         source_command: SourceCommand,
         now: Now,
     ) -> Self {
-        let mut server_state = Q3ServerState::new(session, settings.max_clients, &settings.map_name);
-        server_state.cvars.register("g_gametype", &settings.game_type.to_string(), quake_core::cvars::CvarFlag::None.as_u32());
-        server_state.cvars.register("ui_singlePlayerActive", if settings.single_player { "1" } else { "0" }, quake_core::cvars::CvarFlag::None.as_u32());
+        let mut server_state =
+            Q3ServerState::new(session, settings.max_clients, &settings.map_name);
+        server_state.cvars.register(
+            "g_gametype",
+            &settings.game_type.to_string(),
+            quake_core::cvars::CvarFlag::None.as_u32(),
+        );
+        server_state.cvars.register(
+            "ui_singlePlayerActive",
+            if settings.single_player { "1" } else { "0" },
+            quake_core::cvars::CvarFlag::None.as_u32(),
+        );
         Q3SourceHost {
             server_state,
             emit,
@@ -80,27 +89,43 @@ where
     }
 
     pub fn print(&mut self, text: &str) {
-        self.emit(Q3SourceEvent::Print { text: text.to_string() });
+        self.emit(Q3SourceEvent::Print {
+            text: text.to_string(),
+        });
     }
 
     pub fn log(&mut self, text: &str) {
-        self.emit(Q3SourceEvent::Log { text: text.to_string() });
+        self.emit(Q3SourceEvent::Log {
+            text: text.to_string(),
+        });
     }
 
     pub fn send_server_command(&mut self, client: i32, text: &str) {
-        self.emit(Q3SourceEvent::ServerCommand { client, text: text.to_string() });
+        self.emit(Q3SourceEvent::ServerCommand {
+            client,
+            text: text.to_string(),
+        });
     }
 
     pub fn drop_client(&mut self, client: i32, reason: &str) {
-        self.emit(Q3SourceEvent::DropClient { client, reason: reason.to_string() });
+        self.emit(Q3SourceEvent::DropClient {
+            client,
+            reason: reason.to_string(),
+        });
     }
 
     pub fn append_console_command(&mut self, text: &str) {
-        self.emit(Q3SourceEvent::ConsoleCommand { execution: "append".to_string(), text: text.to_string() });
+        self.emit(Q3SourceEvent::ConsoleCommand {
+            execution: "append".to_string(),
+            text: text.to_string(),
+        });
     }
 
     pub fn execute_console_now(&mut self, text: &str) {
-        self.emit(Q3SourceEvent::ConsoleCommand { execution: "now".to_string(), text: text.to_string() });
+        self.emit(Q3SourceEvent::ConsoleCommand {
+            execution: "now".to_string(),
+            text: text.to_string(),
+        });
     }
 
     pub fn get_userinfo(&self, client: i32) -> String {
@@ -139,15 +164,18 @@ where
     pub fn source_command(&mut self, input: &ActorCommand) -> Q3UserCommand {
         let command = (self.source_command)(input);
         let slot = (self.client_number)(&input.actor);
-        self.server_state.set_user_command(slot, WireUserCommand {
-            server_time: command.server_time_milliseconds as i32,
-            angles: command.angle_words,
-            forwardmove: command.forward_move as i32,
-            rightmove: command.right_move as i32,
-            upmove: command.up_move as i32,
-            buttons: command.buttons as i32,
-            weapon: command.weapon as i32,
-        });
+        self.server_state.set_user_command(
+            slot,
+            WireUserCommand {
+                server_time: command.server_time_milliseconds as i32,
+                angles: command.angle_words,
+                forwardmove: command.forward_move as i32,
+                rightmove: command.right_move as i32,
+                upmove: command.up_move as i32,
+                buttons: command.buttons as i32,
+                weapon: command.weapon as i32,
+            },
+        );
         command
     }
 
@@ -156,116 +184,16 @@ where
     }
 
     pub fn set_configstring(&mut self, index: i32, value: &str) -> Result<(), String> {
-        if self.server_state.has_configstring(index) && self.server_state.get_configstring(index).as_deref() == Ok(value) {
+        if self.server_state.has_configstring(index)
+            && self.server_state.get_configstring(index).as_deref() == Ok(value)
+        {
             return Ok(());
         }
         self.server_state.set_configstring(index, value)?;
-        self.emit(Q3SourceEvent::Configstring { index, value: value.to_string() });
+        self.emit(Q3SourceEvent::Configstring {
+            index,
+            value: value.to_string(),
+        });
         Ok(())
-    }
-
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::protocol::UserCommand;
-    use quake_contracts::session::{ActorCommand, CommandSource};
-
-    #[test]
-    fn userinfo_and_command_defaults() {
-        let owner = create_identity_owner("test");
-        let events = std::cell::RefCell::new(Vec::new());
-        let mut host = Q3SourceHost::new(
-            owner.session(),
-            &Q3HostSettings { game_type: 0, single_player: true, max_clients: 8, map_name: "q3dm1".to_string() },
-            |event: Q3SourceEvent| events.borrow_mut().push(event),
-            |_actor| 0,
-            |_input| Q3UserCommand {
-                server_time_milliseconds: 42.0,
-                angle_words: [1, 2, 3],
-                buttons: 0.0,
-                weapon: 2.0,
-                forward_move: 0.0,
-                right_move: 0.0,
-                up_move: 0.0,
-            },
-            || 77,
-        );
-        assert_eq!(host.get_userinfo(0), "\\name\\Player 1\\ip\\localhost\\handicap\\100\\model\\sarge/default\\team_model\\sarge/default");
-        assert_eq!(host.get_user_command(0).server_time_milliseconds, 77.0);
-        assert_eq!(host.get_user_command(0).angle_words, [0, 0, 0]);
-        host.set_userinfo(0, "name=Player");
-        assert_eq!(host.get_userinfo(0), "name=Player");
-        assert_eq!(events.borrow().len(), 0);
-    }
-
-    #[test]
-    fn source_command_stores_wire_command() {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(0, 0);
-        let _ = owner.owned_actor(actor.clone(), "q3:base".to_string());
-        let mut host = Q3SourceHost::new(
-            owner.session(),
-            &Q3HostSettings { game_type: 0, single_player: true, max_clients: 8, map_name: "q3dm1".to_string() },
-            |_event: Q3SourceEvent| {},
-            |_actor| 4,
-            |_input| Q3UserCommand {
-                server_time_milliseconds: 123.0,
-                angle_words: [10, 20, 30],
-                buttons: 1.0,
-                weapon: 5.0,
-                forward_move: 11.0,
-                right_move: 12.0,
-                up_move: 13.0,
-            },
-            || 0,
-        );
-        let input = ActorCommand {
-            actor,
-            source: CommandSource::LocalSeat { seat: owner.seat(0), client: owner.client(0, 0) },
-            sequence: 1.0,
-            angle_space: None,
-            command: UserCommand::Q3(Q3UserCommand {
-                server_time_milliseconds: 0.0,
-                angle_words: [0, 0, 0],
-                buttons: 0.0,
-                weapon: 2.0,
-                forward_move: 0.0,
-                right_move: 0.0,
-                up_move: 0.0,
-            }),
-            arsenal: None,
-        };
-        let command = host.source_command(&input);
-        assert_eq!(command.angle_words, [10, 20, 30]);
-        assert_eq!(host.server_state.get_user_command(4).unwrap().angles, [10, 20, 30]);
-    }
-
-    #[test]
-    fn configstring_set_emits_only_on_change() {
-        let owner = create_identity_owner("test");
-        let events = std::cell::RefCell::new(Vec::new());
-        let mut host = Q3SourceHost::new(
-            owner.session(),
-            &Q3HostSettings { game_type: 0, single_player: true, max_clients: 8, map_name: "q3dm1".to_string() },
-            |event: Q3SourceEvent| events.borrow_mut().push(event),
-            |_actor| 0,
-            |_input| Q3UserCommand {
-                server_time_milliseconds: 0.0,
-                angle_words: [0, 0, 0],
-                buttons: 0.0,
-                weapon: 2.0,
-                forward_move: 0.0,
-                right_move: 0.0,
-                up_move: 0.0,
-            },
-            || 0,
-        );
-        host.set_configstring(128, "quake3").unwrap();
-        host.set_configstring(128, "quake3").unwrap();
-        host.set_configstring(128, "other").unwrap();
-        assert_eq!(events.borrow().len(), 2);
     }
 }

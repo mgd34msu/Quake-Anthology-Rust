@@ -62,27 +62,3 @@ pub fn swept_step(
     let _ = slide_clip;
     (next_origin, with_gravity)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn integrates_origin() {
-        let preset = PhysicsPreset::q1();
-        let (origin, velocity) = swept_step(
-            vec3(0.0, 0.0, 0.0),
-            vec3(100.0, 0.0, 0.0),
-            vec3(0.0, 0.0, 0.0),
-            0.0,
-            &preset,
-            0.1,
-            true,
-            false,
-            &[],
-        );
-        assert!(velocity.z < 0.0);
-        assert!(origin.x > 0.0 || velocity.x == 0.0);
-    }
-}

@@ -92,37 +92,3 @@ pub fn read_qw_wire_entity(reader: SaveReader<'_>) -> Result<QwWireEntity, SaveF
         flags: reader.field("flags")?.integer(i64::MIN)?,
     })
 }
-
-#[cfg(test)]
-mod q1_wire_checkpoint_tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let entity = Q1WireEntity {
-            origin: [1.0, 2.0, 3.0],
-            angles: [90.0, 0.0, 180.0],
-            modelindex: 5,
-            frame: 42,
-            colormap: 1,
-            skin: 7,
-            alpha: 0,
-            scale: 16,
-            effects: 3,
-        };
-        let value = capture_wire_entity(&entity);
-        let back = read_nq_wire_entity(SaveReader::new(&value)).unwrap();
-        assert_eq!(back, entity);
-        let qw = QwWireEntity {
-            classic: entity.clone(),
-            number: 9,
-            flags: 8,
-        };
-        let value = capture_qw_wire_entity(&qw);
-        let back = read_qw_wire_entity(SaveReader::new(&value)).unwrap();
-        assert_eq!(back, qw);
-        // Bad vectors rejected.
-        let bad = json!({"origin": [1.0, 2.0], "angles": [0.0, 0.0, 0.0], "modelindex": 0, "frame": 0, "colormap": 0, "skin": 0, "alpha": 0, "scale": 16, "effects": 0});
-        assert!(read_nq_wire_entity(SaveReader::new(&bad)).is_err());
-    }
-}

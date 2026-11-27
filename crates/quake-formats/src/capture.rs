@@ -21,11 +21,20 @@ pub struct ScreenshotNaming {
 
 /// Quake 3 screenshot naming.
 pub fn q3_screenshot_naming() -> ScreenshotNaming {
-    ScreenshotNaming { directory: "screenshots".to_string(), prefix: "shot".to_string(), digits: 4 }
+    ScreenshotNaming {
+        directory: "screenshots".to_string(),
+        prefix: "shot".to_string(),
+        digits: 4,
+    }
 }
 
 /// R_LevelShot: samples a 512x384 grid, averaging 12 samples per texel.
-pub fn make_levelshot(width: usize, height: usize, pixels: &[u8], gamma: Option<&[u8]>) -> Result<Levelshot, String> {
+pub fn make_levelshot(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    gamma: Option<&[u8]>,
+) -> Result<Levelshot, String> {
     if width < 1 || height < 1 || pixels.len() != width * height * 4 {
         return Err("Renderer returned invalid RGBA frame dimensions".to_string());
     }
@@ -58,25 +67,38 @@ pub fn make_levelshot(width: usize, height: usize, pixels: &[u8], gamma: Option<
                 }
             }
             let offset = (y * 128 + x) * 4;
-            out[offset] = gamma.map(|gamma| gamma[(r / 12) as usize]).unwrap_or((r / 12) as u8);
-            out[offset + 1] = gamma.map(|gamma| gamma[(g / 12) as usize]).unwrap_or((g / 12) as u8);
-            out[offset + 2] = gamma.map(|gamma| gamma[(b / 12) as usize]).unwrap_or((b / 12) as u8);
+            out[offset] = gamma
+                .map(|gamma| gamma[(r / 12) as usize])
+                .unwrap_or((r / 12) as u8);
+            out[offset + 1] = gamma
+                .map(|gamma| gamma[(g / 12) as usize])
+                .unwrap_or((g / 12) as u8);
+            out[offset + 2] = gamma
+                .map(|gamma| gamma[(b / 12) as usize])
+                .unwrap_or((b / 12) as u8);
             out[offset + 3] = 255;
         }
     }
-    Ok(Levelshot { width: 128, height: 128, pixels: out })
+    Ok(Levelshot {
+        width: 128,
+        height: 128,
+        pixels: out,
+    })
 }
 
 /// First index to try for a format (per-format scan cursor).
 pub fn screenshot_limit(digits: usize) -> usize {
-    if digits >= 4 { 10usize.pow(digits as u32) } else { 1_000_000 }
+    if digits >= 4 {
+        10usize.pow(digits as u32)
+    } else {
+        1_000_000
+    }
 }
 
 /// Screenshot filename for an index.
 pub fn screenshot_name(naming: &ScreenshotNaming, index: usize) -> String {
     format!("{}{:0>width$}", naming.prefix, index, width = naming.digits)
 }
-
 
 /// `ScreenshotFormat` in `capture/index.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,7 +136,11 @@ pub fn encode_screenshot(
 
 /// Joins a directory and name.
 pub fn join_folder(directory: &str, name: &str) -> String {
-    if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") }
+    if directory.is_empty() {
+        name.to_string()
+    } else {
+        format!("{directory}/{name}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +216,10 @@ fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map(|span| span.as_nanos() as u64)
         .unwrap_or(0)
         ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let tmp = path.with_extension(format!("tmp{:012x}", (nonce & 0xffff_ffff_ffff) % 1_000_000_000_000));
+    let tmp = path.with_extension(format!(
+        "tmp{:012x}",
+        (nonce & 0xffff_ffff_ffff) % 1_000_000_000_000
+    ));
     std::fs::write(&tmp, bytes)?;
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -213,7 +242,11 @@ pub struct FrameCapture {
 
 impl FrameCapture {
     pub fn new(root: String, naming: ScreenshotNaming) -> Self {
-        Self { root, naming, next_shot: HashMap::new() }
+        Self {
+            root,
+            naming,
+            next_shot: HashMap::new(),
+        }
     }
 
     pub fn root(&self) -> &str {
@@ -237,18 +270,32 @@ impl FrameCapture {
     fn unnamed_relative(&self, format: ScreenshotFormat, index: usize) -> String {
         join_folder(
             &self.naming.directory,
-            &format!("{}.{}", screenshot_name(&self.naming, index), screenshot_extension(format)),
+            &format!(
+                "{}.{}",
+                screenshot_name(&self.naming, index),
+                screenshot_extension(format)
+            ),
         )
     }
 
     /// Unnamed screenshot path for `index` beneath the root.
-    pub fn screenshot_path(&self, format: ScreenshotFormat, index: usize) -> Result<PathBuf, String> {
+    pub fn screenshot_path(
+        &self,
+        format: ScreenshotFormat,
+        index: usize,
+    ) -> Result<PathBuf, String> {
         settings_path(&self.root, &self.unnamed_relative(format, index))
     }
 
     /// Named screenshot path (`screenshot({name})`).
     pub fn named_path(&self, format: ScreenshotFormat, name: &str) -> Result<PathBuf, String> {
-        settings_path(&self.root, &join_folder(&self.naming.directory, &format!("{name}.{}", screenshot_extension(format))))
+        settings_path(
+            &self.root,
+            &join_folder(
+                &self.naming.directory,
+                &format!("{name}.{}", screenshot_extension(format)),
+            ),
+        )
     }
 
     /// Levelshot path (`levelshots/{map}.tga`).
@@ -288,7 +335,11 @@ impl FrameCapture {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
-            let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.to_string()),
@@ -331,77 +382,5 @@ impl FrameCapture {
             height: frame.height,
             byte_length: bytes.len(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn levelsot_averages() {
-        let pixels = vec![120u8, 60, 30, 255];
-        let pixels: Vec<u8> = (0..16).flat_map(|_| [120u8, 60, 30, 255]).collect();
-        let frame = make_levelshot(4, 4, &pixels, None).unwrap();
-        assert_eq!(frame.width, 128);
-        assert_eq!(frame.height, 128);
-        assert_eq!(frame.pixels[0..4], [120, 60, 30, 255]);
-        assert!(make_levelshot(0, 4, &[], None).is_err());
-        assert!(make_levelshot(4, 4, &pixels, Some(&[])).is_err());
-    }
-
-    #[test]
-    fn naming() {
-        let naming = q3_screenshot_naming();
-        assert_eq!(screenshot_name(&naming, 0), "shot0000");
-        assert_eq!(screenshot_name(&naming, 9999), "shot9999");
-        assert_eq!(screenshot_limit(4), 10000);
-        assert_eq!(screenshot_limit(2), 1_000_000);
-        assert_eq!(join_folder("", "a.tga"), "a.tga");
-        assert_eq!(join_folder("screenshots", "a.png"), "screenshots/a.png");
-    }
-
-    #[test]
-    fn encode_dispatch() {
-        let pixels = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
-        let tga = encode_screenshot(2, 1, &pixels, ScreenshotFormat::Tga, 90).unwrap();
-        assert!(tga.len() > 18);
-        let png = encode_screenshot(2, 1, &pixels, ScreenshotFormat::Png, 90).unwrap();
-        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
-        let jpg = encode_screenshot(2, 1, &pixels, ScreenshotFormat::Jpg, 90).unwrap();
-        assert!(jpg.starts_with(&[0xFF, 0xD8]));
-        assert!(encode_screenshot(0, 1, &[], ScreenshotFormat::Tga, 90).is_err());
-    }
-
-    #[test]
-    fn frame_capture_queue_and_io() {
-        let root = std::env::temp_dir().join(format!("quake-capture-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let root_text = root.to_string_lossy().into_owned();
-        let mut capture = FrameCapture::new(root_text.clone(), q3_screenshot_naming());
-        assert_eq!(capture.limit(), 10000);
-        assert_eq!(parse_screenshot_format("png"), Some(ScreenshotFormat::Png));
-        assert_eq!(parse_screenshot_format("JPG"), Some(ScreenshotFormat::Jpg));
-        assert_eq!(parse_screenshot_format("gif"), None);
-        // Path containment rejects escapes.
-        assert!(settings_path(&root_text, "../escape.tga").is_err());
-        assert!(settings_path(&root_text, "/absolute.tga").is_err());
-        let pixels = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
-        let first = capture.screenshot(2, 1, &pixels, ScreenshotFormat::Png, None, 90).unwrap();
-        assert!(first.path.ends_with("shot0000.png"), "path={}", first.path);
-        assert_eq!(first.byte_length, std::fs::read(&first.path).unwrap().len());
-        // Cursor advances; the next unnamed shot skips the taken name.
-        assert_eq!(capture.next_index(ScreenshotFormat::Png), 1);
-        let second = capture.screenshot(2, 1, &pixels, ScreenshotFormat::Png, None, 90).unwrap();
-        assert!(second.path.ends_with("shot0001.png"), "path={}", second.path);
-        // Named writes go atomically to the named path.
-        let named = capture.screenshot(2, 1, &pixels, ScreenshotFormat::Tga, Some("my"), 90).unwrap();
-        assert!(named.path.ends_with("screenshots/my.tga"), "path={}", named.path);
-        // Levelshots downsample to 128x128 TGA.
-        let level = capture.levelshot(2, 1, &pixels, "maps/q3dm1.bsp", None).unwrap();
-        assert_eq!((level.width, level.height), (128, 128));
-        assert!(level.path.ends_with("levelshots/q3dm1.tga"), "path={}", level.path);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

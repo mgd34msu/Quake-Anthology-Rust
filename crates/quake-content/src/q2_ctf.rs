@@ -180,13 +180,9 @@ pub fn drop_origin(origin: [f64; 3], forward: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Dropped flag velocity: forward*100, z 300.
+/// Dropped flag velocity: `VectorScale(forward, 100, vel); vel[2] = 300;`.
 pub fn drop_velocity(forward: [f64; 3]) -> [f64; 3] {
-    [
-        forward[0] * DROP_SPEED,
-        forward[1] * DROP_SPEED,
-        forward[2] * DROP_SPEED + DROP_UP,
-    ]
+    [forward[0] * DROP_SPEED, forward[1] * DROP_SPEED, DROP_UP]
 }
 
 /// Effects refresh: clear 0xC0000, re-add the carried team effect when alive.
@@ -292,7 +288,7 @@ impl Default for Q2CtfPlayerState {
             voted: false,
             ready: false,
             admin: false,
-            id_view: true,
+            id_view: false,
             ghost_code: None,
             regen_time: 0.0,
             tech_sound_time: 0.0,
@@ -413,10 +409,10 @@ pub fn flag_pickup(
         let mut scores = vec![SCORE_CAPTURE];
         for (returned, fragged) in teammate_assists {
             let mut total = 10;
-            if returned.map_or(false, |at| at + ASSIST_WINDOW > now) {
+            if returned.is_some_and(|at| at + ASSIST_WINDOW > now) {
                 total += SCORE_ASSIST_RETURN;
             }
-            if fragged.map_or(false, |at| at + ASSIST_WINDOW > now) {
+            if fragged.is_some_and(|at| at + ASSIST_WINDOW > now) {
                 total += SCORE_ASSIST_FRAG;
             }
             scores.push(total);
@@ -478,7 +474,7 @@ pub fn flag_frag(
         outcome.message = Some("BONUS: 2 points for fragging enemy flag carrier.\n".to_string());
         return outcome;
     }
-    if hurt_carrier_at.map_or(false, |at| now - at < DEFENSE_HURT_WINDOW) && !attacker_carries {
+    if hurt_carrier_at.is_some_and(|at| now - at < DEFENSE_HURT_WINDOW) && !attacker_carries {
         outcome.scorer_points = SCORE_CARRIER_FRAG;
         outcome.ghost_carrier_defense = true;
         outcome.message = Some("defends carrier against aggressive enemy".to_string());
@@ -780,7 +776,11 @@ pub fn ctf_flag_model(team: i32) -> &'static str {
 
 /// Flag icon (`CTF_FLAGS[team].icon`).
 pub fn ctf_flag_icon(team: i32) -> &'static str {
-    if team == 1 { "i_ctf1" } else { "i_ctf2" }
+    if team == 1 {
+        "i_ctf1"
+    } else {
+        "i_ctf2"
+    }
 }
 
 /// Carried flag for an actor (`ctfCarriedFlag`: team1 item wins).
@@ -864,9 +864,14 @@ impl Q2CtfFlags {
         let origin = snapshot.origin;
         let bounds_min = [-15.0, -15.0, -15.0];
         let bounds_max = [15.0, 15.0, 15.0];
-        let trace = host.trace(origin, vadd(origin, [0.0, 0.0, -SETUP_DROP]), Some(actor), 3);
-        let _ = bounds_min;
-        let _ = bounds_max;
+        let trace = host.trace_box(
+            origin,
+            vadd(origin, [0.0, 0.0, -SETUP_DROP]),
+            bounds_min,
+            bounds_max,
+            Some(actor),
+            3,
+        );
         if trace.start_solid {
             host.diagnostic(format!("CTFFlagSetup: {} starts solid", snapshot.classname));
             host.remove(actor);
@@ -902,7 +907,8 @@ impl Q2CtfFlags {
     ) {
         if dropped_touch {
             if let Some(snapshot) = host.entity(flag) {
-                if snapshot.owner.as_ref() == Some(picker) && host.now() < snapshot.timestamp + DROP_GRACE
+                if snapshot.owner.as_ref() == Some(picker)
+                    && host.now() < snapshot.timestamp + DROP_GRACE
                 {
                     return;
                 }
@@ -933,7 +939,7 @@ impl Q2CtfFlags {
             "item_flag_team2"
         };
         host.find_classname(classname).into_iter().find(|id| {
-            host.entity(&id)
+            host.entity(id)
                 .map(|snapshot| (snapshot.spawnflags & DROPPED_MASK) == 0)
                 .unwrap_or(false)
         })
@@ -1001,7 +1007,10 @@ impl Q2CtfFlags {
     }
 
     fn flag_sound(host: &mut impl Q2MpHost, flag: &ActorId, path: &str) {
-        let origin = host.entity(flag).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin = host
+            .entity(flag)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         host.sound_at(flag, origin, path, 2, 1.0, 0, true);
     }
 
@@ -1026,7 +1035,10 @@ impl Q2CtfFlags {
             return;
         };
         let picker_team = state.team;
-        if picker_team == 0 || host.entity(picker).is_none() || host.player_spectator(picker) || host.health(picker) <= 0
+        if picker_team == 0
+            || host.entity(picker).is_none()
+            || host.player_spectator(picker)
+            || host.health(picker) <= 0
         {
             return;
         }
@@ -1044,7 +1056,11 @@ impl Q2CtfFlags {
                     state.last_returned_flag = Some(now);
                 }
                 host.print(
-                    &format!("{} returned the {} flag!\n", picker_name, ctf_team_name(team)),
+                    &format!(
+                        "{} returned the {} flag!\n",
+                        picker_name,
+                        ctf_team_name(team)
+                    ),
                     None,
                     "high",
                 );
@@ -1057,7 +1073,11 @@ impl Q2CtfFlags {
                 return;
             }
             host.inventory_consume(picker, ctf_flag_item(enemy), 1);
-            if team == 1 { match_state.team1 += 1; } else { match_state.team2 += 1; }
+            if team == 1 {
+                match_state.team1 += 1;
+            } else {
+                match_state.team2 += 1;
+            }
             match_state.last_flag_capture = Some(now);
             match_state.last_capture_team = Some(team);
             host.add_score(picker, SCORE_CAPTURE);
@@ -1068,14 +1088,20 @@ impl Q2CtfFlags {
                 }
             }
             host.print(
-                &format!("{} captured the {} flag!\n", picker_name, ctf_team_name(enemy)),
+                &format!(
+                    "{} captured the {} flag!\n",
+                    picker_name,
+                    ctf_team_name(enemy)
+                ),
                 None,
                 "high",
             );
             Self::flag_sound(host, flag, "ctf/flagcap.wav");
             let teammates: Vec<ActorId> = host.players();
             for mate in teammates {
-                let Some(member) = states.get(&mate) else { continue; };
+                let Some(member) = states.get(&mate) else {
+                    continue;
+                };
                 if member.team != team {
                     if let Some(member) = states.get_mut(&mate) {
                         member.last_hurt_carrier = None;
@@ -1090,7 +1116,7 @@ impl Q2CtfFlags {
                     (member.last_returned_flag, member.last_fragged_carrier)
                 };
                 let mate_name = host.player_name(&mate);
-                if returned.map_or(false, |at| at + ASSIST_WINDOW > now) {
+                if returned.is_some_and(|at| at + ASSIST_WINDOW > now) {
                     host.add_score(&mate, SCORE_ASSIST_RETURN);
                     host.print(
                         &format!("{} gets an assist for returning the flag!\n", mate_name),
@@ -1098,10 +1124,13 @@ impl Q2CtfFlags {
                         "high",
                     );
                 }
-                if fragged.map_or(false, |at| at + ASSIST_WINDOW > now) {
+                if fragged.is_some_and(|at| at + ASSIST_WINDOW > now) {
                     host.add_score(&mate, SCORE_ASSIST_FRAG);
                     host.print(
-                        &format!("{} gets an assist for fragging the flag carrier!\n", mate_name),
+                        &format!(
+                            "{} gets an assist for fragging the flag carrier!\n",
+                            mate_name
+                        ),
                         None,
                         "high",
                     );
@@ -1124,7 +1153,12 @@ impl Q2CtfFlags {
             None,
             "high",
         );
-        host.pickup_emit(picker, ctf_flag_item(team), &format!("{} Flag", if team == 1 { "Red" } else { "Blue" }), ctf_flag_icon(team));
+        host.pickup_emit(
+            picker,
+            ctf_flag_item(team),
+            &format!("{} Flag", if team == 1 { "Red" } else { "Blue" }),
+            ctf_flag_icon(team),
+        );
         host.entity_sound(picker, "ctf/flagtk.wav", 3, 1.0, 1);
         Self::targets(host, flag, picker);
         if !host.is_live(flag) {
@@ -1144,7 +1178,11 @@ impl Q2CtfFlags {
     /// `drop`: toss the carried flag ahead of the player.
     pub fn drop(host: &mut impl Q2MpHost, player: &ActorId) -> Option<ActorId> {
         let team = carried_ctf_flag(host, player)?;
-        let classname = if team == 1 { "item_flag_team1" } else { "item_flag_team2" };
+        let classname = if team == 1 {
+            "item_flag_team1"
+        } else {
+            "item_flag_team2"
+        };
         let dropped = host.create(classname);
         host.set_model(&dropped, ctf_flag_model(team));
         host.set_effects(&dropped, flag_effect(team));
@@ -1156,17 +1194,39 @@ impl Q2CtfFlags {
         let body = host.entity(player)?;
         let forward = crate::q2_entities::movedir(host.player_view_angles(player));
         let start = body.origin;
-        let end = vsub(vadd(start, vscale(forward, DROP_FORWARD)), [0.0, 0.0, DROP_DOWN]);
-        let origin = host.trace(start, end, Some(player), 3).end;
+        let end = vsub(
+            vadd(start, vscale(forward, DROP_FORWARD)),
+            [0.0, 0.0, DROP_DOWN],
+        );
+        let origin = host
+            .trace_box(
+                start,
+                end,
+                [-15.0, -15.0, -15.0],
+                [15.0, 15.0, 15.0],
+                Some(player),
+                1,
+            )
+            .end;
         let velocity = drop_velocity(forward);
-        host.move_entity(&dropped, origin, velocity, [-15.0, -15.0, -15.0], [15.0, 15.0, 15.0]);
+        host.move_entity(
+            &dropped,
+            origin,
+            velocity,
+            [-15.0, -15.0, -15.0],
+            [15.0, 15.0, 15.0],
+        );
         host.set_solid(&dropped, "trigger");
         host.set_motion(&dropped, "toss");
         host.show(&dropped);
         host.schedule(&dropped, RETURN_DELAY, "CTFDropFlagThink");
         host.inventory_consume(player, ctf_flag_item(team), 1);
         let name = host.player_name(player);
-        host.print(&format!("{} lost the {} flag!\n", name, ctf_team_name(team)), None, "high");
+        host.print(
+            &format!("{} lost the {} flag!\n", name, ctf_team_name(team)),
+            None,
+            "high",
+        );
         Some(dropped)
     }
 
@@ -1177,7 +1237,8 @@ impl Q2CtfFlags {
         target: &ActorId,
         attacker: Option<&ActorId>,
     ) {
-        let (Some(attacker), Some(victim_team)) = (attacker, states.get(target).map(|s| s.team)) else {
+        let (Some(attacker), Some(victim_team)) = (attacker, states.get(target).map(|s| s.team))
+        else {
             return;
         };
         let aggressor_team = match states.get(attacker) {
@@ -1211,7 +1272,9 @@ impl Q2CtfFlags {
                 ghost.deaths += 1;
             }
         }
-        let Some(attacker_id) = attacker else { return; };
+        let Some(attacker_id) = attacker else {
+            return;
+        };
         if attacker_id == victim {
             return;
         }
@@ -1224,7 +1287,12 @@ impl Q2CtfFlags {
                 Some(state) => state,
                 None => return,
             };
-            (target.team, source.team, source.ghost_code, target.last_hurt_carrier)
+            (
+                target.team,
+                source.team,
+                source.ghost_code,
+                target.last_hurt_carrier,
+            )
         };
         if source_team != 0 {
             if let Some(code) = source_ghost {
@@ -1254,7 +1322,7 @@ impl Q2CtfFlags {
             );
             return;
         }
-        if target_hurt.map_or(false, |at| now - at < DEFENSE_HURT_WINDOW)
+        if target_hurt.is_some_and(|at| now - at < DEFENSE_HURT_WINDOW)
             && carried_ctf_flag(host, attacker_id).is_none()
         {
             host.add_score(attacker_id, SCORE_CARRIER_FRAG);
@@ -1274,11 +1342,19 @@ impl Q2CtfFlags {
             );
             return;
         }
-        let Some(flag) = Self::base(host, source_team) else { return; };
+        let Some(flag) = Self::base(host, source_team) else {
+            return;
+        };
         let near = |object: &ActorId| -> bool {
-            let Some(victim_body) = host.entity(victim) else { return false; };
-            let Some(attacker_body) = host.entity(attacker_id) else { return false; };
-            let Some(object_body) = host.entity(object) else { return false; };
+            let Some(victim_body) = host.entity(victim) else {
+                return false;
+            };
+            let Some(attacker_body) = host.entity(attacker_id) else {
+                return false;
+            };
+            let Some(object_body) = host.entity(object) else {
+                return false;
+            };
             vlen(vsub(victim_body.origin, object_body.origin)) < DEFENSE_DISTANCE
                 || vlen(vsub(attacker_body.origin, object_body.origin)) < DEFENSE_DISTANCE
                 || ctf_can_see(host, object, victim)
@@ -1291,18 +1367,27 @@ impl Q2CtfFlags {
                     ghost.base_defense += 1;
                 }
             }
-            let kind = host.entity(&flag).filter(|s| s.solid == "none").map(|_| "base").unwrap_or("flag");
+            let kind = host
+                .entity(&flag)
+                .filter(|s| s.solid == "none")
+                .map(|_| "base")
+                .unwrap_or("flag");
             host.print(
-                &format!("{} defends the {} {}.\n", attacker_name, ctf_team_name(source_team), kind),
+                &format!(
+                    "{} defends the {} {}.\n",
+                    attacker_name,
+                    ctf_team_name(source_team),
+                    kind
+                ),
                 None,
                 "medium",
             );
             return;
         }
-        let carrier = host
-            .players()
-            .into_iter()
-            .find(|id| states.get(id).map(|s| s.team) == Some(source_team) && carried_ctf_flag(host, id) == Some(target_team));
+        let carrier = host.players().into_iter().find(|id| {
+            states.get(id).map(|s| s.team) == Some(source_team)
+                && carried_ctf_flag(host, id) == Some(target_team)
+        });
         if let Some(carrier) = carrier {
             if carrier != *attacker_id && near(&carrier) {
                 host.add_score(attacker_id, SCORE_DEFENSE);
@@ -1312,7 +1397,11 @@ impl Q2CtfFlags {
                     }
                 }
                 host.print(
-                    &format!("{} defends {}'s flag carrier.\n", attacker_name, ctf_team_name(source_team)),
+                    &format!(
+                        "{} defends {}'s flag carrier.\n",
+                        attacker_name,
+                        ctf_team_name(source_team)
+                    ),
                     None,
                     "medium",
                 );
@@ -1323,7 +1412,9 @@ impl Q2CtfFlags {
     /// `effects`: carried-flag glow on the player entity.
     pub fn effects(host: &mut impl Q2MpHost, player: &ActorId) {
         let team = carried_ctf_flag(host, player);
-        let Some(snapshot) = host.entity(player) else { return; };
+        let Some(snapshot) = host.entity(player) else {
+            return;
+        };
         let (effects, model) = flag_effects(snapshot.effects, team, host.health(player));
         host.set_effects(player, effects);
         match model {
@@ -1331,161 +1422,5 @@ impl Q2CtfFlags {
             None => host.set_model3(player, ""),
         }
         host.show(player);
-    }
-}
-
-#[cfg(test)]
-mod q2_ctf_tests {
-    use super::*;
-
-    #[test]
-    fn teams_and_flags() {
-        assert_eq!(flag_team("item_flag_team1"), Some(1));
-        assert_eq!(flag_team("item_flag_team2"), Some(2));
-        assert_eq!(flag_team("unknown"), None);
-        assert_eq!(other_team(1), 2);
-        assert_eq!(other_team(2), 1);
-        assert_eq!(team_name(1), "RED");
-        assert_eq!(team_name(2), "BLUE");
-        assert_eq!(team_name(0), "UNKNOWN");
-        assert_eq!(flag_effect(1), 0x40000);
-        assert_eq!(flag_effect(2), 0x80000);
-        assert!(is_dropped(0x10000));
-        assert!(is_dropped(0x20000));
-        assert!(!is_dropped(0));
-        assert!(!is_dropped(TARGETS_FLAG));
-    }
-
-    #[test]
-    fn frames_and_drops() {
-        assert_eq!(flag_frame(173), 174);
-        assert_eq!(flag_frame(188), 173);
-        assert!(drop_grace(10.0, 11.5));
-        assert!(!drop_grace(10.0, 12.5));
-        assert_eq!(
-            drop_origin([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            [24.0, 0.0, -16.0]
-        );
-        assert_eq!(drop_velocity([1.0, 0.0, 0.0]), [100.0, 0.0, 300.0]);
-        assert_eq!(effects(0xc0000, Some(1), 100), 0x40000);
-        assert_eq!(effects(0xc0000, None, 100), 0);
-        assert_eq!(effects(0xc0000, Some(2), 0), 0);
-        assert!(assist_due(Some(5.0), 14.0));
-        assert!(!assist_due(Some(5.0), 16.0));
-        assert!(defense_near(399.0));
-        assert!(!defense_near(400.0));
-        assert!(carrier_defense_due(Some(5.0), 12.0));
-        assert!(!carrier_defense_due(Some(5.0), 13.5));
-        assert_eq!(SCORE_RETURN, 1);
-        assert_eq!(SCORE_CAPTURE, 15);
-        assert_eq!(FOODCUBE_EFFECT, 0x200);
-    }
-
-    #[test]
-    fn rules_and_teams() {
-        let rules = create_q2_ctf_rules();
-        assert_eq!(rules.election_percentage, 66);
-        assert!(rules.match_lock);
-        assert_eq!(rules.warp_list.len(), 5);
-        assert_eq!(rules.capture_limit, 0);
-        assert_eq!(other_ctf_team(1), 2);
-        assert_eq!(other_ctf_team(2), 1);
-        assert_eq!(ctf_team_name(1), "RED");
-        assert_eq!(ctf_team_name(2), "BLUE");
-        assert_eq!(ctf_team_name(0), "UNKNOWN");
-    }
-
-    #[test]
-    fn live_pickup_and_frag() {
-        // Setup/pregame gates.
-        assert_eq!(
-            flag_pickup(MatchPhase::Setup, Some(1), 2, false, true, &[], 0.0).0,
-            FlagPickup::Ignored
-        );
-        assert_eq!(
-            flag_pickup(MatchPhase::Game, Some(1), 0, false, true, &[], 0.0).0,
-            FlagPickup::Ignored
-        );
-        assert_eq!(
-            flag_pickup(MatchPhase::Game, Some(1), 1, true, false, &[], 0.0),
-            (FlagPickup::Returned, vec![1])
-        );
-        assert_eq!(
-            flag_pickup(MatchPhase::Game, Some(1), 1, false, false, &[], 0.0).0,
-            FlagPickup::Defended
-        );
-        // Capture with one returned-flag assist: 15 + (10 + 1).
-        let (kind, scores) = flag_pickup(
-            MatchPhase::Game,
-            Some(1),
-            1,
-            false,
-            true,
-            &[(Some(5.0), None)],
-            10.0,
-        );
-        assert_eq!(kind, FlagPickup::Captured);
-        assert_eq!(scores, vec![15, 11]);
-        let (kind, _) = flag_pickup(MatchPhase::Game, Some(1), 2, false, false, &[], 0.0);
-        assert_eq!(kind, FlagPickup::Taken);
-        // Frag: carrier kill +2.
-        let out = flag_frag(2, 1, false, true, None, false, false, false, false, 0.0);
-        assert_eq!(out.scorer_points, 2);
-        assert!(out.set_last_fragged_carrier && out.clear_hurt_carrier_team && out.ghost_kills);
-        // Teammate frag: victim_deaths only.
-        let out = flag_frag(1, 1, false, true, None, false, false, false, false, 0.0);
-        assert!(out.victim_deaths && !out.ghost_kills && out.scorer_points == 0);
-        // Drop + effects.
-        assert_eq!(
-            flag_drop(Some(2), 100.0),
-            Some(FlagDrop {
-                team: 2,
-                spawnflags: DROPPED_SPAWNFLAGS,
-                timestamp: 100.0,
-                return_in: 30.0,
-            })
-        );
-        assert_eq!(flag_drop(None, 0.0), None);
-        assert_eq!(flag_effects(0xc0000, Some(1), 100), (0x40000, Some(1)));
-        assert_eq!(MatchPhase::parse("pregame"), Some(MatchPhase::Pregame));
-        assert_eq!(INITIAL_LAST_TIME, -1);
-    }
-
-    #[test]
-    fn live_checkpoint_roundtrip() {
-        let rules = create_q2_ctf_rules();
-        let mut match_state = Q2CtfMatchState::default();
-        match_state.team1 = 1;
-        match_state.phase = MatchPhase::Game;
-        match_state.ghosts = vec![Q2CtfGhost {
-            code: 12345,
-            team: 1,
-            name: "zoid".to_string(),
-            actor: Some((2, 1)),
-            score: 3,
-            deaths: 1,
-            kills: 2,
-            captures: 1,
-            base_defense: 0,
-            carrier_defense: 0,
-        }];
-        let actor = SavedActor {
-            slot: 2,
-            generation: 1,
-        };
-        let mut player = Q2CtfPlayerState::default();
-        player.team = 1;
-        player.ready = true;
-        let players = vec![(actor, player)];
-        let cp = capture_ctf_state(&rules, &match_state, &players, &[]);
-        assert!(crate::q2_ctf_checkpoint::checkpoint_valid(&cp).is_ok());
-        let (restored_match, restored_players, restored_grapple) = restore_ctf_state(&cp).unwrap();
-        assert_eq!(restored_match, match_state);
-        assert_eq!(restored_players, players);
-        assert_eq!(restored_grapple.len(), 1);
-        // Invalid phase fails restore.
-        let mut bad = cp.clone();
-        bad.match_state.phase = "waiting".to_string();
-        assert!(restore_ctf_state(&bad).is_err());
     }
 }

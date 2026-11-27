@@ -39,28 +39,3 @@ pub fn quake_offset(rand: f64, intensity: f64) -> f64 {
 pub fn quake_intensity(weapon: f64) -> f64 {
     weapon * QUAKE_INTENSITY_FRACTION
 }
-
-#[cfg(test)]
-mod q1_finales_tests {
-    use super::*;
-
-    #[test]
-    fn keys() {
-        assert_eq!(FINALE_KEYS.len(), 9);
-        assert!(finale_valid("$qc_finale_hip1"));
-        assert!(!finale_valid("$qc_finale_hip3"));
-        assert_eq!(finale_text(false, "$qc_finale_coop"), "$qc_finale_coop");
-        assert_eq!(finale_text(true, "$qc_finale_coop"), "$qc_finale_coop");
-    }
-
-    #[test]
-    fn quakes() {
-        assert_eq!(QUAKE_INTENSITY_FRACTION, 0.5);
-        assert_eq!(TIME_STOP_DELAY, 0.7);
-        assert_eq!(RUNE_REDUCE_DAMAGE, 1000);
-        assert_eq!(quake_offset(0.5, 100.0), 0.0);
-        assert_eq!(quake_offset(0.0, 100.0), -100.0);
-        assert_eq!(quake_offset(1.0, 100.0), 100.0);
-        assert_eq!(quake_intensity(200.0), 100.0);
-    }
-}

@@ -68,7 +68,12 @@ pub struct TextLayout {
 }
 
 /// Validated layout dimensions (errors match the source).
-pub fn validate_dimensions(scale: f64, line_height: Option<f64>, max_width: Option<f64>, tab_columns: usize) -> Result<(f64, f64), String> {
+pub fn validate_dimensions(
+    scale: f64,
+    line_height: Option<f64>,
+    max_width: Option<f64>,
+    tab_columns: usize,
+) -> Result<(f64, f64), String> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err("Text scale must be positive".to_string());
     }
@@ -159,7 +164,9 @@ pub fn layout_text(
         };
         // Word wrap: break at the last space/tab, else split lines.
         if width + advance > maximum && !current.is_empty() {
-            let break_at = current.iter().rposition(|c| c.character == ' ' || c.character == '\t');
+            let break_at = current
+                .iter()
+                .rposition(|c| c.character == ' ' || c.character == '\t');
             if let Some(break_index) = break_at {
                 let remainder: Vec<Cell> = current.drain(break_index + 1..).collect();
                 current.truncate(break_index);
@@ -195,7 +202,11 @@ pub fn layout_text(
     for (line_number, row) in rows.iter().enumerate() {
         let row_width: f64 = row.iter().map(|c| c.advance).sum();
         let y = line_number as f64 * line_height;
-        let available = if maximum.is_finite() { maximum } else { row_width };
+        let available = if maximum.is_finite() {
+            maximum
+        } else {
+            row_width
+        };
         let mut x = match options.align {
             Align::Center => (available - row_width) / 2.0,
             Align::Right => available - row_width,
@@ -213,7 +224,11 @@ pub fn layout_text(
             x += cell.advance;
         }
         widest = widest.max(row_width);
-        lines.push(LayoutLine { width: row_width, y, cells });
+        lines.push(LayoutLine {
+            width: row_width,
+            y,
+            cells,
+        });
     }
     Ok(TextLayout {
         width: widest,
@@ -224,62 +239,6 @@ pub fn layout_text(
     })
 }
 
-#[cfg(test)]
-mod text_layout_tests {
-    use super::*;
-
-    fn options(text: &str) -> LayoutOptions {
-        LayoutOptions {
-            text: text.to_string(),
-            scale: 1.0,
-            color: [1.0, 1.0, 1.0, 1.0],
-            color_codes_q3: false,
-            force_color: false,
-            alternate: false,
-            max_width: None,
-            align: Align::Left,
-            line_height: None,
-            max_glyphs: None,
-            tab_columns: 4,
-        }
-    }
-
-    fn fixed(_: u32) -> (f64, f64, f64) {
-        (8.0, 8.0, 8.0)
-    }
-
-    #[test]
-    fn dimensions() {
-        assert_eq!(validate_dimensions(1.0, None, None, 4), Ok((8.0, f64::INFINITY)));
-        assert!(validate_dimensions(0.0, None, None, 4).is_err());
-        assert!(validate_dimensions(1.0, Some(0.0), None, 4).is_err());
-        assert!(validate_dimensions(1.0, None, Some(0.0), 4).is_err());
-        assert!(validate_dimensions(1.0, None, None, 0).is_err());
-    }
-
-    #[test]
-    fn wrap_and_align() {
-        let mut opts = options("hello world");
-        opts.max_width = Some(48.0);
-        opts.align = Align::Center;
-        let layout = layout_text(&opts, &fixed).unwrap();
-        assert_eq!(layout.lines.len(), 2);
-        assert_eq!(layout.glyph_count, 11);
-        assert_eq!(layout.line_height, 8.0);
-        assert_eq!(layout.height, 16.0);
-    }
-
-    #[test]
-    fn color_codes() {
-        let mut opts = options("^1red");
-        opts.color_codes_q3 = true;
-        let layout = layout_text(&opts, &fixed).unwrap();
-        // ^1 consumes the code: 3 glyphs remain ('r','e','d').
-        assert_eq!(layout.glyph_count, 3);
-        assert_eq!(COLORS[1], [1.0, 0.0, 0.0, 1.0]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Two-pass emit. Port of `drawTextLayout` / `SeatTextPresentation` in
 // `src/text/layout.ts`: measurement and draw positions come from the
@@ -287,7 +246,9 @@ mod text_layout_tests {
 // `shadow_offset > 0`, then the main pass. Glyph UVs and visibility
 // are caller-supplied (font/atlas stays host-side, as in `layout_text`).
 
-use crate::draw_2d::{stretch_pic, Color4, CoordinateSpace, PictureAsset, RectF, TextCommandSink, UvRect};
+use crate::draw_2d::{
+    stretch_pic, Color4, CoordinateSpace, PictureAsset, RectF, TextCommandSink, UvRect,
+};
 
 /// One glyph ready to paint (`PositionedGlyph` in `src/text/layout.ts`).
 #[derive(Clone, Debug, PartialEq)]

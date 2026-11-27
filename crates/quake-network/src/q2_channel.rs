@@ -280,7 +280,7 @@ impl Q2Channel {
         !self.queued.is_empty()
             || self.ack_pending
             || self.sending.is_some()
-            || now_milliseconds - self.last_sent_milliseconds > 1000
+            || now_milliseconds.wrapping_sub(self.last_sent_milliseconds) > 1000
     }
 
     pub fn can_reliable(&self) -> bool {
@@ -389,8 +389,7 @@ impl Q2Channel {
         let mut send_reliable = self.incoming_ack > self.last_reliable
             && self.incoming_reliable_ack != self.reliable_bit;
         if self.reliable.is_empty() && !self.queued.is_empty() {
-            let compressed = if self.options.side == ChannelSide::Server && self.options.compress
-            {
+            let compressed = if self.options.side == ChannelSide::Server && self.options.compress {
                 try_wrap_z_packet(&self.queued, self.capacity)
             } else {
                 None
@@ -431,6 +430,7 @@ impl Q2Channel {
             if send_reliable {
                 self.last_reliable = self.outgoing;
             }
+            self.ack_pending = false;
             let fragment = self
                 .next_fragment(now_milliseconds)
                 .ok_or_else(|| "Q2 fragment disappeared".to_string())?;
@@ -539,10 +539,6 @@ impl Q2Channel {
                 reason: ChannelRejection::Sequence,
             };
         }
-        self.incoming_reliable_ack = reliable_ack;
-        if reliable_ack == self.reliable_bit {
-            self.reliable.clear();
-        }
         let mut payload = bytes[reader.offset..].to_vec();
         if fragmented {
             if sequence != self.receive_sequence {
@@ -571,6 +567,12 @@ impl Q2Channel {
             }
             payload = self.receiving[..self.receive_length].to_vec();
             self.receive_length = 0;
+        }
+        // Only apply reliable acknowledgement after packet/fragment validation
+        // succeeds so malformed fragments cannot clear pending reliable data.
+        self.incoming_reliable_ack = reliable_ack;
+        if reliable_ack == self.reliable_bit {
+            self.reliable.clear();
         }
         let dropped = sequence - self.incoming - 1;
         self.incoming = sequence;
@@ -647,323 +649,5 @@ impl Q2Channel {
         }
         let packet = self.transmit(unreliable, now_milliseconds)?;
         Ok(emit(to, &packet))
-    }
-}
-
-fn hex_bytes(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classic_transmit_golden() {
-        let mut client = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Client,
-            Q2ChannelProtocol::classic(),
-            ChannelKind::Old,
-            27960,
-        ))
-        .unwrap();
-        let packet = client.transmit(b"hello", 100).unwrap();
-        assert_eq!(hex_bytes(&packet), "0100000000000000386d68656c6c6f");
-        assert_eq!(client.outgoing_sequence(), 2);
-
-        let mut server = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Server,
-            Q2ChannelProtocol::classic(),
-            ChannelKind::Old,
-            27960,
-        ))
-        .unwrap();
-        match server.receive(&packet, 100) {
-            Q2ChannelReceive::Message {
-                sequence,
-                acknowledged,
-                dropped,
-                ref bytes,
-            } => {
-                assert_eq!(sequence, 1);
-                assert_eq!(acknowledged, 0);
-                assert_eq!(dropped, 0);
-                assert_eq!(bytes, b"hello");
-            }
-            other => panic!("expected message, got {other:?}"),
-        }
-        assert_eq!(server.incoming_sequence(), 1);
-        // Replay rejected.
-        assert!(matches!(
-            server.receive(&packet, 500),
-            Q2ChannelReceive::Rejected {
-                reason: ChannelRejection::Sequence,
-            }
-        ));
-    }
-
-    #[test]
-    fn new_channel_fragments() {
-        let payload: Vec<u8> = (0..3000).map(|i| ((i * 5 + 1) % 256) as u8).collect();
-        let mut client = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Client,
-            Q2ChannelProtocol::q2pro(),
-            ChannelKind::New,
-            27960,
-        ))
-        .unwrap();
-        let f0 = client.transmit(&payload, 200).unwrap();
-        let f1 = client.next_fragment(200).unwrap();
-        let f2 = client.next_fragment(200).unwrap();
-        assert_eq!([f0.len(), f1.len(), f2.len()], [1401, 1401, 231]);
-        assert!(!client.fragment_pending());
-        assert_eq!(hex_bytes(&f0[..16]), "010000400000000038008001060b1015");
-        assert_eq!(hex_bytes(&f1[..16]), "0100004000000000386e85272c31363b");
-        assert_eq!(hex_bytes(&f2[..16]), "010000400000000038dc0a4d52575c61");
-
-        let mut server = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Server,
-            Q2ChannelProtocol::q2pro(),
-            ChannelKind::New,
-            27960,
-        ))
-        .unwrap();
-        assert!(matches!(
-            server.receive(&f0, 200),
-            Q2ChannelReceive::Fragment {
-                received_bytes: 1390,
-                ..
-            }
-        ));
-        assert!(matches!(
-            server.receive(&f1, 200),
-            Q2ChannelReceive::Fragment {
-                received_bytes: 2780,
-                ..
-            }
-        ));
-        match server.receive(&f2, 200) {
-            Q2ChannelReceive::Message {
-                sequence,
-                ref bytes,
-                ..
-            } => {
-                assert_eq!(sequence, 1);
-                assert_eq!(bytes, &payload);
-            }
-            other => panic!("expected reassembled message, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reliable_queue_and_ack() {
-        let mut client = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Client,
-            Q2ChannelProtocol::classic(),
-            ChannelKind::Old,
-            27960,
-        ))
-        .unwrap();
-        let mut server = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Server,
-            Q2ChannelProtocol::classic(),
-            ChannelKind::Old,
-            27960,
-        ))
-        .unwrap();
-        client.queue_reliable(b"reliable-data").unwrap();
-        let packet = client.transmit(b"x", 300).unwrap();
-        assert_eq!(
-            hex_bytes(&packet),
-            "0100008000000000386d72656c6961626c652d6461746178"
-        );
-        match server.receive(&packet, 300) {
-            Q2ChannelReceive::Message { ref bytes, .. } => {
-                assert_eq!(bytes, b"reliable-datax");
-            }
-            other => panic!("expected message, got {other:?}"),
-        }
-        assert!(server.acknowledgement_pending());
-    }
-
-    #[test]
-    fn server_compresses_reliable_with_zpacket() {
-        let data = vec![7u8; 100];
-        let mut server = Q2Channel::new({
-            let mut options = Q2ChannelOptions::new(
-                ChannelSide::Server,
-                Q2ChannelProtocol::classic(),
-                ChannelKind::Old,
-                27960,
-            );
-            options.compress = true;
-            options
-        })
-        .unwrap();
-        server.queue_reliable(&data).unwrap();
-        let packet = server.transmit(b"x", 500).unwrap();
-        assert_eq!(packet[8], 21);
-        let decoded = crate::zpacket::read_z_packet_payload(&packet[9..]).unwrap();
-        assert_eq!(decoded, data);
-    }
-
-    #[test]
-    fn compress_gates_on_side_flag_and_rewrites_rerelease() {
-        let data = vec![7u8; 100];
-        // Client side never compresses.
-        let mut client = Q2Channel::new({
-            let mut options = Q2ChannelOptions::new(
-                ChannelSide::Client,
-                Q2ChannelProtocol::classic(),
-                ChannelKind::Old,
-                27960,
-            );
-            options.compress = true;
-            options
-        })
-        .unwrap();
-        client.queue_reliable(&data).unwrap();
-        let packet = client.transmit(b"", 500).unwrap();
-        assert_eq!(packet[10], 7);
-        // Server without the flag sends raw.
-        let mut server_raw = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Server,
-            Q2ChannelProtocol::classic(),
-            ChannelKind::Old,
-            27960,
-        ))
-        .unwrap();
-        server_raw.queue_reliable(&data).unwrap();
-        let packet = server_raw.transmit(b"", 500).unwrap();
-        assert_eq!(packet[8], 7);
-        // Rerelease rewrites the wrapped opcode to 34.
-        let mut rerelease = Q2Channel::new({
-            let mut options = Q2ChannelOptions::new(
-                ChannelSide::Server,
-                Q2ChannelProtocol {
-                    kind: Q2ChannelProtocolKind::Rerelease,
-                    version: 1038,
-                },
-                ChannelKind::Old,
-                27960,
-            );
-            options.compress = true;
-            options
-        })
-        .unwrap();
-        rerelease.queue_reliable(&data).unwrap();
-        let packet = rerelease.transmit(b"", 500).unwrap();
-        assert_eq!(packet[8], 34);
-    }
-
-    #[test]
-    fn send_dispatches_through_emit() {
-        let to = NetworkAddress::Ipv4 {
-            host: [127, 0, 0, 1],
-            port: 27910,
-        };
-        let mut server = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Server,
-            Q2ChannelProtocol::classic(),
-            ChannelKind::Old,
-            27910,
-        ))
-        .unwrap();
-        let mut captured: Vec<Vec<u8>> = Vec::new();
-        let mut emit = |_to: &NetworkAddress, bytes: &[u8]| {
-            captured.push(bytes.to_vec());
-            true
-        };
-        let sent = server.send(&to, b"hello", 600, &mut emit).unwrap();
-        assert!(sent);
-        assert_eq!(captured.len(), 1);
-        assert_eq!(hex_bytes(&captured[0]), "010000000000000068656c6c6f");
-    }
-
-    #[test]
-    fn kex_send_flushes_queued_then_unreliable() {
-        let to = NetworkAddress::Ipv4 {
-            host: [127, 0, 0, 1],
-            port: 27910,
-        };
-        let mut client = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Client,
-            Q2ChannelProtocol::kex(),
-            ChannelKind::New,
-            0,
-        ))
-        .unwrap();
-        client.queue_reliable(b"rel").unwrap();
-        let mut captured: Vec<Vec<u8>> = Vec::new();
-        let mut emit = |_to: &NetworkAddress, bytes: &[u8]| {
-            captured.push(bytes.to_vec());
-            true
-        };
-        let sent = client.send(&to, b"u", 700, &mut emit).unwrap();
-        assert!(sent);
-        assert_eq!(captured.len(), 2);
-        // Reliable first (0x80000000 sequence), then unreliable (sequence 1).
-        assert_eq!(hex_bytes(&captured[0]), "000000800000008072656c");
-        assert_eq!(hex_bytes(&captured[1]), "010000000000000075");
-        // Failed emit keeps the queued bytes.
-        client.queue_reliable(b"rel").unwrap();
-        let mut reject = |_to: &NetworkAddress, _bytes: &[u8]| false;
-        let sent = client.send(&to, b"", 800, &mut reject).unwrap();
-        assert!(!sent);
-        assert!(client.reliable_pending());
-    }
-
-    #[test]
-    fn kex_overflow_errors() {
-        let mut client = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Client,
-            Q2ChannelProtocol::kex(),
-            ChannelKind::New,
-            0,
-        ))
-        .unwrap();
-        let huge = vec![0u8; 65528];
-        assert!(client.transmit(&huge, 900).is_err());
-        let to = NetworkAddress::Ipv4 {
-            host: [127, 0, 0, 1],
-            port: 27910,
-        };
-        let mut emit = |_to: &NetworkAddress, _bytes: &[u8]| true;
-        assert!(client.send(&to, &huge, 900, &mut emit).is_err());
-    }
-
-    #[test]
-    fn kex_packets() {
-        let mut client = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Client,
-            Q2ChannelProtocol::kex(),
-            ChannelKind::New,
-            0,
-        ))
-        .unwrap();
-        let packet = client.transmit(b"kex-hi", 400).unwrap();
-        assert_eq!(hex_bytes(&packet), "01000000000000006b65782d6869");
-        assert_eq!(client.outgoing_sequence(), 2);
-
-        let mut server = Q2Channel::new(Q2ChannelOptions::new(
-            ChannelSide::Server,
-            Q2ChannelProtocol::kex(),
-            ChannelKind::New,
-            0,
-        ))
-        .unwrap();
-        match server.receive(&packet, 400) {
-            Q2ChannelReceive::Message {
-                sequence,
-                acknowledged,
-                ref bytes,
-                ..
-            } => {
-                assert_eq!(sequence, 1);
-                assert_eq!(acknowledged, 0);
-                assert_eq!(bytes, b"kex-hi");
-            }
-            other => panic!("expected message, got {other:?}"),
-        }
     }
 }

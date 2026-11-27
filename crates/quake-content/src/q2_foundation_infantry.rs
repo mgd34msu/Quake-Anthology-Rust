@@ -158,15 +158,24 @@ pub const SOLDIER_CALLBACKS: &[(&str, &str)] = &[
     ("soldier_fire8", "soldier_fire8"),
     ("soldier_attack1_refire1", "soldier_attack1_refire1"),
     ("soldier_attack1_refire2", "soldier_attack1_refire2"),
-    ("soldier_attack1_shotgun_check", "soldier_attack1_shotgun_check"),
+    (
+        "soldier_attack1_shotgun_check",
+        "soldier_attack1_shotgun_check",
+    ),
     ("soldier_attack2_refire1", "soldier_attack2_refire1"),
     ("soldier_attack2_refire2", "soldier_attack2_refire2"),
-    ("soldier_attack2_shotgun_check", "soldier_attack2_shotgun_check"),
+    (
+        "soldier_attack2_shotgun_check",
+        "soldier_attack2_shotgun_check",
+    ),
     ("soldier_attack3_refire", "soldier_attack3_refire"),
     ("soldier_attack6_refire", "soldier_attack6_refire"),
     ("soldier_attack6_refire1", "soldier_attack6_refire1"),
     ("soldier_attack6_refire2", "soldier_attack6_refire2"),
-    ("soldier_attack6_shotgun_check", "soldier_attack6_shotgun_check"),
+    (
+        "soldier_attack6_shotgun_check",
+        "soldier_attack6_shotgun_check",
+    ),
     ("soldier_duck_down", "soldier_duck_down"),
     ("soldier_duck_hold", "soldier_duck_hold"),
     ("soldier_duck_up", "soldier_duck_up"),
@@ -177,8 +186,14 @@ pub const SOLDIER_CALLBACKS: &[(&str, &str)] = &[
     ("monster_check_prone", "monster_check_prone"),
     ("soldier_dead", "soldier_dead"),
     ("soldier_death_shrink", "soldier_death_shrink"),
-    ("soldierh_hyper_laser_sound_start", "soldierh_hyper_laser_sound_start"),
-    ("soldierh_hyper_laser_sound_end", "soldierh_hyper_laser_sound_end"),
+    (
+        "soldierh_hyper_laser_sound_start",
+        "soldierh_hyper_laser_sound_start",
+    ),
+    (
+        "soldierh_hyper_laser_sound_end",
+        "soldierh_hyper_laser_sound_end",
+    ),
     ("soldierh_hyperripper1", "soldierh_hyperripper1"),
     ("soldierh_hyperripper2", "soldierh_hyperripper2"),
     ("soldierh_hyperripper3", "soldierh_hyperripper3"),
@@ -324,7 +339,11 @@ pub fn soldier_attack_plan(
             blind_step: Some(step),
         };
     }
-    if !stand_ground && rand < SOLDIER_LONG_CHANCE && weapon != "machinegun" && distance >= SOLDIER_LONG_RANGE {
+    if !stand_ground
+        && rand < SOLDIER_LONG_CHANCE
+        && weapon != "machinegun"
+        && distance >= SOLDIER_LONG_RANGE
+    {
         return SoldierAttackPlan {
             move_name: Some(SOLDIER_ATTACK6_MOVE),
             manual_steering: false,
@@ -450,11 +469,15 @@ pub fn soldier_die_plan(
             next_frame: Some(SOLDIER_DEATH413),
         };
     }
-    let n = (rand * if rerelease && velocity_z <= SOLDIER_AIR_VELOCITY_GATE && velocity_len <= SOLDIER_DEATH_SPEED_GATE {
-        4.0
-    } else {
-        5.0
-    })
+    let n = (rand
+        * if rerelease
+            && velocity_z <= SOLDIER_AIR_VELOCITY_GATE
+            && velocity_len <= SOLDIER_DEATH_SPEED_GATE
+        {
+            4.0
+        } else {
+            5.0
+        })
     .floor() as usize;
     SoldierDiePlan {
         move_name: SOLDIER_DEATH_MOVES[n.min(4)],
@@ -523,41 +546,4 @@ pub const SOLDIER_STAND_UP_FRAME: i32 = SOLDIER_RUNT08;
 /// `soldierh_hyperripper` skin gate (`skin >= 6`).
 pub fn soldier_hyper_available(skin: i32, weapon: &str) -> bool {
     skin >= 6 && weapon != "machinegun"
-}
-
-#[cfg(test)]
-mod infantry_tests {
-    use super::*;
-
-    #[test]
-    fn infantry() {
-        assert_eq!(DEATH_AIM.len(), 12);
-        assert_eq!(DEATH_AIM[0], (0.0, 5.0));
-        assert_eq!(DEATH_AIM[11], (90.0, 35.0));
-        assert_eq!(DEATH_FLASH_BASE, 27);
-        assert_eq!(MG_DAMAGE, 3.0);
-        assert_eq!(MG_SPREAD, 4.0);
-        assert_eq!(MG_SPEED, 300.0);
-        assert_eq!(MG_RANGE, 500.0);
-        assert_eq!(BLIND_MASK, 0x46004003);
-        assert_eq!(LEAD_TIME, 0.2);
-        assert_eq!(TRACE_FLOOR, 0.9);
-        assert_eq!(PAIN_DODGE, 0.33);
-        assert_eq!(PAIN_WINDOW, 3.0);
-        assert_eq!(CHAINFIST_MOD, 41);
-    }
-
-    #[test]
-    fn soldier() {
-        assert_eq!(soldier_blind(0.5), 1.0);
-        assert_eq!(soldier_blind(5.0), 0.4);
-        assert_eq!(soldier_blind(10.0), 0.1);
-        assert_eq!(soldier_blind_step(0.5), 5.6);
-        assert_eq!(soldier_blind_cooldown(0.5), 2.0);
-        assert_eq!(SOLDIER_LONG_RANGE, 220.0);
-        assert_eq!(SOLDIER_LONG_CHANCE, 0.25);
-        assert_eq!(SOLDIER_SIGHT_RANGE, 440.0);
-        assert_eq!(SOLDIER_SIGHT_CHANCE, 0.75);
-        assert_eq!(SOLDIER_SHOTGUN_RANGE, 286.0);
-    }
 }

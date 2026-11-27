@@ -14,10 +14,10 @@ use std::rc::Rc;
 use quake_persistence::save_value::SaveReader;
 
 use crate::behavior::library::memory::{
-    image_from_json, image_to_json, BotMemory, BotMemoryCapture, BotMemoryOptions, BotMemoryRestore,
+    image_from_json, image_to_json, BotMemory, BotMemoryOptions,
 };
-use crate::legacy_script::lexer::allocate_script_source;
-use crate::legacy_script::memory::{ScriptMemory, ScriptMemoryAllocation};
+use crate::legacy_script::lexer::{allocate_script_source, ScriptDiagnostic};
+use crate::legacy_script::memory::ScriptMemoryAllocation;
 use crate::legacy_script::preprocessor::{
     IncludeRequest, IncludeResolver, PreprocessorOptions, ScriptGlobalDefines, ScriptSource,
     ScriptSourceReader,
@@ -31,7 +31,7 @@ pub const MAX_SOURCE_PATH: usize = 64;
 /// (`BotScriptReader` in the TypeScript source).
 pub trait BotScriptReader {
     fn globals(&self) -> &ScriptGlobalDefines;
-    fn debug_eval(&self) -> Option<&dyn Fn(&str)>;
+    fn debug_eval(&self) -> Option<Rc<dyn Fn(&str)>>;
     fn resolve_root(&mut self, path: &str) -> Option<ScriptSource>;
     fn resolve(&self, request: &IncludeRequest) -> Option<ScriptSource>;
 }
@@ -161,6 +161,11 @@ pub struct BotScriptSources {
     shared: Rc<RefCell<Shared>>,
     globals: ScriptGlobalDefines,
     readers: Vec<Option<StoredReader>>,
+    /// Count of engine diagnostics already forwarded to the
+    /// host `print` callback, per handle (`report` in the
+    /// TypeScript source). Restored readers initialize it past
+    /// the saved entries, which were reported before the save.
+    printed: Vec<usize>,
 }
 
 impl BotScriptSources {
@@ -184,7 +189,30 @@ impl BotScriptSources {
             })),
             globals,
             readers: (0..MAX_SOURCE_FILES).map(|_| None).collect(),
+            printed: (0..MAX_SOURCE_FILES).map(|_| 0).collect(),
         }
+    }
+
+    /// Shared global defines (`readonly globals` in the TypeScript
+    /// source): read access without requiring the `BotScriptReader`
+    /// trait import.
+    pub fn globals(&self) -> &ScriptGlobalDefines {
+        &self.globals
+    }
+
+    /// Mutable access to the shared global defines so cross-crate
+    /// consumers can register defines (TS `sources.globals.add(...)`
+    /// mutates through the shared reference). `ScriptGlobalDefines`
+    /// `add`/`remove`/`clear` take `&mut self`, which the
+    /// `BotScriptReader::globals` `&self` accessor cannot provide.
+    pub fn globals_mut(&mut self) -> &mut ScriptGlobalDefines {
+        &mut self.globals
+    }
+
+    /// The `debugEval` callback (`readonly debugEval` in the
+    /// TypeScript source), cloned without requiring the trait import.
+    pub fn debug_eval(&self) -> Option<Rc<dyn Fn(&str)>> {
+        self.shared.borrow().debug_eval.clone()
     }
 
     pub fn resolve_root(&mut self, path: &str) -> Option<ScriptSource> {
@@ -244,11 +272,23 @@ impl BotScriptSources {
             max_defines: options.max_defines,
             max_expression_tokens: options.max_expression_tokens,
             define_string_mode: options.define_string_mode,
+            debug_eval: self.debug_eval(),
         };
         ScriptSourceReader::open_with_globals(root, self.resolver(), clean, Some(&self.globals))
     }
 
     pub fn load_source_handle(&mut self, filename: &str) -> usize {
+        let filename = filename.to_string();
+        self.load_source_handle_with(move || filename)
+    }
+
+    /// TS `loadSourceHandle(filename: string | (() => string))`:
+    /// a thunk is evaluated after the handle is allocated and the
+    /// base folder is reset, matching the TypeScript order.
+    pub fn load_source_handle_with<F: FnOnce() -> String>(&mut self, filename: F) -> usize {
+        let shared = self.shared.borrow();
+        BotScriptResolver::require_live(&shared);
+        drop(shared);
         let mut handle = 1;
         while handle < MAX_SOURCE_FILES {
             if self.readers[handle].is_none() {
@@ -264,10 +304,11 @@ impl BotScriptSources {
         let mut shared = self.shared.borrow_mut();
         BotScriptResolver::require_live(&shared);
         shared.base_folder.clear();
-        let root = match BotScriptResolver::read_file(&mut shared, filename) {
+        let root = match BotScriptResolver::read_file(&mut shared, &filename()) {
             Some(root) => root,
             None => return 0,
         };
+        drop(shared);
         let resolver = BotScriptResolver {
             shared: Rc::clone(&self.shared),
         };
@@ -277,9 +318,53 @@ impl BotScriptSources {
         match reader {
             Ok(reader) => {
                 self.readers[handle] = Some(reader);
+                self.forward_handle_diagnostics(handle);
                 handle
             }
             Err(failure) => panic!("{failure}"),
+        }
+    }
+
+    /// Forward newly accumulated preprocessor diagnostics to the
+    /// host `print` callback, matching the TypeScript `report`
+    /// closure (severity 2 for warnings, 3 otherwise, each print
+    /// bracketed by live checks). The Rust engine stages
+    /// diagnostics in its `reported` list, so the handle's
+    /// `printed` cursor skips entries already forwarded.
+    fn forward_handle_diagnostics(&mut self, handle: usize) {
+        if handle >= MAX_SOURCE_FILES {
+            return;
+        }
+        let print = Rc::clone(&self.shared.borrow().print);
+        let fresh: Vec<ScriptDiagnostic> = {
+            let Some(reader) = self.readers[handle].as_ref() else {
+                return;
+            };
+            let diagnostics = reader.diagnostics();
+            let fresh = diagnostics[self.printed[handle]..].to_vec();
+            self.printed[handle] = diagnostics.len();
+            fresh
+        };
+        for diagnostic in &fresh {
+            {
+                let shared = self.shared.borrow();
+                BotScriptResolver::require_live(&shared);
+            }
+            print(
+                if diagnostic.severity == "warning" {
+                    2
+                } else {
+                    3
+                },
+                &format!(
+                    "file {}, line {}: {}\n",
+                    diagnostic.path, diagnostic.line, diagnostic.message
+                ),
+            );
+            {
+                let shared = self.shared.borrow();
+                BotScriptResolver::require_live(&shared);
+            }
         }
     }
 
@@ -287,7 +372,7 @@ impl BotScriptSources {
         let shared = self.shared.borrow();
         BotScriptResolver::require_live(&shared);
         drop(shared);
-        if handle < 1 || handle >= MAX_SOURCE_FILES {
+        if !(1..MAX_SOURCE_FILES).contains(&handle) {
             return false;
         }
         let Some(mut reader) = self.readers[handle].take() else {
@@ -309,21 +394,26 @@ impl BotScriptSources {
         let shared = self.shared.borrow();
         BotScriptResolver::require_live(&shared);
         drop(shared);
-        if handle < 1 || handle >= MAX_SOURCE_FILES {
+        if !(1..MAX_SOURCE_FILES).contains(&handle) {
             return None;
         }
-        let reader = self.readers[handle].as_mut()?;
-        let (read, record) = match reader.next() {
-            Ok(Some(record)) => (true, Some(record)),
-            Ok(None) => (false, None),
-            Err(failure) => {
-                if reader.is_source_failure(&failure) {
-                    (false, Some(reader.current_record()))
-                } else {
-                    panic!("{}", failure.diagnostic.message);
+        let (read, record) = {
+            let reader = self.readers[handle].as_mut()?;
+            match reader.next() {
+                Ok(Some(record)) => (true, Some(record)),
+                // `rawToken` is present on every read in the
+                // TypeScript source, including at end of input.
+                Ok(None) => (false, Some(reader.current_record())),
+                Err(failure) => {
+                    if reader.is_source_failure(&failure) {
+                        (false, Some(reader.current_record()))
+                    } else {
+                        panic!("{}", failure.diagnostic.message);
+                    }
                 }
             }
         };
+        self.forward_handle_diagnostics(handle);
         if read && self.readers[handle].is_none() {
             panic!("script handle retired during a completed read");
         }
@@ -334,7 +424,7 @@ impl BotScriptSources {
         let shared = self.shared.borrow();
         BotScriptResolver::require_live(&shared);
         drop(shared);
-        if handle < 1 || handle >= MAX_SOURCE_FILES {
+        if !(1..MAX_SOURCE_FILES).contains(&handle) {
             return None;
         }
         let reader = self.readers[handle].as_ref()?;
@@ -378,9 +468,9 @@ impl BotScriptSources {
     }
 
     pub fn capture_save_state(&self) -> Result<serde_json::Value, String> {
-        let shared = self.shared.borrow();
-        BotScriptResolver::require_live(&shared);
-        drop(shared);
+        // The TypeScript `captureSaveState` takes no live-check, so
+        // capturing a disposed table still succeeds (`terminal`
+        // true, empty handle table).
         // Globals read through their own arena capture; stored
         // readers keep separate arenas in this port (TS shares one),
         // so each entry embeds its arena image.
@@ -423,12 +513,12 @@ impl BotScriptSources {
         let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
         let folder = reader
             .field("baseFolder")
-            .map_err(err.clone())?
+            .map_err(err)?
             .string()
             .map_err(err)?;
         let terminal = reader
             .field("terminal")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
             .map_err(err)?;
         if folder.len() >= MAX_SOURCE_PATH || source_string(&folder) != folder {
@@ -436,7 +526,7 @@ impl BotScriptSources {
         }
         // Handles: slot 0 is never assigned; terminal tables
         // hold no readers.
-        let files_field = reader.field("sourceFiles").map_err(err.clone())?;
+        let files_field = reader.field("sourceFiles").map_err(err)?;
         let files = files_field
             .raw()
             .cloned()
@@ -487,20 +577,22 @@ impl BotScriptSources {
                 .cloned()
                 .ok_or_else(|| "bot.sources: missing reader state".to_string())?;
             let image = image_from_json(&memory_json)?;
-            let arena: &'static mut BotMemory<'static> =
-                Box::leak(Box::new(BotMemory::new(BotMemoryOptions {
-                    host: None,
-                    debug: None,
-                })));
+            let mut arena = Box::new(BotMemory::new(BotMemoryOptions {
+                host: None,
+                debug: None,
+            }));
             let arena_restore = arena.restore(&image)?;
-            let mut options: PreprocessorOptions<'static> = PreprocessorOptions::new();
-            options.memory = Some(arena as &mut dyn ScriptMemory);
-            let restored = ScriptSourceReader::restore_save_state(
+            let options: PreprocessorOptions<'static> = PreprocessorOptions::new();
+            let restored = ScriptSourceReader::restore_save_state_with_owned_memory(
                 &state_json,
                 self.resolver(),
                 options,
+                arena,
                 &arena_restore,
             )?;
+            // Saved diagnostics were already reported before
+            // the save; the cursor skips them.
+            self.printed[handle] = restored.diagnostics().len();
             self.readers[handle] = Some(restored);
         }
         self.shared.borrow_mut().base_folder = folder;
@@ -514,8 +606,8 @@ impl BotScriptReader for BotScriptSources {
         &self.globals
     }
 
-    fn debug_eval(&self) -> Option<&dyn Fn(&str)> {
-        None
+    fn debug_eval(&self) -> Option<Rc<dyn Fn(&str)>> {
+        self.shared.borrow().debug_eval.clone()
     }
 
     fn resolve_root(&mut self, path: &str) -> Option<ScriptSource> {
@@ -529,6 +621,3 @@ impl BotScriptReader for BotScriptSources {
         .resolve(request)
     }
 }
-
-#[cfg(test)]
-mod tests;

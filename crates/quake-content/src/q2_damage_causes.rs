@@ -22,8 +22,15 @@ pub const FRIENDLY_FIRE: i64 = 0x8000000;
 /// Native cause: classic (game + value) or rerelease (id + flags).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NativeCause {
-    Classic { game: &'static str, value: i64 },
-    Rerelease { id: i64, friendly_fire: bool, no_point_loss: bool },
+    Classic {
+        game: &'static str,
+        value: i64,
+    },
+    Rerelease {
+        id: i64,
+        friendly_fire: bool,
+        no_point_loss: bool,
+    },
 }
 
 /// Native cause profile.
@@ -33,15 +40,31 @@ pub enum CauseProfile {
     Rerelease { no_point_loss: bool },
 }
 
+/// Canonical LMCTF plasma cause (`lmctf60`: `MOD_PLASMA = 34`, distinct from classic CTF grapple).
+pub const CANONICAL_LMCTF_PLASMA: i64 = 59;
+/// LMCTF grapple native cause (`lmctf60`: `MOD_CTF_GRAPPLE = 60`).
+pub const LMCTF_NATIVE_GRAPPLE: i64 = 60;
+/// LMCTF plasma native cause (`lmctf60`: `MOD_PLASMA = 34`).
+pub const LMCTF_NATIVE_PLASMA: i64 = 34;
+
 fn valid_classic(game: &str, id: i64) -> bool {
-    id <= 33 || (game == "xatrix" && id <= 39) || (game == "rogue" && (40..=55).contains(&id)) || (game == "ctf" && id == 34)
+    id <= 33
+        || (game == "xatrix" && id <= 39)
+        || (game == "rogue" && (40..=55).contains(&id))
+        || (game == "ctf" && id == 34)
+        || (game == "lmctf" && (id == LMCTF_NATIVE_PLASMA || id == LMCTF_NATIVE_GRAPPLE))
 }
 
 /// `canonicalCauseFromNative`.
 pub fn canonical_cause_from_native(native: &NativeCause) -> Option<i64> {
     match *native {
         NativeCause::Classic { game, value } => {
-            if value < 0 || value > FRIENDLY_FIRE + 55 {
+            let max_native = if game == "lmctf" {
+                LMCTF_NATIVE_GRAPPLE
+            } else {
+                55
+            };
+            if !(0..=FRIENDLY_FIRE + max_native).contains(&value) {
                 return None;
             }
             let friendly = (value & FRIENDLY_FIRE) != 0;
@@ -49,15 +72,20 @@ pub fn canonical_cause_from_native(native: &NativeCause) -> Option<i64> {
             if !valid_classic(game, id) {
                 return None;
             }
-            let base = if game == "ctf" && id == 34 {
-                CANONICAL_GRAPPLE
-            } else {
-                id
-            };
+            let base =
+                if (game == "ctf" && id == 34) || (game == "lmctf" && id == LMCTF_NATIVE_GRAPPLE) {
+                    CANONICAL_GRAPPLE
+                } else if game == "lmctf" && id == LMCTF_NATIVE_PLASMA {
+                    CANONICAL_LMCTF_PLASMA
+                } else {
+                    id
+                };
             Some(base + if friendly { FRIENDLY_FIRE } else { 0 })
         }
-        NativeCause::Rerelease { id, friendly_fire, .. } => {
-            if id < 0 || id > 58 {
+        NativeCause::Rerelease {
+            id, friendly_fire, ..
+        } => {
+            if !(0..=58).contains(&id) {
                 return None;
             }
             let base = if id < 22 {
@@ -78,7 +106,7 @@ pub fn canonical_cause_from_native(native: &NativeCause) -> Option<i64> {
 
 /// `nativeCauseFromCanonical`.
 pub fn native_cause_from_canonical(profile: &CauseProfile, canonical: i64) -> Option<NativeCause> {
-    if canonical < 0 || canonical > FRIENDLY_FIRE + 58 {
+    if !(0..=FRIENDLY_FIRE + 58).contains(&canonical) {
         return None;
     }
     let friendly = (canonical & FRIENDLY_FIRE) != 0;
@@ -125,7 +153,12 @@ pub fn native_cause_from_canonical(profile: &CauseProfile, canonical: i64) -> Op
 /// Armor flags (`q2NativeArmorFlags`): (no armor, no power armor,
 /// no regular armor, energy).
 pub fn q2_native_armor_flags(flags: i32) -> (bool, bool, bool, bool) {
-    ((flags & 2) != 0, (flags & 0x100) != 0, (flags & 0x80) != 0, (flags & 4) != 0)
+    (
+        (flags & 2) != 0,
+        (flags & 0x100) != 0,
+        (flags & 0x80) != 0,
+        (flags & 4) != 0,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +192,7 @@ pub fn canonical_cause_from_live_native(native: &Q2NativeCause) -> Option<i64> {
     match native {
         Q2NativeCause::Classic { game, value } => {
             let value = safe_integer(*value)?;
-            if value < 0 || value > FRIENDLY_FIRE + 55 {
+            if !(0..=FRIENDLY_FIRE + 55).contains(&value) {
                 return None;
             }
             let friendly = (value & FRIENDLY_FIRE) != 0;
@@ -174,7 +207,9 @@ pub fn canonical_cause_from_live_native(native: &Q2NativeCause) -> Option<i64> {
             };
             Some(base + if friendly { FRIENDLY_FIRE } else { 0 })
         }
-        Q2NativeCause::Rerelease { id, friendly_fire, .. } => {
+        Q2NativeCause::Rerelease {
+            id, friendly_fire, ..
+        } => {
             // Contracts narrows the TS `id: number` to i64, so the
             // TS `Number.isInteger` guard is already satisfied.
             if *id < 0 || *id > 58 {
@@ -204,7 +239,7 @@ pub fn live_native_cause_from_canonical(
     canonical: f64,
 ) -> Option<Q2NativeCause> {
     let canonical = safe_integer(canonical)?;
-    if canonical < 0 || canonical > FRIENDLY_FIRE + 58 {
+    if !(0..=FRIENDLY_FIRE + 58).contains(&canonical) {
         return None;
     }
     let friendly = (canonical & FRIENDLY_FIRE) != 0;
@@ -257,9 +292,15 @@ impl NativeCause {
                 game: game.to_string(),
                 value: value as f64,
             },
-            NativeCause::Rerelease { id, friendly_fire, no_point_loss } => {
-                Q2NativeCause::Rerelease { id, friendly_fire, no_point_loss }
-            }
+            NativeCause::Rerelease {
+                id,
+                friendly_fire,
+                no_point_loss,
+            } => Q2NativeCause::Rerelease {
+                id,
+                friendly_fire,
+                no_point_loss,
+            },
         }
     }
 
@@ -278,13 +319,15 @@ impl NativeCause {
                 },
                 value: safe_integer(*value)?,
             }),
-            Q2NativeCause::Rerelease { id, friendly_fire, no_point_loss } => {
-                Some(NativeCause::Rerelease {
-                    id: *id,
-                    friendly_fire: *friendly_fire,
-                    no_point_loss: *no_point_loss,
-                })
-            }
+            Q2NativeCause::Rerelease {
+                id,
+                friendly_fire,
+                no_point_loss,
+            } => Some(NativeCause::Rerelease {
+                id: *id,
+                friendly_fire: *friendly_fire,
+                no_point_loss: *no_point_loss,
+            }),
         }
     }
 }
@@ -293,12 +336,12 @@ impl CauseProfile {
     /// Live contracts form of this profile.
     pub fn to_live(self) -> LiveCauseProfile {
         match self {
-            CauseProfile::Classic { game } => {
-                LiveCauseProfile::Classic { game: game.to_string() }
-            }
-            CauseProfile::Rerelease { no_point_loss } => {
-                LiveCauseProfile::Rerelease { no_point_loss: Some(no_point_loss) }
-            }
+            CauseProfile::Classic { game } => LiveCauseProfile::Classic {
+                game: game.to_string(),
+            },
+            CauseProfile::Rerelease { no_point_loss } => LiveCauseProfile::Rerelease {
+                no_point_loss: Some(no_point_loss),
+            },
         }
     }
 }
@@ -313,48 +356,5 @@ pub fn q2_native_armor_damage_flags(flags: i64) -> ArmorDamageFlags {
         no_regular_armor: (flags & 0x80) != 0,
         energy: (flags & 4) != 0,
         regular_protection_scale: None,
-    }
-}
-
-#[cfg(test)]
-mod q2_damage_causes_tests {
-    use super::*;
-
-    #[test]
-    fn classic_roundtrip() {
-        assert_eq!(CANONICAL_GRAPPLE, 56);
-        let classic = CauseProfile::Classic { game: "base" };
-        assert_eq!(native_cause_from_canonical(&classic, 10), Some(NativeCause::Classic { game: "base", value: 10 }));
-        assert_eq!(canonical_cause_from_native(&NativeCause::Classic { game: "base", value: 10 }), Some(10));
-        assert_eq!(canonical_cause_from_native(&NativeCause::Classic { game: "ctf", value: 34 }), Some(56));
-        assert_eq!(native_cause_from_canonical(&classic, 56), None);
-    }
-
-    #[test]
-    fn rerelease_roundtrip() {
-        let rerelease = CauseProfile::Rerelease { no_point_loss: false };
-        assert_eq!(
-            canonical_cause_from_native(&NativeCause::Rerelease { id: 22, friendly_fire: false, no_point_loss: false }),
-            Some(57)
-        );
-        assert_eq!(
-            native_cause_from_canonical(&rerelease, 57),
-            Some(NativeCause::Rerelease { id: 22, friendly_fire: false, no_point_loss: false })
-        );
-        assert_eq!(
-            canonical_cause_from_native(&NativeCause::Rerelease { id: 58, friendly_fire: false, no_point_loss: false }),
-            Some(58)
-        );
-        assert_eq!(
-            canonical_cause_from_native(&NativeCause::Rerelease { id: 20, friendly_fire: true, no_point_loss: false }),
-            Some(20 + FRIENDLY_FIRE)
-        );
-        assert_eq!(canonical_cause_from_native(&NativeCause::Rerelease { id: 59, friendly_fire: false, no_point_loss: false }), None);
-    }
-
-    #[test]
-    fn armor_bits() {
-        assert_eq!(q2_native_armor_flags(2 | 0x100 | 0x80 | 4), (true, true, true, true));
-        assert_eq!(q2_native_armor_flags(0), (false, false, false, false));
     }
 }

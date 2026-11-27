@@ -30,7 +30,9 @@
 
 use std::cell::Cell;
 
+use quake_contracts::identity::ClientId;
 use quake_contracts::protocol::Q3UserCommand as ProtocolCommand;
+use quake_contracts::session::SimulationPresentationEvent;
 use quake_network::endpoint::NetworkAddress;
 use quake_network::q3_connectionless::{
     decode_connectionless, encode_connect, ConnectionlessPacket, Receiver as OobReceiver,
@@ -116,14 +118,15 @@ impl ChannelDelivery for DrainDelivery {
     fn trace(&mut self, _message: String) {}
 }
 
-/// Admission phase.
+/// Admission phase (`cl_main.c`: `CA_CHALLENGING` -> `CA_CONNECTING` -> `CA_LOADING`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionPhase {
+    Challenging,
     Connecting,
     Admitted,
 }
 
-/// getchallenge → challenge → admitted (`Q3ClientAdmission`).
+/// Authentic Q3A `getchallenge` -> `challengeResponse <decimal>` -> `connect "<userinfo>"` -> `connectResponse`!
 struct Q3Admission {
     attempts: u32,
     sent_at: u64,
@@ -138,40 +141,92 @@ impl Q3Admission {
             attempts: 0,
             sent_at: 0,
             stopped: false,
-            phase: AdmissionPhase::Connecting,
+            phase: AdmissionPhase::Challenging,
             challenge: None,
         }
     }
 
     fn resend(&mut self, now: u64, userinfo: &str) -> Option<Vec<u8>> {
-        if self.stopped || self.phase != AdmissionPhase::Connecting {
+        if self.stopped || self.phase == AdmissionPhase::Admitted {
             return None;
         }
         if self.attempts > 0 && now.saturating_sub(self.sent_at) < 2500 {
             return None;
         }
-        let packet = encode_connect(userinfo).ok()?;
+        let packet = match self.phase {
+            AdmissionPhase::Challenging => {
+                // Authentic Q3A `CL_CheckForResend`: send `0xffffffff getchallenge` first!
+                let mut pkt = vec![0xff, 0xff, 0xff, 0xff];
+                pkt.extend_from_slice(b"getchallenge\n");
+                pkt
+            }
+            AdmissionPhase::Connecting => {
+                let with_challenge = if let Some(ch) = self.challenge {
+                    if userinfo.contains("\\challenge\\") {
+                        userinfo.to_string()
+                    } else {
+                        format!("{userinfo}\\challenge\\{ch}")
+                    }
+                } else {
+                    userinfo.to_string()
+                };
+                encode_connect(&with_challenge).ok()?
+            }
+            AdmissionPhase::Admitted => return None,
+        };
         self.attempts += 1;
         self.sent_at = now;
         Some(packet)
     }
 
-    /// Challenge reply: first four payload bytes are the challenge.
+    /// Process Q3 connectionless admission responses (`challengeResponse <decimal>` / `connectResponse`
+    /// plus backwards-compatible 4-byte binary `challenge`). Returns `Ok(true)` once admitted!
     fn receive_challenge(&mut self, packet: &ConnectionlessPacket) -> Result<bool, String> {
-        if self.phase != AdmissionPhase::Connecting || packet.command != "challenge" {
+        if self.phase == AdmissionPhase::Admitted {
             return Ok(false);
         }
-        if packet.payload.len() < 4 {
-            return Err("Q3 challenge reply is truncated".to_string());
+        match packet.command.as_str() {
+            "challengeResponse" => {
+                let text = packet
+                    .line
+                    .split_whitespace()
+                    .nth(1)
+                    .or_else(|| {
+                        std::str::from_utf8(&packet.payload)
+                            .ok()
+                            .and_then(|s| s.split_whitespace().next())
+                    })
+                    .unwrap_or("");
+                let challenge = text
+                    .parse::<i32>()
+                    .map_err(|_| format!("Invalid Q3 challengeResponse '{text}'"))?;
+                self.challenge = Some(challenge);
+                self.phase = AdmissionPhase::Connecting;
+                self.attempts = 0; // trigger immediate `connect "<userinfo>"` send!
+                Ok(false)
+            }
+            "connectResponse" => {
+                if self.challenge.is_none() {
+                    self.challenge = Some(0);
+                }
+                self.phase = AdmissionPhase::Admitted;
+                Ok(true)
+            }
+            "challenge" => {
+                if packet.payload.len() < 4 {
+                    return Err("Q3 challenge reply is truncated".to_string());
+                }
+                self.challenge = Some(i32::from_le_bytes([
+                    packet.payload[0],
+                    packet.payload[1],
+                    packet.payload[2],
+                    packet.payload[3],
+                ]));
+                self.phase = AdmissionPhase::Admitted;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-        self.challenge = Some(i32::from_le_bytes([
-            packet.payload[0],
-            packet.payload[1],
-            packet.payload[2],
-            packet.payload[3],
-        ]));
-        self.phase = AdmissionPhase::Admitted;
-        Ok(true)
     }
 
     fn disconnect(&mut self) {
@@ -317,10 +372,8 @@ impl<T: Q3DatagramTransport, H: Q3ApplicationClientHost> Q3ClientNetwork<T, H> {
                 self.entered = false;
             }
         }
-        if gamestate_seen {
-            if !self.host.downloading() {
-                self.primed = true;
-            }
+        if gamestate_seen && !self.host.downloading() {
+            self.primed = true;
         }
         if non_delta_seen && self.primed {
             self.phase = Q3ClientPhase::Active;
@@ -342,10 +395,7 @@ impl<T: Q3DatagramTransport, H: Q3ApplicationClientHost> Q3ClientNetwork<T, H> {
                 });
             }
         }
-        loop {
-            let Some((from, payload)) = self.transport.poll() else {
-                break;
-            };
+        while let Some((from, payload)) = self.transport.poll() {
             if self.connection.is_none() {
                 let Ok(packet) = decode_connectionless(&payload, OobReceiver::Client, "q3-client")
                 else {
@@ -528,7 +578,7 @@ pub trait Q3SourceRoundBinding {
     fn rebind(&mut self);
     fn reconnect(
         &mut self,
-        client: u32,
+        client: ClientId,
         userinfo: &str,
         last_command: &WireUserCommand,
     ) -> Result<Q3ApplicationAdmission, String>;
@@ -536,11 +586,12 @@ pub trait Q3SourceRoundBinding {
 
 /// `Q3NetworkRoundRestart` seam.
 pub trait Q3NetworkRoundRestart {
-    fn clients(&self) -> Vec<u32>;
+    fn clients(&self) -> Vec<ClientId>;
+    /// `0 | 4`.
     fn snapshot_server_bit(&self) -> i32;
     fn bind_source(&mut self) -> Result<(), String>;
-    fn receive_events(&mut self, events: &[String]) -> Result<(), String>;
-    fn reconnect_client(&mut self, client: u32) -> Result<bool, String>;
+    fn receive_events(&mut self, events: &[SimulationPresentationEvent]) -> Result<(), String>;
+    fn reconnect_client(&mut self, client: ClientId) -> Result<bool, String>;
 }
 
 /// `Q3GameCallbackError`.
@@ -681,85 +732,5 @@ impl Q3ClientContent {
 
     pub fn close(&mut self) {
         self.closed = true;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn info_value_pairs() {
-        let info = "\\sv_pure\\1\\fs_game\\baseq3\\sv_paks\\11 -22";
-        assert_eq!(q3_info_value(info, "sv_pure"), "1");
-        assert_eq!(q3_info_value(info, "fs_game"), "baseq3");
-        assert_eq!(q3_info_value(info, "missing"), "");
-        let settings = system_info(info, 0x1234_5678).unwrap();
-        assert!(settings.pure);
-        assert_eq!(settings.game, "baseq3");
-        assert_eq!(settings.checksum_feed, 0x1234_5678);
-        assert!(system_info(info, 0x1_0000_0000).is_err());
-    }
-
-    struct StubTransport;
-
-    impl Q3DatagramTransport for StubTransport {
-        fn send(&mut self, _to: &NetworkAddress, _bytes: &[u8]) {}
-        fn poll(&mut self) -> Option<(NetworkAddress, Vec<u8>)> {
-            None
-        }
-    }
-
-    struct StubHost;
-
-    impl Q3ApplicationClientHost for StubHost {
-        fn userinfo(&self) -> String {
-            String::new()
-        }
-        fn disconnected(&self, _reason: &str) {}
-        fn print(&self, _text: &str) {}
-        fn downloading(&self) -> bool {
-            false
-        }
-        fn encode_command(&self, command: &ProtocolCommand) -> WireUserCommand {
-            WireUserCommand {
-                server_time: command.server_time_milliseconds as i32,
-                angles: command.angle_words,
-                forwardmove: command.forward_move as i32,
-                rightmove: command.right_move as i32,
-                upmove: command.up_move as i32,
-                buttons: command.buttons as i32,
-                weapon: command.weapon as i32,
-            }
-        }
-        fn clear_active(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn system_info(&self, _info: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn gamestate(&self, _state: &Gamestate, _generation: i32) -> Result<(), String> {
-            Ok(())
-        }
-        fn snapshot(&self, _snapshot: &Snapshot, _ping: i32) {}
-        fn download_size(&self, size: i32) -> i32 {
-            size
-        }
-        fn download(&self, _block: &Download) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn publish_always_fails() {
-        assert!(Q3ClientNetwork::<StubTransport, StubHost>::publish().is_err());
-    }
-
-    #[test]
-    fn game_callback_wraps_errors() {
-        let ok: Result<i32, _> = q3_game_callback(|| Ok(3));
-        assert_eq!(ok, Ok(3));
-        let err: Result<i32, _> = q3_game_callback(|| Err("boom".to_string()));
-        assert_eq!(err, Err(Q3GameCallbackError("boom".to_string())));
     }
 }

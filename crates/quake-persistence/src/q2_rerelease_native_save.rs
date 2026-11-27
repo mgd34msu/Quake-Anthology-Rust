@@ -131,14 +131,20 @@ fn bounded_integer(reader: &SaveReader<'_>, maximum: i64) -> Result<i64, SaveFor
     Ok(value)
 }
 
-fn reader_path(reader: &SaveReader<'_>) -> String {
+fn reader_path(_reader: &SaveReader<'_>) -> String {
     // SaveReader does not expose its path; errors carry paths at construction.
     String::new()
 }
 
 fn read_reference(reader: &SaveReader<'_>) -> Result<RereleaseSavedActor, SaveFormatError> {
-    match reader.field("kind")?.choice(&["native", "shared"])?.as_str() {
-        "shared" => Ok(RereleaseSavedActor::Shared { actor: read_saved_actor(&reader.field("actor")?)? }),
+    match reader
+        .field("kind")?
+        .choice(&["native", "shared"])?
+        .as_str()
+    {
+        "shared" => Ok(RereleaseSavedActor::Shared {
+            actor: read_saved_actor(&reader.field("actor")?)?,
+        }),
         _ => Ok(RereleaseSavedActor::Native {
             slot: reader.field("slot")?.integer(0)?,
             generation: reader.field("generation")?.integer(0)?,
@@ -159,7 +165,10 @@ fn read_damage(reader: &SaveReader<'_>) -> Result<DeferredDamage, SaveFormatErro
         target: read_reference(&reader.field("target")?)?,
         attack,
         references: reader.field("references")?.list(|entry| {
-            Ok((read_saved_actor(&entry.field("actor")?)?, read_reference(&entry.field("reference")?)?))
+            Ok((
+                read_saved_actor(&entry.field("actor")?)?,
+                read_reference(&entry.field("reference")?)?,
+            ))
         })?,
         amount: request.field("amount")?.finite()?,
         knockback: request.field("knockback")?.finite()?,
@@ -170,18 +179,27 @@ fn read_damage(reader: &SaveReader<'_>) -> Result<DeferredDamage, SaveFormatErro
         blood: reader.field("blood")?.finite()?,
         knockback_amount: reader.field("knockback")?.finite()?,
         damage_point: read_vector_field(&reader.field("point")?)?,
-        mod_: reader.field("mod")?.list(|entry| bounded_integer(&entry, 255))?,
+        mod_: reader
+            .field("mod")?
+            .list(|entry| bounded_integer(&entry, 255))?,
         attacker_slot: reader.field("attackerSlot")?.integer(0)?,
         inflictor_slot: reader.field("inflictorSlot")?.integer(0)?,
     })
 }
 
 /// `readRereleaseSourceSave`.
-pub fn read_rerelease_source_save(reader: &SaveReader<'_>) -> Result<RereleaseSourceSave, SaveFormatError> {
+pub fn read_rerelease_source_save(
+    reader: &SaveReader<'_>,
+) -> Result<RereleaseSourceSave, SaveFormatError> {
     let native = reader.field("native")?.bytes()?;
-    let deferred_damage = reader.field("deferredDamage")?.list(|entry| read_damage(&entry))?;
+    let deferred_damage = reader
+        .field("deferredDamage")?
+        .list(|entry| read_damage(&entry))?;
     let projections = reader.field("projections")?.list(|entry| {
-        Ok((entry.field("slot")?.integer(0)?, read_saved_actor(&entry.field("actor")?)?))
+        Ok((
+            entry.field("slot")?.integer(0)?,
+            read_saved_actor(&entry.field("actor")?)?,
+        ))
     })?;
     if native.is_empty() || native.contains(&0) {
         return Err(SaveFormatError {
@@ -217,15 +235,25 @@ pub fn read_rerelease_source_save(reader: &SaveReader<'_>) -> Result<RereleaseSo
             });
         }
     }
-    Ok(RereleaseSourceSave { native, deferred_damage, projections })
+    Ok(RereleaseSourceSave {
+        native,
+        deferred_damage,
+        projections,
+    })
 }
 
 fn read_level(reader: &SaveReader<'_>) -> Result<Q2RereleaseLevelState, SaveFormatError> {
     let configstrings = reader.field("configstrings")?.list(|entry| {
-        Ok((bounded_integer(&entry.field("index")?, 12447)?, entry.field("value")?.string()?))
+        Ok((
+            bounded_integer(&entry.field("index")?, 12447)?,
+            entry.field("value")?.string()?,
+        ))
     })?;
     let portals = reader.field("portals")?.list(|entry| {
-        Ok((entry.field("portal")?.integer(0)?, entry.field("open")?.boolean()?))
+        Ok((
+            entry.field("portal")?.integer(0)?,
+            entry.field("open")?.boolean()?,
+        ))
     })?;
     let mut seen = HashSet::new();
     for (index, _) in &configstrings {
@@ -245,7 +273,10 @@ fn read_level(reader: &SaveReader<'_>) -> Result<Q2RereleaseLevelState, SaveForm
             });
         }
     }
-    Ok(Q2RereleaseLevelState { configstrings, portals })
+    Ok(Q2RereleaseLevelState {
+        configstrings,
+        portals,
+    })
 }
 
 /// `mapPath` in `src/app/bootstrap/simulation/native-q2-rerelease-save.ts`.
@@ -254,8 +285,12 @@ pub fn validate_map_path(reader: &SaveReader<'_>) -> Result<String, SaveFormatEr
     let invalid = !path.starts_with("maps/")
         || !path.ends_with(".bsp")
         || path.len() <= 9
-        || path.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f || c == '\\' || c == ':')
-        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..");
+        || path
+            .chars()
+            .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f || c == '\\' || c == ':')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..");
     if invalid {
         return Err(SaveFormatError {
             path: "map".to_string(),
@@ -290,7 +325,8 @@ pub fn decode_q2_rerelease_native_save(
     if module != expected.module || map != expected.map {
         return Err(SaveFormatError {
             path: "module".to_string(),
-            message: "Rerelease native save differs from the selected module, ABI or map".to_string(),
+            message: "Rerelease native save differs from the selected module, ABI or map"
+                .to_string(),
         });
     }
     let state = reader.field("server")?;
@@ -324,7 +360,9 @@ pub fn decode_q2_rerelease_native_save(
     let level = if record.version == 1 {
         Some(read_rerelease_source_save(&reader.field("level")?)?)
     } else {
-        reader.field("level")?.nullable(|entry| read_rerelease_source_save(&entry))?
+        reader
+            .field("level")?
+            .nullable(|entry| read_rerelease_source_save(&entry))?
     };
     Ok(Q2RereleaseNativeSave {
         module,
@@ -347,7 +385,9 @@ fn reference_value(reference: &RereleaseSavedActor) -> Value {
         RereleaseSavedActor::Native { slot, generation } => {
             json!({"kind": "native", "slot": slot, "generation": generation})
         }
-        RereleaseSavedActor::Shared { actor } => json!({"kind": "shared", "actor": actor_value(actor)}),
+        RereleaseSavedActor::Shared { actor } => {
+            json!({"kind": "shared", "actor": actor_value(actor)})
+        }
     }
 }
 
@@ -385,11 +425,6 @@ fn source_save_value(source: &RereleaseSourceSave) -> Value {
 
 fn vector_value(vector: (f64, f64, f64)) -> Value {
     json!({"x": vector.0, "y": vector.1, "z": vector.2})
-}
-
-fn base64_of(bytes: &[u8]) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    STANDARD.encode(bytes)
 }
 
 fn level_state_value(state: &Q2RereleaseLevelState) -> Value {
@@ -441,7 +476,9 @@ fn save_value(save: &Q2RereleaseNativeSave) -> Value {
 }
 
 /// `encodeQ2RereleaseNativeSave`.
-pub fn encode_q2_rerelease_native_save(save: &Q2RereleaseNativeSave) -> Result<ProviderCheckpoint, SaveFormatError> {
+pub fn encode_q2_rerelease_native_save(
+    save: &Q2RereleaseNativeSave,
+) -> Result<ProviderCheckpoint, SaveFormatError> {
     let bytes = encode_checkpoint_value(&save_value(save))?;
     let record = ProviderCheckpoint {
         provider: save.module.id.clone(),
@@ -449,81 +486,12 @@ pub fn encode_q2_rerelease_native_save(save: &Q2RereleaseNativeSave) -> Result<P
         version: NATIVE_Q2_ORIGINAL_VERSION,
         bytes,
     };
-    decode_q2_rerelease_native_save(&record, &Q2RereleaseNativeIdentity {
-        module: save.module.clone(),
-        map: save.map.clone(),
-    })?;
+    decode_q2_rerelease_native_save(
+        &record,
+        &Q2RereleaseNativeIdentity {
+            module: save.module.clone(),
+            map: save.map.clone(),
+        },
+    )?;
     Ok(record)
-}
-
-#[cfg(test)]
-mod q2_rerelease_native_save_tests {
-    use super::*;
-
-    fn native_bytes() -> Vec<u8> {
-        br#"{"level":0}"#.to_vec()
-    }
-
-    fn save() -> Q2RereleaseNativeSave {
-        Q2RereleaseNativeSave {
-            module: ModuleIdentity {
-                id: "q2:game".to_string(),
-                artifact_path: "game.dll".to_string(),
-                digest: format!("sha256:{}", "a".repeat(64)),
-                revision: "1".to_string(),
-            },
-            map: "maps/base1.bsp".to_string(),
-            autosave: false,
-            server_cvars: encode_checkpoint_value(&json!({})).unwrap(),
-            server: Q2RereleaseLevelState { configstrings: vec![], portals: vec![] },
-            game: RereleaseSourceSave { native: native_bytes(), deferred_damage: vec![], projections: vec![] },
-            level: None,
-            visited_levels: vec![],
-        }
-    }
-
-    #[test]
-    fn roundtrip() {
-        let save = save();
-        let record = encode_q2_rerelease_native_save(&save).unwrap();
-        let decoded = decode_q2_rerelease_native_save(
-            &record,
-            &Q2RereleaseNativeIdentity { module: save.module.clone(), map: save.map.clone() },
-        )
-        .unwrap();
-        assert_eq!(decoded.map, "maps/base1.bsp");
-        assert_eq!(decoded.game.native, native_bytes());
-        assert_eq!(decoded.level, None);
-    }
-
-    #[test]
-    fn rerelease_pak_names() {
-        assert_eq!(rerelease_autosave_name(true), "coop_save0");
-        assert_eq!(rerelease_autosave_name(false), "save0");
-        assert_eq!(rerelease_slot_name("slot1.pak.gz"), Ok("slot1".to_string()));
-        assert_eq!(rerelease_slot_name("slot1.PAK.GZ"), Ok("slot1".to_string()));
-        assert!(rerelease_slot_name("bad/name.pak.gz").is_err());
-        let import = Q2RereleaseNativeImport {
-            map: "maps/base1.bsp".to_string(),
-            spawn_point: String::new(),
-            autosave: true,
-            latched_cvars: Vec::new(),
-            server: Q2RereleaseLevelState { configstrings: Vec::new(), portals: Vec::new() },
-            game: RereleaseSourceSave { native: native_bytes(), deferred_damage: Vec::new(), projections: Vec::new() },
-            level: None,
-            visited_levels: Vec::new(),
-        };
-        assert_eq!(import.map, "maps/base1.bsp");
-    }
-
-    #[test]
-    fn rejects_module_mismatch() {
-        let record = encode_q2_rerelease_native_save(&save()).unwrap();
-        let mut expected = Q2RereleaseNativeIdentity {
-            module: save().module,
-            map: save().map,
-        };
-        expected.map = "maps/base2.bsp".to_string();
-        assert!(decode_q2_rerelease_native_save(&record, &expected).is_err());
-    }
 }

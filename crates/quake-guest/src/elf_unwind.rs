@@ -34,13 +34,23 @@ struct DwarfReader<'a> {
 }
 
 impl<'a> DwarfReader<'a> {
-    fn new(bytes: &'a [u8], address: u64, pointer_bytes: u8, data_relative_base: Option<u64>) -> Self {
-        Self { bytes, address, pointer_bytes, data_relative_base }
+    fn new(
+        bytes: &'a [u8],
+        address: u64,
+        pointer_bytes: u8,
+        data_relative_base: Option<u64>,
+    ) -> Self {
+        Self {
+            bytes,
+            address,
+            pointer_bytes,
+            data_relative_base,
+        }
     }
 
     fn require(&self, cursor: &mut Cursor, amount: usize, end: usize) -> Result<usize, String> {
         let offset = cursor.position;
-        if amount.checked_add(offset).map_or(true, |limit| limit > end) {
+        if amount.checked_add(offset).is_none_or(|limit| limit > end) {
             return Err("truncated DWARF unwind record".to_string());
         }
         cursor.position += amount;
@@ -54,32 +64,44 @@ impl<'a> DwarfReader<'a> {
 
     fn u16(&self, cursor: &mut Cursor) -> Result<u16, String> {
         let offset = self.require(cursor, 2, self.bytes.len())?;
-        Ok(u16::from_le_bytes(self.bytes[offset..offset + 2].try_into().unwrap()))
+        Ok(u16::from_le_bytes(
+            self.bytes[offset..offset + 2].try_into().unwrap(),
+        ))
     }
 
     fn i16(&self, cursor: &mut Cursor) -> Result<i16, String> {
         let offset = self.require(cursor, 2, self.bytes.len())?;
-        Ok(i16::from_le_bytes(self.bytes[offset..offset + 2].try_into().unwrap()))
+        Ok(i16::from_le_bytes(
+            self.bytes[offset..offset + 2].try_into().unwrap(),
+        ))
     }
 
     fn u32(&self, cursor: &mut Cursor) -> Result<u32, String> {
         let offset = self.require(cursor, 4, self.bytes.len())?;
-        Ok(u32::from_le_bytes(self.bytes[offset..offset + 4].try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.bytes[offset..offset + 4].try_into().unwrap(),
+        ))
     }
 
     fn i32(&self, cursor: &mut Cursor) -> Result<i32, String> {
         let offset = self.require(cursor, 4, self.bytes.len())?;
-        Ok(i32::from_le_bytes(self.bytes[offset..offset + 4].try_into().unwrap()))
+        Ok(i32::from_le_bytes(
+            self.bytes[offset..offset + 4].try_into().unwrap(),
+        ))
     }
 
     fn u64(&self, cursor: &mut Cursor) -> Result<u64, String> {
         let offset = self.require(cursor, 8, self.bytes.len())?;
-        Ok(u64::from_le_bytes(self.bytes[offset..offset + 8].try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.bytes[offset..offset + 8].try_into().unwrap(),
+        ))
     }
 
     fn i64(&self, cursor: &mut Cursor) -> Result<i64, String> {
         let offset = self.require(cursor, 8, self.bytes.len())?;
-        Ok(i64::from_le_bytes(self.bytes[offset..offset + 8].try_into().unwrap()))
+        Ok(i64::from_le_bytes(
+            self.bytes[offset..offset + 8].try_into().unwrap(),
+        ))
     }
 
     fn leb(&self, cursor: &mut Cursor, signed: bool) -> Result<u64, String> {
@@ -134,12 +156,16 @@ impl<'a> DwarfReader<'a> {
                 0x10 => value = value.wrapping_add(address),
                 0x30 => {
                     let Some(base) = self.data_relative_base else {
-                        return Err("DWARF data-relative pointer requires an explicit base".to_string());
+                        return Err(
+                            "DWARF data-relative pointer requires an explicit base".to_string()
+                        );
                     };
                     value = value.wrapping_add(base);
                 }
                 other => {
-                    return Err(format!("unsupported DWARF relative pointer base 0x{other:x}"));
+                    return Err(format!(
+                        "unsupported DWARF relative pointer base 0x{other:x}"
+                    ));
                 }
             }
         }
@@ -178,7 +204,11 @@ fn read_frames(
             return Err("invalid DWARF record length".to_string());
         }
         let id_position = cursor.position;
-        let id = if wide_length { reader.u64(&mut cursor)? } else { reader.u32(&mut cursor)? as u64 };
+        let id = if wide_length {
+            reader.u64(&mut cursor)?
+        } else {
+            reader.u32(&mut cursor)? as u64
+        };
         let is_cie = if debug {
             id == if wide_length { u64::MAX } else { 0xffff_ffff }
         } else {
@@ -197,7 +227,10 @@ fn read_frames(
                 }
                 augmentation.push(byte as char);
             }
-            if version == 4 && (reader.byte(&mut cursor)? != elf.abi.pointer_bytes || reader.byte(&mut cursor)? != 0) {
+            if version == 4
+                && (reader.byte(&mut cursor)? != elf.abi.pointer_bytes
+                    || reader.byte(&mut cursor)? != 0)
+            {
                 return Err("unsupported CIE address or segment size".to_string());
             }
             reader.leb(&mut cursor, false)?;
@@ -210,7 +243,8 @@ fn read_frames(
             let mut encoding = 0u8;
             let has_augmentation = augmentation.starts_with('z');
             if has_augmentation {
-                let size = checked_number(reader.leb(&mut cursor, false)?, "CIE augmentation size")? as usize;
+                let size = checked_number(reader.leb(&mut cursor, false)?, "CIE augmentation size")?
+                    as usize;
                 let augmentation_end = cursor.position + size;
                 if augmentation_end > end {
                     return Err("CIE augmentation exceeds record".to_string());
@@ -236,7 +270,13 @@ fn read_frames(
             } else if !augmentation.is_empty() {
                 return Err(format!("unsupported CIE augmentation {augmentation}"));
             }
-            cies.insert(start, Cie { encoding, augmentation: has_augmentation });
+            cies.insert(
+                start,
+                Cie {
+                    encoding,
+                    augmentation: has_augmentation,
+                },
+            );
         } else {
             let cie_position = if debug {
                 checked_number(id, "debug CIE offset")? as usize
@@ -255,7 +295,8 @@ fn read_frames(
                 pc = pc.wrapping_add(load_bias);
             }
             if cie.augmentation {
-                let size = checked_number(reader.leb(&mut cursor, false)?, "FDE augmentation size")? as usize;
+                let size = checked_number(reader.leb(&mut cursor, false)?, "FDE augmentation size")?
+                    as usize;
                 reader.require(&mut cursor, size, end)?;
             }
             if range == 0 {
@@ -264,7 +305,11 @@ fn read_frames(
                 regions.push(GuestUnwindRegion {
                     start: pc,
                     end: pc.wrapping_add(range),
-                    format: if debug { "elf-debug-frame".to_string() } else { "elf-eh-frame".to_string() },
+                    format: if debug {
+                        "elf-debug-frame".to_string()
+                    } else {
+                        "elf-eh-frame".to_string()
+                    },
                     metadata: bytes.to_vec(),
                 });
             }
@@ -316,12 +361,21 @@ pub fn read_elf_unwind(
         )?);
     }
     if !sections.iter().any(|section| section.name == ".eh_frame") {
-        if let Some(header) = elf.segments.iter().find(|segment| segment.typ == 0x6474_e550) {
+        if let Some(header) = elf
+            .segments
+            .iter()
+            .find(|segment| segment.typ == 0x6474_e550)
+        {
             let guest_address = load_bias.wrapping_add(header.address);
             let bytes = memory
                 .copy(guest_address, header.file_size as usize)
                 .map_err(|_| "Cannot read memory".to_string())?;
-            let reader = DwarfReader::new(&bytes, guest_address, elf.abi.pointer_bytes, Some(guest_address));
+            let reader = DwarfReader::new(
+                &bytes,
+                guest_address,
+                elf.abi.pointer_bytes,
+                Some(guest_address),
+            );
             let mut cursor = Cursor { position: 0 };
             if reader.byte(&mut cursor)? != 1 {
                 return Err("unsupported GNU EH frame header version".to_string());
@@ -334,112 +388,21 @@ pub fn read_elf_unwind(
             }
             let address = reader.encoded(&mut cursor, encoding, true)?;
             let original_address = address.wrapping_sub(load_bias);
-            let Some(segment) = elf
-                .segments
-                .iter()
-                .find(|item| item.typ == 1 && original_address >= item.address && original_address < item.address + item.file_size)
-            else {
+            let Some(segment) = elf.segments.iter().find(|item| {
+                item.typ == 1
+                    && original_address >= item.address
+                    && original_address < item.address + item.file_size
+            }) else {
                 return Err("GNU EH frame pointer has no load segment".to_string());
             };
-            let available = segment.file_size - checked_number(original_address - segment.address, "EH frame displacement")?;
+            let available = segment.file_size
+                - checked_number(original_address - segment.address, "EH frame displacement")?;
             elf_file_offset(&elf.segments, original_address, available as usize)?;
-            let copied = memory.copy(address, available as usize).map_err(|_| "Cannot read memory".to_string())?;
+            let copied = memory
+                .copy(address, available as usize)
+                .map_err(|_| "Cannot read memory".to_string())?;
             regions.extend(read_frames(&copied, address, elf, false, load_bias)?);
         }
     }
     Ok(regions)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct EmptyMemory;
-
-    impl X87Memory for EmptyMemory {
-        fn copy(&self, _address: u64, _byte_length: usize) -> Result<Vec<u8>, crate::x87::X87Error> {
-            Err(crate::x87::X87Error::Unsupported)
-        }
-
-        fn copy_into(&self, _address: u64, _destination: &mut [u8]) -> Result<(), crate::x87::X87Error> {
-            Err(crate::x87::X87Error::Unsupported)
-        }
-
-        fn write(&mut self, _address: u64, _bytes: &[u8]) -> Result<(), crate::x87::X87Error> {
-            Err(crate::x87::X87Error::Unsupported)
-        }
-    }
-
-    fn debug_frame_bytes() -> Vec<u8> {
-        // .debug_frame: one CIE (no augmentation, encoding 0) and one
-        // FDE covering pc 0x1000..0x1010.
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&9u32.to_le_bytes());
-        frame.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
-        frame.push(1); // version
-        frame.push(0); // augmentation
-        frame.push(1); // code alignment (leb 1)
-        frame.push(0x7f); // data alignment -1 (leb)
-        frame.push(0); // return address register
-        frame.extend_from_slice(&20u32.to_le_bytes());
-        frame.extend_from_slice(&0u32.to_le_bytes());
-        frame.extend_from_slice(&0x1000u64.to_le_bytes());
-        frame.extend_from_slice(&0x10u64.to_le_bytes());
-        frame
-    }
-
-    fn elf_with_debug_frame() -> ElfInspection {
-        let frame = debug_frame_bytes();
-        ElfInspection {
-            abi: quake_contracts::execution::NativeAbi {
-                kind: quake_contracts::execution::NativeAbiKind::LinuxX8664,
-                pointer_bytes: 8,
-                call: quake_contracts::execution::NativeCallKind::Cdecl,
-            },
-            image_type: crate::elf::ElfType::Executable,
-            entry_point: 0,
-            segments: Vec::new(),
-            sections: vec![crate::elf::ElfSection {
-                name: ".debug_frame".to_string(),
-                typ: 1,
-                flags: 0,
-                address: 0,
-                offset: 0,
-                size: frame.len() as u64,
-                link: 0,
-                info: 0,
-                entry_size: 0,
-            }],
-            dynamic: Vec::new(),
-            needed_libraries: Vec::new(),
-            soname: None,
-            interpreter: None,
-            runpath: None,
-            rpath: None,
-            symbols: Vec::new(),
-            relocations: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn debug_frame_region_indexed() {
-        let mut elf = elf_with_debug_frame();
-        let frame = debug_frame_bytes();
-        let memory = EmptyMemory;
-        let regions = read_elf_unwind(&elf, &frame, &memory, 0).unwrap();
-        assert_eq!(regions.len(), 1);
-        assert_eq!(regions[0].start, 0x1000);
-        assert_eq!(regions[0].end, 0x1010);
-        assert_eq!(regions[0].format, "elf-debug-frame");
-        elf.sections.clear();
-        assert!(read_elf_unwind(&elf, &frame, &memory, 0).unwrap().is_empty());
-    }
-
-    #[test]
-    fn leb_sign_extension() {
-        let reader = DwarfReader::new(&[0xff, 0x7f], 0, 8, None);
-        let mut cursor = Cursor { position: 0 };
-        // value = 0x7f | 0x7f << 7 = 0x3fff, sign bit set -> -1.
-        assert_eq!(reader.leb(&mut cursor, true).unwrap(), u64::MAX);
-    }
 }

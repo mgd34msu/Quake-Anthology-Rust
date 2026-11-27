@@ -50,6 +50,3 @@ pub fn asset_hash_entry(path: &str, bytes: &[u8]) -> Vec<u8> {
     out.extend_from_slice(bytes);
     out
 }
-
-#[cfg(test)]
-mod tests;

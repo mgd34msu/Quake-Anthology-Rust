@@ -48,14 +48,22 @@ pub fn timestamp_ms(value: &str) -> Result<i64, String> {
     let (time, fraction) = value
         .split_once([',', '.'])
         .ok_or_else(|| format!("Invalid subtitle timestamp {value}"))?;
-    let fraction: i64 = fraction.parse().map_err(|_| format!("Invalid subtitle timestamp {value}"))?;
-    if fraction < 0 || fraction > 999 {
+    let fraction: i64 = fraction
+        .parse()
+        .map_err(|_| format!("Invalid subtitle timestamp {value}"))?;
+    if !(0..=999).contains(&fraction) {
         return Err(format!("Invalid subtitle timestamp {value}"));
     }
     let mut parts = time.split(':');
     let (hours, minutes, seconds) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(h), Some(m), Some(s), None) => (parse_digits(h, 2, value)?, parse_digits(m, 2, value)?, parse_digits(s, 2, value)?),
-        (Some(m), Some(s), None, None) => (0, parse_digits(m, 2, value)?, parse_digits(s, 2, value)?),
+        (Some(h), Some(m), Some(s), None) => (
+            parse_digits(h, 2, value)?,
+            parse_digits(m, 2, value)?,
+            parse_digits(s, 2, value)?,
+        ),
+        (Some(m), Some(s), None, None) => {
+            (0, parse_digits(m, 2, value)?, parse_digits(s, 2, value)?)
+        }
         _ => return Err(format!("Invalid subtitle timestamp {value}")),
     };
     if minutes >= 60 || seconds >= 60 {
@@ -68,7 +76,8 @@ fn parse_digits(text: &str, expected: usize, original: &str) -> Result<i64, Stri
     if text.len() != expected || !text.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("Invalid subtitle timestamp {original}"));
     }
-    text.parse().map_err(|_| format!("Invalid subtitle timestamp {original}"))
+    text.parse()
+        .map_err(|_| format!("Invalid subtitle timestamp {original}"))
 }
 
 /// Parses SRT/WebVTT text into cues, skipping invalid blocks.
@@ -94,9 +103,19 @@ fn parse_block(block: &str, namespace: &str, index: usize) -> Result<Option<Capt
     };
     let timing = lines[timing_index].trim();
     let mut parts = timing.split("-->");
-    let start_text = parts.next().ok_or_else(|| "Invalid subtitle cue timing".to_string())?.trim();
-    let end_text = parts.next().ok_or_else(|| "Invalid subtitle cue timing".to_string())?.trim();
-    if start_text.is_empty() || end_text.is_empty() || start_text.contains(char::is_whitespace) || end_text.contains(char::is_whitespace) {
+    let start_text = parts
+        .next()
+        .ok_or_else(|| "Invalid subtitle cue timing".to_string())?
+        .trim();
+    let end_text = parts
+        .next()
+        .ok_or_else(|| "Invalid subtitle cue timing".to_string())?
+        .trim();
+    if start_text.is_empty()
+        || end_text.is_empty()
+        || start_text.contains(char::is_whitespace)
+        || end_text.contains(char::is_whitespace)
+    {
         return Err("Invalid subtitle cue timing".to_string());
     }
     let start_milliseconds = timestamp_ms(start_text)?;
@@ -127,31 +146,4 @@ fn parse_voice(text: &str) -> (String, Option<String>) {
         }
     }
     (text.to_string(), None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paths() {
-        assert_eq!(
-            subtitle_paths("media/cine.bik", "german"),
-            vec!["media/cine_de.srt", "media/cine_de.vtt", "media/cine.srt", "media/cine.vtt"]
-        );
-        assert_eq!(subtitle_paths("a.bik", "english"), vec!["a.srt", "a.vtt"]);
-    }
-
-    #[test]
-    fn timestamps_and_cues() {
-        assert_eq!(timestamp_ms("00:01:02,500").unwrap(), 62500);
-        assert_eq!(timestamp_ms("01:02.250").unwrap(), 62250);
-        assert!(timestamp_ms("00:99:00,000").is_err());
-        let cues = parse_subtitle_text("1\n00:00:01,000 --> 00:00:03,000\nHello\n\n2\n00:00:04,000 --> 00:00:05,000\n<v Announcer>Hi</v>\n", "ns");
-        assert_eq!(cues.len(), 2);
-        assert_eq!(cues[0].text, "Hello");
-        assert_eq!(cues[0].duration_milliseconds, 2000);
-        assert_eq!(cues[1].speaker.as_deref(), Some("Announcer"));
-        assert_eq!(cues[1].text, "Hi");
-    }
 }

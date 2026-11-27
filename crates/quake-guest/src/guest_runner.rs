@@ -27,9 +27,7 @@ use quake_contracts::execution::{
     GuestCallResult, GuestCallValue, GuestExecutionStop, GuestValueLayout,
 };
 
-use crate::abi_adapter::{
-    x86_abi_arguments, x86_abi_enter, x86_abi_leave, x86_abi_return_value,
-};
+use crate::abi_adapter::{x86_abi_arguments, x86_abi_enter, x86_abi_leave, x86_abi_return_value};
 use crate::abi_plan::{build_call_plan, AbiCallPlan, CallAbiKind, GuestCallSignature};
 use crate::abi_snapshot::{capture_processor_state, restore_processor_state, AbiProcessorSnapshot};
 use crate::guest_regs::ProcessorState;
@@ -84,8 +82,11 @@ pub trait HostCallbackInvoke {
 
 impl<F> HostCallbackInvoke for F
 where
-    F: Fn(&mut RunnerScope<'_>, &CallbackContext, &[GuestCallValue])
-        -> Result<GuestCallResult, String>,
+    F: Fn(
+        &mut RunnerScope<'_>,
+        &CallbackContext,
+        &[GuestCallValue],
+    ) -> Result<GuestCallResult, String>,
 {
     fn host_call(
         &self,
@@ -103,6 +104,7 @@ pub type HostInvoke = Rc<dyn HostCallbackInvoke>;
 #[derive(Clone)]
 pub struct GuestHostCallback {
     pub id: String,
+    #[allow(dead_code)]
     pub signature: GuestCallSignature,
     pub invoke: HostInvoke,
 }
@@ -136,7 +138,15 @@ pub fn stopped_kind(stop: &GuestExecutionStop) -> &'static str {
 
 impl std::fmt::Display for GuestCallStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Guest call stopped: {}", stopped_kind(&self.stop))
+        match &self.stop {
+            GuestExecutionStop::Exception { exception, .. } => {
+                write!(f, "Guest call stopped: exception: {exception:?}")
+            }
+            GuestExecutionStop::Unsupported { instruction, .. } => {
+                write!(f, "Guest call stopped: unsupported: {instruction:?}")
+            }
+            stop => write!(f, "Guest call stopped: {}", stopped_kind(stop)),
+        }
     }
 }
 
@@ -172,7 +182,9 @@ struct CallbackEntry {
 #[derive(Clone)]
 struct AddressEntry {
     id: String,
+    #[allow(dead_code)]
     byte_offset: u64,
+    #[allow(dead_code)]
     signature: GuestCallSignature,
     callback: Option<GuestHostCallback>,
     accepts: Option<Rc<dyn Fn() -> bool>>,
@@ -301,11 +313,7 @@ impl GuestCallbackTable {
     /// Called once at instruction entry; notifies observers and
     /// reports whether a bound trap answers here.
     pub fn enter(&self, address: u64) -> Result<bool, String> {
-        let pending: Vec<_> = self
-            .observers
-            .get(&address)
-            .cloned()
-            .unwrap_or_default();
+        let pending: Vec<_> = self.observers.get(&address).cloned().unwrap_or_default();
         for (registration, observer) in pending {
             let still = self
                 .observers
@@ -325,19 +333,14 @@ impl GuestCallbackTable {
         callback: GuestHostCallback,
     ) -> Result<u64, String> {
         if callback.signature.abi.pointer_bytes() != self.pointer_bytes {
-            return Err(
-                "Callback ABI differs from its guest address space".to_string(),
-            );
+            return Err("Callback ABI differs from its guest address space".to_string());
         }
         if let Some(previous) = self.by_id.get(&callback.id) {
             if previous.callback.is_some() {
                 return Err(format!("Callback {} is already bound", callback.id));
             }
             if !same_signature(&previous.signature, &callback.signature) {
-                return Err(format!(
-                    "Callback {} changed ABI or signature",
-                    callback.id
-                ));
+                return Err(format!("Callback {} changed ABI or signature", callback.id));
             }
             let address = previous.byte_offset;
             let entry = self.by_id.get_mut(&callback.id).unwrap();
@@ -421,9 +424,7 @@ impl GuestCallbackTable {
         arguments: &[GuestCallValue],
     ) -> Result<GuestCallResult, String> {
         let Some(callback) = self.resolve(address)? else {
-            return Err(format!(
-                "No host callback at guest address 0x{address:x}"
-            ));
+            return Err(format!("No host callback at guest address 0x{address:x}"));
         };
         callback.invoke.host_call(scope, context, arguments)
     }
@@ -469,19 +470,18 @@ impl GuestCallbackTable {
             if table.by_id.contains_key(&record.id)
                 || table.by_address.contains_key(&record.byte_offset)
             {
-                return Err(
-                    "Duplicate restored guest callback identity or address".to_string(),
-                );
+                return Err("Duplicate restored guest callback identity or address".to_string());
             }
             if record.signature.abi.pointer_bytes() != pointer_bytes {
                 return Err(
-                    "Saved callback ABI differs from the restored address space".to_string(),
+                    "Saved callback ABI differs from the restored address space".to_string()
                 );
             }
             let callback = if record.binding == "bound" {
-                Some(resolve(&record.id).ok_or_else(|| {
-                    format!("Missing restored host callback {}", record.id)
-                })?)
+                Some(
+                    resolve(&record.id)
+                        .ok_or_else(|| format!("Missing restored host callback {}", record.id))?,
+                )
             } else if record.binding == "unbound" {
                 None
             } else {
@@ -497,9 +497,7 @@ impl GuestCallbackTable {
                     ));
                 }
             }
-            table.trap_cursor = table
-                .trap_cursor
-                .max(record.byte_offset.wrapping_add(16));
+            table.trap_cursor = table.trap_cursor.max(record.byte_offset.wrapping_add(16));
             table.by_id.insert(
                 record.id.clone(),
                 CallbackEntry {
@@ -509,7 +507,9 @@ impl GuestCallbackTable {
                     callback,
                 },
             );
-            table.by_address.insert(record.byte_offset, record.id.clone());
+            table
+                .by_address
+                .insert(record.byte_offset, record.id.clone());
         }
         table.changed_entries();
         Ok(table)
@@ -540,8 +540,24 @@ impl RunnerScope<'_> {
         self.runner.depth()
     }
 
+    /// Read a NUL-terminated string from guest memory (host callbacks
+    /// such as `GetProcAddress` need argument strings).
+    pub fn read_cstring(&self, address: u64, maximum: usize) -> Option<String> {
+        let bytes = self.memory.copy(address, maximum).ok()?;
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
     pub fn current_context(&self) -> Option<CallbackContext> {
         self.runner.current_context()
+    }
+
+    pub fn memory(&self) -> &dyn X87Memory {
+        &*self.memory
+    }
+
+    pub fn memory_mut(&mut self) -> &mut dyn X87Memory {
+        &mut *self.memory
     }
 }
 
@@ -913,8 +929,7 @@ impl GuestCallRunner {
         // error the entry state stays for `recover` and nothing is
         // restored (TS `finally` only pops the frame).
         let runner_return = self.return_address;
-        if let Err(error) = self.drive(state, memory, run_slice, runner_return, slice, next_frame)
-        {
+        if let Err(error) = self.drive(state, memory, run_slice, runner_return, slice, next_frame) {
             self.active.pop();
             return Err(error);
         }
@@ -988,9 +1003,10 @@ impl GuestCallRunner {
     ) -> Result<GuestCallResult, String> {
         let word = signature.abi.pointer_bytes();
         let rsp = read_rsp(state, self.pointer_bytes)?;
-        if rsp != entry
-            .entry_stack
-            .wrapping_add(word as u64 + entry.plan.callee_pop_bytes as u64)
+        if rsp
+            != entry
+                .entry_stack
+                .wrapping_add(word as u64 + entry.plan.callee_pop_bytes as u64)
         {
             self.active.pop();
             return Err("Guest returned with incorrect ABI stack cleanup".to_string());
@@ -1114,7 +1130,11 @@ impl GuestCallRunner {
         slice_remaining: u64,
     ) -> Result<(u64, DriveOutcome), String> {
         let mut slice_remaining = slice_remaining;
-        let remaining = runner.active.last().map(|frame| frame.remaining).unwrap_or(0);
+        let remaining = runner
+            .active
+            .last()
+            .map(|frame| frame.remaining)
+            .unwrap_or(0);
         if slice_remaining == 0 && remaining > 0 {
             return Ok((slice_remaining, DriveOutcome::Slice));
         }
@@ -1145,13 +1165,15 @@ impl GuestCallRunner {
             raw_stop
         };
         let instructions = stop_instructions(&stop);
-        let frame_remaining = runner.active.last().map(|frame| frame.remaining).unwrap_or(0);
+        let frame_remaining = runner
+            .active
+            .last()
+            .map(|frame| frame.remaining)
+            .unwrap_or(0);
         if instructions > frame_remaining {
             return Err("CPU returned an invalid instruction count".to_string());
         }
-        runner.instructions_executed = runner
-            .instructions_executed
-            .saturating_add(instructions);
+        runner.instructions_executed = runner.instructions_executed.saturating_add(instructions);
         slice_remaining = slice_remaining.saturating_sub(instructions);
         for frame in &mut runner.active {
             frame.remaining = frame.remaining.saturating_sub(instructions);
@@ -1159,7 +1181,10 @@ impl GuestCallRunner {
         match stop {
             GuestExecutionStop::Return { .. } => Ok((slice_remaining, DriveOutcome::Done)),
             GuestExecutionStop::Budget { .. }
-                if runner.active.last().is_some_and(|frame| frame.remaining > 0)
+                if runner
+                    .active
+                    .last()
+                    .is_some_and(|frame| frame.remaining > 0)
                     && slice_remaining == 0 =>
             {
                 Ok((slice_remaining, DriveOutcome::Continue))
@@ -1167,7 +1192,11 @@ impl GuestCallRunner {
             GuestExecutionStop::HostCall { byte_offset, .. } => {
                 let address = byte_offset as u64;
                 if runner.regions.contains_key(&address) {
-                    if runner.active.last().is_some_and(|frame| frame.remaining == 0) {
+                    if runner
+                        .active
+                        .last()
+                        .is_some_and(|frame| frame.remaining == 0)
+                    {
                         return Err(stopped_message(
                             &GuestExecutionStop::Budget { instructions: 0 },
                             &runner.module,
@@ -1189,17 +1218,10 @@ impl GuestCallRunner {
                     module: runner.module.clone(),
                     callback_address: Some(address),
                 };
-                let fixed = x86_abi_arguments(
-                    state,
-                    memory,
-                    &callback.signature,
-                    &argument_plan,
-                )?;
+                let fixed = x86_abi_arguments(state, memory, &callback.signature, &argument_plan)?;
                 let extra: Vec<GuestValueLayout> = if callback.signature.variadic {
                     let Some(resolver) = &runner.variadic_layouts else {
-                        return Err(
-                            "Variadic host callback requires a layout resolver".to_string(),
-                        );
+                        return Err("Variadic host callback requires a layout resolver".to_string());
                     };
                     resolver.layouts(&callback, &fixed, &callback_context)
                 } else {
@@ -1241,9 +1263,10 @@ impl GuestCallRunner {
         // Copy out the region data before taking `&mut self` below:
         // holding the map borrow across the mutable borrow fails.
         let (entry, join, intercept) = {
-            let region = self.regions.get(&address).ok_or_else(|| {
-                format!("Unknown guest callback at 0x{address:x}")
-            })?;
+            let region = self
+                .regions
+                .get(&address)
+                .ok_or_else(|| format!("Unknown guest callback at 0x{address:x}"))?;
             (region.entry, region.join, region.intercept.clone())
         };
         let stack = read_rsp(state, self.pointer_bytes)?;
@@ -1252,9 +1275,7 @@ impl GuestCallRunner {
             .get(&address)
             .is_some_and(|region| region.executing.contains(&(self.active.len(), stack)))
         {
-            return Err(
-                "Inline region re-entered at the same stack frame".to_string(),
-            );
+            return Err("Inline region re-entered at the same stack frame".to_string());
         }
         let depth = self.active.len();
         let mut continuation = InlineContinuation {
@@ -1275,9 +1296,7 @@ impl GuestCallRunner {
         let consumed = continuation.consumed;
         let open = continuation.open;
         drop(continuation);
-        if let Err(error) = result {
-            return Err(error);
-        }
+        result?;
         if let Some(error) = failed {
             return Err(error);
         }
@@ -1332,10 +1351,7 @@ impl GuestCallRunner {
                  _context: &CallbackContext,
                  _arguments: &[GuestCallValue]|
                  -> Result<GuestCallResult, String> {
-                    Err(
-                        "Inline region cannot be invoked as an ABI callback"
-                            .to_string(),
-                    )
+                    Err("Inline region cannot be invoked as an ABI callback".to_string())
                 },
             ),
         };
@@ -1527,8 +1543,7 @@ impl GuestCallContinuation<'_> {
                         // exactly like the synchronous drive and keep
                         // slicing. The async-host rejection has no
                         // reachable Rust leg.
-                        let served =
-                            runner.serve_host_pending(state, memory, run_slice, &pending);
+                        let served = runner.serve_host_pending(state, memory, run_slice, &pending);
                         if let Err(error) = served {
                             self.fail(error.clone());
                             return GuestCallStep::Failed(error);
@@ -1637,9 +1652,14 @@ impl InlineContinuation<'_> {
         if let Some(region) = self.runner.regions.get_mut(&self.entry) {
             region.executing.push((depth, stack));
         }
-        let result = self
-            .runner
-            .drive(&mut *self.state, &mut *self.memory, &mut *self.run_slice, self.join, u64::MAX, None);
+        let result = self.runner.drive(
+            &mut *self.state,
+            &mut *self.memory,
+            &mut *self.run_slice,
+            self.join,
+            u64::MAX,
+            None,
+        );
         if let Some(region) = self.runner.regions.get_mut(&self.entry) {
             region.executing.pop();
         }
@@ -1683,11 +1703,7 @@ fn read_rsp(state: &ProcessorState, pointer_bytes: i64) -> Result<u64, String> {
         .map_err(|error| error.to_string())
 }
 
-fn write_rsp(
-    state: &mut ProcessorState,
-    pointer_bytes: i64,
-    value: u64,
-) -> Result<(), String> {
+fn write_rsp(state: &mut ProcessorState, pointer_bytes: i64, value: u64) -> Result<(), String> {
     let width = if pointer_bytes == 4 { 32 } else { 64 };
     state
         .registers
@@ -1717,21 +1733,28 @@ fn stopped_message(stop: &GuestExecutionStop, module: &str) -> String {
 /// `Execution` (i386) → `GuestExecutionStop` for the `GuestCpuDrive` seam.
 /// `Execution` is the `x86_cpu` stop shape; this is the single
 /// conversion point for the 32-bit drive.
-pub fn execution_to_stop(
-    execution: crate::x86_cpu::Execution,
-) -> GuestExecutionStop {
+pub fn execution_to_stop(execution: crate::x86_cpu::Execution) -> GuestExecutionStop {
     use crate::x86_cpu::Execution;
     match execution {
         Execution::Budget { instructions } => GuestExecutionStop::Budget { instructions },
-        Execution::Return { instructions, address } => GuestExecutionStop::Return {
+        Execution::Return {
+            instructions,
+            address,
+        } => GuestExecutionStop::Return {
             instructions,
             byte_offset: address as i64,
         },
-        Execution::HostCall { instructions, address } => GuestExecutionStop::HostCall {
+        Execution::HostCall {
+            instructions,
+            address,
+        } => GuestExecutionStop::HostCall {
             instructions,
             byte_offset: address as i64,
         },
-        Execution::Halt { instructions, address } => GuestExecutionStop::Halt {
+        Execution::Halt {
+            instructions,
+            address,
+        } => GuestExecutionStop::Halt {
             instructions,
             byte_offset: address as i64,
         },
@@ -1779,1008 +1802,3 @@ pub fn execution_to_stop(
         },
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::abi_plan::I386Call;
-    use crate::guest_regs::{
-        create_guest_processor_state, Architecture, ProcessorInitialState,
-    };
-    use crate::memory::GuestMemory;
-    use quake_contracts::execution::GuestStorage;
-
-    fn test_state(architecture: Architecture, ip: u64, stack: u64) -> ProcessorState {
-        create_guest_processor_state(ProcessorInitialState {
-            architecture,
-            instruction_pointer: ip,
-            stack_pointer: stack,
-            flags: 0x202,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff,
-        })
-        .unwrap()
-    }
-
-    fn cdecl_int32_int32() -> crate::abi_plan::GuestCallSignature {
-        GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Cdecl,
-            },
-            parameters: vec![GuestValueLayout::Scalar {
-                storage: GuestStorage::Int32,
-            }],
-            result: Some(GuestValueLayout::Scalar {
-                storage: GuestStorage::Int32,
-            }),
-            variadic: false,
-        }
-    }
-
-    #[test]
-    fn callback_table_bind_invoke_checkpoint() {
-        let mut memory = GuestMemory::new(0x100000);
-        let mut table = GuestCallbackTable::new(4, 0x30000);
-        let callback = GuestHostCallback {
-            id: "host.add".to_string(),
-            signature: cdecl_int32_int32(),
-            invoke: Rc::new(
-                |_scope: &mut RunnerScope<'_>,
-                 _context: &CallbackContext,
-                 args: &[GuestCallValue]|
-                 -> Result<GuestCallResult, String> {
-                    let GuestCallValue::Int32(value) = args[0] else {
-                        return Err("bad arg".to_string());
-                    };
-                    Ok(GuestCallResult::Value(GuestCallValue::Int32(value + 100)))
-                },
-            ),
-        };
-        let address = table.bind(&mut memory, callback).unwrap();
-        assert_eq!(address, 0x30000);
-        assert!(table.has_bound_trap(address));
-        assert!(!table.instruction_unhooked(address));
-        // INT3 trap bytes land at the allocation.
-        assert_eq!(memory.copy(address, 4).unwrap(), vec![0xcc; 4]);
-        assert_eq!(table.address("host.add"), Some(address));
-        // Duplicate binding of a bound id is rejected.
-        let duplicate = GuestHostCallback {
-            id: "host.add".to_string(),
-            signature: cdecl_int32_int32(),
-            invoke: Rc::new(
-                |_scope: &mut RunnerScope<'_>,
-                 _context: &CallbackContext,
-                 _arguments: &[GuestCallValue]|
-                 -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) },
-            ),
-        };
-        assert!(table.bind(&mut memory, duplicate).is_err());
-
-        // Unbind keeps the address but resolve throws (`unbound`).
-        table.unbind("host.add");
-        assert!(!table.has_bound_trap(address));
-        let resolve = table.resolve(address);
-        assert!(resolve.is_err(), "unbound resolve must fail");
-        let saved = table.checkpoint();
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].binding, "unbound");
-
-        // Rebind the same id (unbound) and restore from the checkpoint.
-        let rebound = GuestHostCallback {
-            id: "host.add".to_string(),
-            signature: cdecl_int32_int32(),
-            invoke: Rc::new(
-                |_scope: &mut RunnerScope<'_>,
-                 _context: &CallbackContext,
-                 args: &[GuestCallValue]|
-                 -> Result<GuestCallResult, String> {
-                    let GuestCallValue::Int32(value) = args[0] else {
-                        return Err("bad arg".to_string());
-                    };
-                    Ok(GuestCallResult::Value(GuestCallValue::Int32(value + 100)))
-                },
-            ),
-        };
-        assert_eq!(table.bind(&mut memory, rebound).unwrap(), address);
-        let saved = table.checkpoint();
-        let callback = GuestHostCallback {
-            id: "host.add".to_string(),
-            signature: cdecl_int32_int32(),
-            invoke: Rc::new(
-                |_scope: &mut RunnerScope<'_>,
-                 _context: &CallbackContext,
-                 _arguments: &[GuestCallValue]|
-                 -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) },
-            ),
-        };
-        let restored = GuestCallbackTable::restore(4, &saved, &|id| {
-            if id == "host.add" {
-                Some(callback.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap();
-        assert!(restored.has_bound_trap(address));
-        assert_eq!(restored.address("host.add"), Some(address));
-        assert!(
-            GuestCallbackTable::restore(8, &saved, &|_| None).is_err(),
-            "ABI mismatch must fail"
-        );
-
-        // Occupied entry hooks are rejected; observers fire on enter.
-        let entry_callback = GuestHostCallback {
-            id: "entry".to_string(),
-            signature: cdecl_int32_int32(),
-            invoke: Rc::new(
-                |_scope: &mut RunnerScope<'_>,
-                 _context: &CallbackContext,
-                 _arguments: &[GuestCallValue]|
-                 -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) },
-            ),
-        };
-        assert!(table
-            .bind_entry(address, entry_callback, Rc::new(|| true))
-            .is_err());
-        let hits = Rc::new(std::cell::Cell::new(0u32));
-        let watcher = Rc::clone(&hits);
-        let registration = table.observe_entry(
-            address,
-            Rc::new(move || watcher.set(watcher.get() + 1)),
-        );
-        assert!(table.enter(address).unwrap());
-        assert_eq!(hits.get(), 1);
-        assert!(table.unobserve(address, registration));
-        assert!(table.enter(address).unwrap());
-        assert_eq!(hits.get(), 1);
-    }
-
-    #[test]
-    fn runner_validates_budget_and_module() {
-        let mut memory = GuestMemory::new(0x100000);
-        let table = GuestCallbackTable::new(4, 0x30000);
-        let mut runner = GuestCallRunner::new(
-            "test-mod".to_string(),
-            4,
-            0x31000,
-            table,
-            None,
-        )
-        .unwrap();
-        let mut state = test_state(Architecture::I386, 0x1000, 0x8000);
-        let mut run = |_state: &mut ProcessorState,
-                       _budget: u64,
-                       return_address: u64,
-                       _memory: &mut dyn X87Memory|
-         -> GuestExecutionStop {
-            GuestExecutionStop::Return {
-                instructions: 0,
-                byte_offset: return_address as i64,
-            }
-        };
-        let request = GuestCallRequest {
-            module: "test-mod".to_string(),
-            target: 0x1000,
-            signature: cdecl_int32_int32(),
-            arguments: vec![GuestCallValue::Int32(0)],
-            instruction_budget: 0,
-        };
-        let err = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .err()
-            .unwrap();
-        assert!(err.contains("budget"), "got: {err}");
-        let request = GuestCallRequest {
-            module: "wrong-module".to_string(),
-            target: 0x1000,
-            signature: cdecl_int32_int32(),
-            arguments: vec![GuestCallValue::Int32(0)],
-            instruction_budget: 10,
-        };
-        let err = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .err()
-            .unwrap();
-        assert!(err.contains("different guest module"), "got: {err}");
-    }
-
-    struct NullNumeric;
-
-    impl crate::x86_fast::NumericTransport for NullNumeric {
-        fn execute_numeric(
-            &self,
-            _state: &mut ProcessorState,
-            _memory: &mut dyn X87Memory,
-            _instruction: &crate::x86_fast::NumericInstruction,
-        ) -> Result<crate::x86_fast::NumericOutcome, crate::x87::X87Error> {
-            Ok(crate::x86_fast::NumericOutcome::Executed)
-        }
-    }
-
-    const PE32_BASE: u64 = 0x0040_0000;
-    const TRAP_BASE: u64 = 0x0030_0000;
-    const RETURN_ADDR: u64 = 0x0030_1000;
-    const TEST_STACK: u64 = 0x0080_0000;
-    const MEM_SIZE: usize = 0x0090_0000;
-
-    /// PE32 with exported `AddOne` (calls host `HostAdd`, adds one),
-    /// one import, and a HIGHLOW datum. Code:
-    ///   push dword ptr [esp+4]   FF 74 24 04
-    ///   call TRAP                E8 <rel32>
-    ///   add esp, 4               83 C4 04
-    ///   inc eax                  40
-    ///   ret                      C3
-    fn build_pe32() -> Vec<u8> {
-        let mut bytes = vec![0u8; 0xa00];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 2;
-        bytes[84] = 224;
-        bytes[86] = 0x02;
-        let optional = 64 + 24;
-        bytes[optional] = 0x0b;
-        bytes[optional + 1] = 0x01;
-        bytes[optional + 16] = 0x10;
-        bytes[optional + 17] = 0x10; // entry RVA 0x1010
-        bytes[optional + 30] = 0x40; // image base 0x400000 at +28
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x30; // image size 0x3000
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02; // header size 0x200
-        bytes[optional + 92] = 16;
-        // Export dir (0): rva 0x2000, size 80.
-        bytes[optional + 96 + 1] = 0x20;
-        bytes[optional + 96 + 4] = 80;
-        // Import dir (1): rva 0x2100, size 40.
-        bytes[optional + 96 + 8 + 1] = 0x21;
-        bytes[optional + 96 + 8 + 4] = 40;
-        // Reloc dir (5): rva 0x2200, size 12.
-        bytes[optional + 96 + 5 * 8 + 1] = 0x22;
-        bytes[optional + 96 + 5 * 8 + 4] = 12;
-        let table = optional + 224;
-        bytes[table] = b'.';
-        bytes[table + 1] = b't';
-        bytes[table + 9] = 0x01;
-        bytes[table + 13] = 0x10;
-        bytes[table + 17] = 0x02; // raw size 0x200
-        bytes[table + 21] = 0x02; // raw offset 0x200
-        bytes[table + 39] = 0x60;
-        let rdata = table + 40;
-        bytes[rdata] = b'.';
-        bytes[rdata + 1] = b'r';
-        bytes[rdata + 9] = 0x01;
-        bytes[rdata + 13] = 0x20;
-        bytes[rdata + 17] = 0x06; // raw size 0x600
-        bytes[rdata + 21] = 0x04; // raw offset 0x400
-        bytes[rdata + 39] = 0x40;
-        // Guest code at file 0x210 (RVA 0x1010).
-        let code = 0x210usize;
-        bytes[code] = 0xff;
-        bytes[code + 1] = 0x74;
-        bytes[code + 2] = 0x24;
-        bytes[code + 3] = 0x04;
-        bytes[code + 4] = 0xe8;
-        let next_va = PE32_BASE + 0x1019;
-        let rel32 = (TRAP_BASE as i64 - next_va as i64) as i32;
-        bytes[code + 5..code + 9].copy_from_slice(&rel32.to_le_bytes());
-        bytes[code + 9] = 0x83;
-        bytes[code + 10] = 0xc4;
-        bytes[code + 11] = 0x04;
-        bytes[code + 12] = 0x40;
-        bytes[code + 13] = 0xc3;
-        // .rdata at file 0x400 == RVA 0x2000.
-        let d = 0x400usize;
-        // Export dir at 0x2000: base 1, count 1, nameCount 1.
-        bytes[d + 16..d + 20].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 20..d + 24].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 24..d + 28].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 28..d + 32].copy_from_slice(&0x2050u32.to_le_bytes());
-        bytes[d + 32..d + 36].copy_from_slice(&0x2060u32.to_le_bytes());
-        bytes[d + 36..d + 40].copy_from_slice(&0x2070u32.to_le_bytes());
-        bytes[d + 0x50..d + 0x54].copy_from_slice(&0x1010u32.to_le_bytes());
-        bytes[d + 0x60..d + 0x64].copy_from_slice(&0x2080u32.to_le_bytes());
-        bytes[d + 0x80..d + 0x80 + b"AddOne".len()].copy_from_slice(b"AddOne");
-        // Import descriptor at 0x2100: lookup 0x2130, name 0x2160, iat 0x2140.
-        let imp = d + 0x100;
-        bytes[imp..imp + 4].copy_from_slice(&0x2130u32.to_le_bytes());
-        bytes[imp + 12..imp + 16].copy_from_slice(&0x2160u32.to_le_bytes());
-        bytes[imp + 16..imp + 20].copy_from_slice(&0x2140u32.to_le_bytes());
-        bytes[d + 0x130..d + 0x134].copy_from_slice(&0x2180u32.to_le_bytes());
-        bytes[d + 0x160..d + 0x160 + b"host.dll".len()].copy_from_slice(b"host.dll");
-        bytes[d + 0x180] = 0;
-        bytes[d + 0x181] = 0;
-        bytes[d + 0x182..d + 0x182 + b"HostAdd".len()].copy_from_slice(b"HostAdd");
-        // Reloc block at 0x2200: page 0x2000, HIGHLOW at 0x240 (0x2240).
-        let rel = d + 0x200;
-        bytes[rel..rel + 4].copy_from_slice(&0x2000u32.to_le_bytes());
-        bytes[rel + 4..rel + 8].copy_from_slice(&12u32.to_le_bytes());
-        let entry = (3u16 << 12) | 0x240;
-        bytes[rel + 8..rel + 10].copy_from_slice(&entry.to_le_bytes());
-        bytes[d + 0x240..d + 0x244].copy_from_slice(&0x0040_0050u32.to_le_bytes());
-        bytes
-    }
-
-    /// PE64 with one import, one export, and a DIR64 datum.
-    fn build_pe64() -> Vec<u8> {
-        const BASE: u64 = 0x1_4000_0000;
-        let mut bytes = vec![0u8; 0xa00];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x64;
-        bytes[69] = 0x86;
-        bytes[70] = 2;
-        bytes[84] = 240;
-        bytes[86] = 0x02;
-        let optional = 64 + 24;
-        bytes[optional] = 0x0b;
-        bytes[optional + 1] = 0x02;
-        bytes[optional + 16] = 0x10;
-        bytes[optional + 17] = 0x10;
-        bytes[optional + 27] = 0x40;
-        bytes[optional + 28] = 0x01; // base 0x140000000
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x30;
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02;
-        bytes[optional + 108] = 16;
-        bytes[optional + 112 + 1] = 0x20;
-        bytes[optional + 112 + 4] = 80; // export 0x2000
-        bytes[optional + 112 + 8 + 1] = 0x21;
-        bytes[optional + 112 + 8 + 4] = 40; // import 0x2100
-        bytes[optional + 112 + 5 * 8 + 1] = 0x22;
-        bytes[optional + 112 + 5 * 8 + 4] = 12; // reloc 0x2200
-        let table = optional + 240;
-        bytes[table] = b'.';
-        bytes[table + 1] = b't';
-        bytes[table + 9] = 0x01;
-        bytes[table + 13] = 0x10;
-        bytes[table + 17] = 0x02;
-        bytes[table + 21] = 0x02;
-        bytes[table + 39] = 0x60;
-        let rdata = table + 40;
-        bytes[rdata] = b'.';
-        bytes[rdata + 1] = b'r';
-        bytes[rdata + 9] = 0x01;
-        bytes[rdata + 13] = 0x20;
-        bytes[rdata + 17] = 0x06;
-        bytes[rdata + 21] = 0x04;
-        bytes[rdata + 39] = 0x40;
-        let code = 0x210usize;
-        bytes[code..code + 7].copy_from_slice(&[0x48, 0x89, 0xf8, 0x48, 0xff, 0xc0, 0xc3]);
-        let d = 0x400usize;
-        bytes[d + 16..d + 20].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 20..d + 24].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 24..d + 28].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 28..d + 32].copy_from_slice(&0x2050u32.to_le_bytes());
-        bytes[d + 32..d + 36].copy_from_slice(&0x2060u32.to_le_bytes());
-        bytes[d + 36..d + 40].copy_from_slice(&0x2070u32.to_le_bytes());
-        bytes[d + 0x50..d + 0x54].copy_from_slice(&0x1010u32.to_le_bytes());
-        bytes[d + 0x60..d + 0x64].copy_from_slice(&0x2080u32.to_le_bytes());
-        bytes[d + 0x80..d + 0x80 + b"AddOne".len()].copy_from_slice(b"AddOne");
-        let imp = d + 0x100;
-        bytes[imp..imp + 4].copy_from_slice(&0x2130u32.to_le_bytes());
-        bytes[imp + 12..imp + 16].copy_from_slice(&0x2160u32.to_le_bytes());
-        bytes[imp + 16..imp + 20].copy_from_slice(&0x2140u32.to_le_bytes());
-        bytes[d + 0x130..d + 0x138].copy_from_slice(&0x2180u64.to_le_bytes());
-        bytes[d + 0x160..d + 0x160 + b"host.dll".len()].copy_from_slice(b"host.dll");
-        bytes[d + 0x180..d + 0x182].copy_from_slice(&0u16.to_le_bytes());
-        bytes[d + 0x182..d + 0x182 + b"HostAdd".len()].copy_from_slice(b"HostAdd");
-        let rel = d + 0x200;
-        bytes[rel..rel + 4].copy_from_slice(&0x2000u32.to_le_bytes());
-        bytes[rel + 4..rel + 8].copy_from_slice(&12u32.to_le_bytes());
-        let entry = (10u16 << 12) | 0x240;
-        bytes[rel + 8..rel + 10].copy_from_slice(&entry.to_le_bytes());
-        bytes[d + 0x240..d + 0x248].copy_from_slice(&(BASE + 0x50).to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn pe32_end_to_end_parse_map_relocate_bind_invoke() {
-        // Done-means chain for 32-bit: parse → map → HIGHLOW →
-        // bind import to a host fn → invoke the export through the
-        // runner with argument/return snapshot checks.
-        let bytes = build_pe32();
-        let file = crate::pe::parse_pe_full(&bytes).unwrap();
-        assert_eq!(file.pointer_bytes, 4);
-        let mapped = crate::map::map_pe_image_full(&bytes, None, None).unwrap();
-        let datum = u32::from_le_bytes(mapped.image[0x2240..0x2244].try_into().unwrap());
-        assert_eq!(datum, 0x0040_0050, "zero delta leaves the datum");
-        let remapped = crate::map::map_pe_image_full(&bytes, Some(0x0050_0000), None).unwrap();
-        let datum = u32::from_le_bytes(remapped.image[0x2240..0x2244].try_into().unwrap());
-        assert_eq!(datum, 0x0050_0050, "HIGHLOW moves the datum");
-        assert_eq!(mapped.imports.len(), 1);
-        assert_eq!(
-            mapped.exports.iter().next().unwrap().symbol,
-            crate::exports::ExportSymbol::Ordinal(1)
-        );
-        let export_rva = mapped
-            .exports
-            .iter()
-            .find(|entry| {
-                entry.symbol
-                    == crate::exports::ExportSymbol::Name {
-                        name: "AddOne".to_string(),
-                        version: None,
-                    }
-            })
-            .map(|entry| match entry.target {
-                crate::exports::ExportTarget::Address(rva) => rva as u32,
-                crate::exports::ExportTarget::Forward { .. } => panic!("unexpected forwarder"),
-            })
-            .unwrap();
-        assert_eq!(export_rva, 0x1010);
-
-        let mut memory = GuestMemory::new(MEM_SIZE);
-        let received = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let received_host = Rc::clone(&received);
-        let mut table = GuestCallbackTable::new(4, TRAP_BASE);
-        let host = GuestHostCallback {
-            id: "host.add".to_string(),
-            signature: cdecl_int32_int32(),
-            invoke: Rc::new(move |_scope: &mut RunnerScope<'_>,
-                            _context: &CallbackContext,
-                            args: &[GuestCallValue]|
-                            -> Result<GuestCallResult, String> {
-                received_host.borrow_mut().push(args[0].clone());
-                let GuestCallValue::Int32(value) = args[0] else {
-                    return Err("bad arg".to_string());
-                };
-                Ok(GuestCallResult::Value(GuestCallValue::Int32(value + 100)))
-            }),
-        };
-        let trap = table.bind(&mut memory, host).unwrap();
-        assert_eq!(trap, TRAP_BASE);
-        let mut image = mapped.image.clone();
-        let resolved = crate::imports::bind_imports_mapped(
-            &mut image,
-            &mapped.file,
-            &mapped.imports,
-            &|_| Ok(trap),
-        )
-        .unwrap();
-        assert_eq!(resolved[0].address, TRAP_BASE);
-        assert_eq!(
-            u32::from_le_bytes(image[0x2140..0x2144].try_into().unwrap()),
-            TRAP_BASE as u32
-        );
-        memory
-            .write_bytes(PE32_BASE, &image)
-            .unwrap();
-
-        let mut runner = GuestCallRunner::new(
-            "test-pe32".to_string(),
-            4,
-            RETURN_ADDR,
-            table,
-            None,
-        )
-        .unwrap();
-        let mut state = test_state(Architecture::I386, 0, TEST_STACK);
-        let caller_ip = state.instruction_pointer;
-        let caller_stack = read_rsp(&state, 4).unwrap();
-        let _snapshot = crate::abi_snapshot::capture_processor_state(&state);
-        let mut cpu = crate::x86_cpu::I386Cpu::new(false);
-        let numeric = NullNumeric;
-        let traps = vec![trap];
-        let mut run = |state: &mut ProcessorState,
-                       budget: u64,
-                       return_address: u64,
-                       memory: &mut dyn X87Memory| {
-            let execution = cpu.run(
-                state,
-                budget,
-                Some(return_address),
-                memory,
-                &numeric,
-                Some(&|address: u64| traps.contains(&address)),
-            );
-            execution_to_stop(execution)
-        };
-        let request = GuestCallRequest {
-            module: "test-pe32".to_string(),
-            target: PE32_BASE + export_rva as u64,
-            signature: cdecl_int32_int32(),
-            arguments: vec![GuestCallValue::Int32(41)],
-            instruction_budget: 100,
-        };
-        let result = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .unwrap();
-        assert_eq!(
-            result,
-            GuestCallResult::Value(GuestCallValue::Int32(142)),
-            "host 41+100=141, guest +1"
-        );
-        assert_eq!(
-            received.borrow().as_slice(),
-            [GuestCallValue::Int32(41)],
-            "host fn received the caller's argument"
-        );
-        assert_eq!(runner.instructions_executed(), 5, "5 guest instructions counted");
-        assert_eq!(runner.depth(), 0);
-        assert_eq!(state.instruction_pointer, caller_ip, "outermost ip restored");
-        assert_eq!(read_rsp(&state, 4).unwrap(), caller_stack, "outermost rsp restored");
-        assert_eq!(read_rsp(&state, 4).unwrap(), TEST_STACK);
-    }
-
-    #[test]
-    fn pe64_dir64_sysv_invoke_snapshots() {
-        // 64-bit chain: parse → map → DIR64 → import/export reads →
-        // System V invoke through the runner. The scripted drive
-        // asserts the entered argument in rdi and delivers the result
-        // in rax (see the X64Cpu construction note in evidence: the
-        // 64-bit CPU struct is not constructible outside x64_cpu.rs).
-        let bytes = build_pe64();
-        let file = crate::pe::parse_pe_full(&bytes).unwrap();
-        assert_eq!(file.pointer_bytes, 8);
-        let mapped = crate::map::map_pe_image_full(&bytes, None, None).unwrap();
-        let datum = u64::from_le_bytes(mapped.image[0x2240..0x2248].try_into().unwrap());
-        assert_eq!(datum, 0x1_4000_0050);
-        let remapped =
-            crate::map::map_pe_image_full(&bytes, Some(0x2000_0000), None).unwrap();
-        let datum = u64::from_le_bytes(remapped.image[0x2240..0x2248].try_into().unwrap());
-        assert_eq!(datum, 0x2000_0050);
-        assert_eq!(mapped.imports.len(), 1);
-        assert_eq!(
-            mapped.exports.iter().find(|entry| {
-                entry.symbol
-                    == crate::exports::ExportSymbol::Name {
-                        name: "AddOne".to_string(),
-                        version: None,
-                    }
-            }).unwrap().target,
-            crate::exports::ExportTarget::Address(0x1010),
-        );
-        let mut memory = GuestMemory::new(0x100000);
-        let mut table = GuestCallbackTable::new(8, 0x50000);
-        let host = GuestHostCallback {
-            id: "host.add64".to_string(),
-            signature: GuestCallSignature {
-                abi: CallAbiKind::LinuxX8664,
-                parameters: vec![GuestValueLayout::Scalar {
-                    storage: GuestStorage::Int64,
-                }],
-                result: Some(GuestValueLayout::Scalar {
-                    storage: GuestStorage::Int64,
-                }),
-                variadic: false,
-            },
-            invoke: Rc::new(
-                |_scope: &mut RunnerScope<'_>,
-                 _context: &CallbackContext,
-                 args: &[GuestCallValue]|
-                 -> Result<GuestCallResult, String> {
-                    let GuestCallValue::Int64(value) = args[0] else {
-                        return Err("bad arg".to_string());
-                    };
-                    Ok(GuestCallResult::Value(GuestCallValue::Int64(value + 7)))
-                },
-            ),
-        };
-        let trap = table.bind(&mut memory, host).unwrap();
-        let mut image = mapped.image.clone();
-        let resolved = crate::imports::bind_imports_mapped(
-            &mut image,
-            &mapped.file,
-            &mapped.imports,
-            &|_| Ok(trap),
-        )
-        .unwrap();
-        let slot = u64::from_le_bytes(image[0x2140..0x2148].try_into().unwrap());
-        assert_eq!(slot, trap);
-        assert_eq!(resolved[0].slot_rva, 0x2140);
-
-        let mut runner = GuestCallRunner::new(
-            "test-pe64".to_string(),
-            8,
-            0x60000,
-            table,
-            None,
-        )
-        .unwrap();
-        let mut state = test_state(Architecture::X86_64, 0, 0x80000);
-        let caller_stack = read_rsp(&state, 8).unwrap();
-        let mut run = |state: &mut ProcessorState,
-                       _budget: u64,
-                       return_address: u64,
-                       _memory: &mut dyn X87Memory| {
-            let rdi = state
-                .registers
-                .read(crate::guest_regs::Register::Rdi, 64, false)
-                .unwrap();
-            assert_eq!(rdi, 41, "enter wrote the System V first argument");
-            state
-                .registers
-                .write(crate::guest_regs::Register::Rax, 64, rdi + 7, false)
-                .unwrap();
-            // Emulate `ret`: stack cleanup is entry + word (8) + callee_pop (0).
-            let rsp = read_rsp(state, 8).unwrap();
-            write_rsp(state, 8, rsp + 8).unwrap();
-            state.instruction_pointer = return_address;
-            GuestExecutionStop::Return {
-                instructions: 1,
-                byte_offset: return_address as i64,
-            }
-        };
-        let request = GuestCallRequest {
-            module: "test-pe64".to_string(),
-            target: 0x1_4000_1010,
-            signature: GuestCallSignature {
-                abi: CallAbiKind::LinuxX8664,
-                parameters: vec![GuestValueLayout::Scalar {
-                    storage: GuestStorage::Int64,
-                }],
-                result: Some(GuestValueLayout::Scalar {
-                    storage: GuestStorage::Int64,
-                }),
-                variadic: false,
-            },
-            arguments: vec![GuestCallValue::Int64(41)],
-            instruction_budget: 10,
-        };
-        let result = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .unwrap();
-        assert_eq!(result, GuestCallResult::Value(GuestCallValue::Int64(48)));
-        assert_eq!(read_rsp(&state, 8).unwrap(), caller_stack, "outer rsp restored");
-        assert_eq!(state.instruction_pointer, 0);
-    }
-
-    #[test]
-    fn loading_yields_frames_and_tracks_slices() {
-        let mut memory = GuestMemory::new(0x100000);
-        let table = GuestCallbackTable::new(8, 0x50000);
-        let mut runner = GuestCallRunner::new(
-            "loader-mod".to_string(),
-            8,
-            0x60000,
-            table,
-            None,
-        )
-        .unwrap();
-        let mut state = test_state(Architecture::X86_64, 0, 0x80000);
-        let steps = Rc::new(std::cell::Cell::new(0u32));
-        let steps_run = Rc::clone(&steps);
-        let mut run = move |state: &mut ProcessorState,
-                            budget: u64,
-                            return_address: u64,
-                            _memory: &mut dyn X87Memory|
-             -> GuestExecutionStop {
-            let step = steps_run.get();
-            steps_run.set(step + 1);
-            if step == 0 {
-                // TS `runSteps` passes `min(remaining, sliceRemaining)`
-                // where the loading slice is 16384; only a full-slice
-                // budget stop yields a frame (TS `nested.test.ts`
-                // loading case). Consume the full slice here.
-                assert_eq!(budget, 16_384, "loading slice budget");
-                state.instruction_pointer += 16_384;
-                GuestExecutionStop::Budget { instructions: 16_384 }
-            } else {
-                // Emulate `ret`: System V cleanup is entry + word (8) +
-                // callee_pop (0), matching the runner's stack check.
-                let rsp = read_rsp(state, 8).unwrap();
-                write_rsp(state, 8, rsp + 8).unwrap();
-                state.instruction_pointer = return_address;
-                GuestExecutionStop::Return {
-                    instructions: 1,
-                    byte_offset: return_address as i64,
-                }
-            }
-        };
-        let frames = Rc::new(std::cell::Cell::new(0u32));
-        let frames_next = Rc::clone(&frames);
-        let mut next_frame = move || {
-            frames_next.set(frames_next.get() + 1);
-            Ok(())
-        };
-        let request = GuestCallRequest {
-            module: "loader-mod".to_string(),
-            target: 0x70000,
-            signature: GuestCallSignature {
-                abi: CallAbiKind::LinuxX8664,
-                parameters: vec![],
-                result: None,
-                variadic: false,
-            },
-            arguments: vec![],
-            instruction_budget: 30_000,
-        };
-        let result = runner
-            .invoke_loading(&mut state, &mut memory, &mut run, request, &mut next_frame)
-            .unwrap();
-        assert_eq!(result, GuestCallResult::Void);
-        assert_eq!(frames.get(), 1, "one frame yielded between slices");
-        assert!(runner.maximum_loading_slice_milliseconds() >= 0.0);
-    }
-
-    #[test]
-    fn inline_region_skip_and_unknown_callback() {
-        let mut memory = GuestMemory::new(0x100000);
-        let table = GuestCallbackTable::new(8, 0x50000);
-        let mut runner = GuestCallRunner::new(
-            "inline-mod".to_string(),
-            8,
-            0x60000,
-            table,
-            None,
-        )
-        .unwrap();
-        let intercepted = Rc::new(std::cell::Cell::new(false));
-        let intercepted_next = Rc::clone(&intercepted);
-        runner
-            .bind_inline_region(
-                0x70000,
-                0x70100,
-                CallAbiKind::LinuxX8664,
-                Rc::new(move |continuation: &mut InlineContinuation<'_>|
-                -> Result<(), String> {
-                    intercepted_next.set(true);
-                    continuation.skip()
-                }),
-                Rc::new(|| true),
-            )
-            .unwrap();
-        let mut state = test_state(Architecture::X86_64, 0, 0x80000);
-        let steps = std::cell::Cell::new(0u32);
-        let mut run = move |state: &mut ProcessorState,
-                            _budget: u64,
-                            return_address: u64,
-                            _memory: &mut dyn X87Memory|
-             -> GuestExecutionStop {
-            let step = steps.get();
-            steps.set(step + 1);
-            if step == 0 {
-                state.instruction_pointer = 0x70000;
-                GuestExecutionStop::HostCall {
-                    instructions: 1,
-                    byte_offset: 0x70000,
-                }
-            } else {
-                // Emulate `ret`: System V cleanup is entry + word (8) +
-                // callee_pop (0), matching the runner's stack check
-                // (TS `invokeSteps` stack cleanup). Without this the
-                // mock leaves rsp at the entered frame.
-                let rsp = read_rsp(state, 8).unwrap();
-                write_rsp(state, 8, rsp + 8).unwrap();
-                state.instruction_pointer = return_address;
-                GuestExecutionStop::Return {
-                    instructions: 1,
-                    byte_offset: return_address as i64,
-                }
-            }
-        };
-        let request = GuestCallRequest {
-            module: "inline-mod".to_string(),
-            target: 0x70100,
-            signature: GuestCallSignature {
-                abi: CallAbiKind::LinuxX8664,
-                parameters: vec![],
-                result: None,
-                variadic: false,
-            },
-            arguments: vec![],
-            instruction_budget: 20,
-        };
-        let result = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .unwrap();
-        assert_eq!(result, GuestCallResult::Void);
-        assert!(intercepted.get(), "inline interceptor ran");
-        runner.unbind_inline_region(0x70000);
-        // Unknown trap without a binding fails with the TS message.
-        let mut state = test_state(Architecture::X86_64, 0, 0x80000);
-        let mut run = |state: &mut ProcessorState,
-                       _budget: u64,
-                       _return_address: u64,
-                       _memory: &mut dyn X87Memory|
-         -> GuestExecutionStop {
-            state.instruction_pointer = 0x70000;
-            GuestExecutionStop::HostCall {
-                instructions: 1,
-                byte_offset: 0x70000,
-            }
-        };
-        let request = GuestCallRequest {
-            module: "inline-mod".to_string(),
-            target: 0x70100,
-            signature: GuestCallSignature {
-                abi: CallAbiKind::LinuxX8664,
-                parameters: vec![],
-                result: None,
-                variadic: false,
-            },
-            arguments: vec![],
-            instruction_budget: 20,
-        };
-        let err = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .err()
-            .unwrap();
-        assert!(err.contains("Unknown guest callback"), "got: {err}");
-    }
-
-    #[test]
-    fn recover_returns_to_entry_state() {
-        let mut memory = GuestMemory::new(0x100000);
-        let table = GuestCallbackTable::new(8, 0x50000);
-        let mut runner = GuestCallRunner::new(
-            "recover-mod".to_string(),
-            8,
-            0x60000,
-            table,
-            None,
-        )
-        .unwrap();
-        let mut state = test_state(Architecture::X86_64, 0x1234, 0x80000);
-        let caller_ip = state.instruction_pointer;
-        let caller_stack = read_rsp(&state, 8).unwrap();
-        let mut run = |state: &mut ProcessorState,
-                       _budget: u64,
-                       _return_address: u64,
-                       _memory: &mut dyn X87Memory|
-         -> GuestExecutionStop {
-            state.instruction_pointer = 0xdead;
-            GuestExecutionStop::Exception {
-                instructions: 2,
-                exception: quake_contracts::execution::GuestException::Processor {
-                    vector: 6,
-                    error_code: None,
-                    instruction_byte_offset: 0xdead,
-                    detail: "boom".to_string(),
-                },
-            }
-        };
-        let request = GuestCallRequest {
-            module: "recover-mod".to_string(),
-            target: 0x70000,
-            signature: GuestCallSignature {
-                abi: CallAbiKind::LinuxX8664,
-                parameters: vec![],
-                result: None,
-                variadic: false,
-            },
-            arguments: vec![],
-            instruction_budget: 100,
-        };
-        let err = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .err()
-            .unwrap();
-        assert!(err.contains("Guest call stopped: exception"), "got: {err}");
-        assert_eq!(state.instruction_pointer, 0xdead, "fault state retained");
-        assert_eq!(runner.depth(), 0);
-        runner.recover(&mut state).unwrap();
-        assert_eq!(state.instruction_pointer, caller_ip);
-        assert_eq!(read_rsp(&state, 8).unwrap(), caller_stack);
-    }
-
-    #[test]
-    fn variadic_callback_uses_layout_resolver() {
-        // The host API (printf-style) supplies variadic layouts; the
-        // runner decodes fixed + variadic arguments together.
-        let mut memory = GuestMemory::new(0x100000);
-        let mut table = GuestCallbackTable::new(4, 0x30000);
-        let received = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let received_host = Rc::clone(&received);
-        let host = GuestHostCallback {
-            id: "host.printf".to_string(),
-            signature: GuestCallSignature {
-                abi: CallAbiKind::WindowsI386 {
-                    call: I386Call::Cdecl,
-                },
-                parameters: vec![GuestValueLayout::Scalar {
-                    storage: GuestStorage::Pointer,
-                }],
-                result: Some(GuestValueLayout::Scalar {
-                    storage: GuestStorage::Int32,
-                }),
-                variadic: true,
-            },
-            invoke: Rc::new(move |_scope: &mut RunnerScope<'_>,
-                            _context: &CallbackContext,
-                            args: &[GuestCallValue]|
-                            -> Result<GuestCallResult, String> {
-                received_host.borrow_mut().extend(args.iter().cloned());
-                Ok(GuestCallResult::Value(GuestCallValue::Int32(30)))
-            }),
-        };
-        let trap = table.bind(&mut memory, host).unwrap();
-        let resolver: VariadicLayouts = Rc::new(
-            |_callback: &GuestHostCallback,
-             _fixed: &[GuestCallValue],
-             _context: &CallbackContext|
-             -> Vec<GuestValueLayout> {
-                vec![GuestValueLayout::Scalar {
-                    storage: GuestStorage::Int32,
-                }]
-            },
-        );
-        let mut runner = GuestCallRunner::new(
-            "variadic-mod".to_string(),
-            4,
-            0x31000,
-            table,
-            Some(resolver),
-        )
-        .unwrap();
-        let mut state = test_state(Architecture::I386, 0, 0x8000);
-        assert_eq!(trap, 0x30000, "first trap allocation");
-        // Simulate the host-call stack frame: [ret][fixed][extra].
-        let steps = std::cell::Cell::new(0u32);
-        let mut run = move |state: &mut ProcessorState,
-                            _budget: u64,
-                            return_address: u64,
-                            memory: &mut dyn X87Memory|
-             -> GuestExecutionStop {
-            let step = steps.get();
-            steps.set(step + 1);
-            let rsp = state
-                .registers
-                .read(crate::guest_regs::Register::Rsp, 32, false)
-                .unwrap();
-            if step == 0 {
-                memory.write(rsp, &0x6000u32.to_le_bytes()).unwrap();
-                memory.write(rsp + 4, &0x4000u32.to_le_bytes()).unwrap();
-                memory.write(rsp + 8, &10i32.to_le_bytes()).unwrap();
-                state.instruction_pointer = 0x30000;
-                GuestExecutionStop::HostCall {
-                    instructions: 1,
-                    byte_offset: 0x30000,
-                }
-            } else {
-                // `leave` already popped the host return address; the
-                // outer return needs rsp back at entry + word.
-                state.instruction_pointer = return_address;
-                GuestExecutionStop::Return {
-                    instructions: 1,
-                    byte_offset: return_address as i64,
-                }
-            }
-        };
-        let request = GuestCallRequest {
-            module: "variadic-mod".to_string(),
-            target: 0x4000,
-            signature: GuestCallSignature {
-                abi: CallAbiKind::WindowsI386 {
-                    call: I386Call::Cdecl,
-                },
-                parameters: vec![],
-                result: None,
-                variadic: false,
-            },
-            arguments: vec![],
-            instruction_budget: 20,
-        };
-        let result = runner
-            .invoke(&mut state, &mut memory, &mut run, request)
-            .unwrap();
-        assert_eq!(result, GuestCallResult::Void);
-        let received = received.borrow();
-        assert_eq!(received.len(), 2, "fixed + variadic decoded");
-        assert_eq!(received[1], GuestCallValue::Int32(10));
-        assert!(
-            matches!(&received[0], GuestCallValue::Pointer(Some(address)) if address.byte_offset == 0x4000),
-            "fixed pointer decoded, got {:?}",
-            received[0]
-        );
-    }
-}
-

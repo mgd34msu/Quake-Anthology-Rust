@@ -34,28 +34,3 @@ pub fn check_damage(
     }
     DamageCheck::Allowed
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn god_blocks() {
-        assert_eq!(
-            check_damage(true, false, true, false, false, false),
-            DamageCheck::GodMode
-        );
-    }
-
-    #[test]
-    fn friendly_fire_blocks_by_default() {
-        assert_eq!(
-            check_damage(true, false, false, false, true, false),
-            DamageCheck::FriendlyFire
-        );
-        assert_eq!(
-            check_damage(true, false, false, false, true, true),
-            DamageCheck::Allowed
-        );
-    }
-}

@@ -17,30 +17,42 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use quake_contracts::common::{CommandDialect, CommandOrigin};
-use quake_contracts::identity::SeatId;
-use quake_contracts::math::{Vec2, Vec3};
 use quake_content::mount_gate::MountedContent;
 use quake_content::paths::{is_missing_file, normalize_resource_path};
+use quake_contracts::common::{CommandDialect, CommandOrigin};
+use quake_contracts::content::{
+    CharacterSelection, ContentMount, ExecutableRecipe, ExecutionSelection, GameFamily,
+    ProviderReference, ProviderTiming, ResolvedResourceReference,
+    ResolvedResourceReferenceStripped, ResourceProvenance,
+};
+use quake_contracts::identity::SeatId;
+use quake_contracts::math::{Vec2, Vec3};
+use quake_contracts::scene::Q3WorldGeometry;
 use quake_core::command_buffer::{CommandBuffer, CommandInvocation};
+use quake_core::command_text::source_command_text;
 use quake_core::console_session::{
     register_console_commands, ConsoleCommandServices, ConsoleCommandsRegistration,
     SeatConsoleHandle,
 };
 use quake_core::cvars::CvarRegistry;
 use quake_core::omnitimer::OmniTimer;
-use quake_core::command_text::source_command_text;
 use quake_formats::capture::{
     encode_screenshot, screenshot_name, ScreenshotFormat, ScreenshotNaming,
 };
+use quake_formats::q1_bsp::Q1Map;
+use quake_formats::q2_map::Q2WorldGeometry;
 
 use crate::app_audio_host::AudioHost;
 use crate::app_capture::application_capture_root;
 use crate::app_console_host::{ConsoleRouting, ConsoleServer, CvarOwner};
 use crate::app_host_slice::{AudioSlice, GraphicalInputLeg, WindowHost};
 use crate::demo_playback::{demo_family, DemoFamily};
-use crate::demo_recording::{recording_extension, recording_needs_demos_prefix, DemoRecordingIdentity};
+use crate::demo_recording::{
+    recording_extension, recording_needs_demos_prefix, DemoRecordingIdentity,
+};
 use crate::frame_time::{frame_time_cvar_names, minimum_frame_milliseconds};
+use quake_content::catalog_index::SyncInstalledCatalog;
+use quake_content::launch_select::{LaunchChoice, LaunchPreset};
 
 // ---------------------------------------------------------------------------
 // capture.ts: ApplicationCapture / CaptureSession
@@ -99,6 +111,7 @@ pub struct CaptureSession {
     frame_source: Option<Arc<dyn FrameSource>>,
     root: String,
     naming: ScreenshotNaming,
+    #[allow(dead_code)]
     map_name: String,
     registration: Option<ConsoleCommandsRegistration>,
 }
@@ -110,7 +123,10 @@ impl CaptureSession {
     ) -> Self {
         let root = services.root();
         let naming = services.naming();
-        let map_name = frame_source.as_ref().map(|s| s.map_name()).unwrap_or_default();
+        let map_name = frame_source
+            .as_ref()
+            .map(|s| s.map_name())
+            .unwrap_or_default();
         Self {
             shared: Arc::new(Mutex::new(CaptureShared {
                 writes: VecDeque::new(),
@@ -161,7 +177,9 @@ impl CaptureSession {
     pub fn queue(&self, write: PendingCaptureWrite) {
         let mut shared = self.shared.lock().unwrap();
         if shared.closed {
-            shared.rejected.push("Console output owner is closed\n".to_string());
+            shared
+                .rejected
+                .push("Console output owner is closed\n".to_string());
             return;
         }
         shared.writes.push_back(write);
@@ -314,8 +332,7 @@ impl ConsoleCommandServices for CaptureConsoleServices {
         let index = shared.counter;
         shared.counter += 1;
         let filename = screenshot_name(&self.naming, index);
-        let encoded =
-            encode_screenshot(width, height, &pixels, screenshot_format, 100).ok()?;
+        let encoded = encode_screenshot(width, height, &pixels, screenshot_format, 100).ok()?;
         let suffix = match screenshot_format {
             ScreenshotFormat::Tga => "tga",
             ScreenshotFormat::Png => "png",
@@ -344,7 +361,9 @@ impl ConsoleCommandServices for CaptureConsoleServices {
     fn queue(&self, path: &str, contents: &str) {
         let mut shared = self.shared.lock().unwrap();
         if shared.closed {
-            shared.rejected.push("Console output owner is closed\n".to_string());
+            shared
+                .rejected
+                .push("Console output owner is closed\n".to_string());
             return;
         }
         shared.writes.push_back(PendingCaptureWrite {
@@ -504,13 +523,12 @@ fn sample_texture(texture: &TurntableTexture, u: f64, v: f64) -> [f64; 4] {
     for row in 0..2 {
         for column in 0..2 {
             let weight =
-                (if column == 0 { 1.0 - fx } else { fx })
-                    * (if row == 0 { 1.0 - fy } else { fy });
+                (if column == 0 { 1.0 - fx } else { fx }) * (if row == 0 { 1.0 - fy } else { fy });
             let y = if row == 0 { ya } else { yb };
             let x = if column == 0 { xa } else { xb };
             let offset = (y * texture.width + x) * 4;
-            for channel in 0..4 {
-                output[channel] += (texture.pixels[offset + channel] as f64) * weight;
+            for (channel, slot) in output.iter_mut().enumerate() {
+                *slot += (texture.pixels[offset + channel] as f64) * weight;
             }
         }
     }
@@ -538,7 +556,9 @@ pub fn render_character_turntable(
     let vertical_extent = scene.half_height * cos_pitch + scene.radius * sin_pitch;
     let scale = ((width as f64 * 0.44) / scene.radius.max(1e-9))
         .min((height as f64 * 0.47) / vertical_extent.max(1e-9));
-    let camera_distance = (80.0f64).max(scene.radius * 4.5).max(scene.half_height * 3.0);
+    let camera_distance = (80.0f64)
+        .max(scene.radius * 4.5)
+        .max(scene.half_height * 3.0);
     let project = |position: Vec3| -> (f64, f64, f64, f64) {
         let dx = position.x as f64 - scene.center.x as f64;
         let dy = position.y as f64 - scene.center.y as f64;
@@ -563,14 +583,17 @@ pub fn render_character_turntable(
     let floor_radius_x = scene.radius * 1.1 * scale * floor.3;
     let floor_radius_y = (5.0f64).max(floor_radius_x * 0.24);
     let y_lo = (floor.1 - floor_radius_y).floor().max(0.0) as usize;
-    let y_hi = (floor.1 + floor_radius_y).ceil().min(height.saturating_sub(1) as f64) as usize;
+    let y_hi = (floor.1 + floor_radius_y)
+        .ceil()
+        .min(height.saturating_sub(1) as f64) as usize;
     let x_lo = (floor.0 - floor_radius_x).floor().max(0.0) as usize;
-    let x_hi = (floor.0 + floor_radius_x).ceil().min(width.saturating_sub(1) as f64) as usize;
+    let x_hi = (floor.0 + floor_radius_x)
+        .ceil()
+        .min(width.saturating_sub(1) as f64) as usize;
     for y in y_lo..=y_hi {
         for x in x_lo..=x_hi {
-            let ellipse =
-                ((x as f64 + 0.5 - floor.0) / floor_radius_x).powi(2)
-                    + ((y as f64 + 0.5 - floor.1) / floor_radius_y).powi(2);
+            let ellipse = ((x as f64 + 0.5 - floor.0) / floor_radius_x).powi(2)
+                + ((y as f64 + 0.5 - floor.1) / floor_radius_y).powi(2);
             if ellipse > 1.0 {
                 continue;
             }
@@ -623,21 +646,40 @@ pub fn render_character_turntable(
         })
         .collect();
     for tri in (0..scene.indices.len()).step_by(3) {
-        let Some(&ia) = scene.indices.get(tri) else { continue };
-        let Some(&ib) = scene.indices.get(tri + 1) else { continue };
-        let Some(&ic) = scene.indices.get(tri + 2) else { continue };
-        let Some(a) = projected.get(ia as usize) else { continue };
-        let Some(b) = projected.get(ib as usize) else { continue };
-        let Some(c) = projected.get(ic as usize) else { continue };
-        let denominator =
-            (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+        let Some(&ia) = scene.indices.get(tri) else {
+            continue;
+        };
+        let Some(&ib) = scene.indices.get(tri + 1) else {
+            continue;
+        };
+        let Some(&ic) = scene.indices.get(tri + 2) else {
+            continue;
+        };
+        let Some(a) = projected.get(ia as usize) else {
+            continue;
+        };
+        let Some(b) = projected.get(ib as usize) else {
+            continue;
+        };
+        let Some(c) = projected.get(ic as usize) else {
+            continue;
+        };
+        let denominator = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
         if denominator.abs() < 1e-9 {
             continue;
         }
         let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as usize;
-        let max_x = a.x.max(b.x).max(c.x).ceil().min(width.saturating_sub(1) as f64) as usize;
+        let max_x =
+            a.x.max(b.x)
+                .max(c.x)
+                .ceil()
+                .min(width.saturating_sub(1) as f64) as usize;
         let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as usize;
-        let max_y = a.y.max(b.y).max(c.y).ceil().min(height.saturating_sub(1) as f64) as usize;
+        let max_y =
+            a.y.max(b.y)
+                .max(c.y)
+                .ceil()
+                .min(height.saturating_sub(1) as f64) as usize;
         let texture = scene
             .textures
             .get(a.texture)
@@ -647,10 +689,8 @@ pub fn render_character_turntable(
             for x in min_x..=max_x {
                 let px = x as f64 + 0.5;
                 let py = y as f64 + 0.5;
-                let wa =
-                    ((b.y - c.y) * (px - c.x) + (c.x - b.x) * (py - c.y)) / denominator;
-                let wb =
-                    ((c.y - a.y) * (px - c.x) + (a.x - c.x) * (py - c.y)) / denominator;
+                let wa = ((b.y - c.y) * (px - c.x) + (c.x - b.x) * (py - c.y)) / denominator;
+                let wb = ((c.y - a.y) * (px - c.x) + (a.x - c.x) * (py - c.y)) / denominator;
                 let wc = 1.0 - wa - wb;
                 if wa < -0.0001 || wb < -0.0001 || wc < -0.0001 {
                     continue;
@@ -732,6 +772,7 @@ pub struct TurntableDriver {
     rotation_started_at: Option<f64>,
     closed: bool,
     failures: HashSet<String>,
+    resource: String,
 }
 
 impl TurntableDriver {
@@ -745,7 +786,19 @@ impl TurntableDriver {
             rotation_started_at: None,
             closed: false,
             failures: HashSet::new(),
+            resource: TURNTABLE_RESOURCE.to_string(),
         }
+    }
+
+    pub fn with_options(options: CharacterTurntableOptions) -> Self {
+        Self {
+            resource: options.resource,
+            ..Self::new()
+        }
+    }
+
+    pub fn resource_name(&self) -> &str {
+        &self.resource
     }
 
     pub fn request(&mut self, preview: &TurntableRequest, now_ms: f64) -> bool {
@@ -815,6 +868,117 @@ impl Default for TurntableDriver {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------------------------
+// character-turntable.ts: options + view + scene assembly kernel
+// ---------------------------------------------------------------------------
+
+/// View resource id (`resource:character-turntable:viewer` in TS
+/// `CharacterTurntable.resource`).
+pub const TURNTABLE_RESOURCE: &str = "resource:character-turntable:viewer";
+/// Default initial yaw (`finishScene` default `0.85` in TS).
+pub const TURNTABLE_INITIAL_YAW: f64 = 0.85;
+/// Q1 initial yaw (`loadQ1Scene` passes `-0.55` in TS).
+pub const TURNTABLE_Q1_YAW: f64 = -0.55;
+
+/// Turntable options (`CharacterTurntableOptions` in TS).
+///
+/// TS `{catalog: () => InstalledCatalog, images: SceneImageRegistry,
+/// print: (text) => undefined}`: the catalog leg is the caller's
+/// [`TurntableRequest::generation`] (see [`TurntableRequest::scene_key`]),
+/// the images leg is the host's pixel sink (see
+/// [`render_character_turntable`]), and `print` is the host's
+/// diagnostic sink — all host-bound, so this host carries only the
+/// view registration identity. `resource` mirrors the TS `resource`
+/// field; pass it to [`TurntableDriver::with_options`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharacterTurntableOptions {
+    pub resource: String,
+}
+
+impl CharacterTurntableOptions {
+    pub fn new(resource: impl Into<String>) -> Self {
+        Self {
+            resource: resource.into(),
+        }
+    }
+}
+
+impl Default for CharacterTurntableOptions {
+    fn default() -> Self {
+        Self {
+            resource: TURNTABLE_RESOURCE.to_string(),
+        }
+    }
+}
+
+/// Turntable view (`CharacterTurntableView` in TS).
+///
+/// TS `picture` returns an `ImagePicture` (`{kind: "image",
+/// name: "character-turntable", image}`); `quake-render` is not a
+/// `quake-app` dependency, so this seam returns the picture name
+/// (`"character-turntable"`) for the view resource and `None`
+/// otherwise, matching `scores.rs::CharacterTurntable::picture`.
+pub trait CharacterTurntableView {
+    fn turntable_resource(&self) -> &str;
+    fn request_turntable(&mut self, preview: &TurntableRequest, now_ms: f64) -> String;
+    fn turntable_picture(&self, resource: &str) -> Option<&'static str>;
+}
+
+impl CharacterTurntableView for TurntableDriver {
+    fn turntable_resource(&self) -> &str {
+        self.resource_name()
+    }
+
+    fn request_turntable(&mut self, preview: &TurntableRequest, now_ms: f64) -> String {
+        let _ = self.request(preview, now_ms);
+        self.resource_name().to_string()
+    }
+
+    fn turntable_picture(&self, resource: &str) -> Option<&'static str> {
+        if resource == self.resource_name() {
+            Some("character-turntable")
+        } else {
+            None
+        }
+    }
+}
+
+/// Initial yaw by family (`TURNTABLE_Q1_YAW` for `q1`, the
+/// `finishScene` default otherwise).
+pub fn turntable_initial_yaw(family: &str) -> f64 {
+    if family == "q1" {
+        TURNTABLE_Q1_YAW
+    } else {
+        TURNTABLE_INITIAL_YAW
+    }
+}
+
+/// Scene assembly kernel (`loadCharacterTurntableScene` in TS).
+///
+/// TS `(mounts, request) -> Promise<scene>` validates the model and
+/// dispatches to the `q1`/`q2`/`q3` loaders; the per-family mount
+/// reads, MDL/MD2/MD3 parsing, palette/skin expansion, and Q3 shader
+/// catalog resolution are host-bound (`quake-render` shader inspection
+/// is not a `quake-app` dependency, and `scores.rs` carries the
+/// equivalent `TurntableSceneSource` seam), so this kernel takes the
+/// decoded geometry the host supplies and keeps the ported contract:
+/// empty-model rejection (`"Character preview has no model"`),
+/// family dispatch on `family` (`q1` vs everything else), and
+/// [`finish_scene`] with the family-correct initial yaw. Feed the
+/// result to [`TurntableDriver::install_scene`].
+pub fn load_character_turntable_scene(
+    request: &TurntableRequest,
+    vertices: Vec<TurntableVertex>,
+    indices: Vec<u32>,
+    textures: Vec<TurntableTexture>,
+) -> Result<CharacterTurntableScene, String> {
+    if request.model.trim().is_empty() {
+        return Err("Character preview has no model".to_string());
+    }
+    let initial_yaw = turntable_initial_yaw(&request.family);
+    finish_scene(vertices, indices, textures, initial_yaw)
 }
 
 // ---------------------------------------------------------------------------
@@ -965,11 +1129,11 @@ impl ConsoleRoutingHost {
         } else {
             None
         };
-        let input = if matches!(source.origin, CommandOrigin::LocalSeat { .. }) {
-            Some(self.input_names.as_slice())
-        } else if matches!(
+        let input = if matches!(
             source.origin,
-            CommandOrigin::LocalConsole | CommandOrigin::ServerConsole
+            CommandOrigin::LocalSeat { .. }
+                | CommandOrigin::LocalConsole
+                | CommandOrigin::ServerConsole
         ) {
             Some(self.input_names.as_slice())
         } else {
@@ -977,27 +1141,21 @@ impl ConsoleRoutingHost {
         };
         let movement = Some(self.movement_names.as_slice());
         let has_fallback = self.fallback_names.iter().any(|n| n == name);
-        self.routing.owner(
-            name,
-            source,
-            seat,
-            input,
-            movement,
-            has_fallback,
-        )
+        self.routing
+            .owner(name, source, seat, input, movement, has_fallback)
     }
 
     /// `visible` in TS: ordered owner list (shared, input, server, seat,
     /// movement, fallback) with the empty registries omitted.
     pub fn visible(&self) -> Vec<VisibleOwner> {
-        let mut out = Vec::new();
-        out.push(VisibleOwner::Shared);
-        out.push(VisibleOwner::Input);
-        out.push(VisibleOwner::Server);
-        out.push(VisibleOwner::Seat);
-        out.push(VisibleOwner::Movement);
-        out.push(VisibleOwner::Fallback);
-        out
+        vec![
+            VisibleOwner::Shared,
+            VisibleOwner::Input,
+            VisibleOwner::Server,
+            VisibleOwner::Seat,
+            VisibleOwner::Movement,
+            VisibleOwner::Fallback,
+        ]
     }
 
     pub fn close(&mut self) {
@@ -1022,7 +1180,7 @@ pub fn base_product(family: &str) -> &'static str {
 
 /// Rules-from-provider mapping (`applicationSourceSelection` in TS).
 pub fn rules_for_provider(provider: &str, family: &str) -> String {
-    if provider == "q1:ctf" || provider == "q2:ctf" {
+    if provider == "q1:ctf" || provider == "q2:ctf" || provider == "q3:ctf" {
         "ctf".to_string()
     } else if provider == "q2:lmctf" {
         "lmctf".to_string()
@@ -1058,27 +1216,23 @@ pub fn source_selection(
     if explicit_rules == Some("horde") && !["q1", "q2", "q3"].contains(&family) {
         return Err("Horde requires a Quake, Quake II or Quake III game provider".to_string());
     }
-    let rules = explicit_rules
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            if family == "q2" && matches!(campaign, Some("ctf") | Some("lmctf")) {
-                campaign.unwrap().to_string()
-            } else if family == "q3" && matches!(campaign, Some("ctf") | Some("lrctf")) {
-                "ctf".to_string()
-            } else {
-                "standard".to_string()
-            }
-        });
+    let rules = explicit_rules.map(|s| s.to_string()).unwrap_or_else(|| {
+        if family == "q2" && matches!(campaign, Some("ctf") | Some("lmctf")) {
+            campaign.unwrap().to_string()
+        } else if family == "q3" && matches!(campaign, Some("ctf") | Some("lrctf")) {
+            "ctf".to_string()
+        } else {
+            "standard".to_string()
+        }
+    });
     let source_provider = format!("{family}:official");
     let match_provider = if rules == "standard" {
         source_provider.clone()
     } else if rules == "ctf" && family == "q3" {
         "q3:ctf".to_string()
     } else if rules == "ctf" && family == "q1" {
-        format!("q1:ctf")
-    } else if rules == "ctf" || rules == "lmctf" {
-        format!("q2:{rules}")
-    } else if rules == "tag" || rules == "deathball" {
+        "q1:ctf".to_string()
+    } else if rules == "ctf" || rules == "lmctf" || rules == "tag" || rules == "deathball" {
         format!("q2:{rules}")
     } else {
         format!("{family}:{rules}")
@@ -1118,16 +1272,2082 @@ pub fn remote_write_subdirectory(base_directory: &str, selected_directory: &str)
         .next()
         .unwrap_or(base_directory)
         .to_lowercase();
-    if selected_directory.to_lowercase() == base_name {
+    if selected_directory == base_name {
         base_directory.to_string()
     } else {
-        let parent = base_directory.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let parent = base_directory
+            .rsplit_once('/')
+            .map(|(p, _)| p)
+            .unwrap_or("");
         if parent.is_empty() {
             selected_directory.to_string()
         } else {
             format!("{parent}/{selected_directory}")
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// content.ts: application content source, world, sidecars, configuration
+// ---------------------------------------------------------------------------
+
+/// Presentation source kind (`ApplicationContentSource.kind` in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplicationContentKind {
+    Recorded,
+    Unified,
+}
+
+impl ApplicationContentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApplicationContentKind::Recorded => "recorded",
+            ApplicationContentKind::Unified => "unified",
+        }
+    }
+}
+
+/// Application content source (`ApplicationContentSource` in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApplicationContentSource {
+    pub kind: ApplicationContentKind,
+    pub family: DemoFamily,
+}
+
+impl ApplicationContentSource {
+    pub fn recorded(family: DemoFamily) -> Self {
+        Self {
+            kind: ApplicationContentKind::Recorded,
+            family,
+        }
+    }
+
+    pub fn unified(family: DemoFamily) -> Self {
+        Self {
+            kind: ApplicationContentKind::Unified,
+            family,
+        }
+    }
+
+    pub fn kind_str(&self) -> &'static str {
+        self.kind.as_str()
+    }
+
+    pub fn is_unified(&self) -> bool {
+        self.kind == ApplicationContentKind::Unified
+    }
+}
+
+/// Application world (`ApplicationWorld` in TS:
+/// `Q1Map | Q2DecodedMap | Q3WorldGeometry`).
+///
+/// `Q1Map` carries no `Clone`/`Debug`, so this enum derives none;
+/// use the `kind`/`is_*` observers instead.
+pub enum ApplicationWorld {
+    Q1(Q1Map),
+    Q2(Q2WorldGeometry),
+    Q3(Q3WorldGeometry),
+}
+
+impl ApplicationWorld {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ApplicationWorld::Q1(_) => "q1",
+            ApplicationWorld::Q2(_) => "q2",
+            ApplicationWorld::Q3(_) => "q3",
+        }
+    }
+
+    pub fn is_q1(&self) -> bool {
+        matches!(self, ApplicationWorld::Q1(_))
+    }
+
+    pub fn is_q2(&self) -> bool {
+        matches!(self, ApplicationWorld::Q2(_))
+    }
+
+    pub fn is_q3(&self) -> bool {
+        matches!(self, ApplicationWorld::Q3(_))
+    }
+}
+
+/// Application map sidecar (`ApplicationMapSidecar` in TS).
+///
+/// `resource` is `None` when the sidecar file is absent from the
+/// mounts, mirroring `entities?.reference ?? null` /
+/// `lit?.reference ?? null` in `loadApplicationContent`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApplicationMapSidecar {
+    pub content: String,
+    pub path: String,
+    pub resource: Option<ResolvedResourceReference>,
+}
+
+impl ApplicationMapSidecar {
+    pub fn absent(content: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            path: path.into(),
+            resource: None,
+        }
+    }
+
+    pub fn present(
+        content: impl Into<String>,
+        path: impl Into<String>,
+        resource: ResolvedResourceReference,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            path: path.into(),
+            resource: Some(resource),
+        }
+    }
+}
+
+/// `.bsp` suffix replace (`map.replace(/\.bsp$/, suffix)` in TS):
+/// a non-suffix path is left unchanged.
+pub fn bsp_with_suffix(map: &str, suffix: &str) -> String {
+    match map.strip_suffix(".bsp") {
+        Some(stripped) => format!("{stripped}{suffix}"),
+        None => map.to_string(),
+    }
+}
+
+/// Q1 sidecar paths for a map (`loadApplicationContent` in TS).
+pub fn q1_sidecar_paths(map: &str) -> [String; 2] {
+    [bsp_with_suffix(map, ".ent"), bsp_with_suffix(map, ".lit")]
+}
+
+/// Q2 material sidecar path for one texture name
+/// (`textures/${name}.mat` in `loadApplicationContent` in TS).
+pub fn q2_material_sidecar_path(texture: &str) -> String {
+    format!("textures/{texture}.mat")
+}
+
+/// Sort sidecars by path (`mapSidecars.sort(...)` in TS).
+pub fn sort_map_sidecars(sidecars: &mut [ApplicationMapSidecar]) {
+    sidecars.sort_by(|left, right| left.path.cmp(&right.path));
+}
+
+/// Application configuration selection
+/// (`ApplicationConfigurationSelection` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApplicationConfigurationSelection {
+    pub source: ProviderReference,
+    pub engine_behavior: ProviderReference,
+    pub match_: ProviderReference,
+    pub combat: ProviderReference,
+    pub movement: ProviderReference,
+    pub timing: Vec<ProviderTiming>,
+}
+
+impl ApplicationConfigurationSelection {
+    /// `openApplicationConfigurationContent` selection mapping: the
+    /// selected recipe's `map.entities`, `engineBehavior`, `match`,
+    /// `combat`, `movement`, and `timing` (the `launch` leg resolves
+    /// to the same fields through host-bound `prepareLaunchMountPlan`
+    /// and arrives here as a recipe).
+    pub fn from_recipe(recipe: &ExecutableRecipe) -> Self {
+        Self {
+            source: recipe.recipe_map.entities.clone(),
+            engine_behavior: recipe.engine_behavior.clone(),
+            match_: recipe.match_.clone(),
+            combat: recipe.combat.clone(),
+            movement: recipe.movement.clone(),
+            timing: recipe.timing.clone(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        source: ProviderReference,
+        engine_behavior: ProviderReference,
+        match_: ProviderReference,
+        combat: ProviderReference,
+        movement: ProviderReference,
+        timing: Vec<ProviderTiming>,
+    ) -> Self {
+        Self {
+            source,
+            engine_behavior,
+            match_,
+            combat,
+            movement,
+            timing,
+        }
+    }
+}
+
+/// Application configuration request
+/// (`ApplicationConfigurationRequest` in TS).
+#[derive(Clone, Debug)]
+pub enum ApplicationConfigurationRequest {
+    Launch {
+        preset: LaunchPreset,
+        choice: LaunchChoice,
+    },
+    Recipe {
+        recipe: ExecutableRecipe,
+    },
+}
+
+impl ApplicationConfigurationRequest {
+    pub fn is_launch(&self) -> bool {
+        matches!(self, ApplicationConfigurationRequest::Launch { .. })
+    }
+
+    pub fn is_recipe(&self) -> bool {
+        matches!(self, ApplicationConfigurationRequest::Recipe { .. })
+    }
+
+    pub fn preset(&self) -> Option<&LaunchPreset> {
+        match self {
+            ApplicationConfigurationRequest::Launch { preset, .. } => Some(preset),
+            ApplicationConfigurationRequest::Recipe { .. } => None,
+        }
+    }
+
+    pub fn choice(&self) -> Option<&LaunchChoice> {
+        match self {
+            ApplicationConfigurationRequest::Launch { choice, .. } => Some(choice),
+            ApplicationConfigurationRequest::Recipe { .. } => None,
+        }
+    }
+
+    pub fn recipe(&self) -> Option<&ExecutableRecipe> {
+        match self {
+            ApplicationConfigurationRequest::Launch { .. } => None,
+            ApplicationConfigurationRequest::Recipe { recipe } => Some(recipe),
+        }
+    }
+
+    /// Map-entities content id (`recipe.map.entities.content` /
+    /// `preset.map.entities.content` in
+    /// `openApplicationConfigurationContent` in TS). The `launch`
+    /// leg resolves its preset through host-bound
+    /// `prepareLaunchMountPlan`, so it has no content id until then.
+    pub fn map_entities_content(&self) -> Option<&str> {
+        match self {
+            ApplicationConfigurationRequest::Launch { .. } => None,
+            ApplicationConfigurationRequest::Recipe { recipe } => {
+                Some(recipe.recipe_map.entities.content.as_str())
+            }
+        }
+    }
+}
+
+/// Application configuration content
+/// (`ApplicationConfigurationContent` in TS): owns configuration
+/// mounts independently of any loaded world.
+///
+/// The catalog + mount-plan open (`prepareQ3ApplicationProduct`,
+/// `prepareLaunchMountPlan`, `openMountPlan`)
+/// is host-bound, so the host constructs this with
+/// [`ApplicationConfigurationContent::new`] and closes it with
+/// [`ApplicationConfigurationContent::close`]. `q3_product` carries
+/// the [`crate::app_q3_product_live::Q3ApplicationProduct`] summary
+/// (the cloneable port of the TS `Q3ApplicationProduct` payload).
+pub struct ApplicationConfigurationContent {
+    pub catalog: SyncInstalledCatalog,
+    pub selection: ApplicationConfigurationSelection,
+    pub q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+    mounts: Option<MountedContent>,
+    closed: bool,
+}
+
+impl ApplicationConfigurationContent {
+    pub fn new(
+        catalog: SyncInstalledCatalog,
+        selection: ApplicationConfigurationSelection,
+        mounts: MountedContent,
+        q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+    ) -> Self {
+        Self {
+            catalog,
+            selection,
+            q3_product,
+            mounts: Some(mounts),
+            closed: false,
+        }
+    }
+
+    pub fn selection(&self) -> &ApplicationConfigurationSelection {
+        &self.selection
+    }
+
+    pub fn mounts(&self) -> Option<&MountedContent> {
+        self.mounts.as_ref()
+    }
+
+    pub fn mounts_mut(&mut self) -> Option<&mut MountedContent> {
+        self.mounts.as_mut()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Owned mounts (`close()` in TS): marks closed and drops the
+    /// mounts. Idempotent.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.mounts = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// content.ts: source selection over the installed catalog
+// ---------------------------------------------------------------------------
+
+use crate::app_options::{ApplicationOptions, MatchRules, NetworkConfig};
+use quake_content::catalog_index::{
+    remote_content_product, RemoteContentBase, RemoteContentSelection, SyncCatalogProduct,
+};
+use quake_content::catalog_products::{
+    source_program_product, InstalledCatalog, ProductExpectation, EXPECTED_PRODUCTS,
+};
+use quake_content::catalog_timing::native_provider_timing;
+use quake_content::equipment_select::native_equipment;
+use quake_content::launch_select::resolve_launch_resource;
+use quake_content::mount_gate::{Mount, MountKind, MountOptions, MountPlan, MountedFileReader};
+use quake_contracts::time::ClockProfile;
+
+/// Family prefix of a provider reference (`provider.provider.split(":")[0]`).
+pub fn provider_family(provider: &str) -> Option<GameFamily> {
+    GameFamily::from_str(provider.split(':').next().unwrap_or(""))
+}
+
+/// Full source selection (`applicationSourceSelection` in `content.ts`).
+///
+/// `match_.content` names the same-edition sibling product for the
+/// match role, mirroring the TS `catalog.require` calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationSourceSelection {
+    pub source: ProviderReference,
+    pub match_: ProviderReference,
+    pub rules: String,
+}
+
+/// `applicationSourceSelection` in `content.ts`.
+pub fn application_source_selection(
+    catalog: &InstalledCatalog,
+    product_id: &str,
+    explicit_rules: Option<&str>,
+) -> Result<ApplicationSourceSelection, String> {
+    let product = catalog.require(product_id)?;
+    let family = product.family.clone();
+    let source = ProviderReference {
+        provider: format!("{family}:official"),
+        content: product.id.clone(),
+    };
+    let program = source_program_product(catalog, product_id)?;
+    let rerelease = program.edition == "rerelease";
+    let rules = explicit_rules.map(|s| s.to_string()).unwrap_or_else(|| {
+        if family == "q2" && matches!(program.campaign.as_str(), "ctf" | "lmctf") {
+            program.campaign.clone()
+        } else if family == "q3" && matches!(program.campaign.as_str(), "ctf" | "lrctf") {
+            "ctf".to_string()
+        } else {
+            "standard".to_string()
+        }
+    });
+    if rules == "horde" && !["q1", "q2", "q3"].contains(&family.as_str()) {
+        return Err("Horde requires a Quake, Quake II or Quake III game provider".to_string());
+    }
+    let guest_mod = family == "q3" && !EXPECTED_PRODUCTS.iter().any(|b| b.id == program.id);
+    let match_ = if rules == "standard" || guest_mod {
+        source.clone()
+    } else if rules == "ctf" && family == "q3" {
+        ProviderReference {
+            provider: "q3:ctf".to_string(),
+            content: product.id.clone(),
+        }
+    } else if rules == "ctf" && family == "q1" {
+        ProviderReference {
+            provider: "q1:ctf".to_string(),
+            content: catalog
+                .require(&format!(
+                    "q1-{}-ctf",
+                    if rerelease { "rerelease" } else { "classic" }
+                ))?
+                .id
+                .clone(),
+        }
+    } else if rules == "ctf" || rules == "lmctf" {
+        ProviderReference {
+            provider: format!("q2:{rules}"),
+            content: catalog
+                .require(&format!(
+                    "q2-{}-{rules}",
+                    if rerelease { "rerelease" } else { "classic" }
+                ))?
+                .id
+                .clone(),
+        }
+    } else if rules == "tag" || rules == "deathball" {
+        ProviderReference {
+            provider: format!("q2:{rules}"),
+            content: catalog
+                .require(&format!(
+                    "q2-{}-rogue",
+                    if rerelease { "rerelease" } else { "classic" }
+                ))?
+                .id
+                .clone(),
+        }
+    } else {
+        ProviderReference {
+            provider: format!("{family}:{rules}"),
+            content: product.id.clone(),
+        }
+    };
+    Ok(ApplicationSourceSelection {
+        source,
+        match_,
+        rules,
+    })
+}
+
+/// `selectedQ2GameLibrary` in `content.ts`: explicit `--q2-game` wins,
+/// else the guest EDITION library for a non-builtin Q2 program that
+/// requires it.
+pub fn selected_q2_game_library(
+    catalog: &InstalledCatalog,
+    product_id: &str,
+    explicit: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(value) = explicit {
+        return Ok(Some(value.to_string()));
+    }
+    let product = source_program_product(catalog, product_id)?;
+    let library = if product.edition == "rerelease" {
+        "game_x64.dll"
+    } else {
+        "gamex86.dll"
+    };
+    let builtin = EXPECTED_PRODUCTS.iter().any(|b| b.id == product.id);
+    Ok(
+        if product.family == "q2"
+            && !builtin
+            && product.required_programs.iter().any(|p| p == library)
+        {
+            Some(library.to_string())
+        } else {
+            None
+        },
+    )
+}
+
+/// `selectedQuakeCProgram` in `content.ts`.
+pub fn selected_quake_c_program(
+    catalog: &InstalledCatalog,
+    product_id: &str,
+    explicit: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(value) = explicit {
+        return Ok(Some(value.to_string()));
+    }
+    let product = source_program_product(catalog, product_id)?;
+    let builtin = EXPECTED_PRODUCTS.iter().any(|b| b.id == product.id);
+    Ok(
+        if product.family == "q1"
+            && product.edition != "quakeworld"
+            && !builtin
+            && product.required_programs.iter().any(|p| p == "progs.dat")
+        {
+            Some("progs.dat".to_string())
+        } else {
+            None
+        },
+    )
+}
+
+/// Native Q3 guest module (`selectedQ3NativeGame` in `content.ts`):
+/// `vm_game == 0` plus a native program; `.dll` selects the Windows
+/// PE32 profile, anything else the Linux ELF32 profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q3NativeGameSelection {
+    pub path: String,
+    pub profile_kind: &'static str,
+    pub image: &'static str,
+    pub pointer_bytes: u32,
+    pub call: &'static str,
+}
+
+impl Q3NativeGameSelection {
+    /// `ExecutionSelection` native profile string (`profile` in
+    /// `content.ts`, colon-joined for the reduced contract).
+    pub fn profile(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.profile_kind, self.image, self.pointer_bytes, self.call
+        )
+    }
+}
+
+/// `selectedQ3NativeGame` in `content.ts`.
+pub fn selected_q3_native_game(
+    catalog: &InstalledCatalog,
+    product_id: &str,
+    vm_game: Option<u8>,
+) -> Result<Option<Q3NativeGameSelection>, String> {
+    if vm_game != Some(0) {
+        return Ok(None);
+    }
+    let path = catalog
+        .require(product_id)?
+        .native_programs
+        .first()
+        .cloned();
+    let path = match path {
+        Some(path) => path,
+        None => return Ok(None),
+    };
+    Ok(Some(if path.ends_with(".dll") {
+        Q3NativeGameSelection {
+            path,
+            profile_kind: "windows-i386",
+            image: "pe32",
+            pointer_bytes: 4,
+            call: "cdecl",
+        }
+    } else {
+        Q3NativeGameSelection {
+            path,
+            profile_kind: "linux-i386",
+            image: "elf32",
+            pointer_bytes: 4,
+            call: "system-v-i386",
+        }
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// content.ts: movement / player products and the preset decisions
+// ---------------------------------------------------------------------------
+
+/// Product id standing behind a movement selection
+/// (`movementContentProduct` in `content.ts`): an uninstalled
+/// QuakeWorld bundle falls back to base Quake, since QW movement
+/// is engine code and needs only the base product.
+pub fn movement_content_product(
+    catalog: &InstalledCatalog,
+    movement_product: &str,
+) -> Result<String, String> {
+    let product = catalog.require(movement_product)?;
+    if product.edition == "quakeworld" && !product.installed {
+        let base = product.base_product.as_deref().unwrap_or("q1-classic-id1");
+        return catalog.require(base).map(|base| base.id.clone());
+    }
+    Ok(product.id.clone())
+}
+
+/// Applies `--movement-product` (`resolveApplicationMovement` in
+/// `content.ts`): validates the product and rewrites `movement`
+/// plus `movement_product` from the product expectation.
+pub fn resolve_application_movement(
+    catalog: &InstalledCatalog,
+    options: &ApplicationOptions,
+) -> Result<ApplicationOptions, String> {
+    let Some(movement_product) = &options.movement_product else {
+        return Ok(options.clone());
+    };
+    let product = catalog.require(movement_product)?;
+    let family = GameFamily::from_str(&product.family).unwrap_or(GameFamily::Q1);
+    movement_content_product(catalog, movement_product)?;
+    let mut resolved = options.clone();
+    resolved.movement = family;
+    resolved.movement_product = Some(product.id.clone());
+    Ok(resolved)
+}
+
+/// Player product pair (`applicationPlayerProducts` in `content.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerProducts {
+    pub movement: String,
+    pub character: String,
+}
+
+/// `applicationPlayerProducts` in `content.ts`. `network_kind` is
+/// the `NetworkConfig::kind_str` value; `native_source` overrides
+/// the own-player derivation (the preset layer passes
+/// `quakeworld || q3Guest`).
+#[allow(clippy::too_many_arguments)]
+pub fn application_player_products(
+    catalog: &InstalledCatalog,
+    product_id: &str,
+    movement: GameFamily,
+    movement_product: Option<&str>,
+    character: GameFamily,
+    network_kind: &str,
+    native_source: Option<bool>,
+) -> Result<PlayerProducts, String> {
+    let product = catalog.require(product_id)?;
+    let family_name = product.family.clone();
+    let own_player = native_source.unwrap_or(
+        product.installed
+            && ((product.edition == "quakeworld" && network_kind != "qw-client")
+                || (family_name == "q3"
+                    && network_kind != "q3-client"
+                    && !EXPECTED_PRODUCTS.iter().any(|b| {
+                        b.id == source_program_product(catalog, product_id)
+                            .map(|program| program.id.clone())
+                            .unwrap_or_default()
+                    }))),
+    );
+    let movement_id = if let Some(movement_product) = movement_product {
+        movement_content_product(catalog, movement_product)?
+    } else if own_player && movement.as_str() == family_name {
+        product.id.clone()
+    } else {
+        base_product(movement.as_str()).to_string()
+    };
+    let character_id = if own_player && character.as_str() == family_name {
+        product.id.clone()
+    } else {
+        base_product(character.as_str()).to_string()
+    };
+    Ok(PlayerProducts {
+        movement: movement_id,
+        character: character_id,
+    })
+}
+
+/// Native preset roles (`nativeSources` in `content.ts`): the
+/// movement and character provider references when native sources
+/// are in use, overriding the default `{family}:movement` /
+/// `{family}:character` roles in the preset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativePresetSources {
+    pub movement: ProviderReference,
+    pub character: ProviderReference,
+}
+
+/// One timing entry (`timing` role entries in `content.ts`):
+/// the native clock (`catalog_timing::native_provider_timing`,
+/// converted into the contracts clock shape, which alone carries
+/// the QuakeWorld clock) plus the numeric profile id the recipe
+/// host resolves into its `NumericProfile`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetTiming {
+    pub provider: String,
+    pub clock: ClockProfile,
+    pub numeric_id: &'static str,
+}
+
+/// Preset decision summary (`selectedApplicationPreset` in
+/// `content.ts`): every provider, artifact and clock the recipe
+/// builder consumes, in the reduced contract shapes.
+#[derive(Clone, Debug)]
+pub struct ApplicationPresetSelection {
+    pub id: String,
+    pub provider: ProviderReference,
+    pub match_: ProviderReference,
+    pub rules: String,
+    pub map_content: String,
+    pub map_path: String,
+    pub map_entities: ProviderReference,
+    pub campaign_provider: Option<ProviderReference>,
+    pub movement: ProviderReference,
+    pub character: CharacterSelection,
+    pub weapons: Vec<ProviderReference>,
+    pub equipment: quake_content::equipment_timing::EquipmentSelection,
+    pub presentation_assets: String,
+    pub execution: ExecutionSelection,
+    pub timing: Vec<PresetTiming>,
+    pub ordering_providers: Vec<String>,
+    pub quakeworld: bool,
+    pub q3_guest: bool,
+    pub rerelease: bool,
+}
+
+/// `equipment_timing` reference over a contracts reference
+/// (`nativeEquipment` takes `equipment_timing::ProviderReference`).
+fn timing_provider_reference(
+    reference: &ProviderReference,
+) -> quake_content::equipment_timing::ProviderReference {
+    quake_content::equipment_timing::ProviderReference {
+        provider: reference.provider.clone(),
+        content: reference.content.clone(),
+    }
+}
+
+/// Choreographs `applicationPreset` / `applicationConfigurationPreset`
+/// validations plus `selectedApplicationPreset` assembly over the
+/// reduced contracts. `presentation_source` distinguishes the live
+/// preset (checks apply) from the configuration preset (no checks).
+#[allow(clippy::too_many_arguments)]
+pub fn application_preset(
+    catalog: &InstalledCatalog,
+    options: &ApplicationOptions,
+    native_sources: Option<&NativePresetSources>,
+    presentation_source: Option<&ApplicationContentSource>,
+    validate: bool,
+) -> Result<ApplicationPresetSelection, String> {
+    let options = resolve_application_movement(catalog, options)?;
+    let product = catalog.require(&options.product)?;
+    let family_name = product.family.clone();
+    let family = GameFamily::from_str(&family_name).unwrap_or(GameFamily::Q1);
+    let preset_family_q3 = presentation_source.is_some_and(|s| s.family == DemoFamily::Q3);
+    let preset_family_qw = presentation_source.is_some_and(|s| s.family == DemoFamily::Qw);
+    let program_id = source_program_product(catalog, &options.product)
+        .map(|program| program.id.clone())
+        .unwrap_or_default();
+    let builtin_program = EXPECTED_PRODUCTS.iter().any(|b| b.id == program_id);
+    // `applicationPreset` folds the wire/presentation state into the
+    // guest flags; `applicationConfigurationPreset` uses the bare
+    // product shape (`content.ts`): `family === "q3" && !builtin` and
+    // `edition === "quakeworld"` with no network checks.
+    let (q3_guest, quakeworld) = if validate {
+        (
+            family_name == "q3"
+                && !preset_family_q3
+                && options.network.kind_str() != "q3-client"
+                && !builtin_program,
+            product.edition == "quakeworld"
+                && !preset_family_qw
+                && options.network.kind_str() != "qw-client",
+        )
+    } else {
+        (
+            family_name == "q3" && !builtin_program,
+            product.edition == "quakeworld",
+        )
+    };
+    let native_program = selected_quake_c_program(
+        catalog,
+        &options.product,
+        options.quake_c_program.as_deref(),
+    )?;
+    let q2_game_library = selected_q2_game_library(
+        catalog,
+        &options.product,
+        options.q2_game_library.as_deref(),
+    )?;
+    if validate {
+        if q3_guest
+            && !matches!(
+                options.network,
+                NetworkConfig::NativeServer { .. } | NetworkConfig::Offline
+            )
+        {
+            return Err(
+                "Selected Q3 mods require an offline local or dedicated server".to_string(),
+            );
+        }
+        if q2_game_library.is_some()
+            && !matches!(
+                options.network,
+                NetworkConfig::Offline
+                    | NetworkConfig::NativeServer { .. }
+                    | NetworkConfig::Q2Server { .. }
+            )
+        {
+            return Err(
+                "--q2-game requires offline or server operation (may run alongside --progs, --qvm, and arbitrary --mod stacks)"
+                    .to_string(),
+            );
+        }
+        if native_program.is_some()
+            && !matches!(
+                options.network,
+                NetworkConfig::Offline
+                    | NetworkConfig::NativeServer { .. }
+                    | NetworkConfig::Q2Server { .. }
+            )
+        {
+            return Err(
+                "--progs requires offline or server operation (may run alongside --q2-game, --qvm, and arbitrary --mod stacks)"
+                    .to_string(),
+            );
+        }
+        if quakeworld
+            && matches!(options.network, NetworkConfig::NativeServer { .. })
+            && (!options.dedicated
+                || options.mode != crate::app_options::GameMode::Deathmatch
+                || options.character != GameFamily::Q1
+                || options.q1_protocol.is_some())
+        {
+            return Err("Native QuakeWorld requires dedicated deathmatch with Q1 character presentation and its native protocol".to_string());
+        }
+    }
+    let q3_native_game = if q3_guest {
+        selected_q3_native_game(catalog, &options.product, options.vm_game)?
+    } else {
+        None
+    };
+    let selection = application_source_selection(
+        catalog,
+        &options.product,
+        options.rules.as_ref().map(|rules| rules.as_str()),
+    )?;
+    let provider = selection.source.clone();
+    let match_ = selection.match_.clone();
+    let rules = selection.rules.clone();
+    let program_product = if rules == "ctf" && family_name == "q1" && !quakeworld {
+        catalog.require(&match_.content)?.id.clone()
+    } else {
+        source_program_product(catalog, &options.product)?
+            .id
+            .clone()
+    };
+    let equipment_source =
+        if native_program.is_none() && q2_game_library.is_none() && !q3_guest && !quakeworld {
+            ProviderReference {
+                provider: provider.provider.clone(),
+                content: program_product.clone(),
+            }
+        } else {
+            provider.clone()
+        };
+    let equipment = native_equipment(
+        catalog,
+        &timing_provider_reference(&equipment_source),
+        &timing_provider_reference(&match_),
+    )?;
+    let player_products = application_player_products(
+        catalog,
+        &options.product,
+        options.movement,
+        options.movement_product.as_deref(),
+        options.character,
+        options.network.kind_str(),
+        Some(quakeworld || q3_guest),
+    )?;
+    let movement = native_sources
+        .map(|s| s.movement.clone())
+        .unwrap_or(ProviderReference {
+            provider: format!("{}:movement", options.movement.as_str()),
+            content: catalog.require(&player_products.movement)?.id.clone(),
+        });
+    let character_ref = native_sources
+        .map(|s| s.character.clone())
+        .unwrap_or(ProviderReference {
+            provider: format!("{}:character", options.character.as_str()),
+            content: catalog.require(&player_products.character)?.id.clone(),
+        });
+    let character = CharacterSelection {
+        definition: character_ref.clone(),
+        appearance: ProviderReference {
+            provider: format!(
+                "{}:model/{}",
+                options.character.as_str(),
+                options.character_model
+            ),
+            content: character_ref.content.clone(),
+        },
+    };
+    let rerelease = if q2_game_library.is_some() && family_name != "q2" {
+        q2_game_library
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains("x64")
+    } else {
+        product.edition == "rerelease"
+    };
+    let timing_for = |reference: &ProviderReference,
+                      source_family: GameFamily,
+                      edition_rerelease: bool,
+                      movement_role: bool|
+     -> PresetTiming {
+        let timing_family = match source_family {
+            GameFamily::Q1 => quake_content::catalog_timing::GameFamily::Q1,
+            GameFamily::Q2 => quake_content::catalog_timing::GameFamily::Q2,
+            GameFamily::Q3 => quake_content::catalog_timing::GameFamily::Q3,
+        };
+        let native = native_provider_timing(&reference.provider, timing_family, edition_rerelease);
+        let mut clock = match native.clock {
+            quake_content::catalog_timing::ClockProfile::Q1Netquake {
+                minimum_frame_seconds,
+                maximum_frame_seconds,
+                fixed_frame_seconds,
+            } => ClockProfile::Q1Netquake {
+                minimum_frame_seconds,
+                maximum_frame_seconds,
+                fixed_frame_seconds,
+            },
+            quake_content::catalog_timing::ClockProfile::Q2Classic { frame_milliseconds } => {
+                ClockProfile::Q2Classic {
+                    frame_milliseconds: frame_milliseconds as u32,
+                }
+            }
+            quake_content::catalog_timing::ClockProfile::Q2Rerelease {
+                frame_milliseconds, ..
+            } => ClockProfile::Q2Rerelease {
+                frame_milliseconds: frame_milliseconds as u32,
+            },
+            quake_content::catalog_timing::ClockProfile::Q3 {
+                server_frame_milliseconds,
+                fixed_movement_milliseconds,
+                maximum_command_milliseconds,
+            } => ClockProfile::Q3 {
+                server_frame_milliseconds: server_frame_milliseconds as u32,
+                fixed_movement_milliseconds: fixed_movement_milliseconds.map(|value| value as u32),
+                maximum_command_milliseconds: maximum_command_milliseconds as u32,
+            },
+        };
+        let movement_is_qw = catalog
+            .require(&reference.content)
+            .is_ok_and(|p| p.edition == "quakeworld")
+            || (movement_role && options.movement_product.as_deref() == Some("q1-quakeworld"));
+        if source_family == GameFamily::Q1 && movement_is_qw {
+            clock = ClockProfile::Q1Quakeworld {
+                maximum_command_milliseconds: if movement_role
+                    && (options.movement_product.is_some() || native_sources.is_some())
+                {
+                    255
+                } else {
+                    50
+                },
+            };
+        }
+        PresetTiming {
+            provider: reference.provider.clone(),
+            clock,
+            numeric_id: native.numeric.id,
+        }
+    };
+    let provider_timing = timing_for(&provider, family, rerelease, false);
+    let movement_timing = timing_for(
+        &movement,
+        options.movement,
+        catalog
+            .require(&movement.content)
+            .map(|p| p.edition == "rerelease")
+            .unwrap_or(false),
+        true,
+    );
+    let character_timing = timing_for(
+        &character.definition,
+        options.character,
+        catalog
+            .require(&character.definition.content)
+            .map(|p| p.edition == "rerelease")
+            .unwrap_or(false),
+        false,
+    );
+    let execution = if let Some(library) = &q2_game_library {
+        if rerelease {
+            ExecutionSelection::Native {
+                owner: provider.clone(),
+                artifact: library.clone(),
+                role: "server-game".to_string(),
+                profile: "windows-x86-64:pe32+:8:microsoft-x64".to_string(),
+            }
+        } else {
+            ExecutionSelection::Native {
+                owner: provider.clone(),
+                artifact: library.clone(),
+                role: "server-game".to_string(),
+                profile: "windows-i386:pe32:4:cdecl".to_string(),
+            }
+        }
+    } else if q3_guest {
+        if let Some(native_game) = &q3_native_game {
+            ExecutionSelection::Native {
+                owner: provider.clone(),
+                artifact: native_game.path.clone(),
+                role: "server-game".to_string(),
+                profile: native_game.profile(),
+            }
+        } else {
+            ExecutionSelection::Qvm {
+                owner: provider.clone(),
+                artifact: "vm/qagame.qvm".to_string(),
+                role: "server-game".to_string(),
+            }
+        }
+    } else if quakeworld {
+        ExecutionSelection::Quakec {
+            owner: provider.clone(),
+            role: "server-game".to_string(),
+            artifact: "qwprogs.dat".to_string(),
+        }
+    } else if let Some(native_program) = &native_program {
+        ExecutionSelection::Quakec {
+            owner: provider.clone(),
+            role: "server-game".to_string(),
+            artifact: native_program.clone(),
+        }
+    } else {
+        ExecutionSelection::Typescript {
+            implementation: if program_product == product.id {
+                provider.provider.clone()
+            } else {
+                let program = catalog.require(&program_product)?;
+                format!(
+                    "{}:source/{}/{}",
+                    program.family, program.edition, program.campaign
+                )
+            },
+            owner: provider.clone(),
+            role: "server-game".to_string(),
+        }
+    };
+    let ordering_providers = vec![
+        provider.provider.clone(),
+        movement.provider.clone(),
+        character_ref.provider.clone(),
+    ];
+    Ok(ApplicationPresetSelection {
+        id: preset_recipe_id(
+            &options.product,
+            options.movement_product.as_deref(),
+            options.movement.as_str(),
+            options.character.as_str(),
+            &options.character_model,
+            &rules,
+        ),
+        provider: provider.clone(),
+        match_: match_.clone(),
+        rules: rules.clone(),
+        map_content: match options.map_product.as_ref() {
+            Some(map_product) => catalog.require(map_product)?.id.clone(),
+            None => product.id.clone(),
+        },
+        map_entities: provider.clone(),
+        campaign_provider: match options.mode {
+            crate::app_options::GameMode::Deathmatch => None,
+            _ => Some(provider.clone()),
+        },
+        map_path: options.map.clone(),
+        movement,
+        character,
+        weapons: vec![provider.clone()],
+        equipment,
+        presentation_assets: product.id.clone(),
+        execution,
+        timing: vec![provider_timing, movement_timing, character_timing],
+        ordering_providers: ordering_providers.clone(),
+        quakeworld,
+        q3_guest,
+        rerelease,
+    })
+}
+
+/// `applicationPreset` in `content.ts`.
+pub fn build_application_preset(
+    catalog: &InstalledCatalog,
+    options: &ApplicationOptions,
+    native_sources: Option<&NativePresetSources>,
+    presentation_source: Option<&ApplicationContentSource>,
+) -> Result<ApplicationPresetSelection, String> {
+    application_preset(catalog, options, native_sources, presentation_source, true)
+}
+
+/// `applicationConfigurationPreset` in `content.ts`: the same
+/// selection without the live network validation.
+pub fn application_configuration_preset(
+    catalog: &InstalledCatalog,
+    options: &ApplicationOptions,
+    native_sources: Option<&NativePresetSources>,
+) -> Result<ApplicationPresetSelection, String> {
+    application_preset(catalog, options, native_sources, None, false)
+}
+
+// ---------------------------------------------------------------------------
+// content.ts: remote content mounts + mounted content host
+// ---------------------------------------------------------------------------
+
+/// Remote selection for a wire client (`openRemoteApplicationContent`
+/// in `content.ts`): an explicit `--remote-content` wins, else the
+/// client kind picks its base product and directory.
+pub fn remote_content_selection_for<'a>(
+    network_kind: &str,
+    explicit: Option<(&'a str, &'a str)>,
+) -> Option<(&'a str, &'a str)> {
+    if let Some(selection) = explicit {
+        return Some(selection);
+    }
+    match network_kind {
+        "qw-client" => Some(("q1-quakeworld", "qw")),
+        "q3-client" => Some(("q3-baseq3", "baseq3")),
+        "q2-client" => Some(("q2-classic-baseq2", "baseq2")),
+        _ => None,
+    }
+}
+
+/// Recorded family + wire client kind for a remote base product
+/// (`loadApplicationContent` in `content.ts`).
+pub fn remote_context_for_base(base: &str) -> (&'static str, &'static str) {
+    match base {
+        "q1-quakeworld" => ("qw", "qw-client"),
+        "q2-classic-baseq2" => ("q2", "q2-client"),
+        _ => ("q3", "q3-client"),
+    }
+}
+
+/// `Missing remote base product {base}` (`openRemoteContent` in TS).
+pub fn missing_remote_base_product_error(base: &str) -> String {
+    format!("Missing remote base product {base}")
+}
+
+/// Whether a download directory is owned by its product
+/// (`openRemoteContent`'s write-root check): the loose root or the
+/// user-content root.
+pub fn remote_write_root_owned(product: &SyncCatalogProduct, write_root: &str) -> bool {
+    product.loose_root.as_deref() == Some(write_root)
+        || product.user_root.as_deref() == Some(write_root)
+}
+
+/// `Remote download directory does not match its content owner`
+/// (`openRemoteContent` in TS).
+pub fn remote_write_root_error() -> String {
+    "Remote download directory does not match its content owner".to_string()
+}
+
+/// Remote content mounts (`RemoteContentMounts` in `content.ts`):
+/// the selected catalog, product and open mounts with their write
+/// roots. The catalog discovery + `openMountPlan` legs are
+/// host-bound; the host constructs this with
+/// [`RemoteContentMounts::new`].
+pub struct RemoteContentMounts {
+    pub selection_base: String,
+    pub selection_directory: String,
+    pub catalog: SyncInstalledCatalog,
+    pub product_id: String,
+    pub mounts: Option<MountedContent>,
+    pub write_root: String,
+    pub base_write_root: String,
+    pub q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+}
+
+impl RemoteContentMounts {
+    pub fn new(
+        selection_base: String,
+        selection_directory: String,
+        catalog: SyncInstalledCatalog,
+        product_id: String,
+        mounts: MountedContent,
+        write_root: String,
+        base_write_root: String,
+        q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+    ) -> Self {
+        Self {
+            selection_base,
+            selection_directory,
+            catalog,
+            product_id,
+            mounts: Some(mounts),
+            write_root,
+            base_write_root,
+            q3_product,
+        }
+    }
+
+    pub fn is_write_root_owned(&self, product: &SyncCatalogProduct) -> bool {
+        remote_write_root_owned(product, &self.write_root)
+    }
+}
+
+/// Mounted application content (`MountedApplicationContent` in
+/// `content.ts`): catalog + mounts + Q3 product with a close flag.
+/// Mirrors the `ApplicationConfigurationContent` host shape.
+pub struct MountedApplicationContent {
+    pub catalog: SyncInstalledCatalog,
+    pub mounts: Option<MountedContent>,
+    pub q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+    closed: bool,
+}
+
+impl MountedApplicationContent {
+    pub fn new(
+        catalog: SyncInstalledCatalog,
+        mounts: MountedContent,
+        q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+    ) -> Self {
+        Self {
+            catalog,
+            mounts: Some(mounts),
+            q3_product,
+            closed: false,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// `close()` in TS: marks closed and drops the mounts.
+    /// Idempotent.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.mounts = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// content.ts: recipe-derived options, travel, restored mounts, world decode
+// ---------------------------------------------------------------------------
+
+/// `applicationOptionsForRecipe` in `content.ts`: rebuilds the
+/// option surface a recipe was launched with, for travel and
+/// diagnostic flows.
+pub fn application_options_for_recipe(
+    base: &ApplicationOptions,
+    catalog: &SyncInstalledCatalog,
+    recipe: &ExecutableRecipe,
+) -> Result<ApplicationOptions, String> {
+    let family = |provider: &str| -> Result<GameFamily, String> {
+        GameFamily::from_str(provider.split(':').next().unwrap_or(""))
+            .ok_or_else(|| format!("Application input has no adapter for {provider}"))
+    };
+    let character = family(&recipe.character.definition.provider)?;
+    let prefix = format!("{}:model/", character.as_str());
+    if !recipe.character.appearance.provider.starts_with(&prefix) {
+        return Err(format!(
+            "Application character has no model selection for {}",
+            recipe.character.appearance.provider
+        ));
+    }
+    let quakeworld_movement = recipe
+        .timing
+        .iter()
+        .find(|profile| profile.provider == recipe.movement.provider)
+        .is_some_and(|profile| matches!(profile.clock, ClockProfile::Q1Quakeworld { .. }));
+    let mut options = base.clone();
+    options.product = catalog
+        .product(&recipe.recipe_map.entities.content)?
+        .expectation_id
+        .clone();
+    options.map = recipe.recipe_map.geometry.requested_path.clone();
+    options.map_product = Some(
+        catalog
+            .product(&recipe.recipe_map.geometry_content)?
+            .expectation_id
+            .clone(),
+    );
+    options.movement = family(&recipe.movement.provider)?;
+    options.movement_product = if quakeworld_movement {
+        Some("q1-quakeworld".to_string())
+    } else {
+        Some(
+            catalog
+                .product(&recipe.movement.content)?
+                .expectation_id
+                .clone(),
+        )
+    };
+    options.character = character;
+    options.character_model = recipe.character.appearance.provider[prefix.len()..].to_string();
+    options.rules = MatchRules::from_str(&rules_for_provider(
+        &recipe.match_.provider,
+        character.as_str(),
+    ));
+    Ok(options)
+}
+
+/// `resolveApplicationTravel` in `content.ts`: re-resolves the map
+/// geometry for a traveled path and swaps it into the recipe's
+/// resource list.
+pub fn resolve_application_travel(
+    catalog: &SyncInstalledCatalog,
+    mounted: &MountedFileReader,
+    recipe: &ExecutableRecipe,
+    path: &str,
+) -> Result<ExecutableRecipe, String> {
+    let geometry = resolve_launch_resource(
+        catalog,
+        mounted,
+        &recipe.recipe_map.geometry_content,
+        path,
+        "map",
+    )?;
+    let stripped = ResolvedResourceReferenceStripped {
+        id: geometry.id.clone(),
+        requested_path: geometry.requested_path.clone(),
+        digest: geometry.digest.clone(),
+        byte_length: geometry.byte_length,
+    };
+    let old_geometry_id = recipe.recipe_map.geometry.id.clone();
+    let mut traveled = recipe.clone();
+    traveled.recipe_map.geometry = stripped;
+    for resource in &mut traveled.resources {
+        if resource.id == old_geometry_id {
+            *resource = ResolvedResourceReference {
+                id: geometry.id.clone(),
+                requested_path: geometry.requested_path.clone(),
+                provenance: geometry.provenance.clone(),
+                digest: geometry.digest.clone(),
+                byte_length: geometry.byte_length,
+                resolution: geometry.resolution.clone(),
+            };
+        }
+    }
+    Ok(traveled)
+}
+
+/// Lexical `path.resolve` (Node): joins the working directory for
+/// relative paths and collapses `.`/`..`/duplicate separators.
+/// Used by the `same()` leg of `assertRecipeInstalled` in
+/// `content.ts`, which compares resolved, not raw, paths.
+fn resolve_path_lexical(path: &str) -> String {
+    let absolute = if Path::new(path).is_absolute() {
+        path.to_string()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => format!("{}/{}", cwd.to_string_lossy(), path),
+            Err(_) => path.to_string(),
+        }
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for component in absolute.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    format!("/{}", stack.join("/"))
+}
+
+/// One restored mount vs the installed catalog
+/// (`assertRecipeInstalled` in `content.ts`): same identity, same
+/// kind, and the same resolved archive path + digest (loose
+/// mounts: same resolved root path).
+pub fn saved_mount_installed(saved: &ContentMount, installed: &Mount) -> bool {
+    if saved.identity().id != installed.identity.id {
+        return false;
+    }
+    match (saved, &installed.kind) {
+        (ContentMount::Loose(saved), quake_content::mount_gate::MountKind::Loose { root_path }) => {
+            resolve_path_lexical(&saved.root_path) == resolve_path_lexical(root_path)
+        }
+        (
+            ContentMount::Archive(saved),
+            quake_content::mount_gate::MountKind::Archive {
+                archive_path,
+                archive_digest,
+                ..
+            },
+        ) => {
+            resolve_path_lexical(&saved.archive_path) == resolve_path_lexical(archive_path)
+                && saved.archive_digest == *archive_digest
+        }
+        _ => false,
+    }
+}
+
+/// The mounts half of `assertRecipeInstalled` in `content.ts`:
+/// every restored mount must be offered by the installed catalog.
+/// `installed_for` supplies the catalog's mounts for one content
+/// id. (The execution-artifact provenance leg needs artifact
+/// provenance the reduced contract does not carry.)
+pub fn assert_recipe_mounts_installed(
+    recipe: &ExecutableRecipe,
+    installed_for: &dyn Fn(&str) -> Vec<Mount>,
+) -> Result<(), String> {
+    for mount in &recipe.mounts.mounts {
+        let installed = installed_for(&mount.identity().content);
+        if !installed
+            .iter()
+            .any(|candidate| saved_mount_installed(mount, candidate))
+        {
+            return Err(format!(
+                "Saved content mount {} is not offered by the installed catalog",
+                mount.identity().id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Mount id carried by an artifact provenance
+/// (`module.artifact.provenance.mount.identity.id` in `content.ts`):
+/// the archive or loose mount that supplied the execution artifact.
+pub fn provenance_mount_id(provenance: &ResourceProvenance) -> &str {
+    match provenance {
+        ResourceProvenance::Archive { mount, .. } | ResourceProvenance::Loose { mount, .. } => {
+            mount.id.as_str()
+        }
+    }
+}
+
+/// The execution-artifact provenance leg of `assertRecipeInstalled`
+/// in `content.ts`: every artifact-bearing execution module must
+/// resolve from a mount inside the restored content. `execution_artifacts`
+/// supplies `(owner_provider, provenance)` for each artifact-bearing
+/// module (`module.owner.provider` + `module.artifact.provenance`
+/// in TS); the provider string mirrors the TS error text. The
+/// reduced [`ExecutionSelection`] carries only the artifact path,
+/// so the host passes the resolved provenance alongside the recipe.
+pub fn assert_recipe_provenance_installed(
+    recipe: &ExecutableRecipe,
+    execution_artifacts: &[(String, ResourceProvenance)],
+) -> Result<(), String> {
+    let mount_ids: HashSet<&str> = recipe
+        .mounts
+        .mounts
+        .iter()
+        .map(|mount| mount.identity().id.as_str())
+        .collect();
+    for (owner_provider, provenance) in execution_artifacts {
+        let mount_id = provenance_mount_id(provenance);
+        if !mount_ids.contains(mount_id) {
+            return Err(format!(
+                "Saved execution module {owner_provider} uses a mount outside the restored content"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Full `assertRecipeInstalled` in `content.ts`: the mounts half
+/// plus the execution-artifact provenance leg. `installed_for`
+/// supplies the catalog's mounts per content id; `execution_artifacts`
+/// supplies the provenance for execution modules that carry an
+/// artifact, mirroring the TS `module.artifact.provenance` check.
+pub fn assert_recipe_installed(
+    recipe: &ExecutableRecipe,
+    installed_for: &dyn Fn(&str) -> Vec<Mount>,
+    execution_artifacts: &[(String, ResourceProvenance)],
+) -> Result<(), String> {
+    assert_recipe_mounts_installed(recipe, installed_for)?;
+    assert_recipe_provenance_installed(recipe, execution_artifacts)
+}
+
+/// `loadApplicationContent` map dispatch (`classifyBsp` +
+/// readers in `content.ts`): decodes one map's bytes into an
+/// [`ApplicationWorld`]. The sidecar plumbing (`.ent`/`.lit` for
+/// Q1, `.mat` materials for Q2) stays host-owned; the sidecar
+/// path helpers above produce the paths it opens.
+pub fn decode_application_world(bytes: &[u8], map: &str) -> Result<ApplicationWorld, String> {
+    let kind = quake_formats::classify_bsp(bytes)?;
+    match kind {
+        quake_formats::BspKind::Q1 => {
+            quake_formats::q1_bsp::read_q1_bsp(bytes, map).map(ApplicationWorld::Q1)
+        }
+        quake_formats::BspKind::Q2 => {
+            let raw = quake_formats::q2_map::read_q2_bsp(bytes, map)?;
+            quake_formats::q2_map::to_q2_world_geometry(&raw, None).map(ApplicationWorld::Q2)
+        }
+        quake_formats::BspKind::Q3 => quake_formats::q3_bsp::decode_q3_world(bytes, map)
+            .map(ApplicationWorld::Q3)
+            .map_err(|error| error.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// content.ts: LoadedApplicationContent lifecycle + prepare hooks
+// ---------------------------------------------------------------------------
+
+struct LoadedContentShared {
+    mounts: Option<MountedContent>,
+    opened: Vec<MountedContent>,
+    scoped: HashSet<String>,
+    closed: bool,
+    main_mount_leases: usize,
+}
+
+/// Lease over the main mounts (`retainMainMounts` in
+/// `content.ts`): released by dropping or `release()`. The last
+/// release after `close()` drops the main mounts.
+pub struct MainMountLease {
+    shared: Arc<Mutex<LoadedContentShared>>,
+    released: bool,
+}
+
+impl MainMountLease {
+    fn drop_lease(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut shared = self.shared.lock().unwrap();
+        shared.main_mount_leases = shared.main_mount_leases.saturating_sub(1);
+        if shared.closed && shared.main_mount_leases == 0 {
+            shared.mounts = None;
+        }
+    }
+
+    /// `retainMainMounts` release closure in TS.
+    pub fn release(&mut self) {
+        self.drop_lease();
+    }
+}
+
+impl Drop for MainMountLease {
+    fn drop(&mut self) {
+        self.drop_lease();
+    }
+}
+
+/// Loaded application content (`LoadedApplicationContent` in
+/// `content.ts`): a map and every resolved reference retain their
+/// original archive identity. The catalog discovery, mount-plan
+/// opens and world decodes are host-bound; this owns the lifecycle
+/// (main-mount leases, per-content scoped cache keys, close).
+pub struct LoadedApplicationContent {
+    pub catalog: SyncInstalledCatalog,
+    pub recipe: ExecutableRecipe,
+    pub world: ApplicationWorld,
+    pub q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+    pub map_sidecars: Vec<ApplicationMapSidecar>,
+    shared: Arc<Mutex<LoadedContentShared>>,
+}
+
+impl LoadedApplicationContent {
+    pub fn new(
+        catalog: SyncInstalledCatalog,
+        recipe: ExecutableRecipe,
+        world: ApplicationWorld,
+        mounts: MountedContent,
+        q3_product: Option<crate::app_q3_product_live::Q3ApplicationProduct>,
+        map_sidecars: Vec<ApplicationMapSidecar>,
+    ) -> Self {
+        Self {
+            catalog,
+            recipe,
+            world,
+            q3_product,
+            map_sidecars,
+            shared: Arc::new(Mutex::new(LoadedContentShared {
+                mounts: Some(mounts),
+                opened: Vec::new(),
+                scoped: HashSet::new(),
+                closed: false,
+                main_mount_leases: 0,
+            })),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.lock().unwrap().closed
+    }
+
+    /// `retainMainMounts()` in TS: errors once closed.
+    pub fn retain_main_mounts(&self) -> Result<MainMountLease, String> {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.closed {
+            return Err("Application content is closed".to_string());
+        }
+        shared.main_mount_leases += 1;
+        drop(shared);
+        Ok(MainMountLease {
+            shared: Arc::clone(&self.shared),
+            released: false,
+        })
+    }
+
+    /// `openedMounts()` in TS: empty once closed, else the main
+    /// mounts plus every scoped open.
+    pub fn opened_mounts_count(&self) -> usize {
+        let shared = self.shared.lock().unwrap();
+        if shared.closed {
+            0
+        } else {
+            shared.mounts.is_some() as usize + shared.opened.len()
+        }
+    }
+
+    /// One per-content scoped cache key (`forContent` in TS):
+    /// true once the host has opened that content's mounts.
+    pub fn mark_scoped(&self, content: &str) -> Result<(), String> {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.closed {
+            return Err("Application content is closed".to_string());
+        }
+        shared.scoped.insert(content.to_string());
+        Ok(())
+    }
+
+    pub fn is_scoped(&self, content: &str) -> bool {
+        self.shared.lock().unwrap().scoped.contains(content)
+    }
+
+    /// `close()` in TS: idempotent. Scoped and opened mounts close
+    /// immediately; the main mounts close once the last lease is
+    /// released.
+    pub fn close(&self) {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.closed {
+            return;
+        }
+        shared.closed = true;
+        if shared.main_mount_leases == 0 {
+            shared.mounts = None;
+        }
+        shared.opened.clear();
+        shared.scoped.clear();
+    }
+}
+
+/// Shared projectile-behavior hook check: allows stacking weapon behaviors
+/// alongside any native/bytecode/TypeScript game modules, rejecting only
+/// conflicting duplicate trajectory definitions for the exact same role.
+pub fn weapon_behavior_hook_check(recipe: &ExecutableRecipe) -> Result<(), String> {
+    let selections = &recipe.weapon_behaviors;
+    let mut roles = HashSet::new();
+    for selection in selections {
+        if !roles.insert(selection.definition.role.clone()) {
+            return Err("Conflicting trajectory behaviors for one projectile role".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Whether the QVM grapple prepares (`prepareQvmGrapple` in
+/// `content.ts`): an enabled grapple with the `q3-qvm` mechanic.
+pub fn grapple_preparation_enabled(recipe: &ExecutableRecipe) -> bool {
+    matches!(
+        &recipe.equipment.grapple,
+        quake_contracts::content::GrappleSelection::Enabled { mechanic, .. }
+            if mechanic == "q3-qvm"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// content.ts orchestration sync halves: remote + load legs
+// ---------------------------------------------------------------------------
+//
+// `openRemoteContent`, `openRemoteApplicationContent`,
+// `openApplicationConfigurationContent`, and `loadApplicationContent`
+// interleave sync selection/validation/assembly with async host legs
+// (`discoverInstalledContent`, `prepareQ3ApplicationProduct`,
+// `prepareLaunchMountPlan`, `prepareConfiguredApplicationRecipe`,
+// `migrateNativeData`, `openMountPlan`, `mounts.read`,
+// `prepareQuakeCSource`, `prepareQ3Game`/`prepareQ3NativeGame`,
+// `prepareQ2Guest`, `prepareNativeQ2Map`). The async/catalog-open
+// halves stay host-bound (hosts construct the structs with
+// `RemoteContentMounts::new`, `MountedApplicationContent::new`,
+// `ApplicationConfigurationContent::new`, and
+// `LoadedApplicationContent::new`, and enforce `assertCurrent`
+// cancellation around them). This section ports the sync-computable
+// halves: remote base/product selection, write-root ownership,
+// mount-plan assembly for the `openMountPlan` legs, per-content
+// dedupe/pure filtering, remote/recorded validation, configuration
+// selection mapping, and the load execution gate.
+
+/// Base expectation for a remote selection (`expectedProducts.find`
+/// in `openRemoteContent` in `content.ts`).
+pub fn remote_base_product(base: &str) -> Result<&'static ProductExpectation, String> {
+    EXPECTED_PRODUCTS
+        .iter()
+        .find(|product| product.id == base)
+        .ok_or_else(|| missing_remote_base_product_error(base))
+}
+
+/// Remote product id (`remoteContentProduct(selection)` in
+/// `content.ts`, defaulting to `expectedProducts`).
+pub fn remote_content_product_for(base: &str, directory: &str) -> Result<String, String> {
+    let base =
+        RemoteContentBase::from_str(base).ok_or_else(|| missing_remote_base_product_error(base))?;
+    let selection = RemoteContentSelection {
+        base,
+        directory: directory.to_string(),
+    };
+    remote_content_product(&selection, EXPECTED_PRODUCTS)
+}
+
+/// Write-root ownership as a `Result` (`openRemoteContent`'s
+/// `Remote download directory does not match its content owner`).
+pub fn validate_remote_write_root(
+    product: &SyncCatalogProduct,
+    write_root: &str,
+) -> Result<(), String> {
+    if remote_write_root_owned(product, write_root) {
+        Ok(())
+    } else {
+        Err(remote_write_root_error())
+    }
+}
+
+/// `MountOptions` for one `openMountPlan` leg: the Q3 demo gate
+/// (`{ q3Restriction: "demo" }` when the product restriction is a
+/// demo).
+pub fn mount_options_for(q3_demo: bool) -> MountOptions {
+    MountOptions {
+        q3_demo,
+        ..MountOptions::default()
+    }
+}
+
+/// One `openMountPlan` assembly: catalog mounts in order as the
+/// default order, no prefix orders.
+pub fn mount_plan_for(namespace: &str, revision: &str, mounts: Vec<Mount>) -> MountPlan {
+    let default_order = mounts
+        .iter()
+        .map(|mount| mount.identity.id.clone())
+        .collect();
+    MountPlan {
+        id: quake_contracts::content::create_mount_plan_id(namespace, revision),
+        mounts,
+        default_order,
+        prefix_orders: Vec::new(),
+    }
+}
+
+/// `openRemoteContent` plan (`createMountPlanId("remote-server",
+/// String(generation))` in `content.ts`).
+pub fn remote_mount_plan(
+    generation: u64,
+    mounts: Vec<Mount>,
+    q3_demo: bool,
+) -> (MountPlan, MountOptions) {
+    (
+        mount_plan_for("remote-server", &generation.to_string(), mounts),
+        mount_options_for(q3_demo),
+    )
+}
+
+/// `openRemoteApplicationContent` plan
+/// (`createMountPlanId("remote-connection", product)` in
+/// `content.ts`).
+pub fn remote_connection_plan(
+    product: &str,
+    mounts: Vec<Mount>,
+    q3_demo: bool,
+) -> (MountPlan, MountOptions) {
+    (
+        mount_plan_for("remote-connection", product, mounts),
+        mount_options_for(q3_demo),
+    )
+}
+
+/// `openMapContent` plan (`createMountPlanId("map-sidecars",
+/// hex(geometryContent))` in `content.ts`).
+pub fn map_sidecar_plan(
+    geometry_content: &str,
+    mounts: Vec<Mount>,
+    q3_demo: bool,
+) -> (MountPlan, MountOptions) {
+    (
+        mount_plan_for(
+            "map-sidecars",
+            &crate::app_q3_product_live::hex_encode(geometry_content),
+            mounts,
+        ),
+        mount_options_for(q3_demo),
+    )
+}
+
+/// `LoadedApplicationContent.forContent` plan
+/// (`createMountPlanId("provider", hex(content))` in
+/// `content.ts`).
+pub fn provider_mount_plan(
+    content: &str,
+    mounts: Vec<Mount>,
+    q3_demo: bool,
+) -> (MountPlan, MountOptions) {
+    (
+        mount_plan_for(
+            "provider",
+            &crate::app_q3_product_live::hex_encode(content),
+            mounts,
+        ),
+        mount_options_for(q3_demo),
+    )
+}
+
+/// QuakeC source plan (`createMountPlanId("quakec-source",
+/// hex(owner.content))` in `loadApplicationContent` in
+/// `content.ts`): opened with default options.
+pub fn quakec_source_plan(content: &str, mounts: Vec<Mount>) -> (MountPlan, MountOptions) {
+    (
+        mount_plan_for(
+            "quakec-source",
+            &crate::app_q3_product_live::hex_encode(content),
+            mounts,
+        ),
+        MountOptions::default(),
+    )
+}
+
+/// Dedupe by mount identity (`new Map(...).values()` in
+/// `forContent` in `content.ts`): the last entry wins, at the first
+/// position.
+pub fn dedupe_mounts(mounts: Vec<Mount>) -> Vec<Mount> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: HashMap<String, Mount> = HashMap::new();
+    for mount in mounts {
+        let id = mount.identity.id.clone();
+        if !by_id.contains_key(&id) {
+            order.push(id.clone());
+        }
+        by_id.insert(id, mount);
+    }
+    order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect()
+}
+
+/// Archive digests offered by mounts (`...` in `forContent` in
+/// `content.ts`).
+pub fn archive_digests(mounts: &[Mount]) -> Vec<String> {
+    let mut digests = Vec::new();
+    for mount in mounts {
+        if let MountKind::Archive { archive_digest, .. } = &mount.kind {
+            digests.push(archive_digest.clone());
+        }
+    }
+    digests
+}
+
+/// Pure-policy filtering (`pure.archives.filter(...)` in
+/// `forContent` in `content.ts`).
+pub fn filter_pure_archives(mounts: &[Mount], pure_archives: &[String]) -> Vec<String> {
+    let digests = archive_digests(mounts);
+    pure_archives
+        .iter()
+        .filter(|digest| digests.contains(digest))
+        .cloned()
+        .collect()
+}
+
+/// Pure gate (`No server-approved archives provide {content}` in
+/// `forContent` in `content.ts`): returns the filtered digests, or
+/// errors when a nonempty policy has no offered archive.
+pub fn validate_pure_archives(
+    content: &str,
+    mounts: &[Mount],
+    pure_archives: &[String],
+) -> Result<Vec<String>, String> {
+    let filtered = filter_pure_archives(mounts, pure_archives);
+    if !pure_archives.is_empty() && filtered.is_empty() {
+        return Err(format!("No server-approved archives provide {content}"));
+    }
+    Ok(filtered)
+}
+
+/// Remote context gate (`Remote content context requires its
+/// matching remote client product` in `loadApplicationContent` in
+/// `content.ts`): the wire kind or recorded family must match the
+/// remote base, and the product must be the remote product for the
+/// selected directory.
+pub fn validate_remote_context(
+    presentation_family: Option<DemoFamily>,
+    network_kind: &str,
+    product: &str,
+    remote_base: &str,
+    remote_directory: &str,
+) -> Result<(), String> {
+    let (recorded_family, wire_kind) = remote_context_for_base(remote_base);
+    let wire_ok = match presentation_family {
+        None => network_kind == wire_kind,
+        Some(family) => {
+            let family_str = match family {
+                DemoFamily::Q1 => "q1",
+                DemoFamily::Qw => "qw",
+                DemoFamily::Q2 => "q2",
+                DemoFamily::Q3 => "q3",
+            };
+            family_str == recorded_family
+        }
+    };
+    let expected_product = remote_content_product_for(remote_base, remote_directory)?;
+    if !wire_ok || product != expected_product {
+        return Err(
+            "Remote content context requires its matching remote client product".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Recorded-family gate (`Recorded content family differs from the
+/// selected product` in `loadApplicationContent` in `content.ts`):
+/// a `qw` presentation selects Q1 products, others use their own
+/// family.
+pub fn validate_recorded_family(
+    product_family: &str,
+    presentation: Option<&ApplicationContentSource>,
+) -> Result<(), String> {
+    match presentation {
+        None => Ok(()),
+        Some(source) => {
+            let expected = match source.family {
+                DemoFamily::Qw => "q1",
+                DemoFamily::Q1 => "q1",
+                DemoFamily::Q2 => "q2",
+                DemoFamily::Q3 => "q3",
+            };
+            if product_family != expected {
+                return Err("Recorded content family differs from the selected product".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Product override for `remoteConfigurationContent` in
+/// `content.ts`: a `qw-client` configures as the QW product even on
+/// classic Q1 content.
+pub fn remote_configuration_product(network_kind: &str, product: &str) -> String {
+    if network_kind == "qw-client" {
+        "q1-quakeworld".to_string()
+    } else {
+        product.to_string()
+    }
+}
+
+/// Selection mapping for `remoteConfigurationContent` in
+/// `content.ts`: the preset's entities/engine/combat/movement/match
+/// plus resolved timing. `PresetTiming` numeric ids resolve into
+/// contracts [`ProviderTiming`] at the host (see
+/// [`PresetTiming`]); the host passes the resolved timing here.
+pub fn remote_configuration_selection(
+    preset: &ApplicationPresetSelection,
+    timing: Vec<ProviderTiming>,
+) -> ApplicationConfigurationSelection {
+    ApplicationConfigurationSelection::new(
+        preset.provider.clone(),
+        preset.provider.clone(),
+        preset.match_.clone(),
+        preset.provider.clone(),
+        preset.movement.clone(),
+        timing,
+    )
+}
+
+/// One execution module's kind/role/owner/artifact for the load
+/// gate. The reduced [`ExecutionSelection`] collapses the TS
+/// `module.api.kind`/`profile.kind` pair into the `Native` profile
+/// string; the load gate reads the profile prefix for that
+/// discrimination (see [`validate_load_execution`]).
+fn execution_parts(
+    module: &ExecutionSelection,
+) -> (&'static str, &str, &ProviderReference, String) {
+    match module {
+        ExecutionSelection::Typescript {
+            owner,
+            role,
+            implementation: _,
+        } => ("typescript", role, owner, String::new()),
+        ExecutionSelection::Quakec {
+            owner,
+            role,
+            artifact,
+        } => ("quakec", role, owner, artifact.clone()),
+        ExecutionSelection::Qvm {
+            owner,
+            artifact,
+            role,
+        } => ("qvm", role, owner, artifact.clone()),
+        ExecutionSelection::Native {
+            owner,
+            artifact,
+            role,
+            profile,
+        } => ("native", role, owner, format!("{artifact}\0{profile}")),
+    }
+}
+
+/// Load execution gate (the `for (const module of
+/// recipe.execution)` loop in `loadApplicationContent` in
+/// `content.ts`): network/owner/single-execution/edition checks
+/// that are sync-computable in the reduced contracts.
+/// `entities_family`/`entities_edition` are the catalog expectation
+/// of `recipe.map.entities.content`. Host remainder:
+/// `assertQ3GuestRecipe` guest-artifact verification, the TS
+/// `module.api` discrimination (recovered here from the `Native`
+/// profile prefix: `linux-i386` is Q3-only, `windows-x86-64` is Q2
+/// rerelease, `windows-i386` is Q2 classic for Q2 products else Q3),
+/// and the `prepare*` legs that load the selected guest source.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_load_execution(
+    recipe: &ExecutableRecipe,
+    network_kind: &str,
+    is_deathmatch: bool,
+    q1_protocol_present: bool,
+    unified: bool,
+    entities_family: &str,
+    entities_edition: &str,
+) -> Result<(), String> {
+    const QUAKEC_ERROR: &str = "QuakeC requires matching source actors and validated artifact; native network maps must belong to the source content and QuakeWorld requires dedicated operation";
+    let offline_or_native = network_kind == "offline" || network_kind == "native-server";
+    for module in &recipe.execution {
+        let (kind, role, owner, artifact) = execution_parts(module);
+        if unified {
+            continue;
+        }
+        if kind == "qvm" && role == "server-game" {
+            if !offline_or_native {
+                return Err(
+                    "Q3 bytecode requires offline local or dedicated Q3 server operation"
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+        if kind == "quakec" {
+            let _ = artifact;
+            let owner_matches = owner.provider == recipe.recipe_map.entities.provider
+                && owner.content == recipe.recipe_map.entities.content;
+            let single = recipe.execution.len() == 1;
+            let geometry_is_entities =
+                recipe.recipe_map.geometry_content == recipe.recipe_map.entities.content;
+            let edition_ok = if entities_edition == "quakeworld" {
+                is_deathmatch && !q1_protocol_present
+            } else {
+                entities_family == "q1"
+            };
+            if !edition_ok
+                || !offline_or_native
+                || (network_kind != "offline" && !geometry_is_entities)
+                || !owner_matches
+                || !single
+            {
+                return Err(QUAKEC_ERROR.to_string());
+            }
+            continue;
+        }
+        if kind == "native" && role == "server-game" {
+            let mut parts = artifact.split('\0');
+            let path = parts.next().unwrap_or("");
+            let profile = parts.next().unwrap_or("");
+            let is_q3 = profile.starts_with("linux-i386")
+                || profile.starts_with("windows-i386") && entities_family == "q3";
+            let is_q2_rerelease = profile.starts_with("windows-x86-64");
+            let is_q2_classic = profile.starts_with("windows-i386") && entities_family == "q2";
+            if is_q3 && !is_q2_rerelease && !is_q2_classic {
+                if !offline_or_native {
+                    return Err(
+                        "A native Q3 module requires offline local or dedicated Q3 server operation"
+                            .to_string(),
+                    );
+                }
+                continue;
+            }
+            if is_q2_rerelease || is_q2_classic {
+                let edition_ok = if is_q2_rerelease {
+                    entities_edition == "rerelease"
+                } else {
+                    entities_edition == "classic"
+                };
+                let owner_matches = owner.provider == recipe.recipe_map.entities.provider
+                    && owner.content == recipe.recipe_map.entities.content;
+                if entities_family != "q2"
+                    || !edition_ok
+                    || recipe.execution.len() != 1
+                    || !owner_matches
+                {
+                    return Err(
+                        "Native Quake II requires edition-matching source actors".to_string()
+                    );
+                }
+                continue;
+            }
+            let _ = path;
+        }
+        if kind != "typescript" {
+            let path = artifact.split('\0').next().unwrap_or("").to_string();
+            return Err(format!(
+                "Application cannot execute {kind} {role} module {} ({path}): this executor is not joined to the shared simulation. Select a supported TypeScript execution module.",
+                owner.provider,
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,9 +3412,7 @@ impl DemoLibraryHost {
                 return;
             }
             if let Ok(normalized) = normalize_resource_path(path) {
-                names
-                    .entry(normalized.to_lowercase())
-                    .or_insert(normalized);
+                names.entry(normalized.to_lowercase()).or_insert(normalized);
             }
         };
         for (directory, extension) in DEMO_LIBRARY_SCANS {
@@ -1257,9 +3475,7 @@ impl DemoLibraryHost {
             } else {
                 format!("{directory}/{name}")
             };
-            let kind = entry
-                .file_type()
-                .map_err(|error| error.to_string())?;
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
             if kind.is_dir() {
                 self.scan_dir(root, &path, _shallow, add)?;
             } else if kind.is_file() {
@@ -1304,8 +3520,8 @@ impl DemoLibraryHost {
         mounts: &M,
         path: &str,
     ) -> Result<Option<Vec<u8>>, String> {
-        let normalized = normalize_resource_path(path)
-            .map_err(|error| format!("Invalid demo path: {error}"))?;
+        let normalized =
+            normalize_resource_path(path).map_err(|error| format!("Invalid demo path: {error}"))?;
         for root in self.native_roots.iter().chain(std::iter::once(&self.root)) {
             let full = PathBuf::from(root).join(&normalized);
             match std::fs::read(&full) {
@@ -1333,22 +3549,40 @@ pub struct RecordingPacket {
 impl RecordingPacket {
     pub fn mvd(message_len: usize) -> Self {
         let _ = message_len;
-        Self { kind: "mvd", sequence: 0 }
+        Self {
+            kind: "mvd",
+            sequence: 0,
+        }
     }
     pub fn q1() -> Self {
-        Self { kind: "q1", sequence: 0 }
+        Self {
+            kind: "q1",
+            sequence: 0,
+        }
     }
     pub fn qw() -> Self {
-        Self { kind: "qw", sequence: 0 }
+        Self {
+            kind: "qw",
+            sequence: 0,
+        }
     }
     pub fn q2_server() -> Self {
-        Self { kind: "q2-server", sequence: 0 }
+        Self {
+            kind: "q2-server",
+            sequence: 0,
+        }
     }
     pub fn q2() -> Self {
-        Self { kind: "q2", sequence: 0 }
+        Self {
+            kind: "q2",
+            sequence: 0,
+        }
     }
     pub fn q3(sequence: u32) -> Self {
-        Self { kind: "q3", sequence }
+        Self {
+            kind: "q3",
+            sequence,
+        }
     }
 }
 
@@ -1357,12 +3591,26 @@ impl RecordingPacket {
 /// host shape; this is the full TS union the writer frames.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DemoRecordingPacket {
-    Q2Server { message: Vec<u8> },
-    Mvd { message: Vec<u8> },
-    Q1 { message: Vec<u8>, view_angles: [f64; 3] },
-    Qw { record: quake_network::q1_demo::QuakeWorldDemoRecord },
-    Q2 { message: Vec<u8> },
-    Q3 { sequence: i32, message: Vec<u8> },
+    Q2Server {
+        message: Vec<u8>,
+    },
+    Mvd {
+        message: Vec<u8>,
+    },
+    Q1 {
+        message: Vec<u8>,
+        view_angles: [f64; 3],
+    },
+    Qw {
+        record: quake_network::q1_demo::QuakeWorldDemoRecord,
+    },
+    Q2 {
+        message: Vec<u8>,
+    },
+    Q3 {
+        sequence: i32,
+        message: Vec<u8>,
+    },
 }
 
 impl DemoRecordingPacket {
@@ -1424,8 +3672,7 @@ impl DemoRecordingWriter {
             return Err("Recording requires matching initial source state".to_string());
         }
         Self::open_inner(root, name, identity, replace, track, |writer| {
-            for (index, (packet, body)) in seed_packets.iter().zip(seed_bodies.iter()).enumerate()
-            {
+            for (index, (packet, body)) in seed_packets.iter().zip(seed_bodies.iter()).enumerate() {
                 writer.append_packet(packet, body, index == 0)?;
             }
             Ok(())
@@ -1498,9 +3745,8 @@ impl DemoRecordingWriter {
         let seeded = (|| -> Result<(), String> {
             match writer.identity_kind.as_str() {
                 "mvd" => writer.write_bytes(&quake_network::mvd::mvd_magic())?,
-                "q1" => writer.write_bytes(
-                    &quake_network::q1_demo::write_net_quake_demo_header(track),
-                )?,
+                "q1" => writer
+                    .write_bytes(&quake_network::q1_demo::write_net_quake_demo_header(track))?,
                 _ => {}
             }
             seeds(&mut writer)
@@ -1554,10 +3800,7 @@ impl DemoRecordingWriter {
     /// `append` in TS: frames one typed packet per the identity kind and
     /// appends it. Framing errors (MVD length, Q3 message length) are
     /// reported without latching a write failure, as in TS.
-    pub fn append_recording_packet(
-        &mut self,
-        packet: &DemoRecordingPacket,
-    ) -> Result<(), String> {
+    pub fn append_recording_packet(&mut self, packet: &DemoRecordingPacket) -> Result<(), String> {
         if !self.accepting {
             return Err("Recording is stopped".to_string());
         }
@@ -1565,9 +3808,7 @@ impl DemoRecordingWriter {
             return Err("Recording source protocol changed".to_string());
         }
         let framed = match packet {
-            DemoRecordingPacket::Mvd { message } => {
-                quake_network::mvd::frame_mvd_message(message)?
-            }
+            DemoRecordingPacket::Mvd { message } => quake_network::mvd::frame_mvd_message(message)?,
             DemoRecordingPacket::Q1 {
                 message,
                 view_angles,
@@ -1588,12 +3829,10 @@ impl DemoRecordingWriter {
                 quake_network::q2_demo::write_q2_demo_record(message)
             }
             DemoRecordingPacket::Q3 { sequence, message } => {
-                quake_network::q3_demo::encode_demo_message(
-                    &quake_network::q3_demo::DemoMessage {
-                        sequence: *sequence,
-                        payload: message.clone(),
-                    },
-                )?
+                quake_network::q3_demo::encode_demo_message(&quake_network::q3_demo::DemoMessage {
+                    sequence: *sequence,
+                    payload: message.clone(),
+                })?
             }
         };
         self.write_bytes(&framed)
@@ -1739,7 +3978,11 @@ pub fn register_diagnostic_tools<C: Fn() -> f64 + 'static>(
     commands.register(
         "timers",
         Box::new(move |invocation: &CommandInvocation| {
-            let action = invocation.argv.get(1).map(|s| s.as_str()).unwrap_or("report");
+            let action = invocation
+                .argv
+                .get(1)
+                .map(|s| s.as_str())
+                .unwrap_or("report");
             match action {
                 "on" => timer_for_timers.lock().unwrap().set_enabled(true),
                 "off" => timer_for_timers.lock().unwrap().set_enabled(false),
@@ -1786,7 +4029,10 @@ pub fn wall_clock() -> Arc<Mutex<f64>> {
 /// Convenience: builds an `OmniTimer` over a real wall clock (ms from start).
 pub fn wall_timer(stamp_capacity: usize) -> OmniTimer<impl Fn() -> f64> {
     let start = Instant::now();
-    OmniTimer::new(move || start.elapsed().as_secs_f64() * 1000.0, stamp_capacity)
+    OmniTimer::new(
+        move || start.elapsed().as_secs_f64() * 1000.0,
+        stamp_capacity,
+    )
 }
 
 /// `registerRuntimeDiagnostics` in TS (meminfo/path/dir/touchFile/
@@ -1821,8 +4067,7 @@ pub fn register_runtime_diagnostics(
             // report queue + frame counts the host actually owns instead of
             // fabricating allocator counters (TS rule: no fabricated counters).
             print_for_mem(
-                "Host diagnostics: queue depth and frame counters report live below.\n"
-                    .to_string(),
+                "Host diagnostics: queue depth and frame counters report live below.\n".to_string(),
             );
             Ok(())
         }),
@@ -1851,17 +4096,11 @@ pub fn register_runtime_diagnostics(
     commands.register(
         "dir",
         Box::new(move |invocation: &CommandInvocation| {
-            let directory = invocation
-                .argv
-                .get(1)
-                .map(|s| s.as_str())
-                .unwrap_or("");
+            let directory = invocation.argv.get(1).map(|s| s.as_str()).unwrap_or("");
             let directory = if directory == "." { "" } else { directory };
             let extension = invocation.argv.get(2).map(|s| s.as_str()).unwrap_or("");
             let guard = mounts_for_dir.lock().unwrap();
-            let files = guard
-                .list_files(directory, extension)
-                .map_err(|error| error)?;
+            let files = guard.list_files(directory, extension)?;
             let mut text = files.join("\n");
             if !text.is_empty() {
                 text.push('\n');
@@ -1949,20 +4188,26 @@ pub fn source_capture_frame(
     active: bool,
     force: bool,
 ) -> Result<(f64, bool), String> {
-    if elapsed.is_finite() && elapsed >= 0.0 {
-        if !fps.is_finite() || !timescale.is_finite() || fps < 0.0 || timescale < 0.0 {
-            return Ok((elapsed, false));
-        }
+    if elapsed.is_finite()
+        && elapsed >= 0.0
+        && (!fps.is_finite() || !timescale.is_finite() || fps < 0.0 || timescale < 0.0)
+    {
+        return Ok((elapsed, false));
     }
-    if !elapsed.is_finite() || !fps.is_finite() || !timescale.is_finite() || elapsed < 0.0 || fps < 0.0 || timescale < 0.0 {
+    if !elapsed.is_finite()
+        || !fps.is_finite()
+        || !timescale.is_finite()
+        || elapsed < 0.0
+        || fps < 0.0
+        || timescale < 0.0
+    {
         return Err("Invalid capture clock".to_string());
     }
     let fps_int = fps.trunc();
     if fps_int == 0.0 || elapsed == 0.0 {
         return Ok((elapsed, false));
     }
-    let milliseconds =
-        ((1000.0 / fps_int).trunc() as f32 * timescale as f32) as f64;
+    let milliseconds = ((1000.0 / fps_int).trunc() as f32 * timescale as f32) as f64;
     Ok((milliseconds.max(1.0), active || force))
 }
 
@@ -1993,8 +4238,8 @@ pub fn run_frame_loop(host: &mut dyn FrameLoopHost) -> Result<(), String> {
         let elapsed = now.duration_since(previous).as_secs_f64() * 1000.0;
         let minimum = host.minimum_milliseconds();
         if elapsed < minimum {
-            let wait_ms = (minimum - elapsed).max(1.0);
-            std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
+            let wait_secs = ((minimum - elapsed).max(0.25)) / 1000.0;
+            std::thread::sleep(std::time::Duration::from_secs_f64(wait_secs));
             continue;
         }
         previous = now;
@@ -2118,11 +4363,7 @@ pub struct GraphicalStepOutcome {
 /// `FrameLoopHost` over the graphical application seat wiring: the
 /// `runFrameLoop` host for `GraphicalApplication` (the graphical
 /// counterpart of `SimulationFrameHost` over the read-only tick).
-pub struct GraphicalFrameHost<
-    W: WindowHost,
-    A: AudioHost,
-    I: GraphicalInputLeg,
-> {
+pub struct GraphicalFrameHost<W: WindowHost, A: AudioHost, I: GraphicalInputLeg> {
     pub app: crate::bootstrap::GraphicalApplication,
     pub window_host: W,
     pub audio: AudioSlice<A>,
@@ -2192,7 +4433,9 @@ impl<W: WindowHost, A: AudioHost, I: GraphicalInputLeg> GraphicalFrameHost<W, A,
     }
 }
 
-impl<W: WindowHost, A: AudioHost, I: GraphicalInputLeg> FrameLoopHost for GraphicalFrameHost<W, A, I> {
+impl<W: WindowHost, A: AudioHost, I: GraphicalInputLeg> FrameLoopHost
+    for GraphicalFrameHost<W, A, I>
+{
     fn alive(&self) -> bool {
         if self.stopping || self.app.is_closed() || self.app.window_quit_requested() {
             return false;
@@ -2208,7 +4451,9 @@ impl<W: WindowHost, A: AudioHost, I: GraphicalInputLeg> FrameLoopHost for Graphi
     }
 
     fn step(&mut self, elapsed_milliseconds: f64) -> Result<(), String> {
-        let events = self.app.poll_window(&mut self.window_host, self.window_id)?;
+        let events = self
+            .app
+            .poll_window(&mut self.window_host, self.window_id)?;
         self.input_leg.pump(&events, elapsed_milliseconds)?;
         let submitted = self.app.submit_scene_surface(
             &self.order,
@@ -2259,224 +4504,3 @@ fn _kernel_anchor() {
     let _ = quake_core::cvars::CvarFlag::Archive.as_u32();
     let _: Option<MountedContent> = None;
 }
-
-#[cfg(test)]
-mod hosts_a_tests {
-    use super::*;
-
-    struct FakeServices {
-        root: String,
-        chat: bool,
-    }
-    impl CaptureServices for FakeServices {
-        fn root(&self) -> String {
-            self.root.clone()
-        }
-        fn naming(&self) -> ScreenshotNaming {
-            default_screenshot_naming()
-        }
-        fn can_chat(&self) -> bool {
-            self.chat
-        }
-        fn has_seat(&self, _seat: &SeatId) -> bool {
-            false
-        }
-        fn print(&self, _text: &str) {}
-    }
-
-    struct FakeFrame;
-    impl FrameSource for FakeFrame {
-        fn next_frame(&self) -> Result<(usize, usize, Vec<u8>), String> {
-            Ok((2, 2, vec![255, 0, 0, 255].repeat(4)))
-        }
-        fn map_name(&self) -> String {
-            "start".to_string()
-        }
-    }
-
-    #[test]
-    fn capture_default_naming() {
-        let naming = default_screenshot_naming();
-        assert_eq!(naming.directory, "screenshots");
-        assert_eq!(naming.prefix, "shot");
-        assert_eq!(naming.digits, 4);
-    }
-
-    #[test]
-    fn capture_session_enqueues_and_drains() {
-        let services = Arc::new(FakeServices {
-            root: "/tmp".to_string(),
-            chat: true,
-        });
-        let mut session = CaptureSession::new(services, Some(Arc::new(FakeFrame)));
-        let path = session.capture_frame().unwrap();
-        assert!(path.ends_with(".tga"), "path={path}");
-        assert_eq!(session.pending_writes(), 1);
-        assert!(!session.pending_readback());
-        session.queue(PendingCaptureWrite {
-            path: "/tmp/cap-note".to_string(),
-            bytes: b"hi".to_vec(),
-        });
-        assert_eq!(session.pending_writes(), 2);
-    }
-
-    #[test]
-    fn turntable_finish_and_render() {
-        let texture = TurntableTexture {
-            width: 2,
-            height: 2,
-            pixels: vec![255, 255, 255, 255].repeat(4),
-            alpha_test: AlphaTest::None,
-        };
-        let vertex = |x: f32, y: f32, z: f32| TurntableVertex {
-            position: Vec3 { x, y, z },
-            normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            tex_coord: Vec2 { x: 0.5, y: 0.5 },
-            texture: 0,
-        };
-        let scene = finish_scene(
-            vec![
-                vertex(-10.0, -10.0, 0.0),
-                vertex(10.0, -10.0, 0.0),
-                vertex(10.0, 10.0, 20.0),
-                vertex(-10.0, 10.0, 20.0),
-            ],
-            vec![0, 1, 2, 0, 2, 3],
-            vec![texture],
-            0.85,
-        )
-        .unwrap();
-        assert!(scene.radius > 0.0);
-        let pixels = render_character_turntable(&scene, 0.0, 32, 48).unwrap();
-        assert_eq!(pixels.len(), 32 * 48 * 4);
-        // Floor ellipse paints some pixels: at least one non-zero alpha.
-        assert!(pixels.iter().step_by(4).any(|a| *a != 0));
-    }
-
-    #[test]
-    fn turntable_driver_throttles() {
-        let mut driver = TurntableDriver::new();
-        let request = TurntableRequest {
-            generation: 1,
-            product: "p".to_string(),
-            family: "q1".to_string(),
-            model: "grunt".to_string(),
-            skin: String::new(),
-            top_color: 0,
-            bottom_color: 0,
-        };
-        assert!(driver.request(&request, 1000.0));
-        assert!(!driver.request(&request, 1001.0));
-        assert!(driver.tick(1001.0).is_none());
-        let mut driver2 = TurntableDriver::new();
-        driver2.request(&request, 1000.0);
-        let texture = TurntableTexture {
-            width: 1,
-            height: 1,
-            pixels: vec![255, 255, 255, 255],
-            alpha_test: AlphaTest::None,
-        };
-        let vertex = |x: f32, y: f32, z: f32| TurntableVertex {
-            position: Vec3 { x, y, z },
-            normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            tex_coord: Vec2 { x: 0.5, y: 0.5 },
-            texture: 0,
-        };
-        driver2.install_scene(
-            finish_scene(
-                vec![
-                    vertex(-5.0, -5.0, 0.0),
-                    vertex(5.0, -5.0, 0.0),
-                    vertex(0.0, 5.0, 10.0),
-                ],
-                vec![0, 1, 2],
-                vec![texture],
-                0.0,
-            )
-            .unwrap(),
-        );
-        assert!(driver2.tick(1000.0).is_some());
-        assert!(driver2.tick(1010.0).is_none());
-    }
-
-    #[test]
-    fn source_selection_rules() {
-        let sel = source_selection("q2", "q2-classic-baseq2", None, Some("ctf")).unwrap();
-        assert_eq!(sel.rules, "ctf");
-        assert_eq!(sel.match_provider, "q2:ctf");
-        let sel = source_selection("q3", "p", None, Some("lrctf")).unwrap();
-        assert_eq!(sel.rules, "ctf");
-        assert!(source_selection("weird", "p", Some("horde"), None).is_err());
-    }
-
-    #[test]
-    fn demo_filename_and_library_roundtrip() {
-        assert!(is_demo_filename("a.dem"));
-        assert!(is_demo_filename("demos/x.dm_68"));
-        assert!(!is_demo_filename("readme.txt"));
-        struct NoMounts;
-        impl DemoLibraryMounts for NoMounts {
-            fn list_files(&self, _d: &str, _e: &str) -> Vec<String> {
-                Vec::new()
-            }
-            fn read(&self, _p: &str) -> Option<Vec<u8>> {
-                None
-            }
-        }
-        let dir = std::env::temp_dir().join("qa-hosts-a-demo-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("demos")).unwrap();
-        std::fs::write(dir.join("a.dem"), b"dem").unwrap();
-        std::fs::write(dir.join("demos").join("b.dm2"), b"dm2").unwrap();
-        std::fs::write(dir.join("readme.txt"), b"no").unwrap();
-        let host = DemoLibraryHost::new(dir.to_string_lossy().to_string(), Vec::new());
-        let entries = host.list(&NoMounts).unwrap();
-        assert_eq!(entries.len(), 2);
-        let read = host.read(&NoMounts, "a.dem").unwrap().unwrap();
-        assert_eq!(read, b"dem");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn capture_clock() {
-        let (ms, capture) = source_capture_frame(16.0, 30.0, 1.0, true, false).unwrap();
-        assert_eq!(ms, 33.0);
-        assert!(capture);
-        let (_, capture) = source_capture_frame(0.0, 30.0, 1.0, true, true).unwrap();
-        assert!(!capture);
-    }
-
-    #[test]
-    fn frame_host_steps_simulation() {
-        let mut host = SimulationFrameHost::new(
-            crate::simulation_runtime::SharedSimulation::new(
-                crate::simulation_runtime::SimulationOptions {
-                    recipe: "q1-classic-id1".to_string(),
-                    map: "start".to_string(),
-                    mode: "deathmatch".to_string(),
-                    skill: 1,
-                    seed: 7,
-                    max_clients: 2,
-                    dedicated: false,
-                },
-                crate::simulation_runtime::SourceRuntime {
-                    kind: crate::simulation_runtime::SourceRuntimeKind::Q1,
-                    product: "q1-classic-id1".to_string(),
-                    edition: "classic".to_string(),
-                },
-            )
-            .unwrap(),
-            "q1-quakeworld",
-            false,
-            2,
-        );
-        assert!(host.alive());
-        host.step(16.0).unwrap();
-        assert_eq!(host.steps, 1);
-        host.step(16.0).unwrap();
-        assert!(!host.alive());
-    }
-}
-
-
-

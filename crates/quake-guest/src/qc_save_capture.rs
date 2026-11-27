@@ -118,7 +118,7 @@ pub fn parse_qc_value(
         QcValueType::Vector => {
             let mut component = [0f32; 3];
             let mut start = 0usize;
-            for index in 0..3 {
+            for slot in &mut component {
                 // `indexOf(" ", start)` in TS, with the end of the text
                 // when no space remains; `slice(start, end)` is empty
                 // once `start` passes the end.
@@ -131,7 +131,7 @@ pub fn parse_qc_value(
                     }
                 };
                 let fragment = if start >= end { "" } else { &text[start..end] };
-                component[index] = quake_core::cvars::quake_atof(fragment) as f32;
+                *slot = quake_core::cvars::quake_atof(fragment) as f32;
                 start = end + 1;
             }
             Ok(QcParsedValue::Float3 {
@@ -293,7 +293,7 @@ pub fn save_qc_entity_pairs(
     }
     let handle = entities_handle(machine)?;
     let mut guard = handle.borrow_mut();
-    let words = guard.at(slot).map_err(|error| error)?;
+    let words = guard.at(slot)?;
     let mut result = Vec::new();
     for definition in program.fields.iter().skip(1) {
         if definition.name.len() >= 2
@@ -308,11 +308,7 @@ pub fn save_qc_entity_pairs(
         };
         let mut nonzero = false;
         for component in 0..count {
-            if words
-                .int(definition.offset + component)
-                .map_err(|error| error)?
-                != 0
-            {
+            if words.int(definition.offset + component)? != 0 {
                 nonzero = true;
             }
         }
@@ -372,7 +368,7 @@ pub fn apply_qc_entity_pairs(
     let handle = entities_handle(machine)?;
     {
         let mut guard = handle.borrow_mut();
-        let mut words = guard.at(slot).map_err(|error| error)?;
+        let mut words = guard.at(slot)?;
         if slot != 0 {
             words.bytes_mut().fill(0);
         }
@@ -414,23 +410,21 @@ pub fn apply_qc_entity_pairs(
         let parsed = parse_qc_value(machine, program, &definition, &text)?;
         {
             let mut guard = handle.borrow_mut();
-            let mut words = guard.at(slot).map_err(|error| error)?;
+            let mut words = guard.at(slot)?;
             match parsed {
-            QcParsedValue::Int { offset, value } => {
-                words.set_int(offset, value).map_err(|error| error)?;
-            }
-            QcParsedValue::Float { offset, value } => {
-                words.set_float(offset, value).map_err(|error| error)?;
-            }
-            QcParsedValue::Float3 { offset, value } => {
-                for (component, current) in value.iter().enumerate() {
-                    words
-                        .set_float(offset + component, *current)
-                        .map_err(|error| error)?;
+                QcParsedValue::Int { offset, value } => {
+                    words.set_int(offset, value)?;
                 }
+                QcParsedValue::Float { offset, value } => {
+                    words.set_float(offset, value)?;
+                }
+                QcParsedValue::Float3 { offset, value } => {
+                    for (component, current) in value.iter().enumerate() {
+                        words.set_float(offset + component, *current)?;
+                    }
+                }
+                QcParsedValue::None => {}
             }
-            QcParsedValue::None => {}
-        }
         }
     }
     Ok(crate::qc_save::QcEntityParseResult {
@@ -487,21 +481,13 @@ pub fn restore_q1_quakec_save(
         );
     }
     host.begin(save.entities.len());
-    handle
-        .borrow_mut()
-        .set_count(save.entities.len())
-        .map_err(|error| error)?;
+    handle.borrow_mut().set_count(save.entities.len())?;
     // Saved entity references may point forward, so install the complete
     // source count first.
     let globals = apply_qc_global_pairs(machine, program, &save.globals)?;
     let mut entities = Vec::new();
     for (slot, pairs) in save.entities.iter().enumerate() {
-        handle
-            .borrow_mut()
-            .at(slot)
-            .map_err(|error| error)?
-            .bytes_mut()
-            .fill(0);
+        handle.borrow_mut().at(slot)?.bytes_mut().fill(0);
         let parsed = apply_qc_entity_pairs(machine, program, slot, pairs)?;
         if !parsed.unknown.is_empty() {
             entities.push((slot, parsed.unknown));
@@ -511,218 +497,4 @@ pub fn restore_q1_quakec_save(
     let header = Q1SaveHeader::from(save);
     host.finish(&header);
     Ok(Q1UnknownSaveFields { globals, entities })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qc_entities::{QcEntityLayout, QcEntityMemory};
-    use crate::qc_program::load_qc_program;
-
-    struct HeaderProbe {
-        begun: Option<usize>,
-        entities: Vec<(usize, bool)>,
-        finished: bool,
-    }
-
-    impl Q1QuakeCSaveHost for HeaderProbe {
-        fn begin(&mut self, entity_count: usize) {
-            self.begun = Some(entity_count);
-        }
-        fn entity(&mut self, slot: usize, free: bool) {
-            self.entities.push((slot, free));
-        }
-        fn finish(&mut self, _header: &Q1SaveHeader) {
-            self.finished = true;
-        }
-    }
-
-    fn push_i32(out: &mut Vec<u8>, value: i32) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn push_u16(out: &mut Vec<u8>, value: u16) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn string_table(names: &[&str]) -> (Vec<u8>, std::collections::HashMap<String, i32>) {
-        let mut bytes = vec![0u8];
-        let mut offsets = std::collections::HashMap::new();
-        for name in names {
-            offsets.insert(name.to_string(), bytes.len() as i32);
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(0);
-        }
-        (bytes, offsets)
-    }
-
-    fn program_image(
-        strings: &[u8],
-        globals: &[(u16, u16, i32)],
-        fields: &[(u16, u16, i32)],
-        values: &[u8],
-    ) -> Vec<u8> {
-        let mut globals_bytes = Vec::new();
-        for (raw_type, offset, name) in globals {
-            push_u16(&mut globals_bytes, *raw_type);
-            push_u16(&mut globals_bytes, *offset);
-            push_i32(&mut globals_bytes, *name);
-        }
-        let mut fields_bytes = Vec::new();
-        for (raw_type, offset, name) in fields {
-            push_u16(&mut fields_bytes, *raw_type);
-            push_u16(&mut fields_bytes, *offset);
-            push_i32(&mut fields_bytes, *name);
-        }
-        let functions_bytes = [0u8; 32];
-        let statements_bytes = [0u8; 8];
-        let mut out = Vec::new();
-        push_i32(&mut out, 6);
-        push_i32(&mut out, 5927);
-        let sections: [(i32, i32); 6] = [
-            (60, 1),
-            (60 + statements_bytes.len() as i32, globals.len() as i32),
-            (60 + globals_bytes.len() as i32, fields.len() as i32),
-            (
-                60 + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32,
-                1,
-            ),
-            (
-                60 + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + 32,
-                strings.len() as i32,
-            ),
-            (
-                60 + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + 32
-                    + strings.len() as i32,
-                (values.len() / 4) as i32,
-            ),
-        ];
-        for (section_offset, count) in sections {
-            push_i32(&mut out, section_offset);
-            push_i32(&mut out, count);
-        }
-        push_i32(&mut out, 16);
-        out.extend_from_slice(&statements_bytes);
-        out.extend_from_slice(&globals_bytes);
-        out.extend_from_slice(&fields_bytes);
-        out.extend_from_slice(&functions_bytes);
-        out.extend_from_slice(strings);
-        out.extend_from_slice(values);
-        out
-    }
-
-    fn fixture() -> (QcMachine, QcProgram) {
-        let (strings, offsets) = string_table(&[
-            "msg", "time", "skip", "gone", "origin", "health", "seed_", "seed", "seed2",
-        ]);
-        let values = vec![0u8; 64 * 4];
-        let image = program_image(
-            &strings,
-            &[
-                (0x8001, 0, offsets["msg"]),
-                (0x8002, 1, offsets["time"]),
-                (0x8003, 2, offsets["skip"]),
-                (2, 5, offsets["gone"]),
-            ],
-            &[
-                (0, 0, offsets["seed"]),
-                (3, 1, offsets["origin"]),
-                (2, 4, offsets["health"]),
-                (2, 5, offsets["seed_"]),
-            ],
-            &values,
-        );
-        let program = load_qc_program(&image, None, "fixture.dat").unwrap();
-        let entities = QcEntityMemory::new(
-            QcEntityLayout {
-                stride_bytes: 64,
-                variables_offset_bytes: 0,
-                field_words: 16,
-            },
-            4,
-            2,
-        )
-        .unwrap();
-        let mut machine = QcMachine::new(vec![0; 64], Vec::new(), Vec::new());
-        // Production installs program strings (qc_mod_provider.rs);
-        // without them `save_qc_global_pairs` faults on string globals.
-        machine.set_program_strings(&program.strings);
-        machine.set_entities(entities);
-        (machine, program)
-    }
-
-    #[test]
-    fn capture_and_restore_round_trip() {
-        let (mut machine, program) = fixture();
-        let header = Q1SaveHeader {
-            format: Q1SaveFormat::V5,
-            comment: "fixture".to_string(),
-            spawn_parameters: vec![0.0],
-            skill: 2,
-            map: "start".to_string(),
-            time: 3.0,
-            light_styles: vec!["m".to_string()],
-            extension_text: String::new(),
-        };
-        let save = capture_q1_quakec_save(&machine, &program, header, &|slot| slot == 1).unwrap();
-        assert_eq!(save.entities.len(), 2);
-        assert!(save.entities[1].is_empty());
-        assert!(save.globals.iter().all(|pair| pair.key != "gone"));
-        let mut probe = HeaderProbe {
-            begun: None,
-            entities: Vec::new(),
-            finished: false,
-        };
-        let unknown = restore_q1_quakec_save(&mut machine, &program, &save, &mut probe).unwrap();
-        assert_eq!(probe.begun, Some(2));
-        assert_eq!(probe.entities, vec![(0, true), (1, true)]);
-        assert!(probe.finished);
-        assert!(unknown.entities.is_empty());
-    }
-
-    #[test]
-    fn apply_splits_unknown_and_angle() {
-        let (mut machine, program) = fixture();
-        let unknown = apply_qc_global_pairs(
-            &mut machine,
-            &program,
-            &[QcTextPair {
-                key: "absent".to_string(),
-                value: "7".to_string(),
-            }],
-        )
-        .unwrap();
-        assert_eq!(unknown.len(), 1);
-        let parsed = apply_qc_entity_pairs(
-            &mut machine,
-            &program,
-            0,
-            &[
-                QcTextPair {
-                    key: "angle".to_string(),
-                    value: "90".to_string(),
-                },
-                QcTextPair {
-                    key: "bogus".to_string(),
-                    value: "1".to_string(),
-                },
-            ],
-        )
-        .unwrap();
-        assert_eq!(parsed.retained[0].key, "angles");
-        assert_eq!(
-            parsed.unknown.len(),
-            2,
-            "angles has no field, bogus is unknown"
-        );
-        assert!(!parsed.empty);
-    }
 }

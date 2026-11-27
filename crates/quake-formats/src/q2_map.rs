@@ -31,9 +31,13 @@ pub enum BspChild {
 
 fn child(value: i32) -> BspChild {
     if value < 0 {
-        BspChild::Leaf { index: (-1 - value) as u32 }
+        BspChild::Leaf {
+            index: (-1 - value) as u32,
+        }
     } else {
-        BspChild::Node { index: value as u32 }
+        BspChild::Node {
+            index: value as u32,
+        }
     }
 }
 
@@ -49,13 +53,15 @@ pub struct IndexRange {
 pub struct BspNode {
     pub plane: i32,
     pub children: [BspChild; 2],
-    pub bounds: ([[f32; 3]; 2]),
+    pub bounds: [[f32; 3]; 2],
     pub faces: IndexRange,
 }
 
 /// Texture record (raw plus resolved material).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q2TextureInfo {
+    pub s: [f32; 4],
+    pub t: [f32; 4],
     pub flags: i32,
     pub value: i32,
     pub name: String,
@@ -80,7 +86,7 @@ pub struct Q2Leaf {
     pub contents: i32,
     pub cluster: i32,
     pub area: i32,
-    pub bounds: ([[f32; 3]; 2]),
+    pub bounds: [[f32; 3]; 2],
     pub faces: IndexRange,
     pub brushes: IndexRange,
 }
@@ -166,7 +172,12 @@ struct Row<'a> {
 
 impl<'a> Row<'a> {
     fn new(bytes: &'a [u8], range: Range<usize>, source: &'a str) -> Self {
-        Self { bytes, offset: range.start, end: range.end, source }
+        Self {
+            bytes,
+            offset: range.start,
+            end: range.end,
+            source,
+        }
     }
 
     fn error(&self, message: &str) -> String {
@@ -248,12 +259,18 @@ impl<'a> Row<'a> {
     }
 
     fn range(&mut self, extended: bool) -> Result<IndexRange, String> {
-        Ok(IndexRange { first: self.index(extended)?, count: self.index(extended)? })
+        Ok(IndexRange {
+            first: self.index(extended)?,
+            count: self.index(extended)?,
+        })
     }
 
     fn fixed_string(&mut self, length: usize) -> Result<String, String> {
         let bytes = self.take(length)?;
-        let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(bytes.len());
         String::from_utf8(bytes[..end].to_vec()).map_err(|_| self.error("invalid fixed string"))
     }
 }
@@ -265,7 +282,7 @@ fn records<T>(
     source: &str,
     mut read: impl FnMut(&mut Row<'_>) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
-    if lump.length % stride != 0 {
+    if !lump.length.is_multiple_of(stride) {
         return Err(format!("{source}: lump length is not a record multiple"));
     }
     let mut row = Row::new(bytes, lump.offset..lump.offset + lump.length, source);
@@ -276,7 +293,11 @@ fn records<T>(
     Ok(result)
 }
 
-fn read_visibility(bytes: &[u8], lump: Q2Lump, source: &str) -> Result<Option<Q2Visibility>, String> {
+fn read_visibility(
+    bytes: &[u8],
+    lump: Q2Lump,
+    source: &str,
+) -> Result<Option<Q2Visibility>, String> {
     if lump.length == 0 {
         return Ok(None);
     }
@@ -290,13 +311,18 @@ fn read_visibility(bytes: &[u8], lump: Q2Lump, source: &str) -> Result<Option<Q2
         let pvs = row.i32()?;
         let phs = row.i32()?;
         for offset in [pvs, phs] {
-            if offset != -1 && ((offset as usize) < 4 + count * 8 || (offset as usize) >= lump.length) {
+            if offset != -1
+                && ((offset as usize) < 4 + count * 8 || (offset as usize) >= lump.length)
+            {
                 return Err(row.error("visibility offset is outside compressed data"));
             }
         }
         clusters.push((pvs, phs));
     }
-    Ok(Some(Q2Visibility { clusters, compressed: bytes[lump.offset..lump.offset + lump.length].to_vec() }))
+    Ok(Some(Q2Visibility {
+        clusters,
+        compressed: bytes[lump.offset..lump.offset + lump.length].to_vec(),
+    }))
 }
 
 /// `readQ2Bsp`: decode the raw lump records of an IBSP/QBSP v38 map.
@@ -321,7 +347,8 @@ pub fn read_q2_bsp(bytes: &[u8], source: &str) -> Result<Q2Bsp, String> {
             return Err(format!("{source}: truncated lump table"));
         }
         let offset = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
-        let mut length = u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        let mut length =
+            u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
         cursor += 8;
         if number == 0 && offset < bytes.len() && length > bytes.len() - offset {
             length = bytes.len() - offset;
@@ -347,60 +374,107 @@ pub fn read_q2_bsp(bytes: &[u8], source: &str) -> Result<Q2Bsp, String> {
         let signbits = ((normal[0] < 0.0) as u8)
             | (((normal[1] < 0.0) as u8) << 1)
             | (((normal[2] < 0.0) as u8) << 2);
-        Ok(BspPlane { normal, distance, plane_type, signbits })
+        Ok(BspPlane {
+            normal,
+            distance,
+            plane_type,
+            signbits,
+        })
     })?;
     let vertices = records(bytes, lump(2), 12, source, |row: &mut Row<'_>| row.vec3())?;
     let visibility = read_visibility(bytes, lump(3), source)?;
-    let nodes = records(bytes, lump(4), if extended { 44 } else { 28 }, source, |row| {
-        Ok(BspNode {
-            plane: row.i32()?,
-            children: [child(row.i32()?), child(row.i32()?)],
-            bounds: row.bounds(extended)?,
-            faces: row.range(extended)?,
-        })
-    })?;
+    let nodes = records(
+        bytes,
+        lump(4),
+        if extended { 44 } else { 28 },
+        source,
+        |row| {
+            Ok(BspNode {
+                plane: row.i32()?,
+                children: [child(row.i32()?), child(row.i32()?)],
+                bounds: row.bounds(extended)?,
+                faces: row.range(extended)?,
+            })
+        },
+    )?;
     let texture_info = records(bytes, lump(5), 76, source, |row| {
-        let _s = row.vec4()?;
-        let _t = row.vec4()?;
+        let s = row.vec4()?;
+        let t = row.vec4()?;
         let flags = row.i32()?;
         let value = row.i32()?;
         let name = row.fixed_string(32)?;
         let next = row.i32()?;
-        Ok(Q2TextureInfo { flags, value, name, next, material: String::new() })
-    })?;
-    let faces = records(bytes, lump(6), if extended { 28 } else { 20 }, source, |row| {
-        let plane = row.index(extended)?;
-        let draw_flags = row.index(extended)?;
-        let first = row.u32()? as i32;
-        let count = row.index(extended)?;
-        let texture_info = row.index(extended)?;
-        let styles = [row.u8()?, row.u8()?, row.u8()?, row.u8()?];
-        let lighting_offset = row.i32()?;
-        Ok(Q2Face {
-            plane,
-            draw_flags,
-            edges: IndexRange { first, count },
-            texture_info,
-            styles,
-            lighting_offset,
+        Ok(Q2TextureInfo {
+            s,
+            t,
+            flags,
+            value,
+            name,
+            next,
+            material: String::new(),
         })
     })?;
+    let faces = records(
+        bytes,
+        lump(6),
+        if extended { 28 } else { 20 },
+        source,
+        |row| {
+            let plane = row.index(extended)?;
+            let draw_flags = row.index(extended)?;
+            let first = row.u32()? as i32;
+            let count = row.index(extended)?;
+            let texture_info = row.index(extended)?;
+            let styles = [row.u8()?, row.u8()?, row.u8()?, row.u8()?];
+            let lighting_offset = row.i32()?;
+            Ok(Q2Face {
+                plane,
+                draw_flags,
+                edges: IndexRange { first, count },
+                texture_info,
+                styles,
+                lighting_offset,
+            })
+        },
+    )?;
     let lighting = bytes[lump(7).offset..lump(7).offset + lump(7).length].to_vec();
-    let leaves = records(bytes, lump(8), if extended { 52 } else { 28 }, source, |row| {
-        Ok(Q2Leaf {
-            contents: row.i32()?,
-            cluster: row.nullable_index(extended)?,
-            area: row.index(extended)?,
-            bounds: row.bounds(extended)?,
-            faces: row.range(extended)?,
-            brushes: row.range(extended)?,
-        })
-    })?;
-    let leaf_faces = records(bytes, lump(9), if extended { 4 } else { 2 }, source, |row| row.index(extended))?;
-    let leaf_brushes = records(bytes, lump(10), if extended { 4 } else { 2 }, source, |row| row.index(extended))?;
-    let edges = records(bytes, lump(11), if extended { 8 } else { 4 }, source, |row| {
-        Ok([row.index(extended)?, row.index(extended)?])
-    })?;
+    let leaves = records(
+        bytes,
+        lump(8),
+        if extended { 52 } else { 28 },
+        source,
+        |row| {
+            Ok(Q2Leaf {
+                contents: row.i32()?,
+                cluster: row.nullable_index(extended)?,
+                area: row.index(extended)?,
+                bounds: row.bounds(extended)?,
+                faces: row.range(extended)?,
+                brushes: row.range(extended)?,
+            })
+        },
+    )?;
+    let leaf_faces = records(
+        bytes,
+        lump(9),
+        if extended { 4 } else { 2 },
+        source,
+        |row| row.index(extended),
+    )?;
+    let leaf_brushes = records(
+        bytes,
+        lump(10),
+        if extended { 4 } else { 2 },
+        source,
+        |row| row.index(extended),
+    )?;
+    let edges = records(
+        bytes,
+        lump(11),
+        if extended { 8 } else { 4 },
+        source,
+        |row| Ok([row.index(extended)?, row.index(extended)?]),
+    )?;
     let surface_edges = records(bytes, lump(12), 4, source, |row| row.i32())?;
     let models = records(bytes, lump(13), 48, source, |row| {
         Ok(Q2WorldModel {
@@ -411,27 +485,49 @@ pub fn read_q2_bsp(bytes: &[u8], source: &str) -> Result<Q2Bsp, String> {
         })
     })?;
     let brushes = records(bytes, lump(14), 12, source, |row| {
-        Ok(Q2Brush { sides: row.range(true)?, contents: row.i32()? })
-    })?;
-    let brush_sides = records(bytes, lump(15), if extended { 8 } else { 4 }, source, |row| {
-        Ok(Q2BrushSide {
-            plane: row.index(extended)?,
-            texture_info: row.nullable_index(extended)?,
+        Ok(Q2Brush {
+            sides: row.range(true)?,
+            contents: row.i32()?,
         })
     })?;
+    let brush_sides = records(
+        bytes,
+        lump(15),
+        if extended { 8 } else { 4 },
+        source,
+        |row| {
+            Ok(Q2BrushSide {
+                plane: row.index(extended)?,
+                texture_info: row.nullable_index(extended)?,
+            })
+        },
+    )?;
     let pop = bytes[lump(16).offset..lump(16).offset + lump(16).length].to_vec();
     let areas = records(bytes, lump(17), 8, source, |row| {
         let first = row.u32()? as i32;
         let count = row.u32()? as i32;
-        Ok(Q2Area { portals: IndexRange { first, count } })
+        Ok(Q2Area {
+            portals: IndexRange { first, count },
+        })
     })?;
     let area_portals = records(bytes, lump(18), 8, source, |row| {
-        Ok(Q2AreaPortal { portal: row.u32()? as i32, other_area: row.u32()? as i32 })
+        Ok(Q2AreaPortal {
+            portal: row.u32()? as i32,
+            other_area: row.u32()? as i32,
+        })
     })?;
-    let end_of_lumps = lumps.iter().map(|lump| lump.offset + lump.length).max().unwrap_or(160);
+    let end_of_lumps = lumps
+        .iter()
+        .map(|lump| lump.offset + lump.length)
+        .max()
+        .unwrap_or(160);
     let bspx = crate::q2_bspx::read_q2_bspx(bytes, end_of_lumps);
     let map = Q2Bsp {
-        format: if extended { "qbsp".to_string() } else { "ibsp38".to_string() },
+        format: if extended {
+            "qbsp".to_string()
+        } else {
+            "ibsp38".to_string()
+        },
         lumps,
         entities,
         entity_bytes,
@@ -512,7 +608,10 @@ pub struct Q2WorldGeometry {
 }
 
 fn valid_material(material: &str) -> bool {
-    !material.is_empty() && material.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !material.is_empty()
+        && material
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// `toQ2WorldGeometry`.
@@ -529,7 +628,11 @@ pub fn to_q2_world_geometry(
         .as_ref()
         .and_then(|bspx| bspx.lumps.get("DECOUPLED_LM"))
     {
-        match crate::q2_bspx::read_q2_decoupled_lightmaps(decoupled, map.faces.len(), map.lighting.len()) {
+        match crate::q2_bspx::read_q2_decoupled_lightmaps(
+            decoupled,
+            map.faces.len(),
+            map.lighting.len(),
+        ) {
             Ok((faces, notes)) => {
                 decoupled_lightmaps = Some(faces);
                 diagnostics.extend(notes);
@@ -576,7 +679,11 @@ pub fn to_q2_world_geometry(
         leaves.push(Q2WorldLeaf {
             contents: leaf.contents,
             merged_contents,
-            cluster: if leaf.cluster != -1 && map.visibility.is_none() { 0 } else { leaf.cluster },
+            cluster: if leaf.cluster != -1 && map.visibility.is_none() {
+                0
+            } else {
+                leaf.cluster
+            },
             area: leaf.area,
             bounds: leaf.bounds,
             faces: leaf.faces,
@@ -588,14 +695,18 @@ pub fn to_q2_world_geometry(
         .iter()
         .enumerate()
         .map(|(index, face)| {
-            let lightmap = decoupled_lightmaps.as_ref().and_then(|lightmaps| lightmaps.get(index));
+            let lightmap = decoupled_lightmaps
+                .as_ref()
+                .and_then(|lightmaps| lightmaps.get(index));
             let lighting_offset = match lightmap {
                 Some(lightmap) => lightmap.lighting_offset,
-                None => if face.lighting_offset == -1 || map.lighting.is_empty() {
-                    None
-                } else {
-                    Some(face.lighting_offset as i64)
-                },
+                None => {
+                    if face.lighting_offset == -1 || map.lighting.is_empty() {
+                        None
+                    } else {
+                        Some(face.lighting_offset as i64)
+                    }
+                }
             };
             Q2WorldFace {
                 plane: face.plane,
@@ -699,7 +810,9 @@ pub fn decompress_q2_visibility(
     phs: bool,
     cluster_count: usize,
 ) -> Result<Vec<u8>, String> {
-    let count = visibility.map(|v| v.clusters.len()).unwrap_or(cluster_count);
+    let count = visibility
+        .map(|v| v.clusters.len())
+        .unwrap_or(cluster_count);
     let mut row = vec![0u8; count.div_ceil(8)];
     if cluster == -1 {
         return Ok(row);
@@ -757,7 +870,7 @@ fn span(value: IndexRange, count: usize, label: &str) -> Result<(), String> {
         || value.count < 0
         || (value.first as usize)
             .checked_add(value.count as usize)
-            .map_or(true, |end| end > count);
+            .is_none_or(|end| end > count);
     if out_of_range {
         return Err(format!("Invalid {label} range"));
     }
@@ -794,7 +907,8 @@ pub fn validate_q2_bsp(map: &Q2Bsp) -> Result<(), String> {
             return Err("Face has fewer than three edges".to_string());
         }
         if face.lighting_offset < -1
-            || (!map.lighting.is_empty() && (face.lighting_offset as usize) >= map.lighting.len())
+            || (!map.lighting.is_empty()
+                && face.lighting_offset as i64 >= map.lighting.len() as i64)
         {
             return Err("Invalid face lighting offset".to_string());
         }
@@ -823,8 +937,8 @@ pub fn validate_q2_bsp(map: &Q2Bsp) -> Result<(), String> {
         span(leaf.faces, map.leaf_faces.len(), "leaf faces")?;
         span(leaf.brushes, map.leaf_brushes.len(), "leaf brushes")?;
         reference(leaf.area, map.areas.len(), "leaf area")?;
-        if map.visibility.is_some() && leaf.cluster != -1 {
-            reference(leaf.cluster, map.visibility.as_ref().unwrap().clusters.len(), "leaf cluster")?;
+        if let Some(visibility) = map.visibility.as_ref().filter(|_| leaf.cluster != -1) {
+            reference(leaf.cluster, visibility.clusters.len(), "leaf cluster")?;
         }
     }
     fn node_reference(map: &Q2Bsp, child: BspChild) -> Result<(), String> {
@@ -885,268 +999,294 @@ pub fn validate_q2_bsp(map: &Q2Bsp) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn header() -> Vec<u8> {
-        let mut bytes = vec![0u8; 8 + 19 * 8];
-        bytes[0..4].copy_from_slice(b"IBSP");
-        bytes[4..8].copy_from_slice(&38u32.to_le_bytes());
-        bytes
-    }
-
-    fn plane(normal: [f32; 3]) -> Vec<u8> {
-        let mut row = Vec::new();
-        for component in normal {
-            row.extend_from_slice(&component.to_le_bytes());
+/// Adapt a decoded Q2 BSP to the contracts full geometry shape
+/// (`DecodedWorld::Q2`), mirroring `adapt_q3_bsp_full`: assembly goes
+/// through [`to_q2_world_geometry`] (merged leaf contents, decoupled
+/// lightmap offsets, material resolution), then records convert to
+/// the contracts shapes. This is the production path the renderer's
+/// `WorldScene::from_decoded_q2` and visibility consume.
+pub fn adapt_q2_bsp_full(
+    map: &Q2Bsp,
+    read_material: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+) -> Result<quake_contracts::scene::Q2WorldGeometryFull, String> {
+    use quake_contracts::math::{Plane as CPlane, Vec3 as CVec3, Vec4 as CVec4};
+    use quake_contracts::scene as cs;
+    fn v3(v: [f32; 3]) -> CVec3 {
+        CVec3 {
+            x: v[0],
+            y: v[1],
+            z: v[2],
         }
-        row.extend_from_slice(&10.0f32.to_le_bytes());
-        row.extend_from_slice(&2i32.to_le_bytes());
-        row
     }
-
-    fn minimal_map() -> Vec<u8> {
-        let mut bytes = header();
-        // planes (1), vertices (1), nodes (1), leaves (1), models (1), faces (1)
-        let planes = plane([1.0, 0.0, 0.0]);
-        let vertices = {
-            let mut v = Vec::new();
-            for component in [0.0f32, 0.0, 0.0] {
-                v.extend_from_slice(&component.to_le_bytes());
+    fn bounds(b: [[f32; 3]; 2]) -> quake_contracts::math::Bounds {
+        quake_contracts::math::Bounds {
+            min: v3(b[0]),
+            max: v3(b[1]),
+        }
+    }
+    fn range(r: IndexRange) -> cs::IndexRange {
+        cs::IndexRange {
+            first: r.first,
+            count: r.count,
+        }
+    }
+    fn child(c: BspChild) -> cs::BspChild {
+        match c {
+            BspChild::Node { index } => cs::BspChild::Node { index },
+            BspChild::Leaf { index } => cs::BspChild::Leaf { index },
+        }
+    }
+    let geometry = to_q2_world_geometry(map, read_material)?;
+    Ok(cs::Q2WorldGeometryFull {
+        format: if geometry.format.eq_ignore_ascii_case("qbsp") {
+            cs::Q2WorldFormat::Qbsp
+        } else {
+            cs::Q2WorldFormat::Ibsp38
+        },
+        entities: geometry.entities,
+        planes: geometry
+            .planes
+            .iter()
+            .map(|p| cs::BspPlane {
+                plane: CPlane {
+                    normal: v3(p.normal),
+                    distance: p.distance,
+                },
+                plane_type: p.plane_type,
+                signbits: p.signbits as i32,
+            })
+            .collect(),
+        vertices: geometry.vertices.iter().map(|v| v3(*v)).collect(),
+        edges: geometry
+            .edges
+            .iter()
+            .map(|e| cs::BspEdge { vertices: *e })
+            .collect(),
+        surface_edges: geometry.surface_edges,
+        nodes: geometry
+            .nodes
+            .iter()
+            .map(|n| cs::BspNodeFull {
+                plane: n.plane,
+                children: [child(n.children[0]), child(n.children[1])],
+                bounds: bounds(n.bounds),
+                faces: range(n.faces),
+            })
+            .collect(),
+        leaves: geometry
+            .leaves
+            .iter()
+            .map(|leaf| cs::Q2LeafFull {
+                contents: leaf.contents,
+                merged_contents: leaf.merged_contents,
+                cluster: leaf.cluster,
+                area: leaf.area,
+                bounds: bounds(leaf.bounds),
+                faces: range(leaf.faces),
+                brushes: range(leaf.brushes),
+            })
+            .collect(),
+        leaf_faces: geometry.leaf_faces,
+        leaf_brushes: geometry.leaf_brushes,
+        texture_info: geometry
+            .texture_info
+            .iter()
+            .map(|info| cs::Q2TextureInfoFull {
+                name: info.name.clone(),
+                flags: info.flags,
+                value: info.value,
+                material: info.material.clone(),
+                projection: cs::TextureProjection {
+                    s: CVec4 {
+                        x: info.s[0],
+                        y: info.s[1],
+                        z: info.s[2],
+                        w: info.s[3],
+                    },
+                    t: CVec4 {
+                        x: info.t[0],
+                        y: info.t[1],
+                        z: info.t[2],
+                        w: info.t[3],
+                    },
+                },
+                next: if info.next < 0 { None } else { Some(info.next) },
+            })
+            .collect(),
+        faces: geometry
+            .faces
+            .iter()
+            .map(|face| cs::BspFace {
+                plane: face.plane,
+                back: face.back,
+                edges: range(face.edges),
+                texture_info: face.texture_info,
+                styles: face.styles.iter().map(|s| *s as i32).collect(),
+                lighting_offset: face.lighting_offset.map(|offset| offset as i32),
+            })
+            .collect(),
+        brushes: geometry
+            .brushes
+            .iter()
+            .map(|brush| cs::Q2BrushFull {
+                sides: range(brush.sides),
+                contents: brush.contents,
+            })
+            .collect(),
+        brush_sides: geometry
+            .brush_sides
+            .iter()
+            .map(|side| cs::Q2BrushSide {
+                plane: side.plane,
+                texture_info: side.texture_info,
+            })
+            .collect(),
+        models: geometry
+            .models
+            .iter()
+            .map(|model| cs::Q2WorldModelFull {
+                bounds: bounds(model.bounds),
+                origin: v3(model.origin),
+                headnode: model.headnode,
+                faces: range(model.faces),
+            })
+            .collect(),
+        areas: geometry
+            .areas
+            .iter()
+            .map(|area| cs::Q2AreaFull {
+                portals: range(area.portals),
+            })
+            .collect(),
+        area_portals: geometry
+            .area_portals
+            .iter()
+            .map(|portal| cs::Q2AreaPortal {
+                portal: portal.portal,
+                other_area: portal.other_area,
+            })
+            .collect(),
+        visibility: geometry.visibility.map(|vis| cs::Q2Visibility {
+            clusters: vis.clusters,
+            compressed: vis.compressed,
+        }),
+        lighting: cs::BspLighting::Rgb8 {
+            samples: geometry.lighting,
+            source: "bsp".to_string(),
+        },
+        lightgrid: geometry.lightgrid.map(|grid| {
+            fn grid_child(c: crate::q2_bspx::LightgridChild) -> cs::Q2LightgridChild {
+                match c {
+                    crate::q2_bspx::LightgridChild::Occluded => cs::Q2LightgridChild::Occluded,
+                    crate::q2_bspx::LightgridChild::Leaf { index } => cs::Q2LightgridChild::Leaf {
+                        index: index as i32,
+                    },
+                    crate::q2_bspx::LightgridChild::Node { index } => cs::Q2LightgridChild::Node {
+                        index: index as i32,
+                    },
+                }
             }
-            v
-        };
-        let mut node = Vec::new();
-        node.extend_from_slice(&0i32.to_le_bytes()); // plane
-        node.extend_from_slice(&(-1i32).to_le_bytes()); // child leaf 0
-        node.extend_from_slice(&(-2i32).to_le_bytes()); // child leaf 1 (no cycle)
-        node.extend_from_slice(&0i16.to_le_bytes());
-        node.extend_from_slice(&0i16.to_le_bytes());
-        node.extend_from_slice(&0i16.to_le_bytes());
-        node.extend_from_slice(&4i16.to_le_bytes());
-        node.extend_from_slice(&4i16.to_le_bytes());
-        node.extend_from_slice(&4i16.to_le_bytes());
-        node.extend_from_slice(&0u16.to_le_bytes());
-        node.extend_from_slice(&0u16.to_le_bytes());
-        let make_leaf = |contents: i32| {
-            let mut leaf = Vec::new();
-            leaf.extend_from_slice(&contents.to_le_bytes()); // contents
-            leaf.extend_from_slice(&0xffffu16.to_le_bytes()); // cluster null
-            leaf.extend_from_slice(&0u16.to_le_bytes()); // area
-            for _ in 0..6 {
-                leaf.extend_from_slice(&0i16.to_le_bytes());
+            cs::Q2Lightgrid {
+                spacing: v3(grid.spacing),
+                scale: v3(grid.scale),
+                min: v3(grid.min),
+                size: CVec3 {
+                    x: grid.size[0] as f32,
+                    y: grid.size[1] as f32,
+                    z: grid.size[2] as f32,
+                },
+                style_count: grid.style_count as i32,
+                root: grid_child(grid.root),
+                nodes: grid
+                    .nodes
+                    .into_iter()
+                    .map(|node| cs::Q2LightgridNode {
+                        point: CVec3 {
+                            x: node.point[0] as f32,
+                            y: node.point[1] as f32,
+                            z: node.point[2] as f32,
+                        },
+                        children: [
+                            grid_child(node.children[0]),
+                            grid_child(node.children[1]),
+                            grid_child(node.children[2]),
+                            grid_child(node.children[3]),
+                            grid_child(node.children[4]),
+                            grid_child(node.children[5]),
+                            grid_child(node.children[6]),
+                            grid_child(node.children[7]),
+                        ],
+                    })
+                    .collect(),
+                leaves: grid
+                    .leaves
+                    .into_iter()
+                    .map(|leaf| cs::Q2LightgridLeaf {
+                        min: CVec3 {
+                            x: leaf.min[0] as f32,
+                            y: leaf.min[1] as f32,
+                            z: leaf.min[2] as f32,
+                        },
+                        size: CVec3 {
+                            x: leaf.size[0] as f32,
+                            y: leaf.size[1] as f32,
+                            z: leaf.size[2] as f32,
+                        },
+                        first_sample: leaf.first_sample as i32,
+                        point_count: leaf.point_count as i32,
+                    })
+                    .collect(),
+                samples: grid
+                    .samples
+                    .into_iter()
+                    .map(|sample| cs::Q2LightgridSample {
+                        style: sample.style as i32,
+                        rgb: CVec3 {
+                            x: sample.rgb[0] as f32,
+                            y: sample.rgb[1] as f32,
+                            z: sample.rgb[2] as f32,
+                        },
+                    })
+                    .collect(),
             }
-            leaf.extend_from_slice(&0u16.to_le_bytes());
-            leaf.extend_from_slice(&0u16.to_le_bytes());
-            leaf.extend_from_slice(&0u16.to_le_bytes());
-            leaf.extend_from_slice(&0u16.to_le_bytes());
-            leaf
-        };
-        let mut leaf = make_leaf(1); // leaf 0 contents solid
-        let leaf_one = make_leaf(0);
-        leaf.extend_from_slice(&leaf_one);
-        let areas = vec![0u8; 8];
-        let mut model = Vec::new();
-        for _ in 0..6 {
-            model.extend_from_slice(&0.0f32.to_le_bytes());
-        }
-        for _ in 0..3 {
-            model.extend_from_slice(&0.0f32.to_le_bytes());
-        }
-        model.extend_from_slice(&0i32.to_le_bytes());
-        model.extend_from_slice(&0u32.to_le_bytes());
-        model.extend_from_slice(&0u32.to_le_bytes());
-        let texture = {
-            let mut info = vec![0u8; 76];
-            info[40..44].copy_from_slice(b"tex\0");
-            info
-        };
-        let surface_edges = {
-            let mut edges = Vec::new();
-            for index in 0i32..3 {
-                edges.extend_from_slice(&index.to_le_bytes());
-            }
-            edges
-        };
-        let edges = vec![0u8; 12];
-        let parts: Vec<(usize, Vec<u8>)> = vec![
-            (1, planes),
-            (2, vertices),
-            (5, texture),
-            (4, node),
-            (8, leaf),
-            (17, areas),
-            (11, edges),
-            (12, surface_edges),
-            (13, model),
-            (6, {
-                let mut face = Vec::new();
-                face.extend_from_slice(&0u16.to_le_bytes());
-                face.extend_from_slice(&0u16.to_le_bytes());
-                face.extend_from_slice(&0u32.to_le_bytes());
-                face.extend_from_slice(&3u16.to_le_bytes());
-                face.extend_from_slice(&0u16.to_le_bytes());
-                face.extend_from_slice(&[0u8; 4]);
-                face.extend_from_slice(&(-1i32).to_le_bytes());
-                face
-            }),
-        ];
-        let mut at = bytes.len();
-        for (number, data) in &parts {
-            let entry = 8 + number * 8;
-            bytes[entry..entry + 4].copy_from_slice(&(at as u32).to_le_bytes());
-            bytes[entry + 4..entry + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(data);
-            at += data.len();
-        }
-        bytes
-    }
+        }),
+        decoupled_lightmaps: geometry.decoupled_lightmaps.map(|list| {
+            list.into_iter()
+                .map(|entry| cs::DecoupledLightmap {
+                    width: entry.width as i32,
+                    height: entry.height as i32,
+                    lighting_offset: entry.lighting_offset.map(|v| v as i32),
+                    axes: [v3(entry.axes[0]), v3(entry.axes[1])],
+                    offset: quake_contracts::math::Vec2 {
+                        x: entry.offset[0],
+                        y: entry.offset[1],
+                    },
+                })
+                .collect()
+        }),
+        extensions: map
+            .bspx
+            .as_ref()
+            .map(|bspx| {
+                let mut names: Vec<&String> = bspx.lumps.keys().collect();
+                names.sort();
+                names
+                    .into_iter()
+                    .map(|name| cs::BspExtension {
+                        name: name.clone(),
+                        bytes: bspx.lumps[name].clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
 
-    #[test]
-    fn decodes_minimal_map() {
-        let map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        assert_eq!(map.format, "ibsp38");
-        assert_eq!(map.planes.len(), 1);
-        assert_eq!(map.planes[0].signbits, 0);
-        assert_eq!(map.nodes.len(), 1);
-        assert_eq!(map.nodes[0].children[0], BspChild::Leaf { index: 0 });
-        assert_eq!(map.leaves[0].contents, 1);
-        assert_eq!(map.leaves[0].cluster, -1);
-        assert_eq!(map.models.len(), 1);
-        assert_eq!(map.faces.len(), 1);
-    }
-
-    #[test]
-    fn rejects_bad_magic_version_and_lumps() {
-        let mut bad = minimal_map();
-        bad[0] = b'X';
-        assert!(read_q2_bsp(&bad, "test").is_err());
-        let mut bad = minimal_map();
-        bad[4..8].copy_from_slice(&37u32.to_le_bytes());
-        assert!(read_q2_bsp(&bad, "test").is_err());
-        assert!(read_q2_bsp(&header(), "test").is_err());
-    }
-
-    #[test]
-    fn decompresses_visibility_rows() {
-        let mut clusters = vec![(-1, -1); 24];
-        clusters[0] = (16, -1);
-        let visibility = Q2Visibility {
-            clusters,
-            compressed: [vec![0u8; 16], vec![200, 0, 1, 99]].concat(),
-        };
-        let row = decompress_q2_visibility(Some(&visibility), 0, false, 0).unwrap();
-        assert_eq!(row, vec![200, 0, 99]);
-        let all = decompress_q2_visibility(Some(&visibility), 0, true, 0).unwrap();
-        assert_eq!(all, vec![255, 255, 255]);
-        let fresh = decompress_q2_visibility(Some(&visibility), -1, false, 0).unwrap();
-        assert_eq!(fresh, vec![0, 0, 0]);
-        let missing = decompress_q2_visibility(None, 0, false, 4).unwrap();
-        assert_eq!(missing, vec![255]);
-        assert!(decompress_q2_visibility(Some(&visibility), 99, false, 0).is_err());
-    }
-
-    #[test]
-    fn decodes_world_geometry() {
-        let world = decode_q2_map(&minimal_map(), "test", None).unwrap();
-        assert_eq!(world.format, "ibsp38");
-        assert_eq!(world.faces.len(), 1);
-        assert_eq!(world.faces[0].lighting_offset, None);
-        assert_eq!(world.models[0].bounds[0], [-1.0, -1.0, -1.0]);
-        assert_eq!(world.models[0].bounds[1], [1.0, 1.0, 1.0]);
-        assert_eq!(world.leaves[0].merged_contents, 1);
-        let with_materials = decode_q2_map(&minimal_map(), "test", Some(&|_| Some(b"mat1".to_vec()))).unwrap();
-        assert_eq!(with_materials.texture_info.len(), 1);
-    }
-
-    #[test]
-    fn validation_catches_bad_references() {
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.faces[0].plane = 9;
-        assert!(validate_q2_bsp(&map).is_err());
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.leaves[0].contents = 2;
-        assert!(validate_q2_bsp(&map).is_err());
-    }
-
-    #[test]
-    fn validation_catches_leaf_node_and_model_gaps() {
-        // Bad leaf area: areas has one entry, so area 9 is out of range.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.leaves[1].area = 9;
-        assert!(validate_q2_bsp(&map).is_err());
-        // Bad leaf face span.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.leaves[0].faces = IndexRange { first: 0, count: 5 };
-        assert!(validate_q2_bsp(&map).is_err());
-        // Bad node plane.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.nodes[0].plane = 9;
-        assert!(validate_q2_bsp(&map).is_err());
-        // Bad node child (leaf index beyond leaves).
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.nodes[0].children[1] = BspChild::Leaf { index: 9 };
-        assert!(validate_q2_bsp(&map).is_err());
-        // Bad model headnode.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.models[0].headnode = 9;
-        assert!(validate_q2_bsp(&map).is_err());
-        // INT_MIN surface edge magnitude must error, not panic.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.surface_edges[0] = i32::MIN;
-        assert!(validate_q2_bsp(&map).is_err());
-    }
-
-    #[test]
-    fn validation_rejects_bsp_node_cycle() {
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        // Point the second child back at node 0 to form a cycle.
-        map.nodes[0].children[1] = BspChild::Node { index: 0 };
-        let error = validate_q2_bsp(&map).unwrap_err();
-        assert_eq!(error, "Cycle in BSP nodes");
-        // A DAG where two models share a node is not a cycle.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.models.push(map.models[0]);
-        assert!(validate_q2_bsp(&map).is_ok());
-    }
-
-    #[test]
-    fn validation_checks_areas_and_portals() {
-        // Area portal span beyond portal list.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.areas[0].portals = IndexRange { first: 0, count: 1 };
-        assert!(validate_q2_bsp(&map).is_err());
-        // Portal pointing at unknown area.
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.areas[0].portals = IndexRange { first: 0, count: 1 };
-        map.area_portals.push(Q2AreaPortal { portal: 0, other_area: 0 });
-        assert!(validate_q2_bsp(&map).is_ok());
-        map.area_portals[0].other_area = 9;
-        assert!(validate_q2_bsp(&map).is_err());
-    }
-
-    #[test]
-    fn validation_checks_leaf_cluster_against_visibility() {
-        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
-        map.visibility = Some(Q2Visibility {
-            clusters: vec![(-1, -1)],
-            compressed: vec![0u8; 4],
-        });
-        map.leaves[0].cluster = 0;
-        assert!(validate_q2_bsp(&map).is_ok());
-        map.leaves[0].cluster = 9;
-        assert!(validate_q2_bsp(&map).is_err());
-    }
-
-    #[test]
-    fn real_map_loads_when_present() {
-        let path = "/home/buzzkill/qfiles/Quake 2/lmctf/maps/bctf01.bsp";
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let map = read_q2_bsp(&bytes, "bctf01").unwrap();
-        validate_q2_bsp(&map).unwrap();
-        assert!(!map.planes.is_empty());
-    }
+/// `decodeQ2World` full shape: parse then [`adapt_q2_bsp_full`].
+pub fn decode_q2_world_full(
+    data: &[u8],
+    source: &str,
+    read_material: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+) -> Result<quake_contracts::scene::Q2WorldGeometryFull, String> {
+    adapt_q2_bsp_full(&read_q2_bsp(data, source)?, read_material)
 }

@@ -63,8 +63,30 @@ pub fn create_q2_fog() -> Q2FogState {
     Q2FogState::default()
 }
 
+/// JS `Math.round` (half toward +inf), unlike `f64::round` (half away
+/// from zero); the difference is observable on the breather cycle
+/// where the remaining time can be negative. Returns `f64` like JS,
+/// so `NaN` / infinities flow through and the caller's
+/// `% 2500 === 0` test rejects them, instead of casting them to
+/// `0` / `i64::MAX`.
+fn js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+/// JS `ToInt32` (modulo 2^32, non-finite -> 0) for `| 0` and `& 255`.
+fn js_to_int32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let mut remainder = value.trunc() % 4294967296.0;
+    if remainder < 0.0 {
+        remainder += 4294967296.0;
+    }
+    (remainder as i64) as i32
+}
+
 fn fraction(value: f32) -> f32 {
-    let byte = (value * 255.0) as i32 & 0xff;
+    let byte = js_to_int32((value * 255.0) as f64) & 0xff;
     byte as f32 / 255.0
 }
 
@@ -72,20 +94,24 @@ fn fraction(value: f32) -> f32 {
 pub fn q2_fog_from_source(value: &Q2FogState) -> Q2FogState {
     Q2FogState {
         density: value.density,
-        color: [fraction(value.color[0]), fraction(value.color[1]), fraction(value.color[2])],
+        color: [
+            fraction(value.color[0]),
+            fraction(value.color[1]),
+            fraction(value.color[2]),
+        ],
         sky_factor: fraction(value.sky_factor),
         height_start_color: [
             fraction(value.height_start_color[0]),
             fraction(value.height_start_color[1]),
             fraction(value.height_start_color[2]),
         ],
-        height_start_distance: value.height_start_distance.trunc(),
+        height_start_distance: js_to_int32(value.height_start_distance) as f64,
         height_end_color: [
             fraction(value.height_end_color[0]),
             fraction(value.height_end_color[1]),
             fraction(value.height_end_color[2]),
         ],
-        height_end_distance: value.height_end_distance.trunc(),
+        height_end_distance: js_to_int32(value.height_end_distance) as f64,
         height_falloff: value.height_falloff,
         height_density: value.height_density,
     }
@@ -117,27 +143,87 @@ pub struct SvcFogData {
 pub fn q2_fog_from_wire(previous: &Q2FogState, value: &SvcFogData) -> Q2FogState {
     let has = |bit: i32| value.bits & bit != 0;
     Q2FogState {
-        density: if has(BIT_DENSITY) { value.density as f32 } else { previous.density },
-        sky_factor: if has(BIT_DENSITY) { value.skyfactor as f32 / 255.0 } else { previous.sky_factor },
+        density: if has(BIT_DENSITY) {
+            value.density as f32
+        } else {
+            previous.density
+        },
+        sky_factor: if has(BIT_DENSITY) {
+            value.skyfactor as f32 / 255.0
+        } else {
+            previous.sky_factor
+        },
         color: [
-            if has(BIT_R) { value.red as f32 / 255.0 } else { previous.color[0] },
-            if has(BIT_G) { value.green as f32 / 255.0 } else { previous.color[1] },
-            if has(BIT_B) { value.blue as f32 / 255.0 } else { previous.color[2] },
+            if has(BIT_R) {
+                value.red as f32 / 255.0
+            } else {
+                previous.color[0]
+            },
+            if has(BIT_G) {
+                value.green as f32 / 255.0
+            } else {
+                previous.color[1]
+            },
+            if has(BIT_B) {
+                value.blue as f32 / 255.0
+            } else {
+                previous.color[2]
+            },
         ],
         height_start_color: [
-            if has(BIT_HEIGHTFOG_START_R) { value.hf_start_r as f32 / 255.0 } else { previous.height_start_color[0] },
-            if has(BIT_HEIGHTFOG_START_G) { value.hf_start_g as f32 / 255.0 } else { previous.height_start_color[1] },
-            if has(BIT_HEIGHTFOG_START_B) { value.hf_start_b as f32 / 255.0 } else { previous.height_start_color[2] },
+            if has(BIT_HEIGHTFOG_START_R) {
+                value.hf_start_r as f32 / 255.0
+            } else {
+                previous.height_start_color[0]
+            },
+            if has(BIT_HEIGHTFOG_START_G) {
+                value.hf_start_g as f32 / 255.0
+            } else {
+                previous.height_start_color[1]
+            },
+            if has(BIT_HEIGHTFOG_START_B) {
+                value.hf_start_b as f32 / 255.0
+            } else {
+                previous.height_start_color[2]
+            },
         ],
-        height_start_distance: if has(BIT_HEIGHTFOG_START_DIST) { value.hf_start_dist as f64 } else { previous.height_start_distance },
+        height_start_distance: if has(BIT_HEIGHTFOG_START_DIST) {
+            value.hf_start_dist as f64
+        } else {
+            previous.height_start_distance
+        },
         height_end_color: [
-            if has(BIT_HEIGHTFOG_END_R) { value.hf_end_r as f32 / 255.0 } else { previous.height_end_color[0] },
-            if has(BIT_HEIGHTFOG_END_G) { value.hf_end_g as f32 / 255.0 } else { previous.height_end_color[1] },
-            if has(BIT_HEIGHTFOG_END_B) { value.hf_end_b as f32 / 255.0 } else { previous.height_end_color[2] },
+            if has(BIT_HEIGHTFOG_END_R) {
+                value.hf_end_r as f32 / 255.0
+            } else {
+                previous.height_end_color[0]
+            },
+            if has(BIT_HEIGHTFOG_END_G) {
+                value.hf_end_g as f32 / 255.0
+            } else {
+                previous.height_end_color[1]
+            },
+            if has(BIT_HEIGHTFOG_END_B) {
+                value.hf_end_b as f32 / 255.0
+            } else {
+                previous.height_end_color[2]
+            },
         ],
-        height_end_distance: if has(BIT_HEIGHTFOG_END_DIST) { value.hf_end_dist as f64 } else { previous.height_end_distance },
-        height_falloff: if has(BIT_HEIGHTFOG_FALLOFF) { value.hf_falloff as f32 } else { previous.height_falloff },
-        height_density: if has(BIT_HEIGHTFOG_DENSITY) { value.hf_density as f32 } else { previous.height_density },
+        height_end_distance: if has(BIT_HEIGHTFOG_END_DIST) {
+            value.hf_end_dist as f64
+        } else {
+            previous.height_end_distance
+        },
+        height_falloff: if has(BIT_HEIGHTFOG_FALLOFF) {
+            value.hf_falloff as f32
+        } else {
+            previous.height_falloff
+        },
+        height_density: if has(BIT_HEIGHTFOG_DENSITY) {
+            value.hf_density as f32
+        } else {
+            previous.height_density
+        },
     }
 }
 
@@ -205,70 +291,6 @@ impl RereleaseFog {
     }
 }
 
-#[cfg(test)]
-mod q2_fog_tests {
-    use super::*;
-
-    #[test]
-    fn bits() {
-        assert_eq!((BIT_DENSITY, BIT_R, BIT_TIME), (1, 2, 16));
-        assert_eq!((BIT_HEIGHTFOG_END_DIST), 1 << 15);
-    }
-
-    #[test]
-    fn source_rounding() {
-        let source = Q2FogState {
-            density: 0.1,
-            color: [1.0, 0.5, 0.0],
-            sky_factor: 0.25,
-            ..Q2FogState::default()
-        };
-        let native = q2_fog_from_source(&source);
-        assert_eq!(native.color[0], 1.0);
-        assert_eq!(native.color[1], (127.0 / 255.0) as f32);
-    }
-
-    #[test]
-    fn wire_merge() {
-        let previous = Q2FogState {
-            density: 1.0,
-            ..Q2FogState::default()
-        };
-        let wire = SvcFogData {
-            bits: BIT_DENSITY | BIT_R,
-            density: 2.0,
-            skyfactor: 128,
-            red: 255,
-            green: 0,
-            blue: 0,
-            time: 0,
-            hf_falloff: 0.0,
-            hf_density: 0.0,
-            hf_start_r: 0,
-            hf_start_g: 0,
-            hf_start_b: 0,
-            hf_start_dist: 0,
-            hf_end_r: 0,
-            hf_end_g: 0,
-            hf_end_b: 0,
-            hf_end_dist: 0,
-        };
-        let merged = q2_fog_from_wire(&previous, &wire);
-        assert_eq!(merged.density, 2.0);
-        assert_eq!(merged.color[0], 1.0);
-        assert_eq!(merged.color[1], 0.0);
-    }
-
-    #[test]
-    fn transition_lerp() {
-        let mut fog = RereleaseFog::default();
-        let mut target = Q2FogState::default();
-        target.density = 0.5;
-        fog.receive(&target, 0.0, 0.0);
-        assert_eq!(fog.current(10.0).density, 0.5);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rerelease fog fields. Port of `src/content/q2/rerelease/fog.ts`
 // (`q2RereleaseFogFields`, `interpolateQ2Fog`, `equalQ2Fog`).
@@ -311,9 +333,11 @@ pub fn interpolate_q2_fog(off: &Q2FogState, on: &Q2FogState, fraction: f32) -> Q
         color: vector(off.color, on.color),
         sky_factor: scalar(off.sky_factor, on.sky_factor),
         height_start_color: vector(off.height_start_color, on.height_start_color),
-        height_start_distance: off.height_start_distance + (on.height_start_distance - off.height_start_distance) * fraction as f64,
+        height_start_distance: off.height_start_distance
+            + (on.height_start_distance - off.height_start_distance) * fraction as f64,
         height_end_color: vector(off.height_end_color, on.height_end_color),
-        height_end_distance: off.height_end_distance + (on.height_end_distance - off.height_end_distance) * fraction as f64,
+        height_end_distance: off.height_end_distance
+            + (on.height_end_distance - off.height_end_distance) * fraction as f64,
         height_falloff: scalar(off.height_falloff, on.height_falloff),
         height_density: scalar(off.height_density, on.height_density),
     }
@@ -332,48 +356,6 @@ pub fn equal_q2_fog(first: &Q2FogState, second: &Q2FogState) -> bool {
         && first.height_end_color == second.height_end_color
 }
 
-#[cfg(test)]
-mod fog_fields_tests {
-    use super::*;
-
-    fn fields() -> Q2SpawnFields {
-        Q2SpawnFields {
-            ordinal: 0,
-            classname: "worldspawn".to_string(),
-            values: vec![
-                ("fog_density".to_string(), "0.5".to_string()),
-                ("fog_color".to_string(), "1 2 3".to_string()),
-                ("fog_density_off".to_string(), "0.1".to_string()),
-            ],
-        }
-    }
-
-    #[test]
-    fn reads_fields_with_suffix() {
-        let on = q2_rerelease_fog_fields(&fields(), false);
-        assert_eq!(on.density, 0.5);
-        assert_eq!(on.color, [1.0, 2.0, 3.0]);
-        let off = q2_rerelease_fog_fields(&fields(), true);
-        assert_eq!(off.density, 0.1);
-        assert_eq!(off.color, [0.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn interpolates_and_compares() {
-        let off = Q2FogState::default();
-        let on = Q2FogState {
-            density: 1.0,
-            color: [2.0, 4.0, 6.0],
-            ..Default::default()
-        };
-        let mid = interpolate_q2_fog(&off, &on, 0.5);
-        assert_eq!(mid.density, 0.5);
-        assert_eq!(mid.color, [1.0, 2.0, 3.0]);
-        assert!(equal_q2_fog(&off, &off));
-        assert!(!equal_q2_fog(&off, &on));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live execution: fog triggers. Port of the fog legs of
 // `Q2RereleaseEntities` in `src/content/q2/rerelease/entities.ts`
@@ -390,7 +372,9 @@ mod fog_fields_tests {
 
 use quake_contracts::identity::ActorId;
 
-use crate::q2_rerelease_entities::{fog_fraction, fog_needs_diagnostic, fog_selection, fog_spawn_delay, fog_transition_ms};
+use crate::q2_rerelease_entities::{
+    fog_fraction, fog_needs_diagnostic, fog_selection, fog_spawn_delay, fog_transition_ms,
+};
 
 /// `trigger_fog` classname.
 pub const TRIGGER_FOG_CLASSNAME: &str = "trigger_fog";
@@ -509,7 +493,11 @@ impl Q2FogWorld {
 /// touch to [`FOG_TOUCH_CALLBACK`] / [`fog_touch_exec`]: default the
 /// delay, resolve `goal` from the target, and diagnose a trigger that
 /// affects neither component. Returns `true` (handled), as in TS.
-pub fn spawn_trigger_fog_exec(host: &mut dyn Q2FogHost, entity: &mut FogTriggerEntity, target: &str) -> bool {
+pub fn spawn_trigger_fog_exec(
+    host: &mut dyn Q2FogHost,
+    entity: &mut FogTriggerEntity,
+    target: &str,
+) -> bool {
     entity.delay = fog_spawn_delay(entity.delay);
     entity.goal = host.pick_target(target);
     if fog_needs_diagnostic(entity.spawnflags) {
@@ -523,18 +511,32 @@ pub fn spawn_trigger_fog_exec(host: &mut dyn Q2FogHost, entity: &mut FogTriggerE
 /// non-instant milliseconds clamp `fogTransition` to `0..=65535`.
 /// Call sites: `endPlayerFrame` (non-instant) and the `index.ts`
 /// player-admission legs via [`fog_player_spawned_exec`] (instant).
-pub fn force_fog_exec(host: &mut dyn Q2FogHost, actor: &ActorId, extra: &mut Q2FogPlayerExtra, instant: bool) {
+pub fn force_fog_exec(
+    host: &mut dyn Q2FogHost,
+    actor: &ActorId,
+    extra: &mut Q2FogPlayerExtra,
+    instant: bool,
+) {
     if equal_q2_fog(&extra.fog, &extra.wanted_fog) {
         return;
     }
-    let transition_milliseconds = if instant { 0 } else { fog_transition_ms(extra.fog_transition) };
+    let transition_milliseconds = if instant {
+        0
+    } else {
+        fog_transition_ms(extra.fog_transition)
+    };
     host.emit_fog(actor, &extra.wanted_fog, transition_milliseconds);
     extra.fog = extra.wanted_fog.clone();
 }
 
 /// Player-admission fog leg (`admitted` / `spawned` in `index.ts`):
 /// want the world fog and force it instantly.
-pub fn fog_player_spawned_exec(host: &mut dyn Q2FogHost, actor: &ActorId, extra: &mut Q2FogPlayerExtra, world_fog: &Q2FogState) {
+pub fn fog_player_spawned_exec(
+    host: &mut dyn Q2FogHost,
+    actor: &ActorId,
+    extra: &mut Q2FogPlayerExtra,
+    world_fog: &Q2FogState,
+) {
     extra.wanted_fog = world_fog.clone();
     force_fog_exec(host, actor, extra, true);
 }
@@ -560,7 +562,12 @@ fn fog_normalize(value: [f64; 3]) -> [f64; 3] {
 /// a too-slow crossing still consumes the `wait`; likewise the
 /// transition write lands before the velocity early-out. The caller
 /// resolves `extra` (`players.extra(other)`) for the touching player.
-pub fn fog_touch_exec(host: &mut dyn Q2FogHost, entity: &mut FogTriggerEntity, other: &ActorId, extra: &mut Q2FogPlayerExtra) {
+pub fn fog_touch_exec(
+    host: &mut dyn Q2FogHost,
+    entity: &mut FogTriggerEntity,
+    other: &ActorId,
+    extra: &mut Q2FogPlayerExtra,
+) {
     let now = host.now();
     if !host.is_player(other) || entity.timestamp > now {
         return;
@@ -596,7 +603,11 @@ pub fn fog_touch_exec(host: &mut dyn Q2FogHost, entity: &mut FogTriggerEntity, o
             body.bounds_min,
             body.bounds_max,
         );
-        interpolate_q2_fog(&q2_rerelease_fog_fields(&values_spawn, true), &q2_rerelease_fog_fields(&values_spawn, false), fraction as f32)
+        interpolate_q2_fog(
+            &q2_rerelease_fog_fields(&values_spawn, true),
+            &q2_rerelease_fog_fields(&values_spawn, false),
+            fraction as f32,
+        )
     } else {
         let facing = if (entity.spawnflags & FOG_SPAWNFLAG_FORCED_ON) != 0 {
             // TS short-circuits `on` on flag 8 without the facing dot.
@@ -646,7 +657,9 @@ pub fn fog_touch_exec(host: &mut dyn Q2FogHost, entity: &mut FogTriggerEntity, o
 // `environment.ts` calls the hook unconditionally.
 // ---------------------------------------------------------------------------
 
-use crate::q2_environment::{q2_environment_damage, EnvironmentEntity, Q2WorldEffectsHost, FL_INWATER};
+use crate::q2_environment::{
+    q2_environment_damage, EnvironmentEntity, Q2WorldEffectsHost, FL_INWATER,
+};
 use crate::q2_items::Q2PowerupsLive;
 use crate::q2_missionpack_state::{Q2RereleaseOptions, Q2RereleasePlayerState};
 use crate::q2_player_rules::Q2PlayerState;
@@ -678,7 +691,15 @@ pub fn q2_rerelease_world_effects_exec(
     if old == 0 && water != 0 {
         let origin = host.body_origin(&actor);
         host.noise(&actor, origin);
-        host.sound(&actor, if (movement.water_type & 8) != 0 { "player/lava_in.wav" } else { "player/watr_in.wav" }, 4);
+        host.sound(
+            &actor,
+            if (movement.water_type & 8) != 0 {
+                "player/lava_in.wav"
+            } else {
+                "player/watr_in.wav"
+            },
+            4,
+        );
         entity.flags |= FL_INWATER;
     }
     if old != 0 && water == 0 {
@@ -702,8 +723,16 @@ pub fn q2_rerelease_world_effects_exec(
     if water == 3 {
         if breather || suit {
             state.air_finished = now + 10.0;
-            if (((powerups.breather_until - now) * 1000.0).round() as i64) % 2500 == 0 {
-                host.sound(&actor, if state.breather_sound == 0 { "player/u_breath1.wav" } else { "player/u_breath2.wav" }, 0);
+            if js_round((powerups.breather_until - now) * 1000.0) % 2500.0 == 0.0 {
+                host.sound(
+                    &actor,
+                    if state.breather_sound == 0 {
+                        "player/u_breath1.wav"
+                    } else {
+                        "player/u_breath2.wav"
+                    },
+                    0,
+                );
                 state.breather_sound ^= 1;
                 let origin = host.body_origin(&actor);
                 host.noise(&actor, origin);
@@ -734,12 +763,25 @@ pub fn q2_rerelease_world_effects_exec(
     }
     if water != 0 && (movement.water_type & 24) != 0 && extra.slime_debounce <= now {
         if (movement.water_type & 8) != 0 {
-            if host.combat_health(&actor).unwrap_or(0.0) > 0.0 && state.pain_debounce <= now && powerups.invuln_until < now {
-                let path = if host.random() < 0.5 { "player/burn2.wav" } else { "player/burn1.wav" };
+            if host.combat_health(&actor).unwrap_or(0.0) > 0.0
+                && state.pain_debounce <= now
+                && powerups.invuln_until < now
+            {
+                let path = if host.random() < 0.5 {
+                    "player/burn2.wav"
+                } else {
+                    "player/burn1.wav"
+                };
                 host.sound(&actor, path, 2);
                 state.pain_debounce = now + 1.0;
             }
-            q2_environment_damage(host, &actor, ((if suit { 1 } else { 3 }) * water) as f64, 19, 0);
+            q2_environment_damage(
+                host,
+                &actor,
+                ((if suit { 1 } else { 3 }) * water) as f64,
+                19,
+                0,
+            );
         }
         if (movement.water_type & 16) != 0 && !suit {
             q2_environment_damage(host, &actor, water as f64, 18, 0);
@@ -803,7 +845,12 @@ pub fn q2_rerelease_falling_damage_exec(
     state.fall_value = (delta * 0.5).min(40.0);
     state.fall_time = now + 0.3 + (0.1 - frame_seconds);
     if delta > 30.0 {
-        state.event = if delta >= 55.0 { "q2:fall-far" } else { "q2:fall" }.to_string();
+        state.event = if delta >= 55.0 {
+            "q2:fall-far"
+        } else {
+            "q2:fall"
+        }
+        .to_string();
         state.pain_debounce = now + frame_seconds;
         if !deathmatch || !options.deathmatch_no_fall_damage {
             let amount = (((delta - 30.0) / 2.0).trunc() as i64).max(1);

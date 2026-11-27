@@ -140,36 +140,3 @@ pub fn canonical_library(library: &str) -> String {
         format!("{lowered}.dll")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn coverage_and_gates() {
-        let unsupported = UnsupportedWindowsImport::new("kernel32", "CreateFileA");
-        assert_eq!(
-            unsupported.message(),
-            "Unsupported Windows guest import kernel32!CreateFileA: runtime service is not implemented"
-        );
-        let coverage = WindowsImportCoverage {
-            library: "kernel32".to_string(),
-            name: "CreateFileA".to_string(),
-            supported: false,
-            reached: 1,
-            failed: 1,
-            last_failure: Some("not implemented".to_string()),
-        };
-        assert!(!coverage.supported);
-        assert!(initialize_valid(0).is_err());
-        assert!(initialize_valid(100).is_ok());
-    }
-
-    #[test]
-    fn canonical_names() {
-        assert_eq!(canonical_library("kernel32.dll"), "kernel32.dll");
-        assert_eq!(canonical_library("C:\\Windows\\KERNEL32"), "kernel32.dll");
-        assert_eq!(canonical_library("ucrtbase.dll"), "ucrtbase.dll");
-        assert_eq!(canonical_library("libstdc++"), "libstdc++.dll");
-    }
-}

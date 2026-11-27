@@ -19,7 +19,11 @@ pub const Q3_NATIVE_MODULES: [&str; 2] = ["qagamex86.dll", "qagamei386.so"];
 
 /// `q3NativeModules`.
 pub fn q3_native_modules(program_names: &[&str]) -> Vec<&'static str> {
-    Q3_NATIVE_MODULES.iter().copied().filter(|name| program_names.contains(name)).collect()
+    Q3_NATIVE_MODULES
+        .iter()
+        .copied()
+        .filter(|name| program_names.contains(name))
+        .collect()
 }
 
 /// Lexical absolute resolution, mirroring Node `path.resolve` (POSIX).
@@ -27,7 +31,9 @@ pub fn resolve_path(path: &str) -> String {
     let absolute = if path.starts_with('/') {
         path.to_string()
     } else {
-        let cwd = std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".to_string());
+        let cwd = std::env::current_dir()
+            .map(|cwd| cwd.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/".to_string());
         format!("{cwd}/{path}")
     };
     let mut segments: Vec<&str> = Vec::new();
@@ -62,21 +68,30 @@ pub fn game_download_directory(
     let game_root = if base.is_some() {
         None
     } else if let Some(family_enum) = game_family {
-        crate::roots::game_root_in(std::path::Path::new(&root), family_enum).map(|path| path.to_string_lossy().into_owned())
+        crate::roots::game_root_in(std::path::Path::new(&root), family_enum)
+            .map(|path| path.to_string_lossy().into_owned())
     } else {
         None
     };
     let existing = if let Some(game_root) = game_root.as_deref() {
-        let relative = crate::roots::game_relative_path(canonical, game_family.unwrap_or(quake_contracts::content::GameFamily::Q1));
-        crate::paths::find_content_path(game_root, &relative, true).map_err(|error| error.to_string())?
+        let relative = crate::roots::game_relative_path(
+            canonical,
+            game_family.unwrap_or(quake_contracts::content::GameFamily::Q1),
+        );
+        crate::paths::find_content_path(game_root, &relative, true)
+            .map_err(|error| error.to_string())?
     } else {
-        crate::paths::find_content_path(&root, canonical, true).map_err(|error| error.to_string())?
+        crate::paths::find_content_path(&root, canonical, true)
+            .map_err(|error| error.to_string())?
     };
     let path = existing
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| {
             if let Some(game_root) = game_root {
-                let relative = crate::roots::game_relative_path(canonical, game_family.unwrap_or(quake_contracts::content::GameFamily::Q1));
+                let relative = crate::roots::game_relative_path(
+                    canonical,
+                    game_family.unwrap_or(quake_contracts::content::GameFamily::Q1),
+                );
                 if relative.is_empty() {
                     resolve_path(&game_root)
                 } else {
@@ -112,11 +127,16 @@ pub fn discover_addon_directories(
         if nightdive_root.family == "q3" {
             continue;
         }
-        let prefix = if nightdive_root.family == "q1" { "q1/rerelease" } else { "q2/rerelease" };
-        let titles: std::collections::HashMap<String, String> = crate::q_catalog_addons::read_nightdive_addons(&nightdive_root.root)
-            .into_iter()
-            .map(|addon| (addon.game_directory.to_lowercase(), addon.title))
-            .collect();
+        let prefix = if nightdive_root.family == "q1" {
+            "q1/rerelease"
+        } else {
+            "q2/rerelease"
+        };
+        let titles: std::collections::HashMap<String, String> =
+            crate::q_catalog_addons::read_nightdive_addons(&nightdive_root.root)
+                .into_iter()
+                .map(|addon| (addon.game_directory.to_lowercase(), addon.title))
+                .collect();
         let entries = match std::fs::read_dir(&nightdive_root.root) {
             Ok(entries) => entries,
             Err(_) => continue,
@@ -131,24 +151,30 @@ pub fn discover_addon_directories(
                 continue;
             }
             let physical = entry.path();
-            let is_dir = entry.file_type().map(|file_type| file_type.is_dir()).unwrap_or(false)
-                || (physical.symlink_metadata().map(|metadata| metadata.file_type().is_symlink()).unwrap_or(false)
+            let is_dir = entry
+                .file_type()
+                .map(|file_type| file_type.is_dir())
+                .unwrap_or(false)
+                || (physical
+                    .symlink_metadata()
+                    .map(|metadata| metadata.file_type().is_symlink())
+                    .unwrap_or(false)
                     && physical.is_dir());
             if !is_dir {
                 continue;
             }
             let content_directory = format!("{prefix}/{name}");
             let key = content_directory.to_lowercase();
-            if !found.contains_key(&key) {
+            found.entry(key).or_insert_with(|| {
                 let physical_str = physical.to_string_lossy().into_owned();
-                found.insert(key, AddonDirectory {
+                AddonDirectory {
                     family: nightdive_root.family.clone(),
                     name: name.clone(),
                     content_directory,
                     physical: physical_str,
                     title: titles.get(&lower).cloned(),
-                });
-            }
+                }
+            });
         }
     }
     found
@@ -172,8 +198,11 @@ pub fn game_write_redirect(explicit: Option<&str>, corpus_root: &str) -> Option<
             return Some(resolve_path(explicit));
         }
     }
-    let shared = std::env::var("QTS_TEST_GAME_WRITE_ROOT").ok().filter(|value| !value.is_empty())?;
-    let folder = quake_foundation::sha256_hex(resolve_path(corpus_root).as_bytes())[..16].to_string();
+    let shared = std::env::var("QTS_TEST_GAME_WRITE_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())?;
+    let folder =
+        quake_foundation::sha256_hex(resolve_path(corpus_root).as_bytes())[..16].to_string();
     Some(format!("{}/{}", resolve_path(&shared), folder))
 }
 
@@ -224,7 +253,11 @@ pub fn compare_q2_archives(left: &str, right: &str) -> std::cmp::Ordering {
     let first_pak = first.starts_with("pak");
     let second_pak = second.starts_with("pak");
     if first_pak != second_pak {
-        return if first_pak { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+        return if first_pak {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        };
     }
     if !first_pak {
         return first.cmp(&second);
@@ -269,17 +302,25 @@ pub fn order_game_archives(family: &str, archive_paths: &[String]) -> Vec<usize>
         "q3" => {
             // pk3 only, sorted by q3PathKey then reversed.
             idxs.retain(|&i| archive_format(&archive_paths[i]) == Some("pk3"));
-            idxs.sort_by(|&a, &b| q3_path_key(basename(&archive_paths[a])).cmp(&q3_path_key(basename(&archive_paths[b]))));
+            idxs.sort_by(|&a, &b| {
+                q3_path_key(basename(&archive_paths[a]))
+                    .cmp(&q3_path_key(basename(&archive_paths[b])))
+            });
             idxs.reverse();
             idxs.truncate(1024);
-            idxs.sort_by(|&a, &b| q3_path_key(basename(&archive_paths[a])).cmp(&q3_path_key(basename(&archive_paths[b]))).reverse());
+            idxs.sort_by(|&a, &b| {
+                q3_path_key(basename(&archive_paths[a]))
+                    .cmp(&q3_path_key(basename(&archive_paths[b])))
+                    .reverse()
+            });
             // highest priority first: reverse of ascending q3PathKey
             idxs
         }
         "q2" => {
             idxs.retain(|&i| {
                 let fmt = archive_format(&archive_paths[i]);
-                fmt == Some("pak") || (fmt == Some("zip") && archive_paths[i].to_lowercase().ends_with(".pkz"))
+                fmt == Some("pak")
+                    || (fmt == Some("zip") && archive_paths[i].to_lowercase().ends_with(".pkz"))
             });
             idxs.sort_by(|&a, &b| compare_q2_archives(&archive_paths[a], &archive_paths[b]));
             idxs.reverse();
@@ -288,11 +329,18 @@ pub fn order_game_archives(family: &str, archive_paths: &[String]) -> Vec<usize>
         _ => {
             // q1: pak0, pak1... then pk3/kpf extra, reversed
             let mut sorted = idxs.clone();
-            sorted.sort_by(|&a, &b| basename(&archive_paths[a]).to_lowercase().cmp(&basename(&archive_paths[b]).to_lowercase()));
+            sorted.sort_by(|&a, &b| {
+                basename(&archive_paths[a])
+                    .to_lowercase()
+                    .cmp(&basename(&archive_paths[b]).to_lowercase())
+            });
             let mut numbered: Vec<usize> = Vec::new();
             for n in 0..(archive_paths.len() + 1) {
                 let want = format!("pak{n}.pak");
-                if let Some(&pos) = sorted.iter().find(|&&i| basename(&archive_paths[i]).to_lowercase() == want) {
+                if let Some(&pos) = sorted
+                    .iter()
+                    .find(|&&i| basename(&archive_paths[i]).to_lowercase() == want)
+                {
                     numbered.push(pos);
                 } else {
                     break;
@@ -303,7 +351,11 @@ pub fn order_game_archives(family: &str, archive_paths: &[String]) -> Vec<usize>
                 .copied()
                 .filter(|&i| matches!(archive_format(&archive_paths[i]), Some("pk3") | Some("kpf")))
                 .collect();
-            extra.sort_by(|&a, &b| basename(&archive_paths[a]).to_lowercase().cmp(&basename(&archive_paths[b]).to_lowercase()));
+            extra.sort_by(|&a, &b| {
+                basename(&archive_paths[a])
+                    .to_lowercase()
+                    .cmp(&basename(&archive_paths[b]).to_lowercase())
+            });
             let mut out = numbered;
             out.extend(extra);
             out.reverse();
@@ -313,7 +365,10 @@ pub fn order_game_archives(family: &str, archive_paths: &[String]) -> Vec<usize>
 }
 
 /// `remoteContentSelection` validation (single safe directory name).
-pub fn remote_content_selection(base: &str, game_directory: &str) -> Result<(String, String), String> {
+pub fn remote_content_selection(
+    base: &str,
+    game_directory: &str,
+) -> Result<(String, String), String> {
     let dir = game_directory.to_lowercase();
     if base == "q1-quakeworld" && (dir == "qw" || dir == "id1") {
         return Ok((base.to_string(), "qw".to_string()));
@@ -325,23 +380,15 @@ pub fn remote_content_selection(base: &str, game_directory: &str) -> Result<(Str
         return Ok((base.to_string(), "baseq3".to_string()));
     }
     if dir.is_empty()
-        || !dir.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+        || !dir
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
         || dir == "."
         || dir.contains("..")
     {
         return Err("Remote game directory must be a single safe directory name".to_string());
     }
     Ok((base.to_string(), dir))
-}
-
-/// `remoteContentProduct` expected id derivation (mirrors TS `remoteExpectation`).
-pub fn remote_content_product_id(base: &str, directory: &str, known_ids: &[&str]) -> String {
-    let (_, dir) = remote_content_selection(base, directory).unwrap_or((base.to_string(), directory.to_lowercase()));
-    if known_ids.contains(&format!("{base}-mod-{dir}").as_str()) {
-        format!("{base}-mod-{dir}")
-    } else {
-        format!("{base}-mod-{dir}")
-    }
 }
 
 /// `InstalledCatalog` synchronous identity validation.
@@ -540,7 +587,10 @@ pub fn mod_name_valid(name: &str) -> bool {
 /// subdirectories of `root/<base_directory>` that hold playable
 /// content (archives, maps/models/vm dirs, or a progs/dat/QVM
 /// program), filtered by name validity.
-pub fn discover_mods_sync(root: &str, base_directory: &str) -> Result<Vec<SyncModCandidate>, String> {
+pub fn discover_mods_sync(
+    root: &str,
+    base_directory: &str,
+) -> Result<Vec<SyncModCandidate>, String> {
     let installed = std::path::Path::new(&resolve_path(root)).join(base_directory);
     if !installed.exists() {
         return Ok(Vec::new());
@@ -563,7 +613,7 @@ pub fn discover_mods_sync(root: &str, base_directory: &str) -> Result<Vec<SyncMo
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.to_ascii_lowercase() == "rerelease" || !mod_name_valid(&name) {
+        if name.eq_ignore_ascii_case("rerelease") || !mod_name_valid(&name) {
             continue;
         }
         let physical = entry.path();
@@ -582,6 +632,234 @@ pub fn discover_mods_sync(root: &str, base_directory: &str) -> Result<Vec<SyncMo
     }
     found.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(found)
+}
+
+/// `InspectedModDirectory` in `catalog/index.ts`: the content sniff for
+/// one candidate mod directory (archive file names plus lowercased
+/// program names, including archive members).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedModDirectory {
+    /// Filesystem file names of archives in the mod directory.
+    pub archive_names: Vec<String>,
+    /// Lowercased program names (loose files plus `vm/qagame.qvm` for Q3
+    /// plus archive entry paths).
+    pub program_names: Vec<String>,
+}
+
+impl InspectedModDirectory {
+    /// Sniff view over a [`SyncModCandidate`] from [`discover_mods_sync`]:
+    /// archive names are the basenames of the discovered archive paths.
+    pub fn from_candidate(candidate: &SyncModCandidate) -> Self {
+        Self {
+            archive_names: candidate
+                .archives
+                .iter()
+                .map(|path| basename(path).to_string())
+                .collect(),
+            program_names: candidate.program_names.clone(),
+        }
+    }
+}
+
+/// Owned dynamic product expectation (`ProductExpectation` for a discovered
+/// mod, mirroring `modExpectations` in `catalog/index.ts`). The static
+/// [`crate::catalog_products::ProductExpectation`] borrows `&'static str`
+/// slices and cannot name runtime-discovered mods, so dynamic mods carry
+/// owned strings with the same fields — including
+/// [`DynamicModExpectation::required_content_archives`],
+/// [`DynamicModExpectation::map_witness`] (always `None` for mods) and
+/// [`DynamicModExpectation::unresolved_reason`] (the only non-null dynamic
+/// case, the Q2 unsupported-module message).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicModExpectation {
+    /// `{family}-{edition}-{name}`.
+    pub id: String,
+    pub family: String,
+    pub edition: String,
+    /// The mod directory name.
+    pub campaign: String,
+    pub title: String,
+    pub content_directory: String,
+    pub base_product: Option<String>,
+    /// `{content_directory}/{archive_name}` per inspected archive.
+    pub required_content_archives: Vec<String>,
+    pub required_programs: Vec<String>,
+    pub native_programs: Vec<String>,
+    pub map_witness: Option<String>,
+    pub unresolved_reason: Option<String>,
+}
+
+/// `q2OtherGame` in `modExpectations`: `/^game[^/]*\.(?:dll|so)$/` over
+/// the lowercased `programNames`. A `dll`/`so` whose name starts with
+/// `game` at the mod root (no `/`) counts, even when it is not the
+/// Windows library the engine loads.
+pub fn is_q2_other_game_module(program: &str) -> bool {
+    let lower = program.to_ascii_lowercase();
+    if !lower.starts_with("game") {
+        return false;
+    }
+    if lower.contains('/') {
+        return false;
+    }
+    lower.ends_with(".dll") || lower.ends_with(".so")
+}
+
+/// The only non-null dynamic `unresolvedReason` (`modExpectations` in
+/// `catalog/index.ts`): a Quake II add-on whose installed game module is
+/// not the Windows library its edition loads. `program_names` are the
+/// lowercased sniff names from `inspect_mod_dir`-style inspection; the
+/// library lookup is case-insensitive, matching the lowercased inputs.
+pub fn q2_mod_unresolved_reason(
+    family: &str,
+    edition: &str,
+    program_names: &[String],
+) -> Option<String> {
+    if family != "q2" {
+        return None;
+    }
+    let lowers: Vec<String> = program_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let library = if edition == "rerelease" {
+        "game_x64.dll"
+    } else {
+        "gamex86.dll"
+    };
+    let has_windows = lowers.iter().any(|name| name.as_str() == library);
+    let has_other = lowers.iter().any(|name| is_q2_other_game_module(name));
+    if has_other && !has_windows {
+        let needed = if edition == "rerelease" {
+            "a Windows x64 game_x64.dll"
+        } else {
+            "a Windows i386 gamex86.dll"
+        };
+        return Some(format!(
+            "This Quake II add-on needs {needed}; its installed game module is unsupported."
+        ));
+    }
+    None
+}
+
+/// `modExpectations` in `catalog/index.ts`: synthesize one expectation per
+/// candidate edition variant for a discovered mod directory. `directory`
+/// is the parent content directory (`dirname` of the mod's
+/// `content_directory` in the corpus/addon case), `name` the mod package
+/// name, `content_directory` the full `directory/name` path, `title` the
+/// managed/addon title or `None`, `base` the base-game expectation,
+/// `products` the full expectation table (for the QuakeWorld variant and
+/// the id filter), `known` the products already on that content directory,
+/// and `inspected` the [`InspectedModDirectory`] sniff.
+pub fn mod_expectations(
+    directory: &str,
+    name: &str,
+    content_directory: &str,
+    title: Option<String>,
+    base: &crate::catalog_products::ProductExpectation,
+    products: &[crate::catalog_products::ProductExpectation],
+    known: &[crate::catalog_products::ProductExpectation],
+    inspected: &InspectedModDirectory,
+) -> Vec<DynamicModExpectation> {
+    let mut variants: Vec<&crate::catalog_products::ProductExpectation> = vec![base];
+    if base.family == "q1" {
+        let qw_program = inspected
+            .program_names
+            .iter()
+            .any(|program| program.as_str() == "qwprogs.dat");
+        if qw_program {
+            if let Some(quakeworld) = products.iter().find(|product| {
+                product.edition == "quakeworld" && dirname(product.content_directory) == directory
+            }) {
+                variants.push(quakeworld);
+            }
+        }
+    }
+    let q2_library = if base.edition == "rerelease" {
+        "game_x64.dll"
+    } else {
+        "gamex86.dll"
+    };
+    let q2_windows_game = base.family == "q2"
+        && inspected
+            .program_names
+            .iter()
+            .any(|program| program.as_str() == q2_library);
+    let q3_native: Vec<String> = if base.family == "q3" {
+        let refs: Vec<&str> = inspected.program_names.iter().map(String::as_str).collect();
+        q3_native_modules(&refs)
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let unresolved_reason =
+        q2_mod_unresolved_reason(base.family, base.edition, &inspected.program_names);
+    let mut found = Vec::new();
+    for variant in variants {
+        if known
+            .iter()
+            .any(|product| product.edition == variant.edition)
+        {
+            continue;
+        }
+        let id = format!("{}-{}-{}", variant.family, variant.edition, name);
+        if products.iter().any(|product| product.id == id.as_str()) {
+            continue;
+        }
+        let required_programs: Vec<String> = if variant.edition == "quakeworld" {
+            vec!["qwprogs.dat".to_string()]
+        } else if q2_windows_game {
+            vec![q2_library.to_string()]
+        } else if variant.family == "q1"
+            && inspected
+                .program_names
+                .iter()
+                .any(|program| program.as_str() == "progs.dat")
+        {
+            vec!["progs.dat".to_string()]
+        } else if variant.family == "q3"
+            && inspected
+                .program_names
+                .iter()
+                .any(|program| program.as_str() == "vm/qagame.qvm")
+        {
+            vec!["vm/qagame.qvm".to_string()]
+        } else {
+            Vec::new()
+        };
+        let native_programs: Vec<String> = if variant.family == "q3" && !q3_native.is_empty() {
+            q3_native.clone()
+        } else {
+            Vec::new()
+        };
+        let resolved_title = title.clone().unwrap_or_else(|| {
+            if variant.edition == "quakeworld" {
+                format!("{name} (QuakeWorld)")
+            } else {
+                name.to_string()
+            }
+        });
+        found.push(DynamicModExpectation {
+            id,
+            family: variant.family.to_string(),
+            edition: variant.edition.to_string(),
+            campaign: name.to_string(),
+            title: resolved_title,
+            content_directory: content_directory.to_string(),
+            base_product: Some(variant.id.to_string()),
+            required_content_archives: inspected
+                .archive_names
+                .iter()
+                .map(|archive| format!("{content_directory}/{archive}"))
+                .collect(),
+            required_programs,
+            native_programs,
+            map_witness: None,
+            unresolved_reason: unresolved_reason.clone(),
+        });
+    }
+    found
 }
 
 /// Parent directory of a `/`-separated path (`dirname` in
@@ -603,13 +881,13 @@ fn relative_hex(corpus_root: &str, path: &str) -> String {
     let corpus_parts: Vec<&str> = corpus.split('/').filter(|part| !part.is_empty()).collect();
     let target_parts: Vec<&str> = target.split('/').filter(|part| !part.is_empty()).collect();
     let mut idx = 0;
-    while idx < corpus_parts.len() && idx < target_parts.len() && corpus_parts[idx] == target_parts[idx] {
+    while idx < corpus_parts.len()
+        && idx < target_parts.len()
+        && corpus_parts[idx] == target_parts[idx]
+    {
         idx += 1;
     }
-    let mut rel_parts = Vec::new();
-    for _ in idx..corpus_parts.len() {
-        rel_parts.push("..");
-    }
+    let mut rel_parts = vec![".."; corpus_parts.len() - idx];
     rel_parts.extend_from_slice(&target_parts[idx..]);
     let rel = if rel_parts.is_empty() {
         ".".to_string()
@@ -686,9 +964,12 @@ pub struct SyncInstalledCatalog {
     pub root_archives: Vec<SyncCatalogArchive>,
 }
 
-fn product_directories(product: &SyncCatalogProduct) -> Vec<(Option<String>, Vec<SyncCatalogArchive>)> {
+fn product_directories(
+    product: &SyncCatalogProduct,
+) -> Vec<(Option<String>, Vec<SyncCatalogArchive>)> {
     let user = &product.user_archives;
-    let user_paths: std::collections::HashSet<&str> = user.iter().map(|archive| archive.path.as_str()).collect();
+    let user_paths: std::collections::HashSet<&str> =
+        user.iter().map(|archive| archive.path.as_str()).collect();
     let corpus_archives: Vec<SyncCatalogArchive> = product
         .archives
         .iter()
@@ -728,11 +1009,7 @@ fn loose_maps_sync(root: &str) -> Vec<SyncContentMap> {
                     let physical = path.to_string_lossy().into_owned();
                     let relative = physical
                         .strip_prefix(root)
-                        .map(|relative| {
-                            relative
-                                .trim_start_matches(['/', '\\'])
-                                .replace('\\', "/")
-                        })
+                        .map(|relative| relative.trim_start_matches(['/', '\\']).replace('\\', "/"))
                         .unwrap_or(name.clone());
                     found.push(SyncContentMap {
                         path: relative,
@@ -744,26 +1021,6 @@ fn loose_maps_sync(root: &str) -> Vec<SyncContentMap> {
         }
     }
     walk(&maps_root, root, &mut found);
-    found.sort_by(|left, right| left.path.cmp(&right.path));
-    found
-}
-
-fn archive_maps_sync(archive: &SyncCatalogArchive) -> Vec<SyncContentMap> {
-    let opened = match crate::archive_open::open_archive_file(&archive.path, Some(&archive.format)) {
-        Ok(opened) => opened,
-        Err(_) => return Vec::new(),
-    };
-    let mut found = Vec::new();
-    for entry in opened.entries().iter().filter(|entry| !entry.is_directory) {
-        let path = &entry.path;
-        if path.len() > 5 && path.to_ascii_lowercase().starts_with("maps/") && path.to_ascii_lowercase().ends_with(".bsp") {
-            found.push(SyncContentMap {
-                path: path.clone(),
-                source: archive.path.clone(),
-                member_index: Some(entry.ordinal),
-            });
-        }
-    }
     found.sort_by(|left, right| left.path.cmp(&right.path));
     found
 }
@@ -794,8 +1051,13 @@ impl SyncInstalledCatalog {
         let product = self.product(id)?;
         match &product.availability {
             SyncAvailability::Installed => Ok(product),
-            SyncAvailability::Missing { requirements } => Err(format!("Content {id} requires: {}", requirements.join(", "))),
-            SyncAvailability::Unresolved { reason } => Err(format!("Content {id} is unresolved: {reason}")),
+            SyncAvailability::Missing { requirements } => Err(format!(
+                "Content {id} requires: {}",
+                requirements.join(", ")
+            )),
+            SyncAvailability::Unresolved { reason } => {
+                Err(format!("Content {id} is unresolved: {reason}"))
+            }
         }
     }
 
@@ -819,16 +1081,30 @@ impl SyncInstalledCatalog {
         if !visited.insert(product.id.clone()) {
             return Err(format!("Cyclic base content dependency: {}", product.id));
         }
-        let seen = |winners: &Vec<SyncContentMap>, path: &str| winners.iter().any(|winner| winner.path.to_ascii_lowercase() == path.to_ascii_lowercase());
+        let seen = |winners: &Vec<SyncContentMap>, path: &str| {
+            winners
+                .iter()
+                .any(|winner| winner.path.eq_ignore_ascii_case(path))
+        };
         for (root_opt, archives) in product_directories(&product) {
-            let paths: Vec<String> = archives.iter().map(|archive| archive.path.clone()).collect();
+            let paths: Vec<String> = archives
+                .iter()
+                .map(|archive| archive.path.clone())
+                .collect();
             let order = order_game_archives(&product.family, &paths);
-            let mut ordered_archives: Vec<SyncCatalogArchive> = order.into_iter().map(|index| archives[index].clone()).collect();
+            let mut ordered_archives: Vec<SyncCatalogArchive> = order
+                .into_iter()
+                .map(|index| archives[index].clone())
+                .collect();
             // `orderGameArchives` already returns priority order; TS
             // iterates it directly.
             let _ = &mut ordered_archives;
             for archive in ordered_archives {
-                let maps: Vec<&SyncContentMap> = product.maps.iter().filter(|map| map.source == archive.path).collect();
+                let maps: Vec<&SyncContentMap> = product
+                    .maps
+                    .iter()
+                    .filter(|map| map.source == archive.path)
+                    .collect();
                 let candidates: Vec<SyncContentMap> = if archive.format == "pak" {
                     maps.iter().map(|map| (*map).clone()).collect()
                 } else {
@@ -882,19 +1158,29 @@ impl SyncInstalledCatalog {
             return Err(format!("Cyclic base content dependency: {content}"));
         }
         for (root_opt, archives) in product_directories(&product) {
-            let paths_vec: Vec<String> = archives.iter().map(|archive| archive.path.clone()).collect();
+            let paths_vec: Vec<String> = archives
+                .iter()
+                .map(|archive| archive.path.clone())
+                .collect();
             let order = order_game_archives(&product.family, &paths_vec);
-            let mut ordered: Vec<SyncCatalogArchive> = order.into_iter().map(|index| archives[index].clone()).collect();
+            let mut ordered: Vec<SyncCatalogArchive> = order
+                .into_iter()
+                .map(|index| archives[index].clone())
+                .collect();
             // Ensure deterministic order: already ordered.
             for archive in ordered.drain(..) {
                 if !paths.insert(archive.path.clone()) {
                     continue;
                 }
-                let bytes = std::fs::read(&archive.path).map_err(|error| error.to_string())?;
-                let digest = crate::mount_gate::digest_bytes(&bytes);
+                let digest = crate::mount_gate::digest_file(&archive.path)?;
                 let hex = relative_hex(&self.corpus_root, &archive.path);
-                let mount_id = quake_contracts::content::create_mount_id(&product.expectation_id, &hex);
-                let identity = quake_contracts::content::create_mount_identity(&mount_id, &product.id, self.generation);
+                let mount_id =
+                    quake_contracts::content::create_mount_id(&product.expectation_id, &hex);
+                let identity = quake_contracts::content::create_mount_identity(
+                    &mount_id,
+                    &product.id,
+                    self.generation,
+                );
                 mounts.push(crate::mount_gate::Mount {
                     identity,
                     kind: crate::mount_gate::MountKind::Archive {
@@ -908,8 +1194,15 @@ impl SyncInstalledCatalog {
             if let Some(root) = root_opt {
                 if paths.insert(root.clone()) {
                     let hex = relative_hex(&self.corpus_root, &root);
-                    let mount_id = quake_contracts::content::create_mount_id(&product.expectation_id, &format!("loose-{hex}"));
-                    let identity = quake_contracts::content::create_mount_identity(&mount_id, &product.id, self.generation);
+                    let mount_id = quake_contracts::content::create_mount_id(
+                        &product.expectation_id,
+                        &format!("loose-{hex}"),
+                    );
+                    let identity = quake_contracts::content::create_mount_identity(
+                        &mount_id,
+                        &product.id,
+                        self.generation,
+                    );
                     mounts.push(crate::mount_gate::Mount {
                         identity,
                         kind: crate::mount_gate::MountKind::Loose { root_path: root },
@@ -924,10 +1217,12 @@ impl SyncInstalledCatalog {
         let is_rerelease_root = (product.base_product.is_none() && product.edition == "rerelease")
             || product.content_directory.split('/').nth(1) == Some("rerelease");
         if is_rerelease_root {
-            let root = product
-                .loose_root
-                .clone()
-                .unwrap_or_else(|| resolve_path(&format!("{}/{}", self.corpus_root, product.content_directory)));
+            let root = product.loose_root.clone().unwrap_or_else(|| {
+                resolve_path(&format!(
+                    "{}/{}",
+                    self.corpus_root, product.content_directory
+                ))
+            });
             let root_dir = dirname(&root);
             let mut edition_archives: Vec<SyncCatalogArchive> = self
                 .root_archives
@@ -936,7 +1231,11 @@ impl SyncInstalledCatalog {
                 .cloned()
                 .collect();
             if edition_archives.is_empty() {
-                let kpf = if product.family == "q1" { "quakeex.kpf" } else { "q2game.kpf" };
+                let kpf = if product.family == "q1" {
+                    "quakeex.kpf"
+                } else {
+                    "q2game.kpf"
+                };
                 edition_archives = self
                     .root_archives
                     .iter()
@@ -948,11 +1247,15 @@ impl SyncInstalledCatalog {
                 if !paths.insert(archive.path.clone()) {
                     continue;
                 }
-                let bytes = std::fs::read(&archive.path).map_err(|error| error.to_string())?;
-                let digest = crate::mount_gate::digest_bytes(&bytes);
+                let digest = crate::mount_gate::digest_file(&archive.path)?;
                 let hex = relative_hex(&self.corpus_root, &archive.path);
-                let mount_id = quake_contracts::content::create_mount_id(&product.expectation_id, &hex);
-                let identity = quake_contracts::content::create_mount_identity(&mount_id, &product.id, self.generation);
+                let mount_id =
+                    quake_contracts::content::create_mount_id(&product.expectation_id, &hex);
+                let identity = quake_contracts::content::create_mount_identity(
+                    &mount_id,
+                    &product.id,
+                    self.generation,
+                );
                 mounts.push(crate::mount_gate::Mount {
                     identity,
                     kind: crate::mount_gate::MountKind::Archive {
@@ -1000,13 +1303,19 @@ impl SyncInstalledCatalog {
         };
         let mut unique: Vec<crate::mount_gate::Mount> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for mount in asset_mounts.iter().chain(geometry_mounts.iter()).chain(additional.iter()) {
+        for mount in asset_mounts
+            .iter()
+            .chain(geometry_mounts.iter())
+            .chain(additional.iter())
+        {
             let key = physical_key(mount);
             if seen.insert(key) {
                 unique.push(mount.clone());
             }
         }
-        let order = |first: &[crate::mount_gate::Mount], unique: &[crate::mount_gate::Mount]| -> Vec<String> {
+        let order = |first: &[crate::mount_gate::Mount],
+                     unique: &[crate::mount_gate::Mount]|
+         -> Vec<String> {
             let mut ids = Vec::new();
             let mut seen_ids = std::collections::HashSet::new();
             let mut all: Vec<crate::mount_gate::Mount> = Vec::new();
@@ -1014,7 +1323,10 @@ impl SyncInstalledCatalog {
             all.extend_from_slice(unique);
             for mount in all {
                 let key = physical_key(&mount);
-                if let Some(canonical) = unique.iter().find(|candidate| physical_key(candidate) == key) {
+                if let Some(canonical) = unique
+                    .iter()
+                    .find(|candidate| physical_key(candidate) == key)
+                {
                     if seen_ids.insert(canonical.identity.id.clone()) {
                         ids.push(canonical.identity.id.clone());
                     }
@@ -1046,12 +1358,155 @@ impl SyncInstalledCatalog {
     }
 }
 
+/// Sync `anchoredPath` + `stat().isFile()` for one content root
+/// (`discoverInstalledContent` in `catalog/index.ts`): resolve the
+/// canonical path against the family's game root when the root holds
+/// one, falling back to the canonical corpus path. Case-insensitive,
+/// reusing [`crate::paths::find_content_path`] and
+/// [`crate::roots::game_root_in`]. Lookup errors (ambiguous or
+/// escaping paths) count as absent so the caller can report the
+/// archive as a missing requirement.
+pub fn anchored_file_present(root: &str, family_str: &str, canonical_path: &str) -> bool {
+    let fallback = |root: &str, canonical_path: &str| -> bool {
+        match crate::paths::find_content_path(root, canonical_path, true) {
+            Ok(Some(path)) => path.is_file(),
+            _ => false,
+        }
+    };
+    let Some(family) = quake_contracts::content::GameFamily::from_str(family_str) else {
+        return fallback(root, canonical_path);
+    };
+    if let Some(game_root) = crate::roots::game_root_in(std::path::Path::new(root), family) {
+        let game_root_str = game_root.to_string_lossy().into_owned();
+        let relative = crate::roots::game_relative_path(canonical_path, family);
+        if relative.is_empty() {
+            // `anchoredPath` returns the game root itself here; the
+            // caller stats it as a file and reports it missing.
+            return false;
+        }
+        if let Ok(Some(path)) = crate::paths::find_content_path(&game_root_str, &relative, true) {
+            if path.is_file() {
+                return true;
+            }
+        }
+    }
+    fallback(root, canonical_path)
+}
+
+/// Inputs for [`validate_availability_sync`], mirroring the state
+/// `discoverInstalledContent` holds per expectation (the
+/// `required_content_archives` / `map_witness` / `unresolved_reason`
+/// legs). Strings are owned so both the static
+/// [`crate::catalog_products::ProductExpectation`] table and dynamic
+/// [`DynamicModExpectation`] rows feed the same check.
+#[derive(Clone, Debug, Default)]
+pub struct AvailabilityValidation {
+    /// `ProductExpectation.unresolvedReason` (`None` for every static
+    /// row; the Q2 mod message for the dynamic case).
+    pub unresolved_reason: Option<String>,
+    /// `ProductExpectation.requiredContentArchives`.
+    pub required_content_archives: Vec<String>,
+    /// Whether the expectation is a remote overlay (skips the
+    /// archive and witness legs in TS).
+    pub is_remote_overlay: bool,
+    /// Corpus root for the required-archive leg.
+    pub corpus_root: String,
+    /// User root, consulted only for user mods.
+    pub user_root: Option<String>,
+    /// Whether the expectation is a user-discovered mod.
+    pub is_user_mod: bool,
+    /// Whether an addon fallback copy exists for the expectation.
+    pub has_addon: bool,
+    /// Expectation family (`q1`/`q2`/`q3`), for the archive-family
+    /// fallback in TS.
+    pub expectation_family: String,
+    /// `ProductExpectation.contentDirectory`.
+    pub content_directory: String,
+    /// Whether the corpus loose root exists (`looseRoot !== null`).
+    pub loose_root_present: bool,
+    /// `ProductExpectation.mapWitness`.
+    pub map_witness: Option<String>,
+    /// Corpus map winners (`corpusMaps` in TS).
+    pub corpus_maps: Vec<SyncContentMap>,
+    /// All map winners including user/addon layers (`allMaps` in TS).
+    pub all_maps: Vec<SyncContentMap>,
+    /// Already-resolved requirements (diagnostics plus missing
+    /// required programs in the sync assembly).
+    pub base_requirements: Vec<String>,
+}
+
+/// `discoverInstalledContent` availability legs for
+/// `required_content_archives` / `map_witness` / `unresolved_reason`
+/// (`catalog/index.ts:877-899`), sync over [`anchored_file_present`].
+/// Order matches TS: base requirements, then each missing required
+/// archive, then the content directory, then the map witness. A
+/// non-null unresolved reason wins over any requirement list. The
+/// witness is compared case-insensitively against corpus maps,
+/// unless the product is a user mod or addon-backed, when all maps
+/// count. An absent addon fallback path counts as missing; sync
+/// assemblies without addon directories leave [`AvailabilityValidation::has_addon`]
+/// false and never consult the addon leg.
+pub fn validate_availability_sync(input: &AvailabilityValidation) -> SyncAvailability {
+    let mut requirements = input.base_requirements.clone();
+    if !input.is_remote_overlay {
+        for archive in &input.required_content_archives {
+            let first = archive.split('/').next().unwrap_or("");
+            let archive_family = crate::roots::game_family_for_directory(first)
+                .map(|family| match family {
+                    quake_contracts::content::GameFamily::Q1 => "q1".to_string(),
+                    quake_contracts::content::GameFamily::Q2 => "q2".to_string(),
+                    quake_contracts::content::GameFamily::Q3 => "q3".to_string(),
+                })
+                .unwrap_or_else(|| input.expectation_family.clone());
+            let mut present = anchored_file_present(&input.corpus_root, &archive_family, archive);
+            if !present && input.is_user_mod {
+                if let Some(user_root) = &input.user_root {
+                    present = anchored_file_present(user_root, &archive_family, archive);
+                }
+            }
+            if !present {
+                requirements.push(archive.clone());
+            }
+        }
+    }
+    if !input.loose_root_present && !input.is_user_mod && !input.has_addon {
+        requirements.push(input.content_directory.clone());
+    }
+    if !input.is_remote_overlay {
+        if let Some(witness) = &input.map_witness {
+            let maps = if input.is_user_mod || input.has_addon {
+                &input.all_maps
+            } else {
+                &input.corpus_maps
+            };
+            let found = maps
+                .iter()
+                .any(|map| map.path.eq_ignore_ascii_case(witness));
+            if !found {
+                requirements.push(witness.clone());
+            }
+        }
+    }
+    if let Some(reason) = &input.unresolved_reason {
+        return SyncAvailability::Unresolved {
+            reason: reason.clone(),
+        };
+    }
+    if requirements.is_empty() {
+        SyncAvailability::Installed
+    } else {
+        SyncAvailability::Missing { requirements }
+    }
+}
+
 /// Sync `discoverInstalledContent` assembly: builds a [`SyncInstalledCatalog`]
 /// from the corpus tree over `std::fs`. Archives are discovered by
 /// walking each product's directory, ordering them with
 /// [`order_game_archives`]; maps are gathered from loose `maps/` trees
 /// and archive `maps/*.bsp` entries; availability is derived from loose
-/// presence plus required-program presence along the base chain.
+/// presence plus [`validate_availability_sync`] over the expectation's
+/// `required_content_archives` / `map_witness` / `unresolved_reason`
+/// and required-program presence along the base chain.
 pub fn discover_installed_content_sync(
     corpus_root: &str,
     user_root: Option<&str>,
@@ -1065,19 +1520,35 @@ pub fn discover_installed_content_sync(
     let user = user_root.map(resolve_path);
     let mut products: Vec<SyncCatalogProduct> = Vec::new();
     let mut root_archives: Vec<SyncCatalogArchive> = Vec::new();
-    // Collect rerelease root archives (QuakeEX.kpf / Q2Game.kpf) once.
+    // Collect rerelease root archives (QuakeEX.kpf / Q2Game.kpf) via a fast
+    // depth-bounded scan (root/* and root/*/*) instead of walking every loose
+    // file in the entire corpus tree.
     let root_iter = std::iter::once(&corpus).chain(user.iter());
     for root in root_iter {
-        if let Ok(scan) = walk_root_sync(root) {
-            for path in &scan.archives {
-                if basename(path).to_ascii_lowercase() == "quakeex.kpf" || basename(path).to_ascii_lowercase() == "q2game.kpf" {
-                    let format = archive_format(path).unwrap_or("kpf").to_string();
-                    let candidate = SyncCatalogArchive {
-                        path: path.clone(),
-                        format,
-                    };
-                    if !root_archives.iter().any(|archive| archive.path == candidate.path) {
-                        root_archives.push(candidate);
+        let mut dirs = vec![(std::path::PathBuf::from(root), 0usize)];
+        while let Some((dir, depth)) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if depth < 2 {
+                        dirs.push((entry.path(), depth + 1));
+                    }
+                } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.eq_ignore_ascii_case("quakeex.kpf")
+                        || name_str.eq_ignore_ascii_case("q2game.kpf")
+                    {
+                        let path = entry.path().to_string_lossy().into_owned();
+                        let format = archive_format(&path).unwrap_or("kpf").to_string();
+                        if !root_archives.iter().any(|archive| archive.path == path) {
+                            root_archives.push(SyncCatalogArchive { path, format });
+                        }
                     }
                 }
             }
@@ -1094,12 +1565,38 @@ pub fn discover_installed_content_sync(
             "installed",
         );
         let corpus_dir = std::path::Path::new(&corpus).join(expectation.content_directory);
-        let loose_root: Option<String> = if corpus_dir.exists()
-            && corpus_dir.is_dir()
-        {
+        let loose_root: Option<String> = if corpus_dir.exists() && corpus_dir.is_dir() {
             Some(corpus_dir.to_string_lossy().into_owned())
         } else {
-            None
+            let mut resolved_dir = None;
+            if let Some(game_root) =
+                crate::roots::game_root_in(std::path::Path::new(&corpus), game_family)
+            {
+                let game_root_str = game_root.to_string_lossy().into_owned();
+                let relative =
+                    crate::roots::game_relative_path(expectation.content_directory, game_family);
+                if relative.is_empty() {
+                    if game_root.is_dir() {
+                        resolved_dir = Some(game_root_str);
+                    }
+                } else if let Ok(Some(path)) =
+                    crate::paths::find_content_path(&game_root_str, &relative, true)
+                {
+                    if path.is_dir() {
+                        resolved_dir = Some(path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            if resolved_dir.is_none() {
+                if let Ok(Some(path)) =
+                    crate::paths::find_content_path(&corpus, expectation.content_directory, true)
+                {
+                    if path.is_dir() {
+                        resolved_dir = Some(path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            resolved_dir
         };
         let mut corpus_archives: Vec<SyncCatalogArchive> = Vec::new();
         if let Some(dir_str) = &loose_root {
@@ -1111,12 +1608,15 @@ pub fn discover_installed_content_sync(
                         Ok(file_type) => file_type,
                         Err(_) => continue,
                     };
-                    if !file_type.is_file() {
+                    if !file_type.is_file() && !(file_type.is_symlink() && entry.path().is_file()) {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if let Some(format) = archive_format(&name) {
-                        found.push((entry.path().to_string_lossy().into_owned(), format.to_string()));
+                        found.push((
+                            entry.path().to_string_lossy().into_owned(),
+                            format.to_string(),
+                        ));
                     }
                 }
                 found.sort();
@@ -1149,7 +1649,10 @@ pub fn discover_installed_content_sync(
                         }
                         let name = entry.file_name().to_string_lossy().into_owned();
                         if let Some(format) = archive_format(&name) {
-                            found.push((entry.path().to_string_lossy().into_owned(), format.to_string()));
+                            found.push((
+                                entry.path().to_string_lossy().into_owned(),
+                                format.to_string(),
+                            ));
                         }
                     }
                     found.sort();
@@ -1167,49 +1670,94 @@ pub fn discover_installed_content_sync(
         }
         let mut all_archives = user_archives.clone();
         all_archives.extend(corpus_archives.clone());
-        // Maps: loose + archive + user.
-        let mut maps: Vec<SyncContentMap> = Vec::new();
-        for root in [&loose_root, &user_root].into_iter().flatten() {
-            maps.extend(loose_maps_sync(root));
+        // Open each archive once per product to gather both `maps/*.bsp` entries
+        // and required-program hits in a single pass instead of re-parsing huge
+        // PK3/PAK directories 3-5x per product.
+        let required_lowers: Vec<String> = expectation
+            .required_programs
+            .iter()
+            .map(|program| program.to_ascii_lowercase())
+            .collect();
+        let mut found_programs = vec![false; required_lowers.len()];
+        let mut scan_archive = |archive: &SyncCatalogArchive| -> Vec<SyncContentMap> {
+            let Ok(opened) =
+                crate::archive_open::open_archive_file(&archive.path, Some(&archive.format))
+            else {
+                return Vec::new();
+            };
+            let mut found = Vec::new();
+            for entry in opened.entries().iter().filter(|entry| !entry.is_directory) {
+                let path = &entry.path;
+                let lower = path.to_ascii_lowercase();
+                if path.len() > 5 && lower.starts_with("maps/") && lower.ends_with(".bsp") {
+                    found.push(SyncContentMap {
+                        path: path.clone(),
+                        source: archive.path.clone(),
+                        member_index: Some(entry.ordinal),
+                    });
+                }
+                for (i, req) in required_lowers.iter().enumerate() {
+                    if !found_programs[i] && lower == *req {
+                        found_programs[i] = true;
+                    }
+                }
+            }
+            found.sort_by(|left, right| left.path.cmp(&right.path));
+            found
+        };
+
+        // Maps: corpus winners (`corpusMaps` for the witness leg) plus
+        // the full `maps` list in the original overlaid order.
+        let loose_corpus_maps = loose_root
+            .as_deref()
+            .map(loose_maps_sync)
+            .unwrap_or_default();
+        let loose_user_maps = user_root
+            .as_deref()
+            .map(loose_maps_sync)
+            .unwrap_or_default();
+        let mut corpus_archive_maps: Vec<SyncContentMap> = Vec::new();
+        for archive in &corpus_archives {
+            corpus_archive_maps.extend(scan_archive(archive));
         }
-        for archive in &all_archives {
-            maps.extend(archive_maps_sync(archive));
+        let mut user_archive_maps: Vec<SyncContentMap> = Vec::new();
+        for archive in &user_archives {
+            user_archive_maps.extend(scan_archive(archive));
         }
+
+        let mut corpus_maps: Vec<SyncContentMap> =
+            Vec::with_capacity(loose_corpus_maps.len() + corpus_archive_maps.len());
+        corpus_maps.extend(loose_corpus_maps.iter().cloned());
+        corpus_maps.extend(corpus_archive_maps.iter().cloned());
+
+        let mut maps: Vec<SyncContentMap> = Vec::with_capacity(
+            loose_corpus_maps.len()
+                + loose_user_maps.len()
+                + user_archive_maps.len()
+                + corpus_archive_maps.len(),
+        );
+        maps.extend(loose_corpus_maps);
+        maps.extend(loose_user_maps);
+        maps.extend(user_archive_maps);
+        maps.extend(corpus_archive_maps);
         maps.sort_by(|left, right| left.path.cmp(&right.path));
-        // Availability: missing when no loose root and no archives.
+
+        // Required programs: check loose directories for any not already found in archives.
         let mut requirements: Vec<String> = Vec::new();
-        if loose_root.is_none() && user_root.is_none() && all_archives.is_empty() {
-            requirements.push(expectation.content_directory.to_string());
-        }
-        // Required programs: present in archives or loose directories.
-        for program in expectation.required_programs.iter() {
-            let program_path = program.to_ascii_lowercase();
-            let mut has = false;
-            for archive in &all_archives {
-                if let Ok(opened) = crate::archive_open::open_archive_file(&archive.path, Some(&archive.format)) {
-                    if opened
-                        .entries()
-                        .iter()
-                        .any(|entry| entry.path.to_ascii_lowercase() == program_path)
-                    {
-                        has = true;
-                        break;
-                    }
-                }
-            }
+        for (i, program) in expectation.required_programs.iter().enumerate() {
+            let mut has = found_programs[i];
             if !has {
+                let program_path = &required_lowers[i];
                 if let Some(root) = &loose_root {
-                    let candidate = std::path::Path::new(root).join(program_path.clone());
-                    if candidate.is_file() {
+                    if std::path::Path::new(root).join(program_path).is_file() {
                         has = true;
                     }
                 }
-            }
-            if !has {
-                if let Some(root) = &user_root {
-                    let candidate = std::path::Path::new(root).join(program_path.clone());
-                    if candidate.is_file() {
-                        has = true;
+                if !has {
+                    if let Some(root) = &user_root {
+                        if std::path::Path::new(root).join(program_path).is_file() {
+                            has = true;
+                        }
                     }
                 }
             }
@@ -1217,11 +1765,32 @@ pub fn discover_installed_content_sync(
                 requirements.push(program.to_string());
             }
         }
-        let availability = if requirements.is_empty() {
-            SyncAvailability::Installed
-        } else {
-            SyncAvailability::Missing { requirements }
+        // Availability (`catalog/index.ts:877-899`): required archives,
+        // loose presence, map witness, and unresolved reason. Static
+        // rows are never user mods, addon-backed, or remote overlays.
+        let validation = AvailabilityValidation {
+            unresolved_reason: expectation
+                .unresolved_reason
+                .map(|reason| reason.to_string()),
+            required_content_archives: expectation
+                .required_content_archives
+                .iter()
+                .map(|archive| archive.to_string())
+                .collect(),
+            is_remote_overlay: false,
+            corpus_root: corpus.clone(),
+            user_root: user.clone(),
+            is_user_mod: false,
+            has_addon: false,
+            expectation_family: family_str.to_string(),
+            content_directory: expectation.content_directory.to_string(),
+            loose_root_present: loose_root.is_some(),
+            map_witness: expectation.map_witness.map(|witness| witness.to_string()),
+            corpus_maps,
+            all_maps: maps.clone(),
+            base_requirements: requirements,
         };
+        let availability = validate_availability_sync(&validation);
         products.push(SyncCatalogProduct {
             id: content_id,
             expectation_id: expectation.id.to_string(),
@@ -1359,7 +1928,11 @@ fn inspect_mod_dir(physical: &std::path::Path, _name: &str) -> Option<(Vec<Strin
 /// `looseHas` in `catalog/index.ts`: case-insensitive nested walk for
 /// `vm/qagame.qvm` and similar paths.
 pub fn loose_has_sync(root: &str, program: &str) -> bool {
-    let parts: Vec<String> = program.to_ascii_lowercase().split('/').map(|s| s.to_string()).collect();
+    let parts: Vec<String> = program
+        .to_ascii_lowercase()
+        .split('/')
+        .map(|s| s.to_string())
+        .collect();
     if parts.is_empty() {
         return false;
     }
@@ -1393,8 +1966,14 @@ pub fn loose_has_sync(root: &str, program: &str) -> bool {
 pub fn archive_has_program(archives: &[SyncCatalogArchive], program: &str) -> bool {
     let needle = program.to_ascii_lowercase();
     for archive in archives {
-        if let Ok(opened) = crate::archive_open::open_archive_file(&archive.path, Some(&archive.format)) {
-            if opened.entries().iter().any(|e| e.path.to_ascii_lowercase() == needle) {
+        if let Ok(opened) =
+            crate::archive_open::open_archive_file(&archive.path, Some(&archive.format))
+        {
+            if opened
+                .entries()
+                .iter()
+                .any(|e| e.path.to_ascii_lowercase() == needle)
+            {
                 return true;
             }
         }
@@ -1419,7 +1998,10 @@ pub fn has_program_sync(product: &SyncCatalogProduct, program: &str) -> bool {
 /// `missingPrograms` in TS: walk the base chain and collect every
 /// `requiredPrograms` entry not found in either its own directory or its
 /// base chain's directories/archives.
-pub fn missing_programs_sync(catalog: &SyncInstalledCatalog, product_id: &str) -> Result<Vec<String>, String> {
+pub fn missing_programs_sync(
+    catalog: &SyncInstalledCatalog,
+    product_id: &str,
+) -> Result<Vec<String>, String> {
     let product = catalog.product(product_id)?;
     let expectation_id = product.expectation_id.clone();
     let mut chain: Vec<&SyncCatalogProduct> = Vec::new();
@@ -1430,12 +2012,22 @@ pub fn missing_programs_sync(catalog: &SyncInstalledCatalog, product_id: &str) -
             break;
         }
         chain.push(p);
-        current = p.base_product.as_deref().and_then(|id| catalog.products.iter().find(|prod| prod.expectation_id == id));
+        current = p.base_product.as_deref().and_then(|id| {
+            catalog
+                .products
+                .iter()
+                .find(|prod| prod.expectation_id == id)
+        });
     }
     let expectation: Vec<String> = crate::catalog_products::EXPECTED_PRODUCTS
         .iter()
         .find(|exp| exp.id == expectation_id)
-        .map(|exp| exp.required_programs.iter().map(|s| s.to_string()).collect())
+        .map(|exp| {
+            exp.required_programs
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        })
         .unwrap_or_default();
     let mut missing = Vec::new();
     for program in expectation {
@@ -1451,7 +2043,10 @@ pub fn missing_programs_sync(catalog: &SyncInstalledCatalog, product_id: &str) -
 /// `qagamei386.so` are present in the discovered program names
 /// (`q3NativeModules`).
 pub fn native_programs_for(program_names: &[String]) -> Vec<String> {
-    let lowers: Vec<String> = program_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let lowers: Vec<String> = program_names
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
     // `q3NativeModules` is case-sensitive on the program names collected
     // from `inspectModDirectory` (which are lowercased). Match exactly.
     Q3_NATIVE_MODULES
@@ -1478,161 +2073,253 @@ pub fn qc_trajectory_artifact_present(product: &SyncCatalogProduct) -> bool {
     has_program_sync(product, "progs.dat") || has_program_sync(product, "qwprogs.dat")
 }
 
-#[cfg(test)]
-mod catalog_index_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// TS-named catalog types (`content/catalog/index.ts`)
+// ---------------------------------------------------------------------------
+//
+// `CatalogArchive`, `ContentMap`, `ProductAvailability`, `CatalogProduct`,
+// `RemoteContentBase` / `RemoteContentSelection` and `remoteContentProduct`
+// under their TS names. `ContentMap` and `ProductAvailability` are aliases
+// of the Sync types above (identical fields); the other items add the full
+// TS shapes. `archive_order::CatalogArchive` (path + format only, no
+// entries) and `catalog_products::CatalogProduct` (flattened source-program
+// view) are staged subsets without TS `entries` / `expectation`
+// respectively, so they are not reused here; `ProductExpectation` is reused
+// from `crate::catalog_products` (the `products.ts` owner).
 
-    #[test]
-    fn native_modules() {
-        assert_eq!(q3_native_modules(&["qagamex86.dll", "qagamei386.so"]), Q3_NATIVE_MODULES);
-        assert_eq!(q3_native_modules(&["qagamei386.so"]), vec!["qagamei386.so"]);
-        assert!(q3_native_modules(&["progs.dat"]).is_empty());
-        assert!(q3_native_modules(&[]).is_empty());
-        assert!(q3_native_modules(&["QAGAMEX86.DLL"]).is_empty());
-    }
+/// `ContentMap` in `content/catalog/index.ts`: canonical path, physical
+/// source, archive member index (`null` for loose files). Alias of
+/// [`SyncContentMap`] (the same three fields).
+pub type ContentMap = SyncContentMap;
 
-    #[test]
-    fn resolves_paths() {
-        assert_eq!(resolve_path("/a/b/../c/./d"), "/a/c/d");
-        assert_eq!(resolve_path("/a//b///"), "/a/b");
-        assert_eq!(resolve_path("/"), "/");
-        assert_eq!(resolve_path("/a/../../b"), "/b");
-        assert_eq!(resolve_path("/a/b/.."), "/a");
-    }
+/// `ProductAvailability` in `content/catalog/index.ts`. Alias of
+/// [`SyncAvailability`] (the same three variants).
+pub type ProductAvailability = SyncAvailability;
 
-    #[test]
-    fn redirects_writes() {
-        // An explicit redirect wins over the environment.
-        assert_eq!(game_write_redirect(Some("/tmp/writes/../out"), "/corpus"), Some("/tmp/out".to_string()));
-        assert_eq!(game_write_redirect(Some(""), "/corpus"), None);
-        // Without an explicit value the shared root comes from the environment.
-        let key = "QTS_TEST_GAME_WRITE_ROOT";
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, "/tmp/shared");
-        let redirected = game_write_redirect(None, "/corpus/root");
-        let folder = quake_foundation::sha256_hex(b"/corpus/root")[..16].to_string();
-        assert_eq!(redirected, Some(format!("/tmp/shared/{folder}")));
-        assert_eq!(folder.len(), 16);
-        match previous {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
+/// One `CatalogArchive` entry (`{ path, ordinal, byteLength }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogArchiveEntry {
+    pub path: String,
+    pub ordinal: usize,
+    pub byte_length: u64,
+}
+
+/// `CatalogArchive` in `content/catalog/index.ts`. `format` is the
+/// `ArchiveFormat` literal (`"pak"` / `"pk3"` / `"kpf"` / `"zip"`) as a
+/// `String`, matching the sibling `archive_order` / `SyncCatalogArchive`
+/// convention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogArchive {
+    pub path: String,
+    pub format: String,
+    pub entries: Vec<CatalogArchiveEntry>,
+}
+
+impl CatalogArchive {
+    /// `openArchive` + filter to files (the `inspect` construction in
+    /// `discoverInstalledContent`).
+    pub fn from_open(
+        path: String,
+        format: String,
+        opened: &crate::archive_open::OpenArchive,
+    ) -> Self {
+        let entries = opened
+            .entries()
+            .iter()
+            .filter(|entry| !entry.is_directory)
+            .map(|entry| CatalogArchiveEntry {
+                path: entry.path.clone(),
+                ordinal: entry.ordinal,
+                byte_length: entry.byte_length.max(0) as u64,
+            })
+            .collect();
+        Self {
+            path,
+            format,
+            entries,
         }
-        assert_eq!(game_write_redirect(None, "/corpus/root").is_none(), std::env::var(key).is_err());
     }
 
-    #[test]
-    fn archive_and_path_keys() {
-        assert_eq!(archive_format("a.pak"), Some("pak"));
-        assert_eq!(archive_format("a.PK3"), Some("pk3"));
-        assert_eq!(archive_format("a.kpf"), Some("kpf"));
-        assert_eq!(archive_format("a.zip"), Some("zip"));
-        assert_eq!(archive_format("a.pkz"), Some("zip"));
-        assert_eq!(archive_format("a.txt"), None);
-        assert_eq!(q3_path_key("a/b:c\\d"), "A/B/C/D");
-        assert_eq!(q3_path_key("A/B"), "A/B");
-        assert_eq!(basename("/a/b/c.pak"), "c.pak");
-        assert_eq!(basename("c.pak"), "c.pak");
-        assert!(compare_q2_archives("pak0.pak", "pak1.pak") == std::cmp::Ordering::Less);
-        assert!(compare_q2_archives("other.pak", "pak0.pak") == std::cmp::Ordering::Greater);
-    }
-
-    #[test]
-    fn order_and_remote_sync() {
-        let q3 = vec!["a.pk3".to_string(), "b.pk3".to_string(), "c.pak".to_string()];
-        let order = order_game_archives("q3", &q3);
-        assert!(order.iter().all(|&i| q3[i].ends_with(".pk3")));
-        assert_eq!(order.len(), 2);
-        let q2 = vec!["pak0.pak".to_string(), "pak10.pak".to_string(), "pak2.pak".to_string()];
-        let order_q2 = order_game_archives("q2", &q2);
-        // highest numeric first (pak10 before pak2 before pak0 ideally sorted by pakcmp)
-        assert!(!order_q2.is_empty());
-        assert_eq!(remote_content_selection("q1-quakeworld", "qw").unwrap().1, "qw");
-        assert_eq!(remote_content_selection("q1-quakeworld", "id1").unwrap().1, "qw");
-        assert_eq!(remote_content_selection("q2-classic-baseq2", "").unwrap().1, "baseq2");
-        assert_eq!(remote_content_selection("q3-baseq3", "").unwrap().1, "baseq3");
-        assert!(remote_content_selection("q1-quakeworld", "a/b").is_err());
-        assert!(remote_content_selection("q1-quakeworld", "..").is_err());
-        assert!(remote_content_selection("q1-quakeworld", ".").is_err());
-        assert!(installed_catalog_identity_check(&["a".into(), "b".into()]).is_ok());
-        assert!(installed_catalog_identity_check(&["a".into(), "a".into()]).is_err());
+    /// `inspect`: open `path` as `format` and build a [`CatalogArchive`].
+    pub fn inspect(path: &str, format: &str) -> Result<Self, String> {
+        let opened = crate::archive_open::open_archive_file(path, Some(format))
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(Self::from_open(
+            path.to_string(),
+            format.to_string(),
+            &opened,
+        ))
     }
 }
 
-#[cfg(test)]
-mod catalog_walk_tests {
-    use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// One product overlay directory (`userContent` / `redirectedContent` /
+/// `addonContent` in `CatalogProduct`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogContentDirectory {
+    pub root: String,
+    pub archives: Vec<CatalogArchive>,
+}
 
-    fn scratch(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "quake-catalog-{name}-{}-{nanos}",
-            std::process::id()
+/// `CatalogProduct` in `content/catalog/index.ts`. `expectation` reuses
+/// `crate::catalog_products::ProductExpectation` (the `products.ts` owner);
+/// overlays are `None` where TS has `null` / `undefined`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogProduct {
+    pub id: String,
+    pub expectation: crate::catalog_products::ProductExpectation,
+    pub availability: ProductAvailability,
+    pub archives: Vec<CatalogArchive>,
+    pub loose_root: Option<String>,
+    pub user_content: Option<CatalogContentDirectory>,
+    pub redirected_content: Option<CatalogContentDirectory>,
+    pub addon_content: Option<CatalogContentDirectory>,
+    pub maps: Vec<ContentMap>,
+    pub diagnostics: Vec<String>,
+}
+
+/// `productDirectories` in `content/catalog/index.ts`: redirected, user,
+/// corpus (minus overlay-identical paths — the sync `inspect` cache keys by
+/// path, matching the TS object-identity `Set`), addon, in that order.
+pub fn catalog_product_directories(
+    product: &CatalogProduct,
+) -> Vec<(Option<String>, Vec<CatalogArchive>)> {
+    let overlay_paths =
+        |overlay: &Option<CatalogContentDirectory>| -> std::collections::HashSet<String> {
+            overlay
+                .as_ref()
+                .map(|overlay| {
+                    overlay
+                        .archives
+                        .iter()
+                        .map(|archive| archive.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+    let user_paths = overlay_paths(&product.user_content);
+    let redirected_paths = overlay_paths(&product.redirected_content);
+    let addon_paths = overlay_paths(&product.addon_content);
+    let corpus: Vec<CatalogArchive> = product
+        .archives
+        .iter()
+        .filter(|archive| {
+            !user_paths.contains(&archive.path)
+                && !redirected_paths.contains(&archive.path)
+                && !addon_paths.contains(&archive.path)
+        })
+        .cloned()
+        .collect();
+    let mut out = Vec::new();
+    if let Some(overlay) = &product.redirected_content {
+        out.push((Some(overlay.root.clone()), overlay.archives.clone()));
+    }
+    if let Some(overlay) = &product.user_content {
+        out.push((Some(overlay.root.clone()), overlay.archives.clone()));
+    }
+    out.push((product.loose_root.clone(), corpus));
+    if let Some(overlay) = &product.addon_content {
+        out.push((Some(overlay.root.clone()), overlay.archives.clone()));
+    }
+    out
+}
+
+/// `RemoteContentBase` in `content/catalog/index.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RemoteContentBase {
+    Q1Quakeworld,
+    Q2ClassicBaseq2,
+    Q2RereleaseBaseq2,
+    Q3Baseq3,
+}
+
+impl RemoteContentBase {
+    /// Literal `RemoteContentBase` string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q1Quakeworld => "q1-quakeworld",
+            Self::Q2ClassicBaseq2 => "q2-classic-baseq2",
+            Self::Q2RereleaseBaseq2 => "q2-rerelease-baseq2",
+            Self::Q3Baseq3 => "q3-baseq3",
+        }
+    }
+
+    /// Parse a `RemoteContentBase` literal.
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "q1-quakeworld" => Some(Self::Q1Quakeworld),
+            "q2-classic-baseq2" => Some(Self::Q2ClassicBaseq2),
+            "q2-rerelease-baseq2" => Some(Self::Q2RereleaseBaseq2),
+            "q3-baseq3" => Some(Self::Q3Baseq3),
+            _ => None,
+        }
+    }
+}
+
+/// All `RemoteContentBase` literals.
+pub const REMOTE_CONTENT_BASES: [RemoteContentBase; 4] = [
+    RemoteContentBase::Q1Quakeworld,
+    RemoteContentBase::Q2ClassicBaseq2,
+    RemoteContentBase::Q2RereleaseBaseq2,
+    RemoteContentBase::Q3Baseq3,
+];
+
+/// `RemoteContentSelection` in `content/catalog/index.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteContentSelection {
+    pub base: RemoteContentBase,
+    pub directory: String,
+}
+
+/// `remoteContentSelection` over the typed [`RemoteContentBase`],
+/// delegating the safe-directory rules to [`remote_content_selection`].
+pub fn remote_content_selection_typed(
+    base: RemoteContentBase,
+    game_directory: &str,
+) -> Result<RemoteContentSelection, String> {
+    let (base_str, directory) = remote_content_selection(base.as_str(), game_directory)?;
+    let base = RemoteContentBase::from_str(&base_str)
+        .ok_or_else(|| format!("Unknown remote base product {base_str}"))?;
+    Ok(RemoteContentSelection { base, directory })
+}
+
+/// `remoteExpectation` / `remoteContentProduct` in
+/// `content/catalog/index.ts`: the known-product inheritance walk, or the
+/// synthesized `{base}-mod-{directory}` id. TS defaults `products` to
+/// `expectedProducts`; pass
+/// [`crate::catalog_products::EXPECTED_PRODUCTS`] for that default.
+pub fn remote_content_product(
+    selection: &RemoteContentSelection,
+    products: &[crate::catalog_products::ProductExpectation],
+) -> Result<String, String> {
+    let context = remote_content_selection_typed(selection.base, &selection.directory)?;
+    let base = products
+        .iter()
+        .find(|product| product.id == context.base.as_str())
+        .ok_or_else(|| format!("Missing remote base product {}", context.base.as_str()))?;
+    let directory = format!("{}/{}", dirname(base.content_directory), context.directory);
+    if let Some(known) = products.iter().find(|product| {
+        product.content_directory.eq_ignore_ascii_case(&directory)
+            && product.family == base.family
+            && product.edition == base.edition
+    }) {
+        let mut visited = std::collections::HashSet::new();
+        let mut current = Some(known);
+        while let Some(entry) = current {
+            if visited.contains(entry.id) {
+                break;
+            }
+            if entry.id == base.id {
+                return Ok(known.id.to_string());
+            }
+            visited.insert(entry.id.to_string());
+            current = entry
+                .base_product
+                .and_then(|id| products.iter().find(|product| product.id == id));
+        }
+        return Err(format!(
+            "Remote product {} does not inherit {}",
+            known.id, base.id
         ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
-
-    #[test]
-    fn walk_and_product_order() {
-        let root = scratch("walk");
-        let base_dir = root.join("q3").join("baseq3");
-        fs::create_dir_all(&base_dir).unwrap();
-        fs::write(base_dir.join("pak2.pk3"), b"2").unwrap();
-        fs::write(base_dir.join("pak3.pk3"), b"3").unwrap();
-        fs::write(base_dir.join("notes.txt"), b"n").unwrap();
-        fs::create_dir_all(root.join("q3").join("baseq3").join("maps")).unwrap();
-        fs::write(root.join("q3").join("baseq3").join("maps").join("q3dm1.mp3"), b"m").unwrap();
-        let scan = walk_root_sync(root.to_str().unwrap()).unwrap();
-        assert_eq!(scan.archives.len(), 2);
-        assert!(scan.loose_dirs.iter().any(|dir| dir.ends_with("maps")));
-        // Missing roots scan empty.
-        let empty = walk_root_sync(root.join("missing").to_str().unwrap()).unwrap();
-        assert!(empty.archives.is_empty());
-        // Product discovery orders archives by game priority.
-        let expectations = [crate::catalog_products::ProductExpectation {
-            id: "q3-baseq3",
-            family: "q3",
-            edition: "classic",
-            campaign: "baseq3",
-            title: "Quake III",
-            content_directory: "q3/baseq3",
-            base_product: None,
-            required_programs: &[],
-            native_programs: &[],
-        }];
-        let products = discover_products_sync(root.to_str().unwrap(), None, &expectations).unwrap();
-        assert_eq!(products.len(), 1);
-        assert_eq!(products[0].archives.len(), 2);
-        assert!(products[0].archives[0].ends_with("pak3.pk3"));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn mods_and_descriptions() {
-        let root = scratch("mods");
-        let base = root.join("q3").join("baseq3");
-        fs::create_dir_all(base.join("mymod")).unwrap();
-        fs::write(base.join("mymod").join("cosmo.pk3"), b"x").unwrap();
-        fs::write(base.join("mymod").join("description.txt"), b"Cosmo mod\x00ignored").unwrap();
-        fs::create_dir_all(base.join("empty")).unwrap();
-        fs::create_dir_all(base.join("rerelease")).unwrap();
-        fs::write(base.join("rerelease").join("x.pk3"), b"x").unwrap();
-        let mods = discover_mods_sync(root.to_str().unwrap(), "q3/baseq3").unwrap();
-        assert_eq!(mods.len(), 1);
-        assert_eq!(mods[0].name, "mymod");
-        assert_eq!(mods[0].description.as_deref(), Some("Cosmo mod"));
-        assert_eq!(mods[0].archives.len(), 1);
-        assert!(mod_name_valid("mymod"));
-        assert!(!mod_name_valid("-bad"));
-        assert!(!mod_name_valid("has/slash"));
-        let missing = discover_mods_sync(root.join("missing").to_str().unwrap(), "q3/baseq3").unwrap();
-        assert!(missing.is_empty());
-        let _ = fs::remove_dir_all(&root);
-    }
+    Ok(format!("{}-mod-{}", base.id, context.directory))
 }

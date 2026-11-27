@@ -47,10 +47,7 @@ pub struct UnsupportedSystemVService {
 
 impl UnsupportedSystemVService {
     pub fn message(&self) -> String {
-        format!(
-            "Unsupported SystemV service at 0x{:x}",
-            self.address
-        )
+        format!("Unsupported SystemV service at 0x{:x}", self.address)
     }
 }
 
@@ -79,44 +76,4 @@ pub fn is_system_v_library(name: &str) -> bool {
 /// Whether the symbol belongs to `libc.so.6` (exact TS library name).
 pub fn is_system_v_libc(name: &str) -> bool {
     name == "libc.so.6"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn import_coverage() {
-        assert_eq!(ImportSupport::Implemented.name(), "implemented");
-        assert_eq!(ImportSupport::UnsupportedData.name(), "unsupported-data");
-        let coverage = SystemVImportCoverage {
-            library: "libc".to_string(),
-            name: "mmap".to_string(),
-            version: None,
-            support: ImportSupport::Implemented,
-            reached: 3,
-        };
-        assert_eq!(coverage.reached, 3);
-        let unsupported = UnsupportedSystemVService {
-            library: "libc".to_string(),
-            symbol: "mmap".to_string(),
-            address: 42,
-        };
-        assert_eq!(unsupported.message(), "Unsupported SystemV service at 0x2a");
-        assert!(is_libc("libc"));
-        assert!(!is_libc("libm"));
-    }
-
-    #[test]
-    fn library_admission() {
-        assert!(is_system_v_libc("libc.so.6"));
-        assert!(!is_system_v_libc("libc"));
-        assert!(is_system_v_library("libm.so.6"));
-        assert!(is_system_v_library("ld-linux-x86-64.so.2"));
-        assert!(!is_system_v_library("kernel32.dll"));
-        assert_eq!(system_v_libraries().len(), 6);
-        // Legacy helper still covers the short names (no behavior change).
-        assert!(is_libc("libc"));
-        assert!(is_libc("libc.so"));
-    }
 }

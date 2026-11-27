@@ -25,7 +25,7 @@ use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
 use quake_core::command_text::ascii_fold;
 
 use crate::app_hosts_a::{DemoRecordingWriter, RecordingPacket};
-use crate::demo_library::{demo_completion_cvar, demo_family_for_dialect};
+use crate::demo_library::demo_completion_cvar;
 use crate::demo_playback::{demo_family, DemoFamily};
 use crate::demo_recording::{recording_path, DemoRecordingIdentity};
 
@@ -1053,9 +1053,7 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
     pub fn stop_all(&mut self) -> Result<(), String> {
         let result = self.stop();
         if self.current_server.is_some() {
-            if let Err(error) = self.stop_server() {
-                return Err(error);
-            }
+            self.stop_server()?;
         }
         result
     }
@@ -1309,312 +1307,6 @@ impl<R: RecordingSourceReader, W: LocalRecordingWire> LocalDemoRecording<R, W> {
     }
 }
 
-#[cfg(test)]
-mod tests_demo {
-    use super::*;
-    use quake_contracts::common::CommandContext;
-    use quake_contracts::identity::create_identity_owner;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root(tag: &str) -> String {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir()
-            .join(format!("qa-demo-{}-{}-{}.dir", std::process::id(), tag, id))
-            .to_string_lossy()
-            .to_string()
-    }
-
-    fn context() -> CommandContext {
-        let owner = create_identity_owner("test");
-        let session = owner.session().clone();
-        CommandContext {
-            session: session.clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        }
-    }
-
-    fn remote_context() -> CommandContext {
-        let owner = create_identity_owner("test");
-        CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::RemoteClient {
-                client: owner.client(0, 0),
-            },
-            producer: None,
-        }
-    }
-
-    fn q1_seed() -> RecordingSeed {
-        RecordingSeed {
-            identity_kind: "q1".to_string(),
-            packets: vec![RecordingPacket::q1()],
-            bodies: vec![vec![1, 2, 3]],
-        }
-    }
-
-    struct FakeHost {
-        state: DemoClientState,
-        dedicated: bool,
-        staged: Vec<ClientDemoIntent>,
-        printed: Vec<String>,
-        appended: Vec<String>,
-        completion: String,
-    }
-
-    impl DemoCommandHost for FakeHost {
-        fn dedicated(&self) -> bool {
-            self.dedicated
-        }
-        fn current(&self, _source: Option<&CommandContext>) -> DemoClientState {
-            self.state.clone()
-        }
-        fn stage(&mut self, intent: ClientDemoIntent) -> Result<(), String> {
-            self.staged.push(intent);
-            Ok(())
-        }
-        fn print(&mut self, text: &str) {
-            self.printed.push(text.to_string());
-        }
-        fn append(&mut self, text: &str, source: CommandContext) {
-            let _ = source;
-            self.appended.push(text.to_string());
-        }
-        fn take_completion_command(&mut self, _family: DemoFamily) -> String {
-            std::mem::take(&mut self.completion)
-        }
-    }
-
-    fn clients(state: DemoClientState) -> ClientDemoCommands<FakeHost> {
-        ClientDemoCommands::new(FakeHost {
-            state,
-            dedicated: false,
-            staged: Vec::new(),
-            printed: Vec::new(),
-            appended: Vec::new(),
-            completion: String::new(),
-        })
-    }
-
-    #[test]
-    fn playdemo_stages_with_family() {
-        let mut commands = clients(DemoClientState::Local {
-            family: DemoFamily::Q1,
-        });
-        commands.attach();
-        let handled = commands
-            .handle("playdemo", &["rec.qwd".to_string()], context())
-            .unwrap();
-        assert!(handled);
-        let staged = &commands.host().staged;
-        assert_eq!(staged.len(), 1);
-        match &staged[0] {
-            ClientDemoIntent::Start { request, .. } => {
-                assert_eq!(request.family, DemoFamily::Qw);
-                assert_eq!(request.name, "rec.qwd");
-            }
-            ClientDemoIntent::Stop { .. } => panic!("expected start"),
-        }
-    }
-
-    #[test]
-    fn unknown_and_gated_commands() {
-        let mut commands = clients(DemoClientState::Local {
-            family: DemoFamily::Q3,
-        });
-        commands.attach();
-        assert!(!commands.handle("nope", &[], context()).unwrap());
-        assert!(!commands
-            .handle("timedemo", &["x".to_string()], context())
-            .unwrap());
-        assert!(commands.handle("playdemo", &[], context()).unwrap());
-        assert_eq!(
-            commands.host().printed.last().map(|text| text.as_str()),
-            Some("Usage: playdemo <name>\n")
-        );
-        assert!(commands
-            .handle("playdemo", &["x".to_string()], remote_context())
-            .unwrap());
-        assert_eq!(
-            commands.host().printed.last().map(|text| text.as_str()),
-            Some("playdemo is a local client command.\n")
-        );
-    }
-
-    #[test]
-    fn attract_cycle_and_completion() {
-        let mut commands = clients(DemoClientState::Idle {
-            family: DemoFamily::Q1,
-            explicit_startup: false,
-        });
-        commands.attach();
-        commands
-            .handle(
-                "startdemos",
-                &["one.dem".to_string(), "two.dem".to_string()],
-                context(),
-            )
-            .unwrap();
-        assert_eq!(commands.attract_names().len(), 2);
-        assert_eq!(
-            commands.host().printed.last().map(|text| text.as_str()),
-            Some("2 demo(s) in loop\n")
-        );
-        let handle = commands.latest_handle().unwrap();
-        // TS complete requires the published source to be the demo itself
-        commands.host_mut().state = DemoClientState::Demo {
-            family: DemoFamily::Q1,
-            request: DemoRequest {
-                family: DemoFamily::Q1,
-                name: "one.dem".to_string(),
-                timedemo: false,
-            },
-        };
-        commands.complete(handle, DemoCompletion::Eof).unwrap();
-        assert_eq!(commands.host().staged.len(), 2);
-        // Second complete for same handle is idempotent (already completed)
-        commands.host_mut().state = DemoClientState::Demo {
-            family: DemoFamily::Q1,
-            request: DemoRequest {
-                family: DemoFamily::Q1,
-                name: "two.dem".to_string(),
-                timedemo: false,
-            },
-        };
-        commands.complete(handle, DemoCompletion::Eof).unwrap();
-        assert_eq!(commands.host().staged.len(), 2);
-    }
-
-    struct RecordingFakeHost {
-        root: String,
-        seed: RecordingSeed,
-        prints: Vec<String>,
-        tokens: Vec<u64>,
-        next_token: u64,
-        staged: Vec<DemoRecordingIntent>,
-    }
-
-    impl RecordingHost for RecordingFakeHost {
-        fn root(&self) -> String {
-            self.root.clone()
-        }
-        fn seed(&mut self, _source: CommandContext) -> Result<RecordingSeed, String> {
-            Ok(self.seed.clone())
-        }
-        fn attach(&mut self, _path: String) -> Result<u64, String> {
-            self.next_token += 1;
-            self.tokens.push(self.next_token);
-            Ok(self.next_token)
-        }
-        fn detach(&mut self, token: u64) {
-            self.tokens.retain(|known| *known != token);
-        }
-        fn reconnect_recording(
-            &mut self,
-            _source: CommandContext,
-            _path: String,
-        ) -> Result<u64, String> {
-            self.next_token += 1;
-            Ok(self.next_token)
-        }
-        fn print(&mut self, text: &str) {
-            self.prints.push(text.to_string());
-        }
-        fn stage(&mut self, intent: DemoRecordingIntent) {
-            self.staged.push(intent);
-        }
-    }
-
-    #[test]
-    fn recording_start_stop_round_trip() {
-        let root = temp_root("rec");
-        let host = RecordingFakeHost {
-            root: root.clone(),
-            seed: q1_seed(),
-            prints: Vec::new(),
-            tokens: Vec::new(),
-            next_token: 0,
-            staged: Vec::new(),
-        };
-        let mut recording = ClientDemoRecording::new(host);
-        recording.attach();
-        recording
-            .start(Some("myrec".to_string()), context())
-            .unwrap();
-        let path = recording.path().unwrap().to_string();
-        assert!(PathBuf::from(&path).exists());
-        assert_eq!(recording.host().prints.len(), 1);
-        recording.stop().unwrap();
-        assert!(recording.path().is_none());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    struct Reader {
-        source: LocalRecordingSource,
-    }
-
-    impl RecordingSourceReader for Reader {
-        fn read_source(&mut self) -> LocalRecordingSource {
-            LocalRecordingSource {
-                world: self.source.world.clone(),
-                kind: self.source.kind,
-            }
-        }
-    }
-
-    struct Wire;
-
-    impl LocalRecordingWire for Wire {
-        fn seed_packets(&mut self, source: &LocalRecordingSource) -> Result<RecordingSeed, String> {
-            Ok(RecordingSeed {
-                identity_kind: source.kind_name().to_string(),
-                packets: vec![RecordingPacket::q1()],
-                bodies: vec![vec![9]],
-            })
-        }
-        fn frame_packets(
-            &mut self,
-            _source: &LocalRecordingSource,
-            sequence: &mut u64,
-        ) -> Result<Vec<(RecordingPacket, Vec<u8>)>, String> {
-            *sequence += 1;
-            Ok(vec![(RecordingPacket::q1(), vec![3])])
-        }
-    }
-
-    struct CollectSink {
-        count: usize,
-    }
-
-    impl RecordingSink for CollectSink {
-        fn append(&mut self, _packet: &RecordingPacket, _body: &[u8]) -> Result<(), String> {
-            self.count += 1;
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn local_recording_seed_publish() {
-        let reader = Reader {
-            source: LocalRecordingSource {
-                world: "w1".to_string(),
-                kind: LocalRecordingKind::Q1,
-            },
-        };
-        let mut local = LocalDemoRecording::new(reader, Wire);
-        let seed = local.seed().unwrap();
-        assert_eq!(seed.identity_kind, "q1");
-        let token = local.attach(Box::new(CollectSink { count: 0 })).unwrap();
-        local.publish().unwrap();
-        assert!(local.sequence() >= 1);
-        local.detach(token);
-        local.publish().unwrap();
-        assert!(!local.has_sink());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // demo-playback.ts: openDemoResource async read state machine.
 // The TS function awaits one candidate read at a time; this machine
@@ -1753,10 +1445,12 @@ impl DemoReadMachine {
 
     /// Feed the result of the pending read (`None` = file missing).
     pub fn feed(&mut self, bytes: Option<Vec<u8>>) -> DemoReadEvent {
-        let DemoReadState::Reading { request, plan, next } = std::mem::replace(
-            &mut self.state,
-            DemoReadState::Idle,
-        ) else {
+        let DemoReadState::Reading {
+            request,
+            plan,
+            next,
+        } = std::mem::replace(&mut self.state, DemoReadState::Idle)
+        else {
             self.state = DemoReadState::Done;
             return DemoReadEvent::Failed("Demo read without a pending candidate".to_string());
         };

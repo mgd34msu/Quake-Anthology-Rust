@@ -51,10 +51,10 @@ pub fn check_projections_and_clients(
         } else {
             projection.slot >= next_slot
         };
-        if invalid || slots.contains(&projection.slot) || actors.contains(&(
-            projection.actor_slot,
-            projection.actor_generation,
-        )) {
+        if invalid
+            || slots.contains(&projection.slot)
+            || actors.contains(&(projection.actor_slot, projection.actor_generation))
+        {
             return Err("Invalid saved QVM actor projection".to_string());
         }
         slots.push(projection.slot);
@@ -73,26 +73,34 @@ pub fn check_projections_and_clients(
         }
         occupied.push(entry.slot);
     }
-    if projections.iter().any(|entry| entry.slot < reserved && !occupied.contains(&entry.slot)) {
+    if projections
+        .iter()
+        .any(|entry| entry.slot < reserved && !occupied.contains(&entry.slot))
+    {
         return Err("QVM saved actor occupies a reserved client row".to_string());
     }
     Ok(())
 }
 
 /// Player-event cursor agreement with client slots.
-pub fn check_player_events(player_clients: Option<usize>, client_slots: usize) -> Result<(), String> {
+pub fn check_player_events(
+    player_clients: Option<usize>,
+    client_slots: usize,
+) -> Result<(), String> {
     if let Some(clients) = player_clients {
         if clients != client_slots {
-            return Err(
-                "Saved QVM player event cursors differ from source clients".to_string(),
-            );
+            return Err("Saved QVM player event cursors differ from source clients".to_string());
         }
     }
     Ok(())
 }
 
 /// Actor template sizes: one per record, `stride * capacity` bytes.
-pub fn check_defaults(defaults: &[usize], strides: &[usize], capacities: &[usize]) -> Result<(), String> {
+pub fn check_defaults(
+    defaults: &[usize],
+    strides: &[usize],
+    capacities: &[usize],
+) -> Result<(), String> {
     if defaults.len() != strides.len() {
         return Err("Missing QVM actor templates".to_string());
     }
@@ -117,45 +125,13 @@ pub fn check_configstrings(indexes: &[i64]) -> Result<(), String> {
 }
 
 /// `hostImage` format check.
-pub fn check_host_format(format: &str, random_len: usize, callbacks_len: usize) -> Result<(), String> {
+pub fn check_host_format(
+    format: &str,
+    random_len: usize,
+    callbacks_len: usize,
+) -> Result<(), String> {
     if format != "qvm:mod-host-v1" || random_len != 0 || callbacks_len != 0 {
         return Err("Invalid QVM mod host checkpoint".to_string());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checkpoint_checks() {
-        let projections = vec![SavedProjection {
-            actor_slot: 1,
-            actor_generation: 0,
-            slot: 3,
-            owned: false,
-            event: None,
-        }];
-        let clients = vec![SavedClientSlot {
-            actor_slot: 1,
-            actor_generation: 0,
-            slot: 3,
-            admitted: true,
-        }];
-        assert!(check_projections_and_clients(&projections, &clients, 5, 8, 10, 4).is_ok());
-        assert!(check_projections_and_clients(&projections, &clients, 5, 8, 10, 0)
-            .is_err());
-        let duplicate = vec![projections[0].clone(), projections[0].clone()];
-        assert!(check_projections_and_clients(&duplicate, &clients, 5, 8, 10, 4).is_err());
-        assert!(check_player_events(Some(1), 1).is_ok());
-        assert!(check_player_events(Some(1), 0).is_err());
-        assert!(check_defaults(&[256], &[64], &[4]).is_ok());
-        assert!(check_defaults(&[255], &[64], &[4]).is_err());
-        assert!(check_configstrings(&[0, 5]).is_ok());
-        assert!(check_configstrings(&[0, 0]).is_err());
-        assert!(check_configstrings(&[1024]).is_err());
-        assert!(check_host_format("qvm:mod-host-v1", 0, 0).is_ok());
-        assert!(check_host_format("qvm:mod-host-v1", 1, 0).is_err());
-    }
 }

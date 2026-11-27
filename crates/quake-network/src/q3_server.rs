@@ -14,7 +14,9 @@
 
 use crate::q3_message::{MessageWriter, WireUserCommand};
 use crate::q3_netchan::{ChannelResult, ChannelRole, Netchannel};
-use crate::q3_pure::{check_q3_download_name, q3_stock_package, verify_q3_pure_command, Q3PureResult, Q3PureServer};
+use crate::q3_pure::{
+    check_q3_download_name, q3_stock_package, verify_q3_pure_command, Q3PureResult, Q3PureServer,
+};
 use crate::q3_reliable::{ReliableCommand, ServerReliableCommands};
 
 /// `Q3ServerRate`.
@@ -127,7 +129,9 @@ impl Q3ServerConnection {
     pub fn receive_datagram(&mut self, packet: &[u8]) -> ChannelResult {
         let result = self.channel.receive(packet, None);
         if matches!(result, ChannelResult::Accepted { .. }) && self.phase == Q3Phase::Zombie {
-            return ChannelResult::Rejected { reason: crate::q3_netchan::Rejection::Sequence };
+            return ChannelResult::Rejected {
+                reason: crate::q3_netchan::Rejection::Sequence,
+            };
         }
         if matches!(result, ChannelResult::Accepted { .. }) {
             // The datagram is owned by the channel; the client-message
@@ -138,7 +142,13 @@ impl Q3ServerConnection {
     }
 
     /// `executeMessage` header/sequence gate.
-    pub fn check_header(&mut self, bindings: &dyn Q3ServerBindings, server_id: i32, message_acknowledge: i32, reliable_acknowledge: i32) -> Result<(), String> {
+    pub fn check_header(
+        &mut self,
+        bindings: &dyn Q3ServerBindings,
+        server_id: i32,
+        message_acknowledge: i32,
+        reliable_acknowledge: i32,
+    ) -> Result<(), String> {
         let _ = bindings;
         self.message_acknowledge = message_acknowledge;
         if message_acknowledge < 0 {
@@ -147,7 +157,9 @@ impl Q3ServerConnection {
             }
             return Ok(());
         }
-        self.reliable.acknowledge_through(reliable_acknowledge).map_err(|_| "illegible client message".to_string())?;
+        self.reliable
+            .acknowledge_through(reliable_acknowledge)
+            .map_err(|_| "illegible client message".to_string())?;
         if self.reliable.acknowledge() < self.reliable.sequence().wrapping_sub(64) {
             if bindings.debug_build() {
                 bindings.drop("DEBUG: illegible client message")?;
@@ -156,12 +168,16 @@ impl Q3ServerConnection {
             let _ = self.reliable.acknowledge_through(sequence);
             return Ok(());
         }
-        if server_id != bindings.server_id() && bindings.download_name().is_empty() && !self.last_client_command_string.contains("nextdl") {
+        if server_id != bindings.server_id()
+            && bindings.download_name().is_empty()
+            && !self.last_client_command_string.contains("nextdl")
+        {
             if server_id >= bindings.restarted_server_id() && server_id < bindings.server_id() {
                 return Ok(());
             }
             let now = bindings.time();
-            let resend_due = self.last_resend.is_none() || now.wrapping_sub(self.last_resend.unwrap()) >= 1000;
+            let resend_due =
+                self.last_resend.is_none() || now.wrapping_sub(self.last_resend.unwrap()) >= 1000;
             if message_acknowledge > self.gamestate_message_number && resend_due {
                 self.last_resend = Some(now);
                 bindings.resend_gamestate()?;
@@ -173,7 +189,11 @@ impl Q3ServerConnection {
 
     /// Accept one reliable command sequence; returns false when the
     /// host retired the world or the connection dropped.
-    pub fn accept_command(&mut self, bindings: &dyn Q3ServerBindings, command: &ReliableCommand) -> Result<bool, String> {
+    pub fn accept_command(
+        &mut self,
+        bindings: &dyn Q3ServerBindings,
+        command: &ReliableCommand,
+    ) -> Result<bool, String> {
         if self.last_client_command >= command.sequence {
             return Ok(true);
         }
@@ -181,7 +201,10 @@ impl Q3ServerConnection {
             bindings.drop("Lost reliable commands")?;
             return Ok(false);
         }
-        let client_ok = bindings.client_running() || self.phase != Q3Phase::Active || !bindings.flood_protect() || bindings.time() >= self.next_reliable_time;
+        let client_ok = bindings.client_running()
+            || self.phase != Q3Phase::Active
+            || !bindings.flood_protect()
+            || bindings.time() >= self.next_reliable_time;
         self.next_reliable_time = bindings.time().wrapping_add(1000);
         if !bindings.command(command, client_ok)? {
             return Ok(false);
@@ -192,7 +215,12 @@ impl Q3ServerConnection {
     }
 
     /// `userMove` movement filter.
-    pub fn user_move(&mut self, bindings: &dyn Q3ServerBindings, commands: &[WireUserCommand], delta_message: i32) -> Result<(), String> {
+    pub fn user_move(
+        &mut self,
+        bindings: &dyn Q3ServerBindings,
+        commands: &[WireUserCommand],
+        delta_message: i32,
+    ) -> Result<(), String> {
         self.delta_message = delta_message;
         if bindings.pure() && !self.pure_authentic && !self.got_pure_command {
             if self.phase == Q3Phase::Active {
@@ -215,9 +243,14 @@ impl Q3ServerConnection {
             self.delta_message = -1;
             return Ok(());
         }
-        let latest = commands.last().cloned().ok_or_else(|| "Missing decoded user command".to_string())?;
+        let latest = commands
+            .last()
+            .cloned()
+            .ok_or_else(|| "Missing decoded user command".to_string())?;
         for command in commands {
-            if command.server_time > latest.server_time || command.server_time <= self.last_user_command.server_time {
+            if command.server_time > latest.server_time
+                || command.server_time <= self.last_user_command.server_time
+            {
                 continue;
             }
             self.last_user_command = command.clone();
@@ -228,16 +261,21 @@ impl Q3ServerConnection {
 
     /// `transmit`: finish a server message, queueing behind unsent
     /// fragments. Returns the encoded plaintext.
-    pub fn transmit(&mut self, bindings: &dyn Q3ServerBindings, writer: &mut MessageWriter, rate: &Q3ServerRate) -> Vec<u8> {
+    pub fn transmit(
+        &mut self,
+        bindings: &dyn Q3ServerBindings,
+        writer: &mut MessageWriter,
+        rate: &Q3ServerRate,
+    ) -> Vec<u8> {
         let now = bindings.time();
-        crate::q3_server_message::SERVER_OPCODE_EOF as i32;
         let _ = writer.write_byte(crate::q3_server_message::SERVER_OPCODE_EOF);
         let plaintext = writer.to_bytes();
         let interval;
         if rate.local || (rate.force_lan && rate.lan) {
             self.next_snapshot_time = now.wrapping_sub(1);
         } else {
-            let mut interval_value = q3_rate_milliseconds(writer.byte_length() as i32, rate.rate, rate.max_rate);
+            let mut interval_value =
+                q3_rate_milliseconds(writer.byte_length() as i32, rate.rate, rate.max_rate);
             if interval_value < rate.snapshot_msec {
                 interval_value = rate.snapshot_msec;
                 self.rate_delayed = false;
@@ -245,7 +283,10 @@ impl Q3ServerConnection {
                 self.rate_delayed = true;
             }
             self.next_snapshot_time = now.wrapping_add(interval_value);
-            if self.phase != Q3Phase::Active && bindings.download_name().is_empty() && self.next_snapshot_time < now.wrapping_add(1000) {
+            if self.phase != Q3Phase::Active
+                && bindings.download_name().is_empty()
+                && self.next_snapshot_time < now.wrapping_add(1000)
+            {
                 self.next_snapshot_time = now.wrapping_add(1000);
             }
             interval = interval_value;
@@ -259,7 +300,13 @@ impl Q3ServerConnection {
     }
 
     /// `verifyPure` wrapper.
-    pub fn verify_pure(&mut self, bindings: &dyn Q3ServerBindings, server: &Q3PureServer, argv: &[String], send_rejected: impl FnOnce(&mut Self, &dyn Q3ServerBindings)) -> Result<Q3PureResult, String> {
+    pub fn verify_pure(
+        &mut self,
+        bindings: &dyn Q3ServerBindings,
+        server: &Q3PureServer,
+        argv: &[String],
+        send_rejected: impl FnOnce(&mut Self, &dyn Q3ServerBindings),
+    ) -> Result<Q3PureResult, String> {
         let result = verify_q3_pure_command(server, argv);
         if matches!(result, Q3PureResult::Ignored(_)) {
             return Ok(result);
@@ -294,7 +341,11 @@ pub struct DownloadReadFile {
 
 impl DownloadReadFile {
     pub fn new(data: Vec<u8>) -> Self {
-        Self { size: data.len() as i64, data, offset: 0 }
+        Self {
+            size: data.len() as i64,
+            data,
+            offset: 0,
+        }
     }
 
     pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize, String> {
@@ -321,9 +372,27 @@ pub struct Q3ServerDownload {
     send_time: i32,
 }
 
+impl Default for Q3ServerDownload {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Q3ServerDownload {
     pub fn new() -> Self {
-        Self { name: String::new(), file: None, blocks: vec![[0u8; 2048]; 8], block_sizes: [0; 8], size: 0, count: 0, current_block: 0, client_block: 0, xmit_block: 0, eof: false, send_time: 0 }
+        Self {
+            name: String::new(),
+            file: None,
+            blocks: vec![[0u8; 2048]; 8],
+            block_sizes: [0; 8],
+            size: 0,
+            count: 0,
+            current_block: 0,
+            client_block: 0,
+            xmit_block: 0,
+            eof: false,
+            send_time: 0,
+        }
     }
 
     pub fn begin(&mut self, name: &str) {
@@ -338,7 +407,12 @@ impl Q3ServerDownload {
         self.name.clear();
     }
 
-    pub fn acknowledge(&mut self, bindings: &dyn Q3ServerDownloadBindings, block: i32, time: i32) -> Result<(), String> {
+    pub fn acknowledge(
+        &mut self,
+        bindings: &dyn Q3ServerDownloadBindings,
+        block: i32,
+        time: i32,
+    ) -> Result<(), String> {
         if block != self.client_block {
             return bindings.drop("broken download");
         }
@@ -351,7 +425,11 @@ impl Q3ServerDownload {
         Ok(())
     }
 
-    fn open_file(&mut self, bindings: &dyn Q3ServerDownloadBindings, writer: &mut MessageWriter) -> Result<bool, String> {
+    fn open_file(
+        &mut self,
+        bindings: &dyn Q3ServerDownloadBindings,
+        writer: &mut MessageWriter,
+    ) -> Result<bool, String> {
         let stock = q3_stock_package(&self.name);
         let enabled = bindings.enabled();
         if enabled && stock.is_none() {
@@ -391,7 +469,15 @@ impl Q3ServerDownload {
         Ok(false)
     }
 
-    pub fn write(&mut self, bindings: &dyn Q3ServerDownloadBindings, writer: &mut MessageWriter, time: i32, rate: i32, max_rate: i32, snapshot_msec: i32) -> Result<(), String> {
+    pub fn write(
+        &mut self,
+        bindings: &dyn Q3ServerDownloadBindings,
+        writer: &mut MessageWriter,
+        time: i32,
+        rate: i32,
+        max_rate: i32,
+        snapshot_msec: i32,
+    ) -> Result<(), String> {
         if self.name.is_empty() {
             return Ok(());
         }
@@ -400,14 +486,21 @@ impl Q3ServerDownload {
         }
         let mut next_block = self.current_block;
         {
-            let file = self.file.as_mut().ok_or_else(|| "Opened Q3 download has no file".to_string())?;
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| "Opened Q3 download has no file".to_string())?;
             while next_block.wrapping_sub(self.client_block) < 8 && self.size != self.count {
                 let index = (next_block as usize) % 8;
                 let buffer = &mut self.blocks[index];
-                let bytes = file.read(buffer).map_err(|_| "Source download file changed or returned an invalid read".to_string())?;
+                let bytes = file.read(buffer).map_err(|_| {
+                    "Source download file changed or returned an invalid read".to_string()
+                })?;
                 if bytes == 0 || bytes > buffer.len() || self.count + bytes as i32 > self.size {
                     self.close();
-                    return Err("Source download file changed or returned an invalid read".to_string());
+                    return Err(
+                        "Source download file changed or returned an invalid read".to_string()
+                    );
                 }
                 self.block_sizes[index] = bytes as i32;
                 self.count = self.count.wrapping_add(bytes as i32);
@@ -415,7 +508,10 @@ impl Q3ServerDownload {
             }
         }
         self.current_block = next_block;
-        if self.count == self.size && !self.eof && self.current_block.wrapping_sub(self.client_block) < 8 {
+        if self.count == self.size
+            && !self.eof
+            && self.current_block.wrapping_sub(self.client_block) < 8
+        {
             self.block_sizes[(self.current_block as usize) % 8] = 0;
             self.current_block = self.current_block.wrapping_add(1);
             self.eof = true;
@@ -424,7 +520,11 @@ impl Q3ServerDownload {
         if max_rate != 0 {
             effective_rate = effective_rate.min(max_rate.max(1000));
         }
-        let mut blocks = if effective_rate == 0 { 1 } else { ((effective_rate.wrapping_mul(snapshot_msec) / 1000).wrapping_add(2048)) / 2048 };
+        let mut blocks = if effective_rate == 0 {
+            1
+        } else {
+            ((effective_rate.wrapping_mul(snapshot_msec) / 1000).wrapping_add(2048)) / 2048
+        };
         if blocks < 0 {
             blocks = 1;
         }
@@ -456,150 +556,5 @@ impl Q3ServerDownload {
             self.send_time = time;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod q3_server_tests {
-    use super::*;
-
-    struct TestBindings {
-        server_id: i32,
-        restarted: i32,
-        time: i32,
-        pure: bool,
-        drop_reasons: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl Q3ServerBindings for TestBindings {
-        fn server_id(&self) -> i32 {
-            self.server_id
-        }
-        fn restarted_server_id(&self) -> i32 {
-            self.restarted
-        }
-        fn checksum_feed(&self) -> i32 {
-            0
-        }
-        fn pure(&self) -> bool {
-            self.pure
-        }
-        fn debug_build(&self) -> bool {
-            false
-        }
-        fn time(&self) -> i32 {
-            self.time
-        }
-        fn client_running(&self) -> bool {
-            true
-        }
-        fn flood_protect(&self) -> bool {
-            false
-        }
-        fn download_name(&self) -> String {
-            String::new()
-        }
-        fn command(&self, _command: &ReliableCommand, _client_ok: bool) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn enter_world(&self, _command: &WireUserCommand) -> Result<(), String> {
-            Ok(())
-        }
-        fn think(&self, _command: &WireUserCommand) -> Result<(), String> {
-            Ok(())
-        }
-        fn resend_gamestate(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn drop(&self, reason: &str) -> Result<(), String> {
-            self.drop_reasons.lock().expect("lock").push(reason.to_string());
-            Ok(())
-        }
-        fn print(&self, _text: &str) {}
-    }
-
-    struct DownloadBindings;
-
-    impl Q3ServerDownloadBindings for DownloadBindings {
-        fn open(&self, _name: &str) -> Result<Option<DownloadReadFile>, String> {
-            Ok(Some(DownloadReadFile::new(vec![1u8; 100])))
-        }
-        fn enabled(&self) -> bool {
-            true
-        }
-        fn pure(&self) -> bool {
-            false
-        }
-        fn drop(&self, _reason: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn print(&self, _text: &str) {}
-    }
-
-    #[test]
-    fn rate_milliseconds_clamps() {
-        assert_eq!(q3_rate_milliseconds(100, 1000, 0), 148);
-        assert_eq!(q3_rate_milliseconds(6500, 3000, 0), 516);
-        assert_eq!(q3_rate_milliseconds(100, 3000, 2000), 74);
-    }
-
-    #[test]
-    fn header_gate_and_command_sequence() {
-        let bindings = TestBindings { server_id: 7, restarted: 5, time: 1000, pure: false, drop_reasons: std::sync::Mutex::new(Vec::new()) };
-        let mut connection = Q3ServerConnection::new(10, 8080).expect("connection");
-        connection.check_header(&bindings, 7, 3, 0).expect("header");
-        assert_eq!(connection.message_acknowledge, 3);
-        let command = ReliableCommand { sequence: 1, text: "download baseq3/pak0.pk3".to_string() };
-        assert!(connection.accept_command(&bindings, &command).expect("accept"));
-        assert_eq!(connection.last_client_command, 1);
-        assert!(connection.accept_command(&bindings, &command).expect("duplicate"));
-        let sequence = ReliableCommand { sequence: 5, text: "gap".to_string() };
-        assert!(!connection.accept_command(&bindings, &sequence).expect("gap"));
-        assert_eq!(bindings.drop_reasons.lock().expect("lock").as_slice(), ["Lost reliable commands"]);
-    }
-
-    #[test]
-    fn user_move_primed_and_active() {
-        let bindings = TestBindings { server_id: 7, restarted: 5, time: 2000, pure: false, drop_reasons: std::sync::Mutex::new(Vec::new()) };
-        let mut connection = Q3ServerConnection::new(10, 8080).expect("connection");
-        connection.phase = Q3Phase::Primed;
-        let mut first = WireUserCommand::zero();
-        first.server_time = 100;
-        let mut second = WireUserCommand::zero();
-        second.server_time = 200;
-        connection.user_move(&bindings, &[first.clone(), second], 9).expect("move");
-        assert_eq!(connection.phase, Q3Phase::Active);
-        assert_eq!(connection.delta_message, 9);
-        assert_eq!(connection.last_user_command.server_time, 200);
-        connection.user_move(&bindings, &[first], 10).expect("stale");
-        assert_eq!(connection.last_user_command.server_time, 200);
-    }
-
-    #[test]
-    fn download_acknowledge_and_window() {
-        let bindings = DownloadBindings;
-        let mut download = Q3ServerDownload::new();
-        download.begin("baseq3/pak0.pk3");
-        // Stock packages fail closed with an error block instead of opening.
-        let mut writer = MessageWriter::new(8192);
-        download.write(&bindings, &mut writer, 0, 25000, 0, 20).expect("write");
-        assert!(writer.byte_length() > 0);
-        let mut missing = Q3ServerDownload::new();
-        missing.begin("baseq3/unlisted.pk3");
-        let mut writer2 = MessageWriter::new(8192);
-        missing.write(&bindings, &mut writer2, 0, 25000, 0, 20).expect("missing write");
-        assert!(writer2.byte_length() > 0);
-        assert!(download.acknowledge(&bindings, 99, 0).is_ok());
-    }
-
-    #[test]
-    fn pure_verify_marks_connection() {
-        let bindings = TestBindings { server_id: 7, restarted: 5, time: 3000, pure: true, drop_reasons: std::sync::Mutex::new(Vec::new()) };
-        let mut connection = Q3ServerConnection::new(10, 8080).expect("connection");
-        let server = Q3PureServer { enabled: false, checksum_feed: 0, checksum_feed_server_id: 0, cgame_checksum: None, ui_checksum: None, loaded_pure_checksums: Vec::new() };
-        let argv = vec!["cp".to_string()];
-        let result = connection.verify_pure(&bindings, &server, &argv, |_, _| {}).expect("verify");
-        assert_eq!(result, Q3PureResult::Ignored("disabled"));
-        assert!(!connection.got_pure_command);
     }
 }

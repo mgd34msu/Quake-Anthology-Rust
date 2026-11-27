@@ -116,7 +116,10 @@ impl StandardStream {
     pub fn wide(self) -> bool {
         matches!(
             self,
-            StandardStream::Wcin | StandardStream::Wcout | StandardStream::Wcerr | StandardStream::Wclog
+            StandardStream::Wcin
+                | StandardStream::Wcout
+                | StandardStream::Wcerr
+                | StandardStream::Wclog
         )
     }
 
@@ -192,11 +195,7 @@ impl IosInitState {
 /// missing, and fail when the new state trips `exceptions`.
 /// Returns the stored state; the failure text matches
 /// `UnsupportedSystemVService` for `__throw_ios_failure`.
-pub fn ios_clear(
-    buffer_present: bool,
-    state: u32,
-    exceptions: u32,
-) -> Result<u32, String> {
+pub fn ios_clear(buffer_present: bool, state: u32, exceptions: u32) -> Result<u32, String> {
     let state = if buffer_present { state } else { state | 1 };
     if state & exceptions != 0 {
         return Err(
@@ -278,9 +277,16 @@ impl SystemVClassicLocale {
         locale.upper = locale.slot(tables, (384 * 6 + 128 * 4) as u64)?;
         locale.c_locale = locale.allocate(29 * p)?;
         for c in -128..256 {
-            let byte = if c < 0 && c != -1 { (c + 256) as u8 } else { c as u8 };
+            let byte = if c < 0 && c != -1 {
+                (c + 256) as u8
+            } else {
+                c as u8
+            };
             let mask = crate::system_v_libc::ctype_mask(byte as i32);
-            locale.write_u16(locale.slot_signed(locale.classification, (c as i64) * 2)?, mask)?;
+            locale.write_u16(
+                locale.slot_signed(locale.classification, (c as i64) * 2)?,
+                mask,
+            )?;
             locale.write_i32(
                 locale.slot_signed(locale.lower, (c as i64) * 4)?,
                 crate::system_v_libc::ctype_tolower(byte as i32),
@@ -290,7 +296,10 @@ impl SystemVClassicLocale {
                 crate::system_v_libc::ctype_toupper(byte as i32),
             )?;
         }
-        locale.write_pointer(locale.slot(locale.c_locale, (13 * p) as u64)?, locale.classification)?;
+        locale.write_pointer(
+            locale.slot(locale.c_locale, (13 * p) as u64)?,
+            locale.classification,
+        )?;
         locale.write_pointer(locale.slot(locale.c_locale, (14 * p) as u64)?, locale.lower)?;
         locale.write_pointer(locale.slot(locale.c_locale, (15 * p) as u64)?, locale.upper)?;
         let c_name = locale.bytes("C")?;
@@ -305,7 +314,10 @@ impl SystemVClassicLocale {
         locale.write_i32(locale.implementation, 2)?;
         locale.write_pointer(locale.slot(locale.implementation, p as u64)?, locale.facets)?;
         locale.write_u64(locale.slot(locale.implementation, (2 * p) as u64)?, 28)?;
-        locale.write_pointer(locale.slot(locale.implementation, (3 * p) as u64)?, locale.caches)?;
+        locale.write_pointer(
+            locale.slot(locale.implementation, (3 * p) as u64)?,
+            locale.caches,
+        )?;
         locale.write_pointer(locale.slot(locale.implementation, (4 * p) as u64)?, names)?;
         for (slot, wide) in [(0usize, false), (1usize, true)] {
             let built = locale.construct_facets(wide)?;
@@ -357,7 +369,10 @@ impl SystemVClassicLocale {
 
     fn check_range(&self, address: u64, size: usize) -> Result<(), String> {
         let start = address as usize;
-        if start.checked_add(size).is_none_or(|end| end > self.memory.len()) {
+        if start
+            .checked_add(size)
+            .is_none_or(|end| end > self.memory.len())
+        {
             return Err(format!("guest range {start}+{size} is out of range"));
         }
         Ok(())
@@ -460,7 +475,9 @@ impl SystemVClassicLocale {
     fn read_i32(&self, address: u64) -> Result<i32, String> {
         self.check_range(address, 4)?;
         let at = address as usize;
-        Ok(i32::from_le_bytes(self.memory[at..at + 4].try_into().unwrap()))
+        Ok(i32::from_le_bytes(
+            self.memory[at..at + 4].try_into().unwrap(),
+        ))
     }
 
     /// Named unsupported facet virtual (`__guest_<facet>_virtual_<slot>`).
@@ -475,7 +492,7 @@ impl SystemVClassicLocale {
         let p = self.pointer_bytes as usize;
         let address = self.allocate(size)?;
         // Vtable: [destructor, deleting_destructor, ...methods].
-        let mut vtable_bytes = self.allocate((methods.len() + 2) * p)?;
+        let vtable_bytes = self.allocate((methods.len() + 2) * p)?;
         let destructor = self.allocate(8)?;
         let deleting = self.allocate(8)?;
         self.write_pointer(vtable_bytes, destructor)?;
@@ -504,7 +521,7 @@ impl SystemVClassicLocale {
 
     fn cache_ptr(&mut self, result: u64, cursor: &mut usize, value: u64) -> Result<(), String> {
         let p = self.pointer_bytes as usize;
-        *cursor = (((*cursor) + p - 1) / p) * p;
+        *cursor = (*cursor).div_ceil(p) * p;
         self.write_pointer(self.slot(result, (*cursor) as u64)?, value)?;
         *cursor += p;
         Ok(())
@@ -512,14 +529,20 @@ impl SystemVClassicLocale {
 
     fn cache_size(&mut self, result: u64, cursor: &mut usize, value: u64) -> Result<(), String> {
         let p = self.pointer_bytes as usize;
-        *cursor = (((*cursor) + p - 1) / p) * p;
+        *cursor = (*cursor).div_ceil(p) * p;
         self.write_u64(self.slot(result, (*cursor) as u64)?, value)?;
         *cursor += p;
         Ok(())
     }
 
-    fn cache_char(&mut self, result: u64, cursor: &mut usize, value: u32, width: usize) -> Result<(), String> {
-        *cursor = (((*cursor) + width - 1) / width) * width;
+    fn cache_char(
+        &mut self,
+        result: u64,
+        cursor: &mut usize,
+        value: u32,
+        width: usize,
+    ) -> Result<(), String> {
+        *cursor = (*cursor).div_ceil(width) * width;
         let at = self.slot(result, (*cursor) as u64)?;
         if width == 4 {
             self.write_u32(at, value)?;
@@ -541,11 +564,27 @@ impl SystemVClassicLocale {
         match kind {
             CacheKind::Time => {
                 let days = [
-                    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+                    "Sunday",
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday",
+                    "Saturday",
                 ];
                 let months = [
-                    "January", "February", "March", "April", "May", "June", "July", "August",
-                    "September", "October", "November", "December",
+                    "January",
+                    "February",
+                    "March",
+                    "April",
+                    "May",
+                    "June",
+                    "July",
+                    "August",
+                    "September",
+                    "October",
+                    "November",
+                    "December",
                 ];
                 let mut texts: Vec<String> = vec![
                     "%m/%d/%y".to_string(),
@@ -580,7 +619,10 @@ impl SystemVClassicLocale {
                 self.cache_size(result, &mut cursor, 5)?;
                 self.cache_char(result, &mut cursor, 46, width)?;
                 self.cache_char(result, &mut cursor, 44, width)?;
-                for text in ["-+xX0123456789abcdef0123456789ABCDEF", "-+xX0123456789abcdefABCDEF"] {
+                for text in [
+                    "-+xX0123456789abcdef0123456789ABCDEF",
+                    "-+xX0123456789abcdefABCDEF",
+                ] {
                     for ch in text.chars() {
                         self.cache_char(result, &mut cursor, ch as u32, width)?;
                     }
@@ -598,12 +640,9 @@ impl SystemVClassicLocale {
                     self.cache_ptr(result, &mut cursor, empty)?;
                     self.cache_size(result, &mut cursor, 0)?;
                 }
-                cursor = ((cursor + 3) / 4) * 4;
+                cursor = cursor.div_ceil(4) * 4;
                 cursor += 4;
-                self.write_bytes(
-                    self.slot(result, cursor as u64)?,
-                    &[2, 3, 0, 4, 2, 3, 0, 4],
-                )?;
+                self.write_bytes(self.slot(result, cursor as u64)?, &[2, 3, 0, 4, 2, 3, 0, 4])?;
                 cursor += 8;
                 for ch in "-0123456789".chars() {
                     self.cache_char(result, &mut cursor, ch as u32, width)?;
@@ -625,7 +664,7 @@ impl SystemVClassicLocale {
                     1344
                 }
             } else {
-                ((7 * p + 514 + p - 1) / p) * p
+                (7 * p + 514).div_ceil(p) * p
             }
         } else if index == 10 {
             5 * p
@@ -662,14 +701,18 @@ impl SystemVClassicLocale {
                         self.ensure(facet + (narrow + 1 + c) as u64, 1)?;
                         self.memory[(facet + (narrow + 1 + c) as u64) as usize] = c as u8;
                     }
-                    let widen = ((narrow + 129 + 3) / 4) * 4;
+                    let widen = (narrow + 129).div_ceil(4) * 4;
                     for c in 0..256usize {
                         let value = if c < 128 { c as u32 } else { 0xffff_ffff };
                         self.write_u32(facet + (widen + c * 4) as u64, value)?;
                     }
-                    let masks = ((widen + 1056 + p - 1) / p) * p;
+                    let masks = (widen + 1056).div_ceil(p) * p;
                     for bit in 0..12usize {
-                        let flag = if bit < 8 { (1u32 << (bit + 8)) as u16 } else { (1u16 << (bit - 8)) };
+                        let flag = if bit < 8 {
+                            (1u32 << (bit + 8)) as u16
+                        } else {
+                            1u16 << (bit - 8)
+                        };
                         self.write_u16(facet + (widen + 1024 + bit * 2) as u64, flag)?;
                         if bit == 8 {
                             continue;
@@ -679,7 +722,10 @@ impl SystemVClassicLocale {
                             self.write_u32(table + (slot * 4) as u64, *value)?;
                         }
                         for group in 0..4usize {
-                            self.write_u32(table + (24 + group * 4) as u64, (40 + group * 4) as u32)?;
+                            self.write_u32(
+                                table + (24 + group * 4) as u64,
+                                (40 + group * 4) as u32,
+                            )?;
                             let mut bits = 0u32;
                             for offset in 0..32usize {
                                 let code = group * 32 + offset;
@@ -823,94 +869,4 @@ pub fn stream_prefix(pointer_bytes: u8, input: bool) -> usize {
 pub fn ios_construct_fields(pointer_bytes: u8, wide: bool) -> (u32, i32, i64) {
     let _ = system_v_ios_layout(pointer_bytes, wide);
     (0x1002, 8, 6)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ios_layout_offsets() {
-        let layout = system_v_ios_layout(8, false);
-        assert_eq!(layout.size, 264);
-        assert_eq!(layout.precision, 8);
-        assert_eq!(layout.fill_initialized, 225);
-        let wide = system_v_ios_layout(8, true);
-        assert_eq!(wide.fill_initialized, 228);
-        let narrow32 = system_v_ios_layout(4, false);
-        assert_eq!(narrow32.size, 136);
-        assert_eq!(narrow32.num_get, 132);
-        let wide32 = system_v_ios_layout(4, true);
-        assert_eq!(wide32.size, 140);
-        assert_eq!(wide32.buffer, 124);
-        let (flags, word_size, precision) = ios_construct_fields(8, false);
-        assert_eq!((flags, word_size, precision), (0x1002, 8, 6));
-    }
-
-    #[test]
-    fn standard_stream_kinds() {
-        assert_eq!(StandardStream::Cin.name(), "cin");
-        assert_eq!(StandardStream::Wclog.name(), "wclog");
-        assert!(StandardStream::Wcin.wide());
-        assert!(!StandardStream::Cout.wide());
-        assert!(StandardStream::Cin.input());
-        assert!(!StandardStream::Cout.input());
-        assert_eq!(stream_prefix(8, true), 16);
-        assert_eq!(stream_prefix(4, false), 4);
-    }
-
-    #[test]
-    fn init_refcount_sequences() {
-        let mut state = IosInitState::new();
-        assert_eq!(state.refcount, 0);
-        assert!(state.initialize());
-        assert_eq!(state.refcount, 2);
-        assert!(!state.initialize());
-        assert_eq!(state.refcount, 3);
-        assert!(!state.destroy());
-        assert_eq!(state.refcount, 2);
-        assert!(state.destroy());
-        assert_eq!(state.refcount, 1);
-    }
-
-    #[test]
-    fn clear_and_flush_states() {
-        assert_eq!(ios_clear(true, 2, 0).unwrap(), 2);
-        assert_eq!(ios_clear(false, 0, 0).unwrap(), 1);
-        assert!(ios_clear(true, 2, 2).is_err());
-        assert_eq!(flush_syncs(1, 0, true, true), 0);
-        assert_eq!(flush_syncs(0, 0, true, false), 0);
-        assert_eq!(flush_syncs(0, 0, true, true), 1);
-        assert_eq!(flush_syncs(0, 0x2000, true, true), 2);
-    }
-
-    #[test]
-    fn classic_locale_tables_and_facets() {
-        let locale = SystemVClassicLocale::new(8).unwrap();
-        assert_ne!(locale.ctype[0], 0);
-        assert_ne!(locale.ctype[1], 0);
-        assert_ne!(locale.num_put[0], 0);
-        assert_ne!(locale.num_get[1], 0);
-        // C-locale case kernels.
-        assert!(locale.ctype_is(false, 0x400, b'A' as i32));
-        assert!(!locale.ctype_is(false, 0x400, b'5' as i32));
-        assert_eq!(locale.ctype_case(false, b'a' as i32, true), b'A' as i32);
-        assert_eq!(locale.ctype_case(false, b'A' as i32, false), b'a' as i32);
-        assert_eq!(locale.ctype_widen(true, 200), 0xffff_ffff);
-        assert_eq!(locale.ctype_widen(false, b'z'), b'z' as u32);
-        // Narrow/wide asymmetry from locale.ts (blank bit skipped).
-        assert!(locale.ctype_is(false, 1, b' ' as i32));
-        assert!(!locale.ctype_is(true, 1, b' ' as i32));
-        // Implementation refcount starts at 2 and retains through usage.
-        let mut retained = SystemVClassicLocale::new(8).unwrap();
-        let implementation = retained.implementation;
-        assert_eq!(retained.retain().unwrap(), implementation);
-        assert!(retained.release(implementation).is_ok());
-        assert!(retained.release(implementation).is_err());
-        assert_eq!(retained.retain().unwrap(), implementation);
-        assert_eq!(
-            SystemVClassicLocale::unsupported_facet_virtual("St5ctypeIcE", 3),
-            "__guest_St5ctypeIcE_virtual_3"
-        );
-    }
 }

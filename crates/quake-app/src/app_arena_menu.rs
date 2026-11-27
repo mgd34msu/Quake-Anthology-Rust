@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_arena_menu; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Base arena menu live layer.
 //! Port of `src/app/bootstrap/base-arena-menu.ts` (`BaseArenaMenus`)
@@ -51,7 +50,12 @@ pub const UI_SP_SELECTION_CVAR: &str = "ui_spSelection";
 pub const G_SP_SKILL_CVAR: &str = "g_spSkill";
 /// Medal labels in award order (`progress` in `application.ts`).
 pub const ARENA_MEDAL_LABELS: [&str; 6] = [
-    "Accuracy", "Impressive", "Excellent", "Gauntlet", "Frags", "Perfect",
+    "Accuracy",
+    "Impressive",
+    "Excellent",
+    "Gauntlet",
+    "Frags",
+    "Perfect",
 ];
 
 /// Every menu `BaseArenaMenus` registers, in disposer order:
@@ -125,7 +129,10 @@ pub fn arena_selection(
             } else {
                 format!("Tier {tier}")
             };
-            tiers.push(ArenaTierChoice { id: tier.clone(), label });
+            tiers.push(ArenaTierChoice {
+                id: tier.clone(),
+                label,
+            });
         }
         let (rank, skill) = progress.best(arena.number);
         rows.push(ArenaSelectionRow {
@@ -139,7 +146,7 @@ pub fn arena_selection(
             },
         });
     }
-    let saved = saved_selection.trim();
+    let saved = js_trim(saved_selection);
     let current = if saved.is_empty() {
         None
     } else {
@@ -155,17 +162,84 @@ pub fn arena_selection(
             .find(|arena| arena.number == progress.current_level())
             .map(|arena| arena.map.clone())
     })
-    .or_else(|| rows.iter().find(|row| row.available).map(|row| row.arena.map.clone()));
-    ArenaSelection { tiers, rows, current }
+    .or_else(|| {
+        rows.iter()
+            .find(|row| row.available)
+            .map(|row| row.arena.map.clone())
+    });
+    ArenaSelection {
+        tiers,
+        rows,
+        current,
+    }
 }
 
-/// JS `Number(savedSelection)` for the saved-selection leg: decimal
-/// floats (`"3.0"`, `"1e2"`) and `0x` hex parse, anything else is
-/// `NaN` (which never equals a row selection).
+/// JS `String.prototype.trim` / `Number` trimming set (WhiteSpace +
+/// LineTerminator, including U+FEFF `ZWNBSP`).
+fn js_trim(text: &str) -> &str {
+    fn js_whitespace(c: char) -> bool {
+        matches!(
+            c,
+            '\u{0009}'..='\u{000D}'
+                | '\u{0020}'
+                | '\u{00A0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+        )
+    }
+    text.trim_matches(js_whitespace)
+}
+
+/// JS `Number(savedSelection)` for the saved-selection leg: blank is
+/// 0, decimal floats (`"3.0"`, `"1e2"`), exact-case `Infinity` with
+/// an optional sign, and unsigned `0x`/`0b`/`0o` radix forms parse;
+/// anything else is `NaN` (which never equals a row selection).
 pub fn saved_selection_number(text: &str) -> f64 {
-    let trimmed = text.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-        return i64::from_str_radix(hex, 16).map(|value| value as f64).unwrap_or(f64::NAN);
+    let trimmed = js_trim(text);
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0b", 2),
+        ("0B", 2),
+        ("0o", 8),
+        ("0O", 8),
+    ] {
+        if let Some(digits) = trimmed.strip_prefix(prefix) {
+            if digits.is_empty() {
+                return f64::NAN;
+            }
+            let mut value = 0.0f64;
+            for digit in digits.chars() {
+                let Some(digit) = digit.to_digit(radix) else {
+                    return f64::NAN;
+                };
+                value = value * radix as f64 + digit as f64;
+            }
+            return value;
+        }
+    }
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if unsigned == "Infinity" {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity") {
+        return f64::NAN;
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
@@ -187,7 +261,11 @@ pub fn progression_catalog(catalog: &BaseArenaCatalog) -> ArenaProgressionCatalo
         training: special("training"),
         final_level: special("final"),
         total_levels: catalog.regular_count
-            + catalog.arenas.iter().filter(|arena| !arena.special.is_empty()).count() as i64,
+            + catalog
+                .arenas
+                .iter()
+                .filter(|arena| !arena.special.is_empty())
+                .count() as i64,
     }
 }
 
@@ -211,14 +289,18 @@ pub fn arena_selection_from_entries(
         },
     );
     let progress = BaseArenaProgression::new(&mut cvars, progression_catalog(catalog))?;
-    progress.cvars.register(UI_SP_SELECTION_CVAR, "", CvarFlag::Archive.as_u32());
+    progress
+        .cvars
+        .register(UI_SP_SELECTION_CVAR, "", CvarFlag::Archive.as_u32());
     let known: Vec<CvarArchiveEntry> = entries
         .iter()
         .filter(|entry| progress.cvars.find(&entry.name).is_some())
         .cloned()
         .collect();
     for entry in &known {
-        progress.cvars.set_command_flags(&entry.name, &entry.value, "archive");
+        progress
+            .cvars
+            .set_command_flags(&entry.name, &entry.value, "archive");
     }
     let saved = progress.cvars.variable_string(UI_SP_SELECTION_CVAR);
     Ok(arena_selection(catalog, &progress, &saved))
@@ -285,8 +367,13 @@ pub enum ArenaAction {
     CloseMenu,
     /// Arena pick (`service.choose(map)` in the select menu): the
     /// owner records the map and opens its difficulty menu.
-    Choose { map: String },
-    Play { map: String, skill: i64 },
+    Choose {
+        map: String,
+    },
+    Play {
+        map: String,
+        skill: i64,
+    },
     Retry,
     Next,
     Quit,
@@ -463,7 +550,9 @@ impl ArenaSelectState {
             .iter()
             .filter(|row| row.tier == self.tier)
             .collect();
-        let known = rows.iter().any(|row| self.selected.as_deref() == Some(row.arena.map.as_str()));
+        let known = rows
+            .iter()
+            .any(|row| self.selected.as_deref() == Some(row.arena.map.as_str()));
         if !known {
             self.selected = rows
                 .iter()
@@ -477,11 +566,17 @@ impl ArenaSelectState {
     /// selected)` in TS, where `rows` is tier-filtered).
     pub fn current_row<'a>(&self, selection: &'a ArenaSelection) -> Option<&'a ArenaSelectionRow> {
         let selected = self.selected.as_deref().unwrap_or_default();
-        self.filtered_rows(selection).into_iter().find(|row| row.arena.map == selected)
+        self.filtered_rows(selection)
+            .into_iter()
+            .find(|row| row.arena.map == selected)
     }
 
     pub fn filtered_rows<'a>(&self, selection: &'a ArenaSelection) -> Vec<&'a ArenaSelectionRow> {
-        selection.rows.iter().filter(|row| row.tier == self.tier).collect()
+        selection
+            .rows
+            .iter()
+            .filter(|row| row.tier == self.tier)
+            .collect()
     }
 
     pub fn select_tier(&mut self, value: &str) {
@@ -521,7 +616,11 @@ impl ArenaSelectState {
             None => "No single-player arenas are available.".to_string(),
             Some(row) => {
                 let bots = row.arena.bots.join(", ");
-                let times = if bots.is_empty() { "None" } else { bots.as_str() };
+                let times = if bots.is_empty() {
+                    "None"
+                } else {
+                    bots.as_str()
+                };
                 format!("Opponents: {times}")
             }
         }
@@ -553,7 +652,7 @@ impl ArenaSelectState {
 
 /// Difficulty table (`difficulties` in `base-arena-menu.ts`).
 pub fn difficulties() -> Vec<(i64, &'static str)> {
-    crate::scores::ARENA_DIFFICULTIES.iter().copied().collect()
+    crate::scores::ARENA_DIFFICULTIES.to_vec()
 }
 
 /// Difficulty label with `"> "` prefix on the current skill.
@@ -661,12 +760,18 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
             self.shown = None;
             return Vec::new();
         };
-        let identity = format!("rank={} next={} podium={:?}", result.rank, result.next_level, result.podium);
+        let identity = format!(
+            "rank={} next={} podium={:?}",
+            result.rank, result.next_level, result.podium
+        );
         if self.shown.as_deref() == Some(identity.as_str()) {
             return Vec::new();
         }
         self.shown = Some(identity);
-        vec![ArenaCommand::CloseAll, ArenaCommand::OpenMenu(ARENA_RESULT_MENU.to_string())]
+        vec![
+            ArenaCommand::CloseAll,
+            ArenaCommand::OpenMenu(ARENA_RESULT_MENU.to_string()),
+        ]
     }
 
     /// Unregister (TS `close` disposes the five registrations).
@@ -713,7 +818,10 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
         for (index, (skill, _label)) in difficulties().into_iter().enumerate() {
             let label = difficulty_button_label(skill, current).unwrap_or_default();
             let action = match &self.selected_map {
-                Some(map) => ArenaAction::Play { map: map.clone(), skill },
+                Some(map) => ArenaAction::Play {
+                    map: map.clone(),
+                    skill,
+                },
                 None => ArenaAction::NoOp,
             };
             controls.push(button(
@@ -724,8 +832,18 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
                 true,
             ));
         }
-        controls.push(button("skill-back", "Back", 420.0, ArenaAction::CloseMenu, true));
-        ArenaMenuDef { id: ARENA_SKILL_MENU.to_string(), title: "Difficulty".to_string(), controls }
+        controls.push(button(
+            "skill-back",
+            "Back",
+            420.0,
+            ArenaAction::CloseMenu,
+            true,
+        ));
+        ArenaMenuDef {
+            id: ARENA_SKILL_MENU.to_string(),
+            title: "Difficulty".to_string(),
+            controls,
+        }
     }
 
     /// Progress menu (`menu:application:arena-progress`).
@@ -735,12 +853,20 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
             .progress()
             .into_iter()
             .enumerate()
-            .map(|(index, (label, value))| ArenaListRow { id: index.to_string(), cells: vec![label, value] })
+            .map(|(index, (label, value))| ArenaListRow {
+                id: index.to_string(),
+                cells: vec![label, value],
+            })
             .collect::<Vec<_>>();
         let mut controls = vec![ArenaControl {
             id: "ui:arena:progress".to_string(),
             label: "Progress and awards".to_string(),
-            rect: Rect { x: 48.0, y: 96.0, width: 544.0, height: 231.0 },
+            rect: Rect {
+                x: 48.0,
+                y: 96.0,
+                width: 544.0,
+                height: 231.0,
+            },
             row_height: Some(33.0),
             rows,
             selected: None,
@@ -748,10 +874,26 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
             enabled: true,
             action: None,
         }];
-        controls.push(button("select", "Choose an arena", 336.0, ArenaAction::OpenMenu(ARENA_SELECTION_MENU.to_string()), true));
-        controls.push(button("reset", "Reset progress...", 376.0, ArenaAction::OpenMenu(ARENA_RESET_MENU.to_string()), true));
+        controls.push(button(
+            "select",
+            "Choose an arena",
+            336.0,
+            ArenaAction::OpenMenu(ARENA_SELECTION_MENU.to_string()),
+            true,
+        ));
+        controls.push(button(
+            "reset",
+            "Reset progress...",
+            376.0,
+            ArenaAction::OpenMenu(ARENA_RESET_MENU.to_string()),
+            true,
+        ));
         controls.push(button("back", "Back", 424.0, ArenaAction::CloseMenu, true));
-        ArenaMenuDef { id: ARENA_PROGRESS_MENU.to_string(), title: "Arena progress".to_string(), controls }
+        ArenaMenuDef {
+            id: ARENA_PROGRESS_MENU.to_string(),
+            title: "Arena progress".to_string(),
+            controls,
+        }
     }
 
     /// Reset-confirm menu.
@@ -760,8 +902,20 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
             id: ARENA_RESET_MENU.to_string(),
             title: "Reset arena progress and awards?".to_string(),
             controls: vec![
-                button("cancel", "Keep progress", 180.0, ArenaAction::CloseMenu, true),
-                button("confirm-reset", "Reset progress", 230.0, ArenaAction::Reset, true),
+                button(
+                    "cancel",
+                    "Keep progress",
+                    180.0,
+                    ArenaAction::CloseMenu,
+                    true,
+                ),
+                button(
+                    "confirm-reset",
+                    "Reset progress",
+                    230.0,
+                    ArenaAction::Reset,
+                    true,
+                ),
             ],
         }
     }
@@ -777,23 +931,60 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
         let mut controls = Vec::new();
         if let Some(result) = &result {
             for (index, player) in result.podium.iter().enumerate() {
-                let label = format!("{}. {}\u{20}\u{20}\u{20}{}", player.rank, self.service.player_name(player.client as i64), player.score);
-                controls.push(button(&format!("podium:{index}"), &label, 96.0 + index as f64 * 38.0, ArenaAction::NoOp, false));
+                let label = format!(
+                    "{}. {}\u{20}\u{20}\u{20}{}",
+                    player.rank,
+                    self.service.player_name(player.client as i64),
+                    player.score
+                );
+                controls.push(button(
+                    &format!("podium:{index}"),
+                    &label,
+                    96.0 + index as f64 * 38.0,
+                    ArenaAction::NoOp,
+                    false,
+                ));
             }
         }
         let next_enabled = result.as_ref().is_some_and(|result| result.next_level >= 0);
         controls.push(button("retry", "Retry", 258.0, ArenaAction::Retry, true));
-        controls.push(button("next", "Next match", 300.0, ArenaAction::Next, next_enabled));
-        controls.push(button("arenas", "Choose an arena", 342.0, ArenaAction::OpenMenu(ARENA_SELECTION_MENU.to_string()), true));
-        controls.push(button("awards", "Progress and awards", 384.0, ArenaAction::OpenMenu(ARENA_PROGRESS_MENU.to_string()), true));
+        controls.push(button(
+            "next",
+            "Next match",
+            300.0,
+            ArenaAction::Next,
+            next_enabled,
+        ));
+        controls.push(button(
+            "arenas",
+            "Choose an arena",
+            342.0,
+            ArenaAction::OpenMenu(ARENA_SELECTION_MENU.to_string()),
+            true,
+        ));
+        controls.push(button(
+            "awards",
+            "Progress and awards",
+            384.0,
+            ArenaAction::OpenMenu(ARENA_PROGRESS_MENU.to_string()),
+            true,
+        ));
         controls.push(button("main", "Main menu", 426.0, ArenaAction::Quit, true));
-        ArenaMenuDef { id: ARENA_RESULT_MENU.to_string(), title, controls }
+        ArenaMenuDef {
+            id: ARENA_RESULT_MENU.to_string(),
+            title,
+            controls,
+        }
     }
 
     /// Selection menu definition (normalizes tier/selection like TS).
     pub fn selection_menu(&mut self) -> ArenaMenuDef {
         let selection = self.service.selection();
-        selection_menu_def(ARENA_SELECTION_MENU, &mut self.select_state, selection.as_ref())
+        selection_menu_def(
+            ARENA_SELECTION_MENU,
+            &mut self.select_state,
+            selection.as_ref(),
+        )
     }
 }
 
@@ -802,7 +993,11 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
 /// [`ArenaMenus`] and [`ArenaSelectMenu`]). Normalizes
 /// tier/selection in `state` like TS, including the null-selection
 /// leg (tier kept, selected cleared, tier control disabled).
-pub fn selection_menu_def(id: &str, state: &mut ArenaSelectState, selection: Option<&ArenaSelection>) -> ArenaMenuDef {
+pub fn selection_menu_def(
+    id: &str,
+    state: &mut ArenaSelectState,
+    selection: Option<&ArenaSelection>,
+) -> ArenaMenuDef {
     let selection = selection.cloned();
     state.normalize(selection.as_ref());
     let select_state = state;
@@ -810,11 +1005,20 @@ pub fn selection_menu_def(id: &str, state: &mut ArenaSelectState, selection: Opt
         Some(selection) => select_state
             .filtered_rows(selection)
             .into_iter()
-            .map(|row| (row.arena.map.clone(), row.arena.title.clone(), row.available, row.record.clone()))
+            .map(|row| {
+                (
+                    row.arena.map.clone(),
+                    row.arena.title.clone(),
+                    row.available,
+                    row.record.clone(),
+                )
+            })
             .collect(),
         None => Vec::new(),
     };
-    let current = selection.as_ref().and_then(|selection| select_state.current_row(selection));
+    let current = selection
+        .as_ref()
+        .and_then(|selection| select_state.current_row(selection));
     let current_owned = current.cloned();
     let mut controls = Vec::new();
     controls.push(ArenaControl {
@@ -829,20 +1033,35 @@ pub fn selection_menu_def(id: &str, state: &mut ArenaSelectState, selection: Opt
         row_height: None,
         rows: Vec::new(),
         selected: Some(select_state.tier.clone()),
-        choices: selection.as_ref().map(|selection| selection.tiers.clone()).unwrap_or_default(),
+        choices: selection
+            .as_ref()
+            .map(|selection| selection.tiers.clone())
+            .unwrap_or_default(),
         enabled: selection.is_some(),
         action: None,
     });
     controls.push(ArenaControl {
         id: crate::scores::arena_control_id("arenas"),
         label: "Arenas".to_string(),
-        rect: Rect { x: 48.0, y: 124.0, width: 544.0, height: 156.0 },
+        rect: Rect {
+            x: 48.0,
+            y: 124.0,
+            width: 544.0,
+            height: 156.0,
+        },
         row_height: Some(39.0),
         rows: filtered
             .iter()
             .map(|(map, title, available, record)| ArenaListRow {
                 id: map.clone(),
-                cells: vec![title.clone(), if *available { record.clone() } else { "Locked".to_string() }],
+                cells: vec![
+                    title.clone(),
+                    if *available {
+                        record.clone()
+                    } else {
+                        "Locked".to_string()
+                    },
+                ],
             })
             .collect(),
         selected: select_state.selected.clone(),
@@ -850,27 +1069,47 @@ pub fn selection_menu_def(id: &str, state: &mut ArenaSelectState, selection: Opt
         enabled: !filtered.is_empty(),
         action: None,
     });
-    controls.push(select_label("opponents", &ArenaSelectState::opponents_label(current_owned.as_ref()), 286.0));
-    controls.push(select_label("limits", &ArenaSelectState::limits_label(current_owned.as_ref()), 318.0));
+    controls.push(select_label(
+        "opponents",
+        &ArenaSelectState::opponents_label(current_owned.as_ref()),
+        286.0,
+    ));
+    controls.push(select_label(
+        "limits",
+        &ArenaSelectState::limits_label(current_owned.as_ref()),
+        318.0,
+    ));
     let play_enabled = current_owned.as_ref().is_some_and(|row| row.available);
     controls.push(ArenaControl {
         id: crate::scores::arena_control_id("play"),
         label: ArenaSelectState::play_label(current_owned.as_ref()),
-        rect: Rect { x: 48.0, y: 352.0, width: 544.0, height: 30.0 },
+        rect: Rect {
+            x: 48.0,
+            y: 352.0,
+            width: 544.0,
+            height: 30.0,
+        },
         row_height: None,
         rows: Vec::new(),
         selected: None,
         choices: Vec::new(),
         enabled: play_enabled,
         action: Some(match &current_owned {
-            Some(row) if row.available => ArenaAction::Choose { map: row.arena.map.clone() },
+            Some(row) if row.available => ArenaAction::Choose {
+                map: row.arena.map.clone(),
+            },
             _ => ArenaAction::NoOp,
         }),
     });
     controls.push(ArenaControl {
         id: crate::scores::arena_control_id("back"),
         label: "Back".to_string(),
-        rect: Rect { x: 48.0, y: 390.0, width: 544.0, height: 30.0 },
+        rect: Rect {
+            x: 48.0,
+            y: 390.0,
+            width: 544.0,
+            height: 30.0,
+        },
         row_height: None,
         rows: Vec::new(),
         selected: None,
@@ -878,7 +1117,11 @@ pub fn selection_menu_def(id: &str, state: &mut ArenaSelectState, selection: Opt
         enabled: true,
         action: Some(ArenaAction::CloseMenu),
     });
-    ArenaMenuDef { id: id.to_string(), title: "Choose an arena".to_string(), controls }
+    ArenaMenuDef {
+        id: id.to_string(),
+        title: "Choose an arena".to_string(),
+        controls,
+    }
 }
 
 /// Standalone selection menu (`registerArenaSelectionMenu`): one
@@ -894,7 +1137,11 @@ pub struct ArenaSelectMenu<S> {
 
 impl<S: ArenaSelectService> ArenaSelectMenu<S> {
     pub fn new(id: &str, service: S) -> Self {
-        Self { id: id.to_string(), service, state: ArenaSelectState::new() }
+        Self {
+            id: id.to_string(),
+            service,
+            state: ArenaSelectState::new(),
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -940,7 +1187,9 @@ impl<S: ArenaSelectService> ArenaSelectMenu<S> {
     /// Play-button pick (`choose` in TS): picks the current
     /// available arena through `service.choose`.
     pub fn choose(&mut self) -> bool {
-        let Some(selection) = self.service.read() else { return false };
+        let Some(selection) = self.service.read() else {
+            return false;
+        };
         self.state.normalize(Some(&selection));
         match self.state.choose(&selection) {
             Some(map) => {
@@ -954,7 +1203,9 @@ impl<S: ArenaSelectService> ArenaSelectMenu<S> {
     /// List activation (`activate` on the arenas list): picks the
     /// named available arena through `service.choose`.
     pub fn activate_row(&mut self, value: &str) -> bool {
-        let Some(selection) = self.service.read() else { return false };
+        let Some(selection) = self.service.read() else {
+            return false;
+        };
         self.state.normalize(Some(&selection));
         match self.state.activate_row(&selection, value) {
             Some(map) => {
@@ -1037,7 +1288,10 @@ pub fn result_identity(view: &ArenaPostgameMenuView) -> String {
         .podium
         .iter()
         .map(|player| {
-            format!("{{\"client\":{},\"rank\":{},\"score\":{}}}", player.client, player.rank, player.score)
+            format!(
+                "{{\"client\":{},\"rank\":{},\"score\":{}}}",
+                player.client, player.rank, player.score
+            )
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -1070,7 +1324,10 @@ impl ArenaResultTracker {
             return Vec::new();
         }
         self.shown = Some(identity);
-        vec![ArenaCommand::CloseAll, ArenaCommand::OpenMenu(ARENA_RESULT_MENU.to_string())]
+        vec![
+            ArenaCommand::CloseAll,
+            ArenaCommand::OpenMenu(ARENA_RESULT_MENU.to_string()),
+        ]
     }
 }
 
@@ -1087,10 +1344,20 @@ impl ArenaResultTracker {
 /// `requestQuit` / `requestedCommands.admit` in TS).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArenaLiveCommand {
-    SetCvar { name: String, value: String, force: bool },
-    QueueCommand { name: String, args: Vec<String> },
+    SetCvar {
+        name: String,
+        value: String,
+        force: bool,
+    },
+    QueueCommand {
+        name: String,
+        args: Vec<String>,
+    },
     RequestQuit,
-    AdmitSourceCommand { name: String, args: Vec<String> },
+    AdmitSourceCommand {
+        name: String,
+        args: Vec<String>,
+    },
 }
 
 /// Skill clamp (`value >= 5 ? 5 : ... : 1` in TS).
@@ -1128,7 +1395,11 @@ pub fn arena_progress_rows(
         .map(|arena| {
             let (rank, skill) = progress.best(arena.number);
             let value = if rank == 0 {
-                if progress.level_available(arena.number) { "Available".to_string() } else { "Locked".to_string() }
+                if progress.level_available(arena.number) {
+                    "Available".to_string()
+                } else {
+                    "Locked".to_string()
+                }
             } else {
                 format!("Best rank {rank}, skill {skill}")
             };
@@ -1159,20 +1430,37 @@ pub fn play_plan(
         return Err("Arena selection lost its game owner".to_string());
     }
     Ok(vec![
-        ArenaLiveCommand::SetCvar { name: G_SP_SKILL_CVAR.to_string(), value: skill.to_string(), force: true },
-        ArenaLiveCommand::QueueCommand { name: "spmap".to_string(), args: vec![map.to_string()] },
+        ArenaLiveCommand::SetCvar {
+            name: G_SP_SKILL_CVAR.to_string(),
+            value: skill.to_string(),
+            force: true,
+        },
+        ArenaLiveCommand::QueueCommand {
+            name: "spmap".to_string(),
+            args: vec![map.to_string()],
+        },
     ])
 }
 
 /// Retry plan (`retry` in TS): `spmap` the current map again.
 pub fn retry_plan(map: &str) -> Vec<ArenaLiveCommand> {
-    vec![ArenaLiveCommand::QueueCommand { name: "spmap".to_string(), args: vec![map.to_string()] }]
+    vec![ArenaLiveCommand::QueueCommand {
+        name: "spmap".to_string(),
+        args: vec![map.to_string()],
+    }]
 }
 
 /// Next plan (`next` in TS): `spmap` the arena at the progression
 /// current level, when one exists.
-pub fn next_plan(catalog: &BaseArenaCatalog, progress: &BaseArenaProgression) -> Vec<ArenaLiveCommand> {
-    match catalog.arenas.iter().find(|arena| arena.number == progress.current_level()) {
+pub fn next_plan(
+    catalog: &BaseArenaCatalog,
+    progress: &BaseArenaProgression,
+) -> Vec<ArenaLiveCommand> {
+    match catalog
+        .arenas
+        .iter()
+        .find(|arena| arena.number == progress.current_level())
+    {
         Some(next) => vec![ArenaLiveCommand::QueueCommand {
             name: "spmap".to_string(),
             args: vec![next.map.clone()],
@@ -1189,7 +1477,10 @@ pub fn quit_plan() -> Vec<ArenaLiveCommand> {
 /// Reset plan (`reset` in TS): admit the `arena-reset` source
 /// command with no arguments.
 pub fn reset_plan() -> Vec<ArenaLiveCommand> {
-    vec![ArenaLiveCommand::AdmitSourceCommand { name: "arena-reset".to_string(), args: Vec::new() }]
+    vec![ArenaLiveCommand::AdmitSourceCommand {
+        name: "arena-reset".to_string(),
+        args: Vec::new(),
+    }]
 }
 
 /// Player display name (`playerName` in TS): the client netname
@@ -1208,7 +1499,11 @@ pub fn winner_announcement_name(netname: &str) -> String {
     let mut stripped = String::new();
     let mut index = 0;
     while index < chars.len() {
-        if chars[index] == '^' && chars.get(index + 1).is_some_and(|next| next.is_ascii_digit()) {
+        if chars[index] == '^'
+            && chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_digit())
+        {
             index += 2;
         } else {
             stripped.push(chars[index]);
@@ -1224,7 +1519,11 @@ pub fn winner_announcement_name(netname: &str) -> String {
 pub fn postgame_music_plan(music_command: &str) -> Vec<ArenaLiveCommand> {
     vec![ArenaLiveCommand::QueueCommand {
         name: "music".to_string(),
-        args: music_command.split(' ').skip(1).map(str::to_string).collect(),
+        args: music_command
+            .split(' ')
+            .skip(1)
+            .map(str::to_string)
+            .collect(),
     }]
 }
 
@@ -1292,7 +1591,10 @@ impl ArenaResultAnnouncer {
                 } else {
                     format!("sound/player/announce/{name}_wins.wav")
                 };
-                commands.push(ArenaLiveCommand::QueueCommand { name: "play".to_string(), args: vec![sound] });
+                commands.push(ArenaLiveCommand::QueueCommand {
+                    name: "play".to_string(),
+                    args: vec![sound],
+                });
             }
         }
         if !self.movie_played {

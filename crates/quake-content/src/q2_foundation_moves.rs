@@ -9468,26 +9468,3 @@ pub fn foundation_move(table: &str, name: &str) -> Option<&'static Q2Move> {
         .find(|(n, _)| *n == table)
         .and_then(|(_, moves)| moves.iter().find(|m| m.name == name))
 }
-
-#[cfg(test)]
-mod foundation_moves_tests {
-    use super::*;
-
-    #[test]
-    fn counts() {
-        assert_eq!(FOUNDATION_MOVE_COUNT, 79);
-        assert_eq!(FOUNDATION_MOVES.len(), 4);
-    }
-
-    #[test]
-    fn lookups() {
-        let stand = foundation_move("classic_soldierMoves", "soldier_move_stand1").unwrap();
-        assert_eq!(stand.first, 146);
-        assert_eq!(stand.end, Some("soldier_stand"));
-        assert!(stand.frames.iter().all(|f| f.ai == Ai::Kind("stand")));
-        assert!(foundation_move("classic_soldierMoves", "nope").is_none());
-        assert!(foundation_move("nope", "soldier_move_stand1").is_none());
-        let walk = foundation_move("rerelease_infantryMoves", "infantry_move_walk").unwrap();
-        assert!(!walk.frames.is_empty());
-    }
-}

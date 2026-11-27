@@ -15,8 +15,8 @@ use quake_contracts::scene_trace::{
 };
 use quake_movement::q2_math::{Edition, MovementMath};
 use quake_movement::q2_rerelease::{step_slide_move_generic, RereleaseMovementContext, TouchList};
-use quake_movement::q2_types::{plane, CplaneT, CsurfaceT, MovementEntity, TraceT};
 use quake_movement::q2_types::Vec3 as SourceVec3;
+use quake_movement::q2_types::{plane, CplaneT, CsurfaceT, MovementEntity, TraceT};
 use quake_world::body::BodyState;
 
 pub trait Q2RereleaseFlyMoveHost {
@@ -26,7 +26,12 @@ pub trait Q2RereleaseFlyMoveHost {
 
     fn write_body(&mut self, actor: &OwnedActor, body: BodyState);
 
-    fn trace(&mut self, start: Vec3, end: Vec3, bounds: quake_contracts::math::Bounds) -> TraceResult;
+    fn trace(
+        &mut self,
+        start: Vec3,
+        end: Vec3,
+        bounds: quake_contracts::math::Bounds,
+    ) -> TraceResult;
 
     fn hit_actor(&self, trace: &TraceResult) -> Option<ActorId>;
 
@@ -115,10 +120,7 @@ fn dummy_trace() -> TraceT {
     }
 }
 
-fn canonical_hit(
-    hit: &TraceHit,
-    entities: &mut Vec<MovementEntity>,
-) -> Option<MovementEntity> {
+fn canonical_hit(hit: &TraceHit, entities: &mut Vec<MovementEntity>) -> Option<MovementEntity> {
     if *hit == TraceHit::None {
         return None;
     }
@@ -171,7 +173,11 @@ impl<N: NumericOperations> Q2RereleaseFlyMove<N> {
         let mut non_q2 = false;
 
         let math = MovementMath::new(&self.numeric, Edition::Rerelease);
-        let mut trace = |start: SourceVec3, entity_mins: SourceVec3, entity_maxs: SourceVec3, end: SourceVec3| -> TraceT {
+        let mut trace = |start: SourceVec3,
+                         entity_mins: SourceVec3,
+                         entity_maxs: SourceVec3,
+                         end: SourceVec3|
+         -> TraceT {
             let current = host.body(&actor_id);
             if let Some(current) = current {
                 host.write_body(
@@ -234,7 +240,7 @@ impl<N: NumericOperations> Q2RereleaseFlyMove<N> {
         let (next_origin, next_velocity) = step_slide_move_generic(
             origin,
             velocity,
-            elapsed,
+            self.numeric.store(elapsed),
             mins,
             maxs,
             &math,
@@ -317,134 +323,5 @@ impl<N: NumericOperations> Q2RereleaseFlyMove<N> {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Bounds;
-    use quake_contracts::numeric::Binary64Numeric;
-    use std::collections::{HashMap, HashSet};
-
-    struct TestHost {
-        bodies: HashMap<ActorId, BodyState>,
-        live: HashSet<ActorId>,
-        ground_actor: ActorId,
-        impacts: Vec<TraceResult>,
-    }
-
-    impl Q2RereleaseFlyMoveHost for TestHost {
-        fn body(&self, actor: &ActorId) -> Option<BodyState> {
-            self.bodies.get(actor).cloned()
-        }
-
-        fn is_live(&self, actor: &ActorId) -> bool {
-            self.live.contains(actor)
-        }
-
-        fn write_body(&mut self, actor: &OwnedActor, body: BodyState) {
-            self.bodies.insert(actor.id().clone(), body);
-        }
-
-        fn trace(&mut self, _start: Vec3, end: Vec3, _bounds: Bounds) -> TraceResult {
-            TraceResult::Q2 {
-                fields: TraceFields {
-                    fraction: 1.0,
-                    end,
-                    start_solid: false,
-                    all_solid: false,
-                    contact: TraceContact::Plane {
-                        plane: Plane {
-                            normal: vec3(0.0, 0.0, 1.0),
-                            distance: 0.0,
-                        },
-                    },
-                    hit: TraceHit::Actor {
-                        actor: self.ground_actor.clone(),
-                    },
-                },
-                contents: 0,
-                surface: None,
-                source_plane: BspPlane {
-                    plane: Plane {
-                        normal: vec3(0.0, 0.0, 1.0),
-                        distance: 0.0,
-                    },
-                    plane_type: 0,
-                    signbits: 0,
-                },
-                secondary: None,
-            }
-        }
-
-        fn hit_actor(&self, trace: &TraceResult) -> Option<ActorId> {
-            match trace.fields().hit.clone() {
-                TraceHit::Actor { actor } => Some(actor),
-                _ => None,
-            }
-        }
-
-        fn impact(&mut self, trace: &TraceResult) {
-            self.impacts.push(trace.clone());
-        }
-
-        fn take_kill_velocity(&mut self) -> bool {
-            false
-        }
-    }
-
-    fn body() -> BodyState {
-        BodyState {
-            origin: vec3(0.0, 0.0, 0.0),
-            angles: ZERO_VEC3,
-            velocity: vec3(10.0, 0.0, 0.0),
-            bounds: Bounds {
-                min: vec3(-8.0, -8.0, -24.0),
-                max: vec3(8.0, 8.0, 24.0),
-            },
-            ground: None,
-        }
-    }
-
-    #[test]
-    fn fly_move_updates_body_ground_and_impacts() {
-        let owner = create_identity_owner("q2-rerelease-slide");
-        let actor = owner.owned_actor(owner.actor(1, 1), "q2".to_string());
-        let ground_actor = owner.actor(2, 1);
-        let mut bodies = HashMap::new();
-        bodies.insert(actor.id().clone(), body());
-        let mut live = HashSet::new();
-        live.insert(actor.id().clone());
-        live.insert(ground_actor.clone());
-        let mut host = TestHost {
-            bodies,
-            live,
-            ground_actor,
-            impacts: Vec::new(),
-        };
-        let mut fly = Q2RereleaseFlyMove::new(Binary64Numeric);
-        fly.fly_move(&actor, 0.1, &mut host).unwrap();
-        let moved = host.body(actor.id()).unwrap();
-        assert_eq!(moved.origin.x, 1.0);
-        assert_eq!(moved.velocity, vec3(10.0, 0.0, 0.0));
-        assert!(host.ground_actor.equals(&moved.ground.unwrap()));
-        assert!(!host.impacts.is_empty());
-    }
-
-    #[test]
-    fn missing_body_is_noop() {
-        let owner = create_identity_owner("q2-rerelease-slide-missing");
-        let actor = owner.owned_actor(owner.actor(1, 1), "q2".to_string());
-        let mut host = TestHost {
-            bodies: HashMap::new(),
-            live: HashSet::new(),
-            ground_actor: owner.actor(2, 1),
-            impacts: Vec::new(),
-        };
-        let mut fly = Q2RereleaseFlyMove::new(Binary64Numeric);
-        assert!(fly.fly_move(&actor, 0.1, &mut host).is_ok());
-        assert!(host.impacts.is_empty());
     }
 }

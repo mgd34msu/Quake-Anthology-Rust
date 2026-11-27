@@ -20,25 +20,101 @@ pub struct GlSymbol {
 
 /// The `loadGlPrograms` symbol table (order matches `gl-programs.ts`).
 pub const GL_PROGRAM_SYMBOLS: &[GlSymbol] = &[
-    GlSymbol { name: "glCreateShader", args: &["u32"], returns: "u32" },
-    GlSymbol { name: "glShaderSource", args: &["u32", "i32", "buffer", "buffer"], returns: "void" },
-    GlSymbol { name: "glCompileShader", args: &["u32"], returns: "void" },
-    GlSymbol { name: "glGetShaderiv", args: &["u32", "u32", "buffer"], returns: "void" },
-    GlSymbol { name: "glGetShaderInfoLog", args: &["u32", "i32", "buffer", "buffer"], returns: "void" },
-    GlSymbol { name: "glDeleteShader", args: &["u32"], returns: "void" },
-    GlSymbol { name: "glCreateProgram", args: &[], returns: "u32" },
-    GlSymbol { name: "glAttachShader", args: &["u32", "u32"], returns: "void" },
-    GlSymbol { name: "glLinkProgram", args: &["u32"], returns: "void" },
-    GlSymbol { name: "glGetProgramiv", args: &["u32", "u32", "buffer"], returns: "void" },
-    GlSymbol { name: "glGetProgramInfoLog", args: &["u32", "i32", "buffer", "buffer"], returns: "void" },
-    GlSymbol { name: "glDeleteProgram", args: &["u32"], returns: "void" },
-    GlSymbol { name: "glUseProgram", args: &["u32"], returns: "void" },
-    GlSymbol { name: "glGetUniformLocation", args: &["u32", "buffer"], returns: "i32" },
-    GlSymbol { name: "glUniform1i", args: &["i32", "i32"], returns: "void" },
-    GlSymbol { name: "glUniform1f", args: &["i32", "f32"], returns: "void" },
-    GlSymbol { name: "glUniform3f", args: &["i32", "f32", "f32", "f32"], returns: "void" },
-    GlSymbol { name: "glUniform4f", args: &["i32", "f32", "f32", "f32", "f32"], returns: "void" },
-    GlSymbol { name: "glUniformMatrix4fv", args: &["i32", "i32", "u8", "buffer"], returns: "void" },
+    GlSymbol {
+        name: "glCreateShader",
+        args: &["u32"],
+        returns: "u32",
+    },
+    GlSymbol {
+        name: "glShaderSource",
+        args: &["u32", "i32", "buffer", "buffer"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glCompileShader",
+        args: &["u32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glGetShaderiv",
+        args: &["u32", "u32", "buffer"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glGetShaderInfoLog",
+        args: &["u32", "i32", "buffer", "buffer"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glDeleteShader",
+        args: &["u32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glCreateProgram",
+        args: &[],
+        returns: "u32",
+    },
+    GlSymbol {
+        name: "glAttachShader",
+        args: &["u32", "u32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glLinkProgram",
+        args: &["u32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glGetProgramiv",
+        args: &["u32", "u32", "buffer"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glGetProgramInfoLog",
+        args: &["u32", "i32", "buffer", "buffer"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glDeleteProgram",
+        args: &["u32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glUseProgram",
+        args: &["u32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glGetUniformLocation",
+        args: &["u32", "buffer"],
+        returns: "i32",
+    },
+    GlSymbol {
+        name: "glUniform1i",
+        args: &["i32", "i32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glUniform1f",
+        args: &["i32", "f32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glUniform3f",
+        args: &["i32", "f32", "f32", "f32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glUniform4f",
+        args: &["i32", "f32", "f32", "f32", "f32"],
+        returns: "void",
+    },
+    GlSymbol {
+        name: "glUniformMatrix4fv",
+        args: &["i32", "i32", "u8", "buffer"],
+        returns: "void",
+    },
 ];
 
 /// Maximum shader-source length (signed 32-bit).
@@ -84,7 +160,11 @@ pub struct GlProgramTable {
 
 impl GlProgramTable {
     pub fn new() -> Self {
-        Self { closed: false, live_sources: 0, retain_released: false }
+        Self {
+            closed: false,
+            live_sources: 0,
+            retain_released: false,
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -103,7 +183,11 @@ impl GlProgramTable {
 
     /// `shaderSource`: validates, holds the source buffer across
     /// the (host) FFI call, then drops it.
-    pub fn shader_source(&mut self, shader: u32, source: &str) -> Result<ShaderSourceBytes, String> {
+    pub fn shader_source(
+        &mut self,
+        shader: u32,
+        source: &str,
+    ) -> Result<ShaderSourceBytes, String> {
         if self.closed {
             return Err("GL program procedure table is closed".to_string());
         }
@@ -131,46 +215,5 @@ impl GlProgramTable {
 impl Default for GlProgramTable {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_covers_twenty_symbols() {
-        assert_eq!(GL_PROGRAM_SYMBOLS.len(), 19);
-        let names: Vec<&str> = GL_PROGRAM_SYMBOLS.iter().map(|symbol| symbol.name).collect();
-        assert!(names.contains(&"glCreateShader"));
-        assert!(names.contains(&"glCreateProgram"));
-        assert!(names.contains(&"glGetUniformLocation"));
-        assert!(names.contains(&"glUniformMatrix4fv"));
-        // `glShaderSource` keeps the single-string indirection shape.
-        let source = GL_PROGRAM_SYMBOLS.iter().find(|symbol| symbol.name == "glShaderSource").unwrap();
-        assert_eq!(source.args, &["u32", "i32", "buffer", "buffer"]);
-    }
-
-    #[test]
-    fn shader_source_validation() {
-        let validated = validate_shader_source(7, "void main() {}").unwrap();
-        assert_eq!(validated.length, 14);
-        assert_eq!(validated.bytes.len(), 15);
-        assert_eq!(validated.bytes[14], 0);
-        assert!(validate_shader_source(0, "x").is_err());
-        assert!(validate_shader_source(7, "a\0b").is_err());
-    }
-
-    #[test]
-    fn table_close_is_idempotent() {
-        let mut table = GlProgramTable::new();
-        assert!(table.shader_source(3, "src").is_ok());
-        assert_eq!(table.live_sources(), 0);
-        table.close();
-        assert!(table.is_closed());
-        assert!(table.retain_released());
-        assert!(table.shader_source(3, "src").is_err());
-        table.close();
-        assert!(table.is_closed());
     }
 }

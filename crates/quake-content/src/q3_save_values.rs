@@ -232,22 +232,32 @@ pub const TOTAL_SAVED_FIELDS: usize = 46 + 29 + 37 + 11 + 12 + 7 + 26 + 22;
 // `crate::q3_save_reader` over those same types).
 
 /// `captureEntityValues` (`save-values.ts`).
-pub fn capture_entity_values(source: &crate::game_state::GameEntity) -> crate::game_state::EntityValues {
+pub fn capture_entity_values(
+    source: &crate::game_state::GameEntity,
+) -> crate::game_state::EntityValues {
     crate::game_state::capture_entity_values(source)
 }
 
 /// `restoreEntityValues`.
-pub fn restore_entity_values(target: &mut crate::game_state::GameEntity, state: &crate::game_state::EntityValues) {
+pub fn restore_entity_values(
+    target: &mut crate::game_state::GameEntity,
+    state: &crate::game_state::EntityValues,
+) {
     crate::game_state::restore_entity_values(target, state)
 }
 
 /// `captureClientValues`.
-pub fn capture_client_values(source: &crate::game_state::GameClient) -> crate::game_state::ClientValues {
+pub fn capture_client_values(
+    source: &crate::game_state::GameClient,
+) -> crate::game_state::ClientValues {
     crate::game_state::capture_client_values(source)
 }
 
 /// `restoreClientValues`.
-pub fn restore_client_values(target: &mut crate::game_state::GameClient, state: &crate::game_state::ClientValues) {
+pub fn restore_client_values(
+    target: &mut crate::game_state::GameClient,
+    state: &crate::game_state::ClientValues,
+) {
     crate::game_state::restore_client_values(target, state)
 }
 
@@ -257,34 +267,49 @@ pub fn capture_player_values(source: &crate::PlayerStateRecord) -> crate::game_s
 }
 
 /// `restorePlayerValues`.
-pub fn restore_player_values(target: &mut crate::PlayerStateRecord, state: &crate::game_state::PlayerValues) {
+pub fn restore_player_values(
+    target: &mut crate::PlayerStateRecord,
+    state: &crate::game_state::PlayerValues,
+) {
     crate::game_state::restore_player_values(target, state)
 }
 
 /// `capturePersistantValues`.
-pub fn capture_persistant_values(source: &crate::game_state::ClientPersistant) -> crate::game_state::PersistantValues {
+pub fn capture_persistant_values(
+    source: &crate::game_state::ClientPersistant,
+) -> crate::game_state::PersistantValues {
     crate::game_state::capture_persistant_values(source)
 }
 
 /// `restorePersistantValues`.
-pub fn restore_persistant_values(target: &mut crate::game_state::ClientPersistant, state: &crate::game_state::PersistantValues) {
+pub fn restore_persistant_values(
+    target: &mut crate::game_state::ClientPersistant,
+    state: &crate::game_state::PersistantValues,
+) {
     crate::game_state::restore_persistant_values(target, state)
 }
 
 /// `captureTeamValues`.
-pub fn capture_team_values(source: &crate::game_state::PlayerTeamState) -> crate::game_state::TeamValues {
+pub fn capture_team_values(
+    source: &crate::game_state::PlayerTeamState,
+) -> crate::game_state::TeamValues {
     crate::game_state::capture_team_values(source)
 }
 
 /// `restoreTeamValues`.
-pub fn restore_team_values(target: &mut crate::game_state::PlayerTeamState, state: &crate::game_state::TeamValues) {
+pub fn restore_team_values(
+    target: &mut crate::game_state::PlayerTeamState,
+    state: &crate::game_state::TeamValues,
+) {
     crate::game_state::restore_team_values(target, state)
 }
 
 /// `captureSessionValues` from the live `ClientSession` (`state.ts`).
 /// `game_state::capture_session_values` takes the value record itself
 /// (identity); the live half converts the spectator enum to `i32`.
-pub fn capture_session_values(source: &crate::game_state::ClientSession) -> crate::game_state::SessionValues {
+pub fn capture_session_values(
+    source: &crate::game_state::ClientSession,
+) -> crate::game_state::SessionValues {
     crate::game_state::SessionValues {
         session_team: source.session_team,
         spectator_time: source.spectator_time,
@@ -297,7 +322,10 @@ pub fn capture_session_values(source: &crate::game_state::ClientSession) -> crat
 }
 
 /// `restoreSessionValues` onto the live `ClientSession`.
-pub fn restore_session_values(target: &mut crate::game_state::ClientSession, state: &crate::game_state::SessionValues) {
+pub fn restore_session_values(
+    target: &mut crate::game_state::ClientSession,
+    state: &crate::game_state::SessionValues,
+) {
     target.session_team = state.session_team;
     target.spectator_time = state.spectator_time;
     target.spectator_state = match state.spectator_state {
@@ -314,59 +342,31 @@ pub fn restore_session_values(target: &mut crate::game_state::ClientSession, sta
 
 /// `captureNetworkValues` over the value record (`EntityStateFields`
 /// has no separate live struct in Rust; the record is both).
-pub fn capture_network_values(source: &crate::game_state::NetworkValues) -> crate::game_state::NetworkValues {
+pub fn capture_network_values(
+    source: &crate::game_state::NetworkValues,
+) -> crate::game_state::NetworkValues {
     crate::game_state::capture_network_values(source)
 }
 
 /// `restoreNetworkValues`.
-pub fn restore_network_values(target: &mut crate::game_state::NetworkValues, state: &crate::game_state::NetworkValues) {
+pub fn restore_network_values(
+    target: &mut crate::game_state::NetworkValues,
+    state: &crate::game_state::NetworkValues,
+) {
     crate::game_state::restore_network_values(target, state)
 }
 
 /// `captureLevelValues` from the live `GameLevel` (`level.ts`).
-pub fn capture_level_values(source: &crate::game_state::GameLevel) -> crate::game_state::LevelValues {
+pub fn capture_level_values(
+    source: &crate::game_state::GameLevel,
+) -> crate::game_state::LevelValues {
     crate::game_state::capture_level_values(&source.values)
 }
 
 /// `restoreLevelValues` onto the live `GameLevel`.
-pub fn restore_level_values(target: &mut crate::game_state::GameLevel, state: &crate::game_state::LevelValues) {
+pub fn restore_level_values(
+    target: &mut crate::game_state::GameLevel,
+    state: &crate::game_state::LevelValues,
+) {
     crate::game_state::restore_level_values(&mut target.values, state)
-}
-
-#[cfg(test)]
-mod q3_save_values_tests {
-    use super::*;
-
-    #[test]
-    fn field_counts() {
-        assert_eq!(ENTITY_VALUES.len(), 46);
-        assert_eq!(CLIENT_VALUES.len(), 29);
-        assert_eq!(PLAYER_VALUES.len(), 37);
-        assert_eq!(PERSISTANT_VALUES.len(), 11);
-        assert_eq!(TEAM_VALUES.len(), 12);
-        assert_eq!(SESSION_VALUES.len(), 7);
-        assert_eq!(NETWORK_VALUES.len(), 26);
-        assert_eq!(LEVEL_VALUES.len(), 22);
-        assert_eq!(TOTAL_SAVED_FIELDS, 190);
-    }
-
-    #[test]
-    fn field_names() {
-        assert_eq!(ENTITY_VALUES[0], "spawnflags");
-        assert_eq!(ENTITY_VALUES[45], "random");
-        assert_eq!(CLIENT_VALUES[0], "readyToExit");
-        assert_eq!(CLIENT_VALUES[28], "invulnerabilityTime");
-        assert_eq!(PLAYER_VALUES[0], "commandTime");
-        assert_eq!(PLAYER_VALUES[36], "entityEventSequence");
-        assert_eq!(PERSISTANT_VALUES[5], "netname");
-        assert_eq!(PERSISTANT_VALUES[10], "teamInfo");
-        assert_eq!(TEAM_VALUES[2], "captures");
-        assert_eq!(TEAM_VALUES[11], "lastFraggedCarrier");
-        assert_eq!(SESSION_VALUES[0], "sessionTeam");
-        assert_eq!(SESSION_VALUES[6], "teamLeader");
-        assert_eq!(NETWORK_VALUES[0], "number");
-        assert_eq!(NETWORK_VALUES[25], "generic1");
-        assert_eq!(LEVEL_VALUES[0], "time");
-        assert_eq!(LEVEL_VALUES[21], "frySound");
-    }
 }

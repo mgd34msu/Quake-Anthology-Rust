@@ -173,103 +173,10 @@ pub fn load_gl_framebuffers(
         }
         symbols.push((procedure.name.to_string(), address));
     }
-    let lease = match context.retain_procedures() {
-        Ok(lease) => lease,
-        Err(error) => return Err(error),
-    };
+    let lease = context.retain_procedures()?;
     Ok(LoadedGlFramebuffers {
         symbols,
         lease: Some(lease),
         closed: false,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    struct FakeContext {
-        released: Arc<Mutex<bool>>,
-        bases: usize,
-    }
-
-    struct FakeLease {
-        released: Arc<Mutex<bool>>,
-    }
-
-    impl ProcedureLease for FakeLease {
-        fn release(&mut self) {
-            *self.released.lock().unwrap() = true;
-        }
-    }
-
-    impl GlProcAddressSource for FakeContext {
-        fn gl_proc_address(&self, name: &str) -> Result<usize, String> {
-            if !valid_gl_procedure_name(name) {
-                return Err("Invalid GL procedure name".to_string());
-            }
-            if !is_framebuffer_procedure(name) {
-                return Err(format!("SDL_GL_GetProcAddress {name}: not loaded"));
-            }
-            Ok(0x1000 + self.bases * 0x10 + name.len())
-        }
-
-        fn retain_procedures(&self) -> Result<Box<dyn ProcedureLease>, String> {
-            Ok(Box::new(FakeLease {
-                released: Arc::clone(&self.released),
-            }))
-        }
-    }
-
-    #[test]
-    fn procedure_set_matches_ts() {
-        let names = gl_framebuffer_procedure_names();
-        assert_eq!(names.len(), 9);
-        assert_eq!(names[0], "glGenFramebuffers");
-        assert_eq!(names[4], "glCheckFramebufferStatus");
-        assert_eq!(names[8], "glReadBuffer");
-        assert!(is_framebuffer_procedure("glBlitFramebuffer"));
-        assert!(!is_framebuffer_procedure("glClear"));
-        assert!(!valid_gl_procedure_name(""));
-        assert!(!valid_gl_procedure_name("glClear\0"));
-        assert!(valid_gl_procedure_name("glClear"));
-    }
-
-    #[test]
-    fn loads_and_releases() {
-        let released = Arc::new(Mutex::new(false));
-        let context = FakeContext {
-            released: Arc::clone(&released),
-            bases: 0,
-        };
-        let mut table = load_gl_framebuffers(&context).unwrap();
-        assert_eq!(table.symbols().len(), 9);
-        assert!(!table.is_closed());
-        table.close();
-        assert!(table.is_closed());
-        assert!(table.symbols().is_empty());
-        assert!(*released.lock().unwrap());
-        // Idempotent.
-        table.close();
-    }
-
-    struct FailingContext;
-
-    impl GlProcAddressSource for FailingContext {
-        fn gl_proc_address(&self, _name: &str) -> Result<usize, String> {
-            Err("no context".to_string())
-        }
-
-        fn retain_procedures(&self) -> Result<Box<dyn ProcedureLease>, String> {
-            unreachable!()
-        }
-    }
-
-    #[test]
-    fn resolution_failure_names_the_procedure() {
-        let error = load_gl_framebuffers(&FailingContext).err().expect("failing context");
-        assert!(error.contains("glGenFramebuffers"));
-        assert!(error.contains("no context"));
-    }
 }

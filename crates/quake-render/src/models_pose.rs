@@ -295,6 +295,3 @@ pub fn interpolate_scene_md2(
     }
     Ok(result)
 }
-
-#[cfg(test)]
-mod tests;

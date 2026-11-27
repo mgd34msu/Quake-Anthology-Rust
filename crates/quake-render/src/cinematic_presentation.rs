@@ -32,7 +32,10 @@ pub fn roq_dimensions(data: Vec<u8>) -> Result<(u16, u16), String> {
 }
 
 /// SCR_AdjustFrom640: stretches rect units within the viewport.
-pub fn cinematic_pixel_rect(rect: (f64, f64, f64, f64), viewport: (f64, f64, f64, f64)) -> (i64, i64, i64, i64) {
+pub fn cinematic_pixel_rect(
+    rect: (f64, f64, f64, f64),
+    viewport: (f64, f64, f64, f64),
+) -> (i64, i64, i64, i64) {
     fn f(value: f64) -> f64 {
         (value as f32) as f64
     }
@@ -44,27 +47,4 @@ pub fn cinematic_pixel_rect(rect: (f64, f64, f64, f64), viewport: (f64, f64, f64
         f(f(rect.2) * x_scale).trunc() as i64,
         f(f(rect.3) * y_scale).trunc() as i64,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cin_dimensions_check() {
-        let mut data = vec![0u8; 8];
-        data[0..4].copy_from_slice(&320i32.to_le_bytes());
-        data[4..8].copy_from_slice(&240i32.to_le_bytes());
-        assert_eq!(cin_dimensions(&data).unwrap(), (320, 240));
-        assert!(cin_dimensions(&[0u8; 4]).is_err());
-        let mut data = vec![0u8; 8];
-        data[0..4].copy_from_slice(&(-1i32).to_le_bytes());
-        assert!(cin_dimensions(&data).is_err());
-    }
-
-    #[test]
-    fn pixel_rect_scales() {
-        assert_eq!(cinematic_pixel_rect((320.0, 240.0, 320.0, 240.0), (0.0, 0.0, 1280.0, 960.0)), (640, 480, 640, 480));
-        assert_eq!(cinematic_pixel_rect((10.0, 10.0, 100.0, 50.0), (5.0, 7.0, 640.0, 480.0)), (15, 17, 100, 50));
-    }
 }

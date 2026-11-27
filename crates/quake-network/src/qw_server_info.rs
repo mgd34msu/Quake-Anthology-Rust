@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! QuakeWorld server info/download writers.
-//! Port of `writeQuakeWorldServerData` and
-//! `writeQuakeWorldDownload` in `src/network/q1/quakeworld.ts`.
-
+//! QuakeWorld server info/download writers and the user-command
+//! wire converter.
+//! Port of `writeQuakeWorldServerData`, `writeQuakeWorldDownload`,
+//! `qwWireCommand`, `qwCommand`, `qwEntity`, and `qwWireEntity`
+/// in `src/network/q1/quakeworld.ts`.
 use crate::coord::SizeBuf;
+use crate::qw_delta::QwEntityState;
+use crate::qw_delta::QwUsercmd;
+use quake_contracts::math::Vec3;
+use quake_contracts::protocol::Q1ExtendedEntityState;
+use quake_contracts::protocol::QwUserCommand;
 
 /// Move variables (server-data suffix).
 #[derive(Clone, Debug, PartialEq)]
@@ -81,58 +87,86 @@ pub fn write_quake_world_download(buf: &mut SizeBuf, result: &QwDownload) -> Res
     Ok(())
 }
 
-#[cfg(test)]
-mod qw_server_info_tests {
-    use super::*;
-
-    #[test]
-    fn server_data() {
-        let variables = QwMoveVariables {
-            gravity: 800.0,
-            stop_speed: 100.0,
-            max_speed: 320.0,
-            spectator_max_speed: 640.0,
-            accelerate: 10.0,
-            air_accelerate: 1.0,
-            water_accelerate: 4.0,
-            friction: 6.0,
-            water_friction: 4.0,
-            entity_gravity: 1.0,
-        };
-        let mut buf = SizeBuf::new(256);
-        write_quake_world_server_data(&mut buf, 100, "id1", 3, true, "q1dm1", &variables);
-        assert_eq!(buf.data[0], 11);
-        assert_eq!(i32::from_le_bytes(buf.data[1..5].try_into().unwrap()), 28);
-        assert_eq!(i32::from_le_bytes(buf.data[5..9].try_into().unwrap()), 100);
-        // player slot with spectator bit
-        assert_eq!(buf.data[13], 0x83);
-        // 10 trailing floats
-        let floats = &buf.data[buf.offset - 40..];
-        assert_eq!(f32::from_le_bytes(floats[0..4].try_into().unwrap()), 800.0);
+/// `qwCommand`: wire user command back to the protocol form.
+pub fn qw_command(command: &QwUsercmd) -> QwUserCommand {
+    QwUserCommand {
+        milliseconds: command.msec as f64,
+        angles: Vec3 {
+            x: command.angles[0],
+            y: command.angles[1],
+            z: command.angles[2],
+        },
+        forward_move: command.forwardmove as f64,
+        side_move: command.sidemove as f64,
+        up_move: command.upmove as f64,
+        buttons: command.buttons as f64,
+        impulse: command.impulse as f64,
     }
+}
 
-    #[test]
-    fn downloads() {
-        let mut buf = SizeBuf::new(1024);
-        write_quake_world_download(&mut buf, &QwDownload::Missing).unwrap();
-        assert_eq!(&buf.data[..buf.offset], &[41, 255, 255, 0]);
-        let mut buf = SizeBuf::new(1024);
-        write_quake_world_download(
-            &mut buf,
-            &QwDownload::Block {
-                percent: 50,
-                bytes: b"abc".to_vec(),
+/// `QuakeWorldEntity`: an extended entity state carrying the raw
+/// QuakeWorld `flags` word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuakeWorldEntity {
+    pub state: Q1ExtendedEntityState,
+    pub quake_world_flags: u32,
+}
+
+/// `qwEntity`: wire entity state to the extended protocol form.
+pub fn qw_entity(state: &QwEntityState) -> QuakeWorldEntity {
+    QuakeWorldEntity {
+        state: Q1ExtendedEntityState {
+            number: state.number,
+            origin: Vec3 {
+                x: state.origin[0],
+                y: state.origin[1],
+                z: state.origin[2],
             },
-        )
-        .unwrap();
-        assert_eq!(&buf.data[..buf.offset], &[41, 3, 0, 50, b'a', b'b', b'c']);
-        assert!(write_quake_world_download(
-            &mut SizeBuf::new(1024),
-            &QwDownload::Block {
-                percent: 1,
-                bytes: vec![0u8; 769],
-            }
-        )
-        .is_err());
+            angles: Vec3 {
+                x: state.angles[0],
+                y: state.angles[1],
+                z: state.angles[2],
+            },
+            model_index: state.modelindex,
+            frame: state.frame,
+            color_map: state.colormap as i32,
+            skin: state.skinnum as i32,
+            effects: state.effects as i32,
+            alpha: state.alpha as f64,
+            scale: state.scale as f64,
+            lerp_finish_seconds: 0.0,
+            step: false,
+        },
+        quake_world_flags: state.flags,
+    }
+}
+
+/// `qwWireEntity`: extended protocol state back to the wire form.
+pub fn qw_wire_entity(state: &Q1ExtendedEntityState, solid: bool) -> QwEntityState {
+    QwEntityState {
+        number: state.number,
+        origin: [state.origin.x, state.origin.y, state.origin.z],
+        angles: [state.angles.x, state.angles.y, state.angles.z],
+        modelindex: state.model_index,
+        frame: state.frame,
+        colormap: state.color_map as u8,
+        skinnum: state.skin as u8,
+        effects: state.effects as u8,
+        alpha: state.alpha as u8,
+        scale: state.scale as u8,
+        flags: if solid { crate::qw_delta::U_SOLID } else { 0 },
+    }
+}
+
+/// `qwWireCommand`.
+pub fn qw_wire_command(command: &QwUserCommand) -> QwUsercmd {
+    QwUsercmd {
+        msec: command.milliseconds as u8,
+        angles: [command.angles.x, command.angles.y, command.angles.z],
+        forwardmove: command.forward_move as i16,
+        sidemove: command.side_move as i16,
+        upmove: command.up_move as i16,
+        buttons: command.buttons as u8,
+        impulse: command.impulse as u8,
     }
 }

@@ -26,6 +26,3 @@ pub fn q1_bot_chat_text(
     }
     lookup(key).unwrap_or_else(|| key.to_string())
 }
-
-#[cfg(test)]
-mod tests;

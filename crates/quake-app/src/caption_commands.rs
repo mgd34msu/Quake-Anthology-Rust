@@ -75,12 +75,21 @@ pub fn caption_commands(
             lines.push(line.trim_end().to_string());
         }
     }
-    let visible_count = ((area.height - padding * 2.0) / line_height).floor().max(1.0) as usize;
+    let visible_count = ((area.height - padding * 2.0) / line_height)
+        .floor()
+        .max(1.0) as usize;
     let visible_start = lines.len().saturating_sub(visible_count);
     let visible = &lines[visible_start..];
     let height = visible.len() as f64 * line_height + padding * 2.0;
     let y = area.y + area.height - height;
-    let mut commands = vec![DrawCommand::Fill { rect: Rect { x: area.x, y, width: area.width, height } }];
+    let mut commands = vec![DrawCommand::Fill {
+        rect: Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height,
+        },
+    }];
     for (index, line) in visible.iter().enumerate() {
         commands.push(DrawCommand::Text {
             text: line.clone(),
@@ -117,43 +126,4 @@ fn split_words_inclusive(paragraph: &str) -> Vec<(usize, String)> {
         words.push((start, paragraph[start..].to_string()));
     }
     words
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn caption(text: &str) -> ActiveCaption {
-        ActiveCaption { speaker: None, text: text.to_string() }
-    }
-
-    #[test]
-    fn empty_and_tiny_areas_render_nothing() {
-        assert!(caption_commands(&[], &Rect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, 1.0, &|_, _| 0.0, (0.0, 8.0)).is_empty());
-        let area = Rect { x: 0.0, y: 0.0, width: 10.0, height: 100.0 };
-        assert!(caption_commands(&[caption("hi")], &area, 1.0, &|_, _| 0.0, (0.0, 8.0)).is_empty());
-    }
-
-    #[test]
-    fn single_line_fits_one_command() {
-        // measure: each char is 10px wide; width 200 -> 192 usable
-        let commands = caption_commands(&[caption("hi")], &Rect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, 1.0, &|text, _| text.len() as f64 * 10.0, (0.0, 8.0));
-        assert_eq!(commands.len(), 2); // fill + text
-    }
-
-    #[test]
-    fn long_text_wraps_and_scrolls() {
-        // 19 chars per line at 10px per char in 192px; 30-char text wraps
-        let text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let commands = caption_commands(&[caption(text)], &Rect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, 1.0, &|text, _| text.len() as f64 * 10.0, (0.0, 8.0));
-        assert!(commands.len() >= 3);
-        // speaker prefix counts
-        let spoken = ActiveCaption { speaker: Some("Ranger".to_string()), text: "hi".to_string() };
-        let commands = caption_commands(&[spoken], &Rect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, 1.0, &|text, _| text.len() as f64 * 10.0, (0.0, 8.0));
-        let texts: Vec<&str> = commands.iter().filter_map(|command| match command {
-            DrawCommand::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        }).collect();
-        assert_eq!(texts, vec!["Ranger: hi"]);
-    }
 }

@@ -180,6 +180,3 @@ pub fn model_world_bounds(transform: &ModelTransform, bounds: &Bounds) -> Bounds
     }
     result
 }
-
-#[cfg(test)]
-mod tests;

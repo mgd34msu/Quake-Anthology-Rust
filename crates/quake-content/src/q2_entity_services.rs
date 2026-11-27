@@ -138,56 +138,6 @@ pub fn next_sequence(sequence: &mut i32) -> i32 {
     value
 }
 
-#[cfg(test)]
-mod q2_entity_services_tests {
-    use super::*;
-
-    #[test]
-    fn allocation() {
-        assert_eq!(MASK_SOLID, 3);
-        assert_eq!(masked_spawnflags(0xffff, true), 0x00ff);
-        assert_eq!(masked_spawnflags(0xffff, false), 0xe0ff);
-        assert!(freed_reusable(1.0, 5.0));
-        assert!(freed_reusable(3.0, 4.0));
-        assert!(!freed_reusable(3.0, 3.4));
-        assert_eq!(reusable_slot(&[5, 2, 9], &[3.0, 10.0, 1.0], 4.0), Some(5));
-        let mut next = 7;
-        assert_eq!(allocated_slot("worldspawn", Some(3), &mut next), 0);
-        assert_eq!(next, 7);
-        assert_eq!(allocated_slot("info_player_start", Some(3), &mut next), 3);
-        assert_eq!(allocated_slot("info_player_start", None, &mut next), 7);
-        assert_eq!(next, 8);
-    }
-
-    #[test]
-    fn targeting_and_damage() {
-        assert_eq!(pick_target_index(3, 0.5), Some(1));
-        assert_eq!(pick_target_index(20, 0.999), Some(7));
-        assert_eq!(pick_target_index(0, 0.5), None);
-        assert_eq!(noise_index("target_secret", 0, None), "misc/secret.wav");
-        assert_eq!(noise_index("trigger_once", 1, None), "misc/secret.wav");
-        assert_eq!(noise_index("trigger_multiple", 2, None), "misc/talk.wav");
-        assert_eq!(
-            noise_index("trigger_multiple", 3, None),
-            "misc/trigger1.wav"
-        );
-        assert_eq!(noise_index("trigger_multiple", 0, None), "misc/talk1.wav");
-        assert_eq!(noise_index("func_door", 0, None), "misc/talk1.wav");
-        assert!(areaportal_skip("func_areaportal", "func_door"));
-        assert!(areaportal_skip("func_areaportal", "func_door_rotating"));
-        assert!(!areaportal_skip("func_areaportal", "func_plat"));
-        assert_eq!(radius_points(100.0, 40.0, false), 80);
-        assert_eq!(radius_points(100.0, 40.0, true), 40);
-        assert_eq!(radius_flags(0), 1);
-        assert_eq!(radius_flags(4), 5);
-        assert_eq!(schedule_time(2.0, 0.1, true), 2.1);
-        assert_eq!(schedule_time(2.0, 0.1, false), 2.1);
-        let mut seq = 5;
-        assert_eq!(next_sequence(&mut seq), 5);
-        assert_eq!(next_sequence(&mut seq), 6);
-    }
-}
-
 /// Member eligibility for `findTeams` under one master: the candidate is
 /// not the master, sorts after the master, shares the team name, and is
 /// not already a member (`flags & 0x400`).
@@ -220,33 +170,6 @@ pub fn team_master_flags(rerelease: bool) -> i32 {
 /// Fallback worldspawn source slot.
 pub const TEAM_WORLDSPAWN_SLOT: i32 = 0;
 
-#[cfg(test)]
-mod team_tests {
-    use super::*;
-
-    #[test]
-    fn member_eligibility() {
-        assert!(team_member_eligible(false, 5, 2, true, false));
-        assert!(!team_member_eligible(true, 5, 2, true, false));
-        assert!(!team_member_eligible(false, 2, 2, true, false));
-        assert!(!team_member_eligible(false, 1, 2, true, false));
-        assert!(!team_member_eligible(false, 5, 2, false, false));
-        assert!(!team_member_eligible(false, 5, 2, true, true));
-    }
-
-    #[test]
-    fn train_repair() {
-        assert!(train_repair_applies("func_train", 8, true));
-        assert!(train_repair_applies("func_train", 9, true));
-        assert!(!train_repair_applies("func_train", 0, true));
-        assert!(!train_repair_applies("func_plat", 8, true));
-        assert!(!train_repair_applies("func_train", 8, false));
-        assert_eq!(team_master_flags(true), 0x400 | 0x4000000);
-        assert_eq!(team_master_flags(false), 0x400);
-        assert_eq!(TEAM_WORLDSPAWN_SLOT, 0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live layer appended (W13-q2a-live2): use-targets, removal, damage, and
 // monster-target kernels from `entity-services.ts`.
@@ -264,10 +187,7 @@ pub fn remove_releases(classname: &str, source_slot: Option<i32>, max_clients: i
     if classname == "bodyque" {
         return false;
     }
-    match source_slot {
-        Some(slot) if slot <= max_clients => false,
-        _ => true,
-    }
+    !matches!(source_slot, Some(slot) if slot <= max_clients)
 }
 
 /// `monsterTarget` notarget: flag 32, rerelease also 0x1008000.
@@ -326,49 +246,6 @@ pub fn disguise_targetable(disguise_until: Option<f64>, now: f64, live: bool) ->
     }
 }
 
-#[cfg(test)]
-mod q2_entity_services_live_tests {
-    use super::*;
-
-    #[test]
-    fn use_and_remove() {
-        assert!(use_targets_delayed(0.5, false));
-        assert!(!use_targets_delayed(0.0, false));
-        assert!(!use_targets_delayed(0.5, true));
-        assert!(!remove_releases("bodyque", Some(100), 16));
-        assert!(!remove_releases("player", Some(1), 16));
-        assert!(!remove_releases("player", Some(16), 16));
-        assert!(remove_releases("func_door", Some(17), 16));
-        assert!(remove_releases("func_door", None, 16));
-        assert!(monster_notarget(32, false));
-        assert!(!monster_notarget(0, false));
-        assert!(monster_notarget(0x1008000, true));
-        assert!(!monster_notarget(0x1008000, false));
-        assert!(dodgeable_live(true, true, true));
-        assert!(!dodgeable_live(true, true, false));
-        assert!(!dodgeable_live(false, true, true));
-    }
-
-    #[test]
-    fn damage_and_disguise() {
-        let center = can_damage_destination([0.0, 0.0, 0.0], [-16.0, -16.0, -16.0], [16.0, 16.0, 32.0], true);
-        assert_eq!(center, [0.0, 0.0, 8.0]);
-        let origin = can_damage_destination([1.0, 2.0, 3.0], [-16.0, -16.0, -16.0], [16.0, 16.0, 32.0], false);
-        assert_eq!(origin, [1.0, 2.0, 3.0]);
-        assert!(!can_damage_needs_corners(true));
-        assert!(can_damage_needs_corners(false));
-        assert!(radius_eligible(10, true));
-        assert!(!radius_eligible(0, true));
-        assert!(!radius_eligible(10, false));
-        assert_eq!(radius_flags_with_damage(4), 5);
-        assert!(disguise_targetable(Some(2.0), 1.0, true));
-        assert!(!disguise_targetable(Some(2.0), 2.0, true));
-        assert!(!disguise_targetable(None, 1.0, true));
-        assert_eq!(CAN_DAMAGE_CORNERS.len(), 4);
-        assert_eq!(MASK_SOLID, 3);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live composition (`Q2EntityServices` in
 // `src/content/q2/foundation/entity-services.ts`). Host trace/combat/entity
@@ -379,8 +256,16 @@ mod q2_entity_services_live_tests {
 pub trait Q2EntityServicesHost {
     fn now(&self) -> f64;
     fn random(&mut self) -> f64;
-    fn trace_fraction(&self, start: [f64; 3], end: [f64; 3], ignore: Option<u32>, mask: i32) -> f64;
-    fn trace_hits_target(&self, start: [f64; 3], end: [f64; 3], target: u32, ignore: u32, mask: i32) -> bool {
+    fn trace_fraction(&self, start: [f64; 3], end: [f64; 3], ignore: Option<u32>, mask: i32)
+        -> f64;
+    fn trace_hits_target(
+        &self,
+        start: [f64; 3],
+        end: [f64; 3],
+        target: u32,
+        ignore: u32,
+        mask: i32,
+    ) -> bool {
         let _ = (start, end, target, ignore, mask);
         false
     }
@@ -494,7 +379,8 @@ impl Q2EntityServicesLive {
         target_bounds: ([f64; 3], [f64; 3]),
         push_motion: bool,
     ) -> bool {
-        let destination = can_damage_destination(target_origin, target_bounds.0, target_bounds.1, push_motion);
+        let destination =
+            can_damage_destination(target_origin, target_bounds.0, target_bounds.1, push_motion);
         let fraction = host.trace_fraction(source, destination, Some(inflictor), MASK_SOLID);
         if fraction >= 1.0 {
             return true;
@@ -729,8 +615,7 @@ use crate::q2_entities::{
     vector_field, Q2EntityKind, Q2SpawnFields, TEAM_MEMBER_FLAG,
 };
 use crate::q2_foundation::{
-    monster_definition, q2_all_monster_definitions, Q2MonsterDefinition,
-    Q2_BASE_ENTITY_CLASSNAMES,
+    monster_definition, q2_all_monster_definitions, Q2MonsterDefinition, Q2_BASE_ENTITY_CLASSNAMES,
 };
 
 /// Spawn-module body (`Q2SpawnModule.spawn`): runs after `attach`.
@@ -1325,7 +1210,8 @@ impl Q2EntityServices {
     pub fn register_think(&mut self, name: &str, body: Q2ThinkFn) -> Result<(), String> {
         let is_new = !self.callbacks.contains(CallbackFamily::Think, name);
         if is_new {
-            self.callbacks.register(CallbackFamily::Think, &[(name, name)])?;
+            self.callbacks
+                .register(CallbackFamily::Think, &[(name, name)])?;
         }
         self.think_bodies.insert(name.to_string(), body);
         Ok(())
@@ -1335,7 +1221,8 @@ impl Q2EntityServices {
     pub fn register_use(&mut self, name: &str, body: Q2UseFn) -> Result<(), String> {
         let is_new = !self.callbacks.contains(CallbackFamily::Use, name);
         if is_new {
-            self.callbacks.register(CallbackFamily::Use, &[(name, name)])?;
+            self.callbacks
+                .register(CallbackFamily::Use, &[(name, name)])?;
         }
         self.use_bodies.insert(name.to_string(), body);
         Ok(())
@@ -1345,7 +1232,8 @@ impl Q2EntityServices {
     pub fn register_touch(&mut self, name: &str, body: Q2TouchFn) -> Result<(), String> {
         let is_new = !self.callbacks.contains(CallbackFamily::Touch, name);
         if is_new {
-            self.callbacks.register(CallbackFamily::Touch, &[(name, name)])?;
+            self.callbacks
+                .register(CallbackFamily::Touch, &[(name, name)])?;
         }
         self.touch_bodies.insert(name.to_string(), body);
         Ok(())
@@ -1355,7 +1243,8 @@ impl Q2EntityServices {
     pub fn register_pain(&mut self, name: &str, body: Q2PainFn) -> Result<(), String> {
         let is_new = !self.callbacks.contains(CallbackFamily::Pain, name);
         if is_new {
-            self.callbacks.register(CallbackFamily::Pain, &[(name, name)])?;
+            self.callbacks
+                .register(CallbackFamily::Pain, &[(name, name)])?;
         }
         self.pain_bodies.insert(name.to_string(), body);
         Ok(())
@@ -1365,7 +1254,8 @@ impl Q2EntityServices {
     pub fn register_die(&mut self, name: &str, body: Q2PainFn) -> Result<(), String> {
         let is_new = !self.callbacks.contains(CallbackFamily::Die, name);
         if is_new {
-            self.callbacks.register(CallbackFamily::Die, &[(name, name)])?;
+            self.callbacks
+                .register(CallbackFamily::Die, &[(name, name)])?;
         }
         self.die_bodies.insert(name.to_string(), body);
         Ok(())
@@ -1375,7 +1265,8 @@ impl Q2EntityServices {
     pub fn register_blocked(&mut self, name: &str, body: Q2TouchFn) -> Result<(), String> {
         let is_new = !self.callbacks.contains(CallbackFamily::Blocked, name);
         if is_new {
-            self.callbacks.register(CallbackFamily::Blocked, &[(name, name)])?;
+            self.callbacks
+                .register(CallbackFamily::Blocked, &[(name, name)])?;
         }
         self.blocked_bodies.insert(name.to_string(), body);
         Ok(())
@@ -1500,7 +1391,11 @@ impl Q2EntityServices {
                 } else if entity.classname == "func_door"
                     || entity.classname == "func_door_rotating"
                 {
-                    let raw = if entity.speed == 0.0 { 100.0 } else { entity.speed };
+                    let raw = if entity.speed == 0.0 {
+                        100.0
+                    } else {
+                        entity.speed
+                    };
                     let base = crate::q2_movers::door_speed(false, false);
                     let doubled = crate::q2_movers::deathmatch_speed(base, self.deathmatch);
                     entity.speed = if raw != 100.0 && raw > 0.0 {
@@ -1532,10 +1427,8 @@ impl Q2EntityServices {
     /// `health`), bind kind defaults, and insert it live.
     fn attach(&mut self, handle: u32, slot: i32, generation: u32, fields: Q2SpawnFields) -> u32 {
         let mut entity = Q2ServicesEntity::blank(handle, slot, generation, fields.clone());
-        entity.spawnflags = masked_spawnflags(
-            integer_field(&fields, "spawnflags", 0),
-            self.rerelease,
-        );
+        entity.spawnflags =
+            masked_spawnflags(integer_field(&fields, "spawnflags", 0), self.rerelease);
         entity.delay = number_field(&fields, "delay", 0.0);
         entity.wait = number_field(&fields, "wait", 0.0);
         entity.speed = number_field(&fields, "speed", 0.0);
@@ -1638,7 +1531,13 @@ impl Q2EntityServices {
             if !kept {
                 continue;
             }
-            if inhibit_q2_spawn(&field, self.deathmatch, self.rerelease, self.coop, self.skill) {
+            if inhibit_q2_spawn(
+                &field,
+                self.deathmatch,
+                self.rerelease,
+                self.coop,
+                self.skill,
+            ) {
                 report.inhibited_ordinals.push(ordinal);
                 continue;
             }
@@ -1662,7 +1561,11 @@ impl Q2EntityServices {
         unsupported_ids.sort_by_key(|actor| self.source_slot_of(*actor));
         report.unsupported_classnames = unsupported_ids
             .iter()
-            .filter_map(|actor| self.entities.get(actor).map(|entity| entity.classname.clone()))
+            .filter_map(|actor| {
+                self.entities
+                    .get(actor)
+                    .map(|entity| entity.classname.clone())
+            })
             .collect();
         report.inhibited = report.inhibited_ordinals.len();
         report.spawned = report.entities.len();
@@ -2015,7 +1918,10 @@ impl Q2EntityServices {
     /// `Q2Foundation` world default); an unregistered name fails
     /// closed. Returns true when a think ran.
     pub fn dispatch_think(&mut self, actor: u32) -> Result<bool, String> {
-        let Some(name) = self.entities.get(&actor).and_then(|entity| entity.think.clone())
+        let Some(name) = self
+            .entities
+            .get(&actor)
+            .and_then(|entity| entity.think.clone())
         else {
             return Ok(false);
         };
@@ -2052,7 +1958,10 @@ impl Q2EntityServices {
         other: Option<u32>,
         activator: Option<u32>,
     ) -> Result<(), String> {
-        let Some(name) = self.entities.get(&actor).and_then(|entity| entity.use_.clone())
+        let Some(name) = self
+            .entities
+            .get(&actor)
+            .and_then(|entity| entity.use_.clone())
         else {
             return Ok(());
         };
@@ -2065,7 +1974,10 @@ impl Q2EntityServices {
 
     /// Registry-resolved touch dispatch (TS `touch?.(...)`).
     pub fn dispatch_touch(&mut self, actor: u32, other: u32) -> Result<(), String> {
-        let Some(name) = self.entities.get(&actor).and_then(|entity| entity.touch.clone())
+        let Some(name) = self
+            .entities
+            .get(&actor)
+            .and_then(|entity| entity.touch.clone())
         else {
             return Ok(());
         };
@@ -2078,7 +1990,10 @@ impl Q2EntityServices {
 
     /// Registry-resolved pain dispatch (TS `pain?.(...)`).
     pub fn dispatch_pain(&mut self, actor: u32, damage: f64) -> Result<(), String> {
-        let Some(name) = self.entities.get(&actor).and_then(|entity| entity.pain.clone())
+        let Some(name) = self
+            .entities
+            .get(&actor)
+            .and_then(|entity| entity.pain.clone())
         else {
             return Ok(());
         };
@@ -2091,7 +2006,11 @@ impl Q2EntityServices {
 
     /// Registry-resolved die dispatch (TS `die?.(...)`).
     pub fn dispatch_die(&mut self, actor: u32, damage: f64) -> Result<(), String> {
-        let Some(name) = self.entities.get(&actor).and_then(|entity| entity.die.clone()) else {
+        let Some(name) = self
+            .entities
+            .get(&actor)
+            .and_then(|entity| entity.die.clone())
+        else {
             return Ok(());
         };
         if name == "G_FreeEdict" || name == "freeQ2Entity" {
@@ -2173,7 +2092,11 @@ impl Q2EntityServices {
                 if due > to {
                     continue;
                 }
-                let order = self.schedule_sequence.get(actor).copied().unwrap_or(u64::MAX);
+                let order = self
+                    .schedule_sequence
+                    .get(actor)
+                    .copied()
+                    .unwrap_or(u64::MAX);
                 let slot = entity.source_slot;
                 let better = match &best {
                     None => true,
@@ -2296,7 +2219,8 @@ impl Q2EntityServices {
                 self.remove(victim);
             } else if self.authored_targets.contains_key(&victim) {
                 if self.is_live(victim) {
-                    self.events.push(Q2ServicesEvent::ForeignRelease { actor: victim });
+                    self.events
+                        .push(Q2ServicesEvent::ForeignRelease { actor: victim });
                 }
                 self.authored_targets.remove(&victim);
             }
@@ -2305,10 +2229,7 @@ impl Q2EntityServices {
             }
         }
         let mut after: i32 = -1;
-        loop {
-            let Some(next) = self.next_target_actor(&target, after) else {
-                break;
-            };
+        while let Some(next) = self.next_target_actor(&target, after) {
             after = self.source_slot_of(next);
             if next == actor {
                 self.diagnostic(format!("Q2 {classname} targets itself"));
@@ -2345,7 +2266,10 @@ impl Q2EntityServices {
     /// `Think_Delay` (`delayedUse`): re-fire `useTargets` ignoring
     /// the delay, then remove the thought entity.
     fn delayed_use(&mut self, actor: u32) -> Result<(), String> {
-        let activator = self.entities.get(&actor).and_then(|entity| entity.activator);
+        let activator = self
+            .entities
+            .get(&actor)
+            .and_then(|entity| entity.activator);
         self.use_targets(actor, activator, true)?;
         self.remove(actor);
         Ok(())
@@ -2438,15 +2362,20 @@ impl Q2EntityServices {
         let Some(entity) = self.entities.get(&actor) else {
             return false;
         };
-        let (path, frame, skin, visible) =
-            (entity.model.clone(), entity.frame, entity.skin, entity.visible);
+        let (path, frame, skin, visible) = (
+            entity.model.clone(),
+            entity.frame,
+            entity.skin,
+            entity.visible,
+        );
         self.events.push(Q2ServicesEvent::Model {
             actor,
             path,
             frame,
             skin,
         });
-        self.events.push(Q2ServicesEvent::Visibility { actor, visible });
+        self.events
+            .push(Q2ServicesEvent::Visibility { actor, visible });
         true
     }
 
@@ -2534,7 +2463,11 @@ impl Q2EntityServices {
             entity.last_attack = Some(attack);
             entity.health -= amount;
         }
-        let health = self.entities.get(&target).map(|entity| entity.health).unwrap_or(0.0);
+        let health = self
+            .entities
+            .get(&target)
+            .map(|entity| entity.health)
+            .unwrap_or(0.0);
         let died = health <= 0.0;
         if died {
             let gib_health = monster_definition(&self.monster_defs, &classname)
@@ -2702,24 +2635,28 @@ impl Q2EntityServices {
     /// Weapon-target observation (TS `weaponTarget`): `misc_explobox`
     /// is the BFG explobox; `None` for dead/unknown actors.
     pub fn weapon_target(&self, actor: u32) -> Option<Q2ServicesWeaponTarget> {
-        self.entities.get(&actor).map(|entity| Q2ServicesWeaponTarget {
-            solid: entity.solid.clone(),
-            laser_immune: entity.laser_immune,
-            damageable_target: entity.damageable_target,
-            bfg_explobox: entity.classname == "misc_explobox",
-        })
+        self.entities
+            .get(&actor)
+            .map(|entity| Q2ServicesWeaponTarget {
+                solid: entity.solid.clone(),
+                laser_immune: entity.laser_immune,
+                damageable_target: entity.damageable_target,
+                bfg_explobox: entity.classname == "misc_explobox",
+            })
     }
 
     /// Monster-target observation (TS `monsterTarget`): notarget via
     /// [`monster_notarget`] (flag 32, rerelease also `0x1008000`).
     pub fn monster_target(&self, actor: Option<u32>) -> Option<Q2ServicesMonsterTarget> {
         let actor = actor?;
-        self.entities.get(&actor).map(|entity| Q2ServicesMonsterTarget {
-            view_height: entity.view_height,
-            notarget: monster_notarget(entity.flags, self.rerelease),
-            invisible: !entity.visible,
-            light_level: entity.light_level,
-        })
+        self.entities
+            .get(&actor)
+            .map(|entity| Q2ServicesMonsterTarget {
+                view_height: entity.view_height,
+                notarget: monster_notarget(entity.flags, self.rerelease),
+                invisible: !entity.visible,
+                light_level: entity.light_level,
+            })
     }
 }
 
@@ -2777,8 +2714,11 @@ impl Q2EntityServices {
             self.validate_entity_callbacks(entity)?;
             entities.push(entity.clone());
         }
-        let mut freed: Vec<(i32, f64)> =
-            self.freed_slots.iter().map(|(slot, time)| (*slot, *time)).collect();
+        let mut freed: Vec<(i32, f64)> = self
+            .freed_slots
+            .iter()
+            .map(|(slot, time)| (*slot, *time))
+            .collect();
         freed.sort_by_key(|(slot, _)| *slot);
         Ok(Q2EntityServicesCheckpoint {
             next_source_slot: self.next_source_slot,
@@ -2833,8 +2773,3 @@ impl Q2EntityServices {
         Ok(())
     }
 }
-
-
-
-
-

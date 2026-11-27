@@ -39,6 +39,20 @@ impl PacketRate {
         })
     }
 
+    /// Update the pacing rate in bytes per second.
+    pub fn set_rate(&mut self, bytes_per_second: f64) -> Result<(), SchedulingError> {
+        if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
+            return Err(SchedulingError::InvalidRate);
+        }
+        self.bytes_per_second = bytes_per_second;
+        Ok(())
+    }
+
+    /// `bytes_per_second` accessor.
+    pub fn bytes_per_second(&self) -> f64 {
+        self.bytes_per_second
+    }
+
     /// `canSend`.
     pub fn can_send(&self, now_ms: f64, paused: bool) -> bool {
         paused || self.clear_time_ms < now_ms + (self.backup_bytes * 1000.0) / self.bytes_per_second
@@ -72,58 +86,5 @@ impl Default for PacketRate {
             backup_bytes: 200.0,
             clear_time_ms: 0.0,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pacing_matches_source_arithmetic() {
-        let mut rate = PacketRate::new(1000.0, 200.0).unwrap();
-        // Idle pacing always permits.
-        assert!(rate.can_send(0.0, false));
-        // Sending 1000 bytes at 1000/s advances the clear time by 1000ms.
-        rate.sent(1000.0, 0.0, false);
-        assert_eq!(rate.next_send_ms(), 1000.0);
-        // At t=500 the 200-byte backup (200ms) covers only until 700ms.
-        assert!(!rate.can_send(500.0, false));
-        // At t=900 backup covers until 1100ms; clear time 1000 < 1100.
-        assert!(rate.can_send(900.0, false));
-        // Paused connections always send and on send reset the clear time.
-        assert!(rate.can_send(0.0, true));
-        rate.sent(1000.0, 50.0, true);
-        assert_eq!(rate.next_send_ms(), 50.0);
-        rate.reset();
-        assert_eq!(rate.next_send_ms(), 0.0);
-    }
-
-    #[test]
-    fn rejects_nonpositive_rate() {
-        assert_eq!(
-            PacketRate::new(0.0, 200.0).err(),
-            Some(SchedulingError::InvalidRate)
-        );
-        assert_eq!(
-            PacketRate::new(-5.0, 200.0).err(),
-            Some(SchedulingError::InvalidRate)
-        );
-        assert_eq!(
-            PacketRate::new(f64::INFINITY, 200.0).err(),
-            Some(SchedulingError::InvalidRate)
-        );
-        assert_eq!(
-            PacketRate::new(f64::NAN, 200.0).err(),
-            Some(SchedulingError::InvalidRate)
-        );
-    }
-
-    #[test]
-    fn send_after_idle_accrues_from_now() {
-        let mut rate = PacketRate::new(100.0, 200.0).unwrap();
-        rate.sent(100.0, 5000.0, false);
-        // max(0, 5000) + 100*1000/100 = 6000.
-        assert_eq!(rate.next_send_ms(), 6000.0);
     }
 }

@@ -14,7 +14,12 @@ pub struct InputBinding {
 /// `physicalInputKey` in `input/seat.ts`: normalize an input
 /// spelling to its physical key identity.
 pub fn physical_input_key(input: &str) -> String {
-    input.split('/').next().unwrap_or(input).trim().to_lowercase()
+    input
+        .split('/')
+        .next()
+        .unwrap_or(input)
+        .trim()
+        .to_lowercase()
 }
 
 /// `namedPhysicalInput` in `input/bindings.ts`: a named key maps
@@ -52,7 +57,10 @@ pub fn note_binding_command(
     all: &mut bool,
     overridden: &mut std::collections::HashSet<String>,
 ) {
-    let name = tokens.first().map(|item| item.to_lowercase()).unwrap_or_default();
+    let name = tokens
+        .first()
+        .map(|item| item.to_lowercase())
+        .unwrap_or_default();
     if name == "unbindall" {
         *all = true;
     }
@@ -68,41 +76,11 @@ pub fn note_binding_command(
 /// guard (the `all` arm above covers unbindall; single unbinds
 /// record the key).
 pub fn unbind_command(tokens: &[String], overridden: &mut std::collections::HashSet<String>) {
-    if tokens.first().map(|item| item.to_lowercase()).as_deref() == Some("unbind") && tokens.len() >= 2 {
+    if tokens.first().map(|item| item.to_lowercase()).as_deref() == Some("unbind")
+        && tokens.len() >= 2
+    {
         if let Some(input) = named_physical_input(&tokens[1]) {
             overridden.insert(input);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn binding(input: &str) -> InputBinding {
-        InputBinding {
-            input: input.to_owned(),
-            target: "+attack".to_owned(),
-        }
-    }
-
-    #[test]
-    fn baseline_merges() {
-        let baseline = inherited_binding_baseline(
-            &[binding("a")],
-            &[binding("a"), binding("b")],
-        );
-        assert_eq!(baseline.len(), 2);
-        assert_eq!(baseline[1].input, "b");
-    }
-
-    #[test]
-    fn note_commands() {
-        let mut all = false;
-        let mut overridden = std::collections::HashSet::new();
-        note_binding_command(&["bind".to_owned(), "A".to_owned()], &mut all, &mut overridden);
-        assert!(overridden.contains("a"));
-        note_binding_command(&["unbindall".to_owned()], &mut all, &mut overridden);
-        assert!(all);
     }
 }

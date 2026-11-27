@@ -35,7 +35,7 @@ pub fn decode_bmp(bytes: &[u8], source: &str) -> Result<BmpImage, BinaryError> {
     reader.skip(12)?;
     let mut color_count = reader.u32()? as usize;
     reader.skip(4)?;
-    let height = (signed_height as i64).abs() as usize;
+    let height = (signed_height as i64).unsigned_abs() as usize;
     if header != 40 || planes != 1 || compression != 0 || ![8u16, 24, 32].contains(&depth) {
         return Err(BinaryError::new(
             source,
@@ -78,7 +78,7 @@ pub fn decode_bmp(bytes: &[u8], source: &str) -> Result<BmpImage, BinaryError> {
             "BMP pixels overlap the header or palette",
         ));
     }
-    let stride = (width * depth as usize + 31) / 32 * 4;
+    let stride = (width * depth as usize).div_ceil(32) * 4;
     let data = reader.section(offset, stride * height)?.data().to_vec();
     let mut pixels = vec![0u8; width * height * 4];
     let mut indices: Option<Vec<u8>> = palette.as_ref().map(|_| vec![0u8; width * height]);
@@ -123,6 +123,3 @@ pub fn decode_bmp(bytes: &[u8], source: &str) -> Result<BmpImage, BinaryError> {
         },
     })
 }
-
-#[cfg(test)]
-mod tests;

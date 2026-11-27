@@ -2,50 +2,62 @@
 //! Swappable player movement providers (Q1, Q2, Q3, QuakeWorld).
 //! Port of `src/movement/`.
 
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::large_enum_variant,
+    clippy::result_large_err,
+    clippy::should_implement_trait,
+    clippy::new_without_default,
+    clippy::len_without_is_empty,
+    clippy::wrong_self_convention,
+    clippy::doc_lazy_continuation
+)]
+
+pub mod blend;
+pub mod client_outputs;
 pub mod constants;
 pub mod context;
-pub mod netquake;
 pub mod hull;
 pub mod ladder;
-pub mod player_actions;
-pub mod q1_pusher;
-pub mod q3_weapon;
-pub mod q3_jump_pad;
-pub mod q3_grapple;
-pub mod q3_prediction_interp;
-pub mod q1_monster_decisions;
-pub mod q2_classic_kernels;
-pub mod q3_slide_kernels;
-pub mod q2_masks;
+pub mod locomotion;
 pub mod movement_jumped;
-pub mod q2_air_categorize;
-pub mod q3_timers;
-pub mod q1_context_decisions;
-pub mod q1_netquake_decisions;
-pub mod q1_quakeworld_decisions;
-pub mod quakeworld;
-pub mod q2_math;
-pub mod q2_types;
-pub mod q2_classic;
-pub mod q2_rerelease;
-pub mod q2_rerelease_driver;
-pub mod q2_rerelease_decisions;
+pub mod netquake;
+pub mod player_actions;
 pub mod player_animation;
 pub mod player_movement;
-pub mod locomotion;
 pub mod providers;
-pub mod q3_view;
-pub mod q2_view;
-pub mod q3_postures;
-pub mod q3_animation;
-pub mod q3_history;
-pub mod q3_prediction_view;
-pub mod q3_types;
-pub mod q3_move;
-pub mod q3_provider;
-pub mod client_outputs;
-pub mod blend;
+pub mod q1_context_decisions;
+pub mod q1_monster_decisions;
+pub mod q1_netquake_decisions;
+pub mod q1_pusher;
+pub mod q1_quakeworld_decisions;
+pub mod q2_air_categorize;
 pub mod q2_bounds;
+pub mod q2_classic;
+pub mod q2_classic_kernels;
+pub mod q2_masks;
+pub mod q2_math;
+pub mod q2_rerelease;
+pub mod q2_rerelease_decisions;
+pub mod q2_rerelease_driver;
+pub mod q2_types;
+pub mod q2_view;
+pub mod q3_animation;
+pub mod q3_grapple;
+pub mod q3_history;
+pub mod q3_jump_pad;
+pub mod q3_move;
+pub mod q3_postures;
+pub mod q3_prediction_interp;
+pub mod q3_prediction_view;
+pub mod q3_provider;
+pub mod q3_slide_kernels;
+pub mod q3_timers;
+pub mod q3_types;
+pub mod q3_view;
+pub mod q3_weapon;
+pub mod quakeworld;
 pub mod slide;
 pub mod slopes;
 pub mod step;
@@ -55,14 +67,21 @@ pub mod walk;
 pub mod water_transition;
 
 pub use constants::{
-    MoveType, PhysicsPreset, Powerup, WeaponState, Q1_CONTENTS_EMPTY, Q1_CONTENTS_LAVA,
-    Q1_CONTENTS_SLIME, Q1_CONTENTS_SOLID, Q1_CONTENTS_WATER,
+    MoveType, PhysicsPreset, Powerup, Q1MovementHooks, Q1PlayerAction, Q1PlayerInput, Q1SoundPath,
+    WeaponState, Q1_CONTENTS_EMPTY, Q1_CONTENTS_LAVA, Q1_CONTENTS_SLIME, Q1_CONTENTS_SOLID,
+    Q1_CONTENTS_WATER,
 };
+pub use player_actions::Q1JumpResult;
+pub use q3_weapon::{ExternalWeaponSlot, Q3SourceWeaponOptions};
 pub use step::{air_step, apply_gravity, apply_jump, Q1_MOVE_NOCLIP, Q1_MOVE_WALK};
 pub use walk::{accelerate, clip_velocity, friction, water_move};
 
 pub use providers::{
-    q1_step, q2_swept_step, q2_walk_step, q3_step_slide, q3_swept_step, q3_walk_step, water_step,
+    apply_q2_movement_contacts, apply_q2_movement_contacts_classic,
+    apply_q2_movement_contacts_rerelease, create_q2_classic_movement_provider,
+    create_q2_rerelease_movement_provider, move_q2_classic, move_q2_rerelease, q1_step,
+    q2_player_shape, q2_swept_step, q2_walk_step, q3_step_slide, q3_swept_step, q3_walk_step,
+    water_step, Q2ClassicMovementProvider, Q2RereleaseMovementProvider,
 };
 
 pub use slide::{slide_clip, slide_move, MAX_BUMPS};
@@ -121,25 +140,8 @@ pub fn q1_yaw(angle: f64) -> f64 {
     fn f(v: f64) -> f64 {
         (v as f32) as f64
     }
-    let word = ((f(angle * 65536.0) / 360.0).trunc() as i64 & 65535) as i64;
+    let word = (f(angle * 65536.0) / 360.0).trunc() as i64 & 65535;
     (word as f64) * (360.0 / 65536.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tuning() {
-        let q1 = default_view_input_tuning("q1-netquake");
-        assert_eq!(q1.side_speed, 350.0);
-        assert!(!q1.always_run);
-        let q3 = default_view_input_tuning("q3");
-        assert_eq!(q3.side_speed, 200.0);
-        assert!(q3.always_run);
-        assert_eq!(clamp_move(500.0, 100.0), 100.0);
-        assert!((q1_yaw(90.0) - 90.0).abs() < 0.01);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -224,47 +226,18 @@ pub fn resolve_weapon_selection(
         return None;
     }
     let number: i64 = argument.parse().ok()?;
-    let id: Option<String> = if name == "weapon" {
-        None // Q3 weapon table lookup (deferred)
-    } else {
-        None // Q1 WEAPONS table (use level)
-    };
-    let _ = number;
-    let item = id.and_then(|id| {
-        items
-            .iter()
-            .find(|item| item.kind == WeaponKind::Weapon && item.id == id)
-    });
+    // List lookup: the number is a 1-based index into the weapon-kind
+    // items in caller order (Q1 impulse order / Q3 weapon order). The
+    // table-driven resolver lives in `quake-content`; this crate keeps
+    // the order-based contract its callers supply items in.
+    let item = items
+        .iter()
+        .filter(|item| item.kind == WeaponKind::Weapon)
+        .nth((number - 1) as usize);
     item.map(|item| ResolvedWeaponSelection {
         kind: item.kind,
         item: item.id.clone(),
     })
-}
-
-#[cfg(test)]
-mod weapon_tests {
-    use super::*;
-
-    #[test]
-    fn resolve_use() {
-        let items = vec![
-            WeaponBindingItem {
-                id: "q1:weapon/nailgun".to_string(),
-                label: "Nail Gun".to_string(),
-                kind: WeaponKind::Weapon,
-            },
-            WeaponBindingItem {
-                id: "q1:weapon/rocket".to_string(),
-                label: "Rocket Launcher".to_string(),
-                kind: WeaponKind::Weapon,
-            },
-        ];
-        assert!(resolve_weapon_selection("impulse", &["3"], &items).is_none());
-        let r = resolve_weapon_selection("use", &["nailgun"], &items).unwrap();
-        assert_eq!(r.item, "q1:weapon/nailgun");
-        let r = resolve_weapon_selection("use", &["Nail Gun"], &items).unwrap();
-        assert_eq!(r.item, "q1:weapon/nailgun");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -337,39 +310,9 @@ pub fn user_command_milliseconds(source_frame_ms: f64) -> i64 {
     }
 }
 
-#[cfg(test)]
-mod cmd_tests {
-    use super::*;
-
-    #[test]
-    fn masks() {
-        let s = ButtonStates {
-            attack: true,
-            jump: true,
-            ..Default::default()
-        };
-        assert_eq!(q1_buttons(&s, true), 3);
-        assert_eq!(q1_buttons(&s, false), 2);
-        let s2 = ButtonStates {
-            holster: true,
-            crouch: true,
-            ..Default::default()
-        };
-        assert_eq!(q2_rerelease_buttons(&s2), 4 | 16);
-        let s3 = ButtonStates {
-            use_btn: true,
-            any_key: true,
-            focus_game: true,
-            ..Default::default()
-        };
-        assert_eq!(q2_rerelease_buttons(&s3), 128);
-        assert_eq!(q2_pitch_clamp(0.0, 200.0), 71.0);
-        assert_eq!(q2_pitch_clamp(0.0, 0.0), 0.0);
-        assert_eq!(user_command_milliseconds(300.0), 100);
-        assert_eq!(user_command_milliseconds(16.7), 16);
-    }
-}
-
+pub mod q1_factories;
 pub mod q2_dimensions;
 pub mod q3_prediction;
-pub mod q1_factories;
+
+#[cfg(test)]
+mod tests;

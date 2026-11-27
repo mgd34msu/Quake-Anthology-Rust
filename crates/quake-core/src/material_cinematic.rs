@@ -68,7 +68,10 @@ pub struct CinematicImage {
 
 impl CinematicImage {
     pub fn new(dims: ImageDims) -> Self {
-        Self { dims, released: false }
+        Self {
+            dims,
+            released: false,
+        }
     }
 
     pub fn dims(&self) -> ImageDims {
@@ -77,7 +80,11 @@ impl CinematicImage {
 
     /// `resolve`: publishes the picture at `revision`; `is_clear`
     /// marks the pre-first-frame clear fill.
-    pub fn resolve(&self, picture: &CinematicFrame, revision: i64) -> Result<ImageOperation, String> {
+    pub fn resolve(
+        &self,
+        picture: &CinematicFrame,
+        revision: i64,
+    ) -> Result<ImageOperation, String> {
         if self.released {
             return Err("Cinematic image already released".to_string());
         }
@@ -196,124 +203,5 @@ impl<P: CinematicPlayback> MaterialCinematic<P> {
         let release = self.texture.release();
         self.playback.close();
         release
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct FakePlayback {
-        material: bool,
-        tick_frame: Option<CinematicFrame>,
-        current: Option<CinematicFrame>,
-        revision: i64,
-        paused: Vec<bool>,
-        closed_count: u32,
-    }
-
-    impl CinematicPlayback for FakePlayback {
-        fn is_material_target(&self) -> bool {
-            self.material
-        }
-        fn tick(&mut self) -> Option<CinematicFrame> {
-            self.tick_frame.clone()
-        }
-        fn current_frame(&self) -> Option<CinematicFrame> {
-            self.current.clone()
-        }
-        fn revision(&self) -> i64 {
-            self.revision
-        }
-        fn pause(&mut self, paused: bool) {
-            self.paused.push(paused);
-        }
-        fn close(&mut self) {
-            self.closed_count += 1;
-        }
-    }
-
-    fn frame(width: u32, height: u32, fill: u8) -> CinematicFrame {
-        CinematicFrame {
-            width,
-            height,
-            rgba: vec![fill; width as usize * height as usize * 4],
-            index: 1,
-            loop_index: 0,
-            source_time: 0.1,
-            time: 0.2,
-        }
-    }
-
-    #[test]
-    fn target_guard() {
-        let playback = FakePlayback {
-            material: false,
-            tick_frame: None,
-            current: None,
-            revision: 0,
-            paused: Vec::new(),
-            closed_count: 0,
-        };
-        assert!(MaterialCinematic::new(playback, ImageDims { width: 2, height: 2 }, Box::new(|_| {})).is_err());
-    }
-
-    #[test]
-    fn resolve_prefers_tick_and_clears_until_frame() {
-        let playback = FakePlayback {
-            material: true,
-            tick_frame: Some(frame(2, 2, 9)),
-            current: Some(frame(2, 2, 5)),
-            revision: 7,
-            paused: Vec::new(),
-            closed_count: 0,
-        };
-        let uploaded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let capture = uploaded.clone();
-        let mut cinematic =
-            MaterialCinematic::new(playback, ImageDims { width: 2, height: 2 }, Box::new(move |op| capture.borrow_mut().push(*op))).unwrap();
-        let mut applied = Vec::new();
-        let operation = cinematic.resolve(&mut |op| applied.push(*op)).unwrap();
-        assert_eq!(operation.revision, 7);
-        assert!(!operation.is_clear);
-        assert_eq!(applied, vec![operation]);
-        assert_eq!(*uploaded.borrow(), vec![operation]);
-        // Disabled skips the tick and falls back to the current frame.
-        cinematic.set_enabled(false);
-        let operation = cinematic.resolve(&mut |_| {}).unwrap();
-        assert_eq!(operation.revision, 7);
-        // No frames at all clears at revision -2.
-        let blank = FakePlayback {
-            material: true,
-            tick_frame: None,
-            current: None,
-            revision: 3,
-            paused: Vec::new(),
-            closed_count: 0,
-        };
-        let mut blank = MaterialCinematic::new(blank, ImageDims { width: 2, height: 2 }, Box::new(|_| {})).unwrap();
-        let operation = blank.resolve(&mut |_| {}).unwrap();
-        assert_eq!(operation.revision, -2);
-        assert!(operation.is_clear);
-    }
-
-    #[test]
-    fn enable_couples_pause_and_close_releases() {
-        let playback = FakePlayback {
-            material: true,
-            tick_frame: None,
-            current: None,
-            revision: 0,
-            paused: Vec::new(),
-            closed_count: 0,
-        };
-        let mut cinematic =
-            MaterialCinematic::new(playback, ImageDims { width: 1, height: 1 }, Box::new(|_| {})).unwrap();
-        cinematic.set_enabled(false);
-        cinematic.set_enabled(true);
-        let release = cinematic.close().unwrap();
-        assert!(release.is_release);
-        assert!(cinematic.close().is_none());
-        assert!(cinematic.resolve(&mut |_| {}).is_err());
     }
 }

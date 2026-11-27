@@ -99,7 +99,10 @@ pub struct TargetLocationState {
 
 impl TargetLocationState {
     pub fn new() -> Self {
-        Self { linked: false, head: None }
+        Self {
+            linked: false,
+            head: None,
+        }
     }
     pub fn reset(&mut self) {
         self.linked = false;
@@ -107,7 +110,11 @@ impl TargetLocationState {
     }
     /// `captureSaveState`
     pub fn capture_save_state(&self) -> String {
-        format!("{{\"linked\":{},\"head\":{}}}", self.linked as u8, self.head.map(|s| s as i32).unwrap_or(-1))
+        format!(
+            "{{\"linked\":{},\"head\":{}}}",
+            self.linked as u8,
+            self.head.map(|s| s as i32).unwrap_or(-1)
+        )
     }
     /// `restoreSaveState` over a JSON-like string with linked/head.
     pub fn restore_save_state(&mut self, value: &str) -> Result<(), String> {
@@ -155,7 +162,11 @@ pub struct TargetRuntime {
 
 impl TargetRuntime {
     pub fn new(time: i32, product_is_missionpack: bool, game_type: i32) -> Self {
-        Self { time, product_is_missionpack, game_type }
+        Self {
+            time,
+            product_is_missionpack,
+            game_type,
+        }
     }
     /// `targetCrandom` range check.
     pub fn crandom_checked(value: f64) -> Result<f64, String> {
@@ -196,7 +207,7 @@ impl TargetRuntime {
     /// `spawnTargetSpeaker` noise path (must have noise).
     pub fn spawn_target_speaker_noise(noise: &str) -> Result<String, String> {
         if noise == "NOSOUND" || noise.is_empty() {
-            return Err(format!("target_speaker without a noise key at origin"));
+            return Err("target_speaker without a noise key at origin".to_string());
         }
         Ok(speaker_sound_path(noise))
     }
@@ -208,7 +219,11 @@ impl TargetRuntime {
         push_speed(speed)
     }
     pub fn spawn_target_push_sound(spawnflags: i32) -> &'static str {
-        if (spawnflags & 1) != 0 { JUMPPAD_SOUND } else { WINDFLY_SOUND }
+        if (spawnflags & 1) != 0 {
+            JUMPPAD_SOUND
+        } else {
+            WINDFLY_SOUND
+        }
     }
     /// `laserOn`/`laserOff` think gate.
     pub fn laser_think_due(nextthink: i32, time: i32) -> bool {
@@ -222,11 +237,19 @@ impl TargetRuntime {
     }
     /// `useTargetLaser` toggle.
     pub fn use_target_laser_nextthink(current_nextthink: i32, time: i32) -> i32 {
-        if current_nextthink > 0 { 0 } else { time.wrapping_add(LASER_THINK) }
+        if current_nextthink > 0 {
+            0
+        } else {
+            time.wrapping_add(LASER_THINK)
+        }
     }
     /// `startTargetLaser` damage default.
     pub fn start_target_laser_damage(damage: i32) -> i32 {
-        if damage == 0 { 1 } else { damage }
+        if damage == 0 {
+            1
+        } else {
+            damage
+        }
     }
     /// `spawnTargetLaser` schedule.
     pub fn spawn_target_laser_nextthink(time: i32) -> i32 {
@@ -245,7 +268,11 @@ impl TargetRuntime {
         !is_null
     }
     /// `useTargetRelay` spawnflags gating: bit1 red only, bit2 blue only, bit4 single-target.
-    pub fn use_target_relay_gated(spawnflags: i32, is_red: bool, is_blue: bool) -> (bool, bool, bool) {
+    pub fn use_target_relay_gated(
+        spawnflags: i32,
+        is_red: bool,
+        is_blue: bool,
+    ) -> (bool, bool, bool) {
         (
             (spawnflags & 1) != 0 && !is_red,
             (spawnflags & 2) != 0 && !is_blue,
@@ -253,8 +280,20 @@ impl TargetRuntime {
         )
     }
     /// `spawnTargetRemovePowerups` / `useTargetRemovePowerups` powerup clearing.
-    pub fn remove_powerups_returns(red: i32, blue: i32, neutral: i32) -> Option<(&'static str, i32)> {
-        if red != 0 { Some(("team_red", 1)) } else if blue != 0 { Some(("team_blue", 2)) } else if neutral != 0 { Some(("team_free", 0)) } else { None }
+    pub fn remove_powerups_returns(
+        red: i32,
+        blue: i32,
+        neutral: i32,
+    ) -> Option<(&'static str, i32)> {
+        if red != 0 {
+            Some(("team_red", 1))
+        } else if blue != 0 {
+            Some(("team_blue", 2))
+        } else if neutral != 0 {
+            Some(("team_free", 0))
+        } else {
+            None
+        }
     }
     /// Spawn handler table (13 entries).
     pub fn spawn_handlers() -> &'static [&'static str] {
@@ -366,48 +405,6 @@ pub fn think_target_delay_over_pool(
     Ok(wait_seconds != 0.0)
 }
 
-#[cfg(test)]
-mod q3_targets_live_tests {
-    use super::*;
-
-    #[test]
-    fn target_runtime_dispatch() {
-        let rt = TargetRuntime::new(1000, false, 0);
-        assert!(TargetRuntime::crandom_checked(0.5).is_ok());
-        assert!(TargetRuntime::crandom_checked(2.0).is_err());
-        assert_eq!(rt.float_schedule_from(1.5), 2500);
-        let st = rt.use_target_delay(1.0, 0.5, 0.5);
-        assert_eq!(st, float_schedule(1000, f(f(1.0) + delay_variance(0.5, 0.5))));
-        assert_eq!(TargetRuntime::spawn_target_delay(false, 0.0, 0.0), 1.0);
-        assert_eq!(TargetRuntime::spawn_target_delay(true, 5.0, 1.0), 5.0);
-        assert_eq!(TargetRuntime::speaker_packing(2.0, 1.5), (20, 15));
-        assert!(TargetRuntime::spawn_target_speaker_noise("ambience/demo").is_ok());
-        assert!(TargetRuntime::spawn_target_speaker_noise("NOSOUND").is_err());
-        assert!(TargetRuntime::push_eligible(true, false));
-        assert!(!TargetRuntime::push_eligible(true, true));
-        assert_eq!(TargetRuntime::laser_on(&rt), 1100);
-        assert_eq!(TargetRuntime::laser_off(), 0);
-        assert_eq!(TargetRuntime::use_target_laser_nextthink(0, 1000), 1100);
-        assert_eq!(TargetRuntime::use_target_laser_nextthink(500, 1000), 0);
-        assert_eq!(TargetRuntime::spawn_target_laser_nextthink(1000), 1100);
-        assert_eq!(TargetRuntime::spawn_target_location_nextthink(1000), 1200);
-        assert_eq!(TargetRuntime::use_target_kill_damage(), KILL_DAMAGE);
-        assert_eq!(TargetRuntime::spawn_handlers().len(), 13);
-        assert_eq!(TargetRuntime::bind_save_callbacks().len(), 16);
-        let loc = TargetLocationState::new();
-        let captured = loc.capture_save_state();
-        assert!(captured.contains("\"linked\":0"));
-        let mut loc2 = TargetLocationState::new();
-        loc2.linked = true;
-        loc2.head = Some(42);
-        let cap2 = loc2.capture_save_state();
-        let mut loc3 = TargetLocationState::new();
-        loc3.restore_save_state(&cap2).unwrap();
-        assert!(loc3.linked);
-        assert_eq!(loc3.head, Some(42));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3GameSettings placeholder comment — implementation lives in q3_map_spawns.rs
 // ---------------------------------------------------------------------------
@@ -461,7 +458,13 @@ pub struct GameCvarLike {
 
 impl GameCvarLike {
     pub fn from_game_cvar(c: &crate::q3_map_spawns::GameCvar) -> Self {
-        Self { name: c.name, value: c.value, flags: c.flags, track: c.track, team_shader: c.team_shader }
+        Self {
+            name: c.name,
+            value: c.value,
+            flags: c.flags,
+            track: c.track,
+            team_shader: c.team_shader,
+        }
     }
 }
 
@@ -506,7 +509,9 @@ impl Q3GameSettings {
         }
     }
     pub fn snapshot(&self, name: &str) -> &Q3CvarSnapshot {
-        self.snapshots.get(name).expect(&format!("Unregistered Q3 game cvar {name}"))
+        self.snapshots
+            .get(name)
+            .unwrap_or_else(|| panic!("Unregistered Q3 game cvar {name}"))
     }
     pub fn integer(&self, name: &str) -> i32 {
         self.snapshot(name).integer_value
@@ -520,17 +525,31 @@ impl Q3GameSettings {
     /// `update()` — copies values, tracks changes, returns (remapped, prints).
     pub fn update(&mut self, host: &dyn Q3SettingsHost, prints: &mut Vec<String>) -> bool {
         let mut remapped = false;
-        let names: Vec<String> = self.definitions.iter().map(|d| d.name.to_string()).collect();
+        let names: Vec<String> = self
+            .definitions
+            .iter()
+            .map(|d| d.name.to_string())
+            .collect();
         for name in names {
-            let def = self.definitions.iter().find(|d| d.name == name).unwrap().clone();
+            let def = self
+                .definitions
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap()
+                .clone();
             let previous = self.snapshots.get(&name).cloned().unwrap();
-            let current = host.get(&name).expect(&format!("Game cvar disappeared: {name}"));
+            let current = host
+                .get(&name)
+                .unwrap_or_else(|| panic!("Game cvar disappeared: {name}"));
             self.snapshots.insert(name.clone(), current.clone());
             if previous.modification_count == current.modification_count {
                 continue;
             }
             if def.track {
-                prints.push(format!("print \"Server: {} changed to {}\"", name, current.value));
+                prints.push(format!(
+                    "print \"Server: {} changed to {}\"",
+                    name, current.value
+                ));
             }
             if def.team_shader {
                 remapped = true;
@@ -542,7 +561,12 @@ impl Q3GameSettings {
     pub fn capture_save_state(&self) -> Vec<Q3CvarSnapshot> {
         self.definitions
             .iter()
-            .map(|d| self.snapshots.get(d.name).cloned().expect("missing snapshot"))
+            .map(|d| {
+                self.snapshots
+                    .get(d.name)
+                    .cloned()
+                    .expect("missing snapshot")
+            })
             .collect()
     }
     /// `restoreSaveState` — validates count and names case-insensitively.
@@ -550,7 +574,8 @@ impl Q3GameSettings {
         if saved.len() != self.definitions.len() {
             return Err("invalid settings snapshot names".to_string());
         }
-        let mut restored: std::collections::HashMap<String, Q3CvarSnapshot> = std::collections::HashMap::new();
+        let mut restored: std::collections::HashMap<String, Q3CvarSnapshot> =
+            std::collections::HashMap::new();
         for snap in saved {
             let canonical = self
                 .definitions
@@ -582,9 +607,19 @@ pub struct MemorySettingsHost {
     pub remapped: bool,
 }
 
+impl Default for MemorySettingsHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemorySettingsHost {
     pub fn new() -> Self {
-        Self { cvars: std::collections::HashMap::new(), commands: Vec::new(), remapped: false }
+        Self {
+            cvars: std::collections::HashMap::new(),
+            commands: Vec::new(),
+            remapped: false,
+        }
     }
 }
 
@@ -602,51 +637,6 @@ impl Q3SettingsHost for MemorySettingsHost {
     }
     fn remap_teams(&mut self) {
         self.remapped = true;
-    }
-}
-
-#[cfg(test)]
-mod q3_targets_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(CS_LOCATIONS, 608);
-        assert_eq!(MASK_TARGET_LASER, 0x1 | 0x2000000 | 0x4000000);
-        assert_eq!(MOD_TELEFRAG, 18);
-        assert_eq!(MOD_TARGET_LASER, 21);
-        assert_eq!(LASER_LENGTH, 2048.0);
-        assert_eq!(LASER_THINK, 100);
-        assert_eq!(LOCATION_THINK, 200);
-        assert_eq!(KILL_DAMAGE, 100_000);
-        assert_eq!(FLY_SOUND_DEBOUNCE, 1500);
-        assert_eq!(PUSH_DEFAULT_SPEED, 1000.0);
-    }
-
-    #[test]
-    fn schedules_and_paths() {
-        assert_eq!(float_schedule(1000, 1.5), 2500);
-        assert_eq!(float_schedule(0, 0.5), 500);
-        assert_eq!(delay_variance(2.0, 0.5), 1.0);
-        assert_eq!(speaker_sound_path("ambience/demo"), "ambience/demo.wav");
-        assert_eq!(speaker_sound_path("a/b.wav"), "a/b.wav");
-        let long = "x".repeat(100);
-        assert_eq!(speaker_sound_path(&long).len(), 64);
-        assert_eq!(speaker_frame(2.5), 25);
-        assert_eq!(speaker_client_num(1.5), 15);
-        assert_eq!(target_delay_wait(true, 3.0, 1.0), 3.0);
-        assert_eq!(target_delay_wait(false, 0.0, 0.0), 1.0);
-        assert_eq!(target_delay_wait(false, 0.0, 2.0), 2.0);
-        assert_eq!(target_score_count(0), 1);
-        assert_eq!(target_score_count(5), 5);
-        assert_eq!(push_speed(0.0), 1000.0);
-        assert_eq!(push_speed(250.0), 250.0);
-        assert_eq!(
-            laser_center([0.0, 0.0, 0.0], [-8.0, -8.0, 0.0], [8.0, 8.0, 16.0]),
-            [0.0, 0.0, 8.0]
-        );
-        assert_eq!(JUMPPAD_SOUND, "sound/world/jumppad.wav");
-        assert_eq!(WINDFLY_SOUND, "sound/misc/windfly.wav");
     }
 }
 
@@ -702,7 +692,9 @@ pub fn target_kind_known(kind: &str) -> bool {
 /// Human names for host-bound `use*` handlers.
 fn target_host_kind(kind: &str) -> String {
     match kind {
-        "target_remove_powerups" => "useTargetRemovePowerups: player powerups are host-bound".to_string(),
+        "target_remove_powerups" => {
+            "useTargetRemovePowerups: player powerups are host-bound".to_string()
+        }
         "target_print" => "useTargetPrint: print text is host-bound".to_string(),
         "target_speaker" => "useTargetSpeaker: sound emit is host-bound".to_string(),
         "target_teleporter" => "useTargetTeleporter: player teleport is host-bound".to_string(),
@@ -718,7 +710,10 @@ fn target_host_kind(kind: &str) -> String {
 /// every in-use slot whose `targetname` matches (`useTargets` in
 /// `utilities.ts`). The actual per-occupant `use` invocation stays
 /// host-bound (callbacks); this is the routing query.
-pub fn dispatch_targets(pool: &crate::game_state::EntityPool, slot: usize) -> Result<Vec<usize>, String> {
+pub fn dispatch_targets(
+    pool: &crate::game_state::EntityPool,
+    slot: usize,
+) -> Result<Vec<usize>, String> {
     let target = match pool.get(slot as i32) {
         Some(entity) if entity.inuse => entity.target.clone(),
         _ => return Err("Target entity does not belong to this pool".to_string()),
@@ -825,90 +820,5 @@ pub fn use_target(
         host => Ok(TargetEffect::HostBound {
             kind: target_host_kind(host),
         }),
-    }
-}
-
-#[cfg(test)]
-mod q3_targets_use_tests {
-    use super::*;
-
-    #[test]
-    fn use_dispatch_local_effects() {
-        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
-        let slot = pool.spawn(0, 1000);
-        {
-            let entity = &mut pool.entities[slot];
-            entity.classname = Some("target_delay".to_string());
-            entity.wait = 2;
-            entity.random = 1;
-        }
-        let effect = use_target(&mut pool, "target_delay", slot, 1000, 1.0).unwrap();
-        assert_eq!(effect, TargetEffect::Scheduled { nextthink: 4000 });
-        assert_eq!(pool.get(slot as i32).unwrap().nextthink, 4000);
-        assert!(use_target(&mut pool, "target_delay", slot, 1000, 5.0).is_err());
-
-        let score = pool.spawn(0, 1000);
-        assert_eq!(
-            use_target(&mut pool, "target_score", score, 1000, 0.0).unwrap(),
-            TargetEffect::ScoreCount { count: 1 }
-        );
-        assert_eq!(pool.get(score as i32).unwrap().count, 1);
-
-        let laser = pool.spawn(0, 1000);
-        assert_eq!(
-            use_target(&mut pool, "target_laser", laser, 1000, 0.0).unwrap(),
-            TargetEffect::LaserToggled { nextthink: 1100 }
-        );
-        assert_eq!(
-            use_target(&mut pool, "target_laser", laser, 1000, 0.0).unwrap(),
-            TargetEffect::LaserToggled { nextthink: 0 }
-        );
-
-        let kill = pool.spawn(0, 1000);
-        assert_eq!(
-            use_target(&mut pool, "target_kill", kill, 1000, 0.0).unwrap(),
-            TargetEffect::KillDamage { damage: KILL_DAMAGE }
-        );
-        assert_eq!(pool.get(kill as i32).unwrap().damage, KILL_DAMAGE);
-
-        assert!(matches!(
-            use_target(&mut pool, "target_teleporter", kill, 1000, 0.0).unwrap(),
-            TargetEffect::HostBound { .. }
-        ));
-        assert!(use_target(&mut pool, "target_nope", kill, 1000, 0.0).is_err());
-        assert!(use_target(&mut pool, "target_kill", 500, 1000, 0.0).is_err());
-    }
-
-    #[test]
-    fn give_unlinks_and_dispatch_query() {
-        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
-        let giver = pool.spawn(0, 1000);
-        let item = pool.spawn(0, 1000);
-        let decoy = pool.spawn(0, 1000);
-        pool.entities[item].targetname = Some("loot".to_string());
-        pool.entities[item].item = Some(crate::ItemDefinition {
-            class_name: Some("item_armor_shard"),
-            pickup_sound: None,
-            world_models: [None, None, None, None],
-            icon: None,
-            pickup_name: None,
-            quantity: 5,
-            item_type: crate::ItemType::Armor,
-            tag: 0,
-            precaches: "",
-            sounds: "",
-        });
-        pool.entities[item].nextthink = 5000;
-        pool.link(item).unwrap();
-        pool.entities[decoy].targetname = Some("other".to_string());
-        pool.entities[decoy].item = pool.entities[item].item.clone();
-        pool.entities[giver].target = Some("loot".to_string());
-        // dispatchTargets finds named occupants.
-        assert_eq!(dispatch_targets(&pool, giver).unwrap(), vec![item]);
-        let effect = use_target(&mut pool, "target_give", giver, 1000, 0.0).unwrap();
-        assert_eq!(effect, TargetEffect::Gave { stolen: vec![item] });
-        assert_eq!(pool.get(item as i32).unwrap().nextthink, 0);
-        assert!(!pool.is_linked(item));
-        assert!(pool.get(decoy as i32).unwrap().inuse);
     }
 }

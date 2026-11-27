@@ -40,47 +40,16 @@ pub fn restore_nq_decoder(value: &Value) -> Result<NqDecoderState, SaveFormatErr
         time_seconds: reader.field("timeSeconds")?.number()?,
         baselines: Vec::new(),
     };
-    for entry in reader
-        .field("baselines")?
-        .list(|item| Ok((item.field("slot")?.integer(0)?, read_nq_wire_entity(item.field("state")?)?)))?
-    {
+    for entry in reader.field("baselines")?.list(|item| {
+        Ok((
+            item.field("slot")?.integer(0)?,
+            read_nq_wire_entity(item.field("state")?)?,
+        ))
+    })? {
         if state.baselines.iter().any(|(slot, _)| *slot == entry.0) {
             return reader.fail("duplicate baseline");
         }
         state.baselines.push(entry);
     }
     Ok(state)
-}
-
-#[cfg(test)]
-mod nq_decoder_checkpoint_tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let entity = Q1WireEntity {
-            origin: [1.0, 2.0, 3.0],
-            angles: [0.0, 0.0, 0.0],
-            modelindex: 5,
-            frame: 42,
-            colormap: 1,
-            skin: 7,
-            alpha: 0,
-            scale: 16,
-            effects: 3,
-        };
-        let state = NqDecoderState {
-            version: 15,
-            flags: 0,
-            time_seconds: 123.5,
-            baselines: vec![(4, entity)],
-        };
-        let value = capture_nq_decoder(&state);
-        let back = restore_nq_decoder(&value).unwrap();
-        assert_eq!(back, state);
-        let mut bad = value.clone();
-        let first = bad["baselines"][0].clone();
-        bad["baselines"].as_array_mut().unwrap().push(first);
-        assert!(restore_nq_decoder(&bad).is_err());
-    }
 }

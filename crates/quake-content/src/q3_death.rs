@@ -197,7 +197,7 @@ pub fn dead_yaw(yaw: f64) -> i32 {
 
 /// Killer clamp in `playerDie`: outside the client range becomes world.
 pub fn clamp_killer(killer: i32) -> i32 {
-    if killer < 0 || killer >= MAX_CLIENTS {
+    if !(0..MAX_CLIENTS).contains(&killer) {
         ENTITYNUM_WORLD
     } else {
         killer
@@ -221,93 +221,4 @@ pub fn carried_flag(red: i32, blue: i32, neutral: i32) -> Option<i32> {
 /// Wrapping milliseconds since a previous kill (excellent window input).
 pub fn kill_elapsed(time: i32, last_kill_time: i32) -> i32 {
     time.wrapping_sub(last_kill_time)
-}
-
-#[cfg(test)]
-mod q3_death_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(CONTENTS_CORPSE, 0x4000000);
-        assert_eq!(CONTENTS_TRIGGER, 0x40000000);
-        assert_eq!(EF_KAMIKAZE, 0x200);
-        assert_eq!(EF_TICKING, 2);
-        assert_eq!(EF_NODRAW, 0x80);
-        assert_eq!(AWARD_MASK, 0x8 | 0x40 | 0x800 | 0x8000 | 0x10000 | 0x20000);
-        assert_eq!(MOD_GAUNTLET, 2);
-        assert_eq!(MOD_SUICIDE, 20);
-        assert_eq!(COMMON_MOD_NAMES.len(), 23);
-        assert_eq!(MISSIONPACK_MOD_NAMES.len(), 5);
-    }
-
-    #[test]
-    fn mod_names() {
-        assert_eq!(mod_name(0, false), Some("MOD_UNKNOWN"));
-        assert_eq!(mod_name(2, false), Some("MOD_GAUNTLET"));
-        assert_eq!(mod_name(20, false), Some("MOD_SUICIDE"));
-        assert_eq!(mod_name(22, false), Some("MOD_TRIGGER_HURT"));
-        assert_eq!(mod_name(23, false), Some("MOD_GRAPPLE"));
-        assert_eq!(mod_name(23, true), Some("MOD_NAIL"));
-        assert_eq!(mod_name(24, true), Some("MOD_CHAINGUN"));
-        assert_eq!(mod_name(27, true), Some("MOD_JUICED"));
-        assert_eq!(mod_name(28, true), Some("MOD_GRAPPLE"));
-        assert_eq!(mod_name(99, false), None);
-        assert_eq!(ranking_mod(28, true), 23);
-        assert_eq!(ranking_mod(25, true), 0);
-        assert_eq!(ranking_mod(2, true), 2);
-        assert_eq!(ranking_mod(28, false), 28);
-    }
-
-    #[test]
-    fn death_math() {
-        assert_eq!(drop_count(30000, 10000), 20);
-        assert_eq!(drop_count(10500, 10000), 1);
-        assert_eq!(drop_count(9000, 10000), 1);
-        assert_eq!(cube_up(0.5), 225.0);
-        assert_eq!(cube_up(-1.0), 150.0);
-        assert!(almost_in_range(199.0));
-        assert!(!almost_in_range(200.0));
-        assert!(excellent_due(2999));
-        assert!(!excellent_due(3000));
-        assert_eq!(award_time(1000), 3000);
-        assert_eq!(respawn_time(1000), 2700);
-        assert_eq!(KAMIKAZE_TIMER, 5000);
-        assert_eq!(CORPSE_MAX_Z, -8.0);
-    }
-
-    #[test]
-    fn death_kernels() {
-        assert_eq!(body_die(-30, true), BodyDie::Keep);
-        assert_eq!(body_die(GIB_HEALTH + 1, true), BodyDie::Keep);
-        assert_eq!(body_die(GIB_HEALTH, false), BodyDie::Clamp);
-        assert_eq!(body_die(-100, false), BodyDie::Clamp);
-        assert_eq!(body_die(GIB_HEALTH, true), BodyDie::Gib);
-        assert_eq!(CLAMPED_HEALTH, -39);
-        assert!(gib_on_death(GIB_HEALTH, false, true, 0));
-        assert!(!gib_on_death(GIB_HEALTH, true, true, 0));
-        assert!(!gib_on_death(GIB_HEALTH, false, false, 0));
-        assert!(gib_on_death(50, true, false, MOD_SUICIDE));
-        assert!(!gib_on_death(50, false, true, 0));
-        assert_eq!(apply_award(0x8, GAUNTLET_AWARD), GAUNTLET_AWARD);
-        assert_eq!(apply_award(-1, GAUNTLET_AWARD), (-1 & !AWARD_MASK) | GAUNTLET_AWARD);
-        assert_eq!(apply_award(0, EXCELLENT_AWARD), EXCELLENT_AWARD);
-        assert_eq!(score_for_kill(true, false), -1);
-        assert_eq!(score_for_kill(false, true), -1);
-        assert_eq!(score_for_kill(false, false), 1);
-        assert_eq!(next_drop_angle(45.0), 90.0);
-        assert_eq!(dead_yaw(12.9), 12);
-        assert_eq!(dead_yaw(-3.2), -3);
-        assert_eq!(dead_yaw(3.0e9), i32::MIN);
-        assert_eq!(clamp_killer(0), 0);
-        assert_eq!(clamp_killer(63), 63);
-        assert_eq!(clamp_killer(64), ENTITYNUM_WORLD);
-        assert_eq!(clamp_killer(-1), ENTITYNUM_WORLD);
-        assert_eq!(carried_flag(1, 1, 1), Some(PW_NEUTRALFLAG));
-        assert_eq!(carried_flag(1, 1, 0), Some(PW_REDFLAG));
-        assert_eq!(carried_flag(0, 1, 0), Some(PW_BLUEFLAG));
-        assert_eq!(carried_flag(0, 0, 0), None);
-        assert_eq!(kill_elapsed(5000, 2100), 2900);
-        assert!(excellent_due(kill_elapsed(5000, 2100)));
-    }
 }

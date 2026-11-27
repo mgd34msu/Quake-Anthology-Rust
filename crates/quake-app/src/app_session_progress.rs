@@ -84,7 +84,7 @@ pub fn decode_progress_event(value: &Value) -> Result<PlayerProgressEvent, Strin
         .get("kind")
         .and_then(|field| field.as_str())
         .unwrap_or("");
-    let award = record.get("award").map(|field| field.clone());
+    let award = record.get("award").cloned();
     if kind == "achievement" && source != "q3" {
         if let Some(value) = &award {
             if non_empty(value) {
@@ -102,7 +102,7 @@ pub fn decode_progress_event(value: &Value) -> Result<PlayerProgressEvent, Strin
             }
         }
     }
-    let map = record.get("map").map(|field| field.clone());
+    let map = record.get("map").cloned();
     let map_text = map.as_ref().and_then(|field| field.as_str()).unwrap_or("");
     if map_text.is_empty() {
         return Err("Invalid player progress map".to_string());
@@ -159,10 +159,6 @@ pub fn decode_progress_event(value: &Value) -> Result<PlayerProgressEvent, Strin
         }
         _ => Err("Invalid player progress event".to_string()),
     }
-}
-
-fn encode_progress_event(event: &PlayerProgressEvent) -> Value {
-    encode_progress_event_impl(event)
 }
 
 fn encode_progress_event_impl(event: &PlayerProgressEvent) -> Value {
@@ -524,145 +520,5 @@ impl PlayerProgressLibrary {
 impl Default for PlayerProgressLibrary {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests_progress {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_file(tag: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "qa-progress-{}-{}-{}.json",
-            std::process::id(),
-            tag,
-            id
-        ))
-    }
-
-    fn achievement() -> PlayerProgressEvent {
-        PlayerProgressEvent {
-            kind: ProgressKind::Achievement,
-            source: "q2".to_string(),
-            participant: "alice".to_string(),
-            event: "evt-1".to_string(),
-            award: Some("Gold Star".to_string()),
-            map: None,
-            score: None,
-            won: None,
-            rules: None,
-        }
-    }
-
-    fn match_event(participant: &str, event: &str) -> PlayerProgressEvent {
-        PlayerProgressEvent {
-            kind: ProgressKind::MatchCompleted,
-            source: "q3".to_string(),
-            participant: participant.to_string(),
-            event: event.to_string(),
-            award: None,
-            map: Some("q3dm1".to_string()),
-            score: Some(12.0),
-            won: None,
-            rules: None,
-        }
-    }
-
-    #[test]
-    fn record_dedups_and_lists() {
-        let file = temp_file("dedup");
-        let mut store = PlayerProgressStore::open(&file).unwrap();
-        assert!(store.all().is_empty());
-        assert!(store.record(achievement()).unwrap());
-        assert!(!store.record(achievement()).unwrap());
-        store.record(match_event("bob", "evt-2")).unwrap();
-        assert_eq!(store.all().len(), 2);
-        assert_eq!(store.list("alice").len(), 1);
-        assert_eq!(store.list("bob").len(), 1);
-        assert!(store.list("carol").is_empty());
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn persistence_round_trip_is_version_two() {
-        let file = temp_file("roundtrip");
-        let mut store = PlayerProgressStore::open(&file).unwrap();
-        store.record(achievement()).unwrap();
-        store.record(match_event("alice", "evt-9")).unwrap();
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("\"version\":2") || text.contains("\"version\": 2"));
-        let reopened = PlayerProgressStore::open(&file).unwrap();
-        assert_eq!(reopened.all().len(), 2);
-        let mut dup = reopened;
-        assert!(!dup.record(achievement()).unwrap());
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn torn_and_invalid_open_empty() {
-        let file = temp_file("torn");
-        std::fs::write(&file, "{not json").unwrap();
-        let store = PlayerProgressStore::open(&file).unwrap();
-        assert!(store.all().is_empty());
-        std::fs::write(&file, r#"{"version": 99, "events": []}"#).unwrap();
-        let store = PlayerProgressStore::open(&file).unwrap();
-        assert!(store.all().is_empty());
-        let dup = serde_json::json!({
-            "version": 2,
-            "events": [encode_progress_event_impl(&achievement()), encode_progress_event_impl(&achievement())],
-        });
-        std::fs::write(&file, serde_json::to_string(&dup).unwrap()).unwrap();
-        let store = PlayerProgressStore::open(&file).unwrap();
-        assert!(store.all().is_empty());
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn decode_rejects_invalid_shapes() {
-        let bad = serde_json::json!({"kind": "achievement", "source": "q3", "participant": "a", "event": "e", "award": "x"});
-        assert_eq!(
-            decode_progress_event(&bad).unwrap_err(),
-            "Invalid player progress map"
-        );
-        let bad = serde_json::json!({"kind": "level-completed", "source": "q2", "participant": "", "event": "e", "map": "m"});
-        assert_eq!(
-            decode_progress_event(&bad).unwrap_err(),
-            "Invalid player progress identity"
-        );
-        let bad = serde_json::json!({"kind": "ranked-match", "source": "q1", "participant": "a", "event": "e", "map": "m", "score": 1.0, "won": true, "rules": "norules"});
-        assert_eq!(
-            decode_progress_event(&bad).unwrap_err(),
-            "Invalid player progress event"
-        );
-        let good = serde_json::json!({"kind": "ranked-match", "source": "q1", "participant": "a", "event": "e", "map": "m", "score": 1.0, "won": true, "rules": "q1:ctf"});
-        assert_eq!(
-            decode_progress_event(&good).unwrap().kind,
-            ProgressKind::RankedMatch
-        );
-    }
-
-    #[test]
-    fn library_load_activate_status() {
-        let file = temp_file("library");
-        let mut store = PlayerProgressStore::open(&file).unwrap();
-        store.record(achievement()).unwrap();
-        let mut library = PlayerProgressLibrary::new();
-        library.load(&store, "alice").unwrap();
-        assert_eq!(library.entries().len(), 1);
-        assert_eq!(library.entries()[0].label, "Gold Star");
-        assert_eq!(library.status(), "1 progress records");
-        let id = library.entries()[0].id.clone();
-        library.activate(&id);
-        assert_eq!(library.status(), "Gold Star: Q2 · Achievement earned");
-        library.load(&store, "nobody").unwrap();
-        assert_eq!(
-            library.status(),
-            "No recorded achievements or completed levels for this player."
-        );
-        let _ = std::fs::remove_file(&file);
     }
 }

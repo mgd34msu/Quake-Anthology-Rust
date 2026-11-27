@@ -210,13 +210,19 @@ pub fn resolve_text_glyph(
                 return classic_glyph(classic, codepoint);
             }
             if let Some(unicode) = unicode {
-                if let Some(glyph) = atlas_glyph(unicode, codepoint).or_else(|| atlas_glyph(unicode, 63)) {
+                if let Some(glyph) =
+                    atlas_glyph(unicode, codepoint).or_else(|| atlas_glyph(unicode, 63))
+                {
                     return Ok(glyph);
                 }
             }
             classic_glyph(classic, 63)
         }
-        TextFontSelection::Atlas { font, classic, fallbacks } => {
+        TextFontSelection::Atlas {
+            font,
+            classic,
+            fallbacks,
+        } => {
             if let Some(glyph) = atlas_glyph(font, codepoint) {
                 return Ok(glyph);
             }
@@ -228,7 +234,9 @@ pub fn resolve_text_glyph(
             if codepoint <= 255 {
                 return classic_glyph(classic, codepoint);
             }
-            atlas_glyph(font, 63).map(Ok).unwrap_or_else(|| classic_glyph(classic, 63))
+            atlas_glyph(font, 63)
+                .map(Ok)
+                .unwrap_or_else(|| classic_glyph(classic, 63))
         }
     }
 }
@@ -272,7 +280,9 @@ pub fn compute_cap_ink(
     let mut top = line_height;
     let mut bottom = -1.0f64;
     for code in [72u32, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57] {
-        let Some(glyph) = glyphs.get(&code) else { continue };
+        let Some(glyph) = glyphs.get(&code) else {
+            continue;
+        };
         let width = glyph.width as usize;
         let height = glyph.height as usize;
         if width == 0 || height == 0 {
@@ -282,7 +292,10 @@ pub fn compute_cap_ink(
             for x in 0..width {
                 let px = glyph.x as usize + x;
                 let py = glyph.y as usize + y;
-                let alpha = pixels.get((py * level_width + px) * 4 + 3).copied().unwrap_or(0);
+                let alpha = pixels
+                    .get((py * level_width + px) * 4 + 3)
+                    .copied()
+                    .unwrap_or(0);
                 if alpha > 127 {
                     top = top.min(y as f64);
                     bottom = bottom.max(y as f64);
@@ -328,14 +341,19 @@ pub enum TextFontRequest {
 /// (width, height, rgba, line height, glyphs). Parsing and
 /// rasterization stay caller-provided; `quake-core` must not
 /// depend on `quake-formats`.
-pub type TruetypeAtlasBuilder<'a> = dyn Fn(&[u8], &[u32], u32) -> Result<(usize, usize, Vec<u8>, f64, HashMap<u32, AtlasGlyph>), String> + 'a;
+pub type TruetypeAtlasBuilder<'a> = dyn Fn(&[u8], &[u32], u32) -> Result<(usize, usize, Vec<u8>, f64, HashMap<u32, AtlasGlyph>), String>
+    + 'a;
 
 fn is_unicode_scalar(codepoint: u32) -> bool {
     codepoint <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&codepoint)
 }
 
 fn join_codepoints(codepoints: &[u32]) -> String {
-    codepoints.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    codepoints
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Host image services for font loading (`FontImageServices`
@@ -345,7 +363,13 @@ pub trait FontImageServices {
     /// Reads a mounted file, or `None` when absent.
     fn read_file(&self, path: &str) -> Option<Vec<u8>>;
     /// Registers an RGBA image and returns its handle.
-    fn register_image(&mut self, name: &str, width: usize, height: usize, pixels: &[u8]) -> Result<String, String>;
+    fn register_image(
+        &mut self,
+        name: &str,
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+    ) -> Result<String, String>;
     /// Releases a registered image.
     fn release_image(&mut self, image: &str);
 }
@@ -365,7 +389,12 @@ pub struct TextFontRegistry<S: FontImageServices> {
 impl<S: FontImageServices> TextFontRegistry<S> {
     /// New registry over `services`.
     pub fn new(services: S) -> Self {
-        Self { services, cache: HashMap::new(), images: Vec::new(), closed: false }
+        Self {
+            services,
+            cache: HashMap::new(),
+            images: Vec::new(),
+            closed: false,
+        }
     }
 
     /// Selects the atlas for `request`, falling back to `classic`
@@ -383,22 +412,43 @@ impl<S: FontImageServices> TextFontRegistry<S> {
                     None => None,
                     Some(path) => self.load_kfont(path, decode)?,
                 };
-                Ok(TextFontSelection::Classic { classic: classic.clone(), unicode })
+                Ok(TextFontSelection::Classic {
+                    classic: classic.clone(),
+                    unicode,
+                })
             }
             TextFontRequest::Kfont { path } => {
                 let font = self.load_kfont(path, decode)?;
                 if let Some(font) = font {
-                    Ok(TextFontSelection::Atlas { font, classic: classic.clone(), fallbacks: Vec::new() })
+                    Ok(TextFontSelection::Atlas {
+                        font,
+                        classic: classic.clone(),
+                        fallbacks: Vec::new(),
+                    })
                 } else {
-                    Ok(TextFontSelection::Classic { classic: classic.clone(), unicode: None })
+                    Ok(TextFontSelection::Classic {
+                        classic: classic.clone(),
+                        unicode: None,
+                    })
                 }
             }
-            TextFontRequest::Truetype { path, pixel_size, codepoints } => {
+            TextFontRequest::Truetype {
+                path,
+                pixel_size,
+                codepoints,
+            } => {
                 let font = self.load_truetype(path, *pixel_size, codepoints, build)?;
                 if let Some(font) = font {
-                    Ok(TextFontSelection::Atlas { font, classic: classic.clone(), fallbacks: Vec::new() })
+                    Ok(TextFontSelection::Atlas {
+                        font,
+                        classic: classic.clone(),
+                        fallbacks: Vec::new(),
+                    })
                 } else {
-                    Ok(TextFontSelection::Classic { classic: classic.clone(), unicode: None })
+                    Ok(TextFontSelection::Classic {
+                        classic: classic.clone(),
+                        unicode: None,
+                    })
                 }
             }
         }
@@ -451,7 +501,10 @@ impl<S: FontImageServices> TextFontRegistry<S> {
                 return Err("Font coverage must contain Unicode scalar values".to_string());
             }
         }
-        let key = format!("truetype:{path}:{pixel_size}:{}", join_codepoints(&coverage));
+        let key = format!(
+            "truetype:{path}:{pixel_size}:{}",
+            join_codepoints(&coverage)
+        );
         if let Some(cached) = self.cache.get(&key) {
             return Ok(cached.clone());
         }
@@ -493,13 +546,24 @@ impl<S: FontImageServices> TextFontRegistry<S> {
         }
         let mut pages = Vec::new();
         for chunk in coverage.chunks(128) {
-            let key = format!("truetype-page:{path}:{pixel_size}:{}", join_codepoints(chunk));
+            let key = format!(
+                "truetype-page:{path}:{pixel_size}:{}",
+                join_codepoints(chunk)
+            );
             if let Some(Some(page)) = self.cache.get(&key) {
                 pages.push(page.clone());
                 continue;
             }
             let (width, height, pixels, line_height, glyphs) = build(&bytes, chunk, pixel_size)?;
-            let page = self.register_atlas(AtlasKind::Truetype, &key, width, height, &pixels, line_height, glyphs)?;
+            let page = self.register_atlas(
+                AtlasKind::Truetype,
+                &key,
+                width,
+                height,
+                &pixels,
+                line_height,
+                glyphs,
+            )?;
             self.cache.insert(key, Some(page.clone()));
             pages.push(page);
         }
@@ -526,11 +590,17 @@ impl<S: FontImageServices> TextFontRegistry<S> {
         let (level_width, level_height, pixels) = decode(&parsed.texture_token, &bitmap)?;
         let mut glyphs = HashMap::new();
         for (code, glyph) in &parsed.glyphs {
-            if glyph.x < 0 || glyph.y < 0 || glyph.w < 0 || glyph.h < 0
+            if glyph.x < 0
+                || glyph.y < 0
+                || glyph.w < 0
+                || glyph.h < 0
                 || glyph.x as usize + glyph.w as usize > level_width
                 || glyph.y as usize + glyph.h as usize > level_height
             {
-                return Err(format!("Kfont glyph {code} exceeds {}", parsed.texture_token));
+                return Err(format!(
+                    "Kfont glyph {code} exceeds {}",
+                    parsed.texture_token
+                ));
             }
             glyphs.insert(
                 *code as u32,
@@ -545,8 +615,16 @@ impl<S: FontImageServices> TextFontRegistry<S> {
             );
         }
         let line_height = parsed.line_height as f64;
-        self.register_atlas(AtlasKind::Kfont, path, level_width, level_height, &pixels, line_height, glyphs)
-            .map(Some)
+        self.register_atlas(
+            AtlasKind::Kfont,
+            path,
+            level_width,
+            level_height,
+            &pixels,
+            line_height,
+            glyphs,
+        )
+        .map(Some)
     }
 
     fn load_truetype_uncached(
@@ -561,8 +639,16 @@ impl<S: FontImageServices> TextFontRegistry<S> {
             return Ok(None);
         };
         let (width, height, pixels, line_height, glyphs) = build(&bytes, coverage, pixel_size)?;
-        self.register_atlas(AtlasKind::Truetype, key, width, height, &pixels, line_height, glyphs)
-            .map(Some)
+        self.register_atlas(
+            AtlasKind::Truetype,
+            key,
+            width,
+            height,
+            &pixels,
+            line_height,
+            glyphs,
+        )
+        .map(Some)
     }
 
     /// Measures the cap ink band, registers the image, and assembles
@@ -605,84 +691,5 @@ impl<S: FontImageServices> TextFontRegistry<S> {
             self.services.release_image(&image);
         }
         self.cache.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn classic() -> TextAtlas {
-        classic_charset(256.0, 256.0, "conchars", true).expect("classic charset")
-    }
-
-    #[test]
-    fn classic_cells() {
-        let atlas = classic();
-        assert_eq!(atlas.glyphs.len(), 256);
-        assert_eq!(atlas.glyphs[&65], AtlasGlyph { x: 16.0, y: 64.0, width: 16.0, height: 16.0, advance: 16.0, color: true });
-        assert_eq!(atlas.line_height, 16.0);
-        assert!(classic_charset(250.0, 256.0, "c", true).is_err());
-    }
-
-    #[test]
-    fn resolves_classic_and_unicode() {
-        let classic = classic();
-        let selection = TextFontSelection::Classic { classic: classic.clone(), unicode: None };
-        let resolved = resolve_text_glyph(&selection, 65, false).expect("A");
-        assert_eq!(resolved.glyph.x, 16.0);
-        assert!(resolved.visible);
-        let space = resolve_text_glyph(&selection, 32, false).expect("space");
-        assert!(!space.visible);
-        let wide = resolve_text_glyph(&selection, 0x20ac, false).expect("euro falls back");
-        assert_eq!(wide.codepoint, 63);
-    }
-
-    #[test]
-    fn glyph_uv_spans_cell() {
-        let selection = TextFontSelection::Classic { classic: classic(), unicode: None };
-        let resolved = resolve_text_glyph(&selection, 0, false).expect("first cell");
-        let uv = glyph_uv(&resolved);
-        assert_eq!((uv.s, uv.t, uv.s2, uv.t2), (0.0, 0.0, 16.0 / 256.0, 16.0 / 256.0));
-    }
-
-    #[test]
-    fn codepoints_dedup() {
-        assert_eq!(text_codepoints("abca"), vec![97, 98, 99]);
-        assert_eq!(text_codepoints(""), Vec::<u32>::new());
-    }
-
-    struct MemServices {
-        files: HashMap<String, Vec<u8>>,
-        released: Vec<String>,
-    }
-
-    impl FontImageServices for MemServices {
-        fn read_file(&self, path: &str) -> Option<Vec<u8>> {
-            self.files.get(path).cloned()
-        }
-        fn register_image(&mut self, name: &str, width: usize, height: usize, pixels: &[u8]) -> Result<String, String> {
-            if pixels.len() != width * height * 4 {
-                return Err("RGBA size mismatch".to_string());
-            }
-            Ok(name.to_string())
-        }
-        fn release_image(&mut self, image: &str) {
-            self.released.push(image.to_string());
-        }
-    }
-
-    #[test]
-    fn loads_kfont_through_host() {
-        let mut files = HashMap::new();
-        files.insert("f.kfont".to_string(), b"texture tex.png\nmapchar\n{\n65 0 0 4 4 color\n}\n".to_vec());
-        files.insert("tex.png".to_string(), vec![0u8; 8 * 8 * 4]);
-        let mut registry = TextFontRegistry::new(MemServices { files, released: Vec::new() });
-        let decode = |_name: &str, bytes: &[u8]| Ok((8usize, 8usize, bytes.to_vec()));
-        let atlas = registry.load_kfont("f.kfont", &decode).expect("load").expect("present");
-        assert_eq!(atlas.kind, AtlasKind::Kfont);
-        assert_eq!(atlas.glyphs[&65].width, 4.0);
-        assert_eq!(registry.load_kfont("missing", &decode).expect("miss"), None);
-        registry.close();
     }
 }

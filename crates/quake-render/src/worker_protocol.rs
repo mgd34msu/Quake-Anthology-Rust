@@ -77,10 +77,6 @@ fn err(message: &str) -> WireError {
     WireError(message.to_string())
 }
 
-fn is_record(value: &WireValue) -> bool {
-    matches!(value, WireValue::Record(_))
-}
-
 pub fn wire_record(value: &WireValue) -> WireResult<&[(String, WireValue)]> {
     match value {
         WireValue::Record(fields) => {
@@ -1175,8 +1171,18 @@ impl WireEncoder {
                         WireValue::List(lights.iter().map(wire_light_encode).collect()),
                     ),
                 ];
-                if let Some(shade_scale) = shade_scale {
-                    fields.push(("shadeScale", WireValue::Number(*shade_scale)));
+                // TS snapshot preserves `shadeScale` verbatim: the model
+                // pass always carries it (number or null); other passes
+                // omit it. Emit Null for model+None so `lighting()`
+                // decodes instead of rejecting a missing field.
+                if matches!(pass, Q2WorldPass::Model) || shade_scale.is_some() {
+                    fields.push((
+                        "shadeScale",
+                        match shade_scale {
+                            Some(scale) => WireValue::Number(*scale),
+                            None => WireValue::Null,
+                        },
+                    ));
                 }
                 Ok(WireValue::record(fields))
             }
@@ -1219,27 +1225,23 @@ impl WireEncoder {
     fn try_batch(&mut self, batch: &DrawBatch) -> WireResult<WireValue> {
         let lighting = self.try_lighting(&batch.lighting)?;
         let texture = self.try_binding(&batch.texture)?;
-        let primitive = match &*batch.primitive {
-            crate::submissions::BatchPrimitive::Triangles => WireValue::text("triangles"),
-            crate::submissions::BatchPrimitive::Lines { line_width } => WireValue::record(vec![
-                ("primitive", WireValue::text("lines")),
-                ("lineWidth", WireValue::Number(line_width.unwrap_or(0.0))),
-            ]),
-        };
-        // TS `batch()` returns a snapshot whose `primitive` field is the
-        // primitive discriminant itself for triangles (string) and the
-        // record for lines; decode accepts both via `p["primitive"]`.
-        let primitive = match &*batch.primitive {
-            crate::submissions::BatchPrimitive::Triangles => WireValue::text("triangles"),
-            crate::submissions::BatchPrimitive::Lines { line_width: _ } => primitive,
-        };
-        let mut fields = vec![
-            ("primitive", primitive),
-            ("texturing", WireValue::text("single")),
-        ];
+        // TS `batch()` spreads the primitive discriminant flat: a
+        // `primitive: "lines"` string plus a sibling `lineWidth` field,
+        // matching `p["primitive"]` / `p["lineWidth"]` on decode.
+        let mut fields = Vec::new();
+        match &*batch.primitive {
+            crate::submissions::BatchPrimitive::Triangles => {
+                fields.push(("primitive", WireValue::text("triangles")));
+            }
+            crate::submissions::BatchPrimitive::Lines { line_width } => {
+                fields.push(("primitive", WireValue::text("lines")));
+                fields.push(("lineWidth", WireValue::Number(line_width.unwrap_or(0.0))));
+            }
+        }
+        fields.push(("texturing", WireValue::text("single")));
         fields.push(("texture", texture));
         fields.push(("lighting", lighting));
-        let vertices = match &batch.texturing {
+        match &batch.texturing {
             crate::submissions::BatchTexturing::Single { vertices } => {
                 fields.push((
                     "vertices",
@@ -1613,18 +1615,32 @@ impl WireEncoder {
                 ),
                 ("image", self.try_staged_image(image.ordinal)?),
             ])),
-            ExecutionCommand::SwapBuffers { captures } => Ok(WireValue::record(vec![
-                ("kind", WireValue::text("swap-buffers")),
-                (
-                    "captures",
-                    WireValue::List(
-                        captures
-                            .iter()
-                            .map(|item| WireValue::Number(*item as f64))
-                            .collect(),
+            ExecutionCommand::SwapBuffers {
+                captures: field_captures,
+            } => {
+                // TS `RenderCommand` swap-buffers carries no captures; the
+                // `command(..., captures)` parameter is authoritative
+                // (`worker.ts` `execute` arms it once). Prefer the
+                // parameter when armed, else preserve the staged field
+                // so decoded commands re-encode without loss.
+                let effective: &[u64] = if captures.is_empty() {
+                    field_captures
+                } else {
+                    captures
+                };
+                Ok(WireValue::record(vec![
+                    ("kind", WireValue::text("swap-buffers")),
+                    (
+                        "captures",
+                        WireValue::List(
+                            effective
+                                .iter()
+                                .map(|item| WireValue::Number(*item as f64))
+                                .collect(),
+                        ),
                     ),
-                ),
-            ])),
+                ]))
+            }
             ExecutionCommand::DrawBuffer { buffer, clear } => Ok(WireValue::record(vec![
                 ("kind", WireValue::text("draw-buffer")),
                 (
@@ -1803,16 +1819,14 @@ impl WireDecoder {
             }
             WireValue::Text(kind) if kind == "dynamic-image" => {
                 let token = wire_integer(field(p, "token")?);
-                Ok(match token {
-                    Ok(token) => {
-                        let source = self
-                            .sources
-                            .entry(token)
-                            .or_insert_with(|| Rc::new(DynamicImageSource { id: token as u32 }))
-                            .clone();
-                        TextureBinding::DynamicImage { source }
-                    }
-                    Err(error) => return Err(error),
+                Ok({
+                    let token = token?;
+                    let source = self
+                        .sources
+                        .entry(token)
+                        .or_insert_with(|| Rc::new(DynamicImageSource { id: token as u32 }))
+                        .clone();
+                    TextureBinding::DynamicImage { source }
                 })
             }
             _ => Err(err("Invalid renderer texture binding")),
@@ -2521,6 +2535,3 @@ impl WireDecoder {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

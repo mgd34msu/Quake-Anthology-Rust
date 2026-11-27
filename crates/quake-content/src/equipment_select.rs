@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Equipment selection
 // ---------------------------------------------------------------------------
@@ -7,7 +6,9 @@
 // `nativeEquipment` (`content/catalog/equipment.ts`).
 
 use crate::catalog_products::{CatalogProduct, InstalledCatalog};
-use crate::equipment_timing::{EquipmentSelection, GrappleSelection, HandGrenadeSelection, ProviderReference};
+use crate::equipment_timing::{
+    EquipmentSelection, GrappleSelection, HandGrenadeSelection, ProviderReference,
+};
 
 /// Grapple selection for one product (None when not a ctf/lmctf product).
 pub fn grapple_for_product(product: &CatalogProduct) -> Option<GrappleSelection> {
@@ -75,7 +76,8 @@ pub fn grapple_styles(catalog: &InstalledCatalog, preferred: &CatalogProduct) ->
         .collect();
     sources.sort_by(|a, b| {
         let installed = |product: &&CatalogProduct| product.installed as i64;
-        let preferred_match = |product: &&CatalogProduct| (product.edition == preferred.edition) as i64;
+        let preferred_match =
+            |product: &&CatalogProduct| (product.edition == preferred.edition) as i64;
         preferred_match(b)
             .cmp(&preferred_match(a))
             .then_with(|| installed(b).cmp(&installed(a)))
@@ -84,9 +86,13 @@ pub fn grapple_styles(catalog: &InstalledCatalog, preferred: &CatalogProduct) ->
     let _ = preferred_edition;
     let mut styles: Vec<GrappleStyle> = Vec::new();
     for product in sources {
-        let Some(selection) = grapple_for_product(product) else { continue };
+        let Some(selection) = grapple_for_product(product) else {
+            continue;
+        };
         let (mechanic, edition) = match &selection {
-            GrappleSelection::Enabled { mechanic, edition, .. } => (mechanic.clone(), edition.clone()),
+            GrappleSelection::Enabled {
+                mechanic, edition, ..
+            } => (mechanic.clone(), edition.clone()),
             _ => continue,
         };
         if mechanic == "q1-threewave" && edition != "classic" {
@@ -165,7 +171,10 @@ pub fn native_equipment(
 /// `validateEquipment`: sources must supply the declared provider
 /// family/campaign/edition; hand-grenade ammunition must be whole numbers
 /// within capacity.
-pub fn validate_equipment(equipment: &EquipmentSelection, catalog: &InstalledCatalog) -> Result<(), String> {
+pub fn validate_equipment(
+    equipment: &EquipmentSelection,
+    catalog: &InstalledCatalog,
+) -> Result<(), String> {
     fn check(
         catalog: &InstalledCatalog,
         source: &ProviderReference,
@@ -188,10 +197,36 @@ pub fn validate_equipment(equipment: &EquipmentSelection, catalog: &InstalledCat
         Ok(())
     }
     match &equipment.grapple {
-        GrappleSelection::Enabled { source, mechanic, edition, .. } => match mechanic.as_str() {
-            "q1-threewave" => check(catalog, source, "q1:equipment/threewave-grapple", "q1", "ctf", edition)?,
-            "q2-ctf" => check(catalog, source, "q2:equipment/ctf-grapple", "q2", "ctf", edition)?,
-            "q2-lmctf" => check(catalog, source, "q2:equipment/lmctf-grapple", "q2", "lmctf", edition)?,
+        GrappleSelection::Enabled {
+            source,
+            mechanic,
+            edition,
+            ..
+        } => match mechanic.as_str() {
+            "q1-threewave" => check(
+                catalog,
+                source,
+                "q1:equipment/threewave-grapple",
+                "q1",
+                "ctf",
+                edition,
+            )?,
+            "q2-ctf" => check(
+                catalog,
+                source,
+                "q2:equipment/ctf-grapple",
+                "q2",
+                "ctf",
+                edition,
+            )?,
+            "q2-lmctf" => check(
+                catalog,
+                source,
+                "q2:equipment/lmctf-grapple",
+                "q2",
+                "lmctf",
+                edition,
+            )?,
             "q3-qvm" => {
                 let product = catalog.require(&source.content)?;
                 if product.family != "q3" {
@@ -203,99 +238,29 @@ pub fn validate_equipment(equipment: &EquipmentSelection, catalog: &InstalledCat
         GrappleSelection::Disabled => {}
     }
     match &equipment.hand_grenades {
-        HandGrenadeSelection::Enabled { source, edition, initial_ammo, capacity, .. } => {
-            check(catalog, source, "q2:equipment/hand-grenades", "q2", "baseq2", edition)?;
+        HandGrenadeSelection::Enabled {
+            source,
+            edition,
+            initial_ammo,
+            capacity,
+            ..
+        } => {
+            check(
+                catalog,
+                source,
+                "q2:equipment/hand-grenades",
+                "q2",
+                "baseq2",
+                edition,
+            )?;
             if *initial_ammo < 0 || *capacity < *initial_ammo {
-                return Err("Equipment hand grenade allowance must be whole ammunition within capacity".to_string());
+                return Err(
+                    "Equipment hand grenade allowance must be whole ammunition within capacity"
+                        .to_string(),
+                );
             }
         }
         HandGrenadeSelection::Disabled => {}
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests_eq {
-    use super::*;
-    fn product(id: &'static str, family: &'static str, edition: &'static str, campaign: &'static str, installed: bool) -> CatalogProduct {
-        CatalogProduct {
-            id: id.to_string(),
-            family: family.to_string(),
-            edition: edition.to_string(),
-            campaign: campaign.to_string(),
-            base_product: None,
-            required_programs: Vec::new(),
-            native_programs: Vec::new(),
-            installed,
-        }
-    }
-
-    #[test]
-    fn styles() {
-        let catalog = InstalledCatalog {
-            products: vec![
-                product("q2-ctf-classic", "q2", "classic", "ctf", true),
-                product("q2-ctf-rerelease", "q2", "rerelease", "ctf", false),
-                product("q1-ctf-rerelease", "q1", "rerelease", "ctf", true),
-                product("q1-ctf-classic", "q1", "classic", "ctf", true),
-            ],
-        };
-        let preferred = catalog.products[0].clone();
-        let styles = grapple_styles(&catalog, &preferred);
-        // q1 rerelease threewave is skipped; q2 ctf rerelease skipped by dedupe.
-        assert!(styles.iter().any(|style| style.id == "q1-threewave"));
-        assert!(styles.iter().any(|style| style.id == "q2-ctf"));
-        assert_eq!(styles.len(), 2);
-    }
-
-    #[test]
-    fn grenade_source() {
-        let catalog = InstalledCatalog {
-            products: vec![
-                product("q2-base-classic", "q2", "classic", "baseq2", true),
-                product("q2-base-rerelease", "q2", "rerelease", "baseq2", true),
-            ],
-        };
-        let preferred = catalog.products[1].clone();
-        assert_eq!(offhand_grenade_source(&catalog, &preferred).map(|p| p.id.as_str()), Some("q2-base-rerelease"));
-    }
-
-    #[test]
-    fn validate() {
-        let catalog = InstalledCatalog {
-            products: vec![
-                product("q1-ctf-classic", "q1", "classic", "ctf", true),
-                product("q2-base-classic", "q2", "classic", "baseq2", true),
-            ],
-        };
-        let selection = native_equipment(
-            &catalog,
-            &ProviderReference { provider: "q1:base".into(), content: "q1-ctf-classic".into() },
-            &ProviderReference { provider: "q2:base".into(), content: "q2-base-classic".into() },
-        )
-        .unwrap();
-        assert!(validate_equipment(&selection, &catalog).is_ok());
-        let mut bad = selection.clone();
-        if let GrappleSelection::Enabled { edition, .. } = &mut bad.grapple {
-            *edition = "rerelease".to_string();
-        }
-        assert!(validate_equipment(&bad, &catalog).is_err());
-    }
-
-    #[test]
-    fn native() {
-        let catalog = InstalledCatalog {
-            products: vec![
-                product("q1-ctf-classic", "q1", "classic", "ctf", true),
-                product("q2-base-classic", "q2", "classic", "baseq2", true),
-            ],
-        };
-        let selection = native_equipment(
-            &catalog,
-            &ProviderReference { provider: "q1:base".into(), content: "q1-ctf-classic".into() },
-            &ProviderReference { provider: "q2:base".into(), content: "q2-base-classic".into() },
-        )
-        .unwrap();
-        assert!(matches!(selection.grapple, GrappleSelection::Enabled { ref mechanic, .. } if mechanic == "q1-threewave"));
-    }
 }

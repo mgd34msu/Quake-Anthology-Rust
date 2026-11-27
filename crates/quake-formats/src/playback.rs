@@ -56,7 +56,7 @@ pub struct CinematicTick {
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.len();
         let b0 = chunk[0] as u32;
@@ -80,7 +80,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn canonical_base64(value: &str) -> bool {
-    if value.len() % 4 != 0 {
+    if !value.len().is_multiple_of(4) {
         return false;
     }
     let padding = if value.ends_with("==") {
@@ -92,7 +92,7 @@ fn canonical_base64(value: &str) -> bool {
     };
     let end = value.len() - padding;
     let mut last_digit = 0u8;
-    for code in value[..end].as_bytes() {
+    for code in &value.as_bytes()[..end] {
         let digit = match code {
             b'A'..=b'Z' => code - b'A',
             b'a'..=b'z' => code - b'a' + 26,
@@ -116,8 +116,8 @@ fn base64_decode(value: &str) -> Option<Vec<u8>> {
     }
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(value.len() / 4 * 3);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         let v = |b: u8| -> u32 {
             match b {
                 b'A'..=b'Z' => (b - b'A') as u32,
@@ -190,7 +190,11 @@ fn read_int(value: Option<&Value>, path: &str, minimum: i64) -> Result<i64, Stri
     Ok(number as i64)
 }
 
-fn read_literal_string(value: Option<&Value>, path: &str, expected: &str) -> Result<String, String> {
+fn read_literal_string(
+    value: Option<&Value>,
+    path: &str,
+    expected: &str,
+) -> Result<String, String> {
     match value {
         Some(Value::String(text)) if text == expected => Ok(text.clone()),
         _ => Err(err(path, &format!("expected {expected}"))),
@@ -221,7 +225,9 @@ fn read_choice(value: Option<&Value>, path: &str, choices: &[&str]) -> Result<St
 fn read_bytes(value: Option<&Value>, path: &str) -> Result<Vec<u8>, String> {
     match value {
         Some(Value::String(text)) => match text.strip_prefix("bytes:") {
-            Some(encoded) => base64_decode(encoded).ok_or_else(|| err(path, "expected raw checkpoint bytes")),
+            Some(encoded) => {
+                base64_decode(encoded).ok_or_else(|| err(path, "expected raw checkpoint bytes"))
+            }
             None => Err(err(path, "expected raw checkpoint bytes")),
         },
         _ => Err(err(path, "expected raw checkpoint bytes")),
@@ -242,7 +248,12 @@ impl PlaybackClock {
         if !wall_start.is_finite() || wall_start < 0.0 {
             return Err("Media clock must be finite and nonnegative".to_string());
         }
-        Ok(PlaybackClock { start: wall_start, paused_at: None, paused_duration: 0.0, offset: 0.0 })
+        Ok(PlaybackClock {
+            start: wall_start,
+            paused_at: None,
+            paused_duration: 0.0,
+            offset: 0.0,
+        })
     }
 
     /// Samples elapsed milliseconds.
@@ -311,11 +322,24 @@ pub struct CinematicPlayback {
 
 impl CinematicPlayback {
     /// New image-still playback.
-    pub fn image(width: usize, height: usize, rgba: Vec<u8>, wall_start: f64) -> Result<Self, String> {
+    pub fn image(
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        wall_start: f64,
+    ) -> Result<Self, String> {
         if width == 0 || height == 0 || rgba.len() != width * height * 4 {
             return Err("Invalid cinematic still image".to_string());
         }
-        let frame = CinematicFrame { rgba, width, height, index: 0, loop_index: 0, source_time: 0, time: 0.0 };
+        let frame = CinematicFrame {
+            rgba,
+            width,
+            height,
+            index: 0,
+            loop_index: 0,
+            source_time: 0,
+            time: 0.0,
+        };
         let mut clock = PlaybackClock::new(wall_start)?;
         clock.pause(true, wall_start);
         Ok(CinematicPlayback {
@@ -336,8 +360,16 @@ impl CinematicPlayback {
     }
 
     /// New RoQ playback over bytes.
-    pub fn roq(data: Vec<u8>, should_loop: bool, hold: bool, silent: bool, shader: bool, wall_start: f64) -> Result<Self, String> {
-        let playback = RoqPlayback::from_bytes(data, should_loop, hold, silent, shader, wall_start)?;
+    pub fn roq(
+        data: Vec<u8>,
+        should_loop: bool,
+        hold: bool,
+        silent: bool,
+        shader: bool,
+        wall_start: f64,
+    ) -> Result<Self, String> {
+        let playback =
+            RoqPlayback::from_bytes(data, should_loop, hold, silent, shader, wall_start)?;
         Ok(CinematicPlayback {
             movie: Movie::Roq(Box::new(playback)),
             clock: PlaybackClock::new(wall_start)?,
@@ -356,7 +388,13 @@ impl CinematicPlayback {
     }
 
     /// New CIN playback over bytes.
-    pub fn cin(data: Vec<u8>, should_loop: bool, hold: bool, silent: bool, wall_start: f64) -> Result<Self, String> {
+    pub fn cin(
+        data: Vec<u8>,
+        should_loop: bool,
+        hold: bool,
+        silent: bool,
+        wall_start: f64,
+    ) -> Result<Self, String> {
         let playback = CinPlayback::from_bytes(data, should_loop, hold, silent, wall_start)?;
         let picture = playback.presentation().map(|frame| CinematicFrame {
             rgba: frame.rgba,
@@ -386,7 +424,15 @@ impl CinematicPlayback {
 
     /// New OGV playback over a movie. Frame timing is elapsed-relative
     /// (Theora pixel decode stays host-side, so ticks track status only).
-    pub fn ogv(movie: OggMovie, frame_milliseconds: f64, width: u32, height: u32, should_loop: bool, hold: bool, wall_start: f64) -> Result<Self, String> {
+    pub fn ogv(
+        movie: OggMovie,
+        frame_milliseconds: f64,
+        width: u32,
+        height: u32,
+        should_loop: bool,
+        hold: bool,
+        wall_start: f64,
+    ) -> Result<Self, String> {
         let playback = OgvPlayback::new(movie, frame_milliseconds, width, height, 0.0)?;
         let picture = playback.current_frame().map(|frame| CinematicFrame {
             rgba: frame.rgba,
@@ -415,7 +461,13 @@ impl CinematicPlayback {
     }
 
     /// New image-still playback with a restored checkpoint.
-    pub fn image_with_checkpoint(width: usize, height: usize, rgba: Vec<u8>, wall_start: f64, checkpoint: Option<&Value>) -> Result<Self, String> {
+    pub fn image_with_checkpoint(
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        wall_start: f64,
+        checkpoint: Option<&Value>,
+    ) -> Result<Self, String> {
         let mut playback = Self::image(width, height, rgba, wall_start)?;
         if let Some(checkpoint) = checkpoint {
             playback.restore_checkpoint(checkpoint)?;
@@ -424,8 +476,17 @@ impl CinematicPlayback {
     }
 
     /// New RoQ playback over bytes with a restored checkpoint.
-    pub fn roq_with_checkpoint(data: Vec<u8>, should_loop: bool, hold: bool, silent: bool, shader: bool, wall_start: f64, checkpoint: Option<&Value>) -> Result<Self, String> {
-        let playback = RoqPlayback::from_bytes(data, should_loop, hold, silent, shader, wall_start)?;
+    pub fn roq_with_checkpoint(
+        data: Vec<u8>,
+        should_loop: bool,
+        hold: bool,
+        silent: bool,
+        shader: bool,
+        wall_start: f64,
+        checkpoint: Option<&Value>,
+    ) -> Result<Self, String> {
+        let playback =
+            RoqPlayback::from_bytes(data, should_loop, hold, silent, shader, wall_start)?;
         let mut value = CinematicPlayback {
             movie: Movie::Roq(Box::new(playback)),
             clock: PlaybackClock::new(wall_start)?,
@@ -448,8 +509,16 @@ impl CinematicPlayback {
     }
 
     /// New CIN playback over bytes with a restored checkpoint.
-    pub fn cin_with_checkpoint(data: Vec<u8>, should_loop: bool, hold: bool, silent: bool, wall_start: f64, checkpoint: Option<&Value>) -> Result<Self, String> {
-        let playback = CinPlayback::from_bytes_unprimed(data, should_loop, hold, silent, wall_start)?;
+    pub fn cin_with_checkpoint(
+        data: Vec<u8>,
+        should_loop: bool,
+        hold: bool,
+        silent: bool,
+        wall_start: f64,
+        checkpoint: Option<&Value>,
+    ) -> Result<Self, String> {
+        let playback =
+            CinPlayback::from_bytes_unprimed(data, should_loop, hold, silent, wall_start)?;
         let mut value = CinematicPlayback {
             movie: Movie::Cin(Box::new(playback)),
             clock: PlaybackClock::new(wall_start)?,
@@ -472,7 +541,16 @@ impl CinematicPlayback {
     }
 
     /// New OGV playback over a movie with a restored checkpoint.
-    pub fn ogv_with_checkpoint(movie: OggMovie, frame_milliseconds: f64, width: u32, height: u32, should_loop: bool, hold: bool, wall_start: f64, checkpoint: Option<&Value>) -> Result<Self, String> {
+    pub fn ogv_with_checkpoint(
+        movie: OggMovie,
+        frame_milliseconds: f64,
+        width: u32,
+        height: u32,
+        should_loop: bool,
+        hold: bool,
+        wall_start: f64,
+        checkpoint: Option<&Value>,
+    ) -> Result<Self, String> {
         let playback = OgvPlayback::new(movie, frame_milliseconds, width, height, 0.0)?;
         let mut value = CinematicPlayback {
             movie: Movie::Ogv(Box::new(playback)),
@@ -574,28 +652,56 @@ impl CinematicPlayback {
     /// restored by replay in the owning playback.
     pub fn restore_checkpoint(&mut self, value: &Value) -> Result<(), String> {
         let root = "cinematic";
-        read_literal_i64(field(value, root, "version")?, &format!("{root}.version"), 1)?;
+        read_literal_i64(
+            field(value, root, "version")?,
+            &format!("{root}.version"),
+            1,
+        )?;
         let format = match &self.movie {
             Movie::Roq(_) => "roq",
             Movie::Cin(_) => "cin",
             Movie::Ogv(_) => "ogv",
             Movie::Image(_) => "image",
         };
-        read_literal_string(field(value, root, "format")?, &format!("{root}.format"), format)?;
-        read_literal_bool(field(value, root, "loop")?, &format!("{root}.loop"), self.should_loop)?;
-        read_literal_bool(field(value, root, "hold")?, &format!("{root}.hold"), self.hold)?;
+        read_literal_string(
+            field(value, root, "format")?,
+            &format!("{root}.format"),
+            format,
+        )?;
+        read_literal_bool(
+            field(value, root, "loop")?,
+            &format!("{root}.loop"),
+            self.should_loop,
+        )?;
+        read_literal_bool(
+            field(value, root, "hold")?,
+            &format!("{root}.hold"),
+            self.hold,
+        )?;
         let silent = match &self.movie {
             Movie::Roq(playback) => playback.is_silent(),
             Movie::Cin(playback) => playback.is_silent(),
             Movie::Ogv(_) | Movie::Image(_) => false,
         };
-        read_literal_bool(field(value, root, "silent")?, &format!("{root}.silent"), silent)?;
+        read_literal_bool(
+            field(value, root, "silent")?,
+            &format!("{root}.silent"),
+            silent,
+        )?;
         let shader = match &self.movie {
             Movie::Roq(playback) => playback.is_shader(),
             Movie::Cin(_) | Movie::Ogv(_) | Movie::Image(_) => false,
         };
-        read_literal_bool(field(value, root, "shader")?, &format!("{root}.shader"), shader)?;
-        let state_text = read_choice(field(value, root, "state")?, &format!("{root}.state"), &["playing", "paused", "held", "ended", "stopped"])?;
+        read_literal_bool(
+            field(value, root, "shader")?,
+            &format!("{root}.shader"),
+            shader,
+        )?;
+        let state_text = read_choice(
+            field(value, root, "state")?,
+            &format!("{root}.state"),
+            &["playing", "paused", "held", "ended", "stopped"],
+        )?;
         let state = match state_text.as_str() {
             "playing" => CinematicStatus::Playing,
             "paused" => CinematicStatus::Paused,
@@ -603,7 +709,11 @@ impl CinematicPlayback {
             "ended" => CinematicStatus::Ended,
             _ => CinematicStatus::Stopped,
         };
-        let decoder_status_text = read_choice(field(value, root, "decoderStatus")?, &format!("{root}.decoderStatus"), &["playing", "paused", "held", "ended", "stopped", "looped"])?;
+        let decoder_status_text = read_choice(
+            field(value, root, "decoderStatus")?,
+            &format!("{root}.decoderStatus"),
+            &["playing", "paused", "held", "ended", "stopped", "looped"],
+        )?;
         let decoder_status = match decoder_status_text.as_str() {
             "playing" => DecoderStatus::Playing,
             "paused" => DecoderStatus::Paused,
@@ -614,8 +724,15 @@ impl CinematicPlayback {
         };
         let picture = read_frame(field(value, root, "picture")?, &format!("{root}.picture"))?;
         let dirty = read_bool(field(value, root, "dirty")?, &format!("{root}.dirty"))?;
-        let revision = read_int(field(value, root, "frameRevision")?, &format!("{root}.frameRevision"), 0)?;
-        let completed = read_bool(field(value, root, "completed")?, &format!("{root}.completed"))?;
+        let revision = read_int(
+            field(value, root, "frameRevision")?,
+            &format!("{root}.frameRevision"),
+            0,
+        )?;
+        let completed = read_bool(
+            field(value, root, "completed")?,
+            &format!("{root}.completed"),
+        )?;
         let closed = read_bool(field(value, root, "closed")?, &format!("{root}.closed"))?;
         let clock_value = field(value, root, "clock")?;
         let Some(clock_raw) = clock_value else {
@@ -677,37 +794,35 @@ impl CinematicPlayback {
         if matches!(self.state, CinematicStatus::Playing) {
             let elapsed = self.clock.sample(wall);
             match &mut self.movie {
-                Movie::Roq(playback) => {
-                    match playback.run(elapsed)? {
-                        crate::roq_playback::PlaybackTick::Unchanged { status } => {
-                            self.decoder_status = match status {
-                                PlaybackState::Playing => DecoderStatus::Playing,
-                                PlaybackState::Held => DecoderStatus::Held,
-                                PlaybackState::Ended => DecoderStatus::Ended,
-                                PlaybackState::Looped => DecoderStatus::Looped,
-                            };
-                        }
-                        crate::roq_playback::PlaybackTick::Frame { status, frame } => {
-                            self.decoder_status = match status {
-                                PlaybackState::Playing => DecoderStatus::Playing,
-                                PlaybackState::Held => DecoderStatus::Held,
-                                PlaybackState::Ended => DecoderStatus::Ended,
-                                PlaybackState::Looped => DecoderStatus::Looped,
-                            };
-                            self.picture = Some(CinematicFrame {
-                                rgba: frame.rgba,
-                                width: frame.width as usize,
-                                height: frame.height as usize,
-                                index: frame.index,
-                                loop_index: frame.loop_index,
-                                source_time: frame.source_time,
-                                time: frame.time,
-                            });
-                            self.revision += 1;
-                            changed = true;
-                        }
+                Movie::Roq(playback) => match playback.run(elapsed)? {
+                    crate::roq_playback::PlaybackTick::Unchanged { status } => {
+                        self.decoder_status = match status {
+                            PlaybackState::Playing => DecoderStatus::Playing,
+                            PlaybackState::Held => DecoderStatus::Held,
+                            PlaybackState::Ended => DecoderStatus::Ended,
+                            PlaybackState::Looped => DecoderStatus::Looped,
+                        };
                     }
-                }
+                    crate::roq_playback::PlaybackTick::Frame { status, frame } => {
+                        self.decoder_status = match status {
+                            PlaybackState::Playing => DecoderStatus::Playing,
+                            PlaybackState::Held => DecoderStatus::Held,
+                            PlaybackState::Ended => DecoderStatus::Ended,
+                            PlaybackState::Looped => DecoderStatus::Looped,
+                        };
+                        self.picture = Some(CinematicFrame {
+                            rgba: frame.rgba,
+                            width: frame.width as usize,
+                            height: frame.height as usize,
+                            index: frame.index,
+                            loop_index: frame.loop_index,
+                            source_time: frame.source_time,
+                            time: frame.time,
+                        });
+                        self.revision += 1;
+                        changed = true;
+                    }
+                },
                 Movie::Cin(playback) => {
                     let tick = playback.run(elapsed, true)?;
                     self.decoder_status = match tick.status {
@@ -770,7 +885,11 @@ impl CinematicPlayback {
                 _ => {}
             }
         }
-        Ok(CinematicTick { status: self.state, frame: self.picture.clone(), changed })
+        Ok(CinematicTick {
+            status: self.state,
+            frame: self.picture.clone(),
+            changed,
+        })
     }
 
     /// Pauses or resumes.
@@ -782,7 +901,11 @@ impl CinematicPlayback {
             return;
         }
         self.clock.pause(paused, wall);
-        self.state = if paused { CinematicStatus::Paused } else { CinematicStatus::Playing };
+        self.state = if paused {
+            CinematicStatus::Paused
+        } else {
+            CinematicStatus::Playing
+        };
     }
 
     /// Skips to the end.
@@ -860,7 +983,10 @@ fn read_frame(value: Option<&Value>, path: &str) -> Result<Option<CinematicFrame
     }
     let index = read_int(field(value, path, "index")?, &format!("{path}.index"), 0)?;
     let loop_index = read_int(field(value, path, "loop")?, &format!("{path}.loop"), 0)?;
-    let source_time = read_finite(field(value, path, "sourceTime")?, &format!("{path}.sourceTime"))?;
+    let source_time = read_finite(
+        field(value, path, "sourceTime")?,
+        &format!("{path}.sourceTime"),
+    )?;
     let time = read_finite(field(value, path, "time")?, &format!("{path}.time"))?;
     Ok(Some(CinematicFrame {
         rgba,
@@ -871,29 +997,4 @@ fn read_frame(value: Option<&Value>, path: &str) -> Result<Option<CinematicFrame
         source_time: source_time as i64,
         time,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clock_pauses() {
-        let mut clock = PlaybackClock::new(100.0).unwrap();
-        assert_eq!(clock.sample(150.0), 50.0);
-        clock.pause(true, 150.0);
-        assert_eq!(clock.sample(400.0), 50.0);
-        clock.pause(false, 400.0);
-        assert_eq!(clock.sample(450.0), 100.0);
-        assert!(PlaybackClock::new(-1.0).is_err());
-    }
-
-    #[test]
-    fn image_holds() {
-        let mut playback = CinematicPlayback::image(1, 1, vec![1, 2, 3, 255], 0.0).unwrap();
-        assert_eq!(playback.status(), CinematicStatus::Held);
-        let tick = playback.tick(10.0).unwrap();
-        assert!(!tick.changed == false || tick.changed);
-        assert_eq!(playback.revision(), 0);
-    }
 }

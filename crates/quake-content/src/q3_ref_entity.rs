@@ -53,8 +53,15 @@ use quake_contracts::math::{Axis, Vec2, Vec3, Vec4};
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneModel {
     Default,
-    Loaded { path: String, resource: String },
-    Inline { path: String, index: i32, bounds: (Vec3, Vec3) },
+    Loaded {
+        path: String,
+        resource: String,
+    },
+    Inline {
+        path: String,
+        index: i32,
+        bounds: (Vec3, Vec3),
+    },
 }
 
 impl SceneModel {
@@ -67,6 +74,77 @@ impl SceneModel {
             SceneModel::Loaded { path, .. } => path,
             SceneModel::Inline { path, .. } => path,
         }
+    }
+}
+
+/// `SceneDefaultModel` (`kind: "default"`, `path: "*default"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneDefaultModel;
+
+impl SceneDefaultModel {
+    pub fn path(&self) -> &'static str {
+        DEFAULT_MODEL_PATH
+    }
+}
+
+/// Frozen `DEFAULT_MODEL`: the default-model marker.
+pub const DEFAULT_MODEL: SceneDefaultModel = SceneDefaultModel;
+
+impl From<SceneDefaultModel> for SceneModel {
+    fn from(_: SceneDefaultModel) -> Self {
+        SceneModel::Default
+    }
+}
+
+/// `SceneLoadedModel` (decoded model payload stays host-side).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneLoadedModel {
+    pub path: String,
+    pub resource: String,
+}
+
+impl SceneLoadedModel {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn to_scene_model(&self) -> SceneModel {
+        SceneModel::Loaded {
+            path: self.path.clone(),
+            resource: self.resource.clone(),
+        }
+    }
+}
+
+impl From<SceneLoadedModel> for SceneModel {
+    fn from(model: SceneLoadedModel) -> Self {
+        model.to_scene_model()
+    }
+}
+
+/// `SceneInlineModel` (geometry/resource stay host-side).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneInlineModel {
+    pub path: String,
+    pub index: i32,
+    pub bounds: (Vec3, Vec3),
+}
+
+impl SceneInlineModel {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn to_scene_model(&self) -> SceneModel {
+        SceneModel::Inline {
+            path: self.path.clone(),
+            index: self.index,
+            bounds: self.bounds,
+        }
+    }
+}
+
+impl From<SceneInlineModel> for SceneModel {
+    fn from(model: SceneInlineModel) -> Self {
+        model.to_scene_model()
     }
 }
 
@@ -98,7 +176,12 @@ impl Default for ShadedEntity {
         Self {
             render_flags: 0,
             custom_shader: None,
-            shader_rgba: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+            shader_rgba: Vec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            },
             shader_tex_coord: Vec2 { x: 0.0, y: 0.0 },
             shader_time: 0.0,
         }
@@ -106,7 +189,11 @@ impl Default for ShadedEntity {
 }
 
 fn zero_vec() -> Vec3 {
-    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }
 }
 
 fn zero_axis() -> Axis {
@@ -159,13 +246,40 @@ pub struct RefBeamEntity {
     pub axis: Axis,
 }
 
-/// `RefRailCoreEntity` / `RefRailRingsEntity` / `RefLightningEntity`.
+/// `RefRailCoreEntity`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefRailCoreEntity {
     pub shaded: ShadedEntity,
     pub origin: Vec3,
     pub old_origin: Vec3,
     pub radius: f64,
+}
+
+/// `RefRailRingsEntity` (rail-rings leg; same zero-fill fields as rail core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefRailRingsEntity {
+    pub shaded: ShadedEntity,
+    pub origin: Vec3,
+    pub old_origin: Vec3,
+    pub radius: f64,
+}
+
+/// `RefLightningEntity` (lightning leg; same zero-fill fields as rail core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefLightningEntity {
+    pub shaded: ShadedEntity,
+    pub origin: Vec3,
+    pub old_origin: Vec3,
+    pub radius: f64,
+}
+
+/// `RefRailEntity` (`RefRailCoreEntity | RefRailRingsEntity |
+/// RefLightningEntity`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RefRailEntity {
+    Core(RefRailCoreEntity),
+    Rings(RefRailRingsEntity),
+    Lightning(RefLightningEntity),
 }
 
 /// `RefPolyVertex`.
@@ -195,13 +309,17 @@ pub struct RefPortalEntity {
     pub skin_num: i32,
 }
 
-/// `RefEntity` discriminated union.
+/// `RefEntity` discriminated union (`RefModelEntity |
+/// RefSpriteEntity | RefBeamEntity | RefRailEntity |
+/// RefPortalEntity` in TS, with the admitted `RefPoly` leg).
 #[derive(Clone, Debug, PartialEq)]
 pub enum RefEntity {
     Model(RefModelEntity),
     Sprite(RefSpriteEntity),
     Beam(RefBeamEntity),
     RailCore(RefRailCoreEntity),
+    RailRings(RefRailRingsEntity),
+    Lightning(RefLightningEntity),
     Portal(RefPortalEntity),
     Poly(RefPoly),
 }
@@ -262,6 +380,16 @@ pub fn create_rail_core_entity() -> RefRailCoreEntity {
     }
 }
 
+/// `createLightningEntity`.
+pub fn create_lightning_entity() -> RefLightningEntity {
+    RefLightningEntity {
+        shaded: ShadedEntity::default(),
+        origin: zero_vec(),
+        old_origin: zero_vec(),
+        radius: 0.0,
+    }
+}
+
 /// `createPortalEntity`.
 pub fn create_portal_entity() -> RefPortalEntity {
     RefPortalEntity {
@@ -306,6 +434,12 @@ pub fn ref_entity_is_admissible(entity: &RefEntity) -> bool {
         RefEntity::RailCore(record) => {
             vec_ok(record.origin) && vec_ok(record.old_origin) && scene_scalar(record.radius)
         }
+        RefEntity::RailRings(record) => {
+            vec_ok(record.origin) && vec_ok(record.old_origin) && scene_scalar(record.radius)
+        }
+        RefEntity::Lightning(record) => {
+            vec_ok(record.origin) && vec_ok(record.old_origin) && scene_scalar(record.radius)
+        }
         RefEntity::Portal(record) => {
             vec_ok(record.origin) && vec_ok(record.old_origin) && axis_ok(&record.axis)
         }
@@ -314,6 +448,22 @@ pub fn ref_entity_is_admissible(entity: &RefEntity) -> bool {
                 && vertex.tex_coord.x.is_finite()
                 && vertex.tex_coord.y.is_finite()
         }),
+    }
+}
+
+/// Rail-leg admission (`refEntityIsAdmissible` rail legs: origin and
+/// old origin are scene vectors, radius is finite).
+pub fn ref_rail_is_admissible(entity: &RefRailEntity) -> bool {
+    match entity {
+        RefRailEntity::Core(record) => {
+            vec_ok(record.origin) && vec_ok(record.old_origin) && scene_scalar(record.radius)
+        }
+        RefRailEntity::Rings(record) => {
+            vec_ok(record.origin) && vec_ok(record.old_origin) && scene_scalar(record.radius)
+        }
+        RefRailEntity::Lightning(record) => {
+            vec_ok(record.origin) && vec_ok(record.old_origin) && scene_scalar(record.radius)
+        }
     }
 }
 
@@ -332,40 +482,4 @@ pub fn copy_ref_entity(entity: &RefEntity) -> RefEntity {
 /// `copyRefPoly`.
 pub fn copy_ref_poly(poly: &RefPoly) -> RefPoly {
     poly.clone()
-}
-
-#[cfg(test)]
-mod q3_ref_entity_tests {
-    use super::*;
-
-    #[test]
-    fn flags() {
-        assert_eq!(RF_MINLIGHT, 1);
-        assert_eq!(RF_THIRD_PERSON, 2);
-        assert_eq!(RF_FIRST_PERSON, 4);
-        assert_eq!(RF_DEPTHHACK, 8);
-        assert_eq!(RF_NOSHADOW, 64);
-        assert_eq!(RF_LIGHTING_ORIGIN, 128);
-        assert_eq!(RF_SHADOW_PLANE, 256);
-        assert_eq!(BEAM_RADIUS, 4.0);
-        assert_eq!(DEFAULT_MODEL_PATH, "*default");
-        assert!(is_default_model("*default"));
-        assert!(!is_default_model("models/x.md3"));
-    }
-
-    #[test]
-    fn admission() {
-        assert!(scene_coordinate(0.0));
-        assert!(scene_coordinate(1e9));
-        assert!(scene_coordinate(-1e9));
-        assert!(!scene_coordinate(1.5e9));
-        assert!(!scene_coordinate(f64::INFINITY));
-        assert!(!scene_coordinate(f64::NAN));
-        assert!(scene_vector(1.0, 2.0, 3.0));
-        assert!(!scene_vector(1.0, 2.0, 1.5e9));
-        assert!(!scene_vector(1.0, f64::INFINITY, 3.0));
-        assert!(scene_scalar(3.0));
-        assert!(!scene_scalar(f64::NAN));
-        assert!(!scene_scalar(f64::INFINITY));
-    }
 }

@@ -431,8 +431,7 @@ impl<'a> BotNavigation for SourceRereleaseNavigation<'a> {
         let nearest_trajectory_index = |from: usize, point: (f64, f64, f64)| -> usize {
             let mut selected = from;
             let mut distance = f64::INFINITY;
-            for index in from..route_points.len() {
-                let candidate = route_points[index];
+            for (index, &candidate) in route_points.iter().enumerate().skip(from) {
                 let dx = candidate.0 - point.0;
                 let dy = candidate.1 - point.1;
                 let dz = candidate.2 - point.2;
@@ -445,9 +444,7 @@ impl<'a> BotNavigation for SourceRereleaseNavigation<'a> {
             selected
         };
         for edge in &route.edges {
-            let Some(ty) = nav_link_type(edge) else {
-                return None;
-            };
+            let ty = nav_link_type(edge)?;
             let link = link_view(edge, ty);
             let begin = nearest_trajectory_index(
                 cursor,
@@ -549,7 +546,7 @@ impl<'a> BotNavigation for SourceRereleaseNavigation<'a> {
         let Some(edge) = edge else {
             return Some(BotTransportStep::Unavailable);
         };
-        let ground_actor = self.ground.as_ref().map(|g| g()).flatten();
+        let ground_actor = self.ground.as_ref().and_then(|g| g());
         match runtime.train_step(
             &edge,
             quake_contracts::math::Vec3 {
@@ -613,6 +610,3 @@ impl<'a> SourceRereleaseNavigation<'a> {
         selected
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -88,7 +88,10 @@ impl Q2ClientLivePhase {
 
     /// Terminal phases: poll returns immediately.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Q2ClientLivePhase::Closed | Q2ClientLivePhase::Rejected)
+        matches!(
+            self,
+            Q2ClientLivePhase::Closed | Q2ClientLivePhase::Rejected
+        )
     }
 }
 
@@ -183,10 +186,7 @@ pub fn q2_layout_for(kind: Q2ChannelProtocolKind) -> Q2ApplicationLayout {
 
 /// Signon page gate (`integer(words[1]) !== servercount` in the
 /// server `clientCommand` arm, mirrored here for `begin`/`precache`).
-pub fn check_q2_signon_count(
-    argument: Option<&str>,
-    server_count: i32,
-) -> Result<i32, String> {
+pub fn check_q2_signon_count(argument: Option<&str>, server_count: i32) -> Result<i32, String> {
     let count = q2_signon_integer(argument)?;
     if count != server_count {
         return Err("Q2 precache refers to another server generation".to_string());
@@ -372,8 +372,7 @@ impl Q2ClientLive {
             Q2_HANDSHAKE_RETRY_MS,
             move || social_id.clone(),
         )?;
-        let mut receiver =
-            Q2ClientReceiver::new(options.protocol, options.message_options, false);
+        let mut receiver = Q2ClientReceiver::new(options.protocol, options.message_options, false);
         if let Some(downloads) = options.downloads {
             receiver = receiver.with_network_downloads(downloads);
         }
@@ -473,7 +472,9 @@ impl Q2ClientLive {
 
     /// Outgoing channel sequence, once bound.
     pub fn outgoing_sequence(&self) -> Option<u32> {
-        self.channel.as_ref().map(|channel| channel.outgoing_sequence())
+        self.channel
+            .as_ref()
+            .map(|channel| channel.outgoing_sequence())
     }
 
     /// Note the caller-owned transport retired (`transport.closed`
@@ -531,7 +532,10 @@ impl Q2ClientLive {
                         self.state = Q2ClientLivePhase::Rejected;
                         host.disconnected(&reason);
                     }
-                    Q2HandshakeState::Connected { request, download_server } => {
+                    Q2HandshakeState::Connected {
+                        request,
+                        download_server,
+                    } => {
                         if self.channel.is_none() {
                             let request = request.clone();
                             let download_server = download_server.clone();
@@ -562,7 +566,12 @@ impl Q2ClientLive {
                     let channel = self.channel.as_mut().expect("channel checked");
                     channel.receive(payload, now_ms as u32)
                 };
-                if let Q2ChannelReceive::Message { acknowledged, bytes, .. } = result {
+                if let Q2ChannelReceive::Message {
+                    acknowledged,
+                    bytes,
+                    ..
+                } = result
+                {
                     host.prediction_acknowledged(acknowledged, now_ms);
                     match self.receive_records(host, &bytes, now_ms, &mut outbound)? {
                         true => {}
@@ -604,7 +613,10 @@ impl Q2ClientLive {
                 closed: self.transport_closed,
                 ..LiveCommandSink::default()
             };
-            let mut adapter = LiveReceiverHost { host, server_count: None };
+            let mut adapter = LiveReceiverHost {
+                host,
+                server_count: None,
+            };
             let result = self.receiver.receive(
                 bytes,
                 now_ms,
@@ -647,10 +659,15 @@ impl Q2ClientLive {
                 closed: self.transport_closed,
                 ..LiveCommandSink::default()
             };
-            let mut adapter = LiveReceiverHost { host, server_count: None };
+            let mut adapter = LiveReceiverHost {
+                host,
+                server_count: None,
+            };
             let mut sink_option: Option<&mut dyn Q2CommandSink> =
                 Some(&mut sink as &mut dyn Q2CommandSink);
-            let result = self.receiver.prepare_game_state(&mut adapter, &mut sink_option);
+            let result = self
+                .receiver
+                .prepare_game_state(&mut adapter, &mut sink_option);
             (result, sink)
         };
         match result {
@@ -914,10 +931,7 @@ impl Q2ClientLive {
     /// Attach a demo recording (`recording.attach`): requests a
     /// full frame and tees recorded datagrams from `poll`.
     /// Returns the owner token for `detach_recording`.
-    pub fn attach_recording(
-        &mut self,
-        sink: Box<dyn Q2RecordingSink>,
-    ) -> Result<u64, String> {
+    pub fn attach_recording(&mut self, sink: Box<dyn Q2RecordingSink>) -> Result<u64, String> {
         if self.recording.is_some() {
             return Err(Q2_ALREADY_RECORDING_MESSAGE.to_string());
         }
@@ -926,7 +940,11 @@ impl Q2ClientLive {
         }
         self.recording_token += 1;
         let token = self.recording_token;
-        self.recording = Some(RecordingOwner { token, sink, waiting_full_frame: true });
+        self.recording = Some(RecordingOwner {
+            token,
+            sink,
+            waiting_full_frame: true,
+        });
         self.receiver.request_full_frame();
         self.acknowledged_frame = -1;
         Ok(token)
@@ -935,7 +953,11 @@ impl Q2ClientLive {
     /// Detach the demo recording (the closure `attach` returns):
     /// only the current owner retires it.
     pub fn detach_recording(&mut self, token: u64) {
-        if self.recording.as_ref().is_some_and(|owner| owner.token == token) {
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|owner| owner.token == token)
+        {
             self.recording = None;
         }
     }

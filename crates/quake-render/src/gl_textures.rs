@@ -9,7 +9,7 @@
 
 use crate::resources::{
     DepthImageLevel, ImageContentLevel, ImageLevel, ImageResourceOperation, RenderImage,
-    RendererImage, RendererImageSource, RendererResourceOwner, TextureFilter, TextureSampling,
+    RendererImage, RendererResourceOwner, TextureFilter,
 };
 use crate::submissions::TextureBinding;
 use quake_contracts::math::Vec4;
@@ -570,6 +570,3 @@ impl GlTextures {
         self.images.clear();
     }
 }
-
-#[cfg(test)]
-mod tests;

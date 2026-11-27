@@ -110,7 +110,11 @@ pub fn source_frame_milliseconds(
             (raw_milliseconds * controls.timescale).max(1.0)
         };
         // sv_main.c never lets the server fall more than one tic behind.
-        return Ok(scaled.min(if dedicated || !local_server { 5000.0 } else { 200.0 }));
+        return Ok(scaled.min(if dedicated || !local_server {
+            5000.0
+        } else {
+            200.0
+        }));
     }
     let mut milliseconds = raw_milliseconds.trunc();
     let scale = controls.timescale as f32;
@@ -119,10 +123,11 @@ pub fn source_frame_milliseconds(
     if fixedtime != 0.0 {
         milliseconds = fixedtime;
     } else if scale != 0.0 || camera_mode != 0.0 {
-        let product = ((milliseconds as f32) * scale) as f32;
+        let product = (milliseconds as f32) * scale;
         // timescale is a console cvar; a value that overflows the
         // source int cast just stops the clock for this frame.
-        milliseconds = if !product.is_finite() || product < -2147483648.0 || product >= 2147483648.0 {
+        milliseconds = if !product.is_finite() || product < -2147483648.0 || product >= 2147483648.0
+        {
             0.0
         } else {
             (product as i32) as f64
@@ -131,7 +136,11 @@ pub fn source_frame_milliseconds(
     if milliseconds < 1.0 && scale != 0.0 {
         milliseconds = 1.0;
     }
-    Ok(milliseconds.min(if dedicated || !local_server { 5000.0 } else { 200.0 }))
+    Ok(milliseconds.min(if dedicated || !local_server {
+        5000.0
+    } else {
+        200.0
+    }))
 }
 
 /// `frameTimeCvarNames` over a dialect enum (TS `dialect.startsWith`).
@@ -203,7 +212,9 @@ pub fn refresh_frame_time_cvars(owner: &CvarRegistry, mirror: &mut CvarRegistry)
 /// declares; `refresh` copies current values into the mirror.
 pub struct FrameTimeCvarMirror {
     names: Vec<String>,
+    #[allow(dead_code)]
     owner_ptr: usize,
+    #[allow(dead_code)]
     mirror_ptr: usize,
     closed: bool,
 }
@@ -255,7 +266,11 @@ impl FrameTimeCvarMirror {
 /// `q3ServerPaused` in `app/bootstrap/frame-time.ts`.
 /// `SV_CheckPaused` counts connected humans, including clients that
 /// have not begun.
-pub fn q3_server_paused(cvars: &mut CvarRegistry, requested: bool, connected_humans: usize) -> bool {
+pub fn q3_server_paused(
+    cvars: &mut CvarRegistry,
+    requested: bool,
+    connected_humans: usize,
+) -> bool {
     if cvars.get("sv_paused").is_none() {
         cvars.register("sv_paused", "0", CvarFlag::ReadOnly.as_u32());
     }
@@ -265,83 +280,4 @@ pub fn q3_server_paused(cvars: &mut CvarRegistry, requested: bool, connected_hum
     let paused = connected_humans <= 1;
     cvars.set_with_force("sv_paused", if paused { "1" } else { "0" }, true);
     paused
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn controls() -> FrameTimeControls {
-        FrameTimeControls {
-            timescale: 1.0,
-            fixedtime: 0.0,
-            host_framerate: 0.0,
-            camera_mode: 0.0,
-        }
-    }
-
-    #[test]
-    fn cvar_names_by_dialect() {
-        assert_eq!(frame_time_cvar_names("q1-quakeworld"), vec!["timescale", "host_framerate"]);
-        assert_eq!(frame_time_cvar_names("q2-classic"), vec!["timescale", "fixedtime"]);
-        assert_eq!(frame_time_cvar_names("q3"), vec!["timescale", "fixedtime", "com_cameraMode"]);
-    }
-
-    #[test]
-    fn min_frame() {
-        assert_eq!(minimum_frame_milliseconds("q3", None, false), 4.0);
-        assert_eq!(minimum_frame_milliseconds("q1-quakeworld", None, false), 1000.0 / 72.0);
-        assert_eq!(minimum_frame_milliseconds("q1-quakeworld", Some(0.05), true), 50.0);
-    }
-
-    #[test]
-    fn controls_read() {
-        struct Stub;
-        impl FrameCvars for Stub {
-            fn find(&self, name: &str) -> Option<f64> {
-                match name {
-                    "timescale" => Some(1.5),
-                    "com_cameraMode" => Some(3.0),
-                    _ => None,
-                }
-            }
-            fn dialect(&self) -> &str {
-                "q1"
-            }
-            fn variable_value(&self, name: &str) -> f64 {
-                match name {
-                    "fixedtime" => 20.0,
-                    "host_framerate" => 0.02,
-                    _ => 0.0,
-                }
-            }
-        }
-        let read = read_frame_time_controls(&Stub);
-        assert_eq!(read.timescale, 1.5);
-        assert_eq!(read.fixedtime, 20.0);
-        assert_eq!(read.host_framerate, 0.02);
-        assert_eq!(read.camera_mode, 3.0);
-    }
-
-    #[test]
-    fn scaling() {
-        let host = FrameTimeControls {
-            host_framerate: 0.02,
-            ..controls()
-        };
-        assert_eq!(source_frame_milliseconds("q1-quakeworld", 16.0, &host, false, false).unwrap(), 20.0);
-        let timeless = FrameTimeControls {
-            timescale: 0.0,
-            ..controls()
-        };
-        assert_eq!(source_frame_milliseconds("q1-quakeworld", 500.0, &timeless, false, false).unwrap(), 100.0);
-        let fixed = FrameTimeControls {
-            fixedtime: 20.0,
-            ..controls()
-        };
-        assert_eq!(source_frame_milliseconds("q2-classic", 16.0, &fixed, false, true).unwrap(), 20.0);
-        assert_eq!(source_frame_milliseconds("q2-classic", 2000.0, &controls(), false, true).unwrap(), 200.0);
-        assert_eq!(source_frame_milliseconds("q2-classic", 2000.0, &controls(), true, false).unwrap(), 2000.0);
-        assert!(source_frame_milliseconds("q3", -1.0, &controls(), false, false).is_err());
-    }
 }

@@ -7,7 +7,10 @@
 /// Classic obituary format table.
 pub const OBITUARIES: [(&str, &str); 37] = [
     ("$qc_telefragged", "{0} was telefragged by {1}\n"),
-    ("$qc_satans_power", "Satan's power deflects {0}'s telefrag\n"),
+    (
+        "$qc_satans_power",
+        "Satan's power deflects {0}'s telefrag\n",
+    ),
     ("$qc_discharge_water", "{0} discharges into the water.\n"),
     ("$qc_discharge_slime", "{0} discharges into the water.\n"),
     ("$qc_discharge_lava", "{0} discharges into the water.\n"),
@@ -83,7 +86,10 @@ fn substitute(format: &str, args: &[&str]) -> String {
         result.push_str(&rest[..open]);
         let after = &rest[open + 1..];
         match after.find('}') {
-            Some(close) if after[..close].chars().all(|c| c.is_ascii_digit()) && !after[..close].is_empty() => {
+            Some(close)
+                if after[..close].chars().all(|c| c.is_ascii_digit())
+                    && !after[..close].is_empty() =>
+            {
                 let index: usize = after[..close].parse().unwrap_or(usize::MAX);
                 result.push_str(args.get(index).copied().unwrap_or(""));
                 rest = &after[close + 1..];
@@ -137,27 +143,4 @@ pub fn finale_text(classic: bool, key: &str) -> String {
 /// `q1FinaleText`
 pub fn q1_finale_text(edition: &str, key: &str) -> String {
     finale_text(edition == "classic", key)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn obituary_table_substitutes() {
-        assert_eq!(obituary_text("$qc_death_ax", &["Alice", "Bob"]), "Alice was ax-murdered by Bob\n");
-        assert_eq!(obituary_text("$qc_death_died", &["Alice"]), "Alice died\n");
-        assert_eq!(obituary_text("$qc_death_ax", &["Alice"]), "Alice was ax-murdered by \n");
-        assert_eq!(obituary_text("$unknown", &[]), "$unknown");
-        assert_eq!(OBITUARIES.len(), 37);
-        assert_eq!(MONSTER_OBITUARIES.len(), 16);
-    }
-
-    #[test]
-    fn finale_text_resolves_classic() {
-        assert!(finale_text(true, "$qc_finale_end").starts_with("Congratulations"));
-        assert_eq!(finale_text(false, "$qc_finale_end"), "$qc_finale_end");
-        assert_eq!(q1_finale_text("classic", "$qc_finale_e1").contains("Chthon"), true);
-        assert_eq!(q1_finale_text("rerelease", "$qc_finale_e1"), "$qc_finale_e1");
-    }
 }

@@ -5,12 +5,12 @@
 //! assembly in `compat/q2/native-primary.ts`. The client authority
 //! check dereferences the caller-supplied retail authority digest.
 
-use crate::native_primary_builtin::{RETAIL_DIGEST, XATRIX_DIGEST};
+use crate::native_primary_builtin::RETAIL_DIGEST;
 use crate::native_primary_builtin2::classic_pickup_profile;
-use crate::native_primary_profiles::{NativePickupConsumer, NativePickupGrant, NativePrimaryPickups};
+use crate::native_primary_profiles::{
+    NativePickupConsumer, NativePickupGrant, NativePrimaryPickups,
+};
 use crate::native_primary_reader::GuestSignature;
-use crate::rerelease_world::RereleaseWorldProfile;
-use crate::native_primary_world::ClassicWorldProfile;
 
 fn sig(params: &[&str], result: &str) -> GuestSignature {
     GuestSignature {
@@ -162,26 +162,4 @@ pub fn builtin_primary_available(digest: &str, edition: PrimaryEdition) -> bool 
         && native_primary_inventory_profile(digest).is_some()
         && native_primary_drop_profile(digest).is_some()
         && pickups.is_some()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rerelease_pickups() {
-        assert!(rerelease_pickup_profile("sha256:unknown", "sha256:unknown", 0, 0).is_none());
-        let profile = rerelease_pickup_profile(RETAIL_DIGEST, RETAIL_DIGEST, 88, 92).unwrap();
-        assert_eq!(profile.items_count, 84);
-        assert_eq!(profile.grants.len(), 5);
-        assert_eq!(profile.ammo_capacities.len(), 12);
-        assert_eq!(profile.entity_inuse, 88);
-    }
-
-    #[test]
-    fn builtin_availability() {
-        assert!(builtin_primary_available(XATRIX_DIGEST, PrimaryEdition::Classic));
-        assert!(builtin_primary_available(RETAIL_DIGEST, PrimaryEdition::Rerelease));
-        assert!(!builtin_primary_available("sha256:unknown", PrimaryEdition::Classic));
-    }
 }

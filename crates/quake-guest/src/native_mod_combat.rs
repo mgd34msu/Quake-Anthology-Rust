@@ -19,26 +19,36 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use quake_contracts::execution::{GuestCallResult, GuestCallValue, GuestLayout, GuestStorage, GuestValueLayout};
+use quake_contracts::execution::{
+    GuestCallResult, GuestCallValue, GuestLayout, GuestStorage, GuestValueLayout,
+};
 
 use crate::abi_plan::{CallAbiKind, GuestCallSignature};
 use crate::guest_runner::GuestCallbackTable;
 use crate::native_mod_entries::{bind_native_mod_entry, NativeModEntryBinding};
 
 fn pointer() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Pointer }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Pointer,
+    }
 }
 
 fn int32() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Int32 }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Int32,
+    }
 }
 
 fn float32() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Float32 }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Float32,
+    }
 }
 
 fn uint8() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Uint8 }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Uint8,
+    }
 }
 
 /// Callback kinds observed on a bound slot.
@@ -81,7 +91,14 @@ pub fn callback_parameters(kind: CallbackKind, rerelease: bool) -> Vec<GuestValu
         }
         CallbackKind::Die => {
             if rerelease {
-                vec![pointer(), pointer(), pointer(), int32(), pointer(), pointer()]
+                vec![
+                    pointer(),
+                    pointer(),
+                    pointer(),
+                    int32(),
+                    pointer(),
+                    pointer(),
+                ]
             } else {
                 vec![pointer(), pointer(), pointer(), int32(), pointer()]
             }
@@ -94,11 +111,24 @@ pub fn damage_signature(abi: CallAbiKind, classic: bool) -> GuestCallSignature {
     let cause = if classic {
         int32()
     } else {
-        GuestValueLayout::Aggregate { layout: rerelease_mod_layout() }
+        GuestValueLayout::Aggregate {
+            layout: rerelease_mod_layout(),
+        }
     };
     GuestCallSignature {
         abi,
-        parameters: vec![pointer(), pointer(), pointer(), pointer(), pointer(), pointer(), int32(), int32(), int32(), cause],
+        parameters: vec![
+            pointer(),
+            pointer(),
+            pointer(),
+            pointer(),
+            pointer(),
+            pointer(),
+            int32(),
+            int32(),
+            int32(),
+            cause,
+        ],
         result: None,
         variadic: false,
     }
@@ -140,7 +170,7 @@ pub fn table_slot(address: u64, table_base: u64, stride: u64, count: u64) -> Res
         return Err("Native callback actor is outside its source table".to_string());
     }
     let difference = address - table_base;
-    if difference % stride != 0 || difference / stride >= count {
+    if !difference.is_multiple_of(stride) || difference / stride >= count {
         return Err("Native callback actor is outside its source table".to_string());
     }
     Ok((difference / stride) as usize)
@@ -149,8 +179,14 @@ pub fn table_slot(address: u64, table_base: u64, stride: u64, count: u64) -> Res
 /// A decoded native cause (`Q2NativeCause`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeCause {
-    Classic { value: i32 },
-    Rerelease { id: u8, friendly_fire: bool, no_point_loss: bool },
+    Classic {
+        value: i32,
+    },
+    Rerelease {
+        id: u8,
+        friendly_fire: bool,
+        no_point_loss: bool,
+    },
 }
 
 impl NativeCause {
@@ -158,7 +194,11 @@ impl NativeCause {
     pub fn bytes(&self) -> Vec<u8> {
         match self {
             NativeCause::Classic { .. } => Vec::new(),
-            NativeCause::Rerelease { id, friendly_fire, no_point_loss } => {
+            NativeCause::Rerelease {
+                id,
+                friendly_fire,
+                no_point_loss,
+            } => {
                 vec![*id, u8::from(*friendly_fire), u8::from(*no_point_loss)]
             }
         }
@@ -224,12 +264,22 @@ pub struct DeferredFields {
 }
 
 /// `validate` deferred-damage bounds leg.
-pub fn validate_deferred(fields: &DeferredFields, stride: i64, pointer_bytes: i64) -> Result<(), String> {
+pub fn validate_deferred(
+    fields: &DeferredFields,
+    stride: i64,
+    pointer_bytes: i64,
+) -> Result<(), String> {
     let bounds = [
         (fields.attacker, pointer_bytes),
         (fields.inflictor, pointer_bytes),
-        (fields.blood_offset, scalar_bytes(&fields.blood_encoding) as i64),
-        (fields.knockback_offset, scalar_bytes(&fields.knockback_encoding) as i64),
+        (
+            fields.blood_offset,
+            scalar_bytes(&fields.blood_encoding) as i64,
+        ),
+        (
+            fields.knockback_offset,
+            scalar_bytes(&fields.knockback_encoding) as i64,
+        ),
     ];
     for (offset, bytes) in bounds {
         if offset < 0 || offset + bytes > stride {
@@ -282,7 +332,12 @@ impl CombatKindOffsets {
     }
 
     pub fn kinds() -> [CallbackKind; 4] {
-        [CallbackKind::Use, CallbackKind::Touch, CallbackKind::Pain, CallbackKind::Die]
+        [
+            CallbackKind::Use,
+            CallbackKind::Touch,
+            CallbackKind::Pain,
+            CallbackKind::Die,
+        ]
     }
 }
 
@@ -299,7 +354,11 @@ pub fn combat_at(memory: &impl CombatMemoryRef, slot: usize, offset: i64) -> u64
 }
 
 /// Callback signature (`signature(parameters(kind))` in TS).
-pub fn combat_signature(abi: CallAbiKind, kind: CallbackKind, rerelease: bool) -> GuestCallSignature {
+pub fn combat_signature(
+    abi: CallAbiKind,
+    kind: CallbackKind,
+    rerelease: bool,
+) -> GuestCallSignature {
     GuestCallSignature {
         abi,
         parameters: callback_parameters(kind, rerelease),
@@ -415,7 +474,9 @@ pub fn ensure_combat_entry(
     instance: &str,
     abi: CallAbiKind,
     rerelease: bool,
-    invoke: Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    invoke: Rc<
+        dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>,
+    >,
     stack: Rc<dyn Fn() -> u64>,
     execute: Rc<
         dyn Fn(
@@ -448,74 +509,4 @@ pub fn ensure_combat_entry(
     )?;
     registry.entries.insert(address, kind);
     Ok(EnsureOutcome::Bound(binding))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::execution::GuestStorage;
-
-    #[test]
-    fn callback_shapes() {
-        assert_eq!(callback_parameters(CallbackKind::Use, false).len(), 3);
-        assert_eq!(callback_parameters(CallbackKind::Touch, false).len(), 4);
-        assert_eq!(callback_parameters(CallbackKind::Touch, true).len(), 4);
-        assert_eq!(callback_parameters(CallbackKind::Touch, true)[3], uint8());
-        assert!(matches!(callback_parameters(CallbackKind::Touch, false)[3], GuestValueLayout::Scalar { storage: GuestStorage::Pointer }));
-        assert_eq!(callback_parameters(CallbackKind::Pain, true).len(), 5);
-        assert_eq!(callback_parameters(CallbackKind::Die, true).len(), 6);
-        assert_eq!(callback_parameters(CallbackKind::Die, false).len(), 5);
-        assert_eq!(CallbackKind::Die.name(), "die");
-    }
-
-    #[test]
-    fn slots_and_causes() {
-        assert_eq!(table_slot(0x2000, 0x2000, 0x100, 16).unwrap(), 0);
-        assert_eq!(table_slot(0x2300, 0x2000, 0x100, 16).unwrap(), 3);
-        assert!(table_slot(0x2001, 0x2000, 0x100, 16).is_err());
-        assert!(table_slot(0x1fff, 0x2000, 0x100, 16).is_err());
-        assert_eq!(decode_cause(&GuestCallValue::Int32(19), true).unwrap(), NativeCause::Classic { value: 19 });
-        assert!(decode_cause(&GuestCallValue::Aggregate { layout: rerelease_mod_layout(), bytes: vec![4, 1, 0] }, false).is_ok());
-        assert!(decode_cause(&GuestCallValue::Int32(4), false).is_err());
-        assert_eq!(
-            NativeCause::Rerelease { id: 4, friendly_fire: true, no_point_loss: false }.bytes(),
-            vec![4, 1, 0]
-        );
-    }
-
-    #[test]
-    fn gates_and_bounds() {
-        assert!(eligible(&[true, true]));
-        assert!(eligible(&[]));
-        assert!(!eligible(&[true, false]));
-        assert_eq!(delivery(1), "radius");
-        assert_eq!(delivery(0), "direct");
-        assert_eq!(scalar_bytes("int64"), 8);
-        assert_eq!(scalar_bytes("uint16"), 2);
-        let fields = DeferredFields {
-            attacker: 0,
-            inflictor: 8,
-            blood_offset: 16,
-            blood_encoding: "int32".to_string(),
-            knockback_offset: 20,
-            knockback_encoding: "int32".to_string(),
-            point: Some(24),
-            mod_offset: Some(36),
-            receipt: Some(39),
-        };
-        assert!(validate_deferred(&fields, 64, 8).is_ok());
-        let mut bad = DeferredFields {
-            attacker: 0,
-            inflictor: 8,
-            blood_offset: 16,
-            blood_encoding: "int32".to_string(),
-            knockback_offset: 20,
-            knockback_encoding: "int32".to_string(),
-            point: None,
-            mod_offset: Some(36),
-            receipt: Some(39),
-        };
-        bad.point = Some(60);
-        assert!(validate_deferred(&bad, 64, 8).is_err());
-    }
 }

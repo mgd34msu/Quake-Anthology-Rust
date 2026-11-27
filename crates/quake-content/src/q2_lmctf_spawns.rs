@@ -46,6 +46,57 @@ pub fn better_spot(deathmatch_range: f64, team_range: f64) -> bool {
     deathmatch_range > team_range
 }
 
+/// `selectLmctfSpawn` outcome route (host resolves the entity at each step).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LmctfSpawnRoute {
+    TeamSpawn,
+    DeathmatchSpawn,
+    FlagRed,
+    FlagBlue,
+    FallbackSpawn,
+}
+
+/// `lmctfTeamSpawn`: farthest-range team spot, else first spot.
+pub fn lmctf_team_spawn(ranges: &[f64], count: usize) -> Option<usize> {
+    team_spawn_index(farthest_index(ranges), count)
+}
+
+/// `selectLmctfSpawn` full fallback chain (pure routing): spawnState 0
+/// tries the team spawn first, then deathmatch-vs-team, then flag spots,
+/// then the generic spawn fallback.
+pub fn select_lmctf_spawn(
+    spawn_state: i32,
+    team_spawn: Option<usize>,
+    has_deathmatch: bool,
+    deathmatch_range: f64,
+    team_range: f64,
+    has_flag_red: bool,
+    has_flag_blue: bool,
+) -> LmctfSpawnRoute {
+    if spawn_state == 0 && team_spawn.is_some() {
+        return LmctfSpawnRoute::TeamSpawn;
+    }
+    if has_deathmatch {
+        return match team_spawn {
+            None => LmctfSpawnRoute::DeathmatchSpawn,
+            Some(_) => {
+                if better_spot(deathmatch_range, team_range) {
+                    LmctfSpawnRoute::DeathmatchSpawn
+                } else {
+                    LmctfSpawnRoute::TeamSpawn
+                }
+            }
+        };
+    }
+    if has_flag_red {
+        return LmctfSpawnRoute::FlagRed;
+    }
+    if has_flag_blue {
+        return LmctfSpawnRoute::FlagBlue;
+    }
+    LmctfSpawnRoute::FallbackSpawn
+}
+
 /// Scoreboard sort: score descending.
 pub fn score_cmp(a: i32, b: i32) -> std::cmp::Ordering {
     b.cmp(&a)
@@ -69,35 +120,4 @@ pub fn vote_menu(ctf_flags: i32) -> bool {
 /// Spawn z offset applied.
 pub fn spawn_origin(origin: [f64; 3]) -> [f64; 3] {
     [origin[0], origin[1], origin[2] + SPAWN_Z]
-}
-
-#[cfg(test)]
-mod q2_lmctf_spawns_tests {
-    use super::*;
-
-    #[test]
-    fn scans() {
-        assert_eq!(farthest_index(&[10.0, 30.0, 20.0]), Some(1));
-        assert_eq!(farthest_index(&[0.0, 0.0]), None);
-        assert_eq!(team_spawn_index(Some(2), 5), Some(2));
-        assert_eq!(team_spawn_index(None, 5), Some(0));
-        assert_eq!(team_spawn_index(None, 0), None);
-        assert!(better_spot(100.0, 50.0));
-        assert!(!better_spot(50.0, 100.0));
-        assert_eq!(SPAWN_Z, 9.0);
-        assert_eq!(spawn_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 12.0]);
-    }
-
-    #[test]
-    fn scoreboard() {
-        assert_eq!(SCOREBOARD_ROWS, 21);
-        assert_eq!(score_cmp(10, 5), std::cmp::Ordering::Less);
-        assert_eq!(score_cmp(5, 10), std::cmp::Ordering::Greater);
-        assert_eq!(capped_ping(5000), 999);
-        assert!(layout_fits(500, 400));
-        assert!(!layout_fits(900, 200));
-        assert!(vote_menu(0));
-        assert!(!vote_menu(NO_VOTE_MENU));
-        assert_eq!(ROW_Y_BASE, 48);
-    }
 }

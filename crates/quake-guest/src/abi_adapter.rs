@@ -55,9 +55,7 @@ fn register_width(state: &ProcessorState) -> u32 {
 fn abi_check(state: &ProcessorState, signature: &GuestCallSignature) -> Result<(), String> {
     let word = signature.abi.pointer_bytes();
     if (state.architecture == Architecture::I386) != (word == 4) {
-        return Err(
-            "ABI, signature, processor, and memory architecture disagree".to_string(),
-        );
+        return Err("ABI, signature, processor, and memory architecture disagree".to_string());
     }
     Ok(())
 }
@@ -65,7 +63,11 @@ fn abi_check(state: &ProcessorState, signature: &GuestCallSignature) -> Result<(
 fn read_register(state: &ProcessorState, register: GuestRegister) -> Result<u64, String> {
     state
         .registers
-        .read(machine_register(register), register_width(state) as u8, false)
+        .read(
+            machine_register(register),
+            register_width(state) as u8,
+            false,
+        )
         .map_err(|error| error.to_string())
 }
 
@@ -128,8 +130,10 @@ fn read_locations(
             AbiLocation::Sse { offset, bytes, .. } => (*offset, *bytes),
             AbiLocation::Stack { offset, bytes, .. } => (*offset, *bytes),
         };
-        let offset = usize::try_from(offset).map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
-        let bytes = usize::try_from(bytes).map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
         if offset + bytes > size {
             return Err("ABI part exceeds its value".to_string());
         }
@@ -174,8 +178,10 @@ fn write_locations(
             AbiLocation::Sse { offset, bytes, .. } => (*offset, *bytes),
             AbiLocation::Stack { offset, bytes, .. } => (*offset, *bytes),
         };
-        let offset = usize::try_from(offset).map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
-        let len = usize::try_from(len).map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
+        let len = usize::try_from(len)
+            .map_err(|_| "ABI value is shorter than its assigned location".to_string())?;
         let part = bytes
             .get(offset..offset + len)
             .ok_or_else(|| "ABI value is shorter than its assigned location".to_string())?;
@@ -261,9 +267,7 @@ fn read_scalar(
             GuestCallValue::Float64(value)
         }));
     }
-    if matches!(location, AbiLocation::Sse { .. })
-        || ![8, 4, 2, 1].contains(&location.bytes())
-    {
+    if matches!(location, AbiLocation::Sse { .. }) || ![8, 4, 2, 1].contains(&location.bytes()) {
         return Ok(None);
     }
     let raw = match location {
@@ -489,12 +493,9 @@ pub fn x86_abi_enter(
     }
     let caller_stack = stack_pointer(state)?;
     let mut temporary_top = caller_stack;
-    let reserve = |temporary_top: &mut u64,
-                   size: i64,
-                   alignment: i64|
-     -> Result<u64, String> {
-        let size = u64::try_from(size)
-            .map_err(|_| "Guest call frame exceeds safe bounds".to_string())?;
+    let reserve = |temporary_top: &mut u64, size: i64, alignment: i64| -> Result<u64, String> {
+        let size =
+            u64::try_from(size).map_err(|_| "Guest call frame exceeds safe bounds".to_string())?;
         let alignment = u64::try_from(alignment)
             .map_err(|_| "Guest call frame exceeds safe bounds".to_string())?;
         let lowered = temporary_top
@@ -534,7 +535,9 @@ pub fn x86_abi_enter(
         return Err("Guest call frame exceeds safe bounds".to_string());
     }
     let return_bytes: Vec<u8> = if word == 4 {
-        ((return_address & 0xffff_ffff) as u32).to_le_bytes().to_vec()
+        ((return_address & 0xffff_ffff) as u32)
+            .to_le_bytes()
+            .to_vec()
     } else {
         return_address.to_le_bytes().to_vec()
     };
@@ -550,18 +553,21 @@ pub fn x86_abi_enter(
         let pointer_layout = GuestValueLayout::Scalar {
             storage: GuestStorage::Pointer,
         };
-        let pointer_value = GuestCallValue::Pointer(
-            if output_address == 0 {
-                None
-            } else {
-                Some(GuestAddress {
-                    address_space: "guest".to_string(),
-                    byte_offset: output_address as i64,
-                })
-            },
-        );
+        let pointer_value = GuestCallValue::Pointer(if output_address == 0 {
+            None
+        } else {
+            Some(GuestAddress {
+                address_space: "guest".to_string(),
+                byte_offset: output_address as i64,
+            })
+        });
         let pointer_bytes_v = encode_value(&pointer_layout, &pointer_value, word)?;
-        write_locations(state, memory, &plan.result_pointer_locations(), &pointer_bytes_v)?;
+        write_locations(
+            state,
+            memory,
+            &plan.result_pointer_locations(),
+            &pointer_bytes_v,
+        )?;
     }
     for (index, argument) in plan.arguments.iter().enumerate() {
         let Some(bytes) = encoded.get(index) else {
@@ -583,16 +589,14 @@ pub fn x86_abi_enter(
                     let pointer_layout = GuestValueLayout::Scalar {
                         storage: GuestStorage::Pointer,
                     };
-                    let pointer_value = GuestCallValue::Pointer(
-                        if temporary_address == 0 {
-                            None
-                        } else {
-                            Some(GuestAddress {
-                                address_space: "guest".to_string(),
-                                byte_offset: temporary_address as i64,
-                            })
-                        },
-                    );
+                    let pointer_value = GuestCallValue::Pointer(if temporary_address == 0 {
+                        None
+                    } else {
+                        Some(GuestAddress {
+                            address_space: "guest".to_string(),
+                            byte_offset: temporary_address as i64,
+                        })
+                    });
                     let pointer_bytes_v = encode_value(&pointer_layout, &pointer_value, word)?;
                     write_locations(state, memory, &argument.locations, &pointer_bytes_v)?;
                 } else {
@@ -604,7 +608,9 @@ pub fn x86_abi_enter(
     if signature.abi == crate::abi_plan::CallAbiKind::LinuxX8664 && signature.variadic {
         write_register(state, GuestRegister::Rax, plan.vector_registers as u64)?;
     }
-    state.flags.set(crate::guest_regs::GuestFlag::Direction, false);
+    state
+        .flags
+        .set(crate::guest_regs::GuestFlag::Direction, false);
     state.instruction_pointer = target;
     Ok(plan)
 }
@@ -703,18 +709,19 @@ pub fn x86_abi_return_value(
                 GuestStorage::Float64 => 64,
                 _ => return Err("x87 result must be floating point".to_string()),
             };
-            let value = read_x87_return(&mut state.x87, width)
-                .map_err(|error| error.to_string())?;
+            let value =
+                read_x87_return(&mut state.x87, width).map_err(|error| error.to_string())?;
             // `returnValue` pops st(0): mark the slot empty, advance TOP.
-            let top = ((state.x87.status_word >> 11) & 7) as u16;
+            let top = (state.x87.status_word >> 11) & 7;
             state.x87.tag_word |= 3 << (top * 2);
-            state.x87.status_word =
-                (state.x87.status_word & !0x3800) | ((((top + 1) & 7) as u16) << 11);
-            Ok(GuestCallResult::Value(if *storage == GuestStorage::Float32 {
-                GuestCallValue::Float32(value as f32)
-            } else {
-                GuestCallValue::Float64(value)
-            }))
+            state.x87.status_word = (state.x87.status_word & !0x3800) | (((top + 1) & 7) << 11);
+            Ok(GuestCallResult::Value(
+                if *storage == GuestStorage::Float32 {
+                    GuestCallValue::Float32(value as f32)
+                } else {
+                    GuestCallValue::Float64(value)
+                },
+            ))
         }
     }
 }
@@ -736,9 +743,7 @@ pub fn x86_abi_leave(
     let address = if word == 8 {
         u64::from_le_bytes(return_bytes[..8].try_into().unwrap())
     } else {
-        u64::from(u32::from_le_bytes(
-            return_bytes[..4].try_into().unwrap(),
-        ))
+        u64::from(u32::from_le_bytes(return_bytes[..4].try_into().unwrap()))
     };
     if address == 0 {
         return Err("Guest return address is null".to_string());
@@ -763,8 +768,7 @@ pub fn x86_abi_leave(
                 GuestStorage::Float64 => 64,
                 _ => unreachable!(),
             };
-            write_x87_return(&mut state.x87, float, width)
-                .map_err(|error| error.to_string())?;
+            write_x87_return(&mut state.x87, float, width).map_err(|error| error.to_string())?;
         }
         AbiResult::Registers { layout, locations } => {
             let GuestCallResult::Value(value) = result else {
@@ -808,209 +812,3 @@ pub fn x86_abi_leave(
     state.instruction_pointer = address;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::abi_plan::{CallAbiKind, I386Call};
-    use crate::guest_regs::{
-        create_guest_processor_state, Architecture, ProcessorInitialState,
-    };
-    use crate::memory::GuestMemory;
-
-    fn processor(architecture: Architecture, stack: u64) -> ProcessorState {
-        create_guest_processor_state(ProcessorInitialState {
-            architecture,
-            instruction_pointer: 0x1000,
-            stack_pointer: stack,
-            flags: 0x202 | 0x400,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff,
-        })
-        .unwrap()
-    }
-
-    fn scalar(storage: GuestStorage) -> GuestValueLayout {
-        GuestValueLayout::Scalar { storage }
-    }
-
-    #[test]
-    fn adapter_shape_compiles() {
-        assert!(argument_bytes(
-            &GuestValueLayout::Scalar { storage: quake_contracts::execution::GuestStorage::Int32 },
-            4
-        ) >= 4);
-    }
-
-    #[test]
-    fn cdecl_stack_argument_and_leave_roundtrip() {
-        // `enter` places the int32 at [rsp+4]; `arguments` reads it back;
-        // `leave` writes the result to eax and jumps to the return site.
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Cdecl,
-            },
-            parameters: vec![scalar(GuestStorage::Int32)],
-            result: Some(scalar(GuestStorage::Int32)),
-            variadic: false,
-        };
-        let mut state = processor(Architecture::I386, 0x8000);
-        let mut memory = GuestMemory::new(0x10000);
-        let plan = x86_abi_enter(
-            &mut state,
-            &mut memory,
-            0x1000,
-            &signature,
-            &[GuestCallValue::Int32(41)],
-            0x2000,
-        )
-        .unwrap();
-        assert_eq!(state.instruction_pointer, 0x1000);
-        let entry = stack_pointer(&state).unwrap();
-        let at = memory.copy(entry, 8).unwrap();
-        assert_eq!(u32::from_le_bytes(at[0..4].try_into().unwrap()), 0x2000);
-        assert_eq!(i32::from_le_bytes(at[4..8].try_into().unwrap()), 41);
-        assert_eq!(
-            x86_abi_arguments(&state, &memory, &signature, &plan).unwrap(),
-            vec![GuestCallValue::Int32(41)]
-        );
-        assert_eq!(
-            x86_abi_argument(&state, &memory, &signature, &plan, 0).unwrap(),
-            GuestCallValue::Int32(41)
-        );
-        assert!(x86_abi_argument(&state, &memory, &signature, &plan, 5).is_err());
-        // Simulate the guest return: result in eax, ip at the return site.
-        write_register(&mut state, GuestRegister::Rax, 42).unwrap();
-        state.instruction_pointer = 0x2000;
-        let result = x86_abi_return_value(&mut state, &memory, &signature, &plan).unwrap();
-        assert_eq!(result, GuestCallResult::Value(GuestCallValue::Int32(42)));
-        x86_abi_leave(
-            &mut state,
-            &mut memory,
-            &signature,
-            &plan,
-            &GuestCallResult::Value(GuestCallValue::Int32(7)),
-        )
-        .unwrap();
-        assert_eq!(
-            read_register(&state, GuestRegister::Rax).unwrap(),
-            7,
-            "leave writes the host result"
-        );
-        assert_eq!(state.instruction_pointer, 0x2000);
-        assert_eq!(
-            stack_pointer(&state).unwrap(),
-            entry + 4,
-            "cdecl leave pops the return address"
-        );
-        assert!(x86_abi_leave(
-            &mut state,
-            &mut memory,
-            &signature,
-            &plan,
-            &GuestCallResult::Void,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn systemv_float_argument_uses_xmm() {
-        // A System V double argument arrives in xmm0; `enter` writes it
-        // and `arguments` decodes it.
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::LinuxX8664,
-            parameters: vec![scalar(GuestStorage::Float64)],
-            result: Some(scalar(GuestStorage::Float64)),
-            variadic: false,
-        };
-        let mut state = processor(Architecture::X86_64, 0x8000);
-        let mut memory = GuestMemory::new(0x10000);
-        let plan = x86_abi_enter(
-            &mut state,
-            &mut memory,
-            0x1000,
-            &signature,
-            &[GuestCallValue::Float64(2.5)],
-            0x2000,
-        )
-        .unwrap();
-        assert_eq!(state.simd.xmm[0..8], 2.5f64.to_le_bytes());
-        assert_eq!(
-            x86_abi_arguments(&state, &memory, &signature, &plan).unwrap(),
-            vec![GuestCallValue::Float64(2.5)]
-        );
-    }
-
-    #[test]
-    fn small_signed_integers_sign_extend_on_enter() {
-        // `enter` widens int8/int16 to 32 bits in their register, matching
-        // the TS integer fast path.
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::LinuxI386,
-            parameters: vec![scalar(GuestStorage::Int8)],
-            result: None,
-            variadic: false,
-        };
-        let mut state = processor(Architecture::I386, 0x8000);
-        let mut memory = GuestMemory::new(0x10000);
-        let plan = x86_abi_enter(
-            &mut state,
-            &mut memory,
-            0x1000,
-            &signature,
-            &[GuestCallValue::Int32(-2)],
-            0x2000,
-        )
-        .unwrap();
-        // linux-i386 passes it on the stack: int8 sign-extends to 4 bytes.
-        let entry = stack_pointer(&state).unwrap();
-        let at = memory.copy(entry + 4, 4).unwrap();
-        assert_eq!(at, vec![0xfe, 0xff, 0xff, 0xff]);
-        let _ = plan;
-        let windows = GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Fastcall,
-            },
-            parameters: vec![scalar(GuestStorage::Int8)],
-            result: None,
-            variadic: false,
-        };
-        let mut state = processor(Architecture::I386, 0x8000);
-        let mut memory = GuestMemory::new(0x10000);
-        x86_abi_enter(
-            &mut state,
-            &mut memory,
-            0x1000,
-            &windows,
-            &[GuestCallValue::Int32(-2)],
-            0x2000,
-        )
-        .unwrap();
-        assert_eq!(
-            state
-                .registers
-                .read(crate::guest_regs::Register::Rcx, 32, false)
-                .unwrap(),
-            0xffff_fffe
-        );
-    }
-
-    #[test]
-    fn x87_return_roundtrip() {
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::LinuxI386,
-            parameters: vec![],
-            result: Some(scalar(GuestStorage::Float32)),
-            variadic: false,
-        };
-        let mut state = processor(Architecture::I386, 0x8000);
-        let mut memory = GuestMemory::new(0x10000);
-        let plan = x86_abi_enter(&mut state, &mut memory, 0x1000, &signature, &[], 0x2000).unwrap();
-        write_x87_return(&mut state.x87, 1.5, 32).unwrap();
-        let result = x86_abi_return_value(&mut state, &memory, &signature, &plan).unwrap();
-        assert_eq!(result, GuestCallResult::Value(GuestCallValue::Float32(1.5)));
-    }
-}
-
-

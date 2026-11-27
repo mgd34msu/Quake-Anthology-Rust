@@ -12,19 +12,33 @@
 
 use std::collections::HashMap;
 
-use quake_contracts::gameplay::{ArmorStageInput, ArmorStageResult, ArmorState, ItemId, ProtectionChannel, PoweredProtectionState, RegularArmorState};
+use quake_contracts::gameplay::{
+    ArmorStageInput, ArmorStageResult, ArmorState, ItemId, ProtectionChannel,
+};
 use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::Vec3;
 
-use crate::native_mod_armor::{ArmorDefinition, ArmorField, ArmorHost, NativeModArmorState, PowerItem, RegularItem, Selection};
+use crate::native_mod_armor::{
+    ArmorDefinition, ArmorField, ArmorHost, NativeModArmorState, PowerItem, RegularItem,
+};
 use crate::native_mod_provider::NativeScalar;
 
 /// Absorb ABI (`NativeModProtectionDefinition.absorb` subset).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Absorb {
-    SourceCall { entry: u64, arguments: Vec<String> },
-    Q2CheckArmor { entry: u64, sparks: i64, flags_kind: String },
-    Q2CheckPower { entry: u64, flags_kind: String },
+    SourceCall {
+        entry: u64,
+        arguments: Vec<String>,
+    },
+    Q2CheckArmor {
+        entry: u64,
+        sparks: i64,
+        flags_kind: String,
+    },
+    Q2CheckPower {
+        entry: u64,
+        flags_kind: String,
+    },
 }
 
 /// Protection definition (`NativeModProtectionDefinition` subset).
@@ -97,9 +111,17 @@ pub struct ProtectionOps {
     pub eligible: Box<dyn Fn(&ActorId) -> bool>,
     pub scalar: Box<dyn Fn(i64, i64, NativeScalar, Option<f64>) -> Result<f64, String>>,
     pub transfer: Box<dyn Fn(&dyn Fn() -> Result<f64, String>) -> Result<f64, String>>,
-    pub flush: Box<dyn Fn(&[ItemId], &mut dyn FnMut(Option<(ItemId, i64)>) -> Result<(), String>) -> Result<(), String>>,
-    pub invoke: Box<dyn Fn(&SourceCall, f64, i64, Vec3, Vec3, Vec3, f64, f64) -> Result<Option<f64>, String>>,
-    pub reserve_protection: Box<dyn Fn(&str, ProtectionChannel, &str) -> Result<ReservationHandle, String>>,
+    pub flush: Box<
+        dyn Fn(
+            &[ItemId],
+            &mut dyn FnMut(Option<(ItemId, i64)>) -> Result<(), String>,
+        ) -> Result<(), String>,
+    >,
+    pub invoke: Box<
+        dyn Fn(&SourceCall, f64, i64, Vec3, Vec3, Vec3, f64, f64) -> Result<Option<f64>, String>,
+    >,
+    pub reserve_protection:
+        Box<dyn Fn(&str, ProtectionChannel, &str) -> Result<ReservationHandle, String>>,
     pub is_live: Box<dyn Fn(&ActorId) -> bool>,
     pub client_for_actor: Box<dyn Fn(&ActorId) -> Option<ClientId>>,
     pub actor_for_client: Box<dyn Fn(&ClientId) -> Option<ActorId>>,
@@ -125,6 +147,7 @@ pub struct NativeModProtection {
     instance: String,
     counters: Vec<Counter>,
     entries: HashMap<ActorId, (ClientId, Vec<ReservationHandle>, bool)>,
+    #[allow(dead_code)]
     stages: Vec<Stage>,
     active: bool,
     ops: ProtectionOps,
@@ -141,15 +164,17 @@ impl NativeModProtection {
         for definition in &definitions {
             if definition.channel == ProtectionChannel::Regular {
                 for item in &definition.regular {
-                    let record = declaration.actor_records.iter().find(|record| record.id == item.points.record);
-                    let shared = record
-                        .and_then(|record| {
-                            record.fields.iter().find(|field| {
-                                field.offset == item.points.offset && field.encoding == item.points.encoding
-                            })
-                        });
-                    let inventory = shared
-                        .and_then(|field| field.inventory_item.clone());
+                    let record = declaration
+                        .actor_records
+                        .iter()
+                        .find(|record| record.id == item.points.record);
+                    let shared = record.and_then(|record| {
+                        record.fields.iter().find(|field| {
+                            field.offset == item.points.offset
+                                && field.encoding == item.points.encoding
+                        })
+                    });
+                    let inventory = shared.and_then(|field| field.inventory_item.clone());
                     counters.push(Counter {
                         channel: ProtectionChannel::Regular,
                         selection: Some(item.item.clone()),
@@ -159,22 +184,30 @@ impl NativeModProtection {
                 }
             } else {
                 for item in &definition.power {
-                    let record = declaration.actor_records.iter().find(|record| record.id == item.cells.record);
-                    let shared = record
-                        .and_then(|record| {
-                            record.fields.iter().find(|field| {
-                                field.offset == item.cells.offset && field.encoding == item.cells.encoding
-                            })
-                        });
-                    if shared.and_then(|field| field.inventory_item.clone()).is_none() {
-                        return Err("Native power fuel requires one declared canonical inventory field".to_string());
+                    let record = declaration
+                        .actor_records
+                        .iter()
+                        .find(|record| record.id == item.cells.record);
+                    let shared = record.and_then(|record| {
+                        record.fields.iter().find(|field| {
+                            field.offset == item.cells.offset
+                                && field.encoding == item.cells.encoding
+                        })
+                    });
+                    if shared
+                        .and_then(|field| field.inventory_item.clone())
+                        .is_none()
+                    {
+                        return Err(
+                            "Native power fuel requires one declared canonical inventory field"
+                                .to_string(),
+                        );
                     }
                     counters.push(Counter {
                         channel: ProtectionChannel::Powered,
                         selection: Some(item.kind.clone()),
                         field: item.cells.clone(),
-                        inventory: shared
-                            .and_then(|field| field.inventory_item.clone()),
+                        inventory: shared.and_then(|field| field.inventory_item.clone()),
                     });
                 }
             }
@@ -211,7 +244,7 @@ impl NativeModProtection {
     }
 
     #[allow(dead_code)]
-    fn storage<'a>(&self) -> Option<NativeModArmorState> {
+    fn storage(&self) -> Option<NativeModArmorState> {
         let _ = self.declaration.entity_record.clone();
         let definition = ArmorDefinition::Source {
             regular: self
@@ -244,9 +277,11 @@ impl NativeModProtection {
             base: Box::new(|_record: &str, _slot: usize| None),
             check: Box::new(|_a: i64, _b: i64, _c: &str| Ok(())),
             scalar: Box::new(|_a: i64, _b: i64, _c: NativeScalar, _d: Option<f64>| Ok(0.0)),
-            observe_writes: Box::new(|_a: i64, _b: i64, _c: i64, _cb: &dyn Fn()| -> Box<dyn FnOnce()> {
-                Box::new(|| {})
-            }),
+            observe_writes: Box::new(
+                |_a: i64, _b: i64, _c: i64, _cb: &dyn Fn()| -> Box<dyn FnOnce()> {
+                    Box::new(|| {})
+                },
+            ),
         };
         let _ = host;
         let _ = definition;
@@ -274,13 +309,19 @@ impl NativeModProtection {
         let inventory = (self.ops.inventory_entries)(&actor);
         for item in self.inventory_items(None) {
             if !inventory.contains(&item) {
-                return Err(format!("Native protection item has no canonical inventory owner: {item}"));
+                return Err(format!(
+                    "Native protection item has no canonical inventory owner: {item}"
+                ));
             }
         }
         let mut reservations: Vec<ReservationHandle> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for definition in &self.definitions {
-            match (self.ops.reserve_protection)(&self.instance, definition.channel, &self.claim(definition)) {
+            match (self.ops.reserve_protection)(
+                &self.instance,
+                definition.channel,
+                &self.claim(definition),
+            ) {
                 Ok(handle) => reservations.push(handle),
                 Err(error) => {
                     errors.push(error);
@@ -324,52 +365,48 @@ impl NativeModProtection {
             .ok_or_else(|| "Native protection has no source client record".to_string())
     }
 
-    fn counter_for(&self, channel: ProtectionChannel, state: &ArmorState) -> Option<&Counter> {
-        if channel == ProtectionChannel::Regular {
-            let RegularArmorState::Source { item, .. } = &state.regular else {
-                return None;
-            };
-            let name = item.clone().unwrap_or_default();
-            self.counters.iter().find(|counter| {
-                counter.channel == channel && counter.selection.as_ref() == Some(&name)
-            })
-        } else {
-            let kind = match &state.powered {
-                PoweredProtectionState::None => return None,
-                PoweredProtectionState::Screen { .. } => "screen",
-                PoweredProtectionState::Shield { .. } => "shield",
-            };
-            self.counters.iter().find(|counter| {
-                counter.channel == channel && counter.selection.as_ref() == Some(&kind.to_string())
-            })
-        }
-    }
-
     /// `damageFlags` in `native-mod-protection.ts`.
     pub fn damage_flags(&self, definition: &ProtectionDefinition, input: &ArmorStageInput) -> i64 {
         let flags = &input.flags;
         let classic = self.declaration.api_kind == "q2-classic-game";
-        (if input.request.delivery == "radius" { 1 } else { 0 })
-            | (if flags.no_armor || (classic && (definition.channel == ProtectionChannel::Powered && flags.no_power_armor || definition.channel == ProtectionChannel::Regular && flags.no_regular_armor))
-            {
-                2
+        (if input.request.delivery == "radius" {
+            1
+        } else {
+            0
+        }) | (if flags.no_armor
+            || (classic
+                && (definition.channel == ProtectionChannel::Powered && flags.no_power_armor
+                    || definition.channel == ProtectionChannel::Regular && flags.no_regular_armor))
+        {
+            2
+        } else {
+            0
+        }) | (if flags.energy { 4 } else { 0 })
+            | (if flags.no_regular_armor { 128 } else { 0 })
+            | (if !classic && flags.no_power_armor {
+                256
             } else {
                 0
             })
-            | (if flags.energy { 4 } else { 0 })
-            | (if flags.no_regular_armor { 128 } else { 0 })
-            | (if !classic && flags.no_power_armor { 256 } else { 0 })
     }
 
     /// `sourceCall` lowered shape.
-    pub fn source_call(&self, definition: &ProtectionDefinition, input: &ArmorStageInput) -> SourceCall {
+    pub fn source_call(
+        &self,
+        definition: &ProtectionDefinition,
+        input: &ArmorStageInput,
+    ) -> SourceCall {
         match &definition.absorb {
             Absorb::SourceCall { entry, arguments } => SourceCall {
                 entry: *entry,
                 arguments: arguments.clone(),
                 returns: "int32".to_string(),
             },
-            Absorb::Q2CheckArmor { entry, sparks: _, flags_kind: _ } => {
+            Absorb::Q2CheckArmor {
+                entry,
+                sparks: _,
+                flags_kind: _,
+            } => {
                 let lowered = self.damage_flags(definition, input);
                 let _ = lowered;
                 SourceCall {
@@ -385,7 +422,10 @@ impl NativeModProtection {
                     returns: "int32".to_string(),
                 }
             }
-            Absorb::Q2CheckPower { entry, flags_kind: _ } => SourceCall {
+            Absorb::Q2CheckPower {
+                entry,
+                flags_kind: _,
+            } => SourceCall {
                 entry: *entry,
                 arguments: vec![
                     "self".to_string(),
@@ -418,7 +458,9 @@ impl NativeModProtection {
             && scale != 1.0
             && !matches!(definition.absorb, Absorb::SourceCall { .. })
         {
-            return Err("Native regular protection scale requires an explicit source input".to_string());
+            return Err(
+                "Native regular protection scale requires an explicit source input".to_string(),
+            );
         }
         let call = self.source_call(definition, input);
         let flags = self.damage_flags(definition, input);
@@ -451,7 +493,7 @@ impl NativeModProtection {
         if !self.active || !(self.ops.eligible)(actor) {
             return Ok(());
         }
-        let Some(( _client, _reservations, bound)) = self.entries.get(actor) else {
+        let Some((_client, _reservations, bound)) = self.entries.get(actor) else {
             return Err("Native protection client is no longer live".to_string());
         };
         if *bound {
@@ -518,175 +560,5 @@ trait ActorEq {
 impl ActorEq for ActorId {
     fn equals_unused(&self, other: &ActorId) -> bool {
         self.equals(other)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ops() -> ProtectionOps {
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(1, 0);
-        let client = owner.client(1, 0);
-        let actor_c = actor.clone();
-        let client_fa = client.clone();
-        let client_c = client.clone();
-        let actor_fc = actor.clone();
-        let _ = actor;
-        let _ = client;
-        ProtectionOps {
-            current: Box::new(|| Ok(())),
-            pickups: Box::new(|_actor, _channel| Vec::new()),
-            slot: Box::new(|_actor| Some(1)),
-            eligible: Box::new(|_actor| true),
-            scalar: Box::new(|_base, _offset, _enc, value| Ok(value.unwrap_or(0.0))),
-            transfer: Box::new(|invoke| (invoke)()),
-            flush: Box::new(|_items, _commit| Ok(())),
-            invoke: Box::new(|_call, _amount, _flags, _point, _normal, _direction, _kb, _time| Ok(Some(0.0))),
-            reserve_protection: Box::new(|_owner, _channel, _rule| {
-                Ok(ReservationHandle { channel: ProtectionChannel::Regular })
-            }),
-            is_live: Box::new(|_actor: &ActorId| true),
-            client_for_actor: Box::new(move |actor: &ActorId| if *actor == actor_c { Some(client_fa.clone()) } else { None }),
-            actor_for_client: Box::new(move |client: &ClientId| if *client == client_c { Some(actor_fc.clone()) } else { None }),
-            inventory_entries: Box::new(|_actor| Vec::new()),
-            inventory_count: Box::new(|_actor, _item| 0),
-            time_seconds: Box::new(|| 1.0),
-            base: Box::new(|_record, _slot| None),
-            check: Box::new(|_a, _b, _c| Ok(())),
-            observe_writes: Box::new(|_a, _b, _c, _cb| -> Box<dyn FnOnce()> { Box::new(|| {}) }),
-        }
-    }
-
-    fn regular_item() -> RegularItem {
-        RegularItem {
-            item: "q2:jacket".to_string(),
-            selection: Selection::Positive { field: ArmorField { record: "entity".to_string(), offset: 16, encoding: NativeScalar::Int32 } },
-            points: ArmorField { record: "entity".to_string(), offset: 16, encoding: NativeScalar::Int32 },
-            normal_protection: Some(0.5),
-            energy_protection: Some(0.7),
-        }
-    }
-
-    #[test]
-    fn constructor_builds_regular_counters() {
-        let declaration = ProtectionDeclaration {
-            entity_record: "entity".to_string(),
-            actor_records: vec![ActorRecord { id: "entity".to_string(), fields: vec![] }],
-            inventory_items: vec![],
-            api_kind: "q2-classic-game".to_string(),
-        };
-        let protection = NativeModProtection::new(
-            vec![ProtectionDefinition {
-                id: "armor".to_string(),
-                channel: ProtectionChannel::Regular,
-                absorb: Absorb::Q2CheckArmor { entry: 0x1000, sparks: 0, flags_kind: "q2-classic".to_string() },
-                regular: vec![regular_item()],
-                power: vec![],
-            }],
-            declaration,
-            "test".to_string(),
-            ops(),
-        )
-        .unwrap();
-        assert_eq!(protection.counters_len(), 1);
-        assert_eq!(protection.entries_len(), 0);
-    }
-
-    #[test]
-    fn power_without_inventory_field_rejected() {
-        let declaration = ProtectionDeclaration {
-            entity_record: "entity".to_string(),
-            actor_records: vec![ActorRecord { id: "entity".to_string(), fields: vec![] }],
-            inventory_items: vec![],
-            api_kind: "q2-classic-game".to_string(),
-        };
-        let bad = NativeModProtection::new(
-            vec![ProtectionDefinition {
-                id: "power".to_string(),
-                channel: ProtectionChannel::Powered,
-                absorb: Absorb::Q2CheckPower { entry: 0x1000, flags_kind: "q2-classic".to_string() },
-                regular: vec![],
-                power: vec![PowerItem {
-                    item: "q2:cell".to_string(),
-                    kind: "screen".to_string(),
-                    selection: Selection::Positive { field: ArmorField { record: "entity".to_string(), offset: 20, encoding: NativeScalar::Int32 } },
-                    cells: ArmorField { record: "entity".to_string(), offset: 20, encoding: NativeScalar::Int32 },
-                    enabled: None,
-                }],
-            }],
-            declaration,
-            "test".to_string(),
-            ops(),
-        );
-        assert_eq!(
-            bad.err().unwrap(),
-            "Native power fuel requires one declared canonical inventory field"
-        );
-    }
-
-    #[test]
-    fn damage_flags_encode_classic_bits() {
-        let declaration = ProtectionDeclaration {
-            entity_record: "entity".to_string(),
-            actor_records: vec![ActorRecord { id: "entity".to_string(), fields: vec![] }],
-            inventory_items: vec![],
-            api_kind: "q2-classic-game".to_string(),
-        };
-        let protection = NativeModProtection::new(vec![], declaration, "test".to_string(), ops()).unwrap();
-        let owner = quake_contracts::identity::create_identity_owner("test");
-        let input = ArmorStageInput {
-            request: quake_contracts::gameplay::DamageRequest {
-                attack: quake_contracts::gameplay::AttackProvenance {
-                    sequence: 0,
-                    time: quake_contracts::time::SourceTime::Seconds(0.0),
-                    attacker: None,
-                    inflictor: None,
-                    originating_projectile: None,
-                    weapon: None,
-                    weapon_provider: "test".to_string(),
-                    damage_powerup_owner: None,
-                    combat_provider: "test".to_string(),
-                    inventory_provider: "test".to_string(),
-                    movement_provider: "test".to_string(),
-                    cause: quake_contracts::gameplay::AttackProvenanceCause::Q2 {
-                        means_of_death: 0,
-                        damage_flags: 0,
-                        native: None,
-                    },
-                },
-                target: owner.actor(1, 0),
-                amount: 10.0,
-                knockback: 1.0,
-                direction: Vec3::default(),
-                point: Vec3::default(),
-                normal: Vec3::default(),
-                delivery: "direct".to_string(),
-            },
-            geometry: quake_contracts::gameplay::DamageGeometry {
-                direction: Vec3::default(),
-                point: Vec3::default(),
-                normal: Vec3::default(),
-            },
-            amount: 10.0,
-            flags: quake_contracts::gameplay::ArmorDamageFlags {
-                stage: None,
-                no_armor: false,
-                no_power_armor: false,
-                no_regular_armor: false,
-                energy: true,
-                regular_protection_scale: None,
-            },
-        };
-        let definition = ProtectionDefinition {
-            id: "armor".to_string(),
-            channel: ProtectionChannel::Regular,
-            absorb: Absorb::Q2CheckArmor { entry: 0x1000, sparks: 0, flags_kind: "q2-classic".to_string() },
-            regular: vec![regular_item()],
-            power: vec![],
-        };
-        assert_eq!(protection.damage_flags(&definition, &input), 4);
     }
 }

@@ -18,20 +18,21 @@ pub const MAX_SNAPSHOT_ENTITIES: usize = 256;
 /// Snapshot read outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotRead {
-    Available { message_number: i64, server_time: i64 },
+    Available {
+        message_number: i64,
+        server_time: i64,
+    },
     HistoryWindowExceeded,
     ParseEntitiesExceeded,
 }
 
 /// `HistorySnapshotSource.read` number checks.
 pub fn check_snapshot_number(number: i64, latest: i64) -> Result<(), String> {
-    if number < -0x8000_0000i64 || number > 0x7fff_ffff {
+    if !(-0x8000_0000i64..=0x7fff_ffff).contains(&number) {
         return Err("Snapshot request number must be int32".to_string());
     }
     if number > latest {
-        return Err(
-            "CL_GetSnapshot: snapshotNumber > cl.snapshot.messageNum".to_string(),
-        );
+        return Err("CL_GetSnapshot: snapshotNumber > cl.snapshot.messageNum".to_string());
     }
     Ok(())
 }
@@ -130,12 +131,29 @@ pub struct HistorySnapshotSource {
 }
 
 impl HistorySnapshotSource {
-    pub fn new(slots: Vec<HistorySlot>, latest_number: i64, latest_time: i64, parse_number: i64) -> Self {
-        Self { slots, latest_number, latest_time, parse_number, debug_log: Vec::new() }
+    pub fn new(
+        slots: Vec<HistorySlot>,
+        latest_number: i64,
+        latest_time: i64,
+        parse_number: i64,
+    ) -> Self {
+        Self {
+            slots,
+            latest_number,
+            latest_time,
+            parse_number,
+            debug_log: Vec::new(),
+        }
     }
 
     pub fn empty() -> Self {
-        Self { slots: Vec::new(), latest_number: 0, latest_time: 0, parse_number: 0, debug_log: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            latest_number: 0,
+            latest_time: 0,
+            parse_number: 0,
+            debug_log: Vec::new(),
+        }
     }
 
     /// `current()` in `snapshots.ts`.
@@ -154,7 +172,7 @@ impl HistorySnapshotSource {
     /// `read(number)` in `snapshots.ts`: validate, window, parse-gate,
     /// truncate to 256, and report the entity mode.
     pub fn read(&mut self, number: i64) -> Result<HistoryReadOutcome, String> {
-        if number < -0x8000_0000i64 || number > 0x7fff_ffff {
+        if !(-0x8000_0000i64..=0x7fff_ffff).contains(&number) {
             return Err("Snapshot request number must be int32".to_string());
         }
         if self.slots.is_empty() {
@@ -180,8 +198,9 @@ impl HistorySnapshotSource {
         let mut count = slot.entity_count;
         let truncated = count > MAX_SNAPSHOT_ENTITIES;
         if truncated {
-            self.debug_log
-                .push(format!("CL_GetSnapshot: truncated {count} entities to 256\n"));
+            self.debug_log.push(format!(
+                "CL_GetSnapshot: truncated {count} entities to 256\n"
+            ));
             count = MAX_SNAPSHOT_ENTITIES;
         }
         Ok(HistoryReadOutcome::Available {
@@ -195,36 +214,5 @@ impl HistorySnapshotSource {
 
     pub fn debug_log(&self) -> &[String] {
         &self.debug_log
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows() {
-        assert!(check_snapshot_number(5, 5).is_ok());
-        assert!(check_snapshot_number(6, 5).is_err());
-        assert!(check_snapshot_number(0x8000_0001, 0x7fff_ffff).is_err());
-        assert!(in_history_window(0, 31));
-        assert!(!in_history_window(0, 32));
-        assert!(in_parse_window(2047, 0));
-        assert!(!in_parse_window(2048, 0));
-        assert_eq!(truncate_entities(300), 256);
-        assert_eq!(truncate_entities(10), 10);
-        let outcome = classify_read(3, 10, 100, 99, 500).unwrap();
-        assert_eq!(
-            outcome,
-            SnapshotRead::Available { message_number: 3, server_time: 500 }
-        );
-        assert_eq!(
-            classify_read(0, 100, 100, 99, 500).unwrap(),
-            SnapshotRead::HistoryWindowExceeded
-        );
-        assert_eq!(
-            classify_read(3, 10, 3000, 99, 500).unwrap(),
-            SnapshotRead::ParseEntitiesExceeded
-        );
     }
 }

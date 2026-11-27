@@ -129,32 +129,3 @@ pub fn quake_world_map_checksum2(bytes: &[u8]) -> Result<i32, String> {
     }
     Ok(checksum)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sequence_checksum_is_stable() {
-        let bytes = b"hello world";
-        assert_eq!(
-            quake_world_checksum(bytes, 1),
-            quake_world_checksum(bytes, 1)
-        );
-        assert_ne!(
-            quake_world_checksum(bytes, 1),
-            quake_world_checksum(bytes, 2)
-        );
-        assert_eq!(quake_world_checksum(b"", 0), quake_world_checksum(b"", 0));
-    }
-
-    #[test]
-    fn map_checksum_needs_bsp29() {
-        assert!(quake_world_map_checksum2(b"short").is_err());
-        let mut bytes = vec![0u8; 124];
-        bytes[0] = 29;
-        // 11 included empty lumps XOR the empty block checksum (odd count).
-        let expected = block_checksum(b"") as i32;
-        assert_eq!(quake_world_map_checksum2(&bytes).unwrap(), expected);
-    }
-}

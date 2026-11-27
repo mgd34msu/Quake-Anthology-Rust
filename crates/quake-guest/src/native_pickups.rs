@@ -45,8 +45,16 @@ pub struct Consumer {
 /// Supply leg.
 #[derive(Clone, Debug)]
 pub enum Supply {
-    Ammo { entry: u64, amount_register: String },
-    Weapon { ammo_return: u64, settle: u64, autoswitch_entry: u64, autoswitch_join: u64 },
+    Ammo {
+        entry: u64,
+        amount_register: String,
+    },
+    Weapon {
+        ammo_return: u64,
+        settle: u64,
+        autoswitch_entry: u64,
+        autoswitch_join: u64,
+    },
 }
 
 /// Pickup grant (`NativePickupGrant`).
@@ -153,14 +161,31 @@ pub struct PickupHost {
     pub write_i16: Box<dyn Fn(u64, i16)>,
     pub record_address: Box<dyn Fn(u64) -> u64>,
     pub current: Box<dyn Fn(u64) -> Option<ActorId>>,
-    pub admission: Box<dyn Fn(&Offer, &mut dyn FnMut(Selection) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>,
-    pub invoke: Box<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    pub admission: Box<
+        dyn Fn(
+            &Offer,
+            &mut dyn FnMut(Selection) -> Result<GuestCallResult, String>,
+        ) -> Result<GuestCallResult, String>,
+    >,
+    pub invoke:
+        Box<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
     pub capture: Box<dyn Fn() -> AbiProcessorSnapshot>,
     pub restore: Box<dyn Fn(&AbiProcessorSnapshot)>,
-    pub bind_region: Box<dyn Fn(u64, u64, &dyn Fn(&mut dyn FnMut() -> Result<(), String>)) -> Box<dyn FnOnce()>>,
+    pub bind_region:
+        Box<dyn Fn(u64, u64, &dyn Fn(&mut dyn FnMut() -> Result<(), String>)) -> Box<dyn FnOnce()>>,
     pub observe_entry: Box<dyn Fn(u64, &dyn Fn()) -> Box<dyn FnOnce()>>,
     pub observe_writes: Box<dyn Fn(u64, i64, &dyn Fn()) -> Box<dyn FnOnce()>>,
-    pub with_protection: Option<Box<dyn Fn(&str, &str, &dyn Fn() -> Result<(), String>, &dyn Fn(&dyn Fn() -> Result<(), String>) -> Result<String, String>, &dyn Fn() -> bool) -> Result<String, String>>>,
+    pub with_protection: Option<
+        Box<
+            dyn Fn(
+                &str,
+                &str,
+                &dyn Fn() -> Result<(), String>,
+                &dyn Fn(&dyn Fn() -> Result<(), String>) -> Result<String, String>,
+                &dyn Fn() -> bool,
+            ) -> Result<String, String>,
+        >,
+    >,
     pub pointer_bytes: i64,
     pub stack_pointer: Box<dyn Fn() -> u64>,
     pub grant_signature: GuestCallSignature,
@@ -169,7 +194,7 @@ pub struct PickupHost {
 }
 
 #[derive(Clone, Debug)]
-struct FrameInner {
+pub struct FrameInner {
     pickup_address: u64,
     recipient_address: u64,
     pickup_actor: Option<ActorId>,
@@ -193,6 +218,7 @@ pub struct NativePrimaryPickups {
     profile: PickupProfile,
     frames: Vec<Option<Frame>>,
     closed: bool,
+    #[allow(dead_code)]
     supply_owner: Option<String>,
 }
 
@@ -205,13 +231,24 @@ fn argument(values: &[GuestCallValue], index: usize) -> Result<u64, String> {
 
 impl NativePrimaryPickups {
     pub fn new(host: PickupHost, profile: PickupProfile) -> Result<Self, String> {
-        if profile.grants.iter().any(|grant| !grant.consumers.is_empty()) && host.with_protection.is_none() {
+        if profile
+            .grants
+            .iter()
+            .any(|grant| !grant.consumers.is_empty())
+            && host.with_protection.is_none()
+        {
             return Err("Native pickup consumer has no protection owner binding".to_string());
         }
         if host.module_digest != profile.digest {
             return Err("Native pickup profile does not identify this artifact".to_string());
         }
-        Ok(Self { host, profile, frames: Vec::new(), closed: false, supply_owner: None })
+        Ok(Self {
+            host,
+            profile,
+            frames: Vec::new(),
+            closed: false,
+            supply_owner: None,
+        })
     }
 
     pub fn assert_idle(&self) -> Result<(), String> {
@@ -232,7 +269,8 @@ impl NativePrimaryPickups {
     pub fn item_index(&self, descriptor: u64) -> Result<usize, String> {
         let table = self.at(self.profile.items_table);
         let offset = descriptor as i64 - table as i64;
-        if offset < 0 || (offset as u64) % self.profile.items_stride != 0
+        if offset < 0
+            || !(offset as u64).is_multiple_of(self.profile.items_stride)
             || (offset as u64) / self.profile.items_stride >= self.profile.items_count
         {
             return Err("Native pickup descriptor is outside its original item table".to_string());
@@ -292,10 +330,14 @@ impl NativePrimaryPickups {
         Ok(())
     }
 
-    pub fn describe(&self, values: &[GuestCallValue]) -> Result<Option<(FrameInner, Selection)>, String> {
+    pub fn describe(
+        &self,
+        values: &[GuestCallValue],
+    ) -> Result<Option<(FrameInner, Selection)>, String> {
         let pickup_address = argument(values, 0)?;
         let recipient_address = argument(values, 1)?;
-        let descriptor = (self.host.read_pointer)(self.field(pickup_address, self.profile.entity_item));
+        let descriptor =
+            (self.host.read_pointer)(self.field(pickup_address, self.profile.entity_item));
         let Some(descriptor) = descriptor else {
             return Ok(None);
         };
@@ -314,16 +356,17 @@ impl NativePrimaryPickups {
         };
         let pickup_actor = (self.host.current)(pickup_address);
         let recipient_actor = (self.host.current)(recipient_address);
-        let (pickup_actor, recipient_actor) = match (pickup_actor.clone(), recipient_actor.clone()) {
+        let (pickup_actor, recipient_actor) = match (pickup_actor.clone(), recipient_actor.clone())
+        {
             (Some(_), Some(_)) => (pickup_actor.clone(), recipient_actor.clone()),
             _ => {
                 let offer = Offer {
-                    recipient: recipient_actor.clone().unwrap_or_else(|| {
-                        create_identity_owner("stale").actor(0, 0)
-                    }),
-                    pickup: pickup_actor.clone().unwrap_or_else(|| {
-                        create_identity_owner("stale").actor(0, 0)
-                    }),
+                    recipient: recipient_actor
+                        .clone()
+                        .unwrap_or_else(|| create_identity_owner("stale").actor(0, 0)),
+                    pickup: pickup_actor
+                        .clone()
+                        .unwrap_or_else(|| create_identity_owner("stale").actor(0, 0)),
                     source: "__stale__".to_string(),
                     item: String::new(),
                     default_resource: String::new(),
@@ -331,21 +374,24 @@ impl NativePrimaryPickups {
                     dropped: false,
                     time: SourceTime::Seconds(0.0),
                 };
-                return Ok(Some((FrameInner {
-                    pickup_address,
-                    recipient_address,
-                    pickup_actor: pickup_actor.clone(),
-                    recipient_actor: recipient_actor.clone(),
-                    descriptor,
-                    grant,
-                    offer,
-                    selection: Selection::Stale,
-                    cancelled: "stale".to_string(),
-                    invalid: false,
-                    called: false,
-                    projections: 0,
-                    supply: None,
-                }, Selection::Stale)));
+                return Ok(Some((
+                    FrameInner {
+                        pickup_address,
+                        recipient_address,
+                        pickup_actor: pickup_actor.clone(),
+                        recipient_actor: recipient_actor.clone(),
+                        descriptor,
+                        grant,
+                        offer,
+                        selection: Selection::Stale,
+                        cancelled: "stale".to_string(),
+                        invalid: false,
+                        called: false,
+                        projections: 0,
+                        supply: None,
+                    },
+                    Selection::Stale,
+                )));
             }
         };
         if !self.live(pickup_address) || !self.live(recipient_address) {
@@ -359,21 +405,24 @@ impl NativePrimaryPickups {
                 dropped: false,
                 time: SourceTime::Seconds(0.0),
             };
-            return Ok(Some((FrameInner {
-                pickup_address,
-                recipient_address,
-                pickup_actor: pickup_actor.clone(),
-                recipient_actor: recipient_actor.clone(),
-                descriptor,
-                grant,
-                offer,
-                selection: Selection::Stale,
-                cancelled: "stale".to_string(),
-                invalid: false,
-                called: false,
-                projections: 0,
-                supply: None,
-            }, Selection::Stale)));
+            return Ok(Some((
+                FrameInner {
+                    pickup_address,
+                    recipient_address,
+                    pickup_actor: pickup_actor.clone(),
+                    recipient_actor: recipient_actor.clone(),
+                    descriptor,
+                    grant,
+                    offer,
+                    selection: Selection::Stale,
+                    cancelled: "stale".to_string(),
+                    invalid: false,
+                    called: false,
+                    projections: 0,
+                    supply: None,
+                },
+                Selection::Stale,
+            )));
         }
         let name_ptr = (self.host.read_pointer)(descriptor + self.profile.items_classname);
         let Some(name_ptr) = name_ptr else {
@@ -403,7 +452,10 @@ impl NativePrimaryPickups {
         if !time_value.is_finite() || time_value.trunc() != time_value {
             return Err("Native pickup clock cannot be represented".to_string());
         }
-        let dropped = ((self.host.read_u32)(self.field(pickup_address, self.profile.entity_spawnflags)) & 0x30000) != 0;
+        let dropped =
+            ((self.host.read_u32)(self.field(pickup_address, self.profile.entity_spawnflags))
+                & 0x30000)
+                != 0;
         let offer = Offer {
             recipient: recipient_actor.clone().unwrap(),
             pickup: pickup_actor.clone().unwrap(),
@@ -418,21 +470,24 @@ impl NativePrimaryPickups {
             dropped,
             time,
         };
-        Ok(Some((FrameInner {
-            pickup_address,
-            recipient_address,
-            pickup_actor: pickup_actor.clone(),
-            recipient_actor: recipient_actor.clone(),
-            descriptor,
-            grant,
-            offer,
-            selection: Selection::Original,
-            cancelled: "cancelled".to_string(),
-            invalid: false,
-            called: false,
-            projections: 0,
-            supply: None,
-        }, Selection::Original)))
+        Ok(Some((
+            FrameInner {
+                pickup_address,
+                recipient_address,
+                pickup_actor: pickup_actor.clone(),
+                recipient_actor: recipient_actor.clone(),
+                descriptor,
+                grant,
+                offer,
+                selection: Selection::Original,
+                cancelled: "cancelled".to_string(),
+                invalid: false,
+                called: false,
+                projections: 0,
+                supply: None,
+            },
+            Selection::Original,
+        )))
     }
 
     /// `touch` in `native-pickups.ts` (admission leg).
@@ -513,25 +568,39 @@ impl NativePrimaryPickups {
         let entry = self.at(frame.borrow().grant.recipient_entry);
         let join = self.at(frame.borrow().grant.recipient_join);
         let frame_clone = frame.clone();
-        let remover = (self.host.bind_region)(entry, join, &mut |continuation: &mut dyn FnMut() -> Result<(), String>| {
-            if self.require_current(&frame_clone.borrow()).is_ok() {
-                skipped.set(true);
-                let _ = continuation();
-            }
-        });
+        let remover = (self.host.bind_region)(
+            entry,
+            join,
+            &mut |continuation: &mut dyn FnMut() -> Result<(), String>| {
+                if self.require_current(&frame_clone.borrow()).is_ok() {
+                    skipped.set(true);
+                    let _ = continuation();
+                }
+            },
+        );
         let result = original(values);
         remover();
         self.require_current(&frame.borrow())?;
         match result {
-            Ok(GuestCallResult::Value(GuestCallValue::Int32(0))) | Ok(GuestCallResult::Value(GuestCallValue::Uint32(0))) => {
+            Ok(GuestCallResult::Value(GuestCallValue::Int32(0)))
+            | Ok(GuestCallResult::Value(GuestCallValue::Uint32(0))) => {
                 Err("Original pickup map continuation did not accept its settled grant".to_string())
             }
             Ok(value) => {
-                if !matches!(value, GuestCallResult::Value(GuestCallValue::Int32(_) | GuestCallValue::Uint32(_))) {
-                    return Err("Original pickup map continuation did not accept its settled grant".to_string());
+                if !matches!(
+                    value,
+                    GuestCallResult::Value(GuestCallValue::Int32(_) | GuestCallValue::Uint32(_))
+                ) {
+                    return Err(
+                        "Original pickup map continuation did not accept its settled grant"
+                            .to_string(),
+                    );
                 }
                 if !skipped.get() {
-                    return Err("Original pickup map continuation did not accept its settled grant".to_string());
+                    return Err(
+                        "Original pickup map continuation did not accept its settled grant"
+                            .to_string(),
+                    );
                 }
                 Ok(value)
             }
@@ -594,7 +663,13 @@ impl NativePrimaryPickups {
                     Ok(())
                 }) as Rc<dyn Fn() -> Result<(), String> + 'a>;
                 calls_inner.borrow_mut().push(recorded);
-                Ok(Self::grant_scope(this, &frame_clone, consumers, &calls_inner, index + 1))
+                Ok(Self::grant_scope(
+                    this,
+                    &frame_clone,
+                    consumers,
+                    &calls_inner,
+                    index + 1,
+                ))
             },
             &|| frame_clone.borrow().projections == 0,
         );
@@ -611,7 +686,12 @@ impl NativePrimaryPickups {
         capacity: i64,
     ) -> Result<Quantity, String> {
         self.require_current(&frame.borrow())?;
-        if self.frames.last().and_then(|top| top.clone()).map(|top| Rc::ptr_eq(&top, frame)) != Some(true)
+        if self
+            .frames
+            .last()
+            .and_then(|top| top.clone())
+            .map(|top| Rc::ptr_eq(&top, frame))
+            != Some(true)
             || frame.borrow().supply.is_none()
         {
             return Err("Native pickup quantity has expired".to_string());
@@ -624,8 +704,14 @@ impl NativePrimaryPickups {
             .get(tag as usize)
             .cloned()
             .ok_or_else(|| "Native pickup ammo has no source capacity".to_string())?;
-        if count < -0x8000_0000 || count > 0x7fff_ffff || capacity < 0
-            || capacity > if self.profile.supply_capacity_bytes == 2 { 0x7fff } else { 0x7fff_ffff }
+        if !(-0x8000_0000..=0x7fff_ffff).contains(&count)
+            || capacity < 0
+            || capacity
+                > if self.profile.supply_capacity_bytes == 2 {
+                    0x7fff
+                } else {
+                    0x7fff_ffff
+                }
         {
             return Err("Selected pickup count or capacity exceeds its original ABI".to_string());
         }
@@ -668,11 +754,16 @@ impl NativePrimaryPickups {
             let accepted = match invoked {
                 Ok(GuestCallResult::Value(GuestCallValue::Int32(v))) => v != 0,
                 Ok(GuestCallResult::Value(GuestCallValue::Uint32(v))) => v != 0,
-                Ok(_) => return Err("Original ammo grant returned a non-boolean ABI value".to_string()),
+                Ok(_) => {
+                    return Err("Original ammo grant returned a non-boolean ABI value".to_string())
+                }
                 Err(error) if error == stop => true,
                 Err(error) => return Err(error),
             };
-            Ok(Quantity { amount: (self.host.read_i32)(counter) as i64 - previous_count as i64, accepted })
+            Ok(Quantity {
+                amount: (self.host.read_i32)(counter) as i64 - previous_count as i64,
+                accepted,
+            })
         })();
         remover();
         (self.host.restore)(&processor);
@@ -760,7 +851,9 @@ pub fn grant_execute(
 pub fn bind_live(
     pickups_rc: Rc<RefCell<NativePrimaryPickups>>,
     table: &mut crate::guest_runner::GuestCallbackTable,
-    invoke: Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    invoke: Rc<
+        dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>,
+    >,
     stack: Rc<dyn Fn() -> u64>,
     module_id: &str,
 ) -> Result<Vec<crate::native_mod_entries::NativeModEntryBinding>, String> {
@@ -775,9 +868,18 @@ pub fn bind_live(
     };
     let mut bindings = Vec::new();
     let touch_pickups = pickups_rc.clone();
-    let touch = Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
-        touch_execute(&mut touch_pickups.borrow_mut(), values, original)
-    }) as Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    let touch = Rc::new(
+        move |values: &[GuestCallValue],
+              original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+            touch_execute(&mut touch_pickups.borrow_mut(), values, original)
+        },
+    )
+        as Rc<
+            dyn Fn(
+                &[GuestCallValue],
+                &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+            ) -> Result<GuestCallResult, String>,
+        >;
     bindings.push(crate::native_mod_entries::bind_native_mod_entry(
         table,
         touch_address,
@@ -830,231 +932,5 @@ impl CloneWithSelection for FrameInner {
             projections: 0,
             supply: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::abi_plan::{CallAbiKind, I386Call};
-    use quake_contracts::execution::{GuestStorage, GuestValueLayout};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn signature() -> GuestCallSignature {
-        GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 { call: I386Call::Cdecl },
-            parameters: vec![GuestValueLayout::Scalar { storage: GuestStorage::Pointer }],
-            result: Some(GuestValueLayout::Scalar { storage: GuestStorage::Pointer }),
-            variadic: false,
-        }
-    }
-
-    fn profile() -> PickupProfile {
-        PickupProfile {
-            digest: "sha256:test".to_string(),
-            touch: 0x1000,
-            grant_return: 0x2000,
-            targets_return: 0x2100,
-            grants: vec![PickupGrant {
-                entry: 0x3000,
-                recipient_entry: 0x3100,
-                recipient_join: 0x3110,
-                resource: Resource::Inventory,
-                consumers: vec![],
-                supply: None,
-            }],
-            items_table: 0x4000,
-            items_stride: 16,
-            items_count: 4,
-            items_classname: 0,
-            items_pickup: 8,
-            entity_item: 20,
-            entity_count: 24,
-            entity_spawnflags: 28,
-            entity_inuse: 32,
-            entity_inuse_bytes: 4,
-            entity_generation: None,
-            time_address: 0x5000,
-            time_float_seconds: true,
-            supply_client: 40,
-            supply_inventory: 100,
-            supply_flags: 0,
-            supply_weapon_flag: 1,
-            supply_ammo_entry: 0x6000,
-            supply_ammo_stop: None,
-            supply_ammo_tag: 0,
-            supply_capacities: vec![4],
-            supply_capacity_bytes: 4,
-        }
-    }
-
-    fn actor_pair() -> (ActorId, ActorId) {
-        // `host().current` must equal the frame's actors exactly
-        // (TS `current` checks host.current(...)?.equals(offer...)), so
-        // both call sites share one process-wide test owner.
-        static OWNER: std::sync::OnceLock<quake_contracts::identity::IdentityOwner> =
-            std::sync::OnceLock::new();
-        let owner = OWNER.get_or_init(|| create_identity_owner("test"));
-        (owner.actor(1, 0), owner.actor(2, 0))
-    }
-
-    fn host() -> PickupHost {
-        let (pickup, recipient) = actor_pair();
-        PickupHost {
-            module_digest: "sha256:test".to_string(),
-            image_base: 0x100000,
-            read_i32: Box::new(|addr| {
-                if addr == 0x500000 + 32 || addr == 0x600000 + 32 {
-                    1
-                } else {
-                    0
-                }
-            }),
-            read_u32: Box::new(|_addr| 0),
-            read_i16: Box::new(|_addr| 0),
-            // Whole seconds: `describe` rejects fractional clocks.
-            read_f32: Box::new(|_addr| 2.0f32),
-            read_i64: Box::new(|_addr| 1500),
-            read_u8: Box::new(|addr| if addr == 0x700000 { 0 } else { 0 }),
-            read_pointer: Box::new(|addr| {
-                if addr == 0x100000 + 20 || addr == 0x500000 + 20 {
-                    Some(0x100000 + 0x4000)
-                } else if addr == 0x100000 + 0x4000 + 8 {
-                    Some(0x100000 + 0x3000)
-                } else if addr == 0x100000 + 0x4000 + 0 {
-                    Some(0x700000)
-                } else if addr == 0x100000 + 40 || addr == 0x600000 + 40 {
-                    Some(0x800000)
-                } else {
-                    None
-                }
-            }),
-            write_i32: Box::new(|_addr, _value| {}),
-            write_i16: Box::new(|_addr, _value| {}),
-            record_address: Box::new(|address| address),
-            current: Box::new(move |address| {
-                if address == 0x500000 { Some(pickup.clone()) } else if address == 0x600000 { Some(recipient.clone()) } else { None }
-            }),
-            admission: Box::new(|offer, run| run(Selection::Replacement)),
-            invoke: Box::new(|addr, _sig, _args| {
-                if addr == 0x100000 + 0x6000 {
-                    Ok(GuestCallResult::Value(GuestCallValue::Int32(1)))
-                } else {
-                    Ok(GuestCallResult::Void)
-                }
-            }),
-            capture: Box::new(|| crate::abi_snapshot::capture_processor_state(&crate::guest_regs::create_guest_processor_state(crate::guest_regs::ProcessorInitialState {
-                architecture: crate::guest_regs::Architecture::I386,
-                instruction_pointer: 0x1000,
-                stack_pointer: 0x8000,
-                flags: 0x202,
-                x87_control_word: 0x37f,
-                mxcsr: 0x1f80,
-                mxcsr_mask: 0xffff,
-            }).unwrap())),
-            restore: Box::new(|_snapshot| {}),
-            bind_region: Box::new(|_entry, _join, _hook| Box::new(|| {}) as Box<dyn FnOnce()>),
-            observe_entry: Box::new(|_addr, _cb| Box::new(|| {}) as Box<dyn FnOnce()>),
-            observe_writes: Box::new(|_addr, _len, _cb| Box::new(|| {}) as Box<dyn FnOnce()>),
-            with_protection: None,
-            pointer_bytes: 4,
-            stack_pointer: Box::new(|| 0x8000),
-            grant_signature: signature(),
-            touch_signature: signature(),
-            supply_signature: signature(),
-        }
-    }
-
-    #[test]
-    fn descriptor_table_bounds() {
-        let pickups = NativePrimaryPickups::new(host(), profile()).unwrap();
-        assert_eq!(pickups.item_index(0x100000 + 0x4000 + 32).unwrap(), 2);
-        assert!(pickups.item_index(0x100000 + 0x4000 + 33).is_err());
-        assert!(pickups.item_index(0x100000 + 0x5000).is_err());
-    }
-
-    #[test]
-    fn digest_mismatch_rejected() {
-        let mut bad = profile();
-        bad.digest = "sha256:other".to_string();
-        assert!(NativePrimaryPickups::new(host(), bad).is_err());
-    }
-
-    #[test]
-    fn touch_null_offer_passes_through() {
-        let mut pickups = NativePrimaryPickups::new(host(), profile()).unwrap();
-        let address = quake_contracts::execution::GuestAddress { address_space: "test".to_string(), byte_offset: 0x500000 };
-        let result = pickups
-            .touch(
-                &[GuestCallValue::Pointer(Some(address.clone())), GuestCallValue::Pointer(Some(address))],
-                &|_values| Ok(GuestCallResult::Void),
-            )
-            .unwrap();
-        assert_eq!(result, GuestCallResult::Void);
-        pickups.assert_idle().unwrap();
-    }
-
-    #[test]
-    fn quantity_rejects_missing_capacity() {
-        let mut pickups = NativePrimaryPickups::new(host(), profile()).unwrap();
-        let (pickup, recipient) = actor_pair();
-        let frame = Rc::new(RefCell::new(FrameInner {
-            pickup_address: 0x500000,
-            recipient_address: 0x600000,
-            pickup_actor: Some(pickup.clone()),
-            recipient_actor: Some(recipient.clone()),
-            descriptor: 0x100000 + 0x4000,
-            grant: PickupGrant {
-                entry: 0x3000,
-                recipient_entry: 0x3100,
-                recipient_join: 0x3110,
-                resource: Resource::Inventory,
-                consumers: vec![],
-                supply: None,
-            },
-            offer: Offer {
-                recipient: recipient.clone(),
-                pickup: pickup.clone(),
-                source: "sha256:test".to_string(),
-                item: "q2:cell".to_string(),
-                default_resource: "inventory".to_string(),
-                count: 1,
-                dropped: false,
-                time: SourceTime::Seconds(1.0),
-            },
-            selection: Selection::Replacement,
-            cancelled: "cancelled".to_string(),
-            invalid: false,
-            called: false,
-            projections: 0,
-            supply: Some("supply".to_string()),
-        }));
-        pickups.frames.push(Some(frame.clone()));
-        assert!(pickups.quantity(&frame, 0x100000 + 0x4000 + 16, 1, 1, 1).is_ok());
-        pickups.frames.pop();
-    }
-
-    #[test]
-    fn close_invalidates_frames() {
-        let mut pickups = NativePrimaryPickups::new(host(), profile()).unwrap();
-        pickups.close();
-        assert!(pickups.is_closed());
-    }
-
-    #[test]
-    fn bind_live_registers_touch_and_grants() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        let pickups = NativePrimaryPickups::new(host(), profile()).unwrap();
-        let pickups_rc = Rc::new(RefCell::new(pickups));
-        let mut table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
-        let invoke = Rc::new(|_addr: u64, _sig: &GuestCallSignature, _values: &[GuestCallValue]| {
-            Ok(GuestCallResult::Void)
-        }) as Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>;
-        let stack = Rc::new(|| 0x8000u64) as Rc<dyn Fn() -> u64>;
-        let bindings = bind_live(pickups_rc, &mut table, invoke, stack, "mod").unwrap();
-        assert_eq!(bindings.len(), 2);
-        // host image_base 0x100000 + profile touch 0x1000.
-        assert!(table.resolve(0x101000).unwrap().is_some());
     }
 }

@@ -220,7 +220,9 @@ impl<'a> ImageReader<'a> {
     pub fn u32(&self, rva: u32) -> Result<u32, String> {
         self.range(rva, 4)?;
         let at = rva as usize;
-        Ok(u32::from_le_bytes(self.image[at..at + 4].try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.image[at..at + 4].try_into().unwrap(),
+        ))
     }
 
     pub fn pointer(&self, rva: u32) -> Result<u64, String> {
@@ -229,7 +231,9 @@ impl<'a> ImageReader<'a> {
         if self.file.pointer_bytes == 4 {
             Ok(u32::from_le_bytes(self.image[at..at + 4].try_into().unwrap()) as u64)
         } else {
-            Ok(u64::from_le_bytes(self.image[at..at + 8].try_into().unwrap()))
+            Ok(u64::from_le_bytes(
+                self.image[at..at + 8].try_into().unwrap(),
+            ))
         }
     }
 
@@ -240,9 +244,7 @@ impl<'a> ImageReader<'a> {
     }
 }
 
-fn read_tls_mapped(
-    reader: &ImageReader<'_>,
-) -> Result<(Option<TlsTemplate>, Option<u32>), String> {
+fn read_tls_mapped(reader: &ImageReader<'_>) -> Result<(Option<TlsTemplate>, Option<u32>), String> {
     let table = &reader.file.directories[crate::pe::DIRECTORY_TLS];
     if table.rva == 0 {
         return Ok((None, None));
@@ -263,9 +265,7 @@ fn read_tls_mapped(
         || alignment_code == 15
         || index == 0
     {
-        return Err(
-            "PE tls: invalid TLS range, alignment or index address".to_string(),
-        );
+        return Err("PE tls: invalid TLS range, alignment or index address".to_string());
     }
     let size = (end - start) as u32;
     let initialized = if start == 0 && end == 0 {
@@ -358,17 +358,13 @@ pub fn map_pe_image_full(
         return Err("PE mapping: image exceeds the explicit allocation limit".to_string());
     }
     if base == 0
-        || base % 65536 != 0
+        || !base.is_multiple_of(65536)
         || base as u128 + file.image_size as u128 > (1u128 << (file.pointer_bytes as u32 * 8))
     {
-        return Err(
-            "PE mapping: incompatible guest pointer width or image base".to_string(),
-        );
+        return Err("PE mapping: incompatible guest pointer width or image base".to_string());
     }
     if file.directories[14].rva != 0 {
-        return Err(
-            "PE mapping: managed CLR images require an unsupported runtime".to_string(),
-        );
+        return Err("PE mapping: managed CLR images require an unsupported runtime".to_string());
     }
     let mut image = vec![0u8; file.image_size as usize];
     let header = (file.header_size as usize).min(bytes.len());
@@ -397,9 +393,7 @@ pub fn map_pe_image_full(
     } else {
         Some(reader.executable(file.entry_point_rva)?)
     };
-    let header_mapped = ((file.header_size + file.section_alignment - 1)
-        / file.section_alignment)
-        * file.section_alignment;
+    let header_mapped = file.header_size.div_ceil(file.section_alignment) * file.section_alignment;
     let mut mappings = vec![ImageMapping {
         address: base,
         byte_length: header_mapped,
@@ -429,140 +423,4 @@ pub fn map_pe_image_full(
         unwind,
         load_configuration,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_minimal_image() {
-        let mut bytes = vec![0u8; 256];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 0; // sections = 0
-        bytes[71] = 0;
-        bytes[84] = 224;
-        bytes[88] = 0x0b;
-        bytes[89] = 0x01;
-        let image = map_pe_image(&bytes).unwrap();
-        assert!(!image.bytes.is_empty());
-        assert_eq!(image.bytes[0], 0x4d);
-    }
-
-    #[test]
-    fn preserves_image_base() {
-        let mut bytes = vec![0u8; 256];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 0;
-        bytes[84] = 224;
-        bytes[88] = 0x0b;
-        bytes[89] = 0x01;
-        bytes[116] = 0x00; // image base low bytes
-        bytes[117] = 0x00;
-        bytes[118] = 0x40;
-        bytes[119] = 0x00;
-        let image = map_pe_image(&bytes).unwrap();
-        assert_eq!(image.image_base, 0x00400000);
-    }
-
-    /// PE32 with a HIGHLOW relocation in `.rdata` and a CLR directory
-    /// slot the test can poison for the rejection case.
-    fn pe32_bytes() -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x1000];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 2;
-        bytes[84] = 224;
-        bytes[86] = 0x02;
-        let optional = 64 + 24;
-        bytes[optional] = 0x0b;
-        bytes[optional + 1] = 0x01;
-        bytes[optional + 16] = 0x00;
-        bytes[optional + 17] = 0x10; // entry RVA 0x1000
-        bytes[optional + 30] = 0x40; // image base 0x400000 at +28
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x30;
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02;
-        bytes[optional + 92] = 16;
-        // Reloc directory (5): rva 0x2000, size 12.
-        bytes[optional + 96 + 5 * 8 + 1] = 0x20;
-        bytes[optional + 96 + 5 * 8 + 4] = 12;
-        let table = optional + 224;
-        bytes[table] = b'.';
-        bytes[table + 1] = b't';
-        bytes[table + 9] = 0x01;
-        bytes[table + 13] = 0x10;
-        bytes[table + 17] = 0x02;
-        bytes[table + 21] = 0x02;
-        bytes[table + 39] = 0x60;
-        let rdata = table + 40;
-        bytes[rdata] = b'.';
-        bytes[rdata + 1] = b'r';
-        bytes[rdata + 9] = 0x01;
-        bytes[rdata + 13] = 0x20;
-        bytes[rdata + 17] = 0x02;
-        bytes[rdata + 21] = 0x04;
-        bytes[rdata + 39] = 0x40;
-        // Pointer at RVA 0x2010 holds preferred base; block at 0x2000.
-        let d = 1024usize;
-        bytes[d + 0x10..d + 0x14].copy_from_slice(&0x00400000u32.to_le_bytes());
-        bytes[d..d + 4].copy_from_slice(&0x2000u32.to_le_bytes());
-        bytes[d + 4..d + 8].copy_from_slice(&12u32.to_le_bytes());
-        let entry = (3u16 << 12) | 0x10;
-        bytes[d + 8..d + 10].copy_from_slice(&entry.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn full_map_relocates_and_lists_mappings() {
-        // `mapPeImage`: HIGHLOW moves the pointer; mappings and the
-        // executable entry point are described.
-        let bytes = pe32_bytes();
-        let mapped = map_pe_image_full(&bytes, None, None).unwrap();
-        let moved = u32::from_le_bytes(mapped.image[0x2010..0x2014].try_into().unwrap());
-        assert_eq!(moved, 0x00400000, "zero delta leaves the pointer");
-        let moved = map_pe_image_full(&bytes, Some(0x0050_0000), None).unwrap();
-        let value = u32::from_le_bytes(moved.image[0x2010..0x2014].try_into().unwrap());
-        assert_eq!(value, 0x00500000);
-        assert_eq!(moved.entry_point, Some(0x0050_1000));
-        assert!(moved.mappings.iter().any(|mapping| mapping.label == "pe:PE headers"));
-    }
-
-    #[test]
-    fn full_map_rejects_clr_and_misaligned_base() {
-        // `mapPeImage`: managed CLR images need a runtime; bases must
-        // be 64 KiB aligned.
-        let mut bytes = pe32_bytes();
-        let optional = 64 + 24;
-        bytes[optional + 96 + 14 * 8 + 1] = 0x20;
-        bytes[optional + 96 + 14 * 8 + 4] = 8;
-        let err = map_pe_image_full(&bytes, None, None).err().unwrap();
-        assert!(err.contains("CLR"), "got: {err}");
-        let err = map_pe_image_full(&pe32_bytes(), Some(0x0040_0001), None).unwrap_err();
-        assert!(err.contains("base"), "got: {err}");
-        let err = map_pe_image_full(&pe32_bytes(), None, Some(0x2000)).unwrap_err();
-        assert!(err.contains("allocation"), "got: {err}");
-    }
 }

@@ -57,9 +57,7 @@ pub fn source_script_order(
     let mut product = source.to_string();
     loop {
         if owners.contains(&product) {
-            return Err(format!(
-                "Cyclic configuration source dependency: {source}"
-            ));
+            return Err(format!("Cyclic configuration source dependency: {source}"));
         }
         owners.push(product.clone());
         match base_of.get(&product) {
@@ -67,21 +65,26 @@ pub fn source_script_order(
             _ => break,
         }
     }
-    Ok(source_script_order_for_owners(&owners, mounts, default_order))
+    Ok(source_script_order_for_owners(
+        &owners,
+        mounts,
+        default_order,
+    ))
 }
 
 /// Owner chain over the live catalog (TS `catalog.product` walk in
 /// `sourceScriptReader`): owners are canonical product ids, an unknown
 /// source or base propagates the catalog lookup error, and a repeated
 /// product is the cyclic-dependency error naming the original source.
-pub fn source_script_owners(catalog: &SyncInstalledCatalog, source: &str) -> Result<Vec<String>, String> {
+pub fn source_script_owners(
+    catalog: &SyncInstalledCatalog,
+    source: &str,
+) -> Result<Vec<String>, String> {
     let mut owners: Vec<String> = Vec::new();
     let mut product = catalog.product(source)?;
     loop {
         if owners.contains(&product.id) {
-            return Err(format!(
-                "Cyclic configuration source dependency: {source}"
-            ));
+            return Err(format!("Cyclic configuration source dependency: {source}"));
         }
         owners.push(product.id.clone());
         match &product.base_product {
@@ -94,7 +97,11 @@ pub fn source_script_owners(catalog: &SyncInstalledCatalog, source: &str) -> Res
 
 /// Ordered mount ids for an owner chain (the `primary`/`ordered`
 /// computation in TS `sourceScriptReader`).
-pub fn source_script_order_for_owners(owners: &[String], mounts: &[ScriptMount], default_order: &[String]) -> Vec<String> {
+pub fn source_script_order_for_owners(
+    owners: &[String],
+    mounts: &[ScriptMount],
+    default_order: &[String],
+) -> Vec<String> {
     let by_mount: HashMap<&str, &ScriptMount> = mounts
         .iter()
         .map(|mount| (mount.id.as_str(), mount))
@@ -104,7 +111,11 @@ pub fn source_script_order_for_owners(owners: &[String], mounts: &[ScriptMount],
         .flat_map(|owner| {
             default_order
                 .iter()
-                .filter(|id| by_mount.get(id.as_str()).is_some_and(|m| m.content == *owner))
+                .filter(|id| {
+                    by_mount
+                        .get(id.as_str())
+                        .is_some_and(|m| m.content == *owner)
+                })
                 .cloned()
         })
         .collect();
@@ -131,7 +142,10 @@ fn hex_bytes(text: &str) -> String {
 /// `createMountPlanId("configuration",
 /// Buffer.from(`${mounts.plan.id}/${source}`).toString("hex"))`).
 pub fn source_script_plan_id(mounts_plan_id: &str, source: &str) -> String {
-    create_mount_plan_id("configuration", &hex_bytes(&format!("{mounts_plan_id}/{source}")))
+    create_mount_plan_id(
+        "configuration",
+        &hex_bytes(&format!("{mounts_plan_id}/{source}")),
+    )
 }
 
 /// The borrowed-reader plan `sourceScriptReader` builds: plan identity,
@@ -252,9 +266,14 @@ pub struct ConsoleScriptEntry {
 /// retain the chain pass it through this type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsoleOrigin {
-    LocalSeat { seat_index: u32 },
+    LocalSeat {
+        seat_index: u32,
+    },
     RemoteClient,
-    Script { name: String, caller: Box<ConsoleOrigin> },
+    Script {
+        name: String,
+        caller: Box<ConsoleOrigin>,
+    },
     Other,
 }
 
@@ -304,7 +323,9 @@ pub fn legacy_config_path(sources: &LegacyConsoleConfigSources) -> Option<PathBu
 /// root's file wins, otherwise the newest by mtime among game roots
 /// (strictly greater replaces, so the first root wins ties). Path
 /// resolution and `stat` failures propagate, as in TS.
-pub fn legacy_config_path_checked(sources: &LegacyConsoleConfigSources) -> Result<Option<PathBuf>, String> {
+pub fn legacy_config_path_checked(
+    sources: &LegacyConsoleConfigSources,
+) -> Result<Option<PathBuf>, String> {
     if let Some(shared) = find_content_path(&sources.shared_root, "config.cfg", true)? {
         let meta = std::fs::metadata(&shared).map_err(|e| e.to_string())?;
         if meta.is_file() {
@@ -321,7 +342,10 @@ pub fn legacy_config_path_checked(sources: &LegacyConsoleConfigSources) -> Resul
             continue;
         }
         let modified = meta.modified().map_err(|e| e.to_string())?;
-        if newest.as_ref().is_none_or(|(_, current)| modified > *current) {
+        if newest
+            .as_ref()
+            .is_none_or(|(_, current)| modified > *current)
+        {
             newest = Some((path, modified));
         }
     }
@@ -491,7 +515,10 @@ impl ConsoleScriptFiles {
     }
 
     /// Mounted-resource opener (`mountedResource` option in TS).
-    pub fn with_mounted_resource(mut self, mounted_resource: Option<Box<dyn Fn(&str) -> Option<OpenedResource>>>) -> Self {
+    pub fn with_mounted_resource(
+        mut self,
+        mounted_resource: Option<Box<dyn Fn(&str) -> Option<OpenedResource>>>,
+    ) -> Self {
         self.mounted_resource = mounted_resource;
         self
     }
@@ -520,7 +547,10 @@ impl ConsoleScriptFiles {
 
     /// Mounted-retire hook (`retireMounted` constructor argument in TS),
     /// run once by the first [`ConsoleScriptFiles::close`].
-    pub fn with_retire_mounted(mut self, retire_mounted: Option<Box<dyn FnOnce() -> Result<(), String>>>) -> Self {
+    pub fn with_retire_mounted(
+        mut self,
+        retire_mounted: Option<Box<dyn FnOnce() -> Result<(), String>>>,
+    ) -> Self {
         self.retire_mounted = retire_mounted;
         self
     }
@@ -552,8 +582,14 @@ impl ConsoleScriptFiles {
 
     /// Settings layers for writes (`get layers` in TS).
     pub fn layers_mut(&mut self) -> Option<&mut GameLayers> {
-        if self.native_config.as_ref().is_some_and(|native| native.layers.is_some()) {
-            self.native_config.as_mut().and_then(|native| native.layers.as_mut())
+        if self
+            .native_config
+            .as_ref()
+            .is_some_and(|native| native.layers.is_some())
+        {
+            self.native_config
+                .as_mut()
+                .and_then(|native| native.layers.as_mut())
         } else {
             self.mixed_layers.as_mut()
         }
@@ -606,10 +642,7 @@ impl ConsoleScriptFiles {
             for name in config_names(&seat_root)? {
                 entries.insert(
                     name.to_lowercase(),
-                    ConsoleScriptEntry {
-                        name,
-                        kind: "seat",
-                    },
+                    ConsoleScriptEntry { name, kind: "seat" },
                 );
             }
         }
@@ -640,8 +673,8 @@ impl ConsoleScriptFiles {
     /// Read mounted bytes for a script (`readMountedScript` in TS).
     pub fn read_mounted_script(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
         self.acquire_read()?;
-        let result = (self.mounted_script.as_deref().or(self.mounted.as_deref()))
-            .map(|read| read(name));
+        let result =
+            (self.mounted_script.as_deref().or(self.mounted.as_deref())).map(|read| read(name));
         self.release_read();
         Ok(result.flatten())
     }
@@ -677,7 +710,11 @@ impl ConsoleScriptFiles {
 
     /// Open a mounted resource (`openMounted` in TS): `None` when no
     /// opener is configured or the path does not resolve (TS `null`).
-    pub fn open_mounted(&mut self, path: &str, origin: ConsoleOrigin) -> Result<Option<OpenedResource>, String> {
+    pub fn open_mounted(
+        &mut self,
+        path: &str,
+        origin: ConsoleOrigin,
+    ) -> Result<Option<OpenedResource>, String> {
         self.acquire_read()?;
         let result = if origin.is_remote_client() {
             Err("Remote clients cannot open local mounted files".to_string())

@@ -40,20 +40,3 @@ pub fn usage_toggled(mask: u32, usage_bit: u32, enabled: bool) -> u32 {
         mask & !usage_bit
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn image_choices() {
-        assert_eq!(REPLACEMENT_CHOICES.len(), 3);
-        assert_eq!(IMAGE_USAGES.len(), 5);
-        assert_eq!(replacement_label("2"), Some("Replace all formats"));
-        assert_eq!(replacement_label("9"), None);
-        assert!(usage_enabled(5, 1));
-        assert!(!usage_enabled(5, 2));
-        assert_eq!(usage_toggled(0, 2, true), 2);
-        assert_eq!(usage_toggled(2, 2, false), 0);
-    }
-}

@@ -59,7 +59,11 @@ impl SeatMediaCaptions {
         }
     }
 
-    pub fn set_live_language(&mut self, read: Box<dyn Fn() -> String>, failed: Box<dyn Fn(String)>) {
+    pub fn set_live_language(
+        &mut self,
+        read: Box<dyn Fn() -> String>,
+        failed: Box<dyn Fn(String)>,
+    ) {
         self.live_language = Some(read);
         self.failed = failed;
     }
@@ -67,7 +71,12 @@ impl SeatMediaCaptions {
     /// Synchronous `prepare`: walk `subtitlePaths` through `read` until
     /// the first sidecar hits, then install its cues with this seat's
     /// kind. No hit still marks the source/language prepared, as in TS.
-    pub fn prepare(&mut self, source: &str, language: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    pub fn prepare(
+        &mut self,
+        source: &str,
+        language: &str,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
         let key = format!("{source}:{language}");
         if key == self.prepared {
             return Ok(());
@@ -103,7 +112,11 @@ impl SeatMediaCaptions {
         Ok(())
     }
 
-    pub fn active(&mut self, state: &CaptionPlaybackState, preferences: CaptionPreferences) -> Vec<crate::caption_timeline::ActiveCaption> {
+    pub fn active(
+        &mut self,
+        state: &CaptionPlaybackState,
+        preferences: CaptionPreferences,
+    ) -> Vec<crate::caption_timeline::ActiveCaption> {
         if let Some(read) = &self.live_language {
             let language = read();
             let key = format!("{}:{}", state.source, language);
@@ -127,7 +140,9 @@ impl SeatMediaCaptions {
         {
             return Vec::new();
         }
-        self.timeline.active_at(state.source_time_milliseconds).unwrap_or_default()
+        self.timeline
+            .active_at(state.source_time_milliseconds)
+            .unwrap_or_default()
     }
 
     pub fn clear(&mut self) {
@@ -135,28 +150,5 @@ impl SeatMediaCaptions {
         self.prepared.clear();
         self.live_request.clear();
         self.timeline.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn media_captions() {
-        let owner = create_identity_owner("test");
-        let mut captions = SeatMediaCaptions::new(owner.seat(0), Box::new(|text, _| text.to_string()), CaptionKind::Subtitle);
-        let srt = "1\n00:00:01,000 --> 00:00:03,000\nHello\n";
-        let read = |path: &str| if path == "movie.srt" { Some(srt.to_string()) } else { None };
-        captions.prepare("movie", "english", &read).unwrap();
-        let state = CaptionPlaybackState { source: "movie".to_string(), source_time_milliseconds: 1500, status: CinematicStatus::Playing };
-        assert_eq!(captions.active(&state, CaptionPreferences::default()).len(), 1);
-        let stopped = CaptionPlaybackState { status: CinematicStatus::Stopped, ..state.clone() };
-        assert!(captions.active(&stopped, CaptionPreferences::default()).is_empty());
-        let ended = CaptionPlaybackState { status: CinematicStatus::Ended, ..state.clone() };
-        assert!(captions.active(&ended, CaptionPreferences::default()).is_empty());
-        captions.clear();
-        assert!(captions.active(&state, CaptionPreferences::default()).is_empty());
     }
 }

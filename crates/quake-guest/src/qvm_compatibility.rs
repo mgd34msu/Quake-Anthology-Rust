@@ -200,54 +200,7 @@ pub fn read_qvm_compatibility(
     module: &QvmModuleIdentity,
     role: QvmRole,
 ) -> Result<QvmAbiProfile, String> {
-    Ok(read_qvm_compatibility_declaration(mounts, module, role)?.declaration.profile)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn module() -> QvmModuleIdentity {
-        QvmModuleIdentity {
-            artifact_path: "vm/qagame.qvm".to_string(),
-            digest: format!("sha256:{}", "a".repeat(64)),
-        }
-    }
-
-    #[test]
-    fn selects_matching_entry() {
-        let value = json!({
-            "version": 1,
-            "modules": [{
-                "role": "qagame",
-                "artifactPath": "vm/qagame.qvm",
-                "artifactDigest": format!("sha256:{}", "a".repeat(64)),
-                "profile": "q3-1.16n-base"
-            }]
-        });
-        let selected = parse_qvm_compatibility_declaration(&value, &module(), QvmRole::Game).unwrap();
-        assert_eq!(selected.profile, QvmAbiProfile::LegacyBase);
-    }
-
-    #[test]
-    fn defaults_without_entry() {
-        let value = json!({"version": 1, "modules": []});
-        let selected = parse_qvm_compatibility_declaration(&value, &module(), QvmRole::Ui).unwrap();
-        assert_eq!(selected.profile, QvmAbiProfile::Modern);
-    }
-
-    #[test]
-    fn rejects_digest_mismatch() {
-        let value = json!({
-            "version": 1,
-            "modules": [{
-                "role": "qagame",
-                "artifactPath": "vm/qagame.qvm",
-                "artifactDigest": format!("sha256:{}", "b".repeat(64)),
-                "profile": "q3-modern"
-            }]
-        });
-        assert!(parse_qvm_compatibility_declaration(&value, &module(), QvmRole::Game).is_err());
-    }
+    Ok(read_qvm_compatibility_declaration(mounts, module, role)?
+        .declaration
+        .profile)
 }

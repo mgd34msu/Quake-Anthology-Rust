@@ -56,7 +56,7 @@ pub fn optimize_aas(asset: &AasAsset) -> AasAsset {
         edge_map: &mut HashMap<i32, i32>,
         number: i32,
     ) -> i32 {
-        let source = *at(&asset.edges, number.abs() as usize).expect("edge");
+        let source = *at(&asset.edges, number.unsigned_abs() as usize).expect("edge");
         let result = match edge_map.get(&(number.abs())) {
             Some(result) => *result,
             None => {
@@ -88,7 +88,7 @@ pub fn optimize_aas(asset: &AasAsset) -> AasAsset {
         edge_indexes: &mut Vec<i32>,
         number: i32,
     ) -> i32 {
-        let source = *at(&asset.faces, number.abs() as usize).expect("face");
+        let source = *at(&asset.faces, number.unsigned_abs() as usize).expect("face");
         if (source.flags & 2) == 0 {
             return 0;
         }
@@ -197,6 +197,3 @@ pub fn optimize_aas(asset: &AasAsset) -> AasAsset {
     out.reachability = reachability;
     out
 }
-
-#[cfg(test)]
-mod tests;

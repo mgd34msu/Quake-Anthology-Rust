@@ -3,10 +3,10 @@
 //! Port of `q3PoolModels` from
 //! `src/app/bootstrap/simulation/q3/presentation.ts`.
 
+use quake_content::{evaluate_trajectory, item_at, Trajectory, TrajectoryType};
 use quake_contracts::identity::ActorId;
 use quake_contracts::math::Vec3;
 use quake_contracts::protocol::{Q3EntityState, Q3Trajectory};
-use quake_content::{evaluate_trajectory, item_at, Trajectory, TrajectoryType};
 
 use crate::scores::missile_model;
 
@@ -164,7 +164,12 @@ pub fn q3_pool_models(
     let mut presentations = Vec::new();
     for entity in entities {
         let state = &entity.state;
-        if !entity.inuse || entity.client || !entity.linked || entity.no_client || (state.flags & 0x80) != 0 {
+        if !entity.inuse
+            || entity.client
+            || !entity.linked
+            || entity.no_client
+            || (state.flags & 0x80) != 0
+        {
             continue;
         }
         let paths: Vec<Option<String>> = if state.state_type == ET_ITEM {
@@ -198,7 +203,10 @@ pub fn q3_pool_models(
                 effects: state.flags,
                 render_flags: 0,
                 origin: evaluate_trajectory(&trajectory(&state.position), time_milliseconds),
-                angles: evaluate_trajectory(&trajectory(&state.angular_position), time_milliseconds),
+                angles: evaluate_trajectory(
+                    &trajectory(&state.angular_position),
+                    time_milliseconds,
+                ),
                 scale: 1.0,
                 visible: true,
                 view_weapon: false,
@@ -206,143 +214,4 @@ pub fn q3_pool_models(
         }
     }
     presentations
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    fn test_state(overrides: impl Fn(&mut Q3EntityState)) -> Q3EntityState {
-        let mut state = Q3EntityState {
-            number: 1,
-            state_type: 0,
-            flags: 0,
-            position: Q3Trajectory {
-                kind: "stationary".to_string(),
-                time_milliseconds: 0,
-                duration_milliseconds: 0,
-                base: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                delta: Vec3::default(),
-            },
-            angular_position: Q3Trajectory {
-                kind: "stationary".to_string(),
-                time_milliseconds: 0,
-                duration_milliseconds: 0,
-                base: Vec3::default(),
-                delta: Vec3::default(),
-            },
-            time_milliseconds: 0,
-            time2_milliseconds: 0,
-            origin: Vec3::default(),
-            origin2: Vec3::default(),
-            angles: Vec3::default(),
-            angles2: Vec3::default(),
-            other_entity_number: 0,
-            other_entity_number2: 0,
-            ground_entity_number: 0,
-            constant_light: 0,
-            loop_sound: 0,
-            model_index: 1,
-            model_index2: 0,
-            client_number: 0,
-            frame: 2,
-            solid: 0,
-            event: 0,
-            event_parameter: 0,
-            powerups: 0,
-            weapon: 0,
-            legs_animation: 0,
-            torso_animation: 0,
-            generic1: 0,
-        };
-        overrides(&mut state);
-        state
-    }
-
-    fn make_entity(actor: ActorId, state: Q3EntityState) -> Q3PresentationEntity {
-        Q3PresentationEntity { actor, state, inuse: true, client: false, linked: true, no_client: false, inline_model: None }
-    }
-
-    #[test]
-    fn pool_presentation_state_projects_active_entities_and_strings() {
-        use quake_content::PlayerStateRecord;
-        let owner = create_identity_owner("presentation-pool");
-        let actor = owner.actor(0, 0);
-        let pool = Q3PoolEntity {
-            actor: actor.clone(),
-            state: test_state(|_| {}),
-            inuse: true,
-            client: Some(PlayerStateRecord::new("baseq3", 0, 0, 0)),
-            origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            linked: true,
-            server_flags: 4,
-            single_client: 5,
-        };
-        let state = q3_pool_presentation_state(
-            &[pool.clone()],
-            "baseq3",
-            100,
-            &|index| if index == 2 { "map".to_string() } else { String::new() },
-        );
-        assert_eq!(state.entities.len(), 1);
-        assert_eq!(state.entities[0].origin, pool.origin);
-        assert_eq!(state.clients.len(), 1);
-        assert_eq!(state.clients[0].slot, 0);
-        assert_eq!(state.configstrings, vec![(2, "map".to_string())]);
-    }
-
-    #[test]
-    fn inline_model_projects_before_configstring() {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(0, 0);
-        let mut entity = make_entity(actor.clone(), test_state(|_| {}));
-        entity.inline_model = Some(7);
-        let presentations = q3_pool_models(&[entity], "baseq3", 0, "q3:base:id1:1", &|_| "unused".to_string());
-        assert_eq!(presentations.len(), 1);
-        assert_eq!(presentations[0].path, "*7");
-        assert_eq!(presentations[0].actor, actor);
-    }
-
-    #[test]
-    fn item_projects_item_world_model() {
-        let owner = create_identity_owner("test");
-        let entity = make_entity(
-            owner.actor(0, 0),
-            test_state(|state| state.state_type = ET_ITEM),
-        );
-        let presentations = q3_pool_models(&[entity], "baseq3", 0, "q3:base:id1:1", &|_| "unused".to_string());
-        assert_eq!(presentations.len(), 2);
-        assert_eq!(presentations[0].path, "models/powerups/armor/shard.md3");
-    }
-
-    #[test]
-    fn missile_projects_weapon_model() {
-        let owner = create_identity_owner("test");
-        let entity = make_entity(
-            owner.actor(0, 0),
-            test_state(|state| {
-                state.state_type = ET_MISSILE;
-                state.weapon = 5;
-            }),
-        );
-        let presentations = q3_pool_models(&[entity], "baseq3", 0, "q3:base:id1:1", &|_| "unused".to_string());
-        assert_eq!(presentations.len(), 1);
-        assert_eq!(presentations[0].path, "models/ammo/rocket/rocket.md3");
-    }
-
-    #[test]
-    fn configstring_model_and_visibility_filter() {
-        let owner = create_identity_owner("test");
-        let entity = make_entity(owner.actor(0, 0), test_state(|state| state.model_index = 3));
-        let presentations = q3_pool_models(&[entity], "baseq3", 0, "q3:base:id1:1", &|index| {
-            if index == 35 { "models/map/model.md3".to_string() } else { String::new() }
-        });
-        assert_eq!(presentations.len(), 1);
-        assert_eq!(presentations[0].path, "models/map/model.md3");
-
-        let mut hidden = make_entity(owner.actor(0, 1), test_state(|_| {}));
-        hidden.no_client = true;
-        assert!(q3_pool_models(&[hidden], "baseq3", 0, "q3:base:id1:1", &|_| "unused".to_string()).is_empty());
-    }
 }

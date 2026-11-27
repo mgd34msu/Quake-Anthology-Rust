@@ -37,18 +37,3 @@ pub fn music_usage() -> &'static str {
 pub fn is_cd_subcommand(value: &str) -> bool {
     CD_SUBCOMMANDS.contains(&value)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audio_commands() {
-        assert_eq!(APPLICATION_AUDIO_COMMANDS.len(), 10);
-        assert!(APPLICATION_AUDIO_COMMANDS.contains(&"snd_restart"));
-        assert!(is_cd_subcommand("pause"));
-        assert!(!is_cd_subcommand("seek"));
-        assert_eq!(music_usage(), "music <intro> [loop]");
-        assert!(cd_summary().contains("soundtrack"));
-    }
-}

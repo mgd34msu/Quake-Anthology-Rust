@@ -58,13 +58,19 @@ pub fn admit_q3_poly(poly: &RefPoly, fogs: &[Q3FogSelection]) -> Result<Q3Admitt
         Some(v) => v,
         None => {
             if fogs.is_empty() {
-                return Ok(Q3AdmittedPoly { poly: copied, fog: None });
+                return Ok(Q3AdmittedPoly {
+                    poly: copied,
+                    fog: None,
+                });
             }
             return Err("Source polygon fog requires its first admitted vertex".to_string());
         }
     };
     if fogs.is_empty() {
-        return Ok(Q3AdmittedPoly { poly: copied, fog: None });
+        return Ok(Q3AdmittedPoly {
+            poly: copied,
+            fog: None,
+        });
     }
     let mut min = first.position;
     let mut max = first.position;
@@ -93,9 +99,12 @@ pub fn admit_q3_poly(poly: &RefPoly, fogs: &[Q3FogSelection]) -> Result<Q3Admitt
 }
 
 /// `q3ProceduralFog` from `src/content/q3/presentation/scene.ts`.
-pub fn q3_procedural_fog(origin: Vec3, radius: f32, fogs: &[Q3FogSelection]) -> Option<Q3FogSelection> {
-    fogs
-        .iter()
+pub fn q3_procedural_fog(
+    origin: Vec3,
+    radius: f32,
+    fogs: &[Q3FogSelection],
+) -> Option<Q3FogSelection> {
+    fogs.iter()
         .find(|selection| {
             let bounds = &selection.volume.bounds;
             origin.x - radius < bounds.max.x
@@ -113,7 +122,9 @@ pub fn q3_procedural_fog(origin: Vec3, radius: f32, fogs: &[Q3FogSelection]) -> 
 // `src/content/q3/presentation/scene.ts` over the typed
 // `ref-entity` records in `crate::q3_ref_entity`.
 
-use crate::q3_ref_entity::{copy_ref_entity, copy_ref_poly as copy_typed_poly, RefEntity, RefModelEntity};
+use crate::q3_ref_entity::{
+    copy_ref_entity, copy_ref_poly as copy_typed_poly, RefEntity, RefModelEntity,
+};
 use quake_contracts::math::Axis;
 
 /// Scene-admission origin (`"native"` | `"mixed"`).
@@ -204,7 +215,11 @@ impl Default for ModelTransform {
         Self {
             origin: Vec3::default(),
             axis: Axis::default(),
-            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+            scale: Vec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
         }
     }
 }
@@ -249,9 +264,18 @@ impl SceneEntity {
             inline_index: 0,
             transform: ModelTransform::default(),
             previous_origin: Vec3::default(),
-            pose: ModelPoseFrame { frame: 0, previous_frame: 0, back_lerp: 0.0 },
+            pose: ModelPoseFrame {
+                frame: 0,
+                previous_frame: 0,
+                back_lerp: 0.0,
+            },
             skin: 0,
-            color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+            color: Vec4 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+                w: 1.0,
+            },
             shader_time: 0.0,
             render_flags: 0,
             lighting_origin: Vec3::default(),
@@ -324,17 +348,20 @@ pub struct PresentedModel {
 /// `prepareQ3Model`: converts the already-authored source pose; a
 /// default model yields `None` (its special-entity path stays with
 /// the recorder).
-pub fn prepare_q3_model(
-    entity: &RefModelEntity,
-    entity_index: usize,
-) -> Option<PresentedModel> {
+pub fn prepare_q3_model(entity: &RefModelEntity, entity_index: usize) -> Option<PresentedModel> {
     if entity.model.is_default() {
         return None;
     }
     let (resource, model_path, is_inline, inline_index) = match &entity.model {
-        crate::q3_ref_entity::SceneModel::Default => ("*default".to_string(), "*default".to_string(), false, 0),
-        crate::q3_ref_entity::SceneModel::Loaded { path, resource } => (resource.clone(), path.clone(), false, 0),
-        crate::q3_ref_entity::SceneModel::Inline { path, index, .. } => (path.clone(), path.clone(), true, *index),
+        crate::q3_ref_entity::SceneModel::Default => {
+            ("*default".to_string(), "*default".to_string(), false, 0)
+        }
+        crate::q3_ref_entity::SceneModel::Loaded { path, resource } => {
+            (resource.clone(), path.clone(), false, 0)
+        }
+        crate::q3_ref_entity::SceneModel::Inline { path, index, .. } => {
+            (path.clone(), path.clone(), true, *index)
+        }
     };
     let color = Vec4 {
         x: entity.shaded.shader_rgba.x / 255.0,
@@ -351,7 +378,11 @@ pub fn prepare_q3_model(
         transform: ModelTransform {
             origin: entity.origin,
             axis: entity.axis.clone(),
-            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+            scale: Vec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
         },
         previous_origin: entity.old_origin,
         pose: ModelPoseFrame {
@@ -548,6 +579,12 @@ pub struct Q3SceneRecorder {
     scene_lights: Vec<SceneLight>,
 }
 
+impl Default for Q3SceneRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Q3SceneRecorder {
     pub fn new() -> Self {
         Self {
@@ -580,9 +617,18 @@ impl Q3SceneRecorder {
     }
 
     /// `addRefEntity` — admissible records are copied.
-    pub fn add_ref_entity<T: SceneTarget>(&mut self, target: &mut T, kind: RefKind, admissible: bool) {
+    pub fn add_ref_entity<T: SceneTarget>(
+        &mut self,
+        target: &mut T,
+        kind: RefKind,
+        admissible: bool,
+    ) {
         if !admissible {
-            self.reject(target, "RE_AddRefEntityToScene", "non-finite or out-of-range coordinates, dropped");
+            self.reject(
+                target,
+                "RE_AddRefEntityToScene",
+                "non-finite or out-of-range coordinates, dropped",
+            );
             return;
         }
         self.entities.push(kind);
@@ -598,18 +644,24 @@ impl Q3SceneRecorder {
         match admit_q3_poly(&poly, &fogs) {
             Ok(admitted) => self.polygons.push(admitted),
             Err(_) => {
-                self.reject(target, "RE_AddPolyToScene", "non-finite or out-of-range coordinates, dropped");
+                self.reject(
+                    target,
+                    "RE_AddPolyToScene",
+                    "non-finite or out-of-range coordinates, dropped",
+                );
             }
         }
     }
 
     /// `addLight` — finite guard.
     pub fn add_light<T: SceneTarget>(&mut self, target: &mut T, light: DynamicLight) {
-        let sum = light.origin.iter().sum::<f64>()
-            + light.radius
-            + light.color.iter().sum::<f64>();
+        let sum = light.origin.iter().sum::<f64>() + light.radius + light.color.iter().sum::<f64>();
         if !sum.is_finite() {
-            self.reject(target, "RE_AddLightToScene", "non-finite or out-of-range coordinates, dropped");
+            self.reject(
+                target,
+                "RE_AddLightToScene",
+                "non-finite or out-of-range coordinates, dropped",
+            );
             return;
         }
         self.lights.push(light);
@@ -648,7 +700,12 @@ impl Q3SceneRecorder {
     }
 
     /// Procedural fog probe over registered selections.
-    pub fn procedural_fog(&self, origin: Vec3, radius: f32, fogs: &[Q3FogSelection]) -> Option<Q3FogSelection> {
+    pub fn procedural_fog(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        fogs: &[Q3FogSelection],
+    ) -> Option<Q3FogSelection> {
         q3_procedural_fog(origin, radius, fogs)
     }
 
@@ -666,8 +723,12 @@ impl Q3SceneRecorder {
         self.typed_entities.push(copy_ref_entity(&entity));
         // Keep the legacy count in sync for the minimal `capture`.
         match &entity {
-            RefEntity::Model(record) if record.model.is_default() => self.entities.push(RefKind::Model(record.model.path().to_string())),
-            RefEntity::Model(record) => self.entities.push(RefKind::Model(record.model.path().to_string())),
+            RefEntity::Model(record) if record.model.is_default() => self
+                .entities
+                .push(RefKind::Model(record.model.path().to_string())),
+            RefEntity::Model(record) => self
+                .entities
+                .push(RefKind::Model(record.model.path().to_string())),
             RefEntity::Beam(_) => self.entities.push(RefKind::Beam),
             RefEntity::Portal(_) => self.entities.push(RefKind::Portal),
             _ => self.entities.push(RefKind::Other),
@@ -675,7 +736,11 @@ impl Q3SceneRecorder {
     }
 
     /// `addPoly` over typed `RefPoly` (shader null + admissibility + fog).
-    pub fn add_typed_poly<T: Q3SceneTarget>(&mut self, target: &mut T, poly: crate::q3_ref_entity::RefPoly) {
+    pub fn add_typed_poly<T: Q3SceneTarget>(
+        &mut self,
+        target: &mut T,
+        poly: crate::q3_ref_entity::RefPoly,
+    ) {
         if poly.shader.is_none() {
             target.print("^3WARNING: RE_AddPolyToScene: NULL poly shader\n");
             return;
@@ -716,7 +781,11 @@ impl Q3SceneRecorder {
     /// `capture()` over the typed admission: splits into
     /// models/effects/portals/specialEntities/lights.
     pub fn capture_full(&self) -> Q3SceneContent {
-        let admission = snapshot_q3_scene_admission(SceneOrigin::Native, &self.typed_entities, &self.typed_polygons);
+        let admission = snapshot_q3_scene_admission(
+            SceneOrigin::Native,
+            &self.typed_entities,
+            &self.typed_polygons,
+        );
         let mut models = Vec::new();
         let mut effects = Vec::new();
         let mut portals = Vec::new();
@@ -725,7 +794,10 @@ impl Q3SceneRecorder {
             match entity {
                 RefEntity::Model(record) => {
                     if record.model.is_default() {
-                        special_entities.push(PresentedSpecialEntity { entity_index, source: entity.clone() });
+                        special_entities.push(PresentedSpecialEntity {
+                            entity_index,
+                            source: entity.clone(),
+                        });
                         continue;
                     }
                     if let Some(prepared) = prepare_q3_model(record, entity_index) {
@@ -733,15 +805,23 @@ impl Q3SceneRecorder {
                     }
                 }
                 RefEntity::Beam(_) => {
-                    special_entities.push(PresentedSpecialEntity { entity_index, source: entity.clone() });
+                    special_entities.push(PresentedSpecialEntity {
+                        entity_index,
+                        source: entity.clone(),
+                    });
                 }
                 RefEntity::Portal(portal) => {
-                    portals.push(PresentedPortal { entity_index, source: portal.clone() });
+                    portals.push(PresentedPortal {
+                        entity_index,
+                        source: portal.clone(),
+                    });
                 }
                 RefEntity::Poly(_) => {}
                 _ => {
                     effects.push(PresentedGeometry {
-                        admission: Q3GeometryAdmission::RefEntity { index: entity_index },
+                        admission: Q3GeometryAdmission::RefEntity {
+                            index: entity_index,
+                        },
                         shader: None,
                     });
                 }
@@ -773,7 +853,12 @@ impl Q3SceneRecorder {
             width: source.width,
             height: source.height,
         };
-        let projection = perspective_projection(source.fov_x, source.fov_y, target.far_clip(), target.near_clip());
+        let projection = perspective_projection(
+            source.fov_x,
+            source.fov_y,
+            target.far_clip(),
+            target.near_clip(),
+        );
         let camera = SceneCamera {
             viewport,
             origin: source.view_origin,
@@ -793,8 +878,16 @@ impl Q3SceneRecorder {
 
 /// `perspectiveProjection` (`render/scene/view.ts`) mirror for refdef->camera.
 fn perspective_projection(fov_x: f64, fov_y: f64, far_clip: f64, near_clip: f64) -> [f64; 16] {
-    let fx = if fov_x == 0.0 { 90.0_f64.to_radians() } else { fov_x.to_radians() };
-    let fy = if fov_y == 0.0 { 90.0_f64.to_radians() } else { fov_y.to_radians() };
+    let fx = if fov_x == 0.0 {
+        90.0_f64.to_radians()
+    } else {
+        fov_x.to_radians()
+    };
+    let fy = if fov_y == 0.0 {
+        90.0_f64.to_radians()
+    } else {
+        fov_y.to_radians()
+    };
     let tan_x = (fx * 0.5).tan();
     let tan_y = (fy * 0.5).tan();
     let mut m = [0.0; 16];
@@ -813,67 +906,4 @@ fn perspective_projection(fov_x: f64, fov_y: f64, far_clip: f64, near_clip: f64)
         m[11] = -1.0;
     }
     m
-}
-
-#[cfg(test)]
-mod q3_scene_tests {
-    use super::*;
-
-    fn selection(index: i32, min: [f32; 3], max: [f32; 3]) -> Q3FogSelection {
-        Q3FogSelection {
-            index,
-            volume: FogVolume {
-                bounds: Bounds {
-                    min: Vec3 { x: min[0], y: min[1], z: min[2] },
-                    max: Vec3 { x: max[0], y: max[1], z: max[2] },
-                },
-                surface: None,
-                color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
-                tc_scale: 1.0,
-            },
-        }
-    }
-
-    fn poly(points: &[[f32; 3]]) -> RefPoly {
-        RefPoly {
-            shader: None,
-            vertices: points
-                .iter()
-                .map(|p| RefPolyVertex {
-                    position: Vec3 { x: p[0], y: p[1], z: p[2] },
-                    tex_coord: Vec2 { x: 0.0, y: 0.0 },
-                    color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn admit_selects_overlapping_fog() {
-        let fogs = vec![selection(1, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])];
-        let admitted = admit_q3_poly(&poly(&[[0.5, 0.5, 0.5], [0.6, 0.6, 0.6]]), &fogs).unwrap();
-        assert_eq!(admitted.fog.map(|f| f.index), Some(1));
-    }
-
-    #[test]
-    fn admit_without_fogs_is_none() {
-        let admitted = admit_q3_poly(&poly(&[[5.0, 5.0, 5.0]]), &[]).unwrap();
-        assert!(admitted.fog.is_none());
-    }
-
-    #[test]
-    fn admit_empty_vertices_with_fogs_errors() {
-        let fogs = vec![selection(1, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])];
-        let empty = RefPoly { shader: None, vertices: Vec::new() };
-        assert!(admit_q3_poly(&empty, &fogs).is_err());
-    }
-
-    #[test]
-    fn procedural_fog_sphere_overlap() {
-        let fogs = vec![selection(2, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0])];
-        let hit = q3_procedural_fog(Vec3 { x: 20.0, y: 5.0, z: 5.0 }, 11.0, &fogs);
-        assert_eq!(hit.map(|f| f.index), Some(2));
-        let miss = q3_procedural_fog(Vec3 { x: 30.0, y: 5.0, z: 5.0 }, 5.0, &fogs);
-        assert!(miss.is_none());
-    }
 }

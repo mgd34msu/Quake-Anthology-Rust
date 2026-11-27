@@ -476,10 +476,7 @@ impl<T: Q1DatagramTransport, H: Q1ClientLiveHost> Q1ClientLive<T, H> {
     /// for the first two move messages (signon window). Inert until
     /// active with a peer, matching the TS early return before the
     /// single-player gate.
-    pub fn submit(
-        &mut self,
-        commands: &[Q1UserCommand],
-    ) -> Result<Vec<Q1LiveSend>, String> {
+    pub fn submit(&mut self, commands: &[Q1UserCommand]) -> Result<Vec<Q1LiveSend>, String> {
         if !q1_moves_allowed(self.inner.phase()) || self.inner.peer().is_none() {
             return Ok(Vec::new());
         }

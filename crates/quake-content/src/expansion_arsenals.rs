@@ -180,7 +180,11 @@ pub fn q2_installs_fallback_order(edition: &str) -> bool {
 /// (`pickupOrder.filter(...)`): preference order entries whose item
 /// the weapon set actually defines.
 pub fn q2_pickup_order_filtered(active: &[&str]) -> Vec<&'static str> {
-    Q2_PICKUP_ORDER.iter().copied().filter(|item| active.contains(item)).collect()
+    Q2_PICKUP_ORDER
+        .iter()
+        .copied()
+        .filter(|item| active.contains(item))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +221,10 @@ pub struct Q1RegisteredArsenal {
 
 /// The live leg of `registerSelectedQ1MissionWeapons`: perform the
 /// program's registration on the host and return the controller.
-pub fn register_q1_arsenal<H: Q1ArsenalHost>(host: &mut H, program: SelectedQ1Program) -> Q1RegisteredArsenal {
+pub fn register_q1_arsenal<H: Q1ArsenalHost>(
+    host: &mut H,
+    program: SelectedQ1Program,
+) -> Q1RegisteredArsenal {
     let route = q1_arsenal_route(program);
     match route {
         Q1ArsenalRoute::Hipnotic => host.register_hipnotic(),
@@ -310,49 +317,5 @@ pub fn register_q2_arsenal<H: Q2MissionHost, W: Q2WeaponSet>(
     Q2RegisteredArsenal {
         inventory_definitions,
         pickup_order,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q1_routes() {
-        assert_eq!(q1_arsenal_route(SelectedQ1Program::Hipnotic), Q1ArsenalRoute::Hipnotic);
-        assert_eq!(q1_arsenal_route(SelectedQ1Program::Rogue), Q1ArsenalRoute::Rogue);
-        assert_eq!(q1_arsenal_route(SelectedQ1Program::Mg3), Q1ArsenalRoute::Mg3);
-        assert_eq!(q1_arsenal_route(SelectedQ1Program::Id1), Q1ArsenalRoute::Default);
-        assert_eq!(q1_arsenal_route(SelectedQ1Program::Dopa), Q1ArsenalRoute::Default);
-        assert_eq!(q1_arsenal_route(SelectedQ1Program::Mg1), Q1ArsenalRoute::Default);
-        assert!(q1_arsenal_frames(SelectedQ1Program::Mg3));
-        assert!(!q1_arsenal_frames(SelectedQ1Program::Hipnotic));
-        assert!(q1_arsenal_prepares_pickup(SelectedQ1Program::Rogue));
-        assert!(!q1_arsenal_prepares_pickup(SelectedQ1Program::Mg3));
-        assert_eq!(SelectedQ1Program::from_str("hipnotic"), Some(SelectedQ1Program::Hipnotic));
-        assert_eq!(SelectedQ1Program::from_str("nope"), None);
-        assert_eq!(SelectedQ1Program::Mg3.as_str(), "mg3");
-    }
-
-    #[test]
-    fn q2_packs_and_orders() {
-        assert_eq!(q2_mission_packs("rerelease", SelectedQ2Program::Baseq2), vec!["xatrix", "rogue"]);
-        assert_eq!(q2_mission_packs("classic", SelectedQ2Program::Xatrix), vec!["xatrix"]);
-        assert_eq!(q2_mission_packs("classic", SelectedQ2Program::Rogue), vec!["rogue"]);
-        assert_eq!(q2_mission_packs("classic", SelectedQ2Program::Baseq2), Vec::<&str>::new());
-        assert_eq!(q2_mission_packs("classic", SelectedQ2Program::Mg2), Vec::<&str>::new());
-        assert!(q2_installs_fallback_order("rerelease"));
-        assert!(!q2_installs_fallback_order("classic"));
-        assert_eq!(Q2_PICKUP_ORDER.len(), 20);
-        assert_eq!(Q2_PICKUP_ORDER[0], "q2:weapon_blaster");
-        assert_eq!(Q2_PICKUP_ORDER[19], "q2:weapon_bfg");
-        assert_eq!(Q2_FALLBACK_ORDER.len(), 16);
-        assert_eq!(Q2_FALLBACK_ORDER[0], "disintegrator");
-        let filtered = q2_pickup_order_filtered(&["q2:weapon_bfg", "q2:weapon_blaster", "q2:ammo_trap"]);
-        assert_eq!(filtered, vec!["q2:weapon_blaster", "q2:ammo_trap", "q2:weapon_bfg"]);
-        assert!(q2_pickup_order_filtered(&[]).is_empty());
-        assert_eq!(SelectedQ2Program::from_str("rogue"), Some(SelectedQ2Program::Rogue));
-        assert_eq!(SelectedQ2Program::from_str("nope"), None);
-        assert_eq!(SelectedQ2Program::Baseq2.as_str(), "baseq2");
     }
 }

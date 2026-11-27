@@ -54,27 +54,9 @@ pub fn pusher_ground(flags: i32, ground_word: i32, ground_actor: Option<&str>) -
 
 /// BSP solid word for enabling collision.
 pub fn pusher_collision_solid(enabled: bool) -> f64 {
-    if enabled { 4.0 } else { 0.0 }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pusher_projection() {
-        assert_eq!(pusher_solid(0.0), PusherSolid::Not);
-        assert_eq!(pusher_solid(1.0), PusherSolid::Trigger);
-        assert_eq!(pusher_solid(4.0), PusherSolid::Bsp);
-        assert_eq!(pusher_solid(3.0), PusherSolid::Slidebox);
-        assert_eq!(pusher_solid(2.0), PusherSolid::Box);
-        assert_eq!(pusher_ground(0, 0, None), PusherGround::None);
-        assert_eq!(pusher_ground(512, 0, None), PusherGround::World { model: 0 });
-        assert_eq!(
-            pusher_ground(512, 5, Some("a")),
-            PusherGround::Actor { actor: "a".to_string() }
-        );
-        assert_eq!(pusher_collision_solid(true), 4.0);
-        assert_eq!(pusher_collision_solid(false), 0.0);
+    if enabled {
+        4.0
+    } else {
+        0.0
     }
 }

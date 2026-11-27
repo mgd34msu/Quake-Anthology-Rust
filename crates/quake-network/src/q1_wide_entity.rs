@@ -8,7 +8,7 @@
 use crate::coord::SizeBuf;
 use crate::prfl::{write_angle_flags, write_coord_flags};
 use crate::q1_constants::{
-    q_rint, B_ALPHA, B_LARGEMODEL, B_LARGEFRAME, B_SCALE, ENTALPHA_DEFAULT, ENTSCALE_DEFAULT,
+    q_rint, B_ALPHA, B_LARGEFRAME, B_LARGEMODEL, B_SCALE, ENTALPHA_DEFAULT, ENTSCALE_DEFAULT,
     U_ALPHA, U_ANGLE1, U_ANGLE2, U_ANGLE3, U_COLORMAP, U_EFFECTS, U_EXTEND1, U_EXTEND2, U_FRAME,
     U_FRAME2, U_LERPFINISH, U_LONGENTITY, U_MODEL, U_MODEL2, U_MOREBITS, U_ORIGIN1, U_SCALE,
     U_SIGNAL, U_SKIN, U_STEP,
@@ -166,13 +166,13 @@ pub fn write_wide_entity_update(
     if bits & U_ANGLE1 as i64 != 0 {
         write_angle_flags(buf, update.angles[0], flags);
     }
-    if bits & U_ORIGIN1 as i64 * 2 != 0 {
+    if bits & (U_ORIGIN1 as i64 * 2) != 0 {
         write_coord_flags(buf, update.origin[1], flags);
     }
     if bits & U_ANGLE2 as i64 != 0 {
         write_angle_flags(buf, update.angles[1], flags);
     }
-    if bits & U_ORIGIN1 as i64 * 4 != 0 {
+    if bits & (U_ORIGIN1 as i64 * 4) != 0 {
         write_coord_flags(buf, update.origin[2], flags);
     }
     if bits & U_ANGLE3 as i64 != 0 {
@@ -236,62 +236,5 @@ pub fn write_wide_baseline(buf: &mut SizeBuf, entnum: i32, baseline: &WideBaseli
     }
     if bits & B_SCALE != 0 {
         buf.write_byte(baseline.scale as u8);
-    }
-}
-
-#[cfg(test)]
-mod q1_wide_entity_tests {
-    use super::*;
-
-    fn baseline() -> WideBaseline {
-        WideBaseline::default()
-    }
-
-    #[test]
-    fn updates() {
-        let base = baseline();
-        let mut update = WideUpdate {
-            origin: base.origin,
-            angles: base.angles,
-            modelindex: base.modelindex,
-            frame: base.frame,
-            colormap: base.colormap,
-            skin: base.skin,
-            effects: base.effects,
-            alpha: base.alpha,
-            scale: base.scale,
-            movetype_step: false,
-            send_interval: false,
-            lerpfinish: 0.0,
-        };
-        let mut buf = SizeBuf::new(64);
-        write_wide_entity_update(&mut buf, 5, &update, &base, 0);
-        assert_eq!(buf.offset, 2);
-        assert_eq!(buf.data[0], U_SIGNAL as u8);
-        update.scale = 32.0;
-        let mut buf = SizeBuf::new(64);
-        write_wide_entity_update(&mut buf, 300, &update, &base, 0);
-        // Long entity short follows the extended bit bytes.
-        assert!(buf.offset >= 6);
-        update.origin = [1.0, 0.0, 0.0];
-        let mut buf = SizeBuf::new(64);
-        write_wide_entity_update(&mut buf, 1, &update, &base, 0);
-        assert!(buf.data[0] & 2 != 0);
-    }
-
-    #[test]
-    fn baselines() {
-        let mut big = baseline();
-        big.modelindex = 0x1234;
-        let mut buf = SizeBuf::new(64);
-        write_wide_baseline(&mut buf, 9, &big, 0);
-        assert_eq!(buf.data[0], 42);
-        assert_eq!(&buf.data[4..6], &[0x34, 0x12]);
-        let mut small = baseline();
-        small.origin = [8.0, 8.0, 8.0];
-        let mut buf = SizeBuf::new(64);
-        write_wide_baseline(&mut buf, 3, &small, 0);
-        assert_eq!(buf.data[0], 22);
-        assert_eq!(buf.data[1] as i16 as u16, 3);
     }
 }

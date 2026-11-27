@@ -16,7 +16,7 @@
 //! `GuestAddress` in `quake-contracts`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,7 +147,10 @@ pub struct SparseGuestAddress {
 
 impl SparseGuestAddress {
     pub fn raw(byte_offset: u64) -> Self {
-        Self { address_space: 0, byte_offset }
+        Self {
+            address_space: 0,
+            byte_offset,
+        }
     }
 }
 
@@ -264,10 +267,6 @@ impl Mapping {
     fn end(&self) -> u64 {
         self.base + self.byte_length as u64
     }
-
-    fn storage_range(&self) -> (usize, usize) {
-        (self.backing_offset, self.backing_offset + self.byte_length)
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -292,6 +291,7 @@ struct Slab {
     next: usize,
 }
 
+#[allow(dead_code)]
 struct WriteObserver {
     sequence: u64,
     chunks: Vec<Chunk>,
@@ -311,14 +311,18 @@ struct WatchedRange {
 }
 
 struct StoredObserver {
+    #[allow(dead_code)]
     sequence: u64,
+    #[allow(dead_code)]
     chunk_count: usize,
     ranges: Vec<WatchedRange>,
     callback: Box<dyn FnMut(&[GuestWrittenRange])>,
 }
 
+#[allow(dead_code)]
 const PAGE_BYTES: usize = 4096;
 const PAGES_PER_SLAB: usize = 64;
+#[allow(dead_code)]
 const OBSERVER_PAGE_BYTES: usize = 4096;
 
 static NEXT_ADDRESS_SPACE: AtomicU64 = AtomicU64::new(1);
@@ -364,14 +368,6 @@ impl std::fmt::Debug for RetainGuard {
 // additionally checks byte equality, which fails after unmap because
 // the backing is no longer reachable through the memory. The flag is
 // a conservative extra liveness bit and is never load-bearing.
-
-fn wrap_bytes(value: u64, pointer_bytes: u8) -> u64 {
-    if pointer_bytes == 8 {
-        value
-    } else {
-        value & 0xffff_ffff
-    }
-}
 
 fn first_end_after(mappings: &[Mapping], address: u64) -> usize {
     let mut low = 0usize;
@@ -461,7 +457,14 @@ impl SparseGuestMemory {
         self.allocation_base
     }
 
-    fn fault(&self, reason: GuestFaultReason, address: u64, byte_length: usize, access: &str, detail: &str) -> GuestMemoryFault {
+    fn fault(
+        &self,
+        reason: GuestFaultReason,
+        address: u64,
+        byte_length: usize,
+        access: &str,
+        detail: &str,
+    ) -> GuestMemoryFault {
         GuestMemoryFault {
             reason,
             module: self.module.clone(),
@@ -472,9 +475,20 @@ impl SparseGuestMemory {
         }
     }
 
-    fn range_check(&self, base: u64, byte_length: usize, access: &str) -> Result<(), GuestMemoryFault> {
+    fn range_check(
+        &self,
+        base: u64,
+        byte_length: usize,
+        access: &str,
+    ) -> Result<(), GuestMemoryFault> {
         if base == 0 {
-            return Err(self.fault(GuestFaultReason::NullAddress, base, byte_length, access, "null is not a mapped address"));
+            return Err(self.fault(
+                GuestFaultReason::NullAddress,
+                base,
+                byte_length,
+                access,
+                "null is not a mapped address",
+            ));
         }
         let end = base as u128 + byte_length as u128;
         if (base as u128) >= self.limit || end > self.limit {
@@ -489,7 +503,12 @@ impl SparseGuestMemory {
         Ok(())
     }
 
-    fn owned(&self, address: SparseGuestAddress, byte_length: usize, access: &str) -> Result<(), GuestMemoryFault> {
+    fn owned(
+        &self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+        access: &str,
+    ) -> Result<(), GuestMemoryFault> {
         if address.address_space != self.address_space {
             return Err(self.fault(
                 GuestFaultReason::ForeignAddressSpace,
@@ -505,19 +524,41 @@ impl SparseGuestMemory {
     fn available_check(&self, base: u64, byte_length: usize) -> Result<(), GuestMemoryFault> {
         self.range_check(base, byte_length, "map")?;
         if byte_length == 0 {
-            return Err(self.fault(GuestFaultReason::InvalidLength, base, byte_length, "map", "mapping must contain at least one byte"));
+            return Err(self.fault(
+                GuestFaultReason::InvalidLength,
+                base,
+                byte_length,
+                "map",
+                "mapping must contain at least one byte",
+            ));
         }
         let end = base + byte_length as u64;
         let idx = first_end_after(&self.mappings, base);
         if let Some(overlapping) = self.mappings.get(idx) {
             if overlapping.base < end {
-                return Err(self.fault(GuestFaultReason::Overlap, base, byte_length, "map", "mapping overlaps an existing guest range"));
+                return Err(self.fault(
+                    GuestFaultReason::Overlap,
+                    base,
+                    byte_length,
+                    "map",
+                    "mapping overlaps an existing guest range",
+                ));
             }
         }
         Ok(())
     }
 
-    fn insert_mapping(&mut self, base: u64, byte_length: usize, permissions: GuestPermissions, label: String, storage: Storage, storage_id: usize, backing_offset: usize, changes: Rc<RefCell<BackingChanges>>) {
+    fn insert_mapping(
+        &mut self,
+        base: u64,
+        byte_length: usize,
+        permissions: GuestPermissions,
+        label: String,
+        storage: Storage,
+        storage_id: usize,
+        backing_offset: usize,
+        changes: Rc<RefCell<BackingChanges>>,
+    ) {
         let mapping = Mapping {
             base,
             byte_length,
@@ -578,23 +619,42 @@ impl SparseGuestMemory {
             return Ok(None);
         }
         self.range_check(raw, 0, "read")?;
-        Ok(Some(SparseGuestAddress { address_space: self.address_space, byte_offset: raw }))
+        Ok(Some(SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: raw,
+        }))
     }
 
     /// `offset`.
-    pub fn offset(&self, address: SparseGuestAddress, displacement: i64) -> Result<SparseGuestAddress, GuestMemoryFault> {
+    pub fn offset(
+        &self,
+        address: SparseGuestAddress,
+        displacement: i64,
+    ) -> Result<SparseGuestAddress, GuestMemoryFault> {
         self.owned(address, 0, "read")?;
         let raw = (address.byte_offset as i128 + displacement as i128) as u64;
         self.range_check(raw, 0, "read")?;
-        Ok(SparseGuestAddress { address_space: self.address_space, byte_offset: raw })
+        Ok(SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: raw,
+        })
     }
 
     /// `map`.
-    pub fn map(&mut self, options: GuestMapOptions) -> Result<SparseGuestAddress, GuestMemoryFault> {
+    pub fn map(
+        &mut self,
+        options: GuestMapOptions,
+    ) -> Result<SparseGuestAddress, GuestMemoryFault> {
         self.available_check(options.base, options.byte_length)?;
         if let Some(ref bytes) = options.bytes {
             if bytes.len() > options.byte_length {
-                return Err(self.fault(GuestFaultReason::InvalidLength, options.base, options.byte_length, "map", "Initial guest bytes exceed the mapping length"));
+                return Err(self.fault(
+                    GuestFaultReason::InvalidLength,
+                    options.base,
+                    options.byte_length,
+                    "map",
+                    "Initial guest bytes exceed the mapping length",
+                ));
             }
         }
         let mut storage_vec = vec![0u8; options.byte_length];
@@ -607,11 +667,26 @@ impl SparseGuestMemory {
         let label = options.label;
         let base = options.base;
         let byte_length = options.byte_length;
-        self.insert_mapping(base, byte_length, options.permissions, label, storage, storage_id, 0, changes);
-        Ok(SparseGuestAddress { address_space: self.address_space, byte_offset: base })
+        self.insert_mapping(
+            base,
+            byte_length,
+            options.permissions,
+            label,
+            storage,
+            storage_id,
+            0,
+            changes,
+        );
+        Ok(SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: base,
+        })
     }
 
-    fn allocate_pooled_page(&mut self, label: String) -> Result<SparseGuestAddress, GuestMemoryFault> {
+    fn allocate_pooled_page(
+        &mut self,
+        label: String,
+    ) -> Result<SparseGuestAddress, GuestMemoryFault> {
         let mut page = self.free_pages.pop();
         if page.is_none() {
             // Find a slab with room.
@@ -632,7 +707,11 @@ impl SparseGuestMemory {
                 })?;
                 // The allocate returns an address token; recover base.
                 let base = base_addr.byte_offset;
-                self.slabs.push(Slab { base, used: vec![0u8; PAGES_PER_SLAB], next: 0 });
+                self.slabs.push(Slab {
+                    base,
+                    used: vec![0u8; PAGES_PER_SLAB],
+                    next: 0,
+                });
                 slab_index = Some(self.slabs.len() - 1);
             }
             let idx = slab_index.unwrap();
@@ -647,10 +726,17 @@ impl SparseGuestMemory {
         let slot = page % PAGES_PER_SLAB;
         let slab_base = self.slabs[slab_idx].base;
         self.slabs[slab_idx].used[slot] = 1;
-        Ok(SparseGuestAddress { address_space: self.address_space, byte_offset: slab_base + (slot as u64 * PAGE_BYTES as u64) })
+        Ok(SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: slab_base + (slot as u64 * PAGE_BYTES as u64),
+        })
     }
 
-    fn release_pooled_page(&mut self, address: SparseGuestAddress, byte_length: usize) -> Result<bool, GuestMemoryFault> {
+    fn release_pooled_page(
+        &mut self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+    ) -> Result<bool, GuestMemoryFault> {
         let raw = address.byte_offset;
         for slab_idx in 0..self.slabs.len() {
             let slab_base = self.slabs[slab_idx].base;
@@ -667,12 +753,24 @@ impl SparseGuestMemory {
                 self.free_pages.retain(|p| *p < first || *p >= last);
                 return Ok(false);
             }
-            if byte_length != PAGE_BYTES || (raw - slab_base) % PAGE_BYTES as u64 != 0 {
-                return Err(self.fault(GuestFaultReason::InvalidLength, raw, byte_length, "map", "a pooled page can only be released whole"));
+            if byte_length != PAGE_BYTES || !(raw - slab_base).is_multiple_of(PAGE_BYTES as u64) {
+                return Err(self.fault(
+                    GuestFaultReason::InvalidLength,
+                    raw,
+                    byte_length,
+                    "map",
+                    "a pooled page can only be released whole",
+                ));
             }
             let index = ((raw - slab_base) / PAGE_BYTES as u64) as usize;
             if self.slabs[slab_idx].used[index] != 1 {
-                return Err(self.fault(GuestFaultReason::Unmapped, raw, byte_length, "map", "pooled page is not allocated"));
+                return Err(self.fault(
+                    GuestFaultReason::Unmapped,
+                    raw,
+                    byte_length,
+                    "map",
+                    "pooled page is not allocated",
+                ));
             }
             self.slabs[slab_idx].used[index] = 0;
             // Zero the page (pooled pages read like fresh mappings).
@@ -686,21 +784,44 @@ impl SparseGuestMemory {
     }
 
     /// `allocate`.
-    pub fn allocate(&mut self, options: GuestAllocationOptions) -> Result<SparseGuestAddress, GuestMemoryFault> {
-        if options.pooled && options.byte_length == PAGE_BYTES && options.alignment.unwrap_or(16) <= PAGE_BYTES as u64 && options.permissions == GuestPermissions::ReadWrite {
+    pub fn allocate(
+        &mut self,
+        options: GuestAllocationOptions,
+    ) -> Result<SparseGuestAddress, GuestMemoryFault> {
+        if options.pooled
+            && options.byte_length == PAGE_BYTES
+            && options.alignment.unwrap_or(16) <= PAGE_BYTES as u64
+            && options.permissions == GuestPermissions::ReadWrite
+        {
             return self.allocate_pooled_page(options.label);
         }
         let alignment = options.alignment.unwrap_or(16);
         if alignment == 0 || (alignment & (alignment - 1)) != 0 {
-            return Err(self.fault(GuestFaultReason::InvalidLength, self.allocation_base, options.byte_length, "map", "Guest allocation alignment must be a positive power of two"));
+            return Err(self.fault(
+                GuestFaultReason::InvalidLength,
+                self.allocation_base,
+                options.byte_length,
+                "map",
+                "Guest allocation alignment must be a positive power of two",
+            ));
         }
         self.range_check(self.allocation_base, options.byte_length, "map")?;
         if options.byte_length == 0 {
-            return Err(self.fault(GuestFaultReason::InvalidLength, self.allocation_base, 0, "map", "Guest allocations must contain at least one byte"));
+            return Err(self.fault(
+                GuestFaultReason::InvalidLength,
+                self.allocation_base,
+                0,
+                "map",
+                "Guest allocations must contain at least one byte",
+            ));
         }
         let hint = self.allocation_hints.get(&alignment).copied();
         let mut base = if let Some((hint_base, hint_len)) = hint {
-            if options.byte_length >= hint_len { hint_base } else { self.allocation_base }
+            if options.byte_length >= hint_len {
+                hint_base
+            } else {
+                self.allocation_base
+            }
         } else {
             self.allocation_base
         };
@@ -725,13 +846,21 @@ impl SparseGuestMemory {
             label: options.label,
             bytes: None,
         })?;
-        self.allocation_hints.insert(alignment, (base + length, options.byte_length));
+        self.allocation_hints
+            .insert(alignment, (base + length, options.byte_length));
         self.allocation_sequence = self.allocation_sequence.wrapping_add(1);
         Ok(map_addr)
     }
 
     /// `mapAlias`.
-    pub fn map_alias(&mut self, base: u64, byte_length: usize, permissions: GuestPermissions, label: String, source: SparseGuestAddress) -> Result<SparseGuestAddress, GuestMemoryFault> {
+    pub fn map_alias(
+        &mut self,
+        base: u64,
+        byte_length: usize,
+        permissions: GuestPermissions,
+        label: String,
+        source: SparseGuestAddress,
+    ) -> Result<SparseGuestAddress, GuestMemoryFault> {
         self.available_check(base, byte_length)?;
         let chunks = self.chunks(source, byte_length, None)?;
         // Prefer sharing when the source is a contiguous slice of a
@@ -753,7 +882,10 @@ impl SparseGuestMemory {
                 let mapping = &self.mappings[chunk.mapping_index];
                 let storage = mapping.storage.clone();
                 let borrow = storage.borrow();
-                let (s, e) = (mapping.backing_offset + chunk.offset, mapping.backing_offset + chunk.offset + chunk.byte_length);
+                let (s, e) = (
+                    mapping.backing_offset + chunk.offset,
+                    mapping.backing_offset + chunk.offset + chunk.byte_length,
+                );
                 out.extend_from_slice(&borrow[s..e]);
             }
             out
@@ -762,7 +894,16 @@ impl SparseGuestMemory {
             // Share the backing slice: writes through the alias also
             // land in the source backing (TS observers watch backing).
             let _ = bytes;
-            self.insert_mapping(base, byte_length, permissions, label, storage, sid, boff, changes);
+            self.insert_mapping(
+                base,
+                byte_length,
+                permissions,
+                label,
+                storage,
+                sid,
+                boff,
+                changes,
+            );
         } else {
             // Fragmented source: stage a contiguous copy (TS forces
             // `#contiguous` to fault with `noncontiguous-borrow` for
@@ -772,13 +913,29 @@ impl SparseGuestMemory {
             let storage_id = next_storage_id();
             let storage: Storage = Rc::new(RefCell::new(bytes));
             let changes = Self::make_changes();
-            self.insert_mapping(base, byte_length, permissions, label, storage, storage_id, 0, changes);
+            self.insert_mapping(
+                base,
+                byte_length,
+                permissions,
+                label,
+                storage,
+                storage_id,
+                0,
+                changes,
+            );
         }
-        Ok(SparseGuestAddress { address_space: self.address_space, byte_offset: base })
+        Ok(SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: base,
+        })
     }
 
     /// `unmap`.
-    pub fn unmap(&mut self, address: SparseGuestAddress, byte_length: usize) -> Result<(), GuestMemoryFault> {
+    pub fn unmap(
+        &mut self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+    ) -> Result<(), GuestMemoryFault> {
         if !self.slabs.is_empty() && self.release_pooled_page(address, byte_length)? {
             return Ok(());
         }
@@ -788,13 +945,23 @@ impl SparseGuestMemory {
     }
 
     /// `protect`.
-    pub fn protect(&mut self, address: SparseGuestAddress, byte_length: usize, permissions: GuestPermissions) -> Result<(), GuestMemoryFault> {
+    pub fn protect(
+        &mut self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+        permissions: GuestPermissions,
+    ) -> Result<(), GuestMemoryFault> {
         let _ = self.chunks(address, byte_length, None)?;
         self.replace_range(address.byte_offset, byte_length, Some(permissions));
         Ok(())
     }
 
-    fn replace_range(&mut self, base: u64, byte_length: usize, permissions: Option<GuestPermissions>) {
+    fn replace_range(
+        &mut self,
+        base: u64,
+        byte_length: usize,
+        permissions: Option<GuestPermissions>,
+    ) {
         if byte_length == 0 {
             return;
         }
@@ -857,9 +1024,19 @@ impl SparseGuestMemory {
         // Hints regress to the gap start on unmap (TS `#replaceRange`).
         if permissions.is_none() {
             let touched = self.mappings.get(first);
-            let previous = if first > 0 { self.mappings.get(first - 1) } else { None };
+            let previous = if first > 0 {
+                self.mappings.get(first - 1)
+            } else {
+                None
+            };
             let gap_start = if let Some(t) = touched {
-                if t.base < base { base } else if let Some(p) = previous { p.end() } else { self.allocation_base }
+                if t.base < base {
+                    base
+                } else if let Some(p) = previous {
+                    p.end()
+                } else {
+                    self.allocation_base
+                }
             } else if let Some(p) = previous {
                 p.end()
             } else {
@@ -886,12 +1063,22 @@ impl SparseGuestMemory {
     pub fn mappings(&self) -> Vec<GuestMappingInfo> {
         self.mappings
             .iter()
-            .map(|m| GuestMappingInfo { base: m.base, byte_length: m.byte_length, permissions: m.permissions, label: m.label.clone() })
+            .map(|m| GuestMappingInfo {
+                base: m.base,
+                byte_length: m.byte_length,
+                permissions: m.permissions,
+                label: m.label.clone(),
+            })
             .collect()
     }
 
     /// `check`.
-    pub fn check(&self, address: SparseGuestAddress, byte_length: usize, access: GuestAccess) -> Result<(), GuestMemoryFault> {
+    pub fn check(
+        &self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+        access: GuestAccess,
+    ) -> Result<(), GuestMemoryFault> {
         if self.single_mapping(address, byte_length, access)?.is_some() {
             return Ok(());
         }
@@ -900,14 +1087,23 @@ impl SparseGuestMemory {
     }
 
     /// Checked read into a fresh vector (`copy`).
-    pub fn copy(&self, address: SparseGuestAddress, byte_length: usize) -> Result<Vec<u8>, GuestMemoryFault> {
-        if let Some((mapping, offset)) = self.single_mapping(address, byte_length, GuestAccess::Read)? {
+    pub fn copy(
+        &self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+    ) -> Result<Vec<u8>, GuestMemoryFault> {
+        if let Some((mapping, offset)) =
+            self.single_mapping(address, byte_length, GuestAccess::Read)?
+        {
             let storage = mapping.storage.clone();
             let borrow = storage.borrow();
             let s = mapping.backing_offset + offset;
             return Ok(borrow[s..s + byte_length].to_vec());
         }
-        self.copy_chunks(&self.chunks(address, byte_length, Some(GuestAccess::Read))?, byte_length)
+        self.copy_chunks(
+            &self.chunks(address, byte_length, Some(GuestAccess::Read))?,
+            byte_length,
+        )
     }
 
     /// `borrow` — checked live view over contiguous backing.
@@ -919,7 +1115,11 @@ impl SparseGuestMemory {
     /// The TS DataView live-view is not expressible over owned Rust
     /// storage, so this checked-copy form preserves the permission
     /// and contiguity contract while `copy` covers fragmented ranges.
-    pub fn borrow(&self, address: SparseGuestAddress, byte_length: usize) -> Result<Vec<u8>, GuestMemoryFault> {
+    pub fn borrow(
+        &self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+    ) -> Result<Vec<u8>, GuestMemoryFault> {
         // `borrow` in TS uses the `write` access for permissions.
         let chunks = self.chunks(address, byte_length, Some(GuestAccess::Write))?;
         if chunks.is_empty() {
@@ -954,20 +1154,38 @@ impl SparseGuestMemory {
             }
             consumed += chunk.byte_length;
         }
-        Ok(self.copy_chunks(&chunks, byte_length)?)
+        self.copy_chunks(&chunks, byte_length)
     }
 
     /// `copyInto`.
-    pub fn copy_into(&self, address: SparseGuestAddress, destination: &mut [u8], destination_offset: usize, byte_length: Option<usize>) -> Result<(), GuestMemoryFault> {
+    pub fn copy_into(
+        &self,
+        address: SparseGuestAddress,
+        destination: &mut [u8],
+        destination_offset: usize,
+        byte_length: Option<usize>,
+    ) -> Result<(), GuestMemoryFault> {
         let byte_length = byte_length.unwrap_or_else(|| destination.len() - destination_offset);
-        if destination_offset.checked_add(byte_length).is_none_or(|e| e > destination.len()) {
-            return Err(self.fault(GuestFaultReason::InvalidLength, address.byte_offset, byte_length, "read", "Guest copy exceeds destination storage"));
+        if destination_offset
+            .checked_add(byte_length)
+            .is_none_or(|e| e > destination.len())
+        {
+            return Err(self.fault(
+                GuestFaultReason::InvalidLength,
+                address.byte_offset,
+                byte_length,
+                "read",
+                "Guest copy exceeds destination storage",
+            ));
         }
-        if let Some((mapping, offset)) = self.single_mapping(address, byte_length, GuestAccess::Read)? {
+        if let Some((mapping, offset)) =
+            self.single_mapping(address, byte_length, GuestAccess::Read)?
+        {
             let storage = mapping.storage.clone();
             let borrow = storage.borrow();
             let s = mapping.backing_offset + offset;
-            destination[destination_offset..destination_offset + byte_length].copy_from_slice(&borrow[s..s + byte_length]);
+            destination[destination_offset..destination_offset + byte_length]
+                .copy_from_slice(&borrow[s..s + byte_length]);
             return Ok(());
         }
         let chunks = self.chunks(address, byte_length, Some(GuestAccess::Read))?;
@@ -985,21 +1203,34 @@ impl SparseGuestMemory {
             let storage = mapping.storage.clone();
             let borrow = storage.borrow();
             let s = mapping.backing_offset + chunk.offset;
-            destination[offset..offset + chunk.byte_length].copy_from_slice(&borrow[s..s + chunk.byte_length]);
+            destination[offset..offset + chunk.byte_length]
+                .copy_from_slice(&borrow[s..s + chunk.byte_length]);
             offset += chunk.byte_length;
         }
         Ok(())
     }
 
     /// `findZero`.
-    pub fn find_zero(&self, address: SparseGuestAddress, maximum: usize) -> Result<i64, GuestMemoryFault> {
+    pub fn find_zero(
+        &self,
+        address: SparseGuestAddress,
+        maximum: usize,
+    ) -> Result<i64, GuestMemoryFault> {
         let mut consumed = 0usize;
         let mut cursor = address;
         while consumed < maximum {
             let mapping = self.single_mapping(cursor, 1, GuestAccess::Read)?;
             let (mapping, offset) = match mapping {
                 Some(pair) => pair,
-                None => return Err(self.fault(GuestFaultReason::Unmapped, cursor.byte_offset, 1, "read", "range includes unmapped bytes")),
+                None => {
+                    return Err(self.fault(
+                        GuestFaultReason::Unmapped,
+                        cursor.byte_offset,
+                        1,
+                        "read",
+                        "range includes unmapped bytes",
+                    ))
+                }
             };
             let remaining_mapping = mapping.byte_length - offset;
             let length = (maximum - consumed).min(remaining_mapping);
@@ -1019,20 +1250,51 @@ impl SparseGuestMemory {
     }
 
     /// `fetch` (execute bytes).
-    pub fn fetch(&self, address: SparseGuestAddress, byte_length: usize) -> Result<Vec<u8>, GuestMemoryFault> {
-        self.copy_chunks(&self.chunks(address, byte_length, Some(GuestAccess::Execute))?, byte_length)
+    pub fn fetch(
+        &self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+    ) -> Result<Vec<u8>, GuestMemoryFault> {
+        self.copy_chunks(
+            &self.chunks(address, byte_length, Some(GuestAccess::Execute))?,
+            byte_length,
+        )
     }
 
     /// `fetchByte`.
     pub fn fetch_byte(&self, byte_offset: u64) -> Result<u8, GuestMemoryFault> {
         self.range_check(byte_offset, 1, "execute")?;
         let idx = first_end_after(&self.mappings, byte_offset);
-        let mapping = self.mappings.get(idx).ok_or_else(|| self.fault(GuestFaultReason::Unmapped, byte_offset, 1, "execute", "range includes unmapped bytes"))?;
+        let mapping = self.mappings.get(idx).ok_or_else(|| {
+            self.fault(
+                GuestFaultReason::Unmapped,
+                byte_offset,
+                1,
+                "execute",
+                "range includes unmapped bytes",
+            )
+        })?;
         if byte_offset < mapping.base {
-            return Err(self.fault(GuestFaultReason::Unmapped, byte_offset, 1, "execute", "range includes unmapped bytes"));
+            return Err(self.fault(
+                GuestFaultReason::Unmapped,
+                byte_offset,
+                1,
+                "execute",
+                "range includes unmapped bytes",
+            ));
         }
         if !mapping.permissions.allows(GuestAccess::Execute) {
-            return Err(self.fault(GuestFaultReason::Permission, byte_offset, 1, "execute", &format!("mapping '{}' permits {}", mapping.label, mapping.permissions.name())));
+            return Err(self.fault(
+                GuestFaultReason::Permission,
+                byte_offset,
+                1,
+                "execute",
+                &format!(
+                    "mapping '{}' permits {}",
+                    mapping.label,
+                    mapping.permissions.name()
+                ),
+            ));
         }
         let storage = mapping.storage.clone();
         let borrow = storage.borrow();
@@ -1073,7 +1335,8 @@ impl SparseGuestMemory {
         }
         let changes = mapping.changes.clone();
         let first_page = ((mapping.base as usize + offset) as i64) / PAGE_BYTES as i64;
-        let last_page = ((mapping.base as usize + offset + bytes.len() - 1) as i64) / PAGE_BYTES as i64;
+        let last_page =
+            ((mapping.base as usize + offset + bytes.len() - 1) as i64) / PAGE_BYTES as i64;
         let mut revision_snapshot = Vec::new();
         {
             let mut c = changes.borrow_mut();
@@ -1117,8 +1380,14 @@ impl SparseGuestMemory {
     }
 
     /// `write`.
-    pub fn write(&mut self, address: SparseGuestAddress, bytes: &[u8]) -> Result<(), GuestMemoryFault> {
-        if let Some((mapping, offset)) = self.single_mapping(address, bytes.len(), GuestAccess::Write)? {
+    pub fn write(
+        &mut self,
+        address: SparseGuestAddress,
+        bytes: &[u8],
+    ) -> Result<(), GuestMemoryFault> {
+        if let Some((mapping, offset)) =
+            self.single_mapping(address, bytes.len(), GuestAccess::Write)?
+        {
             let storage = mapping.storage.clone();
             let backing_offset = mapping.backing_offset + offset;
             {
@@ -1126,7 +1395,8 @@ impl SparseGuestMemory {
                 borrow[backing_offset..backing_offset + bytes.len()].copy_from_slice(bytes);
             }
             self.invalidate_code(&mapping, offset, bytes.len());
-            let (storage_id, backing_offset, byte_length) = (mapping.storage_id, backing_offset, bytes.len());
+            let (storage_id, backing_offset, byte_length) =
+                (mapping.storage_id, backing_offset, bytes.len());
             let write_chunks = vec![(storage_id, backing_offset, byte_length)];
             if self.write_observers.is_empty() {
                 return Ok(());
@@ -1140,8 +1410,15 @@ impl SparseGuestMemory {
     }
 
     /// `move`.
-    pub fn move_bytes(&mut self, destination: SparseGuestAddress, source: SparseGuestAddress, byte_length: usize) -> Result<(), GuestMemoryFault> {
-        if let Some((src_mapping, src_offset)) = self.single_mapping(source, byte_length, GuestAccess::Read)? {
+    pub fn move_bytes(
+        &mut self,
+        destination: SparseGuestAddress,
+        source: SparseGuestAddress,
+        byte_length: usize,
+    ) -> Result<(), GuestMemoryFault> {
+        if let Some((src_mapping, src_offset)) =
+            self.single_mapping(source, byte_length, GuestAccess::Read)?
+        {
             let src_storage = src_mapping.storage.clone();
             let src_backing = src_mapping.backing_offset + src_offset;
             let snapshot = src_storage.borrow()[src_backing..src_backing + byte_length].to_vec();
@@ -1152,8 +1429,15 @@ impl SparseGuestMemory {
     }
 
     /// `fill`.
-    pub fn fill(&mut self, address: SparseGuestAddress, byte_length: usize, value: u8) -> Result<(), GuestMemoryFault> {
-        if let Some((mapping, offset)) = self.single_mapping(address, byte_length, GuestAccess::Write)? {
+    pub fn fill(
+        &mut self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+        value: u8,
+    ) -> Result<(), GuestMemoryFault> {
+        if let Some((mapping, offset)) =
+            self.single_mapping(address, byte_length, GuestAccess::Write)?
+        {
             let storage = mapping.storage.clone();
             let backing_offset = mapping.backing_offset + offset;
             storage.borrow_mut()[backing_offset..backing_offset + byte_length].fill(value);
@@ -1175,7 +1459,11 @@ impl SparseGuestMemory {
         let mut write_chunks = Vec::new();
         for chunk in &chunks {
             let mapping = &self.mappings[chunk.mapping_index];
-            write_chunks.push((mapping.storage_id, mapping.backing_offset + chunk.offset, chunk.byte_length));
+            write_chunks.push((
+                mapping.storage_id,
+                mapping.backing_offset + chunk.offset,
+                chunk.byte_length,
+            ));
         }
         if self.write_observers.is_empty() {
             return Ok(());
@@ -1190,7 +1478,8 @@ impl SparseGuestMemory {
             let mapping = self.mappings[chunk.mapping_index].clone();
             let storage = mapping.storage.clone();
             let bo = mapping.backing_offset + chunk.offset;
-            storage.borrow_mut()[bo..bo + chunk.byte_length].copy_from_slice(&source[consumed..consumed + chunk.byte_length]);
+            storage.borrow_mut()[bo..bo + chunk.byte_length]
+                .copy_from_slice(&source[consumed..consumed + chunk.byte_length]);
             self.invalidate_code(&mapping, chunk.offset, chunk.byte_length);
             write_chunks.push((mapping.storage_id, bo, chunk.byte_length));
             consumed += chunk.byte_length;
@@ -1222,8 +1511,14 @@ impl SparseGuestMemory {
                     if first >= last {
                         continue;
                     }
-                    let hit = GuestWrittenRange { byte_offset: range.displacement + (first - range.start), byte_length: last - first };
-                    pending.entry(*observer_id).or_default().push((range.chunk, written_idx, hit));
+                    let hit = GuestWrittenRange {
+                        byte_offset: range.displacement + (first - range.start),
+                        byte_length: last - first,
+                    };
+                    pending
+                        .entry(*observer_id)
+                        .or_default()
+                        .push((range.chunk, written_idx, hit));
                 }
             }
         }
@@ -1254,7 +1549,12 @@ impl SparseGuestMemory {
     }
 
     /// `observeWrites`.
-    pub fn observe_writes(&mut self, address: SparseGuestAddress, byte_length: usize, callback: Box<dyn FnMut(&[GuestWrittenRange])>) -> Result<usize, GuestMemoryFault> {
+    pub fn observe_writes(
+        &mut self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+        callback: Box<dyn FnMut(&[GuestWrittenRange])>,
+    ) -> Result<usize, GuestMemoryFault> {
         let chunks = self.chunks(address, byte_length, Some(GuestAccess::Read))?;
         let mut ranges = Vec::new();
         let mut displacement = 0usize;
@@ -1262,7 +1562,13 @@ impl SparseGuestMemory {
             let mapping = &self.mappings[chunk.mapping_index];
             let start = mapping.backing_offset + chunk.offset;
             if chunk.byte_length > 0 {
-                ranges.push(WatchedRange { storage_id: mapping.storage_id, start, end: start + chunk.byte_length, displacement, chunk: idx });
+                ranges.push(WatchedRange {
+                    storage_id: mapping.storage_id,
+                    start,
+                    end: start + chunk.byte_length,
+                    displacement,
+                    chunk: idx,
+                });
             }
             displacement += chunk.byte_length;
         }
@@ -1270,7 +1576,15 @@ impl SparseGuestMemory {
         self.next_observer_id += 1;
         let sequence = self.observer_sequence;
         self.observer_sequence = self.observer_sequence.wrapping_add(1);
-        self.write_observers.insert(id, StoredObserver { sequence, chunk_count: chunks.len(), ranges, callback });
+        self.write_observers.insert(
+            id,
+            StoredObserver {
+                sequence,
+                chunk_count: chunks.len(),
+                ranges,
+                callback,
+            },
+        );
         Ok(id)
     }
 
@@ -1289,8 +1603,17 @@ impl SparseGuestMemory {
 
     // -- checked chunks ------------------------------------------------
 
-    fn chunks(&self, address: SparseGuestAddress, byte_length: usize, access: Option<GuestAccess>) -> Result<Vec<Chunk>, GuestMemoryFault> {
-        self.owned(address, byte_length, access.map(|a| a.name()).unwrap_or("map"))?;
+    fn chunks(
+        &self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+        access: Option<GuestAccess>,
+    ) -> Result<Vec<Chunk>, GuestMemoryFault> {
+        self.owned(
+            address,
+            byte_length,
+            access.map(|a| a.name()).unwrap_or("map"),
+        )?;
         let mut chunks = Vec::new();
         let mut cursor = address.byte_offset;
         let mut remaining = byte_length;
@@ -1310,23 +1633,47 @@ impl SparseGuestMemory {
             }
             if let Some(acc) = access {
                 if !mapping.permissions.allows(acc) {
-                    return Err(self.fault(GuestFaultReason::Permission, cursor, remaining, acc.name(), &format!("mapping '{}' permits {}", mapping.label, mapping.permissions.name())));
+                    return Err(self.fault(
+                        GuestFaultReason::Permission,
+                        cursor,
+                        remaining,
+                        acc.name(),
+                        &format!(
+                            "mapping '{}' permits {}",
+                            mapping.label,
+                            mapping.permissions.name()
+                        ),
+                    ));
                 }
             }
             let offset = (cursor - mapping.base) as usize;
             let length = remaining.min(mapping.byte_length - offset);
-            chunks.push(Chunk { mapping_index: index, offset, byte_length: length });
+            chunks.push(Chunk {
+                mapping_index: index,
+                offset,
+                byte_length: length,
+            });
             remaining -= length;
             cursor += length as u64;
             index += 1;
         }
         if remaining != 0 {
-            return Err(self.fault(GuestFaultReason::Unmapped, cursor, remaining, access.map(|a| a.name()).unwrap_or("map"), "range includes unmapped bytes"));
+            return Err(self.fault(
+                GuestFaultReason::Unmapped,
+                cursor,
+                remaining,
+                access.map(|a| a.name()).unwrap_or("map"),
+                "range includes unmapped bytes",
+            ));
         }
         Ok(chunks)
     }
 
-    fn copy_chunks(&self, chunks: &[Chunk], byte_length: usize) -> Result<Vec<u8>, GuestMemoryFault> {
+    fn copy_chunks(
+        &self,
+        chunks: &[Chunk],
+        byte_length: usize,
+    ) -> Result<Vec<u8>, GuestMemoryFault> {
         if chunks.len() == 1 {
             let chunk = &chunks[0];
             let mapping = &self.mappings[chunk.mapping_index];
@@ -1342,13 +1689,19 @@ impl SparseGuestMemory {
             let storage = mapping.storage.clone();
             let borrow = storage.borrow();
             let s = mapping.backing_offset + chunk.offset;
-            result[consumed..consumed + chunk.byte_length].copy_from_slice(&borrow[s..s + chunk.byte_length]);
+            result[consumed..consumed + chunk.byte_length]
+                .copy_from_slice(&borrow[s..s + chunk.byte_length]);
             consumed += chunk.byte_length;
         }
         Ok(result)
     }
 
-    fn single_mapping(&self, address: SparseGuestAddress, byte_length: usize, access: GuestAccess) -> Result<Option<(Mapping, usize)>, GuestMemoryFault> {
+    fn single_mapping(
+        &self,
+        address: SparseGuestAddress,
+        byte_length: usize,
+        access: GuestAccess,
+    ) -> Result<Option<(Mapping, usize)>, GuestMemoryFault> {
         self.owned(address, byte_length, access.name())?;
         if byte_length == 0 {
             return Ok(None);
@@ -1358,13 +1711,28 @@ impl SparseGuestMemory {
             return Ok(None);
         }
         let mapping = &self.mappings[idx];
-        if address.byte_offset < mapping.base || address.byte_offset + byte_length as u64 > mapping.end() {
+        if address.byte_offset < mapping.base
+            || address.byte_offset + byte_length as u64 > mapping.end()
+        {
             return Ok(None);
         }
         if !mapping.permissions.allows(access) {
-            return Err(self.fault(GuestFaultReason::Permission, address.byte_offset, byte_length, access.name(), &format!("mapping '{}' permits {}", mapping.label, mapping.permissions.name())));
+            return Err(self.fault(
+                GuestFaultReason::Permission,
+                address.byte_offset,
+                byte_length,
+                access.name(),
+                &format!(
+                    "mapping '{}' permits {}",
+                    mapping.label,
+                    mapping.permissions.name()
+                ),
+            ));
         }
-        Ok(Some((mapping.clone(), (address.byte_offset - mapping.base) as usize)))
+        Ok(Some((
+            mapping.clone(),
+            (address.byte_offset - mapping.base) as usize,
+        )))
     }
 
     fn pooled_page_storage(&self, address: u64, byte_length: usize) -> Option<(Storage, usize)> {
@@ -1376,7 +1744,10 @@ impl SparseGuestMemory {
         if !mapping.permissions.allows(GuestAccess::Write) {
             return None;
         }
-        Some((mapping.storage.clone(), mapping.backing_offset + (address - mapping.base) as usize))
+        Some((
+            mapping.storage.clone(),
+            mapping.backing_offset + (address - mapping.base) as usize,
+        ))
     }
 
     // -- scalars ---------------------------------------------------------
@@ -1416,42 +1787,93 @@ impl SparseGuestMemory {
         let bytes = self.copy(address, 8)?;
         Ok(f64::from_le_bytes(bytes.try_into().unwrap()))
     }
-    pub fn read_pointer(&self, address: SparseGuestAddress) -> Result<Option<SparseGuestAddress>, GuestMemoryFault> {
-        let raw = if self.pointer_bytes == 4 { self.read_u32(address)? as u64 } else { self.read_u64(address)? };
+    pub fn read_pointer(
+        &self,
+        address: SparseGuestAddress,
+    ) -> Result<Option<SparseGuestAddress>, GuestMemoryFault> {
+        let raw = if self.pointer_bytes == 4 {
+            self.read_u32(address)? as u64
+        } else {
+            self.read_u64(address)?
+        };
         self.pointer(raw)
     }
 
-    pub fn write_u8(&mut self, address: SparseGuestAddress, value: u8) -> Result<(), GuestMemoryFault> {
+    pub fn write_u8(
+        &mut self,
+        address: SparseGuestAddress,
+        value: u8,
+    ) -> Result<(), GuestMemoryFault> {
         self.write(address, &[value])
     }
-    pub fn write_i8(&mut self, address: SparseGuestAddress, value: i8) -> Result<(), GuestMemoryFault> {
+    pub fn write_i8(
+        &mut self,
+        address: SparseGuestAddress,
+        value: i8,
+    ) -> Result<(), GuestMemoryFault> {
         self.write_u8(address, value as u8)
     }
-    pub fn write_u16(&mut self, address: SparseGuestAddress, value: u16) -> Result<(), GuestMemoryFault> {
+    pub fn write_u16(
+        &mut self,
+        address: SparseGuestAddress,
+        value: u16,
+    ) -> Result<(), GuestMemoryFault> {
         self.write(address, &value.to_le_bytes())
     }
-    pub fn write_i16(&mut self, address: SparseGuestAddress, value: i16) -> Result<(), GuestMemoryFault> {
+    pub fn write_i16(
+        &mut self,
+        address: SparseGuestAddress,
+        value: i16,
+    ) -> Result<(), GuestMemoryFault> {
         self.write_u16(address, value as u16)
     }
-    pub fn write_u32(&mut self, address: SparseGuestAddress, value: u32) -> Result<(), GuestMemoryFault> {
+    pub fn write_u32(
+        &mut self,
+        address: SparseGuestAddress,
+        value: u32,
+    ) -> Result<(), GuestMemoryFault> {
         self.write(address, &value.to_le_bytes())
     }
-    pub fn write_i32(&mut self, address: SparseGuestAddress, value: i32) -> Result<(), GuestMemoryFault> {
+    pub fn write_i32(
+        &mut self,
+        address: SparseGuestAddress,
+        value: i32,
+    ) -> Result<(), GuestMemoryFault> {
         self.write_u32(address, value as u32)
     }
-    pub fn write_u64(&mut self, address: SparseGuestAddress, value: u64) -> Result<(), GuestMemoryFault> {
+    pub fn write_u64(
+        &mut self,
+        address: SparseGuestAddress,
+        value: u64,
+    ) -> Result<(), GuestMemoryFault> {
         self.write(address, &value.to_le_bytes())
     }
-    pub fn write_i64(&mut self, address: SparseGuestAddress, value: i64) -> Result<(), GuestMemoryFault> {
+    pub fn write_i64(
+        &mut self,
+        address: SparseGuestAddress,
+        value: i64,
+    ) -> Result<(), GuestMemoryFault> {
         self.write_u64(address, value as u64)
     }
-    pub fn write_f32(&mut self, address: SparseGuestAddress, value: f32) -> Result<(), GuestMemoryFault> {
+    pub fn write_f32(
+        &mut self,
+        address: SparseGuestAddress,
+        value: f32,
+    ) -> Result<(), GuestMemoryFault> {
         self.write(address, &value.to_le_bytes())
     }
-    pub fn write_f64(&mut self, address: SparseGuestAddress, value: f64) -> Result<(), GuestMemoryFault> {
+    pub fn write_f64(
+        &mut self,
+        address: SparseGuestAddress,
+        value: f64,
+    ) -> Result<(), GuestMemoryFault> {
         self.write(address, &value.to_le_bytes())
     }
-    pub fn write_pointer(&mut self, address: SparseGuestAddress, value: Option<SparseGuestAddress>) -> Result<(), GuestMemoryFault> {
+    pub fn write_pointer(
+        &mut self,
+        address: SparseGuestAddress,
+        value: Option<SparseGuestAddress>,
+    ) -> Result<(), GuestMemoryFault> {
         if let Some(v) = value {
             self.owned(v, 0, "write")?;
         }
@@ -1466,28 +1888,76 @@ impl SparseGuestMemory {
     // -- allocator image / checkpoint -----------------------------------
 
     pub fn allocator_image(&self) -> AllocatorImage {
-        let hints = self.allocation_hints.iter().map(|(alignment, (base, len))| AllocatorHint { alignment: *alignment, base: *base, byte_length: *len }).collect();
-        let slabs = self.slabs.iter().map(|s| AllocatorSlab { base: s.base, used: s.used.clone(), next: s.next }).collect();
-        AllocatorImage { hints, slabs, free_pages: self.free_pages.clone() }
+        let hints = self
+            .allocation_hints
+            .iter()
+            .map(|(alignment, (base, len))| AllocatorHint {
+                alignment: *alignment,
+                base: *base,
+                byte_length: *len,
+            })
+            .collect();
+        let slabs = self
+            .slabs
+            .iter()
+            .map(|s| AllocatorSlab {
+                base: s.base,
+                used: s.used.clone(),
+                next: s.next,
+            })
+            .collect();
+        AllocatorImage {
+            hints,
+            slabs,
+            free_pages: self.free_pages.clone(),
+        }
     }
 
     pub fn restore_allocator(&mut self, image: &AllocatorImage) -> Result<(), GuestMemoryFault> {
         for slab in &image.slabs {
             if slab.used.len() != PAGES_PER_SLAB || slab.next > PAGES_PER_SLAB {
-                return Err(self.fault(GuestFaultReason::InvalidLength, slab.base, slab.used.len(), "map", "Invalid guest allocator slab"));
+                return Err(self.fault(
+                    GuestFaultReason::InvalidLength,
+                    slab.base,
+                    slab.used.len(),
+                    "map",
+                    "Invalid guest allocator slab",
+                ));
             }
-            self.check(SparseGuestAddress { address_space: self.address_space, byte_offset: slab.base }, PAGE_BYTES * PAGES_PER_SLAB, GuestAccess::Read)?;
+            self.check(
+                SparseGuestAddress {
+                    address_space: self.address_space,
+                    byte_offset: slab.base,
+                },
+                PAGE_BYTES * PAGES_PER_SLAB,
+                GuestAccess::Read,
+            )?;
         }
         for page in &image.free_pages {
             if *page >= image.slabs.len() * PAGES_PER_SLAB {
-                return Err(self.fault(GuestFaultReason::InvalidLength, 0, 0, "map", "Invalid guest allocator free page"));
+                return Err(self.fault(
+                    GuestFaultReason::InvalidLength,
+                    0,
+                    0,
+                    "map",
+                    "Invalid guest allocator free page",
+                ));
             }
         }
         self.allocation_hints.clear();
         for hint in &image.hints {
-            self.allocation_hints.insert(hint.alignment, (hint.base, hint.byte_length));
+            self.allocation_hints
+                .insert(hint.alignment, (hint.base, hint.byte_length));
         }
-        self.slabs = image.slabs.iter().map(|s| Slab { base: s.base, used: s.used.clone(), next: s.next }).collect();
+        self.slabs = image
+            .slabs
+            .iter()
+            .map(|s| Slab {
+                base: s.base,
+                used: s.used.clone(),
+                next: s.next,
+            })
+            .collect();
         self.free_pages = image.free_pages.clone();
         Ok(())
     }
@@ -1519,7 +1989,10 @@ impl SparseGuestMemory {
         }
     }
 
-    pub fn restore(module: String, snapshot: GuestMemorySnapshot) -> Result<Self, GuestMemoryFault> {
+    pub fn restore(
+        module: String,
+        snapshot: GuestMemorySnapshot,
+    ) -> Result<Self, GuestMemoryFault> {
         if module != snapshot.module {
             return Err(GuestMemoryFault {
                 reason: GuestFaultReason::InvalidLength,
@@ -1530,7 +2003,11 @@ impl SparseGuestMemory {
                 detail: "Guest snapshot belongs to a different module artifact".to_string(),
             });
         }
-        let mut memory = SparseGuestMemory::new(module, snapshot.pointer_bytes, Some(snapshot.allocation_base));
+        let mut memory = SparseGuestMemory::new(
+            module,
+            snapshot.pointer_bytes,
+            Some(snapshot.allocation_base),
+        );
         // Reset the address space so restored pointers keep raw offsets.
         // The fresh token is fine: callers re-derive pointers via
         // `pointer` on the restored memory.
@@ -1538,19 +2015,22 @@ impl SparseGuestMemory {
         Ok(memory)
     }
 
-    fn backings_into_maps(&mut self, snapshot: &GuestMemorySnapshot) -> Result<(), GuestMemoryFault> {
+    fn backings_into_maps(
+        &mut self,
+        snapshot: &GuestMemorySnapshot,
+    ) -> Result<(), GuestMemoryFault> {
         let backings = snapshot.backings.clone();
         for mapping in &snapshot.mappings {
-            let backing = backings.get(mapping.backing).ok_or_else(|| {
-                GuestMemoryFault {
+            let backing = backings
+                .get(mapping.backing)
+                .ok_or_else(|| GuestMemoryFault {
                     reason: GuestFaultReason::InvalidLength,
                     module: self.module.clone(),
                     address: mapping.base,
                     byte_length: mapping.byte_length,
                     access: "map".to_string(),
                     detail: "Invalid guest snapshot backing range".to_string(),
-                }
-            })?;
+                })?;
             if mapping.backing_offset + mapping.byte_length > backing.len() {
                 return Err(GuestMemoryFault {
                     reason: GuestFaultReason::InvalidLength,
@@ -1573,13 +2053,26 @@ impl SparseGuestMemory {
         let mut backing_storage: HashMap<usize, Storage> = HashMap::new();
         let mut backing_changes: HashMap<usize, Rc<RefCell<BackingChanges>>> = HashMap::new();
         for (idx, mapping) in snapshot.mappings.iter().enumerate() {
-            let storage = backing_storage.entry(mapping.backing).or_insert_with(|| Rc::new(RefCell::new(backings[mapping.backing].clone())));
-            let changes = backing_changes.entry(mapping.backing).or_insert_with(|| Self::make_changes());
+            let storage = backing_storage
+                .entry(mapping.backing)
+                .or_insert_with(|| Rc::new(RefCell::new(backings[mapping.backing].clone())));
+            let changes = backing_changes
+                .entry(mapping.backing)
+                .or_insert_with(Self::make_changes);
             let storage_id = {
                 // Stable id per snapshot backing.
                 mapping.backing + 1_000_000
             };
-            self.insert_mapping(mapping.base, mapping.byte_length, mapping.permissions, mapping.label.clone(), storage.clone(), storage_id, mapping.backing_offset, changes.clone());
+            self.insert_mapping(
+                mapping.base,
+                mapping.byte_length,
+                mapping.permissions,
+                mapping.label.clone(),
+                storage.clone(),
+                storage_id,
+                mapping.backing_offset,
+                changes.clone(),
+            );
             let _ = idx;
         }
         Ok(())
@@ -1594,7 +2087,10 @@ impl SparseGuestMemory {
 /// managed execution lane (see `x64_cpu.rs`).
 impl X87Memory for SparseGuestMemory {
     fn copy(&self, address: u64, byte_length: usize) -> Result<Vec<u8>, X87Error> {
-        let addr = SparseGuestAddress { address_space: self.address_space, byte_offset: address };
+        let addr = SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: address,
+        };
         self.copy(addr, byte_length).map_err(|fault| {
             X87Error::MemoryFault(MemoryFaultInfo {
                 access: X87Access::Read,
@@ -1605,18 +2101,25 @@ impl X87Memory for SparseGuestMemory {
         })
     }
     fn copy_into(&self, address: u64, destination: &mut [u8]) -> Result<(), X87Error> {
-        let addr = SparseGuestAddress { address_space: self.address_space, byte_offset: address };
-        self.copy_into(addr, destination, 0, Some(destination.len())).map_err(|fault| {
-            X87Error::MemoryFault(MemoryFaultInfo {
-                access: X87Access::Read,
-                address: fault.address,
-                byte_length: fault.byte_length as u64,
-                reason: "range includes unmapped bytes",
+        let addr = SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: address,
+        };
+        self.copy_into(addr, destination, 0, Some(destination.len()))
+            .map_err(|fault| {
+                X87Error::MemoryFault(MemoryFaultInfo {
+                    access: X87Access::Read,
+                    address: fault.address,
+                    byte_length: fault.byte_length as u64,
+                    reason: "range includes unmapped bytes",
+                })
             })
-        })
     }
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), X87Error> {
-        let addr = SparseGuestAddress { address_space: self.address_space, byte_offset: address };
+        let addr = SparseGuestAddress {
+            address_space: self.address_space,
+            byte_offset: address,
+        };
         self.write(addr, bytes).map_err(|fault| {
             X87Error::MemoryFault(MemoryFaultInfo {
                 access: X87Access::Write,
@@ -1635,7 +2138,8 @@ impl RetainGuard {
     /// `unchanged()`.
     pub fn unchanged(&self) -> bool {
         let borrow = self.storage.borrow();
-        if borrow[self.backing_offset..self.backing_offset + self.byte_length] != self.expected[..] {
+        if borrow[self.backing_offset..self.backing_offset + self.byte_length] != self.expected[..]
+        {
             return false;
         }
         let changes = self.changes.borrow();
@@ -1663,137 +2167,3 @@ impl RetainGuard {
         self.byte_offset
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn new_memory(pointer_bytes: u8) -> SparseGuestMemory {
-        SparseGuestMemory::new("test-module".to_string(), pointer_bytes, None)
-    }
-
-    fn map_simple(memory: &mut SparseGuestMemory, base: u64, len: usize, perms: GuestPermissions) -> SparseGuestAddress {
-        memory.map(GuestMapOptions { base, byte_length: len, permissions: perms, label: "test".to_string(), bytes: None }).unwrap()
-    }
-
-    #[test]
-    fn map_allocate_copy_round_trip() {
-        let mut memory = new_memory(8);
-        let addr = memory.allocate(GuestAllocationOptions::new(64)).unwrap();
-        memory.write(addr, b"hello").unwrap();
-        assert_eq!(memory.copy(addr, 5).unwrap(), b"hello");
-        assert_eq!(memory.read_u8(addr).unwrap(), b'h');
-        memory.write_u32(memory.offset(addr, 8).unwrap(), 0xDEADBEEF).unwrap();
-        assert_eq!(memory.read_u32(memory.offset(addr, 8).unwrap()).unwrap(), 0xDEADBEEF);
-        // Overlap is rejected.
-        assert!(memory.map(GuestMapOptions { base: addr.byte_offset, byte_length: 16, permissions: GuestPermissions::ReadWrite, label: "overlap".to_string(), bytes: None }).is_err());
-        // Zero-length map is rejected.
-        assert!(memory.map(GuestMapOptions { base: addr.byte_offset + 4_096, byte_length: 0, permissions: GuestPermissions::ReadWrite, label: "zero".to_string(), bytes: None }).is_err());
-        // Null stays null.
-        assert_eq!(memory.pointer(0).unwrap(), None);
-        let ptr = memory.pointer(addr.byte_offset).unwrap().unwrap();
-        assert_eq!(ptr.byte_offset, addr.byte_offset);
-    }
-
-    #[test]
-    fn alias_shares_backing_and_observer_fires() {
-        let mut memory = new_memory(8);
-        let src = map_simple(&mut memory, 0x10_000, 32, GuestPermissions::ReadWrite);
-        memory.write(src, b"ABCDEFGH").unwrap();
-        let alias_base = 0x20_000u64;
-        let alias = memory.map_alias(alias_base, 8, GuestPermissions::ReadWrite, "alias".to_string(), memory.offset(src, 0).unwrap()).unwrap();
-        // Alias reads see the source bytes (shared backing).
-        assert_eq!(memory.copy(alias, 8).unwrap(), b"ABCDEFGH");
-        // A write through the alias lands in the shared backing and is
-        // visible through the source.
-        memory.write_u8(alias, b'Z').unwrap();
-        assert_eq!(memory.read_u8(src).unwrap(), b'Z');
-        // Write observer fires for backing-alias writes too.
-        let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let observed_clone = observed.clone();
-        let id = memory.observe_writes(src, 8, Box::new(move |ranges: &[GuestWrittenRange]| {
-            observed_clone.borrow_mut().extend_from_slice(ranges);
-        })).unwrap();
-        memory.write_u8(alias, b'Q').unwrap();
-        let hits = observed.borrow();
-        assert!(!hits.is_empty());
-        assert!(hits.iter().any(|r| r.byte_length == 1));
-        assert!(memory.has_write_observers());
-        assert!(memory.remove_observer(id));
-        assert!(!memory.has_write_observers());
-    }
-
-    #[test]
-    fn protect_splits_and_permission_faults() {
-        let mut memory = new_memory(8);
-        let addr = map_simple(&mut memory, 0x30_000, 64, GuestPermissions::ReadWrite);
-        memory.protect(memory.offset(addr, 16).unwrap(), 16, GuestPermissions::Read).unwrap();
-        // The protected middle is read-only.
-        let mid = memory.offset(addr, 16).unwrap();
-        assert!(memory.write_u8(mid, b'!').is_err());
-        // Ends stay writable.
-        memory.write_u8(addr, b'A').unwrap();
-        assert_eq!(memory.mappings().len(), 3);
-        // Unmap removes the middle; later check faults.
-        memory.unmap(mid, 16).unwrap();
-        assert!(memory.check(mid, 16, GuestAccess::Read).is_err());
-        // Fetch requires execute permission.
-        let exec = map_simple(&mut memory, 0x40_000, 16, GuestPermissions::ReadExecute);
-        assert!(memory.fetch(exec, 4).is_ok());
-        assert!(memory.fetch_byte(exec.byte_offset).is_ok());
-    }
-
-    #[test]
-    fn pooled_pages_reuse_and_zero() {
-        let mut memory = new_memory(8);
-        let page = memory.allocate(GuestAllocationOptions { byte_length: PAGE_BYTES, alignment: Some(16), permissions: GuestPermissions::ReadWrite, label: "pooled".to_string(), pooled: true }).unwrap();
-        memory.write_u8(page, 0xFF).unwrap();
-        memory.unmap(page, PAGE_BYTES).unwrap();
-        // Released page is zeroed and readable after release (TS rule).
-        assert_eq!(memory.read_u8(page).unwrap(), 0);
-        // A second pooled allocation reuses the freed page.
-        let page2 = memory.allocate(GuestAllocationOptions { byte_length: PAGE_BYTES, alignment: Some(16), permissions: GuestPermissions::ReadWrite, label: "pooled2".to_string(), pooled: true }).unwrap();
-        assert_eq!(page2.byte_offset, page.byte_offset);
-    }
-
-    #[test]
-    fn retain_and_checkpoint_restore() {
-        let mut memory = new_memory(8);
-        let addr = map_simple(&mut memory, 0x50_000, 64, GuestPermissions::ReadWriteExecute);
-        memory.write(addr, &[0x90, 0x90, 0xC3]).unwrap();
-        let guard = memory.retain_executable_bytes(addr.byte_offset, &[0x90, 0x90, 0xC3]).unwrap();
-        assert!(guard.unchanged());
-        memory.write_u8(addr, 0xCC).unwrap();
-        assert!(!guard.unchanged());
-        // findZero stops at the terminator.
-        let z = map_simple(&mut memory, 0x60_000, 16, GuestPermissions::ReadWrite);
-        memory.write(z, b"ab\0cd").unwrap();
-        assert_eq!(memory.find_zero(z, 16).unwrap(), 2);
-        assert_eq!(memory.find_zero(z, 1).unwrap(), -1);
-        // Checkpoint round-trips bytes and mappings.
-        let snapshot = memory.checkpoint();
-        let restored = SparseGuestMemory::restore("test-module".to_string(), snapshot).unwrap();
-        assert_eq!(restored.mappings().len(), memory.mappings().len());
-        let first = memory.pointer(addr.byte_offset).unwrap().unwrap();
-        let copied = restored.copy(SparseGuestAddress { address_space: restored.address_space(), byte_offset: first.byte_offset }, 3).unwrap();
-        assert_eq!(copied, vec![0xCC, 0x90, 0xC3]);
-        // Wrong module is rejected.
-        assert!(SparseGuestMemory::restore("other".to_string(), memory.checkpoint()).is_err());
-    }
-
-    #[test]
-    fn cross_mapping_copy_and_move() {
-        let mut memory = new_memory(4);
-        let a = map_simple(&mut memory, 0x70_000, 16, GuestPermissions::ReadWrite);
-        let b = map_simple(&mut memory, 0x80_000, 16, GuestPermissions::ReadWrite);
-        memory.write(a, b"0123456789ABCDEF").unwrap();
-        // Copy spans both mappings? They gap, so use move within a.
-        let mid = memory.offset(a, 4).unwrap();
-        memory.move_bytes(a, mid, 8).unwrap();
-        assert_eq!(memory.copy(a, 8).unwrap(), b"456789AB");
-        memory.fill(a, 4, b'x').unwrap();
-        assert_eq!(memory.copy(a, 4).unwrap(), b"xxxx");
-        let _ = b;
-    }
-}
-

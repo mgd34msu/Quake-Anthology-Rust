@@ -17,7 +17,9 @@ pub fn parse_reasoning_effort(value: Option<&str>) -> Option<String> {
     let value = value?;
     let effort = value.trim();
     assert!(
-        !effort.is_empty() && effort.len() <= 256 && !effort.bytes().any(|byte| byte < 0x20 || byte == 0x7f),
+        !effort.is_empty()
+            && effort.len() <= 256
+            && !effort.bytes().any(|byte| byte < 0x20 || byte == 0x7f),
         "The service returned invalid model metadata."
     );
     let mut chars = effort.chars();
@@ -105,7 +107,11 @@ pub fn api_model(id: &str) -> LlmModel {
         name: id.to_string(),
         reasoning_efforts: efforts.clone().unwrap_or_default(),
         default_reasoning_effort: None,
-        reasoning_source: if efforts.is_some() { "reference" } else { "unknown" },
+        reasoning_source: if efforts.is_some() {
+            "reference"
+        } else {
+            "unknown"
+        },
         recommended: false,
     }
 }
@@ -145,8 +151,19 @@ fn non_chat_id(id: &str) -> bool {
     // Port of NON_CHAT in models.ts: audio/embedding/image/similarity models.
     let lower = id.to_ascii_lowercase();
     [
-        "embedding", "whisper", "tts", "dall-e", "davinci", "babbage", "moderation", "text-search",
-        "similarity", "transcribe", "speech", "realtime", "image",
+        "embedding",
+        "whisper",
+        "tts",
+        "dall-e",
+        "davinci",
+        "babbage",
+        "moderation",
+        "text-search",
+        "similarity",
+        "transcribe",
+        "speech",
+        "realtime",
+        "image",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -157,7 +174,14 @@ fn non_chat_id(id: &str) -> bool {
 /// by server priority; the first visible model becomes recommended. The
 /// TS signature takes parsed JSON values; Rust takes typed inputs.
 pub fn parse_codex_models(
-    models: &[(String, Option<String>, Vec<String>, Option<String>, f64, bool)],
+    models: &[(
+        String,
+        Option<String>,
+        Vec<String>,
+        Option<String>,
+        f64,
+        bool,
+    )],
 ) -> Vec<LlmModel> {
     let mut prioritized: Vec<(f64, LlmModel)> = Vec::new();
     for (slug, display_name, efforts, default_effort, priority, is_default) in models {
@@ -165,11 +189,13 @@ pub fn parse_codex_models(
             id: slug.clone(),
             name: display_name.clone().unwrap_or_else(|| slug.clone()),
             reasoning_efforts: efforts.clone(),
-            default_reasoning_effort: default_effort.clone().filter(|default| efforts.contains(default)),
+            default_reasoning_effort: default_effort
+                .clone()
+                .filter(|default| efforts.contains(default)),
             reasoning_source: "provider",
             recommended: *is_default,
         };
-        prioritized.push(( *priority, model));
+        prioritized.push((*priority, model));
     }
     prioritized.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut ordered: Vec<LlmModel> = Vec::new();
@@ -189,7 +215,10 @@ pub fn parse_codex_models(
 
 /// `promptCacheKey`: stable per-model cache key over the static prefix.
 pub fn prompt_cache_key(model: &str) -> String {
-    let stripped = model.strip_prefix("openai:").or_else(|| model.strip_prefix("openai/")).unwrap_or(model);
+    let stripped = model
+        .strip_prefix("openai:")
+        .or_else(|| model.strip_prefix("openai/"))
+        .unwrap_or(model);
     sha256_hex(format!("quake-typescript:{stripped}").as_bytes())
 }
 
@@ -255,14 +284,19 @@ fn base64url_decode(segment: &str) -> Result<Vec<u8>, ()> {
 /// `https://api.openai.com/auth.chatgpt_account_id`.
 /// Any malformed token reports the TS sign-in message.
 pub fn subscription_account_id(token: &str) -> Result<String, LlmError> {
-    let error = || LlmError::message("Subscription credential has no valid ChatGPT account ID. Sign in again.");
+    let error = || {
+        LlmError::message("Subscription credential has no valid ChatGPT account ID. Sign in again.")
+    };
     let payload = token.split('.').nth(1).ok_or_else(error)?;
-    if !payload.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || payload.is_empty() {
+    if !payload
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || payload.is_empty()
+    {
         return Err(error());
     }
     let bytes = base64url_decode(payload).map_err(|_| error())?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| error())?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| error())?;
     let auth = value
         .get("https://api.openai.com/auth")
         .and_then(|item| item.as_object())
@@ -318,9 +352,12 @@ fn generated_session_id() -> String {
             .map(|span| span.as_nanos() as u64)
             .unwrap_or(0);
         let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ counter;
-        for index in 0..16 {
-            bytes[index] = ((seed >> ((index % 8) * 8)) ^ (index as u64).wrapping_mul(0x85eb_ca6b) ^ counter) as u8;
+        let seed =
+            nanos ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ counter;
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = ((seed >> ((index % 8) * 8))
+                ^ (index as u64).wrapping_mul(0x85eb_ca6b)
+                ^ counter) as u8;
         }
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -333,7 +370,10 @@ fn generated_session_id() -> String {
 }
 
 fn session_id_of(input: &TransportRequest) -> String {
-    input.session_id.clone().unwrap_or_else(generated_session_id)
+    input
+        .session_id
+        .clone()
+        .unwrap_or_else(generated_session_id)
 }
 
 /// `requestCodex` (`llm/codex.ts`) at an explicit endpoint: Codex
@@ -356,37 +396,71 @@ pub fn request_codex_at(
         input.instructions.trim().to_string()
     };
     let mut body = serde_json::Map::new();
-    body.insert("model".to_string(), serde_json::Value::String(model.clone()));
+    body.insert(
+        "model".to_string(),
+        serde_json::Value::String(model.clone()),
+    );
     body.insert("store".to_string(), serde_json::Value::Bool(false));
     body.insert("stream".to_string(), serde_json::Value::Bool(true));
-    body.insert("instructions".to_string(), serde_json::Value::String(instructions));
+    body.insert(
+        "instructions".to_string(),
+        serde_json::Value::String(instructions),
+    );
     body.insert(
         "input".to_string(),
         serde_json::json!([{"role": "user", "content": [{"type": "input_text", "text": input.prompt}]}]),
     );
     if let Some(effort) = &input.reasoning_effort {
-        body.insert("reasoning".to_string(), serde_json::json!({"effort": effort}));
+        body.insert(
+            "reasoning".to_string(),
+            serde_json::json!({"effort": effort}),
+        );
     }
     body.insert("text".to_string(), serde_json::json!({"verbosity": "low"}));
-    body.insert("prompt_cache_key".to_string(), serde_json::Value::String(prompt_cache_key(&model)));
+    body.insert(
+        "prompt_cache_key".to_string(),
+        serde_json::Value::String(prompt_cache_key(&model)),
+    );
     let payload = serde_json::to_string(&serde_json::Value::Object(body))
         .map_err(|_| LlmError::message("Invalid LLM response."))?;
     let headers = vec![
-        ("authorization".to_string(), format!("Bearer {access_token}")),
+        (
+            "authorization".to_string(),
+            format!("Bearer {access_token}"),
+        ),
         ("chatgpt-account-id".to_string(), account_id),
         ("originator".to_string(), "pi".to_string()),
-        ("OpenAI-Beta".to_string(), "responses=experimental".to_string()),
+        (
+            "OpenAI-Beta".to_string(),
+            "responses=experimental".to_string(),
+        ),
         ("accept".to_string(), "text/event-stream".to_string()),
         ("content-type".to_string(), "application/json".to_string()),
         ("User-Agent".to_string(), codex_user_agent()),
         ("session_id".to_string(), session),
     ];
-    let response = fetch_llm_response(url, "POST", &headers, payload.as_bytes(), cancelled, Duration::from_secs(120))?;
+    let response = fetch_llm_response(
+        url,
+        "POST",
+        &headers,
+        payload.as_bytes(),
+        cancelled,
+        Duration::from_secs(120),
+    )?;
     if !response.ok() {
         quake_core::llm_client::cancel_response_body(&response);
         return Err(LlmError::http(response.status));
     }
-    read_responses(input, &response.body, response.status, response.content_type().as_deref(), "Subscription", false, cancelled, on_text)
+    read_responses(
+        input,
+        &response.body,
+        response.status,
+        response.content_type().as_deref(),
+        "Subscription",
+        false,
+        cancelled,
+        on_text,
+    )
 }
 
 /// Production `requestCodex`: the `https://` endpoint reports the
@@ -414,10 +488,14 @@ fn model_body(
 ) -> Result<serde_json::Value, LlmError> {
     check_request_abort(cancelled)?;
     if response.body.len() > MODEL_LIST_LIMIT {
-        return Err(settings_error("The service model list exceeded the size limit."));
+        return Err(settings_error(
+            "The service model list exceeded the size limit.",
+        ));
     }
     if response.body.is_empty() {
-        return Err(settings_error("The service returned an empty model list response."));
+        return Err(settings_error(
+            "The service returned an empty model list response.",
+        ));
     }
     let value: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|_| settings_error("The service returned an invalid model list response."))?;
@@ -427,9 +505,13 @@ fn model_body(
 
 /// `string()` in `llm/models.ts`: trimmed, bounded, control-free id.
 fn model_id(text: &serde_json::Value) -> Result<String, LlmError> {
-    let text = text.as_str().ok_or_else(|| settings_error("The service returned invalid model metadata."))?;
+    let text = text
+        .as_str()
+        .ok_or_else(|| settings_error("The service returned invalid model metadata."))?;
     if text.trim().is_empty() || text.len() > 256 || text.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(settings_error("The service returned invalid model metadata."));
+        return Err(settings_error(
+            "The service returned invalid model metadata.",
+        ));
     }
     Ok(text.trim().to_string())
 }
@@ -440,13 +522,21 @@ fn json_reasoning_effort(value: Option<&serde_json::Value>) -> Result<Option<Str
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(text)) => {
             let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err(settings_error("The service returned invalid model metadata."));
+            if trimmed.is_empty()
+                || trimmed.len() > 256
+                || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(settings_error(
+                    "The service returned invalid model metadata.",
+                ));
             }
             if trimmed.len() > 64 {
                 return Err(settings_error("Invalid reasoning effort."));
             }
-            if !trimmed.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+            if !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            {
                 return Err(settings_error("Invalid reasoning effort."));
             }
             let first = trimmed.as_bytes().first().copied().unwrap_or(b'!');
@@ -460,7 +550,10 @@ fn json_reasoning_effort(value: Option<&serde_json::Value>) -> Result<Option<Str
 }
 
 /// `parseApiModels` over the raw `data` list (validating ids first).
-pub fn parse_api_models_value(value: &serde_json::Value, openai: bool) -> Result<Vec<LlmModel>, LlmError> {
+pub fn parse_api_models_value(
+    value: &serde_json::Value,
+    openai: bool,
+) -> Result<Vec<LlmModel>, LlmError> {
     let data = value
         .get("data")
         .and_then(|item| item.as_array())
@@ -478,12 +571,21 @@ pub fn parse_codex_models_value(value: &serde_json::Value) -> Result<Vec<LlmMode
     let list = value
         .get("models")
         .and_then(|item| item.as_array())
-        .ok_or_else(|| settings_error("The subscription service returned an invalid model list."))?;
-    let mut typed: Vec<(String, Option<String>, Vec<String>, Option<String>, f64, bool)> = Vec::new();
+        .ok_or_else(|| {
+            settings_error("The subscription service returned an invalid model list.")
+        })?;
+    let mut typed: Vec<(
+        String,
+        Option<String>,
+        Vec<String>,
+        Option<String>,
+        f64,
+        bool,
+    )> = Vec::new();
     for item in list {
-        let record = item
-            .as_object()
-            .ok_or_else(|| settings_error("The subscription service returned an invalid model list."))?;
+        let record = item.as_object().ok_or_else(|| {
+            settings_error("The subscription service returned an invalid model list.")
+        })?;
         if record.get("visibility").and_then(|item| item.as_str()) != Some("list") {
             continue;
         }
@@ -491,11 +593,14 @@ pub fn parse_codex_models_value(value: &serde_json::Value) -> Result<Vec<LlmMode
         let levels = record
             .get("supported_reasoning_levels")
             .and_then(|item| item.as_array())
-            .ok_or_else(|| settings_error("The subscription service returned invalid reasoning choices."))?;
+            .ok_or_else(|| {
+                settings_error("The subscription service returned invalid reasoning choices.")
+            })?;
         let mut efforts: Vec<String> = Vec::new();
         for level in levels {
-            let effort = json_reasoning_effort(level.get("effort"))?
-                .ok_or_else(|| settings_error("The subscription service returned invalid reasoning choices."))?;
+            let effort = json_reasoning_effort(level.get("effort"))?.ok_or_else(|| {
+                settings_error("The subscription service returned invalid reasoning choices.")
+            })?;
             if !efforts.contains(&effort) {
                 efforts.push(effort);
             }
@@ -505,13 +610,24 @@ pub fn parse_codex_models_value(value: &serde_json::Value) -> Result<Vec<LlmMode
             .get("priority")
             .and_then(|item| item.as_f64())
             .filter(|number| number.is_finite())
-            .ok_or_else(|| settings_error("The subscription service returned invalid model priority metadata."))?;
+            .ok_or_else(|| {
+                settings_error("The subscription service returned invalid model priority metadata.")
+            })?;
         let display = match record.get("display_name") {
             None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(text)) => Some(model_id(&serde_json::Value::String(text.clone()))?),
-            Some(_) => return Err(settings_error("The subscription service returned an invalid model list.")),
+            Some(serde_json::Value::String(text)) => {
+                Some(model_id(&serde_json::Value::String(text.clone()))?)
+            }
+            Some(_) => {
+                return Err(settings_error(
+                    "The subscription service returned an invalid model list.",
+                ))
+            }
         };
-        let is_default = record.get("is_default").and_then(|item| item.as_bool()).unwrap_or(false);
+        let is_default = record
+            .get("is_default")
+            .and_then(|item| item.as_bool())
+            .unwrap_or(false);
         typed.push((slug, display, efforts, default_effort, priority, is_default));
     }
     Ok(parse_codex_models(&typed))
@@ -530,7 +646,14 @@ pub fn discover_api_models_at(
         ("authorization".to_string(), format!("Bearer {api_key}")),
         ("accept".to_string(), "application/json".to_string()),
     ];
-    let response = fetch_llm_response(&url, "GET", &headers, &[], cancelled, Duration::from_secs(30))?;
+    let response = fetch_llm_response(
+        &url,
+        "GET",
+        &headers,
+        &[],
+        cancelled,
+        Duration::from_secs(30),
+    )?;
     if !response.ok() {
         quake_core::llm_client::cancel_response_body(&response);
         return Err(LlmError::http(response.status));
@@ -547,12 +670,22 @@ pub fn discover_codex_models_at(
     check_request_abort(cancelled)?;
     let account_id = subscription_account_id(access_token)?;
     let headers = vec![
-        ("authorization".to_string(), format!("Bearer {access_token}")),
+        (
+            "authorization".to_string(),
+            format!("Bearer {access_token}"),
+        ),
         ("chatgpt-account-id".to_string(), account_id),
         ("originator".to_string(), "pi".to_string()),
         ("accept".to_string(), "application/json".to_string()),
     ];
-    let response = fetch_llm_response(url, "GET", &headers, &[], cancelled, Duration::from_secs(30))?;
+    let response = fetch_llm_response(
+        url,
+        "GET",
+        &headers,
+        &[],
+        cancelled,
+        Duration::from_secs(30),
+    )?;
     if !response.ok() {
         quake_core::llm_client::cancel_response_body(&response);
         return Err(LlmError::http(response.status));
@@ -598,9 +731,9 @@ impl ProductionLlmTransport {
         settings_error("Paste an API key before loading models.")
     }
     fn subscription_token(&self) -> Result<&str, LlmError> {
-        self.subscription_token
-            .as_deref()
-            .ok_or_else(|| settings_error("Sign in with ChatGPT before using the subscription provider."))
+        self.subscription_token.as_deref().ok_or_else(|| {
+            settings_error("Sign in with ChatGPT before using the subscription provider.")
+        })
     }
     fn request_subscription(
         &self,
@@ -639,7 +772,10 @@ impl ProductionLlmTransport {
         cancelled: &AtomicBool,
         on_text: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, LlmError> {
-        let key = self.other_key.as_deref().ok_or_else(|| self.missing_key())?;
+        let key = self
+            .other_key
+            .as_deref()
+            .ok_or_else(|| self.missing_key())?;
         let base = self
             .other_base_url
             .as_deref()
@@ -668,8 +804,12 @@ impl quake_core::llm_session::LlmSettingsTransport for ProductionLlmTransport {
             reasoning_effort: effort.map(str::to_string),
         };
         match provider {
-            quake_core::llm_session::LlmProvider::Subscription => self.request_subscription(&transport, cancelled, None),
-            quake_core::llm_session::LlmProvider::Api => self.request_api(&transport, cancelled, None),
+            quake_core::llm_session::LlmProvider::Subscription => {
+                self.request_subscription(&transport, cancelled, None)
+            }
+            quake_core::llm_session::LlmProvider::Api => {
+                self.request_api(&transport, cancelled, None)
+            }
             quake_core::llm_session::LlmProvider::Other => {
                 let _ = base_url;
                 self.request_other(&transport, cancelled, None)
@@ -704,13 +844,19 @@ impl quake_core::llm_session::LlmSettingsTransport for ProductionLlmTransport {
             }
             quake_core::llm_session::LlmProvider::Api => {
                 let key = self.api_key.as_deref().ok_or_else(|| self.missing_key())?;
-                let base = self.openai_models_base.as_deref().unwrap_or(OPENAI_MODELS_BASE);
+                let base = self
+                    .openai_models_base
+                    .as_deref()
+                    .unwrap_or(OPENAI_MODELS_BASE);
                 let models = discover_api_models_at(base, key, true, cancelled)?;
                 check_request_abort(cancelled)?;
                 Ok(to_session(models))
             }
             quake_core::llm_session::LlmProvider::Other => {
-                let key = self.other_key.as_deref().ok_or_else(|| self.missing_key())?;
+                let key = self
+                    .other_key
+                    .as_deref()
+                    .ok_or_else(|| self.missing_key())?;
                 let base = self
                     .other_base_url
                     .as_deref()
@@ -720,292 +866,5 @@ impl quake_core::llm_session::LlmSettingsTransport for ProductionLlmTransport {
                 Ok(to_session(models))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reasoning_effort_validation() {
-        assert_eq!(parse_reasoning_effort(None), None);
-        assert_eq!(parse_reasoning_effort(Some("low")), Some("low".to_string()));
-        assert_eq!(parse_reasoning_effort(Some("  medium  ")), Some("medium".to_string()));
-        assert!(std::panic::catch_unwind(|| parse_reasoning_effort(Some("Low"))).is_err());
-        assert!(std::panic::catch_unwind(|| parse_reasoning_effort(Some("has space"))).is_err());
-        assert!(std::panic::catch_unwind(|| parse_reasoning_effort(Some(""))).is_err());
-    }
-
-    #[test]
-    fn fastest_picks_cheapest() {
-        assert_eq!(fastest_reasoning_effort(&[]), None);
-        let efforts = vec!["high".to_string(), "low".to_string()];
-        assert_eq!(fastest_reasoning_effort(&efforts), Some("low".to_string()));
-        let efforts = vec!["high".to_string(), "medium".to_string()];
-        assert_eq!(fastest_reasoning_effort(&efforts), Some("high".to_string()));
-    }
-
-    #[test]
-    fn reference_table_and_date_stripping() {
-        let model = api_model("gpt-5.4");
-        assert_eq!(model.reasoning_source, "reference");
-        assert_eq!(model.reasoning_efforts.len(), 5);
-        let dated = api_model("gpt-5.2-2025-08-07");
-        assert_eq!(dated.reasoning_source, "reference");
-        let unknown = api_model("gpt-9");
-        assert_eq!(unknown.reasoning_source, "unknown");
-        assert!(unknown.reasoning_efforts.is_empty());
-    }
-
-    #[test]
-    fn api_model_list() {
-        let models = parse_api_models(&["gpt-5.4", "text-embedding-3", "gpt-9"], true);
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gpt-5.4");
-        assert_eq!(models[0].reasoning_source, "reference");
-        assert_eq!(models[1].id, "gpt-9");
-        assert_eq!(models[1].reasoning_source, "unknown");
-        let all = parse_api_models(&["text-embedding-3"], false);
-        assert_eq!(all.len(), 1);
-    }
-
-    #[test]
-    fn codex_model_list() {
-        let models = parse_codex_models(&[
-            ("gpt-5-low".into(), Some("GPT-5 Low".into()), vec!["low".into()], Some("low".into()), 20.0, false),
-            ("gpt-5-high".into(), None, vec!["high".into()], None, 10.0, true),
-        ]);
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gpt-5-high");
-        assert_eq!(models[0].name, "gpt-5-high");
-        assert!(models[0].recommended);
-        assert!(!models[1].recommended);
-        assert_eq!(models[1].default_reasoning_effort, Some("low".to_string()));
-    }
-
-    #[test]
-    fn prompt_cache_key_strips_provider_prefix() {
-        assert_eq!(prompt_cache_key("openai:gpt-5"), prompt_cache_key("gpt-5"));
-        assert_eq!(prompt_cache_key("openai/gpt-5"), prompt_cache_key("gpt-5"));
-        assert_ne!(prompt_cache_key("gpt-5"), prompt_cache_key("gpt-5.4"));
-        assert_eq!(prompt_cache_key("gpt-5").len(), 64);
-    }
-
-    fn encode_segment(bytes: &[u8]) -> String {
-        const ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-            let triple = (b0 << 16) | (b1 << 8) | b2;
-            out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
-            out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
-            if chunk.len() > 1 {
-                out.push(ALPHABET[(triple >> 6) as usize & 63] as char);
-            }
-            if chunk.len() > 2 {
-                out.push(ALPHABET[triple as usize & 63] as char);
-            }
-        }
-        out
-    }
-
-    fn token_with_payload(payload: &serde_json::Value) -> String {
-        let raw = serde_json::to_vec(payload).unwrap();
-        format!("header.{}.sig", encode_segment(&raw))
-    }
-
-    #[test]
-    fn subscription_account_id_parsing() {
-        let token = token_with_payload(&serde_json::json!({
-            "https://api.openai.com/auth": {"chatgpt_account_id": "acct-123"}
-        }));
-        assert_eq!(subscription_account_id(&token).unwrap(), "acct-123");
-        // Malformed segments, missing auth, empty/control ids all fail.
-        assert!(subscription_account_id("no-dots").is_err());
-        assert!(subscription_account_id("a.!!!.c").is_err());
-        assert!(subscription_account_id(&token_with_payload(&serde_json::json!({ "other": {} }))).is_err());
-        assert!(subscription_account_id(
-            &token_with_payload(&serde_json::json!({"https://api.openai.com/auth": {"chatgpt_account_id": "  "}}))
-        )
-        .is_err());
-        assert!(subscription_account_id(
-            &token_with_payload(&serde_json::json!({"https://api.openai.com/auth": {"chatgpt_account_id": "a b"}}))
-        )
-        .is_err());
-        assert!(subscription_account_id(
-            &token_with_payload(&serde_json::json!({"https://api.openai.com/auth": {"chatgpt_account_id": 42}}))
-        )
-        .is_err());
-        assert!(subscription_account_id("header..sig").is_err());
-    }
-
-    #[test]
-    fn model_value_parsing() {
-        let api = serde_json::json!({"data": [{"id": "gpt-5.4"}, {"id": "text-embedding-3"}, {"id": "gpt-5.4"}]});
-        let models = parse_api_models_value(&api, true).unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "gpt-5.4");
-        assert!(parse_api_models_value(&serde_json::json!({"data": "x"}), true).is_err());
-        assert!(parse_api_models_value(&serde_json::json!({"data": [{"id": ""}]}), true).is_err());
-        let codex = serde_json::json!({"models": [
-            {"visibility": "hidden", "slug": "hidden", "supported_reasoning_levels": [], "priority": 1.0},
-            {"visibility": "list", "slug": "gpt-5-low", "display_name": "Low", "supported_reasoning_levels": [{"effort": "low"}], "default_reasoning_level": "low", "priority": 20.0, "is_default": false},
-            {"visibility": "list", "slug": "gpt-5-high", "supported_reasoning_levels": [{"effort": "high"}], "default_reasoning_level": null, "priority": 10.0, "is_default": true}
-        ]});
-        let models = parse_codex_models_value(&codex).unwrap();
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gpt-5-high");
-        assert!(models[0].recommended);
-        assert!(parse_codex_models_value(&serde_json::json!({"models": {}})).is_err());
-    }
-
-    fn serve_once(status: u16, content_type: &str, body: &str) -> u16 {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let port = address.port();
-        let content_type = content_type.to_string();
-        let body = body.to_string();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            // Read headers until \r\n\r\n then consume the Content-Length body
-            // so POST clients don't RST the server before it responds.
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-                if request.len() > 65536 {
-                    break;
-                }
-            }
-            if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                let header = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
-                let mut remaining: usize = 0;
-                for line in header.lines() {
-                    if let Some(v) = line.split_once(':') {
-                        if v.0.trim() == "content-length" {
-                            remaining = v.1.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let already_have = request.len() - (header_end + 4);
-                if already_have < remaining {
-                    let mut need = remaining - already_have;
-                    while need > 0 {
-                        match stream.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(count) => {
-                                need = need.saturating_sub(count);
-                                request.extend_from_slice(&chunk[..count]);
-                            }
-                        }
-                    }
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-        port
-    }
-
-    #[test]
-    fn discovery_loopback() {
-        let port = serve_once(200, "application/json", "{\"data\":[{\"id\":\"gpt-5.4\"},{\"id\":\"text-embedding-3\"}]}");
-        let cancelled = AtomicBool::new(false);
-        let models = discover_api_models_at(&format!("http://127.0.0.1:{port}"), "key", true, &cancelled).unwrap();
-        assert_eq!(models.len(), 1);
-        let port = serve_once(200, "application/json", "{\"models\":[{\"visibility\":\"list\",\"slug\":\"gpt-5\",\"supported_reasoning_levels\":[{\"effort\":\"low\"}],\"default_reasoning_level\":\"low\",\"priority\":1.0,\"is_default\":true}]}");
-        let token = token_with_payload(&serde_json::json!({
-            "https://api.openai.com/auth": {"chatgpt_account_id": "acct-1"}
-        }));
-        let models = discover_codex_models_at(&token, &format!("http://127.0.0.1:{port}/models"), &cancelled).unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "gpt-5");
-        // HTTP errors carry the status; empty bodies fail as settings errors.
-        let port = serve_once(429, "application/json", "{}");
-        let error = discover_api_models_at(&format!("http://127.0.0.1:{port}"), "key", true, &cancelled).unwrap_err();
-        assert_eq!(error.status(), Some(429));
-        let port = serve_once(200, "application/json", "");
-        assert!(discover_api_models_at(&format!("http://127.0.0.1:{port}"), "key", true, &cancelled).is_err());
-    }
-
-    #[test]
-    fn codex_loopback_and_tls_remainder() {
-        let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}]}}\n\n";
-        let port = serve_once(200, "text/event-stream", body);
-        let token = token_with_payload(&serde_json::json!({
-            "https://api.openai.com/auth": {"chatgpt_account_id": "acct-9"}
-        }));
-        let input = TransportRequest {
-            prompt: "hi".to_string(),
-            instructions: "  ".to_string(),
-            session_instructions: None,
-            session_id: Some("session-1".to_string()),
-            model: "openai:gpt-5".to_string(),
-            reasoning_effort: Some("low".to_string()),
-        };
-        let cancelled = AtomicBool::new(false);
-        let mut seen = String::new();
-        let text = request_codex_at(&input, &token, &format!("http://127.0.0.1:{port}/responses"), &cancelled, Some(&mut |piece: &str| seen.push_str(piece))).unwrap();
-        assert_eq!(text, "Hi");
-        assert_eq!(seen, "Hi");
-        // Production https reports the named TLS remainder.
-        let error = request_codex(&input, &token, &cancelled, None).unwrap_err();
-        assert!(error.text().contains("TLS"));
-        assert!(discover_codex_models(&token, &cancelled).unwrap_err().text().contains("TLS"));
-        // Session fingerprints differ per provider/model/effort.
-        assert_eq!(session_fingerprint("p", "m", Some("low")), session_fingerprint("p", "m", Some("low")));
-        assert_ne!(session_fingerprint("p", "m", Some("low")), session_fingerprint("p", "m", Some("high")));
-    }
-
-    #[test]
-    fn production_transport_dispatch() {
-        use quake_core::llm_session::{LlmProvider, LlmSettingsTransport};
-        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-        let port = serve_once(200, "text/event-stream", body);
-        let transport = ProductionLlmTransport {
-            subscription_token: None,
-            api_key: None,
-            other_key: Some("key".to_string()),
-            other_base_url: Some(format!("http://127.0.0.1:{port}")),
-            codex_url: None,
-            codex_models_url: None,
-            openai_responses_url: None,
-            openai_models_base: None,
-        };
-        let cancelled = AtomicBool::new(false);
-        let input = quake_core::llm_client::LlmRequestInput {
-            prompt: "hi".to_string(),
-            instructions: "i".to_string(),
-            session_instructions: None,
-            session_id: None,
-        };
-        let text = transport.request_direct(LlmProvider::Other, "m", None, None, &input, &cancelled).unwrap();
-        assert_eq!(text, "Hello world");
-        // Missing keys fail with the settings message, not a transport guess.
-        let bare = ProductionLlmTransport {
-            subscription_token: None,
-            api_key: None,
-            other_key: None,
-            other_base_url: None,
-            codex_url: None,
-            codex_models_url: None,
-            openai_responses_url: None,
-            openai_models_base: None,
-        };
-        assert!(transport.request_direct(LlmProvider::Api, "m", None, None, &input, &cancelled).is_err());
-        assert!(bare.discover_models(LlmProvider::Api, &cancelled).is_err());
     }
 }

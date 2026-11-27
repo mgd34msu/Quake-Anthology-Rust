@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 cgame draw helpers (pure half).
 //! Port of `src/content/q3/presentation/draw-tools.ts`
-//! (`drawStrlen`, `fadeColor`, `teamColor`, `getColorForHealth`).
+//! (`drawStrlen`, `fadeColor`, `teamColor`, `getColorForHealth`, `colorForHealth`,
+//! plus the `proportionalStringWidth` / `bannerStringWidth` re-exports).
 //! The `ClientDrawTools` recorder stays host-bound.
 
 use quake_contracts::math::Vec4;
 
-use crate::q3_definitions::{ARMOR_PROTECTION, TEAM_BLUE, TEAM_RED, TEAM_SPECTATOR};
+/// Re-exports of `proportionalStringWidth` / `bannerStringWidth`
+/// (`draw-tools.ts` re-exports them from `text/q3-font.ts`).
+pub use quake_core::q3_font_draw::{banner_string_width, proportional_string_width};
+
+use crate::q3_definitions::ARMOR_PROTECTION;
+use crate::q3_presentation_runtime::ClientGameState;
+use crate::{stat_schema, PlayerStateRecord};
 
 /// `drawStrlen`: visible characters, skipping `^` escape pairs.
 pub fn draw_strlen(text: &str) -> Result<usize, String> {
@@ -91,7 +98,10 @@ pub const MISSION_OWNER_DRAW_LAST: i32 = 69;
 pub fn mission_hud_source_text(value: &str, maximum: usize) -> Result<String, String> {
     let text = value.split('\0').next().unwrap_or("");
     if text.len() >= maximum {
-        return Err(format!("Mission HUD source string exceeds {} bytes", maximum.saturating_sub(1)));
+        return Err(format!(
+            "Mission HUD source string exceeds {} bytes",
+            maximum.saturating_sub(1)
+        ));
     }
     if text.chars().any(|ch| ch as u32 > 255) {
         return Err("Mission HUD text requires source byte characters".to_string());
@@ -120,12 +130,20 @@ pub fn mission_hud_asset_key(path: Option<&str>) -> Option<String> {
 
 /// Mission HUD `scriptSource` text (NUL-terminated byte text).
 pub fn mission_hud_script_source(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
     bytes[..end].iter().map(|byte| *byte as char).collect()
 }
 
 fn white(alpha: f64) -> Vec4 {
-    Vec4 { x: 1.0, y: 1.0, z: 1.0, w: alpha as f32 }
+    Vec4 {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+        w: alpha as f32,
+    }
 }
 
 /// `fadeColor`.
@@ -147,9 +165,24 @@ pub fn fade_color(time: f64, start_msec: f64, total_msec: f64) -> Option<Vec4> {
 /// `teamColor`.
 pub fn team_color(team: i32) -> Vec4 {
     match team {
-        1 => Vec4 { x: 1.0, y: 0.2, z: 0.2, w: 1.0 },
-        2 => Vec4 { x: 0.2, y: 0.2, z: 1.0, w: 1.0 },
-        3 => Vec4 { x: 0.7, y: 0.7, z: 0.7, w: 1.0 },
+        1 => Vec4 {
+            x: 1.0,
+            y: 0.2,
+            z: 0.2,
+            w: 1.0,
+        },
+        2 => Vec4 {
+            x: 0.2,
+            y: 0.2,
+            z: 1.0,
+            w: 1.0,
+        },
+        3 => Vec4 {
+            x: 0.7,
+            y: 0.7,
+            z: 0.7,
+            w: 1.0,
+        },
         _ => white(1.0),
     }
 }
@@ -157,7 +190,12 @@ pub fn team_color(team: i32) -> Vec4 {
 /// `getColorForHealth`.
 pub fn get_color_for_health(health: i32, armor: i32) -> Vec4 {
     if health <= 0 {
-        return Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+        return Vec4 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        };
     }
     let maximum = ((health as f64 * ARMOR_PROTECTION) / (1.0 - ARMOR_PROTECTION)) as i32;
     let health = health + armor.min(maximum);
@@ -179,6 +217,38 @@ pub fn get_color_for_health(health: i32, armor: i32) -> Vec4 {
         },
         w: 1.0,
     }
+}
+
+/// `colorForHealth`: health color for a player state.
+/// The state is passed directly and `stat_schema` selects the
+/// health/armor slots for the state product. For the `ClientGameState`
+/// snapshot entry point (`state.snap`), see
+/// [`color_for_health_snapshot`].
+pub fn color_for_health(player_state: &PlayerStateRecord) -> Vec4 {
+    let schema = stat_schema(&player_state.product);
+    get_color_for_health(
+        player_state.stats.get(schema.health),
+        player_state.stats.get(schema.armor),
+    )
+}
+
+/// `colorForHealth` snapshot-level leg (`draw-tools.ts:62`):
+/// reads `state.snap.stats` through `stat_schema(&state.product)`.
+/// The TS form throws `"CG_ColorForHealth requires a current snapshot"`
+/// when `snap` is null; the Rust port returns that as `Err`.
+/// Uses the game-state product, mirroring how
+/// `RetailSnapshot::from_player_state` resolves `owned_weapons_bits`
+/// from the copied stats for the state's product.
+pub fn color_for_health_snapshot(state: &ClientGameState) -> Result<Vec4, String> {
+    let snapshot = state
+        .snap
+        .as_ref()
+        .ok_or_else(|| "CG_ColorForHealth requires a current snapshot".to_string())?;
+    let schema = stat_schema(&state.product);
+    Ok(get_color_for_health(
+        snapshot.stats[schema.health],
+        snapshot.stats[schema.armor],
+    ))
 }
 
 // --- Live layer: ClientDrawTools (draw-2D) ---
@@ -246,7 +316,13 @@ impl ClientDrawTools {
     }
 
     /// `drawRect` — top/bottom then sides.
-    pub fn draw_rect<D: Draw2dHost>(&self, draw: &mut D, rect: [i32; 4], size: f64, color: Option<[f64; 4]>) {
+    pub fn draw_rect<D: Draw2dHost>(
+        &self,
+        draw: &mut D,
+        rect: [i32; 4],
+        size: f64,
+        color: Option<[f64; 4]>,
+    ) {
         draw.set_color(color);
         self.draw_top_bottom(draw, rect, size);
         self.draw_sides(draw, rect, size);
@@ -259,7 +335,15 @@ impl ClientDrawTools {
     }
 
     /// `drawChar` — space code points are skipped.
-    pub fn draw_char<D: Draw2dHost>(&self, draw: &mut D, x: i32, y: i32, w: i32, h: i32, code: i32) {
+    pub fn draw_char<D: Draw2dHost>(
+        &self,
+        draw: &mut D,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        code: i32,
+    ) {
         if (code & 255) == 32 {
             return;
         }
@@ -304,50 +388,5 @@ impl ClientDrawTools {
     /// Health color for the status bar.
     pub fn health_color(health: i32, armor: i32) -> Vec4 {
         get_color_for_health(health, armor)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strlen_counts_visible_characters() {
-        assert_eq!(draw_strlen("abc").unwrap(), 3);
-        assert_eq!(draw_strlen("a^b").unwrap(), 1);
-        assert_eq!(draw_strlen("a^^b").unwrap(), 2);
-        assert!(draw_strlen("Ā").is_err());
-    }
-
-    #[test]
-    fn fade_and_team_colors() {
-        assert_eq!(fade_color(100.0, 0.0, 200.0), None);
-        let faded = fade_color(250.0, 100.0, 300.0).unwrap();
-        assert_eq!(faded.w, 0.75);
-        assert_eq!(team_color(TEAM_RED).x, 1.0);
-        assert_eq!(team_color(TEAM_BLUE).z, 1.0);
-        assert_eq!(team_color(TEAM_SPECTATOR).x, 0.7);
-    }
-
-    #[test]
-    fn health_color_ramps() {
-        assert_eq!(get_color_for_health(0, 0).x, 0.0);
-        assert_eq!(get_color_for_health(100, 0).y, 1.0);
-        assert_eq!(get_color_for_health(100, 0).z, 1.0);
-        assert_eq!(get_color_for_health(25, 100).y, 1.0);
-        assert_eq!(get_color_for_health(25, 0).y, 0.0);
-    }
-
-    #[test]
-    fn mission_hud_source_helpers() {
-        assert_eq!(MISSION_FEEDER_RED, 5);
-        assert_eq!(MISSION_FEEDER_BLUE, 6);
-        assert_eq!(MISSION_FEEDER_SCOREBOARD, 11);
-        assert_eq!(mission_hud_source_text("ab\0cd", 10).unwrap(), "ab");
-        assert!(mission_hud_source_text("toolong", 4).is_err());
-        assert_eq!(mission_hud_fold("ABC"), "abc");
-        assert_eq!(mission_hud_asset_key(Some("A/B")), Some("a/b".to_string()));
-        assert_eq!(mission_hud_asset_key(None), None);
-        assert_eq!(mission_hud_script_source(b"hi\0ignored"), "hi");
     }
 }

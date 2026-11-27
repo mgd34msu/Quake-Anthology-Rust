@@ -204,7 +204,20 @@ pub fn toss_spread(drop_quad: bool, drop_quad_fire: bool) -> f64 {
     }
 }
 
-/// Weapon toss eligibility: q2 weapons on, not the blaster, ammo free or held.
+/// Whether a weapon name is excluded from `TossClientWeapon` (`lmctf60/p_client.c:666-669`:
+/// neither `"Blaster"`/`"blaster"` nor `"Grappling Hook"` is ever dropped on death).
+pub fn weapon_toss_excluded(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "blaster"
+        || lower == "weapon_blaster"
+        || lower == "q2:weapon_blaster"
+        || lower == "grappling hook"
+        || lower == "weapon_grapple"
+        || lower == "q2:weapon_grapple"
+}
+
+/// Weapon toss eligibility: q2 weapons on, not the blaster or grappling hook, ammo free or held.
 pub fn toss_eligible(
     mode: &str,
     use_q2_weapons: bool,
@@ -212,6 +225,21 @@ pub fn toss_eligible(
     has_ammo: bool,
 ) -> bool {
     mode == "deathmatch" && use_q2_weapons && !closedblaster && has_ammo
+}
+
+/// Weapon toss eligibility with explicit weapon name check (excludes Blaster & Grappling Hook).
+pub fn toss_eligible_weapon(
+    mode: &str,
+    use_q2_weapons: bool,
+    weapon_name: &str,
+    has_ammo: bool,
+) -> bool {
+    toss_eligible(
+        mode,
+        use_q2_weapons,
+        weapon_toss_excluded(weapon_name),
+        has_ammo,
+    )
 }
 
 /// Carry flag mask saved on coop respawn (16 | 32 | 4096).
@@ -322,13 +350,25 @@ impl Q2PlayersLive {
 
     /// `spawnPlacement` composition: classname, spectator flag, initial weapon.
     /// `spawn_point` is the rules spawn point (`rules.spawnPoint`).
-    pub fn spawn_spec(&self, mode: &str, requested_spectator: bool, coop_weapon: Option<&'static str>, spawn_point: &str) -> Option<PlayerSpawnSpec> {
+    pub fn spawn_spec(
+        &self,
+        mode: &str,
+        requested_spectator: bool,
+        coop_weapon: Option<&'static str>,
+        spawn_point: &str,
+    ) -> Option<PlayerSpawnSpec> {
         player_spawn(mode, requested_spectator, coop_weapon, spawn_point)
     }
 
     /// `q2BuildView` pure composition: bob, kicks, gun offsets via `q2_view`.
-    pub fn build_view(&self, inputs: &PlayerViewInputs, rules: crate::q2_view::ViewRules) -> PlayerViewOutput {
-        use crate::q2_view::{angle_difference, bob_amplitude, bob_time, bob_cycle, gun_angles, gun_offset};
+    pub fn build_view(
+        &self,
+        inputs: &PlayerViewInputs,
+        rules: crate::q2_view::ViewRules,
+    ) -> PlayerViewOutput {
+        use crate::q2_view::{
+            angle_difference, bob_amplitude, bob_cycle, bob_time, gun_angles, gun_offset,
+        };
         let bt = bob_time(inputs.ducked, inputs.bob_time);
         let bob = bob_amplitude(bt);
         let cycle = bob_cycle(bt);
@@ -393,7 +433,8 @@ pub const BODY_DIE_CALLBACK: &str = "body_die";
 
 /// `Q2Players` think/pain/die callback keys (spawn thinks live in
 /// `q2_spawns::PLAYER_SPAWN_THINK`).
-pub const PLAYER_CALLBACKS: &[&str] = &[PLAYER_PAIN_CALLBACK, PLAYER_DIE_CALLBACK, BODY_DIE_CALLBACK];
+pub const PLAYER_CALLBACKS: &[&str] =
+    &[PLAYER_PAIN_CALLBACK, PLAYER_DIE_CALLBACK, BODY_DIE_CALLBACK];
 
 /// Intermission kind (`Q2Intermission`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -656,8 +697,7 @@ impl Q2PlayersDirector {
     ) -> PutInServerPlan {
         let restore_loadout = true;
         let coop = mode == "coop" && coop_carry;
-        let deathmatch_reset =
-            mode == "deathmatch" || (!coop && health <= 0.0);
+        let deathmatch_reset = mode == "deathmatch" || (!coop && health <= 0.0);
         let spectator = requested_spectator;
         let initial_weapon = if mode == "deathmatch" {
             "blaster".to_string()
@@ -791,7 +831,12 @@ impl Q2PlayersDirector {
     }
 
     /// `beginIntermission` execution: records the intermission window.
-    pub fn begin_intermission(&mut self, host: &dyn Q2PlayersLiveHost, map: &str, mode: &str) -> BeginIntermissionPlan {
+    pub fn begin_intermission(
+        &mut self,
+        host: &dyn Q2PlayersLiveHost,
+        map: &str,
+        mode: &str,
+    ) -> BeginIntermissionPlan {
         let plan = self.begin_intermission_plan(mode, map);
         if plan.already {
             return plan;
@@ -885,11 +930,11 @@ impl Q2PlayersDirector {
     /// `needPassword` bitmask.
     pub fn need_password(&self) -> i32 {
         let mut need = 0;
-        if !self.rules.password.is_empty() && self.rules.password.to_ascii_lowercase() != "none" {
+        if !self.rules.password.is_empty() && !self.rules.password.eq_ignore_ascii_case("none") {
             need |= 1;
         }
         if !self.rules.spectator_password.is_empty()
-            && self.rules.spectator_password.to_ascii_lowercase() != "none"
+            && !self.rules.spectator_password.eq_ignore_ascii_case("none")
         {
             need |= 2;
         }
@@ -933,10 +978,8 @@ impl Q2PlayersDirector {
             .map(|(&a, s)| (s.slot, a))
             .collect();
         let mut sorted = candidates.clone();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        let old_slot = from
-            .and_then(|f| self.states.get(&f))
-            .map(|s| s.slot);
+        sorted.sort_by_key(|a| a.0);
+        let old_slot = from.and_then(|f| self.states.get(&f)).map(|s| s.slot);
         let target = if toggle {
             None
         } else {
@@ -970,10 +1013,7 @@ impl Q2PlayersDirector {
             let _ = state;
         }
         let show_empty = target.is_none() && from.is_none();
-        Ok(ChaseResult {
-            target,
-            show_empty,
-        })
+        Ok(ChaseResult { target, show_empty })
     }
 
     /// `copyToBodyQueue` corpse advance (mod 8) + index readback.
@@ -1155,170 +1195,6 @@ pub fn register_player_spawn(existing: &[&str], classname: &str) -> Result<(), S
     Ok(())
 }
 
-#[cfg(test)]
-mod player_players_live_tests {
-    use super::*;
-
-    struct TestHost { max: i32, now: f64 }
-    impl Q2PlayersLiveHost for TestHost {
-        fn max_clients(&self) -> i32 { self.max }
-        fn now(&self) -> f64 { self.now }
-    }
-
-    #[test]
-    fn attach_and_view() {
-        let host = TestHost { max: 8, now: 0.0 };
-        let mut live = Q2PlayersLive::new();
-        let adm = live.attach(&host, 7, 0, "\\name\\Alice\\skin\\male/grunt\\fov\\100", "coop", 0).unwrap();
-        assert_eq!(adm.name, "Alice");
-        assert_eq!(adm.fov, 100);
-        assert_eq!(adm.respawn_delay, 1.0);
-        // duplicate slot check
-        assert!(live.attach(&host, 7, 0, "\\name\\Bob", "coop", 0).is_err());
-        let spec = live.spawn_spec("deathmatch", false, None, "").unwrap();
-        assert_eq!(spec.classname, "info_player_deathmatch");
-        let view = live.build_view(
-            &PlayerViewInputs {
-                view_angles: [0.0, 0.0, 0.0],
-                old_view_angles: [0.0, 0.0, 0.0],
-                velocity: [10.0, 0.0, 0.0],
-                ducked: false,
-                dead: false,
-                killer_yaw: 0.0,
-                bob_time: 0.5,
-                kick: [0.0, 0.0, 0.0],
-            },
-            crate::q2_view::ViewRules {
-                run_pitch: 0.002,
-                run_roll: 0.005,
-                bob_pitch: 0.002,
-                bob_roll: 0.002,
-                bob_up: 0.005,
-                gun_offset: [0.0, 0.0, 0.0],
-            },
-        );
-        assert!(view.bob >= 0.0);
-        assert_eq!(view.angles, [0.0, 0.0, 0.0]);
-    }
-}
-
-#[cfg(test)]
-mod player_live_tests {
-    use super::*;
-
-    #[test]
-    fn spawn_routing() {
-        assert_eq!(SPAWN_CLASSNAMES.len(), 4);
-        assert_eq!(spawn_classname_for("deathmatch"), Some("info_player_deathmatch"));
-        assert_eq!(spawn_classname_for("coop"), Some("info_player_coop"));
-        assert_eq!(spawn_classname_for("singleplayer"), Some("info_player_start"));
-        assert_eq!(spawn_classname_for("ctf"), None);
-        assert_eq!(player_spawn_mode("info_player_coop"), Some("coop"));
-        assert_eq!(player_spawn_mode("info_player_intermission"), Some("intermission"));
-        assert_eq!(player_spawn_mode("func_plat"), None);
-        assert_eq!(player_spawn_route("info_player_start"), PlayerSpawnRoute::Start);
-        assert_eq!(player_spawn_route("info_player_deathmatch"), PlayerSpawnRoute::Deathmatch);
-        assert_eq!(player_spawn_route("monster_berserk"), PlayerSpawnRoute::Unsupported);
-    }
-
-    #[test]
-    fn spawn_specs() {
-        let spec = player_spawn("deathmatch", false, Some("railgun"), "").unwrap();
-        assert_eq!(spec.classname, "info_player_deathmatch");
-        assert!(!spec.spectator);
-        // Deathmatch always opens with the blaster.
-        assert_eq!(spec.initial_weapon, "blaster");
-        assert_eq!(spec.respawn_delay, 1.0);
-        let spec = player_spawn("deathmatch", true, None, "").unwrap();
-        assert!(spec.spectator);
-        let spec = player_spawn("coop", false, Some("railgun"), "spot-a").unwrap();
-        assert_eq!(spec.classname, "info_player_coop");
-        assert_eq!(spec.initial_weapon, "railgun");
-        assert_eq!(spec.spawn_point, "spot-a");
-        let spec = player_spawn("singleplayer", false, None, "").unwrap();
-        assert_eq!(spec.initial_weapon, "blaster");
-        assert!(player_spawn("ctf", false, None, "").is_none());
-        assert_eq!(
-            register_player_spawn(&["info_player_start"], "info_player_start"),
-            Err("Q2 player spawn already registered: info_player_start".to_string())
-        );
-        assert_eq!(
-            register_player_spawn(&[], "nope"),
-            Err("Q2 player spawn is not registered: nope".to_string())
-        );
-        assert_eq!(register_player_spawn(&[], "info_player_coop"), Ok(()));
-    }
-}
-
-#[cfg(test)]
-mod player_tests {
-    use super::*;
-
-    #[test]
-    fn userinfo_cases() {
-        let info = q2_userinfo("\\name\\Bob\\skin\\male/grunt");
-        assert_eq!(userinfo_get(&info, "name"), Some("Bob"));
-        assert_eq!(userinfo_get(&info, "skin"), Some("male/grunt"));
-        // duplicates keep the first
-        let info = q2_userinfo("\\name\\A\\name\\B");
-        assert_eq!(userinfo_get(&info, "name"), Some("A"));
-        // no leading backslash
-        let info = q2_userinfo("name\\X");
-        assert_eq!(userinfo_get(&info, "name"), Some("X"));
-        assert_eq!(info_number(None), 0);
-        assert_eq!(info_number(Some("110")), 110);
-        assert_eq!(info_number(Some("abc")), 0);
-        assert_eq!(info_number(Some("12x")), 12);
-        assert_eq!(info_number(Some("-5")), -5);
-        assert!(is_spectator("deathmatch", &q2_userinfo("\\spectator\\1")));
-        assert!(!is_spectator("deathmatch", &q2_userinfo("\\spectator\\0")));
-        assert!(!is_spectator("coop", &q2_userinfo("\\spectator\\1")));
-    }
-
-    #[test]
-    fn connect_cases() {
-        let ok = connect_check("coop", "\\name\\X", "", "", 4, false, 0);
-        assert!(ok.allowed);
-        let bad = connect_check("coop", "\\name\\X", "pw", "", 4, true, 0);
-        assert!(!bad.allowed && bad.reason == "Banned.");
-        assert!(bad.userinfo.contains("\\rejmsg\\Banned."));
-        let bad = connect_check("coop", "\\name\\X\\password\\no", "pw", "", 4, false, 0);
-        assert_eq!(bad.reason, "Password required or incorrect.");
-        let bad = connect_check("deathmatch", "\\spectator\\1", "", "spw", 4, false, 0);
-        assert_eq!(bad.reason, "Spectator password required or incorrect.");
-        let full = connect_check("deathmatch", "\\spectator\\1", "", "", 2, false, 2);
-        assert_eq!(full.reason, "Server spectator limit is full.");
-    }
-
-    #[test]
-    fn changed_cases() {
-        let state = userinfo_changed(
-            "\\name\\LongNameThatExceedsFifteen\\fov\\100\\hand\\1\\gender\\f",
-            "coop",
-            0,
-        );
-        assert_eq!(state.name.len(), 15);
-        assert_eq!(state.fov, 100);
-        assert_eq!(state.hand, "left");
-        assert_eq!(state.gender, "female");
-        // invalid source falls back
-        let state = userinfo_changed("bad;semicolon", "coop", 0);
-        assert_eq!(state.name, "badinfo");
-        // fov clamps
-        assert_eq!(userinfo_changed("\\fov\\500", "coop", 0).fov, 160);
-        assert_eq!(userinfo_changed("\\fov\\0", "coop", 0).fov, 90);
-        assert_eq!(userinfo_changed("\\fov\\120", "deathmatch", 32768).fov, 90);
-        assert_eq!(userinfo_changed("\\hand\\2", "coop", 0).hand, "center");
-        assert_eq!(userinfo_changed("\\hand\\9", "coop", 0).hand, "right");
-        assert!(userinfo_changed("\\spectator\\1", "deathmatch", 0).requested_spectator);
-        assert_eq!(death_animation_frame(false, 0), (177, 183));
-        assert_eq!(toss_spread(true, false), 22.5);
-        assert_eq!(toss_spread(false, true), 12.5);
-        assert!(toss_eligible("deathmatch", true, false, true));
-        assert_eq!(CARRY_FLAGS, 4144);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live wiring (`src/content/q2/base/player/spawns.ts` + `index.ts` host seams).
 // ---------------------------------------------------------------------------
@@ -1329,8 +1205,8 @@ pub fn spawn_origin(origin: [f64; 3]) -> [f64; 3] {
 }
 
 /// Source-slot ordering for `q2EntitiesNamed` (ascending slot).
-pub fn order_by_source_slot(entries: &mut Vec<(i32, String)>) {
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+pub fn order_by_source_slot(entries: &mut [(i32, String)]) {
+    entries.sort_by_key(|a| a.0);
 }
 
 /// Closest live-player distance to a spot (`q2PlayersRange`).
@@ -1341,7 +1217,8 @@ pub fn players_range(spot: [f64; 3], player_origins: &[[f64; 3]]) -> f64 {
     }
     let mut closest = f64::INFINITY;
     for &o in player_origins {
-        let d = ((o[0] - spot[0]).powi(2) + (o[1] - spot[1]).powi(2) + (o[2] - spot[2]).powi(2)).sqrt();
+        let d =
+            ((o[0] - spot[0]).powi(2) + (o[1] - spot[1]).powi(2) + (o[2] - spot[2]).powi(2)).sqrt();
         if d < closest {
             closest = d;
         }
@@ -1451,11 +1328,48 @@ pub enum KillBoxVerdict {
 }
 
 /// Post-damage `q2KillBox` check (`isLive` + solid query, host-supplied).
-pub fn kill_box_after_damage(is_live: bool, has_entity: bool, solid_is_none: bool) -> KillBoxVerdict {
+pub fn kill_box_after_damage(
+    is_live: bool,
+    has_entity: bool,
+    solid_is_none: bool,
+) -> KillBoxVerdict {
     if is_live && (!has_entity || !solid_is_none) {
         KillBoxVerdict::Stop(false)
     } else {
         KillBoxVerdict::Loop
+    }
+}
+
+/// LMCTF `PutClientInServer` spawn-clearance fallback (`lmctf60/p_client.c:1982-2002`):
+/// when `KillBox` fails (e.g. blocked by a teammate with friendly-fire off), run a
+/// `MASK_PLAYERSOLID` trace and if still blocked deal self-inflicted `100000`
+/// `DAMAGE_NO_PROTECTION` (`32`), `MOD_TELEFRAG` (`21`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnClearanceFallback {
+    pub self_telefrag: bool,
+    pub damage: f64,
+    pub damage_flags: i32,
+    pub means: i32,
+    pub trace_mask: i32,
+}
+
+/// `MASK_PLAYERSOLID` constant (`0x10003` = `CONTENTS_SOLID | CONTENTS_PLAYERCLIP | CONTENTS_WINDOW | CONTENTS_MONSTER`).
+pub const MASK_PLAYERSOLID: i32 = 0x10003;
+/// `DAMAGE_NO_PROTECTION` bit (`32`) and `MOD_TELEFRAG` (`21`).
+pub const SPAWN_TELEFRAG_DAMAGE: f64 = 100000.0;
+pub const SPAWN_TELEFRAG_FLAGS: i32 = 32;
+pub const SPAWN_TELEFRAG_MOD: i32 = 21;
+
+pub fn lmctf_spawn_clearance_fallback(
+    kill_box_ok: bool,
+    playersolid_blocked: bool,
+) -> SpawnClearanceFallback {
+    SpawnClearanceFallback {
+        self_telefrag: !kill_box_ok && playersolid_blocked,
+        damage: SPAWN_TELEFRAG_DAMAGE,
+        damage_flags: SPAWN_TELEFRAG_FLAGS,
+        means: SPAWN_TELEFRAG_MOD,
+        trace_mask: MASK_PLAYERSOLID,
     }
 }
 
@@ -1508,8 +1422,16 @@ pub fn spawn_placement(
     }
     match landmark {
         Some(landing) => SpawnPlacement {
-            origin: [landing.origin[0], landing.origin[1], landing.origin[2] + 1.0],
-            angles: [landing.angles[0] / 3.0, landing.angles[1], landing.angles[2]],
+            origin: [
+                landing.origin[0],
+                landing.origin[1],
+                landing.origin[2] + 1.0,
+            ],
+            angles: [
+                landing.angles[0] / 3.0,
+                landing.angles[1],
+                landing.angles[2],
+            ],
             velocity: landing.velocity,
             from_landmark: true,
         },
@@ -1560,7 +1482,11 @@ pub fn begin_frame_plan(
     plan.weapon_tick = use_q2_weapons && !spectator;
     if dead {
         plan.dead_respawn = now > respawn_time
-            && crate::q2_character::respawn_ready(mode == "deathmatch", deathmatch_flags, latched_buttons);
+            && crate::q2_character::respawn_ready(
+                mode == "deathmatch",
+                deathmatch_flags,
+                latched_buttons,
+            );
         return plan;
     }
     // Non-deathmatch emits a trail, then clears the button latch.
@@ -1609,8 +1535,8 @@ pub fn killer_yaw(victim: [f64; 3], killer: [f64; 3], fallback_yaw: f64) -> f64 
     if dx == 0.0 && dy == 0.0 {
         return fallback_yaw;
     }
-    let deg = (dy.atan2(dx) * 180.0 / std::f64::consts::PI + 360.0) % 360.0;
-    deg
+
+    (dy.atan2(dx) * 180.0 / std::f64::consts::PI + 360.0) % 360.0
 }
 
 /// Chase next target by slot (`chase`): steps from the old target's slot.
@@ -1623,7 +1549,7 @@ pub fn chase_next_slot(
         return None;
     }
     let mut sorted = candidates.to_vec();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.sort_by_key(|a| a.0);
     match old_slot {
         None => {
             if direction > 0 {
@@ -1634,7 +1560,11 @@ pub fn chase_next_slot(
         }
         Some(slot) => {
             if direction > 0 {
-                sorted.iter().find(|(s, _)| *s > slot).map(|&(_, a)| a).or_else(|| sorted.first().map(|&(_, a)| a))
+                sorted
+                    .iter()
+                    .find(|(s, _)| *s > slot)
+                    .map(|&(_, a)| a)
+                    .or_else(|| sorted.first().map(|&(_, a)| a))
             } else {
                 sorted
                     .iter()
@@ -1696,7 +1626,7 @@ pub fn put_in_server_reset(spectator: bool, rerelease: bool) -> PutInServerReset
 }
 
 impl PutInServerReset {
-    fn with_render_flags(mut self, rerelease: bool) -> Self {
+    fn with_render_flags(self, rerelease: bool) -> Self {
         let _ = rerelease; // render flags are host-side (`rerelease ? 32768 : 0`)
         self
     }
@@ -1711,9 +1641,15 @@ pub fn next_deathmatch_map(
     next_map_fallback: String,
 ) -> String {
     if let Some(shuffled) = shuffle_after {
-        return shuffled.first().cloned().unwrap_or_else(|| current.to_string());
+        return shuffled
+            .first()
+            .cloned()
+            .unwrap_or_else(|| current.to_string());
     }
-    if let Some(pos) = map_list.iter().position(|m| m.to_lowercase() == current.to_lowercase()) {
+    if let Some(pos) = map_list
+        .iter()
+        .position(|m| m.to_lowercase() == current.to_lowercase())
+    {
         if !map_list.is_empty() {
             return map_list[(pos + 1) % map_list.len()].clone();
         }

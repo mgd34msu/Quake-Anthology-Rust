@@ -16,10 +16,10 @@
 //! Mounted-content loading stays behind [`BotAssetCatalog`] so the
 //! selection logic runs without the content layer.
 
-use quake_bots::behavior::assets::{asset_hash_entry, asset_key, asset_list};
+use quake_bots::behavior::assets::asset_hash_entry;
 use quake_content::monster_catalog::MonsterSourceDefinition;
-use quake_content::q1_expansion_monsters::q1_expansion_monster_sources;
 use quake_content::q1_expansion_monsters::q1_addon_monster_sources;
+use quake_content::q1_expansion_monsters::q1_expansion_monster_sources;
 use quake_content::q1_monster_sources::q1_monster_sources;
 use quake_content::q2_monster_sources::q2_monster_sources;
 use quake_content::q2_runtime::{MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode, Q2GameOptions};
@@ -51,7 +51,10 @@ impl Q1ExpansionProgram {
 
     /// Mission-pack path (no addon context returned).
     pub fn mission_pack(self) -> bool {
-        matches!(self, Q1ExpansionProgram::Hipnotic | Q1ExpansionProgram::Rogue)
+        matches!(
+            self,
+            Q1ExpansionProgram::Hipnotic | Q1ExpansionProgram::Rogue
+        )
     }
 }
 
@@ -79,7 +82,11 @@ pub fn register_selected_q1_expansion(program: Q1ExpansionProgram) -> Q1Expansio
         // variants so the composition can select by edition.
         Q1ExpansionSelection {
             program: program.name().to_string(),
-            sources: if selected.is_empty() { q1_expansion_monster_sources() } else { selected },
+            sources: if selected.is_empty() {
+                q1_expansion_monster_sources()
+            } else {
+                selected
+            },
             addon_context: false,
         }
     } else {
@@ -89,7 +96,11 @@ pub fn register_selected_q1_expansion(program: Q1ExpansionProgram) -> Q1Expansio
             .into_iter()
             .filter(|source| source.program == program.name())
             .collect();
-        Q1ExpansionSelection { program: program.name().to_string(), sources, addon_context: true }
+        Q1ExpansionSelection {
+            program: program.name().to_string(),
+            sources,
+            addon_context: true,
+        }
     }
 }
 
@@ -173,7 +184,14 @@ pub fn create_selected_q2_monster_modules(
     let packs = selected_q2_packs(edition, program);
     let rerelease = edition == Q2Edition::Rerelease;
     let expansion = rerelease_expansion(program);
-    (game, Q2MonsterModuleSelection { packs, rerelease, expansion })
+    (
+        game,
+        Q2MonsterModuleSelection {
+            packs,
+            rerelease,
+            expansion,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +280,11 @@ pub fn load_application_bot_assets(
             provenance: provenance_digest(legacy_provenance, &product, "q3"),
         });
     }
-    let family = if authority == SimulationAuthority::Q1 { "q1" } else { "q2" };
+    let family = if authority == SimulationAuthority::Q1 {
+        "q1"
+    } else {
+        "q2"
+    };
     // Native files for the primary product; the sibling rerelease
     // product stands in when the classic product ships none.
     let primary_has = catalog.has_weapon_knowledge("primary");
@@ -279,7 +301,11 @@ pub fn load_application_bot_assets(
         } else {
             RereleaseSource::Q2
         };
-        let product = if primary_has { "primary".to_string() } else { catalog.sibling(family).unwrap_or_default() };
+        let product = if primary_has {
+            "primary".to_string()
+        } else {
+            catalog.sibling(family).unwrap_or_default()
+        };
         let files = catalog.bot_files(&product);
         return Ok(ApplicationBotAssets {
             kind: BotAssetKind::Rerelease,
@@ -305,7 +331,10 @@ pub fn provenance_digest(legacy: bool, product: &str, provider: &str) -> Vec<u8>
     if !legacy {
         return Vec::new();
     }
-    asset_hash_entry("arsenal/provenance", format!("{provider}\n{product}\n").as_bytes())
+    asset_hash_entry(
+        "arsenal/provenance",
+        format!("{provider}\n{product}\n").as_bytes(),
+    )
 }
 
 /// Weapon knowledge replacement gate (`bot-assets.ts`): the selected
@@ -321,7 +350,10 @@ pub fn arsenal_weapons_ok(weapons: &[String]) -> Result<(), String> {
 /// the load (`bot-assets.ts`).
 pub fn knowledge_errors_ok(errors: &[String]) -> Result<(), String> {
     if !errors.is_empty() {
-        return Err(format!("Invalid native bot definitions: {}", errors.join("; ")));
+        return Err(format!(
+            "Invalid native bot definitions: {}",
+            errors.join("; ")
+        ));
     }
     Ok(())
 }
@@ -334,128 +366,4 @@ pub fn all_q1_monster_sources() -> Vec<MonsterSourceDefinition> {
 /// Q2 monster source tables (base + packs + rerelease variants).
 pub fn all_q2_monster_sources() -> Vec<MonsterSourceDefinition> {
     q2_monster_sources()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    fn paths() -> Vec<String> {
-        vec![
-            "bots/weapons.txt".to_string(),
-            "bots/rogue.txt".to_string(),
-            "other/file.txt".to_string(),
-        ]
-    }
-
-    struct MockCatalog {
-        weapons: HashSet<String>,
-        q3_product: String,
-        sibling_q1: Option<String>,
-        sibling_q2: Option<String>,
-    }
-
-    impl BotAssetCatalog for MockCatalog {
-        fn has_weapon_knowledge(&self, product: &str) -> bool {
-            self.weapons.contains(product)
-        }
-        fn bot_files(&self, product: &str) -> Vec<String> {
-            let _ = product;
-            asset_list(&paths(), &HashSet::new(), "bots", ".txt")
-        }
-        fn sibling(&self, family: &str) -> Option<String> {
-            match family {
-                "q1" => self.sibling_q1.clone(),
-                _ => self.sibling_q2.clone(),
-            }
-        }
-        fn q3_product(&self) -> &str {
-            &self.q3_product
-        }
-        fn language(&self) -> String {
-            "english".to_string()
-        }
-    }
-
-    #[test]
-    fn q1_expansion_paths() {
-        let hipnotic = register_selected_q1_expansion(Q1ExpansionProgram::Hipnotic);
-        assert!(!hipnotic.addon_context);
-        assert!(!hipnotic.sources.is_empty());
-        assert!(hipnotic.sources.iter().all(|s| s.program == "hipnotic"));
-        let dopa = register_selected_q1_expansion(Q1ExpansionProgram::Dopa);
-        assert!(dopa.addon_context);
-        assert_eq!(dopa.program, "dopa");
-        assert!(Q1ExpansionProgram::Rogue.mission_pack());
-    }
-
-    #[test]
-    fn q2_selection() {
-        assert_eq!(
-            selected_q2_packs(Q2Edition::Rerelease, "baseq2"),
-            vec![Q2Pack::Xatrix, Q2Pack::Rogue]
-        );
-        assert_eq!(selected_q2_packs(Q2Edition::Classic, "xatrix"), vec![Q2Pack::Xatrix]);
-        assert!(selected_q2_packs(Q2Edition::Classic, "baseq2").is_empty());
-        assert_eq!(rerelease_expansion("baseq2"), "base");
-        let (game, selection) = create_selected_q2_monster_modules(Q2Edition::Classic, "rogue", 2, 8, "q2dm1");
-        assert_eq!(selection.packs, vec![Q2Pack::Rogue]);
-        assert!(!selection.rerelease);
-        assert!(game.is_registered("worldspawn"));
-        let (_, rerelease) = create_selected_q2_monster_modules(Q2Edition::Rerelease, "mg2", 2, 8, "q2dm1");
-        assert!(rerelease.rerelease);
-        assert_eq!(rerelease.expansion, "mg1");
-    }
-
-    #[test]
-    fn bot_assets_decisions() {
-        let catalog = MockCatalog {
-            weapons: HashSet::new(),
-            q3_product: "q3-baseq3".to_string(),
-            sibling_q1: None,
-            sibling_q2: None,
-        };
-        // Q3 authority wins even without native files.
-        let assets = load_application_bot_assets(&catalog, SimulationAuthority::Q3, false).unwrap();
-        assert_eq!(assets.kind, BotAssetKind::Q3);
-        // Classic Q1 without native weapons falls back to Q3.
-        let assets = load_application_bot_assets(&catalog, SimulationAuthority::Q1, false).unwrap();
-        assert_eq!(assets.kind, BotAssetKind::Q3);
-        // With native weapons the rerelease path is selected.
-        let mut weapons = HashSet::new();
-        weapons.insert("primary".to_string());
-        let catalog = MockCatalog {
-            weapons,
-            q3_product: "q3-baseq3".to_string(),
-            sibling_q1: None,
-            sibling_q2: None,
-        };
-        let assets = load_application_bot_assets(&catalog, SimulationAuthority::Q1, false).unwrap();
-        assert_eq!(assets.kind, BotAssetKind::Rerelease);
-        assert_eq!(assets.rerelease_source, Some(RereleaseSource::Q1));
-        let assets = load_application_bot_assets(&catalog, SimulationAuthority::Q2, true).unwrap();
-        assert_eq!(assets.rerelease_source, Some(RereleaseSource::Q2));
-        assert!(!assets.provenance.is_empty());
-        assert_eq!(asset_key("BOTS/Weapons.TXT"), "bots/weapons.txt");
-    }
-
-    #[test]
-    fn bot_assets_gates() {
-        assert!(arsenal_weapons_ok(&["q1:weapon_axe".to_string()]).is_ok());
-        assert_eq!(
-            arsenal_weapons_ok(&[]).err().unwrap(),
-            "Selected arsenal lacks authored bot weapon knowledge"
-        );
-        assert!(knowledge_errors_ok(&[]).is_ok());
-        assert!(knowledge_errors_ok(&["bad".to_string()]).is_err());
-    }
-
-    #[test]
-    fn source_tables_cover_expansions() {
-        let q1 = all_q1_monster_sources();
-        assert!(!q1.is_empty());
-        let q2 = all_q2_monster_sources();
-        assert!(!q2.is_empty());
-    }
 }

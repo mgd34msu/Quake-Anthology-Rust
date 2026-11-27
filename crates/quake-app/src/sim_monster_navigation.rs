@@ -13,12 +13,16 @@
 
 use std::collections::HashMap;
 
-use quake_bots::navigation::graph_build::{navigation_from_asset, NavAsset, NavMapIdentity, NavigationGraph};
-use quake_bots::navigation::load::{preload_navigation, PreparedNavigation, NavigationResourceStore};
+use quake_bots::navigation::graph_build::{
+    navigation_from_asset, NavAsset, NavMapIdentity, NavigationGraph,
+};
+use quake_bots::navigation::load::{
+    preload_navigation, NavigationResourceStore, PreparedNavigation,
+};
 use quake_bots::navigation::movement::MovementKind;
 use quake_bots::navigation::{MovementFamily, NavigationProfile, TravelMode};
-use quake_contracts::math::{bounds, vec3, Bounds, Vec3};
 use quake_content::q1_monster_runtime::mg3_path_result;
+use quake_contracts::math::{bounds, vec3, Bounds, Vec3};
 
 use crate::bot_objectives::{
     mg3_monster_admitted, mg3_monster_connected, mg3_monster_profile_drop,
@@ -33,7 +37,12 @@ use crate::simulation_misc::{
 pub fn monster_nav_cache_key(bounds: Bounds, flags: i32) -> String {
     format!(
         "[{:?},{:?},{:?},{:?},{:?},{:?},{}]",
-        bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z,
+        bounds.min.x,
+        bounds.min.y,
+        bounds.min.z,
+        bounds.max.x,
+        bounds.max.y,
+        bounds.max.z,
         flags & 3
     )
 }
@@ -41,6 +50,49 @@ pub fn monster_nav_cache_key(bounds: Bounds, flags: i32) -> String {
 /// MG3 content gate (`content.split(":")[2] === "mg3"`).
 pub fn monster_content_is_mg3(engine_content: &str) -> bool {
     engine_content.split(':').nth(2) == Some("mg3")
+}
+
+/// Map identity for `preloadNavigation` (`monster-navigation.ts:26`):
+/// name is the requested path, format the decoded world kind and digest
+/// the geometry digest.
+pub fn monster_nav_map_identity(name: &str, format: &str, digest: &str) -> NavMapIdentity {
+    NavMapIdentity {
+        name: name.to_string(),
+        format: format.to_string(),
+        digest: digest.to_string(),
+    }
+}
+
+/// `NavigationWorld.revision` getter (`monster-navigation.ts:97-99`):
+/// simulation time in milliseconds.
+pub fn monster_nav_world_revision(time_seconds: f64) -> u32 {
+    (time_seconds * 1000.0) as u32
+}
+
+/// `forActor` cache key with the removed-actor gate
+/// (`monster-navigation.ts:43-44`): `None` bounds means the movement
+/// read found no state, so there is no runtime.
+pub fn monster_actor_key(bounds: Option<Bounds>, flags: i32) -> Option<String> {
+    bounds.map(|value| monster_nav_cache_key(value, flags))
+}
+
+/// Early `admit` rejections in TS order (`monster-navigation.ts:71-77`):
+/// mode, removed actor, then continuity gap.
+pub fn monster_admission_rejection(
+    state_present: bool,
+    mode: &str,
+    gap: f64,
+) -> Option<&'static str> {
+    if !mg3_monster_admitted(mode) {
+        return Some("MG3 path walking cannot execute this traversal");
+    }
+    if !state_present {
+        return Some("Monster was removed");
+    }
+    if !mg3_monster_connected(gap) {
+        return Some("Monster route segments are disconnected");
+    }
+    None
 }
 
 /// Install movement gate: MG3 monsters require Q1 source movement.
@@ -118,6 +170,7 @@ pub struct ApplicationMonsterNavigation {
     installed: bool,
     graphs: HashMap<String, NavigationGraph>,
     paths: HashMap<u64, CachedRoute>,
+    actor_keys: HashMap<u64, String>,
     generation: i64,
 }
 
@@ -141,6 +194,7 @@ impl ApplicationMonsterNavigation {
             installed: false,
             graphs: HashMap::new(),
             paths: HashMap::new(),
+            actor_keys: HashMap::new(),
             generation: 0,
         }))
     }
@@ -153,6 +207,7 @@ impl ApplicationMonsterNavigation {
             installed: false,
             graphs: HashMap::new(),
             paths: HashMap::new(),
+            actor_keys: HashMap::new(),
             generation: 0,
         }
     }
@@ -177,13 +232,13 @@ impl ApplicationMonsterNavigation {
     /// monsters and nothing to install; otherwise the selected movement
     /// must be Q1. Duplicate install errors like the content registry.
     pub fn install(&mut self, source_present: bool, movement_kind: &str) -> Result<(), String> {
-        if self.installed {
-            return Err("MG3 monster navigation is already registered".to_string());
-        }
         if !source_present {
             return Ok(());
         }
         require_q1_movement(movement_kind)?;
+        if self.installed {
+            return Err("MG3 monster navigation is already registered".to_string());
+        }
         self.installed = true;
         Ok(())
     }
@@ -204,13 +259,21 @@ impl ApplicationMonsterNavigation {
         let graph = match &self.prepared.asset {
             Some(quake_bots::navigation::load::PreparedAsset::Aas(aas)) => {
                 let asset = NavAsset::Aas(aas);
-                navigation_from_asset(&asset, profile, &world as &dyn quake_bots::navigation::graph_build::NavWorld)
-                    .ok()?
+                navigation_from_asset(
+                    &asset,
+                    profile,
+                    &world as &dyn quake_bots::navigation::graph_build::NavWorld,
+                )
+                .ok()?
             }
             Some(quake_bots::navigation::load::PreparedAsset::Kex(kex)) => {
                 let asset = NavAsset::Kex(kex);
-                navigation_from_asset(&asset, profile, &world as &dyn quake_bots::navigation::graph_build::NavWorld)
-                    .ok()?
+                navigation_from_asset(
+                    &asset,
+                    profile,
+                    &world as &dyn quake_bots::navigation::graph_build::NavWorld,
+                )
+                .ok()?
             }
             None => return None,
         };
@@ -266,12 +329,22 @@ impl ApplicationMonsterNavigation {
     ) -> i32 {
         if is_close(&goal, &origin) {
             self.paths.remove(&actor);
+            self.actor_keys.remove(&actor);
             return mg3_path_result::REACHED_GOAL;
         }
+        let current_key = monster_nav_cache_key(bounds, flags);
+        let hull_changed = self
+            .actor_keys
+            .get(&actor)
+            .map(|stored| stored != &current_key)
+            .unwrap_or(false);
         let needs_plan = match self.paths.get(&actor) {
             None => true,
             Some(path) => {
-                vec_distance(&goal, &path.goal) > 1.0 || path.cursor >= path.points.len()
+                vec_distance(&goal, &path.goal) > 1.0
+                    || path.cursor >= path.points.len()
+                    || hull_changed
+                    || !Self::route_still_valid(path, "walk")
             }
         };
         if needs_plan {
@@ -281,6 +354,7 @@ impl ApplicationMonsterNavigation {
                     let points: Vec<Vec3> = steps.into_iter().map(|step| step.point).collect();
                     if points.is_empty() {
                         self.paths.remove(&actor);
+                        self.actor_keys.remove(&actor);
                         return mg3_path_result::ERROR;
                     }
                     self.paths.insert(
@@ -292,9 +366,11 @@ impl ApplicationMonsterNavigation {
                             generation: self.generation,
                         },
                     );
+                    self.actor_keys.insert(actor, current_key);
                 }
                 Err(_) => {
                     self.paths.remove(&actor);
+                    self.actor_keys.remove(&actor);
                     return mg3_path_result::ERROR;
                 }
             }
@@ -305,6 +381,7 @@ impl ApplicationMonsterNavigation {
         }
         if path.cursor >= path.points.len() {
             self.paths.remove(&actor);
+            self.actor_keys.remove(&actor);
             return mg3_path_result::REACHED_PATH_END;
         }
         let next = path.points[path.cursor];
@@ -314,6 +391,7 @@ impl ApplicationMonsterNavigation {
         let step = distance.abs().min(horizontal);
         if step == 0.0 || blocked {
             self.paths.remove(&actor);
+            self.actor_keys.remove(&actor);
             return mg3_path_result::MOVE_BLOCKED;
         }
         mg3_path_result::IN_PROGRESS
@@ -322,6 +400,7 @@ impl ApplicationMonsterNavigation {
     /// Drop one actor's cached route (`onRelease`).
     pub fn release(&mut self, actor: u64) {
         self.paths.remove(&actor);
+        self.actor_keys.remove(&actor);
     }
 
     pub fn path_count(&self) -> usize {
@@ -345,7 +424,16 @@ impl ApplicationMonsterNavigation {
             if cursor > points.len() {
                 return Err("navigation cursor exceeds route".to_string());
             }
-            self.paths.insert(actor, CachedRoute { goal, points, cursor, generation });
+            self.paths.insert(
+                actor,
+                CachedRoute {
+                    goal,
+                    points,
+                    cursor,
+                    generation,
+                },
+            );
+            self.actor_keys.remove(&actor);
         }
         Ok(())
     }
@@ -355,9 +443,10 @@ impl ApplicationMonsterNavigation {
     /// world revision in the shell).
     pub fn route_still_valid(route: &CachedRoute, mode: &str) -> bool {
         mg3_monster_admitted(mode)
-            && route.points.iter().all(|point| {
-                point.x.is_finite() && point.y.is_finite() && point.z.is_finite()
-            })
+            && route
+                .points
+                .iter()
+                .all(|point| point.x.is_finite() && point.y.is_finite() && point.z.is_finite())
     }
 }
 

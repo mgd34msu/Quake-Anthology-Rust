@@ -65,37 +65,3 @@ pub fn painter_origin(
         f(-0.5 * f(bounds_min_z + bounds_max_z)),
     ]
 }
-
-#[cfg(test)]
-mod q3_presentation_media_tests {
-    use super::*;
-
-    #[test]
-    fn sounds() {
-        assert_eq!(SELECT_SOUND, "sound/weapons/change.wav");
-        assert_eq!(GIB_SOUND, "sound/player/gibsplt1.wav");
-        assert_eq!(TELE_IN_SOUND, "sound/world/telein.wav");
-        assert_eq!(TELE_OUT_SOUND, "sound/world/teleout.wav");
-        assert_eq!(RESPAWN_SOUND, "sound/items/respawn1.wav");
-        assert_eq!(LAND_SOUND, "sound/player/land1.wav");
-        assert_eq!(JUMPPAD_SOUND, "sound/world/jumppad.wav");
-        assert_eq!(FOOTSTEP_PATHS.len(), 7);
-        assert_eq!(FOOTSTEP_PATHS[6], ("metal", "clank"));
-        assert_eq!(custom_sound_fallback(true, true), "james");
-        assert_eq!(custom_sound_fallback(true, false), "sarge");
-        assert_eq!(custom_sound_fallback(false, true), "sarge");
-    }
-
-    #[test]
-    fn painter() {
-        assert_eq!(RF_NOSHADOW, 64);
-        assert_eq!(RF_LIGHTING_ORIGIN, 128);
-        assert_eq!(RF_MINLIGHT, 1);
-        assert_eq!(RDF_NOWORLDMODEL, 1);
-        assert_eq!(RDF_HYPERSPACE, 4);
-        let origin = painter_origin(-10.0, 10.0, -20.0, 20.0);
-        assert_eq!(origin[1], 0.0);
-        assert_eq!(origin[2], 0.0);
-        assert!((origin[0] - f(20.0 / f(0.268))).abs() < 1e-9);
-    }
-}

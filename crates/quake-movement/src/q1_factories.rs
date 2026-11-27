@@ -79,7 +79,7 @@ fn netquake_context<'a>(
         input.fields.actor.clone(),
         input.fields.environment.clone(),
         input.fields.shape.clone(),
-        input.fields.current_bounds.clone(),
+        input.fields.current_bounds,
         input.state.move_type,
         MovementOptions::default(),
     )
@@ -94,7 +94,7 @@ fn quakeworld_context<'a>(
         input.fields.actor.clone(),
         input.fields.environment.clone(),
         input.fields.shape.clone(),
-        input.fields.current_bounds.clone(),
+        input.fields.current_bounds,
         input.state.spectator,
         MovementOptions::default(),
     )
@@ -149,28 +149,32 @@ pub fn move_net_quake(
     );
     let (state, command) = match continuation {
         quake_contracts::movement::MovementInputContinuation::ActorRemoved => {
+            // TS `moveNetQuake` (netquake.ts:661-664) still closes the
+            // application with the input state; the actor-removed result
+            // wins either way and carries empty effects.
+            let _ = (application.end)(&MovementState::Q1Netquake(input.state.clone()), false, None);
             return Ok(actor_removed_q1(input, Vec::new()));
         }
         quake_contracts::movement::MovementInputContinuation::Continue { state, command } => {
             (state, command)
         }
     };
+    let end_on_error = |state: &Q1MovementState| {
+        let _ = (application.end)(&MovementState::Q1Netquake(state.clone()), true, None);
+    };
     let MovementState::Q1Netquake(next_state) = state else {
+        // TS catches the dialect throw and ends the application with the
+        // input state (the pre-`begin` state; rebinding happens after).
+        end_on_error(&input.state);
         return Err("Input output changed NetQuake dialect".to_string());
     };
     let UserCommand::Q1Netquake(next_command) = command else {
+        end_on_error(&input.state);
         return Err("Input output changed NetQuake dialect".to_string());
     };
     let mut current = input.clone();
     current.state = next_state;
     current.command = next_command;
-    let end_on_error = |state: &Q1MovementState| {
-        let _ = (application.end)(
-            &MovementState::Q1Netquake(state.clone()),
-            true,
-            None,
-        );
-    };
     let prepared = match prepare_net_quake(&current, services) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -178,8 +182,12 @@ pub fn move_net_quake(
             return Err(error);
         }
     };
-    current.state = prepared;
-    let result = match physics_net_quake(&current, services) {
+    // Pre-prepare state stays in `current` for the error/end paths:
+    // TS builds the physics input as `{...current, state: prepare(...)}`
+    // without rebinding, so those paths end with the `begin` state.
+    let mut physics_input = current.clone();
+    physics_input.state = prepared;
+    let result = match physics_net_quake(&physics_input, services) {
         Ok(result) => result,
         Err(error) => {
             end_on_error(&current.state);
@@ -267,31 +275,55 @@ pub fn move_quake_world(
             ) {
                 quake_contracts::movement::MovementInputContinuation::ActorRemoved => {
                     step.context.removed = true;
+                    // TS `step` (quakeworld.ts:387-389) still closes the
+                    // application with the unchanged state below.
+                    let end_state = MovementState::Q1Quakeworld(step.state.clone());
+                    match (application.end)(&end_state, false, None) {
+                        MovementContinuation::ActorRemoved => {
+                            step.context.removed = true;
+                        }
+                        MovementContinuation::Continue { state: after_state } => {
+                            let MovementState::Q1Quakeworld(after_quakeworld) = after_state else {
+                                return Err(
+                                    "Input completion changed QuakeWorld dialect".to_string()
+                                );
+                            };
+                            step.state = after_quakeworld;
+                        }
+                    }
                 }
-                quake_contracts::movement::MovementInputContinuation::Continue { state, command } => {
+                quake_contracts::movement::MovementInputContinuation::Continue {
+                    state,
+                    command,
+                } => {
                     let MovementState::Q1Quakeworld(next_state) = state else {
+                        // TS catches the dialect throw and ends the
+                        // application with the pre-slice state first.
+                        let end_state = MovementState::Q1Quakeworld(step.state.clone());
+                        let _ = (application.end)(&end_state, true, None);
                         return Err("Input output changed command dialect".to_string());
                     };
                     let UserCommand::Q1Quakeworld(next_command) = command else {
+                        let end_state = MovementState::Q1Quakeworld(step.state.clone());
+                        let _ = (application.end)(&end_state, true, None);
                         return Err("Input output changed command dialect".to_string());
                     };
                     step.state = next_state;
                     step.step_physics(input, next_command, height);
-                    if !step.context.removed {
-                        let end_state = MovementState::Q1Quakeworld(step.state.clone());
-                        match (application.end)(&end_state, false, None) {
-                            MovementContinuation::ActorRemoved => {
-                                step.context.removed = true;
-                            }
-                            MovementContinuation::Continue { state: after_state } => {
-                                let MovementState::Q1Quakeworld(after_quakeworld) = after_state
-                                else {
-                                    return Err(
-                                        "Input completion changed QuakeWorld dialect".to_string()
-                                    );
-                                };
-                                step.state = after_quakeworld;
-                            }
+                    // TS calls `end` unconditionally after `stepPhysics`,
+                    // even when the slice made the actor removed.
+                    let end_state = MovementState::Q1Quakeworld(step.state.clone());
+                    match (application.end)(&end_state, false, None) {
+                        MovementContinuation::ActorRemoved => {
+                            step.context.removed = true;
+                        }
+                        MovementContinuation::Continue { state: after_state } => {
+                            let MovementState::Q1Quakeworld(after_quakeworld) = after_state else {
+                                return Err(
+                                    "Input completion changed QuakeWorld dialect".to_string()
+                                );
+                            };
+                            step.state = after_quakeworld;
                         }
                     }
                 }
@@ -340,7 +372,8 @@ impl MovementProvider for NetquakeMovementProvider {
         input: &Q1MovementInput,
         services: &dyn MovementServices,
     ) -> Q1MovementResult {
-        move_net_quake(input, services).unwrap_or_else(|error| panic!("NetQuake move failed: {error}"))
+        move_net_quake(input, services)
+            .unwrap_or_else(|error| panic!("NetQuake move failed: {error}"))
     }
 }
 
@@ -365,7 +398,8 @@ impl MovementProvider for QuakeworldMovementProvider {
         input: &QwMovementInput,
         services: &dyn MovementServices,
     ) -> QwMovementResult {
-        move_quake_world(input, services).unwrap_or_else(|error| panic!("QuakeWorld move failed: {error}"))
+        move_quake_world(input, services)
+            .unwrap_or_else(|error| panic!("QuakeWorld move failed: {error}"))
     }
 }
 
@@ -430,10 +464,9 @@ impl<S: crate::q1_monster_decisions::MonsterServices> Q1MonsterMovement<S> {
 
     /// `closeEnough`.
     pub fn close_enough(&mut self, actor: &str, goal: &str, distance: f64) -> bool {
-        let (Some(self_state), Some(target)) = (
-            self.services.read(actor),
-            self.services.read_target(goal),
-        ) else {
+        let (Some(self_state), Some(target)) =
+            (self.services.read(actor), self.services.read_target(goal))
+        else {
             return false;
         };
         crate::q1_monster_decisions::close_enough(
@@ -450,7 +483,13 @@ impl<S: crate::q1_monster_decisions::MonsterServices> Q1MonsterMovement<S> {
 
     /// `moveToGoal` (range mode; `contact = true` is contact mode).
     pub fn move_to_goal(&mut self, actor: &str, goal: &str, distance: f64, contact: bool) {
-        crate::q1_monster_decisions::move_to_goal(&mut self.services, actor, goal, distance, contact)
+        crate::q1_monster_decisions::move_to_goal(
+            &mut self.services,
+            actor,
+            goal,
+            distance,
+            contact,
+        )
     }
 }
 
@@ -460,4 +499,3 @@ pub fn create_q1_monster_movement<S: crate::q1_monster_decisions::MonsterService
 ) -> Q1MonsterMovement<S> {
     Q1MonsterMovement::new(services)
 }
-

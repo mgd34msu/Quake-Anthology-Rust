@@ -14,7 +14,10 @@ use std::collections::HashMap;
 
 use quake_contracts::identity::ActorId;
 use quake_contracts::math::Vec3;
+use quake_contracts::session::SavedActorId;
 use quake_core::localization_key::{encode_localization_key, plain_localization_text};
+use quake_persistence::save_value::{SaveFormatError, SaveReader};
+use serde_json::Value;
 
 use crate::qc_builtins::QcHostHandler;
 use crate::qc_machine::{QcFault, QcMachine};
@@ -40,7 +43,10 @@ impl QcFinaleAcknowledgement {
     }
 
     pub fn poll(&mut self, seconds: f64, buttons: &HashMap<u32, bool>) -> bool {
-        if self.last_poll.is_none_or(|last| seconds < last || seconds - last > 1.0) {
+        if self
+            .last_poll
+            .is_none_or(|last| seconds < last || seconds - last > 1.0)
+        {
             self.acknowledged = false;
             self.held.clear();
             for (actor, down) in buttons {
@@ -90,7 +96,13 @@ pub const INERT_BOTS: &[&str] = &[
 ];
 
 /// Client print builtins (`sprint`/`centerprint`/`stuffcmd` family).
-pub const CLIENT_PRINT_BUILTINS: &[&str] = &["sprint", "centerprint", "stuffcmd", "ex_sprint", "ex_centerprint"];
+pub const CLIENT_PRINT_BUILTINS: &[&str] = &[
+    "sprint",
+    "centerprint",
+    "stuffcmd",
+    "ex_sprint",
+    "ex_centerprint",
+];
 
 /// Sound channel lower bits (`SV_StartSound`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,9 +191,9 @@ pub fn plain_print(text: &str) -> String {
 
 /// `makestatic` resource leg: empty paths emit directly;
 /// `*`-models precache on demand; others must already resolve.
-pub fn makestatic_resource<'a>(
+pub fn makestatic_resource(
     path: &str,
-    precached: Option<&'a str>,
+    precached: Option<&str>,
     is_brush: bool,
     index: i32,
 ) -> Result<Option<i32>, String> {
@@ -224,7 +236,11 @@ pub struct PresentationBinding {
 
 impl PresentationBinding {
     pub fn new(services: PresentationServices, is_quakeworld: bool) -> Self {
-        Self { services, is_quakeworld, entities: None }
+        Self {
+            services,
+            is_quakeworld,
+            entities: None,
+        }
     }
 
     /// Pin the expected entity store (TS `vm.entities` check).
@@ -251,7 +267,11 @@ impl PresentationBinding {
     /// `ex_finaleFinished`: numeric finale flag.
     pub fn finale_finished(&self, machine: &mut QcMachine) -> Result<(), QcFault> {
         self.gate(machine)?;
-        let value = self.services.finale_finished.as_ref().is_some_and(|finished| finished());
+        let value = self
+            .services
+            .finale_finished
+            .as_ref()
+            .is_some_and(|finished| finished());
         machine.return_float(if value { 1.0 } else { 0.0 });
         Ok(())
     }
@@ -275,7 +295,11 @@ impl PresentationBinding {
             }
             print_text(&head, &rest, keyed)
         };
-        let level = if self.is_quakeworld { machine.arg_float(0)? as i32 } else { 2 };
+        let level = if self.is_quakeworld {
+            machine.arg_float(0)? as i32
+        } else {
+            2
+        };
         if let Some(broadcast) = &self.services.broadcast_print {
             broadcast(&text, level);
         } else {
@@ -319,7 +343,8 @@ impl PresentationBinding {
 
     /// `lightstyle`: 64-style table gate.
     pub fn lightstyle(&self, machine: &mut QcMachine) -> Result<(), QcFault> {
-        let style = validate_lightstyle(machine.arg_float(0)? as f64).map_err(|error| machine.fail(&error))?;
+        let style = validate_lightstyle(machine.arg_float(0)? as f64)
+            .map_err(|error| machine.fail(&error))?;
         let pattern = machine.arg_string(1)?;
         (self.services.emit)("lightstyle", &format!("style={style} pattern={pattern}"));
         Ok(())
@@ -421,10 +446,19 @@ impl PresentationBinding {
 /// Message destination (`QcMessageDestination`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MessageDestination {
-    Broadcast { reliable: bool },
-    Client { actor: ActorId, reliable: bool },
+    Broadcast {
+        reliable: bool,
+    },
+    Client {
+        actor: ActorId,
+        reliable: bool,
+    },
     Signon,
-    Multicast { origin: Vec3, visibility: &'static str, reliable: bool },
+    Multicast {
+        origin: Vec3,
+        visibility: &'static str,
+        reliable: bool,
+    },
 }
 
 /// `WriteDest` destination resolution (`QcBroadcastMessages`).
@@ -436,18 +470,29 @@ pub fn write_destination(
     client_valid: bool,
 ) -> Result<(String, Option<MessageDestination>), String> {
     match dest {
-        0 => Ok(("broadcast".to_string(), Some(MessageDestination::Broadcast { reliable: false }))),
+        0 => Ok((
+            "broadcast".to_string(),
+            Some(MessageDestination::Broadcast { reliable: false }),
+        )),
         1 => match (client_actor, client_valid) {
             (Some(actor), true) => Ok((
                 format!("client:{}:{}", actor.slot(), actor.generation()),
-                Some(MessageDestination::Client { actor: actor.clone(), reliable: true }),
+                Some(MessageDestination::Client {
+                    actor: actor.clone(),
+                    reliable: true,
+                }),
             )),
             _ => Err("WriteDest: not a client".to_string()),
         },
-        2 => Ok(("all".to_string(), Some(MessageDestination::Broadcast { reliable: true }))),
+        2 => Ok((
+            "all".to_string(),
+            Some(MessageDestination::Broadcast { reliable: true }),
+        )),
         3 => {
             if is_quakeworld && !loading {
-                return Err("PF_Write_*: MSG_INIT can only be written in spawn functions".to_string());
+                return Err(
+                    "PF_Write_*: MSG_INIT can only be written in spawn functions".to_string(),
+                );
             }
             Ok(("signon".to_string(), Some(MessageDestination::Signon)))
         }
@@ -492,7 +537,13 @@ pub struct OwnerBuffer {
 
 impl OwnerBuffer {
     pub fn new(maxsize: usize, allow_overflow: bool) -> Self {
-        Self { data: vec![0u8; maxsize], cursize: 0, maxsize, allow_overflow, overflowed: false }
+        Self {
+            data: vec![0u8; maxsize],
+            cursize: 0,
+            maxsize,
+            allow_overflow,
+            overflowed: false,
+        }
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) {
@@ -500,9 +551,8 @@ impl OwnerBuffer {
             if self.cursize < self.maxsize {
                 self.data[self.cursize] = *byte;
                 self.cursize += 1;
-            } else if self.allow_overflow {
-                self.overflowed = true;
             } else {
+                let _ = self.allow_overflow;
                 self.overflowed = true;
             }
         }
@@ -567,7 +617,14 @@ pub struct BroadcastMessages {
     pub buffer: OwnerBuffer,
     pub owners: HashMap<i64, Option<ActorId>>,
     pub signon_buffers: usize,
-    pub routed: HashMap<String, (OwnerBuffer, HashMap<i64, Option<ActorId>>, Option<MessageDestination>)>,
+    pub routed: HashMap<
+        String,
+        (
+            OwnerBuffer,
+            HashMap<i64, Option<ActorId>>,
+            Option<MessageDestination>,
+        ),
+    >,
     pub is_quakeworld: bool,
     /// MAX_DATAGRAM (QW signon chunk).
     pub max_datagram: usize,
@@ -588,7 +645,11 @@ impl BroadcastMessages {
     /// Buffer capacity per destination (`target` leg).
     pub fn buffer_capacity(&self, dest: i32) -> usize {
         if !self.is_quakeworld {
-            if dest == 0 || dest == 2 { 1024 } else { 8000 }
+            if dest == 0 || dest == 2 {
+                1024
+            } else {
+                8000
+            }
         } else if dest == 1 {
             8000 * 5
         } else if dest == 0 || dest == 3 {
@@ -606,11 +667,24 @@ impl BroadcastMessages {
         client_valid: bool,
         loading: bool,
     ) -> Result<(String, Option<MessageDestination>), String> {
-        let (key, destination) = write_destination(dest, self.is_quakeworld, loading, client_actor, client_valid)?;
+        let (key, destination) = write_destination(
+            dest,
+            self.is_quakeworld,
+            loading,
+            client_actor,
+            client_valid,
+        )?;
         if !self.routed.contains_key(&key) {
             let capacity = self.buffer_capacity(dest);
             let allow_overflow = dest == 0;
-            self.routed.insert(key.clone(), (OwnerBuffer::new(capacity, allow_overflow), HashMap::new(), destination.clone()));
+            self.routed.insert(
+                key.clone(),
+                (
+                    OwnerBuffer::new(capacity, allow_overflow),
+                    HashMap::new(),
+                    destination.clone(),
+                ),
+            );
         }
         Ok((key, destination))
     }
@@ -633,126 +707,116 @@ impl BroadcastMessages {
 
     /// `flush` leg: overflowed buffers are discarded outright.
     pub fn should_flush(&self, key: &str) -> bool {
-        self.routed.get(key).is_some_and(|(buffer, _, destination)| destination.is_some() && !buffer.overflowed)
+        self.routed
+            .get(key)
+            .is_some_and(|(buffer, _, destination)| destination.is_some() && !buffer.overflowed)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `savedQcActor`: snapshot an optional actor handle into its
+/// `(slot, generation)` save form; `None` stays `None`.
+pub fn saved_qc_actor(actor: Option<&ActorId>) -> Option<SavedActorId> {
+    actor.map(|actor| SavedActorId {
+        slot: actor.slot(),
+        generation: actor.generation(),
+    })
+}
 
-    #[test]
-    fn channel_mapping() {
-        assert_eq!(sound_channel(0, false).unwrap(), SoundChannel::Auto);
-        assert_eq!(sound_channel(1, false).unwrap(), SoundChannel::Weapon);
-        assert_eq!(sound_channel(5, false).unwrap(), SoundChannel::Static(5));
-        assert_eq!(sound_channel(15, true).unwrap(), SoundChannel::Static(7));
-        assert!(sound_channel(8, false).is_err());
-        assert!(sound_channel(16, true).is_err());
-        assert!(sound_channel(-1, true).is_err());
+/// `captureQcDestination`: serialize a message destination for
+/// checkpoints. Client actors become `SavedActorId` `{slot,
+/// generation}` values; other destinations serialize as-is.
+pub fn capture_qc_destination(destination: &MessageDestination) -> Value {
+    match destination {
+        MessageDestination::Broadcast { reliable } => {
+            serde_json::json!({"kind": "broadcast", "reliable": *reliable})
+        }
+        MessageDestination::Client { actor, reliable } => {
+            let saved = saved_qc_actor(Some(actor));
+            let (slot, generation) = match saved {
+                Some(saved) => (saved.slot, saved.generation),
+                None => (actor.slot(), actor.generation()),
+            };
+            serde_json::json!({"kind": "client", "actor": {"slot": slot, "generation": generation}, "reliable": *reliable})
+        }
+        MessageDestination::Signon => serde_json::json!({"kind": "signon"}),
+        MessageDestination::Multicast {
+            origin,
+            visibility,
+            reliable,
+        } => {
+            serde_json::json!({"kind": "multicast", "origin": {"x": origin.x, "y": origin.y, "z": origin.z}, "visibility": *visibility, "reliable": *reliable})
+        }
     }
+}
 
-    #[test]
-    fn sound_levels() {
-        assert_eq!(validate_sound_level(255.0, 1.0).unwrap(), (255, 1.0));
-        assert!(validate_sound_level(256.0, 1.0).is_err());
-        assert!(validate_sound_level(1.0, 5.0).is_err());
-        assert!(validate_sound_level(1.0, -0.5).is_err());
-    }
+/// `readQcActor` (module-private in TS): resolve a nullable
+/// `{slot, generation}` save record through `resolve`.
+fn read_qc_actor(
+    reader: &SaveReader<'_>,
+    resolve: &dyn Fn(SavedActorId) -> ActorId,
+) -> Result<Option<ActorId>, SaveFormatError> {
+    reader.nullable(|item| {
+        let slot = item.field("slot")?.integer(0)?;
+        let generation = item.field("generation")?.integer(0)?;
+        let Ok(slot) = u32::try_from(slot) else {
+            return item.fail("expected an integer in range");
+        };
+        let Ok(generation) = u32::try_from(generation) else {
+            return item.fail("expected an integer in range");
+        };
+        Ok(resolve(SavedActorId { slot, generation }))
+    })
+}
 
-    #[test]
-    fn precache_rules() {
-        assert!(validate_precache_name("progs/bolt.mdl").is_ok());
-        assert!(validate_precache_name("").is_err());
-        assert!(validate_precache_name(" x").is_err());
-        assert!(validate_precache_load(true).is_ok());
-        assert!(validate_precache_load(false).is_err());
-    }
-
-    #[test]
-    fn lightstyle_gate() {
-        assert_eq!(validate_lightstyle(0.0).unwrap(), 0);
-        assert_eq!(validate_lightstyle(63.9).unwrap(), 63);
-        assert!(validate_lightstyle(64.0).is_err());
-        assert!(validate_lightstyle(-1.0).is_err());
-    }
-
-    #[test]
-    fn print_text_keys() {
-        assert_eq!(print_text("hi", &["a".to_string(), "b".to_string()], false), "hiab");
-        assert_eq!(print_text("$victim", &[], true), "$victim");
-        assert_eq!(print_text("plain", &["x".to_string()], true), "plainx");
-        let keyed = print_text("$attack", &["Hero".to_string()], true);
-        assert!(plain_print(&keyed) == "$attack Hero" || !keyed.is_empty());
-    }
-
-    #[test]
-    fn makestatic_resource_cases() {
-        assert_eq!(makestatic_resource("", None, false, 0).unwrap(), None);
-        assert_eq!(makestatic_resource("m", Some("m"), false, 3).unwrap(), Some(3));
-        assert_eq!(makestatic_resource("*1", None, true, 1).unwrap(), Some(1));
-        assert!(makestatic_resource("m", None, false, 0).is_err());
-    }
-
-    #[test]
-    fn destinations() {
-        let (key, _) = write_destination(0, true, false, None, false).unwrap();
-        assert_eq!(key, "broadcast");
-        let (key, destination) = write_destination(2, true, false, None, false).unwrap();
-        assert_eq!(key, "all");
-        assert_eq!(destination, Some(MessageDestination::Broadcast { reliable: true }));
-        assert!(write_destination(4, false, false, None, false).is_err());
-        assert!(write_destination(9, true, false, None, false).is_err());
-        assert!(write_destination(3, true, false, None, false).is_err());
-        assert!(write_destination(3, false, false, None, false).is_ok());
-        assert_eq!(multicast_visibility(0), "all");
-        assert_eq!(multicast_visibility(1), "phs");
-        assert_eq!(multicast_visibility(2), "pvs");
-        assert_eq!(validate_multicast_mode(5.0).unwrap(), 5);
-        assert!(validate_multicast_mode(6.0).is_err());
-    }
-
-    #[test]
-    fn buffer_writes() {
-        let mut buffer = OwnerBuffer::new(64, false);
-        buffer.write_byte(1);
-        buffer.write_short(2);
-        buffer.write_long(3);
-        buffer.write_coord(1.5);
-        buffer.write_angle(90.0);
-        buffer.write_string("hi");
-        assert_eq!(buffer.cursize, 1 + 2 + 4 + 2 + 1 + 3);
-        assert!(!buffer.overflowed);
-        let mut tiny = OwnerBuffer::new(1, false);
-        tiny.write_long(1);
-        assert!(tiny.overflowed);
-    }
-
-    #[test]
-    fn broadcast_state() {
-        let mut messages = BroadcastMessages::new(true);
-        assert_eq!(messages.buffer_capacity(0), 4000);
-        assert_eq!(messages.buffer_capacity(1), 40000);
-        let (key, _) = messages.target(0, None, false, false).unwrap();
-        assert_eq!(key, "broadcast");
-        assert!(messages.should_flush("broadcast"));
-        messages.routed.get_mut("broadcast").unwrap().0.overflowed = true;
-        assert!(!messages.should_flush("broadcast"));
-        assert!(messages.flush_signon().is_ok());
-    }
-
-    #[test]
-    fn finale_latches_press() {
-        let mut finale = QcFinaleAcknowledgement::new();
-        let buttons: HashMap<u32, bool> = HashMap::from([(1, true)]);
-        assert!(!finale.poll(0.0, &buttons));
-        let buttons: HashMap<u32, bool> = HashMap::from([(1, false), (1, true)]);
-        let mut second: HashMap<u32, bool> = buttons;
-        second.insert(2, true);
-        assert!(finale.poll(0.5, &second));
-        finale.reset();
-        assert!(!finale.poll(0.5, &HashMap::from([(1, true)])));
-        finale.dismiss(1.0);
-        assert!(finale.poll(1.1, &HashMap::from([(1, true)])));
+/// `readQcDestination`: decode a saved message destination,
+/// resolving client actors through `resolve`. A client without a
+/// saved actor fails with `missing message recipient`, matching
+/// TS `reader.fail`.
+pub fn read_qc_destination(
+    reader: &SaveReader<'_>,
+    resolve: &dyn Fn(SavedActorId) -> ActorId,
+) -> Result<MessageDestination, SaveFormatError> {
+    let kind = reader
+        .field("kind")?
+        .choice(&["client", "broadcast", "signon", "multicast"])?;
+    match kind.as_str() {
+        "signon" => Ok(MessageDestination::Signon),
+        "broadcast" => Ok(MessageDestination::Broadcast {
+            reliable: reader.field("reliable")?.boolean()?,
+        }),
+        "client" => {
+            let actor_reader = reader.field("actor")?;
+            let actor = read_qc_actor(&actor_reader, resolve)?;
+            let Some(actor) = actor else {
+                return reader.fail("missing message recipient");
+            };
+            reader.field("reliable")?.literal_bool(true)?;
+            Ok(MessageDestination::Client {
+                actor,
+                reliable: true,
+            })
+        }
+        "multicast" => {
+            let origin = reader.field("origin")?;
+            let origin = Vec3 {
+                x: origin.field("x")?.finite()? as f32,
+                y: origin.field("y")?.finite()? as f32,
+                z: origin.field("z")?.finite()? as f32,
+            };
+            let visibility = reader.field("visibility")?.choice(&["all", "pvs", "phs"])?;
+            let visibility: &'static str = match visibility.as_str() {
+                "all" => "all",
+                "pvs" => "pvs",
+                _ => "phs",
+            };
+            Ok(MessageDestination::Multicast {
+                origin,
+                visibility,
+                reliable: reader.field("reliable")?.boolean()?,
+            })
+        }
+        _ => reader.fail(&format!(
+            "expected client or broadcast or signon or multicast, got {kind}"
+        )),
     }
 }

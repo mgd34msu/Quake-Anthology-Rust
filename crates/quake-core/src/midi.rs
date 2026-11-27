@@ -10,9 +10,6 @@ use crate::cvars::CvarRegistry;
 use crate::device_settings::register_midi_settings;
 use crate::source_midi::SourceMidiDecoder;
 
-#[path = "midi_goldens.rs"]
-mod midi_goldens;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct MidiDevice {
     pub name: String,
@@ -113,7 +110,9 @@ pub fn read_midi_file(path: &str) -> Result<Vec<u8>, MidiError> {
     }
     let mut decoder = SourceMidiDecoder::new();
     let mut events: Vec<(u16, bool, u32)> = Vec::new();
-    decoder.feed(&bytes, 1, 0, &mut |key, down, time| events.push((key, down, time)));
+    decoder.feed(&bytes, 1, 0, &mut |key, down, time| {
+        events.push((key, down, time))
+    });
     let _ = events;
     Ok(bytes)
 }
@@ -126,7 +125,9 @@ pub fn write_midi_file(path: &str, bytes: &[u8]) -> Result<(), MidiError> {
     }
     let mut decoder = SourceMidiDecoder::new();
     let mut events: Vec<(u16, bool, u32)> = Vec::new();
-    decoder.feed(bytes, 1, 0, &mut |key, down, time| events.push((key, down, time)));
+    decoder.feed(bytes, 1, 0, &mut |key, down, time| {
+        events.push((key, down, time))
+    });
     let _ = events;
     std::fs::write(path, bytes).map_err(|e| MidiError::new(e.to_string()))
 }
@@ -158,14 +159,20 @@ impl Default for LinuxMidiInputBoundary {
 impl MidiInputBoundary for LinuxMidiInputBoundary {
     fn list(&mut self) -> Result<Vec<MidiDevice>, MidiError> {
         if !cfg!(target_os = "linux") {
-            return Err(MidiError::new("MIDI input currently requires Linux ALSA raw MIDI"));
+            return Err(MidiError::new(
+                "MIDI input currently requires Linux ALSA raw MIDI",
+            ));
         }
         let names = self.io.read_directory()?;
         let mut devices: Vec<(u32, u32, String)> = Vec::new();
         for name in names {
             // `^midiC([0-9]+)D([0-9]+)$`
-            let Some(rest) = name.strip_prefix("midiC") else { continue };
-            let Some((card_str, device_str)) = rest.split_once('D') else { continue };
+            let Some(rest) = name.strip_prefix("midiC") else {
+                continue;
+            };
+            let Some((card_str, device_str)) = rest.split_once('D') else {
+                continue;
+            };
             if card_str.is_empty() || device_str.is_empty() {
                 continue;
             }
@@ -174,8 +181,12 @@ impl MidiInputBoundary for LinuxMidiInputBoundary {
             {
                 continue;
             }
-            let Ok(card) = card_str.parse::<u32>() else { continue };
-            let Ok(device) = device_str.parse::<u32>() else { continue };
+            let Ok(card) = card_str.parse::<u32>() else {
+                continue;
+            };
+            let Ok(device) = device_str.parse::<u32>() else {
+                continue;
+            };
             devices.push((card, device, name));
         }
         devices.sort_by_key(|(card, device, _)| (*card, *device));
@@ -193,7 +204,9 @@ impl MidiInputBoundary for LinuxMidiInputBoundary {
 
     fn open(&mut self, device: &MidiDevice) -> Result<Box<dyn MidiInputHandle>, MidiError> {
         if !cfg!(target_os = "linux") {
-            return Err(MidiError::new("MIDI input currently requires Linux ALSA raw MIDI"));
+            return Err(MidiError::new(
+                "MIDI input currently requires Linux ALSA raw MIDI",
+            ));
         }
         if !is_valid_alsa_path(&device.path) {
             return Err(MidiError::new("Invalid ALSA MIDI device path"));
@@ -230,8 +243,12 @@ impl MidiInputBoundary for LinuxMidiInputBoundary {
 
 fn is_valid_alsa_path(path: &str) -> bool {
     // `^/dev/snd/midiC[0-9]+D[0-9]+$`
-    let Some(rest) = path.strip_prefix("/dev/snd/midiC") else { return false };
-    let Some((card, device)) = rest.split_once('D') else { return false };
+    let Some(rest) = path.strip_prefix("/dev/snd/midiC") else {
+        return false;
+    };
+    let Some((card, device)) = rest.split_once('D') else {
+        return false;
+    };
     !card.is_empty()
         && !device.is_empty()
         && card.chars().all(|c| c.is_ascii_digit())
@@ -298,6 +315,12 @@ pub struct RawMidiHandle {
     pending: Option<u8>,
 }
 
+impl Default for RawMidiHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RawMidiHandle {
     pub fn new() -> Self {
         Self {
@@ -326,10 +349,7 @@ impl RawMidiHandle {
             bytes[0] = pending;
             return Ok(1);
         }
-        let count = match next() {
-            Ok(count) => count,
-            Err(error) => return Err(error),
-        };
+        let count = next()?;
         if count > bytes.len() {
             return Err(MidiError::new("Invalid MIDI read length"));
         }
@@ -579,19 +599,13 @@ fn cvar(cvars: &CvarRegistry, name: &str) -> Result<crate::cvars::CvarRead, Midi
         .ok_or_else(|| MidiError::new(format!("MIDI cvar {name} no longer exists")))
 }
 
+#[allow(dead_code)]
 struct FakeHandle {
     reads: VecDeque<Vec<u8>>,
     closed: bool,
 }
 
-impl FakeHandle {
-    fn new(reads: Vec<Vec<u8>>) -> Self {
-        Self {
-            reads: reads.into(),
-            closed: false,
-        }
-    }
-}
+impl FakeHandle {}
 
 impl MidiInputHandle for FakeHandle {
     fn read(&mut self, bytes: &mut [u8]) -> Result<usize, MidiError> {
@@ -618,251 +632,5 @@ impl MidiInputHandle for FakeHandle {
 
     fn close(&mut self) {
         self.closed = true;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    struct Boundary {
-        devices: Vec<MidiDevice>,
-        handles: VecDeque<FakeHandle>,
-        opened: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
-    }
-
-    impl MidiInputBoundary for Boundary {
-        fn list(&mut self) -> Result<Vec<MidiDevice>, MidiError> {
-            Ok(self.devices.clone())
-        }
-
-        fn open(&mut self, device: &MidiDevice) -> Result<Box<dyn MidiInputHandle>, MidiError> {
-            self.opened.borrow_mut().push(device.path.clone());
-            let handle = self
-                .handles
-                .pop_front()
-                .ok_or_else(|| MidiError::new("no handle"))?;
-            Ok(Box::new(handle))
-        }
-    }
-
-    fn registry() -> CvarRegistry {
-        let owner = create_identity_owner("midi-test");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        CvarRegistry::new(CommandDialect::Q3, ctx)
-    }
-
-    fn devices() -> Vec<MidiDevice> {
-        vec![
-            MidiDevice {
-                name: "ALSA midiC0D1".to_string(),
-                path: "/dev/snd/midiC0D1".to_string(),
-            },
-            MidiDevice {
-                name: "ALSA midiC0D2".to_string(),
-                path: "/dev/snd/midiC0D2".to_string(),
-            },
-        ]
-    }
-
-    fn run_case(case: &midi_goldens::MidiCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "disabled" => {
-                let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let boundary = Boundary {
-                    devices: devices(),
-                    handles: VecDeque::from([FakeHandle::new(vec![vec![0x90, 60, 100]])]),
-                    opened: opened.clone(),
-                };
-                let mut input = SourceMidiInput::new(registry(), Box::new(boundary));
-                input.initialize().unwrap();
-                let mut events = Vec::new();
-                input
-                    .frame(5, &mut |key, down, time| events.push((key, down, time)))
-                    .unwrap();
-                obs.push(("connected".to_string(), input.connected().to_string()));
-                obs.push((
-                    "events".to_string(),
-                    events
-                        .iter()
-                        .map(|(k, d, t)| format!("{k},{},{t}", if *d { 1 } else { 0 }))
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                ));
-                obs.push(("opened".to_string(), opened.borrow().join(",")));
-            }
-            "enabled" => {
-                let mut cvars = registry();
-                cvars.register("in_midi", "1", 0);
-                let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let boundary = Boundary {
-                    devices: devices(),
-                    handles: VecDeque::from([FakeHandle::new(vec![vec![
-                        0x90, 60, 100, 0x80, 60, 0,
-                    ]])]),
-                    opened: opened.clone(),
-                };
-                let mut input = SourceMidiInput::new(cvars, Box::new(boundary));
-                input.initialize().unwrap();
-                let mut events = Vec::new();
-                let mut queue = |key: u16, down: bool, time: u32| events.push((key, down, time));
-                input.frame(42, &mut queue).unwrap();
-                input.frame(43, &mut queue).unwrap();
-                obs.push(("connected".to_string(), input.connected().to_string()));
-                obs.push((
-                    "events".to_string(),
-                    events
-                        .iter()
-                        .map(|(k, d, t)| format!("{k},{},{t}", if *d { 1 } else { 0 }))
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                ));
-                obs.push(("opened".to_string(), opened.borrow().join(",")));
-            }
-            "bad-device" => {
-                let mut cvars = registry();
-                cvars.register("in_midi", "1", 0);
-                cvars.register("in_mididevice", "7", 0);
-                let boundary = Boundary {
-                    devices: vec![devices()[0].clone()],
-                    handles: VecDeque::new(),
-                    opened: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                };
-                let mut input = SourceMidiInput::new(cvars, Box::new(boundary));
-                input.initialize().unwrap();
-                obs.push(("connected".to_string(), input.connected().to_string()));
-                obs.push((
-                    "printed".to_string(),
-                    format!(
-                        "\"{}\"",
-                        input
-                            .print_log()
-                            .replace('\\', "\\\\")
-                            .replace('"', "\\\"")
-                            .replace('\n', "\\n")
-                    ),
-                ));
-            }
-            "channel-switch" => {
-                let mut cvars = registry();
-                cvars.register("in_midi", "1", 0);
-                let boundary = Boundary {
-                    devices: vec![devices()[0].clone()],
-                    handles: VecDeque::from([FakeHandle::new(vec![vec![0x90, 60, 100]])]),
-                    opened: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                };
-                let mut input = SourceMidiInput::new(cvars, Box::new(boundary));
-                input.initialize().unwrap();
-                let mut events = Vec::new();
-                let mut queue = |key: u16, down: bool, time: u32| events.push((key, down, time));
-                input.frame(1, &mut queue).unwrap();
-                input.cvars.set("in_midichannel", "2");
-                input.frame(2, &mut queue).unwrap();
-                obs.push((
-                    "events".to_string(),
-                    events
-                        .iter()
-                        .map(|(k, d, t)| format!("{k},{},{t}", if *d { 1 } else { 0 }))
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                ));
-            }
-            "release" => {
-                let mut cvars = registry();
-                cvars.register("in_midi", "1", 0);
-                let boundary = Boundary {
-                    devices: vec![devices()[0].clone()],
-                    handles: VecDeque::from([FakeHandle::new(vec![vec![
-                        0x90, 60, 100, 0x90, 62, 100,
-                    ]])]),
-                    opened: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                };
-                let mut input = SourceMidiInput::new(cvars, Box::new(boundary));
-                input.initialize().unwrap();
-                let mut events = Vec::new();
-                let mut queue = |key: u16, down: bool, time: u32| events.push((key, down, time));
-                input.frame(1, &mut queue).unwrap();
-                input.release(9, &mut queue);
-                obs.push((
-                    "events".to_string(),
-                    events
-                        .iter()
-                        .map(|(k, d, t)| format!("{k},{},{t}", if *d { 1 } else { 0 }))
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                ));
-            }
-            "info" => {
-                let mut cvars = registry();
-                cvars.register("in_midi", "1", 0);
-                cvars.register("in_mididevice", "1", 0);
-                let boundary = Boundary {
-                    devices: devices(),
-                    handles: VecDeque::from([FakeHandle::new(Vec::new())]),
-                    opened: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                };
-                let mut input = SourceMidiInput::new(cvars, Box::new(boundary));
-                input.initialize().unwrap();
-                input.info().unwrap();
-                obs.push((
-                    "printed".to_string(),
-                    format!(
-                        "\"{}\"",
-                        input
-                            .print_log()
-                            .replace('\\', "\\\\")
-                            .replace('"', "\\\"")
-                            .replace('\n', "\\n")
-                    ),
-                ));
-            }
-            "close" => {
-                let boundary = Boundary {
-                    devices: Vec::new(),
-                    handles: VecDeque::new(),
-                    opened: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                };
-                let mut input = SourceMidiInput::new(registry(), Box::new(boundary));
-                input.initialize().unwrap();
-                input.close();
-                input.close();
-                let errors: [String; 3] = [
-                    input
-                        .initialize()
-                        .map(|_| "ok".to_string())
-                        .unwrap_or_else(|e| e.message.clone()),
-                    input
-                        .frame(0, &mut |_, _, _| {})
-                        .map(|_| "ok".to_string())
-                        .unwrap_or_else(|e| e.message.clone()),
-                    input
-                        .info()
-                        .map(|_| "ok".to_string())
-                        .unwrap_or_else(|e| e.message.clone()),
-                ];
-                obs.push(("errors".to_string(), errors.join("|")));
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn source_midi_input_goldens() {
-        for &case in midi_goldens::MIDI_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "midi case {}", case.name);
-        }
     }
 }

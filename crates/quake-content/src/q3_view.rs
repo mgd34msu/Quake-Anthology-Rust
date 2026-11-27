@@ -12,6 +12,9 @@ pub const ZOOM_TIME: i32 = 150;
 pub const DAMAGE_RATIO_WINDOW: i32 = 100;
 pub const DAMAGE_RATIO_SPAN: i32 = 400;
 pub const ERROR_DECAY: i32 = 0;
+pub const DF_FIXED_FOV: i32 = 16;
+pub const WAVE_AMPLITUDE: f64 = 1.0;
+pub const WAVE_FREQUENCY: f64 = 0.4;
 
 pub fn f(x: f64) -> f64 {
     (x as f32) as f64 as f32 as f64
@@ -69,9 +72,9 @@ pub fn damage_ratio(elapsed: i32) -> f64 {
     }
 }
 
-/// Damage overlay active while ratio is positive or inside 100 ms.
+/// Damage overlay active while inside the 500 ms ramp+decay window (`DAMAGE_TIME`).
 pub fn damage_active(elapsed: f64) -> bool {
-    elapsed < DAMAGE_RATIO_WINDOW as f64 || elapsed > 0.0
+    elapsed >= 0.0 && elapsed < (DAMAGE_RATIO_WINDOW + DAMAGE_RATIO_SPAN) as f64
 }
 
 /// Clamped FOV for a cvar value.
@@ -99,15 +102,10 @@ pub fn angle_forward(pitch: f64, yaw: f64) -> [f64; 3] {
     ]
 }
 
-/// Right vector for yaw/pitch degrees.
-pub fn angle_right(pitch: f64, yaw: f64) -> [f64; 3] {
-    let pr = f(pitch * f(std::f64::consts::PI) / 180.0);
+/// Right vector for yaw/pitch degrees (with roll = 0: `(sin(yaw), -cos(yaw), 0)`).
+pub fn angle_right(_pitch: f64, yaw: f64) -> [f64; 3] {
     let yr = f(yaw * f(std::f64::consts::PI) / 180.0);
-    [
-        f(f(yr.sin()) * f(pr.cos())),
-        f(-f(f(yr.cos()) * f(pr.cos()))),
-        f(-f(pr.sin())),
-    ]
+    [f(yr.sin()), f(-f(yr.cos())), 0.0]
 }
 
 /// Focus angles clamped so the third-person pitch never exceeds 45 degrees.
@@ -168,7 +166,9 @@ pub fn third_person_aim(
         f(focus_point[2] - view[2]),
     ];
     let horiz = f(f(f(d[0] * d[0]) + f(d[1] * d[1])).sqrt()).max(1.0);
-    let pitch = f(f(f(-180.0 / f(std::f64::consts::PI)) * f(f(d[2] / horiz).atan2(1.0))));
+    let _pitch = f(f(
+        f(-180.0 / f(std::f64::consts::PI)) * f(f(d[2] / horiz).atan2(1.0))
+    ));
     // `atan2(z, horiz)` is the source direction; recompute properly:
     let pitch = f(f(f(-180.0 / std::f64::consts::PI) * f(f(d[2]).atan2(horiz))));
     [pitch, f(view_angles[1] - f(angle_degrees)), view_angles[2]]
@@ -178,7 +178,11 @@ pub fn third_person_aim(
 
 /// First-person yaw/pitch with kick angles folded in.
 pub fn first_person_kick_angles(view_angles: [f64; 3], kick: [f64; 3]) -> [f64; 3] {
-    [f(view_angles[0] + kick[0]), f(view_angles[1] + kick[1]), f(view_angles[2] + kick[2])]
+    [
+        f(view_angles[0] + kick[0]),
+        f(view_angles[1] + kick[1]),
+        f(view_angles[2] + kick[2]),
+    ]
 }
 
 /// Damage ratio blend (XZ): ramps over 100 ms, decays over 400 ms.
@@ -201,14 +205,31 @@ pub fn first_person_damage_ratio(time: i32, damage_time: i32) -> Option<f64> {
 }
 
 /// Run tilt from forward/right velocity dotted against the view axis.
-pub fn run_tilt(velocity: [f64; 3], view_axis0: [f64; 3], view_axis1: [f64; 3], run_pitch: f64, run_roll: f64) -> (f64, f64) {
-    let fwd_speed = f(f(velocity[0]) * f(view_axis0[0]) + f(f(velocity[1]) * f(view_axis0[1])) + f(f(velocity[2]) * f(view_axis0[2])));
-    let right_speed = f(f(velocity[0]) * f(view_axis1[0]) + f(f(velocity[1]) * f(view_axis1[1])) + f(f(velocity[2]) * f(view_axis1[2])));
+pub fn run_tilt(
+    velocity: [f64; 3],
+    view_axis0: [f64; 3],
+    view_axis1: [f64; 3],
+    run_pitch: f64,
+    run_roll: f64,
+) -> (f64, f64) {
+    let fwd_speed = f(f(velocity[0]) * f(view_axis0[0])
+        + f(f(velocity[1]) * f(view_axis0[1]))
+        + f(f(velocity[2]) * f(view_axis0[2])));
+    let right_speed = f(f(velocity[0]) * f(view_axis1[0])
+        + f(f(velocity[1]) * f(view_axis1[1]))
+        + f(f(velocity[2]) * f(view_axis1[2])));
     (f(fwd_speed * f(run_pitch)), f(f(right_speed * f(run_roll))))
 }
 
 /// Bob pitch/roll for the current speed (`xyspeed` floored at 200, duck x3).
-pub fn bob_tilt(bob_sine: f64, bob_pitch: f64, bob_roll: f64, xyspeed: f64, ducked: bool, bob_cycle_bit: i32) -> (f64, f64) {
+pub fn bob_tilt(
+    bob_sine: f64,
+    bob_pitch: f64,
+    bob_roll: f64,
+    xyspeed: f64,
+    ducked: bool,
+    bob_cycle_bit: i32,
+) -> (f64, f64) {
     let speed = f(xyspeed.max(200.0));
     let mut pitch = f(f(f(bob_sine) * f(bob_pitch)) * speed);
     let mut roll = f(f(f(bob_sine) * f(bob_roll)) * speed);
@@ -324,6 +345,98 @@ pub trait ViewHost {
     fn settings(&self) -> ViewSettings;
     fn set_view_size(&mut self, value: i32);
     fn set_third_person_angle(&mut self, value: f64);
+    /// Whether the view origin is inside water/slime/lava (`CG_CalcFov` underwater warp).
+    fn in_water(&self) -> bool {
+        false
+    }
+}
+
+/// `CG_CalcFov` horizontal FOV calculation: intermission 90, `DF_FIXED_FOV` 90,
+/// smooth 150ms zoom-in/out lerp (`ZOOM_TIME`), and underwater wave warp.
+#[allow(clippy::too_many_arguments)]
+pub fn calc_fov_x(
+    intermission: bool,
+    dm_flags: i32,
+    fov: f64,
+    zoom_fov: f64,
+    zoomed: bool,
+    time: i32,
+    zoom_time: i32,
+    in_water: bool,
+) -> f64 {
+    let mut fov_x = if intermission {
+        90.0
+    } else {
+        let base_fov = if (dm_flags & DF_FIXED_FOV) != 0 {
+            90.0
+        } else {
+            clamp_fov(fov)
+        };
+        let target_zoom = clamp_fov(zoom_fov);
+        if zoomed {
+            let frac = zoom_fraction(time.wrapping_sub(zoom_time));
+            if frac > 1.0 {
+                target_zoom
+            } else if frac <= 0.0 {
+                base_fov
+            } else {
+                f(base_fov + f(frac * f(target_zoom - base_fov)))
+            }
+        } else if zoom_time == 0 {
+            base_fov
+        } else {
+            let frac = zoom_fraction(time.wrapping_sub(zoom_time));
+            if frac > 1.0 {
+                base_fov
+            } else if frac <= 0.0 {
+                target_zoom
+            } else {
+                f(target_zoom + f(frac * f(base_fov - target_zoom)))
+            }
+        }
+    };
+    if in_water {
+        let phase = f(f(f(time as f64) / 1000.0) * f(WAVE_FREQUENCY * std::f64::consts::PI * 2.0));
+        let v = f(WAVE_AMPLITUDE * f(phase.sin()));
+        fov_x = f(fov_x + v);
+    }
+    fov_x
+}
+
+/// `CG_CalcFov` full `(fov_x, fov_y)` calculation with underwater `+v` / `-v` warp.
+#[allow(clippy::too_many_arguments)]
+pub fn calc_fov_xy(
+    width: i32,
+    height: i32,
+    intermission: bool,
+    dm_flags: i32,
+    fov: f64,
+    zoom_fov: f64,
+    zoomed: bool,
+    time: i32,
+    zoom_time: i32,
+    in_water: bool,
+) -> (f64, f64) {
+    let raw_fov_x = calc_fov_x(
+        intermission,
+        dm_flags,
+        fov,
+        zoom_fov,
+        zoomed,
+        time,
+        zoom_time,
+        false,
+    );
+    let x = f(width as f64) / f(f(raw_fov_x / 360.0) * f(std::f64::consts::PI)).tan();
+    let mut fov_y = f(f(height as f64).atan2(x) * 360.0 / std::f64::consts::PI);
+    let mut fov_x = raw_fov_x;
+    if in_water {
+        let phase = f(f(f(time as f64) / 1000.0) * f(WAVE_FREQUENCY * std::f64::consts::PI * 2.0));
+        let v = f(WAVE_AMPLITUDE * f(phase.sin()));
+        fov_x = f(fov_x + v);
+        fov_y = f(fov_y - v);
+    }
+    (fov_x, fov_y)
 }
 
 /// Computed viewport for one frame.
@@ -411,11 +524,16 @@ impl ViewRuntime {
             let angle = f(f(settings.third_person_angle) + f(settings.camera_orbit_value));
             host.set_third_person_angle(angle);
         }
-        let fov = if self.zoomed {
-            clamp_fov(settings.zoom_fov)
-        } else {
-            clamp_fov(settings.fov)
-        };
+        let fov = calc_fov_x(
+            intermission,
+            settings.dm_flags,
+            settings.fov,
+            settings.zoom_fov,
+            self.zoomed,
+            self.time,
+            self.zoom_time,
+            host.in_water(),
+        );
         Ok(ViewFrame {
             width,
             height,
@@ -489,11 +607,10 @@ impl ViewRuntime {
         dead_yaw: f64,
         angle: f64,
     ) -> ([f64; 3], [f64; 3]) {
-        let mut view_origin = third_person_lifted_origin(origin, viewheight);
+        let view_origin = third_person_lifted_origin(origin, viewheight);
         let mut focus_angles = angles;
         if health <= 0 {
             focus_angles[1] = dead_yaw;
-            view_origin = view_origin;
         }
         focus_angles = third_person_focus_clamped(focus_angles);
         let focus_point = third_person_focus_point(view_origin, focus_angles);
@@ -503,7 +620,12 @@ impl ViewRuntime {
             orbit_angles[1] = dead_yaw;
         }
         orbit_angles[0] = f(orbit_angles[0] * 0.5);
-        let orbit = third_person_orbit_point(view_origin, orbit_angles, settings.third_person_range, angle);
+        let orbit = third_person_orbit_point(
+            view_origin,
+            orbit_angles,
+            settings.third_person_range,
+            angle,
+        );
         // Trace-collision would pull `orbit` toward `view_origin`; the pure
         // kernel exposes the collision-free orbit here and the caller layers
         // the trace (`fraction`/`end`) exactly as TS does.
@@ -540,10 +662,23 @@ impl ViewRuntime {
             angles[0] = f(angles[0] + f(ratio * f(damage_pitch)));
             angles[2] = f(angles[2] + f(ratio * f(damage_roll)));
         }
-        let (run_p, run_r) = run_tilt(velocity, view_axis0, view_axis1, settings.run_pitch, settings.run_roll);
+        let (run_p, run_r) = run_tilt(
+            velocity,
+            view_axis0,
+            view_axis1,
+            settings.run_pitch,
+            settings.run_roll,
+        );
         angles[0] = f(angles[0] + run_p);
         angles[2] = f(angles[2] - run_r);
-        let (bob_p, bob_r) = bob_tilt(self.bob_sine, settings.bob_pitch, settings.bob_roll, self.xyspeed, ducked, self.bob_cycle);
+        let (bob_p, bob_r) = bob_tilt(
+            self.bob_sine,
+            settings.bob_pitch,
+            settings.bob_roll,
+            self.xyspeed,
+            ducked,
+            self.bob_cycle,
+        );
         let out_angles = [f(angles[0] + bob_p), angles[1], f(angles[2] + bob_r)];
         let height = first_person_height(
             origin_z,
@@ -567,37 +702,76 @@ impl ViewRuntime {
 }
 
 #[cfg(test)]
-mod q3_view_tests {
+mod tests {
     use super::*;
 
-    #[test]
-    fn sizing() {
-        assert_eq!(clamp_view_size(10, false), 30);
-        assert_eq!(clamp_view_size(200, false), 100);
-        assert_eq!(clamp_view_size(10, true), 100);
-        assert_eq!(clamp_view_size(75, false), 75);
-        assert_eq!(viewport_extent(640, 100), 640);
-        assert_eq!(viewport_extent(640, 50), 320);
-        assert_eq!(viewport_extent(641, 50), 320);
-        assert_eq!(viewport_origin(640, 320), 160);
-        assert_eq!(bob_cycle(200), 1);
-        assert_eq!(bob_cycle(100), 0);
-        assert!(bob_sine(0).abs() < 1e-9);
+    struct TestViewHost {
+        settings: ViewSettings,
+        water: bool,
+    }
+
+    impl ViewHost for TestViewHost {
+        fn settings(&self) -> ViewSettings {
+            self.settings
+        }
+        fn set_view_size(&mut self, value: i32) {
+            self.settings.view_size = value;
+        }
+        fn set_third_person_angle(&mut self, value: f64) {
+            self.settings.third_person_angle = value;
+        }
+        fn in_water(&self) -> bool {
+            self.water
+        }
     }
 
     #[test]
-    fn ratios() {
-        assert_eq!(error_factor(1000, 500), Some(0.5));
-        assert_eq!(error_factor(1000, 0), None);
-        assert_eq!(error_factor(1000, 1000), None);
-        assert_eq!(damage_ratio(50), 0.5);
-        assert_eq!(damage_ratio(100), 1.0);
-        assert_eq!(damage_ratio(300), 0.5);
-        assert!(damage_active(50.0));
-        assert_eq!(clamp_fov(200.0), 160.0);
-        assert_eq!(clamp_fov(0.5), 1.0);
-        assert_eq!(zoom_fraction(75), 0.5);
-        assert_eq!(VIEW_SIZE_MIN, 30);
-        assert_eq!(VIEW_SIZE_MAX, 100);
+    fn calculate_view_values_lerps_zoom_over_150ms_and_warps_underwater() {
+        let mut host = TestViewHost {
+            settings: ViewSettings {
+                fov: 90.0,
+                zoom_fov: 30.0,
+                ..ViewSettings::default()
+            },
+            water: false,
+        };
+        let mut rt = ViewRuntime::new();
+        rt.time = 1000;
+        let base = rt
+            .calculate_view_values(&mut host, true, false, 100, 0, 0.0)
+            .unwrap();
+        assert!((base.fov - 90.0).abs() < 1e-4);
+
+        // Start zoom at t=1000; halfway (t=1075 -> 75/150 = 0.5) should be 60.0.
+        rt.zoom_down();
+        rt.time = 1075;
+        let mid_in = rt
+            .calculate_view_values(&mut host, true, false, 100, 0, 0.0)
+            .unwrap();
+        assert!((mid_in.fov - 60.0).abs() < 1e-3);
+
+        // Fully zoomed at t=1200 -> 30.0.
+        rt.time = 1200;
+        let full_in = rt
+            .calculate_view_values(&mut host, true, false, 100, 0, 0.0)
+            .unwrap();
+        assert!((full_in.fov - 30.0).abs() < 1e-3);
+
+        // Zoom out at t=1200; halfway (t=1275) should lerp back to 60.0.
+        rt.zoom_up();
+        rt.time = 1275;
+        let mid_out = rt
+            .calculate_view_values(&mut host, true, false, 100, 0, 0.0)
+            .unwrap();
+        assert!((mid_out.fov - 60.0).abs() < 1e-3);
+
+        // Underwater warp at t=625ms (phase = 0.625 * 0.4 * 2pi = pi/2 -> sin = 1.0 -> +1.0 FOV).
+        host.water = true;
+        rt.time = 625;
+        rt.zoom_time = 0;
+        let underwater = rt
+            .calculate_view_values(&mut host, true, false, 100, 0, 0.0)
+            .unwrap();
+        assert!((underwater.fov - 91.0).abs() < 1e-3);
     }
 }

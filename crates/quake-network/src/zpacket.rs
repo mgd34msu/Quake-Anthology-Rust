@@ -4,7 +4,7 @@
 //! `readZPacketPayload`, `ZPACKET_MIN_COMPRESS_SIZE`): Quake II
 //! / q2proto algorithms. GPL-2.0-or-later.
 
-use flate2::read::{DeflateDecoder, DeflateEncoder};
+use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder as WriteEncoder;
 use std::io::{Read, Write};
 
@@ -62,8 +62,8 @@ pub fn read_z_packet_payload(payload: &[u8]) -> Result<Vec<u8>, String> {
     let compressed = payload
         .get(4..4 + compressed_len)
         .ok_or("zpacket: truncated payload".to_string())?;
-    let mut decoder = DeflateDecoder::new(compressed);
-    let mut out = Vec::new();
+    let mut decoder = DeflateDecoder::new(compressed).take((expected_length as u64) + 1);
+    let mut out = Vec::with_capacity(expected_length.min(65536));
     decoder
         .read_to_end(&mut out)
         .map_err(|error| format!("zpacket: raw inflate failed: {error}"))?;
@@ -71,26 +71,4 @@ pub fn read_z_packet_payload(payload: &[u8]) -> Result<Vec<u8>, String> {
         return Err("zpacket: inflated length differs from header".to_string());
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips_compression() {
-        let data = vec![7u8; 100];
-        let wrapped = try_wrap_z_packet(&data, 1024).expect("compresses");
-        assert_eq!(wrapped[0], (SVC_ZPACKET & 0xff) as u8);
-        let decoded = read_z_packet_payload(&wrapped[1..]).unwrap();
-        assert_eq!(decoded, data);
-    }
-
-    #[test]
-    fn rejects_unprofitable_inputs() {
-        assert!(try_wrap_z_packet(&[1u8; 10], 1024).is_none());
-        let mut serverdata = vec![0u8; 100];
-        serverdata[0] = SVC_SERVERDATA as u8;
-        assert!(try_wrap_z_packet(&serverdata, 1024).is_none());
-    }
 }

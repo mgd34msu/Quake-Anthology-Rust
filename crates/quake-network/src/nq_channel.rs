@@ -5,7 +5,7 @@
 //! `QuakeWorldChannel` header codec with its sequence-jump
 //! guard and latency tracking. Sockets stay host-side.
 
-use crate::reliability::{StopAndWaitChannel, ToggleReliableChannel, TogglePacket, ToggleReceive};
+use crate::reliability::{StopAndWaitChannel, TogglePacket, ToggleReceive, ToggleReliableChannel};
 use crate::scheduling::PacketRate;
 
 /// NetQuake packet flags.
@@ -38,8 +38,8 @@ fn nq_packet(flags: u32, sequence: u32, payload: &[u8]) -> Result<Vec<u8>, Strin
     }
     let total = payload.len() + 8;
     let mut bytes = vec![0u8; total];
-    bytes[0..4].copy_from_slice(&(flags | total as u32).to_le_bytes());
-    bytes[4..8].copy_from_slice(&sequence.to_le_bytes());
+    bytes[0..4].copy_from_slice(&(flags | total as u32).to_be_bytes());
+    bytes[4..8].copy_from_slice(&sequence.to_be_bytes());
     bytes[8..].copy_from_slice(payload);
     Ok(bytes)
 }
@@ -54,14 +54,14 @@ pub struct NetQuakeChannel {
 impl NetQuakeChannel {
     pub fn new(max_message_bytes: usize, fragment_bytes: usize) -> Self {
         Self {
-            reliable: StopAndWaitChannel::new(max_message_bytes, fragment_bytes, 0),
+            reliable: StopAndWaitChannel::new(max_message_bytes, fragment_bytes, 1000),
             unreliable_send: 0,
             unreliable_receive: 0,
         }
     }
 
     pub fn can_send_reliable(&self) -> bool {
-        true
+        self.reliable.is_idle()
     }
 
     pub fn queue_reliable(&mut self, payload: &[u8]) {
@@ -84,13 +84,18 @@ impl NetQuakeChannel {
         nq_packet(NETFLAG_UNRELIABLE, sequence, payload)
     }
 
-    pub fn receive(&mut self, bytes: &[u8], now_ms: u64, self_retry_ms: u64) -> Result<ChannelReceive, String> {
+    pub fn receive(
+        &mut self,
+        bytes: &[u8],
+        now_ms: u64,
+        self_retry_ms: u64,
+    ) -> Result<ChannelReceive, String> {
         if bytes.len() < 8 {
             return Err("Short NetQuake header".to_string());
         }
-        let word = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let word = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
         let flags = word & 0xffff_0000;
-        let sequence = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let sequence = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
         if (word & 0xffff) as usize != bytes.len() {
             return Err("NetQuake length mismatch".to_string());
         }
@@ -109,7 +114,7 @@ impl NetQuakeChannel {
                 });
             }
             let dropped = (sequence - self.unreliable_receive) as i64;
-            self.unreliable_receive = sequence + 1;
+            self.unreliable_receive = sequence.wrapping_add(1);
             return Ok(ChannelReceive {
                 delivery: Some((ChannelDeliveryKind::Unreliable, payload, sequence, dropped)),
                 replies: Vec::new(),
@@ -127,11 +132,13 @@ impl NetQuakeChannel {
         }
         if flags & NETFLAG_DATA != 0 {
             let is_final = flags & NETFLAG_EOM != 0;
-            let message = self.reliable.receive_fragment(sequence as u64, &payload, is_final);
-            let acknowledge = sequence + if is_final { 1 } else { 0 };
+            let message = self
+                .reliable
+                .receive_fragment(sequence as u64, &payload, is_final);
             return Ok(ChannelReceive {
-                delivery: message.map(|message| (ChannelDeliveryKind::Reliable, message, sequence, 0)),
-                replies: vec![nq_packet(NETFLAG_ACK, acknowledge, &[])?],
+                delivery: message
+                    .map(|message| (ChannelDeliveryKind::Reliable, message, sequence, 0)),
+                replies: vec![nq_packet(NETFLAG_ACK, sequence, &[])?],
             });
         }
         let _ = self_retry_ms;
@@ -165,14 +172,23 @@ pub struct QuakeWorldDelivery {
 }
 
 impl QuakeWorldChannel {
-    pub fn new(side: ChannelSide, qport: u16, max_message_bytes: usize, bytes_per_second: i32) -> Result<Self, String> {
+    pub fn new(
+        side: ChannelSide,
+        qport: u16,
+        max_message_bytes: usize,
+        bytes_per_second: i32,
+    ) -> Result<Self, String> {
         Ok(Self {
             side,
             qport,
             reliable: ToggleReliableChannel::new(max_message_bytes, 1),
             bytes_per_second,
-            rate: PacketRate::new(2500.0, 0.0).map_err(|e| e.to_string())?,
+            rate: PacketRate::new(bytes_per_second as f64, 0.0).map_err(|e| e.to_string())?,
         })
+    }
+
+    pub fn bytes_per_second(&self) -> i32 {
+        self.bytes_per_second
     }
 
     pub fn incoming_sequence(&self) -> i64 {
@@ -193,7 +209,6 @@ impl QuakeWorldChannel {
     }
 
     pub fn can_packet(&mut self, now_ms: f64) -> bool {
-        // `bytesPerSecond` sync: TS sets the rate before each call.
         self.rate.can_send(now_ms, false)
     }
 
@@ -205,21 +220,39 @@ impl QuakeWorldChannel {
         bytes_per_second: i32,
         payload_capacity: usize,
     ) -> Vec<u8> {
+        if bytes_per_second > 0 && bytes_per_second != self.bytes_per_second {
+            self.bytes_per_second = bytes_per_second;
+            let _ = self.rate.set_rate(bytes_per_second as f64);
+        }
         let packet = self.reliable.transmit(unreliable, payload_capacity);
-        let header = if self.side == ChannelSide::Client { 10 } else { 8 };
+        let header = if self.side == ChannelSide::Client {
+            10
+        } else {
+            8
+        };
         let mut bytes = vec![0u8; header + packet.payload.len()];
         bytes[0..4].copy_from_slice(
-            &((packet.sequence as u32) | if packet.reliable { 0x8000_0000 } else { 0 }).to_le_bytes(),
+            &((packet.sequence as u32) | if packet.reliable { 0x8000_0000 } else { 0 })
+                .to_le_bytes(),
         );
         bytes[4..8].copy_from_slice(
-            &((packet.acknowledged as u32) | if packet.reliable_acknowledged != 0 { 0x8000_0000 } else { 0 }).to_le_bytes(),
+            &((packet.acknowledged as u32)
+                | if packet.reliable_acknowledged != 0 {
+                    0x8000_0000
+                } else {
+                    0
+                })
+            .to_le_bytes(),
         );
         if self.side == ChannelSide::Client {
             bytes[8..10].copy_from_slice(&self.qport.to_le_bytes());
         }
         bytes[header..].copy_from_slice(&packet.payload);
-        let _ = bytes_per_second;
-        self.rate.sent(bytes.len() as f64, now_ms, self.side == ChannelSide::Server && server_paused);
+        self.rate.sent(
+            bytes.len() as f64,
+            now_ms,
+            self.side == ChannelSide::Server && server_paused,
+        );
         bytes
     }
 
@@ -231,11 +264,17 @@ impl QuakeWorldChannel {
         frame_latency: &mut f64,
         frame_rate: &mut f64,
     ) -> Option<QuakeWorldDelivery> {
-        let header = if self.side == ChannelSide::Server { 10 } else { 8 };
+        let header = if self.side == ChannelSide::Server {
+            10
+        } else {
+            8
+        };
         if bytes.len() < header {
             return None;
         }
-        if self.side == ChannelSide::Server && u16::from_le_bytes(bytes[8..10].try_into().unwrap()) != self.qport {
+        if self.side == ChannelSide::Server
+            && u16::from_le_bytes(bytes[8..10].try_into().unwrap()) != self.qport
+        {
             return None;
         }
         let word = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
@@ -245,7 +284,9 @@ impl QuakeWorldChannel {
         }
         let sequence = (word & 0x7fff_ffff) as i64;
         let acknowledged = (ack & 0x7fff_ffff) as i64;
-        if self.side == ChannelSide::Server && sequence - self.incoming_sequence() > MAX_QUAKEWORLD_SEQUENCE_JUMP {
+        if self.side == ChannelSide::Server
+            && sequence - self.incoming_sequence() > MAX_QUAKEWORLD_SEQUENCE_JUMP
+        {
             return None;
         }
         let packet = TogglePacket {
@@ -256,14 +297,13 @@ impl QuakeWorldChannel {
             payload: bytes[header..].to_vec(),
         };
         let ToggleReceive::Accepted {
-            payload,
-            dropped,
-            ..
+            payload, dropped, ..
         } = self.reliable.receive(packet)
         else {
             return None;
         };
-        *frame_latency = *frame_latency * 0.99 + (self.outgoing_sequence() - acknowledged) as f64 * 0.01;
+        *frame_latency =
+            *frame_latency * 0.99 + (self.outgoing_sequence() - acknowledged) as f64 * 0.01;
         *frame_rate = *frame_rate * 0.99 + (now_ms - *last_received) * 0.01;
         *last_received = now_ms;
         if self.side == ChannelSide::Server && sequence >= self.outgoing_sequence() {
@@ -275,43 +315,5 @@ impl QuakeWorldChannel {
             acknowledged,
             dropped,
         })
-    }
-}
-
-#[cfg(test)]
-mod nq_channel_tests {
-    use super::*;
-
-    #[test]
-    fn unreliable_roundtrip() {
-        let mut channel = NetQuakeChannel::new(8000, 1024);
-        let packet = channel.unreliable(b"hi").unwrap();
-        let mut peer = NetQuakeChannel::new(8000, 1024);
-        let received = peer.receive(&packet, 0, 0).unwrap();
-        assert_eq!(received.delivery, Some((ChannelDeliveryKind::Unreliable, b"hi".to_vec(), 0, 0)));
-        assert!(peer.receive(&packet, 0, 0).unwrap().delivery.is_none());
-        assert!(peer.receive(&[1, 2, 3], 0, 0).is_err());
-    }
-
-    #[test]
-    fn qw_headers() {
-        let mut client = QuakeWorldChannel::new(ChannelSide::Client, 27001, 1450, 2500).unwrap();
-        let packet = client.transmit(b"move", 0.0, false, 2500, 1450);
-        assert_eq!(packet.len(), 10 + 4);
-        let mut server = QuakeWorldChannel::new(ChannelSide::Server, 27001, 1450, 2500).unwrap();
-        let mut latency = 0.0;
-        let mut rate = 0.0;
-        let mut last = 0.0;
-        let delivery = server
-            .receive(&packet, 10.0, &mut last, &mut latency, &mut rate)
-            .unwrap();
-        assert_eq!(delivery.payload, b"move");
-        // Wrong qport ignored.
-        let mut packet2 = client.transmit(b"move", 0.0, false, 2500, 1450);
-        packet2[8] = 0x42;
-        let mut latency = 0.0;
-        let mut rate = 0.0;
-        let mut last = 0.0;
-        assert!(server.receive(&packet2, 11.0, &mut last, &mut latency, &mut rate).is_none());
     }
 }

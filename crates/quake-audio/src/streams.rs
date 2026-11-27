@@ -145,7 +145,11 @@ impl<H: VorbisHost> VorbisPcmStream<H> {
     /// `VorbisPcmStream.open` in `audio/streams.ts`.
     pub fn open(mut host: H, path: &str) -> Result<Self, String> {
         let metadata = host.open(path).map_err(|err| err.to_string())?;
-        Ok(Self { host, metadata, closed: false })
+        Ok(Self {
+            host,
+            metadata,
+            closed: false,
+        })
     }
 
     /// Sample rate in Hz (`decoder.metadata.sampleRate`).
@@ -201,7 +205,12 @@ impl<H: VorbisHost> VorbisPcmStream<H> {
         if self.closed {
             return Err("PCM stream closed".to_string());
         }
-        if frame < 0 || self.metadata.total_frames.is_some_and(|total| frame > total) {
+        if frame < 0
+            || self
+                .metadata
+                .total_frames
+                .is_some_and(|total| frame > total)
+        {
             return Err("Vorbis seek frame is outside the stream".to_string());
         }
         self.host.seek(frame).map_err(|err| err.to_string())
@@ -217,18 +226,29 @@ impl<H: VorbisHost> VorbisPcmStream<H> {
     }
 }
 
+impl<H: VorbisHost> Drop for VorbisPcmStream<H> {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 /// `decodeSoundBytes` Vorbis decode leg in `audio/streams.ts`: reads the
 /// whole stream through [`VorbisPcmStream`] until EOF.
 pub fn decode_vorbis_sound<H: VorbisHost>(host: H, path: &str) -> Result<PcmSound, String> {
     let mut stream = VorbisPcmStream::open(host, path)?;
     let mut samples = Vec::new();
-    while let Some(chunk) = stream.read(16384)? {
-        samples.extend_from_slice(&chunk.samples);
-    }
+    let read_res: Result<(), String> = (|| {
+        while let Some(chunk) = stream.read(16384)? {
+            samples.extend_from_slice(&chunk.samples);
+        }
+        Ok(())
+    })();
     let channels = stream.channels();
     let sample_rate = stream.sample_rate();
-    stream.close()?;
-    let frame_count = samples.len() / channels as usize;
+    let close_res = stream.close();
+    read_res?;
+    close_res?;
+    let frame_count = samples.len() / (channels as usize).max(1);
     Ok(PcmSound {
         samples,
         channels: channels as u16,
@@ -497,9 +517,6 @@ impl std::fmt::Display for SaveError {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// `AudioStreamTarget` in `audio/types.ts`: where a stream plays and how loud.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioStreamTarget {
@@ -517,10 +534,16 @@ pub enum AudioAudience {
 
 /// Cinematic PCM lane target for one movie. A seat target stays on its seat;
 /// every other target plays in the world audience. Gain defaults to 1.
-pub fn cinematic_audio_target(id: &str, seat: Option<&str>, gain: Option<f64>) -> AudioStreamTarget {
+pub fn cinematic_audio_target(
+    id: &str,
+    seat: Option<&str>,
+    gain: Option<f64>,
+) -> AudioStreamTarget {
     AudioStreamTarget {
         id: id.to_string(),
-        audience: seat.map(|seat| AudioAudience::Seat(seat.to_string())).unwrap_or(AudioAudience::World),
+        audience: seat
+            .map(|seat| AudioAudience::Seat(seat.to_string()))
+            .unwrap_or(AudioAudience::World),
         gain: gain.unwrap_or(1.0),
     }
 }

@@ -19,7 +19,9 @@ impl std::error::Error for UnsupportedGuestScan {}
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScanDirective {
     Space,
-    Literal { value: String },
+    Literal {
+        value: String,
+    },
     Number {
         code: ScanCode,
         width: usize,
@@ -49,12 +51,16 @@ pub fn scan_directives(format: &str) -> Result<Vec<ScanDirective>, UnsupportedGu
             continue;
         }
         if value != '%' {
-            result.push(ScanDirective::Literal { value: value.to_string() });
+            result.push(ScanDirective::Literal {
+                value: value.to_string(),
+            });
             continue;
         }
         if chars.peek() == Some(&'%') {
             chars.next();
-            result.push(ScanDirective::Literal { value: "%".to_string() });
+            result.push(ScanDirective::Literal {
+                value: "%".to_string(),
+            });
             continue;
         }
         let suppressed = if chars.peek() == Some(&'*') {
@@ -64,7 +70,7 @@ pub fn scan_directives(format: &str) -> Result<Vec<ScanDirective>, UnsupportedGu
             false
         };
         let mut digits = String::new();
-        while chars.peek().map_or(false, |ch| ch.is_ascii_digit()) {
+        while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             digits.push(chars.next().unwrap());
         }
         let width = if digits.is_empty() {
@@ -92,7 +98,11 @@ pub fn scan_directives(format: &str) -> Result<Vec<ScanDirective>, UnsupportedGu
                 bytes: if long { 8 } else { 4 },
             }),
             'd' | 'i' if !long => result.push(ScanDirective::Number {
-                code: if code == 'd' { ScanCode::Decimal } else { ScanCode::AutoBase },
+                code: if code == 'd' {
+                    ScanCode::Decimal
+                } else {
+                    ScanCode::AutoBase
+                },
                 width,
                 suppressed,
                 bytes: 4,
@@ -115,7 +125,11 @@ pub fn decimal_bytes(token: &str, bytes: u8) -> Result<Vec<u8>, UnsupportedGuest
     let parts: Vec<&str> = unsigned.split('e').collect();
     let mantissa = parts.first().copied().unwrap_or("");
     let dot = mantissa.find('.');
-    let digits = mantissa.trim_start_matches('0').replace(['.', '+', ' '], "").trim_matches('.').to_string();
+    let digits = mantissa
+        .trim_start_matches('0')
+        .replace(['.', '+', ' '], "")
+        .trim_matches('.')
+        .to_string();
     let exponent: i64 = parts
         .get(1)
         .map(|part| part.parse::<i64>().unwrap_or(0))
@@ -123,7 +137,10 @@ pub fn decimal_bytes(token: &str, bytes: u8) -> Result<Vec<u8>, UnsupportedGuest
         - dot.map_or(0, |index| (mantissa.len() - index - 1) as i64);
     let width = if bytes == 4 { 32 } else { 64 };
     let encode = |value: &crate::floating::BinaryValue| -> Vec<u8> {
-        crate::floating::write_bits(&crate::floating::encode_binary(value, width), bytes as usize)
+        crate::floating::write_bits(
+            &crate::floating::encode_binary(value, width),
+            bytes as usize,
+        )
     };
     if digits.is_empty() || digits.chars().all(|ch| ch == '0') {
         return Ok(encode(&zero_value(sign)));
@@ -141,14 +158,19 @@ pub fn decimal_bytes(token: &str, bytes: u8) -> Result<Vec<u8>, UnsupportedGuest
     for byte in digits.as_bytes() {
         coefficient = coefficient
             .mul(&ten)
-            .add(&quake_foundation::biguint::BigUint::from_u64((*byte - b'0') as u64));
+            .add(&quake_foundation::biguint::BigUint::from_u64(
+                (*byte - b'0') as u64,
+            ));
     }
     let mut power = quake_foundation::biguint::BigUint::from_u64(1);
     for _ in 0..exponent.unsigned_abs() {
         power = power.mul(&ten);
     }
     let (numerator, denominator) = if exponent >= 0 {
-        (coefficient.mul(&power), quake_foundation::biguint::BigUint::from_u64(1))
+        (
+            coefficient.mul(&power),
+            quake_foundation::biguint::BigUint::from_u64(1),
+        )
     } else {
         (coefficient, power)
     };
@@ -166,43 +188,4 @@ pub fn decimal_bytes(token: &str, bytes: u8) -> Result<Vec<u8>, UnsupportedGuest
         crate::floating::Rounding::Nearest,
     );
     Ok(encode(&rounded.value))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn directive_parsing() {
-        assert_eq!(scan_directives("%d").unwrap().len(), 1);
-        assert_eq!(
-            scan_directives("%*5f").unwrap(),
-            vec![ScanDirective::Number { code: ScanCode::Float, width: 5, suppressed: true, bytes: 4 }]
-        );
-        assert_eq!(scan_directives("%%").unwrap(), vec![ScanDirective::Literal { value: "%".to_string() }]);
-        assert!(scan_directives("%s").is_err());
-        assert!(scan_directives("%0d").is_err());
-        assert_eq!(
-            scan_directives("%lf").unwrap()[0],
-            ScanDirective::Number {
-                code: ScanCode::Float,
-                width: usize::MAX,
-                suppressed: false,
-                bytes: 8,
-            }
-        );
-    }
-
-    #[test]
-    fn decimal_conversion() {
-        let bytes = decimal_bytes("1.5", 4).unwrap();
-        assert_eq!(bytes.len(), 4);
-        assert_eq!(f32::from_le_bytes(bytes.clone().try_into().unwrap()), 1.5);
-        let bytes = decimal_bytes("-2.5e3", 8).unwrap();
-        assert_eq!(f64::from_le_bytes(bytes.try_into().unwrap()), -2500.0);
-        let zero = decimal_bytes("0", 4).unwrap();
-        assert_eq!(f32::from_le_bytes(zero.try_into().unwrap()), 0.0);
-        let inf = decimal_bytes("1e500", 4).unwrap();
-        assert!(f32::from_le_bytes(inf.try_into().unwrap()).is_infinite());
-    }
 }

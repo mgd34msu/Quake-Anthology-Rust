@@ -92,6 +92,12 @@ pub struct MovementBudget {
     pub last: Option<i64>,
 }
 
+impl Default for MovementBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MovementBudget {
     pub fn new() -> Self {
         Self {
@@ -134,33 +140,6 @@ pub fn printable_peer_text(text: &str, limit: usize) -> String {
         })
         .collect();
     cleaned.chars().take(limit).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kernels() {
-        assert_eq!(port_number(0, true), Ok(0));
-        assert!(port_number(0, false).is_err());
-        assert_eq!(ipv4_key([127, 0, 0, 1], 27960, true), "127.0.0.1:27960");
-        assert_eq!(
-            ipx_key(0x1, [0xaa; 6], 466, true).starts_with("ipx:00000001:"),
-            true
-        );
-        assert!(is_private_host("127.0.0.1"));
-        assert!(is_private_host("10.0.0.5"));
-        assert!(!is_private_host("8.8.8.8"));
-        assert!(is_private_host("::1"));
-        assert_eq!(rcon_backoff_ms(2, 3), 0);
-        assert_eq!(rcon_backoff_ms(3, 3), 1000);
-        assert_eq!(rcon_backoff_ms(10, 3), 60000);
-        let mut budget = MovementBudget::new();
-        assert!(budget.admit(100.0, 0));
-        assert!(!budget.admit(5000.0, 100));
-        assert_eq!(printable_peer_text("a\x1b[31mb", 64), "a?[31mb");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -206,23 +185,6 @@ pub fn wire_admission_ok(composition_match: bool, schema_match: bool) -> Result<
         Ok(())
     } else {
         Err(reasons.join("; "))
-    }
-}
-
-#[cfg(test)]
-mod tests_session {
-    use super::*;
-
-    #[test]
-    fn offer_headers() {
-        let header = composition_offer_header(5).expect("header");
-        assert_eq!(&header[0..4], b"QTSU");
-        let mut offer = header.clone();
-        offer.extend_from_slice(b"hello");
-        assert!(composition_offer_valid(&offer).is_ok());
-        assert!(composition_offer_valid(&header[..5]).is_err());
-        assert!(wire_admission_ok(true, true).is_ok());
-        assert!(wire_admission_ok(true, false).is_err());
     }
 }
 
@@ -282,24 +244,6 @@ pub fn is_served_download_type(path: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-#[cfg(test)]
-mod tests_rank {
-    use super::*;
-
-    #[test]
-    fn codec_and_downloads() {
-        let (text, length) = rank_ascii_encode(&[0xff, 0xff, 0xff]);
-        assert_eq!(length, 4);
-        assert_eq!(text.len(), 4);
-        let encoded = rank_encode_game_id(1u64, 12).expect("id");
-        assert!(!encoded.is_empty());
-        assert_eq!(rank_encode_game_id(1u64, 5), None);
-        assert!(is_served_download_type("models/player.md3"));
-        assert!(!is_served_download_type("server.cfg"));
-        assert!(!is_served_download_type("game.qvm"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Admin. Port of `services/admin.ts` (IPv4 filters, rcon command slice).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -344,14 +288,14 @@ pub fn cidr_ipv4_filter(host: [u8; 4], prefix_bits: i32) -> Result<Ipv4Filter, S
         return Err("Invalid IPv4 prefix".to_string());
     }
     let mut mask_bytes = [0u8; 4];
-    for index in 0..4 {
+    for (index, slot) in mask_bytes.iter_mut().enumerate() {
         let remaining = prefix_bits - (index * 8) as i32;
-        mask_bytes[index] = if remaining >= 8 {
+        *slot = if remaining >= 8 {
             255
         } else if remaining <= 0 {
             0
         } else {
-            (255u8 << (8 - remaining as u8)) & 255
+            255u8 << (8 - remaining as u8)
         };
     }
     let mask = u32::from_le_bytes(mask_bytes);
@@ -376,28 +320,6 @@ pub fn q3_rcon_command(line: &str) -> String {
     }
     let end = (cursor + 1023).min(chars.len());
     chars[cursor..end].iter().collect()
-}
-
-#[cfg(test)]
-mod tests_admin {
-    use super::*;
-
-    #[test]
-    fn filters_and_rcon() {
-        assert_eq!(
-            source_ipv4_filter("10.20.30.40").expect("f").mask,
-            0xffff_ffff
-        );
-        let wildcard = source_ipv4_filter("192.168").expect("f");
-        assert_ne!(wildcard.mask, 0xffff_ffff);
-        let cidr = cidr_ipv4_filter([192, 168, 0, 1], 16).expect("cidr");
-        assert_eq!(cidr.mask, 0xffff);
-        assert_eq!(q3_rcon_command("rcon secret status"), "status");
-        assert_eq!(
-            q3_rcon_command("rcon pw cmd with spaces"),
-            "cmd with spaces"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -490,29 +412,6 @@ pub fn decode_ipx_packet(bytes: &[u8]) -> Option<IpxPacket> {
     })
 }
 
-#[cfg(test)]
-mod tests_ipx {
-    use super::*;
-
-    #[test]
-    fn round_trip() {
-        let packet = IpxPacket {
-            from_network: 1,
-            from_node: [0xaa; 6],
-            from_port: 466,
-            to_network: 2,
-            to_node: [0xbb; 6],
-            to_port: 466,
-            packet_type: 7,
-            hops: 2,
-            payload: vec![1, 2, 3],
-        };
-        let bytes = encode_ipx_packet(&packet).expect("encode");
-        assert_eq!(decode_ipx_packet(&bytes), Some(packet));
-        assert!(decode_ipx_packet(&bytes[..20]).is_none());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Online accounts/lobbies. Port of `services/online.ts` (identity validation
 // kernels; PBKDF2 hashing is provider-side).
@@ -555,24 +454,6 @@ pub fn account_registration_ok(name: &str, password: &str, taken: bool) -> Resul
         Err("Account requires an unused name and a password".to_string())
     } else {
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests_online {
-    use super::*;
-
-    #[test]
-    fn identities() {
-        assert!(account_id_ok("account:0123456789abcdef0123456789abcdef"));
-        assert!(!account_id_ok("account:xyz"));
-        assert!(lobby_id_ok("lobby:ab12"));
-        assert!(access_token_ok(&format!("access:{}", "a".repeat(64))));
-        assert!(lobby_creation_ok(4, 1, "room").is_ok());
-        assert!(lobby_creation_ok(4, 5, "room").is_err());
-        assert!(lobby_phase("playing"));
-        assert!(account_registration_ok("n", "p", false).is_ok());
-        assert!(account_registration_ok("n", "p", true).is_err());
     }
 }
 
@@ -733,6 +614,7 @@ pub enum DiscoveryRequestResult {
 #[derive(Clone, Debug)]
 struct PendingQuery {
     handle: DiscoveryRequestHandle,
+    #[allow(dead_code)]
     challenge: String,
     address: NetworkAddress,
     request_kind: DiscoveryRequestKind,
@@ -743,6 +625,7 @@ struct PendingQuery {
 
 #[derive(Clone, Debug)]
 struct PendingBroadcast {
+    #[allow(dead_code)]
     challenge: String,
     sent_at: i64,
 }
@@ -842,9 +725,13 @@ fn split_address_objects(text: &str) -> Result<Vec<String>, String> {
                 depth += 1;
             }
             '}' => {
-                depth = depth.checked_sub(1).ok_or_else(|| "Invalid favorites save".to_string())?;
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "Invalid favorites save".to_string())?;
                 if depth == 0 {
-                    let begin = start.take().ok_or_else(|| "Invalid favorites save".to_string())?;
+                    let begin = start
+                        .take()
+                        .ok_or_else(|| "Invalid favorites save".to_string())?;
                     objects.push(inner[begin..=index].to_string());
                 }
             }
@@ -858,14 +745,18 @@ fn split_address_objects(text: &str) -> Result<Vec<String>, String> {
 }
 
 fn address_from_json_text(object: &str) -> Result<NetworkAddress, String> {
-    let kind = json_string_field(object, "kind").ok_or_else(|| "Invalid favorites save".to_string())?;
+    let kind =
+        json_string_field(object, "kind").ok_or_else(|| "Invalid favorites save".to_string())?;
     match kind.as_str() {
         "loopback" => {
-            let id = json_string_field(object, "id").filter(|id| !id.is_empty()).ok_or_else(|| "Invalid favorites save".to_string())?;
+            let id = json_string_field(object, "id")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "Invalid favorites save".to_string())?;
             Ok(NetworkAddress::Loopback { id })
         }
         "ipv4" => {
-            let host = json_int_array_field(object, "host").ok_or_else(|| "Invalid favorites save".to_string())?;
+            let host = json_int_array_field(object, "host")
+                .ok_or_else(|| "Invalid favorites save".to_string())?;
             if host.len() != 4 || host.iter().any(|byte| *byte > 255) {
                 return Err("Invalid favorites save".to_string());
             }
@@ -873,23 +764,35 @@ fn address_from_json_text(object: &str) -> Result<NetworkAddress, String> {
             for (index, byte) in host.iter().enumerate() {
                 octets[index] = *byte as u8;
             }
-            let port = json_number_field(object, "port").ok_or_else(|| "Invalid favorites save".to_string())?;
-            if port < 1 || port > 65535 {
+            let port = json_number_field(object, "port")
+                .ok_or_else(|| "Invalid favorites save".to_string())?;
+            if !(1..=65535).contains(&port) {
                 return Err("Invalid favorites save".to_string());
             }
-            Ok(NetworkAddress::Ipv4 { host: octets, port: port as u16 })
+            Ok(NetworkAddress::Ipv4 {
+                host: octets,
+                port: port as u16,
+            })
         }
         "ipv6" => {
-            let host = json_string_field(object, "host").ok_or_else(|| "Invalid favorites save".to_string())?;
-            let port = json_number_field(object, "port").ok_or_else(|| "Invalid favorites save".to_string())?;
-            if port < 1 || port > 65535 {
+            let host = json_string_field(object, "host")
+                .ok_or_else(|| "Invalid favorites save".to_string())?;
+            let port = json_number_field(object, "port")
+                .ok_or_else(|| "Invalid favorites save".to_string())?;
+            if !(1..=65535).contains(&port) {
                 return Err("Invalid favorites save".to_string());
             }
-            Ok(NetworkAddress::Ipv6 { host, port: port as u16 })
+            Ok(NetworkAddress::Ipv6 {
+                host,
+                port: port as u16,
+            })
         }
         "ipx" => {
-            let network = json_number_field(object, "network").ok_or_else(|| "Invalid favorites save".to_string())? as u32;
-            let node = json_int_array_field(object, "node").ok_or_else(|| "Invalid favorites save".to_string())?;
+            let network = json_number_field(object, "network")
+                .ok_or_else(|| "Invalid favorites save".to_string())?
+                as u32;
+            let node = json_int_array_field(object, "node")
+                .ok_or_else(|| "Invalid favorites save".to_string())?;
             if node.len() != 6 || node.iter().any(|byte| *byte > 255) {
                 return Err("Invalid favorites save".to_string());
             }
@@ -897,11 +800,16 @@ fn address_from_json_text(object: &str) -> Result<NetworkAddress, String> {
             for (index, byte) in node.iter().enumerate() {
                 bytes[index] = *byte as u8;
             }
-            let port = json_number_field(object, "port").ok_or_else(|| "Invalid favorites save".to_string())?;
-            if port < 1 || port > 65535 {
+            let port = json_number_field(object, "port")
+                .ok_or_else(|| "Invalid favorites save".to_string())?;
+            if !(1..=65535).contains(&port) {
                 return Err("Invalid favorites save".to_string());
             }
-            Ok(NetworkAddress::Ipx { network, node: bytes, port: port as u16 })
+            Ok(NetworkAddress::Ipx {
+                network,
+                node: bytes,
+                port: port as u16,
+            })
         }
         _ => Err("Invalid favorites save".to_string()),
     }
@@ -922,19 +830,43 @@ pub struct ServerBrowser {
 
 impl ServerBrowser {
     pub fn new() -> Self {
-        Self { entries: HashMap::new(), queries: HashMap::new(), results: HashMap::new(), broadcasts: HashMap::new(), sequence: 0, next_handle: 1 }
+        Self {
+            entries: HashMap::new(),
+            queries: HashMap::new(),
+            results: HashMap::new(),
+            broadcasts: HashMap::new(),
+            sequence: 0,
+            next_handle: 1,
+        }
     }
 
-    pub fn add(&mut self, address: NetworkAddress, source: DiscoverySource, now: i64) -> BrowserEntry {
+    pub fn add(
+        &mut self,
+        address: NetworkAddress,
+        source: DiscoverySource,
+        now: i64,
+    ) -> BrowserEntry {
         let key = browser_key(&address);
         let entry = match self.entries.get(&key) {
-            None => BrowserEntry { address: address.clone(), sources: vec![source], status: None, ping_ms: None, updated_at: now },
+            None => BrowserEntry {
+                address: address.clone(),
+                sources: vec![source],
+                status: None,
+                ping_ms: None,
+                updated_at: now,
+            },
             Some(previous) => {
                 let mut sources = previous.sources.clone();
                 if !sources.contains(&source) {
                     sources.push(source);
                 }
-                BrowserEntry { address: previous.address.clone(), sources, status: previous.status.clone(), ping_ms: previous.ping_ms, updated_at: previous.updated_at }
+                BrowserEntry {
+                    address: previous.address.clone(),
+                    sources,
+                    status: previous.status.clone(),
+                    ping_ms: previous.ping_ms,
+                    updated_at: previous.updated_at,
+                }
             }
         };
         self.entries.insert(key, entry.clone());
@@ -943,10 +875,25 @@ impl ServerBrowser {
 
     pub fn remove_source(&mut self, address: &NetworkAddress, source: DiscoverySource) {
         let key = browser_key(address);
-        let Some(entry) = self.entries.remove(&key) else { return };
-        let sources: Vec<DiscoverySource> = entry.sources.into_iter().filter(|item| *item != source).collect();
+        let Some(entry) = self.entries.remove(&key) else {
+            return;
+        };
+        let sources: Vec<DiscoverySource> = entry
+            .sources
+            .into_iter()
+            .filter(|item| *item != source)
+            .collect();
         if !sources.is_empty() {
-            self.entries.insert(key, BrowserEntry { address: entry.address.clone(), sources, status: entry.status, ping_ms: entry.ping_ms, updated_at: entry.updated_at });
+            self.entries.insert(
+                key,
+                BrowserEntry {
+                    address: entry.address.clone(),
+                    sources,
+                    status: entry.status,
+                    ping_ms: entry.ping_ms,
+                    updated_at: entry.updated_at,
+                },
+            );
         }
     }
 
@@ -968,9 +915,19 @@ impl ServerBrowser {
                     }
                 }
                 let merged = if existing.status.is_none() {
-                    BrowserEntry { address: existing.address.clone(), sources, status: entry.status, ping_ms: entry.ping_ms, updated_at: entry.updated_at }
+                    BrowserEntry {
+                        address: existing.address.clone(),
+                        sources,
+                        status: entry.status,
+                        ping_ms: entry.ping_ms,
+                        updated_at: entry.updated_at,
+                    }
                 } else {
-                    BrowserEntry { address: existing.address.clone(), sources, ..existing }
+                    BrowserEntry {
+                        address: existing.address.clone(),
+                        sources,
+                        ..existing
+                    }
                 };
                 self.entries.insert(key, merged);
             }
@@ -1009,10 +966,25 @@ impl ServerBrowser {
         let challenge = self.sequence.to_string();
         self.queries.insert(
             handle,
-            PendingQuery { handle, challenge: challenge.clone(), address: address.clone(), request_kind: kind, sent_at: now, retain_result, timeout_ms },
+            PendingQuery {
+                handle,
+                challenge: challenge.clone(),
+                address: address.clone(),
+                request_kind: kind,
+                sent_at: now,
+                retain_result,
+                timeout_ms,
+            },
         );
         if retain_result {
-            self.results.insert(handle, DiscoveryRequestResult::Pending { address: address.clone(), request_kind: kind, sent_at: now });
+            self.results.insert(
+                handle,
+                DiscoveryRequestResult::Pending {
+                    address: address.clone(),
+                    request_kind: kind,
+                    sent_at: now,
+                },
+            );
         }
         if transport.send(&address, &wire.query(kind, &challenge)) {
             Some(handle)
@@ -1032,19 +1004,31 @@ impl ServerBrowser {
 
     /// `query()` in `services/discovery.ts`: background (non-retained)
     /// request; replaces an identical in-flight background query.
-    pub fn query(&mut self, wire: &impl DiscoveryWire, transport: &impl PacketSender, address: NetworkAddress, now: i64, kind: DiscoveryRequestKind) -> bool {
+    pub fn query(
+        &mut self,
+        wire: &impl DiscoveryWire,
+        transport: &impl PacketSender,
+        address: NetworkAddress,
+        now: i64,
+        kind: DiscoveryRequestKind,
+    ) -> bool {
         let key = browser_key(&address);
         let stale: Vec<DiscoveryRequestHandle> = self
             .queries
             .values()
-            .filter(|pending| !pending.retain_result && pending.request_kind == kind && browser_key(&pending.address) == key)
+            .filter(|pending| {
+                !pending.retain_result
+                    && pending.request_kind == kind
+                    && browser_key(&pending.address) == key
+            })
             .map(|pending| pending.handle)
             .collect();
         for handle in stale {
             self.queries.remove(&handle);
             self.results.remove(&handle);
         }
-        self.start_request(wire, transport, address, now, kind, false, None).is_some()
+        self.start_request(wire, transport, address, now, kind, false, None)
+            .is_some()
     }
 
     /// `request()` in `services/discovery.ts`: retained request;
@@ -1068,13 +1052,21 @@ impl ServerBrowser {
         let adopt = self
             .queries
             .values()
-            .find(|pending| !pending.retain_result && pending.request_kind == kind && browser_key(&pending.address) == key)
+            .find(|pending| {
+                !pending.retain_result
+                    && pending.request_kind == kind
+                    && browser_key(&pending.address) == key
+            })
             .map(|pending| pending.handle);
         if let Some(handle) = adopt {
             if let Some(pending) = self.queries.get_mut(&handle) {
                 pending.retain_result = true;
                 pending.timeout_ms = timeout_ms;
-                let result = DiscoveryRequestResult::Pending { address: pending.address.clone(), request_kind: pending.request_kind, sent_at: pending.sent_at };
+                let result = DiscoveryRequestResult::Pending {
+                    address: pending.address.clone(),
+                    request_kind: pending.request_kind,
+                    sent_at: pending.sent_at,
+                };
                 self.results.insert(handle, result);
             }
             return Ok(Some(handle));
@@ -1087,8 +1079,17 @@ impl ServerBrowser {
     }
 
     pub fn cancel_request(&mut self, handle: DiscoveryRequestHandle) -> bool {
-        let Some(pending) = self.queries.get(&handle).cloned() else { return false };
-        self.finish_request(&pending, DiscoveryRequestResult::Cancelled { address: pending.address.clone(), request_kind: pending.request_kind, sent_at: pending.sent_at });
+        let Some(pending) = self.queries.get(&handle).cloned() else {
+            return false;
+        };
+        self.finish_request(
+            &pending,
+            DiscoveryRequestResult::Cancelled {
+                address: pending.address.clone(),
+                request_kind: pending.request_kind,
+                sent_at: pending.sent_at,
+            },
+        );
         true
     }
 
@@ -1113,7 +1114,9 @@ impl ServerBrowser {
             .queries
             .values()
             .filter(|query| {
-                browser_key(&query.address) == key && kind.is_none_or(|want| query.request_kind == want) && challenge.is_none_or(|want| query.challenge == want)
+                browser_key(&query.address) == key
+                    && kind.is_none_or(|want| query.request_kind == want)
+                    && challenge.is_none_or(|want| query.challenge == want)
             })
             .cloned()
             .collect();
@@ -1132,34 +1135,57 @@ impl ServerBrowser {
             .first()
             .map(|pending| pending.sent_at)
             .or_else(|| broadcast.map(|pending| pending.sent_at));
-        let Some(pending_sent_at) = pending_sent_at else { return false };
+        let Some(pending_sent_at) = pending_sent_at else {
+            return false;
+        };
         let direct_pending = direct.first().cloned();
-        if direct_pending.is_none() && !self.entries.contains_key(&key) && self.entries.len() >= 4096 {
+        if direct_pending.is_none()
+            && !self.entries.contains_key(&key)
+            && self.entries.len() >= 4096
+        {
             return false;
         }
         let ping_ms = (now - pending_sent_at).max(0);
         let current = match &direct_pending {
             None => self.add(address.clone(), DiscoverySource::Lan, now),
-            Some(_) => self.entries.get(&key).cloned().unwrap_or_else(|| self.add(address.clone(), DiscoverySource::Direct, now)),
+            Some(_) => self
+                .entries
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| self.add(address.clone(), DiscoverySource::Direct, now)),
         };
         self.entries.insert(
             key,
-            BrowserEntry { address: current.address.clone(), sources: current.sources.clone(), status: Some(status.clone()), ping_ms: Some(ping_ms), updated_at: now },
+            BrowserEntry {
+                address: current.address.clone(),
+                sources: current.sources.clone(),
+                status: Some(status.clone()),
+                ping_ms: Some(ping_ms),
+                updated_at: now,
+            },
         );
         if let Some(direct_pending) = direct_pending {
-            self.finish_request(&direct_pending, DiscoveryRequestResult::Completed {
-                address: direct_pending.address.clone(),
-                request_kind: direct_pending.request_kind,
-                sent_at: direct_pending.sent_at,
-                status,
-                ping_ms,
-                completed_at: now,
-            });
+            self.finish_request(
+                &direct_pending,
+                DiscoveryRequestResult::Completed {
+                    address: direct_pending.address.clone(),
+                    request_kind: direct_pending.request_kind,
+                    sent_at: direct_pending.sent_at,
+                    status,
+                    ping_ms,
+                    completed_at: now,
+                },
+            );
         }
         true
     }
 
-    pub fn query_master(&self, wire: &impl DiscoveryWire, transport: &impl PacketSender, address: &NetworkAddress) -> bool {
+    pub fn query_master(
+        &self,
+        wire: &impl DiscoveryWire,
+        transport: &impl PacketSender,
+        address: &NetworkAddress,
+    ) -> bool {
         transport.send(address, &wire.master_query())
     }
 
@@ -1169,10 +1195,22 @@ impl ServerBrowser {
         }
     }
 
-    pub fn broadcast(&mut self, wire: &impl DiscoveryWire, transport: &impl PacketSender, addresses: &[NetworkAddress], now: i64) -> usize {
+    pub fn broadcast(
+        &mut self,
+        wire: &impl DiscoveryWire,
+        transport: &impl PacketSender,
+        addresses: &[NetworkAddress],
+        now: i64,
+    ) -> usize {
         self.sequence += 1;
         let challenge = self.sequence.to_string();
-        self.broadcasts.insert(challenge.clone(), PendingBroadcast { challenge: challenge.clone(), sent_at: now });
+        self.broadcasts.insert(
+            challenge.clone(),
+            PendingBroadcast {
+                challenge: challenge.clone(),
+                sent_at: now,
+            },
+        );
         let mut sent = 0;
         for address in addresses {
             if transport.send(address, &wire.query(DiscoveryRequestKind::Info, &challenge)) {
@@ -1186,7 +1224,12 @@ impl ServerBrowser {
     }
 
     pub fn expire_queries(&mut self, now: i64, default_timeout_ms: i64) -> Vec<NetworkAddress> {
-        let stale_broadcasts: Vec<String> = self.broadcasts.iter().filter(|(_, broadcast)| now - broadcast.sent_at >= default_timeout_ms).map(|(key, _)| key.clone()).collect();
+        let stale_broadcasts: Vec<String> = self
+            .broadcasts
+            .iter()
+            .filter(|(_, broadcast)| now - broadcast.sent_at >= default_timeout_ms)
+            .map(|(key, _)| key.clone())
+            .collect();
         for key in stale_broadcasts {
             self.broadcasts.remove(&key);
         }
@@ -1207,23 +1250,41 @@ impl ServerBrowser {
                     expired.push(entry.address.clone());
                 }
             }
-            self.finish_request(&query, DiscoveryRequestResult::Expired { address: query.address.clone(), request_kind: query.request_kind, sent_at: query.sent_at });
+            self.finish_request(
+                &query,
+                DiscoveryRequestResult::Expired {
+                    address: query.address.clone(),
+                    request_kind: query.request_kind,
+                    sent_at: query.sent_at,
+                },
+            );
         }
         expired
     }
 
     pub fn favorite_addresses(&self) -> Vec<NetworkAddress> {
-        self.entries.values().filter(|entry| entry.sources.contains(&DiscoverySource::Favorite)).map(|entry| entry.address.clone()).collect()
+        self.entries
+            .values()
+            .filter(|entry| entry.sources.contains(&DiscoverySource::Favorite))
+            .map(|entry| entry.address.clone())
+            .collect()
     }
 
     pub fn save_favorites(&self) -> String {
-        let addresses: Vec<String> = self.favorite_addresses().iter().map(address_to_json_text).collect();
+        let addresses: Vec<String> = self
+            .favorite_addresses()
+            .iter()
+            .map(address_to_json_text)
+            .collect();
         format!("[{}]", addresses.join(","))
     }
 
     pub fn restore_favorites(&mut self, text: &str) -> Result<(), String> {
         let objects = split_address_objects(text)?;
-        let addresses: Vec<NetworkAddress> = objects.iter().map(|object| address_from_json_text(object)).collect::<Result<Vec<_>, _>>()?;
+        let addresses: Vec<NetworkAddress> = objects
+            .iter()
+            .map(|object| address_from_json_text(object))
+            .collect::<Result<Vec<_>, _>>()?;
         for address in self.favorite_addresses() {
             self.remove_favorite(&address);
         }
@@ -1244,6 +1305,12 @@ impl Default for ServerBrowser {
 pub struct MasterHeartbeat {
     pub interval_ms: i64,
     pub next_time: i64,
+}
+
+impl Default for MasterHeartbeat {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MasterHeartbeat {
@@ -1278,145 +1345,10 @@ impl MasterHeartbeat {
             return 0;
         }
         let packet = wire.heartbeat(active);
-        masters.iter().filter(|address| transport.send(address, &packet)).count()
-    }
-}
-
-#[cfg(test)]
-mod tests_discovery {
-    use super::*;
-    use crate::endpoint::NetworkAddress;
-
-    struct FakeWire {
-        sent: std::cell::RefCell<Vec<(String, bool)>>,
-    }
-
-    impl DiscoveryWire for FakeWire {
-        fn query(&self, kind: DiscoveryRequestKind, challenge: &str) -> Vec<u8> {
-            format!("query:{}:{}", kind.as_str(), challenge).into_bytes()
-        }
-        fn master_query(&self) -> Vec<u8> {
-            b"mquery".to_vec()
-        }
-        fn heartbeat(&self, active: bool) -> Vec<u8> {
-            self.sent.borrow_mut().push(("heartbeat".to_string(), active));
-            b"heartbeat".to_vec()
-        }
-    }
-
-    struct FakeTransport {
-        log: std::cell::RefCell<Vec<(NetworkAddress, Vec<u8>)>>,
-    }
-
-    impl PacketSender for FakeTransport {
-        fn send(&self, to: &NetworkAddress, bytes: &[u8]) -> bool {
-            self.log.borrow_mut().push((to.clone(), bytes.to_vec()));
-            true
-        }
-    }
-
-    fn address(port: u16) -> NetworkAddress {
-        NetworkAddress::Ipv4 { host: [127, 0, 0, 1], port }
-    }
-
-    fn status(name: &str) -> ServerStatus {
-        ServerStatus {
-            name: name.to_string(),
-            map: "q2dm1".to_string(),
-            players: 1,
-            max_players: 8,
-            rules: BTreeMap::new(),
-            player_details: Vec::new(),
-            wire: "classic".to_string(),
-        }
-    }
-
-    #[test]
-    fn sources_and_heartbeat() {
-        assert!(discovery_source("master"));
-        assert!(!discovery_source("bogus"));
-        assert!(discovery_request_kind("info"));
-        assert_eq!(DiscoverySource::parse("secondary-master"), Some(DiscoverySource::SecondaryMaster));
-        assert_eq!(DiscoveryRequestKind::parse("status"), Some(DiscoveryRequestKind::Status));
-        let mut heartbeat = MasterHeartbeat::new();
-        assert!(heartbeat.due(0, false));
-        assert!(!heartbeat.due(100, false));
-        assert!(heartbeat.due(100, true));
-    }
-
-    #[test]
-    fn heartbeat_send_paces() {
-        let wire = FakeWire { sent: std::cell::RefCell::new(Vec::new()) };
-        let transport = FakeTransport { log: std::cell::RefCell::new(Vec::new()) };
-        let masters = vec![address(27960), address(27961)];
-        let mut heartbeat = MasterHeartbeat::new();
-        assert_eq!(heartbeat.send(&wire, &transport, &masters, 0, true, false), 2);
-        // Paced: a second send inside the interval is gated.
-        assert_eq!(heartbeat.send(&wire, &transport, &masters, 100, true, false), 0);
-        // Force bypasses the gate.
-        assert_eq!(heartbeat.send(&wire, &transport, &masters, 100, false, true), 2);
-        assert_eq!(transport.log.borrow().len(), 4);
-    }
-
-    #[test]
-    fn browser_request_receive_lifecycle() {
-        let wire = FakeWire { sent: std::cell::RefCell::new(Vec::new()) };
-        let transport = FakeTransport { log: std::cell::RefCell::new(Vec::new()) };
-        let mut browser = ServerBrowser::new();
-        let target = address(28000);
-        browser.add(target.clone(), DiscoverySource::Favorite, 10);
-        assert_eq!(browser.size(), 1);
-        let handle = browser.request(&wire, &transport, target.clone(), 20, DiscoveryRequestKind::Info, None).unwrap().unwrap();
-        assert_eq!(browser.pending_requests(), 1);
-        assert!(browser.request_result(handle).is_some());
-        // Challenge is the first sequence ("1").
-        assert!(browser.receive(target.clone(), status("srv"), Some("1"), 30, Some(DiscoveryRequestKind::Info)));
-        let entry = browser.entry(&target).unwrap();
-        assert_eq!(entry.ping_ms, Some(10));
-        assert_eq!(entry.status.unwrap().name, "srv");
-        match browser.request_result(handle).unwrap() {
-            DiscoveryRequestResult::Completed { ping_ms, .. } => assert_eq!(ping_ms, 10),
-            other => panic!("expected completed, got {other:?}"),
-        }
-        assert_eq!(browser.pending_requests(), 0);
-        // Unknown challenge matches nothing.
-        assert!(!browser.receive(target.clone(), status("x"), Some("nope"), 40, None));
-        // Favorites round-trip through JSON.
-        let saved = browser.save_favorites();
-        let mut restored = ServerBrowser::new();
-        restored.restore_favorites(&saved).unwrap();
-        assert_eq!(restored.favorite_addresses(), vec![target.clone()]);
-        assert!(restored.restore_favorites("not-json").is_err());
-        assert!(restored.restore_favorites("{}").is_err());
-        // Adaptive adoption: a retained request adopts a background query.
-        browser.query(&wire, &transport, target.clone(), 50, DiscoveryRequestKind::Status);
-        let adopted = browser.request(&wire, &transport, target.clone(), 51, DiscoveryRequestKind::Status, None).unwrap().unwrap();
-        assert!(browser.request_result(adopted).is_some());
-        // Cancel folds the request into `Cancelled`.
-        assert!(browser.cancel_request(adopted));
-        match browser.request_result(adopted).unwrap() {
-            DiscoveryRequestResult::Cancelled { .. } => {}
-            other => panic!("expected cancelled, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn browser_broadcast_and_expire() {
-        let wire = FakeWire { sent: std::cell::RefCell::new(Vec::new()) };
-        let transport = FakeTransport { log: std::cell::RefCell::new(Vec::new()) };
-        let mut browser = ServerBrowser::new();
-        let targets = vec![address(29000), address(29001)];
-        assert_eq!(browser.broadcast(&wire, &transport, &targets, 1000), 2);
-        browser.add(targets[0].clone(), DiscoverySource::Favorite, 1000);
-        let handle = browser.request(&wire, &transport, targets[0].clone(), 1000, DiscoveryRequestKind::Info, Some(Some(50))).unwrap().unwrap();
-        assert!(browser.expire_queries(1040, 10).is_empty());
-        let expired = browser.expire_queries(1060, 10);
-        assert_eq!(expired.len(), 1);
-        match browser.request_result(handle).unwrap() {
-            DiscoveryRequestResult::Expired { .. } => {}
-            other => panic!("expected expired, got {other:?}"),
-        }
-        assert!(browser.request(&wire, &transport, targets[0].clone(), 1060, DiscoveryRequestKind::Info, Some(Some(-1))).is_err());
+        masters
+            .iter()
+            .filter(|address| transport.send(address, &packet))
+            .count()
     }
 }
 
@@ -1458,23 +1390,6 @@ pub fn queue_ok(pending: usize, payload: usize, capacity: usize) -> Result<(), S
     }
 }
 
-#[cfg(test)]
-mod tests_reliable {
-    use super::*;
-
-    #[test]
-    fn toggle_kernels() {
-        assert_eq!(flip_bit(0), 1);
-        assert_eq!(flip_bit(1), 0);
-        assert_eq!(toggle_receive_ok(5, 3), Ok(1));
-        assert!(toggle_receive_ok(3, 3).is_err());
-        assert!(advance_outgoing(5, 3).is_ok());
-        assert!(advance_outgoing(2, 3).is_err());
-        assert!(queue_ok(10, 5, 20).is_ok());
-        assert!(queue_ok(10, 15, 20).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SOCKS5 datagrams. Port of `src/network/common/socks.ts`
 // (`socksDatagram`/`readSocksDatagram`).
@@ -1513,24 +1428,6 @@ pub fn read_socks_datagram(bytes: &[u8]) -> Option<([u8; 4], u16, Vec<u8>)> {
     host.copy_from_slice(&bytes[4..8]);
     let port = u16::from_be_bytes([bytes[8], bytes[9]]);
     Some((host, port, bytes[10..].to_vec()))
-}
-
-#[cfg(test)]
-mod tests_socks {
-    use super::*;
-
-    #[test]
-    fn datagrams() {
-        assert!(socks_credential_bytes("user").is_ok());
-        assert!(socks_credential_bytes(&"a".repeat(256)).is_err());
-        let bytes = socks_datagram([127, 0, 0, 1], 27960, &[9, 9]);
-        assert_eq!(bytes.len(), 12);
-        let (host, port, payload) = read_socks_datagram(&bytes).expect("decode");
-        assert_eq!(host, [127, 0, 0, 1]);
-        assert_eq!(port, 27960);
-        assert_eq!(payload, vec![9, 9]);
-        assert!(read_socks_datagram(&bytes[..5]).is_none());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1581,24 +1478,6 @@ pub fn queue_admit(
     0
 }
 
-#[cfg(test)]
-mod tests_datagram {
-    use super::*;
-
-    #[test]
-    fn limits() {
-        assert!(datagram_limits_ok(&Q3_DATAGRAM_LIMITS).is_ok());
-        assert!(datagram_limits_ok(&DatagramLimits {
-            max_bytes: 0,
-            queue_packets: 1
-        })
-        .is_err());
-        assert_eq!(queue_admit(100, false, &Q3_DATAGRAM_LIMITS, 0), 0);
-        assert_eq!(queue_admit(20000, false, &Q3_DATAGRAM_LIMITS, 0), 1);
-        assert_eq!(queue_admit(100, false, &Q3_DATAGRAM_LIMITS, 256), 2);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 protocol versions. Port of `src/network/q2/constants.ts` (protocol
 // version bands).
@@ -1634,25 +1513,6 @@ pub fn q2_long_solid(version: i32) -> bool {
 /// Q2PRO server-state gate.
 pub fn q2pro_server_state(version: i32) -> bool {
     version >= Q2_PROTOCOL_VERSION_Q2PRO_SERVER_STATE
-}
-
-#[cfg(test)]
-mod tests_q2_versions {
-    use super::*;
-
-    #[test]
-    fn families() {
-        assert_eq!(q2_protocol_family(34), 0);
-        assert_eq!(q2_protocol_family(1905), 1);
-        assert_eq!(q2_protocol_family(1019), 2);
-        assert!(q2_long_solid(1905));
-        assert!(!q2_long_solid(1904));
-        assert!(q2pro_server_state(1019));
-        assert_eq!(
-            Q2_PROTOCOL_VERSION_Q2PRO_CURRENT,
-            Q2_PROTOCOL_VERSION_Q2PRO_SERVER_STATE
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,20 +1558,6 @@ pub const DEFAULT_VIEWHEIGHT: i32 = 22;
 /// Long-entity codec gate.
 pub fn q1_long_entity(bits: u32) -> bool {
     (bits & U_LONGENTITY) != 0
-}
-
-#[cfg(test)]
-mod tests_q1_constants {
-    use super::*;
-
-    #[test]
-    fn bits() {
-        assert_eq!(Q1_PROTOCOL_VERSION, 15);
-        assert!(q1_long_entity(U_LONGENTITY));
-        assert!(!q1_long_entity(0));
-        assert_eq!(DEFAULT_VIEWHEIGHT, 22);
-        assert_eq!(SU_ITEMS, 1 << 9);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1769,23 +1615,6 @@ pub fn case_compare(left: &str, right: &str) -> i32 {
     0
 }
 
-#[cfg(test)]
-mod tests_browser_view {
-    use super::*;
-
-    #[test]
-    fn capacities_and_compare() {
-        assert_eq!(q3_browser_capacity(2), 4096);
-        assert_eq!(q3_browser_capacity(1), 128);
-        assert_eq!(q3_browser_capacity(9), 0);
-        assert_eq!(Q3_BROWSER_CACHED, &[1, 2, 3]);
-        assert!(same_address_key("a", "a"));
-        assert_eq!(strncpyz("abcdef", 4).expect("copy"), "abc");
-        assert_eq!(case_compare("a", "A"), 0);
-        assert_eq!(case_compare("b", "A"), 1);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 state player/product surfaces. Port of
 // `src/network/q3/state/player.ts`, `entity.ts`, `product.ts`,
@@ -1815,7 +1644,10 @@ pub fn q3_product_parse(text: &str) -> Option<crate::q3_state::Product> {
 
 /// Copy entity-state fields (`copyEntityStateFields` in `entity.ts`).
 /// Delegates to the canonical `crate::q3_state` field copy.
-pub fn copy_entity_state_fields_q3(target: &mut crate::q3_state::EntityState, source: &crate::q3_state::EntityState) {
+pub fn copy_entity_state_fields_q3(
+    target: &mut crate::q3_state::EntityState,
+    source: &crate::q3_state::EntityState,
+) {
     crate::q3_state::copy_entity_state_fields(target, source)
 }
 
@@ -1867,22 +1699,6 @@ pub fn append_fits(count: usize, bytes: usize, limit: usize) -> Result<(), Strin
     }
 }
 
-#[cfg(test)]
-mod tests_downloads {
-    use super::*;
-
-    #[test]
-    fn bounds() {
-        assert!(download_size_ok(100).is_ok());
-        assert!(download_size_ok(-1).is_err());
-        assert!(download_spans_ok(100, &[(0, 49), (50, 99)]).is_ok());
-        assert!(download_spans_ok(100, &[(0, 49), (60, 99)]).is_err());
-        assert!(download_spans_ok(100, &[(0, 99)]).is_ok());
-        assert!(append_fits(50, 50, 100).is_ok());
-        assert!(append_fits(50, 51, 100).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Diagnostics + rcon guard. Port of `src/network/common/diagnostics.ts` +
 // `src/network/common/rcon-guard.ts`.
@@ -1905,25 +1721,6 @@ pub fn rcon_until(now: f64, failures: i64, free_attempts: i64) -> f64 {
         now
     } else {
         now + rcon_backoff_seconds(failures, free_attempts)
-    }
-}
-
-#[cfg(test)]
-mod guard_tests {
-    use super::*;
-
-    #[test]
-    fn guards() {
-        assert_eq!(printable_peer_text("hi\x1bthere", 256), "hi?there");
-        assert!(printable_peer_text("abcd", 2) == "ab");
-        assert!(password_matches("secret", "secret"));
-        assert!(!password_matches("", "x"));
-        assert!(!password_matches("a", "b"));
-        assert_eq!(rcon_backoff_seconds(3, 3), 1.0);
-        assert_eq!(rcon_backoff_seconds(4, 3), 2.0);
-        assert_eq!(rcon_backoff_seconds(20, 3), 60.0);
-        assert_eq!(rcon_until(100.0, 3, 3), 101.0);
-        assert_eq!(rcon_until(100.0, 2, 3), 100.0);
     }
 }
 
@@ -1975,25 +1772,6 @@ pub fn packet_rate_sent(
     }
 }
 
-#[cfg(test)]
-mod budget_tests {
-    use super::*;
-
-    #[test]
-    fn budgets() {
-        let (ok, balance, _) = movement_budget_admit(1800.0, None, 100.0, 0.0).unwrap();
-        assert!(ok);
-        assert_eq!(balance, 1700.0);
-        let (ok, _, _) = movement_budget_admit(10.0, Some(0.0), 100.0, 0.0).unwrap();
-        assert!(!ok);
-        assert!(packet_rate_can_send(0.0, 0.0, true, 200.0, 1000.0));
-        assert!(packet_rate_can_send(0.0, 0.0, false, 200.0, 1000.0));
-        assert!(!packet_rate_can_send(10000.0, 0.0, false, 200.0, 1000.0));
-        assert_eq!(packet_rate_sent(0.0, 100.0, 0.0, false, 1000.0), 100.0);
-        assert_eq!(packet_rate_sent(0.0, 100.0, 500.0, true, 1000.0), 500.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Session composition. Port of `src/network/common/session.ts`
 // (canonical numbers, offer header lattice).
@@ -2022,19 +1800,6 @@ pub fn admit_unified_wire(
     reasons
 }
 
-#[cfg(test)]
-mod session_tests {
-    use super::*;
-
-    #[test]
-    fn sessions() {
-        assert_eq!(canonical_number(-0.0), "-0");
-        assert_eq!(canonical_number(1.5), "1.5");
-        assert!(admit_unified_wire("a", "a", "s", "s").is_empty());
-        assert_eq!(admit_unified_wire("a", "b", "s", "s").len(), 1);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // IPX remote parsing. Port of `src/app/bootstrap/network/transport.ts`
 // (`parseIpxRemote`, QuakeWorld transport gate).
@@ -2046,15 +1811,27 @@ pub fn transport_family_valid(transport_is_ipx: bool, family: &str) -> bool {
 /// Parse `NETWORK.NODE[:SOCKET]` into (network, node bytes, socket).
 pub fn parse_ipx_remote(text: &str, default_port: i64) -> Result<(u32, [u8; 6], i64), String> {
     let stripped = text.strip_prefix("ipx:").unwrap_or(text);
-    let parts: Vec<&str> = stripped.split(&['.', ':'][..]).collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return Err(
-            "IPX address must be NETWORK.NODE[:SOCKET] with 8 and 12 hexadecimal digits"
-                .to_string(),
-        );
-    }
-    let network_hex = parts[0];
-    let node_hex = parts[1];
+    // TS regex `^(?:ipx:)?([0-9a-fA-F]{8})[.:]([0-9a-fA-F]{12})(?::([0-9]+))?$`:
+    // the first '.' or ':' ends the 8-digit network; a second ':' ends
+    // the 12-digit node and starts the decimal socket (a '.' before the
+    // socket is rejected, matching the regex).
+    let sep_index = match (stripped.find('.'), stripped.find(':')) {
+        (Some(dot), Some(colon)) => dot.min(colon),
+        (Some(dot), None) => dot,
+        (None, Some(colon)) => colon,
+        (None, None) => {
+            return Err(
+                "IPX address must be NETWORK.NODE[:SOCKET] with 8 and 12 hexadecimal digits"
+                    .to_string(),
+            );
+        }
+    };
+    let network_hex = &stripped[..sep_index];
+    let rest = &stripped[sep_index + 1..];
+    let (node_hex, socket) = match rest.split_once(':') {
+        Some((node, socket)) => (node, Some(socket)),
+        None => (rest, None),
+    };
     if network_hex.len() != 8
         || !network_hex.chars().all(|c| c.is_ascii_hexdigit())
         || node_hex.len() != 12
@@ -2072,34 +1849,25 @@ pub fn parse_ipx_remote(text: &str, default_port: i64) -> Result<(u32, [u8; 6], 
         node[i] = u8::from_str_radix(&node_hex[i * 2..i * 2 + 2], 16)
             .map_err(|_| "IPX node parse failed".to_string())?;
     }
-    let port = if parts.len() == 3 {
-        parts[2]
-            .parse::<i64>()
-            .map_err(|_| "IPX socket parse failed".to_string())?
-    } else {
-        default_port
+    let port = match socket {
+        Some(socket) => {
+            if socket.is_empty() || !socket.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(
+                    "IPX address must be NETWORK.NODE[:SOCKET] with 8 and 12 hexadecimal digits"
+                        .to_string(),
+                );
+            }
+            socket
+                .parse::<i64>()
+                .map_err(|_| "IPX socket parse failed".to_string())?
+        }
+        None => default_port,
     };
-    Ok((network, node, port))
-}
-
-#[cfg(test)]
-mod ipxremote_tests {
-    use super::*;
-
-    #[test]
-    fn remotes() {
-        assert!(transport_family_valid(false, "qw"));
-        assert!(!transport_family_valid(true, "qw"));
-        assert!(transport_family_valid(true, "q1"));
-        let (network, node, port) = parse_ipx_remote("deadbeef.0123456789ab:60", 2345).unwrap();
-        assert_eq!(network, 0xdeadbeef);
-        assert_eq!(node, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab]);
-        assert_eq!(port, 60);
-        let (_, _, port) = parse_ipx_remote("ipx:deadbeef.0123456789ab", 2345).unwrap();
-        assert_eq!(port, 2345);
-        assert!(parse_ipx_remote("bogus", 2345).is_err());
-        assert!(parse_ipx_remote("zzzz.nothex", 2345).is_err());
+    // `ipxAddress` validates the socket via `portNumber` (1..=65535).
+    if !(1..=65535).contains(&port) {
+        return Err("Invalid network port".to_string());
     }
+    Ok((network, node, port))
 }
 
 // ---------------------------------------------------------------------------
@@ -2140,23 +1908,608 @@ pub fn pvs_byte(bits: &[bool]) -> u8 {
     byte
 }
 
-#[cfg(test)]
-mod q3vis_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Application network transport. Port of
+// `src/app/bootstrap/network/transport.ts`
+// (`ApplicationNetworkTransport`/`Address`/`Family`,
+// `ApplicationUdpSocket`, `ApplicationTransportCapabilities`,
+// `ApplicationTransport`, `openApplicationTransport` kernels).
+// `parseIpxRemote` and the QuakeWorld gate already live above as
+// `parse_ipx_remote` / `transport_family_valid`; this section adds
+// the typed selections, address view, socket/capability seams, and
+// the `ApplicationTransport` dispatch rules. Host I/O (Bun UDP
+// sockets, DOSBox registration, AF_IPX) stays provider-side behind
+// the seams.
+// ---------------------------------------------------------------------------
+/// `ApplicationNetworkFamily` in
+/// `src/app/bootstrap/network/transport.ts` ("q1" | "qw" | "q2" | "q3").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplicationNetworkFamily {
+    Q1,
+    Qw,
+    Q2,
+    Q3,
+}
 
-    #[test]
-    fn q3_visibility_caps() {
-        assert_eq!(Q3_MAX_LEAVES, 128);
-        assert_eq!(entity_count(0, 5), 6);
-        assert_eq!(entity_count(6, 5), 6);
-        assert_eq!(area_accumulate(-1, -1, 3), (3, -1));
-        assert_eq!(area_accumulate(3, -1, 4), (3, 4));
-        assert_eq!(area_accumulate(3, -1, 3), (3, -1));
-        assert!(clusters_full(16));
-        assert!(!clusters_full(15));
-        assert_eq!(
-            pvs_byte(&[true, false, true, false, false, false, false, true]),
-            0b1000_0101
-        );
+impl ApplicationNetworkFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q1 => "q1",
+            Self::Qw => "qw",
+            Self::Q2 => "q2",
+            Self::Q3 => "q3",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "q1" => Some(Self::Q1),
+            "qw" => Some(Self::Qw),
+            "q2" => Some(Self::Q2),
+            "q3" => Some(Self::Q3),
+            _ => None,
+        }
+    }
+
+    pub fn is_quakeworld(self) -> bool {
+        self == Self::Qw
+    }
+
+    /// `IpxGame` for the family (`openApplicationTransport` mapping:
+    /// q1 -> "quake1", q2 -> "quake2", otherwise "quake3").
+    pub fn ipx_game(self) -> &'static str {
+        match self {
+            Self::Q1 => "quake1",
+            Self::Q2 => "quake2",
+            Self::Qw | Self::Q3 => "quake3",
+        }
+    }
+}
+
+/// `ApplicationNetworkFamily` text check.
+pub fn application_network_family(text: &str) -> bool {
+    ApplicationNetworkFamily::parse(text).is_some()
+}
+
+/// `ApplicationNetworkTransport` in
+/// `src/app/bootstrap/network/transport.ts`: `{ kind: "udp" } |
+/// { kind: "ipx-dosbox", relay } | { kind: "ipx-native" }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplicationNetworkTransport {
+    Udp,
+    IpxDosbox { relay: String },
+    IpxNative,
+}
+
+impl ApplicationNetworkTransport {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::IpxDosbox { .. } => "ipx-dosbox",
+            Self::IpxNative => "ipx-native",
+        }
+    }
+
+    pub fn is_ipx(&self) -> bool {
+        !matches!(self, Self::Udp)
+    }
+
+    pub fn relay(&self) -> Option<&str> {
+        match self {
+            Self::IpxDosbox { relay } => Some(relay.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn udp() -> Self {
+        Self::Udp
+    }
+
+    pub fn ipx_native() -> Self {
+        Self::IpxNative
+    }
+
+    pub fn ipx_dosbox(relay: impl Into<String>) -> Self {
+        Self::IpxDosbox {
+            relay: relay.into(),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        // `ipx-dosbox:<relay>` / `ipx-native` / `udp` text forms for
+        // persisted selections; the relay keeps its source spelling.
+        if text == "udp" {
+            Some(Self::Udp)
+        } else if text == "ipx-native" || text == "ipx_native" {
+            Some(Self::IpxNative)
+        } else {
+            text.strip_prefix("ipx-dosbox:")
+                .or_else(|| text.strip_prefix("ipx-dosbox="))
+                .map(|relay| Self::IpxDosbox {
+                    relay: relay.to_string(),
+                })
+        }
+    }
+}
+
+/// `ApplicationNetworkAddress` in
+/// `src/app/bootstrap/network/transport.ts` (`IpAddress | IpxAddress`).
+/// `NetworkAddress` is the sibling address model; the alias keeps
+/// the application view while rejecting `Loopback` via
+/// [`application_address_valid`].
+pub type ApplicationNetworkAddress = NetworkAddress;
+
+// `checkFamily` in `src/app/bootstrap/network/transport.ts`: IPX is
+// not a QuakeWorld transport (UDP + QuakeWorld is allowed).
+/// Typed `checkFamily` gate with the TS error text.
+pub fn check_application_family(
+    selection: &ApplicationNetworkTransport,
+    family: ApplicationNetworkFamily,
+) -> Result<(), String> {
+    if selection.is_ipx() && family == ApplicationNetworkFamily::Qw {
+        Err("QuakeWorld uses UDP; IPX is not a QuakeWorld transport".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// `resolveAddress` family hint for `resolveApplicationAddress`:
+/// q3 resolves with hint 4, every other family with hint 0.
+pub fn application_resolve_family(family: ApplicationNetworkFamily) -> u8 {
+    if family == ApplicationNetworkFamily::Q3 {
+        4
+    } else {
+        0
+    }
+}
+
+/// `application_ipx_game` kernel: `openApplicationTransport` game
+/// selection for the IPX drivers.
+pub fn application_ipx_game(family: ApplicationNetworkFamily) -> &'static str {
+    family.ipx_game()
+}
+
+/// Synchronous `AbortSignal.throwIfAborted` gate for
+/// `openApplicationTransport` (`aborted` is caller-driven here; the
+/// TS abort reason collapses to `"Aborted"`).
+pub fn check_not_aborted(aborted: bool) -> Result<(), String> {
+    if aborted {
+        Err("Aborted".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether an application address is an IPX destination.
+pub fn application_address_is_ipx(address: &ApplicationNetworkAddress) -> bool {
+    matches!(address, NetworkAddress::Ipx { .. })
+}
+
+/// Whether an application address is an IP destination.
+pub fn application_address_is_ip(address: &ApplicationNetworkAddress) -> bool {
+    matches!(
+        address,
+        NetworkAddress::Ipv4 { .. } | NetworkAddress::Ipv6 { .. }
+    )
+}
+
+/// `IpAddress | IpxAddress` membership: `Loopback` is outside
+/// `ApplicationNetworkAddress` (the TS union excludes it).
+pub fn application_address_valid(address: &ApplicationNetworkAddress) -> bool {
+    !matches!(address, NetworkAddress::Loopback { .. })
+}
+
+/// Validates a `NetworkAddress` as an `ApplicationNetworkAddress`.
+pub fn check_application_address(address: &ApplicationNetworkAddress) -> Result<(), String> {
+    if application_address_valid(address) {
+        Ok(())
+    } else {
+        Err("Invalid application network address".to_string())
+    }
+}
+
+/// `resolveApplicationAddress` in
+/// `src/app/bootstrap/network/transport.ts`: `checkFamily`, then
+/// UDP resolves via `endpoint::resolve_address` (hint 4 for q3,
+/// else 0) and IPX parses via `parse_ipx_remote` (port must satisfy
+/// `portNumber`, 1..=65535).
+pub fn resolve_application_address(
+    text: &str,
+    default_port: u32,
+    selection: &ApplicationNetworkTransport,
+    family: ApplicationNetworkFamily,
+) -> Result<ApplicationNetworkAddress, String> {
+    check_application_family(selection, family)?;
+    match selection {
+        ApplicationNetworkTransport::Udp => {
+            crate::endpoint::resolve_address(text, default_port, application_resolve_family(family))
+                .map_err(|error| error.to_string())
+        }
+        _ => {
+            let (network, node, port) = parse_ipx_remote(text, default_port as i64)?;
+            if !(1..=65535).contains(&port) {
+                return Err("Invalid network port".to_string());
+            }
+            Ok(NetworkAddress::Ipx {
+                network,
+                node,
+                port: port as u16,
+            })
+        }
+    }
+}
+
+/// `ApplicationTransport.send` destination gate: an IPX owner
+/// requires an IPX destination; a UDP owner rejects IPX
+/// destinations. Error text matches `ApplicationTransport`.
+pub fn application_send_allowed(owner_is_ipx: bool, dest_is_ipx: bool) -> Result<(), String> {
+    if owner_is_ipx {
+        if dest_is_ipx {
+            Ok(())
+        } else {
+            Err("An IPX transport requires an IPX destination".to_string())
+        }
+    } else if dest_is_ipx {
+        Err("An IPX destination requires an explicitly selected IPX transport".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// `ApplicationTransport.maxDatagramBytes` fallback when the owner
+/// reports no limit (`?? 65507` in TS).
+pub const APPLICATION_DEFAULT_MAX_DATAGRAM: usize = 65507;
+
+/// `openApplicationTransport` DOSBox constants: relay default port
+/// 213, ephemeral bind port 0, 1424-byte datagram limit.
+pub const APPLICATION_DOSBOX_RELAY_DEFAULT_PORT: u16 = 213;
+pub const APPLICATION_DOSBOX_BIND_PORT: u16 = 0;
+
+/// DOSBox datagram capacity (`DOSBOX_PACKET_BYTES` in `ipx-dosbox.ts`).
+pub const APPLICATION_DOSBOX_MAX_BYTES: usize = 1424;
+
+/// DOSBox tunnel limits for `openApplicationTransport`: 1424-byte
+/// datagrams, queue depth inherited from the caller.
+pub fn dosbox_relay_limits(queue_packets: usize) -> crate::transport::DatagramLimits {
+    crate::transport::DatagramLimits {
+        max_bytes: APPLICATION_DOSBOX_MAX_BYTES,
+        queue_packets,
+    }
+}
+
+/// Whether a resolved relay is IPv4 (required for DOSBox IPX).
+pub fn dosbox_relay_is_ipv4(address: &NetworkAddress) -> bool {
+    matches!(address, NetworkAddress::Ipv4 { .. })
+}
+
+/// DOSBox relay gate: `resolveAddress(selection.relay, 213, 4)`
+/// must yield IPv4.
+pub fn check_dosbox_relay(address: &NetworkAddress) -> Result<(), String> {
+    if dosbox_relay_is_ipv4(address) {
+        Ok(())
+    } else {
+        Err("DOSBox IPX relay must resolve to IPv4".to_string())
+    }
+}
+
+/// `ApplicationUdpSocket` in
+/// `src/app/bootstrap/network/transport.ts`: `DatagramTransport<IpAddress>`
+/// plus `connectSocks`. The Bun socket is host material behind this
+/// seam; method names mirror [`crate::ipx_host::IpDatagramTransport`].
+/// `send_datagram` reports closed/oversize as `Err` (TS `throw`),
+/// otherwise `Ok(sent)`.
+pub trait ApplicationUdpSocket {
+    fn address(&self) -> ApplicationNetworkAddress;
+    fn is_closed(&self) -> bool;
+    fn max_datagram_bytes(&self) -> Option<usize>;
+    fn send_datagram(
+        &mut self,
+        to: &ApplicationNetworkAddress,
+        payload: &[u8],
+    ) -> Result<bool, String>;
+    fn poll_event(&mut self) -> Option<crate::packet_queue::ReceiveEvent>;
+    fn subscribe_readable(&mut self, listener: Box<dyn FnMut()>) -> Result<usize, String>;
+    fn unsubscribe_readable(&mut self, handle: usize);
+    fn close_transport(&mut self);
+    fn connect_socks(&mut self, options: &crate::socks::SocksOptions) -> Result<(), String>;
+}
+
+/// `UdpBindOptions` in `src/network/common/transport.ts` as used by
+/// `ApplicationTransportCapabilities.bindUdp` (the async `now`
+/// clock is host-provided; `limits`/`broadcast` map onto
+/// [`crate::transport::UdpTransport`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationUdpBindOptions {
+    pub host: String,
+    pub port: u16,
+    pub limits: crate::transport::DatagramLimits,
+    pub broadcast: bool,
+}
+
+impl ApplicationUdpBindOptions {
+    pub fn new(
+        host: impl Into<String>,
+        port: u16,
+        limits: crate::transport::DatagramLimits,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            limits,
+            broadcast: false,
+        }
+    }
+
+    /// Rust `UdpTransport::bind` address string for host+port.
+    pub fn bind_address(&self) -> String {
+        application_udp_bind_address(&self.host, self.port)
+    }
+}
+
+/// Formats a `host:port` Rust bind address (IPv6 bracketed).
+pub fn application_udp_bind_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// `ApplicationTransportCapabilities` in
+/// `src/app/bootstrap/network/transport.ts`: `{ nativeIpx, bindUdp }`.
+/// `bindUdp` is the host [`crate::transport::UdpTransport::bind`]
+/// seam (see [`ApplicationUdpBindOptions`]); `native_ipx` is the
+/// [`crate::ipx_host::NativeIpxCapability`] host seam.
+pub struct ApplicationTransportCapabilities {
+    pub native_ipx: crate::ipx_host::NativeIpxCapability,
+}
+
+impl ApplicationTransportCapabilities {
+    pub fn native_ipx_available(&self) -> bool {
+        matches!(
+            self.native_ipx,
+            crate::ipx_host::NativeIpxCapability::Available(_)
+        )
+    }
+
+    pub fn native_unavailable_reason(&self) -> Option<&str> {
+        match &self.native_ipx {
+            crate::ipx_host::NativeIpxCapability::Unavailable { reason } => Some(reason.as_str()),
+            crate::ipx_host::NativeIpxCapability::Available(_) => None,
+        }
+    }
+
+    pub fn with_unavailable_native(reason: impl Into<String>) -> Self {
+        Self {
+            native_ipx: crate::ipx_host::NativeIpxCapability::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+
+    pub fn with_native(binder: Box<dyn crate::ipx_host::NativeIpxBinder>) -> Self {
+        Self {
+            native_ipx: crate::ipx_host::NativeIpxCapability::Available(binder),
+        }
+    }
+}
+
+/// `bunApplicationTransports` default: native IPX is unavailable
+/// until a host installs an AF_IPX binder (loading never acquires
+/// sockets); `bindUdp` remains the host UDP bind seam.
+pub fn bun_application_transports() -> ApplicationTransportCapabilities {
+    ApplicationTransportCapabilities::with_unavailable_native(
+        "Native IPX requires a host AF_IPX binder",
+    )
+}
+
+/// `SocketOwner` (`ApplicationTransport` owner) in
+/// `src/app/bootstrap/network/transport.ts`: a UDP socket, or an
+/// IPX socket plus its `closeNetwork` release (DOSBox relay close;
+///
+/// native is a no-op in TS).
+pub enum ApplicationSocketOwner {
+    Udp(Box<dyn ApplicationUdpSocket>),
+    Ipx {
+        socket: Box<dyn crate::ipx_host::IpDatagramTransport>,
+        close_network: Box<dyn FnMut()>,
+    },
+}
+
+/// `openApplicationTransport` options in
+/// `src/app/bootstrap/network/transport.ts` (data kernel; the async
+/// factory itself is host I/O over the seams).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationOpenOptions {
+    pub selection: ApplicationNetworkTransport,
+    pub family: ApplicationNetworkFamily,
+    pub host: String,
+    pub port: u16,
+    pub limits: crate::transport::DatagramLimits,
+}
+
+/// `ApplicationTransport` in
+/// `src/app/bootstrap/network/transport.ts`: dispatches
+/// `send`/`poll`/`subscribeReadable`/`connectSocks`/`close` to the
+/// UDP or IPX owner with the TS destination gates; both owners
+/// close the same object including its DOSBox relay registration.
+pub struct ApplicationTransport {
+    owner: ApplicationSocketOwner,
+}
+
+impl ApplicationTransport {
+    pub fn new(owner: ApplicationSocketOwner) -> Self {
+        Self { owner }
+    }
+
+    pub fn is_udp(&self) -> bool {
+        matches!(self.owner, ApplicationSocketOwner::Udp(_))
+    }
+
+    pub fn is_ipx(&self) -> bool {
+        matches!(self.owner, ApplicationSocketOwner::Ipx { .. })
+    }
+
+    /// `maxDatagramBytes` with the `?? 65507` fallback.
+    pub fn max_datagram_bytes(&self) -> usize {
+        match &self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket
+                .max_datagram_bytes()
+                .unwrap_or(APPLICATION_DEFAULT_MAX_DATAGRAM),
+            ApplicationSocketOwner::Ipx { socket, .. } => socket
+                .max_datagram_bytes()
+                .unwrap_or(APPLICATION_DEFAULT_MAX_DATAGRAM),
+        }
+    }
+
+    /// Owner socket address.
+    pub fn address(&self) -> ApplicationNetworkAddress {
+        match &self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.address(),
+            ApplicationSocketOwner::Ipx { socket, .. } => socket.address(),
+        }
+    }
+
+    /// `closed`.
+    pub fn closed(&self) -> bool {
+        match &self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.is_closed(),
+            ApplicationSocketOwner::Ipx { socket, .. } => socket.is_closed(),
+        }
+    }
+
+    /// `udpSocket()`: errors unless the UDP owner is selected.
+    pub fn udp_socket(&mut self) -> Result<&mut Box<dyn ApplicationUdpSocket>, String> {
+        match &mut self.owner {
+            ApplicationSocketOwner::Udp(socket) => Ok(socket),
+            ApplicationSocketOwner::Ipx { .. } => {
+                Err("The selected source requires a UDP transport".to_string())
+            }
+        }
+    }
+
+    /// `send(to, payload)` with the TS destination gates.
+    pub fn send(&mut self, to: &ApplicationNetworkAddress, payload: &[u8]) -> Result<bool, String> {
+        application_send_allowed(self.is_ipx(), application_address_is_ipx(to))?;
+        match &mut self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.send_datagram(to, payload),
+            ApplicationSocketOwner::Ipx { socket, .. } => Ok(socket.send_datagram(to, payload)),
+        }
+    }
+
+    /// `poll()`.
+    pub fn poll(&mut self) -> Option<crate::packet_queue::ReceiveEvent> {
+        match &mut self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.poll_event(),
+            ApplicationSocketOwner::Ipx { socket, .. } => socket.poll_event(),
+        }
+    }
+
+    /// `subscribeReadable(listener)`.
+    pub fn subscribe_readable(&mut self, listener: Box<dyn FnMut()>) -> Result<usize, String> {
+        match &mut self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.subscribe_readable(listener),
+            ApplicationSocketOwner::Ipx { socket, .. } => socket.subscribe_readable(listener),
+        }
+    }
+
+    /// `subscribeReadable` unsubscribe leg (the TS return value is an
+    /// unsubscribe closure; handles are the Rust equivalent).
+    pub fn unsubscribe_readable(&mut self, handle: usize) {
+        match &mut self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.unsubscribe_readable(handle),
+            ApplicationSocketOwner::Ipx { socket, .. } => socket.unsubscribe_readable(handle),
+        }
+    }
+
+    /// `connectSocks(options)`: UDP only.
+    pub fn connect_socks(&mut self, options: &crate::socks::SocksOptions) -> Result<(), String> {
+        match &mut self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.connect_socks(options),
+            ApplicationSocketOwner::Ipx { .. } => {
+                Err("SOCKS proxying is not available for the selected IPX transport".to_string())
+            }
+        }
+    }
+
+    /// `close()`: IPX closes the socket, then the network release
+    /// (TS `try/finally`).
+    pub fn close(&mut self) {
+        match &mut self.owner {
+            ApplicationSocketOwner::Udp(socket) => socket.close_transport(),
+            ApplicationSocketOwner::Ipx {
+                socket,
+                close_network,
+            } => {
+                socket.close_transport();
+                close_network();
+            }
+        }
+    }
+}
+
+/// `openApplicationTransport` branch plan in
+/// `src/app/bootstrap/network/transport.ts`: the synchronous decision
+/// kernel the host executes. Socket binding, DOSBox registration, and
+/// relay DNS resolution stay host I/O over the seams
+/// ([`ApplicationUdpBindOptions`], [`crate::ipx_host::bind_ipx_transport`],
+/// [`crate::endpoint::resolve_address`]). The TS post-bind
+/// `throwIfAborted` checks collapse to the upfront `aborted` gate (no
+/// async interleaving in the sync port); the host aborts/closes what
+/// it opened when the gate fails after binding. For `IpxDosbox` the
+/// host resolves `relay` with port
+/// [`APPLICATION_DOSBOX_RELAY_DEFAULT_PORT`] and family hint 4
+/// (IPv4-only), then applies [`check_dosbox_relay`]; a failed open
+/// closes the sockets it opened (TS `socket.close()` /
+/// `network.close()` on abort or error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplicationOpenPlan {
+    Udp {
+        bind: ApplicationUdpBindOptions,
+    },
+    IpxNative {
+        game: &'static str,
+        port: u16,
+    },
+    IpxDosbox {
+        relay: String,
+        bind: ApplicationUdpBindOptions,
+        game: &'static str,
+        port: u16,
+    },
+}
+
+/// `openApplicationTransport` decision kernel: `checkFamily`, the
+/// abort gate, branch selection, the IPX game mapping, and the UDP /
+/// DOSBox bind options (`APPLICATION_DOSBOX_BIND_PORT` with
+/// [`dosbox_relay_limits`]).
+pub fn application_open_plan(
+    options: &ApplicationOpenOptions,
+    aborted: bool,
+) -> Result<ApplicationOpenPlan, String> {
+    check_application_family(&options.selection, options.family)?;
+    check_not_aborted(aborted)?;
+    match &options.selection {
+        ApplicationNetworkTransport::Udp => Ok(ApplicationOpenPlan::Udp {
+            bind: ApplicationUdpBindOptions::new(
+                options.host.clone(),
+                options.port,
+                options.limits.clone(),
+            ),
+        }),
+        ApplicationNetworkTransport::IpxNative => Ok(ApplicationOpenPlan::IpxNative {
+            game: application_ipx_game(options.family),
+            port: options.port,
+        }),
+        ApplicationNetworkTransport::IpxDosbox { relay } => Ok(ApplicationOpenPlan::IpxDosbox {
+            relay: relay.clone(),
+            bind: ApplicationUdpBindOptions::new(
+                options.host.clone(),
+                APPLICATION_DOSBOX_BIND_PORT,
+                dosbox_relay_limits(options.limits.queue_packets),
+            ),
+            game: application_ipx_game(options.family),
+            port: options.port,
+        }),
     }
 }

@@ -10,22 +10,43 @@ use quake_contracts::time::SourceTime;
 use crate::q1_foundation::read_saved_actor;
 use crate::save_image::SavedActorId;
 use crate::save_profiles::{read_time, read_vector};
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader,
+};
 
 /// Q2 native damage cause.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2NativeCause {
-    Classic { game: String, value: i64 },
-    Rerelease { id: i64, friendly_fire: bool, no_point_loss: bool },
+    Classic {
+        game: String,
+        value: i64,
+    },
+    Rerelease {
+        id: i64,
+        friendly_fire: bool,
+        no_point_loss: bool,
+    },
 }
 
 /// Q2 attack cause.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2AttackCause {
-    Q1 { death_type: String, armor_effect: Option<String> },
-    Q2 { means_of_death: i64, damage_flags: i64, native: Option<Q2NativeCause> },
-    Q3 { means_of_death: i64, damage_flags: i64 },
-    Environment { hazard: String },
+    Q1 {
+        death_type: String,
+        armor_effect: Option<String>,
+    },
+    Q2 {
+        means_of_death: i64,
+        damage_flags: i64,
+        native: Option<Q2NativeCause>,
+    },
+    Q3 {
+        means_of_death: i64,
+        damage_flags: i64,
+    },
+    Environment {
+        hazard: String,
+    },
 }
 
 /// One attack checkpoint.
@@ -181,7 +202,9 @@ fn read_native_cause(reader: &SaveReader<'_>) -> Result<Q2NativeCause, SaveForma
     let edition = reader.field("edition")?.choice(&["classic", "rerelease"])?;
     if edition == "classic" {
         Ok(Q2NativeCause::Classic {
-            game: reader.field("game")?.choice(&["base", "xatrix", "rogue", "ctf"])?,
+            game: reader
+                .field("game")?
+                .choice(&["base", "xatrix", "rogue", "ctf"])?,
             value: reader.field("value")?.integer(i64::MIN)?,
         })
     } else {
@@ -254,8 +277,12 @@ pub fn read_q2_attack_checkpoint(
     Ok(Q2AttackCheckpoint {
         sequence: reader.field("sequence")?.integer(0)?,
         time: read_time(&reader.field("time")?)?,
-        attacker: reader.field("attacker")?.nullable(|v| read_saved_actor(&v))?,
-        inflictor: reader.field("inflictor")?.nullable(|v| read_saved_actor(&v))?,
+        attacker: reader
+            .field("attacker")?
+            .nullable(|v| read_saved_actor(&v))?,
+        inflictor: reader
+            .field("inflictor")?
+            .nullable(|v| read_saved_actor(&v))?,
         originating_projectile,
         damage_powerup_owner,
         weapon: reader.field("weapon")?.nullable(|v| namespaced(&v))?,
@@ -281,7 +308,11 @@ fn read_entity(reader: &SaveReader<'_>) -> Result<Q2EntityCheckpoint, SaveFormat
     let n = |name: &str| values_reader.field(name).and_then(|f| f.number());
     let s = |name: &str| values_reader.field(name).and_then(|f| f.string());
     let b = |name: &str| values_reader.field(name).and_then(|f| f.boolean());
-    let link = |name: &str| links.field(name).and_then(|f| f.nullable(|v| read_saved_actor(&v)));
+    let link = |name: &str| {
+        links
+            .field(name)
+            .and_then(|f| f.nullable(|v| read_saved_actor(&v)))
+    };
     let callback = |name: &str| {
         callbacks
             .field(name)
@@ -320,9 +351,7 @@ fn read_entity(reader: &SaveReader<'_>) -> Result<Q2EntityCheckpoint, SaveFormat
     };
     Ok(Q2EntityCheckpoint {
         actor: read_saved_actor(&reader.field("actor")?)?,
-        source_slot: reader
-            .field("sourceSlot")?
-            .nullable(|v| v.integer(0))?,
+        source_slot: reader.field("sourceSlot")?.nullable(|v| v.integer(0))?,
         spawn_classname: spawn.field("classname")?.string()?,
         spawn_ordinal: spawn.field("ordinal")?.integer(i64::MIN)?,
         spawn_values,
@@ -379,10 +408,20 @@ fn read_entity(reader: &SaveReader<'_>) -> Result<Q2EntityCheckpoint, SaveFormat
             laser_immune: b("laserImmune")?,
             damageable_target: b("damageableTarget")?,
             visible: b("visible")?,
-            solid: values_reader.field("solid")?.choice(&["none", "trigger", "box", "brush"])?,
+            solid: values_reader
+                .field("solid")?
+                .choice(&["none", "trigger", "box", "brush"])?,
             motion: values_reader.field("motion")?.choice(&[
-                "stationary", "push", "stop", "toss", "new-toss", "bounce", "wall-bounce",
-                "fly-missile", "fly", "step",
+                "stationary",
+                "push",
+                "stop",
+                "toss",
+                "new-toss",
+                "bounce",
+                "wall-bounce",
+                "fly-missile",
+                "fly",
+                "step",
             ])?,
             gravity: n("gravity")?,
             gravity_vector: read_vector(&values_reader.field("gravityVector")?)?,
@@ -430,14 +469,12 @@ pub fn read_q2_foundation_checkpoint(
         version: reader.field("version")?.literal_i64(1)?,
         next_source_slot: reader.field("nextSourceSlot")?.integer(0)?,
         sequence: reader.field("sequence")?.integer(0)?,
-        freed_slots: reader
-            .field("freedSlots")?
-            .list(|entry| {
-                Ok((
-                    entry.field("slot")?.integer(0)?,
-                    entry.field("time")?.number()?,
-                ))
-            })?,
+        freed_slots: reader.field("freedSlots")?.list(|entry| {
+            Ok((
+                entry.field("slot")?.integer(0)?,
+                entry.field("time")?.number()?,
+            ))
+        })?,
         total_secrets: n("totalSecrets")?,
         found_secrets: n("foundSecrets")?,
         total_goals: n("totalGoals")?,
@@ -467,28 +504,43 @@ fn attack_value(attack: &Q2AttackCheckpoint) -> Value {
         }
     }
     let cause = match &attack.cause {
-        Q2AttackCause::Q1 { death_type, armor_effect } => {
+        Q2AttackCause::Q1 {
+            death_type,
+            armor_effect,
+        } => {
             let mut cause = json!({"kind": "q1", "deathType": death_type});
             if let Some(effect) = armor_effect {
                 cause["armorEffect"] = json!(effect);
             }
             cause
         }
-        Q2AttackCause::Q2 { means_of_death, damage_flags, native } => {
-            let mut cause = json!({"kind": "q2", "meansOfDeath": means_of_death, "damageFlags": damage_flags});
+        Q2AttackCause::Q2 {
+            means_of_death,
+            damage_flags,
+            native,
+        } => {
+            let mut cause =
+                json!({"kind": "q2", "meansOfDeath": means_of_death, "damageFlags": damage_flags});
             if let Some(native) = native {
                 cause["native"] = match native {
                     Q2NativeCause::Classic { game, value } => {
                         json!({"edition": "classic", "game": game, "value": value})
                     }
-                    Q2NativeCause::Rerelease { id, friendly_fire, no_point_loss } => {
+                    Q2NativeCause::Rerelease {
+                        id,
+                        friendly_fire,
+                        no_point_loss,
+                    } => {
                         json!({"edition": "rerelease", "id": id, "friendlyFire": friendly_fire, "noPointLoss": no_point_loss})
                     }
                 };
             }
             cause
         }
-        Q2AttackCause::Q3 { means_of_death, damage_flags } => {
+        Q2AttackCause::Q3 {
+            means_of_death,
+            damage_flags,
+        } => {
             json!({"kind": "q3", "meansOfDeath": means_of_death, "damageFlags": damage_flags})
         }
         Q2AttackCause::Environment { hazard } => {
@@ -558,7 +610,7 @@ fn entity_value(entity: &Q2EntityCheckpoint) -> Value {
         "maxHealth": values.max_health,
         "viewHeight": values.view_height,
     });
-    let mut rest = json!({
+    let rest = json!({
         "frame": values.frame,
         "oldFrame": values.old_frame,
         "scale": values.scale,
@@ -596,7 +648,10 @@ fn entity_value(entity: &Q2EntityCheckpoint) -> Value {
         "pos2": vec3(&values.pos2),
         "nextThink": values.next_think,
     });
-    values_json.as_object_mut().expect("values object").extend(rest.as_object().expect("rest object").clone());
+    values_json
+        .as_object_mut()
+        .expect("values object")
+        .extend(rest.as_object().expect("rest object").clone());
     let links = &entity.links;
     let link = |saved: &Option<SavedActorId>| match saved {
         Some(saved) => actor(saved),
@@ -673,130 +728,9 @@ pub fn encode_q2_foundation_checkpoint(
 }
 
 /// Decode a q2-foundation checkpoint.
-pub fn decode_q2_foundation_checkpoint(bytes: &[u8]) -> Result<Q2FoundationCheckpoint, SaveFormatError> {
+pub fn decode_q2_foundation_checkpoint(
+    bytes: &[u8],
+) -> Result<Q2FoundationCheckpoint, SaveFormatError> {
     let value = decode_checkpoint_value(bytes)?;
     read_q2_foundation_checkpoint(&SaveReader::with_path(&value, "q2-foundation"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn test_vector() -> Value {
-        json!({"x": 0.0, "y": 0.0, "z": 0.0})
-    }
-
-    fn values_value() -> Value {
-        let mut value = json!({
-            "classname": "", "target": "", "targetname": "", "killtarget": "",
-            "combatTarget": "", "deathTarget": "",
-            "message": "", "model": "", "model2": "", "model3": "", "model4": "",
-            "spawnflags": 0.0, "delay": 0.0, "wait": 0.0, "speed": 0.0, "accel": 0.0,
-            "decel": 0.0, "damage": 0.0, "damageRadius": 0.0, "radiusDamage": 0.0,
-            "count": 0.0, "maxHealth": 0.0, "viewHeight": 0.0, "frame": 0.0,
-            "oldFrame": 0.0, "scale": 0.0, "skin": 0.0, "effects": 0.0,
-            "renderFlags": 0.0, "flags": 0.0, "serverFlags": 0.0, "lightLevel": 0.0,
-        });
-        let mut rest = json!({
-            "powerCubes": 0.0, "timestamp": 0.0, "noise": "", "sound": "",
-            "volume": 0.0, "attenuation": 0.0, "random": 0.0, "map": "",
-            "style": 0.0, "transitionStarted": false, "clipMask": 0.0,
-            "projectile": false, "dodgeable": false, "laserImmune": false,
-            "damageableTarget": false, "visible": false,
-            "solid": "none", "motion": "stationary", "gravity": 0.0,
-            "gravityVector": test_vector(), "angularVelocity": test_vector(),
-            "movedir": test_vector(), "pos1": test_vector(), "pos2": test_vector(),
-            "nextThink": null,
-        });
-        value.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
-        value
-    }
-
-    fn entity_value_json() -> Value {
-        json!({
-            "actor": {"slot": 1, "generation": 0},
-            "sourceSlot": null,
-            "spawn": {"classname": "func_door", "ordinal": 0, "values": [{"key": "healthtarget", "value": "t1"}]},
-            "values": values_value(),
-            "links": {
-                "activator": null, "enemy": null, "owner": null, "goal": null,
-                "teamMaster": null, "teamChain": null, "chain": null, "beam": null,
-                "beam2": null, "proboscus": null,
-            },
-            "lastAttack": null,
-            "callbacks": {
-                "think": null, "prethink": null, "postthink": null, "use": null,
-                "touch": null, "pain": null, "die": null, "blocked": null,
-            },
-        })
-    }
-
-    fn checkpoint_value_json() -> Value {
-        json!({
-            "version": 1,
-            "nextSourceSlot": 10,
-            "sequence": 3,
-            "freedSlots": [],
-            "counters": {
-                "totalSecrets": 1.0, "foundSecrets": 0.0, "totalGoals": 0.0,
-                "foundGoals": 0.0, "totalMonsters": 5.0, "killedMonsters": 2.0,
-                "serverFlags": 0.0,
-            },
-            "entities": [entity_value_json()],
-        })
-    }
-
-    #[test]
-    fn reads_entity_defaults() {
-        let value = checkpoint_value_json();
-        let parsed = read_q2_foundation_checkpoint(&SaveReader::with_path(&value, "q2-foundation")).unwrap();
-        assert_eq!(parsed.next_source_slot, 10);
-        assert_eq!(parsed.entities[0].values.health_target, "t1");
-        assert_eq!(parsed.entities[0].values.alpha, 1.0);
-        assert_eq!(parsed.entities[0].values.item_dropped, false);
-        let bytes = encode_q2_foundation_checkpoint(&parsed).unwrap();
-        let decoded = decode_q2_foundation_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, parsed);
-    }
-
-    #[test]
-    fn attack_cause_kinds() {
-        let attack = json!({
-            "sequence": 1,
-            "time": {"kind": "seconds", "value": 5.0},
-            "attacker": {"slot": 2, "generation": 0},
-            "inflictor": null,
-            "weapon": "q2:blaster",
-            "weaponProvider": "q2:weapons",
-            "combatProvider": "world:gameplay",
-            "inventoryProvider": "world:gameplay",
-            "movementProvider": "world:movement",
-            "cause": {
-                "kind": "q2",
-                "meansOfDeath": 5,
-                "damageFlags": 0,
-                "native": {"edition": "classic", "game": "base", "value": 3},
-            },
-        });
-        let parsed = read_q2_attack_checkpoint(&SaveReader::with_path(&attack, "attack")).unwrap();
-        match parsed.cause {
-            Q2AttackCause::Q2 { native: Some(Q2NativeCause::Classic { game, value }), .. } => {
-                assert_eq!(game, "base");
-                assert_eq!(value, 3);
-            }
-            _ => panic!("expected classic native cause"),
-        }
-        assert_eq!(parsed.time, SourceTime::Seconds(5.0));
-    }
-
-    #[test]
-    fn rejects_bad_checkpoint() {
-        let mut value = checkpoint_value_json();
-        value["version"] = json!(2);
-        assert!(read_q2_foundation_checkpoint(&SaveReader::with_path(&value, "q2-foundation")).is_err());
-        let mut value = checkpoint_value_json();
-        value["entities"][0]["values"]["solid"] = json!("sphere");
-        assert!(read_q2_foundation_checkpoint(&SaveReader::with_path(&value, "q2-foundation")).is_err());
-    }
 }

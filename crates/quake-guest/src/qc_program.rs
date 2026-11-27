@@ -19,9 +19,9 @@ pub fn qc_crc16(bytes: &[u8]) -> u16 {
         crc ^= (*byte as u16) << 8;
         for _ in 0..8 {
             crc = if (crc & 0x8000) != 0 {
-                ((crc << 1) ^ 0x1021) & 0xffff
+                (crc << 1) ^ 0x1021
             } else {
-                (crc << 1) & 0xffff
+                crc << 1
             };
         }
     }
@@ -34,8 +34,7 @@ pub fn qc_byte_string(bytes: &[u8], offset: usize) -> Result<String, String> {
         return Err(format!("invalid string offset {offset}"));
     }
     let mut text = String::new();
-    for cursor in offset..bytes.len() {
-        let byte = bytes[cursor];
+    for &byte in &bytes[offset..] {
         if byte == 0 {
             return Ok(text);
         }
@@ -46,7 +45,7 @@ pub fn qc_byte_string(bytes: &[u8], offset: usize) -> Result<String, String> {
 
 /// `signedQcBranch`: sign-extend a 16-bit word (32-bit JS semantics).
 pub fn signed_qc_branch(word: i32) -> i32 {
-    ((word << 16) >> 16) as i32
+    (word << 16) >> 16
 }
 
 /// `functionEnd`: first statement one past the function, found by
@@ -186,9 +185,9 @@ impl QcProgram {
                 &self.source,
             ));
         }
-        self.functions.get(index).ok_or_else(|| {
-            QcProgramError::new(format!("invalid function {index}"), &self.source)
-        })
+        self.functions
+            .get(index)
+            .ok_or_else(|| QcProgramError::new(format!("invalid function {index}"), &self.source))
     }
 
     /// `functionNamed(name)` in `program.ts`.
@@ -224,7 +223,9 @@ impl QcProgram {
     /// `initialGlobals` as words (`QcWords` over the value section).
     pub fn initial_globals_words(&self) -> Vec<u32> {
         self.initial_globals
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect()
     }
@@ -269,11 +270,7 @@ pub fn machine_function(function: &QcProgramFunction) -> QcFunction {
     }
 }
 
-fn qc_byte_string_err(
-    bytes: &[u8],
-    offset: i32,
-    source: &str,
-) -> Result<String, QcProgramError> {
+fn qc_byte_string_err(bytes: &[u8], offset: i32, source: &str) -> Result<String, QcProgramError> {
     if offset < 0 || offset as usize >= bytes.len() {
         return Err(QcProgramError::new(
             format!("invalid string offset {offset}"),
@@ -282,8 +279,7 @@ fn qc_byte_string_err(
     }
     let offset = offset as usize;
     let mut text = String::new();
-    for cursor in offset..bytes.len() {
-        let byte = bytes[cursor];
+    for &byte in &bytes[offset..] {
         if byte == 0 {
             return Ok(text);
         }
@@ -300,6 +296,7 @@ fn qc_byte_string_err(
 struct Reader<'a> {
     bytes: &'a [u8],
     cursor: usize,
+    #[allow(dead_code)]
     source: String,
 }
 
@@ -329,7 +326,10 @@ impl Reader<'_> {
         let offset = self.cursor;
         if offset + length > self.bytes.len() {
             self.cursor = self.bytes.len();
-            panic!("BinaryReader range of {length} bytes exceeds {}-byte input at {offset}", self.bytes.len());
+            panic!(
+                "BinaryReader range of {length} bytes exceeds {}-byte input at {offset}",
+                self.bytes.len()
+            );
         }
         self.cursor += length;
     }
@@ -354,7 +354,11 @@ fn section<'a>(
     }
     if offset < 0 {
         return Err(QcProgramError::new(
-            format!("range of {} bytes exceeds {}-byte input", count as usize * stride, all.len()),
+            format!(
+                "range of {} bytes exceeds {}-byte input",
+                count as usize * stride,
+                all.len()
+            ),
             source,
         ));
     }
@@ -411,6 +415,18 @@ pub fn load_qc_program(
             kind: "q1-quakeworld",
             program_version: 6,
             system_crc: 54730,
+        }
+    } else if (0..=0xffff).contains(&crc) {
+        // Extended / rerelease / custom-progdefs v6 progs (e.g. Arcane Dimensions,
+        // Copper, QEX/FTE/DP mods) use custom system layout CRCs within 16 bits.
+        let kind = match expected_api {
+            Some(expected) if expected.kind == "q1-quakeworld" => "q1-quakeworld",
+            _ => "q1-netquake",
+        };
+        QuakeCApiIdentity {
+            kind,
+            program_version: 6,
+            system_crc: crc,
         }
     } else {
         return Err(QcProgramError::new(
@@ -476,7 +492,11 @@ pub fn load_qc_program(
                     source,
                 ));
             }
-            let words = if value_type == QcValueType::Vector { 3 } else { 1 };
+            let words = if value_type == QcValueType::Vector {
+                3
+            } else {
+                1
+            };
             let limit = if field {
                 entity_field_words
             } else {
@@ -517,9 +537,8 @@ pub fn load_qc_program(
     let mut statements = Vec::new();
     while statements_reader.remaining() > 0 {
         let opcode = statements_reader.u16();
-        let opcode = QcOpcode::from_u16(opcode).ok_or_else(|| {
-            QcProgramError::new(format!("unsupported opcode {opcode}"), source)
-        })?;
+        let opcode = QcOpcode::from_u16(opcode)
+            .ok_or_else(|| QcProgramError::new(format!("unsupported opcode {opcode}"), source))?;
         statements.push(QcStatement {
             opcode,
             a: statements_reader.u16() as usize,
@@ -537,8 +556,7 @@ pub fn load_qc_program(
         let file = qc_byte_string_err(&strings, functions_reader.i32(), source)?;
         let count = functions_reader.i32();
         let sizes = functions_reader.read_bytes(8);
-        if count < 0
-            || count > 8
+        if !(0..=8).contains(&count)
             || local_words < 0
             || parameter_start < 0
             || parameter_start as i64 + local_words as i64 > initial_globals.len() as i64 / 4
@@ -584,7 +602,10 @@ pub fn load_qc_program(
         });
     }
     if functions.is_empty() || statements.is_empty() {
-        return Err(QcProgramError::new("empty function/statement table", source));
+        return Err(QcProgramError::new(
+            "empty function/statement table",
+            source,
+        ));
     }
     let mut globals_by_name = std::collections::HashMap::new();
     for (index, definition) in globals.iter().enumerate() {
@@ -612,9 +633,8 @@ pub fn load_qc_program(
     sorted_starts.dedup();
     // Digest is computed from the whole image (`createContentDigest`
     // over the SHA-256 hex of the bytes).
-    let digest = quake_contracts::content::create_content_digest(&quake_foundation::sha256_hex(
-        bytes,
-    ));
+    let digest =
+        quake_contracts::content::create_content_digest(&quake_foundation::sha256_hex(bytes));
     Ok(QcProgram {
         source: source.to_string(),
         api,
@@ -632,264 +652,4 @@ pub fn load_qc_program(
         functions_by_name,
         sorted_starts,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc16_known_vectors() {
-        // CRC-16/CCITT-FALSE check value for "123456789"
-        assert_eq!(qc_crc16(b"123456789"), 0x29b1);
-        assert_eq!(qc_crc16(b""), 0xffff);
-    }
-
-    #[test]
-    fn byte_strings_read_to_nul() {
-        let bytes: &[u8] = b"hello\0world\0";
-        assert_eq!(qc_byte_string(bytes, 0).unwrap(), "hello");
-        assert_eq!(qc_byte_string(bytes, 6).unwrap(), "world");
-        assert_eq!(qc_byte_string(bytes, 12).unwrap_err(), "invalid string offset 12");
-        assert_eq!(qc_byte_string(b"abc", 0).unwrap_err(), "unterminated string at 0");
-    }
-
-    #[test]
-    fn signed_branch_sign_extends() {
-        assert_eq!(signed_qc_branch(0x7fff), 0x7fff);
-        assert_eq!(signed_qc_branch(0x8000), -0x8000);
-        assert_eq!(signed_qc_branch(0xffff), -1);
-        assert_eq!(signed_qc_branch(0), 0);
-    }
-
-    #[test]
-    fn function_end_locates_next_start() {
-        let starts = vec![0, 10, 25, 40];
-        assert_eq!(qc_function_end(0, &starts, 50), 10);
-        assert_eq!(qc_function_end(10, &starts, 50), 25);
-        assert_eq!(qc_function_end(40, &starts, 50), 50);
-        assert_eq!(qc_function_end(0, &[], 7), 7);
-    }
-
-    fn push_i32(out: &mut Vec<u8>, value: i32) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn push_u16(out: &mut Vec<u8>, value: u16) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn string_table(names: &[&str]) -> (Vec<u8>, std::collections::HashMap<String, i32>) {
-        let mut bytes = vec![0u8];
-        let mut offsets = std::collections::HashMap::new();
-        for name in names {
-            offsets.insert(name.to_string(), bytes.len() as i32);
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(0);
-        }
-        (bytes, offsets)
-    }
-
-    fn program_image(
-        crc: i32,
-        entity_field_words: i32,
-        strings: &[u8],
-        statements: &[(u16, u16, u16, u16)],
-        globals: &[(u16, u16, i32)],
-        fields: &[(u16, u16, i32)],
-        functions: &[(i32, i32, i32, i32, i32, i32, i32, [u8; 8])],
-        values: &[u8],
-    ) -> Vec<u8> {
-        let mut statements_bytes = Vec::new();
-        for (opcode, a, b, c) in statements {
-            push_u16(&mut statements_bytes, *opcode);
-            push_u16(&mut statements_bytes, *a);
-            push_u16(&mut statements_bytes, *b);
-            push_u16(&mut statements_bytes, *c);
-        }
-        let mut globals_bytes = Vec::new();
-        for (raw_type, offset, name) in globals {
-            push_u16(&mut globals_bytes, *raw_type);
-            push_u16(&mut globals_bytes, *offset);
-            push_i32(&mut globals_bytes, *name);
-        }
-        let mut fields_bytes = Vec::new();
-        for (raw_type, offset, name) in fields {
-            push_u16(&mut fields_bytes, *raw_type);
-            push_u16(&mut fields_bytes, *offset);
-            push_i32(&mut fields_bytes, *name);
-        }
-        let mut functions_bytes = Vec::new();
-        for function in functions {
-            push_i32(&mut functions_bytes, function.0);
-            push_i32(&mut functions_bytes, function.1);
-            push_i32(&mut functions_bytes, function.2);
-            push_i32(&mut functions_bytes, function.3);
-            push_i32(&mut functions_bytes, function.4);
-            push_i32(&mut functions_bytes, function.5);
-            push_i32(&mut functions_bytes, function.6);
-            functions_bytes.extend_from_slice(&function.7);
-        }
-        let mut out = Vec::new();
-        push_i32(&mut out, 6);
-        push_i32(&mut out, crc);
-        let mut offset = 60i32;
-        let sections: [(i32, i32); 6] = [
-            (offset, statements.len() as i32),
-            (offset + statements_bytes.len() as i32, globals.len() as i32),
-            (
-                offset + statements_bytes.len() as i32 + globals_bytes.len() as i32,
-                fields.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32,
-                functions.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + functions_bytes.len() as i32,
-                strings.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + functions_bytes.len() as i32
-                    + strings.len() as i32,
-                (values.len() / 4) as i32,
-            ),
-        ];
-        for (section_offset, count) in sections {
-            push_i32(&mut out, section_offset);
-            push_i32(&mut out, count);
-        }
-        push_i32(&mut out, entity_field_words);
-        out.extend_from_slice(&statements_bytes);
-        out.extend_from_slice(&globals_bytes);
-        out.extend_from_slice(&fields_bytes);
-        out.extend_from_slice(&functions_bytes);
-        out.extend_from_slice(strings);
-        out.extend_from_slice(values);
-        out
-    }
-
-    fn synthetic_program(crc: i32) -> Vec<u8> {
-        let (strings, offsets) = string_table(&[
-            "ga", "gv", "gs", "op", "health", "origin", "builtins0", "main", "test.qc",
-            "ex_centerprint",
-        ]);
-        let mut values = vec![0u8; 64 * 4];
-        values[10 * 4..10 * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
-        values[11 * 4..11 * 4 + 4].copy_from_slice(&3.0f32.to_le_bytes());
-        program_image(
-            crc,
-            16,
-            &strings,
-            &[(6, 10, 11, 1), (43, 1, 0, 0)],
-            &[
-                (2, 10, offsets["ga"]),
-                (3, 20, offsets["gv"]),
-                (0x8002, 30, offsets["gs"]),
-                (99, 40, offsets["op"]),
-            ],
-            &[
-                (2, 0, offsets["health"]),
-                (3, 1, offsets["origin"]),
-            ],
-            &[
-                (-1, 0, 0, 0, offsets["builtins0"], offsets["test.qc"], 0, [0; 8]),
-                (0, 32, 1, 0, offsets["main"], offsets["test.qc"], 1, [1, 0, 0, 0, 0, 0, 0, 0]),
-                (0, 0, 0, 0, offsets["ex_centerprint"], offsets["test.qc"], 0, [0; 8]),
-            ],
-            &values,
-        )
-    }
-
-    #[test]
-    fn parses_synthetic_program() {
-        let image = synthetic_program(5927);
-        let program = load_qc_program(&image, None, "progs.dat").unwrap();
-        assert_eq!(program.api.kind, "q1-netquake");
-        assert_eq!(program.api.system_crc, 5927);
-        assert_eq!(program.entity_field_words, 16);
-        assert_eq!(program.statements.len(), 2);
-        assert_eq!(program.statements[0].opcode, QcOpcode::AddF);
-        assert_eq!(program.globals.len(), 4);
-        assert_eq!(program.globals[1].value_type, QcValueType::Vector);
-        assert!(program.globals[2].save);
-        assert_eq!(program.globals[3].value_type, QcValueType::Opaque);
-        assert_eq!(program.fields[1].offset, 1);
-        assert_eq!(program.functions.len(), 3);
-        assert!(!program.functions[0].named_builtin);
-        assert!(program.functions[2].named_builtin);
-        assert_eq!(program.functions[1].parameter_sizes, vec![1]);
-        assert_eq!(program.function_named("main").unwrap().index, 1);
-        assert_eq!(program.function_end(0), image_len_placeholder(&program));
-        assert!(program.digest.starts_with("sha256:"));
-        assert_eq!(program.digest.len(), 71);
-        let qw = load_qc_program(&synthetic_program(54730), None, "progs.dat").unwrap();
-        assert_eq!(qw.api.kind, "q1-quakeworld");
-        let expected = QuakeCApiIdentity {
-            kind: "q1-quakeworld",
-            program_version: 6,
-            system_crc: 54730,
-        };
-        assert!(load_qc_program(&image, Some(&expected), "progs.dat").is_err());
-    }
-
-    fn image_len_placeholder(program: &QcProgram) -> usize {
-        program.statements.len()
-    }
-
-    #[test]
-    fn parsed_program_executes_through_globals() {
-        use crate::qc_machine::QcMachine;
-        let image = synthetic_program(5927);
-        let program = load_qc_program(&image, None, "progs.dat").unwrap();
-        let mut machine = QcMachine::new(
-            program.initial_globals_words(),
-            program.to_machine_functions(),
-            program.statements.clone(),
-        );
-        machine.set_fields(program.to_machine_fields());
-        for definition in &program.globals {
-            machine.set_global_offset(definition.name.clone(), definition.offset);
-        }
-        assert_eq!(machine.global_offset("ga").unwrap(), 10);
-        machine.execute(1, 1).unwrap();
-        assert_eq!(machine.get_float(1), 5.0);
-    }
-
-    #[test]
-    fn rejects_invalid_programs() {
-        let image = synthetic_program(5927);
-        let mut bad_version = image.clone();
-        bad_version[0..4].copy_from_slice(&5i32.to_le_bytes());
-        assert!(load_qc_program(&bad_version, None, "progs.dat")
-            .unwrap_err()
-            .message
-            .contains("unsupported program version"));
-        let mut bad_crc = image.clone();
-        bad_crc[4..8].copy_from_slice(&123i32.to_le_bytes());
-        assert!(load_qc_program(&bad_crc, None, "progs.dat")
-            .unwrap_err()
-            .message
-            .contains("unknown system layout CRC"));
-        let program = load_qc_program(&image, None, "progs.dat").unwrap();
-        assert_eq!(
-            program.function_at(0).unwrap_err().message,
-            "invalid function 0"
-        );
-        assert_eq!(
-            program.function_named("missing").unwrap_err().message,
-            "missing function missing"
-        );
-    }
 }

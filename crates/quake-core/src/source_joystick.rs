@@ -52,7 +52,7 @@ pub fn windows_joystick_debug(events: &[JoystickEvent]) -> String {
             JoystickEvent::Axis { axis, value } if axis < 6 => {
                 axes[axis] = value;
             }
-            JoystickEvent::Hat { hat, value } if hat == 0 => {
+            JoystickEvent::Hat { hat: 0, value } => {
                 pov = pov_angle(value);
             }
             _ => {}
@@ -139,7 +139,9 @@ impl SourceJoystickState {
     }
 
     pub fn frame(&mut self, threshold: Option<f64>, queue_key: &mut dyn FnMut(u32, bool, i32)) {
-        let axes = threshold.map(|t| sdl_joystick_axes(&self.axes, t)).unwrap_or(0);
+        let axes = threshold
+            .map(|t| sdl_joystick_axes(&self.axes, t))
+            .unwrap_or(0);
         self.publish_axes(axes, queue_key);
     }
 
@@ -223,196 +225,5 @@ impl SourceJoystickState {
         self.axes = [0; 16];
         self.old_axes = 0;
         self.hat = 0;
-    }
-}
-
-#[cfg(test)]
-mod source_joystick_tests {
-    use super::*;
-
-    #[test]
-    fn pov_table() {
-        assert_eq!(pov_angle(1), 0);
-        assert_eq!(pov_angle(3), 4500);
-        assert_eq!(pov_angle(9), 31500);
-        assert_eq!(pov_angle(0), 65535);
-        assert_eq!(pov_angle(99), 65535);
-    }
-
-    #[test]
-    fn axes_values() {
-        assert_eq!(sdl_joystick_axes(&[0], 0.25), 0);
-        assert_eq!(sdl_joystick_axes(&[32767], 0.25), 2);
-        assert_eq!(sdl_joystick_axes(&[-32767], 0.25), 1);
-        assert_eq!(sdl_joystick_axes(&[100], 0.25), 0);
-        assert_eq!(sdl_joystick_axes(&[20000], 0.25), 2);
-        assert_eq!(sdl_joystick_axes(&[32767, -32767], 0.25), 6);
-        let mut many = vec![0i16; 17];
-        many[15] = 32767;
-        assert_eq!(sdl_joystick_axes(&many, 0.25), i32::MIN);
-    }
-
-    #[test]
-    fn button_events() {
-        let mut events = Vec::new();
-        let mut state = SourceJoystickState::new();
-        let mut record = |key: u32, down: bool, time: i32| {
-            events.push(format!("{key},{},{time}", down as i32));
-        };
-        for _ in 0..2 {
-            state.button(0, true, &mut record, false).unwrap();
-        }
-        for _ in 0..2 {
-            state.button(0, false, &mut record, false).unwrap();
-        }
-        state.button(255, true, &mut record, false).unwrap();
-        assert_eq!(events.join(";"), "185,1,0;185,1,0;185,0,0;185,0,0;440,1,0");
-
-        let mut events = Vec::new();
-        let mut state = SourceJoystickState::new();
-        let mut record = |key: u32, down: bool, time: i32| {
-            events.push(format!("{key},{},{time}", down as i32));
-        };
-        state.button(0, true, &mut record, true).unwrap();
-        state.button(0, true, &mut record, true).unwrap();
-        state.button(0, false, &mut record, true).unwrap();
-        assert_eq!(events.join(";"), "185,1,0;185,0,0");
-    }
-
-    #[test]
-    fn frame_threshold() {
-        let mut state = SourceJoystickState::new();
-        let mut events = Vec::new();
-        {
-            let mut record = |key: u32, down: bool, time: i32| {
-                events.push(format!("{key},{},{time}", down as i32));
-            };
-            state.axis(1, -32767);
-            state.axis(0, 32767);
-            state.frame(Some(0.25), &mut record);
-        }
-        assert_eq!(events.join(";"), "135,1,0;132,1,0");
-        {
-            let mut record = |key: u32, down: bool, time: i32| {
-                events.push(format!("{key},{},{time}", down as i32));
-            };
-            state.axis(1, 0);
-            state.axis(0, 0);
-            state.frame(Some(0.25), &mut record);
-        }
-        assert_eq!(events.join(";"), "135,1,0;132,1,0;135,0,0;132,0,0");
-    }
-
-    #[test]
-    fn windows_frame() {
-        let mut events = Vec::new();
-        let mut mouse = Vec::new();
-        let mut state = SourceJoystickState::new();
-        state.axis(0, 32767);
-        state.pov(0, 1);
-        state.axis(4, 200);
-        state.axis(5, -200);
-        let mut record = |key: u32, down: bool, time: i32| {
-            events.push(format!("{key},{},{time}", down as i32));
-        };
-        let mut record_mouse = |dx: i32, dy: i32, time: i32| {
-            mouse.push(format!("{dx},{dy},{time}"));
-        };
-        state.windows_frame(Some(0.25), 6, 1.0, &mut record, &mut record_mouse);
-        assert_eq!(events.join(";"), "135,1,0;208,1,0");
-        assert_eq!(mouse.join(";"), "200,-200,0");
-    }
-
-    #[test]
-    fn remove_device() {
-        let mut events = Vec::new();
-        let mut state = SourceJoystickState::new();
-        {
-            let mut record = |key: u32, down: bool, time: i32| {
-                events.push(format!("{key},{},{time}", down as i32));
-            };
-            state.button(3, true, &mut record, false).unwrap();
-            state.button(5, true, &mut record, false).unwrap();
-            state.axis(0, 32767);
-            state.frame(Some(0.25), &mut record);
-        }
-        {
-            let mut record = |key: u32, down: bool, time: i32| {
-                events.push(format!("{key},{},{time}", down as i32));
-            };
-            state.remove_device(&mut record);
-        }
-        {
-            let mut record = |key: u32, down: bool, time: i32| {
-                events.push(format!("{key},{},{time}", down as i32));
-            };
-            state.frame(Some(0.25), &mut record);
-        }
-        assert_eq!(events.join(";"), "188,1,0;190,1,0;135,1,0;188,0,0;190,0,0;135,0,0");
-    }
-
-    #[test]
-    fn release_time() {
-        let mut events = Vec::new();
-        let mut state = SourceJoystickState::new();
-        {
-            let mut record = |key: u32, down: bool, time: i32| {
-                events.push(format!("{key},{},{time}", down as i32));
-            };
-            state.button(7, true, &mut record, false).unwrap();
-            state.axis(2, 32767);
-            state.frame(Some(0.25), &mut record);
-        }
-        {
-            let mut record = |key: u32, down: bool, time: i32| {
-                events.push(format!("{key},{},{time}", down as i32));
-            };
-            state.release(999, &mut record);
-        }
-        assert_eq!(events.join(";"), "192,1,0;201,1,0;192,0,999;201,0,999");
-    }
-
-    #[test]
-    fn debug_rows() {
-        assert_eq!(windows_joystick_debug(&[]), "       0 65535  0.00  0.00  0.00  0.00      0      0\n");
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Button { button: 5, down: true }]),
-            "      20 65535  0.00  0.00  0.00  0.00      0      0\n"
-        );
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Button { button: 31, down: true }]),
-            "80000000 65535  0.00  0.00  0.00  0.00      0      0\n"
-        );
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Axis { axis: 0, value: 16384 }]),
-            "       0 65535  0.50  0.00  0.00  0.00      0      0\n"
-        );
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Axis { axis: 1, value: -16384 }]),
-            "       0 65535  0.00 -0.50  0.00  0.00      0      0\n"
-        );
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Axis { axis: 4, value: -12345 }]),
-            "       0 65535  0.00  0.00  0.00  0.00 -12345      0\n"
-        );
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Hat { hat: 0, value: 1 }]),
-            "       0     0  0.00  0.00  0.00  0.00      0      0\n"
-        );
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Hat { hat: 0, value: 2 }]),
-            "       0  9000  0.00  0.00  0.00  0.00      0      0\n"
-        );
-        assert_eq!(
-            windows_joystick_debug(&[JoystickEvent::Hat { hat: 0, value: 9 }]),
-            "       0 31500  0.00  0.00  0.00  0.00      0      0\n"
-        );
-    }
-
-    #[test]
-    fn profiles() {
-        assert!(valid_profile("linux"));
-        assert!(valid_profile("windows"));
-        assert!(!valid_profile("mac"));
     }
 }

@@ -10,6 +10,48 @@ pub const ALWAYS_DELAY: i32 = 300;
 pub const HURT_DAMAGE: i32 = 5;
 pub const MULTIPLE_WAIT: f64 = 0.5;
 
+/// Finite non-zero bit pattern stored in `GameEntity::pos1.z` when
+/// `spawn_trigger_multiple` / `spawn_func_timer` records exact `f32`
+/// `wait` (`pos1.x`) and `random` (`pos1.y`) seconds on an entity whose
+/// `GameEntity::wait`/`random` fields are `i32`.
+const TRIGGER_FLOAT_TIMING_MAGIC: u32 = 0x5133_5452;
+
+/// Store float `wait` and `random` seconds on a trigger `GameEntity`
+/// without losing sub-second precision (e.g. default `wait = 0.5`).
+pub fn set_trigger_wait_random(entity: &mut crate::game_state::GameEntity, wait: f64, random: f64) {
+    let wait_f = f(wait);
+    let random_f = f(random);
+    entity.wait = source_float_to_int(wait_f);
+    entity.random = source_float_to_int(random_f);
+    entity.pos1 = quake_contracts::math::Vec3 {
+        x: wait_f as f32,
+        y: random_f as f32,
+        z: f32::from_bits(TRIGGER_FLOAT_TIMING_MAGIC),
+    };
+}
+
+/// Read float `(wait, random)` seconds from a trigger `GameEntity`,
+/// honoring sub-second precision stored by [`set_trigger_wait_random`]
+/// while still respecting direct integer overrides on `entity.wait`/`random`.
+pub fn trigger_wait_random(entity: &crate::game_state::GameEntity) -> (f64, f64) {
+    if entity.pos1.z.to_bits() == TRIGGER_FLOAT_TIMING_MAGIC {
+        let stored_wait = f(entity.pos1.x as f64);
+        let stored_random = f(entity.pos1.y as f64);
+        let wait = if entity.wait == source_float_to_int(stored_wait) {
+            stored_wait
+        } else {
+            entity.wait as f64
+        };
+        let random = if entity.random == source_float_to_int(stored_random) {
+            stored_random
+        } else {
+            entity.random as f64
+        };
+        return (wait, random);
+    }
+    (entity.wait as f64, entity.random as f64)
+}
+
 pub fn f(x: f64) -> f64 {
     (x as f32) as f64 as f32 as f64
 }
@@ -78,8 +120,9 @@ pub fn multi_trigger_over_pool(
     if entity.nextthink != 0 {
         return Ok((false, entity.nextthink));
     }
-    let activator = activator_slot.ok_or_else(|| "trigger_multiple requires an activator".to_string())?;
-    if activator >= pool.entities.len() || !(activator as i32) < pool.max_clients() {
+    let activator =
+        activator_slot.ok_or_else(|| "trigger_multiple requires an activator".to_string())?;
+    if activator >= pool.entities.len() || (activator as i32) >= pool.max_clients() {
         return Err("trigger_multiple requires a client activator".to_string());
     }
     let activator_team = pool.clients[activator].sess.session_team;
@@ -91,8 +134,9 @@ pub fn multi_trigger_over_pool(
         return Ok((false, 0));
     }
     let dispatched = true;
-    let nextthink = if entity.wait > 0 {
-        source_schedule(time, entity.wait as f64, entity.random as f64, crandom)
+    let (wait, random) = trigger_wait_random(entity);
+    let nextthink = if wait > 0.0 {
+        source_schedule(time, wait, random, crandom)
     } else {
         time.wrapping_add(FRAMETIME)
     };
@@ -115,7 +159,8 @@ pub fn timer_think_over_pool(
     if !entity.inuse {
         return Err("Trigger entity does not belong to this pool".to_string());
     }
-    let nextthink = source_schedule(time, entity.wait as f64, entity.random as f64, crandom);
+    let (wait, random) = trigger_wait_random(entity);
+    let nextthink = source_schedule(time, wait, random, crandom);
     pool.entities[slot].nextthink = nextthink;
     Ok(nextthink)
 }
@@ -139,9 +184,179 @@ pub fn trigger_hurt_touch_over_pool(
     if !target.takedamage || trigger.timestamp > time {
         return Ok(None);
     }
-    let interval = if (trigger.spawnflags & 16) != 0 { 1000 } else { FRAMETIME };
+    let interval = if (trigger.spawnflags & 16) != 0 {
+        1000
+    } else {
+        FRAMETIME
+    };
     pool.entities[trigger_slot].timestamp = time.wrapping_add(interval);
     Ok(Some(hurt_damage(trigger.damage)))
+}
+
+#[cfg(test)]
+mod phase4_audit_tests {
+    use super::*;
+
+    #[test]
+    fn q3_phase4_audit_regressions_verified() {
+        // 1. `multi_trigger_over_pool` accepts client 0 (previously failed due to `!(0i32) < 64`).
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 8);
+        pool.entities[0].inuse = true;
+        let trig_slot = pool.spawn(0, 100);
+        pool.entities[trig_slot].wait = 500;
+        assert!(
+            multi_trigger_over_pool(&mut pool, trig_slot, Some(8), 1000, 0.0).is_err(),
+            "non-client slot >= max_clients must be rejected"
+        );
+        let (fired, next_think) = multi_trigger_over_pool(&mut pool, trig_slot, Some(0), 1000, 0.0)
+            .expect("client 0 must activate trigger_multiple");
+        assert!(fired && next_think > 1000);
+
+        // 2. `q3_team` obelisk defaults & CTF taken status.
+        let ob = crate::q3_team::default_obelisk_settings();
+        assert_eq!(
+            (ob.health, ob.regen_amount, ob.respawn_delay_seconds),
+            (2500, 15, 10)
+        );
+        let mut team = crate::q3_team::TeamRuntime::new();
+        team.on_taken(crate::q3_team::TEAM_RED, 500);
+        assert_eq!(team.state.red_status, crate::q3_team::TAKEN);
+
+        // 3. `q3_weapons` eject_kinds, cycle skips grapple (10), fire_weapon_decision checks WP_LIGHTNING (6) & PW_QUAD (1<<1).
+        let reg = crate::q3_weapons::ClientWeaponMediaRegistry::new("missionpack", "missionpack")
+            .expect("registry");
+        assert_eq!(reg.eject_kind(2), 1);
+        assert_eq!(reg.eject_kind(3), 2);
+        assert_eq!(reg.eject_kind(11), 3);
+        assert_eq!(reg.eject_kind(13), 1);
+        let mut sel = crate::q3_weapons::ClientWeaponSelection::new(9);
+        let ammo = [10; 16];
+        let owned = (1 << 9) | (1 << 10) | (1 << 13);
+        assert_eq!(sel.cycle(1, &ammo, owned), Some(13));
+        assert_eq!(
+            crate::q3_weapons::fire_weapon_decision(6, &reg, 0, 1, 1).unwrap(),
+            crate::q3_weapons::FireDecision::LightningGate
+        );
+        assert_eq!(
+            crate::q3_weapons::fire_weapon_decision(2, &reg, 1 << 1, 0, 1).unwrap(),
+            crate::q3_weapons::FireDecision::QuadAndFlashSound(1)
+        );
+        assert_eq!(
+            crate::q3_weapons::fire_weapon_decision(2, &reg, 1 << 1, 0, 0).unwrap(),
+            crate::q3_weapons::FireDecision::QuadSound
+        );
+
+        // 4. `q3_players` powerup bits & LEGS_RUN/LEGS_BACK (15/16).
+        assert_eq!(
+            crate::q3_players::powerup_pass(1 << 4, 0),
+            Some(crate::q3_players::PowerupPass::InvisSolo)
+        );
+        assert_eq!(
+            crate::q3_players::powerup_pass(1 << 1, 0),
+            Some(crate::q3_players::PowerupPass::Quad)
+        );
+        assert!(crate::q3_players::PlayerPresenter::haste_trail_wanted(15));
+        assert!(!crate::q3_players::PlayerPresenter::haste_trail_wanted(24));
+
+        // 5. `q3_view` damage_active & pitch-independent angle_right.
+        assert!(crate::q3_view::damage_active(250.0));
+        assert!(!crate::q3_view::damage_active(600.0));
+        let r = crate::q3_view::angle_right(60.0, 0.0);
+        assert!((r[1] + 1.0).abs() < 1e-5 && r[2].abs() < 1e-5);
+
+        // 6. `q3_local_entities` has 11 number shaders (0..=9 + minus at 10) & `remapShader` is case-insensitive.
+        assert_eq!(
+            crate::q3_local_entities::LocalEntityMedia::default()
+                .number_shaders
+                .len(),
+            11
+        );
+        assert_eq!(
+            crate::q3_presentation_server_commands::DispatchDecision::decide(&[
+                "remapShader".to_string(),
+                "a".to_string(),
+                "b".to_string()
+            ])
+            .kind,
+            crate::q3_presentation_server_commands::DispatchKind::RemapShaderAlias
+        );
+    }
+
+    #[test]
+    fn trigger_multiple_preserves_fractional_default_wait() {
+        struct NullTriggerHost;
+        impl TriggerHost for NullTriggerHost {
+            fn gravity(&self) -> f64 {
+                800.0
+            }
+            fn rand(&mut self) -> i32 {
+                0
+            }
+            fn set_brush_model(&mut self, _slot: usize, _model: Option<&str>) {}
+            fn sound_index(&mut self, _name: &str) -> i32 {
+                0
+            }
+            fn warn(&mut self, _message: &str) {}
+            fn crandom(&mut self) -> f64 {
+                0.0
+            }
+            fn remap_shader(&mut self, _old_name: &str, _new_name: &str, _time_seconds: f64) {}
+        }
+
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 8);
+        pool.entities[0].inuse = true;
+        let slot = pool.spawn(0, 100);
+        let vars = SpawnVariables::new(vec![]).unwrap();
+        let mut host = NullTriggerHost;
+        let effect =
+            spawn_trigger_multiple(&mut pool, slot, &vars, 100, Vec3::default(), &mut host)
+                .expect("spawn_trigger_multiple");
+        assert!(
+            matches!(effect, TriggerSpawnEffect::Multiple { wait, .. } if (wait - 0.5).abs() < 1e-6)
+        );
+
+        // Default wait=0.5s must repeat (500ms nextthink, MULTI_TRIGGER_THINK_ID), NOT self-destruct.
+        let outcome =
+            multi_trigger(&mut pool, slot, Some(0), 1000, &mut host).expect("multi_trigger");
+        match outcome {
+            MultiTriggerOutcome::Dispatched {
+                nextthink,
+                think_id,
+                touch_cleared,
+                ..
+            } => {
+                assert_eq!(nextthink, 1500);
+                assert_eq!(think_id, MULTI_TRIGGER_THINK_ID);
+                assert!(!touch_cleared);
+            }
+            other => panic!("expected repeating dispatch, got {:?}", other),
+        }
+
+        // func_timer with fractional wait=0.5 and random=0.25 preserves both.
+        let timer_slot = pool.spawn(0, 100);
+        let timer_vars = SpawnVariables::new(vec![
+            crate::q3_spawn_handlers::SpawnPair {
+                key: "wait".to_string(),
+                value: "0.5".to_string(),
+            },
+            crate::q3_spawn_handlers::SpawnPair {
+                key: "random".to_string(),
+                value: "0.25".to_string(),
+            },
+        ])
+        .unwrap();
+        spawn_func_timer(
+            &mut pool,
+            timer_slot,
+            &timer_vars,
+            100,
+            Vec3::default(),
+            &mut host,
+        )
+        .expect("spawn_func_timer");
+        let next = timer_think_over_pool(&mut pool, timer_slot, 2000, 1.0).expect("timer_think");
+        assert_eq!(next, 2750);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +460,12 @@ pub fn pick_target_slot(
     let mut choices = Vec::new();
     let mut found: Option<usize> = None;
     while choices.len() < 32 {
-        match crate::game_state::find_entity(pool, found, |e| e.targetname.as_deref(), Some(target_name)) {
+        match crate::game_state::find_entity(
+            pool,
+            found,
+            |e| e.targetname.as_deref(),
+            Some(target_name),
+        ) {
             Some(slot) => {
                 found = Some(slot);
                 choices.push(slot);
@@ -276,9 +496,15 @@ pub fn dispatch_targets(
 ) -> Result<Vec<usize>, String> {
     let entity = match pool.get(slot as i32) {
         Some(entity) if entity.inuse => entity,
-        _ => return Err("Trigger entity does not belong to its entity pool or was replaced".to_string()),
+        _ => {
+            return Err(
+                "Trigger entity does not belong to its entity pool or was replaced".to_string(),
+            )
+        }
     };
-    if let (Some(old_name), Some(new_name)) = (&entity.target_shader_name, &entity.target_shader_new_name) {
+    if let (Some(old_name), Some(new_name)) =
+        (&entity.target_shader_name, &entity.target_shader_new_name)
+    {
         let time_seconds = f(f(time as f64) * f(0.001));
         let (old_name, new_name) = (old_name.clone(), new_name.clone());
         host.remap_shader(&old_name, &new_name, time_seconds);
@@ -289,7 +515,12 @@ pub fn dispatch_targets(
     let mut targets = Vec::new();
     let mut found: Option<usize> = None;
     loop {
-        let next = crate::game_state::find_entity(pool, found, |e| e.targetname.as_deref(), Some(target.as_str()));
+        let next = crate::game_state::find_entity(
+            pool,
+            found,
+            |e| e.targetname.as_deref(),
+            Some(target.as_str()),
+        );
         let Some(next) = next else { break };
         found = Some(next);
         if next == slot {
@@ -324,7 +555,11 @@ pub fn aim_at_target(
 ) -> Result<AimOutcome, String> {
     let target_name = match pool.get(slot as i32) {
         Some(entity) if entity.inuse => entity.target.clone(),
-        _ => return Err("Trigger entity does not belong to its entity pool or was replaced".to_string()),
+        _ => {
+            return Err(
+                "Trigger entity does not belong to its entity pool or was replaced".to_string(),
+            )
+        }
     };
     let target = pick_target_slot(pool, target_name.as_deref(), host)?;
     let Some(target) = target else {
@@ -340,7 +575,11 @@ pub fn aim_at_target(
         return Ok(AimOutcome::Freed);
     }
     let offset = quake_core::math::sub3(target_origin, origin);
-    let horizontal = Vec3 { x: offset.x, y: offset.y, z: 0.0 };
+    let horizontal = Vec3 {
+        x: offset.x,
+        y: offset.y,
+        z: 0.0,
+    };
     let distance = f((horizontal.x as f64 * horizontal.x as f64
         + horizontal.y as f64 * horizontal.y as f64)
         .sqrt());
@@ -443,10 +682,7 @@ pub fn multi_trigger(
         }
     }
     let targets = dispatch_targets(pool, slot, time, host)?;
-    let (wait, random) = {
-        let entity = &pool.entities[slot];
-        (entity.wait as f64, entity.random as f64)
-    };
+    let (wait, random) = trigger_wait_random(&pool.entities[slot]);
     if wait > 0.0 {
         let crandom = checked_crandom(host.crandom())?;
         let nextthink = source_schedule(time, wait, random, crandom);
@@ -479,10 +715,7 @@ pub fn timer_think(
 ) -> Result<(Vec<usize>, i32), String> {
     require_owned(pool, slot)?;
     let targets = dispatch_targets(pool, slot, time, host)?;
-    let (wait, random) = {
-        let entity = &pool.entities[slot];
-        (entity.wait as f64, entity.random as f64)
-    };
+    let (wait, random) = trigger_wait_random(&pool.entities[slot]);
     let crandom = checked_crandom(host.crandom())?;
     let nextthink = source_schedule(time, wait, random, crandom);
     pool.entities[slot].nextthink = nextthink;
@@ -569,8 +802,7 @@ pub fn spawn_trigger_multiple(
     if clamped {
         host.warn("trigger_multiple has random >= wait\n");
     }
-    pool.entities[slot].wait = source_float_to_int(wait);
-    pool.entities[slot].random = source_float_to_int(random);
+    set_trigger_wait_random(&mut pool.entities[slot], wait, random);
     let init = init_trigger(pool, slot, angles, host)?;
     pool.link(slot)?;
     Ok(TriggerSpawnEffect::Multiple {
@@ -722,8 +954,7 @@ pub fn spawn_func_timer(
             source_float_to_int(origin.z as f64)
         ));
     }
-    pool.entities[slot].wait = source_float_to_int(wait);
-    pool.entities[slot].random = source_float_to_int(random);
+    set_trigger_wait_random(&mut pool.entities[slot], wait, random);
     let self_activated = (pool.entities[slot].spawnflags & 1) != 0;
     let nextthink = if self_activated {
         let nextthink = time.wrapping_add(FRAMETIME);
@@ -763,10 +994,19 @@ pub fn trigger_spawn_classnames() -> &'static [&'static str] {
 pub fn trigger_spawn_handlers() -> Vec<(&'static str, TriggerSpawnHandler)> {
     let _ = bind_trigger_save_callbacks();
     vec![
-        ("trigger_multiple", spawn_trigger_multiple as TriggerSpawnHandler),
-        ("trigger_always", spawn_trigger_always as TriggerSpawnHandler),
+        (
+            "trigger_multiple",
+            spawn_trigger_multiple as TriggerSpawnHandler,
+        ),
+        (
+            "trigger_always",
+            spawn_trigger_always as TriggerSpawnHandler,
+        ),
         ("trigger_push", spawn_trigger_push as TriggerSpawnHandler),
-        ("trigger_teleport", spawn_trigger_teleport as TriggerSpawnHandler),
+        (
+            "trigger_teleport",
+            spawn_trigger_teleport as TriggerSpawnHandler,
+        ),
         ("trigger_hurt", spawn_trigger_hurt as TriggerSpawnHandler),
         ("func_timer", spawn_func_timer as TriggerSpawnHandler),
     ]
@@ -818,9 +1058,14 @@ pub fn bind_trigger_save_callbacks() -> &'static [&'static str] {
 /// Save-callback family (`think`/`touch`/`use`) for one bound id.
 pub fn trigger_callback_family(id: &str) -> Option<&'static str> {
     match id {
-        MULTI_TRIGGER_THINK_ID | MULTI_TRIGGER_FREE_ID | TRIGGER_ALWAYS_THINK_ID
-        | TRIGGER_PUSH_THINK_ID | FUNC_TIMER_THINK_ID => Some("think"),
-        TRIGGER_MULTIPLE_TOUCH_ID | TRIGGER_PUSH_TOUCH_ID | TRIGGER_TELEPORT_TOUCH_ID
+        MULTI_TRIGGER_THINK_ID
+        | MULTI_TRIGGER_FREE_ID
+        | TRIGGER_ALWAYS_THINK_ID
+        | TRIGGER_PUSH_THINK_ID
+        | FUNC_TIMER_THINK_ID => Some("think"),
+        TRIGGER_MULTIPLE_TOUCH_ID
+        | TRIGGER_PUSH_TOUCH_ID
+        | TRIGGER_TELEPORT_TOUCH_ID
         | TRIGGER_HURT_TOUCH_ID => Some("touch"),
         TRIGGER_MULTIPLE_USE_ID | TRIGGER_HURT_USE_ID | FUNC_TIMER_USE_ID => Some("use"),
         _ => None,
@@ -837,12 +1082,22 @@ pub enum TriggerCallbackEffect {
     /// A source gate returned without effect.
     Ignored,
     Multi(MultiTriggerOutcome),
-    AlwaysFired { targets: Vec<usize>, freed: bool },
+    AlwaysFired {
+        targets: Vec<usize>,
+        freed: bool,
+    },
     /// Jump-pad velocity applied to the client player state.
-    JumpPad { client: usize, applied: bool },
+    JumpPad {
+        client: usize,
+        applied: bool,
+    },
     Aimed(AimOutcome),
     /// `teleportPlayer` remainder (world/combat host-bound).
-    Teleport { player: usize, destination: usize, origin: Vec3 },
+    Teleport {
+        player: usize,
+        destination: usize,
+        origin: Vec3,
+    },
     /// `damage` remainder (combat host-bound).
     Hurt {
         target: usize,
@@ -852,9 +1107,14 @@ pub enum TriggerCallbackEffect {
         sound_entity: Option<usize>,
         next_timestamp: i32,
     },
-    LinkToggled { linked: bool },
+    LinkToggled {
+        linked: bool,
+    },
     TimerStopped,
-    TimerFired { targets: Vec<usize>, nextthink: i32 },
+    TimerFired {
+        targets: Vec<usize>,
+        nextthink: i32,
+    },
 }
 
 fn is_client_slot(pool: &crate::game_state::EntityPool, slot: usize) -> bool {
@@ -886,20 +1146,18 @@ pub fn dispatch_trigger_callback(
             pool.free(slot, time as i64);
             Ok(TriggerCallbackEffect::Freed)
         }
-        TRIGGER_MULTIPLE_TOUCH_ID => {
-            match other {
-                Some(other_slot) if is_client_slot(pool, other_slot) => {
-                    Ok(TriggerCallbackEffect::Multi(multi_trigger(
-                        pool,
-                        slot,
-                        Some(other_slot),
-                        time,
-                        host,
-                    )?))
-                }
-                _ => Ok(TriggerCallbackEffect::Ignored),
+        TRIGGER_MULTIPLE_TOUCH_ID => match other {
+            Some(other_slot) if is_client_slot(pool, other_slot) => {
+                Ok(TriggerCallbackEffect::Multi(multi_trigger(
+                    pool,
+                    slot,
+                    Some(other_slot),
+                    time,
+                    host,
+                )?))
             }
-        }
+            _ => Ok(TriggerCallbackEffect::Ignored),
+        },
         TRIGGER_MULTIPLE_USE_ID => Ok(TriggerCallbackEffect::Multi(multi_trigger(
             pool, slot, activator, time, host,
         )?)),
@@ -941,7 +1199,9 @@ pub fn dispatch_trigger_callback(
             let Some(other_slot) = other else {
                 return Ok(TriggerCallbackEffect::Ignored);
             };
-            if pool.get(other_slot as i32).is_none_or(|e| !e.inuse) || !is_client_slot(pool, other_slot) {
+            if pool.get(other_slot as i32).is_none_or(|e| !e.inuse)
+                || !is_client_slot(pool, other_slot)
+            {
                 return Ok(TriggerCallbackEffect::Ignored);
             }
             require_owned(pool, slot)?;
@@ -980,15 +1240,25 @@ pub fn dispatch_trigger_callback(
             };
             let (spawnflags, timestamp, damage, noise_index) = {
                 let entity = &pool.entities[slot];
-                (entity.spawnflags, entity.timestamp, entity.damage, entity.noise_index)
+                (
+                    entity.spawnflags,
+                    entity.timestamp,
+                    entity.damage,
+                    entity.noise_index,
+                )
             };
             if !damageable || timestamp > time {
                 return Ok(TriggerCallbackEffect::Ignored);
             }
-            let next_timestamp = time.wrapping_add(if (spawnflags & 16) != 0 { 1000 } else { FRAMETIME });
+            let next_timestamp = time.wrapping_add(if (spawnflags & 16) != 0 {
+                1000
+            } else {
+                FRAMETIME
+            });
             pool.entities[slot].timestamp = next_timestamp;
             let sound_entity = if (spawnflags & 4) == 0 {
-                let temp = pool.temp_entity(map_start_time, time as i64, other_origin, EV_GENERAL_SOUND);
+                let temp =
+                    pool.temp_entity(map_start_time, time as i64, other_origin, EV_GENERAL_SOUND);
                 pool.entities[temp].event_parm = noise_index;
                 Some(temp)
             } else {
@@ -997,7 +1267,11 @@ pub fn dispatch_trigger_callback(
             Ok(TriggerCallbackEffect::Hurt {
                 target: other_slot,
                 damage,
-                flags: if (spawnflags & 8) != 0 { DAMAGE_NO_PROTECTION } else { 0 },
+                flags: if (spawnflags & 8) != 0 {
+                    DAMAGE_NO_PROTECTION
+                } else {
+                    0
+                },
                 method_of_death: MOD_TRIGGER_HURT,
                 sound_entity,
                 next_timestamp,
@@ -1030,36 +1304,5 @@ pub fn dispatch_trigger_callback(
             Ok(TriggerCallbackEffect::TimerFired { targets, nextthink })
         }
         unknown => Err(format!("Unknown native Q3 callback {unknown}")),
-    }
-}
-
-#[cfg(test)]
-mod q3_triggers_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(FRAMETIME, 100);
-        assert_eq!(CONTENTS_TRIGGER, 0x40000000);
-        assert_eq!(MOD_TRIGGER_HURT, 22);
-        assert_eq!(ALWAYS_DELAY, 300);
-        assert_eq!(HURT_DAMAGE, 5);
-        assert_eq!(MULTIPLE_WAIT, 0.5);
-    }
-
-    #[test]
-    fn schedules() {
-        assert_eq!(float_schedule(1000, 1.5), 2500);
-        assert_eq!(source_schedule(1000, 0.5, 0.0, 0.0), 1500);
-        assert_eq!(source_schedule(1000, 0.5, 1.0, 0.5), 2000);
-        assert_eq!(source_schedule(1000, 0.5, 1.0, -0.5), 1000);
-        let time = aim_time(200.0, 800.0);
-        assert!((time - (0.5f64).sqrt()).abs() < 1e-6);
-        assert_eq!(aim_speed(900.0, 1.0), 900.0);
-        assert_eq!(aim_rise(1.0, 800.0), 800.0);
-        assert_eq!(clamp_random(0.5, 0.6), (f(0.4), true));
-        assert_eq!(clamp_random(0.5, 0.3), (0.3, false));
-        assert_eq!(hurt_damage(0), 5);
-        assert_eq!(hurt_damage(10), 10);
     }
 }

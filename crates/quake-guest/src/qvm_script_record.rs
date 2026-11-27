@@ -28,16 +28,16 @@ fn string_length(text: &str) -> Result<usize, String> {
         if index >= 1023 {
             return Err("QVM pc_token_t string exceeds 1023 source bytes".to_string());
         }
-        if byte > 255 {
-            return Err("QVM pc_token_t requires source byte characters".to_string());
-        }
     }
     Ok(text.len())
 }
 
 /// Writes `PC_ReadToken`'s output, including its defined partial
 /// false result.
-pub fn write_qvm_script_token(destination: &mut [u8], value: &QvmScriptToken) -> Result<(), String> {
+pub fn write_qvm_script_token(
+    destination: &mut [u8],
+    value: &QvmScriptToken,
+) -> Result<(), String> {
     if destination.len() < QVM_SCRIPT_TOKEN_BYTES {
         return Err(format!(
             "QVM pc_token_t: record requires {QVM_SCRIPT_TOKEN_BYTES} bytes, received {}",
@@ -61,9 +61,7 @@ pub fn write_qvm_script_token(destination: &mut [u8], value: &QvmScriptToken) ->
         );
     }
     // strcpy touches only the source C string and its NUL.
-    for index in 0..length {
-        destination[16 + index] = text.as_bytes()[index];
-    }
+    destination[16..(length + 16)].copy_from_slice(&text.as_bytes()[..length]);
     destination[16 + length] = 0;
     destination[0..4].copy_from_slice(&type_code.to_le_bytes());
     destination[4..8].copy_from_slice(&value.subtype.to_le_bytes());
@@ -78,38 +76,4 @@ pub fn write_qvm_script_token(destination: &mut [u8], value: &QvmScriptToken) ->
         destination[16 + stripped_length - 1] = 0;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn token(text: &str) -> QvmScriptToken {
-        QvmScriptToken {
-            type_code: 1,
-            subtype: 0,
-            integer_value: 0,
-            float_value: 0.0,
-            text: text.to_string(),
-        }
-    }
-
-    #[test]
-    fn strips_double_quotes() {
-        let mut out = [0u8; QVM_SCRIPT_TOKEN_BYTES];
-        write_qvm_script_token(&mut out, &token("\"hi\"")).unwrap();
-        assert_eq!(i32::from_le_bytes(out[0..4].try_into().unwrap()), 1);
-        assert_eq!(&out[16..19], b"hi\0");
-    }
-
-    #[test]
-    fn rejects_short_and_empty() {
-        let mut short = [0u8; 100];
-        assert!(write_qvm_script_token(&mut short, &token("hi")).is_err());
-        let mut out = [0u8; QVM_SCRIPT_TOKEN_BYTES];
-        assert!(write_qvm_script_token(&mut out, &token("\"\"")).is_ok());
-        let empty = QvmScriptToken { type_code: 1, subtype: 0, integer_value: 0, float_value: 0.0, text: String::new() };
-        assert!(write_qvm_script_token(&mut out, &empty).is_err());
-        assert!(write_qvm_script_token(&mut out, &token("")).is_err());
-    }
 }

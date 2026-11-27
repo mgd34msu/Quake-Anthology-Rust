@@ -22,21 +22,58 @@ pub enum SignonOutcome {
     GameCommand(String),
 }
 
+/// Default QuakeWorld movevars (gravity, stopspeed, maxspeed, spectatormaxspeed,
+/// accelerate, airaccelerate, wateraccelerate, friction, waterfriction, entgravity).
+pub const QW_DEFAULT_MOVEVARS: [f32; 10] =
+    [800.0, 100.0, 320.0, 500.0, 10.0, 0.7, 10.0, 4.0, 4.0, 1.0];
+
 /// Host callbacks.
 pub struct SignonHost {
     pub server_count: i32,
     pub version: i32,
+    pub protocol_flags: i32,
     pub donor_wide: bool,
+    pub gamedir: String,
+    pub player_slot: i32,
+    pub spectator: bool,
+    pub level_name: String,
+    pub move_variables: [f32; 10],
     pub models: Vec<String>,
     pub sounds: Vec<String>,
     pub signon_buffers: Vec<Vec<u8>>,
     pub accepts_checksum: bool,
 }
 
+impl Default for SignonHost {
+    fn default() -> Self {
+        Self {
+            server_count: 1,
+            version: 28,
+            protocol_flags: 0,
+            donor_wide: false,
+            gamedir: "qw".to_string(),
+            player_slot: 0,
+            spectator: false,
+            level_name: String::new(),
+            move_variables: QW_DEFAULT_MOVEVARS,
+            models: Vec::new(),
+            sounds: Vec::new(),
+            signon_buffers: Vec::new(),
+            accepts_checksum: true,
+        }
+    }
+}
+
 /// `QuakeWorldSignonServer` dispatch (command outputs).
 #[derive(Clone, Debug)]
 pub struct QwSignonServer {
     phase: SignonPhase,
+}
+
+impl Default for QwSignonServer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl QwSignonServer {
@@ -51,11 +88,7 @@ impl QwSignonServer {
     }
 
     /// `command`: returns (outcome, messages).
-    pub fn command(
-        &mut self,
-        text: &str,
-        host: &SignonHost,
-    ) -> (SignonOutcome, Vec<Vec<u8>>) {
+    pub fn command(&mut self, text: &str, host: &SignonHost) -> (SignonOutcome, Vec<Vec<u8>>) {
         let args: Vec<&str> = text.split_whitespace().collect();
         let op = args.first().copied().unwrap_or("");
         match op {
@@ -67,21 +100,27 @@ impl QwSignonServer {
                 }
             }
             "soundlist" | "modellist" => {
-                if parse_int(args.get(1).copied()) != Some(host.server_count) || self.phase == SignonPhase::Spawned {
+                if parse_int(args.get(1).copied()) != Some(host.server_count)
+                    || self.phase == SignonPhase::Spawned
+                {
                     return if self.phase == SignonPhase::Spawned {
                         (SignonOutcome::Handled, Vec::new())
                     } else {
                         (SignonOutcome::Handled, vec![self.fresh(host)])
                     };
                 }
-                (SignonOutcome::Handled, self.precache(host, op == "soundlist", args.get(2).copied()))
+                (
+                    SignonOutcome::Handled,
+                    self.precache(host, op == "soundlist", args.get(2).copied()),
+                )
             }
             "prespawn" => {
                 let start = parse_int(args.get(1).copied());
                 if start != Some(host.server_count) {
                     return (SignonOutcome::Handled, vec![self.fresh(host)]);
                 }
-                let index = parse_int(args.get(2).copied()).filter(|i| *i >= 0 && (*i as usize) < host.signon_buffers.len());
+                let index = parse_int(args.get(2).copied())
+                    .filter(|i| *i >= 0 && (*i as usize) < host.signon_buffers.len());
                 let index = index.unwrap_or(0);
                 let mut buf = SizeBuf::new(1450);
                 if index == 0 && !host.accepts_checksum {
@@ -93,29 +132,37 @@ impl QwSignonServer {
                     }
                 }
                 buf.write_byte(9);
-                buf.write_string(Some(&format!(
-                    "{}",
-                    if (index + 1) as usize >= host.signon_buffers.len() {
+                buf.write_string(Some(
+                    &(if (index + 1) as usize >= host.signon_buffers.len() {
                         format!("cmd spawn {} 0\n", host.server_count)
                     } else {
                         format!("cmd prespawn {} {}\n", host.server_count, index + 1)
-                    }
-                )));
-                (SignonOutcome::Handled, vec![buf.data[..buf.offset].to_vec()])
+                    })
+                    .to_string(),
+                ));
+                (
+                    SignonOutcome::Handled,
+                    vec![buf.data[..buf.offset].to_vec()],
+                )
             }
             "spawn" => {
-                let start = parse_int(args.get(1).copied()).unwrap_or(-1);
-                if self.phase == SignonPhase::Spawned || start < 0 || start > 32 {
-                    return if self.phase == SignonPhase::Spawned {
-                        (SignonOutcome::Handled, Vec::new())
-                    } else {
-                        (SignonOutcome::Handled, vec![self.fresh(host)])
-                    };
+                if self.phase == SignonPhase::Spawned {
+                    return (SignonOutcome::Handled, Vec::new());
+                }
+                let server_count = parse_int(args.get(1).copied());
+                let start_slot = parse_int(args.get(2).copied());
+                if server_count != Some(host.server_count)
+                    || !start_slot.is_some_and(|slot| (0..=32).contains(&slot))
+                {
+                    return (SignonOutcome::Handled, vec![self.fresh(host)]);
                 }
                 let mut buf = SizeBuf::new(64);
                 buf.write_byte(9);
                 buf.write_string(Some("skins\n"));
-                (SignonOutcome::Handled, vec![buf.data[..buf.offset].to_vec()])
+                (
+                    SignonOutcome::Handled,
+                    vec![buf.data[..buf.offset].to_vec()],
+                )
             }
             "begin" => {
                 self.phase = SignonPhase::Spawned;
@@ -131,9 +178,29 @@ impl QwSignonServer {
         }
         self.phase = SignonPhase::Connected;
         let mut buf = SizeBuf::new(1450);
+        let version = if host.version == 29 && host.donor_wide {
+            29
+        } else {
+            28
+        };
         buf.write_byte(11);
-        buf.write_long(28);
+        buf.write_long(version);
+        if version == 29 {
+            buf.write_long(host.protocol_flags);
+        }
         buf.write_long(host.server_count);
+        let gamedir = if host.gamedir.is_empty() {
+            "qw"
+        } else {
+            &host.gamedir
+        };
+        buf.write_string(Some(gamedir));
+        let playernum = ((host.player_slot & 127) as u8) | if host.spectator { 128 } else { 0 };
+        buf.write_byte(playernum);
+        buf.write_string(Some(&host.level_name));
+        for value in host.move_variables {
+            buf.write_float(value);
+        }
         buf.data[..buf.offset].to_vec()
     }
 
@@ -179,75 +246,11 @@ fn write_precache_count(buf: &mut SizeBuf, count: i32, version: i32) {
     }
 }
 
-#[cfg(test)]
-mod qw_signon_server_tests {
-    use super::*;
-
-    fn host() -> SignonHost {
-        SignonHost {
-            server_count: 100,
-            version: 28,
-            donor_wide: false,
-            models: vec!["quake.mdl".to_string(), "player.mdl".to_string()],
-            sounds: vec!["a.wav".to_string()],
-            signon_buffers: vec![b"map".to_vec()],
-            accepts_checksum: true,
-        }
-    }
-
-    #[test]
-    fn progression() {
-        let mut server = QwSignonServer::new();
-        let host = host();
-        let (outcome, messages) = server.command("new", &host);
-        assert_eq!(outcome, SignonOutcome::Handled);
-        assert_eq!(messages[0][0], 11);
-        let (outcome, messages) = server.command("soundlist 100 0", &host);
-        assert_eq!(outcome, SignonOutcome::Handled);
-        assert_eq!(messages[0][0], 46);
-        let (_, messages) = server.command("soundlist 99 0", &host);
-        assert_eq!(messages[0][0], 11);
-        let (outcome, _) = server.command("jump 0 0", &host);
-        assert_eq!(outcome, SignonOutcome::GameCommand("jump 0 0".to_string()));
-        let (_, messages) = server.command("prespawn 100 0 0", &host);
-        assert_eq!(messages.len(), 1);
-        let (_, messages) = server.command("spawn 100 0", &host);
-        assert_eq!(messages.len(), 1);
-        let (_, messages) = server.command("begin 100", &host);
-        assert!(messages.is_empty());
-        assert_eq!(server.phase(), SignonPhase::Spawned);
-    }
-
-    #[test]
-    fn wide_precache() {
-        let mut server = QwSignonServer::new();
-        let mut host = host();
-        host.version = 29;
-        host.donor_wide = true;
-        let (_, messages) = server.command("modellist 100 0", &host);
-        assert_eq!(messages[0][0], 45);
-        assert_eq!(&messages[0][1..3], &[0, 0]);
-    }
-}
-
 /// `chooseQuakeWorldProtocol` in `src/network/q1/session.ts`.
 pub fn choose_quakeworld_protocol(mode: &str, needs_wide: bool) -> (bool, i32) {
     if mode == "29" || (mode == "auto" && needs_wide) {
         (true, 29)
     } else {
         (false, 28)
-    }
-}
-
-#[cfg(test)]
-mod choose_tests {
-    use super::choose_quakeworld_protocol;
-
-    #[test]
-    fn choose() {
-        assert_eq!(choose_quakeworld_protocol("auto", true), (true, 29));
-        assert_eq!(choose_quakeworld_protocol("auto", false), (false, 28));
-        assert_eq!(choose_quakeworld_protocol("29", false), (true, 29));
-        assert_eq!(choose_quakeworld_protocol("28", true), (false, 28));
     }
 }

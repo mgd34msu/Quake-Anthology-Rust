@@ -26,8 +26,13 @@
 //!   [`GameplayAuthority::release`] when the registry releases an
 //!   actor (TS wires `actors.onRelease`).
 
-use crate::authority::{apply_damage, capture_request, DamageOutcome, DamageRequest, PolicyRegistry};
-use crate::gameplay::{ArmorDamageFlags, ArmorState, CombatState, RegularArmorState, VictimArmorContext};
+use crate::authority::{
+    apply_damage, capture_request, DamageOutcome, DamageRequest, PolicyRegistry,
+};
+use crate::gameplay::{
+    ArmorDamageFlags, ArmorState, CombatState, PoweredProtectionState, RegularArmorState,
+    VictimArmorContext,
+};
 use crate::mod_operation::ModOperation;
 use crate::pipeline::{admit_damage, handled_outcome, Preparation};
 use quake_contracts::gameplay::ItemId;
@@ -75,6 +80,25 @@ pub trait CombatStateBinding {
     fn adjust_damage(&self, _request: &DamageRequest) -> Option<DamageAdjustment> {
         None
     }
+    /// Whether this binding already carries admission logic
+    /// (`admitDamage` in `authority.ts`); the authority checks this
+    /// before layering another admission hook onto the binding.
+    fn has_admit_damage(&self) -> bool {
+        false
+    }
+    /// Whether this binding already carries a source damage
+    /// adjustment (`adjustDamage` in `authority.ts`); the authority
+    /// checks this before layering another adjustment onto the
+    /// binding.
+    fn has_adjust_damage(&self) -> bool {
+        false
+    }
+    /// Legacy armor view normalizer (`normalizeLegacyArmor` in
+    /// `authority.ts`): the source representation maps into the
+    /// authority's armor shape; the default is pass-through.
+    fn normalize_legacy_armor(&self, armor: &ArmorState) -> ArmorState {
+        armor.clone()
+    }
 }
 
 /// Power-armor cell inventory (`PowerArmorCellBinding` in
@@ -113,10 +137,7 @@ impl OwnedCombatBinding {
     /// Copied combat state (`create` in `authority.ts` with no
     /// admission hook).
     pub fn new(state: CombatState) -> Self {
-        OwnedCombatBinding {
-            state,
-            admit: None,
-        }
+        OwnedCombatBinding { state, admit: None }
     }
 
     /// Copy plus an admission hook.
@@ -155,6 +176,83 @@ impl CombatStateBinding for OwnedCombatBinding {
             Some(admit) => admit(request),
             None => DamageAdmission::Continue,
         }
+    }
+
+    fn has_admit_damage(&self) -> bool {
+        self.admit.is_some()
+    }
+}
+
+/// Placeholder installed for the duration of a hook-layering swap;
+/// it never serves a read because the replacement lands inside the
+/// same borrow.
+struct EmptyBinding;
+
+impl CombatStateBinding for EmptyBinding {
+    fn read(&self) -> CombatState {
+        CombatState::new(0.0, ArmorState::none(), 0.0, false, false, None)
+    }
+
+    fn write_health(&mut self, _health: f32) {}
+
+    fn write_armor(&mut self, _armor: ArmorState) {}
+
+    fn write_traits(&mut self, _traits: CombatTraits) {}
+}
+
+/// Admission/adjustment layer (`bindDamageAdmission` /
+/// `bindDamageAdjustment` in `authority.ts`): wraps the live
+/// binding with one or both source hooks. The wrapped binding
+/// keeps answering the canonical path, so a layered hook observes
+/// exactly the same admission, then adjustment, ordering as a
+/// binding that declared them natively.
+struct HookedBinding {
+    inner: Box<dyn CombatStateBinding>,
+    admit: Option<Box<dyn Fn(&DamageRequest) -> DamageAdmission>>,
+    adjust: Option<Box<dyn Fn(&DamageRequest) -> Option<DamageAdjustment>>>,
+}
+
+impl CombatStateBinding for HookedBinding {
+    fn read(&self) -> CombatState {
+        self.inner.read()
+    }
+
+    fn write_health(&mut self, health: f32) {
+        self.inner.write_health(health);
+    }
+
+    fn write_armor(&mut self, armor: ArmorState) {
+        self.inner.write_armor(armor);
+    }
+
+    fn write_traits(&mut self, traits: CombatTraits) {
+        self.inner.write_traits(traits);
+    }
+
+    fn admit_damage(&self, request: &DamageRequest) -> DamageAdmission {
+        match &self.admit {
+            Some(admit) => admit(request),
+            None => self.inner.admit_damage(request),
+        }
+    }
+
+    fn adjust_damage(&self, request: &DamageRequest) -> Option<DamageAdjustment> {
+        match &self.adjust {
+            Some(adjust) => adjust(request),
+            None => self.inner.adjust_damage(request),
+        }
+    }
+
+    fn has_admit_damage(&self) -> bool {
+        self.admit.is_some() || self.inner.has_admit_damage()
+    }
+
+    fn has_adjust_damage(&self) -> bool {
+        self.adjust.is_some() || self.inner.has_adjust_damage()
+    }
+
+    fn normalize_legacy_armor(&self, armor: &ArmorState) -> ArmorState {
+        self.inner.normalize_legacy_armor(armor)
     }
 }
 
@@ -212,10 +310,7 @@ pub struct GameplayAuthority {
     active_pickups: Cell<usize>,
 }
 
-fn index_of<T: ?Sized>(
-    entries: &[(OwnedActor, Box<T>)],
-    actor: &ActorId,
-) -> Option<usize> {
+fn index_of<T: ?Sized>(entries: &[(OwnedActor, Box<T>)], actor: &ActorId) -> Option<usize> {
     entries
         .iter()
         .position(|(owned, _)| owned.id().equals(actor))
@@ -225,6 +320,40 @@ fn channel_index(channel: ProtectionChannel) -> usize {
     match channel {
         ProtectionChannel::Regular => 0,
         ProtectionChannel::Powered => 1,
+    }
+}
+
+/// `setRegularPoints` in `authority.ts`: the selected armor with
+/// its points replaced; `None` carries no points to replace.
+fn with_points(regular: &RegularArmorState, points: f32) -> RegularArmorState {
+    match regular {
+        RegularArmorState::None => RegularArmorState::None,
+        RegularArmorState::Q1 {
+            absorption, item, ..
+        } => RegularArmorState::Q1 {
+            points,
+            absorption: *absorption,
+            item: item.clone(),
+        },
+        RegularArmorState::Q2 {
+            normal_protection,
+            energy_protection,
+            item,
+            ..
+        } => RegularArmorState::Q2 {
+            points,
+            normal_protection: *normal_protection,
+            energy_protection: *energy_protection,
+            item: item.clone(),
+        },
+        RegularArmorState::Q3 { protection, .. } => RegularArmorState::Q3 {
+            points,
+            protection: *protection,
+        },
+        RegularArmorState::Source { item, .. } => RegularArmorState::Source {
+            points,
+            item: item.clone(),
+        },
     }
 }
 
@@ -287,11 +416,9 @@ impl GameplayAuthority {
         actor: OwnedActor,
         binding: Box<dyn CombatStateBinding>,
     ) -> Result<(), String> {
-        if self
-            .protection
-            .iter()
-            .any(|(owned, slots)| owned.id().equals(actor.id()) && slots.iter().any(Option::is_some))
-        {
+        if self.protection.iter().any(|(owned, slots)| {
+            owned.id().equals(actor.id()) && slots.iter().any(Option::is_some)
+        }) {
             return Err(
                 "Cannot replace a combat binding with a reserved protection owner".to_string(),
             );
@@ -305,21 +432,241 @@ impl GameplayAuthority {
     }
 
     /// `create` in `authority.ts`: install a copied combat state.
-    pub fn create(
-        &mut self,
-        actor: OwnedActor,
-        initial: CombatState,
-    ) -> Result<(), String> {
+    pub fn create(&mut self, actor: OwnedActor, initial: CombatState) -> Result<(), String> {
         if matches!(initial.armor.regular, RegularArmorState::Source { .. }) {
             return Err("Copied primary armor cannot own a source formula".to_string());
         }
         self.bind(actor, Box::new(OwnedCombatBinding::new(initial)))
     }
 
+    /// `create` in `authority.ts` with its `admitDamage` argument:
+    /// install a copied combat state that also owns admission.
+    pub fn create_with_admit(
+        &mut self,
+        actor: OwnedActor,
+        initial: CombatState,
+        admit: impl Fn(&DamageRequest) -> DamageAdmission + 'static,
+    ) -> Result<(), String> {
+        if matches!(initial.armor.regular, RegularArmorState::Source { .. }) {
+            return Err("Copied primary armor cannot own a source formula".to_string());
+        }
+        self.bind(
+            actor,
+            Box::new(OwnedCombatBinding::new(initial).with_admit(admit)),
+        )
+    }
+
     /// `read` in `authority.ts`.
     pub fn read(&self, actor: &ActorId) -> Option<CombatState> {
         let index = index_of(&self.bindings.borrow(), actor)?;
         Some(self.bindings.borrow()[index].1.read())
+    }
+
+    /// `bindDamageAdjustment` in `authority.ts`: layer a source
+    /// damage adjustment onto the live binding. Errors when the
+    /// actor has no binding or already carries an adjustment.
+    pub fn bind_damage_adjustment(
+        &mut self,
+        actor: &ActorId,
+        adjust: impl Fn(&DamageRequest) -> Option<DamageAdjustment> + 'static,
+    ) -> Result<(), String> {
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        if self.bindings.borrow()[index].1.has_adjust_damage() {
+            return Err("Actor already has source damage adjustment".to_string());
+        }
+        {
+            let mut bindings = self.bindings.borrow_mut();
+            let old = std::mem::replace(
+                &mut bindings[index].1,
+                Box::new(EmptyBinding) as Box<dyn CombatStateBinding>,
+            );
+            bindings[index].1 = Box::new(HookedBinding {
+                inner: old,
+                admit: None,
+                adjust: Some(Box::new(adjust)),
+            });
+        }
+        Ok(())
+    }
+
+    /// `bindDamageAdmission` in `authority.ts`: layer damage
+    /// admission onto the live binding. Errors when the actor has
+    /// no binding or already carries admission.
+    pub fn bind_damage_admission(
+        &mut self,
+        actor: &ActorId,
+        admit: impl Fn(&DamageRequest) -> DamageAdmission + 'static,
+    ) -> Result<(), String> {
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        if self.bindings.borrow()[index].1.has_admit_damage() {
+            return Err("Actor already has source damage admission".to_string());
+        }
+        {
+            let mut bindings = self.bindings.borrow_mut();
+            let old = std::mem::replace(
+                &mut bindings[index].1,
+                Box::new(EmptyBinding) as Box<dyn CombatStateBinding>,
+            );
+            bindings[index].1 = Box::new(HookedBinding {
+                inner: old,
+                admit: Some(Box::new(admit)),
+                adjust: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// `setHealth` in `authority.ts`. The source cursor
+    /// observation (`observePublicWrite`) is host-only; without an
+    /// active source hit the store alone is the observable effect.
+    pub fn set_health(&mut self, actor: &ActorId, health: f32) -> Result<(), String> {
+        if !health.is_finite() {
+            return Err("Health must be finite".to_string());
+        }
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        self.bindings.borrow_mut()[index].1.write_health(health);
+        Ok(())
+    }
+
+    /// `setArmor` in `authority.ts`. The bound power-armor cell
+    /// inventory tracks the powered channel when no protection
+    /// component owns it; component protection writes stay
+    /// host-only (reservations carry bookkeeping only).
+    pub fn set_armor(&mut self, actor: &ActorId, armor: ArmorState) -> Result<(), String> {
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        self.bindings.borrow_mut()[index]
+            .1
+            .write_armor(armor.clone());
+        let protected = self
+            .protection
+            .iter()
+            .find(|(owned, _)| owned.id().equals(actor))
+            .map(|(_, slots)| slots[channel_index(ProtectionChannel::Powered)].is_some())
+            .unwrap_or(false);
+        if !protected {
+            if let Some(cells_index) = index_of(&self.power_cells, actor) {
+                let cells = match &armor.powered {
+                    PoweredProtectionState::None => None,
+                    PoweredProtectionState::Screen { cells }
+                    | PoweredProtectionState::Shield { cells } => Some(*cells),
+                };
+                if let Some(cells) = cells {
+                    if self.power_cells[cells_index].1.read() != cells {
+                        self.power_cells[cells_index].1.write(cells);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `setRegularPoints` in `authority.ts`: grant points on the
+    /// selected regular armor, or select `initial` when none is
+    /// selected. A zero grant on none is a no-op.
+    pub fn set_regular_points(
+        &mut self,
+        actor: &ActorId,
+        points: f32,
+        initial: Option<RegularArmorState>,
+    ) -> Result<(), String> {
+        if !points.is_finite() {
+            return Err("Armor points must be finite".to_string());
+        }
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        let armor = self.bindings.borrow()[index].1.read().armor;
+        let regular = match armor.regular {
+            RegularArmorState::None => {
+                if points == 0.0 {
+                    return Ok(());
+                }
+                match initial {
+                    Some(selected) => with_points(&selected, points),
+                    None => {
+                        return Err(
+                            "Armor points require an explicit regular armor selection".to_string()
+                        )
+                    }
+                }
+            }
+            selected => with_points(&selected, points),
+        };
+        self.set_armor(
+            actor,
+            ArmorState {
+                regular,
+                powered: armor.powered,
+            },
+        )
+    }
+
+    /// `setRegularArmor` in `authority.ts`: replace the regular
+    /// channel, keeping the powered channel.
+    pub fn set_regular_armor(
+        &mut self,
+        actor: &ActorId,
+        regular: RegularArmorState,
+    ) -> Result<(), String> {
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        let armor = self.bindings.borrow()[index].1.read().armor;
+        self.set_armor(
+            actor,
+            ArmorState {
+                regular,
+                powered: armor.powered,
+            },
+        )
+    }
+
+    /// `setPoweredProtection` in `authority.ts`: replace the
+    /// powered channel, keeping the regular channel.
+    pub fn set_powered_protection(
+        &mut self,
+        actor: &ActorId,
+        powered: PoweredProtectionState,
+    ) -> Result<(), String> {
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        let armor = self.bindings.borrow()[index].1.read().armor;
+        self.set_armor(
+            actor,
+            ArmorState {
+                regular: armor.regular,
+                powered,
+            },
+        )
+    }
+
+    /// `setTraits` in `authority.ts`. The merged traits land on
+    /// the binding's trait store; mass must be finite.
+    pub fn set_traits(&mut self, actor: &ActorId, traits: CombatTraits) -> Result<(), String> {
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        if !traits.mass.is_finite() {
+            return Err("Actor mass must be finite".to_string());
+        }
+        self.bindings.borrow_mut()[index].1.write_traits(traits);
+        Ok(())
+    }
+
+    /// `normalizeLegacyArmor` in `authority.ts`: the binding's
+    /// legacy view normalizer, or pass-through when the binding
+    /// declares none.
+    pub fn normalize_legacy_armor(
+        &self,
+        actor: &ActorId,
+        armor: &ArmorState,
+    ) -> Result<ArmorState, String> {
+        let index = index_of(&self.bindings.borrow(), actor)
+            .ok_or_else(|| "Actor has no combat binding".to_string())?;
+        Ok(self.bindings.borrow()[index]
+            .1
+            .normalize_legacy_armor(armor))
     }
 
     /// `bindPowerArmorCells` in `authority.ts`.
@@ -386,7 +733,10 @@ impl GameplayAuthority {
             channel,
             inventory_items: Vec::new(),
         };
-        slots[channel_index(channel)] = Some(ProtectionSlot { claim, bound: binding });
+        slots[channel_index(channel)] = Some(ProtectionSlot {
+            claim,
+            bound: binding,
+        });
         Ok(())
     }
 
@@ -416,11 +766,7 @@ impl GameplayAuthority {
 
     /// `closeProtection` counterpart: drop a reservation (the
     /// source stage detach is host-only).
-    pub fn close_protection(
-        &mut self,
-        actor: &OwnedActor,
-        channel: ProtectionChannel,
-    ) {
+    pub fn close_protection(&mut self, actor: &OwnedActor, channel: ProtectionChannel) {
         if let Some((_, slots)) = self
             .protection
             .iter_mut()
@@ -534,10 +880,7 @@ impl GameplayAuthority {
             Preparation::Continue(_) => {}
         }
         let mut adjusted = captured.clone();
-        if let Some(adjustment) = self.bindings.borrow()[index]
-            .1
-            .adjust_damage(&captured)
-        {
+        if let Some(adjustment) = self.bindings.borrow()[index].1.adjust_damage(&captured) {
             adjusted.amount = adjustment.amount;
             adjusted.knockback = adjustment.knockback;
         }
@@ -557,7 +900,11 @@ impl GameplayAuthority {
                     bindings[index].1.write_armor(new_armor.clone());
                 }
                 self.hooks.borrow_mut().before_reaction(&actor, &outcome);
-                let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+                let zero = Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                };
                 if *knockback_velocity != zero && !state.no_knockback {
                     self.hooks.borrow_mut().impulse(&actor, *knockback_velocity);
                 }

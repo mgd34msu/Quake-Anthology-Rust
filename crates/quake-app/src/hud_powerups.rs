@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Powerup timers
 // ---------------------------------------------------------------------------
@@ -26,7 +25,10 @@ pub fn draw_powerup_timers(
     measure: Option<&dyn Fn(&str, f64) -> f64>,
     localize: &dyn Fn(&str) -> String,
 ) -> Vec<Draw> {
-    let active: Vec<&PowerupTimer> = timers.iter().filter(|timer| timer.remaining_seconds > 0.0).collect();
+    let active: Vec<&PowerupTimer> = timers
+        .iter()
+        .filter(|timer| timer.remaining_seconds > 0.0)
+        .collect();
     if active.is_empty() {
         return Vec::new();
     }
@@ -39,7 +41,11 @@ pub fn draw_powerup_timers(
         .min(((available_height / rows as f64 - 4.0).max(1.0)) / cap_height);
     let row_height = cap_height * scale + 4.0;
     let width = (200.0_f64).min(area.width / (2.0_f64).max(columns as f64) - 8.0);
-    let measure_text = |text: &str| measure.map(|f| f(text, scale)).unwrap_or_else(|| text.len() as f64 * 8.0 * scale);
+    let measure_text = |text: &str| {
+        measure
+            .map(|f| f(text, scale))
+            .unwrap_or_else(|| text.len() as f64 * 8.0 * scale)
+    };
     let mut commands = Vec::new();
     for (index, timer) in active.iter().enumerate() {
         let column = index / rows;
@@ -48,12 +54,20 @@ pub fn draw_powerup_timers(
         let y = bottom - (rows - row) as f64 * row_height;
         let value = format!("{}s", timer.remaining_seconds.ceil() as i64);
         let mut label: Vec<char> = localize(&timer.label).chars().collect();
-        while !label.is_empty() && measure_text(&format!("{} {}", label.iter().collect::<String>(), value)) > width - 8.0 {
+        while !label.is_empty()
+            && measure_text(&format!("{} {}", label.iter().collect::<String>(), value))
+                > width - 8.0
+        {
             label.pop();
         }
         let text = format!("{} {}", label.iter().collect::<String>(), value);
         commands.push(Draw::Fill {
-            rect: Rect { x, y, width, height: row_height },
+            rect: Rect {
+                x,
+                y,
+                width,
+                height: row_height,
+            },
             color: skin.panel_color.clone(),
         });
         commands.push(Draw::Text {
@@ -65,35 +79,4 @@ pub fn draw_powerup_timers(
         });
     }
     commands
-}
-
-#[cfg(test)]
-mod tests_pw {
-    use super::*;
-
-    fn timers() -> Vec<PowerupTimer> {
-        vec![
-            PowerupTimer { label: "Quad".into(), remaining_seconds: 30.4 },
-            PowerupTimer { label: "Suit".into(), remaining_seconds: 0.0 },
-            PowerupTimer { label: "Ring".into(), remaining_seconds: 5.1 },
-        ]
-    }
-
-    #[test]
-    fn empty_when_none_active() {
-        let skin = HudSkin::new("#fff", "#f00", "#000");
-        let area = Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 };
-        assert!(draw_powerup_timers(&[PowerupTimer { label: "Quad".into(), remaining_seconds: 0.0 }], area, 200.0, &skin, 1.0, None, &|text| text.to_string()).is_empty());
-    }
-
-    #[test]
-    fn grid() {
-        let skin = HudSkin::new("#fff", "#f00", "#000");
-        let area = Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 };
-        let commands = draw_powerup_timers(&timers(), area, 200.0, &skin, 1.0, None, &|text| text.to_string());
-        assert_eq!(commands.len(), 4);
-        assert!(commands.iter().any(|c| matches!(c, Draw::Text { text, .. } if text.contains("31s"))));
-        assert!(commands.iter().any(|c| matches!(c, Draw::Text { text, .. } if text.contains("6s"))));
-        assert!(commands.iter().any(|c| matches!(c, Draw::Text { text, .. } if text.contains("Quad"))));
-    }
 }

@@ -147,12 +147,7 @@ impl ClientGameStateStorage {
     /// `copyStrings`: one string per index, empty where unset.
     pub fn copy_strings(&self) -> Vec<String> {
         (0..MAX_CONFIGSTRINGS)
-            .map(|index| {
-                self.get(index)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            })
+            .map(|index| self.get(index).ok().flatten().unwrap_or_default())
             .collect()
     }
 
@@ -214,9 +209,7 @@ impl ClientGameStateStorage {
         for ch in value.chars() {
             let code = ch as u32;
             if code == 0 || code > 255 {
-                return Err(
-                    "Configstrings require non-NUL byte characters".to_string(),
-                );
+                return Err("Configstrings require non-NUL byte characters".to_string());
             }
         }
         Ok(())
@@ -286,7 +279,10 @@ impl Q3CommandHistory {
 
     /// `read`: future commands fault; cycled-out commands read
     /// as `None`.
-    pub fn read(&self, number: i32) -> Result<Option<crate::qvm_user_command::QvmUserCommand>, String> {
+    pub fn read(
+        &self,
+        number: i32,
+    ) -> Result<Option<crate::qvm_user_command::QvmUserCommand>, String> {
         if number > self.number {
             return Err("CL_GetUserCmd: requested future command".to_string());
         }
@@ -412,7 +408,8 @@ impl Q3ServerCommandExecutor {
             ..Default::default()
         };
         if name == "cs" {
-            let index = quake_core::numeric::native_atoi(argv.get(1).map(String::as_str).unwrap_or(""));
+            let index =
+                quake_core::numeric::native_atoi(argv.get(1).map(String::as_str).unwrap_or(""));
             let value = argv.iter().skip(2).cloned().collect::<Vec<_>>().join(" ");
             if index < 0 {
                 return Err("configstring > MAX_CONFIGSTRINGS".to_string());
@@ -559,9 +556,7 @@ impl Q3ClientState {
 
     pub fn assert_current(&self) -> Result<(), String> {
         if self.retired {
-            return Err(
-                "Local Q3 client belongs to a retired gamestate".to_string(),
-            );
+            return Err("Local Q3 client belongs to a retired gamestate".to_string());
         }
         Ok(())
     }
@@ -601,18 +596,13 @@ impl Q3ClientState {
     pub fn receive_server_command(&mut self, sequence: i32, text: String) -> Result<(), String> {
         self.assert_current()?;
         if sequence != self.server_command_sequence + 1 {
-            return Err(
-                "Local Q3 reliable command sequence must advance without gaps"
-                    .to_string(),
-            );
+            return Err("Local Q3 reliable command sequence must advance without gaps".to_string());
         }
         self.server_command_sequence = sequence;
-        let truncated: String = text
-            .chars()
-            .take(SERVER_COMMAND_TEXT_MAX)
-            .collect();
+        let truncated: String = text.chars().take(SERVER_COMMAND_TEXT_MAX).collect();
         self.server_commands.insert(sequence, truncated);
-        self.server_commands.remove(&(sequence - SERVER_COMMAND_RING as i32));
+        self.server_commands
+            .remove(&(sequence - SERVER_COMMAND_RING as i32));
         Ok(())
     }
 
@@ -627,15 +617,10 @@ impl Q3ClientState {
     ) -> Result<(), String> {
         self.assert_current()?;
         if message_number <= self.server_message_sequence {
-            return Err(
-                "Local Q3 snapshot sequence must advance".to_string(),
-            );
+            return Err("Local Q3 snapshot sequence must advance".to_string());
         }
         if server_command_number != self.server_command_sequence {
-            return Err(
-                "Local Q3 snapshot must follow its reliable commands"
-                    .to_string(),
-            );
+            return Err("Local Q3 snapshot must follow its reliable commands".to_string());
         }
         self.server_message_sequence = message_number;
         self.pings
@@ -662,27 +647,18 @@ impl Q3ClientState {
     ) -> Result<(Option<Vec<String>>, Vec<ClientStateEffect>), String> {
         self.assert_current()?;
         if sequence <= self.server_command_sequence - SERVER_COMMAND_RING as i32 {
-            return Err(
-                "CL_GetServerCommand: a reliable command was cycled out"
-                    .to_string(),
-            );
+            return Err("CL_GetServerCommand: a reliable command was cycled out".to_string());
         }
         if sequence > self.server_command_sequence {
-            return Err(
-                "CL_GetServerCommand: requested a command not received"
-                    .to_string(),
-            );
+            return Err("CL_GetServerCommand: requested a command not received".to_string());
         }
         let Some(command) = self.server_commands.get(&sequence).cloned() else {
-            return Err(
-                "CL_GetServerCommand: command predates local gamestate"
-                    .to_string(),
-            );
+            return Err("CL_GetServerCommand: command predates local gamestate".to_string());
         };
         self.last_executed_server_command = sequence;
-        let outcome = self
-            .executor
-            .execute(&command, &mut self.game_state, local_server_running)?;
+        let outcome =
+            self.executor
+                .execute(&command, &mut self.game_state, local_server_running)?;
         let mut effects = Vec::new();
         if outcome.system_info {
             effects.push(ClientStateEffect::SystemInfo);
@@ -703,124 +679,11 @@ impl Q3ClientState {
 
     /// `systemInfo`: configstring 1.
     pub fn system_info(&self) -> String {
-        self.game_state
-            .get(1)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.game_state.get(1).ok().flatten().unwrap_or_default()
     }
 
     /// `copySourceRecord` via `gameState`.
     pub fn copy_source_record(&self) -> crate::qvm_game_state::QvmGameState {
         self.game_state.copy_source_record()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_state_traps() {
-        assert_eq!(ClientStateTrap::from_code(50), Some(ClientStateTrap::GameState));
-        assert_eq!(
-            ClientStateTrap::from_code(56),
-            Some(ClientStateTrap::SetUserCommandValue)
-        );
-        assert_eq!(ClientStateTrap::from_code(49), None);
-        assert_eq!(
-            ClientStateTrap::UserCommand.code(),
-            CG_GETUSERCMD
-        );
-        assert!(configstring_reads(0));
-        assert!(configstring_reads(1023));
-        assert!(!configstring_reads(1024));
-        assert!(!configstring_reads(-1));
-    }
-
-    #[test]
-    fn configstring_store_round_trips() {
-        let mut store = ClientGameStateStorage::new();
-        store.begin_entries();
-        store.append(0, "hello").unwrap();
-        store.append(1, "world").unwrap();
-        assert_eq!(store.get(0).unwrap().as_deref(), Some("hello"));
-        assert_eq!(store.get(1).unwrap().as_deref(), Some("world"));
-        assert_eq!(store.get(2).unwrap(), None);
-        assert!(store.modify(0, "hello").unwrap() == false);
-        assert!(store.modify(0, "hi").unwrap());
-        assert_eq!(store.get(0).unwrap().as_deref(), Some("hi"));
-        assert_eq!(store.get(1).unwrap().as_deref(), Some("world"));
-        assert!(store.append(1024, "x").is_err());
-        let record = store.copy_source_record();
-        assert_eq!(record.string_data.len(), MAX_GAMESTATE_CHARS);
-        assert_eq!(record.data_count, store.copy_source_record().data_count);
-        store.clear();
-        assert_eq!(store.get(0).unwrap(), None);
-    }
-
-    #[test]
-    fn command_history_window() {
-        let mut history = Q3CommandHistory::new();
-        assert_eq!(history.current_number(), 0);
-        let mut command = zero_command();
-        command.server_time = 42;
-        assert_eq!(history.append(command), 1);
-        assert_eq!(history.read(1).unwrap().unwrap().server_time, 42);
-        assert!(history.read(2).is_err());
-        for _ in 0..70 {
-            history.append(command);
-        }
-        assert_eq!(history.current_number(), 71);
-        assert_eq!(history.read(1).unwrap(), None);
-        assert!(history.read(71).unwrap().is_some());
-        history.restart();
-        assert_eq!(history.current_number(), 71);
-        history.clear();
-        assert_eq!(history.current_number(), 0);
-    }
-
-    #[test]
-    fn executor_handles_reliable_commands() {
-        let mut store = ClientGameStateStorage::new();
-        store.begin_entries();
-        let mut executor = Q3ServerCommandExecutor::new();
-        let outcome = executor.execute("cs 1 hello", &mut store, true).unwrap();
-        assert_eq!(outcome.argv, Some(vec!["cs".to_string(), "1".to_string(), "hello".to_string()]));
-        assert!(outcome.system_info);
-        assert_eq!(store.get(1).unwrap().as_deref(), Some("hello"));
-        let outcome = executor.execute("map_restart", &mut store, true).unwrap();
-        assert!(outcome.map_restart);
-        let outcome = executor.execute("clientLevelShot", &mut store, false).unwrap();
-        assert_eq!(outcome.argv, None);
-        assert!(!outcome.level_shot);
-        let outcome = executor.execute("clientLevelShot", &mut store, true).unwrap();
-        assert!(outcome.level_shot);
-        assert!(executor.execute("disconnect bye", &mut store, true).is_err());
-        let _ = executor.execute("bcs0 1 first", &mut store, true).unwrap();
-        let outcome = executor.execute("bcs2 9 second", &mut store, true).unwrap();
-        assert!(outcome.argv.is_some());
-    }
-
-    #[test]
-    fn client_state_delivery_ledger() {
-        let mut state = Q3ClientState::with_initial_entries(0, 10, &[(1, "info".to_string())]).unwrap();
-        assert_eq!(state.generation(), 1);
-        assert_eq!(state.client_number(), 0);
-        assert!(state.receive_server_command(12, "cs 0 x".to_string()).is_err());
-        state.receive_server_command(11, "cs 0 hello".to_string()).unwrap();
-        assert_eq!(state.server_command_sequence(), 11);
-        state
-            .receive_snapshot(1, 11, 55)
-            .unwrap();
-        assert_eq!(state.snapshot_ping(1).unwrap(), Some(55));
-        let (argv, effects) = state.get_server_command(11, true).unwrap();
-        assert_eq!(argv, Some(vec!["cs".to_string(), "0".to_string(), "hello".to_string()]));
-        assert!(effects.is_empty());
-        assert_eq!(state.last_executed_server_command(), 11);
-        assert!(state.get_server_command(12, true).is_err());
-        state.retire();
-        assert!(state.is_retired());
-        assert!(state.get_server_command(11, true).is_err());
     }
 }

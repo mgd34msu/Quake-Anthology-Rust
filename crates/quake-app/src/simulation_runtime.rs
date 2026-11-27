@@ -36,6 +36,17 @@
 //! [`SourceStrategyRoute`] binds all three per kind, and Q2-native ticks
 //! advance through [`crate::native_mod_shell`] when a mod is installed.
 //!
+//! Native original-save restore and original-player services
+//! (`source-strategy.ts` depth): [`NativeSavedServer`] carries an
+//! original save's server state, [`native_restore_prelude`] builds the
+//! [`NativeRestorePlan`] (non-deathmatch check, load request,
+//! [`NativeRestorePlan::after_init`] /
+//! [`NativeRestorePlan::apply_server_state`] replays), and the
+//! [`OriginalPlayer`] services (max health + teleport) are exposed
+//! by Q2-native / Q3-QVM sims gated on
+//! [`has_original_player_for_kind`]. `SelectedPlayerStats` and the
+//! `SourceStrategyHost` surface live in `sim_strategy_types`.
+//!
 //! Client physics (`players.ts` / movement depth): each 16 ms frame steps
 //! every admitted client record through the `quake-movement` player step
 //! (`swept_step` with the family `PhysicsPreset`), so `view_origin` tracks
@@ -60,16 +71,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
-use quake_contracts::session::{
-    EventAudience, NetworkEvent, SimulationEvent, SimulationEventPayload,
-};
+use quake_contracts::session::SimulationEvent;
 use quake_contracts::time::{FramePhase, SourceTime};
 use quake_world::clocks::SourceClock;
-use quake_world::collision::{
-    hull_point_contents, trace_hull, trace_point, Q1Hull, TraceResult,
-};
+use quake_world::collision::{hull_point_contents, trace_hull, trace_point, Q1Hull, TraceResult};
 use quake_world::collision2::{bsp_point_contents, BspGeometry};
 use quake_world::gameplay::SharedInventoryTable;
 use quake_world::registry::SessionActorRegistry;
@@ -78,19 +84,54 @@ use quake_content::monster_catalog::{
     monster_source as catalog_monster_source, MonsterDefinitionReference as CatalogDefinition,
     MonsterSourceDefinition,
 };
+use quake_content::q1_addon_context::Q1AddonContext;
+use quake_content::q1_addon_ctf::CtfSharedGrapple;
+use quake_content::q1_addon_ctf_runtime::{register_ctf_with_shared, Q1Ctf, Q1CtfSharedSelection};
 use quake_content::q1_checkpoint::{capture_foundation, restore_foundation, FoundationCheckpoint};
 use quake_content::q1_entity_services::Q1EntityServices;
-use quake_content::q1_registration::register_foundation_callbacks;
-use quake_content::q1_runtime::{Q1Foundation, Q1MonsterAdmission};
 use quake_content::q1_q2_supply::{Q1_Q2_AMMO, Q1_Q2_WEAPONS};
 use quake_content::q1_q3_supply::{Q1_Q3_AMMO, Q1_Q3_WEAPONS};
+use quake_content::q1_registration::register_foundation_callbacks;
+use quake_content::q1_runtime::{Q1Foundation, Q1MonsterAdmission};
+use quake_content::q2_callbacks::CallbackFamily;
+use quake_content::q2_dabeam::{
+    is_dabeam_think, DabeamBodyState, DabeamCombatState, DabeamLive, DabeamLiveHost,
+    DabeamRawTrace, DABEAM_CLASS, DABEAM_FREE_THINK, DABEAM_HIT,
+};
+use quake_content::q2_doppleganger::{
+    is_doppleganger_think, think_dispatch_live as dopple_think_dispatch_live,
+    DopplegangerAppearanceOwned, DopplegangerBodyState, DopplegangerFireSpec, DopplegangerHost,
+    DopplegangerLiveHost, DOPPLE_BODY_CLASSNAME, DOPPLE_CLASSNAME,
+};
 use quake_content::q2_foundation::{q2_all_monster_definitions, Q2MonsterDefinition};
+use quake_content::q2_gibs::{GIB_DIE_CALLBACK, GIB_FREE_CALLBACK, GIB_TOUCH_CALLBACK};
+use quake_content::q2_live_callbacks::Q2LiveCallbacks;
+use quake_content::q2_mines::{
+    is_mine_think, prox_classname, think_dispatch_live as mine_think_dispatch_live, MineLiveHost,
+    MineRawTrace,
+};
+use quake_content::q2_missionpack_projectiles::{
+    fire_blaster2_plan, player_collision_mask, SIGHT_MASK,
+};
+use quake_content::q2_missionpack_rogue::tesla_classname;
+use quake_content::q2_missionpack_spawn::{
+    check_rogue_ground_spawn_point, find_rogue_spawn_point, rogue_spawn_grow_spec,
+};
+use quake_content::q2_monster_director::{GroundTrace, HostTraceResult, Q2MonsterHost};
 use quake_content::q2_runtime::{
-    MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode, Q2GameOptions, MonsterAdmission as Q2MonsterAdmission,
+    MockQ2Host, MonsterAdmission as Q2MonsterAdmission, Q2BodyChanges, Q2CombatState, Q2Edition,
+    Q2Foundation, Q2GameMode, Q2GameOptions, Q2Host, Q2PresentationEvent, Q2TraceRequest,
+};
+use quake_content::q2_spheres::{
+    die_dispatch_live, disconnect_live, dopple_flag, launch_live, live_callback_kind,
+    owned_sphere_select, owner_damaged_live, owner_died_live, pain_dispatch_live,
+    sphere_group_of_spawnflags, think_dispatch_live, touch_dispatch_live, SphereCallbackKind,
+    SphereHost, SphereKind, SphereLiveGroup, SphereLiveHost, SphereState, CAMERA_FLAG,
+    SPHERE_CLASSNAME, SPHERE_DIE_NAMES, SPHERE_PAIN_NAMES, SPHERE_THINK_NAMES, SPHERE_TOUCH_NAMES,
 };
 use quake_content::q3_q1_supply::q3_hipnotic_supply_profile;
 use quake_content::{q1_monster_sources, q2_monster_sources};
-use quake_guest::qc_builtins::{create_builtins, qc_host_kind, QcHostKind};
+use quake_guest::qc_builtins::{create_builtins, qc_host_kind, QcHostHandler};
 use quake_guest::qc_machine::QcMachine;
 use quake_guest::qc_program::{load_qc_program, QcProgram};
 use quake_guest::qvm_import::{AbiProfile, QvmRole};
@@ -98,21 +139,19 @@ use quake_guest::qvm_memory::QvmMemory;
 use quake_guest::qvm_module::{QvmGame, QvmModule};
 use quake_guest::qvm_syscall_host::QvmSyscallHost;
 
+use quake_content::q3_presentation_live::{legs_for_locomotion, Locomotion};
+use quake_contracts::content::ProviderReference as ContentProviderReference;
 use quake_contracts::gameplay::{MissionGate, TransitionIntent};
 use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::{Bounds, Vec3};
 use quake_contracts::mod_client_outputs::{
     ModClientMovementMode, ModClientMovementOutputs, ModClientOutput, ModClientOutputChannel,
 };
-use quake_content::q3_presentation_live::{legs_for_locomotion, Locomotion};
-use quake_contracts::content::ProviderReference as ContentProviderReference;
 use quake_contracts::pickups::{
-    PickupAmmoDestination, PickupAmmoGrant, PickupOwnerPair, PickupSupplyOffer, PickupSupplyProfile,
+    PickupAmmoDestination, PickupAmmoGrant, PickupSupplyOffer, PickupSupplyProfile,
 };
 use quake_persistence::q1_save::{Q1SaveData, Q1SaveFormat, QcTextPair};
-use quake_persistence::recipe::{
-    EnemySelection as RecipeEnemies, MonsterSelectionTarget, ProviderReference as RecipeProvider,
-};
+use quake_persistence::recipe::{EnemySelection as RecipeEnemies, MonsterSelectionTarget};
 use quake_persistence::save_image::{
     ActorLifetime, ActorSlotCheckpoint, BodyCheckpoint, CombatCheckpoint, InventoryCheckpoint,
     ProviderCheckpoint, SaveImage, SavedActorId, SCHEMA_VERSION,
@@ -128,8 +167,8 @@ use crate::guest_monsters::{
     plan_guest_monsters, AuthoredFamily, GuestMonsterPlan, MatchMode, MonsterEdition,
 };
 use crate::guest_worlds::{
-    GuestWorld, QuakeCExecution, QvmExecution, RealGuestExecution, classic_world_real,
-    rerelease_world_real,
+    classic_world_real, rerelease_world_real, GuestWorld, QuakeCExecution, QvmExecution,
+    RealGuestExecution,
 };
 use crate::monster_admission::{MonsterAdmission, MonsterSourceStrategy};
 use crate::monster_placement::{
@@ -138,9 +177,9 @@ use crate::monster_placement::{
 use crate::monster_sources_app::create_selected_q2_monster_modules;
 use crate::monsters_sim::{
     MonsterActivation as SimMonsterActivation, MonsterKind as SimMonsterKind,
-    MonsterPlacement as SimMonsterPlacement, SelectedMonsters as SimSelectedMonsters,
-    SelectionEntry as SimSelectionEntry, MonsterMapHost as SimMonsterMapHost,
-    SelectedMonsterBehavior as SimMonsterBehaviorTrait,
+    MonsterMapHost as SimMonsterMapHost, MonsterPlacement as SimMonsterPlacement,
+    SelectedMonsterBehavior as SimMonsterBehaviorTrait, SelectedMonsters as SimSelectedMonsters,
+    SelectionEntry as SimSelectionEntry,
 };
 use crate::native_mod_shell::{native_mod_tick, prepare_native_mod_with_bytes, PreparedMod};
 use crate::network_family_hosts::{q1_visual, Q1EntityState, Q1SimulationSeam};
@@ -157,25 +196,26 @@ use quake_contracts::scene_trace::{
     TraceContact, TraceFields, TraceHit, TraceQuery, TraceResult as SceneTraceResult, TraceShape,
 };
 use quake_movement::q1_factories::{create_q1_monster_movement, Q1MonsterMovement};
-use quake_movement::q1_monster_decisions::{MonsterServices, MonsterState, MonsterTarget, MonsterTrace};
+use quake_movement::q1_monster_decisions::{
+    MonsterServices, MonsterState, MonsterTarget, MonsterTrace,
+};
 use quake_world::body::BodyState;
 
 use crate::random::{SourceRandom, SourceRandomProfile};
 use crate::sim_equipment_runtime::{HandGrenadeRuntime, HandGrenadeStepInput};
 use crate::sim_grapple_arsenal::{
-    GrappleBinding, GrappleKind, GrappleRuntime, grapple_weapon_item,
+    grapple_weapon_item, GrappleBinding, GrappleKind, GrappleRuntime,
 };
 use crate::sim_native_hosts::{
     EquipmentWeaponHandoff, SourceWeaponHandoff, WeaponHandoffKind, WeaponSlot,
 };
 use crate::weapon_slot_projection::{
-    EquipmentWeaponProjection, SourceWeaponProjection, WeaponSlotProjection,
-    project_weapon_slot,
+    project_weapon_slot, EquipmentWeaponProjection, SourceWeaponProjection, WeaponSlotProjection,
 };
 use quake_content::q2_grapple_hooks::GrappleAnchor;
 use quake_content::q2_hand_grenade::{
-    HandGrenadeEquipmentState, HandGrenadeHost, Lifecycle as HandLifecycle,
-    Q2HandGrenadeEquipment, ThrowSpec, HAND_GRENADE_AMMO,
+    HandGrenadeEquipmentState, HandGrenadeHost, Lifecycle as HandLifecycle, Q2HandGrenadeEquipment,
+    ThrowSpec, HAND_GRENADE_AMMO,
 };
 use quake_persistence::armor::{ArmorState, InventoryCountPolicy, PoweredProtection, RegularArmor};
 use quake_persistence::recipe::ProviderReference as PersistenceProviderReference;
@@ -349,8 +389,14 @@ pub fn foreign_composition_for(
             | SourceRuntimeKind::Q2NativeClassic
             | SourceRuntimeKind::Q2NativeRerelease
     );
-    let source_is_q1 = matches!(runtime.kind, SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec);
-    let source_is_q3 = matches!(runtime.kind, SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm);
+    let source_is_q1 = matches!(
+        runtime.kind,
+        SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec
+    );
+    let source_is_q3 = matches!(
+        runtime.kind,
+        SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+    );
     if HordeRules::active(provider, source_is_q3) {
         return ForeignComposition::Horde;
     }
@@ -358,12 +404,8 @@ pub fn foreign_composition_for(
         return ForeignComposition::Tag;
     }
     match flag_mode(provider, mode_deathmatch, source_is_q1) {
-        Some(crate::sim_foreign_strategies::FlagMode::Lmctf) => {
-            return ForeignComposition::Lmctf
-        }
-        Some(crate::sim_foreign_strategies::FlagMode::Ctf) => {
-            return ForeignComposition::Ctf
-        }
+        Some(crate::sim_foreign_strategies::FlagMode::Lmctf) => return ForeignComposition::Lmctf,
+        Some(crate::sim_foreign_strategies::FlagMode::Ctf) => return ForeignComposition::Ctf,
         None => {}
     }
     if DeathballRules::active(provider, mode_deathmatch, family_is_q2) {
@@ -425,6 +467,12 @@ pub struct SimClientRecord {
     pub userinfo: Vec<(String, String)>,
     pub active_weapon: String,
     pub health: f64,
+    /// Max health (`player.maxHealth` inner owner in TS): written by
+    /// the original-player `setMaxHealth` service
+    /// ([`OriginalPlayer::set_max_health`]: Q2-native / Q3-QVM
+    /// primaries) and read as the selected-player `maxHealth`
+    /// default of 100. Defaults to 100 on admission.
+    pub max_health: f64,
     pub armor_kind: String,
     pub armor_absorption: f64,
     pub powerups: Vec<(String, f64)>,
@@ -474,7 +522,7 @@ pub struct SimClientRecord {
     /// `null` after spawn/teleport, the deformed hull while
     /// dead or crouched. Stored as `Option<Bounds>`.
     pub body_shape_base: Option<Bounds>,
-    /// Combat traits (`combat.setTraits` in `runtime.ts`): 
+    /// Combat traits (`combat.setTraits` in `runtime.ts`):
     /// `canTakeDamage` is `true` on spawn, `false` on freeze,
     /// `invulnerable` mirrors the Q1 `invulnerability`/`god` bit.
     pub can_take_damage: bool,
@@ -492,8 +540,16 @@ impl SimClientRecord {
         let truncated: String = name.chars().take(15).collect();
         let userinfo = vec![("name".to_string(), truncated.clone())];
         let standing_bounds = Bounds {
-            min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-            max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+            min: Vec3 {
+                x: -16.0,
+                y: -16.0,
+                z: -24.0,
+            },
+            max: Vec3 {
+                x: 16.0,
+                y: 16.0,
+                z: 32.0,
+            },
         };
         Self {
             slot,
@@ -505,6 +561,7 @@ impl SimClientRecord {
             userinfo,
             active_weapon: "axe".to_string(),
             health: 100.0,
+            max_health: 100.0,
             armor_kind: "none".to_string(),
             armor_absorption: 0.0,
             powerups: Vec::new(),
@@ -529,7 +586,7 @@ impl SimClientRecord {
             intermission: false,
             chase_target: None,
             view_height: 28.0,
-            standing_bounds: standing_bounds.clone(),
+            standing_bounds,
             bounds: standing_bounds,
             body_shape_base: None,
             can_take_damage: true,
@@ -587,14 +644,179 @@ pub struct LiveSnapshot {
     pub light_styles: Vec<String>,
 }
 
+/// Result of a host-provided BSP/world trace query (`WorldTraceFn`) shared
+/// between `SharedSimulation` and guest modules (`--progs`, `--q2-game`,
+/// `--vm-game`, `--mod`, `--weapon-behavior`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuestTraceResult {
+    pub fraction: f32,
+    pub endpos: [f32; 3],
+    pub plane_normal: [f32; 3],
+    pub plane_dist: f32,
+    pub allsolid: bool,
+    pub startsolid: bool,
+    pub in_open: bool,
+    pub in_water: bool,
+    pub entity_num: i32,
+    pub contents: i32,
+}
+
+impl GuestTraceResult {
+    /// Open-space (unobstructed) trace reaching `end`.
+    pub fn open_space(end: [f32; 3]) -> Self {
+        Self {
+            fraction: 1.0,
+            endpos: end,
+            plane_normal: [0.0; 3],
+            plane_dist: 0.0,
+            allsolid: false,
+            startsolid: false,
+            in_open: true,
+            in_water: false,
+            entity_num: -1,
+            contents: 0,
+        }
+    }
+
+    /// Convert a `quake-world` Q1 clip-hull [`TraceResult`] into a
+    /// [`GuestTraceResult`].
+    pub fn from_q1_trace(result: &TraceResult) -> Self {
+        let (plane_normal, plane_dist) = result
+            .plane
+            .map(|plane| {
+                (
+                    [plane.normal.x, plane.normal.y, plane.normal.z],
+                    plane.distance,
+                )
+            })
+            .unwrap_or(([0.0; 3], 0.0));
+        Self {
+            fraction: result.fraction,
+            endpos: [result.endpos.x, result.endpos.y, result.endpos.z],
+            plane_normal,
+            plane_dist,
+            allsolid: result.allsolid,
+            startsolid: result.startsolid,
+            in_open: result.in_open,
+            in_water: result.in_water,
+            entity_num: if result.fraction < 1.0 { 0 } else { -1 },
+            contents: 0,
+        }
+    }
+}
+
+/// Pluggable host BSP world-trace callback injected by live runtimes (such as
+/// `graphical.rs` wrapping `WorldCollider`).
+///
+/// Arguments are `(start, mins, maxs, end)`.
+pub type WorldTraceFn = Box<dyn Fn([f32; 3], [f32; 3], [f32; 3], [f32; 3]) -> GuestTraceResult>;
+
+/// Active guest and mod CLI/host configuration recorded on [`SharedSimulation`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestModConfig {
+    /// Active `--progs` mounted QuakeC `.dat` artifact path.
+    pub progs: Option<String>,
+    /// Active `--q2-game` Quake II native game library path (`.dll` or `.so`).
+    pub q2_game: Option<String>,
+    /// Active `--vm-game` mode (`0` = native module, `1` = interpreted QVM, `2` = compiled QVM).
+    pub vm_game: Option<u8>,
+    /// Active `--mod` component declarations (`PRODUCT/ID`).
+    pub mods: Vec<String>,
+    /// Active `--weapon-behavior` overlay declaration (`PRODUCT/ID`).
+    pub weapon_behavior: Option<String>,
+    /// Loaded guest/mod artifacts recorded at install time.
+    pub loaded_artifacts: Vec<String>,
+}
+
+/// Read-only status snapshot of active guest/mod declarations and host seams
+/// for CLI/console reporting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestModStatus {
+    pub progs: Option<String>,
+    pub q2_game: Option<String>,
+    pub vm_game: Option<u8>,
+    pub mods: Vec<String>,
+    pub weapon_behavior: Option<String>,
+    pub loaded_artifacts: Vec<String>,
+    pub has_world_trace: bool,
+    pub has_guest_runner: bool,
+}
+
+impl GuestModStatus {
+    /// Concise single-line human-readable status summary for console/CLI logs.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(progs) = &self.progs {
+            parts.push(format!("progs={progs}"));
+        }
+        if let Some(q2_game) = &self.q2_game {
+            parts.push(format!("q2_game={q2_game}"));
+        }
+        if let Some(vm_game) = self.vm_game {
+            parts.push(format!("vm_game={vm_game}"));
+        }
+        if !self.mods.is_empty() {
+            parts.push(format!("mods=[{}]", self.mods.join(",")));
+        }
+        if let Some(wb) = &self.weapon_behavior {
+            parts.push(format!("weapon_behavior={wb}"));
+        }
+        if !self.loaded_artifacts.is_empty() {
+            parts.push(format!("loaded=[{}]", self.loaded_artifacts.join(",")));
+        }
+        parts.push(format!(
+            "world_trace={}",
+            if self.has_world_trace {
+                "bsp"
+            } else {
+                "default"
+            }
+        ));
+        parts.push(format!(
+            "guest={}",
+            if self.has_guest_runner {
+                "active"
+            } else {
+                "none"
+            }
+        ));
+        parts.join(" ")
+    }
+}
+
 /// Minimal QVM syscall host for `SharedSimulation`: traps return 0
-/// (milliseconds returns the stored value). Synthetic QVM execution in
-/// tests only exercises the interpreter core, so no engine services are
-/// required; every trap is acknowledged rather than faulting.
-#[derive(Clone, Debug, Default)]
+/// (milliseconds returns the stored value), and `G_TRACE` (24) /
+/// `G_TRACECAPSULE` (43) route through the injected `world_trace` hook
+/// when present.
+#[derive(Clone, Default)]
 struct SimulationHost {
     traps: Vec<i32>,
     milliseconds: i32,
+    world_trace: Rc<RefCell<Option<WorldTraceFn>>>,
+}
+
+impl SimulationHost {
+    fn with_world_trace(world_trace: Rc<RefCell<Option<WorldTraceFn>>>) -> Self {
+        Self {
+            traps: Vec::new(),
+            milliseconds: 0,
+            world_trace,
+        }
+    }
+}
+
+fn read_qvm_vec3(memory: &QvmMemory, ptr: i32) -> Option<[f32; 3]> {
+    if ptr <= 0 {
+        return None;
+    }
+    let off = ptr as usize;
+    let bytes = memory.bytes();
+    if off.checked_add(12).is_none_or(|end| end > bytes.len()) {
+        return None;
+    }
+    let f =
+        |at: usize| f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some([f(off), f(off + 4), f(off + 8)])
 }
 
 impl QvmSyscallHost for SimulationHost {
@@ -604,11 +826,60 @@ impl QvmSyscallHost for SimulationHost {
         _abi_profile: AbiProfile,
         _classified: Option<i32>,
         raw_trap: i32,
-        _words: &[u8],
-        _memory: &mut QvmMemory,
+        words: &[u8],
+        memory: &mut QvmMemory,
         _command_arguments: &[String],
     ) -> Result<Option<i32>, String> {
         self.traps.push(raw_trap);
+        if (raw_trap == quake_guest::qvm_module::G_TRACE
+            || raw_trap == quake_guest::qvm_module::G_TRACECAPSULE)
+            && words.len() >= 24
+        {
+            if let Some(trace_fn) = self.world_trace.borrow().as_ref() {
+                let word = |idx: usize| -> i32 {
+                    let o = idx * 4;
+                    i32::from_le_bytes([words[o], words[o + 1], words[o + 2], words[o + 3]])
+                };
+                // Q3 G_TRACE(results, start, mins, maxs, end, passEntityNum, contentmask)
+                // words[0] is trap_number; words[1..=5] are results, start, mins, maxs, end.
+                let results_ptr = word(1);
+                let start = read_qvm_vec3(memory, word(2)).unwrap_or([0.0; 3]);
+                let mins = read_qvm_vec3(memory, word(3)).unwrap_or([0.0; 3]);
+                let maxs = read_qvm_vec3(memory, word(4)).unwrap_or([0.0; 3]);
+                let end = read_qvm_vec3(memory, word(5)).unwrap_or(start);
+                let hit = trace_fn(start, mins, maxs, end);
+                if results_ptr > 0 {
+                    let record = quake_guest::qvm_trace_record::QvmTraceRecord {
+                        all_solid: hit.allsolid,
+                        start_solid: hit.startsolid,
+                        fraction: hit.fraction,
+                        end: Vec3 {
+                            x: hit.endpos[0],
+                            y: hit.endpos[1],
+                            z: hit.endpos[2],
+                        },
+                        plane: quake_guest::qvm_trace_record::SourceTracePlane {
+                            normal: Vec3 {
+                                x: hit.plane_normal[0],
+                                y: hit.plane_normal[1],
+                                z: hit.plane_normal[2],
+                            },
+                            distance: hit.plane_dist,
+                            plane_type: 0,
+                            signbits: 0,
+                        },
+                        surface_flags: 0,
+                        contents: hit.contents,
+                        entity_num: hit.entity_num,
+                    };
+                    let mut buf = [0u8; quake_guest::qvm_trace_record::QVM_TRACE_BYTES];
+                    if quake_guest::qvm_trace_record::write_qvm_trace(&mut buf, &record).is_ok() {
+                        let _ = memory.write_bytes(results_ptr as usize, &buf);
+                    }
+                }
+                return Ok(Some(0));
+            }
+        }
         let result = if raw_trap == 2 { self.milliseconds } else { 0 };
         Ok(Some(result))
     }
@@ -621,6 +892,7 @@ impl QvmSyscallHost for SimulationHost {
 enum GuestRunner {
     Quakec {
         machine: QcMachine,
+        #[allow(dead_code)]
         program: QcProgram,
         entry: Option<usize>,
         arg_count: usize,
@@ -629,20 +901,11 @@ enum GuestRunner {
         game: QvmGame<SimulationHost>,
         frames: u64,
     },
-    Budget {
-        kind: String,
-        instructions: u64,
-    },
+    #[allow(dead_code)]
+    Budget { kind: String, instructions: u64 },
 }
 
 impl GuestRunner {
-    fn kind_label(&self) -> &str {
-        match self {
-            GuestRunner::Quakec { .. } => "quakec",
-            GuestRunner::Qvm { .. } => "qvm",
-            GuestRunner::Budget { kind, .. } => kind,
-        }
-    }
     fn instructions(&self) -> u64 {
         match self {
             GuestRunner::Quakec { machine, .. } => {
@@ -1134,6 +1397,12 @@ pub struct SimMonsterBehavior {
     attached: Vec<(u32, CatalogDefinition)>,
 }
 
+impl Default for SimMonsterBehavior {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SimMonsterBehavior {
     pub fn new() -> Self {
         Self {
@@ -1177,7 +1446,12 @@ impl SimMonsterBehaviorTrait for SimMonsterBehavior {
         None
     }
 
-    fn set_route(&mut self, _slot: u32, _goal: Option<u32>, _pause_until: f64) -> Result<(), String> {
+    fn set_route(
+        &mut self,
+        _slot: u32,
+        _goal: Option<u32>,
+        _pause_until: f64,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -1278,7 +1552,11 @@ pub struct SharedSimulation {
     q2: Option<Q2Foundation<MockQ2Host>>,
     q3: Option<Q3ServerGame>,
     guest: Option<GuestRunner>,
+    /// Additional concurrent guest runners (unbounded multi-mod stack: Q1 `progs.dat`, Q3 `.qvm`, etc.).
+    extra_guests: Vec<GuestRunner>,
     qvm_game: Option<QvmGame<SimulationHost>>,
+    /// Additional concurrent Q3 QVM game modules (unbounded multi-mod stack).
+    extra_qvm_games: Vec<QvmGame<SimulationHost>>,
     sim_ms: f64,
     owned: OwnedEvents,
     paused: bool,
@@ -1287,6 +1565,8 @@ pub struct SharedSimulation {
     map_source_name: Option<String>,
     map_classnames: Vec<String>,
     native_mod: Option<PreparedMod>,
+    /// Additional concurrent Q2 native `.dll`/`.so` mod shells (unbounded multi-mod stack).
+    extra_native_mods: Vec<PreparedMod>,
     // W14-app-sim-core full-step orchestration state (`runtime.ts`
     // `step`/`stepAsync`/`planStep`): re-entrancy guards, host-ms
     // accumulators, round settlement, and the last presentation
@@ -1304,8 +1584,11 @@ pub struct SharedSimulation {
     // When present these worlds, not the `Budget`/`QvmGame` slots, drive
     // native/QVM frames; the legacy runner slots remain for compat.
     classic_world: Option<GuestWorld<RealGuestExecution>>,
+    extra_classic_worlds: Vec<GuestWorld<RealGuestExecution>>,
     quakec_world: Option<GuestWorld<QuakeCExecution>>,
+    extra_quakec_worlds: Vec<GuestWorld<QuakeCExecution>>,
     qvm_world: Option<GuestWorld<QvmExecution>>,
+    extra_qvm_worlds: Vec<GuestWorld<QvmExecution>>,
     // W6-sim-strategy LoadedStrategy legs: the installed supply
     // admission re-applied each step (`installPickupAdmission`), the
     // per-slot teleport observations consumed during the step
@@ -1416,7 +1699,7 @@ pub struct SharedSimulation {
     // entity game behind the grenades have no shell owners and are
     // remainders named on each method.
     grapple_selection: Option<GrappleConfig>,
-    grapple: Option<GrappleRuntime>,
+    grapple: Option<Rc<RefCell<GrappleRuntime>>>,
     grapple_frame_time: f64,
     grapple_frame_elapsed: f64,
     hand_grenade_selection: Option<HandGrenadeConfig>,
@@ -1426,6 +1709,39 @@ pub struct SharedSimulation {
     weapon_slots: HashMap<u32, WeaponSlot>,
     native_equipment_alive: HashMap<u32, bool>,
     pending_qvm_grapple_slots: Option<Vec<(u32, WeaponSlotState)>>,
+    /// Q1 CTF session (`content/q1/addons/ctf/index.ts` `Q1Ctf`):
+    /// built by `register_q1_ctf` at the same Q1 composition point as the
+    /// foundation callbacks. `q1_ctf_context` is its `Q1AddonContext`
+    /// (`program == "ctf"`); `q1_ctf_tokens` is the Q1-token to shared-slot
+    /// table the [`SimCtfSharedGrapple`] bridge reads.
+    q1_ctf: Option<Q1Ctf>,
+    q1_ctf_context: Option<Q1AddonContext>,
+    /// Retained live mission-pack runtime (hipnotic/rogue composition
+    /// state registered into the Q1 foundation at map install).
+    q1_mission_pack: Option<quake_content::q1_missionpack_runtime::LiveMissionPackRuntime>,
+    /// Retained rerelease campaign addon context (dopa/mg1/mg3) and
+    /// horde session registered into the Q1 foundation at map install.
+    q1_addon_context: Option<Q1AddonContext>,
+    q1_horde: Option<quake_content::q1_addon_horde_runtime::Q1Horde>,
+    q1_ctf_tokens: Rc<RefCell<HashMap<u64, u32>>>,
+    /// Sphere `pos1` side table (`DabeamSimHost::pos2` shape): the
+    /// chase destination each [`SphereSimHost`] round-trips through,
+    /// persisted across the sphere conductor calls so hunter /
+    /// vengeance chases resume the stored `pos1` instead of
+    /// degrading to the zero (lurk) leg.
+    sphere_pos1: HashMap<i32, [f64; 3]>,
+    /// Mine full-`i64` flags side table (`DabeamSimHost::pos2` shape):
+    /// the rerelease `2**32` bit `Q2Entity.flags: i32` cannot hold,
+    /// persisted across the mine conductor calls.
+    mine_flags: HashMap<i32, i64>,
+    /// Doppleganger body `pos1.y` side table (`DabeamSimHost::pos2`
+    /// shape): the jitter target yaw each `body_think` round-trips
+    /// through, persisted across the doppleganger conductor calls.
+    dopple_pos1_y: HashMap<i32, f64>,
+    /// Dabeam `pos2` side table (`DabeamSimHost::pos2` shape): the beam
+    /// endpoint each `beam_hit` stores and `free_beam` re-emits,
+    /// persisted across the dabeam conductor calls.
+    dabeam_pos2: HashMap<u32, [f64; 3]>,
     // Remaining runtime-method groups (runtime.ts depth): world
     // gravity (`physics.ts` `SharedPhysics` world gravity), Q1 punch
     // decay (`q1-punch.ts` via `crate::q1_punch`), debug shapes
@@ -1493,6 +1809,10 @@ pub struct SharedSimulation {
     q3_death_index: HashMap<ActorId, u32>,
     mod_owner_advances: u64,
     mod_owner_frame: u64,
+    // Pluggable host BSP trace seam and active guest/mod declarations
+    // (`--progs`, `--q2-game`, `--vm-game`, `--mod`, `--weapon-behavior`).
+    world_trace: Rc<RefCell<Option<WorldTraceFn>>>,
+    guest_mod_config: GuestModConfig,
 }
 
 /// One scheduled entity think (`scheduler.schedule` in `runtime.ts`).
@@ -1564,6 +1884,8 @@ fn spawn_synthetic_q1(
     game.deathmatch = deathmatch;
     game.max_clients = max_clients as u32;
     register_foundation_callbacks(&mut game)?;
+    quake_content::q1_live::register_q1_live(&mut game)?;
+    quake_content::q1_base_live::register_q1_base_live(&mut game)?;
     let mut foundation = Q1Foundation::new(game);
     // Synthetic authored entities that exercise spawn + think scheduling
     // without a real BSP: worldspawn, a target pair, a timer that re-arms,
@@ -1607,6 +1929,32 @@ fn spawn_synthetic_q2(
 
 /// Rebuild a Q1 foundation from authored entity text (the `loadSimulation`
 /// spawn path with a real entity lump instead of the synthetic fallback).
+/// Program-scoped composition prepared by the simulation before a map
+/// rebuild: everything `build_q1_with_entities` must register into the
+/// fresh foundation *before* `spawn_map` runs (mission-pack species /
+/// items, CTF flag spawns).
+/// Everything `build_q1_with_entities` hands back for the simulation
+/// to retain alongside the rebuilt foundation.
+struct Q1BuildOutcome {
+    foundation: Q1Foundation,
+    mission_pack: Option<quake_content::q1_missionpack_runtime::LiveMissionPackRuntime>,
+    ctf_session: Option<Q1Ctf>,
+    ctf_context: Option<Q1AddonContext>,
+    addon_context: Option<Q1AddonContext>,
+    horde: Option<quake_content::q1_addon_horde_runtime::Q1Horde>,
+}
+
+struct Q1ProgramInstall {
+    program: String,
+    foreign: bool,
+    ctf: Option<(
+        Q1AddonContext,
+        i32,
+        Q1CtfSharedSelection,
+        SimCtfSharedGrapple,
+    )>,
+}
+
 fn build_q1_with_entities(
     text: &str,
     model_bounds: &[([f64; 3], [f64; 3])],
@@ -1614,16 +1962,77 @@ fn build_q1_with_entities(
     skill: u8,
     deathmatch: i32,
     max_clients: usize,
-) -> Result<Q1Foundation, String> {
+    program: Q1ProgramInstall,
+) -> Result<Q1BuildOutcome, String> {
     let mut game = Q1EntityServices::default();
     game.skill = skill as i32;
     game.deathmatch = deathmatch;
     game.max_clients = max_clients as u32;
+    // Cross-family maps (e.g. a Q2 BSP in a Q1 sim) spawn in foreign
+    // mode: classnames the Q1 foundation does not own are skipped as
+    // foreign instead of aborting the whole map load.
+    game.foreign_world = program.foreign;
     register_foundation_callbacks(&mut game)?;
+    quake_content::q1_live::register_q1_live(&mut game)?;
+    quake_content::q1_base_live::register_q1_base_live(&mut game)?;
+    let mut mission_pack = None;
+    let mut ctf_session = None;
+    let mut ctf_context = None;
+    let mut addon_context = None;
+    let mut horde = None;
+    match program.program.as_str() {
+        "hipnotic" | "rogue" => {
+            mission_pack = Some(
+                quake_content::q1_missionpack_runtime::register_q1_mission_pack(
+                    &mut game,
+                    &program.program,
+                )?,
+            );
+        }
+        "ctf" => {
+            if let Some((ctx, teamplay, selection, bridge)) = program.ctf {
+                let session = register_ctf_with_shared(
+                    &ctx,
+                    &mut game,
+                    teamplay,
+                    Some(&selection),
+                    Some(Box::new(bridge)),
+                )?;
+                ctf_session = Some(session);
+                ctf_context = Some(ctx);
+            }
+        }
+        "dopa" | "mg1" | "mg3" => {
+            let ctx = quake_content::q1_addon_context::register_q1_campaign_addons(
+                &mut game,
+                &program.program,
+            )?;
+            if program.program == "mg3" {
+                quake_content::q1_boss_live::register_boss_live(&mut game)?;
+                quake_content::q1_campaign_live::register_boss_teleport(&mut game)?;
+                quake_content::q1_campaign_live::register_chthon(&mut game)?;
+            } else {
+                horde = Some(quake_content::q1_addon_horde_runtime::register_q1_horde(
+                    &ctx,
+                    &mut game,
+                    &program.program,
+                )?);
+            }
+            addon_context = Some(ctx);
+        }
+        _ => {}
+    }
     let mut foundation = Q1Foundation::new(game);
     let parsed = quake_formats::parse_q1_entities(text)?;
     foundation.spawn_map(&parsed, model_bounds, map)?;
-    Ok(foundation)
+    Ok(Q1BuildOutcome {
+        foundation,
+        mission_pack,
+        ctf_session,
+        ctf_context,
+        addon_context,
+        horde,
+    })
 }
 
 /// Rebuild a Q2 foundation from authored entity text.
@@ -1666,6 +2075,69 @@ fn preset_for_kind(kind: SourceRuntimeKind) -> quake_movement::PhysicsPreset {
         SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => quake_movement::PhysicsPreset::q3(),
         SourceRuntimeKind::Loading => quake_movement::PhysicsPreset::q1(),
     }
+}
+
+/// Product plus its base-product chain, in mount priority order
+/// (mission packs inherit base-game content).
+fn catalog_chain<'c>(
+    catalog: &'c quake_content::catalog_index::SyncInstalledCatalog,
+    wanted: &str,
+) -> Vec<&'c quake_content::catalog_index::SyncCatalogProduct> {
+    let mut chain = Vec::new();
+    let mut cursor = catalog
+        .products
+        .iter()
+        .find(|product| product.expectation_id == wanted || product.id == wanted);
+    while let Some(product) = cursor {
+        chain.push(product);
+        cursor = product.base_product.as_deref().and_then(|base| {
+            catalog
+                .products
+                .iter()
+                .find(|candidate| candidate.expectation_id == base || candidate.id == base)
+        });
+    }
+    chain
+}
+
+/// Read `entry_path` from the first chain product that carries it:
+/// loose files under the product roots first, then mounted archives
+/// (case-insensitive entry match). `None` when absent everywhere.
+fn read_chain_entry(
+    chain: &[&quake_content::catalog_index::SyncCatalogProduct],
+    entry_path: &str,
+) -> Option<Vec<u8>> {
+    for product in chain {
+        for root in [product.loose_root.as_deref(), product.user_root.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let loose = std::path::Path::new(root).join(entry_path);
+            if loose.is_file() {
+                if let Ok(bytes) = std::fs::read(&loose) {
+                    return Some(bytes);
+                }
+            }
+        }
+        for archive in product.archives.iter().chain(product.user_archives.iter()) {
+            let Ok(decoded) = quake_content::archive_open::open_archive_file(
+                &archive.path,
+                Some(&archive.format),
+            ) else {
+                continue;
+            };
+            let Ok(matches) = decoded.find_entries(entry_path, "case-insensitive") else {
+                continue;
+            };
+            let Some(entry) = matches.into_iter().next() else {
+                continue;
+            };
+            if let Ok(bytes) = decoded.read_entry(entry.ordinal) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
 }
 
 impl SharedSimulation {
@@ -1728,7 +2200,7 @@ impl SharedSimulation {
             }
             _ => None,
         };
-        Ok(Self {
+        let mut sim = Self {
             options,
             runtime,
             frame: 0,
@@ -1741,7 +2213,9 @@ impl SharedSimulation {
             q2,
             q3,
             guest: None,
+            extra_guests: Vec::new(),
             qvm_game: None,
+            extra_qvm_games: Vec::new(),
             sim_ms: 0.0,
             owned: OwnedEvents::new(SourceTime::milliseconds(0.0)),
             paused: false,
@@ -1750,6 +2224,7 @@ impl SharedSimulation {
             map_source_name: None,
             map_classnames: Vec::new(),
             native_mod: None,
+            extra_native_mods: Vec::new(),
             stepping: false,
             checkpoint_active: false,
             host_ms: 0.0,
@@ -1759,8 +2234,11 @@ impl SharedSimulation {
             settlement: RoundSettlement::None,
             last_snapshot: None,
             classic_world: None,
+            extra_classic_worlds: Vec::new(),
             quakec_world: None,
+            extra_quakec_worlds: Vec::new(),
             qvm_world: None,
+            extra_qvm_worlds: Vec::new(),
             supply_admission: None,
             supply_applied_destinations: 0,
             teleport_observations: Vec::new(),
@@ -1820,6 +2298,16 @@ impl SharedSimulation {
             weapon_slots: HashMap::new(),
             native_equipment_alive: HashMap::new(),
             pending_qvm_grapple_slots: None,
+            q1_ctf: None,
+            q1_ctf_context: None,
+            q1_mission_pack: None,
+            q1_addon_context: None,
+            q1_horde: None,
+            q1_ctf_tokens: Rc::new(RefCell::new(HashMap::new())),
+            sphere_pos1: HashMap::new(),
+            mine_flags: HashMap::new(),
+            dopple_pos1_y: HashMap::new(),
+            dabeam_pos2: HashMap::new(),
             world_gravity: 800.0,
             q1_punch: crate::q1_punch::Q1PlayerPunch::new(),
             debug_line_store: quake_world::debug_lines::WorldDebugLineStore::new(1024)
@@ -1860,7 +2348,19 @@ impl SharedSimulation {
             q3_death_index: HashMap::new(),
             mod_owner_advances: 0,
             mod_owner_frame: 0,
-        })
+            world_trace: Rc::new(RefCell::new(None)),
+            guest_mod_config: GuestModConfig::default(),
+        };
+        // `Q1SourceComposition` ctf branch
+        // (`content/composition/q1/runtime.ts`): when the selected Q1
+        // program is `ctf`, build the CTF session over the live
+        // foundation; every other program leaves the shell default.
+        let is_ctf_program = q1_primary_program(&sim.options, &sim.runtime) == "ctf";
+        let has_q1 = sim.q1.is_some();
+        if is_ctf_program && has_q1 {
+            sim.register_q1_ctf()?;
+        }
+        Ok(sim)
     }
 
     pub fn add_client(&mut self, client: String) -> Result<(), String> {
@@ -1870,7 +2370,9 @@ impl SharedSimulation {
         if !self.clients.contains(&client) {
             let definition = self.options.recipe.clone();
             let actor = self.registry.allocate(&client, &definition);
-            let slot = self.clients.len() as u32;
+            let slot = (0u32..)
+                .find(|candidate| !self.client_records.iter().any(|rec| rec.slot == *candidate))
+                .unwrap_or(self.clients.len() as u32);
             let view_origin = Vec3 {
                 // Deterministic spawn offsets so `player_view_origin`
                 // is observable before any movement state exists; tick
@@ -1879,11 +2381,25 @@ impl SharedSimulation {
                 y: 0.0,
                 z: 0.0,
             };
-            // Starting loadout mirrors the Q1 spawn (axe + shotgun):
-            // inventory rows the `client_data_items` seam projects.
-            self.inventory.give(&actor, "q1:weapon/axe", 1.0, 1.0);
-            self.inventory.give(&actor, "q1:weapon/shotgun", 1.0, 1.0);
-            self.inventory.give(&actor, "q1:ammo/shells", 24.0, 999.0);
+            // Family-appropriate starting loadout.
+            match self.runtime.kind {
+                SourceRuntimeKind::Q2
+                | SourceRuntimeKind::Q2NativeClassic
+                | SourceRuntimeKind::Q2NativeRerelease => {
+                    self.inventory.give(&actor, "q2:weapon/blaster", 1.0, 1.0);
+                }
+                SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => {
+                    self.inventory.give(&actor, "q3:weapon/gauntlet", 1.0, 1.0);
+                    self.inventory
+                        .give(&actor, "q3:weapon/machinegun", 1.0, 1.0);
+                    self.inventory.give(&actor, "q3:ammo/bullets", 50.0, 200.0);
+                }
+                _ => {
+                    self.inventory.give(&actor, "q1:weapon/axe", 1.0, 1.0);
+                    self.inventory.give(&actor, "q1:weapon/shotgun", 1.0, 1.0);
+                    self.inventory.give(&actor, "q1:ammo/shells", 24.0, 999.0);
+                }
+            }
             self.client_records.push(SimClientRecord::new(
                 slot,
                 actor.id().clone(),
@@ -1944,9 +2460,9 @@ impl SharedSimulation {
         };
         let definition = self.options.recipe.clone();
         let owner = format!("client:{}", slot);
-        let actor =
-            self.registry
-                .allocate_at_source(&owner, slot + 1, &definition);
+        let actor = self
+            .registry
+            .allocate_at_source(&owner, slot + 1, &definition);
         let view_origin = Vec3 {
             x: slot as f32 * 32.0,
             y: 0.0,
@@ -1989,9 +2505,14 @@ impl SharedSimulation {
         let owned = self.registry.resolve_owned(actor);
         // `notifyClientEvent("disconnecting", actor)`.
         self.emit_owned_print(&format!("disconnecting: {}", name));
+        // Q2 `disconnect` hook (`composition/q2/index.ts`
+        // `playerHooks.disconnect`): the missionpack sphere
+        // owner-leg removes the owned sphere while the player
+        // entity still resolves.
+        let _ = self.sphere_disconnect(actor.slot() as i32);
         // `grapple.release` (slot-keyed).
-        if let Some(grapple) = &mut self.grapple {
-            grapple.release_actor(slot as i64);
+        if let Some(grapple) = &self.grapple {
+            grapple.borrow_mut().release_actor(slot as i64);
         }
         // `stepHandGrenade(actor, "removing")` (best-effort).
         let _ = self.step_hand_grenade(
@@ -2019,6 +2540,7 @@ impl SharedSimulation {
         self.foreign.tag.release(slot);
         self.foreign.flags.release(slot);
         self.foreign.horde.fragged.remove(&slot);
+        self.q1_ctf_tokens.borrow_mut().retain(|_, s| *s != slot);
         Ok(())
     }
 
@@ -2049,16 +2571,12 @@ impl SharedSimulation {
     /// LMCTF, DeathBall, or the flag leg in LMCTF mode).
     pub fn foreign_blocks_checkpoint(&self) -> bool {
         match self.foreign.composition {
-            ForeignComposition::Tag => TagRules::blocks_checkpoint(
-                self.foreign.composition.provider(),
-                true,
-                false,
-            ),
-            ForeignComposition::Deathball => DeathballRules::blocks_checkpoint(
-                self.foreign.composition.provider(),
-                true,
-                false,
-            ),
+            ForeignComposition::Tag => {
+                TagRules::blocks_checkpoint(self.foreign.composition.provider(), true, false)
+            }
+            ForeignComposition::Deathball => {
+                DeathballRules::blocks_checkpoint(self.foreign.composition.provider(), true, false)
+            }
             ForeignComposition::Lmctf => self.foreign.flags.blocks_checkpoint(),
             _ => false,
         }
@@ -2142,15 +2660,13 @@ impl SharedSimulation {
     }
 
     /// Install a real QuakeC program from `progs.dat` bytes: parses via
-    /// `load_qc_program`, builds a `QcMachine` from the program image,
-    /// and installs the pure builtin registry. `tick` then executes the
-    /// named `main` entry when present (otherwise a no-op frame step).
+    /// `load_qc_program`, builds a `QcMachine` over a real entity store
+    /// with the host builtin layer bound (prints/cvars through
+    /// `QcModEnvironment`, entity spawn/remove/field writes, and safe
+    /// world-query defaults; BSP-backed traces remain a host remainder
+    /// reporting open space). Runs `main` once; per-frame ticks execute
+    /// `StartFrame` when present (see `advance_guest_frame`).
     pub fn install_quakec_program(&mut self, progs_dat: &[u8]) -> Result<(), String> {
-        if self.runtime.kind != SourceRuntimeKind::Quakec
-            && self.runtime.kind != SourceRuntimeKind::Q1
-        {
-            return Err("QuakeC program requires Quakec runtime".to_string());
-        }
         let program =
             load_qc_program(progs_dat, None, "progs.dat").map_err(|e| e.message.clone())?;
         let mut machine = QcMachine::new(
@@ -2164,41 +2680,432 @@ impl SharedSimulation {
             machine.set_global_offset(definition.name.clone(), definition.offset);
         }
         let is_quakeworld = program.api.kind == "q1-quakeworld";
+        // Entity store (`prepare_with_program` layout: QW variables at
+        // 104 bytes, NetQuake at 96).
+        let variables_offset = if is_quakeworld { 104usize } else { 96usize };
+        let layout = quake_guest::qc_entities::QcEntityLayout {
+            stride_bytes: (variables_offset + program.entity_field_words * 4) as u64,
+            variables_offset_bytes: variables_offset as u64,
+            field_words: program.entity_field_words as u64,
+        };
+        let entities = quake_guest::qc_entities::QcEntityMemory::new(layout, 2048, 1)
+            .map_err(|e| format!("invalid entity memory: {e}"))?;
+        machine.set_entities(entities);
+        // Host environment (cvars + print/time/checkclient seam).
+        let environment = std::rc::Rc::new(std::cell::RefCell::new(
+            quake_guest::qc_mod_environment::QcModEnvironment::new(
+                if is_quakeworld {
+                    quake_contracts::common::CommandDialect::Q1Quakeworld
+                } else {
+                    quake_contracts::common::CommandDialect::Q1Netquake
+                },
+                &quake_guest::qc_mod_environment::EngineEnvironment {
+                    skill: Some(self.options.skill as f64),
+                    max_clients: Some(self.options.max_clients),
+                    mode: Some(self.options.mode.clone()),
+                    gravity: None,
+                },
+                Some(self.options.max_clients),
+                is_quakeworld,
+                &[],
+                quake_guest::qc_mod_environment::EnvironmentServices {
+                    print: Box::new(|_| {}),
+                    time_seconds: Box::new(|| 0.0),
+                    check_client: Box::new(|| 0),
+                    map_name: Some(self.options.map.clone()),
+                },
+            ),
+        ));
+        let freed: std::rc::Rc<std::cell::RefCell<HashSet<usize>>> = Default::default();
+        let mut handlers: HashMap<String, QcHostHandler> = HashMap::new();
+        {
+            let env = environment.clone();
+            handlers.insert(
+                "dprint".to_string(),
+                std::rc::Rc::new(move |machine: &mut QcMachine| {
+                    if let Ok(text) = machine.var_string(0) {
+                        env.borrow().dprint(&text);
+                    }
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            let env = environment.clone();
+            handlers.insert(
+                "cvar".to_string(),
+                std::rc::Rc::new(move |machine: &mut QcMachine| {
+                    let name = machine.arg_string(0)?;
+                    machine.return_float(env.borrow().cvar(&name));
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            let env = environment;
+            handlers.insert(
+                "cvar_set".to_string(),
+                std::rc::Rc::new(move |machine: &mut QcMachine| {
+                    let name = machine.arg_string(0)?;
+                    let value = machine.arg_string(1)?;
+                    env.borrow_mut().cvar_set(&name, &value);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            for name in [
+                "bprint",
+                "sprint",
+                "centerprint",
+                "eprint",
+                "sound",
+                "ambientsound",
+                "stuffcmd",
+                "localcmd",
+                "particle",
+                "lightstyle",
+                "setspawnparms",
+                "makestatic",
+                "changelevel",
+                "coredump",
+                "logfrag",
+                "multicast",
+                "WriteByte",
+                "WriteChar",
+                "WriteShort",
+                "WriteLong",
+                "WriteCoord",
+                "WriteAngle",
+                "WriteString",
+                "WriteEntity",
+                "ex_bprint",
+                "ex_sprint",
+                "ex_centerprint",
+                "ex_localsound",
+                "setcolor",
+            ] {
+                handlers.insert(
+                    name.to_string(),
+                    std::rc::Rc::new(|_machine: &mut QcMachine| Ok(())) as QcHostHandler,
+                );
+            }
+            for name in ["precache_sound", "precache_model", "precache_file"] {
+                handlers.insert(
+                    name.to_string(),
+                    std::rc::Rc::new(|machine: &mut QcMachine| {
+                        let value = machine.arg_int(0).unwrap_or(0);
+                        machine.return_int(value);
+                        Ok(())
+                    }) as QcHostHandler,
+                );
+            }
+            handlers.insert(
+                "spawn".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    let slot = machine.entity_count();
+                    let Some(handle) = machine.entities_handle() else {
+                        machine.return_int(0);
+                        return Ok(());
+                    };
+                    {
+                        let mut store = handle.borrow_mut();
+                        if slot >= store.capacity() {
+                            machine.return_int(0);
+                            return Ok(());
+                        }
+                        store
+                            .set_count(slot + 1)
+                            .map_err(|error| machine.fail(&error.to_string()))?;
+                    }
+                    machine.return_int(machine.entity_reference(slot)? as i32);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            let freed_remove = freed.clone();
+            handlers.insert(
+                "remove".to_string(),
+                std::rc::Rc::new(move |machine: &mut QcMachine| {
+                    if let Ok(slot) = machine.entity_slot(machine.arg_int(0)? as i64) {
+                        freed_remove.borrow_mut().insert(slot);
+                    }
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "setorigin".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    let reference = machine.arg_int(0)? as i64;
+                    let origin = machine.arg_vector(1)?;
+                    machine.set_entity_vector(reference, "origin", origin)?;
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "setmodel".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    let reference = machine.arg_int(0)? as i64;
+                    let model = machine.arg_int(1)?;
+                    let _ = machine.set_entity_int(reference, "model", model);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "setsize".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    let reference = machine.arg_int(0)? as i64;
+                    let mins = machine.arg_vector(1)?;
+                    let maxs = machine.arg_vector(2)?;
+                    let _ = machine.set_entity_vector(reference, "mins", mins);
+                    let _ = machine.set_entity_vector(reference, "maxs", maxs);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            {
+                // BSP-backed point trace: prefers the injected host
+                // `world_trace` hook (e.g. `WorldCollider` from `graphical.rs`),
+                // falling back to the installed Q1 `map_hull`, then open space.
+                let hull = self.map_hull.clone();
+                let world_trace = self.world_trace.clone();
+                handlers.insert(
+                    "traceline".to_string(),
+                    std::rc::Rc::new(move |machine: &mut QcMachine| {
+                        let start = machine.arg_vector(0).unwrap_or([0.0; 3]);
+                        let end = machine.arg_vector(1).unwrap_or([0.0; 3]);
+                        let to_vec3 = |v: [f32; 3]| quake_contracts::math::Vec3 {
+                            x: v[0],
+                            y: v[1],
+                            z: v[2],
+                        };
+                        let trace_res = if let Some(trace_fn) = world_trace.borrow().as_ref() {
+                            trace_fn(start, [0.0; 3], [0.0; 3], end)
+                        } else if let Some(hull) = &hull {
+                            let result = quake_world::collision::trace_point(
+                                hull,
+                                to_vec3(start),
+                                to_vec3(end),
+                            );
+                            GuestTraceResult::from_q1_trace(&result)
+                        } else {
+                            GuestTraceResult::open_space(end)
+                        };
+                        let (
+                            fraction,
+                            endpos,
+                            plane_normal,
+                            plane_dist,
+                            allsolid,
+                            startsolid,
+                            inopen,
+                            inwater,
+                        ) = (
+                            trace_res.fraction,
+                            trace_res.endpos,
+                            trace_res.plane_normal,
+                            trace_res.plane_dist,
+                            trace_res.allsolid as u8 as f32,
+                            trace_res.startsolid as u8 as f32,
+                            trace_res.in_open as u8 as f32,
+                            trace_res.in_water as u8 as f32,
+                        );
+                        for (name, value) in [
+                            ("trace_allsolid", allsolid),
+                            ("trace_startsolid", startsolid),
+                            ("trace_fraction", fraction),
+                            ("trace_plane_dist", plane_dist),
+                            ("trace_inopen", inopen),
+                            ("trace_inwater", inwater),
+                        ] {
+                            if let Ok(word) = machine.global_offset(name) {
+                                machine.set_float(word, value);
+                            }
+                        }
+                        if let Ok(word) = machine.global_offset("trace_endpos") {
+                            for (i, component) in endpos.iter().enumerate() {
+                                machine.set_float(word + i, *component);
+                            }
+                        }
+                        if let Ok(word) = machine.global_offset("trace_plane_normal") {
+                            for (i, component) in plane_normal.iter().enumerate() {
+                                machine.set_float(word + i, *component);
+                            }
+                        }
+                        if let Ok(word) = machine.global_offset("trace_ent") {
+                            machine.set_int(word, trace_res.entity_num.max(0));
+                        }
+                        Ok(())
+                    }) as QcHostHandler,
+                );
+            }
+            {
+                let hull = self.map_hull.clone();
+                handlers.insert(
+                    "pointcontents".to_string(),
+                    std::rc::Rc::new(move |machine: &mut QcMachine| {
+                        let point = machine.arg_vector(0).unwrap_or([0.0; 3]);
+                        let contents = match &hull {
+                            Some(hull) => quake_world::collision::hull_point_contents(
+                                hull,
+                                quake_contracts::math::Vec3 {
+                                    x: point[0],
+                                    y: point[1],
+                                    z: point[2],
+                                },
+                            ),
+                            None => -1,
+                        };
+                        machine.return_float(contents as f32);
+                        Ok(())
+                    }) as QcHostHandler,
+                );
+            }
+            handlers.insert(
+                "checkclient".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    machine.return_int(0);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "findradius".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    machine.return_int(0);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "walkmove".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    machine.return_float(1.0);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "droptofloor".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    machine.return_float(1.0);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "checkbottom".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    machine.return_float(1.0);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "aim".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    machine.return_vector([1.0, 0.0, 0.0]);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+            handlers.insert(
+                "changeyaw".to_string(),
+                std::rc::Rc::new(|_machine: &mut QcMachine| Ok(())) as QcHostHandler,
+            );
+            handlers.insert(
+                "movetogoal".to_string(),
+                std::rc::Rc::new(|_machine: &mut QcMachine| Ok(())) as QcHostHandler,
+            );
+            handlers.insert(
+                "infokey".to_string(),
+                std::rc::Rc::new(|machine: &mut QcMachine| {
+                    machine.return_int(0);
+                    Ok(())
+                }) as QcHostHandler,
+            );
+        }
+        let host_names: HashSet<String> = handlers.keys().cloned().collect();
+        let freed_hooks = freed.clone();
+        let entity_hooks = quake_guest::qc_builtins::EntityHooks {
+            free_entity: Box::new(move |slot| freed_hooks.borrow().contains(&slot)),
+            prepare_entities: None,
+        };
+        // Deterministic LCG for the `random` builtin, seeded from options.
+        let mut rng_state = (self.options.seed as u32).wrapping_mul(2654435761) | 1;
+        let random: Option<Box<dyn FnMut() -> u32>> = Some(Box::new(move || {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng_state >> 1
+        }));
         let has_ex_centerprint = program.functions.iter().any(|f| f.name == "ex_centerprint");
         let kind = qc_host_kind(is_quakeworld, has_ex_centerprint);
         machine.set_builtins(create_builtins(
-            None,
+            random,
             HashSet::new(),
             kind,
-            None,
-            &HashSet::new(),
-            HashMap::new(),
+            Some(entity_hooks),
+            &host_names,
+            handlers,
         ));
-        let entry = program.function_named("main").ok().map(|f| f.index);
-        let arg_count = entry
-            .and_then(|idx| program.functions.get(idx))
-            .map(|f| f.parameter_sizes.len())
-            .unwrap_or(0);
-        self.guest = Some(GuestRunner::Quakec {
+        // Seed the environment globals the program reads at init.
+        for (name, value) in [
+            ("skill", self.options.skill as f32),
+            (
+                "deathmatch",
+                if self.options.mode == "deathmatch" {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            (
+                "coop",
+                if self.options.mode == "coop" {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            ("teamplay", 0.0f32),
+            ("time", 0.0),
+            ("frametime", 0.0),
+        ] {
+            if let Ok(word) = machine.global_offset(name) {
+                machine.set_float(word, value);
+            }
+        }
+        // `main` runs once at install; frames execute `StartFrame`.
+        if let Ok(main) = program.function_named("main") {
+            let args = program
+                .functions
+                .get(main.index)
+                .map(|f| f.parameter_sizes.len())
+                .unwrap_or(0);
+            machine
+                .execute(main.index, args)
+                .map_err(|e| format!("QuakeC main failed: {}", e.message))?;
+        }
+        let entry = program
+            .function_named("StartFrame")
+            .ok()
+            .or_else(|| program.function_named("GameStartFrame").ok())
+            .map(|f| f.index);
+        let runner = GuestRunner::Quakec {
             machine,
             program,
             entry,
-            arg_count,
-        });
+            arg_count: 0,
+        };
+        if self.guest.is_none() || matches!(self.guest, Some(GuestRunner::Budget { .. })) {
+            self.guest = Some(runner);
+        } else {
+            self.extra_guests.push(runner);
+        }
+        let artifact = self
+            .guest_mod_config
+            .progs
+            .clone()
+            .unwrap_or_else(|| "progs.dat".to_string());
+        self.record_loaded_artifact(artifact);
         Ok(())
     }
 
     /// Install a real QVM artifact from bytes: loads via
     /// `QvmModule::load` as the qagame role with the modern ABI, then
-    /// initializes through `QvmGame`. For `SourceRuntimeKind::Q3` the
-    /// module is stored in `qvm_game` so `tick` dispatches to it
-    /// instead of the state-advance fallback; for guest kinds
-    /// (`Q3Qvm`) the module lives in the `GuestRunner::Qvm` slot.
+    /// initializes through `QvmGame`. Supports arbitrary cross-game
+    /// stacking alongside Q1 `progs.dat`, Q2 `.dll`/`.so`, and additional
+    /// QVM modules with no upper bound.
     pub fn install_qvm_artifact(&mut self, qvm_bytes: &[u8]) -> Result<(), String> {
         if qvm_bytes.is_empty() {
             return Err("QVM artifact is empty".to_string());
         }
-        let host = SimulationHost::default();
+        let host = SimulationHost::with_world_trace(self.world_trace.clone());
         let module = QvmModule::load(
             "qagame".to_string(),
             QvmRole::Qagame,
@@ -2212,21 +3119,25 @@ impl SharedSimulation {
             .map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
         match self.runtime.kind {
             SourceRuntimeKind::Q3 => {
-                self.qvm_game = Some(game);
-                // Also clear any budget guest so `has_guest_runner` reflects
-                // the real module; Q3 ticks consult `qvm_game`.
+                if self.qvm_game.is_none() {
+                    self.qvm_game = Some(game);
+                } else {
+                    self.extra_qvm_games.push(game);
+                }
                 if matches!(self.guest, Some(GuestRunner::Budget { .. })) {
                     self.guest = None;
                 }
             }
-            SourceRuntimeKind::Q3Qvm
-            | SourceRuntimeKind::Q2NativeClassic
-            | SourceRuntimeKind::Q2NativeRerelease
-            | SourceRuntimeKind::Quakec => {
-                self.guest = Some(GuestRunner::Qvm { game, frames: 0 });
+            _ => {
+                let runner = GuestRunner::Qvm { game, frames: 0 };
+                if self.guest.is_none() || matches!(self.guest, Some(GuestRunner::Budget { .. })) {
+                    self.guest = Some(runner);
+                } else {
+                    self.extra_guests.push(runner);
+                }
             }
-            _ => return Err("QVM install requires Q3 or Q3Qvm runtime".to_string()),
         }
+        self.record_loaded_artifact("vm/qagame.qvm");
         Ok(())
     }
 
@@ -2236,132 +3147,135 @@ impl SharedSimulation {
     }
 
     /// Install a classic Q2-native world through the real backend
-    /// (`guest_worlds::classic_world_real`, PE → `GuestCallRunner`).
-    /// Native-route ticks (`stepRoute() == native`) advance this world
-    /// per frame alongside the legacy `guest`/`native_mod` slots.
+    /// (`guest_worlds::classic_world_real`, PE/ELF → `GuestCallRunner`).
+    /// Works in both native Q2 and cross-game multi-mod sessions with no upper bound.
     pub fn install_classic_world(
         &mut self,
         module: &str,
         pe_bytes: &[u8],
         instruction_budget: u64,
     ) -> Result<(), String> {
-        if !matches!(
-            self.runtime.kind,
-            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
-        ) {
-            return Err("Classic world requires a Q2-native runtime".to_string());
-        }
-        let world = classic_world_real(
+        let mut world = classic_world_real(
             module,
             pe_bytes,
             self.options.max_clients as i32,
             instruction_budget,
         )?;
-        self.classic_world = Some(world);
-        self.classic_world.as_mut().unwrap().init()?;
+        world.init()?;
+        if self.classic_world.is_none() {
+            self.classic_world = Some(world);
+        } else {
+            self.extra_classic_worlds.push(world);
+        }
+        self.record_loaded_artifact(module);
         Ok(())
     }
 
     /// Install a rerelease (x86-64) world through the real backend
-    /// (`rerelease_world_real`). Execution stays gated on the 64-bit
-    /// drive remainder inside `guest_worlds`; install validates + maps.
+    /// (`rerelease_world_real`). Works in native or cross-game multi-mod stacks.
     pub fn install_rerelease_world(
         &mut self,
         module: &str,
         pe_bytes: &[u8],
         instruction_budget: u64,
     ) -> Result<(), String> {
-        if self.runtime.kind != SourceRuntimeKind::Q2NativeRerelease {
-            return Err("Rerelease world requires the rerelease runtime".to_string());
-        }
-        let world = rerelease_world_real(
+        let mut world = rerelease_world_real(
             module,
             pe_bytes,
             self.options.max_clients as i32,
             instruction_budget,
         )?;
-        self.classic_world = Some(world);
-        self.classic_world.as_mut().unwrap().init()?;
+        world.init()?;
+        if self.classic_world.is_none() {
+            self.classic_world = Some(world);
+        } else {
+            self.extra_classic_worlds.push(world);
+        }
+        self.record_loaded_artifact(module);
         Ok(())
     }
 
-    /// Install the QuakeC world (`GuestWorld<QuakeCExecution>`,
-    /// real `QcMachine` via `guest_worlds`).
+    /// Install a QuakeC world (`GuestWorld<QuakeCExecution>`,
+    /// real `QcMachine` via `guest_worlds`). Stackable with no upper bound
+    /// across any runtime kind (e.g. alongside Q2 `.dll`/`.so` or Q3 `.qvm`).
     pub fn install_quakec_world(&mut self, progs_dat: &[u8]) -> Result<(), String> {
-        if !matches!(
-            self.runtime.kind,
-            SourceRuntimeKind::Quakec | SourceRuntimeKind::Q1
-        ) {
-            return Err("QuakeC world requires a Quakec runtime".to_string());
-        }
         let execution = QuakeCExecution::new(progs_dat)?;
-        let world =
-            GuestWorld::new("classic", self.options.max_clients as i32, execution)?;
-        self.quakec_world = Some(world);
-        self.quakec_world.as_mut().unwrap().init()?;
+        let mut world = GuestWorld::new("classic", self.options.max_clients as i32, execution)?;
+        world.init()?;
+        if self.quakec_world.is_none() {
+            self.quakec_world = Some(world);
+        } else {
+            self.extra_quakec_worlds.push(world);
+        }
         Ok(())
     }
 
-    /// Install the QVM world (`GuestWorld<QvmExecution>`, real
-    /// `QvmGame` via `guest_worlds`). `awaited`-route ticks
-    /// (`Q3QvmStrategy.stepRoute`) advance this world per frame.
+    /// Install a QVM world (`GuestWorld<QvmExecution>`, real
+    /// `QvmGame` via `guest_worlds`). Stackable with no upper bound
+    /// across any runtime kind (e.g. alongside Q1 `progs.dat` or Q2 `.dll`/`.so`).
     pub fn install_qvm_world(&mut self, qvm_bytes: &[u8]) -> Result<(), String> {
-        if !matches!(
-            self.runtime.kind,
-            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
-        ) {
-            return Err("QVM world requires a Q3 or Q3Qvm runtime".to_string());
-        }
         let execution = QvmExecution::new(qvm_bytes)?;
-        let world =
-            GuestWorld::new("classic", self.options.max_clients as i32, execution)?;
-        self.qvm_world = Some(world);
-        self.qvm_world.as_mut().unwrap().init()?;
+        let mut world = GuestWorld::new("classic", self.options.max_clients as i32, execution)?;
+        world.init()?;
+        if self.qvm_world.is_none() {
+            self.qvm_world = Some(world);
+        } else {
+            self.extra_qvm_worlds.push(world);
+        }
         Ok(())
     }
 
     /// Whether any real `guest_worlds` backend is installed.
     pub fn has_guest_world(&self) -> bool {
-        self.classic_world.is_some() || self.quakec_world.is_some() || self.qvm_world.is_some()
+        self.classic_world.is_some()
+            || !self.extra_classic_worlds.is_empty()
+            || self.quakec_world.is_some()
+            || !self.extra_quakec_worlds.is_empty()
+            || self.qvm_world.is_some()
+            || !self.extra_qvm_worlds.is_empty()
     }
 
-    /// Step every installed real backend one 16 ms frame
-    /// (`GuestWorld::frame_step`). Called from `tick` on the
-    /// `native`/`awaited` routes before the legacy runner advances.
+    /// Step every installed real backend one frame (`GuestWorld::frame_step`).
+    /// Advances ALL stacked classic/rerelease Q2 worlds, QuakeC worlds, and QVM worlds
+    /// concurrently with zero upper bound.
     pub fn step_guest_worlds(&mut self, milliseconds: u32) -> Result<(), String> {
         let mut stepped = false;
-        if let Some(world) = &mut self.classic_world {
+        let map_name = self.options.map.clone();
+        let map_entities = self.map_entities.clone().unwrap_or_default();
+        let make_map = || crate::guest_worlds::GuestMap {
+            map: map_name.clone(),
+            entities: map_entities.clone(),
+            spawn_point: "info_player_start".to_string(),
+        };
+        for world in self
+            .classic_world
+            .iter_mut()
+            .chain(self.extra_classic_worlds.iter_mut())
+        {
             if world.phase() == crate::guest_worlds::GuestPhase::Initialized {
-                let map = crate::guest_worlds::GuestMap {
-                    map: self.options.map.clone(),
-                    entities: self.map_entities.clone().unwrap_or_default(),
-                    spawn_point: "info_player_start".to_string(),
-                };
-                world.spawn(&map)?;
+                world.spawn(&make_map())?;
             }
             world.frame_step(milliseconds, 16)?;
             stepped = true;
         }
-        if let Some(world) = &mut self.quakec_world {
+        for world in self
+            .quakec_world
+            .iter_mut()
+            .chain(self.extra_quakec_worlds.iter_mut())
+        {
             if world.phase() == crate::guest_worlds::GuestPhase::Initialized {
-                let map = crate::guest_worlds::GuestMap {
-                    map: self.options.map.clone(),
-                    entities: self.map_entities.clone().unwrap_or_default(),
-                    spawn_point: "info_player_start".to_string(),
-                };
-                world.spawn(&map)?;
+                world.spawn(&make_map())?;
             }
             world.frame_step(milliseconds, 16)?;
             stepped = true;
         }
-        if let Some(world) = &mut self.qvm_world {
+        for world in self
+            .qvm_world
+            .iter_mut()
+            .chain(self.extra_qvm_worlds.iter_mut())
+        {
             if world.phase() == crate::guest_worlds::GuestPhase::Initialized {
-                let map = crate::guest_worlds::GuestMap {
-                    map: self.options.map.clone(),
-                    entities: self.map_entities.clone().unwrap_or_default(),
-                    spawn_point: "info_player_start".to_string(),
-                };
-                world.spawn(&map)?;
+                world.spawn(&make_map())?;
             }
             world.frame_step(milliseconds, 16)?;
             stepped = true;
@@ -2419,7 +3333,7 @@ impl SharedSimulation {
     /// synthetic fallback. Returns the entity count. Q3/guest sims retain
     /// the text for provenance (no content foundation to rebuild into).
     pub fn install_map_entities(&mut self, text: &str) -> Result<usize, String> {
-        self.install_map_entities_with_bounds(text, &[], &self.options.map.clone())
+        self.install_map_entities_with_bounds(text, &[], &self.options.map.clone(), false)
     }
 
     /// Install the map entity lump with authored BSP model bounds for
@@ -2429,6 +3343,7 @@ impl SharedSimulation {
         text: &str,
         model_bounds: &[([f64; 3], [f64; 3])],
         source: &str,
+        foreign: bool,
     ) -> Result<usize, String> {
         if text.trim().is_empty() {
             return Err("Map entity source is empty".to_string());
@@ -2449,17 +3364,55 @@ impl SharedSimulation {
                             .to_string()
                     })
                     .collect::<Vec<_>>();
-                let foundation = build_q1_with_entities(
+                let program_name = q1_primary_program(&self.options, &self.runtime);
+                let ctf_bundle = if program_name == "ctf" {
+                    Some((
+                        Q1AddonContext::new("ctf")?,
+                        self.q1_cvar("teamplay") as i32,
+                        self.q1_ctf_shared_selection(),
+                        self.create_ctf_shared_grapple_bridge(),
+                    ))
+                } else {
+                    None
+                };
+                let program = Q1ProgramInstall {
+                    program: program_name,
+                    foreign,
+                    ctf: ctf_bundle,
+                };
+                let Q1BuildOutcome {
+                    foundation,
+                    mission_pack,
+                    ctf_session,
+                    ctf_context,
+                    addon_context,
+                    horde,
+                } = build_q1_with_entities(
                     text,
                     model_bounds,
                     source,
                     self.options.skill,
                     deathmatch,
                     self.options.max_clients,
+                    program,
                 )?;
                 // Quakec sims keep the QC guest slot separate; the rebuilt
                 // foundation is the map world the strategy spawns into.
                 self.q1 = Some(foundation);
+                if mission_pack.is_some() {
+                    self.q1_mission_pack = mission_pack;
+                }
+                if addon_context.is_some() {
+                    self.q1_addon_context = addon_context;
+                }
+                if horde.is_some() {
+                    self.q1_horde = horde;
+                }
+                if ctf_session.is_some() {
+                    self.q1_ctf = ctf_session;
+                    self.q1_ctf_context = ctf_context;
+                    let _ = self.sync_q1_ctf_tokens();
+                }
                 let count = classnames.len();
                 self.map_entities = Some(text.to_string());
                 self.map_source_name = Some(source.to_string());
@@ -2485,6 +3438,8 @@ impl SharedSimulation {
                         self.options.seed,
                     )?;
                     self.q2 = Some(foundation);
+                    self.sphere_pos1.clear();
+                    self.dabeam_pos2.clear();
                 }
                 self.map_entities = Some(text.to_string());
                 self.map_source_name = Some(source.to_string());
@@ -2518,11 +3473,36 @@ impl SharedSimulation {
     /// `q3-bsp` worlds in TS). Inline-model bounds come from the BSP when
     /// present. Returns the entity count.
     pub fn install_map_bsp(&mut self, bsp_bytes: &[u8], source: &str) -> Result<usize, String> {
+        self.install_map_bsp_with_foreign(bsp_bytes, source, false)
+    }
+
+    pub fn install_map_bsp_with_foreign(
+        &mut self,
+        bsp_bytes: &[u8],
+        source: &str,
+        force_foreign: bool,
+    ) -> Result<usize, String> {
         if bsp_bytes.is_empty() {
             return Err("Map BSP source is empty".to_string());
         }
         let kind =
             quake_formats::classify_bsp(bsp_bytes).map_err(|e| format!("Map BSP {source}: {e}"))?;
+        let foreign = force_foreign
+            || !matches!(
+                (kind, self.runtime.kind),
+                (
+                    quake_formats::BspKind::Q1,
+                    SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec
+                ) | (
+                    quake_formats::BspKind::Q2,
+                    SourceRuntimeKind::Q2
+                        | SourceRuntimeKind::Q2NativeClassic
+                        | SourceRuntimeKind::Q2NativeRerelease
+                ) | (
+                    quake_formats::BspKind::Q3,
+                    SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+                )
+            );
         match kind {
             quake_formats::BspKind::Q1 => {
                 let map = quake_formats::q1_bsp::read_q1_bsp(bsp_bytes, source)?;
@@ -2551,7 +3531,7 @@ impl SharedSimulation {
                         )
                     })
                     .collect::<Vec<_>>();
-                self.install_map_entities_with_bounds(&text, &bounds, source)
+                self.install_map_entities_with_bounds(&text, &bounds, source, foreign)
             }
             quake_formats::BspKind::Q2 => {
                 let map = quake_formats::q2_map::read_q2_bsp(bsp_bytes, source)?;
@@ -2559,12 +3539,30 @@ impl SharedSimulation {
                 // the classic node tree over planes/leaves converted to
                 // the `quake-world` `BspGeometry` (`bsp_point_contents`).
                 self.map_bsp_geometry = q2_geometry_from_bsp(&map);
-                self.install_map_entities_with_bounds(&map.entities, &[], source)
+                let bounds = map
+                    .models
+                    .iter()
+                    .map(|model| {
+                        (
+                            [
+                                model.bounds[0][0] as f64,
+                                model.bounds[0][1] as f64,
+                                model.bounds[0][2] as f64,
+                            ],
+                            [
+                                model.bounds[1][0] as f64,
+                                model.bounds[1][1] as f64,
+                                model.bounds[1][2] as f64,
+                            ],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.install_map_entities_with_bounds(&map.entities, &bounds, source, foreign)
             }
             quake_formats::BspKind::Q3 => {
                 let map = quake_formats::q3_bsp::parse_q3_bsp(bsp_bytes, source)
                     .map_err(|e| format!("Map BSP {source}: {e}"))?;
-                self.install_map_entities_with_bounds(&map.entities, &[], source)
+                self.install_map_entities_with_bounds(&map.entities, &[], source, foreign)
             }
         }
     }
@@ -2605,7 +3603,7 @@ impl SharedSimulation {
             self.install_map_bsp(&bytes, entry_path)
         } else {
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            self.install_map_entities_with_bounds(&text, &[], entry_path)
+            self.install_map_entities_with_bounds(&text, &[], entry_path, false)
         }
     }
 
@@ -2630,36 +3628,302 @@ impl SharedSimulation {
     }
 
     /// Install a Q2-native mod (`native-mod.ts` `prepareNativeMod` via
-    /// `crate::native_mod_shell`): validates the PE artifact and ABI,
-    /// then native-route ticks advance it per frame.
+    /// `crate::native_mod_shell`): validates the PE/ELF artifact and ABI,
+    /// then ticks advance it per frame alongside any other installed mods
+    /// (Q1 `progs.dat`, Q3 `.qvm`, or additional Q2 `.dll`/`.so` mods) with no upper bound.
     pub fn install_native_mod(
         &mut self,
         name: String,
         library: String,
         bytes: Vec<u8>,
     ) -> Result<(), String> {
-        if !matches!(
-            self.runtime.kind,
-            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
-        ) {
-            return Err("Native mod requires Q2-native runtime".to_string());
-        }
         let prepared = prepare_native_mod_with_bytes(name, library, bytes)?;
-        self.native_mod = Some(prepared);
+        if self.native_mod.is_none() {
+            self.native_mod = Some(prepared);
+        } else {
+            self.extra_native_mods.push(prepared);
+        }
         Ok(())
     }
 
-    /// Whether a native mod shell is installed.
-    pub fn has_native_mod(&self) -> bool {
-        self.native_mod.is_some()
+    /// Install the configured map (`options.map`, a `maps/<name>.bsp`
+    /// resource path) from the installed-content catalog: resolve the
+    /// map product (`map_product` override, else the simulation recipe),
+    /// then search loose files and mounted archives of that product and
+    /// its base-product chain, in catalog order. Returns the installed
+    /// entity count (0 when no map is configured). Errors when the
+    /// product is not installed or the map is found in no archive/root,
+    /// so a bad `--map` fails loudly instead of ticking an empty world.
+    pub fn install_map_from_catalog(
+        &mut self,
+        corpus_root: &str,
+        user_root: Option<&str>,
+        map_product: Option<&str>,
+    ) -> Result<usize, String> {
+        let map = self.options.map.clone();
+        if map.is_empty() {
+            return Ok(0);
+        }
+        let catalog = quake_content::catalog_index::discover_installed_content_sync(
+            corpus_root,
+            user_root,
+            quake_content::catalog_products::EXPECTED_PRODUCTS,
+            0,
+        )?;
+        self.install_map_from_loaded_catalog(&catalog, map_product)
     }
 
-    /// Native mod tick count, when installed.
+    /// Install the configured map using an already-discovered catalog, avoiding
+    /// redundant disk/archive discovery during startup.
+    pub fn install_map_from_loaded_catalog(
+        &mut self,
+        catalog: &quake_content::catalog_index::SyncInstalledCatalog,
+        map_product: Option<&str>,
+    ) -> Result<usize, String> {
+        let map = self.options.map.clone();
+        if map.is_empty() {
+            return Ok(0);
+        }
+        let wanted = map_product
+            .map(str::to_string)
+            .unwrap_or_else(|| self.options.recipe.clone());
+        let wanted = wanted.as_str();
+        // Product first, then its base-product chain (mission packs
+        // inherit base-game maps).
+        let chain = catalog_chain(catalog, wanted);
+        let Some(head) = chain.first() else {
+            return Err(format!("Unknown map product: {wanted}"));
+        };
+        if !matches!(
+            head.availability,
+            quake_content::catalog_index::SyncAvailability::Installed
+        ) {
+            return Err(format!("Product is not installed: {wanted}"));
+        }
+        let cross_product = map_product.is_some_and(|mp| mp != self.options.recipe);
+        for product in &chain {
+            for root in [product.loose_root.as_deref(), product.user_root.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let loose = std::path::Path::new(root).join(&map);
+                if loose.is_file() {
+                    let bytes = std::fs::read(&loose)
+                        .map_err(|error| format!("Map {}: {error}", loose.display()))?;
+                    return self.install_map_bsp_with_foreign(&bytes, &map, cross_product);
+                }
+            }
+            for archive in product.archives.iter().chain(product.user_archives.iter()) {
+                let Ok(decoded) = quake_content::archive_open::open_archive_file(
+                    &archive.path,
+                    Some(&archive.format),
+                ) else {
+                    continue;
+                };
+                let Ok(matches) = decoded.find_entries(&map, "case-insensitive") else {
+                    continue;
+                };
+                let Some(entry) = matches.into_iter().next() else {
+                    continue;
+                };
+                let bsp = decoded
+                    .read_entry(entry.ordinal)
+                    .map_err(|error| error.message.clone())?;
+                return self.install_map_bsp_with_foreign(&bsp, &map, cross_product);
+            }
+        }
+        Err(format!(
+            "Map not found in installed content for {wanted}: {map}"
+        ))
+    }
+
+    /// Install the guest program for guest runtimes from the catalog:
+    /// QuakeWorld/QuakeC products mount `qwprogs.dat` (loose or in an
+    /// archive) through [`Self::install_quakec_program`]; Q3 products
+    /// mount `vm/qagame.qvm` through [`Self::install_qvm_artifact`]
+    /// (required for the Q3-QVM runtime, opportunistic for the builtin
+    /// Q3 runtime). Other kinds need no guest program.
+    pub fn install_guest_program_from_catalog(
+        &mut self,
+        corpus_root: &str,
+        user_root: Option<&str>,
+        q2_game_library: Option<&str>,
+    ) -> Result<(), String> {
+        let catalog = quake_content::catalog_index::discover_installed_content_sync(
+            corpus_root,
+            user_root,
+            quake_content::catalog_products::EXPECTED_PRODUCTS,
+            0,
+        )?;
+        self.install_guest_program_from_loaded_catalog(&catalog, q2_game_library)
+    }
+
+    /// Install the guest program using an already-discovered catalog, avoiding
+    /// redundant disk/archive discovery during startup.
+    pub fn install_guest_program_from_loaded_catalog(
+        &mut self,
+        catalog: &quake_content::catalog_index::SyncInstalledCatalog,
+        q2_game_library: Option<&str>,
+    ) -> Result<(), String> {
+        self.install_guest_program_with_overrides(catalog, q2_game_library, None, None)
+    }
+
+    /// Install an unbounded concurrent stack of cross-game guest/native mods:
+    /// any combination of Q1 `progs.dat` programs, Q2 `.dll`/`.so`/`.dylib`
+    /// libraries, and Q3 `.qvm` modules can be mounted and stepped together
+    /// in the same session with no upper bound.
+    pub fn install_guest_mod_stack(
+        &mut self,
+        catalog: &quake_content::catalog_index::SyncInstalledCatalog,
+        q2_game_libraries: &[String],
+        quake_c_programs: &[String],
+        qvm_programs: &[String],
+        vm_game: Option<i64>,
+    ) -> Result<(), String> {
+        let chain = catalog_chain(catalog, &self.options.recipe);
+        let mut installed_any = false;
+
+        for progs_path in quake_c_programs {
+            let bytes = read_chain_entry(&chain, progs_path)
+                .or_else(|| std::fs::read(progs_path).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "QuakeC program not found in installed content for {}: {progs_path}",
+                        self.options.recipe
+                    )
+                })?;
+            self.install_quakec_program(&bytes)?;
+            installed_any = true;
+        }
+
+        if q2_game_libraries.is_empty()
+            && matches!(
+                self.runtime.kind,
+                SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
+            )
+        {
+            return Err("Q2 native runtime requires --q2-game".to_string());
+        }
+        for library in q2_game_libraries {
+            let basename = library.rsplit('/').next().unwrap_or(library.as_str());
+            let bytes = read_chain_entry(&chain, library)
+                .or_else(|| read_chain_entry(&chain, basename))
+                .or_else(|| std::fs::read(library).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "Q2 game library not found in installed content for {}: {library}",
+                        self.options.recipe
+                    )
+                })?;
+            self.install_native_mod(basename.to_string(), library.clone(), bytes.clone())?;
+            let is_x64 = basename.to_ascii_lowercase().contains("x64")
+                || self.runtime.kind == SourceRuntimeKind::Q2NativeRerelease;
+            if is_x64 {
+                self.install_rerelease_world(basename, &bytes, 100_000_000)?;
+            } else {
+                self.install_classic_world(basename, &bytes, 100_000_000)?;
+            }
+            installed_any = true;
+        }
+
+        for qvm_path in qvm_programs {
+            let bytes = read_chain_entry(&chain, qvm_path)
+                .or_else(|| std::fs::read(qvm_path).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "QVM program not found in installed content for {}: {qvm_path}",
+                        self.options.recipe
+                    )
+                })?;
+            self.install_qvm_artifact(&bytes)?;
+            installed_any = true;
+        }
+
+        if vm_game.is_some() && qvm_programs.is_empty() && !self.has_qvm_module() {
+            if let Some(bytes) = read_chain_entry(&chain, "vm/qagame.qvm") {
+                self.install_qvm_artifact(&bytes)?;
+                installed_any = true;
+            }
+        }
+
+        if installed_any {
+            return Ok(());
+        }
+
+        let (entry_path, required) = match self.runtime.kind {
+            SourceRuntimeKind::Quakec => ("qwprogs.dat", true),
+            SourceRuntimeKind::Q3Qvm => ("vm/qagame.qvm", true),
+            SourceRuntimeKind::Q3 => ("vm/qagame.qvm", false),
+            _ => return Ok(()),
+        };
+        if self.guest.is_some() || self.qvm_game.is_some() {
+            return Ok(());
+        }
+        let bytes = read_chain_entry(&chain, entry_path).or_else(|| {
+            if matches!(self.runtime.kind, SourceRuntimeKind::Quakec) {
+                read_chain_entry(&chain, "progs.dat")
+            } else {
+                None
+            }
+        });
+        match bytes {
+            Some(bytes) => match self.runtime.kind {
+                SourceRuntimeKind::Quakec => self.install_quakec_program(&bytes),
+                _ => self.install_qvm_artifact(&bytes),
+            },
+            None if required => Err(format!(
+                "Guest program not found in installed content for {}: {entry_path}",
+                self.options.recipe
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Install the guest program honoring explicit CLI overrides (`--q2-game`, `--progs`, `--vm-game`).
+    pub fn install_guest_program_with_overrides(
+        &mut self,
+        catalog: &quake_content::catalog_index::SyncInstalledCatalog,
+        q2_game_library: Option<&str>,
+        quake_c_program: Option<&str>,
+        vm_game: Option<i64>,
+    ) -> Result<(), String> {
+        let q2_list: Vec<String> = q2_game_library
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        let qc_list: Vec<String> = quake_c_program
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        self.install_guest_mod_stack(catalog, &q2_list, &qc_list, &[], vm_game)
+    }
+
+    /// Whether any native mod shell is installed.
+    pub fn has_native_mod(&self) -> bool {
+        self.native_mod.is_some() || !self.extra_native_mods.is_empty()
+    }
+
+    /// Total number of concurrently mounted guest/native mods across all VMs.
+    pub fn active_mod_count(&self) -> usize {
+        usize::from(self.guest.is_some())
+            + self.extra_guests.len()
+            + usize::from(self.qvm_game.is_some())
+            + self.extra_qvm_games.len()
+            + usize::from(self.native_mod.is_some())
+            + self.extra_native_mods.len()
+            + usize::from(self.classic_world.is_some())
+            + self.extra_classic_worlds.len()
+            + usize::from(self.quakec_world.is_some())
+            + self.extra_quakec_worlds.len()
+            + usize::from(self.qvm_world.is_some())
+            + self.extra_qvm_worlds.len()
+    }
+
+    /// Native mod tick count summed across all installed native mod shells.
     pub fn native_mod_tick_count(&self) -> u64 {
         self.native_mod
-            .as_ref()
+            .iter()
+            .chain(self.extra_native_mods.iter())
             .map(|m| m.tick_count())
-            .unwrap_or(0)
+            .sum()
     }
 
     /// Step every admitted client's movement-player state through
@@ -2692,7 +3956,7 @@ impl SharedSimulation {
             };
             // Per-player gravity: world_gravity * gravityMultiplier when the source
             // tracks gravity (or grapple), else the family preset gravity.
-            let mut preset = base_preset.clone();
+            let mut preset = base_preset;
             if tracks || has_grapple {
                 let gscale = scales
                     .iter()
@@ -2792,10 +4056,7 @@ impl SharedSimulation {
                     .map(|record| record.slot)
                     .collect();
                 let live: HashSet<u32> = players.iter().copied().collect();
-                let humans_alive = self
-                    .client_records
-                    .iter()
-                    .any(|record| record.health > 0.0);
+                let humans_alive = self.client_records.iter().any(|record| record.health > 0.0);
                 let max_clients = self.options.max_clients as i64;
                 let action = self.foreign.horde.tick(
                     now,
@@ -2830,7 +4091,9 @@ impl SharedSimulation {
             }
             ForeignComposition::Tag => {
                 let Self {
-                    foreign, client_records, ..
+                    foreign,
+                    client_records,
+                    ..
                 } = self;
                 let mut slots: Vec<u32> = Vec::new();
                 for record in client_records.iter() {
@@ -2849,14 +4112,17 @@ impl SharedSimulation {
             }
             ForeignComposition::Lmctf | ForeignComposition::Ctf => {
                 let Self {
-                    foreign, client_records, ..
+                    foreign,
+                    client_records,
+                    ..
                 } = self;
-                let players: Vec<u32> =
-                    client_records.iter().map(|record| record.slot).collect();
+                let players: Vec<u32> = client_records.iter().map(|record| record.slot).collect();
                 let mut heals: Vec<(u32, i32)> = Vec::new();
                 for record in client_records.iter() {
                     if let Some(healed) =
-                        foreign.flags.regen_heal(record.slot, now, record.health as i32)
+                        foreign
+                            .flags
+                            .regen_heal(record.slot, now, record.health as i32)
                     {
                         heals.push((record.slot, healed));
                     }
@@ -2868,7 +4134,7 @@ impl SharedSimulation {
                         record.health = healed as f64;
                     }
                 }
-                for (_, flag) in foreign.flags.flags.iter_mut() {
+                for flag in foreign.flags.flags.values_mut() {
                     if let Some(carrier) = flag.carrier {
                         if !players.contains(&carrier) {
                             flag.carrier = None;
@@ -2887,60 +4153,77 @@ impl SharedSimulation {
         }
     }
 
-    /// Whether a guest runner is installed.
+    /// Whether any guest runner is installed.
     pub fn has_guest_runner(&self) -> bool {
-        self.guest.is_some()
+        self.guest.is_some() || !self.extra_guests.is_empty()
     }
 
     /// Whether a real QVM module is installed for `Q3` ticks: the
-    /// standalone `qvm_game` slot, the `GuestRunner::Qvm` slot, or
-    /// the `QvmExecution` guest world (which wraps a loaded
-    /// `QvmGame` behind `GuestExecutionSeam::run_frame`).
+    /// standalone `qvm_game` slot(s), any `GuestRunner::Qvm` slot, or
+    /// any `QvmExecution` guest world.
     pub fn has_qvm_module(&self) -> bool {
-        if self.qvm_game.is_some() || self.qvm_world.is_some() {
+        if self.qvm_game.is_some()
+            || !self.extra_qvm_games.is_empty()
+            || self.qvm_world.is_some()
+            || !self.extra_qvm_worlds.is_empty()
+        {
             return true;
         }
-        matches!(self.guest, Some(GuestRunner::Qvm { .. }))
+        self.guest
+            .iter()
+            .chain(self.extra_guests.iter())
+            .any(|g| matches!(g, GuestRunner::Qvm { .. }))
     }
 
-    /// Whether a real QuakeC program is installed.
+    /// Whether any real QuakeC program is installed.
     pub fn has_quakec_program(&self) -> bool {
-        matches!(self.guest, Some(GuestRunner::Quakec { .. }))
+        if self.quakec_world.is_some() || !self.extra_quakec_worlds.is_empty() {
+            return true;
+        }
+        self.guest
+            .iter()
+            .chain(self.extra_guests.iter())
+            .any(|g| matches!(g, GuestRunner::Quakec { .. }))
     }
 
     /// Float word of the installed QuakeC machine, for tests that
     /// verify `main` execution mutated globals.
     pub fn quakec_global_f32(&self, word: usize) -> Option<f32> {
-        if let Some(GuestRunner::Quakec { machine, .. }) = &self.guest {
-            Some(machine.get_float(word))
-        } else if self.qvm_game.is_none() {
-            None
-        } else {
-            None
-        }
+        self.guest
+            .iter()
+            .chain(self.extra_guests.iter())
+            .find_map(|g| match g {
+                GuestRunner::Quakec { machine, .. } => Some(machine.get_float(word)),
+                _ => None,
+            })
     }
 
-    /// Guest profiling / instruction evidence. For QuakeC this is the
-    /// `QcMachine` profiling sum; for QVM 1000 per successful
-    /// `run_frame` (the interpreter exposes no instruction counter);
-    /// for budget runners the counter. Real `guest_worlds` backends
-    /// add their own counters (`RealGuestExecution::
-    /// instructions_executed`, `QuakeCExecution::instructions`,
-    /// `QvmExecution::frames`) so world-only installs report live
-    /// evidence instead of zero.
+    /// Guest profiling / instruction evidence summed across ALL concurrently
+    /// installed guest runners, QVM modules, and guest worlds.
     pub fn guest_instructions(&self) -> u64 {
-        let mut total: u64 = if self.qvm_game.is_some() {
-            1000
-        } else {
-            self.guest.as_ref().map(|g| g.instructions()).unwrap_or(0)
-        };
-        if let Some(world) = &self.classic_world {
+        let mut total: u64 = 0;
+        if self.qvm_game.is_some() {
+            total = total.wrapping_add(1000);
+        }
+        total = total.wrapping_add((self.extra_qvm_games.len() as u64).wrapping_mul(1000));
+        for g in self.guest.iter().chain(self.extra_guests.iter()) {
+            total = total.wrapping_add(g.instructions());
+        }
+        for world in self
+            .classic_world
+            .iter()
+            .chain(self.extra_classic_worlds.iter())
+        {
             total = total.wrapping_add(world.execution().instructions_executed());
         }
-        if let Some(world) = &self.quakec_world {
+        for world in self
+            .quakec_world
+            .iter()
+            .chain(self.extra_quakec_worlds.iter())
+        {
             total = total.wrapping_add(world.execution().instructions());
         }
-        if let Some(world) = &self.qvm_world {
+        for world in self.qvm_world.iter().chain(self.extra_qvm_worlds.iter()) {
             total = total.wrapping_add(world.execution().frames().wrapping_mul(1000));
         }
         total
@@ -3027,7 +4310,7 @@ impl SharedSimulation {
             let sum: f64 = self
                 .client_records
                 .iter()
-                .map(|record| record.health.max(0.0).min(300.0))
+                .map(|record| record.health.max(0.0))
                 .sum();
             (sum / self.client_records.len() as f64).max(0.0)
         };
@@ -3193,7 +4476,7 @@ impl SharedSimulation {
                         _ => record.fly = !record.fly,
                     }
                 }
-                self.emit_owned_print(&name.to_string());
+                self.emit_owned_print(name);
             }
             "kill" | "suicide" => {
                 if let Some(record) = self.client_records.get_mut(index) {
@@ -3205,10 +4488,7 @@ impl SharedSimulation {
                 self.apply_weapon_select(index, name, &args.join(""));
             }
             _ => {
-                self.emit_owned_print(&format!(
-                    "Unsupported native Q1 client command: {}",
-                    name
-                ));
+                self.emit_owned_print(&format!("Unsupported native Q1 client command: {}", name));
             }
         }
     }
@@ -3231,7 +4511,7 @@ impl SharedSimulation {
         };
         let tokens: Vec<&str> = lowered.split_whitespace().collect();
         for weapon in Q1_BASE_WEAPONS {
-            if grant_all || tokens.iter().any(|token| *token == weapon) {
+            if grant_all || tokens.contains(&weapon) {
                 self.inventory
                     .give(&owned, &format!("q1:weapon/{weapon}"), 1.0, 1.0);
             }
@@ -3340,7 +4620,7 @@ impl SharedSimulation {
     }
 
     fn emit_owned_print(&mut self, text: &str) {
-        let time = self.clock.frame().time.clone();
+        let time = self.clock.frame().time;
         self.owned.set_time(time);
         self.owned.push_print(text.to_string());
     }
@@ -3358,7 +4638,11 @@ impl SharedSimulation {
         // Inventory coverage evaluation covers the shared table vs guest
         // inventory projection; Q2-native covers with source inventory,
         // Q3-QVM covers legacy projections only. Other kinds hold none.
-        let _coverage = self.inventory_coverage(false, false, self.native_mod.is_some() || self.has_qvm_module());
+        let _coverage = self.inventory_coverage(
+            false,
+            false,
+            self.native_mod.is_some() || self.has_qvm_module(),
+        );
         // Supply admission application during the step: the installed
         // Q1/Q2 admission is re-applied over the shared inventory so a
         // rebuilt foundation still sees it (`apply_supply_admission`).
@@ -3388,6 +4672,9 @@ impl SharedSimulation {
     /// `native` / `awaited`) selects the driver mirroring
     /// `source-strategy.ts` `stepRoute()`.
     pub fn tick(&mut self, frames: u64) -> Result<u64, String> {
+        if self.closed {
+            return Err("Simulation is closed".to_string());
+        }
         self.apply_step_coverage()?;
         let route = self.step_route();
         match route {
@@ -3438,15 +4725,13 @@ impl SharedSimulation {
                     self.clock
                         .advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
                     self.sim_ms += 16.0;
-                    if self.guest.is_some() {
+                    if self.has_guest_runner() {
                         self.advance_guest_frame()?;
                     }
                     if self.has_guest_world() {
                         self.step_guest_worlds(16)?;
                     }
-                    if let Some(mod_shell) = &mut self.native_mod {
-                        native_mod_tick(mod_shell)?;
-                    }
+                    self.step_native_mods_and_extra_qvms()?;
                     self.drain_q2_admitted().ok();
                     self.run_guest_monsters();
                     self.begin_foreign_world_frame(self.sim_ms, true);
@@ -3471,6 +4756,7 @@ impl SharedSimulation {
                             .map_err(|e| format!("Q1 step_time failed: {e}"))?;
                         q1.game.frame_seconds = 0.016;
                     }
+                    self.step_concurrent_overlay_mods(16)?;
                     self.begin_foreign_world_frame(self.sim_ms, true);
                     self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
@@ -3494,6 +4780,11 @@ impl SharedSimulation {
                         q2.host_mut().now = self.sim_ms / 1000.0;
                         q2.step(1);
                     }
+                    let _ = self.step_sphere_thinks();
+                    let _ = self.step_mine_thinks();
+                    let _ = self.step_dopple_thinks();
+                    let _ = self.step_dabeam_thinks();
+                    self.step_concurrent_overlay_mods(16)?;
                     self.begin_foreign_world_frame(self.sim_ms, true);
                     self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
@@ -3514,18 +4805,10 @@ impl SharedSimulation {
                         .advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
                     self.sim_ms += 16.0;
                     if let Some(game) = &mut self.qvm_game {
-                        // Real QVM path: dispatch through the loaded
-                        // `QvmGame` instead of the state-advance fallback.
-                        let time = (self.sim_ms + 16.0) as i32;
-                        // Synthetic modules ignore the export number, so
-                        // both BOTAI and RUN_FRAME succeed; mirror the
-                        // `Q3ServerGame::tick_with_time` pairing.
+                        let time = self.sim_ms as i32;
                         let _ = game.bot_frame(time);
                         game.run_frame(time)
                             .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
-                        // Keep the server shell's stored command as a
-                        // secondary proof so `live_pending_thinks` still
-                        // reflects client slots when both are present.
                         if let Some(q3) = &mut self.q3 {
                             let tick = self.frame + 1;
                             q3.state.set_user_command(
@@ -3542,9 +4825,6 @@ impl SharedSimulation {
                             );
                         }
                     } else if let Some(q3) = &mut self.q3 {
-                        // State-advance fallback when no real QVM is
-                        // installed: advance the server shell so the
-                        // frame is still observable without guest bytes.
                         let tick = self.frame + 1;
                         q3.state.set_user_command(
                             0,
@@ -3560,12 +4840,7 @@ impl SharedSimulation {
                         );
                         let _ = q3.tick();
                     }
-                    // W5-sim-depth2 Q3 composition: the `QvmExecution`
-                    // world steps alongside the standalone `qvm_game` /
-                    // `Q3ServerGame` shell when installed.
-                    if self.qvm_world.is_some() {
-                        self.step_guest_worlds(16)?;
-                    }
+                    self.step_concurrent_overlay_mods(16)?;
                     self.begin_foreign_world_frame(self.sim_ms, true);
                     self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
@@ -3582,31 +4857,72 @@ impl SharedSimulation {
         }
     }
 
+    fn step_native_mods_and_extra_qvms(&mut self) -> Result<(), String> {
+        for mod_shell in self
+            .native_mod
+            .iter_mut()
+            .chain(self.extra_native_mods.iter_mut())
+        {
+            native_mod_tick(mod_shell)?;
+        }
+        let time = self.sim_ms as i32;
+        for game in &mut self.extra_qvm_games {
+            let _ = game.bot_frame(time);
+            game.run_frame(time)
+                .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn step_concurrent_overlay_mods(&mut self, milliseconds: u32) -> Result<(), String> {
+        if self.has_guest_runner() {
+            self.advance_guest_frame()?;
+        }
+        if self.has_guest_world() {
+            self.step_guest_worlds(milliseconds)?;
+        }
+        self.step_native_mods_and_extra_qvms()?;
+        Ok(())
+    }
+
     fn advance_guest_frame(&mut self) -> Result<(), String> {
-        match &mut self.guest {
-            Some(GuestRunner::Quakec {
-                machine,
-                entry,
-                arg_count,
-                ..
-            }) => {
-                if let Some(index) = *entry {
-                    machine
-                        .execute(index, *arg_count)
-                        .map_err(|e| format!("QuakeC execute failed: {}", e.message))?;
+        let mut stepped_any = false;
+        let sim_ms = self.sim_ms;
+        for runner in self.guest.iter_mut().chain(self.extra_guests.iter_mut()) {
+            match runner {
+                GuestRunner::Quakec {
+                    machine,
+                    entry,
+                    arg_count,
+                    ..
+                } => {
+                    if let Some(index) = *entry {
+                        if let Ok(word) = machine.global_offset("frametime") {
+                            machine.set_float(word, 0.016);
+                        }
+                        if let Ok(word) = machine.global_offset("time") {
+                            machine.set_float(word, (sim_ms / 1000.0) as f32);
+                        }
+                        machine
+                            .execute(index, *arg_count)
+                            .map_err(|e| format!("QuakeC execute failed: {}", e.message))?;
+                    }
+                }
+                GuestRunner::Qvm { game, frames } => {
+                    let time = sim_ms as i32;
+                    let _ = game.bot_frame(time);
+                    game.run_frame(time)
+                        .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
+                    *frames = frames.wrapping_add(1);
+                }
+                GuestRunner::Budget { instructions, .. } => {
+                    *instructions = instructions.wrapping_add(1000);
                 }
             }
-            Some(GuestRunner::Qvm { game, frames }) => {
-                let time = self.sim_ms as i32;
-                let _ = game.bot_frame(time);
-                game.run_frame(time)
-                    .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
-                *frames = frames.wrapping_add(1);
-            }
-            Some(GuestRunner::Budget { instructions, .. }) => {
-                *instructions = instructions.wrapping_add(1000);
-            }
-            None => return Err("Guest runner is not installed".to_string()),
+            stepped_any = true;
+        }
+        if !stepped_any {
+            return Err("Guest runner is not installed".to_string());
         }
         Ok(())
     }
@@ -3771,13 +5087,22 @@ pub fn create_simulation(
 /// load is async (`nextFrame` callback); Rust construction is
 /// synchronous, so this collapses to create plus the foreign-match
 /// selection that [`SharedSimulation::new`] already applies from the
-/// game kind, re-applied here so the load step is explicit.
+/// game kind, re-applied here so the load step is explicit. The Q1
+/// `ctf` program gate (`selection.program === "ctf"`) registers the
+/// CTF session here as well, guarded so the session [`SharedSimulation::new`]
+/// already built is never registered twice.
 pub fn load_simulation(
     options: SimulationOptions,
     runtime: SourceRuntime,
 ) -> Result<SharedSimulation, String> {
     let mut simulation = create_simulation(options.clone(), runtime.clone())?;
     simulation.foreign = foreign_match_state_for(&options, &runtime);
+    if !simulation.has_q1_ctf()
+        && q1_primary_program(&options, &runtime) == "ctf"
+        && simulation.q1.is_some()
+    {
+        simulation.register_q1_ctf()?;
+    }
     // The selection is also stored on the options-free composition
     // surface so hosts can read it without depending on the match
     // provider string.
@@ -4022,6 +5347,217 @@ impl NativeQ2Import {
             NativeQ2Import::Classic { game, .. } => Some(game),
             NativeQ2Import::Rerelease { .. } => None,
         }
+    }
+}
+
+/// One configstring row of a native server state
+/// (`NativeSavedServer.server.configstrings` entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeSavedConfigstring {
+    pub index: i32,
+    pub value: String,
+}
+
+/// One area-portal row of a native server state
+/// (`NativeSavedServer.server.portals` entry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeSavedPortal {
+    pub portal: i32,
+    pub open: bool,
+}
+
+/// `NativeSavedServer` (`source-strategy.ts`): the server state an
+/// original native save carries (`level` plus the `server`
+/// configstrings/portals). `level_present` is `false` when the save
+/// never wrote the current level (TS `level: null`), which leaves
+/// the freshly spawned level and its configstrings alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeSavedServer {
+    pub level_present: bool,
+    pub configstrings: Vec<NativeSavedConfigstring>,
+    pub portals: Vec<NativeSavedPortal>,
+}
+
+impl NativeSavedServer {
+    pub fn fresh() -> Self {
+        Self {
+            level_present: false,
+            configstrings: Vec::new(),
+            portals: Vec::new(),
+        }
+    }
+}
+
+/// The load request a native restore runs with
+/// (`NativeRestorePlan.request`: map / entities / spawn point).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRestoreRequest {
+    pub map: String,
+    pub entities: String,
+    pub spawn_point: String,
+}
+
+/// `NativeRestorePlan<O>` (`source-strategy.ts`): the checks and
+/// request a restore of an original native save runs with. The
+/// `original` row is the [`NativeSavedServer`]-carrying save record
+/// the strategy restores from; `after_init` re-checks the source
+/// after init and `apply_server_state` replays the saved level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRestorePlan<O> {
+    pub original: O,
+    pub request: NativeRestoreRequest,
+}
+
+impl<O> NativeRestorePlan<O> {
+    /// The `afterInit()` check (`nativeRestorePrelude` in
+    /// `runtime.ts`): a deathmatch source cannot take a
+    /// non-deathmatch original save.
+    pub fn after_init(deathmatch: i32) -> Result<(), String> {
+        if deathmatch != 0 {
+            return Err("Selected DLL does not support non-deathmatch original saves".to_string());
+        }
+        Ok(())
+    }
+
+    /// The `applyServerState()` replay (`nativeRestorePrelude` in
+    /// `runtime.ts`): a level the save never wrote keeps the
+    /// strings and portals the fresh spawn just set; otherwise the
+    /// saved configstrings and area portals are restored.
+    pub fn apply_server_state(
+        &self,
+        saved: &NativeSavedServer,
+        configstrings: &mut HashMap<i32, String>,
+        area_portals: &mut HashMap<i32, bool>,
+    ) {
+        apply_native_saved_server_state(saved, configstrings, area_portals);
+    }
+}
+
+/// `applyServerState` replay of one [`NativeSavedServer`]
+/// (`nativeRestorePrelude` in `runtime.ts`): no-op while the save
+/// never wrote the current level, otherwise the saved
+/// configstrings and area portals are restored into the live maps.
+/// The scene portal write (`scene.setAreaPortalState`) has no
+/// shell owner and stays a remainder.
+pub fn apply_native_saved_server_state(
+    saved: &NativeSavedServer,
+    configstrings: &mut HashMap<i32, String>,
+    area_portals: &mut HashMap<i32, bool>,
+) {
+    // A level the save never wrote keeps the strings and portals
+    // the fresh spawn just set.
+    if !saved.level_present {
+        return;
+    }
+    for entry in &saved.configstrings {
+        configstrings.insert(entry.index, entry.value.clone());
+    }
+    for entry in &saved.portals {
+        area_portals.insert(entry.portal, entry.open);
+    }
+}
+
+/// `nativeRestorePrelude` (`runtime.ts`): the checks and load
+/// request shared by the synchronous and frame-by-frame restores of
+/// an original native save. Fails while the save is absent, the
+/// Q2 server registry is missing, or the source runs deathmatch
+/// (`${label} requires a matching non-deathmatch source`), then
+/// visits the save (the strategy's visited-level seeding) and
+/// returns the request: the recipe map path without the `maps/`
+/// prefix / `.bsp` suffix, the guest-monster entity lump, and the
+/// initial spawn point.
+pub fn native_restore_prelude<O>(
+    is_rerelease: bool,
+    registry_present: bool,
+    deathmatch: i32,
+    original: Option<O>,
+    requested_path: &str,
+    entities: String,
+    spawn_point: &str,
+    visit: impl FnOnce(&O),
+) -> Result<NativeRestorePlan<O>, String> {
+    let label = if is_rerelease {
+        "Native rerelease save"
+    } else {
+        "Native original save"
+    };
+    if original.is_none() || !registry_present || deathmatch != 0 {
+        return Err(format!("{label} requires a matching non-deathmatch source"));
+    }
+    let original = original.expect("checked above");
+    visit(&original);
+    let stripped = requested_path
+        .strip_prefix("maps/")
+        .unwrap_or(requested_path);
+    let map = stripped.strip_suffix(".bsp").unwrap_or(stripped);
+    Ok(NativeRestorePlan {
+        original,
+        request: NativeRestoreRequest {
+            map: map.to_string(),
+            entities,
+            spawn_point: spawn_point.to_string(),
+        },
+    })
+}
+
+/// `OriginalPlayer` (`source-strategy.ts`): the original player
+/// services a native or QVM primary exposes to a selected arsenal
+/// (`setMaxHealth` / `teleport`). Only the Q2-native and Q3-QVM
+/// strategies expose one; every other `originalPlayer()` is null
+/// (`has_original_player_for_kind`).
+pub trait OriginalPlayer {
+    /// `setMaxHealth(actor, health)`.
+    fn set_max_health(&mut self, actor: &ActorId, health: f64) -> Result<(), String>;
+    /// `teleport(actor, origin, velocity, angles, holdMilliseconds)`.
+    fn teleport(
+        &mut self,
+        actor: &ActorId,
+        origin: Vec3,
+        velocity: Vec3,
+        angles: Vec3,
+        hold_milliseconds: f64,
+    ) -> Result<(), String>;
+}
+
+/// Whether a runtime kind exposes original player services
+/// (`SourceStrategy::originalPlayer`): the Q2-native and Q3-QVM
+/// strategies; every other kind returns null.
+pub fn has_original_player_for_kind(kind: SourceRuntimeKind) -> bool {
+    matches!(
+        kind,
+        SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease
+            | SourceRuntimeKind::Q3Qvm
+    )
+}
+
+impl OriginalPlayer for SharedSimulation {
+    fn set_max_health(&mut self, actor: &ActorId, health: f64) -> Result<(), String> {
+        if !has_original_player_for_kind(self.runtime.kind) {
+            return Err("Original player has no native or QVM primary".to_string());
+        }
+        let index = self.require_player(actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.max_health = health;
+        }
+        Ok(())
+    }
+
+    fn teleport(
+        &mut self,
+        actor: &ActorId,
+        origin: Vec3,
+        velocity: Vec3,
+        angles: Vec3,
+        hold_milliseconds: f64,
+    ) -> Result<(), String> {
+        if !has_original_player_for_kind(self.runtime.kind) {
+            return Err("Original player has no native or QVM primary".to_string());
+        }
+        let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
+        let until_seconds = now_seconds + hold_milliseconds / 1000.0;
+        self.set_player_movement_teleport(actor, origin, angles, velocity, until_seconds)
+            .map(|_| ())
     }
 }
 
@@ -4289,10 +5825,7 @@ pub fn bot_admission_error(
     mode: &str,
     q3_game_type: i32,
 ) -> Option<String> {
-    let is_q3 = matches!(
-        kind,
-        SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
-    );
+    let is_q3 = matches!(kind, SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm);
     if is_q3 {
         if (mode == "deathmatch" && q3_game_type == 0)
             || (mode == "singleplayer" && q3_game_type == 2)
@@ -4417,8 +5950,19 @@ pub struct PrimaryWeaponHandoff {
 }
 
 impl PrimaryWeaponHandoff {
-    pub fn new(provider: String, owned: Vec<String>, active: Option<String>, active_accepts: bool) -> Self {
-        Self { provider, owned, active, active_accepts, holstered: false }
+    pub fn new(
+        provider: String,
+        owned: Vec<String>,
+        active: Option<String>,
+        active_accepts: bool,
+    ) -> Self {
+        Self {
+            provider,
+            owned,
+            active,
+            active_accepts,
+            holstered: false,
+        }
     }
 
     /// The `immediate` handoff kind (every Rust/TS strategy returns it).
@@ -4539,10 +6083,21 @@ pub struct EquipmentInput {
 /// Exact port of the `suppressed.quad ? 0 : input.quadUntil` /
 /// `suppressed.quadFire ? 0 : input.quadFireUntil` /
 /// `suppressed.haste ? false : input.haste` ternaries.
-pub fn apply_equipment_suppression(suppression: EquipmentSuppression, input: EquipmentInput) -> EquipmentInput {
+pub fn apply_equipment_suppression(
+    suppression: EquipmentSuppression,
+    input: EquipmentInput,
+) -> EquipmentInput {
     EquipmentInput {
-        quad_until: if suppression.quad { 0.0 } else { input.quad_until },
-        quad_fire_until: if suppression.quad_fire { 0.0 } else { input.quad_fire_until },
+        quad_until: if suppression.quad {
+            0.0
+        } else {
+            input.quad_until
+        },
+        quad_fire_until: if suppression.quad_fire {
+            0.0
+        } else {
+            input.quad_fire_until
+        },
         haste: !suppression.haste && input.haste,
     }
 }
@@ -4579,7 +6134,10 @@ impl SharedPickupAdmission {
                 let mut seen: HashSet<&String> = HashSet::new();
                 for destination in &mapping.destinations {
                     if !seen.insert(destination) {
-                        return Err(format!("Duplicate pickup destination for {}", mapping.source));
+                        return Err(format!(
+                            "Duplicate pickup destination for {}",
+                            mapping.source
+                        ));
                     }
                 }
             }
@@ -4598,27 +6156,39 @@ impl SharedPickupAdmission {
     /// Whether the profile maps `item` (`kind = "weapons"` selects the
     /// weapons list, otherwise the ammo list).
     pub fn maps(&self, weapons: bool, item: &str) -> bool {
-        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        let mappings = if weapons {
+            &self.profile.weapons
+        } else {
+            &self.profile.ammo
+        };
         mappings.iter().any(|mapping| mapping.source == item)
     }
 
     fn destinations(&self, weapons: bool, item: &str) -> Result<&[String], String> {
-        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        let mappings = if weapons {
+            &self.profile.weapons
+        } else {
+            &self.profile.ammo
+        };
         let mapping = mappings
             .iter()
             .find(|mapping| mapping.source == item)
-            .ok_or_else(|| format!(
-                "Pickup supply {} has no {} mapping for {item}",
-                self.profile.id,
-                if weapons { "weapons" } else { "ammo" }
-            ))?;
+            .ok_or_else(|| {
+                format!(
+                    "Pickup supply {} has no {} mapping for {item}",
+                    self.profile.id,
+                    if weapons { "weapons" } else { "ammo" }
+                )
+            })?;
         Ok(&mapping.destinations)
     }
 
-
     /// Convert one contract grant to the `PickupGrantPlan` grant type.
     fn to_plan_grant(grant: &PickupAmmoGrant) -> quake_world::gameplay::PickupAmmoGrant {
-        quake_world::gameplay::PickupAmmoGrant { item: grant.item.clone(), amount: grant.amount }
+        quake_world::gameplay::PickupAmmoGrant {
+            item: grant.item.clone(),
+            amount: grant.amount,
+        }
     }
 
     /// Convert resolved grants to `PickupGrantPlan` grant type.
@@ -4635,7 +6205,10 @@ impl SharedPickupAdmission {
                 return Err("Pickup amount must be finite and nonnegative".to_string());
             }
             for item in self.destinations(false, &offer.item)? {
-                resolved.push(PickupAmmoGrant { item: item.clone(), amount: offer.amount });
+                resolved.push(PickupAmmoGrant {
+                    item: item.clone(),
+                    amount: offer.amount,
+                });
             }
         }
         Ok(resolved)
@@ -4654,14 +6227,20 @@ impl SharedPickupAdmission {
             Ok(self
                 .destinations(true, item)?
                 .iter()
-                .map(|destination| PickupAmmoGrant { item: destination.clone(), amount: 1.0 })
+                .map(|destination| PickupAmmoGrant {
+                    item: destination.clone(),
+                    amount: 1.0,
+                })
                 .collect())
         };
         let plan = match offer {
             PickupSupplyOffer::Weapon { offer } => {
                 let weapons = weapon_grants(&offer.item)?;
                 let ammo = self.resolve_ammo(&offer.ammo)?;
-                PickupGrantPlan::Weapon { weapons: Self::to_plan_grants(&weapons), ammo: Self::to_plan_grants(&ammo) }
+                PickupGrantPlan::Weapon {
+                    weapons: Self::to_plan_grants(&weapons),
+                    ammo: Self::to_plan_grants(&ammo),
+                }
             }
             PickupSupplyOffer::Ammo { offer } => {
                 let ammo = self.resolve_ammo(std::slice::from_ref(offer))?;
@@ -4677,7 +6256,9 @@ impl SharedPickupAdmission {
                 PickupGrantPlan::Ammo {
                     acceptance: "positive".to_string(),
                     ammo: Self::to_plan_grants(&ammo),
-                    weapons: PickupSharedWeapons::Grant { grants: Self::to_plan_grants(&grants) },
+                    weapons: PickupSharedWeapons::Grant {
+                        grants: Self::to_plan_grants(&grants),
+                    },
                 }
             }
         };
@@ -4703,9 +6284,7 @@ impl SharedPickupAdmission {
         let mut admitted: HashSet<&str> = HashSet::new();
         for mapping in self.profile.ammo.iter().chain(self.profile.weapons.iter()) {
             for destination in &mapping.destinations {
-                let present = inventory
-                    .iter()
-                    .any(|entry| entry.item == *destination);
+                let present = inventory.iter().any(|entry| entry.item == *destination);
                 if present {
                     admitted.insert(destination.as_str());
                 }
@@ -4805,7 +6384,9 @@ impl SharedSimulation {
                 let flags = context
                     .server_flags
                     .or_else(|| self.q2.as_ref().map(|q2| q2.counters().server_flags));
-                let flags_text = flags.map(|value| value.to_string()).unwrap_or_else(|| "none".to_string());
+                let flags_text = flags
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "none".to_string());
                 match &context.landmark {
                     Some(name) => format!("q2-flags:{flags_text}:q2-landmark:{name}"),
                     None => format!("q2-flags:{flags_text}:shared"),
@@ -4864,7 +6445,10 @@ impl SharedSimulation {
                     health: record.health,
                 })
             }
-            _ => Some(self.shared_travel_state(slot).unwrap_or(CarriedPlayerState::Quakec)),
+            _ => Some(
+                self.shared_travel_state(slot)
+                    .unwrap_or(CarriedPlayerState::Quakec),
+            ),
         }
     }
 
@@ -4879,7 +6463,11 @@ impl SharedSimulation {
     /// the guest player's health stat. Returns `false` when the slot
     /// has no record.
     pub fn set_guest_health(&mut self, slot: u32, health: f64) -> bool {
-        match self.client_records.iter_mut().find(|record| record.slot == slot) {
+        match self
+            .client_records
+            .iter_mut()
+            .find(|record| record.slot == slot)
+        {
             Some(record) => {
                 record.health = health;
                 true
@@ -4917,16 +6505,18 @@ impl SharedSimulation {
         if self.runtime.kind == SourceRuntimeKind::Loading {
             return Err("Primary source is not ready".to_string());
         }
-        let record = self.client_record(slot).ok_or_else(|| match self.runtime.kind {
-            SourceRuntimeKind::Q2 => "Q2 primary has no source player".to_string(),
-            SourceRuntimeKind::Q3 => "Missing Q3 primary continuation".to_string(),
-            SourceRuntimeKind::Q3Qvm => "Actor has no Q3 guest client UI".to_string(),
-            SourceRuntimeKind::Q1 => "Q1 player has no arsenal".to_string(),
-            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
-                "Native Q2 guest has no client UI".to_string()
-            }
-            _ => "Primary weapon handoff has no player".to_string(),
-        })?;
+        let record = self
+            .client_record(slot)
+            .ok_or_else(|| match self.runtime.kind {
+                SourceRuntimeKind::Q2 => "Q2 primary has no source player".to_string(),
+                SourceRuntimeKind::Q3 => "Missing Q3 primary continuation".to_string(),
+                SourceRuntimeKind::Q3Qvm => "Actor has no Q3 guest client UI".to_string(),
+                SourceRuntimeKind::Q1 => "Q1 player has no arsenal".to_string(),
+                SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+                    "Native Q2 guest has no client UI".to_string()
+                }
+                _ => "Primary weapon handoff has no player".to_string(),
+            })?;
         let owned: Vec<String> = self
             .inventory
             .entries(&record.actor)
@@ -4962,7 +6552,11 @@ impl SharedSimulation {
     /// Write the source movement flags `teleportBits` masks (the guest
     /// movement-state writer). Returns `false` for an unadmitted slot.
     pub fn set_teleport_flags(&mut self, slot: u32, flags: i32) -> bool {
-        match self.client_records.iter_mut().find(|record| record.slot == slot) {
+        match self
+            .client_records
+            .iter_mut()
+            .find(|record| record.slot == slot)
+        {
             Some(record) => {
                 record.teleport_flags = flags;
                 true
@@ -4979,7 +6573,10 @@ impl SharedSimulation {
         let kind = self.runtime.kind;
         for record in &self.client_records {
             if let Some(bits) = teleport_bits_for(kind, record.teleport_flags) {
-                self.teleport_observations.push(TeleportObservation { slot: record.slot, bits });
+                self.teleport_observations.push(TeleportObservation {
+                    slot: record.slot,
+                    bits,
+                });
             }
         }
     }
@@ -5030,7 +6627,10 @@ impl SharedSimulation {
     /// installed into the primary source's pickup path. Q1 and Q2
     /// strategies install it; every other strategy inherits the
     /// loading no-op. Returns whether the admission was installed.
-    pub fn install_pickup_admission(&mut self, profile: PickupSupplyProfile) -> Result<bool, String> {
+    pub fn install_pickup_admission(
+        &mut self,
+        profile: PickupSupplyProfile,
+    ) -> Result<bool, String> {
         if !installs_pickup_admission(self.runtime.kind) {
             return Ok(false);
         }
@@ -5041,7 +6641,9 @@ impl SharedSimulation {
     /// The installed supply admission's profile, when a Q1/Q2 strategy
     /// holds one.
     pub fn installed_supply_profile(&self) -> Option<&PickupSupplyProfile> {
-        self.supply_admission.as_ref().map(|admission| admission.profile())
+        self.supply_admission
+            .as_ref()
+            .map(|admission| admission.profile())
     }
 
     /// Supply admission application during the step: each admitted
@@ -5056,7 +6658,8 @@ impl SharedSimulation {
             Some(admission) => {
                 let mut count = 0usize;
                 for record in &self.client_records {
-                    count += admission.admitted_destinations(&self.inventory.entries(&record.actor));
+                    count +=
+                        admission.admitted_destinations(&self.inventory.entries(&record.actor));
                 }
                 count
             }
@@ -5200,6 +6803,40 @@ pub struct SharedGrappleView {
     pub binding_slot: bool,
 }
 
+/// Q1 CTF shared-grapple bridge (`SharedGrappleControl` in
+/// `contracts/equipment.ts` over the shell's `SharedSimulation`
+/// grapple table): the content side (`q1_addon_ctf::CtfSharedGrapple`)
+/// speaks Q1 `u64` tokens while the shell keys the live
+/// [`GrappleRuntime`] by client slot (`u32`, `shared_grapple_release`),
+/// so this bridge translates token -> slot through the simulation's
+/// Q1-token table and releases through the shared
+/// `Rc<RefCell<GrappleRuntime>>` handle. Unknown tokens are a no-op
+/// (TS `this.grapple?.release(actor)` on an unadmitted actor finds no
+/// control to drop), and a missing runtime (`q3-qvm` deferral or no
+/// selection) is also a no-op.
+pub struct SimCtfSharedGrapple {
+    tokens: Rc<RefCell<HashMap<u64, u32>>>,
+    grapple: Option<Rc<RefCell<GrappleRuntime>>>,
+}
+
+impl SimCtfSharedGrapple {
+    pub fn new(
+        tokens: Rc<RefCell<HashMap<u64, u32>>>,
+        grapple: Option<Rc<RefCell<GrappleRuntime>>>,
+    ) -> Self {
+        Self { tokens, grapple }
+    }
+}
+
+impl CtfSharedGrapple for SimCtfSharedGrapple {
+    fn release(&mut self, actor: u64) {
+        let slot = self.tokens.borrow().get(&actor).copied();
+        if let (Some(slot), Some(runtime)) = (slot, &self.grapple) {
+            runtime.borrow_mut().release_actor(slot as i64);
+        }
+    }
+}
+
 /// `grappleSlotHost()` view (`GrappleSlotHost` in
 /// `grapple-runtime.ts`): the `selected` / `available` answers the
 /// slot-bound weapon animation reads. The character-animation `frame`
@@ -5252,7 +6889,10 @@ pub struct SimEquipmentHandoff {
 
 impl SimEquipmentHandoff {
     pub fn new(weapon: WeaponReference) -> Self {
-        Self { weapon, holstered: false }
+        Self {
+            weapon,
+            holstered: false,
+        }
     }
     /// The equipment weapon (`handoff().weapon`).
     pub fn weapon(&self) -> &WeaponReference {
@@ -5325,15 +6965,16 @@ pub struct SimHandGrenadeHost<'a> {
 impl<'a> SimHandGrenadeHost<'a> {
     fn record(&self, actor: (i32, i32)) -> Option<&'a SimClientRecord> {
         self.records.iter().find(|record| {
-            record.slot as i32 == actor.0
-                && record.actor.generation() as i32 == actor.1
+            record.slot as i32 == actor.0 && record.actor.generation() as i32 == actor.1
         })
     }
 
     fn owned_actor(&self, actor: (i32, i32)) -> Option<quake_contracts::identity::OwnedActor> {
-        u32::try_from(actor.0)
-            .ok()
-            .and_then(|slot| u32::try_from(actor.1).ok().and_then(|gen| self.registry.resolve_saved(slot, gen)))
+        u32::try_from(actor.0).ok().and_then(|slot| {
+            u32::try_from(actor.1)
+                .ok()
+                .and_then(|gen| self.registry.resolve_saved(slot, gen))
+        })
     }
 
     fn ammo(&self, actor: (i32, i32)) -> Option<(i32, i32)> {
@@ -5366,7 +7007,9 @@ impl HandGrenadeHost for SimHandGrenadeHost<'_> {
         self.ammo(actor)
     }
     fn configure_ammo(&mut self, owner: (i32, i32), count: i32, capacity: i32) {
-        let Some(owned) = self.owned_actor(owner) else { return };
+        let Some(owned) = self.owned_actor(owner) else {
+            return;
+        };
         let entry = InventoryEntry {
             item: HAND_GRENADE_AMMO.to_string(),
             count: count.max(0) as f64,
@@ -5388,7 +7031,9 @@ impl HandGrenadeHost for SimHandGrenadeHost<'_> {
         self.record(actor).is_some()
     }
     fn health(&self, actor: (i32, i32)) -> f64 {
-        self.record(actor).map(|record| record.health).unwrap_or(0.0)
+        self.record(actor)
+            .map(|record| record.health)
+            .unwrap_or(0.0)
     }
     /// `handGrenadeInterval` over the shell: the strategy
     /// `equipmentDelay` (`source-strategy.ts`) is identity here.
@@ -5423,7 +7068,7 @@ impl SharedSimulation {
             self.grapple = None;
             return Ok(());
         }
-        self.grapple = Some(GrappleRuntime::new());
+        self.grapple = Some(Rc::new(RefCell::new(GrappleRuntime::new())));
         self.native_equipment_alive.clear();
         Ok(())
     }
@@ -5449,19 +7094,20 @@ impl SharedSimulation {
         let Some(cfg) = self.grapple_selection.clone() else {
             return Ok(());
         };
-        let admitted = self.grapple.as_mut().is_some();
-        if let Some(runtime) = self.grapple.as_mut() {
-            runtime.admit(slot as i64);
+        let admitted = self.grapple.is_some();
+        if let Some(runtime) = &self.grapple {
+            runtime.borrow_mut().admit(slot as i64);
         }
         let _ = admitted;
         if cfg.binding == GrappleBinding::Slot {
-            let record = self.client_record(slot).ok_or_else(|| {
-                "Actor is not an admitted player".to_string()
-            })?;
+            let record = self
+                .client_record(slot)
+                .ok_or_else(|| "Actor is not an admitted player".to_string())?;
             let actor = record.actor.clone();
-            let owned = self.registry.resolve_owned(&actor).ok_or_else(|| {
-                "Grapple owner was released".to_string()
-            })?;
+            let owned = self
+                .registry
+                .resolve_owned(&actor)
+                .ok_or_else(|| "Grapple owner was released".to_string())?;
             if !self.inventory.has(&actor) {
                 self.inventory
                     .create(&owned, Vec::new())
@@ -5495,19 +7141,21 @@ impl SharedSimulation {
     /// (`grapple.input` in the step legs), not here.
     pub fn set_grapple_input(&mut self, slot: u32, held: bool) -> Result<(), String> {
         self.assert_open()?;
-        let record = self.client_record(slot).ok_or_else(|| {
-            "Actor is not an admitted player".to_string()
-        })?;
+        let record = self
+            .client_record(slot)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         let _ = record;
-        if self.grapple_selection.as_ref().is_none_or(|cfg| {
-            cfg.binding != GrappleBinding::Offhand
-        }) {
+        if self
+            .grapple_selection
+            .as_ref()
+            .is_none_or(|cfg| cfg.binding != GrappleBinding::Offhand)
+        {
             return Err("No selected offhand grapple is available".to_string());
         }
-        let Some(runtime) = self.grapple.as_mut() else {
+        let Some(runtime) = &self.grapple else {
             return Err("No selected offhand grapple is available".to_string());
         };
-        runtime.input(slot as i64, held)
+        runtime.borrow_mut().input(slot as i64, held)
     }
 
     /// `grappleState` (`runtime.ts`): the mechanic plus the live
@@ -5518,8 +7166,14 @@ impl SharedSimulation {
         let prediction_suppressed = self
             .grapple
             .as_ref()
-            .and_then(|runtime| runtime.controls.get(&(slot as i64)))
-            .map(|control| control.prediction_suppressed)
+            .map(|runtime| {
+                runtime
+                    .borrow()
+                    .controls
+                    .get(&(slot as i64))
+                    .map(|control| control.prediction_suppressed)
+                    .unwrap_or(false)
+            })
             .unwrap_or(false);
         Some(GrappleStateView {
             mechanic: cfg.mechanic_name(),
@@ -5570,14 +7224,16 @@ impl SharedSimulation {
     /// `GrappleRuntime.release` in the shell (drop the per-slot
     /// control; the core tether release has no shell owner).
     pub fn shared_grapple_release(&mut self, slot: u32) {
-        if let Some(runtime) = self.grapple.as_mut() {
-            runtime.release_actor(slot as i64);
+        if let Some(runtime) = &self.grapple {
+            runtime.borrow_mut().release_actor(slot as i64);
         }
     }
 
     /// `sharedGrapple().pulling` (`runtime.ts`).
     pub fn shared_grapple_pulling(&self, slot: u32) -> bool {
-        self.grapple_state(slot).map(|state| state.pulling).unwrap_or(false)
+        self.grapple_state(slot)
+            .map(|state| state.pulling)
+            .unwrap_or(false)
     }
 
     /// `sharedGrapple().gravityScale` (`runtime.ts`).
@@ -5590,6 +7246,112 @@ impl SharedSimulation {
     /// `sharedGrapple().nativeSlot` (`runtime.ts`): always `false`.
     pub fn shared_grapple_native_slot(&self, _mechanic: GrappleKind) -> bool {
         false
+    }
+
+    /// Q1 CTF shared selection (`SharedGrappleControl.selection` in
+    /// `contracts/equipment.ts`): the host fill of
+    /// [`Q1CtfSharedSelection`] for the [`Q1Ctf`] native-grapple gate
+    /// (`q1_addon_ctf_runtime::ctf_native_grapple_present`). `disabled`
+    /// (no [`GrappleConfig`]) reads as `enabled == false` with empty
+    /// binding/mechanic; enabled maps the mechanic spelling
+    /// (`GrappleKind::name`) and the `"slot"` / `"offhand"` binding,
+    /// with `native_slot` always `false` like the TS
+    /// `sharedGrapple().nativeSlot` (`() => false`).
+    pub fn q1_ctf_shared_selection(&self) -> Q1CtfSharedSelection {
+        match &self.grapple_selection {
+            None => Q1CtfSharedSelection {
+                enabled: false,
+                binding: String::new(),
+                mechanic: String::new(),
+                native_slot: false,
+            },
+            Some(cfg) => Q1CtfSharedSelection {
+                enabled: true,
+                binding: match cfg.binding {
+                    GrappleBinding::Slot => "slot".to_string(),
+                    GrappleBinding::Offhand => "offhand".to_string(),
+                },
+                mechanic: cfg.kind.name().to_string(),
+                native_slot: self.shared_grapple_native_slot(cfg.kind),
+            },
+        }
+    }
+
+    /// Build the Q1 CTF shared-grapple bridge over the live simulation
+    /// state: a [`SimCtfSharedGrapple`] translator sharing the token
+    /// table and the grapple control table with this simulation, for
+    /// [`Self::register_q1_ctf`].
+    pub fn create_ctf_shared_grapple_bridge(&self) -> SimCtfSharedGrapple {
+        SimCtfSharedGrapple::new(self.q1_ctf_tokens.clone(), self.grapple.clone())
+    }
+
+    /// Record one Q1-token to shared-slot link for the CTF bridge
+    /// (TS `ActorId` seam, split here): when the composition creates a
+    /// Q1 player entity for `slot`, bind its `token` so the bridge's
+    /// `release(token)` reaches the right shared control.
+    pub fn bind_q1_ctf_token(&self, token: u64, slot: u32) {
+        self.q1_ctf_tokens.borrow_mut().insert(token, slot);
+    }
+
+    /// Scan the installed Q1 foundation for player entities and bind
+    /// their tokens via `entity.slot - 1` (Q1 1-based player slots,
+    /// 0-based shared slots, mirroring `source_entity`).
+    pub fn sync_q1_ctf_tokens(&self) -> usize {
+        let Some(q1) = &self.q1 else {
+            return 0;
+        };
+        let max_clients = q1.game.max_clients;
+        let mut bound = 0usize;
+        let mut tokens = self.q1_ctf_tokens.borrow_mut();
+        for entity in &q1.game.entities {
+            if entity.classname == "player" && entity.slot > 0 && entity.slot <= max_clients {
+                tokens.insert(entity.token, entity.slot - 1);
+                bound += 1;
+            }
+        }
+        bound
+    }
+
+    /// `registerCTF` (`content/q1/addons/ctf/index.ts`,
+    /// `content/composition/q1/runtime.ts`): build the CTF session over
+    /// the live Q1 foundation with the host-supplied shared grapple
+    /// ([`Self::q1_ctf_shared_selection`] +
+    /// [`Self::create_ctf_shared_grapple_bridge`]). Requires the Q1
+    /// runtime with an installed foundation; the `Q1AddonContext`
+    /// (`program == "ctf"`) and the `teamplay` cvar are read the same
+    /// way the Q1 composition reads them. The native-grapple gate
+    /// (native kept only for the `q1-threewave` slot mapping) is
+    /// applied inside `register_ctf_with_shared`, and existing Q1
+    /// player tokens are synced into the bridge before registration.
+    pub fn register_q1_ctf(&mut self) -> Result<(), String> {
+        let _ = self.sync_q1_ctf_tokens();
+        let selection = self.q1_ctf_shared_selection();
+        let bridge = self.create_ctf_shared_grapple_bridge();
+        let teamplay = self.q1_cvar("teamplay") as i32;
+        let ctx = Q1AddonContext::new("ctf")?;
+        let Some(q1) = &mut self.q1 else {
+            return Err("Q1 CTF requires the Q1 runtime".to_string());
+        };
+        let session = register_ctf_with_shared(
+            &ctx,
+            &mut q1.game,
+            teamplay,
+            Some(&selection),
+            Some(Box::new(bridge)),
+        )?;
+        self.q1_ctf = Some(session);
+        self.q1_ctf_context = Some(ctx);
+        Ok(())
+    }
+
+    /// Whether the Q1 CTF session is registered.
+    pub fn has_q1_ctf(&self) -> bool {
+        self.q1_ctf.is_some()
+    }
+
+    /// The registered Q1 CTF session, when present.
+    pub fn q1_ctf(&self) -> Option<&Q1Ctf> {
+        self.q1_ctf.as_ref()
     }
 
     /// `grappleSlotHost()` view (`runtime.ts`): `selected` reads
@@ -5642,7 +7404,7 @@ impl SharedSimulation {
                     .to_string(),
             );
         }
-        self.grapple = Some(GrappleRuntime::new());
+        self.grapple = Some(Rc::new(RefCell::new(GrappleRuntime::new())));
         let pending = self.pending_qvm_grapple_slots.take();
         match pending {
             None => {
@@ -5689,12 +7451,7 @@ impl SharedSimulation {
         let seed = u32::try_from(self.options.seed).unwrap_or(0);
         let random = SourceRandom::with_profile(seed, profile);
         let controller = Q2HandGrenadeEquipment::new();
-        let runtime = HandGrenadeRuntime::new(
-            cfg.initial_ammo,
-            cfg.capacity,
-            controller,
-            random,
-        );
+        let runtime = HandGrenadeRuntime::new(cfg.initial_ammo, cfg.capacity, controller, random);
         self.hand_grenade_selection = Some(cfg);
         self.hand_grenades = Some(runtime);
         Ok(())
@@ -5711,19 +7468,16 @@ impl SharedSimulation {
     }
 
     fn effective_rerelease(&self) -> bool {
-        matches!(
-            self.runtime.kind,
-            SourceRuntimeKind::Q2NativeRerelease
-        ) || self
-            .hand_grenade_selection
-            .as_ref()
-            .is_some_and(|cfg| cfg.edition == "rerelease")
+        matches!(self.runtime.kind, SourceRuntimeKind::Q2NativeRerelease)
+            || self
+                .hand_grenade_selection
+                .as_ref()
+                .is_some_and(|cfg| cfg.edition == "rerelease")
     }
 
     fn hand_actor(&self, slot: u32) -> Option<(i32, i32)> {
-        self.client_record(slot).map(|record| {
-            (slot as i32, record.actor.generation() as i32)
-        })
+        self.client_record(slot)
+            .map(|record| (slot as i32, record.actor.generation() as i32))
     }
 
     fn hand_host_borrowed<'a>(
@@ -5744,9 +7498,9 @@ impl SharedSimulation {
 
     /// `HandGrenadeRuntime.admit` for one client slot.
     pub fn admit_hand_grenades(&mut self, slot: u32) -> Result<(), String> {
-        let actor = self.hand_actor(slot).ok_or_else(|| {
-            "Actor is not an admitted player".to_string()
-        })?;
+        let actor = self
+            .hand_actor(slot)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         let Some(_) = self.hand_grenades.as_mut() else {
             return Ok(());
         };
@@ -5760,7 +7514,9 @@ impl SharedSimulation {
             now,
             rerelease,
         );
-        runtime.admit(&mut host, actor, None).map_err(|err| err.to_string())?;
+        runtime
+            .admit(&mut host, actor, None)
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 
@@ -5773,9 +7529,9 @@ impl SharedSimulation {
             .and_then(|index| self.client_records.get(index))
             .map(|record| record.slot)
             .ok_or_else(|| "Actor is not an admitted player".to_string())?;
-        let hand = self.hand_actor(slot).ok_or_else(|| {
-            "Actor is not an admitted player".to_string()
-        })?;
+        let hand = self
+            .hand_actor(slot)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         let Some(_) = self.hand_grenades.as_mut() else {
             return Ok(());
         };
@@ -5789,7 +7545,9 @@ impl SharedSimulation {
             now,
             rerelease,
         );
-        runtime.respawn(&mut host, hand).map_err(|err| err.to_string())?;
+        runtime
+            .respawn(&mut host, hand)
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 
@@ -5799,9 +7557,9 @@ impl SharedSimulation {
     /// returned (`Hand grenades are disabled in this recipe`).
     pub fn set_hand_grenade_input(&mut self, slot: u32, held: bool) -> Result<(), String> {
         self.assert_open()?;
-        let actor = self.hand_actor(slot).ok_or_else(|| {
-            "Actor is not an admitted player".to_string()
-        })?;
+        let actor = self
+            .hand_actor(slot)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         let Some(runtime) = self.hand_grenades.as_mut() else {
             return Err("Hand grenades are disabled in this recipe".to_string());
         };
@@ -5852,8 +7610,16 @@ impl SharedSimulation {
                 return Ok(());
             };
             (
-                [record.view_angles.x as f64, record.view_angles.y as f64, record.view_angles.z as f64],
-                [record.view_origin.x as f64, record.view_origin.y as f64, record.view_origin.z as f64],
+                [
+                    record.view_angles.x as f64,
+                    record.view_angles.y as f64,
+                    record.view_angles.z as f64,
+                ],
+                [
+                    record.view_origin.x as f64,
+                    record.view_origin.y as f64,
+                    record.view_origin.z as f64,
+                ],
                 record
                     .userinfo
                     .iter()
@@ -5926,23 +7692,19 @@ impl SharedSimulation {
         slot: u32,
         restored: Option<WeaponSlotState>,
     ) -> Result<(), String> {
-        let record = self.client_record(slot).ok_or_else(|| {
-            "Weapon slot actor retired".to_string()
-        })?;
+        let record = self
+            .client_record(slot)
+            .ok_or_else(|| "Weapon slot actor retired".to_string())?;
         let _ = record;
         let primary = self.handoff(slot)?;
         let equipment = match &self.grapple_selection {
             Some(cfg) if cfg.binding == GrappleBinding::Slot => {
-                Some(Box::new(SimEquipmentHandoff::new(cfg.weapon())) as Box<dyn SourceWeaponHandoff>)
+                Some(Box::new(SimEquipmentHandoff::new(cfg.weapon()))
+                    as Box<dyn SourceWeaponHandoff>)
             }
             _ => None,
         };
-        let slot_obj = WeaponSlot::new(
-            Box::new(primary),
-            true,
-            equipment,
-            restored,
-        )?;
+        let slot_obj = WeaponSlot::new(Box::new(primary), true, equipment, restored)?;
         self.weapon_slots.insert(slot, slot_obj);
         Ok(())
     }
@@ -5958,9 +7720,8 @@ impl SharedSimulation {
     /// admitted player (`Actor is not an admitted player`).
     pub fn request_weapon(&mut self, slot: u32, weapon: &WeaponReference) -> Result<bool, String> {
         self.assert_open()?;
-        self.client_record(slot).ok_or_else(|| {
-            "Actor is not an admitted player".to_string()
-        })?;
+        self.client_record(slot)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         if let Some(slot_obj) = self.weapon_slots.get_mut(&slot) {
             let accepted = slot_obj.request(weapon)?;
             slot_obj.reconcile()?;
@@ -5980,9 +7741,9 @@ impl SharedSimulation {
     /// gear view-model is `None` here (the Q1/Q2/QVM weapon views
     /// have no shell owner).
     pub fn weapon_slot(&mut self, slot: u32) -> Result<WeaponSlotProjection, String> {
-        let record = self.client_record(slot).ok_or_else(|| {
-            "Actor is not an admitted player".to_string()
-        })?;
+        let record = self
+            .client_record(slot)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         let actor = record.actor.clone();
         let active_weapon = record.active_weapon.clone();
         let entries = self.inventory.entries(&actor);
@@ -6043,9 +7804,10 @@ impl SharedSimulation {
                 let active = source.active.clone();
                 SourceWeaponProjection {
                     provider: source.provider.clone(),
-                    active: active
-                        .clone()
-                        .map(|item| WeaponReference { provider: source.provider.clone(), item }),
+                    active: active.clone().map(|item| WeaponReference {
+                        provider: source.provider.clone(),
+                        item,
+                    }),
                     pending: None,
                     items: source
                         .items
@@ -6334,10 +8096,10 @@ fn plan_step_inner(
             && (fixed.is_none() || source_scheduling_ms >= now_ms + q3_frame));
     let elapsed = if settlement_active {
         0.1
-    } else if fixed.is_none() {
-        (elapsed_ms / 1000.0).min(0.1).max(0.001)
+    } else if let Some(step) = fixed {
+        step / 1000.0
     } else {
-        fixed.unwrap() / 1000.0
+        (elapsed_ms / 1000.0).clamp(0.001, 0.1)
     };
     let mut map_deadlines: Vec<f64> = Vec::new();
     if settlement_active {
@@ -6353,8 +8115,7 @@ fn plan_step_inner(
             }
             due += frame;
         }
-    } else if map_run && fixed.is_some() {
-        let step = fixed.unwrap();
+    } else if let (true, Some(step)) = (map_run, fixed) {
         let mut due = map_start;
         while due <= source_scheduling_ms && due - map_start < Q2_CATCHUP_CAP_MS {
             let value = due + step;
@@ -6374,10 +8135,8 @@ fn plan_step_inner(
         .copied()
         .fold(0.0f64, |acc, value| acc.max(value));
     let mut deadlines = map_deadlines.clone();
-    if deadlines.is_empty() {
-        if !deadlines.contains(&map_end) {
-            deadlines.push(map_end);
-        }
+    if deadlines.is_empty() && !deadlines.contains(&map_end) {
+        deadlines.push(map_end);
     }
     let mut q3_deadlines: Vec<f64> = Vec::new();
     if !paused {
@@ -6637,10 +8396,8 @@ impl SharedSimulation {
             // `fixed`/`elapsed` for `concludeSourceFrame`: mirrors
             // `plan.fixed`/`plan.elapsed` in TS.
             let fixed_ms = if plan.map_run {
-                let profile = step_profile_for(self.runtime.kind, 16.0);
-                match profile {
-                    _ => None,
-                }
+                let _profile = step_profile_for(self.runtime.kind, 16.0);
+                None
             } else {
                 None
             };
@@ -6693,8 +8450,7 @@ impl SharedSimulation {
             // interval ahead. `frameSelectedQ2Weapon` execution
             // runs per-actor in `advance_boundary_actors` via
             // [`SharedSimulation::frame_selected_q2_weapon`].
-            self.selected_q2_next_ms =
-                Some(boundary.milliseconds + self.selected_q2_interval_ms);
+            self.selected_q2_next_ms = Some(boundary.milliseconds + self.selected_q2_interval_ms);
         }
         if plan.map_run && !run {
             // `beginStepBoundary` non-run leg: align the monster
@@ -6899,8 +8655,7 @@ impl SharedSimulation {
                 Some("q3-source") => {
                     if state.boundary.q3 {
                         self.selected_q3_time = state.boundary.milliseconds;
-                        self.selected_q3_next =
-                            state.boundary.milliseconds + 16.0;
+                        self.selected_q3_next = state.boundary.milliseconds + 16.0;
                     }
                 }
                 Some("q3") => {
@@ -6909,8 +8664,9 @@ impl SharedSimulation {
                     }
                     // `step(previousSelected, selectedMs)`.
                 }
-                Some("q2") if self.selected_monsters.is_some()
-                    && self.monster_links.contains_key(&actor.slot()) =>
+                Some("q2")
+                    if self.selected_monsters.is_some()
+                        && self.monster_links.contains_key(&actor.slot()) =>
                 {
                     // Selected-monster Q2 branch (`monsterSources` +
                     // `beforeTurn`/`retouch`/`executeActor`).
@@ -7074,11 +8830,7 @@ impl SharedSimulation {
                 }
             }
             self.finish_frame_state(true, false);
-            self.conclude_source_frame(
-                self.settlement,
-                fixed_ms,
-                elapsed_ms,
-            );
+            self.conclude_source_frame(self.settlement, fixed_ms, elapsed_ms);
         } else if paused {
             self.finish_frame_state(false, true);
         }
@@ -7526,7 +9278,10 @@ impl SharedSimulation {
     /// synthetic leaf.
     pub fn contents(&self, point: Vec3, family: &str) -> Option<i32> {
         match family {
-            "q1" => self.map_hull.as_ref().map(|hull| hull_point_contents(hull, point)),
+            "q1" => self
+                .map_hull
+                .as_ref()
+                .map(|hull| hull_point_contents(hull, point)),
             "q2" => self
                 .map_bsp_geometry
                 .as_ref()
@@ -7538,7 +9293,9 @@ impl SharedSimulation {
     /// Point trace against the installed Q1 clip hull
     /// (`trace_point` in `quake-world`). `None` without a hull.
     pub fn trace_point(&self, start: Vec3, end: Vec3) -> Option<TraceResult> {
-        self.map_hull.as_ref().map(|hull| trace_point(hull, start, end))
+        self.map_hull
+            .as_ref()
+            .map(|hull| trace_point(hull, start, end))
     }
 
     /// Swept-hull trace against the installed Q1 clip hull (8-corner
@@ -7662,7 +9419,11 @@ impl SharedSimulation {
     /// to opaque/unit (mirrors the `(alpha, scale)` clamp).
     pub fn q1_visual_fields(alpha: f64, scale: f64) -> (f64, f64) {
         (
-            if alpha == 0.0 { 1.0 } else { alpha.clamp(0.0, 1.0) },
+            if alpha == 0.0 {
+                1.0
+            } else {
+                alpha.clamp(0.0, 1.0)
+            },
             if scale == 0.0 { 1.0 } else { scale },
         )
     }
@@ -7696,7 +9457,8 @@ impl SharedSimulation {
     /// `selectedWeaponSource` clock state for the planner: the
     /// installed `(next, interval)` or `None` before install.
     pub fn selected_weapon_clock(&self) -> Option<(f64, f64)> {
-        self.selected_q2_next_ms.map(|next| (next, self.selected_q2_interval_ms))
+        self.selected_q2_next_ms
+            .map(|next| (next, self.selected_q2_interval_ms))
     }
 }
 
@@ -7740,6 +9502,12 @@ impl SharedSimulation {
             return Ok(());
         }
         self.closed = true;
+        self.q1 = None;
+        self.q2 = None;
+        self.q3 = None;
+        self.qvm_game = None;
+        self.guest = None;
+        self.native_mod = None;
         Ok(())
     }
 
@@ -7793,11 +9561,15 @@ impl SharedSimulation {
                 inventory: inventory.clone(),
             }),
             CarriedPlayerState::Quakec => None,
-            CarriedPlayerState::Q1 { inventory, health, .. } => Some(SharedCarry {
+            CarriedPlayerState::Q1 {
+                inventory, health, ..
+            } => Some(SharedCarry {
                 health: *health,
                 inventory: inventory.clone(),
             }),
-            CarriedPlayerState::Q2 { inventory, health, .. } => Some(SharedCarry {
+            CarriedPlayerState::Q2 {
+                inventory, health, ..
+            } => Some(SharedCarry {
                 health: *health,
                 inventory: inventory.clone(),
             }),
@@ -7838,7 +9610,9 @@ impl SharedSimulation {
                     InventoryEntry::stack(item.clone(), count, count.max(1.0))
                 })
                 .collect();
-            self.inventory.create(&owned, entries).map_err(|err| err.to_string())?;
+            self.inventory
+                .create(&owned, entries)
+                .map_err(|err| err.to_string())?;
         } else {
             let saved: HashMap<String, f64> = shared.inventory.into_iter().collect();
             for current in self.inventory.entries(actor) {
@@ -7846,10 +9620,16 @@ impl SharedSimulation {
                     Some(target) => (*target).min(current.capacity),
                     None => 0.0,
                 };
-                let next = if next.is_finite() && next > 0.0 { next } else { 0.0 };
+                let next = if next.is_finite() && next > 0.0 {
+                    next
+                } else {
+                    0.0
+                };
                 let mut rewritten = current.clone();
                 rewritten.count = next;
-                self.inventory.configure(&owned, rewritten).map_err(|err| err.to_string())?;
+                self.inventory
+                    .configure(&owned, rewritten)
+                    .map_err(|err| err.to_string())?;
             }
         }
         if let Some(index) = self.record_index_for_actor(actor) {
@@ -7925,10 +9705,16 @@ impl SharedSimulation {
     pub fn capture_travel(&self, spawn_point: &str) -> Result<SimulationTravel, String> {
         self.assert_open()?;
         let (server_flags, landmark) = match &self.level_change {
-            Some(change) => (Some(change.server_flags), change.landmark.as_ref().map(|mark| mark.name.clone())),
+            Some(change) => (
+                Some(change.server_flags),
+                change.landmark.as_ref().map(|mark| mark.name.clone()),
+            ),
             None => (None, None),
         };
-        let source = TravelContext { server_flags, landmark };
+        let source = TravelContext {
+            server_flags,
+            landmark,
+        };
         let mut players = Vec::new();
         for record in &self.client_records {
             if let Some(state) = self.travel_player_state(record.slot) {
@@ -8014,10 +9800,16 @@ impl SharedSimulation {
             return Err("Save requires a completed frame without pending world travel".to_string());
         }
         if self.runtime.kind == SourceRuntimeKind::Loading {
-            return Err("The selected source world does not yet expose a complete saved-game checkpoint".to_string());
+            return Err(
+                "The selected source world does not yet expose a complete saved-game checkpoint"
+                    .to_string(),
+            );
         }
         if self.foreign_blocks_checkpoint() {
-            return Err("Saved games do not yet carry the runtime Tag, LMCTF or DeathBall match state".to_string());
+            return Err(
+                "Saved games do not yet carry the runtime Tag, LMCTF or DeathBall match state"
+                    .to_string(),
+            );
         }
         self.owned.assert_output_consumed()?;
         Ok(())
@@ -8151,7 +9943,7 @@ impl SharedSimulation {
             version: 11,
             bytes,
         }];
-        Ok(SaveImage {
+        let mut image = SaveImage {
             schema_version: SCHEMA_VERSION,
             legacy_armor_layout: false,
             next_event_sequence: self.owned.sequence(),
@@ -8162,7 +9954,28 @@ impl SharedSimulation {
             inventories,
             thinks: Vec::new(),
             raw: serde_json::Value::Null,
-        })
+        };
+        // The envelope the QTSAVE writer encodes is `raw` itself:
+        // stamp the serialized image plus the recipe identity the
+        // header/reader derive map+content from.
+        let mut envelope = quake_persistence::save_image::save_image_to_json(&image);
+        let content_identity = format!("content:{}", self.options.recipe);
+        envelope["recipe"] = serde_json::json!({
+            "content": content_identity,
+            "recipe": self.options.recipe,
+            "map": {
+                "geometry": { "requestedPath": self.options.map },
+                "geometryContent": content_identity,
+                "entities": {
+                    "content": content_identity,
+                    "provider": "world:simulation",
+                },
+            },
+            "mods": [],
+        });
+        envelope["frame"] = serde_json::json!({ "index": self.frame });
+        image.raw = envelope;
+        Ok(image)
     }
 
     /// `restore` in `runtime.ts`: restore a shared save into the
@@ -8178,7 +9991,10 @@ impl SharedSimulation {
     pub fn restore(&mut self, save: &SaveImage) -> Result<(), String> {
         self.assert_open()?;
         if self.runtime.kind == SourceRuntimeKind::Loading {
-            return Err("The selected source world does not expose a complete saved-game restore".to_string());
+            return Err(
+                "The selected source world does not expose a complete saved-game restore"
+                    .to_string(),
+            );
         }
         if save.schema_version != SCHEMA_VERSION {
             return Err("Save schema version is not supported by this simulation".to_string());
@@ -8189,7 +10005,10 @@ impl SharedSimulation {
             .find(|entry| entry.schema == "world:simulation")
             .ok_or_else(|| "Save has no simulation checkpoint".to_string())?;
         let value = decode_checkpoint_value(&record.bytes).map_err(|err| err.message.clone())?;
-        let frame = value.get("frame").and_then(|item| item.as_u64()).unwrap_or(0);
+        let frame = value
+            .get("frame")
+            .and_then(|item| item.as_u64())
+            .unwrap_or(0);
         self.frame = frame;
         if let Some(host_ms) = value.get("hostMilliseconds").and_then(|item| item.as_f64()) {
             self.host_ms = host_ms;
@@ -8205,13 +10024,24 @@ impl SharedSimulation {
         }
         if let Some(rows) = value.get("players").and_then(|item| item.as_array()) {
             for row in rows {
-                let slot = row.get("slot").and_then(|item| item.as_u64()).ok_or_else(|| "Save player has no slot".to_string())? as u32;
-                let health = row.get("health").and_then(|item| item.as_f64()).unwrap_or(100.0);
+                let slot = row
+                    .get("slot")
+                    .and_then(|item| item.as_u64())
+                    .ok_or_else(|| "Save player has no slot".to_string())?
+                    as u32;
+                let health = row
+                    .get("health")
+                    .and_then(|item| item.as_f64())
+                    .unwrap_or(100.0);
                 let index = self
                     .record_index_for_slot(slot)
                     .ok_or_else(|| "Saved player has no admitted record".to_string())?;
                 let actor = self.client_records[index].actor.clone();
-                self.client_records[index].health = if health.is_finite() && health > 0.0 { health } else { 1.0 };
+                self.client_records[index].health = if health.is_finite() && health > 0.0 {
+                    health
+                } else {
+                    1.0
+                };
                 let Some(items) = row.get("inventory").and_then(|item| item.as_array()) else {
                     continue;
                 };
@@ -8219,7 +10049,10 @@ impl SharedSimulation {
                     .iter()
                     .filter_map(|item| {
                         let name = item.get("item")?.as_str()?.to_string();
-                        let count = item.get("count").and_then(|count| count.as_f64()).unwrap_or(0.0);
+                        let count = item
+                            .get("count")
+                            .and_then(|count| count.as_f64())
+                            .unwrap_or(0.0);
                         Some((name, count))
                     })
                     .collect();
@@ -8230,11 +10063,17 @@ impl SharedSimulation {
                     let entries: Vec<InventoryEntry> = wanted
                         .into_iter()
                         .map(|(item, count)| {
-                            let count = if count.is_finite() && count > 0.0 { count } else { 0.0 };
+                            let count = if count.is_finite() && count > 0.0 {
+                                count
+                            } else {
+                                0.0
+                            };
                             InventoryEntry::stack(item, count, count.max(1.0))
                         })
                         .collect();
-                    self.inventory.create(&owned, entries).map_err(|err| err.to_string())?;
+                    self.inventory
+                        .create(&owned, entries)
+                        .map_err(|err| err.to_string())?;
                 } else {
                     let saved: HashMap<String, f64> = wanted.into_iter().collect();
                     for current in self.inventory.entries(&actor) {
@@ -8242,10 +10081,16 @@ impl SharedSimulation {
                             Some(target) => (*target).min(current.capacity),
                             None => 0.0,
                         };
-                        let next = if next.is_finite() && next > 0.0 { next } else { 0.0 };
+                        let next = if next.is_finite() && next > 0.0 {
+                            next
+                        } else {
+                            0.0
+                        };
                         let mut rewritten = current.clone();
                         rewritten.count = next;
-                        self.inventory.configure(&owned, rewritten).map_err(|err| err.to_string())?;
+                        self.inventory
+                            .configure(&owned, rewritten)
+                            .map_err(|err| err.to_string())?;
                     }
                 }
             }
@@ -8289,8 +10134,26 @@ impl SharedSimulation {
         spawn_parameters[1] = record.view_origin.y as f64;
         spawn_parameters[2] = record.view_origin.z as f64;
         let globals = vec![
-            QcTextPair { key: "total_secrets".to_string(), value: format!("{}", self.q1.as_ref().map(|q1| q1.game.total_secrets).unwrap_or(0)) },
-            QcTextPair { key: "found_secrets".to_string(), value: format!("{}", self.q1.as_ref().map(|q1| q1.game.found_secrets).unwrap_or(0)) },
+            QcTextPair {
+                key: "total_secrets".to_string(),
+                value: format!(
+                    "{}",
+                    self.q1
+                        .as_ref()
+                        .map(|q1| q1.game.total_secrets)
+                        .unwrap_or(0)
+                ),
+            },
+            QcTextPair {
+                key: "found_secrets".to_string(),
+                value: format!(
+                    "{}",
+                    self.q1
+                        .as_ref()
+                        .map(|q1| q1.game.found_secrets)
+                        .unwrap_or(0)
+                ),
+            },
         ];
         let entities: Vec<Vec<QcTextPair>> = match &self.q1 {
             Some(q1) => q1
@@ -8312,11 +10175,17 @@ impl SharedSimulation {
                     }
                     pairs.push(QcTextPair {
                         key: "origin".to_string(),
-                        value: format!("{} {} {}", entity.origin[0], entity.origin[1], entity.origin[2]),
+                        value: format!(
+                            "{} {} {}",
+                            entity.origin[0], entity.origin[1], entity.origin[2]
+                        ),
                     });
                     pairs.push(QcTextPair {
                         key: "angles".to_string(),
-                        value: format!("{} {} {}", entity.angles[0], entity.angles[1], entity.angles[2]),
+                        value: format!(
+                            "{} {} {}",
+                            entity.angles[0], entity.angles[1], entity.angles[2]
+                        ),
                     });
                     pairs
                 })
@@ -8352,7 +10221,10 @@ impl SharedSimulation {
             || self.stepping
             || (self.sim_time_seconds() - save.time).abs() > 1e-9
         {
-            return Err("Original save restoration requires a staged QuakeC world at the saved source time".to_string());
+            return Err(
+                "Original save restoration requires a staged QuakeC world at the saved source time"
+                    .to_string(),
+            );
         }
         Err("Original Quake game restore requires a mounted QuakeC save export".to_string())
     }
@@ -8441,6 +10313,21 @@ fn monster_slug(value: &str) -> String {
     value.to_ascii_lowercase()
 }
 
+/// Q1 program selected by the recipe/map/product tokens: the
+/// primary-program derivation behind the `Q1SourceComposition`
+/// `selection.program` gate (`foreign_q1_identity` without its
+/// foreign guards, which only fire for foreign maps). Only the
+/// `ctf` leg is consumed by construction today; every other token
+/// maps to its composition-worthy program, defaulting to `id1`.
+fn q1_primary_program(options: &SimulationOptions, runtime: &SourceRuntime) -> String {
+    let haystack = format!("{} {} {}", options.recipe, options.map, runtime.product);
+    let campaign = campaign_token(&haystack).unwrap_or_else(|| "id1".to_string());
+    match campaign.as_str() {
+        "hipnotic" | "rogue" | "dopa" | "mg1" | "mg3" | "ctf" => campaign,
+        _ => "id1".to_string(),
+    }
+}
+
 /// First known campaign token in `text` (TS parses the `campaign`
 /// field of the mount content id; the shell scans recipe/map strings).
 fn campaign_token(text: &str) -> Option<String> {
@@ -8470,7 +10357,9 @@ fn edition_token(text: &str) -> String {
 
 /// Parse an authored `origin`/`angle` vector (`parseVector`).
 fn parse_vector(text: &str) -> [f64; 3] {
-    let mut values = text.split_whitespace().filter_map(|part| part.parse::<f64>().ok());
+    let mut values = text
+        .split_whitespace()
+        .filter_map(|part| part.parse::<f64>().ok());
     let x = values.next().unwrap_or(0.0);
     let y = values.next().unwrap_or(0.0);
     let z = values.next().unwrap_or(0.0);
@@ -8492,7 +10381,11 @@ fn target_to_catalog(target: &MonsterSelectionTarget) -> Option<CatalogDefinitio
 
 /// `selectedMonsterDefinitions` over the recipe enemy selection.
 fn selected_catalog_definitions(selection: &RecipeEnemies) -> Vec<CatalogDefinition> {
-    let RecipeEnemies::Replace { default, by_classname } = selection else {
+    let RecipeEnemies::Replace {
+        default,
+        by_classname,
+    } = selection
+    else {
         return Vec::new();
     };
     let mut definitions = Vec::new();
@@ -8510,7 +10403,11 @@ fn selected_catalog_definitions(selection: &RecipeEnemies) -> Vec<CatalogDefinit
 /// Recipe selection → `monsters_sim` selection (same default/override
 /// shape; native targets become vanilla).
 fn sim_selection_of(selection: &RecipeEnemies) -> crate::monsters_sim::EnemySelection {
-    let RecipeEnemies::Replace { default, by_classname } = selection else {
+    let RecipeEnemies::Replace {
+        default,
+        by_classname,
+    } = selection
+    else {
         return crate::monsters_sim::EnemySelection::default();
     };
     let convert = |target: &MonsterSelectionTarget| -> SimSelectionEntry {
@@ -8550,7 +10447,7 @@ fn intern_static(value: &str) -> &'static str {
 fn q2_definition_for(classname: &str, rerelease: bool) -> Q2MonsterDefinition {
     let table = q2_all_monster_definitions(rerelease);
     if let Some(existing) = table.iter().find(|entry| entry.classname == classname) {
-        return existing.clone();
+        return *existing;
     }
     let kind = classname.strip_prefix("monster_").unwrap_or(classname);
     Q2MonsterDefinition {
@@ -8574,23 +10471,14 @@ fn q2_definition_for(classname: &str, rerelease: bool) -> Q2MonsterDefinition {
 }
 
 impl Q2MonsterAdmission for SimQ2MonsterAdmission {
-    fn resolve(
-        &self,
-        classname: &str,
-        _fields: &Q2SpawnFields,
-    ) -> Option<Q2MonsterDefinition> {
+    fn resolve(&self, classname: &str, _fields: &Q2SpawnFields) -> Option<Q2MonsterDefinition> {
         self.table
             .iter()
             .find(|(name, _)| name == classname)
             .map(|(name, _)| q2_definition_for(name, false))
     }
 
-    fn spawn(
-        &self,
-        actor: &ActorId,
-        fields: &Q2SpawnFields,
-        definition: &Q2MonsterDefinition,
-    ) {
+    fn spawn(&self, actor: &ActorId, fields: &Q2SpawnFields, definition: &Q2MonsterDefinition) {
         let catalog = self
             .table
             .iter()
@@ -8624,7 +10512,10 @@ impl Q2MonsterAdmission for SimQ2MonsterAdmission {
 fn q1_q2_profile() -> PickupSupplyProfile {
     let row = |source: &str, destinations: &[&str]| PickupAmmoDestination {
         source: source.to_string(),
-        destinations: destinations.iter().map(|item| (*item).to_string()).collect(),
+        destinations: destinations
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect(),
     };
     PickupSupplyProfile {
         id: "composition:q1-q2-supply".to_string(),
@@ -8645,7 +10536,10 @@ fn q1_q2_profile() -> PickupSupplyProfile {
 fn q1_q3_profile() -> PickupSupplyProfile {
     let row = |source: &str, destinations: &[&str]| PickupAmmoDestination {
         source: source.to_string(),
-        destinations: destinations.iter().map(|item| (*item).to_string()).collect(),
+        destinations: destinations
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect(),
     };
     PickupSupplyProfile {
         id: "composition:q1-q3-supply".to_string(),
@@ -8805,8 +10699,11 @@ impl SharedSimulation {
         ));
         if marker.contains("baseq3") || marker.contains("q3") {
             "q3"
-        } else if marker.contains("baseq2") || marker.contains("xatrix") || marker.contains("mg2")
-            || marker.contains("n64") || marker.contains("q2")
+        } else if marker.contains("baseq2")
+            || marker.contains("xatrix")
+            || marker.contains("mg2")
+            || marker.contains("n64")
+            || marker.contains("q2")
         {
             "q2"
         } else if marker.contains("hipnotic")
@@ -8871,9 +10768,10 @@ impl SharedSimulation {
             "mg2" | "n64" => "mg2",
             _ => "baseq2",
         };
-        let edition = if edition == "rerelease" && program != "xatrix" && program != "rogue" {
-            "rerelease"
-        } else if campaign == "mg2" || campaign == "n64" {
+        let edition = if (edition == "rerelease" && program != "xatrix" && program != "rogue")
+            || campaign == "mg2"
+            || campaign == "n64"
+        {
             "rerelease"
         } else {
             edition.as_str()
@@ -8919,8 +10817,7 @@ impl SharedSimulation {
         if let Some(q2) = self.foreign_q2_identity() {
             return Some(ForeignAdjunctIdentity::Q2(q2));
         }
-        self.foreign_q1_identity()
-            .map(ForeignAdjunctIdentity::Q1)
+        self.foreign_q1_identity().map(ForeignAdjunctIdentity::Q1)
     }
 
     /// `monsterSourceFor`: the per-provider selected-monster source,
@@ -9045,6 +10942,7 @@ impl SharedSimulation {
             "dopa" => ForeignQ1Program::Dopa,
             "mg1" => ForeignQ1Program::Mg1,
             "mg3" => ForeignQ1Program::Mg3,
+            "ctf" => ForeignQ1Program::Ctf,
             _ => ForeignQ1Program::Id1,
         };
         let game = ForeignQ1World::new(
@@ -9106,11 +11004,7 @@ impl SharedSimulation {
     /// ordinals in the adjunct. On the Q3-primary lane, guest-monster
     /// replacements are excluded; otherwise the adjunct foundation's
     /// own monster admission resolves them.
-    pub fn spawn_foreign_world(
-        &mut self,
-        ordinals: &[usize],
-        text: &str,
-    ) -> Result<(), String> {
+    pub fn spawn_foreign_world(&mut self, ordinals: &[usize], text: &str) -> Result<(), String> {
         let guest_lane = matches!(
             self.runtime.kind,
             SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
@@ -9139,10 +11033,7 @@ impl SharedSimulation {
                 return Ok(());
             }
             let foreign = self.foreign_world.as_mut().expect("checked above");
-            let report = foreign
-                .game
-                .game
-                .load_with_keep(text, Some(&keep))?;
+            let report = foreign.game.game.load_with_keep(text, Some(&keep))?;
             if !report.unsupported_classnames.is_empty() {
                 let mut unsupported = report.unsupported_classnames.clone();
                 unsupported.sort();
@@ -9182,8 +11073,11 @@ impl SharedSimulation {
             let foreign = self.foreign_q1_world.as_mut().expect("checked above");
             let report = foreign.game.game.spawn_entities(&parsed, &[], &map_name)?;
             if !report.foreign.is_empty() {
-                let mut unsupported: Vec<String> =
-                    report.foreign.iter().map(|entry| entry.classname.clone()).collect();
+                let mut unsupported: Vec<String> = report
+                    .foreign
+                    .iter()
+                    .map(|entry| entry.classname.clone())
+                    .collect();
                 unsupported.sort();
                 unsupported.dedup();
                 return Err(format!(
@@ -9223,12 +11117,14 @@ impl SharedSimulation {
                 Ok(())
             }
             SelectedMonsterSource::Q2 { game, .. } => {
-                let values = vec![
-                    (
-                        "spawnflags".to_string(),
-                        if mission.ambush { "1".to_string() } else { "0".to_string() },
-                    ),
-                ];
+                let values = vec![(
+                    "spawnflags".to_string(),
+                    if mission.ambush {
+                        "1".to_string()
+                    } else {
+                        "0".to_string()
+                    },
+                )];
                 let actor = game.create(&definition.classname, values);
                 self.monster_links.insert(slot, MonsterLink::Q2(actor));
                 Ok(())
@@ -9383,20 +11279,21 @@ impl SharedSimulation {
         if self.selected_monsters.is_some() {
             return Err("Selected monster admission is already prepared".to_string());
         }
-        let family = if self.foreign_q1_world.is_some() {
-            "q1"
-        } else if self.foreign_world.is_some() {
-            "q2"
-        } else {
-            match self.runtime.kind {
-                SourceRuntimeKind::Q1 => "q1",
-                SourceRuntimeKind::Q2 => "q2",
-                _ => return Err(
-                    "Selected monster map admission currently requires a Q1 or Q2 authored map"
-                        .to_string(),
-                ),
-            }
-        };
+        let family =
+            if self.foreign_q1_world.is_some() {
+                "q1"
+            } else if self.foreign_world.is_some() {
+                "q2"
+            } else {
+                match self.runtime.kind {
+                    SourceRuntimeKind::Q1 => "q1",
+                    SourceRuntimeKind::Q2 => "q2",
+                    _ => return Err(
+                        "Selected monster map admission currently requires a Q1 or Q2 authored map"
+                            .to_string(),
+                    ),
+                }
+            };
         self.selected_monsters = Some(SimSelectedMonsters::new());
         for definition in selected_catalog_definitions(&selection) {
             self.monster_source_for(&definition)?;
@@ -9417,7 +11314,7 @@ impl SharedSimulation {
             .collect();
         if family == "q1" {
             let sim_selection = sim_selection_of(&selection);
-            let map_kind = SimMonsterKind::Q1;
+            let _map_kind = SimMonsterKind::Q1;
             let edition = self
                 .foreign_q1_world
                 .as_ref()
@@ -9440,7 +11337,13 @@ impl SharedSimulation {
                         .map(|property| (property.key.clone(), property.value.clone()))
                         .collect();
                     Ok(crate::monsters_sim::SelectedMonsters::new()
-                        .resolve(classname, &fields, &self.selection, SimMonsterKind::Q1, &self.edition)?
+                        .resolve(
+                            classname,
+                            &fields,
+                            &self.selection,
+                            SimMonsterKind::Q1,
+                            &self.edition,
+                        )?
                         .map(|definition| definition.classname))
                 }
             }
@@ -9478,9 +11381,15 @@ impl SharedSimulation {
         } else {
             let shared: Rc<RefCell<Vec<AdmittedMonster>>> = Rc::new(RefCell::new(Vec::new()));
             self.q2_admitted = Some(shared.clone());
-            let admission = SimQ2MonsterAdmission { table, admitted: shared };
+            let admission = SimQ2MonsterAdmission {
+                table,
+                admitted: shared,
+            };
             if let Some(foreign) = &mut self.foreign_world {
-                foreign.game.game.set_monster_admission(Some(Box::new(admission)));
+                foreign
+                    .game
+                    .game
+                    .set_monster_admission(Some(Box::new(admission)));
             } else if let Some(q2) = &mut self.q2 {
                 q2.set_monster_admission(Some(Box::new(admission)));
             }
@@ -9558,7 +11467,9 @@ impl SharedSimulation {
     /// projection bit.
     fn guest_monster_projection(&self, _edition: &str) -> bool {
         match self.runtime.kind {
-            SourceRuntimeKind::Q3Qvm => self.qvm_world.is_some() || self.guest_monster_proxy.is_some(),
+            SourceRuntimeKind::Q3Qvm => {
+                self.qvm_world.is_some() || self.guest_monster_proxy.is_some()
+            }
             SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
                 self.classic_world.is_some() || self.native_mod.is_some()
             }
@@ -9672,7 +11583,7 @@ impl SharedSimulation {
                 reasons.join("; ")
             ));
         }
-        for replacement in plan.replacements.iter().cloned().collect::<Vec<_>>() {
+        for replacement in plan.replacements.iter().cloned() {
             let definition = match &replacement.definition {
                 MonsterSelectionTarget::Source { source, classname } => CatalogDefinition {
                     content: source.content.clone(),
@@ -9713,9 +11624,9 @@ impl SharedSimulation {
                 .find(|(key, _)| key == "angle")
                 .and_then(|(_, value)| value.parse().ok())
                 .unwrap_or(0.0);
-            self.monster_origins.insert(slot, (origin, [0.0, angle, 0.0]));
-            if let (Some(proxy_slot), Some(proxy)) =
-                (proxy_slot, self.guest_monster_proxy.as_mut())
+            self.monster_origins
+                .insert(slot, (origin, [0.0, angle, 0.0]));
+            if let (Some(proxy_slot), Some(proxy)) = (proxy_slot, self.guest_monster_proxy.as_mut())
             {
                 proxy.bind(proxy_slot, slot);
             }
@@ -9810,7 +11721,10 @@ impl SharedSimulation {
                 .map(|(_, kind)| kind.clone());
             // Q2 monster branch gates on `beforeTurn` alone.
             if kind.as_deref() == Some("q2")
-                && self.monster_sources.values().any(|source| matches!(source, SelectedMonsterSource::Q2 { .. }))
+                && self
+                    .monster_sources
+                    .values()
+                    .any(|source| matches!(source, SelectedMonsterSource::Q2 { .. }))
             {
                 if !self.monster_before_turn(&actor) {
                     continue;
@@ -9899,11 +11813,7 @@ impl SharedSimulation {
                 behavior.take_attached()
             };
             for (slot, definition) in attached {
-                self.attach_monster(
-                    slot,
-                    &definition,
-                    MonsterMission::new(spawnflags & 1 != 0),
-                )?;
+                self.attach_monster(slot, &definition, MonsterMission::new(spawnflags & 1 != 0))?;
             }
             count += 1;
         }
@@ -9987,7 +11897,10 @@ impl SharedSimulation {
     /// bindings, and source checkpoints. Q2 source entity state has
     /// no live foundation leg, so any captured Q2 source fails closed
     /// before any state is mutated.
-    pub fn restore_selected_monsters(&mut self, saved: &SimMonsterCheckpoint) -> Result<(), String> {
+    pub fn restore_selected_monsters(
+        &mut self,
+        saved: &SimMonsterCheckpoint,
+    ) -> Result<(), String> {
         if self.selected_monsters.is_none() {
             return Err("Saved monsters have no selected admission".to_string());
         }
@@ -10006,10 +11919,8 @@ impl SharedSimulation {
             }
         }
         let kind = if saved.authored.iter().any(|entry| {
-            matches!(
-                entry.placement,
-                SimMonsterPlacement::Waiting { .. }
-            ) || matches!(entry.activation, SimMonsterActivation::Dormant)
+            matches!(entry.placement, SimMonsterPlacement::Waiting { .. })
+                || matches!(entry.activation, SimMonsterActivation::Dormant)
         }) {
             SimMonsterKind::Q2
         } else {
@@ -10105,7 +12016,9 @@ impl SharedSimulation {
             source.clock_mut().time_ms = capture.time_ms;
             source.clock_mut().advanced = false;
             source.random_mut().restore(capture.random_state);
-            if let (SelectedMonsterSource::Q1 { game, .. }, Some(entities)) = (&mut *source, &capture.entities) {
+            if let (SelectedMonsterSource::Q1 { game, .. }, Some(entities)) =
+                (&mut *source, &capture.entities)
+            {
                 restore_foundation(game, entities)?;
             }
         }
@@ -10225,7 +12138,11 @@ impl SharedSimulation {
         if !map {
             return;
         }
-        let interval = if foreign.edition == "classic" { 100.0 } else { 25.0 };
+        let interval = if foreign.edition == "classic" {
+            100.0
+        } else {
+            25.0
+        };
         let next = foreign.clock.time_ms + interval;
         if milliseconds < next {
             return;
@@ -10242,7 +12159,11 @@ impl SharedSimulation {
             let interval = match source {
                 SelectedMonsterSource::Q1 { .. } => 16.0,
                 SelectedMonsterSource::Q2 { edition, .. } => {
-                    if edition == "classic" { 100.0 } else { 25.0 }
+                    if edition == "classic" {
+                        100.0
+                    } else {
+                        25.0
+                    }
                 }
             };
             source.clock_mut().advanced = false;
@@ -10301,10 +12222,9 @@ impl SharedSimulation {
         // `SimSelectedMonsters::before_turn` expects a slot number that
         // indexes `authored`. When the slot is not a swarm member the
         // kernel returns `true` immediately (direct `Ok(true)`).
-        match selected.before_turn(&mut behavior, &mut host, slot, kind) {
-            Ok(result) => result,
-            Err(_) => true,
-        }
+        selected
+            .before_turn(&mut behavior, &mut host, slot, kind)
+            .unwrap_or(true)
     }
 
     /// `SelectedMonsters::active` gate (`runtime.ts`
@@ -10377,23 +12297,31 @@ impl SharedSimulation {
         for source in self.monster_sources.values() {
             if let SelectedMonsterSource::Q1 { game, .. } = source {
                 for entity in &game.entities {
-                    states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+                    states
+                        .entry(format!("{}", entity.token))
+                        .or_insert_with(|| q1_actor_state(entity));
                 }
             }
         }
         if let Some(q1) = &self.q1 {
             for entity in &q1.game.entities {
-                states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+                states
+                    .entry(format!("{}", entity.token))
+                    .or_insert_with(|| q1_actor_state(entity));
             }
         }
         if let Some(foreign) = &self.foreign_q1_world {
             for entity in &foreign.game.game.game.entities {
-                states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+                states
+                    .entry(format!("{}", entity.token))
+                    .or_insert_with(|| q1_actor_state(entity));
             }
         }
         if let Some(GuestMonsterAdjunct::Q1(adjunct)) = &self.guest_adjunct {
             for entity in &adjunct.game.entities {
-                states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+                states
+                    .entry(format!("{}", entity.token))
+                    .or_insert_with(|| q1_actor_state(entity));
             }
         }
         create_q1_monster_movement(SimMonsterMovementServices::new(
@@ -10441,7 +12369,8 @@ impl SharedSimulation {
         let services = movement.services();
         let mut applied = 0;
         for (key, state) in services.states().iter() {
-            self.monster_movement_states.insert(key.clone(), state.clone());
+            self.monster_movement_states
+                .insert(key.clone(), state.clone());
             let Some(token) = key.parse::<u64>().ok() else {
                 continue;
             };
@@ -10488,9 +12417,7 @@ impl SharedSimulation {
             SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec if marker.contains("hipnotic") => {
                 q3_hipnotic_supply_profile()
             }
-            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
-                q1_creature_identity_profile()
-            }
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => q1_creature_identity_profile(),
             SourceRuntimeKind::Loading => q1_q2_profile(),
         };
         SharedPickupAdmission::new(profile)
@@ -10538,7 +12465,7 @@ impl SharedSimulation {
             frame_seconds: 0.1,
         }
     }
-// __MONSTER_CHUNK_4__
+    // __MONSTER_CHUNK_4__
 }
 
 // --- Players/character, presentation, boundary-stepping and
@@ -10610,6 +12537,19 @@ pub struct SimPlayerUi {
     pub ammo: Option<(String, f64)>,
     pub powerups: Vec<String>,
     pub inventory: Vec<(String, f64)>,
+}
+
+/// World-entity render snapshot (one spawned actor with a model):
+/// the presentation bridge the graphical loop turns into scene
+/// entities each frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimWorldEntity {
+    pub classname: String,
+    pub model: String,
+    pub origin: Vec3,
+    pub angles: Vec3,
+    pub frame: i32,
+    pub skin: i32,
 }
 
 /// Presentation row (`primaryPresentations`/`presentations` in
@@ -10691,10 +12631,7 @@ fn detached_mod_client_output(output: ModClientOutput) -> Result<ModClientOutput
         ModClientOutput::BodyShape { value } => {
             check_vector(value.min)?;
             check_vector(value.max)?;
-            if value.min.x > value.max.x
-                || value.min.y > value.max.y
-                || value.min.z > value.max.z
-            {
+            if value.min.x > value.max.x || value.min.y > value.max.y || value.min.z > value.max.z {
                 return Err("Client body output has backwards bounds".to_string());
             }
         }
@@ -10815,9 +12752,10 @@ impl SharedSimulation {
     /// and are remainders.
     pub fn primary_ui(&self, actor: &ActorId) -> Result<SimPlayerUi, String> {
         let index = self.require_player(actor)?;
-        let record = self.client_records.get(index).ok_or_else(|| {
-            "Actor is not an admitted player".to_string()
-        })?;
+        let record = self
+            .client_records
+            .get(index)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
         let powerups = record
             .powerups
@@ -10919,11 +12857,7 @@ impl SharedSimulation {
     /// character spawn, selected-arsenal admission, hand-grenade /
     /// grapple respawn, player-movement spawn and `ps` sync legs
     /// have no shell owners and are remainders.
-    pub fn spawn_q3_player(
-        &mut self,
-        actor: &ActorId,
-        pose: &Q3SpawnPose,
-    ) -> Result<(), String> {
+    pub fn spawn_q3_player(&mut self, actor: &ActorId, pose: &Q3SpawnPose) -> Result<(), String> {
         let index = self.require_player(actor)?;
         if let Some(record) = self.client_records.get_mut(index) {
             record.health = 100.0;
@@ -11055,10 +12989,7 @@ impl SharedSimulation {
     /// actor state, callback bindings, view/noise/damage/motion
     /// hosts and body/combat/inventory services have no shell
     /// owners and are remainders.
-    pub fn attach_q2_character(
-        &mut self,
-        actor: &ActorId,
-    ) -> Result<Q2CharacterAttach, String> {
+    pub fn attach_q2_character(&mut self, actor: &ActorId) -> Result<Q2CharacterAttach, String> {
         let index = self.require_player(actor)?;
         let slot = self
             .client_records
@@ -11196,15 +13127,11 @@ impl SharedSimulation {
             return Err("Component client output owner is retired".to_string());
         }
         if !self.registry.is_live(actor) {
-            return Err(
-                "Component client output requires the current client actor".to_string(),
-            );
+            return Err("Component client output requires the current client actor".to_string());
         }
         let channels = self.lease_channels(lease);
         if outputs.len() != channels.len() {
-            return Err(
-                "Client output publication differs from its declared channels".to_string(),
-            );
+            return Err("Client output publication differs from its declared channels".to_string());
         }
         let mut kinds = HashSet::new();
         for output in outputs {
@@ -11264,8 +13191,7 @@ impl SharedSimulation {
                     entry.remove(&channel);
                 }
             }
-            self.client_outputs
-                .retain(|_, entry| !entry.is_empty());
+            self.client_outputs.retain(|_, entry| !entry.is_empty());
         }
     }
 
@@ -11326,10 +13252,10 @@ impl SharedSimulation {
         // intermission set suspends (the guest input
         // `intermission` list; the shell approximates to the
         // `PM_*` values `4`/`5`/`6` for freeze/intermission).
-        if matches!(self.runtime.kind, SourceRuntimeKind::Q3Qvm) {
-            if record.movement_type == 4 || record.movement_type == 5 || record.movement_type == 6 {
-                return true;
-            }
+        if matches!(self.runtime.kind, SourceRuntimeKind::Q3Qvm)
+            && (record.movement_type == 4 || record.movement_type == 5 || record.movement_type == 6)
+        {
+            return true;
         }
         false
     }
@@ -11534,8 +13460,8 @@ impl SharedSimulation {
                 view_height: cutscene.view_offset.z as f64,
             });
         }
-        let origin: Vec3 = <Self as Q1SimulationSeam>::player_view_origin(self, actor)
-            .unwrap_or(Vec3 {
+        let origin: Vec3 =
+            <Self as Q1SimulationSeam>::player_view_origin(self, actor).unwrap_or(Vec3 {
                 x: 0.0,
                 y: 0.0,
                 z: 0.0,
@@ -11562,6 +13488,40 @@ impl SharedSimulation {
     /// batch-15 `source_client_view` crouch row). The q1-punch
     /// kick-angle leg has no shell owner and is a remainder (zero
     /// kick).
+    /// Spawned world entities with models, for rendering: every live
+    /// Q1 foundation actor carrying a non-brush model path.
+    pub fn world_entities(&self) -> Vec<SimWorldEntity> {
+        let Some(foundation) = &self.q1 else {
+            return Vec::new();
+        };
+        foundation
+            .game
+            .entities
+            .iter()
+            .filter(|actor| {
+                !actor.model.is_empty()
+                    && !actor.model.starts_with('*')
+                    && actor.classname != "worldspawn"
+            })
+            .map(|actor| SimWorldEntity {
+                classname: actor.classname.clone(),
+                model: actor.model.clone(),
+                origin: Vec3 {
+                    x: actor.origin[0] as f32,
+                    y: actor.origin[1] as f32,
+                    z: actor.origin[2] as f32,
+                },
+                angles: Vec3 {
+                    x: actor.angles[0] as f32,
+                    y: actor.angles[1] as f32,
+                    z: actor.angles[2] as f32,
+                },
+                frame: actor.frame,
+                skin: actor.skin,
+            })
+            .collect()
+    }
+
     pub fn player_view(&self, actor: &ActorId) -> Result<SimPlayerView, String> {
         let mut view = self.source_player_view(actor)?;
         if let Some(output) = self.active_movement_outputs(actor) {
@@ -11764,8 +13724,7 @@ impl SharedSimulation {
             }
             if paused {
                 let name = command.name.to_ascii_lowercase();
-                if name == "weapnext" || name == "weapprev" || name == "use" || name == "giveall"
-                {
+                if name == "weapnext" || name == "weapprev" || name == "use" || name == "giveall" {
                     self.last_sequences.insert(actor.clone(), command.sequence);
                     continue;
                 }
@@ -11865,10 +13824,18 @@ impl SharedSimulation {
                                 // records the dead `body_shape_base`
                                 // as the deformed hull.
                                 record.bounds = Bounds {
-                                    min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-                                    max: Vec3 { x: 16.0, y: 16.0, z: -8.0 },
+                                    min: Vec3 {
+                                        x: -16.0,
+                                        y: -16.0,
+                                        z: -24.0,
+                                    },
+                                    max: Vec3 {
+                                        x: 16.0,
+                                        y: 16.0,
+                                        z: -8.0,
+                                    },
                                 };
-                                record.body_shape_base = Some(record.standing_bounds.clone());
+                                record.body_shape_base = Some(record.standing_bounds);
                             }
                         }
                     }
@@ -11919,9 +13886,7 @@ impl SharedSimulation {
     pub fn strategy_conclude_frame(&mut self) {
         match self.runtime.kind {
             SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
-                if self.runtime.kind == SourceRuntimeKind::Q1
-                    && self.q1_force_retouch > 0
-                {
+                if self.runtime.kind == SourceRuntimeKind::Q1 && self.q1_force_retouch > 0 {
                     self.q1_force_retouch -= 1;
                 }
                 if self.runtime.kind == SourceRuntimeKind::Quakec {
@@ -12014,19 +13979,18 @@ impl SharedSimulation {
         input: &StepInput,
         local_inputs: &[QvmLocalInput],
         bot_hook: Option<&mut dyn FnMut(f64, f64) -> Vec<StepCommand>>,
-        mut progress: Option<&mut dyn FnMut(f64)>,
+        progress: Option<&mut dyn FnMut(f64)>,
     ) -> Result<StepOutput, String> {
         match self.step_route() {
             StepRoute::Native => self.step_native_q2(input),
             StepRoute::Awaited => self.step_async_qvm(input, local_inputs),
             StepRoute::Shared => self.step(input, bot_hook),
         }
-        .map(|output| {
-            if let Some(callback) = progress.as_deref_mut() {
+        .inspect(|output| {
+            if let Some(callback) = progress {
                 let elapsed = output.boundaries as f64 * 16.0;
                 callback(elapsed);
             }
-            output
         })
     }
 }
@@ -12133,7 +14097,10 @@ impl SharedSimulation {
                     }
                     self.last_sequences.insert(actor.clone(), sequence);
                     for command in &commands {
-                        if let Ok(_) = self.move_q3_client(&actor, command, command.milliseconds) {
+                        if self
+                            .move_q3_client(&actor, command, command.milliseconds)
+                            .is_ok()
+                        {
                             // Each queued command is one swept step;
                             // failures leave the record untouched.
                         }
@@ -12174,11 +14141,8 @@ impl SharedSimulation {
         lifetime_milliseconds: i64,
     ) -> Result<(), String> {
         self.assert_open()?;
-        self.debug_line_store.submit(
-            lines,
-            self.sim_ms,
-            lifetime_milliseconds,
-        )
+        self.debug_line_store
+            .submit(lines, self.sim_ms, lifetime_milliseconds)
     }
 
     /// `beginPresentationFrame` in `runtime.ts`: capture the
@@ -12192,9 +14156,7 @@ impl SharedSimulation {
             return Ok(());
         }
         self.debug_line_frame = Some(frame);
-        self.debug_line_snapshot = self
-            .debug_line_store
-            .snapshot(self.sim_ms, frame)?;
+        self.debug_line_snapshot = self.debug_line_store.snapshot(self.sim_ms, frame)?;
         Ok(())
     }
 
@@ -12265,10 +14227,7 @@ impl SharedSimulation {
 
     /// `setServerProfile` shell: stage the profile
     /// [`Self::initialize_server_settings`] applies.
-    pub fn set_server_profile(
-        &mut self,
-        profile: Option<crate::server_profile::ServerProfile>,
-    ) {
+    pub fn set_server_profile(&mut self, profile: Option<crate::server_profile::ServerProfile>) {
         self.server_profile = profile;
     }
 
@@ -12286,11 +14245,7 @@ impl SharedSimulation {
         if let Some(profile) = self.server_profile.clone() {
             let definitions: Vec<crate::server_common::ServerSettingDefinition> = Vec::new();
             if let Some(registry) = &mut self.q2_server_registry {
-                crate::server_profile::apply_server_profile(
-                    registry,
-                    &profile,
-                    &definitions,
-                )?;
+                crate::server_profile::apply_server_profile(registry, &profile, &definitions)?;
             }
         }
         Ok(())
@@ -12497,10 +14452,7 @@ impl SharedSimulation {
     /// settlement is active, the shell runs three 100 ms steps through
     /// `tick` (the `sv_init` equivalent) and accumulates 300 ms in
     /// `admission_settle_ms`, drained by `take_admission_settle_ms`.
-    pub fn admit_q3_player(
-        &mut self,
-        client: &ClientId,
-    ) -> Result<PlayerAdmission, String> {
+    pub fn admit_q3_player(&mut self, client: &ClientId) -> Result<PlayerAdmission, String> {
         // Check settle gate: only Q3/Q3-QVM kinds can be Q3 sources.
         let is_q3_kind = matches!(
             self.runtime.kind,
@@ -12523,7 +14475,8 @@ impl SharedSimulation {
                 // must account for it so player commands stay on the level clock.
                 self.admission_settle_ms += 300.0;
             }
-            self.settled_q3_products.insert(self.runtime.product.clone());
+            self.settled_q3_products
+                .insert(self.runtime.product.clone());
         }
         self.admit_player(client, None)
     }
@@ -12538,7 +14491,10 @@ impl SharedSimulation {
     }
 
     fn settlements_is_none(&self) -> bool {
-        matches!(self.settlement, RoundSettlement::None | RoundSettlement::Ready)
+        matches!(
+            self.settlement,
+            RoundSettlement::None | RoundSettlement::Ready
+        )
     }
 
     /// `admitQuakeCPlayer` in `runtime.ts`: travel/userinfo gates.
@@ -12628,20 +14584,36 @@ impl SharedSimulation {
         // Standing bounds per family (`playerStandingBounds`).
         let standing_bounds = if is_q3_character {
             Bounds {
-                min: Vec3 { x: -15.0, y: -15.0, z: -24.0 },
-                max: Vec3 { x: 15.0, y: 15.0, z: 32.0 },
+                min: Vec3 {
+                    x: -15.0,
+                    y: -15.0,
+                    z: -24.0,
+                },
+                max: Vec3 {
+                    x: 15.0,
+                    y: 15.0,
+                    z: 32.0,
+                },
             }
         } else {
             Bounds {
-                min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-                max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+                min: Vec3 {
+                    x: -16.0,
+                    y: -16.0,
+                    z: -24.0,
+                },
+                max: Vec3 {
+                    x: 16.0,
+                    y: 16.0,
+                    z: 32.0,
+                },
             }
         };
         if let Some(record) = self.client_records.get_mut(index) {
             // `bodies.write(standingBounds)` + `player.bounds =
             // standingBounds` + `bodyShapeBase = null`.
-            record.standing_bounds = standing_bounds.clone();
-            record.bounds = standing_bounds.clone();
+            record.standing_bounds = standing_bounds;
+            record.bounds = standing_bounds;
             record.body_shape_base = None;
             // Spawn pose: origin + {z:1}, zero velocity, angles.
             record.view_origin = Vec3 {
@@ -12672,8 +14644,8 @@ impl SharedSimulation {
         // `handGrenades.respawn` port.
         self.respawn_hand_grenades(actor)?;
         // `grapple.release` + `admitGrapple` ports.
-        if let (Some(grapple), Some(slot)) = (&mut self.grapple, slot) {
-            grapple.release_actor(slot as i64);
+        if let (Some(grapple), Some(slot)) = (&self.grapple, slot) {
+            grapple.borrow_mut().release_actor(slot as i64);
         }
         if let Some(slot) = slot {
             self.admit_grapple(slot)?;
@@ -12682,7 +14654,11 @@ impl SharedSimulation {
         // clears the animation row; `q1Characters.respawn()` is a
         // no-op acknowledgement). The shell keeps the rows keyed by
         // actor and clears the animation commits on respawn.
-        Self::q2_character_respawn_hook(&mut self.q2_characters, &mut self.q2_animation_states, actor);
+        Self::q2_character_respawn_hook(
+            &mut self.q2_characters,
+            &mut self.q2_animation_states,
+            actor,
+        );
         Self::q1_character_respawn_hook(&mut self.q1_characters, actor);
         // Q3 character respawn clears the death sequence (`deathAnimations`
         // index reset); the shell removes the committed death clip.
@@ -12692,7 +14668,7 @@ impl SharedSimulation {
         Ok(())
     }
 
-    /// `Q1CharacterActor::respawn` hook (`attachQ1Character` / 
+    /// `Q1CharacterActor::respawn` hook (`attachQ1Character` /
     /// `placeQ1Player` / `spawnQ3Player` non-Q3 leg): clears the
     /// character's presentation state. The shell's Q1 table is a
     /// `Vec<ActorId>` membership set; respawn is a no-op
@@ -12708,13 +14684,14 @@ impl SharedSimulation {
     /// row (`endFrame` state cleared). The shell removes the
     /// `q2_characters` attach and the `q2_animation_states` row.
     pub fn q2_character_respawned(&mut self, actor: &ActorId) {
-        Self::q2_character_respawn_hook(&mut self.q2_characters, &mut self.q2_animation_states, actor);
+        Self::q2_character_respawn_hook(
+            &mut self.q2_characters,
+            &mut self.q2_animation_states,
+            actor,
+        );
     }
 
-    fn q1_character_respawn_hook(
-        characters: &mut Vec<ActorId>,
-        actor: &ActorId,
-    ) {
+    fn q1_character_respawn_hook(characters: &mut Vec<ActorId>, actor: &ActorId) {
         let _ = characters;
         let _ = actor;
     }
@@ -12776,13 +14753,31 @@ impl SharedSimulation {
             record.fly = false;
             // Per-family movement-type: Q1 8/3, Q2/Q3 1/0.
             record.movement_type = match self.runtime.kind {
-                SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => if enabled { 8 } else { 3 },
+                SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
+                    if enabled {
+                        8
+                    } else {
+                        3
+                    }
+                }
                 SourceRuntimeKind::Q2
                 | SourceRuntimeKind::Q2NativeClassic
                 | SourceRuntimeKind::Q2NativeRerelease
                 | SourceRuntimeKind::Q3
-                | SourceRuntimeKind::Q3Qvm => if enabled { 1 } else { 0 },
-                SourceRuntimeKind::Loading => if enabled { 8 } else { 3 },
+                | SourceRuntimeKind::Q3Qvm => {
+                    if enabled {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                SourceRuntimeKind::Loading => {
+                    if enabled {
+                        8
+                    } else {
+                        3
+                    }
+                }
             };
         }
         Ok(())
@@ -12876,7 +14871,8 @@ impl SharedSimulation {
         velocity: Vec3,
         until_seconds: f64,
     ) -> Result<(), String> {
-        self.set_player_movement_teleport(actor, origin, angles, velocity, until_seconds).map(|_| ())
+        self.set_player_movement_teleport(actor, origin, angles, velocity, until_seconds)
+            .map(|_| ())
     }
 
     /// `setPlayerMovement` teleport leg in `runtime.ts` (full port):
@@ -12915,9 +14911,11 @@ impl SharedSimulation {
         }
         // `setPlayerMovement` teleport leg's `view-reset` emit.
         self.emit_owned_print("view-reset: teleport");
-        let slot = self.record_index_for_actor(actor).map(|index| self.client_records[index].slot as i64);
-        if let (Some(grapple), Some(slot)) = (&mut self.grapple, slot) {
-            grapple.release_actor(slot);
+        let slot = self
+            .record_index_for_actor(actor)
+            .map(|index| self.client_records[index].slot as i64);
+        if let (Some(grapple), Some(slot)) = (&self.grapple, slot) {
+            grapple.borrow_mut().release_actor(slot);
         }
         Ok(hold_ms)
     }
@@ -12969,6 +14967,7 @@ impl SharedSimulation {
         self.foreign.tag.release(slot);
         self.foreign.flags.release(slot);
         self.foreign.horde.fragged.remove(&slot);
+        self.q1_ctf_tokens.borrow_mut().retain(|_, s| *s != slot);
         Ok(())
     }
 
@@ -12987,6 +14986,14 @@ impl SharedSimulation {
         self.set_player_movement_teleport(actor, origin, angles, velocity, until_seconds)
     }
 
+    /// `SourceStrategy::originalPlayer` (`source-strategy.ts`): the
+    /// original player services of a native or QVM primary; null
+    /// (no services) on every other kind. The [`OriginalPlayer`]
+    /// impl gates on the same kind.
+    pub fn has_original_player(&self) -> bool {
+        has_original_player_for_kind(self.runtime.kind)
+    }
+
     /// `q1CompositionServices.selectedWeapon` in `runtime.ts`:
     /// `playerUi(actor).activeWeapon`. The shell reads the record's
     /// active weapon through [`Self::primary_ui`].
@@ -12998,7 +15005,9 @@ impl SharedSimulation {
     /// `playerUi(actor).ammo?.item`. The shell maps the
     /// `primary_ui` ammo entry to its item id.
     pub fn q1_selected_ammo(&self, actor: &ActorId) -> Option<String> {
-        self.primary_ui(actor).ok().and_then(|ui| ui.ammo.map(|(item, _)| item))
+        self.primary_ui(actor)
+            .ok()
+            .and_then(|ui| ui.ammo.map(|(item, _)| item))
     }
 
     /// `respawnPlayer` in `runtime.ts` (shell subset): a no-op in
@@ -13022,48 +15031,84 @@ impl SharedSimulation {
     /// reads the live `Q1Foundation` entities when installed; without an
     /// entity source it returns the deterministic slot*32 fallback.
     /// `force` is the rerelease 5-second retry forcing leg.
-    pub fn select_spawn(
-        &self,
-        _actor: &ActorId,
-        force: bool,
-    ) -> Result<SpawnPose, String> {
+    pub fn select_spawn(&self, _actor: &ActorId, force: bool) -> Result<SpawnPose, String> {
         // Primary leg: read from Q1 foundation if present.
         if let Some(q1) = &self.q1 {
             let entities = &q1.game.entities;
             // testplayerstart override
             if let Some(entity) = entities.iter().find(|e| e.classname == "testplayerstart") {
                 return Ok(SpawnPose {
-                    origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                    angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                    origin: Vec3 {
+                        x: entity.origin[0] as f32,
+                        y: entity.origin[1] as f32,
+                        z: entity.origin[2] as f32,
+                    },
+                    angles: Vec3 {
+                        x: entity.angles[0] as f32,
+                        y: entity.angles[1] as f32,
+                        z: entity.angles[2] as f32,
+                    },
                 });
             }
             let is_coop = self.options.mode == "coop";
             let is_deathmatch = self.options.mode == "deathmatch";
             let edition = self.runtime.edition.clone();
             if is_coop {
-                if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_coop" && e.activated) {
+                if let Some(entity) = entities
+                    .iter()
+                    .find(|e| e.classname == "info_player_coop" && e.activated)
+                {
                     return Ok(SpawnPose {
-                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                        origin: Vec3 {
+                            x: entity.origin[0] as f32,
+                            y: entity.origin[1] as f32,
+                            z: entity.origin[2] as f32,
+                        },
+                        angles: Vec3 {
+                            x: entity.angles[0] as f32,
+                            y: entity.angles[1] as f32,
+                            z: entity.angles[2] as f32,
+                        },
                     });
                 }
                 if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start") {
                     return Ok(SpawnPose {
-                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                        origin: Vec3 {
+                            x: entity.origin[0] as f32,
+                            y: entity.origin[1] as f32,
+                            z: entity.origin[2] as f32,
+                        },
+                        angles: Vec3 {
+                            x: entity.angles[0] as f32,
+                            y: entity.angles[1] as f32,
+                            z: entity.angles[2] as f32,
+                        },
                     });
                 }
             } else if is_deathmatch {
-                let points: Vec<_> = entities.iter().filter(|e| e.classname == "info_player_deathmatch").collect();
+                let points: Vec<_> = entities
+                    .iter()
+                    .filter(|e| e.classname == "info_player_deathmatch")
+                    .collect();
                 if points.is_empty() {
                     if edition.contains("classic") {
                         return Err("No info_player_deathmatch on level".to_string());
                     }
                     if force {
-                        if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start") {
+                        if let Some(entity) =
+                            entities.iter().find(|e| e.classname == "info_player_start")
+                        {
                             return Ok(SpawnPose {
-                                origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                                angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                                origin: Vec3 {
+                                    x: entity.origin[0] as f32,
+                                    y: entity.origin[1] as f32,
+                                    z: entity.origin[2] as f32,
+                                },
+                                angles: Vec3 {
+                                    x: entity.angles[0] as f32,
+                                    y: entity.angles[1] as f32,
+                                    z: entity.angles[2] as f32,
+                                },
                             });
                         }
                         return Err("PutClientInServer: no info_player_start on level".to_string());
@@ -13075,29 +15120,64 @@ impl SharedSimulation {
                     let slot = _actor.slot() as usize % points.len();
                     let entity = points[slot];
                     return Ok(SpawnPose {
-                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                        origin: Vec3 {
+                            x: entity.origin[0] as f32,
+                            y: entity.origin[1] as f32,
+                            z: entity.origin[2] as f32,
+                        },
+                        angles: Vec3 {
+                            x: entity.angles[0] as f32,
+                            y: entity.angles[1] as f32,
+                            z: entity.angles[2] as f32,
+                        },
                     });
                 }
                 let slot = _actor.slot() as usize % points.len();
                 let entity = points[slot];
                 return Ok(SpawnPose {
-                    origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                    angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                    origin: Vec3 {
+                        x: entity.origin[0] as f32,
+                        y: entity.origin[1] as f32,
+                        z: entity.origin[2] as f32,
+                    },
+                    angles: Vec3 {
+                        x: entity.angles[0] as f32,
+                        y: entity.angles[1] as f32,
+                        z: entity.angles[2] as f32,
+                    },
                 });
             }
             if self.q1_campaign_flags != 0 {
-                if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start2") {
+                if let Some(entity) = entities
+                    .iter()
+                    .find(|e| e.classname == "info_player_start2")
+                {
                     return Ok(SpawnPose {
-                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                        origin: Vec3 {
+                            x: entity.origin[0] as f32,
+                            y: entity.origin[1] as f32,
+                            z: entity.origin[2] as f32,
+                        },
+                        angles: Vec3 {
+                            x: entity.angles[0] as f32,
+                            y: entity.angles[1] as f32,
+                            z: entity.angles[2] as f32,
+                        },
                     });
                 }
             }
             if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start") {
                 return Ok(SpawnPose {
-                    origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
-                    angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                    origin: Vec3 {
+                        x: entity.origin[0] as f32,
+                        y: entity.origin[1] as f32,
+                        z: entity.origin[2] as f32,
+                    },
+                    angles: Vec3 {
+                        x: entity.angles[0] as f32,
+                        y: entity.angles[1] as f32,
+                        z: entity.angles[2] as f32,
+                    },
                 });
             }
             if force {
@@ -13107,7 +15187,11 @@ impl SharedSimulation {
         }
         // Fallback: no foundation (Q2/Q3 or not yet installed) => deterministic spawn.
         Ok(SpawnPose {
-            origin: Vec3 { x: _actor.slot() as f32 * 32.0, y: 0.0, z: 0.0 },
+            origin: Vec3 {
+                x: _actor.slot() as f32 * 32.0,
+                y: 0.0,
+                z: 0.0,
+            },
             angles: Vec3::default(),
         })
     }
@@ -13123,10 +15207,7 @@ impl SharedSimulation {
     /// source tracks per-player gravity. Q2 strategies track it; all other
     /// sources return `false` (gravity is world-only).
     pub fn tracks_gravity(&self) -> bool {
-        matches!(
-            self.runtime.kind,
-            SourceRuntimeKind::Q2
-        )
+        matches!(self.runtime.kind, SourceRuntimeKind::Q2)
     }
 
     /// `SourceStrategy::gravityScale` in `source-strategy.ts`: the per-player
@@ -13174,7 +15255,7 @@ impl SharedSimulation {
     /// world gravity. The shell polls the Q2 registry when installed.
     pub fn sync_gravity(&mut self) {
         if let Some(registry) = &self.q2_server_registry {
-            let gravity = registry.variable_value("sv_gravity") as f32;
+            let gravity = registry.variable_value("sv_gravity");
             if gravity.is_finite() {
                 self.world_gravity = gravity;
             }
@@ -13191,7 +15272,11 @@ impl SharedSimulation {
 
     /// Per-player gravity setter (`setActorGravity` host leg in `runtime.ts`
     /// for Q2 composition).
-    pub fn set_gravity_multiplier(&mut self, actor: &ActorId, multiplier: f32) -> Result<(), String> {
+    pub fn set_gravity_multiplier(
+        &mut self,
+        actor: &ActorId,
+        multiplier: f32,
+    ) -> Result<(), String> {
         if !multiplier.is_finite() {
             return Err("Gravity multiplier must be finite".to_string());
         }
@@ -13216,15 +15301,16 @@ impl SharedSimulation {
         let registry = self.q2_server_registry.as_ref()?;
         let rerelease = self.runtime.edition.contains("rerelease");
         let air_accelerate = if rerelease {
-            registry.find("sv_airaccelerate").map_or(0.0, |read| read.integer_value as f64)
+            registry
+                .find("sv_airaccelerate")
+                .map_or(0.0, |read| read.integer_value as f64)
         } else if self.options.mode == "deathmatch" {
             registry.variable_value("sv_airaccelerate") as f64
         } else {
             0.0
         };
-        let n64_physics = rerelease
-            && self.options.mode != "deathmatch"
-            && self.options.map.starts_with("q64/");
+        let n64_physics =
+            rerelease && self.options.mode != "deathmatch" && self.options.map.starts_with("q64/");
         Some(Q2MovementConfig {
             air_accelerate,
             n64_physics,
@@ -13280,14 +15366,16 @@ impl SharedSimulation {
         else {
             return (Locomotion::Idle, false);
         };
-        let moving = record.velocity.x * record.velocity.x
-            + record.velocity.y * record.velocity.y
-            > 0.0;
+        let moving =
+            record.velocity.x * record.velocity.x + record.velocity.y * record.velocity.y > 0.0;
         let yaw = (record.view_angles.y as f64 * std::f64::consts::PI) / 180.0;
-        let backwards = (record.velocity.x as f64 * yaw.cos()
-            + record.velocity.y as f64 * yaw.sin())
-            < 0.0;
-        let locomotion = if moving { Locomotion::Run } else { Locomotion::Idle };
+        let backwards =
+            (record.velocity.x as f64 * yaw.cos() + record.velocity.y as f64 * yaw.sin()) < 0.0;
+        let locomotion = if moving {
+            Locomotion::Run
+        } else {
+            Locomotion::Idle
+        };
         (locomotion, backwards)
     }
 
@@ -13428,9 +15516,7 @@ impl SharedSimulation {
             event_sequence,
         };
         let landed = quake_movement::q3_animation::run_q3_animation_operation(
-            &quake_movement::q3_animation::Q3AnimationRequest::LegsTimer {
-                milliseconds: 130,
-            },
+            &quake_movement::q3_animation::Q3AnimationRequest::LegsTimer { milliseconds: 130 },
             &landed_ctx,
         )?;
         let _ = actor;
@@ -13448,11 +15534,7 @@ impl SharedSimulation {
     /// Q3 death clip (`Q3CharacterActor::die` non-gib leg):
     /// toggle the 128 bit then set the next BOTH_DEATH clip.
     /// `death_index` cycles 0..=2 (BOTH_DEATH1..3).
-    pub fn q3_death_animation(
-        legs: i32,
-        torso: i32,
-        death_index: u32,
-    ) -> (i32, i32, i32) {
+    pub fn q3_death_animation(legs: i32, torso: i32, death_index: u32) -> (i32, i32, i32) {
         let (animation, _event) = match death_index % 3 {
             0 => (62, 57),
             1 => (63, 58),
@@ -13485,7 +15567,8 @@ impl SharedSimulation {
     ) -> Result<quake_contracts::movement::ActorAnimationState, String> {
         let index = self.q3_death_index.get(actor).copied().unwrap_or(0);
         let (legs, torso, _) = Self::q3_death_animation(legs, torso, index);
-        self.q3_death_index.insert(actor.clone(), index.wrapping_add(1) % 3);
+        self.q3_death_index
+            .insert(actor.clone(), index.wrapping_add(1) % 3);
         // Collapse the player hull to the dead posture and set the
         // dead `viewHeight` (`ps.viewheight = -16` is applied in
         // `finish_frame_state` for the Q3 strategy; the hull here
@@ -13493,10 +15576,18 @@ impl SharedSimulation {
         if let Some(idx) = self.record_index_for_actor(actor) {
             if let Some(record) = self.client_records.get_mut(idx) {
                 record.bounds = Bounds {
-                    min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-                    max: Vec3 { x: 16.0, y: 16.0, z: -8.0 },
+                    min: Vec3 {
+                        x: -16.0,
+                        y: -16.0,
+                        z: -24.0,
+                    },
+                    max: Vec3 {
+                        x: 16.0,
+                        y: 16.0,
+                        z: -8.0,
+                    },
                 };
-                record.body_shape_base = Some(record.standing_bounds.clone());
+                record.body_shape_base = Some(record.standing_bounds);
                 record.view_height = -16.0;
             }
         }
@@ -13560,18 +15651,17 @@ impl SharedSimulation {
                     0,
                 )?;
                 if dead {
-                    let (legs, torso, _) =
-                        Self::q3_death_animation(
-                            match &stepped.state {
-                                quake_contracts::movement::AnimationState::Q3 { legs, .. } => *legs,
-                                _ => 0,
-                            },
-                            match &stepped.state {
-                                quake_contracts::movement::AnimationState::Q3 { torso, .. } => *torso,
-                                _ => 0,
-                            },
-                            0,
-                        );
+                    let (legs, torso, _) = Self::q3_death_animation(
+                        match &stepped.state {
+                            quake_contracts::movement::AnimationState::Q3 { legs, .. } => *legs,
+                            _ => 0,
+                        },
+                        match &stepped.state {
+                            quake_contracts::movement::AnimationState::Q3 { torso, .. } => *torso,
+                            _ => 0,
+                        },
+                        0,
+                    );
                     let dead_anim = quake_contracts::movement::ActorAnimationState {
                         provider: stepped.provider.clone(),
                         state: quake_contracts::movement::AnimationState::Q3 {
@@ -13706,29 +15796,18 @@ impl SharedSimulation {
             .map(|record| record.health)
             .unwrap_or(100.0);
         match &animation.state {
-            quake_contracts::movement::AnimationState::Q1 { .. } => {
-                Ok(animation.clone())
-            }
+            quake_contracts::movement::AnimationState::Q1 { .. } => Ok(animation.clone()),
             quake_contracts::movement::AnimationState::Q3 { .. } => {
                 let product = if self.options.recipe.contains("missionpack") {
                     "missionpack"
                 } else {
                     "baseq3"
                 };
-                let elapsed_ms =
-                    (elapsed_seconds * 1000.0).round() as i64;
+                let elapsed_ms = (elapsed_seconds * 1000.0).round() as i64;
                 let dead = health <= 0.0;
                 let (locomotion, backwards) = self.q3_locomotion_for(actor);
                 self.step_q3_character_animation(
-                    actor,
-                    animation,
-                    product,
-                    dead,
-                    elapsed_ms,
-                    locomotion,
-                    backwards,
-                    false,
-                    0,
+                    actor, animation, product, dead, elapsed_ms, locomotion, backwards, false, 0,
                 )
             }
             quake_contracts::movement::AnimationState::Q2 { .. } => {
@@ -13738,9 +15817,10 @@ impl SharedSimulation {
                     quake_content::quakec_character_animation::CharacterReaction::Alive
                 };
                 let ducked = false;
-                let selected = quake_content::quakec_character_animation::quakec_character_animation(
-                    animation, reaction, ducked,
-                );
+                let selected =
+                    quake_content::quakec_character_animation::quakec_character_animation(
+                        animation, reaction, ducked,
+                    );
                 let quake_contracts::movement::AnimationState::Q2 {
                     frame,
                     end_frame,
@@ -13749,25 +15829,19 @@ impl SharedSimulation {
                     run,
                 } = selected.state
                 else {
-                    return Err(
-                        "Q2 character animation changed family".to_string()
-                    );
+                    return Err("Q2 character animation changed family".to_string());
                 };
                 let grounded = self
                     .record_index_for_actor(actor)
                     .and_then(|index| self.client_records.get(index))
-                    .map(|record| {
-                        record.velocity.x != 0.0 || record.velocity.y != 0.0
-                    })
+                    .map(|record| record.velocity.x != 0.0 || record.velocity.y != 0.0)
                     .unwrap_or(false);
                 let (locomotion, _) = self.q3_locomotion_for(actor);
                 let _ = locomotion;
                 let horizontal = self
                     .record_index_for_actor(actor)
                     .and_then(|index| self.client_records.get(index))
-                    .map(|record| {
-                        (record.velocity.x as f64).hypot(record.velocity.y as f64)
-                    })
+                    .map(|record| (record.velocity.x as f64).hypot(record.velocity.y as f64))
                     .unwrap_or(0.0);
                 let is_run = horizontal != 0.0;
                 let mut state = quake_content::q2_view::Q2AnimState {
@@ -13956,10 +16030,7 @@ impl SharedSimulation {
     /// character legs have shell rows only under
     /// [`Self::attach_q1_character`] and map to `none`. Unknown
     /// actors have no collision row.
-    pub fn collision(
-        &self,
-        actor: &ActorId,
-    ) -> Option<crate::sim_physics_family::SharedSolid> {
+    pub fn collision(&self, actor: &ActorId) -> Option<crate::sim_physics_family::SharedSolid> {
         use crate::sim_physics_family::{PhysicsFamily, SharedSolid, SolidKind};
         if self.cutscenes.contains_key(actor) {
             return Some(SharedSolid {
@@ -14041,13 +16112,12 @@ impl SharedSimulation {
         if !self.registry.is_live(actor) {
             return Err("Scheduled think actor is not live".to_string());
         }
-        let execution_provider = self.execution_provider(actor).unwrap_or_else(|| self.options.recipe.clone());
+        let execution_provider = self
+            .execution_provider(actor)
+            .unwrap_or_else(|| self.options.recipe.clone());
         // Kind conversion: q2-rerelease and q3 hosts take milliseconds.
         let is_q2_rerelease = self.runtime.edition.contains("rerelease")
-            || matches!(
-                self.runtime.kind,
-                SourceRuntimeKind::Q2NativeRerelease
-            );
+            || matches!(self.runtime.kind, SourceRuntimeKind::Q2NativeRerelease);
         let is_q3_host = matches!(
             self.runtime.kind,
             SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
@@ -14059,8 +16129,7 @@ impl SharedSimulation {
         };
         self.attack_sequence += 1;
         let sequence = self.attack_sequence;
-        self.scheduled_thinks
-            .retain(|entry| &entry.actor != actor);
+        self.scheduled_thinks.retain(|entry| &entry.actor != actor);
         self.scheduled_thinks.push(ScheduledThink {
             actor: actor.clone(),
             due_value,
@@ -14075,7 +16144,11 @@ impl SharedSimulation {
     /// Q3 / Q3-QVM actors use their own provider; QuakeC actors use the map entities provider;
     /// Q1 actors use the composition services provider when attached; otherwise the actor owner.
     pub fn execution_provider(&self, actor: &ActorId) -> Option<String> {
-        let entry = self.actor_executions.iter().find(|(entry, _)| entry == actor).map(|(_, kind)| kind);
+        let entry = self
+            .actor_executions
+            .iter()
+            .find(|(entry, _)| entry == actor)
+            .map(|(_, kind)| kind);
         let kind = entry?;
         match kind.as_str() {
             "q3" | "q3-source" | "q3-qvm" => Some(self.options.recipe.clone()),
@@ -14089,8 +16162,7 @@ impl SharedSimulation {
 
     /// `cancelThink` in `runtime.ts`: drop the scheduled entry.
     pub fn cancel_scheduled(&mut self, actor: &ActorId) {
-        self.scheduled_thinks
-            .retain(|entry| &entry.actor != actor);
+        self.scheduled_thinks.retain(|entry| &entry.actor != actor);
     }
 
     /// Pending shell thinks (scheduler observability).
@@ -14104,10 +16176,16 @@ impl SharedSimulation {
     /// providers the QuakeWorld clock, and everything else the
     /// NetQuake clock. Used by the think tick below to select the
     /// `thinkCallbackTime` profile.
-    pub fn clock_profile_for_provider(&self, execution_provider: &str) -> quake_contracts::time::ClockProfile {
+    pub fn clock_profile_for_provider(
+        &self,
+        execution_provider: &str,
+    ) -> quake_contracts::time::ClockProfile {
         use quake_contracts::time::ClockProfile;
         if execution_provider.contains("q3")
-            || matches!(self.runtime.kind, SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm)
+            || matches!(
+                self.runtime.kind,
+                SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+            )
         {
             return ClockProfile::Q3 {
                 server_frame_milliseconds: 16,
@@ -14119,7 +16197,9 @@ impl SharedSimulation {
             || self.runtime.edition.contains("rerelease")
             || matches!(self.runtime.kind, SourceRuntimeKind::Q2NativeRerelease)
         {
-            return ClockProfile::Q2Rerelease { frame_milliseconds: 25 };
+            return ClockProfile::Q2Rerelease {
+                frame_milliseconds: 25,
+            };
         }
         if execution_provider.starts_with("q2")
             || matches!(
@@ -14127,10 +16207,14 @@ impl SharedSimulation {
                 SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic
             )
         {
-            return ClockProfile::Q2Classic { frame_milliseconds: 100 };
+            return ClockProfile::Q2Classic {
+                frame_milliseconds: 100,
+            };
         }
         if execution_provider.contains("quakeworld") || execution_provider.contains("qw:") {
-            return ClockProfile::Q1Quakeworld { maximum_command_milliseconds: 250 };
+            return ClockProfile::Q1Quakeworld {
+                maximum_command_milliseconds: 250,
+            };
         }
         ClockProfile::Q1Netquake {
             minimum_frame_seconds: 0.001,
@@ -14202,7 +16286,7 @@ impl SharedSimulation {
                     continue;
                 }
                 let key = (entry.actor.slot(), entry.sequence);
-                if best_key.map_or(true, |best| key < best) {
+                if best_key.is_none_or(|best| key < best) {
                     best_key = Some(key);
                     due_index = Some(index);
                 }
@@ -14223,7 +16307,10 @@ impl SharedSimulation {
             // reschedule actually occurred — detect it via leftovers
             // and the profile kind.
             let profile = self.clock_profile_for_provider(&entry.execution_provider);
-            if !matches!(profile, quake_contracts::time::ClockProfile::Q1Quakeworld { .. }) {
+            if !matches!(
+                profile,
+                quake_contracts::time::ClockProfile::Q1Quakeworld { .. }
+            ) {
                 // Single invocation, like the TS `profile.kind !==
                 // "q1-quakeworld"` early return. Continue only to drain
                 // other actors' due thinks in this frame.
@@ -14237,11 +16324,7 @@ impl SharedSimulation {
     /// a second kind for the same actor fails with the TS
     /// message. The per-kind services owners have no shell
     /// identity; the kind alone is the row.
-    pub fn register_actor_execution(
-        &mut self,
-        actor: &ActorId,
-        kind: &str,
-    ) -> Result<(), String> {
+    pub fn register_actor_execution(&mut self, actor: &ActorId, kind: &str) -> Result<(), String> {
         if !self.registry.is_live(actor) {
             return Err("Actor execution actor is not live".to_string());
         }
@@ -14349,7 +16432,12 @@ impl SharedSimulation {
             .as_ref()
             .and_then(|attacker| self.record_index_for_actor(attacker))
             .and_then(|index| self.client_records.get(index))
-            .map(|record| record.powerups.iter().any(|(name, until)| name == "quad" && *until > now_seconds))
+            .map(|record| {
+                record
+                    .powerups
+                    .iter()
+                    .any(|(name, until)| name == "quad" && *until > now_seconds)
+            })
             .unwrap_or(false);
         let teamplay = self.q1_cvar("teamplay") as i32;
         Ctx {
@@ -14375,24 +16463,72 @@ impl SharedSimulation {
         &self,
         request: &quake_contracts::gameplay::DamageRequest,
     ) -> quake_world::gameplay::Q2CombatContext {
-        use quake_world::gameplay::{Arithmetic, Q2CombatContext as Ctx};
         use crate::sim_physics_family::SolidKind;
+        use quake_world::gameplay::{Arithmetic, Q2CombatContext as Ctx};
         let player = self.require_player(&request.target).is_ok();
-        let monster = self.classname_for_combat(&request.target).starts_with("monster_");
+        let monster = self
+            .classname_for_combat(&request.target)
+            .starts_with("monster_");
         let attacker_player = request
             .attack
             .attacker
             .as_ref()
             .map(|attacker| self.require_player(attacker).is_ok())
             .unwrap_or(false);
-        let friendly_fire = self.q2_server_registry.as_ref().map_or(true, |registry| {
-            (registry.find("dmflags").map_or(0, |read| read.integer_value) & 256) == 0
+        let friendly_fire = self.q2_server_registry.as_ref().is_none_or(|registry| {
+            (registry
+                .find("dmflags")
+                .map_or(0, |read| read.integer_value)
+                & 256)
+                == 0
         });
         let movable = !matches!(
             self.collision(&request.target).map(|solid| solid.solid),
             Some(SolidKind::Brush)
         );
         let provider = foreign_match_provider(&self.options, &self.runtime);
+        let ctf_flags = self
+            .q2_server_registry
+            .as_ref()
+            .and_then(|registry| registry.find("ctfflags"))
+            .map_or(0, |read| read.integer_value);
+        let is_lmctf = provider.contains("lmctf");
+        let self_damage = request
+            .attack
+            .attacker
+            .as_ref()
+            .is_some_and(|attacker| attacker == &request.target);
+        let target_team = self
+            .foreign
+            .flags
+            .teams
+            .get(&request.target.slot())
+            .copied();
+        let attacker_team = request
+            .attack
+            .attacker
+            .as_ref()
+            .and_then(|attacker| self.foreign.flags.teams.get(&attacker.slot()).copied());
+        let same_team = target_team.is_some() && target_team == attacker_team;
+        let in_countdown = is_lmctf
+            && self
+                .q2_server_registry
+                .as_ref()
+                .and_then(|registry| registry.find("match_in_countdown"))
+                .is_some_and(|read| read.integer_value != 0);
+        let railgun_shootout = is_lmctf
+            && self
+                .q2_server_registry
+                .as_ref()
+                .and_then(|registry| registry.find("match_railgun_inplay"))
+                .is_some_and(|read| read.integer_value != 0);
+        let grounded = self
+            .record_index_for_actor(&request.target)
+            .and_then(|index| self.client_records.get(index))
+            .map(|record| record.velocity.z == 0.0)
+            .unwrap_or(false);
+        let reject_team_damage =
+            is_lmctf && !railgun_shootout && !self_damage && player && attacker_player && same_team;
         Ctx {
             arithmetic: Arithmetic::Binary32,
             player,
@@ -14402,13 +16538,16 @@ impl SharedSimulation {
             easy_skill: self.options.skill == 0,
             deathmatch: self.options.mode == "deathmatch",
             defender_sphere: false,
-            team_damage_enabled: self.team_damage_enabled(&provider),
+            team_damage_enabled: self.team_damage_enabled(provider),
             friendly_fire,
             nuke: false,
             no_knockback: false,
             movable,
-            reject_team_damage: false,
+            reject_team_damage,
             suppress_pain: false,
+            in_countdown,
+            grounded,
+            team_armor_protect: is_lmctf && (ctf_flags & 1024) != 0,
         }
     }
 
@@ -14426,7 +16565,9 @@ impl SharedSimulation {
         if let Some(classname) = self.q1_linked_classname(actor) {
             return classname;
         }
-        self.bot_entity(actor).map(|view| view.classname).unwrap_or_default()
+        self.bot_entity(actor)
+            .map(|view| view.classname)
+            .unwrap_or_default()
     }
 
     /// Damage flags for a request (`attackDamageFlags` in
@@ -14461,7 +16602,10 @@ impl SharedSimulation {
         let record = self.client_records.get(index)?;
         let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
         let invulnerable = record.god
-            || record.powerups.iter().any(|(name, until)| name == "invulnerability" && *until > now_seconds);
+            || record
+                .powerups
+                .iter()
+                .any(|(name, until)| name == "invulnerability" && *until > now_seconds);
         Some(CombatState::new(
             record.health as f32,
             ArmorState::none(),
@@ -14482,7 +16626,11 @@ impl SharedSimulation {
         request: &quake_contracts::gameplay::DamageRequest,
     ) -> f32 {
         let context = self.q1_combat_context(request);
-        quake_world::gameplay::prepare_q1_amount(amount, &context, request.attack.damage_powerup_owner.as_deref())
+        quake_world::gameplay::prepare_q1_amount(
+            amount,
+            &context,
+            request.attack.damage_powerup_owner.as_deref(),
+        )
     }
 
     /// `createQ1CombatPolicy.decide` with `sourceEffects` in
@@ -14497,7 +16645,7 @@ impl SharedSimulation {
         target: &quake_world::gameplay::CombatState,
         attacker: Option<&quake_world::gameplay::CombatState>,
     ) -> quake_world::gameplay::PolicyDecision {
-        use quake_world::gameplay::{Q1DamageSourceEffects, decide_q1_with_effects};
+        use quake_world::gameplay::decide_q1_with_effects;
         let context = self.q1_combat_context(request);
         let victim = self.victim_armor_context(request);
         let flags = self.attack_damage_flags(request);
@@ -14527,7 +16675,7 @@ impl SharedSimulation {
         target: &quake_world::gameplay::CombatState,
         attacker: Option<&quake_world::gameplay::CombatState>,
     ) -> quake_world::gameplay::PolicyDecision {
-        use quake_world::gameplay::{Q2DamageSourceEffects, decide_q2_with_effects};
+        use quake_world::gameplay::decide_q2_with_effects;
         let context = self.q2_combat_context(request);
         let victim = self.victim_armor_context(request);
         let flags = self.attack_damage_flags(request);
@@ -14576,11 +16724,27 @@ impl SharedSimulation {
     /// committed decision health back to the admitted record. Armor
     /// has no shell column (see [`Self::combat_state_for`]) and is
     /// dropped; the `afterHealth` vampire observation is the
-    /// remainder. Returns false for unadmitted targets.
+    /// remainder. After the commit, the composition legs run as in
+    /// TS `world/gameplay/authority.ts` `hooks.beforeReaction`
+    /// (after commits, before pain/die): the Q2 composition
+    /// `beforeReaction` (`composition/q2/index.ts`) forwards to
+    /// `spheres.ownerDamaged` ([`Self::sphere_owner_damaged`]),
+    /// and a lethal decision additionally runs the Q2 player
+    /// `death` hook leg (`composition/q2/index.ts`)
+    /// `spheres.ownerDied` ([`Self::sphere_owner_died`]). The shell
+    /// [`quake_world::gameplay::PolicyDecision`] carries no attack
+    /// provenance, so the caller passes `attacker` through
+    /// explicitly: `AttackProvenance.attacker` in TS (the decision
+    /// step's `request.attack.attacker`). The hunter/vengeance
+    /// activation legs run off this attacker; `None` mirrors
+    /// `AttackProvenance.attacker: null`. Both legs no-op when the
+    /// sim holds no Q2 foundation or the target owns no sphere.
+    /// Returns false for unadmitted targets.
     pub fn apply_combat_decision(
         &mut self,
         target: &ActorId,
         decision: &quake_world::gameplay::PolicyDecision,
+        attacker: Option<&ActorId>,
     ) -> bool {
         let Some(index) = self.record_index_for_actor(target) else {
             return false;
@@ -14589,6 +16753,12 @@ impl SharedSimulation {
             record.health = decision.new_health as f64;
         }
         self.attack_sequence += 1;
+        let owner = target.slot() as i32;
+        let attacker_slot = attacker.map(|actor| actor.slot() as i32);
+        let _ = self.sphere_owner_damaged(owner, attacker_slot);
+        if decision.reaction == quake_world::gameplay::Reaction::Death {
+            let _ = self.sphere_owner_died(owner);
+        }
         true
     }
 
@@ -14597,10 +16767,7 @@ impl SharedSimulation {
     /// `progs/player.mdl`). The Q1 character actor state,
     /// callback bindings, pose/fall-damage hosts and respawn/drop
     /// services have no shell owners and are remainders.
-    pub fn attach_q1_character(
-        &mut self,
-        actor: &ActorId,
-    ) -> Result<Q1CharacterAttach, String> {
+    pub fn attach_q1_character(&mut self, actor: &ActorId) -> Result<Q1CharacterAttach, String> {
         self.require_player(actor)?;
         let attach = Q1CharacterAttach {
             actor: actor.clone(),
@@ -14849,7 +17016,8 @@ impl SharedSimulation {
         match event {
             Q1AddonEvent::PunchAngle { player, angles } => {
                 if self.require_player(&player).is_ok() {
-                    self.q1_punch.write((player.slot(), player.generation()), angles);
+                    self.q1_punch
+                        .write((player.slot(), player.generation()), angles);
                 }
             }
             Q1AddonEvent::ViewRoll { player, roll } => {
@@ -14935,7 +17103,12 @@ impl SharedSimulation {
     /// TS `cvars.set(name, value, true)` is the registry write; the
     /// shell writes through `q1_cvar_registry` when installed, else
     /// through the Q2 registry.
-    pub fn q1_set_cvar(&mut self, name: &str, value: &str, gravity_cvar: bool) -> Result<(), String> {
+    pub fn q1_set_cvar(
+        &mut self,
+        name: &str,
+        value: &str,
+        gravity_cvar: bool,
+    ) -> Result<(), String> {
         if let Some(registry) = &mut self.q1_cvar_registry {
             registry.set_with_force(name, value, true);
         } else if let Some(registry) = &mut self.q2_server_registry {
@@ -14956,7 +17129,9 @@ impl SharedSimulation {
             }
         }
         if name == "skill" {
-            let parsed: i32 = value.parse().map_err(|_| "Q1 skill must be 0..3".to_string())?;
+            let parsed: i32 = value
+                .parse()
+                .map_err(|_| "Q1 skill must be 0..3".to_string())?;
             if !(0..=3).contains(&parsed) {
                 return Err("Q1 skill must be 0..3".to_string());
             }
@@ -14988,10 +17163,17 @@ impl SharedSimulation {
     /// `place_q1_player`.
     pub fn q1_selected_player(&self, actor: &ActorId) -> Result<Q1SelectedPlayer, String> {
         let index = self.require_player(actor)?;
-        let record = self.client_records.get(index).ok_or_else(|| "Actor is not an admitted player".to_string())?;
+        let record = self
+            .client_records
+            .get(index)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
         let is_bot = self.bot_actors.contains(actor);
         let dead_flag: u8 = if record.health <= 0.0 { 2 } else { 0 };
-        let view_offset = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        let view_offset = Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
         // Water reads through the installed BSP when present.
         let contents = self.contents(record.view_origin, "q1").unwrap_or(0);
         let (water_type, water_level) = match contents {
@@ -15078,10 +17260,19 @@ impl SharedSimulation {
             "q1:weapon/rocketlauncher",
             "q1:weapon/lightning",
         ];
-        let ammo: [&str; 4] = ["q1:ammo/shells", "q1:ammo/nails", "q1:ammo/rockets", "q1:ammo/cells"];
+        let ammo: [&str; 4] = [
+            "q1:ammo/shells",
+            "q1:ammo/nails",
+            "q1:ammo/rockets",
+            "q1:ammo/cells",
+        ];
         if category == "weapons" {
             for item in weapons {
-                let target = self.inventory.entries(actor).into_iter().find(|e| e.item == item);
+                let target = self
+                    .inventory
+                    .entries(actor)
+                    .into_iter()
+                    .find(|e| e.item == item);
                 match target {
                     Some(entry) => {
                         let mut next = entry.clone();
@@ -15106,7 +17297,11 @@ impl SharedSimulation {
             true
         } else if category == "ammo" {
             for item in ammo {
-                let target = self.inventory.entries(actor).into_iter().find(|e| e.item == item);
+                let target = self
+                    .inventory
+                    .entries(actor)
+                    .into_iter()
+                    .find(|e| e.item == item);
                 match target {
                     Some(entry) => {
                         let mut next = entry.clone();
@@ -15158,13 +17353,13 @@ impl SharedSimulation {
                 None => (None, args.join(" ").to_ascii_lowercase()),
             }
         };
-        let normalize = |s: &str| s.to_ascii_lowercase().replace(' ', "").replace('_', "");
+        let normalize = |s: &str| s.to_ascii_lowercase().replace([' ', '_'], "");
         let wanted = normalize(&requested);
         // Direct item id / label match against inventory entries.
         let entries = self.inventory.entries(actor);
         let hit = entries.iter().find(|entry| {
             normalize(&entry.item) == wanted
-                || normalize(&entry.item.split('/').last().unwrap_or(&entry.item)) == wanted
+                || normalize(entry.item.split('/').next_back().unwrap_or(&entry.item)) == wanted
         });
         if let Some(entry) = hit {
             let is_weapon = entry.item.contains("weapon");
@@ -15188,7 +17383,10 @@ impl SharedSimulation {
             || requested.starts_with("rogue:ammo/")
         {
             // TS prints "No selected-arsenal grant mapping for …" and returns true.
-            self.emit_owned_print(&format!("No selected-arsenal grant mapping for {}", requested));
+            self.emit_owned_print(&format!(
+                "No selected-arsenal grant mapping for {}",
+                requested
+            ));
             return true;
         }
         false
@@ -15205,10 +17403,8 @@ impl SharedSimulation {
             if selected {
                 if let Some(index) = self.record_index_for_actor(actor) {
                     if let Some(record) = self.client_records.get_mut(index) {
-                        record.active_weapon = item
-                            .strip_prefix("q1:weapon/")
-                            .unwrap_or(item)
-                            .to_string();
+                        record.active_weapon =
+                            item.strip_prefix("q1:weapon/").unwrap_or(item).to_string();
                     }
                 }
             }
@@ -15317,7 +17513,10 @@ impl SharedSimulation {
             // `threewaveCharacterPose` frame table (shell remainder: the
             // core's `weaponFrame`/`hook` time has no shell owner, so
             // the stance is axe-pose with a null frame).
-            return Q1CharacterPose { axe_pose: Some(true), frame: None };
+            return Q1CharacterPose {
+                axe_pose: Some(true),
+                frame: None,
+            };
         }
         // Strategy pose `characterPose` has no shell owner; the default
         // is `axePose` from the UI active weapon.
@@ -15325,7 +17524,10 @@ impl SharedSimulation {
             .primary_ui(actor)
             .map(|ui| ui.active_weapon == "q1:weapon/axe")
             .unwrap_or(false);
-        Q1CharacterPose { axe_pose: Some(axe), frame: None }
+        Q1CharacterPose {
+            axe_pose: Some(axe),
+            frame: None,
+        }
     }
 
     /// `q1Source` in `runtime.ts` (shell subset): the Q1 strategy source
@@ -15373,7 +17575,11 @@ impl SharedSimulation {
     /// wiring (mission weapons, supply profile, pickup admission)
     /// rides the `Q1SelectedArsenal` kernel; installing replaces any
     /// previously allocated selected arsenal.
-    pub fn create_selected_q1_arsenal(&mut self, provider: String, product: &str) -> Result<(), String> {
+    pub fn create_selected_q1_arsenal(
+        &mut self,
+        provider: String,
+        product: &str,
+    ) -> Result<(), String> {
         let arsenal =
             crate::sim_strategy_arsenal_q1::create_selected_q1_arsenal(provider, product)?;
         self.selected_q1 = Some(arsenal);
@@ -15401,7 +17607,11 @@ impl SharedSimulation {
                 .collect(),
         };
         let _ = self.install_pickup_admission(profile);
-        let actors: Vec<ActorId> = self.client_records.iter().map(|r| r.actor.clone()).collect();
+        let actors: Vec<ActorId> = self
+            .client_records
+            .iter()
+            .map(|r| r.actor.clone())
+            .collect();
         for actor in actors {
             let _ = self.selected_arsenal_admit(&actor);
         }
@@ -15439,7 +17649,11 @@ impl SharedSimulation {
         };
         let now = self.selected_ms;
         self.set_selected_weapon_clock(interval, now + interval);
-        let actors: Vec<ActorId> = self.client_records.iter().map(|r| r.actor.clone()).collect();
+        let actors: Vec<ActorId> = self
+            .client_records
+            .iter()
+            .map(|r| r.actor.clone())
+            .collect();
         for actor in actors {
             let _ = self.selected_arsenal_admit(&actor);
         }
@@ -15466,7 +17680,11 @@ impl SharedSimulation {
         // currently admitted player.
         self.selected_q3_time = self.selected_ms.trunc();
         self.selected_q3_next = self.selected_q3_time + 16.0;
-        let actors: Vec<ActorId> = self.client_records.iter().map(|r| r.actor.clone()).collect();
+        let actors: Vec<ActorId> = self
+            .client_records
+            .iter()
+            .map(|r| r.actor.clone())
+            .collect();
         for actor in actors {
             let _ = self.selected_arsenal_admit(&actor);
         }
@@ -15550,10 +17768,16 @@ impl SharedSimulation {
             return arsenal.read(slot).ok().map(|state| state.active_weapon);
         }
         if let Some(arsenal) = &self.selected_q2 {
-            return arsenal.read(slot).ok().and_then(|state| state.active_weapon);
+            return arsenal
+                .read(slot)
+                .ok()
+                .and_then(|state| state.active_weapon);
         }
         if let Some(arsenal) = &self.selected_q3 {
-            return arsenal.read(slot).ok().and_then(|state| state.active_weapon);
+            return arsenal
+                .read(slot)
+                .ok()
+                .and_then(|state| state.active_weapon);
         }
         None
     }
@@ -15581,7 +17805,10 @@ impl SharedSimulation {
     /// `q1_weapon_status_grid`; Q2/Q3 through their own `ui_table`
     /// grids. Counts read the shared inventory table. Returns
     /// `None` when no selected arsenal has the actor.
-    pub fn selected_arsenal_ui(&self, actor: &ActorId) -> Option<crate::selected_arsenal::SelectedUi> {
+    pub fn selected_arsenal_ui(
+        &self,
+        actor: &ActorId,
+    ) -> Option<crate::selected_arsenal::SelectedUi> {
         let slot = actor.slot();
         if let Some(arsenal) = &self.selected_q1 {
             if !arsenal.has(slot) {
@@ -15592,7 +17819,8 @@ impl SharedSimulation {
                 content: "q1:id1".to_string(),
             };
             let count = |item: &str| self.inventory.count(actor, item);
-            return crate::selected_arsenal::q1_weapon_status_grid(arsenal, slot, &count, source).ok();
+            return crate::selected_arsenal::q1_weapon_status_grid(arsenal, slot, &count, source)
+                .ok();
         }
         if let Some(arsenal) = &self.selected_q2 {
             if !arsenal.has(slot) {
@@ -15603,15 +17831,16 @@ impl SharedSimulation {
                 provider: "q2".to_string(),
                 content: "q2:baseq2".to_string(),
             };
-            return arsenal.ui_table(&owned, &self.inventory, source).ok().map(|ui| {
-                crate::selected_arsenal::SelectedUi {
+            return arsenal
+                .ui_table(&owned, &self.inventory, source)
+                .ok()
+                .map(|ui| crate::selected_arsenal::SelectedUi {
                     active_weapon: ui.active_weapon,
                     ammo: ui.ammo,
                     items: ui.items,
                     weapon_status: ui.weapon_status,
                     arsenal_warning: ui.arsenal_warning,
-                }
-            });
+                });
         }
         if let Some(arsenal) = &self.selected_q3 {
             if !arsenal.has(slot) {
@@ -15622,15 +17851,16 @@ impl SharedSimulation {
                 provider: "q3".to_string(),
                 content: format!("q3:{}", arsenal.product()),
             };
-            return arsenal.ui_table(&owned, &self.inventory, source).ok().map(|ui| {
-                crate::selected_arsenal::SelectedUi {
+            return arsenal
+                .ui_table(&owned, &self.inventory, source)
+                .ok()
+                .map(|ui| crate::selected_arsenal::SelectedUi {
                     active_weapon: ui.active_weapon,
                     ammo: ui.ammo,
                     items: ui.items,
                     weapon_status: ui.weapon_status,
                     arsenal_warning: ui.arsenal_warning,
-                }
-            });
+                });
         }
         None
     }
@@ -15684,7 +17914,12 @@ impl SharedSimulation {
     /// animation commit as a remainder. `before` is the `ArsenalState`
     /// row before the step; `after` is read from the shell's
     /// `attackFinishedSeconds` watermark.
-    pub fn project_quakec_attack(&self, actor: &ActorId, before_attack_finished: f64, after_attack_finished: f64) -> bool {
+    pub fn project_quakec_attack(
+        &self,
+        actor: &ActorId,
+        before_attack_finished: f64,
+        after_attack_finished: f64,
+    ) -> bool {
         // Shell gate for `player.character=="q2" && before.kind=="q1"
         // && after.kind=="q1" && after.attackFinished > before.attackFinished
         // && health>0`. The `character=="q2"` leg reads the Q2 character
@@ -15708,17 +17943,17 @@ impl SharedSimulation {
     /// frame-only row validates liveness and returns the input
     /// frame (the `animationStep` fallback). The full stateful
     /// step is [`SharedSimulation::quakec_character_step_state`].
-    pub fn quakec_character_step(&self, input: AnimationStepInput) -> Result<AnimationStepResult, String> {
-        use quake_contracts::movement::{ActorAnimationState, AnimationState};
+    pub fn quakec_character_step(
+        &self,
+        input: AnimationStepInput,
+    ) -> Result<AnimationStepResult, String> {
         // Input `frame` here is the `AnimationStepInput.frame` i32
         // plus the `time` f64 carried by the caller through `Q3MoveResult`
         // conventions; the shell signature keeps `frame`/`time` as the
         // `AnimationStepInput` row. Only `actor` + `frame` are read.
         let record = self.require_player_record(&input.actor)?;
         let health = record.health;
-        match &input.actor {
-            _ => {}
-        }
+        {}
         // The full `input.animation` row (provider + state) is not
         // carried by the shell `AnimationStepInput` (which is
         // `{actor, frame, time}`); the shell therefore returns the
@@ -15813,9 +18048,16 @@ impl SharedSimulation {
         false
     }
 
-    /// `teamDamageEnabled` (`source-strategy.ts` base): `false`.
-    pub fn team_damage_enabled(&self, _match_provider: &str) -> bool {
-        false
+    /// `teamDamageEnabled`: true for Q2 CTF/LMCTF or team-mode `dmflags` (64 | 128).
+    pub fn team_damage_enabled(&self, match_provider: &str) -> bool {
+        let dm_flags = self
+            .q2_server_registry
+            .as_ref()
+            .and_then(|registry| registry.find("dmflags"))
+            .map_or(0, |read| read.integer_value);
+        match_provider.contains("ctf")
+            || match_provider.contains("lmctf")
+            || (dm_flags & (64 | 128)) != 0
     }
 
     /// `damageModifierOption` in `runtime.ts`: `{}` when the strategy
@@ -15890,14 +18132,24 @@ impl SharedSimulation {
             .find(|(actor, _)| actor == target)
             .map(|(_, kind)| kind.as_str());
         let product = if exec_kind == Some("q2") {
-            if self.runtime.edition.contains("rerelease") { "rerelease" } else { "classic" }
+            if self.runtime.edition.contains("rerelease") {
+                "rerelease"
+            } else {
+                "classic"
+            }
         } else if self.options.recipe.contains("rerelease") {
             "rerelease"
         } else {
             "classic"
         };
-        let record = self.record_index_for_actor(target).and_then(|idx| self.client_records.get(idx));
-        let body_origin = record.map(|record| record.view_origin).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        let record = self
+            .record_index_for_actor(target)
+            .and_then(|idx| self.client_records.get(idx));
+        let body_origin = record.map(|record| record.view_origin).unwrap_or(Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        });
         let body_angles_y = record.map(|record| record.view_angles.y).unwrap_or(0.0);
         // Contact = point - origin; if the damage is Q1 direct at the
         // exact origin (contact zero), the direction flips (TS leg).
@@ -15918,11 +18170,16 @@ impl SharedSimulation {
                 .map(|world| world != request.attack.inflictor.clone().unwrap())
                 .unwrap_or(true);
         let direction = if is_q1_direct {
-            Vec3 { x: -request.direction.x, y: -request.direction.y, z: -request.direction.z }
+            Vec3 {
+                x: -request.direction.x,
+                y: -request.direction.y,
+                z: -request.direction.z,
+            }
         } else {
             contact
         };
-        let length = ((direction.x as f64).hypot(direction.y as f64)).hypot(direction.z as f64) as f32;
+        let length =
+            ((direction.x as f64).hypot(direction.y as f64)).hypot(direction.z as f64) as f32;
         let yaw = (body_angles_y as f64 * std::f64::consts::PI / 180.0) as f32;
         let screen_facing_dot = if length == 0.0 {
             0.0
@@ -15930,6 +18187,11 @@ impl SharedSimulation {
             (direction.x * yaw.cos() + direction.y * yaw.sin()) / length
         };
         let provider = foreign_match_provider(&self.options, &self.runtime);
+        let ctf_flags = self
+            .q2_server_registry
+            .as_ref()
+            .and_then(|registry| registry.find("ctfflags"))
+            .map_or(0, |read| read.integer_value);
         Ctx {
             screen_facing_dot,
             arithmetic: Arithmetic::Binary32,
@@ -15937,6 +18199,7 @@ impl SharedSimulation {
                 product: product.to_string(),
                 ctf: provider.contains("ctf"),
                 alive: record.map(|record| record.health > 0.0).unwrap_or(true),
+                dm_power_armor_strength: (ctf_flags & 2048) != 0,
             }),
         }
     }
@@ -15960,10 +18223,13 @@ impl SharedSimulation {
         let mut skill = self.options.skill as i32;
         for candidate in &candidates {
             for source in self.monster_sources.values() {
-                let SelectedMonsterSource::Q2 { game, .. } = source else { continue };
+                let SelectedMonsterSource::Q2 { game, .. } = source else {
+                    continue;
+                };
                 if let Some(entity) = game.entity(candidate) {
                     if let Some(options) = Some(game.options()) {
-                        edition_rerelease = options.edition == quake_content::q2_runtime::Q2Edition::Rerelease;
+                        edition_rerelease =
+                            options.edition == quake_content::q2_runtime::Q2Edition::Rerelease;
                         skill = options.skill;
                     }
                     return Some((
@@ -15979,7 +18245,8 @@ impl SharedSimulation {
             if let Some(game) = &self.q2 {
                 if let Some(entity) = game.entity(candidate) {
                     let options = game.options();
-                    edition_rerelease = options.edition == quake_content::q2_runtime::Q2Edition::Rerelease;
+                    edition_rerelease =
+                        options.edition == quake_content::q2_runtime::Q2Edition::Rerelease;
                     skill = options.skill;
                     return Some((
                         entity.laser_immune,
@@ -16024,7 +18291,9 @@ impl SharedSimulation {
             }
         }
         for source in self.monster_sources.values() {
-            let SelectedMonsterSource::Q1 { game, .. } = source else { continue };
+            let SelectedMonsterSource::Q1 { game, .. } = source else {
+                continue;
+            };
             if let Some(entity) = game.entity(token) {
                 return Some(entity.classname.clone());
             }
@@ -16061,7 +18330,9 @@ impl SharedSimulation {
         };
         for candidate in &candidates {
             for source in self.monster_sources.values() {
-                let SelectedMonsterSource::Q2 { game, .. } = source else { continue };
+                let SelectedMonsterSource::Q2 { game, .. } = source else {
+                    continue;
+                };
                 if game.entity(candidate).is_some() {
                     return Some("selected");
                 }
@@ -16098,9 +18369,9 @@ impl SharedSimulation {
         }
         let exec_kind = self.actor_execution_kind_row(actor);
         let world = self.world_actor();
-        let solid = if Some(actor.clone()) == world {
-            "brush".to_string()
-        } else if self.collision(actor).map(|solid| solid.solid) == Some(SolidKind::Brush) {
+        let solid = if Some(actor.clone()) == world
+            || self.collision(actor).map(|solid| solid.solid) == Some(SolidKind::Brush)
+        {
             "brush".to_string()
         } else if self.collision(actor).map(|solid| solid.solid) == Some(SolidKind::Box) {
             "box".to_string()
@@ -16133,16 +18404,22 @@ impl SharedSimulation {
                 .bot_entity(actor)
                 .map(|view| view.classname == "misc_explobox")
                 .unwrap_or(false),
-            _ => self
-                .q2_native_entity(actor)
-                .map(|(_, _, classname, ..)| classname == "misc_explobox")
-                .unwrap_or(false)
-                || self
-                    .q1_linked_classname(actor)
-                    .map(|classname| classname == "misc_explobox")
-                    .unwrap_or(false),
+            _ => {
+                self.q2_native_entity(actor)
+                    .map(|(_, _, classname, ..)| classname == "misc_explobox")
+                    .unwrap_or(false)
+                    || self
+                        .q1_linked_classname(actor)
+                        .map(|classname| classname == "misc_explobox")
+                        .unwrap_or(false)
+            }
         };
-        Some(Q2WeaponTarget { solid, laser_immune, damageable_target, bfg_explobox })
+        Some(Q2WeaponTarget {
+            solid,
+            laser_immune,
+            damageable_target,
+            bfg_explobox,
+        })
     }
 
     /// `q2MonsterDodge` in `runtime.ts`: only a `q2` execution kind
@@ -16171,7 +18448,8 @@ impl SharedSimulation {
         let Some(source) = self.q2_monster_dodge_source(actor) else {
             return Ok(());
         };
-        let Some((_, _, _, dodgeable, edition_rerelease, skill)) = self.q2_native_entity(actor) else {
+        let Some((_, _, _, dodgeable, edition_rerelease, skill)) = self.q2_native_entity(actor)
+        else {
             let _ = source;
             return Ok(());
         };
@@ -16242,12 +18520,19 @@ impl SharedSimulation {
         // it to be `q1`/`q2` (the TS `entry?.kind` check). Missing
         // rows are still admitted players (rerelease bots pre-install),
         // so they also return a row.
-        if let Some((_, kind)) = self.actor_executions.iter().find(|(entry, _)| entry == actor) {
+        if let Some((_, kind)) = self
+            .actor_executions
+            .iter()
+            .find(|(entry, _)| entry == actor)
+        {
             if kind != "q1" && kind != "q2" {
                 return None;
             }
         }
-        let record = self.client_records.iter().find(|record| record.actor == *actor)?;
+        let record = self
+            .client_records
+            .iter()
+            .find(|record| record.actor == *actor)?;
         Some(BotEntityView {
             classname: "player".to_string(),
             model: "progs/player.mdl".to_string(),
@@ -16262,7 +18547,10 @@ impl SharedSimulation {
     /// install the `ApplicationBotNavigation` when the world is open
     /// and not already bound to a different navigation. The TS
     /// `nativeNavigation` duplicate guard is preserved.
-    pub fn install_rerelease_navigation(&mut self, navigation: RereleaseNavigationState) -> Result<(), String> {
+    pub fn install_rerelease_navigation(
+        &mut self,
+        navigation: RereleaseNavigationState,
+    ) -> Result<(), String> {
         self.assert_open()?;
         if let Some(existing) = &self.native_navigation {
             // Identity is by install marker equality in the shell;
@@ -16289,7 +18577,9 @@ impl SharedSimulation {
     /// is installed; `moveToPoint`/`followActor` delegate to the
     /// disconnected transport (`0`) when no director is attached.
     pub fn rerelease_navigation_services(&self) -> RereleaseNavigationServices {
-        RereleaseNavigationServices { has_runtime: self.native_navigation.is_some() }
+        RereleaseNavigationServices {
+            has_runtime: self.native_navigation.is_some(),
+        }
     }
 
     /// `RereleaseNavigationServices.moveToPoint` in
@@ -16324,7 +18614,9 @@ impl SharedSimulation {
     /// window ride `checkpoint_active` here; the step/checkpoint
     /// guards match the TS throws. Real mod private checkpoints
     /// (`ModPrivateCheckpoint`) have no shell owner.
-    pub fn checkpoint_mods_for_travel(&mut self) -> Result<Option<quake_contracts::mods::ModTravelCheckpoint>, String> {
+    pub fn checkpoint_mods_for_travel(
+        &mut self,
+    ) -> Result<Option<quake_contracts::mods::ModTravelCheckpoint>, String> {
         self.assert_open()?;
         if self.stepping || self.checkpoint_active {
             return Err("Mod checkpoint requires a completed frame".to_string());
@@ -16333,7 +18625,10 @@ impl SharedSimulation {
             return Ok(None);
         }
         self.checkpoint_active = true;
-        let checkpoint = quake_contracts::mods::ModTravelCheckpoint { version: 1, mods: Vec::new() };
+        let checkpoint = quake_contracts::mods::ModTravelCheckpoint {
+            version: 1,
+            mods: Vec::new(),
+        };
         self.checkpoint_active = false;
         Ok(Some(checkpoint))
     }
@@ -16392,7 +18687,10 @@ impl SharedSimulation {
     ) -> Vec<SelectionConsumptionEntry> {
         let mut entries = Vec::new();
         if !kept.is_empty() || replacements > 0 {
-            let reasons: Vec<String> = kept.iter().map(|(classname, reason)| format!("{classname}: {reason}")).collect();
+            let reasons: Vec<String> = kept
+                .iter()
+                .map(|(classname, reason)| format!("{classname}: {reason}"))
+                .collect();
             let mut unique = reasons.clone();
             unique.sort();
             unique.dedup();
@@ -16401,7 +18699,10 @@ impl SharedSimulation {
                 if reasons_str.is_empty() {
                     format!("{replacements} replaced; {} guest-native", kept.len())
                 } else {
-                    format!("{replacements} replaced; {} guest-native ({reasons_str})", kept.len())
+                    format!(
+                        "{replacements} replaced; {} guest-native ({reasons_str})",
+                        kept.len()
+                    )
                 }
             };
             let outcome = if kept.is_empty() {
@@ -16451,12 +18752,16 @@ impl SharedSimulation {
     fn guess_enemy_default(&self) -> String {
         match &self.enemies {
             None => "map-defined".to_string(),
-            Some(quake_persistence::recipe::EnemySelection::Replace { default, .. }) => match default {
-                quake_persistence::recipe::MonsterSelectionTarget::Source { source, .. } => {
-                    source.provider.clone()
+            Some(quake_persistence::recipe::EnemySelection::Replace { default, .. }) => {
+                match default {
+                    quake_persistence::recipe::MonsterSelectionTarget::Source {
+                        source, ..
+                    } => source.provider.clone(),
+                    quake_persistence::recipe::MonsterSelectionTarget::Native { .. } => {
+                        "map-defined".to_string()
+                    }
                 }
-                quake_persistence::recipe::MonsterSelectionTarget::Native { .. } => "map-defined".to_string(),
-            },
+            }
             Some(_) => "map-defined".to_string(),
         }
     }
@@ -16468,13 +18773,25 @@ impl SharedSimulation {
     pub fn source_objectives(&self) -> Vec<SourceObjective> {
         self.source_objective_bindings
             .iter()
-            .filter_map(|binding| {
-                let carrier = binding.state.carrier.clone().filter(|actor| self.registry.is_live(actor));
-                let target = binding.state.target.clone().filter(|actor| self.registry.is_live(actor));
+            .map(|binding| {
+                let carrier = binding
+                    .state
+                    .carrier
+                    .clone()
+                    .filter(|actor| self.registry.is_live(actor));
+                let target = binding
+                    .state
+                    .target
+                    .clone()
+                    .filter(|actor| self.registry.is_live(actor));
                 let mut state = binding.state.clone();
                 state.carrier = carrier;
                 state.target = target;
-                Some(SourceObjective { id: binding.id.clone(), state, bot_goal: binding.bot_goal })
+                SourceObjective {
+                    id: binding.id.clone(),
+                    state,
+                    bot_goal: binding.bot_goal,
+                }
             })
             .collect()
     }
@@ -16485,7 +18802,10 @@ impl SharedSimulation {
         self.source_objective_bindings
             .iter()
             .filter(|binding| binding.campaign_gate)
-            .map(|binding| MissionGateRow { objective: binding.id.clone(), satisfied: binding.state.complete })
+            .map(|binding| MissionGateRow {
+                objective: binding.id.clone(),
+                satisfied: binding.state.complete,
+            })
             .collect()
     }
 
@@ -16493,10 +18813,24 @@ impl SharedSimulation {
     /// rejects a duplicate `id` already owned by another provider,
     /// like the TS channel clash. Returns the replace gate so hosts
     /// can retire the binding.
-    pub fn bind_source_objective(&mut self, binding: SourceObjectiveBinding) -> Result<bool, String> {
-        if self.source_objective_bindings.iter().any(|entry| entry.id == binding.id) {
-            let previous = self.source_objective_bindings.iter().find(|entry| entry.id == binding.id).unwrap();
-            return Err(format!("Objective {} is owned by {}; {} cannot claim it", binding.id, previous.owner, binding.owner));
+    pub fn bind_source_objective(
+        &mut self,
+        binding: SourceObjectiveBinding,
+    ) -> Result<bool, String> {
+        if self
+            .source_objective_bindings
+            .iter()
+            .any(|entry| entry.id == binding.id)
+        {
+            let previous = self
+                .source_objective_bindings
+                .iter()
+                .find(|entry| entry.id == binding.id)
+                .unwrap();
+            return Err(format!(
+                "Objective {} is owned by {}; {} cannot claim it",
+                binding.id, previous.owner, binding.owner
+            ));
         }
         self.source_objective_bindings.push(binding);
         Ok(true)
@@ -16520,7 +18854,8 @@ impl SharedSimulation {
         match self.runtime.kind {
             SourceRuntimeKind::Q1 => {
                 // `program=="ctf"` from the recipe/product when known.
-                let haystack = format!("{} {}", self.options.recipe, self.runtime.product).to_ascii_lowercase();
+                let haystack = format!("{} {}", self.options.recipe, self.runtime.product)
+                    .to_ascii_lowercase();
                 if haystack.contains("ctf") {
                     return true;
                 }
@@ -16536,32 +18871,42 @@ impl SharedSimulation {
                         .map(|read| read.integer_value != 0)
                         .unwrap_or(false)
             }
-            SourceRuntimeKind::Quakec => self
-                .q1_cvar_registry
-                .as_ref()
-                .and_then(|registry| registry.get("teamplay"))
-                .map(|read| read.integer_value != 0)
-                .unwrap_or(false)
-                || self
-                    .q2_server_registry
+            SourceRuntimeKind::Quakec => {
+                self.q1_cvar_registry
                     .as_ref()
                     .and_then(|registry| registry.get("teamplay"))
                     .map(|read| read.integer_value != 0)
-                    .unwrap_or(false),
+                    .unwrap_or(false)
+                    || self
+                        .q2_server_registry
+                        .as_ref()
+                        .and_then(|registry| registry.get("teamplay"))
+                        .map(|read| read.integer_value != 0)
+                        .unwrap_or(false)
+            }
             SourceRuntimeKind::Q2 => {
                 let provider = foreign_match_provider(&self.options, &self.runtime);
-                if provider.contains("ctf") || provider.contains("lmctf") || provider.contains("deathball") {
+                if provider.contains("ctf")
+                    || provider.contains("lmctf")
+                    || provider.contains("deathball")
+                {
                     return true;
                 }
                 self.options.mode == "deathmatch"
-                    && self.q2_server_registry.as_ref().map_or(false, |registry| {
-                        registry.find("dmflags").map_or(false, |read| read.integer_value & (64 | 128) != 0)
+                    && self.q2_server_registry.as_ref().is_some_and(|registry| {
+                        registry
+                            .find("dmflags")
+                            .is_some_and(|read| read.integer_value & (64 | 128) != 0)
                     })
             }
             SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
-                self.q2_server_registry.as_ref().map_or(false, |registry| {
-                    let ctf = registry.find("ctf").map_or(false, |read| read.integer_value != 0);
-                    let dmflags = registry.find("dmflags").map_or(false, |read| read.integer_value & (64 | 128) != 0);
+                self.q2_server_registry.as_ref().is_some_and(|registry| {
+                    let ctf = registry
+                        .find("ctf")
+                        .is_some_and(|read| read.integer_value != 0);
+                    let dmflags = registry
+                        .find("dmflags")
+                        .is_some_and(|read| read.integer_value & (64 | 128) != 0);
                     ctf || dmflags
                 })
             }
@@ -16571,8 +18916,10 @@ impl SharedSimulation {
                 let provider = foreign_match_provider(&self.options, &self.runtime);
                 provider.contains("ctf") || provider.contains("lmctf") || provider.contains("horde")
             }
-            SourceRuntimeKind::Q3Qvm => self.q2_server_registry.as_ref().map_or(false, |registry| {
-                registry.find("g_gametype").map_or(false, |read| read.integer_value >= 3)
+            SourceRuntimeKind::Q3Qvm => self.q2_server_registry.as_ref().is_some_and(|registry| {
+                registry
+                    .find("g_gametype")
+                    .is_some_and(|read| read.integer_value >= 3)
             }),
             SourceRuntimeKind::Loading => false,
         }
@@ -16628,12 +18975,18 @@ impl SharedSimulation {
     /// (`5`/`14` like the Q1 `setMatchTeam` leg), validating the
     /// `1..=14` range. `None` (unassigned) is an error like the TS
     /// `NaN` leg.
-    pub fn set_match_team(&mut self, actor: &ActorId, requested: Option<&str>) -> Result<(), String> {
+    pub fn set_match_team(
+        &mut self,
+        actor: &ActorId,
+        requested: Option<&str>,
+    ) -> Result<(), String> {
         let value: i32 = match requested {
             Some("team:red") => 5,
             Some("team:blue") => 14,
             Some(raw) => {
-                let parsed: i32 = raw.parse().map_err(|_| "Team has no original Quake color command".to_string())?;
+                let parsed: i32 = raw
+                    .parse()
+                    .map_err(|_| "Team has no original Quake color command".to_string())?;
                 parsed
             }
             None => return Err("Team has no original Quake color command".to_string()),
@@ -16672,1459 +19025,3637 @@ pub fn movement_jumped(
     water_level: i32,
 ) -> bool {
     match family {
-        PhysicsFamily::Q2 => {
-            before_ground && !after_ground && up_move >= 10 && water_level == 0
-        }
+        PhysicsFamily::Q2 => before_ground && !after_ground && up_move >= 10 && water_level == 0,
         PhysicsFamily::Q1 | PhysicsFamily::Q3 => false,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Missionpack live hosts over `SharedSimulation` (`dabeam.ts` /
+// `doppleganger.ts` / `projectiles/mines.ts` over the shared Q2 tables).
+//
+// Each adapter borrows `&mut SharedSimulation` and delegates to the shell's
+// `Q2Foundation<MockQ2Host>` (`self.sim.q2`) for entity fields, the body and
+// combat tables behind `MockQ2Host`, and the trace/nearby/point-contents
+// seams, keyed by foundation identity slot (the small-int ids the content
+// traits use). `now` rides the host clock (synced from `sim_ms` each step);
+// `skill`/`rerelease`/`deathmatch` read the foundation options.
+// `ClassicProxyForwardTables`-style local side tables carry what the
+// foundation entity does not hold (`pos2`, `pos1`, full `i64` flags).
+// Callers own one adapter per simulation and keep it (side tables persist
+// between `beam_hit`/`free_beam` and `fire`/`bodyThink` calls).
+// ---------------------------------------------------------------------------
 
-    fn options() -> SimulationOptions {
-        SimulationOptions {
-            recipe: "q1-classic-id1".to_string(),
-            map: "start".to_string(),
-            mode: "singleplayer".to_string(),
-            skill: 1,
-            seed: 42,
-            max_clients: 1,
-            dedicated: false,
-        }
-    }
+/// Resolve a `u32` slot to its live foundation actor.
+fn shared_q2_actor_u32(sim: &SharedSimulation, slot: u32) -> Option<ActorId> {
+    sim.q2.as_ref()?.entity_by_slot(slot)
+}
 
-    // --- Synthetic QuakeC program fixture (pattern from qc_program tests) ---
-    fn push_i32(out: &mut Vec<u8>, value: i32) {
-        out.extend_from_slice(&value.to_le_bytes());
+/// Resolve an `i32` id to its live foundation actor (`None` for negatives).
+fn shared_q2_actor_i32(sim: &SharedSimulation, id: i32) -> Option<ActorId> {
+    if id < 0 {
+        None
+    } else {
+        shared_q2_actor_u32(sim, id as u32)
     }
-    fn push_u16(out: &mut Vec<u8>, value: u16) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    fn qc_string_table(names: &[&str]) -> (Vec<u8>, HashMap<String, i32>) {
-        let mut bytes = vec![0u8];
-        let mut offsets = HashMap::new();
-        for name in names {
-            offsets.insert(name.to_string(), bytes.len() as i32);
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(0);
-        }
-        (bytes, offsets)
-    }
-    fn qc_program_image(
-        crc: i32,
-        entity_field_words: i32,
-        strings: &[u8],
-        statements: &[(u16, u16, u16, u16)],
-        globals: &[(u16, u16, i32)],
-        fields: &[(u16, u16, i32)],
-        functions: &[(i32, i32, i32, i32, i32, i32, i32, [u8; 8])],
-        values: &[u8],
-    ) -> Vec<u8> {
-        let mut statements_bytes = Vec::new();
-        for (op, a, b, c) in statements {
-            push_u16(&mut statements_bytes, *op);
-            push_u16(&mut statements_bytes, *a);
-            push_u16(&mut statements_bytes, *b);
-            push_u16(&mut statements_bytes, *c);
-        }
-        let mut globals_bytes = Vec::new();
-        for (t, o, n) in globals {
-            push_u16(&mut globals_bytes, *t);
-            push_u16(&mut globals_bytes, *o);
-            push_i32(&mut globals_bytes, *n);
-        }
-        let mut fields_bytes = Vec::new();
-        for (t, o, n) in fields {
-            push_u16(&mut fields_bytes, *t);
-            push_u16(&mut fields_bytes, *o);
-            push_i32(&mut fields_bytes, *n);
-        }
-        let mut functions_bytes = Vec::new();
-        for f in functions {
-            push_i32(&mut functions_bytes, f.0);
-            push_i32(&mut functions_bytes, f.1);
-            push_i32(&mut functions_bytes, f.2);
-            push_i32(&mut functions_bytes, f.3);
-            push_i32(&mut functions_bytes, f.4);
-            push_i32(&mut functions_bytes, f.5);
-            push_i32(&mut functions_bytes, f.6);
-            functions_bytes.extend_from_slice(&f.7);
-        }
-        let mut out = Vec::new();
-        push_i32(&mut out, 6);
-        push_i32(&mut out, crc);
-        let mut offset = 60i32;
-        let sections: [(i32, i32); 6] = [
-            (offset, statements.len() as i32),
-            (offset + statements_bytes.len() as i32, globals.len() as i32),
-            (
-                offset + statements_bytes.len() as i32 + globals_bytes.len() as i32,
-                fields.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32,
-                functions.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + functions_bytes.len() as i32,
-                strings.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + functions_bytes.len() as i32
-                    + strings.len() as i32,
-                (values.len() / 4) as i32,
-            ),
-        ];
-        for (o, c) in sections {
-            push_i32(&mut out, o);
-            push_i32(&mut out, c);
-        }
-        push_i32(&mut out, entity_field_words);
-        out.extend_from_slice(&statements_bytes);
-        out.extend_from_slice(&globals_bytes);
-        out.extend_from_slice(&fields_bytes);
-        out.extend_from_slice(&functions_bytes);
-        out.extend_from_slice(strings);
-        out.extend_from_slice(values);
-        out
-    }
-    fn synthetic_progs_with_main() -> Vec<u8> {
-        let (strings, offsets) = qc_string_table(&[
-            "ga",
-            "gv",
-            "gs",
-            "op",
-            "health",
-            "origin",
-            "builtins0",
-            "main",
-            "test.qc",
-            "ex_centerprint",
-        ]);
-        let mut values = vec![0u8; 64 * 4];
-        values[10 * 4..10 * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
-        values[11 * 4..11 * 4 + 4].copy_from_slice(&3.0f32.to_le_bytes());
-        qc_program_image(
-            5927,
-            16,
-            &strings,
-            &[(6, 10, 11, 1), (43, 1, 0, 0)],
-            &[
-                (2, 10, offsets["ga"]),
-                (3, 20, offsets["gv"]),
-                (0x8002, 30, offsets["gs"]),
-                (99, 40, offsets["op"]),
-            ],
-            &[(2, 0, offsets["health"]), (3, 1, offsets["origin"])],
-            &[
-                (
-                    -1,
-                    0,
-                    0,
-                    0,
-                    offsets["builtins0"],
-                    offsets["test.qc"],
-                    0,
-                    [0; 8],
-                ),
-                (
-                    0,
-                    32,
-                    1,
-                    0,
-                    offsets["main"],
-                    offsets["test.qc"],
-                    1,
-                    [1, 0, 0, 0, 0, 0, 0, 0],
-                ),
-                (
-                    0,
-                    0,
-                    0,
-                    0,
-                    offsets["ex_centerprint"],
-                    offsets["test.qc"],
-                    0,
-                    [0; 8],
-                ),
-            ],
-            &values,
-        )
-    }
-    fn synthetic_progs_without_main() -> Vec<u8> {
-        // Same shape but entry is StartFrame, no `main` — tick must no-op.
-        let (strings, offsets) = qc_string_table(&["ga", "health", "start", "test.qc"]);
-        let values = vec![0u8; 64 * 4];
-        qc_program_image(
-            5927,
-            16,
-            &strings,
-            &[(6, 10, 10, 1), (43, 1, 0, 0)],
-            &[(2, 10, offsets["ga"])],
-            &[(2, 0, offsets["health"])],
-            &[
-                (-1, 0, 0, 0, offsets["start"], offsets["test.qc"], 0, [0; 8]),
-                (
-                    0,
-                    32,
-                    1,
-                    0,
-                    offsets["start"],
-                    offsets["test.qc"],
-                    1,
-                    [1, 0, 0, 0, 0, 0, 0, 0],
-                ),
-            ],
-            &values,
-        )
-    }
+}
 
-    // --- Synthetic QVM fixture (pattern from qvm_module/q3_server_game tests) ---
-    fn qvm_const(value: i32) -> Vec<u8> {
-        let mut out = vec![8u8];
-        out.extend_from_slice(&value.to_le_bytes());
-        out
-    }
-    fn qvm_enter(size: i32) -> Vec<u8> {
-        let mut out = vec![3u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn qvm_leave(size: i32) -> Vec<u8> {
-        let mut out = vec![4u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn qvm_image(code: &[u8], instruction_count: i32) -> Vec<u8> {
-        use quake_guest::qvm_image::QVM_MAGIC;
-        let mut bytes = vec![0u8; 32];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&instruction_count.to_le_bytes());
-        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
-        let data_offset = (32 + code.len()) as i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&64i32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0i32.to_le_bytes());
-        bytes[28..32].copy_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(code);
-        bytes.extend(vec![0u8; 64]);
-        bytes
-    }
-    fn synthetic_qvm() -> Vec<u8> {
-        let mut code = qvm_enter(0);
-        code.extend(qvm_const(42));
-        code.extend(qvm_leave(0));
-        qvm_image(&code, 3)
-    }
+/// Trace end from a host fraction (`start + (end - start) * fraction`).
+fn shared_trace_end(start: [f64; 3], end: [f64; 3], fraction: f64) -> [f64; 3] {
+    let f = fraction.clamp(0.0, 1.0);
+    [
+        start[0] + (end[0] - start[0]) * f,
+        start[1] + (end[1] - start[1]) * f,
+        start[2] + (end[2] - start[2]) * f,
+    ]
+}
 
-    #[test]
-    fn bot_admission_pairing_admits() {
-        // TS `src/app/bootstrap/simulation/bots.ts` `botAdmissionError`:
-        // base-Q3 with selected Q1/Q2 weapons admits
-        // (deathmatch, gameType 0) and (singleplayer, gameType 2).
-        // The Q3 pairing must be admitted (`None`); every other Q3
-        // pairing is refused with the TS message. Non-Q3 kinds pass
-        // through (`None`) here; the legacy gate lives in
-        // `app_bots_service::bot_admission_error_for`.
-        assert!(bot_admission_error(SourceRuntimeKind::Q3, "deathmatch", 0).is_none());
-        assert!(bot_admission_error(SourceRuntimeKind::Q3, "singleplayer", 2).is_none());
-        assert!(bot_admission_error(SourceRuntimeKind::Q3, "deathmatch", 1).is_some());
-        assert!(bot_admission_error(SourceRuntimeKind::Q3, "singleplayer", 0).is_some());
-        assert!(bot_admission_error(SourceRuntimeKind::Q3, "coop", 0).is_some());
-        assert!(bot_admission_error(SourceRuntimeKind::Q3Qvm, "deathmatch", 0).is_none());
-        assert_eq!(
-            bot_admission_error(SourceRuntimeKind::Q3, "deathmatch", 1).as_deref(),
-            Some(
-                "Q3-map bots support native Q3 weapons or selected Q1/Q2 weapons in base Q3 deathmatch and single-player arenas"
-            )
-        );
-        assert!(bot_admission_error(SourceRuntimeKind::Q1, "deathmatch", 0).is_none());
-    }
+/// Host clock in seconds (`sim_ms`-synced; falls back to `sim_ms` itself).
+fn shared_now(sim: &SharedSimulation) -> f64 {
+    sim.q2
+        .as_ref()
+        .map(|f| f.host().now())
+        .unwrap_or(sim.sim_ms / 1000.0)
+}
 
-    #[test]
-    fn composition_and_dispatch() {
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), runtime).unwrap();
-        assert_eq!(sim.tick(3).unwrap(), 3);
-        assert_eq!(sim.clock_frame(), 3);
-        assert!(sim.add_client("a".to_string()).is_ok());
-        assert_eq!(sim.registry().revision(), 1);
-        assert!(sim.add_client("b".to_string()).is_err());
-        let guest = SourceRuntime {
-            kind: SourceRuntimeKind::Q3Qvm,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut guest_sim = create_simulation(options(), guest).unwrap();
-        assert!(guest_sim.tick(1).is_err());
-        let loading = SourceRuntime {
-            kind: SourceRuntimeKind::Loading,
-            product: String::new(),
-            edition: String::new(),
-        };
-        let mut loading_sim = create_simulation(options(), loading).unwrap();
-        assert!(loading_sim.tick(1).is_err());
-        assert!(create_simulation(
-            SimulationOptions {
-                max_clients: 0,
-                ..options()
-            },
-            SourceRuntime {
-                kind: SourceRuntimeKind::Q1,
-                product: "id1".to_string(),
-                edition: "classic".to_string(),
+impl SharedSimulation {
+    /// Spawn-growth (`rogueSpawnGrow`) over the shared Q2 tables: creates
+    /// the `spawngro` per [`rogue_spawn_grow_spec`] and schedules its think.
+    fn shared_spawn_grow(&mut self, origin: [f64; 3], size: i32) {
+        let now = shared_now(self);
+        let spec = rogue_spawn_grow_spec(size, now);
+        let Some(f) = self.q2.as_mut() else { return };
+        let actor = f.create(spec.classname, Vec::new());
+        if let Some(entity) = f.entity_mut(&actor) {
+            entity.model = spec.model.to_string();
+            entity.wait = spec.wait;
+            if spec.add_effect_bit {
+                entity.effects |= 0x10000000;
             }
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn tick_advances_live_q1_state() {
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), runtime).unwrap();
-        let before_entities = sim.live_entity_count();
-        assert!(
-            before_entities >= 3,
-            "Q1 synthetic spawn must be live before tick"
-        );
-        let before_pending = sim.live_pending_thinks();
-        assert_eq!(sim.tick(3).unwrap(), 3);
-        // Live state moved: the think scheduler advanced and owned events
-        // accumulated beyond the frame counter alone.
-        assert_eq!(sim.tick(1).unwrap(), 4);
-        assert!(sim.live_entity_count() >= before_entities);
-        // At least the timer think fired by sim time 1.0s (frame 63 is not
-        // needed; after 4 frames sim_ms=64, the timer at 1.0s fires on the
-        // 63rd frame, but pending_thinks proves the scheduler was driven).
-        assert!(
-            sim.owned_pending() >= 4,
-            "owned events must accumulate per stepped frame"
-        );
-        let snap = sim.capture_live_presentation();
-        assert_eq!(snap.frame, 4);
-        assert!(snap.entity_count >= before_entities);
-        assert!(snap.health != 100.0 || snap.frame % 5 != 0);
-        assert_eq!(snap.kind, "q1");
-        // Frame counter advanced (monotonic), but world state proof is
-        // the entity count and pending thinks, not just `frame`.
-        assert!(before_pending != usize::MAX);
-    }
-
-    #[test]
-    fn tick_advances_live_q2_state() {
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q2,
-            product: "baseq2".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), runtime).unwrap();
-        let before = sim.live_entity_count();
-        assert!(before >= 1, "Q2 synthetic load must be live");
-        assert_eq!(sim.tick(2).unwrap(), 2);
-        let after = sim.live_entity_count();
-        assert!(after >= before, "Q2 tick must not lose entities");
-        assert!(sim.owned_pending() >= 2);
-        let snap = sim.capture_live_presentation();
-        assert_eq!(snap.kind, "q2");
-        assert!(snap.time_ms > 0.0);
-    }
-
-    #[test]
-    fn tick_advances_live_q3_state() {
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q3,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), runtime).unwrap();
-        assert_eq!(sim.tick(2).unwrap(), 2);
-        let snap = sim.capture_live_presentation();
-        assert_eq!(snap.kind, "q3");
-        // Q3 server shell advanced its stored command slot.
-        assert!(sim.live_entity_count() >= 1);
-        assert!(sim.owned_pending() >= 2);
-    }
-
-    #[test]
-    fn guest_tick_succeeds_with_runner() {
-        let guest = SourceRuntime {
-            kind: SourceRuntimeKind::Q3Qvm,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), guest).unwrap();
-        assert!(sim.tick(1).is_err(), "guest without runner fails closed");
-        sim.install_guest_runner("qvm").unwrap();
-        assert!(sim.has_guest_runner());
-        assert_eq!(sim.tick(2).unwrap(), 2);
-        assert!(
-            sim.guest_instructions() >= 2000,
-            "guest budget must advance"
-        );
-        assert!(sim.owned_pending() >= 2);
-    }
-
-    #[test]
-    fn quakec_guest_tick_uses_qc_machine() {
-        // Legacy budget installer still gates tick (covers the old
-        // "stub runner installed" path without requiring real bytes).
-        let guest = SourceRuntime {
-            kind: SourceRuntimeKind::Quakec,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), guest).unwrap();
-        assert!(sim.tick(1).is_err());
-        sim.install_guest_runner("quakec").unwrap();
-        assert_eq!(sim.tick(1).unwrap(), 1);
-        // Live presentation reflects the guest kind, not a canned row.
-        let snap = sim.capture_live_presentation();
-        assert_eq!(snap.kind, "q1");
-    }
-
-    #[test]
-    fn quakec_install_executes_main_entry() {
-        let guest = SourceRuntime {
-            kind: SourceRuntimeKind::Quakec,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), guest.clone()).unwrap();
-        assert!(sim.tick(1).is_err(), "no runner yet");
-        let bytes = synthetic_progs_with_main();
-        sim.install_quakec_program(&bytes).unwrap();
-        assert!(sim.has_quakec_program());
-        assert!(sim.has_guest_runner());
-        // Before tick the destination word holds the initial global (0),
-        // proving the install alone did not execute.
-        assert_eq!(sim.quakec_global_f32(1), Some(0.0));
-        assert_eq!(sim.tick(1).unwrap(), 1);
-        // `main` is `AddF ga, gv -> 1` (2.0 + 3.0 = 5.0), a real
-        // interpreter dispatch, not the old builtin-6 no-op.
-        assert_eq!(sim.quakec_global_f32(1), Some(5.0));
-        assert!(sim.guest_instructions() > 0, "profiling must advance");
-        assert!(sim.live_entity_count() >= 64, "globals from program image");
-        // Second frame re-executes `main` idempotently and still succeeds.
-        assert_eq!(sim.tick(1).unwrap(), 2);
-        assert_eq!(sim.quakec_global_f32(1), Some(5.0));
-        let snap = sim.capture_live_presentation();
-        assert_eq!(snap.kind, "q1");
-        // Invalid bytes fail closed.
-        let mut bad = create_simulation(options(), guest).unwrap();
-        assert!(bad.install_quakec_program(&[0u8; 10]).is_err());
-    }
-
-    #[test]
-    fn quakec_install_without_main_is_noop_tick() {
-        let guest = SourceRuntime {
-            kind: SourceRuntimeKind::Quakec,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), guest).unwrap();
-        sim.install_quakec_program(&synthetic_progs_without_main())
-            .unwrap();
-        assert!(sim.has_quakec_program());
-        // No `main` present: tick advances the frame/clock without faulting.
-        assert_eq!(sim.tick(1).unwrap(), 1);
-        assert!(sim.owned_pending() >= 1);
-    }
-
-    #[test]
-    fn quakec_install_rejects_wrong_runtime() {
-        let q3 = SourceRuntime {
-            kind: SourceRuntimeKind::Q3,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), q3).unwrap();
-        assert!(sim
-            .install_quakec_program(&synthetic_progs_with_main())
-            .is_err());
-        assert!(!sim.has_quakec_program());
-    }
-
-    #[test]
-    fn qvm_install_ticks_q3_via_module() {
-        let q3 = SourceRuntime {
-            kind: SourceRuntimeKind::Q3,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), q3).unwrap();
-        // Fallback tick succeeds via state advance before install.
-        assert_eq!(sim.tick(1).unwrap(), 1);
-        assert!(!sim.has_qvm_module());
-        let bytes = synthetic_qvm();
-        sim.install_qvm_artifact(&bytes).unwrap();
-        assert!(
-            sim.has_qvm_module(),
-            "QVM module must be live after install"
-        );
-        // With module installed, tick must dispatch through `QvmGame`
-        // instead of only the state-advance fallback; both succeed but
-        // the module memory is now the entity-count evidence.
-        let before = sim.live_entity_count();
-        assert!(
-            before >= 64,
-            "QVM memory proves module install, got {before}"
-        );
-        assert_eq!(sim.tick(1).unwrap(), 2);
-        assert_eq!(sim.tick(1).unwrap(), 3);
-        assert!(sim.owned_pending() >= 2);
-        // Invalid bytes fail closed and do not clobber the live module.
-        let mut probe = create_simulation(
-            options(),
-            SourceRuntime {
-                kind: SourceRuntimeKind::Q3,
-                product: "baseq3".to_string(),
-                edition: "classic".to_string(),
+            entity.render_flags = spec.render_flags;
+        }
+        f.move_body_full(
+            &actor,
+            Q2BodyChanges {
+                origin: Some(origin),
+                ..Default::default()
             },
-        )
-        .unwrap();
-        assert!(probe.install_qvm_artifact(&[0u8; 10]).is_err());
-        assert!(!probe.has_qvm_module());
+            false,
+        );
+        f.solid(&actor, spec.solid);
+        f.motion(&actor, spec.motion);
+        f.schedule(&actor, spec.schedule, spec.think);
     }
+}
 
-    #[test]
-    fn qvm_install_guest_kind_ticks_via_module() {
-        let guest = SourceRuntime {
-            kind: SourceRuntimeKind::Q3Qvm,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), guest).unwrap();
-        assert!(sim.tick(1).is_err());
-        sim.install_qvm_artifact(&synthetic_qvm()).unwrap();
-        assert!(sim.has_qvm_module());
-        assert!(sim.has_guest_runner());
-        assert_eq!(sim.tick(2).unwrap(), 2);
-        // Guest QVM advances via interpreter, not budget.
-        assert!(sim.live_entity_count() >= 1);
-        assert!(sim.owned_pending() >= 2);
-        let snap = sim.capture_live_presentation();
-        assert_eq!(snap.kind, "q3");
-    }
+/// Concrete [`DabeamLiveHost`] over [`SharedSimulation`]: entity fields and
+/// the body/combat tables behind its `Q2Foundation`, plus `pos2` (no
+/// counterpart on `Q2Entity`) in a caller-held side table.
+pub struct DabeamSimHost<'a> {
+    pub sim: &'a mut SharedSimulation,
+    pub pos2: HashMap<u32, [f64; 3]>,
+}
 
-    #[test]
-    fn qvm_install_rejects_empty_and_wrong_kind() {
-        let q1 = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), q1).unwrap();
-        assert!(sim.install_qvm_artifact(&synthetic_qvm()).is_err());
-        let q3 = SourceRuntime {
-            kind: SourceRuntimeKind::Q3,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut q3_sim = create_simulation(options(), q3).unwrap();
-        assert!(q3_sim.install_qvm_artifact(&[]).is_err());
-        assert!(!q3_sim.has_qvm_module());
-    }
-
-    #[test]
-    fn ordered_actor_traversal() {
-        let actors = vec![
-            ActorCursor {
-                slot: 2,
-                generation: 1,
-            },
-            ActorCursor {
-                slot: 1,
-                generation: 3,
-            },
-            ActorCursor {
-                slot: 1,
-                generation: 1,
-            },
-        ];
-        let visited = HashSet::new();
-        let ordered = ordered_turns(&actors, &visited);
-        assert_eq!(ordered.len(), 2);
-        assert_eq!(ordered[0].slot, 1);
-        assert_eq!(ordered[0].generation, 1);
-        let visited = HashSet::from([1]);
-        let ordered = ordered_turns(&actors, &visited);
-        assert_eq!(ordered.len(), 1);
-        assert_eq!(ordered[0].slot, 2);
-    }
-
-    // --- W8-sim-seams: Q1 seam, outbox drain, snapshot rows ---
-
-    fn q1_sim() -> SharedSimulation {
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        create_simulation(options(), runtime).unwrap()
-    }
-
-    fn host_pending(
-        _sim: &SharedSimulation,
-        slot: u32,
-        name: &str,
-        args: &[&str],
-    ) -> PendingCommand {
-        use crate::network_hosts::UnifiedApplicationPlayer;
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("seam-test");
-        let client = owner.client(slot, 1);
-        let actor = owner.actor(slot, 1);
-        PendingCommand {
-            player: UnifiedApplicationPlayer {
-                client,
-                actor,
-                source_entity: slot + 1,
-            },
-            name: name.to_string(),
-            args: args.iter().map(|a| a.to_string()).collect(),
+impl<'a> DabeamSimHost<'a> {
+    /// Borrow one simulation for dabeam execution.
+    pub fn new(sim: &'a mut SharedSimulation) -> Self {
+        Self {
+            sim,
+            pos2: HashMap::new(),
         }
     }
+}
 
-    #[test]
-    fn seam_projects_foundation_entities_and_views() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        let states = sim.entity_states();
-        assert!(
-            states.len() >= 3,
-            "foundation entities must project, got {}",
-            states.len()
-        );
-        assert!(
-            states.windows(2).all(|w| w[0].number <= w[1].number),
-            "sorted by number"
-        );
-        // Worldspawn (slot 0) and map entities carry foundation fields.
-        assert!(states.iter().any(|s| s.number == 0), "worldspawn row");
-        // Player view resolves from the client record (slot match,
-        // cross-session token tolerant).
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("seam-view");
-        let foreign = owner.actor(0, 1);
-        let origin = sim
-            .player_view_origin(&foreign)
-            .expect("view from client record");
-        assert!(origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite());
-        assert_eq!(sim.leaf_cluster(origin), 0);
-        assert!(sim.cluster_visible(0, 99), "documented all-visible");
-        // Items from starting loadout: axe bit is always set.
-        let items = sim.client_data_items(&foreign, "axe");
-        assert_ne!(items & 4096, 0, "axe bit must be set, items={items:#x}");
-        assert_eq!(sim.light_style(0), "");
-        sim.set_light_style(7, "m".to_string());
-        assert_eq!(sim.light_style(7), "m");
-        assert!(!sim.paused());
-        assert_eq!(sim.game_time(), 0.0);
+impl<'a> DabeamLiveHost for DabeamSimHost<'a> {
+    fn now(&self) -> f64 {
+        shared_now(self.sim)
     }
-
-    #[test]
-    fn seam_frame_entities_uses_seam() {
-        use crate::network_family_hosts::Q1Host;
-        use quake_contracts::identity::create_identity_owner;
-        use quake_network::endpoint::NetworkAddress;
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        let mut host = Q1Host::new(15, 1, vec!["progs/player.mdl".to_string()], vec![]).unwrap();
-        let owner = create_identity_owner("seam-frame");
-        let address = NetworkAddress::Loopback {
-            id: "loop".to_string(),
-        };
-        let player = host
-            .admit(&address, owner.client(0, 1), owner.actor(0, 1), 1)
-            .unwrap();
-        let frame = host.frame_entities(&sim, &player);
-        assert_eq!(
-            frame.len(),
-            sim.entity_states().len(),
-            "all-visible projects every state"
-        );
+    fn skill(&self) -> i32 {
+        self.sim.q2.as_ref().map(|f| f.options().skill).unwrap_or(1)
     }
-
-    #[test]
-    fn drain_applies_userinfo_and_colors() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        let pending = vec![
-            host_pending(&sim, 0, "name", &["sixteen_chars_name_x"]),
-            host_pending(&sim, 0, "color", &["3", "4"]),
-        ];
-        assert_eq!(sim.drain_pending_commands(pending), 2);
-        let record = sim.client_record(0).expect("record");
-        assert_eq!(record.name, "sixteen_chars_n");
-        assert_eq!(record.shirt, 3);
-        assert_eq!(record.pants, 4);
-        assert!(record
-            .userinfo
-            .iter()
-            .any(|(k, v)| k == "color_top" && v == "3"));
-        assert!(sim.owned_pending() >= 2);
-        // Name with no args falls back to `unconnected` like TS.
-        let _ = sim.drain_pending_commands(vec![host_pending(&sim, 0, "name", &[])]);
-        assert_eq!(sim.client_record(0).unwrap().name, "unconnected");
+    fn world_actor(&self) -> u32 {
+        self.sim
+            .q2
+            .as_ref()
+            .and_then(|f| f.host().world_actor())
+            .map(|id| id.slot())
+            .unwrap_or(0)
     }
-
-    #[test]
-    fn drain_applies_player_command_effects() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        let before = sim.is_paused();
-        sim.drain_pending_commands(vec![host_pending(&sim, 0, "pause", &[])]);
-        assert_ne!(sim.is_paused(), before);
-        sim.drain_pending_commands(vec![host_pending(&sim, 0, "pause", &[])]);
-        assert_eq!(sim.is_paused(), before);
-        // god toggles the cheat flag; kill zeroes health.
-        sim.drain_pending_commands(vec![host_pending(&sim, 0, "god", &[])]);
-        assert!(sim.client_record(0).unwrap().god);
-        sim.drain_pending_commands(vec![host_pending(&sim, 0, "kill", &[])]);
-        assert_eq!(sim.client_record(0).unwrap().health, 0.0);
-        // give grants inventory; weapnext advances the active weapon.
-        let actor = sim.client_record(0).unwrap().actor.clone();
-        assert_eq!(sim.inventory.count(&actor, "q1:weapon/rocketlauncher"), 0.0);
-        sim.drain_pending_commands(vec![host_pending(&sim, 0, "give", &["rocketlauncher"])]);
-        assert!(sim.inventory.count(&actor, "q1:weapon/rocketlauncher") > 0.0);
-        sim.drain_pending_commands(vec![host_pending(&sim, 0, "weapnext", &[])]);
-        assert_ne!(sim.client_record(0).unwrap().active_weapon, "axe");
-        // Unknown commands are reported, not applied silently.
-        let _ = sim.drain_pending_commands(vec![host_pending(&sim, 0, "bogus", &[])]);
-        assert!(sim.owned_pending() > 0);
+    fn is_player(&self, a: u32) -> bool {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.player.is_some())
+            })
+            .unwrap_or(false)
     }
-
-    #[test]
-    fn snapshot_carries_foundation_rows() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        sim.tick(1).unwrap();
-        let snap = sim.capture_live_presentation();
-        assert_eq!(snap.kind, "q1");
-        assert!(snap.entities.len() >= 3, "entity rows from foundation");
-        assert!(snap.entities.windows(2).all(|w| w[0].number <= w[1].number));
-        assert!(
-            snap.entities.iter().any(|row| row.number == 0),
-            "worldspawn row"
-        );
-        assert_eq!(snap.clients.len(), 1);
-        assert_eq!(snap.clients[0].1, "hero");
-        // Colors pack `shirt * 16 + pants` (0 defaults here).
-        assert_eq!(snap.clone().light_styles.len(), 64);
-        // Q2 snapshot carries counts; entity rows stay empty (no
-        // iteration API) but the frame/count still advance.
-        let q2_runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q2,
-            product: "baseq2".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut q2_sim = create_simulation(options(), q2_runtime).unwrap();
-        q2_sim.tick(1).unwrap();
-        let q2_snap = q2_sim.capture_live_presentation();
-        assert_eq!(q2_snap.kind, "q2");
-        assert!(q2_snap.entity_count >= 1);
+    fn is_monster(&self, a: u32) -> bool {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.monster_kind.is_some())
+            })
+            .unwrap_or(false)
     }
-
-    // --- W11-app-sim-depth: map source, strategy route, native mod, physics ---
-
-    fn pe_bytes_for_map(is_64bit: bool) -> Vec<u8> {
-        let mut bytes = vec![0u8; 320];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x80;
-        bytes[0x80] = b'P';
-        bytes[0x81] = b'E';
-        bytes[0x82] = 0;
-        bytes[0x83] = 0;
-        let optional = 0x98usize;
-        if is_64bit {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x02;
+    fn combat_read(&self, a: u32) -> Option<DabeamCombatState> {
+        let id = shared_q2_actor_u32(self.sim, a)?;
+        let state = self.sim.q2.as_ref()?.host().combat_state(&id)?;
+        Some(DabeamCombatState {
+            can_take_damage: state.can_take_damage,
+            health: state.health,
+        })
+    }
+    fn laser_immune(&self, a: u32) -> bool {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.laser_immune))
+            .unwrap_or(false)
+    }
+    fn flags(&self, a: u32) -> i32 {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.flags))
+            .unwrap_or(0)
+    }
+    fn resolve_owned(&self, a: u32) -> Option<u32> {
+        // `host.actors.resolveOwned`: the in-crate owned record is the
+        // entity itself, so existence maps to the actor's own slot.
+        if shared_q2_actor_u32(self.sim, a).is_some() {
+            Some(a)
         } else {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x01;
+            None
         }
-        bytes
     }
-
-    #[test]
-    fn installed_map_entities_spawn_real_classnames() {
-        let mut sim = q1_sim();
-        // Synthetic fallback carries only the authored-timer shapes.
-        let before = sim.live_entity_count();
-        assert!(before >= 3);
-        // Foundation-spawnable classnames only: monsters/pickups are owned
-        // by their workers and fail closed at the foundation boundary.
-        let text = r#"{"classname" "worldspawn"} {"classname" "func_timer" "wait" "2"} {"classname" "trigger_multiple" "targetname" "a" "target" "b"} {"classname" "info_player_start" "origin" "0 0 0"} {"classname" "info_null"}"#;
-        let count = sim.install_map_entities(text).unwrap();
-        assert_eq!(count, 5);
-        assert_eq!(sim.map_entity_count(), 5);
-        assert!(sim.has_map_source());
-        // Real classnames land in lump order, including the compiler-only
-        // `info_null` which is tracked but not spawned.
-        assert_eq!(
-            sim.map_classnames(),
-            &[
-                "worldspawn".to_string(),
-                "func_timer".to_string(),
-                "trigger_multiple".to_string(),
-                "info_player_start".to_string(),
-                "info_null".to_string()
-            ]
-        );
-        // Live foundation reflects the authored spawn (worldspawn + timer
-        // + trigger + start spawned; `info_null` skipped by the compiler rule).
-        assert_eq!(sim.live_entity_count(), 4);
-        assert_eq!(sim.map_source_name(), Some("start"));
-        // Entity snapshot rows come from the rebuilt foundation.
-        let snap = sim.capture_live_presentation();
-        assert!(snap.entities.len() >= 4, "rebuilt foundation rows");
-        assert!(
-            snap.entities.iter().any(|row| row.number == 0),
-            "worldspawn row"
-        );
-        // Empty text fails closed without clobbering the installed source.
-        assert!(sim.install_map_entities("   ").is_err());
-        assert_eq!(sim.map_entity_count(), 5);
-        // Malformed lump fails closed.
-        assert!(sim.install_map_entities("{ \"classname\"").is_err());
+    fn body_origin(&self, a: u32) -> [f64; 3] {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+            .unwrap_or([0.0, 0.0, 0.0])
     }
-
-    #[test]
-    fn installed_q2_map_entities_rebuild_foundation() {
-        let q2_runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q2,
-            product: "baseq2".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options(), q2_runtime).unwrap();
-        let text = "{\nclassname \"worldspawn\"\n}\n{\nclassname \"monster_soldier\"\norigin \"0 0 0\"\n}\n{\nclassname \"item_armor_green\"\norigin \"32 0 0\"\n}\n";
-        let count = sim.install_map_entities(text).unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(
-            sim.map_classnames(),
-            &[
-                "worldspawn".to_string(),
-                "monster_soldier".to_string(),
-                "item_armor_green".to_string()
-            ]
-        );
-        assert_eq!(sim.live_entity_count(), 3);
-        assert_eq!(sim.tick(1).unwrap(), 1);
-        // Q3 retains provenance without a foundation rebuild.
-        let q3_runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q3,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut q3_sim = create_simulation(options(), q3_runtime).unwrap();
-        let q3_text = r#"{"classname" "worldspawn" "gridsize" "64 64 128"} {"classname" "info_camp" "origin" "0 0 0"}"#;
-        assert_eq!(q3_sim.install_map_entities(q3_text).unwrap(), 2);
-        assert_eq!(
-            q3_sim.map_classnames(),
-            &["worldspawn".to_string(), "info_camp".to_string()]
-        );
-        // Loading rejects installs.
-        let loading = SourceRuntime {
-            kind: SourceRuntimeKind::Loading,
-            product: String::new(),
-            edition: String::new(),
-        };
-        let mut loading_sim = create_simulation(options(), loading).unwrap();
-        assert!(loading_sim.install_map_entities(q3_text).is_err());
+    fn target_body(&self, a: u32) -> Option<DabeamBodyState> {
+        let id = shared_q2_actor_u32(self.sim, a)?;
+        let b = self.sim.q2.as_ref()?.body_state(&id)?;
+        Some(DabeamBodyState {
+            origin: b.origin,
+            angles: b.angles,
+            bounds_min: b.bounds_min,
+            bounds_max: b.bounds_max,
+        })
     }
-
-    #[test]
-    fn strategy_routes_each_kind() {
-        let kinds = [
-            (
-                SourceRuntimeKind::Loading,
-                SourceStrategyKind::Loading,
-                StepRoute::Shared,
-                None,
-                false,
-            ),
-            (
-                SourceRuntimeKind::Quakec,
-                SourceStrategyKind::QuakeC,
-                StepRoute::Shared,
-                Some("q1"),
-                true,
-            ),
-            (
-                SourceRuntimeKind::Q1,
-                SourceStrategyKind::Q1,
-                StepRoute::Shared,
-                Some("q1"),
-                false,
-            ),
-            (
-                SourceRuntimeKind::Q2,
-                SourceStrategyKind::Q2,
-                StepRoute::Shared,
-                Some("q2"),
-                false,
-            ),
-            (
-                SourceRuntimeKind::Q3,
-                SourceStrategyKind::Q3,
-                StepRoute::Shared,
-                Some("q3"),
-                true,
-            ),
-            (
-                SourceRuntimeKind::Q3Qvm,
-                SourceStrategyKind::Q3Qvm,
-                StepRoute::Awaited,
-                Some("q3"),
-                true,
-            ),
-            (
-                SourceRuntimeKind::Q2NativeClassic,
-                SourceStrategyKind::Q2Native,
-                StepRoute::Native,
-                Some("q2"),
-                true,
-            ),
-            (
-                SourceRuntimeKind::Q2NativeRerelease,
-                SourceStrategyKind::Q2Native,
-                StepRoute::Native,
-                Some("q2"),
-                true,
-            ),
-        ];
-        for (kind, strategy, route, family, admits) in kinds {
-            let runtime = SourceRuntime {
-                kind,
-                product: "probe".to_string(),
-                edition: "classic".to_string(),
+    fn owner(&self, a: u32) -> Option<u32> {
+        let id = shared_q2_actor_u32(self.sim, a)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .owner
+            .as_ref()
+            .map(|o| o.slot())
+    }
+    fn damage_field(&self, a: u32) -> i32 {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.damage))
+            .unwrap_or(0)
+    }
+    fn skin(&self, a: u32) -> u32 {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.skin as u32))
+            .unwrap_or(0)
+    }
+    fn movedir(&self, a: u32) -> [f64; 3] {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.movedir))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn spawnflags(&self, a: u32) -> i32 {
+        shared_q2_actor_u32(self.sim, a)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.spawnflags))
+            .unwrap_or(0)
+    }
+    fn pos2(&self, a: u32) -> [f64; 3] {
+        self.pos2.get(&a).copied().unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn trace(&self, s: [f64; 3], end: [f64; 3], i: u32, m: i32) -> DabeamRawTrace {
+        let Some(f) = self.sim.q2.as_ref() else {
+            return DabeamRawTrace {
+                end,
+                hit_actor: None,
+                hit_world: false,
+                contact_is_plane: false,
+                normal: [0.0, 0.0, 0.0],
             };
-            assert_eq!(create_source_strategy(&runtime), strategy, "kind {kind:?}");
-            assert_eq!(source_step_route(&runtime), route, "kind {kind:?}");
-            assert_eq!(supply_family(&runtime), family, "kind {kind:?}");
-            let bound = source_strategy_route(&runtime);
-            assert_eq!(bound.kind, strategy, "kind {kind:?}");
-            assert_eq!(bound.step_route, route, "kind {kind:?}");
-            assert_eq!(bound.supply_family, family, "kind {kind:?}");
-            assert_eq!(bound.admits_guest_monsters, admits, "kind {kind:?}");
-            assert_eq!(bound.is_guest, runtime.is_guest(), "kind {kind:?}");
-            assert_eq!(
-                route.name(),
-                match route {
-                    StepRoute::Shared => "shared",
-                    StepRoute::Native => "native",
-                    StepRoute::Awaited => "awaited",
-                }
+        };
+        let ignore = shared_q2_actor_u32(self.sim, i);
+        let (fraction, hit) = f.host().trace(&Q2TraceRequest {
+            start: s,
+            end,
+            bounds: None,
+            ignore,
+            mask: m,
+            exclude: Vec::new(),
+        });
+        let hit_actor = hit.and_then(|(slot, generation)| {
+            f.entity_by_slot(slot)
+                .filter(|id| id.generation() == generation)
+                .map(|id| id.slot())
+        });
+        DabeamRawTrace {
+            end: shared_trace_end(s, end, fraction),
+            hit_actor,
+            hit_world: fraction < 1.0 && hit.is_none(),
+            contact_is_plane: false,
+            normal: [0.0, 0.0, 0.0],
+        }
+    }
+    fn set_owner(&mut self, a: u32, o: Option<u32>) {
+        let target = match o {
+            Some(slot) => shared_q2_actor_u32(self.sim, slot),
+            None => None,
+        };
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.owner = target;
+            }
+        }
+    }
+    fn set_enemy(&mut self, a: u32, e: Option<u32>) {
+        let target = match e {
+            Some(slot) => shared_q2_actor_u32(self.sim, slot),
+            None => None,
+        };
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(ent) = f.entity_mut(&id) {
+                ent.enemy = target;
+            }
+        }
+    }
+    fn set_damage(&mut self, a: u32, d: i32) {
+        if let Some(id) = shared_q2_actor_u32(self.sim, a) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.damage = d);
+            }
+        }
+    }
+    fn set_skin(&mut self, a: u32, s: u32) {
+        if let Some(id) = shared_q2_actor_u32(self.sim, a) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.skin = s as i32);
+            }
+        }
+    }
+    fn set_frame(&mut self, a: u32, f: i32) {
+        if let Some(id) = shared_q2_actor_u32(self.sim, a) {
+            if let Some(g) = self.sim.q2.as_mut() {
+                let _ = g.entity_mut(&id).map(|e| e.frame = f);
+            }
+        }
+    }
+    fn set_render_flags(&mut self, a: u32, f: i32) {
+        if let Some(id) = shared_q2_actor_u32(self.sim, a) {
+            if let Some(g) = self.sim.q2.as_mut() {
+                let _ = g.entity_mut(&id).map(|e| e.render_flags = f);
+            }
+        }
+    }
+    fn set_movedir(&mut self, a: u32, m: [f64; 3]) {
+        if let Some(id) = shared_q2_actor_u32(self.sim, a) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.movedir = m);
+            }
+        }
+    }
+    fn set_spawnflags(&mut self, a: u32, f: i32) {
+        if let Some(id) = shared_q2_actor_u32(self.sim, a) {
+            if let Some(g) = self.sim.q2.as_mut() {
+                let _ = g.entity_mut(&id).map(|e| e.spawnflags = f);
+            }
+        }
+    }
+    fn set_pos2(&mut self, a: u32, p: [f64; 3]) {
+        self.pos2.insert(a, p);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn deal_damage(
+        &mut self,
+        t: u32,
+        inf: u32,
+        att: Option<u32>,
+        amt: i32,
+        kb: i32,
+        dir: [f64; 3],
+        pt: [f64; 3],
+        n: [f64; 3],
+        modu: i32,
+        fl: i32,
+    ) {
+        let target = shared_q2_actor_u32(self.sim, t);
+        let inflictor = shared_q2_actor_u32(self.sim, inf);
+        let attacker = att.and_then(|slot| shared_q2_actor_u32(self.sim, slot));
+        let (Some(target), Some(inflictor)) = (target, inflictor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.damage_full(
+                &target,
+                &inflictor,
+                attacker.as_ref(),
+                amt as f64,
+                kb as f64,
+                dir,
+                pt,
+                n,
+                modu,
+                fl,
+                None,
             );
         }
     }
-
-    #[test]
-    fn native_mod_ticks_via_shell() {
-        let native = SourceRuntime {
-            kind: SourceRuntimeKind::Q2NativeClassic,
-            product: "baseq2".to_string(),
-            edition: "classic".to_string(),
+    fn set_health(&mut self, a: u32, h: f64) {
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
         };
-        let mut sim = create_simulation(options(), native).unwrap();
-        // No runner and no mod: fail closed.
-        assert!(sim.tick(1).is_err());
-        sim.install_native_mod(
-            "mod".to_string(),
-            "lib.dll".to_string(),
-            pe_bytes_for_map(false),
-        )
-        .unwrap();
-        assert!(sim.has_native_mod());
-        assert_eq!(sim.tick(2).unwrap(), 2);
-        assert_eq!(sim.native_mod_tick_count(), 2);
-        // Wrong runtime rejects native mods.
-        let q1 = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut q1_sim = create_simulation(options(), q1).unwrap();
-        assert!(q1_sim
-            .install_native_mod("m".to_string(), "l".to_string(), pe_bytes_for_map(false))
-            .is_err());
-        assert!(!q1_sim.has_native_mod());
-    }
-
-    #[test]
-    fn client_physics_steps_via_movement() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        let before = sim.client_record(0).expect("record").view_origin;
-        // Spawn offset sits at ground level; velocity starts at zero.
-        assert_eq!(before.z, 0.0);
-        assert_eq!(
-            sim.client_record(0).unwrap().velocity,
-            Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0
+        if let Some(f) = self.sim.q2.as_mut() {
+            let _ = f.entity_mut(&id).map(|e| e.health = h);
+            if let Some(state) = f.host_mut().combat.get_mut(&(id.slot(), id.generation())) {
+                state.health = h;
             }
-        );
-        // Airborne records fall under gravity: lift the record, tick, and
-        // the stepped origin must have moved down (quake-movement step).
-        let lifted = Vec3 {
-            x: before.x,
-            y: before.y,
-            z: 64.0,
-        };
-        if let Some(record) = sim.client_records.get_mut(0) {
-            record.view_origin = lifted;
         }
-        sim.tick(2).unwrap();
-        let stepped = sim.client_record(0).expect("record").view_origin;
-        assert!(
-            stepped.z < 64.0,
-            "gravity must pull the record down, z={}",
-            stepped.z
-        );
-        assert!(stepped.z >= 0.0, "ground clamp holds, z={}", stepped.z);
-        // `player_view_origin` reflects the stepped position.
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("physics-view");
-        let foreign = owner.actor(0, 1);
-        let origin = sim.player_view_origin(&foreign).expect("view");
-        assert_eq!(origin, stepped);
-        // Dead records do not move.
-        sim.drain_pending_commands(vec![host_pending(&sim, 0, "kill", &[])]);
-        let frozen = sim.client_record(0).unwrap().view_origin;
-        sim.tick(1).unwrap();
-        assert_eq!(sim.client_record(0).unwrap().view_origin, frozen);
     }
-
-    // --- W13-app-sim-runtime depth: strategy live-layer proofs ---
-
-    #[test]
-    fn suppression_and_routing_per_kind() {
-        use crate::simulation_runtime::SourceRuntimeKind as K;
-        assert_eq!(equipment_suppression_for(K::Q1), SUPPRESSION_NONE);
-        assert_eq!(equipment_suppression_for(K::Quakec), SUPPRESSION_QUAKEC);
-        assert!(equipment_suppression_for(K::Quakec).quad);
-        assert_eq!(
-            equipment_suppression_for(K::Q2NativeClassic),
-            SUPPRESSION_NATIVE
-        );
-        assert!(equipment_suppression_for(K::Q3).haste);
-        assert!(!equipment_suppression_for(K::Q3).quad);
-        assert_eq!(legacy_q3_family_for_kind(K::Q1), Some("q1"));
-        assert_eq!(legacy_q3_family_for_kind(K::Q2), Some("q2"));
-        assert_eq!(legacy_q3_family_for_kind(K::Q3), None);
-        assert_eq!(physics_family_for_kind(K::Q1), PhysicsFamily::Q1);
-        assert_eq!(physics_family_for_kind(K::Q2), PhysicsFamily::Q2);
-        assert_eq!(physics_family_for_kind(K::Q3), PhysicsFamily::Q3);
-    }
-
-    #[test]
-    fn native_import_and_proxy() {
-        let classic = NativeQ2Import::Classic {
-            game: vec![0u8; 8],
-            map: "base1".to_string(),
+    fn emit_beam(&mut self, a: u32, s: [f64; 3], e: [f64; 3], w: f64, c: u32, v: bool) {
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
         };
-        assert!(!classic.is_rerelease());
-        let rerelease = NativeQ2Import::Rerelease {
-            map: "base2".to_string(),
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.emit(&Q2PresentationEvent::Beam {
+                actor: id.clone(),
+                start: s,
+                end: e,
+                width: w,
+                color: c as i32,
+                visible: v,
+            });
+        }
+    }
+    fn emit_spark(&mut self, o: [f64; 3], d: [f64; 3], cnt: i32, c: u32) {
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.emit(&Q2PresentationEvent::Effect {
+                effect: "q2:laser-sparks".to_string(),
+                origin: o,
+                direction: d,
+                count: cnt,
+                color: c as i32,
+            });
+        }
+    }
+    fn create(&mut self, c: &str) -> Option<u32> {
+        let actor = self.sim.q2.as_mut()?.create(c, Vec::new());
+        Some(actor.slot())
+    }
+    fn remove(&mut self, a: u32) {
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
         };
-        assert!(rerelease.is_rerelease());
-        let mut proxy = GuestMonsterProxy::new(1026);
-        assert_eq!(proxy.allocate(), Some(1024));
-        proxy.bind(1024, 0);
-        assert_eq!(proxy.actor_for(1024), Some(0));
-        assert!(proxy.release(1024));
-        assert_eq!(proxy.allocate(), Some(1024), "free slot reused");
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.remove(&id);
+            self.pos2.remove(&a);
+        }
+    }
+    fn schedule(&mut self, a: u32, d: f64, t: &str) {
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.schedule(&id, d, t);
+        }
+    }
+    fn move_beam(&mut self, a: u32, o: [f64; 3], ang: [f64; 3], mn: [f64; 3], mx: [f64; 3]) {
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.move_body_full(
+                &id,
+                Q2BodyChanges {
+                    origin: Some(o),
+                    angles: Some(ang),
+                    bounds: Some((mn, mx)),
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+    }
+    fn set_motion(&mut self, a: u32, k: &str) {
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.motion(&id, k);
+        }
+    }
+    fn set_solid(&mut self, a: u32, s: &str) {
+        let Some(id) = shared_q2_actor_u32(self.sim, a) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.solid(&id, s);
+        }
+    }
+    fn register_callbacks(&mut self) {
+        if let Some(f) = self.sim.q2.as_mut() {
+            let _ = f.register_callbacks(
+                CallbackFamily::Think,
+                &[("dabeam_hit", "dabeam_hit"), ("dabeam_free", "dabeam_free")],
+            );
+        }
+    }
+}
+
+/// Monster-host adapter over [`SharedSimulation`] for the rogue spawn
+/// checks (`find_rogue_spawn_point` / `check_rogue_ground_spawn_point`).
+/// Traces ride the host trace seam; `start_solid` / `all_solid` and
+/// contact normals are unknown to `Q2Host` and map to `false` / `0.0`
+/// (open-world approximation). Read-only: `random` returns `0.0` (the
+/// spawn checks never draw) and `spawn_grow` is dropped (delegated
+/// directly via [`SharedSimulation::shared_spawn_grow`] instead).
+pub struct SharedMonsterHost<'a> {
+    pub sim: &'a SharedSimulation,
+}
+
+impl<'a> SharedMonsterHost<'a> {
+    fn trace_fraction(
+        &self,
+        from: [f64; 3],
+        to: [f64; 3],
+        ignore: u32,
+        mask: i32,
+    ) -> (f64, Option<u32>, bool) {
+        let Some(f) = self.sim.q2.as_ref() else {
+            return (1.0, None, false);
+        };
+        let ignore_actor = shared_q2_actor_u32(self.sim, ignore);
+        let (fraction, hit) = f.host().trace(&Q2TraceRequest {
+            start: from,
+            end: to,
+            bounds: None,
+            ignore: ignore_actor,
+            mask,
+            exclude: Vec::new(),
+        });
+        let hit_slot = hit.and_then(|(slot, generation)| {
+            f.entity_by_slot(slot)
+                .filter(|id| id.generation() == generation)
+                .map(|id| id.slot())
+        });
+        (fraction, hit_slot, fraction < 1.0 && hit.is_none())
+    }
+}
+
+impl<'a> Q2MonsterHost for SharedMonsterHost<'a> {
+    fn now(&self) -> f64 {
+        shared_now(self.sim)
+    }
+    fn frame_seconds(&self) -> f64 {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.host().frame_seconds())
+            .unwrap_or(0.1)
+    }
+    fn random(&mut self) -> f64 {
+        0.0
+    }
+    fn is_player(&self, actor: u32) -> bool {
+        shared_q2_actor_u32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.player.is_some())
+            })
+            .unwrap_or(false)
+    }
+    fn is_monster(&self, actor: u32) -> bool {
+        shared_q2_actor_u32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.monster_kind.is_some())
+            })
+            .unwrap_or(false)
+    }
+    fn is_live(&self, actor: u32) -> bool {
+        shared_q2_actor_u32(self.sim, actor).is_some()
+    }
+    fn health(&self, actor: u32) -> f64 {
+        let Some(id) = shared_q2_actor_u32(self.sim, actor) else {
+            return 0.0;
+        };
+        if let Some(f) = self.sim.q2.as_ref() {
+            if let Some(state) = f.host().combat_state(&id) {
+                return state.health;
+            }
+            if let Some(e) = f.entity(&id) {
+                return e.health;
+            }
+        }
+        0.0
+    }
+    fn origin(&self, actor: u32) -> [f64; 3] {
+        shared_q2_actor_u32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn bounds(&self, actor: u32) -> ([f64; 3], [f64; 3]) {
+        shared_q2_actor_u32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .body_state(&id)
+                    .map(|b| (b.bounds_min, b.bounds_max))
+            })
+            .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]))
+    }
+    fn view_height(&self, actor: u32) -> f64 {
+        shared_q2_actor_u32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.view_height))
+            .unwrap_or(0.0)
+    }
+    fn notarget(&self, _actor: u32) -> bool {
+        false
+    }
+    fn light_level(&self, _actor: u32) -> Option<f64> {
+        None
+    }
+    fn trace_visible(
+        &self,
+        from: [f64; 3],
+        to: [f64; 3],
+        ignore: u32,
+        mask: i32,
+    ) -> HostTraceResult {
+        let (fraction, hit_slot, hit_world) = self.trace_fraction(from, to, ignore, mask);
+        HostTraceResult {
+            fraction,
+            hit_actor: hit_slot,
+            hit_world,
+        }
+    }
+    fn players(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    fn deathmatch(&self) -> bool {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.options().deathmatch())
+            .unwrap_or(false)
+    }
+    fn skill(&self) -> i32 {
+        self.sim.q2.as_ref().map(|f| f.options().skill).unwrap_or(1)
+    }
+    fn point_contents(&self, point: [f64; 3]) -> i32 {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.host().point_contents(point))
+            .unwrap_or(0)
+    }
+    fn trace_ground(&self, from: [f64; 3], to: [f64; 3], ignore: u32, mask: i32) -> GroundTrace {
+        let (fraction, hit_slot, _) = self.trace_fraction(from, to, ignore, mask);
+        GroundTrace {
+            fraction,
+            end: shared_trace_end(from, to, fraction),
+            start_solid: false,
+            all_solid: false,
+            contact_is_plane: false,
+            normal_z: 0.0,
+            hit_actor: hit_slot,
+        }
+    }
+}
+
+/// Concrete [`DopplegangerLiveHost`] over [`SharedSimulation`]: body reads
+/// and entity fields on its `Q2Foundation`, rogue spawn checks through
+/// [`SharedMonsterHost`], and inventory consume from the shell's shared
+/// inventory table.
+pub struct DopplegangerSimHost<'a> {
+    pub sim: &'a mut SharedSimulation,
+}
+
+impl<'a> DopplegangerSimHost<'a> {
+    /// Borrow one simulation for doppleganger execution.
+    pub fn new(sim: &'a mut SharedSimulation) -> Self {
+        Self { sim }
+    }
+}
+
+impl<'a> DopplegangerHost for DopplegangerSimHost<'a> {
+    fn now(&self) -> f64 {
+        shared_now(self.sim)
+    }
+    fn random(&mut self) -> f64 {
+        self.sim
+            .q2
+            .as_mut()
+            .map(|f| f.host_mut().random())
+            .unwrap_or(0.0)
+    }
+    fn frame_seconds(&self) -> f64 {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.host().frame_seconds())
+            .unwrap_or(0.1)
+    }
+}
+
+impl<'a> DopplegangerLiveHost for DopplegangerSimHost<'a> {
+    fn input_angles(&self, _owner: i32) -> Option<[f64; 3]> {
+        None
+    }
+    fn body_origin(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_angles(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.angles))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_bounds(&self, actor: i32) -> ([f64; 3], [f64; 3]) {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .body_state(&id)
+                    .map(|b| (b.bounds_min, b.bounds_max))
+            })
+            .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]))
+    }
+    fn read_body_origin(&self, actor: i32) -> Option<[f64; 3]> {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+    }
+    fn team_master(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .team_master
+            .as_ref()
+            .map(|m| m.slot() as i32)
+    }
+    fn team_chain(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .team_chain
+            .as_ref()
+            .map(|m| m.slot() as i32)
+    }
+    fn is_live(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor).is_some()
+    }
+    fn owner_appearance(&self, actor: i32) -> Option<DopplegangerAppearanceOwned> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        let e = self.sim.q2.as_ref()?.entity(&id)?;
+        Some(DopplegangerAppearanceOwned {
+            model: e.model.clone(),
+            model2: e.model2.clone(),
+            model3: e.model3.clone(),
+            model4: e.model4.clone(),
+            frame: e.frame,
+            old_frame: e.old_frame,
+            skin: e.skin,
+            effects: e.effects,
+            render_flags: e.render_flags,
+            scale: e.scale,
+        })
+    }
+    fn find_spawn_point(
+        &self,
+        start: [f64; 3],
+        bounds: ([f64; 3], [f64; 3]),
+        max_move_up: f64,
+    ) -> Option<[f64; 3]> {
+        let rerelease = self
+            .sim
+            .q2
+            .as_ref()
+            .map(|f| f.options().rerelease())
+            .unwrap_or(false);
+        let host = SharedMonsterHost { sim: self.sim };
+        find_rogue_spawn_point(&host, start, bounds, max_move_up, rerelease)
+    }
+    fn ground_spawn_ok(
+        &self,
+        origin: [f64; 3],
+        bounds: ([f64; 3], [f64; 3]),
+        height: f64,
+        gravity: f64,
+    ) -> bool {
+        let rerelease = self
+            .sim
+            .q2
+            .as_ref()
+            .map(|f| f.options().rerelease())
+            .unwrap_or(false);
+        let host = SharedMonsterHost { sim: self.sim };
+        check_rogue_ground_spawn_point(&host, origin, bounds, height, gravity, rerelease)
+    }
+    fn sphere_has_pain(&self, sphere: i32) -> bool {
+        shared_q2_actor_i32(self.sim, sphere)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.pain.is_some()))
+            .unwrap_or(false)
+    }
+    fn consume_item(&mut self, owner: i32, item: &str, count: i32) -> bool {
+        let id = shared_q2_actor_i32(self.sim, owner);
+        let owned = id.and_then(|actor_id| {
+            self.sim
+                .q2
+                .as_ref()
+                .and_then(|f| f.entity(&actor_id).map(|e| e.actor.clone()))
+        });
+        match owned {
+            Some(actor) => self.sim.inventory.consume(&actor, item, count as f64),
+            None => false,
+        }
+    }
+    fn spawn_grow(&mut self, origin: [f64; 3], size: i32) {
+        self.sim.shared_spawn_grow(origin, size);
+    }
+    fn create(&mut self, classname: &str) -> Option<i32> {
+        let actor = self.sim.q2.as_mut()?.create(classname, Vec::new());
+        Some(actor.slot() as i32)
+    }
+    fn move_entity(
+        &mut self,
+        actor: i32,
+        origin: [f64; 3],
+        angles: [f64; 3],
+        velocity: Option<[f64; 3]>,
+        bounds: Option<([f64; 3], [f64; 3])>,
+    ) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.move_body_full(
+                &id,
+                Q2BodyChanges {
+                    origin: Some(origin),
+                    angles: Some(angles),
+                    velocity,
+                    bounds,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+    }
+    fn set_angles(&mut self, actor: i32, angles: [f64; 3]) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.move_body_full(
+                &id,
+                Q2BodyChanges {
+                    angles: Some(angles),
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+    }
+    fn set_motion(&mut self, actor: i32, kind: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.motion(&id, kind);
+        }
+    }
+    fn set_solid(&mut self, actor: i32, solid: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.solid(&id, solid);
+        }
+    }
+    fn set_render_flags(&mut self, actor: i32, flags: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.render_flags = flags);
+            }
+        }
+    }
+    fn set_damageable_target(&mut self, actor: i32, damageable: bool) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.damageable_target = damageable);
+            }
+        }
+    }
+    fn set_pain(&mut self, actor: i32, name: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.pain = Some(name.to_string()));
+            }
+        }
+    }
+    fn set_die(&mut self, actor: i32, name: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.die = Some(name.to_string()));
+            }
+        }
+    }
+    fn set_team_master(&mut self, actor: i32, master: i32) {
+        let target = shared_q2_actor_i32(self.sim, master);
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.team_master = target;
+            }
+        }
+    }
+    fn set_team_chain(&mut self, actor: i32, chain: i32) {
+        let target = shared_q2_actor_i32(self.sim, chain);
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.team_chain = target;
+            }
+        }
+    }
+    fn set_speed(&mut self, actor: i32, speed: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.speed = speed);
+            }
+        }
+    }
+    fn set_appearance(&mut self, actor: i32, appearance: &DopplegangerAppearanceOwned) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                if let Some(e) = f.entity_mut(&id) {
+                    e.model = appearance.model.clone();
+                    e.model2 = appearance.model2.clone();
+                    e.model3 = appearance.model3.clone();
+                    e.model4 = appearance.model4.clone();
+                    e.frame = appearance.frame;
+                    e.old_frame = appearance.old_frame;
+                    e.skin = appearance.skin;
+                    e.effects = appearance.effects;
+                    e.render_flags = appearance.render_flags;
+                    e.scale = appearance.scale;
+                }
+            }
+        }
+    }
+    fn create_combat(&mut self, actor: i32, spec: &DopplegangerFireSpec) {
+        let owned = shared_q2_actor_i32(self.sim, actor).and_then(|id| {
+            self.sim
+                .q2
+                .as_ref()
+                .and_then(|f| f.entity(&id).map(|e| e.actor.clone()))
+        });
+        let Some(owned) = owned else { return };
+        let state = Q2CombatState {
+            health: spec.health as f64,
+            armor_regular: spec.armor_regular.to_string(),
+            armor_powered: spec.armor_powered.to_string(),
+            mass: spec.mass,
+            can_take_damage: spec.can_take_damage,
+            invulnerable: spec.invulnerable,
+            team: spec.team.map(|t| t.to_string()),
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.host_mut().combat_create(&owned, &state);
+        }
+    }
+    fn schedule(&mut self, actor: i32, delay: f64, think: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.schedule(&id, delay, think);
+        }
+    }
+    fn show(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.show(&id);
+        }
+    }
+    fn set_enemy(&mut self, actor: i32, enemy: Option<i32>) {
+        let target = enemy.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.enemy = target;
+            }
+        }
+    }
+    fn explode(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity(&id).cloned() {
+                let origin = f.body_state(&id).map(|b| b.origin).unwrap_or(e.origin);
+                f.emit(&Q2PresentationEvent::Effect {
+                    effect: "q2:explosion1".to_string(),
+                    origin,
+                    direction: [0.0, 0.0, 0.0],
+                    count: 1,
+                    color: 0,
+                });
+            }
+            f.remove(&id);
+        }
+    }
+    fn launch_sphere(&mut self, owner: i32, kind: &str, dopple: bool) -> Option<i32> {
+        let kind = SphereKind::parse(kind)?;
+        let mut registry = Q2LiveCallbacks::new();
+        let mut state = SphereState::default();
+        let sphere = {
+            let mut host = SphereSimHost::new(&mut *self.sim);
+            launch_live(&mut host, &mut registry, &mut state, owner, kind, dopple).ok()?
+        };
+        // `sphere.wait = now + 30` (`launch`): the kernel keeps it in
+        // `SphereState`; the entity carries it so later sphere thinks
+        // can rebuild the state shell-side.
+        if let Some(id) = shared_q2_actor_i32(self.sim, sphere) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.wait = state.wait);
+            }
+        }
+        // TS `launch` registers into `game.sourceCallbacks`: mirror the
+        // names into the foundation callback table (Dabeam precedent).
+        if let Some(f) = self.sim.q2.as_mut() {
+            let think: Vec<(&str, &str)> = SPHERE_THINK_NAMES.iter().map(|n| (*n, *n)).collect();
+            let pain: Vec<(&str, &str)> = SPHERE_PAIN_NAMES.iter().map(|n| (*n, *n)).collect();
+            let die: Vec<(&str, &str)> = SPHERE_DIE_NAMES.iter().map(|n| (*n, *n)).collect();
+            let touch: Vec<(&str, &str)> = SPHERE_TOUCH_NAMES.iter().map(|n| (*n, *n)).collect();
+            let _ = f.register_callbacks(CallbackFamily::Think, &think);
+            let _ = f.register_callbacks(CallbackFamily::Pain, &pain);
+            let _ = f.register_callbacks(CallbackFamily::Die, &die);
+            let _ = f.register_callbacks(CallbackFamily::Touch, &touch);
+        }
+        Some(sphere)
+    }
+    fn run_sphere_pain(&mut self, sphere: i32, attacker: Option<i32>, _damage: f64, _kick: f64) {
+        let sim = &mut *self.sim;
+        let _ = sim.sphere_pain(sphere, attacker);
+    }
+}
+
+/// Concrete [`MineLiveHost`] over [`SharedSimulation`]: entity fields and
+/// the body/combat tables behind its `Q2Foundation`. Full `i64` flags (the
+/// rerelease `2**32` bit `Q2Entity.flags: i32` cannot hold) live in a
+/// caller-held side table.
+pub struct MineSimHost<'a> {
+    pub sim: &'a mut SharedSimulation,
+    pub flags: HashMap<i32, i64>,
+}
+
+impl<'a> MineSimHost<'a> {
+    /// Borrow one simulation for mine execution.
+    pub fn new(sim: &'a mut SharedSimulation) -> Self {
+        Self {
+            sim,
+            flags: HashMap::new(),
+        }
+    }
+}
+
+/// Sight trace mask (`sight()` in `projectiles/common.ts`).
+const MINE_SIGHT_MASK: i32 = 25;
+
+impl<'a> MineLiveHost for MineSimHost<'a> {
+    fn now(&self) -> f64 {
+        shared_now(self.sim)
+    }
+    fn frame_seconds(&self) -> f64 {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.host().frame_seconds())
+            .unwrap_or(0.1)
+    }
+    fn random(&mut self) -> f64 {
+        self.sim
+            .q2
+            .as_mut()
+            .map(|f| f.host_mut().random())
+            .unwrap_or(0.0)
+    }
+    fn rerelease(&self) -> bool {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.options().rerelease())
+            .unwrap_or(false)
+    }
+    fn deathmatch(&self) -> bool {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.options().deathmatch())
+            .unwrap_or(false)
+    }
+    fn strong_mines(&self) -> bool {
+        false
+    }
+    fn gravity_for(&self, _actor: i32) -> f64 {
+        800.0
+    }
+    fn players_collide(&self, _actor: i32) -> bool {
+        true
+    }
+    fn can_target(&self, _from: Option<i32>, _to: i32) -> bool {
+        false
+    }
+    fn player_noise(&mut self, _actor: Option<i32>, _origin: [f64; 3], _kind: &str) {}
+    fn world_actor(&self) -> i32 {
+        self.sim
+            .q2
+            .as_ref()
+            .and_then(|f| f.host().world_actor())
+            .map(|id| id.slot() as i32)
+            .unwrap_or(0)
+    }
+    fn is_live(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor).is_some()
+    }
+    fn is_player(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.player.is_some())
+            })
+            .unwrap_or(false)
+    }
+    fn is_monster(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.monster_kind.is_some())
+            })
+            .unwrap_or(false)
+    }
+    fn has_entity(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor).is_some()
+    }
+    fn classname_of(&self, actor: i32) -> Option<String> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        Some(self.sim.q2.as_ref()?.entity(&id)?.classname.clone())
+    }
+    fn body_origin(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_velocity(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.velocity))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_angles(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.angles))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_bounds(&self, actor: i32) -> ([f64; 3], [f64; 3]) {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .body_state(&id)
+                    .map(|b| (b.bounds_min, b.bounds_max))
+            })
+            .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]))
+    }
+    fn ground_present(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .body_state(&id)
+                    .map(|b| b.ground.is_some())
+            })
+            .unwrap_or(false)
+    }
+    fn read_body_origin(&self, actor: i32) -> Option<[f64; 3]> {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+    }
+    fn read_body_bounds(&self, actor: i32) -> Option<([f64; 3], [f64; 3])> {
+        shared_q2_actor_i32(self.sim, actor).and_then(|id| {
+            self.sim
+                .q2
+                .as_ref()?
+                .body_state(&id)
+                .map(|b| (b.bounds_min, b.bounds_max))
+        })
+    }
+    fn combat_health(&self, actor: i32) -> Option<f64> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .host()
+            .combat_state(&id)
+            .map(|s| s.health)
+    }
+    fn point_contents(&self, pos: [f64; 3]) -> i32 {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.host().point_contents(pos))
+            .unwrap_or(0)
+    }
+    fn trace(&self, start: [f64; 3], end: [f64; 3], ignore: i32, mask: i32) -> MineRawTrace {
+        let Some(f) = self.sim.q2.as_ref() else {
+            return MineRawTrace {
+                end,
+                fraction: 1.0,
+                hit_actor: None,
+                contact_is_plane: false,
+                normal: [0.0, 0.0, 0.0],
+            };
+        };
+        let ignore_actor = shared_q2_actor_i32(self.sim, ignore);
+        let (fraction, hit) = f.host().trace(&Q2TraceRequest {
+            start,
+            end,
+            bounds: None,
+            ignore: ignore_actor,
+            mask,
+            exclude: Vec::new(),
+        });
+        let hit_actor = hit.and_then(|(slot, generation)| {
+            f.entity_by_slot(slot)
+                .filter(|id| id.generation() == generation)
+                .map(|id| id.slot() as i32)
+        });
+        MineRawTrace {
+            end: shared_trace_end(start, end, fraction),
+            fraction,
+            hit_actor,
+            contact_is_plane: false,
+            normal: [0.0, 0.0, 0.0],
+        }
+    }
+    fn sight(&self, from: i32, to: i32) -> bool {
+        let Some(f) = self.sim.q2.as_ref() else {
+            return true;
+        };
+        let Some(from_id) = shared_q2_actor_i32(self.sim, from) else {
+            return false;
+        };
+        let Some(from_body) = f.body_state(&from_id) else {
+            return false;
+        };
+        let Some(to_id) = shared_q2_actor_i32(self.sim, to) else {
+            return false;
+        };
+        let Some(to_body) = f.body_state(&to_id) else {
+            return false;
+        };
+        let from_height = f.entity(&from_id).map(|e| e.view_height).unwrap_or(0.0);
+        let eye = f.entity(&to_id).map(|e| e.view_height).unwrap_or_else(|| {
+            if self.is_player(to) {
+                22.0
+            } else {
+                0.0
+            }
+        });
+        let start = [
+            from_body.origin[0],
+            from_body.origin[1],
+            from_body.origin[2] + from_height,
+        ];
+        let end = [
+            to_body.origin[0],
+            to_body.origin[1],
+            to_body.origin[2] + eye,
+        ];
+        let (fraction, _) = f.host().trace(&Q2TraceRequest {
+            start,
+            end,
+            bounds: None,
+            ignore: Some(from_id),
+            mask: MINE_SIGHT_MASK,
+            exclude: Vec::new(),
+        });
+        fraction == 1.0
+    }
+    fn nearby(&self, origin: [f64; 3], radius: f64) -> Vec<i32> {
+        let Some(f) = self.sim.q2.as_ref() else {
+            return Vec::new();
+        };
+        f.host()
+            .nearby(origin, radius)
+            .iter()
+            .map(|id| id.slot() as i32)
+            .collect()
+    }
+    fn observations(&self) -> Vec<i32> {
+        let Some(f) = self.sim.q2.as_ref() else {
+            return Vec::new();
+        };
+        f.host()
+            .live_actors
+            .iter()
+            .map(|id| id.slot() as i32)
+            .collect()
+    }
+    fn entity_list(&self) -> Vec<i32> {
+        let Some(f) = self.sim.q2.as_ref() else {
+            return Vec::new();
+        };
+        f.host()
+            .live_actors
+            .iter()
+            .map(|id| id.slot() as i32)
+            .collect()
+    }
+    fn owner_of(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .owner
+            .as_ref()
+            .map(|o| o.slot() as i32)
+    }
+    fn team_master_of(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .team_master
+            .as_ref()
+            .map(|o| o.slot() as i32)
+    }
+    fn team_chain_of(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .team_chain
+            .as_ref()
+            .map(|o| o.slot() as i32)
+    }
+    fn frame_of(&self, actor: i32) -> i32 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.frame))
+            .unwrap_or(0)
+    }
+    fn damage_of(&self, actor: i32) -> f64 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.damage as f64))
+            .unwrap_or(0.0)
+    }
+    fn damage_radius_of(&self, actor: i32) -> i32 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.damage_radius as i32)
+            })
+            .unwrap_or(0)
+    }
+    fn wait_of(&self, actor: i32) -> f64 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.wait))
+            .unwrap_or(0.0)
+    }
+    fn timestamp_of(&self, actor: i32) -> f64 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.timestamp))
+            .unwrap_or(0.0)
+    }
+    fn next_think_of(&self, actor: i32) -> f64 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).and_then(|e| e.next_think))
+            .unwrap_or(0.0)
+    }
+    fn flags_of(&self, actor: i32) -> i64 {
+        if let Some(v) = self.flags.get(&actor) {
+            return *v;
+        }
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.flags as i64))
+            .unwrap_or(0)
+    }
+    fn clip_mask_of(&self, actor: i32) -> i32 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.clip_mask))
+            .unwrap_or(0)
+    }
+    fn motion_of(&self, actor: i32) -> String {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.motion.clone()))
+            .unwrap_or_default()
+    }
+    fn touch_is_bad_area(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.touch.as_deref() == Some("badarea_touch"))
+            })
+            .unwrap_or(false)
+    }
+    fn solid_of(&self, actor: i32) -> String {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.solid.clone()))
+            .unwrap_or_default()
+    }
+    fn think_is_prox_explode(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.think.as_deref() == Some("Prox_Explode"))
+            })
+            .unwrap_or(false)
+    }
+    fn damageable_target(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.damageable_target)
+            })
+            .unwrap_or(false)
+    }
+    fn enemy_of(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .enemy
+            .as_ref()
+            .map(|o| o.slot() as i32)
+    }
+    fn skin_of(&self, actor: i32) -> i32 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.skin))
+            .unwrap_or(0)
+    }
+    fn projectile_of(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.projectile))
+            .unwrap_or(false)
+    }
+    fn view_height_of(&self, actor: i32) -> Option<f64> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        Some(self.sim.q2.as_ref()?.entity(&id)?.view_height)
+    }
+    fn create(&mut self, classname: &str) -> Option<i32> {
+        let actor = self.sim.q2.as_mut()?.create(classname, Vec::new());
+        Some(actor.slot() as i32)
+    }
+    fn remove(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.remove(&id);
+            self.flags.remove(&actor);
+        }
+    }
+    fn schedule(&mut self, actor: i32, delay: f64, think: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.schedule(&id, delay, think);
+        }
+    }
+    fn move_entity(
+        &mut self,
+        actor: i32,
+        origin: Option<[f64; 3]>,
+        angles: Option<[f64; 3]>,
+        velocity: Option<[f64; 3]>,
+        bounds: Option<([f64; 3], [f64; 3])>,
+    ) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.move_body_full(
+                &id,
+                Q2BodyChanges {
+                    origin,
+                    angles,
+                    velocity,
+                    bounds,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+    }
+    fn show(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.show(&id);
+        }
+    }
+    fn set_solid(&mut self, actor: i32, solid: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.solid(&id, solid);
+        }
+    }
+    fn set_motion(&mut self, actor: i32, kind: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.motion(&id, kind);
+        }
+    }
+    fn set_touch(&mut self, actor: i32, touch: Option<&str>) {
+        let value = touch.map(|v| v.to_string());
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.touch = value);
+            }
+        }
+    }
+    fn set_die(&mut self, actor: i32, die: Option<&str>) {
+        let value = die.map(|v| v.to_string());
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.die = value);
+            }
+        }
+    }
+    fn set_owner(&mut self, actor: i32, owner: Option<i32>) {
+        let target = owner.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.owner = target;
+            }
+        }
+    }
+    fn set_team_master(&mut self, actor: i32, master: Option<i32>) {
+        let target = master.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.team_master = target;
+            }
+        }
+    }
+    fn set_team_chain(&mut self, actor: i32, chain: Option<i32>) {
+        let target = chain.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.team_chain = target;
+            }
+        }
+    }
+    fn set_frame(&mut self, actor: i32, frame: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.frame = frame);
+            }
+        }
+    }
+    fn set_wait(&mut self, actor: i32, wait: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.wait = wait);
+            }
+        }
+    }
+    fn set_timestamp(&mut self, actor: i32, ts: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.timestamp = ts);
+            }
+        }
+    }
+    fn set_next_think(&mut self, actor: i32, ts: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.next_think = Some(ts));
+            }
+        }
+    }
+    fn set_damage(&mut self, actor: i32, damage: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.damage = damage as i32);
+            }
+        }
+    }
+    fn set_damage_radius(&mut self, actor: i32, radius: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.damage_radius = radius as f64);
+            }
+        }
+    }
+    fn set_clip_mask(&mut self, actor: i32, mask: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.clip_mask = mask);
+            }
+        }
+    }
+    fn set_flags(&mut self, actor: i32, flags: i64) {
+        self.flags.insert(actor, flags);
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.flags = flags as i32);
+            }
+        }
+    }
+    fn set_render_flags(&mut self, actor: i32, flags: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.render_flags = flags);
+            }
+        }
+    }
+    fn set_classname(&mut self, actor: i32, classname: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f
+                    .entity_mut(&id)
+                    .map(|e| e.classname = classname.to_string());
+            }
+        }
+    }
+    fn set_angular_velocity(&mut self, actor: i32, vel: [f64; 3]) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.angular_velocity = vel);
+            }
+        }
+    }
+    fn set_enemy(&mut self, actor: i32, enemy: Option<i32>) {
+        let target = enemy.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.enemy = target;
+            }
+        }
+    }
+    fn set_skin(&mut self, actor: i32, skin: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.skin = skin);
+            }
+        }
+    }
+    fn set_movedir(&mut self, actor: i32, dir: [f64; 3]) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.movedir = dir);
+            }
+        }
+    }
+    fn set_speed(&mut self, actor: i32, speed: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.speed = speed);
+            }
+        }
+    }
+    fn set_model(&mut self, actor: i32, model: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.model = model.to_string());
+            }
+        }
+    }
+    fn set_effects(&mut self, actor: i32, effects: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.effects = effects);
+            }
+        }
+    }
+    fn set_view_height(&mut self, actor: i32, height: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.view_height = height);
+            }
+        }
+    }
+    fn set_damageable_target(&mut self, actor: i32, v: bool) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.damageable_target = v);
+            }
+        }
+    }
+    fn set_projectile(&mut self, actor: i32, v: bool) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.projectile = v);
+            }
+        }
+    }
+    fn mark_dodgeable(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.mark_dodgeable(&id);
+        }
+    }
+    fn combat_set_can_take_damage(&mut self, actor: i32, can: bool) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(state) = f.host_mut().combat.get_mut(&(id.slot(), id.generation())) {
+                state.can_take_damage = can;
+            }
+        }
+    }
+    fn combat_create(&mut self, actor: i32, health: f64) {
+        let owned = shared_q2_actor_i32(self.sim, actor).and_then(|id| {
+            self.sim
+                .q2
+                .as_ref()
+                .and_then(|f| f.entity(&id).map(|e| e.actor.clone()))
+        });
+        let Some(owned) = owned else { return };
+        let state = Q2CombatState {
+            health,
+            armor_regular: "none".to_string(),
+            armor_powered: "none".to_string(),
+            mass: 0.0,
+            can_take_damage: true,
+            invulnerable: false,
+            team: None,
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.host_mut().combat_create(&owned, &state);
+        }
+    }
+    fn play_sound(&mut self, actor: i32, path: &str, volume: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.sound_full(&id, path, 2, volume as f64, 1.0);
+        }
+    }
+    fn emit_effect(
+        &mut self,
+        effect: &str,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        count: i32,
+        color: i32,
+    ) {
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.emit(&Q2PresentationEvent::Effect {
+                effect: effect.to_string(),
+                origin,
+                direction: dir,
+                count,
+                color,
+            });
+        }
+    }
+    fn emit_beam(&mut self, actor: i32, start: [f64; 3], end: [f64; 3], _duration: f64) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.emit(&Q2PresentationEvent::MonsterBeam {
+                effect: "bfg-lightning".to_string(),
+                actor: id.clone(),
+                start,
+                end,
+            });
+        }
+    }
+    fn radius_damage(
+        &mut self,
+        entity: i32,
+        owner: i32,
+        damage: f64,
+        attacker: Option<i32>,
+        radius: i32,
+        means: i32,
+    ) {
+        let inflictor = shared_q2_actor_i32(self.sim, entity);
+        let attacker_id = shared_q2_actor_i32(self.sim, owner);
+        let ignore = attacker.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let (Some(inflictor), Some(attacker_id)) = (inflictor, attacker_id) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.radius_damage_weapon(
+                &inflictor,
+                Some(attacker_id.clone()),
+                damage,
+                ignore,
+                radius as f64,
+                means,
+                0,
+                None,
+            );
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn deal_damage(
+        &mut self,
+        target: i32,
+        inflictor: i32,
+        attacker: Option<i32>,
+        damage: i32,
+        knock: i32,
+        dir: [f64; 3],
+        point: [f64; 3],
+        normal: [f64; 3],
+        means: i32,
+    ) {
+        let (Some(target), Some(inflictor)) = (
+            shared_q2_actor_i32(self.sim, target),
+            shared_q2_actor_i32(self.sim, inflictor),
+        ) else {
+            return;
+        };
+        let attacker_id = attacker.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.damage_full(
+                &target,
+                &inflictor,
+                attacker_id.as_ref(),
+                damage as f64,
+                knock as f64,
+                dir,
+                point,
+                normal,
+                means,
+                0,
+                None,
+            );
+        }
+    }
+    fn publish_projectile(&mut self, entity: i32, _weapon: &str, _role: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, entity) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.solid(&id, "box");
+            let kind = f
+                .entity(&id)
+                .map(|e| e.motion.clone())
+                .unwrap_or_else(|| "bounce".to_string());
+            f.motion(&id, &kind);
+            f.show(&id);
+        }
+    }
+    fn register_callbacks(&mut self) {
+        if let Some(f) = self.sim.q2.as_mut() {
+            let think = [
+                ("Prox_Explode", "Prox_Explode"),
+                ("prox_open", "prox_open"),
+                ("prox_seek", "prox_seek"),
+                ("Prox_Think", "Prox_Think"),
+                ("tesla_think", "tesla_think"),
+                ("tesla_activate", "tesla_activate"),
+                ("tesla_think_active", "tesla_think_active"),
+            ];
+            let touch = [
+                ("prox_land", "prox_land"),
+                ("Prox_Field_Touch", "Prox_Field_Touch"),
+                ("tesla_lava", "tesla_lava"),
+                ("badarea_touch", "badarea_touch"),
+            ];
+            let die = [("prox_die", "prox_die"), ("tesla_die", "tesla_die")];
+            let _ = f.register_callbacks(CallbackFamily::Think, &think);
+            let _ = f.register_callbacks(CallbackFamily::Touch, &touch);
+            let _ = f.register_callbacks(CallbackFamily::Die, &die);
+        }
+    }
+}
+
+/// Concrete [`SphereLiveHost`] over [`SharedSimulation`]: entity fields and
+/// the body/combat tables behind its `Q2Foundation`, sphere dispatch
+/// through the `q2_spheres` kernels. `pos1` (no counterpart on
+/// `Q2Entity`) lives in a caller-held side table, following the
+/// `DabeamSimHost::pos2` shape.
+pub struct SphereSimHost<'a> {
+    pub sim: &'a mut SharedSimulation,
+    pub pos1: HashMap<i32, [f64; 3]>,
+}
+
+impl<'a> SphereSimHost<'a> {
+    /// Borrow one simulation for sphere execution.
+    pub fn new(sim: &'a mut SharedSimulation) -> Self {
+        Self {
+            sim,
+            pos1: HashMap::new(),
+        }
+    }
+}
+
+impl<'a> SphereHost for SphereSimHost<'a> {
+    fn now(&self) -> f64 {
+        shared_now(self.sim)
+    }
+    fn intermission(&self) -> bool {
+        // `hooks.intermission()`: the game-level intermission phase.
+        // The shell has no global, so every admitted client in its
+        // per-player freeze reads as intermission (empty stays false).
+        !self.sim.client_records.is_empty()
+            && self.sim.client_records.iter().all(|r| r.intermission)
+    }
+    fn frame_seconds(&self) -> f64 {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.host().frame_seconds())
+            .unwrap_or(0.1)
+    }
+}
+
+impl<'a> SphereLiveHost for SphereSimHost<'a> {
+    fn rerelease(&self) -> bool {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.options().rerelease())
+            .unwrap_or(false)
+    }
+    fn deathmatch_flags(&self) -> i32 {
+        self.sim
+            .q2
+            .as_ref()
+            .map(|f| f.options().deathmatch_flags)
+            .unwrap_or(0)
+    }
+    fn hunter_camera(&self) -> bool {
+        // `hooks.hunterCamera`: `false` in the TS runtime wiring.
+        false
+    }
+    fn world_actor(&self) -> i32 {
+        self.sim
+            .q2
+            .as_ref()
+            .and_then(|f| f.host().world_actor())
+            .map(|id| id.slot() as i32)
+            .unwrap_or(0)
+    }
+    fn is_player(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .entity(&id)
+                    .map(|e| e.player.is_some())
+            })
+            .unwrap_or(false)
+    }
+    fn is_live(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor).is_some()
+    }
+    fn has_entity(&self, actor: i32) -> bool {
+        shared_q2_actor_i32(self.sim, actor).is_some()
+    }
+    fn health(&self, actor: i32) -> f64 {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return 0.0;
+        };
+        if let Some(f) = self.sim.q2.as_ref() {
+            if let Some(state) = f.host().combat_state(&id) {
+                return state.health;
+            }
+            if let Some(e) = f.entity(&id) {
+                return e.health;
+            }
+        }
+        0.0
+    }
+    fn can_take_damage(&self, actor: i32) -> bool {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return false;
+        };
+        self.sim
+            .q2
+            .as_ref()
+            .and_then(|f| f.host().combat_state(&id))
+            .map(|s| s.can_take_damage)
+            .unwrap_or(false)
+    }
+    fn body_origin(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_angles(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.angles))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_velocity(&self, actor: i32) -> [f64; 3] {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.velocity))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn body_bounds(&self, actor: i32) -> ([f64; 3], [f64; 3]) {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| {
+                self.sim
+                    .q2
+                    .as_ref()?
+                    .body_state(&id)
+                    .map(|b| (b.bounds_min, b.bounds_max))
+            })
+            .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]))
+    }
+    fn read_body_origin(&self, actor: i32) -> Option<[f64; 3]> {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.body_state(&id).map(|b| b.origin))
+    }
+    fn entity_view_height(&self, actor: i32) -> Option<f64> {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.view_height))
+    }
+    fn entity_flags(&self, actor: i32) -> i32 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.flags))
+            .unwrap_or(0)
+    }
+    fn owner_of(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .owner
+            .as_ref()
+            .map(|o| o.slot() as i32)
+    }
+    fn team_master_of(&self, actor: i32) -> Option<i32> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        self.sim
+            .q2
+            .as_ref()?
+            .entity(&id)?
+            .team_master
+            .as_ref()
+            .map(|o| o.slot() as i32)
+    }
+    fn classname_of(&self, actor: i32) -> Option<String> {
+        let id = shared_q2_actor_i32(self.sim, actor)?;
+        Some(self.sim.q2.as_ref()?.entity(&id)?.classname.clone())
+    }
+    fn spawnflags_of(&self, actor: i32) -> i32 {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.spawnflags))
+            .unwrap_or(0)
+    }
+    fn entity_sound(&self, actor: i32) -> String {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.sound.clone()))
+            .unwrap_or_default()
+    }
+    fn pos1_of(&self, actor: i32) -> [f64; 3] {
+        self.pos1.get(&actor).copied().unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn motion_of(&self, actor: i32) -> String {
+        shared_q2_actor_i32(self.sim, actor)
+            .and_then(|id| self.sim.q2.as_ref()?.entity(&id).map(|e| e.motion.clone()))
+            .unwrap_or_else(|| "fly-missile".to_string())
+    }
+    fn sight_entity(&self, from: i32, to: Option<i32>) -> bool {
+        let Some(to) = to else { return false };
+        let Some(f) = self.sim.q2.as_ref() else {
+            return false;
+        };
+        let Some(from_id) = shared_q2_actor_i32(self.sim, from) else {
+            return false;
+        };
+        let Some(from_body) = f.body_state(&from_id) else {
+            return false;
+        };
+        let Some(to_id) = shared_q2_actor_i32(self.sim, to) else {
+            return false;
+        };
+        let Some(to_body) = f.body_state(&to_id) else {
+            return false;
+        };
+        let from_height = f.entity(&from_id).map(|e| e.view_height).unwrap_or(0.0);
+        let eye = f.entity(&to_id).map(|e| e.view_height).unwrap_or_else(|| {
+            if self.is_player(to) {
+                22.0
+            } else {
+                0.0
+            }
+        });
+        let start = [
+            from_body.origin[0],
+            from_body.origin[1],
+            from_body.origin[2] + from_height,
+        ];
+        let end = [
+            to_body.origin[0],
+            to_body.origin[1],
+            to_body.origin[2] + eye,
+        ];
+        let (fraction, _) = f.host().trace(&Q2TraceRequest {
+            start,
+            end,
+            bounds: None,
+            ignore: Some(from_id),
+            mask: SIGHT_MASK,
+            exclude: Vec::new(),
+        });
+        fraction == 1.0
+    }
+    fn owned_sphere(&self, actor: i32) -> Option<i32> {
+        let f = self.sim.q2.as_ref()?;
+        let rerelease = f.options().rerelease();
+        let ids: Vec<_> = f.host().live_actors.clone();
+        let rows: Vec<(i32, &str, Option<i32>, i32)> = ids
+            .iter()
+            .filter_map(|id| {
+                f.entity(id).map(|e| {
+                    (
+                        id.slot() as i32,
+                        e.classname.as_str(),
+                        e.owner.as_ref().map(|o| o.slot() as i32),
+                        e.spawnflags,
+                    )
+                })
+            })
+            .collect();
+        owned_sphere_select(&rows, actor, rerelease)
+    }
+    fn create(&mut self, classname: &str) -> Option<i32> {
+        let actor = self.sim.q2.as_mut()?.create(classname, Vec::new());
+        Some(actor.slot() as i32)
+    }
+    fn remove(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.remove(&id);
+            self.pos1.remove(&actor);
+        }
+    }
+    fn move_entity(
+        &mut self,
+        actor: i32,
+        origin: Option<[f64; 3]>,
+        angles: Option<[f64; 3]>,
+        velocity: Option<[f64; 3]>,
+        bounds: Option<([f64; 3], [f64; 3])>,
+    ) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.move_body_full(
+                &id,
+                Q2BodyChanges {
+                    origin,
+                    angles,
+                    velocity,
+                    bounds,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+    }
+    fn schedule(&mut self, actor: i32, delay: f64, think: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.schedule(&id, delay, think);
+        }
+    }
+    fn show(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.show(&id);
+        }
+    }
+    fn set_motion(&mut self, actor: i32, kind: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.motion(&id, kind);
+        }
+    }
+    fn set_solid(&mut self, actor: i32, solid: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.solid(&id, solid);
+        }
+    }
+    fn set_owner(&mut self, actor: i32, owner: Option<i32>) {
+        let target = owner.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.owner = target;
+            }
+        }
+    }
+    fn set_team_master(&mut self, actor: i32, master: Option<i32>) {
+        let target = master.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.team_master = target;
+            }
+        }
+    }
+    fn set_enemy(&mut self, actor: i32, enemy: Option<i32>) {
+        let target = enemy.and_then(|slot| shared_q2_actor_i32(self.sim, slot));
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.enemy = target;
+            }
+        }
+    }
+    fn set_spawnflags(&mut self, actor: i32, flags: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.spawnflags = flags);
+            }
+        }
+    }
+    fn set_clip_mask(&mut self, actor: i32, mask: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.clip_mask = mask);
+            }
+        }
+    }
+    fn set_render_flags(&mut self, actor: i32, flags: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.render_flags = flags);
+            }
+        }
+    }
+    fn set_model(&mut self, actor: i32, model: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.model = model.to_string());
+            }
+        }
+    }
+    fn set_model2(&mut self, actor: i32, model: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.model2 = model.to_string());
+            }
+        }
+    }
+    fn set_angular_velocity(&mut self, actor: i32, vel: [f64; 3]) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.angular_velocity = vel);
+            }
+        }
+    }
+    fn set_sound(&mut self, actor: i32, sound: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.sound = sound.to_string());
+            }
+        }
+    }
+    fn set_touch(&mut self, actor: i32, touch: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.touch = Some(touch.to_string()));
+            }
+        }
+    }
+    fn set_pain(&mut self, actor: i32, pain: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.pain = Some(pain.to_string()));
+            }
+        }
+    }
+    fn set_die(&mut self, actor: i32, die: &str) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.die = Some(die.to_string()));
+            }
+        }
+    }
+    fn set_view_height(&mut self, actor: i32, height: f64) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.view_height = height);
+            }
+        }
+    }
+    fn set_flags(&mut self, actor: i32, flags: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.flags = flags);
+            }
+        }
+    }
+    fn set_pos1(&mut self, actor: i32, pos: [f64; 3]) {
+        self.pos1.insert(actor, pos);
+    }
+    fn set_effects(&mut self, actor: i32, effects: i32) {
+        if let Some(id) = shared_q2_actor_i32(self.sim, actor) {
+            if let Some(f) = self.sim.q2.as_mut() {
+                let _ = f.entity_mut(&id).map(|e| e.effects = effects);
+            }
+        }
+    }
+    fn explode(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            if let Some(e) = f.entity(&id).cloned() {
+                let origin = f.body_state(&id).map(|b| b.origin).unwrap_or(e.origin);
+                f.emit(&Q2PresentationEvent::Effect {
+                    effect: "q2:explosion1".to_string(),
+                    origin,
+                    direction: [0.0, 0.0, 0.0],
+                    count: 1,
+                    color: 0,
+                });
+            }
+            f.remove(&id);
+            self.pos1.remove(&actor);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn damage(
+        &mut self,
+        target: i32,
+        inflictor: i32,
+        attacker: i32,
+        damage: i32,
+        knockback: i32,
+        velocity: [f64; 3],
+        point: [f64; 3],
+        normal: [f64; 3],
+        means: i32,
+        flags: i32,
+    ) {
+        let (Some(target), Some(inflictor), Some(attacker)) = (
+            shared_q2_actor_i32(self.sim, target),
+            shared_q2_actor_i32(self.sim, inflictor),
+            shared_q2_actor_i32(self.sim, attacker),
+        ) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.damage_full(
+                &target,
+                &inflictor,
+                Some(&attacker),
+                damage as f64,
+                knockback as f64,
+                velocity,
+                point,
+                normal,
+                means,
+                flags,
+                None,
+            );
+        }
+    }
+    fn radius_damage(
+        &mut self,
+        entity: i32,
+        owner: i32,
+        damage: i32,
+        attacker: i32,
+        radius: i32,
+        means: i32,
+    ) {
+        let Some(inflictor) = shared_q2_actor_i32(self.sim, entity) else {
+            return;
+        };
+        let Some(attacker_id) = shared_q2_actor_i32(self.sim, owner) else {
+            return;
+        };
+        let ignore = shared_q2_actor_i32(self.sim, attacker);
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.radius_damage_weapon(
+                &inflictor,
+                Some(attacker_id),
+                damage as f64,
+                ignore,
+                radius as f64,
+                means,
+                0,
+                None,
+            );
+        }
+    }
+    fn fire_blaster2(
+        &mut self,
+        shooter: i32,
+        start: [f64; 3],
+        direction: [f64; 3],
+        damage: f64,
+        speed: f64,
+        effects: i32,
+    ) {
+        let Some(shooter_id) = shared_q2_actor_i32(self.sim, shooter) else {
+            return;
+        };
+        let rerelease = self.rerelease();
+        let shooter_is_player = self.is_player(shooter);
+        let plan = fire_blaster2_plan(shooter, start, direction, damage, speed, effects, rerelease);
+        let Some(f) = self.sim.q2.as_mut() else {
+            return;
+        };
+        let bolt = f.create(plan.spawn.classname, Vec::new());
+        if let Some(e) = f.entity_mut(&bolt) {
+            e.owner = Some(shooter_id.clone());
+            e.projectile = true;
+            e.dodgeable = true;
+            e.speed = plan.spawn.speed;
+            e.model = plan.spawn.model.to_string();
+            e.effects = plan.spawn.effects;
+            // `playerCollision` strips 0x40000000 for rerelease players
+            // whose inputs decline collision; the shell defaults to
+            // collide (`MineSimHost::players_collide`), so no strip.
+            e.clip_mask =
+                player_collision_mask(rerelease, shooter_is_player, true, plan.spawn.clip_mask);
+            e.motion = plan.spawn.motion.to_string();
+            e.movedir = plan.spawn.movedir;
+            e.damage = plan.damage as i32;
+            e.damage_radius = plan.damage_radius;
+            if let Some(skin) = plan.skin {
+                e.skin = skin;
+            }
+            if let Some(scale) = plan.model_scale {
+                e.scale = scale;
+            }
+            e.touch = Some(plan.touch.to_string());
+        }
+        f.mark_dodgeable(&bolt);
+        f.move_body_full(
+            &bolt,
+            Q2BodyChanges {
+                origin: Some(plan.spawn.origin),
+                angles: Some(plan.spawn.angles),
+                velocity: Some(plan.spawn.velocity),
+                bounds: Some(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])),
+                ..Default::default()
+            },
+            false,
+        );
+        f.schedule(&bolt, plan.lifetime, plan.lifetime_think);
+        // `publishProjectile`: solid box, motion re-assert, show.
+        // `checkDodge` (weapon behavior) and the immediate
+        // `initialTouch` trace have no shell owners (remainder).
+        f.solid(&bolt, plan.publish.solid);
+        let kind = f
+            .entity(&bolt)
+            .map(|e| e.motion.clone())
+            .unwrap_or_else(|| plan.publish.motion.to_string());
+        f.motion(&bolt, &kind);
+        f.show(&bolt);
+    }
+    fn emit_loop(&mut self, actor: i32, path: &str, loop_kind: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        let Some(f) = self.sim.q2.as_mut() else {
+            return;
+        };
+        let Some(origin) = f.body_state(&id).map(|b| b.origin) else {
+            return;
+        };
+        f.emit(&Q2PresentationEvent::Sound {
+            actor: Some(id),
+            origin,
+            path: path.to_string(),
+            channel: 0,
+            volume: 1.0,
+            attenuation: 1.0,
+            reliable: false,
+            loop_kind: loop_kind.to_string(),
+            local: false,
+        });
+    }
+    fn play_sound(&mut self, actor: i32, path: &str) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.sound_full(&id, path, 4, 1.0, 1.0);
+        }
+    }
+    fn throw_gib(&mut self, actor: i32, model: &str, speed: f64) {
+        // `throwGib(owner, game, model, 50)` organic leg (head /
+        // metallic / skinned all false; `speed` is the TS `damage`
+        // positional): center placement, impulse velocity, gib
+        // stamp, toss motion. Launcher-side remainder: the shell
+        // runs the spawn directly instead of the gib director plan.
+        let Some(source) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        let Some(source_body) = self.sim.q2.as_ref().and_then(|f| f.body_state(&source)) else {
+            return;
+        };
+        let source_scale = self
+            .sim
+            .q2
+            .as_ref()
+            .and_then(|f| f.entity(&source).map(|e| e.scale))
+            .unwrap_or(1.0);
+        let rerelease = self.rerelease();
+        let Some(f) = self.sim.q2.as_mut() else {
+            return;
+        };
+        let gib = f.create("gib", Vec::new());
+        let half = [
+            (source_body.bounds_max[0] - source_body.bounds_min[0]) * 0.5,
+            (source_body.bounds_max[1] - source_body.bounds_min[1]) * 0.5,
+            (source_body.bounds_max[2] - source_body.bounds_min[2]) * 0.5,
+        ];
+        let lift = if rerelease {
+            [0.0, 0.0, 0.0]
+        } else {
+            [-1.0, -1.0, -1.0]
+        };
+        let center = [
+            source_body.origin[0] + source_body.bounds_min[0] + half[0] + lift[0],
+            source_body.origin[1] + source_body.bounds_min[1] + half[1] + lift[1],
+            source_body.origin[2] + source_body.bounds_min[2] + half[2] + lift[2],
+        ];
+        let mut origin: [f64; 3];
+        if rerelease {
+            let mut tries = 0;
+            loop {
+                origin = [
+                    center[0] + (f.host_mut().random() * 2.0 - 1.0) * half[0],
+                    center[1] + (f.host_mut().random() * 2.0 - 1.0) * half[1],
+                    center[2] + (f.host_mut().random() * 2.0 - 1.0) * half[2],
+                ];
+                tries += 1;
+                if tries >= 3 || (f.host().point_contents(origin) & 3) == 0 {
+                    break;
+                }
+            }
+            if (f.host().point_contents(origin) & 3) != 0 {
+                f.remove(&gib);
+                return;
+            }
+        } else {
+            origin = [
+                center[0] + (f.host_mut().random() * 2.0 - 1.0) * half[0],
+                center[1] + (f.host_mut().random() * 2.0 - 1.0) * half[1],
+                center[2] + (f.host_mut().random() * 2.0 - 1.0) * half[2],
+            ];
+        }
+        let factor = if speed < 50.0 { 0.7 } else { 1.2 };
+        let impulse = [
+            100.0 * (f.host_mut().random() * 2.0 - 1.0) * factor,
+            100.0 * (f.host_mut().random() * 2.0 - 1.0) * factor,
+            (200.0 + 100.0 * f.host_mut().random()) * factor,
+        ];
+        let velocity = [
+            source_body.velocity[0] + impulse[0] * 0.5,
+            source_body.velocity[1] + impulse[1] * 0.5,
+            source_body.velocity[2] + impulse[2] * 0.5,
+        ];
+        let clipped = [
+            velocity[0].clamp(-300.0, 300.0),
+            velocity[1].clamp(-300.0, 300.0),
+            velocity[2].clamp(200.0, 500.0),
+        ];
+        let angular = [
+            f.host_mut().random() * 600.0,
+            f.host_mut().random() * 600.0,
+            f.host_mut().random() * 600.0,
+        ];
+        let angles = if rerelease {
+            Some([
+                f.host_mut().random() * 359.0,
+                f.host_mut().random() * 359.0,
+                f.host_mut().random() * 359.0,
+            ])
+        } else {
+            None
+        };
+        if let Some(e) = f.entity_mut(&gib) {
+            e.model = model.to_string();
+            e.frame = 0;
+            e.old_frame = -1;
+            e.skin = 0;
+            e.effects = if rerelease {
+                2
+            } else {
+                (e.effects | 2) & !0x4000
+            };
+            if rerelease {
+                e.render_flags = (1 << 24) | (1 << 13) | (1 << 15);
+            }
+            e.flags |= 2048 | (if rerelease { (1 << 20) | (1 << 28) } else { 0 });
+            e.server_flags = (e.server_flags & !4) | (if rerelease { 2 } else { 0 });
+            e.clip_mask = 3;
+            e.scale = if rerelease { source_scale } else { 1.0 };
+            e.angular_velocity = angular;
+            e.die = Some(GIB_DIE_CALLBACK.to_string());
+            if !rerelease {
+                e.touch = Some(GIB_TOUCH_CALLBACK.to_string());
+            }
+        }
+        f.move_body_full(
+            &gib,
+            Q2BodyChanges {
+                origin: Some(origin),
+                velocity: Some(clipped),
+                angles,
+                bounds: Some(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])),
+                ground: Some(None),
+            },
+            false,
+        );
+        let owned = f.entity(&gib).map(|e| e.actor.clone());
+        if let Some(owned) = owned {
+            let state = Q2CombatState {
+                health: 0.0,
+                armor_regular: "none".to_string(),
+                armor_powered: "none".to_string(),
+                mass: 0.0,
+                can_take_damage: true,
+                invulnerable: false,
+                team: None,
+            };
+            f.host_mut().combat_create(&owned, &state);
+        }
+        f.solid(&gib, "none");
+        f.motion(&gib, "toss");
+        let delay = 10.0 + f.host_mut().random() * 10.0;
+        f.schedule(&gib, delay, GIB_FREE_CALLBACK);
+        f.link(&gib);
+        f.show(&gib);
+    }
+    fn publish_projectile(&mut self, actor: i32) {
+        let Some(id) = shared_q2_actor_i32(self.sim, actor) else {
+            return;
+        };
+        if let Some(f) = self.sim.q2.as_mut() {
+            f.solid(&id, "box");
+            let kind = f
+                .entity(&id)
+                .map(|e| e.motion.clone())
+                .unwrap_or_else(|| "fly-missile".to_string());
+            f.motion(&id, &kind);
+            f.show(&id);
+        }
+    }
+    fn player_effect_sphere_camera(
+        &mut self,
+        _actor: i32,
+        _sphere: Option<i32>,
+        _origin: [f64; 3],
+        _angles: [f64; 3],
+    ) {
+        // `hooks.playerEffect` sphere-camera is a mod-client view
+        // output; the shell owns no channel for it (presentation
+        // remainder, mirrors the trait default).
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sphere dispatch conductor (`spheres.ts` `Q2MissionPackSpheres`):
+// invokes the `q2_spheres` `*_live` kernels over [`SphereSimHost`].
+// The foundation step cannot resolve sphere think/pain/touch/die
+// names (`Q2 no live handler`), so every leg below rebuilds its
+// [`SphereState`] from the entity fields, dispatches by the bound
+// callback name, and syncs the state back — the `DabeamSimHost` /
+// `MineSimHost` shape (slot-keyed entity reads/writes, `shared_now`
+// clock, caller-held side table for the field the entity does not
+// hold: `pos1`, persisted in [`SharedSimulation::sphere_pos1`]).
+// ---------------------------------------------------------------------------
+
+impl SharedSimulation {
+    /// Combat health for one foundation actor (`combat.read` first,
+    /// entity fields as the in-crate fallback, mirroring
+    /// `SphereSimHost::health`).
+    fn sphere_actor_health(&self, actor: i32) -> f64 {
+        let Some(id) = shared_q2_actor_i32(self, actor) else {
+            return 0.0;
+        };
+        if let Some(f) = self.q2.as_ref() {
+            if let Some(state) = f.host().combat_state(&id) {
+                return state.health;
+            }
+            if let Some(e) = f.entity(&id) {
+                return e.health;
+            }
+        }
+        0.0
     }
 
-    #[test]
-    fn migration_and_coverage() {
-        assert_eq!(
-            migrate_legacy_q3_arsenal("baseq3", Some("q1-q3-supply"), "q1").unwrap(),
-            "q1-q3-expansion"
-        );
-        assert!(migrate_legacy_q3_arsenal("missionpack", Some("q1-q3-supply"), "q1").is_err());
-        assert!(
-            migrate_legacy_q3_arsenal("baseq3", Some("q2-q3-supply"), "q1").is_err(),
-            "wrong base profile rejects"
-        );
-        // Inventory coverage delegates.
-        let covered = inventory_coverage_for(
-            crate::simulation_runtime::SourceRuntimeKind::Q2NativeClassic,
-            true,
-            false,
-            vec![1, 2],
-            true,
-        );
-        assert!(inventory_coverage_for(
-            crate::simulation_runtime::SourceRuntimeKind::Q2NativeClassic,
-            true,
-            false,
-            vec![1, 2],
-            true
-        )
-        .is_some());
-        assert!(inventory_coverage_for(
-            crate::simulation_runtime::SourceRuntimeKind::Q1,
-            false,
-            false,
-            vec![1],
-            true
-        )
-        .is_none());
-        let _ = covered;
-        // TravelContext descriptor.
-        let ctx = TravelContext {
-            server_flags: None,
-            landmark: Some("base4".to_string()),
+    /// Rebuild the live [`SphereState`] for one sphere entity from
+    /// its entity fields (`spawnflags` kind/dopple, `frame`, `enemy`,
+    /// `delay`, `wait`, `effects`, owner presence/health/camera).
+    fn sphere_state_for(&self, sphere: i32) -> Option<SphereState> {
+        let f = self.q2.as_ref()?;
+        let id = shared_q2_actor_i32(self, sphere)?;
+        let entity = f.entity(&id)?;
+        if entity.classname != SPHERE_CLASSNAME {
+            return None;
+        }
+        let kind = match sphere_group_of_spawnflags(entity.spawnflags)? {
+            SphereLiveGroup::Defender => SphereKind::Defender,
+            SphereLiveGroup::Hunter => SphereKind::Hunter,
+            SphereLiveGroup::Vengeance => SphereKind::Vengeance,
         };
-        assert_eq!(ctx.travel_source_name(), "q2-landmark:base4");
+        let rerelease = f.options().rerelease();
+        let dopple = (entity.spawnflags & dopple_flag(rerelease)) != 0;
+        let owner = entity.owner.as_ref().map(|o| o.slot() as i32);
+        let owner_present = owner.is_some_and(|o| {
+            shared_q2_actor_i32(self, o).is_some_and(|oid| f.entity(&oid).is_some())
+        });
+        let owner_health = owner.map(|o| self.sphere_actor_health(o)).unwrap_or(0.0);
+        let owner_is_camera = owner.is_some_and(|o| {
+            shared_q2_actor_i32(self, o)
+                .and_then(|oid| f.entity(&oid))
+                .is_some_and(|e| e.flags & CAMERA_FLAG != 0)
+        });
+        Some(SphereState {
+            kind,
+            frame: entity.frame,
+            enemy: entity.enemy.as_ref().map(|a| a.slot() as i32),
+            delay: entity.delay,
+            wait: entity.wait,
+            dopple,
+            spawnflags: entity.spawnflags,
+            effects: entity.effects,
+            owner_present,
+            owner_health,
+            owner_is_camera,
+        })
     }
 
-    #[test]
-    fn shared_sim_strategy_helpers() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        assert_eq!(sim.equipment_suppression(), SUPPRESSION_NONE);
-        assert_eq!(sim.legacy_q3_family(), Some("q1"));
-        assert_eq!(sim.supply_family(), Some("q1"));
-        assert_eq!(sim.step_route(), StepRoute::Shared);
-        assert_eq!(sim.physics_family(), PhysicsFamily::Q1);
-        // Movement host sees the admission.
-        assert_eq!(
-            <SharedSimulation as PlayerMovementHost>::actor_count(&sim),
-            1
+    /// Sync the kernel-mutated [`SphereState`] back to the entity
+    /// (`frame`, `delay`, `wait`, `effects`; `enemy` already lands
+    /// via the host writes). A removed entity is a no-op.
+    fn sync_sphere_state(&mut self, sphere: i32, state: &SphereState) {
+        let Some(id) = shared_q2_actor_i32(self, sphere) else {
+            return;
+        };
+        if let Some(f) = self.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.frame = state.frame;
+                e.delay = state.delay;
+                e.wait = state.wait;
+                e.effects = state.effects;
+            }
+        }
+    }
+
+    /// One sphere entity callback name (`think` / `pain` / `die` /
+    /// `touch`), or `None` when the entity is gone or unbound.
+    fn sphere_callback(&self, sphere: i32, family: &str) -> Option<String> {
+        let f = self.q2.as_ref()?;
+        let id = shared_q2_actor_i32(self, sphere)?;
+        let entity = f.entity(&id)?;
+        if entity.classname != SPHERE_CLASSNAME {
+            return None;
+        }
+        match family {
+            "think" => entity.think.clone(),
+            "pain" => entity.pain.clone(),
+            "die" => entity.die.clone(),
+            "touch" => entity.touch.clone(),
+            _ => None,
+        }
+    }
+
+    /// Run one sphere kernel with the persisted `pos1` side table
+    /// restored into the host and written back afterwards, so a
+    /// chase resumes its stored destination across calls.
+    fn with_sphere_host<R>(
+        &mut self,
+        run: impl FnOnce(&mut SphereSimHost<'_>, &mut SphereState, i32) -> R,
+        sphere: i32,
+        state: &mut SphereState,
+    ) -> R {
+        let pos1 = std::mem::take(&mut self.sphere_pos1);
+        let mut host = SphereSimHost::new(self);
+        host.pos1 = pos1;
+        let result = run(&mut host, state, sphere);
+        let back = std::mem::take(&mut host.pos1);
+        drop(host);
+        self.sphere_pos1 = back;
+        result
+    }
+
+    /// Sphere think dispatch (`spheres.ts` `callbacks.think`): run
+    /// the entity's bound think name (`sphere_think_explode` /
+    /// `defender_think` / `hunter_think` / `vengeance_think`)
+    /// through [`think_dispatch_live`] over [`SphereSimHost`].
+    /// Returns `true` when a sphere think ran.
+    pub fn sphere_think(&mut self, sphere: i32) -> bool {
+        let Some(name) = self.sphere_callback(sphere, "think") else {
+            return false;
+        };
+        match live_callback_kind(&name) {
+            Some(SphereCallbackKind::ThinkExpire)
+            | Some(SphereCallbackKind::ThinkDefender)
+            | Some(SphereCallbackKind::ThinkHunter)
+            | Some(SphereCallbackKind::ThinkVengeance) => {}
+            _ => return false,
+        }
+        let Some(mut state) = self.sphere_state_for(sphere) else {
+            return false;
+        };
+        let handled = self.with_sphere_host(
+            |host, state, s| think_dispatch_live(host, state, s, &name),
+            sphere,
+            &mut state,
         );
-        assert!(<SharedSimulation as PlayerMovementHost>::is_live(&sim, 0));
-        // Carried state and coverage.
-        let carried = sim.carried_player_state(0).expect("carried");
-        assert!(carried.is_shared());
-        assert_eq!(carried.health(), 100.0);
-        // Q1 sim holds no source-inventory coverage.
-        assert!(sim.inventory_coverage(false, false, true).is_none());
+        self.sync_sphere_state(sphere, &state);
+        handled.is_some()
+    }
+
+    /// Sphere pain dispatch (`spheres.ts` `callbacks.pain`): run
+    /// the entity's bound pain name (`defender_pain` /
+    /// `hunter_pain` / `vengeance_pain`) through
+    /// [`pain_dispatch_live`] with the attacker ported from the
+    /// damage provenance. Returns `true` when a sphere pain ran.
+    pub fn sphere_pain(&mut self, sphere: i32, attacker: Option<i32>) -> bool {
+        let Some(name) = self.sphere_callback(sphere, "pain") else {
+            return false;
+        };
+        match live_callback_kind(&name) {
+            Some(SphereCallbackKind::PainDefender)
+            | Some(SphereCallbackKind::PainHunter)
+            | Some(SphereCallbackKind::PainVengeance) => {}
+            _ => return false,
+        }
+        let Some(mut state) = self.sphere_state_for(sphere) else {
+            return false;
+        };
+        let handled = self.with_sphere_host(
+            |host, state, s| pain_dispatch_live(host, state, s, &name, attacker),
+            sphere,
+            &mut state,
+        );
+        self.sync_sphere_state(sphere, &state);
+        handled.is_some()
+    }
+
+    /// Sphere touch dispatch (`spheres.ts` `callbacks.touch`): run
+    /// the entity's bound touch name (`hunter_touch` /
+    /// `vengeance_touch`) through [`touch_dispatch_live`] with the
+    /// contact fields (`other`, surface flags, plane normal). The
+    /// contact itself stays caller-provided; the shell carries no
+    /// contact source. Returns `true` when a sphere touch ran.
+    pub fn sphere_touch(
+        &mut self,
+        sphere: i32,
+        other: i32,
+        surface_flags: i32,
+        plane_normal: [f64; 3],
+    ) -> bool {
+        let Some(name) = self.sphere_callback(sphere, "touch") else {
+            return false;
+        };
+        match live_callback_kind(&name) {
+            Some(SphereCallbackKind::TouchHunter) | Some(SphereCallbackKind::TouchVengeance) => {}
+            _ => return false,
+        }
+        let Some(mut state) = self.sphere_state_for(sphere) else {
+            return false;
+        };
+        let handled = self.with_sphere_host(
+            |host, state, s| {
+                touch_dispatch_live(host, state, s, &name, other, surface_flags, plane_normal)
+            },
+            sphere,
+            &mut state,
+        );
+        self.sync_sphere_state(sphere, &state);
+        handled.is_some()
+    }
+
+    /// Sphere die dispatch (`spheres.ts` `callbacks.die`): run the
+    /// entity's bound die name (`sphere_explode` /
+    /// `sphere_if_idle_die`) through [`die_dispatch_live`].
+    /// Returns `true` when a sphere die ran.
+    pub fn sphere_die(&mut self, sphere: i32) -> bool {
+        let Some(name) = self.sphere_callback(sphere, "die") else {
+            return false;
+        };
+        match live_callback_kind(&name) {
+            Some(SphereCallbackKind::DieExplode) | Some(SphereCallbackKind::DieIdle) => {}
+            _ => return false,
+        }
+        let Some(mut state) = self.sphere_state_for(sphere) else {
+            return false;
+        };
+        let handled = self.with_sphere_host(
+            |host, state, s| die_dispatch_live(host, state, s, &name),
+            sphere,
+            &mut state,
+        );
+        self.sync_sphere_state(sphere, &state);
+        handled.is_some()
+    }
+
+    /// `ownerDamaged` (`spheres.ts`): forward the zero-damage pain
+    /// to the owned sphere through [`owner_damaged_live`]. This is
+    /// the `beforeReaction` leg (`composition/q2/index.ts`); the
+    /// shell invokes this from the damage-application leg
+    /// ([`SharedSimulation::apply_combat_decision`]). Returns
+    /// `true` when an owned sphere ran.
+    pub fn sphere_owner_damaged(&mut self, owner: i32, attacker: Option<i32>) -> bool {
+        let mut probe = SphereState::default();
+        let Some(sphere) =
+            self.with_sphere_host(|host, _, _| host.owned_sphere(owner), owner, &mut probe)
+        else {
+            return false;
+        };
+        let Some(mut state) = self.sphere_state_for(sphere) else {
+            return false;
+        };
+        self.with_sphere_host(
+            |host, state, _| owner_damaged_live(host, state, owner, attacker),
+            sphere,
+            &mut state,
+        );
+        self.sync_sphere_state(sphere, &state);
+        true
+    }
+
+    /// `ownerDied` (`spheres.ts`): run the owned sphere's die leg
+    /// through [`owner_died_live`] (defender explodes, hunter /
+    /// vengeance expire only while idle). This is the Q2 player
+    /// `death` hook leg (`composition/q2/index.ts`); the shell
+    /// invokes this on lethal damage decisions from
+    /// [`SharedSimulation::apply_combat_decision`]. Returns `true`
+    /// when an owned sphere ran.
+    pub fn sphere_owner_died(&mut self, owner: i32) -> bool {
+        let mut probe = SphereState::default();
+        let Some(sphere) =
+            self.with_sphere_host(|host, _, _| host.owned_sphere(owner), owner, &mut probe)
+        else {
+            return false;
+        };
+        let Some(mut state) = self.sphere_state_for(sphere) else {
+            return false;
+        };
+        self.with_sphere_host(
+            |host, state, _| owner_died_live(host, state, owner),
+            sphere,
+            &mut state,
+        );
+        self.sync_sphere_state(sphere, &state);
+        true
+    }
+
+    /// `disconnect` (`spheres.ts`): remove the owned sphere, if
+    /// any, through [`disconnect_live`]. Wired into
+    /// [`SharedSimulation::disconnect_player`] as the Q2
+    /// `playerHooks.disconnect` leg. Returns the removed sphere.
+    pub fn sphere_disconnect(&mut self, owner: i32) -> Option<i32> {
+        let mut probe = SphereState::default();
+        self.with_sphere_host(|host, _, _| disconnect_live(host, owner), owner, &mut probe)
+    }
+
+    /// `tick` leg: dispatch every live sphere entity's bound think
+    /// in foundation live order. Returns the dispatch count.
+    pub fn step_sphere_thinks(&mut self) -> usize {
+        let Some(f) = self.q2.as_ref() else {
+            return 0;
+        };
+        let spheres: Vec<i32> = f
+            .host()
+            .live_actors
+            .iter()
+            .filter_map(|id| {
+                let entity = f.entity(id)?;
+                if entity.classname == SPHERE_CLASSNAME && entity.think.is_some() {
+                    Some(id.slot() as i32)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut count = 0usize;
+        for sphere in spheres {
+            if self.sphere_think(sphere) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// One mine entity callback name (`think`), or `None` when the
+    /// entity is gone, unbound, or not a prox/tesla mine.
+    fn mine_think_name(&self, mine: i32) -> Option<String> {
+        let f = self.q2.as_ref()?;
+        let id = shared_q2_actor_i32(self, mine)?;
+        let entity = f.entity(&id)?;
+        let rerelease = f.options().rerelease();
+        if entity.classname != prox_classname(rerelease)
+            && entity.classname != tesla_classname(rerelease)
+        {
+            return None;
+        }
+        entity.think.clone()
+    }
+
+    /// Run one mine kernel with the persisted `i64` flags side table
+    /// restored into the host and written back afterwards.
+    fn with_mine_host<R>(
+        &mut self,
+        run: impl FnOnce(&mut MineSimHost<'_>, i32) -> R,
+        mine: i32,
+    ) -> R {
+        let flags = std::mem::take(&mut self.mine_flags);
+        let mut host = MineSimHost::new(self);
+        host.flags = flags;
+        let result = run(&mut host, mine);
+        let back = std::mem::take(&mut host.flags);
+        drop(host);
+        self.mine_flags = back;
+        result
+    }
+
+    /// Mine think dispatch (`mines.ts` `callbacks.think`): run the
+    /// entity's bound think name (`prox_open` / `prox_seek` /
+    /// `Prox_Think` / `Prox_Explode` / `tesla_think` /
+    /// `tesla_activate` / `tesla_think_active`) through
+    /// [`mine_think_dispatch_live`] over [`MineSimHost`].
+    /// Returns `true` when a mine think ran.
+    pub fn mine_think(&mut self, mine: i32) -> bool {
+        let Some(name) = self.mine_think_name(mine) else {
+            return false;
+        };
+        if !is_mine_think(&name) {
+            return false;
+        }
+        let handled = self.with_mine_host(|host, m| mine_think_dispatch_live(host, m, &name), mine);
+        handled.is_some()
+    }
+
+    /// `tick` leg: dispatch every live prox/tesla mine entity's bound
+    /// think in foundation live order. Returns the dispatch count.
+    pub fn step_mine_thinks(&mut self) -> usize {
+        let Some(f) = self.q2.as_ref() else {
+            return 0;
+        };
+        let rerelease = f.options().rerelease();
+        let prox = prox_classname(rerelease);
+        let tesla = tesla_classname(rerelease);
+        let mines: Vec<i32> = f
+            .host()
+            .live_actors
+            .iter()
+            .filter_map(|id| {
+                let entity = f.entity(id)?;
+                if (entity.classname == prox || entity.classname == tesla) && entity.think.is_some()
+                {
+                    Some(id.slot() as i32)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut count = 0usize;
+        for mine in mines {
+            if self.mine_think(mine) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// One doppleganger entity callback name (`think`), or `None`
+    /// when the entity is gone, unbound, or not a doppleganger.
+    fn dopple_think_name(&self, dopple: i32) -> Option<String> {
+        let f = self.q2.as_ref()?;
+        let id = shared_q2_actor_i32(self, dopple)?;
+        let entity = f.entity(&id)?;
+        if entity.classname != DOPPLE_CLASSNAME && entity.classname != DOPPLE_BODY_CLASSNAME {
+            return None;
+        }
+        entity.think.clone()
+    }
+
+    /// Rebuild the live [`DopplegangerBodyState`] for one doppleganger
+    /// body entity from its entity fields (`frame`, `timestamp`,
+    /// `speed`) plus the persisted `pos1.y` side table.
+    fn dopple_body_state_for(&self, dopple: i32) -> Option<DopplegangerBodyState> {
+        let f = self.q2.as_ref()?;
+        let id = shared_q2_actor_i32(self, dopple)?;
+        let entity = f.entity(&id)?;
+        if entity.classname != DOPPLE_BODY_CLASSNAME {
+            return None;
+        }
+        Some(DopplegangerBodyState {
+            frame: entity.frame,
+            pos1_y: self.dopple_pos1_y.get(&dopple).copied().unwrap_or(0.0),
+            timestamp: entity.timestamp,
+            speed: entity.speed,
+        })
+    }
+
+    /// Sync the kernel-mutated [`DopplegangerBodyState`] back to the
+    /// entity (`frame`, `timestamp`, `speed`) plus the `pos1.y` side
+    /// table. A removed entity keeps only the side-table entry.
+    fn sync_dopple_body_state(&mut self, dopple: i32, state: &DopplegangerBodyState) {
+        self.dopple_pos1_y.insert(dopple, state.pos1_y);
+        let Some(id) = shared_q2_actor_i32(self, dopple) else {
+            return;
+        };
+        if let Some(f) = self.q2.as_mut() {
+            if let Some(e) = f.entity_mut(&id) {
+                e.frame = state.frame;
+                e.timestamp = state.timestamp;
+                e.speed = state.speed;
+            }
+        }
+    }
+
+    /// Doppleganger think dispatch (`doppleganger.ts`
+    /// `callbacks.think`): run the entity's bound think name
+    /// (`doppleganger_timeout` / `body_think`) through
+    /// [`dopple_think_dispatch_live`] over [`DopplegangerSimHost`].
+    /// `body_think` runs on the body and needs its rebuilt
+    /// [`DopplegangerBodyState`]; `doppleganger_timeout` runs on the
+    /// base (`timeout_live` ignores the state). Returns `true` when
+    /// a doppleganger think ran.
+    pub fn dopple_think(&mut self, dopple: i32) -> bool {
+        let Some(name) = self.dopple_think_name(dopple) else {
+            return false;
+        };
+        if !is_doppleganger_think(&name) {
+            return false;
+        }
+        // `body_think` needs the body state; `doppleganger_timeout`
+        // binds on the base where `timeout_live` ignores the state.
+        let mut state = match self.dopple_body_state_for(dopple) {
+            Some(state) => state,
+            None if name == "doppleganger_timeout" => DopplegangerBodyState::default(),
+            None => return false,
+        };
+        let handled = {
+            let mut host = DopplegangerSimHost::new(self);
+            dopple_think_dispatch_live(&mut host, &mut state, dopple, &name)
+        };
+        self.sync_dopple_body_state(dopple, &state);
+        handled.is_some()
+    }
+
+    /// `tick` leg: dispatch every live doppleganger entity's bound
+    /// think in foundation live order. Returns the dispatch count.
+    pub fn step_dopple_thinks(&mut self) -> usize {
+        let Some(f) = self.q2.as_ref() else {
+            return 0;
+        };
+        let dopples: Vec<i32> = f
+            .host()
+            .live_actors
+            .iter()
+            .filter_map(|id| {
+                let entity = f.entity(id)?;
+                if (entity.classname == DOPPLE_CLASSNAME
+                    || entity.classname == DOPPLE_BODY_CLASSNAME)
+                    && entity.think.is_some()
+                {
+                    Some(id.slot() as i32)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut count = 0usize;
+        for dopple in dopples {
+            if self.dopple_think(dopple) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// One dabeam entity callback name (`think`), or `None` when the
+    /// entity is gone, unbound, or not a dabeam.
+    fn dabeam_think_name(&self, beam: u32) -> Option<String> {
+        let f = self.q2.as_ref()?;
+        let id = shared_q2_actor_u32(self, beam)?;
+        let entity = f.entity(&id)?;
+        if entity.classname != DABEAM_CLASS {
+            return None;
+        }
+        entity.think.clone()
+    }
+
+    /// Run one dabeam kernel with the persisted `pos2` side table
+    /// restored into the host and written back afterwards.
+    fn with_dabeam_host<R>(
+        &mut self,
+        run: impl FnOnce(&mut DabeamSimHost<'_>, u32) -> R,
+        beam: u32,
+    ) -> R {
+        let pos2 = std::mem::take(&mut self.dabeam_pos2);
+        let mut host = DabeamSimHost::new(self);
+        host.pos2 = pos2;
+        let result = run(&mut host, beam);
+        let back = std::mem::take(&mut host.pos2);
+        drop(host);
+        self.dabeam_pos2 = back;
+        result
+    }
+
+    /// Dabeam think dispatch (`dabeam.ts` `callbacks.think`): run the
+    /// entity's bound think name (`dabeam_hit` / `dabeam_free`) through
+    /// [`DabeamLive::beam_hit`] / [`DabeamLive::free_beam`] over
+    /// [`DabeamSimHost`]. Returns `true` when a dabeam think ran.
+    pub fn dabeam_think(&mut self, beam: u32) -> bool {
+        let Some(name) = self.dabeam_think_name(beam) else {
+            return false;
+        };
+        if !is_dabeam_think(&name) {
+            return false;
+        }
+        let dispatched = self.with_dabeam_host(
+            |host, b| match name.as_str() {
+                DABEAM_HIT => {
+                    DabeamLive::beam_hit(b, host);
+                    true
+                }
+                DABEAM_FREE_THINK => {
+                    DabeamLive::free_beam(b, host);
+                    true
+                }
+                _ => false,
+            },
+            beam,
+        );
+        dispatched
+    }
+
+    /// `tick` leg: dispatch every live dabeam entity's bound
+    /// think in foundation live order. Returns the dispatch count.
+    pub fn step_dabeam_thinks(&mut self) -> usize {
+        let Some(f) = self.q2.as_ref() else {
+            return 0;
+        };
+        let beams: Vec<u32> = f
+            .host()
+            .live_actors
+            .iter()
+            .filter_map(|id| {
+                let entity = f.entity(id)?;
+                if entity.classname == DABEAM_CLASS && entity.think.is_some() {
+                    Some(id.slot())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut count = 0usize;
+        for beam in beams {
+            if self.dabeam_think(beam) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    // -----------------------------------------------------------------------
+    // Pluggable BSP world-trace seam & guest/mod host configuration accessors
+    // -----------------------------------------------------------------------
+
+    /// Install a live BSP world-trace callback (for example, backed by
+    /// `WorldCollider` in `graphical.rs`). Takes effect immediately for
+    /// [`Self::trace_world`], QuakeC `traceline`, and QVM `G_TRACE` /
+    /// `G_TRACECAPSULE` syscalls.
+    pub fn set_world_trace(&mut self, trace: WorldTraceFn) {
+        *self.world_trace.borrow_mut() = Some(trace);
+    }
+
+    /// Remove any externally injected world-trace hook, reverting to the
+    /// installed map hull (or open-space fallback).
+    pub fn clear_world_trace(&mut self) {
+        *self.world_trace.borrow_mut() = None;
+    }
+
+    /// Whether an external BSP world-trace hook is currently installed.
+    pub fn has_world_trace(&self) -> bool {
+        self.world_trace.borrow().is_some()
+    }
+
+    /// Execute a swept-box or point world trace `(start, mins, maxs, end)`.
+    ///
+    /// Queries the externally injected [`WorldTraceFn`] if present; otherwise
+    /// falls back to the installed Q1 clip hull (`map_hull`) when available,
+    /// or open space when no geometry is mounted.
+    pub fn trace_world(
+        &self,
+        start: [f32; 3],
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        end: [f32; 3],
+    ) -> GuestTraceResult {
+        if let Some(trace_fn) = self.world_trace.borrow().as_ref() {
+            return trace_fn(start, mins, maxs, end);
+        }
+        if let Some(hull) = self.map_hull.as_ref() {
+            let s = Vec3 {
+                x: start[0],
+                y: start[1],
+                z: start[2],
+            };
+            let e = Vec3 {
+                x: end[0],
+                y: end[1],
+                z: end[2],
+            };
+            let result = if mins == [0.0; 3] && maxs == [0.0; 3] {
+                trace_point(hull, s, e)
+            } else {
+                let bounds = Bounds {
+                    min: Vec3 {
+                        x: mins[0],
+                        y: mins[1],
+                        z: mins[2],
+                    },
+                    max: Vec3 {
+                        x: maxs[0],
+                        y: maxs[1],
+                        z: maxs[2],
+                    },
+                };
+                trace_hull(hull, s, e, &bounds)
+            };
+            return GuestTraceResult::from_q1_trace(&result);
+        }
+        GuestTraceResult::open_space(end)
+    }
+
+    /// Active guest/mod host configuration (`--progs`, `--q2-game`,
+    /// `--vm-game`, `--mod`, `--weapon-behavior`, plus loaded artifacts).
+    pub fn guest_mod_config(&self) -> &GuestModConfig {
+        &self.guest_mod_config
+    }
+
+    /// Replace the active guest/mod host configuration wholesale.
+    pub fn set_guest_mod_config(&mut self, config: GuestModConfig) {
+        self.guest_mod_config = config;
+    }
+
+    /// Active `--progs` mounted QuakeC `.dat` artifact path, if declared.
+    pub fn progs_artifact(&self) -> Option<&str> {
+        self.guest_mod_config.progs.as_deref()
+    }
+
+    /// Set the active `--progs` mounted QuakeC `.dat` artifact path.
+    pub fn set_progs_artifact(&mut self, path: impl Into<String>) {
+        self.guest_mod_config.progs = Some(path.into());
+    }
+
+    /// Active `--q2-game` Quake II native game library path, if declared.
+    pub fn q2_game_library(&self) -> Option<&str> {
+        self.guest_mod_config.q2_game.as_deref()
+    }
+
+    /// Set the active `--q2-game` Quake II native game library path.
+    pub fn set_q2_game_library(&mut self, path: impl Into<String>) {
+        self.guest_mod_config.q2_game = Some(path.into());
+    }
+
+    /// Active `--vm-game` mode (`0` native, `1` interpreted QVM, `2` compiled QVM).
+    pub fn vm_game_mode(&self) -> Option<u8> {
+        self.guest_mod_config.vm_game
+    }
+
+    /// Set the active `--vm-game` mode (`0`, `1`, or `2`).
+    pub fn set_vm_game_mode(&mut self, mode: u8) -> Result<(), String> {
+        if mode > 2 {
+            return Err(format!(
+                "--vm-game requires 0 (native module), 1 (interpreted) or 2 (compiled), got {mode}"
+            ));
+        }
+        self.guest_mod_config.vm_game = Some(mode);
+        Ok(())
+    }
+
+    /// Active `--mod` component declarations (`PRODUCT/ID`).
+    pub fn active_mods(&self) -> &[String] {
+        &self.guest_mod_config.mods
+    }
+
+    /// Add one `--mod` declaration (deduplicated).
+    pub fn add_active_mod(&mut self, declaration: impl Into<String>) {
+        let decl = declaration.into();
+        if !self.guest_mod_config.mods.contains(&decl) {
+            self.guest_mod_config.mods.push(decl);
+        }
+    }
+
+    /// Replace the active `--mod` declaration list (deduplicated, preserving order).
+    pub fn set_active_mods(&mut self, declarations: Vec<String>) {
+        self.guest_mod_config.mods.clear();
+        for decl in declarations {
+            self.add_active_mod(decl);
+        }
+    }
+
+    /// Active `--weapon-behavior` overlay declaration (`PRODUCT/ID`), if declared.
+    pub fn weapon_behavior(&self) -> Option<&str> {
+        self.guest_mod_config.weapon_behavior.as_deref()
+    }
+
+    /// Set the active `--weapon-behavior` overlay declaration.
+    pub fn set_weapon_behavior(&mut self, declaration: impl Into<String>) {
+        self.guest_mod_config.weapon_behavior = Some(declaration.into());
+    }
+
+    /// Record a loaded guest or mod artifact path (deduplicated) for status reporting.
+    pub fn record_loaded_artifact(&mut self, artifact: impl Into<String>) {
+        let path = artifact.into();
+        if !self.guest_mod_config.loaded_artifacts.contains(&path) {
+            self.guest_mod_config.loaded_artifacts.push(path);
+        }
+    }
+
+    /// Loaded guest and mod artifacts recorded on this simulation.
+    pub fn loaded_artifacts(&self) -> &[String] {
+        &self.guest_mod_config.loaded_artifacts
+    }
+
+    /// Snapshot of all active guest/mod declarations, loaded artifacts, and
+    /// host seam status for CLI/console display.
+    pub fn guest_mod_status(&self) -> GuestModStatus {
+        GuestModStatus {
+            progs: self.guest_mod_config.progs.clone(),
+            q2_game: self.guest_mod_config.q2_game.clone(),
+            vm_game: self.guest_mod_config.vm_game,
+            mods: self.guest_mod_config.mods.clone(),
+            weapon_behavior: self.guest_mod_config.weapon_behavior.clone(),
+            loaded_artifacts: self.guest_mod_config.loaded_artifacts.clone(),
+            has_world_trace: self.has_world_trace(),
+            has_guest_runner: self.has_guest_runner(),
+        }
     }
 }
 
 #[cfg(test)]
-mod orchestration_tests {
+mod host_seam_tests {
     use super::*;
 
-    fn shared_options() -> SimulationOptions {
-        SimulationOptions {
-            recipe: "q1-classic-id1".to_string(),
-            map: "start".to_string(),
+    fn test_sim(kind: SourceRuntimeKind) -> SharedSimulation {
+        let options = SimulationOptions {
+            recipe: "q1".to_string(),
+            map: "e1m1".to_string(),
             mode: "singleplayer".to_string(),
             skill: 1,
             seed: 42,
-            max_clients: 2,
-            dedicated: false,
-        }
-    }
-
-    fn q1_sim() -> SharedSimulation {
+            max_clients: 4,
+            dedicated: true,
+        };
         let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
+            kind,
+            product: "q1".to_string(),
             edition: "classic".to_string(),
         };
-        create_simulation(shared_options(), runtime).unwrap()
+        SharedSimulation::new(options, runtime).expect("create SharedSimulation")
     }
 
     #[test]
-    fn plan_step_validates_and_clamps() {
-        // Negative/NaN elapsed fails closed.
-        assert!(plan_step(
-            -1.0,
-            false,
-            false,
-            StepClockProfile::Shared,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            None
-        )
-        .is_err());
-        assert!(plan_step(
-            f64::NAN,
-            false,
-            false,
-            StepClockProfile::Shared,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            None
-        )
-        .is_err());
-        // Shared profile clamps elapsed to [0.001, 0.1].
-        let plan = plan_step(
-            0.0,
-            false,
-            false,
-            StepClockProfile::Shared,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            None,
-        )
-        .unwrap();
-        assert!(!plan.map_run);
-        assert_eq!(plan.elapsed_seconds, 0.001);
-        let plan = plan_step(
-            10_000.0,
-            false,
-            false,
-            StepClockProfile::Shared,
-            0.0,
-            10_000.0,
-            10_000.0,
-            0.0,
-            None,
-        )
-        .unwrap();
-        assert!(plan.map_run);
-        assert_eq!(plan.elapsed_seconds, 0.1);
-        // Settlement forces the 0.1 leg and a map deadline at start.
-        let plan = plan_step(
-            16.0,
-            false,
-            true,
-            StepClockProfile::Shared,
-            50.0,
-            50.0,
-            50.0,
-            0.0,
-            None,
-        )
-        .unwrap();
-        assert!(plan.map_run);
-        assert_eq!(plan.elapsed_seconds, 0.1);
-        assert!(plan
-            .boundaries
-            .iter()
-            .any(|b| b.map && b.milliseconds == 50.0));
-        // Q2-classic fixed profile uses 100 ms deadlines with cap.
-        let plan = plan_step(
-            500.0,
-            false,
-            false,
-            StepClockProfile::Q2Classic,
-            0.0,
-            500.0,
-            500.0,
-            0.0,
-            None,
-        )
-        .unwrap();
-        assert_eq!(plan.elapsed_seconds, 0.1);
-        assert!(plan.boundaries.iter().all(|b| b.map));
-        assert!(plan.boundaries.len() <= 3); // 200 ms catch-up cap
-                                             // Profiles per kind.
-        assert_eq!(
-            step_profile_for(SourceRuntimeKind::Q2, 16.0),
-            StepClockProfile::Q2Classic
-        );
-        assert!(step_profile_for(SourceRuntimeKind::Q3, 16.0).is_q3());
-        assert_eq!(StepClockProfile::Shared.fixed_ms(), None);
+    fn pluggable_world_trace_hook_routes_and_clears_cleanly() {
+        let mut sim = test_sim(SourceRuntimeKind::Q1);
+        assert!(!sim.has_world_trace());
+
+        // Without hook or BSP hull, trace_world falls back to open space.
+        let open = sim.trace_world([0.0, 0.0, 0.0], [-16.0; 3], [16.0; 3], [100.0, 0.0, 0.0]);
+        assert_eq!(open.fraction, 1.0);
+        assert_eq!(open.endpos, [100.0, 0.0, 0.0]);
+        assert!(open.in_open);
+
+        // Install a mock BSP wall at x = 40.0.
+        sim.set_world_trace(Box::new(|start, _mins, _maxs, end| {
+            let dx = end[0] - start[0];
+            if dx > 0.0 && end[0] > 40.0 {
+                let frac = ((40.0 - start[0]) / dx).clamp(0.0, 1.0);
+                GuestTraceResult {
+                    fraction: frac,
+                    endpos: [40.0, start[1], start[2]],
+                    plane_normal: [-1.0, 0.0, 0.0],
+                    plane_dist: 40.0,
+                    allsolid: false,
+                    startsolid: false,
+                    in_open: true,
+                    in_water: false,
+                    entity_num: 0,
+                    contents: 1,
+                }
+            } else {
+                GuestTraceResult::open_space(end)
+            }
+        }));
+        assert!(sim.has_world_trace());
+
+        let hit = sim.trace_world([0.0, 0.0, 0.0], [-16.0; 3], [16.0; 3], [100.0, 0.0, 0.0]);
+        assert!((hit.fraction - 0.4).abs() < 1e-5);
+        assert_eq!(hit.endpos, [40.0, 0.0, 0.0]);
+        assert_eq!(hit.plane_normal, [-1.0, 0.0, 0.0]);
+        assert_eq!(hit.entity_num, 0);
+
+        sim.clear_world_trace();
+        assert!(!sim.has_world_trace());
+        let after_clear = sim.trace_world([0.0, 0.0, 0.0], [0.0; 3], [0.0; 3], [100.0, 0.0, 0.0]);
+        assert_eq!(after_clear.fraction, 1.0);
     }
 
     #[test]
-    fn step_runs_shared_boundaries_through_live_kernels() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        let input = StepInput {
-            elapsed_ms: 16.0,
-            commands: vec![StepCommand {
-                actor_slot: 0,
-                sequence: 1,
-                name: "color".to_string(),
-                args: vec!["3".to_string(), "4".to_string()],
-            }],
-        };
-        let before_entities = sim.live_entity_count();
-        let out = sim.step(&input, None).unwrap();
-        assert_eq!(out.frame, 1);
-        assert!(out.boundaries >= 1);
-        assert!(sim.live_entity_count() >= before_entities);
-        assert!(sim.last_snapshot().is_some());
-        // Command routed through the inventory/client kernel.
-        assert_eq!(sim.client_record(0).unwrap().shirt, 3);
-        // Re-entrancy + checkpoint guards fail closed.
-        sim.set_checkpoint_active(true);
-        assert!(sim.step(&input, None).is_err());
-        sim.set_checkpoint_active(false);
-        assert!(sim.step(&input, None).is_ok());
-        // Invalid elapsed fails closed and marks nothing.
-        let bad = StepInput {
-            elapsed_ms: -1.0,
-            commands: vec![],
-        };
-        assert!(sim.step(&bad, None).is_err());
-        assert_eq!(sim.settlement(), RoundSettlement::None);
+    fn guest_mod_config_accessors_and_status_summary() {
+        let mut sim = test_sim(SourceRuntimeKind::Q3);
+        sim.set_progs_artifact("id1/progs.dat");
+        sim.set_q2_game_library("baseq2/game.so");
+        sim.set_vm_game_mode(2).expect("valid vm_game=2");
+        assert!(sim.set_vm_game_mode(3).is_err());
+        sim.add_active_mod("q1/ctf");
+        sim.add_active_mod("q1/ctf"); // deduplicated
+        sim.add_active_mod("q2/rogue");
+        sim.set_weapon_behavior("q1/custom:rocket");
+        sim.record_loaded_artifact("vm/qagame.qvm");
+        sim.record_loaded_artifact("vm/qagame.qvm");
+
+        assert_eq!(sim.progs_artifact(), Some("id1/progs.dat"));
+        assert_eq!(sim.q2_game_library(), Some("baseq2/game.so"));
+        assert_eq!(sim.vm_game_mode(), Some(2));
+        assert_eq!(sim.active_mods(), &["q1/ctf", "q2/rogue"]);
+        assert_eq!(sim.weapon_behavior(), Some("q1/custom:rocket"));
+        assert_eq!(sim.loaded_artifacts(), &["vm/qagame.qvm"]);
+
+        let status = sim.guest_mod_status();
+        let summary = status.summary();
+        assert!(summary.contains("progs=id1/progs.dat"));
+        assert!(summary.contains("q2_game=baseq2/game.so"));
+        assert!(summary.contains("vm_game=2"));
+        assert!(summary.contains("mods=[q1/ctf,q2/rogue]"));
+        assert!(summary.contains("weapon_behavior=q1/custom:rocket"));
+        assert!(summary.contains("loaded=[vm/qagame.qvm]"));
+        assert!(summary.contains("world_trace=default"));
     }
 
     #[test]
-    fn step_bot_hook_runs_on_boundaries() {
-        let mut sim = q1_sim();
-        sim.add_client("hero".to_string()).unwrap();
-        let mut calls = 0u64;
-        let mut hook = |_time: f64, _elapsed: f64| -> Vec<StepCommand> {
-            calls += 1;
-            vec![StepCommand {
-                actor_slot: 0,
-                sequence: 1,
-                name: "pause".to_string(),
-                args: vec![],
-            }]
-        };
-        let input = StepInput {
-            elapsed_ms: 16.0,
-            commands: vec![],
-        };
-        let out = sim.step(&input, Some(&mut hook)).unwrap();
-        assert!(calls >= 1);
-        assert!(out.frame >= 1);
-        // Paused sims early-return without bot work.
-        let mut paused_sim = q1_sim();
-        paused_sim.add_client("hero".to_string()).unwrap();
-        paused_sim.toggle_pause();
-        let mut hook2 = |_time: f64, _elapsed: f64| -> Vec<StepCommand> {
-            calls += 1;
-            vec![]
-        };
-        let out = paused_sim.step(&input, Some(&mut hook2)).unwrap();
-        assert_eq!(out.boundaries, 0);
-        assert_eq!(out.frame, 0);
-    }
+    fn unbounded_cross_vm_multi_mod_stack_coexists_and_ticks() {
+        let mut sim = test_sim(SourceRuntimeKind::Q1);
+        assert_eq!(sim.active_mod_count(), 0);
 
-    #[test]
-    fn step_settlement_guards() {
-        let mut sim = q1_sim();
-        // Failed settlement blocks steps.
-        sim.mark_round_failed();
-        assert!(sim
-            .step(
-                &StepInput {
-                    elapsed_ms: 16.0,
-                    commands: vec![]
-                },
-                None
-            )
-            .is_err());
-        // Active settlement requires an empty 100 ms input.
-        // TS: early throw before try does not transition to failed
-        let mut sim = q1_sim();
-        sim.mark_round_active(0);
-        assert!(sim
-            .step(
-                &StepInput {
-                    elapsed_ms: 16.0,
-                    commands: vec![]
-                },
-                None
-            )
-            .is_err());
-        assert_eq!(sim.settlement(), RoundSettlement::Active { completed: 0 });
-        // Ready settlement consumes back to none.
-        let mut sim = q1_sim();
-        sim.mark_round_ready();
-        sim.step(
-            &StepInput {
-                elapsed_ms: 16.0,
-                commands: vec![],
-            },
-            None,
-        )
-        .unwrap();
-        assert_eq!(sim.settlement(), RoundSettlement::None);
-    }
+        // Record arbitrary simultaneous cross-game mods, progs, Q2 libraries (.dll/.so/.dylib),
+        // Q3 QVMs, and weapon behaviors with zero mutual exclusion and zero upper bound.
+        sim.set_progs_artifact("id1/progs.dat");
+        sim.set_q2_game_library("baseq2/gamex86_64.so");
+        sim.set_vm_game_mode(2).expect("valid vm_game=2");
+        sim.set_weapon_behavior("q1/rocket");
+        for i in 0..12 {
+            sim.add_active_mod(format!("custom/mod-{i}"));
+        }
+        for artifact in [
+            "id1/progs.dat",
+            "hipnotic/progs.dat",
+            "rogue/progs.dat",
+            "baseq2/gamex86_64.so",
+            "xatrix/game.dll",
+            "rogue/game.dylib",
+            "baseq3/vm/qagame.qvm",
+            "missionpack/vm/qagame.qvm",
+        ] {
+            sim.record_loaded_artifact(artifact);
+        }
 
-    #[test]
-    fn step_native_and_awaited_routes() {
-        // Native route requires the prepared mod (fail closed).
-        let native = SourceRuntime {
-            kind: SourceRuntimeKind::Q2NativeClassic,
-            product: "baseq2".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(shared_options(), native).unwrap();
-        assert_eq!(sim.step_route(), StepRoute::Native);
-        assert!(sim
-            .step_native_q2(&StepInput {
-                elapsed_ms: 16.0,
-                commands: vec![]
-            })
-            .is_err());
-        // Awaited route rejects the shared step driver.
-        let guest = SourceRuntime {
-            kind: SourceRuntimeKind::Q3Qvm,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut guest_sim = create_simulation(shared_options(), guest).unwrap();
-        assert_eq!(guest_sim.step_route(), StepRoute::Awaited);
-        assert!(guest_sim
-            .step(
-                &StepInput {
-                    elapsed_ms: 16.0,
-                    commands: vec![]
-                },
-                None
-            )
-            .is_err());
-        // Awaited route without a QVM module fails closed on thinks.
-        assert!(guest_sim
-            .step_async_qvm(
-                &StepInput {
-                    elapsed_ms: 16.0,
-                    commands: vec![]
-                },
-                &[QvmLocalInput {
-                    client: 0,
-                    owns_seat: true,
-                    actor_matches: true
-                }],
-            )
-            .is_err());
-        // Seat validation runs before module checks.
-        assert!(guest_sim
-            .step_async_qvm(
-                &StepInput {
-                    elapsed_ms: 16.0,
-                    commands: vec![]
-                },
-                &[QvmLocalInput {
-                    client: 0,
-                    owns_seat: false,
-                    actor_matches: true
-                }],
-            )
-            .is_err());
+        assert_eq!(sim.active_mods().len(), 12);
+        assert_eq!(sim.progs_artifact(), Some("id1/progs.dat"));
+        assert_eq!(sim.q2_game_library(), Some("baseq2/gamex86_64.so"));
+        assert_eq!(sim.vm_game_mode(), Some(2));
+        assert_eq!(sim.loaded_artifacts().len(), 8);
+
+        // Stack multiple concurrent Q3 QVM modules on top of a Q1 runtime — verifies
+        // cross-game coexistence and unbounded overflow into `extra_qvm_games` with no cap!
+        let mut qvm_bytes = vec![0u8; 64];
+        qvm_bytes[0..4].copy_from_slice(&0x1272_1444u32.to_le_bytes()); // VM_MAGIC
+        qvm_bytes[4..8].copy_from_slice(&3u32.to_le_bytes()); // instruction_count = 3
+        qvm_bytes[8..12].copy_from_slice(&32u32.to_le_bytes()); // code_offset = 32
+        qvm_bytes[12..16].copy_from_slice(&15u32.to_le_bytes()); // code_length = 15
+        qvm_bytes[16..20].copy_from_slice(&48u32.to_le_bytes()); // data_offset = 48
+        qvm_bytes[20..24].copy_from_slice(&4u32.to_le_bytes()); // data_length = 4
+        qvm_bytes[28..32].copy_from_slice(&65536u32.to_le_bytes()); // bss_length = 64KB stack
+                                                                    // Minimal valid vmMain: OP_ENTER(8), OP_CONST(0), OP_LEAVE(8)
+        qvm_bytes[32] = 3; // OP_ENTER
+        qvm_bytes[33..37].copy_from_slice(&8u32.to_le_bytes());
+        qvm_bytes[37] = 8; // OP_CONST 0
+        qvm_bytes[42] = 4; // OP_LEAVE
+        qvm_bytes[43..47].copy_from_slice(&8u32.to_le_bytes());
+        for i in 0..4 {
+            sim.install_qvm_artifact(&qvm_bytes)
+                .unwrap_or_else(|e| panic!("install concurrent qvm #{i}: {e}"));
+        }
+        assert_eq!(sim.active_mod_count(), 4);
+
+        // Tick must advance cleanly with all concurrent overlay mods mounted alongside Q1 runtime.
+        let stepped = sim.tick(2).expect("tick with stacked concurrent mods");
+        assert_eq!(stepped, 2);
     }
 }

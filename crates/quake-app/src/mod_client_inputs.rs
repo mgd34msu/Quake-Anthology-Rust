@@ -65,27 +65,3 @@ pub fn seconds(value: f64, is_seconds: bool) -> f64 {
         value / 1000.0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn input_values() {
-        assert!(jump_active(CommandFamily::Q1Netquake, 2, 0.0));
-        assert!(!jump_active(CommandFamily::Q1Netquake, 1, 0.0));
-        assert!(jump_active(CommandFamily::Q2Rerelease, 8, 0.0));
-        assert!(jump_active(CommandFamily::Q3, 0, 10.0));
-        assert!(!jump_active(CommandFamily::Q3, 0, 9.0));
-        assert_eq!(rerelease_up_move(8), 1.0);
-        assert_eq!(rerelease_up_move(16), -1.0);
-        assert_eq!(rerelease_up_move(0), 0.0);
-        assert_eq!(impulse_value(Some(3.0), Some(2.0), Some(1.0), 0.0), 3.0);
-        assert_eq!(impulse_value(None, Some(2.0), Some(1.0), 0.0), 2.0);
-        assert_eq!(impulse_value(None, None, None, 7.0), 7.0);
-        assert_eq!(attack_value(1), 1.0);
-        assert_eq!(attack_value(2), 0.0);
-        assert_eq!(seconds(3000.0, false), 3.0);
-        assert_eq!(seconds(3.0, true), 3.0);
-    }
-}

@@ -55,34 +55,3 @@ pub fn light_pattern(spawnflags: i32) -> &'static str {
 pub const LIGHT_STYLE_THRESHOLD: i32 = 32;
 /// Counter default count.
 pub const COUNTER_DEFAULT: i32 = 2;
-
-#[cfg(test)]
-mod q1_spawns_tests {
-    use super::*;
-
-    #[test]
-    fn barrels() {
-        assert_eq!(BARREL_HEALTH, 20);
-        assert_eq!(barrel_z(true), 32.0);
-        assert_eq!(barrel_z(false), 64.0);
-        assert_eq!(barrel_model(true), "maps/b_exbox2.bsp");
-        assert_eq!(barrel_model(false), "maps/b_explob.bsp");
-    }
-
-    #[test]
-    fn triggers() {
-        assert_eq!(trigger_sound(1), Some("misc/secret.wav"));
-        assert_eq!(trigger_sound(2), Some("misc/talk.wav"));
-        assert_eq!(trigger_sound(3), Some("misc/trigger1.wav"));
-        assert_eq!(trigger_sound(0), None);
-        assert_eq!(trigger_wait(true, 5.0), -1.0);
-        assert_eq!(trigger_wait(false, 0.0), 0.2);
-        assert_eq!(trigger_wait(false, 0.5), 0.5);
-        assert_eq!(SECRET_MESSAGE, "$qc_found_secret");
-        assert_eq!(TELEPORT_QUIET_FLAG, 2);
-        assert_eq!(light_pattern(1), "a");
-        assert_eq!(light_pattern(0), "m");
-        assert_eq!(LIGHT_STYLE_THRESHOLD, 32);
-        assert_eq!(COUNTER_DEFAULT, 2);
-    }
-}

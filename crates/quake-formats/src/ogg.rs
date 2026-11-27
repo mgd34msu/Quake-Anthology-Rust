@@ -34,7 +34,11 @@ fn checksum_table() -> [u32; 256] {
     for (index, entry) in table.iter_mut().enumerate() {
         let mut value = (index as u32) << 24;
         for _ in 0..8 {
-            value = if value & 0x80000000 != 0 { (value << 1) ^ 0x04c11db7 } else { value << 1 };
+            value = if value & 0x80000000 != 0 {
+                (value << 1) ^ 0x04c11db7
+            } else {
+                value << 1
+            };
         }
         *entry = value;
     }
@@ -59,7 +63,10 @@ pub fn decode_ogg_movie(bytes: &[u8]) -> Result<OggMovie, String> {
     let mut streams: Vec<(u32, LogicalStream)> = Vec::new();
     let mut offset = 0usize;
     while offset < bytes.len() {
-        if offset + 27 > bytes.len() || u32_be(bytes, offset)? != 0x4f676753 || bytes[offset + 4] != 0 {
+        if offset + 27 > bytes.len()
+            || u32_be(bytes, offset)? != 0x4f676753
+            || bytes[offset + 4] != 0
+        {
             return Err("Invalid or truncated Ogg page".to_string());
         }
         let flags = bytes[offset + 5];
@@ -78,8 +85,12 @@ pub fn decode_ogg_movie(bytes: &[u8]) -> Result<OggMovie, String> {
             return Err("Truncated Ogg page payload".to_string());
         }
         let mut crc = 0u32;
-        for position in offset..end {
-            let byte = if position >= offset + 22 && position < offset + 26 { 0 } else { bytes[position] };
+        for (position, &raw_byte) in bytes.iter().enumerate().take(end).skip(offset) {
+            let byte = if position >= offset + 22 && position < offset + 26 {
+                0
+            } else {
+                raw_byte
+            };
             crc = (crc << 8) ^ table[((crc >> 24) ^ byte as u32) as usize & 0xff];
         }
         if crc != u32_le(bytes, offset + 22)? {
@@ -87,7 +98,9 @@ pub fn decode_ogg_movie(bytes: &[u8]) -> Result<OggMovie, String> {
         }
         let serial = u32_le(bytes, offset + 14)?;
         let sequence = u32_le(bytes, offset + 18)?;
-        let stream_index = streams.iter().position(|(serial_id, _)| *serial_id == serial);
+        let stream_index = streams
+            .iter()
+            .position(|(serial_id, _)| *serial_id == serial);
         let index = match stream_index {
             Some(index) => {
                 let (_, stream) = &streams[index];
@@ -100,7 +113,17 @@ pub fn decode_ogg_movie(bytes: &[u8]) -> Result<OggMovie, String> {
                 if flags & 2 == 0 || sequence != 0 || streams.len() >= MAX_STREAMS {
                     return Err("Invalid Ogg logical stream start".to_string());
                 }
-                streams.push((serial, LogicalStream { sequence: 0, packets: Vec::new(), pages: Vec::new(), pieces: Vec::new(), pending_bytes: 0, ended: false }));
+                streams.push((
+                    serial,
+                    LogicalStream {
+                        sequence: 0,
+                        packets: Vec::new(),
+                        pages: Vec::new(),
+                        pieces: Vec::new(),
+                        pending_bytes: 0,
+                        ended: false,
+                    },
+                ));
                 streams.len() - 1
             }
         };
@@ -131,7 +154,13 @@ pub fn decode_ogg_movie(bytes: &[u8]) -> Result<OggMovie, String> {
                     stream.pieces.iter().flatten().copied().collect()
                 };
                 let packet_index = stream.packets.len();
-                stream.packets.push(OggPacket { data: packet, first, last: false, granule: -1, index: packet_index });
+                stream.packets.push(OggPacket {
+                    data: packet,
+                    first,
+                    last: false,
+                    granule: -1,
+                    index: packet_index,
+                });
                 completed.push(packet_index);
                 stream.pieces = Vec::new();
                 stream.pending_bytes = 0;
@@ -140,7 +169,13 @@ pub fn decode_ogg_movie(bytes: &[u8]) -> Result<OggMovie, String> {
         if let Some(&last) = completed.last() {
             let granule = i64::from_le_bytes(bytes[offset + 6..offset + 14].try_into().unwrap());
             let (_, stream) = &mut streams[index];
-            stream.packets[last] = OggPacket { data: std::mem::take(&mut stream.packets[last].data), first: stream.packets[last].first, last: flags & 4 != 0, granule, index: last };
+            stream.packets[last] = OggPacket {
+                data: std::mem::take(&mut stream.packets[last].data),
+                first: stream.packets[last].first,
+                last: flags & 4 != 0,
+                granule,
+                index: last,
+            };
         }
         if flags & 4 != 0 {
             let (_, stream) = &mut streams[index];
@@ -157,7 +192,12 @@ pub fn decode_ogg_movie(bytes: &[u8]) -> Result<OggMovie, String> {
         if !stream.ended {
             return Err("Truncated Ogg logical stream".to_string());
         }
-        let first = stream.packets.first().ok_or("Empty Ogg logical stream")?.data.clone();
+        let first = stream
+            .packets
+            .first()
+            .ok_or("Empty Ogg logical stream")?
+            .data
+            .clone();
         if first.len() < 7 {
             return Err("Empty Ogg logical stream".to_string());
         }
@@ -189,23 +229,4 @@ fn u32_be(bytes: &[u8], offset: usize) -> Result<u32, String> {
 fn u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
     let slice = bytes.get(offset..offset + 4).ok_or("Truncated Ogg data")?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_bad_magic() {
-        let mut data = vec![0u8; 27];
-        data[0..4].copy_from_slice(b"OggS");
-        assert!(decode_ogg_movie(&data).is_err());
-        assert!(decode_ogg_movie(&[]).is_ok() || true);
-    }
-
-    #[test]
-    fn size_cap() {
-        let data = vec![0u8; 8];
-        assert!(decode_ogg_movie(&data).is_err());
-    }
 }

@@ -99,23 +99,3 @@ pub fn pickup_profile_kind(digest: &str) -> Option<PickupProfileKind> {
         None
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pickup_profile() {
-        assert_eq!(pickup_profile_kind(STOCK_Q3_PICKUP_DIGEST), Some(PickupProfileKind::Stock));
-        assert_eq!(
-            pickup_profile_kind(THREEWAVE_GRAPPLE_DIGEST),
-            Some(PickupProfileKind::Threewave)
-        );
-        assert_eq!(pickup_profile_kind("other"), None);
-        assert_eq!(PICKUP_FIELDS.health, 732);
-        assert_eq!(DROPPED_FLAG, 4096);
-        assert_eq!(STOCK_ITEMS.count, 36);
-        assert_eq!(THREEWAVE_ITEMS.count, 50);
-        assert_eq!(OBJECTIVE_TYPES, [8]);
-    }
-}

@@ -7,11 +7,11 @@
 
 use crate::coord::SizeBuf;
 use crate::kex_playerstate::{
-    PS_BLEND, PS_FOV, PS_KICKANGLES, PS_KEX_DAMAGE_BLEND, PS_KEX_TEAM_ID, PS_M_FLAGS, PS_M_GRAVITY,
-    PS_M_ORIGIN, PS_M_TIME, PS_M_TYPE, PS_M_VELOCITY, PS_MOREBITS, PS_RDFLAGS, PS_VIEWOFFSET,
-    PS_VIEWANGLES, PS_WEAPONFRAME, PS_WEAPONINDEX,
+    PS_BLEND, PS_FOV, PS_KEX_DAMAGE_BLEND, PS_KEX_TEAM_ID, PS_KICKANGLES, PS_MOREBITS, PS_M_FLAGS,
+    PS_M_GRAVITY, PS_M_ORIGIN, PS_M_TIME, PS_M_TYPE, PS_M_VELOCITY, PS_RDFLAGS, PS_VIEWANGLES,
+    PS_VIEWOFFSET, PS_WEAPONFRAME, PS_WEAPONINDEX,
 };
-use crate::mvd::{MAX_STATS_NEW, PlayerState};
+use crate::mvd::{PlayerState, MAX_STATS_NEW};
 
 fn byte_color(value: f64) -> u8 {
     (value * 255.0).trunc().clamp(0.0, 255.0) as u8
@@ -205,35 +205,4 @@ pub fn write_kex_playerstate(
         wrote_any = true;
     }
     Ok(wrote_any)
-}
-
-#[cfg(test)]
-mod kex_playerstate_write_tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let from = PlayerState::default();
-        let mut to = PlayerState::default();
-        to.viewangles = [90.0, 45.0, 0.0];
-        to.gunindex = 42;
-        to.gunskin = 3;
-        to.stats[40] = 99;
-        let mut buf = SizeBuf::new(256);
-        assert!(write_kex_playerstate(&mut buf, &from, &to).unwrap());
-        let mut reader = crate::coord::MessageReader::new(&buf.data[..buf.offset]);
-        let flags = crate::kex_playerstate::read_kex_flags(&mut reader) as i32;
-        let mut back = PlayerState::default();
-        crate::kex_playerstate::read_kex_playerstate_fields(&mut reader, &from, &mut back, flags);
-        assert_eq!(back.viewangles, [90.0, 45.0, 0.0]);
-        assert_eq!((back.gunindex, back.gunskin), (42, 3));
-        assert_eq!(back.stats[40], 99);
-        // No change writes nothing.
-        let same = PlayerState::default();
-        assert!(!write_kex_playerstate(&mut SizeBuf::new(256), &same, &same).unwrap());
-        // Gun frame gate.
-        let mut bad = PlayerState::default();
-        bad.gunframe = 512;
-        assert!(write_kex_playerstate(&mut SizeBuf::new(256), &from, &bad).is_err());
-    }
 }

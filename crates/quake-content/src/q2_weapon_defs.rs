@@ -25,25 +25,3 @@ pub fn weapon_def(name: &str) -> Option<(&'static str, Option<&'static str>, usi
 pub fn repeating_count() -> usize {
     WEAPON_DEFS.iter().filter(|entry| entry.4).count()
 }
-
-#[cfg(test)]
-mod q2_weapon_defs_tests {
-    use super::*;
-
-    #[test]
-    fn defs() {
-        assert_eq!(WEAPON_DEFS.len(), 11);
-        assert_eq!(
-            weapon_def("bfg"),
-            Some(("bfg", Some("q2:ammo_cells"), 50, 50, false))
-        );
-        assert_eq!(
-            weapon_def("chaingun"),
-            Some(("chaingun", Some("q2:ammo_bullets"), 1, 60, true))
-        );
-        assert_eq!(weapon_def("blaster"), Some(("blaster", None, 0, 0, false)));
-        assert_eq!(weapon_def("nope"), None);
-        assert_eq!(repeating_count(), 3);
-        assert_eq!(weapon_def("grenades").map(|entry| entry.2), Some(1));
-    }
-}

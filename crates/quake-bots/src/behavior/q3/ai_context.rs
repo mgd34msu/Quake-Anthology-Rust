@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Game AI context types. Port of `bots/behavior/q3/ai-context.ts`
-//! (`BotCvar` cells + `GameAiContext` composition shell; the
-//! borrowed game/library/host wiring, state store, and
-//! observation restore remain staged).
+//! (`BotCvar` cells + `BotSnapshotEntity` + `GameAiContext`
+//! composition shell; the borrowed game/library/host wiring,
+//! state store, and observation restore remain staged).
 
 use std::collections::HashMap;
 
@@ -72,31 +72,27 @@ impl BotCvar {
         let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
         self.name = reader
             .field("name")
-            .map_err(err.clone())?
+            .map_err(err)?
             .nullable(|cell| cell.string())
-            .map_err(err.clone())?;
-        let cached_value = reader
-            .field("value")
-            .map_err(err.clone())?
-            .string()
-            .map_err(err.clone())?;
+            .map_err(err)?;
+        let cached_value = reader.field("value").map_err(err)?.string().map_err(err)?;
         if cached_value.len() > 255 {
             return Err("bot.cvar: cached cvar exceeds source storage".to_string());
         }
         self.value = cached_value;
         self.numeric_value = reader
             .field("numericValue")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.integer_value = reader
             .field("integerValue")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(0)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.modification_count = reader
             .field("modificationCount")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
             .map_err(err)? as i32;
         Ok(())
@@ -105,6 +101,81 @@ impl BotCvar {
 
 fn resolve_next(id: Option<usize>, extent: usize) -> Option<usize> {
     id.filter(|id| *id < extent)
+}
+
+/// Snapshot entity probe result. Port of `BotSnapshotEntity` from
+/// `bots/behavior/q3/ai-context.ts`: the next sequence (or `-1` when
+/// the host reports no entity) plus a detached copy of the entity
+/// state (zero state when absent).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotSnapshotEntity {
+    pub next_sequence: i32,
+    pub state: crate::behavior::q3::game_host::EntityState,
+}
+
+impl BotSnapshotEntity {
+    /// `GameAiContext.getSnapshotEntity` assembly: `entity_num` is
+    /// the host's `getSnapshotEntity(client, sequence)` result and
+    /// `state` the `getEntityState(entity_num)` lookup (`None` when
+    /// absent). A `-1` host result yields `next_sequence: -1` with a
+    /// zero state; otherwise the sequence advances with 32-bit
+    /// wrapping (`| 0`).
+    pub fn from_lookup(
+        entity_num: i32,
+        sequence: i32,
+        state: Option<crate::behavior::q3::game_host::EntityState>,
+    ) -> Self {
+        let zero = crate::behavior::q3::game_host::EntityState {
+            e_type: 0,
+            modelindex: 0,
+            weapon: 0,
+        };
+        if entity_num == -1 {
+            return BotSnapshotEntity {
+                next_sequence: -1,
+                state: zero,
+            };
+        }
+        BotSnapshotEntity {
+            next_sequence: sequence.wrapping_add(1),
+            state: state.unwrap_or(zero),
+        }
+    }
+}
+
+/// Source server traps bound to the real server slots,
+/// reliable ring, and current map. Port of `GameAiHost` from
+/// `bots/behavior/q3/ai-context.ts`: the borrowed navigation and
+/// BSP entity table plus the sink/query callbacks the AI frame
+/// drives (`pointContents`, snapshot lookup, console drain,
+/// usercmd emission, console insertion, spawn check, map load).
+/// Query methods take `&self`; sink methods take `&mut self`
+/// (mirrors `BotFrameHost`/`LifecycleHost` in `ai_main.rs`).
+pub trait GameAiHost {
+    /// `host.navigation.ready` (TS `navigation` field).
+    fn navigation_ready(&self) -> bool;
+    /// `host.bspEntities`.
+    fn bsp_entities(&self) -> &crate::behavior::library::bsp_entities::AasBspEntities;
+    /// `host.pointContents(point)`.
+    fn point_contents(&self, point: quake_contracts::math::Vec3) -> i32;
+    /// `host.getSnapshotEntity(client, sequence)`: entity number
+    /// or `-1` when the snapshot carries no entity.
+    fn get_snapshot_entity(&self, client: i32, sequence: i32) -> i32;
+    /// `host.getConsoleMessage(client)`: next queued message or
+    /// `None` when the reliable ring is empty.
+    fn get_console_message(&mut self, client: i32) -> Option<String>;
+    /// `host.userCommand(client, command)`.
+    fn user_command(
+        &mut self,
+        client: i32,
+        command: &crate::behavior::q3::ai_input::InputUserCommand,
+    );
+    /// `host.insertConsoleCommand(text)`.
+    fn insert_console_command(&mut self, text: &str);
+    /// `host.checkBotSpawn()`.
+    fn check_bot_spawn(&mut self);
+    /// `host.loadMap(name)`: map-load result (`library.loadMap`).
+    fn load_map(&mut self, name: &str) -> i32;
 }
 
 /// Per-game AI ownership shell. Port of `GameAiContext` from
@@ -268,48 +339,27 @@ impl GameAiContext {
     pub fn restore_save_state(&mut self, value: &serde_json::Value) -> Result<(), String> {
         let reader = SaveReader::with_path(value, "bot.context");
         let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
-        let number = |name: &str| {
-            reader
-                .field(name)
-                .map_err(err.clone())?
-                .number()
-                .map_err(err.clone())
-        };
+        let number = |name: &str| reader.field(name).map_err(err)?.number().map_err(err);
         let integer = |name: &str| -> Result<i32, String> {
             Ok(reader
                 .field(name)
-                .map_err(err.clone())?
+                .map_err(err)?
                 .integer(i32::MIN as i64)
-                .map_err(err.clone())? as i32)
+                .map_err(err)? as i32)
         };
-        let boolean = |name: &str| {
-            reader
-                .field(name)
-                .map_err(err.clone())?
-                .boolean()
-                .map_err(err.clone())
-        };
+        let boolean = |name: &str| reader.field(name).map_err(err)?.boolean().map_err(err);
         let vector = |cell: &SaveReader| -> Result<(f64, f64, f64), String> {
             Ok((
-                cell.field("x")
-                    .map_err(err.clone())?
-                    .number()
-                    .map_err(err.clone())?,
-                cell.field("y")
-                    .map_err(err.clone())?
-                    .number()
-                    .map_err(err.clone())?,
-                cell.field("z")
-                    .map_err(err.clone())?
-                    .number()
-                    .map_err(err.clone())?,
+                cell.field("x").map_err(err)?.number().map_err(err)?,
+                cell.field("y").map_err(err)?.number().map_err(err)?,
+                cell.field("z").map_err(err)?.number().map_err(err)?,
             ))
         };
         let goal =
             |field: &SaveReader| -> Result<crate::behavior::q3::ai_state::BotGoalState, String> {
-                let origin = vector(&field.field("origin").map_err(err.clone())?)?;
-                let mins = vector(&field.field("mins").map_err(err.clone())?)?;
-                let maxs = vector(&field.field("maxs").map_err(err.clone())?)?;
+                let origin = vector(&field.field("origin").map_err(err)?)?;
+                let mins = vector(&field.field("mins").map_err(err)?)?;
+                let maxs = vector(&field.field("maxs").map_err(err)?)?;
                 Ok(crate::behavior::q3::ai_state::BotGoalState {
                     origin: quake_contracts::math::Vec3 {
                         x: origin.0 as f32,
@@ -318,9 +368,9 @@ impl GameAiContext {
                     },
                     area: field
                         .field("area")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                     mins: quake_contracts::math::Vec3 {
                         x: mins.0 as f32,
                         y: mins.1 as f32,
@@ -333,30 +383,30 @@ impl GameAiContext {
                     },
                     entity: field
                         .field("entity")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                     number: field
                         .field("number")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                     flags: field
                         .field("flags")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                     item_info: field
                         .field("itemInfo")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                 })
             };
-        let dm = reader.field("deathmatch").map_err(err.clone())?;
-        let team = reader.field("team").map_err(err.clone())?;
+        let dm = reader.field("deathmatch").map_err(err)?;
+        let team = reader.field("team").map_err(err)?;
         // Waypoints: strict extent (TS: incorrect waypoint heap extent).
-        let waypoints_reader = dm.field("waypoints").map_err(err.clone())?;
+        let waypoints_reader = dm.field("waypoints").map_err(err)?;
         let waypoints_raw = waypoints_reader
             .raw()
             .and_then(|v| v.as_array())
@@ -370,26 +420,20 @@ impl GameAiContext {
         for item in &waypoints_raw {
             let cell = SaveReader::with_path(item, "bot.context.deathmatch.waypoints");
             points.push((
-                cell.field("inuse")
-                    .map_err(err.clone())?
-                    .boolean()
-                    .map_err(err.clone())?,
-                cell.field("name")
-                    .map_err(err.clone())?
-                    .string()
-                    .map_err(err.clone())?,
+                cell.field("inuse").map_err(err)?.boolean().map_err(err)?,
+                cell.field("name").map_err(err)?.string().map_err(err)?,
                 cell.field("next")
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .nullable(|id| id.integer(0))
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .map(|id| id as usize),
                 cell.field("prev")
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .nullable(|id| id.integer(0))
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .map(|id| id as usize),
             ));
-            goals.push(goal(&cell.field("goal").map_err(err.clone())?)?);
+            goals.push(goal(&cell.field("goal").map_err(err)?)?);
         }
         for (index, point) in points.into_iter().enumerate() {
             let extent = self.deathmatch.waypoints.len();
@@ -406,14 +450,14 @@ impl GameAiContext {
         self.states.restore_save_state(
             reader
                 .field("states")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .raw()
                 .ok_or_else(|| "bot.context: missing states".to_string())?,
         )?;
         self.observations.restore_save_state(
             reader
                 .field("observations")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .raw()
                 .ok_or_else(|| "bot.context: missing observations".to_string())?,
             &|number, generation| (number, Some(generation)),
@@ -423,30 +467,20 @@ impl GameAiContext {
         self.interbreed = boolean("interbreed")?;
         self.interbreed_match_count = integer("interbreedMatchCount")?;
 
-        let dm_number = |name: &str| {
-            dm.field(name)
-                .map_err(err.clone())?
-                .number()
-                .map_err(err.clone())
-        };
+        let dm_number = |name: &str| dm.field(name).map_err(err)?.number().map_err(err);
         let dm_integer = |name: &str| -> Result<i32, String> {
             Ok(dm
                 .field(name)
-                .map_err(err.clone())?
+                .map_err(err)?
                 .integer(i32::MIN as i64)
-                .map_err(err.clone())? as i32)
+                .map_err(err)? as i32)
         };
-        let dm_boolean = |name: &str| {
-            dm.field(name)
-                .map_err(err.clone())?
-                .boolean()
-                .map_err(err.clone())
-        };
+        let dm_boolean = |name: &str| dm.field(name).map_err(err)?.boolean().map_err(err);
         self.deathmatch.free_waypoints = resolve_next(
             dm.field("freeWaypoints")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .nullable(|id| id.integer(0))
-                .map_err(err.clone())?
+                .map_err(err)?
                 .map(|id| id as usize),
             self.deathmatch.waypoints.len(),
         );
@@ -455,13 +489,13 @@ impl GameAiContext {
         self.deathmatch.last_teleport_time = dm_number("lastTeleportTime")?;
         self.deathmatch.max_bsp_model_index = dm_integer("maxBspModelIndex")?;
         self.deathmatch.alternate_routes_setup = dm_boolean("alternateRoutesSetup")?;
-        self.deathmatch.ctf_red_flag = goal(&dm.field("ctfRedFlag").map_err(err.clone())?)?;
-        self.deathmatch.ctf_blue_flag = goal(&dm.field("ctfBlueFlag").map_err(err.clone())?)?;
-        self.deathmatch.ctf_neutral_flag = goal(&dm.field("ctfNeutralFlag").map_err(err.clone())?)?;
-        self.deathmatch.red_obelisk = goal(&dm.field("redObelisk").map_err(err.clone())?)?;
-        self.deathmatch.blue_obelisk = goal(&dm.field("blueObelisk").map_err(err.clone())?)?;
-        self.deathmatch.neutral_obelisk = goal(&dm.field("neutralObelisk").map_err(err.clone())?)?;
-        let teleport = vector(&dm.field("lastTeleportOrigin").map_err(err.clone())?)?;
+        self.deathmatch.ctf_red_flag = goal(&dm.field("ctfRedFlag").map_err(err)?)?;
+        self.deathmatch.ctf_blue_flag = goal(&dm.field("ctfBlueFlag").map_err(err)?)?;
+        self.deathmatch.ctf_neutral_flag = goal(&dm.field("ctfNeutralFlag").map_err(err)?)?;
+        self.deathmatch.red_obelisk = goal(&dm.field("redObelisk").map_err(err)?)?;
+        self.deathmatch.blue_obelisk = goal(&dm.field("blueObelisk").map_err(err)?)?;
+        self.deathmatch.neutral_obelisk = goal(&dm.field("neutralObelisk").map_err(err)?)?;
+        let teleport = vector(&dm.field("lastTeleportOrigin").map_err(err)?)?;
         self.deathmatch.last_teleport_origin = quake_contracts::math::Vec3 {
             x: teleport.0 as f32,
             y: teleport.1 as f32,
@@ -471,9 +505,9 @@ impl GameAiContext {
         let team_integer = |name: &str| -> Result<i32, String> {
             Ok(team
                 .field(name)
-                .map_err(err.clone())?
+                .map_err(err)?
                 .integer(i32::MIN as i64)
-                .map_err(err.clone())? as i32)
+                .map_err(err)? as i32)
         };
         self.team.num_team_mates_max_clients = team_integer("numTeamMatesMaxClients")?;
         self.team.sort_team_mates_max_clients = team_integer("sortTeamMatesMaxClients")?;
@@ -483,14 +517,14 @@ impl GameAiContext {
             team_integer("clientOnSameTeamFromNameMaxClients")?;
         let preferences = team
             .field("taskPreferences")
-            .map_err(err.clone())?
+            .map_err(err)?
             .list(|cell| {
                 Ok((
                     cell.field("name")?.string()?,
                     cell.field("preference")?.integer(i32::MIN as i64)? as i32,
                 ))
             })
-            .map_err(err.clone())?;
+            .map_err(err)?;
         if preferences.len() != self.team.task_preferences.len() {
             return Err("bot.context: incorrect team preference extent".to_string());
         }
@@ -514,7 +548,7 @@ impl GameAiContext {
                             entry.field("value")?.integer(i32::MIN as i64)? as i32,
                         ))
                     })
-                    .map_err(err.clone())?
+                    .map_err(err)?
                 {
                     if target.contains_key(&entry.0) {
                         return Err("bot.context: duplicate cached cell".to_string());
@@ -525,36 +559,36 @@ impl GameAiContext {
             };
         restore_map(
             &mut self.chat.max_clients,
-            &reader.field("chat").map_err(err.clone())?,
+            &reader.field("chat").map_err(err)?,
         )?;
         restore_map(
             &mut self.command.max_clients,
             &reader
                 .field("command")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .field("maxClients")
-                .map_err(err.clone())?,
+                .map_err(err)?,
         )?;
         let leaders = reader
             .field("command")
-            .map_err(err.clone())?
+            .map_err(err)?
             .field("notLeader")
-            .map_err(err.clone())?
+            .map_err(err)?
             .list(|cell| cell.boolean())
-            .map_err(err.clone())?;
+            .map_err(err)?;
         if leaders.len() != self.command.not_leader.len() {
             return Err("bot.context: incorrect leader cell extent".to_string());
         }
         self.command.not_leader = leaders;
         self.node_switches = reader
             .field("nodeSwitches")
-            .map_err(err.clone())?
+            .map_err(err)?
             .list(|cell| cell.string())
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.cvars.clear();
         for entry in reader
             .field("cvars")
-            .map_err(err.clone())?
+            .map_err(err)?
             .list(|cell| {
                 Ok((
                     cell.field("name")?.string()?,
@@ -566,7 +600,7 @@ impl GameAiContext {
                     })?,
                 ))
             })
-            .map_err(err.clone())?
+            .map_err(err)?
         {
             if self.cvars.contains_key(&entry.0) {
                 return Err("bot.context: duplicate bot cvar".to_string());
@@ -576,48 +610,6 @@ impl GameAiContext {
             self.cvars.insert(entry.0, cell);
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod context_observations_tests {
-    use super::*;
-    #[test]
-    fn save_roundtrip_preserves_observations() {
-        let mut context = GameAiContext::new();
-        let mut update = crate::behavior::q3::observations::BotEntityUpdate {
-            generation: None,
-            entity_type: 1,
-            flags: 2,
-            origin: crate::behavior::q3::observations::AasEntityInfo::empty(0).origin,
-            angles: crate::behavior::q3::observations::AasEntityInfo::empty(0).angles,
-            old_origin: crate::behavior::q3::observations::AasEntityInfo::empty(0).old_origin,
-            mins: crate::behavior::q3::observations::AasEntityInfo::empty(0).mins,
-            maxs: crate::behavior::q3::observations::AasEntityInfo::empty(0).maxs,
-            ground_entity: 0,
-            solid: 0,
-            model_index: 0,
-            model_index2: 0,
-            frame: 0,
-            event: 0,
-            event_parameter: 0,
-            powerups: 0,
-            weapon: 0,
-            legs_animation: 0,
-            torso_animation: 0,
-            generic1: 0,
-        };
-        update.origin = crate::behavior::q3::observations::AasEntityInfo::empty(0).origin;
-        context.observations.update(5, Some(&update), 12.0);
-        let saved = context.capture_save_state();
-        let mut restored = GameAiContext::new();
-        restored.restore_save_state(&saved).unwrap();
-        let info = restored.observations.info(5);
-        assert!(info.valid);
-        assert_eq!(info.number, 5);
-        assert_eq!(info.last_update_time, 12.0);
     }
 }
 

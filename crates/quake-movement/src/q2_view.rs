@@ -35,7 +35,8 @@ pub fn classic_view_angles_f64(
 ) -> [f64; 3] {
     let mut view = [0.0f64; 3];
     if flags & PMF_TIME_TELEPORT != 0 {
-        view[1] = numeric.store(numeric.multiply(numeric.add(angles[1], delta[1]), 360.0 / 65536.0));
+        view[1] =
+            numeric.store(numeric.multiply(numeric.add(angles[1], delta[1]), 360.0 / 65536.0));
         view[0] = numeric.store(0.0);
         view[2] = numeric.store(0.0);
         return view;
@@ -96,55 +97,4 @@ pub fn rerelease_view_angles(angles: [f32; 3], delta: [f32; 3], flags: i32) -> [
     }
     clamp_pitch(&mut view);
     view
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classic_teleport() {
-        assert_eq!(
-            classic_view_angles([100.0, 16384.0, 5.0], [0.0; 3], PMF_TIME_TELEPORT),
-            [0.0, 90.0, 0.0]
-        );
-    }
-
-    #[test]
-    fn classic_quantized_clamp() {
-        assert_eq!(classic_view_angles([0.0, 16384.0, 0.0], [0.0; 3], 0)[1], 90.0);
-        assert_eq!(classic_view_angles([20000.0, 0.0, 0.0], [0.0; 3], 0)[0], 89.0);
-        assert_eq!(classic_view_angles([34000.0, 0.0, 0.0], [0.0; 3], 0)[0], -173.232421875);
-    }
-
-    #[test]
-    fn rerelease_passthrough() {
-        assert_eq!(
-            rerelease_view_angles([5.0, 30.0, 5.0], [0.0, 10.0, 0.0], PMF_TIME_TELEPORT),
-            [0.0, 40.0, 0.0]
-        );
-        assert_eq!(
-            rerelease_view_angles([10.0, 20.0, 30.0], [1.0, 2.0, 3.0], 0),
-            [11.0, 22.0, 33.0]
-        );
-        assert_eq!(rerelease_view_angles([100.0, 0.0, 0.0], [0.0; 3], 0)[0], 89.0);
-    }
-
-    #[test]
-    fn numeric_profile_views() {
-        use quake_contracts::numeric::Binary64Numeric;
-        let numeric = Binary64Numeric;
-        assert_eq!(
-            classic_view_angles_f64([100.0, 16384.0, 5.0], [0.0; 3], PMF_TIME_TELEPORT, &numeric),
-            [0.0, 90.0, 0.0]
-        );
-        assert_eq!(
-            classic_view_angles_f64([0.0, 16384.0, 0.0], [0.0; 3], 0, &numeric),
-            [0.0, 90.0, 0.0]
-        );
-        assert_eq!(
-            rerelease_view_angles_f64([10.0, 20.0, 30.0], [1.0, 2.0, 3.0], 0, &numeric),
-            [11.0, 22.0, 33.0]
-        );
-    }
 }

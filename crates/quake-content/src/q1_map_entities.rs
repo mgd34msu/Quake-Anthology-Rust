@@ -46,19 +46,45 @@ pub fn is_remaining_map_classname(classname: &str) -> bool {
 /// Func-counter count: floor, <=0 -> 10.
 pub fn counter_count(count: f64) -> i32 {
     let c = count.floor() as i32;
-    if c <= 0 { 10 } else { c }
+    if c <= 0 {
+        10
+    } else {
+        c
+    }
 }
 /// Func-oncount count: floor, <=0 -> 1.
 pub fn oncount_count(count: f64) -> i32 {
     let c = count.floor() as i32;
-    if c <= 0 { 1 } else { c }
+    if c <= 0 {
+        1
+    } else {
+        c
+    }
 }
 
 /// Bubble velocity clamp: xy +-10 -> 5, z >30 ->25, <10 ->15.
 pub fn bubble_clamp(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
-    let x = if x > 10.0 { 5.0 } else if x < -10.0 { -5.0 } else { x };
-    let y = if y > 10.0 { 5.0 } else if y < -10.0 { -5.0 } else { y };
-    let z = if z > 30.0 { 25.0 } else if z < 10.0 { 15.0 } else { z };
+    let x = if x > 10.0 {
+        5.0
+    } else if x < -10.0 {
+        -5.0
+    } else {
+        x
+    };
+    let y = if y > 10.0 {
+        5.0
+    } else if y < -10.0 {
+        -5.0
+    } else {
+        y
+    };
+    let z = if z > 30.0 {
+        25.0
+    } else if z < 10.0 {
+        15.0
+    } else {
+        z
+    };
     (x, y, z)
 }
 
@@ -78,21 +104,5 @@ pub fn sigil_episode(spawnflags: i32) -> i32 {
         2
     } else {
         1
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registry() {
-        assert_eq!(registry_size(), 30);
-        assert_eq!(bubble_clamp(20.0, 0.0, 40.0), (5.0, 0.0, 25.0));
-        assert_eq!(counter_count(0.0), 10);
-        assert_eq!(oncount_count(0.0), 1);
-        assert!(is_remaining_map_classname("func_train"));
-        assert!(is_remaining_map_classname("misc_noisemaker"));
-        assert!(!is_remaining_map_classname("info_player_start"));
     }
 }

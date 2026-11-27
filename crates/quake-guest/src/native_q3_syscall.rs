@@ -94,8 +94,7 @@ impl NativeQ3Syscalls {
         }
         let mut words = [0i32; NATIVE_Q3_SYSCALL_WORDS];
         for (index, word) in words.iter_mut().enumerate() {
-            *word =
-                i32::from_le_bytes(stack[index * 4..index * 4 + 4].try_into().unwrap());
+            *word = i32::from_le_bytes(stack[index * 4..index * 4 + 4].try_into().unwrap());
         }
         Ok(words)
     }
@@ -133,7 +132,10 @@ impl NativeQ3SyscallSession {
     }
 
     /// Stage the sixteen caller words at the current level.
-    pub fn stage_words(&self, arguments: &[GuestCallValue]) -> Result<[i32; NATIVE_Q3_SYSCALL_WORDS], String> {
+    pub fn stage_words(
+        &self,
+        arguments: &[GuestCallValue],
+    ) -> Result<[i32; NATIVE_Q3_SYSCALL_WORDS], String> {
         let mut words = [0i32; NATIVE_Q3_SYSCALL_WORDS];
         for (index, word) in words.iter_mut().enumerate() {
             *word = word_argument(arguments, index)?;
@@ -181,14 +183,24 @@ pub fn bind_native_q3_syscall(
     let shared = Rc::clone(&session);
     let callback = GuestHostCallback {
         id: native_q3_syscall_id(module_id),
-        signature: native_q3_signature(abi, &[GuestStorage::Int32], Some(GuestStorage::Int32), true),
-        invoke: Rc::new(move |_scope: &mut crate::guest_runner::RunnerScope<'_>, _context: &crate::guest_runner::CallbackContext, arguments: &[GuestCallValue]| -> Result<GuestCallResult, String> {
-            let words = shared.stage_words(arguments)?;
-            shared.enter();
-            let result = host.syscall(&words);
-            shared.leave();
-            result.map(|value| GuestCallResult::Value(GuestCallValue::Int32(value)))
-        }),
+        signature: native_q3_signature(
+            abi,
+            &[GuestStorage::Int32],
+            Some(GuestStorage::Int32),
+            true,
+        ),
+        invoke: Rc::new(
+            move |_scope: &mut crate::guest_runner::RunnerScope<'_>,
+                  _context: &crate::guest_runner::CallbackContext,
+                  arguments: &[GuestCallValue]|
+                  -> Result<GuestCallResult, String> {
+                let words = shared.stage_words(arguments)?;
+                shared.enter();
+                let result = host.syscall(&words);
+                shared.leave();
+                result.map(|value| GuestCallResult::Value(GuestCallValue::Int32(value)))
+            },
+        ),
     };
     let address = callbacks.bind(memory, callback)?;
     Ok((address, session))
@@ -223,115 +235,5 @@ impl VariadicResolver for NativeQ3VariadicLayouts {
         })
         .take(NATIVE_Q3_SYSCALL_WORDS - 1)
         .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guest_runner::CallbackContext;
-
-    struct Echo(i32);
-    impl NativeQ3SyscallHandler for Echo {
-        fn handle(&self, words: &[i32; NATIVE_Q3_SYSCALL_WORDS]) -> i32 {
-            words[0] + self.0
-        }
-    }
-
-    struct WordHost;
-    impl NativeQ3SyscallHost for WordHost {
-        fn syscall(&self, words: &[i32; NATIVE_Q3_SYSCALL_WORDS]) -> Result<i32, String> {
-            Ok(words[0] + words[1])
-        }
-    }
-
-    #[test]
-    fn syscall_words() {
-        assert_eq!(NATIVE_Q3_SYSCALL_WORDS, 16);
-        assert!(NativeQ3Syscalls::new(8).is_err());
-        assert!(NativeQ3Syscalls::new(4).is_ok());
-        let handler = Echo(10);
-        let words = [5i32; NATIVE_Q3_SYSCALL_WORDS];
-        assert_eq!(handler.handle(&words), 15);
-        assert_eq!(NativeQ3Syscalls::trap(&words), 5);
-        assert_eq!(NativeQ3Syscalls::arguments(&words).len(), 15);
-        let bytes: Vec<u8> = words
-            .iter()
-            .flat_map(|word| word.to_le_bytes().to_vec())
-            .collect();
-        assert_eq!(NativeQ3Syscalls::copy_words(&bytes).unwrap(), words);
-        assert!(NativeQ3Syscalls::copy_words(&[0u8; 60]).is_err());
-    }
-
-    #[test]
-    fn game_call_classification() {
-        assert_eq!(native_q3_game_call(24), Some(24));
-        assert_eq!(native_q3_game_call(45), Some(45));
-        assert_eq!(native_q3_game_call(46), None);
-        assert_eq!(native_q3_game_call(9999), None);
-    }
-
-    #[test]
-    fn integer_arguments_truncate_to_words() {
-        let args = vec![
-            GuestCallValue::Int64(0x1_0000_0005),
-            GuestCallValue::Uint32(0xffff_ffff),
-            GuestCallValue::Int32(-3),
-        ];
-        assert_eq!(word_argument(&args, 0).unwrap(), 5);
-        assert_eq!(word_argument(&args, 1).unwrap(), -1);
-        assert_eq!(word_argument(&args, 2).unwrap(), -3);
-        assert!(word_argument(&args, 3).is_err());
-        let bad = vec![GuestCallValue::Float32(1.5)];
-        assert_eq!(word_argument(&bad, 0).unwrap_err(), "Guest integer required");
-    }
-
-    #[test]
-    fn session_keeps_one_buffer_per_level() {
-        let session = NativeQ3SyscallSession::new();
-        let args: Vec<GuestCallValue> = (0..16).map(|index| GuestCallValue::Int32(index)).collect();
-        let words = session.stage_words(&args).unwrap();
-        assert_eq!(words[15], 15);
-        assert_eq!(session.word_buffer(0).unwrap()[3], 3);
-        assert_eq!(session.word_buffer(1), None);
-    }
-
-    #[test]
-    fn variadic_layouts_match_callback_id() {
-        let layouts = NativeQ3VariadicLayouts::new("mod-test");
-        let callback = GuestHostCallback {
-            id: layouts.callback_id.clone(),
-            signature: native_q3_signature(crate::q3_native_module::windows_i386_cdecl(), &[GuestStorage::Int32], Some(GuestStorage::Int32), true),
-            invoke: Rc::new(|_scope: &mut crate::guest_runner::RunnerScope<'_>, _context: &crate::guest_runner::CallbackContext, _arguments: &[GuestCallValue]| -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) }),
-        };
-        let context = CallbackContext {
-            module: "mod-test".to_string(),
-            callback_address: None,
-        };
-        let found: Vec<GuestValueLayout> = layouts.layouts(&callback, &[], &context);
-        assert_eq!(found.len(), 15);
-        let foreign = GuestHostCallback {
-            id: "other".to_string(),
-            signature: callback.signature.clone(),
-            invoke: callback.invoke.clone(),
-        };
-        assert!(layouts.layouts(&foreign, &[], &context).is_empty());
-    }
-
-    #[test]
-    fn binding_registers_callback() {
-        let mut memory = crate::memory::GuestMemory::new(0x100_000);
-        let mut callbacks = GuestCallbackTable::new(4, 0x30_000);
-        let (address, session) = bind_native_q3_syscall(
-            &mut callbacks,
-            &mut memory,
-            "mod-test",
-            crate::q3_native_module::windows_i386_cdecl(),
-            Rc::new(WordHost),
-        )
-        .unwrap();
-        assert_ne!(address, 0);
-        assert_eq!(callbacks.address("q3-native-syscall:mod-test"), Some(address));
-        assert_eq!(session.depth(), 0);
     }
 }

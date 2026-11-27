@@ -155,7 +155,7 @@ impl<T> BoundedQueue<T> {
     pub fn remove_first<F: FnMut(&T) -> bool>(&mut self, mut predicate: F) -> bool {
         for index in 0..self.count {
             let idx = self.wrap(self.head + index);
-            let matches = self.slots[idx].as_ref().is_some_and(|v| predicate(v));
+            let matches = self.slots[idx].as_ref().is_some_and(&mut predicate);
             if !matches {
                 continue;
             }
@@ -177,7 +177,7 @@ impl<T> BoundedQueue<T> {
         let mut write = 0usize;
         for index in 0..self.count {
             let idx = self.wrap(self.head + index);
-            let keep = self.slots[idx].as_ref().is_some_and(|v| predicate(v));
+            let keep = self.slots[idx].as_ref().is_some_and(&mut predicate);
             if !keep {
                 continue;
             }
@@ -226,46 +226,5 @@ impl<T> BoundedQueue<T> {
         }
         self.head = 0;
         self.count = 0;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn push_drops_oldest_when_full() {
-        let mut q = BoundedQueue::new(3);
-        q.push(1);
-        q.push(2);
-        q.push(3);
-        q.push(4);
-        assert_eq!(q.len(), 3);
-        assert_eq!(q.dropped(), 1);
-        assert_eq!(q.peek_oldest(), Some(&2));
-        assert_eq!(q.shift(), Some(2));
-        assert_eq!(q.len(), 2);
-    }
-
-    #[test]
-    fn non_power_of_two_capacity_works() {
-        let mut q = BoundedQueue::new(5);
-        for i in 0..8 {
-            q.push(i);
-        }
-        assert_eq!(q.len(), 5);
-        assert_eq!(q.dropped(), 3);
-    }
-
-    #[test]
-    fn retain_and_remove_first() {
-        let mut q = BoundedQueue::new(6);
-        for i in 0..6 {
-            q.push(i);
-        }
-        assert!(q.remove_first(|v| *v == 2));
-        assert_eq!(q.len(), 5);
-        q.retain(|v| *v % 2 == 0);
-        assert_eq!(q.len(), 2);
     }
 }

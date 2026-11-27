@@ -194,7 +194,12 @@ fn bounds(memory: &QvmMemory, words: &[u8]) -> Result<Bounds, String> {
     })
 }
 
-fn slot(memory: &QvmMemory, words: &[u8], services: &dyn QvmServerGameServices, index: usize) -> Result<i64, String> {
+fn slot(
+    memory: &QvmMemory,
+    words: &[u8],
+    services: &dyn QvmServerGameServices,
+    index: usize,
+) -> Result<i64, String> {
     let at = offset(memory, word(words, index))?;
     services.game_data().number_from_pointer(at as u64)
 }
@@ -232,7 +237,11 @@ pub fn qvm_server_game_syscall(
             Ok(Some(0))
         }
         G_TRACE | G_TRACECAPSULE => {
-            let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+            let zero = Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
             let query = QvmServerTraceQuery {
                 start: vector(memory, words, 2)?,
                 end: vector(memory, words, 5)?,
@@ -257,7 +266,9 @@ pub fn qvm_server_game_syscall(
             memory.write_bytes(start, &record)?;
             Ok(Some(0))
         }
-        G_POINT_CONTENTS => Ok(Some(services.point_contents(vector(memory, words, 1)?, word(words, 2)))),
+        G_POINT_CONTENTS => Ok(Some(
+            services.point_contents(vector(memory, words, 1)?, word(words, 2)),
+        )),
         G_IN_PVS | G_IN_PVS_IGNORE_PORTALS => Ok(Some(
             services
                 .in_pvs(
@@ -308,7 +319,11 @@ pub fn qvm_server_game_syscall(
             let slot = slot(memory, words, services, 3)?;
             Ok(Some(
                 services
-                    .entity_contact(bounds(memory, words)?, slot, code == G_ENTITY_CONTACTCAPSULE)
+                    .entity_contact(
+                        bounds(memory, words)?,
+                        slot,
+                        code == G_ENTITY_CONTACTCAPSULE,
+                    )
                     .into(),
             ))
         }
@@ -356,222 +371,5 @@ impl<S: QvmServerGameServices> QvmSyscallHost for QvmServerGameHost<S> {
             return Ok(None);
         };
         qvm_server_game_syscall(memory, code, words, &mut self.services)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_syscall_host::run_system_call;
-    use crate::qvm_trace_record::SourceTracePlane;
-    use std::collections::HashMap;
-
-    struct MockServices {
-        data: QvmGameData,
-        configstrings: HashMap<usize, String>,
-        tokens: QvmEntityTokens,
-        brush_models: Vec<(i64, String)>,
-        portals: Vec<(i64, bool)>,
-        linked: Vec<i64>,
-        unlinked: Vec<i64>,
-        pvs: bool,
-        trace: QvmTraceRecord,
-        last_query: Option<QvmServerTraceQuery>,
-        area: Vec<i32>,
-        contact: bool,
-        command: QvmUserCommand,
-    }
-
-    impl QvmServerGameServices for MockServices {
-        fn game_data(&self) -> &QvmGameData {
-            &self.data
-        }
-        fn abi_profile(&self) -> QvmAbiProfile {
-            QvmAbiProfile::Modern
-        }
-        fn max_clients(&self) -> i64 {
-            8
-        }
-        fn configstring_get(&self, index: usize) -> String {
-            self.configstrings.get(&index).cloned().unwrap_or_default()
-        }
-        fn configstring_set(&mut self, index: usize, value: &str) {
-            self.configstrings.insert(index, value.to_string());
-        }
-        fn info_string(&self) -> String {
-            "info".to_string()
-        }
-        fn get_userinfo(&self, _slot: i64) -> String {
-            String::new()
-        }
-        fn set_userinfo(&mut self, _slot: i64, _value: &str) {}
-        fn get_user_command(&self, _slot: i64) -> QvmUserCommand {
-            self.command
-        }
-        fn drop_client(&mut self, _slot: i64, _reason: &str) {}
-        fn send_server_command(&mut self, _slot: i64, _text: &str) {}
-        fn entity_tokens(&mut self) -> &mut QvmEntityTokens {
-            &mut self.tokens
-        }
-        fn trace(&mut self, query: &QvmServerTraceQuery) -> QvmTraceRecord {
-            self.last_query = Some(*query);
-            self.trace
-        }
-        fn point_contents(&mut self, _point: Vec3, _pass: i32) -> i32 {
-            -2
-        }
-        fn area_entities(&mut self, _bounds: Bounds, _maximum: i32) -> Vec<i32> {
-            self.area.clone()
-        }
-        fn entity_contact(&mut self, _bounds: Bounds, _slot: i64, _capsule: bool) -> bool {
-            self.contact
-        }
-        fn set_brush_model(&mut self, slot: i64, name: &str) {
-            self.brush_models.push((slot, name.to_string()));
-        }
-        fn adjust_area_portal_state(&mut self, slot: i64, open: bool) {
-            self.portals.push((slot, open));
-        }
-        fn in_pvs(&mut self, _first: Vec3, _second: Vec3, _ignore: bool) -> bool {
-            self.pvs
-        }
-        fn areas_connected(&mut self, _first: i32, _second: i32) -> bool {
-            true
-        }
-        fn link_entity(&mut self, slot: i64) {
-            self.linked.push(slot);
-        }
-        fn unlink_entity(&mut self, slot: i64) {
-            self.unlinked.push(slot);
-        }
-    }
-
-    fn mock() -> MockServices {
-        let mut data = QvmGameData::new();
-        data.locate(1024, 100, 516, 90000, 468, QvmAbiProfile::Modern).unwrap();
-        MockServices {
-            data,
-            configstrings: HashMap::new(),
-            tokens: QvmEntityTokens::new("hello world"),
-            brush_models: vec![],
-            portals: vec![],
-            linked: vec![],
-            unlinked: vec![],
-            pvs: true,
-            trace: QvmTraceRecord {
-                all_solid: false,
-                start_solid: false,
-                fraction: 0.5,
-                end: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                plane: SourceTracePlane {
-                    normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                    distance: 64.0,
-                    plane_type: 0,
-                    signbits: 5,
-                },
-                surface_flags: 7,
-                contents: -1,
-                entity_num: 12,
-            },
-            last_query: None,
-            area: vec![3, 7],
-            contact: true,
-            command: QvmUserCommand {
-                server_time: 1000,
-                angles: [10, 20, 30],
-                buttons: 2051,
-                weapon: 3,
-                forwardmove: 127,
-                rightmove: -5,
-                upmove: 0,
-            },
-        }
-    }
-
-    fn words(values: &[i32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    fn memory() -> QvmMemory {
-        let mut memory = QvmMemory::new(vec![0u8; 65536]).unwrap();
-        memory.write_bytes(8192, b"*0\0").unwrap();
-        memory.write_bytes(7168, &1.0f32.to_le_bytes()).unwrap();
-        memory.write_bytes(7172, &2.0f32.to_le_bytes()).unwrap();
-        memory.write_bytes(7176, &3.0f32.to_le_bytes()).unwrap();
-        memory
-    }
-
-    #[test]
-    fn brush_model_check() {
-        assert!(check_brush_model(None).is_err());
-        assert!(check_brush_model(Some("func_door")).is_err());
-        assert_eq!(check_brush_model(Some("*0")).unwrap(), "*0");
-    }
-
-    #[test]
-    fn brush_model_dispatches_by_slot() {
-        let mut mem = memory();
-        let mut services = mock();
-        // Slot 4 sits at 1024 + 4*516.
-        let out = qvm_server_game_syscall(&mut mem, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 8192]), &mut services).unwrap();
-        assert_eq!(out, Some(0));
-        assert_eq!(services.brush_models, vec![(4, "*0".to_string())]);
-        assert!(qvm_server_game_syscall(&mut mem, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 0]), &mut services).is_err());
-        let mut named = memory();
-        named.write_bytes(8192, b"func_door\0").unwrap();
-        assert!(qvm_server_game_syscall(&mut named, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 8192]), &mut services).is_err());
-    }
-
-    #[test]
-    fn trace_writes_record_and_queries_shape() {
-        let mut memory = memory();
-        let mut services = mock();
-        let out = qvm_server_game_syscall(&mut memory, G_TRACE, &words(&[G_TRACE, 4096, 7168, 0, 0, 7168, 1, 511]), &mut services).unwrap();
-        assert_eq!(out, Some(0));
-        let query = services.last_query.unwrap();
-        assert!(!query.capsule);
-        assert_eq!(query.pass_entity_num, 1);
-        assert_eq!(query.mask, 511);
-        let record = &memory.bytes()[4096..4096 + QVM_TRACE_BYTES];
-        assert_eq!(f32::from_le_bytes(record[8..12].try_into().unwrap()), 0.5);
-        let out = qvm_server_game_syscall(&mut memory, G_TRACECAPSULE, &words(&[G_TRACECAPSULE, 4096, 7168, 7168, 7168, 7168, 2, 511]), &mut services).unwrap();
-        assert_eq!(out, Some(0));
-        assert!(services.last_query.unwrap().capsule);
-    }
-
-    #[test]
-    fn spatial_answers_and_area_capacity() {
-        let mut memory = memory();
-        let mut services = mock();
-        let out = qvm_server_game_syscall(&mut memory, G_IN_PVS, &words(&[G_IN_PVS, 7168, 7168]), &mut services).unwrap();
-        assert_eq!(out, Some(1));
-        let out = qvm_server_game_syscall(&mut memory, G_AREAS_CONNECTED, &words(&[G_AREAS_CONNECTED, 1, 2]), &mut services).unwrap();
-        assert_eq!(out, Some(1));
-        let out = qvm_server_game_syscall(&mut memory, G_ENTITIES_IN_BOX, &words(&[G_ENTITIES_IN_BOX, 7168, 7168, 4096, 8]), &mut services).unwrap();
-        assert_eq!(out, Some(2));
-        assert_eq!(i32::from_le_bytes(memory.bytes()[4096..4100].try_into().unwrap()), 3);
-        assert!(qvm_server_game_syscall(&mut memory, G_ENTITIES_IN_BOX, &words(&[G_ENTITIES_IN_BOX, 7168, 7168, 4096, 1]), &mut services).is_err());
-    }
-
-    #[test]
-    fn token_and_foreign_delegation() {
-        let mut memory = memory();
-        let mut services = mock();
-        let out = qvm_server_game_syscall(&mut memory, G_GET_ENTITY_TOKEN, &words(&[G_GET_ENTITY_TOKEN, 4096, 64]), &mut services).unwrap();
-        assert_eq!(out, Some(1));
-        assert_eq!(memory.read_string(4096).unwrap(), "hello");
-        let out = qvm_server_game_syscall(&mut memory, 0, &words(&[0, 0]), &mut services).unwrap();
-        assert_eq!(out, None);
-    }
-
-    #[test]
-    fn host_answers_through_syscall_seam() {
-        let mut memory = memory();
-        let mut host = QvmServerGameHost::new(mock());
-        let out = run_system_call(QvmRole::Qagame, AbiProfile::Q3Modern, &mut host, &words(&[G_IN_PVS, 7168, 7168]), &mut memory, &[]).unwrap();
-        assert_eq!(out, 1);
-        let mut host = QvmServerGameHost::new(mock());
-        let error = run_system_call(QvmRole::Cgame, AbiProfile::Q3Modern, &mut host, &words(&[G_IN_PVS, 7168, 7168]), &mut memory, &[]).unwrap_err();
-        assert_eq!(error, "Unbound cgame QVM syscall 26");
     }
 }

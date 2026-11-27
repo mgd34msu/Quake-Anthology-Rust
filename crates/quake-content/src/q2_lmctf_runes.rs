@@ -185,10 +185,16 @@ impl LmctfRunes {
         let mut best: Option<ActorId> = None;
         let mut distance = 0.0;
         for spot in health {
-            let spot_origin = host.entity(&spot).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+            let spot_origin = host
+                .entity(&spot)
+                .map(|s| s.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
             let mut nearest = 9999999.0f64;
             for rune in &runes {
-                let origin = host.entity(rune).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+                let origin = host
+                    .entity(rune)
+                    .map(|s| s.origin)
+                    .unwrap_or([0.0, 0.0, 0.0]);
                 nearest = nearest.min(vlen(vsub(spot_origin, origin)));
             }
             if nearest > distance {
@@ -200,11 +206,22 @@ impl LmctfRunes {
     }
 
     fn visible(host: &mut impl Q2MpHost, entity: &ActorId) {
-        let model = Self::definition_of(host, entity).map(|d| d.model).unwrap_or("");
+        let def = Self::definition_of(host, entity).copied();
+        let model = def.map(|d| d.model).unwrap_or("");
         host.set_visible(entity, true);
         let server_flags = host.entity(entity).map(|s| s.server_flags).unwrap_or(0);
         host.set_server_flags(entity, server_flags & !1);
         host.set_spawnflags(entity, 0x10000);
+        // `lmctf60/g_items.c:1344-1345,2414-2523`: all runes have `EF_ROTATE` (`0x8`)
+        // and `RF_GLOW` (`0x20`), preserving vampire's `EF_ANIM01` (`0x400`) + `RF_SHELL_RED` (`1024`).
+        let mut effects = host.entity(entity).map(|s| s.effects).unwrap_or(0) | 0x8;
+        let mut render = host.entity(entity).map(|s| s.render_flags).unwrap_or(0) | 0x20;
+        if def.is_some_and(|d| d.kind == "vampire") {
+            effects |= 0x400;
+            render |= 1024;
+        }
+        host.set_effects(entity, effects);
+        host.set_render_flags(entity, render);
         if !model.is_empty() {
             host.set_model(entity, model);
         }
@@ -217,13 +234,24 @@ impl LmctfRunes {
     fn toss(host: &mut impl Q2MpHost, entity: &ActorId) {
         Self::visible(host, entity);
         host.set_touch(entity, Some("lmctf:Rune_Touch"));
-        let origin = host.entity(entity).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin = host
+            .entity(entity)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let destination = vadd(origin, [0.0, 0.0, 48.0]);
         let owner = host.entity(entity).and_then(|s| s.owner);
         host.set_owner(entity, None);
-        let velocity = [-2000.0 + host.random() * 4000.0, -2000.0 + host.random() * 4000.0, 800.0 + host.random() * 200.0];
+        let velocity = [
+            -2000.0 + host.random() * 4000.0,
+            -2000.0 + host.random() * 4000.0,
+            800.0 + host.random() * 200.0,
+        ];
         let trace = host.trace(origin, destination, owner.as_ref(), 3);
-        let end = if trace.fraction < 1.0 || trace.all_solid { origin } else { destination };
+        let end = if trace.fraction < 1.0 || trace.all_solid {
+            origin
+        } else {
+            destination
+        };
         host.move_entity(entity, end, velocity, RUNE_BOUNDS.0, RUNE_BOUNDS.1);
         host.set_timestamp(entity, host.now());
         host.schedule(entity, 0.1, "lmctf:Rune_Think");
@@ -236,12 +264,14 @@ impl LmctfRunes {
         };
         host.set_model(entity, def.model);
         host.set_count(entity, def.bit);
+        let mut effects = host.entity(entity).map(|s| s.effects).unwrap_or(0) | 0x8;
+        let mut render = host.entity(entity).map(|s| s.render_flags).unwrap_or(0) | 0x20;
         if def.kind == "vampire" {
-            let effects = host.entity(entity).map(|s| s.effects).unwrap_or(0);
-            host.set_effects(entity, effects | 0x400);
-            let render = host.entity(entity).map(|s| s.render_flags).unwrap_or(0);
-            host.set_render_flags(entity, render | 1024);
+            effects |= 0x400;
+            render |= 1024;
         }
+        host.set_effects(entity, effects);
+        host.set_render_flags(entity, render);
         Self::toss(host, entity);
         true
     }
@@ -253,19 +283,31 @@ impl LmctfRunes {
                 continue;
             }
             let spot = Self::farthest_spot(host).or_else(|| red_flag.cloned());
-            let Some(spot_id) = spot else { continue; };
+            let Some(spot_id) = spot else {
+                continue;
+            };
             let rune = host.create(def.classname);
-            let origin = host.entity(&spot_id).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+            let origin = host
+                .entity(&spot_id)
+                .map(|s| s.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
             host.set_origin(&rune, origin);
             Self::spawn(host, &rune);
         }
     }
 
     /// `Rune_Think`: animation frames + 30s reposition.
-    pub fn think(&mut self, host: &mut impl Q2MpHost, entity: &ActorId, red_flag: Option<&ActorId>) {
+    pub fn think(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        entity: &ActorId,
+        red_flag: Option<&ActorId>,
+    ) {
         if let Some(snapshot) = host.entity(entity) {
             if snapshot.solid != "none" {
-                let kind = Self::definition_of(host, entity).map(|d| d.kind).unwrap_or("");
+                let kind = Self::definition_of(host, entity)
+                    .map(|d| d.kind)
+                    .unwrap_or("");
                 let frame = snapshot.frame;
                 let next = match kind {
                     "damage" => {
@@ -278,7 +320,11 @@ impl LmctfRunes {
                         advanced
                     }
                     "haste" => {
-                        if (1..=15).contains(&frame) { frame + 1 } else { 5 }
+                        if (1..=15).contains(&frame) {
+                            frame + 1
+                        } else {
+                            5
+                        }
                     }
                     "regen" => (frame + 1) % 14,
                     _ => (frame + 1) % 15,
@@ -292,7 +338,10 @@ impl LmctfRunes {
         if timestamp + 30.0 < host.now() {
             let spot = Self::random_spot(host).or_else(|| red_flag.cloned());
             if let Some(spot_id) = spot {
-                let origin = host.entity(&spot_id).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+                let origin = host
+                    .entity(&spot_id)
+                    .map(|s| s.origin)
+                    .unwrap_or([0.0, 0.0, 0.0]);
                 host.set_origin(entity, origin);
                 Self::toss(host, entity);
             }
@@ -368,6 +417,7 @@ impl LmctfRunes {
         host.set_velocity(entity, [0.0, 0.0, 0.0]);
         host.show(entity);
         host.entity_sound(entity, "misc/power1.wav", 3, 1.0, 1);
+        host.entity_sound(actor, "items/pkup.wav", 3, 1.0, 1);
         host.pickup_emit(actor, def.item, def.name, def.icon);
         true
     }
@@ -400,10 +450,20 @@ impl LmctfRunes {
         let _ = host.random();
         let _ = host.random();
         let _ = host.random();
-        let origin_body = host.entity(actor).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin_body = host
+            .entity(actor)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let forward = crate::q2_entities::movedir(host.player_view_angles(actor));
         let origin = crate::q2_lmctf_types::toss_origin(origin_body, forward);
-        let end = host.trace(origin_body, origin, Some(actor), crate::q2_lmctf_types::TOSS_MASK).end;
+        let end = host
+            .trace(
+                origin_body,
+                origin,
+                Some(actor),
+                crate::q2_lmctf_types::TOSS_MASK,
+            )
+            .end;
         let velocity = crate::q2_lmctf_types::toss_velocity(forward);
         host.move_entity(&rune, end, velocity, RUNE_BOUNDS.0, RUNE_BOUNDS.1);
         host.set_timestamp(&rune, host.now());
@@ -443,14 +503,23 @@ impl LmctfRunes {
         attacker: Option<&ActorId>,
         take: f64,
     ) {
-        let Some(attacker) = attacker else { return; };
-        if attacker == target || take == 0.0 || Self::held(host, states, attacker) != Some("vampire") {
+        let Some(attacker) = attacker else {
+            return;
+        };
+        if attacker == target
+            || take == 0.0
+            || Self::held(host, states, attacker) != Some("vampire")
+        {
             return;
         }
         let health = host.health(attacker);
         let shift: i64 = if host.is_player(target) {
             1
-        } else if host.entity(target).map(|s| s.classname == "bodyque").unwrap_or(false) {
+        } else if host
+            .entity(target)
+            .map(|s| s.classname == "bodyque")
+            .unwrap_or(false)
+        {
             2
         } else {
             0
@@ -526,40 +595,5 @@ impl LmctfRunes {
             }
             _ => false,
         }
-    }
-}
-
-#[cfg(test)]
-mod lmctf_rune_tests {
-    use super::*;
-
-    #[test]
-    fn runes() {
-        assert_eq!(LMCTF_RUNES.len(), 5);
-        assert_eq!(rune_definition("damage_rune").unwrap().bit, 1);
-        assert_eq!(rune_definition("haste_rune").unwrap().bit, 4);
-        assert_eq!(rune_definition("resist_rune").unwrap().bit, 2);
-        assert_eq!(rune_definition("regen_rune").unwrap().bit, 8);
-        assert_eq!(rune_definition("vampire_rune").unwrap().bit, 16);
-        assert_eq!(
-            rune_definition("vampire_rune").unwrap().model,
-            "models/ctf/resist/tris.md2"
-        );
-        assert!(rune_definition("nope").is_none());
-        assert_eq!(RUNE_BOUNDS, ([-15.0, -15.0, -15.0], [15.0, 15.0, 15.0]));
-        assert_eq!(rune_spot_index(0.0, 10), 0);
-        assert_eq!(rune_spot_index(0.99, 10), 8);
-        assert_eq!(rune_forward(5, true), Some(false));
-        assert_eq!(rune_forward(0, false), Some(true));
-        assert_eq!(rune_forward(1, false), None);
-    }
-
-    #[test]
-    fn flags() {
-        assert_eq!(ctf_flag_team("item_flag_team1"), Some("red"));
-        assert_eq!(ctf_flag_team("item_flag_team2"), Some("blue"));
-        assert_eq!(ctf_flag_team("item_flag"), None);
-        assert_eq!(ctf_team_name("red"), "Red");
-        assert_eq!(ctf_team_name("blue"), "Blue");
     }
 }

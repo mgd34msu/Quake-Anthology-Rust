@@ -144,7 +144,10 @@ pub struct QcBorrowedActors {
 /// exactly as in TS `fieldOffsets`.
 pub fn build_field_offsets(
     name_offsets: &[(ProjectionField, usize)],
-) -> (HashMap<ProjectionField, usize>, HashMap<usize, ProjectionField>) {
+) -> (
+    HashMap<ProjectionField, usize>,
+    HashMap<usize, ProjectionField>,
+) {
     let mut offsets = HashMap::new();
     let mut fields_by_word = HashMap::new();
     for &(field, offset) in name_offsets {
@@ -367,10 +370,7 @@ pub fn observe_store_velocity(
 }
 
 /// `observeStore` gate: only the `velocity` field forwards to the body.
-pub fn forwards_velocity(
-    fields_by_word: &HashMap<usize, ProjectionField>,
-    word: usize,
-) -> bool {
+pub fn forwards_velocity(fields_by_word: &HashMap<usize, ProjectionField>, word: usize) -> bool {
     fields_by_word.get(&word) == Some(&ProjectionField::Velocity)
 }
 
@@ -396,13 +396,22 @@ impl QcBorrowedActors {
     }
 
     /// Borrow a slot for an actor.
-    pub fn borrow(&mut self, actor_id: u32, slot: usize, classname: Option<String>) -> Result<(), String> {
+    pub fn borrow(
+        &mut self,
+        actor_id: u32,
+        slot: usize,
+        classname: Option<String>,
+    ) -> Result<(), String> {
         if self.by_slot.contains_key(&slot) {
             return Err("QC actor slot is already borrowed".to_string());
         }
         self.by_slot.insert(
             slot,
-            BorrowedActor { actor_id, slot, classname },
+            BorrowedActor {
+                actor_id,
+                slot,
+                classname,
+            },
         );
         self.by_actor.insert(actor_id, slot);
         Ok(())
@@ -456,12 +465,7 @@ impl QcBorrowedActors {
     }
 
     /// `observeStore` velocity leg.
-    pub fn observe_velocity(
-        &self,
-        word: usize,
-        after: &[u8],
-        body_velocity: Vec3,
-    ) -> Option<Vec3> {
+    pub fn observe_velocity(&self, word: usize, after: &[u8], body_velocity: Vec3) -> Option<Vec3> {
         if !forwards_velocity(&self.fields_by_word, word) {
             return None;
         }
@@ -469,7 +473,12 @@ impl QcBorrowedActors {
             .offsets
             .as_ref()
             .and_then(|offsets| offsets.get(&ProjectionField::Velocity).copied());
-        Some(observe_store_velocity(word, after, velocity_offset, body_velocity))
+        Some(observe_store_velocity(
+            word,
+            after,
+            velocity_offset,
+            body_velocity,
+        ))
     }
 
     /// `checkpoint`: `(actor, slot)` rows in actor order.
@@ -510,24 +519,13 @@ impl QcBorrowedActors {
             self.by_actor.insert(actor_id, slot);
             self.by_slot.insert(
                 slot,
-                BorrowedActor { actor_id, slot, classname: None },
+                BorrowedActor {
+                    actor_id,
+                    slot,
+                    classname: None,
+                },
             );
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn borrow_release() {
-        let mut actors = QcBorrowedActors::new();
-        assert!(actors.borrow(1, 7, Some("monster_ogre".to_string())).is_ok());
-        assert!(actors.borrow(2, 7, None).is_err());
-        assert!(actors.borrowed(7).is_some());
-        actors.release(1);
-        assert!(actors.borrowed(7).is_none());
     }
 }

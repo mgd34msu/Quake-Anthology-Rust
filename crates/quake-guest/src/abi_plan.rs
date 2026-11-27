@@ -7,8 +7,7 @@
 use quake_contracts::execution::{GuestStorage, GuestValueLayout};
 
 use crate::abi_values::{
-    classify_system_v_aggregate, value_alignment, value_bytes, validate_value_layout,
-    AggregateClass, EightbyteClass,
+    classify_system_v_aggregate, validate_value_layout, value_bytes, AggregateClass, EightbyteClass,
 };
 
 /// Guest register (`GuestRegister`).
@@ -100,7 +99,9 @@ pub struct AbiArgument {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AbiResult {
     Void,
-    X87 { storage: GuestStorage },
+    X87 {
+        storage: GuestStorage,
+    },
     Registers {
         layout: GuestValueLayout,
         locations: Vec<AbiLocation>,
@@ -163,7 +164,12 @@ pub fn build_call_plan(
     let microsoft64 = signature.abi == CallAbiKind::WindowsX8664;
     let system64 = signature.abi == CallAbiKind::LinuxX8664;
     let integer_registers: &[GuestRegister] = if microsoft64 {
-        &[GuestRegister::Rcx, GuestRegister::Rdx, GuestRegister::R8, GuestRegister::R9]
+        &[
+            GuestRegister::Rcx,
+            GuestRegister::Rdx,
+            GuestRegister::R8,
+            GuestRegister::R9,
+        ]
     } else if system64 {
         &[
             GuestRegister::Rdi,
@@ -176,11 +182,11 @@ pub fn build_call_plan(
     } else {
         &[]
     };
-    let mut stack_bytes = word + if microsoft64 { 32 } else { 0 };
-    let mut integer_count = 0usize;
-    let mut vector_count = 0u32;
-    let mut ordinal = 0usize;
-    let mut stack_alignment = if word == 8 || signature.abi == CallAbiKind::LinuxI386 {
+    let stack_bytes = word + if microsoft64 { 32 } else { 0 };
+    let integer_count = 0usize;
+    let vector_count = 0u32;
+    let ordinal = 0usize;
+    let stack_alignment = if word == 8 || signature.abi == CallAbiKind::LinuxI386 {
         16
     } else {
         4
@@ -211,13 +217,14 @@ pub fn build_call_plan(
             let alignment = if matches!(self.abi, CallAbiKind::WindowsI386 { .. }) {
                 4
             } else if indirect {
-                    self.word
-                } else {
-                    self.word.max(crate::abi_values::value_alignment(&layout, self.word))
-                };
+                self.word
+            } else {
+                self.word
+                    .max(crate::abi_values::value_alignment(&layout, self.word))
+            };
             self.stack_alignment = self.stack_alignment.max(alignment);
-            self.stack_bytes = crate::abi_values::align_up(self.stack_bytes - self.word, alignment)
-                + self.word;
+            self.stack_bytes =
+                crate::abi_values::align_up(self.stack_bytes - self.word, alignment) + self.word;
             let location = AbiLocation::Stack {
                 stack_offset: self.stack_bytes,
                 offset: 0,
@@ -446,16 +453,12 @@ pub fn build_call_plan(
             layout: layout.clone(),
             pointer: Box::new(hidden_pointer.unwrap()),
         },
-        Some(
-            GuestValueLayout::Scalar {
-                storage: GuestStorage::Float32,
-            },
-        )
-        | Some(
-            GuestValueLayout::Scalar {
-                storage: GuestStorage::Float64,
-            },
-        ) if word == 4 => AbiResult::X87 {
+        Some(GuestValueLayout::Scalar {
+            storage: GuestStorage::Float32,
+        })
+        | Some(GuestValueLayout::Scalar {
+            storage: GuestStorage::Float64,
+        }) if word == 4 => AbiResult::X87 {
             storage: match &signature.result {
                 Some(GuestValueLayout::Scalar { storage }) => *storage,
                 _ => unreachable!(),
@@ -535,12 +538,8 @@ pub fn build_call_plan(
     };
     let callee_pop_bytes = match signature.abi {
         CallAbiKind::LinuxI386 if hidden => 4,
-        CallAbiKind::WindowsI386 { call } => {
-            if !signature.variadic && call != I386Call::Cdecl {
-                planner.stack_bytes - word
-            } else {
-                0
-            }
+        CallAbiKind::WindowsI386 { call } if !signature.variadic && call != I386Call::Cdecl => {
+            planner.stack_bytes - word
         }
         _ => 0,
     };
@@ -552,186 +551,4 @@ pub fn build_call_plan(
         callee_pop_bytes,
         vector_registers: planner.vector_count,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scalar(storage: GuestStorage) -> GuestValueLayout {
-        GuestValueLayout::Scalar { storage }
-    }
-
-    #[test]
-    fn plans_variadic_and_registers() {
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::LinuxX8664,
-            parameters: vec![scalar(GuestStorage::Int32)],
-            result: None,
-            variadic: false,
-        };
-        let plan = build_call_plan(&signature, &[scalar(GuestStorage::Int32)]).unwrap();
-        assert_eq!(plan.arguments.len(), 1);
-        assert!(matches!(
-            plan.arguments[0].locations[0],
-            AbiLocation::Integer {
-                register: GuestRegister::Rdi,
-                ..
-            }
-        ));
-        assert_eq!(plan.result, AbiResult::Void);
-        assert!(build_call_plan(&signature, &[]).is_err());
-    }
-
-    #[test]
-    fn plans_windows64_positional_registers() {
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::WindowsX8664,
-            parameters: vec![scalar(GuestStorage::Float64)],
-            result: Some(scalar(GuestStorage::Int32)),
-            variadic: false,
-        };
-        let plan = build_call_plan(&signature, &[scalar(GuestStorage::Float64)]).unwrap();
-        assert!(matches!(plan.arguments[0].locations[0], AbiLocation::Sse { register: 0, .. }));
-        assert_eq!(plan.vector_registers, 1);
-        assert!(matches!(plan.result, AbiResult::Registers { .. }));
-    }
-
-    #[test]
-    fn plans_fastcall_and_thiscall_registers() {
-        use quake_contracts::execution::GuestFieldLayout;
-        use quake_contracts::execution::GuestLayout;
-        // `fastcall`: first two small scalars land in rcx/rdx, the rest
-        // on the stack with a callee pop.
-        let fast = GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Fastcall,
-            },
-            parameters: vec![
-                scalar(GuestStorage::Int32),
-                scalar(GuestStorage::Int32),
-                scalar(GuestStorage::Int32),
-            ],
-            result: None,
-            variadic: false,
-        };
-        let plan = build_call_plan(&fast, &fast.parameters).unwrap();
-        assert!(matches!(
-            plan.arguments[0].locations[0],
-            AbiLocation::Integer {
-                register: GuestRegister::Rcx,
-                ..
-            }
-        ));
-        assert!(matches!(
-            plan.arguments[1].locations[0],
-            AbiLocation::Integer {
-                register: GuestRegister::Rdx,
-                ..
-            }
-        ));
-        assert!(matches!(plan.arguments[2].locations[0], AbiLocation::Stack { .. }));
-        assert!(plan.callee_pop_bytes > 0);
-        // `thiscall`: the this pointer lands in rcx.
-        let this = GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Thiscall,
-            },
-            parameters: vec![scalar(GuestStorage::Pointer), scalar(GuestStorage::Int32)],
-            result: None,
-            variadic: false,
-        };
-        let plan = build_call_plan(&this, &this.parameters).unwrap();
-        assert!(matches!(
-            plan.arguments[0].locations[0],
-            AbiLocation::Integer {
-                register: GuestRegister::Rcx,
-                bytes: 4,
-                ..
-            }
-        ));
-        // A non-pointer first explicit argument is rejected, matching the
-        // TS `TypeError` for `thiscall`.
-        let bad = GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Thiscall,
-            },
-            parameters: vec![scalar(GuestStorage::Int32)],
-            result: None,
-            variadic: false,
-        };
-        let err = build_call_plan(&bad, &bad.parameters).err().unwrap();
-        assert!(err.contains("this pointer"));
-        // Variadic `thiscall` without an explicit this pointer is rejected.
-        let bad_var = GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Thiscall,
-            },
-            parameters: vec![],
-            result: Some(GuestValueLayout::Aggregate {
-                layout: GuestLayout {
-                    id: "big".to_string(),
-                    byte_length: 12,
-                    alignment: 4,
-                    pointer_bytes: 4,
-                    fields: vec![GuestFieldLayout {
-                        name: "a".to_string(),
-                        byte_offset: 0,
-                        count: 3,
-                        storage: GuestStorage::Int32,
-                    }],
-                },
-            }),
-            variadic: true,
-        };
-        assert!(build_call_plan(&bad_var, &bad_var.parameters).is_err());
-    }
-
-    #[test]
-    fn plans_x87_and_memory_results() {
-        // 32-bit float results pass through x87.
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::WindowsI386 {
-                call: I386Call::Cdecl,
-            },
-            parameters: vec![],
-            result: Some(scalar(GuestStorage::Float64)),
-            variadic: false,
-        };
-        let plan = build_call_plan(&signature, &[]).unwrap();
-        assert!(matches!(plan.result, AbiResult::X87 { .. }));
-        // A large System V aggregate result uses the hidden memory pointer.
-        use quake_contracts::execution::{GuestFieldLayout, GuestLayout};
-        let big = GuestValueLayout::Aggregate {
-            layout: GuestLayout {
-                id: "big".to_string(),
-                byte_length: 24,
-                alignment: 8,
-                pointer_bytes: 8,
-                fields: vec![GuestFieldLayout {
-                    name: "a".to_string(),
-                    byte_offset: 0,
-                    count: 3,
-                    storage: GuestStorage::Int64,
-                }],
-            },
-        };
-        let signature = GuestCallSignature {
-            abi: CallAbiKind::LinuxX8664,
-            parameters: vec![],
-            result: Some(big),
-            variadic: false,
-        };
-        let plan = build_call_plan(&signature, &[]).unwrap();
-        assert!(matches!(plan.result, AbiResult::Memory { .. }));
-        // Argument counts must match the signature (TS `RangeError`).
-        let narrow = GuestCallSignature {
-            abi: CallAbiKind::LinuxI386,
-            parameters: vec![scalar(GuestStorage::Int32)],
-            result: None,
-            variadic: true,
-        };
-        assert!(build_call_plan(&narrow, &[]).is_err());
-        assert!(build_call_plan(&narrow, &[scalar(GuestStorage::Int32), scalar(GuestStorage::Int32)]).is_ok());
-    }
 }

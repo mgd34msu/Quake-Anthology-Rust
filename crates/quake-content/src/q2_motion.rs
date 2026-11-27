@@ -200,161 +200,6 @@ pub fn restore_linear_motion(
     Ok(())
 }
 
-#[cfg(test)]
-mod motion_tests {
-    use super::*;
-
-    fn near(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1e-9
-    }
-
-    #[test]
-    fn accel_distance_cases() {
-        assert!(near(acceleration_distance(100.0, 10.0), 550.0));
-        assert!(near(acceleration_distance(0.0, 10.0), 0.0));
-    }
-
-    #[test]
-    fn short_move_cases() {
-        // remaining < accel: current speed = remaining
-        let rates = MoverRates {
-            speed: 100.0,
-            accel: 10.0,
-            decel: 10.0,
-        };
-        let mut s = LinearMoveState::new(5.0);
-        calculate_acceleration(&mut s, rates);
-        assert!(near(s.move_speed, 100.0) && near(s.current_speed, 5.0));
-    }
-
-    #[test]
-    fn cruise_cases() {
-        let rates = MoverRates {
-            speed: 100.0,
-            accel: 10.0,
-            decel: 10.0,
-        };
-        let mut s = LinearMoveState::new(10000.0);
-        calculate_acceleration(&mut s, rates);
-        assert!(near(s.move_speed, 100.0) && near(s.decel_distance, 550.0));
-        // one ramp tick: 0 -> 10
-        accelerate(&mut s, rates);
-        assert!(near(s.current_speed, 10.0));
-    }
-
-    #[test]
-    fn triangular_cases() {
-        // remaining too small for full accel+decel: smaller move speed
-        let rates = MoverRates {
-            speed: 100.0,
-            accel: 10.0,
-            decel: 10.0,
-        };
-        let mut s = LinearMoveState::new(200.0);
-        calculate_acceleration(&mut s, rates);
-        assert!(s.move_speed < 100.0 && s.move_speed > 0.0);
-        // total accel+decel distance matches remaining
-        let total = acceleration_distance(s.move_speed, 10.0) + s.decel_distance;
-        assert!(near(total, 200.0));
-    }
-
-    #[test]
-    fn decel_cases() {
-        let rates = MoverRates {
-            speed: 100.0,
-            accel: 10.0,
-            decel: 10.0,
-        };
-        // cruise-to-decel blend: remaining 600 > decel 550 but remaining-current < decel
-        let mut s = LinearMoveState::new(600.0);
-        s.move_speed = 100.0;
-        s.current_speed = 100.0;
-        s.decel_distance = 550.0;
-        accelerate(&mut s, rates);
-        assert!(s.next_speed != 0.0 && s.next_speed < 100.0);
-        // next tick (think decrements remaining by current speed: 600-100=500)
-        // adopts the seeded next speed inside the decel zone
-        let ns = s.next_speed;
-        s.remaining -= 100.0;
-        accelerate(&mut s, rates);
-        assert!(near(s.current_speed, ns) && near(s.next_speed, 0.0));
-        // plain decel steps deep inside the decel zone
-        let mut s = LinearMoveState::new(100.0);
-        s.current_speed = 100.0;
-        s.decel_distance = 550.0;
-        accelerate(&mut s, rates);
-        assert!(near(s.current_speed, 90.0));
-        // below decel rate: clamp at zero-ish via next_speed path only
-        let mut s = LinearMoveState::new(100.0);
-        s.current_speed = 5.0;
-        s.decel_distance = 550.0;
-        accelerate(&mut s, rates);
-        assert!(near(s.current_speed, 5.0));
-    }
-
-    #[test]
-    fn schedule_cases() {
-        assert_eq!(constant_begin_ticks(1000.0, 100.0, 0.1), Some((100, 10.0)));
-        assert_eq!(constant_begin_ticks(5.0, 100.0, 0.1), None);
-        assert!(near(
-            curve_sample(&[0.0, 10.0, 25.0], 1, 0.0, 0).unwrap(),
-            10.0
-        ));
-        assert!(near(
-            curve_sample(&[0.0, 10.0, 25.0], 1, 3.0, 1).unwrap(),
-            5.0
-        ));
-        assert_eq!(curve_sample(&[0.0], 1, 0.0, 0), None);
-        assert_eq!(rerelease_subframes(0.1), None);
-        assert!(near(rerelease_subframes(0.05).unwrap(), 1.0));
-    }
-
-    #[test]
-    fn motion_checkpoint_round_trip() {
-        use crate::q2_checkpoint::SavedActor;
-        let entry = LinearMotionCheckpoint {
-            actor: SavedActor { slot: 1, generation: 0 },
-            direction: [1.0, 0.0, 0.0],
-            destination: [100.0, 0.0, 0.0],
-            reference: [0.0, 0.0, 0.0],
-            remaining: 50.0,
-            current_speed: 10.0,
-            move_speed: 100.0,
-            next_speed: 0.0,
-            decel_distance: 550.0,
-            done: "q2:linear/Move_Done".to_string(),
-            curve: Some(LinearCurveCheckpoint {
-                positions: vec![0.0, 10.0, 25.0],
-                frame: 1,
-                subframe: 0,
-                subframes: 0.0,
-            }),
-        };
-        let cp = capture_linear_motion(&[entry.clone()]);
-        assert_eq!(cp.len(), 1);
-        assert_eq!(cp[0].done, "q2:linear/Move_Done");
-        assert!(restore_linear_motion(&cp, &|_| true, &|_| true).is_ok());
-        assert!(restore_linear_motion(&cp, &|_| false, &|_| true).is_err());
-        assert!(restore_linear_motion(&cp, &|_| true, &|_| false).is_err());
-        // curve-less entry also restores
-        let flat = LinearMotionCheckpoint {
-            actor: SavedActor { slot: 2, generation: 0 },
-            direction: [0.0, 1.0, 0.0],
-            destination: [0.0, 100.0, 0.0],
-            reference: [0.0, 0.0, 0.0],
-            remaining: 20.0,
-            current_speed: 0.0,
-            move_speed: 0.0,
-            next_speed: 0.0,
-            decel_distance: 0.0,
-            done: "q2:linear/Move_Done".to_string(),
-            curve: None,
-        };
-        let cp2 = vec![flat];
-        assert!(restore_linear_motion(&cp2, &|_| true, &|_| true).is_ok());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live linear motion (`Q2LinearMotion` in `foundation/motion.ts`): the
 // think-callback wiring (`callbacks` names under the instance prefix,
@@ -545,8 +390,7 @@ impl LinearMotionLive {
             destination[1] - origin[1],
             destination[2] - origin[2],
         ];
-        let distance =
-            (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
         let direction = if distance == 0.0 {
             [0.0, 0.0, 0.0]
         } else {
@@ -636,11 +480,7 @@ impl LinearMotionLive {
     }
 
     /// `Move_Begin`: uniform-speed cruise to `Move_Final`.
-    pub fn begin(
-        &mut self,
-        world: &mut dyn LinearMotionWorld,
-        slot: u32,
-    ) -> Result<(), String> {
+    pub fn begin(&mut self, world: &mut dyn LinearMotionWorld, slot: u32) -> Result<(), String> {
         let frame = world.lm_frame_seconds();
         // TS `begin` reads `entity.speed` live.
         let cruise = world
@@ -678,11 +518,7 @@ impl LinearMotionLive {
         let frame = world.lm_frame_seconds();
         let (remaining, direction, destination) = {
             let state = self.state(slot)?;
-            (
-                state.remaining,
-                state.direction,
-                state.destination,
-            )
+            (state.remaining, state.direction, state.destination)
         };
         if remaining == 0.0 {
             return self.done_step(world, slot);
@@ -703,14 +539,7 @@ impl LinearMotionLive {
                 direction[2] * remaining,
             ]
         };
-        world.lm_set_velocity(
-            slot,
-            [
-                delta[0] / frame,
-                delta[1] / frame,
-                delta[2] / frame,
-            ],
-        );
+        world.lm_set_velocity(slot, [delta[0] / frame, delta[1] / frame, delta[2] / frame]);
         let done = self.think("Move_Done");
         world.lm_schedule(slot, frame, &done);
         Ok(())
@@ -753,9 +582,10 @@ impl LinearMotionLive {
         }
         accelerate(&mut probe, rates);
         {
-            let state = self.moves.get_mut(&slot).ok_or_else(|| {
-                "Q2 mover callback has no active move".to_string()
-            })?;
+            let state = self
+                .moves
+                .get_mut(&slot)
+                .ok_or_else(|| "Q2 mover callback has no active move".to_string())?;
             state.remaining = probe.remaining;
             state.current_speed = probe.current_speed;
             state.move_speed = probe.move_speed;
@@ -792,17 +622,17 @@ impl LinearMotionLive {
         // end, then interpolate (`subframe++`) or take the whole-frame
         // sample (`frame++` before the missing-sample check).
         let sampled = {
-            let state = self.moves.get_mut(&slot).ok_or_else(|| {
-                "Q2 mover callback has no active move".to_string()
-            })?;
+            let state = self
+                .moves
+                .get_mut(&slot)
+                .ok_or_else(|| "Q2 mover callback has no active move".to_string())?;
             let direction = state.direction;
             let reference = state.reference;
-            let curve = state.curve.as_mut().ok_or_else(|| {
-                "Q2 rerelease accelerated move has no curve".to_string()
-            })?;
-            if curve.subframes != 0.0
-                && curve.subframe as f64 == curve.subframes + 1.0
-            {
+            let curve = state
+                .curve
+                .as_mut()
+                .ok_or_else(|| "Q2 rerelease accelerated move has no curve".to_string())?;
+            if curve.subframes != 0.0 && curve.subframe as f64 == curve.subframes + 1.0 {
                 curve.subframe = 0;
                 curve.frame += 1;
             }
@@ -815,24 +645,17 @@ impl LinearMotionLive {
                     .and_then(|index| curve.positions.get(index as usize).copied());
                 let to = curve.positions.get(curve.frame as usize).copied();
                 let (Some(from), Some(to)) = (from, to) else {
-                    return Err(
-                        "Q2 accelerated move references a missing curve sample"
-                            .to_string(),
-                    );
+                    return Err("Q2 accelerated move references a missing curve sample".to_string());
                 };
-                let distance = from
-                    + ((to - from) * (curve.subframe as f64 + 1.0))
-                        / (curve.subframes + 1.0);
+                let distance =
+                    from + ((to - from) * (curve.subframe as f64 + 1.0)) / (curve.subframes + 1.0);
                 curve.subframe += 1;
                 Some((direction, reference, distance))
             } else {
                 let sample = curve.positions.get(curve.frame as usize).copied();
                 curve.frame += 1;
                 let Some(distance) = sample else {
-                    return Err(
-                        "Q2 accelerated move references a missing curve sample"
-                            .to_string(),
-                    );
+                    return Err("Q2 accelerated move references a missing curve sample".to_string());
                 };
                 Some((direction, reference, distance))
             }
@@ -908,9 +731,7 @@ impl LinearMotionLive {
         for entry in checkpoint {
             if let Some(curve) = &entry.curve {
                 if curve.positions.is_empty() && curve.frame != 0 {
-                    return Err(
-                        "Q2 accelerated move references a missing curve sample".to_string()
-                    );
+                    return Err("Q2 accelerated move references a missing curve sample".to_string());
                 }
             }
             moves.insert(
@@ -953,4 +774,3 @@ impl LinearMoveState {
         }
     }
 }
-

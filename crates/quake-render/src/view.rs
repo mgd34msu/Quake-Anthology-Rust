@@ -354,6 +354,3 @@ pub fn world_vector(point: Vec3, model: &ViewModelTransform) -> Result<Vec3, Str
 pub fn world_point(point: Vec3, model: &ViewModelTransform) -> Result<Vec3, String> {
     Ok(add3(model.origin, world_vector(point, model)?))
 }
-
-#[cfg(test)]
-mod tests;

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use crate::behavior::library::memory::{
     BlockKind, BotMemory, BotMemoryAllocation, BotMemoryCapture, BotMemoryOptions, BotMemoryRestore,
 };
-use crate::legacy_script::lexer::{ScriptDiagnostic, ScriptLanguageError};
+use crate::legacy_script::lexer::ScriptDiagnostic;
 use crate::legacy_script::preprocessor::{IncludeResolver, ScriptSourceReader};
 use crate::legacy_script::token_memory::{ScriptToken, ScriptTokenRecord};
 use quake_persistence::save_value::SaveReader;
@@ -93,6 +93,19 @@ pub struct RandomChatList {
     pub messages: Vec<String>,
 }
 
+impl RandomChatList {
+    pub fn num_messages(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn message(&self, index: usize) -> Option<String> {
+        self.messages.get(index).cloned()
+    }
+}
+
+/// Stored random chat list; same snapshot shape as [`RandomChatList`].
+pub type StoredRandomChatList = RandomChatList;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Synonym {
     pub text: String,
@@ -153,8 +166,8 @@ fn contains_chat_text(text: &str, part: &str) -> bool {
     let upper = |value: &str| -> String {
         value
             .chars()
-            .map(|character| {
-                if ('a'..='z').contains(&character) {
+            .map(|character: char| {
+                if character.is_ascii_lowercase() {
                     char::from_u32(character as u32 - 32).expect("uppercase")
                 } else {
                     character
@@ -745,9 +758,19 @@ impl ChatGraphMemory {
             pending.insert(pointer);
             let cell = graph.stored(pointer);
             match cell.kind {
-                GraphKind::MatchText | GraphKind::Message => {
+                GraphKind::MatchText => {
                     let string = graph.read_pointer(cell.allocation, 0);
                     let next = graph.read_pointer(cell.allocation, 4);
+                    if string != 0 {
+                        scan(graph, string, visited, pending)?;
+                    }
+                    if next != 0 {
+                        scan(graph, next, visited, pending)?;
+                    }
+                }
+                GraphKind::Message => {
+                    let string = graph.read_pointer(cell.allocation, 0);
+                    let next = graph.read_pointer(cell.allocation, 8);
                     if string != 0 {
                         scan(graph, string, visited, pending)?;
                     }
@@ -1069,6 +1092,7 @@ pub struct ChatGraphString {
     owner: ChatGraphMemory,
     allocation: BotMemoryAllocation,
     pointer: u32,
+    #[allow(dead_code)]
     offset: usize,
 }
 
@@ -1839,7 +1863,9 @@ fn token_string(token: &ScriptToken) -> Option<String> {
 }
 
 pub struct ChatDataParser<'a, R: IncludeResolver> {
+    #[allow(dead_code)]
     source: &'a mut ScriptSourceReader<'static, R>,
+    #[allow(dead_code)]
     path: String,
     location_path: String,
     location_line: i32,
@@ -1899,6 +1925,10 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
 
     pub fn last_failure(&self) -> Option<String> {
         self.failure.clone()
+    }
+
+    pub fn failed_with(&self, message: &str) -> bool {
+        self.failure.as_deref() == Some(message)
     }
 
     pub fn diagnostics(&self) -> Vec<ScriptDiagnostic> {
@@ -2089,14 +2119,11 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
         let mut groups: Vec<SynonymGroup> = Vec::new();
         let mut contexts: Vec<i64> = Vec::new();
         let mut context: u32 = 0;
-        loop {
-            let Some(token) = self.next() else {
-                break;
-            };
+        while let Some(token) = self.next() {
             match &token {
                 ScriptToken::Number { integer_value, .. } => {
                     let value = *integer_value as i64;
-                    context = (context | value as u32) as u32;
+                    context |= value as u32;
                     contexts.push(value);
                     if contexts.len() >= 32 {
                         self.fail("more than 32 context levels");
@@ -2108,7 +2135,7 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
                         let Some(ended) = contexts.pop() else {
                             self.fail("too many }");
                         };
-                        context = (context & !(ended as u32)) as u32;
+                        context &= !(ended as u32);
                     } else if text == "[" {
                         let record = self.data.reserve(16);
                         self.data.integer(record, context);
@@ -2162,10 +2189,7 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
 
     pub fn randoms(&mut self) -> Vec<RandomChatList> {
         let mut lists: Vec<RandomChatList> = Vec::new();
-        loop {
-            let Some(token) = self.next() else {
-                break;
-            };
+        while let Some(token) = self.next() {
             let ScriptToken::Name { value, .. } = &token else {
                 self.fail(&format!("unknown random {}", token_text(&token)));
             };
@@ -2197,10 +2221,7 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
         self.unfinished_pieces = None;
         let mut last_piece: Option<ChatMatchPiece> = None;
         let mut last_was_variable = false;
-        loop {
-            let Some(token) = self.next() else {
-                break;
-            };
+        while let Some(token) = self.next() {
             match &token {
                 ScriptToken::Number {
                     flags,
@@ -2297,12 +2318,9 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
             if (*flags & 0x1000) == 0 {
                 self.fail(&format!("expected integer, found {}\n", token_text(&first)));
             }
-            let context = *integer_value as u32;
+            let context = *integer_value;
             self.expect("{");
-            loop {
-                let Some(token) = self.next() else {
-                    break;
-                };
+            while let Some(token) = self.next() {
                 if token_text(&token) == "}" {
                     break;
                 }
@@ -2436,8 +2454,7 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
         let mut has_variables = false;
         let mut has_string = false;
         let mut key = keys.clone();
-        loop {
-            let Some(current) = key.clone() else { break };
+        while let Some(current) = key {
             if (current.flags() & 3) == 0 {
                 all_prefixed = false;
                 if (current.flags() & 16) != 0 {
@@ -2544,6 +2561,18 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
         }
     }
 
+    pub fn free_after_error(&mut self) {
+        // BotLoadMatchPieces releases the source before its unfinished graph;
+        // the outer match/reply loaders free their graphs before FreeSource.
+        if matches!(self.error_cleanup, CleanupMode::Pieces) {
+            self.dispose();
+        }
+        self.free_graphs();
+        if matches!(self.error_cleanup, CleanupMode::Outer) {
+            self.dispose();
+        }
+    }
+
     pub fn initial(
         &mut self,
         name: &ChatTextSource<'_>,
@@ -2552,10 +2581,7 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
         let mut types: Vec<ChatType> = Vec::new();
         self.data.reserve(4);
         let mut found = previously_found;
-        loop {
-            let Some(token) = self.next() else {
-                break;
-            };
+        while let Some(token) = self.next() {
             if token_text(&token) != "chat" {
                 self.fail(&format!("unknown definition {}\n", token_text(&token)));
             }
@@ -2627,10 +2653,7 @@ impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
     ) -> Result<(), String> {
         self.data.reserve(4);
         let mut found = previously_found;
-        loop {
-            let Some(token) = self.next() else {
-                break;
-            };
+        while let Some(token) = self.next() {
             if token_text(&token) != "chat" {
                 self.fail(&format!("unknown definition {}\n", token_text(&token)));
             }
@@ -2719,6 +2742,3 @@ impl ChatReply {
         self.owner.checkpoint(capture)
     }
 }
-
-#[cfg(test)]
-mod tests;

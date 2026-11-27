@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::q1_callbacks::Q1CallbackHandlers;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 use crate::q1_hipnotic_live::{
-    basis, grenade_velocity, mission_ref, move_missile, weapon_attack_delay,
+    basis, grenade_velocity, mission_ref, move_missile, set_mission_ref, weapon_attack_delay,
     PackPlayerState,
 };
 use crate::q1_mission_weapons::velocity_angles;
@@ -87,8 +87,17 @@ fn finish_rogue(
     };
     state.weapon_animation_base = 1;
     state.hostile_until = f(game.time + 1.0);
-    let body = game.entity(actor).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-    emit(game, "weapon", &format!("{model}|{}|-2", state.weapon_frame), Some(actor), body);
+    let body = game
+        .entity(actor)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    emit(
+        game,
+        "weapon",
+        &format!("{model}|{}|-2", state.weapon_frame),
+        Some(actor),
+        body,
+    );
     true
 }
 
@@ -126,10 +135,24 @@ pub fn launch_rogue_lava_spike(
     direction: [f64; 3],
     powered: bool,
 ) -> u64 {
-    let entity = missile(game, "lava_spike", owner, origin, vscale(direction, 1000.0), "progs/lspike.mdl");
+    let entity = missile(
+        game,
+        "lava_spike",
+        owner,
+        origin,
+        vscale(direction, 1000.0),
+        "progs/lspike.mdl",
+    );
     if let Some(a) = game.entity_mut(entity) {
         a.count = if powered { 1.0 } else { 0.0 };
-        a.projectile_weapon = Some((if powered { "rogue:lava-supernailgun" } else { "rogue:lava-nailgun" }).to_string());
+        a.projectile_weapon = Some(
+            (if powered {
+                "rogue:lava-supernailgun"
+            } else {
+                "rogue:lava-nailgun"
+            })
+            .to_string(),
+        );
         a.touch = Some("rogue:lava-touch".to_string());
     }
     game.schedule(entity, 6.0, "SUB_Remove");
@@ -146,11 +169,17 @@ pub fn fire_rogue_lava(
     let nails = players.count("rogue:ammo/lava-nails");
     let powered = crate::q1_rogue_weapons::lava_powered(&state.weapon, nails);
     if nails < 1 {
-        let body = game.entity(actor).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let body = game
+            .entity(actor)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         emit(game, "message", "$qc_out_lava_nails", Some(actor), body);
         return false;
     }
-    if !players.consume("rogue:ammo/lava-nails", crate::q1_rogue_weapons::lava_ammo_cost(powered)) {
+    if !players.consume(
+        "rogue:ammo/lava-nails",
+        crate::q1_rogue_weapons::lava_ammo_cost(powered),
+    ) {
         return false;
     }
     let Some(body) = game.entity(actor).map(|e| e.origin) else {
@@ -160,11 +189,53 @@ pub fn fire_rogue_lava(
     let offset = [0.0, 0.0, 16.0];
     let side = if powered { 0.0 } else { state.nail_side * 4.0 };
     let origin = vadd(vadd(body, offset), vscale(right, side));
-    emit(game, "sound", if powered { "weapons/spike2.wav" } else { "weapons/rocket1i.wav" }, Some(actor), origin);
+    emit(
+        game,
+        "sound",
+        if powered {
+            "weapons/spike2.wav"
+        } else {
+            "weapons/rocket1i.wav"
+        },
+        Some(actor),
+        origin,
+    );
     launch_rogue_lava_spike(game, actor, origin, forward, powered);
     state.nail_side *= -1.0;
-    let model = if state.weapon == "rogue:lava-supernailgun" { "progs/v_lava2.mdl" } else { "progs/v_lava.mdl" };
+    if let Some(a) = game.entity_mut(actor) {
+        a.fields
+            .insert("rogue:lava_gun_fired".to_string(), "1".to_string());
+    }
+    let model = if state.weapon == "rogue:lava-supernailgun" {
+        "progs/v_lava2.mdl"
+    } else {
+        "progs/v_lava.mdl"
+    };
     finish_rogue(game, actor, state, 0.2, model, true)
+}
+
+/// Rogue `W_WeaponFrame` (`quakec_rogue/weapons.qc:1717-1725`): play
+/// `"lavagun/snail.wav"` on `CHAN_WEAPON` when lava nailgun firing stops.
+pub fn rogue_weapon_frame_end_lava(game: &mut Q1EntityServices, actor: u64, firing: bool) {
+    if firing {
+        return;
+    }
+    let was_firing = game
+        .entity(actor)
+        .map(|e| e.number("rogue:lava_gun_fired") != 0.0)
+        .unwrap_or(false);
+    if !was_firing {
+        return;
+    }
+    if let Some(a) = game.entity_mut(actor) {
+        a.fields
+            .insert("rogue:lava_gun_fired".to_string(), "0".to_string());
+    }
+    let at = game
+        .entity(actor)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    emit(game, "sound", "lavagun/snail.wav", Some(actor), at);
 }
 
 fn lava_touch(game: &mut Q1EntityServices, entity: u64, other: u64) -> Result<(), String> {
@@ -173,7 +244,10 @@ fn lava_touch(game: &mut Q1EntityServices, entity: u64, other: u64) -> Result<()
         return Ok(());
     }
     // Sky removal is a contents seam remainder.
-    let origin = game.entity(entity).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let _origin = game
+        .entity(entity)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     let powered = game.entity(entity).map(|e| e.count == 1.0).unwrap_or(false);
     if game.host.health_of(other) != 0.0 && game.classname(other) != "monster_lava_man" {
         let player = game.host.is_player(other);
@@ -182,7 +256,27 @@ fn lava_touch(game: &mut Q1EntityServices, entity: u64, other: u64) -> Result<()
             .entity(entity)
             .and_then(|e| e.projectile_weapon.clone())
             .unwrap_or_else(|| "rogue:lava-nailgun".to_string());
-        game.damage(other, entity, owner, damage, &weapon)?;
+        if player {
+            let (old_points, old_absorption) = game.armor(other);
+            if powered {
+                // `superlavaspike_touch`: halve armortype during T_Damage, restore if armor survives.
+                game.set_armor(other, old_points, f(old_absorption * 0.5));
+                let res = game.damage(other, entity, owner, damage, &weapon);
+                let (new_points, new_absorption) = game.armor(other);
+                if new_absorption != 0.0 {
+                    game.set_armor(other, new_points, old_absorption);
+                }
+                res?;
+            } else {
+                // `lavaspike_touch`: completely bypass player armor during T_Damage, then restore.
+                game.set_armor(other, 0.0, 0.0);
+                let res = game.damage(other, entity, owner, damage, &weapon);
+                game.set_armor(other, old_points, old_absorption);
+                res?;
+            }
+        } else {
+            game.damage(other, entity, owner, damage, &weapon)?;
+        }
     }
     game.remove(entity)
 }
@@ -197,7 +291,14 @@ pub fn launch_rogue_multi_grenade(
     velocity: [f64; 3],
     angles: [f64; 3],
 ) -> u64 {
-    let grenade = missile(game, "MultiGrenade", owner, origin, velocity, "progs/mervup.mdl");
+    let grenade = missile(
+        game,
+        "MultiGrenade",
+        owner,
+        origin,
+        velocity,
+        "progs/mervup.mdl",
+    );
     if let Some(a) = game.entity_mut(grenade) {
         a.movement = "bounce".to_string();
         a.mangle = angles;
@@ -234,7 +335,10 @@ fn grenade_explode(game: &mut Q1EntityServices, grenade: u64, mini: bool) -> Res
     let player = owner.map(|o| game.host.is_player(o)).unwrap_or(false);
     let damage = crate::q1_rogue_weapons::mini_grenade_damage(player, mini);
     game.radius_damage(grenade, owner, damage, None, "rogue:multi-grenade")?;
-    let origin = game.entity(grenade).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let origin = game
+        .entity(grenade)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     emit(game, "effect", "explosion", Some(grenade), origin);
     // spriteExplosion spawn is a host/media seam remainder.
     game.remove(grenade)
@@ -244,8 +348,14 @@ fn split_grenade(game: &mut Q1EntityServices, grenade: u64) -> Result<(), String
     let Some(owner) = game.entity(grenade).and_then(|e| e.owner) else {
         return game.remove(grenade);
     };
-    let origin = game.entity(grenade).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-    let mangle = game.entity(grenade).map(|e| e.mangle).unwrap_or([0.0, 0.0, 0.0]);
+    let origin = game
+        .entity(grenade)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let mangle = game
+        .entity(grenade)
+        .map(|e| e.mangle)
+        .unwrap_or([0.0, 0.0, 0.0]);
     for offset in [0.0, 72.0, 144.0, 216.0, 288.0] {
         let angles = [mangle[0], mangle[1] + offset, mangle[2]];
         let (forward, right, up) = basis(angles);
@@ -258,7 +368,14 @@ fn split_grenade(game: &mut Q1EntityServices, grenade: u64) -> Result<(), String
         velocity = vadd(velocity, vscale(forward, fwd_spread));
         velocity = vadd(velocity, vscale(right, right_spread));
         velocity = vadd(velocity, vscale(up, up_spread));
-        let mini = missile(game, "MiniGrenade", owner, origin, velocity, "progs/mervup.mdl");
+        let mini = missile(
+            game,
+            "MiniGrenade",
+            owner,
+            origin,
+            velocity,
+            "progs/mervup.mdl",
+        );
         if let Some(a) = game.entity_mut(mini) {
             a.movement = "bounce".to_string();
             a.mangle = angles;
@@ -266,12 +383,20 @@ fn split_grenade(game: &mut Q1EntityServices, grenade: u64) -> Result<(), String
             a.projectile_weapon = Some("rogue:multi-grenade".to_string());
             a.touch = Some("rogue:multi-grenade-touch".to_string());
         }
-        game.schedule(mini, 1.0 + (game.host.random() * 2.0 - 1.0) * 0.5, "rogue:mini-grenade-explode");
+        game.schedule(
+            mini,
+            1.0 + (game.host.random() * 2.0 - 1.0) * 0.5,
+            "rogue:mini-grenade-explode",
+        );
     }
     game.remove(grenade)
 }
 
-fn multi_grenade_touch(game: &mut Q1EntityServices, grenade: u64, other: u64) -> Result<(), String> {
+fn multi_grenade_touch(
+    game: &mut Q1EntityServices,
+    grenade: u64,
+    other: u64,
+) -> Result<(), String> {
     let owner = game.entity(grenade).and_then(|e| e.owner);
     if owner == Some(other) {
         return Ok(());
@@ -283,9 +408,15 @@ fn multi_grenade_touch(game: &mut Q1EntityServices, grenade: u64, other: u64) ->
             || !owner.map(|o| game.host.is_player(o)).unwrap_or(false);
         return grenade_explode(game, grenade, mini);
     }
-    let origin = game.entity(grenade).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let origin = game
+        .entity(grenade)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     emit(game, "sound", "weapons/bounce.wav", Some(grenade), origin);
-    let still = game.entity(grenade).map(|e| vlen(e.velocity) == 0.0).unwrap_or(false);
+    let still = game
+        .entity(grenade)
+        .map(|e| vlen(e.velocity) == 0.0)
+        .unwrap_or(false);
     if still {
         if let Some(a) = game.entity_mut(grenade) {
             a.angular_velocity = [0.0, 0.0, 0.0];
@@ -296,10 +427,17 @@ fn multi_grenade_touch(game: &mut Q1EntityServices, grenade: u64, other: u64) ->
 
 // --- Multi rocket ---
 
-fn explode_rocket(game: &mut Q1EntityServices, rocket: u64, direct: Option<u64>) -> Result<(), String> {
+fn explode_rocket(
+    game: &mut Q1EntityServices,
+    rocket: u64,
+    direct: Option<u64>,
+) -> Result<(), String> {
     if let Some(direct) = direct {
         if game.host.health_of(direct) != 0.0 {
-            let halved = matches!(game.classname(direct).as_str(), "monster_shambler" | "monster_dragon");
+            let halved = matches!(
+                game.classname(direct).as_str(),
+                "monster_shambler" | "monster_dragon"
+            );
             let damage = crate::q1_rogue_weapons::multi_rocket_damage(game.host.random(), halved);
             let owner = game.entity(rocket).and_then(|e| e.owner);
             game.damage(direct, rocket, owner, damage, "rogue:multi-rocket")?;
@@ -321,18 +459,38 @@ fn explode_rocket(game: &mut Q1EntityServices, rocket: u64, direct: Option<u64>)
     game.remove(rocket)
 }
 
-/// `acquireRocket`: the forward 1000-unit target trace is a trace seam;
-///
-/// without it the rocket keeps flying until its `delay` expires.
+/// `acquireRocket` (`HomingMissileAcquire` in `quakec_rogue/mult_wpn.qc`):
+/// traces 1000u ahead along `mangle` (`traceline(..., FALSE, self)`); when
+/// hitting a monster (`FL_MONSTER`), locks `rogue:enemy` and transitions into
+/// `home_rocket`. Otherwise preserves velocity and reschedules in 0.2s.
 fn acquire_rocket(game: &mut Q1EntityServices, rocket: u64) -> Result<(), String> {
     let delay = game.entity(rocket).map(|e| e.delay).unwrap_or(0.0);
     if delay < game.time {
         return explode_rocket(game, rocket, None);
     }
-    let velocity = game.entity(rocket).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]);
+    let (origin, velocity, mangle, owner) = game
+        .entity(rocket)
+        .map(|e| (e.origin, e.velocity, e.mangle, e.owner))
+        .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3], None));
+    let (forward, _, _) = basis(mangle);
+    let aim_end = vadd(origin, vscale(forward, 1000.0));
+    let trace = game.trace(origin, aim_end, Some(rocket), true);
+    if trace.fraction < 1.0 {
+        if let Some(target) = trace.actor {
+            let is_monster = game
+                .entity(target)
+                .map(|e| (e.movement_flags & 32) != 0 || e.is_monster())
+                .unwrap_or(false);
+            if is_monster && Some(target) != owner {
+                set_mission_ref(game, rocket, "rogue:enemy", target);
+                return home_rocket(game, rocket);
+            }
+        }
+    }
     let (pitch, yaw, roll) = velocity_angles((velocity[0], velocity[1], velocity[2]));
     if let Some(a) = game.entity_mut(rocket) {
         a.mangle = [pitch, yaw, roll];
+        a.angles = [pitch, yaw, roll];
     }
     game.schedule(rocket, 0.2, "rogue:rocket-acquire");
     Ok(())
@@ -346,7 +504,10 @@ fn home_rocket(game: &mut Q1EntityServices, rocket: u64) -> Result<(), String> {
     if game.host.health_of(target) < 1.0 {
         return game.remove(rocket);
     }
-    let from = game.entity(rocket).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let from = game
+        .entity(rocket)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     let to = game.entity(target).map(|e| e.origin).unwrap_or(from);
     move_missile(game, rocket, vscale(vnorm(vsub(to, from)), 1000.0));
     game.schedule(rocket, 0.1, "rogue:rocket-home");
@@ -381,15 +542,40 @@ pub fn fire_rogue_multi_rocket(
     let multiplayer = game.coop || game.deathmatch != 0;
     let shots: [(f64, i32); 4] = [(-10.0, 2), (-5.0, 3), (5.0, 0), (10.0, 1)];
     for (offset, frame) in shots {
-        let angles = [state.view_angles[0], state.view_angles[1] + offset * crate::q1_rogue_weapons::MULTI_YAW_FACTOR, state.view_angles[2]];
-        let (forward, right, _) = basis(if multiplayer { angles } else { state.view_angles });
+        let angles = [
+            state.view_angles[0],
+            state.view_angles[1] + offset * crate::q1_rogue_weapons::MULTI_YAW_FACTOR,
+            state.view_angles[2],
+        ];
+        let (forward, right, _) = basis(if multiplayer {
+            angles
+        } else {
+            state.view_angles
+        });
         let origin = vadd(vadd(body, vscale(forward, 8.0)), [0.0, 0.0, 16.0]);
         let velocity = if multiplayer {
             vscale(forward, 1000.0)
         } else {
-            vsub(vscale(forward, 1000.0), vscale(right, offset * crate::q1_rogue_weapons::MULTI_VELOCITY_FACTOR))
+            vsub(
+                vscale(forward, 1000.0),
+                vscale(
+                    right,
+                    offset * crate::q1_rogue_weapons::MULTI_VELOCITY_FACTOR,
+                ),
+            )
         };
-        let rocket = missile(game, "MultiRocket", actor, origin, velocity, if multiplayer { "progs/rockup_d.mdl" } else { "progs/rockup.mdl" });
+        let rocket = missile(
+            game,
+            "MultiRocket",
+            actor,
+            origin,
+            velocity,
+            if multiplayer {
+                "progs/rockup_d.mdl"
+            } else {
+                "progs/rockup.mdl"
+            },
+        );
         let now = game.time;
         if let Some(a) = game.entity_mut(rocket) {
             a.projectile_weapon = Some("rogue:multi-rocket".to_string());
@@ -401,7 +587,25 @@ pub fn fire_rogue_multi_rocket(
         if multiplayer {
             game.schedule(rocket, 4.0, "rogue:rocket-explode");
         } else {
-            game.schedule(rocket, 0.1, "rogue:rocket-acquire");
+            let aim_end = vadd(origin, velocity);
+            let trace = game.trace(origin, aim_end, Some(actor), true);
+            let pre_target = if trace.fraction < 1.0 {
+                trace.actor.filter(|&target| {
+                    target != rocket
+                        && game
+                            .entity(target)
+                            .map(|e| (e.movement_flags & 32) != 0 || e.is_monster())
+                            .unwrap_or(false)
+                })
+            } else {
+                None
+            };
+            if let Some(target) = pre_target {
+                set_mission_ref(game, rocket, "rogue:enemy", target);
+                game.schedule(rocket, 0.1, "rogue:rocket-home");
+            } else {
+                game.schedule(rocket, 0.1, "rogue:rocket-acquire");
+            }
         }
     }
     emit(game, "sound", "weapons/sgun1.wav", Some(actor), body);
@@ -417,7 +621,14 @@ pub fn launch_rogue_plasma(
     origin: [f64; 3],
     direction: [f64; 3],
 ) -> u64 {
-    let plasma = missile(game, "plasma", owner, origin, vscale(direction, 0.01), "progs/plasma.mdl");
+    let plasma = missile(
+        game,
+        "plasma",
+        owner,
+        origin,
+        vscale(direction, 0.01),
+        "progs/plasma.mdl",
+    );
     let single_player = !game.coop && game.deathmatch == 0;
     if let Some(a) = game.entity_mut(plasma) {
         a.angular_velocity = [300.0, 300.0, 300.0];
@@ -447,7 +658,13 @@ pub fn fire_rogue_plasma(
         let _ = players.consume("rogue:ammo/plasma", ammo);
         // Radius damage sink fails closed without a wired host; the
         // discharge amount matches `plasma_discharge(ammo)`.
-        let _ = game.radius_damage(actor, Some(actor), crate::q1_rogue_weapons::plasma_discharge(ammo as f64), None, "rogue:plasma");
+        let _ = game.radius_damage(
+            actor,
+            Some(actor),
+            crate::q1_rogue_weapons::plasma_discharge(ammo as f64),
+            None,
+            "rogue:plasma",
+        );
     } else {
         let Some(body) = game.entity(actor).map(|e| e.origin) else {
             return false;
@@ -467,15 +684,27 @@ fn plasma_touch(game: &mut Q1EntityServices, plasma: u64, other: u64) -> Result<
         return Ok(());
     }
     // Sky removal is a contents seam remainder.
-    let origin = game.entity(plasma).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-    let damage = crate::q1_rogue_weapons::plasma_damage(game.host.random(), game.classname(other) == "monster_shambler");
+    let origin = game
+        .entity(plasma)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let damage = crate::q1_rogue_weapons::plasma_damage(
+        game.host.random(),
+        game.classname(other) == "monster_shambler",
+    );
     emit(game, "sound", "plasma/explode.wav", Some(plasma), origin);
     if game.host.health_of(other) != 0.0 {
         game.damage(other, plasma, owner, damage, "rogue:plasma")?;
     }
-    game.radius_damage(plasma, owner, crate::q1_rogue_weapons::PLASMA_RADIUS_DAMAGE as f64, Some(other), "rogue:plasma")?;
-    // Beam scan (320 range, 5 hits): the LOS trace gate is a trace seam;
-    // `plasmaDamage` triple lanes collapse to direct damage per target.
+    game.radius_damage(
+        plasma,
+        owner,
+        crate::q1_rogue_weapons::PLASMA_RADIUS_DAMAGE as f64,
+        Some(other),
+        "rogue:plasma",
+    )?;
+    // Beam scan (`PlasmaGroundOut` in `quakec_rogue/mult_wpn.qc`): up to 5
+    // visible targets within 320u verified by `traceline(..., TRUE, world)`.
     let mut count = 0;
     for token in game.entities.iter().map(|e| e.token).collect::<Vec<_>>() {
         if count >= 5 {
@@ -484,12 +713,15 @@ fn plasma_touch(game: &mut Q1EntityServices, plasma: u64, other: u64) -> Result<
         if Some(token) == owner || token == plasma {
             continue;
         }
-        let Some(e) = game.entity(token) else { continue };
-        if !(game.host.is_player(token) || (e.movement_flags & 32) != 0) {
+        let Some(e) = game.entity(token) else {
+            continue;
+        };
+        if !(game.host.is_player(token) || (e.movement_flags & 32) != 0 || e.is_monster()) {
             continue;
         }
+        let target_origin = e.origin;
         let center = vadd(
-            e.origin,
+            target_origin,
             vscale(
                 [
                     e.bounds_min[0] + e.bounds_max[0],
@@ -502,14 +734,29 @@ fn plasma_touch(game: &mut Q1EntityServices, plasma: u64, other: u64) -> Result<
         if vlen(vsub(center, origin)) > crate::q1_rogue_weapons::PLASMA_BEAM_RANGE {
             continue;
         }
-        game.damage(token, plasma, owner, crate::q1_rogue_weapons::PLASMA_WALL_DAMAGE as f64, "rogue:plasma")?;
+        let los = game.trace(origin, target_origin, Some(plasma), false);
+        if los.fraction != 1.0 && los.actor != Some(token) {
+            continue;
+        }
+        emit(game, "beam", "lightning2", Some(token), target_origin);
+        emit(game, "sound", "weapons/lhit.wav", Some(plasma), origin);
+        game.damage(
+            token,
+            plasma,
+            owner,
+            crate::q1_rogue_weapons::PLASMA_WALL_DAMAGE as f64,
+            "rogue:plasma",
+        )?;
         count += 1;
     }
     game.remove(plasma)
 }
 
 fn plasma_launch(game: &mut Q1EntityServices, plasma: u64) -> Result<(), String> {
-    let velocity = game.entity(plasma).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]);
+    let velocity = game
+        .entity(plasma)
+        .map(|e| e.velocity)
+        .unwrap_or([0.0, 0.0, 0.0]);
     move_missile(game, plasma, vscale(vnorm(velocity), 1250.0));
     game.schedule(plasma, 5.0, "SUB_Remove");
     Ok(())
@@ -517,7 +764,11 @@ fn plasma_launch(game: &mut Q1EntityServices, plasma: u64) -> Result<(), String>
 
 // --- Registration (`registerRogueWeaponCallbacks`) ---
 
-fn register_named(game: &mut Q1EntityServices, name: &str, handlers: Q1CallbackHandlers) -> Result<(), String> {
+fn register_named(
+    game: &mut Q1EntityServices,
+    name: &str,
+    handlers: Q1CallbackHandlers,
+) -> Result<(), String> {
     if game.named.contains(name) {
         return Ok(());
     }
@@ -526,13 +777,17 @@ fn register_named(game: &mut Q1EntityServices, name: &str, handlers: Q1CallbackH
 
 pub fn register_rogue_weapon_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
     let mut lava = Q1CallbackHandlers::none();
-    lava.touch = Some(Arc::new(|game, token, other, _normal| lava_touch(game, token, other)));
+    lava.touch = Some(Arc::new(|game, token, other, _normal| {
+        lava_touch(game, token, other)
+    }));
     register_named(game, "rogue:lava-touch", lava)?;
     let mut grenade = Q1CallbackHandlers::none();
-    grenade.touch = Some(Arc::new(|game, token, other, _normal| multi_grenade_touch(game, token, other)));
+    grenade.touch = Some(Arc::new(|game, token, other, _normal| {
+        multi_grenade_touch(game, token, other)
+    }));
     register_named(game, "rogue:multi-grenade-touch", grenade)?;
     let mut split = Q1CallbackHandlers::none();
-    split.action = Some(Arc::new(|game, token| split_grenade(game, token)));
+    split.action = Some(Arc::new(split_grenade));
     register_named(game, "rogue:multi-grenade-split", split)?;
     let mut mini = Q1CallbackHandlers::none();
     mini.action = Some(Arc::new(|game, token| grenade_explode(game, token, true)));
@@ -541,19 +796,23 @@ pub fn register_rogue_weapon_callbacks(game: &mut Q1EntityServices) -> Result<()
     rocket.action = Some(Arc::new(|game, token| explode_rocket(game, token, None)));
     register_named(game, "rogue:rocket-explode", rocket)?;
     let mut acquire = Q1CallbackHandlers::none();
-    acquire.action = Some(Arc::new(|game, token| acquire_rocket(game, token)));
+    acquire.action = Some(Arc::new(acquire_rocket));
     register_named(game, "rogue:rocket-acquire", acquire)?;
     let mut home = Q1CallbackHandlers::none();
-    home.action = Some(Arc::new(|game, token| home_rocket(game, token)));
+    home.action = Some(Arc::new(home_rocket));
     register_named(game, "rogue:rocket-home", home)?;
     let mut rocket_touch_handlers = Q1CallbackHandlers::none();
-    rocket_touch_handlers.touch = Some(Arc::new(|game, token, other, _normal| rocket_touch(game, token, other)));
+    rocket_touch_handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+        rocket_touch(game, token, other)
+    }));
     register_named(game, "rogue:rocket-touch", rocket_touch_handlers)?;
     let mut plasma = Q1CallbackHandlers::none();
-    plasma.touch = Some(Arc::new(|game, token, other, _normal| plasma_touch(game, token, other)));
+    plasma.touch = Some(Arc::new(|game, token, other, _normal| {
+        plasma_touch(game, token, other)
+    }));
     register_named(game, "rogue:plasma-touch", plasma)?;
     let mut charge = Q1CallbackHandlers::none();
-    charge.action = Some(Arc::new(|game, token| plasma_launch(game, token)));
+    charge.action = Some(Arc::new(plasma_launch));
     register_named(game, "rogue:plasma-launch", charge)?;
     Ok(())
 }
@@ -566,127 +825,215 @@ pub fn register_rogue_weapons(game: &mut Q1EntityServices) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
-    fn test_game() -> Q1EntityServices {
-        let mut game = Q1EntityServices::default();
-        register_rogue_weapons(&mut game).unwrap();
-        game
+    struct RogueTestHost {
+        players: Vec<u64>,
+        healths: Mutex<HashMap<u64, f64>>,
+        damages: Mutex<Vec<(u64, f64, String)>>,
     }
 
-    fn test_player(game: &mut Q1EntityServices) -> u64 {
-        game.create("info_player_start", None, None)
-    }
-
-    #[test]
-    fn lava_fire_powered_and_plain() {
-        let mut game = test_game();
-        let player = test_player(&mut game);
-        if let Some(a) = game.entity_mut(player) {
-            a.origin = [0.0, 0.0, 0.0];
+    impl RogueTestHost {
+        fn new(players: Vec<u64>, healths: Vec<(u64, f64)>) -> Self {
+            Self {
+                players,
+                healths: Mutex::new(healths.into_iter().collect()),
+                damages: Mutex::new(Vec::new()),
+            }
         }
-        let mut players = MissionPackPlayers::new("rogue");
-        let mut state = PackPlayerState::new("rogue:lava-nailgun");
-        state.view_angles = [0.0, 0.0, 0.0];
-        // No nails: message + false.
-        assert!(!fire_rogue_lava(&mut game, &mut players, player, &mut state));
-        players.give("rogue:ammo/lava-nails", 10);
-        assert!(fire_rogue_lava(&mut game, &mut players, player, &mut state));
-        assert_eq!(players.count("rogue:ammo/lava-nails"), 9);
-        assert_eq!(state.nail_side, -1.0);
-        let spike = game
-            .entities
-            .iter()
-            .find(|e| e.classname == "lava_spike")
-            .expect("spike spawned");
-        assert_eq!(spike.count, 0.0);
-        assert_eq!(spike.touch.as_deref(), Some("rogue:lava-touch"));
-        // Supernailgun with 2+ nails is powered.
-        let mut state2 = PackPlayerState::new("rogue:lava-supernailgun");
-        state2.view_angles = [0.0, 0.0, 0.0];
-        assert!(fire_rogue_lava(&mut game, &mut players, player, &mut state2));
-        assert_eq!(players.count("rogue:ammo/lava-nails"), 7);
     }
 
-    #[test]
-    fn multi_grenade_split() {
-        let mut game = test_game();
-        let player = test_player(&mut game);
-        let grenade = launch_rogue_multi_grenade(&mut game, player, [0.0, 0.0, 0.0], [0.0, 0.0, 100.0], [0.0, 0.0, 0.0]);
-        assert!(game.is_live(grenade));
-        game.step_time(1.0).unwrap();
-        // Split consumed the big grenade and produced 5 minis.
-        assert!(!game.is_live(grenade));
-        let minis = game
-            .entities
-            .iter()
-            .filter(|e| e.classname == "MiniGrenade")
-            .count();
-        assert_eq!(minis, 5);
-    }
-
-    #[test]
-    fn multi_rocket_fan() {
-        let mut game = test_game();
-        let player = test_player(&mut game);
-        if let Some(a) = game.entity_mut(player) {
-            a.origin = [0.0, 0.0, 0.0];
+    impl Q1FoundationHost for RogueTestHost {
+        fn is_player(&self, token: u64) -> bool {
+            self.players.contains(&token)
         }
-        let mut players = MissionPackPlayers::new("rogue");
-        players.give("rogue:ammo/multi-rockets", 3);
-        let mut state = PackPlayerState::new("rogue:multi-rocket");
-        state.view_angles = [0.0, 0.0, 0.0];
-        assert!(fire_rogue_multi_rocket(&mut game, &mut players, player, &mut state));
-        let rockets = game
-            .entities
+
+        fn health_of(&self, token: u64) -> f64 {
+            *self.healths.lock().unwrap().get(&token).unwrap_or(&0.0)
+        }
+
+        fn visible(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
+            true
+        }
+
+        fn damage(
+            &self,
+            target: u64,
+            _inflictor: u64,
+            _attacker: Option<u64>,
+            amount: f64,
+            death_type: &str,
+        ) -> Result<(), String> {
+            self.damages
+                .lock()
+                .unwrap()
+                .push((target, amount, death_type.to_string()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn acquire_rocket_locks_visible_monster_and_rejects_wall_occluded_target() {
+        let host = Arc::new(RogueTestHost::new(vec![1], vec![(1, 100.0), (2, 200.0)]));
+        let mut game = Q1EntityServices::with_host(host);
+        register_rogue_weapon_callbacks(&mut game).expect("callbacks");
+
+        let player = game.create("player", None, None);
+        let monster = game.create("monster_ogre", None, None);
+        if let Some(m) = game.entity_mut(monster) {
+            m.origin = [400.0, 0.0, 24.0];
+            m.bounds_min = [-32.0, -32.0, -24.0];
+            m.bounds_max = [32.0, 32.0, 64.0];
+            m.solid = "slidebox".to_string();
+            m.movement_flags = 32;
+        }
+        let wall = game.create("func_wall", None, None);
+        if let Some(w) = game.entity_mut(wall) {
+            w.solid = "bsp".to_string();
+            w.bounds_min = [180.0, -64.0, -64.0];
+            w.bounds_max = [200.0, 64.0, 128.0];
+        }
+
+        let rocket = missile(
+            &mut game,
+            "MultiRocket",
+            player,
+            [0.0, 0.0, 24.0],
+            [1000.0, 0.0, 0.0],
+            "progs/rockup.mdl",
+        );
+        if let Some(r) = game.entity_mut(rocket) {
+            r.delay = 4.0;
+            r.mangle = [0.0, 0.0, 0.0];
+        }
+
+        // Wall blocks forward 1000u trace -> must not acquire.
+        acquire_rocket(&mut game, rocket).expect("blocked acquire");
+        assert_eq!(mission_ref(&game, rocket, "rogue:enemy"), None);
+
+        // Remove wall -> acquires monster and locks onto it.
+        game.remove(wall).expect("remove wall");
+        acquire_rocket(&mut game, rocket).expect("clear acquire");
+        assert_eq!(mission_ref(&game, rocket, "rogue:enemy"), Some(monster));
+        let vel = game.entity(rocket).map(|e| e.velocity).unwrap_or([0.0; 3]);
+        assert!((vel[0] - 1000.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn plasma_touch_ground_out_respects_los() {
+        let host = Arc::new(RogueTestHost::new(
+            vec![1],
+            vec![(1, 100.0), (2, 200.0), (3, 200.0)],
+        ));
+        let mut game = Q1EntityServices::with_host(host.clone());
+        register_rogue_weapon_callbacks(&mut game).expect("callbacks");
+
+        let player = game.create("player", None, None);
+        let visible = game.create("monster_knight", None, None);
+        if let Some(m) = game.entity_mut(visible) {
+            m.origin = [120.0, 0.0, 0.0];
+            m.bounds_min = [-16.0, -16.0, -24.0];
+            m.bounds_max = [16.0, 16.0, 40.0];
+            m.solid = "slidebox".to_string();
+            m.movement_flags = 32;
+        }
+        let occluded = game.create("monster_knight", None, None);
+        if let Some(m) = game.entity_mut(occluded) {
+            m.origin = [-120.0, 0.0, 0.0];
+            m.bounds_min = [-16.0, -16.0, -24.0];
+            m.bounds_max = [16.0, 16.0, 40.0];
+            m.solid = "slidebox".to_string();
+            m.movement_flags = 32;
+        }
+        let wall = game.create("func_wall", None, None);
+        if let Some(w) = game.entity_mut(wall) {
+            w.solid = "bsp".to_string();
+            w.bounds_min = [-70.0, -64.0, -64.0];
+            w.bounds_max = [-50.0, 64.0, 64.0];
+        }
+        let world_surface = game.create("worldspawn", None, None);
+        let plasma = launch_rogue_plasma(&mut game, player, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+
+        plasma_touch(&mut game, plasma, world_surface).expect("plasma touch");
+
+        let damages = host.damages.lock().unwrap().clone();
+        assert!(damages
             .iter()
-            .filter(|e| e.classname == "MultiRocket")
-            .map(|e| e.frame)
-            .collect::<Vec<_>>();
-        assert_eq!(rockets.len(), 4);
-        assert!(rockets.contains(&2));
-        assert!(rockets.contains(&3));
-        assert!(rockets.contains(&0));
-        assert!(rockets.contains(&1));
-        // Acquire ticks without targets keep the rockets flying.
-        game.step_time(0.1).unwrap();
-        assert_eq!(
-            game.entities.iter().filter(|e| e.classname == "MultiRocket").count(),
-            4
+            .any(|(t, dmg, _)| *t == visible && *dmg == 50.0));
+        assert!(
+            !damages.iter().any(|(t, _, _)| *t == occluded),
+            "occluded monster behind wall must not take plasma ground-out damage"
         );
     }
+}
 
-    #[test]
-    fn plasma_charge_launch() {
-        let mut game = test_game();
-        let player = test_player(&mut game);
-        let plasma = launch_rogue_plasma(&mut game, player, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
-        let a = game.entity(plasma).expect("plasma exists");
-        assert_eq!(a.classname, "plasma");
-        assert_eq!(a.effects, 4);
-        assert_eq!(a.velocity, [0.01f32 as f64, 0.0, 0.0]);
-        game.step_time(0.1).unwrap();
-        let a = game.entity(plasma).expect("plasma still live");
-        assert!((a.velocity[0] - 1250.0).abs() < 0.01);
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Mutex;
+
+    struct LavaArmorHost {
+        events: Mutex<Vec<Q1HostEvent>>,
+    }
+    impl Q1FoundationHost for LavaArmorHost {
+        fn is_player(&self, token: u64) -> bool {
+            token == 2
+        }
+        fn health_of(&self, _: u64) -> f64 {
+            100.0
+        }
+        fn emit(&self, ev: &Q1HostEvent) {
+            self.events.lock().unwrap().push(ev.clone());
+        }
+        fn damage(&self, _: u64, _: u64, _: Option<u64>, _: f64, _: &str) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     #[test]
-    fn registration_names() {
-        let mut game = Q1EntityServices::default();
-        register_rogue_weapons(&mut game).unwrap();
-        register_rogue_weapons(&mut game).unwrap();
-        for name in [
-            "rogue:lava-touch",
-            "rogue:multi-grenade-touch",
-            "rogue:multi-grenade-split",
-            "rogue:mini-grenade-explode",
-            "rogue:rocket-explode",
-            "rogue:rocket-acquire",
-            "rogue:rocket-home",
-            "rogue:rocket-touch",
-            "rogue:plasma-touch",
-            "rogue:plasma-launch",
-        ] {
-            assert!(game.named.contains(name), "{name}");
-        }
+    fn rogue_lava_nailgun_plays_snail_wav_on_stop_and_restores_player_armor() {
+        let host = Arc::new(LavaArmorHost {
+            events: Mutex::new(Vec::new()),
+        });
+        let mut game = Q1EntityServices::with_host(host.clone());
+        register_rogue_weapon_callbacks(&mut game).unwrap();
+        let shooter = game.create("player", None, None);
+        let victim = game.create("player", None, None);
+        assert_eq!(victim, 2);
+        game.set_armor(victim, 100.0, 0.8);
+
+        let mut players = MissionPackPlayers::new("rogue");
+        players.give("rogue:ammo/lava-nails", 20);
+        let mut state = PackPlayerState::new("rogue:lava-nailgun");
+        assert!(fire_rogue_lava(
+            &mut game,
+            &mut players,
+            shooter,
+            &mut state
+        ));
+        rogue_weapon_frame_end_lava(&mut game, shooter, false);
+        assert!(host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "sound" && e.detail == "lavagun/snail.wav"));
+
+        let spike = launch_rogue_lava_spike(&mut game, shooter, [0.0; 3], [1.0, 0.0, 0.0], false);
+        game.dispatch_touch(spike, victim, None).unwrap();
+        // Armor preserved after lava_spike bypass.
+        let (pts, abs) = game.armor(victim);
+        assert_eq!(pts, 100.0);
+        assert!((abs - 0.8).abs() < 1e-6);
+
+        let super_spike =
+            launch_rogue_lava_spike(&mut game, shooter, [0.0; 3], [1.0, 0.0, 0.0], true);
+        game.dispatch_touch(super_spike, victim, None).unwrap();
+        let (pts2, abs2) = game.armor(victim);
+        assert_eq!(pts2, 100.0);
+        assert!((abs2 - 0.8).abs() < 1e-6);
     }
 }

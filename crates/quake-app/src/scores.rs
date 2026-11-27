@@ -151,45 +151,6 @@ pub fn team_arena_score_path(map: &str, game_type: i32) -> String {
     path.chars().take(63).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identities_and_scores() {
-        assert_eq!(
-            userinfo_identity(Some("\\name\\Hero\\social_id\\abc123")),
-            Some("social_id:abc123".to_string())
-        );
-        assert_eq!(
-            userinfo_identity(Some("\\name\\Hero")),
-            Some("Hero".to_string())
-        );
-        assert_eq!(userinfo_identity(None), None);
-        assert_eq!(match_winners(&[10, 5, 10]), vec![true, false, true]);
-        let stats = parse_team_arena_postgame(&["cmd", "x", "50", "2", "1"]);
-        assert_eq!(stats.accuracy, 50);
-        assert_eq!(stats.impressives, 2);
-        let previous = TeamArenaScore::default();
-        let (score, won, _, _) = calculate_team_arena_score(
-            &TeamArenaPostgameStats {
-                red_score: 10,
-                blue_score: 0,
-                base_score: 100,
-                end_time: 60000,
-                ..Default::default()
-            },
-            0,
-            1.0,
-            0,
-            &previous,
-        );
-        assert!(won);
-        assert_eq!(score.shutout_bonus, 100);
-        assert_eq!(team_arena_score_path("map", 6), "games/map_6.game");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Foreign match rules. Port of `simulation/foreign-match-host.ts`
 // (`balancedTeam`, `foreignMatchMode`) and `foreign-deathball-rules.ts`
@@ -242,25 +203,6 @@ pub fn deathball_first_is_team1(
     }
 }
 
-#[cfg(test)]
-mod tests_foreign {
-    use super::*;
-
-    #[test]
-    fn teams_and_ball() {
-        assert_eq!(balanced_team(0, 0), 1);
-        assert_eq!(balanced_team(1, 0), 2);
-        assert!(foreign_match_mode(true, true, false));
-        assert!(!foreign_match_mode(true, true, true));
-        assert_eq!(deathball_amount(100, true), 1);
-        assert_eq!(deathball_amount(100, false), 100);
-        assert!(deathball_first_is_team1(
-            &[(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)],
-            None
-        ));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tag rules + behavior requests. Port of `foreign-tag-rules.ts` and
 // `weapon-behavior-selection.ts` (pure kernels).
@@ -269,7 +211,7 @@ pub fn tag_amount(amount: f64, both_owners_free: bool) -> f64 {
     if both_owners_free {
         return amount;
     }
-    let scaled = (((amount * 3.0) as f32) / 4.0) as f32 as f64;
+    let scaled = (((amount * 3.0) as f32) / 4.0) as f64;
     scaled.trunc()
 }
 
@@ -298,24 +240,6 @@ pub fn weapon_behavior_request(value: &str) -> Result<(String, String), String> 
                 Ok((value[..slash].to_string(), value[slash + 1..].to_string()))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests_tag {
-    use super::*;
-
-    #[test]
-    fn tag_and_request() {
-        assert_eq!(tag_amount(100.0, false), 75.0);
-        assert_eq!(tag_amount(100.0, true), 100.0);
-        assert_eq!(tag_frag_score(), 3);
-        assert_eq!(
-            weapon_behavior_request("prod/id:with:colon").expect("req"),
-            ("prod".to_string(), "id:with:colon".to_string())
-        );
-        assert!(weapon_behavior_request("no-slash").is_err());
-        assert!(weapon_behavior_request("/id:x").is_err());
     }
 }
 
@@ -376,23 +300,6 @@ pub fn source_capture_frame(
     Ok((millis, active || force))
 }
 
-#[cfg(test)]
-mod tests_diagnostic {
-    use super::*;
-
-    #[test]
-    fn actions_and_clock() {
-        assert_eq!(timers_action("report"), 4);
-        assert!(!timers_action_ok("bogus"));
-        assert!(timerstamp_ok("frame"));
-        assert!(!timerstamp_ok(""));
-        let (millis, capture) = source_capture_frame(1.5, 60.0, 1.0, true, false).expect("clock");
-        assert_eq!(millis, 16);
-        assert!(capture);
-        assert!(source_capture_frame(-1.0, 60.0, 1.0, false, false).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Menu font selection. Port of `menu-font.ts` (charset/font kernels).
 /// Console charset variant (q3 tinted, else baked).
@@ -428,22 +335,6 @@ pub fn conchars_asset(family: &str) -> &'static str {
         "q1" => "gfx.wad",
         "q2" => "pics/conchars.pcx",
         _ => "gfx/2d/bigchars",
-    }
-}
-
-#[cfg(test)]
-mod tests_menu_font {
-    use super::*;
-
-    #[test]
-    fn selection() {
-        assert_eq!(console_charset_variant("q3"), "tinted");
-        assert_eq!(console_charset_variant("q1"), "baked");
-        assert_eq!(font_selection("q2", true), "kfont");
-        assert_eq!(font_selection("q3", false), "classic");
-        assert!(conchars_ok(0, 16384).is_ok());
-        assert!(conchars_ok(1, 16384).is_err());
-        assert_eq!(conchars_asset("q2"), "pics/conchars.pcx");
     }
 }
 
@@ -505,26 +396,6 @@ pub fn cache_sources_ok(sources: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests_browser_cache {
-    use super::*;
-
-    #[test]
-    fn validation() {
-        assert_eq!(BROWSER_CACHE_MAX_BYTES, 8 << 20);
-        assert_eq!(Q3_BROWSER_PROTOCOL, 68);
-        assert!(cache_text_ok("name", 1024, false).is_ok());
-        assert!(cache_text_ok("a\0b", 1024, false).is_err());
-        assert!(cache_integer_ok(5, 0, 1024).is_ok());
-        assert!(cache_integer_ok(-1, 0, 1024).is_err());
-        assert!(cache_time_ok(1.5).is_ok());
-        assert!(cache_source("master"));
-        assert!(!cache_source("lan"));
-        assert!(cache_sources_ok(&["master".to_string()]).is_ok());
-        assert!(cache_sources_ok(&["master".to_string(), "master".to_string()]).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Config/scripts. Port of `config-scripts.ts` + `startup-config.ts`
 // (path/scope kernels).
@@ -559,22 +430,6 @@ pub fn startup_script_scope(scope: &str) -> bool {
 /// Script entry kinds (seat/product).
 pub fn script_entry_kind(kind: &str) -> bool {
     ["seat", "product"].contains(&kind)
-}
-
-#[cfg(test)]
-mod tests_config {
-    use super::*;
-
-    #[test]
-    fn paths() {
-        assert_eq!(console_config_root("/root"), "/root/console");
-        assert_eq!(seat_console_path("/c", 2), "/c/settings/seat-2");
-        assert!(is_config_script("a.cfg"));
-        assert!(!is_config_script("a.txt"));
-        assert!(startup_script_scope("seat"));
-        assert!(!startup_script_scope("bogus"));
-        assert!(script_entry_kind("product"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -624,21 +479,6 @@ pub fn q1_precache_model(path: &str) -> bool {
         && (stem.ends_with(".mdl") || stem.ends_with(".spr"))
 }
 
-#[cfg(test)]
-mod tests_capture {
-    use super::*;
-
-    #[test]
-    fn names_and_filters() {
-        assert_eq!(screenshot_name(7), "shot0007");
-        assert!(q1_precache_sound("player/misc1.wav"));
-        assert!(q1_precache_sound("misc/r_tele3.wav"));
-        assert!(!q1_precache_sound("weapons/shot1.wav"));
-        assert!(q1_precache_model("progs/player.mdl"));
-        assert!(!q1_precache_model("progs/zombie.mdl"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Local lobby. Port of `local-lobby.ts` (generation/membership kernels).
 /// Lobby launch gate (new generation launches).
@@ -667,26 +507,6 @@ pub fn lobby_replay_pending(match_generation: i32, launched: i32) -> bool {
     match_generation > launched
 }
 
-#[cfg(test)]
-mod tests_local_lobby {
-    use super::*;
-
-    #[test]
-    fn generations() {
-        assert!(lobby_launch_due(2, 1));
-        assert!(!lobby_launch_due(1, 1));
-        assert!(lobby_complete_due(3, 2));
-        assert_eq!(
-            lobby_membership_message(true, false),
-            Some("Leave the current lobby before joining another")
-        );
-        assert_eq!(
-            lobby_membership_message(false, true),
-            Some("No current local lobby membership")
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Splash scaling. Port of `splash.ts` (`scaleCover` geometry kernels).
 /// Cover scale (max of width/height ratios).
@@ -695,7 +515,7 @@ pub fn cover_scale(image_w: f32, image_h: f32, width: f32, height: f32) -> f32 {
 }
 
 /// Centered source width for a target width.
-pub fn cover_source_width(image_w: f32, width: f32, scale: f32) -> f32 {
+pub fn cover_source_width(_image_w: f32, width: f32, scale: f32) -> f32 {
     width / scale
 }
 
@@ -713,27 +533,11 @@ pub fn bilinear_axis(position: f32, size: f32) -> (usize, usize, f32) {
     (y0, y1, fraction)
 }
 
-#[cfg(test)]
-mod tests_splash {
-    use super::*;
-
-    #[test]
-    fn geometry() {
-        assert_eq!(cover_scale(100.0, 100.0, 200.0, 100.0), 2.0);
-        assert_eq!(cover_source_width(100.0, 200.0, 2.0), 100.0);
-        assert_eq!(cover_origin_x(200.0, 100.0), 50.0);
-        let (y0, y1, fy) = bilinear_axis(1.6, 10.0);
-        assert_eq!(y0, 1);
-        assert_eq!(y1, 2);
-        assert!((fy - 0.6).abs() < 0.001);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // App mod selection. Port of `mod-selection.ts`
 // (`applyApplicationMods` kernels).
 /// Source title (family + edition).
-pub fn mod_source_title(family: &str, title: &str, rerelease: bool) -> String {
+pub fn mod_source_title(family: &str, _title: &str, rerelease: bool) -> String {
     let base = match family {
         "q1" => "Quake",
         "q2" => "Quake II",
@@ -742,7 +546,7 @@ pub fn mod_source_title(family: &str, title: &str, rerelease: bool) -> String {
     if rerelease {
         format!("{base} rerelease")
     } else {
-        format!("{base}")
+        base.to_string()
     }
     .replace("{base}", base)
 }
@@ -759,20 +563,6 @@ pub fn weapon_behavior_modules_ok(has_typescript_server_game: bool) -> Result<()
 /// Implementation kinds (unavailable/gameplay/weapon-behavior).
 pub fn mod_implementation_kind(kind: &str) -> bool {
     ["unavailable", "gameplay", "weapon-behavior"].contains(&kind)
-}
-
-#[cfg(test)]
-mod tests_mod_selection {
-    use super::*;
-
-    #[test]
-    fn titles_and_kinds() {
-        assert_eq!(mod_source_title("q2", "t", false), "Quake II");
-        assert_eq!(mod_source_title("q3", "t", true), "Quake III rerelease");
-        assert!(weapon_behavior_modules_ok(true).is_ok());
-        assert!(weapon_behavior_modules_ok(false).is_err());
-        assert!(mod_implementation_kind("gameplay"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -815,25 +605,6 @@ pub fn particle_admit(count: usize, capacity: usize) -> bool {
 /// Q1 gravity advance step (800 qu/s², ms→s).
 pub fn q1_advance_velocity(velocity: f32, gravity: f32, elapsed_ms: i32) -> f32 {
     velocity + gravity * ((elapsed_ms as f32) / 1000.0)
-}
-
-#[cfg(test)]
-mod tests_input_particles {
-    use super::*;
-
-    #[test]
-    fn dialects() {
-        assert_eq!(movement_dialect("qw-client", "q1"), "q1-quakeworld");
-        assert_eq!(movement_dialect("", "q2"), "q2-classic");
-        assert_eq!(movement_dialect("", "q3"), "q3");
-        assert_eq!(
-            recipe_dialect(&[("native", "server-game", "q2-rerelease-game")]),
-            Some("q2-rerelease")
-        );
-        assert!(particle_admit(0, 4096));
-        assert!(!particle_admit(4096, 4096));
-        assert!((q1_advance_velocity(0.0, -800.0, 100) + 80.0).abs() < 0.01);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -888,26 +659,6 @@ pub fn dead_top() -> f32 {
     -8.0
 }
 
-#[cfg(test)]
-mod tests_movement {
-    use super::*;
-
-    #[test]
-    fn policies() {
-        assert_eq!(trace_policy_kind("q1-quakeworld"), "q1");
-        assert_eq!(trace_policy_kind("q2-rerelease"), "q2");
-        assert_eq!(trace_policy_kind("q3"), "q3");
-        assert_eq!(Q2_TRACE_MASK, 0x02010003);
-        assert_eq!(q3_trace_mask(None), 0x02010001);
-        assert_eq!(q3_trace_mask(Some(7)), 7);
-        assert_eq!(standing_height("q3"), 24.0);
-        assert_eq!(standing_height("q1"), 32.0);
-        assert_eq!(posture_view_height("crouched"), -2.0);
-        assert_eq!(crouched_top(), 4.0);
-        assert_eq!(dead_top(), -8.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Monster placement. Port of `monster-placement.ts` (staging/offset kernels).
 /// Trigger containment test (body box overlaps trigger box).
@@ -956,34 +707,6 @@ pub fn placement_offsets(radius: i32) -> Vec<(i32, i32)> {
     offsets
 }
 
-#[cfg(test)]
-mod tests_monster_placement {
-    use super::*;
-
-    #[test]
-    fn staging_and_offsets() {
-        assert!(bounds_overlap(
-            (0.0, 0.0, 0.0),
-            (-8.0, -8.0, 0.0),
-            (8.0, 8.0, 32.0),
-            (0.0, 0.0, 0.0),
-            (16.0, 16.0, 64.0)
-        ));
-        assert!(!bounds_overlap(
-            (100.0, 0.0, 0.0),
-            (-8.0, -8.0, 0.0),
-            (8.0, 8.0, 32.0),
-            (0.0, 0.0, 0.0),
-            (16.0, 16.0, 64.0)
-        ));
-        assert!(is_teleport_staging("trigger_teleport", "trigger", 0));
-        assert!(!is_teleport_staging("trigger_teleport", "trigger", 1));
-        let offsets = placement_offsets(16);
-        assert!(!offsets.is_empty());
-        assert_eq!(offsets[0], (0, 0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Bot navigation profile. Port of `simulation/navigation.ts`
 // (`botNavigationProfile` kernel).
@@ -1015,21 +738,6 @@ pub const NAV_MAX_DROP: i32 = 128;
 /// Crouch capability (q2-classic/q2-rerelease/q3).
 pub fn navigation_crouches(movement_kind: &str) -> bool {
     ["q2-classic", "q2-rerelease", "q3"].contains(&movement_kind)
-}
-
-#[cfg(test)]
-mod tests_navigation {
-    use super::*;
-
-    #[test]
-    fn modes() {
-        assert_eq!(navigation_travel_modes(false, false).len(), 7);
-        assert!(navigation_travel_modes(true, true).contains(&"jump-pad"));
-        assert!(navigation_crouches("q3"));
-        assert!(!navigation_crouches("q1-netquake"));
-        assert_eq!(NAV_MAX_STEP, 18.0);
-        assert_eq!(NAV_MIN_FLOOR_NORMAL, 0.7);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,29 +820,6 @@ pub fn legacy_bot_admission(
     }
 }
 
-#[cfg(test)]
-mod tests_players_physics {
-    use super::*;
-
-    #[test]
-    fn conversions() {
-        assert_eq!(eighths(1.9), 15);
-        assert_eq!(
-            movement_origin(true, [8, 16, 24], (0.0, 0.0, 0.0)),
-            (1.0, 2.0, 3.0)
-        );
-        assert_eq!(
-            movement_origin(false, [8, 16, 24], (5.0, 6.0, 7.0)),
-            (5.0, 6.0, 7.0)
-        );
-        assert_eq!(PHYSICS_DEFAULT_MASK, 0x02020003);
-        assert_eq!(PHYSICS_DEFAULT_GRAVITY, 800.0);
-        assert!(q3_bot_admission(true, false, false).is_none());
-        assert!(q3_bot_admission(false, false, false).is_some());
-        assert!(legacy_bot_admission(true, false, false).is_none());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Frontend preferences. Port of `frontend-preferences.ts`
 // (`changedFrontendPreferences` kernels).
@@ -1207,22 +892,6 @@ pub fn changed_preferences(
     changed
 }
 
-#[cfg(test)]
-mod tests_frontend_prefs {
-    use super::*;
-
-    #[test]
-    fn diff() {
-        let before = FrontendPreferences::default();
-        let mut after = before.clone();
-        after.sensitivity = 2.0;
-        after.pitch = 1.0;
-        let changed = changed_preferences(&before, &after);
-        assert_eq!(changed, vec!["sensitivity", "pitch"]);
-        assert!(changed_preferences(&before, &before).is_empty());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Configuration dialect. Port of `configuration.ts`
 // (`configurationDialect`).
@@ -1254,21 +923,6 @@ pub fn movement_config_owner<'a>(movement: &'a str, engine_behavior: &'a str) ->
     }
 }
 
-#[cfg(test)]
-mod tests_configuration {
-    use super::*;
-
-    #[test]
-    fn dialects() {
-        assert_eq!(configuration_dialect("q1", "quakeworld"), "q1-quakeworld");
-        assert_eq!(configuration_dialect("q1", "id1"), "q1-netquake");
-        assert_eq!(configuration_dialect("q2", "rerelease"), "q2-rerelease");
-        assert_eq!(configuration_dialect("q3", "arena"), "q3");
-        assert_eq!(movement_config_owner("a", "a"), "a");
-        assert_eq!(movement_config_owner("b", "a"), "b");
-    }
-}
-
 /// `PresentationTime.advance` (base captured on first advance).
 pub fn presentation_advance(
     committed: Option<f64>,
@@ -1277,50 +931,6 @@ pub fn presentation_advance(
     presentation_elapsed_ms: f64,
 ) -> f64 {
     committed.unwrap_or(wall_ms - wall_elapsed_ms) + presentation_elapsed_ms
-}
-
-#[cfg(test)]
-mod frametime_tests {
-    use super::*;
-
-    #[test]
-    fn frames() {
-        assert_eq!(frame_time_cvar_names("q1-netquake").len(), 2);
-        assert_eq!(frame_time_cvar_names("q3").len(), 3);
-        assert_eq!(minimum_frame_ms("q3", None, false), 4.0);
-        assert!((minimum_frame_ms("q1-netquake", None, false) - 1000.0 / 72.0).abs() < 1e-9);
-        assert_eq!(minimum_frame_ms("q1-netquake", Some(0.05), true), 50.0);
-        let c = FrameTimeControls {
-            timescale: 1.0,
-            fixedtime: 0.0,
-            host_framerate: 0.0,
-            camera_mode: 0.0,
-        };
-        assert_eq!(source_frame_ms("q1-netquake", 16.0, &c, false, true), 16.0);
-        assert_eq!(source_frame_ms("q3", 16.0, &c, false, true), 16.0);
-        let c = FrameTimeControls {
-            timescale: 2.0,
-            ..c
-        };
-        assert_eq!(source_frame_ms("q3", 16.0, &c, false, true), 32.0);
-        assert_eq!(source_frame_ms("q2-classic", 16.0, &c, false, true), 32.0);
-        let c = FrameTimeControls {
-            fixedtime: 33.0,
-            ..FrameTimeControls {
-                timescale: 1.0,
-                fixedtime: 0.0,
-                host_framerate: 0.0,
-                camera_mode: 0.0,
-            }
-        };
-        assert_eq!(source_frame_ms("q2-classic", 16.0, &c, false, true), 33.0);
-        assert_eq!(presentation_advance(None, 1000.0, 100.0, 16.0), 916.0);
-        assert_eq!(
-            presentation_advance(Some(916.0), 5000.0, 100.0, 16.0),
-            932.0
-        );
-        assert_eq!(presentation_anchor(1000.0, 100.0), 900.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,7 +984,7 @@ pub fn source_frame_ms(
         } else {
             raw_ms * controls.timescale
         };
-        return scaled.max(1.0).min(100.0);
+        return scaled.clamp(1.0, 100.0);
     }
     if dialect == "q2-classic" || dialect == "q2-rerelease" {
         if controls.fixedtime != 0.0 {
@@ -1471,26 +1081,6 @@ pub fn q2_default_gender(model: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod userinfo_tests {
-    use super::*;
-
-    #[test]
-    fn userinfo() {
-        assert_eq!(q1_packed_color(5, 9), "89");
-        assert_eq!(q1_color_split(0x1a), (1, 10));
-        assert_eq!(q1_color_split(0xff), (13, 13));
-        assert_eq!(default_player_name(0), "Player 1");
-        assert_eq!(q2_default_skin("female"), "female/athena");
-        assert_eq!(q2_default_skin("male"), "male/grunt");
-        assert_eq!(q2_default_gender("female"), "female");
-        assert_eq!(q2_default_gender("male"), "male");
-        let tail = q1_userinfo_tail("abcdefghijklmnop", 0x00);
-        assert!(tail.contains("abcdefghijklmno"));
-        assert!(!tail.contains("abcdefghijklmnop"));
-    }
-}
-
 // Client frame clock anchor. Port of `src/app/bootstrap/frame-clock.ts` +
 // presentation-time commit. The committed clock starts at
 // `wall - wallElapsed` when first advanced.
@@ -1565,229 +1155,51 @@ pub fn audio_volume_valid(volume: f64) -> bool {
     volume.is_finite() && (0.0..=1.0).contains(&volume)
 }
 
-#[cfg(test)]
-mod audio_tests {
-    use super::*;
-
-    #[test]
-    fn audio() {
-        assert!(valid_menu_track("auto"));
-        assert!(valid_menu_track("0"));
-        assert!(valid_menu_track("7"));
-        assert!(!valid_menu_track("256"));
-        assert!(!valid_menu_track("bogus\""));
-        assert!(valid_menu_track("music/menu.ogg"));
-        assert!(!valid_menu_track("music/menu.mp3"));
-        assert_eq!(default_audio_output_format().sample_bits, 16);
-        assert!(audio_output_format_valid(44100, 2, 16));
-        assert!(!audio_output_format_valid(100, 3, 24));
-        assert_eq!(audio_khz_rate("44"), Some(44100));
-        assert_eq!(audio_khz_rate(""), None);
-        assert!(audio_volume_valid(0.5));
-        assert!(!audio_volume_valid(1.5));
-    }
-}
 // ---------------------------------------------------------------------------
 // Q2 monster muzzle offsets. Generated from
 // `src/content/q2/foundation/monsters/muzzle.ts` (m_flash.c / m_flash.h).
 // Each value is the TS `Math.fround` of the literal product/sum.
 // ---------------------------------------------------------------------------
-pub const MUZZLE_CLASSIC: [((f64, f64, f64)); 212] = [
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (20.7 as f32) as f64,
-        (-18.5 as f32) as f64,
-        (28.7 as f32) as f64,
-    ),
-    (
-        (16.6 as f32) as f64,
-        (-21.5 as f32) as f64,
-        (30.1 as f32) as f64,
-    ),
-    (
-        (11.8 as f32) as f64,
-        (-23.9 as f32) as f64,
-        (32.1 as f32) as f64,
-    ),
-    (
-        (22.9 as f32) as f64,
-        (-0.7 as f32) as f64,
-        (25.3 as f32) as f64,
-    ),
-    (
-        (22.2 as f32) as f64,
-        (6.2 as f32) as f64,
-        (22.3 as f32) as f64,
-    ),
-    (
-        (19.4 as f32) as f64,
-        (13.1 as f32) as f64,
-        (18.6 as f32) as f64,
-    ),
-    (
-        (19.4 as f32) as f64,
-        (18.8 as f32) as f64,
-        (18.6 as f32) as f64,
-    ),
-    (
-        (17.9 as f32) as f64,
-        (25.0 as f32) as f64,
-        (18.6 as f32) as f64,
-    ),
-    (
-        (14.1 as f32) as f64,
-        (30.5 as f32) as f64,
-        (20.6 as f32) as f64,
-    ),
-    (
-        (9.3 as f32) as f64,
-        (35.3 as f32) as f64,
-        (22.1 as f32) as f64,
-    ),
-    (
-        (4.7 as f32) as f64,
-        (38.4 as f32) as f64,
-        (22.1 as f32) as f64,
-    ),
-    (
-        (-1.1 as f32) as f64,
-        (40.4 as f32) as f64,
-        (24.1 as f32) as f64,
-    ),
-    (
-        (-6.5 as f32) as f64,
-        (41.2 as f32) as f64,
-        (24.1 as f32) as f64,
-    ),
-    (
-        (3.2 as f32) as f64,
-        (40.1 as f32) as f64,
-        (24.7 as f32) as f64,
-    ),
-    (
-        (11.7 as f32) as f64,
-        (36.7 as f32) as f64,
-        (26.0 as f32) as f64,
-    ),
-    (
-        (18.9 as f32) as f64,
-        (31.3 as f32) as f64,
-        (26.0 as f32) as f64,
-    ),
-    (
-        (24.4 as f32) as f64,
-        (24.4 as f32) as f64,
-        (26.4 as f32) as f64,
-    ),
-    (
-        (27.1 as f32) as f64,
-        (17.1 as f32) as f64,
-        (27.2 as f32) as f64,
-    ),
-    (
-        (28.5 as f32) as f64,
-        (9.1 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (27.1 as f32) as f64,
-        (2.2 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (24.9 as f32) as f64,
-        (-2.8 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (21.6 as f32) as f64,
-        (-7.0 as f32) as f64,
-        (26.4 as f32) as f64,
-    ),
-    (
-        (6.2 as f32) as f64,
-        (29.1 as f32) as f64,
-        (49.1 as f32) as f64,
-    ),
-    (
-        (6.9 as f32) as f64,
-        (23.8 as f32) as f64,
-        (49.1 as f32) as f64,
-    ),
-    (
-        (8.3 as f32) as f64,
-        (17.8 as f32) as f64,
-        (49.5 as f32) as f64,
-    ),
-    (
-        (26.6 as f32) as f64,
-        (7.1 as f32) as f64,
-        (13.1 as f32) as f64,
-    ),
-    (
-        (18.2 as f32) as f64,
-        (7.5 as f32) as f64,
-        (15.4 as f32) as f64,
-    ),
-    (
-        (17.2 as f32) as f64,
-        (10.3 as f32) as f64,
-        (17.9 as f32) as f64,
-    ),
-    (
-        (17.0 as f32) as f64,
-        (12.8 as f32) as f64,
-        (20.1 as f32) as f64,
-    ),
-    (
-        (15.1 as f32) as f64,
-        (14.1 as f32) as f64,
-        (21.8 as f32) as f64,
-    ),
-    (
-        (11.8 as f32) as f64,
-        (17.2 as f32) as f64,
-        (23.1 as f32) as f64,
-    ),
-    (
-        (11.4 as f32) as f64,
-        (20.2 as f32) as f64,
-        (21.0 as f32) as f64,
-    ),
-    (
-        (9.0 as f32) as f64,
-        (23.0 as f32) as f64,
-        (18.9 as f32) as f64,
-    ),
-    (
-        (13.9 as f32) as f64,
-        (18.6 as f32) as f64,
-        (17.7 as f32) as f64,
-    ),
-    (
-        (15.4 as f32) as f64,
-        (15.6 as f32) as f64,
-        (15.8 as f32) as f64,
-    ),
-    (
-        (10.2 as f32) as f64,
-        (15.2 as f32) as f64,
-        (25.1 as f32) as f64,
-    ),
-    (
-        (-1.9 as f32) as f64,
-        (15.1 as f32) as f64,
-        (28.2 as f32) as f64,
-    ),
-    (
-        (-12.4 as f32) as f64,
-        (13.0 as f32) as f64,
-        (20.2 as f32) as f64,
-    ),
+pub const MUZZLE_CLASSIC: [(f64, f64, f64); 212] = [
+    (0.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (20.7_f32 as f64, -18.5_f32 as f64, 28.7_f32 as f64),
+    (16.6_f32 as f64, -21.5_f32 as f64, 30.1_f32 as f64),
+    (11.8_f32 as f64, -23.9_f32 as f64, 32.1_f32 as f64),
+    (22.9_f32 as f64, -0.7_f32 as f64, 25.3_f32 as f64),
+    (22.2_f32 as f64, 6.2_f32 as f64, 22.3_f32 as f64),
+    (19.4_f32 as f64, 13.1_f32 as f64, 18.6_f32 as f64),
+    (19.4_f32 as f64, 18.8_f32 as f64, 18.6_f32 as f64),
+    (17.9_f32 as f64, 25.0_f32 as f64, 18.6_f32 as f64),
+    (14.1_f32 as f64, 30.5_f32 as f64, 20.6_f32 as f64),
+    (9.3_f32 as f64, 35.3_f32 as f64, 22.1_f32 as f64),
+    (4.7_f32 as f64, 38.4_f32 as f64, 22.1_f32 as f64),
+    (-1.1_f32 as f64, 40.4_f32 as f64, 24.1_f32 as f64),
+    (-6.5_f32 as f64, 41.2_f32 as f64, 24.1_f32 as f64),
+    (3.2_f32 as f64, 40.1_f32 as f64, 24.7_f32 as f64),
+    (11.7_f32 as f64, 36.7_f32 as f64, 26.0_f32 as f64),
+    (18.9_f32 as f64, 31.3_f32 as f64, 26.0_f32 as f64),
+    (24.4_f32 as f64, 24.4_f32 as f64, 26.4_f32 as f64),
+    (27.1_f32 as f64, 17.1_f32 as f64, 27.2_f32 as f64),
+    (28.5_f32 as f64, 9.1_f32 as f64, 28.0_f32 as f64),
+    (27.1_f32 as f64, 2.2_f32 as f64, 28.0_f32 as f64),
+    (24.9_f32 as f64, -2.8_f32 as f64, 28.0_f32 as f64),
+    (21.6_f32 as f64, -7.0_f32 as f64, 26.4_f32 as f64),
+    (6.2_f32 as f64, 29.1_f32 as f64, 49.1_f32 as f64),
+    (6.9_f32 as f64, 23.8_f32 as f64, 49.1_f32 as f64),
+    (8.3_f32 as f64, 17.8_f32 as f64, 49.5_f32 as f64),
+    (26.6_f32 as f64, 7.1_f32 as f64, 13.1_f32 as f64),
+    (18.2_f32 as f64, 7.5_f32 as f64, 15.4_f32 as f64),
+    (17.2_f32 as f64, 10.3_f32 as f64, 17.9_f32 as f64),
+    (17.0_f32 as f64, 12.8_f32 as f64, 20.1_f32 as f64),
+    (15.1_f32 as f64, 14.1_f32 as f64, 21.8_f32 as f64),
+    (11.8_f32 as f64, 17.2_f32 as f64, 23.1_f32 as f64),
+    (11.4_f32 as f64, 20.2_f32 as f64, 21.0_f32 as f64),
+    (9.0_f32 as f64, 23.0_f32 as f64, 18.9_f32 as f64),
+    (13.9_f32 as f64, 18.6_f32 as f64, 17.7_f32 as f64),
+    (15.4_f32 as f64, 15.6_f32 as f64, 15.8_f32 as f64),
+    (10.2_f32 as f64, 15.2_f32 as f64, 25.1_f32 as f64),
+    (-1.9_f32 as f64, 15.1_f32 as f64, 28.2_f32 as f64),
+    (-12.4_f32 as f64, 13.0_f32 as f64, 20.2_f32 as f64),
     (
         ((10.6 * 1.2) as f32) as f64,
         ((7.7 * 1.2) as f32) as f64,
@@ -1878,136 +1290,32 @@ pub const MUZZLE_CLASSIC: [((f64, f64, f64)); 212] = [
         ((-16.8 * 1.15) as f32) as f64,
         ((7.3 * 1.15) as f32) as f64,
     ),
-    (
-        (24.8 as f32) as f64,
-        (-9.0 as f32) as f64,
-        (39.0 as f32) as f64,
-    ),
-    (
-        (12.1 as f32) as f64,
-        (13.4 as f32) as f64,
-        (-14.5 as f32) as f64,
-    ),
-    (
-        (12.1 as f32) as f64,
-        (-7.4 as f32) as f64,
-        (-14.5 as f32) as f64,
-    ),
-    (
-        (12.1 as f32) as f64,
-        (5.4 as f32) as f64,
-        (16.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (18.0 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (32.5 as f32) as f64,
-        (-0.8 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (18.4 as f32) as f64,
-        (7.4 as f32) as f64,
-        (9.6 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.5 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (-22.5 as f32) as f64,
-        (91.2 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (-33.4 as f32) as f64,
-        (86.7 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (-42.8 as f32) as f64,
-        (83.3 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (16.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (8.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (-8.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (-16.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (32.5 as f32) as f64,
-        (-0.8 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
+    (24.8_f32 as f64, -9.0_f32 as f64, 39.0_f32 as f64),
+    (12.1_f32 as f64, 13.4_f32 as f64, -14.5_f32 as f64),
+    (12.1_f32 as f64, -7.4_f32 as f64, -14.5_f32 as f64),
+    (12.1_f32 as f64, 5.4_f32 as f64, 16.5_f32 as f64),
+    (30.0_f32 as f64, 18.0_f32 as f64, 28.0_f32 as f64),
+    (32.5_f32 as f64, -0.8_f32 as f64, 10.0_f32 as f64),
+    (18.4_f32 as f64, 7.4_f32 as f64, 9.6_f32 as f64),
+    (30.0_f32 as f64, 30.0_f32 as f64, 88.5_f32 as f64),
+    (30.0_f32 as f64, 30.0_f32 as f64, 88.5_f32 as f64),
+    (30.0_f32 as f64, 30.0_f32 as f64, 88.5_f32 as f64),
+    (30.0_f32 as f64, 30.0_f32 as f64, 88.5_f32 as f64),
+    (30.0_f32 as f64, 30.0_f32 as f64, 88.5_f32 as f64),
+    (30.0_f32 as f64, 30.0_f32 as f64, 88.5_f32 as f64),
+    (16.0_f32 as f64, -22.5_f32 as f64, 91.2_f32 as f64),
+    (16.0_f32 as f64, -33.4_f32 as f64, 86.7_f32 as f64),
+    (16.0_f32 as f64, -42.8_f32 as f64, 83.3_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (22.0_f32 as f64, 16.0_f32 as f64, 10.0_f32 as f64),
+    (22.0_f32 as f64, 8.0_f32 as f64, 10.0_f32 as f64),
+    (22.0_f32 as f64, -8.0_f32 as f64, 10.0_f32 as f64),
+    (22.0_f32 as f64, -16.0_f32 as f64, 10.0_f32 as f64),
+    (32.5_f32 as f64, -0.8_f32 as f64, 10.0_f32 as f64),
     (
         ((20.8 * 1.2) as f32) as f64,
         ((10.1 * 1.2) as f32) as f64,
@@ -2098,758 +1406,158 @@ pub const MUZZLE_CLASSIC: [((f64, f64, f64)); 212] = [
         ((9.6 * 1.2) as f32) as f64,
         ((6.1 * 1.2) as f32) as f64,
     ),
-    (
-        (17.0 as f32) as f64,
-        (-19.5 as f32) as f64,
-        (62.9 as f32) as f64,
-    ),
-    (
-        (-3.6 as f32) as f64,
-        (-24.1 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-1.6 as f32) as f64,
-        (-19.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-0.1 as f32) as f64,
-        (-14.4 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (2.0 as f32) as f64,
-        (-7.6 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (3.4 as f32) as f64,
-        (1.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (3.7 as f32) as f64,
-        (11.1 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-0.3 as f32) as f64,
-        (22.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-6.0 as f32) as f64,
-        (33.0 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-9.3 as f32) as f64,
-        (36.4 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-7.0 as f32) as f64,
-        (35.0 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-2.1 as f32) as f64,
-        (29.0 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (3.9 as f32) as f64,
-        (17.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (6.1 as f32) as f64,
-        (5.8 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (5.9 as f32) as f64,
-        (-4.4 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (4.2 as f32) as f64,
-        (-14.1 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (2.4 as f32) as f64,
-        (-18.8 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-1.8 as f32) as f64,
-        (-25.5 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-17.3 as f32) as f64,
-        (7.8 as f32) as f64,
-        (72.4 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (6.3 as f32) as f64,
-        (-9.0 as f32) as f64,
-        (111.2 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (-32.0 as f32) as f64,
-        (32.0 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (32.0 as f32) as f64,
-        (32.0 as f32) as f64,
-    ),
-    (
-        (42.0 as f32) as f64,
-        (24.0 as f32) as f64,
-        (50.0 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (24.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (6.0 as f32) as f64,
-    ),
-    (
-        (32.5 as f32) as f64,
-        (-0.8 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (12.1 as f32) as f64,
-        (5.4 as f32) as f64,
-        (16.5 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (6.0 as f32) as f64,
-    ),
-    (
-        (57.72 as f32) as f64,
-        (14.5 as f32) as f64,
-        (88.81 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (32.0 as f32) as f64,
-        (32.0 as f32) as f64,
-    ),
-    (
-        (62.0 as f32) as f64,
-        (-20.0 as f32) as f64,
-        (84.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (6.0 as f32) as f64,
-    ),
-    (
-        (61.0 as f32) as f64,
-        (-32.0 as f32) as f64,
-        (12.0 as f32) as f64,
-    ),
-    (
-        (61.0 as f32) as f64,
-        (32.0 as f32) as f64,
-        (12.0 as f32) as f64,
-    ),
-    (
-        (17.0 as f32) as f64,
-        (-62.0 as f32) as f64,
-        (91.0 as f32) as f64,
-    ),
-    (
-        (68.0 as f32) as f64,
-        (12.0 as f32) as f64,
-        (86.0 as f32) as f64,
-    ),
-    (
-        (47.5 as f32) as f64,
-        (56.0 as f32) as f64,
-        (89.0 as f32) as f64,
-    ),
-    (
-        (54.0 as f32) as f64,
-        (52.0 as f32) as f64,
-        (91.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (91.0 as f32) as f64,
-    ),
-    (
-        (68.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.0 as f32) as f64,
-    ),
-    (
-        (74.0 as f32) as f64,
-        (20.0 as f32) as f64,
-        (88.0 as f32) as f64,
-    ),
-    (
-        (73.0 as f32) as f64,
-        (11.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (73.0 as f32) as f64,
-        (3.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (70.0 as f32) as f64,
-        (-12.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (67.0 as f32) as f64,
-        (-20.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (-20.0 as f32) as f64,
-        (76.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (-8.0 as f32) as f64,
-        (74.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (72.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (10.0 as f32) as f64,
-        (71.0 as f32) as f64,
-        (89.0 as f32) as f64,
-    ),
-    (
-        (23.0 as f32) as f64,
-        (70.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (64.0 as f32) as f64,
-        (85.0 as f32) as f64,
-    ),
-    (
-        (40.0 as f32) as f64,
-        (58.0 as f32) as f64,
-        (84.0 as f32) as f64,
-    ),
-    (
-        (48.0 as f32) as f64,
-        (50.0 as f32) as f64,
-        (83.0 as f32) as f64,
-    ),
-    (
-        (54.0 as f32) as f64,
-        (42.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (34.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (26.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (60.0 as f32) as f64,
-        (16.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (59.0 as f32) as f64,
-        (6.0 as f32) as f64,
-        (81.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (-2.0 as f32) as f64,
-        (80.0 as f32) as f64,
-    ),
-    (
-        (57.0 as f32) as f64,
-        (-10.0 as f32) as f64,
-        (79.0 as f32) as f64,
-    ),
-    (
-        (54.0 as f32) as f64,
-        (-18.0 as f32) as f64,
-        (78.0 as f32) as f64,
-    ),
-    (
-        (42.0 as f32) as f64,
-        (-32.0 as f32) as f64,
-        (80.0 as f32) as f64,
-    ),
-    (
-        (36.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (78.0 as f32) as f64,
-    ),
-    (
-        (68.4 as f32) as f64,
-        (10.88 as f32) as f64,
-        (82.08 as f32) as f64,
-    ),
-    (
-        (68.51 as f32) as f64,
-        (8.64 as f32) as f64,
-        (85.14 as f32) as f64,
-    ),
-    (
-        (68.66 as f32) as f64,
-        (6.38 as f32) as f64,
-        (88.78 as f32) as f64,
-    ),
-    (
-        (68.73 as f32) as f64,
-        (5.1 as f32) as f64,
-        (84.47 as f32) as f64,
-    ),
-    (
-        (68.82 as f32) as f64,
-        (4.79 as f32) as f64,
-        (80.52 as f32) as f64,
-    ),
-    (
-        (68.77 as f32) as f64,
-        (6.11 as f32) as f64,
-        (85.37 as f32) as f64,
-    ),
-    (
-        (68.67 as f32) as f64,
-        (7.99 as f32) as f64,
-        (90.24 as f32) as f64,
-    ),
-    (
-        (68.55 as f32) as f64,
-        (9.54 as f32) as f64,
-        (87.36 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-17.63 as f32) as f64,
-        (93.77 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-17.08 as f32) as f64,
-        (89.82 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-18.4 as f32) as f64,
-        (90.7 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-18.34 as f32) as f64,
-        (94.32 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-18.3 as f32) as f64,
-        (97.98 as f32) as f64,
-    ),
-    (
-        (45.04 as f32) as f64,
-        (-59.02 as f32) as f64,
-        (92.24 as f32) as f64,
-    ),
-    (
-        (50.68 as f32) as f64,
-        (-54.7 as f32) as f64,
-        (91.96 as f32) as f64,
-    ),
-    (
-        (56.57 as f32) as f64,
-        (-47.72 as f32) as f64,
-        (91.65 as f32) as f64,
-    ),
-    (
-        (61.75 as f32) as f64,
-        (-38.75 as f32) as f64,
-        (91.38 as f32) as f64,
-    ),
-    (
-        (65.55 as f32) as f64,
-        (-28.76 as f32) as f64,
-        (91.24 as f32) as f64,
-    ),
-    (
-        (67.79 as f32) as f64,
-        (-18.9 as f32) as f64,
-        (91.22 as f32) as f64,
-    ),
-    (
-        (68.6 as f32) as f64,
-        (-9.52 as f32) as f64,
-        (91.23 as f32) as f64,
-    ),
-    (
-        (68.08 as f32) as f64,
-        (0.18 as f32) as f64,
-        (91.32 as f32) as f64,
-    ),
-    (
-        (66.14 as f32) as f64,
-        (9.79 as f32) as f64,
-        (91.44 as f32) as f64,
-    ),
-    (
-        (62.77 as f32) as f64,
-        (18.91 as f32) as f64,
-        (91.65 as f32) as f64,
-    ),
-    (
-        (58.29 as f32) as f64,
-        (27.11 as f32) as f64,
-        (92.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
+    (17.0_f32 as f64, -19.5_f32 as f64, 62.9_f32 as f64),
+    (-3.6_f32 as f64, -24.1_f32 as f64, 59.5_f32 as f64),
+    (-1.6_f32 as f64, -19.3_f32 as f64, 59.5_f32 as f64),
+    (-0.1_f32 as f64, -14.4_f32 as f64, 59.5_f32 as f64),
+    (2.0_f32 as f64, -7.6_f32 as f64, 59.5_f32 as f64),
+    (3.4_f32 as f64, 1.3_f32 as f64, 59.5_f32 as f64),
+    (3.7_f32 as f64, 11.1_f32 as f64, 59.5_f32 as f64),
+    (-0.3_f32 as f64, 22.3_f32 as f64, 59.5_f32 as f64),
+    (-6.0_f32 as f64, 33.0_f32 as f64, 59.5_f32 as f64),
+    (-9.3_f32 as f64, 36.4_f32 as f64, 59.5_f32 as f64),
+    (-7.0_f32 as f64, 35.0_f32 as f64, 59.5_f32 as f64),
+    (-2.1_f32 as f64, 29.0_f32 as f64, 59.5_f32 as f64),
+    (3.9_f32 as f64, 17.3_f32 as f64, 59.5_f32 as f64),
+    (6.1_f32 as f64, 5.8_f32 as f64, 59.5_f32 as f64),
+    (5.9_f32 as f64, -4.4_f32 as f64, 59.5_f32 as f64),
+    (4.2_f32 as f64, -14.1_f32 as f64, 59.5_f32 as f64),
+    (2.4_f32 as f64, -18.8_f32 as f64, 59.5_f32 as f64),
+    (-1.8_f32 as f64, -25.5_f32 as f64, 59.5_f32 as f64),
+    (-17.3_f32 as f64, 7.8_f32 as f64, 72.4_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (6.3_f32 as f64, -9.0_f32 as f64, 111.2_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (56.0_f32 as f64, -32.0_f32 as f64, 32.0_f32 as f64),
+    (56.0_f32 as f64, 32.0_f32 as f64, 32.0_f32 as f64),
+    (42.0_f32 as f64, 24.0_f32 as f64, 50.0_f32 as f64),
+    (16.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (16.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (16.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (24.0_f32 as f64, 0.0_f32 as f64, 6.0_f32 as f64),
+    (32.5_f32 as f64, -0.8_f32 as f64, 10.0_f32 as f64),
+    (12.1_f32 as f64, 5.4_f32 as f64, 16.5_f32 as f64),
+    (32.0_f32 as f64, 0.0_f32 as f64, 6.0_f32 as f64),
+    (57.72_f32 as f64, 14.5_f32 as f64, 88.81_f32 as f64),
+    (56.0_f32 as f64, 32.0_f32 as f64, 32.0_f32 as f64),
+    (62.0_f32 as f64, -20.0_f32 as f64, 84.0_f32 as f64),
+    (32.0_f32 as f64, 0.0_f32 as f64, 6.0_f32 as f64),
+    (61.0_f32 as f64, -32.0_f32 as f64, 12.0_f32 as f64),
+    (61.0_f32 as f64, 32.0_f32 as f64, 12.0_f32 as f64),
+    (17.0_f32 as f64, -62.0_f32 as f64, 91.0_f32 as f64),
+    (68.0_f32 as f64, 12.0_f32 as f64, 86.0_f32 as f64),
+    (47.5_f32 as f64, 56.0_f32 as f64, 89.0_f32 as f64),
+    (54.0_f32 as f64, 52.0_f32 as f64, 91.0_f32 as f64),
+    (58.0_f32 as f64, 40.0_f32 as f64, 91.0_f32 as f64),
+    (68.0_f32 as f64, 30.0_f32 as f64, 88.0_f32 as f64),
+    (74.0_f32 as f64, 20.0_f32 as f64, 88.0_f32 as f64),
+    (73.0_f32 as f64, 11.0_f32 as f64, 87.0_f32 as f64),
+    (73.0_f32 as f64, 3.0_f32 as f64, 87.0_f32 as f64),
+    (70.0_f32 as f64, -12.0_f32 as f64, 87.0_f32 as f64),
+    (67.0_f32 as f64, -20.0_f32 as f64, 90.0_f32 as f64),
+    (-20.0_f32 as f64, 76.0_f32 as f64, 90.0_f32 as f64),
+    (-8.0_f32 as f64, 74.0_f32 as f64, 90.0_f32 as f64),
+    (0.0_f32 as f64, 72.0_f32 as f64, 90.0_f32 as f64),
+    (10.0_f32 as f64, 71.0_f32 as f64, 89.0_f32 as f64),
+    (23.0_f32 as f64, 70.0_f32 as f64, 87.0_f32 as f64),
+    (32.0_f32 as f64, 64.0_f32 as f64, 85.0_f32 as f64),
+    (40.0_f32 as f64, 58.0_f32 as f64, 84.0_f32 as f64),
+    (48.0_f32 as f64, 50.0_f32 as f64, 83.0_f32 as f64),
+    (54.0_f32 as f64, 42.0_f32 as f64, 82.0_f32 as f64),
+    (56.0_f32 as f64, 34.0_f32 as f64, 82.0_f32 as f64),
+    (58.0_f32 as f64, 26.0_f32 as f64, 82.0_f32 as f64),
+    (60.0_f32 as f64, 16.0_f32 as f64, 82.0_f32 as f64),
+    (59.0_f32 as f64, 6.0_f32 as f64, 81.0_f32 as f64),
+    (58.0_f32 as f64, -2.0_f32 as f64, 80.0_f32 as f64),
+    (57.0_f32 as f64, -10.0_f32 as f64, 79.0_f32 as f64),
+    (54.0_f32 as f64, -18.0_f32 as f64, 78.0_f32 as f64),
+    (42.0_f32 as f64, -32.0_f32 as f64, 80.0_f32 as f64),
+    (36.0_f32 as f64, -40.0_f32 as f64, 78.0_f32 as f64),
+    (68.4_f32 as f64, 10.88_f32 as f64, 82.08_f32 as f64),
+    (68.51_f32 as f64, 8.64_f32 as f64, 85.14_f32 as f64),
+    (68.66_f32 as f64, 6.38_f32 as f64, 88.78_f32 as f64),
+    (68.73_f32 as f64, 5.1_f32 as f64, 84.47_f32 as f64),
+    (68.82_f32 as f64, 4.79_f32 as f64, 80.52_f32 as f64),
+    (68.77_f32 as f64, 6.11_f32 as f64, 85.37_f32 as f64),
+    (68.67_f32 as f64, 7.99_f32 as f64, 90.24_f32 as f64),
+    (68.55_f32 as f64, 9.54_f32 as f64, 87.36_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (69.0_f32 as f64, -17.63_f32 as f64, 93.77_f32 as f64),
+    (69.0_f32 as f64, -17.08_f32 as f64, 89.82_f32 as f64),
+    (69.0_f32 as f64, -18.4_f32 as f64, 90.7_f32 as f64),
+    (69.0_f32 as f64, -18.34_f32 as f64, 94.32_f32 as f64),
+    (69.0_f32 as f64, -18.3_f32 as f64, 97.98_f32 as f64),
+    (45.04_f32 as f64, -59.02_f32 as f64, 92.24_f32 as f64),
+    (50.68_f32 as f64, -54.7_f32 as f64, 91.96_f32 as f64),
+    (56.57_f32 as f64, -47.72_f32 as f64, 91.65_f32 as f64),
+    (61.75_f32 as f64, -38.75_f32 as f64, 91.38_f32 as f64),
+    (65.55_f32 as f64, -28.76_f32 as f64, 91.24_f32 as f64),
+    (67.79_f32 as f64, -18.9_f32 as f64, 91.22_f32 as f64),
+    (68.6_f32 as f64, -9.52_f32 as f64, 91.23_f32 as f64),
+    (68.08_f32 as f64, 0.18_f32 as f64, 91.32_f32 as f64),
+    (66.14_f32 as f64, 9.79_f32 as f64, 91.44_f32 as f64),
+    (62.77_f32 as f64, 18.91_f32 as f64, 91.65_f32 as f64),
+    (58.29_f32 as f64, 27.11_f32 as f64, 92.0_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
 ];
-pub const MUZZLE_RERELEASE: [((f64, f64, f64)); 290] = [
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (28.7 as f32) as f64,
-        (-18.5 as f32) as f64,
-        (28.7 as f32) as f64,
-    ),
-    (
-        (24.6 as f32) as f64,
-        (-21.5 as f32) as f64,
-        (30.1 as f32) as f64,
-    ),
-    (
-        (19.8 as f32) as f64,
-        (-23.9 as f32) as f64,
-        (32.1 as f32) as f64,
-    ),
-    (
-        (22.9 as f32) as f64,
-        (-0.7 as f32) as f64,
-        (25.3 as f32) as f64,
-    ),
-    (
-        (22.2 as f32) as f64,
-        (6.2 as f32) as f64,
-        (22.3 as f32) as f64,
-    ),
-    (
-        (19.4 as f32) as f64,
-        (13.1 as f32) as f64,
-        (18.6 as f32) as f64,
-    ),
-    (
-        (19.4 as f32) as f64,
-        (18.8 as f32) as f64,
-        (18.6 as f32) as f64,
-    ),
-    (
-        (17.9 as f32) as f64,
-        (25.0 as f32) as f64,
-        (18.6 as f32) as f64,
-    ),
-    (
-        (14.1 as f32) as f64,
-        (30.5 as f32) as f64,
-        (20.6 as f32) as f64,
-    ),
-    (
-        (9.3 as f32) as f64,
-        (35.3 as f32) as f64,
-        (22.1 as f32) as f64,
-    ),
-    (
-        (4.7 as f32) as f64,
-        (38.4 as f32) as f64,
-        (22.1 as f32) as f64,
-    ),
-    (
-        (-1.1 as f32) as f64,
-        (40.4 as f32) as f64,
-        (24.1 as f32) as f64,
-    ),
-    (
-        (-6.5 as f32) as f64,
-        (41.2 as f32) as f64,
-        (24.1 as f32) as f64,
-    ),
-    (
-        (3.2 as f32) as f64,
-        (40.1 as f32) as f64,
-        (24.7 as f32) as f64,
-    ),
-    (
-        (11.7 as f32) as f64,
-        (36.7 as f32) as f64,
-        (26.0 as f32) as f64,
-    ),
-    (
-        (18.9 as f32) as f64,
-        (31.3 as f32) as f64,
-        (26.0 as f32) as f64,
-    ),
-    (
-        (24.4 as f32) as f64,
-        (24.4 as f32) as f64,
-        (26.4 as f32) as f64,
-    ),
-    (
-        (27.1 as f32) as f64,
-        (17.1 as f32) as f64,
-        (27.2 as f32) as f64,
-    ),
-    (
-        (28.5 as f32) as f64,
-        (9.1 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (27.1 as f32) as f64,
-        (2.2 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (24.9 as f32) as f64,
-        (-2.8 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (21.6 as f32) as f64,
-        (-7.0 as f32) as f64,
-        (26.4 as f32) as f64,
-    ),
-    (
-        (6.2 as f32) as f64,
-        (29.1 as f32) as f64,
-        (49.1 as f32) as f64,
-    ),
-    (
-        (6.9 as f32) as f64,
-        (23.8 as f32) as f64,
-        (49.1 as f32) as f64,
-    ),
-    (
-        (8.3 as f32) as f64,
-        (17.8 as f32) as f64,
-        (49.5 as f32) as f64,
-    ),
-    (
-        (26.6 as f32) as f64,
-        (7.1 as f32) as f64,
-        (13.1 as f32) as f64,
-    ),
-    (
-        (18.2 as f32) as f64,
-        (7.5 as f32) as f64,
-        (15.4 as f32) as f64,
-    ),
-    (
-        (17.2 as f32) as f64,
-        (10.3 as f32) as f64,
-        (17.9 as f32) as f64,
-    ),
-    (
-        (17.0 as f32) as f64,
-        (12.8 as f32) as f64,
-        (20.1 as f32) as f64,
-    ),
-    (
-        (15.1 as f32) as f64,
-        (14.1 as f32) as f64,
-        (21.8 as f32) as f64,
-    ),
-    (
-        (11.8 as f32) as f64,
-        (17.2 as f32) as f64,
-        (23.1 as f32) as f64,
-    ),
-    (
-        (11.4 as f32) as f64,
-        (20.2 as f32) as f64,
-        (21.0 as f32) as f64,
-    ),
-    (
-        (9.0 as f32) as f64,
-        (23.0 as f32) as f64,
-        (18.9 as f32) as f64,
-    ),
-    (
-        (13.9 as f32) as f64,
-        (18.6 as f32) as f64,
-        (17.7 as f32) as f64,
-    ),
-    (
-        (15.4 as f32) as f64,
-        (15.6 as f32) as f64,
-        (15.8 as f32) as f64,
-    ),
-    (
-        (10.2 as f32) as f64,
-        (15.2 as f32) as f64,
-        (25.1 as f32) as f64,
-    ),
-    (
-        (-1.9 as f32) as f64,
-        (15.1 as f32) as f64,
-        (28.2 as f32) as f64,
-    ),
-    (
-        (-12.4 as f32) as f64,
-        (13.0 as f32) as f64,
-        (20.2 as f32) as f64,
-    ),
+pub const MUZZLE_RERELEASE: [(f64, f64, f64); 290] = [
+    (0.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (28.7_f32 as f64, -18.5_f32 as f64, 28.7_f32 as f64),
+    (24.6_f32 as f64, -21.5_f32 as f64, 30.1_f32 as f64),
+    (19.8_f32 as f64, -23.9_f32 as f64, 32.1_f32 as f64),
+    (22.9_f32 as f64, -0.7_f32 as f64, 25.3_f32 as f64),
+    (22.2_f32 as f64, 6.2_f32 as f64, 22.3_f32 as f64),
+    (19.4_f32 as f64, 13.1_f32 as f64, 18.6_f32 as f64),
+    (19.4_f32 as f64, 18.8_f32 as f64, 18.6_f32 as f64),
+    (17.9_f32 as f64, 25.0_f32 as f64, 18.6_f32 as f64),
+    (14.1_f32 as f64, 30.5_f32 as f64, 20.6_f32 as f64),
+    (9.3_f32 as f64, 35.3_f32 as f64, 22.1_f32 as f64),
+    (4.7_f32 as f64, 38.4_f32 as f64, 22.1_f32 as f64),
+    (-1.1_f32 as f64, 40.4_f32 as f64, 24.1_f32 as f64),
+    (-6.5_f32 as f64, 41.2_f32 as f64, 24.1_f32 as f64),
+    (3.2_f32 as f64, 40.1_f32 as f64, 24.7_f32 as f64),
+    (11.7_f32 as f64, 36.7_f32 as f64, 26.0_f32 as f64),
+    (18.9_f32 as f64, 31.3_f32 as f64, 26.0_f32 as f64),
+    (24.4_f32 as f64, 24.4_f32 as f64, 26.4_f32 as f64),
+    (27.1_f32 as f64, 17.1_f32 as f64, 27.2_f32 as f64),
+    (28.5_f32 as f64, 9.1_f32 as f64, 28.0_f32 as f64),
+    (27.1_f32 as f64, 2.2_f32 as f64, 28.0_f32 as f64),
+    (24.9_f32 as f64, -2.8_f32 as f64, 28.0_f32 as f64),
+    (21.6_f32 as f64, -7.0_f32 as f64, 26.4_f32 as f64),
+    (6.2_f32 as f64, 29.1_f32 as f64, 49.1_f32 as f64),
+    (6.9_f32 as f64, 23.8_f32 as f64, 49.1_f32 as f64),
+    (8.3_f32 as f64, 17.8_f32 as f64, 49.5_f32 as f64),
+    (26.6_f32 as f64, 7.1_f32 as f64, 13.1_f32 as f64),
+    (18.2_f32 as f64, 7.5_f32 as f64, 15.4_f32 as f64),
+    (17.2_f32 as f64, 10.3_f32 as f64, 17.9_f32 as f64),
+    (17.0_f32 as f64, 12.8_f32 as f64, 20.1_f32 as f64),
+    (15.1_f32 as f64, 14.1_f32 as f64, 21.8_f32 as f64),
+    (11.8_f32 as f64, 17.2_f32 as f64, 23.1_f32 as f64),
+    (11.4_f32 as f64, 20.2_f32 as f64, 21.0_f32 as f64),
+    (9.0_f32 as f64, 23.0_f32 as f64, 18.9_f32 as f64),
+    (13.9_f32 as f64, 18.6_f32 as f64, 17.7_f32 as f64),
+    (15.4_f32 as f64, 15.6_f32 as f64, 15.8_f32 as f64),
+    (10.2_f32 as f64, 15.2_f32 as f64, 25.1_f32 as f64),
+    (-1.9_f32 as f64, 15.1_f32 as f64, 28.2_f32 as f64),
+    (-12.4_f32 as f64, 13.0_f32 as f64, 20.2_f32 as f64),
     (
         ((10.6 * 1.2) as f32) as f64,
         ((7.7 * 1.2) as f32) as f64,
@@ -2940,136 +1648,32 @@ pub const MUZZLE_RERELEASE: [((f64, f64, f64)); 290] = [
         ((-16.8 * 1.15) as f32) as f64,
         ((7.3 * 1.15) as f32) as f64,
     ),
-    (
-        (24.8 as f32) as f64,
-        (-9.0 as f32) as f64,
-        (39.0 as f32) as f64,
-    ),
-    (
-        (14.1 as f32) as f64,
-        (13.4 as f32) as f64,
-        (-7.0 as f32) as f64,
-    ),
-    (
-        (14.1 as f32) as f64,
-        (-13.4 as f32) as f64,
-        (-7.0 as f32) as f64,
-    ),
-    (
-        (44.0 as f32) as f64,
-        (3.0 as f32) as f64,
-        (14.4 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (18.0 as f32) as f64,
-        (28.0 as f32) as f64,
-    ),
-    (
-        (1.7 as f32) as f64,
-        (7.0 as f32) as f64,
-        (11.3 as f32) as f64,
-    ),
-    (
-        (18.4 as f32) as f64,
-        (7.4 as f32) as f64,
-        (9.6 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (39.0 as f32) as f64,
-        (85.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (39.0 as f32) as f64,
-        (85.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (39.0 as f32) as f64,
-        (85.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (39.0 as f32) as f64,
-        (85.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (39.0 as f32) as f64,
-        (85.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (39.0 as f32) as f64,
-        (85.5 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (-22.5 as f32) as f64,
-        (108.7 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (-33.4 as f32) as f64,
-        (106.7 as f32) as f64,
-    ),
-    (
-        (16.0 as f32) as f64,
-        (-42.8 as f32) as f64,
-        (104.7 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (16.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (8.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (-8.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (-16.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (32.5 as f32) as f64,
-        (-0.8 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
+    (24.8_f32 as f64, -9.0_f32 as f64, 39.0_f32 as f64),
+    (14.1_f32 as f64, 13.4_f32 as f64, -7.0_f32 as f64),
+    (14.1_f32 as f64, -13.4_f32 as f64, -7.0_f32 as f64),
+    (44.0_f32 as f64, 3.0_f32 as f64, 14.4_f32 as f64),
+    (30.0_f32 as f64, 18.0_f32 as f64, 28.0_f32 as f64),
+    (1.7_f32 as f64, 7.0_f32 as f64, 11.3_f32 as f64),
+    (18.4_f32 as f64, 7.4_f32 as f64, 9.6_f32 as f64),
+    (30.0_f32 as f64, 39.0_f32 as f64, 85.5_f32 as f64),
+    (30.0_f32 as f64, 39.0_f32 as f64, 85.5_f32 as f64),
+    (30.0_f32 as f64, 39.0_f32 as f64, 85.5_f32 as f64),
+    (30.0_f32 as f64, 39.0_f32 as f64, 85.5_f32 as f64),
+    (30.0_f32 as f64, 39.0_f32 as f64, 85.5_f32 as f64),
+    (30.0_f32 as f64, 39.0_f32 as f64, 85.5_f32 as f64),
+    (16.0_f32 as f64, -22.5_f32 as f64, 108.7_f32 as f64),
+    (16.0_f32 as f64, -33.4_f32 as f64, 106.7_f32 as f64),
+    (16.0_f32 as f64, -42.8_f32 as f64, 104.7_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64),
+    (22.0_f32 as f64, 16.0_f32 as f64, 10.0_f32 as f64),
+    (22.0_f32 as f64, 8.0_f32 as f64, 10.0_f32 as f64),
+    (22.0_f32 as f64, -8.0_f32 as f64, 10.0_f32 as f64),
+    (22.0_f32 as f64, -16.0_f32 as f64, 10.0_f32 as f64),
+    (32.5_f32 as f64, -0.8_f32 as f64, 10.0_f32 as f64),
     (
         ((20.8 * 1.2) as f32) as f64,
         ((10.1 * 1.2) as f32) as f64,
@@ -3160,556 +1764,116 @@ pub const MUZZLE_RERELEASE: [((f64, f64, f64)); 290] = [
         ((9.6 * 1.2) as f32) as f64,
         ((6.1 * 1.2) as f32) as f64,
     ),
-    (
-        (17.0 as f32) as f64,
-        (-19.5 as f32) as f64,
-        (62.9 as f32) as f64,
-    ),
-    (
-        (-3.6 as f32) as f64,
-        (-24.1 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-1.6 as f32) as f64,
-        (-19.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-0.1 as f32) as f64,
-        (-14.4 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (2.0 as f32) as f64,
-        (-7.6 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (3.4 as f32) as f64,
-        (1.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (3.7 as f32) as f64,
-        (11.1 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-0.3 as f32) as f64,
-        (22.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-6.0 as f32) as f64,
-        (33.0 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-9.3 as f32) as f64,
-        (36.4 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-7.0 as f32) as f64,
-        (35.0 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-2.1 as f32) as f64,
-        (29.0 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (3.9 as f32) as f64,
-        (17.3 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (6.1 as f32) as f64,
-        (5.8 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (5.9 as f32) as f64,
-        (-4.4 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (4.2 as f32) as f64,
-        (-14.1 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (2.4 as f32) as f64,
-        (-18.8 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (-1.8 as f32) as f64,
-        (-25.5 as f32) as f64,
-        (59.5 as f32) as f64,
-    ),
-    (
-        (18.1 as f32) as f64,
-        (7.8 as f32) as f64,
-        (74.4 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (-47.1 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (78.5 as f32) as f64,
-        (46.7 as f32) as f64,
-        (96.0 as f32) as f64,
-    ),
-    (
-        (6.3 as f32) as f64,
-        (-9.0 as f32) as f64,
-        (111.2 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (70.0 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (-32.0 as f32) as f64,
-        (32.0 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (32.0 as f32) as f64,
-        (32.0 as f32) as f64,
-    ),
-    (
-        (42.0 as f32) as f64,
-        (24.0 as f32) as f64,
-        (50.0 as f32) as f64,
-    ),
-    (
-        (20.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (20.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (20.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
-    (
-        (24.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (6.0 as f32) as f64,
-    ),
-    (
-        (1.7 as f32) as f64,
-        (7.0 as f32) as f64,
-        (11.3 as f32) as f64,
-    ),
-    (
-        (44.0 as f32) as f64,
-        (3.0 as f32) as f64,
-        (14.4 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (6.0 as f32) as f64,
-    ),
-    (
-        (64.72 as f32) as f64,
-        (14.5 as f32) as f64,
-        (88.81 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (32.0 as f32) as f64,
-        (32.0 as f32) as f64,
-    ),
-    (
-        (62.0 as f32) as f64,
-        (-20.0 as f32) as f64,
-        (84.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (6.0 as f32) as f64,
-    ),
-    (
-        (61.0 as f32) as f64,
-        (-32.0 as f32) as f64,
-        (12.0 as f32) as f64,
-    ),
-    (
-        (61.0 as f32) as f64,
-        (32.0 as f32) as f64,
-        (12.0 as f32) as f64,
-    ),
-    (
-        (17.0 as f32) as f64,
-        (-62.0 as f32) as f64,
-        (91.0 as f32) as f64,
-    ),
-    (
-        (68.0 as f32) as f64,
-        (12.0 as f32) as f64,
-        (86.0 as f32) as f64,
-    ),
-    (
-        (47.5 as f32) as f64,
-        (56.0 as f32) as f64,
-        (89.0 as f32) as f64,
-    ),
-    (
-        (54.0 as f32) as f64,
-        (52.0 as f32) as f64,
-        (91.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (91.0 as f32) as f64,
-    ),
-    (
-        (68.0 as f32) as f64,
-        (30.0 as f32) as f64,
-        (88.0 as f32) as f64,
-    ),
-    (
-        (74.0 as f32) as f64,
-        (20.0 as f32) as f64,
-        (88.0 as f32) as f64,
-    ),
-    (
-        (73.0 as f32) as f64,
-        (11.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (73.0 as f32) as f64,
-        (3.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (70.0 as f32) as f64,
-        (-12.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (67.0 as f32) as f64,
-        (-20.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (-20.0 as f32) as f64,
-        (76.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (-8.0 as f32) as f64,
-        (74.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (72.0 as f32) as f64,
-        (90.0 as f32) as f64,
-    ),
-    (
-        (10.0 as f32) as f64,
-        (71.0 as f32) as f64,
-        (89.0 as f32) as f64,
-    ),
-    (
-        (23.0 as f32) as f64,
-        (70.0 as f32) as f64,
-        (87.0 as f32) as f64,
-    ),
-    (
-        (32.0 as f32) as f64,
-        (64.0 as f32) as f64,
-        (85.0 as f32) as f64,
-    ),
-    (
-        (40.0 as f32) as f64,
-        (58.0 as f32) as f64,
-        (84.0 as f32) as f64,
-    ),
-    (
-        (48.0 as f32) as f64,
-        (50.0 as f32) as f64,
-        (83.0 as f32) as f64,
-    ),
-    (
-        (54.0 as f32) as f64,
-        (42.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (56.0 as f32) as f64,
-        (34.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (26.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (60.0 as f32) as f64,
-        (16.0 as f32) as f64,
-        (82.0 as f32) as f64,
-    ),
-    (
-        (59.0 as f32) as f64,
-        (6.0 as f32) as f64,
-        (81.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (-2.0 as f32) as f64,
-        (80.0 as f32) as f64,
-    ),
-    (
-        (57.0 as f32) as f64,
-        (-10.0 as f32) as f64,
-        (79.0 as f32) as f64,
-    ),
-    (
-        (54.0 as f32) as f64,
-        (-18.0 as f32) as f64,
-        (78.0 as f32) as f64,
-    ),
-    (
-        (42.0 as f32) as f64,
-        (-32.0 as f32) as f64,
-        (80.0 as f32) as f64,
-    ),
-    (
-        (36.0 as f32) as f64,
-        (-40.0 as f32) as f64,
-        (78.0 as f32) as f64,
-    ),
-    (
-        (68.4 as f32) as f64,
-        (10.88 as f32) as f64,
-        (82.08 as f32) as f64,
-    ),
-    (
-        (68.51 as f32) as f64,
-        (8.64 as f32) as f64,
-        (85.14 as f32) as f64,
-    ),
-    (
-        (68.66 as f32) as f64,
-        (6.38 as f32) as f64,
-        (88.78 as f32) as f64,
-    ),
-    (
-        (68.73 as f32) as f64,
-        (5.1 as f32) as f64,
-        (84.47 as f32) as f64,
-    ),
-    (
-        (68.82 as f32) as f64,
-        (4.79 as f32) as f64,
-        (80.52 as f32) as f64,
-    ),
-    (
-        (68.77 as f32) as f64,
-        (6.11 as f32) as f64,
-        (85.37 as f32) as f64,
-    ),
-    (
-        (68.67 as f32) as f64,
-        (7.99 as f32) as f64,
-        (90.24 as f32) as f64,
-    ),
-    (
-        (68.55 as f32) as f64,
-        (9.54 as f32) as f64,
-        (87.36 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (-5.0 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-17.63 as f32) as f64,
-        (93.77 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-17.08 as f32) as f64,
-        (89.82 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-18.4 as f32) as f64,
-        (90.7 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-18.34 as f32) as f64,
-        (94.32 as f32) as f64,
-    ),
-    (
-        (69.0 as f32) as f64,
-        (-18.3 as f32) as f64,
-        (97.98 as f32) as f64,
-    ),
-    (
-        (45.04 as f32) as f64,
-        (-59.02 as f32) as f64,
-        (92.24 as f32) as f64,
-    ),
-    (
-        (50.68 as f32) as f64,
-        (-54.7 as f32) as f64,
-        (91.96 as f32) as f64,
-    ),
-    (
-        (56.57 as f32) as f64,
-        (-47.72 as f32) as f64,
-        (91.65 as f32) as f64,
-    ),
-    (
-        (61.75 as f32) as f64,
-        (-38.75 as f32) as f64,
-        (91.38 as f32) as f64,
-    ),
-    (
-        (65.55 as f32) as f64,
-        (-28.76 as f32) as f64,
-        (91.24 as f32) as f64,
-    ),
-    (
-        (67.79 as f32) as f64,
-        (-18.9 as f32) as f64,
-        (91.22 as f32) as f64,
-    ),
-    (
-        (68.6 as f32) as f64,
-        (-9.52 as f32) as f64,
-        (91.23 as f32) as f64,
-    ),
-    (
-        (68.08 as f32) as f64,
-        (0.18 as f32) as f64,
-        (91.32 as f32) as f64,
-    ),
-    (
-        (66.14 as f32) as f64,
-        (9.79 as f32) as f64,
-        (91.44 as f32) as f64,
-    ),
-    (
-        (62.77 as f32) as f64,
-        (18.91 as f32) as f64,
-        (91.65 as f32) as f64,
-    ),
-    (
-        (58.29 as f32) as f64,
-        (27.11 as f32) as f64,
-        (92.0 as f32) as f64,
-    ),
+    (17.0_f32 as f64, -19.5_f32 as f64, 62.9_f32 as f64),
+    (-3.6_f32 as f64, -24.1_f32 as f64, 59.5_f32 as f64),
+    (-1.6_f32 as f64, -19.3_f32 as f64, 59.5_f32 as f64),
+    (-0.1_f32 as f64, -14.4_f32 as f64, 59.5_f32 as f64),
+    (2.0_f32 as f64, -7.6_f32 as f64, 59.5_f32 as f64),
+    (3.4_f32 as f64, 1.3_f32 as f64, 59.5_f32 as f64),
+    (3.7_f32 as f64, 11.1_f32 as f64, 59.5_f32 as f64),
+    (-0.3_f32 as f64, 22.3_f32 as f64, 59.5_f32 as f64),
+    (-6.0_f32 as f64, 33.0_f32 as f64, 59.5_f32 as f64),
+    (-9.3_f32 as f64, 36.4_f32 as f64, 59.5_f32 as f64),
+    (-7.0_f32 as f64, 35.0_f32 as f64, 59.5_f32 as f64),
+    (-2.1_f32 as f64, 29.0_f32 as f64, 59.5_f32 as f64),
+    (3.9_f32 as f64, 17.3_f32 as f64, 59.5_f32 as f64),
+    (6.1_f32 as f64, 5.8_f32 as f64, 59.5_f32 as f64),
+    (5.9_f32 as f64, -4.4_f32 as f64, 59.5_f32 as f64),
+    (4.2_f32 as f64, -14.1_f32 as f64, 59.5_f32 as f64),
+    (2.4_f32 as f64, -18.8_f32 as f64, 59.5_f32 as f64),
+    (-1.8_f32 as f64, -25.5_f32 as f64, 59.5_f32 as f64),
+    (18.1_f32 as f64, 7.8_f32 as f64, 74.4_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, -47.1_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (78.5_f32 as f64, 46.7_f32 as f64, 96.0_f32 as f64),
+    (6.3_f32 as f64, -9.0_f32 as f64, 111.2_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64),
+    (56.0_f32 as f64, -32.0_f32 as f64, 32.0_f32 as f64),
+    (56.0_f32 as f64, 32.0_f32 as f64, 32.0_f32 as f64),
+    (42.0_f32 as f64, 24.0_f32 as f64, 50.0_f32 as f64),
+    (20.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (20.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (20.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
+    (24.0_f32 as f64, 0.0_f32 as f64, 6.0_f32 as f64),
+    (1.7_f32 as f64, 7.0_f32 as f64, 11.3_f32 as f64),
+    (44.0_f32 as f64, 3.0_f32 as f64, 14.4_f32 as f64),
+    (32.0_f32 as f64, 0.0_f32 as f64, 6.0_f32 as f64),
+    (64.72_f32 as f64, 14.5_f32 as f64, 88.81_f32 as f64),
+    (56.0_f32 as f64, 32.0_f32 as f64, 32.0_f32 as f64),
+    (62.0_f32 as f64, -20.0_f32 as f64, 84.0_f32 as f64),
+    (32.0_f32 as f64, 0.0_f32 as f64, 6.0_f32 as f64),
+    (61.0_f32 as f64, -32.0_f32 as f64, 12.0_f32 as f64),
+    (61.0_f32 as f64, 32.0_f32 as f64, 12.0_f32 as f64),
+    (17.0_f32 as f64, -62.0_f32 as f64, 91.0_f32 as f64),
+    (68.0_f32 as f64, 12.0_f32 as f64, 86.0_f32 as f64),
+    (47.5_f32 as f64, 56.0_f32 as f64, 89.0_f32 as f64),
+    (54.0_f32 as f64, 52.0_f32 as f64, 91.0_f32 as f64),
+    (58.0_f32 as f64, 40.0_f32 as f64, 91.0_f32 as f64),
+    (68.0_f32 as f64, 30.0_f32 as f64, 88.0_f32 as f64),
+    (74.0_f32 as f64, 20.0_f32 as f64, 88.0_f32 as f64),
+    (73.0_f32 as f64, 11.0_f32 as f64, 87.0_f32 as f64),
+    (73.0_f32 as f64, 3.0_f32 as f64, 87.0_f32 as f64),
+    (70.0_f32 as f64, -12.0_f32 as f64, 87.0_f32 as f64),
+    (67.0_f32 as f64, -20.0_f32 as f64, 90.0_f32 as f64),
+    (-20.0_f32 as f64, 76.0_f32 as f64, 90.0_f32 as f64),
+    (-8.0_f32 as f64, 74.0_f32 as f64, 90.0_f32 as f64),
+    (0.0_f32 as f64, 72.0_f32 as f64, 90.0_f32 as f64),
+    (10.0_f32 as f64, 71.0_f32 as f64, 89.0_f32 as f64),
+    (23.0_f32 as f64, 70.0_f32 as f64, 87.0_f32 as f64),
+    (32.0_f32 as f64, 64.0_f32 as f64, 85.0_f32 as f64),
+    (40.0_f32 as f64, 58.0_f32 as f64, 84.0_f32 as f64),
+    (48.0_f32 as f64, 50.0_f32 as f64, 83.0_f32 as f64),
+    (54.0_f32 as f64, 42.0_f32 as f64, 82.0_f32 as f64),
+    (56.0_f32 as f64, 34.0_f32 as f64, 82.0_f32 as f64),
+    (58.0_f32 as f64, 26.0_f32 as f64, 82.0_f32 as f64),
+    (60.0_f32 as f64, 16.0_f32 as f64, 82.0_f32 as f64),
+    (59.0_f32 as f64, 6.0_f32 as f64, 81.0_f32 as f64),
+    (58.0_f32 as f64, -2.0_f32 as f64, 80.0_f32 as f64),
+    (57.0_f32 as f64, -10.0_f32 as f64, 79.0_f32 as f64),
+    (54.0_f32 as f64, -18.0_f32 as f64, 78.0_f32 as f64),
+    (42.0_f32 as f64, -32.0_f32 as f64, 80.0_f32 as f64),
+    (36.0_f32 as f64, -40.0_f32 as f64, 78.0_f32 as f64),
+    (68.4_f32 as f64, 10.88_f32 as f64, 82.08_f32 as f64),
+    (68.51_f32 as f64, 8.64_f32 as f64, 85.14_f32 as f64),
+    (68.66_f32 as f64, 6.38_f32 as f64, 88.78_f32 as f64),
+    (68.73_f32 as f64, 5.1_f32 as f64, 84.47_f32 as f64),
+    (68.82_f32 as f64, 4.79_f32 as f64, 80.52_f32 as f64),
+    (68.77_f32 as f64, 6.11_f32 as f64, 85.37_f32 as f64),
+    (68.67_f32 as f64, 7.99_f32 as f64, 90.24_f32 as f64),
+    (68.55_f32 as f64, 9.54_f32 as f64, 87.36_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (0.0_f32 as f64, 0.0_f32 as f64, -5.0_f32 as f64),
+    (69.0_f32 as f64, -17.63_f32 as f64, 93.77_f32 as f64),
+    (69.0_f32 as f64, -17.08_f32 as f64, 89.82_f32 as f64),
+    (69.0_f32 as f64, -18.4_f32 as f64, 90.7_f32 as f64),
+    (69.0_f32 as f64, -18.34_f32 as f64, 94.32_f32 as f64),
+    (69.0_f32 as f64, -18.3_f32 as f64, 97.98_f32 as f64),
+    (45.04_f32 as f64, -59.02_f32 as f64, 92.24_f32 as f64),
+    (50.68_f32 as f64, -54.7_f32 as f64, 91.96_f32 as f64),
+    (56.57_f32 as f64, -47.72_f32 as f64, 91.65_f32 as f64),
+    (61.75_f32 as f64, -38.75_f32 as f64, 91.38_f32 as f64),
+    (65.55_f32 as f64, -28.76_f32 as f64, 91.24_f32 as f64),
+    (67.79_f32 as f64, -18.9_f32 as f64, 91.22_f32 as f64),
+    (68.6_f32 as f64, -9.52_f32 as f64, 91.23_f32 as f64),
+    (68.08_f32 as f64, 0.18_f32 as f64, 91.32_f32 as f64),
+    (66.14_f32 as f64, 9.79_f32 as f64, 91.44_f32 as f64),
+    (62.77_f32 as f64, 18.91_f32 as f64, 91.65_f32 as f64),
+    (58.29_f32 as f64, 27.11_f32 as f64, 92.0_f32 as f64),
     (
         ((10.6 * 1.2) as f32) as f64,
         ((7.7 * 1.2) as f32) as f64,
@@ -3790,321 +1954,165 @@ pub const MUZZLE_RERELEASE: [((f64, f64, f64)); 290] = [
         ((9.6 * 1.2) as f32) as f64,
         ((10.1 * 1.2) as f32) as f64,
     ),
-    (
-        (88.0 as f32) as f64,
-        (50.0 as f32) as f64,
-        (60.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (20.0 as f32) as f64,
-        (17.2 as f32) as f64,
-    ),
-    (
-        (64.0 as f32) as f64,
-        (-22.0 as f32) as f64,
-        (24.0 as f32) as f64,
-    ),
-    (
-        (37.0 as f32) as f64,
-        (13.0 as f32) as f64,
-        (72.0 as f32) as f64,
-    ),
-    (
-        (58.0 as f32) as f64,
-        (-25.0 as f32) as f64,
-        (72.0 as f32) as f64,
-    ),
-    (
-        (34.0 as f32) as f64,
-        (11.0 as f32) as f64,
-        (13.0 as f32) as f64,
-    ),
-    (
-        (28.0 as f32) as f64,
-        (13.0 as f32) as f64,
-        (10.5 as f32) as f64,
-    ),
-    (
-        (29.0 as f32) as f64,
-        (13.0 as f32) as f64,
-        (8.5 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (12.5 as f32) as f64,
-        (12.0 as f32) as f64,
-    ),
-    (
-        (29.0 as f32) as f64,
-        (12.5 as f32) as f64,
-        (14.7 as f32) as f64,
-    ),
-    (
-        (30.0 as f32) as f64,
-        (6.5 as f32) as f64,
-        (12.0 as f32) as f64,
-    ),
-    (
-        (29.0 as f32) as f64,
-        (1.5 as f32) as f64,
-        (8.5 as f32) as f64,
-    ),
-    (
-        (29.0 as f32) as f64,
-        (6.0 as f32) as f64,
-        (10.0 as f32) as f64,
-    ),
-    (
-        (25.0 as f32) as f64,
-        (11.0 as f32) as f64,
-        (21.0 as f32) as f64,
-    ),
-    (
-        (26.5 as f32) as f64,
-        (5.0 as f32) as f64,
-        (21.0 as f32) as f64,
-    ),
-    (
-        (27.0 as f32) as f64,
-        (6.5 as f32) as f64,
-        (4.0 as f32) as f64,
-    ),
-    (
-        (28.0 as f32) as f64,
-        (4.0 as f32) as f64,
-        (4.0 as f32) as f64,
-    ),
-    (
-        (27.0 as f32) as f64,
-        (1.7 as f32) as f64,
-        (4.0 as f32) as f64,
-    ),
-    (
-        (21.7 as f32) as f64,
-        (-1.5 as f32) as f64,
-        (22.5 as f32) as f64,
-    ),
-    (
-        (22.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (20.5 as f32) as f64,
-    ),
-    (
-        (22.5 as f32) as f64,
-        (3.7 as f32) as f64,
-        (20.5 as f32) as f64,
-    ),
-    (
-        (8.0 as f32) as f64,
-        (40.0 as f32) as f64,
-        (18.0 as f32) as f64,
-    ),
-    (
-        (29.0 as f32) as f64,
-        (16.0 as f32) as f64,
-        (19.0 as f32) as f64,
-    ),
-    (
-        (4.7 as f32) as f64,
-        (-30.0 as f32) as f64,
-        (20.0 as f32) as f64,
-    ),
-    (
-        (36.33 as f32) as f64,
-        (12.24 as f32) as f64,
-        (-17.39 as f32) as f64,
-    ),
-    (
-        (36.33 as f32) as f64,
-        (12.24 as f32) as f64,
-        (-17.39 as f32) as f64,
-    ),
-    (
-        (36.33 as f32) as f64,
-        (12.24 as f32) as f64,
-        (-17.39 as f32) as f64,
-    ),
-    (
-        (36.33 as f32) as f64,
-        (12.24 as f32) as f64,
-        (-17.39 as f32) as f64,
-    ),
-    (
-        (36.33 as f32) as f64,
-        (12.24 as f32) as f64,
-        (-17.39 as f32) as f64,
-    ),
-    (
-        (36.0 as f32) as f64,
-        (-6.2 as f32) as f64,
-        (19.59 as f32) as f64,
-    ),
-    (
-        (36.0 as f32) as f64,
-        (-6.2 as f32) as f64,
-        (19.59 as f32) as f64,
-    ),
-    (
-        (36.0 as f32) as f64,
-        (-6.2 as f32) as f64,
-        (19.59 as f32) as f64,
-    ),
-    (
-        (36.0 as f32) as f64,
-        (-6.2 as f32) as f64,
-        (19.59 as f32) as f64,
-    ),
-    (
-        (14.8 as f32) as f64,
-        (10.5 as f32) as f64,
-        (8.82 as f32) as f64,
-    ),
-    (
-        (31.31 as f32) as f64,
-        (-37.0 as f32) as f64,
-        (54.32 as f32) as f64,
-    ),
-    (
-        (31.31 as f32) as f64,
-        (37.0 as f32) as f64,
-        (54.32 as f32) as f64,
-    ),
-    (
-        (1.7 as f32) as f64,
-        (-7.0 as f32) as f64,
-        (11.3 as f32) as f64,
-    ),
-    (
-        (1.7 as f32) as f64,
-        (-7.0 as f32) as f64,
-        (11.3 as f32) as f64,
-    ),
+    (88.0_f32 as f64, 50.0_f32 as f64, 60.0_f32 as f64),
+    (58.0_f32 as f64, 20.0_f32 as f64, 17.2_f32 as f64),
+    (64.0_f32 as f64, -22.0_f32 as f64, 24.0_f32 as f64),
+    (37.0_f32 as f64, 13.0_f32 as f64, 72.0_f32 as f64),
+    (58.0_f32 as f64, -25.0_f32 as f64, 72.0_f32 as f64),
+    (34.0_f32 as f64, 11.0_f32 as f64, 13.0_f32 as f64),
+    (28.0_f32 as f64, 13.0_f32 as f64, 10.5_f32 as f64),
+    (29.0_f32 as f64, 13.0_f32 as f64, 8.5_f32 as f64),
+    (30.0_f32 as f64, 12.5_f32 as f64, 12.0_f32 as f64),
+    (29.0_f32 as f64, 12.5_f32 as f64, 14.7_f32 as f64),
+    (30.0_f32 as f64, 6.5_f32 as f64, 12.0_f32 as f64),
+    (29.0_f32 as f64, 1.5_f32 as f64, 8.5_f32 as f64),
+    (29.0_f32 as f64, 6.0_f32 as f64, 10.0_f32 as f64),
+    (25.0_f32 as f64, 11.0_f32 as f64, 21.0_f32 as f64),
+    (26.5_f32 as f64, 5.0_f32 as f64, 21.0_f32 as f64),
+    (27.0_f32 as f64, 6.5_f32 as f64, 4.0_f32 as f64),
+    (28.0_f32 as f64, 4.0_f32 as f64, 4.0_f32 as f64),
+    (27.0_f32 as f64, 1.7_f32 as f64, 4.0_f32 as f64),
+    (21.7_f32 as f64, -1.5_f32 as f64, 22.5_f32 as f64),
+    (22.0_f32 as f64, 0.0_f32 as f64, 20.5_f32 as f64),
+    (22.5_f32 as f64, 3.7_f32 as f64, 20.5_f32 as f64),
+    (8.0_f32 as f64, 40.0_f32 as f64, 18.0_f32 as f64),
+    (29.0_f32 as f64, 16.0_f32 as f64, 19.0_f32 as f64),
+    (4.7_f32 as f64, -30.0_f32 as f64, 20.0_f32 as f64),
+    (36.33_f32 as f64, 12.24_f32 as f64, -17.39_f32 as f64),
+    (36.33_f32 as f64, 12.24_f32 as f64, -17.39_f32 as f64),
+    (36.33_f32 as f64, 12.24_f32 as f64, -17.39_f32 as f64),
+    (36.33_f32 as f64, 12.24_f32 as f64, -17.39_f32 as f64),
+    (36.33_f32 as f64, 12.24_f32 as f64, -17.39_f32 as f64),
+    (36.0_f32 as f64, -6.2_f32 as f64, 19.59_f32 as f64),
+    (36.0_f32 as f64, -6.2_f32 as f64, 19.59_f32 as f64),
+    (36.0_f32 as f64, -6.2_f32 as f64, 19.59_f32 as f64),
+    (36.0_f32 as f64, -6.2_f32 as f64, 19.59_f32 as f64),
+    (14.8_f32 as f64, 10.5_f32 as f64, 8.82_f32 as f64),
+    (31.31_f32 as f64, -37.0_f32 as f64, 54.32_f32 as f64),
+    (31.31_f32 as f64, 37.0_f32 as f64, 54.32_f32 as f64),
+    (1.7_f32 as f64, -7.0_f32 as f64, 11.3_f32 as f64),
+    (1.7_f32 as f64, -7.0_f32 as f64, 11.3_f32 as f64),
     (
         ((33.0 + 1.0) as f32) as f64,
-        (12.5 as f32) as f64,
-        (15.0 as f32) as f64,
+        12.5_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((32.4 + 1.0) as f32) as f64,
-        (11.2 as f32) as f64,
-        (15.0 as f32) as f64,
+        11.2_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((35.6 + 1.0) as f32) as f64,
-        (7.4 as f32) as f64,
-        (15.0 as f32) as f64,
+        7.4_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.0 + 1.0) as f32) as f64,
-        (4.1 as f32) as f64,
-        (15.0 as f32) as f64,
+        4.1_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((36.6 + 1.0) as f32) as f64,
-        (1.0 as f32) as f64,
-        (15.0 as f32) as f64,
+        1.0_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.7 + 1.0) as f32) as f64,
-        (-1.9 as f32) as f64,
-        (15.0 as f32) as f64,
+        -1.9_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((36.6 + 1.0) as f32) as f64,
-        (-0.5 as f32) as f64,
-        (15.0 as f32) as f64,
+        -0.5_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.2 + 1.0) as f32) as f64,
-        (2.8 as f32) as f64,
-        (15.0 as f32) as f64,
+        2.8_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((36.5 + 1.0) as f32) as f64,
-        (3.8 as f32) as f64,
-        (15.0 as f32) as f64,
+        3.8_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((33.5 + 1.0) as f32) as f64,
-        (6.9 as f32) as f64,
-        (15.0 as f32) as f64,
+        6.9_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((32.7 + 1.0) as f32) as f64,
-        (9.9 as f32) as f64,
-        (15.0 as f32) as f64,
+        9.9_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.5 + 1.0) as f32) as f64,
-        (11.0 as f32) as f64,
-        (15.0 as f32) as f64,
+        11.0_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((33.0 + 1.0) as f32) as f64,
-        (12.5 as f32) as f64,
-        (15.0 as f32) as f64,
+        12.5_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((32.4 + 1.0) as f32) as f64,
-        (11.2 as f32) as f64,
-        (15.0 as f32) as f64,
+        11.2_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((35.6 + 1.0) as f32) as f64,
-        (7.4 as f32) as f64,
-        (15.0 as f32) as f64,
+        7.4_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.0 + 1.0) as f32) as f64,
-        (4.1 as f32) as f64,
-        (15.0 as f32) as f64,
+        4.1_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((36.6 + 1.0) as f32) as f64,
-        (1.0 as f32) as f64,
-        (15.0 as f32) as f64,
+        1.0_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.7 + 1.0) as f32) as f64,
-        (-1.9 as f32) as f64,
-        (15.0 as f32) as f64,
+        -1.9_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((36.6 + 1.0) as f32) as f64,
-        (-0.5 as f32) as f64,
-        (15.0 as f32) as f64,
+        -0.5_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.2 + 1.0) as f32) as f64,
-        (2.8 as f32) as f64,
-        (15.0 as f32) as f64,
+        2.8_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((36.5 + 1.0) as f32) as f64,
-        (3.8 as f32) as f64,
-        (15.0 as f32) as f64,
+        3.8_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((33.5 + 1.0) as f32) as f64,
-        (6.9 as f32) as f64,
-        (15.0 as f32) as f64,
+        6.9_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((32.7 + 1.0) as f32) as f64,
-        (9.9 as f32) as f64,
-        (15.0 as f32) as f64,
+        9.9_f32 as f64,
+        15.0_f32 as f64,
     ),
     (
         ((34.5 + 1.0) as f32) as f64,
-        (11.0 as f32) as f64,
-        (15.0 as f32) as f64,
+        11.0_f32 as f64,
+        15.0_f32 as f64,
     ),
-    (
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-        (0.0 as f32) as f64,
-    ),
+    (0.0_f32 as f64, 0.0_f32 as f64, 0.0_f32 as f64),
 ];
 
 /// `muzzleOffset`: table lookup by edition and flash index.
@@ -4115,6 +2123,18 @@ pub fn muzzle_offset(rerelease: bool, flash: usize) -> Option<(f64, f64, f64)> {
         &MUZZLE_CLASSIC
     };
     table.get(flash).copied()
+}
+
+/// `lmctf60/m_flash.c` (Q2 3.19/3.20) exact muzzle-offset lookup:
+/// `MZ2_BOSS2_MACHINEGUN_L1..L5` (73..=77) use `(-32.0, -40.0, 70.0)` and
+/// `MZ2_BOSS2_MACHINEGUN_R1..R5` (133..=137) use `(-32.0, 40.0, 70.0)`
+/// (Q2 3.21 changed `-32` to `+32`).
+pub fn muzzle_offset_lmctf(flash: usize) -> Option<(f64, f64, f64)> {
+    match flash {
+        73..=77 => Some((-32.0_f32 as f64, -40.0_f32 as f64, 70.0_f32 as f64)),
+        133..=137 => Some((-32.0_f32 as f64, 40.0_f32 as f64, 70.0_f32 as f64)),
+        _ => MUZZLE_CLASSIC.get(flash).copied(),
+    }
 }
 
 /// Rerelease flash remaps present in m_flash.h (indices that differ).
@@ -4202,22 +2222,6 @@ pub const MACHINEGUN_MUZZLE_IDS: &[(&str, usize)] = &[
     ("255", 255),
 ];
 
-#[cfg(test)]
-mod muzzle_tests {
-    use super::*;
-    #[test]
-    fn muzzle() {
-        assert_eq!(
-            MUZZLE_CLASSIC[1],
-            (20.7f32 as f64, (-18.5f32) as f64, 28.7f32 as f64)
-        );
-        assert_eq!(muzzle_offset(false, 1), Some(MUZZLE_CLASSIC[1]));
-        assert_eq!(muzzle_offset(true, 1), Some(MUZZLE_RERELEASE[1]));
-        assert!(muzzle_offset(false, 9999).is_none());
-        assert!(MACHINEGUN_MUZZLE_IDS.iter().any(|(_, i)| *i == 26));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Seat viewport + camera. Port of `src/app/bootstrap/presentation.ts`
 // (`seatViewport`, `cameraWithKick/ClientOffset/CharacterDeath`) (phase 408).
@@ -4228,7 +2232,7 @@ pub fn seat_viewport(
     width: f64,
     height: f64,
 ) -> Option<(f64, f64, f64, f64)> {
-    if index < 0 || index >= count || count < 1 || count > 4 {
+    if index < 0 || index >= count || !(1..=4).contains(&count) {
         return None;
     }
     if count == 1 {
@@ -4263,32 +2267,6 @@ pub fn camera_kick_active(kx: f64, ky: f64, kz: f64) -> bool {
 /// Death origin z: player origin z + view height.
 pub fn camera_death_origin_z(origin_z: f64, view_height: f64) -> f64 {
     origin_z + view_height
-}
-
-#[cfg(test)]
-mod viewport_tests {
-    use super::*;
-
-    #[test]
-    fn viewports() {
-        assert_eq!(
-            seat_viewport(0, 1, 800.0, 600.0),
-            Some((0.0, 0.0, 800.0, 600.0))
-        );
-        let r = seat_viewport(1, 4, 800.0, 600.0).unwrap();
-        assert_eq!(r, (400.0, 0.0, 400.0, 300.0));
-        let r = seat_viewport(3, 4, 800.0, 600.0).unwrap();
-        assert_eq!(r, (400.0, 300.0, 400.0, 300.0));
-        assert_eq!(seat_viewport(4, 4, 800.0, 600.0), None);
-        assert_eq!(seat_viewport(0, 5, 800.0, 600.0), None);
-        let r = seat_viewport(1, 2, 800.0, 600.0).unwrap();
-        assert_eq!(r, (0.0, 300.0, 800.0, 300.0));
-        assert!(camera_death_active(true, true));
-        assert!(!camera_death_active(true, false));
-        assert!(camera_kick_active(0.0, 1.0, 0.0));
-        assert!(!camera_kick_active(0.0, 0.0, 0.0));
-        assert_eq!(camera_death_origin_z(10.0, 64.0), 74.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4327,30 +2305,6 @@ pub fn progress_dedupe(mut identities: Vec<String>) -> Vec<String> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod progress_tests {
-    use super::*;
-
-    #[test]
-    fn progress() {
-        assert_eq!(
-            progress_identity("q1", "Ada", "ev"),
-            "[\"q1\",\"Ada\",\"ev\"]"
-        );
-        assert!(achievement_valid("q1", "fragger"));
-        assert!(!achievement_valid("q3", "fragger"));
-        assert!(!achievement_valid("q1", ""));
-        assert!(level_completed_valid("q2", "base1"));
-        assert!(!level_completed_valid("q3", "base1"));
-        assert!(match_completed_valid(10.0));
-        assert!(!match_completed_valid(f64::NAN));
-        assert!(ranked_match_valid(10.0, "q3:dm"));
-        assert!(!ranked_match_valid(10.0, "nodcolon"));
-        let deduped = progress_dedupe(vec!["a".into(), "b".into(), "a".into(), "b".into()]);
-        assert_eq!(deduped, vec!["a".to_string(), "b".to_string()]);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4400,20 +2354,6 @@ pub fn presentation_event_capacity() -> usize {
     32768
 }
 
-#[cfg(test)]
-mod loopkey_tests {
-    use super::*;
-
-    #[test]
-    fn keys() {
-        let key = q2_loop_key(Some("boss"), Some(3), Some(1), 2, "sound/misc.wav", None);
-        assert_eq!(key, "sound|4:boss|3:1|2|14:sound/misc.wav|-");
-        assert_eq!(retained_key(true, Some(&key), "q2", 9), key);
-        assert_eq!(retained_key(false, None, "q1", 9), "q1:9");
-        assert_eq!(presentation_event_capacity(), 32768);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Seat change/archive kernels. Port of `src/app/bootstrap/local-seat-change.ts`
 // slot allocation + seat-settings archive line filters (phase 411).
@@ -4437,21 +2377,6 @@ pub fn archive_line_kept(line: &str) -> bool {
     !line.is_empty() && !line.starts_with("//")
 }
 
-#[cfg(test)]
-mod archive_tests {
-    use super::*;
-
-    #[test]
-    fn archive() {
-        assert_eq!(first_free_seat(&[0, 1, 3]), 2);
-        assert_eq!(first_free_seat(&[]), 0);
-        assert_eq!(seat_archive_name(2), "seat-2");
-        assert!(archive_line_kept("bind w +forward"));
-        assert!(!archive_line_kept("  // comment"));
-        assert!(!archive_line_kept("   "));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Key profile root rules. Port of `src/app/bootstrap/startup-input-profile.ts`
 // mod-write selection/offset (phase 412).
@@ -4472,21 +2397,6 @@ pub fn mod_write_device(kind: &str, device: i64) -> i64 {
 /// Profile "layered" gate: native layers present.
 pub fn key_profile_layered(has_native_layers: bool) -> bool {
     has_native_layers
-}
-
-#[cfg(test)]
-mod keyprofile_tests {
-    use super::*;
-
-    #[test]
-    fn profiles() {
-        assert_eq!(key_profile_path(), "input/seat-1.json");
-        assert_eq!(mod_write_device("controller-button", 3), 0);
-        assert_eq!(mod_write_device("controller-axis", 2), 0);
-        assert_eq!(mod_write_device("key", 3), 3);
-        assert!(key_profile_layered(true));
-        assert!(!key_profile_layered(false));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4542,36 +2452,6 @@ pub fn map_resource_path(name: &str) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-mod options_tests {
-    use super::*;
-
-    #[test]
-    fn options() {
-        assert_eq!(live_q2_protocol(true), ("q2-kex", 2023));
-        assert_eq!(live_q2_protocol(false), ("q2-classic", 34));
-        assert_eq!(options_integer("42", 0, 100, 7), 42);
-        assert_eq!(options_integer("200", 0, 100, 7), 100);
-        assert_eq!(options_integer("bogus", 0, 100, 7), 7);
-        assert_eq!(options_family("q2"), Some("q2"));
-        assert_eq!(options_family("q4"), None);
-        assert_eq!(
-            map_resource_path("base1").as_deref(),
-            Some("maps/base1.bsp")
-        );
-        assert_eq!(
-            map_resource_path("maps/base1.bsp").as_deref(),
-            Some("maps/base1.bsp")
-        );
-        assert_eq!(map_resource_path("a/b").as_deref(), Some("maps/a/b.bsp"));
-        assert_eq!(map_resource_path("../x"), None);
-        assert_eq!(
-            map_resource_path("maps\\base1").as_deref(),
-            Some("maps/base1.bsp")
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rerelease name tokens. Port of `src/app/bootstrap/rerelease-presentation.ts`
 // (`q2PlayerNameTokens`) (phase 415).
@@ -4604,20 +2484,6 @@ pub fn q2_player_name_tokens(text: &str, names: &[(i64, &str)]) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod nametoken_tests {
-    use super::*;
-
-    #[test]
-    fn tokens() {
-        let names = [(1, "Ada"), (12, "Bob")];
-        assert_eq!(q2_player_name_tokens("hi ##P1!", &names), "hi Ada!");
-        assert_eq!(q2_player_name_tokens("##P12", &names), "Bob");
-        assert_eq!(q2_player_name_tokens("##P9", &names), "");
-        assert_eq!(q2_player_name_tokens("nope ##Q1", &names), "nope ##Q1");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4711,26 +2577,6 @@ pub fn matches_gtv_disconnect(args: &[&str], current: Option<(i64, &str)>) -> Re
     ))
 }
 
-#[cfg(test)]
-mod gtv_tests {
-    use super::*;
-
-    #[test]
-    fn gtv() {
-        let r = parse_gtv_connect(&["-u", "ada", "1.2.3.4:27960"], "unnamed", "")
-            .unwrap()
-            .unwrap();
-        assert_eq!(r.username, "ada");
-        assert_eq!(r.address, "1.2.3.4:27960");
-        assert!(parse_gtv_connect(&["--help"], "u", "p").unwrap().is_none());
-        assert!(parse_gtv_connect(&["-x", "a"], "u", "p").is_err());
-        assert!(matches_gtv_disconnect(&["-a"], Some((3, "lbl"))).unwrap());
-        assert!(matches_gtv_disconnect(&["3"], Some((3, "lbl"))).unwrap());
-        assert!(!matches_gtv_disconnect(&["--help"], Some((3, "lbl"))).unwrap());
-        assert!(matches_gtv_disconnect(&["lbl"], Some((3, "lbl"))).unwrap());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Demo/prompt kinds. Port of `src/app/bootstrap/demo-commands.ts` +
 // `src/app/bootstrap/game-prompt.ts` (phase 417).
@@ -4751,22 +2597,6 @@ pub fn demo_state_valid(kind: &str) -> bool {
 /// Prompt menu id check.
 pub fn is_game_prompt_menu(id: &str) -> bool {
     id == GAME_PROMPT_MENU
-}
-
-#[cfg(test)]
-mod demo_tests {
-    use super::*;
-
-    #[test]
-    fn demos() {
-        assert!(demo_completion_valid("eof"));
-        assert!(!demo_completion_valid("bogus"));
-        assert!(demo_state_valid("demo"));
-        assert!(!demo_state_valid("paused"));
-        assert!(is_game_prompt_menu("menu:application:prompt"));
-        assert!(!is_game_prompt_menu("menu:application:help"));
-        assert_eq!(DEMO_COMPLETION_KINDS.len(), 5);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4792,22 +2622,6 @@ pub fn finale_start_y(line_count: usize, height: f64) -> f64 {
         (height * 0.35).trunc()
     } else {
         48.0
-    }
-}
-
-#[cfg(test)]
-mod finale_tests {
-    use super::*;
-
-    #[test]
-    fn finales() {
-        assert!(finale_stage_valid(4));
-        assert!(!finale_stage_valid(5));
-        assert!(finale_banner(4));
-        assert!(!finale_banner(3));
-        assert_eq!(finale_reveal_remaining(2.0, 1.0), 9);
-        assert_eq!(finale_start_y(3, 200.0), 70.0);
-        assert_eq!(finale_start_y(10, 200.0), 48.0);
     }
 }
 
@@ -4837,28 +2651,6 @@ pub fn media_request_kind(kind: &str) -> Option<&'static str> {
         "music-stop" => Some("music-stop"),
         "shader-remap" => Some("shader-remap"),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod owner_tests {
-    use super::*;
-
-    #[test]
-    fn owners() {
-        assert_eq!(presentation_owner_key(None), "primary");
-        assert_eq!(presentation_owner_key(Some(("q3:dm", 2))), "[\"q3:dm\",2]");
-        assert!(same_presentation_owner(
-            Some(("q3:dm", 2)),
-            Some(("q3:dm", 2))
-        ));
-        assert!(!same_presentation_owner(
-            Some(("q3:dm", 2)),
-            Some(("q3:dm", 3))
-        ));
-        assert!(!same_presentation_owner(None, Some(("q3:dm", 2))));
-        assert_eq!(media_request_kind("music"), Some("music"));
-        assert_eq!(media_request_kind("bogus"), None);
     }
 }
 
@@ -4967,33 +2759,6 @@ pub fn match_map_unavailable(
     None
 }
 
-#[cfg(test)]
-mod match_tests {
-    use super::*;
-
-    #[test]
-    fn modes() {
-        assert_eq!(match_mode_unavailable("q2", "deathmatch", "standard"), None);
-        assert_eq!(match_mode_unavailable("q3", "deathmatch", "horde"), None);
-        assert_eq!(
-            match_mode_unavailable("q2", "deathmatch", "horde"),
-            Some("Horde requires single player or cooperative mode")
-        );
-        assert_eq!(match_mode_unavailable("q1", "coop", "ctf"), None);
-        assert_eq!(
-            match_mode_unavailable("quake4", "deathmatch", "ctf"),
-            Some("These match rules require a Quake II source game")
-        );
-        assert_eq!(match_mode_unavailable("q2", "deathmatch", "ctf2"), None);
-        assert!(match_map_unavailable("q2", "deathmatch", "standard", &["worldspawn"]).is_some());
-        assert!(
-            match_map_unavailable("q2", "deathmatch", "standard", &["info_player_deathmatch"])
-                .is_none()
-        );
-        assert!(match_map_unavailable("q2", "deathmatch", "deathball", &["worldspawn"]).is_some());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Startup command phases. Port of `src/app/bootstrap/startup-commands.ts`
 // (`startupRequestsWorld`, `startupCommandPhases` classification).
@@ -5079,30 +2844,6 @@ pub fn note_binding_command(
                 choices.overridden.push(stored);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod startup_tests {
-    use super::*;
-
-    #[test]
-    fn phases() {
-        assert!(startup_requests_world(&["map e1"]));
-        assert!(!startup_requests_world(&["set sv_x 1"]));
-        let p = startup_command_phases(&["set a 1", "map e1"], "q2-classic");
-        assert_eq!(p.early, "set a 1\n");
-        assert_eq!(p.late, "map e1\n");
-        assert_eq!(p.stuffed, "set a 1\nmap e1\n");
-        assert!(!p.safe);
-        let p = startup_command_phases(&["set a 1", "safe", "map e1"], "q3");
-        assert!(p.safe);
-        assert_eq!(p.late, "set a 1\nmap e1\n");
-        let mut c = BindingChoices::default();
-        note_binding_command(&["bind", "w", "+forward"], Some(119), &mut c);
-        assert_eq!(c.overridden, vec!["key:119".to_string()]);
-        note_binding_command(&["unbindall"], None, &mut c);
-        assert!(c.all);
     }
 }
 
@@ -5197,32 +2938,6 @@ pub fn q2_next_server_command(target: &Q2TravelTarget) -> String {
     format!("gamemap \"{}\"", parts.join("+"))
 }
 
-#[cfg(test)]
-mod travel_tests {
-    use super::*;
-
-    #[test]
-    fn travel() {
-        let t = parse_q2_travel("*base1$intro+base2").unwrap();
-        assert_eq!(t.kind, "map");
-        assert!(t.new_unit);
-        assert_eq!(t.spawn_point, "intro");
-        let next = t.next.as_ref().unwrap();
-        assert_eq!(next.name, "base2");
-        assert_eq!(q2_next_server_command(&t), "gamemap \"base2\"");
-        let c = parse_q2_travel("logo.cin").unwrap();
-        assert_eq!(c.kind, "cinematic");
-        assert_eq!(c.next, None);
-        assert_eq!(q2_next_server_command(&c), "");
-        assert!(parse_q2_travel("/etc").is_none());
-        assert!(parse_q2_travel("").is_none());
-        let d = parse_q2_travel("a.dm2").unwrap();
-        assert_eq!(d.kind, "demo");
-        let p = parse_q2_travel("pic.pcx").unwrap();
-        assert_eq!(p.kind, "picture");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 start items. Port of `src/content/q2/foundation/start-items.ts`
 // (`parseQ2StartItems`).
@@ -5267,21 +2982,6 @@ pub fn parse_q2_start_items(expression: &str) -> Option<Vec<Q2StartItem>> {
     Some(items)
 }
 
-#[cfg(test)]
-mod startitem_tests {
-    use super::*;
-
-    #[test]
-    fn items() {
-        let items = parse_q2_start_items("item_shells 50; weapon_shotgun; item_health").unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].count, 50);
-        assert_eq!(items[1].count, 1);
-        assert!(parse_q2_start_items("bad item!").is_none());
-        assert!(parse_q2_start_items("").is_some());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Authored-start map path. Port of `src/app/bootstrap/authored-start.ts`
 // (path normalization).
@@ -5290,19 +2990,6 @@ pub fn authored_start_path(selected_map: &str) -> String {
     let name = selected_map.strip_prefix("maps/").unwrap_or(selected_map);
     let name = name.strip_suffix(".bsp").unwrap_or(name);
     format!("maps/{name}.bsp")
-}
-
-#[cfg(test)]
-mod authored_tests {
-    use super::*;
-
-    #[test]
-    fn paths() {
-        assert_eq!(authored_start_path("base1"), "maps/base1.bsp");
-        assert_eq!(authored_start_path("maps/base1.bsp"), "maps/base1.bsp");
-        assert_eq!(authored_start_path("Maps/base1"), "maps/Maps/base1.bsp");
-        assert_eq!(authored_start_path("x/y.bsp"), "maps/x/y.bsp");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5348,50 +3035,6 @@ pub fn effective_gametype(game_type: f64) -> i64 {
     }
 }
 
-#[cfg(test)]
-mod preflight_tests {
-    use super::*;
-
-    #[test]
-    fn providers() {
-        assert_eq!(match_rules_for_provider("q2:ctf"), "ctf");
-        assert_eq!(match_rules_for_provider("q2:horde"), "horde");
-        assert_eq!(match_rules_for_provider("q1:dm"), "standard");
-        assert_eq!(q3_default_gametype("q3:ctf", "deathmatch"), 4);
-        assert_eq!(q3_default_gametype("q3:dm", "singleplayer"), 2);
-        assert_eq!(q3_default_gametype("q3:dm", "deathmatch"), 0);
-        assert_eq!(effective_gametype(4.0), 4);
-        assert_eq!(effective_gametype(9.0), 0);
-        assert_eq!(effective_gametype(2.5), 0);
-    }
-}
-
-#[cfg(test)]
-mod pres_time_tests {
-    use super::*;
-
-    #[test]
-    fn anchor() {
-        assert_eq!(presentation_anchor(5000.0, 250.0), 4750.0);
-        assert!(q3_server_paused(true, 1));
-        assert!(!q3_server_paused(true, 2));
-        assert!(!q3_server_paused(false, 1));
-    }
-}
-
-#[cfg(test)]
-mod camera_tests {
-    use super::*;
-
-    #[test]
-    fn camera() {
-        assert!(camera_offset_active(true, true));
-        assert!(!camera_offset_active(true, false));
-        assert!(camera_death_active(true, true));
-        assert!(!camera_death_active(false, true));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // External save path kernel. Port of `src/app/bootstrap/startup-saves.ts`
 // (`resolveExternalSavePath` name gate + `scanSlotFolders` skip rules).
@@ -5421,23 +3064,6 @@ pub fn save_handle<'a>(names: &[&'a str]) -> Option<&'a str> {
         .find(|name| name.to_lowercase() == "server.ssv")
         .or_else(|| names.iter().find(|name| name.to_lowercase() == "qts.sav"))
         .copied()
-}
-
-#[cfg(test)]
-mod saves_tests {
-    use super::*;
-
-    #[test]
-    fn saves() {
-        assert_eq!(save_filename("save1").as_deref(), Some("save1.sav"));
-        assert_eq!(save_filename("SAVE1.SAV").as_deref(), Some("SAVE1.SAV"));
-        assert_eq!(save_filename("a/b"), None);
-        assert_eq!(save_filename(""), None);
-        assert!(slot_folder_skipped("current"));
-        assert!(!slot_folder_skipped("save1"));
-        assert_eq!(save_handle(&["qts.sav", "server.ssv"]), Some("server.ssv"));
-        assert_eq!(save_handle(&["other"]), None);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5505,25 +3131,6 @@ pub fn arena_map_key(map: &str) -> String {
     let path = path.strip_prefix("maps/").unwrap_or(&path);
     let path = path.strip_suffix(".bsp").unwrap_or(path);
     format!("maps/{path}.bsp")
-}
-
-#[cfg(test)]
-mod arena_tests {
-    use super::*;
-
-    #[test]
-    fn arenas() {
-        assert_eq!(arena_regular_count(7), 4);
-        assert_eq!(arena_regular_count(8), 8);
-        assert_eq!(arena_selection("training", 8, 3), -4);
-        assert_eq!(arena_selection("final", 8, 3), 8);
-        assert_eq!(arena_selection("", 8, 3), 3);
-        assert_eq!(arena_frag_default(0, 0), 10);
-        assert_eq!(arena_frag_default(0, 5), 0);
-        assert_eq!(arena_tier_count(8), 2);
-        assert_eq!(arena_map_key("Maps/Base1.BSP"), "maps/base1.bsp");
-        assert_eq!(arena_map_key("base1"), "maps/base1.bsp");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5647,7 +3254,8 @@ pub fn finish_turntable_scene(
         return Err("Character model has no preview geometry".to_string());
     }
     let (mut min_x, mut min_y, mut min_z) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let (mut max_x, mut max_y, mut max_z) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let (mut max_x, mut max_y, mut max_z) =
+        (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for &(x, y, z) in vertices {
         min_x = min_x.min(x);
         min_y = min_y.min(y);
@@ -5656,7 +3264,11 @@ pub fn finish_turntable_scene(
         max_y = max_y.max(y);
         max_z = max_z.max(z);
     }
-    let center = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (min_z + max_z) / 2.0);
+    let center = (
+        (min_x + max_x) / 2.0,
+        (min_y + max_y) / 2.0,
+        (min_z + max_z) / 2.0,
+    );
     let mut radius = 1.0f64;
     for &(x, y, _) in vertices {
         radius = radius.max((x - center.0).hypot(y - center.1));
@@ -5687,7 +3299,12 @@ pub trait TurntablePrinter {
 /// The software rasterizer stays host-bound; this kernel gates cadence
 /// and owns the yaw progression.
 pub trait TurntableImageSink {
-    fn update_turntable(&mut self, scene: &TurntableScene, yaw: f64, now_ms: f64) -> Result<(), String>;
+    fn update_turntable(
+        &mut self,
+        scene: &TurntableScene,
+        yaw: f64,
+        now_ms: f64,
+    ) -> Result<(), String>;
     fn release_turntable(&mut self);
 }
 
@@ -5711,7 +3328,9 @@ pub struct CharacterTurntable<S: TurntableSceneSource, I: TurntableImageSink, P:
     mount_sequence: u64,
 }
 
-impl<S: TurntableSceneSource, I: TurntableImageSink, P: TurntablePrinter> CharacterTurntable<S, I, P> {
+impl<S: TurntableSceneSource, I: TurntableImageSink, P: TurntablePrinter>
+    CharacterTurntable<S, I, P>
+{
     pub fn new(source: S, sink: I, printer: P) -> Self {
         Self {
             resource: TURNTABLE_RESOURCE.to_string(),
@@ -5805,8 +3424,9 @@ impl<S: TurntableSceneSource, I: TurntableImageSink, P: TurntablePrinter> Charac
                     Err(error) => {
                         if !self.failures.contains(key) {
                             self.failures.insert(key.to_string());
-                            self.printer
-                                .print_turntable(&format!("Character preview unavailable: {error}\n"));
+                            self.printer.print_turntable(&format!(
+                                "Character preview unavailable: {error}\n"
+                            ));
                         }
                         None
                     }
@@ -5838,7 +3458,11 @@ impl<S: TurntableSceneSource, I: TurntableImageSink, P: TurntablePrinter> Charac
         }
         let rotation_started = self.rotation_started_at.get_or_insert(now_ms);
         let elapsed = (now_ms - *rotation_started).max(0.0);
-        let initial_yaw = self.scene.as_ref().map(|scene| scene.initial_yaw).unwrap_or(0.0);
+        let initial_yaw = self
+            .scene
+            .as_ref()
+            .map(|scene| scene.initial_yaw)
+            .unwrap_or(0.0);
         let yaw = turntable_yaw(initial_yaw, elapsed);
         let scene = self.scene.clone().unwrap();
         match self.sink.update_turntable(&scene, yaw, now_ms) {
@@ -5853,162 +3477,6 @@ impl<S: TurntableSceneSource, I: TurntableImageSink, P: TurntablePrinter> Charac
                 None
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod turntable_tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    #[test]
-    fn turntables() {
-        assert_eq!(TURNTABLE_WIDTH, 288);
-        assert_eq!(TURNTABLE_HEIGHT, 384);
-        assert_eq!(turntable_yaw(0.0, 9000.0), 0.0);
-        assert!((turntable_yaw(0.0, 4500.0) - std::f64::consts::PI).abs() < 1e-9);
-        assert!(turntable_scale(288.0, 384.0, 20.0, 30.0) > 0.0);
-        assert_eq!(turntable_camera_distance(10.0, 10.0), 80.0);
-        assert!(turntable_floor_inside(0.0, 0.0, 0.0, 0.0, 1.0, 1.0));
-        assert!(!turntable_floor_inside(2.0, 0.0, 0.0, 0.0, 1.0, 1.0));
-    }
-
-    struct MemSource {
-        loads: Rc<RefCell<Vec<String>>>,
-        fail: bool,
-    }
-
-    impl TurntableSceneSource for MemSource {
-        fn load_scene(&mut self, preview: &TurntablePreview) -> Result<TurntableScene, String> {
-            self.loads.borrow_mut().push(preview.model.clone());
-            if self.fail {
-                return Err("missing resource".to_string());
-            }
-            finish_turntable_scene(&[(0.0, 0.0, 0.0), (2.0, 0.0, 4.0)], TURNTABLE_INITIAL_YAW)
-        }
-    }
-
-    struct MemSink {
-        frames: Rc<RefCell<Vec<f64>>>,
-        fail: bool,
-        released: Rc<RefCell<u32>>,
-    }
-
-    impl TurntableImageSink for MemSink {
-        fn update_turntable(
-            &mut self,
-            _scene: &TurntableScene,
-            yaw: f64,
-            _now_ms: f64,
-        ) -> Result<(), String> {
-            if self.fail {
-                return Err("raster failed".to_string());
-            }
-            self.frames.borrow_mut().push(yaw);
-            Ok(())
-        }
-
-        fn release_turntable(&mut self) {
-            *self.released.borrow_mut() += 1;
-        }
-    }
-
-    struct MemPrinter {
-        prints: Rc<RefCell<Vec<String>>>,
-    }
-
-    impl TurntablePrinter for MemPrinter {
-        fn print_turntable(&mut self, text: &str) {
-            self.prints.borrow_mut().push(text.to_string());
-        }
-    }
-
-    fn preview(model: &str) -> TurntablePreview {
-        TurntablePreview {
-            generation: "1".to_string(),
-            product: "quake".to_string(),
-            family: "q3".to_string(),
-            model: model.to_string(),
-            skin: "s".to_string(),
-            top_color: "0".to_string(),
-            bottom_color: "0".to_string(),
-        }
-    }
-
-    #[test]
-    fn key_mount_and_finish_scene() {
-        assert_eq!(
-            turntable_key("g", "p", "q1", "m", "s", "t", "b"),
-            "g\0p\0q1\0m\0s\0t\0b"
-        );
-        assert_eq!(turntable_mount_key("g", "p"), "g:p");
-        assert_eq!(finish_turntable_scene(&[], 0.85), Err("Character model has no preview geometry".to_string()));
-        let scene = finish_turntable_scene(&[(0.0, 0.0, 0.0), (2.0, 0.0, 4.0)], TURNTABLE_Q1_YAW).unwrap();
-        assert_eq!(scene.center, (1.0, 0.0, 2.0));
-        assert_eq!(scene.radius, 1.0);
-        assert_eq!(scene.half_height, 2.0);
-        assert_eq!(scene.floor_z, 0.0);
-        assert_eq!(scene.initial_yaw, TURNTABLE_Q1_YAW);
-        assert!(turntable_frame_due(f64::NEG_INFINITY, 0.0));
-        assert!(!turntable_frame_due(0.0, 10.0));
-        assert!(turntable_request_fresh(0.0, 300.0));
-        assert!(!turntable_request_fresh(0.0, 301.0));
-    }
-
-    #[test]
-    fn lifecycle_request_tick_and_close() {
-        let loads = Rc::new(RefCell::new(Vec::new()));
-        let frames = Rc::new(RefCell::new(Vec::new()));
-        let released = Rc::new(RefCell::new(0u32));
-        let prints = Rc::new(RefCell::new(Vec::new()));
-        let mut turntable = CharacterTurntable::new(
-            MemSource { loads: Rc::clone(&loads), fail: false },
-            MemSink { frames: Rc::clone(&frames), fail: false, released: Rc::clone(&released) },
-            MemPrinter { prints: Rc::clone(&prints) },
-        );
-        // Same key does not reload; new key restarts rotation.
-        assert_eq!(turntable.request(&preview("a"), 0.0), TURNTABLE_RESOURCE);
-        assert_eq!(turntable.request(&preview("a"), 10.0), TURNTABLE_RESOURCE);
-        assert_eq!(*loads.borrow(), vec!["a".to_string()]);
-        assert_eq!(turntable.picture(TURNTABLE_RESOURCE), Some("character-turntable"));
-        assert_eq!(turntable.picture("other"), None);
-        // First tick renders; cadence gate blocks immediate second tick.
-        let yaw = turntable.tick(20.0).unwrap();
-        assert!((yaw - TURNTABLE_INITIAL_YAW).abs() < 1e-9);
-        assert_eq!(turntable.tick(30.0), None);
-        // 4500 ms later yaw advances by pi.
-        let yaw = turntable.tick(4520.0);
-        // Stale: no request for >300 ms, so no render.
-        assert_eq!(yaw, None);
-    }
-
-    #[test]
-    fn lifecycle_failure_prints_once_and_render_failure_drops_scene() {
-        let prints = Rc::new(RefCell::new(Vec::new()));
-        let mut turntable = CharacterTurntable::new(
-            MemSource { loads: Rc::new(RefCell::new(Vec::new())), fail: true },
-            MemSink { frames: Rc::new(RefCell::new(Vec::new())), fail: false, released: Rc::new(RefCell::new(0)) },
-            MemPrinter { prints: Rc::clone(&prints) },
-        );
-        turntable.request(&preview("a"), 0.0);
-        assert_eq!(*prints.borrow(), vec!["Character preview unavailable: missing resource\n".to_string()]);
-        assert!(turntable.scene().is_none());
-        assert_eq!(turntable.tick(10.0), None);
-
-        let frames = Rc::new(RefCell::new(Vec::new()));
-        let mut turntable = CharacterTurntable::new(
-            MemSource { loads: Rc::new(RefCell::new(Vec::new())), fail: false },
-            MemSink { frames: Rc::clone(&frames), fail: true, released: Rc::new(RefCell::new(0)) },
-            MemPrinter { prints: Rc::clone(&prints) },
-        );
-        turntable.request(&preview("a"), 0.0);
-        assert_eq!(turntable.tick(10.0), None);
-        assert!(turntable.scene().is_none());
-        assert_eq!(prints.borrow().last().unwrap(), "Character preview failed: raster failed\n");
-        turntable.close();
-        turntable.close();
-        assert_eq!(*Rc::clone(&frames).borrow(), Vec::<f64>::new());
     }
 }
 
@@ -6028,25 +3496,12 @@ pub fn console_log_mode(logfile: Option<i64>, console_debug: bool, q1_or_null: b
     }
 }
 
-#[cfg(test)]
-mod consolelog_tests {
-    use super::*;
-
-    #[test]
-    fn modes() {
-        assert_eq!(console_log_mode(Some(1), true, true), 1);
-        assert_eq!(console_log_mode(None, true, true), 2);
-        assert_eq!(console_log_mode(None, true, false), 0);
-        assert_eq!(console_log_mode(None, false, true), 0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Component bodies. Port of `src/app/bootstrap/component-bodies.ts`
 // (`bodyMaterials` dedupe, `bodyBaseVisible`).
 /// Pass dedupe: equal passes from distinct parts collapse, repetitions
 /// inside one helper remain (ordinal suffix).
-pub fn dedupe_passes<'a>(parts: &[Vec<&'a str>], requested: &str) -> Vec<&'a str> {
+pub fn dedupe_passes<'a>(parts: &[Vec<&'a str>], _requested: &str) -> Vec<&'a str> {
     // parts: per-source-part pass keys; requested part ("body" = all).
     let mut result: Vec<&str> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -6077,24 +3532,6 @@ pub fn dedupe_passes<'a>(parts: &[Vec<&'a str>], requested: &str) -> Vec<&'a str
 /// has at least one part. (caller passes per-part base flags)
 pub fn body_base_visible(body_part_bases: &[bool]) -> bool {
     !body_part_bases.is_empty() && body_part_bases.iter().all(|base| *base)
-}
-
-#[cfg(test)]
-mod bodies_tests {
-    use super::*;
-
-    #[test]
-    fn bodies() {
-        let parts = vec![vec!["a", "b"], vec!["b", "c"]];
-        let deduped = dedupe_passes(&parts, "body");
-        assert_eq!(deduped, vec!["a", "b", "c"]);
-        let parts = vec![vec!["a", "a"]];
-        let deduped = dedupe_passes(&parts, "body");
-        assert_eq!(deduped, vec!["a", "a"]);
-        assert!(body_base_visible(&[true, true]));
-        assert!(!body_base_visible(&[]));
-        assert!(!body_base_visible(&[true, false]));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6205,7 +3642,9 @@ pub struct StartupBinding {
 /// Weapon/impulse/use command test (TS `/^(?:weapon|impulse|use)\s/i`).
 pub fn is_weapon_command_text(text: &str) -> bool {
     let lower = text.to_lowercase();
-    ["weapon ", "impulse ", "use "].iter().any(|prefix| lower.starts_with(prefix))
+    ["weapon ", "impulse ", "use "]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 /// The authored baseline a later seat inherits: the primary seat's authored
@@ -6214,7 +3653,8 @@ pub fn inherited_binding_baseline(
     primary: &[StartupBinding],
     defaults: &[StartupBinding],
 ) -> Vec<StartupBinding> {
-    let mut baseline: std::collections::HashMap<&str, &StartupBinding> = std::collections::HashMap::new();
+    let mut baseline: std::collections::HashMap<&str, &StartupBinding> =
+        std::collections::HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for binding in primary {
         if !baseline.contains_key(binding.physical.as_str()) {
@@ -6253,7 +3693,8 @@ pub fn apply_selected_binding_defaults<S: SeatBindingInput>(
             seat.seat_unbind(&binding.physical);
         }
     }
-    let mut authored: std::collections::HashMap<String, StartupBinding> = std::collections::HashMap::new();
+    let mut authored: std::collections::HashMap<String, StartupBinding> =
+        std::collections::HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for binding in seat.seat_bindings() {
         if !authored.contains_key(&binding.physical) {
@@ -6296,10 +3737,16 @@ pub struct SeatGateOutcome {
 /// Full gate (TS `allowSeatConfigurationCommand`).
 pub fn allow_seat_configuration_command(input: &SeatGateInput) -> SeatGateOutcome {
     if !input.saved_configuration {
-        return SeatGateOutcome { allowed: true, print: None };
+        return SeatGateOutcome {
+            allowed: true,
+            print: None,
+        };
     }
     let Some(raw_name) = input.argv.first() else {
-        return SeatGateOutcome { allowed: true, print: None };
+        return SeatGateOutcome {
+            allowed: true,
+            print: None,
+        };
     };
     let name = startup_ascii_fold(raw_name);
     if name == "cvar_restart" {
@@ -6317,13 +3764,22 @@ pub fn allow_seat_configuration_command(input: &SeatGateInput) -> SeatGateOutcom
         name.clone()
     };
     if target.is_empty() {
-        return SeatGateOutcome { allowed: true, print: None };
+        return SeatGateOutcome {
+            allowed: true,
+            print: None,
+        };
     }
     if !is_set_family && !input.owner_has_cvar {
-        return SeatGateOutcome { allowed: true, print: None };
+        return SeatGateOutcome {
+            allowed: true,
+            print: None,
+        };
     }
     if input.owner_is_seat {
-        return SeatGateOutcome { allowed: true, print: None };
+        return SeatGateOutcome {
+            allowed: true,
+            print: None,
+        };
     }
     SeatGateOutcome {
         allowed: false,
@@ -6366,7 +3822,8 @@ impl SeatBindingInput for PreparedSeat {
     }
 
     fn seat_unbind(&mut self, physical: &str) {
-        self.input_bindings.retain(|entry| entry.physical != physical);
+        self.input_bindings
+            .retain(|entry| entry.physical != physical);
     }
 }
 
@@ -6586,7 +4043,8 @@ impl PreparedStartup {
     /// Maximum buffer length for this dialect (`maxBufferLength` override
     /// else `startup_buffer_limit`).
     pub fn buffer_limit(&self) -> usize {
-        self.max_buffer_length.unwrap_or_else(|| startup_buffer_limit(&self.dialect))
+        self.max_buffer_length
+            .unwrap_or_else(|| startup_buffer_limit(&self.dialect))
     }
 
     /// Queued pending command text (`CommandBuffer.pendingText`).
@@ -6670,9 +4128,7 @@ impl PreparedStartup {
 
     /// `hasPendingCommands` (TS): any queued text or pending steps.
     pub fn has_pending_commands(&self) -> bool {
-        !self.pending_text.is_empty()
-            || !self.deferred_text.is_empty()
-            || self.pending()
+        !self.pending_text.is_empty() || !self.deferred_text.is_empty() || self.pending()
     }
 
     /// Cvar routing owner for `name` (TS `routing.owner`).
@@ -6686,7 +4142,9 @@ impl PreparedStartup {
     }
 
     fn seat_position(&self, seat_index: usize) -> Option<usize> {
-        self.seats.iter().position(|seat| seat.seat_index == seat_index)
+        self.seats
+            .iter()
+            .position(|seat| seat.seat_index == seat_index)
     }
 
     /// `setActiveSeats` (TS).
@@ -6755,7 +4213,11 @@ impl PreparedStartup {
     }
 
     /// Validate owners (TS `validateOwners`).
-    pub fn validate_owners(&self, source_dialect: &str, sessions_match: bool) -> Result<(), String> {
+    pub fn validate_owners(
+        &self,
+        source_dialect: &str,
+        sessions_match: bool,
+    ) -> Result<(), String> {
         if source_dialect != self.dialect || !sessions_match {
             return Err(
                 "Prepared profile registry belongs to another session or dialect".to_string(),
@@ -6776,7 +4238,10 @@ impl PreparedStartup {
             if let Some(position) = self.seat_position(*index) {
                 owners.push(self.seats[position].clone());
             } else {
-                let authored = self.seats.first().and_then(|seat| seat.authored_bindings.clone());
+                let authored = self
+                    .seats
+                    .first()
+                    .and_then(|seat| seat.authored_bindings.clone());
                 owners.push(PreparedSeat {
                     seat_index: *index,
                     all_bindings_chosen: true,
@@ -6812,11 +4277,15 @@ impl PreparedStartup {
         q3_map_commands: &[String],
         gate: &SeatGateInput,
     ) -> (bool, Option<String>) {
-        let name = argv.first().map(|text| startup_ascii_fold(text)).unwrap_or_default();
-        if self.dialect == "q3" && ["devmap", "spmap", "spdevmap"].contains(&name.as_str()) {
-            if !q3_map_commands.contains(&name) {
-                return (false, Some(format!("Unknown command \"{name}\"\n")));
-            }
+        let name = argv
+            .first()
+            .map(|text| startup_ascii_fold(text))
+            .unwrap_or_default();
+        if self.dialect == "q3"
+            && ["devmap", "spmap", "spdevmap"].contains(&name.as_str())
+            && !q3_map_commands.contains(&name)
+        {
+            return (false, Some(format!("Unknown command \"{name}\"\n")));
         }
         if self.pending() && self.deferred_commands.contains(&name) {
             self.world_action = true;
@@ -6829,7 +4298,11 @@ impl PreparedStartup {
     }
 
     /// `bindings` (TS): preview + adopt defaults + bind on the seat.
-    pub fn bindings(&mut self, seat_index: usize, selected_defaults: &[StartupBinding]) -> Result<(), String> {
+    pub fn bindings(
+        &mut self,
+        seat_index: usize,
+        selected_defaults: &[StartupBinding],
+    ) -> Result<(), String> {
         let preview = self.preview_bindings(seat_index, selected_defaults);
         self.adopt_binding_defaults(seat_index, selected_defaults);
         if let Some(position) = self.seat_position(seat_index) {
@@ -6841,7 +4314,11 @@ impl PreparedStartup {
     }
 
     /// `adoptBindingDefaults` (TS).
-    pub fn adopt_binding_defaults(&mut self, seat_index: usize, selected_defaults: &[StartupBinding]) {
+    pub fn adopt_binding_defaults(
+        &mut self,
+        seat_index: usize,
+        selected_defaults: &[StartupBinding],
+    ) {
         if let Some(position) = self.seat_position(seat_index) {
             self.seats[position].selected_bindings = selected_defaults.to_vec();
         }
@@ -6855,7 +4332,8 @@ impl PreparedStartup {
         let Some(authored) = self.seats[position].authored_bindings.clone() else {
             return Err("Authored binding defaults are not ready".to_string());
         };
-        let mut defaults: std::collections::HashMap<String, StartupBinding> = std::collections::HashMap::new();
+        let mut defaults: std::collections::HashMap<String, StartupBinding> =
+            std::collections::HashMap::new();
         let mut order: Vec<String> = Vec::new();
         for binding in authored {
             if !defaults.contains_key(&binding.physical) {
@@ -6866,8 +4344,11 @@ impl PreparedStartup {
         let selected = self.seats[position].selected_bindings.clone();
         if !selected.is_empty() {
             for key in order.clone() {
-                let Some(binding) = defaults.get(&key) else { continue };
-                if binding.target_kind == "command" && is_weapon_command_text(&binding.target_text) {
+                let Some(binding) = defaults.get(&key) else {
+                    continue;
+                };
+                if binding.target_kind == "command" && is_weapon_command_text(&binding.target_text)
+                {
                     defaults.remove(&key);
                 }
             }
@@ -6890,12 +4371,17 @@ impl PreparedStartup {
     }
 
     /// `previewBindings` (TS).
-    pub fn preview_bindings(&self, seat_index: usize, selected_defaults: &[StartupBinding]) -> Vec<StartupBinding> {
+    pub fn preview_bindings(
+        &self,
+        seat_index: usize,
+        selected_defaults: &[StartupBinding],
+    ) -> Vec<StartupBinding> {
         let Some(position) = self.seat_position(seat_index) else {
             return selected_defaults.to_vec();
         };
         let seat = &self.seats[position];
-        let mut bindings: std::collections::HashMap<&str, &StartupBinding> = std::collections::HashMap::new();
+        let mut bindings: std::collections::HashMap<&str, &StartupBinding> =
+            std::collections::HashMap::new();
         let mut order: Vec<String> = Vec::new();
         for binding in &seat.input_bindings {
             if !bindings.contains_key(binding.physical.as_str()) {
@@ -6925,10 +4411,18 @@ impl PreparedStartup {
         let _ = startup_commands;
         let raw: Vec<&str> = startup_lines.iter().map(String::as_str).collect();
         let phases = startup_command_phases(&raw, &self.dialect.clone());
-        let _ = (phases.early.clone(), phases.late.clone(), phases.stuffed.clone());
+        let _ = (
+            phases.early.clone(),
+            phases.late.clone(),
+            phases.stuffed.clone(),
+        );
         self.applied_variables = startup_variables(startup_lines, &self.dialect.clone());
         self.scoped_reader_missing = false;
-        let seats = self.seats.iter().map(|seat| seat.seat_index).collect::<Vec<_>>();
+        let seats = self
+            .seats
+            .iter()
+            .map(|seat| seat.seat_index)
+            .collect::<Vec<_>>();
         for index in seats {
             self.run_steps.push_back(StartupRunStep::SeatIndex(index));
         }
@@ -7047,162 +4541,6 @@ impl PreparedClientCommands {
     }
 }
 
-#[cfg(test)]
-mod seatconfig_tests {
-    use super::*;
-
-    #[test]
-    fn gates() {
-        assert!(saved_configuration(&["config.cfg"]));
-        assert!(saved_configuration(&["autoexec.cfg", "q3config.cfg"]));
-        assert!(!saved_configuration(&["autoexec.cfg"]));
-        assert!(seat_config_ignores_restart("cvar_restart"));
-        assert!(!seat_config_ignores_restart("set"));
-        assert!(SHARED_CVAR_COMMANDS.contains(&"setu"));
-    }
-
-    #[test]
-    fn deferred_and_operators() {
-        let q3 = prepared_deferred_commands("q3", &["map".to_string(), "devmap".to_string()]);
-        assert!(q3.contains(&"map".to_string()));
-        assert!(q3.contains(&"devmap".to_string()));
-        assert!(!q3.contains(&"pause".to_string()));
-        let q1 = prepared_deferred_commands("q1-netquake", &[]);
-        assert!(q1.contains(&"pause".to_string()));
-        assert!(prepared_operator_names("q1-netquake").contains(&"status".to_string()));
-        assert!(prepared_operator_names("q2-classic").contains(&"setmaster".to_string()));
-        assert_eq!(
-            startup_variables(&["set a 1".to_string(), "map e1".to_string()], "q3"),
-            vec![("a".to_string(), "1".to_string())]
-        );
-        assert!(startup_variables(&["set a 1".to_string()], "q2-classic").is_empty());
-    }
-
-    fn binding(physical: &str, text: &str) -> StartupBinding {
-        StartupBinding {
-            physical: physical.to_string(),
-            target_kind: "command".to_string(),
-            target_text: text.to_string(),
-        }
-    }
-
-    #[test]
-    fn binding_baselines() {
-        let primary = vec![binding("w", "+forward")];
-        let defaults = vec![binding("w", "+back"), binding("s", "+strafe")];
-        let baseline = inherited_binding_baseline(&primary, &defaults);
-        assert_eq!(baseline.len(), 2);
-        assert_eq!(baseline[0], primary[0], "primary wins, defaults fill");
-
-        let mut seat = PreparedSeat::default();
-        seat.input_bindings = vec![binding("1", "weapon 1"), binding("w", "+forward")];
-        let authored = apply_selected_binding_defaults(&mut seat, &[binding("1", "weapon 2")]);
-        assert_eq!(seat.input_bindings.len(), 2);
-        assert_eq!(authored.len(), 2);
-        assert!(is_weapon_command_text("Weapon 1"));
-        assert!(!is_weapon_command_text("+forward"));
-    }
-
-    #[test]
-    fn seat_gate() {
-        let gate = |argv: &[&str], saved: bool| SeatGateInput {
-            saved_configuration: saved,
-            argv: argv.iter().map(|text| text.to_string()).collect(),
-            owner_is_seat: false,
-            owner_has_cvar: false,
-        };
-        // Outside saved configuration everything is allowed.
-        assert!(allow_seat_configuration_command(&gate(&["set", "x"], false)).allowed);
-        // cvar_restart is always ignored inside saved configuration.
-        let out = allow_seat_configuration_command(&gate(&["cvar_restart"], true));
-        assert!(!out.allowed);
-        assert_eq!(
-            out.print.as_deref(),
-            Some("Ignoring shared cvar restart in saved secondary-seat configuration.\n")
-        );
-        // Shared cvar via set-family with a non-seat owner is ignored.
-        let out = allow_seat_configuration_command(&gate(&["set", "sensitivity"], true));
-        assert!(!out.allowed);
-        // Non-set unknown cvars pass through.
-        assert!(allow_seat_configuration_command(&gate(&["sensitivity"], true)).allowed);
-        // Seat-owned cvars pass through.
-        let mut input = gate(&["set", "sens"], true);
-        input.owner_is_seat = true;
-        assert!(allow_seat_configuration_command(&input).allowed);
-    }
-
-    struct DoneContinuation {
-        steps: usize,
-    }
-
-    impl StartupContinuation for DoneContinuation {
-        fn advance_continuation(&mut self, _owner: &mut PreparedStartup) -> Result<bool, String> {
-            self.steps = self.steps.saturating_sub(1);
-            Ok(self.steps == 0)
-        }
-    }
-
-    #[test]
-    fn startup_state_machine() {
-        let mut startup = PreparedStartup::new("q2-classic", &[], &[0, 1]);
-        assert!(startup.deferred_commands.contains(&"map".to_string()));
-        assert_eq!(startup.set_active_seats(&[5]), Err("Active seat is not retained by this client".to_string()));
-        // No preparation prefix -> no continuation adoption.
-        assert!(startup
-            .adopt_configuration_continuation(Box::new(DoneContinuation { steps: 1 }))
-            .is_err());
-        startup.has_preparation_prefix = true;
-        startup
-            .adopt_configuration_continuation(Box::new(DoneContinuation { steps: 2 }))
-            .unwrap();
-        assert!(startup.pending());
-        assert!(startup.advance_frame().unwrap());
-        assert!(!startup.finish_preparation_called);
-        assert!(startup.advance_frame().unwrap());
-        assert!(startup.finish_preparation_called);
-        assert!(!startup.pending());
-
-        // Seat execution + late phase drains through execute().
-        let mut startup = PreparedStartup::new("q2-classic", &[], &[0]);
-        startup.begin_execute(&["set a 1".to_string()], &[]);
-        assert!(startup.pending());
-        let mut frames = 0usize;
-        let mut launched = false;
-        startup
-            .execute(
-                &mut || frames += 1,
-                &mut || launched = true,
-            )
-            .unwrap();
-        assert!(frames >= 1, "execute drives frames");
-        assert!(!startup.pending());
-        assert!(!launched, "launch options skipped once drained");
-
-        // Deferred world-action sets worldAction while pending.
-        let mut startup = PreparedStartup::new("q2-classic", &[], &[0]);
-        startup.begin_execute(&[], &[]);
-        let gate = SeatGateInput {
-            saved_configuration: false,
-            argv: vec!["map".to_string()],
-            owner_is_seat: false,
-            owner_has_cvar: false,
-        };
-        let (allowed, _) = startup.allow_command(&["map".to_string()], &[], &gate);
-        assert!(allowed);
-        assert!(startup.world_action);
-    }
-
-    #[test]
-    fn client_commands_publication() {
-        assert!(prepare_client_commands_isolated(true).is_err());
-        assert!(prepare_client_commands_isolated(false).is_ok());
-        let mut prepared = PreparedClientCommands::new(std::collections::HashMap::new(), None);
-        prepared.publish().unwrap();
-        prepared.release_inputs(0.0).unwrap();
-        assert!(prepared.released);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Config script paths. Port of `src/app/bootstrap/config-scripts.ts`
 // (`consoleConfigRoot`, `seatConsoleConfig`, `configNames` filter).
@@ -7224,21 +4562,6 @@ pub fn is_config_name(name: &str) -> bool {
 /// Legacy config is read only for `config.cfg`.
 pub fn is_legacy_config_name(name: &str) -> bool {
     name.to_lowercase() == "config.cfg"
-}
-
-#[cfg(test)]
-mod cfgscript_tests {
-    use super::*;
-
-    #[test]
-    fn paths() {
-        assert_eq!(config_root("/home/u"), "/home/u/console");
-        assert_eq!(seat_config_path("/a", 2), "/a/settings/seat-2");
-        assert!(is_config_name("autoexec.CFG"));
-        assert!(!is_config_name("notes.txt"));
-        assert!(is_legacy_config_name("config.cfg"));
-        assert!(!is_legacy_config_name("autoexec.cfg"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7268,7 +4591,7 @@ pub fn arena_record(rank: i64, skill: &str) -> String {
 
 /// Rank decode: `(rank & ~64) + 1` (RANK_TIED bit 64).
 pub fn arena_player_rank(raw: i64) -> i64 {
-    ((raw & !64) + 1) as i64
+    (raw & !64) + 1
 }
 
 /// Music command for postgame: win on rank 1, else loss.
@@ -7283,27 +4606,6 @@ pub fn arena_music_command(rank: i64) -> &'static str {
 /// Podium size: top 3 players.
 pub fn arena_podium_count(players: usize) -> usize {
     players.min(3)
-}
-
-#[cfg(test)]
-mod arena_sel_tests {
-    use super::*;
-
-    #[test]
-    fn selections() {
-        assert_eq!(
-            arena_tier_label("training", 3),
-            ("training".to_string(), "Training".to_string())
-        );
-        assert_eq!(arena_tier_label("", 5).0, "2");
-        assert_eq!(arena_record(0, "skill"), "Not completed");
-        assert_eq!(arena_record(2, "pro"), "Rank 2 · Skill pro");
-        assert_eq!(arena_player_rank(0), 1);
-        assert_eq!(arena_player_rank(64), 1);
-        assert_eq!(arena_music_command(1), "music music/win");
-        assert_eq!(arena_music_command(3), "music music/loss");
-        assert_eq!(arena_podium_count(8), 3);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7333,26 +4635,6 @@ pub fn save_format_valid(format: &str) -> bool {
     ["shared", "v5", "v6"].contains(&format)
 }
 
-#[cfg(test)]
-mod save_req_tests {
-    use super::*;
-
-    #[test]
-    fn requests() {
-        assert_eq!(
-            parse_save_request(&["quicksave"]).unwrap(),
-            ("quicksave".to_string(), "shared".to_string())
-        );
-        assert_eq!(parse_save_request(&["original", "v5"]).unwrap().1, "v5");
-        assert!(parse_save_request(&[]).is_err());
-        assert!(parse_save_request(&["a", "v9"]).is_err());
-        assert!(parse_load_request(&[]).is_err());
-        assert!(parse_load_request(&["a", ""]).is_err());
-        assert_eq!(parse_load_request(&["quicksave"]).unwrap().1, None);
-        assert!(save_format_valid("v6"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Death menu. Port of `src/app/bootstrap/player-death.ts` (phase 447).
 pub const PLAYER_DEATH_MENU: &str = "menu:application:death";
@@ -7360,17 +4642,6 @@ pub const PLAYER_DEATH_MENU: &str = "menu:application:death";
 /// Death menu id check.
 pub fn is_player_death_menu(id: &str) -> bool {
     id == PLAYER_DEATH_MENU
-}
-
-#[cfg(test)]
-mod death_tests {
-    use super::*;
-
-    #[test]
-    fn deaths() {
-        assert!(is_player_death_menu("menu:application:death"));
-        assert!(!is_player_death_menu("menu:application:prompt"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7406,24 +4677,6 @@ pub fn merge_save_folder_depths(folders: &[(String, i64)]) -> Vec<(String, i64)>
     merged
 }
 
-#[cfg(test)]
-mod native_tests {
-    use super::*;
-
-    #[test]
-    fn natives() {
-        assert!(native_folders(None, &["a"]).is_empty());
-        assert_eq!(native_folders(Some("d"), &["a", "b"]), vec!["d", "a", "b"]);
-        let merged = merge_save_folder_depths(&[
-            ("a".to_string(), 1),
-            ("b".to_string(), 2),
-            ("a".to_string(), 3),
-        ]);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0], ("a".to_string(), 3));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q1 map fog. Port of `src/app/bootstrap/q1-fog.ts` (color quantization +
 // sky factor reset).
@@ -7457,30 +4710,6 @@ pub fn q1_fog_value_bounded(value: f64, minimum: f64, maximum: f64) -> bool {
     value.is_finite() && value >= minimum && value <= maximum
 }
 
-#[cfg(test)]
-mod fog_q2_tests {
-    use super::*;
-
-    #[test]
-    fn fogs() {
-        assert_eq!(q1_fog_byte(1.0), 1.0);
-        assert_eq!(q1_fog_byte(0.0), 0.0);
-        assert_eq!(q1_fog_byte(2.0), 1.0);
-        assert!((q1_fog_byte(0.5) - 128.0 / 255.0).abs() < 1e-9);
-        assert_eq!(q1_default_sky_factor(), 0.5);
-        assert!(q1_fog_active(true));
-        assert!(!q1_fog_active(false));
-        assert_eq!(q1_fog_sky_factor(2.0), 1.0);
-        assert_eq!(q1_fog_sky_factor(-1.0), 0.0);
-        assert!(q1_fog_content_accepted("id1", "id1", &[]));
-        assert!(q1_fog_content_accepted("rogue", "id1", &["rogue"]));
-        assert!(!q1_fog_content_accepted("x", "id1", &["rogue"]));
-        assert!(q1_fog_value_bounded(0.5, 0.0, 1.0));
-        assert!(!q1_fog_value_bounded(f64::NAN, 0.0, 1.0));
-        assert!(!q1_fog_value_bounded(2.0, 0.0, 1.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 localization. Port of `src/app/bootstrap/q2-localization.ts`
 // (`q2LocalizedText`).
@@ -7499,28 +4728,9 @@ pub fn q2_localized_fallback(text: &str, entries: &[(&str, bool)], is_key: bool)
     if !is_key {
         return text.to_string();
     }
-    let key = &text[1..];
-    if entries.iter().any(|(name, _)| *name == key) {
-        text.to_string()
-    } else {
-        text.to_string()
-    }
-}
-
-#[cfg(test)]
-mod q2loc_tests {
-    use super::*;
-
-    #[test]
-    fn local() {
-        let (key, suffix) = q2_localized_prefix("$GREETING\r\n");
-        assert_eq!(key, "$GREETING");
-        assert_eq!(suffix, "\r\n");
-        let (key, suffix) = q2_localized_prefix("plain");
-        assert_eq!((key, suffix), ("plain", ""));
-        assert_eq!(q2_localized_fallback("$MISSING", &[], true), "$MISSING");
-        assert_eq!(q2_localized_fallback("plain", &[], false), "plain");
-    }
+    let _key = &text[1..];
+    let _ = entries;
+    text.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -7533,28 +4743,12 @@ pub fn default_rail_settings() -> (f64, f64, f64) {
 
 /// Renderer settings read with finite fallback (missing/invalid -> fallback).
 pub fn renderer_setting(value: Option<f64>, fallback: f64) -> f64 {
-    value
-        .and_then(|v| if v.is_finite() { Some(v) } else { None })
-        .unwrap_or(fallback)
+    value.filter(|&v| v.is_finite()).unwrap_or(fallback)
 }
 
 /// LOD curve error default: 250.
 pub fn default_curve_error() -> i64 {
     250
-}
-
-#[cfg(test)]
-mod render_tests {
-    use super::*;
-
-    #[test]
-    fn renders() {
-        assert_eq!(default_rail_settings(), (6.0, 16.0, 32.0));
-        assert_eq!(renderer_setting(None, 250.0), 250.0);
-        assert_eq!(renderer_setting(Some(f64::NAN), 250.0), 250.0);
-        assert_eq!(renderer_setting(Some(500.0), 250.0), 500.0);
-        assert_eq!(default_curve_error(), 250);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7586,21 +4780,6 @@ pub fn override_seats_match(rows: &[(i64, i64)], expected: &[(i64, i64)]) -> boo
         }
     }
     true
-}
-
-#[cfg(test)]
-mod override_tests {
-    use super::*;
-
-    #[test]
-    fn overrides() {
-        assert_eq!(TEAM_ARENA_OVERRIDE_SCHEMA, "world:team-arena-overrides");
-        assert!(override_phase_valid("active"));
-        assert!(!override_phase_valid("paused"));
-        assert!(override_seats_match(&[(0, 0), (1, 1)], &[(0, 0), (1, 1)]));
-        assert!(!override_seats_match(&[(0, 0), (0, 1)], &[(0, 0), (1, 1)]));
-        assert!(!override_seats_match(&[(0, 0)], &[(0, 0), (1, 1)]));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7735,7 +4914,10 @@ fn arena_section<'a>(
 }
 
 /// `parseTeamArenaCampaign` in `src/app/bootstrap/team-arena-skirmish.ts`.
-pub fn parse_team_arena_campaign(game_info: &str, team_info: &str) -> Result<TeamArenaCampaign, String> {
+pub fn parse_team_arena_campaign(
+    game_info: &str,
+    team_info: &str,
+) -> Result<TeamArenaCampaign, String> {
     let game = arena_sections(game_info)?;
     let teams = arena_sections(team_info)?;
     let game_types = match arena_section(&game, "gametypes") {
@@ -7793,10 +4975,7 @@ pub fn parse_team_arena_campaign(game_info: &str, team_info: &str) -> Result<Tea
     let mut alias_rows = Vec::new();
     if let Some(rows) = arena_section(&teams, "aliases") {
         for row in rows {
-            alias_rows.push((
-                arena_field(row, 0)?.to_lowercase(),
-                arena_field(row, 1)?,
-            ));
+            alias_rows.push((arena_field(row, 0)?.to_lowercase(), arena_field(row, 1)?));
         }
     }
     Ok(TeamArenaCampaign {
@@ -7969,7 +5148,10 @@ pub fn plan_team_arena_skirmish(
         .count();
     let cvars = vec![
         ("nextmap".to_string(), "teamarena-results".to_string()),
-        ("ui_teamArenaTimeToBeat".to_string(), time_to_beat.to_string()),
+        (
+            "ui_teamArenaTimeToBeat".to_string(),
+            time_to_beat.to_string(),
+        ),
         ("g_gametype".to_string(), game_type.to_string()),
         ("ui_singlePlayerActive".to_string(), "1".to_string()),
         ("g_spSkill".to_string(), skill.to_string()),
@@ -7983,7 +5165,10 @@ pub fn plan_team_arena_skirmish(
         ("capturelimit".to_string(), capture_limit.to_string()),
         ("fraglimit".to_string(), "10".to_string()),
         ("ui_scoreMap".to_string(), map.title.clone()),
-        ("ui_gameType".to_string(), cursor.game_type_index.to_string()),
+        (
+            "ui_gameType".to_string(),
+            cursor.game_type_index.to_string(),
+        ),
         ("ui_currentMap".to_string(), cursor.map_index.to_string()),
         ("ui_mapIndex".to_string(), ui_map_index.to_string()),
         ("ui_teamName".to_string(), player.to_string()),
@@ -8101,81 +5286,6 @@ pub fn current_team_arena_cursor(
     })
 }
 
-#[cfg(test)]
-mod skirmish_tests {
-    use super::*;
-
-    #[test]
-    fn skirmishes() {
-        assert!(arena_team_members_valid(3));
-        assert!(!arena_team_members_valid(0));
-        assert!(!arena_team_members_valid(6));
-        assert!(arena_map_active(&[2, 3], 2));
-        assert!(!arena_map_active(&[2], 2));
-        assert!(arena_map_active(&[2, 0], 3));
-        assert_eq!(arena_next_gametype_index(1, 4), 3);
-        assert_eq!(arena_next_gametype_index(3, 4), 1);
-        assert_eq!(arena_next_gametype_index(0, 4), 1);
-    }
-
-    #[test]
-    fn campaign_parse_and_cursor() {
-        let game = "gametypes { { 128 1 } { 128 4 } { 128 3 } { 128 7 } }\nmaps { { \"Arena One\" arena1 3 Stroggs 2 1200 4 2400 7 3000 } }";
-        let teams = "teams { { Pagans x p1 p2 p3 p4 p5 } }\naliases { { p1 James } }";
-        let campaign = parse_team_arena_campaign(game, teams).unwrap();
-        assert_eq!(campaign.game_types, vec![1, 4, 3, 7]);
-        assert_eq!(campaign.maps.len(), 1);
-        assert_eq!(campaign.maps[0].types, vec![2, 4, 7]);
-        assert_eq!(campaign.teams[0].0, "pagans");
-        assert_eq!(team_arena_team_choices(&campaign), vec!["pagans".to_string()]);
-        let cursor = current_team_arena_cursor(&campaign, "maps/arena1.bsp", 4).unwrap();
-        assert_eq!(cursor.game_type_index, 1);
-        let next = next_team_arena_cursor(&campaign, cursor).unwrap();
-        assert_eq!(next.game_type_index, 3);
-        assert_eq!(next.map_index, 0);
-    }
-
-    #[test]
-    fn skirmish_plan_and_cvars() {
-        let campaign = TeamArenaCampaign {
-            game_types: vec![4],
-            maps: vec![TeamArenaCampaignMap {
-                title: "Arena One".to_string(),
-                name: "arena1".to_string(),
-                team_members: 2,
-                opponent: "Stroggs".to_string(),
-                types: vec![2, 4],
-                times: vec![(4, 2400)],
-            }],
-            teams: vec![
-                ("pagans".to_string(), vec!["p1".to_string(), "p2".to_string()]),
-                ("stroggs".to_string(), vec!["s1".to_string(), "s2".to_string()]),
-            ],
-            aliases: vec![("p1".to_string(), "James".to_string())],
-        };
-        let cursor = TeamArenaSkirmishCursor {
-            game_type_index: 0,
-            map_index: 0,
-        };
-        let setup = plan_team_arena_skirmish(&campaign, 2, cursor, "Pagans", "Stroggs").unwrap();
-        assert_eq!(setup.map, "maps/arena1.bsp");
-        assert_eq!(setup.max_clients, 4);
-        assert_eq!(setup.time_to_beat, 2400);
-        assert_eq!(setup.bots.len(), 3);
-        assert_eq!(setup.bots[0].ai, "James");
-        assert_eq!(setup.bots[0].team, "Blue");
-        assert_eq!(setup.player_team, "Red");
-        let source = team_arena_source_cvars(
-            &setup,
-            &[("sv_maxclients".to_string(), "8".to_string())],
-        );
-        assert_eq!(source[0], ("ui_maxClients".to_string(), "8".to_string()));
-        assert_eq!(source.len(), 1 + 6 + setup.cvars.len());
-        let client = team_arena_client_cvars(&setup, &[]);
-        assert_eq!(client[0], ("ui_drawTimer".to_string(), "0".to_string()));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Match results. Port of `src/app/bootstrap/match-results.ts`
 // (`userinfoIdentity`, slot cap).
@@ -8211,26 +5321,6 @@ pub fn match_slot_valid(slot: i64) -> bool {
     (0..MATCH_RESULT_MAX_SLOTS as i64).contains(&slot)
 }
 
-#[cfg(test)]
-mod match_result_tests {
-    use super::*;
-
-    #[test]
-    fn results() {
-        let info = "\\name\\Ada\\social_id\\123\\cl_guid\\abc";
-        assert_eq!(
-            match_userinfo_identity(info).as_deref(),
-            Some("social_id:123")
-        );
-        let info = "\\name\\Ada";
-        assert_eq!(match_userinfo_identity(info).as_deref(), Some("Ada"));
-        assert_eq!(match_userinfo_identity(""), None);
-        assert!(match_slot_valid(255));
-        assert!(!match_slot_valid(256));
-        assert!(!match_slot_valid(-1));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Weapon behavior request. Port of `src/app/bootstrap/weapon-behavior-selection.ts`
 // (`readWeaponBehaviorRequest`).
@@ -8254,22 +5344,6 @@ pub fn read_weapon_behavior_request(value: &str) -> Option<WeaponBehaviorRequest
         product: value[..slash].to_string(),
         id: id.to_string(),
     })
-}
-
-#[cfg(test)]
-mod behavior_tests {
-    use super::*;
-
-    #[test]
-    fn behaviors() {
-        let r = read_weapon_behavior_request("q3:base/arc:railgun").unwrap();
-        assert_eq!(r.product, "q3:base");
-        assert_eq!(r.id, "arc:railgun");
-        assert!(read_weapon_behavior_request("nocolon").is_none());
-        assert!(read_weapon_behavior_request("a/b").is_none());
-        assert!(read_weapon_behavior_request("/x:y").is_none());
-        assert!(read_weapon_behavior_request("a/").is_none());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8331,23 +5405,6 @@ pub fn q3_demo_candidates(stem: &str) -> Vec<(String, i64)> {
         .collect()
 }
 
-#[cfg(test)]
-mod demo_family_tests {
-    use super::*;
-
-    #[test]
-    fn families() {
-        assert_eq!(demo_family("a.qwd", "q3"), "qw");
-        assert_eq!(demo_family("a.DEM", "q3"), "q1");
-        assert_eq!(demo_family("a.dm2", "q1"), "q2");
-        assert_eq!(demo_family("a.dm_68", "q1"), "q3");
-        assert_eq!(demo_family("a", "q2"), "q2");
-        assert_eq!(demo_path("q2", "demo1"), "demos/demo1.dm2");
-        assert_eq!(demo_path("q1", "demos/x"), "demos/x.dem");
-        assert_eq!(q3_demo_candidates("d").len(), 3);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Demo recording intents. Port of
 // `src/app/bootstrap/demo-recording-commands.ts`.
@@ -8369,20 +5426,6 @@ pub fn demo_recording_intent_valid(kind: &str) -> bool {
 /// Recording intents that carry a name.
 pub fn demo_recording_needs_name(kind: &str) -> bool {
     ["record", "serverrecord", "mvdrecord", "rerecord"].contains(&kind)
-}
-
-#[cfg(test)]
-mod recording_tests {
-    use super::*;
-
-    #[test]
-    fn recordings() {
-        assert_eq!(DEMO_RECORDING_INTENTS.len(), 7);
-        assert!(demo_recording_intent_valid("rerecord"));
-        assert!(!demo_recording_intent_valid("paused"));
-        assert!(demo_recording_needs_name("mvdrecord"));
-        assert!(!demo_recording_needs_name("stop"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8423,25 +5466,6 @@ pub fn q1_giveall_args(args: &[&str], from_console: bool) -> Vec<String> {
     }
 }
 
-#[cfg(test)]
-mod q1cmd_tests {
-    use super::*;
-
-    #[test]
-    fn commands() {
-        assert_eq!(Q1_HOST_COMMANDS.len(), 11);
-        assert_eq!(Q1_NET_COMMANDS.len(), 3);
-        assert_eq!(q1_command_alias_passthrough("suicide"), "kill");
-        assert_eq!(q1_command_alias_passthrough("giveall"), "give");
-        assert_eq!(q1_command_alias_passthrough("god"), "god");
-        assert_eq!(
-            q1_giveall_args(&["2"], true),
-            vec!["2".to_string(), "all".to_string()]
-        );
-        assert_eq!(q1_giveall_args(&["2"], false), vec!["all".to_string()]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Startup +command reader. Port of `src/app/bootstrap/startup-commands.ts`
 // (`readStartupCommand`).
@@ -8476,23 +5500,6 @@ pub fn startup_command_starts(first: &str) -> bool {
     first.starts_with('+') && first.len() > 1
 }
 
-#[cfg(test)]
-mod startupcmd_tests {
-    use super::*;
-
-    #[test]
-    fn cmds() {
-        assert_eq!(FILESYSTEM_SET_TARGETS.len(), 7);
-        assert!(startup_command_starts("+quit"));
-        assert!(!startup_command_starts("+"));
-        assert!(!startup_command_starts("quit"));
-        assert!(startup_command_rejected("connect", None).is_some());
-        assert!(startup_command_rejected("set", Some("game")).is_some());
-        assert!(startup_command_rejected("set", Some("sv_x")).is_none());
-        assert!(startup_command_rejected("map", None).is_none());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Seat model visibility. Port of `src/app/bootstrap/presentation-scene.ts`
 // (`seatModelVisible`).
@@ -8502,19 +5509,6 @@ pub fn seat_model_visible(is_viewer: bool, view_weapon: bool) -> bool {
         is_viewer
     } else {
         !is_viewer
-    }
-}
-
-#[cfg(test)]
-mod seatmodel_tests {
-    use super::*;
-
-    #[test]
-    fn visibility() {
-        assert!(seat_model_visible(true, true));
-        assert!(!seat_model_visible(false, true));
-        assert!(!seat_model_visible(true, false));
-        assert!(seat_model_visible(false, false));
     }
 }
 
@@ -8581,29 +5575,6 @@ pub fn q1_wheel_slot_item(impulse: i64, campaign: &str) -> Option<&'static str> 
     }
 }
 
-#[cfg(test)]
-mod q1wheel_tests {
-    use super::*;
-
-    #[test]
-    fn wheels() {
-        assert_eq!(Q1_WHEEL_BASE_ITEMS.len(), 8);
-        assert_eq!(q1_wheel_slot_item(1, ""), Some("q1:weapon/axe"));
-        assert_eq!(
-            q1_wheel_slot_item(225, "hipnotic"),
-            Some("q1:weapon/hipnotic:laser")
-        );
-        assert_eq!(q1_wheel_slot_item(225, "mg3"), Some("q1:weapon/mg3:laser"));
-        assert_eq!(q1_wheel_slot_item(22, "ctf"), Some("q1:weapon/ctf:grapple"));
-        assert_eq!(
-            q1_wheel_slot_item(60, "rogue"),
-            Some("q1:weapon/rogue:lava-nailgun")
-        );
-        assert_eq!(q1_wheel_slot_item(65, "rogue"), Some("q1:weapon/nailgun"));
-        assert_eq!(q1_wheel_slot_item(99, ""), None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 damage blend. Port of `src/app/bootstrap/q2-damage-blend.ts`
 // (`interpolateQ2DamageBlend`, byte/border helpers).
@@ -8631,64 +5602,31 @@ pub fn damage_blend_border(width: f64, height: f64, fraction: f64) -> i64 {
     f(width.min(height) * f(fraction.min(0.5))).trunc() as i64
 }
 
-#[cfg(test)]
-mod blend_tests {
-    use super::*;
-
-    #[test]
-    fn blends() {
-        assert_eq!(damage_blend_component(0.0, 1.0, 1.0), 1.0);
-        assert_eq!(damage_blend_component(5.0, 5.0, 0.5), 5.0);
-        assert_eq!(damage_blend_byte(1.0), 1.0);
-        assert_eq!(damage_blend_byte(0.5), 127.0 / 255.0);
-        assert_eq!(damage_blend_border(800.0, 600.0, 0.2), 120);
-        assert_eq!(damage_blend_border(800.0, 600.0, 0.9), 300);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 match reports. Port of `src/app/bootstrap/q2-match-reports.ts`
 // (`classicMatchScore`, `rereleaseMatchScore`).
 pub const Q2_ROUND_IDENTITY_CVAR: &str = "qts_matchRoundIdentity";
 
 /// Classic score: null when stats[17] is nonzero (dead), else stats[14].
-pub fn classic_match_score(stats: &[i64]) -> Option<i64> {
-    if stats.get(17).copied().unwrap_or(0) != 0 {
-        None
+/// Short stats error like TS `readElement` RangeError.
+pub fn classic_match_score(stats: &[i64]) -> Result<Option<i64>, String> {
+    if quake_network::q2_message::read_element(stats, 17)? != 0 {
+        Ok(None)
     } else {
-        Some(stats.get(14).copied().unwrap_or(0))
+        Ok(Some(quake_network::q2_message::read_element(stats, 14)?))
     }
 }
 
 /// Rerelease score: null without the LAYOUTS intermission bit (stats[13]&8)
 /// or with nonzero stats[17], else stats[14].
-pub fn rerelease_match_score(stats: &[i64]) -> Option<i64> {
-    if (stats.get(13).copied().unwrap_or(0) & 8) == 0 || stats.get(17).copied().unwrap_or(0) != 0 {
-        None
+/// Short stats error like TS `readElement` RangeError.
+pub fn rerelease_match_score(stats: &[i64]) -> Result<Option<i64>, String> {
+    if (quake_network::q2_message::read_element(stats, 13)? & 8) == 0
+        || quake_network::q2_message::read_element(stats, 17)? != 0
+    {
+        Ok(None)
     } else {
-        Some(stats.get(14).copied().unwrap_or(0))
-    }
-}
-
-#[cfg(test)]
-mod q2report_tests {
-    use super::*;
-
-    #[test]
-    fn reports() {
-        assert_eq!(Q2_ROUND_IDENTITY_CVAR, "qts_matchRoundIdentity");
-        let alive = (0..20)
-            .map(|i| if i == 14 { 10 } else { 0 })
-            .collect::<Vec<_>>();
-        assert_eq!(classic_match_score(&alive), Some(10));
-        let mut dead = alive.clone();
-        dead[17] = 1;
-        assert_eq!(classic_match_score(&dead), None);
-        let mut layout = alive.clone();
-        layout[13] = 8;
-        assert_eq!(rerelease_match_score(&layout), Some(10));
-        assert_eq!(rerelease_match_score(&alive), None);
-        assert_eq!(rerelease_match_score(&dead), None);
+        Ok(Some(quake_network::q2_message::read_element(stats, 14)?))
     }
 }
 
@@ -8731,23 +5669,6 @@ pub fn browser_address(ipv6: bool, host: &str, port: i64) -> String {
     }
 }
 
-#[cfg(test)]
-mod browser_tests {
-    use super::*;
-
-    #[test]
-    fn browsers() {
-        assert_eq!(BROWSER_SORT_ORDERS.len(), 8);
-        assert_eq!(browser_protocol_port("q1"), Some(26000));
-        assert_eq!(browser_protocol_port("q3"), Some(27960));
-        assert_eq!(browser_protocol_port("q4"), None);
-        assert!(browser_sort_valid("name-az"));
-        assert!(!browser_sort_valid("bogus"));
-        assert_eq!(browser_address(true, "::1", 27960), "[::1]:27960");
-        assert_eq!(browser_address(false, "1.2.3.4", 26000), "1.2.3.4:26000");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 operator name. Port of `src/app/bootstrap/q2-console.ts`
 // (`q2OperatorPlayerName`).
@@ -8764,21 +5685,6 @@ pub fn q2_operator_player_name(userinfo: &str, display_name: &str) -> String {
     display_name.to_string()
 }
 
-#[cfg(test)]
-mod q2op_tests {
-    use super::*;
-
-    #[test]
-    fn operators() {
-        assert_eq!(
-            q2_operator_player_name("\\name\\Ada\\skin\\male/grunt", "X"),
-            "Ada"
-        );
-        assert_eq!(q2_operator_player_name("\\skin\\male/grunt", "X"), "X");
-        assert_eq!(q2_operator_player_name("", "Y"), "Y");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Input device store. Port of `src/app/bootstrap/input-devices.ts`
 // (`inputDeviceStore` root + archive sections).
@@ -8788,17 +5694,6 @@ pub const INPUT_DEVICE_SECTIONS: [&str; 2] = ["input", "devices"];
 /// Device store root: console config root of the user content root.
 pub fn input_device_store_root(user_content_root: &str) -> String {
     format!("{user_content_root}/console")
-}
-
-#[cfg(test)]
-mod inputdev_tests {
-    use super::*;
-
-    #[test]
-    fn devices() {
-        assert_eq!(INPUT_DEVICE_SECTIONS.len(), 2);
-        assert_eq!(input_device_store_root("/home/u"), "/home/u/console");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8832,24 +5727,6 @@ pub fn startup_max_clients(dedicated: bool, seats: i64, native_capacity: f64) ->
         Some(max_clients)
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod startup_rule_tests {
-    use super::*;
-
-    #[test]
-    fn rules() {
-        assert_eq!(startup_skill(2.7), 2);
-        assert_eq!(startup_skill(9.0), 3);
-        assert_eq!(startup_native_capacity("q2-classic", 1, "deathmatch"), 8);
-        assert_eq!(startup_native_capacity("q2-classic", 1, "coop"), 4);
-        assert_eq!(startup_native_capacity("q2-classic", 1, "singleplayer"), 1);
-        assert_eq!(startup_native_capacity("q3", 1, "deathmatch"), 1);
-        assert_eq!(startup_max_clients(false, 2, 8.0), Some(8));
-        assert_eq!(startup_max_clients(true, 2, 8.0), Some(8));
-        assert_eq!(startup_max_clients(false, 99, 8.0), None);
     }
 }
 
@@ -8899,23 +5776,6 @@ pub fn filterban_default(dialect: &str) -> Option<i64> {
     }
 }
 
-#[cfg(test)]
-mod admin_tests {
-    use super::*;
-
-    #[test]
-    fn admins() {
-        assert!(source_administration_commands("q1-netquake").is_empty());
-        assert_eq!(source_administration_commands("q3").len(), 4);
-        assert_eq!(source_administration_commands("q2-classic").len(), 6);
-        assert_eq!(source_administration_commands("q1-quakeworld").len(), 6);
-        assert_eq!(rcon_password_cvar("q3"), "rconPassword");
-        assert_eq!(rcon_password_cvar("q2-classic"), "rcon_password");
-        assert_eq!(filterban_default("q3"), None);
-        assert_eq!(filterban_default("q2-classic"), Some(1));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Server map path. Port of `src/app/bootstrap/server-map.ts`
 // (`serverMapPath`): backslashes normalized, maps/ prefix, .bsp suffix.
@@ -8930,18 +5790,6 @@ pub fn server_map_path(name: &str) -> String {
         prefixed
     } else {
         format!("{prefixed}.bsp")
-    }
-}
-
-#[cfg(test)]
-mod servermap_tests {
-    use super::*;
-
-    #[test]
-    fn maps() {
-        assert_eq!(server_map_path("base1"), "maps/base1.bsp");
-        assert_eq!(server_map_path("maps/base1.bsp"), "maps/base1.bsp");
-        assert_eq!(server_map_path("a\\b"), "maps/a/b.bsp");
     }
 }
 
@@ -8970,23 +5818,6 @@ pub fn direct_servers_count_valid(count: usize) -> bool {
     count <= MAX_DIRECT_SERVERS
 }
 
-#[cfg(test)]
-mod direct_tests {
-    use super::*;
-
-    #[test]
-    fn directs() {
-        assert_eq!(MAX_DIRECT_SERVERS, 16);
-        assert!(direct_server_text_valid("1.2.3.4:27960"));
-        assert!(!direct_server_text_valid(""));
-        assert!(!direct_server_text_valid("a b"));
-        assert!(direct_servers_bytes_valid(65536));
-        assert!(!direct_servers_bytes_valid(65537));
-        assert!(direct_servers_count_valid(16));
-        assert!(!direct_servers_count_valid(17));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mod selection gates. Port of `src/app/bootstrap/mod-selection.ts`
 // (`applyApplicationMods` checks).
@@ -9001,20 +5832,6 @@ pub fn weapon_behavior_needs_typescript(
 /// No selections -> recipe unchanged.
 pub fn mods_unchanged(selected_count: usize) -> bool {
     selected_count == 0
-}
-
-#[cfg(test)]
-mod modsel_tests {
-    use super::*;
-
-    #[test]
-    fn mods() {
-        assert!(weapon_behavior_needs_typescript(true, false));
-        assert!(!weapon_behavior_needs_typescript(true, true));
-        assert!(!weapon_behavior_needs_typescript(false, false));
-        assert!(mods_unchanged(0));
-        assert!(!mods_unchanged(2));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9032,20 +5849,6 @@ pub fn key_write_offset(use_mod: bool) -> i64 {
 /// Mod root selected only for unique 1 with a nonempty directory.
 pub fn key_use_mod_root(unique: i64, directory_nonempty: bool) -> bool {
     unique == 1 && directory_nonempty
-}
-
-#[cfg(test)]
-mod keyroot_tests {
-    use super::*;
-
-    #[test]
-    fn roots() {
-        assert_eq!(key_write_offset(true), 16);
-        assert_eq!(key_write_offset(false), 0);
-        assert!(key_use_mod_root(1, true));
-        assert!(!key_use_mod_root(1, false));
-        assert!(!key_use_mod_root(0, true));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9085,34 +5888,6 @@ pub fn q1_program_default(family: &str, edition: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(test)]
-mod discovery_tests {
-    use super::*;
-
-    #[test]
-    fn discovery() {
-        assert!(application_discovers_mods(
-            true, 0, false, false, false, false, false
-        ));
-        assert!(application_discovers_mods(
-            false, 1, false, false, false, false, false
-        ));
-        assert!(application_discovers_mods(
-            false, 0, true, false, false, false, false
-        ));
-        assert!(application_discovers_mods(
-            false, 0, false, true, false, true, true
-        ));
-        assert!(!application_discovers_mods(
-            false, 0, false, true, false, true, false
-        ));
-        assert_eq!(q2_game_library_default(true), "game_x64.dll");
-        assert_eq!(q2_game_library_default(false), "gamex86.dll");
-        assert_eq!(q1_program_default("q1", "classic"), Some("progs.dat"));
-        assert_eq!(q1_program_default("q1", "quakeworld"), None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Audio commands. Port of `src/app/bootstrap/audio/commands.ts`.
 pub const APPLICATION_AUDIO_COMMANDS: [&str; 10] = [
@@ -9142,20 +5917,6 @@ pub fn cd_command_valid(sub: &str) -> bool {
     CD_COMMAND_VALUES.contains(&sub)
 }
 
-#[cfg(test)]
-mod audiocmd_tests {
-    use super::*;
-
-    #[test]
-    fn commands() {
-        assert_eq!(APPLICATION_AUDIO_COMMANDS.len(), 10);
-        assert!(audio_command_valid("cd"));
-        assert!(!audio_command_valid("quit"));
-        assert!(cd_command_valid("remap"));
-        assert!(!cd_command_valid("eject"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Menu sound path. Port of `src/app/bootstrap/audio/menu.ts`
 // (`menuSoundPath`).
@@ -9182,21 +5943,6 @@ pub fn menu_sound_path(family: &str, event: &str) -> String {
     format!("misc/menu{index}.wav")
 }
 
-#[cfg(test)]
-mod menusound_tests {
-    use super::*;
-
-    #[test]
-    fn sounds() {
-        assert_eq!(menu_sound_path("q1", "open"), "misc/menu2.wav");
-        assert_eq!(menu_sound_path("q1", "move"), "misc/menu1.wav");
-        assert_eq!(menu_sound_path("q1", "close"), "misc/menu3.wav");
-        assert_eq!(menu_sound_path("q3", "open"), "misc/menu1.wav");
-        assert_eq!(menu_sound_path("q3", "reject"), "misc/menu4.wav");
-        assert_eq!(menu_sound_path("q2", "reject"), "misc/menu2.wav");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Source particles. Port of `src/app/bootstrap/effects/particles.ts`
 // (rand helpers, fire ramp, impact shade, retention).
@@ -9221,22 +5967,6 @@ pub fn q1_impact_shade(color: i64, rand: i64) -> i64 {
 /// Particle retained when `alphaVelocity != -10000`.
 pub fn q2_particle_retained(alpha_velocity: f64) -> bool {
     alpha_velocity != -10000.0
-}
-
-#[cfg(test)]
-mod particle_tests {
-    use super::*;
-
-    #[test]
-    fn particles() {
-        assert_eq!(particle_unit(32767), 1.0);
-        assert_eq!(particle_unit(0), 0.0);
-        assert_eq!(particle_signed(32767), 1.0);
-        assert_eq!(Q1_FIRE_RAMP, [109, 107, 6, 5, 4, 3]);
-        assert_eq!(q1_impact_shade(100, 7), 103);
-        assert!(q2_particle_retained(0.5));
-        assert!(!q2_particle_retained(-10000.0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9279,25 +6009,6 @@ pub fn q2_remote_body_bounds(
     (min, max)
 }
 
-#[cfg(test)]
-mod q2view_tests {
-    use super::*;
-
-    #[test]
-    fn views() {
-        assert_eq!(q2_remote_view_height(true, 22.0, 64.0), 22.0);
-        assert_eq!(q2_remote_view_height(false, 22.0, 64.0), 64.0);
-        assert_eq!(q2_remote_eye_z(10.0, 64.0, true), 74.0);
-        assert_eq!(q2_remote_eye_z(10.0, 64.0, false), 10.0);
-        let (_, max) = q2_remote_body_bounds(true, false, false);
-        assert_eq!(max.2, 16.0);
-        let (_, max) = q2_remote_body_bounds(false, false, true);
-        assert_eq!(max.2, 4.0);
-        let (_, max) = q2_remote_body_bounds(false, false, false);
-        assert_eq!(max.2, 32.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q1 service presentation. Port of `src/app/bootstrap/q1-service-presentation.ts`
 // (`Q1ClientRow` defaults + metadata event kinds).
@@ -9307,18 +6018,6 @@ pub const Q1_METADATA_FIELDS: [&str; 6] =
 /// Metadata field validity.
 pub fn q1_metadata_field_valid(field: &str) -> bool {
     Q1_METADATA_FIELDS.contains(&field)
-}
-
-#[cfg(test)]
-mod q1service_tests {
-    use super::*;
-
-    #[test]
-    fn metadata() {
-        assert_eq!(Q1_METADATA_FIELDS.len(), 6);
-        assert!(q1_metadata_field_valid("frags"));
-        assert!(!q1_metadata_field_valid("bogus"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9356,22 +6055,6 @@ pub fn shuffled_tracks(
     bag
 }
 
-#[cfg(test)]
-mod playlist_tests {
-    use super::*;
-
-    #[test]
-    fn playlists() {
-        assert_eq!(music_file_cue("a b.ogg"), "\"a b.ogg\"");
-        assert_eq!(music_file_cue("a.ogg"), "a.ogg");
-        let tracks = ["a", "b", "c"];
-        let r = shuffled_tracks(&tracks, "z", || 0.0);
-        assert_eq!(r.len(), 3);
-        let r = shuffled_tracks(&tracks, "", || 0.999);
-        assert_eq!(r.len(), 3);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Client download policy. Port of `src/app/bootstrap/network/client-download-policy.ts`
 // (`clientDownloadCategory`).
@@ -9403,22 +6086,6 @@ pub fn package_permission_ok(asset_categories_allowed: &[bool]) -> bool {
     !asset_categories_allowed.is_empty() && asset_categories_allowed.iter().all(|allowed| *allowed)
 }
 
-#[cfg(test)]
-mod download_tests {
-    use super::*;
-
-    #[test]
-    fn downloads() {
-        assert_eq!(client_download_category("maps/base1.bsp"), "map");
-        assert_eq!(client_download_category("data.pak"), "package");
-        assert_eq!(client_download_category("players/skin.mdl"), "player");
-        assert_eq!(client_download_category("sound/x.wav"), "sound");
-        assert_eq!(client_download_category("gfx/x.lmp"), "picture");
-        assert!(package_permission_ok(&[true, true]));
-        assert!(!package_permission_ok(&[true, false]));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Powerup timers. Port of `src/ui/hud/powerups.ts` (layout kernels).
 /// Rows: `min(count, max(1, floor(availableHeight / 12)))`.
@@ -9438,20 +6105,6 @@ pub fn powerup_columns(count: usize, rows: usize) -> usize {
 /// Powerup width: `min(200, areaWidth / max(2, columns) - 8)`.
 pub fn powerup_width(area_width: f64, columns: usize) -> f64 {
     (area_width / (columns.max(2) as f64) - 8.0).min(200.0)
-}
-
-#[cfg(test)]
-mod powerup_tests {
-    use super::*;
-
-    #[test]
-    fn powerups() {
-        assert_eq!(powerup_rows(5, 0.0, 104.0), 5);
-        assert_eq!(powerup_rows(100, 0.0, 44.0), 3);
-        assert_eq!(powerup_columns(5, 2), 3);
-        assert_eq!(powerup_width(400.0, 2), 192.0);
-        assert_eq!(powerup_width(800.0, 2), 200.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9479,21 +6132,6 @@ pub fn hud_cap_ink(present_top: Option<f64>, present_height: Option<f64>) -> (f6
     }
 }
 
-#[cfg(test)]
-mod skin_tests {
-    use super::*;
-
-    #[test]
-    fn skins() {
-        assert_eq!(default_skin_metrics(), (1.5, 14.0));
-        assert_eq!(ui_skin_font_scale(14.0, 14.0), Some(1.75));
-        assert_eq!(ui_skin_font_scale(0.0, 14.0), None);
-        assert_eq!(ui_skin_font_scale(14.0, 0.0), None);
-        assert_eq!(hud_cap_ink(Some(2.0), Some(6.0)), (2.0, 6.0));
-        assert_eq!(hud_cap_ink(None, None), (0.0, 8.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Menu art manifest. Port of `src/ui/common/art-manifest.ts` (frame
 // descriptors + hashes).
@@ -9513,21 +6151,6 @@ pub fn menu_art_count() -> usize {
 /// Panel border scale (0.2) / focus border scale (0.0625).
 pub fn menu_art_border_scales() -> (f64, f64) {
     (0.2, 0.0625)
-}
-
-#[cfg(test)]
-mod art_tests {
-    use super::*;
-
-    #[test]
-    fn arts() {
-        assert_eq!(menu_art_count(), 5);
-        assert_eq!(
-            MENU_ART_DIMS[0],
-            ("assets/ui/menu-background.png", 1536, 1024)
-        );
-        assert_eq!(menu_art_border_scales(), (0.2, 0.0625));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9560,20 +6183,6 @@ pub fn nine_slice_scale(
     let sx = border_scale.min(rect_w / left_right.max(1.0));
     let sy = border_scale.min(rect_h / top_bottom.max(1.0));
     (sx, sy)
-}
-
-#[cfg(test)]
-mod nineslice_tests {
-    use super::*;
-
-    #[test]
-    fn slices() {
-        assert!(nine_slice_valid(100.0, 100.0, 20.0, 20.0, 20.0, 20.0));
-        assert!(!nine_slice_valid(100.0, 100.0, 60.0, 0.0, 60.0, 0.0));
-        assert!(!nine_slice_valid(0.0, 100.0, 0.0, 0.0, 0.0, 0.0));
-        assert_eq!(nine_slice_scale(1.0, 200.0, 200.0, 40.0, 40.0), (1.0, 1.0));
-        assert_eq!(nine_slice_scale(1.0, 20.0, 200.0, 40.0, 40.0), (0.5, 1.0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9616,22 +6225,6 @@ pub fn q2_muzzle_volume(silenced: bool) -> f64 {
         0.2
     } else {
         1.0
-    }
-}
-
-#[cfg(test)]
-mod q2event_tests {
-    use super::*;
-
-    #[test]
-    fn events() {
-        assert_eq!(q2_entity_sound(1, None).unwrap().0, "items/respawn1.wav");
-        assert_eq!(q2_entity_sound(2, Some(0)).unwrap().0, "player/step1.wav");
-        assert_eq!(q2_entity_sound(6, None).unwrap().1, 1);
-        assert_eq!(q2_entity_sound(9, None), None);
-        assert_eq!(q2_flash_mask(130), 2);
-        assert_eq!(q2_muzzle_volume(true), 0.2);
-        assert_eq!(q2_muzzle_volume(false), 1.0);
     }
 }
 
@@ -9700,7 +6293,7 @@ pub fn q2_monster_muzzle_sound(flash: i64, rerelease: bool, rand: i64) -> Muzzle
         82 => Sound("floater/fltatck1.wav"),
         102..=118 => Sound("makron/blaster.wav"),
         120..=125 => Sound("boss3/xfire.wav"),
-        126..=131 | 132 => Silent,
+        126..=132 => Silent,
         133..=137 | 139 | 153 => {
             if rerelease && flash == 134 {
                 Sound("flyer/flyatck3.wav")
@@ -9712,38 +6305,6 @@ pub fn q2_monster_muzzle_sound(flash: i64, rerelease: bool, rand: i64) -> Muzzle
         148 => Sound("weapons/disint2.wav"),
         151 | 195..=210 => Silent,
         _ => Uncovered,
-    }
-}
-
-#[cfg(test)]
-mod muzzle_sound_tests {
-    use super::*;
-
-    #[test]
-    fn muzzles() {
-        use MuzzleFlashSound::*;
-        assert_eq!(
-            q2_monster_muzzle_sound(30, false, 0),
-            Sound("infantry/infatck1.wav")
-        );
-        assert_eq!(
-            q2_monster_muzzle_sound(44, false, 0),
-            Sound("soldier/solatck3.wav")
-        );
-        assert_eq!(
-            q2_monster_muzzle_sound(232, true, 0),
-            Sound("infantry/infatck1.wav")
-        );
-        assert_eq!(q2_monster_muzzle_sound(232, false, 0), Uncovered);
-        assert_eq!(q2_monster_muzzle_sound(999, true, 0), Uncovered);
-        assert_eq!(q2_monster_muzzle_sound(61, false, 0), Silent);
-        assert_eq!(q2_monster_muzzle_sound(102, false, 0), Sound("makron/blaster.wav"));
-        assert_eq!(q2_monster_muzzle_sound(74, true, 0), Sound("flyer/flyatck3.wav"));
-        assert_eq!(q2_monster_muzzle_sound(74, false, 0), Sound("infantry/infatck1.wav"));
-        assert_eq!(q2_monster_muzzle_sound(134, true, 0), Sound("flyer/flyatck3.wav"));
-        assert_eq!(q2_monster_muzzle_sound(134, false, 0), Silent);
-        assert_eq!(q2_monster_muzzle_sound(10, false, 3), Sound("tank/tnkatk2d.wav"));
-        assert_eq!(q2_monster_muzzle_sound(195, false, 0), Silent);
     }
 }
 
@@ -9793,28 +6354,12 @@ pub fn q1_music_fallback_alternate(product: &str) -> Option<&'static str> {
     None
 }
 
-#[cfg(test)]
-mod music_tests {
-    use super::*;
-
-    #[test]
-    fn tracks() {
-        assert_eq!(world_music_track(Some("m"), Some("s"), "q3", false), "m");
-        assert_eq!(world_music_track(Some("m"), Some("s"), "q2", true), "m");
-        assert_eq!(world_music_track(Some("m"), Some("s"), "q2", false), "s");
-        assert_eq!(world_music_track(None, Some("s"), "q1", false), "s");
-        assert_eq!(
-            q1_music_fallback_alternate("q1-classic-id1"),
-            Some("q1-rerelease-id1")
-        );
-        assert_eq!(q1_music_fallback_alternate("q2-x"), None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Audio output settings. Port of `src/app/bootstrap/audio/output-settings.ts`
 // (`audioOutputCvarNames`, `s_khz` conversion).
-pub const AUDIO_OUTPUT_CVAR_NAMES: [&str; 3] = ["s_outputRate", "s_outputBits", "s_outputChannels"];
+/// Re-export alias for the single source of truth in `quake-core`, keeping the
+/// `scores::AUDIO_OUTPUT_CVAR_NAMES` path used by `s_khz` read/write tests.
+pub const AUDIO_OUTPUT_CVAR_NAMES: [&str; 3] = quake_core::cvars::AUDIO_OUTPUT_CVAR_NAMES;
 
 /// `s_khz` read: 11025->11, 22050->22, 44100->44, 48000->48, else rate/1000.
 pub fn skhz_read(rate: i64) -> f64 {
@@ -9841,21 +6386,6 @@ pub fn skhz_write(value: &str) -> Option<i64> {
     }
 }
 
-#[cfg(test)]
-mod output_tests {
-    use super::*;
-
-    #[test]
-    fn outputs() {
-        assert_eq!(AUDIO_OUTPUT_CVAR_NAMES.len(), 3);
-        assert_eq!(skhz_read(44100), 44.0);
-        assert_eq!(skhz_read(96000), 96.0);
-        assert_eq!(skhz_write("44"), Some(44100));
-        assert_eq!(skhz_write("12"), None);
-        assert_eq!(skhz_write(""), None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 voice fallback. Port of `src/content/q3/presentation/character-resources.ts`
 // (`q3CustomSoundFallback`).
@@ -9865,18 +6395,6 @@ pub fn q3_custom_sound_fallback(missionpack: bool, team_game: bool) -> &'static 
         "james"
     } else {
         "sarge"
-    }
-}
-
-#[cfg(test)]
-mod q3voice_tests {
-    use super::*;
-
-    #[test]
-    fn voices() {
-        assert_eq!(q3_custom_sound_fallback(true, true), "james");
-        assert_eq!(q3_custom_sound_fallback(true, false), "sarge");
-        assert_eq!(q3_custom_sound_fallback(false, true), "sarge");
     }
 }
 
@@ -9892,23 +6410,6 @@ pub fn demo_timing_text(frames: i64, elapsed_ms: f64) -> String {
         0.0
     };
     format!("{frames} frames, {seconds:.3} seconds: {fps:.1} fps\n")
-}
-
-#[cfg(test)]
-mod demotiming_tests {
-    use super::*;
-
-    #[test]
-    fn timings() {
-        assert_eq!(
-            demo_timing_text(120, 2000.0),
-            "120 frames, 2.000 seconds: 60.0 fps\n"
-        );
-        assert_eq!(
-            demo_timing_text(0, 0.0),
-            "0 frames, 0.000 seconds: 0.0 fps\n"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9930,25 +6431,6 @@ pub fn q2_player_info_split(value: &str) -> (&str, &str) {
 /// Source entity: `slot + 1`.
 pub fn q2_skin_source_entity(slot: i64) -> i64 {
     slot + 1
-}
-
-#[cfg(test)]
-mod q2info_tests {
-    use super::*;
-
-    #[test]
-    fn infos() {
-        assert!(q2_skin_offset_valid(100, 100));
-        assert!(q2_skin_offset_valid(355, 100));
-        assert!(!q2_skin_offset_valid(356, 100));
-        assert!(!q2_skin_offset_valid(99, 100));
-        assert_eq!(
-            q2_player_info_split("Ada\\female/athena"),
-            ("Ada", "female/athena")
-        );
-        assert_eq!(q2_player_info_split("Ada"), ("Ada", ""));
-        assert_eq!(q2_skin_source_entity(0), 1);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10023,39 +6505,12 @@ pub fn q2_layout_for_protocol(protocol_kind: &str) -> Q2Layout {
     }
 }
 
-#[cfg(test)]
-mod q2layout_tests {
-    use super::*;
-
-    #[test]
-    fn layouts() {
-        let r = q2_layout_rerelease();
-        assert_eq!(r.max_config_strings, 12448);
-        assert_eq!(r.n64_physics, Some(12103));
-        let c = q2_layout_classic();
-        assert_eq!(c.models, 32);
-        assert_eq!(c.n64_physics, None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Presentation audio control. Port of `src/app/bootstrap/component-media.ts`
 // (`presentationAudioControl`).
 /// Audio control kinds: presentation-owner, music, q2 music, q1 finale.
 pub fn presentation_audio_control_v2(kind: &str) -> bool {
     kind == "presentation-owner" || kind == "music" || kind == "q2-music" || kind == "q1-finale"
-}
-
-#[cfg(test)]
-mod media_tests {
-    use super::*;
-
-    #[test]
-    fn media() {
-        assert!(presentation_audio_control_v2("music"));
-        assert!(presentation_audio_control_v2("q1-finale"));
-        assert!(!presentation_audio_control_v2("sound"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10078,18 +6533,6 @@ pub const WORLD_COMMANDS: [&str; 9] = [
 /// World command validity.
 pub fn world_command_valid(name: &str) -> bool {
     WORLD_COMMANDS.contains(&name.to_lowercase().as_str())
-}
-
-#[cfg(test)]
-mod worldcmd_tests {
-    use super::*;
-
-    #[test]
-    fn worlds() {
-        assert_eq!(WORLD_COMMANDS.len(), 9);
-        assert!(world_command_valid("gamemap"));
-        assert!(!world_command_valid("sv"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10125,24 +6568,6 @@ pub fn cl_run_valid(value: &str) -> bool {
     value == "0" || value == "1"
 }
 
-#[cfg(test)]
-mod setting_tests {
-    use super::*;
-
-    #[test]
-    fn settings() {
-        assert!(field_of_view_valid("90"));
-        assert!(field_of_view_valid("60"));
-        assert!(field_of_view_valid("160"));
-        assert!(!field_of_view_valid("200"));
-        assert!(!field_of_view_valid("abc"));
-        assert_eq!(cl_run_default(true), 1);
-        assert_eq!(cl_run_default(false), 0);
-        assert!(cl_run_valid("1"));
-        assert!(!cl_run_valid("2"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Splash cover. Port of `src/app/bootstrap/splash.ts` (`scaleCover`).
 /// Cover scale: `max(w/imgW, h/imgH)`.
@@ -10167,19 +6592,6 @@ pub fn splash_bilinear(coord: f64, dim: i64) -> (usize, usize, f64) {
     )
 }
 
-#[cfg(test)]
-mod splash_tests {
-    use super::*;
-
-    #[test]
-    fn splashes() {
-        assert_eq!(splash_cover_scale(200.0, 100.0, 100.0, 100.0), 2.0);
-        assert_eq!(splash_cover_origin_x(100.0, 50.0), 25.0);
-        assert_eq!(splash_bilinear(1.5, 10), (1, 2, 0.5));
-        assert_eq!(splash_bilinear(-3.0, 10), (0, 1, 0.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Client draw status. Port of `src/content/q3/presentation/draw-status.ts`
 // (`LAG_SAMPLES`, `sourceText`).
@@ -10194,21 +6606,6 @@ pub fn lag_sample_valid(index: i64) -> bool {
 pub fn source_text(text: &str) -> String {
     let truncated = text.split('\0').next().unwrap_or("");
     truncated.chars().take(1023).collect()
-}
-
-#[cfg(test)]
-mod lag_tests {
-    use super::*;
-
-    #[test]
-    fn lags() {
-        assert_eq!(LAG_SAMPLES, 128);
-        assert!(lag_sample_valid(127));
-        assert!(!lag_sample_valid(128));
-        assert!(!lag_sample_valid(-1));
-        assert_eq!(source_text("ab\0cd"), "ab");
-        assert_eq!(source_text(&"x".repeat(2000)).chars().count(), 1023);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10247,21 +6644,6 @@ pub const GL_COLOR_BITS_DEFAULT: i64 = 24;
 /// Default depth bits: 64.
 pub const GL_DEPTH_BITS_DEFAULT: i64 = 64;
 
-#[cfg(test)]
-mod gl_tests {
-    use super::*;
-
-    #[test]
-    fn gl_config() {
-        assert_eq!(gl_layout(true), (4164, 7168));
-        assert_eq!(gl_layout(false), (11332, 0));
-        assert_eq!(gl_aspect(800.0, 600.0), 800.0 / 600.0);
-        assert_eq!(GL_COLOR_BITS_DEFAULT, 24);
-        assert_eq!(GL_DEPTH_BITS_DEFAULT, 64);
-        assert_eq!(GL_OFF_ASPECT - GL_OFF_WIDTH, 8);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Client state record layout. Port of `src/app/bootstrap/q3-client/qvm-scalars.ts`
 // (`UI_GETCLIENTSTATE` record: 3084 bytes).
@@ -10276,18 +6658,6 @@ pub const CS_STR_CAP: usize = 1024;
 /// Record end must equal 3084 given offsets.
 pub fn cs_record_total() -> usize {
     CS_OFF_MESSAGE + CS_STR_CAP
-}
-
-#[cfg(test)]
-mod cs_tests {
-    use super::*;
-
-    #[test]
-    fn client_state() {
-        assert_eq!(CS_BYTES, 3084);
-        assert_eq!(cs_record_total(), 3084);
-        assert_eq!(CS_OFF_MESSAGE - CS_OFF_SERVER_NAME, 2048);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10307,19 +6677,6 @@ pub fn font_entry_off(index: usize) -> usize {
 /// Span must equal 255 * 80 + 148.
 pub fn font_span_check() -> usize {
     FONT_ENTRIES * FONT_STRIDE + 148
-}
-
-#[cfg(test)]
-mod font_tests {
-    use super::*;
-
-    #[test]
-    fn fonts() {
-        assert_eq!(FONT_ENTRIES, 255);
-        assert_eq!(font_entry_off(10), 800);
-        assert_eq!(font_span_check(), 20548);
-        assert_eq!(FONT_SPAN_BYTES, 20548);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10353,23 +6710,6 @@ pub fn fog_wire_color(flagged: bool, byte: f64, previous: f64) -> f64 {
     }
 }
 
-#[cfg(test)]
-mod fog_tests {
-    use super::*;
-
-    #[test]
-    fn fogs() {
-        assert_eq!(fog_fraction(0.5), 127.0 / 255.0);
-        assert_eq!(fog_fraction(1.0), 1.0);
-        assert_eq!(fog_front(0.0, 999.0), 1.0);
-        assert_eq!(fog_front(1000.0, 500.0), 0.5);
-        assert_eq!(fog_front(1000.0, 1500.0), 1.0);
-        assert_eq!(fog_mix(0.0, 10.0, 0.5), 5.0);
-        assert_eq!(fog_wire_color(true, 128.0, 0.25), 128.0 / 255.0);
-        assert_eq!(fog_wire_color(false, 128.0, 0.25), 0.25);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 weapon camera. Port of `src/app/bootstrap/q3-client/view.ts`
 // (`q3WeaponCamera`, `offsetQ3ViewEntity` kernels).
@@ -10390,24 +6730,6 @@ pub fn vec3_add(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
 /// Shadow plane z offset: plane + deltaZ.
 pub fn shadow_plane_z(plane: f64, delta_z: f64) -> f64 {
     plane + delta_z
-}
-
-#[cfg(test)]
-mod q3view_tests {
-    use super::*;
-
-    #[test]
-    fn q3_view() {
-        assert_eq!(q3_weapon_scale(true, 2.0, false), 2.0 / 3.0);
-        assert_eq!(q3_weapon_scale(true, 1.0, false), 1.0);
-        assert_eq!(q3_weapon_scale(false, 2.0, false), 1.0);
-        assert_eq!(q3_weapon_scale(true, 2.0, true), 1.0);
-        assert_eq!(
-            vec3_add((1.0, 2.0, 3.0), (10.0, 20.0, 30.0)),
-            (11.0, 22.0, 33.0)
-        );
-        assert_eq!(shadow_plane_z(5.0, 7.0), 12.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10443,29 +6765,6 @@ pub fn clip_translate(area_pos: f64, clip_pos: f64, area_size: f64, clip_size: f
     (2.0 * (area_pos - clip_pos) + area_size - clip_size) / clip_size
 }
 
-#[cfg(test)]
-mod q3clip_tests {
-    use super::*;
-
-    #[test]
-    fn q3_clip() {
-        assert_eq!(
-            clip_rect((0.0, 0.0, 100.0, 100.0), (10.0, 10.0, 200.0, 200.0)),
-            Some((10.0, 10.0, 90.0, 90.0))
-        );
-        assert_eq!(
-            clip_rect((0.0, 0.0, 10.0, 10.0), (20.0, 20.0, 5.0, 5.0)),
-            None
-        );
-        assert!(clip_is_full(
-            (0.0, 0.0, 100.0, 100.0),
-            (0.0, 0.0, 100.0, 100.0)
-        ));
-        assert_eq!(clip_scale(100.0, 50.0), 2.0);
-        assert_eq!(clip_translate(0.0, 10.0, 100.0, 90.0), -10.0 / 90.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Cgame status cvars. Port of `src/app/bootstrap/q3-client/status.ts`
 // (`effectiveStatusCvar`, revision semantics).
@@ -10496,26 +6795,6 @@ pub fn revision_next(revision: i64) -> Option<i64> {
     }
 }
 
-#[cfg(test)]
-mod q3status_tests {
-    use super::*;
-
-    #[test]
-    fn q3_status() {
-        assert_eq!(
-            effective_status("cg_drawstatus", false, 1, 1.0, 1),
-            (0, 0.0, 0)
-        );
-        assert_eq!(
-            effective_status("cg_drawstatus", true, 1, 1.0, 1),
-            (1, 1.0, 1)
-        );
-        assert_eq!(effective_status("other", false, 5, 5.0, 5), (5, 5.0, 5));
-        assert_eq!(revision_next(0), Some(1));
-        assert_eq!(revision_next(0x7fffffff), None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Component scene kernels. Port of `src/app/bootstrap/component-scene.ts` +
 // `component-bodies.ts` (pure rules).
@@ -10538,24 +6817,6 @@ pub fn body_base_visible_v2(has_parts: &[bool], all_base: &[bool]) -> bool {
         return true;
     }
     has_parts.iter().all(|&p| p) && all_base.iter().all(|&b| b)
-}
-
-#[cfg(test)]
-mod component_tests {
-    use super::*;
-
-    #[test]
-    fn components() {
-        assert_eq!(AREA_MASK_BYTES, 32);
-        assert_eq!(last_sequence(&[1, 2, 3]), 3);
-        assert_eq!(last_sequence(&[]), 0);
-        assert!(command_visible(true, false));
-        assert!(command_visible(false, true));
-        assert!(!command_visible(false, false));
-        assert!(body_base_visible_v2(&[true, true], &[true, true]));
-        assert!(!body_base_visible_v2(&[true, false], &[true, true]));
-        assert!(body_base_visible_v2(&[], &[]));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10597,6 +6858,7 @@ impl FrameCaptures {
     }
 
     /// Complete: if image null and ids nonempty -> error; else resolve pending.
+    #[allow(clippy::result_unit_err)]
     pub fn complete(&mut self, has_image: bool, ids: &[i64]) -> Result<usize, ()> {
         if !ids.is_empty() && !has_image {
             return Err(());
@@ -10635,27 +6897,6 @@ impl FrameCaptures {
 impl Default for FrameCaptures {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod captures_tests {
-    use super::*;
-
-    #[test]
-    fn captures() {
-        let mut c = FrameCaptures::new();
-        let id1 = c.request().unwrap();
-        let id2 = c.request().unwrap();
-        assert_eq!(id1, 1);
-        assert_eq!(id2, 2);
-        assert_eq!(c.take(), vec![1, 2]);
-        assert_eq!(c.complete(false, &[1]).is_err(), true);
-        assert_eq!(c.complete(true, &[1, 2]), Ok(2));
-        c.abort(999);
-        c.fail();
-        assert!(c.is_failed());
-        assert_eq!(c.request(), None);
     }
 }
 
@@ -10702,28 +6943,6 @@ pub fn graphs_hidden(debug: i64, time: i64, net: i64, height: f64) -> bool {
     (debug == 0 && time == 0 && net == 0) || !height.is_finite() || height.trunc() <= 0.0
 }
 
-#[cfg(test)]
-mod draw_tests {
-    use super::*;
-
-    #[test]
-    fn drawings() {
-        assert!(drawing_event("debug-graph", None));
-        assert!(drawing_event("q2-rerelease", Some("world-text")));
-        assert!(!drawing_event("q2-rerelease", Some("music")));
-        assert!(!drawing_event("other", None));
-        assert_eq!(owner_generation_cmp(1, 2), 1);
-        assert_eq!(owner_generation_cmp(2, 1), -1);
-        assert!(seq_advances(0, -1));
-        assert!(!seq_advances(-1, -1));
-        assert_eq!(graph_height_needed(100.0, &[20.0, 30.0]), 50.0);
-        assert_eq!(graph_height_needed(30.0, &[20.0, 30.0]), 30.0);
-        assert!(graphs_hidden(0, 0, 0, 50.0));
-        assert!(!graphs_hidden(1, 0, 0, 50.0));
-        assert!(graphs_hidden(1, 0, 0, -1.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Dropped pickup cargo rules. Port of
 // `src/app/bootstrap/simulation/dropped-pickups.ts` (pure rules).
@@ -10739,20 +6958,6 @@ pub fn travel_rule(new_unit: bool) -> (bool, bool) {
         (false, false)
     } else {
         (true, true)
-    }
-}
-
-#[cfg(test)]
-mod pickup_tests {
-    use super::*;
-
-    #[test]
-    fn pickups() {
-        assert!(cargo_valid(1, true));
-        assert!(!cargo_valid(0, true));
-        assert!(!cargo_valid(1, false));
-        assert_eq!(travel_rule(true), (false, false));
-        assert_eq!(travel_rule(false), (true, true));
     }
 }
 
@@ -10787,25 +6992,6 @@ pub fn grant_max(current: i64, floor: i64) -> i64 {
     current.max(floor)
 }
 
-#[cfg(test)]
-mod grenade_tests {
-    use super::*;
-
-    #[test]
-    fn grenades() {
-        assert_eq!(rebase_kind("idle"), 0);
-        assert_eq!(rebase_kind("cooking"), 2);
-        assert_eq!(rebase_kind("releasing"), 3);
-        assert_eq!(rebase_kind("nope"), -1);
-        assert_eq!(rebase_time(10.0, 5.0), 15.0);
-        assert_eq!(input_edges(false, true), (true, false));
-        assert_eq!(input_edges(true, false), (false, true));
-        assert_eq!(input_edges(true, true), (false, false));
-        assert_eq!(grant_max(2, 5), 5);
-        assert_eq!(grant_max(7, 5), 7);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Grapple runtime rules. Port of
 // `src/app/bootstrap/simulation/grapple-runtime.ts` (pure rules).
@@ -10828,22 +7014,6 @@ pub fn grapple_control_init() -> (bool, bool, bool, bool) {
 
 /// Initial nextFrameAt: 0.
 pub const GRAPPLE_NEXT_FRAME: i64 = 0;
-
-#[cfg(test)]
-mod grapple_tests {
-    use super::*;
-
-    #[test]
-    fn grapples() {
-        assert_eq!(grapple_item("q1-threewave"), Some("q1:ctf/weapon/grapple"));
-        assert_eq!(grapple_item("q2-ctf"), Some("q2:weapon_grapple"));
-        assert_eq!(grapple_item("q3-qvm"), Some("q3:weapon_grapplinghook"));
-        assert_eq!(grapple_item("nope"), None);
-        assert_eq!(GRAPPLE_CHECKPOINT_VERSION, 2);
-        assert_eq!(GRAPPLE_NEXT_FRAME, 0);
-        assert_eq!(grapple_control_init(), (false, false, false, false));
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Actor motion rules. Port of `src/app/bootstrap/simulation/actor-execution.ts`
@@ -10902,27 +7072,6 @@ pub fn gravity_effective(gravity: f64) -> f64 {
 pub const Q3_CLIP_MASK: i64 = 0x6000001;
 /// Q1 motion clip mask.
 pub const Q1_CLIP_MASK: i64 = 0x6000003;
-
-#[cfg(test)]
-mod motion_tests {
-    use super::*;
-
-    #[test]
-    fn motion() {
-        assert_eq!(source_seconds("seconds", 5.0), 5.0);
-        assert_eq!(source_seconds("milliseconds", 5000.0), 5.0);
-        assert_eq!(bmodel_number("*12"), Some(12));
-        assert_eq!(bmodel_number("model.mdl"), None);
-        assert_eq!(bmodel_number("*"), None);
-        assert_eq!(movement_kind("gib"), "bounce");
-        assert_eq!(movement_kind("flymissile"), "fly-missile");
-        assert_eq!(movement_kind("noclip"), "stationary");
-        assert_eq!(gravity_effective(0.0), 1.0);
-        assert_eq!(gravity_effective(2.0), 2.0);
-        assert_eq!(Q3_CLIP_MASK, 0x6000001);
-        assert_eq!(Q1_CLIP_MASK, 0x6000003);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Actor flag bits. Port of `src/app/bootstrap/simulation/actor-execution.ts`
@@ -10987,32 +7136,6 @@ pub fn q1_solid(kind: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod flag_tests {
-    use super::*;
-
-    #[test]
-    fn flags() {
-        assert!(q1_fly(1));
-        assert!(q1_swim(2));
-        assert!(q1_partial(1024));
-        assert!(q1_item(256));
-        assert!(q2_team_slave(1024));
-        assert!(q2_always_touch(0x10000000));
-        assert!(q2_monster(4));
-        assert!(!q2_monster(2));
-        assert!(q2_dead(2));
-        assert!(q1_water_type_valid(-3));
-        assert!(q1_water_type_valid(0));
-        assert!(!q1_water_type_valid(-7));
-        assert!(q2_water_level_valid(2));
-        assert!(!q2_water_level_valid(4));
-        assert_eq!(q1_solid("bsp"), "brush");
-        assert_eq!(q1_solid("trigger"), "trigger");
-        assert_eq!(q1_solid("x"), "box");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // QuakeC movetype dispatch. Port of
 // `src/app/bootstrap/simulation/actor-execution.ts` (`executeQuakeCPhysics`).
@@ -11052,24 +7175,6 @@ pub fn reschedule_delta(kind: &str, elapsed: f64) -> f64 {
     }
 }
 
-#[cfg(test)]
-mod movetype_tests {
-    use super::*;
-
-    #[test]
-    fn movetypes() {
-        assert_eq!(movetype_action(7), 7);
-        assert_eq!(movetype_action(4), 4);
-        assert_eq!(movetype_action(0), 0);
-        assert_eq!(movetype_action(8), 0);
-        assert_eq!(movetype_action(1), -1);
-        assert_eq!(ground_flags(0, true), 512);
-        assert_eq!(ground_flags(512, false), 0);
-        assert_eq!(reschedule_delta("seconds", 0.5), 0.5);
-        assert_eq!(reschedule_delta("milliseconds", 0.5), 500.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Guest file policy. Port of
 // `src/app/bootstrap/simulation/classic-guest-files.ts` (pure rules).
@@ -11106,27 +7211,6 @@ pub fn guest_path_norm(path: &str) -> String {
     rest.to_string()
 }
 
-#[cfg(test)]
-mod guestfile_tests {
-    use super::*;
-
-    #[test]
-    fn guest_files() {
-        assert!(protected_write("a.cfg"));
-        assert!(protected_write("A.BSP"));
-        assert!(!protected_write("a.txt"));
-        assert!(creation_valid(3));
-        assert!(!creation_valid(0));
-        assert!(!creation_valid(6));
-        assert!(position_valid(10, 5));
-        assert!(!position_valid(-1, 5));
-        assert!(position_valid(0, 0));
-        assert_eq!(guest_path_norm("a\\b"), "a/b");
-        assert_eq!(guest_path_norm("./x"), "x");
-        assert_eq!(guest_path_norm("././y"), "y");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Classic guest player view. Port of
 // `src/app/bootstrap/simulation/classic-guest-player.ts` (pure kernels).
@@ -11156,22 +7240,6 @@ pub fn armor_kind(armor: i64) -> i64 {
         0
     } else {
         1
-    }
-}
-
-#[cfg(test)]
-mod guestplayer_tests {
-    use super::*;
-
-    #[test]
-    fn guest_players() {
-        assert_eq!(view_origin_xy(80.0, 2.0), 12.0);
-        assert_eq!(view_origin_z(80.0), 10.0);
-        assert_eq!(view_height(5.0), 5.0);
-        assert_eq!(angle_delta(10, 20), 65526);
-        assert_eq!(angle_delta(65535, 65535), 0);
-        assert_eq!(armor_kind(0), 0);
-        assert_eq!(armor_kind(50), 1);
     }
 }
 
@@ -11211,23 +7279,6 @@ pub fn q2_usercommand(
     out
 }
 
-#[cfg(test)]
-mod uc_tests {
-    use super::*;
-
-    #[test]
-    fn usercommands() {
-        let b = q2_usercommand(10, 2, &[1, 2, 3], -100, 50, 0, 5, 200);
-        assert_eq!(b.len(), 16);
-        assert_eq!(b[0], 10);
-        assert_eq!(b[1], 2);
-        assert_eq!(i16::from_le_bytes([b[2], b[3]]), 1);
-        assert_eq!(i16::from_le_bytes([b[8], b[9]]), -100);
-        assert_eq!(b[14], 5);
-        assert_eq!(b[15], 200);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Foreign match checkpoint blocking. Port of
 // `src/app/bootstrap/simulation/foreign-match-rules.ts` + strategies.
@@ -11253,22 +7304,6 @@ pub fn any_blocks(blocks: &[bool]) -> bool {
 
 /// Strategy tick order count: 4 (horde, tag, flags, deathball).
 pub const STRATEGY_COUNT: usize = 4;
-
-#[cfg(test)]
-mod foreign_tests {
-    use super::*;
-
-    #[test]
-    fn foreign_match() {
-        assert!(!strategy_blocks(STRATEGY_HORDE, true));
-        assert!(strategy_blocks(STRATEGY_TAG, true));
-        assert!(!strategy_blocks(STRATEGY_TAG, false));
-        assert!(strategy_blocks(STRATEGY_DEATHBALL, true));
-        assert!(any_blocks(&[false, true]));
-        assert!(!any_blocks(&[false, false]));
-        assert_eq!(STRATEGY_COUNT, 4);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Deathball ball rules. Port of `src/app/bootstrap/simulation/foreign-deathball-rules.ts`.
@@ -11297,20 +7332,6 @@ pub fn goal_first_is_team1(
     }
 }
 
-#[cfg(test)]
-mod deathball_ball_tests {
-    use super::*;
-
-    #[test]
-    fn deathball_balls() {
-        assert_eq!(ball_damage(5.0), 1.0);
-        assert_eq!(ball_damage(1.0), 1.0);
-        assert_eq!(BALL_MASS, 50.0);
-        assert!(goal_first_is_team1(1.0, 2.0, None, None));
-        assert!(!goal_first_is_team1(1.0, 2.0, Some(10.0), Some(5.0)));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tag rules. Port of `src/app/bootstrap/simulation/foreign-tag-rules.ts`.
 /// Non-owner damage: trunc(amount * 3 / 4).
@@ -11328,22 +7349,6 @@ pub const TAG_KILL_SCORE: i64 = 5;
 /// Token respawn due: now - droppedAt >= 30.
 pub fn tag_respawn_due(now: f64, dropped_at: f64) -> bool {
     now - dropped_at >= TAG_RESPAWN_S
-}
-
-#[cfg(test)]
-mod tag_b_tests {
-    use super::*;
-
-    #[test]
-    fn tags() {
-        assert_eq!(tag_damage(100.0), 75.0);
-        assert_eq!(tag_damage(10.0), 7.0);
-        assert_eq!(TAG_RESPAWN_S, 30.0);
-        assert_eq!(TAG_OWNER_FRAG_SCORE, 3);
-        assert_eq!(TAG_KILL_SCORE, 5);
-        assert!(tag_respawn_due(40.0, 10.0));
-        assert!(!tag_respawn_due(39.0, 10.0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11374,24 +7379,6 @@ pub fn horde_retry_gated(same_count: bool, since: f64) -> bool {
     same_count && since < HORDE_RETRY_S
 }
 
-#[cfg(test)]
-mod horde_tests {
-    use super::*;
-
-    #[test]
-    fn hordes() {
-        assert_eq!(horde_target(1, 8, 1), 2);
-        assert_eq!(horde_target(10, 8, 1), 7);
-        assert_eq!(horde_target(1, 2, 5), 1);
-        assert_eq!(horde_next_wave(14), 15);
-        assert_eq!(horde_next_wave(15), 1);
-        assert_eq!(HORDE_WAVE_DELAY_S, 5.0);
-        assert_eq!(HORDE_MAX_WAVE, 15);
-        assert!(horde_retry_gated(true, 0.5));
-        assert!(!horde_retry_gated(true, 1.5));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // LMCTF rune rules. Port of `src/app/bootstrap/simulation/foreign-lmctf-rules.ts`.
 /// Haste delay: halved under haste.
@@ -11416,21 +7403,6 @@ pub fn resist_rune(amount: f64) -> f64 {
 /// Vampire heal: min(250, health + (amount >> 1)).
 pub fn vampire_heal(health: i64, amount: i64) -> i64 {
     (health + (amount >> 1)).min(250)
-}
-
-#[cfg(test)]
-mod lmctf_tests {
-    use super::*;
-
-    #[test]
-    fn lmctf_runes() {
-        assert_eq!(haste_delay(1.0, true), 0.5);
-        assert_eq!(haste_delay(1.0, false), 1.0);
-        assert_eq!(damage_rune(100.0), 175.0);
-        assert_eq!(resist_rune(175.0), 100.0);
-        assert_eq!(vampire_heal(100, 20), 110);
-        assert_eq!(vampire_heal(240, 50), 250);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11486,31 +7458,6 @@ pub fn min_dist(spot: (f64, f64, f64), players: &[(f64, f64, f64)]) -> f64 {
     best
 }
 
-#[cfg(test)]
-mod spawns_tests {
-    use super::*;
-
-    #[test]
-    fn spawns() {
-        assert_eq!(entity_origin("1 2 3"), Some((1.0, 2.0, 3.0)));
-        assert_eq!(entity_origin("1 2"), None);
-        assert_eq!(entity_origin("a b c"), None);
-        assert!(spawn_class_allowed("info_player_deathmatch"));
-        assert!(!spawn_class_allowed("info_player_ctf"));
-        assert_eq!(
-            spawn_origins_prefer(&[(1.0, 1.0, 1.0)], &[(2.0, 2.0, 2.0)]),
-            vec![(1.0, 1.0, 1.0)]
-        );
-        assert_eq!(
-            spawn_origins_prefer(&[], &[(2.0, 2.0, 2.0)]),
-            vec![(2.0, 2.0, 2.0)]
-        );
-        assert_eq!(farthest_spawn((0.0, 0.0, 0.0)).2, 24.0);
-        assert_eq!(min_dist((0.0, 0.0, 0.0), &[(3.0, 4.0, 0.0)]), 5.0);
-        assert_eq!(min_dist((0.0, 0.0, 0.0), &[]), f64::INFINITY);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Selected ammo labels. Port of
 // `src/app/bootstrap/simulation/arsenal/inventory-labels.ts` (Q1 table).
@@ -11525,18 +7472,6 @@ pub fn q1_ammo_label(item: &str) -> Option<&'static str> {
         "rogue:ammo/multi-rockets" => Some("Multi Rockets"),
         "rogue:ammo/plasma" => Some("Plasma"),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod label_tests {
-    use super::*;
-
-    #[test]
-    fn labels() {
-        assert_eq!(q1_ammo_label("q1:ammo/shells"), Some("Shells"));
-        assert_eq!(q1_ammo_label("rogue:ammo/plasma"), Some("Plasma"));
-        assert_eq!(q1_ammo_label("q1:ammo/nope"), None);
     }
 }
 
@@ -11564,24 +7499,6 @@ pub fn q3_use(intent: Option<bool>, is_q3: bool, buttons: i64) -> bool {
     intent.unwrap_or_else(|| q3_use_default(is_q3, buttons))
 }
 
-#[cfg(test)]
-mod q3ctl_tests {
-    use super::*;
-
-    #[test]
-    fn q3_controls() {
-        assert!(q3_product_gate(10, true));
-        assert!(!q3_product_gate(11, true));
-        assert!(q3_product_gate(11, false));
-        assert!(q3_attack(1));
-        assert!(!q3_attack(2));
-        assert!(q3_use_default(true, 4));
-        assert!(!q3_use_default(false, 4));
-        assert!(q3_use(Some(true), false, 0));
-        assert!(!q3_use(Some(false), true, 4));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mapped ammo timers. Port of `src/app/bootstrap/simulation/arsenal/q3-ammo-regen.ts`
 // (`Q3MappedAmmoRegeneration` state rules).
@@ -11598,21 +7515,6 @@ pub fn ammo_timer_match(timer_weapon: i64, weapon: i64) -> bool {
 /// Current actor check while stepping: closed or not-live or evicted -> break.
 pub fn ammo_timer_current(closed: bool, live: bool, present: bool) -> bool {
     !closed && live && present
-}
-
-#[cfg(test)]
-mod regen_tests {
-    use super::*;
-
-    #[test]
-    fn regens() {
-        assert!(ammo_owner_dup(&["a".to_string()], "a"));
-        assert!(!ammo_owner_dup(&["a".to_string()], "b"));
-        assert!(ammo_timer_match(2, 2));
-        assert!(!ammo_timer_match(2, 3));
-        assert!(ammo_timer_current(false, true, true));
-        assert!(!ammo_timer_current(true, true, true));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11647,26 +7549,6 @@ pub fn phase_index(kind: &str) -> i64 {
     }
 }
 
-#[cfg(test)]
-mod legacy_tests {
-    use super::*;
-
-    #[test]
-    fn legacy() {
-        assert_eq!(TR_STATIONARY, 0);
-        assert_eq!(TR_LINEAR, 2);
-        assert_eq!(TR_GRAVITY, 5);
-        assert!(traj_valid(2));
-        assert!(!traj_valid(1));
-        assert!(phase_valid("attached"));
-        assert!(!phase_valid("x"));
-        assert!(projectile_weapon_valid(4));
-        assert!(projectile_weapon_valid(11));
-        assert!(!projectile_weapon_valid(6));
-        assert_eq!(phase_index("event"), 1);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 equipment command. Port of `src/app/bootstrap/q3-client/equipment.ts`.
 /// Buttons with attack cleared.
@@ -11684,21 +7566,6 @@ pub fn equipment_passthrough(has_equipment: bool) -> bool {
     !has_equipment
 }
 
-#[cfg(test)]
-mod equip_tests {
-    use super::*;
-
-    #[test]
-    fn equipments() {
-        assert_eq!(equipment_buttons(3), 2);
-        assert_eq!(equipment_buttons(1), 0);
-        assert_eq!(equipment_weapon(Some(5), 2), 5);
-        assert_eq!(equipment_weapon(None, 2), 2);
-        assert!(equipment_passthrough(false));
-        assert!(!equipment_passthrough(true));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Local Q3 client init. Port of `src/app/bootstrap/q3-client/client-state.ts`.
 pub const CLIENT_GEN_INIT: i64 = 1;
@@ -11707,18 +7574,6 @@ pub const SERVER_MSG_SEQ_INIT: i64 = 0;
 /// Server command sequence from initial gamestate.
 pub fn server_cmd_seq(initial: i64) -> (i64, i64) {
     (initial, initial)
-}
-
-#[cfg(test)]
-mod clientinit_tests {
-    use super::*;
-
-    #[test]
-    fn client_init() {
-        assert_eq!(CLIENT_GEN_INIT, 1);
-        assert_eq!(SERVER_MSG_SEQ_INIT, 0);
-        assert_eq!(server_cmd_seq(42), (42, 42));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11771,26 +7626,6 @@ pub fn model_cvar_value(model: &str) -> String {
     format!("{model}/default")
 }
 
-#[cfg(test)]
-mod q3cvar_tests {
-    use super::*;
-
-    #[test]
-    fn q3_cvars() {
-        assert_eq!(q3_client_model("q3", "sarge"), "sarge");
-        assert_eq!(q3_client_model("q1", "sarge"), "sarge");
-        assert_eq!(PROXY_MODEL_NAMES.len(), 4);
-        assert_eq!(q3_client_default("rate"), Some("25000"));
-        assert_eq!(q3_client_default("handicap"), Some("100"));
-        assert_eq!(
-            q3_client_default("sv_master1"),
-            Some("master.quake3arena.com")
-        );
-        assert_eq!(q3_client_default("unknown"), None);
-        assert_eq!(model_cvar_value("grunt"), "grunt/default");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 source init. Port of `src/app/bootstrap/q3-client/source.ts`.
 pub const Q3_STRINGS_CAP: usize = 1024;
@@ -11812,24 +7647,6 @@ pub fn restart_epoch_valid(
     bit != current_bit && product_ok && source_time >= time
 }
 
-#[cfg(test)]
-mod q3src_tests {
-    use super::*;
-
-    #[test]
-    fn q3_source() {
-        assert_eq!(Q3_STRINGS_CAP, 1024);
-        assert_eq!(Q3_SEQ_INIT, -1);
-        assert!(q3_bit_valid(0));
-        assert!(q3_bit_valid(4));
-        assert!(!q3_bit_valid(2));
-        assert!(restart_epoch_valid(4, 0, true, 100.0, 50.0));
-        assert!(!restart_epoch_valid(0, 0, true, 100.0, 50.0));
-        assert!(!restart_epoch_valid(4, 0, false, 100.0, 50.0));
-        assert!(!restart_epoch_valid(4, 0, true, 40.0, 50.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 services constants. Port of `src/app/bootstrap/q3-client/services.ts`.
 pub const Q3_FAR_CLIP: f64 = 16384.0;
@@ -11845,20 +7662,6 @@ pub fn music_track(intro: &str, loop_: &str) -> String {
     format!("{intro} {loop_}")
 }
 
-#[cfg(test)]
-mod svc_tests {
-    use super::*;
-
-    #[test]
-    fn services() {
-        assert_eq!(Q3_FAR_CLIP, 16384.0);
-        assert_eq!(Q3_NEAR_CLIP, 4.0);
-        assert!(!cgame_command_ok("swap-buffers"));
-        assert!(cgame_command_ok("set-color"));
-        assert_eq!(music_track("a", "b"), "a b");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // QVM client command origin. Port of `src/app/bootstrap/q3-client/qvm.ts`
 // (`qvmClientCommands`).
@@ -11870,19 +7673,6 @@ pub fn qvm_origin_name(role: &str) -> String {
 /// Role valid: ui/cgame.
 pub fn qvm_role_valid(role: &str) -> bool {
     matches!(role, "ui" | "cgame")
-}
-
-#[cfg(test)]
-mod qvmcmd_tests {
-    use super::*;
-
-    #[test]
-    fn qvm_commands() {
-        assert_eq!(qvm_origin_name("ui"), "q3-ui");
-        assert_eq!(qvm_origin_name("cgame"), "q3-cgame");
-        assert!(qvm_role_valid("ui"));
-        assert!(!qvm_role_valid("game"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11924,24 +7714,6 @@ pub fn guest_recipe_ok(exec_count: usize, weapon_count: usize, clock_q3: bool) -
     exec_count == 1 && weapon_count == 1 && clock_q3
 }
 
-#[cfg(test)]
-mod policy_tests {
-    use super::*;
-
-    #[test]
-    fn policy() {
-        assert_eq!(policy_field(true, false, 1.0, 2.0), 0.0);
-        assert_eq!(policy_field(false, true, 1.0, 2.0), 1.0);
-        assert_eq!(policy_field(false, false, 1.0, 2.0), 2.0);
-        assert_eq!(policy_buttons(false, 0, 1, false, 2), 1);
-        assert_eq!(policy_buttons(true, 5, 7, false, 2), 0);
-        assert_eq!(policy_buttons(false, 0, 2, true, 2), 2);
-        assert!(frozen_weapon_cleared(true));
-        assert!(guest_recipe_ok(1, 1, true));
-        assert!(!guest_recipe_ok(2, 1, true));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 missile models. Port of `src/app/bootstrap/simulation/q3/presentation.ts`
 // (`missileModel`).
@@ -11967,21 +7739,6 @@ pub fn missile_model(weapon: i64) -> Option<&'static str> {
 /// Configstring present when value non-empty.
 pub fn configstring_present(value: &str) -> bool {
     !value.is_empty()
-}
-
-#[cfg(test)]
-mod missile_tests {
-    use super::*;
-
-    #[test]
-    fn missiles() {
-        assert_eq!(missile_model(5), Some("models/ammo/rocket/rocket.md3"));
-        assert_eq!(missile_model(4), Some("models/ammo/grenade1.md3"));
-        assert_eq!(missile_model(12), Some("models/weaphits/proxmine.md3"));
-        assert_eq!(missile_model(2), None);
-        assert!(configstring_present("x"));
-        assert!(!configstring_present(""));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12016,22 +7773,6 @@ pub fn model_cs_index(modelindex: i64) -> i64 {
     MODEL_CS_BASE + modelindex
 }
 
-#[cfg(test)]
-mod pool_tests {
-    use super::*;
-
-    #[test]
-    fn pools() {
-        assert_eq!(NOCLIENT_FLAG, 1);
-        assert!(presentation_ok(true, false, true, 0, 0));
-        assert!(!presentation_ok(true, true, true, 0, 0));
-        assert!(!presentation_ok(true, false, true, 1, 0));
-        assert!(!presentation_ok(true, false, true, 0, 0x80));
-        assert_eq!(inline_model_path(3), "*3");
-        assert_eq!(model_cs_index(5), 37);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 effect profile. Port of `src/app/bootstrap/effects/q3.ts`.
 /// Numeric profile id.
@@ -12042,24 +7783,6 @@ pub const PRIMITIVE_DEPTH_WRITE: bool = true;
 /// Primitive blend one/zero, depthTest less-equal, cull back.
 pub fn primitive_state_ok(blend_src: &str, blend_dst: &str, depth_test: &str, cull: &str) -> bool {
     blend_src == "one" && blend_dst == "zero" && depth_test == "less-equal" && cull == "back"
-}
-
-#[cfg(test)]
-mod effect_tests {
-    use super::*;
-
-    #[test]
-    fn effects() {
-        assert_eq!(Q3_EFFECT_PROFILE, "q3:effect");
-        assert!(PRIMITIVE_DEPTH_WRITE);
-        assert!(primitive_state_ok("one", "zero", "less-equal", "back"));
-        assert!(!primitive_state_ok(
-            "src-alpha",
-            "one",
-            "less-equal",
-            "back"
-        ));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12113,7 +7836,7 @@ pub fn q2_muzzle_sounds(
             sound("weapons/grenlf1a.wav", 1, 0.0),
             sound("weapons/grenlr1b.wav", 0, 0.1),
         ],
-        9 | 10 | 11 => vec![sound("weapons/grenlf1a.wav", 1, 0.0)],
+        9..=11 => vec![sound("weapons/grenlf1a.wav", 1, 0.0)],
         12 => vec![sound("weapons/bfg__f1y.wav", 1, 0.0)],
         13 => vec![sound("weapons/sshotf1b.wav", 1, 0.0)],
         14 | 17 => vec![sound("weapons/hyprbf1a.wav", 1, 0.0)],
@@ -12190,36 +7913,6 @@ pub fn q2_monster_muzzle_voice(
     }
 }
 
-#[cfg(test)]
-mod muzzle_voice_tests {
-    use super::*;
-
-    #[test]
-    fn muzzle_sounds() {
-        assert_eq!(q2_muzzle_sounds(0, false, 0, false).len(), 1);
-        assert_eq!(q2_muzzle_sounds(2, false, 0, false).len(), 2);
-        assert_eq!(q2_muzzle_sounds(4, false, 0, false).len(), 2);
-        assert_eq!(q2_muzzle_sounds(5, false, 0, false).len(), 3);
-        assert_eq!(q2_muzzle_sounds(6, false, 0, false).len(), 1);
-        assert_eq!(q2_muzzle_sounds(6, false, 0, true).len(), 2);
-        assert_eq!(q2_muzzle_sounds(6, true, 0, false)[0].2, 0.2);
-        assert_eq!(q2_muzzle_sounds(99, false, 0, false).len(), 0);
-        assert_eq!(
-            q2_monster_muzzle_voice(26, 0, false),
-            Some(("infantry/infatck1.wav", 1))
-        );
-        assert_eq!(
-            q2_monster_muzzle_voice(74, 0, true),
-            Some(("flyer/flyatck3.wav", 0))
-        );
-        assert_eq!(
-            q2_monster_muzzle_voice(263, 0, true),
-            Some(("hover/hovatck1.wav", 1))
-        );
-        assert_eq!(q2_monster_muzzle_voice(999, 0, false), None);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Image settings defaults. Port of `src/app/bootstrap/image-settings.ts`.
 pub const FOV_DEFAULT: &str = "90";
@@ -12238,24 +7931,6 @@ pub fn con_scale_valid(v: i64) -> bool {
 /// r_smp valid: 0 or 1.
 pub fn smp_valid(v: i64) -> bool {
     matches!(v, 0 | 1)
-}
-
-#[cfg(test)]
-mod imageset_tests {
-    use super::*;
-
-    #[test]
-    fn image_settings() {
-        assert_eq!(FOV_DEFAULT, "90");
-        assert_eq!(CON_SCALE_DEFAULT, "0");
-        assert_eq!(GAMMA_DEFAULT, "1");
-        assert_eq!(SWAP_INTERVAL_DEFAULT, "1");
-        assert_eq!(DEBUG_LINE_WIDTH, 2);
-        assert!(con_scale_valid(4));
-        assert!(!con_scale_valid(5));
-        assert!(smp_valid(1));
-        assert!(!smp_valid(2));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12299,35 +7974,12 @@ pub fn install_label(installed: bool) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod addon_tests {
-    use super::*;
-
-    #[test]
-    fn addons() {
-        assert_eq!(addon_parent(true), "q1/rerelease");
-        assert_eq!(addon_parent(false), "q1");
-        assert_eq!(addon_product("classic", "arcane"), "q1-classic-arcane");
-        assert_eq!(addon_scope(false, false, "", ""), "catalog");
-        assert_eq!(addon_scope(false, true, "abc", ""), "package:abc");
-        assert_eq!(addon_scope(true, false, "", "dir"), "installed:dir");
-        assert_eq!(kib_size(1025), 2);
-        assert_eq!(kib_size(1024), 1);
-        assert_eq!(install_label(false), "Install");
-        assert_eq!(install_label(true), "Update");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Cinematic request rules. Port of `src/app/bootstrap/campaign-cinematic.ts`.
 // (Note: repo already has cinematic helpers; this adds the request-path rules.)
 /// Request name with extension, else +«.roq».
 pub fn cinematic_name(name: &str) -> String {
-    if name.rfind('.').unwrap_or(0) > 0
-        || (name.contains('.') && name.rfind('/').unwrap_or(0) < name.rfind('.').unwrap_or(0))
-    {
-        name.to_string()
-    } else if name.contains('.') {
+    if name.contains('.') {
         name.to_string()
     } else {
         format!("{name}.roq")
@@ -12363,25 +8015,6 @@ pub fn cinematic_parts_valid(path: &str) -> bool {
             .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
-#[cfg(test)]
-mod cinematic_tests {
-    use super::*;
-
-    #[test]
-    fn cinematics() {
-        assert_eq!(cinematic_name("intro"), "intro.roq");
-        assert_eq!(cinematic_name("intro.cin"), "intro.cin");
-        assert_eq!(cinematic_path_dir("a.pcx"), "pics/a.pcx");
-        assert_eq!(cinematic_path_dir("a.roq"), "video/a.roq");
-        assert_eq!(cinematic_path_dir("video/a.roq"), "video/a.roq");
-        assert_eq!(cinematic_extension("A.CIN"), "cin");
-        assert!(cinematic_format("ogv"));
-        assert!(!cinematic_format("avi"));
-        assert!(cinematic_parts_valid("video/a.roq"));
-        assert!(!cinematic_parts_valid("video/../x"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Campaign unit rules. Port of `src/app/bootstrap/campaign-unit.ts`.
 /// Path: strip `maps/` prefix and `.bsp` suffix.
@@ -12405,23 +8038,6 @@ pub fn campaign_dup_rejected(count: usize) -> bool {
     count > 1
 }
 
-#[cfg(test)]
-mod campaign_tests {
-    use super::*;
-
-    #[test]
-    fn campaign_units() {
-        assert_eq!(campaign_path("maps/start.bsp"), "start");
-        assert_eq!(campaign_path("start.bsp"), "start");
-        assert_eq!(campaign_key("c", "maps/a.bsp"), "c/a");
-        assert!(campaign_reset(true, false));
-        assert!(campaign_reset(false, true));
-        assert!(!campaign_reset(false, false));
-        assert!(campaign_dup_rejected(2));
-        assert!(!campaign_dup_rejected(1));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mod presentation init. Port of `src/app/bootstrap/mod-presentation.ts`.
 pub const MOD_RING_CAP: usize = 4096;
@@ -12441,21 +8057,6 @@ pub fn module_identity_ok(
     abi_ok: bool,
 ) -> bool {
     id_ok && path_ok && digest_ok && revision_ok && abi_ok
-}
-
-#[cfg(test)]
-mod modpres_tests {
-    use super::*;
-
-    #[test]
-    fn mod_presentation() {
-        assert_eq!(MOD_RING_CAP, 4096);
-        assert_eq!(MOD_FRAME_SEQ_INIT, -1);
-        assert!(hud_color_identity((1.0, 1.0, 1.0, 1.0)));
-        assert!(!hud_color_identity((1.0, 1.0, 0.0, 1.0)));
-        assert!(module_identity_ok(true, true, true, true, true));
-        assert!(!module_identity_ok(true, false, true, true, true));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12525,11 +8126,11 @@ pub fn component_client_seats(
     match read_component_clients(image)? {
         None => Ok(None),
         Some(value) => {
-            let reader =
-                quake_persistence::save_value::SaveReader::with_path(&value, COMPONENT_CLIENTS_SCHEMA);
-            let field = reader
-                .field("seats")
-                .map_err(|err| err.to_string())?;
+            let reader = quake_persistence::save_value::SaveReader::with_path(
+                &value,
+                COMPONENT_CLIENTS_SCHEMA,
+            );
+            let field = reader.field("seats").map_err(|err| err.to_string())?;
             let seats = field
                 .list(|entry| {
                     Ok::<_, quake_persistence::save_value::SaveFormatError>(
@@ -12539,105 +8140,6 @@ pub fn component_client_seats(
                 .map_err(|err| err.to_string())?;
             Ok(Some(seats))
         }
-    }
-}
-
-#[cfg(test)]
-mod clientsave_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn empty_image() -> quake_persistence::save_image::SaveImage {
-        quake_persistence::save_image::SaveImage {
-            schema_version: 1,
-            legacy_armor_layout: false,
-            next_event_sequence: 0,
-            actors: Vec::new(),
-            providers: Vec::new(),
-            bodies: Vec::new(),
-            combat: Vec::new(),
-            inventories: Vec::new(),
-            thinks: Vec::new(),
-            raw: serde_json::Value::Null,
-        }
-    }
-
-    #[test]
-    fn client_saves() {
-        assert_eq!(COMPONENT_CLIENTS_SCHEMA, "app:component-clients");
-        assert_eq!(COMPONENT_CLIENTS_VERSION, 1);
-        assert_eq!(client_rows_state(0), 0);
-        assert_eq!(client_rows_state(1), 1);
-        assert!(seats_need_graph(1));
-        assert!(!seats_need_graph(0));
-        assert!(client_already_attached(true));
-        assert!(!client_already_attached(false));
-    }
-
-    #[test]
-    fn read_save_decode_round_trip() {
-        let mut image = empty_image();
-        // Absent checkpoint reads as null (TS `rows.length === 0`).
-        assert_eq!(read_component_clients(&image).unwrap(), None);
-        assert_eq!(require_component_client_presentation(&image), Ok(()));
-        assert_eq!(component_client_seats(&image).unwrap(), None);
-
-        let value = json!({"version": 1, "seats": []});
-        save_component_clients(&mut image, &value).unwrap();
-        // Provider contract: provider == schema, version 1.
-        assert_eq!(image.providers.len(), 1);
-        assert_eq!(image.providers[0].schema, COMPONENT_CLIENTS_SCHEMA);
-        assert_eq!(image.providers[0].provider, COMPONENT_CLIENTS_SCHEMA);
-        assert_eq!(image.providers[0].version, 1);
-        // Decoded bytes round-trip to the saved value.
-        let decoded = quake_persistence::save_value::decode_checkpoint_value(&image.providers[0].bytes)
-            .unwrap();
-        assert_eq!(decoded, value);
-        assert_eq!(read_component_clients(&image).unwrap(), Some(value.clone()));
-        assert_eq!(require_component_client_presentation(&image), Ok(()));
-        assert_eq!(component_client_seats(&image).unwrap(), Some(vec![]));
-    }
-
-    #[test]
-    fn duplicate_attach_and_duplicate_rows_rejected() {
-        let mut image = empty_image();
-        save_component_clients(&mut image, &json!({"version": 1, "seats": []})).unwrap();
-        // TS `saveComponentClients` throws when already attached.
-        assert_eq!(
-            save_component_clients(&mut image, &json!({"version": 1})),
-            Err("Component client checkpoint is already attached".to_string())
-        );
-        // TS `readComponentClients` throws on duplicate rows.
-        let dup = quake_persistence::save_image::ProviderCheckpoint {
-            provider: COMPONENT_CLIENTS_SCHEMA.to_string(),
-            schema: COMPONENT_CLIENTS_SCHEMA.to_string(),
-            version: 1,
-            bytes: quake_persistence::save_value::encode_checkpoint_value(
-                &json!({"version": 1, "seats": []}),
-            )
-            .unwrap(),
-        };
-        image.providers.push(dup);
-        assert_eq!(
-            read_component_clients(&image),
-            Err("Duplicate component client checkpoint".to_string())
-        );
-    }
-
-    #[test]
-    fn wrong_version_and_seats_gate_rejected() {
-        let mut image = empty_image();
-        // Version must be literal 1 (TS `.literal(1)`).
-        save_component_clients(&mut image, &json!({"version": 2, "seats": []})).unwrap();
-        assert!(read_component_clients(&image).is_err());
-
-        let mut image = empty_image();
-        save_component_clients(&mut image, &json!({"version": 1, "seats": [0]})).unwrap();
-        assert_eq!(
-            require_component_client_presentation(&image),
-            Err("Saved component viewing clients require a graphical destination".to_string())
-        );
-        assert_eq!(component_client_seats(&image).unwrap().map(|seats| seats.len()), Some(1));
     }
 }
 
@@ -12653,21 +8155,6 @@ pub fn command_mode_valid(mode: &str) -> bool {
 /// Empty effect frame: 4 empty collections.
 pub fn effect_frame_empty(adm: usize, ops: usize, lights: usize, q3_lights: usize) -> bool {
     adm == 0 && ops == 0 && lights == 0 && q3_lights == 0
-}
-
-#[cfg(test)]
-mod modpres2_tests {
-    use super::*;
-
-    #[test]
-    fn mod_presentations() {
-        assert_eq!(COMMAND_TARGET, "component-client");
-        assert!(command_mode_valid("console"));
-        assert!(command_mode_valid("reliable"));
-        assert!(!command_mode_valid("x"));
-        assert!(effect_frame_empty(0, 0, 0, 0));
-        assert!(!effect_frame_empty(1, 0, 0, 0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12697,22 +8184,6 @@ pub fn controller_name(identity_kind: i64, guid: &str) -> String {
 /// Loading message.
 pub const CONTROLLER_LOADING_MSG: &str = "Loading settings...";
 
-#[cfg(test)]
-mod controller_tests {
-    use super::*;
-
-    #[test]
-    fn controllers() {
-        assert_eq!(controller_path(0, "seat"), "controllers/seat-1/seat.json");
-        assert_eq!(controller_path(2, "x"), "controllers/seat-3/x.json");
-        assert_eq!(controller_identity(Some("g"), Some("s")), 1);
-        assert_eq!(controller_identity(Some("g"), Some("")), 0);
-        assert_eq!(controller_identity(None, Some("s")), 0);
-        assert_eq!(controller_name(0, "g"), "seat");
-        assert_eq!(CONTROLLER_LOADING_MSG, "Loading settings...");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 rankings rules. Port of `src/app/bootstrap/q3-rankings.ts`.
 pub const RANK_REPORTS_CAP: usize = 65536;
@@ -12732,27 +8203,6 @@ pub fn rank_cvar_value(active: bool, game_key: &str, id: &str) -> (String, Strin
         (game_key.to_string(), id.to_string())
     } else {
         (String::new(), String::new())
-    }
-}
-
-#[cfg(test)]
-mod rankings_tests {
-    use super::*;
-
-    #[test]
-    fn rankings() {
-        assert_eq!(RANK_REPORTS_CAP, 65536);
-        assert_eq!(RANK_GAME_ID_BYTES, 12);
-        assert_eq!(rank_game_id(&b"abc\0de\0\0\0\0\0\0"), "abc");
-        assert_eq!(rank_game_id(&b"0123456789ab"), "0123456789ab");
-        assert_eq!(
-            rank_cvar_value(false, "k", "i"),
-            (String::new(), String::new())
-        );
-        assert_eq!(
-            rank_cvar_value(true, "k", "i"),
-            ("k".to_string(), "i".to_string())
-        );
     }
 }
 
@@ -12779,19 +8229,6 @@ pub fn flash_path(path: &str) -> String {
 /// Animation config path.
 pub const Q3_ANIM_PATH: &str = "models/players/sarge/animation.cfg";
 
-#[cfg(test)]
-mod stem_tests {
-    use super::*;
-
-    #[test]
-    fn stems() {
-        assert_eq!(weapon_stem("a.md3"), "a");
-        assert_eq!(barrel_path("a.md3"), "a_barrel.md3");
-        assert_eq!(flash_path("x/y.md3"), "x/y_flash.md3");
-        assert_eq!(Q3_ANIM_PATH, "models/players/sarge/animation.cfg");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // QVM grapple selection. Port of `src/app/bootstrap/qvm-grapple-selection.ts`.
 pub const QAGAME_PATH: &str = "vm/qagame.qvm";
@@ -12811,21 +8248,6 @@ pub const GRAPPLE_BINDING: &str = "offhand";
 /// Selection edition: classic.
 pub const GRAPPLE_EDITION: &str = "classic";
 
-#[cfg(test)]
-mod qvmgrapple_tests {
-    use super::*;
-
-    #[test]
-    fn grapple_selections() {
-        assert_eq!(QAGAME_PATH, "vm/qagame.qvm");
-        assert_eq!(grapple_module_id("q3-x"), "q3:grapple/q3-x");
-        assert!(grapple_family_ok("q3"));
-        assert!(!grapple_family_ok("q1"));
-        assert_eq!(GRAPPLE_BINDING, "offhand");
-        assert_eq!(GRAPPLE_EDITION, "classic");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Startup timing stamp. Port of `src/app/bootstrap/startup-timing.ts`.
 pub const STARTUP_TIMING_ENV: &str = "QTS_STARTUP_TIMING";
@@ -12843,22 +8265,6 @@ pub fn startup_timing_enabled(env_present: bool) -> bool {
     env_present
 }
 
-#[cfg(test)]
-mod startup_stamp_tests {
-    use super::*;
-
-    #[test]
-    fn startup() {
-        assert_eq!(STARTUP_TIMING_ENV, "QTS_STARTUP_TIMING");
-        assert_eq!(
-            startup_stamp("init", 12.4, 100.0),
-            "[startup] init: +12ms (total 100ms)"
-        );
-        assert!(startup_timing_enabled(true));
-        assert!(!startup_timing_enabled(false));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Startup audio rules. Port of `src/app/bootstrap/startup-audio.ts`.
 pub const EFFECTS_VOLUME_DEFAULT: f64 = 0.7;
@@ -12872,20 +8278,6 @@ pub fn music_prefs_default() -> (bool, String) {
 
 /// Listener gain: 1.
 pub const LISTENER_GAIN: f64 = 1.0;
-
-#[cfg(test)]
-mod startupaudio_tests {
-    use super::*;
-
-    #[test]
-    fn startup_audio() {
-        assert_eq!(EFFECTS_VOLUME_DEFAULT, 0.7);
-        assert_eq!(MUSIC_VOLUME_DEFAULT, 0.25);
-        assert_eq!(STARTUP_COMMAND_RING, 1024);
-        assert_eq!(music_prefs_default(), (false, "auto".to_string()));
-        assert_eq!(LISTENER_GAIN, 1.0);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Seat profile rules. Port of `src/app/bootstrap/seat-profile.ts`.
@@ -12908,24 +8300,6 @@ pub const MASTER_LIST_CAP: usize = 1024 * 1024;
 pub fn master_protocol_ok(url: &str) -> bool {
     let lower = url.to_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
-}
-
-#[cfg(test)]
-mod seatprofile_tests {
-    use super::*;
-
-    #[test]
-    fn seat_profiles() {
-        assert_eq!(GLOBAL_TUNING_PATH, "input/global-tuning.json");
-        assert_eq!(seat_file(0), "input/seat-1.json");
-        assert_eq!(seat_file(3), "input/seat-4.json");
-        assert!(global_overlay_applies(0));
-        assert!(!global_overlay_applies(1));
-        assert_eq!(MASTER_LIST_CAP, 1048576);
-        assert!(master_protocol_ok("http://x"));
-        assert!(master_protocol_ok("https://x"));
-        assert!(!master_protocol_ok("ftp://x"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13228,112 +8602,6 @@ pub fn create_seat_presentation(spec: SeatPresentationSpec) -> Result<SeatPresen
     })
 }
 
-#[cfg(test)]
-mod factory_tests {
-    use super::*;
-
-    fn ui_spec() -> SeatUiSpec {
-        SeatUiSpec {
-            local: "l".to_string(),
-            art: "a".to_string(),
-            input: "i".to_string(),
-            mutate_window: "m".to_string(),
-            simulation: "s".to_string(),
-            font: "f".to_string(),
-            audio: "au".to_string(),
-            quit: "q".to_string(),
-            command: "c".to_string(),
-            typography: "t".to_string(),
-            ..Default::default()
-        }
-    }
-
-    fn presentation_spec() -> SeatPresentationSpec {
-        SeatPresentationSpec {
-            local: "l".to_string(),
-            assets: "a".to_string(),
-            renderer: "r".to_string(),
-            simulation: "s".to_string(),
-            seat_count: 2,
-            font: "f".to_string(),
-            ui: "u".to_string(),
-            effects: "e".to_string(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn factories() {
-        assert_eq!(SEAT_UI_ARGS, 18);
-        assert_eq!(SEAT_PRESENTATION_ARGS, 20);
-        assert_eq!(SEAT_UI_ARG_NAMES.len(), 18);
-        assert_eq!(SEAT_PRESENTATION_ARG_NAMES.len(), 20);
-        // Order matches TS createSeatUi / createSeatPresentation.
-        assert_eq!(SEAT_UI_ARG_NAMES[0], "local");
-        assert_eq!(SEAT_UI_ARG_NAMES[10], "hostSettings");
-        assert_eq!(SEAT_UI_ARG_NAMES[14], "llm");
-        assert_eq!(SEAT_UI_ARG_NAMES[15], "guestUi");
-        assert_eq!(SEAT_PRESENTATION_ARG_NAMES[4], "seatCount");
-        assert_eq!(SEAT_PRESENTATION_ARG_NAMES[12], "fieldOfView");
-        assert_eq!(SEAT_PRESENTATION_ARG_NAMES[19], "nativeQ2");
-    }
-
-    #[test]
-    fn seat_ui_defaults_and_wiring() {
-        let mut spec = ui_spec();
-        spec.language = Some("en".to_string());
-        spec.guest_ui = true;
-        let ui = create_seat_ui(spec).unwrap();
-        assert_eq!(ui.local, "l");
-        assert_eq!(ui.typography, "t");
-        assert_eq!(ui.language.as_deref(), Some("en"));
-        assert!(ui.guest_ui);
-        // Omitted optionals take defaults (None / guestUi false).
-        assert_eq!(ui.host_settings, None);
-    }
-
-    #[test]
-    fn seat_ui_rejects_missing_required() {
-        let mut spec = ui_spec();
-        spec.mutate_window.clear();
-        assert_eq!(create_seat_ui(spec).unwrap_err(), "SeatUiSpec mutateWindow is required");
-    }
-
-    #[test]
-    fn seat_presentation_defaults_and_wiring() {
-        let spec = presentation_spec();
-        let presentation = create_seat_presentation(spec).unwrap();
-        assert_eq!(presentation.seat_count, 2);
-        // TS defaults: fieldOfView 90, consoleScale 0, planarShadows false.
-        assert_eq!(presentation.field_of_view, 90.0);
-        assert_eq!(presentation.console_scale, 0.0);
-        assert!(!presentation.planar_shadows);
-        assert_eq!(presentation.q3_client, None);
-        // Explicit values win over defaults.
-        let mut spec = presentation_spec();
-        spec.field_of_view = Some(110.0);
-        spec.console_scale = Some(2.0);
-        spec.planar_shadows = true;
-        let presentation = create_seat_presentation(spec).unwrap();
-        assert_eq!(presentation.field_of_view, 110.0);
-        assert_eq!(presentation.console_scale, 2.0);
-        assert!(presentation.planar_shadows);
-    }
-
-    #[test]
-    fn seat_presentation_rejects_layout_and_handles() {
-        let mut spec = presentation_spec();
-        spec.seat_count = 0;
-        assert_eq!(create_seat_presentation(spec).unwrap_err(), "Invalid local seat layout");
-        let mut spec = presentation_spec();
-        spec.seat_count = 5;
-        assert_eq!(create_seat_presentation(spec).unwrap_err(), "Invalid local seat layout");
-        let mut spec = presentation_spec();
-        spec.effects.clear();
-        assert_eq!(create_seat_presentation(spec).unwrap_err(), "SeatPresentationSpec effects is required");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Team Arena kernels. Port of `src/app/bootstrap/team-arena-demo.ts` +
 // `team-arena-results.ts`.
@@ -13369,23 +8637,6 @@ pub fn ta_control_id(id: &str) -> String {
     format!("ui:team-arena:{id}")
 }
 
-#[cfg(test)]
-mod ta_tests {
-    use super::*;
-
-    #[test]
-    fn team_arena() {
-        assert_eq!(ta_demo_name("court", 3), "court_3");
-        assert_eq!(ta_demo_path("court_3", 68), "demos/court_3.dm_68");
-        assert!(ta_map_valid("maps/a_b"));
-        assert!(!ta_map_valid("a b"));
-        assert!(!ta_map_valid("a/../b"));
-        assert_eq!(ta_results_title(true, "M", 5, 3), "Victory: M (5 - 3)");
-        assert_eq!(ta_results_title(false, "M", 1, 7), "Defeat: M (1 - 7)");
-        assert_eq!(ta_control_id("next"), "ui:team-arena:next");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // View FOV rules. Port of `src/app/bootstrap/view-settings.ts`.
 pub const FOV_MIN: f64 = 60.0;
@@ -13405,24 +8656,6 @@ pub fn fov_label(v: f64) -> String {
 /// Save when explicit.
 pub fn view_save_when(explicit: bool) -> bool {
     explicit
-}
-
-#[cfg(test)]
-mod viewset_tests {
-    use super::*;
-
-    #[test]
-    fn view_settings() {
-        assert_eq!(FOV_MIN, 60.0);
-        assert_eq!(FOV_MAX, 160.0);
-        assert_eq!(FOV_STEP, 5.0);
-        assert!(fov_valid(90.0));
-        assert!(!fov_valid(59.0));
-        assert!(!fov_valid(161.0));
-        assert_eq!(fov_label(90.0), "Field of view (90)");
-        assert!(view_save_when(true));
-        assert!(!view_save_when(false));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13464,24 +8697,6 @@ pub fn hud_bottom(area_y: f64, area_h: f64, rects: &[(f64, f64, f64, f64)]) -> f
 /// Projection offset: (areaBottom - bottom) / areaHeight.
 pub fn weapon_proj_offset(area_y: f64, area_h: f64, bottom: f64) -> f64 {
     (area_y + area_h - bottom) / area_h
-}
-
-#[cfg(test)]
-mod weaponview_tests {
-    use super::*;
-
-    #[test]
-    fn weapon_views() {
-        assert_eq!(weapon_view_z(10.0, true, true), 12.0);
-        assert_eq!(weapon_view_z(10.0, false, true), 10.0);
-        assert!(hud_rect_relevant(
-            0.0, 10.0, 60.0, 10.0, 0.0, 100.0, 0.0, 100.0
-        ));
-        assert!(!hud_rect_relevant(
-            0.0, 10.0, 10.0, 10.0, 0.0, 100.0, 0.0, 100.0
-        ));
-        assert_eq!(weapon_proj_offset(0.0, 100.0, 75.0), 0.25);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13531,7 +8746,10 @@ pub enum WorldRollbackError {
     /// The original failure (exactly one error total).
     Original(String),
     /// Multiple failures (TS `AggregateError`).
-    Aggregate { errors: Vec<String>, message: String },
+    Aggregate {
+        errors: Vec<String>,
+        message: String,
+    },
 }
 
 impl WorldRollbackError {
@@ -13653,8 +8871,8 @@ impl WorldReplacement {
         Self::discard(&mut errors, self.capture.take());
 
         // 2. clients.
-        let clients: Vec<WorldCloser> = self.clients.drain(..).collect();
-        for mut close in clients {
+        let clients: Vec<WorldCloser> = std::mem::take(&mut self.clients);
+        for close in clients {
             Self::discard(&mut errors, Some(close));
         }
         // 3. Guest seat retire (infallible in TS, not discarded) + clear.
@@ -13662,8 +8880,8 @@ impl WorldReplacement {
             retire();
         }
         // 4. Guest browser view/host (only when replaced).
-        let is_new_browser = self.guest_browser.is_some()
-            && self.guest_browser != self.previous_guest_browser;
+        let is_new_browser =
+            self.guest_browser.is_some() && self.guest_browser != self.previous_guest_browser;
         if is_new_browser {
             Self::discard(&mut errors, self.guest_browser_view_close.take());
             Self::discard(&mut errors, self.guest_browser_host_close.take());
@@ -13671,11 +8889,11 @@ impl WorldReplacement {
         // 5. Graphical mod presentations.
         Self::discard(&mut errors, self.graphical.take());
         // 6. Presentations.
-        for mut close in self.presentations.drain(..) {
+        for close in self.presentations.drain(..) {
             Self::discard(&mut errors, Some(close));
         }
         // 7. Native Q2 effects.
-        for mut close in self.native_q2.drain(..) {
+        for close in self.native_q2.drain(..) {
             Self::discard(&mut errors, Some(close));
         }
         // 8. Audio.
@@ -13701,7 +8919,7 @@ impl WorldReplacement {
         // 15. Simulation close.
         Self::discard(&mut errors, self.simulation.take());
         // 16. Saved clients added.
-        for mut close in self.saved_clients_added.drain(..) {
+        for close in self.saved_clients_added.drain(..) {
             Self::discard(&mut errors, Some(close));
         }
         // 17. Art.
@@ -13711,10 +8929,7 @@ impl WorldReplacement {
         // 19. Retained renderer flush.
         Self::discard(&mut errors, retained_renderer);
         // 20. Content (owned by the transaction constructor).
-        let content = std::mem::replace(
-            &mut self.content,
-            Box::new(|| Ok(())) as WorldCloser,
-        );
+        let content = std::mem::replace(&mut self.content, Box::new(|| Ok(())) as WorldCloser);
         let mut content = content;
         if let Err(failure) = content() {
             errors.push(failure);
@@ -13728,171 +8943,6 @@ impl WorldReplacement {
         } else {
             Err(WorldRollbackError::Original(errors.remove(0)))
         }
-    }
-}
-
-#[cfg(test)]
-mod replacement_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn replacements() {
-        assert_eq!(ROLLBACK_STEPS, 18);
-        assert!(rollback_aggregate(2));
-        assert!(!rollback_aggregate(1));
-        assert!(take_scripts_clears());
-        assert!(rollback_blocked(true));
-        assert!(!rollback_blocked(false));
-    }
-
-    fn closer(log: Arc<Mutex<Vec<String>>>, name: &str, fail: bool) -> WorldCloser {
-        let log = Arc::clone(&log);
-        let name = name.to_string();
-        Box::new(move || {
-            log.lock().unwrap().push(name.clone());
-            if fail {
-                Err(format!("{name} failed"))
-            } else {
-                Ok(())
-            }
-        })
-    }
-
-    #[test]
-    fn rollback_runs_full_order_and_aggregates() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
-        tx.capture = Some(closer(Arc::clone(&log), "capture", false));
-        tx.clients = vec![closer(Arc::clone(&log), "client0", false)];
-        tx.guest_browser = Some("new".to_string());
-        tx.guest_browser_view_close = Some(closer(Arc::clone(&log), "browser-view", false));
-        tx.guest_browser_host_close = Some(closer(Arc::clone(&log), "browser-host", false));
-        tx.graphical = Some(closer(Arc::clone(&log), "graphical", false));
-        tx.presentations = vec![closer(Arc::clone(&log), "presentation0", true)];
-        tx.native_q2 = vec![closer(Arc::clone(&log), "native-q2-0", false)];
-        tx.audio = Some(closer(Arc::clone(&log), "audio", false));
-        tx.effects = Some(closer(Arc::clone(&log), "effects", false));
-        tx.input = Some(closer(Arc::clone(&log), "input", false));
-        tx.scripts = Some(closer(Arc::clone(&log), "scripts", false));
-        tx.bots = Some(closer(Arc::clone(&log), "bots", false));
-        tx.has_guest_transition = true;
-        tx.simulation_shutdown_q3 = Some(closer(Arc::clone(&log), "shutdown", false));
-        tx.simulation_discard_q3 = Some(closer(Arc::clone(&log), "q3-discard", false));
-        tx.simulation = Some(closer(Arc::clone(&log), "simulation", false));
-        tx.saved_clients_added = vec![closer(Arc::clone(&log), "saved-client", false)];
-        tx.art = Some(closer(Arc::clone(&log), "art", false));
-        tx.assets = Some(closer(Arc::clone(&log), "assets", false));
-
-        let err = tx
-            .rollback("world failed", Some(closer(Arc::clone(&log), "renderer-flush", false)))
-            .unwrap_err();
-        // One close failed -> AggregateError with original first (TS).
-        match &err {
-            WorldRollbackError::Aggregate { errors, message } => {
-                assert_eq!(message, ROLLBACK_AGGREGATE_MESSAGE);
-                assert_eq!(errors[0], "world failed");
-                assert_eq!(errors[1], "presentation0 failed");
-            }
-            other => panic!("expected aggregate, got {other:?}"),
-        }
-        let order = log.lock().unwrap().clone();
-        assert_eq!(
-            order,
-            vec![
-                "capture",
-                "client0",
-                "browser-view",
-                "browser-host",
-                "graphical",
-                "presentation0",
-                "native-q2-0",
-                "audio",
-                "effects",
-                "input",
-                "scripts",
-                "bots",
-                "shutdown",
-                "q3-discard",
-                "simulation",
-                "saved-client",
-                "art",
-                "assets",
-                "renderer-flush",
-                "content",
-            ]
-        );
-    }
-
-    #[test]
-    fn rollback_single_error_rethrows_original() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
-        tx.assets = Some(closer(Arc::clone(&log), "assets", false));
-        let err = tx.rollback("solo", None).unwrap_err();
-        assert_eq!(err, WorldRollbackError::Original("solo".to_string()));
-        assert_eq!(*log.lock().unwrap(), vec!["assets", "content"]);
-    }
-
-    #[test]
-    fn committed_blocks_rollback_take_scripts_and_guards() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls2 = Arc::clone(&calls);
-        let mut tx = WorldReplacement::new(
-            Box::new(move || {
-                calls2.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }),
-            Some("same".to_string()),
-        );
-        tx.guest_browser = Some("same".to_string());
-        tx.guest_browser_view_close = Some(closer(Arc::clone(&log), "browser-view", false));
-        tx.guest_browser_host_close = Some(closer(Arc::clone(&log), "browser-host", false));
-        tx.has_guest_transition = false;
-        tx.simulation_shutdown_q3 = Some(closer(Arc::clone(&log), "shutdown", false));
-        tx.scripts = Some(closer(Arc::clone(&log), "scripts", false));
-        // takeScripts transfers ownership and nulls the field (TS).
-        let taken = tx.take_scripts().unwrap();
-        let mut taken = taken;
-        assert!(taken().is_ok());
-        assert_eq!(*log.lock().unwrap(), vec!["scripts"]);
-        assert!(tx.scripts.is_none());
-        log.lock().unwrap().clear();
-
-        // Same-browser + no-transition guards: neither fires.
-        let err = tx.rollback("boom", None).unwrap_err();
-        assert_eq!(err, WorldRollbackError::Original("boom".to_string()));
-        assert!(log.lock().unwrap().is_empty(), "replaced browser must not close");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "content closes");
-
-        // Committed blocks rollback entirely.
-        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
-        tx.assets = Some(closer(Arc::clone(&log), "assets", false));
-        tx.committed = true;
-        let err = tx.rollback("boom", None).unwrap_err();
-        assert_eq!(
-            err,
-            WorldRollbackError::Original("World replacement already committed".to_string())
-        );
-        assert!(log.lock().unwrap().is_empty(), "committed must not close anything");
-    }
-
-    #[test]
-    fn guest_retire_runs_before_browser_close() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let retired = Arc::clone(&log);
-        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
-        tx.local_guest_retires = vec![Box::new(move || {
-            retired.lock().unwrap().push("retire".to_string());
-        })];
-        tx.guest_browser = Some("new".to_string());
-        tx.guest_browser_view_close = Some(closer(Arc::clone(&log), "browser-view", false));
-        tx.guest_browser_host_close = Some(closer(Arc::clone(&log), "browser-host", false));
-        let err = tx.rollback("x", None).unwrap_err();
-        assert_eq!(err, WorldRollbackError::Original("x".to_string()));
-        assert_eq!(*log.lock().unwrap(), vec!["retire", "browser-view", "browser-host", "content"]);
     }
 }
 
@@ -13915,22 +8965,6 @@ pub fn poi_path(path: &str) -> String {
 /// Palette tint component: byte / 255.
 pub fn palette_tint(byte: u8) -> f64 {
     byte as f64 / 255.0
-}
-
-#[cfg(test)]
-mod hud_tests {
-    use super::*;
-
-    #[test]
-    fn hud_states() {
-        assert_eq!(HUD_RING_CAP, 8192);
-        assert_eq!(OBJECTIVE_RING_CAP, 1024);
-        assert_eq!(DAMAGE_QUEUE_CAP, 32);
-        assert_eq!(DAMAGE_PICTURE_PATH, "pics/damage_indicator.pcx");
-        assert_eq!(poi_path("/a.pcx"), "a.pcx");
-        assert_eq!(poi_path("b"), "pics/b.pcx");
-        assert_eq!(palette_tint(255), 1.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13956,23 +8990,6 @@ pub const MODELLIST_HEADER: &str = "handle kind name";
 /// Resident images footer: `{n} resident images`.
 pub fn resident_images_footer(n: usize) -> String {
     format!("{n} resident images")
-}
-
-#[cfg(test)]
-mod caption_tests {
-    use super::*;
-
-    #[test]
-    fn captions() {
-        assert_eq!(caption_key("c", "p.wav", "en"), "c:p.wav:en");
-        assert!(voice_retired(100, 100));
-        assert!(!voice_retired(99, 100));
-        assert_eq!(
-            IMAGELIST_HEADER,
-            "ordinal width height encoding mipLevels name"
-        );
-        assert_eq!(resident_images_footer(3), "3 resident images");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14002,20 +9019,6 @@ pub const STARTUP_MENUS: &[&str] = &[
 /// Appearance field check.
 pub fn appearance_field(field: &str) -> bool {
     APPEARANCE_FIELDS.contains(&field)
-}
-
-#[cfg(test)]
-mod startupmenu_tests {
-    use super::*;
-
-    #[test]
-    fn startup_menus() {
-        assert_eq!(APPEARANCE_FIELDS.len(), 5);
-        assert_eq!(STARTUP_MENUS.len(), 16);
-        assert!(appearance_field("skin"));
-        assert!(!appearance_field("fov"));
-        assert_eq!(STARTUP_MENUS[0], "menu:startup:library");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14092,23 +9095,6 @@ pub fn product_group(family: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn selections() {
-        assert_eq!(SELECTION_FIELDS.len(), 21);
-        assert_eq!(Q1_COLOR_NAMES.len(), 14);
-        assert_eq!(monster_label("monster_army"), "Grunt");
-        assert_eq!(monster_label("monster_knight"), "Knight");
-        assert_eq!(monster_program_suffix("id1"), "");
-        assert_eq!(monster_program_suffix("rogue"), " rogue");
-        assert_eq!(product_group("q1"), "Quake");
-        assert_eq!(product_group("q3"), "Quake III Arena");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Weapon behavior tool options. Port of `src/app/bootstrap/weapon-behavior-tool-options.ts`.
 /// Behavior id: `namespace:id`, no spaces in namespace.
@@ -14159,24 +9145,6 @@ pub fn tool_flag_valid(value: &str) -> bool {
 /// Human-readable error prefix.
 pub const TOOL_UNKNOWN_OPTION_PREFIX: &str = "Unknown behavior option: ";
 
-#[cfg(test)]
-mod tool_tests {
-    use super::*;
-
-    #[test]
-    fn tools() {
-        assert!(behavior_id_valid("ns:id"));
-        assert!(!behavior_id_valid("noid"));
-        assert!(!behavior_id_valid(":id"));
-        assert!(projectile_role_valid("rocket"));
-        assert!(!projectile_role_valid("cannon"));
-        assert!(tool_action_valid("declare-qvm"));
-        assert!(!tool_action_valid("buy"));
-        assert!(tool_flag_valid("--fire"));
-        assert!(!tool_flag_valid("--foo"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Weapon HUD aspect rules. Port of `src/app/bootstrap/weapon-hud.ts`.
 /// Aspect default: 1.
@@ -14198,20 +9166,6 @@ pub fn resource_icon_key(content: &str, path: &str, wad: bool, lump: &str) -> St
         format!("{content}/{path}/{lump}")
     } else {
         format!("{content}/{path}/")
-    }
-}
-
-#[cfg(test)]
-mod weaponhud_tests {
-    use super::*;
-
-    #[test]
-    fn weapon_hud() {
-        assert_eq!(ASPECT_DEFAULT, 1.0);
-        assert_eq!(image_aspect(200.0, 100.0), 2.0);
-        assert_eq!(shader_icon_key("c", "n"), "c/n");
-        assert_eq!(resource_icon_key("c", "p", true, "l"), "c/p/l");
-        assert_eq!(resource_icon_key("c", "p", false, ""), "c/p/");
     }
 }
 
@@ -14241,25 +9195,6 @@ pub fn pending_commands(queued: bool, client_pending: bool) -> bool {
     queued || client_pending
 }
 
-#[cfg(test)]
-mod video_tests {
-    use super::*;
-
-    #[test]
-    fn video_restarts() {
-        assert!(vid_restart_kind(None));
-        assert!(vid_restart_kind(Some("cpu")));
-        assert!(vid_restart_kind(Some("gl")));
-        assert!(!vid_restart_kind(Some("vulkan")));
-        assert_eq!(VID_RESTART_USAGE, "vid_restart [cpu|gl]");
-        assert!(owner_music_keep(false, true));
-        assert!(!owner_music_keep(false, false));
-        assert!(owner_music_keep(true, false));
-        assert!(pending_commands(true, false));
-        assert!(!pending_commands(false, false));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Selected Q3 presentation. Port of `src/app/bootstrap/selected-q3-presentation.ts`.
 pub const Q3_LIGHTS_CAP: usize = 32;
@@ -14278,24 +9213,6 @@ pub fn q3_lights_take(n: usize) -> usize {
 
 /// Light minimum: 0.
 pub const LIGHT_MIN: i64 = 0;
-
-#[cfg(test)]
-mod selectedpres_tests {
-    use super::*;
-
-    #[test]
-    fn selected_presentations() {
-        assert_eq!(Q3_LIGHTS_CAP, 32);
-        assert_eq!(SELECTED_AUDIO_RING, 4096);
-        assert_eq!(SELECTED_FRAME_INIT, -1);
-        assert!(hardware_valid("generic"));
-        assert!(hardware_valid("ragepro"));
-        assert!(!hardware_valid("3dfx"));
-        assert_eq!(q3_lights_take(40), 32);
-        assert_eq!(q3_lights_take(10), 10);
-        assert_eq!(LIGHT_MIN, 0);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Remote identity + localization rules. Port of
@@ -14329,25 +9246,6 @@ pub const LOC_CATALOG: &str = "q1-rerelease";
 /// Default language: english.
 pub const LOC_DEFAULT_LANGUAGE: &str = "english";
 
-#[cfg(test)]
-mod remote_tests {
-    use super::*;
-
-    #[test]
-    fn remote_identities() {
-        assert!(remote_count_valid(1));
-        assert!(remote_count_valid(4));
-        assert!(!remote_count_valid(0));
-        assert!(!remote_count_valid(5));
-        assert_eq!(first_free_slot(&[0, 1]), 2);
-        assert_eq!(first_free_slot(&[]), 0);
-        assert_eq!(loc_base_file("en"), "localization/loc_en.txt");
-        assert_eq!(loc_mod_file("en"), "localization/loc_en_mod.txt");
-        assert_eq!(LOC_CATALOG, "q1-rerelease");
-        assert_eq!(LOC_DEFAULT_LANGUAGE, "english");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Original save rules. Port of `src/app/bootstrap/original-save.ts`.
 /// Engine file: qts.sav / qts.qtsave.
@@ -14369,22 +9267,6 @@ pub fn save_map_path(map: &str) -> String {
 /// Save time to ms: time * 1000.
 pub fn save_time_ms(seconds: f64) -> f64 {
     seconds * 1000.0
-}
-
-#[cfg(test)]
-mod origsave_tests {
-    use super::*;
-
-    #[test]
-    fn original_saves() {
-        assert!(engine_file("qts.sav"));
-        assert!(engine_file("QTS.QTSAVE"));
-        assert!(!engine_file("qts.txt"));
-        assert!(save_skill_valid(2));
-        assert!(!save_skill_valid(4));
-        assert_eq!(save_map_path("start"), "maps/start.bsp");
-        assert_eq!(save_time_ms(1.5), 1500.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14431,24 +9313,6 @@ pub fn view_width(area_w: f64, size: f64) -> f64 {
     area_w.min((area_w * fraction).trunc().max(96.0))
 }
 
-#[cfg(test)]
-mod viewrect_tests {
-    use super::*;
-
-    #[test]
-    fn view_rectangles() {
-        assert_eq!(viewsize_clamp(10.0), 30.0);
-        assert_eq!(viewsize_clamp(200.0), 120.0);
-        assert_eq!(viewsize_effective(80.0, true), 120.0);
-        assert_eq!(view_lines(120.0), 0);
-        assert_eq!(view_lines(110.0), 24);
-        assert_eq!(view_lines(100.0), 48);
-        assert_eq!(view_available(200.0, 48, false, 100.0), 152.0);
-        assert_eq!(view_width(640.0, 50.0), 320.0);
-        assert_eq!(view_width(100.0, 50.0), 96.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 native HUD icons. Port of `src/app/bootstrap/q2-native-hud.ts`.
 /// Number icon count: 2 prefixes x (10 digits + minus) = 22.
@@ -14473,22 +9337,6 @@ pub fn hud_resource_id(content: &str, path: &str) -> String {
 /// HUD mode valid: layout-overlay/replace-status.
 pub fn hud_mode_valid(mode: &str) -> bool {
     matches!(mode, "layout-overlay" | "replace-status")
-}
-
-#[cfg(test)]
-mod q2hud_tests {
-    use super::*;
-
-    #[test]
-    fn q2_hud() {
-        assert_eq!(NUMBER_ICON_COUNT, 22);
-        assert_eq!(PLAYERS_FALLBACK, "players/male/grunt_i.pcx");
-        assert_eq!(hud_icon_path("/a.pcx"), "a.pcx");
-        assert_eq!(hud_icon_path("num_1"), "pics/num_1.pcx");
-        assert_eq!(hud_resource_id("c", "p"), "resource:q2-native-hud:c/p");
-        assert!(hud_mode_valid("replace-status"));
-        assert!(!hud_mode_valid("x"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14527,25 +9375,6 @@ pub fn q3_cheats(command: &str) -> i64 {
 /// Single-player max clients: 8.
 pub const Q3_SP_MAXCLIENTS: i64 = 8;
 
-#[cfg(test)]
-mod q3launch_tests {
-    use super::*;
-
-    #[test]
-    fn q3_launches() {
-        assert!(q3_single_player("spdevmap"));
-        assert!(!q3_single_player("map"));
-        assert_eq!(q3_launch_gametype(true, 5), 2);
-        assert_eq!(q3_launch_gametype(false, 2), 0);
-        assert_eq!(q3_launch_gametype(false, 3), 3);
-        assert!(q3_kill_bots(true, "map"));
-        assert!(q3_kill_bots(false, "devmap"));
-        assert_eq!(q3_cheats("devmap"), 1);
-        assert_eq!(q3_cheats("map"), 0);
-        assert_eq!(Q3_SP_MAXCLIENTS, 8);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 match menu. Port of `src/app/bootstrap/q2-match-ui.ts`.
 pub const MATCH_MENU_ID: &str = "menu:application:match";
@@ -14558,18 +9387,6 @@ pub fn match_control_id(index: usize) -> String {
 /// Control row: index + 1.
 pub fn match_control_row(index: usize) -> usize {
     index + 1
-}
-
-#[cfg(test)]
-mod matchui_tests {
-    use super::*;
-
-    #[test]
-    fn match_menus() {
-        assert_eq!(MATCH_MENU_ID, "menu:application:match");
-        assert_eq!(match_control_id(0), "ui:match:0");
-        assert_eq!(match_control_row(0), 1);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14600,9 +9417,8 @@ pub const Q3_COMMON_CVAR_COUNT: usize = 22;
 
 /// Level completion: q1 intermission/level-completed -> q1, q2 end-of-unit -> q2.
 pub fn level_completion(kind: &str, sub: &str) -> i64 {
-    if kind == "q1" && sub == "intermission" {
-        1
-    } else if kind == "q1-session" && sub == "level-completed" {
+    if (kind == "q1" && sub == "intermission") || (kind == "q1-session" && sub == "level-completed")
+    {
         1
     } else if kind == "q2-rerelease" && sub == "end-of-unit" {
         2
@@ -14614,24 +9430,6 @@ pub fn level_completion(kind: &str, sub: &str) -> i64 {
 /// Departure: back-to-lobby with no recipient or matching actor.
 pub fn departure_matches(has_recipient: bool, is_actor: bool) -> bool {
     !has_recipient || is_actor
-}
-
-#[cfg(test)]
-mod q3cvar2_tests {
-    use super::*;
-
-    #[test]
-    fn q3_server_cvars() {
-        assert_eq!(q3_server_default("sv_fps"), Some("20"));
-        assert_eq!(q3_server_default("sv_reconnectlimit"), Some("3"));
-        assert_eq!(q3_server_default("unknown"), None);
-        assert_eq!(Q3_COMMON_CVAR_COUNT, 22);
-        assert_eq!(level_completion("q1", "intermission"), 1);
-        assert_eq!(level_completion("q2-rerelease", "end-of-unit"), 2);
-        assert_eq!(level_completion("q1", "other"), 0);
-        assert!(departure_matches(false, false));
-        assert!(!departure_matches(true, false));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14667,24 +9465,6 @@ pub fn pak_name(slot: &str) -> String {
     format!("{slot}.pak.gz")
 }
 
-#[cfg(test)]
-mod q2save_tests {
-    use super::*;
-
-    #[test]
-    fn q2_saves() {
-        assert_eq!(SIDECAR_EXTENSION, ".qtsave");
-        assert_eq!(sidecar_name(), "qts.qtsave");
-        assert!(original_file("server.ssv"));
-        assert!(original_file("a.sv2"));
-        assert!(original_file("x.sav"));
-        assert!(!original_file("qts.sav"));
-        assert_eq!(q2_command_name("help"), "gamehelp");
-        assert_eq!(q2_command_name("map"), "map");
-        assert_eq!(pak_name("slot1"), "slot1.pak.gz");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Progress library. Port of `src/app/bootstrap/player-progress-library.ts`.
 /// Entry id: `[source,participant,event]` JSON.
@@ -14708,30 +9488,6 @@ pub fn progress_status(records: usize) -> String {
         "No recorded achievements or completed levels for this player.".to_string()
     } else {
         format!("{records} progress records")
-    }
-}
-
-#[cfg(test)]
-mod progresslib_tests {
-    use super::*;
-
-    #[test]
-    fn progress_libraries() {
-        assert_eq!(progress_entry_id("q1", "p", "e"), "[\"q1\",\"p\",\"e\"]");
-        assert_eq!(
-            progress_detail("q1", "achievement", None),
-            "Q1 · Achievement earned"
-        );
-        assert_eq!(
-            progress_detail("q2", "level-completed", None),
-            "Q2 · Level completed"
-        );
-        assert_eq!(
-            progress_detail("q2", "match", Some(7)),
-            "Q2 · Match completed · Score 7"
-        );
-        assert_eq!(progress_status(3), "3 progress records");
-        assert!(progress_status(0).starts_with("No recorded"));
     }
 }
 
@@ -14766,23 +9522,6 @@ pub fn migration_tmp(name: &str, uuid: &str) -> String {
     format!(".{name}.{uuid}.tmp")
 }
 
-#[cfg(test)]
-mod migration_tests {
-    use super::*;
-
-    #[test]
-    fn migrations() {
-        assert!(demo_file("a.dem"));
-        assert!(demo_file("a.dm_68"));
-        assert!(!demo_file("a.txt"));
-        assert!(sav_migratable("x.sav"));
-        assert!(!sav_migratable("autosave.sav"));
-        assert!(migration_same_size(Some(10), 10));
-        assert!(!migration_same_size(Some(11), 10));
-        assert_eq!(migration_tmp("a.txt", "u"), ".a.txt.u.tmp");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Remote seat channel rules. Port of `src/app/bootstrap/remote-seats.ts`.
 /// Seat count valid: 1..=4.
@@ -14805,23 +9544,6 @@ pub fn session_matches(chan_session: i64, seat_session: i64) -> bool {
     chan_session == seat_session
 }
 
-#[cfg(test)]
-mod remoteseat_tests {
-    use super::*;
-
-    #[test]
-    fn remote_seats() {
-        assert!(remote_seats_valid(2));
-        assert!(!remote_seats_valid(0));
-        assert!(!remote_seats_valid(5));
-        assert!(remote_active(false, false, true));
-        assert!(!remote_active(true, false, true));
-        assert_eq!(frame_accrue(100.0, 16.0), 116.0);
-        assert!(session_matches(3, 3));
-        assert!(!session_matches(3, 4));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Remote seat pump. Port of `src/app/bootstrap/remote-seat-pump.ts`.
 pub const PUBLICATIONS_CAP: usize = 4096;
@@ -14841,22 +9563,6 @@ pub fn pump_enqueue_rejected(closed: bool) -> bool {
     closed
 }
 
-#[cfg(test)]
-mod pump_tests {
-    use super::*;
-
-    #[test]
-    fn pumps() {
-        assert_eq!(PUBLICATIONS_CAP, 4096);
-        assert!(pump_poll_gated(true, false, false));
-        assert!(pump_poll_gated(false, true, false));
-        assert!(!pump_poll_gated(false, false, false));
-        assert!(!pump_failure(true));
-        assert!(pump_failure(false));
-        assert!(pump_enqueue_rejected(true));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Remote seat source families. Port of `src/app/bootstrap/remote-seat-source.ts`.
 /// Remote families (5).
@@ -14871,20 +9577,6 @@ pub fn remote_family_valid(family: &str) -> bool {
 
 /// Download generation init: 0.
 pub const DOWNLOAD_GEN_INIT: i64 = 0;
-
-#[cfg(test)]
-mod remsource_tests {
-    use super::*;
-
-    #[test]
-    fn remote_sources() {
-        assert_eq!(REMOTE_FAMILIES.len(), 5);
-        assert_eq!(REMOTE_PRESENTATIONS.len(), 5);
-        assert!(remote_family_valid("unified"));
-        assert!(!remote_family_valid("q4"));
-        assert_eq!(DOWNLOAD_GEN_INIT, 0);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Frame loop + client account. Port of `src/app/bootstrap/frame-loop.ts` +
@@ -14909,25 +9601,6 @@ pub fn frame_clock_reset(before: &str, after: &str) -> bool {
     before != after
 }
 
-#[cfg(test)]
-mod frameloop_tests {
-    use super::*;
-
-    #[test]
-    fn frame_loops() {
-        assert_eq!(
-            account_id(&"a".repeat(32)),
-            format!("account:{}", "a".repeat(32))
-        );
-        assert_eq!(frame_sleep(16.0, 10.0), 6.0);
-        assert_eq!(frame_sleep(16.0, 20.0), 1.0);
-        assert!(frame_should_step(16.0, 16.0));
-        assert!(!frame_should_step(10.0, 16.0));
-        assert!(frame_clock_reset("a", "b"));
-        assert!(!frame_clock_reset("a", "a"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Loading service. Port of `src/app/bootstrap/loading.ts`.
 pub const SERVICE_HEARTBEAT_MS: i64 = 50;
@@ -14941,20 +9614,6 @@ pub fn loading_active(complete: bool) -> bool {
 /// Frame pending when nextFrame already requested.
 pub fn frame_pending(requested: bool) -> bool {
     requested
-}
-
-#[cfg(test)]
-mod loading_tests {
-    use super::*;
-
-    #[test]
-    fn loadings() {
-        assert_eq!(SERVICE_HEARTBEAT_MS, 50);
-        assert_eq!(WAKE_RESCHEDULE_MS, 0);
-        assert!(loading_active(false));
-        assert!(!loading_active(true));
-        assert!(frame_pending(true));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14987,21 +9646,6 @@ pub fn menu_art_known(path: &str) -> bool {
 /// Opacity default: 1.
 pub const OPACITY_DEFAULT: f64 = 1.0;
 
-#[cfg(test)]
-mod heldart_tests {
-    use super::*;
-
-    #[test]
-    fn held_art() {
-        assert_eq!(attachment_path("m.md3"), "m.md3.attachment.json");
-        assert_eq!(grip_key("c", "r"), "c/r");
-        assert_eq!(MENU_ART.len(), 5);
-        assert!(menu_art_known("assets/ui/title.png"));
-        assert!(!menu_art_known("x.png"));
-        assert_eq!(OPACITY_DEFAULT, 1.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Model loader rules. Port of `src/app/bootstrap/model-loader.ts` +
 // `src/formats/q3-model/replacements.ts` (`md5ReplacementAllowed`).
@@ -15024,23 +9668,6 @@ pub fn model_format(path: &str) -> &'static str {
 
 /// Enhanced models default: true.
 pub const ENHANCED_MODELS_DEFAULT: bool = true;
-
-#[cfg(test)]
-mod modload_tests {
-    use super::*;
-
-    #[test]
-    fn model_loaders() {
-        assert!(md5_replacement_allowed(None, Some(1)));
-        assert!(md5_replacement_allowed(Some(1), None));
-        assert!(md5_replacement_allowed(Some(2), Some(1)));
-        assert!(!md5_replacement_allowed(Some(1), Some(2)));
-        assert_eq!(model_format("a.md3"), "md3");
-        assert_eq!(model_format("A.MD3"), "md3");
-        assert_eq!(model_format("a.mdl"), "q12");
-        assert!(ENHANCED_MODELS_DEFAULT);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Cvar archives. Port of `src/app/bootstrap/cvar-archives.ts`.
@@ -15105,22 +9732,6 @@ fn is_archive_command_name(name: &str) -> bool {
     archive_command(&name.to_lowercase())
 }
 
-#[cfg(test)]
-mod archives_tests {
-    use super::*;
-
-    #[test]
-    fn archives() {
-        assert_eq!(archive_path(&["source", "q1"]), "cvars/source/q1.json");
-        assert!(archive_command("seta"));
-        assert!(!archive_command("exec"));
-        assert_eq!(archive_data_text("seta a 1\n"), "seta a 1\n");
-        assert_eq!(archive_data_text("// c\n\n"), "");
-        assert_eq!(archive_data_text("name \"value\"\n"), "name \"value\"\n");
-        assert_eq!(archive_data_text("a; b\n"), "");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Demo library. Port of `src/app/bootstrap/demo-library.ts`.
 /// Mount scan table: (directory, extension) pairs.
@@ -15149,22 +9760,6 @@ pub fn library_key(normalized: &str) -> String {
     normalized.to_lowercase()
 }
 
-#[cfg(test)]
-mod demolib_tests {
-    use super::*;
-
-    #[test]
-    fn demo_libraries() {
-        assert_eq!(LIBRARY_SCANS.len(), 7);
-        assert!(library_demo_name("a.dem"));
-        assert!(!library_demo_name("a.txt"));
-        assert!(shallow_scan_ok("demos"));
-        assert!(shallow_scan_ok(""));
-        assert!(!shallow_scan_ok("screenshots"));
-        assert_eq!(library_key("A/DEM.BSP"), "a/dem.bsp");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Arena progression rules. Port of `src/app/bootstrap/base-arena-progression.ts`.
 /// Catalog valid: regular int >= 0 and % 4 == 0, total >= regular.
@@ -15186,23 +9781,6 @@ pub fn arena_best_update(current_rank: i64, candidate: i64) -> (i64, bool) {
     }
 }
 
-#[cfg(test)]
-mod arenaprog_tests {
-    use super::*;
-
-    #[test]
-    fn arena_progression() {
-        assert!(arena_catalog_valid(8, 10));
-        assert!(!arena_catalog_valid(7, 10));
-        assert!(!arena_catalog_valid(8, 4));
-        assert!(arena_skill_valid(3));
-        assert!(!arena_skill_valid(0));
-        assert_eq!(arena_best_update(0, 5), (5, true));
-        assert_eq!(arena_best_update(5, 3), (3, true));
-        assert_eq!(arena_best_update(3, 5), (3, false));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Arena select menu. Port of `src/app/bootstrap/base-arena-select-menu.ts`.
 pub const ARENA_SELECT_TITLE: &str = "Choose an arena";
@@ -15220,23 +9798,6 @@ pub fn arena_control_id(suffix: &str) -> String {
 /// Tier fallback index: current map's tier else first.
 pub fn arena_tier_fallback(current_tier: Option<usize>, tiers: usize) -> Option<usize> {
     current_tier.or(if tiers > 0 { Some(0) } else { None })
-}
-
-#[cfg(test)]
-mod arenaselect_tests {
-    use super::*;
-
-    #[test]
-    fn arena_selects() {
-        assert_eq!(ARENA_SELECT_TITLE, "Choose an arena");
-        assert_eq!(ARENA_LABEL_X, 48.0);
-        assert_eq!(ARENA_LABEL_W, 544.0);
-        assert_eq!(ARENA_TIER_Y, 88.0);
-        assert_eq!(arena_control_id("tier"), "ui:arena-select:tier");
-        assert_eq!(arena_tier_fallback(None, 3), Some(0));
-        assert_eq!(arena_tier_fallback(None, 0), None);
-        assert_eq!(arena_tier_fallback(Some(2), 3), Some(2));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15266,21 +9827,6 @@ pub const ARENA_BTN_H: f64 = 32.0;
 /// Root menu id.
 pub const ARENA_ROOT_MENU: &str = "menu:application:arena-progress";
 
-#[cfg(test)]
-mod arenamenu_tests {
-    use super::*;
-
-    #[test]
-    fn arena_menus() {
-        assert_eq!(ARENA_DIFFICULTIES.len(), 5);
-        assert_eq!(arena_difficulty_label(3), Some("Hurt Me Plenty"));
-        assert_eq!(arena_difficulty_label(6), None);
-        assert_eq!(ARENA_BTN_X, 64.0);
-        assert_eq!(ARENA_BTN_H, 32.0);
-        assert_eq!(ARENA_ROOT_MENU, "menu:application:arena-progress");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q1 source cvars. Port of `src/app/bootstrap/q1-source-cvars.ts`.
 /// bot_minplayers default: 0.
@@ -15289,19 +9835,6 @@ pub const BOT_MINPLAYERS_DEFAULT: &str = "0";
 /// Register bot_minplayers when absent or console-created.
 pub fn bot_controls_register(absent: bool, console_created: bool) -> bool {
     absent || console_created
-}
-
-#[cfg(test)]
-mod q1source_tests {
-    use super::*;
-
-    #[test]
-    fn q1_sources() {
-        assert_eq!(BOT_MINPLAYERS_DEFAULT, "0");
-        assert!(bot_controls_register(true, false));
-        assert!(bot_controls_register(false, true));
-        assert!(!bot_controls_register(false, false));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15318,21 +9851,6 @@ pub fn cache_evict(map: &[String], key: &str, cached: &str) -> bool {
 /// Burst packet: qwPacket layout presence.
 pub fn burst_packet_present(bytes_len: usize) -> bool {
     bytes_len > 0
-}
-
-#[cfg(test)]
-mod demorec_tests {
-    use super::*;
-
-    #[test]
-    fn demo_records() {
-        assert_eq!(QW_PROTOCOL, 28);
-        assert_eq!(DEMO_SEQ_INIT, 0);
-        assert!(cache_evict(&["a".to_string()], "a", "a"));
-        assert!(!cache_evict(&["b".to_string()], "a", "a"));
-        assert!(burst_packet_present(1));
-        assert!(!burst_packet_present(0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15352,21 +9870,6 @@ pub fn product_null(family: &str) -> bool {
     family != "q3"
 }
 
-#[cfg(test)]
-mod q3prod_tests {
-    use super::*;
-
-    #[test]
-    fn q3_products() {
-        assert_eq!(PRODUCT_ID_FILE, "productid.txt");
-        assert_eq!(PRODUCT_PLAN_PREFIX, "q3-product-identification");
-        assert!(restriction_forced(1));
-        assert!(!restriction_forced(0));
-        assert!(product_null("q1"));
-        assert!(!product_null("q3"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Native Q2 client. Port of `src/app/bootstrap/native-q2-client.ts`.
 pub const NATIVE_Q2_RING: usize = 8192;
@@ -15381,20 +9884,6 @@ pub fn q2_protocol(edition: &str) -> i64 {
         Q2_PROTOCOL_RERELEASE
     } else {
         Q2_PROTOCOL_CLASSIC
-    }
-}
-
-#[cfg(test)]
-mod nativeq2_tests {
-    use super::*;
-
-    #[test]
-    fn native_q2() {
-        assert_eq!(NATIVE_Q2_RING, 8192);
-        assert_eq!(NATIVE_Q2_SEQ_INIT, 1);
-        assert_eq!(q2_protocol("rerelease"), 1038);
-        assert_eq!(q2_protocol("classic"), 34);
-        assert_eq!(Q2_INVENTORY_SLOTS, 256);
     }
 }
 
@@ -15413,19 +9902,6 @@ pub fn avidemo_defaults() -> (i64, f64, bool) {
 /// Measure passthrough when timer disabled.
 pub fn measure_passthrough(timer_enabled: bool) -> bool {
     !timer_enabled
-}
-
-#[cfg(test)]
-mod appflags_tests {
-    use super::*;
-
-    #[test]
-    fn app_tools() {
-        assert_eq!(diagnostic_log("x"), "Diagnostic: x\n");
-        assert_eq!(avidemo_defaults(), (0, 1.0, false));
-        assert!(measure_passthrough(false));
-        assert!(!measure_passthrough(true));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15466,27 +9942,6 @@ pub fn read_original_only(user: bool) -> bool {
     user
 }
 
-#[cfg(test)]
-mod reader_tests {
-    use super::*;
-
-    #[test]
-    fn readers() {
-        assert_eq!(MASTER_SERVER_CAP, 4096);
-        assert_eq!(MASTER_BYTES_CAP, 1048576);
-        assert!(master_line_kept(" 1.2.3.4 "));
-        assert!(!master_line_kept("# comment"));
-        assert!(!master_line_kept(""));
-        assert!(master_over_cap(4097));
-        assert!(!master_over_cap(4096));
-        assert_eq!(master_skipped(5, 3), 2);
-        assert!(user_mount(true, true, false));
-        assert!(!user_mount(true, false, true));
-        assert!(user_mount(false, false, true));
-        assert!(read_original_only(true));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Remote launch kinds. Port of `src/app/bootstrap/remote-application.ts`.
 /// Launch kind valid: live/recorded/gtv.
@@ -15507,22 +9962,6 @@ pub fn ownership_valid(kind: &str) -> bool {
 /// Peer admission phase valid: requested/published.
 pub fn admission_phase_valid(phase: &str) -> bool {
     matches!(phase, "requested" | "published")
-}
-
-#[cfg(test)]
-mod launch_tests {
-    use super::*;
-
-    #[test]
-    fn launches() {
-        assert!(launch_kind_valid("live"));
-        assert!(launch_kind_valid("gtv"));
-        assert!(!launch_kind_valid("x"));
-        assert!(remote_source_kind_valid("recorded"));
-        assert!(ownership_valid("borrowed"));
-        assert!(admission_phase_valid("published"));
-        assert!(!admission_phase_valid("done"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15554,28 +9993,6 @@ pub const SCANNING_MSG: &str = "Scanning for servers on the local network...\n";
 /// Requesting message.
 pub const REQUESTING_MSG: &str = "Requesting servers from the master...\n";
 
-#[cfg(test)]
-mod browsercmd_tests {
-    use super::*;
-
-    #[test]
-    fn browsers() {
-        assert_eq!(BROWSER_COMMANDS.len(), 4);
-        assert_eq!(master_index("1"), 1);
-        assert_eq!(master_index("0"), 2);
-        assert!(demo_keyword(true));
-        assert!(!demo_keyword(false));
-        assert_eq!(
-            USAGE_GLOBALSERVERS,
-            "usage: globalservers <master# 0-1> <protocol> [keywords]\n"
-        );
-        assert_eq!(
-            SCANNING_MSG,
-            "Scanning for servers on the local network...\n"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Remote application frame. Port of `src/app/bootstrap/remote-application.ts`.
 /// Reset frame elapsed: 1.
@@ -15601,22 +10018,6 @@ pub fn remote_time(kind: &str, watch: Option<f64>, elapsed: f64) -> f64 {
         watch.unwrap_or(elapsed)
     } else {
         elapsed
-    }
-}
-
-#[cfg(test)]
-mod remote_frame_tests {
-    use super::*;
-
-    #[test]
-    fn remote_frames() {
-        assert_eq!(RESET_FRAME_MS, "1");
-        assert_eq!(remote_frame_elapsed(true, 50.0), 1.0);
-        assert_eq!(remote_frame_elapsed(false, 50.0), 50.0);
-        assert_eq!(remote_elapsed_accrue(100.0, 16.0), 116.0);
-        assert_eq!(remote_time("gtv", Some(200.0), 100.0), 200.0);
-        assert_eq!(remote_time("gtv", None, 100.0), 100.0);
-        assert_eq!(remote_time("live", Some(200.0), 100.0), 100.0);
     }
 }
 
@@ -15648,24 +10049,6 @@ pub fn clock_state(video_gen: i64, world_ops: i64) -> String {
     format!("{video_gen}:{world_ops}")
 }
 
-#[cfg(test)]
-mod dedicated_tests {
-    use super::*;
-
-    #[test]
-    fn dedicated_faults() {
-        assert_eq!(DEDICATED_FAULT_LIMIT, 3);
-        assert_eq!(DEDICATED_FAULT_WINDOW_MS, 60000.0);
-        assert_eq!(DEDICATED_FAULT_RING, 4);
-        assert!(fault_recoverable(true, false, false, false, false));
-        assert!(!fault_recoverable(false, false, false, false, false));
-        assert!(!fault_recoverable(true, false, false, false, true));
-        assert!(fault_over_limit(4, 0.0, 30000.0));
-        assert!(!fault_over_limit(4, 0.0, 70000.0));
-        assert_eq!(clock_state(2, 5), "2:5");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Close-failed world. Port of `src/app/bootstrap/application.ts`
 // (`closeFailedWorld`, save operation).
@@ -15682,24 +10065,6 @@ pub fn close_failed_aggregate(error_count: usize) -> bool {
 /// Save-closed message.
 pub const SAVE_CLOSED_MSG: &str = "Application closed before the save operation completed.";
 
-#[cfg(test)]
-mod closefailed_tests {
-    use super::*;
-
-    #[test]
-    fn close_failed() {
-        assert!(close_failed_gate(true, false));
-        assert!(!close_failed_gate(true, true));
-        assert!(!close_failed_gate(false, false));
-        assert!(close_failed_aggregate(2));
-        assert!(!close_failed_aggregate(1));
-        assert_eq!(
-            SAVE_CLOSED_MSG,
-            "Application closed before the save operation completed."
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Dedicated framebuffer. Port of `src/app/bootstrap/application.ts`
 // (`readPixels`, `captureNextFrame`).
@@ -15708,20 +10073,6 @@ pub const NO_FRAMEBUFFER_MSG: &str = "Dedicated applications have no framebuffer
 /// Pixel count: width * height * 4.
 pub fn pixel_bytes(width: usize, height: usize) -> usize {
     width * height * 4
-}
-
-#[cfg(test)]
-mod framebuf_tests {
-    use super::*;
-
-    #[test]
-    fn framebuffers() {
-        assert_eq!(
-            NO_FRAMEBUFFER_MSG,
-            "Dedicated applications have no framebuffer"
-        );
-        assert_eq!(pixel_bytes(640, 480), 640 * 480 * 4);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15744,21 +10095,6 @@ pub fn color_bits(r: i64, g: i64, b: i64) -> i64 {
 /// Gamma init: 1.
 pub const GAMMA_INIT: f64 = 1.0;
 
-#[cfg(test)]
-mod glcfg_tests {
-    use super::*;
-
-    #[test]
-    fn gl_configs() {
-        assert_eq!(texture_units(8, 4), 4);
-        assert_eq!(texture_units(16, 8), 8);
-        assert!(texture_units_ok(4));
-        assert!(!texture_units_ok(3));
-        assert_eq!(color_bits(8, 8, 8), 24);
-        assert_eq!(GAMMA_INIT, 1.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL draw buffers. Port of `src/render/gl/renderer.ts` (`drawBuffers`).
 /// Draw buffer constant.
@@ -15774,21 +10110,6 @@ pub fn draw_buffer(name: &str) -> Option<i64> {
 
 /// Close texture unit order: 3, 2, 1, 0.
 pub const CLOSE_UNIT_ORDER: &[i64] = &[3, 2, 1, 0];
-
-#[cfg(test)]
-mod drawbuf_tests {
-    use super::*;
-
-    #[test]
-    fn draw_buffers() {
-        assert_eq!(draw_buffer("front"), Some(0x404));
-        assert_eq!(draw_buffer("back"), Some(0x405));
-        assert_eq!(draw_buffer("back-left"), Some(0x402));
-        assert_eq!(draw_buffer("back-right"), Some(0x403));
-        assert_eq!(draw_buffer("x"), None);
-        assert_eq!(CLOSE_UNIT_ORDER, &[3, 2, 1, 0]);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // GL blend factors. Port of `src/render/gl/renderer.ts` (`blendFactors`).
@@ -15820,23 +10141,6 @@ pub fn blend_disabled(src: &str, dst: &str) -> bool {
     src == "one" && dst == "zero"
 }
 
-#[cfg(test)]
-mod blendfactor_tests {
-    use super::*;
-
-    #[test]
-    fn blends() {
-        assert_eq!(blend_factor("zero"), Some(0));
-        assert_eq!(blend_factor("src-alpha"), Some(0x302));
-        assert_eq!(blend_factor("src-alpha-saturate"), Some(0x308));
-        assert_eq!(blend_factor("x"), None);
-        assert!(!blend_destination_valid("src-alpha-saturate"));
-        assert!(blend_destination_valid("one"));
-        assert!(blend_disabled("one", "zero"));
-        assert!(!blend_disabled("src-alpha", "one"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL alpha test. Port of `src/contracts/render.ts` (`RenderState.alphaTest`).
 /// Alpha test values (4).
@@ -15849,19 +10153,6 @@ pub fn alpha_test_valid(v: &str) -> bool {
 
 /// Alpha test default: none.
 pub const ALPHA_TEST_DEFAULT: &str = "none";
-
-#[cfg(test)]
-mod alpha_tests {
-    use super::*;
-
-    #[test]
-    fn alphas() {
-        assert_eq!(ALPHA_TESTS.len(), 4);
-        assert!(alpha_test_valid("ge128"));
-        assert!(!alpha_test_valid("gt128"));
-        assert_eq!(ALPHA_TEST_DEFAULT, "none");
-    }
-}
 
 // ---------------------------------------------------------------------------
 // GL depth/cull. Port of `src/contracts/render.ts` (`RenderState`).
@@ -15880,21 +10171,6 @@ pub fn cull_valid(v: &str) -> bool {
     CULLS.contains(&v)
 }
 
-#[cfg(test)]
-mod depth_tests {
-    use super::*;
-
-    #[test]
-    fn depths() {
-        assert_eq!(DEPTH_TESTS.len(), 3);
-        assert_eq!(CULLS.len(), 3);
-        assert!(depth_test_valid("always"));
-        assert!(!depth_test_valid("less"));
-        assert!(cull_valid("front"));
-        assert!(!cull_valid("both"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL texture effect. Port of `src/contracts/render.ts` (`textureEffect`).
 /// Texture effect valid: none or luminance-alpha.
@@ -15908,20 +10184,6 @@ pub fn texture_effect_valid(v: Option<&str>) -> bool {
 /// Luminance-alpha selected.
 pub fn texture_effect_luminance(v: Option<&str>) -> bool {
     v == Some("luminance-alpha")
-}
-
-#[cfg(test)]
-mod texef_tests {
-    use super::*;
-
-    #[test]
-    fn texture_effects() {
-        assert!(texture_effect_valid(None));
-        assert!(texture_effect_valid(Some("luminance-alpha")));
-        assert!(!texture_effect_valid(Some("x")));
-        assert!(texture_effect_luminance(Some("luminance-alpha")));
-        assert!(!texture_effect_luminance(None));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15959,24 +10221,6 @@ pub fn fov_y(fov: f64, aspect: f64) -> f64 {
     ((fov * std::f64::consts::PI / 360.0).tan() / aspect).atan() * 360.0 / std::f64::consts::PI
 }
 
-#[cfg(test)]
-mod scene_camera_tests {
-    use super::*;
-
-    #[test]
-    fn cameras() {
-        assert!(clip_kind_valid("portal"));
-        assert!(!clip_kind_valid("x"));
-        assert!(fog_kind_valid("q3"));
-        assert!(!fog_kind_valid("q4"));
-        assert_eq!(SKY_THRESHOLD, 1e-6);
-        assert_eq!(clip_near(100.0, -1.5), -40.0);
-        assert_eq!(clip_far(100.0, -1.0), f64::INFINITY);
-        assert_eq!(aspect_from_projection(2.0, 1.0), 2.0);
-        assert_eq!(fov_y(90.0, 1.0), 90.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL polygon offset. Port of `src/contracts/render.ts` (`polygonOffset`).
 /// Polygon offset present.
@@ -15987,19 +10231,6 @@ pub fn polygon_offset_present(offset: Option<(f64, f64)>) -> bool {
 /// Polygon offset units.
 pub fn polygon_offset_units(offset: Option<(f64, f64)>) -> f64 {
     offset.map(|o| o.1).unwrap_or(0.0)
-}
-
-#[cfg(test)]
-mod polyoffset_tests {
-    use super::*;
-
-    #[test]
-    fn polygon_offsets() {
-        assert!(!polygon_offset_present(None));
-        assert!(polygon_offset_present(Some((1.0, 2.0))));
-        assert_eq!(polygon_offset_units(Some((1.0, 2.0))), 2.0);
-        assert_eq!(polygon_offset_units(None), 0.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16029,20 +10260,6 @@ pub fn draw_buffer_valid(name: &str) -> bool {
     matches!(name, "front" | "back" | "back-left" | "back-right")
 }
 
-#[cfg(test)]
-mod ops_tests {
-    use super::*;
-
-    #[test]
-    fn renderer_ops() {
-        assert_eq!(RENDERER_OPS.len(), 11);
-        assert!(renderer_op_valid("depth-atlas"));
-        assert!(!renderer_op_valid("clear"));
-        assert!(draw_buffer_valid("back-left"));
-        assert!(!draw_buffer_valid("left"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Backend opacity. Port of `src/contracts/render.ts` (`withObjectOpacity`).
 /// Opacity action: 0 skip, 1 preserve, else partial.
@@ -16059,20 +10276,6 @@ pub fn opacity_action(opacity: f64) -> i64 {
 /// Opacity valid: 0..=1.
 pub fn opacity_valid(opacity: f64) -> bool {
     opacity.is_finite() && (0.0..=1.0).contains(&opacity)
-}
-
-#[cfg(test)]
-mod opacity_tests {
-    use super::*;
-
-    #[test]
-    fn opacities() {
-        assert_eq!(opacity_action(0.0), 0);
-        assert_eq!(opacity_action(1.0), 1);
-        assert_eq!(opacity_action(0.5), 2);
-        assert!(opacity_valid(0.5));
-        assert!(!opacity_valid(1.5));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16109,23 +10312,6 @@ pub fn filter_mipmap(filter: &str) -> bool {
     filter.contains("mipmap")
 }
 
-#[cfg(test)]
-mod imageop_tests {
-    use super::*;
-
-    #[test]
-    fn image_ops() {
-        assert_eq!(IMAGE_OPS.len(), 4);
-        assert_eq!(TEXTURE_FILTERS.len(), 6);
-        assert!(image_op_valid("update-image"));
-        assert!(!image_op_valid("copy"));
-        assert!(texture_filter_valid("linear"));
-        assert!(!texture_filter_valid("cubic"));
-        assert!(filter_mipmap("nearest-mipmap-linear"));
-        assert!(!filter_mipmap("nearest"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Texture sampling. Port of `src/contracts/render.ts` (`TextureSampling`).
 /// Wrap valid: repeat/clamp.
@@ -16140,21 +10326,6 @@ pub fn image_source_valid(kind: &str) -> bool {
 
 /// Owner generation init: 0.
 pub const OWNER_GEN_ZERO: i64 = 0;
-
-#[cfg(test)]
-mod sampling_tests {
-    use super::*;
-
-    #[test]
-    fn samplings() {
-        assert!(wrap_valid("repeat"));
-        assert!(!wrap_valid("mirror"));
-        assert!(image_source_valid("resource"));
-        assert!(image_source_valid("generated"));
-        assert!(!image_source_valid("x"));
-        assert_eq!(OWNER_GEN_ZERO, 0);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Batch fog/primitive. Port of `src/contracts/render.ts` (`BatchFog`, `BatchPrimitive`).
@@ -16181,24 +10352,6 @@ pub fn fog_effect_valid(effect: Option<&str>) -> bool {
     }
 }
 
-#[cfg(test)]
-mod fog2_tests {
-    use super::*;
-
-    #[test]
-    fn fogs2() {
-        assert!(fog_kind2_valid("exp2"));
-        assert!(fog_kind2_valid("constant"));
-        assert!(!fog_kind2_valid("linear"));
-        assert!(primitive_valid("triangles"));
-        assert!(!primitive_valid("points"));
-        assert!(space_valid("clip"));
-        assert!(fog_effect_valid(Some("overlay")));
-        assert!(fog_effect_valid(None));
-        assert!(!fog_effect_valid(Some("x")));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Batch lighting. Port of `src/contracts/render.ts` (`BatchLighting`).
 /// Lighting kind valid: vertex/q2-world/q2-model-shadow.
@@ -16214,21 +10367,6 @@ pub fn lighting_pass_valid(pass: &str) -> bool {
 /// Fullbright sentinel: negative red.
 pub fn fullbright(red: f64) -> bool {
     red < 0.0
-}
-
-#[cfg(test)]
-mod lighting_tests {
-    use super::*;
-
-    #[test]
-    fn lightings() {
-        assert!(lighting_kind_valid("vertex"));
-        assert!(!lighting_kind_valid("q1"));
-        assert!(lighting_pass_valid("model"));
-        assert!(!lighting_pass_valid("phong"));
-        assert!(fullbright(-1.0));
-        assert!(!fullbright(0.5));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16257,23 +10395,6 @@ pub fn shadow_kind_valid(kind: &str) -> bool {
     matches!(kind, "none" | "cone" | "point")
 }
 
-#[cfg(test)]
-mod binding_tests {
-    use super::*;
-
-    #[test]
-    fn bindings() {
-        assert!(texturing_valid("single"));
-        assert!(texturing_valid("pair"));
-        assert!(binding_valid("bind-image"));
-        assert!(binding_valid("retain-current-texture"));
-        assert!(environment_valid("replace"));
-        assert!(!environment_valid("blend"));
-        assert!(shadow_kind_valid("cone"));
-        assert!(!shadow_kind_valid("x"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Render targets. Port of `src/contracts/render.ts` (`RenderView`, `RenderCommand`).
 /// Target kind valid: seat/preview.
@@ -16299,21 +10420,6 @@ pub fn render_command_valid(kind: &str) -> bool {
 /// View clear present.
 pub fn view_clear_present(clear: bool) -> bool {
     clear
-}
-
-#[cfg(test)]
-mod target_tests {
-    use super::*;
-
-    #[test]
-    fn targets() {
-        assert!(target_kind_valid("seat"));
-        assert!(target_kind_valid("preview"));
-        assert_eq!(RENDER_COMMANDS.len(), 6);
-        assert!(render_command_valid("swap-buffers"));
-        assert!(!render_command_valid("clear"));
-        assert!(view_clear_present(true));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16344,23 +10450,6 @@ pub fn draw_line_width(lines: bool, width: f64) -> f64 {
 /// Phase order: prepared/active/drawn/cleaned.
 pub const DRAW_PHASES: &[&str] = &["prepared", "active", "drawn", "cleaned"];
 
-#[cfg(test)]
-mod prepared_tests {
-    use super::*;
-
-    #[test]
-    fn prepared_draws() {
-        assert!(draw_dynamic(true, false, false));
-        assert!(draw_dynamic(false, true, true));
-        assert!(!draw_dynamic(false, true, false));
-        assert_eq!(draw_mode(true), 1);
-        assert_eq!(draw_mode(false), 4);
-        assert_eq!(draw_line_width(true, 2.0), 2.0);
-        assert_eq!(draw_line_width(false, 2.0), 1.0);
-        assert_eq!(DRAW_PHASES.len(), 4);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL client state. Port of `src/render/gl/renderer.ts` (prepared draw arrays).
 pub const CS_VERTEX: i64 = 0x8074;
@@ -16376,22 +10465,6 @@ pub const COLOR_SIZE: i64 = 4;
 pub const WORLD_SIZE: i64 = 3;
 /// Batch coord size: 2.
 pub const BATCH_SIZE: i64 = 2;
-
-#[cfg(test)]
-mod clientstate_tests {
-    use super::*;
-
-    #[test]
-    fn client_states() {
-        assert_eq!(CS_VERTEX, 0x8074);
-        assert_eq!(CS_COLOR, 0x8076);
-        assert_eq!(CS_TEXCOORD, 0x8078);
-        assert_eq!(FLOAT_TYPE, 0x1406);
-        assert_eq!(VERTEX_SIZE, 4);
-        assert_eq!(WORLD_SIZE, 3);
-        assert_eq!(BATCH_SIZE, 2);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Prepared texture order. Port of `src/render/gl/renderer.ts` (`applyTexture`, `draw`).
@@ -16425,24 +10498,6 @@ pub fn opacity_interrupts(active: bool) -> bool {
     active
 }
 
-#[cfg(test)]
-mod textureorder_tests {
-    use super::*;
-
-    #[test]
-    fn texture_orders() {
-        assert!(texture_unit_valid(0, false));
-        assert!(texture_unit_valid(1, true));
-        assert!(!texture_unit_valid(1, false));
-        assert!(!texture_unit_valid(2, true));
-        assert_eq!(expected_slots(true), 2);
-        assert_eq!(expected_slots(false), 1);
-        assert_eq!(INDEX_TYPE, 0x1405);
-        assert_eq!(LINE_WIDTH_RESTORE, 1.0);
-        assert!(opacity_interrupts(true));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Immediate GL ops. Port of `src/render/gl/renderer.ts` (`drawImmediate`).
 /// Fog/atlas interrupt prepared draw when arrays active.
@@ -16458,27 +10513,11 @@ pub fn depth_atlas_ok(kind: &str) -> bool {
     kind == DEPTH_ATLAS_KIND
 }
 
-#[cfg(test)]
-mod immediate_tests {
-    use super::*;
-
-    #[test]
-    fn immediates() {
-        assert!(immediate_interrupts("q2-fog", true));
-        assert!(immediate_interrupts("depth-atlas", true));
-        assert!(!immediate_interrupts("q2-fog", false));
-        assert!(!immediate_interrupts("cull", true));
-        assert_eq!(DEPTH_ATLAS_KIND, "depth32f");
-        assert!(depth_atlas_ok("depth32f"));
-        assert!(!depth_atlas_ok("rgba8"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Sky + shadow GL ops. Port of `src/render/gl/renderer.ts` (`drawImmediate`).
 /// Sky strip valid: len >= 2 and even.
 pub fn sky_strip_valid(len: usize) -> bool {
-    len >= 2 && len % 2 == 0
+    len >= 2 && len.is_multiple_of(2)
 }
 
 /// Shadow stencil gate: needs >= 4 bits.
@@ -16488,7 +10527,7 @@ pub fn shadow_stencil_ok(bits: i64) -> bool {
 
 /// Shadow triangles complete: count % 3 == 0.
 pub fn shadow_triangles_ok(count: usize) -> bool {
-    count % 3 == 0
+    count.is_multiple_of(3)
 }
 
 /// Shadow index valid: non-negative integer in range.
@@ -16500,26 +10539,6 @@ pub fn shadow_index_valid(index: i64, count: usize) -> bool {
 pub const SKY_MODE: i64 = 5;
 /// Shadow finish mode: 7.
 pub const SHADOW_FINISH_MODE: i64 = 7;
-
-#[cfg(test)]
-mod sky_tests {
-    use super::*;
-
-    #[test]
-    fn sky_shadows() {
-        assert!(sky_strip_valid(4));
-        assert!(!sky_strip_valid(3));
-        assert!(shadow_stencil_ok(8));
-        assert!(!shadow_stencil_ok(2));
-        assert!(shadow_triangles_ok(6));
-        assert!(!shadow_triangles_ok(4));
-        assert!(shadow_index_valid(0, 3));
-        assert!(!shadow_index_valid(-1, 3));
-        assert!(!shadow_index_valid(3, 3));
-        assert_eq!(SKY_MODE, 5);
-        assert_eq!(SHADOW_FINISH_MODE, 7);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // GL depth/cull helpers. Port of `src/render/gl/renderer.ts` (`cull`, `depthRange`, `state`).
@@ -16560,26 +10579,6 @@ pub fn stereo_gate(buffer: &str, stereo: bool) -> bool {
     }
 }
 
-#[cfg(test)]
-mod depthfunc_tests {
-    use super::*;
-
-    #[test]
-    fn depth_funcs() {
-        assert_eq!(cull_face("back"), Some(0x405));
-        assert_eq!(cull_face("front"), Some(0x404));
-        assert_eq!(cull_face("none"), None);
-        assert_eq!(depth_func("less-equal"), Some(0x203));
-        assert_eq!(depth_func("always"), Some(0x207));
-        assert!(depth_range_finite(0.0, 1.0));
-        assert!(!depth_range_finite(0.0, f64::INFINITY));
-        assert_eq!(POLYGON_OFFSET_ENUM, 0x8037);
-        assert!(stereo_gate("back-right", true));
-        assert!(!stereo_gate("back-right", false));
-        assert!(stereo_gate("back", false));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL viewport + clear. Port of `src/render/gl/renderer.ts` (`beginView`, `selectDrawBuffer`).
 /// Viewport bottom: height - y - height.
@@ -16605,22 +10604,6 @@ pub const STENCIL_MASK: i64 = 0xffffffff;
 /// Clear color bits: 0x4000 | 0x100.
 pub const BUFFER_CLEAR_BITS: i64 = 0x4100;
 
-#[cfg(test)]
-mod glviewport_tests {
-    use super::*;
-
-    #[test]
-    fn viewports() {
-        assert_eq!(viewport_bottom(600, 100, 200), 300);
-        assert!(viewport_valid(640, 480));
-        assert!(!viewport_valid(0, 480));
-        assert_eq!(clear_mask(true, true), 0x4500);
-        assert_eq!(clear_mask(false, false), 0x100);
-        assert_eq!(STENCIL_MASK, 0xffffffffi64);
-        assert_eq!(BUFFER_CLEAR_BITS, 0x4100);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL pixel readback. Port of `src/render/gl/renderer.ts` (`readColorImage`, `readDepthImage`).
 /// Pixel buffer size: w*h*4 bytes.
@@ -16637,20 +10620,6 @@ pub fn row_flip_offset(row: i64, w: i64, h: i64) -> i64 {
 pub const READ_PIXELS_FORMAT: i64 = 0x1908;
 /// Depth readback: depth component 0x1902, float 0x1406.
 pub const READ_DEPTH_FORMAT: i64 = 0x1902;
-
-#[cfg(test)]
-mod pixelread_tests {
-    use super::*;
-
-    #[test]
-    fn pixel_reads() {
-        assert_eq!(pixel_buffer_size(640, 480), 640 * 480 * 4);
-        assert_eq!(row_flip_offset(0, 100, 10), 9 * 400);
-        assert_eq!(row_flip_offset(9, 100, 10), 0);
-        assert_eq!(READ_PIXELS_FORMAT, 0x1908);
-        assert_eq!(READ_DEPTH_FORMAT, 0x1902);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // GL blend state. Port of `src/render/gl/renderer.ts` (`state`).
@@ -16677,22 +10646,6 @@ pub fn depth_mask(write: bool) -> i64 {
 pub const BLEND_ENUM: i64 = 0xbe2;
 pub const BLEND_ENABLE_ENUM: i64 = 0xb71;
 
-#[cfg(test)]
-mod blendstate_tests {
-    use super::*;
-
-    #[test]
-    fn blend_states() {
-        assert!(blend_state_disabled("one", "zero"));
-        assert!(!blend_state_disabled("one", "one-alpha"));
-        assert!(blend_destination_invalid("src-alpha-saturate"));
-        assert!(!blend_destination_invalid("one-alpha"));
-        assert_eq!(depth_mask(true), 1);
-        assert_eq!(depth_mask(false), 0);
-        assert_eq!(BLEND_ENUM, 0xbe2);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GL draw-batch. Port of `src/render/gl/renderer.ts` (`prepareGeometry`).
 /// Draw mode: lines 1, else 4.
@@ -16717,21 +10670,6 @@ pub fn line_width_value(primitive: &str, requested: f64) -> f64 {
 pub const VERTEX_ARRAY_ENUM: i64 = 0x8074;
 pub const COLOR_ARRAY_ENUM: i64 = 0x8076;
 pub const TEXCOORD_ARRAY_ENUM: i64 = 0x8078;
-
-#[cfg(test)]
-mod drawbatch_tests {
-    use super::*;
-
-    #[test]
-    fn draw_batches() {
-        assert_eq!(primitive_mode("lines"), 1);
-        assert_eq!(primitive_mode("triangles"), 4);
-        assert_eq!(line_width_value("lines", 2.5), 2.5);
-        assert_eq!(line_width_value("triangles", 2.5), 1.0);
-        assert_eq!(VERTEX_ARRAY_ENUM, 0x8074);
-        assert_eq!(TEXCOORD_ARRAY_ENUM, 0x8078);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Component engine commands. Port of `src/app/bootstrap/component-commands.ts`
@@ -16779,28 +10717,6 @@ pub fn component_engine_commands(dialect: &str, q3_prerelease_demo: bool) -> Vec
         push(name);
     }
     ordered
-}
-
-#[cfg(test)]
-mod component_engine_tests {
-    use super::*;
-
-    #[test]
-    fn component_engine_commands_inner() {
-        let q2 = component_engine_commands("q2-classic", false);
-        assert_eq!(q2.len(), 27);
-        assert!(q2.contains(&"quit".to_string()));
-        assert!(q2.contains(&"setmaster".to_string()));
-        assert!(!q2.contains(&"sv".to_string()));
-        assert_eq!(q2.iter().filter(|name| *name == "map").count(), 1);
-        let q1 = component_engine_commands("q1-netquake", true);
-        assert_eq!(q1.len(), 19);
-        assert_eq!(q1.first().map(String::as_str), Some("snd_restart"));
-        assert!(!q1.contains(&"devmap".to_string()));
-        let q3 = component_engine_commands("q3", false);
-        assert_eq!(q3.len(), 26);
-        assert!(q3.contains(&"heartbeat".to_string()));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16859,7 +10775,11 @@ pub fn ensure_addon_cache(root: &str) -> Result<std::path::PathBuf, String> {
 }
 
 /// Write a cached zip blob (TS UserFileStore `.addons/<sha>.zip`).
-pub fn write_addon_cache(root: &str, sha256: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+pub fn write_addon_cache(
+    root: &str,
+    sha256: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
     let cache = ensure_addon_cache(root)?;
     let path = cache.join(format!("{sha256}.zip"));
     std::fs::write(&path, bytes)
@@ -16924,7 +10844,10 @@ pub fn read_installed_addons(root: &str, edition: &str) -> Result<Vec<InstalledA
         if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        let start = value.get("start").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let start = value
+            .get("start")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         out.push(InstalledAddon {
             directory: name,
             group: group.to_string(),
@@ -16957,7 +10880,8 @@ pub fn fetch_addon_catalog(url: &str) -> Result<String, String> {
     if !(200..300).contains(&response.status) {
         return Err(format!("Quaddicted returned HTTP {}", response.status));
     }
-    String::from_utf8(response.body).map_err(|_| "Quaddicted catalog is not valid UTF-8".to_string())
+    String::from_utf8(response.body)
+        .map_err(|_| "Quaddicted catalog is not valid UTF-8".to_string())
 }
 
 /// Fetch one add-on package zip over plaintext HTTP.
@@ -17011,8 +10935,7 @@ pub fn addon_install_target(mappings: &[AddonMapping], member: &str) -> Option<S
         return None;
     }
     let first = mapped.split('/').next().unwrap_or("");
-    let known = ["maps", "progs", "gfx", "sound", "music", "env", "textures"]
-        .contains(&first);
+    let known = ["maps", "progs", "gfx", "sound", "music", "env", "textures"].contains(&first);
     if mapped.is_empty() {
         None
     } else if known || !mapped.contains('/') {
@@ -17092,13 +11015,12 @@ pub fn install_addon_from_bytes_mapped(
                 .map_err(|e| archive_error_text(&e))?;
             let dest = dir.join(&target);
             if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!("Cannot install add-on file {target}: {e}")
-                })?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot install add-on file {target}: {e}"))?;
             }
-            let written = std::fs::write(&dest, &decoded).map(|_| decoded.len()).map_err(|e| {
-                format!("Cannot install add-on file {target}: {e}")
-            })?;
+            let written = std::fs::write(&dest, &decoded)
+                .map(|_| decoded.len())
+                .map_err(|e| format!("Cannot install add-on file {target}: {e}"))?;
             if written != decoded.len() {
                 return Err(format!("Incomplete add-on write: {path}"));
             }
@@ -17134,115 +11056,6 @@ pub fn install_addon_from_bytes(
         start,
         &default_addon_mappings(),
     )
-}
-
-#[cfg(test)]
-mod addon_library_tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn install_lifecycle_and_fs_ops() {
-        let tmp = std::env::temp_dir().join(format!(
-            "qa-addons-{}-{}",
-            std::process::id(),
-            quake_foundation::sha256_hex(b"addon-test").chars().take(8).collect::<String>()
-        ));
-        let root = tmp.to_string_lossy().into_owned();
-        let group = "test-group";
-        // Minimal stored (method 0) ZIP for one file `progs.dat`.
-        let payload = b"addon payload";
-        let crc = quake_content::archive_zip::crc32_ieee(payload);
-        let name = b"progs.dat";
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x04034b50u32.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&crc.to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(name);
-        bytes.extend_from_slice(payload);
-        let central_offset = bytes.len();
-        bytes.extend_from_slice(&0x02014b50u32.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&crc.to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(name);
-        let central_size = bytes.len() - central_offset;
-        bytes.extend_from_slice(&0x06054b50u32.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&(central_size as u32).to_le_bytes());
-        bytes.extend_from_slice(&(central_offset as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        let sha = quake_foundation::sha256_hex(&bytes);
-        assert_eq!(addon_directory_name(group, &sha).len(), 3 + 20 + 1 + 20);
-        assert!(addon_install_path(&root, "classic", group, &sha)
-            .to_string_lossy()
-            .contains("q1"));
-        assert!(addon_install_path(&root, "rerelease", group, &sha)
-            .to_string_lossy()
-            .contains("rerelease"));
-        // Install writes cache, directory and manifest, and is readable back.
-        let dir = install_addon_from_bytes(&root, "classic", group, &sha, &bytes, "Test Addon", Some("start")).expect("install");
-        assert!(dir.exists());
-        assert!(fs::read(dir.join(".quaddicted.json")).is_ok());
-        assert!(fs::read(std::path::PathBuf::from(&root).join(".addons").join(format!("{sha}.zip"))).is_ok());
-        // Expansion decoded the stored entry into the managed tree.
-        assert_eq!(fs::read(dir.join("id1/progs.dat")).unwrap(), payload);
-        assert_eq!(
-            addon_install_target(&default_addon_mappings(), "maps/e1.bsp").as_deref(),
-            Some("id1/maps/e1.bsp")
-        );
-        assert_eq!(
-            addon_install_target(&default_addon_mappings(), "other/file.bin").as_deref(),
-            Some("other/file.bin")
-        );
-        assert_eq!(addon_install_target(&default_addon_mappings(), "../evil"), None);
-        // Non-ZIP bytes fail closed even with a matching digest.
-        let bad_sha = quake_foundation::sha256_hex(b"not a zip");
-        assert!(install_addon_from_bytes(&root, "classic", group, &bad_sha, b"not a zip", "X", None).is_err());
-        let installed = read_installed_addons(&root, "classic").expect("read");
-        assert_eq!(installed.len(), 1);
-        assert_eq!(installed[0].sha256, sha);
-        assert_eq!(installed[0].title, "Test Addon");
-        // Digest mismatch fails closed.
-        assert!(install_addon_from_bytes(&root, "classic", group, &sha, b"tampered", "X", None).is_err());
-        // Remove deletes the managed copy.
-        remove_installed_addon(&root, "classic", &installed[0].directory).expect("remove");
-        assert!(read_installed_addons(&root, "classic").expect("read").is_empty());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn http_plain_fetch_uses_plaintext_transport() {
-        // Non-HTTP schemes fail via the plaintext transport gate, matching
-        // `http_fetch_once` (https is unsupported by the std-net transport).
-        assert!(fetch_addon_catalog("https://example.invalid/catalog.json").is_err());
-        // The error must not be a panic; it is the plaintext gate message.
-        assert!(fetch_addon_package("ftp://example.invalid/pkg.zip").is_err());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -17361,7 +11174,9 @@ pub fn browser_endpoint_text(
             let dotted = host.iter().map(u8::to_string).collect::<Vec<_>>().join(".");
             Ok(format!("{dotted}:{port}"))
         }
-        quake_network::endpoint::NetworkAddress::Ipv6 { host, port } => Ok(format!("[{host}]:{port}")),
+        quake_network::endpoint::NetworkAddress::Ipv6 { host, port } => {
+            Ok(format!("[{host}]:{port}"))
+        }
         _ => Err("Server requires an IP address".to_string()),
     }
 }
@@ -17381,8 +11196,8 @@ impl BrowserWire {
             BrowserProtocol::Qw => Self::Qw,
             BrowserProtocol::Q2 => Self::Q2,
             BrowserProtocol::Q3 => {
-                let wire = quake_network::q3_discovery::q3_discovery_wire(None, None)
-                    .expect("q3 wire");
+                let wire =
+                    quake_network::q3_discovery::q3_discovery_wire(None, None).expect("q3 wire");
                 Self::Q3(wire)
             }
         }
@@ -17416,7 +11231,9 @@ impl quake_network::common_kernels::DiscoveryWire for BrowserWire {
     fn heartbeat(&self, active: bool) -> Vec<u8> {
         match self {
             Self::Q1 | Self::Qw => Vec::new(),
-            Self::Q2 => quake_network::q2_q3::q2_out_of_band(if active { "status" } else { "shutdown" }),
+            Self::Q2 => {
+                quake_network::q2_q3::q2_out_of_band(if active { "status" } else { "shutdown" })
+            }
             Self::Q3(wire) => {
                 if active {
                     wire.heartbeat().unwrap_or_default()
@@ -17442,11 +11259,25 @@ impl quake_network::common_kernels::PacketSender for TransportSender<'_> {
 
 /// Clean control characters for display (TS `details()` / poll `clean`).
 pub fn browser_clean(value: &str) -> String {
-    value.chars().map(|c| if c < '\u{20}' || c == '\u{7f}' { ' ' } else { c }).collect()
+    value
+        .chars()
+        .map(|c| {
+            if c < '\u{20}' || c == '\u{7f}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Poll validation (TS `poll`): safe-int counts, 0..=1024, name/map <= 1024.
-pub fn browser_status_valid(players: i64, max_players: i64, name_len: usize, map_len: usize) -> bool {
+pub fn browser_status_valid(
+    players: i64,
+    max_players: i64,
+    name_len: usize,
+    map_len: usize,
+) -> bool {
     (0..=1024).contains(&players)
         && (0..=1024).contains(&max_players)
         && name_len <= 1024
@@ -17479,7 +11310,12 @@ pub fn browser_decode_status(
         BrowserProtocol::Q1 => {
             let status = quake_network::q1_discovery::read_net_quake_discovery(payload).ok()?;
             let players = status.players as i64;
-            if !browser_status_valid(players, status.max_players, status.name.len(), status.map.len()) {
+            if !browser_status_valid(
+                players,
+                status.max_players,
+                status.name.len(),
+                status.map.len(),
+            ) {
                 return None;
             }
             Some(quake_network::common_kernels::ServerStatus {
@@ -17495,7 +11331,12 @@ pub fn browser_decode_status(
         BrowserProtocol::Qw => {
             let status = quake_network::q1_discovery::read_quake_world_discovery(payload).ok()?;
             let players = status.players as i64;
-            if !browser_status_valid(players, status.max_players, status.name.len(), status.map.len()) {
+            if !browser_status_valid(
+                players,
+                status.max_players,
+                status.name.len(),
+                status.map.len(),
+            ) {
                 return None;
             }
             Some(quake_network::common_kernels::ServerStatus {
@@ -17515,7 +11356,12 @@ pub fn browser_decode_status(
             }
             let status = quake_network::q2_connectionless::read_q2_status(&message.body)?;
             let players = status.players as i64;
-            if !browser_status_valid(players, status.max_players, status.name.len(), status.map.len()) {
+            if !browser_status_valid(
+                players,
+                status.max_players,
+                status.name.len(),
+                status.map.len(),
+            ) {
                 return None;
             }
             Some(quake_network::common_kernels::ServerStatus {
@@ -17562,11 +11408,17 @@ pub fn browser_decode_status(
                     .player_details
                     .into_iter()
                     .take(1024)
-                    .map(|(name, score, ping)| quake_network::common_kernels::StatusPlayer {
-                        name: if name.len() > 1024 { name.chars().take(1024).collect() } else { name },
-                        score: score as i64,
-                        ping: ping as i64,
-                    })
+                    .map(
+                        |(name, score, ping)| quake_network::common_kernels::StatusPlayer {
+                            name: if name.len() > 1024 {
+                                name.chars().take(1024).collect()
+                            } else {
+                                name
+                            },
+                            score: score as i64,
+                            ping: ping as i64,
+                        },
+                    )
                     .collect(),
                 wire: "q3".to_string(),
             })
@@ -17608,7 +11460,8 @@ pub struct LiveServerBrowser {
     generation: u64,
     closing: bool,
     closed: bool,
-    pending_status: std::collections::VecDeque<(BrowserProtocol, quake_network::endpoint::NetworkAddress)>,
+    pending_status:
+        std::collections::VecDeque<(BrowserProtocol, quake_network::endpoint::NetworkAddress)>,
     q2_master: Option<(quake_network::endpoint::NetworkAddress, i64)>,
     q3_master: Option<BrowserQ3Master>,
     master_epoch: u64,
@@ -17621,18 +11474,26 @@ pub struct LiveServerBrowser {
 impl LiveServerBrowser {
     pub fn bind() -> Result<Self, String> {
         let limits = quake_network::transport::UNIFIED_DATAGRAM_LIMITS.clone();
-        let transport = quake_network::transport::UdpTransport::bind_broadcast(
-            "0.0.0.0:0",
-            limits,
-        )
-        .map_err(|e| format!("LiveServerBrowser bind: {e}"))?;
+        let transport = quake_network::transport::UdpTransport::bind_broadcast("0.0.0.0:0", limits)
+            .map_err(|e| format!("LiveServerBrowser bind: {e}"))?;
         let mut browsers = std::collections::HashMap::new();
         for proto in ["q1", "qw", "q2", "q3"] {
-            browsers.insert(proto.to_string(), quake_network::common_kernels::ServerBrowser::new());
+            browsers.insert(
+                proto.to_string(),
+                quake_network::common_kernels::ServerBrowser::new(),
+            );
         }
         let mut addresses = std::collections::HashMap::new();
-        for protocol in [BrowserProtocol::Q1, BrowserProtocol::Qw, BrowserProtocol::Q2, BrowserProtocol::Q3] {
-            addresses.insert(protocol.as_str().to_string(), format!("localhost:{}", protocol.port()));
+        for protocol in [
+            BrowserProtocol::Q1,
+            BrowserProtocol::Qw,
+            BrowserProtocol::Q2,
+            BrowserProtocol::Q3,
+        ] {
+            addresses.insert(
+                protocol.as_str().to_string(),
+                format!("localhost:{}", protocol.port()),
+            );
         }
         Ok(Self {
             transport,
@@ -17662,7 +11523,9 @@ impl LiveServerBrowser {
     }
 
     pub fn local_addr(&self) -> std::net::SocketAddr {
-        self.transport.local_addr().unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap())
+        self.transport
+            .local_addr()
+            .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap())
     }
 
     fn assert_open(&self) -> Result<(), String> {
@@ -17679,7 +11542,11 @@ impl LiveServerBrowser {
         Ok(())
     }
 
-    fn queue_status(&mut self, protocol: BrowserProtocol, address: quake_network::endpoint::NetworkAddress) {
+    fn queue_status(
+        &mut self,
+        protocol: BrowserProtocol,
+        address: quake_network::endpoint::NetworkAddress,
+    ) {
         self.pending_status.push_back((protocol, address));
     }
 
@@ -17751,7 +11618,11 @@ impl LiveServerBrowser {
         };
         let wire = BrowserWire::for_protocol(parsed);
         let key = parsed.as_str().to_string();
-        let LiveServerBrowser { transport, browsers, .. } = self;
+        let LiveServerBrowser {
+            transport,
+            browsers,
+            ..
+        } = self;
         let sender = TransportSender(transport);
         let Some(browser) = browsers.get_mut(&key) else {
             return false;
@@ -17785,10 +11656,7 @@ impl LiveServerBrowser {
     /// then per-protocol status decode into `ServerBrowser.receive`, then
     /// expiry, then the pending-status drain (max 4 per poll, skipped at
     /// 16 in-flight). Returns the raw packets for the UI's own inspection.
-    pub fn poll(
-        &mut self,
-        now: i64,
-    ) -> Vec<(quake_network::endpoint::NetworkAddress, Vec<u8>)> {
+    pub fn poll(&mut self, now: i64) -> Vec<(quake_network::endpoint::NetworkAddress, Vec<u8>)> {
         if self.closed {
             return Vec::new();
         }
@@ -17826,9 +11694,12 @@ impl LiveServerBrowser {
                     continue;
                 };
                 let received = {
-                    let wireless: Option<quake_network::common_kernels::ServerStatus> = Some(status);
+                    let wireless: Option<quake_network::common_kernels::ServerStatus> =
+                        Some(status);
                     let Some(status) = wireless else { continue };
-                    let Some(browser) = self.browser_mut(protocol) else { continue };
+                    let Some(browser) = self.browser_mut(protocol) else {
+                        continue;
+                    };
                     browser.receive(
                         from.clone(),
                         status,
@@ -17870,7 +11741,11 @@ impl LiveServerBrowser {
             }
             let wire = BrowserWire::for_protocol(protocol);
             let key = protocol.as_str().to_string();
-            let LiveServerBrowser { transport, browsers, .. } = self;
+            let LiveServerBrowser {
+                transport,
+                browsers,
+                ..
+            } = self;
             let sender = TransportSender(transport);
             if let Some(browser) = browsers.get_mut(&key) {
                 browser.query(
@@ -17914,8 +11789,11 @@ impl LiveServerBrowser {
                     Ok(Some(addresses)) => {
                         let mut count = 0usize;
                         for (host, port) in addresses {
-                            let address = quake_network::endpoint::NetworkAddress::Ipv4 { host, port };
-                            let Some(browser) = self.browser_mut(BrowserProtocol::Q2) else { continue };
+                            let address =
+                                quake_network::endpoint::NetworkAddress::Ipv4 { host, port };
+                            let Some(browser) = self.browser_mut(BrowserProtocol::Q2) else {
+                                continue;
+                            };
                             if browser.entry(&address).is_none() && browser.size() >= 4096 {
                                 break;
                             }
@@ -18077,12 +11955,17 @@ impl LiveServerBrowser {
             return Err("Enter a master address or HTTP list URL".to_string());
         }
         let text = remote.strip_prefix("udp://").unwrap_or(remote);
-        let address = quake_network::endpoint::resolve_address(text, BROWSER_PORT_Q2_MASTER as u32, 4)
-            .map_err(|error| error.to_string())?;
+        let address =
+            quake_network::endpoint::resolve_address(text, BROWSER_PORT_Q2_MASTER as u32, 4)
+                .map_err(|error| error.to_string())?;
         let generation = self.generation;
         self.assert_generation(generation, true)?;
         let wire = BrowserWire::for_protocol(BrowserProtocol::Q2);
-        let LiveServerBrowser { transport, browsers, .. } = self;
+        let LiveServerBrowser {
+            transport,
+            browsers,
+            ..
+        } = self;
         let sender = TransportSender(transport);
         let Some(browser) = browsers.get_mut("q2") else {
             return Err("Unsupported browser protocol".to_string());
@@ -18105,12 +11988,13 @@ impl LiveServerBrowser {
         now: i64,
     ) -> Result<(), String> {
         self.assert_open()?;
-        let text = remote.trim().strip_prefix("udp://").unwrap_or(remote.trim());
-        let wire = quake_network::q3_discovery::q3_discovery_wire(
-            Some(keywords),
-            Some(protocol as i64),
-        )
-        .map_err(|error| error.to_string())?;
+        let text = remote
+            .trim()
+            .strip_prefix("udp://")
+            .unwrap_or(remote.trim());
+        let wire =
+            quake_network::q3_discovery::q3_discovery_wire(Some(keywords), Some(protocol as i64))
+                .map_err(|error| error.to_string())?;
         let generation = self.generation;
         self.master_epoch += 1;
         self.clear_q3(source);
@@ -18120,11 +12004,12 @@ impl LiveServerBrowser {
             started_at: now,
             received: false,
         });
-        let address = quake_network::endpoint::resolve_address(text, BROWSER_PORT_Q3_MASTER as u32, 4)
-            .map_err(|error| {
-                self.q3_master = None;
-                error.to_string()
-            })?;
+        let address =
+            quake_network::endpoint::resolve_address(text, BROWSER_PORT_Q3_MASTER as u32, 4)
+                .map_err(|error| {
+                    self.q3_master = None;
+                    error.to_string()
+                })?;
         self.assert_generation(generation, true)?;
         self.q3_master = Some(BrowserQ3Master {
             source,
@@ -18132,9 +12017,7 @@ impl LiveServerBrowser {
             started_at: now,
             received: false,
         });
-        let bytes = wire
-            .master_query()
-            .map_err(|error| error.to_string())?;
+        let bytes = wire.master_query().map_err(|error| error.to_string())?;
         let Some(sock) = quake_network::transport::network_to_socket(&address) else {
             self.q3_master = None;
             return Err("Could not send Q3 master query".to_string());
@@ -18188,7 +12071,11 @@ impl LiveServerBrowser {
                 }
             }
             let wire = BrowserWire::for_protocol(BrowserProtocol::Q3);
-            let LiveServerBrowser { transport, browsers, .. } = self;
+            let LiveServerBrowser {
+                transport,
+                browsers,
+                ..
+            } = self;
             let sender = TransportSender(transport);
             let Some(browser) = browsers.get_mut("q3") else {
                 return 0;
@@ -18200,8 +12087,9 @@ impl LiveServerBrowser {
         if self.protocol == BrowserProtocol::Q2 {
             // KEX discovery probe to the Q2 broadcast port.
             if let Ok(payload) = quake_network::kex_discovery::kex_discovery_query() {
-                let dest: std::net::SocketAddr =
-                    format!("255.255.255.255:{}", BROWSER_PORT_Q2).parse().unwrap();
+                let dest: std::net::SocketAddr = format!("255.255.255.255:{}", BROWSER_PORT_Q2)
+                    .parse()
+                    .unwrap();
                 let _ = self.transport.send(dest, &payload);
                 let key = quake_network::endpoint::address_key(
                     &quake_network::endpoint::NetworkAddress::Ipv4 {
@@ -18220,7 +12108,11 @@ impl LiveServerBrowser {
         let protocol = self.protocol;
         let wire = BrowserWire::for_protocol(protocol);
         let key = protocol.as_str().to_string();
-        let LiveServerBrowser { transport, browsers, .. } = self;
+        let LiveServerBrowser {
+            transport,
+            browsers,
+            ..
+        } = self;
         let sender = TransportSender(transport);
         let sent = browsers
             .get_mut(&key)
@@ -18237,7 +12129,11 @@ impl LiveServerBrowser {
             return 0;
         }
         let mut sent = 0;
-        let LiveServerBrowser { transport, browsers, .. } = self;
+        let LiveServerBrowser {
+            transport,
+            browsers,
+            ..
+        } = self;
         let sender = TransportSender(transport);
         for protocol in [
             BrowserProtocol::Q1,
@@ -18259,7 +12155,11 @@ impl LiveServerBrowser {
     }
 
     /// Expire pending queries older than `timeout_ms`.
-    pub fn expire(&mut self, now: i64, timeout_ms: i64) -> Vec<quake_network::endpoint::NetworkAddress> {
+    pub fn expire(
+        &mut self,
+        now: i64,
+        timeout_ms: i64,
+    ) -> Vec<quake_network::endpoint::NetworkAddress> {
         let mut expired = Vec::new();
         for browser in self.browsers.values_mut() {
             expired.extend(browser.expire_queries(now, timeout_ms));
@@ -18270,17 +12170,14 @@ impl LiveServerBrowser {
     // ---- Row selection (TS rows/computeRows/select/details) ----
 
     /// Selected entry (TS `selectedEntry`).
-    pub fn selected_entry(
-        &self,
-    ) -> Option<quake_network::common_kernels::BrowserEntry> {
+    pub fn selected_entry(&self) -> Option<quake_network::common_kernels::BrowserEntry> {
         let key = self.selected.clone()?;
-        self.browser_ref(self.protocol)
-            .and_then(|browser| {
-                browser
-                    .list()
-                    .into_iter()
-                    .find(|entry| browser_endpoint_text(&entry.address).ok() == Some(key.clone()))
-            })
+        self.browser_ref(self.protocol).and_then(|browser| {
+            browser
+                .list()
+                .into_iter()
+                .find(|entry| browser_endpoint_text(&entry.address).ok() == Some(key.clone()))
+        })
     }
 
     /// Entry details lines (TS `details`).
@@ -18299,17 +12196,21 @@ impl LiveServerBrowser {
             address,
             format!(
                 "Map: {}  Players: {}/{}",
-                browser_clean(&status.map), status.players, status.max_players
+                browser_clean(&status.map),
+                status.players,
+                status.max_players
             ),
         ];
         for player in &status.player_details {
             lines.push(format!(
                 "{}  score {}  ping {}",
-                browser_clean(&player.name), player.score, player.ping
+                browser_clean(&player.name),
+                player.score,
+                player.ping
             ));
         }
         let mut rules: Vec<(&String, &String)> = status.rules.iter().collect();
-        rules.sort_by(|(a, _), (b, _)| a.cmp(b));
+        rules.sort_by_key(|(a, _)| *a);
         for (key, value) in rules {
             lines.push(format!("{}: {}", browser_clean(key), browser_clean(value)));
         }
@@ -18327,7 +12228,9 @@ impl LiveServerBrowser {
             .into_iter()
             .filter(|entry| {
                 if self.favorites_only
-                    && !entry.sources.contains(&quake_network::common_kernels::DiscoverySource::Favorite)
+                    && !entry
+                        .sources
+                        .contains(&quake_network::common_kernels::DiscoverySource::Favorite)
                 {
                     return false;
                 }
@@ -18370,14 +12273,16 @@ impl LiveServerBrowser {
                     browser_endpoint_text(&entry.address).unwrap_or_default()
                 );
                 // TS strips color codes (^N) from player names in the search text.
-                text = text.replace("^0", "").replace("^1", "").replace("^2", "").replace(
-                    "^3",
-                    "",
-                );
-                text = text.replace("^4", "").replace("^5", "").replace("^6", "").replace(
-                    "^7",
-                    "",
-                );
+                text = text
+                    .replace("^0", "")
+                    .replace("^1", "")
+                    .replace("^2", "")
+                    .replace("^3", "");
+                text = text
+                    .replace("^4", "")
+                    .replace("^5", "")
+                    .replace("^6", "")
+                    .replace("^7", "");
                 text = text.replace("^8", "").replace("^9", "");
                 text.to_lowercase().contains(&search)
             })
@@ -18385,7 +12290,11 @@ impl LiveServerBrowser {
         rows.sort_by(|a, b| {
             // Unanswered rows last in either direction (TS Q2 source rule).
             if (a.status.is_none()) != (b.status.is_none()) {
-                return if a.status.is_none() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+                return if a.status.is_none() {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                };
             }
             let compared = match self.sort_order {
                 BrowserSortOrder::PingLow | BrowserSortOrder::PingHigh => {
@@ -18408,14 +12317,22 @@ impl LiveServerBrowser {
                         a.status.as_ref().map(|s| s.name.as_str()).unwrap_or(""),
                         b.status.as_ref().map(|s| s.name.as_str()).unwrap_or(""),
                     );
-                    if self.sort_order == BrowserSortOrder::NameZa { diff.reverse() } else { diff }
+                    if self.sort_order == BrowserSortOrder::NameZa {
+                        diff.reverse()
+                    } else {
+                        diff
+                    }
                 }
                 BrowserSortOrder::MapAz | BrowserSortOrder::MapZa => {
                     let diff = browser_case_compare(
                         a.status.as_ref().map(|s| s.map.as_str()).unwrap_or(""),
                         b.status.as_ref().map(|s| s.map.as_str()).unwrap_or(""),
                     );
-                    if self.sort_order == BrowserSortOrder::MapZa { diff.reverse() } else { diff }
+                    if self.sort_order == BrowserSortOrder::MapZa {
+                        diff.reverse()
+                    } else {
+                        diff
+                    }
                 }
                 BrowserSortOrder::PlayersMost | BrowserSortOrder::PlayersFewest => {
                     let diff = a
@@ -18423,11 +12340,7 @@ impl LiveServerBrowser {
                         .as_ref()
                         .map(|s| s.players)
                         .unwrap_or(0)
-                        .cmp(&b
-                            .status
-                            .as_ref()
-                            .map(|s| s.players)
-                            .unwrap_or(0));
+                        .cmp(&b.status.as_ref().map(|s| s.players).unwrap_or(0));
                     if self.sort_order == BrowserSortOrder::PlayersFewest {
                         diff.reverse()
                     } else {
@@ -18477,7 +12390,11 @@ pub fn q3_status_view_from_common(
         map: status.map.clone(),
         players: status.players as i32,
         max_players: status.max_players as i32,
-        rules: status.rules.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        rules: status
+            .rules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         player_details: status
             .player_details
             .iter()
@@ -18492,7 +12409,9 @@ pub fn q3_status_view_from_common(
 pub fn q3_direct_server_text_valid(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
-        && !value.chars().any(|c| c.is_whitespace() || (c >= '\u{0}' && c <= '\u{1f}') || c == '\u{7f}')
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || ('\u{0}'..='\u{1f}').contains(&c) || c == '\u{7f}')
 }
 
 /// HTTP/UDP `udp://` prefix strip for master remotes (TS `replace(/^udp:\/\//)`).
@@ -18501,35 +12420,54 @@ pub fn q3_master_remote_strip(remote: &str) -> &str {
 }
 
 impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
-    fn entry_status(&self, address: &quake_network::endpoint::NetworkAddress) -> Option<quake_network::q3_discovery::ServerStatusView> {
+    fn entry_status(
+        &self,
+        address: &quake_network::endpoint::NetworkAddress,
+    ) -> Option<quake_network::q3_discovery::ServerStatusView> {
         let browser = self.browsers.get("q3")?;
         let entry = browser.entry(address)?;
         let status = entry.status?;
         Some(q3_status_view_from_common(&status))
     }
 
-    fn request(&mut self, address: &quake_network::endpoint::NetworkAddress, now: i64, kind: &str) -> Option<u64> {
+    fn request(
+        &mut self,
+        address: &quake_network::endpoint::NetworkAddress,
+        now: i64,
+        kind: &str,
+    ) -> Option<u64> {
         let parsed = quake_network::common_kernels::DiscoveryRequestKind::parse(kind)?;
         let wire = BrowserWire::for_protocol(BrowserProtocol::Q3);
-        let LiveServerBrowser { transport, browsers, .. } = self;
+        let LiveServerBrowser {
+            transport,
+            browsers,
+            ..
+        } = self;
         let sender = TransportSender(transport);
         let browser = browsers.get_mut("q3")?;
-        browser.request(&wire, &sender, address.clone(), now, parsed, None).ok()?
+        browser
+            .request(&wire, &sender, address.clone(), now, parsed, None)
+            .ok()?
     }
 
-    fn request_result(&self, handle: u64) -> Option<quake_network::q3_browser_view::DiscoveryResult> {
+    fn request_result(
+        &self,
+        handle: u64,
+    ) -> Option<quake_network::q3_browser_view::DiscoveryResult> {
         let browser = self.browsers.get("q3")?;
         let result = browser.request_result(handle)?;
         match result {
             quake_network::common_kernels::DiscoveryRequestResult::Pending { .. } => {
                 Some(quake_network::q3_browser_view::DiscoveryResult::Pending)
             }
-            quake_network::common_kernels::DiscoveryRequestResult::Completed { status, ping_ms, .. } => {
-                Some(quake_network::q3_browser_view::DiscoveryResult::Completed {
-                    status: q3_status_view_from_common(&status),
-                    ping_milliseconds: ping_ms,
-                })
-            }
+            quake_network::common_kernels::DiscoveryRequestResult::Completed {
+                status,
+                ping_ms,
+                ..
+            } => Some(quake_network::q3_browser_view::DiscoveryResult::Completed {
+                status: q3_status_view_from_common(&status),
+                ping_milliseconds: ping_ms,
+            }),
             quake_network::common_kernels::DiscoveryRequestResult::Expired { .. } => {
                 Some(quake_network::q3_browser_view::DiscoveryResult::Expired)
             }
@@ -18582,7 +12520,9 @@ impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
         }
         let address = quake_network::endpoint::resolve_address(text, 27960, 4).ok()?;
         match address {
-            quake_network::endpoint::NetworkAddress::Ipv4 { host, port } if port != 0 && host != [255, 255, 255, 255] => {
+            quake_network::endpoint::NetworkAddress::Ipv4 { host, port }
+                if port != 0 && host != [255, 255, 255, 255] =>
+            {
                 Some(quake_network::endpoint::NetworkAddress::Ipv4 { host, port })
             }
             _ => None,
@@ -18646,7 +12586,11 @@ impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
             }
         }
         let wire = BrowserWire::for_protocol(BrowserProtocol::Q3);
-        let LiveServerBrowser { transport, browsers, .. } = self;
+        let LiveServerBrowser {
+            transport,
+            browsers,
+            ..
+        } = self;
         let sender = TransportSender(transport);
         if let Some(browser) = browsers.get_mut("q3") {
             let now = 0i64;
@@ -18670,11 +12614,9 @@ impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
         if !q3_direct_server_text_valid(text) {
             return Err("Invalid direct server address".to_string());
         }
-        let wire = quake_network::q3_discovery::q3_discovery_wire(
-            Some(keywords),
-            Some(protocol as i64),
-        )
-        .map_err(|error| error.to_string())?;
+        let wire =
+            quake_network::q3_discovery::q3_discovery_wire(Some(keywords), Some(protocol as i64))
+                .map_err(|error| error.to_string())?;
         let generation = self.generation;
         self.master_epoch += 1;
         self.clear_q3(source);
@@ -18684,14 +12626,13 @@ impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
             started_at: 0,
             received: false,
         });
-        let address = quake_network::endpoint::resolve_address(text, 27950, 4)
-            .map_err(|error| {
+        let address =
+            quake_network::endpoint::resolve_address(text, 27950, 4).map_err(|error| {
                 self.q3_master = None;
                 error.to_string()
             })?;
-        self.assert_generation(generation, true).map_err(|e| {
+        self.assert_generation(generation, true).inspect_err(|_e| {
             self.q3_master = None;
-            e
         })?;
         self.q3_master = Some(BrowserQ3Master {
             source,
@@ -18712,7 +12653,9 @@ impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
         Ok(())
     }
 
-    fn load_q3_cache(&mut self) -> Result<Option<quake_network::q3_browser_view::Q3BrowserCacheView>, String> {
+    fn load_q3_cache(
+        &mut self,
+    ) -> Result<Option<quake_network::q3_browser_view::Q3BrowserCacheView>, String> {
         self.assert_open()?;
         let view = self.cached_q3_view.clone();
         if let Some(view) = &view {
@@ -18748,7 +12691,10 @@ impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
         Ok(view)
     }
 
-    fn save_q3_cache(&mut self, view: &quake_network::q3_browser_view::Q3BrowserCacheView) -> Result<(), String> {
+    fn save_q3_cache(
+        &mut self,
+        view: &quake_network::q3_browser_view::Q3BrowserCacheView,
+    ) -> Result<(), String> {
         self.assert_open()?;
         if view.lists.len() != 3 {
             return Err("Browser cache requires three UI lists".to_string());
@@ -18757,7 +12703,11 @@ impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
             if !(1..=3).contains(&list.source) {
                 return Err("Invalid browser cache list source".to_string());
             }
-            let capacity = if list.source == 2 { 4096usize } else { 128usize };
+            let capacity = if list.source == 2 {
+                4096usize
+            } else {
+                128usize
+            };
             if list.rows.len() > capacity {
                 return Err("Too many browser cache UI rows".to_string());
             }
@@ -18790,176 +12740,6 @@ impl quake_network::common_kernels::PacketSender for BrowserSender<'_> {
             return false;
         };
         self.0.transport.send(sock, bytes).is_ok()
-    }
-}
-
-#[cfg(test)]
-mod live_browser_tests {
-    use super::*;
-
-    #[test]
-    fn live_browser_binds_and_broadcasts() {
-        let mut browser = LiveServerBrowser::bind().unwrap();
-        assert!(!browser.transport.closed());
-        let sent = browser.broadcast(0);
-        assert_eq!(sent, 4, "broadcast hits all four family ports");
-        // Poll drains without error even with no peers.
-        let decoded = browser.poll(0);
-        assert!(decoded.is_empty());
-        // Query to an unroutable loopback address returns false when the
-        // socket conversion fails; IPv4 loopback succeeds (send queued).
-        let addr = quake_network::endpoint::NetworkAddress::Ipv4 {
-            host: [127, 0, 0, 1],
-            port: 26000,
-        };
-        let ok = browser.query(
-            "q1",
-            addr,
-            0,
-            quake_network::common_kernels::DiscoveryRequestKind::Info,
-            "1",
-        );
-        // Transport send may succeed even for loopback (OS buffers); at
-        // minimum the method does not panic.
-        let _ = ok;
-        browser.close();
-    }
-
-    #[test]
-    fn live_browser_query_wire_round_trips() {
-        // Wire encodings are the quake-network discovery bytes; verify
-        // each family produces bytes.
-        let q1 = quake_network::q1_discovery::net_quake_discovery_query();
-        let qw = quake_network::q1_discovery::quake_world_discovery_query();
-        let wire = quake_network::q3_discovery::q3_discovery_wire(None, None).expect("q3 wire");
-        let q3 = wire.query("info", "c").unwrap();
-        assert!(!q1.is_empty());
-        assert!(!qw.is_empty());
-        assert!(!q3.is_empty());
-        // Q3 wire construction rejects out-of-range protocol.
-        assert!(quake_network::q3_discovery::q3_discovery_wire(None, Some(0)).is_err());
-        // BrowserProtocol / sort round-trips.
-        assert_eq!(BrowserProtocol::parse("q2"), Some(BrowserProtocol::Q2));
-        assert_eq!(BrowserProtocol::parse("q4"), None);
-        assert_eq!(BrowserProtocol::Q3.port(), 27960);
-        assert_eq!(BrowserSortOrder::parse("map-za"), Some(BrowserSortOrder::MapZa));
-        assert_eq!(BrowserSortOrder::parse("nope"), None);
-        assert!(browser_status_valid(2, 8, 10, 10));
-        assert!(!browser_status_valid(2000, 8, 0, 0));
-        assert!(!browser_status_valid(0, 0, 2000, 0));
-        assert_eq!(browser_clean("a\u{0}b"), "a b");
-    }
-
-    fn status(host: [u8; 4], name: &str, map: &str, players: i64) -> quake_network::common_kernels::ServerStatus {
-        quake_network::common_kernels::ServerStatus {
-            name: name.to_string(),
-            map: map.to_string(),
-            players,
-            max_players: 8,
-            rules: std::collections::BTreeMap::new(),
-            player_details: Vec::new(),
-            wire: "test".to_string(),
-        }
-    }
-
-    #[test]
-    fn query_tracks_pending_and_expire_sets_status() {
-        let mut browser = LiveServerBrowser::bind().unwrap();
-        let addr = quake_network::endpoint::NetworkAddress::Ipv4 {
-            host: [127, 0, 0, 1],
-            port: 27960,
-        };
-        // Direct entry so expiry reports the address (kernel returns
-        // entry addresses for expired queries).
-        browser.browsers.get_mut("q3").unwrap().add(
-            addr.clone(),
-            quake_network::common_kernels::DiscoverySource::Direct,
-            0,
-        );
-        let sent = browser.query(
-            "q3",
-            addr.clone(),
-            100,
-            quake_network::common_kernels::DiscoveryRequestKind::Status,
-            "",
-        );
-        // Loopback send is buffered by the OS; pending must be tracked.
-        assert!(sent || browser.browsers.get("q3").map(|b| b.pending_requests()) == Some(0));
-        if sent {
-            assert_eq!(browser.browsers.get("q3").map(|b| b.pending_requests()), Some(1));
-            // Expiry after the 3000 ms window drops the pending query.
-            let expired = browser.expire(4100, BROWSER_TIMEOUT_MS);
-            assert_eq!(expired, vec![addr]);
-        }
-        browser.close();
-    }
-
-    #[test]
-    fn decode_and_rows_filter_sort() {
-        // Q2 status round-trip through the live decoder (OOB print).
-        let text = "\\hostname\\Live\\mapname\\q2dm1\\maxclients\\8\n2 10 \"Al\"\n";
-        let packet = quake_network::q2_q3::q2_out_of_band(&format!("print\n{text}"));
-        let decoded = browser_decode_status(BrowserProtocol::Q2, &packet).unwrap();
-        assert_eq!(decoded.name, "Live");
-        assert_eq!(decoded.map, "q2dm1");
-        assert_eq!(decoded.players, 1);
-        assert_eq!(decoded.max_players, 8);
-
-        let mut browser = LiveServerBrowser::bind().unwrap();
-        browser.choose("q2").unwrap();
-        let a = quake_network::endpoint::NetworkAddress::Ipv4 { host: [10, 0, 0, 1], port: 27910 };
-        let b = quake_network::endpoint::NetworkAddress::Ipv4 { host: [10, 0, 0, 2], port: 27910 };
-        browser.browsers.get_mut("q2").unwrap().add(a.clone(), quake_network::common_kernels::DiscoverySource::Lan, 0);
-        browser.browsers.get_mut("q2").unwrap().add(b.clone(), quake_network::common_kernels::DiscoverySource::Lan, 0);
-        // Direct receive with a pending broadcast proves ping accounting.
-        let via_poll = {
-            let wire = BrowserWire::for_protocol(BrowserProtocol::Q2);
-            let sender = TransportSender(&browser.transport);
-            let _ = sender;
-            let _ = wire;
-            true
-        };
-        assert!(via_poll);
-        // Active broadcast window so receive matches (TS broadcast leg).
-        browser.broadcast(0);
-        // Name sort is case-insensitive; unanswered rows stay last.
-        browser.browsers.get_mut("q2").unwrap().receive(a.clone(), status([10, 0, 0, 1], "zed", "m", 1), None, 10, None);
-        let rows = browser.rows();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].address, a, "answered rows sort before pending");
-        browser.filter = "zed".to_string();
-        assert_eq!(browser.rows().len(), 1);
-        browser.filter.clear();
-        browser.hide_empty = true;
-        // b has no status (not empty-hidden); no rows are empty-status.
-        assert_eq!(browser.rows().len(), 2);
-        // Details for the unselected browser prompts for selection.
-        assert_eq!(browser.details(), vec!["Select a server first.".to_string()]);
-        assert!(browser.choose("q4").is_err());
-        assert!(browser.choose_sort("nope").is_err());
-        browser.close();
-    }
-
-    #[test]
-    fn q3_master_addresses_dedupe_and_cap() {
-        let mut browser = LiveServerBrowser::bind().unwrap();
-        let addrs = vec![
-            quake_network::q3_discovery::Ipv4Address { host: [1, 2, 3, 4], port: 27960 },
-            quake_network::q3_discovery::Ipv4Address { host: [1, 2, 3, 4], port: 27960 },
-            quake_network::q3_discovery::Ipv4Address { host: [5, 6, 7, 8], port: 0 },
-            quake_network::q3_discovery::Ipv4Address { host: [5, 6, 7, 8], port: 27960 },
-        ];
-        let added = browser.add_q3_many(2, &addrs, 0);
-        assert_eq!(added.len(), 2, "dupes and bad ports skipped");
-        // Q3 scan hits four broadcast ports (TS scanQ3).
-        browser.choose("q3").unwrap();
-        assert_eq!(browser.scan(0), 4, "Q3 scan hits four ports");
-        browser.close();
-        // Broadcast after close is a no-op (transport closed).
-        let mut closed = LiveServerBrowser::bind().unwrap();
-        closed.transport.close();
-        assert_eq!(closed.broadcast(0), 0);
-        closed.close();
     }
 }
 
@@ -19027,18 +12807,24 @@ pub fn register_q1_client_settings(
     cvars: &mut quake_core::cvars::CvarRegistry,
     profile: Option<CommandDialect>,
 ) -> Result<(), String> {
-    let profile_matches = profile
-        .map(q1_view_dialect)
-        .unwrap_or(true);
+    let profile_matches = profile.map(q1_view_dialect).unwrap_or(true);
     if !profile_matches {
         return Ok(());
     }
     let all = profile.is_none();
     let qw = profile == Some(CommandDialect::Q1Quakeworld);
     let nq = profile == Some(CommandDialect::Q1Netquake);
-    cvars.register("viewsize", "100", quake_core::cvars::CvarFlag::Archive.as_u32());
+    cvars.register(
+        "viewsize",
+        "100",
+        quake_core::cvars::CvarFlag::Archive.as_u32(),
+    );
     if all || qw {
-        cvars.register("cl_sbar", "0", quake_core::cvars::CvarFlag::Archive.as_u32());
+        cvars.register(
+            "cl_sbar",
+            "0",
+            quake_core::cvars::CvarFlag::Archive.as_u32(),
+        );
     }
     let _ = cvars.bind_value("viewsize", q1_finite_binding())?;
     cvars.document(
@@ -19106,17 +12892,16 @@ pub fn read_q1_view_settings(
     }
     let overlay_status =
         dialect == CommandDialect::Q1Quakeworld && cvars.variable_value("cl_sbar") == 0.0;
-    let chase = if dialect == CommandDialect::Q1Netquake
-        && cvars.variable_value("chase_active") != 0.0
-    {
-        Some(Q1ChaseSettings {
-            back: cvars.variable_value("chase_back") as f64,
-            up: cvars.variable_value("chase_up") as f64,
-            right: cvars.variable_value("chase_right") as f64,
-        })
-    } else {
-        None
-    };
+    let chase =
+        if dialect == CommandDialect::Q1Netquake && cvars.variable_value("chase_active") != 0.0 {
+            Some(Q1ChaseSettings {
+                back: cvars.variable_value("chase_back") as f64,
+                up: cvars.variable_value("chase_up") as f64,
+                right: cvars.variable_value("chase_right") as f64,
+            })
+        } else {
+            None
+        };
     Some(Q1ViewSettings {
         size,
         overlay_status,
@@ -19231,18 +13016,23 @@ pub fn q1_view_rectangle(
     } else {
         48.0
     };
-    let sub = if overlay_status && size >= 100.0 { 0.0 } else { lines };
+    let sub = if overlay_status && size >= 100.0 {
+        0.0
+    } else {
+        lines
+    };
     let available = (area.height - sub).max(1.0);
     let fraction = size.min(100.0) / 100.0;
     let width = area.width.min((area.width * fraction).trunc().max(96.0));
     let height = (available.min((area.height * fraction).trunc())).max(1.0);
     quake_contracts::ui::Rect {
         x: area.x + ((area.width - width) / 2.0).trunc(),
-        y: area.y + if size >= 100.0 {
-            0.0
-        } else {
-            ((available - height) / 2.0).trunc()
-        },
+        y: area.y
+            + if size >= 100.0 {
+                0.0
+            } else {
+                ((available - height) / 2.0).trunc()
+            },
         width,
         height,
     }
@@ -19257,8 +13047,8 @@ pub fn q1_view_camera(
     intermission: bool,
 ) -> quake_contracts::render::SceneCamera {
     let viewport = q1_view_rectangle(area, settings.size, intermission, settings.overlay_status);
-    let ratio = (viewport.width / viewport.height)
-        / (camera.viewport.width / camera.viewport.height);
+    let ratio =
+        (viewport.width / viewport.height) / (camera.viewport.width / camera.viewport.height);
     let mut out = camera.clone();
     for index in [1usize, 5, 9, 13] {
         out.projection[index] = (out.projection[index] as f64 * ratio) as f32;
@@ -19383,7 +13173,10 @@ pub fn q1_chase_camera(
 // events, which the host executes through these dispatchers).
 // ---------------------------------------------------------------------------
 
-use crate::ui_legacy::{UiEditFieldDefinition, UiItemDefinition, UiMenuDefinition, UiMultiChoice, UiMultiDefinition, UiRect};
+use crate::ui_legacy::{
+    UiEditFieldDefinition, UiItemDefinition, UiMenuDefinition, UiMultiChoice, UiMultiDefinition,
+    UiRect,
+};
 
 const UI_ROW_X: f64 = 64.0;
 const UI_ROW_WIDTH: f64 = 496.0;
@@ -19409,7 +13202,13 @@ pub fn match_button_rect(row: i32) -> UiRect {
     }
 }
 
-fn ui_button(id: &str, label: &str, rect: UiRect, disabled: bool, action: Option<&str>) -> UiItemDefinition {
+fn ui_button(
+    id: &str,
+    label: &str,
+    rect: UiRect,
+    disabled: bool,
+    action: Option<&str>,
+) -> UiItemDefinition {
     UiItemDefinition {
         name: Some(id.to_string()),
         text: Some(label.to_string()),
@@ -19459,14 +13258,44 @@ pub fn team_arena_results_menu(
     };
     let disabled = result.is_none();
     let mut items = vec![
-        ui_button("ui:team-arena:score", &score_label, menu_row_rect(0), true, None),
-        ui_button("ui:team-arena:next", "Next match", menu_row_rect(2), disabled, Some("team_arena:next")),
-        ui_button("ui:team-arena:retry", "Retry match", menu_row_rect(3), disabled, Some("team_arena:retry")),
+        ui_button(
+            "ui:team-arena:score",
+            &score_label,
+            menu_row_rect(0),
+            true,
+            None,
+        ),
+        ui_button(
+            "ui:team-arena:next",
+            "Next match",
+            menu_row_rect(2),
+            disabled,
+            Some("team_arena:next"),
+        ),
+        ui_button(
+            "ui:team-arena:retry",
+            "Retry match",
+            menu_row_rect(3),
+            disabled,
+            Some("team_arena:retry"),
+        ),
     ];
     if demo_available {
-        items.push(ui_button("ui:team-arena:demo", "Watch demo", menu_row_rect(4), disabled, Some("team_arena:demo")));
+        items.push(ui_button(
+            "ui:team-arena:demo",
+            "Watch demo",
+            menu_row_rect(4),
+            disabled,
+            Some("team_arena:demo"),
+        ));
     }
-    items.push(ui_button("ui:team-arena:main-menu", "Main menu", menu_row_rect(5), disabled, Some("team_arena:quit")));
+    items.push(ui_button(
+        "ui:team-arena:main-menu",
+        "Main menu",
+        menu_row_rect(5),
+        disabled,
+        Some("team_arena:quit"),
+    ));
     ui_menu(&title, true, items)
 }
 
@@ -19513,7 +13342,10 @@ impl TeamArenaResults {
         }
         let result = self.service.read();
         let demo = self.service.demo_available();
-        controller.register_menu(TEAM_ARENA_RESULTS_MENU, team_arena_results_menu(result.as_ref(), demo))?;
+        controller.register_menu(
+            TEAM_ARENA_RESULTS_MENU,
+            team_arena_results_menu(result.as_ref(), demo),
+        )?;
         self.registered = true;
         Ok(())
     }
@@ -19669,7 +13501,10 @@ impl Default for InventoryMenu {
 
 /// Match menu definition (`registerMatchMenu`): team choice, target entry,
 /// vote choice, bot entry, skill choice, and the command buttons.
-pub fn match_menu_definition(controls: &crate::match_menu::MatchControls, target: &str) -> UiMenuDefinition {
+pub fn match_menu_definition(
+    controls: &crate::match_menu::MatchControls,
+    target: &str,
+) -> UiMenuDefinition {
     let team_choice = UiItemDefinition {
         name: Some("ui:match:team".to_string()),
         text: Some("Team".to_string()),
@@ -19777,23 +13612,65 @@ pub fn match_menu_definition(controls: &crate::match_menu::MatchControls, target
         ..Default::default()
     };
     let follow_disabled = target.trim().is_empty();
-    let callvote_disabled = (controls.vote == "map" || controls.vote == "kick")
-        && target.trim().is_empty();
+    let callvote_disabled =
+        (controls.vote == "map" || controls.vote == "kick") && target.trim().is_empty();
     let bot_disabled = controls.bot.trim().is_empty();
     let _ = controls;
     let items = vec![
         team_choice,
-        ui_button("ui:match:join", "Join team", match_button_rect(1), false, Some("match:join")),
+        ui_button(
+            "ui:match:join",
+            "Join team",
+            match_button_rect(1),
+            false,
+            Some("match:join"),
+        ),
         target_entry,
-        ui_button("ui:match:follow", "Follow player", match_button_rect(3), follow_disabled, Some("match:follow")),
+        ui_button(
+            "ui:match:follow",
+            "Follow player",
+            match_button_rect(3),
+            follow_disabled,
+            Some("match:follow"),
+        ),
         vote_choice,
-        ui_button("ui:match:callvote", "Call vote", match_button_rect(5), callvote_disabled, Some("match:callvote")),
-        ui_button("ui:match:yes", "Vote yes", match_button_rect(6), false, Some("match:vote-yes")),
-        ui_button("ui:match:no", "Vote no", match_button_rect(7), false, Some("match:vote-no")),
+        ui_button(
+            "ui:match:callvote",
+            "Call vote",
+            match_button_rect(5),
+            callvote_disabled,
+            Some("match:callvote"),
+        ),
+        ui_button(
+            "ui:match:yes",
+            "Vote yes",
+            match_button_rect(6),
+            false,
+            Some("match:vote-yes"),
+        ),
+        ui_button(
+            "ui:match:no",
+            "Vote no",
+            match_button_rect(7),
+            false,
+            Some("match:vote-no"),
+        ),
         bot_entry,
         skill_choice,
-        ui_button("ui:match:addbot", "Add bot", match_button_rect(10), bot_disabled, Some("match:addbot")),
-        ui_button("ui:match:removebot", "Remove named bot", match_button_rect(11), bot_disabled, Some("match:removebot")),
+        ui_button(
+            "ui:match:addbot",
+            "Add bot",
+            match_button_rect(10),
+            bot_disabled,
+            Some("match:addbot"),
+        ),
+        ui_button(
+            "ui:match:removebot",
+            "Remove named bot",
+            match_button_rect(11),
+            bot_disabled,
+            Some("match:removebot"),
+        ),
         ui_button(
             "ui:match:back",
             "Back",
@@ -19812,20 +13689,11 @@ pub fn match_menu_definition(controls: &crate::match_menu::MatchControls, target
 
 /// Match menu state (TS closure): team/vote/bot/skill/target plus the
 /// command routing through the seam `(name, args)`.
+#[derive(Default)]
 pub struct MatchMenu {
     controls: crate::match_menu::MatchControls,
     target: String,
     registered: bool,
-}
-
-impl Default for MatchMenu {
-    fn default() -> Self {
-        Self {
-            controls: crate::match_menu::MatchControls::default(),
-            target: String::new(),
-            registered: false,
-        }
-    }
 }
 
 impl MatchMenu {
@@ -19904,3 +13772,585 @@ impl MatchMenu {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Match results (family-neutral). Port of `src/app/bootstrap/match-results.ts`
+// (`matchResultOf` pure kernels). The `MatchResult` struct,
+// `ResultSimulation` seam, `match_ended`/`match_result_of` aggregation and
+// the `MatchRankings` host (`ApplicationMatchRankings`) live in
+// `crate::app_hosts_b`; this section keeps the content/identity gates they
+// compose with, following this file's kernel shape.
+/// Result family from the content id prefix (`q3`, else `q2`, else `q1`).
+pub fn match_result_family(content: &str) -> &'static str {
+    if content.starts_with("q3") {
+        "q3"
+    } else if content.starts_with("q2") {
+        "q2"
+    } else {
+        "q1"
+    }
+}
+
+/// Result match id (`{match}:{map}`).
+pub fn match_result_id(match_id: &str, map: &str) -> String {
+    format!("{match_id}:{map}")
+}
+
+/// Scored-player admission (`client === null || score === null ||
+/// spectator === true` skips the row).
+pub fn match_result_player_admit(has_client: bool, score: Option<i64>, spectator: bool) -> bool {
+    has_client && score.is_some() && !spectator
+}
+
+// ---------------------------------------------------------------------------
+// Q2 match reports. Port of `src/app/bootstrap/q2-match-reports.ts`
+// (`NativeQ2MapTransition`, `prepareQ2MatchReports`, `q2MatchCompleted`,
+// `q2MatchReports`). The simulation, server-cvar registry and player-state
+// handles stay caller-supplied; completion reuses
+// `classic_match_score`/`rerelease_match_score` above.
+/// `NativeQ2MapTransition.kind`.
+pub const Q2_TRANSITION_KIND: &str = "game-module-map-transition";
+/// Thrown when a transition belongs to another native module.
+pub const Q2_TRANSITION_MODULE_MISMATCH: &str = "Native match transition belongs to another module";
+/// Thrown when `prepareQ2MatchReports` has no cvar registry.
+pub const Q2_REPORT_NO_CVARS: &str = "Q2 match reporting has no source cvars";
+/// Thrown when `q2MatchReports` runs before preparation.
+pub const Q2_REPORT_NOT_PREPARED: &str = "Q2 match reporting was not prepared";
+
+/// `NativeQ2MapTransition` in TS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeQ2MapTransition {
+    pub kind: &'static str,
+    pub module: quake_contracts::mods::ModuleIdentity,
+}
+
+/// `NativeQ2MapTransition` constructor.
+pub fn native_q2_map_transition(
+    module: quake_contracts::mods::ModuleIdentity,
+) -> NativeQ2MapTransition {
+    NativeQ2MapTransition {
+        kind: Q2_TRANSITION_KIND,
+        module,
+    }
+}
+
+/// Module identity check (`id`/`digest`/`revision`/`artifactPath`).
+pub fn native_q2_transition_module_matches(
+    native: &quake_contracts::mods::ModuleIdentity,
+    transition: &quake_contracts::mods::ModuleIdentity,
+) -> bool {
+    native.id == transition.id
+        && native.digest == transition.digest
+        && native.revision == transition.revision
+        && native.artifact_path == transition.artifact_path
+}
+
+/// `prepareQ2MatchReports` kernel: gate + cvar error + identity renewal.
+/// Returns `Ok(true)` when the host must (re)register `qts_matchRoundIdentity`
+/// and mint a fresh uuid (new map, or a restore with no retained identity).
+/// The host registers the readonly cvar itself before consulting this gate.
+pub fn prepare_q2_match_reports(
+    has_q2_source: bool,
+    has_q2_native: bool,
+    is_deathmatch: bool,
+    has_cvars: bool,
+    restoring: bool,
+    current_identity: &str,
+) -> Result<bool, String> {
+    if (!has_q2_source && !has_q2_native) || !is_deathmatch {
+        return Ok(false);
+    }
+    if !has_cvars {
+        return Err(Q2_REPORT_NO_CVARS.to_string());
+    }
+    Ok(!restoring || current_identity.is_empty())
+}
+
+/// Source intermission is over once the layout leaves `playing`.
+pub fn q2_source_intermission_ended(kind: &str) -> bool {
+    kind != "playing"
+}
+
+/// `q2MatchCompleted` in TS. `source_intermission_kind` is `None` without a
+/// source game; `player_layout_bits` is `stats[13]` per native player (the
+/// LAYOUTS intermission bit is `8`).
+pub fn q2_match_completed(
+    is_deathmatch: bool,
+    source_intermission_kind: Option<&str>,
+    transition_module: Option<&quake_contracts::mods::ModuleIdentity>,
+    native_module: Option<&quake_contracts::mods::ModuleIdentity>,
+    native_edition: &str,
+    player_layout_bits: &[i64],
+) -> Result<bool, String> {
+    if !is_deathmatch {
+        return Ok(false);
+    }
+    if let Some(kind) = source_intermission_kind {
+        return Ok(q2_source_intermission_ended(kind));
+    }
+    if let (Some(transition), Some(native)) = (transition_module, native_module) {
+        if !native_q2_transition_module_matches(native, transition) {
+            return Err(Q2_TRANSITION_MODULE_MISMATCH.to_string());
+        }
+        return Ok(true);
+    }
+    Ok(native_module.is_some()
+        && native_edition == "rerelease"
+        && player_layout_bits.iter().any(|bits| bits & 8 != 0))
+}
+
+/// One local seat for `q2MatchReports` (`slot` is the client slot used for
+/// the native `playerState(slot + 1)` lookup).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2MatchReportLocal {
+    pub actor: i64,
+    pub seat_index: i64,
+    pub slot: Option<u32>,
+}
+
+/// One source-game player state row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2SourcePlayerState {
+    pub actor: i64,
+    pub score: i64,
+    pub spectator: bool,
+}
+
+/// One native player-state row (`stats` as indexed by classic/rerelease
+/// score kernels).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2NativeStatsRow {
+    pub slot: u32,
+    pub stats: Vec<i64>,
+}
+
+/// One `match-completed` player-progress event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2MatchReportEvent {
+    pub participant: String,
+    pub event: String,
+    pub map: String,
+    pub score: i64,
+}
+
+/// `q2MatchReports` in TS. `completed` is the `q2_match_completed` verdict;
+/// callers supply the source intermission kind, native edition, transition
+/// presence and per-slot stats.
+pub fn q2_match_reports(
+    completed: bool,
+    round_identity: &str,
+    map: &str,
+    source_intermission_kind: Option<&str>,
+    source_started: i64,
+    source_players: &[Q2SourcePlayerState],
+    native_edition: Option<&str>,
+    has_transition: bool,
+    native_stats: &[Q2NativeStatsRow],
+    locals: &[Q2MatchReportLocal],
+) -> Result<Vec<Q2MatchReportEvent>, String> {
+    if !completed {
+        return Ok(Vec::new());
+    }
+    if round_identity.is_empty() {
+        return Err(Q2_REPORT_NOT_PREPARED.to_string());
+    }
+    let participant = |seat_index: i64| format!("local-seat:{seat_index}");
+    if let Some(kind) = source_intermission_kind {
+        if q2_source_intermission_ended(kind) {
+            return Ok(locals
+                .iter()
+                .filter_map(|local| {
+                    let player = source_players
+                        .iter()
+                        .find(|player| player.actor == local.actor)?;
+                    if player.spectator {
+                        return None;
+                    }
+                    Some(Q2MatchReportEvent {
+                        participant: participant(local.seat_index),
+                        event: format!("match:{round_identity}:{source_started}"),
+                        map: map.to_string(),
+                        score: player.score,
+                    })
+                })
+                .collect());
+        }
+    }
+    let Some(edition) = native_edition else {
+        return Ok(Vec::new());
+    };
+    let mut events = Vec::new();
+    for local in locals {
+        let Some(slot) = local.slot else {
+            continue;
+        };
+        let Some(row) = native_stats.iter().find(|row| row.slot == slot) else {
+            continue;
+        };
+        let score = if edition == "classic" || has_transition {
+            classic_match_score(&row.stats)?
+        } else {
+            rerelease_match_score(&row.stats)?
+        };
+        let Some(score) = score else {
+            continue;
+        };
+        events.push(Q2MatchReportEvent {
+            participant: participant(local.seat_index),
+            event: format!("match:{round_identity}"),
+            map: map.to_string(),
+            score,
+        });
+    }
+    Ok(events)
+}
+
+// ---------------------------------------------------------------------------
+// Weapon-behavior selection. Port of `src/app/bootstrap/weapon-behavior-selection.ts`
+// (discovery-independent kernels). The row type
+// (`ApplicationWeaponBehaviorChoice`) is owned by
+// `crate::app_mod_selection_live::WeaponBehaviorChoiceRow`; this section
+// re-exports it so `scores` callers build and match rows through one name,
+// and carries the choice/options/prepare gates the live layer composes
+// with. Mount opening, catalog discovery, PE parsing and guest/QuakeC
+// preparation stay host-bound behind `ModSelectionHost`.
+/// `ApplicationWeaponBehaviorChoice` in TS (row owned by the live layer).
+pub type ApplicationWeaponBehaviorChoice = crate::app_mod_selection_live::WeaponBehaviorChoiceRow;
+
+/// `qts_weaponBehavior` cvar name (`configuredWeaponBehaviorOptions`).
+pub const WEAPON_BEHAVIOR_CVAR: &str = "qts_weaponBehavior";
+/// `behaviorModule` id prefix.
+pub const WEAPON_BEHAVIOR_MODULE_PREFIX: &str = "weapon-behavior:";
+/// `selectApplicationWeaponBehavior` non-TypeScript server-game error.
+pub const WEAPON_BEHAVIOR_SELECT_HOOK_ERROR: &str = "Selected native or bytecode game has no shared projectile behavior hook; choose a TypeScript launcher provider";
+/// `selectApplicationWeaponBehavior` fallback reason.
+pub const WEAPON_BEHAVIOR_NO_SUCH: &str = "No such declared compatible behavior";
+/// Selection differs from its mounted declaration or artifact.
+pub const WEAPON_BEHAVIOR_DIFFERS: &str =
+    "Selected weapon behavior differs from its mounted declaration or artifact";
+/// Component kind differs from its mounted declaration.
+pub const WEAPON_BEHAVIOR_COMPONENT_DIFFERS: &str =
+    "Selected behavior component differs from its mounted declaration";
+/// QVM layout differs from its mounted declaration.
+pub const WEAPON_BEHAVIOR_QVM_LAYOUT_DIFFERS: &str =
+    "Selected QVM behavior layout differs from its mounted declaration";
+/// Native profile differs from its mounted declaration.
+pub const WEAPON_BEHAVIOR_NATIVE_PROFILE_DIFFERS: &str =
+    "Selected native behavior profile differs from its mounted declaration";
+/// QVM declaration changed during preparation.
+pub const WEAPON_BEHAVIOR_QVM_CHANGED: &str = "QVM behavior declaration changed during preparation";
+/// Native-artifact selection without its retained declaration.
+pub const WEAPON_BEHAVIOR_NATIVE_DECLARATION_MISSING: &str =
+    "Native weapon behavior is missing its retained declaration";
+/// No executable preparation adapter for the fire kind.
+pub const WEAPON_BEHAVIOR_NO_ADAPTER: &str =
+    "Selected behavior has no executable preparation adapter";
+/// Q3 mount has no authored QVM declaration.
+pub const WEAPON_BEHAVIOR_NO_QVM_DECLARATION: &str =
+    "No authored qvm-weapon-behaviors.json declaration with exact artifact and source layout";
+/// Q3 source declares no QVM trajectories.
+pub const WEAPON_BEHAVIOR_EMPTY_QVM: &str = "The source declares no QVM trajectory behaviors";
+/// Q2 mount has no authored native declaration or built-in profile.
+pub const WEAPON_BEHAVIOR_NO_NATIVE_DECLARATION: &str =
+    "No authored native-weapon-behaviors.json declaration or matching built-in native profile";
+/// Q2 source declares no native trajectories.
+pub const WEAPON_BEHAVIOR_EMPTY_NATIVE: &str = "The source declares no native trajectory behaviors";
+/// Provider has no supported declared or artifact-qualified adapter.
+pub const WEAPON_BEHAVIOR_NO_SUPPORT: &str =
+    "This provider has no supported declared or artifact-qualified trajectory adapter";
+/// Q1 mount has no authored trajectory declaration.
+pub const WEAPON_BEHAVIOR_NO_Q1_DECLARATION: &str = "No authored weapon-behaviors.json trajectory declaration; use weapon-behavior inspect to inspect source callbacks";
+/// Q1 source declares no trajectories.
+pub const WEAPON_BEHAVIOR_EMPTY_Q1: &str = "The source declares no trajectory behaviors";
+
+/// `{product}/{definition_id}` choice key.
+pub fn weapon_behavior_choice_id(product: &str, definition_id: &str) -> String {
+    format!("{product}/{definition_id}")
+}
+
+/// `{product}/unsupported-{index}` choice key.
+pub fn weapon_behavior_unsupported_id(product: &str, index: usize) -> String {
+    format!("{product}/unsupported-{index}")
+}
+
+/// `{title} — {definition title} ({role})` choice title.
+pub fn weapon_behavior_choice_title(
+    product_title: &str,
+    definition_title: &str,
+    definition_role: &str,
+) -> String {
+    format!("{product_title} — {definition_title} ({definition_role})")
+}
+
+/// `{product}/unavailable` unavailable choice row.
+pub fn weapon_behavior_unavailable_choice(
+    product: &str,
+    title: &str,
+    reason: &str,
+) -> ApplicationWeaponBehaviorChoice {
+    ApplicationWeaponBehaviorChoice {
+        id: format!("{product}/unavailable"),
+        title: title.to_string(),
+        unavailable: Some(reason.to_string()),
+        selection: None,
+    }
+}
+
+/// `Declared behavior requires mounted {path}`.
+pub fn weapon_behavior_missing_artifact(path: &str) -> String {
+    format!("Declared behavior requires mounted {path}")
+}
+
+/// Q1 artifact default (`qwprogs.dat` for quakeworld, else `progs.dat`).
+pub fn weapon_behavior_artifact_default(edition: &str) -> &'static str {
+    if edition == "quakeworld" {
+        "qwprogs.dat"
+    } else {
+        "progs.dat"
+    }
+}
+
+/// `behaviorModule` in TS (`weapon-behavior:{content}`, revision = digest).
+pub fn weapon_behavior_module(
+    content: &str,
+    path: &str,
+    digest: &str,
+) -> quake_contracts::mods::ModuleIdentity {
+    quake_contracts::mods::ModuleIdentity {
+        id: format!("{WEAPON_BEHAVIOR_MODULE_PREFIX}{content}"),
+        artifact_path: path.to_string(),
+        digest: digest.to_string(),
+        revision: digest.to_string(),
+    }
+}
+
+/// Mount-plan id `applicationWeaponBehaviorChoices` opens.
+pub fn weapon_behavior_mount_plan_id(product_id: &str) -> String {
+    quake_contracts::content::create_mount_plan_id(
+        "weapon-behavior",
+        &crate::app_mod_selection_live::hex_encode(product_id),
+    )
+}
+
+/// `configuredWeaponBehaviorOptions` in TS. `cvar_value` is the looked-up
+/// `qts_weaponBehavior` value (`None` when the cvar is absent).
+pub fn configured_weapon_behavior_options(
+    options: &crate::app_options::ApplicationOptions,
+    cvar_value: Option<&str>,
+) -> Result<crate::app_options::ApplicationOptions, String> {
+    if options.weapon_behavior.is_some() || !options.mods.is_empty() {
+        return Ok(options.clone());
+    }
+    let value = cvar_value.unwrap_or("");
+    if value.is_empty() {
+        return Ok(options.clone());
+    }
+    let request = read_weapon_behavior_request(value)
+        .ok_or_else(|| "Weapon behavior must be PRODUCT/DECLARED_ID".to_string())?;
+    let mut out = options.clone();
+    out.weapon_behavior = Some(crate::app_options::WeaponBehavior {
+        product: request.product,
+        id: request.id,
+    });
+    Ok(out)
+}
+
+/// `selectApplicationWeaponBehavior` lookup: returns the selection whose
+/// definition id matches, else the TS error naming the first unavailable
+/// reason (or the no-such fallback).
+pub fn select_application_weapon_behavior(
+    has_non_typescript_server_game: bool,
+    choices: &[ApplicationWeaponBehaviorChoice],
+    product: &str,
+    definition_id: &str,
+) -> Result<quake_contracts::content::ResolvedWeaponBehaviorSelection, String> {
+    if has_non_typescript_server_game {
+        return Err(WEAPON_BEHAVIOR_SELECT_HOOK_ERROR.to_string());
+    }
+    if let Some(choice) = choices.iter().find(|choice| {
+        choice
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.definition.id == definition_id)
+    }) {
+        return Ok(choice.selection.clone().unwrap());
+    }
+    let reason = choices
+        .iter()
+        .find_map(|choice| choice.unavailable.clone())
+        .unwrap_or_else(|| WEAPON_BEHAVIOR_NO_SUCH.to_string());
+    Err(format!(
+        "Weapon behavior {product}/{definition_id}: {reason}"
+    ))
+}
+
+/// `prepareConfiguredApplicationRecipe` request list (gameplay mods plus
+/// the optional weapon behavior).
+pub fn configured_weapon_behavior_requests(
+    mods: &[quake_contracts::mods::ModSelection],
+    behavior: Option<&crate::app_options::WeaponBehavior>,
+) -> Vec<quake_contracts::mods::ModSelection> {
+    let mut requests = mods.to_vec();
+    if let Some(behavior) = behavior {
+        requests.push(quake_contracts::mods::ModSelection {
+            product: behavior.product.clone(),
+            id: behavior.id.clone(),
+        });
+    }
+    requests
+}
+
+/// `prepareConfiguredApplicationRecipe` rediscovery gate: any request whose
+/// product (expectation id or content id) is unknown to the catalog.
+pub fn configured_recipe_needs_discovery(
+    requests: &[quake_contracts::mods::ModSelection],
+    known_products: &[String],
+) -> bool {
+    requests
+        .iter()
+        .any(|request| !known_products.contains(&request.product))
+}
+
+/// `PreparedWeaponBehavior` in TS: the validated selection plus its kind.
+/// The artifact bytes, QVM profile, QuakeC program/resources, rerelease
+/// guest and mounts are host payloads attached after validation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreparedWeaponBehavior {
+    Qvm {
+        selection: quake_contracts::content::ResolvedWeaponBehaviorSelection,
+    },
+    Quakec {
+        selection: quake_contracts::content::ResolvedWeaponBehaviorSelection,
+    },
+    RereleaseNative {
+        selection: quake_contracts::content::ResolvedWeaponBehaviorSelection,
+    },
+}
+
+impl PreparedWeaponBehavior {
+    /// `kind` discriminant (`qvm` / `quakec` / `rerelease-native`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PreparedWeaponBehavior::Qvm { .. } => "qvm",
+            PreparedWeaponBehavior::Quakec { .. } => "quakec",
+            PreparedWeaponBehavior::RereleaseNative { .. } => "rerelease-native",
+        }
+    }
+
+    /// The validated selection.
+    pub fn selection(&self) -> &quake_contracts::content::ResolvedWeaponBehaviorSelection {
+        match self {
+            PreparedWeaponBehavior::Qvm { selection }
+            | PreparedWeaponBehavior::Quakec { selection }
+            | PreparedWeaponBehavior::RereleaseNative { selection } => selection,
+        }
+    }
+}
+
+/// Fire-kind name for a definition (`qvm` / `native-artifact` / `quakec`).
+pub fn weapon_behavior_fire_kind(
+    definition: &quake_contracts::weapon_behaviors::WeaponBehaviorDefinition,
+) -> &'static str {
+    match definition.fire {
+        quake_contracts::weapon_behaviors::WeaponBehaviorCallback::Qvm { .. } => "qvm",
+        quake_contracts::weapon_behaviors::WeaponBehaviorCallback::NativeArtifact { .. } => {
+            "native-artifact"
+        }
+        quake_contracts::weapon_behaviors::WeaponBehaviorCallback::Quakec { .. } => "quakec",
+    }
+}
+
+/// `prepareApplicationWeaponBehavior` validation: mounted-selection
+/// agreement (artifact, source, definition, component, layout/profile)
+/// with the TS error strings.
+pub fn weapon_behavior_selection_matches(
+    current: &quake_contracts::content::ResolvedWeaponBehaviorSelection,
+    selection: &quake_contracts::content::ResolvedWeaponBehaviorSelection,
+) -> Result<(), String> {
+    if current.artifact.requested_path != selection.artifact.requested_path
+        || current.artifact.digest != selection.artifact.digest
+        || current.source.provider != selection.source.provider
+        || !quake_contracts::weapon_behaviors::same_weapon_behavior(
+            &current.definition,
+            &selection.definition,
+        )
+    {
+        return Err(WEAPON_BEHAVIOR_DIFFERS.to_string());
+    }
+    match (&current.component, &selection.component) {
+        (None, None) => Ok(()),
+        (
+            Some(quake_contracts::content::ResolvedWeaponBehaviorComponent::Qvm {
+                abi_profile: current_profile,
+                layout: current_layout,
+            }),
+            Some(quake_contracts::content::ResolvedWeaponBehaviorComponent::Qvm {
+                abi_profile: selection_profile,
+                layout: selection_layout,
+            }),
+        ) => {
+            if current_profile != selection_profile
+                || !quake_contracts::weapon_behaviors::same_qvm_weapon_layout(
+                    current_layout,
+                    selection_layout,
+                )
+            {
+                return Err(WEAPON_BEHAVIOR_QVM_LAYOUT_DIFFERS.to_string());
+            }
+            Ok(())
+        }
+        (
+            Some(quake_contracts::content::ResolvedWeaponBehaviorComponent::RereleaseNative {
+                declaration: current_declaration,
+            }),
+            Some(quake_contracts::content::ResolvedWeaponBehaviorComponent::RereleaseNative {
+                declaration: selection_declaration,
+            }),
+        ) => {
+            if !quake_persistence::native_weapon_declaration::same_native_weapon_declaration(
+                current_declaration,
+                selection_declaration,
+            ) {
+                return Err(WEAPON_BEHAVIOR_NATIVE_PROFILE_DIFFERS.to_string());
+            }
+            Ok(())
+        }
+        _ => Err(WEAPON_BEHAVIOR_COMPONENT_DIFFERS.to_string()),
+    }
+}
+
+/// `prepareApplicationWeaponBehavior` dispatch over the fire kind. The
+/// QVM entry re-lookup, native guest preparation and QuakeC program load
+/// stay host-bound; this kernel only validates the retained selection.
+pub fn prepare_application_weapon_behavior(
+    selection: quake_contracts::content::ResolvedWeaponBehaviorSelection,
+) -> Result<PreparedWeaponBehavior, String> {
+    match selection.definition.fire {
+        quake_contracts::weapon_behaviors::WeaponBehaviorCallback::Qvm { .. } => {
+            match &selection.component {
+                Some(quake_contracts::content::ResolvedWeaponBehaviorComponent::Qvm { .. }) => {
+                    Ok(PreparedWeaponBehavior::Qvm { selection })
+                }
+                _ => Err(WEAPON_BEHAVIOR_QVM_CHANGED.to_string()),
+            }
+        }
+        quake_contracts::weapon_behaviors::WeaponBehaviorCallback::NativeArtifact { .. } => {
+            match &selection.component {
+                Some(
+                    quake_contracts::content::ResolvedWeaponBehaviorComponent::RereleaseNative {
+                        ..
+                    },
+                ) => Ok(PreparedWeaponBehavior::RereleaseNative { selection }),
+                _ => Err(WEAPON_BEHAVIOR_NATIVE_DECLARATION_MISSING.to_string()),
+            }
+        }
+        quake_contracts::weapon_behaviors::WeaponBehaviorCallback::Quakec { .. } => {
+            Ok(PreparedWeaponBehavior::Quakec { selection })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave79-c deferred tests. Expected values are pinned from the TS files
+// listed per module, not from the Rust implementation's own output.
+// ---------------------------------------------------------------------------

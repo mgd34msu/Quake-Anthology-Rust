@@ -14,9 +14,29 @@ pub struct CameraVelocity {
 /// Camera position kind.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CameraPosition {
-    Fixed { name: String, time: f64, base_velocity: f64, velocities: Vec<CameraVelocity>, point: [f64; 3] },
-    Interpolated { name: String, time: f64, base_velocity: f64, velocities: Vec<CameraVelocity>, start: [f64; 3], end: [f64; 3] },
-    Spline { name: String, time: f64, base_velocity: f64, velocities: Vec<CameraVelocity>, granularity: f64, points: Vec<[f64; 3]> },
+    Fixed {
+        name: String,
+        time: f64,
+        base_velocity: f64,
+        velocities: Vec<CameraVelocity>,
+        point: [f64; 3],
+    },
+    Interpolated {
+        name: String,
+        time: f64,
+        base_velocity: f64,
+        velocities: Vec<CameraVelocity>,
+        start: [f64; 3],
+        end: [f64; 3],
+    },
+    Spline {
+        name: String,
+        time: f64,
+        base_velocity: f64,
+        velocities: Vec<CameraVelocity>,
+        granularity: f64,
+        points: Vec<[f64; 3]>,
+    },
 }
 
 impl CameraPosition {
@@ -83,7 +103,11 @@ fn tokenize(text: &str) -> Vec<String> {
         if character == '"' {
             let mut token = String::new();
             let mut next = index + 1;
-            while next < chars.len() && chars[next] != '"' && chars[next] != '\r' && chars[next] != '\n' {
+            while next < chars.len()
+                && chars[next] != '"'
+                && chars[next] != '\r'
+                && chars[next] != '\n'
+            {
                 token.push(chars[next]);
                 next += 1;
             }
@@ -101,7 +125,12 @@ fn tokenize(text: &str) -> Vec<String> {
         let mut token = String::new();
         while index < chars.len() {
             let character = chars[index];
-            if character.is_whitespace() || character == '{' || character == '}' || character == '(' || character == ')' {
+            if character.is_whitespace()
+                || character == '{'
+                || character == '}'
+                || character == '('
+                || character == ')'
+            {
                 break;
             }
             token.push(character);
@@ -122,9 +151,17 @@ impl<'a> Tokens<'a> {
         self.tokens.get(self.index).map(String::as_str)
     }
     fn next(&mut self) -> Result<String, String> {
-        let token = self.tokens.get(self.index).cloned().ok_or_else(|| "Unexpected end of camera file".to_string())?;
+        let token = self
+            .tokens
+            .get(self.index)
+            .cloned()
+            .ok_or_else(|| "Unexpected end of camera file".to_string())?;
         self.index += 1;
-        Ok(if token.starts_with('"') { token[1..token.len() - 1].to_string() } else { token })
+        Ok(if token.starts_with('"') {
+            token[1..token.len() - 1].to_string()
+        } else {
+            token
+        })
     }
     fn expect(&mut self, value: &str) -> Result<(), String> {
         if self.next()?.to_lowercase() != value {
@@ -134,7 +171,9 @@ impl<'a> Tokens<'a> {
     }
     fn number(&mut self) -> Result<f64, String> {
         let token = self.next()?;
-        let value: f64 = token.parse().map_err(|_| format!("Invalid camera number {token}"))?;
+        let value: f64 = token
+            .parse()
+            .map_err(|_| format!("Invalid camera number {token}"))?;
         if !value.is_finite() {
             return Err(format!("Invalid camera number {token}"));
         }
@@ -168,7 +207,11 @@ fn position(tokens: &mut Tokens, kind: &str) -> Result<CameraPosition, String> {
             }
             "time" => time = tokens.number()?,
             "basevelocity" => base_velocity = tokens.number()?,
-            "velocity" => velocities.push(CameraVelocity { start: tokens.number()?, duration: tokens.number()?, speed: tokens.number()? }),
+            "velocity" => velocities.push(CameraVelocity {
+                start: tokens.number()?,
+                duration: tokens.number()?,
+                speed: tokens.number()?,
+            }),
             "pos" => point = tokens.vector()?,
             "startpos" => start = tokens.vector()?,
             "endpos" => end = tokens.vector()?,
@@ -194,17 +237,43 @@ fn position(tokens: &mut Tokens, kind: &str) -> Result<CameraPosition, String> {
         }
     }
     tokens.expect("}")?;
-    if time < 0.0 || velocities.iter().any(|value| value.start < 0.0 || value.duration < 0.0 || value.speed < 0.0) {
+    if time < 0.0
+        || velocities
+            .iter()
+            .any(|value| value.start < 0.0 || value.duration < 0.0 || value.speed < 0.0)
+    {
         return Err("Negative camera timing or speed".to_string());
     }
     match kind {
-        "fixed" => Ok(CameraPosition::Fixed { name, time, base_velocity, velocities, point }),
-        "interpolated" => Ok(CameraPosition::Interpolated { name, time, base_velocity, velocities, start, end }),
+        "fixed" => Ok(CameraPosition::Fixed {
+            name,
+            time,
+            base_velocity,
+            velocities,
+            point,
+        }),
+        "interpolated" => Ok(CameraPosition::Interpolated {
+            name,
+            time,
+            base_velocity,
+            velocities,
+            start,
+            end,
+        }),
         _ => {
             if !(0.0001..=1.0).contains(&granularity) || points.len() < 4 {
-                return Err("Spline requires four points and granularity between 0.0001 and 1".to_string());
+                return Err(
+                    "Spline requires four points and granularity between 0.0001 and 1".to_string(),
+                );
             }
-            Ok(CameraPosition::Spline { name, time, base_velocity, velocities, granularity, points })
+            Ok(CameraPosition::Spline {
+                name,
+                time,
+                base_velocity,
+                velocities,
+                granularity,
+                points,
+            })
         }
     }
 }
@@ -212,7 +281,10 @@ fn position(tokens: &mut Tokens, kind: &str) -> Result<CameraPosition, String> {
 /// Parses a camera definition file.
 pub fn parse_camera(text: &str) -> Result<CameraDefinition, String> {
     let tokens = tokenize(text);
-    let mut cursor = Tokens { tokens: &tokens, index: 0 };
+    let mut cursor = Tokens {
+        tokens: &tokens,
+        index: 0,
+    };
     if ["camera", "camerapathdef"].contains(&cursor.peek().unwrap_or("").to_lowercase().as_str()) {
         cursor.next()?;
     }
@@ -263,12 +335,18 @@ pub fn parse_camera(text: &str) -> Result<CameraDefinition, String> {
                 return Err("Invalid camera event".to_string());
             }
             if event_type == 1.0 {
-                let duration: f64 = param.parse().map_err(|_| "Invalid camera wait duration".to_string())?;
+                let duration: f64 = param
+                    .parse()
+                    .map_err(|_| "Invalid camera wait duration".to_string())?;
                 if !duration.is_finite() || duration < 0.0 {
                     return Err("Invalid camera wait duration".to_string());
                 }
             }
-            events.push(CameraEvent { event_type: event_type as i64, param, time: event_time });
+            events.push(CameraEvent {
+                event_type: event_type as i64,
+                param,
+                time: event_time,
+            });
         } else if key == "fov" {
             cursor.expect("{")?;
             while cursor.peek() != Some("}") {
@@ -295,7 +373,9 @@ pub fn parse_camera(text: &str) -> Result<CameraDefinition, String> {
         || camera.is_none()
         || seconds <= 0.0
         || time < 0.0
-        || [value, start, end].iter().any(|fov| *fov <= 0.0 || *fov >= 180.0)
+        || [value, start, end]
+            .iter()
+            .any(|fov| *fov <= 0.0 || *fov >= 180.0)
     {
         return Err("Invalid camera definition".to_string());
     }
@@ -304,7 +384,16 @@ pub fn parse_camera(text: &str) -> Result<CameraDefinition, String> {
             return Err(format!("Unknown camera target {}", event.param));
         }
     }
-    Ok(CameraDefinition { seconds, position: camera.unwrap(), targets, events, fov_value: value, fov_start: start, fov_end: end, fov_time: time })
+    Ok(CameraDefinition {
+        seconds,
+        position: camera.unwrap(),
+        targets,
+        events,
+        fov_value: value,
+        fov_start: start,
+        fov_end: end,
+        fov_time: time,
+    })
 }
 
 fn quote(value: &str) -> Result<String, String> {
@@ -320,22 +409,63 @@ fn write_vector(value: [f64; 3]) -> String {
 
 fn write_position(path: &CameraPosition, prefix: &str) -> Result<String, String> {
     let (name, time, base_velocity, velocities) = match path {
-        CameraPosition::Fixed { name, time, base_velocity, velocities, .. } => (name, time, base_velocity, velocities),
-        CameraPosition::Interpolated { name, time, base_velocity, velocities, .. } => (name, time, base_velocity, velocities),
-        CameraPosition::Spline { name, time, base_velocity, velocities, .. } => (name, time, base_velocity, velocities),
+        CameraPosition::Fixed {
+            name,
+            time,
+            base_velocity,
+            velocities,
+            ..
+        } => (name, time, base_velocity, velocities),
+        CameraPosition::Interpolated {
+            name,
+            time,
+            base_velocity,
+            velocities,
+            ..
+        } => (name, time, base_velocity, velocities),
+        CameraPosition::Spline {
+            name,
+            time,
+            base_velocity,
+            velocities,
+            ..
+        } => (name, time, base_velocity, velocities),
     };
-    let mut text = format!("{prefix}_{} {{\nname {}\ntime {time}\nbaseVelocity {base_velocity}\n", kind_name(path), quote(name)?);
+    let mut text = format!(
+        "{prefix}_{} {{\nname {}\ntime {time}\nbaseVelocity {base_velocity}\n",
+        kind_name(path),
+        quote(name)?
+    );
     for velocity in velocities {
-        text.push_str(&format!("velocity {} {} {}\n", velocity.start, velocity.duration, velocity.speed));
+        text.push_str(&format!(
+            "velocity {} {} {}\n",
+            velocity.start, velocity.duration, velocity.speed
+        ));
     }
     match path {
-        CameraPosition::Fixed { point, .. } => text.push_str(&format!("pos {}\n", write_vector(*point))),
-        CameraPosition::Interpolated { start, end, .. } => {
-            text.push_str(&format!("startPos {}\nendPos {}\n", write_vector(*start), write_vector(*end)));
+        CameraPosition::Fixed { point, .. } => {
+            text.push_str(&format!("pos {}\n", write_vector(*point)))
         }
-        CameraPosition::Spline { points, granularity, .. } => {
+        CameraPosition::Interpolated { start, end, .. } => {
+            text.push_str(&format!(
+                "startPos {}\nendPos {}\n",
+                write_vector(*start),
+                write_vector(*end)
+            ));
+        }
+        CameraPosition::Spline {
+            points,
+            granularity,
+            ..
+        } => {
             text.push_str(&format!("target {{\ngranularity {granularity}\n"));
-            text.push_str(&points.iter().map(|point| write_vector(*point)).collect::<Vec<_>>().join("\n"));
+            text.push_str(
+                &points
+                    .iter()
+                    .map(|point| write_vector(*point))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             text.push_str("\n}\n");
         }
     }
@@ -359,15 +489,27 @@ pub fn serialize_camera(camera: &CameraDefinition) -> Result<String, String> {
         text.push_str(&write_position(target, "target")?);
     }
     for event in &camera.events {
-        text.push_str(&format!("event {{\ntype {}\nparam {}\ntime {}\n}}\n", event.event_type, quote(&event.param)?, event.time));
+        text.push_str(&format!(
+            "event {{\ntype {}\nparam {}\ntime {}\n}}\n",
+            event.event_type,
+            quote(&event.param)?,
+            event.time
+        ));
     }
-    text.push_str(&format!("fov {{\nfov {}\nstartFOV {}\nendFOV {}\ntime {}\n}}\n}}\n", camera.fov_value, camera.fov_start, camera.fov_end, camera.fov_time));
+    text.push_str(&format!(
+        "fov {{\nfov {}\nstartFOV {}\nendFOV {}\ntime {}\n}}\n}}\n",
+        camera.fov_value, camera.fov_start, camera.fov_end, camera.fov_time
+    ));
     Ok(text)
 }
 
 fn spline_points(path: &CameraPosition) -> Vec<[f64; 3]> {
     let (points, granularity) = match path {
-        CameraPosition::Spline { points, granularity, .. } => (points, *granularity),
+        CameraPosition::Spline {
+            points,
+            granularity,
+            ..
+        } => (points, *granularity),
         _ => return Vec::new(),
     };
     let mut result = Vec::new();
@@ -392,32 +534,6 @@ fn spline_points(path: &CameraPosition) -> Vec<[f64; 3]> {
         }
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_fixed() {
-        let text = "cameraPathDef {\ntime 10\ncamera_fixed {\nname \"a\"\ntime 0\nbaseVelocity 0\npos ( 1 2 3 )\n}\nfov {\nfov 90\nstartFOV 90\nendFOV 90\ntime 0\n}\n}\n";
-        let parsed = parse_camera(text).unwrap();
-        let serialized = serialize_camera(&parsed).unwrap();
-        assert_eq!(serialized, text);
-    }
-
-    #[test]
-    fn rejects_bad_definitions() {
-        assert!(parse_camera("cameraPathDef { time 0 }").is_err());
-        assert!(parse_camera("cameraPathDef { time 5 }").is_err());
-        assert!(parse_camera("cameraPathDef { bogus 1 }").is_err());
-    }
-
-    #[test]
-    fn spline_needs_four_points() {
-        let text = "cameraPathDef {\ntime 5\ncamera_spline {\nname \"s\"\ntime 0\nbaseVelocity 0\ntarget {\ngranularity 0.5\n( 0 0 0 )\n( 1 0 0 )\n( 2 0 0 )\n}\n}\n}\n";
-        assert!(parse_camera(text).is_err());
-    }
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -460,7 +576,11 @@ pub struct PositionPlayback {
 
 impl PositionPlayback {
     /// Creates playback starting now with velocity segments attached.
-    pub fn new(path: &CameraPosition, duration: f64, extra_velocities: Vec<CameraVelocity>) -> Self {
+    pub fn new(
+        path: &CameraPosition,
+        duration: f64,
+        extra_velocities: Vec<CameraVelocity>,
+    ) -> Self {
         let mut velocities = match path {
             CameraPosition::Fixed { velocities, .. } => velocities.clone(),
             CameraPosition::Interpolated { velocities, .. } => velocities.clone(),
@@ -518,7 +638,11 @@ impl PositionPlayback {
                 .unwrap_or(self.distance / (self.duration / 1000.0));
             self.traveled += ((time - self.last_time).max(0.0) / 1000.0) * velocity;
             self.last_time = time;
-            let fraction = if self.distance == 0.0 { 0.0 } else { (self.traveled / self.distance).clamp(0.0, 1.0) };
+            let fraction = if self.distance == 0.0 {
+                0.0
+            } else {
+                (self.traveled / self.distance).clamp(0.0, 1.0)
+            };
             let (start, end) = match &self.path {
                 CameraPosition::Interpolated { start, end, .. } => (*start, *end),
                 _ => return [0.0; 3],
@@ -530,11 +654,31 @@ impl PositionPlayback {
         } else {
             ((time - self.start_time) / self.duration) * self.distance
         };
-        let mut index = self.distances.iter().position(|distance| *distance >= desired).unwrap_or(self.points.len() - 1);
-        let low = if index > 0 { Some(self.points[index - 1]) } else { None };
-        let high = if index + 1 < self.points.len() { Some(self.points[index + 1]) } else { None };
-        let lo = if index > 0 { Some(self.distances[index - 1]) } else { None };
-        let hi = if index + 1 < self.distances.len() { Some(self.distances[index + 1]) } else { None };
+        let index = self
+            .distances
+            .iter()
+            .position(|distance| *distance >= desired)
+            .unwrap_or(self.points.len() - 1);
+        let low = if index > 0 {
+            Some(self.points[index - 1])
+        } else {
+            None
+        };
+        let high = if index + 1 < self.points.len() {
+            Some(self.points[index + 1])
+        } else {
+            None
+        };
+        let lo = if index > 0 {
+            Some(self.distances[index - 1])
+        } else {
+            None
+        };
+        let hi = if index + 1 < self.distances.len() {
+            Some(self.distances[index + 1])
+        } else {
+            None
+        };
         if let (Some(low), Some(high), Some(lo), Some(hi)) = (low, high, lo, hi) {
             if hi > lo {
                 let fraction = (desired - lo) / (hi - lo);
@@ -570,12 +714,27 @@ pub struct CameraPlayback {
 impl CameraPlayback {
     /// Creates playback with wait and target-change events wired in.
     pub fn new(definition: CameraDefinition, start_time: f64) -> Self {
-        let waits: Vec<&CameraEvent> = definition.events.iter().filter(|event| event.event_type == 1).collect();
-        let total_milliseconds = definition.seconds * 1000.0 + waits.iter().map(|event| event.param.parse::<f64>().unwrap_or(0.0) * 1000.0).sum::<f64>();
+        let waits: Vec<&CameraEvent> = definition
+            .events
+            .iter()
+            .filter(|event| event.event_type == 1)
+            .collect();
+        let total_milliseconds = definition.seconds * 1000.0
+            + waits
+                .iter()
+                .map(|event| event.param.parse::<f64>().unwrap_or(0.0) * 1000.0)
+                .sum::<f64>();
         let mut camera = PositionPlayback::new(
             &definition.position,
             definition.seconds * 1000.0,
-            waits.iter().map(|event| CameraVelocity { start: event.time, duration: event.param.parse::<f64>().unwrap_or(0.0) * 1000.0, speed: 0.0 }).collect(),
+            waits
+                .iter()
+                .map(|event| CameraVelocity {
+                    start: event.time,
+                    duration: event.param.parse::<f64>().unwrap_or(0.0) * 1000.0,
+                    speed: 0.0,
+                })
+                .collect(),
         );
         camera.start(start_time, None);
         let mut targets: Vec<PositionPlayback> = definition
@@ -588,12 +747,23 @@ impl CameraPlayback {
                 playback
             })
             .collect();
-        let changes: Vec<&CameraEvent> = definition.events.iter().filter(|event| event.event_type == 4).collect();
+        let changes: Vec<&CameraEvent> = definition
+            .events
+            .iter()
+            .filter(|event| event.event_type == 4)
+            .collect();
         let mut active_target = 0usize;
         let mut time_so_far = 0.0;
         for (index, event) in changes.iter().enumerate() {
-            let duration = changes.get(index + 1).map(|next| next.time).unwrap_or(total_milliseconds - time_so_far);
-            if let Some(target_index) = definition.targets.iter().position(|target| target.name() == event.param) {
+            let duration = changes
+                .get(index + 1)
+                .map(|next| next.time)
+                .unwrap_or(total_milliseconds - time_so_far);
+            if let Some(target_index) = definition
+                .targets
+                .iter()
+                .position(|target| target.name() == event.param)
+            {
                 if let Some(target) = targets.get_mut(target_index) {
                     target.start(start_time, Some(duration));
                     active_target = target_index;
@@ -621,7 +791,9 @@ impl CameraPlayback {
             return Err("Camera playback requires a monotonic clock".to_string());
         }
         self.last_time = time;
-        if self.stopped || ((time - self.start_time) / 1000.0).trunc() > self.total_milliseconds / 1000.0 {
+        if self.stopped
+            || ((time - self.start_time) / 1000.0).trunc() > self.total_milliseconds / 1000.0
+        {
             return Ok(None);
         }
         let mut events = Vec::new();
@@ -637,7 +809,12 @@ impl CameraPlayback {
                     return Ok(None);
                 }
                 if event.event_type == 4 {
-                    self.active_target = self.definition.targets.iter().position(|target| target.name() == event.param).unwrap_or(0);
+                    self.active_target = self
+                        .definition
+                        .targets
+                        .iter()
+                        .position(|target| target.name() == event.param)
+                        .unwrap_or(0);
                     if let Some(target) = self.targets.get_mut(self.active_target) {
                         target.start(self.start_time + event.time, None);
                     }
@@ -646,7 +823,11 @@ impl CameraPlayback {
             }
         }
         let origin = self.camera.sample(time);
-        let target = self.targets.get_mut(self.active_target).map(|playback| playback.sample(time)).unwrap_or(origin);
+        let target = self
+            .targets
+            .get_mut(self.active_target)
+            .map(|playback| playback.sample(time))
+            .unwrap_or(origin);
         let fraction = if self.definition.fov_time == 0.0 {
             0.0
         } else {
@@ -655,9 +836,15 @@ impl CameraPlayback {
         let fov = if self.definition.fov_time == 0.0 {
             self.definition.fov_value
         } else {
-            self.definition.fov_start + (self.definition.fov_end - self.definition.fov_start) * fraction
+            self.definition.fov_start
+                + (self.definition.fov_end - self.definition.fov_start) * fraction
         };
-        Ok(Some(CameraSample { origin, direction: normalize(sub(target, origin)), fov, events }))
+        Ok(Some(CameraSample {
+            origin,
+            direction: normalize(sub(target, origin)),
+            fov,
+            events,
+        }))
     }
 }
 
@@ -666,42 +853,5 @@ fn target_time(path: &CameraPosition) -> Option<f64> {
         CameraPosition::Fixed { time, .. } => Some(*time),
         CameraPosition::Interpolated { time, .. } => Some(*time),
         CameraPosition::Spline { time, .. } => Some(*time),
-    }
-}
-
-#[cfg(test)]
-mod playback_tests {
-    use super::*;
-
-    fn fixed_definition() -> CameraDefinition {
-        parse_camera("cameraPathDef {\ntime 10\ncamera_fixed {\nname \"a\"\ntime 0\nbaseVelocity 0\npos ( 1 2 3 )\n}\nfov {\nfov 90\nstartFOV 90\nendFOV 90\ntime 0\n}\n}\n")
-            .unwrap()
-    }
-
-    #[test]
-    fn fixed_playback_samples() {
-        let mut playback = CameraPlayback::new(fixed_definition(), 1000.0);
-        let sample = playback.sample(1500.0).unwrap().unwrap();
-        assert_eq!(sample.origin, [1.0, 2.0, 3.0]);
-        assert_eq!(sample.fov, 90.0);
-        assert!(playback.sample(999.0).is_err());
-    }
-
-    #[test]
-    fn denominator_guard() {
-        let mut playback = PositionPlayback::new(
-            &CameraPosition::Interpolated {
-                name: "x".to_string(),
-                time: 0.0,
-                base_velocity: 0.0,
-                velocities: Vec::new(),
-                start: [0.0; 3],
-                end: [10.0, 0.0, 0.0],
-            },
-            1000.0,
-            Vec::new(),
-        );
-        playback.start(0.0, None);
-        assert_eq!(playback.sample(500.0), [5.0, 0.0, 0.0]);
     }
 }

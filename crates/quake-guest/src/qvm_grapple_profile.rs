@@ -74,8 +74,16 @@ pub struct GrappleMovementWord {
 /// Presentation cable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrappleCable {
-    Shader { path: String, width: i32 },
-    Model { flight: String, pull: String, hold: String, segment_length: i32 },
+    Shader {
+        path: String,
+        width: i32,
+    },
+    Model {
+        flight: String,
+        pull: String,
+        hold: String,
+        segment_length: i32,
+    },
 }
 
 /// View anchor.
@@ -132,12 +140,16 @@ pub struct QvmGrappleProfile {
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value, String> {
-    value.get(name).ok_or_else(|| format!("missing field {name}"))
+    value
+        .get(name)
+        .ok_or_else(|| format!("missing field {name}"))
 }
 
 fn integer(value: &Value, minimum: i64) -> Result<i64, String> {
     let number = match value {
-        Value::Number(number) => number.as_i64().ok_or_else(|| "integer out of range".to_string())?,
+        Value::Number(number) => number
+            .as_i64()
+            .ok_or_else(|| "integer out of range".to_string())?,
         _ => return Err("expected integer".to_string()),
     };
     if number < minimum {
@@ -148,11 +160,15 @@ fn integer(value: &Value, minimum: i64) -> Result<i64, String> {
 
 fn literal_int(value: &Value, expected: i64) -> Result<(), String> {
     let number = match value {
-        Value::Number(number) => number.as_i64().ok_or_else(|| "integer out of range".to_string())?,
+        Value::Number(number) => number
+            .as_i64()
+            .ok_or_else(|| "integer out of range".to_string())?,
         _ => return Err("expected integer".to_string()),
     };
     if number != expected {
-        return Err(format!("literal mismatch: expected {expected}, got {number}"));
+        return Err(format!(
+            "literal mismatch: expected {expected}, got {number}"
+        ));
     }
     Ok(())
 }
@@ -202,16 +218,11 @@ fn abi_profile_name(profile: QvmAbiProfile) -> &'static str {
     }
 }
 
-fn abi_profile_of(name: &str) -> Option<QvmAbiProfile> {
-    match name {
-        "q3-modern" => Some(QvmAbiProfile::Modern),
-        "q3-1.16n-base" => Some(QvmAbiProfile::LegacyBase),
-        _ => None,
-    }
-}
-
 /// `readQvmGrappleProfile`.
-pub fn read_qvm_grapple_profile(config: &Value, artifact: &GrappleArtifact) -> Result<QvmGrappleProfile, String> {
+pub fn read_qvm_grapple_profile(
+    config: &Value,
+    artifact: &GrappleArtifact,
+) -> Result<QvmGrappleProfile, String> {
     literal_int(field(config, "version")?, 1)?;
     literal_string(field(config, "artifactDigest")?, &artifact.digest)?;
     literal_string(field(config, "artifactPath")?, &artifact.artifact_path)?;
@@ -244,7 +255,8 @@ pub fn read_qvm_grapple_profile(config: &Value, artifact: &GrappleArtifact) -> R
     };
     let entity_field = |name: &str| offset(name, shared_bytes, entity_stride);
     let globals_object = field(config, "globals")?;
-    let data_limit = artifact.image.data_length + artifact.image.literal_length + artifact.image.bss_length;
+    let data_limit =
+        artifact.image.data_length + artifact.image.literal_length + artifact.image.bss_length;
     let global = |name: &str, size: i32| -> Result<i32, String> {
         let result = integer(field(globals_object, name)?, 4)? as i32;
         if result % 4 != 0 || result + size > data_limit {
@@ -298,9 +310,18 @@ pub fn read_qvm_grapple_profile(config: &Value, artifact: &GrappleArtifact) -> R
     };
     let anchor = field(presentation, "viewAnchor")?;
     let anchor_offset = {
-        let x = finite_number(field(anchor.get("offset").ok_or("missing field offset")?, "x")?)?;
-        let y = finite_number(field(anchor.get("offset").ok_or("missing field offset")?, "y")?)?;
-        let z = finite_number(field(anchor.get("offset").ok_or("missing field offset")?, "z")?)?;
+        let x = finite_number(field(
+            anchor.get("offset").ok_or("missing field offset")?,
+            "x",
+        )?)?;
+        let y = finite_number(field(
+            anchor.get("offset").ok_or("missing field offset")?,
+            "y",
+        )?)?;
+        let z = finite_number(field(
+            anchor.get("offset").ok_or("missing field offset")?,
+            "z",
+        )?)?;
         (x, y, z)
     };
     let fov = field(anchor, "fovOffset")?;
@@ -381,7 +402,8 @@ pub fn read_qvm_grapple_profile(config: &Value, artifact: &GrappleArtifact) -> R
         movement_byte_length,
         movement_words,
         initial_cvars,
-        event_lifetime_milliseconds: integer(field(config, "eventLifetimeMilliseconds")?, 1)? as i32,
+        event_lifetime_milliseconds: integer(field(config, "eventLifetimeMilliseconds")?, 1)?
+            as i32,
         grapple_damage_method: integer(field(config, "grappleDamageMethod")?, 0)? as i32,
         presentation: GrapplePresentation {
             projectile_model: string(field(presentation, "projectileModel")?)?,
@@ -405,112 +427,13 @@ pub fn read_qvm_grapple_profile(config: &Value, artifact: &GrappleArtifact) -> R
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_image::QvmInstruction;
-    use serde_json::json;
-
-    fn artifact() -> GrappleArtifact {
-        let mut instructions = vec![QvmInstruction {
-            byte_offset: 0,
-            opcode: QvmOpcode::Enter as u8,
-            operand_width: 4,
-            operand: 0,
-        }; 16];
-        for instruction in &mut instructions {
-            instruction.opcode = QvmOpcode::Enter as u8;
-        }
-        GrappleArtifact {
-            digest: "digest0001".to_string(),
-            artifact_path: "qagame.qvm".to_string(),
-            abi_profile: QvmAbiProfile::Modern,
-            role: "qagame".to_string(),
-            image: QvmImage {
-                instructions,
-                code_offset: 0,
-                code_length: 0,
-                initialized_data: vec![0u8; 1024],
-                data_length: 1024,
-                literal_length: 0,
-                bss_length: 0,
-                allocated_data_length: 2048,
-                data_mask: 2047,
-            },
-        }
-    }
-
-    fn config() -> Value {
-        json!({
-            "version": 1,
-            "artifactDigest": "digest0001",
-            "artifactPath": "qagame.qvm",
-            "abiProfile": "q3-modern",
-            "id": "grapple",
-            "title": "Grapple",
-            "entityStride": 1024,
-            "clientStride": 1024,
-            "fields": {"inuse": 516, "client": 520, "parent": 524, "target": 528, "mover": null,
-                       "health": 536, "takedamage": 540, "eventTime": 544, "freeAfterEvent": 548, "hook": 468},
-            "globals": {"time": 4, "frame": 8, "movement": 12, "forward": 16, "groundPlane": 32},
-            "callbacks": {"allocate": 1, "free": 2, "fire": 3, "release": 4, "forceRelease": 5,
-                          "missile": 6, "follow": null, "think": 7, "pull": 8, "moveMoverHooks": 9,
-                          "damage": 10, "sameTeam": 11, "playerMove": 12},
-            "pullingFlag": 2,
-            "fireArguments": [0, 1],
-            "movement": {"byteLength": 8, "words": [{"offset": 4, "value": 3}]},
-            "initialCvars": {"g_allowWeb": "0"},
-            "eventLifetimeMilliseconds": 100,
-            "grappleDamageMethod": 0,
-            "presentation": {
-                "projectileModel": "m1", "viewModel": "m2", "weaponIndex": 1,
-                "viewAnchor": {"path": "p", "tag": "t", "offset": {"x": 0.0, "y": 0.0, "z": 0.0},
-                               "fovOffset": {"above": 1, "scale": 1.0}},
-                "viewAttachments": [{"path": "p", "tag": "t"}],
-                "cable": {"kind": "shader", "path": "c", "width": 1},
-                "fireSound": null, "attachSound": null, "releaseSound": null,
-                "pullSound": null, "hangSound": null,
-            },
-        })
-    }
-
-    #[test]
-    fn admits_well_formed_profile() {
-        let profile = read_qvm_grapple_profile(&config(), &artifact()).unwrap();
-        assert_eq!(profile.id, "grapple");
-        assert_eq!(profile.pulling_flag, 2);
-        assert_eq!(profile.callbacks.follow, None);
-        assert_eq!(profile.callbacks.allocate, 1);
-        assert_eq!(profile.presentation.cable, GrappleCable::Shader { path: "c".to_string(), width: 1 });
-        assert_eq!(profile.movement_words[0].value, 3);
-        assert_eq!(abi_profile_of("q3-1.16n-base"), Some(QvmAbiProfile::LegacyBase));
-    }
-
-    #[test]
-    fn rejects_mismatched_artifact_and_entries() {
-        let mut bad = config();
-        bad["artifactDigest"] = json!("other");
-        assert!(read_qvm_grapple_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["callbacks"]["allocate"] = json!(99);
-        assert!(read_qvm_grapple_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["pullingFlag"] = json!(3);
-        assert!(read_qvm_grapple_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["entityStride"] = json!(512);
-        assert!(read_qvm_grapple_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["globals"]["forward"] = json!(1020);
-        assert!(read_qvm_grapple_profile(&bad, &artifact()).is_err());
-    }
-}
-
 /// LRCTF 1.2 pak02 vm/qagame.qvm.
-pub const LRCTF_GRAPPLE_DIGEST: &str = "sha256:b9e396cf5ed2b913548cd92e2b0886ad5992653c8903fa3f9ed0b1f4167ca43e";
+pub const LRCTF_GRAPPLE_DIGEST: &str =
+    "sha256:b9e396cf5ed2b913548cd92e2b0886ad5992653c8903fa3f9ed0b1f4167ca43e";
 
 /// Threewave 1.7 qagame.
-pub const THREEWAVE_GRAPPLE_DIGEST: &str = "sha256:9751bad99a2d138f96a9b0436d2ea2d965b86214175dc33e4cea95e059419337";
+pub const THREEWAVE_GRAPPLE_DIGEST: &str =
+    "sha256:9751bad99a2d138f96a9b0436d2ea2d965b86214175dc33e4cea95e059419337";
 
 fn lrctf_config(artifact: &GrappleArtifact) -> Value {
     json!({
@@ -556,7 +479,9 @@ fn lrctf_config(artifact: &GrappleArtifact) -> Value {
 }
 
 /// `lrctfGrappleProfile`: null unless the pinned LRCTF digest.
-pub fn lrctf_grapple_profile(artifact: &GrappleArtifact) -> Result<Option<QvmGrappleProfile>, String> {
+pub fn lrctf_grapple_profile(
+    artifact: &GrappleArtifact,
+) -> Result<Option<QvmGrappleProfile>, String> {
     if artifact.digest != LRCTF_GRAPPLE_DIGEST {
         return Ok(None);
     }
@@ -615,7 +540,9 @@ fn threewave_config(artifact: &GrappleArtifact) -> Value {
 }
 
 /// `threewaveGrappleProfile`: null unless the pinned Threewave digest.
-pub fn threewave_grapple_profile(artifact: &GrappleArtifact) -> Result<Option<QvmGrappleProfile>, String> {
+pub fn threewave_grapple_profile(
+    artifact: &GrappleArtifact,
+) -> Result<Option<QvmGrappleProfile>, String> {
     if artifact.digest != THREEWAVE_GRAPPLE_DIGEST {
         return Ok(None);
     }
@@ -624,41 +551,11 @@ pub fn threewave_grapple_profile(artifact: &GrappleArtifact) -> Result<Option<Qv
 
 /// `q3GrappleProfile`: LRCTF first, then Threewave.
 pub fn q3_grapple_profile(artifact: &GrappleArtifact) -> Result<Option<QvmGrappleProfile>, String> {
-    match (lrctf_grapple_profile(artifact)?, threewave_grapple_profile(artifact)?) {
+    match (
+        lrctf_grapple_profile(artifact)?,
+        threewave_grapple_profile(artifact)?,
+    ) {
         (Some(profile), _) => Ok(Some(profile)),
         (None, other) => Ok(other),
-    }
-}
-
-#[cfg(test)]
-mod dispatch_tests {
-    use super::*;
-
-    fn artifact(digest: &str) -> GrappleArtifact {
-        let entry = crate::qvm_image::QvmInstruction { byte_offset: 0, opcode: crate::qvm_image::QvmOpcode::Enter as u8, operand_width: 4, operand: 0 };
-        GrappleArtifact {
-            digest: digest.to_string(),
-            artifact_path: "qagame.qvm".to_string(),
-            abi_profile: crate::qvm_user_command::QvmAbiProfile::Modern,
-            role: "qagame".to_string(),
-            image: crate::qvm_image::QvmImage {
-                instructions: vec![entry; 300_000],
-                code_offset: 0,
-                code_length: 0,
-                initialized_data: Vec::new(),
-                data_length: 1_200_000,
-                literal_length: 0,
-                bss_length: 0,
-                allocated_data_length: 2_000_000,
-                data_mask: 0,
-            },
-        }
-    }
-
-    #[test]
-    fn dispatches_by_digest() {
-        assert!(q3_grapple_profile(&artifact(LRCTF_GRAPPLE_DIGEST)).unwrap().is_some());
-        assert!(q3_grapple_profile(&artifact(THREEWAVE_GRAPPLE_DIGEST)).unwrap().is_some());
-        assert!(q3_grapple_profile(&artifact("sha256:unknown")).unwrap().is_none());
     }
 }

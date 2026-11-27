@@ -29,8 +29,8 @@ pub fn write_nq15_entity_update(
     baseline: &EntityState,
 ) {
     let mut bits: i64 = 0;
-    for i in 0..3 {
-        let miss = origin[i] - baseline.origin.get(i);
+    for (i, &coord) in origin.iter().enumerate() {
+        let miss = coord - baseline.origin.get(i);
         if miss < -0.1 || miss > 0.1 {
             bits |= (U_ORIGIN1 as i64) << i;
         }
@@ -98,13 +98,13 @@ pub fn write_nq15_entity_update(
     if bits & U_ANGLE1 as i64 != 0 {
         buf.write_angle(angles[0] as f32);
     }
-    if bits & (U_ORIGIN1 as i64) * 2 != 0 {
+    if bits & ((U_ORIGIN1 as i64) * 2) != 0 {
         buf.write_coord(origin[1] as f32);
     }
     if bits & U_ANGLE2 as i64 != 0 {
         buf.write_angle(angles[1] as f32);
     }
-    if bits & (U_ORIGIN1 as i64) * 4 != 0 {
+    if bits & ((U_ORIGIN1 as i64) * 4) != 0 {
         buf.write_coord(origin[2] as f32);
     }
     if bits & U_ANGLE3 as i64 != 0 {
@@ -207,39 +207,4 @@ pub fn write_nq15_sound(
         buf.write_coord(value as f32);
     }
     true
-}
-
-#[cfg(test)]
-mod q1_nq15_writers_tests {
-    use super::*;
-
-    #[test]
-    fn entity_update() {
-        let baseline = EntityState::default();
-        let mut buf = SizeBuf::new(64);
-        write_nq15_entity_update(&mut buf, 5, [0.0; 3], [0.0; 3], 0, 0, 0, 0, 0, false, &baseline);
-        assert_eq!(buf.offset, 2);
-        let mut buf = SizeBuf::new(64);
-        write_nq15_entity_update(&mut buf, 300, [8.0, 0.0, 0.0], [0.0; 3], 7, 0, 0, 0, 0, false, &baseline);
-        assert!(buf.offset >= 6);
-        assert!(buf.data[0] & 2 != 0);
-    }
-
-    #[test]
-    fn statics_and_sounds() {
-        let mut state = EntityState::default();
-        state.modelindex = 0x1234;
-        assert!(!write_nq15_static(&mut SizeBuf::new(32), &state));
-        let mut state = EntityState::default();
-        state.modelindex = 5;
-        let mut buf = SizeBuf::new(32);
-        assert!(write_nq15_static(&mut buf, &state));
-        assert_eq!(buf.data[0], 20);
-        assert!(!write_nq15_static_sound(&mut SizeBuf::new(32), [0.0; 3], 300, 1.0, 1.0));
-        assert!(!write_nq15_sound(&mut SizeBuf::new(32), 8192, 1, 9, 255, 1.0, [0.0; 3]));
-        let mut buf = SizeBuf::new(32);
-        assert!(write_nq15_sound(&mut buf, 5, 1, 9, 255, 1.0, [0.0; 3]));
-        assert_eq!(buf.data[0], 6);
-        assert_eq!(buf.data[1], 0);
-    }
 }

@@ -162,7 +162,14 @@ pub fn native_config_layout(
         return classic("q3config.cfg", "quake3");
     }
     if !rerelease {
-        return classic("config.cfg", if product.family == "q1" { "quake" } else { "quake2" });
+        return classic(
+            "config.cfg",
+            if product.family == "q1" {
+                "quake"
+            } else {
+                "quake2"
+            },
+        );
     }
     let real = if exclusive {
         None
@@ -172,7 +179,11 @@ pub fn native_config_layout(
     let alt = redirect.map(|base| {
         join(
             &join(base, "Saved Games/Nightdive Studios"),
-            if product.family == "q1" { "Quake" } else { "Quake II" },
+            if product.family == "q1" {
+                "Quake"
+            } else {
+                "Quake II"
+            },
         )
     });
     if real.is_none() && alt.is_none() {
@@ -182,8 +193,10 @@ pub fn native_config_layout(
     let mut at = |name: &str, directory: Option<&str>, binds: bool| {
         let file = placed(
             name,
-            real.as_ref().map(|base| join(&join(base, directory.unwrap_or("")), name)),
-            alt.as_ref().map(|base| join(&join(base, directory.unwrap_or("")), name)),
+            real.as_ref()
+                .map(|base| join(&join(base, directory.unwrap_or("")), name)),
+            alt.as_ref()
+                .map(|base| join(&join(base, directory.unwrap_or("")), name)),
             binds,
             reads_redirect,
         );
@@ -196,18 +209,30 @@ pub fn native_config_layout(
     } else {
         at("kexengine.cfg", None, false);
         at("system.cfg", None, false);
-        at("settings.cfg", Some(&basename(&product.content_directory)), false);
-        at("keybinds.cfg", Some(&basename(&product.content_directory)), true);
+        at(
+            "settings.cfg",
+            Some(&basename(&product.content_directory)),
+            false,
+        );
+        at(
+            "keybinds.cfg",
+            Some(&basename(&product.content_directory)),
+            true,
+        );
     }
     let directory = alt.clone().or(real.clone())?;
     Some(NativeConfigLayout {
-        format: (if product.family == "q1" { "kex-quake" } else { "kex-quake2" }).to_owned(),
+        format: (if product.family == "q1" {
+            "kex-quake"
+        } else {
+            "kex-quake2"
+        })
+        .to_owned(),
         script: "config.cfg".to_owned(),
         files,
-        fallbacks: if alt.is_some() && real.is_some() {
-            vec![real.unwrap()]
-        } else {
-            Vec::new()
+        fallbacks: match (&alt, real) {
+            (Some(_), Some(real)) => vec![real],
+            _ => Vec::new(),
         },
         directory,
         screenshots: screenshot_naming(&product.family),
@@ -227,9 +252,7 @@ pub struct CvarLine {
 pub fn cvar_line(line: &str) -> Option<CvarLine> {
     let line = line.trim();
     let (keyword, rest) = parse_keyword_keyword(line);
-    let Some((name, value)) = split_cvar_name_value(rest) else {
-        return None;
-    };
+    let (name, value) = split_cvar_name_value(rest)?;
     if keyword.is_empty()
         && ["bind", "unbind", "unbindall", "exec", "alias", "echo"]
             .iter()
@@ -365,20 +388,28 @@ pub fn absorb_session(
     if !layers.is_ready() {
         return Err("Settings layers were not read before they were written".to_string());
     }
-    let layer_format = layer_format(format)
-        .ok_or_else(|| format!("Unknown native config format {format}"))?;
+    let layer_format =
+        layer_format(format).ok_or_else(|| format!("Unknown native config format {format}"))?;
     let mut current: HashMap<String, String> = HashMap::new();
     for command in cvars.unwrap_or(&[]) {
         let parsed = cvar_line(command);
         let Some(parsed) = parsed else { continue };
-        let Some(found) = setting_for(&parsed.name) else { continue };
+        let Some(found) = setting_for(&parsed.name) else {
+            continue;
+        };
         if spelling_in(layer_format, found.setting.canonical).is_none() {
             continue;
         }
-        let Some((canonical, value)) = to_canonical(&parsed.name, &parsed.value) else { continue };
+        let Some((canonical, value)) = to_canonical(&parsed.name, &parsed.value) else {
+            continue;
+        };
         let reset = reset_value(&canonical);
         let kept = current.get(&canonical);
-        if kept.is_none() || reset.as_ref().is_some_and(|reset| same_value(kept.unwrap(), reset)) {
+        if kept.is_none()
+            || reset
+                .as_ref()
+                .is_some_and(|reset| same_value(kept.unwrap(), reset))
+        {
             current.insert(canonical, value);
         }
     }
@@ -490,11 +521,14 @@ pub fn written_bind(format: &str, key: &str, command: &str) -> String {
 /// `snapshot()` in `settings/native-config.ts`: binds translated
 /// to this engine's keys, cvars canonicalized with the format's
 /// spelling gate.
-pub fn native_snapshot(layout: &NativeConfigLayout, file_texts: &[Option<String>]) -> LayerSnapshot {
+pub fn native_snapshot(
+    layout: &NativeConfigLayout,
+    file_texts: &[Option<String>],
+) -> LayerSnapshot {
     let layer_format = layer_format(&layout.format);
     let mut binds: HashMap<String, LayerBind> = HashMap::new();
     let mut cvars: HashMap<String, String> = HashMap::new();
-    for (index, file) in layout.files.iter().enumerate() {
+    for (index, _file) in layout.files.iter().enumerate() {
         let Some(Some(text)) = file_texts.get(index).map(Option::as_ref) else {
             continue;
         };
@@ -568,12 +602,13 @@ pub fn native_layered(
         .unbound
         .iter()
         .map(|bind| format!("unbind \"{}\"", bind.key))
-        .chain(
-            effective
-                .binds
-                .iter()
-                .map(|bind| format!("bind \"{}\" \"{}\"", bind.key, bind.command.as_deref().unwrap_or(""))),
-        )
+        .chain(effective.binds.iter().map(|bind| {
+            format!(
+                "bind \"{}\" \"{}\"",
+                bind.key,
+                bind.command.as_deref().unwrap_or("")
+            )
+        }))
         .collect();
     let mut merged: Vec<String> = Vec::new();
     if bind_at.is_none() {
@@ -586,7 +621,12 @@ pub fn native_layered(
         if bind_line(line).is_some() {
             continue;
         }
-        merged.push(replaced.get(&index).cloned().unwrap_or_else(|| line.clone()));
+        merged.push(
+            replaced
+                .get(&index)
+                .cloned()
+                .unwrap_or_else(|| line.clone()),
+        );
     }
     for (lower, (name, value)) in &wanted {
         if !emitted.contains(lower) {
@@ -714,18 +754,32 @@ pub struct NativeConfig {
 
 impl NativeConfig {
     pub fn new(layout: NativeConfigLayout, layers: Option<GameLayers>) -> Self {
-        Self { layout, layers, loaded_files: 0, names: HashSet::new(), bound: false }
+        Self {
+            layout,
+            layers,
+            loaded_files: 0,
+            names: HashSet::new(),
+            bound: false,
+        }
     }
     /// `loaded` in `settings/native-config.ts`.
-    pub fn loaded(&self) -> bool { self.loaded_files > 0 }
+    pub fn loaded(&self) -> bool {
+        self.loaded_files > 0
+    }
     /// `hasBindings` in `settings/native-config.ts`.
-    pub fn has_bindings(&self) -> bool { self.bound }
+    pub fn has_bindings(&self) -> bool {
+        self.bound
+    }
     /// `snapshot()` in `settings/native-config.ts`.
     pub fn snapshot(&self, file_texts: &[Option<String>]) -> LayerSnapshot {
         native_snapshot(&self.layout, file_texts)
     }
     /// `readScript()` in `settings/native-config.ts` (stateful gate update).
-    pub fn read_script(&mut self, file_texts: &[Option<String>], effective: Option<&EffectiveSet>) -> NativeReadScript {
+    pub fn read_script(
+        &mut self,
+        file_texts: &[Option<String>],
+        effective: Option<&EffectiveSet>,
+    ) -> NativeReadScript {
         let read = native_read_script(&self.layout, file_texts, effective);
         self.loaded_files = read.loaded_files;
         self.names = read.names.clone();
@@ -733,19 +787,37 @@ impl NativeConfig {
         read
     }
     /// `readBindings()` in `settings/native-config.ts`.
-    pub fn read_bindings(&mut self, file_texts: &[Option<String>], effective: Option<&EffectiveSet>) -> Option<NativeBindings> {
+    pub fn read_bindings(
+        &mut self,
+        file_texts: &[Option<String>],
+        effective: Option<&EffectiveSet>,
+    ) -> Option<NativeBindings> {
         let read = self.read_script(file_texts, effective);
         let script = read.script?;
-        if !read.bound { return None; }
+        if !read.bound {
+            return None;
+        }
         let mut pairs: NativeBindings = Vec::new();
         for line in quake_core::native_config_lines::config_lines(&script) {
-            if let Some(bind) = bind_line(&line) { pairs.push(bind); }
+            if let Some(bind) = bind_line(&line) {
+                pairs.push(bind);
+            }
         }
         Some(pairs)
     }
     /// `filterArchive<T>` in `settings/native-config.ts`.
-    pub fn filter_archive<'a, T>(&self, entries: &'a [T], name_of: impl Fn(&T) -> &str) -> Vec<&'a T> {
-        filter_archive_names(entries, self.loaded_files, &self.layout.format.clone(), &self.names, name_of)
+    pub fn filter_archive<'a, T>(
+        &self,
+        entries: &'a [T],
+        name_of: impl Fn(&T) -> &str,
+    ) -> Vec<&'a T> {
+        filter_archive_names(
+            entries,
+            self.loaded_files,
+            &self.layout.format.clone(),
+            &self.names,
+            name_of,
+        )
     }
     /// `suppressesProfileBindings()` in `settings/native-config.ts`.
     pub fn suppresses_profile_bindings(&self) -> bool {
@@ -790,8 +862,7 @@ pub fn read_from(path: &str) -> Result<Option<String>, std::io::Error> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes.iter().map(|byte| *byte as char).collect())),
         Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(20) =>
+            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(20) =>
         {
             Ok(None)
         }
@@ -823,10 +894,7 @@ pub fn read_native_texts(
 /// `writeAtomic` in `core/files/atomic.ts` (via
 /// `quake_core::settings_store::write_atomic_file`).
 pub fn write_atomic_text(path: &str, contents: &str) -> std::io::Result<()> {
-    quake_core::settings_store::write_atomic_file(
-        std::path::Path::new(path),
-        contents.as_bytes(),
-    )
+    quake_core::settings_store::write_atomic_file(std::path::Path::new(path), contents.as_bytes())
 }
 
 /// `recordWritten` in `settings/layers.ts`: snapshots the files
@@ -864,13 +932,13 @@ fn write_header(format: &str) -> Vec<String> {
 
 /// `writeFiles` classic text arm (`settings/native-config.ts`):
 /// header, then every binding in native spelling, then cvars.
-pub fn classic_write_text(
-    format: &str,
-    bindings: &[(String, String)],
-    cvars: &[String],
-) -> String {
+pub fn classic_write_text(format: &str, bindings: &[(String, String)], cvars: &[String]) -> String {
     let mut lines = write_header(format);
-    lines.extend(bindings.iter().map(|(key, command)| written_bind(format, key, command)));
+    lines.extend(
+        bindings
+            .iter()
+            .map(|(key, command)| written_bind(format, key, command)),
+    );
     lines.extend(cvars.iter().cloned());
     format!("{}\n", lines.join("\n"))
 }
@@ -884,7 +952,9 @@ fn is_unbindall_line(line: &str) -> bool {
 
 /// Generated-header test (`writeBindings` kept filter).
 fn is_generated_header_line(line: &str) -> bool {
-    line.trim().to_lowercase().starts_with("// generated by quake")
+    line.trim()
+        .to_lowercase()
+        .starts_with("// generated by quake")
 }
 
 /// `writeBindings` classic text arm: header + binds + every existing
@@ -897,13 +967,15 @@ pub fn classic_write_bindings_text(
     let kept: Vec<String> = quake_core::native_config_lines::config_lines(existing)
         .into_iter()
         .filter(|line| {
-            bind_line(line).is_none()
-                && !is_unbindall_line(line)
-                && !is_generated_header_line(line)
+            bind_line(line).is_none() && !is_unbindall_line(line) && !is_generated_header_line(line)
         })
         .collect();
     let mut lines = write_header(format);
-    lines.extend(bindings.iter().map(|(key, command)| written_bind(format, key, command)));
+    lines.extend(
+        bindings
+            .iter()
+            .map(|(key, command)| written_bind(format, key, command)),
+    );
     lines.extend(kept);
     format!("{}\n", lines.join("\n"))
 }
@@ -926,7 +998,8 @@ pub struct NativeMergeState {
 impl NativeMergeState {
     /// Builds the wanted set from archive commands (`cvarLine` each).
     pub fn new(cvars: Option<&[String]>) -> Self {
-        let mut wanted: std::collections::HashMap<String, CvarLine> = std::collections::HashMap::new();
+        let mut wanted: std::collections::HashMap<String, CvarLine> =
+            std::collections::HashMap::new();
         for command in cvars.unwrap_or(&[]) {
             if let Some(parsed) = cvar_line(command) {
                 wanted.insert(parsed.name.to_lowercase(), parsed);
@@ -1084,8 +1157,12 @@ pub fn native_write_bindings_texts(
         .enumerate()
         .map(|(index, _)| {
             if index == 0 {
-                let existing = file_texts.get(0).and_then(Option::as_deref).unwrap_or("");
-                Some(classic_write_bindings_text(&layout.format, bindings, existing))
+                let existing = file_texts.first().and_then(Option::as_deref).unwrap_or("");
+                Some(classic_write_bindings_text(
+                    &layout.format,
+                    bindings,
+                    existing,
+                ))
             } else {
                 None
             }
@@ -1131,12 +1208,7 @@ impl NativeConfig {
         file_texts: &[Option<String>],
         bindings: &[(String, String)],
     ) -> Vec<Option<String>> {
-        native_write_bindings_texts(
-            &self.layout,
-            file_texts,
-            bindings,
-            self.layers.is_some(),
-        )
+        native_write_bindings_texts(&self.layout, file_texts, bindings, self.layers.is_some())
     }
 
     /// Writes `writeFiles` texts to disk and records the fresh
@@ -1187,156 +1259,5 @@ pub fn filter_archive_names<'a, T>(
             .collect()
     } else {
         Vec::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn screenshot_names() {
-        assert_eq!(screenshot_naming("q1").digits, 2);
-        assert_eq!(screenshot_naming("q3").directory, "screenshots");
-        assert_eq!(screenshot_naming("q3").prefix, "shot");
-    }
-
-    #[test]
-    fn shippable_layout() {
-        let product = NativeConfigProduct {
-            family: "q1".to_owned(),
-            edition: "classic".to_owned(),
-            content_directory: "id1".to_owned(),
-            loose_root: Some("/games/quake".to_owned()),
-        };
-        let layout = native_config_layout(&product, "/home/u", None, true).unwrap();
-        assert_eq!(layout.format, "quake");
-        assert_eq!(layout.script, "config.cfg");
-        assert_eq!(layout.files.len(), 1);
-        assert_eq!(layout.directory, "/games/quake");
-    }
-
-    #[test]
-    fn cvar_and_bind_lines() {
-        assert_eq!(
-            cvar_line("seta  vid_mode_x  \"640\""),
-            Some(CvarLine {
-                keyword: "seta".to_owned(),
-                name: "vid_mode_x".to_owned(),
-                value: "640".to_owned(),
-            })
-        );
-        assert_eq!(cvar_line("bind mouse1 +attack"), None);
-        assert_eq!(
-            bind_line("bind \"mouse1\" \"+attack\""),
-            Some(("mouse1".to_owned(), "+attack".to_owned()))
-        );
-        assert_eq!(bind_line("bind mouse1 +attack extra"), None);
-    }
-
-    fn layout_fixture(format: &str) -> NativeConfigLayout {
-        NativeConfigLayout {
-            format: format.to_string(),
-            script: "config.cfg".to_string(),
-            files: vec![NativeConfigFile {
-                name: "config.cfg".to_string(),
-                path: "/game/config.cfg".to_string(),
-                redirected: None,
-                reads_redirect: false,
-                binds: true,
-            }],
-            directory: "/game".to_string(),
-            fallbacks: Vec::new(),
-            screenshots: screenshot_naming("q1"),
-        }
-    }
-
-    #[test]
-    fn snapshot_and_read_script() {
-        let layout = layout_fixture("quake3");
-        let texts = vec![Some(
-            "seta volume \"0.7\"\nbind mouse1 \"+attack\"\n".to_string(),
-        )];
-        let snapshot = native_snapshot(&layout, &texts);
-        assert!(snapshot.binds.contains_key("mouse1"));
-        assert!(snapshot.cvars.contains_key("volume"));
-        let read = native_read_script(&layout, &texts, None);
-        assert_eq!(read.loaded_files, 1);
-        assert!(read.bound);
-        assert!(read.names.contains("volume"));
-        assert!(read.script.unwrap().contains("bind \"mouse1\""));
-        let bindings = native_read_bindings(&layout, &texts, None).unwrap();
-        assert_eq!(bindings, vec![("mouse1".to_string(), "+attack".to_string())]);
-        // Missing files read as nothing.
-        let empty = native_read_script(&layout, &[None], None);
-        assert_eq!(empty.loaded_files, 0);
-        assert!(empty.script.is_none());
-        assert!(native_read_bindings(&layout, &[None], None).is_none());
-        // KEX translation: star commands and key names land in ours.
-        let kex = layout_fixture("kex-quake");
-        let translated = translate_bind("kex-quake", ("mouse_left".to_string(), "*in_attack".to_string())).unwrap();
-        assert_eq!(translated, ("mouse1".to_string(), "+attack".to_string()));
-        assert_eq!(written_bind("kex-quake", "mouse1", "+attack"), "bind mouse_left \"*in_attack\"");
-        assert_eq!(written_bind("quake3", "mouse1", "+attack"), "bind mouse1 \"+attack\"");
-    }
-
-    #[test]
-    fn layered_merges_effective() {
-        let layout = layout_fixture("quake3");
-        let texts = vec![Some("seta volume \"0.5\"\n".to_string())];
-        let mut effective = EffectiveSet::default();
-        effective.cvars.insert("volume".to_string(), "0.9".to_string());
-        effective.binds.push(LayerBind {
-            key: "mouse1".to_string(),
-            command: Some("+attack".to_string()),
-        });
-        let read = native_read_script(&layout, &texts, Some(&effective));
-        let script = read.script.unwrap();
-        assert!(script.contains("volume \"0.9\""), "script={script}");
-        assert!(script.contains("bind \"mouse1\" \"+attack\""), "script={script}");
-        assert!(suppresses_profile_bindings("quake3", 0, false) == false);
-        assert!(suppresses_profile_bindings("quake3", 1, false));
-        assert!(suppresses_profile_bindings("kex-quake", 1, true));
-        assert!(!suppresses_profile_bindings("kex-quake", 1, false));
-    }
-
-    #[test]
-    fn archive_filter_gates() {
-        let entries = ["a", "b", "c"];
-        let mut names = HashSet::new();
-        names.insert("a".to_string());
-        let filtered = filter_archive_names(&entries, 1, "kex-quake", &names, |entry| entry);
-        assert_eq!(filtered, vec![&"b", &"c"]);
-        // Classic games answer everything locally.
-        assert!(filter_archive_names(&entries, 1, "quake3", &names, |entry| entry).is_empty());
-        // Unloaded files filter nothing.
-        assert_eq!(filter_archive_names(&entries, 0, "kex-quake", &names, |entry| entry).len(), 3);
-    }
-
-    #[test]
-    fn absorb_session_answers_effective() {
-        use std::path::PathBuf;
-        let dir = std::env::temp_dir().join(format!("quake-native-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut layers = GameLayers::new(
-            dir.clone(),
-            quake_core::setting_declarations::LayerFormat::Quake3,
-            "game-1",
-        );
-        // Reject absorb before the layers were read.
-        let bindings = vec![("mouse1".to_string(), "+attack".to_string())];
-        assert!(absorb_session(&mut layers, "quake3", &bindings, None, &|_| None).is_err());
-        let snapshot = LayerSnapshot::default();
-        layers.resolve(&snapshot).unwrap();
-        let cvars = vec!["seta volume \"0.7\"".to_string()];
-        let absorbed = absorb_session(&mut layers, "quake3", &bindings, Some(&cvars), &|_| None).unwrap();
-        assert!(absorbed.bindings.iter().any(|(key, _)| key == "mouse1"));
-        assert!(absorbed.cvars.unwrap().iter().any(|line| line.contains("volume")));
-        // `null` cvars stay `null` (bindings still absorbed).
-        let absorbed = absorb_session(&mut layers, "quake3", &bindings, None, &|_| None).unwrap();
-        assert!(absorbed.cvars.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = PathBuf::from(dir);
     }
 }

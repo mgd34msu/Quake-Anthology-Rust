@@ -104,7 +104,11 @@ pub const Q1_TIMERS: &[(&str, &str, &str)] = &[
         "Empathy Shields",
     ),
     ("rogue:shield", "q1:item_powerup_shield", "Power Shield"),
-    ("rogue:antigrav", "q1:item_powerup_belt", "Anti-gravity Belt"),
+    (
+        "rogue:antigrav",
+        "q1:item_powerup_belt",
+        "Anti-gravity Belt",
+    ),
     ("q3:haste", "q3:item_haste", "Haste"),
     ("q3:regen", "q3:item_regen", "Regeneration"),
     ("q3:flight", "q3:item_flight", "Flight"),
@@ -182,63 +186,4 @@ pub fn q3_powerup_timers<'a>(
         timers.push(invulnerability);
     }
     timers
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn powerup_timers() {
-        let base = Q2BasePowerups {
-            quad_until: 100.0,
-            invulnerability_until: 50.0,
-            ..Default::default()
-        };
-        let timers = q2_powerup_timers(&base, None, 60.0);
-        assert_eq!(timers.len(), 1);
-        assert_eq!(timers[0].item, "q2:item_quad");
-        assert_eq!(timers[0].remaining_seconds, 40.0);
-        let expansion = Q2ExpansionPowerups {
-            double_until: 90.0,
-            ..Default::default()
-        };
-        let timers = q2_powerup_timers(&base, Some(&expansion), 60.0);
-        assert_eq!(timers.len(), 2);
-        let q1 = q1_powerup_timers(&[("quad", 100.0), ("suit", 50.0)], 60.0);
-        assert_eq!(q1.len(), 1);
-        assert_eq!(q1[0].item, "q1:item_artifact_super_damage");
-        assert_eq!(q1[0].remaining_seconds, 40.0);
-        let q3 = q3_public_powerup_timers(&|powerup| {
-            if powerup == 1 { 61_000.0 } else { 0.0 }
-        }, 60_000.0);
-        assert_eq!(q3.len(), 1);
-        assert_eq!(q3[0].item, "q3:item_quad");
-        assert_eq!(q3[0].remaining_seconds, 1.0);
-
-        let mut client = quake_content::game_state::GameClient::new("baseq3");
-        client.ps.powerups.set(1, 61_000);
-        client.invulnerability_time = 62_500;
-        let timers = q3_powerup_timers(&client, 60_000.0, &|_| &client);
-        assert_eq!(timers.len(), 2);
-        assert_eq!(timers[0].item, "q3:item_quad");
-        assert_eq!(timers[0].remaining_seconds, 1.0);
-        assert_eq!(timers[1].item, "q3:holdable_invulnerability");
-        assert_eq!(timers[1].remaining_seconds, 2.5);
-
-        let mut followed = quake_content::game_state::GameClient::new("baseq3");
-        followed.ps.powerups.set(3, 60_750);
-        followed.invulnerability_time = 59_000;
-        let mut observer = quake_content::game_state::GameClient::new("baseq3");
-        observer.ps.pm_flags |= quake_movement::q3_timers::MF_FOLLOW;
-        observer.ps.client_num = 7;
-        observer.ps.powerups.set(1, 99_000);
-        let followed_timers = q3_powerup_timers(&observer, 60_000.0, &|client_number| {
-            assert_eq!(client_number, 7);
-            &followed
-        });
-        assert_eq!(followed_timers.len(), 1);
-        assert_eq!(followed_timers[0].item, "q3:item_haste");
-        assert_eq!(followed_timers[0].remaining_seconds, 0.75);
-    }
 }

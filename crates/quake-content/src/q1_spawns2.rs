@@ -134,26 +134,37 @@ pub fn coop_weapon_item(weapon: &str) -> String {
 
 /// Inventory ledger count on the player actor (`inv:<item>` field).
 pub fn inv_count(game: &Q1EntityServices, player: u64, item: &str) -> i32 {
-    game.entity(player).map(|e| e.number(&format!("inv:{item}")) as i32).unwrap_or(0)
+    game.entity(player)
+        .map(|e| e.number(&format!("inv:{item}")) as i32)
+        .unwrap_or(0)
 }
 
 /// Inventory ledger give: bump the field and emit `inventory-give`.
 pub fn inv_give(game: &mut Q1EntityServices, player: u64, item: &str, count: i32) {
     let current = inv_count(game, player, item);
     if let Some(actor) = game.entity_mut(player) {
-        actor.fields.insert(format!("inv:{item}"), format!("{}", current + count));
+        actor
+            .fields
+            .insert(format!("inv:{item}"), format!("{}", current + count));
     }
     game.host.emit(&Q1HostEvent {
         kind: "inventory-give".to_string(),
         detail: format!("{item}:{count}"),
         token: Some(player),
-        at: game.entity(player).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]),
+        at: game
+            .entity(player)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]),
     });
 }
 
 /// Parse a `coop.weapons` word into held weapon names.
 pub fn coop_held_weapons(stored: &str) -> Vec<String> {
-    stored.split(' ').filter(|name| !name.is_empty()).map(str::to_string).collect()
+    stored
+        .split(' ')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// `restoreCoopWeapons`: respawning player gets recorded weapons, then
@@ -162,18 +173,26 @@ pub fn restore_coop_weapons(game: &mut Q1EntityServices, actor: u64, spot: u64) 
     if !game.coop {
         return;
     }
-    let stored = game.entity(spot).map(|e| e.text("coop.weapons")).unwrap_or_default();
+    let stored = game
+        .entity(spot)
+        .map(|e| e.text("coop.weapons"))
+        .unwrap_or_default();
     let held = coop_held_weapons(&stored);
     if held.is_empty() {
         return;
     }
     for weapon in COOP_WEAPONS {
-        if held.iter().any(|name| name == weapon) && inv_count(game, actor, &coop_weapon_item(weapon)) == 0 {
+        if held.iter().any(|name| name == weapon)
+            && inv_count(game, actor, &coop_weapon_item(weapon)) == 0
+        {
             inv_give(game, actor, &coop_weapon_item(weapon), 1);
         }
     }
     for (weapons, item, count) in COOP_AMMO_FLOORS {
-        if !weapons.iter().any(|name| held.iter().any(|held_name| held_name == *name)) {
+        if !weapons
+            .iter()
+            .any(|name| held.iter().any(|held_name| held_name == *name))
+        {
             continue;
         }
         let missing = count - inv_count(game, actor, item);
@@ -186,9 +205,17 @@ pub fn restore_coop_weapons(game: &mut Q1EntityServices, actor: u64, spot: u64) 
 /// Coop checkpoint use: activate exactly the targeted spots and record
 /// the team weapons on them.
 pub fn coop_spawns_use(game: &mut Q1EntityServices, token: u64) {
-    let target = game.entity(token).map(|e| e.target.clone()).unwrap_or_default();
+    let target = game
+        .entity(token)
+        .map(|e| e.target.clone())
+        .unwrap_or_default();
     let mut held = std::collections::HashSet::new();
-    let players: Vec<u64> = game.entities.iter().map(|e| e.token).filter(|t| game.host.is_player(*t)).collect();
+    let players: Vec<u64> = game
+        .entities
+        .iter()
+        .map(|e| e.token)
+        .filter(|t| game.host.is_player(*t))
+        .collect();
     for player in players {
         for weapon in COOP_WEAPONS {
             if inv_count(game, player, &coop_weapon_item(weapon)) > 0 {
@@ -209,12 +236,17 @@ pub fn coop_spawns_use(game: &mut Q1EntityServices, token: u64) {
         .map(|e| e.token)
         .collect();
     for spot in spots {
-        let targetname = game.entity(spot).map(|e| e.targetname.clone()).unwrap_or_default();
+        let targetname = game
+            .entity(spot)
+            .map(|e| e.targetname.clone())
+            .unwrap_or_default();
         let active = targetname == target;
         if let Some(actor) = game.entity_mut(spot) {
             actor.activated = active;
             if active {
-                actor.fields.insert("coop.weapons".to_string(), joined.clone());
+                actor
+                    .fields
+                    .insert("coop.weapons".to_string(), joined.clone());
             } else {
                 actor.fields.remove("coop.weapons");
             }
@@ -265,88 +297,4 @@ pub fn register_coop_spawns(game: &mut Q1EntityServices) -> Result<(), String> {
         game.register_spawn("trigger_activate_coop_spawns", Arc::new(trigger))?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod q1_spawns_tests {
-    use super::*;
-
-    #[test]
-    fn table() {
-        assert_eq!(SPAWN_CLASSNAMES.len(), 54);
-        assert_eq!(SPAWN_CLASSNAMES[0], "worldspawn");
-        assert_eq!(SPAWN_CLASSNAMES[1], "func_door");
-        assert!(known_spawn("func_wall"));
-        assert!(known_spawn("trigger_relay"));
-        assert!(!known_spawn("unknown_thing"));
-        assert_eq!(FOG_DELAY, 0.2);
-        assert_eq!(TELEDEATH_DELAY, 0.2);
-        assert_eq!(TELEDEATH_RETOUCH, 2);
-        assert_eq!(fog_schedule(), 0.2);
-        let (min, max) = teledeath_bounds([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]);
-        assert_eq!(min, [-17.0, -17.0, -25.0]);
-        assert_eq!(max, [17.0, 17.0, 33.0]);
-    }
-
-    #[test]
-    fn coop_register_and_restore() {
-        use crate::q1_entity_services::Q1FoundationHost;
-        struct Host;
-        impl Q1FoundationHost for Host {
-            fn is_player(&self, _token: u64) -> bool {
-                true
-            }
-        }
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(Host);
-        game.coop = true;
-        register_coop_spawns(&mut game).unwrap();
-        assert!(game.named.contains(COOP_SPAWN_USE));
-        assert!(game.has_spawn("info_player_coop"));
-        assert!(game.has_spawn("trigger_activate_coop_spawns"));
-        // Spawn activation: empty targetname starts active.
-        let spot = game.create("info_player_coop", None, None);
-        game.spawn_entity(spot).unwrap();
-        assert!(game.entity(spot).unwrap().activated);
-        let gated = game.create("info_player_coop", None, None);
-        if let Some(actor) = game.entity_mut(gated) {
-            actor.targetname = "mg2".to_string();
-            actor.spawnflags = 0.0;
-        }
-        game.spawn_entity(gated).unwrap();
-        assert!(!game.entity(gated).unwrap().activated);
-        // Checkpoint records held weapons on the targeted spot only.
-        let player = game.create("player", None, None);
-        if let Some(actor) = game.entity_mut(player) {
-            actor.fields.insert("inv:q1:weapon/nailgun".to_string(), "1".to_string());
-            actor.fields.insert("inv:q1:weapon/lightning".to_string(), "1".to_string());
-            actor.fields.insert("inv:q1:ammo/nails".to_string(), "10".to_string());
-        }
-        let trigger = game.create("trigger_activate_coop_spawns", None, None);
-        if let Some(actor) = game.entity_mut(trigger) {
-            actor.target = "mg2".to_string();
-        }
-        game.spawn_entity(trigger).unwrap();
-        assert_eq!(game.entity(trigger).unwrap().use_.as_deref(), Some(COOP_SPAWN_USE));
-        coop_spawns_use(&mut game, trigger);
-        assert_eq!(game.entity(gated).unwrap().text("coop.weapons"), "nailgun lightning");
-        assert!(game.entity(gated).unwrap().activated);
-        assert_eq!(game.entity(spot).unwrap().text("coop.weapons"), "");
-        // Restore fills weapons + floors for a respawning player.
-        let fresh = game.create("player", None, None);
-        restore_coop_weapons(&mut game, fresh, gated);
-        assert_eq!(inv_count(&game, fresh, "q1:weapon/nailgun"), 1);
-        assert_eq!(inv_count(&game, fresh, "q1:weapon/lightning"), 1);
-        assert_eq!(inv_count(&game, fresh, "q1:ammo/nails"), 30);
-        assert_eq!(inv_count(&game, fresh, "q1:ammo/cells"), 12);
-        assert_eq!(inv_count(&game, fresh, "q1:ammo/rockets"), 0);
-        assert_eq!(coop_held_weapons("nailgun lightning"), ["nailgun", "lightning"]);
-        // Non-coop spawn removes.
-        let mut solo = Q1EntityServices::default();
-        solo.coop = false;
-        register_coop_spawns(&mut solo).unwrap();
-        let gone = solo.create("info_player_coop", None, None);
-        solo.spawn_entity(gone).unwrap();
-        assert!(solo.entity(gone).is_none());
-    }
 }

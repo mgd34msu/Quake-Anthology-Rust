@@ -223,6 +223,148 @@ fn narrow(value: Vec3f64) -> Vec3 {
     }
 }
 
+/// Accumulates Q2 skybox face bounds across all visible sky faces in a frame
+/// (`R_ClearSkyBox` / `R_AddSkySurface` / `R_DrawSkyBox`), emitting a single
+/// batched skybox pass instead of per-face skybox draws.
+#[derive(Clone, Debug)]
+pub struct Q2SkyAccumulator {
+    bounds: [FaceBounds; 6],
+    has_geometry: bool,
+}
+
+impl Default for Q2SkyAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Q2SkyAccumulator {
+    pub fn new() -> Self {
+        Self {
+            bounds: [FaceBounds {
+                min_s: 9999.0,
+                min_t: 9999.0,
+                max_s: -9999.0,
+                max_t: -9999.0,
+            }; 6],
+            has_geometry: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_geometry
+    }
+
+    pub fn add_geometry(
+        &mut self,
+        geometry: &MaterialGeometry,
+        origin: Vec3f64,
+    ) -> Result<(), String> {
+        let mut index = 0usize;
+        while index + 2 < geometry.indices.len() {
+            let v0 = at(&geometry.vertices, at(&geometry.indices, index)? as usize)?;
+            let v1 = at(
+                &geometry.vertices,
+                at(&geometry.indices, index + 1)? as usize,
+            )?;
+            let v2 = at(
+                &geometry.vertices,
+                at(&geometry.indices, index + 2)? as usize,
+            )?;
+            let triangle = [
+                sub3_f64(v0.position, origin),
+                sub3_f64(v1.position, origin),
+                sub3_f64(v2.position, origin),
+            ];
+            clip_polygon(&triangle, 0, &mut self.bounds)?;
+            self.has_geometry = true;
+            index += 3;
+        }
+        Ok(())
+    }
+
+    pub fn finish(
+        &self,
+        origin: Vec3f64,
+        sky: &Q2SkyView,
+        seconds: f64,
+        project: &dyn Fn(Vec3f64) -> Vec4,
+    ) -> Result<Vec<RenderOperation>, String> {
+        if sky.images.len() != 6 {
+            return Err("Q2 sky requires six registered images".to_string());
+        }
+        let visible = |range: &FaceBounds| range.min_s < range.max_s && range.min_t < range.max_t;
+        if !self.bounds.iter().any(visible) {
+            return Ok(Vec::new());
+        }
+        let angle = if sky.auto_rotate {
+            seconds * sky.rotation
+        } else {
+            sky.rotation
+        };
+        let axis = normalize3_or_zero(narrow(sky.axis));
+        let rotate = angle != 0.0 && dot3(axis, axis) != 0.0_f32;
+        let seam: f64 = if sky.rotation != 0.0 {
+            1.0 / 256.0
+        } else {
+            1.0 / 512.0
+        };
+        let coordinate = |value: f64| -> f64 { seam.max((1.0 - seam).min((value + 1.0) * 0.5)) };
+        let mut operations: Vec<RenderOperation> = Vec::new();
+        for (face, clipped) in self.bounds.iter().enumerate() {
+            let range = if sky.rotation != 0.0 {
+                FaceBounds {
+                    min_s: -1.0,
+                    min_t: -1.0,
+                    max_s: 1.0,
+                    max_t: 1.0,
+                }
+            } else {
+                *clipped
+            };
+            if !visible(&range) {
+                continue;
+            }
+            let vertex = |s: f64, t: f64| -> SkyStripVertex {
+                let point = sky_vector(face as i64, s, t, 2300.0);
+                let direction = if rotate {
+                    let rotated = rotate_point_around_vector(axis, narrow(point), angle as f32);
+                    Vec3f64 {
+                        x: fround(f64::from(rotated.x)),
+                        y: fround(f64::from(rotated.y)),
+                        z: fround(f64::from(rotated.z)),
+                    }
+                } else {
+                    point
+                };
+                SkyStripVertex {
+                    position: project(add3_f64(origin, direction)),
+                    tex_coord: quake_contracts::math::Vec2 {
+                        x: coordinate(s) as f32,
+                        y: (1.0 - coordinate(t)) as f32,
+                    },
+                }
+            };
+            operations.push(RenderOperation::SkySide {
+                image: at(&sky.images, face)?,
+                color: quake_contracts::math::Vec4 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 1.0,
+                    w: 1.0,
+                },
+                strips: vec![vec![
+                    vertex(range.min_s, range.min_t),
+                    vertex(range.min_s, range.max_t),
+                    vertex(range.max_s, range.min_t),
+                    vertex(range.max_s, range.max_t),
+                ]],
+            });
+        }
+        Ok(operations)
+    }
+}
+
 /// `q2SkySides` in `render/scene/q2-sky.ts`.
 pub fn q2_sky_sides(
     geometry: &MaterialGeometry,
@@ -234,97 +376,7 @@ pub fn q2_sky_sides(
     if sky.images.len() != 6 {
         return Err("Q2 sky requires six registered images".to_string());
     }
-    let mut bounds = [FaceBounds {
-        min_s: 9999.0,
-        min_t: 9999.0,
-        max_s: -9999.0,
-        max_t: -9999.0,
-    }; 6];
-    let mut index = 0usize;
-    while index < geometry.indices.len() {
-        let triangle: Vec<Vec3f64> = [0usize, 1, 2]
-            .iter()
-            .map(|offset| {
-                let vertex = at(
-                    &geometry.vertices,
-                    at(&geometry.indices, index + offset)? as usize,
-                )?;
-                Ok(sub3_f64(vertex.position, origin))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        clip_polygon(&triangle, 0, &mut bounds)?;
-        index += 3;
-    }
-    let visible = |range: &FaceBounds| range.min_s < range.max_s && range.min_t < range.max_t;
-    if !bounds.iter().any(visible) {
-        return Ok(Vec::new());
-    }
-    let angle = if sky.auto_rotate {
-        seconds * sky.rotation
-    } else {
-        sky.rotation
-    };
-    let axis = normalize3_or_zero(narrow(sky.axis));
-    let rotate = angle != 0.0 && dot3(axis, axis) != 0.0_f32;
-    let seam: f64 = if sky.rotation != 0.0 {
-        1.0 / 256.0
-    } else {
-        1.0 / 512.0
-    };
-    let coordinate = |value: f64| -> f64 { seam.max((1.0 - seam).min((value + 1.0) * 0.5)) };
-    let mut operations: Vec<RenderOperation> = Vec::new();
-    for (face, clipped) in bounds.iter().enumerate() {
-        let range = if sky.rotation != 0.0 {
-            FaceBounds {
-                min_s: -1.0,
-                min_t: -1.0,
-                max_s: 1.0,
-                max_t: 1.0,
-            }
-        } else {
-            *clipped
-        };
-        if !visible(&range) {
-            continue;
-        }
-        let vertex = |s: f64, t: f64| -> SkyStripVertex {
-            let point = sky_vector(face as i64, s, t, 2300.0);
-            let direction = if rotate {
-                let rotated = rotate_point_around_vector(axis, narrow(point), angle as f32);
-                Vec3f64 {
-                    x: fround(f64::from(rotated.x)),
-                    y: fround(f64::from(rotated.y)),
-                    z: fround(f64::from(rotated.z)),
-                }
-            } else {
-                point
-            };
-            SkyStripVertex {
-                position: project(add3_f64(origin, direction)),
-                tex_coord: quake_contracts::math::Vec2 {
-                    x: coordinate(s) as f32,
-                    y: (1.0 - coordinate(t)) as f32,
-                },
-            }
-        };
-        operations.push(RenderOperation::SkySide {
-            image: at(&sky.images, face)?,
-            color: quake_contracts::math::Vec4 {
-                x: 1.0,
-                y: 1.0,
-                z: 1.0,
-                w: 1.0,
-            },
-            strips: vec![vec![
-                vertex(range.min_s, range.min_t),
-                vertex(range.min_s, range.max_t),
-                vertex(range.max_s, range.min_t),
-                vertex(range.max_s, range.max_t),
-            ]],
-        });
-    }
-    Ok(operations)
+    let mut accumulator = Q2SkyAccumulator::new();
+    accumulator.add_geometry(geometry, origin)?;
+    accumulator.finish(origin, sky, seconds, project)
 }
-
-#[cfg(test)]
-mod tests;

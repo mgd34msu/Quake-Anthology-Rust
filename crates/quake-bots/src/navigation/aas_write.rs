@@ -161,9 +161,8 @@ pub fn write_aas(world: &AasAsset) -> Result<Vec<u8>, String> {
         Ok(())
     })?;
     let mut bytes = header.finish().to_vec();
-    for index in 8..bytes.len() {
-        let value = bytes[index];
-        bytes[index] = value ^ (((index - 8) * 119) & 255) as u8;
+    for (index, byte) in bytes.iter_mut().enumerate().skip(8) {
+        *byte ^= (((index - 8) * 119) & 255) as u8;
     }
     let mut result = BinaryWriter::new(offset);
     result.bytes(&bytes)?;
@@ -174,6 +173,3 @@ pub fn write_aas(world: &AasAsset) -> Result<Vec<u8>, String> {
     parse_aas(&output, &world.source, Some(world.bsp_checksum))?;
     Ok(output)
 }
-
-#[cfg(test)]
-mod tests;

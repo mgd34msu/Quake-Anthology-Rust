@@ -14,9 +14,9 @@
 
 pub mod biguint;
 mod binary;
-mod contained;
 mod bounded_queue;
 mod cleanup;
+mod contained;
 pub mod deque;
 mod event_ring;
 mod id_index;
@@ -30,8 +30,8 @@ pub use binary::{
     load_i32_le, load_u16_le, load_u32_le, store_f32_le, store_f64_le, store_u16_le, store_u32_le,
 };
 pub use bounded_queue::BoundedQueue;
-pub use contained::contained_file_parts;
 pub use cleanup::{Cleanup, CleanupStack};
+pub use contained::contained_file_parts;
 pub use event_ring::{EventCursor, EventRing, EventRingStats};
 pub use id_index::{IdIndex, IdIndexCursor};
 pub use sha256::{sha256, sha256_hex};

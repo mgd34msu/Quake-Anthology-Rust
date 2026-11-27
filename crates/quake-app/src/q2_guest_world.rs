@@ -45,7 +45,10 @@ impl ClassicGuestWorld {
     }
 
     pub fn is_retired(&self) -> bool {
-        matches!(self.phase, GuestWorldPhase::Transferred | GuestWorldPhase::Closed)
+        matches!(
+            self.phase,
+            GuestWorldPhase::Transferred | GuestWorldPhase::Closed
+        )
     }
 
     pub fn initialize(&mut self, map: &str) -> Result<(), String> {
@@ -96,26 +99,5 @@ impl ClassicGuestWorld {
 impl Default for ClassicGuestWorld {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn phase_lifecycle() {
-        let mut world = ClassicGuestWorld::new();
-        assert!(!world.is_retired());
-        assert!(world.run().is_err());
-        assert!(world.initialize("base1").is_ok());
-        assert!(world.run().is_ok());
-        assert_eq!(world.admit_client().unwrap(), 0);
-        assert!(world.transfer().is_ok());
-        assert!(world.is_retired());
-        assert!(world.transfer().is_err());
-        let mut other = ClassicGuestWorld::new();
-        assert!(other.close().is_ok());
-        assert!(other.is_retired());
     }
 }

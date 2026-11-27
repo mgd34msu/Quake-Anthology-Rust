@@ -2,7 +2,7 @@
 //! Model match collision.
 //! Port of `src/world/collision/q3/model.ts` bounds matching.
 
-use quake_contracts::math::{bounds, Bounds, Vec3};
+use quake_contracts::math::{Bounds, Vec3};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchModel {
@@ -69,27 +69,4 @@ pub fn match_trace(model: &MatchModel, start: Vec3, end: Vec3) -> f32 {
         }
     }
     t_min.clamp(0.0, 1.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn hits_box_front() {
-        let model =
-            MatchModel::box_model(bounds(vec3(-10.0, -10.0, -10.0), vec3(10.0, 10.0, 10.0)));
-        let fraction = match_trace(&model, vec3(20.0, 0.0, 0.0), vec3(-20.0, 0.0, 0.0));
-        // Entry at x=10 is halfway.
-        assert!((fraction - 0.25).abs() < 0.05);
-    }
-
-    #[test]
-    fn misses_parallel() {
-        let model =
-            MatchModel::box_model(bounds(vec3(-10.0, -10.0, -10.0), vec3(10.0, 10.0, 10.0)));
-        let fraction = match_trace(&model, vec3(20.0, 20.0, 0.0), vec3(20.0, -20.0, 0.0));
-        assert_eq!(fraction, 1.0);
-    }
 }

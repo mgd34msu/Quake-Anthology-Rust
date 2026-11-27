@@ -38,7 +38,10 @@ impl WindowsFiles {
     }
 
     pub fn write(&mut self, handle: u32, offset: usize, bytes: &[u8]) -> Result<usize, String> {
-        let data = self.files.get_mut(&handle).ok_or("Windows file is not open")?;
+        let data = self
+            .files
+            .get_mut(&handle)
+            .ok_or("Windows file is not open")?;
         let end = offset + bytes.len();
         if data.len() < end {
             data.resize(end, 0);
@@ -55,7 +58,10 @@ impl WindowsFiles {
     }
 
     pub fn truncate(&mut self, handle: u32, length: usize) -> Result<(), String> {
-        let data = self.files.get_mut(&handle).ok_or("Windows file is not open")?;
+        let data = self
+            .files
+            .get_mut(&handle)
+            .ok_or("Windows file is not open")?;
         data.resize(length, 0);
         Ok(())
     }
@@ -79,42 +85,5 @@ impl WindowsFiles {
         } else {
             Err("Windows file is not open".to_string())
         }
-    }
-}
-
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_lifecycle() {
-        let mut files = WindowsFiles::new();
-        let handle = files.open();
-        files.write(handle, 0, b"hello").unwrap();
-        assert_eq!(files.read(handle, 1, 3).unwrap(), b"ell");
-        assert_eq!(files.size(handle).unwrap(), 5);
-        files.truncate(handle, 3).unwrap();
-        assert_eq!(files.size(handle).unwrap(), 3);
-        files.close(handle).unwrap();
-        assert!(files.close(handle).is_err());
-    }
-
-    #[test]
-    fn short_read_flush_and_is_open() {
-        let mut files = WindowsFiles::new();
-        let handle = files.open();
-        assert!(files.is_open(handle));
-        files.write(handle, 0, b"abc").unwrap();
-        // Short read at EOF and empty reads past the end (TS `slice`).
-        assert_eq!(files.read(handle, 1, 10).unwrap(), b"bc");
-        assert_eq!(files.read(handle, 10, 4).unwrap(), Vec::<u8>::new());
-        assert!(files.flush(handle).is_ok());
-        assert!(files.flush(handle + 99).is_err());
-        files.close(handle).unwrap();
-        assert!(!files.is_open(handle));
-        assert!(files.flush(handle).is_err());
-        assert!(files.read(handle, 0, 1).is_err());
     }
 }

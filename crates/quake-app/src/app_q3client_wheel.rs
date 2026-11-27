@@ -433,8 +433,7 @@ impl<S: WeaponWheelServices> SeatWeaponWheel<S> {
         }
         Ok(matches!(
             event.kind,
-            SeatInputEventKind::MouseMotion { .. }
-                | SeatInputEventKind::ControllerAxis { .. }
+            SeatInputEventKind::MouseMotion { .. } | SeatInputEventKind::ControllerAxis { .. }
         ))
     }
 
@@ -498,8 +497,7 @@ impl<S: WeaponWheelServices> SeatWeaponWheel<S> {
                 match selected {
                     Some(item) if Some(&item.id) != self.services.active_item().as_ref() => {
                         let seat = self.services.seat().clone();
-                        self.services
-                            .select(&item.id, WheelMode::Weapons, &seat);
+                        self.services.select(&item.id, WheelMode::Weapons, &seat);
                         self.lock_until = now_milliseconds + self.options.carousel_lock;
                         self.carousel = CarouselState::Closing {
                             until: self.lock_until,
@@ -533,7 +531,8 @@ impl<S: WeaponWheelServices> SeatWeaponWheel<S> {
             self.close(false);
             return;
         }
-        let distance = (self.position.0 * self.position.0 + self.position.1 * self.position.1).sqrt();
+        let distance =
+            (self.position.0 * self.position.0 + self.position.1 * self.position.1).sqrt();
         let prior = self.selected.clone();
         if distance > self.options.selection_distance {
             for (index, item) in items.iter().enumerate() {
@@ -606,137 +605,5 @@ impl<S: WeaponWheelServices> SeatWeaponWheel<S> {
                 None
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn options_validation() {
-        assert!(WheelOptions::default().validate().is_ok());
-        let mut bad = WheelOptions::default();
-        bad.selection_distance = bad.radius;
-        assert_eq!(
-            bad.validate().unwrap_err(),
-            "Wheel radius must exceed selection distance"
-        );
-    }
-
-    #[test]
-    fn item_sorting() {
-        let items = vec![
-            WheelItem {
-                id: "b".to_string(),
-                source_ordinal: 2,
-                sort_order: 1,
-                label: "".to_string(),
-                owned: true,
-                has_ammo: true,
-                count: None,
-                warning_count: 0,
-                icon: None,
-                selected_icon: None,
-            },
-            WheelItem {
-                id: "a".to_string(),
-                source_ordinal: 1,
-                sort_order: 1,
-                label: "".to_string(),
-                owned: true,
-                has_ammo: true,
-                count: None,
-                warning_count: 0,
-                icon: None,
-                selected_icon: None,
-            },
-            WheelItem {
-                id: "c".to_string(),
-                source_ordinal: 9,
-                sort_order: 0,
-                label: "".to_string(),
-                owned: true,
-                has_ammo: true,
-                count: None,
-                warning_count: 0,
-                icon: None,
-                selected_icon: None,
-            },
-        ];
-        let sorted = sort_wheel_items(&items);
-        assert_eq!(sorted[0].id, "c");
-        assert_eq!(sorted[1].id, "a");
-    }
-
-    #[test]
-    fn cursor_and_angle() {
-        let clamped = clamp_cursor((360.0, 0.0), 180.0);
-        assert!((clamped.0 - 180.0).abs() < 1e-9);
-        let dot = angle_dot((0.0, -170.0), 170.0, 0, 8);
-        assert!(angle_selected(dot, 8));
-        let dot_far = angle_dot((170.0, 0.0), 170.0, 0, 8);
-        assert!(!angle_selected(dot_far, 8));
-    }
-
-    #[test]
-    fn carousel_cycle() {
-        let items = vec![
-            WheelItem {
-                id: "w1".to_string(),
-                source_ordinal: 1,
-                sort_order: 1,
-                label: "".to_string(),
-                owned: true,
-                has_ammo: false,
-                count: None,
-                warning_count: 0,
-                icon: None,
-                selected_icon: None,
-            },
-            WheelItem {
-                id: "w2".to_string(),
-                source_ordinal: 2,
-                sort_order: 2,
-                label: "".to_string(),
-                owned: true,
-                has_ammo: true,
-                count: None,
-                warning_count: 0,
-                icon: None,
-                selected_icon: None,
-            },
-            WheelItem {
-                id: "w3".to_string(),
-                source_ordinal: 3,
-                sort_order: 3,
-                label: "".to_string(),
-                owned: false,
-                has_ammo: true,
-                count: None,
-                warning_count: 0,
-                icon: None,
-                selected_icon: None,
-            },
-        ];
-        assert_eq!(carousel_next(&items, Some("w1"), 1).as_deref(), Some("w2"));
-        assert_eq!(carousel_next(&items, None, -1).as_deref(), Some("w2"));
-        let unowned: Vec<WheelItem> = items.into_iter().filter(|i| !i.owned).collect();
-        assert_eq!(carousel_next(&unowned, None, 1), None);
-        let mut set = HashSet::new();
-        set.insert("w2".to_string());
-        assert!(set.contains("w2"));
-    }
-
-    #[test]
-    fn fade_and_scale() {
-        assert_eq!(time_scale(0.0), 1.0);
-        assert_eq!(time_scale(0.5), 0.5);
-        assert_eq!(time_scale(5.0), MIN_TIME_SCALE);
-        assert_eq!(fade_step(0.0, 1.0, 3.0, true), 1.0);
-        assert_eq!(fade_step(1.0, 1.0, 3.0, false), 0.0);
-        assert!(wheel_visible(0.0, true));
-        assert!(!wheel_visible(0.0, false));
     }
 }

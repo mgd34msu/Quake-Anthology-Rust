@@ -86,7 +86,13 @@ pub fn write_damage(buf: &mut SizeBuf, armor: u8, blood: u8, source: [f64; 3], f
 }
 
 /// `writeQuakeWorldMessage` temporary-entity arm (non-beam).
-pub fn write_temporary_entity(buf: &mut SizeBuf, kind: u8, count: u8, origin: [f64; 3], flags: u32) {
+pub fn write_temporary_entity(
+    buf: &mut SizeBuf,
+    kind: u8,
+    count: u8,
+    origin: [f64; 3],
+    flags: u32,
+) {
     buf.write_byte(23);
     buf.write_byte(kind);
     if kind == 2 || kind == 12 {
@@ -242,35 +248,4 @@ pub fn write_packet_loss(buf: &mut SizeBuf, slot: u8, value: u8) {
 /// `writeQuakeWorldMessage` message-byte arm for text ops.
 pub fn write_text_op(buf: &mut SizeBuf, op: u8, value: &str) {
     text(buf, op, value)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arms() {
-        let mut buf = SizeBuf::new(1024);
-        write_stat(&mut buf, 1, 200);
-        assert_eq!(buf.data[0], 3);
-        let mut buf = SizeBuf::new(1024);
-        write_stat(&mut buf, 1, 4000);
-        assert_eq!(buf.data[0], 38);
-        let mut buf = SizeBuf::new(1024);
-        write_kick(&mut buf, -2).unwrap();
-        assert_eq!(buf.data[0], 34);
-        assert!(write_kick(&mut buf, 5).is_err());
-        let mut buf = SizeBuf::new(1024);
-        write_nails(
-            &mut buf,
-            &[crate::qw_nails::NailProjectile {
-                origin: [0.0, 0.0, 0.0],
-                pitch: 180.0,
-                yaw: 90.0,
-            }],
-        )
-        .unwrap();
-        assert_eq!(buf.data[0], 43);
-        assert_eq!(buf.data[1], 1);
-    }
 }

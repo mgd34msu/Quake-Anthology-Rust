@@ -34,7 +34,8 @@ use crate::app_audio_host::{
     AudioOutputFormat, DEFAULT_EFFECTS_VOLUME,
 };
 use crate::app_audio_music_host::{
-    ApplicationMusicHost, MusicPlaybackHost, MusicSource, PlaybackReason,
+    ApplicationMusicHost, MusicControls, MusicPlaybackHost, MusicSource, PlaybackReason,
+    DEFAULT_MUSIC_GAIN,
 };
 use crate::audio_commands::APPLICATION_AUDIO_COMMANDS;
 use crate::music_settings::{read_music_settings, MusicPreferences};
@@ -49,6 +50,45 @@ pub const UI_SOUND_CAPACITY: usize = 1024;
 pub const EFFECT_SOUND_CAPACITY: usize = 8192;
 /// Cgame-frame ring capacity (`new EventRing(1024)` in TS).
 pub const CGAME_FRAME_CAPACITY: usize = 1024;
+
+/// Q3 footstep path table (`Q3_FOOTSTEP_PATHS` in
+/// `content/q3/presentation/character-resources.ts`):
+/// `(kind, file-stem)` pairs. `preloadCharacterFootsteps`
+/// warms the selected kind plus `splash` and `metal`.
+pub const Q3_FOOTSTEP_PATHS: &[(&str, &str)] = &[
+    ("normal", "step"),
+    ("boot", "boot"),
+    ("flesh", "flesh"),
+    ("mech", "mech"),
+    ("energy", "energy"),
+    ("splash", "splash"),
+    ("metal", "clank"),
+];
+
+/// Six-significant-digit volume text (`Number(x.toPrecision(6))`
+/// in the `soundinfo` command in TS).
+pub fn soundinfo_volume(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let abs = value.abs();
+    // Significant-digit formatting mirroring `toPrecision(6)`:
+    // pick decimals so 6 significant digits are retained, then
+    // strip trailing zeros like `Number(...)` printing.
+    let exponent = abs.log10().floor() as i32;
+    let decimals = if exponent >= 0 {
+        (5 - exponent).max(0) as usize
+    } else {
+        (5 - exponent) as usize
+    };
+    let formatted = format!("{:.*}", decimals, value);
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Q3 `EntityEvent` codes (`movement/q3/constants.ts`).
 pub mod ev {
@@ -171,10 +211,17 @@ pub trait UnifiedAudioEngine {
     fn output_configuration(&self) -> Option<OutputInfo>;
     fn queued_frames(&self) -> i64;
     fn sample_clock(&self) -> i64;
-    fn select_output(&mut self, device: Option<&str>, format: AudioOutputFormat, restart: bool)
-        -> Result<(), String>;
-    fn select_output_format(&mut self, device: Option<&str>, format: AudioOutputFormat)
-        -> Result<(), String> {
+    fn select_output(
+        &mut self,
+        device: Option<&str>,
+        format: AudioOutputFormat,
+        restart: bool,
+    ) -> Result<(), String>;
+    fn select_output_format(
+        &mut self,
+        device: Option<&str>,
+        format: AudioOutputFormat,
+    ) -> Result<(), String> {
         self.select_output(device, format, false)
     }
     fn detach_output(&mut self) -> Result<(), String>;
@@ -217,8 +264,18 @@ pub trait UnifiedAudioEngine {
         origin: Vec3,
         owner: Option<PresentationOwner>,
     );
-    fn clear_q3_seat_loops(&mut self, seat: &SeatId, kill_all: bool, owner: Option<PresentationOwner>);
-    fn stop_q3_seat_loop(&mut self, seat: &SeatId, actor: &ActorId, owner: Option<PresentationOwner>);
+    fn clear_q3_seat_loops(
+        &mut self,
+        seat: &SeatId,
+        kill_all: bool,
+        owner: Option<PresentationOwner>,
+    );
+    fn stop_q3_seat_loop(
+        &mut self,
+        seat: &SeatId,
+        actor: &ActorId,
+        owner: Option<PresentationOwner>,
+    );
     fn release_q3_seat_owner(&mut self, seat: &SeatId, owner: PresentationOwner);
     fn begin_loop_frame(&mut self);
     fn end_loop_frame(&mut self) -> Result<(), String>;
@@ -266,7 +323,9 @@ pub fn same_presentation_owner(
     left: Option<&PresentationOwner>,
     right: &PresentationOwner,
 ) -> bool {
-    left.is_some_and(|owner| owner.provider == right.provider && owner.generation == right.generation)
+    left.is_some_and(|owner| {
+        owner.provider == right.provider && owner.generation == right.generation
+    })
 }
 
 /// Drain one admission ring through its cursor, then retire
@@ -294,6 +353,99 @@ pub struct ApplicationAudioCommand {
     pub args: Vec<String>,
     pub seat: Option<SeatId>,
     pub registrations: Vec<(String, Option<LoadedSound>)>,
+    /// Per-request print sink (`print?` in TS): when present, console
+    /// output is captured here via [`ApplicationAudioLive::command_with_print`]
+    /// instead of the [`SoundResolver::warn`] seam (`this.print` in TS).
+    pub print: Option<String>,
+}
+
+impl ApplicationAudioCommand {
+    /// Command without a per-request print override (`print` is `None`).
+    pub fn new(
+        name: impl Into<String>,
+        args: Vec<String>,
+        seat: Option<SeatId>,
+        registrations: Vec<(String, Option<LoadedSound>)>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            args,
+            seat,
+            registrations,
+            print: None,
+        }
+    }
+}
+
+/// `ApplicationAudioOptions` (`audio.ts`): optional constructor
+/// overrides, resolved with TS defaults (`q3TeamGame` false,
+/// `deferOutput` false, `deviceName` null, `effectsVolume` 0.7,
+/// `musicVolume` the music default 0.25).
+#[derive(Clone, Debug, Default)]
+pub struct ApplicationAudioOptions {
+    /// `q3TeamGame` in TS is a live `() => boolean`; sampled at
+    /// construction here (`set_q3_team_game` re-samples later).
+    pub q3_team_game: Option<bool>,
+    /// `musicControls` in TS; owned by the pre-built music seam.
+    pub music_controls: Option<MusicControls>,
+    /// `outputFormat` in TS; owned by the pre-built engine seam.
+    pub output_format: Option<AudioOutputFormat>,
+    /// `deferOutput === true` skips opening the output device.
+    pub defer_output: bool,
+    /// `deviceName ?? null` in TS: absent and explicit null both
+    /// open the system default.
+    pub device_name: Option<String>,
+    /// `effectsVolume ?? 0.7` in TS.
+    pub effects_volume: Option<f64>,
+    /// `musicVolume ?? music.volume` (0.25) in TS.
+    pub music_volume: Option<f64>,
+}
+
+impl ApplicationAudioOptions {
+    /// TS defaults: effects 0.7, music 0.25, system default device.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_effects_volume(mut self, value: f64) -> Self {
+        self.effects_volume = Some(value);
+        self
+    }
+
+    pub fn with_music_volume(mut self, value: f64) -> Self {
+        self.music_volume = Some(value);
+        self
+    }
+
+    pub fn with_device_name(mut self, value: Option<String>) -> Self {
+        self.device_name = value;
+        self
+    }
+
+    pub fn with_defer_output(mut self, value: bool) -> Self {
+        self.defer_output = value;
+        self
+    }
+}
+
+/// Write the active format into `(rate, bits, channels)` cvar values
+/// (`writeAudioOutputCvars` in `audio/output-settings.ts`).
+pub fn output_format_cvars(format: AudioOutputFormat) -> (i64, i64, i64) {
+    match format {
+        AudioOutputFormat::Mono16 => (44100, 16, 1),
+        AudioOutputFormat::Stereo16 => (44100, 16, 2),
+    }
+}
+
+/// Read a format from `(rate, bits, channels)` cvar values
+/// (`readAudioOutputCvars` in `audio/output-settings.ts`).
+pub fn output_format_from_cvars(cvars: (i64, i64, i64)) -> AudioOutputFormat {
+    let (_, _, channels) = cvars;
+    if channels == 1 {
+        AudioOutputFormat::Mono16
+    } else {
+        AudioOutputFormat::Stereo16
+    }
 }
 
 /// Per-actor audio state (`ActorAudio` in `audio.ts`).
@@ -516,6 +668,12 @@ pub enum PresEvent {
         actor: ActorId,
         rerelease: bool,
     },
+    Q2MissionObjective {
+        owner: Option<PresentationOwner>,
+        content: String,
+        actor: Option<ActorId>,
+        talk_sound: bool,
+    },
     Q3Character {
         owner: Option<PresentationOwner>,
         content: String,
@@ -544,6 +702,7 @@ impl PresEvent {
             | PresEvent::Q2View { owner, .. }
             | PresEvent::Q2Chase { owner, .. }
             | PresEvent::Q2Muzzle { owner, .. }
+            | PresEvent::Q2MissionObjective { owner, .. }
             | PresEvent::Q3Character { owner, .. } => owner.as_ref(),
         }
     }
@@ -629,7 +788,13 @@ pub struct ApplicationAudioLive<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: 
     world_music: Option<String>,
     world_sounds: Option<String>,
     q3_footstep_kind: String,
+    /// Construction options (`ApplicationAudioOptions` in TS).
+    options: ApplicationAudioOptions,
 }
+
+/// `ApplicationAudio` (`audio.ts`): the live class over a
+/// [`UnifiedAudioEngine`] (alias for [`ApplicationAudioLive`]).
+pub type ApplicationAudio<E, M, R> = ApplicationAudioLive<E, M, R>;
 
 impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationAudioLive<E, M, R> {
     /// `ApplicationAudio` constructor (output opened unless
@@ -712,6 +877,15 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             world_music: None,
             world_sounds: None,
             q3_footstep_kind: "normal".to_string(),
+            options: ApplicationAudioOptions {
+                q3_team_game: Some(false),
+                music_controls: None,
+                output_format: None,
+                defer_output,
+                device_name: device_name.map(|value| value.to_string()),
+                effects_volume: Some(effects_volume),
+                music_volume: Some(music_volume),
+            },
         };
         live.engine.set_doppler_enabled(doppler_source);
         live.volume = effects_volume;
@@ -721,8 +895,8 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         if defer_output {
             return Ok(live);
         }
-        let mut try_open = |device: Option<&str>| live.engine.open_device(device);
-        let outcome = open_output_device(device_name, |device| try_open(device));
+        let try_open = |device: Option<&str>| live.engine.open_device(device);
+        let outcome = open_output_device(device_name, try_open);
         match outcome {
             Ok(outcome) => {
                 if let Some(warning) = outcome.warning {
@@ -732,6 +906,64 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// `ApplicationAudio` constructor with [`ApplicationAudioOptions`]
+    /// (TS `options: ApplicationAudioOptions = {}`): resolves the
+    /// TS defaults (`?? 0.7` / `?? 0.25` / `?? null` / `?? false`)
+    /// and delegates to [`Self::new`] with the resolved scalars.
+    /// `output_format` and `music_controls` ride the pre-built
+    /// engine and music seams (TS passes them into `UnifiedAudio` /
+    /// `ApplicationMusic` before this object exists); they are
+    /// retained in [`Self::options`] for host queries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        engine: E,
+        music: ApplicationMusicHost<M>,
+        resolver: R,
+        seed: u32,
+        character_model: &str,
+        doppler_source: bool,
+        options: ApplicationAudioOptions,
+        audio_content: &str,
+        audio_family: &str,
+        character_content: &str,
+        character_family: &str,
+        map_entities_content: &str,
+        map_family: &str,
+        q1_bsp: bool,
+    ) -> Result<Self, String> {
+        let effects_volume = options.effects_volume.unwrap_or(DEFAULT_VOLUME);
+        let music_volume = options.music_volume.unwrap_or(DEFAULT_MUSIC_GAIN);
+        let defer_output = options.defer_output;
+        let device_name = options.device_name.clone();
+        let mut live = Self::new(
+            engine,
+            music,
+            resolver,
+            seed,
+            character_model,
+            doppler_source,
+            device_name.as_deref(),
+            defer_output,
+            effects_volume,
+            music_volume,
+            audio_content,
+            audio_family,
+            character_content,
+            character_family,
+            map_entities_content,
+            map_family,
+            q1_bsp,
+        )?;
+        live.options = options.clone();
+        live.q3_team_game = options.q3_team_game.unwrap_or(false);
+        Ok(live)
+    }
+
+    /// Construction options (`ApplicationAudioOptions` in TS).
+    pub fn options(&self) -> &ApplicationAudioOptions {
+        &self.options
     }
 
     /// Session seed (`GameRandom` seed in TS).
@@ -766,17 +998,31 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
     }
 
     /// `selectOutputFormat` (`audio.ts`): select, then persist
-    /// the active format into the bound output cvars.
+    /// the active format into the bound output cvars
+    /// (`writeAudioOutputCvars(this.outputCvars, this.outputFormat)`).
     pub fn select_output_format(&mut self, format: AudioOutputFormat) -> Result<(), String> {
         let device = self.engine.selected_output();
-        self.engine.select_output_format(device.as_deref(), format)?;
+        self.engine
+            .select_output_format(device.as_deref(), format)?;
+        if self.output_cvars.is_some() {
+            self.output_cvars = Some(output_format_cvars(self.output_format()));
+        }
         Ok(())
     }
 
+    /// Bound output cvars (`outputCvars` in TS).
+    pub fn output_cvars(&self) -> Option<(i64, i64, i64)> {
+        self.output_cvars
+    }
+
     /// `restartOutput` (`audio.ts`): reselect from bound cvars
-    /// when present, else keep the active format.
+    /// when present (`readAudioOutputCvars(this.outputCvars)`),
+    /// else keep the active format.
     pub fn restart_output(&mut self) -> Result<(), String> {
-        let format = self.output_format();
+        let format = match self.output_cvars {
+            Some(cvars) => output_format_from_cvars(cvars),
+            None => self.output_format(),
+        };
         let device = self.engine.selected_output();
         self.engine.select_output(device.as_deref(), format, true)
     }
@@ -817,8 +1063,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
     /// the reverb definitions behind the engine seam.
     pub fn prepare_environment(&mut self) {
         self.environment_prepared = true;
-        self.engine
-            .set_geometry_transmission(self.geometry_enabled);
+        self.engine.set_geometry_transmission(self.geometry_enabled);
     }
 
     /// `syncGeometry` (`audio.ts`): transmission follows
@@ -960,9 +1205,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             .unwrap_or_else(|| {
                 if family == "q2" {
                     actor
-                        .map(|id| {
-                            self.actor(id).model.clone()
-                        })
+                        .map(|id| self.actor(id).model.clone())
                         .unwrap_or_else(|| "male".to_string())
                 } else {
                     self.character_model.clone()
@@ -1006,39 +1249,40 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
     }
 
     /// `preloadCharacterFootsteps` (`audio.ts`): Q3 only.
+    /// Walks `Q3_FOOTSTEP_PATHS`, warming the selected
+    /// footsteps kind (`q3Footsteps` in TS) plus `metal` and
+    /// `splash`, four variants each.
     pub fn preload_character_footsteps(&mut self) {
         if self.character_family != "q3" {
             return;
         }
         let content = self.character_content.clone();
-        for (index, name) in ["step", "clank", "splash", "step"].iter().enumerate() {
-            let _ = index;
-            let _ = name;
-        }
-        // The resolver owns the footsteps config; the cache warms
-        // the four-step set the TS preloader walks.
-        for step in ["step1", "step2", "step3", "step4", "clank1", "clank2", "clank3", "clank4", "splash1", "splash2", "splash3", "splash4"] {
-            let path = format!("player/footsteps/{step}.wav");
-            let _ = self.load_sound(&content, &path, "q3", None, None);
+        let selected = self
+            .footsteps
+            .get(&content)
+            .cloned()
+            .unwrap_or_else(|| self.q3_footstep_kind.clone());
+        for (kind, stem) in Q3_FOOTSTEP_PATHS {
+            if *kind == selected.as_str() || *kind == "metal" || *kind == "splash" {
+                for index in 1..=4 {
+                    let path = format!("player/footsteps/{stem}{index}.wav");
+                    let _ = self.load_sound(&content, &path, "q3", None, None);
+                }
+            }
         }
     }
 
     /// `playHaptics` gate (`audio.ts`): actor sounds in a seat
     /// while haptics are bound. The tactile load itself stays
     /// host-bound; the gate is the orchestration contract.
-    pub fn play_haptics(
-        &self,
-        actor: Option<&ActorId>,
-        audience: &AudioAudience,
-    ) -> bool {
+    pub fn play_haptics(&self, actor: Option<&ActorId>, audience: &AudioAudience) -> bool {
         if !self.haptics_bound {
             return false;
         }
-        match (actor, audience) {
-            (Some(_), AudioAudience::World) => true,
-            (Some(_), AudioAudience::Seat(_)) => true,
-            _ => false,
-        }
+        matches!(
+            (actor, audience),
+            (Some(_), AudioAudience::World | AudioAudience::Seat(_))
+        )
     }
 
     /// `play` (`audio.ts`): owner-revision gate, then one-shot
@@ -1060,8 +1304,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
     ) {
         let key = presentation_owner_key(owner.as_ref());
         let revision = *self.owner_revisions.get(&key).unwrap_or(&0);
-        let Some(sound) = self.load_sound(content, path, family, actor.as_ref(), None)
-        else {
+        let Some(sound) = self.load_sound(content, path, family, actor.as_ref(), None) else {
             return;
         };
         if self.closed
@@ -1095,9 +1338,17 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
 
     /// `playMusic` (`audio.ts`): owner gate, request staleness,
     /// Q2 playlist arm, then the music host `play`.
-    pub fn play_music(&mut self, content: &MusicContent, track: &str, owner: Option<PresentationOwner>) {
+    pub fn play_music(
+        &mut self,
+        content: &MusicContent,
+        track: &str,
+        owner: Option<PresentationOwner>,
+    ) {
         if let Some(item) = &owner {
-            if self.retired_owners.contains(&presentation_owner_key(Some(item))) {
+            if self
+                .retired_owners
+                .contains(&presentation_owner_key(Some(item)))
+            {
                 return;
             }
         }
@@ -1121,11 +1372,16 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             return;
         }
         if let Some(item) = &owner {
-            if self.retired_owners.contains(&presentation_owner_key(Some(item))) {
+            if self
+                .retired_owners
+                .contains(&presentation_owner_key(Some(item)))
+            {
                 return;
             }
         }
-        let _ = self.music.play(source, track, content.has_fallback, Some((shuffle, tracks)));
+        let _ = self
+            .music
+            .play(source, track, content.has_fallback, Some((shuffle, tracks)));
     }
 
     fn music_shuffle(&self) -> bool {
@@ -1232,7 +1488,13 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         self.engine.stop_loop(actor, audience, owner.as_deref());
     }
 
-    fn chat(&mut self, content: &str, family: &str, target: Option<ActorId>, audience: &AudioAudience) {
+    fn chat(
+        &mut self,
+        content: &str,
+        family: &str,
+        target: Option<ActorId>,
+        audience: &AudioAudience,
+    ) {
         let listeners = self.listeners.clone();
         for listener in &listeners {
             if let AudioAudience::Seat(seat) = audience {
@@ -1241,13 +1503,33 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 }
             }
             if let Some(target_id) = &target {
-                if listener.actor.as_ref().is_some_and(|id| !id.equals(target_id)) {
+                if listener
+                    .actor
+                    .as_ref()
+                    .is_some_and(|id| !id.equals(target_id))
+                {
                     continue;
                 }
             }
             let seat_audience = AudioAudience::Seat(listener.seat.clone());
-            let path = if family == "q3" { "player/talk.wav" } else { "misc/talk.wav" };
-            self.play(content, family, path, None, None, 0, 1.0, 0.0, 0.0, seat_audience, None);
+            let path = if family == "q3" {
+                "player/talk.wav"
+            } else {
+                "misc/talk.wav"
+            };
+            self.play(
+                content,
+                family,
+                path,
+                None,
+                None,
+                0,
+                1.0,
+                0.0,
+                0.0,
+                seat_audience,
+                None,
+            );
         }
     }
 
@@ -1267,7 +1549,9 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         match base {
             ev::PAIN => {
                 let pain_time = self.actor(actor).pain_time;
-                if (time_ms - pain_time).abs() < 500 {
+                // `((time - painTime) | 0) < 500` in TS: negative
+                // deltas (time going backwards) also suppress.
+                if ((time_ms - pain_time) as i32) < 500 {
                     return;
                 }
                 self.actor(actor).pain_time = time_ms;
@@ -1282,12 +1566,36 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     100
                 };
                 let path = format!("*pain{bucket}_1.wav");
-                self.play(&character_content, "q3", &path, Some(actor.clone()), None, 3, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    &path,
+                    Some(actor.clone()),
+                    None,
+                    3,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::DEATH1 | ev::DEATH2 | ev::DEATH3 => {
-                let index = (base - ev::DEATH1 + 1) as i64;
+                let index = base - ev::DEATH1 + 1;
                 let path = format!("*death{index}.wav");
-                self.play(&character_content, "q3", &path, Some(actor.clone()), None, 3, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    &path,
+                    Some(actor.clone()),
+                    None,
+                    3,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::JUMP_PAD => {
                 let origin = self.snapshot.as_ref().and_then(|snapshot| {
@@ -1298,37 +1606,169 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         .map(|body| body.origin)
                 });
                 if let Some(position) = origin {
-                    self.play(&character_content, "q3", "world/jumppad.wav", None, Some(position), 3, 1.0, 1.0, 0.0, audience.clone(), None);
+                    self.play(
+                        &character_content,
+                        "q3",
+                        "world/jumppad.wav",
+                        None,
+                        Some(position),
+                        3,
+                        1.0,
+                        1.0,
+                        0.0,
+                        audience.clone(),
+                        None,
+                    );
                 }
-                self.play(&character_content, "q3", "*jump1.wav", Some(actor.clone()), None, 3, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "*jump1.wav",
+                    Some(actor.clone()),
+                    None,
+                    3,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::JUMP => {
-                self.play(&character_content, "q3", "*jump1.wav", Some(actor.clone()), None, 3, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "*jump1.wav",
+                    Some(actor.clone()),
+                    None,
+                    3,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::TAUNT => {
-                self.play(&character_content, "q3", "*taunt.wav", Some(actor.clone()), None, 3, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "*taunt.wav",
+                    Some(actor.clone()),
+                    None,
+                    3,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::FALL_SHORT => {
-                self.play(&character_content, "q3", "player/land1.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "player/land1.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::FALL_MEDIUM => {
-                self.play(&character_content, "q3", "*pain100_1.wav", Some(actor.clone()), None, 3, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "*pain100_1.wav",
+                    Some(actor.clone()),
+                    None,
+                    3,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::FALL_FAR => {
                 self.actor(actor).pain_time = time_ms;
-                self.play(&character_content, "q3", "*fall1.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "*fall1.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::WATER_TOUCH => {
-                self.play(&character_content, "q3", "player/watr_in.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "player/watr_in.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::WATER_LEAVE => {
-                self.play(&character_content, "q3", "player/watr_out.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "player/watr_out.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::WATER_UNDER => {
-                self.play(&character_content, "q3", "player/watr_un.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "player/watr_un.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::WATER_CLEAR => {
-                self.play(&character_content, "q3", "*gasp.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "*gasp.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::FOOTSTEP | ev::FOOTSTEP_METAL | ev::FOOTSPLASH | ev::FOOTWADE | ev::SWIM => {
                 let kind = if base == ev::FOOTSTEP {
@@ -1350,22 +1790,94 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 };
                 let index = (self.rand() & 3) + 1;
                 let path = format!("player/footsteps/{name}{index}.wav");
-                self.play(&character_content, "q3", &path, Some(actor.clone()), None, 5, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    &path,
+                    Some(actor.clone()),
+                    None,
+                    5,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::PLAYER_TELEPORT_IN => {
-                self.play(&character_content, "q3", "world/telein.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "world/telein.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::PLAYER_TELEPORT_OUT => {
-                self.play(&character_content, "q3", "world/teleout.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "world/teleout.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::GIB_PLAYER => {
-                self.play(&character_content, "q3", "player/gibsplt1.wav", Some(actor.clone()), None, 5, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "player/gibsplt1.wav",
+                    Some(actor.clone()),
+                    None,
+                    5,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::ITEM_POP | ev::ITEM_RESPAWN => {
-                self.play(&character_content, "q3", "items/respawn1.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "items/respawn1.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::CHANGE_WEAPON => {
-                self.play(&character_content, "q3", "weapons/change.wav", Some(actor.clone()), None, 0, 1.0, 1.0, 0.0, audience, None);
+                self.play(
+                    &character_content,
+                    "q3",
+                    "weapons/change.wav",
+                    Some(actor.clone()),
+                    None,
+                    0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    audience,
+                    None,
+                );
             }
             ev::STOPLOOPINGSOUND => {
                 self.stop_loop(actor, &audience, None);
@@ -1408,7 +1920,12 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
     /// per-kind routing with the revision gate.
     pub fn receive(&mut self, events: &[PresEvent], audience: &AudioAudience, music: bool) {
         for source in events {
-            if let PresEvent::Owner { owner, kind, sequence } = source {
+            if let PresEvent::Owner {
+                owner,
+                kind,
+                sequence,
+            } = source
+            {
                 let key = presentation_owner_key(Some(owner));
                 if *kind == OwnerKind::Retired {
                     self.retired_owners.insert(key.clone());
@@ -1444,7 +1961,13 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                             .as_ref()
                             .is_some_and(|item| same_presentation_owner(Some(item), owner))
                     })
-                    .map(|entry| (entry.actor.clone(), entry.audience.clone(), entry.loop_owner.clone()))
+                    .map(|entry| {
+                        (
+                            entry.actor.clone(),
+                            entry.audience.clone(),
+                            entry.loop_owner.clone(),
+                        )
+                    })
                     .collect();
                 for (actor, loop_audience, loop_owner) in retiring {
                     self.stop_loop(&actor, &loop_audience, loop_owner);
@@ -1474,7 +1997,12 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 continue;
             }
             match source {
-                PresEvent::Music { owner, content, track, paused } => {
+                PresEvent::Music {
+                    owner,
+                    content,
+                    track,
+                    paused,
+                } => {
                     if !music {
                         continue;
                     }
@@ -1509,9 +2037,18 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         self.play_music(&descriptor, track, owner.clone());
                     }
                 }
-                PresEvent::Q1Sound { owner, content, path, actor, origin, channel, channel_number, volume, attenuation } => {
-                    let channel_id = channel_number
-                        .unwrap_or_else(|| q1_sound_channel(channel));
+                PresEvent::Q1Sound {
+                    owner,
+                    content,
+                    path,
+                    actor,
+                    origin,
+                    channel,
+                    channel_number,
+                    volume,
+                    attenuation,
+                } => {
+                    let channel_id = channel_number.unwrap_or_else(|| q1_sound_channel(channel));
                     self.play(
                         content,
                         "q1",
@@ -1528,12 +2065,26 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 }
                 PresEvent::Q1StopSound { actor, channel, .. } => {
                     if channel == "replace-actor" {
+                        // TS throws "NetQuake stop sound requires a
+                        // nonnegative channel" here (`sourceSoundChannel`
+                        // returns `replace-actor` for channel -1);
+                        // `receive` is infallible by design, so the
+                        // host surfaces the same text via the warn seam.
+                        self.resolver
+                            .warn("NetQuake stop sound requires a nonnegative channel\n");
                         continue;
                     }
                     let number = q1_sound_channel(channel);
                     self.engine.stop_sound(actor, Some(number), audience);
                 }
-                PresEvent::Q1Ambient { owner, content, path, origin, volume, attenuation } => {
+                PresEvent::Q1Ambient {
+                    owner,
+                    content,
+                    path,
+                    origin,
+                    volume,
+                    attenuation,
+                } => {
                     let key = presentation_owner_key(owner.as_ref());
                     let revision = *self.owner_revisions.get(&key).unwrap_or(&0);
                     if let Some(sound) = self.load_sound(content, path, "q1", None, None) {
@@ -1555,7 +2106,11 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         }
                     }
                 }
-                PresEvent::Q1Finale { owner, content, track } => {
+                PresEvent::Q1Finale {
+                    owner,
+                    content,
+                    track,
+                } => {
                     if !music {
                         continue;
                     }
@@ -1569,7 +2124,18 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     };
                     self.play_music(&descriptor, &track.to_string(), owner.clone());
                 }
-                PresEvent::Q2Sound { owner, content, path, actor, origin, channel, volume, attenuation, loop_mode, loop_owner } => {
+                PresEvent::Q2Sound {
+                    owner,
+                    content,
+                    path,
+                    actor,
+                    origin,
+                    channel,
+                    volume,
+                    attenuation,
+                    loop_mode,
+                    loop_owner,
+                } => {
                     if loop_mode.as_deref() == Some("stop") {
                         if let Some(id) = actor {
                             self.stop_loop(id, audience, loop_owner.clone());
@@ -1591,9 +2157,9 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         }
                     } else {
                         let live = actor.as_ref().is_some_and(|id| {
-                            self.snapshot
-                                .as_ref()
-                                .is_some_and(|snapshot| snapshot.actors.iter().any(|item| item.equals(id)))
+                            self.snapshot.as_ref().is_some_and(|snapshot| {
+                                snapshot.actors.iter().any(|item| item.equals(id))
+                            })
                         });
                         self.play(
                             content,
@@ -1610,7 +2176,11 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         );
                     }
                 }
-                PresEvent::Q2Music { owner, content, track } => {
+                PresEvent::Q2Music {
+                    owner,
+                    content,
+                    track,
+                } => {
                     if !music {
                         continue;
                     }
@@ -1624,12 +2194,22 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     };
                     self.play_music(&descriptor, track, owner.clone());
                 }
-                PresEvent::Q2MonsterMuzzle { owner, content, flash, actor, rerelease } => {
-                    let sounds =
-                        crate::app_audio_music_host::q2_monster_muzzle_sounds_host(*flash, self.rand(), *rerelease);
+                PresEvent::Q2MonsterMuzzle {
+                    owner,
+                    content,
+                    flash,
+                    actor,
+                    rerelease,
+                } => {
+                    let sounds = crate::app_audio_music_host::q2_monster_muzzle_sounds_host(
+                        *flash,
+                        self.rand(),
+                        *rerelease,
+                    );
                     let Some(entries) = sounds else {
-                        self.resolver
-                            .warn(&format!("Unresolved Quake II monster muzzle sound {flash}\n"));
+                        self.resolver.warn(&format!(
+                            "Unresolved Quake II monster muzzle sound {flash}\n"
+                        ));
                         continue;
                     };
                     for entry in entries {
@@ -1648,7 +2228,12 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         );
                     }
                 }
-                PresEvent::Q2EntityEvent { owner, content, event, actor } => {
+                PresEvent::Q2EntityEvent {
+                    owner,
+                    content,
+                    event,
+                    actor,
+                } => {
                     if let Some(entry) =
                         crate::app_audio_music_host::q2_entity_sound_host(*event, self.rand())
                     {
@@ -1671,21 +2256,36 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     let audience_ref = audience.clone();
                     self.chat(content, "q2", actor.clone(), &audience_ref);
                 }
-                PresEvent::Q2Userinfo { actor, skin, name, .. } => {
+                PresEvent::Q2Userinfo {
+                    actor, skin, name, ..
+                } => {
                     let model = skin.split('/').next().unwrap_or("").to_string();
-                    let model = if model.is_empty() { "male".to_string() } else { model };
+                    let model = if model.is_empty() {
+                        "male".to_string()
+                    } else {
+                        model
+                    };
                     self.actor(actor).model = model;
                     if name.is_empty() {
                         self.stop_loop(actor, audience, None);
                     }
                 }
-                PresEvent::Q2View { actor, underwater, .. } => {
+                PresEvent::Q2View {
+                    actor, underwater, ..
+                } => {
                     self.actor(actor).underwater = Some(*underwater);
                 }
                 PresEvent::Q2Chase { actor, target, .. } => {
                     self.actor(actor).chase = target.clone();
                 }
-                PresEvent::Q2Muzzle { owner, content, flash, silenced, actor, rerelease } => {
+                PresEvent::Q2Muzzle {
+                    owner,
+                    content,
+                    flash,
+                    silenced,
+                    actor,
+                    rerelease,
+                } => {
                     let entries = crate::app_audio_music_host::q2_muzzle_sounds_host(
                         *flash,
                         *silenced,
@@ -1708,8 +2308,33 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         );
                     }
                 }
-                PresEvent::Q3Character { content, actor, event, parameter, time_ms, .. } => {
-                    self.character_sound(content, actor, *event, *parameter, *time_ms, audience.clone());
+                PresEvent::Q2MissionObjective {
+                    content,
+                    actor,
+                    talk_sound,
+                    ..
+                } => {
+                    if *talk_sound {
+                        let audience_ref = audience.clone();
+                        self.chat(content, "q2", actor.clone(), &audience_ref);
+                    }
+                }
+                PresEvent::Q3Character {
+                    content,
+                    actor,
+                    event,
+                    parameter,
+                    time_ms,
+                    ..
+                } => {
+                    self.character_sound(
+                        content,
+                        actor,
+                        *event,
+                        *parameter,
+                        *time_ms,
+                        audience.clone(),
+                    );
                 }
                 PresEvent::Owner { .. } => {}
             }
@@ -1719,6 +2344,36 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
     /// `command` (`audio.ts`): the `ApplicationAudioCommand`
     /// dispatch. Returns false for unknown commands.
     pub fn command(&mut self, request: &ApplicationAudioCommand) -> Result<bool, String> {
+        self.command_inner(request, None)
+    }
+
+    /// `command` with a per-request print override (`request.print`
+    /// in TS, `request.print ?? this.print`): console output is
+    /// appended to `request.print` instead of [`SoundResolver::warn`].
+    /// Initial `request.print` content is preserved (appended).
+    pub fn command_with_print(
+        &mut self,
+        request: &mut ApplicationAudioCommand,
+    ) -> Result<bool, String> {
+        let mut captured = request.print.take().unwrap_or_default();
+        let result = self.command_inner(request, Some(&mut captured));
+        request.print = Some(captured);
+        result
+    }
+
+    fn emit_print(&mut self, print: &mut Option<&mut String>, text: &str) {
+        if let Some(sink) = print.as_deref_mut() {
+            sink.push_str(text);
+        } else {
+            self.resolver.warn(text);
+        }
+    }
+
+    fn command_inner(
+        &mut self,
+        request: &ApplicationAudioCommand,
+        mut print: Option<&mut String>,
+    ) -> Result<bool, String> {
         if !APPLICATION_AUDIO_COMMANDS.contains(&request.name.as_str()) {
             return Ok(false);
         }
@@ -1736,16 +2391,19 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 self.music.invalidate_pending();
                 let args: Vec<&str> = request.args.iter().map(|arg| arg.as_str()).collect();
                 let output = self.music.music_command(&args);
-                // Host prints flow through the resolver seam in
-                // TS; the headless form folds them into the
-                // result text.
+                // Host prints flow through the per-request sink
+                // (`print` in TS) or the resolver seam.
                 if !output.is_empty() {
-                    self.resolver.warn(&output);
+                    self.emit_print(&mut print, &output);
                 }
                 Ok(true)
             }
             "cd" => {
-                let sub = request.args.first().map(|arg| arg.to_ascii_lowercase()).unwrap_or_default();
+                let sub = request
+                    .args
+                    .first()
+                    .map(|arg| arg.to_ascii_lowercase())
+                    .unwrap_or_default();
                 if ["play", "loop", "stop", "off", "reset"].contains(&sub.as_str()) {
                     self.music_owner = None;
                     self.music_request += 1;
@@ -1757,7 +2415,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 let args: Vec<&str> = request.args.iter().map(|arg| arg.as_str()).collect();
                 let output = self.music.cd_command(&args);
                 if !output.is_empty() {
-                    self.resolver.warn(&output);
+                    self.emit_print(&mut print, &output);
                 }
                 Ok(true)
             }
@@ -1765,13 +2423,20 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 let mut out = String::new();
                 out.push_str(&format!("Sound output: {}\n", self.engine.output_state()));
                 if let Some(config) = self.engine.output_configuration() {
-                    let device = config.device_name.clone().unwrap_or_else(|| "system default".to_string());
+                    let device = config
+                        .device_name
+                        .clone()
+                        .unwrap_or_else(|| "system default".to_string());
                     out.push_str(&format!("SDL device: {device}\n"));
                     out.push_str(&format!(
                         "{} Hz, {} {}, {}-bit PCM; buffer {} frames\n",
                         config.sample_rate,
                         config.channels,
-                        if config.channels == 1 { "channel" } else { "channels" },
+                        if config.channels == 1 {
+                            "channel"
+                        } else {
+                            "channels"
+                        },
                         config.sample_bits,
                         config.buffer_frames,
                     ));
@@ -1784,21 +2449,31 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 }
                 out.push_str(&format!(
                     "Effects volume {}; music volume {}; listeners {}\n",
-                    self.effects_volume(),
-                    self.music_volume(),
+                    soundinfo_volume(self.effects_volume()),
+                    soundinfo_volume(self.music_volume()),
                     self.listeners.len(),
                 ));
-                self.resolver.warn(&out);
+                self.emit_print(&mut print, &out);
                 Ok(true)
             }
             "soundlist" | "s_list" => {
                 let mut assets: Vec<LoadedSound> = Vec::new();
                 let mut seen: HashSet<String> = HashSet::new();
-                for value in self.sounds.values() {
-                    if let Some(sound) = value {
-                        if seen.insert(sound.resource.clone()) {
-                            assets.push(sound.clone());
-                        }
+                // Settled cache misses print `unavailable: <key>`
+                // (`Promise.allSettled` in TS).
+                let mut missing: Vec<String> = self
+                    .sounds
+                    .iter()
+                    .filter(|&(_key, value)| value.is_none())
+                    .map(|(key, _value)| key.clone())
+                    .collect();
+                missing.sort();
+                for key in &missing {
+                    self.emit_print(&mut print, &format!("unavailable: {key}\n"));
+                }
+                for sound in self.sounds.values().flatten() {
+                    if seen.insert(sound.resource.clone()) {
+                        assets.push(sound.clone());
                     }
                 }
                 for (path, sound) in &request.registrations {
@@ -1809,8 +2484,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                             }
                         }
                         None => {
-                            self.resolver
-                                .warn(&format!("unavailable: {path}\n"));
+                            self.emit_print(&mut print, &format!("unavailable: {path}\n"));
                         }
                     }
                 }
@@ -1827,7 +2501,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     "Decoded PCM storage: {} registered resources\n",
                     assets.len()
                 ));
-                self.resolver.warn(&out);
+                self.emit_print(&mut print, &out);
                 Ok(true)
             }
             "stopsound" | "s_stop" => {
@@ -1865,7 +2539,8 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     } else {
                         format!("{argument}.wav")
                     };
-                    let Some(sound) = self.load_sound(&content, &path, &family, listener.actor.as_ref(), None)
+                    let Some(sound) =
+                        self.load_sound(&content, &path, &family, listener.actor.as_ref(), None)
                     else {
                         return Err(format!("Sound unavailable: {content}/{path}"));
                     };
@@ -1920,7 +2595,9 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             }
             flat
         };
-        let kept_bodies = unique_by_actor(&flat_bodies, |body| (body.actor.slot(), body.actor.generation()));
+        let kept_bodies = unique_by_actor(&flat_bodies, |body| {
+            (body.actor.slot(), body.actor.generation())
+        });
         for index in kept_bodies {
             bodies.push(flat_bodies[index].clone());
         }
@@ -1948,17 +2625,29 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         for body in &current.bodies {
             let _ = self.engine.update_actor(&body.actor, body.origin);
         }
-        self.engine.retire_absent_actors(&current.bodies.iter().map(|body| body.actor.clone()).collect::<Vec<_>>())?;
+        self.engine.retire_absent_actors(
+            &current
+                .bodies
+                .iter()
+                .map(|body| body.actor.clone())
+                .collect::<Vec<_>>(),
+        )?;
         self.engine.set_listeners(listeners)?;
         let mut depth = self.environment_seats.len();
         while depth > 0 {
             depth -= 1;
-            if !listeners.iter().any(|listener| listener.seat.equals(&self.environment_seats[depth])) {
+            if !listeners
+                .iter()
+                .any(|listener| listener.seat.equals(&self.environment_seats[depth]))
+            {
                 self.environment_seats.remove(depth);
             }
         }
         if self.environment_prepared {
-            let seats: Vec<SeatId> = listeners.iter().map(|listener| listener.seat.clone()).collect();
+            let seats: Vec<SeatId> = listeners
+                .iter()
+                .map(|listener| listener.seat.clone())
+                .collect();
             for seat in seats {
                 if !self.environment_seats.iter().any(|item| item.equals(&seat)) {
                     self.engine.set_environment(&seat)?;
@@ -2038,13 +2727,17 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     );
                 }
                 EffectPlayback::FixedLoop { actor, velocity } => {
-                    if let Some(asset) = self.load_sound(&sound.content, &sound.path, &family, Some(&actor), None) {
+                    if let Some(asset) =
+                        self.load_sound(&sound.content, &sound.path, &family, Some(&actor), None)
+                    {
                         let request = LoopSound {
                             owner: None,
                             sound: asset,
                             family,
                             actor,
-                            origin: SoundOrigin::Fixed { position: sound.origin },
+                            origin: SoundOrigin::Fixed {
+                                position: sound.origin,
+                            },
                             audience,
                             volume: sound.volume,
                             attenuation: 1.0,
@@ -2101,7 +2794,9 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 sound: entry.sound.clone(),
                 family: entry.family.clone(),
                 actor: entry.actor.clone(),
-                origin: SoundOrigin::Actor { actor: entry.actor.clone() },
+                origin: SoundOrigin::Actor {
+                    actor: entry.actor.clone(),
+                },
                 audience: entry.audience.clone(),
                 volume: entry.volume,
                 attenuation: entry.attenuation,
@@ -2152,13 +2847,21 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                     current.elapsed_ms
                 };
                 for listener in listeners {
-                    let _ = self.engine.update_ambient(&listener.seat, &[water.clone(), wind.clone()], &current.ambient, seconds);
+                    let _ = self.engine.update_ambient(
+                        &listener.seat,
+                        &[water.clone(), wind.clone()],
+                        &current.ambient,
+                        seconds,
+                    );
                 }
             }
         }
         let cgame_frames = take_ring(&mut self.cgame_frames, &mut self.cgame_frames_cursor);
         for frame in cgame_frames {
-            if !listeners.iter().any(|listener| listener.seat.equals(&frame.seat)) {
+            if !listeners
+                .iter()
+                .any(|listener| listener.seat.equals(&frame.seat))
+            {
                 continue;
             }
             for operation in frame.operations {
@@ -2171,17 +2874,26 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         let _ = self.engine.start_loop(&sound);
                     }
                     CgameOp::Position { actor, origin } => {
-                        self.engine.update_q3_seat_actor(&frame.seat, &actor, origin, frame.owner.clone());
+                        self.engine.update_q3_seat_actor(
+                            &frame.seat,
+                            &actor,
+                            origin,
+                            frame.owner.clone(),
+                        );
                     }
                     CgameOp::ClearLoops { kill_all } => {
-                        self.engine.clear_q3_seat_loops(&frame.seat, kill_all, frame.owner.clone());
+                        self.engine
+                            .clear_q3_seat_loops(&frame.seat, kill_all, frame.owner.clone());
                     }
                     CgameOp::StopLoop { actor } => {
-                        self.engine.stop_q3_seat_loop(&frame.seat, &actor, frame.owner.clone());
+                        self.engine
+                            .stop_q3_seat_loop(&frame.seat, &actor, frame.owner.clone());
                     }
                     CgameOp::ReleaseOwner => {
                         let Some(owner) = frame.owner.clone() else {
-                            return Err("Component audio retirement requires its source owner".to_string());
+                            return Err(
+                                "Component audio retirement requires its source owner".to_string()
+                            );
                         };
                         self.engine.release_q3_seat_owner(&frame.seat, owner);
                     }
@@ -2189,10 +2901,11 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             }
         }
         self.engine.end_loop_frame()?;
-        let _ = self.music.update_automatic(self.music_shuffle(), 0, false, false);
+        let _ = self
+            .music
+            .update_automatic(self.music_shuffle(), 0, false, false);
         self.engine.update_music();
-        let _ = self.engine.pump(None, 0.0);
-        let _ = frame_started_ms;
+        let _ = self.engine.pump(None, frame_started_ms);
         let _ = self.defer_output;
         Ok(())
     }

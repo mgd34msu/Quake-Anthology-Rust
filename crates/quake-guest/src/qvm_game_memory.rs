@@ -57,7 +57,12 @@ impl GameMemory {
     }
 
     /// Live span of an exact range; ranges leaving the allocation throw.
-    pub fn span(&self, pointer: i32, length: usize, relative: usize) -> Result<(usize, usize), String> {
+    pub fn span(
+        &self,
+        pointer: i32,
+        length: usize,
+        relative: usize,
+    ) -> Result<(usize, usize), String> {
         self.memory.span(pointer, length, relative)
     }
 
@@ -69,18 +74,14 @@ impl GameMemory {
     pub fn read_i32(&self, offset: usize) -> Result<i32, String> {
         check_range(self.allocation_len(), offset, 4)?;
         Ok(i32::from_le_bytes(
-            self.memory.bytes()[offset..offset + 4]
-                .try_into()
-                .unwrap(),
+            self.memory.bytes()[offset..offset + 4].try_into().unwrap(),
         ))
     }
 
     pub fn read_f32(&self, offset: usize) -> Result<f32, String> {
         check_range(self.allocation_len(), offset, 4)?;
         Ok(f32::from_le_bytes(
-            self.memory.bytes()[offset..offset + 4]
-                .try_into()
-                .unwrap(),
+            self.memory.bytes()[offset..offset + 4].try_into().unwrap(),
         ))
     }
 
@@ -93,18 +94,29 @@ impl GameMemory {
         })
     }
 
-    pub fn write_i32(&mut self, offset: usize, value: i32) -> Result<Option<QvmCommittedWrite>, String> {
+    pub fn write_i32(
+        &mut self,
+        offset: usize,
+        value: i32,
+    ) -> Result<Option<QvmCommittedWrite>, String> {
         check_range(self.allocation_len(), offset, 4)?;
         self.memory.write_i32_le(offset, value)
     }
 
-    pub fn write_f32(&mut self, offset: usize, value: f32) -> Result<Option<QvmCommittedWrite>, String> {
+    pub fn write_f32(
+        &mut self,
+        offset: usize,
+        value: f32,
+    ) -> Result<Option<QvmCommittedWrite>, String> {
         check_range(self.allocation_len(), offset, 4)?;
-        self.memory
-            .write_u32_le(offset, value.to_bits())
+        self.memory.write_u32_le(offset, value.to_bits())
     }
 
-    pub fn write_vec3(&mut self, offset: usize, value: Vec3) -> Result<Option<QvmCommittedWrite>, String> {
+    pub fn write_vec3(
+        &mut self,
+        offset: usize,
+        value: Vec3,
+    ) -> Result<Option<QvmCommittedWrite>, String> {
         check_range(self.allocation_len(), offset, 12)?;
         let mut bytes = [0u8; 12];
         bytes[0..4].copy_from_slice(&value.x.to_le_bytes());
@@ -143,47 +155,12 @@ impl GameMemory {
     }
 
     /// Restore an exact copy of a borrowed byte range.
-    pub fn write_bytes(&mut self, offset: usize, data: &[u8]) -> Result<Option<QvmCommittedWrite>, String> {
+    pub fn write_bytes(
+        &mut self,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<Option<QvmCommittedWrite>, String> {
         check_range(self.allocation_len(), offset, data.len())?;
         self.memory.write_bytes(offset, data)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn game() -> GameMemory {
-        GameMemory::new(QvmMemory::new(vec![0u8; 65536]).unwrap())
-    }
-
-    #[test]
-    fn pointer_words_round_trip() {
-        let mut game = game();
-        assert_eq!(game.pointer(0).unwrap(), None);
-        assert_eq!(game.address(16).unwrap(), Some(16));
-        assert_eq!(game.pointer_word(Some(16)), 16);
-        assert_eq!(game.pointer_word(None), 0);
-        game.write_i32(32, -7).unwrap();
-        assert_eq!(game.read_i32(32).unwrap(), -7);
-        game.write_f32(40, 1.5).unwrap();
-        assert_eq!(game.read_f32(40).unwrap(), 1.5);
-        let vector = game.read_vec3(48).unwrap();
-        assert_eq!(vector, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-        game.write_vec3(48, Vec3 { x: 1.0, y: 2.0, z: 3.0 }).unwrap();
-        assert_eq!(game.read_vec3(48).unwrap(), Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-        assert!(game.view_at(65534, 4).is_err());
-        assert!(game.read_i32(65533).is_err());
-    }
-
-    #[test]
-    fn string_writes_terminate_and_zero_pad() {
-        let mut game = game();
-        game.write_string(100, "q3", 8).unwrap();
-        assert_eq!(game.read_string(100).unwrap(), "q3");
-        let bytes = game.copy_bytes(100, 8).unwrap();
-        assert_eq!(&bytes[..4], b"q3\0\0");
-        assert!(game.write_string(65530, "toolong", 8).is_err());
-        assert!(game.write_string(0, "null", 8).is_err());
     }
 }

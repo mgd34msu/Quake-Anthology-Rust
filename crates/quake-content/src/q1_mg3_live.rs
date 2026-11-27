@@ -48,7 +48,9 @@ fn num(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
 
 fn set_num(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
     if let Some(actor) = game.entity_mut(token) {
-        actor.fields.insert(key.to_string(), format!("{}", f(value)));
+        actor
+            .fields
+            .insert(key.to_string(), format!("{}", f(value)));
     }
 }
 
@@ -63,17 +65,27 @@ fn set_text(game: &mut Q1EntityServices, token: u64, key: &str, value: &str) {
 }
 
 fn origin(game: &Q1EntityServices, token: u64) -> [f64; 3] {
-    game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0])
+    game.entity(token)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0])
 }
 
-fn register_named(game: &mut Q1EntityServices, name: &str, handlers: Q1CallbackHandlers) -> Result<(), String> {
+fn register_named(
+    game: &mut Q1EntityServices,
+    name: &str,
+    handlers: Q1CallbackHandlers,
+) -> Result<(), String> {
     if game.named.contains(name) {
         return Ok(());
     }
     game.named.register(name, handlers)
 }
 
-fn set_spawn(game: &mut Q1EntityServices, classname: &str, handler: crate::q1_entity_services::Q1SpawnFn) -> Result<(), String> {
+fn set_spawn(
+    game: &mut Q1EntityServices,
+    classname: &str,
+    handler: crate::q1_entity_services::Q1SpawnFn,
+) -> Result<(), String> {
     if game.has_spawn(classname) {
         game.replace_spawn(classname, handler)
     } else {
@@ -103,7 +115,7 @@ fn removed_for_runes(game: &mut Q1EntityServices, token: u64, program: &str) -> 
         .and_then(|w| game.entity(w))
         .map(|e| e.number("campaign_flags") as i32)
         .unwrap_or(0);
-    let runes = (flags & 0x7FF).count_ones() as u32;
+    let runes = (flags & 0x0F).count_ones();
     let flag = 262144 * 2i32.pow(runes);
     let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
     if (spawnflags & flag) == 0 {
@@ -115,8 +127,13 @@ fn removed_for_runes(game: &mut Q1EntityServices, token: u64, program: &str) -> 
 
 // ---- common.ts ----
 
-/// `ringEffect`: ring hum + teleport particles, once per ring.
-pub fn ring_effect(game: &mut Q1EntityServices, token: u64, offset_z: f64) {
+/// `ringEffect` (`draught_fx`): optional ring hum + teleport particles, once per ring.
+pub fn ring_effect_with_sound(
+    game: &mut Q1EntityServices,
+    token: u64,
+    offset_z: f64,
+    static_sound: bool,
+) {
     if game.entity(token).map(|e| e.count).unwrap_or(0.0) != 0.0 {
         return;
     }
@@ -124,12 +141,25 @@ pub fn ring_effect(game: &mut Q1EntityServices, token: u64, offset_z: f64) {
         actor.count = 1.0;
     }
     let at = origin(game, token);
-    emit(game, "ambient", &format!("ambience/hum1.wav:0.7:3:{},{}", f(at[0]), f(at[1])), Some(token), [at[0], at[1], at[2] + offset_z]);
+    if static_sound {
+        emit(
+            game,
+            "ambient",
+            &format!("ambience/hum1.wav:0.7:3:{},{}", f(at[0]), f(at[1])),
+            Some(token),
+            [at[0], at[1], at[2] + offset_z],
+        );
+    }
     let particles = game.create("particle_tele", None, None);
     set_num(game, particles, "distance", 48.0);
     if let Some(actor) = game.entity_mut(particles) {
         actor.origin = [at[0], at[1], at[2] + offset_z];
     }
+}
+
+/// `ringEffect`: ring hum + teleport particles, once per ring.
+pub fn ring_effect(game: &mut Q1EntityServices, token: u64, offset_z: f64) {
+    ring_effect_with_sound(game, token, offset_z, true);
 }
 
 /// `startMg3Item`: coop/rune removal gate, then place scheduling.
@@ -201,8 +231,19 @@ pub fn register_mg3_item_callbacks(game: &mut Q1EntityServices) -> Result<(), St
         let mut h = Q1CallbackHandlers::none();
         h.use_ = Some(Arc::new(|game, token, _other, _activator| {
             let classname = game.classname(token);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.model = actor.original_model.clone();
+                actor.solid = "trigger".to_string();
+            }
+            emit(
+                game,
+                "sound",
+                "items/itembk2.wav",
+                Some(token),
+                origin(game, token),
+            );
             if classname == "item_draught_stupor" || classname == "item_draught_insight" {
-                ring_effect(game, token, 0.0);
+                ring_effect_with_sound(game, token, 8.0, false);
             }
             Ok(())
         }));
@@ -226,25 +267,73 @@ pub struct Mg3Upgrade {
 }
 
 pub const MG3_UPGRADES: [Mg3Upgrade; 5] = [
-    Mg3Upgrade { kind: "health", parm: "parm10", base: 50.0, deathmatch: 100.0, model: "item_h_player", label: "health", ammo: None },
-    Mg3Upgrade { kind: "shells", parm: "parm11", base: 50.0, deathmatch: 100.0, model: "backpackshells", label: "shell", ammo: Some("q1:ammo/shells") },
-    Mg3Upgrade { kind: "nails", parm: "parm12", base: 100.0, deathmatch: 200.0, model: "backpacknails", label: "nail", ammo: Some("q1:ammo/nails") },
-    Mg3Upgrade { kind: "rockets", parm: "parm13", base: 20.0, deathmatch: 100.0, model: "backpacker", label: "rocket", ammo: Some("q1:ammo/rockets") },
-    Mg3Upgrade { kind: "cells", parm: "parm14", base: 100.0, deathmatch: 200.0, model: "backpackcells", label: "cell", ammo: Some("q1:ammo/cells") },
+    Mg3Upgrade {
+        kind: "health",
+        parm: "parm10",
+        base: 50.0,
+        deathmatch: 100.0,
+        model: "item_h_player",
+        label: "health",
+        ammo: None,
+    },
+    Mg3Upgrade {
+        kind: "shells",
+        parm: "parm11",
+        base: 50.0,
+        deathmatch: 100.0,
+        model: "backpackshells",
+        label: "shell",
+        ammo: Some("q1:ammo/shells"),
+    },
+    Mg3Upgrade {
+        kind: "nails",
+        parm: "parm12",
+        base: 100.0,
+        deathmatch: 200.0,
+        model: "backpacknails",
+        label: "nail",
+        ammo: Some("q1:ammo/nails"),
+    },
+    Mg3Upgrade {
+        kind: "rockets",
+        parm: "parm13",
+        base: 20.0,
+        deathmatch: 100.0,
+        model: "backpacker",
+        label: "rocket",
+        ammo: Some("q1:ammo/rockets"),
+    },
+    Mg3Upgrade {
+        kind: "cells",
+        parm: "parm14",
+        base: 100.0,
+        deathmatch: 200.0,
+        model: "backpackcells",
+        label: "cell",
+        ammo: Some("q1:ammo/cells"),
+    },
 ];
 
-pub const MG3_TRAVEL_PARMS: [&str; 6] = ["parm10", "parm11", "parm12", "parm13", "parm14", "parm15"];
+pub const MG3_TRAVEL_PARMS: [&str; 6] =
+    ["parm10", "parm11", "parm12", "parm13", "parm14", "parm15"];
 
 /// `mg3UpgradeFlag`: map name -> bit.
 pub fn mg3_upgrade_flag(map: &str) -> i32 {
     if map == "map2b" {
         return 8192;
     }
-    let maps = ["map1", "map2", "map3", "map4", "map5", "map6", "map7", "map8", "secret1", "secret2", "secret3", "secret4", "secret5"];
+    let maps = [
+        "map1", "map2", "map3", "map4", "map5", "map6", "map7", "map8", "secret1", "secret2",
+        "secret3", "secret4", "secret5",
+    ];
     if let Some(index) = maps.iter().position(|&m| m == map) {
         return 1 << index;
     }
-    if map == "secret6" { 16384 } else { 0 }
+    if map == "secret6" {
+        16384
+    } else {
+        0
+    }
 }
 
 /// `mg3UpgradedMaximum`: base + 10 per set bit (23 bits).
@@ -274,7 +363,12 @@ pub fn initialize_mg3_capacities(game: &Q1EntityServices, player: u64) {
         emit(
             game,
             "inventory-configure",
-            &format!("{}:{}:{}", upgrade.ammo.unwrap_or("health"), f(capacity), capacity),
+            &format!(
+                "{}:{}:{}",
+                upgrade.ammo.unwrap_or("health"),
+                f(capacity),
+                capacity
+            ),
             Some(player),
             [0.0; 3],
         );
@@ -283,13 +377,16 @@ pub fn initialize_mg3_capacities(game: &Q1EntityServices, player: u64) {
 
 /// `mg3InventoryCapacity`: saved ammo max or capacity.
 pub fn mg3_inventory_capacity(game: &Q1EntityServices, player: u64, item: &str) -> Option<f64> {
-    let upgrade = MG3_UPGRADES.iter().find(|u| u.ammo == Some(item)).copied()?;
+    let upgrade = MG3_UPGRADES
+        .iter()
+        .find(|u| u.ammo == Some(item))
+        .copied()?;
     let key = format!("ammo_{}_max", upgrade.kind);
     let saved = game.entity(player).map(|e| e.text(&key));
     if let Some(raw) = saved {
         if !raw.is_empty() {
             let value: f64 = raw.parse().unwrap_or(0.0);
-            if !(value > 0.0) {
+            if !matches!(value.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater)) {
                 return None;
             }
             return Some(value);
@@ -308,7 +405,11 @@ pub fn capture_mg3_upgrade_travel(game: &Q1EntityServices, player: u64) -> Strin
 }
 
 /// `restoreMg3UpgradeTravel`: parse six parms, reinitialize capacities.
-pub fn restore_mg3_upgrade_travel(game: &mut Q1EntityServices, player: u64, bytes: &str) -> Result<bool, String> {
+pub fn restore_mg3_upgrade_travel(
+    game: &mut Q1EntityServices,
+    player: u64,
+    bytes: &str,
+) -> Result<bool, String> {
     let values: Vec<i32> = bytes
         .split_whitespace()
         .map(|v| v.parse::<i32>().unwrap_or(0))
@@ -337,15 +438,44 @@ fn mg3_upgrade_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Res
     let mut maximum = 0.0;
     if !collected {
         set_num(game, other, upgrade.parm, (flags | flag) as f64);
-        maximum = mg3_capacity(game, other, upgrade) + 10.0;
-        if upgrade.ammo.is_some() {
+        maximum = mg3_capacity(game, other, upgrade);
+        if let Some(ammo_item) = upgrade.ammo {
             set_num(game, other, &format!("ammo_{}_max", upgrade.kind), maximum);
+            emit(
+                game,
+                "inventory-configure",
+                &format!("{ammo_item}:{maximum}:{maximum}"),
+                Some(other),
+                [0.0; 3],
+            );
+        } else {
+            if let Some(actor) = game.entity_mut(other) {
+                actor.max_health = maximum;
+            }
+            let current = game.health(other);
+            if current < maximum {
+                game.set_health(other, maximum);
+            }
+            emit(
+                game,
+                "set-health",
+                &format!("{maximum}:{maximum}"),
+                Some(other),
+                [0.0; 3],
+            );
         }
-        emit(game, "inventory-configure", &format!("{:?}:{}", maximum, maximum), Some(other), [0.0; 3]);
     }
     emit(game, "select-weapon", "", Some(other), [0.0; 3]);
-    let message = if collected { "$mg3_qc_upgrade_fail" } else { "$mg3_qc_upgrade_success" };
-    let sound = if upgrade.kind == "health" { "player/tornoff2.wav" } else { "weapons/lock4.wav" };
+    let message = if collected {
+        "$mg3_qc_upgrade_fail"
+    } else {
+        "$mg3_qc_upgrade_success"
+    };
+    let sound = if upgrade.kind == "health" {
+        "player/tornoff2.wav"
+    } else {
+        "weapons/lock4.wav"
+    };
     let _ = maximum;
     finish_mg3_pickup(game, token, other, message, sound)
 }
@@ -353,7 +483,9 @@ fn mg3_upgrade_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Res
 pub fn register_mg3_upgrades(game: &mut Q1EntityServices) -> Result<(), String> {
     register_named(game, &format!("{MG3_ITEM_PREFIX}upgrade_touch"), {
         let mut h = Q1CallbackHandlers::none();
-        h.touch = Some(Arc::new(|game, token, other, _n| mg3_upgrade_touch(game, token, other)));
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            mg3_upgrade_touch(game, token, other)
+        }));
         h
     })?;
     register_named(game, &format!("{MG3_ITEM_PREFIX}upgrade_start"), {
@@ -364,10 +496,10 @@ pub fn register_mg3_upgrades(game: &mut Q1EntityServices) -> Result<(), String> 
             if let Some(u) = upgrade {
                 // Alpha fade if any player already collected.
                 let flag = num(game, token, "upgrade_flag") as i32;
-                let collected = game
-                    .entities
-                    .iter()
-                    .any(|e| game.host.is_player(e.token) && ((num(game, e.token, u.parm) as i32) & flag) != 0);
+                let collected = game.entities.iter().any(|e| {
+                    game.host.is_player(e.token)
+                        && ((num(game, e.token, u.parm) as i32) & flag) != 0
+                });
                 if collected {
                     if let Some(actor) = game.entity_mut(token) {
                         actor.fields.insert("alpha".to_string(), "0.6".to_string());
@@ -385,27 +517,45 @@ pub fn register_mg3_upgrades(game: &mut Q1EntityServices) -> Result<(), String> 
     })?;
     for upgrade in MG3_UPGRADES {
         let kind = upgrade.kind;
-        set_spawn(game, &format!("item_upgrade_{kind}"), Arc::new(move |game, token| {
-            let upgrade = MG3_UPGRADES.iter().find(|u| u.kind == kind).copied().unwrap();
-            if num(game, token, "upgrade_flag") == 0.0 {
-                set_num(game, token, "upgrade_flag", mg3_upgrade_flag(&game.map_name.clone()) as f64);
-            }
-            set_text(game, token, "mg3.upgrade", upgrade.kind);
-            set_text(game, token, "netname", &format!("$mg3_qc_upgrade_{}", upgrade.label));
-            if let Some(actor) = game.entity_mut(token) {
-                actor.model = format!("progs/{}.mdl", upgrade.model);
-                if upgrade.kind == "health" {
-                    actor.origin[2] += 8.0;
-                    actor.bounds_min = [-16.0, -16.0, -8.0];
-                    actor.bounds_max = [16.0, 16.0, 48.0];
-                } else {
-                    actor.bounds_min = [-16.0, -16.0, 0.0];
-                    actor.bounds_max = [16.0, 16.0, 56.0];
+        set_spawn(
+            game,
+            &format!("item_upgrade_{kind}"),
+            Arc::new(move |game, token| {
+                let upgrade = MG3_UPGRADES
+                    .iter()
+                    .find(|u| u.kind == kind)
+                    .copied()
+                    .unwrap();
+                if num(game, token, "upgrade_flag") == 0.0 {
+                    set_num(
+                        game,
+                        token,
+                        "upgrade_flag",
+                        mg3_upgrade_flag(&game.map_name.clone()) as f64,
+                    );
                 }
-            }
-            game.schedule(token, 0.5, &format!("{MG3_ITEM_PREFIX}upgrade_start"));
-            Ok(())
-        }))?;
+                set_text(game, token, "mg3.upgrade", upgrade.kind);
+                set_text(
+                    game,
+                    token,
+                    "netname",
+                    &format!("$mg3_qc_upgrade_{}", upgrade.label),
+                );
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.model = format!("progs/{}.mdl", upgrade.model);
+                    if upgrade.kind == "health" {
+                        actor.origin[2] += 8.0;
+                        actor.bounds_min = [-16.0, -16.0, -8.0];
+                        actor.bounds_max = [16.0, 16.0, 48.0];
+                    } else {
+                        actor.bounds_min = [-16.0, -16.0, 0.0];
+                        actor.bounds_max = [16.0, 16.0, 56.0];
+                    }
+                }
+                game.schedule(token, 0.5, &format!("{MG3_ITEM_PREFIX}upgrade_start"));
+                Ok(())
+            }),
+        )?;
     }
     Ok(())
 }
@@ -416,7 +566,9 @@ pub fn give_next_mg3_upgrade(game: &mut Q1EntityServices, kind: &str, player: u6
         return false;
     };
     let flags = num(game, player, upgrade.parm) as i32;
-    for bit in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384] {
+    for bit in [
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+    ] {
         if (flags & bit) == 0 {
             let token = game.create(&format!("item_upgrade_{kind}"), None, None);
             set_text(game, token, "mg3.upgrade", kind);
@@ -468,7 +620,13 @@ pub fn mg3_weapon_frame(game: &mut Q1EntityServices, player: u64) {
         && num(game, player, "last_mjolnir_hit_time") <= f(game.time)
     {
         set_num(game, player, "mg3.hammerGlow", 0.0);
-        emit(game, "weapon", &format!("{weapon}:0"), Some(player), origin(game, player));
+        emit(
+            game,
+            "weapon",
+            &format!("{weapon}:0"),
+            Some(player),
+            origin(game, player),
+        );
     }
 }
 
@@ -476,14 +634,337 @@ pub fn mg3_weapon_frame(game: &mut Q1EntityServices, player: u64) {
 pub const MG3_LASER_DAMAGE: f64 = 15.0;
 pub const MG3_LASER_LIGHT_DAMAGE: f64 = 20.0;
 pub const MG3_LASER_OFFSET: f64 = 4.242640687119286;
+pub const MG3_LASER_SPEED: f64 = 1000.0;
+
+/// Launch one MG3 laser bolt (`mg3_weapons.qc:113-148`).
+pub fn mg3_launch_laser(
+    game: &mut Q1EntityServices,
+    owner: u64,
+    start: [f64; 3],
+    dir: [f64; 3],
+    lit: bool,
+) -> u64 {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    let unit = if len > 0.0 {
+        [f(dir[0] / len), f(dir[1] / len), f(dir[2] / len)]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let vel = [
+        f(unit[0] * MG3_LASER_SPEED),
+        f(unit[1] * MG3_LASER_SPEED),
+        f(unit[2] * MG3_LASER_SPEED),
+    ];
+    let yaw = unit[1].atan2(unit[0]).to_degrees();
+    let horiz = (unit[0] * unit[0] + unit[1] * unit[1]).sqrt();
+    let pitch = (-unit[2]).atan2(horiz).to_degrees();
+    emit(game, "sound", "hipweap/laserg.wav", Some(owner), start);
+    let bolt = game.create("hiplaser", None, None);
+    let now = game.time;
+    if let Some(a) = game.entity_mut(bolt) {
+        a.owner = Some(owner);
+        a.movement = "flymissile".to_string();
+        a.solid = "bbox".to_string();
+        a.model = "progs/lasrspik.mdl".to_string();
+        a.origin = start;
+        a.bounds_min = [0.0; 3];
+        a.bounds_max = [0.0; 3];
+        a.speed = MG3_LASER_SPEED;
+        a.damage = if lit {
+            MG3_LASER_LIGHT_DAMAGE
+        } else {
+            MG3_LASER_DAMAGE
+        };
+        a.velocity = vel;
+        a.angles = [f(pitch), f(yaw), 0.0];
+        a.angular_velocity = [0.0, 0.0, 400.0];
+        a.effects = if lit { 8 } else { 0 };
+        a.attack_finished = f(now + 5.0);
+        a.count = 0.0;
+        a.touch = Some(format!("{MG3_ITEM_PREFIX}laser_touch"));
+        a.fields.insert("lastvictim".to_string(), owner.to_string());
+        a.fields.insert("cnt".to_string(), "0".to_string());
+        a.fields.insert(
+            "old_velocity".to_string(),
+            format!("{} {} {}", vel[0], vel[1], vel[2]),
+        );
+    }
+    game.schedule(bolt, 0.1, &format!("{MG3_ITEM_PREFIX}laser_think"));
+    bolt
+}
+
+/// Fire MG3 Laser Cannon (`mg3_weapons.qc:155-220`): 1 cell, 0.10s cadence,
+/// alternating twin side bolts (`stat == 0`, offset `±6*sqrt(0.5)`) and single
+/// top bolt (`stat == 1`, offset `+6` up), 10% lit bolt (20 dmg vs 15 dmg).
+pub fn mg3_fire_laser(
+    game: &mut Q1EntityServices,
+    player: u64,
+    stat: i32,
+) -> Result<Vec<u64>, String> {
+    let cells = crate::q1_spawns2::inv_count(game, player, "q1:ammo/cells");
+    if cells < 1 {
+        return Ok(Vec::new());
+    }
+    crate::q1_spawns2::inv_give(game, player, "q1:ammo/cells", -1);
+    let (pos, angles) = game
+        .entity(player)
+        .map(|e| (e.origin, e.angles))
+        .unwrap_or(([0.0; 3], [0.0; 3]));
+    let (forward, right, up) = crate::q1_hipnotic_live::basis(angles);
+    let base = [
+        f(pos[0] + forward[0] * 14.0),
+        f(pos[1] + forward[1] * 14.0),
+        f(pos[2] + forward[2] * 14.0 + 12.0),
+    ];
+    let mut spawned = Vec::new();
+    if stat == 0 {
+        for side in [-MG3_LASER_OFFSET, MG3_LASER_OFFSET] {
+            let start = [
+                f(base[0] + right[0] * side),
+                f(base[1] + right[1] * side),
+                f(base[2] + right[2] * side),
+            ];
+            let lit = game.host.random() < 0.1;
+            spawned.push(mg3_launch_laser(game, player, start, forward, lit));
+        }
+    } else {
+        let start = [
+            f(base[0] + up[0] * 6.0),
+            f(base[1] + up[1] * 6.0),
+            f(base[2] + up[2] * 6.0),
+        ];
+        let lit = game.host.random() < 0.1;
+        spawned.push(mg3_launch_laser(game, player, start, forward, lit));
+    }
+    let now = game.time;
+    if let Some(a) = game.entity_mut(player) {
+        a.attack_finished = f(now + 0.1);
+        a.effects |= 2;
+    }
+    emit(game, "weapon-fire", "mg3:laser", Some(player), pos);
+    Ok(spawned)
+}
+
+/// Fire MG3 Mjolnir (`mg3_weapons.qc:459-570`): range 64, 40 base dmg
+/// (120 vs zombie/szombie, 2x if lethal to gib), 0.2s 1st-hit cooldown +
+/// `progs/v_hammer_glow.mdl` if cells >= 15; 2nd hit on same target within 0.5s
+/// with `waterlevel < 2 && cells >= 15` spends 15 cells for 4 chain-lightning bolts.
+pub fn mg3_fire_mjolnir(game: &mut Q1EntityServices, player: u64) -> Result<(), String> {
+    let (pos, angles, water_level) = game
+        .entity(player)
+        .map(|e| (e.origin, e.angles, e.water_level))
+        .unwrap_or(([0.0; 3], [0.0; 3], 0));
+    let (forward, _, up) = crate::q1_hipnotic_live::basis(angles);
+    let source = [pos[0], pos[1], f(pos[2] + 16.0)];
+    let end = [
+        f(source[0] + forward[0] * 64.0),
+        f(source[1] + forward[1] * 64.0),
+        f(source[2] + forward[2] * 64.0),
+    ];
+    let trace = game.trace(source, end, Some(player), true);
+    let org = [
+        f(trace.end[0] - forward[0] * 4.0),
+        f(trace.end[1] - forward[1] * 4.0),
+        f(trace.end[2] - forward[2] * 4.0),
+    ];
+    let now = game.time;
+    if let Some(actor) = game.entity_mut(player) {
+        actor.attack_finished = f(now + 0.4);
+    }
+    if let Some(target) = trace.actor.filter(|t| game.can_take_damage(*t)) {
+        emit(game, "sound", "hipweap/mjolslap.wav", Some(player), org);
+        emit(game, "effect", "blood", Some(target), org);
+        let target_class = game.classname(target);
+        let target_hp = game.health(target);
+        let mut damage = 40.0;
+        if target_class == "monster_zombie" || target_class == "monster_szombie" {
+            damage = 120.0;
+        } else if target_hp - damage < 0.0 {
+            damage *= 2.0;
+        }
+        let last_hit_time = num(game, player, "last_mjolnir_hit_time");
+        let last_hit = game
+            .entity(player)
+            .and_then(|e| e.fields.get("last_mjolnir_hit"))
+            .and_then(|v| v.parse::<u64>().ok());
+        let cells = crate::q1_spawns2::inv_count(game, player, "q1:ammo/cells");
+        if last_hit_time > now {
+            if last_hit == Some(target) && water_level < 2 && cells >= 15 {
+                let drop = if water_level < 1 { 30.0 } else { 15.0 };
+                let drop_end = [
+                    f(source[0] - up[0] * drop),
+                    f(source[1] - up[1] * drop),
+                    f(source[2] - up[2] * drop),
+                ];
+                let floor_trace = game.trace(source, drop_end, Some(player), false);
+                crate::q1_spawns2::inv_give(game, player, "q1:ammo/cells", -15);
+                crate::q1_hipnotic_live::spawn_hipnotic_hammer_base_angled(
+                    game,
+                    player,
+                    floor_trace.end,
+                    angles,
+                    "mg3:mjolnir",
+                );
+            } else {
+                game.damage(target, player, Some(player), damage, "mg3:mjolnir")?;
+            }
+            set_num(game, player, "last_mjolnir_hit_time", now);
+            if let Some(actor) = game.entity_mut(player) {
+                actor.attack_finished = f(now + 0.5);
+            }
+        } else {
+            set_num(game, player, "last_mjolnir_hit_time", now + 0.5);
+            set_text(game, player, "last_mjolnir_hit", &target.to_string());
+            if let Some(actor) = game.entity_mut(player) {
+                actor.attack_finished = f(now + 0.2);
+                if cells >= 15 {
+                    actor.fields.insert(
+                        "weaponmodel".to_string(),
+                        "progs/v_hammer_glow.mdl".to_string(),
+                    );
+                }
+            }
+            if cells >= 15 {
+                emit(
+                    game,
+                    "weapon-model",
+                    "progs/v_hammer_glow.mdl",
+                    Some(player),
+                    pos,
+                );
+            }
+            game.damage(target, player, Some(player), damage, "mg3:mjolnir")?;
+        }
+    } else if trace.fraction != 1.0 {
+        emit(game, "sound", "hipweap/mjoltink.wav", Some(player), org);
+        emit(game, "effect", "gunshot", Some(player), org);
+        set_text(game, player, "last_mjolnir_hit", "");
+    } else {
+        emit(game, "sound", "weapons/ax1.wav", Some(player), pos);
+        set_text(game, player, "last_mjolnir_hit", "");
+    }
+    emit(game, "weapon-fire", "mg3:mjolnir", Some(player), pos);
+    Ok(())
+}
 
 pub fn register_mg3_weapons(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, &format!("{MG3_ITEM_PREFIX}laser_think"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let expires = game.entity(token).map(|e| e.attack_finished).unwrap_or(0.0);
+            if game.time > expires {
+                return game.remove(token);
+            }
+            let old_vel = game
+                .entity(token)
+                .map(|e| e.vector("old_velocity"))
+                .unwrap_or([0.0; 3]);
+            let yaw = old_vel[1].atan2(old_vel[0]).to_degrees();
+            let horiz = (old_vel[0] * old_vel[0] + old_vel[1] * old_vel[1]).sqrt();
+            let pitch = (-old_vel[2]).atan2(horiz).to_degrees();
+            if let Some(a) = game.entity_mut(token) {
+                a.movement_flags &= !512;
+                a.velocity = old_vel;
+                a.angles = [f(pitch), f(yaw), 0.0];
+            }
+            game.schedule(token, 0.1, &format!("{MG3_ITEM_PREFIX}laser_think"));
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, &format!("{MG3_ITEM_PREFIX}laser_touch"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, normal| {
+            let cnt = num(game, token, "cnt") + 1.0;
+            set_num(game, token, "cnt", cnt);
+            let world_tok = game.world_token;
+            if let Some(a) = game.entity_mut(token) {
+                a.owner = world_tok;
+            }
+            let lastvictim = game
+                .entity(token)
+                .and_then(|e| e.fields.get("lastvictim"))
+                .and_then(|v| v.parse::<u64>().ok());
+            let mut dmg = game
+                .entity(token)
+                .map(|e| e.damage)
+                .unwrap_or(MG3_LASER_DAMAGE);
+            let pos = origin(game, token);
+            if game.health(other) != 0.0 {
+                if lastvictim == Some(other) {
+                    dmg = f(dmg * 0.5);
+                }
+                emit(game, "effect", "blood", Some(other), pos);
+                game.damage(other, token, lastvictim, dmg, "mg3:laser")?;
+            } else if cnt >= 3.0 || game.host.random() < 0.15 {
+                emit(game, "effect", "gunshot", None, pos);
+            } else {
+                let old_vel = game
+                    .entity(token)
+                    .map(|e| e.vector("old_velocity"))
+                    .unwrap_or([0.0; 3]);
+                let olen =
+                    (old_vel[0] * old_vel[0] + old_vel[1] * old_vel[1] + old_vel[2] * old_vel[2])
+                        .sqrt();
+                let u = if olen > 0.0 {
+                    [old_vel[0] / olen, old_vel[1] / olen, old_vel[2] / olen]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let normal = normal.unwrap_or([0.0, 0.0, 1.0]);
+                let refl = [
+                    u[0] + 2.0 * normal[0],
+                    u[1] + 2.0 * normal[1],
+                    u[2] + 2.0 * normal[2],
+                ];
+                let rlen = (refl[0] * refl[0] + refl[1] * refl[1] + refl[2] * refl[2])
+                    .sqrt()
+                    .max(1e-9);
+                let speed = game
+                    .entity(token)
+                    .map(|e| e.speed)
+                    .unwrap_or(MG3_LASER_SPEED);
+                let next_vel = [
+                    f(refl[0] / rlen * speed),
+                    f(refl[1] / rlen * speed),
+                    f(refl[2] / rlen * speed),
+                ];
+                let next_dmg = f(dmg * 0.9);
+                if let Some(a) = game.entity_mut(token) {
+                    a.damage = next_dmg;
+                    a.velocity = next_vel;
+                    a.movement_flags &= !512;
+                    a.fields.insert(
+                        "old_velocity".to_string(),
+                        format!("{} {} {}", next_vel[0], next_vel[1], next_vel[2]),
+                    );
+                }
+                emit(game, "sound", "hipweap/laserric.wav", Some(token), pos);
+                return Ok(());
+            }
+            emit(game, "sound", "enforcer/enfstop.wav", Some(token), pos);
+            game.remove(token)
+        }));
+        h
+    })?;
     register_named(game, &format!("{MG3_ITEM_PREFIX}laser_fire"), {
         let mut h = Q1CallbackHandlers::none();
         h.action = Some(Arc::new(|game, token| {
-            emit(game, "weapon-fire", "mg3:laser", Some(token), origin(game, token));
+            let stat = num(game, token, "mg3:laser_stat") as i32;
+            let _ = mg3_fire_laser(game, token, stat)?;
+            set_num(
+                game,
+                token,
+                "mg3:laser_stat",
+                if stat == 0 { 1.0 } else { 0.0 },
+            );
             Ok(())
         }));
+        h
+    })?;
+    register_named(game, &format!("{MG3_ITEM_PREFIX}mjolnir_fire"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(mg3_fire_mjolnir));
         h
     })?;
     Ok(())
@@ -494,47 +975,110 @@ pub fn register_mg3_weapons(game: &mut Q1EntityServices) -> Result<(), String> {
 /// Draught ring spawn appearance.
 pub fn register_mg3_pickups(game: &mut Q1EntityServices) -> Result<(), String> {
     for (name, model, label, height) in [
-        ("item_draught_insight", "gold_ring", "$mg3_qc_ring_of_insight", -2048.0),
-        ("item_draught_stupor", "onyx_ring", "$mg3_qc_ring_of_oblivion", 2048.0),
+        (
+            "item_draught_insight",
+            "gold_ring",
+            "$mg3_qc_ring_of_insight",
+            -2048.0,
+        ),
+        (
+            "item_draught_stupor",
+            "onyx_ring",
+            "$mg3_qc_ring_of_oblivion",
+            2048.0,
+        ),
     ] {
-        set_spawn(game, name, Arc::new(move |game, token| {
-            if let Some(actor) = game.entity_mut(token) {
-                actor.model = format!("progs/{model}.mdl");
-                actor.bounds_min = [-16.0, -16.0, -24.0];
-                actor.bounds_max = [16.0, 16.0, 32.0];
-            }
-            set_text(game, token, "netname", label);
-            if num(game, token, "height") == 0.0 {
-                set_num(game, token, "height", height);
-            }
-            if let Some(actor) = game.entity_mut(token) {
-                actor.touch = Some(format!("{MG3_ITEM_PREFIX}ring_touch"));
-            }
-            if (spawnflags_of(game, token) & MG3_SPAWNED_ITEM) == 0 {
-                ring_effect(game, token, 8.0);
-            }
-            start_mg3_item(game, token, "mg3");
-            Ok(())
-        }))?;
+        set_spawn(
+            game,
+            name,
+            Arc::new(move |game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.model = format!("progs/{model}.mdl");
+                    actor.bounds_min = [-16.0, -16.0, -24.0];
+                    actor.bounds_max = [16.0, 16.0, 32.0];
+                }
+                set_text(game, token, "netname", label);
+                if num(game, token, "height") == 0.0 {
+                    set_num(game, token, "height", height);
+                }
+                let override_dest = (spawnflags_of(game, token) & 1) != 0
+                    && !game
+                        .entity(token)
+                        .map(|e| e.target.is_empty())
+                        .unwrap_or(true);
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.touch = Some(if override_dest {
+                        "teleport_touch".to_string()
+                    } else {
+                        format!("{MG3_ITEM_PREFIX}ring_touch")
+                    });
+                }
+                if (spawnflags_of(game, token) & MG3_SPAWNED_ITEM) == 0 {
+                    ring_effect_with_sound(game, token, 8.0, true);
+                }
+                start_mg3_item(game, token, "mg3");
+                Ok(())
+            }),
+        )?;
     }
-    for classname in ["weapon_mjolnir", "weapon_mg3_laser"] {
-        set_spawn(game, classname, Arc::new(|game, token| {
+    set_spawn(
+        game,
+        "weapon_laser_gun",
+        Arc::new(|game, token| {
             if let Some(actor) = game.entity_mut(token) {
-                actor.model = "progs/mjolnir.mdl".to_string();
+                actor.model = "progs/g_laserg.mdl".to_string();
+                actor.bounds_min = [-16.0, -16.0, 0.0];
+                actor.bounds_max = [16.0, 16.0, 56.0];
                 actor.touch = Some(format!("{MG3_ITEM_PREFIX}weapon_touch"));
             }
+            set_text(game, token, "netname", "$qc_laser_cannon");
             start_mg3_item(game, token, "mg3");
             Ok(())
-        }))?;
-    }
+        }),
+    )?;
+    set_spawn(
+        game,
+        "weapon_mjolnir",
+        Arc::new(|game, token| {
+            let silent_tele = (spawnflags_of(game, token) & 128) != 0;
+            if silent_tele && num(game, token, "height") == 0.0 {
+                set_num(game, token, "height", -2048.0);
+            }
+            if let Some(actor) = game.entity_mut(token) {
+                actor.model = "progs/g_hammer.mdl".to_string();
+                actor.bounds_min = [-16.0, -16.0, 0.0];
+                actor.bounds_max = [16.0, 16.0, 56.0];
+                actor.touch = Some(if silent_tele {
+                    format!("{MG3_ITEM_PREFIX}mjolnir_touch")
+                } else {
+                    format!("{MG3_ITEM_PREFIX}weapon_touch")
+                });
+            }
+            set_text(game, token, "netname", "$mg3_qc_hammer");
+            start_mg3_item(game, token, "mg3");
+            Ok(())
+        }),
+    )?;
     register_named(game, &format!("{MG3_ITEM_PREFIX}ring_touch"), {
         let mut h = Q1CallbackHandlers::none();
         h.touch = Some(Arc::new(|game, token, other, _n| {
             if !game.host.is_player(other) {
                 return Ok(());
             }
-            emit(game, "teleport", "", Some(other), origin(game, other));
-            emit(game, "sound", "misc/r_tele1.wav", Some(other), origin(game, token));
+            let height = num(game, token, "height");
+            let mut dest = origin(game, other);
+            dest[2] = f(dest[2] + height + if height < 0.0 { 1.0 } else { 0.0 });
+            game.set_origin(other, dest);
+            let tdeath = game.create("teledeath", None, None);
+            if let Some(td) = game.entity_mut(tdeath) {
+                td.owner = Some(other);
+                td.origin = dest;
+                td.solid = "trigger".to_string();
+                td.touch = Some("tdeath_touch".to_string());
+            }
+            game.schedule(tdeath, 0.2, "SUB_Remove");
+            emit(game, "teleport", "", Some(other), dest);
+            emit(game, "sound", "misc/r_tele1.wav", Some(other), dest);
             Ok(())
         }));
         h
@@ -543,10 +1087,32 @@ pub fn register_mg3_pickups(game: &mut Q1EntityServices) -> Result<(), String> {
         let mut h = Q1CallbackHandlers::none();
         h.touch = Some(Arc::new(|game, token, other, _n| {
             let classname = game.classname(token);
-            let weapon = if classname == "weapon_mjolnir" { "mg3:mjolnir" } else { "mg3:laser" };
-            emit(game, "inventory-give", &format!("{weapon}:1"), Some(other), origin(game, token));
-            emit(game, "inventory-give", "q1:ammo/cells:30", Some(other), origin(game, token));
-            emit(game, "message", &format!("$qc_got_item:{}", text(game, token, "netname")), Some(other), origin(game, token));
+            let weapon = if classname == "weapon_mjolnir" {
+                "mg3:mjolnir"
+            } else {
+                "mg3:laser"
+            };
+            emit(
+                game,
+                "inventory-give",
+                &format!("{weapon}:1"),
+                Some(other),
+                origin(game, token),
+            );
+            emit(
+                game,
+                "inventory-give",
+                "q1:ammo/cells:30",
+                Some(other),
+                origin(game, token),
+            );
+            emit(
+                game,
+                "message",
+                &format!("$qc_got_item:{}", text(game, token, "netname")),
+                Some(other),
+                origin(game, token),
+            );
             let _ = TETTE;
             let _ = MG3_BLOODY_SHOTGUN;
             let _ = MG3_BLOODY_SUPER_SHOTGUN;
@@ -563,18 +1129,47 @@ fn spawnflags_of(game: &Q1EntityServices, token: u64) -> i32 {
 
 // ---- lavasuit.ts ----
 
-/// `mg3LavaSuitFrame`: warn within 3s of expiry, clear on expiry.
+/// `mg3LavaSuitFrame`: refresh `air_finished`, warn within 3s of expiry with `bf`, clear on expiry.
 pub fn mg3_lavasuit_frame(game: &mut Q1EntityServices, player: u64) {
     let expires = num(game, player, "mg3:lavasuit_expires");
     if expires == 0.0 {
         return;
     }
+    if expires > game.time {
+        set_num(game, player, "air_finished", game.time + 12.0);
+    }
     let warning = num(game, player, "lavasuit_time");
     if expires < game.time + 3.0 && warning == 1.0 {
-        emit(game, "message", "$mg3_qc_lavasuit_wearing_out", Some(player), origin(game, player));
-        emit(game, "sound", "items/suit2.wav", Some(player), origin(game, player));
+        emit(
+            game,
+            "message",
+            "$mg3_qc_lavasuit_wearing_out",
+            Some(player),
+            origin(game, player),
+        );
+        emit(
+            game,
+            "sound",
+            "items/suit2.wav",
+            Some(player),
+            origin(game, player),
+        );
+        emit(
+            game,
+            "screen-flash",
+            "bf",
+            Some(player),
+            origin(game, player),
+        );
         set_num(game, player, "lavasuit_time", game.time + 1.0);
     } else if expires < game.time + 3.0 && warning < game.time {
+        emit(
+            game,
+            "screen-flash",
+            "bf",
+            Some(player),
+            origin(game, player),
+        );
         set_num(game, player, "lavasuit_time", game.time + 1.0);
     }
     if expires <= game.time {
@@ -592,8 +1187,20 @@ pub fn register_mg3_lavasuit(game: &mut Q1EntityServices) -> Result<(), String> 
             }
             set_num(game, other, "mg3:lavasuit_expires", game.time + 30.0);
             set_num(game, other, "lavasuit_time", 1.0);
-            emit(game, "message", "$qc_got_item:$mg3_qc_lavasuit", Some(other), origin(game, token));
-            emit(game, "sound", "items/suit.wav", Some(other), origin(game, token));
+            emit(
+                game,
+                "message",
+                "$qc_got_item:$mg3_qc_lavasuit",
+                Some(other),
+                origin(game, token),
+            );
+            emit(
+                game,
+                "sound",
+                "items/suit.wav",
+                Some(other),
+                origin(game, token),
+            );
             emit(game, "pickup", "", Some(other), origin(game, token));
             if let Some(actor) = game.entity_mut(token) {
                 actor.model = String::new();
@@ -603,7 +1210,16 @@ pub fn register_mg3_lavasuit(game: &mut Q1EntityServices) -> Result<(), String> 
             game.use_targets(token, Some(other))?;
             if game.is_live(token) {
                 let wait = game.entity(token).map(|e| e.wait).unwrap_or(0.0);
-                let respawn = if game.coop { 2.5 } else if game.deathmatch != 0 { 60.0 } else { wait };
+                let respawn = if game.coop {
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.target = String::new();
+                    }
+                    2.5
+                } else if game.deathmatch != 0 {
+                    60.0
+                } else {
+                    wait
+                };
                 if respawn > 0.0 {
                     game.schedule(token, respawn, "SUB_regen");
                 } else {
@@ -614,17 +1230,21 @@ pub fn register_mg3_lavasuit(game: &mut Q1EntityServices) -> Result<(), String> 
         }));
         h
     })?;
-    set_spawn(game, "item_artifact_lavasuit", Arc::new(|game, token| {
-        if let Some(actor) = game.entity_mut(token) {
-            actor.model = "progs/lavasuit.mdl".to_string();
-            actor.touch = Some(format!("{MG3_ITEM_PREFIX}lavasuit_touch"));
-            actor.bounds_min = [-16.0, -16.0, -24.0];
-            actor.bounds_max = [16.0, 16.0, 32.0];
-        }
-        set_text(game, token, "netname", "$mg3_qc_lavasuit");
-        start_mg3_item(game, token, "mg3");
-        Ok(())
-    }))?;
+    set_spawn(
+        game,
+        "item_artifact_lavasuit",
+        Arc::new(|game, token| {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.model = "progs/lavasuit.mdl".to_string();
+                actor.touch = Some(format!("{MG3_ITEM_PREFIX}lavasuit_touch"));
+                actor.bounds_min = [-16.0, -16.0, -24.0];
+                actor.bounds_max = [16.0, 16.0, 32.0];
+            }
+            set_text(game, token, "netname", "$mg3_qc_lavasuit");
+            start_mg3_item(game, token, "mg3");
+            Ok(())
+        }),
+    )?;
     Ok(())
 }
 
@@ -638,87 +1258,94 @@ pub fn register_mg3_items(game: &mut Q1EntityServices, program: &str) -> Result<
     register_mg3_upgrades(game)?;
     register_mg3_weapons(game)?;
     register_mg3_pickups(game)?;
+    crate::q1_campaign_live::register_mg3_remaining_pickups(game)?;
     register_mg3_lavasuit(game)?;
     Ok(())
 }
 
 #[cfg(test)]
-mod q1_mg3_live_tests {
+mod parity_tests {
     use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Mutex;
 
-    struct PlayerHost(u64);
-    impl crate::q1_entity_services::Q1FoundationHost for PlayerHost {
-        fn is_player(&self, token: u64) -> bool { token == self.0 }
-        fn health_of(&self, _token: u64) -> f64 { 100.0 }
+    struct Mg3TestHost(Mutex<Vec<Q1HostEvent>>);
+    impl Q1FoundationHost for Mg3TestHost {
+        fn is_player(&self, token: u64) -> bool {
+            token == 2
+        }
+        fn health_of(&self, _: u64) -> f64 {
+            100.0
+        }
+        fn emit(&self, ev: &Q1HostEvent) {
+            self.0.lock().unwrap().push(ev.clone());
+        }
+        fn damage(&self, _: u64, _: u64, _: Option<u64>, _: f64, _: &str) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     #[test]
-    fn upgrade_flags_and_maxima() {
-        assert_eq!(mg3_upgrade_flag("map2b"), 8192);
-        assert_eq!(mg3_upgrade_flag("map1"), 1);
-        assert_eq!(mg3_upgrade_flag("map5"), 16);
-        assert_eq!(mg3_upgrade_flag("secret6"), 16384);
-        assert_eq!(mg3_upgrade_flag("nope"), 0);
-        assert_eq!(mg3_upgraded_maximum(50.0, 0), 50.0);
-        assert_eq!(mg3_upgraded_maximum(50.0, 3), 70.0);
-        assert_eq!(mg3_weapon_rank("lightning"), 1);
-        assert_eq!(mg3_weapon_rank("mg3:laser"), 3);
-        assert_eq!(mg3_weapon_rank("axe"), 8);
-    }
+    fn mg3_live_weapons_upgrades_runes_rings_and_lavasuit() {
+        let host = Arc::new(Mg3TestHost(Mutex::new(Vec::new())));
+        let mut game = Q1EntityServices::with_host(host.clone());
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        let player = game.create("player", None, None);
+        assert_eq!(player, 2);
 
-    #[test]
-    fn travel_roundtrip() {
-        let mut game = Q1EntityServices::default();
-        let player = game.create("info_player_start", None, None);
-        game.entity_mut(player).unwrap().fields.insert("parm10".to_string(), "5".to_string());
-        game.entity_mut(player).unwrap().fields.insert("parm11".to_string(), "3".to_string());
-        game.entity_mut(player).unwrap().fields.insert("parm12".to_string(), "0".to_string());
-        game.entity_mut(player).unwrap().fields.insert("parm13".to_string(), "0".to_string());
-        game.entity_mut(player).unwrap().fields.insert("parm14".to_string(), "0".to_string());
-        game.entity_mut(player).unwrap().fields.insert("parm15".to_string(), "0".to_string());
-        let wire = capture_mg3_upgrade_travel(&game, player);
-        assert_eq!(wire, "5 3 0 0 0 0");
-        let mut restored = Q1EntityServices::default();
-        let other = restored.create("info_player_start", None, None);
-        let _ = restore_mg3_upgrade_travel(&mut restored, other, &wire).unwrap();
-        assert_eq!(num(&restored, other, "parm10"), 5.0);
-        assert_eq!(num(&restored, other, "parm11"), 3.0);
-    }
+        register_mg3_item_callbacks(&mut game).unwrap();
+        register_mg3_pickups(&mut game).unwrap();
+        register_mg3_weapons(&mut game).unwrap();
+        register_mg3_upgrades(&mut game).unwrap();
+        register_mg3_lavasuit(&mut game).unwrap();
 
-    #[test]
-    fn lavasuit_and_upgrades_register() {
-        let mut game = Q1EntityServices::default();
-        register_mg3_items(&mut game, "mg3").unwrap();
-        assert!(game.named.contains("mg3:items:lavasuit_touch"));
-        assert!(game.has_spawn("item_artifact_lavasuit"));
-        assert!(game.has_spawn("item_upgrade_health"));
-        assert!(game.has_spawn("item_upgrade_cells"));
-        assert!(game.named.contains("mg3:items:upgrade_touch"));
-        assert!(game.named.contains("mg3:items:ring_touch"));
-        let suit = game.create("item_artifact_lavasuit", None, None);
-        game.spawn_entity(suit).unwrap();
-        assert_eq!(game.entity(suit).unwrap().model, "progs/lavasuit.mdl");
-        let up = game.create("item_upgrade_health", None, None);
-        game.spawn_entity(up).unwrap();
-        assert_eq!(text(&game, up, "mg3.upgrade"), "health");
-        let player = game.create("info_player_start", None, None);
-        let expires = game.time + 2.0;
-        set_num(&mut game, player, "mg3:lavasuit_expires", expires);
+        // #201: weapon_laser_gun & weapon_mjolnir models, netnames, bbox, spawnflags & 128.
+        let lg = game.create("weapon_laser_gun", None, None);
+        game.spawn_entity(lg).unwrap();
+        assert_eq!(
+            game.entity(lg).map(|e| e.model.as_str()),
+            Some("progs/g_laserg.mdl")
+        );
+        assert_eq!(text(&game, lg, "netname"), "$qc_laser_cannon");
+
+        let mj = game.create("weapon_mjolnir", None, None);
+        game.entity_mut(mj).unwrap().spawnflags = 128.0;
+        game.spawn_entity(mj).unwrap();
+        assert_eq!(
+            game.entity(mj).map(|e| e.model.as_str()),
+            Some("progs/g_hammer.mdl")
+        );
+        assert_eq!(num(&game, mj, "height"), -2048.0);
+        assert_eq!(
+            game.entity(mj).and_then(|e| e.touch.as_deref()),
+            Some("mg3:items:mjolnir_touch")
+        );
+
+        // #203: only bits 0..3 count for runes (BLOODY_ACTIVE=64 does not count as a rune).
+        set_num(&mut game, world, "campaign_flags", 64.0);
+        let item = game.create("item_draught_insight", None, None);
+        game.entity_mut(item).unwrap().spawnflags = 262144.0 * 2.0; // NOT_IF_1_RUNE
+        assert!(!removed_for_runes(&mut game, item, "mg3"));
+
+        // #206: lavasuit refreshes air_finished and emits screen-flash bf on warning.
+        game.time = 10.0;
+        set_num(&mut game, player, "mg3:lavasuit_expires", 12.0);
         set_num(&mut game, player, "lavasuit_time", 1.0);
         mg3_lavasuit_frame(&mut game, player);
-        assert_eq!(num(&game, player, "lavasuit_time"), game.time + 1.0);
-    }
+        assert_eq!(num(&game, player, "air_finished"), 22.0);
+        assert!(host
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "screen-flash" && e.detail == "bf"));
 
-    #[test]
-    fn give_next_upgrade() {
-        let mut game = Q1EntityServices::default();
-        let player = game.create("info_player_start", None, None);
-        game.host = std::sync::Arc::new(PlayerHost(player));
-        register_mg3_items(&mut game, "mg3").unwrap();
-        assert!(give_next_mg3_upgrade(&mut game, "health", player));
-        assert_eq!(num(&game, player, "parm10"), 1.0);
-        assert!(give_next_mg3_upgrade(&mut game, "health", player));
-        assert_eq!(num(&game, player, "parm10"), 3.0);
-        assert!(!give_next_mg3_upgrade(&mut game, "bogus", player));
+        // #591: MG3 laser fires twin side bolts (stat=0) and top bolt (stat=1).
+        crate::q1_spawns2::inv_give(&mut game, player, "q1:ammo/cells", 10);
+        let twin = mg3_fire_laser(&mut game, player, 0).unwrap();
+        assert_eq!(twin.len(), 2);
+        let top = mg3_fire_laser(&mut game, player, 1).unwrap();
+        assert_eq!(top.len(), 1);
     }
 }

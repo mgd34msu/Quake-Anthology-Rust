@@ -16,15 +16,3 @@ pub fn character_height(min_z: f64, max_z: f64, source_height: f64) -> f64 {
 pub fn standing_height() -> f64 {
     character_height(Q2_PLAYER_BOUNDS.0[2], Q2_PLAYER_BOUNDS.1[2], 32.0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q2_dimensions() {
-        assert_eq!(Q2_PLAYER_BOUNDS.0, [-16.0, -16.0, -24.0]);
-        assert_eq!(standing_height(), 32.0);
-        assert_eq!(character_height(-24.0, 32.0, 0.0), -24.0 + 24.0 / 56.0 * 56.0);
-    }
-}

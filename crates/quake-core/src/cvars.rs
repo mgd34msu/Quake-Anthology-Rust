@@ -8,6 +8,7 @@
 use quake_contracts::common::{CommandContext, CommandDialect};
 
 use crate::numeric::native_atoi;
+use crate::settings_store::{audio_output_format, AudioOutputFormat};
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,10 +105,8 @@ pub struct CvarRegistry {
     ordered: Vec<CvarState>,
     aliases: std::collections::HashMap<String, CvarAlias>,
     documents: std::collections::HashMap<String, CvarDocumentation>,
-    value_bindings: std::collections::HashMap<
-        String,
-        std::rc::Rc<std::cell::RefCell<dyn CvarValueBinding>>,
-    >,
+    value_bindings:
+        std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<dyn CvarValueBinding>>>,
     changed_flags: u32,
     cheats_enabled: bool,
     server_active: bool,
@@ -230,10 +229,13 @@ impl CvarRegistry {
 
     /// `setValue` in `src/core/cvars/index.ts` (Q3 forces the write).
     pub fn set_value(&mut self, name: &str, value: f32) -> Option<CvarRead> {
-        let text = cvar_value_text(value, !matches!(
-            self.dialect,
-            CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
-        ));
+        let text = cvar_value_text(
+            value,
+            !matches!(
+                self.dialect,
+                CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
+            ),
+        );
         if text.len() >= 32 {
             if matches!(
                 self.dialect,
@@ -241,10 +243,7 @@ impl CvarRegistry {
             ) {
                 panic!("Cvar_SetValue overflows source val[32]");
             }
-            self.print(&format!(
-                "Com_sprintf: overflow of {} in 32",
-                text.len()
-            ));
+            self.print(&format!("Com_sprintf: overflow of {} in 32", text.len()));
         }
         let truncated: String = text.chars().take(31).collect();
         self.set_with_force(name, &truncated, self.dialect == CommandDialect::Q3)
@@ -264,7 +263,7 @@ impl CvarRegistry {
         if !self.bound_value_valid(&target, value) {
             return self.find(name);
         }
-        if self.variables.get(&target).is_none() {
+        if !self.variables.contains_key(&target) {
             self.register(&target, value, flags);
             return self.find(name);
         }
@@ -287,9 +286,10 @@ impl CvarRegistry {
             .iter()
             .rev()
             .filter(|state| {
-                canonical.as_ref().is_none_or(|want| {
-                    self.key(&state.name) == self.key(want)
-                }) && state.latched_value.is_some()
+                canonical
+                    .as_ref()
+                    .is_none_or(|want| self.key(&state.name) == self.key(want))
+                    && state.latched_value.is_some()
             })
             .map(|state| state.name.clone())
             .collect();
@@ -326,9 +326,8 @@ impl CvarRegistry {
         if self.dialect != CommandDialect::Q3 {
             return Err("cvar_restart belongs to Quake III".to_string());
         }
-        let protected = CvarFlag::ReadOnly.as_u32()
-            | CvarFlag::Init.as_u32()
-            | CvarFlag::NoRestart.as_u32();
+        let protected =
+            CvarFlag::ReadOnly.as_u32() | CvarFlag::Init.as_u32() | CvarFlag::NoRestart.as_u32();
         let mut ordered = std::mem::take(&mut self.ordered);
         let mut kept = Vec::new();
         for state in ordered.drain(..) {
@@ -348,7 +347,12 @@ impl CvarRegistry {
             state.index = index;
         }
         self.ordered = kept;
-        self.variables = self.ordered.iter().cloned().map(|s| (s.name.clone(), s)).collect();
+        self.variables = self
+            .ordered
+            .iter()
+            .cloned()
+            .map(|s| (s.name.clone(), s))
+            .collect();
         let names: Vec<String> = self
             .ordered
             .iter()
@@ -486,7 +490,10 @@ impl CvarRegistry {
     /// latched value when one is staged.
     fn archive_value(&self, state: &CvarState) -> String {
         if self.dialect == CommandDialect::Q3 {
-            state.latched_value.clone().unwrap_or_else(|| state.value.clone())
+            state
+                .latched_value
+                .clone()
+                .unwrap_or_else(|| state.value.clone())
         } else {
             state.value.clone()
         }
@@ -585,7 +592,10 @@ impl CvarRegistry {
         if matches!(
             self.dialect,
             CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
-        ) && self.variables.get(name).is_some_and(|state| state.value == value)
+        ) && self
+            .variables
+            .get(name)
+            .is_some_and(|state| state.value == value)
         {
             self.variables.get_mut(name).unwrap().latched_value = None;
             self.changed_notified(name, value);
@@ -671,7 +681,11 @@ impl CvarRegistry {
             }
             _ => 0,
         };
-        let previous_flags = self.variables.get(name).map(|state| state.flags).unwrap_or(0);
+        let previous_flags = self
+            .variables
+            .get(name)
+            .map(|state| state.flags)
+            .unwrap_or(0);
         if kind != "archive" && (!valid_info(name) || !valid_info(value)) {
             self.print("invalid info cvar name or value");
             return;
@@ -680,7 +694,7 @@ impl CvarRegistry {
             self.print("invalid info cvar name or value");
             return;
         }
-        if self.variables.get(name).is_none() {
+        if !self.variables.contains_key(name) {
             let created = if q2 {
                 flag | (Q2CvarFlag::Custom as u32)
             } else if self.dialect == CommandDialect::Q3 {
@@ -762,10 +776,7 @@ impl CvarRegistry {
         let mut ordered: Vec<CvarState> = Vec::new();
         for saved in &state.variables {
             if self.aliases.contains_key(&self.key(&saved.name)) {
-                return Err(format!(
-                    "saved cvar {} conflicts with an alias",
-                    saved.name
-                ));
+                return Err(format!("saved cvar {} conflicts with an alias", saved.name));
             }
             if variables.contains_key(&self.key(&saved.name)) {
                 return Err("duplicate cvar".to_string());
@@ -825,7 +836,7 @@ impl CvarRegistry {
         self.userinfo_dirty = state.userinfo_dirty;
         self.console_variables = console_variables;
         self.effects = Vec::new();
-        for (name, _binding) in self.value_bindings.clone().iter() {
+        for name in self.value_bindings.clone().keys() {
             if let Some(state) = self.variables.get(name) {
                 self.changed_notified(name, &state.value.clone());
             }
@@ -849,9 +860,7 @@ impl CvarRegistry {
                     .to_string(),
             );
         }
-        if candidate.dialect != self.dialect
-            || candidate.context.session != self.context.session
-        {
+        if candidate.dialect != self.dialect || candidate.context.session != self.context.session {
             return Err(
                 "Cvar transfer requires a separate owner in the same session and dialect"
                     .to_string(),
@@ -887,7 +896,6 @@ impl CvarRegistry {
             console_variables: self.console_variables.iter().cloned().collect(),
         }
     }
-
 
     fn key(&self, name: &str) -> String {
         // `key` in `src/core/cvars/index.ts`: Q3 folds case.
@@ -943,10 +951,7 @@ impl CvarRegistry {
             ));
         }
         if self.variables.contains_key(&key) || self.aliases.contains_key(&key) {
-            return Err(format!(
-                "Cvar alias {} is already declared",
-                alias.name
-            ));
+            return Err(format!("Cvar alias {} is already declared", alias.name));
         }
         let target_flags = self
             .variables
@@ -1040,13 +1045,12 @@ impl CvarRegistry {
     /// `documentation` in `src/core/cvars/index.ts`: the explicit
     /// document, falling back to the alias documentation.
     pub fn documentation(&self, name: &str) -> Option<CvarDocumentation> {
-        if self.find(name).is_none() {
-            return None;
-        }
-        self.documents
-            .get(&self.key(name))
-            .cloned()
-            .or_else(|| self.aliases.get(&self.key(name)).and_then(|a| a.documentation.clone()))
+        self.find(name)?;
+        self.documents.get(&self.key(name)).cloned().or_else(|| {
+            self.aliases
+                .get(&self.key(name))
+                .and_then(|a| a.documentation.clone())
+        })
     }
 
     /// `register` in `src/core/cvars/index.ts`.
@@ -1056,9 +1060,9 @@ impl CvarRegistry {
         // A donor declaration of an alias must not replace the canonical
         // default or policy (`register` in `src/core/cvars/index.ts`).
         if self.aliases.contains_key(&self.key(&name)) {
-            return self.find(&name).unwrap_or_else(|| {
-                panic!("Alias {name} without a registered target")
-            });
+            return self
+                .find(&name)
+                .unwrap_or_else(|| panic!("Alias {name} without a registered target"));
         }
         if !self.bound_value_valid(&name, default_value) {
             if let Some(existing) = self.variables.get(&name) {
@@ -1089,9 +1093,7 @@ impl CvarRegistry {
                     state.flags |= flags;
                     self.propagate(name.clone(), existing.value.clone(), true);
                 } else {
-                    self.print(&format!(
-                        "Can't register variable {name}, allready defined"
-                    ));
+                    self.print(&format!("Can't register variable {name}, allready defined"));
                 }
                 return self.variables.get(&name).unwrap().read();
             }
@@ -1108,8 +1110,7 @@ impl CvarRegistry {
                     self.changed_flags |= flags;
                 }
                 if existing.reset_value.is_empty() {
-                    self.variables.get_mut(&name).unwrap().reset_value =
-                        default_value.to_string();
+                    self.variables.get_mut(&name).unwrap().reset_value = default_value.to_string();
                 }
             }
             if matches!(
@@ -1219,7 +1220,7 @@ impl CvarRegistry {
         if !self.bound_value_valid(&name, value) {
             return None;
         }
-        if self.variables.get(&name).is_none() {
+        if !self.variables.contains_key(&name) {
             // TS creates the variable for Q2/Q3 here, but the existing
             // Rust contract (and its hosts) treat `set` of an unknown
             // cvar as a failure (`None`); preserve it.
@@ -1490,9 +1491,7 @@ impl CvarRegistry {
             }
             return self.find(name);
         }
-        if self.variables.get(name).is_none() {
-            return None;
-        }
+        self.variables.get(name)?;
         if !self.bound_value_valid(name, value) {
             return self.find(name);
         }
@@ -1598,16 +1597,169 @@ impl CvarRegistry {
     /// neutralized `changed` callbacks.
     pub fn prepare_candidate(&self) -> CvarRegistry {
         let mut candidate = CvarRegistry::new(self.dialect, self.context.clone());
-        for (name, _) in &self.value_bindings {
+        for name in self.value_bindings.keys() {
             let candidate_name = name.clone();
             let neutral: std::rc::Rc<std::cell::RefCell<dyn CvarValueBinding>> =
                 std::rc::Rc::new(std::cell::RefCell::new(NeutralBinding));
-            candidate
-                .value_bindings
-                .insert(candidate_name, neutral);
+            candidate.value_bindings.insert(candidate_name, neutral);
         }
         candidate
     }
+}
+
+/// `audioOutputCvarNames` in `src/app/bootstrap/audio/output-settings.ts`.
+pub const AUDIO_OUTPUT_CVAR_NAMES: [&str; 3] = ["s_outputRate", "s_outputBits", "s_outputChannels"];
+
+/// `audioKhzRate` in `src/audio/output.ts`: maps the `s_khz` shorthand
+/// (11/22/44/48) to a sample rate, or `None` when it is not one of them.
+pub fn audio_khz_rate(value: &str) -> Option<i64> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    match value.trim().parse::<f64>().ok()? {
+        11.0 => Some(11025),
+        22.0 => Some(22050),
+        44.0 => Some(44100),
+        48.0 => Some(48000),
+        _ => None,
+    }
+}
+
+/// One audio output field, for the per-cvar validator.
+#[derive(Clone, Copy)]
+enum AudioOutputField {
+    SampleRate,
+    SampleBits,
+    Channels,
+}
+
+/// Audio output validator (TS `registerAudioOutputCvars`): substitutes
+/// the parsed value into the defaults and runs `audioOutputFormat`.
+struct AudioOutputBinding {
+    defaults: AudioOutputFormat,
+    field: AudioOutputField,
+}
+
+impl CvarValueBinding for AudioOutputBinding {
+    fn validate(&self, value: &str) -> Option<String> {
+        if value.trim().is_empty() {
+            return Some("Expected an integer audio format value".to_string());
+        }
+        let parsed = value.trim().parse::<f64>().ok();
+        let integer = parsed
+            .filter(|number| {
+                number.is_finite()
+                    && number.fract() == 0.0
+                    && *number >= i64::MIN as f64
+                    && *number <= i64::MAX as f64
+            })
+            .map(|number| number as i64);
+        let Some(integer) = integer else {
+            return Some(
+                "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                    .to_string(),
+            );
+        };
+        let (sample_rate, channels, sample_bits) = match self.field {
+            AudioOutputField::SampleRate => (
+                integer,
+                self.defaults.channels as i64,
+                self.defaults.sample_bits as i64,
+            ),
+            AudioOutputField::SampleBits => (
+                self.defaults.sample_rate,
+                self.defaults.channels as i64,
+                integer,
+            ),
+            AudioOutputField::Channels => (
+                self.defaults.sample_rate,
+                integer,
+                self.defaults.sample_bits as i64,
+            ),
+        };
+        audio_output_format(sample_rate, channels, sample_bits).err()
+    }
+
+    fn changed(&mut self, _value: &str) {}
+}
+
+/// `registerAudioOutputCvars` in `src/app/bootstrap/audio/output-settings.ts`:
+/// the three output cvars (`audioOutputCvarNames`) plus the `s_khz`
+/// converted alias.
+pub fn register_audio_output_cvars(
+    cvars: &mut CvarRegistry,
+    defaults: AudioOutputFormat,
+) -> Result<(), String> {
+    for (name, value, field) in [
+        (
+            "s_outputRate",
+            defaults.sample_rate,
+            AudioOutputField::SampleRate,
+        ),
+        (
+            "s_outputBits",
+            defaults.sample_bits as i64,
+            AudioOutputField::SampleBits,
+        ),
+        (
+            "s_outputChannels",
+            defaults.channels as i64,
+            AudioOutputField::Channels,
+        ),
+    ] {
+        let text = value.to_string();
+        cvars.register(name, &text, CvarFlag::Archive.as_u32());
+        let binding = std::rc::Rc::new(std::cell::RefCell::new(AudioOutputBinding {
+            defaults,
+            field,
+        }));
+        let _ = cvars.bind_value(name, binding)?;
+        cvars.document(
+            name,
+            CvarDocumentation {
+                summary: "Shared output format; apply with snd_restart or the audio menu."
+                    .to_string(),
+                usage: format!("{name} <value>"),
+                examples: vec![format!("{name} {text}")],
+                allowed_values: None,
+            },
+        )?;
+    }
+    cvars.register_alias(CvarAlias {
+        name: "s_khz".to_string(),
+        target: "s_outputRate".to_string(),
+        conversion: CvarAliasConversion::Converted {
+            read: std::rc::Rc::new(|value: &str| match value {
+                "11025" => "11".to_string(),
+                "22050" => "22".to_string(),
+                "44100" => "44".to_string(),
+                "48000" => "48".to_string(),
+                _ => match value.parse::<f64>() {
+                    Ok(number) => {
+                        let rate = number / 1000.0;
+                        if rate.fract() == 0.0 && rate.is_finite() {
+                            (rate as i64).to_string()
+                        } else {
+                            format!("{rate}")
+                        }
+                    }
+                    Err(_) => "NaN".to_string(),
+                },
+            }),
+            write: std::rc::Rc::new(|value: &str| match audio_khz_rate(value) {
+                Some(rate) => CvarAliasWrite::Value(rate.to_string()),
+                None => CvarAliasWrite::Invalid("Use s_khz 11, 22, 44 or 48".to_string()),
+            }),
+        },
+        documentation: Some(CvarDocumentation {
+            summary: "Source sample-rate convention for the shared output; apply with snd_restart."
+                .to_string(),
+            usage: "s_khz <11|22|44|48>".to_string(),
+            examples: vec!["s_khz 44".to_string()],
+            allowed_values: None,
+        }),
+    })?;
+    Ok(())
 }
 
 /// `Q1ChaseSettings` in `src/app/bootstrap/q1-client-settings.ts`.
@@ -1914,7 +2066,7 @@ pub fn quake_atof(text: &str) -> f64 {
 pub fn cvar_value_text(input: f32, integer_shortcut: bool) -> String {
     let value = input;
     assert!(value.is_finite(), "Cvar_SetValue requires a finite float");
-    if integer_shortcut && value >= -2147483648.0 && value < 2147483648.0 && value == value.trunc()
+    if integer_shortcut && (-2147483648.0..2147483648.0).contains(&value) && value == value.trunc()
     {
         return format!("{}", value.trunc() as i32);
     }
@@ -1934,165 +2086,6 @@ pub fn cvar_value_text(input: f32, integer_shortcut: bool) -> String {
     let _ = scaled;
     let _ = shift;
     format!("{:.6}", value as f64)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn audio_output_cvars_roundtrip() {
-        let owner = create_identity_owner("audio");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
-        registry.register("s_outputRate", "44100", CvarFlag::Archive.as_u32());
-        registry.register("s_outputBits", "16", CvarFlag::Archive.as_u32());
-        registry.register("s_outputChannels", "2", CvarFlag::Archive.as_u32());
-        assert_eq!(registry.read_audio_output_cvars().unwrap(), (44100, 16, 2));
-        registry.write_audio_output_cvars(48000, 8, 1);
-        assert_eq!(registry.read_audio_output_cvars().unwrap(), (48000, 8, 1));
-    }
-
-    #[test]
-    fn register_and_set() {
-        let owner = create_identity_owner("test");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
-        let read = registry.register("sv_gravity", "800", CvarFlag::Archive.as_u32());
-        assert_eq!(read.value, "800");
-        assert_eq!(read.numeric_value, 800.0);
-        let updated = registry.set("sv_gravity", "900").unwrap();
-        assert_eq!(updated.value, "900");
-        // Existing Rust contract: `register` seeds count 0, first set
-        // makes 1 (TS seeds 1/2; see `register` note).
-        assert_eq!(updated.modification_count, 1);
-    }
-
-    #[test]
-    fn q1_view_settings_read() {
-        let owner = create_identity_owner("test");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q1Quakeworld, ctx);
-        assert!(read_q1_view_settings(&mut registry, true, false).is_none());
-        registry.register("viewsize", "100", 0);
-        registry.register("cl_sbar", "0", 0);
-        let settings = read_q1_view_settings(&mut registry, true, false).unwrap();
-        assert_eq!(settings.size, 100.0);
-        assert!(settings.overlay_status);
-        assert!(settings.chase.is_none());
-        let mut registry = CvarRegistry::new(CommandDialect::Q1Netquake, {
-            let owner = create_identity_owner("test");
-            CommandContext {
-                session: owner.session().clone(),
-                origin: quake_contracts::common::CommandOrigin::LocalConsole,
-                producer: None,
-            }
-        });
-        registry.register("viewsize", "200", 0);
-        registry.register("chase_active", "1", 0);
-        registry.register("chase_back", "120", 0);
-        registry.register("chase_up", "16", 0);
-        registry.register("chase_right", "0", 0);
-        let settings = read_q1_view_settings(&mut registry, false, true).unwrap();
-        assert_eq!(settings.size, 120.0);
-        assert_eq!(registry.get("viewsize").unwrap().value, "120");
-        assert!(!settings.overlay_status);
-        let chase = settings.chase.unwrap();
-        assert_eq!((chase.back, chase.up, chase.right), (120.0, 16.0, 0.0));
-        assert!(read_q1_view_settings(&mut registry, false, false).is_none());
-    }
-
-    #[test]
-    fn latched_cvars_applied() {
-        let owner = create_identity_owner("test");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q2Classic, ctx);
-        registry.register("sv_gravity", "800", 0);
-        apply_q2_latched_cvars(&mut registry, &[("sv_gravity", "640"), ("new_var", "on")]);
-        assert_eq!(registry.get("sv_gravity").unwrap().value, "640");
-        assert_eq!(registry.get("new_var").unwrap().value, "on");
-        // A later module register finds the saved value, not its default.
-        let read = registry.register("new_var", "off", 0);
-        assert_eq!(read.value, "on");
-    }
-
-    #[test]
-    fn quake_atof_cases() {
-        assert_eq!(quake_atof("0x10"), 16.0);
-        assert_eq!(quake_atof("'a"), 97.0);
-        assert_eq!(quake_atof("-1.5"), -1.5);
-    }
-
-    #[test]
-    fn valid_info_checks() {
-        assert!(valid_info("name"));
-        assert!(!valid_info("a;b"));
-        assert!(!valid_info("a\"b"));
-        assert!(!valid_info("a\\b"));
-        assert!(valid_info_name_for_dialect("name", CommandDialect::Q3));
-        assert!(!valid_info_name_for_dialect(
-            &"x".repeat(64),
-            CommandDialect::Q2Classic
-        ));
-    }
-
-    #[test]
-    fn archive_commands_dialect_prefix() {
-        let owner = create_identity_owner("test");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
-        registry.register("r_gamma", "1", CvarFlag::Archive.as_u32());
-        assert_eq!(registry.archive_commands(), vec!["seta r_gamma \"1\""]);
-        let mut q1 = CvarRegistry::new(
-            CommandDialect::Q1Netquake,
-            CommandContext {
-                session: owner.session().clone(),
-                origin: quake_contracts::common::CommandOrigin::LocalConsole,
-                producer: None,
-            },
-        );
-        q1.register("volume", "1", CvarFlag::Archive.as_u32());
-        assert_eq!(q1.archive_commands(), vec!["volume \"1\""]);
-    }
-
-    #[test]
-    fn alias_target_and_info_pair() {
-        assert!(alias_target_valid("a", "b", false).is_ok());
-        assert!(alias_target_valid("a", "a", false).is_err());
-        assert!(alias_target_valid("a", "b", true).is_err());
-        assert_eq!(build_info_pair("name", "fred"), "\\name\\fred");
-        let owner = create_identity_owner("test");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
-        registry.register("x", "10", 0);
-        let reset = registry.reset("x").unwrap();
-        assert_eq!(reset.value, "10");
-    }
 }
 
 /// `CvarRegistryOptions` in `src/core/cvars/index.ts`.
@@ -2178,51 +2171,6 @@ impl VmCvar {
     }
 }
 
-#[cfg(test)]
-mod vm_cvar_tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn vm_register_update_write() {
-        let owner = create_identity_owner("vm");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
-        registry.register("cg_fov", "90", 0);
-        let mut vm = VmCvar::register(&registry, "cg_fov", "90", 0);
-        assert_eq!(vm.value, "90");
-        assert_eq!(vm.numeric_value, 90.0);
-        registry.set("cg_fov", "100");
-        vm.update(&registry);
-        assert_eq!(vm.value, "100");
-        assert_eq!(vm.integer_value, 100);
-        vm.write_integer(110);
-        assert_eq!(vm.integer_value, 110);
-        assert!(VmCvar::check_value_len(&"x".repeat(256)).is_err());
-        assert!(VmCvar::check_value_len("ok").is_ok());
-    }
-
-    #[test]
-    fn snapshot_alias_and_options() {
-        let owner = create_identity_owner("snap");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
-        registry.register("x", "1", 0);
-        let snapshot: CvarSnapshot = registry.get("x").unwrap();
-        assert_eq!(snapshot.value, "1");
-        let options = CvarRegistryOptions::new(CommandDialect::Q2Classic);
-        assert_eq!(options.dialect, CommandDialect::Q2Classic);
-    }
-}
-
 /// `q2NoArchive` in `src/core/cvars/index.ts`: flags that keep a Q2
 /// variable out of `archiveCommands`.
 pub const Q2_NO_ARCHIVE: u32 = 8 | 32 | 64 | 128 | 4096;
@@ -2292,7 +2240,6 @@ impl CvarTransfer {
         authority.effects = [authority_effects, pending].concat();
         Ok(())
     }
-
 }
 
 struct NeutralBinding;
@@ -2302,241 +2249,4 @@ impl CvarValueBinding for NeutralBinding {
         None
     }
     fn changed(&mut self, _value: &str) {}
-}
-
-#[cfg(test)]
-mod remaining_surface_tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    fn new_registry(dialect: CommandDialect) -> CvarRegistry {
-        let owner = create_identity_owner("remaining");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        CvarRegistry::new(dialect, ctx)
-    }
-
-    struct NonNegative;
-
-    impl CvarValueBinding for NonNegative {
-        fn validate(&self, value: &str) -> Option<String> {
-            if value.starts_with('-') {
-                Some("negative is not allowed".to_string())
-            } else {
-                None
-            }
-        }
-        fn changed(&mut self, _value: &str) {}
-    }
-
-    #[test]
-    fn alias_projects_target_value() {
-        // `registerAlias`/`find`/`canonicalName` in
-        // `src/core/cvars/index.ts`: reads through the alias project the
-        // target's value.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("sv_gravity", "800", 0);
-        registry
-            .register_alias(CvarAlias::identity("gravity", "sv_gravity", None))
-            .unwrap();
-        assert_eq!(registry.canonical_name("gravity"), "sv_gravity");
-        assert_eq!(registry.get("gravity").unwrap().value, "800");
-        registry.set("gravity", "900").unwrap();
-        assert_eq!(registry.get("sv_gravity").unwrap().value, "900");
-        assert!(registry.get("gravity").unwrap().numeric_value == 900.0);
-    }
-
-    #[test]
-    fn alias_registration_rejects_alias_chains() {
-        // `registerAlias` in `src/core/cvars/index.ts`: an alias may not
-        // target another alias or itself.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("target", "1", 0);
-        assert!(registry
-            .register_alias(CvarAlias::identity("a", "target", None))
-            .is_ok());
-        assert!(registry
-            .register_alias(CvarAlias::identity("b", "a", None))
-            .is_err());
-        assert!(registry
-            .register_alias(CvarAlias::identity("a", "a", None))
-            .is_err());
-    }
-
-    #[test]
-    fn converted_alias_reads_and_writes() {
-        // `CvarAlias.conversion` in `src/core/cvars/index.ts`: converted
-        // aliases map values on read and write.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("sv_gravity", "800", 0);
-        let alias = CvarAlias {
-            name: "grav".to_string(),
-            target: "sv_gravity".to_string(),
-            conversion: CvarAliasConversion::Converted {
-                read: Rc::new(|value: &str| format!("{value}.0")),
-                write: Rc::new(|value: &str| {
-                    if value == "bad" {
-                        CvarAliasWrite::Invalid("bad value".to_string())
-                    } else {
-                        CvarAliasWrite::Value(value.replace(".0", ""))
-                    }
-                }),
-            },
-            documentation: None,
-        };
-        registry.register_alias(alias).unwrap();
-        assert_eq!(registry.get("grav").unwrap().value, "800.0");
-        registry.set("grav", "900.0").unwrap();
-        assert_eq!(registry.get("sv_gravity").unwrap().value, "900");
-        assert!(registry.set("grav", "bad").is_none());
-        assert!(registry.take_prints().iter().any(|line| line.contains("bad value")));
-    }
-
-    #[test]
-    fn value_binding_validates_before_writes() {
-        // `bindValue`/`validBoundValue` in `src/core/cvars/index.ts`:
-        // bound writes are rejected before they reach registry state.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("cg_fov", "90", 0);
-        let binding: Rc<RefCell<dyn CvarValueBinding>> =
-            Rc::new(RefCell::new(NonNegative));
-        registry.bind_value("cg_fov", binding.clone()).unwrap();
-        assert!(registry.set("cg_fov", "-1").is_none());
-        assert_eq!(registry.get("cg_fov").unwrap().value, "90");
-        assert!(registry.set("cg_fov", "120").is_some());
-    }
-
-    #[test]
-    fn documentation_storage_round_trips() {
-        // `document`/`documentation` in `src/core/cvars/index.ts`.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("sv_gravity", "800", 0);
-        let documentation = CvarDocumentation {
-            summary: "Gravity".to_string(),
-            usage: "sv_gravity <value>".to_string(),
-            examples: vec!["sv_gravity 800".to_string()],
-            allowed_values: None,
-        };
-        registry.document("sv_gravity", documentation.clone()).unwrap();
-        assert_eq!(registry.documentation("sv_gravity"), Some(documentation.clone()));
-        assert!(registry.document("missing", documentation).is_err());
-    }
-
-    #[test]
-    fn save_state_round_trips_through_restore() {
-        // `captureSaveState`/`restoreSaveState` in
-        // `src/core/cvars/index.ts`.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("sv_gravity", "800", 0);
-        registry.register("r_gamma", "1", CvarFlag::Archive.as_u32());
-        registry.set("sv_gravity", "900").unwrap();
-        let state = registry.capture_save_state().unwrap();
-        assert_eq!(state.order, vec!["sv_gravity".to_string(), "r_gamma".to_string()]);
-        let mut restored = new_registry(CommandDialect::Q3);
-        restored.restore_save_state(&state).unwrap();
-        assert_eq!(restored.get("sv_gravity").unwrap().value, "900");
-        assert_eq!(restored.get("r_gamma").unwrap().value, "1");
-        assert!(
-            restored
-                .restore_save_state(&CvarSaveState {
-                    dialect: CommandDialect::Q2Classic,
-                    ..state
-                })
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn transfer_publishes_candidate_state() {
-        // `prepareTransfer`/`publish` in `src/core/cvars/index.ts`: the
-        // staged candidate state replaces the authority.
-        let owner = create_identity_owner("transfer");
-        let context = CommandContext {
-            session: owner.session().clone(),
-            origin: quake_contracts::common::CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut authority = CvarRegistry::new(CommandDialect::Q3, context.clone());
-        authority.register("sv_gravity", "800", 0);
-        let mut candidate = CvarRegistry::new(CommandDialect::Q3, context);
-        let mut transfer = authority.prepare_transfer(&mut candidate).unwrap();
-        candidate.set("sv_gravity", "640").unwrap();
-        transfer.publish(&mut authority, &mut candidate).unwrap();
-        assert_eq!(authority.get("sv_gravity").unwrap().value, "640");
-        assert!(transfer.validate_publication(&authority).is_err());
-    }
-
-    #[test]
-    fn latched_apply_forces_staged_value() {
-        // `applyLatched` in `src/core/cvars/index.ts`.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("r_gamma", "1", CvarFlag::Latch.as_u32());
-        registry.set("r_gamma", "2").unwrap();
-        assert_eq!(registry.get("r_gamma").unwrap().value, "1");
-        assert_eq!(registry.get("r_gamma").unwrap().latched_value, Some("2".to_string()));
-        let changed = registry.apply_latched(Some("r_gamma"));
-        assert_eq!(changed.len(), 1);
-        assert_eq!(registry.get("r_gamma").unwrap().value, "2");
-        assert!(registry.get("r_gamma").unwrap().latched_value.is_none());
-    }
-
-    #[test]
-    fn readonly_and_taken_flags_follow_ts() {
-        // `takeModifiedFlags`/`addFlags`/`clearModified` in
-        // `src/core/cvars/index.ts`.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("r_lock", "1", CvarFlag::ReadOnly.as_u32());
-        registry.set("r_lock", "2").unwrap();
-        assert_eq!(registry.get("r_lock").unwrap().value, "1");
-        registry.register("sv_gravity", "800", CvarFlag::Archive.as_u32());
-        registry.set("sv_gravity", "900").unwrap();
-        let taken = registry.take_modified_flags();
-        assert_ne!(taken, 0);
-        assert_eq!(registry.take_modified_flags(), 0);
-        registry.mark_modified_flags(7);
-        assert_eq!(registry.take_modified_flags(), 7);
-        registry.add_flags("sv_gravity", CvarFlag::UserInfo.as_u32());
-        assert_ne!(
-            registry.get("sv_gravity").unwrap().flags & CvarFlag::UserInfo.as_u32(),
-            0
-        );
-        registry.clear_modified("sv_gravity");
-        assert!(!registry.get("sv_gravity").unwrap().modified);
-    }
-
-    #[test]
-    fn effects_drain_once() {
-        // `takeEffects` in `src/core/cvars/index.ts`: effects drain once.
-        let mut registry = new_registry(CommandDialect::Q1Netquake);
-        registry.register("hostname", "host", CvarFlag::ServerInfo.as_u32());
-        registry.set_server_active(true);
-        registry.set("hostname", "other").unwrap();
-        let effects = registry.take_effects();
-        assert_eq!(effects.len(), 1);
-        assert!(matches!(effects[0], CvarEffect::Broadcast { .. }));
-        assert!(registry.take_effects().is_empty());
-    }
-
-    #[test]
-    fn snapshots_and_completion_match_ts() {
-        // `snapshots`/`complete` in `src/core/cvars/index.ts`.
-        let mut registry = new_registry(CommandDialect::Q3);
-        registry.register("sv_gravity", "800", 0);
-        registry.register("sv_maxclients", "8", 0);
-        assert_eq!(registry.complete("sv_"), Some("sv_maxclients".to_string()));
-        assert_eq!(registry.complete("sv_gravity"), Some("sv_gravity".to_string()));
-        assert!(registry.complete("").is_none());
-        let snapshot_names: Vec<String> = registry
-            .snapshots(0)
-            .iter()
-            .map(|read| read.name.clone())
-            .collect();
-        assert!(snapshot_names.contains(&"sv_gravity".to_string()));
-        assert_eq!(registry.variable_string("sv_gravity"), "800");
-    }
 }

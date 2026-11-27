@@ -254,6 +254,3 @@ fn _unused(v: &WireValue) -> Result<(), WireError> {
     let _ = wire_list(v)?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

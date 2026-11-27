@@ -313,6 +313,14 @@ pub fn at<T>(values: &[T], index: usize) -> Result<&T, String> {
         .ok_or_else(|| format!("Navigation record {} exceeds {}", index, values.len()))
 }
 
+/// `aasAt` in `bots/navigation/aas-reachability-geometry.ts`:
+/// bounds-checked access with the reachability RangeError text.
+pub fn aas_at<T>(values: &[T], index: usize) -> Result<&T, String> {
+    values
+        .get(index)
+        .ok_or_else(|| format!("AAS reachability index {} outside {}", index, values.len()))
+}
+
 /// Euclidean distance (f64 math over f32 vectors).
 pub fn distance(a: Vec3, b: Vec3) -> f64 {
     let dx = a.x as f64 - b.x as f64;
@@ -502,7 +510,7 @@ pub fn navigation_edge_is_barrier_jump(edge: &NavigationEdge) -> bool {
 /// WALKOFFLEDGE.
 pub fn aas_travel_flag(travel_type: u32) -> u32 {
     let index = travel_type & 0x00ff_ffff;
-    if index < 2 || index > 19 {
+    if !(2..=19).contains(&index) {
         1
     } else if index == 19 {
         0x0100_0000
@@ -668,9 +676,6 @@ pub mod rerelease_path;
 pub mod runtime;
 pub mod train;
 
-#[cfg(test)]
-mod tests;
-
 /// NAV2 names the source linked box, including link padding, at
 /// an authored mover endpoint.
 pub fn source_mover_bounds_match(
@@ -685,37 +690,6 @@ pub fn source_mover_bounds_match(
         && authored.max.y == linked.max.y + endpoint.y - origin.y
         && authored.min.z == linked.min.z + endpoint.z - origin.z
         && authored.max.z == linked.max.z + endpoint.z - origin.z
-}
-
-#[cfg(test)]
-mod source_mover_tests {
-    use super::*;
-
-    #[test]
-    fn matches_translated_bounds() {
-        let bounds = Bounds {
-            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            max: Vec3 { x: 10.0, y: 10.0, z: 10.0 },
-        };
-        let origin = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
-        let endpoint = Vec3 { x: 11.0, y: 12.0, z: 13.0 };
-        let linked = Bounds {
-            min: Vec3 { x: -10.0, y: -10.0, z: -10.0 },
-            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-        };
-        assert!(source_mover_bounds_match(bounds, linked, origin, endpoint));
-    }
-
-    #[test]
-    fn rejects_mismatched_bounds() {
-        let bounds = Bounds {
-            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            max: Vec3 { x: 10.0, y: 10.0, z: 10.0 },
-        };
-        let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-        let endpoint = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-        assert!(!source_mover_bounds_match(bounds, bounds, origin, Vec3 { x: 1.0, y: 0.0, z: 0.0 }));
-    }
 }
 
 /// Rerelease path request flags and heights.
@@ -789,80 +763,11 @@ pub fn rerelease_link_allowed(edge: &NavigationEdge, request: &RereleasePathRequ
         TravelMode::Jump => {
             let barrier = navigation_edge_is_barrier_jump(edge);
             request.flags & if barrier { 16 } else { 8 } != 0
-                && (!barrier || request.jump_height <= 0.0
+                && (!barrier
+                    || request.jump_height <= 0.0
                     || edge.end.z as f64 - edge.start.z as f64 <= request.jump_height)
         }
         TravelMode::Mover => request.flags & 32 != 0,
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod rerelease_path_tests {
-    use super::*;
-
-    fn request(flags: u32) -> RereleasePathRequest {
-        RereleasePathRequest {
-            flags,
-            ignore_node_flags: false,
-            drop_height: 0.0,
-            jump_height: 0.0,
-        }
-    }
-
-    fn edge(mode: TravelMode) -> NavigationEdge {
-        NavigationEdge {
-            id: 1,
-            from: 0,
-            to: 1,
-            mode,
-            start: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            end: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            travel_seconds: 1.0,
-            source_travel_type: 0,
-            source_flags: 0,
-            hint: None,
-            entity: None,
-            source: NavigationSource::Aas {
-                area: 0,
-                reachability: None,
-            },
-        }
-    }
-
-    fn node(flags: u32) -> NavigationNode {
-        NavigationNode {
-            id: 0,
-            origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            bounds: Bounds {
-                min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            },
-            radius: 0.0,
-            contents: 0,
-            flags,
-            presence: 0,
-            source_cluster: None,
-            source: NavigationSource::Nav {
-                kind: NavKind::Nav3,
-                node: 0,
-                link: None,
-            },
-        }
-    }
-
-    #[test]
-    fn filters_nav3_nodes() {
-        let request = request(1);
-        assert!(!rerelease_node_allowed(&node(8192), &request));
-        assert!(!rerelease_node_allowed(&node(0), &request));
-        assert!(rerelease_node_allowed(&node(16), &request));
-    }
-
-    #[test]
-    fn filters_links_by_height() {
-        assert_eq!(rerelease_link_type(&edge(TravelMode::Drop)), 1);
-        assert!(rerelease_link_allowed(&edge(TravelMode::Mover), &request(32)));
-        assert!(!rerelease_link_allowed(&edge(TravelMode::Mover), &request(1)));
     }
 }

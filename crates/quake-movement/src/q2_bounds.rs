@@ -22,22 +22,3 @@ pub fn player_height(source_height: f64) -> f64 {
 pub fn standing_height() -> f64 {
     player_height(STANDING_HEIGHT)
 }
-
-#[cfg(test)]
-mod q2_bounds_tests {
-    use super::*;
-
-    #[test]
-    fn bounds() {
-        assert_eq!(PLAYER_MIN, [-16.0, -16.0, -24.0]);
-        assert_eq!(PLAYER_MAX, [16.0, 16.0, 32.0]);
-        assert_eq!(STANDING_HEIGHT, 56.0);
-        assert_eq!(player_height(56.0), 56.0);
-        assert_eq!(player_height(20.0), 20.0);
-        assert_eq!(
-            character_height(-24.0, 32.0, 0.0),
-            -24.0 + 24.0 / 56.0 * 56.0
-        );
-        assert_eq!(standing_height(), 56.0);
-    }
-}

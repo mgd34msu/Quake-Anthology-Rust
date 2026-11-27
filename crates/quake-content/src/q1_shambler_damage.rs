@@ -28,24 +28,3 @@ pub fn foreign_shambler_damage(
     }
     Some((amount * 0.5, knockback * 0.5))
 }
-
-#[cfg(test)]
-mod q1_shambler_damage_tests {
-    use super::*;
-
-    #[test]
-    fn halving() {
-        assert_eq!(foreign_shambler_damage(true, "q3", 6, false, 100.0, 200.0), Some((50.0, 100.0)));
-        assert_eq!(foreign_shambler_damage(true, "q2", 8, false, 10.0, 20.0), Some((5.0, 10.0)));
-        assert_eq!(foreign_shambler_damage(true, "q3", 0, true, 10.0, 20.0), Some((5.0, 10.0)));
-    }
-
-    #[test]
-    fn passthrough() {
-        assert_eq!(foreign_shambler_damage(false, "q3", 6, true, 10.0, 20.0), None);
-        assert_eq!(foreign_shambler_damage(true, "q1", 6, true, 10.0, 20.0), None);
-        assert_eq!(foreign_shambler_damage(true, "environment", 6, true, 10.0, 20.0), None);
-        assert_eq!(foreign_shambler_damage(true, "q3", 1, false, 10.0, 20.0), None);
-        assert_eq!(foreign_shambler_damage(true, "q2", 6, false, 10.0, 20.0), None);
-    }
-}

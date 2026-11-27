@@ -463,7 +463,9 @@ pub fn draw_weapon_visible(
     shared_equipment_visible: Option<bool>,
     cg_draw_gun: Option<i64>,
 ) -> bool {
-    component_visible && shared_equipment_visible.unwrap_or_else(|| cg_draw_gun.unwrap_or(CG_DRAW_GUN_DEFAULT) != 0)
+    component_visible
+        && shared_equipment_visible
+            .unwrap_or_else(|| cg_draw_gun.unwrap_or(CG_DRAW_GUN_DEFAULT) != 0)
 }
 
 /// Third-person scene viewer (`nativeView === null && cg_thirdPerson
@@ -549,7 +551,11 @@ pub fn q2_player_fallback(family: &str, path: &str) -> bool {
 /// Flare texture resolution (`flare` branch in `prepare`): the
 /// requested image, else one retry on `misc/flare.tga` (never when
 /// already requested), else no flare at all.
-pub fn flare_resolved_image(image: &str, texture_present: bool, fallback_present: bool) -> Option<String> {
+pub fn flare_resolved_image(
+    image: &str,
+    texture_present: bool,
+    fallback_present: bool,
+) -> Option<String> {
     if texture_present {
         Some(image.to_string())
     } else if image != FLARE_FALLBACK_PATH && fallback_present {
@@ -591,7 +597,12 @@ pub enum ModelLoadPlan {
 
 /// Classify one model load (`R_RegisterModel` fallback in `prepare`:
 /// Q1 rethrows, Q2 skips, Q2 players fall back to `players/male`).
-pub fn q2_model_load_plan(family: &str, path: &str, model_error: bool, fallback_error: bool) -> ModelLoadPlan {
+pub fn q2_model_load_plan(
+    family: &str,
+    path: &str,
+    model_error: bool,
+    fallback_error: bool,
+) -> ModelLoadPlan {
     if !model_error {
         return ModelLoadPlan::Loaded;
     }
@@ -624,13 +635,19 @@ pub fn is_q2_player_model(family: &str, path: &str) -> bool {
 /// Q1 MDL spin yaw (`(modelFlags & 8)` in `prepare`, `Math.fround`
 /// over `100 * preparedTime` and the 65536 cycle).
 pub fn q1_spin_yaw(prepared_seconds: f64) -> f64 {
-    let steps = (((100.0 * prepared_seconds) as f32 as f64 * (65536.0 / 360.0)).trunc() as i64 & 0xFFFF) as f64;
+    let steps = (((100.0 * prepared_seconds) as f32 as f64 * (65536.0 / 360.0)).trunc() as i64
+        & 0xFFFF) as f64;
     (steps * (360.0 / 65536.0)) as f32 as f64
 }
 
 /// Spin-applied angles (`family === "q1" && (modelFlags & 8)` yaw
 /// replacement in `prepare`; other axes pass through).
-pub fn spun_angles(family: &str, model_flags: i64, angles: [f64; 3], prepared_seconds: f64) -> [f64; 3] {
+pub fn spun_angles(
+    family: &str,
+    model_flags: i64,
+    angles: [f64; 3],
+    prepared_seconds: f64,
+) -> [f64; 3] {
     if family == "q1" && model_flags & Q1_SPIN_FLAG != 0 {
         [angles[0], q1_spin_yaw(prepared_seconds), angles[2]]
     } else {
@@ -681,7 +698,10 @@ pub fn cable_start(
             scale(right, if local { -10.0 } else { -6.0 }),
         )
     } else {
-        add(owner_origin, [0.0, 0.0, if local { view_height } else { 0.0 }])
+        add(
+            owner_origin,
+            [0.0, 0.0, if local { view_height } else { 0.0 }],
+        )
     };
     if forward_offset == 0.0 {
         start
@@ -753,7 +773,10 @@ pub fn cable_segment_origins(
     let direction = normalize3_or_zero(delta);
     let mut origins = Vec::with_capacity(count as usize + 1);
     for index in 0..=count {
-        origins.push(sub3(start, scale(direction, (index as f64 + 1.0) * segment_length)));
+        origins.push(sub3(
+            start,
+            scale(direction, (index as f64 + 1.0) * segment_length),
+        ));
     }
     Ok(origins)
 }
@@ -874,7 +897,10 @@ pub fn declaration_suppresses(declaration: &Option<HeldWeaponDeclaration>) -> bo
 
 /// Selected-vs-foreign choice (`equipped.q3Weapon !== undefined &&
 /// declaration === undefined` selects the Q3 presenter).
-pub fn use_selected_weapon(has_q3_weapon: bool, declaration: &Option<HeldWeaponDeclaration>) -> bool {
+pub fn use_selected_weapon(
+    has_q3_weapon: bool,
+    declaration: &Option<HeldWeaponDeclaration>,
+) -> bool {
     has_q3_weapon && declaration.is_none()
 }
 
@@ -900,7 +926,11 @@ pub fn require_weapon_tag(tag_present: bool) -> Result<(), String> {
 
 /// Held-model validity (`referenceFrame >= frames.length` and
 /// brush-model rejection in `ForeignHeldWeapons.frame`).
-pub fn require_held_model(reference_frame: i64, frame_count: i64, is_brush: bool) -> Result<(), String> {
+pub fn require_held_model(
+    reference_frame: i64,
+    frame_count: i64,
+    is_brush: bool,
+) -> Result<(), String> {
     if is_brush || reference_frame >= frame_count {
         Err("Held model reference frame is outside its source animation".to_string())
     } else {
@@ -995,7 +1025,8 @@ pub fn body_base_visible(bodies: &[ComponentBodyInput], actor: &LiveActor, part:
 /// Whether component bodies affect an actor (`affected` in
 /// `prepare`: any body, plus the host `body_actors` seam).
 pub fn body_affected(bodies: &[ComponentBodyInput], seam: &[LiveActor], actor: &LiveActor) -> bool {
-    seam.iter().any(|known| known.equals(actor)) || bodies.iter().any(|body| body.actor.equals(actor))
+    seam.iter().any(|known| known.equals(actor))
+        || bodies.iter().any(|body| body.actor.equals(actor))
 }
 
 /// Posed retention key (`retain` in `prepare`:
@@ -1018,13 +1049,20 @@ pub fn body_part_for_resource(ids: Option<&CharacterPartIds>, resource_id: &str)
 /// Whether a resource is a character part (recursive `appendBody`
 /// for attachment children owned by the character assets).
 pub fn is_character_part(ids: Option<&CharacterPartIds>, resource_id: &str) -> bool {
-    ids.is_some_and(|ids| resource_id == ids.lower || resource_id == ids.upper || resource_id == ids.head)
+    ids.is_some_and(|ids| {
+        resource_id == ids.lower || resource_id == ids.upper || resource_id == ids.head
+    })
 }
 
 /// Material pass color (`shaderRGBA` bytes to unit color in the
 /// posed expansion and the held-weapon first-pass expansion).
 pub fn shader_color_unit(rgba: [f64; 4]) -> [f64; 4] {
-    [rgba[0] / 255.0, rgba[1] / 255.0, rgba[2] / 255.0, rgba[3] / 255.0]
+    [
+        rgba[0] / 255.0,
+        rgba[1] / 255.0,
+        rgba[2] / 255.0,
+        rgba[3] / 255.0,
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,7 +1546,11 @@ impl WorldSceneLive {
     /// Mark one presenter key used at the current prepare
     /// (`usedWeapon`/`usedCharacter` in TS).
     pub fn mark_used(&mut self, tagged: String) {
-        match self.last_used.iter_mut().find(|(known, _)| *known == tagged) {
+        match self
+            .last_used
+            .iter_mut()
+            .find(|(known, _)| *known == tagged)
+        {
             Some((_, last)) => *last = self.prepares,
             None => self.last_used.push((tagged, self.prepares)),
         }
@@ -1542,7 +1584,11 @@ impl WorldSceneLive {
 
     /// Get-or-create one character presenter, resetting on first
     /// sight (`new Q3CharacterPresenter + reset` in `prepare`).
-    fn character_presenter(&mut self, key: &str, view: &Q3CharacterView) -> &mut Q3CharacterPresenter {
+    fn character_presenter(
+        &mut self,
+        key: &str,
+        view: &Q3CharacterView,
+    ) -> &mut Q3CharacterPresenter {
         let index = match self.characters.iter().position(|(known, _)| known == key) {
             Some(index) => index,
             None => {
@@ -1589,7 +1635,14 @@ impl WorldSceneLive {
         let mut posed: Vec<PosedEntry> = Vec::new();
 
         for row in &request.rows {
-            self.classify_row(declarations, decl_host, row, &request, &mut plan, &mut posed)?;
+            self.classify_row(
+                declarations,
+                decl_host,
+                row,
+                &request,
+                &mut plan,
+                &mut posed,
+            )?;
         }
         if request.character_assets_present {
             self.present_characters(declarations, decl_host, &request, &mut plan)?;
@@ -1713,7 +1766,12 @@ impl WorldSceneLive {
         if row.view_weapon && !is_viewer_actor {
             return Ok(());
         }
-        if !row.view_weapon && request.characters.iter().any(|character| character.actor.equals(&row.actor)) {
+        if !row.view_weapon
+            && request
+                .characters
+                .iter()
+                .any(|character| character.actor.equals(&row.actor))
+        {
             return Ok(());
         }
         let mut path = row.path.clone();
@@ -1741,7 +1799,8 @@ impl WorldSceneLive {
             let _ = self.weapon_key(&row.content, &row.actor);
             if row.q3_frame_present {
                 let angles = self.row_angles(row);
-                let submission = self.row_submission(request, row, &path, "selected-weapon", true, angles);
+                let submission =
+                    self.row_submission(request, row, &path, "selected-weapon", true, angles);
                 plan.submissions.push(submission);
             }
             return Ok(());
@@ -1757,8 +1816,11 @@ impl WorldSceneLive {
                 return Err(row.model_error.clone().unwrap_or_default());
             }
             ModelLoadPlan::SkipWarn => {
-                let (_, message) =
-                    skip_model_warning(&row.content, &path, row.model_error.as_deref().unwrap_or_default());
+                let (_, message) = skip_model_warning(
+                    &row.content,
+                    &path,
+                    row.model_error.as_deref().unwrap_or_default(),
+                );
                 plan.warnings.push(message);
                 return Ok(());
             }
@@ -1835,7 +1897,12 @@ impl WorldSceneLive {
 
     /// Spin-applied row angles (`angles` in `prepare`).
     fn row_angles(&self, row: &ScenePresentationRow) -> [f64; 3] {
-        spun_angles(&row.family, row.model_flags, row.angles, self.prepared_seconds)
+        spun_angles(
+            &row.family,
+            row.model_flags,
+            row.angles,
+            self.prepared_seconds,
+        )
     }
 
     /// Append one world row (`appendBody(..., true)` in TS):
@@ -1884,7 +1951,8 @@ impl WorldSceneLive {
             if !attachment.tag_present {
                 continue;
             }
-            let child_part = is_character_part(request.character_part_ids.as_ref(), &attachment.resource_id);
+            let child_part =
+                is_character_part(request.character_part_ids.as_ref(), &attachment.resource_id);
             if child_part {
                 let child = body_part_for_resource(
                     request.character_part_ids.as_ref(),
@@ -1904,14 +1972,26 @@ impl WorldSceneLive {
                     },
                 );
                 if !base || body_base_visible(&request.component_bodies, &row.actor, child) {
-                    let mut submission =
-                        self.row_submission(request, row, &attachment.path, "attachment", false, angles);
+                    let mut submission = self.row_submission(
+                        request,
+                        row,
+                        &attachment.path,
+                        "attachment",
+                        false,
+                        angles,
+                    );
                     submission.attachments.clear();
                     plan.submissions.push(submission);
                 }
             } else {
-                let submission =
-                    self.row_submission(request, row, &attachment.path, "attachment", false, angles);
+                let submission = self.row_submission(
+                    request,
+                    row,
+                    &attachment.path,
+                    "attachment",
+                    false,
+                    angles,
+                );
                 plan.submissions.push(submission);
             }
         }
@@ -1952,8 +2032,14 @@ impl WorldSceneLive {
         let object = self.fresh_object();
         let angles = self.row_angles(row);
         for _ in 0..equipped.held_pass_count {
-            let mut submission =
-                self.row_submission(request, equipped, &equipped.path, "held-weapon", false, angles);
+            let mut submission = self.row_submission(
+                request,
+                equipped,
+                &equipped.path,
+                "held-weapon",
+                false,
+                angles,
+            );
             submission.object_id = object;
             submission.opacity = row.opacity();
             submission.opacity_plan = opacity_plan(submission.opacity);
@@ -1974,10 +2060,9 @@ impl WorldSceneLive {
     ) -> Result<(), String> {
         for character in &request.characters {
             let is_viewer_actor = personal_model(&request.viewer, &character.actor);
-            let equipped = request
-                .rows
-                .iter()
-                .find(|candidate| candidate.view_weapon && candidate.actor.equals(&character.actor));
+            let equipped = request.rows.iter().find(|candidate| {
+                candidate.view_weapon && candidate.actor.equals(&character.actor)
+            });
             let mut weapon_passes: usize = 0;
             if let Some(equipped) = equipped {
                 let declaration = declarations.declaration(decl_host, equipped)?;
@@ -2047,10 +2132,9 @@ impl WorldSceneLive {
         plan: &mut ScenePreparePlan,
     ) -> Result<(), String> {
         for held in &request.held_weapons {
-            let equipped = request
-                .rows
-                .iter()
-                .find(|candidate| candidate.view_weapon && candidate.actor.equals(&held.parent_actor));
+            let equipped = request.rows.iter().find(|candidate| {
+                candidate.view_weapon && candidate.actor.equals(&held.parent_actor)
+            });
             let Some(equipped) = equipped else {
                 continue;
             };
@@ -2167,7 +2251,10 @@ impl WorldSceneLive {
         effect_operations: Vec<SceneAdmissionOp>,
         model_submissions: &[SceneSubmission],
     ) -> (Vec<SceneAdmissionOp>, Vec<SceneSubmission>) {
-        (order_effect_operations(effect_operations), model_submissions.to_vec())
+        (
+            order_effect_operations(effect_operations),
+            model_submissions.to_vec(),
+        )
     }
 
     /// Model operations of the last prepare
@@ -2209,7 +2296,13 @@ impl WorldSceneLive {
             .cloned()
             .map(ModelOperation::Inline)
             .collect();
-        operations.extend(self.model_operations(clip_kind, infrared, no_world_model, planar_shadows, true));
+        operations.extend(self.model_operations(
+            clip_kind,
+            infrared,
+            no_world_model,
+            planar_shadows,
+            true,
+        ));
         operations
     }
 
@@ -2333,7 +2426,14 @@ pub fn sequence_model_operations(
         })
         .collect();
     let prepare = |pass: &SceneSubmission| {
-        prepare_pass(pass, clip_kind, infrared, no_world_model, planar_shadows, anchor_view_rotation)
+        prepare_pass(
+            pass,
+            clip_kind,
+            infrared,
+            no_world_model,
+            planar_shadows,
+            anchor_view_rotation,
+        )
     };
     let mut emitted: HashSet<u64> = HashSet::new();
     for pass in ordered {
@@ -2421,7 +2521,9 @@ pub fn shadow_caster_eligible(opacity: f64, personal: bool, clip_kind: &str) -> 
 pub fn shadow_casters(ordered: &[SceneSubmission], clip_kind: &str) -> Vec<SceneSubmission> {
     ordered
         .iter()
-        .filter(|pass| pass.resolved && shadow_caster_eligible(pass.opacity, pass.personal, clip_kind))
+        .filter(|pass| {
+            pass.resolved && shadow_caster_eligible(pass.opacity, pass.personal, clip_kind)
+        })
         .cloned()
         .collect()
 }
@@ -2601,7 +2703,11 @@ pub struct FinalePrepareToken {
 }
 
 /// Finale banner load failure (`load` in `finale.ts`).
-pub fn finale_load_error(family: &str, palette_present: bool, picture_present: bool) -> Option<&'static str> {
+pub fn finale_load_error(
+    family: &str,
+    palette_present: bool,
+    picture_present: bool,
+) -> Option<&'static str> {
     if family != "q1" || !palette_present {
         Some("Quake finale requires its source palette")
     } else if !picture_present {
@@ -2689,7 +2795,10 @@ impl FinaleLive {
         for event in events {
             match event {
                 FinaleEvent::Owner { owner, retired } => {
-                    if same_finale_owner(self.state.as_ref().and_then(|state| state.owner.as_ref()), owner) {
+                    if same_finale_owner(
+                        self.state.as_ref().and_then(|state| state.owner.as_ref()),
+                        owner,
+                    ) {
                         self.revision += 1;
                         if *retired {
                             self.set_state(None);
@@ -2758,7 +2867,12 @@ impl FinaleLive {
 
     /// Complete one prepare (`prepare` tail in TS): a changed
     /// state or revision silently drops the result.
-    pub fn complete_prepare(&mut self, token: &FinalePrepareToken, banner: FinaleBanner, message: String) {
+    pub fn complete_prepare(
+        &mut self,
+        token: &FinalePrepareToken,
+        banner: FinaleBanner,
+        message: String,
+    ) {
         if !self.banner_cached(&token.content) {
             self.loaded.push(token.content.clone());
         }
@@ -2863,7 +2977,8 @@ pub fn snapshot_seconds(is_seconds: bool, value: f64) -> f64 {
 
 /// Vertical field of view (`sourceCamera`/`clientCamera` in TS).
 pub fn vertical_fov(fov_x: f64, width: f64, height: f64) -> f64 {
-    ((height / width) * (fov_x * std::f64::consts::PI / 360.0).tan()).atan() * 360.0 / std::f64::consts::PI
+    ((height / width) * (fov_x * std::f64::consts::PI / 360.0).tan()).atan() * 360.0
+        / std::f64::consts::PI
 }
 
 /// Source-branch scene FOV (`atan(1 / projection[0]) * 360 / PI`
@@ -2936,7 +3051,10 @@ pub fn standalone_native_q2_drawn(frame_present: bool, clients: &[ComponentClien
 
 /// Seat-visible presentation (`prepare` filter: never the source
 /// client's own rows, never rerelease-hidden items).
-pub fn visible_presentation(render_owner_source_client: bool, rerelease_visible: Option<bool>) -> bool {
+pub fn visible_presentation(
+    render_owner_source_client: bool,
+    rerelease_visible: Option<bool>,
+) -> bool {
     !render_owner_source_client && rerelease_visible != Some(false)
 }
 
@@ -2966,7 +3084,12 @@ pub fn view_angle_reset(kind: &str, event_kind: &str, owns: bool) -> bool {
 
 /// Q3 server-command console print (`sourceEvents`: broadcast or
 /// own `print`/`chat`/`tchat` with text).
-pub fn q3_server_command_prints(client: i64, seat_slot: u32, command: &str, has_text: bool) -> bool {
+pub fn q3_server_command_prints(
+    client: i64,
+    seat_slot: u32,
+    command: &str,
+    has_text: bool,
+) -> bool {
     (client < 0 || client == seat_slot as i64)
         && ["print", "chat", "tchat"].contains(&command)
         && has_text
@@ -2998,7 +3121,9 @@ pub fn q2_pickup_printed(owns: bool) -> bool {
 /// Q2 text routing (`prepare`: help always, print for broadcast
 /// or own, centerprint for own).
 pub fn q2_text_routed(event_kind: &str, actor_absent: bool, owns: bool) -> bool {
-    event_kind == "help" || (event_kind == "print" && (actor_absent || owns)) || (event_kind == "centerprint" && owns)
+    event_kind == "help"
+        || (event_kind == "print" && (actor_absent || owns))
+        || (event_kind == "centerprint" && owns)
 }
 
 /// Q2 console print shape (`prepare`: help adds a newline, print
@@ -3053,7 +3178,11 @@ pub fn blend_gate(component_view: bool, q3_client: bool) -> bool {
 }
 
 /// Full weapon-HUD gate (`ui.draw` call in `frame`).
-pub fn weapon_hud_visible(finale_active: bool, viewsize: Option<f64>, q3_visible: Option<bool>) -> bool {
+pub fn weapon_hud_visible(
+    finale_active: bool,
+    viewsize: Option<f64>,
+    q3_visible: Option<bool>,
+) -> bool {
     !finale_active
         && viewsize.unwrap_or(DEFAULT_VIEWSIZE) < WEAPON_HUD_VIEWSIZE
         && q3_visible.unwrap_or(true)
@@ -3072,7 +3201,12 @@ pub fn console_height(viewport_height: f64) -> f64 {
 /// Graph overlay rect (`frame`: camera viewport relative to the
 /// seat area), as `[x, y, width, height]`.
 pub fn graph_overlay_rect(camera: [f64; 4], area: [f64; 2]) -> [f64; 4] {
-    [camera[0] - area[0], camera[1] - area[1], camera[2], camera[3]]
+    [
+        camera[0] - area[0],
+        camera[1] - area[1],
+        camera[2],
+        camera[3],
+    ]
 }
 
 /// Split-screen (`layoutCount > 1`).

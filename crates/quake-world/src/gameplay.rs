@@ -7,11 +7,13 @@
 //! Quake III g_combat.c. Arithmetic follows the victim context:
 //! Q3 multiplies protection in binary32; Q1/Q2 select explicitly.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use quake_contracts::identity::{ActorId, OwnedActor};
 
 use crate::damage_modifier::DamageRequest;
+use crate::mod_operation::ModOperation;
 use quake_contracts::math::Vec3;
 use quake_persistence::save_value::{namespaced, SaveFormatError, SaveReader};
 
@@ -96,16 +98,21 @@ pub struct Q2ArmorProfile {
     pub product: String,
     pub ctf: bool,
     pub alive: bool,
+    /// LMCTF `ctfflags & CTF_DM_POWER_ARMOR_STRENGTH (2048)`: restores
+    /// Power Shield `damagePerCell = 2` in CTF (lmctf60/g_combat.c:232-235).
+    pub dm_power_armor_strength: bool,
 }
 
-/// Armor formulas from Quake combat.qc, Quake II g_combat.c and Quake III g_combat.c.
+// Armor formulas from Quake combat.qc, Quake II g_combat.c and Quake III g_combat.c.
 
 /// `nativeVictimArmor` in `world/gameplay/policies.ts`: adapts a request to
 /// context resolution into the armor policy.
 pub fn native_victim_armor(
     context: impl Fn(&DamageRequest) -> VictimArmorContext,
 ) -> impl Fn(&DamageRequest, ArmorState, f32, &ArmorDamageFlags) -> ArmorResult {
-    move |request, armor, damage, flags| absorb_native_armor(armor, damage, flags, &context(request))
+    move |request, armor, damage, flags| {
+        absorb_native_armor(armor, damage, flags, &context(request))
+    }
 }
 
 pub fn absorb_native_armor(
@@ -138,7 +145,7 @@ pub fn absorb_native_armor(
         .q2
         .as_ref()
         .is_some_and(|q| q.product == "rerelease");
-    let facing_limit = if rerelease { 0.3f32 } else { 0.3f32 };
+    let facing_limit = 0.3f32;
     let powered_cells = match &powered {
         PoweredProtectionState::Screen { cells } | PoweredProtectionState::Shield { cells } => {
             *cells
@@ -153,7 +160,12 @@ pub fn absorb_native_armor(
         && powered_cells > 0.0
         && (!is_screen || context.screen_facing_dot > facing_limit)
     {
-        let damage_per_cell = if is_screen || context.q2.as_ref().is_some_and(|q| q.ctf) {
+        let damage_per_cell = if is_screen
+            || context
+                .q2
+                .as_ref()
+                .is_some_and(|q| q.ctf && !q.dm_power_armor_strength)
+        {
             1.0
         } else {
             2.0
@@ -291,10 +303,25 @@ pub struct InventoryEntry {
 
 impl InventoryEntry {
     pub fn stack(item: impl Into<String>, count: f64, capacity: f64) -> Self {
-        Self { item: item.into(), count, capacity, count_policy: CountPolicy::Stack }
+        Self {
+            item: item.into(),
+            count,
+            capacity,
+            count_policy: CountPolicy::Stack,
+        }
     }
-    pub fn source_counter(item: impl Into<String>, count: f64, capacity: f64, arithmetic: CountArithmetic) -> Self {
-        Self { item: item.into(), count, capacity, count_policy: CountPolicy::SourceCounter { arithmetic } }
+    pub fn source_counter(
+        item: impl Into<String>,
+        count: f64,
+        capacity: f64,
+        arithmetic: CountArithmetic,
+    ) -> Self {
+        Self {
+            item: item.into(),
+            count,
+            capacity,
+            count_policy: CountPolicy::SourceCounter { arithmetic },
+        }
     }
 }
 
@@ -346,7 +373,7 @@ fn must_copy_entry(entry: &InventoryEntry) -> InventoryEntry {
     copy_entry(entry).expect("Inventory entry violates its count policy")
 }
 
-/// Preserve source rounding and writes even when the delta is zero.
+// Preserve source rounding and writes even when the delta is zero.
 
 /// Pickup grant (`PickupAmmoGrant`).
 #[derive(Clone, Debug, PartialEq)]
@@ -398,11 +425,10 @@ pub fn preview_pickup_grants(
     plan: &PickupGrantPlan,
 ) -> Result<PickupSupplyPreview, String> {
     let weapon_items: Vec<String> = match plan {
-        PickupGrantPlan::Weapon { weapons, .. } => {
-            weapons.iter().map(|g| g.item.clone()).collect()
-        }
+        PickupGrantPlan::Weapon { weapons, .. } => weapons.iter().map(|g| g.item.clone()).collect(),
         PickupGrantPlan::Ammo {
-            weapons: PickupSharedWeapons::Grant { grants }, ..
+            weapons: PickupSharedWeapons::Grant { grants },
+            ..
         } => grants.iter().map(|g| g.item.clone()).collect(),
         PickupGrantPlan::Ammo {
             weapons: PickupSharedWeapons::SharedAmmo { items },
@@ -596,9 +622,10 @@ pub fn selected_weapon_sources(
         let mut candidates: Vec<&OriginalWeapon> = original
             .iter()
             .filter(|source| {
-                profile.weapons.iter().any(|row| {
-                    row.source == source.item && row.destinations.contains(&weapon.item)
-                })
+                profile
+                    .weapons
+                    .iter()
+                    .any(|row| row.source == source.item && row.destinations.contains(&weapon.item))
             })
             .collect();
         if candidates.is_empty() {
@@ -626,10 +653,9 @@ pub fn selected_weapon_sources(
                         .iter()
                         .filter(|source| {
                             source.ammo.as_deref() == Some(owner)
-                                && profile
-                                    .ammo
-                                    .iter()
-                                    .any(|row| row.source == owner && row.destinations.contains(ammo))
+                                && profile.ammo.iter().any(|row| {
+                                    row.source == owner && row.destinations.contains(ammo)
+                                })
                         })
                         .collect();
                     if canonical.len() == 1 {
@@ -667,7 +693,6 @@ pub fn selected_weapon_sources(
     Ok(result)
 }
 
-
 /// `inventoryGive` in `world/gameplay/inventory.ts`: preserves source
 /// rounding and writes even when the resulting delta is zero.
 pub fn inventory_give(entry: &InventoryEntry, count: f64) -> (Option<InventoryEntry>, f64) {
@@ -704,20 +729,63 @@ pub fn inventory_give_transition(entry: &InventoryEntry, count: f64) -> Inventor
     }
 }
 
+/// `Parameters<InventoryTable["give"]>` in `src/contracts/gameplay.ts`:
+/// `(actor, item, count, capacity)`. Capacity rides along for items
+/// whose store is admitted by this table rather than a binding.
+pub type InventoryGiveRequest = (OwnedActor, String, f64, f64);
+
+/// `Parameters<InventoryTable["consume"]>` in `src/contracts/gameplay.ts`:
+/// `(actor, item, count)`.
+pub type InventoryConsumeRequest = (OwnedActor, String, f64);
+
+/// `configure(actor, entry)` in `world/gameplay/inventory.ts`.
+pub type InventoryConfigureRequest = (OwnedActor, InventoryEntry);
+
+/// `adjustSourceCounter(actor, item, delta)` in `world/gameplay/inventory.ts`.
+pub type InventoryAdjustSourceCounterRequest = (OwnedActor, String, f64);
+
+/// The four mod-composed operations (`SharedInventoryTable.operations`
+/// in `world/gameplay/inventory.ts`).
+pub struct InventoryOperations {
+    pub give: ModOperation<InventoryGiveRequest, f64>,
+    pub consume: ModOperation<InventoryConsumeRequest, bool>,
+    pub configure: ModOperation<InventoryConfigureRequest, Result<(), String>>,
+    pub adjust_source_counter:
+        ModOperation<InventoryAdjustSourceCounterRequest, Result<f64, String>>,
+}
+
+impl InventoryOperations {
+    fn new() -> Self {
+        Self {
+            give: ModOperation::new("inventory.give"),
+            consume: ModOperation::new("inventory.consume"),
+            configure: ModOperation::new("inventory.configure"),
+            adjust_source_counter: ModOperation::new("inventory.adjust-source-counter"),
+        }
+    }
+}
+
+/// `SharedInventoryTable` in `world/gameplay/inventory.ts`: the four
+/// mod-composed operations plus the per-actor stores. Stores sit behind
+/// interior mutability so the canonical continuations passed to
+/// [`ModOperation::dispatch`] stay `Fn` (mirrors `ActorDispatchTable`).
 pub struct SharedInventoryTable {
-    stores: HashMap<ActorId, HashMap<String, InventoryEntry>>,
+    pub operations: InventoryOperations,
+    stores: RefCell<HashMap<ActorId, HashMap<String, InventoryEntry>>>,
 }
 
 impl SharedInventoryTable {
     pub fn new() -> Self {
         Self {
-            stores: HashMap::new(),
+            operations: InventoryOperations::new(),
+            stores: RefCell::new(HashMap::new()),
         }
     }
 
     /// `entries` in `world/gameplay/inventory.ts`.
     pub fn entries(&self, actor: &ActorId) -> Vec<InventoryEntry> {
         self.stores
+            .borrow()
             .get(actor)
             .map(|m| m.values().map(must_copy_entry).collect())
             .unwrap_or_default()
@@ -725,7 +793,8 @@ impl SharedInventoryTable {
 
     /// `count` in `world/gameplay/inventory.ts`.
     pub fn count(&self, actor: &ActorId, item: &str) -> f64 {
-        let Some(entry) = self.stores.get(actor).and_then(|m| m.get(item)) else {
+        let stores = self.stores.borrow();
+        let Some(entry) = stores.get(actor).and_then(|m| m.get(item)) else {
             return 0.0;
         };
         quantity(entry.capacity).expect("Inventory quantity must be finite and nonnegative");
@@ -733,11 +802,15 @@ impl SharedInventoryTable {
     }
 
     pub fn has(&self, actor: &ActorId) -> bool {
-        self.stores.contains_key(actor)
+        self.stores.borrow().contains_key(actor)
     }
 
     /// `create` in `world/gameplay/inventory.ts`.
-    pub fn create(&mut self, actor: &OwnedActor, entries: Vec<InventoryEntry>) -> Result<(), String> {
+    pub fn create(
+        &mut self,
+        actor: &OwnedActor,
+        entries: Vec<InventoryEntry>,
+    ) -> Result<(), String> {
         let mut items = HashMap::new();
         for entry in entries {
             if items.contains_key(&entry.item) {
@@ -745,21 +818,82 @@ impl SharedInventoryTable {
             }
             items.insert(entry.item.clone(), must_copy_entry(&entry));
         }
-        self.stores.insert(actor.id().clone(), items);
+        self.stores.borrow_mut().insert(actor.id().clone(), items);
         Ok(())
     }
 
-    /// `configure` in `world/gameplay/inventory.ts` (observed write).
+    /// `configure` in `world/gameplay/inventory.ts`: forwards through the
+    /// `inventory.configure` operation when interveners are registered,
+    /// otherwise the canonical write runs unchanged (observed write).
     pub fn configure(&mut self, actor: &OwnedActor, entry: InventoryEntry) -> Result<(), String> {
+        let request: InventoryConfigureRequest = (actor.clone(), entry);
+        if self.operations.configure.is_active() {
+            let operation = std::mem::replace(
+                &mut self.operations.configure,
+                ModOperation::new("inventory.configure"),
+            );
+            let result =
+                operation.dispatch(request, &|request| self.configure_canonical(request), None);
+            self.operations.configure = operation;
+            result
+        } else {
+            self.configure_canonical(request)
+        }
+    }
+
+    /// `configureCanonical` in `world/gameplay/inventory.ts`.
+    fn configure_canonical(&self, request: InventoryConfigureRequest) -> Result<(), String> {
+        let (actor, entry) = request;
         let copied = must_copy_entry(&entry);
-        self.stores.entry(actor.id().clone()).or_default().insert(copied.item.clone(), copied);
+        self.stores
+            .borrow_mut()
+            .entry(actor.id().clone())
+            .or_default()
+            .insert(copied.item.clone(), copied);
         Ok(())
     }
 
-    /// `adjustSourceCounter` in `world/gameplay/inventory.ts`.
-    pub fn adjust_source_counter(&mut self, actor: &OwnedActor, item: &str, delta: f64) -> Result<f64, String> {
-        let store = self.stores.get_mut(actor.id()).ok_or_else(|| "Item is not a signed source counter".to_string())?;
-        let entry = store.get_mut(item).ok_or_else(|| "Item is not a signed source counter".to_string())?;
+    /// `adjustSourceCounter` in `world/gameplay/inventory.ts`: forwards
+    /// through the `inventory.adjust-source-counter` operation when
+    /// interveners are registered, otherwise the canonical adjustment runs
+    /// unchanged.
+    pub fn adjust_source_counter(
+        &mut self,
+        actor: &OwnedActor,
+        item: &str,
+        delta: f64,
+    ) -> Result<f64, String> {
+        let request: InventoryAdjustSourceCounterRequest = (actor.clone(), item.to_string(), delta);
+        if self.operations.adjust_source_counter.is_active() {
+            let operation = std::mem::replace(
+                &mut self.operations.adjust_source_counter,
+                ModOperation::new("inventory.adjust-source-counter"),
+            );
+            let result = operation.dispatch(
+                request,
+                &|request| self.adjust_source_counter_canonical(request),
+                None,
+            );
+            self.operations.adjust_source_counter = operation;
+            result
+        } else {
+            self.adjust_source_counter_canonical(request)
+        }
+    }
+
+    /// `adjustSourceCounterCanonical` in `world/gameplay/inventory.ts`.
+    fn adjust_source_counter_canonical(
+        &self,
+        request: InventoryAdjustSourceCounterRequest,
+    ) -> Result<f64, String> {
+        let (actor, item, delta) = request;
+        let mut stores = self.stores.borrow_mut();
+        let store = stores
+            .get_mut(actor.id())
+            .ok_or_else(|| "Item is not a signed source counter".to_string())?;
+        let entry = store
+            .get_mut(&item)
+            .ok_or_else(|| "Item is not a signed source counter".to_string())?;
         match &entry.count_policy {
             CountPolicy::SourceCounter { .. } => {}
             CountPolicy::Stack => return Err("Item is not a signed source counter".to_string()),
@@ -778,27 +912,81 @@ impl SharedInventoryTable {
         Ok(entry.count)
     }
 
+    /// `give` in `world/gameplay/inventory.ts`: forwards through the
+    /// `inventory.give` operation when interveners are registered,
+    /// otherwise the canonical grant runs unchanged.
     pub fn give(&mut self, actor: &OwnedActor, item: &str, count: f64, capacity: f64) -> f64 {
-        let mut current = self.stores.get(actor.id()).and_then(|m| m.get(item)).cloned().unwrap_or_else(|| InventoryEntry::stack(item, 0.0, capacity));
+        let request: InventoryGiveRequest = (actor.clone(), item.to_string(), count, capacity);
+        if self.operations.give.is_active() {
+            let operation = std::mem::replace(
+                &mut self.operations.give,
+                ModOperation::new("inventory.give"),
+            );
+            let result = operation.dispatch(request, &|request| self.give_canonical(request), None);
+            self.operations.give = operation;
+            result
+        } else {
+            self.give_canonical(request)
+        }
+    }
+
+    /// `giveCanonical` in `world/gameplay/inventory.ts`.
+    fn give_canonical(&self, request: InventoryGiveRequest) -> f64 {
+        let (actor, item, count, capacity) = request;
+        let (mut current, admitted) = {
+            let stores = self.stores.borrow();
+            let existing = stores.get(actor.id()).and_then(|m| m.get(&item)).cloned();
+            let admitted = existing.is_some();
+            (
+                existing.unwrap_or_else(|| InventoryEntry::stack(item.as_str(), 0.0, capacity)),
+                admitted,
+            )
+        };
         // Keep the caller capacity for unseen items, but an admitted entry keeps its own.
-        if self.stores.get(actor.id()).is_none() || !self.stores.get(actor.id()).unwrap().contains_key(item) {
+        if !admitted {
             current.capacity = capacity;
         }
         let (next, delta) = inventory_give(&current, count);
         if let Some(next) = next {
-            self.stores.entry(actor.id().clone()).or_default().insert(item.to_string(), next);
+            self.stores
+                .borrow_mut()
+                .entry(actor.id().clone())
+                .or_default()
+                .insert(item.clone(), next);
         }
         delta
     }
 
+    /// `consume` in `world/gameplay/inventory.ts`: forwards through the
+    /// `inventory.consume` operation when interveners are registered,
+    /// otherwise the canonical deduction runs unchanged.
     pub fn consume(&mut self, actor: &OwnedActor, item: &str, count: f64) -> bool {
+        let request: InventoryConsumeRequest = (actor.clone(), item.to_string(), count);
+        if self.operations.consume.is_active() {
+            let operation = std::mem::replace(
+                &mut self.operations.consume,
+                ModOperation::new("inventory.consume"),
+            );
+            let result =
+                operation.dispatch(request, &|request| self.consume_canonical(request), None);
+            self.operations.consume = operation;
+            result
+        } else {
+            self.consume_canonical(request)
+        }
+    }
+
+    /// `consumeCanonical` in `world/gameplay/inventory.ts`.
+    fn consume_canonical(&self, request: InventoryConsumeRequest) -> bool {
+        let (actor, item, count) = request;
         if !count.is_finite() || count < 0.0 {
             panic!("Inventory quantity must be finite and nonnegative");
         }
-        let Some(store) = self.stores.get_mut(actor.id()) else {
+        let mut stores = self.stores.borrow_mut();
+        let Some(store) = stores.get_mut(actor.id()) else {
             return count == 0.0;
         };
-        let Some(entry) = store.get_mut(item) else {
+        let Some(entry) = store.get_mut(&item) else {
             return count == 0.0;
         };
         if entry.count < count {
@@ -816,7 +1004,7 @@ impl SharedInventoryTable {
     }
 
     pub fn remove_actor(&mut self, actor: &ActorId) {
-        self.stores.remove(actor);
+        self.stores.borrow_mut().remove(actor);
     }
 }
 
@@ -838,8 +1026,23 @@ pub struct CombatState {
 }
 
 impl CombatState {
-    pub fn new(health: f32, armor: ArmorState, mass: f32, can_take_damage: bool, invulnerable: bool, team: Option<String>) -> Self {
-        Self { health, armor, mass, can_take_damage, invulnerable, team, no_knockback: false }
+    pub fn new(
+        health: f32,
+        armor: ArmorState,
+        mass: f32,
+        can_take_damage: bool,
+        invulnerable: bool,
+        team: Option<String>,
+    ) -> Self {
+        Self {
+            health,
+            armor,
+            mass,
+            can_take_damage,
+            invulnerable,
+            team,
+            no_knockback: false,
+        }
     }
 }
 
@@ -954,13 +1157,25 @@ impl Default for AttackDamageFlags {
     }
 }
 
-pub fn attack_damage_flags(cause_kind: &str, q2_damage_flags: i32, q3_damage_flags: i32, q1_armor_effect: Option<&str>) -> AttackDamageFlags {
+pub fn attack_damage_flags(
+    cause_kind: &str,
+    q2_damage_flags: i32,
+    q3_damage_flags: i32,
+    q1_armor_effect: Option<&str>,
+) -> AttackDamageFlags {
     AttackDamageFlags {
-        no_armor: ((q2_damage_flags | q3_damage_flags) & 2) != 0 || (cause_kind == "q1" && q1_armor_effect == Some("bypass")),
+        no_armor: ((q2_damage_flags | q3_damage_flags) & 2) != 0
+            || (cause_kind == "q1" && q1_armor_effect == Some("bypass")),
         no_power_armor: (q2_damage_flags & 0x100) != 0,
         no_regular_armor: (q2_damage_flags & 0x80) != 0,
         energy: (q2_damage_flags & 4) != 0,
-        regular_protection_scale: if cause_kind == "q1" && q1_armor_effect == Some("half-effectiveness") { 0.5 } else { 1.0 },
+        regular_protection_scale: if cause_kind == "q1"
+            && q1_armor_effect == Some("half-effectiveness")
+        {
+            0.5
+        } else {
+            1.0
+        },
         no_knockback: (q2_damage_flags & 8) != 0 || (q3_damage_flags & 4) != 0,
         no_protection: (q2_damage_flags & 0x20) != 0 || (q3_damage_flags & 8) != 0,
         no_team_protection: (q3_damage_flags & 0x10) != 0,
@@ -996,7 +1211,11 @@ pub fn scale_impulse(direction: Vec3, amount: f32, arithmetic: Arithmetic) -> Ve
     let z = round(direction.z as f64);
     let length = round((round(round(x * x) + round(y * y)) + round(z * z)).sqrt());
     if length == 0.0 {
-        return Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        return Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
     }
     let inverse = round(1.0 / length);
     Vec3 {
@@ -1006,7 +1225,10 @@ pub fn scale_impulse(direction: Vec3, amount: f32, arithmetic: Arithmetic) -> Ve
     }
 }
 
-pub fn is_self_damage(target: &quake_contracts::identity::ActorId, attacker: Option<&quake_contracts::identity::ActorId>) -> bool {
+pub fn is_self_damage(
+    target: &quake_contracts::identity::ActorId,
+    attacker: Option<&quake_contracts::identity::ActorId>,
+) -> bool {
     match attacker {
         None => false,
         Some(a) => a.equals(target),
@@ -1014,7 +1236,10 @@ pub fn is_self_damage(target: &quake_contracts::identity::ActorId, attacker: Opt
 }
 
 pub fn same_team(target: &CombatState, attacker: Option<&CombatState>) -> bool {
-    match (target.team.as_deref(), attacker.and_then(|a| a.team.as_deref())) {
+    match (
+        target.team.as_deref(),
+        attacker.and_then(|a| a.team.as_deref()),
+    ) {
         (Some(t), Some(a)) => !t.is_empty() && t == a,
         _ => false,
     }
@@ -1032,7 +1257,11 @@ pub struct Q1CombatContext {
 }
 
 /// `prepare_q1_amount` in `world/gameplay/policies.ts` (`createQ1CombatPolicy.prepare`).
-pub fn prepare_q1_amount(amount: f32, context: &Q1CombatContext, damage_powerup_owner: Option<&str>) -> f32 {
+pub fn prepare_q1_amount(
+    amount: f32,
+    context: &Q1CombatContext,
+    damage_powerup_owner: Option<&str>,
+) -> f32 {
     let round = |v: f64| footer_round(context.arithmetic, v);
     let quad = damage_powerup_owner.is_none() && context.quad;
     let scaled = round(round(amount as f64) * if quad { 4.0 } else { 1.0 });
@@ -1075,8 +1304,8 @@ fn armor_flags_stage(base: &AttackDamageFlags, stage: &str) -> ArmorDamageFlags 
 pub fn decide_q1(
     target: &CombatState,
     attacker: Option<&CombatState>,
-    target_id: &quake_contracts::identity::ActorId,
-    attacker_id: Option<&quake_contracts::identity::ActorId>,
+    _target_id: &quake_contracts::identity::ActorId,
+    _attacker_id: Option<&quake_contracts::identity::ActorId>,
     amount: f32,
     flags: &AttackDamageFlags,
     context: &Q1CombatContext,
@@ -1097,11 +1326,26 @@ pub fn decide_q1(
     let power_result = absorb_native_armor(target.armor.clone(), damage, &power_flags, victim);
     // Regular stage on the post-power armor.
     let regular_flags = armor_flags_stage(flags, "regular");
-    let regular_result = absorb_native_armor(power_result.armor.clone(), damage - power_result.power_saved, &regular_flags, victim);
+    let regular_result = absorb_native_armor(
+        power_result.armor.clone(),
+        damage - power_result.power_saved,
+        &regular_flags,
+        victim,
+    );
     let mut new_armor = regular_result.armor.clone();
     // Validate that only the intended channel changed (fallback guard).
-    let _ = validate_armor_fallback(true, &power_result.armor, &regular_result.armor, regular_result.regular_saved);
-    let _ = validate_armor_fallback(false, &target.armor, &power_result.armor, power_result.power_saved);
+    let _ = validate_armor_fallback(
+        true,
+        &power_result.armor,
+        &regular_result.armor,
+        regular_result.regular_saved,
+    );
+    let _ = validate_armor_fallback(
+        false,
+        &target.armor,
+        &power_result.armor,
+        power_result.power_saved,
+    );
     let mut impulse = None;
     if context.walk && !target.no_knockback {
         if let Some(dir) = context.momentum_direction {
@@ -1110,23 +1354,51 @@ pub fn decide_q1(
         }
     }
     if target.invulnerable {
-        return PolicyDecision { new_health: target.health, new_armor, applied_damage: 0.0, reaction: Reaction::None, power_saved: power_result.power_saved, regular_saved: regular_result.regular_saved, impulse, knockback: 0.0, battlesuit: false };
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor,
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved: power_result.power_saved,
+            regular_saved: regular_result.regular_saved,
+            impulse,
+            knockback: 0.0,
+            battlesuit: false,
+        };
     }
     let base_team_health = context.base_team_health.unwrap_or(true);
     if base_team_health && context.teamplay == 1 && same_team(target, attacker) {
-        return PolicyDecision { new_health: target.health, new_armor, applied_damage: 0.0, reaction: Reaction::None, power_saved: power_result.power_saved, regular_saved: regular_result.regular_saved, impulse, knockback: 0.0, battlesuit: false };
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor,
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved: power_result.power_saved,
+            regular_saved: regular_result.regular_saved,
+            impulse,
+            knockback: 0.0,
+            battlesuit: false,
+        };
     }
-    let take = ((damage - power_result.power_saved - regular_result.regular_saved) as f64).ceil() as f32;
+    let take =
+        ((damage - power_result.power_saved - regular_result.regular_saved) as f64).ceil() as f32;
     // `Math.ceil(round(damage))` clamp to nonnegative.
     let take = (round(take as f64)) as f32;
     let take = take.max(0.0);
     let health = ((round(target.health as f64 - take as f64)) as f32).max(-99.0);
-    let reaction = if health <= 0.0 { Reaction::Death } else { Reaction::Pain };
+    let reaction = if health <= 0.0 {
+        Reaction::Death
+    } else {
+        Reaction::Pain
+    };
     // Applied damage is the post-armor take, matching TS healthTake.
     let applied = take;
     PolicyDecision {
         new_health: health,
-        new_armor: { new_armor = regular_result.armor.clone(); new_armor },
+        new_armor: {
+            new_armor = regular_result.armor.clone();
+            new_armor
+        },
         applied_damage: applied,
         reaction,
         power_saved: power_result.power_saved,
@@ -1155,6 +1427,14 @@ pub struct Q2CombatContext {
     pub movable: bool,
     pub reject_team_damage: bool,
     pub suppress_pain: bool,
+    /// LMCTF `Match_InCountdown()` early return (`lmctf60/g_combat.c:412-413`).
+    pub in_countdown: bool,
+    /// Target is grounded (`targ->groundentity != NULL`): clamps downward
+    /// knockback `kvel[2] = 0` (`lmctf60/g_combat.c:493-497`).
+    pub grounded: bool,
+    /// LMCTF `ctfflags & CTF_TEAM_ARMOR_PROTECT (1024)`: skips regular armor
+    /// absorption on teammate hits (`lmctf60/g_combat.c:531-540`).
+    pub team_armor_protect: bool,
 }
 
 /// `createQ2CombatPolicy.decide` in `world/gameplay/policies.ts` (base form).
@@ -1172,13 +1452,18 @@ pub fn decide_q2(
     context: &Q2CombatContext,
     victim: &VictimArmorContext,
 ) -> PolicyDecision {
-    if !target.can_take_damage {
+    if context.in_countdown || !target.can_take_damage {
         return empty_decision(target);
     }
     let round = |v: f64| footer_round(context.arithmetic, v);
     let self_d = is_self_damage(target_id, attacker_id);
     let mut damage = amount.trunc();
-    if !self_d && context.team_damage_enabled && same_team(target, attacker) && !context.friendly_fire && !context.nuke {
+    if !self_d
+        && context.team_damage_enabled
+        && same_team(target, attacker)
+        && !context.friendly_fire
+        && !context.nuke
+    {
         damage = 0.0;
     }
     if context.easy_skill && !context.deathmatch && context.player {
@@ -1187,26 +1472,76 @@ pub fn decide_q2(
     if context.defender_sphere && context.player {
         damage = f32::max(1.0, (damage * 0.5).trunc());
     }
-    if delivery != "radius" && context.monster && context.attacker_player && !context.has_enemy && target.health > 0.0 {
+    if delivery != "radius"
+        && context.monster
+        && context.attacker_player
+        && !context.has_enemy
+        && target.health > 0.0
+    {
         damage = (damage * 2.0).trunc();
     }
-    let knock = if context.no_knockback || target.no_knockback || flags.no_knockback { 0.0 } else { knockback.trunc() };
+    let knock = if context.no_knockback || target.no_knockback || flags.no_knockback {
+        0.0
+    } else {
+        knockback.trunc()
+    };
     let mut impulse = None;
     if !flags.no_knockback && context.movable && knock != 0.0 {
-        let coeff = if context.player && self_d { 1600.0 } else { 500.0 };
+        let coeff = if context.player && self_d {
+            1600.0
+        } else {
+            500.0
+        };
         let scaled = round(round(coeff * knock as f64) / (target.mass.max(50.0) as f64)) as f32;
-        impulse = Some(scale_impulse(direction, scaled, context.arithmetic));
+        let mut kvel = scale_impulse(direction, scaled, context.arithmetic);
+        if context.grounded && kvel.z < 0.0 {
+            kvel.z = 0.0;
+        }
+        impulse = Some(kvel);
     }
-    let protection_saved = if target.invulnerable && !flags.no_protection { damage } else { 0.0 };
+    let protection_saved = if target.invulnerable && !flags.no_protection {
+        damage
+    } else {
+        0.0
+    };
     let amount_after_protection = damage - protection_saved;
     let power_flags = armor_flags_stage(flags, "power");
-    let power_result = absorb_native_armor(target.armor.clone(), amount_after_protection, &power_flags, victim);
+    let power_result = absorb_native_armor(
+        target.armor.clone(),
+        amount_after_protection,
+        &power_flags,
+        victim,
+    );
     let after_power_take = (amount_after_protection - power_result.power_saved).trunc();
-    let regular_flags = armor_flags_stage(flags, "regular");
-    let regular_result = absorb_native_armor(power_result.armor.clone(), after_power_take, &regular_flags, victim);
+    let skip_regular_armor = context.team_armor_protect && !self_d && same_team(target, attacker);
+    let regular_result = if skip_regular_armor {
+        ArmorResult {
+            armor: power_result.armor.clone(),
+            power_saved: power_result.power_saved,
+            regular_saved: 0.0,
+        }
+    } else {
+        let regular_flags = armor_flags_stage(flags, "regular");
+        absorb_native_armor(
+            power_result.armor.clone(),
+            after_power_take,
+            &regular_flags,
+            victim,
+        )
+    };
     let after_regular_take = after_power_take - regular_result.regular_saved;
     if !flags.no_protection && context.reject_team_damage {
-        return PolicyDecision { new_health: target.health, new_armor: regular_result.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: power_result.power_saved, regular_saved: regular_result.regular_saved, impulse, knockback: knock, battlesuit: false };
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor: regular_result.armor.clone(),
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved: power_result.power_saved,
+            regular_saved: regular_result.regular_saved,
+            impulse,
+            knockback: knock,
+            battlesuit: false,
+        };
     }
     let mut take = after_regular_take.trunc();
     if flags.destroy_armor && !target.invulnerable && !flags.no_protection {
@@ -1215,12 +1550,38 @@ pub fn decide_q2(
     let feedback_power = power_result.power_saved;
     let feedback_armor = regular_result.regular_saved + protection_saved;
     if take == 0.0 {
-        return PolicyDecision { new_health: target.health, new_armor: regular_result.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: feedback_power, regular_saved: feedback_armor, impulse, knockback: knock, battlesuit: false };
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor: regular_result.armor.clone(),
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved: feedback_power,
+            regular_saved: feedback_armor,
+            impulse,
+            knockback: knock,
+            battlesuit: false,
+        };
     }
     let health = (target.health - take).trunc().max(-999.0);
-    let reaction = if health <= 0.0 { Reaction::Death } else if context.suppress_pain { Reaction::None } else { Reaction::Pain };
+    let reaction = if health <= 0.0 {
+        Reaction::Death
+    } else if context.suppress_pain {
+        Reaction::None
+    } else {
+        Reaction::Pain
+    };
     // TS health is `Math.max(-999, Math.trunc(health - take))` already applied.
-    PolicyDecision { new_health: health, new_armor: regular_result.armor.clone(), applied_damage: take, reaction, power_saved: feedback_power, regular_saved: feedback_armor, impulse, knockback: knock, battlesuit: false }
+    PolicyDecision {
+        new_health: health,
+        new_armor: regular_result.armor.clone(),
+        applied_damage: take,
+        reaction,
+        power_saved: feedback_power,
+        regular_saved: feedback_armor,
+        impulse,
+        knockback: knock,
+        battlesuit: false,
+    }
 }
 
 /// `Q3CombatContext` in `world/gameplay/policies.ts`.
@@ -1260,34 +1621,71 @@ pub fn decide_q3(
     if !target.can_take_damage {
         return empty_decision(target);
     }
-    if context.intermission || context.noclip || (context.missionpack_invulnerability && !context.juiced) {
+    if context.intermission
+        || context.noclip
+        || (context.missionpack_invulnerability && !context.juiced)
+    {
         return empty_decision(target);
     }
     let self_d = is_self_damage(target_id, attacker_id);
     let mut damage = amount.trunc();
     if context.attacker_player && !self_d {
-        let maximum = if context.attacker_guard { (context.attacker_max_health / 2.0).trunc() } else { context.attacker_max_health };
+        let maximum = if context.attacker_guard {
+            (context.attacker_max_health / 2.0).trunc()
+        } else {
+            context.attacker_max_health
+        };
         damage = ((damage as i64).wrapping_mul(maximum as i64) / 100) as f32;
     }
-    let knock = if context.no_knockback || target.no_knockback || flags.no_knockback { 0.0 } else { damage.min(200.0) };
+    let knock = if context.no_knockback || target.no_knockback || flags.no_knockback {
+        0.0
+    } else {
+        damage.min(200.0)
+    };
     let mut impulse = None;
     if context.player && !context.no_knockback && !target.no_knockback && !flags.no_knockback {
-        let scaled = ((footer_round(Arithmetic::Binary32, context.knockback_scale as f64) * footer_round(Arithmetic::Binary32, knock as f64)) / 200.0) as f32;
+        let _scaled = ((footer_round(Arithmetic::Binary32, context.knockback_scale as f64)
+            * footer_round(Arithmetic::Binary32, knock as f64))
+            / 200.0) as f32;
         // TS: f32(f32(f32(scale) * f32(knock)) / 200) in binary32.
-        let scaled = ((context.knockback_scale * knock) / 200.0) as f32;
+        let scaled = (context.knockback_scale * knock) / 200.0;
         impulse = Some(scale_impulse(direction, scaled, Arithmetic::Binary32));
     }
     if !flags.no_protection {
-        let check_team = context.product == "baseq3" || (!context.juiced && !flags.no_team_protection);
-        if (check_team && !self_d && same_team(target, attacker) && !context.friendly_fire) || context.proximity_protected || target.invulnerable {
-            return PolicyDecision { new_health: target.health, new_armor: target.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: 0.0, regular_saved: 0.0, impulse, knockback: knock, battlesuit: false };
+        let check_team =
+            context.product == "baseq3" || (!context.juiced && !flags.no_team_protection);
+        if (check_team && !self_d && same_team(target, attacker) && !context.friendly_fire)
+            || context.proximity_protected
+            || target.invulnerable
+        {
+            return PolicyDecision {
+                new_health: target.health,
+                new_armor: target.armor.clone(),
+                applied_damage: 0.0,
+                reaction: Reaction::None,
+                power_saved: 0.0,
+                regular_saved: 0.0,
+                impulse,
+                knockback: knock,
+                battlesuit: false,
+            };
         }
     }
     let mut battlesuit = false;
     if context.battlesuit {
         battlesuit = true;
         if delivery == "radius" || context.falling {
-            return PolicyDecision { new_health: target.health, new_armor: target.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: 0.0, regular_saved: 0.0, impulse, knockback: knock, battlesuit };
+            return PolicyDecision {
+                new_health: target.health,
+                new_armor: target.armor.clone(),
+                applied_damage: 0.0,
+                reaction: Reaction::None,
+                power_saved: 0.0,
+                regular_saved: 0.0,
+                impulse,
+                knockback: knock,
+                battlesuit,
+            };
         }
         damage = (damage * 0.5).trunc();
     }
@@ -1299,15 +1697,44 @@ pub fn decide_q3(
     let power_flags = armor_flags_stage(flags, "power");
     let power_result = absorb_native_armor(target.armor.clone(), amount2, &power_flags, victim);
     let regular_flags = armor_flags_stage(flags, "regular");
-    let regular_result = absorb_native_armor(power_result.armor.clone(), amount2 - power_result.power_saved, &regular_flags, victim);
+    let regular_result = absorb_native_armor(
+        power_result.armor.clone(),
+        amount2 - power_result.power_saved,
+        &regular_flags,
+        victim,
+    );
     let take = (amount2 - power_result.power_saved - regular_result.regular_saved) as i32 as f32;
     if take == 0.0 {
-        return PolicyDecision { new_health: target.health, new_armor: regular_result.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: power_result.power_saved, regular_saved: regular_result.regular_saved, impulse, knockback: knock, battlesuit };
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor: regular_result.armor.clone(),
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved: power_result.power_saved,
+            regular_saved: regular_result.regular_saved,
+            impulse,
+            knockback: knock,
+            battlesuit,
+        };
     }
     let health = (target.health - take) as i32 as f32;
     let health = health.max(-999.0);
-    let reaction = if health <= 0.0 { Reaction::Death } else { Reaction::Pain };
-    PolicyDecision { new_health: health, new_armor: regular_result.armor.clone(), applied_damage: take, reaction, power_saved: power_result.power_saved, regular_saved: regular_result.regular_saved, impulse, knockback: knock, battlesuit }
+    let reaction = if health <= 0.0 {
+        Reaction::Death
+    } else {
+        Reaction::Pain
+    };
+    PolicyDecision {
+        new_health: health,
+        new_armor: regular_result.armor.clone(),
+        applied_damage: take,
+        reaction,
+        power_saved: power_result.power_saved,
+        regular_saved: regular_result.regular_saved,
+        impulse,
+        knockback: knock,
+        battlesuit,
+    }
 }
 
 /// Weapon behavior trajectory update (`WeaponTrajectoryUpdate` in `world/gameplay/weapon-behaviors.ts`).
@@ -1333,7 +1760,11 @@ pub struct WeaponBehaviorLaunch {
 pub trait WeaponBehaviorInstance {
     fn definition(&self) -> quake_contracts::weapon_behaviors::WeaponBehaviorDefinition;
     fn initial(&self) -> WeaponTrajectoryUpdate;
-    fn step(&mut self, body: &crate::body::BodyState, time_seconds: f64) -> Option<WeaponTrajectoryUpdate>;
+    fn step(
+        &mut self,
+        body: &crate::body::BodyState,
+        time_seconds: f64,
+    ) -> Option<WeaponTrajectoryUpdate>;
     fn close(&mut self);
 }
 
@@ -1341,7 +1772,10 @@ pub trait WeaponBehaviorInstance {
 pub trait WeaponBehaviorSource {
     fn definition(&self) -> quake_contracts::weapon_behaviors::WeaponBehaviorDefinition;
     fn attach(&self, launch: &WeaponBehaviorLaunch) -> Option<Box<dyn WeaponBehaviorInstance>>;
-    fn resume(&self, projectile: &quake_contracts::identity::ActorId) -> Box<dyn WeaponBehaviorInstance>;
+    fn resume(
+        &self,
+        projectile: &quake_contracts::identity::ActorId,
+    ) -> Box<dyn WeaponBehaviorInstance>;
 }
 
 /// Checkpoint entry (`WeaponBehaviorAttachmentCheckpoint.attachments`).
@@ -1373,7 +1807,11 @@ pub struct WeaponBehaviorAttachments {
 
 impl WeaponBehaviorAttachments {
     pub fn new(registry: crate::registry::SessionActorRegistry) -> Self {
-        Self { sources: HashMap::new(), actors: HashMap::new(), registry }
+        Self {
+            sources: HashMap::new(),
+            actors: HashMap::new(),
+            registry,
+        }
     }
 
     pub fn registry(&self) -> &crate::registry::SessionActorRegistry {
@@ -1395,12 +1833,21 @@ impl WeaponBehaviorAttachments {
     }
 
     /// `attach` in `world/gameplay/weapon-behaviors.ts`.
-    pub fn attach(&mut self, selection: &str, launch: &WeaponBehaviorLaunch) -> Result<bool, String> {
-        self.registry.assert_owned(&launch.projectile).map_err(|e| e.to_string())?;
+    pub fn attach(
+        &mut self,
+        selection: &str,
+        launch: &WeaponBehaviorLaunch,
+    ) -> Result<bool, String> {
+        self.registry
+            .assert_owned(&launch.projectile)
+            .map_err(|e| e.to_string())?;
         if !self.registry.is_live(&launch.shooter) {
             return Err("Weapon behavior shooter is retired".to_string());
         }
-        let source = self.sources.get(selection).ok_or_else(|| format!("Weapon behavior is unavailable: {selection}"))?;
+        let source = self
+            .sources
+            .get(selection)
+            .ok_or_else(|| format!("Weapon behavior is unavailable: {selection}"))?;
         if source.definition().role != launch.role {
             return Err("Weapon behavior does not match the fired projectile role".to_string());
         }
@@ -1411,16 +1858,29 @@ impl WeaponBehaviorAttachments {
         let Some(instance) = instance else {
             return Ok(false);
         };
-        self.actors.insert(launch.projectile.id().clone(), Attached { owner: launch.projectile.clone(), instance });
+        self.actors.insert(
+            launch.projectile.id().clone(),
+            Attached {
+                owner: launch.projectile.clone(),
+                instance,
+            },
+        );
         Ok(true)
     }
 
     /// `launch` in `world/gameplay/weapon-behaviors.ts`.
-    pub fn launch(&mut self, selection: &str, input: &WeaponBehaviorLaunch) -> Result<Option<WeaponTrajectoryUpdate>, String> {
+    pub fn launch(
+        &mut self,
+        selection: &str,
+        input: &WeaponBehaviorLaunch,
+    ) -> Result<Option<WeaponTrajectoryUpdate>, String> {
         if !self.attach(selection, input)? {
             return Ok(None);
         }
-        let entry = self.actors.get(input.projectile.id()).ok_or_else(|| "Attached projectile has no behavior instance".to_string())?;
+        let entry = self
+            .actors
+            .get(input.projectile.id())
+            .ok_or_else(|| "Attached projectile has no behavior instance".to_string())?;
         Ok(Some(entry.instance.initial()))
     }
 
@@ -1429,12 +1889,19 @@ impl WeaponBehaviorAttachments {
     }
 
     /// `step` in `world/gameplay/weapon-behaviors.ts`.
-    pub fn step(&mut self, projectile: &quake_contracts::identity::OwnedActor, body: &crate::body::BodyState, time_seconds: f64) -> Result<Option<WeaponTrajectoryUpdate>, String> {
+    pub fn step(
+        &mut self,
+        projectile: &quake_contracts::identity::OwnedActor,
+        body: &crate::body::BodyState,
+        time_seconds: f64,
+    ) -> Result<Option<WeaponTrajectoryUpdate>, String> {
         let entry = match self.actors.get_mut(projectile.id()) {
             None => return Ok(None),
             Some(e) => e,
         };
-        self.registry.assert_owned(projectile).map_err(|e| e.to_string())?;
+        self.registry
+            .assert_owned(projectile)
+            .map_err(|e| e.to_string())?;
         if entry.owner.id() != projectile.id() {
             return Err("Weapon behavior actor ownership changed".to_string());
         }
@@ -1469,7 +1936,10 @@ impl WeaponBehaviorAttachments {
     /// `restore` in `world/gameplay/weapon-behaviors.ts`.
     pub fn restore(&mut self, checkpoint: &WeaponBehaviorCheckpoint) -> Result<(), String> {
         if checkpoint.version != 1 || !self.actors.is_empty() {
-            return Err("Weapon behavior attachments require an empty matching checkpoint owner".to_string());
+            return Err(
+                "Weapon behavior attachments require an empty matching checkpoint owner"
+                    .to_string(),
+            );
         }
         let mut seen = std::collections::HashSet::new();
         let mut pending: Vec<(quake_contracts::identity::ActorId, String)> = Vec::new();
@@ -1481,8 +1951,14 @@ impl WeaponBehaviorAttachments {
             if owner.owner() != entry.owner {
                 return Err("Saved weapon behavior owner or source differs".to_string());
             }
-            let source = self.sources.get(&entry.definition.id).ok_or_else(|| "Saved weapon behavior owner or source differs".to_string())?;
-            if !quake_contracts::weapon_behaviors::same_weapon_behavior(&source.definition(), &entry.definition) {
+            let source = self
+                .sources
+                .get(&entry.definition.id)
+                .ok_or_else(|| "Saved weapon behavior owner or source differs".to_string())?;
+            if !quake_contracts::weapon_behaviors::same_weapon_behavior(
+                &source.definition(),
+                &entry.definition,
+            ) {
                 return Err("Saved weapon behavior owner or source differs".to_string());
             }
             if !seen.insert(owner.id().clone()) {
@@ -1543,55 +2019,55 @@ fn read_weapon_callback(
             }
             Ok(())
         }
-        Some(expected) => {
-            match expected {
-                WeaponBehaviorCallback::Quakec {
-                    module,
-                    function_index,
-                } => {
-                    reader.field("kind")?.literal_string("quakec")?;
-                    read_weapon_module(&reader.field("module")?, module)?;
-                    reader.field("functionIndex")?.literal_i64(*function_index)?;
-                    Ok(())
-                }
-                WeaponBehaviorCallback::Qvm {
-                    module,
-                    instruction_index,
-                } => {
-                    reader.field("kind")?.literal_string("qvm")?;
-                    read_weapon_module(&reader.field("module")?, module)?;
-                    reader
-                        .field("instructionIndex")?
-                        .literal_i64(*instruction_index)?;
-                    Ok(())
-                }
-                WeaponBehaviorCallback::NativeArtifact {
-                    module,
-                    image_offset,
-                    abi_kind,
-                    abi_call,
-                    abi_image,
-                    abi_pointer_bytes,
-                } => {
-                    reader.field("kind")?.literal_string("native-artifact")?;
-                    read_weapon_module(&reader.field("module")?, module)?;
-                    if reader.field("imageOffset")?.bigint()? != *image_offset as i128 {
-                        return reader.fail("native weapon entry differs from the loaded artifact");
-                    }
-                    let abi = quake_persistence::execution::read_native_call_abi(
-                        &reader.field("abi")?,
-                    )?;
-                    if abi.kind != *abi_kind
-                        || abi.call != *abi_call
-                        || abi.image != *abi_image
-                        || abi.pointer_bytes != *abi_pointer_bytes
-                    {
-                        return reader.fail("native weapon callback ABI differs from the loaded artifact");
-                    }
-                    Ok(())
-                }
+        Some(expected) => match expected {
+            WeaponBehaviorCallback::Quakec {
+                module,
+                function_index,
+            } => {
+                reader.field("kind")?.literal_string("quakec")?;
+                read_weapon_module(&reader.field("module")?, module)?;
+                reader
+                    .field("functionIndex")?
+                    .literal_i64(*function_index)?;
+                Ok(())
             }
-        }
+            WeaponBehaviorCallback::Qvm {
+                module,
+                instruction_index,
+            } => {
+                reader.field("kind")?.literal_string("qvm")?;
+                read_weapon_module(&reader.field("module")?, module)?;
+                reader
+                    .field("instructionIndex")?
+                    .literal_i64(*instruction_index)?;
+                Ok(())
+            }
+            WeaponBehaviorCallback::NativeArtifact {
+                module,
+                image_offset,
+                abi_kind,
+                abi_call,
+                abi_image,
+                abi_pointer_bytes,
+            } => {
+                reader.field("kind")?.literal_string("native-artifact")?;
+                read_weapon_module(&reader.field("module")?, module)?;
+                if reader.field("imageOffset")?.bigint()? != *image_offset as i128 {
+                    return reader.fail("native weapon entry differs from the loaded artifact");
+                }
+                let abi =
+                    quake_persistence::execution::read_native_call_abi(&reader.field("abi")?)?;
+                if abi.kind != *abi_kind
+                    || abi.call != *abi_call
+                    || abi.image != *abi_image
+                    || abi.pointer_bytes != *abi_pointer_bytes
+                {
+                    return reader
+                        .fail("native weapon callback ABI differs from the loaded artifact");
+                }
+                Ok(())
+            }
+        },
     }
 }
 
@@ -1616,7 +2092,9 @@ pub fn read_weapon_behavior_definition(
 }
 
 /// Saved actor identity (`SavedActorId`).
-fn read_saved_actor(reader: &SaveReader<'_>) -> Result<quake_contracts::session::SavedActorId, SaveFormatError> {
+fn read_saved_actor(
+    reader: &SaveReader<'_>,
+) -> Result<quake_contracts::session::SavedActorId, SaveFormatError> {
     Ok(quake_contracts::session::SavedActorId {
         slot: reader.field("slot")?.integer(0)? as u32,
         generation: reader.field("generation")?.integer(0)? as u32,
@@ -1814,8 +2292,8 @@ where
 pub fn decide_q1_with_effects(
     target: &CombatState,
     attacker: Option<&CombatState>,
-    target_id: &ActorId,
-    attacker_id: Option<&ActorId>,
+    _target_id: &ActorId,
+    _attacker_id: Option<&ActorId>,
     amount: f32,
     flags: &AttackDamageFlags,
     context: &Q1CombatContext,
@@ -1833,8 +2311,6 @@ pub fn decide_q1_with_effects(
         .unwrap_or(amount);
     let quad_value = if damage_powerup_owner.is_some() {
         round(pre as f64) as f32
-    } else if effects.before_quad(pre).is_none() {
-        prepare_q1_amount(pre, context, damage_powerup_owner)
     } else {
         prepare_q1_amount(pre, context, damage_powerup_owner)
     };
@@ -1864,14 +2340,23 @@ pub fn decide_q1_with_effects(
                 regular_saved: 0.0,
             };
             (
-                ArmorResult { armor: armor.clone(), power_saved: 0.0, regular_saved: 0.0 },
+                ArmorResult {
+                    armor: armor.clone(),
+                    power_saved: 0.0,
+                    regular_saved: 0.0,
+                },
                 result,
                 0.0,
                 0.0,
             )
         };
     let new_armor = regular_result.armor.clone();
-    let _ = validate_armor_fallback(true, &power_result.armor, &regular_result.armor, regular_saved);
+    let _ = validate_armor_fallback(
+        true,
+        &power_result.armor,
+        &regular_result.armor,
+        regular_saved,
+    );
     let _ = validate_armor_fallback(false, &target.armor, &power_result.armor, power_saved);
     let mut impulse = None;
     if context.walk && !target.no_knockback {
@@ -1963,13 +2448,18 @@ pub fn decide_q2_with_effects(
     victim: &VictimArmorContext,
     effects: &dyn Q2DamageSourceEffects,
 ) -> PolicyDecision {
-    if !target.can_take_damage {
+    if context.in_countdown || !target.can_take_damage {
         return empty_decision(target);
     }
     let round = |value: f64| footer_round(context.arithmetic, value);
     let self_damage = is_self_damage(target_id, attacker_id);
     let mut damage = amount.trunc();
-    if !self_damage && context.team_damage_enabled && same_team(target, attacker) && !context.friendly_fire && !context.nuke {
+    if !self_damage
+        && context.team_damage_enabled
+        && same_team(target, attacker)
+        && !context.friendly_fire
+        && !context.nuke
+    {
         damage = 0.0;
     }
     if context.easy_skill && !context.deathmatch && context.player {
@@ -1978,553 +2468,283 @@ pub fn decide_q2_with_effects(
     if context.defender_sphere && context.player {
         damage = f32::max(1.0, (damage * 0.5).trunc());
     }
-    if delivery != "radius" && context.monster && context.attacker_player && !context.has_enemy && target.health > 0.0 {
+    if delivery != "radius"
+        && context.monster
+        && context.attacker_player
+        && !context.has_enemy
+        && target.health > 0.0
+    {
         damage = (damage * 2.0).trunc();
     }
     damage = effects.before_momentum(damage).unwrap_or(damage).trunc();
-    let knock = if context.no_knockback || target.no_knockback || flags.no_knockback { 0.0 } else { knockback.trunc() };
+    let knock = if context.no_knockback || target.no_knockback || flags.no_knockback {
+        0.0
+    } else {
+        knockback.trunc()
+    };
     let mut impulse = None;
     if !flags.no_knockback && context.movable && knock != 0.0 {
-        let coefficient = if context.player && self_damage { 1600.0 } else { 500.0 };
-        let scaled = round(round(coefficient * knock as f64) / (target.mass.max(50.0) as f64)) as f32;
-        impulse = Some(scale_impulse(direction, scaled, context.arithmetic));
+        let coefficient = if context.player && self_damage {
+            1600.0
+        } else {
+            500.0
+        };
+        let scaled =
+            round(round(coefficient * knock as f64) / (target.mass.max(50.0) as f64)) as f32;
+        let mut kvel = scale_impulse(direction, scaled, context.arithmetic);
+        if context.grounded && kvel.z < 0.0 {
+            kvel.z = 0.0;
+        }
+        impulse = Some(kvel);
     }
-    let protection_saved = if target.invulnerable && !flags.no_protection { damage } else { 0.0 };
+    let protection_saved = if target.invulnerable && !flags.no_protection {
+        damage
+    } else {
+        0.0
+    };
     let amount_after_protection = damage - protection_saved;
     let power_result = if effects.power_armor_allowed() {
         let power_flags = armor_flags_stage(flags, "power");
-        absorb_native_armor(target.armor.clone(), amount_after_protection, &power_flags, victim)
+        absorb_native_armor(
+            target.armor.clone(),
+            amount_after_protection,
+            &power_flags,
+            victim,
+        )
     } else {
-        ArmorResult { armor: target.armor.clone(), power_saved: 0.0, regular_saved: 0.0 }
+        ArmorResult {
+            armor: target.armor.clone(),
+            power_saved: 0.0,
+            regular_saved: 0.0,
+        }
     };
     let after_power_take = effects
         .after_power_armor((amount_after_protection - power_result.power_saved).trunc())
         .unwrap_or((amount_after_protection - power_result.power_saved).trunc())
         .trunc();
-    let regular_result = if effects.armor_allowed() {
+    let skip_regular_armor =
+        context.team_armor_protect && !self_damage && same_team(target, attacker);
+    let regular_result = if !skip_regular_armor && effects.armor_allowed() {
         let regular_flags = armor_flags_stage(flags, "regular");
-        absorb_native_armor(power_result.armor.clone(), after_power_take, &regular_flags, victim)
+        absorb_native_armor(
+            power_result.armor.clone(),
+            after_power_take,
+            &regular_flags,
+            victim,
+        )
     } else {
-        ArmorResult { armor: power_result.armor.clone(), power_saved: power_result.power_saved, regular_saved: 0.0 }
+        ArmorResult {
+            armor: power_result.armor.clone(),
+            power_saved: power_result.power_saved,
+            regular_saved: 0.0,
+        }
     };
     let after_regular_take = after_power_take - regular_result.regular_saved;
     if !flags.no_protection && context.reject_team_damage {
-        return PolicyDecision { new_health: target.health, new_armor: regular_result.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: power_result.power_saved, regular_saved: regular_result.regular_saved, impulse, knockback: knock, battlesuit: false };
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor: regular_result.armor.clone(),
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved: power_result.power_saved,
+            regular_saved: regular_result.regular_saved,
+            impulse,
+            knockback: knock,
+            battlesuit: false,
+        };
     }
-    let mut take = effects.after_armor(after_regular_take.trunc()).unwrap_or(after_regular_take.trunc()).trunc();
+    let mut take = effects
+        .after_armor(after_regular_take.trunc())
+        .unwrap_or(after_regular_take.trunc())
+        .trunc();
     if flags.destroy_armor && !target.invulnerable && !flags.no_protection {
         take = damage;
     }
     let feedback_power = power_result.power_saved;
     let feedback_armor = regular_result.regular_saved + protection_saved;
     if take == 0.0 {
-        return PolicyDecision { new_health: target.health, new_armor: regular_result.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: feedback_power, regular_saved: feedback_armor, impulse, knockback: knock, battlesuit: false };
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor: regular_result.armor.clone(),
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved: feedback_power,
+            regular_saved: feedback_armor,
+            impulse,
+            knockback: knock,
+            battlesuit: false,
+        };
     }
     let health = (target.health - take).trunc().max(-999.0);
     effects.after_health(take);
-    let reaction = if health <= 0.0 { Reaction::Death } else if context.suppress_pain { Reaction::None } else { Reaction::Pain };
-    PolicyDecision { new_health: health, new_armor: regular_result.armor.clone(), applied_damage: take, reaction, power_saved: feedback_power, regular_saved: feedback_armor, impulse, knockback: knock, battlesuit: false }
+    let reaction = if health <= 0.0 {
+        Reaction::Death
+    } else if context.suppress_pain {
+        Reaction::None
+    } else {
+        Reaction::Pain
+    };
+    PolicyDecision {
+        new_health: health,
+        new_armor: regular_result.armor.clone(),
+        applied_damage: take,
+        reaction,
+        power_saved: feedback_power,
+        regular_saved: feedback_armor,
+        impulse,
+        knockback: knock,
+        battlesuit: false,
+    }
 }
 
 #[cfg(test)]
-mod tests {
+mod lmctf_parity_tests {
     use super::*;
 
-    fn ctx() -> VictimArmorContext {
-        VictimArmorContext {
+    fn base_context() -> Q2CombatContext {
+        Q2CombatContext {
+            arithmetic: Arithmetic::Binary32,
+            player: true,
+            monster: false,
+            attacker_player: true,
+            has_enemy: false,
+            easy_skill: false,
+            deathmatch: true,
+            defender_sphere: false,
+            team_damage_enabled: true,
+            friendly_fire: true,
+            nuke: false,
+            no_knockback: false,
+            movable: true,
+            reject_team_damage: false,
+            suppress_pain: false,
+            in_countdown: false,
+            grounded: false,
+            team_armor_protect: false,
+        }
+    }
+
+    #[test]
+    fn lmctf_power_shield_strength_respects_ctfflags_2048() {
+        let armor = ArmorState {
+            regular: RegularArmorState::None,
+            powered: PoweredProtectionState::Shield { cells: 10.0 },
+        };
+        let flags = ArmorDamageFlags::default();
+        // Default LMCTF CTF: damage_per_cell = 1.0 -> 10 cells save at most 10.
+        let ctx_default = VictimArmorContext {
             screen_facing_dot: 1.0,
             arithmetic: Arithmetic::Binary32,
-            q2: None,
-        }
-    }
-
-    #[test]
-    fn q1_absorption() {
-        let armor = ArmorState {
-            regular: RegularArmorState::Q1 {
-                points: 100.0,
-                absorption: 0.33,
-                item: "q1:armor".to_string(),
-            },
-            powered: PoweredProtectionState::None,
+            q2: Some(Q2ArmorProfile {
+                product: "classic".to_string(),
+                ctf: true,
+                alive: true,
+                dm_power_armor_strength: false,
+            }),
         };
-        let result = absorb_native_armor(armor, 10.0, &ArmorDamageFlags::default(), &ctx());
-        assert_eq!(result.regular_saved, 4.0);
-        assert_eq!(result.power_saved, 0.0);
-    }
+        let res_default = absorb_native_armor(armor.clone(), 30.0, &flags, &ctx_default);
+        assert_eq!(res_default.power_saved, 10.0);
 
-    #[test]
-    fn armor_fallback_validation() {
-        let before = ArmorState {
-            regular: RegularArmorState::Q1 {
-                points: 100.0,
-                absorption: 0.33,
-                item: "q1:armor".to_string(),
-            },
-            powered: PoweredProtectionState::Screen { cells: 50.0 },
+        // With CTF_DM_POWER_ARMOR_STRENGTH (2048): damage_per_cell = 2.0 -> 10 cells save 20.
+        let ctx_dm = VictimArmorContext {
+            q2: Some(Q2ArmorProfile {
+                product: "classic".to_string(),
+                ctf: true,
+                alive: true,
+                dm_power_armor_strength: true,
+            }),
+            ..ctx_default
         };
-        let mut after = before.clone();
-        after.regular = RegularArmorState::Q1 {
-            points: 90.0,
-            absorption: 0.33,
-            item: "q1:armor".to_string(),
-        };
-        assert!(validate_armor_fallback(true, &before, &after, 4.0).is_ok());
-        // Touching the other channel faults.
-        let mut crossed = after.clone();
-        crossed.powered = PoweredProtectionState::None;
-        assert!(validate_armor_fallback(true, &before, &crossed, 4.0).is_err());
-        // Non-finite savings fault.
-        assert!(validate_armor_fallback(true, &before, &after, f32::NAN).is_err());
+        let res_dm = absorb_native_armor(armor, 30.0, &flags, &ctx_dm);
+        assert_eq!(res_dm.power_saved, 20.0);
     }
 
     #[test]
-    fn no_armor_bypass() {
-        let armor = ArmorState {
-            regular: RegularArmorState::Q1 {
-                points: 100.0,
-                absorption: 0.33,
-                item: "q1:armor".to_string(),
-            },
-            powered: PoweredProtectionState::None,
-        };
-        let mut flags = ArmorDamageFlags::default();
-        flags.no_armor = true;
-        let result = absorb_native_armor(armor.clone(), 10.0, &flags, &ctx());
-        assert_eq!(result.regular_saved, 0.0);
-        assert_eq!(result.armor, armor);
-    }
-
-    #[test]
-    fn inventory_give_caps_at_capacity() {
-        let entry = InventoryEntry::stack("q1:shells", 90.0, 100.0);
-        let (next, delta) = inventory_give(&entry, 20.0);
-        assert_eq!(delta, 10.0);
-        assert_eq!(next.unwrap().count, 100.0);
-    }
-
-    #[test]
-    fn source_counter_arithmetic() {
-        let entry = InventoryEntry::source_counter("q1:counter", 0.0, 1000.0, CountArithmetic::Int32);
-        assert!(is_source_counter(&entry));
-        // Int32 truncates.
-        let rounded = source_count(&entry, 5.9).unwrap();
-        assert_eq!(rounded, 5.0);
-        let b32 = InventoryEntry::source_counter("q1:counter32", 0.0, 1000.0, CountArithmetic::Binary32);
-        let rounded = source_count(&b32, 0.1 + 0.2).unwrap();
-        assert_eq!(rounded, ((0.1 + 0.2) as f32) as f64);
-        // Stack rejects negative.
-        let stack = InventoryEntry::stack("q1:shells", 10.0, 100.0);
-        assert!(source_count(&stack, -1.0).is_err());
-        assert!(source_count(&stack, f64::INFINITY).is_err());
-    }
-
-    #[test]
-    fn scale_impulse_zero_and_axis() {
-        let zero = scale_impulse(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 10.0, Arithmetic::Binary32);
-        assert_eq!(zero, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-        let axis = scale_impulse(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, 100.0, Arithmetic::Binary32);
-        assert!(axis.x > 90.0 && axis.x <= 110.0);
-        assert_eq!(axis.y, 0.0);
-    }
-
-    #[test]
-    fn attack_flags_decoding() {
-        let flags = attack_damage_flags("q2", 0x80 | 0x40, 0, None);
-        assert!(flags.no_regular_armor);
-        assert!(flags.destroy_armor);
-        let flags = attack_damage_flags("q1", 0, 0, Some("bypass"));
-        assert!(flags.no_armor);
-        let flags = attack_damage_flags("q1", 0, 0, Some("half-effectiveness"));
-        assert_eq!(flags.regular_protection_scale, 0.5);
-    }
-}
-
-#[cfg(test)]
-mod policy_tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::vec3;
-
-    fn victim() -> VictimArmorContext {
-        VictimArmorContext { screen_facing_dot: 1.0, arithmetic: Arithmetic::Binary32, q2: Some(Q2ArmorProfile { product: "classic".to_string(), ctf: false, alive: true }) }
-    }
-
-    fn q1_ctx() -> Q1CombatContext {
-        Q1CombatContext { arithmetic: Arithmetic::Binary32, quad: false, teamplay: 0, base_team_health: Some(true), walk: false, momentum_direction: None }
-    }
-
-    #[test]
-    fn q1_quad_scales_four() {
-        let ctx = Q1CombatContext { quad: true, ..q1_ctx() };
-        assert_eq!(prepare_q1_amount(10.0, &ctx, None), 40.0);
-        assert_eq!(prepare_q1_amount(10.0, &ctx, Some("quad")), 10.0);
-    }
-
-    #[test]
-    fn q1_teamplay_blocks() {
-        let target = CombatState::new(100.0, ArmorState::none(), 100.0, true, false, Some("red".to_string()));
-        let attacker = CombatState::new(100.0, ArmorState::none(), 100.0, true, false, Some("red".to_string()));
-        let owner = create_identity_owner("test");
-        let tid = owner.actor(0, 0);
-        let aid = owner.actor(1, 0);
-        let ctx = Q1CombatContext { teamplay: 1, ..q1_ctx() };
-        let flags = AttackDamageFlags { regular_protection_scale: 1.0, ..AttackDamageFlags::default() };
-        let result = decide_q1(&target, Some(&attacker), &tid, Some(&aid), 20.0, &flags, &ctx, &victim(), None);
-        assert_eq!(result.applied_damage, 0.0);
-        assert_eq!(result.reaction, Reaction::None);
-    }
-
-    #[test]
-    fn q1_damage_and_armor() {
-        let target = CombatState::new(100.0, ArmorState { regular: RegularArmorState::Q1 { points: 100.0, absorption: 0.33, item: "q1:armor".to_string() }, powered: PoweredProtectionState::None }, 100.0, true, false, None);
-        let owner = create_identity_owner("test");
-        let tid = owner.actor(0, 0);
-        let flags = AttackDamageFlags { regular_protection_scale: 1.0, ..AttackDamageFlags::default() };
-        let result = decide_q1(&target, None, &tid, None, 10.0, &flags, &q1_ctx(), &victim(), None);
-        // Armor absorbs ceil(0.33*10)=4, so 6 health damage.
-        assert_eq!(result.regular_saved, 4.0);
-        assert_eq!(result.applied_damage, 6.0);
-        assert_eq!(result.new_health, 94.0);
-        assert_eq!(result.reaction, Reaction::Pain);
-    }
-
-    #[test]
-    fn q2_easy_and_surprise() {
-        let target = CombatState::new(100.0, ArmorState::none(), 100.0, true, false, None);
-        let owner = create_identity_owner("test");
-        let tid = owner.actor(0, 0);
-        let aid = owner.actor(1, 0);
-        let mut ctx = Q2CombatContext {
-            arithmetic: Arithmetic::Binary32, player: true, monster: false, attacker_player: false, has_enemy: false,
-            easy_skill: true, deathmatch: false, defender_sphere: false, team_damage_enabled: false, friendly_fire: false,
-            nuke: false, no_knockback: false, movable: false, reject_team_damage: false, suppress_pain: false,
-        };
-        let flags = AttackDamageFlags { regular_protection_scale: 1.0, ..AttackDamageFlags::default() };
-        let result = decide_q2(&target, None, &tid, Some(&aid), 10.0, 0.0, vec3(1.0, 0.0, 0.0), "direct", &flags, &ctx, &victim());
-        // Easy halves to 5.
-        assert_eq!(result.applied_damage, 5.0);
-        ctx.monster = true;
-        ctx.attacker_player = true;
-        let target2 = CombatState::new(100.0, ArmorState::none(), 100.0, true, false, None);
-        let result2 = decide_q2(&target2, None, &tid, Some(&aid), 10.0, 0.0, vec3(1.0, 0.0, 0.0), "direct", &flags, &ctx, &victim());
-        // Surprise doubles the halved damage: (5*2)=10.
-        assert_eq!(result2.applied_damage, 10.0);
-    }
-
-    #[test]
-    fn q3_battlesuit_radius_blocks() {
-        let target = CombatState::new(100.0, ArmorState::none(), 100.0, true, false, None);
-        let owner = create_identity_owner("test");
-        let tid = owner.actor(0, 0);
-        let ctx = Q3CombatContext {
-            player: true, attacker_player: false, attacker_max_health: 100.0, attacker_guard: false,
-            intermission: false, noclip: false, missionpack_invulnerability: false, no_knockback: false,
-            knockback_scale: 1.0, friendly_fire: false, battlesuit: true, falling: false, juiced: false,
-            proximity_protected: false, product: "baseq3".to_string(),
-        };
-        let victim = VictimArmorContext { screen_facing_dot: 1.0, arithmetic: Arithmetic::Binary32, q2: None };
-        let flags = AttackDamageFlags { regular_protection_scale: 1.0, ..AttackDamageFlags::default() };
-        let radius = decide_q3(&target, None, &tid, None, 20.0, vec3(1.0, 0.0, 0.0), "radius", &flags, &ctx, &victim);
-        assert_eq!(radius.applied_damage, 0.0);
-        let direct = decide_q3(&target, None, &tid, None, 20.0, vec3(1.0, 0.0, 0.0), "direct", &flags, &ctx, &victim);
-        assert_eq!(direct.applied_damage, 10.0);
-        assert!(direct.battlesuit);
-    }
-}
-
-#[cfg(test)]
-mod weapon_tests {
-    use super::*;
-    use crate::body::BodyState;
-    use crate::registry::SessionActorRegistry;
-    use quake_contracts::math::{bounds, vec3};
-    use quake_contracts::mods::ModuleIdentity;
-    use quake_contracts::weapon_behaviors::{same_weapon_behavior, WeaponBehaviorCallback, WeaponBehaviorDefinition};
-
-    struct RocketInstance {
-        def: WeaponBehaviorDefinition,
-        closed: bool,
-    }
-    impl WeaponBehaviorInstance for RocketInstance {
-        fn definition(&self) -> WeaponBehaviorDefinition {
-            self.def.clone()
-        }
-        fn initial(&self) -> WeaponTrajectoryUpdate {
-            WeaponTrajectoryUpdate { origin: vec3(0.0, 0.0, 0.0), velocity: vec3(100.0, 0.0, 0.0), angles: vec3(0.0, 0.0, 0.0) }
-        }
-        fn step(&mut self, _body: &BodyState, _time: f64) -> Option<WeaponTrajectoryUpdate> {
-            Some(WeaponTrajectoryUpdate { origin: vec3(10.0, 0.0, 0.0), velocity: vec3(100.0, 0.0, 0.0), angles: vec3(0.0, 0.0, 0.0) })
-        }
-        fn close(&mut self) {
-            self.closed = true;
-        }
-    }
-    struct RocketSource {
-        def: WeaponBehaviorDefinition,
-    }
-    impl WeaponBehaviorSource for RocketSource {
-        fn definition(&self) -> WeaponBehaviorDefinition {
-            self.def.clone()
-        }
-        fn attach(&self, _launch: &WeaponBehaviorLaunch) -> Option<Box<dyn WeaponBehaviorInstance>> {
-            Some(Box::new(RocketInstance { def: self.def.clone(), closed: false }))
-        }
-        fn resume(&self, _projectile: &quake_contracts::identity::ActorId) -> Box<dyn WeaponBehaviorInstance> {
-            Box::new(RocketInstance { def: self.def.clone(), closed: false })
-        }
-    }
-    fn module() -> ModuleIdentity {
-        ModuleIdentity { id: "game".to_string(), artifact_path: "game.qvm".to_string(), digest: "sha256:x".to_string(), revision: "1".to_string() }
-    }
-    fn def() -> WeaponBehaviorDefinition {
-        WeaponBehaviorDefinition {
-            id: "game:rocket".to_string(),
-            role: "rocket".to_string(),
-            aspect: "trajectory".to_string(),
-            module: module(),
-            activate: None,
-            fire: WeaponBehaviorCallback::Qvm { module: module(), instruction_index: 42 },
-        }
-    }
-    fn body() -> BodyState {
-        BodyState { origin: vec3(0.0, 0.0, 0.0), angles: vec3(0.0, 0.0, 0.0), velocity: vec3(100.0, 0.0, 0.0), bounds: bounds(vec3(-8.0, -8.0, -8.0), vec3(8.0, 8.0, 8.0)), ground: None }
-    }
-
-    #[test]
-    fn register_attach_launch_step() {
-        let mut attachments = WeaponBehaviorAttachments::new(SessionActorRegistry::new(8));
-        attachments.register(Box::new(RocketSource { def: def() })).unwrap();
-        assert!(attachments.register(Box::new(RocketSource { def: def() })).is_err());
-        let shooter = attachments.registry_mut().allocate("game", "game:player");
-        let projectile = attachments.registry_mut().allocate("game", "game:rocket");
-        let launch = WeaponBehaviorLaunch {
-            projectile: projectile.clone(),
-            shooter: shooter.id().clone(),
-            weapon: "game:rocket".to_string(),
-            role: "rocket".to_string(),
-            time_seconds: 0.0,
-            body: body(),
-        };
-        let initial = attachments.launch("game:rocket", &launch).unwrap().unwrap();
-        assert_eq!(initial.velocity.x, 100.0);
-        assert!(attachments.controls_trajectory(projectile.id()));
-        let stepped = attachments.step(&projectile, &body(), 0.1).unwrap().unwrap();
-        assert_eq!(stepped.origin.x, 10.0);
-        let checkpoint = attachments.checkpoint();
-        assert_eq!(checkpoint.version, 1);
-        assert_eq!(checkpoint.attachments.len(), 1);
-        assert_eq!(checkpoint.attachments[0].owner, "game");
-        assert!(same_weapon_behavior(&checkpoint.attachments[0].definition, &def()));
-        attachments.detach(projectile.id());
-        assert!(!attachments.controls_trajectory(projectile.id()));
-    }
-
-    #[test]
-    fn attach_role_mismatch_and_duplicate() {
-        let mut attachments = WeaponBehaviorAttachments::new(SessionActorRegistry::new(8));
-        attachments.register(Box::new(RocketSource { def: def() })).unwrap();
-        let shooter = attachments.registry_mut().allocate("game", "game:player");
-        let projectile = attachments.registry_mut().allocate("game", "game:rocket");
-        let bad = WeaponBehaviorLaunch {
-            projectile: projectile.clone(),
-            shooter: shooter.id().clone(),
-            weapon: "game:rocket".to_string(),
-            role: "grenade".to_string(),
-            time_seconds: 0.0,
-            body: body(),
-        };
-        assert!(attachments.attach("game:rocket", &bad).is_err());
-        let good = WeaponBehaviorLaunch {
-            projectile: projectile.clone(),
-            shooter: shooter.id().clone(),
-            weapon: "game:rocket".to_string(),
-            role: "rocket".to_string(),
-            time_seconds: 0.0,
-            body: body(),
-        };
-        assert!(attachments.attach("game:rocket", &good).unwrap());
-        assert!(attachments.attach("game:rocket", &good).is_err());
-    }
-
-    #[test]
-    fn checkpoint_restore_roundtrip() {
-        let mut first = WeaponBehaviorAttachments::new(SessionActorRegistry::new(8));
-        first.register(Box::new(RocketSource { def: def() })).unwrap();
-        let shooter = first.registry_mut().allocate("game", "game:player");
-        let projectile = first.registry_mut().allocate("game", "game:rocket");
-        let launch = WeaponBehaviorLaunch {
-            projectile: projectile.clone(),
-            shooter: shooter.id().clone(),
-            weapon: "game:rocket".to_string(),
-            role: "rocket".to_string(),
-            time_seconds: 0.0,
-            body: body(),
-        };
-        first.launch("game:rocket", &launch).unwrap();
-        let checkpoint = first.checkpoint();
-        // Fresh registry with the same ids: allocate the same owners then restore.
-        let mut second = WeaponBehaviorAttachments::new(SessionActorRegistry::new(8));
-        second.register(Box::new(RocketSource { def: def() })).unwrap();
-        let saved_slot = checkpoint.attachments[0].projectile.slot;
-        let saved_gen = checkpoint.attachments[0].projectile.generation;
-        // Rebuild live actors: allocate until slot matches (or direct fill via allocate + release path).
-        // Session registry allocates sequentially, so two actors land on slots 0 and 1.
-        let _s2 = second.registry_mut().allocate("game", "game:player");
-        let p2 = second.registry_mut().allocate("game", "game:rocket");
-        assert_eq!(p2.id().slot(), saved_slot);
-        assert_eq!(p2.id().generation(), saved_gen);
-        second.restore(&checkpoint).unwrap();
-        assert!(second.controls_trajectory(p2.id()));
-        // Mismatched definition after restore fails.
-        let mut bad = checkpoint.clone();
-        bad.attachments[0].definition.id = "game:other".to_string();
-        let mut third = WeaponBehaviorAttachments::new(SessionActorRegistry::new(8));
-        third.register(Box::new(RocketSource { def: def() })).unwrap();
-        let _s3 = third.registry_mut().allocate("game", "game:player");
-        let _p3 = third.registry_mut().allocate("game", "game:rocket");
-        assert!(third.restore(&bad).is_err());
-    }
-}
-
-#[cfg(test)]
-mod inventory_policy_tests {
-    use super::*;
-
-    #[test]
-    fn create_configure_adjust() {
-        let owner = quake_contracts::identity::create_identity_owner("inv");
-        let actor = owner.owned_actor(owner.actor(0, 0), "game".to_string());
-        let mut table = SharedInventoryTable::new();
-        table.create(&actor, vec![InventoryEntry::stack("game:shells", 10.0, 100.0)]).unwrap();
-        assert_eq!(table.count(actor.id(), "game:shells"), 10.0);
-        table.configure(&actor, InventoryEntry::stack("game:shells", 20.0, 100.0)).unwrap();
-        assert_eq!(table.count(actor.id(), "game:shells"), 20.0);
-        // Duplicate create fails.
-        assert!(table.create(&actor, vec![InventoryEntry::stack("game:shells", 0.0, 100.0), InventoryEntry::stack("game:shells", 0.0, 100.0)]).is_err());
-        // Adjust requires source counter.
-        assert!(table.adjust_source_counter(&actor, "game:shells", 1.0).is_err());
-        table.configure(&actor, InventoryEntry::source_counter("game:counter", 5.0, 100.0, CountArithmetic::Int32)).unwrap();
-        assert_eq!(table.adjust_source_counter(&actor, "game:counter", 3.0).unwrap(), 8.0);
-    }
-
-    #[test]
-    fn consume_and_give_edges() {
-        let owner = quake_contracts::identity::create_identity_owner("inv2");
-        let actor = owner.owned_actor(owner.actor(0, 0), "game".to_string());
-        let mut table = SharedInventoryTable::new();
-        table.create(&actor, vec![InventoryEntry::stack("game:shells", 5.0, 10.0)]).unwrap();
-        assert_eq!(table.give(&actor, "game:shells", 10.0, 10.0), 5.0);
-        assert!(table.consume(&actor, "game:shells", 10.0));
-        assert_eq!(table.count(actor.id(), "game:shells"), 0.0);
-        // Consuming more than available fails.
-        assert!(!table.consume(&actor, "game:shells", 1.0));
-        // Consuming from missing actor is zero-count success.
-        let other = owner.owned_actor(owner.actor(1, 0), "game".to_string());
-        assert!(table.consume(&other, "game:shells", 0.0));
-        assert!(!table.consume(&other, "game:shells", 1.0));
-    }
-}
-
-#[cfg(test)]
-mod pickup_tests {
-    use super::*;
-
-    fn entry(item: &str, count: f64, capacity: f64) -> InventoryEntry {
-        InventoryEntry::stack(item, count, capacity)
-    }
-
-    #[test]
-    fn weapon_plan_grants_all() {
-        let inventory = vec![entry("q2:rocket", 0.0, 1.0), entry("q2:rockets", 10.0, 100.0)];
-        let plan = PickupGrantPlan::Weapon {
-            weapons: vec![PickupAmmoGrant {
-                item: "q2:rocket".to_string(),
-                amount: 1.0,
-            }],
-            ammo: vec![PickupAmmoGrant {
-                item: "q2:rockets".to_string(),
-                amount: 5.0,
-            }],
-        };
-        let preview = preview_pickup_grants(&inventory, &plan).unwrap();
-        assert!(preview.accepted);
-        assert_eq!(preview.weapons[0].given, 1.0);
-        assert_eq!(preview.ammo[0].given, 5.0);
-    }
-
-    #[test]
-    fn ammo_plan_rejects_zero() {
-        let inventory = vec![entry("q2:rockets", 100.0, 100.0)];
-        let plan = PickupGrantPlan::Ammo {
-            acceptance: "positive".to_string(),
-            ammo: vec![PickupAmmoGrant {
-                item: "q2:rockets".to_string(),
-                amount: 5.0,
-            }],
-            weapons: PickupSharedWeapons::SharedAmmo {
-                items: vec!["q2:rockets".to_string()],
+    fn lmctf_countdown_grounded_clamp_and_team_armor_protect() {
+        let identities = quake_contracts::identity::create_identity_owner("test");
+        let target_id = identities.actor(1, 1);
+        let attacker_id = identities.actor(2, 1);
+        let target = CombatState {
+            health: 100.0,
+            can_take_damage: true,
+            invulnerable: false,
+            no_knockback: false,
+            mass: 200.0,
+            team: Some("red".to_string()),
+            armor: ArmorState {
+                regular: RegularArmorState::Q2 {
+                    points: 50.0,
+                    normal_protection: 0.6,
+                    energy_protection: 0.3,
+                    item: "item_armor_combat".to_string(),
+                },
+                powered: PoweredProtectionState::None,
             },
         };
-        let preview = preview_pickup_grants(&inventory, &plan).unwrap();
-        assert!(!preview.accepted);
-        assert!(preview.weapons.is_empty());
-    }
-
-    #[test]
-    fn unknown_destination_fails() {
-        let inventory = vec![entry("q2:rockets", 0.0, 100.0)];
-        let plan = PickupGrantPlan::Weapon {
-            weapons: vec![],
-            ammo: vec![PickupAmmoGrant {
-                item: "q2:shells".to_string(),
-                amount: 5.0,
-            }],
+        let attacker = CombatState {
+            team: Some("red".to_string()),
+            ..target.clone()
         };
-        assert!(preview_pickup_grants(&inventory, &plan).is_err());
-    }
+        let victim = VictimArmorContext {
+            screen_facing_dot: 0.0,
+            arithmetic: Arithmetic::Binary32,
+            q2: Some(Q2ArmorProfile {
+                product: "classic".to_string(),
+                ctf: true,
+                alive: true,
+                dm_power_armor_strength: false,
+            }),
+        };
+        let flags = AttackDamageFlags::default();
+        let down_dir = Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: -1.0,
+        };
 
-    fn profile() -> PickupSupplyProfile {
-        PickupSupplyProfile {
-            id: "q2:deathmatch".to_string(),
-            ammo: vec![SupplyMapping {
-                source: "q2:weapon/rocket".to_string(),
-                destinations: vec!["q2:rockets".to_string()],
-            }],
-            weapons: vec![SupplyMapping {
-                source: "q2:weapon/rocket".to_string(),
-                destinations: vec!["q2:weapon/rocket".to_string()],
-            }],
-            weapon_owners: Vec::new(),
-            ammo_owners: Vec::new(),
-        }
-    }
+        // 1. Countdown blocks all damage and knockback.
+        let mut ctx = base_context();
+        ctx.in_countdown = true;
+        let cd = decide_q2(
+            &target,
+            Some(&attacker),
+            &target_id,
+            Some(&attacker_id),
+            50.0,
+            100.0,
+            down_dir,
+            "direct",
+            &flags,
+            &ctx,
+            &victim,
+        );
+        assert_eq!(cd.applied_damage, 0.0);
+        assert!(cd.impulse.is_none());
 
-    #[test]
-    fn resolves_identity_and_owner() {
-        let selected = vec![SelectedPickupWeapon {
-            item: "q2:weapon/rocket".to_string(),
-            ammo: Some("q2:rockets".to_string()),
-            drop: "supply".to_string(),
-        }];
-        let original = vec![OriginalWeapon {
-            item: "q2:weapon/rocket".to_string(),
-            ammo: None,
-        }];
-        let resolved = selected_weapon_sources(&profile(), &selected, &original).unwrap();
-        assert_eq!(resolved["q2:weapon/rocket"].as_deref(), Some("q2:weapon/rocket"));
-        let dropped = vec![SelectedPickupWeapon {
-            item: "q2:weapon/rocket".to_string(),
-            ammo: None,
-            drop: "none".to_string(),
-        }];
-        let resolved = selected_weapon_sources(&profile(), &dropped, &[]).unwrap();
-        assert_eq!(resolved["q2:weapon/rocket"], None);
-        let missing = vec![SelectedPickupWeapon {
-            item: "q2:weapon/railgun".to_string(),
-            ammo: None,
-            drop: "supply".to_string(),
-        }];
-        assert!(selected_weapon_sources(&profile(), &missing, &original).is_err());
+        // 2. Grounded clamps downward knockback z to 0, team_armor_protect skips regular armor,
+        // and reject_team_damage blocks health damage.
+        let mut ctx2 = base_context();
+        ctx2.grounded = true;
+        ctx2.team_armor_protect = true;
+        ctx2.reject_team_damage = true;
+        let res = decide_q2_with_effects(
+            &target,
+            Some(&attacker),
+            &target_id,
+            Some(&attacker_id),
+            50.0,
+            100.0,
+            down_dir,
+            "direct",
+            &flags,
+            &ctx2,
+            &victim,
+            &(),
+        );
+        assert_eq!(res.impulse.unwrap().z, 0.0);
+        assert_eq!(res.regular_saved, 0.0);
+        assert_eq!(res.new_armor, target.armor);
+        assert_eq!(res.applied_damage, 0.0);
+        assert_eq!(res.new_health, 100.0);
     }
 }

@@ -45,7 +45,9 @@ use quake_world::authority::{apply_damage, DamageRequest};
 use quake_world::collision::{
     hull_point_contents, trace_hull, trace_point, Q1ClipChild, Q1ClipNode, Q1Hull, TraceResult,
 };
-use quake_world::gameplay::{ArmorState, Arithmetic, CombatState, RegularArmorState, VictimArmorContext};
+use quake_world::gameplay::{
+    Arithmetic, ArmorState, CombatState, RegularArmorState, VictimArmorContext,
+};
 use quake_world::{BodyState, BodyTable};
 
 /// Provider label baked into the owned actors minted by this host.
@@ -60,7 +62,10 @@ fn from_vec3(value: Vec3) -> [f64; 3] {
 }
 
 fn bounds_from_parts(min: [f64; 3], max: [f64; 3]) -> Bounds {
-    Bounds { min: to_vec3(min), max: to_vec3(max) }
+    Bounds {
+        min: to_vec3(min),
+        max: to_vec3(max),
+    }
 }
 
 /// World-model player hull from a decoded [`quake_formats::q1_bsp::Q1Map`]:
@@ -93,23 +98,48 @@ pub fn q1_hull_from_map(map: &quake_formats::q1_bsp::Q1Map) -> Option<Q1Hull> {
                     }
                 })
                 .collect();
-            Q1ClipNode { plane: node.plane, children: [children[0], children[1]] }
+            Q1ClipNode {
+                plane: node.plane,
+                children: [children[0], children[1]],
+            }
         })
         .collect();
     let planes = map
         .planes
         .iter()
         .map(|plane| quake_contracts::math::Plane {
-            normal: vec3(plane.plane.normal.x, plane.plane.normal.y, plane.plane.normal.z),
+            normal: vec3(
+                plane.plane.normal.x,
+                plane.plane.normal.y,
+                plane.plane.normal.z,
+            ),
             distance: plane.plane.distance,
         })
         .collect();
     let clip_bounds = Bounds {
-        min: to_vec3([world.bounds.min.x as f64, world.bounds.min.y as f64, world.bounds.min.z as f64]),
-        max: to_vec3([world.bounds.max.x as f64, world.bounds.max.y as f64, world.bounds.max.z as f64]),
+        min: to_vec3([
+            world.bounds.min.x as f64,
+            world.bounds.min.y as f64,
+            world.bounds.min.z as f64,
+        ]),
+        max: to_vec3([
+            world.bounds.max.x as f64,
+            world.bounds.max.y as f64,
+            world.bounds.max.z as f64,
+        ]),
     };
-    let last = if map.clipnodes.is_empty() { 0 } else { map.clipnodes.len() as i32 - 1 };
-    Some(Q1Hull { planes, clipnodes, first_clipnode: first, last_clipnode: last, clip_bounds })
+    let last = if map.clipnodes.is_empty() {
+        0
+    } else {
+        map.clipnodes.len() as i32 - 1
+    };
+    Some(Q1Hull {
+        planes,
+        clipnodes,
+        first_clipnode: first,
+        last_clipnode: last,
+        clip_bounds,
+    })
 }
 
 /// Decode a Q1 BSP and build its world-model hull.
@@ -127,8 +157,16 @@ pub fn q1_model_bounds(map: &quake_formats::q1_bsp::Q1Map) -> Vec<([f64; 3], [f6
         .iter()
         .map(|model| {
             (
-                [model.bounds.min.x as f64, model.bounds.min.y as f64, model.bounds.min.z as f64],
-                [model.bounds.max.x as f64, model.bounds.max.y as f64, model.bounds.max.z as f64],
+                [
+                    model.bounds.min.x as f64,
+                    model.bounds.min.y as f64,
+                    model.bounds.min.z as f64,
+                ],
+                [
+                    model.bounds.max.x as f64,
+                    model.bounds.max.y as f64,
+                    model.bounds.max.z as f64,
+                ],
             )
         })
         .collect()
@@ -218,7 +256,11 @@ impl Q1WorldHost {
     /// same stream shape as `MockQ1Host`).
     pub fn new(seed: u64) -> Q1WorldHost {
         Q1WorldHost {
-            rng: Mutex::new(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }),
+            rng: Mutex::new(if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            }),
             hull: Mutex::new(None),
             owner: create_identity_owner(Q1_WORLD_PROVIDER),
             bodies: Mutex::new(BodySync {
@@ -265,17 +307,30 @@ impl Q1WorldHost {
     /// BSPTree point contents via [`hull_point_contents`].
     /// `None` without a hull (callers fail closed, never synthetic).
     pub fn contents(&self, point: [f64; 3]) -> Option<i32> {
-        self.hull.lock().unwrap().as_ref().map(|hull| hull_point_contents(hull, to_vec3(point)))
+        self.hull
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|hull| hull_point_contents(hull, to_vec3(point)))
     }
 
     /// Point trace against the installed hull ([`trace_point`]).
     /// `None` without a hull.
     pub fn trace_point(&self, start: [f64; 3], end: [f64; 3]) -> Option<TraceResult> {
-        self.hull.lock().unwrap().as_ref().map(|hull| trace_point(hull, to_vec3(start), to_vec3(end)))
+        self.hull
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|hull| trace_point(hull, to_vec3(start), to_vec3(end)))
     }
 
     /// Swept hull-box trace ([`trace_hull`]). `None` without a hull.
-    pub fn trace_hull(&self, start: [f64; 3], end: [f64; 3], bounds: Bounds) -> Option<TraceResult> {
+    pub fn trace_hull(
+        &self,
+        start: [f64; 3],
+        end: [f64; 3],
+        bounds: Bounds,
+    ) -> Option<TraceResult> {
         self.hull
             .lock()
             .unwrap()
@@ -306,7 +361,9 @@ impl Q1WorldHost {
         let mut sync = self.bodies.lock().unwrap();
         if !sync.ids.contains_key(&token) {
             let id = self.owner.actor(token as u32, 0);
-            let owned = self.owner.owned_actor(id.clone(), Q1_WORLD_PROVIDER.to_string());
+            let owned = self
+                .owner
+                .owned_actor(id.clone(), Q1_WORLD_PROVIDER.to_string());
             sync.owned.insert(token, owned);
             sync.ids.insert(token, id);
         }
@@ -350,7 +407,10 @@ impl Q1WorldHost {
     /// Register every actor the services module has spawned, in slot
     /// order. Call after `Q1Foundation::spawn_map` (and whenever actors
     /// appear/move authoritatively in bulk).
-    pub fn sync_from_services(&self, services: &quake_content::q1_entity_services::Q1EntityServices) {
+    pub fn sync_from_services(
+        &self,
+        services: &quake_content::q1_entity_services::Q1EntityServices,
+    ) {
         let mut actors = services.entities.clone();
         actors.sort_by_key(|actor| actor.slot);
         for actor in &actors {
@@ -412,19 +472,26 @@ impl Q1WorldHost {
 
     pub fn set_health(&self, token: u64, health: f64) {
         let mut sync = self.bodies.lock().unwrap();
-        sync.combat.entry(token).or_insert(CombatState {
-            health: 0.0,
-            armor: ArmorState::none(),
-            mass: 100.0,
-            can_take_damage: true,
-            invulnerable: false,
-            team: None,
-            no_knockback: false,
-        }).health = health as f32;
+        sync.combat
+            .entry(token)
+            .or_insert(CombatState {
+                health: 0.0,
+                armor: ArmorState::none(),
+                mass: 100.0,
+                can_take_damage: true,
+                invulnerable: false,
+                team: None,
+                no_knockback: false,
+            })
+            .health = health as f32;
     }
 
     pub fn set_classname(&self, token: u64, classname: &str) {
-        self.bodies.lock().unwrap().classnames.insert(token, classname.to_string());
+        self.bodies
+            .lock()
+            .unwrap()
+            .classnames
+            .insert(token, classname.to_string());
     }
 
     pub fn events(&self) -> Vec<Q1HostEvent> {
@@ -465,7 +532,11 @@ impl Q1FoundationHost for Q1WorldHost {
         let Some(hull) = guard.as_ref() else {
             return Err("Q1 barrel drop requires a world host".to_string());
         };
-        let hit = trace_point(hull, to_vec3(from), to_vec3([from[0], from[1], from[2] - 4096.0]));
+        let hit = trace_point(
+            hull,
+            to_vec3(from),
+            to_vec3([from[0], from[1], from[2] - 4096.0]),
+        );
         if hit.fraction < 1.0 && !hit.startsolid {
             Ok(from_vec3(hit.endpos))
         } else {
@@ -487,7 +558,9 @@ impl Q1FoundationHost for Q1WorldHost {
             Some(id) => id.clone(),
             None => {
                 let id = self.owner.actor(token as u32, 0);
-                let owned = self.owner.owned_actor(id.clone(), Q1_WORLD_PROVIDER.to_string());
+                let owned = self
+                    .owner
+                    .owned_actor(id.clone(), Q1_WORLD_PROVIDER.to_string());
                 sync.owned.insert(token, owned);
                 sync.ids.insert(token, id.clone());
                 id
@@ -513,11 +586,23 @@ impl Q1FoundationHost for Q1WorldHost {
     }
 
     fn classname_of(&self, token: u64) -> String {
-        self.bodies.lock().unwrap().classnames.get(&token).cloned().unwrap_or_default()
+        self.bodies
+            .lock()
+            .unwrap()
+            .classnames
+            .get(&token)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn health_of(&self, token: u64) -> f64 {
-        self.bodies.lock().unwrap().combat.get(&token).map(|s| s.health as f64).unwrap_or(0.0)
+        self.bodies
+            .lock()
+            .unwrap()
+            .combat
+            .get(&token)
+            .map(|s| s.health as f64)
+            .unwrap_or(0.0)
     }
 
     fn damage(
@@ -528,27 +613,39 @@ impl Q1FoundationHost for Q1WorldHost {
         amount: f64,
         death_type: &str,
     ) -> Result<(), String> {
-        self.damage_log.lock().unwrap().push((target, inflictor, attacker, amount, death_type.to_string()));
+        self.damage_log.lock().unwrap().push((
+            target,
+            inflictor,
+            attacker,
+            amount,
+            death_type.to_string(),
+        ));
         let mut sync = self.bodies.lock().unwrap();
         let target_id = match sync.ids.get(&target) {
             Some(id) => id.clone(),
             None => {
                 let id = self.owner.actor(target as u32, 0);
-                let owned = self.owner.owned_actor(id.clone(), Q1_WORLD_PROVIDER.to_string());
+                let owned = self
+                    .owner
+                    .owned_actor(id.clone(), Q1_WORLD_PROVIDER.to_string());
                 sync.owned.insert(target, owned);
                 sync.ids.insert(target, id.clone());
                 id
             }
         };
-        let state = sync.combat.entry(target).or_insert(CombatState {
-            health: 100.0,
-            armor: ArmorState::none(),
-            mass: 100.0,
-            can_take_damage: true,
-            invulnerable: false,
-            team: None,
-            no_knockback: false,
-        }).clone();
+        let state = sync
+            .combat
+            .entry(target)
+            .or_insert(CombatState {
+                health: 100.0,
+                armor: ArmorState::none(),
+                mass: 100.0,
+                can_take_damage: true,
+                invulnerable: false,
+                team: None,
+                no_knockback: false,
+            })
+            .clone();
         let mut direction = vec3(0.0, 0.0, 0.0);
         if let Some(id) = sync.ids.get(&inflictor).cloned() {
             if let Some(inflictor_body) = sync.table.read(&id) {
@@ -564,7 +661,11 @@ impl Q1FoundationHost for Q1WorldHost {
                 }
             }
         }
-        let point = sync.table.read(&target_id).map(|b| b.origin).unwrap_or(direction);
+        let point = sync
+            .table
+            .read(&target_id)
+            .map(|b| b.origin)
+            .unwrap_or(direction);
         let request = DamageRequest {
             target: target_id.clone(),
             amount: amount as f32,
@@ -574,9 +675,17 @@ impl Q1FoundationHost for Q1WorldHost {
             normal: vec3(0.0, 0.0, 1.0),
         };
         let flags = quake_world::gameplay::ArmorDamageFlags::default();
-        let context = VictimArmorContext { screen_facing_dot: 1.0, arithmetic: Arithmetic::Binary32, q2: None };
+        let context = VictimArmorContext {
+            screen_facing_dot: 1.0,
+            arithmetic: Arithmetic::Binary32,
+            q2: None,
+        };
         match apply_damage(Some(&state), &target_id, &request, &flags, &context) {
-            quake_world::authority::DamageOutcome::Committed { new_health, new_armor, .. } => {
+            quake_world::authority::DamageOutcome::Committed {
+                new_health,
+                new_armor,
+                ..
+            } => {
                 let entry = sync.combat.get_mut(&target).unwrap();
                 entry.health = new_health;
                 entry.armor = new_armor;
@@ -597,4 +706,3 @@ impl Q1FoundationHost for Q1WorldHost {
         Ok(())
     }
 }
-

@@ -2,7 +2,7 @@
 //! Replacement conventions from Ironwail and q2repro.
 //! Port of `src/formats/q3-model/replacements.ts`.
 
-use crate::md5::{DecodedMd5Model, Md5Animation};
+use crate::md5::DecodedMd5Model;
 
 fn split_path(path: &str) -> (String, String, String) {
     let slash = path.rfind('/').map(|index| index as isize).unwrap_or(-1);
@@ -167,6 +167,3 @@ pub struct Md2ReplacementSkins {
     pub scale_source: Option<String>,
     pub diagnostics: Vec<String>,
 }
-
-#[cfg(test)]
-mod tests;

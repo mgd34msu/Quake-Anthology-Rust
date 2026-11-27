@@ -31,7 +31,9 @@
 use quake_content::q3_refdef::RDF_NOWORLDMODEL;
 use quake_contracts::identity::{ActorId, SeatId};
 use quake_contracts::math::{Axis, Vec3, Vec4};
-use quake_contracts::render::{Rect, RenderClear, RenderCommand, RenderTarget, SceneCamera, TextureRect};
+use quake_contracts::render::{
+    Rect, RenderClear, RenderCommand, RenderTarget, SceneCamera, TextureRect,
+};
 use quake_contracts::time::SourceTime;
 use quake_core::draw_2d::{clip_picture, CoordinateSpace, RectF, UvRect};
 
@@ -66,7 +68,11 @@ pub enum OverlaySubmission {
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverlayOp {
     /// Framebuffer command pass-through.
-    Command { kind: String, rect: RectF, uv: UvRect },
+    Command {
+        kind: String,
+        rect: RectF,
+        uv: UvRect,
+    },
     /// Text draw view for a seat.
     Text { seat_index: u32 },
     /// Scene draw view with the clipped camera viewport.
@@ -169,7 +175,9 @@ pub fn draw_q3_overlay(
                     }
                 }
             }
-            OverlaySubmission::Text { seat_index: text_seat } => {
+            OverlaySubmission::Text {
+                seat_index: text_seat,
+            } => {
                 if *text_seat != seat_index {
                     return Err("Source HUD text belongs to another seat".to_string());
                 }
@@ -183,7 +191,9 @@ pub fn draw_q3_overlay(
                 camera,
             } => {
                 if (*render_flags as u32 & RDF_NOWORLDMODEL) == 0 || *scene_seat != seat_index {
-                    return Err("Source HUD cannot replace a world view or another seat".to_string());
+                    return Err(
+                        "Source HUD cannot replace a world view or another seat".to_string()
+                    );
                 }
                 let Some(clipped) = clipped_camera(camera, viewport) else {
                     continue;
@@ -327,7 +337,9 @@ pub fn cap_q3_lights(lights: &[Q3OverlayLight]) -> Vec<Q3OverlayLight> {
 /// `RendererImage` the host resolves for the stretched picture.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q3OverlayCommandLive {
-    SetColor { color: Vec4 },
+    SetColor {
+        color: Vec4,
+    },
     StretchPic {
         rect: Rect,
         uv: TextureRect,
@@ -378,8 +390,7 @@ pub fn clip_overlay_picture(
     uv: &TextureRect,
     viewport: &Rect,
 ) -> Option<(Rect, TextureRect)> {
-    let (clipped_rect, clipped_uv) =
-        clip_picture(&rect_f(rect), &uv_rect(uv), &rect_f(viewport))?;
+    let (clipped_rect, clipped_uv) = clip_picture(&rect_f(rect), &uv_rect(uv), &rect_f(viewport))?;
     Some((rect_from_f(clipped_rect), texture_rect(clipped_uv)))
 }
 
@@ -523,9 +534,7 @@ pub fn draw_q3_overlay_live(
                 uv,
                 image,
             }) => {
-                if let Some((clipped_rect, clipped_uv)) =
-                    clip_overlay_picture(rect, uv, viewport)
-                {
+                if let Some((clipped_rect, clipped_uv)) = clip_overlay_picture(rect, uv, viewport) {
                     ops.push(Q3OverlayOpLive::Command(Q3OverlayCommandLive::StretchPic {
                         rect: clipped_rect,
                         uv: clipped_uv,
@@ -549,11 +558,9 @@ pub fn draw_q3_overlay_live(
                 });
             }
             Q3OverlaySubmissionLive::Scene(scene) => {
-                if (scene.render_flags as u32 & RDF_NOWORLDMODEL) == 0
-                    || !scene.seat.equals(seat)
-                {
+                if (scene.render_flags as u32 & RDF_NOWORLDMODEL) == 0 || !scene.seat.equals(seat) {
                     return Err(
-                        "Source HUD cannot replace a world view or another seat".to_string(),
+                        "Source HUD cannot replace a world view or another seat".to_string()
                     );
                 }
                 let Some(clipped) = clipped_camera(&scene.camera, viewport) else {
@@ -790,10 +797,12 @@ pub enum Q3ClientSoundRoute {
 /// Route for a `Q3ClientSound` method name; `None` names no method.
 pub fn client_sound_route(method: &str) -> Option<Q3ClientSoundRoute> {
     match method {
-        "startSound" | "startSourceSound" | "startLocalSound" | "addLoopSound"
-        | "updateSoundPosition" | "stopLoopingSound" => {
-            Some(Q3ClientSoundRoute::PresentationAudio)
-        }
+        "startSound"
+        | "startSourceSound"
+        | "startLocalSound"
+        | "addLoopSound"
+        | "updateSoundPosition"
+        | "stopLoopingSound" => Some(Q3ClientSoundRoute::PresentationAudio),
         "clearLoopingSounds" => Some(Q3ClientSoundRoute::OutputAudio),
         "setListener" => Some(Q3ClientSoundRoute::OutputListener),
         "startBackgroundTrack" => Some(Q3ClientSoundRoute::Music),

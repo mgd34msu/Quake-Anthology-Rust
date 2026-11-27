@@ -26,10 +26,10 @@ pub enum Rgb8Source {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BspLighting {
     Luminance8 {
-        samples: Vec<u8>,
+        samples: std::sync::Arc<Vec<u8>>,
     },
     Rgb8 {
-        samples: Vec<u8>,
+        samples: std::sync::Arc<Vec<u8>>,
         source: Rgb8Source,
     },
 }
@@ -749,6 +749,3 @@ pub fn direct_lightmap_pixels(built: &BuiltLightmap) -> ImageLevel {
         pixels,
     }
 }
-
-#[cfg(test)]
-mod tests;

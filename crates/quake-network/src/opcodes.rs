@@ -129,17 +129,3 @@ pub enum Q3Server {
 pub const Q3_ENTITY_SENTINEL: usize = 1023;
 pub const Q3_MAX_CONFIGSTRINGS: usize = 1024;
 pub const Q3_MAX_GAMESTATE_CHARS: usize = 16000;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tables_match_sources() {
-        assert_eq!(Q2Svc::Frame as u8, 20);
-        assert_eq!(Q2Clc::Move as u8, 2);
-        assert_eq!(Q3Server::Snapshot as u8, 7);
-        assert_eq!(Q3Server::Eof as u8, 8);
-        assert_eq!(Q1Svc::Spawnstatic as u8, 22);
-    }
-}

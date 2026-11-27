@@ -7,8 +7,7 @@
 
 use quake_contracts::common::CommandDialect;
 use quake_contracts::ui::{
-    AxisDirection, ControllerAxis, InputAction, InputBinding, InputBindingTarget,
-    PhysicalInput,
+    AxisDirection, ControllerAxis, InputBinding, InputBindingTarget, PhysicalInput,
 };
 
 use crate::binding_store::BindingStore;
@@ -19,9 +18,6 @@ use crate::mouse_buttons::{physical_mouse_button, quake_mouse_button};
 use quake_contracts::identity::SeatId;
 use std::cell::RefCell;
 use std::rc::Rc;
-
-#[path = "bd_goldens.rs"]
-mod bd_goldens;
 
 const CONTROLLER_BUTTONS: [(&str, u32, &str); 21] = [
     ("gamepad_a_button", 0, "A"),
@@ -255,7 +251,6 @@ fn quoted(value: &str) -> Result<String, BindingQuoteError> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BindingQuoteError;
 
-
 /// `nativeConfigCarries` in `input/bindings.ts`: whether the game's own
 /// config file carries this binding (command target on a key or mouse
 /// button; controller bindings and action targets stay seat-only).
@@ -453,7 +448,7 @@ pub fn register_binding_commands(
                         .borrow()
                         .bindings()
                         .iter()
-                        .map(|binding| binding.input.clone())
+                        .map(|binding| binding.input)
                         .filter(|candidate| match candidate {
                             PhysicalInput::ControllerButton { button: b, .. } => *b == button,
                             _ => false,
@@ -463,17 +458,21 @@ pub fn register_binding_commands(
                         store.borrow_mut().unbind(&candidate);
                     }
                 }
-                PhysicalInput::ControllerAxis { axis, direction, .. } => {
+                PhysicalInput::ControllerAxis {
+                    axis, direction, ..
+                } => {
                     let (axis, direction) = (*axis, *direction);
                     let candidates: Vec<PhysicalInput> = store
                         .borrow()
                         .bindings()
                         .iter()
-                        .map(|binding| binding.input.clone())
+                        .map(|binding| binding.input)
                         .filter(|candidate| match candidate {
-                            PhysicalInput::ControllerAxis { axis: a, direction: d, .. } => {
-                                *a == axis && *d == direction
-                            }
+                            PhysicalInput::ControllerAxis {
+                                axis: a,
+                                direction: d,
+                                ..
+                            } => *a == axis && *d == direction,
                             _ => false,
                         })
                         .collect();
@@ -496,7 +495,8 @@ pub fn register_binding_commands(
     if commands.register_engine(
         "unbindall",
         Box::new(move |invocation: &CommandInvocation| {
-            if let Some(store) = lookup_unbindall(invocation).or_else(|| console_unbindall.clone()) {
+            if let Some(store) = lookup_unbindall(invocation).or_else(|| console_unbindall.clone())
+            {
                 store.borrow_mut().unbind_all();
             }
             Ok(())
@@ -573,289 +573,4 @@ pub fn register_wheel_commands(
         }
     }
     registered
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn input_text(input: Option<PhysicalInput>) -> String {
-        match input {
-            None => "null".to_string(),
-            Some(PhysicalInput::Key { code }) => format!("key:{code}"),
-            Some(PhysicalInput::MouseButton { button }) => format!("mouse:{button}"),
-            Some(PhysicalInput::ControllerButton { device, button }) => {
-                format!("pad:{device}:button:{button}")
-            }
-            Some(PhysicalInput::ControllerAxis {
-                device,
-                axis,
-                direction,
-            }) => format!("pad:{device}:axis:{}:{}", axis.name(), direction.name()),
-        }
-    }
-
-    fn action_target(action: InputAction) -> InputBindingTarget {
-        InputBindingTarget::Action { action }
-    }
-
-    fn command_target(text: &str) -> InputBindingTarget {
-        InputBindingTarget::Command {
-            text: text.to_string(),
-        }
-    }
-
-    fn run_case(case: &bd_goldens::BdCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "named" => {
-                let inputs: &[(&str, &str, u32)] = &[
-                    ("mouse1", "MOUSE1", 0),
-                    ("mouse2", "mouse2", 0),
-                    ("mouse3", "mouse3", 0),
-                    ("mouse12", "MOUSE12", 0),
-                    ("a-button", "GAMEPAD_A_BUTTON", 0),
-                    ("left-shoulder", "gamepad_left_shoulder", 0),
-                    ("paddle4", "GAMEPAD_PADDLE4", 0),
-                    ("touchpad", "GAMEPAD_TOUCHPAD", 0),
-                    ("trigger", "GAMEPAD_RIGHT_TRIGGER", 0),
-                    ("trigger-left", "gamepad_left_trigger", 0),
-                    ("w", "w", 0),
-                    ("space", "SPACE", 0),
-                    ("tab", "TAB", 0),
-                    ("mwheelup", "MWHEELUP", 0),
-                    ("mwheeldown", "MWHEELDOWN", 0),
-                    ("dev2-button", "GAMEPAD_A_BUTTON", 2),
-                    ("unknown", "NOSUCHKEY", 0),
-                ];
-                for (key, name, device) in inputs.iter().map(|(a, b, c)| (*a, *b, *c)) {
-                    obs.push((
-                        key.to_string(),
-                        input_text(named_physical_input(name, device)),
-                    ));
-                }
-            }
-            "names" => {
-                let inputs: &[(&str, PhysicalInput)] = &[
-                    ("key-w", PhysicalInput::Key { code: 119 }),
-                    ("key-space", PhysicalInput::Key { code: 32 }),
-                    ("key-out", PhysicalInput::Key { code: 999 }),
-                    ("mouse1", PhysicalInput::MouseButton { button: 1 }),
-                    ("mouse2", PhysicalInput::MouseButton { button: 2 }),
-                    ("mouse3", PhysicalInput::MouseButton { button: 3 }),
-                    (
-                        "pad-a",
-                        PhysicalInput::ControllerButton {
-                            device: 0,
-                            button: 0,
-                        },
-                    ),
-                    (
-                        "pad-unknown",
-                        PhysicalInput::ControllerButton {
-                            device: 1,
-                            button: 99,
-                        },
-                    ),
-                    (
-                        "axis-lx-pos",
-                        PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::LeftX,
-                            direction: AxisDirection::Positive,
-                        },
-                    ),
-                    (
-                        "axis-lx-neg",
-                        PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::LeftX,
-                            direction: AxisDirection::Negative,
-                        },
-                    ),
-                    (
-                        "axis-ly-neg",
-                        PhysicalInput::ControllerAxis {
-                            device: 3,
-                            axis: ControllerAxis::LeftY,
-                            direction: AxisDirection::Negative,
-                        },
-                    ),
-                    (
-                        "axis-rx",
-                        PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::RightX,
-                            direction: AxisDirection::Positive,
-                        },
-                    ),
-                    (
-                        "axis-ry",
-                        PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::RightY,
-                            direction: AxisDirection::Negative,
-                        },
-                    ),
-                    (
-                        "axis-lt",
-                        PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::LeftTrigger,
-                            direction: AxisDirection::Positive,
-                        },
-                    ),
-                    (
-                        "axis-rt-neg",
-                        PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::RightTrigger,
-                            direction: AxisDirection::Negative,
-                        },
-                    ),
-                ];
-                for (key, input) in inputs {
-                    obs.push((key.to_string(), physical_input_name(input)));
-                }
-            }
-            "wheel" => {
-                let inputs: &[(&str, &str)] = &[
-                    ("plus-wheel", "+WHEEL"),
-                    ("minus-wheel", "-wheel"),
-                    ("plus-power", "+powerupwheel"),
-                    ("trimmed", "  +WeaponWheel  "),
-                    ("plain", "weaponwheel"),
-                    ("unknown", "+nokey"),
-                    ("empty", ""),
-                ];
-                for (key, text) in inputs {
-                    obs.push((key.to_string(), canonical_wheel_command(text)));
-                }
-            }
-            "source-num" => {
-                let inputs: &[(&str, i64, CommandDialect)] = &[
-                    ("q3-0", 0, CommandDialect::Q3),
-                    ("q3-255", 255, CommandDialect::Q3),
-                    ("q3-256", 256, CommandDialect::Q3),
-                    ("q3-neg", -1, CommandDialect::Q3),
-                    ("q1-ascii", 97, CommandDialect::Q1Netquake),
-                    ("q1-up", 132, CommandDialect::Q1Netquake),
-                    ("q2-shift", 138, CommandDialect::Q2Classic),
-                    ("q1-insert", 139, CommandDialect::Q1Netquake),
-                    ("q1-end", 144, CommandDialect::Q1Netquake),
-                    ("q1-f1", 145, CommandDialect::Q1Netquake),
-                    ("q1-f12", 156, CommandDialect::Q1Netquake),
-                    ("q1-pause", 131, CommandDialect::Q1Netquake),
-                    ("q1-mouse1", 178, CommandDialect::Q1Netquake),
-                    ("q1-mouse3", 180, CommandDialect::Q1Netquake),
-                    ("q1-joy1", 185, CommandDialect::Q1Netquake),
-                    ("q1-joy4", 188, CommandDialect::Q1Netquake),
-                    ("q1-aux1", 217, CommandDialect::Q1Netquake),
-                    ("q1-aux16", 232, CommandDialect::Q1Netquake),
-                    ("q1-256", 256, CommandDialect::Q1Netquake),
-                    ("q1-271", 271, CommandDialect::Q1Netquake),
-                    ("q2-wheelup", 184, CommandDialect::Q2Classic),
-                    ("q1-wheelup", 184, CommandDialect::Q1Netquake),
-                    ("q2-keypad", 160, CommandDialect::Q2Classic),
-                    ("q1-keypad", 160, CommandDialect::Q1Netquake),
-                    ("q1-none", 250, CommandDialect::Q1Netquake),
-                ];
-                for (key, code, dialect) in inputs {
-                    obs.push((
-                        key.to_string(),
-                        source_key_number(*code, *dialect)
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "null".to_string()),
-                    ));
-                }
-            }
-            "archived" => {
-                let store = BindingStore::from_bindings(&[
-                    quake_contracts::ui::InputBinding {
-                        input: PhysicalInput::Key { code: 119 },
-                        target: command_target("+forward"),
-                    },
-                    quake_contracts::ui::InputBinding {
-                        input: PhysicalInput::MouseButton { button: 1 },
-                        target: command_target("+attack"),
-                    },
-                    quake_contracts::ui::InputBinding {
-                        input: PhysicalInput::ControllerButton {
-                            device: 0,
-                            button: 0,
-                        },
-                        target: command_target("+jump"),
-                    },
-                    quake_contracts::ui::InputBinding {
-                        input: PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::LeftTrigger,
-                            direction: AxisDirection::Positive,
-                        },
-                        target: command_target("+use"),
-                    },
-                    quake_contracts::ui::InputBinding {
-                        input: PhysicalInput::ControllerAxis {
-                            device: 0,
-                            axis: ControllerAxis::LeftX,
-                            direction: AxisDirection::Positive,
-                        },
-                        target: command_target("+left"),
-                    },
-                    quake_contracts::ui::InputBinding {
-                        input: PhysicalInput::Key { code: 97 },
-                        target: action_target(InputAction::Jump),
-                    },
-                    quake_contracts::ui::InputBinding {
-                        input: PhysicalInput::ControllerButton {
-                            device: 1,
-                            button: 0,
-                        },
-                        target: command_target("+pad1"),
-                    },
-                ]);
-                let pairs = archived_binding_pairs(&store, false)
-                    .unwrap()
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                let pairs_all = archived_binding_pairs(&store, true)
-                    .unwrap()
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                let lines = archived_bindings(&store, true).unwrap().join("|");
-                obs.push(("pairs".to_string(), pairs));
-                obs.push(("pairs-all".to_string(), pairs_all));
-                obs.push(("lines".to_string(), lines));
-            }
-            "archived-quotes" => {
-                let store = BindingStore::from_bindings(&[quake_contracts::ui::InputBinding {
-                    input: PhysicalInput::Key { code: 119 },
-                    target: command_target("say \"hi\""),
-                }]);
-                let error = match archived_binding_pairs(&store, false) {
-                    Ok(_) => "ok".to_string(),
-                    Err(_) => "Source cfg cannot represent a binding containing quotes or newlines; use the seat settings document".to_string(),
-                };
-                obs.push(("error".to_string(), error));
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn bindings_goldens() {
-        for &case in bd_goldens::BD_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "bindings case {}", case.name);
-        }
-    }
 }

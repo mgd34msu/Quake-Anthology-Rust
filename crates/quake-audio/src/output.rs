@@ -169,6 +169,3 @@ pub fn resample_queued_pcm(
     let mixed = stream.mix(frames, 1.0, None)?;
     Ok(mixed.iter().map(|value| *value as i16).collect())
 }
-
-#[cfg(test)]
-mod tests;

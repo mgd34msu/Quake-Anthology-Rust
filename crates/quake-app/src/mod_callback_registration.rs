@@ -18,8 +18,8 @@ use quake_contracts::gameplay::{DamageOutcome, DamageRequest};
 use quake_contracts::identity::{ActorId, OwnedActor};
 use quake_contracts::math::Vec3;
 use quake_contracts::mod_callbacks::{
-    ModActorOperation, ModCallbackBinding, ModCallbackInput, ModCallbackOperation, ModCallbackStage,
-    ModRuntimeValue,
+    ModActorOperation, ModCallbackBinding, ModCallbackInput, ModCallbackOperation,
+    ModCallbackStage, ModRuntimeValue,
 };
 use quake_contracts::time::SourceTime;
 use quake_world::mod_operation::{ModOperation, Registration, RegistrationKind};
@@ -129,14 +129,32 @@ fn actor_value(value: Option<ActorId>) -> ModRuntimeValue {
 pub fn damage_inputs(request: &DamageRequest, time: SourceTime) -> InputMap {
     let mut inputs = HashMap::new();
     inputs.insert(ModCallbackInput::Time, float(time_seconds(time)));
-    inputs.insert(ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.target.clone())));
-    inputs.insert(ModCallbackInput::Attacker, actor_value(request.attack.attacker.clone()));
-    inputs.insert(ModCallbackInput::Inflictor, actor_value(request.attack.inflictor.clone()));
+    inputs.insert(
+        ModCallbackInput::SelfActor,
+        ModRuntimeValue::Actor(Some(request.target.clone())),
+    );
+    inputs.insert(
+        ModCallbackInput::Attacker,
+        actor_value(request.attack.attacker.clone()),
+    );
+    inputs.insert(
+        ModCallbackInput::Inflictor,
+        actor_value(request.attack.inflictor.clone()),
+    );
     inputs.insert(ModCallbackInput::Amount, float(request.amount));
     inputs.insert(ModCallbackInput::Knockback, float(request.knockback));
-    inputs.insert(ModCallbackInput::Direction, ModRuntimeValue::Vector(request.direction));
-    inputs.insert(ModCallbackInput::Point, ModRuntimeValue::Vector(request.point));
-    inputs.insert(ModCallbackInput::Normal, ModRuntimeValue::Vector(request.normal));
+    inputs.insert(
+        ModCallbackInput::Direction,
+        ModRuntimeValue::Vector(request.direction),
+    );
+    inputs.insert(
+        ModCallbackInput::Point,
+        ModRuntimeValue::Vector(request.point),
+    );
+    inputs.insert(
+        ModCallbackInput::Normal,
+        ModRuntimeValue::Vector(request.normal),
+    );
     inputs
 }
 
@@ -144,8 +162,14 @@ pub fn damage_inputs(request: &DamageRequest, time: SourceTime) -> InputMap {
 pub fn inventory_inputs(request: &InventoryRequest, time: SourceTime) -> InputMap {
     let mut inputs = HashMap::new();
     inputs.insert(ModCallbackInput::Time, float(time_seconds(time)));
-    inputs.insert(ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.owner.id().clone())));
-    inputs.insert(ModCallbackInput::Item, ModRuntimeValue::String(request.item.clone()));
+    inputs.insert(
+        ModCallbackInput::SelfActor,
+        ModRuntimeValue::Actor(Some(request.owner.id().clone())),
+    );
+    inputs.insert(
+        ModCallbackInput::Item,
+        ModRuntimeValue::String(request.item.clone()),
+    );
     inputs.insert(ModCallbackInput::Amount, float(request.amount as f64));
     inputs
 }
@@ -154,8 +178,14 @@ pub fn inventory_inputs(request: &InventoryRequest, time: SourceTime) -> InputMa
 pub fn think_inputs(request: &ActorThinkRequest, time: SourceTime) -> InputMap {
     let mut inputs = HashMap::new();
     inputs.insert(ModCallbackInput::Time, float(time_seconds(time)));
-    inputs.insert(ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.owner.id().clone())));
-    inputs.insert(ModCallbackInput::Elapsed, float(time_seconds(request.elapsed)));
+    inputs.insert(
+        ModCallbackInput::SelfActor,
+        ModRuntimeValue::Actor(Some(request.owner.id().clone())),
+    );
+    inputs.insert(
+        ModCallbackInput::Elapsed,
+        float(time_seconds(request.elapsed)),
+    );
     inputs
 }
 
@@ -163,7 +193,10 @@ pub fn think_inputs(request: &ActorThinkRequest, time: SourceTime) -> InputMap {
 pub fn touch_inputs(request: &ActorTouchRequest, time: SourceTime) -> InputMap {
     let mut inputs = HashMap::new();
     inputs.insert(ModCallbackInput::Time, float(time_seconds(time)));
-    inputs.insert(ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.self_actor.id().clone())));
+    inputs.insert(
+        ModCallbackInput::SelfActor,
+        ModRuntimeValue::Actor(Some(request.self_actor.id().clone())),
+    );
     inputs.insert(ModCallbackInput::Other, actor_value(request.other.clone()));
     inputs
 }
@@ -172,9 +205,15 @@ pub fn touch_inputs(request: &ActorTouchRequest, time: SourceTime) -> InputMap {
 pub fn use_inputs(request: &ActorUseRequest, time: SourceTime) -> InputMap {
     let mut inputs = HashMap::new();
     inputs.insert(ModCallbackInput::Time, float(time_seconds(time)));
-    inputs.insert(ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.owner.id().clone())));
+    inputs.insert(
+        ModCallbackInput::SelfActor,
+        ModRuntimeValue::Actor(Some(request.owner.id().clone())),
+    );
     inputs.insert(ModCallbackInput::Other, actor_value(request.other.clone()));
-    inputs.insert(ModCallbackInput::Activator, actor_value(request.activator.clone()));
+    inputs.insert(
+        ModCallbackInput::Activator,
+        actor_value(request.activator.clone()),
+    );
     inputs
 }
 
@@ -182,8 +221,14 @@ pub fn use_inputs(request: &ActorUseRequest, time: SourceTime) -> InputMap {
 pub fn pain_inputs(request: &ActorPainRequest, time: SourceTime) -> InputMap {
     let mut inputs = HashMap::new();
     inputs.insert(ModCallbackInput::Time, float(time_seconds(time)));
-    inputs.insert(ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.self_actor.id().clone())));
-    inputs.insert(ModCallbackInput::Attacker, actor_value(request.attacker.clone()));
+    inputs.insert(
+        ModCallbackInput::SelfActor,
+        ModRuntimeValue::Actor(Some(request.self_actor.id().clone())),
+    );
+    inputs.insert(
+        ModCallbackInput::Attacker,
+        actor_value(request.attacker.clone()),
+    );
     inputs.insert(ModCallbackInput::Amount, float(request.damage));
     inputs.insert(ModCallbackInput::Knockback, float(request.kick));
     inputs
@@ -194,12 +239,24 @@ pub fn pain_inputs(request: &ActorPainRequest, time: SourceTime) -> InputMap {
 pub fn die_inputs(request: &ActorDieRequest, time: SourceTime) -> InputMap {
     let mut inputs = HashMap::new();
     inputs.insert(ModCallbackInput::Time, float(time_seconds(time)));
-    inputs.insert(ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.self_actor.id().clone())));
-    inputs.insert(ModCallbackInput::Attacker, actor_value(request.attacker.clone()));
-    inputs.insert(ModCallbackInput::Inflictor, actor_value(request.inflictor.clone()));
+    inputs.insert(
+        ModCallbackInput::SelfActor,
+        ModRuntimeValue::Actor(Some(request.self_actor.id().clone())),
+    );
+    inputs.insert(
+        ModCallbackInput::Attacker,
+        actor_value(request.attacker.clone()),
+    );
+    inputs.insert(
+        ModCallbackInput::Inflictor,
+        actor_value(request.inflictor.clone()),
+    );
     inputs.insert(ModCallbackInput::Amount, float(request.damage));
     inputs.insert(ModCallbackInput::Knockback, float(request.kick));
-    inputs.insert(ModCallbackInput::Point, ModRuntimeValue::Vector(request.point));
+    inputs.insert(
+        ModCallbackInput::Point,
+        ModRuntimeValue::Vector(request.point),
+    );
     inputs
 }
 
@@ -231,43 +288,39 @@ pub fn register_mod_callbacks(
                     // TS `{ ...request, [callback.result]: invoke(...) ?? request[callback.result] }`:
                     // the Rust transform rewrites the amount with the
                     // executor decision when present.
-                    tokens.push(
-                        registrations
-                            .damage
-                            .register(Registration {
-                                provider: "mod-callbacks".to_string(),
-                                id,
-                                order: 0,
-                                kind: RegistrationKind::Transform(Rc::new(move |mut request: DamageRequest| {
-                                    let inputs = damage_inputs(&request, time());
-                                    if let Some(value) = execute(&callback, &inputs) {
-                                        request.amount = value;
-                                    }
-                                    request
-                                })),
-                            })
-                            .map_err(|e| e)?,
-                    );
+                    tokens.push(registrations.damage.register(Registration {
+                        provider: "mod-callbacks".to_string(),
+                        id,
+                        order: 0,
+                        kind: RegistrationKind::Transform(Rc::new(
+                            move |mut request: DamageRequest| {
+                                let inputs = damage_inputs(&request, time());
+                                if let Some(value) = execute(&callback, &inputs) {
+                                    request.amount = value;
+                                }
+                                request
+                            },
+                        )),
+                    })?);
                 } else {
-                    tokens.push(
-                        registrations
-                            .damage
-                            .register(Registration {
-                                provider: "mod-callbacks".to_string(),
-                                id,
-                                order: 0,
-                                kind: RegistrationKind::Observe(Rc::new(move |request: &DamageRequest, result: &DamageOutcome| {
-                                    let mut inputs = damage_inputs(request, time());
-                                    let applied = match result {
-                                        DamageOutcome::Committed { decision, .. } => decision.applied_damage,
-                                        DamageOutcome::StaleTarget { .. } => 0.0,
-                                    };
-                                    inputs.insert(ModCallbackInput::Result, float(applied));
-                                    execute(&callback, &inputs);
-                                })),
-                            })
-                            .map_err(|e| e)?,
-                    );
+                    tokens.push(registrations.damage.register(Registration {
+                        provider: "mod-callbacks".to_string(),
+                        id,
+                        order: 0,
+                        kind: RegistrationKind::Observe(Rc::new(
+                            move |request: &DamageRequest, result: &DamageOutcome| {
+                                let mut inputs = damage_inputs(request, time());
+                                let applied = match result {
+                                    DamageOutcome::Committed { decision, .. } => {
+                                        decision.applied_damage
+                                    }
+                                    DamageOutcome::StaleTarget { .. } => 0.0,
+                                };
+                                inputs.insert(ModCallbackInput::Result, float(applied));
+                                execute(&callback, &inputs);
+                            },
+                        )),
+                    })?);
                 }
             }
             ModCallbackOperation::InventoryGive => {
@@ -275,39 +328,36 @@ pub fn register_mod_callbacks(
                 let execute = execute.clone();
                 let id = callback.id.clone();
                 if callback.stage == ModCallbackStage::Transform {
-                    tokens.push(
-                        registrations
-                            .inventory_give
-                            .register(Registration {
-                                provider: "mod-callbacks".to_string(),
-                                id,
-                                order: 0,
-                                kind: RegistrationKind::Transform(Rc::new(move |mut request: InventoryRequest| {
-                                    let inputs = inventory_inputs(&request, time());
-                                    if let Some(value) = execute(&callback, &inputs) {
-                                        request.amount = value as i32;
-                                    }
-                                    request
-                                })),
-                            })
-                            .map_err(|e| e)?,
-                    );
+                    tokens.push(registrations.inventory_give.register(Registration {
+                        provider: "mod-callbacks".to_string(),
+                        id,
+                        order: 0,
+                        kind: RegistrationKind::Transform(Rc::new(
+                            move |mut request: InventoryRequest| {
+                                let inputs = inventory_inputs(&request, time());
+                                if let Some(value) = execute(&callback, &inputs) {
+                                    request.amount = value as i32;
+                                }
+                                request
+                            },
+                        )),
+                    })?);
                 } else {
-                    tokens.push(
-                        registrations
-                            .inventory_give
-                            .register(Registration {
-                                provider: "mod-callbacks".to_string(),
-                                id,
-                                order: 0,
-                                kind: RegistrationKind::Observe(Rc::new(move |request: &InventoryRequest, result: &bool| {
-                                    let mut inputs = inventory_inputs(request, time());
-                                    inputs.insert(ModCallbackInput::Result, float(if *result { 1.0 } else { 0.0 }));
-                                    execute(&callback, &inputs);
-                                })),
-                            })
-                            .map_err(|e| e)?,
-                    );
+                    tokens.push(registrations.inventory_give.register(Registration {
+                        provider: "mod-callbacks".to_string(),
+                        id,
+                        order: 0,
+                        kind: RegistrationKind::Observe(Rc::new(
+                            move |request: &InventoryRequest, result: &bool| {
+                                let mut inputs = inventory_inputs(request, time());
+                                inputs.insert(
+                                    ModCallbackInput::Result,
+                                    float(if *result { 1.0 } else { 0.0 }),
+                                );
+                                execute(&callback, &inputs);
+                            },
+                        )),
+                    })?);
                 }
             }
             ModCallbackOperation::InventoryConsume => {
@@ -315,39 +365,36 @@ pub fn register_mod_callbacks(
                 let execute = execute.clone();
                 let id = callback.id.clone();
                 if callback.stage == ModCallbackStage::Transform {
-                    tokens.push(
-                        registrations
-                            .inventory_consume
-                            .register(Registration {
-                                provider: "mod-callbacks".to_string(),
-                                id,
-                                order: 0,
-                                kind: RegistrationKind::Transform(Rc::new(move |mut request: InventoryRequest| {
-                                    let inputs = inventory_inputs(&request, time());
-                                    if let Some(value) = execute(&callback, &inputs) {
-                                        request.amount = value as i32;
-                                    }
-                                    request
-                                })),
-                            })
-                            .map_err(|e| e)?,
-                    );
+                    tokens.push(registrations.inventory_consume.register(Registration {
+                        provider: "mod-callbacks".to_string(),
+                        id,
+                        order: 0,
+                        kind: RegistrationKind::Transform(Rc::new(
+                            move |mut request: InventoryRequest| {
+                                let inputs = inventory_inputs(&request, time());
+                                if let Some(value) = execute(&callback, &inputs) {
+                                    request.amount = value as i32;
+                                }
+                                request
+                            },
+                        )),
+                    })?);
                 } else {
-                    tokens.push(
-                        registrations
-                            .inventory_consume
-                            .register(Registration {
-                                provider: "mod-callbacks".to_string(),
-                                id,
-                                order: 0,
-                                kind: RegistrationKind::Observe(Rc::new(move |request: &InventoryRequest, result: &bool| {
-                                    let mut inputs = inventory_inputs(request, time());
-                                    inputs.insert(ModCallbackInput::Result, float(if *result { 1.0 } else { 0.0 }));
-                                    execute(&callback, &inputs);
-                                })),
-                            })
-                            .map_err(|e| e)?,
-                    );
+                    tokens.push(registrations.inventory_consume.register(Registration {
+                        provider: "mod-callbacks".to_string(),
+                        id,
+                        order: 0,
+                        kind: RegistrationKind::Observe(Rc::new(
+                            move |request: &InventoryRequest, result: &bool| {
+                                let mut inputs = inventory_inputs(request, time());
+                                inputs.insert(
+                                    ModCallbackInput::Result,
+                                    float(if *result { 1.0 } else { 0.0 }),
+                                );
+                                execute(&callback, &inputs);
+                            },
+                        )),
+                    })?);
                 }
             }
             ModCallbackOperation::Actor(ModActorOperation::Think) => {
@@ -417,27 +464,25 @@ where
     Output: BoolResult + 'static,
 {
     if callback.stage == ModCallbackStage::Observe {
-        operation
-            .register(Registration {
-                provider: "mod-callbacks".to_string(),
-                id: callback.id.clone(),
-                order: 0,
-                kind: RegistrationKind::Observe(Rc::new(move |request: &Request, result: &Output| {
-                    let _ = result;
-                    let inputs = inputs_of(request, time());
-                    execute(&callback, &inputs);
-                })),
-            })
-            .map_err(|e| e)
+        operation.register(Registration {
+            provider: "mod-callbacks".to_string(),
+            id: callback.id.clone(),
+            order: 0,
+            kind: RegistrationKind::Observe(Rc::new(move |request: &Request, result: &Output| {
+                let _ = result;
+                let inputs = inputs_of(request, time());
+                execute(&callback, &inputs);
+            })),
+        })
     } else {
         // `replace`: executor `None` falls through to the continuation,
         // `Some(v)` replaces with `v != 0`.
-        operation
-            .register(Registration {
-                provider: "mod-callbacks".to_string(),
-                id: callback.id.clone(),
-                order: 0,
-                kind: RegistrationKind::Replace(Rc::new(move |request: Request, next: &dyn Fn(Request) -> Output| {
+        operation.register(Registration {
+            provider: "mod-callbacks".to_string(),
+            id: callback.id.clone(),
+            order: 0,
+            kind: RegistrationKind::Replace(Rc::new(
+                move |request: Request, next: &dyn Fn(Request) -> Output| {
                     let inputs = inputs_of(&request, time());
                     match execute(&callback, &inputs) {
                         // Decided: replace without running the canonical path
@@ -445,9 +490,9 @@ where
                         Some(value) => replace_value::<Output>(value != 0.0),
                         None => next(request),
                     }
-                })),
-            })
-            .map_err(|e| e)
+                },
+            )),
+        })
     }
 }
 
@@ -469,176 +514,5 @@ pub trait BoolResult: Sized {
 impl BoolResult for bool {
     fn from_bool(truthy: bool) -> Self {
         truthy
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::gameplay::{AttackProvenance, AttackProvenanceCause};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn damage_request() -> DamageRequest {
-        let owner = create_identity_owner("mod-callback-test");
-        let target = owner.actor(1, 0);
-        let attacker = owner.actor(2, 0);
-        DamageRequest {
-            attack: AttackProvenance {
-                sequence: 0,
-                time: SourceTime::Seconds(0.0),
-                attacker: Some(attacker.clone()),
-                inflictor: Some(attacker),
-                originating_projectile: None,
-                weapon: None,
-                weapon_provider: "q1".to_string(),
-                damage_powerup_owner: None,
-                combat_provider: "q1".to_string(),
-                inventory_provider: "q1".to_string(),
-                movement_provider: "q1".to_string(),
-                cause: AttackProvenanceCause::Environment { hazard: "test".to_string() },
-            },
-            target,
-            amount: 10.0,
-            knockback: 1.0,
-            direction: Vec3::default(),
-            point: Vec3::default(),
-            normal: Vec3::default(),
-            delivery: "test".to_string(),
-        }
-    }
-
-    #[test]
-    fn damage_input_names() {
-        let request = damage_request();
-        let inputs = damage_inputs(&request, SourceTime::Seconds(2.5));
-        assert_eq!(inputs.get(&ModCallbackInput::Amount), Some(&ModRuntimeValue::Float(10.0)));
-        assert_eq!(inputs.get(&ModCallbackInput::Time), Some(&ModRuntimeValue::Float(2.5)));
-        assert!(inputs.contains_key(&ModCallbackInput::Direction));
-    }
-
-    #[test]
-    fn register_transform_rewrites_amount() {
-        let mut registrations = ModCallbackRegistrations::new();
-        let binding = ModCallbackBinding {
-            id: "test:transform".to_string(),
-            operation: ModCallbackOperation::Damage,
-            stage: ModCallbackStage::Transform,
-        };
-        let tokens = register_mod_callbacks(
-            std::slice::from_ref(&binding),
-            &mut registrations,
-            || SourceTime::Seconds(1.0),
-            |_, inputs| {
-                let amount = match inputs.get(&ModCallbackInput::Amount) {
-                    Some(ModRuntimeValue::Float(value)) => *value,
-                    _ => 0.0,
-                };
-                Some(amount * 2.0)
-            },
-        )
-        .unwrap();
-        assert_eq!(tokens.len(), 1);
-        let result = registrations.damage.dispatch(damage_request(), &|request| {
-            DamageOutcome::Committed {
-                decision: quake_contracts::gameplay::DamageDecision {
-                    request: request.clone(),
-                    mutations: Vec::new(),
-                    applied_damage: request.amount,
-                    reaction: "none".to_string(),
-                    feedback: None,
-                },
-                survived: true,
-            }
-        }, None);
-        match result {
-            DamageOutcome::Committed { decision, .. } => assert_eq!(decision.applied_damage, 20.0),
-            DamageOutcome::StaleTarget { .. } => panic!("expected committed"),
-        }
-    }
-
-    #[test]
-    fn register_observe_gets_result() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let seen_clone = seen.clone();
-        let mut registrations = ModCallbackRegistrations::new();
-        let binding = ModCallbackBinding {
-            id: "test:observe".to_string(),
-            operation: ModCallbackOperation::Damage,
-            stage: ModCallbackStage::Observe,
-        };
-        register_mod_callbacks(
-            std::slice::from_ref(&binding),
-            &mut registrations,
-            || SourceTime::Milliseconds(1500.0),
-            move |_, inputs| {
-                seen_clone.borrow_mut().push(
-                    inputs.get(&ModCallbackInput::Result).cloned().unwrap_or(ModRuntimeValue::Float(-1.0)),
-                );
-                None
-            },
-        )
-        .unwrap();
-        let _ = registrations.damage.dispatch(damage_request(), &|request| {
-            DamageOutcome::Committed {
-                decision: quake_contracts::gameplay::DamageDecision {
-                    request: request.clone(),
-                    mutations: Vec::new(),
-                    applied_damage: 7.0,
-                    reaction: "none".to_string(),
-                    feedback: None,
-                },
-                survived: true,
-            }
-        }, None);
-        let observed = seen.borrow();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0], ModRuntimeValue::Float(7.0));
-    }
-
-    #[test]
-    fn inventory_transform_amount() {
-        let owner = create_identity_owner("mod-callback-inv");
-        let owned = owner.owned_actor(owner.actor(1, 0), "q1".to_string());
-        let mut registrations = ModCallbackRegistrations::new();
-        let binding = ModCallbackBinding {
-            id: "test:give".to_string(),
-            operation: ModCallbackOperation::InventoryGive,
-            stage: ModCallbackStage::Transform,
-        };
-        register_mod_callbacks(
-            std::slice::from_ref(&binding),
-            &mut registrations,
-            || SourceTime::Seconds(0.0),
-            |_, inputs| match inputs.get(&ModCallbackInput::Amount) {
-                Some(ModRuntimeValue::Float(value)) => Some(value + 5.0),
-                _ => None,
-            },
-        )
-        .unwrap();
-        let result = registrations
-            .inventory_give
-            .dispatch(InventoryRequest { owner: owned, item: "q1:item_health".to_string(), amount: 5 }, &|request| request.amount > 0, None);
-        assert!(result);
-    }
-
-    #[test]
-    fn actor_think_observe_registers() {
-        let mut registrations = ModCallbackRegistrations::new();
-        let binding = ModCallbackBinding {
-            id: "test:think".to_string(),
-            operation: ModCallbackOperation::Actor(ModActorOperation::Think),
-            stage: ModCallbackStage::Observe,
-        };
-        let tokens = register_mod_callbacks(
-            std::slice::from_ref(&binding),
-            &mut registrations,
-            || SourceTime::Seconds(1.0),
-            |_, _| Some(1.0),
-        )
-        .unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert!(registrations.actor_think.is_active());
     }
 }

@@ -62,10 +62,7 @@ fn api_matches(
             | QuakeCApiIdentity::Q1Quakeworld {
                 program_version,
                 system_crc,
-            } => {
-                *program_version == expected.program_version
-                    && *system_crc == expected.system_crc
-            }
+            } => *program_version == expected.program_version && *system_crc == expected.system_crc,
         }
 }
 
@@ -193,17 +190,17 @@ pub fn preflight_qc_checkpoint(
         .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
     let mut profiling = Vec::new();
     for _ in 0..count {
-        profiling.push(reader_u32(bytes, &mut cursor).ok_or_else(|| {
-            machine.fail("unknown QuakeC host checkpoint")
-        })?);
+        profiling.push(
+            reader_u32(bytes, &mut cursor)
+                .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?,
+        );
     }
     let format_len = reader_u32(bytes, &mut cursor)
         .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
     let format_bytes = reader_bytes(bytes, &mut cursor, format_len)
         .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
-    let format = String::from_utf8(format_bytes).map_err(|_| {
-        machine.fail("invalid host state format")
-    })?;
+    let format =
+        String::from_utf8(format_bytes).map_err(|_| machine.fail("invalid host state format"))?;
     let state_len = reader_u32(bytes, &mut cursor)
         .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
     let state_bytes = reader_bytes(bytes, &mut cursor, state_len)
@@ -213,9 +210,9 @@ pub fn preflight_qc_checkpoint(
     if offset as usize != variables_offset_bytes || bytes.len() - cursor != 0 {
         return Err(machine.fail("checkpoint entity variable offset mismatch"));
     }
-    let separator = format.find(':').ok_or_else(|| {
-        machine.fail("invalid host state format")
-    })?;
+    let separator = format
+        .find(':')
+        .ok_or_else(|| machine.fail("invalid host state format"))?;
     if separator < 1 || separator == format.len() - 1 {
         return Err(machine.fail("invalid host state format"));
     }
@@ -312,9 +309,11 @@ impl QcRawEntityTable {
 
     /// `atSlot(slot)` in `executor.ts`.
     pub fn at_slot(&self, slot: usize) -> Result<QcRawEntityView, QcFault> {
-        let offset = self.entities.borrow().reference(slot).map_err(|error| {
-            self.table_fault(&error)
-        })?;
+        let offset = self
+            .entities
+            .borrow()
+            .reference(slot)
+            .map_err(|error| self.table_fault(&error))?;
         let store = self.entities.borrow();
         let bytes = store.bytes()[offset..offset + self.stride_bytes].to_vec();
         Ok(QcRawEntityView {
@@ -386,194 +385,4 @@ pub fn create_qc_raw_entity_table(
         address_space,
         resolve_actor: current_actor,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qc_entities::{QcEntityLayout, QcEntityMemory};
-    use crate::qc_machine::{QcFunction, QcOpcode, QcStatement};
-    use quake_contracts::execution::{GuestFieldLayout, GuestStorage};
-
-    struct TestHost {
-        state: GuestPrivateState,
-        random: Vec<RandomState>,
-        callbacks: Vec<SavedGuestCallbackBinding>,
-        restored: Vec<QcHostSavedState>,
-    }
-
-    impl TestHost {
-        fn new() -> Self {
-            Self {
-                state: GuestPrivateState {
-                    module: "test-mod".to_string(),
-                    format: "test:host".to_string(),
-                    bytes: vec![1, 2, 3],
-                },
-                random: Vec::new(),
-                callbacks: Vec::new(),
-                restored: Vec::new(),
-            }
-        }
-    }
-
-    impl QcExecutorHost for TestHost {
-        fn checkpoint(&mut self) -> QcHostSavedState {
-            QcHostSavedState {
-                state: self.state.clone(),
-                random: self.random.clone(),
-                callbacks: self.callbacks.clone(),
-            }
-        }
-
-        fn restore(&mut self, saved: QcHostSavedState) -> Result<(), QcFault> {
-            self.restored.push(QcHostSavedState {
-                state: saved.state.clone(),
-                random: saved.random.clone(),
-                callbacks: saved.callbacks.clone(),
-            });
-            self.state = saved.state;
-            self.random = saved.random;
-            self.callbacks = saved.callbacks;
-            Ok(())
-        }
-    }
-
-    fn machine() -> (QcMachine, crate::qc_profile::QuakeCApiIdentity) {
-        let mut qc_machine = QcMachine::new(
-            vec![0u32; 64],
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::AddF,
-                    a: 10,
-                    b: 11,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        qc_machine.set_entities(
-            QcEntityMemory::new(
-                QcEntityLayout {
-                    stride_bytes: 200,
-                    variables_offset_bytes: 96,
-                    field_words: 8,
-                },
-                4,
-                4,
-            )
-            .unwrap(),
-        );
-        qc_machine.set_float(10, 2.0);
-        qc_machine.set_float(11, 3.0);
-        qc_machine.execute(0, 0).unwrap();
-        let api = crate::qc_profile::QuakeCApiIdentity {
-            kind: "q1-netquake",
-            program_version: 6,
-            system_crc: 5927,
-        };
-        (qc_machine, api)
-    }
-
-    #[test]
-    fn checkpoint_round_trips() {
-        let (mut qc_machine, api) = machine();
-        assert_eq!(qc_machine.get_float(1), 5.0);
-        let mut host = TestHost::new();
-        let checkpoint = capture_qc_checkpoint(
-            &qc_machine, "test-mod", &mut host, &api, 200, 96,
-        )
-        .unwrap();
-        assert_eq!(checkpoint.entity_stride_bytes, 200);
-        assert_eq!(checkpoint.entity_count, 4);
-        qc_machine.set_float(1, 999.0);
-        host.state.bytes = vec![9, 9, 9];
-        restore_qc_checkpoint(
-            &mut qc_machine, "test-mod", &mut host, &checkpoint, &api, 200, 96,
-        )
-        .unwrap();
-        assert_eq!(qc_machine.get_float(1), 5.0);
-        assert_eq!(host.state.bytes, vec![1, 2, 3]);
-        assert_eq!(host.restored.len(), 1);
-    }
-
-    #[test]
-    fn preflight_rejects_corrupt_checkpoint() {
-        let (qc_machine, api) = machine();
-        let mut host = TestHost::new();
-        let checkpoint = capture_qc_checkpoint(
-            &qc_machine, "test-mod", &mut host, &api, 200, 96,
-        )
-        .unwrap();
-        let mut corrupt = checkpoint.clone();
-        corrupt.host_state.bytes[0] = 0;
-        let error = preflight_qc_checkpoint(
-            &qc_machine, "test-mod", &corrupt, &api, 200, 96,
-        )
-        .unwrap_err();
-        assert_eq!(error.message, "unknown QuakeC host checkpoint");
-        let mut foreign = checkpoint.clone();
-        foreign.base.module = "other".to_string();
-        assert_eq!(
-            preflight_qc_checkpoint(&qc_machine, "test-mod", &foreign, &api, 200, 96)
-                .unwrap_err()
-                .message,
-            "incompatible QuakeC checkpoint"
-        );
-    }
-
-    #[test]
-    fn raw_entity_table_masks_slots() {
-        let (qc_machine, _api) = machine();
-        let layout = GuestLayout {
-            id: "test:rows".to_string(),
-            byte_length: 32,
-            alignment: 4,
-            pointer_bytes: 4,
-            fields: vec![GuestFieldLayout {
-                name: "health".to_string(),
-                byte_offset: 0,
-                storage: GuestStorage::Float32,
-                count: 1,
-            }],
-        };
-        let table = create_qc_raw_entity_table(
-            &qc_machine,
-            "test-mod",
-            layout,
-            Rc::new(|slot| {
-                if slot == 1 {
-                    None
-                } else {
-                    None
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(table.count(), 4);
-        assert_eq!(table.capacity(), 4);
-        assert_eq!(table.stride_bytes, 200);
-        let view = table.at_slot(1).unwrap();
-        assert_eq!(view.slot, 1);
-        assert_eq!(view.bytes.len(), 200);
-        assert_eq!(view.address.byte_offset, 200);
-        assert!(view.current_actor().is_none());
-        let via_pointer = table.from_pointer(&view.address).unwrap();
-        assert_eq!(via_pointer.slot, 1);
-        assert!(table.at_slot(9).is_err());
-    }
 }

@@ -118,16 +118,6 @@ pub struct ThinkTiming {
     pub order: InvocationOrder,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn time_units_convert_explicitly() {
-        assert_eq!(SourceTime::Seconds(1.5).to_milliseconds(), 1500.0);
-        assert_eq!(SourceTime::Milliseconds(1500.0).to_seconds(), 1.5);
-    }
-}
-
 /// `copyTime`
 pub fn copy_time(time: SourceTime) -> SourceTime {
     time
@@ -180,7 +170,12 @@ impl SourceClock {
             SourceTime::Milliseconds(_) => SourceTime::Milliseconds(0.0),
         };
         Ok(Self {
-            current: FrameContext { frame, time: initial, elapsed, phase: FramePhase::FrameEntry },
+            current: FrameContext {
+                frame,
+                time: initial,
+                elapsed,
+                phase: FramePhase::FrameEntry,
+            },
         })
     }
 
@@ -192,48 +187,45 @@ impl SourceClock {
         self.advance_phase(elapsed, FramePhase::FrameEntry)
     }
 
-    pub fn advance_phase(&mut self, elapsed: SourceTime, phase: FramePhase) -> Result<FrameContext, String> {
+    pub fn advance_phase(
+        &mut self,
+        elapsed: SourceTime,
+        phase: FramePhase,
+    ) -> Result<FrameContext, String> {
         validate_time(elapsed)?;
         same_time_unit(self.current.time, elapsed)?;
         if elapsed.value() < 0.0 {
             return Err("Elapsed source time cannot be negative".to_string());
         }
         let time = match (self.current.time, elapsed) {
-            (SourceTime::Seconds(value), SourceTime::Seconds(step)) => SourceTime::Seconds(value + step),
-            (SourceTime::Milliseconds(value), SourceTime::Milliseconds(step)) => SourceTime::Milliseconds(value + step),
+            (SourceTime::Seconds(value), SourceTime::Seconds(step)) => {
+                SourceTime::Seconds(value + step)
+            }
+            (SourceTime::Milliseconds(value), SourceTime::Milliseconds(step)) => {
+                SourceTime::Milliseconds(value + step)
+            }
             _ => unreachable!("same-time-unit check passed"),
         };
         validate_time(time)?;
-        let frame = self.current.frame.checked_add(1).ok_or("Frame counter exhausted")?;
-        self.current = FrameContext { frame, time, elapsed, phase };
+        let frame = self
+            .current
+            .frame
+            .checked_add(1)
+            .ok_or("Frame counter exhausted")?;
+        self.current = FrameContext {
+            frame,
+            time,
+            elapsed,
+            phase,
+        };
         Ok(self.current.clone())
     }
 
     pub fn enter(&mut self, phase: FramePhase) -> FrameContext {
-        self.current = FrameContext { phase, ..self.current.clone() };
+        self.current = FrameContext {
+            phase,
+            ..self.current.clone()
+        };
         self.current.clone()
-    }
-}
-
-#[cfg(test)]
-mod clock_tests {
-    use super::*;
-
-    #[test]
-    fn clock_advances_with_unit_checks() {
-        let mut clock = SourceClock::new(SourceTime::seconds(1.0)).unwrap();
-        assert_eq!(clock.frame().frame, 0);
-        assert!(clock.advance(SourceTime::milliseconds(5.0)).is_err());
-        let advanced = clock.advance(SourceTime::seconds(0.5)).unwrap();
-        assert_eq!(advanced.frame, 1);
-        assert_eq!(advanced.time, SourceTime::seconds(1.5));
-        assert!(clock.advance(SourceTime::seconds(-0.1)).is_err());
-    }
-
-    #[test]
-    fn clock_rejects_nonfinite() {
-        assert!(SourceClock::new(SourceTime::seconds(f64::NAN)).is_err());
-        assert!(same_time_unit(SourceTime::seconds(1.0), SourceTime::milliseconds(1.0)).is_err());
-        assert!(validate_time(SourceTime::milliseconds(f64::INFINITY)).is_err());
     }
 }

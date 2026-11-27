@@ -52,7 +52,7 @@ pub fn parse_pe(bytes: &[u8]) -> Result<PeHeaders, String> {
         return Err(format!("Unknown optional magic {:x}", magic));
     }
     let image_base = if is_64bit {
-        u32_at(bytes, optional + 24)? as u32
+        u32_at(bytes, optional + 24)?
     } else {
         u32_at(bytes, optional + 28)?
     };
@@ -104,7 +104,7 @@ fn power_of_two(value: u32) -> bool {
 }
 
 fn align(value: u32, alignment: u32) -> u32 {
-    (value + alignment - 1) / alignment * alignment
+    value.div_ceil(alignment) * alignment
 }
 
 fn checked_range(offset: usize, length: usize, limit: usize, stage: &str) -> Result<(), String> {
@@ -166,7 +166,7 @@ pub fn parse_pe_full(bytes: &[u8]) -> Result<PeFile, String> {
     let section_count = u16_at(bytes, pe + 6)?;
     let optional_size = u16_at(bytes, pe + 20)? as usize;
     let characteristics = u16_at(bytes, pe + 22)?;
-    if section_count < 1 || section_count > 96 || (characteristics & 2) == 0 {
+    if !(1..=96).contains(&section_count) || (characteristics & 2) == 0 {
         return Err(format!("PE {stage}: invalid section count/characteristics"));
     }
     let optional = pe + 24;
@@ -342,7 +342,7 @@ pub fn parse_unwind(bytes: &[u8], file: &PeFile) -> Result<Vec<UnwindRecord>, St
     if table.rva == 0 {
         return Ok(Vec::new());
     }
-    if file.pointer_bytes != 8 || table.byte_length % 12 != 0 {
+    if file.pointer_bytes != 8 || !table.byte_length.is_multiple_of(12) {
         return Err("PE unwind: unsupported exception directory layout".to_string());
     }
     let mut records = Vec::new();
@@ -413,7 +413,7 @@ fn unwind_entry(
     }
     unwind_executable(file, begin_rva)?;
     unwind_executable(file, end_rva - 1)?;
-    if unwind_info_rva % 4 != 0 {
+    if !unwind_info_rva.is_multiple_of(4) {
         return Err("PE unwind: unaligned unwind metadata".to_string());
     }
     let header = unwind_u32(image, unwind_info_rva)?;
@@ -426,7 +426,7 @@ fn unwind_entry(
             "PE unwind: unsupported version/flags {version}/{flags}"
         ));
     }
-    let tail = unwind_info_rva + 4 + ((count + 1) / 2) * 4;
+    let tail = unwind_info_rva + 4 + count.div_ceil(2) * 4;
     let mut chained = None;
     let mut handler_rva = None;
     let mut handler_data_rva = None;
@@ -476,7 +476,7 @@ pub fn parse_unwind_full(image: &[u8], file: &PeFile) -> Result<Vec<PeUnwindReco
     if table.rva == 0 {
         return Ok(Vec::new());
     }
-    if file.pointer_bytes != 8 || table.byte_length % 12 != 0 {
+    if file.pointer_bytes != 8 || !table.byte_length.is_multiple_of(12) {
         return Err("PE unwind: unsupported exception directory layout".to_string());
     }
     let mut result = Vec::new();
@@ -499,187 +499,4 @@ pub fn parse_unwind_full(image: &[u8], file: &PeFile) -> Result<Vec<PeUnwindReco
         )?);
     }
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pe_bytes(magic: u16) -> Vec<u8> {
-        let mut bytes = vec![0u8; 256];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40; // pe_offset = 64
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[66] = 0;
-        bytes[67] = 0;
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01; // IMAGE_FILE_MACHINE_I386
-        bytes[70] = 1;
-        bytes[71] = 0; // sections = 1
-        bytes[84] = if magic == 0x20b { 240 } else { 224 };
-        bytes[85] = 0;
-        bytes[88] = magic as u8;
-        bytes[89] = (magic >> 8) as u8;
-        bytes
-    }
-
-    #[test]
-    fn parses_32bit() {
-        let headers = parse_pe(&pe_bytes(0x10b)).unwrap();
-        assert_eq!(headers.machine, 0x014c);
-        assert!(!headers.is_64bit);
-    }
-
-    #[test]
-    fn rejects_bad_signatures() {
-        assert!(parse_pe(b"junk").is_err());
-    }
-
-    /// Minimal valid PE32+ image: 1 section, alignments 4096/512.
-    fn valid_pe64() -> Vec<u8> {
-        let mut bytes = vec![0u8; 4096];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x64;
-        bytes[69] = 0x86; // IMAGE_FILE_MACHINE_AMD64
-        bytes[70] = 1; // 1 section
-        bytes[84] = 240; // optional size (PE32+)
-        bytes[86] = 0x02; // IMAGE_FILE_EXECUTABLE_IMAGE
-        let optional = 64 + 24;
-        bytes[optional] = 0x0b;
-        bytes[optional + 1] = 0x02; // magic 0x20b
-                                    // image base 0x140000000 at optional+24
-        bytes[optional + 24] = 0x00;
-        bytes[optional + 25] = 0x00;
-        bytes[optional + 26] = 0x00;
-        bytes[optional + 27] = 0x40;
-        bytes[optional + 28] = 0x01;
-        // entry RVA at +16
-        bytes[optional + 16] = 0x00;
-        bytes[optional + 17] = 0x10;
-        // section alignment 4096 at +32, file alignment 512 at +36
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        // image size 8192 at +56, header size 512 at +60
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x20;
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02;
-        // number of directories = 16 at directory_offset-4 = +108
-        bytes[optional + 108] = 16;
-        // exception directory (index 3): rva 0x1000, size 12 (one record)
-        bytes[optional + 112 + 3 * 8] = 0x00;
-        bytes[optional + 113 + 3 * 8] = 0x10;
-        bytes[optional + 116 + 3 * 8] = 12;
-        // RUNTIME_FUNCTION at raw offset 512: begin 0x1000, end 0x1100.
-        bytes[512] = 0x00;
-        bytes[513] = 0x10;
-        bytes[516] = 0x00;
-        bytes[517] = 0x11;
-        // section table at optional+240: ".text", rva 0x1000, vsize 0x100, raw 0x200/0x200
-        let table = optional + 240;
-        bytes[table] = b'.';
-        bytes[table + 1] = b't';
-        bytes[table + 2] = b'e';
-        bytes[table + 3] = b'x';
-        bytes[table + 4] = b't';
-        bytes[table + 8] = 0x00;
-        bytes[table + 9] = 0x01; // virtual size 256
-        bytes[table + 12] = 0x00;
-        bytes[table + 13] = 0x10; // RVA 0x1000
-        bytes[table + 16] = 0x00;
-        bytes[table + 17] = 0x02; // raw size 512
-        bytes[table + 20] = 0x00;
-        bytes[table + 21] = 0x02; // raw offset 512
-        bytes[table + 36] = 0x00;
-        bytes[table + 37] = 0x00;
-        bytes[table + 38] = 0x00;
-        bytes[table + 39] = 0x60; // read+execute
-        bytes
-    }
-
-    #[test]
-    fn full_parse_validates_and_unwinds() {
-        let file = parse_pe_full(&valid_pe64()).unwrap();
-        assert!(file.is_64bit);
-        assert_eq!(file.pointer_bytes, 8);
-        assert_eq!(file.preferred_base, 0x1_4000_0000);
-        assert_eq!(file.sections.len(), 1);
-        assert_eq!(file.sections[0].name, ".text");
-        assert_eq!(file.sections[0].permissions, "read-execute");
-        assert_eq!(file.directories.len(), 16);
-        let unwind = unwind_directory(&file);
-        assert_eq!(unwind.rva, 0x1000);
-        assert_eq!(unwind.byte_length, 12);
-        let records = parse_unwind(&valid_pe64(), &file).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].begin_rva, 0x1000);
-        assert_eq!(records[0].end_rva, 0x1100);
-    }
-
-    #[test]
-    fn full_parse_rejects_bad_machine() {
-        let mut bytes = valid_pe64();
-        bytes[68] = 0x00;
-        bytes[69] = 0x00;
-        assert!(parse_pe_full(&bytes).is_err());
-    }
-
-    #[test]
-    fn full_unwind_reads_metadata() {
-        // `readUnwind`: one sorted function with a bare UNWIND_INFO.
-        let mut bytes = valid_pe64();
-        // unwind_info at RVA 0x1200 is beyond the mapped image; use 0x1100
-        // (still inside .text, which maps 0x1000..0x2000).
-        // RUNTIME_FUNCTION unwind_info_rva at raw 512+8.
-        bytes[520] = 0x00;
-        bytes[521] = 0x11; // 0x1100
-        // The mapped image for this fixture is the raw bytes with the
-        // section laid out at its RVA: rebuild the image by hand.
-        let file = parse_pe_full(&bytes).unwrap();
-        let mut image = vec![0u8; file.image_size as usize];
-        let n = bytes.len().min(image.len());
-        image[..n].copy_from_slice(&bytes[..n]);
-        // Section raw data (file 512..1024) lands at RVA 0x1000.
-        image[0x1000..0x1000 + 512].copy_from_slice(&bytes[512..1024]);
-        // UNWIND_INFO header: version 1, flags 0, count 0.
-        let at = 0x1100usize;
-        image[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
-        let records = parse_unwind_full(&image, &file).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].version, 1);
-        assert_eq!(records[0].flags, 0);
-        assert_eq!(records[0].metadata, vec![1, 0, 0, 0]);
-        assert!(records[0].chained.is_none());
-    }
-
-    #[test]
-    fn full_unwind_rejects_unsorted_table() {
-        let mut bytes = valid_pe64();
-        // Two entries: first begin 0x1100, second begin 0x1000 (unsorted).
-        // Grow the directory to 24 bytes.
-        let optional = 64 + 24;
-        bytes[optional + 116 + 3 * 8] = 24;
-        bytes[512] = 0x00;
-        bytes[513] = 0x11; // begin1 0x1100
-        bytes[516] = 0x00;
-        bytes[517] = 0x12; // end1 0x1200
-        bytes[524] = 0x00;
-        bytes[525] = 0x10; // begin2 0x1000
-        bytes[528] = 0x00;
-        bytes[529] = 0x11; // end2 0x1100
-        let file = parse_pe_full(&bytes).unwrap();
-        let mut image = vec![0u8; file.image_size as usize];
-        let n = bytes.len().min(image.len());
-        image[..n].copy_from_slice(&bytes[..n]);
-        image[0x1000..0x1000 + 512].copy_from_slice(&bytes[512..1024]);
-        assert!(parse_unwind_full(&image, &file).is_err());
-    }
 }

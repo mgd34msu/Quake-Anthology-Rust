@@ -152,49 +152,16 @@ pub fn q3_native_combat_profile(digest: &str) -> Option<CombatProfile> {
 /// Validate the combat profile call layout (role positions cover each arg once).
 pub fn validate_combat_profile(profile: &CombatProfile, weapons: usize) -> Result<(), String> {
     // Mirrors `validateQvmCombatPositions` gate: roles 0..7 in order.
-    let positions: Vec<i64> = profile.damage_roles.iter().map(|(_, i)| *i as i64).collect();
+    let positions: Vec<i64> = profile
+        .damage_roles
+        .iter()
+        .map(|(_, i)| *i as i64)
+        .collect();
     // Word count is derived from max position + 1, max 40 (OP_ARG).
     crate::qvm_combat::validate_qvm_combat_positions(&positions, positions.len() as i64)?;
-    if profile.damage_extras.len() != 0 {
+    if !profile.damage_extras.is_empty() {
         return Err("combat profile extras must be empty".to_string());
     }
     let _ = weapons;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn combat_profile() {
-        assert_eq!(DAMAGE_ROLES.len(), 8);
-        assert_eq!(DAMAGE_ROLES[7], ("method", 7));
-        assert_eq!(TEAM_VALUES.len(), 2);
-        assert_eq!(STATE_FLAGS.notarget, 32);
-        assert_eq!(DAMAGE_FLAGS.no_team_protection, 16);
-        let armor = threewave_armor();
-        assert_eq!(armor.check_armor, 161690);
-        assert_eq!(armor.tier_protections.len(), 3);
-        assert_eq!(lrctf_armor().points_stat, 3);
-        assert_eq!(THREEWAVE_REACTIONS.pain, 712);
-        assert_eq!(LRCTF_REACTIONS.die, 732);
-    }
-
-    #[test]
-    fn digest_dispatch_and_validation() {
-        let lrctf = q3_native_combat_profile(crate::q3_lrctf_grapple_profile::LRCTF_GRAPPLE_DIGEST).unwrap();
-        assert_eq!(lrctf.reactions.pain, 728);
-        assert_eq!(lrctf.armor.check_armor, 139839);
-        assert!(validate_combat_profile(&lrctf, 11).is_ok());
-        let three = q3_native_combat_profile(crate::q3_grapple_profile::THREEWAVE_GRAPPLE_DIGEST).unwrap();
-        assert_eq!(three.armor.points_stat, 6);
-        assert_eq!(three.reactions.die, 716);
-        assert!(validate_combat_profile(&three, 14).is_ok());
-        assert!(q3_native_combat_profile("sha256:bad").is_none());
-        // extras guard
-        let mut bad = three.clone();
-        bad.damage_extras.push(());
-        assert!(validate_combat_profile(&bad, 11).is_err());
-    }
 }

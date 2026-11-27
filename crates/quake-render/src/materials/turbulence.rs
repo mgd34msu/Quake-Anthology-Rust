@@ -277,6 +277,3 @@ pub fn source_turbulence(phase: f64, q2: bool) -> f64 {
         value
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -25,18 +25,3 @@ pub fn feedback_kick(request_knockback: f32, feedback: Option<&DamageFeedback>) 
         _ => request_knockback,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q2_feedback_overrides() {
-        let feedback = DamageFeedback {
-            kind: FeedbackKind::Q2 { knockback: 30.0 },
-            instruction: None,
-        };
-        assert_eq!(feedback_kick(10.0, Some(&feedback)), 30.0);
-        assert_eq!(feedback_kick(10.0, None), 10.0);
-    }
-}

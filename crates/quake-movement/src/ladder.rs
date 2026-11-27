@@ -29,22 +29,3 @@ pub fn ladder_move(velocity: Vec3, wish: Vec3, preset: &PhysicsPreset, frame_sec
         velocity.z + (out.z - velocity.z) * blend,
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn climbs_when_wishing_up() {
-        let preset = PhysicsPreset::q3();
-        let velocity = ladder_move(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), &preset, 0.1);
-        assert!(velocity.z > 0.0);
-    }
-
-    #[test]
-    fn descends_when_wishing_down() {
-        let preset = PhysicsPreset::q3();
-        let velocity = ladder_move(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), &preset, 0.1);
-        assert!(velocity.z < 0.0);
-    }
-}

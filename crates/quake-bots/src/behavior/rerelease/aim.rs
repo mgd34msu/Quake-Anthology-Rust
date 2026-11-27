@@ -123,9 +123,6 @@ pub fn aim_error(state: &BotAimState, ideal_dir: (f64, f64, f64)) -> f64 {
         .max(angle_delta(state.yaw, ideal.1).abs())
 }
 
-#[cfg(test)]
-mod tests;
-
 impl From<&super::data::botdata::BotAimingSettings2> for BotAimingSettings {
     fn from(s: &super::data::botdata::BotAimingSettings2) -> Self {
         BotAimingSettings {

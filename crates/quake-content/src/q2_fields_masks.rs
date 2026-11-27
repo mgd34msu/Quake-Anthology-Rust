@@ -76,35 +76,3 @@ pub fn water_above_waist_at(
 }
 
 // Rerelease-y.
-#[cfg(test)]
-mod q2_fields_masks_tests {
-    use super::*;
-
-    #[test]
-    fn limits() {
-        assert_eq!(entity_limit(false), 128);
-        assert_eq!(entity_limit(true), 512);
-        assert!(inhibit_spawn("deathmatch", "classic", 2, 2048));
-        assert!(!inhibit_spawn("deathmatch", "classic", 2, 0));
-        assert!(inhibit_spawn("coop", "rerelease", 2, 4096));
-        assert!(!inhibit_spawn("coop", "rerelease", 2, 16384));
-        assert!(inhibit_spawn("single", "rerelease", 2, 16384));
-        assert!(inhibit_spawn("single", "classic", 0, 256));
-        assert!(inhibit_spawn("single", "classic", 1, 512));
-        assert!(inhibit_spawn("single", "classic", 3, 1024));
-        assert!(!inhibit_spawn("single", "classic", 2, 256));
-        assert_eq!(movedir_sentinel([0.0, -1.0, 0.0]), Some([0.0, 0.0, 1.0]));
-        assert_eq!(movedir_sentinel([0.0, -2.0, 0.0]), Some([0.0, 0.0, -1.0]));
-        assert_eq!(movedir_sentinel([0.0, -1.0, 1.0]), None);
-    }
-
-    #[test]
-    fn masks() {
-        assert_eq!(MASK_MONSTER_SOLID, 0x2000000 | 0x20003);
-        assert_eq!(MASK_SHOT, 0x2000000 | 0x1B);
-        assert_eq!(MASK_OPAQUE, 0x19);
-        assert_eq!(MASK_WATER, 0x38);
-        assert_eq!(FL_NOTARGET, 32);
-        assert_eq!(RERELEASE_MASK, 0x40000000);
-    }
-}

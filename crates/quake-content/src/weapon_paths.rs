@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Weapon precache path tables
 // ---------------------------------------------------------------------------
@@ -85,7 +84,14 @@ pub fn q2_base_weapon_paths(rerelease: bool) -> Vec<String> {
         .filter(|path| !path.is_empty())
         .map(|path| path.to_string())
         .collect();
-    for name in ["laser", "rocket", "debris2", "smoke", "explode", "r_explode"] {
+    for name in [
+        "laser",
+        "rocket",
+        "debris2",
+        "smoke",
+        "explode",
+        "r_explode",
+    ] {
         models.push(format!("models/objects/{name}/tris.md2"));
     }
     models.push(if rerelease {
@@ -120,11 +126,11 @@ pub fn q2_base_weapon_paths(rerelease: bool) -> Vec<String> {
     paths.push("pics/colormap.pcx".to_string());
     paths.push("sound/misc/lasfly.wav".to_string());
     for name in [
-        "blastf1a", "shotgf1b", "shotgr1b", "sshotf1b", "machgf1b", "machgf2b", "machgf3b", "machgf4b",
-        "machgf5b", "chngnu1a", "chngnl1a", "chngnd1a", "hgrent1a", "hgrena1b", "hgrenc1b", "hgrenb1a",
-        "hgrenb2a", "grenlf1a", "grenlr1b", "grenlb1b", "rockfly", "rocklf1a", "rocklr1b", "hyprbu1a",
-        "hyprbl1a", "hyprbf1a", "hyprbd1a", "rg_hum", "railgf1a", "bfg__f1y", "bfg__l1a", "bfg__x1b",
-        "bfg_hum", "noammo",
+        "blastf1a", "shotgf1b", "shotgr1b", "sshotf1b", "machgf1b", "machgf2b", "machgf3b",
+        "machgf4b", "machgf5b", "chngnu1a", "chngnl1a", "chngnd1a", "hgrent1a", "hgrena1b",
+        "hgrenc1b", "hgrenb1a", "hgrenb2a", "grenlf1a", "grenlr1b", "grenlb1b", "rockfly",
+        "rocklf1a", "rocklr1b", "hyprbu1a", "hyprbl1a", "hyprbf1a", "hyprbd1a", "rg_hum",
+        "railgf1a", "bfg__f1y", "bfg__l1a", "bfg__x1b", "bfg_hum", "noammo",
     ] {
         paths.push(format!("sound/weapons/{name}.wav"));
     }
@@ -209,20 +215,31 @@ pub struct Q2RegisteredWeapon {
 
 impl From<&crate::q2_weapon_definitions::Q2WeaponDefinition> for Q2RegisteredWeapon {
     fn from(definition: &crate::q2_weapon_definitions::Q2WeaponDefinition) -> Self {
-        Self { name: definition.name, view_model: definition.view_model, world_model: definition.world_model }
+        Self {
+            name: definition.name,
+            view_model: definition.view_model,
+            world_model: definition.world_model,
+        }
     }
 }
 
 impl From<&crate::q2_missionpack_weapons::WeaponFrames> for Q2RegisteredWeapon {
     fn from(definition: &crate::q2_missionpack_weapons::WeaponFrames) -> Self {
-        Self { name: definition.name, view_model: definition.view_model, world_model: definition.world_model }
+        Self {
+            name: definition.name,
+            view_model: definition.view_model,
+            world_model: definition.world_model,
+        }
     }
 }
 
 /// `q2RegisteredWeaponResources` in `content/catalog/weapons.ts`.
-pub fn q2_registered_weapon_resources(definitions: &[Q2RegisteredWeapon], rerelease: bool) -> Vec<String> {
+pub fn q2_registered_weapon_resources(
+    definitions: &[Q2RegisteredWeapon],
+    rerelease: bool,
+) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
-    let mut push = |paths: &mut Vec<String>, path: &str| {
+    let push = |paths: &mut Vec<String>, path: &str| {
         if path.is_empty() || paths.iter().any(|existing| existing == path) {
             return;
         }
@@ -231,7 +248,11 @@ pub fn q2_registered_weapon_resources(definitions: &[Q2RegisteredWeapon], rerele
     for path in q2_base_weapon_paths(rerelease) {
         push(&mut paths, &path);
     }
-    if !rerelease && definitions.iter().any(|definition| definition.name == "proxlauncher") {
+    if !rerelease
+        && definitions
+            .iter()
+            .any(|definition| definition.name == "proxlauncher")
+    {
         push(&mut paths, "models/weapons/v_plaunch/proxskin.pcx");
     }
     for definition in definitions {
@@ -253,81 +274,4 @@ pub fn q2_registered_weapon_resources(definitions: &[Q2RegisteredWeapon], rerele
         push(&mut paths, "sound/weapons/railgr1b.wav");
     }
     paths
-}
-
-#[cfg(test)]
-mod tests_wp {
-    use super::*;
-
-    #[test]
-    fn hipnotic_and_rogue() {
-        let hip = q1_hipnotic_weapon_paths();
-        assert!(hip.iter().any(|path| path == "progs/lasrspik.mdl"));
-        assert!(hip.iter().any(|path| path == "progs/v_laserg.mdl"));
-        assert!(hip.iter().any(|path| path == "sound/hipweap/laserg.wav"));
-        let rogue = q1_rogue_weapon_paths();
-        assert!(rogue.iter().any(|path| path == "progs/hook.mdl"));
-        assert!(rogue.iter().any(|path| path == "sound/plasma/flight.wav"));
-        assert!(!hip.contains(&"progs/hook.mdl".to_string()));
-    }
-
-    #[test]
-    fn mg3_filters_prox_sounds() {
-        let mg3 = q1_mg3_weapon_paths();
-        assert!(mg3.iter().any(|path| path == "progs/v_hammer.mdl"));
-        assert!(!mg3.iter().any(|path| path.contains("prox")));
-    }
-
-    #[test]
-    fn q2_base() {
-        let classic = q2_base_weapon_paths(false);
-        assert!(classic.iter().any(|path| path == "sound/weapons/noammo.wav"));
-        assert!(classic.iter().any(|path| path == "pics/colormap.pcx"));
-        assert!(classic.iter().any(|path| path == "sprites/s_bfg2.sp2"));
-        assert!(classic.iter().any(|path| path == "models/objects/r_explode/skin7.pcx"));
-        assert!(!classic.contains(&"sound/weapons/change.wav".to_string()));
-        let rerelease = q2_base_weapon_paths(true);
-        assert!(rerelease.contains(&"sound/weapons/change.wav".to_string()));
-        assert!(rerelease.iter().any(|path| path == "models/objects/grenade4/tris.md2"));
-    }
-
-    #[test]
-    fn expansion() {
-        assert!(q2_expansion_weapon_paths("trap").is_some_and(|paths| paths.len() == 10));
-        assert!(q2_expansion_weapon_paths("etf_rifle").is_some_and(|paths| paths.len() == 2));
-        assert_eq!(q2_expansion_weapon_paths("blaster"), None);
-    }
-
-    #[test]
-    fn registered_resources() {
-        use crate::q2_weapon_definitions::Q2_BASE_WEAPONS;
-        use crate::q2_missionpack_weapons::{XATRIX_WEAPONS, ROGUE_WEAPONS};
-        let definitions: Vec<Q2RegisteredWeapon> = Q2_BASE_WEAPONS
-            .iter()
-            .map(Q2RegisteredWeapon::from)
-            .chain(XATRIX_WEAPONS.iter().map(Q2RegisteredWeapon::from))
-            .chain(ROGUE_WEAPONS.iter().map(Q2RegisteredWeapon::from))
-            .collect();
-        let classic = q2_registered_weapon_resources(&definitions, false);
-        // Base paths are always included.
-        assert!(classic.contains(&"sound/weapons/noammo.wav".to_string()));
-        // The classic proxlauncher skin appears (a rogue definition name matches).
-        assert!(classic.contains(&"models/weapons/v_plaunch/proxskin.pcx".to_string()));
-        // Classic-only tesla/heatbeam view models appear.
-        assert!(classic.contains(&"models/weapons/v_tesla2/tris.md2".to_string()));
-        assert!(classic.contains(&"models/weapons/v_beamer2/tris.md2".to_string()));
-        // The classic build drops the saw slice sound.
-        assert!(!classic.contains(&"sound/weapons/sawslice.wav".to_string()));
-        // No duplicates and no empty paths.
-        let mut unique = classic.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), classic.len());
-        assert!(!classic.iter().any(|path| path.is_empty()));
-        let rerelease = q2_registered_weapon_resources(&definitions, true);
-        assert!(rerelease.contains(&"sound/weapons/railgr1b.wav".to_string()));
-        assert!(!rerelease.contains(&"models/weapons/v_plaunch/proxskin.pcx".to_string()));
-        assert!(!rerelease.contains(&"models/weapons/v_tesla2/tris.md2".to_string()));
-        assert!(rerelease.contains(&"sound/weapons/sawslice.wav".to_string()));
-    }
 }

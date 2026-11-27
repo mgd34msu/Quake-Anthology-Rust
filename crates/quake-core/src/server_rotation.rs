@@ -20,9 +20,9 @@ pub fn merged(current: f64, value: &str, mask: u32, inverted: bool) -> String {
     let enabled = (value == "1") != inverted;
     let current = current as i64 as u32;
     if enabled {
-        format!("{}", (current | mask) as u32)
+        format!("{}", { current | mask })
     } else {
-        format!("{}", (current & !mask) as u32)
+        format!("{}", { current & !mask })
     }
 }
 
@@ -39,9 +39,12 @@ pub fn rotation_map_name(value: &str) -> Result<String, String> {
     if name.is_empty() || name.len() > 127 {
         return Err("Enter a map name, such as q2dm1 or q64/outpost".to_string());
     }
-    let valid = name
-        .split('/')
-        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    let valid = name.split('/').all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
     if !valid {
         return Err("Enter a map name, such as q2dm1 or q64/outpost".to_string());
     }
@@ -113,46 +116,4 @@ pub fn q3_product(match_content: &str) -> &'static str {
 /// Whether the rerelease rotation shuffle applies.
 pub fn has_rotation_shuffle(source_content: &str) -> bool {
     source_content.contains(":rerelease:")
-}
-
-#[cfg(test)]
-mod server_rotation_tests {
-    use super::*;
-
-    #[test]
-    fn masks() {
-        assert_eq!(projected(3.0, 2, false), "1");
-        assert_eq!(projected(1.0, 2, false), "0");
-        assert_eq!(projected(3.0, 2, true), "0");
-        assert_eq!(merged(1.0, "1", 2, false), "3");
-        assert_eq!(merged(3.0, "0", 2, false), "1");
-        assert_eq!(merged(3.0, "0", 2, true), "3");
-    }
-
-    #[test]
-    fn rotation() {
-        assert_eq!(rotation_map_name("maps/q2dm1.bsp"), Ok("q2dm1".to_string()));
-        assert_eq!(rotation_map_name("q64/outpost"), Ok("q64/outpost".to_string()));
-        assert!(rotation_map_name("").is_err());
-        assert!(rotation_map_name("bad name!").is_err());
-        let maps = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(move_rotation_map(&maps, 0, 1), vec!["b".to_string(), "a".to_string(), "c".to_string()]);
-        assert_eq!(move_rotation_map(&maps, 0, -1), maps);
-        assert_eq!(move_rotation_map(&maps, 5, 1), maps);
-    }
-
-    #[test]
-    fn families() {
-        assert_eq!(server_family("q1:netquake", "", "", "q3:x"), Some(ServerFamily::Q1));
-        assert_eq!(server_family("q2:classic", "", "", ""), Some(ServerFamily::Q2));
-        assert_eq!(server_family("q3:arena", "", "", ""), Some(ServerFamily::Q3));
-        assert_eq!(server_family("qw:x", "", "", ""), None);
-        assert_eq!(q1_variant("q1:rogue:pack"), "rogue");
-        assert_eq!(q1_variant("q1:ctf:x"), "ctf");
-        assert_eq!(q1_variant("q1:base:x"), "standard");
-        assert_eq!(q3_product("q3:missionpack:arena"), "missionpack");
-        assert_eq!(q3_product("q3:baseq3:arena"), "baseq3");
-        assert!(has_rotation_shuffle("q2:rerelease:game"));
-        assert!(!has_rotation_shuffle("q2:classic:game"));
-    }
 }

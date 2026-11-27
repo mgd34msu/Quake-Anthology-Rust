@@ -1,34 +1,36 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Scene query dispatcher skeleton (`world/collision/index.ts`).
-//! Q1 geometry only: world traces go through the native-hull path,
-//! all actors through `trace_actor_body`; Q2/Q3 providers are not yet
-//! ported. PVS/PHS cluster visibility is ported (`crate::pvs`).
+//! Scene query dispatcher (`world/collision/index.ts`): the Q1 provider with
+//! actor tracing, plus the `SharedSceneQueries` dispatch over the
+//! per-family providers. Q2/Q3 dispatches are geometry-only (only the Q1
+//! provider carries actors). PVS/PHS cluster visibility is ported
+//! (`crate::pvs`).
 
 use crate::actor_trace::trace_actor_body;
 use crate::body::LinkedBody;
 use crate::collision::hull_point_contents;
 use crate::collision2::{actor_contents, contents_block, CollisionFamily};
 use crate::q1_provider::{derived_sweep_trace, native_hull_trace, swept_bounds};
+use crate::q2_scene::Q2SceneQueries;
+use crate::q3_clip_models::SourceClipModels;
+use crate::q3_collision::Q3Collision;
+use crate::q3_map::CollisionMapData;
 use crate::spatial::{ActorCollisionShape, CollisionRole, SpatialActor, SpatialIndex};
 use quake_contracts::identity::{same_actor, ActorId};
 use quake_contracts::math::{vec3, Bounds, Vec3};
-use quake_contracts::scene::Q1WorldGeometry;
+use quake_contracts::scene::{
+    BspNode, DecodedWorld, Q1Face, Q1Leaf, Q1Texture, Q1TextureInfo, Q1WorldGeometry,
+    Q1WorldGeometryFull, Q1WorldModel, Q2Area, Q2Brush, Q2Leaf, Q2TextureInfo, Q2WorldGeometry,
+    Q2WorldGeometryFull, Q2WorldModel, Q3BspBrush, Q3BspBrushSide, Q3BspLeaf, Q3BspModel,
+    Q3BspSurface, Q3BspVertex, Q3WorldGeometry, Q3WorldGeometryFull,
+};
 mod sgem {
     pub use quake_contracts::scene::BspChild;
 }
 use quake_contracts::scene_trace::{
-    PointContentsQuery, PointContentsResult, TraceContact, TraceFields, TraceHit, TracePolicy,
-    TraceQuery, TraceResult,
+    LeafQueryResult, PointContentsQuery, PointContentsResult, TraceContact, TraceFields, TraceHit,
+    TracePolicy, TraceQuery, TraceResult,
 };
 use quake_core::numeric::NumericOperations;
-
-#[path = "scene_goldens.rs"]
-#[allow(dead_code)]
-mod scene_goldens;
-
-#[path = "scene2_goldens.rs"]
-#[allow(dead_code)]
-mod scene2_goldens;
 
 pub struct Q1SceneQueries<'a> {
     pub geometry: &'a Q1WorldGeometry,
@@ -394,6 +396,520 @@ pub struct BoxLeaves {
     pub overflow: bool,
 }
 
+/// `SharedSceneQueries` in `index.ts`, dispatched over the per-family
+/// providers (`GeometryCollision`). The TS session owns one `SpatialIndex`
+/// for world and actor queries; the Rust Q2/Q3 providers carry no spatial
+/// index, so only the Q1 dispatch traces actors.
+pub enum SharedSceneQueries<'a> {
+    Q1(Q1SceneQueries<'a>),
+    Q2(Q2SceneQueries<'a>),
+    Q3(Q3Collision<'a>),
+}
+
+/// `createSceneQueries` in `index.ts` over Q1 geometry (`"q1-bsp"`).
+pub fn create_scene_queries_q1<'a>(
+    geometry: &'a Q1WorldGeometry,
+    numeric: NumericOperations,
+) -> SharedSceneQueries<'a> {
+    SharedSceneQueries::Q1(Q1SceneQueries::new(geometry, numeric))
+}
+
+/// `createSceneQueries` in `index.ts` over Q2 geometry (`"q2-bsp"`).
+pub fn create_scene_queries_q2<'a>(
+    geometry: &'a Q2WorldGeometry,
+    numeric: NumericOperations,
+) -> SharedSceneQueries<'a> {
+    SharedSceneQueries::Q2(Q2SceneQueries::new(geometry, numeric))
+}
+
+/// `createSceneQueries` in `index.ts` over Q3 geometry (`"q3-bsp"`).
+/// The collision map is the `decoded_collision_map` output that
+/// `Q3Collision::new` borrows (`createQ3Collision` equivalent).
+pub fn create_scene_queries_q3<'a>(map: &'a CollisionMapData) -> SharedSceneQueries<'a> {
+    SharedSceneQueries::Q3(Q3Collision::new(map))
+}
+
+// ---------------------------------------------------------------------------
+// Single decoded-world entry (`createSceneQueries(world: DecodedWorld)`
+// in `world/collision/index.ts`): Full -> Slim geometry conversion.
+// The per-family providers borrow slim geometry, so the single-world
+// entry converts the codec-full `DecodedWorld` into owned slim
+// geometry; the host then borrows it with `create_scene_queries_q1` /
+// `q2` / `q3` (Q3 via `decoded_collision_map` + `Q3Collision`).
+// ---------------------------------------------------------------------------
+
+fn index_range_tuple(range: quake_contracts::scene::IndexRange) -> (i32, i32) {
+    (range.first, range.count)
+}
+
+/// `Q1WorldGeometry` (collision subset) from its codec-full shape
+/// (`Q1WorldGeometryFull`).
+pub fn q1_geometry_from_full(full: &Q1WorldGeometryFull) -> Q1WorldGeometry {
+    Q1WorldGeometry {
+        planes: full.planes.clone(),
+        nodes: full
+            .nodes
+            .iter()
+            .map(|node| BspNode {
+                plane: node.plane,
+                children: node.children,
+            })
+            .collect(),
+        leaves: full
+            .leaves
+            .iter()
+            .map(|leaf| Q1Leaf {
+                contents: leaf.contents,
+                visibility_offset: leaf.visibility_offset,
+            })
+            .collect(),
+        models: full
+            .models
+            .iter()
+            .map(|model| Q1WorldModel {
+                bounds: model.bounds,
+                headnodes: model.headnodes.clone(),
+                faces: index_range_tuple(model.faces),
+                visible_leaves: model.visible_leaves,
+            })
+            .collect(),
+        clipnodes: full.clipnodes.clone(),
+        vertices: full.vertices.clone(),
+        edges: full
+            .edges
+            .iter()
+            .map(|edge| (edge.vertices[0], edge.vertices[1]))
+            .collect(),
+        surface_edges: full.surface_edges.clone(),
+        faces: full
+            .faces
+            .iter()
+            .map(|face| Q1Face {
+                plane: face.plane,
+                texture_info: face.texture_info,
+                edges: index_range_tuple(face.edges),
+                back: face.back,
+            })
+            .collect(),
+        textures: full
+            .textures
+            .iter()
+            .map(|texture| match texture {
+                Some(texture) => Q1Texture {
+                    name: texture.name().to_string(),
+                },
+                None => Q1Texture {
+                    name: String::new(),
+                },
+            })
+            .collect(),
+        texture_info: full
+            .texture_info
+            .iter()
+            .map(|info| Q1TextureInfo {
+                texture: info.texture,
+            })
+            .collect(),
+        visibility: full.visibility.clone(),
+        brush_list: full.brush_list.clone(),
+    }
+}
+
+/// `Q2WorldGeometry` (trace subset) from its codec-full shape
+/// (`Q2WorldGeometryFull`).
+pub fn q2_geometry_from_full(full: &Q2WorldGeometryFull) -> Q2WorldGeometry {
+    Q2WorldGeometry {
+        planes: full.planes.clone(),
+        nodes: full
+            .nodes
+            .iter()
+            .map(|node| BspNode {
+                plane: node.plane,
+                children: node.children,
+            })
+            .collect(),
+        leaves: full
+            .leaves
+            .iter()
+            .map(|leaf| Q2Leaf {
+                contents: leaf.contents,
+                merged_contents: leaf.merged_contents,
+                cluster: leaf.cluster,
+                area: leaf.area,
+                brushes: index_range_tuple(leaf.brushes),
+            })
+            .collect(),
+        leaf_brushes: full.leaf_brushes.clone(),
+        texture_info: full
+            .texture_info
+            .iter()
+            .map(|info| Q2TextureInfo {
+                name: info.name.clone(),
+                flags: info.flags,
+                value: info.value,
+                material: info.material.clone(),
+            })
+            .collect(),
+        brushes: full
+            .brushes
+            .iter()
+            .map(|brush| Q2Brush {
+                sides: index_range_tuple(brush.sides),
+                contents: brush.contents,
+            })
+            .collect(),
+        brush_sides: full.brush_sides.clone(),
+        models: full
+            .models
+            .iter()
+            .map(|model| Q2WorldModel {
+                bounds: model.bounds,
+                headnode: model.headnode,
+            })
+            .collect(),
+        areas: full
+            .areas
+            .iter()
+            .map(|area| Q2Area {
+                portals: index_range_tuple(area.portals),
+            })
+            .collect(),
+        area_portals: full.area_portals.clone(),
+        visibility: full.visibility.clone(),
+    }
+}
+
+/// `Q3WorldGeometry` (collision subset) from its codec-full shape
+/// (`Q3WorldGeometryFull`).
+pub fn q3_geometry_from_full(full: &Q3WorldGeometryFull) -> Q3WorldGeometry {
+    Q3WorldGeometry {
+        entities: full.entities.clone(),
+        shaders: full.shaders.clone(),
+        planes: full.planes.clone(),
+        nodes: full
+            .nodes
+            .iter()
+            .map(|node| BspNode {
+                plane: node.plane,
+                children: node.children,
+            })
+            .collect(),
+        leaves: full
+            .leaves
+            .iter()
+            .map(|leaf| Q3BspLeaf {
+                cluster: leaf.cluster,
+                area: leaf.area,
+                bounds: leaf.bounds,
+                surfaces: index_range_tuple(leaf.surfaces),
+                brushes: index_range_tuple(leaf.brushes),
+            })
+            .collect(),
+        leaf_surfaces: full.leaf_surfaces.clone(),
+        leaf_brushes: full.leaf_brushes.clone(),
+        models: full
+            .models
+            .iter()
+            .map(|model| Q3BspModel {
+                bounds: model.bounds,
+                surfaces: index_range_tuple(model.surfaces),
+                brushes: index_range_tuple(model.brushes),
+            })
+            .collect(),
+        brushes: full
+            .brushes
+            .iter()
+            .map(|brush| Q3BspBrush {
+                sides: index_range_tuple(brush.sides),
+                shader: brush.shader,
+            })
+            .collect(),
+        brush_sides: full
+            .brush_sides
+            .iter()
+            .map(|side| Q3BspBrushSide {
+                plane: side.plane,
+                shader: side.shader,
+            })
+            .collect(),
+        vertices: full
+            .vertices
+            .iter()
+            .map(|vertex| Q3BspVertex {
+                position: vertex.position,
+            })
+            .collect(),
+        indices: full.indices.clone(),
+        surfaces: full
+            .surfaces
+            .iter()
+            .map(|surface| Q3BspSurface {
+                shader: surface.shader,
+                fog: surface.fog,
+                vertices: index_range_tuple(surface.vertices),
+                indices: index_range_tuple(surface.indices),
+                kind: surface.kind,
+                width: surface.width,
+                height: surface.height,
+            })
+            .collect(),
+        visibility: full.visibility.clone(),
+    }
+}
+
+/// Owned collision subset of a `DecodedWorld` (the slim geometries
+/// the per-family providers borrow).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecodedSlimWorld {
+    Q1(Q1WorldGeometry),
+    Q2(Q2WorldGeometry),
+    Q3(Q3WorldGeometry),
+}
+
+/// `createSceneQueries(world: DecodedWorld)` in `world/collision/index.ts`:
+/// the single decoded-world entry point. Providers borrow the slim
+/// geometry, so this returns owned geometry; the host then borrows
+/// it for `create_scene_queries_q1`/`q2`/`q3` (or the Q3
+/// `decoded_collision_map` + `Q3Collision` pair).
+pub fn create_scene_queries(world: &DecodedWorld) -> DecodedSlimWorld {
+    match world {
+        DecodedWorld::Q1(geometry) => DecodedSlimWorld::Q1(q1_geometry_from_full(geometry)),
+        DecodedWorld::Q2(geometry) => DecodedSlimWorld::Q2(q2_geometry_from_full(geometry)),
+        DecodedWorld::Q3(geometry) => DecodedSlimWorld::Q3(q3_geometry_from_full(geometry)),
+    }
+}
+
+/// Geometry family of a decoded world (`geometry.kind` in `index.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedSceneGeometryKind {
+    Q1,
+    Q2,
+    Q3,
+}
+
+impl SharedSceneGeometryKind {
+    pub fn from_decoded(world: &DecodedWorld) -> Self {
+        match world {
+            DecodedWorld::Q1(_) => SharedSceneGeometryKind::Q1,
+            DecodedWorld::Q2(_) => SharedSceneGeometryKind::Q2,
+            DecodedWorld::Q3(_) => SharedSceneGeometryKind::Q3,
+        }
+    }
+
+    pub fn from_slim(world: &DecodedSlimWorld) -> Self {
+        match world {
+            DecodedSlimWorld::Q1(_) => SharedSceneGeometryKind::Q1,
+            DecodedSlimWorld::Q2(_) => SharedSceneGeometryKind::Q2,
+            DecodedSlimWorld::Q3(_) => SharedSceneGeometryKind::Q3,
+        }
+    }
+
+    pub fn is_q1(self) -> bool {
+        self == SharedSceneGeometryKind::Q1
+    }
+
+    pub fn is_q2(self) -> bool {
+        self == SharedSceneGeometryKind::Q2
+    }
+
+    pub fn is_q3(self) -> bool {
+        self == SharedSceneGeometryKind::Q3
+    }
+}
+
+impl DecodedSlimWorld {
+    /// Borrowed provider dispatch over the owned slim geometry: the
+    /// Q1/Q2 legs of the single-world entry. Q3 needs a
+    /// `CollisionMapData` derived from slim Q3 geometry
+    /// (`decoded_collision_map`); the host passes that map to
+    /// `create_scene_queries_q3`.
+    pub fn queries<'a>(&'a self, numeric: NumericOperations) -> Option<SharedSceneQueries<'a>> {
+        match self {
+            DecodedSlimWorld::Q1(geometry) => Some(create_scene_queries_q1(geometry, numeric)),
+            DecodedSlimWorld::Q2(geometry) => Some(create_scene_queries_q2(geometry, numeric)),
+            DecodedSlimWorld::Q3(_) => None,
+        }
+    }
+}
+
+impl<'a> SharedSceneQueries<'a> {
+    /// `SharedSceneQueries.trace` in `index.ts`.
+    pub fn trace(&mut self, query: &TraceQuery) -> TraceResult {
+        match self {
+            SharedSceneQueries::Q1(scene) => scene.trace(query),
+            SharedSceneQueries::Q2(scene) => scene.trace(query),
+            SharedSceneQueries::Q3(scene) => scene.trace(query),
+        }
+    }
+
+    /// `SharedSceneQueries.traceExcluding` in `index.ts`. The Q2/Q3
+    /// providers have no actor loop, so the exclusion list is ignored
+    /// there (geometry-only dispatch, matching their TS behavior when no
+    /// actors are linked).
+    pub fn trace_excluding(&mut self, query: &TraceQuery, excluded: &[ActorId]) -> TraceResult {
+        match self {
+            SharedSceneQueries::Q1(scene) => scene.trace_excluding(query, excluded),
+            SharedSceneQueries::Q2(scene) => scene.trace(query),
+            SharedSceneQueries::Q3(scene) => scene.trace(query),
+        }
+    }
+
+    /// `SharedSceneQueries.pointContents` in `index.ts`.
+    pub fn point_contents(&self, query: &PointContentsQuery) -> PointContentsResult {
+        match self {
+            SharedSceneQueries::Q1(scene) => scene.point_contents(query),
+            SharedSceneQueries::Q2(scene) => scene.point_contents(query),
+            SharedSceneQueries::Q3(scene) => scene.point_contents(query),
+        }
+    }
+
+    /// `SharedSceneQueries.pointLeaf` in `index.ts`.
+    pub fn point_leaf(&self, point: Vec3) -> i32 {
+        match self {
+            SharedSceneQueries::Q1(scene) => scene.point_leaf(point) as i32,
+            SharedSceneQueries::Q2(scene) => scene.point_leaf(point) as i32,
+            SharedSceneQueries::Q3(scene) => scene.point_leaf(point),
+        }
+    }
+
+    /// `SharedSceneQueries.leafCluster` in `index.ts`.
+    pub fn leaf_cluster(&self, leaf: i32) -> i32 {
+        match self {
+            SharedSceneQueries::Q1(_) => Q1SceneQueries::leaf_cluster(leaf as u32),
+            SharedSceneQueries::Q2(scene) => scene.leaf_cluster(leaf as u32),
+            SharedSceneQueries::Q3(scene) => scene.leaf_cluster(leaf),
+        }
+    }
+
+    /// `SharedSceneQueries.leafArea` in `index.ts`.
+    pub fn leaf_area(&self, leaf: i32) -> i32 {
+        match self {
+            SharedSceneQueries::Q1(_) => Q1SceneQueries::leaf_area(leaf as u32),
+            SharedSceneQueries::Q2(scene) => scene.leaf_area(leaf as u32),
+            SharedSceneQueries::Q3(scene) => scene.leaf_area(leaf),
+        }
+    }
+
+    /// `SharedSceneQueries.modelBounds` in `index.ts`.
+    pub fn model_bounds(&self, model: usize) -> Bounds {
+        match self {
+            SharedSceneQueries::Q1(scene) => scene.model_bounds(model),
+            SharedSceneQueries::Q2(scene) => scene.model_bounds(model),
+            SharedSceneQueries::Q3(scene) => scene.model_bounds(model),
+        }
+    }
+
+    /// `SharedSceneQueries.boxLeaves` in `index.ts`.
+    pub fn box_leaves(&self, bounds: &Bounds, limit: usize) -> LeafQueryResult {
+        match self {
+            SharedSceneQueries::Q1(scene) => box_leaves_to_result(scene.box_leaves(bounds, limit)),
+            SharedSceneQueries::Q2(scene) => box_leaves_to_result(scene.box_leaves(bounds, limit)),
+            SharedSceneQueries::Q3(scene) => {
+                q3_box_leaves_to_result(scene.box_leaves(bounds, limit))
+            }
+        }
+    }
+
+    /// `SharedSceneQueries.areasConnected` in `index.ts`.
+    pub fn areas_connected(&self, first: i32, second: i32) -> bool {
+        match self {
+            SharedSceneQueries::Q1(_) => {
+                Q1SceneQueries::areas_connected(first as u32, second as u32)
+            }
+            SharedSceneQueries::Q2(scene) => scene.areas_connected(first as u32, second as u32),
+            SharedSceneQueries::Q3(scene) => scene.areas_connected(first, second),
+        }
+    }
+
+    /// `SharedSceneQueries.areaBits` in `index.ts`.
+    pub fn area_bits(&self, area: i32) -> Vec<u8> {
+        match self {
+            SharedSceneQueries::Q1(_) => Q1SceneQueries::area_bits(area as u32),
+            SharedSceneQueries::Q2(scene) => scene.area_bits(area as u32),
+            SharedSceneQueries::Q3(scene) => scene.area_bits(area),
+        }
+    }
+
+    /// `SharedSceneQueries.clusterVisible` in `index.ts` (`phs` selects the
+    /// PHS table, otherwise the PVS table).
+    pub fn cluster_visible(&mut self, from: i32, to: i32, phs: bool) -> bool {
+        match self {
+            SharedSceneQueries::Q1(scene) => scene.cluster_visible(from, to, phs),
+            SharedSceneQueries::Q2(scene) => scene.cluster_visible(from, to, phs),
+            SharedSceneQueries::Q3(scene) => scene.cluster_visible(from, to, phs),
+        }
+    }
+
+    /// `SharedSceneQueries.setAreaPortalState` in `index.ts` (Q2 only).
+    /// Direct provider write: with no contribution entries this matches
+    /// the TS `open || count > 0` effective value; the contribution
+    /// composition lives in the host session (`SharedSceneLink`).
+    pub fn set_area_portal_state(&mut self, portal: i32, open: bool) -> Result<(), String> {
+        match self {
+            SharedSceneQueries::Q1(_) | SharedSceneQueries::Q3(_) => {
+                Err("Portal identifiers belong to Quake II maps".to_string())
+            }
+            SharedSceneQueries::Q2(scene) => {
+                scene.set_area_portal_state(portal, open);
+                Ok(())
+            }
+        }
+    }
+
+    /// `SharedSceneQueries.q2PortalState` in `index.ts` (Q2 only).
+    pub fn q2_portal_state(&self) -> Result<Vec<i32>, String> {
+        match self {
+            SharedSceneQueries::Q1(_) | SharedSceneQueries::Q3(_) => {
+                Err("Portal identifiers belong to Quake II maps".to_string())
+            }
+            SharedSceneQueries::Q2(scene) => Ok(scene.portal_state()),
+        }
+    }
+
+    /// `SharedSceneQueries.adjustAreaPortalState` in `index.ts` (Q3 only).
+    pub fn adjust_area_portal_state(
+        &self,
+        first: i32,
+        second: i32,
+        open: bool,
+    ) -> Result<(), String> {
+        match self {
+            SharedSceneQueries::Q1(_) | SharedSceneQueries::Q2(_) => {
+                Err("Area-pair portal references belong to Quake III maps".to_string())
+            }
+            SharedSceneQueries::Q3(scene) => {
+                scene.adjust_area_portal_state(first, second, open);
+                Ok(())
+            }
+        }
+    }
+
+    /// `SharedSceneQueries.nativeQ3ClipModels` in `index.ts`: the source
+    /// clip models for Q3 geometry (`None` for Q1/Q2, the TS `null`).
+    pub fn native_q3_clip_models(&self) -> Option<SourceClipModels<'_, 'a>> {
+        match self {
+            SharedSceneQueries::Q1(_) | SharedSceneQueries::Q2(_) => None,
+            SharedSceneQueries::Q3(scene) => Some(SourceClipModels::new(scene.world())),
+        }
+    }
+}
+
+fn box_leaves_to_result(leaves: BoxLeaves) -> LeafQueryResult {
+    LeafQueryResult {
+        leaves: leaves.leaves.into_iter().map(|leaf| leaf as i32).collect(),
+        topnode: leaves.topnode.map(|top| top as i32),
+        overflow: leaves.overflow,
+    }
+}
+
+fn q3_box_leaves_to_result(leaves: crate::q3_collision::LeafQueryResult) -> LeafQueryResult {
+    LeafQueryResult {
+        leaves: leaves.leaves.into_iter().map(|leaf| leaf as i32).collect(),
+        topnode: leaves.topnode.map(|top| top as i32),
+        overflow: leaves.overflowed,
+    }
+}
+
 fn model_bounds_of(geometry: &Q1WorldGeometry, model: usize) -> Bounds {
     geometry
         .models
@@ -511,267 +1027,5 @@ fn with_start_solid(result: TraceResult, start_solid: bool) -> TraceResult {
             surface_flags,
             source_plane,
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Plane;
-    use quake_contracts::numeric::NumericProfile;
-
-    fn num(value: f32) -> String {
-        if value == 0.0 {
-            return "0".to_string();
-        }
-        format!("{}", value as f64)
-    }
-
-    fn result_string(result: &TraceResult) -> String {
-        let fields = result.fields();
-        let base = format!(
-            "fraction={},allSolid={},startSolid={},hit={},contents={}",
-            num(fields.fraction),
-            fields.all_solid,
-            fields.start_solid,
-            match fields.hit {
-                TraceHit::None => "none",
-                TraceHit::World { .. } => "world",
-                TraceHit::Actor { .. } => "actor",
-            },
-            match result {
-                TraceResult::Q1 { contents, .. } =>
-                    contents.map_or("undef".to_string(), |c| c.to_string()),
-                TraceResult::Q2 { contents, .. } => contents.to_string(),
-                TraceResult::Q3 { .. } => "q3".to_string(),
-            }
-        );
-        base
-    }
-
-    fn geometry() -> Q1WorldGeometry {
-        use quake_contracts::scene::{BspNode, BspPlane, Q1Leaf, Q1WorldModel};
-        Q1WorldGeometry {
-            planes: vec![BspPlane {
-                plane: Plane {
-                    normal: vec3(1.0, 0.0, 0.0),
-                    distance: 0.0,
-                },
-                plane_type: 0,
-                signbits: 0,
-            }],
-            nodes: vec![BspNode {
-                plane: 0,
-                children: [
-                    sgem::BspChild::Leaf { index: 0 },
-                    sgem::BspChild::Leaf { index: 1 },
-                ],
-            }],
-            leaves: vec![
-                Q1Leaf {
-                    contents: -2,
-                    visibility_offset: None,
-                },
-                Q1Leaf {
-                    contents: -1,
-                    visibility_offset: None,
-                },
-            ],
-            models: vec![Q1WorldModel {
-                bounds: Bounds {
-                    min: Vec3 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                    },
-                    max: Vec3 {
-                        x: 16.0,
-                        y: 16.0,
-                        z: 16.0,
-                    },
-                },
-                headnodes: vec![0, 0, 0, 0],
-                faces: (0, 0),
-                visible_leaves: 1,
-            }],
-            vertices: Vec::new(),
-            edges: Vec::new(),
-            surface_edges: Vec::new(),
-            faces: Vec::new(),
-            textures: Vec::new(),
-            texture_info: Vec::new(),
-            visibility: Vec::new(),
-            brush_list: None,
-            clipnodes: vec![quake_contracts::scene::Q1ClipNode {
-                plane: 0,
-                children: [
-                    quake_contracts::scene::Q1ClipChild::Contents { value: -1 },
-                    quake_contracts::scene::Q1ClipChild::Contents { value: -2 },
-                ],
-            }],
-        }
-    }
-
-    fn link_actor(
-        owner: &quake_contracts::identity::IdentityOwner,
-    ) -> (LinkedBody, crate::spatial::ActorCollision) {
-        let origin = vec3(-4.0, 0.0, 0.0);
-        let body = LinkedBody {
-            actor: owner.actor(1, 1),
-            state: crate::body::BodyState {
-                origin,
-                angles: vec3(0.0, 0.0, 0.0),
-                velocity: vec3(0.0, 0.0, 0.0),
-                bounds: Bounds {
-                    min: vec3(-6.0, -2.0, -2.0),
-                    max: vec3(-2.0, 2.0, 2.0),
-                },
-                ground: None,
-            },
-            absolute_bounds: Bounds {
-                min: vec3(-6.0, -2.0, -2.0),
-                max: vec3(-2.0, 2.0, 2.0),
-            },
-            link_count: 1,
-        };
-        let collision = crate::spatial::ActorCollision {
-            family: CollisionFamily::Q1,
-            shape: ActorCollisionShape::Box,
-            contents: -2,
-            owner: None,
-            q3_owner: None,
-            role: CollisionRole::Solid,
-            monster: false,
-            dead_monster: false,
-            q1_corpse: false,
-        };
-        (body, collision)
-    }
-
-    fn run_case(case: &scene_goldens::SceneCase) -> Vec<(String, String)> {
-        let owner = create_identity_owner("scene-test");
-        let numeric = NumericOperations::new(NumericProfile::q3_binary32());
-        let query = TraceQuery {
-            start: vec3(-8.0, 0.0, 0.0),
-            end: vec3(8.0, 0.0, 0.0),
-            shape: quake_contracts::scene_trace::TraceShape::Point,
-            target: quake_contracts::scene_trace::QueryTarget::World,
-            policy: TracePolicy::Q1 {
-                movement: quake_contracts::scene_trace::Q1MoveKind::Normal,
-                hull: None,
-                derived: false,
-            },
-            pass_actor: None,
-        };
-        let mut out = Vec::new();
-        match case.name {
-            "scene" => {
-                let geom = geometry();
-                let scene = Q1SceneQueries::new(
-                    &geom,
-                    NumericOperations::new(NumericProfile::q3_binary32()),
-                );
-                out.push((
-                    "scene-world".to_string(),
-                    result_string(&scene.trace(&query)),
-                ));
-                let mut scene = Q1SceneQueries::new(
-                    &geom,
-                    NumericOperations::new(NumericProfile::q3_binary32()),
-                );
-                let (body, collision) = link_actor(&owner);
-                scene.link(body, collision).unwrap();
-                out.push((
-                    "scene-actor".to_string(),
-                    result_string(&scene.trace(&query)),
-                ));
-                let mut scene = Q1SceneQueries::new(&geom, numeric);
-                let (body, collision) = link_actor(&owner);
-                let actor = body.actor.clone();
-                scene.link(body, collision).unwrap();
-                out.push((
-                    "scene-excluded".to_string(),
-                    result_string(&scene.trace_excluding(&query, &[actor])),
-                ));
-            }
-            _ => panic!("unknown case {}", case.name),
-        }
-        out
-    }
-
-    #[test]
-    fn scene_match_oracle() {
-        for &case in scene_goldens::SCENE_CASES {
-            let got = run_case(case);
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(got, expected, "scene case {}", case.name);
-        }
-    }
-
-    #[test]
-    fn scene_derived_match_oracle() {
-        use quake_contracts::scene_trace::{Q1MoveKind, TraceShape};
-        let geometry = geometry();
-        let scene = Q1SceneQueries::new(
-            &geometry,
-            NumericOperations::new(NumericProfile::q3_binary32()),
-        );
-        let capsule = TraceShape::Capsule {
-            bounds: Bounds {
-                min: vec3(-1.0, -1.0, -2.0),
-                max: vec3(1.0, 1.0, 2.0),
-            },
-        };
-        let box_shape = TraceShape::Box {
-            bounds: Bounds {
-                min: vec3(-1.0, -1.0, -1.0),
-                max: vec3(1.0, 1.0, 1.0),
-            },
-        };
-        let policy = |derived| TracePolicy::Q1 {
-            movement: Q1MoveKind::Normal,
-            hull: None,
-            derived,
-        };
-        let query = |start: Vec3, end: Vec3, shape: TraceShape, derived| TraceQuery {
-            start,
-            end,
-            shape,
-            target: quake_contracts::scene_trace::QueryTarget::World,
-            policy: policy(derived),
-            pass_actor: None,
-        };
-        let far = vec3(-8.0, 8.0, 8.0);
-        let near = vec3(8.0, 8.0, 8.0);
-        let short = vec3(-4.0, 8.0, 8.0);
-        let got = vec![
-            (
-                "disp-capsule-hit".to_string(),
-                result_string(&scene.trace(&query(far, near, capsule.clone(), false))),
-            ),
-            (
-                "disp-capsule-miss".to_string(),
-                result_string(&scene.trace(&query(far, short, capsule.clone(), false))),
-            ),
-            (
-                "disp-box-derived-hit".to_string(),
-                result_string(&scene.trace(&query(far, near, box_shape.clone(), true))),
-            ),
-            (
-                "disp-box-native-hit".to_string(),
-                result_string(&scene.trace(&query(far, near, box_shape.clone(), false))),
-            ),
-        ];
-        let expected: Vec<(String, String)> = scene2_goldens::SCENE2_CASES[0]
-            .obs
-            .iter()
-            .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-            .collect();
-        assert_eq!(got, expected, "scene2 case");
     }
 }

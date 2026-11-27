@@ -818,7 +818,7 @@ pub const ALIAS_NORMALS: [Vec3Out; 162] = [
 
 /// `decodeAliasNormal` in `formats/q12-model/normals.ts`.
 pub fn decode_alias_normal(index: i64) -> Result<Vec3Out, String> {
-    if index < 0 || index >= 162 {
+    if !(0..162).contains(&index) {
         return Err(format!("Alias normal index {index} outside 0..161"));
     }
     Ok(ALIAS_NORMALS[index as usize])

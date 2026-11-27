@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_audio_music_host; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Application music host (live class) and Q2 event-sound host tables.
 //!
@@ -20,7 +19,7 @@
 
 use quake_content::catalog_index::{SyncAvailability, SyncInstalledCatalog};
 
-use crate::scores::{MuzzleFlashSound, music_file_cue, shuffled_tracks, world_music_track};
+use crate::scores::{music_file_cue, shuffled_tracks, world_music_track, MuzzleFlashSound};
 
 /// Music gain default (`private gain = 0.25` in TS).
 pub const DEFAULT_MUSIC_GAIN: f64 = 0.25;
@@ -115,7 +114,10 @@ impl MusicControls {
         for (index, slot) in remap.iter_mut().enumerate() {
             *slot = index as i64;
         }
-        Self { enabled: true, remap }
+        Self {
+            enabled: true,
+            remap,
+        }
     }
 
     /// `mappedTrack`: table lookup with identity fallback.
@@ -189,7 +191,10 @@ pub fn remap_q2_music_track(track: i64, remastered: bool, campaign: &str) -> i64
 /// catalog splits the TS `userContent` record into `user_root`
 /// plus user archives, so `user_root` presence is the TS
 /// `userContent !== null` test.
-fn own_tree_installed(catalog: &SyncInstalledCatalog, expectation_id: Option<&str>) -> Option<String> {
+fn own_tree_installed(
+    catalog: &SyncInstalledCatalog,
+    expectation_id: Option<&str>,
+) -> Option<String> {
     let expectation_id = expectation_id?;
     catalog
         .products
@@ -206,7 +211,10 @@ fn own_tree_installed(catalog: &SyncInstalledCatalog, expectation_id: Option<&st
 /// original campaigns share numbered soundtracks across Q1
 /// editions. `Err` mirrors the TS `catalog.product` throw on an
 /// unknown content id.
-pub fn q1_music_fallback(content: &str, catalog: &SyncInstalledCatalog) -> Result<Option<String>, String> {
+pub fn q1_music_fallback(
+    content: &str,
+    catalog: &SyncInstalledCatalog,
+) -> Result<Option<String>, String> {
     let selected = catalog.product(content)?;
     let alternate = crate::scores::q1_music_fallback_alternate(&selected.expectation_id);
     Ok(own_tree_installed(catalog, alternate))
@@ -214,7 +222,10 @@ pub fn q1_music_fallback(content: &str, catalog: &SyncInstalledCatalog) -> Resul
 
 /// `musicFallback` in `audio/music.ts`: supplement a classic Q2
 /// install only when its own music files do not satisfy a cue.
-pub fn music_fallback(content: &str, catalog: &SyncInstalledCatalog) -> Result<Option<String>, String> {
+pub fn music_fallback(
+    content: &str,
+    catalog: &SyncInstalledCatalog,
+) -> Result<Option<String>, String> {
     if let Some(paired) = q1_music_fallback(content, catalog)? {
         return Ok(Some(paired));
     }
@@ -319,13 +330,21 @@ pub struct ApplicationMusicHost<H: MusicPlaybackHost> {
 impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
     /// New host with the default 0.25 gain.
     pub fn new(host: H) -> Self {
+        Self::with_controls(host, MusicControls::new())
+    }
+
+    /// New host with an injected [`MusicControls`] (the TS
+    /// constructor's `controls` argument): the enabled/remap state
+    /// already lives with the caller and is shared with the host,
+    /// like the `readonly controls` field in TS.
+    pub fn with_controls(host: H, controls: MusicControls) -> Self {
         Self {
             host,
             current: None,
             automatic: None,
             request: 0,
             gain: DEFAULT_MUSIC_GAIN,
-            controls: MusicControls::new(),
+            controls,
             playing: false,
             paused: false,
             playing_track: None,
@@ -381,6 +400,11 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
             self.paused = false;
             self.host.resume_player();
         }
+    }
+
+    /// Shared CD controls (`readonly controls` in TS).
+    pub fn controls(&self) -> &MusicControls {
+        &self.controls
     }
 
     /// Current gain (`get volume()` in TS).
@@ -483,14 +507,20 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
         };
         match command.as_str() {
             "close" | "eject" => {
-                return format!("cd {command}: disc tray operations are unavailable with file-backed music.\n");
+                return format!(
+                    "cd {command}: disc tray operations are unavailable with file-backed music.\n"
+                );
             }
             "info" => {
                 let mut out = String::new();
                 if !self.controls.enabled {
                     out.push_str("CD music is disabled.\n");
                 } else if self.playing {
-                    let track = self.current.as_ref().map(|c| c.track.as_str()).unwrap_or("");
+                    let track = self
+                        .current
+                        .as_ref()
+                        .map(|c| c.track.as_str())
+                        .unwrap_or("");
                     let track = match self.playing_track {
                         Some(mapped) if mapped.to_string() != track => {
                             format!("{track} (mapped to {mapped})")
@@ -547,7 +577,8 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
                     })
                     .collect();
                 if tracks.len() > 99 || tracks.iter().any(|track| !(0..=255).contains(track)) {
-                    return "cd remap requires at most 99 track numbers from 0 through 255.\n".to_string();
+                    return "cd remap requires at most 99 track numbers from 0 through 255.\n"
+                        .to_string();
                 }
                 let _ = self.controls.set_remap(&tracks);
                 return String::new();
@@ -566,11 +597,12 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
         match command.as_str() {
             "play" | "loop" => {
                 let argument = args.get(1).copied().unwrap_or("");
-                let track: i64 = if argument.chars().all(|c| c.is_ascii_digit()) && !argument.is_empty() {
-                    argument.parse().unwrap_or(0)
-                } else {
-                    0
-                };
+                let track: i64 =
+                    if argument.chars().all(|c| c.is_ascii_digit()) && !argument.is_empty() {
+                        argument.parse().unwrap_or(0)
+                    } else {
+                        0
+                    };
                 if args.len() != 2 || !(1..=255).contains(&track) {
                     return format!("cd {command} <track 1..255>\n");
                 }
@@ -751,7 +783,12 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
             .current
             .as_ref()
             .is_some_and(|current| current.source.family == "q2");
-        let enabled = family_q2 && shuffle && self.automatic.as_ref().is_some_and(|a| !a.tracks.is_empty());
+        let enabled = family_q2
+            && shuffle
+            && self
+                .automatic
+                .as_ref()
+                .is_some_and(|a| !a.tracks.is_empty());
         let (flip, refill) = {
             let automatic = self.automatic.as_mut().expect("checked above");
             let flip = enabled != automatic.shuffle;
@@ -816,8 +853,9 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
                 selected.to_string()
             }
         };
-        let numeric =
-            bare.chars().all(|c| c.is_ascii_digit()) && !bare.is_empty() && (family != "q3" || numbered);
+        let numeric = bare.chars().all(|c| c.is_ascii_digit())
+            && !bare.is_empty()
+            && (family != "q3" || numbered);
         // TS `mapped`: the Q2 soundtrack remap (disc profiles pass
         // through). A digit string beyond `i64` is the TS
         // out-of-range `Number(bare)` that `CdMusic.play` rejects.
@@ -836,7 +874,9 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
                 && current.track == selected
                 && current.looping == looping
                 && self.playing
-                && mapped.is_none_or(|track| self.playing_track == Some(self.controls.mapped_track(track)))
+                && mapped.is_none_or(|track| {
+                    self.playing_track == Some(self.controls.mapped_track(track))
+                })
             {
                 return PlayOutcome::SkippedSameCue;
             }

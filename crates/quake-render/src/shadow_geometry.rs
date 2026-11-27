@@ -3,9 +3,11 @@
 //! finish quad (port of `src/render/scene/shadow-geometry.ts`).
 
 use crate::materials::compile::CompiledMaterial;
-use crate::materials::deform::{deform_geometry, DeformView, ProjectionShadowContext, RendererNoise};
+use crate::materials::deform::{
+    deform_geometry, DeformView, ProjectionShadowContext, RendererNoise,
+};
 use crate::materials::geometry::{MaterialDeformState, MaterialGeometry};
-use crate::materials::material::{VertexDeformation, SkyFaceName};
+use crate::materials::material::{SkyFaceName, VertexDeformation};
 use crate::materials::material_iterator::MaterialIteratorKind;
 use crate::view::project_point;
 use quake_contracts::math::{Mat4, Vec4};
@@ -148,6 +150,3 @@ pub fn shadow_finish_quad(projection: &Mat4) -> [Vec4; 4] {
         corner(-100.0, -100.0),
     ]
 }
-
-#[cfg(test)]
-mod tests;

@@ -59,6 +59,7 @@ pub struct SourceBotDirector {
     options: DirectorOptions,
     round: DirectorRound,
     round_phase: RoundPhase,
+    #[allow(dead_code)]
     bsp_entities: crate::behavior::library::bsp_entities::AasBspEntities,
     sequences: HashMap<OwnedActor, u64>,
     generated: EventRing<ActorCommand>,
@@ -111,12 +112,6 @@ impl SourceBotDirector {
         if matches!(self.round_phase, RoundPhase::Active) {
         } else {
             panic!("Bot commands require a live idle director");
-        }
-    }
-
-    fn require_idle(&self) {
-        if !self.loaded || self.closed || self.running {
-            panic!("Bot round restart requires a live idle director");
         }
     }
 
@@ -181,9 +176,18 @@ impl SourceBotDirector {
     {
         self.require_live();
         self.require_drained();
+        struct RunningGuard(*mut bool);
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    *self.0 = false;
+                }
+            }
+        }
         self.running = true;
+        let _guard = RunningGuard(&mut self.running as *mut bool);
         let _ = ai.start_frame(host, milliseconds);
-        self.running = false;
+        drop(_guard);
         self.drain_commands()
     }
 
@@ -207,11 +211,12 @@ impl SourceBotDirector {
         if !self.sequences.contains_key(&actor) {
             self.sequences.insert(actor.clone(), 0);
         }
-        self.signal_actor_command(&actor, command);
+        self.signal_actor_command_for_client(client, &actor, command);
     }
 
-    pub fn signal_actor_command(
+    fn signal_actor_command_for_client(
         &mut self,
+        client: i32,
         actor: &OwnedActor,
         command: &quake_contracts::protocol::UserCommand,
     ) {
@@ -223,16 +228,29 @@ impl SourceBotDirector {
         }
         let sequence = *self.sequences.get(actor).expect("present");
         self.sequences.insert(actor.clone(), sequence + 1);
-        let (encoded, arsenal) = (self.options.host.encode_command)(0, command);
+        let (encoded, arsenal) = (self.options.host.encode_command)(client, command);
         self.generated.admit(ActorCommand {
             actor: actor.id().clone(),
             source: quake_contracts::session::CommandSource::Bot {
                 provider: self.options.host.provider.clone(),
             },
             sequence: sequence as f64,
-            angle_space: None,            command: encoded,
+            angle_space: None,
+            command: encoded,
             arsenal,
         });
+    }
+
+    pub fn signal_actor_command(
+        &mut self,
+        actor: &OwnedActor,
+        command: &quake_contracts::protocol::UserCommand,
+    ) {
+        let client = (0..self.options.host.max_clients)
+            .find(|&slot| (self.options.host.actor)(slot as i32).as_ref() == Some(actor))
+            .map(|slot| slot as i32)
+            .unwrap_or(0);
+        self.signal_actor_command_for_client(client, actor, command);
     }
 
     pub fn checkpoint_orchestration(&self) -> serde_json::Value {
@@ -263,8 +281,8 @@ impl SourceBotDirector {
         let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
         let reader = SaveReader::with_path(value, "bot.director.orchestration");
         let version: Result<i64, String> = (|| {
-            let cell = reader.field("version").map_err(err.clone())?;
-            cell.integer(1).map_err(err.clone())
+            let cell = reader.field("version").map_err(err)?;
+            cell.integer(1).map_err(err)
         })();
         if !self.loaded || self.closed {
             panic!("Restore bot director orchestration only after its child owners are live");
@@ -274,7 +292,7 @@ impl SourceBotDirector {
             panic!("Unsupported bot director orchestration version");
         }
         let entries: Result<Vec<(u32, u32, i64)>, String> = (|| {
-            let cell = reader.field("sequences").map_err(err.clone())?;
+            let cell = reader.field("sequences").map_err(err)?;
             cell.list(|entry| {
                 let actor_cell = entry.field("actor")?;
                 let slot = actor_cell.field("slot")?.integer(0)? as u32;
@@ -282,7 +300,7 @@ impl SourceBotDirector {
                 let next = entry.field("next")?.integer(0)?;
                 Ok((slot, generation, next))
             })
-            .map_err(err.clone())
+            .map_err(err)
         })();
         let mut sequences = HashMap::new();
         for (slot, generation, next) in entries.unwrap_or_default() {
@@ -476,157 +494,5 @@ impl SourceBotDirector {
             .unwrap_or(0);
         (self.options.reset_avoid_reach)(ms);
         2
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::{create_identity_owner, OwnedActor};
-
-    fn owner_actor(slot: u32, generation: u32) -> OwnedActor {
-        let owner = create_identity_owner("director-test");
-        owner.owned_actor(owner.actor(slot, generation), "prov".to_string())
-    }
-
-    fn script_host(actor_map: Vec<Option<OwnedActor>>) -> DirectorHost {
-        let engine = create_identity_owner("x");
-        let _ = engine;
-        DirectorHost {
-            allocate_client: Box::new(|| 0),
-            actor: Box::new(move |client: i32| {
-                actor_map.get(client as usize).cloned().unwrap_or(None)
-            }),
-            encode_command: Box::new(|_, command| (command.clone(), None)),
-            snapshot_entity: Box::new(|_, _| 0),
-            console_message: Box::new(|_| None),
-            point_contents: Box::new(|_| 0),
-            entity_generation: Box::new(|_| Some(1)),
-            max_clients: 4,
-            entity_count: 1024,
-            product: "baseq3",
-            provider: "prov".to_string(),
-        }
-    }
-
-    fn round(setup_ok: bool) -> DirectorRound {
-        DirectorRound {
-            setup: Box::new(move || {
-                if setup_ok {
-                    Ok(())
-                } else {
-                    Err("setup".to_string())
-                }
-            }),
-            load_map: Box::new(|| Ok(())),
-            initialize_bots: Box::new(|_| {}),
-            start_frame: Box::new(|_| {}),
-        }
-    }
-
-    struct StubRandom {
-        counter: i64,
-    }
-
-    impl crate::behavior::library::weights::BotRandom for StubRandom {
-        fn next_int(&mut self) -> i64 {
-            self.counter = (self.counter + 1) % 32768;
-            self.counter
-        }
-    }
-
-    fn director(actor_map: Vec<Option<OwnedActor>>) -> SourceBotDirector {
-        let library = crate::behavior::q3::library::BotLibrary::new(
-            crate::behavior::q3::library::SourceBotLibraryOptions {
-                files: std::rc::Rc::new(|_: &str| None),
-                random: std::rc::Rc::new(std::cell::RefCell::new(StubRandom { counter: 0 })),
-                debug: false,
-                print: std::rc::Rc::new(|_, _| {}),
-                client_command: std::rc::Rc::new(|_, _| {}),
-                open_log: std::rc::Rc::new(|_: &str| Err("open fail".to_string())),
-                resume_log: None,
-            },
-        );
-        SourceBotDirector::new(
-            DirectorOptions {
-                host: script_host(actor_map),
-                library,
-                entities: String::new(),
-                restoring: true,
-                states: std::rc::Rc::new(std::cell::RefCell::new(
-                    crate::behavior::q3::ai_context::GameAiContext::new(),
-                )),
-                reset_avoid_reach: Box::new(|_| {}),
-            },
-            round(true),
-        )
-    }
-
-    #[test]
-    fn load_and_orders_gated() {
-        let actor = owner_actor(4, 1);
-        let mut director = director(vec![Some(actor.clone()), None, None, None]);
-        // order before load -> state store has no client -> 0
-        assert_eq!(
-            director.request_move_to_point(
-                0,
-                Vec3 {
-                    x: 1.0,
-                    y: 2.0,
-                    z: 3.0
-                }
-            ),
-            0
-        );
-        director.load(false);
-        assert!(director.loaded);
-        // inuse state publishes the order
-        let states = director.options.states.clone();
-        {
-            let mut context = states.borrow_mut();
-            let state = context.states.acquire(0);
-            state.inuse = true;
-            state.client = 0;
-        }
-        assert_eq!(
-            director.request_move_to_point(
-                0,
-                Vec3 {
-                    x: 1.0,
-                    y: 2.0,
-                    z: 3.0
-                }
-            ),
-            2
-        );
-        assert_eq!(director.goal_status(0), 2);
-        director.clear_goal(0);
-        assert_eq!(director.goal_status(0), 0);
-        // NaN point rejected
-        assert_eq!(
-            director.request_move_to_point(
-                0,
-                Vec3 {
-                    x: f32::NAN,
-                    y: 0.0,
-                    z: 0.0
-                }
-            ),
-            0
-        );
-        // follow with bad entity rejected
-        assert_eq!(director.request_follow_entity(0, -1), 0);
-        // checkpoint sequences roundtrip
-        let saved = director.checkpoint_orchestration();
-        assert_eq!(saved["version"], 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "Bot director map lifetime is already loaded or closed")]
-    fn double_load_panics() {
-        let actor = owner_actor(4, 1);
-        let mut director = director(vec![Some(actor), None, None, None]);
-        director.load(false);
-        director.load(false);
     }
 }

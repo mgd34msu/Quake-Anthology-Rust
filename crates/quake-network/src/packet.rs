@@ -64,7 +64,7 @@ pub fn encode(packet: &UnifiedPacket) -> Vec<u8> {
             bytes[3] = 67;
             bytes[4] = 1;
             bytes[5] = 0;
-            for (i, chunk) in token.as_bytes().chunks_exact(2).enumerate() {
+            for (i, chunk) in token.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 bytes[8 + i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
             }
             bytes[24..28].copy_from_slice(&sequence.to_le_bytes());
@@ -99,8 +99,8 @@ pub fn encode(packet: &UnifiedPacket) -> Vec<u8> {
             assert!(*fragment_bytes > 0 && *fragment_bytes <= (MAX_DATAGRAM - HEADER_BYTES) as u32);
             assert!(
                 *fragments
-                    == ((*total_bytes as usize + *fragment_bytes as usize - 1)
-                        / *fragment_bytes as usize)
+                    == (*total_bytes as usize)
+                        .div_ceil(*fragment_bytes as usize)
                         .max(1) as u16
             );
             assert!(*fragment < *fragments);
@@ -115,7 +115,7 @@ pub fn encode(packet: &UnifiedPacket) -> Vec<u8> {
             bytes[3] = 67;
             bytes[4] = 1;
             bytes[5] = kind;
-            for (i, chunk) in token.as_bytes().chunks_exact(2).enumerate() {
+            for (i, chunk) in token.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 bytes[8 + i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
             }
             bytes[24..28].copy_from_slice(&sequence.to_le_bytes());
@@ -221,22 +221,51 @@ pub fn decode(bytes: &[u8]) -> Option<UnifiedPacket> {
 mod tests {
     use super::*;
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
     #[test]
-    fn ack_round_trips() {
-        let packet = UnifiedPacket::Ack {
-            token: "0123456789abcdef0123456789abcdef".to_string(),
-            sequence: 1,
-            acknowledged_reliable: 0,
+    fn packet_roundtrip() {
+        let ack = UnifiedPacket::Ack {
+            token: TOKEN.to_string(),
+            sequence: 7,
+            acknowledged_reliable: 3,
             fragment: 0,
         };
-        let encoded = encode(&packet);
-        assert_eq!(encoded.len(), HEADER_BYTES);
-        assert_eq!(decode(&encoded), Some(packet));
+        assert_eq!(decode(&encode(&ack)), Some(ack));
+
+        let reliable = UnifiedPacket::Reliable {
+            token: TOKEN.to_string(),
+            sequence: 9,
+            acknowledged_reliable: 4,
+            required_reliable_sequence: 0,
+            total_bytes: 5,
+            fragment_bytes: 5,
+            fragment: 0,
+            fragments: 1,
+            payload: b"hello".to_vec(),
+        };
+        assert_eq!(decode(&encode(&reliable)), Some(reliable));
     }
 
     #[test]
-    fn rejects_malformed() {
-        assert_eq!(decode(b"short"), None);
-        assert_eq!(decode(&vec![0u8; HEADER_BYTES]), None);
+    fn malformed_packets_are_rejected() {
+        assert_eq!(decode(b""), None);
+        assert_eq!(decode(b"QTUC"), None);
+        let mut bad_magic = encode(&UnifiedPacket::Ack {
+            token: TOKEN.to_string(),
+            sequence: 1,
+            acknowledged_reliable: 0,
+            fragment: 0,
+        });
+        bad_magic[0] = b'X';
+        assert_eq!(decode(&bad_magic), None);
+        let mut truncated = encode(&UnifiedPacket::Ack {
+            token: TOKEN.to_string(),
+            sequence: 1,
+            acknowledged_reliable: 0,
+            fragment: 0,
+        });
+        truncated.truncate(HEADER_BYTES - 1);
+        assert_eq!(decode(&truncated), None);
     }
 }

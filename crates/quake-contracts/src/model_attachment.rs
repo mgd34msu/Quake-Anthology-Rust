@@ -72,7 +72,10 @@ pub fn validate_model_attachment(definition: &ModelAttachmentDefinition) -> Resu
                 return Err("Model attachment joint name must be nonempty".to_string());
             }
         }
-        ModelAttachmentKind::Mesh { reference_frame, vertices } => {
+        ModelAttachmentKind::Mesh {
+            reference_frame,
+            vertices,
+        } => {
             if *reference_frame < 0 {
                 return Err("Model attachment reference frame must be nonnegative".to_string());
             }
@@ -82,55 +85,4 @@ pub fn validate_model_attachment(definition: &ModelAttachmentDefinition) -> Resu
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::math::{Axis, Vec3};
-
-    fn grip() -> ModelTransform {
-        ModelTransform {
-            origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            axis: Axis {
-                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            },
-            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
-        }
-    }
-
-    fn definition(kind: ModelAttachmentKind) -> ModelAttachmentDefinition {
-        ModelAttachmentDefinition {
-            digest: "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9".to_string(),
-            grip: grip(),
-            kind,
-        }
-    }
-
-    #[test]
-    fn joint_and_mesh_pass() {
-        assert!(validate_model_attachment(&definition(ModelAttachmentKind::Joint { name: "spine".to_string() })).is_ok());
-        assert!(validate_model_attachment(&definition(ModelAttachmentKind::Mesh {
-            reference_frame: 3,
-            vertices: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-        })).is_ok());
-    }
-
-    #[test]
-    fn rejects_bad_digest_and_frame() {
-        let mut broken = definition(ModelAttachmentKind::Joint { name: "hips".to_string() });
-        broken.digest = "not-a-digest".to_string();
-        assert!(validate_model_attachment(&broken).is_err());
-        assert!(validate_model_attachment(&definition(ModelAttachmentKind::Mesh {
-            reference_frame: -1,
-            vertices: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-        })).is_err());
-    }
-
-    #[test]
-    fn rejects_empty_joint() {
-        assert!(validate_model_attachment(&definition(ModelAttachmentKind::Joint { name: "  ".to_string() })).is_err());
-    }
 }

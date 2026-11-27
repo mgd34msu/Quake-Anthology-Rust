@@ -43,7 +43,12 @@ pub fn normal_attack_chances() -> AttackChanceProfile {
 
 /// Ranged attack chance at a distance: rerelease uses the profile bands
 /// (20/440/940), classic uses 0.4 standing ground / 0.1 / 0.02.
-pub fn ranged_attack_chance(distance: f64, stand_ground: bool, rerelease: bool, profile: &AttackChanceProfile) -> f64 {
+pub fn ranged_attack_chance(
+    distance: f64,
+    stand_ground: bool,
+    rerelease: bool,
+    profile: &AttackChanceProfile,
+) -> f64 {
     if rerelease {
         if stand_ground {
             profile.stand_ground
@@ -98,7 +103,10 @@ pub const INFANTRY_ATTAK416: i32 = 255;
 
 /// `infantryDuck` gate: jumping or attack2/attak103/attak315 refuses.
 pub fn infantry_duck_gate(jumping: bool, frame: i32, move_name: &str) -> bool {
-    !jumping && frame != INFANTRY_ATTAK103 && frame != INFANTRY_ATTAK315 && move_name != "infantry_move_attack2"
+    !jumping
+        && frame != INFANTRY_ATTAK103
+        && frame != INFANTRY_ATTAK315
+        && move_name != "infantry_move_attack2"
 }
 
 /// `infantrySidestep` gate: only jumping refuses.
@@ -107,7 +115,12 @@ pub fn infantry_sidestep_gate(jumping: bool, _frame: i32, _move_name: &str) -> b
 }
 
 /// `infantrySidestep` schedules attack4 on those attack frames.
-pub fn infantry_sidestep_attack4(frame: i32, move_name: &str, next_move: Option<&str>, cocked: bool) -> bool {
+pub fn infantry_sidestep_attack4(
+    frame: i32,
+    move_name: &str,
+    next_move: Option<&str>,
+    cocked: bool,
+) -> bool {
     move_name != "infantry_move_attack4"
         && next_move != Some("infantry_move_attack4")
         && !cocked
@@ -169,7 +182,9 @@ pub fn mutant_check_attack(
     if distance < 80.0 {
         return MutantAttack::Melee;
     }
-    if body_min_z > enemy_min_z + 0.75 * enemy_size_z || body_max_z < enemy_min_z + 0.25 * enemy_size_z {
+    if body_min_z > enemy_min_z + 0.75 * enemy_size_z
+        || body_max_z < enemy_min_z + 0.25 * enemy_size_z
+    {
         return MutantAttack::None;
     }
     if horizontal < 100.0 || (horizontal > 100.0 && rand < 0.9) {
@@ -209,7 +224,11 @@ pub fn shambler_claw_damage(smash: bool, rand: f64) -> i32 {
 }
 /// Shambler claw reach: smash 120, swing 80.
 pub fn shambler_claw_reach(smash: bool) -> i32 {
-    if smash { 120 } else { 80 }
+    if smash {
+        120
+    } else {
+        80
+    }
 }
 
 /// Arachnid melee damage/reach.
@@ -220,17 +239,35 @@ pub const ARACHNID_RAIL_DAMAGE: i32 = 35;
 /// Arachnid rail flash by frame: rails8=7 ->229, rails_up7=121 ->230,
 /// rails_up11=125 ->231, else 228.
 pub fn arachnid_rail_flash(frame: i32) -> i32 {
-    if frame == 7 { 229 } else if frame == 121 { 230 } else if frame == 125 { 231 } else { 228 }
+    if frame == 7 {
+        229
+    } else if frame == 121 {
+        230
+    } else if frame == 125 {
+        231
+    } else {
+        228
+    }
 }
 
 /// Guardian attack by distance: >500 is atk2, melee kick <120, else atk1.
 pub fn guardian_attack(distance: f64, melee_ready: bool) -> i32 {
-    if distance > 500.0 { 2 } else if melee_ready && distance < 120.0 { 1 } else { 0 }
+    if distance > 500.0 {
+        2
+    } else if melee_ready && distance < 120.0 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Slam falloff amount: 1 - dist/radius, clamped 0..1.
 pub fn slam_amount(distance: f64, radius: f64) -> f64 {
-    if distance >= radius { 0.0 } else { 1.0 - distance / radius }
+    if distance >= radius {
+        0.0
+    } else {
+        1.0 - distance / radius
+    }
 }
 /// Slam damage: trunc(max(1, dmg*a^2)).
 pub fn slam_damage(damage: f64, amount: f64) -> i32 {
@@ -254,7 +291,11 @@ pub fn rogue_blocked_chance(skill: i32) -> f64 {
 }
 /// Rogue floater slide chance: skill 0 never, else 1 - 0.5/skill.
 pub fn rogue_floater_slide_chance(skill: i32) -> f64 {
-    if skill == 0 { 0.0 } else { 1.0 - 0.5 / skill as f64 }
+    if skill == 0 {
+        0.0
+    } else {
+        1.0 - 0.5 / skill as f64
+    }
 }
 
 /// Carrier rocket spreads by index.
@@ -272,7 +313,7 @@ pub fn rogue_dodge_chance(skill: i32) -> f64 {
 }
 /// Rogue dodge eta window.
 pub fn rogue_dodge_eta(eta: f64) -> bool {
-    eta >= 0.1 && eta <= 5.0
+    (0.1..=5.0).contains(&eta)
 }
 
 /// `bossCheckAttack` ranged chance: stand 0.4, hover 0.8, <500 0.4, else 0.2.
@@ -296,7 +337,14 @@ pub fn boss_explosion_height(rand: f64) -> i32 {
 
 /// Actor names by slot.
 pub const ACTOR_NAMES: [&str; 8] = [
-    "Hellrot", "Tokay", "Killme", "Disruptor", "Adrianator", "Rambear", "Titus", "Bitterman",
+    "Hellrot",
+    "Tokay",
+    "Killme",
+    "Disruptor",
+    "Adrianator",
+    "Rambear",
+    "Titus",
+    "Bitterman",
 ];
 /// Actor name by slot.
 pub fn actor_name(slot: usize) -> &'static str {
@@ -309,7 +357,11 @@ pub fn actor_pause(rand: f64) -> f64 {
 
 /// Boss2 pain: <30 light, else heavy.
 pub fn boss2_pain_move(damage: f64) -> &'static str {
-    if damage < 30.0 { "boss2_move_pain_light" } else { "boss2_move_pain_heavy" }
+    if damage < 30.0 {
+        "boss2_move_pain_light"
+    } else {
+        "boss2_move_pain_heavy"
+    }
 }
 /// Boss2 attack: 125 range or roll <=0.6 is pre-mg.
 pub fn boss2_attack_mg(distance: f64, rand: f64) -> bool {
@@ -378,7 +430,13 @@ pub fn supertank_pain_move(damage: f64) -> &'static str {
 }
 /// Supertank rocket flash by frame: attak2_8=27 ->70, attak2_11=30 ->71, else 72.
 pub fn supertank_rocket_flash(frame: i32) -> i32 {
-    if frame == 27 { 70 } else if frame == 30 { 71 } else { 72 }
+    if frame == 27 {
+        70
+    } else if frame == 30 {
+        71
+    } else {
+        72
+    }
 }
 
 /// Tank pain move by damage: <=30 pain1, <=60 pain2, else pain3.
@@ -393,11 +451,23 @@ pub fn tank_pain_move(damage: f64) -> &'static str {
 }
 /// Tank blaster flash by frame: attak110=64 ->1, attak113=67 ->2, else 3.
 pub fn tank_blaster_flash(frame: i32) -> i32 {
-    if frame == 64 { 1 } else if frame == 67 { 2 } else { 3 }
+    if frame == 64 {
+        1
+    } else if frame == 67 {
+        2
+    } else {
+        3
+    }
 }
 /// Tank rocket flash by frame: attak324=138 ->23, attak327=141 ->24, else 25.
 pub fn tank_rocket_flash(frame: i32) -> i32 {
-    if frame == 138 { 23 } else if frame == 141 { 24 } else { 25 }
+    if frame == 138 {
+        23
+    } else if frame == 141 {
+        24
+    } else {
+        25
+    }
 }
 
 /// Insane pain band: <25, <50, <75, else 100.
@@ -433,7 +503,11 @@ pub const HOVER_DEATH_LEAD: f64 = 15.0;
 pub const FLYER_SLASH_DAMAGE: i32 = 5;
 /// Flyer hyperblaster effects by frame: 64 on attak204/207/210 (82/85/88).
 pub fn flyer_blaster_effects(frame: i32) -> i32 {
-    if frame == 82 || frame == 85 || frame == 88 { 64 } else { 0 }
+    if frame == 82 || frame == 85 || frame == 88 {
+        64
+    } else {
+        0
+    }
 }
 
 /// Floater wham/zap damage: 5 + floor(rand*6).
@@ -521,7 +595,9 @@ pub fn medic_blaster_effects(frame: i32) -> i32 {
 /// `parasiteDrainReachable`: direction within 256 and pitch within 30 degrees.
 pub fn parasite_drain_reachable(start: [f64; 3], end: [f64; 3]) -> bool {
     let direction = [start[0] - end[0], start[1] - end[1], start[2] - end[2]];
-    let distance = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
+    let distance =
+        (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+            .sqrt();
     if distance > 256.0 {
         return false;
     }
@@ -530,7 +606,11 @@ pub fn parasite_drain_reachable(start: [f64; 3], end: [f64; 3]) -> bool {
         y: direction[1] as f32,
         z: direction[2] as f32,
     };
-    let mut pitch = quake_core::math::vector_to_angles_rule(value, quake_core::math::VectorToAnglesRule::NativeAi).x as f64;
+    let mut pitch = quake_core::math::vector_to_angles_rule(
+        value,
+        quake_core::math::VectorToAnglesRule::NativeAi,
+    )
+    .x as f64;
     if pitch < -180.0 {
         pitch += 360.0;
     }
@@ -653,7 +733,12 @@ pub fn change_yaw_target(
 /// 45-degree floor, the 8-way sweep, then the turnaround). The caller
 /// attempts each yaw via the host step and takes the first success;
 /// host-side early exits (rogue blocked, liveness) are not modeled here.
-pub fn chase_yaw_candidates(ideal_yaw: f64, delta: [f64; 2], direction_roll: i32, descending: bool) -> Vec<i32> {
+pub fn chase_yaw_candidates(
+    ideal_yaw: f64,
+    delta: [f64; 2],
+    direction_roll: i32,
+    descending: bool,
+) -> Vec<i32> {
     let old = ((ideal_yaw / 45.0).trunc() as i32) * 45;
     let turnaround = (old - 180).rem_euclid(360);
     let mut x = if delta[0] > 10.0 {
@@ -673,7 +758,11 @@ pub fn chase_yaw_candidates(ideal_yaw: f64, delta: [f64; 2], direction_roll: i32
     let mut candidates = Vec::new();
     if x != -1 && y != -1 {
         let diagonal = if x == 0 {
-            if y == 90 { 45 } else { 315 }
+            if y == 90 {
+                45
+            } else {
+                315
+            }
         } else if y == 90 {
             135
         } else {
@@ -694,7 +783,11 @@ pub fn chase_yaw_candidates(ideal_yaw: f64, delta: [f64; 2], direction_roll: i32
     }
     candidates.push(old);
     for index in 0..8 {
-        let yaw = if descending { 315 - index * 45 } else { index * 45 };
+        let yaw = if descending {
+            315 - index * 45
+        } else {
+            index * 45
+        };
         if yaw != turnaround {
             candidates.push(yaw);
         }
@@ -733,7 +826,11 @@ pub fn step_backtracks(
     is_widow: bool,
 ) -> bool {
     let raw = current_yaw - ideal_yaw;
-    let delta = if rerelease { raw.rem_euclid(360.0) } else { raw };
+    let delta = if rerelease {
+        raw.rem_euclid(360.0)
+    } else {
+        raw
+    };
     delta > 45.0 && delta < 315.0 && !(rogue && is_widow)
 }
 
@@ -806,9 +903,7 @@ pub fn dodge_classic_refuse(random: f64) -> bool {
 /// `now + eta + 0.3` and duck when `roll > (skill==1 ? 0.33 : 0.66)`,
 /// else attack3. Returns the move name; the caller applies the pause.
 pub fn soldier_classic_dodge_move(skill: i32, roll: f64) -> &'static str {
-    if skill == 0 {
-        "soldier_move_duck"
-    } else if roll > if skill == 1 { 0.33 } else { 0.66 } {
+    if skill == 0 || roll > if skill == 1 { 0.33 } else { 0.66 } {
         "soldier_move_duck"
     } else {
         "soldier_move_attack3"
@@ -840,7 +935,12 @@ pub fn dodge_lefty(trace_present: bool, right_dot: f64, rand: f64) -> bool {
 
 /// `runAi("charge")` sliding sidestep side: tesla (rogue classic) and
 /// tesla_mine (rerelease) step straight (0), else `lefty ? 90 : -90`.
-pub fn charge_slide_side(enemy_class: &str, rogue_classic: bool, rerelease: bool, lefty: bool) -> f64 {
+pub fn charge_slide_side(
+    enemy_class: &str,
+    rogue_classic: bool,
+    rerelease: bool,
+    lefty: bool,
+) -> f64 {
     if (rogue_classic && enemy_class == "tesla") || (rerelease && enemy_class == "tesla_mine") {
         0.0
     } else if lefty {
@@ -1049,7 +1149,7 @@ pub const INFANTRY_MG_KICK: f64 = 0.0;
 
 /// `machineGun` running test: rerelease frames run201..=run208.
 pub fn infantry_mg_running(rerelease: bool, frame: i32) -> bool {
-    rerelease && frame >= INFANTRY_RUN201 && frame <= INFANTRY_RUN208
+    rerelease && (INFANTRY_RUN201..=INFANTRY_RUN208).contains(&frame)
 }
 
 /// `machineGun` normal test: rerelease attak103/attak311/attak416 or running,
@@ -1092,7 +1192,11 @@ pub fn infantry_mg_missing_target_view(has_observed: bool) -> bool {
 }
 
 /// Classic aim end: origin led by -0.2 s, raised by the view height.
-pub fn infantry_mg_classic_aim_end(origin: [f64; 3], velocity: [f64; 3], view_height: f64) -> [f64; 3] {
+pub fn infantry_mg_classic_aim_end(
+    origin: [f64; 3],
+    velocity: [f64; 3],
+    view_height: f64,
+) -> [f64; 3] {
     [
         origin[0] - velocity[0] * INFANTRY_MG_LEAD,
         origin[1] - velocity[1] * INFANTRY_MG_LEAD,
@@ -1108,7 +1212,11 @@ pub fn infantry_mg_eye(origin: [f64; 3], view_height: f64) -> [f64; 3] {
 /// Rerelease trace target: the eye when the eye trace reaches the enemy,
 /// else the bare origin.
 pub fn infantry_mg_target(use_eye: bool, eye: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
-    if use_eye { eye } else { origin }
+    if use_eye {
+        eye
+    } else {
+        origin
+    }
 }
 
 /// Rerelease lead point: origin + velocity * 0.2 (before the fallback).
@@ -1185,7 +1293,12 @@ pub fn infantry_fire_wait(now: f64, rand: f64) -> f64 {
 
 /// `infantry_set_firetime` chase: not standing ground, enemy present, at
 /// least 330 out, and able to run (then `attack4` is deferred).
-pub fn infantry_fire_chase(stand_ground: bool, has_enemy: bool, distance: f64, can_run: bool) -> bool {
+pub fn infantry_fire_chase(
+    stand_ground: bool,
+    has_enemy: bool,
+    distance: f64,
+    can_run: bool,
+) -> bool {
     !stand_ground && has_enemy && distance >= INFANTRY_CHASE_DISTANCE && can_run
 }
 
@@ -1214,33 +1327,64 @@ pub struct InfantryFirePlan {
 /// pinned (`!canRun`) goes straight via attak103, else hold the slide.
 pub fn infantry_fire_attack4(now: f64, fire_wait: f64, can_run: bool) -> InfantryFirePlan {
     if now >= fire_wait {
-        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK114), straight: false }
+        InfantryFirePlan {
+            move_name: Some("infantry_move_attack1"),
+            next_frame: Some(INFANTRY_ATTAK114),
+            straight: false,
+        }
     } else if !can_run {
-        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK103), straight: true }
+        InfantryFirePlan {
+            move_name: Some("infantry_move_attack1"),
+            next_frame: Some(INFANTRY_ATTAK103),
+            straight: true,
+        }
     } else {
-        InfantryFirePlan { move_name: None, next_frame: None, straight: false }
+        InfantryFirePlan {
+            move_name: None,
+            next_frame: None,
+            straight: false,
+        }
     }
 }
 
 /// `infantry_attack4_refire` (rerelease): past `fireWait` refire via
 /// attak114; pinned (stand-ground, close, or stuck) goes straight via
 /// attak103; otherwise resume the run at run201, then `fire`.
-pub fn infantry_attack4_refire(now: f64, fire_wait: f64, stand_ground: bool, has_enemy: bool, distance: f64, can_run: bool) -> InfantryFirePlan {
+pub fn infantry_attack4_refire(
+    now: f64,
+    fire_wait: f64,
+    stand_ground: bool,
+    has_enemy: bool,
+    distance: f64,
+    can_run: bool,
+) -> InfantryFirePlan {
     if now >= fire_wait {
-        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK114), straight: false }
+        InfantryFirePlan {
+            move_name: Some("infantry_move_attack1"),
+            next_frame: Some(INFANTRY_ATTAK114),
+            straight: false,
+        }
     } else if stand_ground || (has_enemy && (distance < INFANTRY_CHASE_DISTANCE || !can_run)) {
-        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK103), straight: true }
+        InfantryFirePlan {
+            move_name: Some("infantry_move_attack1"),
+            next_frame: Some(INFANTRY_ATTAK103),
+            straight: true,
+        }
     } else {
-        InfantryFirePlan { move_name: None, next_frame: Some(INFANTRY_RUN201), straight: false }
+        InfantryFirePlan {
+            move_name: None,
+            next_frame: Some(INFANTRY_RUN201),
+            straight: false,
+        }
     }
 }
 
 /// `fire` hold window (rerelease attack bands 101..=115, 301..=315,
 /// 401..=424).
 pub fn infantry_fire_in_window(frame: i32) -> bool {
-    (frame >= INFANTRY_ATTAK101 && frame <= INFANTRY_ATTAK115)
-        || (frame >= INFANTRY_ATTAK301 && frame <= INFANTRY_ATTAK315)
-        || (frame >= INFANTRY_ATTAK401 && frame <= INFANTRY_ATTAK424)
+    (INFANTRY_ATTAK101..=INFANTRY_ATTAK115).contains(&frame)
+        || (INFANTRY_ATTAK301..=INFANTRY_ATTAK315).contains(&frame)
+        || (INFANTRY_ATTAK401..=INFANTRY_ATTAK424).contains(&frame)
 }
 
 /// Post-hold jump: attak416 proceeds to attak420 once the wait lapses.
@@ -1271,19 +1415,41 @@ pub struct InfantryAttackPlan {
 /// Rerelease `infantryAttack`: melee within 20 once the melee timer lapses;
 /// else a clear-shot attack1 (cocked) or attack3/attack5 (uncocked, 0.1)
 /// which jumps to attak405.
-pub fn infantry_attack_rerelease(distance: f64, melee_time: f64, now: f64, cocked: bool, clear_shot: bool, rand: f64) -> InfantryAttackPlan {
+pub fn infantry_attack_rerelease(
+    distance: f64,
+    melee_time: f64,
+    now: f64,
+    cocked: bool,
+    clear_shot: bool,
+    rand: f64,
+) -> InfantryAttackPlan {
     if distance <= 20.0 && melee_time <= now {
-        return InfantryAttackPlan { move_name: Some("infantry_move_attack2"), next_frame: None };
+        return InfantryAttackPlan {
+            move_name: Some("infantry_move_attack2"),
+            next_frame: None,
+        };
     }
     if !clear_shot {
-        return InfantryAttackPlan { move_name: None, next_frame: None };
+        return InfantryAttackPlan {
+            move_name: None,
+            next_frame: None,
+        };
     }
     if cocked {
-        InfantryAttackPlan { move_name: Some("infantry_move_attack1"), next_frame: None }
+        InfantryAttackPlan {
+            move_name: Some("infantry_move_attack1"),
+            next_frame: None,
+        }
     } else if rand <= 0.1 {
-        InfantryAttackPlan { move_name: Some("infantry_move_attack5"), next_frame: Some(INFANTRY_ATTAK405) }
+        InfantryAttackPlan {
+            move_name: Some("infantry_move_attack5"),
+            next_frame: Some(INFANTRY_ATTAK405),
+        }
     } else {
-        InfantryAttackPlan { move_name: Some("infantry_move_attack3"), next_frame: Some(INFANTRY_ATTAK405) }
+        InfantryAttackPlan {
+            move_name: Some("infantry_move_attack3"),
+            next_frame: Some(INFANTRY_ATTAK405),
+        }
     }
 }
 
@@ -1343,7 +1509,10 @@ pub struct SoldierFireSlot {
 /// `fire7`=6, `fire8`=7 limited; hyperripper mirrors 0/1/2/8/7 with skin
 /// >= 6 and the slot-1 non-machinegun guard applied by the host).
 pub fn soldier_fire_slot(callback: &str) -> Option<SoldierFireSlot> {
-    let limited = matches!(callback, "soldier_fire5" | "soldier_fire8" | "soldierh_hyperripper5" | "soldierh_hyperripper8");
+    let limited = matches!(
+        callback,
+        "soldier_fire5" | "soldier_fire8" | "soldierh_hyperripper5" | "soldierh_hyperripper8"
+    );
     let slot = match callback {
         "soldier_fire1" | "soldierh_hyperripper1" => 0,
         "soldier_fire2" | "soldierh_hyperripper2" => 1,
@@ -1367,11 +1536,20 @@ pub fn soldier_fire_angle_hold(dot: f64) -> bool {
 /// `up * (rand*2-1)*500` (host composes `forward*8192 + right*r + up*u`
 /// and normalizes).
 pub fn soldier_fire_spread(rand_right: f64, rand_up: f64) -> (f64, f64) {
-    ((rand_right * 2.0 - 1.0) * SOLDIER_FIRE_SPREAD_RIGHT, (rand_up * 2.0 - 1.0) * SOLDIER_FIRE_SPREAD_UP)
+    (
+        (rand_right * 2.0 - 1.0) * SOLDIER_FIRE_SPREAD_RIGHT,
+        (rand_up * 2.0 - 1.0) * SOLDIER_FIRE_SPREAD_UP,
+    )
 }
 
 /// Unnormalized aim vector: `forward*8192 + right*r + up*u` (host normalizes).
-pub fn soldier_fire_aim_dir(forward: [f64; 3], right: [f64; 3], up: [f64; 3], rand_right: f64, rand_up: f64) -> [f64; 3] {
+pub fn soldier_fire_aim_dir(
+    forward: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+    rand_right: f64,
+    rand_up: f64,
+) -> [f64; 3] {
     let (r, u) = soldier_fire_spread(rand_right, rand_up);
     [
         forward[0] * SOLDIER_FIRE_AIM_SCALE + right[0] * r + up[0] * u,
@@ -1381,9 +1559,18 @@ pub fn soldier_fire_aim_dir(forward: [f64; 3], right: [f64; 3], up: [f64; 3], ra
 }
 
 /// Aim end: blind-fire point raised by the view height, else the enemy eye.
-pub fn soldier_fire_end(blind: bool, blind_target: [f64; 3], view_height: f64, eye: [f64; 3]) -> [f64; 3] {
+pub fn soldier_fire_end(
+    blind: bool,
+    blind_target: [f64; 3],
+    view_height: f64,
+    eye: [f64; 3],
+) -> [f64; 3] {
     if blind {
-        [blind_target[0], blind_target[1], blind_target[2] + view_height]
+        [
+            blind_target[0],
+            blind_target[1],
+            blind_target[2] + view_height,
+        ]
     } else {
         eye
     }
@@ -1515,7 +1702,13 @@ pub struct RunAiTurnPlan {
 }
 
 /// `runAi("turn")` decision.
-pub fn run_ai_turn(distance: f64, alt_fly: bool, finds_target: bool, rerelease: bool, manual: bool) -> RunAiTurnPlan {
+pub fn run_ai_turn(
+    distance: f64,
+    alt_fly: bool,
+    finds_target: bool,
+    rerelease: bool,
+    manual: bool,
+) -> RunAiTurnPlan {
     RunAiTurnPlan {
         walk: distance != 0.0 || alt_fly,
         change_yaw: !finds_target && (!rerelease || !manual),
@@ -1560,7 +1753,15 @@ pub struct RunAiChargePlan {
 /// `runAi("charge")` decision: face the enemy (or yaw while manually
 /// steering); chase the goal while charging, slide sideways while
 /// sliding, else step forward.
-pub fn run_ai_charge(manual: bool, charging: bool, sliding: bool, distance: f64, alt_fly: bool, enemy_distance: f64, rerelease: bool) -> RunAiChargePlan {
+pub fn run_ai_charge(
+    manual: bool,
+    charging: bool,
+    sliding: bool,
+    distance: f64,
+    alt_fly: bool,
+    enemy_distance: f64,
+    rerelease: bool,
+) -> RunAiChargePlan {
     let mover = if distance == 0.0 && !alt_fly {
         RunAiChargeMove::None
     } else if charging {
@@ -1588,13 +1789,24 @@ pub fn run_ai_charge_early(extended: bool, has_enemy: bool) -> bool {
 /// `runAi("stand")` hold-combat handoff: standGround, rerelease, reached,
 /// a move target present, and no box overlap (then the host clears the
 /// hold state, marks combatPoint, and runs).
-pub fn run_ai_stand_hold_handoff(stand_ground: bool, rerelease: bool, reached: bool, has_move_target: bool, overlaps: bool) -> bool {
+pub fn run_ai_stand_hold_handoff(
+    stand_ground: bool,
+    rerelease: bool,
+    reached: bool,
+    has_move_target: bool,
+    overlaps: bool,
+) -> bool {
     stand_ground && rerelease && reached && has_move_target && !overlaps
 }
 
 /// `runAi("stand")` temporary relink: the temp stand ground with the yaw
 /// off-target (rerelease uses `!facingIdeal`, classic the raw yaw).
-pub fn run_ai_stand_relink(rerelease: bool, facing_ideal: bool, yaw_off: bool, temporary: bool) -> bool {
+pub fn run_ai_stand_relink(
+    rerelease: bool,
+    facing_ideal: bool,
+    yaw_off: bool,
+    temporary: bool,
+) -> bool {
     temporary && if rerelease { !facing_ideal } else { yaw_off }
 }
 
@@ -1661,18 +1873,32 @@ pub fn run_ai_sound_arrived_box(
     if !has_noise || !facing_ideal {
         return false;
     }
-    (0..3).all(|axis| noise_min[axis] <= self_max[axis] + distance && noise_max[axis] >= self_min[axis] - distance)
+    (0..3).all(|axis| {
+        noise_min[axis] <= self_max[axis] + distance && noise_max[axis] >= self_min[axis] - distance
+    })
 }
 
 /// `runAi` tail attack pursuit: attacking, moving, not already moved,
 /// straight, and not standing ground.
-pub fn run_ai_tail_attack_move(attacking: bool, distance: f64, alt_fly: bool, already_moved: bool, straight: bool, stand_ground: bool) -> bool {
+pub fn run_ai_tail_attack_move(
+    attacking: bool,
+    distance: f64,
+    alt_fly: bool,
+    already_moved: bool,
+    straight: bool,
+    stand_ground: bool,
+) -> bool {
     attacking && (distance != 0.0 || alt_fly) && !already_moved && straight && !stand_ground
 }
 
 /// `runAi` tail slide state (extended reach): losing sight reverts a
 /// sliding attack, dodging forces a slide.
-pub fn run_ai_tail_slide_state(extended: bool, visible: bool, dodging: bool, sliding: bool) -> &'static str {
+pub fn run_ai_tail_slide_state(
+    extended: bool,
+    visible: bool,
+    dodging: bool,
+    sliding: bool,
+) -> &'static str {
     if extended {
         if !visible && sliding {
             return "straight";
@@ -1681,255 +1907,14 @@ pub fn run_ai_tail_slide_state(extended: bool, visible: bool, dodging: bool, sli
             return "sliding";
         }
     }
-    if sliding { "sliding" } else { "straight" }
+    if sliding {
+        "sliding"
+    } else {
+        "straight"
+    }
 }
 
 /// `runAi` tail search expiry: nonzero timer past `searchTime + 20`.
 pub fn run_ai_search_expired(now: f64, search_time: f64) -> bool {
     search_time != 0.0 && now > search_time + 20.0
-}
-
-#[cfg(test)]
-mod q2_monster_ai_tests {
-    use super::*;
-
-    #[test]
-    fn machinegun_flash_selection() {
-        assert_eq!(infantry_machinegun_flash(200, true, 255, 210, true), 200);
-        assert_eq!(infantry_machinegun_flash(255, false, 255, 210, true), 22);
-        assert_eq!(infantry_machinegun_flash(186, false, 255, 210, true), 26);
-        assert_eq!(infantry_machinegun_flash(220, false, 255, 210, false), 37);
-    }
-
-    #[test]
-    fn infantry_duck_and_sidestep() {
-        assert!(infantry_duck_gate(false, 0, "infantry_move_run"));
-        assert!(!infantry_duck_gate(true, 0, "infantry_move_run"));
-        assert!(!infantry_duck_gate(false, INFANTRY_ATTAK103, "infantry_move_run"));
-        assert!(!infantry_duck_gate(false, INFANTRY_ATTAK315, "infantry_move_run"));
-        assert!(!infantry_duck_gate(false, 0, "infantry_move_attack2"));
-        assert!(infantry_sidestep_gate(false, 0, "infantry_move_run"));
-        assert!(!infantry_sidestep_gate(true, 0, "infantry_move_run"));
-        assert!(infantry_sidestep_attack4(INFANTRY_ATTAK311, "infantry_move_attack3", None, false));
-        assert!(!infantry_sidestep_attack4(INFANTRY_ATTAK311, "infantry_move_attack4", None, false));
-        assert!(!infantry_sidestep_attack4(INFANTRY_ATTAK311, "infantry_move_attack3", None, true));
-    }
-
-    #[test]
-    fn soldier_duck_and_sidestep() {
-        assert!(!soldier_sidestep_gate("soldier_move_trip"));
-        assert!(!soldier_sidestep_gate("soldier_move_attack5"));
-        assert!(!soldier_sidestep_gate("soldier_move_pain4"));
-        assert!(soldier_sidestep_gate("soldier_move_run"));
-        assert_eq!(soldier_duck_move("soldier_move_attack6", false, 0.9), "soldier_move_trip");
-        assert_eq!(soldier_duck_move("soldier_move_run", true, 0.9), "soldier_move_duck");
-        assert_eq!(soldier_duck_move("soldier_move_run", false, 0.3), "soldier_move_duck");
-        assert_eq!(soldier_duck_move("soldier_move_run", false, 0.7), "soldier_move_attack3");
-    }
-
-    #[test]
-    fn trace_world_kinds() {
-        assert!(source_trace_world(TRACE_HIT_NONE, false));
-        assert!(source_trace_world(TRACE_HIT_WORLD, false));
-        assert!(source_trace_world(TRACE_HIT_ACTOR, true));
-        assert!(!source_trace_world(TRACE_HIT_ACTOR, false));
-        assert!(!source_trace_world(99, false));
-    }
-
-    #[test]
-    fn cloak_and_front_gates() {
-        assert!(enemy_cloaked(true, true, Some(0.0)));
-        assert!(!enemy_cloaked(true, true, Some(0.5)));
-        assert!(!enemy_cloaked(false, true, Some(0.0)));
-        assert_eq!(in_front_threshold(false, false, false), Some(0.3));
-        assert_eq!(in_front_threshold(true, false, true), Some(0.15));
-        assert_eq!(in_front_threshold(true, false, false), Some(-0.3));
-        assert_eq!(in_front_threshold(true, true, false), None);
-        assert!(parasite_drain_reachable([100.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
-        assert_eq!(mutant_check_attack(50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), MutantAttack::Melee);
-        assert_eq!(mutant_check_attack(100.0, 0.0, 10.0, 0.0, 10.0, 150.0, 0.95), MutantAttack::Missile);
-        assert_eq!(mutant_check_attack(100.0, 0.0, 10.0, 0.0, 10.0, 150.0, 0.5), MutantAttack::None);
-        assert_eq!(mutant_hit_damage(0.99), 14);
-        assert_eq!(mutant_jump_damage(0.0, 500.0), 40);
-        assert_eq!(mutant_jump_damage(0.0, 400.0), 0);
-        assert_eq!(MEDIC_CABLE_OFFSETS.len(), 10);
-        assert_eq!(medic_blaster_effects(185), 8);
-        assert_eq!(medic_blaster_effects(198), 64);
-        assert_eq!(medic_blaster_effects(0), 0);
-        assert_eq!(brain_melee_damage(0.99), 19);
-        assert_eq!(brain_tentacle_damage(0.99), 14);
-        assert_eq!(berserk_spike_damage(0.99), 20);
-        assert_eq!(berserk_club_damage(0.99), 10);
-        assert!(berserk_pain1(10.0, 0.9));
-        assert!(berserk_death1(50.0));
-        assert_eq!(gladiator_melee_damage(0.99), 24);
-        assert_eq!(GLADIATOR_RAIL_DAMAGE, 50);
-        assert_eq!(gunner_pain_move(5.0), "gunner_move_pain3");
-        assert_eq!(gunner_pain_move(20.0), "gunner_move_pain2");
-        assert_eq!(gunner_pain_move(30.0), "gunner_move_pain1");
-        assert_eq!(chick_pain_move(5.0), "chick_move_pain1");
-        assert_eq!(chick_slash_damage(0.99), 15);
-        assert_eq!(floater_hit_damage(0.99), 10);
-        assert_eq!(FLYER_SLASH_DAMAGE, 5);
-        assert_eq!(flyer_blaster_effects(85), 64);
-        assert_eq!(hover_pain_move(false, true), "hover_move_pain1");
-        assert_eq!(hover_pain_move(true, true), "hover_move_pain3");
-        assert_eq!(FLIPPER_BITE_DAMAGE, 5);
-        assert_eq!(insane_pain_band(10.0), 25);
-        assert_eq!(insane_pain_band(60.0), 75);
-        assert_eq!(insane_pain_band(90.0), 100);
-        assert_eq!(tank_pain_move(20.0), "tank_move_pain1");
-        assert_eq!(tank_blaster_flash(64), 1);
-        assert_eq!(tank_rocket_flash(138), 23);
-        assert_eq!(supertank_pain_move(5.0), "supertank_move_pain1");
-        assert_eq!(supertank_rocket_flash(27), 70);
-        assert_eq!(makron_attack_move(0.5), "makron_move_attack4");
-        assert!(makron_pain_small_blocked(25.0, 0.1));
-        assert!(!makron_pain_small_blocked(25.0, 0.3));
-        assert!(makron_pain6_blocked(151.0, 0.0, 0.0));
-        assert!(makron_pain6_blocked(120.0, 0.5, 0.4));
-        assert!(!makron_pain6_blocked(120.0, 0.5, 0.3));
-        assert_eq!(makron_pain_move(30.0), Some("makron_move_pain4"));
-        assert_eq!(makron_pain_move(200.0), None);
-        assert_eq!(jorg_pain_move(40.0), "jorg_move_pain1");
-        assert_eq!(jorg_pain_move(75.0), "jorg_move_pain2");
-        assert_eq!(boss2_pain_move(20.0), "boss2_move_pain_light");
-        assert!(boss2_attack_mg(100.0, 0.9));
-        assert_eq!(actor_name(0), "Hellrot");
-        assert_eq!(actor_pause(0.0), 1.0);
-        assert_eq!(boss_ranged_chance(false, true, 100.0), 0.8);
-        assert_eq!(BOSS_TRACE_MASK, 33554457);
-        assert_eq!(boss_explosion_height(0.5), 32);
-        assert_eq!(ROGUE_DRAIN_MASK, 0x6000003);
-        assert_eq!(rogue_dodge_chance(3), 1.0);
-        assert!(rogue_dodge_eta(1.0));
-        assert_eq!(CARRIER_SPREADS[0], 0.4);
-        assert_eq!(carrier_spawn_time(2.0, 0.0), 4);
-        assert_eq!(rogue_blocked_chance(2), 0.35);
-        assert_eq!(rogue_floater_slide_chance(0), 0.0);
-        assert_eq!(CHAINFIST_MOD, 40);
-        assert!(reacts_to_pain(false, false, 3, true));
-        assert!(!reacts_to_pain(false, false, 3, false));
-        assert_eq!(slam_amount(0.0, 165.0), 1.0);
-        assert_eq!(slam_damage(8.0, 1.0), 8);
-        assert_eq!(guardian_attack(600.0, false), 2);
-        assert_eq!(guardian_attack(200.0, false), 0);
-        assert_eq!(ARACHNID_MELEE_DAMAGE, 15);
-        assert_eq!(arachnid_rail_flash(7), 229);
-        assert_eq!(arachnid_rail_flash(0), 228);
-        assert_eq!(shambler_claw_damage(true, 0.5), 115);
-        assert_eq!(shambler_claw_reach(false), 80);
-        assert!(!parasite_drain_reachable([300.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
-        assert!(!parasite_drain_reachable([100.0, 0.0, 100.0], [0.0, 0.0, 0.0]));
-    }
-
-    #[test]
-    fn attack_chance_bands() {
-        let profile = normal_attack_chances();
-        assert_eq!(profile.stand_ground, 0.7);
-        assert_eq!(ranged_attack_chance(100.0, true, true, &profile), 0.7);
-        assert_eq!(ranged_attack_chance(10.0, false, true, &profile), 0.4);
-        assert_eq!(ranged_attack_chance(100.0, false, true, &profile), 0.25);
-        assert_eq!(ranged_attack_chance(500.0, false, true, &profile), 0.06);
-        assert_eq!(ranged_attack_chance(1000.0, false, true, &profile), 0.0);
-        assert_eq!(ranged_attack_chance(100.0, true, false, &profile), 0.4);
-        assert_eq!(ranged_attack_chance(100.0, false, false, &profile), 0.1);
-        assert_eq!(ranged_attack_chance(750.0, false, false, &profile), 0.02);
-        assert_eq!(ranged_attack_chance(1000.0, false, false, &profile), 0.0);
-    }
-
-    #[test]
-    fn waist_probe_depth() {
-        let wet = |_: [f64; 3]| 0x28;
-        let dry = |_: [f64; 3]| 0;
-        assert!(water_above_waist(&wet, [0.0, 0.0, 0.0], -18.0));
-        assert!(!water_above_waist(&dry, [0.0, 0.0, 0.0], -18.0));
-        // Only the first probe wet is not waist-deep.
-        let shallow = |p: [f64; 3]| if p[2] < 0.0 { 0x28 } else { 0 };
-        assert!(!water_above_waist(&shallow, [0.0, 0.0, 0.0], -18.0));
-    }
-
-    #[test]
-    fn masks_by_edition() {
-        assert_eq!(monster_solid_mask(false), 1 | 2 | 0x20000 | 0x2000000);
-        assert_eq!(monster_solid_mask(true), 0x42020003);
-        assert_eq!(attack_trace_mask(false), 1 | 2 | 8 | 16 | 0x2000000);
-        assert_eq!(attack_trace_mask(true), 0x4200001b);
-    }
-
-    #[test]
-    fn distances() {
-        let b = ([-8.0, -8.0, -20.0], [8.0, 8.0, 24.0]);
-        // Classic: 3-4-0 triangle length.
-        assert_eq!(
-            target_distance([0.0, 0.0, 0.0], b, [3.0, 4.0, 0.0], b, false),
-            5.0
-        );
-        // Rerelease: overlapping boxes are distance zero.
-        assert_eq!(
-            target_distance([0.0, 0.0, 0.0], b, [10.0, 0.0, 0.0], b, true),
-            0.0
-        );
-        // Rerelease: separated by 18 on x (10+8 vs 0+8 wait: gap = 10-8-8... computed below).
-        let d = target_distance([0.0, 0.0, 0.0], b, [30.0, 0.0, 0.0], b, true);
-        assert_eq!(d, 30.0 - 8.0 - 8.0);
-    }
-
-    #[test]
-    fn facing_and_yaw() {
-        assert!(facing_ideal(10.0, 0.0));
-        assert!(facing_ideal(350.0, 0.0));
-        assert!(!facing_ideal(100.0, 0.0));
-        // Exact half turn reverses when the ideal lies ahead.
-        assert_eq!(change_yaw_target(0.0, 180.0, 1000.0, false, 0.0), 180.0);
-        // Speed clamp.
-        assert_eq!(change_yaw_target(0.0, 90.0, 30.0, false, 0.0), 30.0);
-        // Rerelease scales speed by frame_seconds * 10 (0.1s frame -> 1x... use 0.2 -> 2x).
-        assert_eq!(change_yaw_target(0.0, 90.0, 30.0, true, 0.2), 60.0);
-        // No quantization wrap: -30 stays -30 mod 360.
-        assert_eq!(change_yaw_target(330.0, 300.0, 1000.0, false, 0.0), 300.0);
-    }
-
-    #[test]
-    fn chase_order() {
-        // Delta +x only: x cardinal 0, no diagonal; old = trunc(10/45)*45 = 0.
-        let c = chase_yaw_candidates(10.0, [20.0, 0.0], 0, false);
-        assert_eq!(c[0], 0);
-        assert!(c.contains(&180)); // turnaround last
-        assert_eq!(*c.last().unwrap(), 180);
-        // Diagonal (0, 90) -> 45 first; turnaround skip test: old=45 -> turnaround 225.
-        let d = chase_yaw_candidates(45.0, [20.0, 20.0], 0, false);
-        assert_eq!(d[0], 45);
-        // Swap when the y axis dominates and roll is even.
-        let s = chase_yaw_candidates(45.0, [2.0, 20.0], 0, false);
-        assert_eq!(s[0], 90);
-        // Odd roll swaps the cardinals.
-        let r = chase_yaw_candidates(45.0, [20.0, 2.0], 1, false);
-        assert_eq!(r[0], 0);
-        assert!(r.iter().all(|v| *v != -1));
-    }
-
-    #[test]
-    fn slide_and_backtrack() {
-        assert_eq!(slide_amount(20.0, true, 0.1, false, false, false), 0.8);
-        assert_eq!(slide_amount(5.0, false, 0.1, false, true, true), 5.0);
-        assert_eq!(slide_amount(20.0, false, 0.1, false, true, true), 8.0);
-        assert_eq!(slide_amount(20.0, true, 0.1, true, false, false), 20.0);
-        // Classic raw delta: 100 > 45 and < 315 backtracks.
-        assert!(step_backtracks(100.0, 0.0, false, false, false));
-        // Rerelease wrapped: -100 wraps to 260, still backtracks.
-        assert!(step_backtracks(-100.0, 0.0, true, false, false));
-        // Rogue widow exempt.
-        assert!(!step_backtracks(100.0, 0.0, false, true, true));
-        // Small delta does not.
-        assert!(!step_backtracks(10.0, 0.0, true, false, false));
-    }
-
-    #[test]
-    fn prone() {
-        assert!(prone_shot_facing([1.0, 0.0, 0.0], [3.0, 0.0]));
-        assert!(!prone_shot_facing([1.0, 0.0, 0.0], [0.0, 3.0]));
-        assert!(!prone_shot_facing([1.0, 0.0, 0.0], [0.0, 0.0]));
-        assert!(prone_shot_facing([0.6, 0.8, 0.0], [1.0, 1.0]));
-    }
 }

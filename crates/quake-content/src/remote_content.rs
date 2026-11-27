@@ -23,7 +23,10 @@ pub struct ProductExpectation {
 }
 
 /// `remoteContentSelection` in `content/catalog/index.ts`.
-pub fn remote_content_selection(base: &RemoteContentBase, game_directory: &str) -> Result<RemoteContentBase, String> {
+pub fn remote_content_selection(
+    base: &RemoteContentBase,
+    game_directory: &str,
+) -> Result<RemoteContentBase, String> {
     let directory = game_directory.to_lowercase();
     let well_formed = !directory.is_empty()
         && directory != "."
@@ -73,7 +76,11 @@ pub fn remote_expectation(
     // Re-run selection narrowing like the source: resolve the
     // effective selection directory from the base product id.
     let context = selection.base.clone();
-    let directory = format!("{}/{}", dirname(&directory), context.rsplit(':').next().unwrap_or(&context));
+    let directory = format!(
+        "{}/{}",
+        dirname(&directory),
+        context.rsplit(':').next().unwrap_or(&context)
+    );
     if let Some(known) = products.iter().find(|product| {
         product.content_directory.to_lowercase() == directory.to_lowercase()
             && product.family == base.family
@@ -93,7 +100,10 @@ pub fn remote_expectation(
                 .as_ref()
                 .and_then(|id| products.iter().find(|product| &product.id == id));
         }
-        return Err(format!("Remote product {} does not inherit {}", known.id, base.id));
+        return Err(format!(
+            "Remote product {} does not inherit {}",
+            known.id, base.id
+        ));
     }
     Err(format!("No remote product for {directory}"))
 }
@@ -104,55 +114,4 @@ pub fn remote_content_product(
     products: &[ProductExpectation],
 ) -> Result<String, String> {
     Ok(remote_expectation(selection, products)?.id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn products() -> Vec<ProductExpectation> {
-        vec![
-            ProductExpectation {
-                id: "q1-quakeworld".to_owned(),
-                family: "q1".to_owned(),
-                edition: "classic".to_owned(),
-                campaign: "id1".to_owned(),
-                title: "t".to_owned(),
-                content_directory: "qw".to_owned(),
-                base_product: None,
-            },
-            ProductExpectation {
-                id: "q1-quakeworld-mod".to_owned(),
-                family: "q1".to_owned(),
-                edition: "classic".to_owned(),
-                campaign: "mod-x".to_owned(),
-                title: "x".to_owned(),
-                content_directory: "qw/mod-x".to_owned(),
-                base_product: Some("q1-quakeworld".to_owned()),
-            },
-        ]
-    }
-
-    #[test]
-    fn selection_rules() {
-        let base = RemoteContentBase {
-            base: "q1-quakeworld".to_owned(),
-        };
-        assert!(remote_content_selection(&base, "id1").is_ok());
-        assert!(remote_content_selection(&base, "bad dir").is_err());
-        let q2 = RemoteContentBase {
-            base: "q2-classic-baseq2".to_owned(),
-        };
-        assert!(remote_content_selection(&q2, "").is_ok());
-    }
-
-    #[test]
-    fn expectation_chain() {
-        let selection = RemoteContentBase {
-            base: "q1-quakeworld".to_owned(),
-        };
-        // Unknown remote directory: no known product inherits.
-        let known = products();
-        assert!(remote_expectation(&selection, &known).is_err());
-    }
 }

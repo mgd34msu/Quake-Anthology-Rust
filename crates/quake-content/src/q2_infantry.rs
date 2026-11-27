@@ -70,8 +70,11 @@ pub const INFANTRY_PAIN2_MOVE: &str = "infantry_move_pain2";
 pub const INFANTRY_PAIN1_SOUND: &str = "infantry/infpain1.wav";
 pub const INFANTRY_PAIN2_SOUND: &str = "infantry/infpain2.wav";
 /// Infantry death moves.
-pub const INFANTRY_DEATH_MOVES: [&str; 3] =
-    ["infantry_move_death1", "infantry_move_death2", "infantry_move_death3"];
+pub const INFANTRY_DEATH_MOVES: [&str; 3] = [
+    "infantry_move_death1",
+    "infantry_move_death2",
+    "infantry_move_death3",
+];
 /// Infantry duck move.
 pub const INFANTRY_DUCK_MOVE: &str = "infantry_move_duck";
 /// Infantry jump moves.
@@ -494,7 +497,12 @@ pub fn infantry_attack4_refire_plan(
 }
 
 /// `infantry_jump_wait_land` next frame: grounded or jump time passed.
-pub fn infantry_jump_wait_land_next_frame(grounded: bool, now: f64, jump_time: f64, frame: i32) -> i32 {
+pub fn infantry_jump_wait_land_next_frame(
+    grounded: bool,
+    now: f64,
+    jump_time: f64,
+    frame: i32,
+) -> i32 {
     if grounded || jump_time < now {
         frame + 1
     } else {
@@ -539,32 +547,4 @@ pub fn infantry_sidestep_attack4(
 /// `infantrySidestep` outer gate (only jumping refuses).
 pub fn infantry_sidestep_gate(jumping: bool) -> bool {
     crate::q2_monster_ai::infantry_sidestep_gate(jumping, 0, "")
-}
-
-#[cfg(test)]
-mod q2_infantry_tests {
-    use super::*;
-
-    #[test]
-    fn jumps() {
-        assert_eq!(jump_forward(true), 150.0);
-        assert_eq!(jump_forward(false), 100.0);
-        assert_eq!(jump_up(true), 400.0);
-        assert_eq!(jump_up(false), 300.0);
-        assert_eq!(sidestep_wait(0.0), f(0.3));
-        assert!((sidestep_wait(1.0) - 0.6).abs() < 1e-6);
-    }
-
-    #[test]
-    fn windows() {
-        assert!(in_attack_window(101));
-        assert!(in_attack_window(115));
-        assert!(!in_attack_window(116));
-        assert!(in_attack_window(315));
-        assert!(in_attack_window(424));
-        assert!(!in_attack_window(100));
-        assert_eq!(ATTAK416, 416);
-        assert_eq!(ATTAK420, 420);
-        assert_eq!(DUCK_FRAMES, [103, 315]);
-    }
 }

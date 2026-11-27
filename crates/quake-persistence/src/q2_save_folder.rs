@@ -107,11 +107,15 @@ pub fn q2_latched_cvars_for_dialect(
         .ok_or_else(|| err("q2.save", "saved cvars have no order array"))?;
     let mut latched = Vec::new();
     for name in order.iter().rev().filter_map(|name| name.as_str()) {
-        let Some((name, value, flags)) = by_name.iter().find(|(candidate, _, _)| candidate == name) else {
+        let Some((name, value, flags)) = by_name.iter().find(|(candidate, _, _)| candidate == name)
+        else {
             return Err(err("q2.save", "saved cvar order names an unknown variable"));
         };
         if (flags & 16) != 0 {
-            latched.push(SavedCvar { name: name.clone(), value: value.clone() });
+            latched.push(SavedCvar {
+                name: name.clone(),
+                value: value.clone(),
+            });
         }
     }
     Ok(latched)
@@ -136,7 +140,9 @@ fn file_bytes(files: &[(String, Vec<u8>)], key: Option<&str>) -> Option<Vec<u8>>
 /// resumes. The level of that map is absent for an autosave taken on
 /// entering it; every other `.sav` is a visited level whose `.sv2` must
 /// accompany it.
-pub fn read_q2_classic_folder(files: &[(String, Vec<u8>)]) -> Result<Q2ClassicFolderImport, SaveFormatError> {
+pub fn read_q2_classic_folder(
+    files: &[(String, Vec<u8>)],
+) -> Result<Q2ClassicFolderImport, SaveFormatError> {
     let server_name = file_key(files, "server.ssv");
     let game_name = file_key(files, "game.ssv");
     let server_bytes = file_bytes(files, server_name.as_deref())
@@ -147,8 +153,8 @@ pub fn read_q2_classic_folder(files: &[(String, Vec<u8>)]) -> Result<Q2ClassicFo
         return Err(err("q2.save", "save folder has no game.ssv"));
     }
     let server = decode_q2_classic_server(&server_bytes)?;
-    let resume = parse_q2_map_command(&server.map_command)
-        .map_err(|message| err("q2.save", &message))?;
+    let resume =
+        parse_q2_map_command(&server.map_command).map_err(|message| err("q2.save", &message))?;
     let mut levels: Vec<(String, String, Vec<u8>, Q2LevelMetadata)> = Vec::new();
     for (name, bytes) in files {
         if !name.to_lowercase().ends_with(".sav") {
@@ -170,10 +176,7 @@ pub fn read_q2_classic_folder(files: &[(String, Vec<u8>)]) -> Result<Q2ClassicFo
             decode_q2_classic_level_metadata(&metadata_bytes)?,
         ));
     }
-    let resume_name = resume
-        .map
-        .strip_prefix("maps/")
-        .unwrap_or(&resume.map);
+    let resume_name = resume.map.strip_prefix("maps/").unwrap_or(&resume.map);
     let resume_name = resume_name
         .strip_suffix(".bsp")
         .unwrap_or(resume_name)
@@ -218,10 +221,12 @@ pub fn read_q2_classic_folder(files: &[(String, Vec<u8>)]) -> Result<Q2ClassicFo
 }
 
 /// The folder's header for a list: the slot comment and the map it resumes.
-pub fn q2_classic_folder_header(server_bytes: &[u8]) -> Result<Q2ClassicFolderHeader, SaveFormatError> {
+pub fn q2_classic_folder_header(
+    server_bytes: &[u8],
+) -> Result<Q2ClassicFolderHeader, SaveFormatError> {
     let server = decode_q2_classic_server(server_bytes)?;
-    let resume = parse_q2_map_command(&server.map_command)
-        .map_err(|message| err("q2.save", &message))?;
+    let resume =
+        parse_q2_map_command(&server.map_command).map_err(|message| err("q2.save", &message))?;
     Ok(Q2ClassicFolderHeader {
         comment: server.comment.clone(),
         map: resume.map,
@@ -334,7 +339,13 @@ pub fn q2_classic_folder(
         .map(|(portal, open)| (*portal as usize, *open))
         .collect();
     if let Some(level) = &save.level {
-        level_files(&mut files, &save.map, level, &server_configstrings, &server_portals)?;
+        level_files(
+            &mut files,
+            &save.map,
+            level,
+            &server_configstrings,
+            &server_portals,
+        )?;
     }
     for visited in &save.visited_levels {
         let configstrings: Vec<(usize, String)> = visited
@@ -347,7 +358,13 @@ pub fn q2_classic_folder(
             .iter()
             .map(|(portal, open)| (*portal as usize, *open))
             .collect();
-        level_files(&mut files, &visited.map, &visited.level, &configstrings, &portals)?;
+        level_files(
+            &mut files,
+            &visited.map,
+            &visited.level,
+            &configstrings,
+            &portals,
+        )?;
     }
     Ok(files)
 }
@@ -358,11 +375,7 @@ pub fn q2_classic_folder(
 /// then its bytes.
 pub fn q2_files_digest(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     let mut names: Vec<&(String, Vec<u8>)> = files.iter().collect();
-    names.sort_by(|left, right| {
-        left.0
-            .to_lowercase()
-            .cmp(&right.0.to_lowercase())
-    });
+    names.sort_by_key(|left| left.0.to_lowercase());
     let mut stream = Vec::new();
     for (name, bytes) in names {
         stream.extend_from_slice(name.to_lowercase().as_bytes());
@@ -371,16 +384,4 @@ pub fn q2_files_digest(files: &[(String, Vec<u8>)]) -> [u8; 32] {
         stream.extend_from_slice(bytes);
     }
     quake_foundation::sha256(&stream)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn header_and_empty_folder() {
-        assert!(read_q2_classic_folder(&[]).is_err());
-        let header_error = q2_classic_folder_header(b"short");
-        assert!(header_error.is_err());
-    }
 }

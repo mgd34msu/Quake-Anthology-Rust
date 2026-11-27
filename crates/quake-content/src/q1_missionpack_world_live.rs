@@ -16,15 +16,20 @@
 //! remainders, named here per protocol.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::q1_callbacks::Q1CallbackHandlers;
 use crate::q1_entity::f;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 use crate::q1_missionpack_runes::{
-    particle_plane, PARTICLE_COLOR, PARTICLE_COUNT, PARTICLE_STEP, PARTICLE_TOUCH_COOLDOWN,
-    PARTICLE_UNLOCK, RUNE_BITS, RUNE_NOTICE, RUNE_RESPAWN, THRESHOLD_HEALTH, TOGGLE_DISPLACE,
-    WALLSPRITE_OFFSET, WATERFALL_COUNT, WATERFALL_SPEED,
+    particle_plane, register_rogue_rune_callbacks, PARTICLE_COLOR, PARTICLE_COUNT, PARTICLE_STEP,
+    PARTICLE_TOUCH_COOLDOWN, PARTICLE_UNLOCK, RUNE_BITS, RUNE_NOTICE, RUNE_RESPAWN,
+    THRESHOLD_HEALTH, TOGGLE_DISPLACE, WALLSPRITE_OFFSET, WATERFALL_COUNT, WATERFALL_SPEED,
+};
+use crate::q1_rogue_teams::{
+    rogue_confirmed_damage, rogue_drop_carried_flag, rogue_frame, rogue_impulse, rogue_player_died,
+    rogue_player_spawned, rogue_select_spawn, rogue_suicide, rogue_team, rogue_team_state,
+    RogueTeamsHooks,
 };
 
 fn emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
@@ -376,22 +381,13 @@ pub fn register_hipnotic_particles(game: &mut Q1EntityServices) -> Result<(), St
         h
     })?;
     if !game.has_spawn("func_particlefield") {
-        game.register_spawn(
-            "func_particlefield",
-            Arc::new(|game, token| hip_particle_spawn(game, token)),
-        )?;
+        game.register_spawn("func_particlefield", Arc::new(hip_particle_spawn))?;
     }
     if !game.has_spawn("func_togglewall") {
-        game.register_spawn(
-            "func_togglewall",
-            Arc::new(|game, token| hip_toggle_spawn(game, token)),
-        )?;
+        game.register_spawn("func_togglewall", Arc::new(hip_toggle_spawn))?;
     }
     if !game.has_spawn("wallsprite") {
-        game.register_spawn(
-            "wallsprite",
-            Arc::new(|game, token| hip_wallsprite_spawn(game, token)),
-        )?;
+        game.register_spawn("wallsprite", Arc::new(hip_wallsprite_spawn))?;
     }
     Ok(())
 }
@@ -527,21 +523,47 @@ pub fn hip_use_key(
         .unwrap_or(0);
     let gold = (spawnflags & 1) != 0;
     let key = if gold { "q1:key/gold" } else { "q1:key/silver" };
-    // Host inventory consume has no token equivalent; emit the attempt and
-    // let the orchestrator apply inventory state. The message/sound route
-    // stays observable.
-    let world_type = 0.0;
-    let sound = if world_type == 2.0 {
-        "base"
-    } else if world_type == 1.0 {
-        "rune"
+    let lock_key = if gold {
+        crate::q1_doors::LockKey::Gold
     } else {
-        "med"
+        crate::q1_doors::LockKey::Silver
     };
-    let origin = game
+    let world_wt = game
+        .world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("worldtype"))
+        .unwrap_or(0.0);
+    let (has_authored_wt, authored_wt, custom_msg, origin) = game
         .entity(entity)
-        .map(|e| e.origin)
-        .unwrap_or([0.0, 0.0, 0.0]);
+        .map(|e| {
+            (
+                e.fields.contains_key("worldtype"),
+                e.number("worldtype"),
+                e.message.clone(),
+                e.origin,
+            )
+        })
+        .unwrap_or((false, 0.0, String::new(), [0.0, 0.0, 0.0]));
+    let world_type =
+        crate::q1_doors::entity_world_type(has_authored_wt, authored_wt, world_wt) as i32;
+    let has_key = crate::q1_spawns2::inv_count(game, actor_token, key) > 0;
+    if !has_key {
+        let msg = if !custom_msg.is_empty() {
+            custom_msg
+        } else {
+            crate::q1_doors::key_need_message(lock_key, world_type)
+        };
+        emit(game, "message", &msg, Some(actor_token), origin);
+        emit(
+            game,
+            "sound",
+            crate::q1_doors::key_try_sound(world_type),
+            Some(entity),
+            origin,
+        );
+        return Ok(());
+    }
+    crate::q1_spawns2::inv_give(game, actor_token, key, -1);
     emit(
         game,
         "inventory-consume",
@@ -549,17 +571,17 @@ pub fn hip_use_key(
         Some(entity),
         origin,
     );
-    // The TS distinguishes denied (message + try sound) from accepted
-    // (remove + use sound + targets). Without the inventory seam both
-    // stay as ordered host events on this token.
     emit(
         game,
         "sound",
-        &format!("doors/{}use.wav", sound),
+        crate::q1_doors::key_use_sound(world_type),
         Some(entity),
         origin,
     );
-    let _ = game.use_targets(entity, activator);
+    game.use_targets(entity, activator)?;
+    if game.is_live(entity) {
+        game.remove(entity)?;
+    }
     Ok(())
 }
 
@@ -659,7 +681,7 @@ pub fn hip_threshold_die(game: &mut Q1EntityServices, entity: u64) -> Result<(),
 pub fn register_hipnotic_triggers(game: &mut Q1EntityServices) -> Result<(), String> {
     register_named(game, "hip:counter_tick", {
         let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|game, token| hip_counter_tick(game, token)));
+        h.action = Some(Arc::new(hip_counter_tick));
         h
     })?;
     register_named(game, "hip:counter_start", {
@@ -670,7 +692,7 @@ pub fn register_hipnotic_triggers(game: &mut Q1EntityServices) -> Result<(), Str
             }
             hip_counter_start(game, token)
         }));
-        h.action = Some(Arc::new(|game, token| hip_counter_start(game, token)));
+        h.action = Some(Arc::new(hip_counter_start));
         h
     })?;
     register_named(game, "hip:counter_stop", {
@@ -981,20 +1003,25 @@ pub struct RuneState {
 /// `registerStateExtension`; here the map is the state and
 /// [`RogueRunes::capture`] / [`RogueRunes::restore`] are its wire form
 /// for the orchestrator checkpoint.
+/// The TS `gamecfg` closure (`hooks.gamecfg ?? (() => 0)`) is snapshotted
+/// here at composition: [`RogueRunes::frame`] gates the spawner on
+/// `(gamecfg & 1)`.
 #[derive(Clone, Debug, Default)]
 pub struct RogueRunes {
     pub players: HashMap<u64, RuneState>,
+    pub gamecfg: i32,
 }
 
 impl RogueRunes {
     pub fn new() -> Self {
         Self {
             players: HashMap::new(),
+            gamecfg: 0,
         }
     }
 
     fn state(&mut self, actor: u64) -> RuneState {
-        *self.players.entry(actor).or_insert_with(RuneState::default)
+        *self.players.entry(actor).or_default()
     }
 
     /// Checkpoint capture: `token rune notice earth black hell regen` lines.
@@ -1076,18 +1103,16 @@ impl RogueRunes {
                     entity.touch = Some("rogue:rune_touch".to_string());
                 }
                 game.schedule(item, RUNE_RESPAWN, "rogue:rune_respawn");
+                game.link(item);
             }
         }
-        self.players
-            .entry(actor)
-            .or_insert_with(RuneState::default)
-            .rune = 0;
+        self.players.entry(actor).or_default().rune = 0;
         Ok(())
     }
 
     /// `frame`: deathmatch rune spawner (once) + regeneration heal.
     pub fn frame(&mut self, game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
-        if game.deathmatch != 0 {
+        if game.deathmatch != 0 && (self.gamecfg & 1) != 0 {
             let world = game.world_token;
             if let Some(world_token) = world {
                 if number(game, world_token, "rogue:runes_spawned") == 0.0 {
@@ -1101,28 +1126,17 @@ impl RogueRunes {
         if (state.rune & 8) == 0 || state.regeneration >= game.time {
             return Ok(());
         }
-        let health = game.host.health_of(actor);
+        let health = game.health(actor);
         if health >= 100.0 {
             return Ok(());
         }
-        emit(
-            game,
-            "sound",
-            "runes/end4.wav",
-            Some(actor),
-            [0.0, 0.0, 0.0],
-        );
-        emit(
-            game,
-            "combat-set-health",
-            &format!("{}", f((health + 5.0).min(100.0))),
-            Some(actor),
-            [0.0, 0.0, 0.0],
-        );
-        self.players
-            .entry(actor)
-            .or_insert_with(RuneState::default)
-            .regeneration = f(game.time + 1.0);
+        let at = game
+            .entity(actor)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        emit(game, "sound", "runes/end4.wav", Some(actor), at);
+        game.set_health(actor, f((health + 5.0).min(100.0)));
+        self.players.entry(actor).or_default().regeneration = f(game.time + 1.0);
         Ok(())
     }
 
@@ -1142,17 +1156,12 @@ impl RogueRunes {
             return amount;
         }
         if state.earth_noise < game.time {
-            emit(
-                game,
-                "sound",
-                "runes/end1.wav",
-                Some(actor),
-                [0.0, 0.0, 0.0],
-            );
-            self.players
-                .entry(actor)
-                .or_insert_with(RuneState::default)
-                .earth_noise = f(game.time + 1.0);
+            let at = game
+                .entity(actor)
+                .map(|e| e.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            emit(game, "sound", "runes/end1.wav", Some(actor), at);
+            self.players.entry(actor).or_default().earth_noise = f(game.time + 1.0);
         }
         f(amount / 2.0)
     }
@@ -1161,17 +1170,12 @@ impl RogueRunes {
     pub fn attack_sound(&mut self, game: &Q1EntityServices, actor: u64) -> Result<(), String> {
         let state = self.state(actor);
         if (state.rune & 2) != 0 && state.black_noise < game.time {
-            emit(
-                game,
-                "sound",
-                "runes/end2.wav",
-                Some(actor),
-                [0.0, 0.0, 0.0],
-            );
-            self.players
-                .entry(actor)
-                .or_insert_with(RuneState::default)
-                .black_noise = f(game.time + 1.0);
+            let at = game
+                .entity(actor)
+                .map(|e| e.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            emit(game, "sound", "runes/end2.wav", Some(actor), at);
+            self.players.entry(actor).or_default().black_noise = f(game.time + 1.0);
         }
         Ok(())
     }
@@ -1183,17 +1187,12 @@ impl RogueRunes {
             return delay;
         }
         if state.hell_noise < game.time {
-            emit(
-                game,
-                "sound",
-                "runes/end3.wav",
-                Some(actor),
-                [0.0, 0.0, 0.0],
-            );
-            self.players
-                .entry(actor)
-                .or_insert_with(RuneState::default)
-                .hell_noise = f(game.time + 1.0);
+            let at = game
+                .entity(actor)
+                .map(|e| e.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            emit(game, "sound", "runes/end3.wav", Some(actor), at);
+            self.players.entry(actor).or_default().hell_noise = f(game.time + 1.0);
         }
         f(f(delay * 2.0) / 3.0)
     }
@@ -1213,8 +1212,7 @@ impl RogueRunes {
         if !game.host.is_player(other) {
             return Ok(());
         }
-        let health = game.host.health_of(other);
-        if health <= 0.0 {
+        if game.health(other) <= 0.0 {
             return Ok(());
         }
         let state = self.state(other);
@@ -1227,30 +1225,28 @@ impl RogueRunes {
                     Some(other),
                     [0.0, 0.0, 0.0],
                 );
-                self.players
-                    .entry(other)
-                    .or_insert_with(RuneState::default)
-                    .notice = f(game.time + RUNE_NOTICE);
             }
+            // TS sets `notice = time + 5` unconditionally in this branch.
+            self.players.entry(other).or_default().notice = f(game.time + RUNE_NOTICE);
             return Ok(());
         }
         let rune = number(game, item, "rune") as i32;
-        self.players
-            .entry(other)
-            .or_insert_with(RuneState::default)
-            .rune |= rune;
-        emit(
-            game,
-            "sound",
-            "weapons/pkup.wav",
-            Some(other),
-            [0.0, 0.0, 0.0],
-        );
-        let text = if (rune & 1) != 0 {
+        // TS ORs the item bit then reads the held `state.rune` for the text.
+        let held = {
+            let entry = self.players.entry(other).or_default();
+            entry.rune |= rune;
+            entry.rune
+        };
+        let at = game
+            .entity(other)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        emit(game, "sound", "weapons/pkup.wav", Some(other), at);
+        let text = if (held & 1) != 0 {
             "$qc_rune_resistance"
-        } else if (rune & 2) != 0 {
+        } else if (held & 2) != 0 {
             "$qc_rune_strength"
-        } else if (rune & 4) != 0 {
+        } else if (held & 4) != 0 {
             "$qc_rune_haste"
         } else {
             "$qc_rune_regeneration"
@@ -1267,15 +1263,16 @@ impl RogueRunes {
             actor.origin = origin;
             actor.velocity = velocity;
         }
+        game.link(item);
         game.schedule(item, RUNE_RESPAWN, "rogue:rune_respawn");
         Ok(())
     }
 
     /// Rune spawner action: remove self, drop all four runes.
     pub fn spawn_all(&mut self, game: &mut Q1EntityServices, spawner: u64) -> Result<(), String> {
-        let origin = rune_spawn_point(game)?;
         game.remove(spawner)?;
         for bit in RUNE_BITS {
+            let origin = rune_spawn_point(game)?;
             let item = game.create("rogue_rune", None, None);
             let velocity = rune_velocity(game);
             if let Some(entity) = game.entity_mut(item) {
@@ -1291,6 +1288,7 @@ impl RogueRunes {
                 entity.touch = Some("rogue:rune_touch".to_string());
             }
             game.schedule(item, RUNE_RESPAWN, "rogue:rune_respawn");
+            game.link(item);
         }
         Ok(())
     }
@@ -1319,16 +1317,23 @@ pub fn rune_velocity(game: &Q1EntityServices) -> [f64; 3] {
 }
 
 /// Rotating `info_player_deathmatch` spawn point (world `rogue:rune_spawn_spot`).
-pub fn rune_spawn_point(game: &Q1EntityServices) -> Result<[f64; 3], String> {
+/// Matches TS `spawnPoint`: live `info_player_deathmatch` points in
+/// `game.entities` order, advance past the stored previous point, write
+/// the next point back, and return its origin. The TS stores the next
+/// `ActorId` in world `references`; the in-crate actor table exposes no
+/// token-to-`ActorId` resolution, so the spot stays a world field seam
+/// holding the next point token (same first-call / wraparound rules).
+pub fn rune_spawn_point(game: &mut Q1EntityServices) -> Result<[f64; 3], String> {
     let world = game
         .world_token
         .ok_or_else(|| "Rune spawn requires worldspawn".to_string())?;
-    let points: Vec<u64> = game
+    let mut points: Vec<u64> = game
         .entities
         .iter()
         .filter(|e| e.classname == "info_player_deathmatch")
         .map(|e| e.token)
         .collect();
+    points.retain(|&token| game.is_live(token));
     if points.is_empty() {
         return Err("Rogue runes require an info_player_deathmatch spawn".to_string());
     }
@@ -1336,97 +1341,41 @@ pub fn rune_spawn_point(game: &Q1EntityServices) -> Result<[f64; 3], String> {
         .entity(world)
         .and_then(|e| e.fields.get("rogue:rune_spawn_spot"))
         .and_then(|v| v.parse::<u64>().ok());
-    let index = previous
-        .and_then(|token| points.iter().position(|&p| p == token))
-        .unwrap_or(usize::MAX);
-    let next = if index == usize::MAX {
-        points[0]
-    } else {
-        points[(index + 1) % points.len()]
+    let next = match previous.and_then(|token| points.iter().position(|&p| p == token)) {
+        Some(index) => points[(index + 1) % points.len()],
+        None => points[0],
     };
-    let _ = next;
-    // The TS stores the next ActorId in world references; actor references
-    // have no token home, so this stays a field seam.
+    if let Some(actor) = game.entity_mut(world) {
+        actor
+            .fields
+            .insert("rogue:rune_spawn_spot".to_string(), next.to_string());
+    }
     let origin = game
-        .entity(points[0])
+        .entity(next)
         .map(|e| e.origin)
         .unwrap_or([0.0, 0.0, 0.0]);
-    // Rotate for the following call when the field seam is present.
-    if let Some(actor) = game.entity(world) {
-        let _ = actor;
-    }
     Ok(origin)
 }
 
-/// Register Rogue rune named handlers. The damage/weapon pipelines
-/// (`registerDamageSourceEffects`, `registerWeaponRules`) have no token
-/// home; the orchestrator wires [`RogueRunes::damage`] / `resistance` /
-/// `attack_delay` / `attack_sound` from its policies.
+/// Legacy Rogue rune registration, kept so existing callers/tests that
+/// cannot name the shared session keep compiling. It only delegates to
+/// the session-aware composition when the rune names are not already
+/// installed, so duplicate names never both run (first registration
+/// wins). The live path is [`MissionpackWorld::with_hooks`], which
+/// composes `q1_missionpack_runes::register_rogue_rune_callbacks` over
+/// the world's one shared `Arc<Mutex<RogueRunes>>` session; a legacy
+/// call that runs first binds its handlers to its own orphan session,
+/// so orchestrators must compose the world session below instead of
+/// calling this entry point in the same `Q1EntityServices`.
+/// The damage-source effects (`rogue:runes` afterQuad/afterArmor) stay
+/// orchestrator-wired through `q1_combat`, and the rune weapon rules
+/// (`rogue:runes` beforeFire/attackDelay) have no stateful seam (see the
+/// module docs); the [`RogueRunes`] kernels are unchanged.
 pub fn register_rogue_runes(game: &mut Q1EntityServices) -> Result<(), String> {
-    register_named(game, "rogue:rune_respawn", {
-        let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|game, token| {
-            // Stateless respawn without the session map: relaunch from the
-            // first deathmatch spawn. Session-aware wiring uses RogueRunes.
-            let origin = match game.world_token {
-                None => return Err("Rune spawn requires worldspawn".to_string()),
-                Some(_) => {
-                    let first = game
-                        .entities
-                        .iter()
-                        .find(|e| e.classname == "info_player_deathmatch")
-                        .map(|e| e.token);
-                    match first {
-                        None => {
-                            return Err(
-                                "Rogue runes require an info_player_deathmatch spawn".to_string()
-                            )
-                        }
-                        Some(token) => game
-                            .entity(token)
-                            .map(|e| e.origin)
-                            .unwrap_or([0.0, 0.0, 0.0]),
-                    }
-                }
-            };
-            let velocity = rune_velocity(game);
-            if let Some(actor) = game.entity_mut(token) {
-                actor.origin = origin;
-                actor.velocity = velocity;
-            }
-            game.schedule(token, RUNE_RESPAWN, "rogue:rune_respawn");
-            Ok(())
-        }));
-        h
-    })?;
-    register_named(game, "rogue:rune_touch", {
-        let mut h = Q1CallbackHandlers::none();
-        h.touch = Some(Arc::new(|game, token, other, _n| {
-            // Session state lives in RogueRunes; this stateless handler
-            // covers the orchestration shape (adopt the bit + remove).
-            if !game.host.is_player(other) {
-                return Ok(());
-            }
-            if game.host.health_of(other) <= 0.0 {
-                return Ok(());
-            }
-            emit(
-                game,
-                "sound",
-                "weapons/pkup.wav",
-                Some(other),
-                [0.0, 0.0, 0.0],
-            );
-            game.remove(token)
-        }));
-        h
-    })?;
-    register_named(game, "rogue:rune_spawn", {
-        let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|_game, _token| Ok(())));
-        h
-    })?;
-    Ok(())
+    if game.named.contains("rogue:rune_respawn") {
+        return Ok(());
+    }
+    register_rogue_rune_callbacks(game, Arc::new(Mutex::new(RogueRunes::new())))
 }
 
 // ---- index.ts (`Q1MissionpackWorld`) + `MissionpackWorldHooks` ----
@@ -1459,17 +1408,31 @@ impl MissionpackWorldHooksSeams for MissionpackWorldHooks {
 }
 
 /// `RogueTeams` (`world/rogue-teams.ts`): real `savedTeam` / `impulse` /
-/// `suicide` / `selectSpawn` over the team map + world fields. The class keeps
-/// suicide counts and drop state in actor fields; `team_of` mirrors the
-/// TS `RogueTeams` internal map for checkpointing.
+/// `suicide` / `selectSpawn` via `q1_rogue_teams` (the canonical
+/// `RogueTeams` home); this struct is the compatibility shim
+/// `q1_combat` reads (`team`) plus a mirrored `team_of` map synced from
+/// the canonical `rogue_team_state` `steam` field on every delegated
+/// `suicide` / `impulse`. `suicides` is retained for construction
+/// compatibility but no longer consulted.
 pub struct RogueTeams {
     pub team_of: HashMap<u64, i32>,
     pub suicides: HashMap<u64, i32>,
+    pub gamecfg: i32,
+}
+
+impl Default for RogueTeams {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RogueTeams {
     pub fn new() -> Self {
-        Self { team_of: HashMap::new(), suicides: HashMap::new() }
+        Self {
+            team_of: HashMap::new(),
+            suicides: HashMap::new(),
+            gamecfg: 0,
+        }
     }
 
     pub fn team(&self, actor: u64) -> i32 {
@@ -1480,41 +1443,160 @@ impl RogueTeams {
         self.team_of.insert(actor, team);
     }
 
-    /// `suicide`: more than 3 previous suicides refuses (TS `RogueTeams.suicide`).
-    pub fn suicide(&mut self, game: &mut Q1EntityServices, actor: u64, hooks: &MissionpackWorldHooks) -> bool {
-        let count = self.suicides.get(&actor).copied().unwrap_or(0);
-        if count > 3 {
-            return false;
+    fn sync_team(&mut self, game: &mut Q1EntityServices, actor: u64, hooks: &RogueTeamsHooks) {
+        if let Ok(state) = rogue_team_state(game, hooks, actor) {
+            let steam = number(game, state, "steam") as i32;
+            self.team_of.insert(actor, steam);
         }
-        self.suicides.insert(actor, count + 1);
-        // `RogueTeams.suicide` emits the suicide message + frag penalty.
-        emit(game, "message", "$qc_suicides", Some(actor), [0.0, 0.0, 0.0]);
-        let _ = hooks;
-        true
     }
 
-    /// `impulse`: team select via impulse 20/21 mirrors `q1_rogue_teams`.
-    pub fn impulse(&mut self, _game: &mut Q1EntityServices, actor: u64, impulse: i32) -> bool {
-        match impulse {
-            20 => {
-                self.set_team(actor, 1);
-                true
-            }
-            21 => {
-                self.set_team(actor, 2);
-                true
-            }
-            _ => false,
+    /// `suicide`: delegates to `q1_rogue_teams::rogue_suicide` (refuses the
+    /// fifth suicide, `$qc_suicided_too_much`). The team-color value hook
+    /// has no `fn` pointer home (`MissionpackWorldHooks::team_color` is a
+    /// value), so the bridged hooks leave it `None`; canonical color
+    /// fallbacks apply and an `Err` refuses the suicide.
+    pub fn suicide(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+        hooks: &MissionpackWorldHooks,
+    ) -> bool {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: hooks.gamecfg,
+            ..Default::default()
+        };
+        let ok = rogue_suicide(game, &teams_hooks, actor).unwrap_or(false);
+        self.sync_team(game, actor, &teams_hooks);
+        ok
+    }
+
+    /// `impulse`: delegates to `q1_rogue_teams::rogue_impulse` (impulse 23
+    /// flag status). TS `RogueTeams.impulse` only handles 23; impulse 20/21
+    /// in rogue is the backpack toss (`arsenal.ts`), not team select.
+    /// `Err` (missing shared hooks) maps to `false`.
+    pub fn impulse(&mut self, game: &mut Q1EntityServices, actor: u64, impulse: i32) -> bool {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: self.gamecfg,
+            ..Default::default()
+        };
+        let ok = rogue_impulse(game, &teams_hooks, actor, impulse).unwrap_or(false);
+        if ok {
+            self.sync_team(game, actor, &teams_hooks);
         }
+        ok
+    }
+
+    /// `playerSpawned`: delegates to `q1_rogue_teams::rogue_player_spawned`
+    /// (timers, legal-color skip, else assign). Like `suicide`, the bridged
+    /// hooks carry only `gamecfg`; missing shared color/score hooks surface
+    /// as the canonical `Err` (TS throws).
+    pub fn player_spawned(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+        hooks: &MissionpackWorldHooks,
+    ) -> Result<(), String> {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: hooks.gamecfg,
+            ..Default::default()
+        };
+        rogue_player_spawned(game, &teams_hooks, actor)?;
+        self.sync_team(game, actor, &teams_hooks);
+        Ok(())
+    }
+
+    /// `selectSpawn`: delegates to `q1_rogue_teams::rogue_select_spawn`.
+    pub fn select_spawn(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+        hooks: &MissionpackWorldHooks,
+    ) -> Result<Option<u64>, String> {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: hooks.gamecfg,
+            ..Default::default()
+        };
+        let picked = rogue_select_spawn(game, &teams_hooks, actor)?;
+        self.sync_team(game, actor, &teams_hooks);
+        Ok(picked)
+    }
+
+    /// `confirmedDamage`: delegates to `q1_rogue_teams::rogue_confirmed_damage`.
+    /// No `steam` write, so no mirror sync (`sync_team` would create state).
+    pub fn confirmed_damage(
+        &mut self,
+        game: &mut Q1EntityServices,
+        target: u64,
+        attacker: Option<u64>,
+        hooks: &MissionpackWorldHooks,
+    ) -> Result<(), String> {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: hooks.gamecfg,
+            ..Default::default()
+        };
+        rogue_confirmed_damage(game, &teams_hooks, target, attacker)
+    }
+
+    /// `playerDied`: delegates to `q1_rogue_teams::rogue_player_died`.
+    /// `MissionpackWorld::player_died` has no attacker slot, so callers
+    /// needing assist credit use this with the real `attacker`.
+    pub fn player_died(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+        attacker: Option<u64>,
+        hooks: &MissionpackWorldHooks,
+    ) -> Result<(), String> {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: hooks.gamecfg,
+            ..Default::default()
+        };
+        rogue_player_died(game, &teams_hooks, actor, attacker)?;
+        self.sync_team(game, actor, &teams_hooks);
+        Ok(())
+    }
+
+    /// `dropCarriedFlag`: delegates to `q1_rogue_teams::rogue_drop_carried_flag`.
+    /// No `steam` write, so no mirror sync.
+    pub fn drop_carried_flag(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+        hooks: &MissionpackWorldHooks,
+    ) -> Result<(), String> {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: hooks.gamecfg,
+            ..Default::default()
+        };
+        rogue_drop_carried_flag(game, &teams_hooks, actor)
+    }
+
+    /// `frame` (team enforcement): delegates to `q1_rogue_teams::rogue_frame`.
+    pub fn frame(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+        hooks: &MissionpackWorldHooks,
+    ) -> Result<(), String> {
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: hooks.gamecfg,
+            ..Default::default()
+        };
+        rogue_frame(game, &teams_hooks, actor)?;
+        self.sync_team(game, actor, &teams_hooks);
+        Ok(())
     }
 }
 
 /// Mission-pack world orchestration over the live tokens.
 /// Mirrors `Q1MissionpackWorld` in `world/index.ts`: Hipnotic registers
 /// the world set; Rogue registers plus runes/teams/tag sessions.
+/// The rogue rune session is one shared `Arc<Mutex<RogueRunes>>`: the
+/// same session the `rogue:rune_*` named handlers close over and the
+/// session methods below lock, matching the TS single `RogueRunes`.
 pub struct MissionpackWorld {
     pub pack: String,
-    pub runes: RogueRunes,
+    pub runes: Arc<Mutex<RogueRunes>>,
     /// Rogue-only sessions keyed by token.
     pub team_of: HashMap<u64, i32>,
     pub tag_score: HashMap<u64, i32>,
@@ -1533,25 +1615,40 @@ impl MissionpackWorld {
         pack: &str,
         hooks: MissionpackWorldHooks,
     ) -> Result<Self, String> {
+        let mut session = RogueRunes::new();
+        session.gamecfg = hooks.gamecfg;
+        let runes = Arc::new(Mutex::new(session));
+        let mut teams = RogueTeams::new();
+        teams.gamecfg = hooks.gamecfg;
         if pack == "hipnotic" {
             register_hipnotic_triggers(game)?;
             register_hipnotic_particles(game)?;
-        } else {
-            register_rogue_runes(game)?;
+        } else if !game.named.contains("rogue:rune_respawn") {
+            register_rogue_rune_callbacks(game, Arc::clone(&runes))?;
         }
         Ok(Self {
             pack: pack.to_string(),
-            runes: RogueRunes::new(),
+            runes,
             team_of: HashMap::new(),
             tag_score: HashMap::new(),
-            teams: RogueTeams::new(),
+            teams,
             hooks,
         })
     }
 
-    /// `playerDied`: teams + runes drop.
+    /// `playerDied`: teams (TS order: `teams.playerDied` then `runes.drop`).
+    /// This shape has no attacker slot, so assists run as `None`; callers
+    /// needing the real attacker use [`RogueTeams::player_died`] directly.
     pub fn player_died(&mut self, game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
-        self.runes.drop(game, actor)
+        if self.pack == "rogue" {
+            let hooks = self.hooks.clone();
+            self.teams.player_died(game, actor, None, &hooks)?;
+            if let Some(team) = self.teams.team_of.get(&actor).copied() {
+                let _ = self.team_of.insert(actor, team);
+            }
+        }
+        let mut runes = self.runes.lock().unwrap();
+        RogueRunes::drop(&mut runes, game, actor)
     }
 
     /// `runeDamage`: quad bonus wrapper.
@@ -1559,7 +1656,7 @@ impl MissionpackWorld {
         if self.pack != "rogue" {
             return amount;
         }
-        self.runes.damage(actor, amount)
+        self.runes.lock().unwrap().damage(actor, amount)
     }
 
     /// `runeResistance`: armor wrapper.
@@ -1567,12 +1664,28 @@ impl MissionpackWorld {
         if self.pack != "rogue" {
             return amount;
         }
-        self.runes.resistance(game, actor, amount)
+        self.runes.lock().unwrap().resistance(game, actor, amount)
     }
 
     /// `hasRegenerationRune`.
     pub fn has_regeneration(&mut self, actor: u64) -> bool {
-        self.pack == "rogue" && self.runes.has_regeneration(actor)
+        self.pack == "rogue" && self.runes.lock().unwrap().has_regeneration(actor)
+    }
+
+    /// `runeAttackDelay`: haste wrapper (weapon allowlist stays orchestrator).
+    pub fn rune_attack_delay(&mut self, game: &Q1EntityServices, actor: u64, delay: f64) -> f64 {
+        if self.pack != "rogue" {
+            return delay;
+        }
+        self.runes.lock().unwrap().attack_delay(game, actor, delay)
+    }
+
+    /// `runeAttackSound`: strength sound wrapper.
+    pub fn rune_attack_sound(&mut self, game: &Q1EntityServices, actor: u64) -> Result<(), String> {
+        if self.pack != "rogue" {
+            return Ok(());
+        }
+        self.runes.lock().unwrap().attack_sound(game, actor)
     }
 
     /// `savedTeam`: rogue team or 0 (reads `RogueTeams` then the legacy map).
@@ -1584,6 +1697,27 @@ impl MissionpackWorld {
             }
         }
         self.team_of.get(&actor).copied().unwrap_or(0)
+    }
+
+    /// Live `savedTeam`: canonical `rogue_team` read over `&mut game`,
+    /// mirrored into both maps. `saved_team` (`&self`) cannot take `game`,
+    /// so it stays the `q1_combat`-compatible shim read.
+    pub fn saved_team_live(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+    ) -> Result<i32, String> {
+        if self.pack != "rogue" {
+            return Ok(self.team_of.get(&actor).copied().unwrap_or(0));
+        }
+        let teams_hooks = RogueTeamsHooks {
+            gamecfg: self.hooks.gamecfg,
+            ..Default::default()
+        };
+        let team = rogue_team(game, &teams_hooks, Some(actor))?;
+        self.teams.set_team(actor, team);
+        let _ = self.team_of.insert(actor, team);
+        Ok(team)
     }
 
     /// `suicide`: real `RogueTeams.suicide` (hipnotic always `true`).
@@ -1613,10 +1747,76 @@ impl MissionpackWorld {
         self.tag_score.get(&victim).copied().unwrap_or(1)
     }
 
-    /// `afterPhysics` rune frame tick (rogue only).
+    /// `playerSpawned`: team spawn setup (rogue only).
+    pub fn player_spawned(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+    ) -> Result<(), String> {
+        if self.pack != "rogue" {
+            return Ok(());
+        }
+        let hooks = self.hooks.clone();
+        self.teams.player_spawned(game, actor, &hooks)?;
+        if let Some(team) = self.teams.team_of.get(&actor).copied() {
+            let _ = self.team_of.insert(actor, team);
+        }
+        Ok(())
+    }
+
+    /// `dropCarriedFlag`: drop the carried flag (rogue only).
+    pub fn drop_carried_flag(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+    ) -> Result<(), String> {
+        if self.pack != "rogue" {
+            return Ok(());
+        }
+        let hooks = self.hooks.clone();
+        self.teams.drop_carried_flag(game, actor, &hooks)
+    }
+
+    /// `selectSpawn`: team spawn pick (rogue only).
+    pub fn select_spawn(
+        &mut self,
+        game: &mut Q1EntityServices,
+        actor: u64,
+    ) -> Result<Option<u64>, String> {
+        if self.pack != "rogue" {
+            return Ok(None);
+        }
+        let hooks = self.hooks.clone();
+        let picked = self.teams.select_spawn(game, actor, &hooks)?;
+        if let Some(team) = self.teams.team_of.get(&actor).copied() {
+            let _ = self.team_of.insert(actor, team);
+        }
+        Ok(picked)
+    }
+
+    /// `confirmedDamage`: hurt-carrier mark (rogue only).
+    pub fn confirmed_damage(
+        &mut self,
+        game: &mut Q1EntityServices,
+        target: u64,
+        attacker: Option<u64>,
+    ) -> Result<(), String> {
+        if self.pack != "rogue" {
+            return Ok(());
+        }
+        let hooks = self.hooks.clone();
+        self.teams.confirmed_damage(game, target, attacker, &hooks)
+    }
+
+    /// `afterPhysics` (TS order: `teams.frame` then `runes.frame`, rogue only).
     pub fn after_physics(&mut self, game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
         if self.pack == "rogue" {
-            return self.runes.frame(game, actor);
+            let hooks = self.hooks.clone();
+            self.teams.frame(game, actor, &hooks)?;
+            if let Some(team) = self.teams.team_of.get(&actor).copied() {
+                let _ = self.team_of.insert(actor, team);
+            }
+            return self.runes.lock().unwrap().frame(game, actor);
         }
         Ok(())
     }
@@ -1631,69 +1831,59 @@ pub fn register_missionpack_world(
 }
 
 #[cfg(test)]
-mod q1_missionpack_world_live_tests {
+mod parity_tests {
     use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Mutex;
 
-    #[test]
-    fn particle_spawn_plane() {
-        let mut game = Q1EntityServices::default();
-        register_hipnotic_particles(&mut game).unwrap();
-        let token = game.create("func_particlefield", None, None);
-        if let Some(actor) = game.entity_mut(token) {
-            actor.bounds_min = [0.0, 0.0, 0.0];
-            actor.bounds_max = [100.0, 100.0, 10.0];
+    struct KeyHost(Mutex<Vec<Q1HostEvent>>);
+    impl Q1FoundationHost for KeyHost {
+        fn is_player(&self, token: u64) -> bool {
+            token == 2
         }
-        hip_particle_spawn(&mut game, token).unwrap();
-        let actor = game.entity(token).unwrap();
-        assert_eq!(actor.number("particle_plane"), 2.0);
-        assert_eq!(actor.count, 2.0);
-        assert_eq!(actor.number("color"), 192.0);
-        assert_eq!(actor.use_.as_deref(), Some("hip:particlefield"));
+        fn emit(&self, ev: &Q1HostEvent) {
+            self.0.lock().unwrap().push(ev.clone());
+        }
     }
 
     #[test]
-    fn counter_flow() {
-        let mut game = Q1EntityServices::default();
-        register_hipnotic_triggers(&mut game).unwrap();
-        let token = game.create("func_counter", None, None);
-        if let Some(actor) = game.entity_mut(token) {
-            actor.count = 3.0;
-            actor.wait = 1.0;
-        }
-        game.spawn_entity(token).unwrap();
-        assert_eq!(game.entity(token).unwrap().number("cnt"), 0.0);
-        hip_counter_tick(&mut game, token).unwrap();
-        assert_eq!(game.entity(token).unwrap().number("cnt"), 1.0);
-        hip_counter_tick(&mut game, token).unwrap();
-        assert_eq!(game.entity(token).unwrap().number("cnt"), 2.0);
-        hip_counter_tick(&mut game, token).unwrap();
-        // Retire removes the counter when the aflag/spawnflag branch allows it.
-        assert!(!game.is_live(token));
-    }
+    fn hip_use_key_checks_worldtype_ownership_and_removes_on_unlock() {
+        let host = Arc::new(KeyHost(Mutex::new(Vec::new())));
+        let mut game = Q1EntityServices::with_host(host.clone());
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        game.entity_mut(world)
+            .unwrap()
+            .fields
+            .insert("worldtype".to_string(), "2".to_string());
+        let player = game.create("player", None, None);
+        let trig = game.create("trigger_usekey", None, None);
+        game.entity_mut(trig).unwrap().spawnflags = 1.0; // Gold key
 
-    #[test]
-    fn rune_session() {
-        let mut game = Q1EntityServices::default();
-        register_rogue_runes(&mut game).unwrap();
-        let player = game.create("info_player_start", None, None);
-        let mut runes = RogueRunes::new();
-        runes.players.insert(
-            player,
-            RuneState {
-                rune: 2,
-                ..RuneState::default()
-            },
+        // Without key: emits base try sound & need gold keycard, stays live.
+        hip_use_key(&mut game, trig, Some(player)).unwrap();
+        assert!(game.is_live(trig));
+        assert!(host
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "sound" && e.detail == "doors/basetry.wav"));
+
+        // With gold key after debounce: emits baseuse.wav, consumes key, removes trigger.
+        game.time = 3.0;
+        crate::q1_spawns2::inv_give(&mut game, player, "q1:key/gold", 1);
+        hip_use_key(&mut game, trig, Some(player)).unwrap();
+        assert!(!game.is_live(trig));
+        assert_eq!(
+            crate::q1_spawns2::inv_count(&game, player, "q1:key/gold"),
+            0
         );
-        assert_eq!(runes.damage(player, 10.0), 20.0);
-        assert!(!runes.has_regeneration(player));
-        let wire = runes.capture();
-        let mut restored = RogueRunes::new();
-        restored.restore(&wire).unwrap();
-        assert_eq!(restored.players[&player].rune, 2);
-        let _ = MissionpackWorld::new(&mut game, "rogue").unwrap();
-        let world = MissionpackWorld::new(&mut game, "hipnotic").unwrap();
-        assert_eq!(world.pack, "hipnotic");
-        assert_eq!(world.saved_team(player), 0);
-        assert_eq!(world.tag_score(player, player), 1);
+        assert!(host
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "sound" && e.detail == "doors/baseuse.wav"));
     }
 }

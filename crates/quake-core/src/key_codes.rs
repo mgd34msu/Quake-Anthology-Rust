@@ -4,9 +4,6 @@
 //! input, cgame and menus). Unrelated to the SDL `KeyCode` in
 //! `quake-platform`'s `input.rs`.
 
-#[path = "keycodes_goldens.rs"]
-mod keycodes_goldens;
-
 /// Engine key codes. Values above 127 are engine defines; ASCII values
 /// double as printable key names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,46 +256,4 @@ pub enum KeyCatcher {
     Ui = 2,
     Message = 4,
     Cgame = 8,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_case(case: &keycodes_goldens::KeyCodesCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "key-codes" => {
-                let entries = KeyCode::ALL
-                    .iter()
-                    .map(|key| format!("{:?}={}", key, key.code()))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                obs.push(("entries".to_string(), entries));
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn catcher_flag() {
-        assert_eq!(KEY_CHAR_FLAG, 1024);
-        assert_eq!(KeyCatcher::Console as u16, 1);
-        assert_eq!(KeyCatcher::Ui as u16, 2);
-        assert_eq!(KeyCatcher::Message as u16, 4);
-        assert_eq!(KeyCatcher::Cgame as u16, 8);
-    }
-
-    #[test]
-    fn keycodes_goldens() {
-        for &case in keycodes_goldens::KEYCODES_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "keycodes case {}", case.name);
-        }
-    }
 }

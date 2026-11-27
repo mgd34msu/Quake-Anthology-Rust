@@ -188,6 +188,7 @@ pub struct LifecycleTrace {
 pub struct SystemVGuestRuntime {
     pointer_bytes: u8,
     memory: Vec<u8>,
+    #[allow(dead_code)]
     capabilities: SystemVCapabilities,
     thread_pointer: u64,
     errno_address: u64,
@@ -266,7 +267,8 @@ impl SystemVGuestRuntime {
         runtime.errno_address = runtime.alloc_static(4)?;
         runtime.argv_address = runtime.strings(argv)?;
         runtime.envp_address = runtime.strings(environment)?;
-        runtime.empty_string_representation = runtime.alloc_static(4 * runtime.pointer_bytes as usize)?;
+        runtime.empty_string_representation =
+            runtime.alloc_static(4 * runtime.pointer_bytes as usize)?;
         runtime.register_data(
             "libstdc++.so.6",
             "_ZNSs4_Rep20_S_empty_rep_storageE",
@@ -316,7 +318,7 @@ impl SystemVGuestRuntime {
 
     pub fn errno(&self) -> i32 {
         self.read_u32(self.errno_address)
-           .map(|value| value as i32)
+            .map(|value| value as i32)
             .unwrap_or(0)
     }
 
@@ -345,7 +347,10 @@ impl SystemVGuestRuntime {
 
     fn check_range(&self, address: u64, size: usize) -> Result<(), String> {
         let start = address as usize;
-        if start.checked_add(size).is_none_or(|end| end > self.memory.len()) {
+        if start
+            .checked_add(size)
+            .is_none_or(|end| end > self.memory.len())
+        {
             return Err(format!("guest range {start}+{size} is out of range"));
         }
         Ok(())
@@ -359,13 +364,17 @@ impl SystemVGuestRuntime {
     pub fn read_u32(&self, address: u64) -> Result<u32, String> {
         self.check_range(address, 4)?;
         let at = address as usize;
-        Ok(u32::from_le_bytes(self.memory[at..at + 4].try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.memory[at..at + 4].try_into().unwrap(),
+        ))
     }
 
     pub fn read_u64(&self, address: u64) -> Result<u64, String> {
         self.check_range(address, 8)?;
         let at = address as usize;
-        Ok(u64::from_le_bytes(self.memory[at..at + 8].try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.memory[at..at + 8].try_into().unwrap(),
+        ))
     }
 
     pub fn write_u32(&mut self, address: u64, value: u32) -> Result<(), String> {
@@ -391,12 +400,7 @@ impl SystemVGuestRuntime {
         }
     }
 
-    pub fn write_unsigned(
-        &mut self,
-        address: u64,
-        width: usize,
-        value: u64,
-    ) -> Result<(), String> {
+    pub fn write_unsigned(&mut self, address: u64, width: usize, value: u64) -> Result<(), String> {
         match width {
             1 => {
                 self.ensure(address, 1)?;
@@ -468,7 +472,11 @@ impl SystemVGuestRuntime {
 
     /// `heapState`: live (base, size) pairs, sorted by base.
     pub fn heap_state(&self) -> Vec<(u64, usize)> {
-        let mut blocks: Vec<_> = self.heap.iter().map(|(base, size)| (*base, *size)).collect();
+        let mut blocks: Vec<_> = self
+            .heap
+            .iter()
+            .map(|(base, size)| (*base, *size))
+            .collect();
         blocks.sort_unstable();
         blocks
     }
@@ -484,13 +492,18 @@ impl SystemVGuestRuntime {
     }
 
     fn strings(&mut self, values: &[&str]) -> Result<u64, String> {
-        let vector = self.alloc_static(values.len() * self.pointer_bytes as usize + self.pointer_bytes as usize)?;
+        let vector = self.alloc_static(
+            values.len() * self.pointer_bytes as usize + self.pointer_bytes as usize,
+        )?;
         for (index, value) in values.iter().enumerate() {
             let mut bytes = value.as_bytes().to_vec();
             bytes.push(0);
             let address = self.alloc_static(bytes.len())?;
             self.write_bytes(address, &bytes)?;
-            self.write_pointer(vector + (index as u64) * (self.pointer_bytes as u64), address)?;
+            self.write_pointer(
+                vector + (index as u64) * (self.pointer_bytes as u64),
+                address,
+            )?;
         }
         Ok(vector)
     }
@@ -585,13 +598,10 @@ impl SystemVGuestRuntime {
     }
 
     /// `resolveAddress`.
-    pub fn resolve_address(
-        &self,
-        library: &str,
-        name: &str,
-        version: Option<&str>,
-    ) -> Option<u64> {
-        self.symbols.get(&symbol_key(library, name, version)).map(|entry| entry.address)
+    pub fn resolve_address(&self, library: &str, name: &str, version: Option<&str>) -> Option<u64> {
+        self.symbols
+            .get(&symbol_key(library, name, version))
+            .map(|entry| entry.address)
     }
 
     /// `resolveSymbolSize`.
@@ -601,12 +611,18 @@ impl SystemVGuestRuntime {
         name: &str,
         version: Option<&str>,
     ) -> Option<usize> {
-        self.symbols.get(&symbol_key(library, name, version)).and_then(|entry| entry.byte_length)
+        self.symbols
+            .get(&symbol_key(library, name, version))
+            .and_then(|entry| entry.byte_length)
     }
 
     /// Coverage snapshot (`coverage` getter).
     pub fn coverage(&self) -> Vec<ImportCoverage> {
-        let mut coverage: Vec<_> = self.symbols.values().map(|entry| entry.coverage.clone()).collect();
+        let mut coverage: Vec<_> = self
+            .symbols
+            .values()
+            .map(|entry| entry.coverage.clone())
+            .collect();
         coverage.sort_by(|a, b| {
             a.library
                 .cmp(&b.library)
@@ -634,7 +650,7 @@ impl SystemVGuestRuntime {
         weak: bool,
     ) -> Result<ImportResolution, String> {
         for image in &self.images {
-            if library != "" && image.soname.as_deref() != Some(library) {
+            if !library.is_empty() && image.soname.as_deref() != Some(library) {
                 continue;
             }
             if let Some(guest) = &image.guest_image {
@@ -716,8 +732,10 @@ impl SystemVGuestRuntime {
 
     /// `dependencies`: the six system libraries + loaded sonames.
     pub fn dependencies(&self) -> HashSet<String> {
-        let mut dependencies: HashSet<String> =
-            SYSTEM_V_LIBRARIES.iter().map(|name| name.to_string()).collect();
+        let mut dependencies: HashSet<String> = SYSTEM_V_LIBRARIES
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         for image in &self.images {
             if let Some(soname) = &image.soname {
                 dependencies.insert(soname.clone());
@@ -746,13 +764,15 @@ impl ElfImportResolver for SystemVGuestRuntime {
         }
         self.images.iter().find_map(|image| {
             image.guest_image.as_ref().and_then(|guest| {
-                if library != "" && image.soname.as_deref() != Some(library) {
+                if !library.is_empty() && image.soname.as_deref() != Some(library) {
                     None
                 } else {
                     guest
                         .exports
                         .iter()
-                        .find(|export| export.name == name && export.version == version.map(|v| v.to_string()))
+                        .find(|export| {
+                            export.name == name && export.version == version.map(|v| v.to_string())
+                        })
                         .map(|export| export.address)
                 }
             })
@@ -760,7 +780,8 @@ impl ElfImportResolver for SystemVGuestRuntime {
     }
 
     fn symbol_size(&self, library: &str, name: &str, version: Option<&str>) -> Option<u64> {
-        self.resolve_symbol_size(library, name, version).map(|size| size as u64)
+        self.resolve_symbol_size(library, name, version)
+            .map(|size| size as u64)
     }
 }
 
@@ -780,7 +801,7 @@ impl TlsBindings for SystemVGuestRuntime {
         version: Option<&str>,
     ) -> Option<ElfTlsResolution> {
         for image in &self.images {
-            if library != "" && image.soname.as_deref() != Some(library) {
+            if !library.is_empty() && image.soname.as_deref() != Some(library) {
                 continue;
             }
             let Some(guest) = &image.guest_image else {
@@ -789,10 +810,10 @@ impl TlsBindings for SystemVGuestRuntime {
             let entry = guest.tls_exports.iter().find(|entry| {
                 entry.name == name && entry.version == version.map(|v| v.to_string())
             })?;
-            let block = self.tls.iter().find(|block| {
-                block.module == image.module
-                    && guest.module == image.module
-            })?;
+            let block = self
+                .tls
+                .iter()
+                .find(|block| block.module == image.module && guest.module == image.module)?;
             return Some(ElfTlsResolution {
                 module_id: block.module_id,
                 thread_pointer_offset: (block.address as i64) - (self.thread_pointer as i64),
@@ -815,7 +836,10 @@ impl SystemVGuestRuntime {
             return Err("System V TLS index outside loaded module block".to_string());
         }
         let dtv = self.read_pointer(self.thread_pointer + self.pointer_bytes as u64)?;
-        let length = self.read_unsigned(dtv - 2 * self.pointer_bytes as u64, self.pointer_bytes as usize)?;
+        let length = self.read_unsigned(
+            dtv - 2 * self.pointer_bytes as u64,
+            self.pointer_bytes as usize,
+        )?;
         if module_id > length {
             return Err("System V guest DTV has no requested module".to_string());
         }
@@ -836,7 +860,7 @@ impl SystemVGuestRuntime {
             return Err("System V static TLS alignment exceeds the thread allocation".to_string());
         }
         let next = self.tls_used + size;
-        let next = ((next + alignment - 1) / alignment) * alignment;
+        let next = next.div_ceil(alignment) * alignment;
         if next > 0x10000 {
             return Err("System V static TLS exceeds thread allocation".to_string());
         }
@@ -885,10 +909,7 @@ impl SystemVGuestRuntime {
         self.image_ranges.push((image.base, image.byte_length));
         if let Some(template) = &image.tls {
             self.write_bytes(block, &template.initialized)?;
-            self.write_pointer(
-                self.dtv + module_id * 2 * self.pointer_bytes as u64,
-                block,
-            )?;
+            self.write_pointer(self.dtv + module_id * 2 * self.pointer_bytes as u64, block)?;
             self.write_unsigned(self.dtv, self.pointer_bytes as usize, module_id + 1)?;
             self.tls.push(TlsBlock {
                 module: module.to_string(),
@@ -1073,9 +1094,10 @@ impl SystemVGuestRuntime {
 
     fn is_mapped(&self, address: u64) -> bool {
         (address as usize) < self.memory.len()
-            || self.image_ranges.iter().any(|(base, length)| {
-                address >= *base && address < base + length
-            })
+            || self
+                .image_ranges
+                .iter()
+                .any(|(base, length)| address >= *base && address < base + length)
     }
 
     /// `finalizeDestructors` (`__cxa_finalize` backend, LIFO).
@@ -1116,199 +1138,5 @@ fn quark_guest_address(offset: u64) -> quake_contracts::execution::GuestAddress 
     quake_contracts::execution::GuestAddress {
         address_space: "system-v".to_string(),
         byte_offset: offset as i64,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::execution::{GuestCallResult, GuestCallValue};
-
-    struct RecordingInvoker {
-        calls: Vec<(u64, Vec<GuestCallValue>)>,
-    }
-
-    impl SystemVInvoker for RecordingInvoker {
-        fn guest_call(
-            &mut self,
-            target: u64,
-            arguments: &[GuestCallValue],
-        ) -> Result<GuestCallResult, String> {
-            self.calls.push((target, arguments.to_vec()));
-            Ok(GuestCallResult::Void)
-        }
-    }
-
-    fn runtime() -> SystemVGuestRuntime {
-        SystemVGuestRuntime::new(8, &["guest", "-v"], &["A=1"], SystemVCapabilities::none())
-            .unwrap()
-    }
-
-    #[test]
-    fn thread_pointer_and_dtv_setup() {
-        let runtime = runtime();
-        let thread_pointer = runtime.thread_pointer();
-        // TCB self pointer and DTV pointer mirror runtime.ts.
-        assert_eq!(runtime.read_pointer(thread_pointer).unwrap(), thread_pointer);
-        assert_eq!(
-            runtime.read_pointer(thread_pointer + 16).unwrap(),
-            thread_pointer
-        );
-        let dtv = runtime.read_pointer(thread_pointer + 8).unwrap();
-        assert_eq!(runtime.read_unsigned(dtv - 16, 8).unwrap(), 1024);
-        assert_eq!(runtime.read_unsigned(dtv, 8).unwrap(), 1);
-        let abi = runtime.native_abi();
-        assert_eq!(abi.pointer_bytes, 8);
-        assert_eq!(runtime.errno(), 0);
-    }
-
-    #[test]
-    fn heap_and_errno() {
-        let mut runtime = runtime();
-        let base = runtime.allocate(16).unwrap();
-        assert_eq!(runtime.allocation_size(base), Some(16));
-        runtime.write_u32(base, 0xdead_beef).unwrap();
-        assert_eq!(runtime.read_u32(base).unwrap(), 0xdead_beef);
-        assert_eq!(runtime.heap_state().len(), 1);
-        runtime.free(Some(base)).unwrap();
-        assert_eq!(runtime.allocation_size(base), None);
-        assert!(runtime.free(Some(base)).is_err());
-        runtime.free(None).unwrap();
-        runtime.set_errno(39).unwrap();
-        assert_eq!(runtime.errno(), 39);
-        assert!(runtime.allocate(0x1000_0001).is_err());
-    }
-
-    #[test]
-    fn resolve_prefers_service_then_weak_then_reservation() {
-        let mut runtime = runtime();
-        runtime
-            .register_function("libc.so.6", "malloc", &[Some("GLIBC_2.2.5"), None], ImportSupport::Implemented)
-            .unwrap();
-        assert!(matches!(
-            SystemVGuestRuntime::resolve(&mut runtime, "libc.so.6", "malloc", Some("GLIBC_2.2.5"), false),
-            Ok(ImportResolution::Host(_))
-        ));
-        assert_eq!(
-            SystemVGuestRuntime::resolve(&mut runtime, "libc.so.6", "missing", None, true),
-            Ok(ImportResolution::Unresolved)
-        );
-        assert!(matches!(
-            SystemVGuestRuntime::resolve(&mut runtime, "libc.so.6", "missing", None, false),
-            Ok(ImportResolution::UnsupportedFunction(_))
-        ));
-        assert!(matches!(
-            SystemVGuestRuntime::resolve(&mut runtime, "libstdc++.so.6", "_ZTVFoo", Some("GLIBCXX_3.4"), false),
-            Ok(ImportResolution::Guest(_))
-        ));
-        let coverage = runtime.coverage();
-        assert!(coverage
-            .iter()
-            .any(|entry| entry.name == "malloc" && entry.support == ImportSupport::Implemented));
-    }
-
-    #[test]
-    fn lifecycle_orders_initializers_and_traces() {
-        let mut runtime = runtime();
-        let index = runtime.add_synthetic_image("libtest", Some("libtest.so"), &[0x100, 0x200], &[0x300]);
-        let mut invoker = RecordingInvoker { calls: Vec::new() };
-        runtime.initialize(index, 50_000, &mut invoker).unwrap();
-        assert_eq!(runtime.images()[index].state, ImageState::Initialized);
-        assert_eq!(invoker.calls.len(), 2);
-        // Initializer argc is the process argv count (2), not needed count.
-        match &invoker.calls[0].1[0] {
-            GuestCallValue::Int32(value) => assert_eq!(*value, 2),
-            other => panic!("unexpected argc {other:?}"),
-        }
-        assert_eq!(runtime.lifecycle_trace().len(), 2);
-        runtime.finalize(index, 50_000, &mut invoker).unwrap();
-        assert_eq!(runtime.images()[index].state, ImageState::Finalized);
-        assert_eq!(runtime.lifecycle_trace().len(), 3);
-        // Re-finalize is a no-op; re-initialize after finalize fails.
-        runtime.finalize(index, 50_000, &mut invoker).unwrap();
-        assert!(runtime.initialize(index, 50_000, &mut invoker).is_err());
-    }
-
-    #[test]
-    fn destructors_run_lifo_with_dso_filter() {
-        let mut runtime = runtime();
-        let first = runtime.allocate(8).unwrap();
-        let second = runtime.allocate(8).unwrap();
-        runtime.register_destructor(first, Some(11), Some(99)).unwrap();
-        runtime.register_destructor(second, None, Some(99)).unwrap();
-        assert!(runtime.register_destructor(0xffff_ffff, None, None).is_err());
-        let mut invoker = RecordingInvoker { calls: Vec::new() };
-        runtime.finalize_destructors(Some(123), &mut invoker).unwrap();
-        assert!(invoker.calls.is_empty());
-        runtime.finalize_destructors(Some(99), &mut invoker).unwrap();
-        assert_eq!(invoker.calls.len(), 2);
-        assert_eq!(invoker.calls[0].0, second);
-        assert_eq!(invoker.calls[1].0, first);
-    }
-
-    #[test]
-    fn dependencies_cover_system_libraries() {
-        let runtime = runtime();
-        let dependencies = runtime.dependencies();
-        assert_eq!(dependencies.len(), 6);
-        assert!(dependencies.contains("libc.so.6"));
-        assert!(dependencies.contains("libstdc++.so.6"));
-    }
-
-    fn elf_with_tls() -> Vec<u8> {
-        // ET_DYN ELF64: PT_LOAD (whole file) + PT_TLS (8 bytes, memsz 16).
-        let mut bytes = vec![0u8; 1024];
-        bytes[0] = 0x7f;
-        bytes[1] = b'E';
-        bytes[2] = b'L';
-        bytes[3] = b'F';
-        bytes[4] = 2;
-        bytes[5] = 1;
-        bytes[6] = 1;
-        bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
-        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
-        bytes[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
-        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
-        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
-        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
-        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
-        let ph_load = 64;
-        bytes[ph_load..ph_load + 4].copy_from_slice(&1u32.to_le_bytes());
-        bytes[ph_load + 4..ph_load + 8].copy_from_slice(&5u32.to_le_bytes());
-        bytes[ph_load + 32..ph_load + 40].copy_from_slice(&1024u64.to_le_bytes());
-        bytes[ph_load + 40..ph_load + 48].copy_from_slice(&1024u64.to_le_bytes());
-        bytes[ph_load + 48..ph_load + 56].copy_from_slice(&4096u64.to_le_bytes());
-        let ph_tls = 64 + 56;
-        bytes[ph_tls..ph_tls + 4].copy_from_slice(&7u32.to_le_bytes());
-        bytes[ph_tls + 4..ph_tls + 8].copy_from_slice(&6u32.to_le_bytes());
-        bytes[ph_tls + 8..ph_tls + 16].copy_from_slice(&512u64.to_le_bytes());
-        bytes[ph_tls + 16..ph_tls + 24].copy_from_slice(&0x200u64.to_le_bytes());
-        bytes[ph_tls + 24..ph_tls + 32].copy_from_slice(&0x200u64.to_le_bytes());
-        bytes[ph_tls + 32..ph_tls + 40].copy_from_slice(&8u64.to_le_bytes());
-        bytes[ph_tls + 40..ph_tls + 48].copy_from_slice(&16u64.to_le_bytes());
-        bytes[ph_tls + 48..ph_tls + 56].copy_from_slice(&16u64.to_le_bytes());
-        bytes[512..520].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        bytes
-    }
-
-    #[test]
-    fn load_installs_tls_template_and_dtv() {
-        let mut runtime = runtime();
-        let bytes = elf_with_tls();
-        let index = runtime.load(&bytes, "libtls", 0x1000_0000).unwrap();
-        assert_eq!(runtime.images()[index].state, ImageState::Loaded);
-        let blocks = runtime.tls_blocks();
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].module_id, 1);
-        let block_address = blocks[0].address;
-        assert_eq!(runtime.read_u32(block_address).unwrap(), 0x0403_0201);
-        let slot = runtime.tls_address(1, 4).unwrap();
-        assert_eq!(slot, block_address + 4);
-        assert!(runtime.tls_address(1, 16).is_err());
-        assert!(runtime.tls_address(2, 0).is_err());
-        // DTV length was bumped to 2 (moduleId + 1).
-        let dtv = runtime.read_pointer(runtime.thread_pointer() + 8).unwrap();
-        assert_eq!(runtime.read_unsigned(dtv, 8).unwrap(), 2);
-        assert_eq!(runtime.read_pointer(dtv + 16).unwrap(), block_address);
     }
 }

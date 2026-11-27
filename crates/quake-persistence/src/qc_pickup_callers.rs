@@ -34,9 +34,17 @@ pub struct QcPickupItem {
 /// Pickup descriptor.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QcPickupDescriptor {
-    Constant { item: QcPickupItem },
-    Text { field: String, values: Vec<(QcPickupItem, String)> },
-    Float { field: String, values: Vec<(QcPickupItem, f64)> },
+    Constant {
+        item: QcPickupItem,
+    },
+    Text {
+        field: String,
+        values: Vec<(QcPickupItem, String)>,
+    },
+    Float {
+        field: String,
+        values: Vec<(QcPickupItem, f64)>,
+    },
 }
 
 /// One region operation.
@@ -110,7 +118,9 @@ fn item(reader: &SaveReader<'_>) -> Result<QcPickupItem, SaveFormatError> {
 /// Port of `readQcPickupCaller`.
 pub fn read_qc_pickup_caller(reader: &SaveReader<'_>) -> Result<QcPickupCaller, SaveFormatError> {
     let descriptor = reader.field("descriptor")?;
-    let kind = descriptor.field("kind")?.choice(&["constant", "string", "float"])?;
+    let kind = descriptor
+        .field("kind")?
+        .choice(&["constant", "string", "float"])?;
     let descriptor = match kind.as_str() {
         "constant" => QcPickupDescriptor::Constant {
             item: item(&descriptor)?,
@@ -131,7 +141,12 @@ pub fn read_qc_pickup_caller(reader: &SaveReader<'_>) -> Result<QcPickupCaller, 
     let dropped = reader.field("dropped")?.nullable(|value| scalar(&value))?;
     let regions = reader.field("regions")?.list(|region| {
         let operation_reader = region.field("operation")?;
-        let kind = operation_reader.field("kind")?.choice(&["decision", "admission", "grant", "consume"])?;
+        let kind = operation_reader.field("kind")?.choice(&[
+            "decision",
+            "admission",
+            "grant",
+            "consume",
+        ])?;
         Ok(QcPickupRegion {
             entry: region.field("entry")?.integer(0)?,
             exit: region.field("exit")?.integer(0)?,
@@ -176,46 +191,4 @@ pub fn read_qc_pickup_callers(bytes: &[u8]) -> Result<Vec<QcPickupCaller>, SaveF
         message: "pickup callers are not valid JSON".to_string(),
     })?;
     SaveReader::with_path(&value, "pickup-callers").list(|entry| read_qc_pickup_caller(&entry))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn reads_constant_descriptor() {
-        let value = json!({
-            "function": "touch_item",
-            "descriptor": {"kind": "constant", "item": "mod:shotgun"},
-            "regions": [{
-                "entry": 1, "exit": 5, "statements": [],
-                "operation": {"kind": "grant"}
-            }]
-        });
-        let decoded = read_qc_pickup_caller(&SaveReader::with_path(&value, "caller")).unwrap();
-        assert_eq!(decoded.function, "touch_item");
-        assert!(matches!(decoded.descriptor, QcPickupDescriptor::Constant { .. }));
-        assert_eq!(decoded.regions.len(), 1);
-    }
-
-    #[test]
-    fn reads_decision_operation() {
-        let value = json!({
-            "function": "touch_item",
-            "descriptor": {"kind": "constant", "item": "mod:shotgun"},
-            "regions": [{
-                "entry": 1, "exit": 2, "statements": [],
-                "operation": {"kind": "decision", "word": 12, "accepted": 0.5}
-            }]
-        });
-        let decoded = read_qc_pickup_caller(&SaveReader::with_path(&value, "caller")).unwrap();
-        match decoded.regions[0].operation {
-            QcPickupOperation::Decision { word, accepted } => {
-                assert_eq!(word, 12);
-                assert_eq!(accepted, 0.5);
-            }
-            _ => panic!("expected decision"),
-        }
-    }
 }

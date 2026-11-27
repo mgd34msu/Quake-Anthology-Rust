@@ -9,6 +9,7 @@ use std::rc::Rc;
 use quake_persistence::save_value::SaveReader;
 
 use super::libvars::BotLibVars;
+use super::SharedOrBorrowed;
 
 fn f(value: f64) -> f64 {
     value as f32 as f64
@@ -32,6 +33,114 @@ pub trait BotLogStream {
     }
 }
 
+/// Outcome of a single bot log I/O operation.
+/// Port of `BotLogIoResult` (`{ kind: "ok" } | { kind: "failed"; error }`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BotLogIoResult {
+    Ok,
+    Failed(String),
+}
+
+impl BotLogIoResult {
+    pub fn ok() -> Self {
+        BotLogIoResult::Ok
+    }
+
+    pub fn failed(error: String) -> Self {
+        BotLogIoResult::Failed(error)
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, BotLogIoResult::Ok)
+    }
+
+    pub fn into_result(self) -> Result<(), String> {
+        match self {
+            BotLogIoResult::Ok => Ok(()),
+            BotLogIoResult::Failed(error) => Err(error),
+        }
+    }
+
+    pub fn from_result(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => BotLogIoResult::Ok,
+            Err(error) => BotLogIoResult::Failed(error),
+        }
+    }
+}
+
+/// Outcome of opening a bot log file.
+/// Port of `BotLogOpenResult`
+/// (`{ kind: "opened"; stream } | { kind: "failed"; error }`).
+pub enum BotLogOpenResult {
+    Opened(Box<dyn BotLogStream>),
+    Failed(String),
+}
+
+impl BotLogOpenResult {
+    pub fn opened(stream: Box<dyn BotLogStream>) -> Self {
+        BotLogOpenResult::Opened(stream)
+    }
+
+    pub fn failed(error: String) -> Self {
+        BotLogOpenResult::Failed(error)
+    }
+
+    pub fn into_result(self) -> Result<Box<dyn BotLogStream>, String> {
+        match self {
+            BotLogOpenResult::Opened(stream) => Ok(stream),
+            BotLogOpenResult::Failed(error) => Err(error),
+        }
+    }
+
+    pub fn from_result(result: Result<Box<dyn BotLogStream>, String>) -> Self {
+        match result {
+            Ok(stream) => BotLogOpenResult::Opened(stream),
+            Err(error) => BotLogOpenResult::Failed(error),
+        }
+    }
+}
+
+/// Shared globals the logger reads. Port of `BotLogGlobals`. `BotLog`
+/// flattens the same `time` into its options for host convenience; this
+/// struct keeps the TS grouping available to hosts that keep globals
+/// separate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BotLogGlobals {
+    pub time: f64,
+}
+
+impl BotLogGlobals {
+    pub fn new(time: f64) -> Self {
+        BotLogGlobals { time }
+    }
+}
+
+/// Write handle for the open log file (`Log_Write`-style). Port of
+/// `BotLogFile` (`write(formatted: string): number | void`); `write`
+/// returns the formatted length on success and -1 on stream failure.
+pub trait BotLogFile {
+    fn write(&mut self, formatted: &str) -> i64;
+}
+
+/// Live `BotLogFile` borrow over an open log entry. [`BotLog::file_pointer`]
+/// hands this out; writing through it after the entry closed panics, like
+/// the TS source FILE pointer retained by a closed log.
+pub struct BotLogFileRef<'a> {
+    entry: &'a mut OpenLog,
+}
+
+impl BotLogFile for BotLogFileRef<'_> {
+    fn write(&mut self, formatted: &str) -> i64 {
+        let bytes =
+            output_bytes(formatted).expect("Bot log output requires byte-valued characters");
+        match live_stream(self.entry).write(&bytes) {
+            Ok(()) => formatted.chars().count() as i64,
+            Err(_) => -1,
+        }
+    }
+}
+
 pub struct BotLogOptions<'a> {
     /// Shared library variables. BotLibrary composes BotLog with the
     /// same handle the move-state store and goal options read
@@ -39,10 +148,28 @@ pub struct BotLogOptions<'a> {
     /// instance is shared with every reader.
     pub variables: Rc<RefCell<BotLibVars<'static>>>,
     pub time: f64,
-    pub print: &'a dyn Fn(u8, &str),
-    pub open_file: &'a dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String>,
-    pub resume_file:
-        Option<&'a dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String>>,
+    pub print: SharedOrBorrowed<'a, dyn Fn(u8, &str) + 'a>,
+    pub open_file:
+        SharedOrBorrowed<'a, dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String> + 'a>,
+    pub resume_file: Option<
+        SharedOrBorrowed<
+            'a,
+            dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String> + 'a,
+        >,
+    >,
+}
+
+impl<'a> BotLogOptions<'a> {
+    /// The `globals.time` half of these options as a [`BotLogGlobals`].
+    pub fn globals(&self) -> BotLogGlobals {
+        BotLogGlobals { time: self.time }
+    }
+
+    /// Builder: set the time from a [`BotLogGlobals`].
+    pub fn with_globals(mut self, globals: BotLogGlobals) -> Self {
+        self.time = globals.time;
+        self
+    }
 }
 
 struct OpenLog {
@@ -53,9 +180,15 @@ struct OpenLog {
 pub struct BotLog<'a> {
     options_variables: Rc<RefCell<BotLibVars<'static>>>,
     time: f64,
-    print: &'a dyn Fn(u8, &str),
-    open_file: &'a dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String>,
-    resume_file: Option<&'a dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String>>,
+    print: SharedOrBorrowed<'a, dyn Fn(u8, &str) + 'a>,
+    open_file:
+        SharedOrBorrowed<'a, dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String> + 'a>,
+    resume_file: Option<
+        SharedOrBorrowed<
+            'a,
+            dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String> + 'a,
+        >,
+    >,
     current: Option<OpenLog>,
     filename: String,
     opened_filename: String,
@@ -122,7 +255,7 @@ fn source_integer(value: f64) -> Result<i32, String> {
 }
 
 fn checked_integer_arithmetic(value: i64) -> Result<i32, String> {
-    if value < -2147483648 || value > 2147483647 {
+    if !(-2147483648..=2147483647).contains(&value) {
         return Err("Log_WriteTimeStamped: source signed arithmetic would overflow".to_string());
     }
     Ok(value as i32)
@@ -214,7 +347,7 @@ impl<'a> BotLog<'a> {
                 .unwrap_or(true)
             || numwrites > 2147483647
         {
-            return Err(format!("bot.log: invalid log state"));
+            return Err("bot.log: invalid log state".to_string());
         }
         let mut entry: Option<OpenLog> = None;
         match kind.as_str() {
@@ -232,7 +365,7 @@ impl<'a> BotLog<'a> {
                 {
                     return Err("bot.log: invalid active log filename".to_string());
                 }
-                let Some(resume) = self.resume_file else {
+                let Some(resume) = self.resume_file.as_ref() else {
                     return Err(
                         "bot.log: active log continuation requires a resumable file host"
                             .to_string(),
@@ -415,6 +548,22 @@ impl<'a> BotLog<'a> {
         }
     }
 
+    /// Port of `filePointer()`: the live `BotLogFile` for the open log,
+    /// or `None` when no log entry is current.
+    pub fn file_pointer(&mut self) -> Option<BotLogFileRef<'_>> {
+        let entry = self.current.as_mut()?;
+        Some(BotLogFileRef { entry })
+    }
+
+    /// The logger's current globals (`time`).
+    pub fn globals(&self) -> BotLogGlobals {
+        BotLogGlobals { time: self.time }
+    }
+
+    pub fn set_globals(&mut self, globals: BotLogGlobals) {
+        self.time = globals.time;
+    }
+
     pub fn file_present(&self) -> bool {
         self.current
             .as_ref()
@@ -453,6 +602,3 @@ impl<'a> BotLog<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

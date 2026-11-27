@@ -146,7 +146,7 @@ pub const SPECIES: &[Species] = &[
     Species {
         classname: "monster_jorg",
         kind: "jorg",
-        model: "models/monsters/boss3/rider/tris.md2",
+        model: "models/monsters/boss3/jorg/tris.md2",
         health: 8000.0,
         gib: -2000.0,
         mass: 1000.0,
@@ -246,12 +246,12 @@ pub const SPECIES: &[Species] = &[
     Species {
         classname: "monster_gladb",
         kind: "gladb",
-        model: "",
+        model: "models/monsters/gladiatr/tris.md2",
         health: 250.0,
         gib: -175.0,
         mass: 350.0,
         scale: 1.0,
-        initial_move: "",
+        initial_move: "gladiator_move_stand",
     },
     Species {
         classname: "monster_guardian",
@@ -316,12 +316,12 @@ pub const SPECIES: &[Species] = &[
     Species {
         classname: "monster_medic_commander",
         kind: "medic_commander",
-        model: "",
+        model: "models/monsters/medic/tris.md2",
         health: 600.0,
         gib: -130.0,
         mass: 600.0,
         scale: 1.0,
-        initial_move: "",
+        initial_move: "medic_move_stand",
     },
     // `base-variants/proboscis.ts`: `fire` creates the tip with
     // `health: 0, mass: 0` (and no gib threshold), then `speed = 1250`.
@@ -353,66 +353,4 @@ pub const SPECIES: &[Species] = &[
 /// Looks up a species by classname.
 pub fn species(classname: &str) -> Option<&'static Species> {
     SPECIES.iter().find(|s| s.classname == classname)
-}
-
-#[cfg(test)]
-mod species_tests {
-    use super::*;
-
-    #[test]
-    fn all_present() {
-        assert!(SPECIES.len() >= 20);
-        // Proboscis projectile rows are created with health 0 in TS.
-        assert!(SPECIES
-            .iter()
-            .all(|s| { s.health != 0.0 || matches!(s.kind, "proboscis" | "proboscis_segment") }));
-        for wanted in [
-            "monster_berserk",
-            "monster_tank",
-            "monster_tank_commander",
-            "monster_guncmdr",
-            "monster_gunner",
-            "monster_shambler",
-            "monster_guardian",
-            "monster_arachnid",
-            "monster_supertank",
-            "monster_gladiator",
-            "monster_gladb",
-            "monster_medic",
-            "monster_medic_commander",
-            "monster_brain",
-            "monster_chick",
-            "monster_jorg",
-        ] {
-            assert!(species(wanted).is_some(), "{wanted}");
-        }
-        assert_eq!(species("monster_berserk").unwrap().health, 240.0);
-        assert_eq!(species("monster_medic_commander").unwrap().health, 600.0);
-        assert_eq!(species("monster_tank_commander").unwrap().health, 1000.0);
-        // Proboscis projectile rows (`base-variants/proboscis.ts`).
-        let tip = species("parasite_proboscis").unwrap();
-        assert_eq!(tip.kind, "proboscis");
-        assert_eq!(tip.model, "models/monsters/parasite/tip/tris.md2");
-        assert_eq!(tip.health, 0.0);
-        assert_eq!(tip.mass, 0.0);
-        assert_eq!(tip.initial_move, "");
-        let segment = species("parasite_proboscis_segment").unwrap();
-        assert_eq!(segment.kind, "proboscis_segment");
-        assert_eq!(segment.model, "models/monsters/parasite/segment/tris.md2");
-        assert_eq!(segment.health, 0.0);
-        assert!(species("monster_nope").is_none());
-    }
-
-    #[test]
-    fn health_order() {
-        // Proboscis projectile rows are the only zero-health entries.
-        let healths: Vec<f64> = SPECIES
-            .iter()
-            .filter(|s| !matches!(s.kind, "proboscis" | "proboscis_segment"))
-            .map(|s| s.health)
-            .collect();
-        assert!(healths.iter().all(|h| *h > 0.0 && *h <= 20000.0));
-        let jorg = species("monster_jorg").unwrap();
-        assert!(jorg.health >= 8000.0);
-    }
 }

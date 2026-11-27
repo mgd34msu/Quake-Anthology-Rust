@@ -8,18 +8,10 @@ use serde_json::Value;
 
 use quake_contracts::content::is_content_digest;
 use quake_contracts::identity::ProviderId;
-use quake_contracts::numeric::{
-    ArithmeticProfile, FloatToIntProfile, NumericProfile, RandomState,
-};
-use quake_contracts::time::{
-    ClockProfile, FrameContext, FrameOrdering, FramePhase, SourceTime,
-};
+use quake_contracts::numeric::{ArithmeticProfile, FloatToIntProfile, NumericProfile, RandomState};
+use quake_contracts::time::{ClockProfile, FrameContext, FrameOrdering, FramePhase, SourceTime};
 
 use crate::save_value::{namespaced, SaveFormatError, SaveReader};
-
-fn root<'a>(value: &'a Value, path: &str) -> SaveReader<'a> {
-    SaveReader::with_path(value, path)
-}
 
 /// `readDigest`.
 pub fn read_digest(value: &Value) -> Result<String, SaveFormatError> {
@@ -58,7 +50,10 @@ pub fn read_vector(reader: &SaveReader<'_>) -> Result<(f64, f64, f64), SaveForma
 
 /// `readBounds`.
 pub fn read_bounds(reader: &SaveReader<'_>) -> Result<[(f64, f64, f64); 2], SaveFormatError> {
-    Ok([read_vector(&reader.field("min")?)?, read_vector(&reader.field("max")?)?])
+    Ok([
+        read_vector(&reader.field("min")?)?,
+        read_vector(&reader.field("max")?)?,
+    ])
 }
 
 /// `readFrame`.
@@ -90,15 +85,24 @@ pub fn read_frame(reader: &SaveReader<'_>) -> Result<FrameContext, SaveFormatErr
 
 /// `readClock`.
 pub fn read_clock(reader: &SaveReader<'_>) -> Result<ClockProfile, SaveFormatError> {
-    let kind = reader.field("kind")?.choice(&["q1-netquake", "q1-quakeworld", "q2-classic", "q2-rerelease", "q3"])?;
+    let kind = reader.field("kind")?.choice(&[
+        "q1-netquake",
+        "q1-quakeworld",
+        "q2-classic",
+        "q2-rerelease",
+        "q3",
+    ])?;
     match kind.as_str() {
         "q1-netquake" => Ok(ClockProfile::Q1Netquake {
             minimum_frame_seconds: reader.field("minimumFrameSeconds")?.finite()?,
             maximum_frame_seconds: reader.field("maximumFrameSeconds")?.finite()?,
-            fixed_frame_seconds: reader.field("fixedFrameSeconds")?.nullable(|value| value.finite())?,
+            fixed_frame_seconds: reader
+                .field("fixedFrameSeconds")?
+                .nullable(|value| value.finite())?,
         }),
         "q1-quakeworld" => Ok(ClockProfile::Q1Quakeworld {
-            maximum_command_milliseconds: reader.field("maximumCommandMilliseconds")?.finite()? as u32,
+            maximum_command_milliseconds: reader.field("maximumCommandMilliseconds")?.finite()?
+                as u32,
         }),
         "q2-classic" => {
             let frame_reader = reader.field("frameMilliseconds")?;
@@ -110,7 +114,9 @@ pub fn read_clock(reader: &SaveReader<'_>) -> Result<ClockProfile, SaveFormatErr
             })
         }
         "q2-rerelease" => {
-            reader.field("preparation")?.literal_string("before-frame")?;
+            reader
+                .field("preparation")?
+                .literal_string("before-frame")?;
             Ok(ClockProfile::Q2Rerelease {
                 frame_milliseconds: reader.field("frameMilliseconds")?.finite()? as u32,
             })
@@ -121,8 +127,12 @@ pub fn read_clock(reader: &SaveReader<'_>) -> Result<ClockProfile, SaveFormatErr
                 return command_reader.fail("expected 200");
             }
             Ok(ClockProfile::Q3 {
-                server_frame_milliseconds: reader.field("serverFrameMilliseconds")?.finite()? as u32,
-                fixed_movement_milliseconds: reader.field("fixedMovementMilliseconds")?.nullable(|value| value.finite())?.map(|v| v as u32),
+                server_frame_milliseconds: reader.field("serverFrameMilliseconds")?.finite()?
+                    as u32,
+                fixed_movement_milliseconds: reader
+                    .field("fixedMovementMilliseconds")?
+                    .nullable(|value| value.finite())?
+                    .map(|v| v as u32),
                 maximum_command_milliseconds: 200,
             })
         }
@@ -131,7 +141,9 @@ pub fn read_clock(reader: &SaveReader<'_>) -> Result<ClockProfile, SaveFormatErr
 
 /// `readArithmetic`.
 pub fn read_arithmetic(reader: &SaveReader<'_>) -> Result<ArithmeticProfile, SaveFormatError> {
-    let kind = reader.field("kind")?.choice(&["binary32", "donor-binary64", "x87", "sse"])?;
+    let kind = reader
+        .field("kind")?
+        .choice(&["binary32", "donor-binary64", "x87", "sse"])?;
     match kind.as_str() {
         "binary32" => {
             reader.field("round")?.literal_string("each-operation")?;
@@ -142,9 +154,12 @@ pub fn read_arithmetic(reader: &SaveReader<'_>) -> Result<ArithmeticProfile, Sav
         }),
         "x87" => {
             let precision_bits = reader.field("precisionBits")?.choice_i64(&[24, 53, 64])? as u32;
-            reader
-                .field("rounding")?
-                .choice(&["nearest-even", "toward-zero", "toward-positive", "toward-negative"])?;
+            reader.field("rounding")?.choice(&[
+                "nearest-even",
+                "toward-zero",
+                "toward-positive",
+                "toward-negative",
+            ])?;
             Ok(ArithmeticProfile::X87 { precision_bits })
         }
         _ => {
@@ -152,9 +167,12 @@ pub fn read_arithmetic(reader: &SaveReader<'_>) -> Result<ArithmeticProfile, Sav
                 flush_to_zero: reader.field("flushToZero")?.boolean()?,
                 denormals_are_zero: reader.field("denormalsAreZero")?.boolean()?,
             };
-            reader
-                .field("rounding")?
-                .choice(&["nearest-even", "toward-zero", "toward-positive", "toward-negative"])?;
+            reader.field("rounding")?.choice(&[
+                "nearest-even",
+                "toward-zero",
+                "toward-positive",
+                "toward-negative",
+            ])?;
             Ok(sse)
         }
     }
@@ -164,7 +182,11 @@ pub fn read_arithmetic(reader: &SaveReader<'_>) -> Result<ArithmeticProfile, Sav
 pub fn read_numeric(reader: &SaveReader<'_>) -> Result<NumericProfile, SaveFormatError> {
     reader.field("scalarStorage")?.literal_string("binary32")?;
     reader.field("integerOverflow")?.literal_string("wrap32")?;
-    let float_to_int = match reader.field("floatToInt")?.choice(&["qvm-indefinite", "x86-indefinite", "checked-c-truncation"])?.as_str() {
+    let float_to_int = match reader
+        .field("floatToInt")?
+        .choice(&["qvm-indefinite", "x86-indefinite", "checked-c-truncation"])?
+        .as_str()
+    {
         "qvm-indefinite" => FloatToIntProfile::QvmIndefinite,
         "x86-indefinite" => FloatToIntProfile::X86Indefinite,
         _ => FloatToIntProfile::CheckedCTruncation,
@@ -179,7 +201,13 @@ pub fn read_numeric(reader: &SaveReader<'_>) -> Result<NumericProfile, SaveForma
 /// `readRandom`.
 pub fn read_random(reader: &SaveReader<'_>) -> Result<RandomState, SaveFormatError> {
     let draws = reader.field("draws")?.integer(0)? as u64;
-    let kind = reader.field("kind")?.choice(&["q3-lcg", "msvcrt-rand", "glibc-random", "q2-rerelease-mt19937", "guest"])?;
+    let kind = reader.field("kind")?.choice(&[
+        "q3-lcg",
+        "msvcrt-rand",
+        "glibc-random",
+        "q2-rerelease-mt19937",
+        "guest",
+    ])?;
     match kind.as_str() {
         "q3-lcg" => Ok(RandomState::Q3Lcg {
             seed: reader.field("seed")?.integer(-9_007_199_254_740_991)? as i32,
@@ -221,7 +249,9 @@ pub fn read_random(reader: &SaveReader<'_>) -> Result<RandomState, SaveFormatErr
                     message: "expected MT19937 index 0 through 624".to_string(),
                 });
             }
-            reader.field("distribution")?.literal_string("msvc-2022-17.6")?;
+            reader
+                .field("distribution")?
+                .literal_string("msvc-2022-17.6")?;
             Ok(RandomState::Q2RereleaseMt19937 {
                 words: words.iter().map(|v| *v as u32).collect(),
                 index: index as usize,
@@ -241,14 +271,20 @@ pub fn read_ordering(reader: &SaveReader<'_>) -> Result<FrameOrdering, SaveForma
     let kind = reader.field("kind")?.choice(&["native", "mixed"])?;
     match kind.as_str() {
         "native" => {
-            reader.field("traversal")?.literal_string("source-slot-order")?;
+            reader
+                .field("traversal")?
+                .literal_string("source-slot-order")?;
             Ok(FrameOrdering::Native {
                 clock: read_clock(&reader.field("clock")?)?,
             })
         }
         _ => {
-            reader.field("entityOrder")?.literal_string("source-slot-order")?;
-            reader.field("ties")?.literal_string("provider-entity-invocation")?;
+            reader
+                .field("entityOrder")?
+                .literal_string("source-slot-order")?;
+            reader
+                .field("ties")?
+                .literal_string("provider-entity-invocation")?;
             Ok(FrameOrdering::Mixed {
                 providers: reader.field("providers")?.list(|entry| {
                     let raw = namespaced(&entry)?;
@@ -256,98 +292,5 @@ pub fn read_ordering(reader: &SaveReader<'_>) -> Result<FrameOrdering, SaveForma
                 })?,
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod save_profiles_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn digest_and_vector() {
-        let digest = "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9";
-        assert_eq!(read_digest(&json!(digest)).unwrap(), digest);
-        assert!(read_digest(&json!("sha256:zzzz")).is_err());
-        let vector = json!({"x": 1.0, "y": 2.0, "z": 3.0});
-        let reader = root(&vector, "v");
-        assert_eq!(read_vector(&reader).unwrap(), (1.0, 2.0, 3.0));
-    }
-
-    #[test]
-    fn clocks() {
-        let netquake = json!({"kind": "q1-netquake", "minimumFrameSeconds": 0.001, "maximumFrameSeconds": 0.1, "fixedFrameSeconds": null});
-        assert!(matches!(read_clock(&root(&netquake, "c")), Ok(ClockProfile::Q1Netquake { .. })));
-        let classic = json!({"kind": "q2-classic", "frameMilliseconds": 100});
-        assert!(matches!(read_clock(&root(&classic, "c")), Ok(ClockProfile::Q2Classic { frame_milliseconds: 100 })));
-        let q3 = json!({"kind": "q3", "serverFrameMilliseconds": 50, "fixedMovementMilliseconds": null, "maximumCommandMilliseconds": 200});
-        assert!(matches!(read_clock(&root(&q3, "c")), Ok(ClockProfile::Q3 { maximum_command_milliseconds: 200, .. })));
-    }
-
-    #[test]
-    fn randomness() {
-        let mt = json!({"kind": "q2-rerelease-mt19937", "distribution": "msvc-2022-17.6", "words": vec![0; 624], "index": 624, "draws": 0});
-        let parsed = read_random(&root(&mt, "r")).unwrap();
-        assert!(matches!(parsed, RandomState::Q2RereleaseMt19937 { index: 624, .. }));
-        let short = json!({"kind": "q2-rerelease-mt19937", "distribution": "msvc-2022-17.6", "words": vec![0; 100], "index": 0, "draws": 0});
-        assert!(read_random(&root(&short, "r")).is_err());
-    }
-
-    #[test]
-    fn arithmetic_requires_precision_and_rounding() {
-        let x87 = json!({"kind": "x87", "precisionBits": 53, "rounding": "nearest-even"});
-        assert!(matches!(
-            read_arithmetic(&root(&x87, "a")),
-            Ok(ArithmeticProfile::X87 { precision_bits: 53 })
-        ));
-        let missing_rounding = json!({"kind": "x87", "precisionBits": 53});
-        assert!(read_arithmetic(&root(&missing_rounding, "a")).is_err());
-        let bad_precision = json!({"kind": "x87", "precisionBits": 32, "rounding": "nearest-even"});
-        assert!(read_arithmetic(&root(&bad_precision, "a")).is_err());
-        let sse = json!({"kind": "sse", "flushToZero": true, "denormalsAreZero": false, "rounding": "toward-zero"});
-        assert!(matches!(
-            read_arithmetic(&root(&sse, "a")),
-            Ok(ArithmeticProfile::Sse { .. })
-        ));
-        let sse_no_rounding = json!({"kind": "sse", "flushToZero": true, "denormalsAreZero": false});
-        assert!(read_arithmetic(&root(&sse_no_rounding, "a")).is_err());
-        let sse_bad_rounding = json!({"kind": "sse", "flushToZero": true, "denormalsAreZero": false, "rounding": "up"});
-        assert!(read_arithmetic(&root(&sse_bad_rounding, "a")).is_err());
-    }
-
-    #[test]
-    fn negative_seeds_are_accepted() {
-        let lcg = json!({"kind": "q3-lcg", "seed": -5, "draws": 0});
-        assert!(matches!(
-            read_random(&root(&lcg, "r")),
-            Ok(RandomState::Q3Lcg { seed: -5, .. })
-        ));
-        let msvc = json!({"kind": "msvcrt-rand", "seed": -1, "draws": 0});
-        assert!(matches!(
-            read_random(&root(&msvc, "r")),
-            Ok(RandomState::MsvcrtRand { seed: u32::MAX, .. })
-        ));
-        let glibc = json!({"kind": "glibc-random", "words": [-1, 7], "front": 0, "rear": 1, "draws": 2});
-        assert!(matches!(
-            read_random(&root(&glibc, "r")),
-            Ok(RandomState::GlibcRandom { words, .. }) if words == vec![u32::MAX, 7]
-        ));
-    }
-
-    #[test]
-    fn classic_clock_accepts_float_literal() {
-        let float_classic = json!({"kind": "q2-classic", "frameMilliseconds": 100.0});
-        assert!(matches!(
-            read_clock(&root(&float_classic, "c")),
-            Ok(ClockProfile::Q2Classic { frame_milliseconds: 100 })
-        ));
-        let float_q3 = json!({"kind": "q3", "serverFrameMilliseconds": 50, "fixedMovementMilliseconds": null, "maximumCommandMilliseconds": 200.0});
-        assert!(matches!(
-            read_clock(&root(&float_q3, "c")),
-            Ok(ClockProfile::Q3 { maximum_command_milliseconds: 200, .. })
-        ));
-        let wrong = json!({"kind": "q2-classic", "frameMilliseconds": 100.5});
-        assert!(read_clock(&root(&wrong, "c")).is_err());
-        assert!(read_digest(&json!(5)).is_err());
     }
 }

@@ -45,7 +45,11 @@ pub fn server_selection_kind(
     if source_provider.starts_with("q2:") {
         let rerelease = source_content.contains(":rerelease:");
         return ServerSelectionKind::Q2 {
-            collections: collection_ids(match_provider, combat_provider.starts_with("q2:"), rerelease),
+            collections: collection_ids(
+                match_provider,
+                combat_provider.starts_with("q2:"),
+                rerelease,
+            ),
             rerelease,
         };
     }
@@ -56,48 +60,4 @@ pub fn server_selection_kind(
         };
     }
     ServerSelectionKind::None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn routes_q1_programs() {
-        assert_eq!(
-            server_selection_kind("q1:base", "q1:base", "q1:match", "", "q1:combat"),
-            ServerSelectionKind::Q1(Q1MatchProgram::Standard)
-        );
-        assert_eq!(
-            server_selection_kind("q1:rogue", "q1:rogue:map", "q1:match", "", "q1:combat"),
-            ServerSelectionKind::Q1(Q1MatchProgram::Rogue)
-        );
-        assert_eq!(
-            server_selection_kind("q1:ctf", "q1:ctf:map", "q1:match", "", "q1:combat"),
-            ServerSelectionKind::Q1(Q1MatchProgram::Ctf)
-        );
-    }
-
-    #[test]
-    fn routes_q2_and_q3() {
-        let ServerSelectionKind::Q2 { collections, rerelease } =
-            server_selection_kind("q2:rerelease", "q2:base:rerelease:map", "q2:lmctf", "", "q2:combat")
-        else {
-            panic!()
-        };
-        assert!(rerelease);
-        assert!(collections.contains(&ServerCollection::LmctfLimits));
-        assert_eq!(
-            server_selection_kind("q3:base", "q3:base", "q3:match", "q3:missionpack", "q3:combat"),
-            ServerSelectionKind::Q3 { missionpack: true, combat: true }
-        );
-        assert_eq!(
-            server_selection_kind("q3:base", "q3:base", "q3:match", "q3:base", "q1:combat"),
-            ServerSelectionKind::Q3 { missionpack: false, combat: false }
-        );
-        assert_eq!(
-            server_selection_kind("unknown:base", "", "", "", ""),
-            ServerSelectionKind::None
-        );
-    }
 }

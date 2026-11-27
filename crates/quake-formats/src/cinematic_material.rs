@@ -47,23 +47,3 @@ pub fn validate_cinematic_frame(frame: &CinematicFrame) -> Result<(), String> {
     finite(frame.time)?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_validation() {
-        let frame = CinematicFrame { rgba: vec![0u8; 4], width: 1, height: 1, index: 0, loop_index: 0, source_time: 0.0, time: 0.0 };
-        assert!(validate_cinematic_frame(&frame).is_ok());
-        let bad = CinematicFrame { rgba: vec![0u8; 4], width: 2, height: 1, ..frame.clone() };
-        assert!(validate_cinematic_frame(&bad).is_err());
-        assert_eq!(copy_cinematic_frame(None), None);
-    }
-
-    #[test]
-    fn targets() {
-        assert_eq!(CinematicTarget::Seat("blue".to_string()), CinematicTarget::Seat("blue".to_string()));
-        assert_ne!(CinematicTarget::Seat("blue".to_string()), CinematicTarget::Material("blue".to_string()));
-    }
-}

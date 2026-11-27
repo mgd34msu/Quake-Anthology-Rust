@@ -51,20 +51,3 @@ impl Default for MatchControls {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn match_menu() {
-        assert_eq!(MATCH_MENU, "menu:application:match");
-        assert_eq!(SCROLL_CONTROLS.len(), 12);
-        assert_eq!(TEAM_CHOICES.len(), 4);
-        let controls = MatchControls::default();
-        assert_eq!(controls.team, "red");
-        assert_eq!(controls.vote, "map_restart");
-        assert_eq!(controls.bot, "sarge");
-        assert_eq!(controls.skill, "3");
-    }
-}

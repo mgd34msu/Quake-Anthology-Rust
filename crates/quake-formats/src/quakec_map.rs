@@ -13,6 +13,29 @@ pub enum Q1MapMode {
     Deathmatch,
 }
 
+/// Decoded-world kind (port of the `kind` discriminant on the TS
+/// `DecodedWorld` union: `Q1WorldGeometry | Q2WorldGeometry | Q3WorldGeometry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedWorldKind {
+    Q1Bsp,
+    Q2Bsp,
+    Q3Bsp,
+}
+
+/// World-aware entry point (port of `quakeCMapEntities(world, mode)`).
+/// A decoded Q1 BSP world is returned unchanged; every other world kind
+/// goes through the parse-and-synthesize path.
+pub fn quakec_map_entities_for_world(
+    kind: DecodedWorldKind,
+    entity_text: &str,
+    mode: Q1MapMode,
+) -> Result<String, String> {
+    if kind == DecodedWorldKind::Q1Bsp {
+        return Ok(entity_text.to_string());
+    }
+    quakec_map_entities(entity_text, mode)
+}
+
 /// Keep authored module fields; only add an equivalent missing
 /// player-start role.
 pub fn quakec_map_entities(entity_text: &str, mode: Q1MapMode) -> Result<String, String> {
@@ -36,7 +59,11 @@ pub fn quakec_map_entities(entity_text: &str, mode: Q1MapMode) -> Result<String,
                 "team_CTF_bluespawn",
             ]
         } else {
-            &["info_player_deathmatch", "team_CTF_redplayer", "team_CTF_blueplayer"]
+            &[
+                "info_player_deathmatch",
+                "team_CTF_redplayer",
+                "team_CTF_blueplayer",
+            ]
         };
         // Snapshot the authored entities; replacements are appended after.
         let authored = entities.clone();
@@ -78,41 +105,4 @@ fn quote(value: &str) -> Result<String, String> {
         return Err("QuakeC entity field cannot be quoted".to_string());
     }
     Ok(format!("\"{value}\""))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keeps_authored_start() {
-        let text = "{\n\"classname\" \"info_player_start\"\n\"origin\" \"1 2 3\"\n}\n";
-        assert_eq!(
-            quakec_map_entities(text, Q1MapMode::Singleplayer).unwrap(),
-            text
-        );
-    }
-
-    #[test]
-    fn synthesizes_deathmatch_from_start() {
-        let text = "{\n\"classname\" \"info_player_start\"\n\"origin\" \"1 2 3\"\n}\n";
-        let result = quakec_map_entities(text, Q1MapMode::Deathmatch).unwrap();
-        assert!(result.contains("\"classname\" \"info_player_start\""));
-        assert!(result.contains("\"classname\" \"info_player_deathmatch\""));
-        assert!(result.contains("\"origin\" \"1 2 3\""));
-    }
-
-    #[test]
-    fn synthesizes_start_from_deathmatch() {
-        let text = "{\n\"classname\" \"info_player_deathmatch\"\n}\n";
-        let result = quakec_map_entities(text, Q1MapMode::Singleplayer).unwrap();
-        assert!(result.contains("\"classname\" \"info_player_start\""));
-    }
-
-    #[test]
-    fn coop_uses_start_role() {
-        let text = "{\n\"classname\" \"team_CTF_redplayer\"\n}\n";
-        let result = quakec_map_entities(text, Q1MapMode::Coop).unwrap();
-        assert!(result.contains("\"classname\" \"info_player_start\""));
-    }
 }

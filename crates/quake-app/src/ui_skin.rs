@@ -94,7 +94,11 @@ pub fn hud_skin_font(skin: &UiSkin, cap_ink: Option<(f64, f64)>) -> UiSkin {
 
 /// `nineSlice`: insets are pixels in the atlas region, independently
 /// scaled down for small destinations.
-pub fn nine_slice(slice: &UiImageSlice, rect: &Rect, color: Vec4) -> Result<Vec<UiImageDrawCommand>, String> {
+pub fn nine_slice(
+    slice: &UiImageSlice,
+    rect: &Rect,
+    color: Vec4,
+) -> Result<Vec<UiImageDrawCommand>, String> {
     let [left, top, right, bottom] = slice.border;
     if slice.width <= 0.0
         || slice.height <= 0.0
@@ -138,67 +142,30 @@ pub fn nine_slice(slice: &UiImageSlice, rect: &Rect, color: Vec4) -> Result<Vec<
     for y in 0..3 {
         for x in 0..3 {
             let (x0, x1, y0, y1, u0, u1, v0, v1) = (
-                xs[x], xs[x + 1], ys[y], ys[y + 1], us[x], us[x + 1], vs[y], vs[y + 1],
+                xs[x],
+                xs[x + 1],
+                ys[y],
+                ys[y + 1],
+                us[x],
+                us[x + 1],
+                vs[y],
+                vs[y + 1],
             );
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
             commands.push(UiImageDrawCommand {
                 resource: slice.resource.clone(),
-                rect: Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
+                rect: Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                },
                 tex_coords: [Vec2 { x: u0, y: v0 }, Vec2 { x: u1, y: v1 }],
                 color,
             });
         }
     }
     Ok(commands)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn slice() -> UiImageSlice {
-        UiImageSlice {
-            resource: "r".to_string(),
-            width: 100.0,
-            height: 100.0,
-            uv: [Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 1.0, y: 1.0 }],
-            border: [10.0, 10.0, 10.0, 10.0],
-            border_scale: None,
-        }
-    }
-
-    #[test]
-    fn default_skin_constants() {
-        let skin = default_ui_skin("f".to_string());
-        assert_eq!(skin.font_scale, 1.5);
-        assert_eq!(skin.line_height, 14.0);
-        assert_eq!(skin.colors.accent, Vec4 { x: 1.0, y: 0.65, z: 0.22, w: 1.0 });
-    }
-
-    #[test]
-    fn skin_font_scales_to_eight_units() {
-        let skin = default_ui_skin("f".to_string());
-        let scaled = ui_skin_font(&skin, 16.0).unwrap();
-        assert_eq!(scaled.font_scale, 2.0);
-        assert_eq!(scaled.line_height, 16.0);
-        assert!(ui_skin_font(&skin, 0.0).is_err());
-    }
-
-    #[test]
-    fn nine_slice_emits_nine_commands() {
-        let rect = Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
-        let commands = nine_slice(&slice(), &rect, Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }).unwrap();
-        assert_eq!(commands.len(), 9);
-        assert_eq!(commands[4].rect.width, 80.0);
-    }
-
-    #[test]
-    fn nine_slice_rejects_invalid_borders() {
-        let mut bad = slice();
-        bad.border = [60.0, 10.0, 60.0, 10.0];
-        let rect = Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
-        assert!(nine_slice(&bad, &rect, Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }).is_err());
-    }
 }

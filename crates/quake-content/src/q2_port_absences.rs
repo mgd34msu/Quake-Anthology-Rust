@@ -19,12 +19,14 @@
 //! `q2_lmctf_flags` and `q2_ctf_checkpoint`.
 
 use crate::q2_ctf_checkpoint::SavedActor;
-use crate::q2_lmctf_spawns::{better_spot, farthest_index, spawn_origin, team_spawn_index, SPAWN_Z};
+use crate::q2_foundation_muzzle::muzzle_offset;
+use crate::q2_items::Q2ItemModule;
+use crate::q2_lmctf_spawns::{
+    better_spot, farthest_index, spawn_origin, team_spawn_index, SPAWN_Z,
+};
 use crate::q2_monster_ai::{monster_solid_mask, TRACE_HIT_ACTOR, TRACE_HIT_WORLD};
 use crate::q2_monster_types::PlatformState;
 use crate::q2_scenery::{CRUSH_DAMAGE, CRUSH_MASK, DEBRIS_ANGULAR};
-use crate::q2_foundation_muzzle::muzzle_offset;
-use crate::q2_items::Q2ItemModule;
 
 // ---------------------------------------------------------------------------
 // forwardShot (`base/monsters/common.ts` + `projectFlash` in `ai.ts`)
@@ -32,21 +34,27 @@ use crate::q2_items::Q2ItemModule;
 
 /// `projectFlash(context, offset)`: origin plus forward/right offsets scaled
 /// by the rerelease size (classic ignores entity scale).
-pub fn project_flash(
-    origin: [f64; 3],
-    angles: [f64; 3],
-    offset: [f64; 3],
-    scale: f64,
-) -> [f64; 3] {
+pub fn project_flash(origin: [f64; 3], angles: [f64; 3], offset: [f64; 3], scale: f64) -> [f64; 3] {
     let vectors = quake_core::math::angle_vectors_rule(
-        quake_contracts::math::Vec3 { x: angles[0] as f32, y: angles[1] as f32, z: angles[2] as f32 },
+        quake_contracts::math::Vec3 {
+            x: angles[0] as f32,
+            y: angles[1] as f32,
+            z: angles[2] as f32,
+        },
         quake_core::math::AngleMathRule::Native,
     );
     let size = scale;
     [
-        origin[0] + (vectors.forward.x as f64) * offset[0] * size + (vectors.right.x as f64) * offset[1] * size,
-        origin[1] + (vectors.forward.y as f64) * offset[0] * size + (vectors.right.y as f64) * offset[1] * size,
-        origin[2] + (vectors.forward.z as f64) * offset[0] * size + (vectors.right.z as f64) * offset[1] * size + offset[2] * size,
+        origin[0]
+            + (vectors.forward.x as f64) * offset[0] * size
+            + (vectors.right.x as f64) * offset[1] * size,
+        origin[1]
+            + (vectors.forward.y as f64) * offset[0] * size
+            + (vectors.right.y as f64) * offset[1] * size,
+        origin[2]
+            + (vectors.forward.z as f64) * offset[0] * size
+            + (vectors.right.z as f64) * offset[1] * size
+            + offset[2] * size,
     ]
 }
 
@@ -59,11 +67,18 @@ pub fn forward_shot(
 ) -> ([f64; 3], [f64; 3]) {
     let start = project_flash(origin, angles, offset, scale);
     let forward = quake_core::math::angle_vectors_rule(
-        quake_contracts::math::Vec3 { x: angles[0] as f32, y: angles[1] as f32, z: angles[2] as f32 },
+        quake_contracts::math::Vec3 {
+            x: angles[0] as f32,
+            y: angles[1] as f32,
+            z: angles[2] as f32,
+        },
         quake_core::math::AngleMathRule::Native,
     )
     .forward;
-    (start, [forward.x as f64, forward.y as f64, forward.z as f64])
+    (
+        start,
+        [forward.x as f64, forward.y as f64, forward.z as f64],
+    )
 }
 
 /// `forwardShot` with a muzzle flash id: `muzzleOffset(edition, flash)` feeds
@@ -80,7 +95,12 @@ pub fn forward_shot_flash(
         return None;
     }
     let offset = muzzle_offset(rerelease, flash as usize)?;
-    Some(forward_shot(origin, angles, [offset.0, offset.1, offset.2], scale))
+    Some(forward_shot(
+        origin,
+        angles,
+        [offset.0, offset.1, offset.2],
+        scale,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -101,10 +121,18 @@ pub fn trace_ground_actor(hit_kind: u8, hit_actor: Option<u32>, world_actor: u32
 
 /// `checkEntityBottom` support plane: gravity pointing down grounds on the
 /// minimum z, a ceiling gravity grounds on the maximum z.
-pub fn check_bottom_support(bounds_min: [f64; 3], bounds_max: [f64; 3], gravity_z: f64) -> (f64, i32) {
+pub fn check_bottom_support(
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    gravity_z: f64,
+) -> (f64, i32) {
     let ceiling = gravity_z > 0.0;
     let direction = if ceiling { 1 } else { -1 };
-    let support = if ceiling { bounds_max[2] } else { bounds_min[2] };
+    let support = if ceiling {
+        bounds_max[2]
+    } else {
+        bounds_min[2]
+    };
     (support, direction)
 }
 
@@ -150,51 +178,96 @@ pub fn check_bottom_bypass(rerelease: bool, spawnflags: i32) -> bool {
 
 /// `checkEntityBottom` middle-trace start: rerelease probes from the feet
 /// (zero-z bounds), classic from the bounds center.
-pub fn check_bottom_middle_start(origin: [f64; 3], minimum: [f64; 3], maximum: [f64; 3], support: f64, rerelease: bool) -> [f64; 3] {
+pub fn check_bottom_middle_start(
+    origin: [f64; 3],
+    minimum: [f64; 3],
+    maximum: [f64; 3],
+    support: f64,
+    rerelease: bool,
+) -> [f64; 3] {
     if rerelease {
         [origin[0], origin[1], support]
     } else {
-        [(minimum[0] + maximum[0]) * 0.5, (minimum[1] + maximum[1]) * 0.5, support]
+        [
+            (minimum[0] + maximum[0]) * 0.5,
+            (minimum[1] + maximum[1]) * 0.5,
+            support,
+        ]
     }
 }
 
 /// `checkEntityBottom` middle-trace end (`direction * 36` rise).
 pub fn check_bottom_middle_end(start: [f64; 3], direction: i32) -> [f64; 3] {
-    [start[0], start[1], start[2] + direction as f64 * CHECK_BOTTOM_TRACE_HEIGHT]
+    [
+        start[0],
+        start[1],
+        start[2] + direction as f64 * CHECK_BOTTOM_TRACE_HEIGHT,
+    ]
 }
 
 /// `checkEntityBottom` corner quadrant half-extent.
 pub fn check_bottom_quadrant(minimum: [f64; 3], maximum: [f64; 3]) -> [f64; 3] {
-    [(maximum[0] - minimum[0]) * 0.25, (maximum[1] - minimum[1]) * 0.25, 0.0]
+    [
+        (maximum[0] - minimum[0]) * 0.25,
+        (maximum[1] - minimum[1]) * 0.25,
+        0.0,
+    ]
 }
 
 /// `checkEntityBottom` corner point: rerelease inserts the quadrant probe
 /// around the center, classic reuses the bounds corner.
-pub fn check_bottom_point(corner: [f64; 3], center: [f64; 3], quadrant: [f64; 3], at_minimum: bool, rerelease: bool, support: f64) -> [f64; 3] {
+pub fn check_bottom_point(
+    corner: [f64; 3],
+    center: [f64; 3],
+    quadrant: [f64; 3],
+    at_minimum: bool,
+    rerelease: bool,
+    support: f64,
+) -> [f64; 3] {
     if !rerelease {
         [corner[0], corner[1], support]
     } else {
         let sign = if at_minimum { -1.0 } else { 1.0 };
-        [center[0] + sign * quadrant[0], center[1] + sign * quadrant[1], support]
+        [
+            center[0] + sign * quadrant[0],
+            center[1] + sign * quadrant[1],
+            support,
+        ]
     }
 }
 
 /// `checkEntityBottom` corner-trace failure: no floor, or a floor 18 units
 /// above the middle floor in the gravity direction.
-pub fn check_bottom_quadrant_failed(fraction: f64, end_z: f64, middle_end_z: f64, direction: i32) -> bool {
+pub fn check_bottom_quadrant_failed(
+    fraction: f64,
+    end_z: f64,
+    middle_end_z: f64,
+    direction: i32,
+) -> bool {
     fraction == 1.0 || (end_z - middle_end_z) * direction as f64 > CHECK_BOTTOM_HEIGHT_TOLERANCE
 }
 
 /// `checkEntityBottom` corner-trace end (`direction * 36` rise).
 pub fn check_bottom_corner_end(point: [f64; 3], direction: i32) -> [f64; 3] {
-    [point[0], point[1], point[2] + direction as f64 * CHECK_BOTTOM_TRACE_HEIGHT]
+    [
+        point[0],
+        point[1],
+        point[2] + direction as f64 * CHECK_BOTTOM_TRACE_HEIGHT,
+    ]
 }
 
 /// `checkEntityBottom` middle-trace bounds: rerelease uses zero-height body
 /// bounds, classic traces with no bounds.
-pub fn check_bottom_middle_bounds(rerelease: bool, body_min: [f64; 3], body_max: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+pub fn check_bottom_middle_bounds(
+    rerelease: bool,
+    body_min: [f64; 3],
+    body_max: [f64; 3],
+) -> Option<([f64; 3], [f64; 3])> {
     if rerelease {
-        Some(([body_min[0], body_min[1], 0.0], [body_max[0], body_max[1], 0.0]))
+        Some((
+            [body_min[0], body_min[1], 0.0],
+            [body_max[0], body_max[1], 0.0],
+        ))
     } else {
         None
     }
@@ -202,7 +275,10 @@ pub fn check_bottom_middle_bounds(rerelease: bool, body_min: [f64; 3], body_max:
 
 /// `checkEntityBottom` corner-trace bounds: rerelease uses the quadrant box
 /// `(-quadrant, quadrant)`, classic traces with no bounds.
-pub fn check_bottom_corner_bounds(rerelease: bool, quadrant: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+pub fn check_bottom_corner_bounds(
+    rerelease: bool,
+    quadrant: [f64; 3],
+) -> Option<([f64; 3], [f64; 3])> {
     if rerelease {
         Some(([-quadrant[0], -quadrant[1], 0.0], quadrant))
     } else {
@@ -229,7 +305,11 @@ pub fn throw_q2_debris_random_velocity(randoms: [f64; 3]) -> [f64; 3] {
 }
 
 /// `throwQ2Debris` launch velocity: body velocity plus scaled randoms.
-pub fn throw_q2_debris_velocity(body_velocity: [f64; 3], randoms: [f64; 3], speed: f64) -> [f64; 3] {
+pub fn throw_q2_debris_velocity(
+    body_velocity: [f64; 3],
+    randoms: [f64; 3],
+    speed: f64,
+) -> [f64; 3] {
     let random = throw_q2_debris_random_velocity(randoms);
     [
         body_velocity[0] + random[0] * speed,
@@ -270,7 +350,11 @@ pub enum KillQ2BoxStep {
 }
 
 /// `killQ2Box` trace step (`hit.kind !== "actor"` finishes).
-pub fn kill_q2_box_step(hit_actor: Option<u32>, start_solid: bool, all_solid: bool) -> KillQ2BoxStep {
+pub fn kill_q2_box_step(
+    hit_actor: Option<u32>,
+    start_solid: bool,
+    all_solid: bool,
+) -> KillQ2BoxStep {
     match hit_actor {
         None => KillQ2BoxStep::Finish(!start_solid && !all_solid),
         Some(actor) => KillQ2BoxStep::Damage(actor),
@@ -334,9 +418,19 @@ pub fn scenery_spawn_route(classname: &str) -> Option<ScenerySpawn> {
 }
 
 /// `sceneryCallbacks` think/use/touch/die registration names.
-pub const SCENERY_THINKS: [&str; 4] = ["barrel_explode", "barrel_drop_to_floor", "misc_banner_think", "misc_satellite_dish_think"];
+pub const SCENERY_THINKS: [&str; 4] = [
+    "barrel_explode",
+    "barrel_drop_to_floor",
+    "misc_banner_think",
+    "misc_satellite_dish_think",
+];
 /// `sceneryCallbacks` use names.
-pub const SCENERY_USES: [&str; 4] = ["func_wall_use", "func_explosive_spawn", "func_explosive_use", "satellite_use"];
+pub const SCENERY_USES: [&str; 4] = [
+    "func_wall_use",
+    "func_explosive_spawn",
+    "func_explosive_use",
+    "satellite_use",
+];
 /// `sceneryCallbacks` touch names.
 pub const SCENERY_TOUCHES: [&str; 1] = ["barrel_touch"];
 /// `sceneryCallbacks` die names.
@@ -390,8 +484,8 @@ pub const BARREL_DELAY_FRAMES: f64 = 2.0;
 /// `breakApart` debris counts: `min(trunc(mass / 100), 8)` debris-1, then
 /// `min(trunc(mass / 25), 16)` debris-2.
 pub fn break_apart_debris_counts(mass: f64) -> (usize, usize) {
-    let one = ((mass / 100.0).trunc() as i64).min(8).max(0) as usize;
-    let two = ((mass / 25.0).trunc() as i64).min(16).max(0) as usize;
+    let one = ((mass / 100.0).trunc() as i64).clamp(0, 8) as usize;
+    let two = ((mass / 25.0).trunc() as i64).clamp(0, 16) as usize;
     (one, two)
 }
 
@@ -405,7 +499,11 @@ pub fn blast_debris_counts(damage: i32) -> (usize, usize, usize) {
 
 /// `blast` explosion type: graph explosion `2` when grounded, else `1`.
 pub fn blast_explosion_type(grounded: bool) -> i32 {
-    if grounded { 2 } else { 1 }
+    if grounded {
+        2
+    } else {
+        1
+    }
 }
 
 /// `barrelDropToFloor` lift: origin rises one unit before the trace.
@@ -610,10 +708,8 @@ pub fn select_lmctf_spawn(
     has_flag_red: bool,
     has_flag_blue: bool,
 ) -> LmctfSpawnRoute {
-    if spawn_state == 0 {
-        if team_spawn.is_some() {
-            return LmctfSpawnRoute::TeamSpawn;
-        }
+    if spawn_state == 0 && team_spawn.is_some() {
+        return LmctfSpawnRoute::TeamSpawn;
     }
     if has_deathmatch {
         return match team_spawn {
@@ -712,11 +808,40 @@ impl Q2WeaponPhase {
 /// `Q2WeaponEvent`: session events emitted by the weapon state.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2WeaponEvent {
-    Muzzleflash { actor: u32, flash: i32, silenced: bool },
-    Beam { effect: &'static str, actor: Option<u32>, start: [f64; 3], end: [f64; 3], duration: f64 },
-    ViewWeapon { actor: u32, weapon: Option<String>, model: String, player_model: i32, frame: i32, skin: i32, rate: i32, kick_origin: [f64; 3], kick_angles: [f64; 3] },
-    PlayerAnimation { actor: u32, priority: &'static str, first: i32, last: i32, reset_time: bool },
-    InvisibilityReveal { actor: u32, until: f64 },
+    Muzzleflash {
+        actor: u32,
+        flash: i32,
+        silenced: bool,
+    },
+    Beam {
+        effect: &'static str,
+        actor: Option<u32>,
+        start: [f64; 3],
+        end: [f64; 3],
+        duration: f64,
+    },
+    ViewWeapon {
+        actor: u32,
+        weapon: Option<String>,
+        model: String,
+        player_model: i32,
+        frame: i32,
+        skin: i32,
+        rate: i32,
+        kick_origin: [f64; 3],
+        kick_angles: [f64; 3],
+    },
+    PlayerAnimation {
+        actor: u32,
+        priority: &'static str,
+        first: i32,
+        last: i32,
+        reset_time: bool,
+    },
+    InvisibilityReveal {
+        actor: u32,
+        until: f64,
+    },
 }
 
 /// `Q2WeaponEvent` muzzleflash kind tag.
@@ -994,21 +1119,66 @@ pub struct LmctfRuneDefinition {
 
 /// `LMCTF_RUNES` full definitions (source order).
 pub const LMCTF_RUNE_DEFINITIONS: [LmctfRuneDefinition; 5] = [
-    LmctfRuneDefinition { kind: LmctfRuneKind::Damage, bit: 1, classname: "damage_rune", item: "q2:damage_rune", model: "models/ctf/damage/tris.md2", icon: "a_strength", name: "Damage Artifact" },
-    LmctfRuneDefinition { kind: LmctfRuneKind::Haste, bit: 4, classname: "haste_rune", item: "q2:haste_rune", model: "models/ctf/haste/tris.md2", icon: "a_haste", name: "Haste Artifact" },
-    LmctfRuneDefinition { kind: LmctfRuneKind::Resist, bit: 2, classname: "resist_rune", item: "q2:resist_rune", model: "models/ctf/resist/tris.md2", icon: "a_resist", name: "Resist Artifact" },
-    LmctfRuneDefinition { kind: LmctfRuneKind::Regen, bit: 8, classname: "regen_rune", item: "q2:regen_rune", model: "models/ctf/regen/tris.md2", icon: "a_regen", name: "Regen Artifact" },
-    LmctfRuneDefinition { kind: LmctfRuneKind::Vampire, bit: 16, classname: "vampire_rune", item: "q2:vampire_rune", model: "models/ctf/resist/tris.md2", icon: "k_redkey", name: "Vampire Artifact" },
+    LmctfRuneDefinition {
+        kind: LmctfRuneKind::Damage,
+        bit: 1,
+        classname: "damage_rune",
+        item: "q2:damage_rune",
+        model: "models/ctf/damage/tris.md2",
+        icon: "a_strength",
+        name: "Damage Artifact",
+    },
+    LmctfRuneDefinition {
+        kind: LmctfRuneKind::Haste,
+        bit: 4,
+        classname: "haste_rune",
+        item: "q2:haste_rune",
+        model: "models/ctf/haste/tris.md2",
+        icon: "a_haste",
+        name: "Haste Artifact",
+    },
+    LmctfRuneDefinition {
+        kind: LmctfRuneKind::Resist,
+        bit: 2,
+        classname: "resist_rune",
+        item: "q2:resist_rune",
+        model: "models/ctf/resist/tris.md2",
+        icon: "a_resist",
+        name: "Resist Artifact",
+    },
+    LmctfRuneDefinition {
+        kind: LmctfRuneKind::Regen,
+        bit: 8,
+        classname: "regen_rune",
+        item: "q2:regen_rune",
+        model: "models/ctf/regen/tris.md2",
+        icon: "a_regen",
+        name: "Regen Artifact",
+    },
+    LmctfRuneDefinition {
+        kind: LmctfRuneKind::Vampire,
+        bit: 16,
+        classname: "vampire_rune",
+        item: "q2:vampire_rune",
+        model: "models/ctf/resist/tris.md2",
+        icon: "k_redkey",
+        name: "Vampire Artifact",
+    },
 ];
 
 /// `RuneDefinition` lookup by classname.
 pub fn rune_definition(classname: &str) -> Option<&'static LmctfRuneDefinition> {
-    LMCTF_RUNE_DEFINITIONS.iter().find(|def| def.classname == classname)
+    LMCTF_RUNE_DEFINITIONS
+        .iter()
+        .find(|def| def.classname == classname)
 }
 
 /// `RuneDefinition` lookup by kind.
 pub fn rune_definition_by_kind(kind: LmctfRuneKind) -> &'static LmctfRuneDefinition {
-    LMCTF_RUNE_DEFINITIONS.iter().find(|def| def.kind == kind).expect("rune table covers all kinds")
+    LMCTF_RUNE_DEFINITIONS
+        .iter()
+        .find(|def| def.kind == kind)
+        .expect("rune table covers all kinds")
 }
 
 /// `LmctfFlagsCheckpoint` (`lmctf/flags.ts`): flag owners plus the
@@ -1021,12 +1191,22 @@ pub struct LmctfFlagsCheckpoint {
 
 /// `LmctfFlagsCheckpoint` validity: at most two flags, teams 1/2.
 pub fn lmctf_flags_checkpoint_valid(cp: &LmctfFlagsCheckpoint) -> bool {
-    cp.flags.len() <= 2 && cp.flags.iter().all(|(team, _)| lmctf_playing_team_valid(*team))
+    cp.flags.len() <= 2
+        && cp
+            .flags
+            .iter()
+            .all(|(team, _)| lmctf_playing_team_valid(*team))
 }
 
 /// `LmctfFlags.capture` shape: flag entries plus the throttle stamp.
-pub fn lmctf_flags_capture(flags: Vec<(LmctfPlayingTeam, SavedActor)>, last_taken_sound: f64) -> LmctfFlagsCheckpoint {
-    LmctfFlagsCheckpoint { flags, last_taken_sound }
+pub fn lmctf_flags_capture(
+    flags: Vec<(LmctfPlayingTeam, SavedActor)>,
+    last_taken_sound: f64,
+) -> LmctfFlagsCheckpoint {
+    LmctfFlagsCheckpoint {
+        flags,
+        last_taken_sound,
+    }
 }
 
 /// `Q2CtfMatchActions` (`ctf/match.ts`): match-lifecycle player wiring.

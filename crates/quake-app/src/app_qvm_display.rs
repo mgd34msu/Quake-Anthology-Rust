@@ -14,10 +14,10 @@
 //! the font-glyph-table writes are real.
 
 use crate::scores::{
-    FONT_ENTRIES, FONT_HANDLE_OFF, FONT_PATH_OFF, FONT_SPAN_BYTES, FONT_STRIDE, GL_BYTES_LEGACY,
-    GL_BYTES_MODERN, GL_COLOR_BITS_DEFAULT, GL_DEPTH_BITS_DEFAULT, GL_OFF_ASPECT, GL_OFF_COLOR_BITS,
-    GL_OFF_DEPTH_BITS, GL_OFF_HEIGHT, GL_OFF_HARDWARE, GL_OFF_MAX_TEX, GL_OFF_STENCIL,
-    GL_OFF_STEREO, GL_OFF_TEX_UNITS, GL_OFF_WIDTH, gl_layout,
+    gl_layout, FONT_ENTRIES, FONT_HANDLE_OFF, FONT_PATH_OFF, FONT_SPAN_BYTES, FONT_STRIDE,
+    GL_BYTES_LEGACY, GL_BYTES_MODERN, GL_COLOR_BITS_DEFAULT, GL_DEPTH_BITS_DEFAULT, GL_OFF_ASPECT,
+    GL_OFF_COLOR_BITS, GL_OFF_DEPTH_BITS, GL_OFF_HARDWARE, GL_OFF_HEIGHT, GL_OFF_MAX_TEX,
+    GL_OFF_STENCIL, GL_OFF_STEREO, GL_OFF_TEX_UNITS, GL_OFF_WIDTH,
 };
 
 /// QVM host role (`call.role` in TS).
@@ -159,8 +159,17 @@ pub fn fill_gl_config(
             .as_deref()
             .unwrap_or("Quake Anthology software renderer"),
     );
-    write_string(1024, renderer.driver_vendor.as_deref().unwrap_or("Quake Anthology"));
-    write_string(2048, renderer.driver_version.as_deref().unwrap_or("software"));
+    write_string(
+        1024,
+        renderer
+            .driver_vendor
+            .as_deref()
+            .unwrap_or("Quake Anthology"),
+    );
+    write_string(
+        2048,
+        renderer.driver_version.as_deref().unwrap_or("software"),
+    );
 
     let at = |offset: usize| offset - shift;
     let put_i32 = |record: &mut [u8], offset: usize, value: i32| {
@@ -169,10 +178,26 @@ pub fn fill_gl_config(
     let put_f32 = |record: &mut [u8], offset: usize, value: f32| {
         record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     };
-    put_i32(record, at(GL_OFF_MAX_TEX), renderer.max_texture_size.unwrap_or(0));
-    put_i32(record, at(GL_OFF_TEX_UNITS), renderer.texture_units.unwrap_or(0));
-    put_i32(record, at(GL_OFF_COLOR_BITS), renderer.color_bits.unwrap_or(GL_COLOR_BITS_DEFAULT as i32));
-    put_i32(record, at(GL_OFF_DEPTH_BITS), renderer.depth_bits.unwrap_or(GL_DEPTH_BITS_DEFAULT as i32));
+    put_i32(
+        record,
+        at(GL_OFF_MAX_TEX),
+        renderer.max_texture_size.unwrap_or(0),
+    );
+    put_i32(
+        record,
+        at(GL_OFF_TEX_UNITS),
+        renderer.texture_units.unwrap_or(0),
+    );
+    put_i32(
+        record,
+        at(GL_OFF_COLOR_BITS),
+        renderer.color_bits.unwrap_or(GL_COLOR_BITS_DEFAULT as i32),
+    );
+    put_i32(
+        record,
+        at(GL_OFF_DEPTH_BITS),
+        renderer.depth_bits.unwrap_or(GL_DEPTH_BITS_DEFAULT as i32),
+    );
     put_i32(record, at(GL_OFF_STENCIL), renderer.backend_stencil_bits);
     put_i32(
         record,
@@ -188,7 +213,11 @@ pub fn fill_gl_config(
         at(GL_OFF_ASPECT),
         (viewport.width as f64 / viewport.height as f64) as f32,
     );
-    put_i32(record, at(GL_OFF_STEREO), i32::from(renderer.stereo_enabled));
+    put_i32(
+        record,
+        at(GL_OFF_STEREO),
+        i32::from(renderer.stereo_enabled),
+    );
     Ok(bytes)
 }
 

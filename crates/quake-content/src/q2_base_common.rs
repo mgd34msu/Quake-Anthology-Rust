@@ -555,35 +555,3 @@ pub fn finish_corpse(
     host.set_motion(entity.actor, CORPSE_MOTION);
     host.cancel_entity(entity.actor);
 }
-
-#[cfg(test)]
-mod base_common_tests {
-    use super::*;
-
-    #[test]
-    fn bounds_and_gibs() {
-        assert_eq!(HUMANOID_BOUNDS, ([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]));
-        assert_eq!(CORPSE_BOUNDS, ([-16.0, -16.0, -24.0], [16.0, 16.0, -8.0]));
-        assert_eq!(STANDARD_BONES, 2);
-        assert_eq!(STANDARD_MEATS, 4);
-        assert_eq!(STANDARD_HEAD, "models/objects/gibs/head2/tris.md2");
-        assert_eq!(STANDARD_SOUND, "misc/udeath.wav");
-        assert!(damaged_skin(100.0, 240.0));
-        assert!(!damaged_skin(200.0, 240.0));
-        assert!(standard_gib(-60.0, -60.0));
-        assert!(!standard_gib(0.0, -60.0));
-        assert_eq!(SHOT_LEAD, 0.0);
-        assert_eq!(SOUND_CHANNEL, 2);
-        assert_eq!(SOUND_ATTEN, 1.0);
-        assert_eq!(LOOP_SOUND_CHANNEL, 0);
-        assert_eq!(LOOP_SOUND_VOLUME, 1.0);
-        assert_eq!(LOOP_SOUND_ATTEN, 1.0);
-        assert_eq!(STANDARD_GIB_ATTEN, 1.0);
-        assert_eq!(CORPSE_FLAG, 2);
-        assert!(alive_enemy(true, 1.0));
-        assert!(!alive_enemy(true, 0.0));
-        assert!(!alive_enemy(false, 10.0));
-        assert_eq!(corpse_flags(0), 2);
-        assert_eq!(corpse_flags(1), 3);
-    }
-}

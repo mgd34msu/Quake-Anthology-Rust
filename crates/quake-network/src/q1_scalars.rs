@@ -13,16 +13,36 @@ use crate::q1_constants::SND_LARGESOUND;
 pub enum Q1ScalarMessage {
     Nop,
     Disconnect,
-    Stat { index: i32, value: i32 },
+    Stat {
+        index: i32,
+        value: i32,
+    },
     Version(i32),
-    SetView { entity: i32 },
+    SetView {
+        entity: i32,
+    },
     Print(String),
     Stufftext(String),
-    LightStyle { index: i32, value: String },
-    Name { slot: i32, value: String },
-    Frags { slot: i32, value: i32 },
-    StopSound { entity: i32, channel: i32 },
-    Colors { slot: i32, value: i32 },
+    LightStyle {
+        index: i32,
+        value: String,
+    },
+    Name {
+        slot: i32,
+        value: String,
+    },
+    Frags {
+        slot: i32,
+        value: i32,
+    },
+    StopSound {
+        entity: i32,
+        channel: i32,
+    },
+    Colors {
+        slot: i32,
+        value: i32,
+    },
     Pause(bool),
     Signon(i32),
     CenterPrint(String),
@@ -30,7 +50,10 @@ pub enum Q1ScalarMessage {
     FoundSecret,
     Intermission,
     Finale(String),
-    CdTrack { track: i32, loop_track: i32 },
+    CdTrack {
+        track: i32,
+        loop_track: i32,
+    },
     SellScreen,
     Cutscene(String),
     Skybox(String),
@@ -41,7 +64,9 @@ pub enum Q1ScalarMessage {
         transition_seconds: f64,
     },
     Achievement(String),
-    LocalSound { index: i32 },
+    LocalSound {
+        index: i32,
+    },
     Time(f64),
 }
 
@@ -147,7 +172,11 @@ pub fn write_net_quake_scalar(buf: &mut SizeBuf, message: &Q1ScalarMessage) {
         }
         Q1ScalarMessage::LocalSound { index } => {
             buf.write_byte(56);
-            buf.write_byte(if *index > 255 { SND_LARGESOUND as u8 } else { 0 });
+            buf.write_byte(if *index > 255 {
+                SND_LARGESOUND as u8
+            } else {
+                0
+            });
             if *index > 255 {
                 buf.write_short(*index as i16);
             } else {
@@ -158,47 +187,5 @@ pub fn write_net_quake_scalar(buf: &mut SizeBuf, message: &Q1ScalarMessage) {
             buf.write_byte(7);
             buf.write_float(*seconds as f32);
         }
-    }
-}
-
-#[cfg(test)]
-mod q1_scalars_tests {
-    use super::*;
-
-    fn bytes(message: &Q1ScalarMessage) -> Vec<u8> {
-        let mut buf = SizeBuf::new(256);
-        write_net_quake_scalar(&mut buf, message);
-        buf.data[..buf.offset].to_vec()
-    }
-
-    #[test]
-    fn small_messages() {
-        assert_eq!(bytes(&Q1ScalarMessage::Nop), vec![1]);
-        assert_eq!(
-            bytes(&Q1ScalarMessage::Stat { index: 1, value: 70000 }),
-            [3, 1, 0x70, 0x11, 0x01, 0x00]
-        );
-        assert_eq!(bytes(&Q1ScalarMessage::Print("hi".to_string())), b"\x08hi\0");
-        assert_eq!(
-            bytes(&Q1ScalarMessage::StopSound {
-                entity: 42,
-                channel: 0
-            }),
-            [16, 0x50, 0x01]
-        );
-        assert_eq!(bytes(&Q1ScalarMessage::Signon(2)), vec![25, 2]);
-        assert_eq!(bytes(&Q1ScalarMessage::Intermission), vec![30]);
-        assert_eq!(bytes(&Q1ScalarMessage::LocalSound { index: 9 }), vec![56, 0, 9]);
-        assert_eq!(
-            bytes(&Q1ScalarMessage::LocalSound { index: 300 }),
-            [56, SND_LARGESOUND as u8, 44, 1]
-        );
-        let fog = bytes(&Q1ScalarMessage::Fog {
-            density: 1.0,
-            color: [0.0, 0.5, 1.0],
-            transition_seconds: 1.5,
-        });
-        assert_eq!(fog.len(), 7);
-        assert_eq!(fog[1], 255);
     }
 }

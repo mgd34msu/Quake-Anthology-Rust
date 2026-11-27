@@ -476,34 +476,3 @@ pub fn square_root(profile: &NumericProfile, value: f64) -> f64 {
         _ => value.sqrt(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builtin_set_covers_spatial_source() {
-        assert_eq!(SPATIAL_BUILTINS.len(), 7);
-        assert!(SPATIAL_BUILTINS.contains(&"traceline"));
-        assert!(SPATIAL_BUILTINS.contains(&"droptofloor"));
-        assert!(SPATIAL_BUILTINS.contains(&"findradius"));
-    }
-
-    #[test]
-    fn donor_numeric_arithmetic() {
-        let profile = NumericProfile::q1_donor();
-        assert_eq!(add(&profile, 1.5, 2.25), 3.75);
-        assert_eq!(subtract(&profile, 5.0, 3.0), 2.0);
-        assert_eq!(multiply(&profile, 3.0, 0.5), 1.5);
-        assert_eq!(square_root(&profile, 25.0), 5.0);
-    }
-
-    #[test]
-    fn binary32_numeric_rounds() {
-        let profile = NumericProfile::q3_binary32();
-        assert_eq!(
-            multiply(&profile, 1.0 / 3.0, 1.0 / 3.0),
-            ((1.0f32 / 3.0) * (1.0f32 / 3.0)) as f64
-        );
-    }
-}

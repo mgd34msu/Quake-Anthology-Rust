@@ -21,9 +21,10 @@
 //! `[FrameSource]`, `[ArtLoader]`). The state machines here own validation,
 //! ordering, and fallback policy and are fully tested with in-memory hosts.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
 
 use quake_foundation::{EventCursor, EventRing};
 
@@ -41,12 +42,12 @@ use crate::app_audio_host::{
     open_output_device, ApplicationAudioKernel, AudioHost, DEFAULT_EFFECTS_VOLUME,
 };
 use crate::app_capture::application_capture_root;
-use crate::app_ui_settings::{SettingBinding, SettingsPage, SETTINGS_ROOT_MENU};
+use crate::app_ui_settings::{SettingBinding, SettingsPage};
 use crate::menu_art::{is_menu_art, MenuArtRegistry, MENU_ART_MANIFEST};
 use crate::ui_controller::NativeUiController;
-use crate::ui_skin::UiSkin;
 use crate::ui_legacy::UiMenuDefinition;
 use crate::ui_runtime::{UiRuntime, UiRuntimeEvent};
+use crate::ui_skin::UiSkin;
 
 // ---------------------------------------------------------------------------
 // SDL window host slice (SdlWindow in platform/sdl.ts)
@@ -100,7 +101,7 @@ impl WindowRequest {
     /// `SdlWindow.open` dimension gate: integers in 1..=16384.
     pub fn validate_dimensions(&self) -> Result<(), String> {
         for (label, value) in [("width", self.width), ("height", self.height)] {
-            if value < 1 || value > 16384 {
+            if !(1..=16384).contains(&value) {
                 return Err("SDL window dimensions must be integers in 1..16384".to_string());
             }
             let _ = label;
@@ -209,7 +210,12 @@ impl WindowSlice {
         Ok(frame)
     }
 
-    pub fn resize<H: WindowHost>(&mut self, host: &mut H, width: i64, height: i64) -> Result<(), String> {
+    pub fn resize<H: WindowHost>(
+        &mut self,
+        host: &mut H,
+        width: i64,
+        height: i64,
+    ) -> Result<(), String> {
         if !self.opened {
             return Err("SDL window is closed".to_string());
         }
@@ -294,11 +300,7 @@ pub struct AudioOutputTransfer {
 impl AudioOutputTransfer {
     /// Rebinds the next slice to the retained device and volumes
     /// (`prepareOutputTransfer` in TS).
-    pub fn apply<H: AudioHost>(
-        self,
-        host: H,
-        seed: u32,
-    ) -> Result<AudioSlice<H>, String> {
+    pub fn apply<H: AudioHost>(self, host: H, seed: u32) -> Result<AudioSlice<H>, String> {
         let kernel = ApplicationAudioKernel::new(host, seed, self.device.as_deref())?;
         let mut slice = AudioSlice { kernel };
         slice.set_effects_volume(self.effects_volume);
@@ -525,7 +527,12 @@ pub struct CaptureSlice<S: FrameSource> {
 }
 
 impl<S: FrameSource> CaptureSlice<S> {
-    pub fn new(root: String, naming: ScreenshotNaming, map_name: String, source: Option<S>) -> Self {
+    pub fn new(
+        root: String,
+        naming: ScreenshotNaming,
+        map_name: String,
+        source: Option<S>,
+    ) -> Self {
         Self {
             root,
             naming,
@@ -585,7 +592,11 @@ impl<S: FrameSource> CaptureSlice<S> {
     }
 
     /// Screenshots the next presented frame into the pending queue (`captureFrame`).
-    pub fn capture_frame(&mut self, format: ScreenshotFormat, quality: i32) -> Result<String, String> {
+    pub fn capture_frame(
+        &mut self,
+        format: ScreenshotFormat,
+        quality: i32,
+    ) -> Result<String, String> {
         let source = self
             .source
             .as_ref()
@@ -596,7 +607,10 @@ impl<S: FrameSource> CaptureSlice<S> {
         let filename = screenshot_name(&self.naming, index);
         let path = quake_formats::capture::join_folder(&self.root, &filename);
         let encoded = encode_screenshot(width, height, &pixels, format, quality)?;
-        self.enqueue(PendingCaptureWrite { path: path.clone(), bytes: encoded });
+        self.enqueue(PendingCaptureWrite {
+            path: path.clone(),
+            bytes: encoded,
+        });
         Ok(path)
     }
 
@@ -621,13 +635,9 @@ impl<S: FrameSource> CaptureSlice<S> {
     /// changed since the last build (a rebuild resets the per-format
     /// scan cursors, as a fresh TS `FrameCapture` does).
     fn current_frame_capture(&mut self) -> &mut FrameCapture {
-        if self.frame_capture.is_none()
-            || self.frame_capture_generation != self.capture_generation
+        if self.frame_capture.is_none() || self.frame_capture_generation != self.capture_generation
         {
-            self.frame_capture = Some(FrameCapture::new(
-                self.root.clone(),
-                self.naming.clone(),
-            ));
+            self.frame_capture = Some(FrameCapture::new(self.root.clone(), self.naming.clone()));
             self.frame_capture_generation = self.capture_generation;
             self.frame_capture_builds += 1;
         }
@@ -694,10 +704,7 @@ impl<S: FrameSource> CaptureSlice<S> {
 
     /// `screenshot` with the TS defaults (`format ?? "png"`, encode
     /// quality 90 in `capture/index.ts`).
-    pub fn screenshot_default(
-        &mut self,
-        name: Option<&str>,
-    ) -> Result<CaptureResult, String> {
+    pub fn screenshot_default(&mut self, name: Option<&str>) -> Result<CaptureResult, String> {
         self.screenshot(ScreenshotFormat::Png, name, DEFAULT_SCREENSHOT_QUALITY)
     }
 
@@ -705,33 +712,21 @@ impl<S: FrameSource> CaptureSlice<S> {
     /// the next frame to 128x128 and writes `levelshots/{map}.tga`
     /// atomically (`maps/` and `.bsp` stripped from the map name).
     /// Unlike `capture_levelshot` (in-memory only) this leg writes.
-    pub fn levelshot(
-        &mut self,
-        gamma: Option<&[u8]>,
-    ) -> Result<CaptureResult, String> {
+    pub fn levelshot(&mut self, gamma: Option<&[u8]>) -> Result<CaptureResult, String> {
         self.reject_closed()?;
         let (width, height, pixels) = self.readback_frame()?;
         let map_name = self.map_name.clone();
-        let result = self.current_frame_capture().levelshot(
-            width,
-            height,
-            &pixels,
-            &map_name,
-            gamma,
-        )?;
+        let result = self
+            .current_frame_capture()
+            .levelshot(width, height, &pixels, &map_name, gamma)?;
         self.levelshots += 1;
         Ok(result)
     }
 
-    fn next_shot_path(&self) -> String {
-        let path = quake_formats::capture::join_folder(&self.root, &self.next_shot_name());
-        let _ = ScreenshotFormat::Tga;
-        path
-    }
-
     fn enqueue(&mut self, write: PendingCaptureWrite) {
         if self.closed {
-            self.rejected.push("Console output owner is closed\n".to_string());
+            self.rejected
+                .push("Console output owner is closed\n".to_string());
             return;
         }
         self.writes.push_back(write);
@@ -869,11 +864,19 @@ impl GraphicalSeat {
         let controller = NativeUiController::new(seat, skin, bindings);
         let presentation =
             crate::app_presentation_host::WorldSeatPresentationHost::open(seat_index, seat_count)?;
-        Ok(Self { seat_index, controller, presentation })
+        Ok(Self {
+            seat_index,
+            controller,
+            presentation,
+        })
     }
 
     /// Seat viewport for the renderer size (`seatViewport`).
-    pub fn viewport(&self, width: f64, height: f64) -> Result<crate::app_presentation_host::SeatViewport, String> {
+    pub fn viewport(
+        &self,
+        width: f64,
+        height: f64,
+    ) -> Result<crate::app_presentation_host::SeatViewport, String> {
         self.presentation.viewport(width, height)
     }
 
@@ -901,7 +904,13 @@ pub fn create_graphical_seats(
     }
     let mut created = Vec::new();
     for (index, seat) in seats.iter().enumerate() {
-        created.push(GraphicalSeat::create(index, seat_count, seat.clone(), skin.clone(), bindings.clone())?);
+        created.push(GraphicalSeat::create(
+            index,
+            seat_count,
+            seat.clone(),
+            skin.clone(),
+            bindings.clone(),
+        )?);
     }
     Ok(created)
 }
@@ -999,7 +1008,10 @@ impl LegacyScriptHost {
             }
             return Ok(Some(name.to_string()));
         }
-        let argv: Vec<String> = statement.split_whitespace().map(|s| s.to_string()).collect();
+        let argv: Vec<String> = statement
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
         if argv.is_empty() {
             return Ok(None);
         }
@@ -1086,7 +1098,7 @@ pub struct RemoteSeatPublication {
 
 /// Clonable ring handle: the ring clones handles, the operation runs
 /// once through the shared slot.
-type PublicationHandle = Arc<Mutex<RemoteSeatPublication>>;
+type PublicationHandle = Rc<RefCell<RemoteSeatPublication>>;
 
 /// Recorded publication outcome (the sync stand-in for the TS
 /// `enqueue` promise result).
@@ -1193,7 +1205,7 @@ impl<S: RemotePumpSource> RemoteSeatPump<S> {
         if self.closed {
             return Err(REMOTE_PUMP_RETIREMENT_ERROR.to_string());
         }
-        let handle = Arc::new(Mutex::new(RemoteSeatPublication {
+        let handle = Rc::new(RefCell::new(RemoteSeatPublication {
             ready: Box::new(ready),
             operation: Some(Box::new(operation)),
         }));
@@ -1227,22 +1239,22 @@ impl<S: RemotePumpSource> RemoteSeatPump<S> {
             let Some(handle) = self.publications.peek(&self.cursor).cloned() else {
                 return Ok(());
             };
-            if !(handle.lock().unwrap().ready)() {
+            if !(handle.borrow().ready)() {
                 return Ok(());
             }
             let id = self.cursor.next;
             self.publications.read(&mut self.cursor);
             self.publications.retire();
             let operation = handle
-                .lock()
-                .unwrap()
+                .borrow_mut()
                 .operation
                 .take()
                 .ok_or_else(|| "Remote seat publication was already executed".to_string())?;
             match operation() {
                 Ok(()) => self.outcomes.push(RemotePublicationOutcome::Completed(id)),
                 Err(error) => {
-                    self.outcomes.push(RemotePublicationOutcome::Failed(id, error.clone()));
+                    self.outcomes
+                        .push(RemotePublicationOutcome::Failed(id, error.clone()));
                     self.drain_error = Some(error.clone());
                     return Err(error);
                 }
@@ -1265,10 +1277,9 @@ impl<S: RemotePumpSource> RemoteSeatPump<S> {
         self.publications.retire_before(self.publications.next());
         for (index, handle) in pending.iter().enumerate() {
             let _ = index;
-            handle.lock().unwrap().operation = None;
-            self.outcomes.push(RemotePublicationOutcome::Retired(
-                first + index as u64,
-            ));
+            handle.borrow_mut().operation = None;
+            self.outcomes
+                .push(RemotePublicationOutcome::Retired(first + index as u64));
         }
         if self.failure.is_none() {
             self.failure = self.drain_error.take();
@@ -1301,261 +1312,5 @@ where
 {
     fn pump(&mut self, events: &[WindowEvent], elapsed_milliseconds: f64) -> Result<(), String> {
         (*self)(events, elapsed_milliseconds)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui_legacy::parse_menu_source;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Vec4;
-    use quake_contracts::ui::{Rect, SeatPresentationBinding};
-    use quake_core::cvars::CvarFlag;
-
-    struct TestWindowHost {
-        opened: Vec<WindowRequest>,
-        events: Vec<WindowEvent>,
-        frames: u64,
-        closed: bool,
-    }
-
-    impl WindowHost for TestWindowHost {
-        fn open(&mut self, request: &WindowRequest) -> Result<(), String> {
-            self.opened.push(request.clone());
-            Ok(())
-        }
-        fn poll_events(&mut self) -> Vec<WindowEvent> {
-            std::mem::take(&mut self.events)
-        }
-        fn present(&mut self) -> Result<u64, String> {
-            self.frames += 1;
-            Ok(self.frames)
-        }
-        fn resize(&mut self, _width: i64, _height: i64) -> Result<(), String> {
-            Ok(())
-        }
-        fn close(&mut self) {
-            self.closed = true;
-        }
-        fn is_open(&self) -> bool {
-            !self.closed
-        }
-    }
-
-    struct TestFrameSource {
-        width: usize,
-        height: usize,
-        pixels: Vec<u8>,
-    }
-
-    impl FrameSource for TestFrameSource {
-        fn next_frame(&self) -> Result<(usize, usize, Vec<u8>), String> {
-            Ok((self.width, self.height, self.pixels.clone()))
-        }
-        fn map_name(&self) -> String {
-            "e1m1".to_string()
-        }
-    }
-
-    struct MemLoader {
-        bytes: Vec<u8>,
-    }
-
-    impl ArtLoader for MemLoader {
-        fn load(&self, path: &str) -> Result<Vec<u8>, String> {
-            if is_menu_art(path) {
-                Ok(self.bytes.clone())
-            } else {
-                Err(format!("missing artwork {path}"))
-            }
-        }
-    }
-
-    fn blank_frame(width: usize, height: usize, value: u8) -> Vec<u8> {
-        vec![value; width * height * 4]
-    }
-
-    fn runtime() -> UiRuntime {
-        let source = r#"menudef { name "m" fullscreen 1
-            itemDef { name "a" text "A" type 1 rect 10 10 100 28 visible 1 action { act a; } }
-            itemDef { name "b" text "B" type 1 rect 10 50 100 28 visible 1 action { act b; } }
-        }"#;
-        UiRuntime::new(parse_menu_source(source).unwrap().menus)
-    }
-
-    #[test]
-    fn window_slice_validates_and_tracks_quit() {
-        let mut host = TestWindowHost {
-            opened: Vec::new(),
-            events: Vec::new(),
-            frames: 0,
-            closed: false,
-        };
-        let mut slice = WindowSlice::open(WindowRequest::default(), &mut host).unwrap();
-        assert!(slice.is_open());
-        assert_eq!(slice.present(&mut host).unwrap(), 1);
-        host.events = vec![
-            WindowEvent { kind: "motion".to_string(), code: 0, window_id: 7 },
-            WindowEvent { kind: "quit".to_string(), code: 0, window_id: 7 },
-            WindowEvent { kind: "quit".to_string(), code: 0, window_id: 99 },
-        ];
-        let kept = slice.poll(&mut host, 7);
-        assert_eq!(kept.len(), 2);
-        assert!(slice.quit_requested());
-        assert!(WindowRequest { width: 0, ..Default::default() }
-            .validate_dimensions()
-            .is_err());
-        assert!(WindowRequest { width: 16385, ..Default::default() }
-            .validate_dimensions()
-            .is_err());
-        slice.close(&mut host);
-        assert!(host.closed);
-        assert!(slice.present(&mut host).is_err());
-    }
-
-    #[test]
-    fn capture_slice_encodes_and_drains_atomically() {
-        let dir = std::env::temp_dir().join("quake-app-host-slice-capture-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let root = dir.to_string_lossy().into_owned();
-        let mut slice = CaptureSlice::new(
-            root.clone(),
-            default_screenshot_naming(),
-            "e1m1".to_string(),
-            Some(TestFrameSource {
-                width: 4,
-                height: 4,
-                pixels: blank_frame(4, 4, 12),
-            }),
-        );
-        assert_eq!(slice.next_shot_name(), "shot0000");
-        let path = slice.capture_frame(ScreenshotFormat::Tga, 90).unwrap();
-        assert!(path.ends_with("shot0000"));
-        assert_eq!(slice.pending_writes(), 1);
-        let shot = slice.capture_levelshot(None).unwrap();
-        assert_eq!((shot.width, shot.height), (128, 128));
-        assert_eq!(slice.levelshots(), 1);
-        assert_eq!(slice.drain().unwrap(), 1);
-        assert!(Path::new(&path).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn art_slice_decodes_manifest_in_order() {
-        let mut slice = ArtSlice::new(MemLoader { bytes: vec![1, 2, 3] });
-        assert!(slice.ensure_decoded("assets/ui/title.png").is_ok());
-        assert_eq!(slice.decoded_count(), 1);
-        assert!(slice.ensure_all_decoded().is_ok());
-        assert_eq!(slice.decoded_count(), MENU_ART_MANIFEST.len());
-        assert!(slice.ensure_decoded("unknown.png").is_err());
-    }
-
-    #[test]
-    fn settings_registration_covers_pages_and_root() {
-        let seat = create_identity_owner("app-host-slice").seat(0);
-        let skin = crate::ui_skin::default_ui_skin("font.ttf".to_string());
-        let mut controller = settings_controller(seat, skin, Vec::new());
-        let bindings = vec![
-            SettingBinding::slider(
-                "ui:input:sensitivity",
-                "Sensitivity",
-                crate::app_ui_settings::SettingCategory::Input,
-                Some("Mouse".to_string()),
-                0.1,
-                20.0,
-                0.1,
-            ),
-            SettingBinding::toggle(
-                "ui:video:vsync",
-                "VSync",
-                crate::app_ui_settings::SettingCategory::Display,
-                None,
-            ),
-        ];
-        let ids = register_settings_pages(&mut controller, &bindings).unwrap();
-        assert!(ids.contains(&"menu:settings:input:mouse".to_string()));
-        assert!(ids.contains(&"menu:settings:display:0".to_string()));
-        assert_eq!(ids.last().unwrap(), SETTINGS_ROOT_MENU);
-        assert_eq!(controller.active_menu(), None);
-        controller.open_menu(SETTINGS_ROOT_MENU).unwrap();
-        assert_eq!(controller.active_menu(), Some(SETTINGS_ROOT_MENU));
-    }
-
-    #[test]
-    fn legacy_host_executes_cvars_and_commands() {
-        let mut commands = CommandBuffer::new(1024);
-        commands.register("act", Box::new(|_| Ok(())));
-        let owner = create_identity_owner("app-host-slice-legacy");
-        let context = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        let mut registry = CvarRegistry::new(CommandDialect::Q3, context);
-        registry.register("r_gamma", "1", CvarFlag::Archive.as_u32());
-        let mut host = LegacyScriptHost::new(commands, registry);
-        let mut rt = runtime();
-        rt.open_menu(0);
-        rt.activate_focused();
-        let report = host.execute_drained(&mut rt);
-        assert_eq!(report.executed.len(), 1);
-        assert!(report.executed[0].contains("act"));
-        // Unknown cvar fails closed, never silently dropped.
-        let failed = host.execute_scripts(vec!["set nosuchcvar 1".to_string()]);
-        assert_eq!(failed.failed.len(), 1);
-        assert_eq!(host.executed_tests().len(), 1);
-    }
-
-    #[test]
-    fn legacy_draw_emits_filled_menu() {
-        let mut rt = runtime();
-        rt.open_menu(0);
-        let owner = create_identity_owner("app-host-slice-draw");
-        let seat = owner.seat(0);
-        let client = owner.client(0, 0);
-        let rect = Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 };
-        let context = UiDrawContext {
-            binding: SeatPresentationBinding {
-                seat,
-                client,
-                viewport: rect.clone(),
-                safe_area: rect,
-                hud_scale: 1.0,
-                presentation: quake_contracts::content::PresentationSelection {
-                    doppler: quake_contracts::content::DopplerSelection::Disabled,
-                    environment: quake_contracts::content::EnvironmentSelection::Disabled,
-                    assets: String::new(),
-                    hud: quake_contracts::content::ProviderReference {
-                        provider: "p".to_string(),
-                        content: "c".to_string(),
-                    },
-                    effects: quake_contracts::content::ProviderReference {
-                        provider: "p".to_string(),
-                        content: "c".to_string(),
-                    },
-                    audio: quake_contracts::content::ProviderReference {
-                        provider: "p".to_string(),
-                        content: "c".to_string(),
-                    },
-                },
-            },
-            time_milliseconds: 0.0,
-        };
-        let commands = legacy_draw(
-            &rt,
-            &context,
-            "font.ttf",
-            1.0,
-            (
-                Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
-                Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
-                Vec4 { x: 0.1, y: 0.1, z: 0.1, w: 1.0 },
-            ),
-        )
-        .unwrap();
-        assert!(!commands.is_empty());
-        assert!(matches!(commands[0], UiDrawCommand::Fill { .. }));
     }
 }

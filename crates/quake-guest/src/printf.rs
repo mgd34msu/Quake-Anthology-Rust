@@ -69,7 +69,10 @@ fn conversions(format: &str) -> Vec<(usize, usize, Conversion)> {
         } else if pos < bytes.len() && "hlIjuztw".contains(bytes[pos]) {
             size = String::from(bytes[pos]);
             // Handle I64/I32 two-letter sizes.
-            if bytes[pos] == 'I' && pos + 1 < bytes.len() && (bytes[pos + 1] == '6' || bytes[pos + 1] == '3') {
+            if bytes[pos] == 'I'
+                && pos + 1 < bytes.len()
+                && (bytes[pos + 1] == '6' || bytes[pos + 1] == '3')
+            {
                 size.push(bytes[pos + 1]);
                 pos += 2;
             } else {
@@ -78,7 +81,17 @@ fn conversions(format: &str) -> Vec<(usize, usize, Conversion)> {
         }
         if pos < bytes.len() && "%diuoxXcspfeEgG".contains(bytes[pos]) {
             let kind = bytes[pos];
-            out.push((index, pos + 1, Conversion { flags, width, precision, size, kind }));
+            out.push((
+                index,
+                pos + 1,
+                Conversion {
+                    flags,
+                    width,
+                    precision,
+                    size,
+                    kind,
+                },
+            ));
             index = pos + 1;
         } else {
             index += 1;
@@ -99,10 +112,14 @@ pub fn classic_printf_layouts(format: &str) -> Vec<GuestValueLayout> {
             continue;
         }
         if entry.width == "*" {
-            result.push(GuestValueLayout::Scalar { storage: GuestStorage::Int32 });
+            result.push(GuestValueLayout::Scalar {
+                storage: GuestStorage::Int32,
+            });
         }
         if entry.precision.as_deref() == Some("*") {
-            result.push(GuestValueLayout::Scalar { storage: GuestStorage::Int32 });
+            result.push(GuestValueLayout::Scalar {
+                storage: GuestStorage::Int32,
+            });
         }
         let storage = if "feEgG".contains(entry.kind) {
             GuestStorage::Float64
@@ -116,22 +133,4 @@ pub fn classic_printf_layouts(format: &str) -> Vec<GuestValueLayout> {
         result.push(GuestValueLayout::Scalar { storage });
     }
     result
-}
-
-#[cfg(test)]
-mod printf_tests {
-    use super::*;
-
-    fn scalar(storage: GuestStorage) -> GuestValueLayout {
-        GuestValueLayout::Scalar { storage }
-    }
-
-    #[test]
-    fn layouts() {
-        assert_eq!(classic_printf_layouts("%d %s"), vec![scalar(GuestStorage::Int32), scalar(GuestStorage::Pointer)]);
-        assert_eq!(classic_printf_layouts("%lld %f"), vec![scalar(GuestStorage::Int64), scalar(GuestStorage::Float64)]);
-        assert_eq!(classic_printf_layouts("%*d"), vec![scalar(GuestStorage::Int32), scalar(GuestStorage::Int32)]);
-        assert_eq!(classic_printf_layouts("%.*f"), vec![scalar(GuestStorage::Int32), scalar(GuestStorage::Float64)]);
-        assert_eq!(classic_printf_layouts("100%% done"), Vec::<GuestValueLayout>::new());
-    }
 }

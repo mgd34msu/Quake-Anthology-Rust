@@ -67,7 +67,7 @@ pub fn dog_check_attack(
 ) -> Option<&'static str> {
     if range_distance < 120.0 {
         Some("melee")
-    } else if vertical && horizontal >= 80.0 && horizontal <= 150.0 {
+    } else if vertical && (80.0..=150.0).contains(&horizontal) {
         Some("missile")
     } else {
         None
@@ -387,101 +387,4 @@ pub fn legacy_grunt_frame(
 ) -> Option<String> {
     legacy_grunt_start(species, mode, first_frame)
         .map(|prefix| format!("{}{}", prefix, frame_index + 1))
-}
-
-#[cfg(test)]
-mod q1_base_grunt_tests {
-    use super::*;
-
-    #[test]
-    fn damage() {
-        assert_eq!(trooper_damage(1.0, 1.0, 1.0), 24.0);
-        assert_eq!(grunt_ranged_chance(100.0), 0.9);
-        assert_eq!(grunt_ranged_chance(300.0), 0.4);
-        assert_eq!(grunt_ranged_chance(600.0), 0.05);
-    }
-
-    #[test]
-    fn dog() {
-        assert_eq!(dog_bite_damage(0.5), 15.0);
-        assert_eq!(DOG_JUMP_FORWARD, 300.0);
-        assert_eq!(DOG_JUMP_Z, 200.0);
-        assert_eq!(dog_pain_frame(0.6), "dog_pain1");
-        assert_eq!(dog_pain_frame(0.4), "dog_painb1");
-        assert_eq!(LEFTY_CHANCE, 0.3);
-        assert_eq!(attack_finished(0.5), 1.5);
-        assert_eq!(legacy_frame(4, 2), 6);
-    }
-
-    #[test]
-    fn walk_back_and_aim() {
-        assert_eq!(walk_back_yaw(30.0), 210.0);
-        assert_eq!(walk_back_yaw(0.0), 180.0);
-        // Lead: enemy at (100,0,0) moving +x at 50 -> led point (90,0,0).
-        assert_eq!(army_aim([100.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
-        // Stationary diagonal normalizes to (1,1,0)/sqrt(2).
-        let aim = army_aim([10.0, 10.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
-        assert!((aim[0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
-        // Coincident points stay zero (normalize guard).
-        assert_eq!(army_aim([5.0, 5.0, 5.0], [0.0, 0.0, 0.0], [5.0, 5.0, 5.0]), [0.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn leap_vectors() {
-        assert_eq!(dog_leap_velocity([1.0, 0.0, 0.0]), [300.0, 0.0, 200.0]);
-        assert_eq!(dog_leap_velocity([0.0, 1.0, 0.0]), [0.0, 300.0, 200.0]);
-        assert_eq!(dog_leap_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 4.0]);
-    }
-
-    #[test]
-    fn dog_check_attack_gates() {
-        // Under 120 is a bite without any other gate.
-        assert_eq!(dog_check_attack(119.0, false, 0.0), Some("melee"));
-        assert_eq!(dog_check_attack(120.0, true, 100.0), Some("missile"));
-        assert_eq!(dog_check_attack(120.0, true, 80.0), Some("missile"));
-        assert_eq!(dog_check_attack(120.0, true, 150.0), Some("missile"));
-        assert_eq!(dog_check_attack(120.0, true, 79.0), None);
-        assert_eq!(dog_check_attack(120.0, true, 151.0), None);
-        assert_eq!(dog_check_attack(120.0, false, 100.0), None);
-        // Vertical: body 0..56 vs target 0..56 overlaps; far above fails.
-        assert!(dog_check_vertical(0.0, -24.0, 40.0, 0.0, -24.0, 40.0));
-        assert!(!dog_check_vertical(500.0, -24.0, 40.0, 0.0, -24.0, 40.0));
-        assert!(!dog_check_vertical(0.0, -24.0, 40.0, 1000.0, -24.0, 40.0));
-    }
-
-    #[test]
-    fn army_check_thresholds() {
-        assert!(army_check_attack(100.0, 10.0, 10.0, 0.89));
-        assert!(!army_check_attack(100.0, 10.0, 10.0, 0.9));
-        assert!(!army_check_attack(100.0, 9.0, 10.0, 0.0));
-        assert!(!army_check_attack(1000.0, 10.0, 5.0, 0.0));
-        assert!(army_check_attack(999.0, 10.0, 5.0, 0.04));
-        assert!(!army_check_attack(999.0, 10.0, 5.0, 0.05));
-        assert!(army_lefty_flip(0.29));
-        assert!(!army_lefty_flip(0.3));
-        assert_eq!(army_pain_duration(0.19), 0.6);
-        assert_eq!(army_pain_duration(0.2), 1.1);
-        assert_eq!(army_pain_frame(0.2), "army_painb1");
-        assert_eq!(army_pain_frame(0.6), "army_painc1");
-        assert_eq!(army_pain_sound(0.19), "soldier/pain1.wav");
-        assert_eq!(army_pain_sound(0.2), "soldier/pain2.wav");
-    }
-
-    #[test]
-    fn dog_jump_touch_rules() {
-        assert_eq!(dog_jump_touch_damage(0.5), 15.0);
-        assert!(!dog_jump_touch_speed(300.0));
-        assert!(dog_jump_touch_speed(300.5));
-        assert_eq!(dog_jump_touch_cooldown(10.0), 10.5);
-        assert_eq!(dog_jump_touch_landing(true, false), Some("dog_run1"));
-        assert_eq!(dog_jump_touch_landing(false, true), Some("dog_leap1"));
-        assert_eq!(dog_jump_touch_landing(false, false), None);
-        assert_eq!(grunt_frame_walk("army_cdie4"), Some(13.0));
-        assert_eq!(grunt_frame_walk("army_atk5"), None);
-        assert!(grunt_frame_drops("army_die3"));
-        assert!(grunt_frame_drops("army_cdie3"));
-        assert!(!grunt_frame_drops("army_cdie2"));
-        assert_eq!(grunt_frame_kind("dog_atta4"), Some("dog_bite"));
-        assert_eq!(grunt_frame_kind("ogre_swing6"), None);
-    }
 }

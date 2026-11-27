@@ -63,6 +63,12 @@ pub struct CgameStatusState {
     revision: i64,
 }
 
+impl Default for CgameStatusState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CgameStatusState {
     pub fn new() -> Self {
         Self {
@@ -75,7 +81,12 @@ impl CgameStatusState {
     /// increments nothing and passes through. Only `cg_drawstatus`
     /// is masked; other names pass through untouched. Errors when
     /// the revision is exhausted (mirrors the TS throw).
-    pub fn read(&mut self, name: &str, value: Option<QvmCvarValue>, visible: bool) -> Result<Option<QvmCvarValue>, String> {
+    pub fn read(
+        &mut self,
+        name: &str,
+        value: Option<QvmCvarValue>,
+        visible: bool,
+    ) -> Result<Option<QvmCvarValue>, String> {
         let Some(source) = value else {
             return Ok(None);
         };
@@ -138,13 +149,13 @@ impl CgameStatusRecords {
     }
 
     /// Record a trap 3/4 registration when the handle names
-    /// `cg_drawstatus`; otherwise drop a stale record.
+    /// `cg_drawstatus`; otherwise drop a stale record. A `None`
+    /// handle (unresolvable `readVm` in TS) drops the stale record,
+    /// as the `?.name` miss deletes.
     pub fn observe(&mut self, pointer: i32, handle: Option<i32>, name: Option<&str>) {
-        match name {
-            Some(candidate) if candidate.to_lowercase() == STATUS_CVAR => {
-                if let Some(handle) = handle {
-                    self.records.insert(pointer, handle);
-                }
+        match (name, handle) {
+            (Some(candidate), Some(handle)) if candidate.to_lowercase() == STATUS_CVAR => {
+                self.records.insert(pointer, handle);
             }
             _ => {
                 self.records.remove(&pointer);
@@ -246,9 +257,7 @@ impl CgameStatusCvars {
         let Some(name) = name.filter(|candidate| candidate.to_lowercase() == STATUS_CVAR) else {
             return value;
         };
-        let Some(value) = value else {
-            return None;
-        };
+        let value = value?;
         let permission = (self.visible)();
         self.state
             .borrow_mut()
@@ -329,11 +338,7 @@ impl CgameStatusView {
     /// trap 3/4 records whose handle names `cg_drawstatus` (any
     /// other name drops a stale record). `None` means another
     /// service owns the trap.
-    pub fn syscall(
-        &mut self,
-        words: &[u8],
-        memory: &mut QvmMemory,
-    ) -> Result<Option<i32>, String> {
+    pub fn syscall(&mut self, words: &[u8], memory: &mut QvmMemory) -> Result<Option<i32>, String> {
         let result = qvm_cvar_syscall("cgame", words, memory, &mut self.cvars)?;
         let trap = word(words, 0);
         if result.is_some() && is_status_trap(trap) {

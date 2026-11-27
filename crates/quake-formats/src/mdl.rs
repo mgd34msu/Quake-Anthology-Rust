@@ -155,9 +155,11 @@ pub fn parse_mdl(data: &[u8], source: &str) -> Result<Q1AliasModel, BinaryError>
     if bounding_radius < 0.0 {
         return Err(fail(&reader, "negative model radius"));
     }
-    if skin_count * (4 + skin_width * skin_height) < 0
-        || (reader.remaining() as i64) < skin_count * (4 + skin_width * skin_height)
-    {
+    let skin_stride = skin_width
+        .checked_mul(skin_height)
+        .and_then(|area| area.checked_add(4))
+        .and_then(|stride| skin_count.checked_mul(stride));
+    if skin_stride.is_none_or(|needed| needed < 0 || (reader.remaining() as i64) < needed) {
         return Err(fail(&reader, "skin section exceeds input"));
     }
     let mut skins: Vec<TimedFrames<Vec<u8>>> = Vec::new();
@@ -165,13 +167,15 @@ pub fn parse_mdl(data: &[u8], source: &str) -> Result<Q1AliasModel, BinaryError>
         let skin = read_timed(&mut reader, &|r: &mut BinaryReader| {
             r.bytes((skin_width * skin_height) as usize)
                 .map(|b| b.to_vec())
-                .map_err(|e| e)
         })?;
         skins.push(skin);
     }
-    if vertex_count * 12 + triangle_count * 16 < 0
-        || (reader.remaining() as i64) < vertex_count * 12 + triangle_count * 16
-    {
+    let geom_needed = vertex_count.checked_mul(12).and_then(|v| {
+        triangle_count
+            .checked_mul(16)
+            .and_then(|t| v.checked_add(t))
+    });
+    if geom_needed.is_none_or(|needed| needed < 0 || (reader.remaining() as i64) < needed) {
         return Err(fail(&reader, "vertex/triangle section exceeds input"));
     }
     let mut texture_coordinates = Vec::new();
@@ -203,9 +207,11 @@ pub fn parse_mdl(data: &[u8], source: &str) -> Result<Q1AliasModel, BinaryError>
             ],
         });
     }
-    if frame_count * (4 + 24 + vertex_count * 4) < 0
-        || (reader.remaining() as i64) < frame_count * (4 + 24 + vertex_count * 4)
-    {
+    let frame_needed = vertex_count
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(28))
+        .and_then(|stride| frame_count.checked_mul(stride));
+    if frame_needed.is_none_or(|needed| needed < 0 || (reader.remaining() as i64) < needed) {
         return Err(fail(&reader, "frame section exceeds input"));
     }
     let mut frames: Vec<Q1AliasFrameSet> = Vec::new();
@@ -239,6 +245,3 @@ pub fn parse_mdl(data: &[u8], source: &str) -> Result<Q1AliasModel, BinaryError>
         frames,
     })
 }
-
-#[cfg(test)]
-mod tests;

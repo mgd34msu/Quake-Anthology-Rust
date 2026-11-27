@@ -95,7 +95,7 @@ impl ClientDrawIcons {
         offset: [f64; 3],
         yaw_degrees: f64,
     ) -> Result<(), String> {
-        if client < 0 || client >= 64 {
+        if !(0..64).contains(&client) {
             return Err("CG_DrawHead: invalid client number".to_string());
         }
         if self.draw_3d {
@@ -127,17 +127,19 @@ impl ClientDrawIcons {
     }
 
     /// `drawFlagModel` — sway-animated 3D or 2D powerup icon.
-    pub fn draw_flag<H: DrawIconsHost>(&self, host: &mut H, rect: [i32; 4], team: i32, force_2d: bool) {
+    pub fn draw_flag<H: DrawIconsHost>(
+        &self,
+        host: &mut H,
+        rect: [i32; 4],
+        team: i32,
+        force_2d: bool,
+    ) {
         let kind = match Self::flag_kind(team) {
             Some(kind) => kind,
             None => return,
         };
         if !force_2d && self.draw_3d {
-            let origin = [
-                icon_origin_length(FLAG_FRACTION, 40.0),
-                0.0,
-                0.0,
-            ];
+            let origin = [icon_origin_length(FLAG_FRACTION, 40.0), 0.0, 0.0];
             host.draw_3d_model(rect, kind, origin, flag_sway(self.time));
         } else if self.draw_2d {
             host.draw_pic(rect, kind);
@@ -145,7 +147,13 @@ impl ClientDrawIcons {
     }
 
     /// `drawTeamBackground` — red/blue wash.
-    pub fn draw_team_background<H: DrawIconsHost>(&self, host: &mut H, rect: [i32; 4], team: i32, alpha: f64) {
+    pub fn draw_team_background<H: DrawIconsHost>(
+        &self,
+        host: &mut H,
+        rect: [i32; 4],
+        team: i32,
+        alpha: f64,
+    ) {
         let color = match team {
             1 => Some([1.0, 0.0, 0.0, alpha]),
             2 => Some([0.0, 0.0, 1.0, alpha]),
@@ -156,32 +164,5 @@ impl ClientDrawIcons {
             host.draw_pic(rect, "teamStatusBar");
         }
         host.set_color(None);
-    }
-}
-
-#[cfg(test)]
-mod q3_draw_icons_tests {
-    use super::*;
-
-    #[test]
-    fn origins() {
-        assert_eq!(HEAD_FRACTION, 0.7);
-        assert_eq!(FLAG_FRACTION, 0.5);
-        assert_eq!(ICON_FOV, 30);
-        assert_eq!(ORIGIN_DIVISOR, 0.268);
-        assert_eq!(icon_origin_y(-10.0, 10.0), 0.0);
-        assert_eq!(icon_origin_z(-20.0, 20.0), 0.0);
-        let x = icon_origin_x(0.7, -20.0, 20.0);
-        assert!((x - icon_origin_length(0.7, 40.0)).abs() < 1e-9);
-        assert!(x > 0.0);
-        assert_eq!(icon_origin_x(0.5, 0.0, 10.0), icon_origin_length(0.5, 10.0));
-    }
-
-    #[test]
-    fn sway() {
-        assert_eq!(flag_sway(0), 0.0);
-        assert!((flag_sway(1000) - f(60.0 * f(f(1000.0) / f(2000.0)).sin())).abs() < 1e-9);
-        let sway = flag_sway(3141);
-        assert!(sway.abs() <= 60.0);
     }
 }

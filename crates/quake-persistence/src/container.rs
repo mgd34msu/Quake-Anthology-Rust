@@ -71,8 +71,8 @@ pub fn decode(data: &[u8]) -> Result<SaveContainer, String> {
             });
         }
         let header_bytes = &data[12..12 + len];
-        let header_value: serde_json::Value =
-            serde_json::from_slice(header_bytes).map_err(|e| format!("invalid save header: {}", e))?;
+        let header_value: serde_json::Value = serde_json::from_slice(header_bytes)
+            .map_err(|e| format!("invalid save header: {}", e))?;
         let header = SaveHeader {
             map: header_value
                 .get("map")
@@ -108,20 +108,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips() {
+    fn save_container_roundtrip() {
         let header = SaveHeader {
-            map: "e1m1".to_string(),
-            content: "q1:classic:id1:1".to_string(),
+            map: "maps/e1m1.bsp".to_string(),
+            content: "q1-classic-id1".to_string(),
         };
-        let encoded = encode(&header, b"{\"schemaVersion\":4}");
-        let decoded = decode(&encoded).unwrap();
-        assert_eq!(decoded.header.map, "e1m1");
-        assert_eq!(decoded.payload, b"{\"schemaVersion\":4}");
+        let payload = vec![1u8, 2, 3, 4, 5];
+        let encoded = encode(&header, &payload);
+        let decoded = decode(&encoded).expect("own encoding must decode");
+        assert_eq!(decoded.header.map, header.map);
+        assert_eq!(decoded.header.content, header.content);
+        assert_eq!(decoded.payload, payload);
     }
 
     #[test]
-    fn rejects_unknown_magic() {
-        assert!(decode(b"QTSAVE9\njunk").is_err());
-        assert!(decode(b"random").is_err());
+    fn save_container_rejects_corruption() {
+        assert!(decode(b"").is_err());
+        assert!(decode(b"QTSAVE9\nrest").is_err());
+        // Truncated header length field.
+        assert!(decode(b"QTSAVE5\n\x01\x02").is_err());
+        // Header length over the 4096-byte limit.
+        let mut over = b"QTSAVE5\n".to_vec();
+        over.extend_from_slice(&5000u32.to_le_bytes());
+        assert!(decode(&over).is_err());
+        // Header length within limit but body truncated.
+        let mut truncated = b"QTSAVE5\n".to_vec();
+        truncated.extend_from_slice(&10u32.to_le_bytes());
+        truncated.extend_from_slice(b"{}");
+        assert!(decode(&truncated).is_err());
+        // Header present but not JSON.
+        let mut bad_json = b"QTSAVE5\n".to_vec();
+        bad_json.extend_from_slice(&3u32.to_le_bytes());
+        bad_json.extend_from_slice(b"xxx");
+        assert!(decode(&bad_json).is_err());
+    }
+
+    #[test]
+    fn legacy_payload_only_saves_decode() {
+        let decoded = decode(b"QTSAVE3\npayload-bytes").expect("v3 must decode");
+        assert_eq!(decoded.payload, b"payload-bytes");
+        assert!(decoded.header.map.is_empty());
     }
 }

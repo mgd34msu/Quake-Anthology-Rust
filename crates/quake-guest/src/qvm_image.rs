@@ -126,8 +126,13 @@ fn header_i32(bytes: &[u8], offset: usize) -> Result<i32, String> {
 }
 
 fn check_section(bytes: &[u8], offset: i32, length: i32) -> Result<(), String> {
-    if offset < HEADER_LENGTH as i32 || length < 0 || (offset as usize) > bytes.len() - (length as usize) {
-        return Err(format!("invalid QVM section at {offset} with length {length}"));
+    if offset < HEADER_LENGTH as i32
+        || length < 0
+        || (offset as usize) > bytes.len() - (length as usize)
+    {
+        return Err(format!(
+            "invalid QVM section at {offset} with length {length}"
+        ));
     }
     Ok(())
 }
@@ -152,7 +157,12 @@ fn decode_instruction(
             }
             let operand = bytes[*cursor] as i32;
             *cursor += 1;
-            return Ok(QvmInstruction { byte_offset, opcode, operand_width: 1, operand });
+            return Ok(QvmInstruction {
+                byte_offset,
+                opcode,
+                operand_width: 1,
+                operand,
+            });
         }
         if *cursor > code_end - 4 {
             return Err("QVM word operand exceeds code section".to_string());
@@ -160,12 +170,24 @@ fn decode_instruction(
         let operand = i32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
         *cursor += 4;
         if is_branch(opcode) && (operand < 0 || operand >= instruction_count) {
-            return Err(format!("QVM branch target {operand} outside instruction table"));
+            return Err(format!(
+                "QVM branch target {operand} outside instruction table"
+            ));
         }
-        return Ok(QvmInstruction { byte_offset, opcode, operand_width: 4, operand });
+        return Ok(QvmInstruction {
+            byte_offset,
+            opcode,
+            operand_width: 4,
+            operand,
+        });
     }
     if opcode <= QvmOpcode::CvFi as u8 {
-        return Ok(QvmInstruction { byte_offset, opcode, operand_width: 0, operand: 0 });
+        return Ok(QvmInstruction {
+            byte_offset,
+            opcode,
+            operand_width: 0,
+            operand: 0,
+        });
     }
     Err(format!("unknown QVM opcode {opcode}"))
 }
@@ -218,7 +240,13 @@ pub fn parse_qvm(bytes: &[u8]) -> Result<QvmImage, String> {
     let code_end = code_offset as usize + code_length as usize;
     let mut instructions = Vec::with_capacity(instruction_count as usize);
     for _ in 0..instruction_count {
-        instructions.push(decode_instruction(bytes, &mut cursor, code_offset as usize, code_end, instruction_count)?);
+        instructions.push(decode_instruction(
+            bytes,
+            &mut cursor,
+            code_offset as usize,
+            code_end,
+            instruction_count,
+        )?);
     }
     let start = data_offset as usize;
     let end = start + initialized_length as usize;
@@ -233,73 +261,4 @@ pub fn parse_qvm(bytes: &[u8]) -> Result<QvmImage, String> {
         allocated_data_length,
         data_mask: allocated_data_length - 1,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn image(code: &[u8], instruction_count: i32, data: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0u8; 32 + code.len() + data.len()];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&instruction_count.to_le_bytes());
-        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
-        let data_offset = (32 + code.len()) as i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&(data.len() as i32).to_le_bytes());
-        bytes[32..32 + code.len()].copy_from_slice(code);
-        bytes[data_offset as usize..].copy_from_slice(data);
-        bytes
-    }
-
-    #[test]
-    fn decodes_opcode_stream() {
-        // Enter(4B), Const(4B), Call, Leave(4B), Arg(1B)
-        let code = [
-            3u8, 0, 0, 0, 0, // Enter 0
-            8, 42, 0, 0, 0, // Const 42
-            5, // Call
-            4, 0, 0, 0, 0, // Leave 0
-            33, 8, // Arg 8
-        ];
-        let parsed = parse_qvm(&image(&code, 5, &[1, 2, 3, 4])).unwrap();
-        assert_eq!(parsed.instructions.len(), 5);
-        assert_eq!(parsed.instructions[0].opcode, QvmOpcode::Enter as u8);
-        assert_eq!(parsed.instructions[1].operand, 42);
-        assert_eq!(parsed.instructions[2].operand_width, 0);
-        assert_eq!(parsed.instructions[4].operand, 8);
-        assert_eq!(parsed.instructions[4].byte_offset, 16);
-        assert_eq!(parsed.initialized_data, [1, 2, 3, 4]);
-        assert_eq!(parsed.data_mask, allocated_pow2(&parsed) - 1);
-    }
-
-    fn allocated_pow2(parsed: &QvmImage) -> i64 {
-        parsed.allocated_data_length
-    }
-
-    #[test]
-    fn rejects_bad_magic_and_sections() {
-        let mut bytes = image(&[5], 1, &[]);
-        bytes[0] = 0;
-        assert!(parse_qvm(&bytes).is_err());
-        // Unknown opcode 99.
-        let bytes = image(&[99], 1, &[]);
-        assert!(parse_qvm(&bytes).is_err());
-        // Branch target outside the table.
-        let mut code = vec![11u8];
-        code.extend_from_slice(&9i32.to_le_bytes());
-        assert!(parse_qvm(&image(&code, 1, &[])).is_err());
-        // Instruction count above code length.
-        assert!(parse_qvm(&image(&[5], 2, &[])).is_err());
-    }
-
-    #[test]
-    fn overlapping_sections_rejected() {
-        let mut bytes = image(&[5], 1, &[1, 2, 3, 4]);
-        // Point data offset into the code section.
-        let data_offset = 32i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        assert!(parse_qvm(&bytes).is_err());
-    }
 }

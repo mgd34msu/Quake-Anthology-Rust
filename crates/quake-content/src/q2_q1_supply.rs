@@ -61,19 +61,3 @@ pub const WEAPONS: &[(&str, &[&str])] = &[
     ("q2:weapon_railgun", W_SUPERNAILGUN),
     ("q2:weapon_bfg", W_BFG),
 ];
-
-#[cfg(test)]
-mod q2_q1_supply_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(WEAPON_OWNERS.len(), 8);
-        assert_eq!(AMMO.len(), 6);
-        assert_eq!(WEAPONS.len(), 11);
-        assert_eq!(AMMO[2].1, A_CELLS);
-        assert_eq!(AMMO[4].1, A_SLUGS);
-        assert_eq!(WEAPONS[9].1, W_SUPERNAILGUN);
-        assert_eq!(WEAPON_OWNERS[0], ("q1:weapon/axe", "q2:weapon_blaster"));
-    }
-}

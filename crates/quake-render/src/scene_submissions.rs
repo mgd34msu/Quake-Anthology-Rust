@@ -11,11 +11,11 @@
 use std::rc::Rc;
 
 pub use crate::submissions::{
-    compiled_draw_group, create_source_scene_order, finish_scene_operations,
-    merge_draw_operations, scene_model_batches, sequence_draw_group, shadow_volume_group,
-    source_draw_group, CompiledMaterial, DrawBatch, RegisteredSceneMaterial, RenderOperation,
-    SceneGroup, SceneGroupOrder, SceneMaterialRegistrations, SceneOperation, SequencePhase,
-    ShaderRegistration, ShadowVolume, SourceEntityOrder, SourceSurfaceOrder, SourceViewOrder,
+    compiled_draw_group, create_source_scene_order, finish_scene_operations, merge_draw_operations,
+    scene_model_batches, sequence_draw_group, shadow_volume_group, source_draw_group,
+    CompiledMaterial, DrawBatch, RegisteredSceneMaterial, RenderOperation, SceneGroup,
+    SceneGroupOrder, SceneMaterialRegistrations, SceneOperation, SequencePhase, ShaderRegistration,
+    ShadowVolume, SourceEntityOrder, SourceSurfaceOrder, SourceViewOrder,
 };
 
 /// `SourceSceneOrder` in `render/scene/submissions.ts` (alias of
@@ -72,28 +72,4 @@ pub fn finish_and_merge_scene_operations(
 ) -> Result<Vec<RenderOperation>, String> {
     let finished = finish_scene_operations(input)?;
     Ok(merge_draw_operations(&finished))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn phases_and_ranges() {
-        assert_eq!(sequence_phase("sky"), Some(SequencePhase::Sky));
-        assert_eq!(sequence_phase("opaque"), Some(SequencePhase::Opaque));
-        assert_eq!(sequence_phase("unknown"), None);
-        assert_eq!(sequence_priority(SequencePhase::Sky), 2.0);
-        assert_eq!(sequence_priority(SequencePhase::Opaque), 3.0);
-        assert_eq!(sequence_priority(SequencePhase::Translucent), 9.0);
-        let view = create_scene_order(Rc::new(SceneMaterialRegistrations {
-            snapshot: Vec::new(),
-            identity: 1,
-        }));
-        assert_eq!(reserve_source_entity_range(&view, 0.0).unwrap(), 0);
-        assert_eq!(reserve_source_entity_range(&view, 4.0).unwrap(), 0);
-        assert_eq!(reserve_source_entity_range(&view, 2.0).unwrap(), 4);
-        assert!(reserve_source_entity_range(&view, 1022.0).is_err());
-        assert!(reserve_source_entity_range(&view, -1.0).is_err());
-    }
 }

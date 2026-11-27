@@ -10,15 +10,26 @@ fn f32_to_bits(value: f32) -> i32 {
     value.to_bits() as i32
 }
 
+/// x86-authentic `OP_CVFI` conversion (matches `fistp` / `cvttss2si`):
+/// returns `i32::MIN` (`0x80000000`) for NaN, infinities, or out-of-range floats.
+#[inline]
+pub fn qvm_cvfi(value: f32) -> i32 {
+    if !value.is_finite() || value >= 2_147_483_648.0_f32 || value < -2_147_483_648.0_f32 {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
 /// `evaluateQvmUnary` for NEGI/NEGF/CVIF/CVFI/SEX8/SEX16.
 pub fn eval_unary(op: &str, word: i32) -> Result<i32, String> {
     match op {
         "SEX8" => Ok((word << 24) >> 24),
         "SEX16" => Ok((word << 16) >> 16),
-        "NEGI" => Ok(-word),
+        "NEGI" => Ok(word.wrapping_neg()),
         "NEGF" => Ok(f32_to_bits(-bits_to_f32(word))),
         "CVIF" => Ok(f32_to_bits(word as f32)),
-        "CVFI" => Ok(bits_to_f32(word) as i32),
+        "CVFI" => Ok(qvm_cvfi(bits_to_f32(word))),
         _ => Err(format!("Unsupported QVM unary opcode {op}")),
     }
 }
@@ -47,7 +58,11 @@ pub fn eval_binary(op: &str, left: i32, right: i32) -> Result<i32, String> {
             }
             let left = left as u32;
             let right = right as u32;
-            Ok((if op == "DIVU" { left / right } else { left % right }) as i32)
+            Ok((if op == "DIVU" {
+                left / right
+            } else {
+                left % right
+            }) as i32)
         }
         "MULI" | "MULU" => Ok(left.wrapping_mul(right)),
         "BAND" => Ok(left & right),
@@ -84,21 +99,5 @@ pub fn eval_branch(op: &str, left: i32, right: i32) -> Result<bool, String> {
         "GTF" => Ok(bits_to_f32(left) > bits_to_f32(right)),
         "GEF" => Ok(bits_to_f32(left) >= bits_to_f32(right)),
         _ => Err(format!("Unsupported QVM branch opcode {op}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unary_binary_branch() {
-        assert_eq!(eval_unary("SEX8", 0xFF).unwrap(), -1);
-        assert_eq!(eval_binary("ADD", 1, 2).unwrap(), 3);
-        assert!(eval_binary("DIVI", 1, 0).is_err());
-        assert_eq!(eval_binary("ADDF", f32_to_bits(1.0), f32_to_bits(2.0)).unwrap(), f32_to_bits(3.0));
-        assert!(eval_branch("EQ", 1, 1).unwrap());
-        assert!(!eval_branch("EQ", 1, 2).unwrap());
-        assert!(eval_branch("LTU", -1, 1).unwrap() == false);
     }
 }

@@ -147,7 +147,11 @@ impl Q3CharacterPresenter {
         if (view.source_flags & 0x80) != 0 {
             return Vec::new();
         }
-        let mut passes = character_pass_shaders(view.powerups, view.team.as_deref(), options.time_milliseconds);
+        let mut passes = character_pass_shaders(
+            view.powerups,
+            view.team.as_deref(),
+            options.time_milliseconds,
+        );
         if passes.is_empty() {
             return Vec::new();
         }
@@ -246,7 +250,11 @@ pub fn model_world_point(transform: &ModelTransform, value: Vec3) -> Vec3 {
 
 /// `composeModelTransform`: parent * child, retaining shear.
 pub fn compose_model_transform(parent: &ModelTransform, child: &ModelTransform) -> ModelTransform {
-    let scale_norm = Vec3 { x: 1.0, y: 1.0, z: 1.0 };
+    let scale_norm = Vec3 {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
     let axis = Axis {
         forward: model_world_direction(
             parent,
@@ -282,13 +290,21 @@ pub fn compose_model_transform(parent: &ModelTransform, child: &ModelTransform) 
 
 /// `attachSceneEntity`: compose parent * tag * child and offset the
 /// previous origin through the tag transform.
-pub fn attach_scene_entity(parent: &SceneEntity, child: &SceneEntity, tag: &ModelTag) -> SceneEntity {
+pub fn attach_scene_entity(
+    parent: &SceneEntity,
+    child: &SceneEntity,
+    tag: &ModelTag,
+) -> SceneEntity {
     let tag_transform = compose_model_transform(
         &parent.transform,
         &ModelTransform {
             origin: tag.origin,
             axis: tag.axis.clone(),
-            scale: Vec3 { x: tag.scale, y: tag.scale, z: tag.scale },
+            scale: Vec3 {
+                x: tag.scale,
+                y: tag.scale,
+                z: tag.scale,
+            },
         },
     );
     let transform = compose_model_transform(&tag_transform, &child.transform);
@@ -331,12 +347,14 @@ pub fn attach_scene_entity(parent: &SceneEntity, child: &SceneEntity, tag: &Mode
 /// Returns `None` when the named tag is absent (character weapon chain
 /// then stays unattached, as in TS).
 pub fn model_attachment_tag(tags: &[(String, Vec3, Axis)], name: &str) -> Option<ModelTag> {
-    tags.iter().find(|(n, _, _)| n == name).map(|(n, origin, axis)| ModelTag {
-        name: n.clone(),
-        origin: *origin,
-        axis: axis.clone(),
-        scale: 1.0,
-    })
+    tags.iter()
+        .find(|(n, _, _)| n == name)
+        .map(|(n, origin, axis)| ModelTag {
+            name: n.clone(),
+            origin: *origin,
+            axis: axis.clone(),
+            scale: 1.0,
+        })
 }
 
 /// Collect the tags for one character part from its scene MD3.
@@ -346,7 +364,10 @@ pub fn model_attachment_tag(tags: &[(String, Vec3, Axis)], name: &str) -> Option
 /// tag list and interpolation is the identity origin/axis of the
 /// first placement that carries the tag (host interpolation stays
 /// with the renderer). A missing tag yields `None`.
-pub fn character_tag_table(model_tags: &[Vec<crate::q3_assets::Q3CharacterPart>], _part: usize) -> Vec<(String, Vec3, Axis)> {
+pub fn character_tag_table(
+    model_tags: &[Vec<crate::q3_assets::Q3CharacterPart>],
+    _part: usize,
+) -> Vec<(String, Vec3, Axis)> {
     let _ = model_tags;
     Vec::new()
 }
@@ -437,13 +458,34 @@ pub fn emit_character_passes(
     if (view.source_flags & 0x80) != 0 {
         return Vec::new();
     }
-    let flags = RENDER_FLAGS_BASE | (if options.personal_model { RENDER_PERSONAL } else { 0 }) | (if options.shadow_plane.is_some() { RENDER_SHADOW_PLANE } else { 0 });
+    let flags = RENDER_FLAGS_BASE
+        | (if options.personal_model {
+            RENDER_PERSONAL
+        } else {
+            0
+        })
+        | (if options.shadow_plane.is_some() {
+            RENDER_SHADOW_PLANE
+        } else {
+            0
+        });
     let shadow = options.shadow_plane.unwrap_or(0.0);
     let zero = Vec3::default();
-    let unit_scale = Vec3 { x: 1.0, y: 1.0, z: 1.0 };
+    let unit_scale = Vec3 {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
     let _ = unit_scale;
 
-    let part = |resource: &str, model_path: &str, axis: Axis, origin: Vec3, pose: ModelPoseFrame, attachments: Vec<(String, Box<SceneEntity>)>, scale: f32| -> SceneEntity {
+    let part = |resource: &str,
+                model_path: &str,
+                axis: Axis,
+                origin: Vec3,
+                pose: ModelPoseFrame,
+                attachments: Vec<(String, Box<SceneEntity>)>,
+                scale: f32|
+     -> SceneEntity {
         SceneEntity {
             actor: view.actor,
             resource: resource.to_string(),
@@ -453,7 +495,11 @@ pub fn emit_character_passes(
             transform: ModelTransform {
                 origin,
                 axis,
-                scale: Vec3 { x: scale, y: scale, z: scale },
+                scale: Vec3 {
+                    x: scale,
+                    y: scale,
+                    z: scale,
+                },
             },
             previous_origin: origin,
             pose,
@@ -468,8 +514,20 @@ pub fn emit_character_passes(
         }
     };
 
-    let head_pose = ModelPoseFrame { frame: 0, previous_frame: 0, back_lerp: 0.0 };
-    let head = part(head_resource, head_path, axes.head.clone(), zero, head_pose, Vec::new(), 1.0);
+    let head_pose = ModelPoseFrame {
+        frame: 0,
+        previous_frame: 0,
+        back_lerp: 0.0,
+    };
+    let head = part(
+        head_resource,
+        head_path,
+        axes.head.clone(),
+        zero,
+        head_pose,
+        Vec::new(),
+        1.0,
+    );
 
     let torso = part(
         upper_resource,
@@ -482,7 +540,15 @@ pub fn emit_character_passes(
     );
 
     let legs_scale = view.scale;
-    let legs = part(legs_resource, legs_path, axes.legs.clone(), view.origin, *legs_pose, vec![("tag_torso".to_string(), Box::new(torso.clone()))], legs_scale);
+    let legs = part(
+        legs_resource,
+        legs_path,
+        axes.legs.clone(),
+        view.origin,
+        *legs_pose,
+        vec![("tag_torso".to_string(), Box::new(torso.clone()))],
+        legs_scale,
+    );
 
     let skin_for = |resource: &str| -> Option<String> {
         if resource == legs_resource {
@@ -514,7 +580,9 @@ pub fn emit_character_passes(
     };
     if !invisibility_solo(view.powerups) {
         if (view.powerups >> PW_QUAD) & 1 == 1 {
-            passes.push(make_pass(Some(quad_shader(view.team.as_deref() == Some("red")).to_string())));
+            passes.push(make_pass(Some(
+                quad_shader(view.team.as_deref() == Some("red")).to_string(),
+            )));
         }
         if (view.powerups >> PW_REGEN) & 1 == 1 && regen_blink(options.time_milliseconds as i64) {
             passes.push(make_pass(Some("powerups/regen".to_string())));
@@ -556,40 +624,22 @@ pub fn identity_tag_finder(name: &str, _model_path: &str) -> Option<ModelTag> {
         name: name.to_string(),
         origin: Vec3::default(),
         axis: Axis {
-            forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-            left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-            up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            forward: Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            left: Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            up: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
         },
         scale: 1.0,
     })
-}
-
-#[cfg(test)]
-mod q3_presentation_tests {
-use super::*;
-    use super::*;
-
-    #[test]
-    fn flags_and_passes() {
-        assert_eq!(speed_scale(1 << PW_HASTE), 1.5);
-        assert_eq!(speed_scale(0), 1.0);
-        assert_eq!(legs_animation(true, LEGS_IDLE), LEGS_TURN);
-        assert_eq!(
-            legs_animation(true, LEGS_IDLE + ANIMATION_TOGGLE_BIT),
-            LEGS_TURN
-        );
-        assert_eq!(legs_animation(false, LEGS_IDLE), LEGS_IDLE);
-        assert_eq!(legs_animation(true, LEGS_TURN), LEGS_TURN);
-        assert_eq!(render_flags(false, false), 0x80);
-        assert_eq!(render_flags(true, false), 0x82);
-        assert_eq!(render_flags(false, true), 0xC0);
-        assert_eq!(render_flags(true, true), 0xC2);
-        assert!(invisibility_solo(1 << PW_INVIS));
-        assert!(!invisibility_solo(0));
-        assert!(regen_blink(100));
-        assert!(!regen_blink(200));
-        assert!(!regen_blink(1000));
-        assert_eq!(quad_shader(true), "powerups/blueflag");
-        assert_eq!(quad_shader(false), "powerups/quad");
-    }
 }

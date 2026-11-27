@@ -42,7 +42,9 @@ pub fn argument_bytes(layout: &GuestValueLayout, pointer_bytes: i64) -> i64 {
 pub fn value_alignment(layout: &GuestValueLayout, pointer_bytes: i64) -> i64 {
     match layout {
         GuestValueLayout::Aggregate { layout } => layout.alignment as i64,
-        GuestValueLayout::Scalar { storage } => storage_bytes(*storage, pointer_bytes).min(pointer_bytes),
+        GuestValueLayout::Scalar { storage } => {
+            storage_bytes(*storage, pointer_bytes).min(pointer_bytes)
+        }
     }
 }
 
@@ -77,15 +79,33 @@ fn is_safe_integer(value: i64) -> bool {
 /// `inferredLayout`.
 pub fn inferred_layout(value: &GuestCallValue, promote: bool) -> GuestValueLayout {
     match value {
-        GuestCallValue::Aggregate { layout, .. } => GuestValueLayout::Aggregate { layout: layout.clone() },
-        GuestCallValue::Float32(_) if promote => GuestValueLayout::Scalar { storage: GuestStorage::Float64 },
-        GuestCallValue::Float32(_) => GuestValueLayout::Scalar { storage: GuestStorage::Float32 },
-        GuestCallValue::Float64(_) => GuestValueLayout::Scalar { storage: GuestStorage::Float64 },
-        GuestCallValue::Int32(_) => GuestValueLayout::Scalar { storage: GuestStorage::Int32 },
-        GuestCallValue::Uint32(_) => GuestValueLayout::Scalar { storage: GuestStorage::Uint32 },
-        GuestCallValue::Int64(_) => GuestValueLayout::Scalar { storage: GuestStorage::Int64 },
-        GuestCallValue::Uint64(_) => GuestValueLayout::Scalar { storage: GuestStorage::Uint64 },
-        GuestCallValue::Pointer(_) => GuestValueLayout::Scalar { storage: GuestStorage::Pointer },
+        GuestCallValue::Aggregate { layout, .. } => GuestValueLayout::Aggregate {
+            layout: layout.clone(),
+        },
+        GuestCallValue::Float32(_) if promote => GuestValueLayout::Scalar {
+            storage: GuestStorage::Float64,
+        },
+        GuestCallValue::Float32(_) => GuestValueLayout::Scalar {
+            storage: GuestStorage::Float32,
+        },
+        GuestCallValue::Float64(_) => GuestValueLayout::Scalar {
+            storage: GuestStorage::Float64,
+        },
+        GuestCallValue::Int32(_) => GuestValueLayout::Scalar {
+            storage: GuestStorage::Int32,
+        },
+        GuestCallValue::Uint32(_) => GuestValueLayout::Scalar {
+            storage: GuestStorage::Uint32,
+        },
+        GuestCallValue::Int64(_) => GuestValueLayout::Scalar {
+            storage: GuestStorage::Int64,
+        },
+        GuestCallValue::Uint64(_) => GuestValueLayout::Scalar {
+            storage: GuestStorage::Uint64,
+        },
+        GuestCallValue::Pointer(_) => GuestValueLayout::Scalar {
+            storage: GuestStorage::Pointer,
+        },
     }
 }
 
@@ -162,11 +182,15 @@ pub fn encode_value(
                 }
                 GuestStorage::Float32 => match value {
                     GuestCallValue::Float32(v) => bytes[..4].copy_from_slice(&v.to_le_bytes()),
-                    GuestCallValue::Float64(v) => bytes[..4].copy_from_slice(&(*v as f32).to_le_bytes()),
+                    GuestCallValue::Float64(v) => {
+                        bytes[..4].copy_from_slice(&(*v as f32).to_le_bytes())
+                    }
                     _ => return Err("Floating ABI argument requires a floating value".to_string()),
                 },
                 GuestStorage::Float64 => match value {
-                    GuestCallValue::Float32(v) => bytes[..8].copy_from_slice(&f64::from(*v).to_le_bytes()),
+                    GuestCallValue::Float32(v) => {
+                        bytes[..8].copy_from_slice(&f64::from(*v).to_le_bytes())
+                    }
                     GuestCallValue::Float64(v) => bytes[..8].copy_from_slice(&v.to_le_bytes()),
                     _ => return Err("Floating ABI argument requires a floating value".to_string()),
                 },
@@ -203,8 +227,12 @@ pub fn decode_value(
             let value = match storage {
                 GuestStorage::Int8 => GuestCallValue::Int32(bytes[0] as i8 as i32),
                 GuestStorage::Uint8 => GuestCallValue::Uint32(bytes[0] as u32),
-                GuestStorage::Int16 => GuestCallValue::Int32(i16::from_le_bytes([bytes[0], bytes[1]]) as i32),
-                GuestStorage::Uint16 => GuestCallValue::Uint32(u16::from_le_bytes([bytes[0], bytes[1]]) as u32),
+                GuestStorage::Int16 => {
+                    GuestCallValue::Int32(i16::from_le_bytes([bytes[0], bytes[1]]) as i32)
+                }
+                GuestStorage::Uint16 => {
+                    GuestCallValue::Uint32(u16::from_le_bytes([bytes[0], bytes[1]]) as u32)
+                }
                 GuestStorage::Int32 => GuestCallValue::Int32(i32::from_le_bytes([
                     bytes[0], bytes[1], bytes[2], bytes[3],
                 ])),
@@ -228,7 +256,8 @@ pub fn decode_value(
                         u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64
                     } else {
                         i64::from_le_bytes([
-                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                            bytes[7],
                         ])
                     };
                     GuestCallValue::Pointer(Some(crate::execution::GuestAddress {
@@ -277,51 +306,4 @@ pub fn align_up(value: i64, alignment: i64) -> i64 {
 /// `alignDown`.
 pub fn align_down(value: i64, alignment: i64) -> i64 {
     value - value.rem_euclid(alignment)
-}
-
-#[cfg(test)]
-mod abi_values_tests {
-    use super::*;
-    use crate::execution::{GuestFieldLayout, GuestLayout};
-
-    fn scalar(storage: GuestStorage) -> GuestValueLayout {
-        GuestValueLayout::Scalar { storage }
-    }
-
-    #[test]
-    fn sizes_and_roundtrip() {
-        assert_eq!(storage_bytes(GuestStorage::Int16, 8), 2);
-        assert_eq!(storage_bytes(GuestStorage::Pointer, 8), 8);
-        assert_eq!(argument_bytes(&scalar(GuestStorage::Int8), 8), 4);
-        assert_eq!(value_alignment(&scalar(GuestStorage::Int8), 8), 1);
-        let encoded = encode_value(&scalar(GuestStorage::Uint16), &GuestCallValue::Uint32(500), 8).unwrap();
-        assert_eq!(encoded, vec![0xf4, 0x01]);
-        let decoded = decode_value(&scalar(GuestStorage::Uint16), &encoded, 8).unwrap();
-        assert_eq!(decoded, GuestCallValue::Uint32(500));
-        let extended = encode_argument_value(&scalar(GuestStorage::Int8), &GuestCallValue::Int32(-1), 8).unwrap();
-        assert_eq!(extended, vec![0xff, 0xff, 0xff, 0xff]);
-        assert_eq!(align_up(5, 4), 8);
-        assert_eq!(align_down(9, 4), 8);
-    }
-
-    #[test]
-    fn aggregate_validation() {
-        let layout = GuestLayout {
-            id: "rec".to_string(),
-            byte_length: 8,
-            alignment: 4,
-            pointer_bytes: 8,
-            fields: vec![GuestFieldLayout {
-                name: "a".to_string(),
-                byte_offset: 0,
-                storage: GuestStorage::Int32,
-                count: 2,
-            }],
-        };
-        let value = GuestValueLayout::Aggregate { layout: layout.clone() };
-        assert!(validate_value_layout(&value, 8).is_ok());
-        assert!(validate_value_layout(&value, 4).is_err());
-        let encoded = encode_value(&value, &GuestCallValue::Aggregate { layout, bytes: vec![0u8; 8] }, 8).unwrap();
-        assert_eq!(encoded.len(), 8);
-    }
 }

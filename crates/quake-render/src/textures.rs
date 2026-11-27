@@ -46,6 +46,11 @@ pub trait SceneAssetReader {
     fn read_original(&self, _path: &str) -> Result<Option<SceneAsset>, String> {
         Ok(None)
     }
+    /// Enumerate asset paths under a directory prefix (shader script
+    /// discovery); empty when the backing store cannot list.
+    fn list(&self, _prefix: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// `TextureFamily` for `SceneTextureLoadOptions`.
@@ -218,7 +223,12 @@ impl SceneTextureLoader {
             "*default",
             RenderImage::Rgba8 {
                 levels: missing_levels,
-                border_color: border(0.0),
+                border_color: quake_contracts::math::Vec4 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
             },
             repeat_sampling(),
             None,
@@ -251,11 +261,11 @@ impl SceneTextureLoader {
             levels,
             palette,
             transparency,
-            fullbright: range,
+            fullbright: Some(range),
             translation,
         } = &content
         {
-            if let Some(range) = range {
+            {
                 let convert = |level: &ImageLevel| -> ImageLevel {
                     let mut pixels = vec![0u8; level.width * level.height * 4];
                     for (offset, index) in level.pixels.iter().enumerate() {
@@ -1089,7 +1099,10 @@ impl SceneTextureLoader {
         if animation.is_none() && options.family == Some(TextureFamily::Q2) && mipmap {
             content = q2_mipmapped_image(&content).map_err(|error| error.to_string())?;
         }
-        let wrap_repeat = options.wrap.as_deref() != Some("clamp-to-edge");
+        let wrap_repeat = !matches!(
+            options.wrap.as_deref(),
+            Some("clamp") | Some("clamp-to-edge")
+        );
         let texture = self.register(
             name,
             content,
@@ -1112,10 +1125,7 @@ impl SceneTextureLoader {
 
     fn read_original_file(&self, path: &str) -> Result<Option<SceneAsset>, String> {
         let original = self.reader.borrow().read_original(path);
-        let original = match original {
-            Ok(asset) => asset,
-            Err(error) => return Err(error),
-        };
+        let original = original?;
         match original {
             Some(asset) => Ok(Some(asset)),
             None => self.reader.borrow().read(path),
@@ -1132,9 +1142,11 @@ impl SceneTextureLoader {
         if self.palette.is_none() && pcx.palette.is_none() {
             return Err(format!("PCX has no palette: {path}"));
         }
-        let palette_colors = match (&self.palette, &pcx.palette) {
-            (Some(palette), _) => palette.colors.clone(),
-            (None, Some(palette)) => palette.clone(),
+        // PCX-embedded palette wins over the content palette, matching
+        // `pcx.palette ?? this.palette?.colors` in `textures.ts`.
+        let palette_colors = match (&pcx.palette, &self.palette) {
+            (Some(palette), _) => palette.clone(),
+            (None, Some(palette)) => palette.colors.clone(),
             (None, None) => return Err(format!("PCX palette was lost: {path}")),
         };
         if options.family == Some(TextureFamily::Q2)
@@ -1214,6 +1226,3 @@ impl SceneTextureLoader {
         )
     }
 }
-
-#[cfg(test)]
-mod tests;

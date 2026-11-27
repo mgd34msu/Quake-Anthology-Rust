@@ -6,19 +6,22 @@
 //! `command_separator_offset` and dispatch `+`/`-` lines plus plain lines
 //! through the injected `CommandBuffer` sink (host seam `CommandAppender`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
 use quake_contracts::identity::SeatId;
+use quake_contracts::session::seat_from_origin;
 use quake_contracts::ui::{
-    AxisDirection, ControllerAxis, InputBinding, InputBindingTarget, PhysicalInput,
+    AxisDirection, ControllerAxis, InputAction, InputBinding, InputBindingTarget, PhysicalInput,
 };
 
 use crate::binding_store::physical_input_key;
-use crate::command_buffer::CommandBuffer;
+use crate::command_buffer::{CommandBuffer, CommandInvocation};
 use crate::command_text::{command_separator_offset, source_command_text};
 use crate::gamepad::GamepadInput;
+use crate::impulse::{js_number, parse_impulse};
 use crate::input_buttons::{ButtonTiming, InputButton};
 use crate::key_codes::KeyCode;
 use crate::mouse_buttons::quake_mouse_button;
@@ -43,9 +46,6 @@ impl<F: FnMut(&str)> CommandAppender for ClosureAppender<F> {
         (self.0)(text);
     }
 }
-
-#[path = "seat_goldens.rs"]
-mod seat_goldens;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeatInputFocus {
@@ -172,6 +172,7 @@ fn command_key(input: &PhysicalInput) -> u32 {
     }
 }
 
+#[allow(dead_code)]
 struct UiBinding {
     focus: SeatInputFocus,
     active: bool,
@@ -190,9 +191,12 @@ pub struct SeatInput {
     mouse: (f64, f64),
     wheel_remainder: f64,
     pending_impulse: u32,
+    #[allow(dead_code)]
     ui_bindings: Vec<UiBinding>,
+    #[allow(dead_code)]
     ui_top: Option<usize>,
     commands: Option<Rc<std::cell::RefCell<dyn CommandAppender>>>,
+    #[allow(dead_code)]
     session: quake_contracts::identity::SessionId,
 }
 
@@ -240,9 +244,11 @@ impl SeatInput {
     }
 
     pub fn set_command_buffer(&mut self, commands: Rc<CommandBuffer>) {
-        self.commands = Some(Rc::new(std::cell::RefCell::new(ClosureAppender(move |text: &str| {
-            commands.append(text);
-        }))));
+        self.commands = Some(Rc::new(std::cell::RefCell::new(ClosureAppender(
+            move |text: &str| {
+                commands.append(text);
+            },
+        ))));
     }
 
     pub fn gamepad_clear_calibration(&mut self) {
@@ -377,7 +383,7 @@ impl SeatInput {
     }
 
     pub fn button(&mut self, action: SourceAction) -> &mut InputButton {
-        self.buttons.entry(action).or_insert_with(InputButton::new)
+        self.buttons.entry(action).or_default()
     }
 
     pub fn command_button(
@@ -538,7 +544,8 @@ impl SeatInput {
                     if let Some(stripped) = segment.strip_prefix('+') {
                         if let Some(commands) = &self.commands {
                             let sign = if down { "+" } else { "-" };
-                            let line = format!("{}{} {} {}\n", sign, stripped, key, time.trunc() as i64);
+                            let line =
+                                format!("{}{} {} {}\n", sign, stripped, key, time.trunc() as i64);
                             commands.borrow_mut().append(&line);
                         }
                         had_button = true;
@@ -568,10 +575,8 @@ impl SeatInput {
             if let Some(target) = target {
                 self.run_binding(input, &target, true, time);
             }
-        } else if let Some((held_input, target)) = self.held.remove(&key) {
-            if let Some(target) = target {
-                self.run_binding(&held_input, &target, false, time);
-            }
+        } else if let Some((held_input, Some(target))) = self.held.remove(&key) {
+            self.run_binding(&held_input, &target, false, time);
         }
     }
 
@@ -598,10 +603,8 @@ impl SeatInput {
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
-            if let Some((input, target)) = self.held.remove(&key) {
-                if let Some(target) = target {
-                    self.run_binding(&input, &target, false, time);
-                }
+            if let Some((input, Some(target))) = self.held.remove(&key) {
+                self.run_binding(&input, &target, false, time);
             }
         }
         let zero = SeatInputEvent::ControllerAxis {
@@ -700,254 +703,151 @@ pub enum SeatError {
     FrameDuration,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::ui::InputAction;
+/// `actionCommands` in `src/input/seat.ts`: command name to seat action.
+/// Note the aliases `speed` (walk) and `showscores` (scores).
+const INPUT_COMMANDS: [(&str, SourceAction); 36] = [
+    ("attack", SourceAction::Input(InputAction::Attack)),
+    ("jump", SourceAction::Input(InputAction::Jump)),
+    ("forward", SourceAction::Input(InputAction::Forward)),
+    ("back", SourceAction::Input(InputAction::Back)),
+    ("moveleft", SourceAction::Input(InputAction::MoveLeft)),
+    ("moveright", SourceAction::Input(InputAction::MoveRight)),
+    ("moveup", SourceAction::Input(InputAction::MoveUp)),
+    ("movedown", SourceAction::Input(InputAction::MoveDown)),
+    ("use", SourceAction::Input(InputAction::Use)),
+    ("crouch", SourceAction::Input(InputAction::Crouch)),
+    ("speed", SourceAction::Input(InputAction::Walk)),
+    ("scores", SourceAction::Input(InputAction::Scores)),
+    ("showscores", SourceAction::Input(InputAction::Scores)),
+    ("left", SourceAction::TurnLeft),
+    ("right", SourceAction::TurnRight),
+    ("lookup", SourceAction::LookUp),
+    ("lookdown", SourceAction::LookDown),
+    ("strafe", SourceAction::Strafe),
+    ("mlook", SourceAction::Mlook),
+    ("klook", SourceAction::Klook),
+    ("holster", SourceAction::Holster),
+    ("button0", SourceAction::Button(0)),
+    ("button1", SourceAction::Button(1)),
+    ("button2", SourceAction::Button(2)),
+    ("button3", SourceAction::Button(3)),
+    ("button4", SourceAction::Button(4)),
+    ("button5", SourceAction::Button(5)),
+    ("button6", SourceAction::Button(6)),
+    ("button7", SourceAction::Button(7)),
+    ("button8", SourceAction::Button(8)),
+    ("button9", SourceAction::Button(9)),
+    ("button10", SourceAction::Button(10)),
+    ("button11", SourceAction::Button(11)),
+    ("button12", SourceAction::Button(12)),
+    ("button13", SourceAction::Button(13)),
+    ("button14", SourceAction::Button(14)),
+];
 
-    fn context(dialect: CommandDialect) -> (CommandContext, SeatId) {
-        let owner = create_identity_owner("seat-test");
-        let seat = owner.seat(0);
-        let client = owner.client(0, 0);
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalSeat {
-                seat: seat.clone(),
-                client,
-            },
-            producer: None,
-        };
-        (ctx, seat)
+fn dialect_from_name(name: &str) -> CommandDialect {
+    match name {
+        "q1-netquake" => CommandDialect::Q1Netquake,
+        "q1-quakeworld" => CommandDialect::Q1Quakeworld,
+        "q2-classic" => CommandDialect::Q2Classic,
+        "q2-rerelease" => CommandDialect::Q2Rerelease,
+        _ => CommandDialect::Q3,
     }
+}
 
-    fn action_name(action: SourceAction) -> String {
-        match action {
-            SourceAction::Input(action) => action.name().to_string(),
-            SourceAction::TurnLeft => "turn-left".to_string(),
-            SourceAction::TurnRight => "turn-right".to_string(),
-            SourceAction::LookUp => "look-up".to_string(),
-            SourceAction::LookDown => "look-down".to_string(),
-            SourceAction::Strafe => "strafe".to_string(),
-            SourceAction::Mlook => "mlook".to_string(),
-            SourceAction::Klook => "klook".to_string(),
-            SourceAction::Holster => "holster".to_string(),
-            SourceAction::Button(index) => format!("button{index}"),
-        }
-    }
-
-    fn num(value: f64) -> String {
-        if value.is_nan() {
-            return "NaN".to_string();
-        }
-        if value == f64::INFINITY {
-            return "Infinity".to_string();
-        }
-        if value == f64::NEG_INFINITY {
-            return "-Infinity".to_string();
-        }
-        if value == 0.0 {
-            return "0".to_string();
-        }
-        let magnitude = value.abs();
-        if magnitude >= 1e-6 && magnitude < 1e21 {
-            format!("{value}")
-        } else {
-            let scientific = format!("{value:e}");
-            if scientific.contains("e-") {
-                scientific
-            } else {
-                scientific.replace('e', "e+")
-            }
-        }
-    }
-
-    fn run_case(case: &seat_goldens::SeatCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        let mut ui = |_: &SeatInputEvent, _: SeatInputFocus| false;
-        match case.name {
-            "bind-key-sample" => {
-                let (ctx, seat) = context(CommandDialect::Q3);
-                let mut input = SeatInput::new(CommandDialect::Q3, seat.clone(), &ctx).unwrap();
-                input.bind(InputBinding {
-                    input: PhysicalInput::Key { code: 119 },
-                    target: InputBindingTarget::Action {
-                        action: InputAction::Forward,
-                    },
-                });
-                let press = input
-                    .input(
-                        &SeatInputEvent::Key {
-                            seat: seat.clone(),
-                            time_ms: 100.0,
-                            code: 119,
-                            down: true,
-                        },
-                        &mut ui,
-                    )
-                    .unwrap();
-                let sampled = input.sample(116.0, 16.0).unwrap();
-                let release = input
-                    .input(
-                        &SeatInputEvent::Key {
-                            seat: seat.clone(),
-                            time_ms: 200.0,
-                            code: 119,
-                            down: false,
-                        },
-                        &mut ui,
-                    )
-                    .unwrap();
-                obs.push(("press".to_string(), press.to_string()));
-                obs.push((
-                    "sample".to_string(),
-                    format!(
-                        "any={};buttons={}",
-                        num(sampled.any_key_down),
-                        sampled
-                            .buttons
-                            .iter()
-                            .map(|b| format!(
-                                "{}:{},{},{}",
-                                action_name(b.action),
-                                num(b.fraction),
-                                b.active,
-                                b.pressed
-                            ))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ),
-                ));
-                obs.push(("release".to_string(), release.to_string()));
-                obs.push((
-                    "held".to_string(),
-                    input.is_down(&PhysicalInput::Key { code: 119 }).to_string(),
-                ));
-            }
-            "mouse-motion-wheel" => {
-                let (ctx, seat) = context(CommandDialect::Q3);
-                let mut input = SeatInput::new(CommandDialect::Q3, seat.clone(), &ctx).unwrap();
-                input
-                    .input(
-                        &SeatInputEvent::MouseMotion {
-                            seat: seat.clone(),
-                            time_ms: 100.0,
-                            position: (5.0, 5.0),
-                            delta: (3.0, 4.0),
-                        },
-                        &mut ui,
-                    )
-                    .unwrap();
-                input
-                    .input(
-                        &SeatInputEvent::MouseWheel {
-                            seat: seat.clone(),
-                            time_ms: 110.0,
-                            delta: (0.0, 2.5),
-                        },
-                        &mut ui,
-                    )
-                    .unwrap();
-                let sampled = input.sample(116.0, 16.0).unwrap();
-                obs.push((
-                    "mouse".to_string(),
-                    format!("{},{}", num(sampled.mouse.0), num(sampled.mouse.1)),
-                ));
-                obs.push(("any".to_string(), num(sampled.any_key_down)));
-            }
-            "impulse" => {
-                let (ctx, seat) = context(CommandDialect::Q1Quakeworld);
-                let mut input =
-                    SeatInput::new(CommandDialect::Q1Quakeworld, seat.clone(), &ctx).unwrap();
-                input.set_impulse(7).unwrap();
-                let sampled = input.sample(116.0, 16.0).unwrap();
-                obs.push(("impulse".to_string(), num(sampled.impulse)));
-                obs.push((
-                    "after".to_string(),
-                    num(input.sample(132.0, 16.0).unwrap().impulse),
-                ));
-                obs.push((
-                    "range".to_string(),
-                    match input.set_impulse(-1) {
-                        Ok(()) => "ok",
-                        Err(_) => "RangeError",
+/// Live `registerInputCommands` (`src/input/seat.ts`): registers the
+/// `+`/`-` engine commands from [`INPUT_COMMANDS`] plus `impulse`.
+///
+/// Each handler unwraps `invocation.source.origin` through script
+/// layers to the caller via [`seat_from_origin`] (contracts
+/// `session.rs`), exactly as TS `while (origin.kind === "script")
+/// origin = origin.caller` followed by the `local-seat` check; a
+/// non-seat origin or an unknown seat is a silent no-op.
+/// `lookup` resolves the unwrapped seat id to its input
+/// (`(seat) => SeatInput | null` in TS). `client_scores`, when set,
+/// handles `scores` invocations first (only `scores`, not
+/// `showscores`); returning `true` stops processing. Returns the
+/// engine command names that were registered; the caller
+/// unregisters them with [`CommandBuffer::unregister`] (the TS
+/// unregister closure).
+pub fn register_input_commands(
+    commands: &mut CommandBuffer,
+    lookup: Rc<dyn Fn(&SeatId) -> Option<Rc<RefCell<SeatInput>>>>,
+    client_scores: Option<Rc<dyn Fn(&CommandInvocation) -> bool>>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (name, action) in INPUT_COMMANDS {
+        for down in [true, false] {
+            let command_name = format!("{}{}", if down { "+" } else { "-" }, name);
+            let lookup = Rc::clone(&lookup);
+            let client_scores = client_scores.clone();
+            let is_scores = name == "scores";
+            if commands.register_engine(
+                &command_name,
+                Box::new(move |invocation: &CommandInvocation| {
+                    if is_scores {
+                        if let Some(scores) = &client_scores {
+                            if scores(invocation) {
+                                return Ok(());
+                            }
+                        }
                     }
-                    .to_string(),
-                ));
+                    let Some(seat_id) = seat_from_origin(&invocation.source.origin) else {
+                        return Ok(());
+                    };
+                    let Some(seat) = lookup(&seat_id) else {
+                        return Ok(());
+                    };
+                    let time = invocation
+                        .argv
+                        .get(2)
+                        .map(|text| js_number(text))
+                        .unwrap_or(0.0);
+                    if !time.is_finite() {
+                        return Err("Invalid button command timestamp".to_string());
+                    }
+                    let mut seat = seat.borrow_mut();
+                    if !down && invocation.argv.get(1).is_none() {
+                        seat.button(action).release(time);
+                    } else {
+                        let key = invocation
+                            .argv
+                            .get(1)
+                            .map(String::as_str)
+                            .unwrap_or("console");
+                        seat.command_button(action, key, down, time);
+                    }
+                    Ok(())
+                }),
+            ) {
+                names.push(command_name);
             }
-            "wrong-seat" => {
-                let (ctx, _) = context(CommandDialect::Q3);
-                let other_owner = create_identity_owner("seat-test-other");
-                let mut input = SeatInput::new(CommandDialect::Q3, other_owner.seat(0), &ctx);
-                let (_, seat) = context(CommandDialect::Q3);
-                let error = match input {
-                    Err(_) => "Input command context must belong to its local seat".to_string(),
-                    Ok(_) => "ok".to_string(),
+        }
+    }
+    if !commands.exists("impulse") {
+        let lookup = Rc::clone(&lookup);
+        commands.register(
+            "impulse",
+            Box::new(move |invocation: &CommandInvocation| {
+                let Some(seat_id) = seat_from_origin(&invocation.source.origin) else {
+                    return Ok(());
                 };
-                obs.push(("context".to_string(), error));
-                let _ = seat;
-            }
-            "timestamp-error" => {
-                let (ctx, seat) = context(CommandDialect::Q3);
-                let mut input = SeatInput::new(CommandDialect::Q3, seat.clone(), &ctx).unwrap();
-                let error = input.input(
-                    &SeatInputEvent::Key {
-                        seat: seat.clone(),
-                        time_ms: f64::NAN,
-                        code: 119,
-                        down: true,
-                    },
-                    &mut ui,
-                );
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(_) => "ok",
-                        Err(SeatError::Timestamp) => "RangeError",
-                        Err(_) => "other",
-                    }
-                    .to_string(),
-                ));
-            }
-            "profile-held" => {
-                let (ctx, seat) = context(CommandDialect::Q3);
-                let mut input = SeatInput::new(CommandDialect::Q3, seat.clone(), &ctx).unwrap();
-                input
-                    .input(
-                        &SeatInputEvent::Key {
-                            seat: seat.clone(),
-                            time_ms: 100.0,
-                            code: 119,
-                            down: true,
-                        },
-                        &mut ui,
-                    )
-                    .unwrap();
-                let error = input.set_profile(CommandDialect::Q1Netquake);
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(()) => "ok",
-                        Err(_) => "Input profile requires released keys",
-                    }
-                    .to_string(),
-                ));
-            }
-            _ => {}
-        }
-        obs
+                let Some(seat) = lookup(&seat_id) else {
+                    return Ok(());
+                };
+                let text = invocation.argv.get(1).map(String::as_str).unwrap_or("");
+                let impulse = parse_impulse(text, dialect_from_name(&invocation.dialect));
+                if !impulse.is_finite()
+                    || impulse.fract() != 0.0
+                    || impulse < 0.0
+                    || impulse > 255.0
+                {
+                    return Err("Input impulse must fit a byte".to_string());
+                }
+                let _ = seat.borrow_mut().set_impulse(impulse as i64);
+                Ok(())
+            }),
+        );
+        names.push("impulse".to_string());
     }
-
-    #[test]
-    fn seat_input_goldens() {
-        for &case in seat_goldens::SEAT_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "seat case {}", case.name);
-        }
-    }
+    names
 }

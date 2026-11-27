@@ -124,7 +124,10 @@ pub fn entity_bounds(source: &ComponentSceneSource) -> HashMap<i32, Bounds> {
 /// Errors with the TS message when the viewer is not admitted. Command
 /// argv is tokenized for the viewer only (`tokenizeCommand(text, "q3")`);
 /// other recipients receive an empty argv.
-pub fn select_component_scene(source: &ComponentSceneSource, viewer: &str) -> Result<ComponentSceneContext, String> {
+pub fn select_component_scene(
+    source: &ComponentSceneSource,
+    viewer: &str,
+) -> Result<ComponentSceneContext, String> {
     let player = source
         .clients
         .iter()
@@ -132,19 +135,30 @@ pub fn select_component_scene(source: &ComponentSceneSource, viewer: &str) -> Re
         .ok_or_else(|| "Component snapshot has no admitted viewing player".to_string())?;
     let _bounds = entity_bounds(source);
     let area_mask = stage_area_mask(&source.area_bits)?;
-    let server_command_sequence = source.commands.last().map(|command| command.sequence).unwrap_or(0);
+    let server_command_sequence = source
+        .commands
+        .last()
+        .map(|command| command.sequence)
+        .unwrap_or(0);
     let commands = source
         .commands
         .iter()
         .map(|command| {
             let argv = match &command.recipient {
-                None => tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source).argv,
+                None => {
+                    tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source)
+                        .argv
+                }
                 Some(recipient) if recipient == viewer => {
-                    tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source).argv
+                    tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source)
+                        .argv
                 }
                 Some(_) => Vec::new(),
             };
-            ComponentSceneCommand { sequence: command.sequence, argv }
+            ComponentSceneCommand {
+                sequence: command.sequence,
+                argv,
+            }
         })
         .collect::<Vec<_>>();
     Ok(ComponentSceneContext {
@@ -159,7 +173,11 @@ pub fn select_component_scene(source: &ComponentSceneSource, viewer: &str) -> Re
         actors: source
             .entities
             .iter()
-            .map(|entity| ComponentSceneActor { actor: entity.actor.clone(), slot: entity.number, owned: entity.owned })
+            .map(|entity| ComponentSceneActor {
+                actor: entity.actor.clone(),
+                slot: entity.number,
+                owned: entity.owned,
+            })
             .collect(),
         commands,
     })
@@ -236,7 +254,9 @@ pub struct ComponentSceneContextLive {
 /// for `{ clientNum: player.slot, origin, viewheight }` (the slot is
 /// stamped onto the cloned player state), stages `visible.areaMask`
 /// into the 32-byte snapshot mask, and filters commands to the viewer.
-pub fn select_component_scene_live<Q: crate::app_q3client_visibility::ApplicationQ3SnapshotQueries>(
+pub fn select_component_scene_live<
+    Q: crate::app_q3client_visibility::ApplicationQ3SnapshotQueries,
+>(
     source: &ComponentLiveSource,
     viewer: &str,
     queries: &Q,
@@ -284,25 +304,40 @@ pub fn select_component_scene_live<Q: crate::app_q3client_visibility::Applicatio
             area_mask,
             player_state: player.state.clone(),
             entities: visible.entities,
-            server_command_sequence: source.commands.last().map(|command| command.sequence).unwrap_or(0),
+            server_command_sequence: source
+                .commands
+                .last()
+                .map(|command| command.sequence)
+                .unwrap_or(0),
         },
         actors: source
             .entities
             .iter()
-            .map(|row| ComponentSceneActor { actor: row.actor.clone(), slot: row.state.number, owned: row.owned })
+            .map(|row| ComponentSceneActor {
+                actor: row.actor.clone(),
+                slot: row.state.number,
+                owned: row.owned,
+            })
             .collect(),
         commands: source
             .commands
             .iter()
             .map(|command| {
                 let argv = match &command.recipient {
-                    None => tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source).argv,
+                    None => {
+                        tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source)
+                            .argv
+                    }
                     Some(recipient) if recipient == viewer => {
-                        tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source).argv
+                        tokenize_command(&command.text, CommandDialect::Q3, CommandTextMode::Source)
+                            .argv
                     }
                     Some(_) => Vec::new(),
                 };
-                ComponentSceneCommand { sequence: command.sequence, argv }
+                ComponentSceneCommand {
+                    sequence: command.sequence,
+                    argv,
+                }
             })
             .collect(),
     })

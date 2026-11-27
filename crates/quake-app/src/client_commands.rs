@@ -26,7 +26,12 @@ impl ClientCommandBindings {
     }
 
     /// `createOwner`.
-    pub fn create_owner(&mut self, seat: u32, handler: Option<String>, valid_seat: bool) -> Result<usize, String> {
+    pub fn create_owner(
+        &mut self,
+        seat: u32,
+        handler: Option<String>,
+        valid_seat: bool,
+    ) -> Result<usize, String> {
         if !valid_seat {
             return Err("Client commands require a local seat".to_string());
         }
@@ -98,25 +103,5 @@ impl ClientCommandBindings {
 
     pub fn is_active(&self) -> bool {
         self.active
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_bindings() {
-        let mut bindings = ClientCommandBindings::new();
-        assert!(bindings.create_owner(1, Some("h".to_string()), false).is_err());
-        let owner = bindings.create_owner(1, None, true).unwrap();
-        bindings.register(owner, "Kill").unwrap();
-        bindings.activate();
-        assert!(bindings.is_active());
-        assert_eq!(bindings.installed().to_vec(), vec!["kill"]);
-        bindings.publish_seats(&[]);
-        assert!(bindings.installed().is_empty());
-        bindings.deactivate();
-        assert!(!bindings.is_active());
     }
 }

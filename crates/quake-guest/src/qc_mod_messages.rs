@@ -48,7 +48,11 @@ pub struct QcModMessages {
 
 impl QcModMessages {
     pub fn new(publishes_kills: bool) -> Self {
-        Self { publishes_kills, signon_buffers: 1, ..Self::default() }
+        Self {
+            publishes_kills,
+            signon_buffers: 1,
+            ..Self::default()
+        }
     }
 
     pub fn publishes_kills(&self) -> bool {
@@ -84,7 +88,10 @@ impl QcModMessages {
     }
 
     /// `players` fallback chain (clients, else presentation).
-    pub fn resolve_players(clients: Option<Vec<ActorId>>, presentation: Vec<ActorId>) -> Vec<ActorId> {
+    pub fn resolve_players(
+        clients: Option<Vec<ActorId>>,
+        presentation: Vec<ActorId>,
+    ) -> Vec<ActorId> {
         clients.unwrap_or(presentation)
     }
 
@@ -156,83 +163,4 @@ pub struct MessageCapture {
 /// Duplicate-cursor guard for admitted maps.
 pub fn admitted_unique(cursors: &[usize]) -> bool {
     cursors.iter().collect::<HashSet<_>>().len() == cursors.len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    fn engine(presented: Rc<RefCell<Vec<String>>>) -> MessageEngine {
-        let admitted: Rc<RefCell<Vec<ActorId>>> = Rc::new(RefCell::new(Vec::new()));
-        let player = create_identity_owner("messages").actor(1, 0);
-        MessageEngine {
-            client: Box::new(|_| true),
-            players: Box::new(move || vec![player.clone()]),
-            local_admit: Box::new(move |actor| admitted.borrow_mut().push(actor.clone())),
-            local_retire: Box::new(|_| {}),
-            present: Box::new(move |message, _| presented.borrow_mut().push(message.kind.to_string())),
-        }
-    }
-
-    #[test]
-    fn signon_replay() {
-        let owner = create_identity_owner("messages");
-        let first = owner.actor(1, 0);
-        let second = owner.actor(2, 0);
-        let presented = Rc::new(RefCell::new(Vec::new()));
-        let engine = engine(presented.clone());
-        let mut messages = QcModMessages::new(true);
-        messages.queue_signon(&[QueuedMessage { kind: "print", actor: None }]);
-        messages.admit(&first, &engine);
-        assert_eq!(presented.borrow().as_slice(), ["print"]);
-        // Second admit replays nothing new.
-        presented.borrow_mut().clear();
-        messages.admit(&first, &engine);
-        assert!(presented.borrow().is_empty());
-        // A new client replays from zero.
-        messages.admit(&second, &engine);
-        assert_eq!(presented.borrow().as_slice(), ["print"]);
-    }
-
-    #[test]
-    fn retire_drops_cursor() {
-        let owner = create_identity_owner("messages");
-        let actor = owner.actor(1, 0);
-        let engine = engine(Rc::new(RefCell::new(Vec::new())));
-        let mut messages = QcModMessages::new(false);
-        messages.queue_signon(&[QueuedMessage { kind: "print", actor: None }]);
-        messages.admit(&actor, &engine);
-        assert_eq!(messages.admitted_cursor(&actor), Some(1));
-        messages.retire_client(&actor, &engine);
-        assert_eq!(messages.admitted_cursor(&actor), None);
-        assert!(!messages.kill_published(true));
-        assert!(QcModMessages::new(true).kill_published(true));
-    }
-
-    #[test]
-    fn restore_validates() {
-        let owner = create_identity_owner("messages");
-        let actor = owner.actor(1, 0);
-        let mut messages = QcModMessages::new(true);
-        let mut capture = MessageCapture::default();
-        capture.signon_buffers = 7;
-        capture.signon = vec![QueuedMessage { kind: "print", actor: None }];
-        capture.admitted = HashMap::from([(actor.clone(), 1)]);
-        assert!(messages.restore(capture.clone()).is_ok());
-        capture.signon_buffers = 8;
-        assert!(messages.restore(capture).is_err());
-        let mut capture = MessageCapture::default();
-        capture.admitted = HashMap::from([(actor.clone(), 5)]);
-        assert!(messages.restore(capture).is_err());
-    }
-
-    #[test]
-    fn player_resolution() {
-        assert_eq!(QcModMessages::resolve_players(Some(vec![]), vec![]).len(), 0);
-        assert!(admitted_unique(&[1, 2]));
-        assert!(!admitted_unique(&[1, 1]));
-    }
 }

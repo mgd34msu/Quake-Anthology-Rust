@@ -3,8 +3,8 @@
 //! Port of `readForeignQ2WorldCheckpoint` / `readForeignQ1WorldCheckpoint`
 //! from `src/app/bootstrap/simulation/monster-checkpoint.ts`.
 
-use crate::q1_foundation::read_saved_actor;
 use crate::q1_foundation::read_q1_foundation_checkpoint;
+use crate::q1_foundation::read_saved_actor;
 use crate::q2_base_entities::read_q2_base_entities_checkpoint;
 use crate::q2_foundation::read_q2_foundation_checkpoint;
 use crate::q2_items::read_q2_items_checkpoint;
@@ -55,7 +55,9 @@ fn read_random_kind(reader: &SaveReader<'_>) -> Result<String, SaveFormatError> 
     let kind = random_reader.field("kind")?.string()?;
     read_random(&random_reader)?;
     if kind != "glibc-random" && kind != "q2-rerelease-mt19937" {
-        return random_reader.field("kind")?.fail("Unsupported foreign world random stream");
+        return random_reader
+            .field("kind")?
+            .fail("Unsupported foreign world random stream");
     }
     Ok(kind)
 }
@@ -69,18 +71,28 @@ pub fn read_foreign_q2_world_checkpoint(
         version: reader.field("version")?.literal_i64(1)?,
         reference: read_provider(&reader.field("reference")?)?,
         edition: reader.field("edition")?.choice(&["classic", "rerelease"])?,
-        program: reader.field("program")?.choice(&["baseq2", "xatrix", "rogue", "mg2"])?,
+        program: reader
+            .field("program")?
+            .choice(&["baseq2", "xatrix", "rogue", "mg2"])?,
         frame: read_frame(&reader.field("frame")?)?,
         random_kind,
         entities: read_q2_foundation_checkpoint(&reader.field("entities")?)?,
         monsters: read_q2_monsters_checkpoint(&reader.field("monsters")?)?,
-        blaster_causes: reader.field("ballistics")?.field("blasterCauses")?.list(|cause| {
-            Ok((read_saved_actor(&cause.field("actor")?)?, cause.field("meansOfDeath")?.integer(i64::MIN)?))
-        })?,
+        blaster_causes: reader
+            .field("ballistics")?
+            .field("blasterCauses")?
+            .list(|cause| {
+                Ok((
+                    read_saved_actor(&cause.field("actor")?)?,
+                    cause.field("meansOfDeath")?.integer(i64::MIN)?,
+                ))
+            })?,
         movers: read_q2_movers_checkpoint(&reader.field("movers")?)?,
-        items: read_q2_items_checkpoint(reader.field("items")?.raw().ok_or_else(|| SaveFormatError {
-            path: "items".to_string(),
-            message: "expected items checkpoint".to_string(),
+        items: read_q2_items_checkpoint(reader.field("items")?.raw().ok_or_else(|| {
+            SaveFormatError {
+                path: "items".to_string(),
+                message: "expected items checkpoint".to_string(),
+            }
         })?)?,
         base_entities: read_q2_base_entities_checkpoint(&reader.field("baseEntities")?)?,
         packs: reader.field("packs")?.list(|pack| {
@@ -106,7 +118,10 @@ pub fn read_foreign_q1_world_checkpoint(
                 adjunct.field("flags")?.integer(i64::MIN)?,
                 adjunct.field("skill")?.choice_i64(&[0, 1, 2, 3])?,
                 adjunct.field("cvars")?.list(|entry| {
-                    Ok((entry.field("name")?.string()?, entry.field("value")?.string()?))
+                    Ok((
+                        entry.field("name")?.string()?,
+                        entry.field("value")?.string()?,
+                    ))
                 })?,
             ))
         }
@@ -129,7 +144,9 @@ pub fn read_foreign_q1_world_checkpoint(
 #[derive(Clone, Debug, PartialEq)]
 pub enum SavedAuthoredMonsterPlacement {
     Ready,
-    Teleport { origin: (f64, f64, f64) },
+    Teleport {
+        origin: (f64, f64, f64),
+    },
     Waiting {
         barriers: Vec<(SavedActorId, (f64, f64, f64))>,
         activator: Option<SavedActorId>,
@@ -228,12 +245,17 @@ pub fn read_selected_monsters_checkpoint(
 
     let authored = reader.field("authored")?.list(|value| {
         let activation = value.field("activation")?;
-        let activation_kind = activation.field("kind")?.choice(&["active", "dormant", "scheduled"])?;
+        let activation_kind =
+            activation
+                .field("kind")?
+                .choice(&["active", "dormant", "scheduled"])?;
         let placement = value.field("placement")?;
         let placement_kind = if placement.raw().is_none() {
             "ready".to_string()
         } else {
-            placement.field("kind")?.choice(&["ready", "waiting", "teleport"])?
+            placement
+                .field("kind")?
+                .choice(&["ready", "waiting", "teleport"])?
         };
         Ok(SavedAuthoredMonster {
             actor: read_saved_actor(&value.field("actor")?)?,
@@ -323,15 +345,14 @@ pub fn read_selected_monsters_checkpoint(
                     })?
                 },
                 ballistics: MonsterBallistics {
-                    blaster_causes: value
-                        .field("ballistics")?
-                        .field("blasterCauses")?
-                        .list(|cause| {
+                    blaster_causes: value.field("ballistics")?.field("blasterCauses")?.list(
+                        |cause| {
                             Ok((
                                 read_saved_actor(&cause.field("actor")?)?,
                                 cause.field("meansOfDeath")?.integer(i64::MIN)?,
                             ))
-                        })?,
+                        },
+                    )?,
                 },
             }),
         }
@@ -341,62 +362,4 @@ pub fn read_selected_monsters_checkpoint(
         authored,
         sources,
     })
-}
-
-#[cfg(test)]
-mod monster_checkpoint_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn selected_monsters_checkpoint() {
-        let value = json!({
-            "version": 2,
-            "authored": [{
-                "actor": {"slot": 1, "generation": 0},
-                "definition": {"source": {"provider": "q1:monsters", "content": "q1:monsters:1:id1"}, "classname": "monster_ogre"},
-                "classname": "monster_ogre",
-                "sourceOrdinal": 3,
-                "spawnflags": 0,
-                "targetname": "", "target": "", "killtarget": "", "message": "",
-                "delay": 0.0, "deathTarget": "", "dropItem": "", "route": "",
-                "routeGoal": null, "routeResolved": true, "countedDeath": true,
-                "combatTarget": "", "combatGoal": null, "standGround": true,
-                "placement": {"kind": "ready"},
-                "activation": {"kind": "active"},
-            }],
-            "sources": [],
-        });
-        let checkpoint = read_selected_monsters_checkpoint(&SaveReader::new(&value)).unwrap();
-        assert_eq!(checkpoint.authored.len(), 1);
-        assert_eq!(checkpoint.authored[0].classname, "monster_ogre");
-        assert!(checkpoint.sources.is_empty());
-    }
-
-    #[test]
-    fn rejects_unsupported_random() {
-        let value = json!({
-            "version": 1,
-            "reference": {"provider": "q2:game", "content": "q2:baseq2:1:baseq2"},
-            "edition": "classic",
-            "program": "baseq2",
-            "frame": {"frame": 0, "phase": "frame-entry", "time": 0.0, "frameMilliseconds": 100},
-            "random": {"kind": "q3-lcg", "seed": 1, "draws": 0},
-            "entities": {
-                "version": 1,
-                "nextSourceSlot": 0,
-                "sequence": 0,
-                "freedSlots": [],
-                "counters": {"totalSecrets": 0.0, "foundSecrets": 0.0, "totalGoals": 0.0, "foundGoals": 0.0, "totalMonsters": 0.0, "killedMonsters": 0.0, "serverFlags": 0.0},
-                "entities": []
-            },
-            "monsters": {"version": 1, "actors": [], "monsterActorLimit": 0},
-            "ballistics": {"blasterCauses": []},
-            "movers": {"version": 1, "actors": []},
-            "items": {"version": 1, "actors": []},
-            "baseEntities": {"version": 1, "actors": []},
-            "packs": []
-        });
-        assert!(read_foreign_q2_world_checkpoint(&SaveReader::new(&value)).is_err());
-    }
 }

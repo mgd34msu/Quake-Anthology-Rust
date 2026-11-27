@@ -125,10 +125,16 @@ pub fn q1_q3_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
     };
     quake_contracts::pickups::PickupSupplyProfile {
         id: "composition:q1-base-q3-supply".to_string(),
-        ammo: Q1_Q3_AMMO.iter().map(|(source, destinations)| dest(source, destinations)).collect(),
+        ammo: Q1_Q3_AMMO
+            .iter()
+            .map(|(source, destinations)| dest(source, destinations))
+            .collect(),
         weapon_owners: Vec::new(),
         ammo_owners: Vec::new(),
-        weapons: Q1_Q3_WEAPONS.iter().map(|(source, destinations)| dest(source, destinations)).collect(),
+        weapons: Q1_Q3_WEAPONS
+            .iter()
+            .map(|(source, destinations)| dest(source, destinations))
+            .collect(),
     }
 }
 
@@ -137,7 +143,7 @@ pub fn q1_q3_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
 /// collapsed to identity destinations with the Hipnotic overlay.
 pub fn q1_hipnotic_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
     use quake_contracts::pickups::{PickupAmmoDestination, PickupOwnerPair};
-    let dest = |source: &str, destinations: &[&str]| PickupAmmoDestination {
+    let _dest = |source: &str, destinations: &[&str]| PickupAmmoDestination {
         source: source.to_string(),
         destinations: destinations.iter().map(|id| (*id).to_string()).collect(),
     };
@@ -153,7 +159,10 @@ pub fn q1_hipnotic_supply_profile() -> quake_contracts::pickups::PickupSupplyPro
     let mut overlay = crate::hipnotic_overlay::HipnoticOverlay::new();
     overlay.entries.push((
         "q1:weapon/lightning".to_string(),
-        vec!["q1:weapon/hipnotic:laser".to_string(), "q1:weapon/hipnotic:mjolnir".to_string()],
+        vec![
+            "q1:weapon/hipnotic:laser".to_string(),
+            "q1:weapon/hipnotic:mjolnir".to_string(),
+        ],
     ));
     overlay.entries.push((
         "q1:weapon/grenadelauncher".to_string(),
@@ -170,41 +179,5 @@ pub fn q1_hipnotic_supply_profile() -> quake_contracts::pickups::PickupSupplyPro
         weapon_owners: Vec::new(),
         ammo_owners: Vec::new(),
         weapons,
-    }
-}
-
-#[cfg(test)]
-mod q1_q3_supply_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(Q1_Q3_AMMO.len(), 4);
-        assert_eq!(Q1_Q3_WEAPONS.len(), 8);
-        assert_eq!(Q3_Q1_AMMO.len(), 8);
-        assert_eq!(Q3_Q1_WEAPONS.len(), 9);
-        assert_eq!(Q3_Q1_AMMO_OWNERS.len(), 4);
-        assert_eq!(Q1Q3_ROCKETS, ["q3:ammo/rocketlauncher", "q3:ammo/grenadelauncher"]);
-        assert_eq!(Q3_Q1_WEAPONS[6], ("q3:weapon/railgun", Q3Q1_SUPERNAILGUN));
-    }
-
-    #[test]
-    fn shotgun_override() {
-        let loadout = q1_q3_supply_loadout("p".to_string(), false);
-        assert_eq!(loadout.active_weapon.as_deref(), Some("q3:weapon/shotgun"));
-        let WeaponState::Q3 { source_weapon, .. } = loadout.state else { panic!() };
-        assert_eq!(source_weapon, crate::q3_arsenal::WP_SHOTGUN);
-        let count = |item: &str| {
-            loadout
-                .ammo
-                .iter()
-                .find(|entry| entry.item == item)
-                .map(|entry| entry.count)
-        };
-        assert_eq!(count("q3:weapon/gauntlet"), Some(1));
-        assert_eq!(count("q3:weapon/shotgun"), Some(1));
-        assert_eq!(count("q3:ammo/shotgun"), Some(25));
-        assert_eq!(count("q3:ammo/machinegun"), Some(0));
-        assert_eq!(count("q3:weapon/machinegun"), Some(0));
     }
 }

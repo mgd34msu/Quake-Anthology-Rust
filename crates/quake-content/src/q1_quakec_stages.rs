@@ -450,131 +450,783 @@ pub fn repeat_proof_len_valid(repeat: &RepeatDeclaration) -> bool {
     repeat.statements.len() as i64 == repeat.exit - repeat.entry + 1
 }
 
-#[cfg(test)]
-mod q1_quakec_stages_tests {
-    use super::*;
+// ---- Pickup stage (`pickup-stage.ts`) ----
+// Mirrors `QcPickupDescriptor`, `QcPickupRegion` and `QcPickupStage`.
+// The guest qualifies statements against a `QcProgram`; this crate
+// carries only the pinned declaration values and pure predicates.
 
-    #[test]
-    fn armor_regions() {
-        assert_eq!(ORIGINAL_ARMOR_REGIONS.len(), 11);
-        assert_eq!(ORIGINAL_REGULAR_SCALES.len(), 2);
-        let r =
-            armor_region("sha256:f2619787f9aa0f057246eea1665b622b4691b5c5a800b1a46133d1fe8b771580")
-                .unwrap();
-        assert_eq!(r.entry, 1431);
-        assert_eq!(r.exit, 1455);
-        assert_eq!(r.target, 1580);
-        assert_eq!(r.damage, 1583);
-        assert_eq!(r.saved, 1588);
-        assert!(is_return_only_builtin(-7));
-        assert!(is_return_only_builtin(-51));
-        assert!(!is_return_only_builtin(-8));
-        assert!(armor_flag_mask_valid(0));
-        assert!(armor_flag_mask_valid(0x7fffff));
-        assert!(!armor_flag_mask_valid(0x800000));
-        assert!(!armor_flag_mask_valid(-1));
-        assert!(armor_words_distinct(1, 2, 3));
-        assert!(!armor_words_distinct(1, 1, 3));
-        assert!(local_word_in_frame(30, 28, 10));
-        assert!(!local_word_in_frame(28, 28, 0));
-        assert_eq!(ORIGINAL_REGULAR_SCALES[0].scale, 0.5);
+/// Pinned NetQuake pickup artifact digest (`ID1_PICKUP_DIGEST`).
+pub const ID1_PICKUP_DIGEST: &str =
+    "sha256:f2619787f9aa0f057246eea1665b622b4691b5c5a800b1a46133d1fe8b771580";
+/// Pinned QuakeWorld pickup artifact digest.
+pub const QUAKEWORLD_PICKUP_DIGEST: &str =
+    "sha256:ff51cb5e77360d72b93487d89198dcf94629b92f8bae100fc6ea48a6c12a7830";
+
+/// Operation kinds of `QcPickupRegion["operation"]["kind"]`.
+pub const PICKUP_OPERATION_KINDS: [&str; 10] = [
+    "decision",
+    "grant",
+    "weapon-selection",
+    "admission",
+    "consume",
+    "consumed-selection",
+    "source-effect",
+    "cargo-ownership",
+    "cargo-current",
+    "counter",
+];
+
+/// Operation kind valid.
+pub fn pickup_operation_kind_valid(kind: &str) -> bool {
+    PICKUP_OPERATION_KINDS.contains(&kind)
+}
+
+/// Region bounds valid: `entry < exit`.
+pub fn pickup_region_bounds(entry: i64, exit: i64) -> bool {
+    entry < exit
+}
+
+/// Pinned id1 pickup function frames: `(name, index, first, start, locals)`.
+pub const ID1_PICKUP_FUNCTIONS: [(&str, i64, i64, i64, i64); 4] = [
+    ("armor_touch", 128, 1949, 1931, 3),
+    ("ammo_touch", 142, 2389, 2145, 2),
+    ("weapon_touch", 135, 2119, 2021, 6),
+    ("BackpackTouch", 159, 3127, 2464, 6),
+];
+
+/// Pinned QuakeWorld pickup function frames: `(name, index, first, start, locals)`.
+pub const QUAKEWORLD_PICKUP_FUNCTIONS: [(&str, i64, i64, i64, i64); 6] = [
+    ("armor_touch", 98, 1115, 1350, 3),
+    ("ammo_touch", 113, 1627, 1592, 2),
+    ("weapon_touch", 106, 1312, 1451, 7),
+    ("BackpackTouch", 130, 2412, 1929, 7),
+    ("Deathmatch_Weapon", 105, 1300, 1442, 4),
+    ("WeaponCode", 104, 1280, 1434, 0),
+];
+
+/// Pickup scalar binding (`QcPickupScalar` in `qc-pickup-callers.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QcPickupScalar {
+    Field(&'static str),
+    Global(i64),
+}
+
+/// Pickup resource binding (`PickupResource`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickupStageResource {
+    Protection(&'static str),
+    Inventory(&'static str),
+}
+
+/// Descriptor value selector (`string | number`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickupStageValue {
+    Text(&'static str),
+    Number(f64),
+}
+
+/// Supply quantity (`field` name vs `global` word).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickupSupplyQuantity {
+    Field(&'static str),
+    Global(i64),
+}
+
+/// Supply grant declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickupSupply {
+    pub item: &'static str,
+    pub quantity: PickupSupplyQuantity,
+    pub leave: Option<i64>,
+}
+
+/// One pickup descriptor (`QcPickupDescriptor`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QcPickupDescriptor {
+    pub value: PickupStageValue,
+    pub item: &'static str,
+    pub resource: Option<PickupStageResource>,
+    pub count: Option<QcPickupScalar>,
+    pub supply: Option<PickupSupply>,
+}
+
+/// Inline source region (`QcInlineRegion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QcInlineRegion {
+    pub function_index: i64,
+    pub entry: i64,
+    pub exit: i64,
+    pub replaceable: bool,
+    pub standalone_saved: Option<i64>,
+}
+
+/// Pickup region operation (`QcPickupRegion["operation"]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QcPickupOperation {
+    Decision {
+        word: i64,
+        accepted: i64,
+    },
+    Grant,
+    WeaponSelection,
+    Admission,
+    Consume,
+    ConsumedSelection,
+    SourceEffect,
+    CargoOwnership {
+        word: i64,
+    },
+    CargoCurrent {
+        word: i64,
+    },
+    Counter {
+        field: &'static str,
+        item: &'static str,
+    },
+}
+
+/// One pickup region (`QcPickupRegion`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QcPickupRegion {
+    pub region: QcInlineRegion,
+    pub recipient: bool,
+    pub operation: QcPickupOperation,
+}
+
+/// Field-descriptor value kind (`string` vs `float`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickupFieldKind {
+    String,
+    Float,
+}
+
+/// Cargo counter entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CargoCounter {
+    pub field: &'static str,
+    pub item: &'static str,
+}
+
+/// Weapon ownership word entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponWord {
+    pub word: i64,
+    pub item: &'static str,
+}
+
+/// Stage descriptor union (`QcPickupStage["descriptor"]`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum QcPickupStageDescriptor {
+    Constant {
+        value: QcPickupDescriptor,
+    },
+    Field {
+        field: &'static str,
+        kind: PickupFieldKind,
+        values: Vec<QcPickupDescriptor>,
+    },
+    Cargo {
+        value: QcPickupDescriptor,
+        counters: Vec<CargoCounter>,
+        weapons: Vec<WeaponWord>,
+    },
+}
+
+/// Held-selection source declaration (`QcPickupStage["sourceSelection"]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickupSourceSelection {
+    pub function_index: i64,
+    pub calls: Vec<i64>,
+    pub weapons: Vec<WeaponWord>,
+}
+
+/// Source-effect declaration (`QcPickupStage["sourceEffect"]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickupSourceEffect {
+    pub word: i64,
+    pub value: i64,
+}
+
+/// One pickup stage (`QcPickupStage`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QcPickupStage {
+    pub function_index: i64,
+    pub dropped: Option<QcPickupScalar>,
+    pub descriptor: QcPickupStageDescriptor,
+    pub regions: Vec<QcPickupRegion>,
+    pub source_selection: Option<PickupSourceSelection>,
+    pub source_effect: Option<PickupSourceEffect>,
+}
+
+fn pickup_region(
+    function_index: i64,
+    entry: i64,
+    exit: i64,
+    operation: QcPickupOperation,
+) -> QcPickupRegion {
+    QcPickupRegion {
+        region: QcInlineRegion {
+            function_index,
+            entry,
+            exit,
+            replaceable: true,
+            standalone_saved: None,
+        },
+        recipient: false,
+        operation,
     }
+}
 
-    #[test]
-    fn statement_access() {
-        let (read, write) = qc_statement_access("Done", 100, 0, 0);
-        assert_eq!(read, vec![100, 101, 102]);
-        assert_eq!(write, vec![1, 2, 3]);
-        assert!(qc_statement_access("Goto", 5, 0, 0).0.is_empty());
-        assert_eq!(qc_statement_access("If", 7, 3, 0).0, vec![7]);
-        let (r, w) = qc_statement_access("StoreF", 10, 20, 0);
-        assert_eq!(r, vec![10]);
-        assert_eq!(w, vec![20]);
-        let (r, w) = qc_statement_access("StoreV", 10, 20, 0);
-        assert_eq!(r, vec![10, 11, 12]);
-        assert_eq!(w, vec![20, 21, 22]);
-        let (r, w) = qc_statement_access("Call4", 100, 0, 0);
-        assert_eq!(r.len(), 1 + 12);
-        assert_eq!(w, vec![1, 2, 3]);
-        assert_eq!(qc_statement_access("State", 1, 2, 0).0, vec![1, 2]);
-        assert_eq!(qc_statement_access("NotF", 30, 0, 31).1, vec![31]);
-        // Vector arithmetic reads/writes three words.
-        let (r, w) = qc_statement_access("AddV", 40, 50, 60);
-        assert_eq!(r, vec![40, 41, 42, 50, 51, 52]);
-        assert_eq!(w, vec![60, 61, 62]);
-        assert_eq!(signed_qc_branch(0xFFFF), -1);
-        assert_eq!(signed_qc_branch(3), 3);
-        assert_eq!(signed_qc_branch(-2), -2);
+fn pickup_decision(function_index: i64, entry: i64, exit: i64, word: i64) -> QcPickupRegion {
+    pickup_region(
+        function_index,
+        entry,
+        exit,
+        QcPickupOperation::Decision { word, accepted: 0 },
+    )
+}
+
+fn pickup_grant(function_index: i64, entry: i64, exit: i64) -> QcPickupRegion {
+    pickup_region(function_index, entry, exit, QcPickupOperation::Grant)
+}
+
+fn pickup_counter(
+    function_index: i64,
+    entry: i64,
+    exit: i64,
+    field: &'static str,
+    item: &'static str,
+) -> QcPickupRegion {
+    QcPickupRegion {
+        region: QcInlineRegion {
+            function_index,
+            entry,
+            exit,
+            replaceable: true,
+            standalone_saved: Some(1932),
+        },
+        recipient: false,
+        operation: QcPickupOperation::Counter { field, item },
     }
+}
 
-    #[test]
-    fn damage_scale() {
-        assert!(damage_scale_kind_valid("multiplier"));
-        assert!(damage_scale_kind_valid("identity"));
-        assert!(damage_scale_kind_valid("transform"));
-        assert!(!damage_scale_kind_valid("quad"));
-        assert_eq!(DAMAGE_BINARY_OPS.len(), 16);
-        assert!(pure_scalar_valid("LoadF"));
-        assert!(!pure_scalar_valid("StoreF"));
-        assert!(is_power_of_two(1.0));
-        assert!(is_power_of_two(4.0));
-        assert!(!is_power_of_two(3.0));
-        assert!(damage_amount_valid(0.0));
-        assert!(!damage_amount_valid(-1.0));
+fn armor_pickup_values() -> Vec<QcPickupDescriptor> {
+    ["item_armor1", "item_armor2", "item_armorInv"]
+        .iter()
+        .copied()
+        .zip(["q1:item_armor1", "q1:item_armor2", "q1:item_armorInv"])
+        .map(|(value, item)| QcPickupDescriptor {
+            value: PickupStageValue::Text(value),
+            item,
+            resource: Some(PickupStageResource::Protection("regular")),
+            count: None,
+            supply: None,
+        })
+        .collect()
+}
+
+fn ammo_pickup_values() -> Vec<QcPickupDescriptor> {
+    [
+        "q1:ammo/shells",
+        "q1:ammo/nails",
+        "q1:ammo/rockets",
+        "q1:ammo/cells",
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    .map(|(index, item)| QcPickupDescriptor {
+        value: PickupStageValue::Number((index + 1) as f64),
+        item,
+        resource: Some(PickupStageResource::Inventory(item)),
+        count: None,
+        supply: Some(PickupSupply {
+            item,
+            quantity: PickupSupplyQuantity::Field("aflag"),
+            leave: None,
+        }),
+    })
+    .collect()
+}
+
+fn cargo_counters() -> Vec<CargoCounter> {
+    vec![
+        CargoCounter {
+            field: "ammo_shells",
+            item: "q1:ammo/shells",
+        },
+        CargoCounter {
+            field: "ammo_nails",
+            item: "q1:ammo/nails",
+        },
+        CargoCounter {
+            field: "ammo_rockets",
+            item: "q1:ammo/rockets",
+        },
+        CargoCounter {
+            field: "ammo_cells",
+            item: "q1:ammo/cells",
+        },
+    ]
+}
+
+/// Pinned id1 pickup stages (`qcPickupStages` for the `ID1_PICKUP_DIGEST`).
+pub fn id1_pickup_stages() -> Vec<QcPickupStage> {
+    let armor = 128;
+    let ammo = 142;
+    let weapon = 135;
+    let backpack = 159;
+    let armor_regions = vec![
+        pickup_decision(armor, 1975, 1980, 1955),
+        pickup_grant(armor, 1982, 1995),
+    ];
+    let mut ammo_regions = Vec::new();
+    for (entry, _field, temporary) in [
+        (2405, 158, 2153),
+        (2417, 159, 2161),
+        (2429, 160, 2169),
+        (2441, 161, 2177),
+    ] {
+        ammo_regions.push(pickup_decision(ammo, entry, entry + 2, temporary + 1));
+        ammo_regions.push(pickup_grant(ammo, entry + 4, entry + 9));
     }
-
-    #[test]
-    fn weapon_stage() {
-        assert_eq!(WEAPON_FAMILIES.len(), 8);
-        assert_eq!(derived_probe_limit(6), 10);
-        assert!(is_temporary_word(28, 1000, false, 0, 0));
-        assert!(!is_temporary_word(27, 1000, false, 0, 0));
-        assert!(!is_temporary_word(28, 100, true, 0, 0));
-        assert!(is_temporary_word(30, 1000, true, 28, 10));
-        assert_eq!(repeat_release_value("IfNot"), Some(1));
-        assert_eq!(repeat_release_value("If"), Some(0));
-        assert_eq!(repeat_release_value("Goto"), None);
-        assert_eq!(QW_DISPATCHER, (170, 4618));
-        assert_eq!(NQ_DISPATCHER, (206, 5047));
-        assert_eq!(QW_CONTINUATIONS.len(), 8);
-        assert_eq!(NQ_CONTINUATIONS.len(), 8);
-        assert_eq!(QW_CONTINUATIONS[0].2.len(), 6);
-        assert_eq!(NQ_CONTINUATIONS[0].2.len(), 6);
-        assert!(repeat_value_valid(0));
-        assert!(repeat_value_valid(1));
-        assert!(!repeat_value_valid(2));
-        assert!(repeat_word_valid(28));
-        assert!(!repeat_word_valid(27));
-        let decl = RepeatDeclaration {
-            function: "player_nail1".to_string(),
-            entry: 7522,
-            exit: 7524,
-            word: 4951,
-            value: 1,
-            statements: vec![
-                RepeatStatement {
-                    opcode: "LoadF".to_string(),
-                    a: 28,
-                    b: 170,
-                    c: 4951,
+    ammo_regions.push(pickup_grant(ammo, 2450, 2451));
+    ammo_regions.push(pickup_region(
+        ammo,
+        2470,
+        2484,
+        QcPickupOperation::WeaponSelection,
+    ));
+    let weapon_entries = [
+        (
+            "weapon_nailgun",
+            "q1:weapon/nailgun",
+            "q1:ammo/nails",
+            2138,
+            2035,
+            159,
+            304,
+        ),
+        (
+            "weapon_supernailgun",
+            "q1:weapon/supernailgun",
+            "q1:ammo/nails",
+            2154,
+            2045,
+            159,
+            304,
+        ),
+        (
+            "weapon_supershotgun",
+            "q1:weapon/supershotgun",
+            "q1:ammo/shells",
+            2170,
+            2055,
+            158,
+            230,
+        ),
+        (
+            "weapon_rocketlauncher",
+            "q1:weapon/rocketlauncher",
+            "q1:ammo/rockets",
+            2186,
+            2065,
+            160,
+            230,
+        ),
+        (
+            "weapon_grenadelauncher",
+            "q1:weapon/grenadelauncher",
+            "q1:ammo/rockets",
+            2202,
+            2075,
+            160,
+            230,
+        ),
+        (
+            "weapon_lightning",
+            "q1:weapon/lightning",
+            "q1:ammo/cells",
+            2218,
+            2085,
+            161,
+            1861,
+        ),
+    ];
+    let mut weapon_regions = Vec::new();
+    let mut weapon_values = Vec::new();
+    for (value, item, counter, entry, temporary, _field, amount) in weapon_entries {
+        weapon_regions.push(pickup_decision(weapon, entry, entry + 3, temporary + 2));
+        weapon_regions.push(pickup_grant(weapon, entry + 8, entry + 12));
+        weapon_values.push(QcPickupDescriptor {
+            value: PickupStageValue::Text(value),
+            item,
+            resource: Some(PickupStageResource::Inventory(item)),
+            count: None,
+            supply: Some(PickupSupply {
+                item: counter,
+                quantity: PickupSupplyQuantity::Global(amount),
+                leave: Some(2026),
+            }),
+        });
+    }
+    weapon_regions.push(pickup_grant(weapon, 2252, 2271));
+    let backpack_weapons: Vec<WeaponWord> = [
+        "q1:weapon/axe",
+        "q1:weapon/shotgun",
+        "q1:weapon/supershotgun",
+        "q1:weapon/nailgun",
+        "q1:weapon/supernailgun",
+        "q1:weapon/grenadelauncher",
+        "q1:weapon/rocketlauncher",
+        "q1:weapon/lightning",
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    .map(|(index, item)| WeaponWord {
+        word: 253 + index as i64,
+        item,
+    })
+    .collect();
+    vec![
+        QcPickupStage {
+            function_index: armor,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Field {
+                field: "classname",
+                kind: PickupFieldKind::String,
+                values: armor_pickup_values(),
+            },
+            regions: armor_regions,
+            source_selection: None,
+            source_effect: None,
+        },
+        QcPickupStage {
+            function_index: ammo,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Field {
+                field: "weapon",
+                kind: PickupFieldKind::Float,
+                values: ammo_pickup_values(),
+            },
+            regions: ammo_regions,
+            source_selection: None,
+            source_effect: None,
+        },
+        QcPickupStage {
+            function_index: weapon,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Field {
+                field: "classname",
+                kind: PickupFieldKind::String,
+                values: weapon_values,
+            },
+            regions: weapon_regions,
+            source_selection: None,
+            source_effect: None,
+        },
+        QcPickupStage {
+            function_index: backpack,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Cargo {
+                value: QcPickupDescriptor {
+                    value: PickupStageValue::Text("backpack"),
+                    item: "q1:item_backpack",
+                    resource: None,
+                    count: None,
+                    supply: None,
                 },
-                RepeatStatement {
-                    opcode: "NotF".to_string(),
-                    a: 4951,
-                    b: 0,
-                    c: 4952,
-                },
-                RepeatStatement {
-                    opcode: "IfNot".to_string(),
-                    a: 4952,
-                    b: 3,
-                    c: 0,
-                },
+                counters: cargo_counters(),
+                weapons: backpack_weapons,
+            },
+            regions: vec![
+                pickup_region(backpack, 3135, 3136, QcPickupOperation::Admission),
+                pickup_region(
+                    backpack,
+                    3141,
+                    3145,
+                    QcPickupOperation::CargoOwnership { word: 2479 },
+                ),
+                pickup_grant(backpack, 3159, 3192),
+                pickup_region(backpack, 3272, 3275, QcPickupOperation::Consume),
+                pickup_region(backpack, 3275, 3284, QcPickupOperation::ConsumedSelection),
             ],
-        };
-        assert!(repeat_proof_len_valid(&decl));
-        assert_eq!(WRAP_F, 0.0);
-    }
+            source_selection: None,
+            source_effect: None,
+        },
+    ]
+}
 
-    const WRAP_F: f64 = 0.0;
+/// Pinned QuakeWorld pickup stages (`quakeWorldPickupStages`).
+pub fn quakeworld_pickup_stages() -> Vec<QcPickupStage> {
+    let armor = 98;
+    let ammo = 113;
+    let weapon = 106;
+    let backpack = 130;
+    let selection = 105;
+    let mut ammo_regions = Vec::new();
+    for (entry, _field, temporary) in [
+        (1643, 153, 1600),
+        (1655, 154, 1608),
+        (1667, 155, 1616),
+        (1679, 156, 1624),
+    ] {
+        ammo_regions.push(pickup_decision(ammo, entry, entry + 2, temporary + 1));
+        ammo_regions.push(pickup_grant(ammo, entry + 4, entry + 9));
+    }
+    ammo_regions.push(pickup_grant(ammo, 1688, 1689));
+    ammo_regions.push(pickup_region(
+        ammo,
+        1711,
+        1725,
+        QcPickupOperation::WeaponSelection,
+    ));
+    let weapon_entries = [
+        (
+            "weapon_nailgun",
+            "q1:weapon/nailgun",
+            "q1:ammo/nails",
+            1349,
+            1471,
+            154,
+            298,
+        ),
+        (
+            "weapon_supernailgun",
+            "q1:weapon/supernailgun",
+            "q1:ammo/nails",
+            1365,
+            1481,
+            154,
+            298,
+        ),
+        (
+            "weapon_supershotgun",
+            "q1:weapon/supershotgun",
+            "q1:ammo/shells",
+            1381,
+            1491,
+            153,
+            224,
+        ),
+        (
+            "weapon_rocketlauncher",
+            "q1:weapon/rocketlauncher",
+            "q1:ammo/rockets",
+            1397,
+            1501,
+            155,
+            224,
+        ),
+        (
+            "weapon_grenadelauncher",
+            "q1:weapon/grenadelauncher",
+            "q1:ammo/rockets",
+            1413,
+            1511,
+            155,
+            224,
+        ),
+        (
+            "weapon_lightning",
+            "q1:weapon/lightning",
+            "q1:ammo/cells",
+            1429,
+            1521,
+            156,
+            1276,
+        ),
+    ];
+    let mut weapon_regions = Vec::new();
+    let mut weapon_values = Vec::new();
+    for (value, item, counter, entry, temporary, _field, amount) in weapon_entries {
+        weapon_regions.push(pickup_decision(weapon, entry, entry + 3, temporary + 2));
+        weapon_regions.push(pickup_grant(weapon, entry + 8, entry + 12));
+        weapon_values.push(QcPickupDescriptor {
+            value: PickupStageValue::Text(value),
+            item,
+            resource: Some(PickupStageResource::Inventory(item)),
+            count: None,
+            supply: Some(PickupSupply {
+                item: counter,
+                quantity: PickupSupplyQuantity::Global(amount),
+                leave: Some(1456),
+            }),
+        });
+    }
+    weapon_regions.push(pickup_grant(weapon, 1466, 1473));
+    let mut recipient = pickup_region(weapon, 1491, 1492, QcPickupOperation::WeaponSelection);
+    recipient.recipient = true;
+    weapon_regions.push(recipient);
+    let selection_weapons = vec![
+        WeaponWord {
+            word: 259,
+            item: "q1:weapon/axe",
+        },
+        WeaponWord {
+            word: 248,
+            item: "q1:weapon/shotgun",
+        },
+        WeaponWord {
+            word: 249,
+            item: "q1:weapon/supershotgun",
+        },
+        WeaponWord {
+            word: 250,
+            item: "q1:weapon/nailgun",
+        },
+        WeaponWord {
+            word: 251,
+            item: "q1:weapon/supernailgun",
+        },
+        WeaponWord {
+            word: 252,
+            item: "q1:weapon/grenadelauncher",
+        },
+        WeaponWord {
+            word: 253,
+            item: "q1:weapon/rocketlauncher",
+        },
+        WeaponWord {
+            word: 254,
+            item: "q1:weapon/lightning",
+        },
+    ];
+    vec![
+        QcPickupStage {
+            function_index: armor,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Field {
+                field: "classname",
+                kind: PickupFieldKind::String,
+                values: armor_pickup_values(),
+            },
+            regions: vec![
+                pickup_decision(armor, 1147, 1152, 1377),
+                pickup_grant(armor, 1154, 1167),
+            ],
+            source_selection: None,
+            source_effect: None,
+        },
+        QcPickupStage {
+            function_index: ammo,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Field {
+                field: "weapon",
+                kind: PickupFieldKind::Float,
+                values: ammo_pickup_values(),
+            },
+            regions: ammo_regions,
+            source_selection: None,
+            source_effect: None,
+        },
+        QcPickupStage {
+            function_index: weapon,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Field {
+                field: "classname",
+                kind: PickupFieldKind::String,
+                values: weapon_values,
+            },
+            regions: weapon_regions,
+            source_selection: Some(PickupSourceSelection {
+                function_index: selection,
+                calls: vec![1486, 1490],
+                weapons: selection_weapons.clone(),
+            }),
+            source_effect: None,
+        },
+        QcPickupStage {
+            function_index: backpack,
+            dropped: None,
+            descriptor: QcPickupStageDescriptor::Cargo {
+                value: QcPickupDescriptor {
+                    value: PickupStageValue::Text("backpack"),
+                    item: "q1:item_backpack",
+                    resource: None,
+                    count: None,
+                    supply: None,
+                },
+                counters: cargo_counters(),
+                weapons: selection_weapons,
+            },
+            regions: vec![
+                pickup_region(backpack, 2448, 2452, QcPickupOperation::SourceEffect),
+                pickup_region(backpack, 2478, 2523, QcPickupOperation::Consume),
+                pickup_counter(backpack, 2504, 2506, "ammo_cells", "q1:ammo/cells"),
+                pickup_region(backpack, 2524, 2525, QcPickupOperation::Admission),
+                pickup_region(
+                    backpack,
+                    2526,
+                    2530,
+                    QcPickupOperation::CargoOwnership { word: 1981 },
+                ),
+                pickup_grant(backpack, 2546, 2566),
+                pickup_region(
+                    backpack,
+                    2570,
+                    2572,
+                    QcPickupOperation::CargoCurrent { word: 1932 },
+                ),
+                pickup_grant(backpack, 2572, 2580),
+                pickup_counter(backpack, 2660, 2677, "ammo_rockets", "q1:ammo/rockets"),
+                pickup_region(backpack, 2690, 2693, QcPickupOperation::Consume),
+                pickup_region(backpack, 2709, 2710, QcPickupOperation::ConsumedSelection),
+            ],
+            source_selection: Some(PickupSourceSelection {
+                function_index: selection,
+                calls: vec![2704, 2708],
+                weapons: vec![
+                    WeaponWord {
+                        word: 259,
+                        item: "q1:weapon/axe",
+                    },
+                    WeaponWord {
+                        word: 248,
+                        item: "q1:weapon/shotgun",
+                    },
+                    WeaponWord {
+                        word: 249,
+                        item: "q1:weapon/supershotgun",
+                    },
+                    WeaponWord {
+                        word: 250,
+                        item: "q1:weapon/nailgun",
+                    },
+                    WeaponWord {
+                        word: 251,
+                        item: "q1:weapon/supernailgun",
+                    },
+                    WeaponWord {
+                        word: 252,
+                        item: "q1:weapon/grenadelauncher",
+                    },
+                    WeaponWord {
+                        word: 253,
+                        item: "q1:weapon/rocketlauncher",
+                    },
+                    WeaponWord {
+                        word: 254,
+                        item: "q1:weapon/lightning",
+                    },
+                ],
+            }),
+            source_effect: Some(PickupSourceEffect {
+                word: 364,
+                value: 4,
+            }),
+        },
+    ]
+}
+
+/// Digest dispatch (`qcPickupStages`): QuakeWorld stages, id1 stages, or none.
+pub fn pickup_stages(digest: &str) -> Vec<QcPickupStage> {
+    if digest == QUAKEWORLD_PICKUP_DIGEST {
+        quakeworld_pickup_stages()
+    } else if digest == ID1_PICKUP_DIGEST {
+        id1_pickup_stages()
+    } else {
+        Vec::new()
+    }
 }

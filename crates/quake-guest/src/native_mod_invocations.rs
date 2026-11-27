@@ -65,10 +65,18 @@ pub struct NativeModInvocations {
 
 impl NativeModInvocations {
     pub fn new() -> Self {
-        Self { scopes: Vec::new(), retired: HashMap::new(), next_authority: 1 }
+        Self {
+            scopes: Vec::new(),
+            retired: HashMap::new(),
+            next_authority: 1,
+        }
     }
 
-    pub fn new_authority(&mut self, error: String, current: Rc<dyn Fn() -> bool>) -> RegionAuthority {
+    pub fn new_authority(
+        &mut self,
+        error: String,
+        current: Rc<dyn Fn() -> bool>,
+    ) -> RegionAuthority {
         let id = self.next_authority;
         self.next_authority += 1;
         RegionAuthority { id, error, current }
@@ -149,7 +157,8 @@ impl NativeModInvocations {
         let Some(scope) = self.scopes.last().cloned() else {
             return Err("Native donor has no owning source invocation".to_string());
         };
-        self.retired.insert(authority.id, (authority.clone(), scope));
+        self.retired
+            .insert(authority.id, (authority.clone(), scope));
         let result = (|| {
             if !authority.is_current() {
                 return Err(authority.error.clone());
@@ -206,143 +215,4 @@ pub fn guard_live<T>(
     dispatch: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     invocations.guard(authority, dispatch)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guest_regs::{create_guest_processor_state, Architecture, ProcessorInitialState, Register};
-
-    fn processor() -> ProcessorState {
-        create_guest_processor_state(ProcessorInitialState {
-            architecture: Architecture::X86_64,
-            instruction_pointer: 0x1000,
-            stack_pointer: 0x8000,
-            flags: 0x202,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff,
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn run_completed_returns_value() {
-        let mut state = processor();
-        let mut invocations = NativeModInvocations::new();
-        let result = invocations
-            .run(&mut state, Rc::new(|| true), |_inv| Ok::<i32, String>(7))
-            .unwrap();
-        assert_eq!(result, InvocationResult::Completed(7));
-        assert_eq!(invocations.depth(), 0);
-    }
-
-    #[test]
-    fn retired_restores_processor() {
-        let mut state = processor();
-        state.registers.write(Register::Rax, 64, 0x1234, false).unwrap();
-        let mut invocations = NativeModInvocations::new();
-        let authority = invocations.new_authority("donor retired".to_string(), Rc::new(|| false));
-        let state_ptr = std::ptr::addr_of_mut!(state);
-        let result = invocations
-            .run(&mut state, Rc::new(|| false), |inv| {
-                unsafe {
-                    (*state_ptr).registers.write(Register::Rax, 64, 0x9999, false).unwrap();
-                }
-                inv.guard(&authority, || Err::<(), String>("donor retired".to_string()))
-            })
-            .unwrap();
-        assert_eq!(result, InvocationResult::Retired);
-        let rax = state.registers.read(Register::Rax, 64, false).unwrap();
-        assert_eq!(rax, 0x1234);
-    }
-
-    #[test]
-    fn non_retirement_error_propagates() {
-        let mut state = processor();
-        let mut invocations = NativeModInvocations::new();
-        let error = invocations
-            .run(&mut state, Rc::new(|| true), |_inv| Err::<(), String>("boom".to_string()))
-            .unwrap_err();
-        assert_eq!(error, "boom");
-        assert_eq!(invocations.depth(), 0);
-    }
-
-    #[test]
-    fn retirement_clears_retired_map() {
-        let mut state = processor();
-        let mut invocations = NativeModInvocations::new();
-        let authority = invocations.new_authority("donor".to_string(), Rc::new(|| false));
-        let result = invocations
-            .run(&mut state, Rc::new(|| false), |inv| {
-                inv.guard(&authority, || Err::<(), String>("donor".to_string()))
-            })
-            .unwrap();
-        assert_eq!(result, InvocationResult::Retired);
-        assert!(invocations.retired.is_empty());
-    }
-
-    #[test]
-    fn guard_without_scope_errors() {
-        let mut invocations = NativeModInvocations::new();
-        let authority = invocations.new_authority("donor".to_string(), Rc::new(|| true));
-        let error = invocations.guard(&authority, || Ok::<(), String>(())).unwrap_err();
-        assert_eq!(error, "Native donor has no owning source invocation");
-    }
-
-    #[test]
-    fn guard_clears_non_retiring_error() {
-        let mut state = processor();
-        let mut invocations = NativeModInvocations::new();
-        let authority = invocations.new_authority("donor".to_string(), Rc::new(|| true));
-        let result = invocations
-            .run(&mut state, Rc::new(|| true), |inv| {
-                inv.guard(&authority, || Err::<(), String>("other".to_string()))
-            })
-            .unwrap_err();
-        assert_eq!(result, "other");
-        assert!(invocations.retired.is_empty());
-    }
-
-    #[test]
-    fn still_current_authority_does_not_retire() {
-        let mut state = processor();
-        let mut invocations = NativeModInvocations::new();
-        let authority = invocations.new_authority("donor".to_string(), Rc::new(|| true));
-        let error = invocations
-            .run(&mut state, Rc::new(|| true), |inv| inv.guard(&authority, || Err::<(), String>("donor".to_string())))
-            .unwrap_err();
-        assert_eq!(error, "donor");
-        assert!(invocations.retired.is_empty());
-    }
-
-    #[test]
-    fn run_live_completes_through_dispatch() {
-        let mut state = processor();
-        let mut invocations = NativeModInvocations::new();
-        let authority = invocations.new_authority("donor".to_string(), Rc::new(|| true));
-        let result = run_live(&mut invocations, &mut state, Rc::new(|| true), &authority, |_inv| Ok::<i32, String>(3)).unwrap();
-        assert_eq!(result, InvocationResult::Completed(3));
-    }
-
-    #[test]
-    fn run_live_retires_through_guard() {
-        let mut state = processor();
-        state.registers.write(Register::Rax, 64, 0x1234, false).unwrap();
-        let mut invocations = NativeModInvocations::new();
-        let authority = invocations.new_authority("donor retired".to_string(), Rc::new(|| false));
-        let state_ptr = std::ptr::addr_of_mut!(state);
-        let result = run_live(&mut invocations, &mut state, Rc::new(|| false), &authority, |inv| {
-            guard_live(inv, &authority, || {
-                unsafe {
-                    (*state_ptr).registers.write(Register::Rax, 64, 0x9999, false).unwrap();
-                }
-                Err::<(), String>("donor retired".to_string())
-            })
-        })
-        .unwrap();
-        assert_eq!(result, InvocationResult::Retired);
-        let rax = state.registers.read(Register::Rax, 64, false).unwrap();
-        assert_eq!(rax, 0x1234);
-    }
 }

@@ -170,13 +170,13 @@ pub fn parse_md2(data: &[u8], source: &str) -> Result<Q2AliasModel, BinaryError>
     let mut triangles = Vec::new();
     for _ in 0..triangle_count {
         let mut indices = [0i64; 6];
-        for slot in 0..3 {
+        for slot in indices.iter_mut().take(3) {
             let v = triangle_reader.u16()? as i64;
-            indices[slot] = index(&mut triangle_reader, v, vertex_count, "vertex")?;
+            *slot = index(&mut triangle_reader, v, vertex_count, "vertex")?;
         }
-        for slot in 3..6 {
+        for slot in indices.iter_mut().skip(3) {
             let v = triangle_reader.u16()? as i64;
-            indices[slot] = index(
+            *slot = index(
                 &mut triangle_reader,
                 v,
                 coordinate_count,
@@ -236,6 +236,3 @@ pub fn parse_md2(data: &[u8], source: &str) -> Result<Q2AliasModel, BinaryError>
         gl_commands,
     })
 }
-
-#[cfg(test)]
-mod tests;

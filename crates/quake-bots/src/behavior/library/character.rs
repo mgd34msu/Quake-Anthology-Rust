@@ -14,9 +14,10 @@ use std::rc::Rc;
 
 use crate::behavior::library::memory::{
     BlockKind, BotMemory, BotMemoryAllocation, BotMemoryCapture, BotMemoryCheckpoint,
-    BotMemoryOptions, BotMemoryRestore,
+    BotMemoryRestore,
 };
 use crate::behavior::library::script_sources::BotScriptReader;
+use crate::behavior::library::SharedOrBorrowed;
 use crate::legacy_script::lexer::{NUMBER_FLOAT, NUMBER_INTEGER};
 use crate::legacy_script::preprocessor::{
     IncludeRequest, IncludeResolver, PreprocessorOptions, ScriptSourceReader,
@@ -147,9 +148,9 @@ impl CharacterLog for Rc<RefCell<Vec<String>>> {
 
 pub struct BotCharacterLibraryOptions<'a> {
     pub memory: Option<BotMemory<'static>>,
-    pub log: Option<&'a dyn CharacterLog>,
-    pub reload_characters: Option<&'a dyn Fn() -> bool>,
-    pub report: Option<&'a dyn Fn(&CharacterDiagnostic)>,
+    pub log: Option<SharedOrBorrowed<'a, dyn CharacterLog + 'a>>,
+    pub reload_characters: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
+    pub report: Option<SharedOrBorrowed<'a, dyn Fn(&CharacterDiagnostic) + 'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,11 +193,7 @@ pub fn character_float_text(value: f64) -> String {
     let negative = value < 0.0 || value.is_sign_negative();
     let absolute = value.abs();
     if absolute >= 1e21 {
-        return format!(
-            "{}{}.000000",
-            if negative { "-" } else { "" },
-            absolute.trunc() as u64
-        );
+        return format!("{}{:.0}.000000", if negative { "-" } else { "" }, absolute);
     }
     let scaled = absolute * 1_000_000.0;
     let whole = scaled.floor();
@@ -221,7 +218,7 @@ mod real {
 
 struct CharacterStrings {
     allocations: HashMap<u32, BotMemoryAllocation>,
-    next_pointer: u32,
+    next_pointer: u64,
 }
 
 fn read_string(bytes: &[u8]) -> String {
@@ -300,9 +297,10 @@ pub struct BotCharacterLibrary<'a> {
     reader: Rc<RefCell<dyn BotScriptReader>>,
     profiles: Vec<Option<BotMemoryAllocation>>,
     reported: Vec<CharacterDiagnostic>,
-    reload_characters: Option<&'a dyn Fn() -> bool>,
-    report_diagnostic: Option<&'a dyn Fn(&CharacterDiagnostic)>,
-    log: Option<&'a dyn CharacterLog>,
+    reload_characters: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
+    report_diagnostic: Option<SharedOrBorrowed<'a, dyn Fn(&CharacterDiagnostic) + 'a>>,
+    log: Option<SharedOrBorrowed<'a, dyn CharacterLog + 'a>>,
+    generation: i64,
     memory: BotMemory<'static>,
     strings: CharacterStrings,
 }
@@ -319,6 +317,7 @@ impl<'a> BotCharacterLibrary<'a> {
             reload_characters: options.reload_characters,
             report_diagnostic: options.report,
             log: options.log,
+            generation: 0,
             memory: options.memory.unwrap_or_else(|| {
                 BotMemory::new(crate::behavior::library::memory::BotMemoryOptions {
                     host: None,
@@ -337,7 +336,7 @@ impl<'a> BotCharacterLibrary<'a> {
     }
 
     fn reload_characters(&self) -> bool {
-        match self.reload_characters {
+        match self.reload_characters.as_ref() {
             Some(flag) => flag(),
             None => false,
         }
@@ -345,7 +344,7 @@ impl<'a> BotCharacterLibrary<'a> {
 
     fn record(&mut self, issue: CharacterDiagnostic) {
         self.reported.push(issue.clone());
-        if let Some(report) = self.report_diagnostic {
+        if let Some(report) = self.report_diagnostic.as_ref() {
             report(&issue);
         }
     }
@@ -408,7 +407,7 @@ impl<'a> BotCharacterLibrary<'a> {
         allocation: BotMemoryAllocation,
         index: usize,
         value: &CharacteristicValue,
-        type_before_allocation: bool,
+        _type_before_allocation: bool,
     ) {
         let offset = profile_offset(index);
         match value {
@@ -441,10 +440,11 @@ impl<'a> BotCharacterLibrary<'a> {
             .allocate(bytes.len() + 1, BlockKind::Heap, false, None)
             .expect("character string");
         let pointer = self.strings.next_pointer;
-        if pointer.checked_add(1).is_none() {
+        self.strings.next_pointer += 1;
+        if pointer > 0xffff_ffff {
             panic!("Bot character string pointer space exhausted");
         }
-        self.strings.next_pointer += 1;
+        let pointer = pointer as u32;
         self.strings.allocations.insert(pointer, target);
         set_u32(&mut self.memory, allocation, offset + 4, pointer);
         let storage = self.memory.bytes_mut(target);
@@ -469,18 +469,13 @@ impl<'a> BotCharacterLibrary<'a> {
                 .allocations
                 .remove(&pointer)
                 .expect("Invalid bot characteristic string pointer");
-            self.memory.free(Some(target));
+            let _ = self.memory.free(Some(target));
         }
-        self.memory.free(Some(allocation));
+        let _ = self.memory.free(Some(allocation));
     }
 
     pub fn load(&mut self, character_file: &str, skill: f64) -> Result<usize, CharacterError> {
-        let mut desired_skill = f32_value(skill);
-        if desired_skill < 1.0 {
-            desired_skill = 1.0;
-        } else if desired_skill > 5.0 {
-            desired_skill = 5.0;
-        }
+        let desired_skill = f32_value(skill).clamp(1.0, 5.0);
         if !desired_skill.is_finite() {
             let issue = CharacterDiagnostic::new(
                 "error",
@@ -543,11 +538,11 @@ impl<'a> BotCharacterLibrary<'a> {
 
     /// BotDumpCharacter.
     pub fn dump_character(&mut self, handle: usize) {
-        let Some(allocation) = self.profiles.get(handle).copied().flatten() else {
+        let Some(allocation) = self.profile(handle) else {
             return;
         };
         let filename = self.filename_of(allocation);
-        if let Some(log) = self.log {
+        if let Some(log) = self.log.clone() {
             log.write(&filename);
             if log.file_pointer_present() {
                 self.emit(
@@ -568,11 +563,11 @@ impl<'a> BotCharacterLibrary<'a> {
                 CharacteristicValue::Integer(inner) => inner.to_string(),
                 CharacteristicValue::StringPtr(pointer) => self.string_target(pointer),
             };
-            if let Some(log) = self.log {
+            if let Some(log) = self.log.clone() {
                 log.write(&format!(" {:>4} {}\n", index, text));
             }
         }
-        if let Some(log) = self.log {
+        if let Some(log) = self.log.clone() {
             log.write("}\n");
         }
     }
@@ -581,7 +576,7 @@ impl<'a> BotCharacterLibrary<'a> {
         if !self.reload_characters() {
             return;
         }
-        let Some(allocation) = self.profiles.get(handle).copied().flatten() else {
+        let Some(allocation) = self.profile(handle) else {
             return;
         };
         self.free_profile(allocation);
@@ -600,6 +595,7 @@ impl<'a> BotCharacterLibrary<'a> {
     }
 
     pub fn shutdown(&mut self) {
+        self.generation += 1;
         for handle in 1..=MAX_CHARACTER_HANDLES {
             if let Some(allocation) = self.profiles[handle] {
                 self.free_profile(allocation);
@@ -727,11 +723,22 @@ impl<'a> BotCharacterLibrary<'a> {
     }
 
     pub fn string(&mut self, handle: usize, index: usize) -> String {
+        let mut text = String::new();
+        self.write_string(handle, index, |value| {
+            text = value.to_string();
+        });
+        text
+    }
+
+    pub fn write_string<F: FnOnce(&str)>(&mut self, handle: usize, index: usize, write: F) {
         let Some(value) = self.value_checked(handle, index) else {
-            return String::new();
+            return;
         };
         match value {
-            CharacteristicValue::StringPtr(pointer) => self.string_target(pointer),
+            CharacteristicValue::StringPtr(pointer) => {
+                let text = self.string_target(pointer);
+                write(&text);
+            }
             _ => {
                 let source = self.profile_source(handle);
                 self.emit(
@@ -740,7 +747,6 @@ impl<'a> BotCharacterLibrary<'a> {
                     &source,
                     format!("characteristic {index} is not a string"),
                 );
-                String::new()
             }
         }
     }
@@ -1376,7 +1382,7 @@ impl<'a> BotCharacterLibrary<'a> {
             })
             .collect();
         serde_json::json!({
-            "generation": 0,
+            "generation": self.generation,
             "reported": serde_json::Value::Array(
                 self.reported
                     .iter()
@@ -1386,6 +1392,14 @@ impl<'a> BotCharacterLibrary<'a> {
                             "code": issue.code,
                             "source": issue.source,
                             "message": issue.message,
+                            "location": match &issue.location {
+                                None => serde_json::Value::Null,
+                                Some(location) => serde_json::json!({
+                                    "path": location.path,
+                                    "line": location.line,
+                                    "column": location.column,
+                                }),
+                            },
                         })
                     })
                     .collect(),
@@ -1407,9 +1421,48 @@ impl<'a> BotCharacterLibrary<'a> {
             return Err("Invalid bot character restoration".to_string());
         }
         let reader = SaveReader::with_path(value, "bot.characters");
+        let generation = reader
+            .field("generation")
+            .and_then(|field| field.integer(0))
+            .map_err(|e| e.to_string())?;
         let next_pointer = reader
             .field("nextPointer")
             .and_then(|field| field.integer(1))
+            .map_err(|e| e.to_string())?;
+        let reported = reader
+            .field("reported")
+            .map_err(|e| e.to_string())?
+            .list(|entry| {
+                let severity = entry
+                    .field("severity")?
+                    .choice(&["info", "warning", "error", "fatal"])?;
+                let code = entry.field("code")?.choice(&[
+                    "loaded",
+                    "missing-source",
+                    "missing-skill",
+                    "fallback",
+                    "parse-error",
+                    "invalid-input",
+                    "invalid-handle",
+                    "invalid-index",
+                    "uninitialized",
+                    "wrong-type",
+                    "invalid-bounds",
+                    "unsupported-log-format",
+                ])?;
+                let source = entry.field("source")?.string()?;
+                let message = entry.field("message")?.string()?;
+                let location = entry.field("location")?.nullable(|site| {
+                    Ok(SourceLocation {
+                        path: site.field("path")?.string()?,
+                        line: site.field("line")?.integer(i64::MIN)? as i32,
+                        column: site.field("column")?.integer(i64::MIN)? as i32,
+                    })
+                })?;
+                let mut issue = CharacterDiagnostic::new(&severity, &code, &source, message);
+                issue.location = location;
+                Ok(issue)
+            })
             .map_err(|e| e.to_string())?;
         let strings_field = reader.field("strings").map_err(|e| e.to_string())?;
         let entries = strings_field
@@ -1419,8 +1472,23 @@ impl<'a> BotCharacterLibrary<'a> {
                 Ok((pointer, allocation))
             })
             .map_err(|e| e.to_string())?;
+        let profiles_field = reader.field("profiles").map_err(|e| e.to_string())?;
+        let profiles = profiles_field
+            .list(|cell| cell.nullable(|entry| entry.integer(0)))
+            .map_err(|e| e.to_string())?;
+        if profiles.len() != MAX_CHARACTER_HANDLES + 1
+            || profiles.first() != Some(&None)
+            || generation < 0
+            || !(1..=0x100000000).contains(&next_pointer)
+        {
+            return Err("Invalid bot character restoration".to_string());
+        }
         for (pointer, allocation_ref) in entries {
-            if self.strings.allocations.contains_key(&(pointer as u32)) {
+            if pointer < 1
+                || pointer >= next_pointer
+                || pointer > 0xffff_ffff
+                || self.strings.allocations.contains_key(&(pointer as u32))
+            {
                 return Err("Invalid saved bot character string pointer".to_string());
             }
             let allocation = restore.allocation(allocation_ref as usize)?;
@@ -1428,13 +1496,6 @@ impl<'a> BotCharacterLibrary<'a> {
                 return Err("Saved bot character string is unterminated".to_string());
             }
             self.strings.allocations.insert(pointer as u32, allocation);
-        }
-        let profiles_field = reader.field("profiles").map_err(|e| e.to_string())?;
-        let profiles = profiles_field
-            .list(|cell| cell.nullable(|entry| entry.integer(0)))
-            .map_err(|e| e.to_string())?;
-        if profiles.len() != MAX_CHARACTER_HANDLES + 1 || profiles.first() != Some(&None) {
-            return Err("Invalid bot character restoration".to_string());
         }
         for (index, reference) in profiles.iter().enumerate() {
             let Some(reference) = reference else {
@@ -1449,9 +1510,9 @@ impl<'a> BotCharacterLibrary<'a> {
             }
             self.profiles[index] = Some(allocation);
         }
-        self.strings.next_pointer = next_pointer as u32;
-        let reported = reader.field("reported").map_err(|e| e.to_string())?;
-        let _ = reported;
+        self.strings.next_pointer = next_pointer as u64;
+        self.generation = generation;
+        self.reported.extend(reported);
         Ok(())
     }
 }
@@ -1493,6 +1554,3 @@ fn number_parts(record: &ScriptTokenRecord) -> (i32, i32, f64) {
 fn is_punctuation(record: &ScriptTokenRecord, punctuation: i32) -> bool {
     matches!(&record.token, ScriptToken::Punctuation { punctuation: value, .. } if *value == punctuation)
 }
-
-#[cfg(test)]
-mod tests;

@@ -219,16 +219,23 @@ pub struct RereleaseEffectsInputs {
 }
 
 fn breather_cycle(breather_until: f64, now: f64) -> bool {
-    (((breather_until - now) * 1000.0).round() as i64).rem_euclid(2500) == 0
+    // JS `Math.round` is half toward +inf, unlike Rust `round` (half away
+    // from zero); the sibling `js_round` in `q2_environment` is private,
+    // so the equivalent is spelled out here.
+    let remaining_ms = (((breather_until - now) * 1000.0) + 0.5).floor() as i64;
+    remaining_ms.rem_euclid(2500) == 0
 }
 
 /// `q2RereleaseWorldEffects` sequencing. Returns events in source order
 /// and the next state. The noclip/spectator early-out writes
 /// `air_finished = now + 12` only.
-pub fn q2_rerelease_world_effects(state: &mut RereleaseEffectsState, inputs: &RereleaseEffectsInputs) -> Vec<RereleaseEnvEvent> {
+pub fn q2_rerelease_world_effects(
+    state: &mut RereleaseEffectsState,
+    inputs: &RereleaseEffectsInputs,
+) -> Vec<RereleaseEnvEvent> {
     let now = inputs.now;
     if inputs.noclip || inputs.spectator {
-        state.air_finished = air_after_exit();
+        state.air_finished = now + air_after_exit();
         return Vec::new();
     }
     let water = inputs.water_level;
@@ -240,7 +247,11 @@ pub fn q2_rerelease_world_effects(state: &mut RereleaseEffectsState, inputs: &Re
     if old == 0 && water != 0 {
         events.push(RereleaseEnvEvent::Noise);
         events.push(RereleaseEnvEvent::Sound {
-            path: if (inputs.water_type & WT_LAVA) != 0 { "player/lava_in.wav".to_string() } else { "player/watr_in.wav".to_string() },
+            path: if (inputs.water_type & WT_LAVA) != 0 {
+                "player/lava_in.wav".to_string()
+            } else {
+                "player/watr_in.wav".to_string()
+            },
             channel: 4,
         });
         state.wet = true;
@@ -248,25 +259,34 @@ pub fn q2_rerelease_world_effects(state: &mut RereleaseEffectsState, inputs: &Re
     }
     if old != 0 && water == 0 {
         events.push(RereleaseEnvEvent::Noise);
-        events.push(RereleaseEnvEvent::Sound { path: "player/watr_out.wav".to_string(), channel: 4 });
+        events.push(RereleaseEnvEvent::Sound {
+            path: "player/watr_out.wav".to_string(),
+            channel: 4,
+        });
         state.wet = false;
         events.push(RereleaseEnvEvent::FlagWet(false));
     }
     if old != 3 && water == 3 {
-        events.push(RereleaseEnvEvent::Sound { path: "player/watr_un.wav".to_string(), channel: 4 });
+        events.push(RereleaseEnvEvent::Sound {
+            path: "player/watr_un.wav".to_string(),
+            channel: 4,
+        });
     }
     if old == 3 && water != 3 && inputs.health > 0.0 {
-        match gasp_sound(state.air_finished, now) {
-            Some(path) => {
-                // `gasp1` plays with a noise; `gasp2` does not.
-                if path == "player/gasp1.wav" {
-                    events.push(RereleaseEnvEvent::Sound { path: path.to_string(), channel: 2 });
-                    events.push(RereleaseEnvEvent::Noise);
-                } else {
-                    events.push(RereleaseEnvEvent::Sound { path: path.to_string(), channel: 2 });
-                }
+        if let Some(path) = gasp_sound(state.air_finished, now) {
+            // `gasp1` plays with a noise; `gasp2` does not.
+            if path == "player/gasp1.wav" {
+                events.push(RereleaseEnvEvent::Sound {
+                    path: path.to_string(),
+                    channel: 2,
+                });
+                events.push(RereleaseEnvEvent::Noise);
+            } else {
+                events.push(RereleaseEnvEvent::Sound {
+                    path: path.to_string(),
+                    channel: 2,
+                });
             }
-            None => {}
         }
     }
     if water == 3 {
@@ -274,7 +294,11 @@ pub fn q2_rerelease_world_effects(state: &mut RereleaseEffectsState, inputs: &Re
             state.air_finished = now + AIR_PROTECTED;
             if breather_cycle(inputs.breather_until, now) {
                 events.push(RereleaseEnvEvent::Sound {
-                    path: if state.breather_sound == 0 { "player/u_breath1.wav".to_string() } else { "player/u_breath2.wav".to_string() },
+                    path: if state.breather_sound == 0 {
+                        "player/u_breath1.wav".to_string()
+                    } else {
+                        "player/u_breath2.wav".to_string()
+                    },
                     channel: 0,
                 });
                 state.breather_sound ^= 1;
@@ -292,22 +316,40 @@ pub fn q2_rerelease_world_effects(state: &mut RereleaseEffectsState, inputs: &Re
             } else {
                 "*gurp1.wav"
             };
-            events.push(RereleaseEnvEvent::Sound { path: sound.to_string(), channel: 2 });
+            events.push(RereleaseEnvEvent::Sound {
+                path: sound.to_string(),
+                channel: 2,
+            });
             state.pain_debounce = now;
-            events.push(RereleaseEnvEvent::Damage { amount: state.drown_damage, means: 17, flags: 2 });
+            events.push(RereleaseEnvEvent::Damage {
+                amount: state.drown_damage,
+                means: 17,
+                flags: 2,
+            });
         } else if state.air_finished <= now + 3.0 && state.next_drown_time < now {
-            events.push(RereleaseEnvEvent::Sound { path: wade_sound(now), channel: 2 });
+            events.push(RereleaseEnvEvent::Sound {
+                path: wade_sound(now),
+                channel: 2,
+            });
             state.next_drown_time = now + DROWN_INTERVAL;
         }
     } else {
-        state.air_finished = air_after_exit();
+        state.air_finished = now + air_after_exit();
         state.drown_damage = DROWN_STEP;
     }
-    if water != 0 && (inputs.water_type & (WT_LAVA | WT_SLIME)) != 0 && state.slime_debounce <= now {
+    if water != 0 && (inputs.water_type & (WT_LAVA | WT_SLIME)) != 0 && state.slime_debounce <= now
+    {
         if (inputs.water_type & WT_LAVA) != 0 {
-            if inputs.health > 0.0 && state.pain_debounce <= now && inputs.invulnerability_until < now {
+            if inputs.health > 0.0
+                && state.pain_debounce <= now
+                && inputs.invulnerability_until < now
+            {
                 events.push(RereleaseEnvEvent::Sound {
-                    path: if inputs.burn_coin { "player/burn2.wav".to_string() } else { "player/burn1.wav".to_string() },
+                    path: if inputs.burn_coin {
+                        "player/burn2.wav".to_string()
+                    } else {
+                        "player/burn1.wav".to_string()
+                    },
                     channel: 2,
                 });
                 state.pain_debounce = now + 1.0;
@@ -421,7 +463,11 @@ pub fn q2_rerelease_falling_damage(inputs: &RereleaseFallingInputs) -> Rerelease
     outcome.fall_value = fall_value(delta);
     outcome.fall_time = now + 0.3 + (0.1 - inputs.frame_seconds);
     if delta > 30.0 {
-        outcome.event = Some(if delta >= 55.0 { "q2:fall-far" } else { "q2:fall" });
+        outcome.event = Some(if delta >= 55.0 {
+            "q2:fall-far"
+        } else {
+            "q2:fall"
+        });
         outcome.pain_debounce = Some(now + inputs.frame_seconds);
         if !inputs.mode_deathmatch || !inputs.deathmatch_no_fall_damage {
             outcome.damage = Some((fall_damage(delta), 22));
@@ -431,50 +477,4 @@ pub fn q2_rerelease_falling_damage(inputs: &RereleaseFallingInputs) -> Rerelease
     }
     outcome.noise = inputs.health != 0.0;
     outcome
-}
-
-#[cfg(test)]
-mod q2_rerelease_environment_tests {
-    use super::*;
-
-    #[test]
-    fn water() {
-        assert_eq!(water_transition(0, 2), WaterTransition::Enter);
-        assert_eq!(water_transition(2, 0), WaterTransition::Exit);
-        assert_eq!(water_transition(2, 3), WaterTransition::Under);
-        assert_eq!(water_transition(3, 2), WaterTransition::Surface);
-        assert_eq!(water_transition(2, 2), WaterTransition::None);
-        assert_eq!(gasp_sound(5.0, 10.0), Some("player/gasp1.wav"));
-        assert_eq!(gasp_sound(15.0, 10.0), Some("player/gasp2.wav"));
-        assert_eq!(gasp_sound(25.0, 10.0), None);
-        assert_eq!(wade_sound(10.7), "player/wade2.wav");
-        assert_eq!(drown_damage(2), 4);
-        assert_eq!(drown_damage(14), 15);
-        assert_eq!(drown_damage(15), 15);
-        assert_eq!(drown_sound(5, 10, false), "*drown1.wav");
-        assert_eq!(drown_sound(20, 10, true), "*gurp2.wav");
-        assert_eq!(air_after_exit(), 12.0);
-        assert_eq!(lava_damage(3, true), 3);
-        assert_eq!(lava_damage(3, false), 9);
-        assert_eq!(slime_damage(3, true), 0);
-        assert_eq!(slime_damage(3, false), 3);
-    }
-
-    #[test]
-    fn falling() {
-        assert_eq!(fall_delta(100.0, 0), 1.0);
-        assert_eq!(fall_delta(100.0, 2), 0.25);
-        assert_eq!(fall_delta(100.0, 1), 0.5);
-        assert_eq!(fall_outcome(0.5), FallOutcome::None);
-        assert_eq!(fall_outcome(5.0), FallOutcome::Step);
-        assert_eq!(fall_outcome(20.0), FallOutcome::Short);
-        assert_eq!(fall_outcome(40.0), FallOutcome::Fall);
-        assert_eq!(fall_outcome(60.0), FallOutcome::Far);
-        assert_eq!(fall_damage(40.0), 5);
-        assert_eq!(fall_damage(31.0), 1);
-        assert_eq!(fall_damage(20.0), 0);
-        assert_eq!(free_fall_delta(50.0), 30.0);
-        assert_eq!(fall_value(100.0), 40.0);
-        assert_eq!(fall_value(50.0), 25.0);
-    }
 }

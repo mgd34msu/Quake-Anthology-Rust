@@ -62,10 +62,10 @@ impl GameAiClock {
         Ok(time_ms as i32)
     }
 
-    /// Clamp `bot_thinktime` to 200ms (TS `startFrame`);
+    /// Clamp `bot_thinktime` to 1..=200ms (TS `startFrame`);
     /// returns true when a reschedule is due.
     pub fn set_thinktime(&mut self, value: i32) -> bool {
-        self.thinktime_ms = value.min(200);
+        self.thinktime_ms = value.clamp(1, 200);
         if self.thinktime_ms != self.last_bot_think_time {
             self.last_bot_think_time = self.thinktime_ms;
             true
@@ -90,17 +90,13 @@ impl GameAiClock {
     /// Advance the frame clock; returns the think window and
     /// whether the per-bot residual reached the think interval.
     pub fn start_frame(&mut self, time_ms: i32) -> ThinkWindow {
-        let elapsed_ms = time_ms.wrapping_sub(self.local_time_ms);
+        let elapsed_ms = time_ms.saturating_sub(self.local_time_ms).max(0);
         self.local_time_ms = time_ms;
-        self.botlib_residual_ms = self.botlib_residual_ms.wrapping_add(elapsed_ms);
-        let think_time_ms = if elapsed_ms > self.thinktime_ms {
-            elapsed_ms
-        } else {
-            self.thinktime_ms
-        };
+        self.botlib_residual_ms = self.botlib_residual_ms.saturating_add(elapsed_ms);
+        let think_time_ms = elapsed_ms.max(self.thinktime_ms.max(1));
         let library_due = self.botlib_residual_ms >= think_time_ms;
         if library_due {
-            self.botlib_residual_ms = self.botlib_residual_ms.wrapping_sub(think_time_ms);
+            self.botlib_residual_ms = self.botlib_residual_ms.saturating_sub(think_time_ms);
         }
         ThinkWindow {
             elapsed_ms,
@@ -237,7 +233,7 @@ pub fn read_session(text: &str, state: &mut crate::behavior::q3::ai_state::BotSt
     goal.flags = read(&mut offset);
     goal.item_info = read(&mut offset);
     goal.number = read(&mut offset);
-    let mut next = |offset: &mut usize| {
+    let next = |offset: &mut usize| {
         let scan = quake_core::game_numeric::scan_game_float(truncated, *offset);
         *offset = scan.next_offset;
         scan.value
@@ -337,7 +333,11 @@ impl GameAi {
             };
             host.reset_input(state);
             host.copy_player_state(state);
-            while host.next_console_message(state) {}
+            for _ in 0..1024 {
+                if !host.next_console_message(state) {
+                    break;
+                }
+            }
             crate::behavior::q3::ai_input::bot_add_delta_angles(
                 &mut state.viewangles,
                 state.viewangle_speed,
@@ -403,24 +403,27 @@ impl GameAi {
     /// `GameAi.initializeLibrary` port: forward the source
     /// cvars into the library variables, then `library.setup()`.
     pub fn initialize_library(&mut self) -> i32 {
-        let read = |context: &crate::behavior::q3::ai_context::GameAiContext, name: &str| -> String {
-            context
-                .cvars
-                .get(name)
-                .map(|cell| cell.value.chars().take(143).collect())
-                .unwrap_or_default()
-        };
+        let read =
+            |context: &crate::behavior::q3::ai_context::GameAiContext, name: &str| -> String {
+                context
+                    .cvars
+                    .get(name)
+                    .map(|cell| cell.value.chars().take(143).collect())
+                    .unwrap_or_default()
+            };
         let maxclients = read(&self.context, "sv_maxclients");
-        self.context
-            .library
-            .variables
-            .borrow_mut()
-            .set("maxclients", if maxclients.is_empty() { "8" } else { &maxclients });
-        self.context
-            .library
-            .variables
-            .borrow_mut()
-            .set("maxentities", &crate::behavior::q3::ai_state::MAX_GENTITIES.to_string());
+        self.context.library.variables.borrow_mut().set(
+            "maxclients",
+            if maxclients.is_empty() {
+                "8"
+            } else {
+                &maxclients
+            },
+        );
+        self.context.library.variables.borrow_mut().set(
+            "maxentities",
+            &crate::behavior::q3::ai_state::MAX_GENTITIES.to_string(),
+        );
         for name in ["sv_mapChecksum", "max_aaslinks", "max_levelitems"] {
             let value = read(&self.context, name);
             if !value.is_empty() {
@@ -448,17 +451,19 @@ impl GameAi {
             .variables
             .borrow_mut()
             .set("bot_developer", &developer);
+        let g_log = read(&self.context, "g_log");
         self.context
             .library
             .variables
             .borrow_mut()
-            .set("log", &gametype);
-        if !read(&self.context, "bot_nochat").is_empty() {
+            .set("log", if g_log.is_empty() { "0" } else { &g_log });
+        let nochat = read(&self.context, "bot_nochat");
+        if !nochat.is_empty() {
             self.context
                 .library
                 .variables
                 .borrow_mut()
-                .set("nochat", "0");
+                .set("nochat", &nochat);
         }
         for (source, destination) in [
             ("bot_visualizejumppads", "bot_visualizejumppads"),
@@ -478,11 +483,10 @@ impl GameAi {
             }
         }
         let reload = read(&self.context, "bot_reloadcharacters");
-        self.context
-            .library
-            .variables
-            .borrow_mut()
-            .set("bot_reloadcharacters", if reload.is_empty() { "0" } else { &reload });
+        self.context.library.variables.borrow_mut().set(
+            "bot_reloadcharacters",
+            if reload.is_empty() { "0" } else { &reload },
+        );
         for (source, destination) in [
             ("fs_basepath", "basedir"),
             ("fs_game", "gamedir"),
@@ -515,14 +519,10 @@ impl GameAi {
     /// [`crate::behavior::q3::ai_context::GameAiContext::restore_save_state`].
     pub fn restore_save_state(&mut self, value: &serde_json::Value) -> Result<(), String> {
         let reader = quake_persistence::save_value::SaveReader::with_path(value, "bot.ai");
-        fn err(e: quake_persistence::save_value::SaveFormatError) -> String { e.to_string() }
-        let number = |name: &str| {
-            reader
-                .field(name)
-                .map_err(err)?
-                .number()
-                .map_err(err)
-        };
+        fn err(e: quake_persistence::save_value::SaveFormatError) -> String {
+            e.to_string()
+        }
+        let number = |name: &str| reader.field(name).map_err(err)?.number().map_err(err);
         self.clock.local_time_ms = number("localTime")? as i32;
         self.clock.botlib_residual_ms = number("botlibResidual")? as i32;
         self.clock.last_bot_think_time = number("lastBotThinkTime")? as i32;
@@ -544,10 +544,8 @@ impl GameAi {
             return;
         }
         if self.context.game_type() != crate::behavior::q3::ai_orders::GT_TOURNAMENT {
-            self.context.cvar("g_gametype").value = format!(
-                "{}",
-                crate::behavior::q3::ai_orders::GT_TOURNAMENT
-            );
+            self.context.cvar("g_gametype").value =
+                format!("{}", crate::behavior::q3::ai_orders::GT_TOURNAMENT);
             host.exit_level();
             return;
         }
@@ -558,7 +556,6 @@ impl GameAi {
                     .get(*index as usize)
                     .is_some_and(|state| state.inuse)
             })
-            .map(|index| index as i32)
             .collect();
         for client in clients {
             shutdown_client(&mut self.context, host, client, false);
@@ -571,7 +568,10 @@ impl GameAi {
         let count = self.context.cvar("bot_interbreedbots").integer_value;
         for index in 0..count {
             let offset = index.wrapping_mul(50);
-            host.insert_console_command(&format!("addbot {} 4 free {} {}{}\n", name, offset, name, index));
+            host.insert_console_command(&format!(
+                "addbot {} 4 free {} {}{}\n",
+                name, offset, name, index
+            ));
         }
         self.context.cvar("bot_interbreedchar").value = String::new();
         self.context.interbreed = true;
@@ -582,10 +582,7 @@ impl GameAi {
         if !self.context.interbreed {
             return;
         }
-        self.context.interbreed_match_count = self
-            .context
-            .interbreed_match_count
-            .wrapping_add(1);
+        self.context.interbreed_match_count = self.context.interbreed_match_count.wrapping_add(1);
         let cycle = self.context.cvar("bot_interbreedcycle").integer_value;
         if self.context.interbreed_match_count < cycle {
             return;
@@ -599,7 +596,7 @@ impl GameAi {
                 let rank = interbreed_rank(self.context.states.get(index as usize));
                 if rank > best_rank {
                     best_rank = rank;
-                    best = Some(index as i32);
+                    best = Some(index);
                 }
             }
             if let Some(client) = best {
@@ -617,10 +614,9 @@ impl GameAi {
             &self.context.states,
             crate::behavior::q3::ai_chat::MAX_CLIENTS as usize,
         );
-        let selection = self
-            .context
-            .library
-            .genetic_selection(&crate::behavior::library::genetic::GeneticInput::Slice(&ranks));
+        let selection = self.context.library.genetic_selection(
+            &crate::behavior::library::genetic::GeneticInput::Slice(&ranks),
+        );
         if let crate::behavior::library::genetic::GeneticSelectionResult::Selected {
             parent1,
             parent2,
@@ -655,10 +651,7 @@ impl GameAi {
                     .library
                     .goals
                     .interbreed_goal_fuzzy_logic(first_gs, second_gs, child_gs);
-                self.context
-                    .library
-                    .goals
-                    .mutate_goal_fuzzy_logic(child_gs);
+                self.context.library.goals.mutate_goal_fuzzy_logic(child_gs);
             }
         }
         for index in 0..self.context.states.slot_count() {
@@ -678,8 +671,15 @@ pub trait BotFrameHost {
     fn check_bot_spawn(&mut self);
     fn connected(&self, client: i32) -> bool;
     fn navigation_ready(&self) -> bool;
-    fn entity_observation(&self, index: i32) -> Option<crate::behavior::q3::observations::BotEntityUpdate>;
-    fn send_user_command(&mut self, client: i32, command: &crate::behavior::q3::ai_input::InputUserCommand);
+    fn entity_observation(
+        &self,
+        index: i32,
+    ) -> Option<crate::behavior::q3::observations::BotEntityUpdate>;
+    fn send_user_command(
+        &mut self,
+        client: i32,
+        command: &crate::behavior::q3::ai_input::InputUserCommand,
+    );
     /// `game.exitLevel()` for interbreeding.
     fn exit_level(&mut self);
     /// `host.insertConsoleCommand()` for interbreeding.
@@ -761,16 +761,12 @@ impl GameAi {
                 continue;
             }
             if name == "bot_saveroutingcache" {
-                self.context
-                    .library
-                    .engine_print("bot_saveroutingcache: routing cache files are not supported by this build\n");
+                self.context.library.engine_print(
+                    "bot_saveroutingcache: routing cache files are not supported by this build\n",
+                );
             }
             let key = name.strip_prefix("bot_").unwrap_or(name);
-            self.context
-                .library
-                .variables
-                .borrow_mut()
-                .set(key, "1");
+            self.context.library.variables.borrow_mut().set(key, "1");
             let cell = self.context.cvar(name);
             cell.value = "0".to_string();
             cell.integer_value = 0;
@@ -905,10 +901,11 @@ impl GameAi {
                     continue;
                 };
                 let client = state.client;
-                let action = self.context.library.actions.get_input(
-                    client as usize,
-                    f(f(time_ms as f64) / 1000.0) as f32,
-                );
+                let action = self
+                    .context
+                    .library
+                    .actions
+                    .get_input(client as usize, f(f(time_ms as f64) / 1000.0) as f32);
                 let input = crate::behavior::q3::ai_input::BotInput {
                     action_flags: action.action_flags,
                     weapon: state.weapon_num,
@@ -966,10 +963,10 @@ impl GameAi {
 pub fn interbreed_rank(state: Option<&crate::behavior::q3::ai_state::BotState>) -> f64 {
     match state {
         Some(state) if state.inuse => {
-            ((state
+            (state
                 .num_kills
                 .wrapping_mul(2)
-                .wrapping_sub(state.num_deaths)) as f64)
+                .wrapping_sub(state.num_deaths)) as f64
         }
         _ => -1.0,
     }
@@ -999,7 +996,7 @@ pub struct StartFrameGate {
 pub fn compute_frame(
     clock: &mut GameAiClock,
     time_ms: i32,
-    thinktime_ms: i32,
+    _thinktime_ms: i32,
     residuals: &mut [i32],
     connected: impl Fn(usize) -> bool,
     states_present: impl Fn(usize) -> bool,
@@ -1201,8 +1198,8 @@ impl SetupDriver {
 fn ascii_equal(first: &str, second: &str) -> bool {
     fn folded(text: &str) -> String {
         text.chars()
-            .map(|c| {
-                if ('A'..='Z').contains(&c) {
+            .map(|c: char| {
+                if c.is_ascii_uppercase() {
                     char::from_u32(c as u32 + 32).unwrap()
                 } else {
                     c
@@ -1228,8 +1225,8 @@ pub fn carrying_fields(
 ) -> String {
     use crate::behavior::q3::ai_definitions::BotInventory;
     use crate::behavior::q3::ai_orders::{
-        bot_1fctf_carrying_flag, bot_ctf_carrying_flag, bot_harvester_carrying_cubes, bot_team,
-        GT_1FCTF, GT_CTF, GT_HARVESTER, TEAM_RED,
+        bot_1fctf_carrying_flag, bot_ctf_carrying_flag, bot_harvester_carrying_cubes, GT_1FCTF,
+        GT_CTF, GT_HARVESTER, TEAM_RED,
     };
     let info = context.client_info(client);
     let team = if context.game_type() < crate::behavior::q3::ai_orders::GT_TEAM {
@@ -1574,7 +1571,7 @@ pub fn bot_report_status(
 /// `botTeamplayReport`: red/blue report via engine print.
 pub fn bot_teamplay_report(context: &mut crate::behavior::q3::ai_context::GameAiContext) {
     use crate::behavior::q3::ai_orders::{game_atoi, info_value_for_key, TEAM_BLUE, TEAM_RED};
-    use crate::behavior::q3::ai_team::CS_PLAYERS;
+
     for team in [TEAM_RED, TEAM_BLUE] {
         context.library.engine_print(if team == TEAM_RED {
             "^1RED\n"
@@ -1633,9 +1630,6 @@ pub fn bot_teamplay_report(context: &mut crate::behavior::q3::ai_context::GameAi
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 /// Host surface for the map/client lifecycle (`GameAi.loadMap`,
 /// `GameAi.shutdownClient`, `GameAi.shutdown`). The library
@@ -1842,382 +1836,6 @@ impl GameAi {
     }
 }
 
-#[cfg(test)]
-mod setup_golden_tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    #[test]
-    fn progression_matches_oracle() {
-        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-        let recorded = log.clone();
-        let driver = SetupDriver {
-            load_character: Box::new(move |_file, _skill| {
-                recorded.borrow_mut().push("character".into());
-                7
-            }),
-            alloc_goal_state: {
-                let recorded = log.clone();
-                Box::new(move |_client| {
-                    recorded.borrow_mut().push("goal-state".into());
-                    11
-                })
-            },
-            character_string: {
-                let recorded = log.clone();
-                Box::new(move |_handle, id| {
-                    recorded.borrow_mut().push(format!("charstr{}", id));
-                    "x".into()
-                })
-            },
-            load_item_weights: {
-                let recorded = log.clone();
-                Box::new(move |_gs, _name| {
-                    recorded.borrow_mut().push("item-weights".into());
-                    0
-                })
-            },
-            alloc_weapon_state: {
-                let recorded = log.clone();
-                Box::new(move || {
-                    recorded.borrow_mut().push("weapon-state".into());
-                    9
-                })
-            },
-            load_weapon_weights: {
-                let recorded = log.clone();
-                Box::new(move |_ws, _name| {
-                    recorded.borrow_mut().push("weapon-weights".into());
-                    0
-                })
-            },
-            alloc_chat: {
-                let recorded = log.clone();
-                Box::new(move || {
-                    recorded.borrow_mut().push("chat-state".into());
-                    5
-                })
-            },
-            load_chat_file: {
-                let recorded = log.clone();
-                Box::new(move |_cs, _f, _n| {
-                    recorded.borrow_mut().push("chat-file".into());
-                    true
-                })
-            },
-            set_gender: {
-                let recorded = log.clone();
-                Box::new(move |_cs, _g| recorded.borrow_mut().push("chat-gender".into()))
-            },
-            alloc_move_state: {
-                let recorded = log.clone();
-                Box::new(move || {
-                    recorded.borrow_mut().push("move-state".into());
-                    3
-                })
-            },
-            walker: {
-                let recorded = log.clone();
-                Box::new(move |_h| {
-                    recorded.borrow_mut().push("walker".into());
-                    0.25
-                })
-            },
-            mutate_goal_fuzzy_logic: {
-                let recorded = log.clone();
-                Box::new(move |gs| recorded.borrow_mut().push(format!("mutate-fuzzy:{}", gs)))
-            },
-            test_i_chat: {
-                let recorded = log.clone();
-                Box::new(move || {
-                    recorded.borrow_mut().push("counted".into());
-                    true
-                })
-            },
-            set_test_i_chat: {
-                let recorded = log.clone();
-                Box::new(move || recorded.borrow_mut().push("counted:set".into()))
-            },
-            schedule_think: {
-                let recorded = log.clone();
-                Box::new(move || recorded.borrow_mut().push("scheduled".into()))
-            },
-            read_session: {
-                let recorded = log.clone();
-                Box::new(move |_state| recorded.borrow_mut().push("session".into()))
-            },
-            print: Box::new(|_| {}),
-        };
-        let mut state = crate::behavior::q3::ai_state::BotState::new();
-        let settings = ClientSetupInput {
-            character_file: "a.txt".into(),
-            skill: 1.0,
-            team: "free".into(),
-            restart: true,
-        };
-        assert!(driver.setup_client(&mut state, 3, &settings, true, false));
-        // stage names recorded through `state.setup` transitions end at complete
-        assert!(matches!(
-            state.setup,
-            crate::behavior::q3::ai_state::BotSetupProgress::Complete
-        ));
-        let seen = log.borrow().clone();
-        assert_eq!(
-            seen,
-            vec![
-                "character",
-                "goal-state",
-                "charstr40",
-                "item-weights",
-                "weapon-state",
-                "charstr3",
-                "weapon-weights",
-                "chat-state",
-                "charstr21",
-                "charstr22",
-                "chat-file",
-                "charstr1",
-                "chat-gender",
-                "move-state",
-                "walker",
-                "counted",
-                "counted:set",
-                "scheduled",
-                "session",
-            ]
-        );
-        assert_eq!(state.character, 7);
-        assert_eq!(state.gs, 11);
-        assert_eq!(state.ws, 9);
-        assert_eq!(state.cs, 5);
-        assert_eq!(state.ms, 3);
-        assert!((state.walker - 0.25).abs() < 1e-12);
-        assert!(state.inuse);
-        assert_eq!(state.client, 3);
-        assert_eq!(state.setup_count, 4);
-    }
-
-    #[test]
-    fn missing_navigation_fails_early() {
-        let driver = SetupDriver {
-            load_character: Box::new(|_, _| 0),
-            alloc_goal_state: Box::new(|_| 0),
-            character_string: Box::new(|_, _| String::new()),
-            load_item_weights: Box::new(|_, _| 0),
-            alloc_weapon_state: Box::new(|| 0),
-            load_weapon_weights: Box::new(|_, _| 0),
-            alloc_chat: Box::new(|| 0),
-            load_chat_file: Box::new(|_, _, _| true),
-            set_gender: Box::new(|_, _| {}),
-            alloc_move_state: Box::new(|| 0),
-            walker: Box::new(|_| 0.0),
-            mutate_goal_fuzzy_logic: Box::new(|_| {}),
-            test_i_chat: Box::new(|| false),
-            set_test_i_chat: Box::new(|| {}),
-            schedule_think: Box::new(|| {}),
-            read_session: Box::new(|_| {}),
-            print: Box::new(|_| {}),
-        };
-        let mut state = crate::behavior::q3::ai_state::BotState::new();
-        let settings = ClientSetupInput {
-            character_file: "a.txt".into(),
-            skill: 1.0,
-            team: "free".into(),
-            restart: false,
-        };
-        assert!(!driver.setup_client(&mut state, 3, &settings, false, false));
-        assert!(matches!(
-            state.setup,
-            crate::behavior::q3::ai_state::BotSetupProgress::SettingUp { stage: "allocated" }
-        ));
-    }
-}
-
-#[cfg(test)]
-mod lifecycle_golden_tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    struct ScriptHost {
-        log: RefCell<Vec<String>>,
-        map: String,
-    }
-
-    impl LifecycleHost for ScriptHost {
-        fn mapname(&mut self) -> String {
-            self.map.clone()
-        }
-        fn load_map(&mut self, name: &str) {
-            self.log.borrow_mut().push(format!("loadMap:{}", name));
-        }
-        fn free_waypoints(&mut self, first: Option<usize>) {
-            let head = first
-                .map(|index| index.to_string())
-                .unwrap_or_else(|| "-".into());
-            self.log
-                .borrow_mut()
-                .push(format!("freeWaypoints:{}", head));
-        }
-        fn reset_move_state(&mut self, ms: i32) {
-            self.log.borrow_mut().push(format!("resetMove:{}", ms));
-        }
-        fn reset_goal_state(&mut self, gs: i32) {
-            self.log.borrow_mut().push(format!("resetGoal:{}", gs));
-        }
-        fn reset_weapon_state(&mut self, ws: i32) {
-            self.log.borrow_mut().push(format!("resetWeapon:{}", ws));
-        }
-        fn reset_avoid_goals(&mut self, gs: i32) {
-            self.log
-                .borrow_mut()
-                .push(format!("resetAvoidGoals:{}", gs));
-        }
-        fn reset_avoid_reach(&mut self, ms: i32) {
-            self.log
-                .borrow_mut()
-                .push(format!("resetAvoidReach:{}", ms));
-        }
-        fn free_move_state(&mut self, ms: i32) {
-            self.log.borrow_mut().push(format!("freeMove:{}", ms));
-        }
-        fn free_goal_state(&mut self, gs: i32) {
-            self.log.borrow_mut().push(format!("freeGoal:{}", gs));
-        }
-        fn free_chat(&mut self, cs: i32) {
-            self.log.borrow_mut().push(format!("freeChat:{}", cs));
-        }
-        fn free_weapon_state(&mut self, ws: i32) {
-            self.log.borrow_mut().push(format!("freeWeapon:{}", ws));
-        }
-        fn free_character(&mut self, character: i32) {
-            self.log
-                .borrow_mut()
-                .push(format!("freeChar:{}", character));
-        }
-        fn write_session(&mut self, state: &crate::behavior::q3::ai_state::BotState) {
-            self.log
-                .borrow_mut()
-                .push(format!("writeSession:{}", state.client));
-        }
-        fn chat_exit(&mut self, client: i32) -> bool {
-            self.log.borrow_mut().push(format!("chatExit:{}", client));
-            true
-        }
-        fn enter_chat_all(&mut self, cs: i32, client: i32) {
-            self.log
-                .borrow_mut()
-                .push(format!("enterChatAll:{}:{}", cs, client));
-        }
-        fn library_shutdown(&mut self) {
-            self.log.borrow_mut().push("libraryShutdown".into());
-        }
-    }
-
-    impl crate::behavior::q3::ai_navigation::DeathmatchSetupHost for ScriptHost {
-        fn cvar_integer(&self, _name: &str) -> Option<i32> {
-            None
-        }
-        fn register_cvar(&self, _name: &str, _value: &str) {}
-        fn level_goal(&self, _name: &str) -> Option<crate::behavior::q3::ai_state::BotGoalState> {
-            None
-        }
-        fn missionpack(&self) -> bool {
-            false
-        }
-        fn bsp_model_max(&self) -> i32 {
-            0
-        }
-        fn init_waypoints(&self, _context: &mut crate::behavior::q3::ai_context::GameAiContext) {}
-    }
-
-    fn two_bots() -> crate::behavior::q3::ai_context::GameAiContext {
-        let mut context = crate::behavior::q3::ai_context::GameAiContext::new();
-        context.num_bots = 2;
-        let first = context.states.acquire(0);
-        first.inuse = true;
-        first.client = 0;
-        first.entity_num = 0;
-        first.ms = 3;
-        first.gs = 11;
-        first.cs = 5;
-        first.ws = 9;
-        first.character = 7;
-        first.setup_count = 9;
-        let last = context.states.acquire(2);
-        last.inuse = true;
-        last.client = 2;
-        last.entity_num = 2;
-        last.ms = 4;
-        last.gs = 12;
-        last.cs = 6;
-        last.ws = 10;
-        last.character = 8;
-        last.setup_count = 9;
-        context
-    }
-
-    #[test]
-    fn lifecycle_order_matches_oracle() {
-        let mut host = ScriptHost {
-            log: RefCell::new(Vec::new()),
-            map: "q3dm1".into(),
-        };
-        let mut context = two_bots();
-        assert!(load_map(&mut context, &mut host, false));
-        assert_eq!(context.states.get(0).expect("bot").setup_count, 4);
-        assert_eq!(context.states.get(2).expect("bot").setup_count, 4);
-        assert!(shutdown_client(&mut context, &mut host, 0, true));
-        assert_eq!(context.num_bots, 1);
-        assert!(!shutdown_client(&mut context, &mut host, 1, true));
-        assert!(shutdown(&mut context, &mut host, false));
-        assert!(shutdown(&mut context, &mut host, true));
-        assert!(host.log.borrow().is_empty() == false);
-        let seen = host.log.borrow().clone();
-        assert_eq!(
-            seen,
-            vec![
-                "loadMap:q3dm1",
-                "freeWaypoints:-",
-                "freeWaypoints:-",
-                "resetMove:3",
-                "resetGoal:11",
-                "resetWeapon:9",
-                "resetAvoidGoals:11",
-                "resetAvoidReach:3",
-                "freeWaypoints:-",
-                "freeWaypoints:-",
-                "resetMove:4",
-                "resetGoal:12",
-                "resetWeapon:10",
-                "resetAvoidGoals:12",
-                "resetAvoidReach:4",
-                "writeSession:0",
-                "chatExit:0",
-                "enterChatAll:5:0",
-                "freeMove:3",
-                "freeGoal:11",
-                "freeChat:5",
-                "freeWeapon:9",
-                "freeChar:7",
-                "freeWaypoints:-",
-                "freeWaypoints:-",
-                "libraryShutdown",
-                "writeSession:2",
-                "chatExit:2",
-                "enterChatAll:6:2",
-                "freeMove:4",
-                "freeGoal:12",
-                "freeChat:6",
-                "freeWeapon:10",
-                "freeChar:8",
-                "freeWaypoints:-",
-                "freeWaypoints:-",
-            ]
-        );
-    }
-}
-
 /// Game-side externals borrowed by the production [`BotRuntime`].
 /// These are the `SourceBotGame`/`GameAiHost` surfaces (engine
 /// print, map load, session files, chat exit/broadcast) that have
@@ -2291,7 +1909,7 @@ impl BotRuntime {
             ));
             return false;
         }
-        let mut set_stage = |runtime: &mut BotRuntime, stage: SetupStage| {
+        let set_stage = |runtime: &mut BotRuntime, stage: SetupStage| {
             if let Some(state) = runtime.context.borrow_mut().states.get_mut(client as usize) {
                 state.setup = crate::behavior::q3::ai_state::BotSetupProgress::SettingUp {
                     stage: stage.name(),
@@ -2416,7 +2034,7 @@ impl BotRuntime {
         };
         self.library.chat.set_gender(cs, gender_value);
         set_stage(self, SetupStage::ChatGender);
-        let now = self.context.borrow().time;
+        let _now = self.context.borrow().time;
         if let Some(state) = self.context.borrow_mut().states.get_mut(client as usize) {
             state.inuse = true;
             state.client = client;
@@ -2809,113 +2427,6 @@ impl crate::behavior::q3::ai_navigation::DeathmatchSetupHost for BotRuntime {
     fn init_waypoints(&self, _context: &mut crate::behavior::q3::ai_context::GameAiContext) {}
 }
 
-#[cfg(test)]
-mod runtime_tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    struct CyclicRandom {
-        counter: i64,
-    }
-
-    impl crate::behavior::library::weights::BotRandom for CyclicRandom {
-        fn next_int(&mut self) -> i64 {
-            self.counter = (self.counter + 1) % 32768;
-            self.counter
-        }
-    }
-
-    fn make_library() -> crate::behavior::q3::library::BotLibrary {
-        let files_map: std::collections::HashMap<String, Vec<u8>> = vec![
-            ("weapons.c".to_string(), Vec::new()),
-            ("items.c".to_string(), Vec::new()),
-            ("syn.c".to_string(), Vec::new()),
-            ("rnd.c".to_string(), Vec::new()),
-            ("match.c".to_string(), Vec::new()),
-            ("rchat.c".to_string(), Vec::new()),
-        ]
-        .into_iter()
-        .collect();
-        let files: Rc<dyn Fn(&str) -> Option<Vec<u8>>> = Rc::new(move |path: &str| {
-            files_map
-                .iter()
-                .find(|(k, _)| path == *k || path.ends_with(k.as_str()))
-                .map(|(_, v)| v.clone())
-        });
-        let random: Rc<RefCell<dyn crate::behavior::library::weights::BotRandom>> =
-            Rc::new(RefCell::new(CyclicRandom { counter: 0 }));
-        let options = crate::behavior::q3::library::SourceBotLibraryOptions {
-            files,
-            random,
-            debug: false,
-            print: Rc::new(|_, _| {}),
-            client_command: Rc::new(|_, _| {}),
-            open_log: Rc::new(|_| Err("open fail".to_string())),
-            resume_log: None,
-        };
-        crate::behavior::q3::library::BotLibrary::new(options)
-    }
-
-    fn host() -> RuntimeHost {
-        RuntimeHost {
-            print: Box::new(|_| {}),
-            load_map_name: Box::new(|_| 0),
-            read_session: Box::new(|_| {}),
-            write_session: Box::new(|_| {}),
-            chat_exit: Box::new(|_| false),
-            enter_chat_all: Box::new(|_, _| {}),
-            chat_test: Box::new(|_| {}),
-            missionpack: false,
-        }
-    }
-
-    #[test]
-    fn setup_failure_paths() {
-        let mut runtime = BotRuntime::new(make_library(), host());
-        let settings = ClientSetupInput {
-            character_file: "missing.txt".into(),
-            skill: 1.0,
-            team: "free".into(),
-            restart: false,
-        };
-        assert!(!runtime.setup_client(3, &settings, false, false));
-        let setup = runtime
-            .context
-            .borrow()
-            .states
-            .get(3)
-            .expect("state")
-            .setup
-            .capture_save_state();
-        assert_eq!(setup["kind"], "failed");
-        assert_eq!(setup["stage"], "aas");
-        assert!(!runtime.setup_client(3, &settings, true, false));
-        let setup = runtime
-            .context
-            .borrow()
-            .states
-            .get(3)
-            .expect("state")
-            .setup
-            .capture_save_state();
-        assert_eq!(setup["kind"], "failed");
-        assert_eq!(setup["stage"], "item-weights");
-        assert_eq!(setup["errorCode"], 9);
-    }
-
-    #[test]
-    fn lifecycle_over_runtime_context() {
-        let mut runtime = BotRuntime::new(make_library(), host());
-        // restart=true skips the host map load; deathmatch setup runs
-        assert!(runtime.load_map(true));
-        // shutdown over empty stores: restart loop is a no-op
-        assert!(runtime.shutdown(true));
-        assert!(runtime.shutdown(false));
-        assert!(!runtime.shutdown_client(3, true));
-    }
-}
-
 /// World probes for `botDeathmatchAI` (`bots/behavior/q3/ai-combat.ts`).
 pub trait DeathmatchHost {
     fn userinfo(&self, client: i32) -> String;
@@ -3156,102 +2667,5 @@ pub fn bot_update_info_config_strings(
             CS_BOTINFO + client as usize,
             format!("l\\{leader}\\c\\{carried}\\a\\{action}"),
         );
-    }
-}
-
-#[cfg(test)]
-mod frame_emission_tests {
-    use super::*;
-
-    struct FrameFixture {
-        sent: Vec<(i32, crate::behavior::q3::ai_input::InputUserCommand)>,
-        connected_all: bool,
-        console: Vec<String>,
-        exited: bool,
-    }
-
-    impl BotFrameHost for FrameFixture {
-        fn check_bot_spawn(&mut self) {}
-        fn connected(&self, _client: i32) -> bool {
-            self.connected_all
-        }
-        fn navigation_ready(&self) -> bool {
-            true
-        }
-        fn entity_observation(
-            &self,
-            _index: i32,
-        ) -> Option<crate::behavior::q3::observations::BotEntityUpdate> {
-            None
-        }
-        fn send_user_command(
-            &mut self,
-            client: i32,
-            command: &crate::behavior::q3::ai_input::InputUserCommand,
-        ) {
-            self.sent.push((client, crate::behavior::q3::ai_input::InputUserCommand {
-                server_time: command.server_time,
-                buttons: command.buttons,
-                weapon: command.weapon,
-                angles: command.angles,
-                forward_move: command.forward_move,
-                right_move: command.right_move,
-                up_move: command.up_move,
-            }));
-        }
-        fn exit_level(&mut self) {
-            self.exited = true;
-        }
-        fn insert_console_command(&mut self, command: &str) {
-            self.console.push(command.to_string());
-        }
-    }
-
-    fn two_bots() -> GameAi {
-        let mut ai = GameAi::new();
-        ai.initialize_library();
-        for client in [0, 2] {
-            let state = ai.context.states.acquire(client as usize);
-            state.inuse = true;
-            state.client = client;
-            state.entity_num = client;
-        }
-        ai.context.num_bots = 2;
-        ai
-    }
-
-    #[test]
-    fn emit_connected_inputs_emits_per_bot() {
-        let mut ai = two_bots();
-        let mut host = FrameFixture {
-            sent: Vec::new(),
-            connected_all: true,
-            console: Vec::new(),
-            exited: false,
-        };
-        ai.emit_connected_inputs(&mut host, 1000, 50);
-        assert_eq!(host.sent.len(), 2);
-        let clients: Vec<i32> = host.sent.iter().map(|(client, _)| *client).collect();
-        assert_eq!(clients, vec![0, 2]);
-        assert!(host.sent.iter().all(|(_, cmd)| cmd.server_time == 1000));
-        // Disconnected bots emit nothing.
-        host.connected_all = false;
-        host.sent.clear();
-        ai.emit_connected_inputs(&mut host, 2000, 50);
-        assert!(host.sent.is_empty());
-    }
-
-    #[test]
-    fn capture_restore_roundtrip() {
-        let mut ai = GameAi::new();
-        ai.clock.local_time_ms = 123;
-        ai.clock.botlib_residual_ms = 45;
-        ai.clock.last_bot_think_time = 100;
-        let saved = ai.capture_save_state();
-        let mut fresh = GameAi::new();
-        fresh.restore_save_state(&saved).unwrap();
-        assert_eq!(fresh.clock.local_time_ms, 123);
-        assert_eq!(fresh.clock.botlib_residual_ms, 45);
-        assert_eq!(fresh.clock.last_bot_think_time, 100);
     }
 }

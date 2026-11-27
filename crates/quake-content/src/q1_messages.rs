@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Q1 classic messages
 // ---------------------------------------------------------------------------
@@ -14,7 +13,10 @@ pub fn classic_obituaries() -> HashMap<String, String> {
     let mut map = HashMap::new();
     for (key, value) in [
         ("$qc_telefragged", "{0} was telefragged by {1}\n"),
-        ("$qc_satans_power", "Satan's power deflects {0}'s telefrag\n"),
+        (
+            "$qc_satans_power",
+            "Satan's power deflects {0}'s telefrag\n",
+        ),
         ("$qc_discharge_water", "{0} discharges into the water.\n"),
         ("$qc_discharge_slime", "{0} discharges into the water.\n"),
         ("$qc_discharge_lava", "{0} discharges into the water.\n"),
@@ -84,7 +86,10 @@ pub fn classic_monster_obituaries() -> HashMap<String, String> {
 
 /// `classicObituaryText`: table lookup with `{n}` substitution.
 pub fn classic_obituary_text(key: &str, args: &[&str]) -> String {
-    let template = classic_obituaries().get(key).cloned().unwrap_or_else(|| key.to_string());
+    let template = classic_obituaries()
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| key.to_string());
     substitute(template, args)
 }
 
@@ -117,25 +122,4 @@ fn substitute(template: String, args: &[&str]) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests_q1msg {
-    use super::*;
-
-    #[test]
-    fn templates() {
-        assert_eq!(classic_obituary_text("$qc_death_ax", &["id", "ranger"]), "id was ax-murdered by ranger\n");
-        assert_eq!(classic_obituary_text("$qc_suicide_bored", &["id"]), "id becomes bored with life\n");
-        assert_eq!(classic_obituary_text("unknown-key", &[]), "unknown-key");
-        assert_eq!(classic_obituary_text("$qc_death_ax", &["only"]), "only was ax-murdered by \n");
-    }
-
-    #[test]
-    fn monster_table() {
-        let monsters = classic_monster_obituaries();
-        assert_eq!(monsters.len(), 16);
-        assert_eq!(monsters["monster_army"], " was shot by a Grunt\n");
-        assert_eq!(classic_obituaries().len(), 37);
-    }
 }

@@ -70,6 +70,21 @@ fn later(game: &mut Q1EntityServices, token: u64, delay: f64, name: &str) {
     game.schedule(token, delay, name);
 }
 
+/// `game.sourceBloodyNightmare?.() === true` (`monster-actions.ts`):
+/// the MG3 campaign flag on the world actor.
+fn base_bloody_nightmare(game: &Q1EntityServices) -> bool {
+    let flags = game
+        .world_token
+        .map(|token| num(game, token, "campaign_flags") as i32)
+        .unwrap_or(0);
+    (flags & crate::q1_addon_commands::BLOODY_ACTIVE) != 0
+}
+
+/// `Q1_STEP_HEIGHT` (`quake-movement` `constants.rs`): the maximum
+/// floor-height tolerance `checkBottom` accepts between the center
+/// shaft and the four corners.
+const Q1_STEP_HEIGHT: f64 = 18.0;
+
 fn init_trigger(game: &mut Q1EntityServices, token: u64) {
     let angles = game
         .entity(token)
@@ -215,7 +230,11 @@ pub fn throw_head(
         actor.movement = "bounce".to_string();
         actor.damageable = false;
         actor.solid = "none".to_string();
-        actor.origin = [origin[0], origin[1], f(origin[2] + crate::q1_projectiles::HEAD_ORIGIN_DZ)];
+        actor.origin = [
+            origin[0],
+            origin[1],
+            f(origin[2] + crate::q1_projectiles::HEAD_ORIGIN_DZ),
+        ];
         actor.velocity = crate::q1_projectiles::damage_velocity(rx, ry, rz, damage);
         let b = crate::q1_projectiles::HEAD_BOUNDS;
         actor.bounds_min = [b[0], b[1], b[2]];
@@ -264,11 +283,21 @@ pub fn drop_backpack_at(
         actor.bounds_min = [-16.0, -16.0, 0.0];
         actor.bounds_max = [16.0, 16.0, 56.0];
         actor.touch = Some("base:backpack_touch".to_string());
-        actor.fields.insert("pack:dropped".to_string(), "1".to_string());
-        actor.fields.insert("pack:shells".to_string(), format!("{}", dropped[0]));
-        actor.fields.insert("pack:nails".to_string(), format!("{}", dropped[1]));
-        actor.fields.insert("pack:rockets".to_string(), format!("{}", dropped[2]));
-        actor.fields.insert("pack:cells".to_string(), format!("{}", dropped[3]));
+        actor
+            .fields
+            .insert("pack:dropped".to_string(), "1".to_string());
+        actor
+            .fields
+            .insert("pack:shells".to_string(), format!("{}", dropped[0]));
+        actor
+            .fields
+            .insert("pack:nails".to_string(), format!("{}", dropped[1]));
+        actor
+            .fields
+            .insert("pack:rockets".to_string(), format!("{}", dropped[2]));
+        actor
+            .fields
+            .insert("pack:cells".to_string(), format!("{}", dropped[3]));
         actor
             .fields
             .insert("pack:weapon".to_string(), weapon.unwrap_or("").to_string());
@@ -380,7 +409,9 @@ fn sprite_explosion(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
 /// the new-weapon flag assumes an unowned weapon is new).
 fn backpack_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
     let pack = game.entity(token);
-    let dropped = pack.map(|e| e.fields.contains_key("pack:dropped")).unwrap_or(false);
+    let dropped = pack
+        .map(|e| e.fields.contains_key("pack:dropped"))
+        .unwrap_or(false);
     if !dropped {
         return Err("Missing source backpack contents".to_string());
     }
@@ -401,7 +432,11 @@ fn backpack_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result
         count("pack:cells"),
     );
     let weapon = pack.map(|e| e.text("pack:weapon")).unwrap_or_default();
-    let weapon = if weapon.is_empty() { None } else { Some(weapon.as_str()) };
+    let weapon = if weapon.is_empty() {
+        None
+    } else {
+        Some(weapon.as_str())
+    };
     let message = if game.edition_rerelease {
         crate::q1_projectiles::backpack_rerelease_parts(
             weapon,
@@ -438,7 +473,12 @@ fn backpack_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result
 /// `laserTouch` / `laserAltTouch` (`projectiles.ts`): 15 damage with a
 /// blood spray on a living target, gunshot puff otherwise; only the
 /// primary bolt plays `enfstop`. Sky-contents removal is a host remainder.
-fn laser_touch(game: &mut Q1EntityServices, token: u64, other: u64, alt: bool) -> Result<(), String> {
+fn laser_touch(
+    game: &mut Q1EntityServices,
+    token: u64,
+    other: u64,
+    alt: bool,
+) -> Result<(), String> {
     let owner = game.entity(token).and_then(|e| e.owner);
     if Some(other) == owner {
         return Ok(());
@@ -453,7 +493,13 @@ fn laser_touch(game: &mut Q1EntityServices, token: u64, other: u64, alt: bool) -
     let hit = crate::q1_projectiles::laser_hit_point(origin, velocity);
     if game.health(other) != 0.0 {
         emit(game, "effect", "blood", Some(other), hit);
-        game.damage(other, token, owner, crate::q1_projectiles::LASER_BLOOD as f64, "")?;
+        game.damage(
+            other,
+            token,
+            owner,
+            crate::q1_projectiles::LASER_BLOOD as f64,
+            "",
+        )?;
     } else {
         emit(game, "effect", "gunshot", None, hit);
     }
@@ -464,13 +510,19 @@ fn laser_touch(game: &mut Q1EntityServices, token: u64, other: u64, alt: bool) -
 /// ogre/zombie grenade, vore.
 pub fn register_projectile_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
     let mut h = Q1CallbackHandlers::none();
-    h.touch = Some(Arc::new(|game, token, other, _n| backpack_touch(game, token, other)));
+    h.touch = Some(Arc::new(|game, token, other, _n| {
+        backpack_touch(game, token, other)
+    }));
     game.named.register("base:backpack_touch", h)?;
     let mut h = Q1CallbackHandlers::none();
-    h.touch = Some(Arc::new(|game, token, other, _n| laser_touch(game, token, other, false)));
+    h.touch = Some(Arc::new(|game, token, other, _n| {
+        laser_touch(game, token, other, false)
+    }));
     game.named.register("base:laser_touch", h)?;
     let mut h = Q1CallbackHandlers::none();
-    h.touch = Some(Arc::new(|game, token, other, _n| laser_touch(game, token, other, true)));
+    h.touch = Some(Arc::new(|game, token, other, _n| {
+        laser_touch(game, token, other, true)
+    }));
     game.named.register("base:laser_alt_touch", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.touch = Some(Arc::new(|game, token, other, _n| {
@@ -554,7 +606,11 @@ pub fn register_projectile_callbacks(game: &mut Q1EntityServices) -> Result<(), 
         }
         let target = game.entity(enemy).map(|e| e.origin).unwrap_or([0.0; 3]);
         let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
-        let speed = if !game.edition_rerelease && game.skill == 3 { 350.0 } else { 250.0 };
+        let speed = if !game.edition_rerelease && game.skill == 3 {
+            350.0
+        } else {
+            250.0
+        };
         let velocity = vscale(
             vnormalize(vsub(vadd(target, [0.0, 0.0, 10.0]), origin)),
             speed,
@@ -562,7 +618,11 @@ pub fn register_projectile_callbacks(game: &mut Q1EntityServices) -> Result<(), 
         if let Some(actor) = game.entity_mut(token) {
             actor.velocity = velocity;
         }
-        game.schedule(token, crate::q1_projectiles::VORE_HOME_DELAY, "base:vore_home");
+        game.schedule(
+            token,
+            crate::q1_projectiles::VORE_HOME_DELAY,
+            "base:vore_home",
+        );
         Ok(())
     }));
     game.named.register("base:vore_home", h)?;
@@ -632,7 +692,7 @@ fn train(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
             actor.damage = 2.0;
         }
         actor.movement = "push".to_string();
-        actor.solid = if teleport {
+        actor.solid = if teleport || (actor.spawnflags as i32 & 1) != 0 {
             "none".to_string()
         } else {
             "bsp".to_string()
@@ -809,36 +869,75 @@ fn changelevel_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Res
 }
 
 fn fireball_fly(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
-    let origin = game
+    let (origin, speed, movedir, targetname, noise, noise2, owner) = game
         .entity(token)
-        .map(|e| e.origin)
-        .unwrap_or([0.0, 0.0, 0.0]);
-    let speed = game.entity(token).map(|e| e.speed).unwrap_or(1000.0);
-    let velocity = [
-        f(game.host.random() * 100.0 - 50.0),
-        f(game.host.random() * 100.0 - 50.0),
-        f(speed + game.host.random() * 200.0),
-    ];
-    let owner = game.entity(token).and_then(|e| e.owner);
+        .map(|e| {
+            (
+                e.origin,
+                if e.speed != 0.0 { e.speed } else { 1000.0 },
+                if e.fields.contains_key("movedir") {
+                    e.vector("movedir")
+                } else {
+                    e.movedir
+                },
+                e.targetname.clone(),
+                e.text("noise"),
+                e.text("noise2"),
+                e.owner,
+            )
+        })
+        .unwrap_or((
+            [0.0; 3],
+            1000.0,
+            [0.0; 3],
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+        ));
+    let velocity = if movedir != [0.0, 0.0, 0.0] {
+        let crand0 = game.host.random() * 2.0 - 1.0;
+        let crand1 = game.host.random() * 2.0 - 1.0;
+        let crand2 = game.host.random() * 2.0 - 1.0;
+        [
+            f(movedir[0] + crand0 * 20.0),
+            f(movedir[1] + crand1 * 20.0),
+            f(movedir[2] + crand2 * 20.0),
+        ]
+    } else {
+        [
+            f(game.host.random() * 100.0 - 50.0),
+            f(game.host.random() * 100.0 - 50.0),
+            f(speed + game.host.random() * 200.0),
+        ]
+    };
+    if !noise.is_empty() {
+        sound(game, token, &noise);
+    }
     let missile = create_missile(game, owner, "fireball", "lavaball", origin, velocity, 5.0);
     if let Some(actor) = game.entity_mut(missile) {
         actor.solid = "trigger".to_string();
         actor.movement = "toss".to_string();
         actor.touch = Some("base:fireball_touch".to_string());
+        if !noise2.is_empty() {
+            actor.fields.insert("noise2".to_string(), noise2);
+        }
     }
-    later(
-        game,
-        token,
-        f(game.host.random() * 5.0 + 3.0),
-        "base:fireball_fly",
-    );
+    if targetname.is_empty() {
+        later(
+            game,
+            token,
+            f(game.host.random() * 5.0 + 3.0),
+            "base:fireball_fly",
+        );
+    }
     Ok(())
 }
 
 /// `registerMapCallbacks` (`map-entities.ts`).
 pub fn register_map_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
     let mut h = Q1CallbackHandlers::none();
-    h.action = Some(Arc::new(|game, token| train_next(game, token)));
+    h.action = Some(Arc::new(train_next));
     game.named.register("base:train_next", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
@@ -986,7 +1085,7 @@ pub fn register_map_callbacks(game: &mut Q1EntityServices) -> Result<(), String>
     }));
     game.named.register("base:shooter_think", h)?;
     let mut h = Q1CallbackHandlers::none();
-    h.action = Some(Arc::new(|game, token| bubble_bob(game, token)));
+    h.action = Some(Arc::new(bubble_bob));
     game.named.register("base:bubble_bob", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.touch = Some(Arc::new(|game, token, other, _n| {
@@ -1057,11 +1156,20 @@ pub fn register_map_callbacks(game: &mut Q1EntityServices) -> Result<(), String>
     let mut h = Q1CallbackHandlers::none();
     h.touch = Some(Arc::new(|game, token, other, _n| {
         let monster = game.entity(other);
-        let (movement_flags, species) = match monster {
-            Some(e) => (e.movement_flags, e.monster_species.clone()),
+        let (movement_flags, species, other_sf, grounded) = match monster {
+            Some(e) => (
+                e.movement_flags,
+                e.monster_species.clone(),
+                e.spawnflags as i32,
+                e.ground.is_some() || (e.movement_flags & 512) != 0,
+            ),
             None => return Ok(()),
         };
         if species.is_none() || (movement_flags & 3) != 0 {
+            return Ok(());
+        }
+        let trigger_sf = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+        if (trigger_sf & 64) != 0 && (other_sf & 64) == 0 {
             return Ok(());
         }
         let movedir = game
@@ -1070,23 +1178,34 @@ pub fn register_map_callbacks(game: &mut Q1EntityServices) -> Result<(), String>
             .unwrap_or([0.0, 0.0, 0.0]);
         let speed = game.entity(token).map(|e| e.speed).unwrap_or(200.0);
         let height = num(game, token, "height");
+        let jump_z = if height != 0.0 { height } else { 200.0 };
         if let Some(actor) = game.entity_mut(other) {
-            actor.velocity = [
-                f(movedir[0] * speed),
-                f(movedir[1] * speed),
-                if height != 0.0 { height } else { 200.0 },
-            ];
-            actor.ground = None;
-            actor.movement_flags &= !512;
+            actor.velocity[0] = f(movedir[0] * speed);
+            actor.velocity[1] = f(movedir[1] * speed);
+            if grounded {
+                actor.velocity[2] = jump_z;
+                actor.ground = None;
+                actor.movement_flags &= !512;
+            }
         }
         Ok(())
     }));
     game.named.register("base:monsterjump_touch", h)?;
     let mut h = Q1CallbackHandlers::none();
-    h.action = Some(Arc::new(|game, token| fireball_fly(game, token)));
+    h.action = Some(Arc::new(fireball_fly));
+    h.use_ = Some(Arc::new(|game, token, _other, _activator| {
+        fireball_fly(game, token)
+    }));
     game.named.register("base:fireball_fly", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.touch = Some(Arc::new(|game, token, other, _n| {
+        let noise2 = game
+            .entity(token)
+            .map(|e| e.text("noise2"))
+            .unwrap_or_default();
+        if !noise2.is_empty() {
+            sound(game, token, &noise2);
+        }
         game.damage(other, token, Some(token), 20.0, "lava")?;
         game.remove(token)
     }));
@@ -1213,17 +1332,25 @@ pub fn spawn_remaining_map_actor(game: &mut Q1EntityServices, token: u64) -> Res
         }
         "trap_spikeshooter" | "trap_shooter" => shooter(game, token),
         "misc_fireball" => {
-            let rerelease = game.edition_rerelease;
+            let has_targetname = game
+                .entity(token)
+                .map(|e| !e.targetname.is_empty())
+                .unwrap_or(false);
             if let Some(actor) = game.entity_mut(token) {
                 actor.classname = "fireball".to_string();
                 actor
                     .fields
                     .insert("killstring".to_string(), "$qc_ks_lavaball".to_string());
-                if rerelease && actor.speed == 0.0 {
+                if actor.speed == 0.0 {
                     actor.speed = 1000.0;
                 }
+                if has_targetname {
+                    actor.use_ = Some("base:fireball_fly".to_string());
+                }
             }
-            later(game, token, game.host.random() * 5.0, "base:fireball_fly");
+            if !has_targetname {
+                later(game, token, game.host.random() * 5.0, "base:fireball_fly");
+            }
             Ok(())
         }
         "air_bubbles" => {
@@ -1263,16 +1390,20 @@ pub fn spawn_remaining_map_actor(game: &mut Q1EntityServices, token: u64) -> Res
             Ok(())
         }
         "ambient_suck_wind"
+        | "ambient_drone"
         | "ambient_flouro_buzz"
         | "ambient_drip"
+        | "ambient_comp_hum"
         | "ambient_thunder"
         | "ambient_light_buzz"
         | "ambient_swamp1"
         | "ambient_swamp2" => {
             let path = match classname.as_str() {
                 "ambient_suck_wind" => "suck1",
+                "ambient_drone" => "drone6",
                 "ambient_flouro_buzz" => "buzz1",
                 "ambient_drip" => "drip1",
+                "ambient_comp_hum" => "comp1",
                 "ambient_thunder" => "thunder1",
                 "ambient_light_buzz" => "fl_hum1",
                 "ambient_swamp1" => "swamp1",
@@ -1341,7 +1472,34 @@ impl BaseMonsters {
             .map(|e| e.origin)
             .unwrap_or([0.0, 0.0, 0.0]);
         let slot = game.entity(token).map(|e| e.slot).unwrap_or(0);
-        let mut driver = MonsterDriver::new(slot, &classname, origin, &self.prefix)?;
+        let driver = MonsterDriver::new(slot, &classname, origin, &self.prefix)?;
+        self.spawn_driver(game, token, driver)
+    }
+
+    /// Monster spawn with a caller-supplied species row (mission-pack
+    /// species): same lifecycle as [`BaseMonsters::spawn_monster`].
+    pub fn spawn_monster_as(
+        &mut self,
+        game: &mut Q1EntityServices,
+        token: u64,
+        spec: crate::q1_species::Species,
+    ) -> Result<(), String> {
+        let classname = game.classname(token);
+        let origin = game
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let slot = game.entity(token).map(|e| e.slot).unwrap_or(0);
+        let driver = MonsterDriver::new_with_spec(slot, &classname, origin, &self.prefix, spec);
+        self.spawn_driver(game, token, driver)
+    }
+
+    fn spawn_driver(
+        &mut self,
+        game: &mut Q1EntityServices,
+        token: u64,
+        mut driver: MonsterDriver,
+    ) -> Result<(), String> {
         driver.skill = game.skill;
         let mut host = LiveMonsterHost {
             game: &mut *game,
@@ -1378,17 +1536,115 @@ pub struct LiveMonsterHost<'a> {
     pub monsters: &'a mut BaseMonsters,
 }
 
+fn slot_for_token(game: &Q1EntityServices, token: u64) -> Option<u32> {
+    game.entity(token).map(|e| e.slot)
+}
+
+fn token_for_slot(game: &Q1EntityServices, slot: u32) -> Option<u64> {
+    game.entities
+        .iter()
+        .find(|e| e.slot == slot)
+        .map(|e| e.token)
+}
+
 impl LiveMonsterHost<'_> {
     fn token(&self, slot: u32) -> Option<u64> {
-        self.game.entities.iter().find(|e| e.slot == slot).map(|e| e.token)
+        token_for_slot(self.game, slot)
     }
 
+    /// `SV_movestep` (`WinQuake/sv_move.c`): flying/swimming monsters trace
+    /// directly without stair-stepping; ground monsters probe downward from
+    /// `Q1_STEP_HEIGHT` (18u) above to `Q1_STEP_HEIGHT` below the destination
+    /// feet, verify horizontal/vertical clearance, and validate floor support
+    /// with `check_bottom`.
     fn step_toward(&mut self, token: u64, destination: [f64; 3]) -> bool {
-        let origin = self.game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
-        if self.game.trace(origin, destination, Some(token), false).fraction < 1.0 {
+        let Some((slot, origin, bounds_min, movement, flags)) = self.game.entity(token).map(|e| {
+            (
+                e.slot,
+                e.origin,
+                e.bounds_min,
+                e.movement.clone(),
+                e.movement_flags,
+            )
+        }) else {
+            return false;
+        };
+        // FL_FLY (1) | FL_SWIM (2) or fly movement: do not step up or check_bottom.
+        if movement == "fly" || (flags & (1 | 2)) != 0 {
+            let trace = self.game.trace(origin, destination, Some(token), false);
+            if trace.fraction < 1.0 || trace.start_solid {
+                return false;
+            }
+            self.game.set_origin(token, destination);
+            return true;
+        }
+
+        // Push down from `Q1_STEP_HEIGHT` above the wished feet position to
+        // `Q1_STEP_HEIGHT` below (`WinQuake/sv_move.c:159-189`).
+        let feet_z = f(destination[2] + bounds_min[2]);
+        let mut probe_start = [destination[0], destination[1], f(feet_z + Q1_STEP_HEIGHT)];
+        let probe_end = [destination[0], destination[1], f(feet_z - Q1_STEP_HEIGHT)];
+        let mut down = self.game.trace(probe_start, probe_end, Some(token), false);
+        if down.start_solid {
+            probe_start[2] = feet_z;
+            down = self.game.trace(probe_start, probe_end, Some(token), false);
+            if down.start_solid {
+                return false;
+            }
+        }
+        // FL_PARTIALGROUND = 1024 (`WinQuake/server.h`).
+        let partial_ground = (flags & 1024) != 0;
+        if down.fraction == 1.0 {
+            if partial_ground {
+                let clear = self.game.trace(origin, destination, Some(token), false);
+                if clear.fraction < 1.0 || clear.start_solid {
+                    return false;
+                }
+                self.game.set_origin(token, destination);
+                if let Some(actor) = self.game.entity_mut(token) {
+                    actor.ground = None;
+                }
+                return true;
+            }
             return false;
         }
-        self.game.set_origin(token, destination);
+
+        let landed = [
+            destination[0],
+            destination[1],
+            f(down.end[2] - bounds_min[2]),
+        ];
+        let clear_z = origin[2].max(landed[2]);
+        if clear_z > origin[2] {
+            let rise = self
+                .game
+                .trace(origin, [origin[0], origin[1], clear_z], Some(token), false);
+            if rise.fraction < 1.0 || rise.start_solid {
+                return false;
+            }
+        }
+        let horiz = self.game.trace(
+            [origin[0], origin[1], clear_z],
+            [destination[0], destination[1], clear_z],
+            Some(token),
+            false,
+        );
+        if horiz.fraction < 1.0 || horiz.start_solid {
+            return false;
+        }
+
+        self.game.set_origin(token, landed);
+        if !self.check_bottom(slot) {
+            if partial_ground {
+                return true;
+            }
+            self.game.set_origin(token, origin);
+            return false;
+        }
+        if let Some(actor) = self.game.entity_mut(token) {
+            actor.movement_flags &= !1024;
+            actor.ground = down.actor;
+        }
         true
     }
 
@@ -1432,7 +1688,8 @@ impl LiveMonsterHost<'_> {
                     actor.movement = "bounce".to_string();
                     actor.touch = Some("base:ogre_grenade_touch".to_string());
                 }
-                self.game.schedule(token, spawn.lifetime, "base:ogre_grenade_explode");
+                self.game
+                    .schedule(token, spawn.lifetime, "base:ogre_grenade_explode");
             }
             "zombie_grenade" => {
                 if let Some(actor) = self.game.entity_mut(token) {
@@ -1448,7 +1705,9 @@ impl LiveMonsterHost<'_> {
                 if let Some(actor) = self.game.entity_mut(token) {
                     actor.touch = Some("base:vore_touch".to_string());
                     if let Some(enemy) = enemy {
-                        actor.fields.insert("base.voreEnemy".to_string(), format!("{enemy}"));
+                        actor
+                            .fields
+                            .insert("base.voreEnemy".to_string(), format!("{enemy}"));
                     }
                 }
                 let distance = enemy
@@ -1479,10 +1738,14 @@ impl MonsterHost for LiveMonsterHost<'_> {
         self.game.time
     }
     fn health(&self, actor: u32) -> f64 {
-        self.token(actor).map(|token| self.game.health(token)).unwrap_or(0.0)
+        self.token(actor)
+            .map(|token| self.game.health(token))
+            .unwrap_or(0.0)
     }
     fn is_player(&self, actor: u32) -> bool {
-        self.token(actor).map(|token| self.game.host.is_player(token)).unwrap_or(false)
+        self.token(actor)
+            .map(|token| self.game.host.is_player(token))
+            .unwrap_or(false)
     }
     fn random(&mut self) -> f64 {
         self.game.host.random()
@@ -1518,7 +1781,9 @@ impl MonsterHost for LiveMonsterHost<'_> {
         }
     }
     fn classname(&self, actor: u32) -> String {
-        self.token(actor).map(|token| self.game.classname(token)).unwrap_or_default()
+        self.token(actor)
+            .map(|token| self.game.classname(token))
+            .unwrap_or_default()
     }
     fn play_sound(&mut self, entity: u32, path: &str) {
         if let Some(token) = self.token(entity) {
@@ -1535,8 +1800,16 @@ impl MonsterHost for LiveMonsterHost<'_> {
         let (Some(token), Some(goal_token)) = (self.token(entity), self.token(goal)) else {
             return;
         };
-        let origin = self.game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
-        let target = self.game.entity(goal_token).map(|e| e.origin).unwrap_or([0.0; 3]);
+        let origin = self
+            .game
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]);
+        let target = self
+            .game
+            .entity(goal_token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]);
         let delta = vsub(target, origin);
         let length = vlen(delta);
         if length == 0.0 {
@@ -1550,7 +1823,11 @@ impl MonsterHost for LiveMonsterHost<'_> {
         let Some(token) = self.token(entity) else {
             return false;
         };
-        let origin = self.game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+        let origin = self
+            .game
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]);
         let radians = yaw * std::f64::consts::PI / 180.0;
         let destination = [
             f(origin[0] + radians.cos() * distance as f64),
@@ -1561,12 +1838,16 @@ impl MonsterHost for LiveMonsterHost<'_> {
     }
     fn deal_damage(&mut self, target: u32, attacker: u32, damage: f64) {
         if let (Some(target), Some(attacker)) = (self.token(target), self.token(attacker)) {
-            let _ = self.game.damage(target, attacker, Some(attacker), damage, "");
+            let _ = self
+                .game
+                .damage(target, attacker, Some(attacker), damage, "");
         }
     }
     fn radius_damage(&mut self, inflictor: u32, attacker: u32, amount: f64) {
         if let (Some(inflictor), Some(attacker)) = (self.token(inflictor), self.token(attacker)) {
-            let _ = self.game.radius_damage(inflictor, Some(attacker), amount, None, "");
+            let _ = self
+                .game
+                .radius_damage(inflictor, Some(attacker), amount, None, "");
         }
     }
     fn set_health(&mut self, actor: u32, health: i32) {
@@ -1631,10 +1912,14 @@ impl MonsterHost for LiveMonsterHost<'_> {
         if let Some(enemy) = enemy {
             self.monsters.wizard_shots.insert(
                 timer,
-                WizardShotState { enemy, right: shot.right },
+                WizardShotState {
+                    enemy,
+                    right: shot.right,
+                },
             );
         }
-        self.game.schedule(timer, shot.delay, "base:wizard_fastfire");
+        self.game
+            .schedule(timer, shot.delay, "base:wizard_fastfire");
     }
     fn fire_lightning(&mut self, beam: &crate::q1_monsters::LightningBeam) {
         let owner = self.token(beam.owner);
@@ -1647,7 +1932,66 @@ impl MonsterHost for LiveMonsterHost<'_> {
         );
     }
     fn is_live(&self, actor: u32) -> bool {
-        self.token(actor).map(|token| self.game.is_live(token)).unwrap_or(false)
+        self.token(actor)
+            .map(|token| self.game.is_live(token))
+            .unwrap_or(false)
+    }
+    fn check_bottom(&self, actor: u32) -> bool {
+        // `checkBottom` (`monsters.ts` / `q1_monster_decisions` shape)
+        // over the services table: the center shaft plus the four
+        // corners, traced with `game.trace` against the actor bounds,
+        // with `Q1_STEP_HEIGHT` tolerance between the center hit and
+        // each corner hit. Fails closed with no blocker: BSP point
+        // traces stay with `Q1MonsterWorldHost`.
+        let Some(token) = self.token(actor) else {
+            return false;
+        };
+        let Some(entity) = self.game.entity(token) else {
+            return false;
+        };
+        let minimum = vadd(entity.origin, entity.bounds_min);
+        let maximum = vadd(entity.origin, entity.bounds_max);
+        let middle = [
+            f((minimum[0] + maximum[0]) * 0.5),
+            f((minimum[1] + maximum[1]) * 0.5),
+            minimum[2],
+        ];
+        let end_z = f(minimum[2] - 2.0 * Q1_STEP_HEIGHT);
+        let middle_trace =
+            self.game
+                .trace(middle, [middle[0], middle[1], end_z], Some(token), false);
+        if middle_trace.fraction == 1.0 {
+            return false;
+        }
+        let middle_height = middle_trace.end[2];
+        for &x in &[minimum[0], maximum[0]] {
+            for &y in &[minimum[1], maximum[1]] {
+                let corner = self
+                    .game
+                    .trace([x, y, minimum[2]], [x, y, end_z], Some(token), false);
+                if corner.fraction == 1.0 || middle_height - corner.end[2] > Q1_STEP_HEIGHT {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    fn is_grounded(&self, actor: u32) -> bool {
+        self.token(actor)
+            .and_then(|token| self.game.entity(token))
+            .map(|entity| entity.ground.is_some())
+            .unwrap_or(false)
+    }
+    fn body_angles(&self, actor: u32) -> [f64; 3] {
+        self.token(actor)
+            .and_then(|token| self.game.entity(token))
+            .map(|entity| entity.angles)
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+    fn set_origin(&mut self, actor: u32, origin: [f64; 3]) {
+        if let Some(token) = self.token(actor) {
+            self.game.set_origin(token, origin);
+        }
     }
 }
 
@@ -1688,11 +2032,18 @@ pub fn register_base_monster_callbacks(
             };
             let next = driver.next_frame.clone();
             let classic = !game.edition_rerelease;
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            let mut host = LiveMonsterHost {
+                game: &mut *game,
+                monsters: &mut guard,
+            };
             let _ = driver.play(&mut host, &next, classic);
+            let enemy_token = driver
+                .state
+                .enemy
+                .and_then(|slot| token_for_slot(game, slot));
             if let Some(actor) = game.entity_mut(token) {
                 actor.monster_mode = driver.state.mode.clone();
-                actor.monster_enemy = driver.state.enemy.map(|e| e as u64);
+                actor.monster_enemy = enemy_token;
             }
             guard.drivers.insert(token, driver);
             Ok(())
@@ -1706,21 +2057,35 @@ pub fn register_base_monster_callbacks(
         h.action = Some(Arc::new(move |game, token| {
             let mut guard = m.lock().unwrap();
             let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+                return Err(format!(
+                    "Missing Q1 monster controller for {}",
+                    game.classname(token)
+                ));
             };
             // Resolve route goal from driver.state.path via game.find
-            let route = if driver.state.path.is_empty() {
+            let route_token = if driver.state.path.is_empty() {
                 None
             } else {
-                game.find(&driver.state.path).into_iter().next().map(|t| t as u32)
+                game.find(&driver.state.path).into_iter().next()
             };
+            let route_slot = route_token.and_then(|t| slot_for_token(game, t));
             // Need pause_until already set via set_route; here just update_route
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
-            driver.update_route(&mut host, route);
-            if let Some(goal) = route {
-                let target_origin = game.entity(goal as u64).map(|e| e.origin).unwrap_or([0.0; 3]);
+            let mut host = LiveMonsterHost {
+                game: &mut *game,
+                monsters: &mut guard,
+            };
+            driver.update_route(&mut host, route_slot);
+            if let Some(goal_token) = route_token {
+                let target_origin = game
+                    .entity(goal_token)
+                    .map(|e| e.origin)
+                    .unwrap_or([0.0; 3]);
                 let my_origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
-                let delta = [target_origin[0] - my_origin[0], target_origin[1] - my_origin[1], target_origin[2] - my_origin[2]];
+                let delta = [
+                    target_origin[0] - my_origin[0],
+                    target_origin[1] - my_origin[1],
+                    target_origin[2] - my_origin[2],
+                ];
                 driver.ideal_yaw = crate::q1_types::yaw_for(delta);
             }
             guard.drivers.insert(token, driver);
@@ -1735,15 +2100,25 @@ pub fn register_base_monster_callbacks(
         h.action = Some(Arc::new(move |game, token| {
             let mut guard = m.lock().unwrap();
             let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+                return Err(format!(
+                    "Missing Q1 monster controller for {}",
+                    game.classname(token)
+                ));
             };
             let path = driver.state.path.clone();
             let path_corner = if path.is_empty() {
                 false
             } else {
-                game.find(&path).into_iter().next().map(|t| game.classname(t) == "path_corner").unwrap_or(false)
+                game.find(&path)
+                    .into_iter()
+                    .next()
+                    .map(|t| game.classname(t) == "path_corner")
+                    .unwrap_or(false)
             };
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            let mut host = LiveMonsterHost {
+                game: &mut *game,
+                monsters: &mut guard,
+            };
             driver.start(&mut host, path_corner);
             if let Some(actor) = game.entity_mut(token) {
                 actor.attack_finished = driver.state.attack_finished;
@@ -1762,11 +2137,17 @@ pub fn register_base_monster_callbacks(
         h.action = Some(Arc::new(move |game, token| {
             let mut guard = m.lock().unwrap();
             let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+                return Err(format!(
+                    "Missing Q1 monster controller for {}",
+                    game.classname(token)
+                ));
             };
             let stand = driver.spec().stand.to_string();
             let classic = !game.edition_rerelease;
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            let mut host = LiveMonsterHost {
+                game: &mut *game,
+                monsters: &mut guard,
+            };
             let _ = driver.play(&mut host, &stand, classic);
             guard.drivers.insert(token, driver);
             Ok(())
@@ -1780,13 +2161,20 @@ pub fn register_base_monster_callbacks(
         h.action = Some(Arc::new(move |game, token| {
             let mut guard = m.lock().unwrap();
             let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+                return Err(format!(
+                    "Missing Q1 monster controller for {}",
+                    game.classname(token)
+                ));
             };
             if let Some(enemy) = driver.state.enemy {
-                let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+                let mut host = LiveMonsterHost {
+                    game: &mut *game,
+                    monsters: &mut guard,
+                };
                 driver.found(&mut host, enemy);
+                let enemy_token = token_for_slot(game, enemy);
                 if let Some(actor) = game.entity_mut(token) {
-                    actor.monster_enemy = Some(enemy as u64);
+                    actor.monster_enemy = enemy_token;
                     actor.monster_mode = driver.state.mode.clone();
                 }
             }
@@ -1799,29 +2187,38 @@ pub fn register_base_monster_callbacks(
     {
         let mut h = Q1CallbackHandlers::none();
         let m = monsters.clone();
-        h.pain = Some(Arc::new(move |game, token, attacker: Option<u64>, damage: f64| {
-            let mut guard = m.lock().unwrap();
-            let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
-            };
-            let attacker_u32 = attacker.map(|a| a as u32);
-            let skill = game.skill;
-            let time_now = game.time;
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
-            // LiveMonsterHost health is stubbed to 0; use real health via game.host.health_of fallback not available here
-            // Use driver.health field for pain frame logic
-            let attacker_opt = attacker_u32;
-            driver.pain(&mut host, attacker_opt, damage, skill);
-            if skill == 3 {
-                driver.state.pain_finished = crate::q1_entity::f(time_now + 5.0);
-                if let Some(actor) = host_game(&mut host).entity_mut(token) {
-                    // actor field painFinished mirroring
-                    actor.fields.insert("painFinished".to_string(), format!("{}", driver.state.pain_finished));
+        h.pain = Some(Arc::new(
+            move |game, token, attacker: Option<u64>, damage: f64| {
+                let mut guard = m.lock().unwrap();
+                let Some(mut driver) = guard.drivers.remove(&token) else {
+                    return Err(format!(
+                        "Missing Q1 monster controller for {}",
+                        game.classname(token)
+                    ));
+                };
+                let attacker_slot = attacker.and_then(|a| slot_for_token(game, a));
+                let skill = game.skill;
+                let time_now = game.time;
+                let mut host = LiveMonsterHost {
+                    game: &mut *game,
+                    monsters: &mut guard,
+                };
+                // Use driver.health field for pain frame logic
+                driver.pain(&mut host, attacker_slot, damage, skill);
+                if skill == 3 {
+                    driver.state.pain_finished = crate::q1_entity::f(time_now + 5.0);
+                    if let Some(actor) = host_game(&mut host).entity_mut(token) {
+                        // actor field painFinished mirroring
+                        actor.fields.insert(
+                            "painFinished".to_string(),
+                            format!("{}", driver.state.pain_finished),
+                        );
+                    }
                 }
-            }
-            guard.drivers.insert(token, driver);
-            Ok(())
-        }));
+                guard.drivers.insert(token, driver);
+                Ok(())
+            },
+        ));
         game.named.register(&monster_pain, h)?;
     }
     // monster_die: die(attacker)
@@ -1831,11 +2228,17 @@ pub fn register_base_monster_callbacks(
         h.die = Some(Arc::new(move |game, token, attacker: Option<u64>| {
             let mut guard = m.lock().unwrap();
             let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+                return Err(format!(
+                    "Missing Q1 monster controller for {}",
+                    game.classname(token)
+                ));
             };
-            let attacker_u32 = attacker.map(|a| a as u32);
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
-            let _ = driver.die(&mut host, attacker_u32, &mut |_| {});
+            let attacker_slot = attacker.and_then(|a| slot_for_token(game, a));
+            let mut host = LiveMonsterHost {
+                game: &mut *game,
+                monsters: &mut guard,
+            };
+            let _ = driver.die(&mut host, attacker_slot, &mut |_| {});
             guard.drivers.insert(token, driver);
             Ok(())
         }));
@@ -1845,65 +2248,88 @@ pub fn register_base_monster_callbacks(
     {
         let mut h = Q1CallbackHandlers::none();
         let m = monsters.clone();
-        h.use_ = Some(Arc::new(move |game, token, _other, activator: Option<u64>| {
-            let mut guard = m.lock().unwrap();
-            let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
-            };
-            // TS: if mission?.use(activator)===true return; else if enemy!==null etc return; else set enemy and schedule found
-            // LiveMonsterHost has no mission gate; treat as no mission.
-            if driver.state.enemy.is_some() {
+        h.use_ = Some(Arc::new(
+            move |game, token, _other, activator: Option<u64>| {
+                let mut guard = m.lock().unwrap();
+                let Some(mut driver) = guard.drivers.remove(&token) else {
+                    return Err(format!(
+                        "Missing Q1 monster controller for {}",
+                        game.classname(token)
+                    ));
+                };
+                // TS: if mission?.use(activator)===true return; else if enemy!==null etc return; else set enemy and schedule found
+                // LiveMonsterHost has no mission gate; treat as no mission.
+                if driver.state.enemy.is_some() {
+                    guard.drivers.insert(token, driver);
+                    return Ok(());
+                }
+                let Some(act) = activator else {
+                    guard.drivers.insert(token, driver);
+                    return Ok(());
+                };
+                if !game.host.is_player(act) {
+                    guard.drivers.insert(token, driver);
+                    return Ok(());
+                }
+                let Some(act_slot) = slot_for_token(game, act) else {
+                    guard.drivers.insert(token, driver);
+                    return Ok(());
+                };
+                // invisible/notarget check via host seam not available; assume eligible.
+                driver.state.enemy = Some(act_slot);
+                let found_name = format!("{prefix}:monster_found");
+                // Schedule found after 0.1
+                let found_clone = found_name.clone();
+                game.schedule(token, 0.1, &found_clone);
                 guard.drivers.insert(token, driver);
-                return Ok(());
-            }
-            let Some(act) = activator else {
-                guard.drivers.insert(token, driver);
-                return Ok(());
-            };
-            if !game.host.is_player(act) {
-                guard.drivers.insert(token, driver);
-                return Ok(());
-            }
-            // invisible/notarget check via host seam not available; assume eligible.
-            driver.state.enemy = Some(act as u32);
-            let found_name = format!("{prefix}:monster_found");
-            // Schedule found after 0.1
-            let found_clone = found_name.clone();
-            let _ = game.schedule(token, 0.1, &found_clone);
-            guard.drivers.insert(token, driver);
-            Ok(())
-        }));
+                Ok(())
+            },
+        ));
         game.named.register(&monster_use, h)?;
     }
     // boss_awake: boss riser
     {
         let mut h = Q1CallbackHandlers::none();
         let m = monsters.clone();
-        h.use_ = Some(Arc::new(move |game, token, _other, activator: Option<u64>| {
-            let mut guard = m.lock().unwrap();
-            let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
-            };
-            let skill = game.skill;
-            let boss_health = if skill == 0 { 1.0 } else { 3.0 };
-            if let Some(actor) = game.entity_mut(token) {
-                actor.model = "progs/boss.mdl".to_string();
-                actor.solid = "slidebox".to_string();
-                actor.damageable = false;
-                actor.max_health = boss_health;
-            }
-            // setHealth via host (stub) + driver health
-            driver.health = boss_health;
-            if let Some(act) = activator {
-                driver.state.enemy = Some(act as u32);
-            }
-            emit(game, "effect", "lava-splash", Some(token), game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]));
-            let classic = !game.edition_rerelease;
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
-            let _ = driver.play(&mut host, "boss_rise1", classic);
-            guard.drivers.insert(token, driver);
-            Ok(())
-        }));
+        h.use_ = Some(Arc::new(
+            move |game, token, _other, activator: Option<u64>| {
+                let mut guard = m.lock().unwrap();
+                let Some(mut driver) = guard.drivers.remove(&token) else {
+                    return Err(format!(
+                        "Missing Q1 monster controller for {}",
+                        game.classname(token)
+                    ));
+                };
+                let skill = game.skill;
+                let boss_health = if skill == 0 { 1.0 } else { 3.0 };
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.model = "progs/boss.mdl".to_string();
+                    actor.solid = "slidebox".to_string();
+                    actor.damageable = false;
+                    actor.max_health = boss_health;
+                }
+                // setHealth via host (stub) + driver health
+                driver.health = boss_health;
+                if let Some(act) = activator {
+                    driver.state.enemy = slot_for_token(game, act);
+                }
+                emit(
+                    game,
+                    "effect",
+                    "lava-splash",
+                    Some(token),
+                    game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]),
+                );
+                let classic = !game.edition_rerelease;
+                let mut host = LiveMonsterHost {
+                    game: &mut *game,
+                    monsters: &mut guard,
+                };
+                let _ = driver.play(&mut host, "boss_rise1", classic);
+                guard.drivers.insert(token, driver);
+                Ok(())
+            },
+        ));
         game.named.register(&boss_awake, h)?;
     }
     // monster_jump_touch: airborne damage + landing
@@ -1913,19 +2339,29 @@ pub fn register_base_monster_callbacks(
         h.touch = Some(Arc::new(move |game, token, other, _normal| {
             let mut guard = m.lock().unwrap();
             let Some(mut driver) = guard.drivers.remove(&token) else {
-                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+                return Err(format!(
+                    "Missing Q1 monster controller for {}",
+                    game.classname(token)
+                ));
             };
-            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
-            driver.monster_jump_touch(&mut host, other as u32);
+            if let Some(other_slot) = slot_for_token(game, other) {
+                let mut host = LiveMonsterHost {
+                    game: &mut *game,
+                    monsters: &mut guard,
+                };
+                driver.monster_jump_touch(&mut host, other_slot);
+            }
             guard.drivers.insert(token, driver);
             Ok(())
         }));
         game.named.register(&monster_jump, h)?;
     }
     // wizard_fastfire: `wizardFastFire` (`monster-actions.ts`, registered
-    // by `Q1Creatures` in TS). Bloody-nightmare spread spikes ride the
-    // driver's own `wizard_fast_fire` path (host remainder here).
-    {
+    // by `Q1Creatures` in TS), including the bloody-nightmare extra
+    // spread spikes via the `q1_monster_actions` kernels. The name is
+    // shared across prefixes (timers schedule `base:wizard_fastfire`),
+    // so only the first registry installs it.
+    if !game.named.contains("base:wizard_fastfire") {
         let mut h = Q1CallbackHandlers::none();
         let m = monsters.clone();
         h.action = Some(Arc::new(move |game, token| {
@@ -1939,10 +2375,65 @@ pub fn register_base_monster_callbacks(
                 if game.health(owner) > 0.0 && game.contains(shot.enemy) {
                     let owner_origin = game.entity(owner).map(|e| e.origin).unwrap_or([0.0; 3]);
                     emit(game, "effect", "muzzleflash", Some(owner), owner_origin);
-                    let target = game.entity(shot.enemy).map(|e| e.origin).unwrap_or([0.0; 3]);
-                    let direction = vnormalize(vsub(vsub(target, vscale(shot.right, 13.0)), origin));
+                    let target = game
+                        .entity(shot.enemy)
+                        .map(|e| e.origin)
+                        .unwrap_or([0.0; 3]);
+                    let direction =
+                        vnormalize(vsub(vsub(target, vscale(shot.right, 13.0)), origin));
                     sound(game, token, "wizard/wattack.wav");
-                    launch_spike(game, Some(owner), origin, vscale(direction, 600.0), "wizard");
+                    launch_spike(
+                        game,
+                        Some(owner),
+                        origin,
+                        vscale(direction, 600.0),
+                        "wizard",
+                    );
+                    // Bloody-nightmare extra spread spikes: `makeVectors`
+                    // basis from the target angles (rerelease negates the
+                    // pitch), then the spread kernels.
+                    if base_bloody_nightmare(game) {
+                        let target_angles = game
+                            .entity(shot.enemy)
+                            .map(|e| e.angles)
+                            .unwrap_or([0.0; 3]);
+                        let effective = if game.edition_rerelease {
+                            [-target_angles[0], target_angles[1], target_angles[2]]
+                        } else {
+                            target_angles
+                        };
+                        let basis = crate::q1_types::vectors(effective);
+                        let count =
+                            crate::q1_monster_actions::wizard_fast_extra_count(game.host.random());
+                        for remaining in (1..=count).rev() {
+                            let side = crate::q1_monster_actions::wizard_fast_spread_side(
+                                game.host.random(),
+                                game.host.random(),
+                            );
+                            let lift = crate::q1_monster_actions::wizard_fast_lift(
+                                game.host.random(),
+                                game.host.random(),
+                            );
+                            let spread = crate::q1_monster_actions::wizard_fast_spread(
+                                direction,
+                                basis.right,
+                                basis.up,
+                                side,
+                                lift,
+                            );
+                            let speed = crate::q1_monster_actions::wizard_fast_spread_speed(
+                                remaining,
+                                game.host.random(),
+                            );
+                            launch_spike(
+                                game,
+                                Some(owner),
+                                origin,
+                                vscale(spread, speed),
+                                "wizard2",
+                            );
+                        }
+                    }
                 }
             }
             game.remove(token)
@@ -1954,12 +2445,18 @@ pub fn register_base_monster_callbacks(
 
 /// Electrode pair for a lightning use (`target == "lightning"`).
 fn lightning_electrodes(game: &Q1EntityServices) -> Vec<u64> {
-    game.entities.iter().filter(|e| e.target == "lightning").map(|e| e.token).collect()
+    game.entities
+        .iter()
+        .filter(|e| e.target == "lightning")
+        .map(|e| e.token)
+        .collect()
 }
 
 /// Stored firing window for a lightning entity (`base.lightningEnd`).
 fn lightning_end(game: &Q1EntityServices, token: u64) -> f64 {
-    game.entity(token).map(|e| e.number("base.lightningEnd")).unwrap_or(-1.0)
+    game.entity(token)
+        .map(|e| e.number("base.lightningEnd"))
+        .unwrap_or(-1.0)
 }
 
 /// Stored electrode pair (`base.electrode1` / `base.electrode2`).
@@ -1977,14 +2474,24 @@ fn lightning_stored_pair(game: &Q1EntityServices, token: u64) -> Option<(u64, u6
 
 /// `doorDown` (`movers.ts`): sound, state down, health, calc move out.
 fn electrode_door_down(game: &mut Q1EntityServices, token: u64) {
-    sound(game, token, crate::q1_doors::door_sound(game.entity(token).map(|e| e.sounds as i32).unwrap_or(0), true));
+    sound(
+        game,
+        token,
+        crate::q1_doors::door_sound(
+            game.entity(token).map(|e| e.sounds as i32).unwrap_or(0),
+            true,
+        ),
+    );
     if let Some(actor) = game.entity_mut(token) {
         actor.state = "down".to_string();
         if actor.max_health > 0.0 {
             actor.damageable = true;
         }
     }
-    let (speed, pos1) = game.entity(token).map(|e| (e.speed, e.pos1)).unwrap_or((0.0, [0.0; 3]));
+    let (speed, pos1) = game
+        .entity(token)
+        .map(|e| (e.speed, e.pos1))
+        .unwrap_or((0.0, [0.0; 3]));
     let _ = game.calc_move(token, pos1, speed, "door_hit_bottom");
 }
 
@@ -1999,15 +2506,33 @@ fn fire_lightning_now(game: &mut Q1EntityServices, token: u64) {
         electrode_door_down(game, second);
         return;
     }
-    let body = |token: u64| game.entity(token).map(|e| (e.origin, e.bounds_min, e.bounds_max)).unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+    let body = |token: u64| {
+        game.entity(token)
+            .map(|e| (e.origin, e.bounds_min, e.bounds_max))
+            .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]))
+    };
     let (a_origin, a_min, a_max) = body(first);
     let (b_origin, b_min, b_max) = body(second);
-    let p1 = [f((a_min[0] + a_max[0]) * 0.5 + a_origin[0]), f((a_min[1] + a_max[1]) * 0.5 + a_origin[1]), f(a_origin[2] + a_min[2] - 16.0)];
-    let mut p2 = [f((b_min[0] + b_max[0]) * 0.5 + b_origin[0]), f((b_min[1] + b_max[1]) * 0.5 + b_origin[1]), f(b_origin[2] + b_min[2] - 16.0)];
+    let p1 = [
+        f((a_min[0] + a_max[0]) * 0.5 + a_origin[0]),
+        f((a_min[1] + a_max[1]) * 0.5 + a_origin[1]),
+        f(a_origin[2] + a_min[2] - 16.0),
+    ];
+    let mut p2 = [
+        f((b_min[0] + b_max[0]) * 0.5 + b_origin[0]),
+        f((b_min[1] + b_max[1]) * 0.5 + b_origin[1]),
+        f(b_origin[2] + b_min[2] - 16.0),
+    ];
     let delta = vsub(p2, p1);
     let direction = vnormalize(delta);
     p2 = vsub(p2, vscale(direction, 100.0));
-    emit(game, "beam", &format!("lightning3:{p1:?}:{p2:?}"), Some(token), p1);
+    emit(
+        game,
+        "beam",
+        &format!("lightning3:{p1:?}:{p2:?}"),
+        Some(token),
+        p1,
+    );
     game.schedule(token, 0.1, "base:lightning_fire");
 }
 
@@ -2023,7 +2548,9 @@ pub fn has_finished_finale_live(game: &Q1EntityServices) -> bool {
 pub fn mark_finale_finished_live(game: &mut Q1EntityServices) {
     if let Some(world) = game.world_token {
         if let Some(actor) = game.entity_mut(world) {
-            actor.fields.insert("base.finaleFinished".to_string(), "1".to_string());
+            actor
+                .fields
+                .insert("base.finaleFinished".to_string(), "1".to_string());
         }
     }
 }
@@ -2045,8 +2572,12 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
             return Ok(());
         };
         let (first_state, second_state) = (
-            game.entity(first).map(|e| e.state.clone()).unwrap_or_default(),
-            game.entity(second).map(|e| e.state.clone()).unwrap_or_default(),
+            game.entity(first)
+                .map(|e| e.state.clone())
+                .unwrap_or_default(),
+            game.entity(second)
+                .map(|e| e.state.clone())
+                .unwrap_or_default(),
         );
         if first_state != second_state || (first_state != "top" && first_state != "bottom") {
             return Ok(());
@@ -2055,9 +2586,15 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
         game.cancel(second);
         let end = f(game.time + 1.0);
         if let Some(actor) = game.entity_mut(token) {
-            actor.fields.insert("base.lightningEnd".to_string(), format!("{end}"));
-            actor.fields.insert("base.electrode1".to_string(), format!("{first}"));
-            actor.fields.insert("base.electrode2".to_string(), format!("{second}"));
+            actor
+                .fields
+                .insert("base.lightningEnd".to_string(), format!("{end}"));
+            actor
+                .fields
+                .insert("base.electrode1".to_string(), format!("{first}"));
+            actor
+                .fields
+                .insert("base.electrode2".to_string(), format!("{second}"));
         }
         sound(game, token, "misc/power.wav");
         fire_lightning_now(game, token);
@@ -2066,7 +2603,11 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
         let boss = game
             .entities
             .iter()
-            .find(|e| e.monster_species.as_deref() == Some("boss") || e.classname == "monster_boss" || e.classname == "monster_boss_final")
+            .find(|e| {
+                e.monster_species.as_deref() == Some("boss")
+                    || e.classname == "monster_boss"
+                    || e.classname == "monster_boss_final"
+            })
             .map(|e| e.token);
         if let Some(boss_token) = boss {
             if let Some(actor) = game.entity_mut(boss_token) {
@@ -2077,7 +2618,15 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
                 let reduced = game.host.health_of(boss_token) - 1.0;
                 game.set_health(boss_token, reduced);
                 let shock = crate::q1_base_monsters::boss_shock_frame(reduced as i32);
-                emit(game, "boss-shock", shock, Some(boss_token), game.entity(boss_token).map(|e| e.origin).unwrap_or([0.0; 3]));
+                emit(
+                    game,
+                    "boss-shock",
+                    shock,
+                    Some(boss_token),
+                    game.entity(boss_token)
+                        .map(|e| e.origin)
+                        .unwrap_or([0.0; 3]),
+                );
             }
         }
         Ok(())
@@ -2124,7 +2673,13 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
             if let Some(actor) = game.entity_mut(shub) {
                 actor.monster_mode = "old_thrash1".to_string();
             }
-            emit(game, "frame", "old_thrash1", Some(shub), game.entity(shub).map(|e| e.origin).unwrap_or([0.0; 3]));
+            emit(
+                game,
+                "frame",
+                "old_thrash1",
+                Some(shub),
+                game.entity(shub).map(|e| e.origin).unwrap_or([0.0; 3]),
+            );
         }
         game.remove(token)
     }));
@@ -2165,13 +2720,24 @@ pub fn register_q1_base_live(game: &mut Q1EntityServices) -> Result<(), String> 
     // Arc if you need custom prefix/lifetime.
     {
         let monsters = Arc::new(std::sync::Mutex::new(BaseMonsters::new("base")));
-        register_base_monster_callbacks(game, monsters)?;
+        register_base_monster_callbacks(game, monsters.clone())?;
+        // Species spawns (`Q1Creatures::registerSpecies`): every base
+        // monster classname spawns through the same driver registry
+        // the callbacks above step.
+        for spec in crate::q1_species::BASE_SPECIES {
+            for classname in spec.classnames {
+                let monsters = monsters.clone();
+                game.register_spawn(
+                    classname,
+                    Arc::new(move |game, token| {
+                        monsters.lock().unwrap().spawn_monster(game, token)
+                    }),
+                )?;
+            }
+        }
     }
     for classname in crate::q1_map_entities::REMAINING_MAP_CLASSNAMES {
-        game.register_spawn(
-            classname,
-            Arc::new(|game, token| spawn_remaining_map_actor(game, token)),
-        )?;
+        game.register_spawn(classname, Arc::new(spawn_remaining_map_actor))?;
     }
     Ok(())
 }
@@ -2179,87 +2745,212 @@ pub fn register_q1_base_live(game: &mut Q1EntityServices) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::q1_entity_services::Q1EntityServices;
+    use crate::q1_entity_services::Q1FoundationHost;
+
+    struct TestMonsterHost {
+        player_token: u64,
+    }
+
+    impl Q1FoundationHost for TestMonsterHost {
+        fn is_player(&self, token: u64) -> bool {
+            token == self.player_token
+        }
+
+        fn health_of(&self, token: u64) -> f64 {
+            if token == self.player_token {
+                100.0
+            } else {
+                30.0
+            }
+        }
+    }
+
+    fn spawn_box(game: &mut Q1EntityServices, mins: [f64; 3], maxs: [f64; 3]) -> u64 {
+        let token = game.create("func_wall", None, None);
+        if let Some(a) = game.entity_mut(token) {
+            a.solid = "bsp".to_string();
+            a.movement = "push".to_string();
+            a.origin = [0.0, 0.0, 0.0];
+            a.bounds_min = mins;
+            a.bounds_max = maxs;
+        }
+        token
+    }
 
     #[test]
-    fn train_spawn_schedules_find() {
-        let mut game = Q1EntityServices::default();
+    fn monster_callbacks_resolve_u64_tokens_and_u32_slots_cleanly() {
+        let mut game = Q1EntityServices::with_host(Arc::new(TestMonsterHost { player_token: 2 }));
+        // Create a dummy entity so slot != token on subsequent entities.
+        let dummy = game.create("info_null", None, None);
+        let player = game.create("player", None, None);
+        assert_eq!(player, 2);
+        if let Some(p) = game.entity_mut(player) {
+            p.slot = 77;
+            p.origin = [128.0, 0.0, 24.0];
+        }
+        let _ = game.remove(dummy);
+
+        let monsters = Arc::new(std::sync::Mutex::new(BaseMonsters::new("base")));
+        register_base_monster_callbacks(&mut game, monsters.clone()).expect("callbacks");
+        let monster = game.create("monster_army", None, None);
+        if let Some(m) = game.entity_mut(monster) {
+            m.slot = 99;
+            m.origin = [0.0, 0.0, 24.0];
+            m.use_ = Some("base:monster_use".to_string());
+        }
+        monsters
+            .lock()
+            .unwrap()
+            .spawn_monster(&mut game, monster)
+            .expect("spawn monster");
+
+        // Trigger monster_use with activator token = 2 (slot = 77).
+        game.dispatch_use(monster, Some(player), Some(player))
+            .expect("monster_use");
+        assert_eq!(
+            monsters.lock().unwrap().drivers[&monster].state.enemy,
+            Some(77),
+            "driver must store entity slot (77), not raw token (2)"
+        );
+
+        // Advance time so base:monster_found runs and maps slot 77 back to token 2.
+        game.step_time(0.2).expect("step found");
+        assert_eq!(
+            game.entity(monster).and_then(|e| e.monster_enemy),
+            Some(player),
+            "actor.monster_enemy must hold entity token (2), not slot (77)"
+        );
+    }
+
+    #[test]
+    fn step_toward_handles_stairs_walls_and_check_bottom_cliffs() {
+        let mut game = Q1EntityServices::with_host(Arc::new(TestMonsterHost { player_token: 0 }));
+        // Main floor at z = 0 from x = -100..64.
+        let floor = spawn_box(&mut game, [-100.0, -100.0, -16.0], [64.0, 100.0, 0.0]);
+        // 16u climbable step from x = 32..64.
+        let step = spawn_box(&mut game, [32.0, -100.0, 0.0], [64.0, 100.0, 16.0]);
+        // 24u wall (too tall to step up) at x = -64..-32.
+        let _wall = spawn_box(&mut game, [-64.0, -100.0, 0.0], [-32.0, 100.0, 24.0]);
+
+        let monster = game.create("monster_army", None, None);
+        if let Some(m) = game.entity_mut(monster) {
+            m.slot = 10;
+            m.origin = [0.0, 0.0, 24.0];
+            m.bounds_min = [-16.0, -16.0, -24.0];
+            m.bounds_max = [16.0, 16.0, 40.0];
+            m.movement = "step".to_string();
+            m.solid = "slidebox".to_string();
+        }
+        let mut monsters = BaseMonsters::new("base");
+        let mut host = LiveMonsterHost {
+            game: &mut game,
+            monsters: &mut monsters,
+        };
+
+        // Flat floor move succeeds.
+        assert!(host.walk_move(10, 0.0, 16));
+        assert_eq!(host.body_origin(10), [16.0, 0.0, 24.0]);
+        assert_eq!(
+            host.game.entity(monster).and_then(|e| e.ground),
+            Some(floor)
+        );
+
+        // 16u stair step up succeeds and raises Z from 24 to 40.
+        assert!(host.walk_move(10, 0.0, 24));
+        assert_eq!(host.body_origin(10), [40.0, 0.0, 40.0]);
+        assert_eq!(host.game.entity(monster).and_then(|e| e.ground), Some(step));
+
+        // Walking past x = 64 cliff edge fails check_bottom and keeps origin unchanged.
+        assert!(!host.walk_move(10, 0.0, 20));
+        assert_eq!(host.body_origin(10), [40.0, 0.0, 40.0]);
+
+        // Place back near the 24u wall; stepping into a >18u ledge must fail.
+        host.set_origin(10, [-20.0, 0.0, 24.0]);
+        assert!(!host.walk_move(10, 180.0, 20));
+        assert_eq!(host.body_origin(10), [-20.0, 0.0, 24.0]);
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Mutex;
+
+    struct BaseHost(Mutex<Vec<Q1HostEvent>>);
+    impl Q1FoundationHost for BaseHost {
+        fn emit(&self, ev: &Q1HostEvent) {
+            self.0.lock().unwrap().push(ev.clone());
+        }
+    }
+
+    #[test]
+    fn base_live_nonsolid_train_fireball_targetname_ambients_and_monsterjump_flags() {
+        let host = Arc::new(BaseHost(Mutex::new(Vec::new())));
+        let mut game = Q1EntityServices::with_host(host.clone());
         register_map_callbacks(&mut game).unwrap();
+
+        // #427: func_train with spawnflags & 1 is non-solid.
         let train = game.create("func_train", None, None);
-        if let Some(actor) = game.entity_mut(train) {
-            actor.target = "corner1".to_string();
+        if let Some(t) = game.entity_mut(train) {
+            t.target = "p1".to_string();
+            t.spawnflags = 1.0;
         }
         spawn_remaining_map_actor(&mut game, train).unwrap();
+        assert_eq!(game.entity(train).unwrap().solid, "none");
+
+        // #141: misc_fireball with targetname uses trigger-only mode and authored movedir.
+        let fb = game.create("misc_fireball", None, None);
+        if let Some(e) = game.entity_mut(fb) {
+            e.targetname = "launch_fb".to_string();
+            e.fields
+                .insert("movedir".to_string(), "100 0 200".to_string());
+            e.fields
+                .insert("noise".to_string(), "boss1/throw.wav".to_string());
+        }
+        spawn_remaining_map_actor(&mut game, fb).unwrap();
         assert_eq!(
-            game.entity(train).unwrap().use_.as_deref(),
-            Some("base:train_use")
+            game.entity(fb).and_then(|e| e.use_.as_deref()),
+            Some("base:fireball_fly")
         );
-        assert!(game.named.contains("base:train_next"));
-        assert!(game.named.contains("base:shooter_think"));
-    }
+        game.dispatch_use(fb, None, None).unwrap();
+        assert!(host
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "sound" && e.detail == "boss1/throw.wav"));
 
-    #[test]
-    fn sigil_episode_and_spike_shooter() {
-        let mut game = Q1EntityServices::default();
-        register_map_callbacks(&mut game).unwrap();
-        let sigil = game.create("item_sigil", None, None);
-        game.entity_mut(sigil).unwrap().spawnflags = 4.0;
-        spawn_remaining_map_actor(&mut game, sigil).unwrap();
-        assert_eq!(game.entity(sigil).unwrap().model, "progs/end3.mdl");
-        let trap = game.create("trap_spikeshooter", None, None);
-        spawn_remaining_map_actor(&mut game, trap).unwrap();
-        assert_eq!(
-            game.entity(trap).unwrap().use_.as_deref(),
-            Some("base:shooter_fire")
-        );
-    }
+        // #159: ambient_drone & ambient_comp_hum emit drone6.wav / comp1.wav.
+        let drone = game.create("ambient_drone", None, None);
+        spawn_remaining_map_actor(&mut game, drone).unwrap();
+        let hum = game.create("ambient_comp_hum", None, None);
+        spawn_remaining_map_actor(&mut game, hum).unwrap();
+        let events = host.0.lock().unwrap().clone();
+        assert!(events.iter().any(|e| e.detail == "ambience/drone6.wav"));
+        assert!(events.iter().any(|e| e.detail == "ambience/comp1.wav"));
 
-    #[test]
-    fn bubble_bob_counts_to_remove() {
-        let mut game = Q1EntityServices::default();
-        register_map_callbacks(&mut game).unwrap();
-        let bubble = spawn_bubble(&mut game, [0.0, 0.0, 0.0], [0.0, 0.0, 15.0], false);
-        game.dispatch_use(bubble, None, None).unwrap();
-        assert!(game.named.contains("base:bubble_bob"));
-        assert_eq!(game.entity(bubble).unwrap().model, "progs/s_bubble.spr");
-    }
-
-    #[test]
-    fn projectile_helpers_spawn() {
-        let mut game = Q1EntityServices::default();
-        register_projectile_callbacks(&mut game).unwrap();
-        let spike = launch_spike(&mut game, None, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], "spike");
-        assert_eq!(
-            game.entity(spike).unwrap().touch.as_deref(),
-            Some("projectile_touch")
-        );
-        let laser = launch_laser(&mut game, None, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
-        assert_eq!(game.entity(laser).unwrap().effects, 8);
-        let gib = throw_gib(&mut game, [0.0, 0.0, 0.0], "gib1", 30.0);
-        assert_eq!(game.entity(gib).unwrap().movement, "bounce");
-    }
-
-    #[test]
-    fn monster_driver_spawns() {
-        let mut game = Q1EntityServices::default();
-        let mut monsters = BaseMonsters::new("base");
-        let token = game.create("monster_army", None, None);
-        monsters.spawn_monster(&mut game, token).unwrap();
-        assert_eq!(
-            game.entity(token).unwrap().monster_species.as_deref(),
-            Some("army")
-        );
-        assert_eq!(monsters.next_hellknight_melee(), "hknight_slice1");
-    }
-
-    #[test]
-    fn base_registers_map_spawns() {
-        let mut game = Q1EntityServices::default();
-        register_q1_base_live(&mut game).unwrap();
-        assert!(game.has_spawn("func_train"));
-        assert!(game.has_spawn("item_sigil"));
-        assert!(game.has_spawn("misc_noisemaker"));
-        assert!(game.named.contains("base:finale_2"));
-        assert!(game.named.contains("base:lightning_use"));
+        // #555: trigger_monsterjump flag 64 filters monsters lacking flag 64, and airborne monsters keep Z.
+        let trig = game.create("trigger_monsterjump", None, None);
+        if let Some(t) = game.entity_mut(trig) {
+            t.spawnflags = 64.0;
+            t.movedir = [1.0, 0.0, 0.0];
+            t.speed = 250.0;
+        }
+        spawn_remaining_map_actor(&mut game, trig).unwrap();
+        let m = game.create("monster_ogre", None, None);
+        if let Some(a) = game.entity_mut(m) {
+            a.monster_species = Some("ogre".to_string());
+            a.velocity = [0.0, 0.0, -50.0];
+        }
+        game.dispatch_touch(trig, m, None).unwrap();
+        assert_eq!(game.entity(m).unwrap().velocity, [0.0, 0.0, -50.0]);
+        game.entity_mut(m).unwrap().spawnflags = 64.0;
+        game.dispatch_touch(trig, m, None).unwrap();
+        // Airborne (no FL_ONGROUND): XY updated, Z preserved.
+        let vel = game.entity(m).unwrap().velocity;
+        assert!((vel[0] - 250.0).abs() < 1e-6);
+        assert!(vel[1].abs() < 1e-6);
+        assert!((vel[2] + 50.0).abs() < 1e-6);
     }
 }

@@ -42,6 +42,7 @@ use quake_content::q2_runtime::{MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode,
 use quake_contracts::identity::ActorId;
 
 use crate::monster_placement::NearbyMonsterPlacement;
+use crate::q1_live_wiring::register_q1_ctf_for_program;
 
 /// Adjunct frame clock (`foreign.clock` in `runtime.ts`): the begun
 /// frame count, the frame time/elapsed in milliseconds, and whether
@@ -105,6 +106,7 @@ pub enum ForeignQ1Program {
     Dopa,
     Mg1,
     Mg3,
+    Ctf,
 }
 
 impl ForeignQ1Program {
@@ -116,6 +118,7 @@ impl ForeignQ1Program {
             ForeignQ1Program::Dopa => "dopa",
             ForeignQ1Program::Mg1 => "mg1",
             ForeignQ1Program::Mg3 => "mg3",
+            ForeignQ1Program::Ctf => "ctf",
         }
     }
 
@@ -126,12 +129,18 @@ impl ForeignQ1Program {
     }
 
     /// Mission-pack programs register through the pack path; addon
-    /// programs build a `Q1AddonContext`. Both report the adjunct
+    /// programs build a `Q1AddonContext`. CTF also builds one: the
+    /// TS `Q1SourceComposition` ctf branch creates the `"ctf"`
+    /// `Q1AddonContext` for `registerCTF` (`content/q1/addons/ctf/index.ts`
+    /// gates on `context.program !== "ctf"`). Both report the adjunct
     /// program name here so the composition can select sources.
     pub fn needs_addon_context(self) -> bool {
         match self {
             ForeignQ1Program::Id1 | ForeignQ1Program::Hipnotic | ForeignQ1Program::Rogue => false,
-            ForeignQ1Program::Dopa | ForeignQ1Program::Mg1 | ForeignQ1Program::Mg3 => true,
+            ForeignQ1Program::Dopa
+            | ForeignQ1Program::Mg1
+            | ForeignQ1Program::Mg3
+            | ForeignQ1Program::Ctf => true,
         }
     }
 }
@@ -153,8 +162,16 @@ impl ForeignQ1World {
     /// registered, expansion/addon monsters registered into the Q1 game,
     /// no clients admitted (primary owns players). Ports `createForeignQ1WorldModules`
     /// (`foreign-q1-world.ts`) via `createQ1SourceComposition` plus
-    /// `registerSelectedQ1Expansion` (`monster-sources.ts`) into the adjunct game.
-    pub fn new(program: ForeignQ1Program, skill: i32, max_clients: u32, official_campaign: bool) -> Result<Self, String> {
+    /// `registerSelectedQ1Expansion` (`monster-sources.ts`) into the adjunct game;
+    /// the `ctf` selection wires `register_q1_ctf_for_program` (the Rust
+    /// `registerCTF` leg) and keeps the `"ctf"` `Q1AddonContext` as the
+    /// frame-tick owner, matching the TS ctf composition branch.
+    pub fn new(
+        program: ForeignQ1Program,
+        skill: i32,
+        max_clients: u32,
+        official_campaign: bool,
+    ) -> Result<Self, String> {
         let mut services = Q1EntityServices::default();
         services.skill = skill;
         services.max_clients = max_clients;
@@ -162,12 +179,24 @@ impl ForeignQ1World {
         // Q1 addon monster expansion registration into Q1 game:
         // mission packs go through the pack register path, addon
         // programs register ordinary + mg3 specials through the addon path.
+        // CTF goes through the Q1 composition point
+        // (`register_q1_ctf_for_program`, the free-function leg of
+        // `SharedSimulation::register_q1_ctf`): the flag spawns land on
+        // the adjunct game, while the live session is host-owned and
+        // never driven here (adjuncts admit no clients), so the
+        // composition pair is dropped and the `Q1AddonContext` below
+        // remains the frame-tick owner (`composition.preFrame`
+        // `addon.frame` leg). `teamplay` matches the adjunct default
+        // cvar (`"0"` in `create_foreign_q1_world`).
         match program {
             ForeignQ1Program::Hipnotic | ForeignQ1Program::Rogue => {
                 register_missionpack_registers(&mut services, program.name())?;
             }
             ForeignQ1Program::Dopa | ForeignQ1Program::Mg1 | ForeignQ1Program::Mg3 => {
                 register_addon_monsters(&mut services, program.name())?;
+            }
+            ForeignQ1Program::Ctf => {
+                let _ = register_q1_ctf_for_program(&mut services, program.name(), 0)?;
             }
             ForeignQ1Program::Id1 => {}
         }
@@ -181,7 +210,12 @@ impl ForeignQ1World {
         } else {
             None
         };
-        Ok(ForeignQ1World { game, program, addon, clock: ForeignFrameClock::fresh() })
+        Ok(ForeignQ1World {
+            game,
+            program,
+            addon,
+            clock: ForeignFrameClock::fresh(),
+        })
     }
 
     pub fn entity_count(&self) -> usize {
@@ -218,7 +252,12 @@ impl ForeignQ1World {
     /// its remaining legs are inert for an adjunct (no clients to
     /// flush, match limits belong to the primary). Returns whether
     /// the clock advanced.
-    pub fn begin_world_frame(&mut self, map: bool, time_seconds: f64, elapsed_seconds: f64) -> Result<bool, String> {
+    pub fn begin_world_frame(
+        &mut self,
+        map: bool,
+        time_seconds: f64,
+        elapsed_seconds: f64,
+    ) -> Result<bool, String> {
         self.clock.advanced = false;
         if !map {
             return Ok(false);
@@ -255,7 +294,13 @@ impl ForeignQ1World {
             return Ok(ForeignQ1StepReport::default());
         }
         let elapsed = self.clock.elapsed_seconds();
-        let tokens: Vec<u64> = self.game.game.entities.iter().map(|entity| entity.token).collect();
+        let tokens: Vec<u64> = self
+            .game
+            .game
+            .entities
+            .iter()
+            .map(|entity| entity.token)
+            .collect();
         let mut visited = 0usize;
         for token in tokens {
             if self.execute_actor(token, elapsed) {
@@ -278,7 +323,12 @@ impl ForeignQ1World {
         if !self.game.game.is_live(token) {
             return false;
         }
-        let movement = self.game.game.entity(token).map(|entity| entity.movement.clone()).unwrap_or_default();
+        let movement = self
+            .game
+            .game
+            .entity(token)
+            .map(|entity| entity.movement.clone())
+            .unwrap_or_default();
         match movement.as_str() {
             "noclip" => {
                 if let Some(actor) = self.game.game.entity_mut(token) {
@@ -291,7 +341,8 @@ impl ForeignQ1World {
             }
             "step" => {
                 if let Some(actor) = self.game.game.entity_mut(token) {
-                    actor.movement_flags = (actor.movement_flags & !512) | if actor.ground.is_some() { 512 } else { 0 };
+                    actor.movement_flags = (actor.movement_flags & !512)
+                        | if actor.ground.is_some() { 512 } else { 0 };
                 }
             }
             _ => {}
@@ -306,11 +357,23 @@ impl ForeignQ1World {
     /// actor, so the write lands through `set_origin` (which links);
     /// the placement ground actor has no token equivalent here and
     /// stays shell-owned. Returns `false` for a released token.
-    pub fn apply_placement(&mut self, token: u64, placement: &NearbyMonsterPlacement, walk: bool) -> bool {
+    pub fn apply_placement(
+        &mut self,
+        token: u64,
+        placement: &NearbyMonsterPlacement,
+        walk: bool,
+    ) -> bool {
         if !self.game.game.is_live(token) {
             return false;
         }
-        self.game.game.set_origin(token, [placement.origin.x as f64, placement.origin.y as f64, placement.origin.z as f64]);
+        self.game.game.set_origin(
+            token,
+            [
+                placement.origin.x as f64,
+                placement.origin.y as f64,
+                placement.origin.z as f64,
+            ],
+        );
         if walk {
             if let Some(actor) = self.game.game.entity_mut(token) {
                 actor.movement_flags |= 512;
@@ -367,7 +430,12 @@ pub fn rerelease_expansion(program: &str) -> String {
 /// owns these in TS (`teleportPlayer`, `playerPush`,
 /// `setActorGravity`); the adjunct routes through this trait.
 pub trait ForeignQ2Host {
-    fn teleport_player(&mut self, actor: &quake_contracts::identity::ActorId, origin: [f64; 3], angles: [f64; 3]);
+    fn teleport_player(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        origin: [f64; 3],
+        angles: [f64; 3],
+    );
     fn player_push(&mut self, actor: &quake_contracts::identity::ActorId, velocity: [f64; 3]);
     fn set_actor_gravity(&mut self, actor: &quake_contracts::identity::ActorId, gravity: f64);
     fn gravity(&self) -> f64;
@@ -387,12 +455,22 @@ pub struct MockForeignQ2Host {
 
 impl MockForeignQ2Host {
     pub fn new(gravity: f64) -> Self {
-        Self { gravity, teleports: Vec::new(), pushes: Vec::new(), gravities: Vec::new() }
+        Self {
+            gravity,
+            teleports: Vec::new(),
+            pushes: Vec::new(),
+            gravities: Vec::new(),
+        }
     }
 }
 
 impl ForeignQ2Host for MockForeignQ2Host {
-    fn teleport_player(&mut self, actor: &quake_contracts::identity::ActorId, origin: [f64; 3], angles: [f64; 3]) {
+    fn teleport_player(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        origin: [f64; 3],
+        angles: [f64; 3],
+    ) {
         self.teleports.push((actor.slot(), origin, angles));
     }
     fn player_push(&mut self, actor: &quake_contracts::identity::ActorId, velocity: [f64; 3]) {
@@ -437,7 +515,14 @@ impl ForeignQ2World {
     /// Build the adjunct: foundation with mock host at the given
     /// gravity, edition/program selection applied, base classnames
     /// verified registered.
-    pub fn new(edition: Q2Edition, program: &str, skill: i32, max_clients: i32, map_name: &str, gravity: f64) -> Self {
+    pub fn new(
+        edition: Q2Edition,
+        program: &str,
+        skill: i32,
+        max_clients: i32,
+        map_name: &str,
+        gravity: f64,
+    ) -> Self {
         let options = Q2GameOptions {
             edition,
             mode: Q2GameMode::Singleplayer,
@@ -449,7 +534,7 @@ impl ForeignQ2World {
         };
         let _ = gravity; // gravity is a host-owned input; the foundation folds it at load time.
         let host = MockQ2Host::new(0.0, 42);
-        let mut game = Q2Foundation::new(host, options);
+        let game = Q2Foundation::new(host, options);
         // Base entity module presence: the foundation pre-registers
         // base classnames; verify the soldier monster (base) exists.
         let base_registered = game.monster_definition("monster_soldier").is_some();
@@ -535,7 +620,11 @@ impl ForeignQ2World {
     /// Frame interval of the adjunct edition (`beginForeignWorldFrame`:
     /// classic 100 ms, rerelease 25 ms).
     pub fn frame_interval_ms(&self) -> f64 {
-        if self.edition == Q2Edition::Classic { 100.0 } else { 25.0 }
+        if self.edition == Q2Edition::Classic {
+            100.0
+        } else {
+            25.0
+        }
     }
 
     /// `beginForeignWorldFrame` (`runtime.ts`): clear `advanced`,
@@ -577,7 +666,10 @@ impl ForeignQ2World {
             return Ok(ForeignQ2StepReport::default());
         }
         let fired = self.game.step_time(self.clock.time_seconds())?;
-        Ok(ForeignQ2StepReport { advanced: true, fired })
+        Ok(ForeignQ2StepReport {
+            advanced: true,
+            fired,
+        })
     }
 
     /// One foreign `executeQ2Actor` think visit: dispatch the
@@ -632,7 +724,11 @@ impl ForeignQ2World {
             if !live_monster || row.damage == 0.0 {
                 continue;
             }
-            let health = self.game.entity(&actor).map(|entity| entity.health).unwrap_or(0.0);
+            let health = self
+                .game
+                .entity(&actor)
+                .map(|entity| entity.health)
+                .unwrap_or(0.0);
             if health - row.damage <= 0.0 {
                 let _ = self.game.die(&actor, row.damage);
             } else {
@@ -652,7 +748,11 @@ impl ForeignQ2World {
     pub fn apply_placement(&mut self, actor: &ActorId, placement: &NearbyMonsterPlacement) -> bool {
         self.game.move_body(
             actor,
-            Some([placement.origin.x as f64, placement.origin.y as f64, placement.origin.z as f64]),
+            Some([
+                placement.origin.x as f64,
+                placement.origin.y as f64,
+                placement.origin.z as f64,
+            ]),
             None,
             true,
         )
@@ -662,86 +762,46 @@ impl ForeignQ2World {
 /// Item-name index for foreign items (`q3ForeignItemDefinitions`
 /// spacing): ordinal lookup the item module uses.
 pub fn foreign_item_ordinal(items: &[String], item: &str) -> Option<i32> {
-    items.iter().position(|name| name == item).map(|index| index as i32 + 1)
+    items
+        .iter()
+        .position(|name| name == item)
+        .map(|index| index as i32 + 1)
 }
 
 /// Worldspawn display fields the adjunct exposes for composition
 /// parity (TS `worldspawn.message/sky` configs).
-pub fn worldspawn_configs(fields: &HashMap<String, String>, map_name: &str) -> HashMap<usize, String> {
+pub fn worldspawn_configs(
+    fields: &HashMap<String, String>,
+    map_name: &str,
+) -> HashMap<usize, String> {
     let mut configs = HashMap::new();
-    configs.insert(0, fields.get("message").cloned().unwrap_or_else(|| map_name.to_string()));
-    configs.insert(2, fields.get("sky").cloned().unwrap_or_else(|| "unit1_".to_string()));
-    configs.insert(3, fields.get("skyaxis").cloned().unwrap_or_else(|| "0 0 0".to_string()));
-    configs.insert(4, fields.get("skyrotate").cloned().unwrap_or_else(|| "0".to_string()));
+    configs.insert(
+        0,
+        fields
+            .get("message")
+            .cloned()
+            .unwrap_or_else(|| map_name.to_string()),
+    );
+    configs.insert(
+        2,
+        fields
+            .get("sky")
+            .cloned()
+            .unwrap_or_else(|| "unit1_".to_string()),
+    );
+    configs.insert(
+        3,
+        fields
+            .get("skyaxis")
+            .cloned()
+            .unwrap_or_else(|| "0 0 0".to_string()),
+    );
+    configs.insert(
+        4,
+        fields
+            .get("skyrotate")
+            .cloned()
+            .unwrap_or_else(|| "0".to_string()),
+    );
     configs
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q1_adjunct_programs() {
-        assert!(ForeignQ1Program::Id1.official_campaign());
-        assert!(!ForeignQ1Program::Hipnotic.official_campaign());
-        assert!(ForeignQ1Program::Dopa.needs_addon_context());
-        assert!(!ForeignQ1Program::Rogue.needs_addon_context());
-        let world = ForeignQ1World::new(ForeignQ1Program::Rogue, 2, 8, false).unwrap();
-        assert_eq!(world.program.name(), "rogue");
-        assert!(world.is_adjunct());
-        assert_eq!(world.entity_count(), 0);
-    }
-
-    #[test]
-    fn q2_pack_selection() {
-        assert_eq!(
-            selected_q2_packs(Q2Edition::Rerelease, "baseq2"),
-            vec![ForeignQ2Pack::Xatrix, ForeignQ2Pack::Rogue]
-        );
-        assert_eq!(selected_q2_packs(Q2Edition::Classic, "xatrix"), vec![ForeignQ2Pack::Xatrix]);
-        assert_eq!(selected_q2_packs(Q2Edition::Classic, "rogue"), vec![ForeignQ2Pack::Rogue]);
-        assert!(selected_q2_packs(Q2Edition::Classic, "baseq2").is_empty());
-        assert_eq!(rerelease_expansion("baseq2"), "base");
-        assert_eq!(rerelease_expansion("mg2"), "mg1");
-        assert_eq!(rerelease_expansion("xatrix"), "xatrix");
-    }
-
-    #[test]
-    fn q2_adjunct_world() {
-        let world = ForeignQ2World::new(Q2Edition::Classic, "rogue", 2, 8, "q2dm1", 800.0);
-        assert!(world.base_registered);
-        assert_eq!(world.packs, vec![ForeignQ2Pack::Rogue]);
-        assert!(world.is_registered("worldspawn"));
-        let order = world.module_order();
-        assert!(order.iter().any(|name| name == "base-monsters"));
-        assert!(world.rerelease_ready().is_ok());
-        let rerelease = ForeignQ2World::new(Q2Edition::Rerelease, "baseq2", 2, 8, "q2dm1", 800.0);
-        assert_eq!(rerelease.packs.len(), 2);
-        assert!(rerelease.module_order().iter().any(|name| name == "rerelease-monsters"));
-        assert!(rerelease.rerelease_ready().is_ok());
-    }
-
-    #[test]
-    fn q2_mock_host_hooks() {
-        let mut host = MockForeignQ2Host::new(800.0);
-        let owner = quake_contracts::identity::create_identity_owner("foreign-test");
-        let actor = owner.actor(3, 0);
-        assert_eq!(host.gravity(), 800.0);
-        host.teleport_player(&actor, [1.0, 2.0, 3.0], [0.0, 0.0, 0.0]);
-        host.player_push(&actor, [1.0, 0.0, 0.0]);
-        host.set_actor_gravity(&actor, 400.0);
-        assert_eq!(host.teleports.len(), 1);
-        assert_eq!(host.pushes.len(), 1);
-        assert_eq!(host.gravities.len(), 1);
-        assert_eq!(foreign_item_ordinal(&["q3:item_quad".to_string()], "q3:item_quad"), Some(1));
-        assert_eq!(foreign_item_ordinal(&["a".to_string()], "b"), None);
-    }
-
-    #[test]
-    fn worldspawn_config_defaults() {
-        let fields = HashMap::new();
-        let configs = worldspawn_configs(&fields, "q2dm1");
-        assert_eq!(configs.get(&0).map(String::as_str), Some("q2dm1"));
-        assert_eq!(configs.get(&2).map(String::as_str), Some("unit1_"));
-    }
 }

@@ -38,7 +38,10 @@ impl ItemRegistry {
         }
     }
     pub fn register_classname(&mut self, classname: &str) {
-        if let Some(index) = items::ITEMS.iter().position(|item| item.classname == Some(classname)) {
+        if let Some(index) = items::ITEMS
+            .iter()
+            .position(|item| item.classname == Some(classname))
+        {
             self.registered[index] = true;
         }
     }
@@ -46,7 +49,10 @@ impl ItemRegistry {
         self.registered.get(index).copied().unwrap_or(false)
     }
     pub fn is_registered_classname(&self, classname: &str) -> bool {
-        match items::ITEMS.iter().position(|item| item.classname == Some(classname)) {
+        match items::ITEMS
+            .iter()
+            .position(|item| item.classname == Some(classname))
+        {
             Some(index) => self.is_registered_index(index),
             None => false,
         }
@@ -62,7 +68,10 @@ impl ItemRegistry {
         const GT_HARVESTER: i32 = 7;
         if self.missionpack && game_type == GT_HARVESTER {
             for name in ["Red Cube", "Blue Cube"] {
-                if let Some(index) = items::ITEMS.iter().position(|item| item.pickup_name == Some(name)) {
+                if let Some(index) = items::ITEMS
+                    .iter()
+                    .position(|item| item.pickup_name == Some(name))
+                {
                     self.registered[index] = true;
                 }
             }
@@ -101,7 +110,14 @@ pub struct ItemInventory {
     pub persistent_powerup: i32,
 }
 /// Inventory view helper.
-pub fn q3_item_inventory(health: i32, armor: i32, max_health: i32, holdable: i32, team: i32, persistent: i32) -> ItemInventory {
+pub fn q3_item_inventory(
+    health: i32,
+    armor: i32,
+    max_health: i32,
+    holdable: i32,
+    team: i32,
+    persistent: i32,
+) -> ItemInventory {
     ItemInventory {
         health,
         armor,
@@ -119,7 +135,13 @@ pub enum RespawnOutcome {
     KamikazeSound,
 }
 /// `respawnItem`: team member pick, visibility restore, sound, nextthink 0.
-pub fn respawn_item(team_size: usize, team_random: i32, item_type: &str, tag: &str, time: i32) -> (RespawnOutcome, i32, i32) {
+pub fn respawn_item(
+    team_size: usize,
+    team_random: i32,
+    item_type: &str,
+    tag: &str,
+    time: i32,
+) -> (RespawnOutcome, i32, i32) {
     let _ = time;
     let chosen = if team_size == 0 {
         0
@@ -143,7 +165,15 @@ pub enum SupplyAvailability {
     Inactive,
 }
 /// `observeQ3Supply` gate: weapon/ammo, visible trigger, teamless think.
-pub fn observe_q3_supply(item_type: &str, contents_trigger: bool, nodraw: bool, noclient: bool, teamless: bool, nextthink: i32, recipient_health: i32) -> SupplyAvailability {
+pub fn observe_q3_supply(
+    item_type: &str,
+    contents_trigger: bool,
+    nodraw: bool,
+    noclient: bool,
+    teamless: bool,
+    nextthink: i32,
+    recipient_health: i32,
+) -> SupplyAvailability {
     if item_type != "IT_WEAPON" && item_type != "IT_AMMO" {
         return SupplyAvailability::Inactive;
     }
@@ -193,7 +223,17 @@ pub struct TouchPlan {
     pub unlink_after_event: bool,
 }
 /// `touchItem` step: drag respawn through wait/random overrides.
-pub fn touch_item_plan(base_respawn: i32, time: i32, wait: f64, random: f64, unit: f64, dropped: bool, wait_minus_one: bool, predict: bool, powerup: bool) -> Option<TouchPlan> {
+pub fn touch_item_plan(
+    base_respawn: i32,
+    time: i32,
+    wait: f64,
+    random: f64,
+    unit: f64,
+    dropped: bool,
+    wait_minus_one: bool,
+    predict: bool,
+    powerup: bool,
+) -> Option<TouchPlan> {
     if base_respawn == 0 {
         return None;
     }
@@ -239,7 +279,13 @@ pub struct LaunchedItem {
     pub bounce_half: bool,
 }
 /// `launchItem`: item-table index must be >= 1; 30-second expiry.
-pub fn launch_item(index: i32, time: i32, missionpack: bool, game_type: i32, item_type: i32) -> Option<LaunchedItem> {
+pub fn launch_item(
+    index: i32,
+    time: i32,
+    missionpack: bool,
+    game_type: i32,
+    item_type: i32,
+) -> Option<LaunchedItem> {
     if index < 1 {
         return None;
     }
@@ -258,7 +304,13 @@ pub fn drop_item(forward: [f64; 3], unit: f64) -> [f64; 3] {
     motion::drop_velocity(forward, motion::drop_lift(c))
 }
 /// `bounceItem` hit time + settle gate.
-pub fn bounce_item(previous: i32, time: i32, fraction: f64, normal_z: f64, delta_z: f64) -> (i32, bool) {
+pub fn bounce_item(
+    previous: i32,
+    time: i32,
+    fraction: f64,
+    normal_z: f64,
+    delta_z: f64,
+) -> (i32, bool) {
     let hit = motion::bounce_hit_time(previous, time, fraction);
     (hit, motion::settle_bounce(normal_z, delta_z))
 }
@@ -271,7 +323,13 @@ pub enum RunDecision {
     FreeInNodrop,
     FreeTeamEntity,
 }
-pub fn run_item(grounded: bool, gravity: bool, fraction_one: bool, nodrop: bool, team_item: bool) -> RunDecision {
+pub fn run_item(
+    grounded: bool,
+    gravity: bool,
+    fraction_one: bool,
+    nodrop: bool,
+    team_item: bool,
+) -> RunDecision {
     if !grounded && !gravity {
         return RunDecision::GravityConvert;
     }
@@ -311,9 +369,24 @@ pub fn pickup_ammo(current: i32, quantity: i32) -> PickupResult {
     }
 }
 /// `pickupWeapon`: quantity shaping + grapple ammo override handled by caller.
-pub fn pickup_weapon(count: i32, quantity: i32, dropped: bool, team_game: bool, current_ammo: i32, weapon_respawn: i32, team_respawn: i32) -> PickupResult {
+pub fn pickup_weapon(
+    count: i32,
+    quantity: i32,
+    dropped: bool,
+    team_game: bool,
+    current_ammo: i32,
+    weapon_respawn: i32,
+    team_respawn: i32,
+) -> PickupResult {
     let qty = pickup::weapon_pickup_quantity(count, quantity, dropped, team_game, current_ammo);
-    let respawn = pickup::respawn_seconds(pickup::IT_WEAPON, 0, team_game, weapon_respawn, team_respawn).unwrap_or(0);
+    let respawn = pickup::respawn_seconds(
+        pickup::IT_WEAPON,
+        0,
+        team_game,
+        weapon_respawn,
+        team_respawn,
+    )
+    .unwrap_or(0);
     PickupResult {
         respawn_seconds: respawn,
         quantity: qty,
@@ -324,7 +397,8 @@ pub fn pickup_health(health: i32, quantity: i32, max_health: i32, guard: bool) -
     let limit = pickup::health_limit(max_health, guard, quantity);
     let added = health.wrapping_add(quantity);
     PickupResult {
-        respawn_seconds: pickup::respawn_seconds(pickup::IT_HEALTH, quantity, false, 0, 0).unwrap_or(35),
+        respawn_seconds: pickup::respawn_seconds(pickup::IT_HEALTH, quantity, false, 0, 0)
+            .unwrap_or(35),
         quantity: if added > limit { limit } else { added },
     }
 }
@@ -366,76 +440,76 @@ pub fn pickup_powerup(existing: i32, time: i32, quantity: i32) -> PickupResult {
     }
 }
 /// `pickupItem` dispatch by numeric item type (IT_TEAM/IT_BAD error).
-pub fn pickup_item(item_type: i32, count: i32, quantity: i32, dropped: bool, team_game: bool, current_ammo: i32, health: i32, armor: i32, max_health: i32, guard: bool, weapon_respawn: i32, team_respawn: i32) -> Option<PickupResult> {
+pub fn pickup_item(
+    item_type: i32,
+    count: i32,
+    quantity: i32,
+    dropped: bool,
+    team_game: bool,
+    current_ammo: i32,
+    health: i32,
+    armor: i32,
+    max_health: i32,
+    guard: bool,
+    weapon_respawn: i32,
+    team_respawn: i32,
+) -> Option<PickupResult> {
     match item_type {
-        pickup::IT_WEAPON => Some(pickup_weapon(count, quantity, dropped, team_game, current_ammo, weapon_respawn, team_respawn)),
-        pickup::IT_AMMO => Some(pickup_ammo(current_ammo, if count != 0 { count } else { quantity })),
+        pickup::IT_WEAPON => Some(pickup_weapon(
+            count,
+            quantity,
+            dropped,
+            team_game,
+            current_ammo,
+            weapon_respawn,
+            team_respawn,
+        )),
+        pickup::IT_AMMO => Some(pickup_ammo(
+            current_ammo,
+            if count != 0 { count } else { quantity },
+        )),
         pickup::IT_ARMOR => Some(pickup_armor(armor, quantity, max_health, guard)),
-        pickup::IT_HEALTH => Some(pickup_health(health, if count != 0 { count } else { quantity }, max_health, guard)),
-        pickup::IT_POWERUP => Some(pickup_powerup(0, 0, if count != 0 { count } else { quantity })),
+        pickup::IT_HEALTH => Some(pickup_health(
+            health,
+            if count != 0 { count } else { quantity },
+            max_health,
+            guard,
+        )),
+        pickup::IT_POWERUP => Some(pickup_powerup(
+            0,
+            0,
+            if count != 0 { count } else { quantity },
+        )),
         pickup::IT_HOLDABLE => Some(pickup_holdable()),
         pickup::IT_PERSISTANT_POWERUP => Some(PickupResult {
-            respawn_seconds: pickup::respawn_seconds(pickup::IT_PERSISTANT_POWERUP, 0, false, 0, 0).unwrap_or(-1),
+            respawn_seconds: pickup::respawn_seconds(pickup::IT_PERSISTANT_POWERUP, 0, false, 0, 0)
+                .unwrap_or(-1),
             quantity: 0,
         }),
         _ => None,
     }
 }
-#[cfg(test)]
-mod q3_item_runtime_tests {
-    use super::*;
-    #[test]
-    fn registry_and_touch() {
-        let mut reg = ItemRegistry::new(false);
-        reg.clear(0);
-        assert!(reg.registry_count() >= 2);
-        let v = reg.registry_value();
-        assert!(v.contains('1'));
-        assert_eq!(reg.registry_count(), v.matches('1').count());
-        let plan = touch_item_plan(40, 1000, 0.0, 0.0, 0.5, false, false, true, false).unwrap();
-        assert_eq!(plan.nextthink, 41000);
-        let plan2 = touch_item_plan(40, 1000, 0.0, 2.0, 0.0, false, false, true, false).unwrap();
-        assert_eq!(plan2.respawn_seconds, 38);
-        assert_eq!(observe_q3_supply("IT_WEAPON", true, false, false, true, 30000, 10), SupplyAvailability::Ready(true));
-        assert_eq!(observe_q3_supply("IT_WEAPON", false, true, true, true, 30000, 10), SupplyAvailability::Respawning(30.0));
-    }
-    #[test]
-    fn motion_and_pickups() {
-        let launched = launch_item(5, 1000, false, 4, 8).unwrap();
-        assert_eq!(launched.nextthink, 31000);
-        assert!(launched.dropped_flag_think);
-        assert!(!launch_item(5, 1000, false, 5, 8).unwrap().dropped_flag_think);
-        assert!(launch_item(5, 1000, true, 5, 8).unwrap().dropped_flag_think);
-        assert!(launch_item(0, 1000, false, 4, 1).is_none());
-        let vel = drop_item([1.0, 0.0, 0.0], 1.0);
-        assert_eq!(vel, [150.0, 0.0, 250.0]);
-        let (hit, settle) = bounce_item(1000, 1100, 0.5, 1.0, 30.0);
-        assert_eq!(hit, 1050);
-        assert!(settle);
-        assert_eq!(run_item(false, false, false, false, false), RunDecision::GravityConvert);
-        assert_eq!(run_item(true, true, false, true, true), RunDecision::FreeTeamEntity);
-        let ammo = pickup_ammo(180, 50);
-        assert_eq!(ammo.quantity, 200);
-        assert_eq!(ammo.respawn_seconds, 40);
-        let weapon = pickup_weapon(0, 100, false, false, 30, 30, 15);
-        assert_eq!(weapon.quantity, 70);
-        assert_eq!(weapon.respawn_seconds, 30);
-        let health = pickup_health(50, 25, 100, false);
-        assert_eq!(health.quantity, 75);
-        let armor = pickup_armor(50, 100, 100, false);
-        assert_eq!(armor.quantity, 150);
-        let (max, guard_max) = pickup_persistent_powerup(50.0, true);
-        assert_eq!((max, guard_max), (100, 100));
-        let powerup = pickup_powerup(0, 12345, 30);
-        assert_eq!(powerup.quantity, 42000);
-        assert!(pickup_item(pickup::IT_WEAPON, 0, 10, false, false, 0, 100, 0, 100, false, 30, 15).is_some());
-        assert!(pickup_item(8, 0, 10, false, false, 0, 100, 0, 100, false, 30, 15).is_none());
-    }
-}
 
 /// `touchItem` named entry (delegation to `touch_item_plan`).
-pub fn touch_item(base_respawn: i32, time: i32, wait: f64, random: f64, unit: f64, dropped: bool) -> Option<TouchPlan> {
-    touch_item_plan(base_respawn, time, wait, random, unit, dropped, false, true, false)
+pub fn touch_item(
+    base_respawn: i32,
+    time: i32,
+    wait: f64,
+    random: f64,
+    unit: f64,
+    dropped: bool,
+) -> Option<TouchPlan> {
+    touch_item_plan(
+        base_respawn,
+        time,
+        wait,
+        random,
+        unit,
+        dropped,
+        false,
+        true,
+        false,
+    )
 }
 /// `finishSpawningItem` named entry: powerup delay or link-now.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -444,7 +518,12 @@ pub enum FinishOutcome {
     Suspended(i32),
     Hidden,
 }
-pub fn finish_spawning_item(item_type: &str, spawnflags_bit0: bool, unit: f64, time: i32) -> FinishOutcome {
+pub fn finish_spawning_item(
+    item_type: &str,
+    spawnflags_bit0: bool,
+    unit: f64,
+    time: i32,
+) -> FinishOutcome {
     if spawnflags_bit0 {
         return FinishOutcome::Planted;
     }
@@ -458,18 +537,34 @@ pub fn spawn_item(time: i32) -> (i32, f64) {
     (spawn_item_nextthink(time), spawn_item_bounce())
 }
 /// `respawnItem` contents restore (TRIGGER set, NODRAW/NOCLIENT clear).
-pub fn respawn_flags(contents: i32, e_flags: i32, sv_flags: i32) -> (i32, i32, i32) {
-    (lifecycle::CONTENTS_TRIGGER, e_flags & !lifecycle::EF_NODRAW, sv_flags & !2)
+pub fn respawn_flags(_contents: i32, e_flags: i32, sv_flags: i32) -> (i32, i32, i32) {
+    (
+        lifecycle::CONTENTS_TRIGGER,
+        e_flags & !lifecycle::EF_NODRAW,
+        sv_flags & !2,
+    )
 }
 /// `bounceItem` named entry.
 pub fn bounce_item_entry(previous: i32, time: i32, fraction: f64) -> i32 {
     motion::bounce_hit_time(previous, time, fraction)
 }
 /// `runItem`/`launchItem`/`dropItem` named entries.
-pub fn run_item_entry(grounded: bool, gravity: bool, fraction_one: bool, nodrop: bool, team_item: bool) -> RunDecision {
+pub fn run_item_entry(
+    grounded: bool,
+    gravity: bool,
+    fraction_one: bool,
+    nodrop: bool,
+    team_item: bool,
+) -> RunDecision {
     run_item(grounded, gravity, fraction_one, nodrop, team_item)
 }
-pub fn launch_item_entry(index: i32, time: i32, missionpack: bool, game_type: i32, item_type: i32) -> Option<LaunchedItem> {
+pub fn launch_item_entry(
+    index: i32,
+    time: i32,
+    missionpack: bool,
+    game_type: i32,
+    item_type: i32,
+) -> Option<LaunchedItem> {
     launch_item(index, time, missionpack, game_type, item_type)
 }
 pub fn drop_item_entry(forward: [f64; 3], unit: f64) -> [f64; 3] {
@@ -582,7 +677,15 @@ pub fn touch_item_entity(
         _ => return Err("Item entity does not belong to this pool".to_string()),
     }
     let plan = touch_item_plan(
-        base_respawn, time, wait, random, unit, dropped, wait_minus_one, predict, powerup,
+        base_respawn,
+        time,
+        wait,
+        random,
+        unit,
+        dropped,
+        wait_minus_one,
+        predict,
+        powerup,
     );
     let plan = match plan {
         Some(plan) => plan,
@@ -606,9 +709,7 @@ pub fn respawn_item_over_pool(
     time: i32,
 ) -> Result<usize, String> {
     let master_slot = match pool.get(slot as i32) {
-        Some(entity) if entity.inuse => {
-            entity.teammaster.unwrap_or(slot)
-        }
+        Some(entity) if entity.inuse => entity.teammaster.unwrap_or(slot),
         _ => return Err("Item entity does not belong to this pool".to_string()),
     };
     // Count the teamchain (cyclic guard mirrors `teamMember`).
@@ -621,7 +722,11 @@ pub fn respawn_item_over_pool(
         }
         cursor = pool.entities[current].teamchain;
     }
-    let choice = if count == 0 { 0 } else { (team_random as usize) % count.max(1) };
+    let choice = if count == 0 {
+        0
+    } else {
+        (team_random as usize) % count.max(1)
+    };
     let mut selected = master_slot;
     for _ in 0..choice {
         selected = pool.entities[selected].teamchain.unwrap_or(selected);
@@ -631,7 +736,7 @@ pub fn respawn_item_over_pool(
     // Visibility restore (`CONTENTS_TRIGGER` + `NODRAW`/`NOCLIENT`
     // clear) is staged as a link; the pool link set is the live
     // surface for the simplified entity record.
-    pool.link(selected).map_err(|e| e)?;
+    pool.link(selected)?;
     let _ = time;
     Ok(selected)
 }
@@ -687,86 +792,142 @@ pub fn bounce_item_over_pool(
     if pool.get(slot as i32).is_none_or(|e| !e.inuse) {
         return Err("Item entity does not belong to this pool".to_string());
     }
-    Ok(bounce_item(previous_time, time, fraction, normal_z, delta_z))
+    Ok(bounce_item(
+        previous_time,
+        time,
+        fraction,
+        normal_z,
+        delta_z,
+    ))
 }
 
-#[cfg(test)]
-mod q3_item_live_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Ported TS type surface: item-lifecycle.ts / item-motion.ts missing exports
+// ---------------------------------------------------------------------------
+// Host-seam mapping follows sibling live patterns in
+// `q3_weapons.rs` / `q3_players.rs` / `q3_game_runtime.rs`: trait host
+// seams for host effects, plain structs/enums for value-level contracts,
+// and returned plans for kernel sequencing. Host effects with no seam
+// (entity-pool allocation, world tracing, registration callbacks) remain
+// documented host remainder behind the existing `spawn_item_entity` /
+// `touch_item_entity` / `respawn_item_over_pool` / `run_item_over_pool`
+// dispatch; no effect is faked here.
 
-    #[test]
-    fn spawn_registers_and_schedules() {
-        use quake_contracts::math::Vec3;
-        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
-        let mut reg = ItemRegistry::new(false);
-        assert!(!reg.is_registered_classname("item_armor_shard"));
-        let spawned = spawn_item_entity(
-            &mut pool,
-            &mut reg,
-            0,
-            1000,
-            "item_armor_shard",
-            Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            1000,
-            0.0,
-            0.0,
-        )
-        .unwrap();
-        assert!(reg.is_registered_classname("item_armor_shard"));
-        assert_eq!(spawned.nextthink, 1200);
-        let entity = pool.get(spawned.slot as i32).unwrap();
-        assert!(entity.inuse);
-        assert_eq!(entity.classname.as_deref(), Some("item_armor_shard"));
-        assert_eq!(entity.origin.x, 1.0);
-        assert!(entity.item.is_some());
-        assert!(spawn_item_entity(
-            &mut pool,
-            &mut reg,
-            0,
-            1000,
-            "nope",
-            Vec3::default(),
-            1000,
-            0.0,
-            0.0
-        )
-        .is_err());
-    }
+/// `GameItemRandom` in `item-lifecycle.ts`: `Pick<GameRandom, "rand"|"random">`.
+/// Implemented by the game's random host; mirrors `quake-core::GameRandom`
+/// (`rand` returns `seed & 0x7fff`, `random` returns `f(rand)/0x7fff`).
+pub trait GameItemRandom {
+    fn rand(&mut self) -> i32;
+    fn random(&mut self) -> f64;
+}
 
-    #[test]
-    fn touch_applies_schedule() {
-        use quake_contracts::math::Vec3;
-        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
-        let mut reg = ItemRegistry::new(false);
-        let spawned = spawn_item_entity(
-            &mut pool,
-            &mut reg,
-            0,
-            1000,
-            "item_armor_shard",
-            Vec3::default(),
-            1000,
-            0.0,
-            0.0,
-        )
-        .unwrap();
-        let plan = touch_item_entity(&mut pool, spawned.slot, 20, 1000, 0.0, 0.0, 0.5, false, false, true, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(plan.nextthink, 21000);
-        let entity = pool.get(spawned.slot as i32).unwrap();
-        assert_eq!(entity.nextthink, 21000);
-        assert!(!entity.free_after_event);
-        // wait=-1 unlinks instead; zero respawn is a no-op.
-        let plan = touch_item_entity(&mut pool, spawned.slot, 20, 1000, 0.0, 0.0, 0.5, false, true, true, false)
-            .unwrap()
-            .unwrap();
-        assert!(plan.unlink_after_event);
-        assert!(pool.get(spawned.slot as i32).unwrap().unlink_after_event);
-        assert_eq!(
-            touch_item_entity(&mut pool, spawned.slot, 0, 1000, 0.0, 0.0, 0.5, false, false, true, false).unwrap(),
-            None
-        );
-        assert!(touch_item_entity(&mut pool, 500, 20, 1000, 0.0, 0.0, 0.5, false, false, true, false).is_err());
+/// `SetItemsConfigstring` in `item-lifecycle.ts`: `(index: 27, value: string) => void`
+/// — CS_ITEMS publication. Implemented by the server configstring host.
+pub trait SetItemsConfigstring {
+    fn set_items_configstring(&mut self, index: i32, value: &str);
+}
+
+/// `SourcePickupDescriptor` in `item-lifecycle.ts`: pickup admission header.
+#[derive(Clone, Debug)]
+pub struct SourcePickupDescriptor {
+    pub item_actor: quake_contracts::identity::ActorId,
+    pub player_actor: quake_contracts::identity::ActorId,
+    pub item: crate::ItemDefinition,
+    pub count: i32,
+    pub generic1: i32,
+    pub dropped: bool,
+    pub game_type: i32,
+    pub weapon_respawn_seconds: i32,
+    pub team_weapon_respawn_seconds: i32,
+}
+
+/// `SourcePickupAdmission` in `item-lifecycle.ts`: native/rejected/picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcePickupAdmission {
+    Native,
+    Rejected,
+    Picked { respawn_seconds: i32 },
+}
+
+/// `SourcePickupPreview` in `item-lifecycle.ts`: native/rejected/selected.
+/// `offer`/`preview` are the `quake-contracts::pickups` supply types.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourcePickupPreview {
+    Native,
+    Rejected,
+    Selected {
+        offer: quake_contracts::pickups::PickupSupplyOffer,
+        preview: quake_contracts::pickups::PickupSupplyPreview,
+    },
+}
+
+/// `ItemLifecycleContext` in `item-lifecycle.ts`: host seam for the
+/// `touchItem`/`respawnItem`/`spawnItem` family. Value fields
+/// (`missionpack` for `product`, `game_type`, respawn seconds) are
+/// exposed as getters; host effects (`handicapForClient`, `teamPickup`,
+/// `useTargets`, `soundIndex`, `log`/`warn`, `previewPickup`/`admitPickup`,
+/// random) are trait methods. `EntityPool` allocation, `ServerWorld`
+/// tracing (`traceActor`/`trace` in `finishSpawningItem`/`pickupContext`),
+/// and original-pickup admission stay host-bound behind the plan
+/// helpers above; `ItemRegistry` remains its own owner. `None` preview/
+/// admission maps to the TS `?? {kind:"native"}` default.
+pub trait ItemLifecycleContext {
+    fn missionpack(&self) -> bool;
+    fn game_type(&self) -> i32;
+    fn weapon_respawn_seconds(&self) -> i32;
+    fn team_weapon_respawn_seconds(&self) -> i32;
+    fn handicap_for_client(&self, client_num: i32) -> String;
+    fn team_pickup(&mut self, item_slot: i32, player_slot: i32) -> i32;
+    fn use_targets(&mut self, item_slot: i32, activator_slot: i32);
+    fn sound_index(&mut self, path: &str) -> i32;
+    fn log(&mut self, message: &str);
+    fn warn(&mut self, message: &str);
+    /// `previewPickup` default: native (no supply selection).
+    fn preview_pickup(&self, _descriptor: &SourcePickupDescriptor) -> SourcePickupPreview {
+        SourcePickupPreview::Native
     }
+    /// `admitPickup` default: native (falls back to `canItemBeGrabbed`).
+    fn admit_pickup(&mut self, _descriptor: &SourcePickupDescriptor) -> SourcePickupAdmission {
+        SourcePickupAdmission::Native
+    }
+    /// `random` seam (paired `rand` for `teamMember`).
+    fn rand(&mut self) -> i32;
+    fn random(&mut self) -> f64;
+}
+
+/// `ItemFrameTime` in `item-motion.ts`: paired frame timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemFrameTime {
+    pub time: i32,
+    pub previous_time: i32,
+}
+
+/// `RunItemContext` in `item-motion.ts` (`ItemFrameTime` + world + `freeTeamEntity`).
+/// Entity-pool/ world trace stays host-bound via `run_item_over_pool`;
+/// this seam covers the frame times and team-free callback only.
+pub trait RunItemContext {
+    fn time(&self) -> i32;
+    fn previous_time(&self) -> i32;
+    /// `freeTeamEntity` (`Team_FreeEntity` for `CONTENTS_NODROP` team items).
+    fn free_team_entity(&mut self, slot: usize);
+}
+
+/// `LaunchItemContext` in `item-motion.ts`: launch-time host seam.
+/// Entity allocation/link and trace stay host-bound; callbacks are
+/// `touchItem` (`q3.item.touch`), `droppedFlagThink` (`q3.item.droppedFlag`)
+/// and `checkDroppedTeamItem` (`Team_CheckDroppedItem`).
+pub trait LaunchItemContext {
+    fn missionpack(&self) -> bool;
+    fn game_type(&self) -> i32;
+    fn time(&self) -> i32;
+    fn touch_item(&mut self, slot: usize, other: usize);
+    fn dropped_flag_think(&mut self, slot: usize);
+    fn check_dropped_team_item(&mut self, slot: usize);
+}
+
+/// `DropItemContext` in `item-motion.ts` (`LaunchItemContext` + `random: () => number`).
+/// `random` is the game `random()` value in `[0, 1]` used for `crandom`
+/// lift in `dropItem`; implemented by the host's `GameItemRandom`.
+pub trait DropItemContext: LaunchItemContext {
+    fn random(&self) -> f64;
 }

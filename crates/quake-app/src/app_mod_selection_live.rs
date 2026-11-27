@@ -25,6 +25,8 @@
 
 use std::collections::HashSet;
 
+use quake_content::mod_selection_set::ModSelectionSet;
+use quake_content::mods_catalog::{DiscoveredGameplayMod, ResolvedGameplayMod};
 use quake_contracts::content::{
     create_mount_plan_id, ExecutableRecipe, ExecutionSelection, GameFamily, ProviderReference,
     ResolvedWeaponBehaviorSelection,
@@ -33,8 +35,6 @@ use quake_contracts::mods::{
     mod_selection_key, read_mod_selection, ModAvailability, ModDescription, ModPurpose,
     ModSelection,
 };
-use quake_content::mod_selection_set::ModSelectionSet;
-use quake_content::mods_catalog::{DiscoveredGameplayMod, ResolvedGameplayMod};
 
 use crate::scores;
 
@@ -124,7 +124,8 @@ pub fn gameplay_mods_mount_plan_id(product_id: &str) -> String {
 /// synthesizes the unavailable row for that product.
 pub trait ModSelectionHost {
     /// `discoverGameplayMods` over the product's opened mounts.
-    fn gameplay_mods(&self, product: &CatalogProduct) -> Result<Vec<DiscoveredGameplayMod>, String>;
+    fn gameplay_mods(&self, product: &CatalogProduct)
+        -> Result<Vec<DiscoveredGameplayMod>, String>;
     /// `applicationWeaponBehaviorChoices(catalog, expectation.id, …)`.
     fn weapon_behavior_choices(
         &self,
@@ -342,9 +343,9 @@ pub fn execution_kind(module: &ExecutionSelection) -> &'static str {
 /// `execution.some(module => module.role === "server-game" &&
 /// module.kind !== "typescript")`.
 pub fn has_non_typescript_server_game(execution: &[ExecutionSelection]) -> bool {
-    execution
-        .iter()
-        .any(|module| execution_role(module) == "server-game" && execution_kind(module) != "typescript")
+    execution.iter().any(|module| {
+        execution_role(module) == "server-game" && execution_kind(module) != "typescript"
+    })
 }
 
 /// `applyApplicationMods` result: the recipe with its
@@ -429,16 +430,24 @@ pub fn apply_application_mods(
 }
 
 /// `applyApplicationMods` gate facts: empty selection leaves the
-/// recipe unchanged; weapon behaviors need a TypeScript server-game.
+/// recipe unchanged; weapon behaviors fail when a non-TypeScript
+/// server-game module is present. The third argument is therefore
+/// [`has_non_typescript_server_game`]'s result (the TS `some`
+/// check), not a "has a TypeScript server-game" flag: a recipe
+/// carrying both a TypeScript and a native server-game still
+/// fails.
 pub fn apply_gate(
     selected_count: usize,
     has_weapon_behavior: bool,
-    server_game_typescript: bool,
+    has_non_typescript_server_game: bool,
 ) -> Result<ApplyOutcome, String> {
     if scores::mods_unchanged(selected_count) {
         return Ok(ApplyOutcome::Unchanged);
     }
-    if scores::weapon_behavior_needs_typescript(has_weapon_behavior, server_game_typescript) {
+    if scores::weapon_behavior_needs_typescript(
+        has_weapon_behavior,
+        !has_non_typescript_server_game,
+    ) {
         return Err("Selected projectile components require a shared weapon provider".to_string());
     }
     Ok(ApplyOutcome::Applied)

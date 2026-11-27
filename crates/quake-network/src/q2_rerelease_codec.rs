@@ -9,6 +9,9 @@
 //! is [`crate::q2pro_entity::EntityState`] and the player shape is
 //! [`crate::q2_vanilla::Q2PlayerState`].
 
+use std::collections::HashMap;
+
+use crate::kex_messages::{COORD_SHORT_SCALE, PROTOCOL_KEX, PROTOCOL_KEX_DEMOS};
 use crate::q2_constants::{
     ComError, CM_ANGLE1, CM_ANGLE2, CM_ANGLE3, CM_BUTTONS, CM_FORWARD, CM_IMPULSE, CM_SIDE, CM_UP,
     EPS_GUNANGLES, EPS_GUNOFFSET, EPS_M_ORIGIN2, EPS_M_VELOCITY2, EPS_STATS, EPS_VIEWANGLE2,
@@ -21,9 +24,10 @@ use crate::q2_constants::{
     U_ORIGIN2, U_ORIGIN3, U_REMOVE, U_RENDERFX16, U_RENDERFX8, U_SKIN16, U_SKIN8, U_SOLID, U_SOUND,
 };
 use crate::q2_message::{
-    Q2SzBuf, Q2Usercmd, msg_read_byte, msg_read_char, msg_read_data, msg_read_float, msg_read_long,
+    load_message, msg_read_byte, msg_read_char, msg_read_data, msg_read_float, msg_read_long,
     msg_read_long64, msg_read_short, msg_read_string, msg_read_word, msg_write_byte,
-    msg_write_float, msg_write_long, msg_write_long64, msg_write_short, msg_write_string,
+    msg_write_float, msg_write_long, msg_write_long64, msg_write_short, msg_write_string, Q2SzBuf,
+    Q2Usercmd,
 };
 use crate::q2_vanilla::{Q2PlayerState, Q2_RF_BEAM};
 use crate::q2pro_entity::EntityState;
@@ -74,7 +78,7 @@ pub fn combine_bits(lo: u32, hi: u8) -> u64 {
 
 /// `bitsHasHi`.
 pub fn bits_has_hi(bits: u64, hi_flag: u32) -> bool {
-    (((bits >> 32) as u64) & hi_flag as u64) != 0
+    ((bits >> 32) & hi_flag as u64) != 0
 }
 
 /// `widthOf(value, uint16Safe)`: 0 = byte, 1 = word, 2 = long.
@@ -416,16 +420,32 @@ pub fn read_delta_entity(
     to.number = number;
     let model16 = bits & U_MODEL16 as u64 != 0;
     if bits & U_MODEL as u64 != 0 {
-        to.modelindex = if model16 { msg_read_word(buf) } else { msg_read_byte(buf) };
+        to.modelindex = if model16 {
+            msg_read_word(buf)
+        } else {
+            msg_read_byte(buf)
+        };
     }
     if bits & U_MODEL2 as u64 != 0 {
-        to.modelindex2 = if model16 { msg_read_word(buf) } else { msg_read_byte(buf) };
+        to.modelindex2 = if model16 {
+            msg_read_word(buf)
+        } else {
+            msg_read_byte(buf)
+        };
     }
     if bits & U_MODEL3 as u64 != 0 {
-        to.modelindex3 = if model16 { msg_read_word(buf) } else { msg_read_byte(buf) };
+        to.modelindex3 = if model16 {
+            msg_read_word(buf)
+        } else {
+            msg_read_byte(buf)
+        };
     }
     if bits & U_MODEL4 as u64 != 0 {
-        to.modelindex4 = if model16 { msg_read_word(buf) } else { msg_read_byte(buf) };
+        to.modelindex4 = if model16 {
+            msg_read_word(buf)
+        } else {
+            msg_read_byte(buf)
+        };
     }
     if bits & U_FRAME16 as u64 != 0 {
         to.frame = msg_read_word(buf);
@@ -1015,11 +1035,7 @@ pub fn read_player_state_fields(
 }
 
 /// `readPlayerStateDelta` (q2repro): flags word + extraflags byte + fields.
-pub fn read_player_state_delta(
-    buf: &mut Q2SzBuf,
-    from: &Q2PlayerState,
-    to: &mut Q2PlayerState,
-) {
+pub fn read_player_state_delta(buf: &mut Q2SzBuf, from: &Q2PlayerState, to: &mut Q2PlayerState) {
     let flags = msg_read_word(buf);
     let extraflags = msg_read_byte(buf);
     read_player_state_fields(buf, from, to, flags, extraflags);
@@ -1053,6 +1069,31 @@ pub fn read_delta_usercmd(buf: &mut Q2SzBuf, from: &Q2Usercmd) -> Result<Q2Userc
     Ok(crate::q2_message::msg_read_delta_usercmd(buf, from))
 }
 
+/// `ClcBatchMoveError` (`clc_batch_move.ts`): batch-move bitstream
+/// failure whose `Error.message` is the failure text and whose
+/// `Error.name` is `"ClcBatchMoveError"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClcBatchMoveError {
+    pub message: String,
+}
+
+impl ClcBatchMoveError {
+    /// `Error.name` in TS (`"ClcBatchMoveError"`).
+    pub const NAME: &'static str = "ClcBatchMoveError";
+
+    pub fn new(message: String) -> Self {
+        Self { message }
+    }
+}
+
+impl std::fmt::Display for ClcBatchMoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ClcBatchMoveError {}
+
 /// LSB-first bit reader over a `Q2SzBuf` (`BitReader` in
 /// `clc_batch_move.ts`).
 pub struct BitReader<'a> {
@@ -1063,16 +1104,20 @@ pub struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     pub fn new(buf: &'a mut Q2SzBuf) -> Self {
-        Self { buf, bitbuf: 0, left: 0 }
+        Self {
+            buf,
+            bitbuf: 0,
+            left: 0,
+        }
     }
 
-    fn fill(&mut self, bits: u32) -> Result<(), ComError> {
+    fn fill(&mut self, bits: u32) -> Result<(), ClcBatchMoveError> {
         while self.left < bits {
             let byte = msg_read_byte(self.buf);
             if byte < 0 {
-                return Err(ComError::new(
-                    ERR_DROP,
-                    "clc batch move: truncated message (bitreader ran past end of buffer)".to_string(),
+                return Err(ClcBatchMoveError::new(
+                    "clc batch move: truncated message (bitreader ran past end of buffer)"
+                        .to_string(),
                 ));
             }
             self.bitbuf |= (byte as u32) << self.left;
@@ -1082,7 +1127,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// `readUnsigned`.
-    pub fn read_unsigned(&mut self, bits: u32) -> Result<u32, ComError> {
+    pub fn read_unsigned(&mut self, bits: u32) -> Result<u32, ClcBatchMoveError> {
         self.fill(bits)?;
         let value = self.bitbuf & ((1u32 << bits) - 1);
         self.bitbuf >>= bits;
@@ -1091,7 +1136,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// `readSigned`.
-    pub fn read_signed(&mut self, bits: u32) -> Result<i32, ComError> {
+    pub fn read_signed(&mut self, bits: u32) -> Result<i32, ClcBatchMoveError> {
         let value = self.read_unsigned(bits)? as i32;
         let sign_bit = 1i32 << (bits - 1);
         Ok((value ^ sign_bit) - sign_bit)
@@ -1099,7 +1144,10 @@ impl<'a> BitReader<'a> {
 }
 
 /// `readBatchMoveAngleComponent`.
-pub fn read_batch_move_angle_component(br: &mut BitReader, prev_angle: i32) -> Result<i32, ComError> {
+pub fn read_batch_move_angle_component(
+    br: &mut BitReader,
+    prev_angle: i32,
+) -> Result<i32, ClcBatchMoveError> {
     if br.read_unsigned(1)? != 0 {
         Ok(prev_angle + br.read_signed(8)?)
     } else {
@@ -1116,7 +1164,11 @@ pub struct BitWriter<'a> {
 
 impl<'a> BitWriter<'a> {
     pub fn new(buf: &'a mut Q2SzBuf) -> Self {
-        Self { buf, bitbuf: 0, left: 0 }
+        Self {
+            buf,
+            bitbuf: 0,
+            left: 0,
+        }
     }
 
     /// `writeUnsigned`.
@@ -1182,17 +1234,21 @@ pub fn decode_batch_cmd(
     br: &mut BitReader,
     prev: Option<&Q2Usercmd>,
     classic_fields: bool,
-) -> Result<Q2Usercmd, ComError> {
+) -> Result<Q2Usercmd, ClcBatchMoveError> {
     let mut cmd = seed_from_prev(prev);
     if br.read_unsigned(1)? == 0 {
         return Ok(cmd);
     }
     let bits = br.read_unsigned(8)? as i32;
     if bits & CM_ANGLE1 != 0 {
-        cmd.angles[0] = read_batch_move_angle_component(br, prev.map(|p| p.angles[0] as i32).unwrap_or(0))? as i16;
+        cmd.angles[0] =
+            read_batch_move_angle_component(br, prev.map(|p| p.angles[0] as i32).unwrap_or(0))?
+                as i16;
     }
     if bits & CM_ANGLE2 != 0 {
-        cmd.angles[1] = read_batch_move_angle_component(br, prev.map(|p| p.angles[1] as i32).unwrap_or(0))? as i16;
+        cmd.angles[1] =
+            read_batch_move_angle_component(br, prev.map(|p| p.angles[1] as i32).unwrap_or(0))?
+                as i16;
     }
     if bits & CM_ANGLE3 != 0 {
         cmd.angles[2] = br.read_signed(16)? as i16;
@@ -1205,8 +1261,7 @@ pub fn decode_batch_cmd(
     }
     if bits & CM_UP != 0 {
         if !classic_fields {
-            return Err(ComError::new(
-                ERR_DROP,
+            return Err(ClcBatchMoveError::new(
                 "clc_q2pro_move_batched (1038): CM_UP bit set -- q2repro's own decoder rejects this".to_string(),
             ));
         }
@@ -1320,25 +1375,22 @@ pub fn read_batch_move(
     buf: &mut Q2SzBuf,
     nodelta: bool,
     classic_fields: bool,
-) -> Result<BatchMove, ComError> {
+) -> Result<BatchMove, ClcBatchMoveError> {
     let lastframe = if nodelta { -1 } else { msg_read_long(buf) };
     let num_dups = msg_read_byte(buf);
     if num_dups < 0 {
-        return Err(ComError::new(
-            ERR_DROP,
+        return Err(ClcBatchMoveError::new(
             "clc_q2pro_move_batched (1038): truncated message (num_dups)".to_string(),
         ));
     }
     if (num_dups as usize) >= MAX_CLC_BATCH_MOVE_FRAMES - 1 {
-        return Err(ComError::new(
-            ERR_DROP,
+        return Err(ClcBatchMoveError::new(
             "clc_q2pro_move_batched (1038): num_dups out of range".to_string(),
         ));
     }
     let lightlevel = msg_read_byte(buf);
     if lightlevel < 0 {
-        return Err(ComError::new(
-            ERR_DROP,
+        return Err(ClcBatchMoveError::new(
             "clc_q2pro_move_batched (1038): truncated message (lightlevel)".to_string(),
         ));
     }
@@ -1362,7 +1414,11 @@ pub fn read_batch_move(
             }
         }
     }
-    Ok(BatchMove { lastframe, num_dups, frames })
+    Ok(BatchMove {
+        lastframe,
+        num_dups,
+        frames,
+    })
 }
 
 /// `ServerDataParamsT` subset for the rerelease wire.
@@ -1444,12 +1500,20 @@ pub fn read_server_data(buf: &mut Q2SzBuf) -> RereleaseServerData {
 
 /// `encodeFrameFlags` / `decodeFrameFlags`.
 pub fn encode_frame_flags(surpress_count: i32) -> i32 {
-    if surpress_count != 0 { FF_SUPPRESSED } else { 0 }
+    if surpress_count != 0 {
+        FF_SUPPRESSED
+    } else {
+        0
+    }
 }
 
 /// `decodeFrameFlags`.
 pub fn decode_frame_flags(frame_flags: i32) -> i32 {
-    if frame_flags & FF_SUPPRESSED != 0 { 1 } else { 0 }
+    if frame_flags & FF_SUPPRESSED != 0 {
+        1
+    } else {
+        0
+    }
 }
 
 /// `writePacketEntitiesBegin` (no-op on the rerelease wire).
@@ -1476,7 +1540,9 @@ pub struct RereleaseFrameCodec {
 
 impl RereleaseFrameCodec {
     pub fn new() -> Self {
-        Self { pending_extraflags: 0 }
+        Self {
+            pending_extraflags: 0,
+        }
     }
 
     /// `writeFrame` (q2repro): header, extended playerstate flags+body;
@@ -1492,7 +1558,11 @@ impl RereleaseFrameCodec {
         ps_to: &Q2PlayerState,
     ) -> Result<(), ComError> {
         msg_write_byte(buf, SVC_FRAME)?;
-        let offset = if lastframe == -1 { 31 } else { framenum - lastframe };
+        let offset = if lastframe == -1 {
+            31
+        } else {
+            framenum - lastframe
+        };
         let encoded = (framenum & 0x07ffffff) | ((offset & 0x1f) << 27);
         msg_write_long(buf, encoded)?;
         msg_write_byte(buf, encode_frame_flags(suppress_count))?;
@@ -1508,15 +1578,15 @@ impl RereleaseFrameCodec {
     }
 
     /// `readFrameHeader` (q2repro).
-    pub fn read_frame_header(
-        &mut self,
-        buf: &mut Q2SzBuf,
-        areabits: &mut [u8],
-    ) -> FrameHeader {
+    pub fn read_frame_header(&mut self, buf: &mut Q2SzBuf, areabits: &mut [u8]) -> FrameHeader {
         let encoded = msg_read_long(buf);
         let offset = ((encoded as u32) >> 27) as i32;
         let serverframe = encoded & 0x07ffffff;
-        let deltaframe = if offset == 31 { -1 } else { serverframe - offset };
+        let deltaframe = if offset == 31 {
+            -1
+        } else {
+            serverframe - offset
+        };
         let frame_flags = msg_read_byte(buf) & 0x0f;
         self.pending_extraflags = msg_read_byte(buf);
         let len = msg_read_byte(buf);
@@ -1559,11 +1629,7 @@ pub fn read_userinfo_delta(buf: &mut Q2SzBuf) -> (String, String) {
 }
 
 /// `writeUserinfoDelta`.
-pub fn write_userinfo_delta(
-    buf: &mut Q2SzBuf,
-    name: &str,
-    value: &str,
-) -> Result<(), ComError> {
+pub fn write_userinfo_delta(buf: &mut Q2SzBuf, name: &str, value: &str) -> Result<(), ComError> {
     msg_write_string(buf, Some(name))?;
     msg_write_string(buf, Some(value))
 }
@@ -1579,4 +1645,351 @@ pub fn read_client_setting(buf: &mut Q2SzBuf) -> (i32, i32) {
 pub fn write_client_setting(buf: &mut Q2SzBuf, index: i32, value: i32) -> Result<(), ComError> {
     msg_write_short(buf, index)?;
     msg_write_short(buf, value)
+}
+
+/// `U_KEX_EFFECTS64 = 1 << 29` (`codecs/kexdemo.ts`). Same bit position
+/// as rerelease `U_MOREFX8`, but the KEX wire repurposes it: when set the
+/// delta carries 64-bit effects as a low long plus an 8/16/32-bit hi word
+/// that lands in `morefx`. The rerelease `read_delta_entity` decodes this
+/// bit as a morefx byte; the two kernels are not interchangeable.
+pub const U_KEX_EFFECTS64: i32 = 1 << 29;
+/// `HI_KEX_OWNER` hi-word owner-present flag (`codecs/kexdemo.ts`).
+pub const HI_KEX_OWNER: u32 = 4;
+/// `HI_KEX_OLDFRAME` hi-word old-frame-present flag (`codecs/kexdemo.ts`).
+pub const HI_KEX_OLDFRAME: u32 = 8;
+/// `HI_KEX_INSTANCE = HI_MOREFX16` (`codecs/kexdemo.ts`): hi-word
+/// instance-bits-present flag (a rerelease morefx-wide flag on the
+/// rerelease wire).
+pub const HI_KEX_INSTANCE: u32 = HI_MOREFX16;
+
+/// KEX entity state (`EntityStateT` in `src/network/q2/state.ts`).
+/// `q2pro_entity::EntityState` has no address for `owner`/`old_frame`/
+/// `instance_bits`, so the KEX spawn-baseline blast decodes into this
+/// shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KexEntityState {
+    pub number: i32,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub old_origin: [f64; 3],
+    pub modelindex: i32,
+    pub modelindex2: i32,
+    pub modelindex3: i32,
+    pub modelindex4: i32,
+    pub frame: i32,
+    pub skinnum: i32,
+    pub effects: i32,
+    pub morefx: i32,
+    pub renderfx: i32,
+    pub solid: i32,
+    pub sound: i32,
+    pub event: i32,
+    pub alpha: f64,
+    pub scale: f64,
+    pub loop_volume: f64,
+    pub loop_attenuation: f64,
+    pub instance_bits: i32,
+    pub owner: i32,
+    pub old_frame: i32,
+}
+
+impl Default for KexEntityState {
+    fn default() -> Self {
+        KexEntityState {
+            number: 0,
+            origin: [0.0; 3],
+            angles: [0.0; 3],
+            old_origin: [0.0; 3],
+            modelindex: 0,
+            modelindex2: 0,
+            modelindex3: 0,
+            modelindex4: 0,
+            frame: 0,
+            skinnum: 0,
+            effects: 0,
+            morefx: 0,
+            renderfx: 0,
+            solid: 0,
+            sound: 0,
+            event: 0,
+            alpha: 0.0,
+            scale: 0.0,
+            loop_volume: 0.0,
+            loop_attenuation: 0.0,
+            instance_bits: 0,
+            owner: 0,
+            old_frame: 0,
+        }
+    }
+}
+
+/// Stateful KEX entity codec (`createKexContext` in
+/// `src/network/q2/codecs/kexdemo.ts`): the live server protocol plus the
+/// `kexDemoEdictNonzeroSolid` history that selects the float vs short
+/// origin encoding on the 2022 demo wire.
+#[derive(Clone, Debug)]
+pub struct KexEntityCodec {
+    /// `kexServerProtocol`: `PROTOCOL_KEX` live, `PROTOCOL_KEX_DEMOS` for
+    /// demos.
+    pub protocol: i32,
+    /// `kexDemoEdictNonzeroSolid`: entity number to whether its last
+    /// `U_SOLID` read was nonzero.
+    pub demo_edict_nonzero_solid: HashMap<i32, bool>,
+}
+
+impl KexEntityCodec {
+    /// `createKexContext` initial state (`kexServerProtocol =
+    /// PROTOCOL_KEX`).
+    pub fn new() -> Self {
+        KexEntityCodec {
+            protocol: PROTOCOL_KEX,
+            demo_edict_nonzero_solid: HashMap::new(),
+        }
+    }
+
+    /// `setKexProtocol`.
+    pub fn set_protocol(&mut self, protocol: i32) {
+        self.protocol = protocol;
+    }
+
+    /// `isKexDemoProtocol`.
+    pub fn is_demo_protocol(&self) -> bool {
+        self.protocol == PROTOCOL_KEX_DEMOS
+    }
+
+    /// `readDeltaEntity` (kexdemo): copy `from` then apply the flagged
+    /// fields. Unlike the rerelease kernel, KEX angles are always floats,
+    /// effects split 64-bit on `U_KEX_EFFECTS64`, and origins switch
+    /// between floats and `COORD_SHORT_SCALE` shorts on the demo wire.
+    pub fn read_delta_entity(
+        &mut self,
+        buf: &mut Q2SzBuf,
+        from: &KexEntityState,
+        to: &mut KexEntityState,
+        number: i32,
+        bits: u64,
+    ) {
+        *to = from.clone();
+        to.number = number;
+        let model16 = bits & U_MODEL16 as u64 != 0;
+        if bits & U_MODEL as u64 != 0 {
+            to.modelindex = if model16 {
+                msg_read_word(buf)
+            } else {
+                msg_read_byte(buf)
+            };
+        }
+        if bits & U_MODEL2 as u64 != 0 {
+            to.modelindex2 = if model16 {
+                msg_read_word(buf)
+            } else {
+                msg_read_byte(buf)
+            };
+        }
+        if bits & U_MODEL3 as u64 != 0 {
+            to.modelindex3 = if model16 {
+                msg_read_word(buf)
+            } else {
+                msg_read_byte(buf)
+            };
+        }
+        if bits & U_MODEL4 as u64 != 0 {
+            to.modelindex4 = if model16 {
+                msg_read_word(buf)
+            } else {
+                msg_read_byte(buf)
+            };
+        }
+        if bits & U_FRAME8 as u64 != 0 {
+            to.frame = msg_read_byte(buf);
+        } else if bits & U_FRAME16 as u64 != 0 {
+            to.frame = msg_read_word(buf);
+        }
+        if bits & (U_SKIN8 | U_SKIN16) as u64 == (U_SKIN8 | U_SKIN16) as u64 {
+            to.skinnum = msg_read_long(buf);
+        } else if bits & U_SKIN16 as u64 != 0 {
+            to.skinnum = msg_read_word(buf);
+        } else if bits & U_SKIN8 as u64 != 0 {
+            to.skinnum = msg_read_byte(buf);
+        }
+        let mut low_effects: u32 = 0;
+        if bits & U_KEX_EFFECTS64 as u64 != 0 {
+            low_effects = msg_read_long(buf) as u32;
+        }
+        let mut effects32: u32 = 0;
+        if bits & (U_EFFECTS8 | U_EFFECTS16) as u64 == (U_EFFECTS8 | U_EFFECTS16) as u64 {
+            effects32 = msg_read_long(buf) as u32;
+        } else if bits & U_EFFECTS16 as u64 != 0 {
+            effects32 = msg_read_word(buf) as u32;
+        } else if bits & U_EFFECTS8 as u64 != 0 {
+            effects32 = msg_read_byte(buf) as u32;
+        }
+        if bits & ((U_KEX_EFFECTS64 | U_EFFECTS8 | U_EFFECTS16) as u64) != 0 {
+            if bits & U_KEX_EFFECTS64 as u64 != 0 {
+                to.effects = low_effects as i32;
+                to.morefx = effects32 as i32;
+            } else {
+                to.effects = effects32 as i32;
+                to.morefx = 0;
+            }
+        }
+        if bits & (U_RENDERFX8 | U_RENDERFX16) as u64 == (U_RENDERFX8 | U_RENDERFX16) as u64 {
+            to.renderfx = msg_read_long(buf);
+        } else if bits & U_RENDERFX16 as u64 != 0 {
+            to.renderfx = msg_read_word(buf);
+        } else if bits & U_RENDERFX8 as u64 != 0 {
+            to.renderfx = msg_read_byte(buf);
+        }
+        let nonzero_solid = if bits & U_SOLID as u64 != 0 {
+            to.solid = msg_read_long(buf);
+            let nonzero = to.solid != 0;
+            self.demo_edict_nonzero_solid.insert(number, nonzero);
+            nonzero
+        } else {
+            self.demo_edict_nonzero_solid
+                .get(&number)
+                .copied()
+                .unwrap_or(false)
+        };
+        let high_precision_origin = self.protocol != PROTOCOL_KEX_DEMOS || nonzero_solid;
+        if high_precision_origin {
+            if bits & U_ORIGIN1 as u64 != 0 {
+                to.origin[0] = msg_read_float(buf) as f64;
+            }
+            if bits & U_ORIGIN2 as u64 != 0 {
+                to.origin[1] = msg_read_float(buf) as f64;
+            }
+            if bits & U_ORIGIN3 as u64 != 0 {
+                to.origin[2] = msg_read_float(buf) as f64;
+            }
+            if bits & U_OLDORIGIN as u64 != 0 {
+                to.old_origin[0] = msg_read_float(buf) as f64;
+                to.old_origin[1] = msg_read_float(buf) as f64;
+                to.old_origin[2] = msg_read_float(buf) as f64;
+            }
+        } else {
+            if bits & U_ORIGIN1 as u64 != 0 {
+                to.origin[0] = msg_read_short(buf) as f64 * COORD_SHORT_SCALE;
+            }
+            if bits & U_ORIGIN2 as u64 != 0 {
+                to.origin[1] = msg_read_short(buf) as f64 * COORD_SHORT_SCALE;
+            }
+            if bits & U_ORIGIN3 as u64 != 0 {
+                to.origin[2] = msg_read_short(buf) as f64 * COORD_SHORT_SCALE;
+            }
+            if bits & U_OLDORIGIN as u64 != 0 {
+                to.old_origin[0] = msg_read_short(buf) as f64 * COORD_SHORT_SCALE;
+                to.old_origin[1] = msg_read_short(buf) as f64 * COORD_SHORT_SCALE;
+                to.old_origin[2] = msg_read_short(buf) as f64 * COORD_SHORT_SCALE;
+            }
+        }
+        if bits & U_ANGLE1 as u64 != 0 {
+            to.angles[0] = msg_read_float(buf) as f64;
+        }
+        if bits & U_ANGLE2 as u64 != 0 {
+            to.angles[1] = msg_read_float(buf) as f64;
+        }
+        if bits & U_ANGLE3 as u64 != 0 {
+            to.angles[2] = msg_read_float(buf) as f64;
+        }
+        if bits & U_SOUND as u64 != 0 {
+            let sound_word = msg_read_word(buf);
+            to.sound = sound_word & 0x3fff;
+            if sound_word & SOUND_FLAG_VOLUME != 0 {
+                to.loop_volume = decode_loop_volume(msg_read_byte(buf));
+            }
+            if sound_word & SOUND_FLAG_ATTENUATION != 0 {
+                to.loop_attenuation = decode_loop_attenuation(msg_read_byte(buf));
+            }
+        }
+        if bits & U_EVENT as u64 != 0 {
+            to.event = msg_read_byte(buf);
+        } else {
+            to.event = 0;
+        }
+        if bits & U_ALPHA as u64 != 0 {
+            to.alpha = decode_alpha(msg_read_byte(buf));
+        }
+        if bits_has_hi(bits, HI_SCALE) {
+            to.scale = decode_scale(msg_read_byte(buf));
+        }
+        if bits_has_hi(bits, HI_KEX_INSTANCE) {
+            to.instance_bits = msg_read_byte(buf);
+        }
+        if bits_has_hi(bits, HI_KEX_OWNER) {
+            to.owner = msg_read_word(buf);
+        }
+        if bits_has_hi(bits, HI_KEX_OLDFRAME) {
+            to.old_frame = msg_read_word(buf);
+        }
+    }
+}
+
+impl Default for KexEntityCodec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One spawn-baseline blast row (`{entnum, state}` in
+/// `readSpawnbaselineblastKex`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnBaselineBlastItem {
+    pub entnum: i32,
+    pub state: KexEntityState,
+}
+
+/// zlib-decompress (RFC 1950) bounded by the expected uncompressed
+/// length, like `inflateSync`'s `maxOutputLength` in `inflateInternal`.
+fn kex_zlib_inflate(compressed: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, ComError> {
+    use std::io::Read as _;
+    let decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut inflated = Vec::new();
+    let mut limited = decoder.take(uncompressed_len as u64 + 1);
+    limited
+        .read_to_end(&mut inflated)
+        .map_err(|e| ComError::new(ERR_DROP, format!("kexdemo: zlib inflate failed: {e}")))?;
+    if inflated.len() != uncompressed_len {
+        return Err(ComError::new(
+            ERR_DROP,
+            "kexdemo: zlib inflate failed: length mismatch".to_string(),
+        ));
+    }
+    Ok(inflated)
+}
+
+/// `readSpawnbaselineblastKex` (`createKexContext` in
+/// `src/network/q2/codecs/kexdemo.ts`): two `MSG_ReadWord` lengths, a
+/// zlib blob, then `(entity bits, KEX delta)` rows decoded from empty
+/// state. The TS implementation swaps the shared `net_message` onto the
+/// inflated payload; this port decodes a separate buffer instead, so the
+/// caller's buffer stays positioned after the compressed blob.
+pub fn read_spawnbaselineblast_kex(
+    buf: &mut Q2SzBuf,
+    codec: &mut KexEntityCodec,
+) -> Result<Vec<SpawnBaselineBlastItem>, ComError> {
+    let compressed_len_word = msg_read_word(buf);
+    let uncompressed_len_word = msg_read_word(buf);
+    if compressed_len_word < 0 || uncompressed_len_word < 0 {
+        return Err(ComError::new(
+            ERR_DROP,
+            "kexdemo: zlib inflate failed: truncated blast header".to_string(),
+        ));
+    }
+    let compressed = msg_read_data(buf, compressed_len_word as usize);
+    let inflated = kex_zlib_inflate(&compressed, uncompressed_len_word as usize)?;
+    let mut inner = load_message(inflated);
+    let empty_state = KexEntityState::default();
+    let mut results = Vec::new();
+    while inner.readcount < inner.cursize {
+        let (number, bits) = read_entity_bits_wide(&mut inner);
+        let mut state = KexEntityState::default();
+        codec.read_delta_entity(&mut inner, &empty_state, &mut state, number, bits);
+        state.number = number;
+        results.push(SpawnBaselineBlastItem {
+            entnum: number,
+            state,
+        });
+    }
+    Ok(results)
 }

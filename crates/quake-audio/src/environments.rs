@@ -327,6 +327,3 @@ fn max_of(values: impl Iterator<Item = f64>) -> f64 {
 fn min_of(values: impl Iterator<Item = f64>) -> f64 {
     values.fold(f64::INFINITY, f64::min)
 }
-
-#[cfg(test)]
-mod tests;

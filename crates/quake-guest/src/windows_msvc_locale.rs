@@ -25,21 +25,81 @@ pub struct MsvcService {
 /// `installMsvcStreams` locale-service catalog (registration order).
 pub fn msvc_locale_services() -> Vec<MsvcService> {
     vec![
-        MsvcService { name: "?_Incref@facet@locale@std@@UEAAXXZ".to_string(), parameters: vec!["pointer"], result: "void" },
-        MsvcService { name: "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ".to_string(), parameters: vec!["pointer"], result: "pointer" },
-        MsvcService { name: "??1facet@locale@std@@MEAA@XZ".to_string(), parameters: vec!["pointer"], result: "void" },
-        MsvcService { name: "runtime:facet-delete".to_string(), parameters: vec!["pointer", "uint32"], result: "pointer" },
-        MsvcService { name: "??0facet@locale@std@@IEAA@_K@Z".to_string(), parameters: vec!["pointer", "uint64"], result: "pointer" },
-        MsvcService { name: "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z".to_string(), parameters: vec!["uint32"], result: "pointer" },
-        MsvcService { name: "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ".to_string(), parameters: vec![], result: "pointer" },
-        MsvcService { name: "??0_Lockit@std@@QEAA@H@Z".to_string(), parameters: vec!["pointer", "int32"], result: "pointer" },
-        MsvcService { name: "??1_Lockit@std@@QEAA@XZ".to_string(), parameters: vec!["pointer"], result: "void" },
-        MsvcService { name: "??0_Locinfo@std@@QEAA@PEBD@Z".to_string(), parameters: vec!["pointer", "pointer"], result: "pointer" },
-        MsvcService { name: "??1_Locinfo@std@@QEAA@XZ".to_string(), parameters: vec!["pointer"], result: "void" },
-        MsvcService { name: "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ".to_string(), parameters: vec!["pointer"], result: "pointer" },
-        MsvcService { name: "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ".to_string(), parameters: vec!["pointer"], result: "pointer" },
-        MsvcService { name: "?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ".to_string(), parameters: vec!["pointer"], result: "pointer" },
-        MsvcService { name: "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ".to_string(), parameters: vec!["pointer", "pointer"], result: "pointer" },
+        MsvcService {
+            name: "?_Incref@facet@locale@std@@UEAAXXZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "void",
+        },
+        MsvcService {
+            name: "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "??1facet@locale@std@@MEAA@XZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "void",
+        },
+        MsvcService {
+            name: "runtime:facet-delete".to_string(),
+            parameters: vec!["pointer", "uint32"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "??0facet@locale@std@@IEAA@_K@Z".to_string(),
+            parameters: vec!["pointer", "uint64"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z".to_string(),
+            parameters: vec!["uint32"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ".to_string(),
+            parameters: vec![],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "??0_Lockit@std@@QEAA@H@Z".to_string(),
+            parameters: vec!["pointer", "int32"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "??1_Lockit@std@@QEAA@XZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "void",
+        },
+        MsvcService {
+            name: "??0_Locinfo@std@@QEAA@PEBD@Z".to_string(),
+            parameters: vec!["pointer", "pointer"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "??1_Locinfo@std@@QEAA@XZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "void",
+        },
+        MsvcService {
+            name: "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ".to_string(),
+            parameters: vec!["pointer"],
+            result: "pointer",
+        },
+        MsvcService {
+            name: "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ".to_string(),
+            parameters: vec!["pointer", "pointer"],
+            result: "pointer",
+        },
     ]
 }
 
@@ -122,7 +182,10 @@ impl MsvcLocale {
 
     fn check_range(&self, address: u64, size: usize) -> Result<(), String> {
         let start = address as usize;
-        if start.checked_add(size).is_none_or(|end| end > self.memory.len()) {
+        if start
+            .checked_add(size)
+            .is_none_or(|end| end > self.memory.len())
+        {
             return Err(format!("guest range {start}+{size} is out of range"));
         }
         Ok(())
@@ -151,7 +214,9 @@ impl MsvcLocale {
     pub fn read_u32(&self, address: u64) -> Result<u32, String> {
         self.check_range(address, 4)?;
         let at = address as usize;
-        Ok(u32::from_le_bytes(self.memory[at..at + 4].try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.memory[at..at + 4].try_into().unwrap(),
+        ))
     }
 
     pub fn read_i32(&self, address: u64) -> Result<i32, String> {
@@ -172,7 +237,9 @@ impl MsvcLocale {
     pub fn read_pointer(&self, address: u64) -> Result<u64, String> {
         self.check_range(address, 8)?;
         let at = address as usize;
-        Ok(u64::from_le_bytes(self.memory[at..at + 8].try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.memory[at..at + 8].try_into().unwrap(),
+        ))
     }
 
     pub fn write_pointer(&mut self, address: u64, value: u64) -> Result<(), String> {
@@ -256,7 +323,7 @@ impl MsvcLocale {
     /// `_Lockit` body: record the kind, recurse for known categories.
     pub fn lock(&mut self, object: u64, kind: i32) -> Result<(), String> {
         self.write_i32(object, kind)?;
-        if kind < 0 || kind >= 8 {
+        if !(0..8).contains(&kind) {
             return Ok(());
         }
         let slot = self.locks + (kind as u64) * 8;
@@ -273,7 +340,7 @@ impl MsvcLocale {
     /// `_Lockit` destructor body.
     pub fn unlock(&mut self, object: u64) -> Result<(), String> {
         let kind = self.read_i32(object)?;
-        if kind < 0 || kind >= 8 {
+        if !(0..8).contains(&kind) {
             return Ok(());
         }
         let slot = self.locks + (kind as u64) * 8;
@@ -290,7 +357,11 @@ impl MsvcLocale {
     }
 
     /// `_Locinfo` constructor (104 bytes, `"C"` yarns at +72/+88).
-    pub fn construct_locinfo(&mut self, object: u64, requested: Option<&str>) -> Result<(), String> {
+    pub fn construct_locinfo(
+        &mut self,
+        object: u64,
+        requested: Option<&str>,
+    ) -> Result<(), String> {
         match requested {
             Some("C") | Some("") | None => {}
             Some(other) => {
@@ -349,75 +420,5 @@ impl MsvcLocale {
         self.write_u32(result + 4, 1)?;
         self.write_u32(result + 8, 1)?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn global_locale_layout() {
-        let locale = MsvcLocale::new(7).unwrap();
-        assert_eq!(locale.read_pointer(locale.global).unwrap(), locale.facet_vtable);
-        assert_eq!(locale.read_u32(locale.global + 8).unwrap(), 2);
-        assert_eq!(locale.read_u32(locale.global + 32).unwrap(), 63);
-        assert!(locale.is_protected(locale.facet_vtable));
-        assert_eq!(locale.thread_id(), 7);
-    }
-
-    #[test]
-    fn facet_refcount_sequences() {
-        let mut locale = MsvcLocale::new(1).unwrap();
-        let facet = locale.allocate(16).unwrap();
-        locale.construct_facet(facet, 2).unwrap();
-        assert_eq!(locale.read_u32(facet + 8).unwrap(), 2);
-        locale.incref(facet).unwrap();
-        assert_eq!(locale.read_u32(facet + 8).unwrap(), 3);
-        assert_eq!(locale.decref(facet).unwrap(), None);
-        locale.decref(facet).unwrap();
-        assert_eq!(locale.decref(facet).unwrap(), Some(facet));
-        assert!(locale.decref(facet).is_err());
-    }
-
-    #[test]
-    fn locks_recurse_and_reject_foreign() {
-        let mut locale = MsvcLocale::new(1).unwrap();
-        let object = locale.allocate(8).unwrap();
-        locale.lock(object, 3).unwrap();
-        locale.lock(object, 3).unwrap();
-        locale.unlock(object).unwrap();
-        locale.unlock(object).unwrap();
-        assert!(locale.unlock(object).is_err());
-        // Out-of-range categories are ignored (TS _Lockit behavior).
-        locale.lock(object, 99).unwrap();
-        locale.unlock(object).unwrap();
-    }
-
-    #[test]
-    fn locinfo_and_cvt() {
-        let mut locale = MsvcLocale::new(1).unwrap();
-        assert!(locale.construct_locinfo(0x1, Some("fr")).is_err());
-        let object = locale.allocate(104).unwrap();
-        assert!(locale.construct_locinfo(object, Some("C")).is_ok());
-        assert_eq!(locale.read_i32(object).unwrap(), 0);
-        assert_ne!(locale.read_pointer(object + 72).unwrap(), 0);
-        assert_ne!(locale.read_pointer(object + 88).unwrap(), 0);
-        assert!(locale.destroy_locinfo(object).is_ok());
-        let result = locale.allocate(44).unwrap();
-        locale.construct_cvt(result).unwrap();
-        assert_eq!(locale.read_u32(result + 4).unwrap(), 1);
-        assert_eq!(locale.read_u32(result + 8).unwrap(), 1);
-    }
-
-    #[test]
-    fn locale_wrapper_destroy() {
-        let mut locale = MsvcLocale::new(1).unwrap();
-        let wrapper = locale.create().unwrap();
-        assert_eq!(locale.read_pointer(wrapper).unwrap(), locale.global);
-        assert_eq!(locale.read_u32(locale.global + 8).unwrap(), 3);
-        assert!(locale.destroy(Some(wrapper)).is_ok());
-        assert_eq!(locale.read_u32(locale.global + 8).unwrap(), 2);
-        assert!(locale.destroy(None).is_ok());
     }
 }

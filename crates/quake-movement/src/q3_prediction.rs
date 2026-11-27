@@ -38,10 +38,7 @@ impl Q3CommandSource for crate::q3_history::Q3CommandHistory {
     }
     fn read(&self, number: i64) -> Option<Q3UserCommand> {
         // `Q3CommandHistory::read` takes f64; convert.
-        match crate::q3_history::Q3CommandHistory::read(self, number as f64) {
-            Ok(opt) => opt,
-            Err(_) => None,
-        }
+        crate::q3_history::Q3CommandHistory::read(self, number as f64).unwrap_or_default()
     }
 }
 
@@ -169,7 +166,11 @@ fn command_time(command: &Q3UserCommand) -> i32 {
 
 fn update_view_from_command(movement: &mut Q3MovementState, health: f64, command: &Q3UserCommand) {
     let delta = movement.delta_angle_words;
-    let view = [movement.view_angles.x as f64, movement.view_angles.y as f64, movement.view_angles.z as f64];
+    let view = [
+        movement.view_angles.x as f64,
+        movement.view_angles.y as f64,
+        movement.view_angles.z as f64,
+    ];
     let (new_delta, new_view) = update_q3_prediction_view(
         movement.movement_type,
         delta,
@@ -200,7 +201,11 @@ impl<H: Q3PredictionHost> Q3PredictionRuntime<H> {
             host,
             predicted: None,
             command: empty_command(),
-            error: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            error: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             error_time: 0,
         }
     }
@@ -278,17 +283,40 @@ impl<H: Q3PredictionHost> Q3PredictionRuntime<H> {
             fraction,
         );
         let velocity = interpolate_vector(
-            [a.velocity.x as f64, a.velocity.y as f64, a.velocity.z as f64],
-            [b.velocity.x as f64, b.velocity.y as f64, b.velocity.z as f64],
+            [
+                a.velocity.x as f64,
+                a.velocity.y as f64,
+                a.velocity.z as f64,
+            ],
+            [
+                b.velocity.x as f64,
+                b.velocity.y as f64,
+                b.velocity.z as f64,
+            ],
             fraction,
         );
         let view_angles = if grab_angles {
             movement.view_angles
         } else {
             Vec3 {
-                x: lerp_angle_rule(a.view_angles.x, b.view_angles.x, fraction, LerpAngleRule::Float),
-                y: lerp_angle_rule(a.view_angles.y, b.view_angles.y, fraction, LerpAngleRule::Float),
-                z: lerp_angle_rule(a.view_angles.z, b.view_angles.z, fraction, LerpAngleRule::Float),
+                x: lerp_angle_rule(
+                    a.view_angles.x,
+                    b.view_angles.x,
+                    fraction,
+                    LerpAngleRule::Float,
+                ),
+                y: lerp_angle_rule(
+                    a.view_angles.y,
+                    b.view_angles.y,
+                    fraction,
+                    LerpAngleRule::Float,
+                ),
+                z: lerp_angle_rule(
+                    a.view_angles.z,
+                    b.view_angles.z,
+                    fraction,
+                    LerpAngleRule::Float,
+                ),
             }
         };
         Q3PredictedActor {
@@ -381,35 +409,54 @@ impl<H: Q3PredictionHost> Q3PredictionRuntime<H> {
                 self.predicted.as_mut().unwrap().movement = movement;
             }
             let ps = self.predicted.as_ref().unwrap().movement.clone();
-            if !in_command_window(command_time(&self.command), ps.command_time_milliseconds, latest_time) {
+            if !in_command_window(
+                command_time(&self.command),
+                ps.command_time_milliseconds,
+                latest_time,
+            ) {
                 continue;
             }
             if ps.command_time_milliseconds == old.movement.command_time_milliseconds {
                 if frame.this_frame_teleport && !consumed_teleport {
-                    self.error = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+                    self.error = Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    };
                     consumed_teleport = true;
                     if settings.show_miss != 0 {
                         self.host.warn("PredictionTeleport\n");
                     }
                 } else {
-                    let adjusted = self
-                        .host
-                        .adjust_for_mover(ps.origin, &ps.ground, physics_time, frame.previous_time_milliseconds);
+                    let adjusted = self.host.adjust_for_mover(
+                        ps.origin,
+                        &ps.ground,
+                        physics_time,
+                        frame.previous_time_milliseconds,
+                    );
                     let delta = sub3(old.movement.origin, adjusted);
                     let len = length3(delta);
                     if len > 0.1 {
                         if settings.show_miss != 0 {
                             self.host.warn(&format!("Prediction miss: {:.6}\n", len));
                         }
-                        if settings.error_decay_integer != 0 {
+                        if settings.error_decay_integer != 0
+                            && settings.error_decay_value.is_finite()
+                            && settings.error_decay_value > 0.0
+                        {
                             let elapsed = frame.time_milliseconds - self.error_time;
-                            let mut fraction = (settings.error_decay_value - elapsed as f32) / settings.error_decay_value;
-                            if fraction < 0.0 {
+                            let mut fraction = (settings.error_decay_value - elapsed as f32)
+                                / settings.error_decay_value;
+                            if !fraction.is_finite() || fraction < 0.0 {
                                 fraction = 0.0;
                             }
                             self.error = scale3(self.error, fraction);
                         } else {
-                            self.error = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+                            self.error = Vec3 {
+                                x: 0.0,
+                                y: 0.0,
+                                z: 0.0,
+                            };
                         }
                         self.error = add3(delta, self.error);
                         self.error_time = frame.previous_time_milliseconds;
@@ -417,35 +464,59 @@ impl<H: Q3PredictionHost> Q3PredictionRuntime<H> {
                 }
             }
             if settings.fixed {
-                let rounded = round_up_fixed_time(command_time(&self.command), settings.movement_milliseconds);
+                let rounded = round_up_fixed_time(
+                    command_time(&self.command),
+                    settings.movement_milliseconds,
+                );
                 self.command.server_time_milliseconds = rounded as f64;
             }
 
             let predicted_clone = self.predicted.clone().unwrap();
-            let mut input = self
-                .host
-                .movement_input(&predicted_clone, &self.command, number, physics_time);
+            let mut input =
+                self.host
+                    .movement_input(&predicted_clone, &self.command, number, physics_time);
             input.state = predicted_clone.movement.clone();
             input.fields.arsenal = predicted_clone.arsenal.clone();
             input.fields.animation = predicted_clone.animation.clone();
             input.command = self.command.clone();
             input.fields.command_sequence = number as u32;
             input.fields.prediction = true;
-            if settings.fixed {
-                input.profile.fixed_milliseconds = Some(settings.movement_milliseconds);
-            }
+            input.profile.fixed_milliseconds = if settings.fixed {
+                Some(settings.movement_milliseconds)
+            } else {
+                None
+            };
 
             // Collect expected names to avoid unused import warning via inert reference.
-            let _ = Bounds { min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 0.0, y: 0.0, z: 0.0 } };
+            let _ = Bounds {
+                min: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                max: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            };
 
             let services = self.host.movement_services(physics_time);
             let result = self.host.provider().move_q3(&input, services.as_ref());
             // `move_q3` is the provider entry; helpers kept for future host impls.
             let (state, arsenal, animation, bounds, result_effects) = match result {
-                quake_contracts::movement::MovementOutcome::Active { fields, state } => {
-                    (state, fields.arsenal, fields.animation, fields.bounds, fields.effects)
-                }
-                quake_contracts::movement::MovementOutcome::ActorRemoved { actor: _, command_sequence: _, effects: removed_effects } => {
+                quake_contracts::movement::MovementOutcome::Active { fields, state } => (
+                    state,
+                    fields.arsenal,
+                    fields.animation,
+                    fields.bounds,
+                    fields.effects,
+                ),
+                quake_contracts::movement::MovementOutcome::ActorRemoved {
+                    actor: _,
+                    command_sequence: _,
+                    effects: removed_effects,
+                } => {
                     let mut all_effects = effects;
                     all_effects.extend(removed_effects);
                     return Q3PredictionOutput::ActorRemoved {
@@ -502,7 +573,8 @@ impl<H: Q3PredictionHost> Q3PredictionRuntime<H> {
         }
 
         let prev_for_transition = old.clone();
-        self.host.transition(&final_with_adjust, &prev_for_transition, &effects);
+        self.host
+            .transition(&final_with_adjust, &prev_for_transition, &effects);
         Q3PredictionOutput::Active {
             status: Q3PredictionStatus::Predicted,
             actor: final_with_adjust,

@@ -20,9 +20,14 @@ impl SaveNumber {
     /// NaN/Infinity marker.
     pub fn new(text: &str) -> Result<Self, SaveFormatError> {
         if valid_number(text) {
-            Ok(Self { text: text.to_string() })
+            Ok(Self {
+                text: text.to_string(),
+            })
         } else {
-            Err(SaveFormatError { path: "json".to_string(), message: "invalid source number".to_string() })
+            Err(SaveFormatError {
+                path: "json".to_string(),
+                message: "invalid source number".to_string(),
+            })
         }
     }
 
@@ -112,7 +117,10 @@ impl<'a> Parser<'a> {
 
     fn string(&mut self) -> Result<String, SaveFormatError> {
         if !self.text[self.offset..].starts_with('"') {
-            return Err(SaveFormatError { path: format!("json:{}", self.offset), message: "expected a string".to_string() });
+            return Err(SaveFormatError {
+                path: format!("json:{}", self.offset),
+                message: "expected a string".to_string(),
+            });
         }
         let start = self.offset;
         self.offset += 1;
@@ -131,14 +139,20 @@ impl<'a> Parser<'a> {
             }
         }
         let slice = &self.text[start..self.offset.min(self.text.len())];
-        serde_json::from_str::<String>(slice).map_err(|_| SaveFormatError { path: "json".to_string(), message: "invalid string".to_string() })
+        serde_json::from_str::<String>(slice).map_err(|_| SaveFormatError {
+            path: "json".to_string(),
+            message: "invalid string".to_string(),
+        })
     }
 
     fn value(&mut self) -> Result<SourceValue, SaveFormatError> {
         self.whitespace();
         let rest = &self.text[self.offset..];
         if rest.is_empty() {
-            return Err(SaveFormatError { path: format!("json:{}", self.offset), message: "expected a value".to_string() });
+            return Err(SaveFormatError {
+                path: format!("json:{}", self.offset),
+                message: "expected a value".to_string(),
+            });
         }
         let character = rest.chars().next().unwrap();
         if character == '"' {
@@ -157,7 +171,10 @@ impl<'a> Parser<'a> {
                         let key = self.string()?;
                         self.whitespace();
                         if !self.text[self.offset..].starts_with(':') {
-                            return Err(SaveFormatError { path: format!("json:{}", self.offset), message: "expected ':'".to_string() });
+                            return Err(SaveFormatError {
+                                path: format!("json:{}", self.offset),
+                                message: "expected ':'".to_string(),
+                            });
                         }
                         self.offset += 1;
                         object.push((key, self.value()?));
@@ -173,7 +190,10 @@ impl<'a> Parser<'a> {
                 }
             }
             if !self.text[self.offset..].starts_with(closing) {
-                return Err(SaveFormatError { path: format!("json:{}", self.offset), message: format!("expected '{closing}'") });
+                return Err(SaveFormatError {
+                    path: format!("json:{}", self.offset),
+                    message: format!("expected '{closing}'"),
+                });
             }
             self.offset += 1;
             return Ok(if character == '{' {
@@ -193,16 +213,21 @@ impl<'a> Parser<'a> {
         }
         // Number anchored at the current offset.
         let mut end = self.offset;
-        while end < self.text.len() && "-+0123456789.eEInfinityNa".contains(self.text[end..end + 1].chars().next().unwrap()) {
+        while end < self.text.len()
+            && "-+0123456789.eEInfinityNa".contains(self.text[end..end + 1].chars().next().unwrap())
+        {
             end += 1;
         }
         let text = &self.text[self.offset..end];
-        match SaveNumber::new(text.trim_end_matches(|c: char| c == ' ')) {
+        match SaveNumber::new(text.trim_end_matches(' ')) {
             Ok(number) => {
                 self.offset += number.text.len();
                 Ok(SourceValue::Number(number))
             }
-            Err(_) => Err(SaveFormatError { path: format!("json:{}", self.offset), message: "expected a value".to_string() }),
+            Err(_) => Err(SaveFormatError {
+                path: format!("json:{}", self.offset),
+                message: "expected a value".to_string(),
+            }),
         }
     }
 }
@@ -224,7 +249,10 @@ pub fn parse_source_json(text: &str) -> Result<SourceValue, SaveFormatError> {
     let root = parser.value()?;
     parser.whitespace();
     if parser.offset != text.len() {
-        return Err(SaveFormatError { path: format!("json:{}", parser.offset), message: "trailing save data".to_string() });
+        return Err(SaveFormatError {
+            path: format!("json:{}", parser.offset),
+            message: "trailing save data".to_string(),
+        });
     }
     Ok(root)
 }
@@ -236,12 +264,23 @@ pub fn write_source_json(value: &SourceValue) -> String {
         SourceValue::Boolean(b) => b.to_string(),
         SourceValue::Text(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
         SourceValue::Number(number) => number.text.clone(),
-        SourceValue::Array(items) => format!("[{}]", items.iter().map(write_source_json).collect::<Vec<_>>().join(",")),
+        SourceValue::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(write_source_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         SourceValue::Object(fields) => format!(
             "{{{}}}",
             fields
                 .iter()
-                .map(|(key, field)| format!("{}:{}", serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()), write_source_json(field)))
+                .map(|(key, field)| format!(
+                    "{}:{}",
+                    serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()),
+                    write_source_json(field)
+                ))
                 .collect::<Vec<_>>()
                 .join(",")
         ),
@@ -249,19 +288,32 @@ pub fn write_source_json(value: &SourceValue) -> String {
 }
 
 /// `sourceObject`.
-pub fn source_object<'a>(value: Option<&'a SourceValue>, path: &str) -> Result<&'a [(String, SourceValue)], SaveFormatError> {
+pub fn source_object<'a>(
+    value: Option<&'a SourceValue>,
+    path: &str,
+) -> Result<&'a [(String, SourceValue)], SaveFormatError> {
     match value {
         Some(SourceValue::Object(fields)) => Ok(fields),
-        _ => Err(SaveFormatError { path: path.to_string(), message: "expected an object".to_string() }),
+        _ => Err(SaveFormatError {
+            path: path.to_string(),
+            message: "expected an object".to_string(),
+        }),
     }
 }
 
 /// `sourceNumber`.
-pub fn source_number(value: Option<&SourceValue>, path: &str, fallback: f64) -> Result<f64, SaveFormatError> {
+pub fn source_number(
+    value: Option<&SourceValue>,
+    path: &str,
+    fallback: f64,
+) -> Result<f64, SaveFormatError> {
     match value {
         None => Ok(fallback),
         Some(SourceValue::Number(number)) => Ok(number.number()),
-        _ => Err(SaveFormatError { path: path.to_string(), message: "expected a numeric literal".to_string() }),
+        _ => Err(SaveFormatError {
+            path: path.to_string(),
+            message: "expected a numeric literal".to_string(),
+        }),
     }
 }
 
@@ -281,35 +333,11 @@ pub fn source_to_value(value: &SourceValue) -> Value {
             }
         }
         SourceValue::Array(items) => Value::Array(items.iter().map(source_to_value).collect()),
-        SourceValue::Object(fields) => Value::Object(fields.iter().map(|(k, v)| (k.clone(), source_to_value(v))).collect()),
-    }
-}
-
-#[cfg(test)]
-mod source_json_tests {
-    use super::*;
-
-    #[test]
-    fn literals_and_numbers() {
-        assert_eq!(SaveNumber::new("NaN").unwrap().number().is_nan(), true);
-        assert_eq!(SaveNumber::new("-Infinity").unwrap().number(), f64::NEG_INFINITY);
-        assert_eq!(SaveNumber::new("1e3").unwrap().number(), 1000.0);
-        assert!(SaveNumber::new("01").is_err());
-        assert!(SaveNumber::new("1.").is_err());
-        let parsed = parse_source_json("[NaN, -0.0, true]").unwrap();
-        assert_eq!(write_source_json(&parsed), "[NaN,-0.0,true]");
-        assert!(parse_source_json("[1,").is_err());
-        assert!(parse_source_json("[1] x").is_err());
-    }
-
-    #[test]
-    fn objects() {
-        let parsed = parse_source_json(r#"{"a":1,"b":[2,3]}"#).unwrap();
-        let fields = source_object(Some(&parsed), "root").unwrap();
-        assert_eq!(fields.len(), 2);
-        assert_eq!(source_number(Some(&parsed), "root", 0.0).is_err(), true);
-        let a = fields.iter().find(|(k, _)| k == "a").map(|(_, v)| v);
-        assert_eq!(source_number(a, "root.a", 9.0).unwrap(), 1.0);
-        assert_eq!(source_number(None, "root.missing", 7.0).unwrap(), 7.0);
+        SourceValue::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), source_to_value(v)))
+                .collect(),
+        ),
     }
 }

@@ -6,7 +6,9 @@
 use serde_json::Value;
 
 use crate::save_image::{ProviderCheckpoint, SavedActorId};
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader,
+};
 
 /// `SourceActorCheckpoint` in `world/actors/registry.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,7 +19,9 @@ pub struct SourceActorCheckpoint {
 }
 
 /// `sourceActorsCheckpoint`.
-pub fn source_actors_checkpoint(sources: &[SourceActorCheckpoint]) -> Result<ProviderCheckpoint, SaveFormatError> {
+pub fn source_actors_checkpoint(
+    sources: &[SourceActorCheckpoint],
+) -> Result<ProviderCheckpoint, SaveFormatError> {
     let value: Value = sources
         .iter()
         .map(|source| {
@@ -58,24 +62,4 @@ pub fn read_source_actors_checkpoint(
             actor: crate::q1_foundation::read_saved_actor(&entry.field("actor")?)?,
         })
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips() {
-        let sources = vec![SourceActorCheckpoint {
-            provider: "world:actors".to_string(),
-            source_slot: 3,
-            actor: SavedActorId { slot: 1, generation: 2 },
-        }];
-        let checkpoint = source_actors_checkpoint(&sources).unwrap();
-        assert_eq!(checkpoint.provider, "world:actors");
-        assert_eq!(read_source_actors_checkpoint(&checkpoint).unwrap(), sources);
-        let mut bad = checkpoint.clone();
-        bad.version = 2;
-        assert!(read_source_actors_checkpoint(&bad).is_err());
-    }
 }

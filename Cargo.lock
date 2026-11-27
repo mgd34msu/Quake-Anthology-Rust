@@ -75,6 +75,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -121,8 +127,8 @@ dependencies = [
 name = "quake-audio"
 version = "1.2.8-dev"
 dependencies = [
+ "libc",
  "quake-contracts",
- "quake-core",
  "quake-foundation",
  "quake-persistence",
  "serde_json",
@@ -145,14 +151,21 @@ dependencies = [
 name = "quake-cli"
 version = "1.2.8-dev"
 dependencies = [
+ "libc",
  "quake-app",
+ "quake-audio",
+ "quake-bots",
  "quake-content",
  "quake-contracts",
  "quake-core",
  "quake-formats",
  "quake-foundation",
  "quake-guest",
+ "quake-network",
  "quake-persistence",
+ "quake-platform",
+ "quake-render",
+ "quake-world",
  "serde_json",
 ]
 
@@ -172,9 +185,6 @@ dependencies = [
 [[package]]
 name = "quake-contracts"
 version = "1.2.8-dev"
-dependencies = [
- "quake-foundation",
-]
 
 [[package]]
 name = "quake-core"
@@ -203,6 +213,8 @@ version = "1.2.8-dev"
 name = "quake-guest"
 version = "1.2.8-dev"
 dependencies = [
+ "flate2",
+ "libc",
  "quake-contracts",
  "quake-core",
  "quake-foundation",
@@ -217,7 +229,6 @@ version = "1.2.8-dev"
 dependencies = [
  "quake-contracts",
  "quake-core",
- "quake-foundation",
 ]
 
 [[package]]
@@ -247,7 +258,7 @@ dependencies = [
 name = "quake-platform"
 version = "1.2.8-dev"
 dependencies = [
- "quake-contracts",
+ "libc",
  "quake-foundation",
 ]
 

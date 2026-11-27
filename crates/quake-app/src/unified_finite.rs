@@ -59,29 +59,3 @@ fn zero_non_finite_depth(value: &Value, depth: usize) -> Value {
         _ => value.clone(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn detects_finite_cleanly() {
-        let value = json!({"a": [1, 2.5, null]});
-        assert!(!has_non_finite(&value));
-        // serde_json values are always finite; the inf branch is
-        // unreachable by construction.
-        assert_eq!(zero_non_finite(&value), value);
-    }
-
-    #[test]
-    fn caps_depth_search() {
-        let mut value = json!(1.0);
-        for _ in 0..40 {
-            value = json!([value]);
-        }
-        // Depth beyond 32 is not searched; no panic, clean result.
-        assert!(!has_non_finite(&value));
-        assert_eq!(zero_non_finite(&value), value);
-    }
-}

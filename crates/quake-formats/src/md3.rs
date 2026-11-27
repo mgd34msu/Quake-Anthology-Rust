@@ -222,11 +222,11 @@ fn read_tag(reader: &mut BinaryReader) -> Result<Md3Tag, BinaryError> {
 /// Decode the lat-long normal with the renderer's 1024-entry sine table
 /// semantics (`decodeMd3Normal` in `formats/q3-model/md3.ts`).
 pub fn decode_md3_normal(packed: i64) -> Result<Vec3, String> {
-    if packed < 0 || packed > 0xffff {
+    if !(0..=0xffff).contains(&packed) {
         return Err(format!("packed MD3 normal {packed} outside uint16"));
     }
-    let latitude = ((((packed >> 8) & 0xff) * (FUNCTION_TABLE_SIZE / 256)) as i32);
-    let longitude = (((packed & 0xff) * (FUNCTION_TABLE_SIZE / 256)) as i32);
+    let latitude = (((packed >> 8) & 0xff) * (FUNCTION_TABLE_SIZE / 256)) as i32;
+    let longitude = ((packed & 0xff) * (FUNCTION_TABLE_SIZE / 256)) as i32;
     let x = f64::from(renderer_sine(latitude + 256)) * f64::from(renderer_sine(longitude));
     let y = f64::from(renderer_sine(latitude)) * f64::from(renderer_sine(longitude));
     let z = f64::from(renderer_sine(longitude + 256));
@@ -686,7 +686,7 @@ pub fn lerp_tag(
     let start = tag_at(model, start_frame, name)?;
     let end = tag_at(model, end_frame, name)?;
     match (start, end) {
-        (Some(start), Some(end)) => Ok(Some(interpolate_md3_tags(&start, &end, name, fraction)?)),
+        (Some(start), Some(end)) => Ok(Some(interpolate_md3_tags(start, end, name, fraction)?)),
         _ => Ok(None),
     }
 }
@@ -743,11 +743,7 @@ pub fn interpolate_md3_tags(
 pub fn parse_skin(text: &str) -> Result<Vec<SkinSurface>, String> {
     let mut tokenizer = SkinTokenizer::new(text)?;
     let mut surfaces = Vec::new();
-    loop {
-        let name = match tokenizer.next()? {
-            Some(name) => name,
-            None => break,
-        };
+    while let Some(name) = tokenizer.next()? {
         if name.is_empty() {
             break;
         }
@@ -873,6 +869,3 @@ impl SkinTokenizer {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

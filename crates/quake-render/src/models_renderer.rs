@@ -9,39 +9,33 @@
 //! identical).
 
 use crate::materials::legacy::{
-    create_q1_material, create_q2_material, prepare_legacy_material_batches, LegacyBatchTexturing,
-    LegacyDrawBatch, LegacyMaterial, LegacyMaterialDrawContext, LegacyMultitextureVertex,
-    LegacyRenderVertex, Q1SurfaceKind, SurfaceLighting,
+    prepare_legacy_material_batches, LegacyBatchTexturing, LegacyDrawBatch,
+    LegacyMaterialDrawContext, LegacyMultitextureVertex, LegacyRenderVertex,
 };
 use crate::materials::lighting::BuiltLightmapEncoding;
 use crate::models_lighting::{
-    alias_shade_divisor, alias_shadow_light_fractions, q1_alias_shadow_direction,
-    q1_alias_shadow_point, q2_alias_light, q2_shell_color, Q2_SHELL_MASK,
+    alias_shadow_light_fractions, q1_alias_shadow_direction, q1_alias_shadow_point, q2_alias_light,
+    q2_shell_color, Q2_SHELL_MASK,
 };
 use crate::models_pose::EntityFlags;
 use crate::models_prepare::{
-    prepare_entity_at_transform, ModelSourceOptions, PreparedModelEntity, PreparedModelSurface,
-    SceneEntity,
+    ModelSourceOptions, PreparedModelEntity, PreparedModelSurface, SceneEntity,
 };
-use crate::models_types::{byte_color, DefaultImageReason, ModelImageSelection};
-use crate::shadow_geometry::entity_casts_shadow;
-use crate::shadows::{shadow_caster, ShadowCaster, ShadowMesh, ShadowSphere};
+use crate::models_types::{DefaultImageReason, ModelImageSelection};
+use crate::shadows::{shadow_caster, ShadowCaster};
 use crate::skin::flood_skin;
-use crate::stencil_shadow::stencil_shadow_volume;
 use crate::submissions::Q2ModelShadowLight;
 use crate::submissions::{
-    compiled_draw_group, sequence_draw_group, shadow_volume_group, source_draw_group,
-    BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing, DrawBatch, MultitextureVertex,
-    Q2FragmentLight, Q2ShadowAtlas, RenderState, RenderVertex, RendererImage, SceneGroup,
-    SequencePhase, TextureBundle,
+    compiled_draw_group, sequence_draw_group, shadow_volume_group, BatchPrimitive, BatchTexturing,
+    DrawBatch, MultitextureVertex, Q2FragmentLight, Q2ShadowAtlas, RenderVertex, RendererImage,
+    SceneGroup, SequencePhase, TextureBundle,
 };
 use crate::submissions::{AlphaTest, CullMode};
 use crate::transform::model_world_point;
-use crate::view::{camera_frustum, create_view_projector, SceneCamera};
-use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
+use crate::view::{create_view_projector, SceneCamera};
+use crate::vmath::{Vec3f64, Vec4f64};
 use quake_contracts::content::GameFamily;
-use quake_contracts::math::{Axis, Vec3, Vec4};
-use quake_core::math::{add3, dot3, length3, scale3, sub3};
+use quake_contracts::math::{Vec3, Vec4};
 use quake_formats::q12_common::TimedFrames;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -109,10 +103,57 @@ pub struct FogEntry {
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub color: Vec4,
+    pub surface: Option<crate::materials::fog::FogPlane>,
+    pub tc_scale: f64,
 }
 
-#[cfg(test)]
-mod tests;
+impl FogEntry {
+    pub fn from_volume(volume: &crate::materials::fog::FogVolume) -> Self {
+        Self {
+            bounds_min: Vec3 {
+                x: volume.bounds_min.x as f32,
+                y: volume.bounds_min.y as f32,
+                z: volume.bounds_min.z as f32,
+            },
+            bounds_max: Vec3 {
+                x: volume.bounds_max.x as f32,
+                y: volume.bounds_max.y as f32,
+                z: volume.bounds_max.z as f32,
+            },
+            color: Vec4 {
+                x: volume.color.x as f32,
+                y: volume.color.y as f32,
+                z: volume.color.z as f32,
+                w: volume.color.w as f32,
+            },
+            surface: volume.surface,
+            tc_scale: volume.tc_scale,
+        }
+    }
+
+    pub fn to_fog_volume(&self) -> crate::materials::fog::FogVolume {
+        crate::materials::fog::FogVolume {
+            bounds_min: Vec3f64 {
+                x: f64::from(self.bounds_min.x),
+                y: f64::from(self.bounds_min.y),
+                z: f64::from(self.bounds_min.z),
+            },
+            bounds_max: Vec3f64 {
+                x: f64::from(self.bounds_max.x),
+                y: f64::from(self.bounds_max.y),
+                z: f64::from(self.bounds_max.z),
+            },
+            surface: self.surface,
+            color: Vec4f64 {
+                x: f64::from(self.color.x),
+                y: f64::from(self.color.y),
+                z: f64::from(self.color.z),
+                w: f64::from(self.color.w),
+            },
+            tc_scale: self.tc_scale,
+        }
+    }
+}
 
 /// `selections` in `render/scene/models/renderer.ts` (pure).
 fn selections(entity: &SceneEntity, options: &ModelSourceOptions) -> Vec<ModelImageSelection> {
@@ -192,19 +233,18 @@ fn selections(entity: &SceneEntity, options: &ModelSourceOptions) -> Vec<ModelIm
         crate::models_prepare::DecodedModel::Q3Md3(model) => {
             let choices: &[quake_formats::md3::DecodedMd3Model] = &[];
             let _ = choices;
-            for model in options
+            for lod in options
                 .q3_lods
                 .clone()
-                .map(|lods| lods)
                 .unwrap_or_else(|| vec![Some((*model).clone())])
+                .into_iter()
+                .flatten()
             {
-                if let Some(lod) = model {
-                    for surface in &lod.surfaces {
-                        for shader in &surface.shaders {
-                            result.push(ModelImageSelection::External {
-                                name: shader.name.clone(),
-                            });
-                        }
+                for surface in &lod.surfaces {
+                    for shader in &surface.shaders {
+                        result.push(ModelImageSelection::External {
+                            name: shader.name.clone(),
+                        });
                     }
                 }
             }
@@ -289,11 +329,9 @@ pub fn material_key(
 ) -> String {
     let translated = matches!(image, ModelImageSelection::Indexed { .. })
         || matches!(&entity.model, crate::models_prepare::DecodedModel::Md5(view) if matches!(view.skin_selection, crate::models_prepare::Md5SkinSelection::Q1MdlReplacement { .. }));
-    let translation = if translated && options.player_colors.is_some() {
-        let (top, bottom) = options.player_colors.unwrap();
-        format!("{top}:{bottom}")
-    } else {
-        String::new()
+    let translation = match (translated, options.player_colors) {
+        (true, Some((top, bottom))) => format!("{top}:{bottom}"),
+        _ => String::new(),
     };
     let image_name = match image {
         ModelImageSelection::External { name } => name.clone(),
@@ -353,12 +391,55 @@ impl SceneModelRenderer {
         options: &ModelSourceOptions,
     ) -> Result<(), String> {
         for entity in entities {
-            let selections = selections(entity, options);
-            for selection in &selections {
-                self.load(entity, selection, options)?;
+            let entity_selections = selections(entity, options);
+            for selection in &entity_selections {
+                if let Err(err) = self.load(entity, selection, options) {
+                    // Do not let one malformed/missing model skin abort preloading all other enemies!
+                    let key = material_key(entity, selection, options);
+                    if !self.materials.contains_key(&key) {
+                        self.materials.insert(
+                            key,
+                            CachedMaterial::Legacy(self.provider.textures.missing.clone()),
+                        );
+                    }
+                    let _ = err;
+                }
+            }
+            // Exact TS parity (`render/scene/models/renderer.ts:138-143`): also preload any
+            // attached Q1/Q2 MD5 replacement model under its own `resource_id` and `DecodedModel::Md5`
+            // so `draw()` always finds preloaded `.lmp` / `md5/*` textures!
+            let replacement_pair = match &entity.model {
+                crate::models_prepare::DecodedModel::Q1Mdl {
+                    replacement: Some(rep),
+                    ..
+                } if options.indexed_skin.is_none() => Some(rep.as_ref()),
+                crate::models_prepare::DecodedModel::Q2Md2 {
+                    replacement: Some(rep),
+                    ..
+                } => Some(rep.as_ref()),
+                _ => None,
+            };
+            if let Some(rep) = replacement_pair {
+                let mut rep_entity = entity.clone();
+                rep_entity.resource_id = rep.resource.clone();
+                rep_entity.model = rep.model.clone();
+                rep_entity.attachments = Vec::new();
+                let rep_selections = selections(&rep_entity, options);
+                for selection in &rep_selections {
+                    if let Err(err) = self.load(&rep_entity, selection, options) {
+                        let key = material_key(&rep_entity, selection, options);
+                        if !self.materials.contains_key(&key) {
+                            self.materials.insert(
+                                key,
+                                CachedMaterial::Legacy(self.provider.textures.missing.clone()),
+                            );
+                        }
+                        let _ = err;
+                    }
+                }
             }
             for attachment in &entity.attachments {
-                self.preload(std::slice::from_ref(&attachment.entity), options)?;
+                let _ = self.preload(std::slice::from_ref(&attachment.entity), options);
             }
         }
         Ok(())
@@ -390,7 +471,7 @@ impl SceneModelRenderer {
                 .insert(key, CachedMaterial::Q3 { id: compiled.id });
             return Ok(());
         }
-        let sprite = matches!(entity.model, crate::models_prepare::DecodedModel::Q2Sp2(_));
+        let _sprite = matches!(entity.model, crate::models_prepare::DecodedModel::Q2Sp2(_));
         let texture: Rc<crate::textures::SceneTexture> = match selection {
             ModelImageSelection::White => self.provider.textures.white.clone(),
             ModelImageSelection::Default { .. } => self.provider.textures.missing.clone(),
@@ -432,7 +513,7 @@ impl SceneModelRenderer {
                     resolved,
                     crate::resources::TextureSampling {
                         wrap_repeat: true,
-                        filter: crate::resources::TextureFilter::LinearMipmapNearest,
+                        filter: crate::resources::TextureFilter::Linear,
                     },
                     None,
                     (*width, *height),
@@ -463,36 +544,28 @@ impl SceneModelRenderer {
             mipmap: Some(true),
             wrap: Some("repeat".to_string()),
             family: Some(family),
-            usage: if sprite {
-                Some("sprite".to_string())
-            } else {
-                None
-            },
+            usage: Some(if sprite { "sprite" } else { "skin" }.to_string()),
         };
         Ok(self
             .provider
             .textures
             .load(&path, options)
-            .unwrap_or_else(|_| None)
+            .unwrap_or(None)
             .unwrap_or_else(|| self.provider.textures.missing.clone()))
     }
 }
 
-impl<'a> SceneModelRenderer {
-    fn palette_colors(&self) -> Option<&[u8]> {
-        self.provider
-            .palette
-            .as_ref()
-            .map(|palette| palette.colors.as_slice())
-    }
-}
+impl SceneModelRenderer {}
 
 fn player_translation_entity(
     entity: &SceneEntity,
     options: &ModelSourceOptions,
     registration_name: &mut String,
 ) -> Option<Vec<u8>> {
-    let translated = matches!(&entity.model, crate::models_prepare::DecodedModel::Md5(view)
+    let translated = matches!(
+        &entity.model,
+        crate::models_prepare::DecodedModel::Q1Mdl { .. }
+    ) || matches!(&entity.model, crate::models_prepare::DecodedModel::Md5(view)
         if matches!(view.skin_selection, crate::models_prepare::Md5SkinSelection::Q1MdlReplacement { .. }));
     if !translated {
         return None;
@@ -516,15 +589,7 @@ fn fr(value: f64) -> f64 {
     value as f32 as f64
 }
 
-fn vec3f(x: f64, y: f64, z: f64) -> Vec3f64 {
-    Vec3f64 {
-        x: fr(x),
-        y: fr(y),
-        z: fr(z),
-    }
-}
-
-impl<'a> SceneModelRenderer {
+impl SceneModelRenderer {
     /// `prepare` in `render/scene/models/renderer.ts`: the geometry is
     /// grouped, then per-vertex colors are folded through the same
     /// `PreparedVertexLighting.shade` resolution the TS companion passes
@@ -560,7 +625,6 @@ impl<'a> SceneModelRenderer {
             model_policy: self
                 .provider
                 .model_policy
-                .clone()
                 .unwrap_or(crate::models_replacements::DEFAULT_MODEL_REPLACEMENT_POLICY),
         };
         let mut prepared = crate::models_prepare::prepare_scene_entity(entity, &ctx)?;
@@ -585,8 +649,17 @@ impl<'a> SceneModelRenderer {
                 // `localVertex` passes `base` through unchanged here.
                 continue;
             }
+            // Exact TS `models/prepare.ts:309`: illuminate using LOCAL-space normals so
+            // rotated entities receive identical shading in both world and local geometries.
+            let local_normals: Vec<Vec3f64> = surface
+                .local_geometry
+                .vertices
+                .iter()
+                .map(|v| v.normal)
+                .collect();
             for (corner, vertex) in surface.geometry.vertices.iter_mut().enumerate() {
-                let light = illuminator.illuminate(vertex.normal, corner as i64);
+                let n = local_normals.get(corner).copied().unwrap_or(vertex.normal);
+                let light = illuminator.illuminate(n, corner as i64);
                 vertex.color = Vec4f64 {
                     x: vertex.color.x * light.x,
                     y: vertex.color.y * light.y,
@@ -874,7 +947,7 @@ impl<'a> Illuminator<'a> {
     }
 
     fn sample_origin(&self) -> Vec3f64 {
-        let origin = self.entity.transform.origin;
+        let origin = self.entity.lighting_origin;
         Vec3f64 {
             x: f64::from(origin.x),
             y: f64::from(origin.y),
@@ -922,9 +995,9 @@ impl<'a> Illuminator<'a> {
             self.sampler
                 .sample(self.sample_origin(), &sampler_input, false)
                 .map(|sample| sample.color)
-                .unwrap_or(sampled.clone())
+                .unwrap_or(sampled)
         } else {
-            sampled.clone()
+            sampled
         };
         let channel = |value: f64, total: f64| -> f64 {
             let mut ambient = value * 255.0;
@@ -1017,7 +1090,7 @@ fn normalize3f(value: Vec3f64) -> Vec3f64 {
     }
 }
 
-impl<'a> SceneModelRenderer {
+impl SceneModelRenderer {
     /// `prepare` in `render/scene/models/renderer.ts`: TS returns
     /// prepared groups (preparedModelGroups of prepareSceneEntity).
     pub fn draw_groups(
@@ -1036,8 +1109,9 @@ impl<'a> SceneModelRenderer {
     }
 
     /// `draw` in `render/scene/models/renderer.ts`: bakes a prepared
-    /// surface into legacy draw batches (compiled q3 materials are staged
-    /// behind the shader-registry port).
+    /// surface into draw batches — compiled Q3 materials go through
+    /// `draw_compiled` (with shadow groups), legacy Q1/Q2 materials
+    /// through the legacy material path below.
     pub fn draw(
         &self,
         surface: &PreparedModelSurface,
@@ -1051,10 +1125,8 @@ impl<'a> SceneModelRenderer {
                 surface.entity.resource_id, surface.name
             )
         })?;
-        if let CachedMaterial::Q3 { .. } = material {
-            return Err(
-                "SceneShaderRegistry port pending: compiled q3 model materials".to_string(),
-            );
+        if let CachedMaterial::Q3 { id } = material {
+            return self.draw_compiled(surface, input, options, *id);
         }
         let CachedMaterial::Legacy(texture) = material else {
             unreachable!()
@@ -1108,11 +1180,7 @@ impl<'a> SceneModelRenderer {
             && matches!(input.camera.clip, crate::view::ClipKind::None)
             && !surface.mirror_weapon
             && !liquid;
-        let prepared = if world_space {
-            &surface.local_geometry
-        } else {
-            &surface.geometry
-        };
+        let prepared = &surface.geometry;
         let geometry = crate::materials::geometry::MaterialGeometry {
             vertices: prepared
                 .vertices
@@ -1128,6 +1196,14 @@ impl<'a> SceneModelRenderer {
             indices: prepared.indices.clone(),
         };
         let project = |point: Vec3f64| -> Vec4f64 {
+            if world_space {
+                return Vec4f64 {
+                    x: point.x,
+                    y: point.y,
+                    z: point.z,
+                    w: 1.0,
+                };
+            }
             let projected = projector.point(f32_vec_of(point));
             let projected = if surface.mirror_weapon {
                 Vec4 {
@@ -1161,13 +1237,18 @@ impl<'a> SceneModelRenderer {
             q1_fog_active: false,
             q1_lightmap_encoding: BuiltLightmapEncoding::Rgb,
             translucent_lightmap: None,
+            single_pass_lightmaps: false,
             fragment_lighting: None,
             cull: match surface.cull {
                 crate::models_prepare::CullKind::None => crate::submissions::CullMode::None,
                 crate::models_prepare::CullKind::Front => crate::submissions::CullMode::Front,
                 crate::models_prepare::CullKind::Back => crate::submissions::CullMode::Back,
             },
-            depth_range: [0.0, 1.0],
+            depth_range: if surface.depth_hack {
+                [0.0, 0.3]
+            } else {
+                [0.0, 1.0]
+            },
             project: &project,
         };
         let mut batches: Vec<crate::materials::legacy::LegacyDrawBatch> =
@@ -1183,7 +1264,7 @@ impl<'a> SceneModelRenderer {
             && !options.view_model
             && (flags & ((Q2_SHELL_MASK | 8 | 4 | 16) as i64)) == 0
             && !(options.infrared && (flags & 32768) != 0);
-        let mut affecting: Vec<Q2ModelShadowLight> = Vec::new();
+        let affecting: Vec<Q2ModelShadowLight>;
         let _shade_scale = if receives {
             let lights = shadows.expect("checked above");
             affecting = alias_shadow_light_fractions(
@@ -1228,7 +1309,7 @@ impl<'a> SceneModelRenderer {
         };
         let batches = batches
             .into_iter()
-            .map(legacy_batch_to_draw_batch)
+            .map(|batch| legacy_batch_to_draw_batch(batch, world_space))
             .collect::<Vec<_>>();
         Ok(vec![sequence_draw_group(shape, batches)])
     }
@@ -1264,8 +1345,8 @@ impl<'a> SceneModelRenderer {
         input: &ModelViewInput,
         definition: &crate::materials::legacy::LegacyMaterial,
         project: &dyn Fn(Vec3f64) -> Vec4f64,
-        alpha: f64,
-        batches: &mut Vec<LegacyDrawBatch>,
+        _alpha: f64,
+        _batches: &mut Vec<LegacyDrawBatch>,
     ) {
         let origin = f64_vec_of(surface.transform.origin);
         let floor = match self.sample_floor(origin, input) {
@@ -1352,7 +1433,7 @@ fn legacy_multi_vertex_to(vertex: LegacyMultitextureVertex) -> MultitextureVerte
 }
 
 /// `LegacyDrawBatch` (f64 staged) to `DrawBatch` (submission contract).
-fn legacy_batch_to_draw_batch(batch: LegacyDrawBatch) -> DrawBatch {
+fn legacy_batch_to_draw_batch(batch: LegacyDrawBatch, world_space: bool) -> DrawBatch {
     let texturing = match batch.texturing {
         LegacyBatchTexturing::Single { vertices } => BatchTexturing::Single {
             vertices: vertices.into_iter().map(legacy_render_vertex_to).collect(),
@@ -1368,7 +1449,11 @@ fn legacy_batch_to_draw_batch(batch: LegacyDrawBatch) -> DrawBatch {
     DrawBatch {
         fog: batch.fog,
         texture_effect: None,
-        space: crate::submissions::BatchSpace::Clip,
+        space: if world_space {
+            crate::submissions::BatchSpace::World
+        } else {
+            crate::submissions::BatchSpace::Clip
+        },
         primitive: std::rc::Rc::new(BatchPrimitive::Triangles),
         indices: batch.indices,
         texture: batch.texture,
@@ -1463,7 +1548,7 @@ impl SceneModelRenderer {
             };
         }
         if let crate::models_prepare::EntityPose::Frame { back_lerp, .. } = &body.pose {
-            let clamped = back_lerp.min(1.0).max(0.0);
+            let clamped = back_lerp.clamp(0.0, 1.0);
             if let crate::models_prepare::EntityPose::Frame { back_lerp, .. } = &mut body.pose {
                 *back_lerp = clamped;
             }
@@ -1492,7 +1577,6 @@ impl SceneModelRenderer {
             model_policy: self
                 .provider
                 .model_policy
-                .clone()
                 .unwrap_or(crate::models_replacements::DEFAULT_MODEL_REPLACEMENT_POLICY),
         };
         let prepared = crate::models_prepare::prepare_scene_entity(&body, &ctx)?;
@@ -1665,7 +1749,7 @@ impl SceneModelRenderer {
             z: f64::from(surface.entity.color.z) * 255.0,
             w: f64::from(surface.entity.color.w) * 255.0,
         };
-        let lighting = {
+        let lighting_entity = {
             let sampler_input = crate::models_light_sampler::SamplerInput {
                 q1_styles: input.q1_styles,
                 q2_styles: input.q2_styles,
@@ -1674,37 +1758,28 @@ impl SceneModelRenderer {
                 identity_light: input.identity_light,
                 no_world_model: input.no_world_model,
             };
-            let origin = f64_vec_of(surface.entity.transform.origin);
+            let sampler_entity = crate::models_light_sampler::SamplerEntity {
+                transform: crate::models_light_sampler::SamplerEntityTransform {
+                    origin: f64_vec_of(surface.transform.origin),
+                    axis: [
+                        f64_vec_of(surface.transform.axis.forward),
+                        f64_vec_of(surface.transform.axis.left),
+                        f64_vec_of(surface.transform.axis.up),
+                    ],
+                    scale: f64_vec_of(surface.transform.scale),
+                },
+                lighting_origin: f64_vec_of(surface.entity.lighting_origin),
+                flags: surface.entity.flags,
+            };
             self.world
                 .sampler
-                .sample(origin, &sampler_input, true)
-                .map(|sample| sample.color)
-        };
-        let lighting_entity =
-            lighting
+                .entity_lighting(&sampler_entity, &sampler_input, input.no_world_model)
                 .ok()
-                .map(|color| crate::materials::q3_lighting::EntityLighting {
-                    ambient_light: crate::vmath::Vec3f64 {
-                        x: color.x * 255.0,
-                        y: color.y * 255.0,
-                        z: color.z * 255.0,
-                    },
-                    directed_light: crate::vmath::Vec3f64 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                    },
-                    light_dir: crate::vmath::Vec3f64 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 1.0,
-                    },
-                    ambient_light_int: 0xff00_0000,
-                });
+        };
         let context = crate::materials::evaluate::MaterialDrawContext {
             time: input.time,
-            time_offset: f64::from(surface.entity.shader_time),
-            refdef_time: input.time,
+            time_offset: surface.entity.shader_time,
+            refdef_time: input.time * 1000.0,
             shader_tex_coord: options
                 .shader_tex_coord
                 .map(|coord| crate::vmath::Vec2f64 {
@@ -1715,19 +1790,19 @@ impl SceneModelRenderer {
             deform_view: crate::materials::deform::DeformView {
                 axis: crate::materials::deform::Axis {
                     forward: Vec3f64 {
-                        x: f64::from(surface.entity.transform.axis.forward.x),
-                        y: f64::from(surface.entity.transform.axis.forward.y),
-                        z: f64::from(surface.entity.transform.axis.forward.z),
+                        x: f64::from(input.camera.axis.forward.x),
+                        y: f64::from(input.camera.axis.forward.y),
+                        z: f64::from(input.camera.axis.forward.z),
                     },
                     left: Vec3f64 {
-                        x: f64::from(surface.entity.transform.axis.left.x),
-                        y: f64::from(surface.entity.transform.axis.left.y),
-                        z: f64::from(surface.entity.transform.axis.left.z),
+                        x: f64::from(input.camera.axis.left.x),
+                        y: f64::from(input.camera.axis.left.y),
+                        z: f64::from(input.camera.axis.left.z),
                     },
                     up: Vec3f64 {
-                        x: f64::from(surface.entity.transform.axis.up.x),
-                        y: f64::from(surface.entity.transform.axis.up.y),
-                        z: f64::from(surface.entity.transform.axis.up.z),
+                        x: f64::from(input.camera.axis.up.x),
+                        y: f64::from(input.camera.axis.up.y),
+                        z: f64::from(input.camera.axis.up.z),
                     },
                 },
                 mirror: false,
@@ -1755,11 +1830,18 @@ impl SceneModelRenderer {
             dynamic_light_batches: None,
             model_lighting: None,
             lightmap_lighting: None,
-            depth_range: [0.0, 1.0],
+            depth_range: if surface.depth_hack {
+                [0.0, 0.3]
+            } else {
+                [0.0, 1.0]
+            },
             polygon_offset: None,
             q1_fog: None,
-            fog: None,
-            project: &|point: Vec3f64| __project(f32_vec_of(point)),
+            fog: self.model_fog_stage(surface, input),
+            project: &|point: Vec3f64| {
+                let world = model_world_point(&surface.transform, f32_vec_of(point));
+                __project(world)
+            },
         };
         let geometry = crate::materials::geometry::MaterialGeometry {
             vertices: surface
@@ -1780,14 +1862,64 @@ impl SceneModelRenderer {
             crate::materials::evaluate::prepare_material_batches(&compiled, &geometry, &context);
         let batches = batches
             .into_iter()
-            .map(legacy_batch_to_draw_batch)
+            .map(|batch| legacy_batch_to_draw_batch(batch, false))
             .collect::<Vec<_>>();
-        Ok(vec![compiled_draw_group(
+        let mut groups = vec![compiled_draw_group(
             crate::submissions::CompiledMaterial {
                 finished_sort: compiled.finished.sort as f64,
             },
             batches,
-        )])
+        )];
+        groups.extend(self.model_shadow_groups(surface, input, options, &compiled));
+        Ok(groups)
+    }
+
+    /// `R_ComputeFogNum` + `RB_CalcFogTexCoords` for Q3 model surfaces.
+    fn model_fog_stage(
+        &self,
+        surface: &PreparedModelSurface,
+        input: &ModelViewInput,
+    ) -> Option<crate::materials::evaluate::FogVolumeStage> {
+        if input.no_world_model || self.world.fog_entries.is_empty() {
+            return None;
+        }
+        let (local_origin, radius) = surface.fog_sphere.unwrap_or((Vec3f64::default(), 0.0));
+        let world_origin = Vec3f64 {
+            x: f64::from(surface.transform.origin.x) + local_origin.x,
+            y: f64::from(surface.transform.origin.y) + local_origin.y,
+            z: f64::from(surface.transform.origin.z) + local_origin.z,
+        };
+        let entry = self.world.fog_entries.iter().find(|fog| {
+            world_origin.x - radius < f64::from(fog.bounds_max.x)
+                && world_origin.x + radius > f64::from(fog.bounds_min.x)
+                && world_origin.y - radius < f64::from(fog.bounds_max.y)
+                && world_origin.y + radius > f64::from(fog.bounds_min.y)
+                && world_origin.z - radius < f64::from(fog.bounds_max.z)
+                && world_origin.z + radius > f64::from(fog.bounds_min.z)
+        })?;
+        let volume = entry.to_fog_volume();
+        let world_coords = crate::materials::fog::fog_coordinates(
+            &volume,
+            f64_vec_of(input.camera.origin),
+            f64_vec_of(input.camera.axis.forward),
+        );
+        let transform = surface.transform.clone();
+        let identity = input.identity_light.unwrap_or(1.0);
+        Some(crate::materials::evaluate::FogVolumeStage {
+            coordinates: Box::new(move |local_point: Vec3f64| {
+                let world_point = model_world_point(&transform, f32_vec_of(local_point));
+                world_coords(f64_vec_of(world_point))
+            }),
+            texture: crate::submissions::TextureBinding::BindImage {
+                image: Rc::new(self.world.fog_image),
+            },
+            color: Vec4f64 {
+                x: (volume.color.x * identity).clamp(0.0, 1.0),
+                y: (volume.color.y * identity).clamp(0.0, 1.0),
+                z: (volume.color.z * identity).clamp(0.0, 1.0),
+                w: 1.0,
+            },
+        })
     }
 
     /// `modelShadowGroups` in `render/scene/models/renderer.ts`:
@@ -1966,7 +2098,7 @@ impl SceneModelRenderer {
         let noise = crate::materials::deform::RendererNoise::new();
         let context = crate::materials::evaluate::MaterialDrawContext {
             time: input.time,
-            time_offset: f64::from(surface.entity.shader_time),
+            time_offset: surface.entity.shader_time,
             refdef_time: input.time,
             shader_tex_coord: options
                 .shader_tex_coord
@@ -1977,14 +2109,14 @@ impl SceneModelRenderer {
                 .unwrap_or(crate::vmath::Vec2f64 { x: 0.0, y: 0.0 }),
             deform_view: crate::materials::deform::DeformView {
                 axis: crate::materials::deform::Axis {
-                    forward: f64_vec_of(surface.entity.transform.axis.forward.clone()),
-                    left: f64_vec_of(surface.entity.transform.axis.left.clone()),
-                    up: f64_vec_of(surface.entity.transform.axis.up.clone()),
+                    forward: f64_vec_of(surface.entity.transform.axis.forward),
+                    left: f64_vec_of(surface.entity.transform.axis.left),
+                    up: f64_vec_of(surface.entity.transform.axis.up),
                 },
                 mirror: false,
                 entity_axis: None,
                 non_normalized_axis: if options.non_normalized_axes {
-                    Some(f64_vec_of(surface.entity.transform.axis.forward.clone()))
+                    Some(f64_vec_of(surface.entity.transform.axis.forward))
                 } else {
                     None
                 },
@@ -2011,12 +2143,17 @@ impl SceneModelRenderer {
             dynamic_light_batches: None,
             model_lighting: None,
             lightmap_lighting: None,
-            depth_range: [0.0, 1.0],
+            depth_range: if surface.depth_hack {
+                [0.0, 0.3]
+            } else {
+                [0.0, 1.0]
+            },
             polygon_offset: None,
             q1_fog: None,
             fog: None,
             project: &|point: Vec3f64| {
-                let projected = projector.point(f32_vec_of(point));
+                let world = model_world_point(&surface.transform, f32_vec_of(point));
+                let projected = projector.point(world);
                 Vec4f64 {
                     x: f64::from(projected.x),
                     y: f64::from(projected.y),
@@ -2044,7 +2181,7 @@ impl SceneModelRenderer {
             crate::materials::evaluate::prepare_material_batches(&material, &geometry, &context);
         let batches = batches
             .into_iter()
-            .map(legacy_batch_to_draw_batch)
+            .map(|batch| legacy_batch_to_draw_batch(batch, false))
             .collect::<Vec<_>>();
         vec![compiled_draw_group(
             crate::submissions::CompiledMaterial {

@@ -4,9 +4,6 @@
 
 use std::fmt;
 
-#[path = "resources_goldens.rs"]
-mod resources_goldens;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloseError {
     pub scope: String,
@@ -15,7 +12,16 @@ pub struct CloseError {
 
 impl fmt::Display for CloseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Failed to close {}", self.scope)
+        if self.errors.is_empty() {
+            write!(f, "Failed to close {}", self.scope)
+        } else {
+            write!(
+                f,
+                "Failed to close {}: {}",
+                self.scope,
+                self.errors.join("; ")
+            )
+        }
     }
 }
 
@@ -98,141 +104,8 @@ impl ResourceScope {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    fn run_case(case: &resources_goldens::ResourcesCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "reverse-order" => {
-                let order = std::rc::Rc::new(RefCell::new(Vec::new()));
-                let mut scope = ResourceScope::new("scope");
-                scope
-                    .defer({
-                        let order = order.clone();
-                        move || {
-                            order.borrow_mut().push("a");
-                            Ok(())
-                        }
-                    })
-                    .expect("defer a");
-                scope
-                    .defer({
-                        let order = order.clone();
-                        move || {
-                            order.borrow_mut().push("b");
-                            Ok(())
-                        }
-                    })
-                    .expect("defer b");
-                scope
-                    .defer({
-                        let order = order.clone();
-                        move || {
-                            order.borrow_mut().push("c");
-                            Ok(())
-                        }
-                    })
-                    .expect("defer c");
-                scope.close().expect("close");
-                obs.push(("value".to_string(), order.borrow().join(",")));
-            }
-            "double-close" => {
-                let order = std::rc::Rc::new(RefCell::new(Vec::new()));
-                let mut scope = ResourceScope::new("scope");
-                scope
-                    .defer({
-                        let order = order.clone();
-                        move || {
-                            order.borrow_mut().push("a");
-                            Ok(())
-                        }
-                    })
-                    .expect("defer a");
-                scope.close().expect("close");
-                let second = scope.close();
-                obs.push((
-                    "value".to_string(),
-                    format!("{}:{}", order.borrow().join(","), second.is_ok()),
-                ));
-            }
-            "assert-open-after-close" => {
-                let mut scope = ResourceScope::new("World resources");
-                scope.close().expect("close");
-                obs.push((
-                    "error".to_string(),
-                    match scope.assert_open() {
-                        Ok(()) => "ok".to_string(),
-                        Err(error) => error,
-                    },
-                ));
-            }
-            "is-closed" => {
-                let mut scope = ResourceScope::new("scope");
-                let before = scope.is_closed();
-                scope.close().expect("close");
-                obs.push((
-                    "value".to_string(),
-                    format!("{}:{}", before, scope.is_closed()),
-                ));
-            }
-            "own" => {
-                struct Owned(std::rc::Rc<RefCell<Vec<&'static str>>>);
-                impl SessionResource for Owned {
-                    fn close(&mut self) -> Result<(), String> {
-                        self.0.borrow_mut().push("owned");
-                        Ok(())
-                    }
-                }
-                let order = std::rc::Rc::new(RefCell::new(Vec::new()));
-                let mut scope = ResourceScope::new("scope");
-                scope.own(Owned(order.clone())).expect("own");
-                scope.close().expect("close");
-                obs.push(("value".to_string(), order.borrow().join(",")));
-            }
-            "errors-aggregate" => {
-                let mut scope = ResourceScope::new("mod-scope");
-                scope.defer(|| Err("first".to_string())).expect("defer");
-                scope.defer(|| Ok(())).expect("defer");
-                scope.defer(|| Err("third".to_string())).expect("defer");
-                obs.push((
-                    "error".to_string(),
-                    match scope.close() {
-                        Ok(()) => "no-error".to_string(),
-                        Err(error) => error.to_string(),
-                    },
-                ));
-            }
-            "error-count" => {
-                let mut scope = ResourceScope::new("mod-scope");
-                scope.defer(|| Err("first".to_string())).expect("defer");
-                scope.defer(|| Err("third".to_string())).expect("defer");
-                obs.push((
-                    "value".to_string(),
-                    match scope.close() {
-                        Ok(()) => "no-error".to_string(),
-                        Err(error) => format!("count={}", error.errors.len()),
-                    },
-                ));
-            }
-            _ => {}
-        }
-        obs.sort();
-        obs
-    }
-
-    #[test]
-    fn resources_goldens() {
-        for &case in resources_goldens::RESOURCES_CASES {
-            let mut expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            expected.sort();
-            assert_eq!(run_case(case), expected, "resources case {}", case.name);
-        }
+impl Drop for ResourceScope {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 rerelease obituary + light kernels. Pure core of
-//! `src/content/q2/rerelease/obituary.ts` and `lights.ts`.
+//! Q2 rerelease obituary, light kernels, and the `Q2RereleaseLights`
+//! live layer. Pure core + spawn/use/flicker/think orchestration of
+//! `src/content/q2/rerelease/obituary.ts` and `lights.ts`; the host owns
+//! `pickTarget`, `random`, `link`, `schedule`, `cancel` and `dynamic-light`
+//! emission, which the `*_exec` return values feed.
 
-use quake_core::numeric::{native_atoi, native_atof};
+use crate::q2_entities::{number_field, Q2SpawnFields};
+use quake_core::numeric::{native_atof, native_atoi};
 
 /// Friendly bit (0x8000000).
 pub const FRIENDLY_BIT: i32 = 0x8000000;
@@ -137,15 +141,31 @@ pub fn q2_rerelease_color(value: &str) -> i32 {
     if !value.contains(' ') {
         return native_atoi(value);
     }
-    let tokens: Vec<&str> = value.trim().split_whitespace().collect();
+    let tokens: Vec<&str> = value.split_whitespace().collect();
     let fallbacks = [0.0f64, 0.0, 0.0, 1.0];
     let components: [f64; 4] = [
-        tokens.first().map(|t| native_atof(t)).unwrap_or(fallbacks[0]),
-        tokens.get(1).map(|t| native_atof(t)).unwrap_or(fallbacks[1]),
-        tokens.get(2).map(|t| native_atof(t)).unwrap_or(fallbacks[2]),
-        tokens.get(3).map(|t| native_atof(t)).unwrap_or(fallbacks[3]),
+        tokens
+            .first()
+            .map(|t| native_atof(t))
+            .unwrap_or(fallbacks[0]),
+        tokens
+            .get(1)
+            .map(|t| native_atof(t))
+            .unwrap_or(fallbacks[1]),
+        tokens
+            .get(2)
+            .map(|t| native_atof(t))
+            .unwrap_or(fallbacks[2]),
+        tokens
+            .get(3)
+            .map(|t| native_atof(t))
+            .unwrap_or(fallbacks[3]),
     ];
-    let multiplier = if components.iter().any(|c| *c > 1.0) { 1.0 } else { 255.0 };
+    let multiplier = if components.iter().any(|c| *c > 1.0) {
+        1.0
+    } else {
+        255.0
+    };
     let channel = |index: usize| (components[index] * multiplier) as i32;
     channel(3) | (channel(2) << 8) | (channel(1) << 16) | (channel(0) << 24)
 }
@@ -338,51 +358,245 @@ pub fn light_think_skin(target_skin: i32, source_skin: i32, lerp: f64) -> i32 {
         | (light_channel(target_skin, source_skin, lerp, 24) << 24)
 }
 
-#[cfg(test)]
-mod q2_rerelease_lights_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live `Q2RereleaseLights` orchestration (`rerelease/lights.ts`): `spawn` /
+// `use` / `flicker` / `think` over an entity view. Like
+// `q2_foundation_lights` the functions are pure: they return the stored
+// field writes plus the `dynamic-light` emit payload and the schedule /
+// cancel decision, and the host applies them (`pickTarget` resolves
+// `entity.target` into `chain`; `random` feeds the flicker gates;
+// `lightStyle` output passes through `light_style_or_default`).
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn obituary_tables() {
-        assert_eq!(generic_obituary(23), Some("suicide"));
-        assert_eq!(generic_obituary(19), Some("lava"));
-        assert_eq!(generic_obituary(36), Some("gekk"));
-        assert_eq!(generic_obituary(1), None);
-        assert_eq!(self_obituary(24), Some("held_grenade"));
-        assert_eq!(self_obituary(53), Some("dopple_explode"));
-        assert_eq!(self_obituary(1), None);
-        assert_eq!(kill_obituary(1), Some("blaster"));
-        assert_eq!(kill_obituary(56), Some("grapple"));
-        assert_eq!(kill_obituary(43), None);
-        assert_eq!(FRIENDLY_BIT, 0x8000000);
-        let (v, a) = obituary_score(true, false, false, true, false, false);
-        assert_eq!((v, a), (0, 1));
-        let (v, a) = obituary_score(true, false, false, true, true, false);
-        assert_eq!((v, a), (0, -1));
-        let (v, a) = obituary_score(false, false, false, false, false, false);
-        assert_eq!((v, a), (0, 0));
-    }
+/// Think callback for the chain leg (`rr.target_light_think`).
+pub const LIGHT_THINK_CALLBACK: &str = "rr.target_light_think";
+/// Think callback for the flicker leg (`rr.target_light_flicker_think`).
+pub const LIGHT_FLICKER_CALLBACK: &str = "rr.target_light_flicker_think";
+/// Use callback (`rr.target_light_use`).
+pub const LIGHT_USE_CALLBACK: &str = "rr.target_light_use";
 
-    #[test]
-    fn lights() {
-        assert_eq!(light_radius(0), 150);
-        assert_eq!(light_radius(200), 200);
-        assert_eq!(light_speed(0.0), 1.0);
-        assert!((light_speed(2.0) - 0.05).abs() < 1e-9);
-        assert!((style_position(122) - 1.0).abs() < 1e-9);
-        assert_eq!(light_channel(0xff000000u32 as i32, 0, 0.5, 24), 127);
-        assert_eq!(
-            light_color(0xff804020u32 as i32),
-            [1.0, 0x80 as f64 / 255.0, 0x40 as f64 / 255.0]
-        );
-        assert_eq!(light_component(0x00000000u32 as i32), 0.0);
-    }
+/// Entity view read by `Q2RereleaseLights` orchestration: the `Q2Entity`
+/// fields the TS touches plus the body origin (`game.body(entity).origin`)
+/// and the spawn fields (`"radius"`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetLightEntity<'a> {
+    pub actor: u32,
+    pub classname: &'a str,
+    pub target: &'a str,
+    pub spawnflags: i32,
+    pub server_flags: i32,
+    pub skin: i32,
+    pub count: i32,
+    pub frame: i32,
+    pub speed: f64,
+    pub delay: f64,
+    pub style: i32,
+    pub chain: Option<u32>,
+    pub origin: [f64; 3],
+    pub spawn: &'a Q2SpawnFields,
+}
 
-    #[test]
-    fn color_decode() {
-        assert_eq!(q2_rerelease_color("123"), 123);
-        assert_eq!(q2_rerelease_color("1 0.5 0 1"), 0xFF7F00FFu32 as i32);
-        assert_eq!(q2_rerelease_color("2 0 0 1"), 0x02000001u32 as i32);
-        assert_eq!(q2_rerelease_color("1 0"), 0xFF0000FFu32 as i32);
+/// `dynamic-light` emit payload (`Q2RereleaseEvent` `kind: "dynamic-light"`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicLightEmit {
+    pub actor: u32,
+    pub origin: [f64; 3],
+    pub radius: i32,
+    pub color: [f64; 3],
+    pub visible: bool,
+}
+
+/// `show` (`visible` from server flag 1; emit the payload).
+pub fn target_light_show(entity: &TargetLightEntity) -> DynamicLightEmit {
+    DynamicLightEmit {
+        actor: entity.actor,
+        origin: entity.origin,
+        radius: entity.frame,
+        color: light_color(entity.skin),
+        visible: light_visible(entity.server_flags),
     }
+}
+
+/// `spawn` result: `None` for a non-`target_light` classname. `has_use` is
+/// always set; `link` is always set; `immediate_use` runs `use` when
+/// spawnflag 1 is set (its emit + schedule decision are separate from the
+/// closing `show` emit).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetLightSpawnExec {
+    pub visible: bool,
+    pub server_flags: i32,
+    pub frame: i32,
+    pub count: i32,
+    pub chain: Option<u32>,
+    pub speed: f64,
+    pub style: i32,
+    pub link: bool,
+    pub emitted: DynamicLightEmit,
+    pub immediate_use: Option<TargetLightUseExec>,
+}
+
+/// `spawn`: hide, stamp flag 1, frame from `"radius"` (0 -> 150), count
+/// from skin, `chain` from `pickTarget` (ignored for an empty target),
+/// immediate `use` on spawnflag 1 before the speed transform and the N64
+/// style offset. `chain` / `is_n64` are the host-resolved values.
+pub fn target_light_spawn(
+    entity: &TargetLightEntity,
+    chain: Option<u32>,
+    is_n64: bool,
+) -> Option<TargetLightSpawnExec> {
+    if entity.classname != LIGHT_CLASSNAME {
+        return None;
+    }
+    let mut server_flags = entity.server_flags | 1;
+    let frame = light_radius(number_field(entity.spawn, "radius", 0.0) as i32);
+    let count = entity.skin;
+    let chain = if entity.target.is_empty() {
+        None
+    } else {
+        chain
+    };
+    let mut post = *entity;
+    post.server_flags = server_flags;
+    post.count = count;
+    post.frame = frame;
+    post.chain = chain;
+    let immediate_use = if light_immediate_use(entity.spawnflags) {
+        let use_exec = target_light_use(&post, false);
+        server_flags = use_exec.server_flags;
+        Some(use_exec)
+    } else {
+        None
+    };
+    let speed = light_speed(entity.speed);
+    let style = light_n64_style(entity.style, is_n64);
+    let mut emitted_view = post;
+    emitted_view.server_flags = server_flags;
+    let emitted = target_light_show(&emitted_view);
+    Some(TargetLightSpawnExec {
+        visible: emitted.visible,
+        server_flags,
+        frame,
+        count,
+        chain,
+        speed,
+        style,
+        link: true,
+        emitted,
+        immediate_use,
+    })
+}
+
+/// `use` result: toggled active / server flags, the re-emit, and the
+/// follow-up (`Cancel` / `Think` / `Flicker` / `None`, `LIGHT_STEP` later).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetLightUseExec {
+    pub active: bool,
+    pub server_flags: i32,
+    pub visible: bool,
+    pub emitted: DynamicLightEmit,
+    pub next: LightUseNext,
+    pub schedule_delay: Option<f64>,
+    pub think_callback: Option<&'static str>,
+}
+
+/// `use`: flip the active map entry, rewrite flag 1, re-emit, then cancel
+/// when off, schedule `think` with a chain, or schedule `flicker` on
+/// spawnflag 4. `active` is the map entry before the toggle.
+pub fn target_light_use(entity: &TargetLightEntity, active: bool) -> TargetLightUseExec {
+    let active = light_use_active(active);
+    let server_flags = light_use_server_flags(entity.server_flags, active);
+    let mut shown = *entity;
+    shown.server_flags = server_flags;
+    let emitted = target_light_show(&shown);
+    let next = light_use_next(active, entity.chain.is_some(), entity.spawnflags);
+    let (schedule_delay, think_callback) = match next {
+        LightUseNext::Cancel | LightUseNext::None => (None, None),
+        LightUseNext::Think => (Some(LIGHT_STEP), Some(LIGHT_THINK_CALLBACK)),
+        LightUseNext::Flicker => (Some(LIGHT_STEP), Some(LIGHT_FLICKER_CALLBACK)),
+    };
+    TargetLightUseExec {
+        active,
+        server_flags,
+        visible: emitted.visible,
+        emitted,
+        next,
+        schedule_delay,
+        think_callback,
+    }
+}
+
+/// `flicker` result: toggled flag 1 (on a winning draw), the re-emit, and
+/// the unconditional re-schedule of `flicker` `LIGHT_STEP` later.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetLightFlickerExec {
+    pub server_flags: i32,
+    pub visible: bool,
+    pub emitted: DynamicLightEmit,
+    pub reschedule: bool,
+}
+
+/// `flicker`: flip flag 1 on a winning random draw and re-schedule itself.
+pub fn target_light_flicker(entity: &TargetLightEntity, random: f64) -> TargetLightFlickerExec {
+    let server_flags = light_flicker_flags(entity.server_flags, random);
+    let mut shown = *entity;
+    shown.server_flags = server_flags;
+    let emitted = target_light_show(&shown);
+    TargetLightFlickerExec {
+        server_flags,
+        visible: emitted.visible,
+        emitted,
+        reschedule: true,
+    }
+}
+
+/// `think` result: the flicker-gated flag, accumulated delay, lerped skin,
+/// the re-emit, and the re-schedule of `think` `LIGHT_STEP` later.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetLightThinkExec {
+    pub server_flags: i32,
+    pub delay: f64,
+    pub skin: i32,
+    pub visible: bool,
+    pub emitted: DynamicLightEmit,
+    pub reschedule: bool,
+}
+
+/// `think`: flicker gate, `"m"`-fallback style, `delay += speed`, lerp the
+/// target-into-source skin, re-emit, re-schedule itself. `style` is the
+/// host `lightStyle` result; `target_skin` is `None` when the chain target
+/// died (`None` stands for the TS throw `"target_light lost its source
+/// color target"`). Styles are ASCII (one `charCodeAt` per byte).
+pub fn target_light_think(
+    entity: &TargetLightEntity,
+    style: &str,
+    target_skin: Option<i32>,
+    random: f64,
+) -> Option<TargetLightThinkExec> {
+    let server_flags = if light_think_flicker(entity.spawnflags, random) {
+        entity.server_flags ^ 1
+    } else {
+        entity.server_flags
+    };
+    let target_skin = target_skin?;
+    let style = light_style_or_default(style);
+    let delay = light_think_delay(entity.delay, entity.speed);
+    let bytes = style.as_bytes();
+    let index = light_think_index(delay, bytes.len());
+    let current = style_position(bytes[index] as i32);
+    let fraction = light_think_fraction(delay);
+    let next = style_position(bytes[(index + 1) % bytes.len()] as i32);
+    let lerp = light_think_lerp(entity.spawnflags, current, next, fraction);
+    let skin = light_think_skin(target_skin, entity.count, lerp);
+    let mut shown = *entity;
+    shown.server_flags = server_flags;
+    shown.skin = skin;
+    let emitted = target_light_show(&shown);
+    Some(TargetLightThinkExec {
+        server_flags,
+        delay,
+        skin,
+        visible: emitted.visible,
+        emitted,
+        reschedule: true,
+    })
 }

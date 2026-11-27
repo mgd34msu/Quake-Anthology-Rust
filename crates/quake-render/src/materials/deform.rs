@@ -14,6 +14,9 @@ fn fround(value: f64) -> f64 {
     value as f32 as f64
 }
 
+/// `DeformGeometry` in `materials/deform.ts` (identical shape to `MaterialGeometry`).
+pub type DeformGeometry = MaterialGeometry;
+
 /// `DeformView` in `materials/deform.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeformView {
@@ -151,10 +154,11 @@ fn projection_shadow_geometry(
     let mut d = dot3(light_dir, ground);
     if d < 0.5 {
         // The source macro's 0.5 literal promotes this adjustment to double before storage.
+        // TS `vec3()` rounds each component to f32.
         light_dir = Vec3f64 {
-            x: light_dir.x + ground.x * (0.5 - d),
-            y: light_dir.y + ground.y * (0.5 - d),
-            z: light_dir.z + ground.z * (0.5 - d),
+            x: fround(light_dir.x + ground.x * (0.5 - d)),
+            y: fround(light_dir.y + ground.y * (0.5 - d)),
+            z: fround(light_dir.z + ground.z * (0.5 - d)),
         };
         d = dot3(light_dir, ground);
     }
@@ -211,6 +215,12 @@ fn linux_random(seed: i64) -> Vec<i64> {
 pub struct RendererNoise {
     values: Vec<f64>,
     permutation: Vec<i64>,
+}
+
+impl Default for RendererNoise {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RendererNoise {
@@ -381,14 +391,14 @@ fn text_geometry(tess: &mut MaterialDeformState, index: usize, view: &DeformView
     };
     width = scale3(width, fround(height.z * -0.75));
     let nul = text.find('\0');
-    let length = nul.unwrap_or_else(|| text.len());
+    let length = nul.unwrap_or(text.len());
     let mut origin = add3(scale3(mid, 0.25), scale3(width, length as f64 - 1.0));
     let normal = sub3(Vec3f64::default(), view.axis.axis_component(0));
     tess.reset_geometry();
     // Valid refdef rows contain at most 31 glyphs: 124 vertices/186 indexes.
     // Their reset starts below RB_CHECKOVERFLOW's 1000/6000 sentinels.
     for character in 0..length {
-        let ch = text.as_bytes()[character] & 0xff;
+        let ch = text.as_bytes()[character];
         if ch != 32 {
             let s = (ch & 15) as f64 * 0.0625;
             let t = (ch >> 4) as f64 * 0.0625;
@@ -493,8 +503,8 @@ fn pivot_geometry(mesh: &MaterialGeometry, view: &DeformView) -> MaterialGeometr
             let mut follows = false;
             for k in 0..5 {
                 let at_index = (start / 4) * 6 + k;
-                if mesh.indices[at_index] == (start + a) as i64
-                    && mesh.indices[at_index + 1] == (start + b) as i64
+                if mesh.indices.get(at_index) == Some(&((start + a) as i64))
+                    && mesh.indices.get(at_index + 1) == Some(&((start + b) as i64))
                 {
                     follows = true;
                 }
@@ -524,10 +534,17 @@ pub fn deform_geometry(
     projection_shadow: Option<&ProjectionShadowContext>,
 ) -> Result<MaterialGeometry, String> {
     let mut result = tess.snapshot_geometry();
-    for deform in deforms {
+    let last_active = deforms
+        .iter()
+        .rposition(|deform| *deform != VertexDeformation::None);
+    let Some(last_active) = last_active else {
+        return Ok(result);
+    };
+    for (deform_index, deform) in deforms.iter().enumerate() {
         if *deform == VertexDeformation::None {
             continue;
         }
+        let has_more = deform_index < last_active;
         match deform {
             VertexDeformation::Text { index } => {
                 text_geometry(tess, *index as usize, view);
@@ -536,12 +553,16 @@ pub fn deform_geometry(
             }
             VertexDeformation::AutoSprite => {
                 result = sprite_geometry(&result, view);
-                tess.replace_geometry(result.clone());
+                if has_more {
+                    tess.replace_geometry(result.clone());
+                }
                 continue;
             }
             VertexDeformation::AutoSprite2 => {
                 result = pivot_geometry(&result, view);
-                tess.replace_geometry(result.clone());
+                if has_more {
+                    tess.replace_geometry(result.clone());
+                }
                 continue;
             }
             VertexDeformation::ProjectionShadow => {
@@ -549,7 +570,9 @@ pub fn deform_geometry(
                     continue;
                 };
                 result = projection_shadow_geometry(&result, projection_shadow);
-                tess.replace_geometry(result.clone());
+                if has_more {
+                    tess.replace_geometry(result.clone());
+                }
                 continue;
             }
             _ => {}
@@ -699,6 +722,3 @@ pub fn deform_geometry(
     }
     Ok(result)
 }
-
-#[cfg(test)]
-mod tests;

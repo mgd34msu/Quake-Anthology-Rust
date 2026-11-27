@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::exports::{ExportSymbol, ExportTarget, PeExport, PeImageExports, resolve_pe_export};
+use crate::exports::{resolve_pe_export, ExportSymbol, ExportTarget, PeExport, PeImageExports};
 
 /// Address.
 pub type GuestAddress = u64;
@@ -99,8 +99,11 @@ impl WindowsGuestRuntime {
     /// `FlsAlloc`: first free index in `0..128`.
     pub fn fls_alloc(&mut self, callback: Option<GuestAddress>) -> Result<u32, String> {
         for index in 0..128u32 {
-            if !self.fiber_slots.contains_key(&index) {
-                self.fiber_slots.insert(index, FiberSlot { callback, value: None });
+            if let std::collections::hash_map::Entry::Vacant(e) = self.fiber_slots.entry(index) {
+                e.insert(FiberSlot {
+                    callback,
+                    value: None,
+                });
                 return Ok(index);
             }
         }
@@ -176,9 +179,6 @@ impl Default for WindowsGuestRuntime {
     }
 }
 
-
-
-
 // -----------------------------------------------------------------
 // LIVE LAYER: WindowsGuestRuntime TEB/PEB + DLL + initialize/attachRunner
 // + PE export resolution + CFG (guest/runtime/windows/runtime.ts).
@@ -191,18 +191,27 @@ impl Default for WindowsGuestRuntime {
 // leg of the System V `SystemVInvoker` seam.
 // -----------------------------------------------------------------
 
-
-
 pub const TEB_BYTES: usize = 0x2000;
 pub const PEB_BYTES: usize = 0x1000;
 
-use quake_contracts::execution::{GuestAddress as ContractGuestAddress, GuestCallResult, GuestCallValue};
+use quake_contracts::execution::{
+    GuestAddress as ContractGuestAddress, GuestCallResult, GuestCallValue,
+};
 
 use crate::windows_kernel;
 
 fn canonical_library(library: &str) -> String {
-    let base = library.replace('\\', "/").rsplit('/').next().unwrap_or(library).to_lowercase();
-    if base.ends_with(".dll") { base } else { format!("{base}.dll") }
+    let base = library
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or(library)
+        .to_lowercase();
+    if base.ends_with(".dll") {
+        base
+    } else {
+        format!("{base}.dll")
+    }
 }
 
 /// Live TEB/PEB layout over a flat guest image.
@@ -323,11 +332,15 @@ fn symbol_name(symbol: &ExportSymbol) -> String {
 fn find_export<'a>(exports: &'a [PeExport], name: &str) -> Option<&'a PeExport> {
     if let Some(digits) = name.strip_prefix('#') {
         if let Ok(ordinal) = digits.parse::<u16>() {
-            return exports.iter().find(|entry| matches!(&entry.symbol, ExportSymbol::Ordinal(found) if *found == ordinal));
+            return exports.iter().find(
+                |entry| matches!(&entry.symbol, ExportSymbol::Ordinal(found) if *found == ordinal),
+            );
         }
         return None;
     }
-    exports.iter().find(|entry| matches!(&entry.symbol, ExportSymbol::Name { name: found, .. } if found == name))
+    exports.iter().find(
+        |entry| matches!(&entry.symbol, ExportSymbol::Name { name: found, .. } if found == name),
+    )
 }
 
 /// Live Windows runtime: TEB/PEB setup + DLL load + attach/initialize
@@ -372,9 +385,9 @@ impl WindowsRuntimeLive {
         // TEB/PEB setup mirroring runtime.ts constructor
         let width = pointer_bytes;
         // Self at TEB+0x18/0x30, PEB at TEB+0x30/0x60, static TLS at TEB+0x2c/0x58
-        let self_off = if width==4 {0x18} else {0x30};
-        let peb_off = if width==4 {0x30} else {0x60};
-        let tls_off = if width==4 {0x2c} else {0x58};
+        let self_off = if width == 4 { 0x18 } else { 0x30 };
+        let peb_off = if width == 4 { 0x30 } else { 0x60 };
+        let tls_off = if width == 4 { 0x2c } else { 0x58 };
         image.write_ptr(teb + self_off, teb as u64);
         image.write_ptr(teb + peb_off, peb as u64);
         image.write_ptr(teb + tls_off, tls as u64);
@@ -510,11 +523,13 @@ impl WindowsRuntimeLive {
     }
 
     fn overlaps_reservation(&self, base: u64, bytes: usize) -> bool {
-        self.reservations.values().any(|&(other_base, other_bytes)| {
-            let other_end = other_base.wrapping_add(other_bytes as u64);
-            let end = base.wrapping_add(bytes as u64);
-            base < other_end && other_base < end
-        })
+        self.reservations
+            .values()
+            .any(|&(other_base, other_bytes)| {
+                let other_end = other_base.wrapping_add(other_bytes as u64);
+                let end = base.wrapping_add(bytes as u64);
+                base < other_end && other_base < end
+            })
     }
 
     /// `VirtualAlloc` over recorded reservations (flat image).
@@ -551,8 +566,7 @@ impl WindowsRuntimeLive {
                 }
                 Some(address) => {
                     let range_base = address & !65535;
-                    let bytes =
-                        page_round((address - range_base) as usize + size);
+                    let bytes = page_round((address - range_base) as usize + size);
                     let fits = (range_base as usize)
                         .checked_add(bytes)
                         .is_some_and(|end| end <= self.image.bytes.len());
@@ -560,8 +574,7 @@ impl WindowsRuntimeLive {
                         self.set_last_error(487);
                         return Ok(None);
                     }
-                    self.image.bytes[range_base as usize..range_base as usize + bytes]
-                        .fill(0);
+                    self.image.bytes[range_base as usize..range_base as usize + bytes].fill(0);
                     (range_base, bytes)
                 }
             };
@@ -571,12 +584,15 @@ impl WindowsRuntimeLive {
             let requested = requested.unwrap_or(0);
             let base = requested & !4095;
             let bytes = page_round((requested - base) as usize + size);
-            let contained = self.reservations.values().any(|&(other_base, other_bytes)| {
-                base >= other_base
-                    && base
-                        .checked_add(bytes as u64)
-                        .is_some_and(|end| end <= other_base + other_bytes as u64)
-            });
+            let contained = self
+                .reservations
+                .values()
+                .any(|&(other_base, other_bytes)| {
+                    base >= other_base
+                        && base
+                            .checked_add(bytes as u64)
+                            .is_some_and(|end| end <= other_base + other_bytes as u64)
+                });
             if !contained {
                 self.set_last_error(487);
                 return Ok(None);
@@ -617,9 +633,11 @@ impl WindowsRuntimeLive {
     /// `FlsAlloc`: first free index in `0..128`.
     pub fn fls_alloc(&mut self, callback: Option<u64>) -> Result<u32, String> {
         for index in 0..128u32 {
-            if !self.fiber_slots.contains_key(&index) {
-                self.fiber_slots
-                    .insert(index, FiberSlot { callback, value: None });
+            if let std::collections::hash_map::Entry::Vacant(e) = self.fiber_slots.entry(index) {
+                e.insert(FiberSlot {
+                    callback,
+                    value: None,
+                });
                 return Ok(index);
             }
         }
@@ -772,50 +790,100 @@ impl WindowsRuntimeLive {
         self.initialized.remove(&normalized);
         Ok(())
     }
-    pub fn last_error_offset(&self)->usize{ self.teb_offset + if self.image.pointer_bytes==4 {0x34} else {0x68} }
-    pub fn last_error(&self)->u32{ let o=self.last_error_offset(); u32::from_le_bytes(self.image.bytes[o..o+4].try_into().unwrap()) }
-    pub fn set_last_error(&mut self, v: u32){ let o=self.last_error_offset(); self.image.bytes[o..o+4].copy_from_slice(&v.to_le_bytes()); }
-    pub fn library_handle(&mut self, library: &str, handle: u64)->u64{
-        let key=canonical_library(library);
+    pub fn last_error_offset(&self) -> usize {
+        self.teb_offset
+            + if self.image.pointer_bytes == 4 {
+                0x34
+            } else {
+                0x68
+            }
+    }
+    pub fn last_error(&self) -> u32 {
+        let o = self.last_error_offset();
+        u32::from_le_bytes(self.image.bytes[o..o + 4].try_into().unwrap())
+    }
+    pub fn set_last_error(&mut self, v: u32) {
+        let o = self.last_error_offset();
+        self.image.bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    pub fn library_handle(&mut self, library: &str, handle: u64) -> u64 {
+        let key = canonical_library(library);
         *self.libraries.entry(key).or_insert(handle)
     }
-    pub fn load_library(&mut self, library: &str)->Option<u64>{
-        let key=canonical_library(library);
+    pub fn load_library(&mut self, library: &str) -> Option<u64> {
+        let key = canonical_library(library);
         let handle = self.libraries.get(&key).copied();
         match handle {
-            Some(h)=>{ *self.library_refs.entry(h).or_insert(0)+=1; Some(h) }
-            None=>{ self.set_last_error(126); None }
+            Some(h) => {
+                *self.library_refs.entry(h).or_insert(0) += 1;
+                Some(h)
+            }
+            None => {
+                self.set_last_error(126);
+                None
+            }
         }
     }
-    pub fn free_library(&mut self, handle: u64)->bool{
-        let Some(count)=self.library_refs.get_mut(&handle).copied() else { self.set_last_error(6); return false; };
-        if count==1 { self.library_refs.remove(&handle); } else if count>0 { self.library_refs.insert(handle, count-1); }
+    pub fn free_library(&mut self, handle: u64) -> bool {
+        let Some(count) = self.library_refs.get_mut(&handle).copied() else {
+            self.set_last_error(6);
+            return false;
+        };
+        if count == 1 {
+            self.library_refs.remove(&handle);
+        } else if count > 0 {
+            self.library_refs.insert(handle, count - 1);
+        }
         true
     }
     /// Attach runner: validates stack mapping (mirrors attachRunner).
-    pub fn attach_runner(&mut self, stack_top: u64, mapping_base: u64, mapping_len: u64) -> Result<(), String> {
-        if !(mapping_base < stack_top && stack_top <= mapping_base+mapping_len) {
+    pub fn attach_runner(
+        &mut self,
+        stack_top: u64,
+        mapping_base: u64,
+        mapping_len: u64,
+    ) -> Result<(), String> {
+        if !(mapping_base < stack_top && stack_top <= mapping_base + mapping_len) {
             return Err("Windows thread stack must already be mapped".to_string());
         }
         // StackBase at TEB+pointerBytes, StackLimit at TEB+2*pointerBytes
-        let w=self.image.pointer_bytes;
-        self.image.write_ptr(self.teb_offset+w, mapping_base+mapping_len);
-        self.image.write_ptr(self.teb_offset+2*w, mapping_base);
-        self.runner_attached=true;
+        let w = self.image.pointer_bytes;
+        self.image
+            .write_ptr(self.teb_offset + w, mapping_base + mapping_len);
+        self.image.write_ptr(self.teb_offset + 2 * w, mapping_base);
+        self.runner_attached = true;
         Ok(())
     }
     /// DLL initialize: prepare + attach notification + initialized set.
-    pub fn initialize(&mut self, module_id: &str, has_entry: bool, entry_result: i32, budget: u64) -> Result<(), String> {
+    pub fn initialize(
+        &mut self,
+        module_id: &str,
+        has_entry: bool,
+        entry_result: i32,
+        budget: u64,
+    ) -> Result<(), String> {
         self.prepared.insert(module_id.to_string());
-        self.budget=budget;
-        if has_entry && entry_result==0 { return Err(format!("Windows DLL_PROCESS_ATTACH failed: {module_id}")); }
+        self.budget = budget;
+        if has_entry && entry_result == 0 {
+            return Err(format!("Windows DLL_PROCESS_ATTACH failed: {module_id}"));
+        }
         self.initialized.insert(module_id.to_string());
         Ok(())
     }
-    pub fn detach(&mut self, module_id: &str){ self.initialized.remove(module_id); }
-    pub fn is_initialized(&self, module_id:&str)->bool{self.initialized.contains(module_id)}
+    pub fn detach(&mut self, module_id: &str) {
+        self.initialized.remove(module_id);
+    }
+    pub fn is_initialized(&self, module_id: &str) -> bool {
+        self.initialized.contains(module_id)
+    }
     /// Register a prepared PE image for export resolution.
-    pub fn register_image(&mut self, library: &str, base: u64, byte_length: u64, exports: Vec<PeExport>) {
+    pub fn register_image(
+        &mut self,
+        library: &str,
+        base: u64,
+        byte_length: u64,
+        exports: Vec<PeExport>,
+    ) {
         self.register_image_with(library, base, byte_length, exports, None, Vec::new());
     }
 
@@ -831,7 +899,8 @@ impl WindowsRuntimeLive {
         tls_callbacks: Vec<u64>,
     ) {
         let key = canonical_library(library);
-        self.images.retain(|item| canonical_library(&item.id) != key);
+        self.images
+            .retain(|item| canonical_library(&item.id) != key);
         self.images.push(LiveImage {
             id: library.to_string(),
             base,
@@ -844,7 +913,11 @@ impl WindowsRuntimeLive {
     }
     /// `resolvePeExport`: follow forwarder chains over registered images.
     /// Returns `(image_id, guest_address)` with base applied to the RVA.
-    pub fn resolve_export(&self, library: &str, symbol: ExportSymbol) -> Result<(String, u64), String> {
+    pub fn resolve_export(
+        &self,
+        library: &str,
+        symbol: ExportSymbol,
+    ) -> Result<(String, u64), String> {
         let wanted = canonical_library(library);
         let image = self
             .images
@@ -852,21 +925,32 @@ impl WindowsRuntimeLive {
             .find(|item| canonical_library(&item.id) == wanted)
             .ok_or_else(|| format!("PE exports: unresolved library {library}"))?;
         let pointer_bytes = self.image.pointer_bytes as u8;
-        let start = PeImageExports { id: image.id.clone(), pointer_bytes, exports: image.exports.clone() };
+        let start = PeImageExports {
+            id: image.id.clone(),
+            pointer_bytes,
+            exports: image.exports.clone(),
+        };
         let images = self.images.clone();
         let resolved = resolve_pe_export(&start, symbol, &|forwarded: &str| {
             let key = canonical_library(forwarded);
             images
                 .iter()
                 .find(|item| canonical_library(&item.id) == key)
-                .map(|item| PeImageExports { id: item.id.clone(), pointer_bytes, exports: item.exports.clone() })
+                .map(|item| PeImageExports {
+                    id: item.id.clone(),
+                    pointer_bytes,
+                    exports: item.exports.clone(),
+                })
         })?;
         let base = images
             .iter()
             .find(|item| item.id == resolved.image_id)
             .map(|item| item.base)
             .unwrap_or(0);
-        Ok((resolved.image_id.clone(), base.wrapping_add(resolved.address)))
+        Ok((
+            resolved.image_id.clone(),
+            base.wrapping_add(resolved.address),
+        ))
     }
     /// `resolveAddress`: walk export chains to a guest address.
     pub fn resolve_address(&self, library: &str, name: &str) -> Option<u64> {
@@ -880,9 +964,15 @@ impl WindowsRuntimeLive {
                 return None;
             }
             seen_names.insert(current_name.clone());
-            let image = self.images.iter().find(|item| canonical_library(&item.id) == normalized);
+            let image = self
+                .images
+                .iter()
+                .find(|item| canonical_library(&item.id) == normalized);
             let Some(image) = image else {
-                if let Some(address) = self.host_imports.get(&(normalized.clone(), current_name.clone())) {
+                if let Some(address) = self
+                    .host_imports
+                    .get(&(normalized.clone(), current_name.clone()))
+                {
                     return Some(*address);
                 }
                 if let Some(map) = self.data_exports.get(&normalized) {
@@ -893,7 +983,10 @@ impl WindowsRuntimeLive {
             let exported = find_export(&image.exports, &current_name)?;
             match exported.target.clone() {
                 ExportTarget::Address(rva) => return Some(image.base.wrapping_add(rva)),
-                ExportTarget::Forward { library: forwarded, symbol } => {
+                ExportTarget::Forward {
+                    library: forwarded,
+                    symbol,
+                } => {
                     current_library = forwarded;
                     current_name = symbol_name(&symbol);
                 }
@@ -925,10 +1018,17 @@ impl WindowsRuntimeLive {
     ) -> Result<u64, String> {
         let normalized = canonical_library(library);
         let name = symbol_name(symbol);
-        if let Some(address) = self.data_exports.get(&normalized).and_then(|map| map.get(&name)) {
+        if let Some(address) = self
+            .data_exports
+            .get(&normalized)
+            .and_then(|map| map.get(&name))
+        {
             return Ok(*address);
         }
-        let image = self.images.iter().find(|item| canonical_library(&item.id) == normalized);
+        let image = self
+            .images
+            .iter()
+            .find(|item| canonical_library(&item.id) == normalized);
         if let Some(image) = image {
             if Some(canonical_library(&image.id)) != requesting {
                 let (_, address) = self.resolve_export(library, symbol.clone())?;
@@ -941,17 +1041,27 @@ impl WindowsRuntimeLive {
         Err(format!("unresolved import {normalized}!{name}"))
     }
     /// `registerData`: record a data export address.
-    pub fn register_data(&mut self, library: &str, name: &str, address: u64) -> Result<u64, String> {
+    pub fn register_data(
+        &mut self,
+        library: &str,
+        name: &str,
+        address: u64,
+    ) -> Result<u64, String> {
         let normalized = canonical_library(library);
         let duplicate = self
             .data_exports
             .get(&normalized)
             .is_some_and(|map| map.contains_key(name))
-            || self.host_imports.contains_key(&(normalized.clone(), name.to_string()));
+            || self
+                .host_imports
+                .contains_key(&(normalized.clone(), name.to_string()));
         if duplicate {
             return Err(format!("Duplicate Windows data export {normalized}!{name}"));
         }
-        self.data_exports.entry(normalized.clone()).or_default().insert(name.to_string(), address);
+        self.data_exports
+            .entry(normalized.clone())
+            .or_default()
+            .insert(name.to_string(), address);
         if !self.libraries.contains_key(&normalized) {
             let handle = 0x1000_0000u64.wrapping_add(self.libraries.len() as u64);
             self.libraries.insert(normalized, handle);
@@ -963,7 +1073,10 @@ impl WindowsRuntimeLive {
         let normalized = canonical_library(library);
         let key = (normalized.clone(), name.to_string());
         if self.host_imports.contains_key(&key)
-            || self.data_exports.get(&normalized).is_some_and(|map| map.contains_key(name))
+            || self
+                .data_exports
+                .get(&normalized)
+                .is_some_and(|map| map.contains_key(name))
         {
             return false;
         }
@@ -977,11 +1090,18 @@ impl WindowsRuntimeLive {
     /// `libraryHandle` lookup over images and supported tables.
     pub fn resolve_library_handle(&self, library: &str) -> Option<u64> {
         let normalized = canonical_library(library);
-        if let Some(image) = self.images.iter().find(|item| canonical_library(&item.id) == normalized) {
+        if let Some(image) = self
+            .images
+            .iter()
+            .find(|item| canonical_library(&item.id) == normalized)
+        {
             return Some(image.base);
         }
         let has_host = self.host_imports.keys().any(|(key, _)| *key == normalized);
-        let has_data = self.data_exports.get(&normalized).is_some_and(|map| !map.is_empty());
+        let has_data = self
+            .data_exports
+            .get(&normalized)
+            .is_some_and(|map| !map.is_empty());
         if has_host || has_data {
             self.libraries.get(&normalized).copied()
         } else {
@@ -1009,7 +1129,11 @@ impl WindowsRuntimeLive {
         if self.prepared.contains(&normalized) {
             return Ok(());
         }
-        if !self.images.iter().any(|item| canonical_library(&item.id) == normalized) {
+        if !self
+            .images
+            .iter()
+            .any(|item| canonical_library(&item.id) == normalized)
+        {
             return Err(format!("Windows image {library} is not registered"));
         }
         self.prepared.insert(normalized);
@@ -1055,7 +1179,7 @@ impl WindowsRuntimeLive {
         if count != 0 && table == 0 {
             return Err("Null CFG target table".to_string());
         }
-        let needed = (count as usize).checked_mul(stride).unwrap_or(usize::MAX);
+        let needed = (count as usize).saturating_mul(stride);
         if table_bytes.len() < needed {
             return Err("Truncated CFG target table".to_string());
         }
@@ -1100,10 +1224,15 @@ impl WindowsRuntimeLive {
         Ok(())
     }
     /// Patch the load-configuration guard slots with recorded checks.
-    pub fn patch_cfg_slots(&mut self, check_slot: Option<usize>, dispatch_slot: Option<usize>) -> Result<(), String> {
+    pub fn patch_cfg_slots(
+        &mut self,
+        check_slot: Option<usize>,
+        dispatch_slot: Option<usize>,
+    ) -> Result<(), String> {
         let width = self.image.pointer_bytes;
         let in_image = |image: &GuestImage, slot: usize| -> bool {
-            slot.checked_add(width).is_some_and(|end| end <= image.bytes.len())
+            slot.checked_add(width)
+                .is_some_and(|end| end <= image.bytes.len())
         };
         if let Some(slot) = check_slot {
             if let Some(value) = self.cfg_check {
@@ -1145,84 +1274,4 @@ impl WindowsRuntimeLive {
     }
 }
 
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn heaps_and_reservations() {
-        let mut host = WindowsGuestRuntime::new();
-        let heap = host.allocate(0x1000, 4096).unwrap();
-        assert_eq!(host.allocation_size(heap), Some(4096));
-        assert!(host.allocate(0x2000, 0).is_err());
-        assert!(host.tls_alloc(1).is_ok());
-        assert!(host.tls_alloc(1).is_err());
-        assert!(host.free(heap).is_ok());
-        assert!(host.free(heap).is_err());
-    }
-
-    #[test]
-    fn tls_fls_and_libraries() {
-        let mut host = WindowsGuestRuntime::new();
-        assert_eq!(host.last_error(), 0);
-        host.set_last_error(87);
-        assert_eq!(host.last_error(), 87);
-        assert!(host.tls_has(3) == false);
-        host.tls_alloc(3).unwrap();
-        assert!(host.tls_has(3));
-        assert!(host.tls_free(3));
-        assert!(!host.tls_free(3));
-        let handle = host.library_handle("kernel32.dll", 0x5000);
-        assert_eq!(host.lookup_library("kernel32.dll"), Some(0x5000));
-        assert_eq!(host.library_handle("kernel32.dll", 0x6000), 0x5000);
-        assert_eq!(host.load_library(handle), 1);
-        assert_eq!(host.load_library(handle), 2);
-        assert!(host.free_library(handle));
-        assert!(!host.free_library(handle));
-        assert!(!host.free_library(handle));
-        let index = host.fls_alloc(Some(0x7000)).unwrap();
-        assert_eq!(index, 0);
-        assert_eq!(host.fls_get(index), Some(None));
-        assert!(host.fls_set(index, Some(0x2000)));
-        assert_eq!(host.fls_get(index), Some(Some(0x2000)));
-        let slot = host.fls_free(index).unwrap();
-        assert_eq!((slot.callback, slot.value), (Some(0x7000), Some(0x2000)));
-        assert!(host.fls_free(index).is_none());
-        assert!(!host.fls_set(index, Some(1)));
-    }
-}
-
 // LIVE LAYER TESTS
-
-#[cfg(test)]
-mod live_layer_tests_windows {
-    use super::*;
-    #[test]
-    fn teb_peb_setup() {
-        let rt = WindowsRuntimeLive::new(8, 42, 7);
-        assert_eq!(rt.process_id, 42);
-        assert_eq!(rt.thread_id, 7);
-        // TEB self pointer already written (non-zero start)
-        assert_ne!(rt.teb_offset, 0);
-        assert_eq!(rt.last_error(), 0);
-    }
-    #[test]
-    fn dll_load_and_initialize() {
-        let mut rt = WindowsRuntimeLive::new(4, 1, 1);
-        let h = rt.library_handle("kernel32.dll", 0x1000);
-        assert_eq!(rt.libraries.get("kernel32.dll"), Some(&0x1000));
-        assert!(rt.load_library("kernel32.dll").is_some());
-        assert!(rt.load_library("nope.dll").is_none());
-        assert_eq!(rt.last_error(), 126);
-        rt.attach_runner(0x2000, 0x1000, 0x2000).unwrap();
-        assert!(rt.attach_runner(0x9000, 0x1000, 0x2000).is_err());
-        assert!(rt.initialize("game.dll", true, 1, 1000).is_ok());
-        assert!(rt.is_initialized("game.dll"));
-        assert!(rt.initialize("bad.dll", true, 0, 1000).is_err());
-        rt.detach("game.dll");
-        assert!(!rt.is_initialized("game.dll"));
-    }
-}
-

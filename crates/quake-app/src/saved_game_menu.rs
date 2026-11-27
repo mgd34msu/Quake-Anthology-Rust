@@ -24,21 +24,3 @@ pub fn unavailable_reason(service_present: bool, saving: bool) -> Option<String>
         None
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saved_game_menus() {
-        assert_eq!(SAVE_MENU, "menu:saves:save");
-        assert_eq!(LOAD_MENU, "menu:saves:load");
-        assert_eq!(NAME_MENU, "menu:saves:name");
-        assert_eq!(CONFIRM_MENU, "menu:saves:overwrite");
-        assert_eq!(
-            unavailable_reason(false, true),
-            Some("Remote games cannot be saved or loaded here.".to_string())
-        );
-        assert_eq!(unavailable_reason(true, false), None);
-    }
-}

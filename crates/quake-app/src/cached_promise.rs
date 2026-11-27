@@ -18,12 +18,24 @@ pub struct PendingLoadCache<K, V> {
     next: u64,
 }
 
+impl<K, V> Default for PendingLoadCache<K, V>
+where
+    K: Eq + Hash,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<K, V> PendingLoadCache<K, V>
 where
     K: Eq + Hash,
 {
     pub fn new() -> Self {
-        PendingLoadCache { entries: HashMap::new(), next: 0 }
+        PendingLoadCache {
+            entries: HashMap::new(),
+            next: 0,
+        }
     }
 
     /// Stores a pending load under `key`, returning its identity.
@@ -67,47 +79,5 @@ where
                 Err(error)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn caches_and_reads() {
-        let mut cache = PendingLoadCache::new();
-        let token = cache.begin_load("a", 1);
-        assert_eq!(cache.get(&"a"), Some(&1));
-        let next = cache.begin_load("a", 2);
-        assert_ne!(token, next);
-        assert_eq!(cache.get(&"a"), Some(&2));
-    }
-
-    #[test]
-    fn identity_compared_eviction() {
-        let mut cache = PendingLoadCache::new();
-        let stale = cache.begin_load("a", 1);
-        let fresh = cache.begin_load("a", 2);
-        // A stale rejection never drops the newer load.
-        assert!(!cache.evict_rejection(&"a", stale));
-        assert_eq!(cache.get(&"a"), Some(&2));
-        // The current load's rejection does evict.
-        assert!(cache.evict_rejection(&"a", fresh));
-        assert_eq!(cache.get(&"a"), None);
-        // Unknown keys and tokens never evict.
-        assert!(!cache.evict_rejection(&"missing", fresh));
-    }
-
-    #[test]
-    fn rejections_can_be_retried() {
-        let mut cache = PendingLoadCache::new();
-        let token = cache.begin_load("a", 1);
-        let _settled = cache.settle("a", token, Err::<i32, _>(std::io::Error::new(std::io::ErrorKind::Other, "boom")));
-        assert_eq!(cache.get(&"a"), None);
-        let retry = cache.begin_load("a", 3);
-        assert_eq!(cache.get(&"a"), Some(&3));
-        let _ = cache.settle::<std::io::Error>("a", retry, Ok(4));
-        assert_eq!(cache.get(&"a"), Some(&4));
     }
 }

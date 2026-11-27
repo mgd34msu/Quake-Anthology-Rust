@@ -7,6 +7,8 @@
 //! Interface/struct shapes (`ClassicPmove`, `TraceT`, …) stay type-level;
 //! this module ports the numeric contract.
 
+use crate::q2_types::{CsurfaceT, TraceT, Vec3};
+
 /// Axis indices for angle arrays.
 pub const PITCH: usize = 0;
 pub const YAW: usize = 1;
@@ -36,8 +38,7 @@ pub const CONTENTS_PLAYER: i32 = 1 << 30;
 // Masks.
 pub const MASK_SOLID: i32 = CONTENTS_SOLID | CONTENTS_WINDOW;
 pub const MASK_DEADSOLID: i32 = MASK_SOLID | CONTENTS_PLAYERCLIP;
-pub const MASK_PLAYERSOLID: i32 =
-    MASK_DEADSOLID | CONTENTS_MONSTER | CONTENTS_PLAYER;
+pub const MASK_PLAYERSOLID: i32 = MASK_DEADSOLID | CONTENTS_MONSTER | CONTENTS_PLAYER;
 pub const MASK_CLASSIC_PLAYERSOLID: i32 = MASK_DEADSOLID | CONTENTS_MONSTER;
 pub const MASK_WATER: i32 = CONTENTS_WATER | CONTENTS_LAVA | CONTENTS_SLIME;
 pub const MASK_CURRENT: i32 = CONTENTS_CURRENT_0
@@ -111,56 +112,28 @@ pub enum LeafContents {
 }
 
 /// `element` bounds check: index accessor returning `None` out of range.
-pub fn element<'a, T>(values: &'a [T], index: usize) -> Option<&'a T> {
+pub fn element<T>(values: &[T], index: usize) -> Option<&T> {
     values.get(index)
 }
 
-#[cfg(test)]
-mod q2_masks_tests {
-    use super::*;
+// Missing `src/movement/q2/types.ts` type aliases (ported over the
+// `q2_types.rs` shapes; the `SURF_SLICK` value is defined above).
 
-    #[test]
-    fn mask_values() {
-        assert_eq!(CONTENTS_SOLID, 1);
-        assert_eq!(CONTENTS_WATER, 32);
-        assert_eq!(CONTENTS_CURRENT_0, 1 << 18);
-        assert_eq!(CONTENTS_LADDER, 1 << 29);
-        assert_eq!(CONTENTS_MONSTER, 1 << 25);
-        assert_eq!(CONTENTS_PLAYER, 1 << 30);
-        assert_eq!(MASK_SOLID, 3);
-        assert_eq!(MASK_DEADSOLID, 65539);
-        assert_eq!(MASK_PLAYERSOLID, 1107361795);
-        assert_eq!(MASK_CLASSIC_PLAYERSOLID, 33619971);
-        assert_eq!(MASK_WATER, 56);
-        assert_eq!(MASK_CURRENT, 16515072);
-    }
+/// `Vec4`: `[number, number, number, number]`.
+pub type Vec4 = [f64; 4];
 
-    #[test]
-    fn flags_and_enums() {
-        assert_eq!((PITCH, YAW, ROLL), (0, 1, 2));
-        assert_eq!(STEP_SIZE, 18);
-        assert_eq!(MAX_TOUCH, 32);
-        assert_eq!(PMF_DUCKED, 1);
-        assert_eq!(PMF_ON_GROUND, 4);
-        assert_eq!(PMF_TIME_TELEPORT, 32);
-        assert_eq!(PMF_TIME_TRICK, 1024);
-        assert_eq!((BUTTON_ATTACK, BUTTON_USE, BUTTON_JUMP, BUTTON_ANY), (1, 2, 8, 128));
-        assert_eq!(RDF_UNDERWATER, 1);
-        assert_eq!((PM_NORMAL, PM_SPECTATOR, PM_FREEZE), (0, 1, 4));
-        assert_eq!((KEX_PM_GRAPPLE, KEX_PM_NOCLIP), (1, 2));
-        assert_eq!((STUCK_GOOD_POSITION, STUCK_NO_GOOD_POSITION), (0, 2));
-        assert_eq!((WATER_NONE, WATER_UNDER), (0, 3));
-    }
+/// `KexCsurfaceT`: `CsurfaceT` alias for the rerelease path.
+pub type KexCsurfaceT = CsurfaceT;
 
-    #[test]
-    fn selectors() {
-        assert_eq!(trace_mask(true, true), MASK_DEADSOLID);
-        assert_eq!(trace_mask(true, false), MASK_CLASSIC_PLAYERSOLID);
-        assert_eq!(trace_mask(false, true), MASK_CLASSIC_PLAYERSOLID);
-        assert_eq!(LeafContents::Stored, LeafContents::Stored);
-        assert_ne!(LeafContents::Stored, LeafContents::Merged);
-        let values = [10.0, 20.0, 30.0];
-        assert_eq!(element(&values, 1), Some(&20.0));
-        assert_eq!(element(&values, 3), None);
-    }
+/// `KexTraceT`: `TraceT` alias for the rerelease path.
+pub type KexTraceT = TraceT;
+
+/// `PmTraceFn`: hull trace `(start, mins, maxs, end) -> TraceT`, used as `Box<PmTraceFn>`.
+pub type PmTraceFn = dyn FnMut(Vec3, Vec3, Vec3, Vec3) -> TraceT;
+
+/// `SurfflagsT` namespace: `{ SURF_SLICK }`.
+pub struct SurfflagsT;
+
+impl SurfflagsT {
+    pub const SURF_SLICK: i32 = 2;
 }

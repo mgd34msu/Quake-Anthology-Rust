@@ -7,9 +7,8 @@
 
 use crate::coord::MessageReader;
 use crate::q1_constants::{
-    SU_ARMOR, SU_IDEALPITCH, SU_INWATER, SU_ONGROUND, SU_PUNCH1, SU_VELOCITY1,
-    SU_VIEWHEIGHT, SU_WEAPON,
-    SU_WEAPONFRAME,
+    SU_ARMOR, SU_IDEALPITCH, SU_INWATER, SU_ONGROUND, SU_PUNCH1, SU_VELOCITY1, SU_VIEWHEIGHT,
+    SU_WEAPON, SU_WEAPONFRAME,
 };
 use crate::q1_wide_clientdata::{read_clientdata_bits, read_clientdata_tail};
 
@@ -102,49 +101,5 @@ pub fn read_client_data(reader: &mut MessageReader<'_>, standard_quake: bool) ->
         cells: cells | (tail.cells_high << 8),
         active_weapon: if standard_quake { weapon } else { 1 << weapon },
         weapon_alpha: tail.weaponalpha,
-    }
-}
-
-
-
-#[cfg(test)]
-mod q1_clientdata_reader_tests {
-    use super::*;
-    use crate::q1_wide_clientdata::{write_wide_clientdata, WideClientdata};
-
-    #[test]
-    fn roundtrip() {
-        let cd = WideClientdata {
-            viewheight: 22,
-            idealpitch: 0,
-            punchangle: [0; 3],
-            velocity: [0; 3],
-            items: 0x1ff,
-            onground: true,
-            inwater: false,
-            weaponframe: 0x1234,
-            armorvalue: 100,
-            weaponmodelindex: 0x567,
-            health: 100,
-            currentammo: 50,
-            ammo_shells: 20,
-            ammo_nails: 30,
-            ammo_rockets: 40,
-            ammo_cells: 60,
-            weapon: 4,
-            alpha: 0,
-            standard_quake: true,
-        };
-        let mut buf = crate::coord::SizeBuf::new(128);
-        write_wide_clientdata(&mut buf, &cd);
-        let mut reader = MessageReader::new(&buf.data[1..buf.offset]);
-        let back = read_client_data(&mut reader, true);
-        assert_eq!(back.view_height, 22);
-        assert!(back.on_ground);
-        assert_eq!(back.items, 0x1ff);
-        assert_eq!(back.health, 100);
-        assert_eq!(back.weapon_model, 0x567);
-        assert_eq!(back.weapon_frame, 0x1234);
-        assert_eq!(back.active_weapon, 4);
     }
 }

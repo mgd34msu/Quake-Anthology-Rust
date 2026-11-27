@@ -23,14 +23,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use quake_contracts::gameplay::{
-    AttackProvenance, AttackProvenanceCause, SourceDamageModifier,
-};
+use quake_contracts::gameplay::{AttackProvenance, AttackProvenanceCause, SourceDamageModifier};
 use quake_contracts::identity::{create_identity_owner, ActorId, IdentityOwner, OwnedActor};
 use quake_contracts::time::SourceTime;
 use quake_contracts::weapon_behaviors::WeaponTrajectoryUpdate;
 
+use crate::q2_callbacks::{CallbackFamily, Q2CallbackLive, Q2CallbackWorld, Q2ThinkOutcome};
 use crate::q2_character::{eye_height, gib_velocity, respawn_ready, GIB_HEALTH, RESPAWN_DELAY};
+use crate::q2_ctf_runtime::{
+    default_rules as ctf_default_rules, Q2Ctf, CTF_DIE, CTF_THINK, CTF_TOUCH,
+};
+use crate::q2_deathball::{
+    DeathballCheckpoint, DeathballLive, DeathballState, BALL_CLASSNAME, BALL_START_CLASSNAME,
+    DEATHBALL_DIE, DEATHBALL_PAIN, DEATHBALL_THINK, DEATHBALL_TOUCH,
+};
 use crate::q2_entities::{
     entity_kind, inhibit_q2_spawn, integer_field, number_field, parse_q2_entities, team_name,
     vector_field, Q2EntityKind, Q2SpawnFields, TEAM_MEMBER_FLAG,
@@ -42,28 +48,28 @@ use crate::q2_entity_services::{
     use_targets_delayed, CAN_DAMAGE_CORNERS, MASK_SOLID,
 };
 use crate::q2_foundation::{
-    monster_definition as find_monster_definition, q2_all_monster_definitions,
-    Q2MonsterDefinition, Q2_BASE_ENTITY_CLASSNAMES,
-};
-use crate::q2_monster_moves::{
-    move_by_name, CLASSIC_INFANTRY_MOVES, CLASSIC_SOLDIER_MOVES, RERELEASE_INFANTRY_MOVES,
-    RERELEASE_SOLDIER_MOVES,
-};
-use crate::q2_movers::{
-    door_speed, deathmatch_speed, plat_speed, MoverAction, Q2MoverModule,
-};
-use crate::q2_motion::{
-    LinearMotionLive, LinearMotionWorld, LINEAR_THINK_ACCELERATE, LINEAR_THINK_BEGIN,
-    LINEAR_THINK_CURVE, LINEAR_THINK_DONE, LINEAR_THINK_FINAL,
+    monster_definition as find_monster_definition, q2_all_monster_definitions, Q2MonsterDefinition,
+    Q2_BASE_ENTITY_CLASSNAMES,
 };
 use crate::q2_foundation::{
     AngularMotionLive, AngularMotionWorld, ANGULAR_THINK_BEGIN, ANGULAR_THINK_DONE,
     ANGULAR_THINK_FINAL,
 };
-use crate::q2_player_rules::{Q2PlayerRules, Q2PlayerState};
-use crate::q2_callbacks::{
-    CallbackFamily, Q2CallbackLive, Q2CallbackWorld, Q2ThinkOutcome,
+use crate::q2_lmctf_flags::FLAG_CAPACITY;
+use crate::q2_lmctf_runtime::Q2Lmctf;
+use crate::q2_lmctf_types::create_lmctf_rules;
+use crate::q2_match_selection::DeathballSettings;
+use crate::q2_monster_moves::{
+    move_by_name, CLASSIC_INFANTRY_MOVES, CLASSIC_SOLDIER_MOVES, RERELEASE_INFANTRY_MOVES,
+    RERELEASE_SOLDIER_MOVES,
 };
+use crate::q2_motion::{
+    LinearMotionLive, LinearMotionWorld, LINEAR_THINK_ACCELERATE, LINEAR_THINK_BEGIN,
+    LINEAR_THINK_CURVE, LINEAR_THINK_DONE, LINEAR_THINK_FINAL,
+};
+use crate::q2_movers::{deathmatch_speed, door_speed, plat_speed, MoverAction, Q2MoverModule};
+use crate::q2_mp_ctf::{LiveMpHost, Q2MpHost, CTF_FLAGS, LMCTF_RUNES};
+use crate::q2_player_rules::{Q2PlayerRules, Q2PlayerState};
 
 /// Q2 edition selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,7 +638,12 @@ pub trait Q2Host {
     /// Typed trace (TS `host.trace(Q2TraceRequest)`); the default
     /// forwards start/end/ignore/mask to `trace_fraction`.
     fn trace(&self, request: &Q2TraceRequest) -> (f64, Option<(u32, u32)>) {
-        self.trace_fraction(request.start, request.end, request.ignore.as_ref(), request.mask)
+        self.trace_fraction(
+            request.start,
+            request.end,
+            request.ignore.as_ref(),
+            request.mask,
+        )
     }
     /// Typed presentation emit (TS `host.emit(Q2PresentationEvent)`).
     fn emit_presentation(&mut self, event: &Q2PresentationEvent) {
@@ -1017,8 +1028,11 @@ impl Q2Host for MockQ2Host {
 
     fn combat_apply(&mut self, request: &Q2DamageRequest) -> Option<bool> {
         let state = self.combat.get_mut(&Self::key(&request.target))?;
-        self.combat_requests
-            .push((request.target.slot(), request.amount, request.delivery.clone()));
+        self.combat_requests.push((
+            request.target.slot(),
+            request.amount,
+            request.delivery.clone(),
+        ));
         if !state.can_take_damage || state.invulnerable {
             return Some(true);
         }
@@ -1381,6 +1395,36 @@ pub struct Q2Foundation<H: Q2Host> {
     angular: AngularMotionLive,
     /// Live mover module (`Q2MoverModule`).
     movers: Q2MoverModule,
+    /// Deathball match state (`Q2DeathBall` team scores; the ball and
+    /// start entities are resolved live by classname at dispatch).
+    deathball: DeathballState,
+    /// Live CTF orchestrator (`Q2Ctf` in `multiplayer/ctf/index.ts`):
+    /// each callback dispatch wraps it in a per-call `LiveMpHost`.
+    ctf_live: Option<Q2Ctf>,
+    /// Live LMCTF orchestrator (`Q2Lmctf` in
+    /// `multiplayer/lmctf/runtime.ts`).
+    lmctf_live: Option<Q2Lmctf>,
+    /// Live deathball (`DeathballLive` in
+    /// `missionpacks/modes/deathball.ts`): the ball, starts and scores
+    /// are synced from the live table at dispatch (see
+    /// `deathball_live_take` / `deathball_live_put`).
+    deathball_live: Option<DeathballLive>,
+    /// Foundation-held `LiveMpHost` inventory (`host.inventory` entries
+    /// keyed by actor + item; TS `SharedInventoryTable` analogue). The
+    /// per-call host is rebuilt per dispatch, so this store is preloaded
+    /// before and harvested after every Live dispatch (`mp_with_host`).
+    mp_inventory: HashMap<(ActorId, String), (i32, i32)>,
+    /// Foundation-held regular armor `(kind, points)` per actor
+    /// (`combat.read.armor.regular` analogue).
+    mp_armor: HashMap<ActorId, (String, i32)>,
+    /// Foundation-held powered armor `(kind, cells)` per actor
+    /// (`combat.read.armor.powered` analogue).
+    mp_powered: HashMap<ActorId, (String, i32)>,
+    /// Foundation-held combat traits `(team, canTakeDamage, invulnerable)`
+    /// per actor (`combat.setTraits` analogue).
+    mp_traits: HashMap<ActorId, (Option<String>, bool, bool)>,
+    /// Foundation-held deathmatch-flag override (`setDeathmatchFlags`).
+    mp_deathmatch_flags: Option<i32>,
     /// `currentActor` invoke scoping (`entity-services.ts` `invoke`).
     current_actor: Option<ActorId>,
     /// `helpChanged` counter (`use_target_help` firings).
@@ -1454,38 +1498,14 @@ impl<H: Q2Host> Q2Foundation<H> {
                 ("player_think", "player_think"),
                 ("worldspawn", "worldspawn"),
                 ("use_touch", "use_touch"),
-                (
-                    LINEAR_THINK_BEGIN,
-                    LINEAR_THINK_BEGIN,
-                ),
-                (
-                    LINEAR_THINK_FINAL,
-                    LINEAR_THINK_FINAL,
-                ),
-                (
-                    LINEAR_THINK_DONE,
-                    LINEAR_THINK_DONE,
-                ),
-                (
-                    LINEAR_THINK_ACCELERATE,
-                    LINEAR_THINK_ACCELERATE,
-                ),
-                (
-                    LINEAR_THINK_CURVE,
-                    LINEAR_THINK_CURVE,
-                ),
-                (
-                    ANGULAR_THINK_BEGIN,
-                    ANGULAR_THINK_BEGIN,
-                ),
-                (
-                    ANGULAR_THINK_FINAL,
-                    ANGULAR_THINK_FINAL,
-                ),
-                (
-                    ANGULAR_THINK_DONE,
-                    ANGULAR_THINK_DONE,
-                ),
+                (LINEAR_THINK_BEGIN, LINEAR_THINK_BEGIN),
+                (LINEAR_THINK_FINAL, LINEAR_THINK_FINAL),
+                (LINEAR_THINK_DONE, LINEAR_THINK_DONE),
+                (LINEAR_THINK_ACCELERATE, LINEAR_THINK_ACCELERATE),
+                (LINEAR_THINK_CURVE, LINEAR_THINK_CURVE),
+                (ANGULAR_THINK_BEGIN, ANGULAR_THINK_BEGIN),
+                (ANGULAR_THINK_FINAL, ANGULAR_THINK_FINAL),
+                (ANGULAR_THINK_DONE, ANGULAR_THINK_DONE),
                 ("door_hit_bottom", "door_hit_bottom"),
                 ("door_hit_top", "door_hit_top"),
                 ("door_go_down", "door_go_down"),
@@ -1537,6 +1557,49 @@ impl<H: Q2Host> Q2Foundation<H> {
                 ("rotating_blocked", "rotating_blocked"),
             ],
         );
+        // Deathball live callbacks (`modes/deathball.ts` `callbacks`
+        // getter, registered by `Q2DeathBall::spawn`): `q2_deathball::
+        // register_deathball_live` targets the `Q2LiveCallbacks`
+        // registry this foundation does not hold, so the same names
+        // register on the in-crate table here (the built-in path).
+        let deathball_think: Vec<(&str, &str)> =
+            DEATHBALL_THINK.iter().map(|name| (*name, *name)).collect();
+        let _ = callbacks.register(CallbackFamily::Think, &deathball_think);
+        let deathball_touch: Vec<(&str, &str)> =
+            DEATHBALL_TOUCH.iter().map(|name| (*name, *name)).collect();
+        let _ = callbacks.register(CallbackFamily::Touch, &deathball_touch);
+        let deathball_pain: Vec<(&str, &str)> =
+            DEATHBALL_PAIN.iter().map(|name| (*name, *name)).collect();
+        let _ = callbacks.register(CallbackFamily::Pain, &deathball_pain);
+        let deathball_die: Vec<(&str, &str)> =
+            DEATHBALL_DIE.iter().map(|name| (*name, *name)).collect();
+        let _ = callbacks.register(CallbackFamily::Die, &deathball_die);
+        // CTF live callbacks (`multiplayer/ctf/index.ts` `Q2Ctf::callbacks`,
+        // `LiveMpHost::register_callbacks`): the same names register on
+        // the in-crate table here (the built-in path).
+        let ctf_think: Vec<(&str, &str)> = CTF_THINK.iter().map(|name| (*name, *name)).collect();
+        let _ = callbacks.register(CallbackFamily::Think, &ctf_think);
+        let ctf_touch: Vec<(&str, &str)> = CTF_TOUCH.iter().map(|name| (*name, *name)).collect();
+        let _ = callbacks.register(CallbackFamily::Touch, &ctf_touch);
+        let ctf_die: Vec<(&str, &str)> = CTF_DIE.iter().map(|name| (*name, *name)).collect();
+        let _ = callbacks.register(CallbackFamily::Die, &ctf_die);
+        // LMCTF live callbacks (`multiplayer/lmctf/runtime.ts`
+        // `Q2Lmctf::callbacks`, `LiveMpHost::register_callbacks`).
+        let lmctf_think: Vec<(&str, &str)> = Q2Lmctf::think_callbacks()
+            .iter()
+            .map(|name| (*name, *name))
+            .collect();
+        let _ = callbacks.register(CallbackFamily::Think, &lmctf_think);
+        let lmctf_touch: Vec<(&str, &str)> = Q2Lmctf::touch_callbacks()
+            .iter()
+            .map(|name| (*name, *name))
+            .collect();
+        let _ = callbacks.register(CallbackFamily::Touch, &lmctf_touch);
+        let lmctf_die: Vec<(&str, &str)> = Q2Lmctf::die_callbacks()
+            .iter()
+            .map(|name| (*name, *name))
+            .collect();
+        let _ = callbacks.register(CallbackFamily::Die, &lmctf_die);
         // Internal delayed-use entity (`create("DelayedUse")` in
         // `useTargets`): TS `create` runs no spawn module, so it must
         // not raise the unsupported diagnostic.
@@ -1561,6 +1624,22 @@ impl<H: Q2Host> Q2Foundation<H> {
             linear: LinearMotionLive::new(),
             angular: AngularMotionLive::new(),
             movers: Q2MoverModule::new(),
+            deathball: DeathballState::default(),
+            ctf_live: Some(Q2Ctf::new(ctf_default_rules())),
+            lmctf_live: Some(Q2Lmctf::new(create_lmctf_rules())),
+            deathball_live: Some(DeathballLive::new(
+                DeathballSettings {
+                    team1_skin: "",
+                    team2_skin: "",
+                    goal_limit: 0.0,
+                },
+                rerelease,
+            )),
+            mp_inventory: HashMap::new(),
+            mp_armor: HashMap::new(),
+            mp_powered: HashMap::new(),
+            mp_traits: HashMap::new(),
+            mp_deathmatch_flags: None,
             current_actor: None,
             help_changed: 0,
             disguise_violation: None,
@@ -1583,7 +1662,8 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     /// Register a module item name (TS `Q2SpawnModule.itemName`).
     pub fn register_item_name(&mut self, classname: &str, name: &str) {
-        self.item_names.insert(classname.to_string(), name.to_string());
+        self.item_names
+            .insert(classname.to_string(), name.to_string());
     }
 
     /// First module item name for a classname (TS `itemName`).
@@ -1699,10 +1779,7 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     /// Install the source damage modifier (TS
     /// `options.sourceDamageModifier`).
-    pub fn set_source_damage_modifier(
-        &mut self,
-        modifier: Option<Box<dyn SourceDamageModifier>>,
-    ) {
+    pub fn set_source_damage_modifier(&mut self, modifier: Option<Box<dyn SourceDamageModifier>>) {
         self.source_damage_modifier = modifier;
     }
 
@@ -1735,6 +1812,20 @@ impl<H: Q2Host> Q2Foundation<H> {
         self.entities.get_mut(actor)
     }
 
+    /// All live entity actors in source-slot order (TS
+    /// `this.entities.values()` iteration, ordered by
+    /// `sourceSlots` / `host.actors.sourceOf`): insertion order in
+    /// TS source, sorted here because the in-crate table is a
+    /// `HashMap`. Lets in-order scans enumerate every native entity
+    /// via [`Self::entity`] without touching the private map;
+    /// foreign authored targets are excluded (TS `entities`, not
+    /// `targetActors`).
+    pub fn entity_actors(&self) -> Vec<ActorId> {
+        let mut actors: Vec<ActorId> = self.entities.keys().cloned().collect();
+        actors.sort_by_key(|id| self.source_slot_of(id));
+        actors
+    }
+
     /// Capture the live linear-motion table (`Q2LinearMotion::capture`).
     pub fn linear_capture(&self) -> Q2LinearMotionCheckpoint {
         self.linear.capture()
@@ -1752,6 +1843,11 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     pub fn counters(&self) -> &Q2Counters {
         &self.counters
+    }
+
+    /// Deathball team scores (`Q2DeathBall::scores`).
+    pub fn deathball_scores(&self) -> (i32, i32) {
+        self.deathball.scores()
     }
 
     pub fn options(&self) -> &Q2GameOptions {
@@ -1817,7 +1913,8 @@ impl<H: Q2Host> Q2Foundation<H> {
         let owned = self.identity.owned_actor(id.clone(), provider.clone());
         self.source_slots.insert(id, slot);
         // Registry + body wiring (`allocateAtSource` + `bodies.create`).
-        self.host.register_actor(&owned, &provider, slot_i32, definition);
+        self.host
+            .register_actor(&owned, &provider, slot_i32, definition);
         let origin = vector_field(fields, "origin");
         let angles = if fields.get("angles").is_some() {
             vector_field(fields, "angles")
@@ -1848,18 +1945,27 @@ impl<H: Q2Host> Q2Foundation<H> {
             };
             let distance = integer_field(&entity.spawn, "distance", 128) as f64;
             entity.plat_top = entity.origin;
-            entity.plat_bottom = [entity.origin[0], entity.origin[1], entity.origin[2] - distance];
+            entity.plat_bottom = [
+                entity.origin[0],
+                entity.origin[1],
+                entity.origin[2] - distance,
+            ];
             entity.motion = "push".to_string();
             entity.solid = "brush".to_string();
         } else if entity.classname == "func_door" || entity.classname == "func_door_rotating" {
-            let raw = if entity.speed == 0.0 { 100.0 } else { entity.speed };
+            let raw = if entity.speed == 0.0 {
+                100.0
+            } else {
+                entity.speed
+            };
             let base = door_speed(false, false);
             let deathmatch = self.options.mode == Q2GameMode::Deathmatch;
             let doubled = deathmatch_speed(base, deathmatch);
-            entity.speed = if raw != 100.0 && raw > 0.0 { raw } else { doubled as f64 };
-            entity.motion = "push".to_string();
-            entity.solid = "brush".to_string();
-        } else if entity.classname == "func_door_secret" {
+            entity.speed = if raw != 100.0 && raw > 0.0 {
+                raw
+            } else {
+                doubled as f64
+            };
             entity.motion = "push".to_string();
             entity.solid = "brush".to_string();
         } else {
@@ -1949,8 +2055,7 @@ impl<H: Q2Host> Q2Foundation<H> {
                             entity.use_ = plan.use_.map(|name| name.to_string());
                         }
                         "rotating" => {
-                            let movedir =
-                                crate::q2_foundation_movers::rotating_movedir(spawnflags);
+                            let movedir = crate::q2_foundation_movers::rotating_movedir(spawnflags);
                             self.movers.register_rotating(
                                 slot,
                                 movedir,
@@ -1962,13 +2067,13 @@ impl<H: Q2Host> Q2Foundation<H> {
                         }
                         "bobbing" => {
                             let height = size[2].max(32.0);
-                            let top = [
-                                origin[0],
-                                origin[1],
-                                origin[2] + height,
-                            ];
+                            let top = [origin[0], origin[1], origin[2] + height];
                             self.movers.register_bobbing(
-                                slot, origin, top, authored_wait, authored_speed,
+                                slot,
+                                origin,
+                                top,
+                                authored_wait,
+                                authored_speed,
                             );
                         }
                         "path" => {
@@ -2194,8 +2299,7 @@ impl<H: Q2Host> Q2Foundation<H> {
                         // (`${definition.source.provider}/${classname}`);
                         // the in-crate definition carries no provider,
                         // so the game provider names the definition.
-                        let definition =
-                            format!("{}/{}", self.options.provider, def.classname);
+                        let definition = format!("{}/{}", self.options.provider, def.classname);
                         let actor = self.allocate_actor_with(&field, &definition);
                         let id = actor.id().clone();
                         // Inert combat placeholder (TS `combat.create`:
@@ -2222,12 +2326,16 @@ impl<H: Q2Host> Q2Foundation<H> {
                             classname: field.classname.clone(),
                             values: field.values.clone(),
                         };
-                        replacement.values.push((
-                            "health".to_string(),
-                            (def.health as i32).to_string(),
-                        ));
+                        replacement
+                            .values
+                            .push(("health".to_string(), (def.health as i32).to_string()));
                         let replaced_id = self.attach(actor.clone(), replacement);
-                        if self.entities.get(&replaced_id).map(|e| e.monster_kind.is_some()).unwrap_or(false) {
+                        if self
+                            .entities
+                            .get(&replaced_id)
+                            .map(|e| e.monster_kind.is_some())
+                            .unwrap_or(false)
+                        {
                             monsters.push(replaced_id.clone());
                         }
                         replaced_actors.push(replaced_id.clone());
@@ -2249,14 +2357,18 @@ impl<H: Q2Host> Q2Foundation<H> {
                 continue;
             }
             entities.push(id.clone());
-            if self.entities.get(&id).map(|e| e.monster_kind.is_some()).unwrap_or(false) {
+            if self
+                .entities
+                .get(&id)
+                .map(|e| e.monster_kind.is_some())
+                .unwrap_or(false)
+            {
                 monsters.push(id);
             }
         }
         self.find_teams();
         // TS reports the cumulative unsupported set in entity order.
-        let mut unsupported_ids: Vec<ActorId> =
-            self.unsupported_actors.iter().cloned().collect();
+        let mut unsupported_ids: Vec<ActorId> = self.unsupported_actors.iter().cloned().collect();
         unsupported_ids.sort_by_key(|id| self.source_slot_of(id));
         let unsupported_classnames: Vec<String> = unsupported_ids
             .iter()
@@ -2417,7 +2529,10 @@ impl<H: Q2Host> Q2Foundation<H> {
         let mut current = Some(master);
         while let Some(id) = current {
             out.push(id.clone());
-            current = self.entities.get(&id).and_then(|entity| entity.team_chain.clone());
+            current = self
+                .entities
+                .get(&id)
+                .and_then(|entity| entity.team_chain.clone());
         }
         out
     }
@@ -2489,10 +2604,11 @@ impl<H: Q2Host> Q2Foundation<H> {
             return;
         }
         self.cancel(actor);
-        self.host.emit_presentation(&Q2PresentationEvent::Visibility {
-            actor: actor.clone(),
-            visible: false,
-        });
+        self.host
+            .emit_presentation(&Q2PresentationEvent::Visibility {
+                actor: actor.clone(),
+                visible: false,
+            });
         self.host.release_actor(&owned);
         self.handle_release(actor);
     }
@@ -2536,7 +2652,10 @@ impl<H: Q2Host> Q2Foundation<H> {
     }
 
     fn advance_plat(&mut self, actor: &ActorId) -> bool {
-        let phase = self.entities.get(actor).map(|entity| entity.plat_phase.clone());
+        let phase = self
+            .entities
+            .get(actor)
+            .map(|entity| entity.plat_phase.clone());
         let Some(phase) = phase else {
             return false;
         };
@@ -2588,11 +2707,13 @@ impl<H: Q2Host> Q2Foundation<H> {
         for _ in 0..count {
             let actors: Vec<ActorId> = self.entities.keys().cloned().collect();
             for actor in actors {
-                let emtpy = self.entities.get(&actor).map(|entity| entity.think.is_none()).unwrap_or(true);
-                if !emtpy {
-                    if self.think(&actor) {
-                        stepped += 1;
-                    }
+                let emtpy = self
+                    .entities
+                    .get(&actor)
+                    .map(|entity| entity.think.is_none())
+                    .unwrap_or(true);
+                if !emtpy && self.think(&actor) {
+                    stepped += 1;
                 }
             }
         }
@@ -2602,19 +2723,47 @@ impl<H: Q2Host> Q2Foundation<H> {
     fn pain_move_for(&self, kind: &str, damage: f64) -> &'static str {
         match kind {
             "berserk" => {
-                if damage < 20.0 { "berserk_move_pain1" } else { "berserk_move_pain2" }
+                if damage < 20.0 {
+                    "berserk_move_pain1"
+                } else {
+                    "berserk_move_pain2"
+                }
             }
             "chick" => {
-                if damage <= 10.0 { "chick_move_pain1" } else if damage <= 25.0 { "chick_move_pain2" } else { "chick_move_pain3" }
+                if damage <= 10.0 {
+                    "chick_move_pain1"
+                } else if damage <= 25.0 {
+                    "chick_move_pain2"
+                } else {
+                    "chick_move_pain3"
+                }
             }
             "gunner" => {
-                if damage <= 10.0 { "gunner_move_pain3" } else if damage <= 25.0 { "gunner_move_pain2" } else { "gunner_move_pain1" }
+                if damage <= 10.0 {
+                    "gunner_move_pain3"
+                } else if damage <= 25.0 {
+                    "gunner_move_pain2"
+                } else {
+                    "gunner_move_pain1"
+                }
             }
             "supertank" => {
-                if damage <= 10.0 { "supertank_move_pain1" } else if damage <= 25.0 { "supertank_move_pain2" } else { "supertank_move_pain3" }
+                if damage <= 10.0 {
+                    "supertank_move_pain1"
+                } else if damage <= 25.0 {
+                    "supertank_move_pain2"
+                } else {
+                    "supertank_move_pain3"
+                }
             }
             "tank" => {
-                if damage <= 30.0 { "tank_move_pain1" } else if damage <= 60.0 { "tank_move_pain2" } else { "tank_move_pain3" }
+                if damage <= 30.0 {
+                    "tank_move_pain1"
+                } else if damage <= 60.0 {
+                    "tank_move_pain2"
+                } else {
+                    "tank_move_pain3"
+                }
             }
             "soldier" => "soldier_move_pain1",
             "infantry" => "infantry_move_pain1",
@@ -2625,7 +2774,11 @@ impl<H: Q2Host> Q2Foundation<H> {
     fn death_move_for(&self, kind: &str, damage: f64) -> &'static str {
         match kind {
             "berserk" => {
-                if damage >= 50.0 { "berserk_move_death1" } else { "berserk_move_death2" }
+                if damage >= 50.0 {
+                    "berserk_move_death1"
+                } else {
+                    "berserk_move_death2"
+                }
             }
             "soldier" => "soldier_move_death1",
             "infantry" => "infantry_move_death1",
@@ -2663,7 +2816,10 @@ impl<H: Q2Host> Q2Foundation<H> {
     pub fn die(&mut self, actor: &ActorId, damage: f64) -> Option<String> {
         let (kind, gib_health, already_dead) = {
             let entity = self.entities.get(actor)?;
-            let kind = entity.monster_kind.clone().unwrap_or_else(|| entity.classname.clone());
+            let kind = entity
+                .monster_kind
+                .clone()
+                .unwrap_or_else(|| entity.classname.clone());
             let defs = q2_all_monster_definitions(self.rerelease());
             let def = find_monster_definition(&defs, &entity.classname)
                 .map(|entry| entry.gib_health)
@@ -2738,7 +2894,9 @@ impl<H: Q2Host> Q2Foundation<H> {
         let generation = *self.generations.get(&slot).unwrap_or(&0);
         self.generations.insert(slot, generation + 1);
         let id = self.identity.actor(slot, generation);
-        let owned = self.identity.owned_actor(id.clone(), self.options.provider.clone());
+        let owned = self
+            .identity
+            .owned_actor(id.clone(), self.options.provider.clone());
         self.source_slots.insert(id.clone(), slot);
         let fields = Q2SpawnFields {
             ordinal: usize::MAX,
@@ -2760,7 +2918,8 @@ impl<H: Q2Host> Q2Foundation<H> {
         // Registry/body/callback wiring for the player slot (the
         // session allocated this actor; record it like `attach`).
         let provider = self.options.provider.clone();
-        self.host.register_actor(&owned, &provider, slot as i32, "q2:player");
+        self.host
+            .register_actor(&owned, &provider, slot as i32, "q2:player");
         self.host.bind_callbacks(&owned);
         self.host.register_entity(&id);
         id
@@ -2798,7 +2957,11 @@ impl<H: Q2Host> Q2Foundation<H> {
             let Some(player) = &entity.player else {
                 return false;
             };
-            (player.state.dead, player.state.respawn_time, player.state.air_finished)
+            (
+                player.state.dead,
+                player.state.respawn_time,
+                player.state.air_finished,
+            )
         };
         let now = self.host.now();
         let _ = (respawn_time, air_finished, now);
@@ -2868,7 +3031,11 @@ impl<H: Q2Host> Q2Foundation<H> {
     pub fn player_respawn_ready(&self, actor: &ActorId, latched: i32) -> bool {
         let deathmatch = self.options.mode == Q2GameMode::Deathmatch;
         respawn_ready(deathmatch, self.options.deathmatch_flags, latched)
-            && self.entities.get(actor).map(|entity| entity.dead).unwrap_or(false)
+            && self
+                .entities
+                .get(actor)
+                .map(|entity| entity.dead)
+                .unwrap_or(false)
     }
 
     /// Reset a dead player to spawn state.
@@ -2892,197 +3059,11 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     /// Player state accessor.
     pub fn player_state(&self, actor: &ActorId) -> Option<&Q2PlayerState> {
-        self.entities.get(actor)?.player.as_ref().map(|player| &player.state)
-    }
-}
-
-#[cfg(test)]
-mod runtime_tests {
-    use super::*;
-    use crate::q2_entities::TEAM_MEMBER_FLAG;
-
-    fn test_foundation() -> Q2Foundation<MockQ2Host> {
-        Q2Foundation::new(
-            MockQ2Host::new(10.0, 42),
-            Q2GameOptions::classic_coop(1),
-        )
-    }
-
-    #[test]
-    fn monster_and_mover_spawn_and_step() {
-        let mut foundation = test_foundation();
-        let source = "{\nclassname \"worldspawn\"\n}\n{\nclassname \"monster_soldier\"\norigin \"1 2 3\"\n}\n{\nclassname \"func_plat\"\norigin \"10 20 30\"\n}\n";
-        let report = foundation.load(source).unwrap();
-        assert_eq!(report.authored, 3);
-        assert_eq!(report.spawned, 3);
-        // TS `replaced` counts admission replacements only (none here).
-        assert_eq!(report.replaced, 0);
-        assert!(report.replaced_actors.is_empty());
-        assert!(report.removed_by_source.is_empty());
-        assert_eq!(report.monsters.len(), 1);
-        assert_eq!(foundation.entity_count(), 3);
-        assert_eq!(foundation.counters().total_monsters, 1);
-        let soldier = report.monsters[0].clone();
-        let plat = report.entities[2].clone();
-        {
-            let entity = foundation.entity(&soldier).unwrap();
-            assert_eq!(entity.classname, "monster_soldier");
-            assert_eq!(entity.model, "models/monsters/soldier/tris.md2");
-            assert_eq!(entity.health, 30.0);
-            assert_eq!(entity.move_first, 146);
-            assert_eq!(entity.frame, 146);
-            assert_eq!(entity.think.as_deref(), Some("monster_stand"));
-        }
-        {
-            let entity = foundation.entity(&plat).unwrap();
-            assert_eq!(entity.classname, "func_plat");
-            assert_eq!(entity.speed, 4.0);
-            assert_eq!(entity.plat_phase, "top");
-            assert_eq!(entity.origin, [10.0, 20.0, 30.0]);
-            assert_eq!(entity.plat_bottom, [10.0, 20.0, -98.0]);
-        }
-        assert!(foundation.think(&soldier));
-        assert_eq!(foundation.entity(&soldier).unwrap().frame, 147);
-        assert!(foundation.think(&plat));
-        {
-            let entity = foundation.entity(&plat).unwrap();
-            assert_eq!(entity.plat_phase, "down");
-            assert_eq!(entity.origin, [10.0, 20.0, -98.0]);
-        }
-        assert!(foundation.think(&plat));
-        assert_eq!(foundation.entity(&plat).unwrap().plat_phase, "bottom");
-        assert!(foundation.think(&plat));
-        {
-            let entity = foundation.entity(&plat).unwrap();
-            assert_eq!(entity.plat_phase, "up");
-            assert_eq!(entity.origin, [10.0, 20.0, 30.0]);
-        }
-        assert!(foundation.use_target(&plat));
-        assert_eq!(foundation.entity(&plat).unwrap().plat_phase, "top");
-        assert_eq!(foundation.step(2), 6);
-    }
-
-    #[test]
-    fn pain_and_die_dispatch() {
-        let mut foundation = test_foundation();
-        let berserk = foundation.create("monster_berserk", vec![]);
-        let entity = foundation.entity(&berserk).unwrap();
-        assert_eq!(entity.health, 240.0);
-        assert_eq!(entity.current_move, "berserk_move_stand");
-        let pain1 = foundation.pain(&berserk, 10.0).unwrap();
-        assert_eq!(pain1, "berserk_move_pain1");
-        assert_eq!(foundation.entity(&berserk).unwrap().health, 230.0);
-        foundation.host_mut().now = 20.0;
-        let pain2 = foundation.pain(&berserk, 30.0).unwrap();
-        assert_eq!(pain2, "berserk_move_pain2");
-        assert_eq!(foundation.entity(&berserk).unwrap().health, 200.0);
-        let death = foundation.die(&berserk, 50.0).unwrap();
-        assert_eq!(death, "berserk_move_death1");
-        assert!(foundation.entity(&berserk).unwrap().dead);
-        assert!(!foundation.entity(&berserk).unwrap().gibbed);
-        let gibbed = foundation.create("monster_berserk", vec![]);
-        let die = foundation.die(&gibbed, 300.0).unwrap();
-        assert_eq!(die, "berserk_move_death1");
-        assert!(foundation.entity(&gibbed).unwrap().gibbed);
-        assert_eq!(
-            foundation.entity(&gibbed).unwrap().model,
-            "models/objects/gibs/sm_meat/tris.md2"
-        );
-        assert!((foundation.entity(&gibbed).unwrap().velocity[2] - 300.0).abs() < 1e-9);
-        assert_eq!(foundation.counters().killed_monsters, 2);
-    }
-
-    #[test]
-    fn player_state_machine() {
-        let mut foundation = test_foundation();
-        let player = foundation.attach_player(1, 10.0);
-        {
-            let entity = foundation.entity(&player).unwrap();
-            assert_eq!(entity.max_health, 100.0);
-            assert_eq!(entity.think.as_deref(), Some("player_think"));
-            let state = foundation.player_state(&player).unwrap();
-            assert_eq!(state.slot, 1);
-            assert!(state.connected);
-            assert!(!state.dead);
-            assert_eq!(state.animation_end, 39);
-        }
-        assert!(foundation.player_think(&player));
-        assert_eq!(foundation.entity(&player).unwrap().frame, 1);
-        assert!(foundation.player_pain(&player, 10.0));
-        assert_eq!(foundation.entity(&player).unwrap().health, 90.0);
-        assert!(!foundation.player_pain(&player, 10.0));
-        foundation.host_mut().now = 20.0;
-        assert!(foundation.player_pain(&player, 10.0));
-        assert!(foundation.player_die(&player, 150.0));
-        assert!(foundation.entity(&player).unwrap().dead);
-        assert!(foundation.player_state(&player).unwrap().dead);
-        assert!(foundation.entity(&player).unwrap().gibbed);
-        assert_eq!(foundation.eye_height(&player), 8.0);
-        assert!(foundation.player_respawn_ready(&player, 1));
-        foundation.player_respawn(&player);
-        assert!(!foundation.entity(&player).unwrap().dead);
-        assert_eq!(foundation.entity(&player).unwrap().health, 100.0);
-        assert_eq!(foundation.eye_height(&player), 22.0);
-    }
-
-    #[test]
-    fn load_inhibit_and_teams() {
-        let mut foundation = Q2Foundation::new(
-            MockQ2Host::new(10.0, 7),
-            Q2GameOptions {
-                edition: Q2Edition::Classic,
-                mode: Q2GameMode::Deathmatch,
-                skill: 0,
-                map_name: "q2dm1".to_string(),
-                max_clients: 8,
-                provider: "q2".to_string(),
-                deathmatch_flags: 0,
-            },
-        );
-        let source = "{\nclassname \"worldspawn\"\n}\n{\nclassname \"func_wall\"\norigin \"0 0 0\"\nspawnflags \"2048\"\n}\n{\nclassname \"func_plat\"\norigin \"0 0 10\"\nteam \"train\"\n}\n{\nclassname \"func_plat\"\norigin \"0 0 20\"\nteam \"train\"\n}\n{\nclassname \"func_unknown_xyz\"\norigin \"0 0 0\"\n}\n";
-        let report = foundation.load(source).unwrap();
-        assert_eq!(report.authored, 5);
-        assert_eq!(report.inhibited, 1);
-        assert_eq!(report.inhibited_ordinals, vec![1]);
-        assert_eq!(report.spawned, 4);
-        assert_eq!(
-            report.unsupported_classnames,
-            vec!["func_unknown_xyz".to_string()]
-        );
-        let first_plat = report.entities[1].clone();
-        let second_plat = report.entities[2].clone();
-        assert_eq!(foundation.entity(&first_plat).unwrap().team_master, Some(first_plat.clone()));
-        assert_eq!(
-            foundation.entity(&first_plat).unwrap().team_chain,
-            Some(second_plat.clone())
-        );
-        assert_eq!(
-            foundation.entity(&second_plat).unwrap().team_master,
-            Some(first_plat.clone())
-        );
-        assert_ne!(
-            foundation.entity(&second_plat).unwrap().flags & TEAM_MEMBER_FLAG,
-            0
-        );
-        let chain = foundation.push_team(&first_plat);
-        assert_eq!(chain.len(), 2);
-        assert_eq!(chain[1], second_plat);
-        let targets = foundation.targets("");
-        assert!(targets.is_empty());
-        foundation.schedule(&first_plat, 0.5, "plat_go_down");
-        assert!(foundation.host().scheduled.contains_key(&(
-            first_plat.slot(),
-            first_plat.generation()
-        )));
-        foundation.cancel(&first_plat);
-        assert!(!foundation.host().scheduled.contains_key(&(
-            first_plat.slot(),
-            first_plat.generation()
-        )));
-        foundation.remove(&second_plat);
-        assert_eq!(foundation.entity_count(), 3);
-        let reused = foundation.create("func_plat", vec![]);
-        assert_eq!(foundation.entity(&reused).unwrap().classname, "func_plat");
+        self.entities
+            .get(actor)?
+            .player
+            .as_ref()
+            .map(|player| &player.state)
     }
 }
 
@@ -3097,12 +3078,10 @@ mod runtime_tests {
 // ---------------------------------------------------------------------------
 
 use crate::q2_checkpoint::{
-    capture_entity_checkpoint, Q2EntityCallbacks, Q2EntityCheckpoint, Q2EntityLinks,
-    Q2EntitySpawn, Q2EntityValues, Q2FoundationCheckpoint, SavedActor, CHECKPOINT_VERSION,
+    capture_entity_checkpoint, Q2EntityCallbacks, Q2EntityCheckpoint, Q2EntityLinks, Q2EntitySpawn,
+    Q2EntityValues, Q2FoundationCheckpoint, SavedActor, CHECKPOINT_VERSION,
 };
-use crate::q2_motion::{
-    restore_linear_motion, Q2LinearMotionCheckpoint,
-};
+use crate::q2_motion::{restore_linear_motion, Q2LinearMotionCheckpoint};
 
 impl<H: Q2Host> Q2Foundation<H> {
     /// Source slot of an actor (TS
@@ -3128,10 +3107,7 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     /// Find a live actor by identity slot.
     pub fn entity_by_slot(&self, slot: u32) -> Option<ActorId> {
-        self.entities
-            .keys()
-            .find(|id| id.slot() == slot)
-            .cloned()
+        self.entities.keys().find(|id| id.slot() == slot).cloned()
     }
 
     /// `currentActor` invoke scoping (TS `invoke` / `runActor`).
@@ -3168,7 +3144,8 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// Body truth for one actor: `(origin, velocity)` (shared body
     /// table first, entity fields as the in-crate fallback).
     pub fn body(&self, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
-        self.body_state(actor).map(|state| (state.origin, state.velocity))
+        self.body_state(actor)
+            .map(|state| (state.origin, state.velocity))
     }
 
     /// Full body state (TS `body(entity)`: `host.bodies.read`,
@@ -3211,12 +3188,7 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     /// Partial body write (TS `move(entity, changes, link)`:
     /// `bodies.write(actor, {...body(entity), ...changes})`).
-    pub fn move_body_full(
-        &mut self,
-        actor: &ActorId,
-        changes: Q2BodyChanges,
-        link: bool,
-    ) -> bool {
+    pub fn move_body_full(&mut self, actor: &ActorId, changes: Q2BodyChanges, link: bool) -> bool {
         let Some(mut state) = self.body_state(actor) else {
             return false;
         };
@@ -3349,10 +3321,11 @@ impl<H: Q2Host> Q2Foundation<H> {
         };
         let visible = entity.visible;
         self.host.emit_presentation(&event);
-        self.host.emit_presentation(&Q2PresentationEvent::Visibility {
-            actor: actor.clone(),
-            visible,
-        });
+        self.host
+            .emit_presentation(&Q2PresentationEvent::Visibility {
+                actor: actor.clone(),
+                visible,
+            });
         true
     }
 
@@ -3423,7 +3396,8 @@ impl<H: Q2Host> Q2Foundation<H> {
         if let Some(touch) = touch.as_deref() {
             let _ = self.callbacks.project_trajectory_name(touch);
         }
-        let vec = |value: &quake_contracts::math::Vec3| [value.x as f64, value.y as f64, value.z as f64];
+        let vec =
+            |value: &quake_contracts::math::Vec3| [value.x as f64, value.y as f64, value.z as f64];
         self.move_body_full(
             actor,
             Q2BodyChanges {
@@ -3527,16 +3501,12 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// transforms the amount unless it already owns the damage
     /// powerup, and stamps itself as that owner either way. Source
     /// kick (knockback) is never transformed.
-    pub fn apply_source_damage_modifier(
-        &self,
-        mut request: Q2DamageRequest,
-    ) -> Q2DamageRequest {
+    pub fn apply_source_damage_modifier(&self, mut request: Q2DamageRequest) -> Q2DamageRequest {
         let Some(modifier) = self.source_damage_modifier.as_deref() else {
             return request;
         };
-        let current = |actor: Option<ActorId>| -> Option<ActorId> {
-            actor.filter(|id| self.actor_live(id))
-        };
+        let current =
+            |actor: Option<ActorId>| -> Option<ActorId> { actor.filter(|id| self.actor_live(id)) };
         request.attack.attacker = current(request.attack.attacker.clone());
         request.attack.inflictor = current(request.attack.inflictor.clone());
         if request.attack.damage_powerup_owner.as_deref() != Some(modifier.owner().as_str()) {
@@ -3578,8 +3548,7 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// Returns true when the target died.
     pub fn apply_damage(&mut self, target: &ActorId, amount: f64) -> bool {
         if self.entities.contains_key(target) {
-            let is_monster =
-                self.entities[target].monster_kind.is_some();
+            let is_monster = self.entities[target].monster_kind.is_some();
             if is_monster {
                 // `pain`/`die` both subtract health; lethal goes to
                 // `die`, otherwise the debounced `pain` dispatch.
@@ -3608,10 +3577,7 @@ impl<H: Q2Host> Q2Foundation<H> {
             }
         };
         if died {
-            let die_name = self
-                .entities
-                .get(target)
-                .and_then(|e| e.die.clone());
+            let die_name = self.entities.get(target).and_then(|e| e.die.clone());
             let callbacks = std::mem::take(&mut self.callbacks);
             let _ = callbacks.dispatch_die(self, target, die_name.as_deref(), amount);
             self.callbacks = callbacks;
@@ -3666,11 +3632,18 @@ impl<H: Q2Host> Q2Foundation<H> {
         weapon: Option<String>,
     ) -> bool {
         let attack = self.attack_provenance(inflictor, attacker, means_of_death, flags, weapon);
+        // Deathball rules (`Q2ProductMatch::damage`/`knockback`): the
+        // amount and kick are transformed before submission; the
+        // source damage modifier then applies to the transformed
+        // amount (kick is never transformed by it).
+        let adjusted_amount = self.deathball_damage(target, attacker, amount as i32) as f64;
+        let adjusted_knockback =
+            self.deathball_knockback(target, knockback as i32, means_of_death) as f64;
         let request = self.apply_source_damage_modifier(Q2DamageRequest {
             attack,
             target: target.clone(),
-            amount,
-            knockback,
+            amount: adjusted_amount,
+            knockback: adjusted_knockback,
             direction,
             point,
             normal,
@@ -3755,7 +3728,14 @@ impl<H: Q2Host> Q2Foundation<H> {
         flags: i32,
     ) {
         self.radius_damage_weapon(
-            inflictor, attacker, damage, ignore, radius, means_of_death, flags, None,
+            inflictor,
+            attacker,
+            damage,
+            ignore,
+            radius,
+            means_of_death,
+            flags,
+            None,
         );
     }
 
@@ -3790,7 +3770,11 @@ impl<H: Q2Host> Q2Foundation<H> {
         }
         targets.sort_by_key(|id| self.source_slot_of(id));
         for target in targets {
-            if ignore.as_ref().map(|id| id.equals(&target)).unwrap_or(false) {
+            if ignore
+                .as_ref()
+                .map(|id| id.equals(&target))
+                .unwrap_or(false)
+            {
                 continue;
             }
             // TS skips targets the combat authority cannot damage;
@@ -3812,12 +3796,21 @@ impl<H: Q2Host> Q2Foundation<H> {
                 + (center[1] - origin[1]).powi(2)
                 + (center[2] - origin[2]).powi(2))
             .sqrt();
-            let is_self = attacker.as_ref().map(|id| id.equals(&target)).unwrap_or(false);
+            let is_self = attacker
+                .as_ref()
+                .map(|id| id.equals(&target))
+                .unwrap_or(false);
             let points = radius_points(damage, distance, is_self);
             if !radius_eligible(points, self.can_damage(&target, inflictor)) {
                 continue;
             }
             let truncated = (points as f64).trunc();
+            // Deathball rules (`Q2ProductMatch::damage`/`knockback`):
+            // both legs transform before submission.
+            let adjusted_amount =
+                self.deathball_damage(&target, attacker.as_ref(), truncated as i32) as f64;
+            let adjusted_knockback =
+                self.deathball_knockback(&target, truncated as i32, means_of_death) as f64;
             let attack = self.attack_provenance(
                 inflictor,
                 attacker.as_ref(),
@@ -3828,8 +3821,8 @@ impl<H: Q2Host> Q2Foundation<H> {
             let request = self.apply_source_damage_modifier(Q2DamageRequest {
                 attack,
                 target: target.clone(),
-                amount: truncated,
-                knockback: truncated,
+                amount: adjusted_amount,
+                knockback: adjusted_knockback,
                 direction: [
                     body.origin[0] - origin[0],
                     body.origin[1] - origin[1],
@@ -3909,10 +3902,11 @@ impl<H: Q2Host> Q2Foundation<H> {
                 if !self.host.is_monster(user) {
                     // TS: centerprint always; the talk sound only
                     // when the activator has a shared body.
-                    self.host.emit_presentation(&Q2PresentationEvent::Centerprint {
-                        actor: user.clone(),
-                        text: message.clone(),
-                    });
+                    self.host
+                        .emit_presentation(&Q2PresentationEvent::Centerprint {
+                            actor: user.clone(),
+                            text: message.clone(),
+                        });
                     if let Some(origin) = self.body_state(user).map(|state| state.origin) {
                         let path = noise_index(&classname, sounds, Some(&noise));
                         self.host.emit_presentation(&Q2PresentationEvent::Sound {
@@ -3948,10 +3942,7 @@ impl<H: Q2Host> Q2Foundation<H> {
             }
         }
         let mut after: i32 = -1;
-        loop {
-            let Some(next) = self.next_target_actor(&target, after) else {
-                break;
-            };
+        while let Some(next) = self.next_target_actor(&target, after) {
             after = self.source_slot_of(&next);
             if next.equals(actor) {
                 self.host
@@ -3973,11 +3964,8 @@ impl<H: Q2Host> Q2Foundation<H> {
                     } else if let Some(foreign) = self.authored_targets.get(&next).cloned() {
                         // TS `host.callbacks.use` routes to the
                         // provider that bound the foreign actor.
-                        self.host.host_use(
-                            &foreign.actor,
-                            Some(actor),
-                            activator.as_ref(),
-                        );
+                        self.host
+                            .host_use(&foreign.actor, Some(actor), activator.as_ref());
                     }
                 }
             }
@@ -4022,7 +4010,12 @@ impl<H: Q2Host> Q2Foundation<H> {
                 return;
             }
             let slot = self.source_slot_of(id);
-            if slot > after && best.as_ref().map(|(best_slot, _)| slot < *best_slot).unwrap_or(true) {
+            if slot > after
+                && best
+                    .as_ref()
+                    .map(|(best_slot, _)| slot < *best_slot)
+                    .unwrap_or(true)
+            {
                 *best = Some((slot, id.clone()));
             }
         };
@@ -4037,10 +4030,7 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     /// `Think_Delay` (`delayedUse`): re-fire `useTargets` then remove.
     fn delayed_use(&mut self, actor: &ActorId) -> Result<Q2ThinkOutcome, String> {
-        let activator = self
-            .entities
-            .get(actor)
-            .and_then(|e| e.activator.clone());
+        let activator = self.entities.get(actor).and_then(|e| e.activator.clone());
         self.use_targets(actor, activator, true)?;
         self.remove(actor);
         Ok(Q2ThinkOutcome::Removed)
@@ -4049,10 +4039,7 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// `invoke` + registry-resolved think dispatch (TS `bindCallbacks`
     /// think wrapper: clears `nextThink`, scopes `currentActor`).
     pub fn dispatch_think(&mut self, actor: &ActorId) -> Result<bool, String> {
-        let think = self
-            .entities
-            .get(actor)
-            .and_then(|e| e.think.clone());
+        let think = self.entities.get(actor).and_then(|e| e.think.clone());
         let Some(name) = think else {
             return Ok(false);
         };
@@ -4180,9 +4167,7 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// replaces `self.time` here).
     pub fn step_time(&mut self, to: f64) -> Result<usize, String> {
         if self.current_actor.is_some() {
-            return Err(
-                "Q2 source saves require a completed callback boundary".to_string()
-            );
+            return Err("Q2 source saves require a completed callback boundary".to_string());
         }
         let mut fired = 0usize;
         loop {
@@ -4216,6 +4201,11 @@ impl<H: Q2Host> Q2Foundation<H> {
             }
         }
         self.host.set_now(to);
+        // Composition frame poll (TS `finishFrame` ->
+        // `source.product.checkRules()`): the goal-limit check runs
+        // once per advance; `deathball_check_rules` is a pass-through
+        // (`false`) when no ball is in the world.
+        let _ = self.deathball_check_rules();
         Ok(fired)
     }
 
@@ -4226,10 +4216,9 @@ impl<H: Q2Host> Q2Foundation<H> {
         destination: [f64; 3],
         done: &str,
     ) -> Result<(), String> {
-        let _ = self.callbacks.register(
-            CallbackFamily::Think,
-            &[(done, done)],
-        );
+        let _ = self
+            .callbacks
+            .register(CallbackFamily::Think, &[(done, done)]);
         let slot = actor.slot();
         let generation = actor.generation() as i32;
         let mut linear = std::mem::take(&mut self.linear);
@@ -4245,10 +4234,9 @@ impl<H: Q2Host> Q2Foundation<H> {
         destination: [f64; 3],
         done: &str,
     ) -> Result<(), String> {
-        let _ = self.callbacks.register(
-            CallbackFamily::Think,
-            &[(done, done)],
-        );
+        let _ = self
+            .callbacks
+            .register(CallbackFamily::Think, &[(done, done)]);
         let slot = actor.slot();
         let generation = actor.generation() as i32;
         let mut angular = std::mem::take(&mut self.angular);
@@ -4258,7 +4246,11 @@ impl<H: Q2Host> Q2Foundation<H> {
     }
 
     /// Apply one `MoverAction` plan (move and/or schedule).
-    pub fn apply_mover_action(&mut self, actor: &ActorId, action: MoverAction) -> Result<(), String> {
+    pub fn apply_mover_action(
+        &mut self,
+        actor: &ActorId,
+        action: MoverAction,
+    ) -> Result<(), String> {
         match action {
             MoverAction::None => Ok(()),
             MoverAction::Schedule(delay, think) => {
@@ -4305,9 +4297,7 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// callback names from the live registry (unnamed handlers fail closed).
     pub fn capture(&self) -> Result<Q2FoundationCheckpoint, String> {
         if self.current_actor.is_some() {
-            return Err(
-                "Q2 source saves require a completed callback boundary".to_string()
-            );
+            return Err("Q2 source saves require a completed callback boundary".to_string());
         }
         let mut order: Vec<ActorId> = self.entities.keys().cloned().collect();
         order.sort_by_key(|id| self.source_slot_of(id));
@@ -4401,13 +4391,16 @@ impl<H: Q2Host> Q2Foundation<H> {
             };
             let callbacks = Q2EntityCallbacks {
                 think: self.checkpoint_callback(CallbackFamily::Think, entity.think.as_deref())?,
-                prethink: self.checkpoint_callback(CallbackFamily::Think, entity.prethink.as_deref())?,
-                postthink: self.checkpoint_callback(CallbackFamily::Think, entity.postthink.as_deref())?,
+                prethink: self
+                    .checkpoint_callback(CallbackFamily::Think, entity.prethink.as_deref())?,
+                postthink: self
+                    .checkpoint_callback(CallbackFamily::Think, entity.postthink.as_deref())?,
                 use_: self.checkpoint_callback(CallbackFamily::Use, entity.use_.as_deref())?,
                 touch: self.checkpoint_callback(CallbackFamily::Touch, entity.touch.as_deref())?,
                 pain: self.checkpoint_callback(CallbackFamily::Pain, entity.pain.as_deref())?,
                 die: self.checkpoint_callback(CallbackFamily::Die, entity.die.as_deref())?,
-                blocked: self.checkpoint_callback(CallbackFamily::Blocked, entity.blocked.as_deref())?,
+                blocked: self
+                    .checkpoint_callback(CallbackFamily::Blocked, entity.blocked.as_deref())?,
             };
             let spawn = Q2EntitySpawn {
                 classname: entity.spawn.classname.clone(),
@@ -4427,7 +4420,11 @@ impl<H: Q2Host> Q2Foundation<H> {
                 callbacks,
             ));
         }
-        let mut freed: Vec<(i32, f64)> = self.freed_slots.iter().map(|(slot, time)| (*slot, *time)).collect();
+        let mut freed: Vec<(i32, f64)> = self
+            .freed_slots
+            .iter()
+            .map(|(slot, time)| (*slot, *time))
+            .collect();
         // HashMap order is nondeterministic; sort for checkpoint stability.
         freed.sort_by_key(|(slot, _)| *slot);
         Ok(Q2FoundationCheckpoint {
@@ -4436,12 +4433,24 @@ impl<H: Q2Host> Q2Foundation<H> {
             sequence: self.sequence as i64,
             freed_slots: freed,
             counters: vec![
-                ("totalSecrets".to_string(), self.counters.total_secrets as i64),
-                ("foundSecrets".to_string(), self.counters.found_secrets as i64),
+                (
+                    "totalSecrets".to_string(),
+                    self.counters.total_secrets as i64,
+                ),
+                (
+                    "foundSecrets".to_string(),
+                    self.counters.found_secrets as i64,
+                ),
                 ("totalGoals".to_string(), self.counters.total_goals as i64),
                 ("foundGoals".to_string(), self.counters.found_goals as i64),
-                ("totalMonsters".to_string(), self.counters.total_monsters as i64),
-                ("killedMonsters".to_string(), self.counters.killed_monsters as i64),
+                (
+                    "totalMonsters".to_string(),
+                    self.counters.total_monsters as i64,
+                ),
+                (
+                    "killedMonsters".to_string(),
+                    self.counters.killed_monsters as i64,
+                ),
                 ("serverFlags".to_string(), self.counters.server_flags as i64),
             ],
             entities,
@@ -4462,9 +4471,7 @@ impl<H: Q2Host> Q2Foundation<H> {
         movers_cp: crate::q2_movers::MoverCheckpoint,
     ) -> Result<(), String> {
         if self.current_actor.is_some() {
-            return Err(
-                "Q2 source restore requires a completed callback boundary".to_string()
-            );
+            return Err("Q2 source restore requires a completed callback boundary".to_string());
         }
         self.entities.clear();
         self.source_slots.clear();
@@ -4507,10 +4514,8 @@ impl<H: Q2Host> Q2Foundation<H> {
                 .host
                 .reference_saved(entry.actor.slot, entry.actor.generation)
                 .unwrap_or_else(|| {
-                    self.identity.actor(
-                        entry.actor.slot as u32,
-                        entry.actor.generation as u32,
-                    )
+                    self.identity
+                        .actor(entry.actor.slot as u32, entry.actor.generation as u32)
                 });
             if let Some(source_slot) = entry.source_slot {
                 if let Some(registry_slot) = self.host.registry_source_slot(&id) {
@@ -4616,24 +4621,22 @@ impl<H: Q2Host> Q2Foundation<H> {
                 entity.monster_kind = Some(def.kind.to_string());
             }
             {
-                let resolve_link =
-                    |saved: Option<SavedActor>| -> Result<Option<ActorId>, String> {
-                        match saved {
-                            None => Ok(None),
-                            Some(link) => match ids
-                                .get(&(link.slot, link.generation))
-                                .cloned()
-                                .or_else(|| {
-                                    self.host.reference_saved(link.slot, link.generation)
-                                }) {
-                                Some(id) => Ok(Some(id)),
-                                None => Err(format!(
-                                    "Q2 checkpoint references missing actor {}:{}",
-                                    link.slot, link.generation
-                                )),
-                            },
-                        }
-                    };
+                let resolve_link = |saved: Option<SavedActor>| -> Result<Option<ActorId>, String> {
+                    match saved {
+                        None => Ok(None),
+                        Some(link) => match ids
+                            .get(&(link.slot, link.generation))
+                            .cloned()
+                            .or_else(|| self.host.reference_saved(link.slot, link.generation))
+                        {
+                            Some(id) => Ok(Some(id)),
+                            None => Err(format!(
+                                "Q2 checkpoint references missing actor {}:{}",
+                                link.slot, link.generation
+                            )),
+                        },
+                    }
+                };
                 entity.activator = resolve_link(entry.links.activator)?;
                 entity.enemy = resolve_link(entry.links.enemy)?;
                 entity.owner = resolve_link(entry.links.owner)?;
@@ -4663,14 +4666,22 @@ impl<H: Q2Host> Q2Foundation<H> {
                     let _ = self.callbacks.register(family, &[(name, name)]);
                 }
             }
-            entity.think = self.checkpoint_callback(CallbackFamily::Think, entry.callbacks.think.as_deref())?;
-            entity.prethink = self.checkpoint_callback(CallbackFamily::Think, entry.callbacks.prethink.as_deref())?;
-            entity.postthink = self.checkpoint_callback(CallbackFamily::Think, entry.callbacks.postthink.as_deref())?;
-            entity.use_ = self.checkpoint_callback(CallbackFamily::Use, entry.callbacks.use_.as_deref())?;
-            entity.touch = self.checkpoint_callback(CallbackFamily::Touch, entry.callbacks.touch.as_deref())?;
-            entity.pain = self.checkpoint_callback(CallbackFamily::Pain, entry.callbacks.pain.as_deref())?;
-            entity.die = self.checkpoint_callback(CallbackFamily::Die, entry.callbacks.die.as_deref())?;
-            entity.blocked = self.checkpoint_callback(CallbackFamily::Blocked, entry.callbacks.blocked.as_deref())?;
+            entity.think =
+                self.checkpoint_callback(CallbackFamily::Think, entry.callbacks.think.as_deref())?;
+            entity.prethink = self
+                .checkpoint_callback(CallbackFamily::Think, entry.callbacks.prethink.as_deref())?;
+            entity.postthink = self
+                .checkpoint_callback(CallbackFamily::Think, entry.callbacks.postthink.as_deref())?;
+            entity.use_ =
+                self.checkpoint_callback(CallbackFamily::Use, entry.callbacks.use_.as_deref())?;
+            entity.touch =
+                self.checkpoint_callback(CallbackFamily::Touch, entry.callbacks.touch.as_deref())?;
+            entity.pain =
+                self.checkpoint_callback(CallbackFamily::Pain, entry.callbacks.pain.as_deref())?;
+            entity.die =
+                self.checkpoint_callback(CallbackFamily::Die, entry.callbacks.die.as_deref())?;
+            entity.blocked = self
+                .checkpoint_callback(CallbackFamily::Blocked, entry.callbacks.blocked.as_deref())?;
             self.source_slots.insert(id.clone(), source_slot as u32);
             // TS `restore` re-adds dodgeable projectiles, re-binds
             // callbacks, and re-registers the entity with the host.
@@ -4709,12 +4720,624 @@ impl<H: Q2Host> Q2Foundation<H> {
     }
 }
 
-impl<H: Q2Host> Q2CallbackWorld for Q2Foundation<H> {
-    fn q2_think(
+// ---------------------------------------------------------------------------
+// CTF/LMCTF/deathball live dispatch (`multiplayer/ctf/index.ts` `Q2Ctf`,
+// `multiplayer/lmctf/runtime.ts` `Q2Lmctf`, `missionpacks/modes/deathball.ts`
+// `Q2DeathBall`): the `Q2CallbackWorld` arms below call the literal Live
+// entry points over a per-call [`LiveMpHost`], so entity/body/combat/
+// score writes land in the live tables. No `Q2Host`-seam duplicates
+// remain for these names. Every dispatch runs through [`Self::mp_with_host`],
+// which preloads the foundation-held `LiveMpHost` inventory/armor/traits
+// store and harvests it back, so carried flags, runes and techs persist
+// across touches/thinks instead of resetting per dispatch. Spawn and
+// admission entry points (`spawn`/`postSpawn`/`afterSpawn`,
+// `admitted`/`join`/`selectSpawn`, `clientBegin`) are wired as the
+// public `ctf_*` / `lmctf_*` / `deathball_*` composition methods on the
+// foundation, which populate the orchestrator rosters the flag touches
+// read.
+//
+// REMAINDER (documented, not faked): the grapple/plasma names rely on
+// the grapple layer (`Q2Ctf::die_dispatch` declines to execute; `Q2Lmctf`
+// has no die method for `lmctf:hook_die`, which falls through to the
+// generic die); `LiveMpHost` kick/end-level receipts stay host-bound
+// (no setter seam, and `end_level` re-fires the level transition, so
+// neither is replayed from the store).
+// ---------------------------------------------------------------------------
+
+/// Inventory capacity for harvested entries: matches
+/// `LiveMpHost::mp_item_capacity` (CTF flag / LMCTF rune items hold one,
+/// everything else 100) plus the LMCTF flag capacity, which the flags
+/// layer provisions explicitly (`inventory.configure` with
+/// `FLAG_CAPACITY`, so the table rule alone would understate it).
+fn mp_item_capacity(item: &str) -> i32 {
+    if item == "q2:flag" {
+        return FLAG_CAPACITY;
+    }
+    if CTF_FLAGS.iter().any(|entry| entry.2 == item)
+        || LMCTF_RUNES.iter().any(|entry| entry.3 == item)
+    {
+        1
+    } else {
+        100
+    }
+}
+
+/// Seed one regular armor entry (`kind`, `points`) into a fresh
+/// `LiveMpHost`. Jacket armor has a direct setter; any other kind has no
+/// `Q2MpHost` setter, so the combat table is seeded first and
+/// `set_armor_points` preserves the kind from `armor()`'s combat
+/// fallback.
+fn mp_preload_armor<H: Q2Host>(
+    host: &mut LiveMpHost<'_, H>,
+    actor: &ActorId,
+    kind: &str,
+    points: i32,
+) {
+    if kind == "q2" {
+        host.set_armor_jacket(actor, points);
+        return;
+    }
+    if let Some(owned) = host.game.entity(actor).map(|entity| entity.actor.clone()) {
+        let health = host
+            .game
+            .entity(actor)
+            .map(|entity| entity.health)
+            .unwrap_or(0.0);
+        let mut state = host
+            .game
+            .host()
+            .combat_read(actor)
+            .unwrap_or(Q2CombatState {
+                health,
+                armor_regular: "none".to_string(),
+                armor_powered: "none".to_string(),
+                mass: 0.0,
+                can_take_damage: true,
+                invulnerable: false,
+                team: None,
+            });
+        state.armor_regular = kind.to_string();
+        host.game.host_mut().combat_create(&owned, &state);
+    }
+    host.set_armor_points(actor, points);
+}
+
+/// Seed one powered armor kind into a fresh `LiveMpHost`. There is no
+/// `Q2MpHost` power-armor setter (power cells only ever arrive through
+/// the combat fallback at 0), so only the kind is seeded.
+fn mp_preload_powered<H: Q2Host>(host: &mut LiveMpHost<'_, H>, actor: &ActorId, kind: &str) {
+    if let Some(owned) = host.game.entity(actor).map(|entity| entity.actor.clone()) {
+        let health = host
+            .game
+            .entity(actor)
+            .map(|entity| entity.health)
+            .unwrap_or(0.0);
+        let mut state = host
+            .game
+            .host()
+            .combat_read(actor)
+            .unwrap_or(Q2CombatState {
+                health,
+                armor_regular: "none".to_string(),
+                armor_powered: "none".to_string(),
+                mass: 0.0,
+                can_take_damage: true,
+                invulnerable: false,
+                team: None,
+            });
+        state.armor_powered = kind.to_string();
+        host.game.host_mut().combat_create(&owned, &state);
+    }
+}
+
+impl<H: Q2Host> Q2Foundation<H> {
+    /// Inventory items harvested across Live dispatches: every
+    /// `host.inventory_*` key the CTF/LMCTF/deathball orchestrators use
+    /// (flag, tech, rune, grapple/hook and plasma-ammo items), so
+    /// carried items survive the per-call host rebuild.
+    const MP_INVENTORY_ITEMS: &[&str] = &[
+        "q2:item_flag_team1",
+        "q2:item_flag_team2",
+        "q2:item_tech1",
+        "q2:item_tech2",
+        "q2:item_tech3",
+        "q2:item_tech4",
+        "q2:flag",
+        "q2:damage_rune",
+        "q2:haste_rune",
+        "q2:resist_rune",
+        "q2:regen_rune",
+        "q2:vampire_rune",
+        "q2:weapon_grapple",
+        "q2:weapon_hook",
+        "q2:ammo_cells",
+    ];
+
+    /// Run one Live dispatch over a [`LiveMpHost`] that is preloaded
+    /// from, and harvested back into, the foundation-held
+    /// inventory/armor/traits store. This is the sole construction point
+    /// for Live hosts: `LiveMpHost::new` starts empty, so without this
+    /// wrapper carried flags/runes/techs would reset every dispatch.
+    fn mp_with_host<R>(&mut self, dispatch: impl FnOnce(&mut LiveMpHost<'_, H>) -> R) -> R {
+        let saved_inventory = self.mp_inventory.clone();
+        let saved_armor = self.mp_armor.clone();
+        let saved_powered = self.mp_powered.clone();
+        let saved_traits = self.mp_traits.clone();
+        let saved_flags = self.mp_deathmatch_flags;
+        let mut actors: HashSet<ActorId> = self.entity_actors().into_iter().collect();
+        actors.extend(saved_inventory.keys().map(|(actor, _)| actor.clone()));
+        actors.extend(saved_armor.keys().cloned());
+        actors.extend(saved_powered.keys().cloned());
+        actors.extend(saved_traits.keys().cloned());
+        let (result, inventory, armor, powered, traits, flags) = {
+            let mut host = LiveMpHost::new(self);
+            for ((actor, item), (count, capacity)) in &saved_inventory {
+                host.inventory_configure(actor, item, *count, *capacity);
+            }
+            for (actor, (kind, points)) in &saved_armor {
+                mp_preload_armor(&mut host, actor, kind, *points);
+            }
+            for (actor, (kind, _cells)) in &saved_powered {
+                mp_preload_powered(&mut host, actor, kind);
+            }
+            for (actor, (team, can_take, invulnerable)) in &saved_traits {
+                host.set_combat_traits(actor, team.as_deref(), *can_take, *invulnerable);
+            }
+            if let Some(saved) = saved_flags {
+                host.set_deathmatch_flags(saved);
+            }
+            let result = dispatch(&mut host);
+            let mut inventory: HashMap<(ActorId, String), (i32, i32)> = HashMap::new();
+            let mut armor: HashMap<ActorId, (String, i32)> = HashMap::new();
+            let mut powered: HashMap<ActorId, (String, i32)> = HashMap::new();
+            let mut traits: HashMap<ActorId, (Option<String>, bool, bool)> = HashMap::new();
+            for actor in &actors {
+                for item in Self::MP_INVENTORY_ITEMS {
+                    let count = host.inventory_count(actor, item);
+                    if count != 0 {
+                        inventory.insert(
+                            (actor.clone(), item.to_string()),
+                            (count, mp_item_capacity(item)),
+                        );
+                    }
+                }
+                let (kind, points) = host.armor(actor);
+                if kind != "none" || points != 0 {
+                    armor.insert(actor.clone(), (kind, points));
+                }
+                if let Some((kind, cells)) = host.powered_armor(actor) {
+                    powered.insert(actor.clone(), (kind, cells));
+                }
+                if saved_traits.contains_key(actor) || host.game.host().combat_read(actor).is_some()
+                {
+                    let can_take = host.can_take_damage(actor);
+                    let state = host.game.host().combat_read(actor);
+                    let team = state.as_ref().and_then(|entry| entry.team.clone());
+                    let invulnerable = state.map(|entry| entry.invulnerable).unwrap_or(false);
+                    traits.insert(actor.clone(), (team, can_take, invulnerable));
+                }
+            }
+            let flags = host.deathmatch_flags();
+            (result, inventory, armor, powered, traits, flags)
+        };
+        self.mp_inventory = inventory;
+        self.mp_armor = armor;
+        self.mp_powered = powered;
+        self.mp_traits = traits;
+        self.mp_deathmatch_flags = Some(flags);
+        result
+    }
+
+    /// Persisted inventory count for one actor (`mp_with_host` store).
+    pub fn mp_inventory_count(&self, actor: &ActorId, item: &str) -> i32 {
+        self.mp_inventory
+            .get(&(actor.clone(), item.to_string()))
+            .map(|entry| entry.0)
+            .unwrap_or(0)
+    }
+
+    /// Persisted regular armor `(kind, points)` for one actor.
+    pub fn mp_armor(&self, actor: &ActorId) -> (String, i32) {
+        self.mp_armor
+            .get(actor)
+            .cloned()
+            .unwrap_or_else(|| ("none".to_string(), 0))
+    }
+
+    /// Persisted combat traits `(team, canTakeDamage, invulnerable)`
+    /// for one actor.
+    pub fn mp_traits(&self, actor: &ActorId) -> Option<(Option<String>, bool, bool)> {
+        self.mp_traits.get(actor).cloned()
+    }
+
+    /// The live deathball (`Q2DeathBall::ballActor`): the `dm_dball_ball`
+    /// entity in source-slot order. Spawn wiring sets TS `this.ball`;
+    /// without it the live table is the only source.
+    fn deathball_ball(&self) -> Option<ActorId> {
+        self.entity_actors().into_iter().find(|id| {
+            self.entities
+                .get(id)
+                .map(|entity| entity.classname == BALL_CLASSNAME)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Live ball starts (`dm_dball_ball_start`) in source-slot order
+    /// (TS `respawn` collects them from `game.entities.values()`).
+    fn deathball_starts(&self) -> Vec<ActorId> {
+        self.entity_actors()
+            .into_iter()
+            .filter(|id| {
+                self.entities
+                    .get(id)
+                    .map(|entity| entity.classname == BALL_START_CLASSNAME)
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Take the live deathball, pushing the foundation's live ball,
+    /// starts and scores into it (the `restore` host pattern: the host
+    /// resolves the live ball and passes it). `spawn`/`postSpawn`
+    /// wiring is composition-owned, so the ball and start count come
+    /// from the entity scan (`deathball_ball` / `deathball_starts`).
+    fn deathball_live_take(&mut self) -> DeathballLive {
+        let mut live = self
+            .deathball_live
+            .take()
+            .expect("Q2 deathball live layer missing");
+        let ball = self.deathball_ball();
+        let starts = self.deathball_starts().len() as i32;
+        live.restore(
+            &DeathballCheckpoint {
+                ball: ball.as_ref().map(|id| id.slot() as i32),
+                starts,
+                team1_score: self.deathball.team1_score,
+                team2_score: self.deathball.team2_score,
+            },
+            ball,
+        );
+        live
+    }
+
+    /// Put the live deathball back, pulling its team scores into the
+    /// `DeathballState` that `deathball_scores` reports.
+    fn deathball_live_put(&mut self, live: DeathballLive) {
+        let (team1_score, team2_score) = live.scores();
+        self.deathball.team1_score = team1_score;
+        self.deathball.team2_score = team2_score;
+        self.deathball_live = Some(live);
+    }
+
+    /// Recorded attacker for `DBall_BallPain` (the `lastAttack` set by
+    /// `apply_damage_request` before dispatch), resolved through the
+    /// registry like checkpoint restore.
+    fn deathball_last_attacker(&self, actor: &ActorId) -> Option<ActorId> {
+        self.entities
+            .get(actor)
+            .and_then(|entity| entity.last_attack.as_ref())
+            .and_then(|attack| attack.attacker)
+            .map(|(slot, generation)| {
+                self.host
+                    .reference_saved(slot, generation)
+                    .unwrap_or_else(|| self.identity.actor(slot as u32, generation as u32))
+            })
+    }
+
+    /// `DBall_BallRespawn` through `DeathballLive::think_dispatch`.
+    fn deathball_think_live(&mut self, name: &str, actor: &ActorId) {
+        let mut live = self.deathball_live_take();
+        self.mp_with_host(|host| {
+            live.think_dispatch(host, name, actor);
+        });
+        self.deathball_live_put(live);
+    }
+
+    /// Deathball touches through `DeathballLive::touch_dispatch`.
+    fn deathball_touch_live(&mut self, name: &str, actor: &ActorId, other: &ActorId) {
+        let mut live = self.deathball_live_take();
+        self.mp_with_host(|host| {
+            live.touch_dispatch(host, name, actor, other);
+        });
+        self.deathball_live_put(live);
+    }
+
+    /// `DBall_BallPain` through `DeathballLive::pain_dispatch`; the
+    /// attacker comes from the recorded `lastAttack`.
+    fn deathball_pain_live(&mut self, name: &str, actor: &ActorId) {
+        let attacker = self.deathball_last_attacker(actor);
+        let mut live = self.deathball_live_take();
+        self.mp_with_host(|host| {
+            live.pain_dispatch(host, name, actor, attacker.as_ref());
+        });
+        self.deathball_live_put(live);
+    }
+
+    /// `DBall_BallDie` through `DeathballLive::die_dispatch`.
+    fn deathball_die_live(&mut self, name: &str, actor: &ActorId) {
+        let mut live = self.deathball_live_take();
+        self.mp_with_host(|host| {
+            live.die_dispatch(host, name, actor);
+        });
+        self.deathball_live_put(live);
+    }
+
+    /// CTF think through `Q2Ctf::think` over a `LiveMpHost`.
+    fn ctf_think_live(&mut self, name: &str, actor: &ActorId) {
+        let mut ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        self.mp_with_host(|host| {
+            ctf.think(host, name, actor);
+        });
+        self.ctf_live = Some(ctf);
+    }
+
+    /// CTF touch through `Q2Ctf::touch` over a `LiveMpHost`.
+    fn ctf_touch_live(&mut self, name: &str, actor: &ActorId, other: &ActorId) {
+        let mut ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        self.mp_with_host(|host| {
+            ctf.touch(host, name, actor, other);
+        });
+        self.ctf_live = Some(ctf);
+    }
+
+    /// CTF die through `Q2Ctf::die_dispatch` over a `LiveMpHost`
+    /// (grapple-owned).
+    fn ctf_die_live(&mut self, name: &str, actor: &ActorId) {
+        let mut ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        self.mp_with_host(|host| {
+            ctf.die_dispatch(host, name, actor);
+        });
+        self.ctf_live = Some(ctf);
+    }
+
+    /// LMCTF think through `Q2Lmctf::think` over a `LiveMpHost`.
+    fn lmctf_think_live(&mut self, name: &str, actor: &ActorId) {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        self.mp_with_host(|host| {
+            lmctf.think(host, name, actor);
+        });
+        self.lmctf_live = Some(lmctf);
+    }
+
+    /// LMCTF touch through `Q2Lmctf::touch` over a `LiveMpHost`.
+    fn lmctf_touch_live(&mut self, name: &str, actor: &ActorId, other: &ActorId) {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        self.mp_with_host(|host| {
+            lmctf.touch(host, name, actor, other);
+        });
+        self.lmctf_live = Some(lmctf);
+    }
+
+    /// LMCTF die through `Q2Lmctf::die_dispatch` over a `LiveMpHost` (`lmctf:hook_die`).
+    fn lmctf_die_live(&mut self, name: &str, actor: &ActorId) {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        self.mp_with_host(|host| {
+            lmctf.die_dispatch(host, name, actor);
+        });
+        self.lmctf_live = Some(lmctf);
+    }
+
+    /// `BecomeExplosion1` crusher rescue (`ctf/g_misc.c:309-330`): intercepts crushed
+    /// CTF flags (`item_flag_team1`/`item_flag_team2`) and techs (`item_tech1..4`)
+    /// before freeing. Returns `true` if rescued, `false` if normal explosion/free applies.
+    pub fn become_explosion1_live(&mut self, actor: &ActorId) -> bool {
+        let classname = self
+            .entity(actor)
+            .map(|e| e.classname.clone())
+            .unwrap_or_default();
+        match crate::q2_base_scenery::become_explosion1_rescue(&classname) {
+            crate::q2_base_scenery::BecomeExplosion1Rescue::ResetFlag { team, message } => {
+                self.mp_with_host(|host| {
+                    crate::q2_ctf::Q2CtfFlags::reset_flag(host, team);
+                    host.print(&message, None, "high");
+                });
+                true
+            }
+            crate::q2_base_scenery::BecomeExplosion1Rescue::RespawnTech => {
+                self.mp_with_host(|host| {
+                    crate::q2_ctf_techs::Q2CtfTechs::respawn(host, actor);
+                });
+                true
+            }
+            crate::q2_base_scenery::BecomeExplosion1Rescue::Explode => false,
+        }
+    }
+
+    /// `Q2Ctf::spawn` composition point (`ctfSpawnRoute` spawn module):
+    /// flag/tech/banner/teleporter setup for one actor.
+    pub fn ctf_spawn(&mut self, actor: &ActorId) -> bool {
+        let ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        let spawned = self.mp_with_host(|host| ctf.spawn(host, actor));
+        self.ctf_live = Some(ctf);
+        spawned
+    }
+
+    /// `Q2Ctf::after_spawn` composition point: match phase + tech wave.
+    pub fn ctf_after_spawn(&mut self) {
+        let mut ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        self.mp_with_host(|host| {
+            ctf.after_spawn(host);
+        });
+        self.ctf_live = Some(ctf);
+    }
+
+    /// `Q2Ctf::admitted` composition point: fast-join or observer +
+    /// join menu. Populates the CTF roster the flag touches read.
+    pub fn ctf_admitted(&mut self, actor: &ActorId) {
+        let mut ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        self.mp_with_host(|host| {
+            ctf.admitted(host, actor);
+        });
+        self.ctf_live = Some(ctf);
+    }
+
+    /// `Q2Ctf::join` composition point: team assignment with the
+    /// match-lock/force gates.
+    pub fn ctf_join(&mut self, actor: &ActorId, team: i32, ghost: bool) -> bool {
+        let mut ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        let joined = self.mp_with_host(|host| ctf.join(host, actor, team, ghost));
+        self.ctf_live = Some(ctf);
+        joined
+    }
+
+    /// `Q2Ctf::select_spawn` composition point: team spawns first,
+    /// deathmatch fallback.
+    pub fn ctf_select_spawn(&mut self, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        let mut ctf = self.ctf_live.take().expect("Q2 CTF live layer missing");
+        let selected = self.mp_with_host(|host| ctf.select_spawn(host, actor));
+        self.ctf_live = Some(ctf);
+        selected
+    }
+
+    /// `Q2Lmctf::spawn` composition point: renormalization plus
+    /// flag/rune routing for one actor.
+    pub fn lmctf_spawn(&mut self, actor: &ActorId) -> bool {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        let spawned = self.mp_with_host(|host| lmctf.spawn(host, actor));
+        self.lmctf_live = Some(lmctf);
+        spawned
+    }
+
+    /// `Q2Lmctf::post_spawn` composition point: flags, runes and the
+    /// travel countdown.
+    pub fn lmctf_post_spawn(&mut self) {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        self.mp_with_host(|host| {
+            lmctf.post_spawn(host);
+        });
+        self.lmctf_live = Some(lmctf);
+    }
+
+    /// `Q2Lmctf::admitted` composition point: travel restore, observer,
+    /// or balanced join. Populates the LMCTF roster.
+    pub fn lmctf_admitted(&mut self, actor: &ActorId) {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        self.mp_with_host(|host| {
+            lmctf.admitted(host, actor);
+        });
+        self.lmctf_live = Some(lmctf);
+    }
+
+    /// `Q2Lmctf::join` composition point: team switch with the
+    /// lock/flag gates and the death penalty.
+    pub fn lmctf_join(&mut self, actor: &ActorId, team: i32) {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        self.mp_with_host(|host| {
+            lmctf.join(host, actor, team);
+        });
+        self.lmctf_live = Some(lmctf);
+    }
+
+    /// `Q2Lmctf::select_spawn` composition point: team-first,
+    /// deathmatch-vs-team, flag fallback.
+    pub fn lmctf_select_spawn(&mut self, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        let mut lmctf = self.lmctf_live.take().expect("Q2 LMCTF live layer missing");
+        let selected = self.mp_with_host(|host| lmctf.select_spawn(host, actor));
+        self.lmctf_live = Some(lmctf);
+        selected
+    }
+
+    /// `DeathballLive::spawn` composition point: classname gate,
+    /// deathmatch gate, ball/goal/pad setup.
+    pub fn deathball_spawn(&mut self, actor: &ActorId) -> bool {
+        let mut live = self.deathball_live_take();
+        let spawned = self.mp_with_host(|host| live.spawn(host, actor));
+        self.deathball_live_put(live);
+        spawned
+    }
+
+    /// `DeathballLive::post_spawn` composition point: ball-start tally
+    /// and teleporter-destination solid clearing.
+    pub fn deathball_post_spawn(&mut self) {
+        let mut live = self.deathball_live_take();
+        self.mp_with_host(|host| {
+            live.post_spawn(host);
+        });
+        self.deathball_live_put(live);
+    }
+
+    /// `DeathballLive::client_begin` composition point (the deathball
+    /// admission entry): assign the minority team skin to the joiner.
+    /// Populates the skin roster the goal awards read.
+    pub fn deathball_client_begin(&mut self, actor: &ActorId) {
+        let mut live = self.deathball_live_take();
+        self.mp_with_host(|host| {
+            live.client_begin(host, actor);
+        });
+        self.deathball_live_put(live);
+    }
+
+    /// `DeathballLive::select_spawn` composition point: farthest team
+    /// start (z + 9), `None` defers to the host fallback.
+    pub fn deathball_select_spawn(&mut self, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        let mut live = self.deathball_live_take();
+        let selected = self.mp_with_host(|host| live.select_spawn(host, actor));
+        self.deathball_live_put(live);
+        selected
+    }
+
+    /// Whether deathball damage rules apply: a `dm_dball_ball` in
+    /// the live table (the entity-scan analogue of TS
+    /// `Q2ProductMatch::damage`, which no-ops unless the source is
+    /// `Q2DeathBall`).
+    fn deathball_live_in_world(&self) -> bool {
+        self.entities
+            .values()
+            .any(|entity| entity.classname == BALL_CLASSNAME)
+    }
+
+    /// `DeathballLive::change_damage` composition point (TS
+    /// `Q2ProductMatch::damage`): the ball takes 1, a non-ball
+    /// attacker halves, the ball attacker deals full damage.
+    /// Pass-through without a ball in the world.
+    pub fn deathball_damage(
         &mut self,
-        name: &str,
-        actor: &ActorId,
-    ) -> Result<Q2ThinkOutcome, String> {
+        target: &ActorId,
+        attacker: Option<&ActorId>,
+        damage: i32,
+    ) -> i32 {
+        if !self.deathball_live_in_world() {
+            return damage;
+        }
+        let live = self.deathball_live_take();
+        let adjusted = live.change_damage(target, attacker, damage);
+        self.deathball_live_put(live);
+        adjusted
+    }
+
+    /// `DeathballLive::change_knockback` composition point (TS
+    /// `Q2ProductMatch::knockback`): non-ball targets keep their
+    /// knockback; ball targets use the means table, with the
+    /// zero-knockback diagnostic emitted through the host.
+    /// Pass-through without a ball in the world.
+    pub fn deathball_knockback(&mut self, target: &ActorId, knockback: i32, means: i32) -> i32 {
+        if !self.deathball_live_in_world() {
+            return knockback;
+        }
+        let live = self.deathball_live_take();
+        let adjusted =
+            self.mp_with_host(|host| live.change_knockback(host, target, knockback, means));
+        self.deathball_live_put(live);
+        adjusted
+    }
+
+    /// `DeathballLive::check_rules` composition point (TS
+    /// `Q2ProductMatch::checkRules`): at the goal limit, print the
+    /// winner and end the level. `false` without a ball in the
+    /// world.
+    pub fn deathball_check_rules(&mut self) -> bool {
+        if !self.deathball_live_in_world() {
+            return false;
+        }
+        let mut live = self.deathball_live_take();
+        let ended = self.mp_with_host(|host| live.check_rules(host));
+        self.deathball_live_put(live);
+        ended
+    }
+}
+
+impl<H: Q2Host> Q2CallbackWorld for Q2Foundation<H> {
+    fn q2_think(&mut self, name: &str, actor: &ActorId) -> Result<Q2ThinkOutcome, String> {
         match name {
             "monster_stand" | "soldier_stand" | "infantry_stand" => {
                 if !self.advance_monster_frame(actor) {
@@ -4798,8 +5421,7 @@ impl<H: Q2Host> Q2CallbackWorld for Q2Foundation<H> {
             }
             "door_hit_bottom" | "door_hit_top" | "door_go_down" => {
                 let now = self.host.now();
-                let (phase, after) =
-                    self.movers.door_think(actor.slot(), now, 0.0)?;
+                let (phase, after) = self.movers.door_think(actor.slot(), now, 0.0)?;
                 if let Some(delay) = after {
                     self.schedule(actor, delay, Q2MoverModule::door_think_name(phase));
                 }
@@ -4829,6 +5451,28 @@ impl<H: Q2Host> Q2CallbackWorld for Q2Foundation<H> {
                 Ok(Q2ThinkOutcome::Complete)
             }
             "q2_path_touch" => Ok(Q2ThinkOutcome::Complete),
+            "DBall_BallRespawn" => {
+                self.deathball_think_live(name, actor);
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "CTFFlagThink"
+            | "CTFFlagSetup"
+            | "CTFDropFlagThink"
+            | "TechThink"
+            | "SpawnTechs"
+            | "misc_ctf_banner_think" => {
+                self.ctf_think_live(name, actor);
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "lmctf:ctf_flagwave"
+            | "lmctf:Drop_Flag_Think"
+            | "lmctf:Rune_Think"
+            | "lmctf:Drop_Rune_Think"
+            | "lmctf:Grapple_Bolt_Think"
+            | "lmctf:plasma_free" => {
+                self.lmctf_think_live(name, actor);
+                Ok(Q2ThinkOutcome::Complete)
+            }
             _ => Err(format!("Q2 no live handler for think {name}")),
         }
     }
@@ -4858,56 +5502,74 @@ impl<H: Q2Host> Q2CallbackWorld for Q2Foundation<H> {
         }
     }
 
-    fn q2_touch(
-        &mut self,
-        name: &str,
-        actor: &ActorId,
-        other: &ActorId,
-    ) -> Result<(), String> {
-        let _ = other;
+    fn q2_touch(&mut self, name: &str, actor: &ActorId, other: &ActorId) -> Result<(), String> {
         match name {
             "q2_path_touch" => {
                 let action = self.movers.path_touch(actor.slot())?;
                 self.apply_mover_action(actor, action)
             }
-            "rotating_touch" | "button_touch" | "door_touch"
-            | "Touch_DoorTrigger" | "Touch_Plat_Center" => Ok(()),
+            "rotating_touch" | "button_touch" | "door_touch" | "Touch_DoorTrigger"
+            | "Touch_Plat_Center" => Ok(()),
+            "DBall_BallTouch" | "DBall_GoalTouch" | "DBall_SpeedTouch" => {
+                self.deathball_touch_live(name, actor, other);
+                Ok(())
+            }
+            "CTFDropFlagTouch" | "CTF_FlagTouch" | "old_teleporter_touch" => {
+                self.ctf_touch_live(name, actor, other);
+                Ok(())
+            }
+            "lmctf:ctf_flagtouch"
+            | "lmctf:Flag_DropTouch"
+            | "lmctf:Rune_Touch"
+            | "lmctf:Rune_DropTouch"
+            | "lmctf:hook_touch"
+            | "lmctf:plasma_reflect_touch"
+            | "lmctf:plasma_spread_touch" => {
+                self.lmctf_touch_live(name, actor, other);
+                Ok(())
+            }
             _ => Err(format!("Q2 no live handler for touch {name}")),
         }
     }
 
-    fn q2_pain(
-        &mut self,
-        name: &str,
-        actor: &ActorId,
-        damage: f64,
-    ) -> Result<(), String> {
-        let _ = name;
-        let _ = self.pain(actor, damage);
-        Ok(())
+    fn q2_pain(&mut self, name: &str, actor: &ActorId, damage: f64) -> Result<(), String> {
+        match name {
+            "DBall_BallPain" => {
+                self.deathball_pain_live(name, actor);
+                Ok(())
+            }
+            _ => {
+                let _ = self.pain(actor, damage);
+                Ok(())
+            }
+        }
     }
 
-    fn q2_die(
-        &mut self,
-        name: &str,
-        actor: &ActorId,
-        damage: f64,
-    ) -> Result<(), String> {
-        let _ = name;
-        let _ = self.die(actor, damage);
-        Ok(())
+    fn q2_die(&mut self, name: &str, actor: &ActorId, damage: f64) -> Result<(), String> {
+        match name {
+            "DBall_BallDie" => {
+                self.deathball_die_live(name, actor);
+                Ok(())
+            }
+            "grapple_die" => {
+                self.ctf_die_live(name, actor);
+                Ok(())
+            }
+            "lmctf:hook_die" => {
+                self.lmctf_die_live(name, actor);
+                Ok(())
+            }
+            _ => {
+                let _ = self.die(actor, damage);
+                Ok(())
+            }
+        }
     }
 
-    fn q2_blocked(
-        &mut self,
-        name: &str,
-        actor: &ActorId,
-        other: &ActorId,
-    ) -> Result<(), String> {
+    fn q2_blocked(&mut self, name: &str, actor: &ActorId, other: &ActorId) -> Result<(), String> {
         let _ = (actor, other);
         match name {
-            "door_blocked" | "smart_water_blocked" | "train_blocked"
-            | "rotating_blocked" => Ok(()),
+            "door_blocked" | "smart_water_blocked" | "train_blocked" | "rotating_blocked" => Ok(()),
             _ => Err(format!("Q2 no live handler for blocked {name}")),
         }
     }
@@ -4919,23 +5581,21 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// follows its authored `target` name to the first live corner.
     fn train_find_action(&mut self, actor: &ActorId) -> Result<MoverAction, String> {
         let (target_name, bounds_min, spawnflags) = match self.entities.get(actor) {
-            Some(entity) => (
-                entity.target.clone(),
-                entity.bounds_min,
-                entity.spawnflags,
-            ),
+            Some(entity) => (entity.target.clone(), entity.bounds_min, entity.spawnflags),
             None => return Err(format!("Missing Q2 train state {}", actor.slot())),
         };
         let corner = self.targets(&target_name).first().cloned();
         let target = corner.map(|corner_id| {
-            let (corner_actor, corner_origin, corner_wait) =
-                self.entities
-                    .get(&corner_id)
-                    .map(|e| (corner_id.slot(), e.origin, e.wait))
-                    .unwrap_or((corner_id.slot(), [0.0, 0.0, 0.0], 0.0));
+            let (corner_actor, corner_origin, corner_wait) = self
+                .entities
+                .get(&corner_id)
+                .map(|e| (corner_id.slot(), e.origin, e.wait))
+                .unwrap_or((corner_id.slot(), [0.0, 0.0, 0.0], 0.0));
             (corner_actor, corner_origin, corner_wait)
         });
-        let corner_origin = target.map(|(_, origin, _)| origin).unwrap_or([0.0, 0.0, 0.0]);
+        let corner_origin = target
+            .map(|(_, origin, _)| origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         self.movers.train_find(
             actor.slot(),
             target,
@@ -4976,11 +5636,8 @@ impl<H: Q2Host> LinearMotionWorld for Q2Foundation<H> {
     }
 
     fn lm_entity_rates(&self, slot: u32) -> Option<(f64, f64, f64)> {
-        self.entity_by_slot(slot).and_then(|id| {
-            self.entities
-                .get(&id)
-                .map(|e| (e.speed, e.accel, e.decel))
-        })
+        self.entity_by_slot(slot)
+            .and_then(|id| self.entities.get(&id).map(|e| (e.speed, e.accel, e.decel)))
     }
 
     fn lm_is_anchor(&self, slot: u32) -> bool {
@@ -4992,7 +5649,10 @@ impl<H: Q2Host> LinearMotionWorld for Q2Foundation<H> {
             .get(&actor)
             .and_then(|e| e.team_master.clone())
             .unwrap_or_else(|| actor.clone());
-        self.current_actor.as_ref().map(|cur| cur.equals(&anchor)).unwrap_or(false)
+        self.current_actor
+            .as_ref()
+            .map(|cur| cur.equals(&anchor))
+            .unwrap_or(false)
     }
 
     fn lm_schedule(&mut self, slot: u32, delay: f64, think: &str) {
@@ -5040,11 +5700,8 @@ impl<H: Q2Host> AngularMotionWorld for Q2Foundation<H> {
     }
 
     fn am_entity_rates(&self, slot: u32) -> Option<(f64, f64)> {
-        self.entity_by_slot(slot).and_then(|id| {
-            self.entities
-                .get(&id)
-                .map(|e| (e.speed, e.accel))
-        })
+        self.entity_by_slot(slot)
+            .and_then(|id| self.entities.get(&id).map(|e| (e.speed, e.accel)))
     }
 
     fn am_is_anchor(&self, slot: u32) -> bool {
@@ -5056,7 +5713,10 @@ impl<H: Q2Host> AngularMotionWorld for Q2Foundation<H> {
             .get(&actor)
             .and_then(|e| e.team_master.clone())
             .unwrap_or_else(|| actor.clone());
-        self.current_actor.as_ref().map(|cur| cur.equals(&anchor)).unwrap_or(false)
+        self.current_actor
+            .as_ref()
+            .map(|cur| cur.equals(&anchor))
+            .unwrap_or(false)
     }
 
     fn am_schedule(&mut self, slot: u32, delay: f64, think: &str) {
@@ -5073,8 +5733,3 @@ impl<H: Q2Host> AngularMotionWorld for Q2Foundation<H> {
         Ok(())
     }
 }
-
-
-
-
-

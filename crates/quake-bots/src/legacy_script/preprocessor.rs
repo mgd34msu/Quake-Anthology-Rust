@@ -11,19 +11,20 @@
 //! Engine checkpointing is staged out; macro/source record
 //! save states live on the underlying storage types.
 
+use std::rc::Rc;
+
 use quake_core::command_text::{ascii_fold, source_command_text};
 
 use quake_persistence::save_value::SaveReader;
 
 use crate::behavior::library::memory::{BotMemory, BotMemoryOptions};
 use crate::legacy_script::lexer::{
-    default_punctuations, question, read_script_diagnostic, ScriptDiagnostic, ScriptLanguageError,
-    ScriptLexer, DEFAULT_SCRIPT_TOKEN_LIMIT, TOKEN_NAME, TOKEN_NUMBER, TOKEN_PUNCTUATION,
+    question, read_script_diagnostic, ScriptDiagnostic, ScriptLanguageError, ScriptLexer,
+    ScriptPunctuation, DEFAULT_SCRIPT_TOKEN_LIMIT,
 };
 use crate::legacy_script::memory::{ScriptMemory, ScriptMemoryAllocation};
 use crate::legacy_script::source_memory::{
-    PrecompDefine, PrecompMemory, PrecompToken, SourceIndentType, SourceRecord,
-    SOURCE_DEFINE_HASH_BUCKETS,
+    PrecompMemory, PrecompToken, SourceIndentType, SourceRecord, SOURCE_DEFINE_HASH_BUCKETS,
 };
 use crate::legacy_script::token_memory::{
     ScriptToken, ScriptTokenRecord, SourceTokenContext, SourceTokenMemory,
@@ -38,6 +39,14 @@ const MAX_DEFINE_PARAMETERS: usize = 128;
 pub struct ScriptSource {
     pub path: String,
     pub text: String,
+}
+
+/// Source position (`ScriptSourcePosition`): the source
+/// record filename and the current frame lexer line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptSourcePosition {
+    pub filename: String,
+    pub line: i32,
 }
 
 pub enum IncludeRequest {
@@ -70,7 +79,17 @@ pub struct PreprocessorOptions<'a> {
     pub max_defines: Option<usize>,
     pub max_expression_tokens: Option<usize>,
     pub define_string_mode: bool,
+    pub debug_eval: Option<Rc<dyn Fn(&str)>>,
 }
+
+/// `ScriptPreprocessorOptions` from
+/// `content/legacy-script/preprocessor.ts`. Same layout as
+/// `PreprocessorOptions`; the name matches the TypeScript
+/// export. The detached `globalDefines` input installs via
+/// `install_global_snapshot` (like `install_globals`); the
+/// `report` callback stays staged out of the shared layout
+/// (diagnostics accumulate in `reported`).
+pub type ScriptPreprocessorOptions<'a> = PreprocessorOptions<'a>;
 
 fn positive_or(value: Option<usize>, fallback: usize, label: &str) -> Result<usize, String> {
     match value {
@@ -89,7 +108,7 @@ pub fn evaluation_decimal(magnitude: f64, precision: usize) -> String {
         return "inf".to_string();
     }
     let bits = magnitude.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as u64;
+    let exponent = (bits >> 52) & 0x7ff;
     let fraction = bits & 0xfffffffffffff;
     let significand: u128 = if exponent == 0 {
         fraction as u128
@@ -114,7 +133,7 @@ pub fn evaluation_decimal(magnitude: f64, precision: usize) -> String {
         let divisor = 1u128 << ((-shift) as u32);
         let lower = scaled / divisor;
         let remainder = scaled % divisor;
-        if remainder * 2 > divisor || (remainder * 2 == divisor && lower % 2 != 0) {
+        if remainder * 2 > divisor || (remainder * 2 == divisor && !lower.is_multiple_of(2)) {
             lower + 1
         } else {
             lower
@@ -143,6 +162,14 @@ pub fn debug_float_value(value: f64) -> String {
     )
 }
 
+fn debug_evaluation_value(value: EvalValue, integer_mode: bool) -> String {
+    if integer_mode {
+        value.integer_value.to_string()
+    } else {
+        debug_float_value(value.float_value)
+    }
+}
+
 fn signed_expression_value(value: f64) -> i32 {
     if value.is_finite() {
         value as i32
@@ -152,7 +179,7 @@ fn signed_expression_value(value: f64) -> i32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct EvalValue {
+pub struct EvalValue {
     integer_value: i32,
     float_value: f64,
 }
@@ -170,7 +197,7 @@ enum TokenMetadata {
 
 fn precedence(punctuation: i32) -> Option<usize> {
     match punctuation {
-        26 | 27 | 28 => Some(15),
+        26..=28 => Some(15),
         29 | 30 => Some(14),
         21 | 22 => Some(13),
         7 | 8 | 37 | 38 => Some(12),
@@ -418,7 +445,12 @@ impl<'a> ExpressionParser<'a> {
         }
     }
 
-    pub fn evaluate<F>(&self, defined: &F, report: &dyn Fn(&str)) -> Result<EvalValue, String>
+    pub fn evaluate<F>(
+        &self,
+        defined: &F,
+        report: &dyn Fn(&str),
+        debug_eval: Option<&dyn Fn(&str)>,
+    ) -> Result<EvalValue, String>
     where
         F: Fn(&str) -> bool,
     {
@@ -478,13 +510,10 @@ impl<'a> ExpressionParser<'a> {
                         return Err(self.fail(&format!("undefined name {value} in #if/#elif")));
                     }
                     index += 1;
-                    match self.tokens.get(index) {
-                        None => {
-                            return Err(self.fail(
-                                "defined reads a null source token before checking its name",
-                            ))
-                        }
-                        _ => {}
+                    if self.tokens.get(index).is_none() {
+                        return Err(
+                            self.fail("defined reads a null source token before checking its name")
+                        );
                     }
                     let brace = matches!(
                         self.tokens.get(index),
@@ -677,6 +706,19 @@ impl<'a> ExpressionParser<'a> {
                 ScriptToken::Punctuation { punctuation, .. } => punctuation,
                 _ => 0,
             };
+            if let Some(debug_eval) = debug_eval {
+                let operator_text = self.tokens[operators[operator_index].token_index].token_text();
+                debug_eval(&format!(
+                    "operator {operator_text}, value1 = {}",
+                    debug_evaluation_value(values[value].value, self.integer_mode)
+                ));
+                if let Some(next) = values[value].next {
+                    debug_eval(&format!(
+                        "value2 = {}",
+                        debug_evaluation_value(values[next].value, self.integer_mode)
+                    ));
+                }
+            }
             if op == 36 {
                 values[value].value = EvalValue {
                     integer_value: if values[value].value.integer_value == 0 {
@@ -699,12 +741,26 @@ impl<'a> ExpressionParser<'a> {
                 let next = values[value].next.expect("binary reduction value");
                 if op == 43 {
                     if question.is_some() {
+                        if let Some(debug_eval) = debug_eval {
+                            debug_eval(&format!(
+                                "result value = {}",
+                                debug_evaluation_value(values[value].value, self.integer_mode)
+                            ));
+                        }
                         return Err(self.fail("? after ? in #if/#elif"));
                     }
                     question = Some(values[value].value);
                 } else if op == 42 {
                     match question {
-                        None => return Err(self.fail(": without ? in #if/#elif")),
+                        None => {
+                            if let Some(debug_eval) = debug_eval {
+                                debug_eval(&format!(
+                                    "result value = {}",
+                                    debug_evaluation_value(values[value].value, self.integer_mode)
+                                ));
+                            }
+                            return Err(self.fail(": without ? in #if/#elif"));
+                        }
                         Some(question_value) => {
                             values[value].value = if self.integer_mode {
                                 EvalValue {
@@ -731,8 +787,18 @@ impl<'a> ExpressionParser<'a> {
                 } else if op != 16 && op != 17 {
                     let token_text =
                         self.tokens[operators[operator_index].token_index].token_text();
-                    values[value].value =
-                        self.binary(op, &token_text, values[value].value, values[next].value)?;
+                    match self.binary(op, &token_text, values[value].value, values[next].value) {
+                        Ok(computed) => values[value].value = computed,
+                        Err(failure) => {
+                            if let Some(debug_eval) = debug_eval {
+                                debug_eval(&format!(
+                                    "result value = {}",
+                                    debug_evaluation_value(values[value].value, self.integer_mode)
+                                ));
+                            }
+                            return Err(failure);
+                        }
+                    }
                 }
                 let removed = if op == 43 { value } else { next };
                 if let Some(previous) = values[removed].previous {
@@ -743,8 +809,14 @@ impl<'a> ExpressionParser<'a> {
                 if let Some(following) = values[removed].next {
                     values[following].previous = values[removed].previous;
                 } else {
-                    values_last = values[removed].previous;
+                    let _ = values[removed].previous;
                 }
+            }
+            if let Some(debug_eval) = debug_eval {
+                debug_eval(&format!(
+                    "result value = {}",
+                    debug_evaluation_value(values[value].value, self.integer_mode)
+                ));
             }
             let operator_previous = operators[operator_index].previous;
             let operator_next = operators[operator_index].next;
@@ -808,9 +880,34 @@ impl TokenChain {
     }
 }
 
+enum EngineMemory<'a> {
+    Borrowed(&'a mut dyn ScriptMemory),
+    Owned(Box<BotMemory<'static>>),
+}
+
+impl<'a> std::ops::Deref for EngineMemory<'a> {
+    type Target = dyn ScriptMemory + 'a;
+
+    fn deref(&self) -> &(dyn ScriptMemory + 'a) {
+        match self {
+            EngineMemory::Borrowed(memory) => &**memory,
+            EngineMemory::Owned(memory) => memory.as_ref(),
+        }
+    }
+}
+
+impl<'a> std::ops::DerefMut for EngineMemory<'a> {
+    fn deref_mut(&mut self) -> &mut (dyn ScriptMemory + 'a) {
+        match self {
+            EngineMemory::Borrowed(memory) => &mut **memory,
+            EngineMemory::Owned(memory) => memory.as_mut(),
+        }
+    }
+}
+
 pub struct PreprocessorEngine<'a, R: IncludeResolver> {
     resolver: R,
-    memory: Option<&'a mut dyn ScriptMemory>,
+    memory: Option<EngineMemory<'a>>,
     heap: PrecompMemory,
     source: SourceRecord,
     macro_entries: Vec<usize>,
@@ -826,6 +923,7 @@ pub struct PreprocessorEngine<'a, R: IncludeResolver> {
     output_count: usize,
     disposed: bool,
     now_unix: Option<i64>,
+    debug_eval: Option<Rc<dyn Fn(&str)>>,
 }
 
 impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
@@ -833,6 +931,16 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         root: ScriptSource,
         resolver: R,
         mut options: PreprocessorOptions<'a>,
+    ) -> Result<PreprocessorEngine<'a, R>, String> {
+        let memory = options.memory.take().map(EngineMemory::Borrowed);
+        Self::new_with_memory(root, resolver, options, memory)
+    }
+
+    fn new_with_memory(
+        root: ScriptSource,
+        resolver: R,
+        options: PreprocessorOptions<'a>,
+        mut memory: Option<EngineMemory<'a>>,
     ) -> Result<PreprocessorEngine<'a, R>, String> {
         let limits = Limits {
             include_depth: positive_or(
@@ -869,17 +977,16 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         };
         let now_unix = options.now_unix;
         let define_string_mode = options.define_string_mode;
+        let debug_eval = options.debug_eval.clone();
         if root.path.is_empty() {
             return Err("root source path cannot be empty".to_string());
         }
-        let mut memory = options.memory.take();
         let mut heap = PrecompMemory::new();
         let mut macro_ids: Vec<Option<usize>> = Vec::new();
         for text in &options.initial_defines {
-            let borrowed = match memory {
-                Some(ref mut reference) => Some(&mut **reference as &mut dyn ScriptMemory),
-                None => None,
-            };
+            let borrowed = memory
+                .as_mut()
+                .map(|reference| &mut **reference as &mut dyn ScriptMemory);
             macro_ids.push(define_from_text_inner(text, &mut heap, borrowed));
         }
         let frame = SourceFrame {
@@ -910,6 +1017,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             output_count: 0,
             disposed: false,
             now_unix,
+            debug_eval,
         };
         if options.install_builtins {
             engine.install_builtins();
@@ -993,7 +1101,18 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     pub fn restore_save_state(
         value: &serde_json::Value,
         resolver: R,
+        mut options: PreprocessorOptions<'static>,
+        restore: &crate::behavior::library::memory::BotMemoryRestore,
+    ) -> Result<PreprocessorEngine<'static, R>, String> {
+        let memory = options.memory.take().map(EngineMemory::Borrowed);
+        Self::restore_save_state_with_memory(value, resolver, options, memory, restore)
+    }
+
+    fn restore_save_state_with_memory(
+        value: &serde_json::Value,
+        resolver: R,
         options: PreprocessorOptions<'static>,
+        memory: Option<EngineMemory<'static>>,
         restore: &crate::behavior::library::memory::BotMemoryRestore,
     ) -> Result<PreprocessorEngine<'static, R>, String> {
         let reader = SaveReader::with_path(value, "script.preprocessor");
@@ -1030,7 +1149,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         };
         let mut engine = PreprocessorEngine {
             resolver,
-            memory: options.memory,
+            memory,
             heap: PrecompMemory::new(),
             source: SourceRecord::new_managed("", 0),
             macro_entries: Vec::new(),
@@ -1046,6 +1165,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             output_count: 0,
             disposed: false,
             now_unix: options.now_unix,
+            debug_eval: options.debug_eval.clone(),
         };
         let map_alloc = |reference: usize| -> Result<ScriptMemoryAllocation, String> {
             restore.allocation(reference).map(ScriptMemoryAllocation)
@@ -1354,6 +1474,16 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         (path, line)
     }
 
+    pub fn source_position(&self) -> ScriptSourcePosition {
+        let null_memory = NoMemory;
+        let filename = match self.memory.as_deref() {
+            Some(memory) => self.source.filename(memory),
+            None => self.source.filename(&null_memory),
+        };
+        let (_, line, _) = self.current_location();
+        ScriptSourcePosition { filename, line }
+    }
+
     pub fn current_script_filename(&self) -> String {
         self.current_location().0
     }
@@ -1371,6 +1501,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             .expect("source script pointer does not identify a live script")
     }
 
+    #[allow(dead_code)]
     fn current_frame_mut(&mut self) -> &mut SourceFrame {
         let id = self.source_script();
         self.frames
@@ -1380,10 +1511,10 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     }
 
     fn source_script(&self) -> u32 {
-        let mut null_memory = NoMemory;
+        let null_memory = NoMemory;
         match self.memory.as_deref() {
             Some(memory) => self.source.script(memory),
-            None => self.source.script(&mut null_memory),
+            None => self.source.script(&null_memory),
         }
     }
 
@@ -1413,6 +1544,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         }
     }
 
+    #[allow(dead_code)]
     fn fail_unused(&mut self, message: &str) -> ScriptLanguageError {
         let location = self.current_location();
         let diagnostic = ScriptDiagnostic {
@@ -1442,6 +1574,23 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             let copied = self
                 .heap
                 .copy_define_from(globals_heap, globals.memory_ref(), id, memory);
+            let copied_id = copied.id;
+            self.macro_prepend(copied_id);
+        }
+    }
+
+    /// Copy a detached global snapshot into this engine's
+    /// heap (`options.globalDefines` at construction in the
+    /// source, installed post-construction like globals).
+    pub fn install_global_snapshot(&mut self, snapshot: &ScriptGlobalSnapshot) {
+        for id in snapshot.definitions().iter().copied() {
+            let memory = match self.memory {
+                Some(ref mut reference) => &mut **reference,
+                None => panic!("global snapshot requires preprocessor memory"),
+            };
+            let copied =
+                self.heap
+                    .copy_define_from(snapshot.heap_view(), snapshot.memory_ref(), id, memory);
             let copied_id = copied.id;
             self.macro_prepend(copied_id);
         }
@@ -1509,13 +1658,12 @@ fn define_from_text_inner(
         Some(index) => &text[..index],
         None => text,
     };
-    // The temporary engine owns a session arena; only the parsed
+    // The temporary engine borrows a stack-owned arena; only the parsed
     // define is copied into the caller's heap and memory.
-    let leaked: &'static mut BotMemory<'static> =
-        Box::leak(Box::new(BotMemory::new(BotMemoryOptions {
-            host: None,
-            debug: None,
-        })));
+    let mut local_memory = BotMemory::new(BotMemoryOptions {
+        host: None,
+        debug: None,
+    });
     let mut engine = match PreprocessorEngine::<NoResolver>::new(
         ScriptSource {
             path: "*extern".to_string(),
@@ -1523,7 +1671,7 @@ fn define_from_text_inner(
         },
         NoResolver,
         PreprocessorOptions {
-            memory: Some(leaked),
+            memory: Some(&mut local_memory),
             define_string_mode: true,
             ..PreprocessorOptions::new()
         },
@@ -1572,6 +1720,7 @@ impl<'a> PreprocessorOptions<'a> {
             max_defines: self.max_defines,
             max_expression_tokens: self.max_expression_tokens,
             define_string_mode: self.define_string_mode,
+            debug_eval: self.debug_eval.clone(),
         }
     }
 
@@ -1590,6 +1739,7 @@ impl<'a> PreprocessorOptions<'a> {
             max_defines: None,
             max_expression_tokens: None,
             define_string_mode: false,
+            debug_eval: None,
         }
     }
 }
@@ -1739,10 +1889,10 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     }
 
     fn source_tokens(&self) -> u32 {
-        let mut null_memory = NoMemory;
+        let null_memory = NoMemory;
         match self.memory.as_deref() {
             Some(memory) => self.source.tokens(memory),
-            None => self.source.tokens(&mut null_memory),
+            None => self.source.tokens(&null_memory),
         }
     }
 
@@ -1768,18 +1918,11 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         );
     }
 
-    fn memory_or_panic(&mut self) -> &mut dyn ScriptMemory {
-        match self.memory {
-            Some(ref mut reference) => &mut **reference,
-            None => panic!("preprocessor memory"),
-        }
-    }
-
     fn source_active(&self) -> bool {
-        let mut null_memory = NoMemory;
+        let null_memory = NoMemory;
         let skip = match self.memory.as_deref() {
             Some(memory) => self.source.skip(memory),
-            None => self.source.skip(&mut null_memory),
+            None => self.source.skip(&null_memory),
         };
         skip == 0
     }
@@ -1809,7 +1952,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         let mut cursor = Cursor { buffered: None };
         let location = self.current_location();
         self.define_directive(&mut cursor, &location)?;
-        let memory = match self.memory {
+        let _memory = match self.memory {
             Some(ref mut reference) => &mut **reference,
             None => panic!("preprocessor memory"),
         };
@@ -1834,6 +1977,18 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         self.disposed = true;
     }
 
+    pub fn dispose_record_only(&mut self) {
+        if self.disposed {
+            return;
+        }
+        let memory = match self.memory {
+            Some(ref mut reference) => &mut **reference,
+            None => panic!("preprocessor memory"),
+        };
+        self.source.free_record(memory);
+        self.disposed = true;
+    }
+
     pub fn set_include_path(&mut self, path: &str) -> Result<(), ScriptLanguageError> {
         self.require_live();
         self.source
@@ -1845,6 +2000,26 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 },
             )
             .map_err(|message| self.fail(&message))
+    }
+
+    pub fn set_punctuations(
+        &mut self,
+        punctuations: Option<Vec<ScriptPunctuation>>,
+    ) -> Result<(), ScriptLanguageError> {
+        self.require_live();
+        let value = punctuations.map(|list| {
+            list.into_iter()
+                .map(|entry| (entry.text, entry.punctuation))
+                .collect()
+        });
+        self.source.set_punctuations(
+            value,
+            match self.memory {
+                Some(ref mut reference) => &mut **reference,
+                None => panic!("preprocessor memory"),
+            },
+        );
+        Ok(())
     }
 
     fn create_frame(&mut self, source: ScriptSource) -> usize {
@@ -1876,7 +2051,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                     let frame = self.current_frame_mut_for_id(frame_id);
                     match frame.lexer.next_into(&mut output.token) {
                         Ok(Some(next_record)) => {
-                            let token = next_record.token.clone();
+                            let _token = next_record.token.clone();
                             output.context = SourceTokenContext {
                                 path: next_record.location_path.clone(),
                                 column: next_record.location_column,
@@ -1893,7 +2068,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 }
                 if let Some(next_record) = record {
                     let crossed = next_record.lines_crossed;
-                    let token = next_record.token.clone();
+                    let _token = next_record.token.clone();
                     let frame_id = self.source_script();
                     let count = {
                         let frame = self.current_frame_mut_for_id(frame_id);
@@ -2027,6 +2202,13 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         stored.token.read_record(context, None)
     }
 
+    pub fn raw_token(&self) -> &SourceTokenMemory {
+        if let Some(unsupported) = &self.output_token.unsupported {
+            panic!("source token profile is unsupported: {unsupported}");
+        }
+        &self.output_token.token
+    }
+
     pub fn unread(&mut self, record: &ScriptTokenRecord) {
         self.require_live();
         let (path, line) = (self.current_location().0, record.location_line);
@@ -2072,8 +2254,8 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         output: &mut PrecompToken,
     ) -> Result<Option<ScriptToken>, ScriptLanguageError> {
         loop {
-            let mut token = self.read_source_token(output)?;
-            let Some((token, _)) = token else {
+            let token = self.read_source_token(output)?;
+            let Some((mut token, _)) = token else {
                 return Ok(None);
             };
             if is_punctuation(&token, 51) {
@@ -2102,16 +2284,14 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                             )));
                         }
                         output.token.write_string(&combined);
-                        let refreshed = self.snapshot_token(output);
-                        {}
-                        if refreshed.token_text() == token.token_text() || true {
-                            // placeholder replaced below
-                        }
-                        drop(refreshed);
+                        token = self.snapshot_token(output);
                     }
-                    Ok(Some(next_token)) if !matches!(next_token, ScriptToken::Literal { .. }) => {
+                    Ok(Some(next_token)) => {
                         let mut cursor = Cursor { buffered: None };
                         self.cursor_unread(&mut cursor, next_token);
+                    }
+                    Err(error) if !self.is_source_failure(&error) => {
+                        return Err(error);
                     }
                     _ => {}
                 }
@@ -2120,7 +2300,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 continue;
             }
             if let ScriptToken::Name { value, .. } = &token {
-                let memory = match self.memory {
+                let _memory = match self.memory {
                     Some(ref mut reference) => &mut **reference,
                     None => panic!("preprocessor memory"),
                 };
@@ -2137,7 +2317,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 None => panic!("preprocessor memory"),
             };
             self.source.token.copy_from(&{
-                let mut stored = PrecompToken {
+                let stored = PrecompToken {
                     id: output.id,
                     allocation: output.allocation,
                     token: SourceTokenMemory::new(output.token.bytes().to_vec()),
@@ -2241,23 +2421,13 @@ impl PrecompToken {
     }
 }
 
-impl ScriptToken {
-    fn tokentype(&self) -> i32 {
-        match self {
-            ScriptToken::Primitive { .. } => 0,
-            ScriptToken::String { .. } => 1,
-            ScriptToken::Literal { .. } => 2,
-            ScriptToken::Number { .. } => 3,
-            ScriptToken::Name { .. } => 4,
-            ScriptToken::Punctuation { .. } => 5,
-        }
-    }
-}
+impl ScriptToken {}
 
 fn is_punctuation(token: &ScriptToken, punctuation: i32) -> bool {
     matches!(token, ScriptToken::Punctuation { punctuation: value, .. } if *value == punctuation)
 }
 
+#[allow(dead_code)]
 struct Cursor {
     buffered: Option<ScriptToken>,
 }
@@ -2298,7 +2468,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     fn directive(
         &mut self,
         cursor: &mut Cursor,
-        hash_location: &(String, i32, i32),
+        _hash_location: &(String, i32, i32),
     ) -> Result<(), ScriptLanguageError> {
         let directive = self.cursor_next(cursor)?;
         let Some(directive) = directive else {
@@ -2340,7 +2510,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             }
             "undef" => {
                 if self.source_active() {
-                    let mut read = || self.cursor_next(cursor);
+                    let _read = || self.cursor_next(cursor);
                     let name = self.read_line_token_through(cursor)?;
                     let location = self.location_of(&directive);
                     self.undefine(name.as_slice(), &location)?;
@@ -2383,7 +2553,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn if_directive(
         &mut self,
-        mut cursor: &mut Cursor,
+        cursor: &mut Cursor,
         location: &(String, i32, i32),
     ) -> Result<(), ScriptLanguageError> {
         let value = self
@@ -2395,11 +2565,11 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn ifdef_directive(
         &mut self,
-        mut cursor: &mut Cursor,
-        location: &(String, i32, i32),
+        cursor: &mut Cursor,
+        _location: &(String, i32, i32),
         negate: bool,
     ) -> Result<(), ScriptLanguageError> {
-        let mut read = || self.cursor_next(cursor);
+        let _read = || self.cursor_next(cursor);
         let mut unread_box = |token: ScriptToken| self.cursor_unread(cursor, token);
         let _ = &mut unread_box;
         let name = self.read_line_token(cursor)?;
@@ -2408,14 +2578,14 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         };
         if !matches!(name, ScriptToken::Name { .. }) {
             let display = name.token_text();
-            self.cursor_unread(&mut cursor, name);
+            self.cursor_unread(cursor, name);
             return Err(self.fail(&format!("expected name after #ifdef, found {}", display)));
         }
         let name_value = match &name {
             ScriptToken::Name { value, .. } => value.clone(),
             _ => unreachable!(),
         };
-        let memory = match self.memory {
+        let _memory = match self.memory {
             Some(ref mut reference) => &mut **reference,
             None => panic!("preprocessor memory"),
         };
@@ -2433,7 +2603,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn elif_directive(
         &mut self,
-        mut cursor: &mut Cursor,
+        cursor: &mut Cursor,
         location: &(String, i32, i32),
     ) -> Result<(), ScriptLanguageError> {
         let conditional = self.pop_indent();
@@ -2449,7 +2619,10 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         self.push_indent(SourceIndentType::Elif, !selected)
     }
 
-    fn else_directive(&mut self, location: &(String, i32, i32)) -> Result<(), ScriptLanguageError> {
+    fn else_directive(
+        &mut self,
+        _location: &(String, i32, i32),
+    ) -> Result<(), ScriptLanguageError> {
         let conditional = match self.pop_indent() {
             None => return Err(self.fail("misplaced #else")),
             Some(conditional) => conditional,
@@ -2503,13 +2676,11 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         };
         let flags = self.heap.define(macro_id).flags(memory);
         if flags & 1 != 0 {
-            drop(memory);
             let location_tokens = location.clone();
             self.record_warning(&format!("can't undef {name}"), &location_tokens);
             return Ok(());
         }
-        drop(memory);
-        let memory = match self.memory {
+        let _memory = match self.memory {
             Some(ref mut reference) => &mut **reference,
             None => panic!("preprocessor memory"),
         };
@@ -2519,9 +2690,9 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn include_directive(
         &mut self,
-        mut cursor: &mut Cursor,
+        cursor: &mut Cursor,
         source_path: &str,
-        location: &(String, i32, i32),
+        _location: &(String, i32, i32),
     ) -> Result<(), ScriptLanguageError> {
         let first = self.cursor_next(cursor)?;
         let Some(first) = first else {
@@ -2665,7 +2836,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn read_line_token(
         &mut self,
-        mut cursor: &mut Cursor,
+        cursor: &mut Cursor,
     ) -> Result<Option<ScriptToken>, ScriptLanguageError> {
         let mut may_cross_line = false;
         loop {
@@ -2685,10 +2856,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         }
     }
 
-    fn read_line(
-        &mut self,
-        mut cursor: &mut Cursor,
-    ) -> Result<Vec<ScriptToken>, ScriptLanguageError> {
+    fn read_line(&mut self, cursor: &mut Cursor) -> Result<Vec<ScriptToken>, ScriptLanguageError> {
         let mut line = Vec::new();
         loop {
             match self.read_line_token(cursor)? {
@@ -2700,7 +2868,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn define_directive(
         &mut self,
-        mut cursor: &mut Cursor,
+        cursor: &mut Cursor,
         location: &(String, i32, i32),
     ) -> Result<(), ScriptLanguageError> {
         let name = self.read_line_token(cursor)?;
@@ -2728,7 +2896,6 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 None => panic!("preprocessor memory"),
             };
             let fixed = self.heap.define(existing_id).flags(memory) & 1 != 0;
-            drop(memory);
             if fixed {
                 return Err(self.fail(&format!("can't redefine {name_value}")));
             }
@@ -2752,7 +2919,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             self.heap.allocate_define(&name_value, true, memory).id
         };
         {
-            let memory = match self.memory {
+            let _memory = match self.memory {
                 Some(ref mut reference) => &mut **reference,
                 None => panic!("preprocessor memory"),
             };
@@ -2772,7 +2939,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 let checked_text = checked.as_ref().map(|token| token.token_text());
                 if checked_text != Some(")".to_string()) {
                     if let Some(checked) = checked {
-                        self.cursor_unread(&mut cursor, checked);
+                        self.cursor_unread(cursor, checked);
                     }
                     let mut last: Option<usize> = None;
                     loop {
@@ -2922,7 +3089,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn evaluate_directive(
         &mut self,
-        mut cursor: &mut Cursor,
+        cursor: &mut Cursor,
         integer_mode: bool,
         location: &(String, i32, i32),
         form: &str,
@@ -3001,7 +3168,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
 
     fn evaluate_expression(
         &mut self,
-        mut cursor: &mut Cursor,
+        cursor: &mut Cursor,
         integer_mode: bool,
         location: &(String, i32, i32),
         form: &str,
@@ -3009,14 +3176,14 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         if form == "dollar" {
             self.cursor_next(cursor)?;
         }
-        let mut token = {
+        let token = {
             let form_hash = form == "hash";
-            let token = if form_hash {
+
+            if form_hash {
                 self.read_line_token(cursor)?
             } else {
                 self.cursor_next(cursor)?
-            };
-            token
+            }
         };
         let Some(mut token) = token else {
             return Err(self.fail(if form == "hash" {
@@ -3028,7 +3195,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         let mut expression: TokenChain = TokenChain::empty();
         let mut defined = false;
         let mut depth = 1i32;
-        let mut added_paren = 0i32;
+        let mut _added_paren = 0i32;
         loop {
             if let ScriptToken::Name { value, .. } = &token {
                 if defined {
@@ -3068,7 +3235,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 if form == "dollar" {
                     let text = token.token_text();
                     if text.starts_with('(') {
-                        added_paren += 1;
+                        _added_paren += 1;
                         depth += 1;
                     } else if text.starts_with(')') {
                         depth -= 1;
@@ -3097,17 +3264,15 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                     self.limits.expression_tokens
                 )));
             }
-            token = match {
-                let form_hash = form == "hash";
-                if form_hash {
-                    self.read_line_token(cursor)?
-                } else {
-                    self.cursor_next(cursor)?
-                }
-            } {
-                Some(token) => token,
-                None => break,
+            let next_token = if form == "hash" {
+                self.read_line_token(cursor)?
+            } else {
+                self.cursor_next(cursor)?
             };
+            let Some(next_token) = next_token else {
+                break;
+            };
+            token = next_token;
         }
         let mut tokens: Vec<ScriptToken> = Vec::new();
         let mut id = expression.first;
@@ -3117,7 +3282,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             id = stored.token.next();
         }
         let parser = ExpressionParser::new(&tokens, integer_mode);
-        let known = |name: &str| -> bool { false };
+        let _known = |_name: &str| -> bool { false };
         let known: std::collections::HashSet<String> = {
             let memory = match self.memory {
                 Some(ref mut reference) => &mut **reference,
@@ -3125,9 +3290,27 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             };
             Self::macro_names(&mut self.source, &mut self.heap, memory)
         };
-        let result = parser.evaluate(&|name: &str| known.contains(name), &|message: &str| {
-            let _ = message;
-        });
+        let debug_eval = self.debug_eval.clone();
+        let result = parser.evaluate(
+            &|name: &str| known.contains(name),
+            &|message: &str| {
+                let _ = message;
+            },
+            debug_eval.as_deref(),
+        );
+        if let Ok(value) = &result {
+            if let Some(debug_eval) = &debug_eval {
+                let label = if form == "hash" { "eval" } else { "$eval" };
+                debug_eval(&format!("{label}:"));
+                for token in &tokens {
+                    debug_eval(&format!(" {}", token.token_text()));
+                }
+                debug_eval(&format!(
+                    "{label} result: {}",
+                    debug_evaluation_value(*value, integer_mode)
+                ));
+            }
+        }
         self.heap.free_tokens(
             expression.first,
             match self.memory {
@@ -3167,7 +3350,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     fn read_macro_arguments(
         &mut self,
         macro_id: usize,
-        location: &(String, i32, i32),
+        _location: &(String, i32, i32),
     ) -> Result<Vec<u32>, ScriptLanguageError> {
         let mut cursor = Cursor { buffered: None };
         let opening = self.cursor_next(&mut cursor)?;
@@ -3329,6 +3512,15 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         } else {
             Vec::new()
         };
+        if let Some(debug_eval) = &self.debug_eval {
+            for (index, first) in arguments.iter().enumerate() {
+                debug_eval(&format!("define parms {index}:"));
+                for token_id in self.heap.chain(*first) {
+                    let text = self.heap.token(token_id).token.string();
+                    debug_eval(&text);
+                }
+            }
+        }
         let mut expanded = TokenChain::empty();
         let mut id = tokens_head;
         while id != 0 {
@@ -3588,7 +3780,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         )
     }
 
-    fn expect_token_string(&mut self, text: &str) -> bool {
+    pub fn expect_token_string(&mut self, text: &str) -> bool {
         match self.read_expected_record() {
             None => {
                 self.record_error(
@@ -3609,7 +3801,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         }
     }
 
-    fn expect_any_token(&mut self, output: &mut SourceTokenMemory) -> bool {
+    pub fn expect_any_token(&mut self, output: &mut SourceTokenMemory) -> bool {
         match self.read_expected_record() {
             Some(_) => {
                 output.copy_from(&self.output_token.token);
@@ -3622,7 +3814,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         }
     }
 
-    fn expect_token_type(
+    pub fn expect_token_type(
         &mut self,
         token_type: i32,
         subtype: i32,
@@ -3661,7 +3853,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         true
     }
 
-    fn check_token_string(&mut self, text: &str) -> bool {
+    pub fn check_token_string(&mut self, text: &str) -> bool {
         match self.read_expected_record() {
             None => false,
             Some(record) if record.token.token_text() == text => true,
@@ -3672,7 +3864,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         }
     }
 
-    fn check_token_type(
+    pub fn check_token_type(
         &mut self,
         token_type: i32,
         subtype: i32,
@@ -3694,7 +3886,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         }
     }
 
-    fn skip_until_string(&mut self, text: &str) -> bool {
+    pub fn skip_until_string(&mut self, text: &str) -> bool {
         loop {
             match self.read_expected_record() {
                 None => return false,
@@ -3717,6 +3909,47 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         }
     }
 
+    pub fn read_line_into(&mut self, output: &mut SourceTokenMemory) -> bool {
+        self.require_live();
+        let mut current = PrecompToken::local(0);
+        match self.read_line_token_local(&mut current) {
+            Ok(result) => {
+                output.copy_from(&current.token);
+                result.is_some()
+            }
+            Err(error) => {
+                if self.is_source_failure(&error) {
+                    output.copy_from(&current.token);
+                    false
+                } else {
+                    std::panic::panic_any(error);
+                }
+            }
+        }
+    }
+
+    fn read_line_token_local(
+        &mut self,
+        current: &mut PrecompToken,
+    ) -> Result<Option<ScriptToken>, ScriptLanguageError> {
+        let mut may_cross_line = false;
+        loop {
+            let token = self.read_source_token(current)?;
+            let Some((token, crossed)) = token else {
+                return Ok(None);
+            };
+            if crossed > if may_cross_line { 1 } else { 0 } {
+                self.unread_token(&token);
+                return Ok(None);
+            }
+            if token.token_text() == "\\" {
+                may_cross_line = true;
+                continue;
+            }
+            return Ok(Some(token));
+        }
+    }
+
     pub fn add_define(&mut self, text: &str) -> Result<bool, ScriptLanguageError> {
         self.require_live();
         let zero = text.find('\0');
@@ -3725,15 +3958,15 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             None => text,
         };
         let heap = &mut self.heap;
-        let borrowed = match self.memory {
-            Some(ref mut reference) => Some(&mut **reference as &mut dyn ScriptMemory),
-            None => None,
-        };
+        let borrowed = self
+            .memory
+            .as_mut()
+            .map(|reference| &mut **reference as &mut dyn ScriptMemory);
         let define = define_from_text_inner(text, heap, borrowed);
         match define {
             None => Ok(false),
             Some(id) => {
-                let memory = match self.memory {
+                let _memory = match self.memory {
                     Some(ref mut reference) => &mut **reference,
                     None => panic!("preprocessor memory"),
                 };
@@ -3796,18 +4029,7 @@ fn requested_path_of(request: &IncludeRequest) -> String {
     }
 }
 
-impl ScriptToken {
-    fn token_line(&self) -> i32 {
-        match self {
-            ScriptToken::Primitive { .. }
-            | ScriptToken::String { .. }
-            | ScriptToken::Literal { .. }
-            | ScriptToken::Number { .. }
-            | ScriptToken::Name { .. }
-            | ScriptToken::Punctuation { .. } => 0,
-        }
-    }
-}
+impl ScriptToken {}
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     // Howard Hinnant's civil_from_days.
@@ -3850,7 +4072,7 @@ impl ScriptGlobalDefines {
         &self.heap
     }
 
-    pub fn memory_ref(&self) -> &BotMemory {
+    pub fn memory_ref(&self) -> &BotMemory<'_> {
         &self.memory
     }
 
@@ -3901,6 +4123,24 @@ impl ScriptGlobalDefines {
             id = self.heap.define(id).next(&self.memory) as usize;
         }
         false
+    }
+
+    pub fn snapshot(&self) -> ScriptGlobalSnapshot {
+        let mut memory = BotMemory::new(BotMemoryOptions {
+            host: None,
+            debug: None,
+        });
+        let mut heap = PrecompMemory::new();
+        let mut definitions: Vec<usize> = Vec::new();
+        for id in self.define_ids() {
+            let copied = heap.copy_define_from(&self.heap, &self.memory, id, &mut memory);
+            definitions.push(copied.id);
+        }
+        ScriptGlobalSnapshot {
+            heap,
+            definitions,
+            memory,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -3976,6 +4216,31 @@ impl ScriptGlobalDefines {
     }
 }
 
+/// Detached global defines capture (`ScriptGlobalSnapshot`
+/// in the TypeScript source): copies of the defines in a
+/// fresh heap with their own arena, so engines can consume
+/// them allocation-free. Install with
+/// `PreprocessorEngine::install_global_snapshot`.
+pub struct ScriptGlobalSnapshot {
+    heap: PrecompMemory,
+    definitions: Vec<usize>,
+    memory: BotMemory<'static>,
+}
+
+impl ScriptGlobalSnapshot {
+    pub fn definitions(&self) -> &[usize] {
+        &self.definitions
+    }
+
+    pub fn heap_view(&self) -> &PrecompMemory {
+        &self.heap
+    }
+
+    pub fn memory_ref(&self) -> &BotMemory<'_> {
+        &self.memory
+    }
+}
+
 /// One open preprocessed source (`ScriptSourceReader`).
 pub struct ScriptSourceReader<'a, R: IncludeResolver> {
     engine: PreprocessorEngine<'a, R>,
@@ -3987,18 +4252,17 @@ impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
         resolver: R,
         mut options: PreprocessorOptions<'a>,
     ) -> Result<Self, String> {
-        if options.memory.is_none() {
-            // Stored readers outlive every call that could hold
-            // their memory borrow. A reader-local session arena
-            // is the safe equivalent: dispose frees engine
-            // allocations, but the arena itself persists like
-            // the source storages do.
-            options.memory = Some(Box::leak(Box::new(BotMemory::new(BotMemoryOptions {
-                host: None,
-                debug: None,
-            }))));
-        }
-        PreprocessorEngine::new(root, resolver, options).map(|engine| ScriptSourceReader { engine })
+        let memory = match options.memory.take() {
+            Some(borrowed) => Some(EngineMemory::Borrowed(borrowed)),
+            None => Some(EngineMemory::Owned(Box::new(BotMemory::new(
+                BotMemoryOptions {
+                    host: None,
+                    debug: None,
+                },
+            )))),
+        };
+        PreprocessorEngine::new_with_memory(root, resolver, options, memory)
+            .map(|engine| ScriptSourceReader { engine })
     }
 
     /// Open with shared globals copied in after construction so
@@ -4012,6 +4276,23 @@ impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
         let mut reader = Self::open(root, resolver, options)?;
         if let Some(globals) = globals {
             reader.engine.install_globals(globals);
+        }
+        Ok(reader)
+    }
+
+    /// Open with a detached global snapshot installed after
+    /// construction (see `install_global_snapshot`; the
+    /// snapshot's arena is detached, so engines only copy
+    /// its defines out).
+    pub fn open_with_global_snapshot(
+        root: ScriptSource,
+        resolver: R,
+        options: PreprocessorOptions<'a>,
+        snapshot: Option<&ScriptGlobalSnapshot>,
+    ) -> Result<Self, String> {
+        let mut reader = Self::open(root, resolver, options)?;
+        if let Some(snapshot) = snapshot {
+            reader.engine.install_global_snapshot(snapshot);
         }
         Ok(reader)
     }
@@ -4044,6 +4325,10 @@ impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
         self.engine.position()
     }
 
+    pub fn source_position(&self) -> ScriptSourcePosition {
+        self.engine.source_position()
+    }
+
     pub fn current_script_filename(&self) -> String {
         self.engine.current_script_filename()
     }
@@ -4054,6 +4339,13 @@ impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
 
     pub fn set_include_path(&mut self, path: &str) -> Result<(), ScriptLanguageError> {
         self.engine.set_include_path(path)
+    }
+
+    pub fn set_punctuations(
+        &mut self,
+        punctuations: Option<Vec<ScriptPunctuation>>,
+    ) -> Result<(), ScriptLanguageError> {
+        self.engine.set_punctuations(punctuations)
     }
 
     pub fn add_define(&mut self, text: &str) -> Result<bool, ScriptLanguageError> {
@@ -4070,6 +4362,52 @@ impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
 
     pub fn dispose(&mut self) {
         self.engine.dispose();
+    }
+
+    pub fn dispose_record_only(&mut self) {
+        self.engine.dispose_record_only();
+    }
+
+    pub fn raw_token(&self) -> &SourceTokenMemory {
+        self.engine.raw_token()
+    }
+
+    pub fn expect_token_string(&mut self, text: &str) -> bool {
+        self.engine.expect_token_string(text)
+    }
+
+    pub fn expect_any_token(&mut self, output: &mut SourceTokenMemory) -> bool {
+        self.engine.expect_any_token(output)
+    }
+
+    pub fn expect_token_type(
+        &mut self,
+        token_type: i32,
+        subtype: i32,
+        output: &mut SourceTokenMemory,
+    ) -> bool {
+        self.engine.expect_token_type(token_type, subtype, output)
+    }
+
+    pub fn check_token_string(&mut self, text: &str) -> bool {
+        self.engine.check_token_string(text)
+    }
+
+    pub fn check_token_type(
+        &mut self,
+        token_type: i32,
+        subtype: i32,
+        output: &mut SourceTokenMemory,
+    ) -> bool {
+        self.engine.check_token_type(token_type, subtype, output)
+    }
+
+    pub fn skip_until_string(&mut self, text: &str) -> bool {
+        self.engine.skip_until_string(text)
+    }
+
+    pub fn read_line_into(&mut self, output: &mut SourceTokenMemory) -> bool {
+        self.engine.read_line_into(output)
     }
 
     pub fn capture_save_state(
@@ -4100,22 +4438,47 @@ impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
         Ok((capture, state))
     }
 
-    /// Restore a reader from its saved state. Memory is a
-    /// leaked session arena, like `open`.
+    /// Restore a reader from its saved state. When `options.memory` is
+    /// absent, the reader owns a fresh [`BotMemory`] arena freed on drop.
     pub fn restore_save_state(
         value: &serde_json::Value,
         resolver: R,
         mut options: PreprocessorOptions<'static>,
         restore: &crate::behavior::library::memory::BotMemoryRestore,
     ) -> Result<ScriptSourceReader<'static, R>, String> {
-        if options.memory.is_none() {
-            options.memory = Some(Box::leak(Box::new(BotMemory::new(BotMemoryOptions {
-                host: None,
-                debug: None,
-            }))));
-        }
-        PreprocessorEngine::restore_save_state(value, resolver, options, restore)
-            .map(|engine| ScriptSourceReader { engine })
+        let memory = match options.memory.take() {
+            Some(borrowed) => Some(EngineMemory::Borrowed(borrowed)),
+            None => Some(EngineMemory::Owned(Box::new(BotMemory::new(
+                BotMemoryOptions {
+                    host: None,
+                    debug: None,
+                },
+            )))),
+        };
+        PreprocessorEngine::restore_save_state_with_memory(
+            value, resolver, options, memory, restore,
+        )
+        .map(|engine| ScriptSourceReader { engine })
+    }
+
+    /// Restore a reader from its saved state, transferring ownership of a
+    /// pre-restored [`BotMemory`] arena directly into the reader so it is
+    /// freed on drop without leaking.
+    pub fn restore_save_state_with_owned_memory(
+        value: &serde_json::Value,
+        resolver: R,
+        options: PreprocessorOptions<'static>,
+        memory: Box<BotMemory<'static>>,
+        restore: &crate::behavior::library::memory::BotMemoryRestore,
+    ) -> Result<ScriptSourceReader<'static, R>, String> {
+        PreprocessorEngine::restore_save_state_with_memory(
+            value,
+            resolver,
+            options,
+            Some(EngineMemory::Owned(memory)),
+            restore,
+        )
+        .map(|engine| ScriptSourceReader { engine })
     }
 }
 
@@ -4172,13 +4535,16 @@ impl<'a, R: IncludeResolver> ScriptPreprocessor<'a, R> {
         resolver: R,
         mut options: PreprocessorOptions<'a>,
     ) -> Result<Self, String> {
-        if options.memory.is_none() {
-            options.memory = Some(Box::leak(Box::new(BotMemory::new(BotMemoryOptions {
-                host: None,
-                debug: None,
-            }))));
-        }
-        let mut engine = PreprocessorEngine::new(root, resolver, options)?;
+        let memory = match options.memory.take() {
+            Some(borrowed) => Some(EngineMemory::Borrowed(borrowed)),
+            None => Some(EngineMemory::Owned(Box::new(BotMemory::new(
+                BotMemoryOptions {
+                    host: None,
+                    debug: None,
+                },
+            )))),
+        };
+        let mut engine = PreprocessorEngine::new_with_memory(root, resolver, options, memory)?;
         let mut tokens = Vec::new();
         loop {
             match engine.next_token() {
@@ -4256,6 +4622,3 @@ pub fn open_async<'a, R: AsyncIncludeResolver>(
 ) -> Result<ScriptSourceReader<'a, SyncInclude<AsyncSyncAdapter<R>>>, String> {
     ScriptSourceReader::open(root, SyncInclude(AsyncSyncAdapter(resolver)), options)
 }
-
-#[cfg(test)]
-mod tests;

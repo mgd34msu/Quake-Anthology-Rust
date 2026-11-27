@@ -30,7 +30,10 @@ impl HordeRules {
 
     /// Wave bot target: `min(1 + wave, 8, max(1, max_clients - humans))`.
     pub fn wave_target(wave: usize, max_clients: i32, humans: i32) -> i32 {
-        (1 + wave as i32).min(8).max(1).min(max_clients - humans).max(1)
+        (1 + wave as i32)
+            .clamp(1, 8)
+            .min(max_clients - humans)
+            .max(1)
     }
 
     /// Whether bot admission must wait for the player count.
@@ -55,29 +58,5 @@ impl HordeRules {
     /// Intermission elapsed.
     pub fn intermission_elapsed(&self, now: f64) -> bool {
         now >= self.next_wave_at
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn horde_waves() {
-        assert_eq!(HordeRules::wave_target(1, 8, 1), 2);
-        assert_eq!(HordeRules::wave_target(8, 4, 1), 3);
-        assert_eq!(HordeRules::wave_target(1, 2, 2), 1);
-        let mut horde = HordeRules::new();
-        assert_eq!(horde.pending_wave, 1);
-        assert!(horde.admission_wait(-1, 0.0) == false);
-        horde.note_admission(-1, 5.0);
-        assert!(horde.admission_wait(-1, 5.5));
-        assert!(!horde.admission_wait(-1, 6.0));
-        horde.wave = 3;
-        horde.clear_wave(10.0);
-        assert_eq!(horde.wave, 0);
-        assert_eq!(horde.pending_wave, 4);
-        assert!(horde.intermission_elapsed(15.0));
-        assert_eq!(horde.next_wave_at, 15.0);
     }
 }

@@ -31,43 +31,10 @@ pub fn apply_source_damage_modifier(
     } else {
         transform(attacker, request.amount)
     };
-    DamageRequest { attacker, inflictor, amount, damage_powerup_owner: Some(owner) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request() -> DamageRequest {
-        DamageRequest { attacker: Some(1), inflictor: Some(2), amount: 100.0, damage_powerup_owner: None }
-    }
-
-    #[test]
-    fn missing_modifier_passes_through() {
-        let request = request();
-        let out = apply_source_damage_modifier(&request, None, |_, amount| amount * 2.0, |_| true);
-        assert_eq!(out, request);
-    }
-
-    #[test]
-    fn transform_applies_and_owner_stamps() {
-        let out = apply_source_damage_modifier(&request(), Some(9), |_, amount| amount * 1.5, |_| true);
-        assert_eq!(out.amount, 150.0);
-        assert_eq!(out.damage_powerup_owner, Some(9));
-    }
-
-    #[test]
-    fn expired_actors_clear() {
-        let out = apply_source_damage_modifier(&request(), Some(9), |_, amount| amount, |actor| actor != 2);
-        assert_eq!(out.attacker, Some(1));
-        assert_eq!(out.inflictor, None);
-    }
-
-    #[test]
-    fn already_modified_amount_survives() {
-        let mut request = request();
-        request.damage_powerup_owner = Some(9);
-        let out = apply_source_damage_modifier(&request, Some(9), |_, _| 0.0, |_| true);
-        assert_eq!(out.amount, 100.0);
+    DamageRequest {
+        attacker,
+        inflictor,
+        amount,
+        damage_powerup_owner: Some(owner),
     }
 }

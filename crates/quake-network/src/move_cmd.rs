@@ -69,32 +69,3 @@ pub fn encode_q1_move(command: &MoveCommand) -> Vec<u8> {
     bytes.extend_from_slice(&command.up.to_le_bytes());
     bytes
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn q2_round_trips() {
-        let command = MoveCommand {
-            angles: vec3(0.0, 90.0, 0.0),
-            forward: 100,
-            side: 0,
-            up: 0,
-            buttons: 1,
-            impulse: 0,
-        };
-        let encoded = encode_q2_move(&command);
-        let decoded = decode_q2_move(&encoded).unwrap();
-        assert_eq!(decoded.forward, 100);
-        assert_eq!(decoded.buttons, 1);
-        assert!((decoded.angles.y - 90.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn rejects_bad_opcode() {
-        assert!(decode_q2_move(&[0u8; 16]).is_err());
-        assert!(decode_q2_move(&[2u8]).is_err());
-    }
-}

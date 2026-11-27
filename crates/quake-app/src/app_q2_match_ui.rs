@@ -58,7 +58,11 @@ pub struct MatchPrompt {
 
 /// Prompt for one assembled HUD value (`values.map(...)` in TS).
 pub fn match_prompt(action: String) -> MatchPrompt {
-    MatchPrompt { action, binding: String::new(), icon: None }
+    MatchPrompt {
+        action,
+        binding: String::new(),
+        icon: None,
+    }
 }
 
 /// One scoreboard row (`Q2CtfScoreRow`/`LmctfScoreRow` fields the UI reads).
@@ -130,14 +134,38 @@ impl MatchAdminSettings {
     /// Ordered entries (`Object.entries({ ...settings })` in TS).
     pub fn entries(&self) -> Vec<AdminSetting> {
         vec![
-            AdminSetting { key: "matchMinutes", value: AdminSettingValue::Number(self.match_minutes) },
-            AdminSetting { key: "setupMinutes", value: AdminSettingValue::Number(self.setup_minutes) },
-            AdminSetting { key: "startSeconds", value: AdminSettingValue::Number(self.start_seconds) },
-            AdminSetting { key: "weaponsStay", value: AdminSettingValue::Boolean(self.weapons_stay) },
-            AdminSetting { key: "instantItems", value: AdminSettingValue::Boolean(self.instant_items) },
-            AdminSetting { key: "quadDrop", value: AdminSettingValue::Boolean(self.quad_drop) },
-            AdminSetting { key: "instantWeapons", value: AdminSettingValue::Boolean(self.instant_weapons) },
-            AdminSetting { key: "matchLock", value: AdminSettingValue::Boolean(self.match_lock) },
+            AdminSetting {
+                key: "matchMinutes",
+                value: AdminSettingValue::Number(self.match_minutes),
+            },
+            AdminSetting {
+                key: "setupMinutes",
+                value: AdminSettingValue::Number(self.setup_minutes),
+            },
+            AdminSetting {
+                key: "startSeconds",
+                value: AdminSettingValue::Number(self.start_seconds),
+            },
+            AdminSetting {
+                key: "weaponsStay",
+                value: AdminSettingValue::Boolean(self.weapons_stay),
+            },
+            AdminSetting {
+                key: "instantItems",
+                value: AdminSettingValue::Boolean(self.instant_items),
+            },
+            AdminSetting {
+                key: "quadDrop",
+                value: AdminSettingValue::Boolean(self.quad_drop),
+            },
+            AdminSetting {
+                key: "instantWeapons",
+                value: AdminSettingValue::Boolean(self.instant_weapons),
+            },
+            AdminSetting {
+                key: "matchLock",
+                value: AdminSettingValue::Boolean(self.match_lock),
+            },
         ]
     }
 }
@@ -145,8 +173,12 @@ impl MatchAdminSettings {
 /// CTF match event (`Q2CtfEvent` subset handled by `Q2MatchUi`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum CtfMatchEvent {
-    GrappleCable { actor: String },
-    MatchStatus { text: String },
+    GrappleCable {
+        actor: String,
+    },
+    MatchStatus {
+        text: String,
+    },
     Scoreboard {
         actor: String,
         red: Vec<MatchScoreRow>,
@@ -165,23 +197,43 @@ pub enum CtfMatchEvent {
         blink_team: Option<i64>,
         match_text: String,
     },
-    Menu { actor: String, title: String, entries: Vec<CtfMenuEntry> },
-    AdminSettings { actor: String, settings: MatchAdminSettings },
+    Menu {
+        actor: String,
+        title: String,
+        entries: Vec<CtfMenuEntry>,
+    },
+    AdminSettings {
+        actor: String,
+        settings: MatchAdminSettings,
+    },
 }
 
 /// LMCTF match event (`LmctfEvent` subset handled by `Q2MatchUi`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum LmctfMatchEvent {
-    GrappleCable { actor: String },
-    ScoreLog { actor: String, name: String, amount: i64 },
-    Scoreboard { actor: String, rows: Vec<MatchScoreRow> },
+    GrappleCable {
+        actor: String,
+    },
+    ScoreLog {
+        actor: String,
+        name: String,
+        amount: i64,
+    },
+    Scoreboard {
+        actor: String,
+        rows: Vec<MatchScoreRow>,
+    },
     Hud {
         actor: String,
         team: i64,
         carried_flag: bool,
         rune: Option<String>,
     },
-    Menu { actor: String, title: String, entries: Vec<LmctfMenuEntry> },
+    Menu {
+        actor: String,
+        title: String,
+        entries: Vec<LmctfMenuEntry>,
+    },
 }
 
 /// Composition event (`Extract<Q2CompositionEvent, { kind: "ctf" | "lmctf" }>`).
@@ -219,36 +271,72 @@ impl Q2MatchEvent {
 /// gates activation on both, like the TS controller's `enabled()`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MatchControl {
-    Button { id: String, label: String, rect: Rect, enabled: bool, visible: bool, command: Option<Vec<String>> },
-    Toggle { id: String, label: String, rect: Rect, enabled: bool, visible: bool, key: String, checked: bool },
-    TextEntry { id: String, label: String, rect: Rect, enabled: bool, visible: bool, key: String, text: String, maximum_length: usize },
+    Button {
+        id: String,
+        label: String,
+        rect: Rect,
+        enabled: bool,
+        visible: bool,
+        command: Option<Vec<String>>,
+    },
+    Toggle {
+        id: String,
+        label: String,
+        rect: Rect,
+        enabled: bool,
+        visible: bool,
+        key: String,
+        checked: bool,
+    },
+    TextEntry {
+        id: String,
+        label: String,
+        rect: Rect,
+        enabled: bool,
+        visible: bool,
+        key: String,
+        text: String,
+        maximum_length: usize,
+    },
 }
 
 impl MatchControl {
     pub fn id(&self) -> &str {
         match self {
-            MatchControl::Button { id, .. } | MatchControl::Toggle { id, .. } | MatchControl::TextEntry { id, .. } => id,
+            MatchControl::Button { id, .. }
+            | MatchControl::Toggle { id, .. }
+            | MatchControl::TextEntry { id, .. } => id,
         }
     }
 
     pub fn label(&self) -> &str {
         match self {
-            MatchControl::Button { label, .. } | MatchControl::Toggle { label, .. } | MatchControl::TextEntry { label, .. } => label,
+            MatchControl::Button { label, .. }
+            | MatchControl::Toggle { label, .. }
+            | MatchControl::TextEntry { label, .. } => label,
         }
     }
 
     pub fn rect(&self) -> &Rect {
         match self {
-            MatchControl::Button { rect, .. } | MatchControl::Toggle { rect, .. } | MatchControl::TextEntry { rect, .. } => rect,
+            MatchControl::Button { rect, .. }
+            | MatchControl::Toggle { rect, .. }
+            | MatchControl::TextEntry { rect, .. } => rect,
         }
     }
 
     /// Focus/action gate (`control.enabled && control.visible` in TS).
     pub fn is_actionable(&self) -> bool {
         match self {
-            MatchControl::Button { enabled, visible, .. }
-            | MatchControl::Toggle { enabled, visible, .. }
-            | MatchControl::TextEntry { enabled, visible, .. } => *enabled && *visible,
+            MatchControl::Button {
+                enabled, visible, ..
+            }
+            | MatchControl::Toggle {
+                enabled, visible, ..
+            }
+            | MatchControl::TextEntry {
+                enabled, visible, ..
+            } => *enabled && *visible,
         }
     }
 }
@@ -315,7 +403,11 @@ pub fn team_display_name(team: i64) -> &'static str {
 
 /// Blink team name (`blinkTeam === 1 ? "Red" : "Blue"` in TS).
 pub fn blink_team_name(team: i64) -> &'static str {
-    if team == 1 { "Red" } else { "Blue" }
+    if team == 1 {
+        "Red"
+    } else {
+        "Blue"
+    }
 }
 
 /// Flag-state word (`flagStates` interpolation in TS).
@@ -341,8 +433,14 @@ pub fn lmctf_menu_command(command: Option<&str>) -> Option<Vec<String>> {
 fn is_js_whitespace(ch: char) -> bool {
     matches!(
         ch,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -436,7 +534,11 @@ impl Q2MatchUi {
 
     /// Definition to draw (`current_menu` while open, else `None`).
     pub fn open_menu(&self) -> Option<&MatchMenu> {
-        if self.menu_open { self.current_menu.as_ref() } else { None }
+        if self.menu_open {
+            self.current_menu.as_ref()
+        } else {
+            None
+        }
     }
 
     pub fn drain_prints(&mut self) -> Vec<String> {
@@ -487,11 +589,19 @@ impl Q2MatchUi {
                 command: entry.command,
             })
             .collect::<Vec<_>>();
-        self.register_menu(MatchMenu { id: Q2_MATCH_MENU, title, full_screen: true, controls });
+        self.register_menu(MatchMenu {
+            id: Q2_MATCH_MENU,
+            title,
+            full_screen: true,
+            controls,
+        });
     }
 
     fn command(&mut self, name: &str, args: Vec<String>) -> MatchCommand {
-        let queued = MatchCommand { name: name.to_string(), args };
+        let queued = MatchCommand {
+            name: name.to_string(),
+            args,
+        };
         self.commands.push(queued.clone());
         queued
     }
@@ -507,17 +617,26 @@ impl Q2MatchUi {
         };
         self.effects.push(MatchUiEffect::CloseAll);
         self.menu_open = false;
-        let (name, args) = command?.split_first().map(|(name, rest)| (name.clone(), rest.to_vec()))?;
+        let (name, args) = command?
+            .split_first()
+            .map(|(name, rest)| (name.clone(), rest.to_vec()))?;
         Some(self.command(&name, args))
     }
 
     /// Toggle change (`ctf-settings` boolean in TS).
     pub fn toggle(&mut self, key: &str, checked: bool) -> MatchCommand {
-        self.command(CTF_SETTINGS_COMMAND, vec![key.to_string(), checked.to_string()])
+        self.command(
+            CTF_SETTINGS_COMMAND,
+            vec![key.to_string(), checked.to_string()],
+        )
     }
 
     /// Toggle change through its control (`change` closure in TS).
-    pub fn toggle_control(&mut self, control: &MatchControl, checked: bool) -> Option<MatchCommand> {
+    pub fn toggle_control(
+        &mut self,
+        control: &MatchControl,
+        checked: bool,
+    ) -> Option<MatchCommand> {
         match control {
             MatchControl::Toggle { key, .. } => Some(self.toggle(&key.clone(), checked)),
             _ => None,
@@ -526,7 +645,10 @@ impl Q2MatchUi {
 
     /// Text submit (`ctf-settings` string in TS).
     pub fn submit(&mut self, key: &str, text: &str) -> MatchCommand {
-        self.command(CTF_SETTINGS_COMMAND, vec![key.to_string(), text.to_string()])
+        self.command(
+            CTF_SETTINGS_COMMAND,
+            vec![key.to_string(), text.to_string()],
+        )
     }
 
     /// Text submit through its control (`submit` closure in TS).
@@ -562,10 +684,28 @@ impl Q2MatchUi {
         match event {
             CtfMatchEvent::GrappleCable { .. } => {}
             CtfMatchEvent::MatchStatus { text } => self.prints.push(text.clone()),
-            CtfMatchEvent::Hud { captures, flag_states, team, carried_flag, tech, id_target, blink_team, match_text, .. } => {
+            CtfMatchEvent::Hud {
+                captures,
+                flag_states,
+                team,
+                carried_flag,
+                tech,
+                id_target,
+                blink_team,
+                match_text,
+                ..
+            } => {
                 let mut values = vec![team_display_name(*team).to_string()];
-                values.push(format!("Red {} ({})", captures[0], flag_state_name(&flag_states[0])));
-                values.push(format!("Blue {} ({})", captures[1], flag_state_name(&flag_states[1])));
+                values.push(format!(
+                    "Red {} ({})",
+                    captures[0],
+                    flag_state_name(&flag_states[0])
+                ));
+                values.push(format!(
+                    "Blue {} ({})",
+                    captures[1],
+                    flag_state_name(&flag_states[1])
+                ));
                 if let Some(tech) = tech {
                     if let Some(name) = tech_display_name(tech) {
                         values.push(name.to_string());
@@ -588,17 +728,40 @@ impl Q2MatchUi {
                 }
                 self.prompts = values.into_iter().map(match_prompt).collect();
             }
-            CtfMatchEvent::Scoreboard { red, blue, spectators, captures, .. } => {
-                let rows: Vec<MatchScoreRow> = red.iter().chain(blue.iter()).chain(spectators.iter()).cloned().collect();
+            CtfMatchEvent::Scoreboard {
+                red,
+                blue,
+                spectators,
+                captures,
+                ..
+            } => {
+                let rows: Vec<MatchScoreRow> = red
+                    .iter()
+                    .chain(blue.iter())
+                    .chain(spectators.iter())
+                    .cloned()
+                    .collect();
                 let title = scoreboard_title(Some(*captures));
-                let mut entries = rows.iter().map(|row| MatchMenuEntry { label: scoreboard_row_label(row), command: None }).collect::<Vec<_>>();
-                entries.push(MatchMenuEntry { label: "Close".to_string(), command: Some(vec!["score".to_string()]) });
+                let mut entries = rows
+                    .iter()
+                    .map(|row| MatchMenuEntry {
+                        label: scoreboard_row_label(row),
+                        command: None,
+                    })
+                    .collect::<Vec<_>>();
+                entries.push(MatchMenuEntry {
+                    label: "Close".to_string(),
+                    command: Some(vec!["score".to_string()]),
+                });
                 self.menu(title, entries);
             }
             CtfMatchEvent::Menu { title, entries, .. } => {
                 let entries = entries
                     .iter()
-                    .map(|entry| MatchMenuEntry { label: entry.label.clone(), command: ctf_menu_command(entry.action.as_deref()) })
+                    .map(|entry| MatchMenuEntry {
+                        label: entry.label.clone(),
+                        command: ctf_menu_command(entry.action.as_deref()),
+                    })
                     .collect::<Vec<_>>();
                 self.menu(title.clone(), entries);
             }
@@ -611,14 +774,38 @@ impl Q2MatchUi {
                     let key = setting.key.to_string();
                     match &setting.value {
                         AdminSettingValue::Boolean(checked) => {
-                            controls.push(MatchControl::Toggle { id, label, rect, enabled: true, visible: true, key, checked: *checked })
+                            controls.push(MatchControl::Toggle {
+                                id,
+                                label,
+                                rect,
+                                enabled: true,
+                                visible: true,
+                                key,
+                                checked: *checked,
+                            })
                         }
                         AdminSettingValue::Number(value) => {
-                            controls.push(MatchControl::TextEntry { id, label, rect, enabled: true, visible: true, key, text: value.to_string(), maximum_length: 8 })
+                            controls.push(MatchControl::TextEntry {
+                                id,
+                                label,
+                                rect,
+                                enabled: true,
+                                visible: true,
+                                key,
+                                text: value.to_string(),
+                                maximum_length: 8,
+                            })
                         }
-                        AdminSettingValue::Text(value) => {
-                            controls.push(MatchControl::TextEntry { id, label, rect, enabled: true, visible: true, key, text: value.clone(), maximum_length: 8 })
-                        }
+                        AdminSettingValue::Text(value) => controls.push(MatchControl::TextEntry {
+                            id,
+                            label,
+                            rect,
+                            enabled: true,
+                            visible: true,
+                            key,
+                            text: value.clone(),
+                            maximum_length: 8,
+                        }),
                     }
                 }
                 controls.push(MatchControl::Button {
@@ -629,7 +816,12 @@ impl Q2MatchUi {
                     visible: true,
                     command: None,
                 });
-                self.register_menu(MatchMenu { id: Q2_MATCH_MENU, title: "Match settings".to_string(), full_screen: true, controls });
+                self.register_menu(MatchMenu {
+                    id: Q2_MATCH_MENU,
+                    title: "Match settings".to_string(),
+                    full_screen: true,
+                    controls,
+                });
             }
         }
     }
@@ -641,7 +833,12 @@ impl Q2MatchUi {
                 let prefix = if *amount > 0 { "+" } else { "" };
                 self.prints.push(format!("{name}: {prefix}{amount}\n"));
             }
-            LmctfMatchEvent::Hud { team, carried_flag, rune, .. } => {
+            LmctfMatchEvent::Hud {
+                team,
+                carried_flag,
+                rune,
+                ..
+            } => {
                 let mut values = vec![team_display_name(*team).to_string()];
                 if let Some(rune) = rune {
                     values.push(format!("{rune} artifact"));
@@ -653,14 +850,26 @@ impl Q2MatchUi {
             }
             LmctfMatchEvent::Scoreboard { rows, .. } => {
                 let title = scoreboard_title(None);
-                let mut entries = rows.iter().map(|row| MatchMenuEntry { label: scoreboard_row_label(row), command: None }).collect::<Vec<_>>();
-                entries.push(MatchMenuEntry { label: "Close".to_string(), command: Some(vec!["score".to_string()]) });
+                let mut entries = rows
+                    .iter()
+                    .map(|row| MatchMenuEntry {
+                        label: scoreboard_row_label(row),
+                        command: None,
+                    })
+                    .collect::<Vec<_>>();
+                entries.push(MatchMenuEntry {
+                    label: "Close".to_string(),
+                    command: Some(vec!["score".to_string()]),
+                });
                 self.menu(title, entries);
             }
             LmctfMatchEvent::Menu { title, entries, .. } => {
                 let entries = entries
                     .iter()
-                    .map(|entry| MatchMenuEntry { label: entry.label.clone(), command: lmctf_menu_command(entry.command.as_deref()) })
+                    .map(|entry| MatchMenuEntry {
+                        label: entry.label.clone(),
+                        command: lmctf_menu_command(entry.command.as_deref()),
+                    })
                     .collect::<Vec<_>>();
                 self.menu(title.clone(), entries);
             }

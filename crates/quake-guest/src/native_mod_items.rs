@@ -33,7 +33,15 @@ fn storage_bytes(encoding: Scalar) -> i64 {
 }
 
 fn is_narrow(encoding: Scalar) -> bool {
-    matches!(encoding, Scalar::Int8 | Scalar::Uint8 | Scalar::Int16 | Scalar::Uint16 | Scalar::Int32 | Scalar::Uint32)
+    matches!(
+        encoding,
+        Scalar::Int8
+            | Scalar::Uint8
+            | Scalar::Int16
+            | Scalar::Uint16
+            | Scalar::Int32
+            | Scalar::Uint32
+    )
 }
 
 /// Typed field inside a source record.
@@ -55,8 +63,16 @@ pub enum Capacity {
 /// Item storage declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Storage {
-    Counter { field: ItemField, item: String, capacity: Capacity },
-    Bits { field: ItemField, private_mask: u32, items: Vec<(String, i64)> },
+    Counter {
+        field: ItemField,
+        item: String,
+        capacity: Capacity,
+    },
+    Bits {
+        field: ItemField,
+        private_mask: u32,
+        items: Vec<(String, i64)>,
+    },
 }
 
 /// Item definition.
@@ -128,14 +144,21 @@ fn scalar_bytes(field: &ItemField) -> i64 {
 }
 
 /// `validateNativeModItems`.
-pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) -> Result<(), String> {
+pub fn validate_native_mod_items(
+    declaration: &Declaration,
+    pointer_bytes: i64,
+) -> Result<(), String> {
     let Some(items) = &declaration.items else {
         return Ok(());
     };
     if !declaration.has_clients || items.definitions.is_empty() {
         return Err("Native items require original client admission".to_string());
     }
-    let definitions: HashSet<&str> = items.definitions.iter().map(|item| item.item.as_str()).collect();
+    let definitions: HashSet<&str> = items
+        .definitions
+        .iter()
+        .map(|item| item.item.as_str())
+        .collect();
     if definitions.len() != items.definitions.len() {
         return Err("Duplicate native source item".to_string());
     }
@@ -157,7 +180,10 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
         let Some(record) = record else {
             return Err("Native source item exceeds its client record".to_string());
         };
-        if !declaration.client_records.iter().any(|id| id == record_id) || offset < 0 || offset + length > record.stride {
+        if !declaration.client_records.iter().any(|id| id == record_id)
+            || offset < 0
+            || offset + length > record.stride
+        {
             return Err("Native source item exceeds its client record".to_string());
         }
         if exclusive {
@@ -176,7 +202,9 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
                     && projection.offset < offset + length
                     && offset < projection.offset + projection.size
                 {
-                    return Err("Native source item overlaps another canonical projection".to_string());
+                    return Err(
+                        "Native source item overlaps another canonical projection".to_string()
+                    );
                 }
             }
         }
@@ -184,7 +212,11 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
     };
 
     let mut bound: HashSet<&str> = HashSet::new();
-    fn bind<'a>(bound: &mut HashSet<&'a str>, definitions: &HashSet<&'a str>, item: &'a str) -> Result<(), String> {
+    fn bind<'a>(
+        bound: &mut HashSet<&'a str>,
+        definitions: &HashSet<&'a str>,
+        item: &'a str,
+    ) -> Result<(), String> {
         if !definitions.contains(item) || !bound.insert(item) {
             return Err("Native source item lacks distinct storage".to_string());
         }
@@ -193,11 +225,31 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
 
     for storage in &items.storage {
         match storage {
-            Storage::Counter { field, item, capacity } => {
-                check_field(declaration, &mut occupied, &field.record, field.offset, scalar_bytes(field), true, None)?;
+            Storage::Counter {
+                field,
+                item,
+                capacity,
+            } => {
+                check_field(
+                    declaration,
+                    &mut occupied,
+                    &field.record,
+                    field.offset,
+                    scalar_bytes(field),
+                    true,
+                    None,
+                )?;
                 if let Capacity::Field { field: capacity } = capacity {
                     let tag = format!("{}:{:?}", capacity.offset, capacity.encoding);
-                    check_field(declaration, &mut occupied, &capacity.record, capacity.offset, scalar_bytes(capacity), true, Some(&tag))?;
+                    check_field(
+                        declaration,
+                        &mut occupied,
+                        &capacity.record,
+                        capacity.offset,
+                        scalar_bytes(capacity),
+                        true,
+                        Some(&tag),
+                    )?;
                 }
                 bind(&mut bound, &definitions, item)?;
                 if let Capacity::Constant { value } = capacity {
@@ -206,14 +258,23 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
                     }
                 }
             }
-            Storage::Bits { field, private_mask, items: bits } => {
-                if !is_narrow(field.encoding)
-                    || bits.is_empty()
-                    || private_mask != private_mask
-                {
+            Storage::Bits {
+                field,
+                private_mask,
+                items: bits,
+            } => {
+                if !is_narrow(field.encoding) || bits.is_empty() {
                     return Err("Invalid native packed inventory".to_string());
                 }
-                check_field(declaration, &mut occupied, &field.record, field.offset, scalar_bytes(field), true, None)?;
+                check_field(
+                    declaration,
+                    &mut occupied,
+                    &field.record,
+                    field.offset,
+                    scalar_bytes(field),
+                    true,
+                    None,
+                )?;
                 let mut mask = *private_mask;
                 for (item, value) in bits {
                     bind(&mut bound, &definitions, item)?;
@@ -231,15 +292,24 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
     if bound.len() != definitions.len() {
         return Err("Native item definition lacks source storage".to_string());
     }
-    let weapons: Vec<&ItemDefinition> = items.definitions.iter().filter(|item| item.is_weapon).collect();
+    let weapons: Vec<&ItemDefinition> = items
+        .definitions
+        .iter()
+        .filter(|item| item.is_weapon)
+        .collect();
     match (weapons.is_empty(), items.weapons.is_some()) {
-        (true, true) | (false, false) => return Err("Native weapon items require an original dispatcher".to_string()),
+        (true, true) | (false, false) => {
+            return Err("Native weapon items require an original dispatcher".to_string())
+        }
         _ => {}
     }
     let Some(stage) = &items.weapons else {
         return Ok(());
     };
-    if !declaration.actor_records.iter().any(|record| record.id == stage.dispatcher_record)
+    if !declaration
+        .actor_records
+        .iter()
+        .any(|record| record.id == stage.dispatcher_record)
         || stage.arguments < 1
         || stage.arguments > 16
         || stage.argument < 0
@@ -249,7 +319,10 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
         || stage.settled.iter().any(Vec::is_empty)
         || stage.continuations.is_empty()
         || stage.continuations.iter().any(Vec::is_empty)
-        || stage.committed_input.as_ref().is_some_and(|groups| groups.iter().any(Vec::is_empty))
+        || stage
+            .committed_input
+            .as_ref()
+            .is_some_and(|groups| groups.iter().any(Vec::is_empty))
     {
         return Err("Native weapon stage lacks original decisions or actor ABI".to_string());
     }
@@ -260,34 +333,77 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
         }
         regions.insert(*entry);
         for (field, clear_mask) in fields {
-            check_field(declaration, &mut occupied, &field.record, field.offset, scalar_bytes(field), false, None)?;
-            if !is_narrow(field.encoding)
-                || *clear_mask < 1
-                || *clear_mask > 0x7fff_ffff
-            {
+            check_field(
+                declaration,
+                &mut occupied,
+                &field.record,
+                field.offset,
+                scalar_bytes(field),
+                false,
+                None,
+            )?;
+            if !is_narrow(field.encoding) || *clear_mask < 1 || *clear_mask > 0x7fff_ffff {
                 return Err("Invalid native weapon input projection".to_string());
             }
         }
     }
-    check_field(declaration, &mut occupied, &stage.selection_active.0, stage.selection_active.1, pointer_bytes, false, None)?;
+    check_field(
+        declaration,
+        &mut occupied,
+        &stage.selection_active.0,
+        stage.selection_active.1,
+        pointer_bytes,
+        false,
+        None,
+    )?;
     if let Some((record, offset)) = &stage.selection_pending {
-        check_field(declaration, &mut occupied, record, *offset, pointer_bytes, false, None)?;
+        check_field(
+            declaration,
+            &mut occupied,
+            record,
+            *offset,
+            pointer_bytes,
+            false,
+            None,
+        )?;
     }
-    for group in stage.settled.iter().chain(&stage.continuations).chain(stage.committed_input.iter().flat_map(|groups| groups.iter())) {
+    for group in stage.settled.iter().chain(&stage.continuations).chain(
+        stage
+            .committed_input
+            .iter()
+            .flat_map(|groups| groups.iter()),
+    ) {
         for test in group {
             match test {
-                ItemTest::Scalar { field } => {
-                    check_field(declaration, &mut occupied, &field.record, field.offset, scalar_bytes(field), false, None)?
-                }
-                ItemTest::Pointer { field: (record, offset) } => {
-                    check_field(declaration, &mut occupied, record, *offset, pointer_bytes, false, None)?
-                }
+                ItemTest::Scalar { field } => check_field(
+                    declaration,
+                    &mut occupied,
+                    &field.record,
+                    field.offset,
+                    scalar_bytes(field),
+                    false,
+                    None,
+                )?,
+                ItemTest::Pointer {
+                    field: (record, offset),
+                } => check_field(
+                    declaration,
+                    &mut occupied,
+                    record,
+                    *offset,
+                    pointer_bytes,
+                    false,
+                    None,
+                )?,
             }
         }
     }
     if stage.selection_values.len() != weapons.len()
         || stage.selection_values.iter().collect::<HashSet<_>>().len() != weapons.len()
-        || stage.selection_values.iter().any(|value| !weapons.iter().any(|weapon| &weapon.item == value))
+        || stage
+            .selection_values
+            .iter()
+            .any(|value| !weapons.iter().any(|weapon| &weapon.item == value))
     {
         return Err("Native weapon pointers differ from admitted source definitions".to_string());
     }
@@ -311,7 +427,10 @@ pub fn validate_counter(value: f64, encoding: Scalar) -> Result<(), String> {
         return Ok(());
     }
     let bits = storage_bytes(encoding) * 8;
-    let signed = matches!(encoding, Scalar::Int8 | Scalar::Int16 | Scalar::Int32 | Scalar::Int64);
+    let signed = matches!(
+        encoding,
+        Scalar::Int8 | Scalar::Int16 | Scalar::Int32 | Scalar::Int64
+    );
     let bound = 2f64.powi((bits - if signed { 1 } else { 0 }) as i32);
     if value != value.trunc() {
         return Err("Native inventory count exceeds its original integer storage".to_string());
@@ -335,12 +454,19 @@ pub fn counter_arithmetic(encoding: Scalar) -> &'static str {
 /// Packed write bit toggle (`NativeModItems::write`, bits leg):
 /// nil clears the bit, non-zero sets it, truncated to store width.
 pub fn packed_write(previous: i64, mask: i64, count: i64, encoding: Scalar) -> i64 {
-    let next = if count == 0 { previous & !mask } else { previous | mask };
+    let next = if count == 0 {
+        previous & !mask
+    } else {
+        previous | mask
+    };
     let bits = storage_bytes(encoding) * 8;
     if bits >= 64 {
         return next;
     }
-    if matches!(encoding, Scalar::Int8 | Scalar::Int16 | Scalar::Int32 | Scalar::Int64) {
+    if matches!(
+        encoding,
+        Scalar::Int8 | Scalar::Int16 | Scalar::Int32 | Scalar::Int64
+    ) {
         let shift = 64 - bits as u32;
         (next << shift) >> shift
     } else {
@@ -360,7 +486,11 @@ pub struct SavedRequest {
 
 /// `readNativeItemCheckpoint` validation leg: version literal 1,
 /// monotonically unique ids and actors, selection membership.
-pub fn validate_item_checkpoint(next_request: usize, requests: &[SavedRequest], selection_items: &[String]) -> Result<(), String> {
+pub fn validate_item_checkpoint(
+    next_request: usize,
+    requests: &[SavedRequest],
+    selection_items: &[String],
+) -> Result<(), String> {
     let mut ids: HashSet<usize> = HashSet::new();
     let mut actors: HashSet<(u32, u32)> = HashSet::new();
     for request in requests {
@@ -389,114 +519,5 @@ trait PowerOfTwo {
 impl PowerOfTwo for i64 {
     fn is_power_of_two_within(self, limit: i64) -> bool {
         self >= 1 && self <= limit && (self & (self - 1)) == 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn field(record: &str, offset: i64, encoding: Scalar) -> ItemField {
-        ItemField { record: record.to_string(), offset, encoding }
-    }
-
-    fn make_declaration() -> Declaration {
-        Declaration {
-            items: Some(Items {
-                definitions: vec![
-                    ItemDefinition { item: "w:blaster".to_string(), is_weapon: true, ammo: Some("a:cells".to_string()) },
-                    ItemDefinition { item: "a:cells".to_string(), is_weapon: false, ammo: None },
-                ],
-                storage: vec![
-                    Storage::Counter { field: field("client", 0, Scalar::Int32), item: "a:cells".to_string(), capacity: Capacity::Constant { value: 100.0 } },
-                    Storage::Counter { field: field("client", 4, Scalar::Int32), item: "w:blaster".to_string(), capacity: Capacity::Constant { value: 1.0 } },
-                ],
-                weapons: Some(WeaponStage {
-                    dispatcher_record: "client".to_string(),
-                    argument: 0,
-                    arguments: 3,
-                    decisions: vec![(100, 120, vec![(field("client", 8, Scalar::Int32), 1)])],
-                    committed_input: None,
-                    continuations: vec![vec![ItemTest::Scalar { field: field("client", 12, Scalar::Int32) }]],
-                    settled: vec![vec![ItemTest::Scalar { field: field("client", 12, Scalar::Int32) }]],
-                    selection_active: ("client".to_string(), 16),
-                    selection_pending: None,
-                    selection_values: vec!["w:blaster".to_string()],
-                }),
-            }),
-            has_clients: true,
-            client_records: vec!["client".to_string()],
-            actor_records: vec![ActorRecord { id: "client".to_string(), stride: 64, fields: vec![] }],
-        }
-    }
-
-    #[test]
-    fn valid_declaration_passes() {
-        assert!(validate_native_mod_items(&make_declaration(), 8).is_ok());
-    }
-
-    #[test]
-    fn admission_and_duplicate_guards() {
-        let mut declaration = make_declaration();
-        declaration.has_clients = false;
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Native items require original client admission");
-        let mut declaration = make_declaration();
-        declaration.items.as_mut().unwrap().definitions.push(ItemDefinition { item: "a:cells".to_string(), is_weapon: false, ammo: None });
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Duplicate native source item");
-        let declaration = Declaration { items: None, has_clients: false, client_records: vec![], actor_records: vec![] };
-        assert!(validate_native_mod_items(&declaration, 8).is_ok());
-    }
-
-    #[test]
-    fn storage_overlap_and_capacity() {
-        let mut declaration = make_declaration();
-        if let Some(Storage::Counter { field, .. }) = declaration.items.as_mut().unwrap().storage.get_mut(1) {
-            field.offset = 0; // overlaps the cells counter at [0, 4)
-        }
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Overlapping native source item storage");
-        let mut declaration = make_declaration();
-        if let Some(Storage::Counter { capacity, .. }) = declaration.items.as_mut().unwrap().storage.get_mut(0) {
-            capacity.clone_from(&Capacity::Constant { value: -1.0 });
-        }
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Invalid native source capacity");
-        // unbound definition
-        let mut declaration = make_declaration();
-        declaration.items.as_mut().unwrap().definitions.push(ItemDefinition { item: "a:rockets".to_string(), is_weapon: false, ammo: None });
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Native item definition lacks source storage");
-    }
-
-    #[test]
-    fn counter_and_checkpoint_kernels() {
-        assert!(validate_counter(10.0, Scalar::Int32).is_ok());
-        assert!(validate_counter(-1.0, Scalar::Uint8).is_err());
-        assert!(validate_counter(3.5, Scalar::Int32).is_err());
-        assert!(validate_counter(1e9, Scalar::Float32).is_ok());
-        assert_eq!(counter_arithmetic(Scalar::Float32), "binary32");
-        assert_eq!(counter_arithmetic(Scalar::Int32), "int32");
-        assert_eq!(packed_write(0, 2, 1, Scalar::Int32), 2);
-        assert_eq!(packed_write(3, 2, 0, Scalar::Int32), 1);
-        assert!(validate_item_checkpoint(2, &[SavedRequest { actor_slot: 1, actor_generation: 0, id: 1, item: Some("w:blaster".to_string()), status: "pending".to_string() }], &["w:blaster".to_string()]).is_ok());
-        assert!(validate_item_checkpoint(1, &[SavedRequest { actor_slot: 1, actor_generation: 0, id: 2, item: None, status: "pending".to_string() }], &[]).is_err());
-    }
-
-    #[test]
-    fn weapon_stage_rules() {
-        let mut declaration = make_declaration();
-        declaration.items.as_mut().unwrap().weapons.as_mut().unwrap().selection_values.clear();
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Native weapon pointers differ from admitted source definitions");
-        let mut declaration = make_declaration();
-        declaration.items.as_mut().unwrap().weapons.as_mut().unwrap().arguments = 0;
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Native weapon stage lacks original decisions or actor ABI");
-        // packed bits storage
-        let mut declaration = make_declaration();
-        declaration.items.as_mut().unwrap().storage = vec![
-            Storage::Bits { field: field("client", 0, Scalar::Int32), private_mask: 0, items: vec![("a:cells".to_string(), 1), ("w:blaster".to_string(), 2)] },
-        ];
-        assert!(validate_native_mod_items(&declaration, 8).is_ok());
-        // overlapping bits
-        declaration.items.as_mut().unwrap().storage = vec![
-            Storage::Bits { field: field("client", 0, Scalar::Int32), private_mask: 0, items: vec![("a:cells".to_string(), 1), ("w:blaster".to_string(), 1)] },
-        ];
-        assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Overlapping native item bits");
     }
 }

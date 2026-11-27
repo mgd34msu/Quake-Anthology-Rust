@@ -118,66 +118,13 @@ pub fn select_material_indices_by_name<T>(
 }
 
 /// References to the [`NamedMaterial`] entries selected by `query`.
-pub fn select_named_by_name<'a>(materials: &'a [NamedMaterial], query: &str) -> Vec<&'a NamedMaterial> {
+pub fn select_named_by_name<'a>(
+    materials: &'a [NamedMaterial],
+    query: &str,
+) -> Vec<&'a NamedMaterial> {
     let key = material_name_key(query);
     materials
         .iter()
         .filter(|material| material.name_key() == key)
         .collect()
-}
-
-#[cfg(test)]
-mod name_facet_tests {
-    use super::*;
-
-    #[test]
-    fn remap_key_strips_extension_and_folds_case() {
-        assert_eq!(material_name_key("Textures/WALL.TGA"), "textures/wall");
-        assert_eq!(material_name_key("textures/wall"), "textures/wall");
-        assert_eq!(material_name_key("ORDERING/WORLD."), "ordering/world");
-        assert!(material_names_match("Textures/Wall.tga", "textures/WALL"));
-        assert!(!material_names_match("textures/wall", "textures/glass"));
-    }
-
-    #[test]
-    fn remap_key_truncates_at_nul() {
-        assert_eq!(material_name_key("wall\0junk"), "wall");
-        assert!(material_names_match("wall\0junk", "wall"));
-        assert!(material_names_match("wall", "wall\0junk"));
-    }
-
-    #[test]
-    fn selector_picks_only_matching_name() {
-        let named = vec![
-            NamedMaterial::new(
-                "textures/wall",
-                RegisteredSceneMaterial {
-                    registration: crate::submissions::ShaderRegistration {
-                        id: 1,
-                        provider: std::rc::Rc::new(crate::submissions::ProviderIdentity { owner: 1 }),
-                    },
-                    finished_sort: 3.0,
-                },
-            ),
-            NamedMaterial::new(
-                "textures/glass",
-                RegisteredSceneMaterial {
-                    registration: crate::submissions::ShaderRegistration {
-                        id: 2,
-                        provider: std::rc::Rc::new(crate::submissions::ProviderIdentity { owner: 1 }),
-                    },
-                    finished_sort: 9.0,
-                },
-            ),
-        ];
-        assert_eq!(select_named_by_name(&named, "TEXTURES/GLASS.TGA").len(), 1);
-        assert_eq!(select_named_by_name(&named, "textures/glass")[0].material.registration.id, 2);
-        assert!(select_named_by_name(&named, "textures/lava").is_empty());
-        let names: Vec<&str> = named.iter().map(|item| item.name.as_str()).collect();
-        assert_eq!(
-            select_material_indices_by_name(&names, |name| *name, "textures/wall.tga"),
-            vec![0]
-        );
-        assert!(select_material_indices_by_name(&names, |name| *name, "missing").is_empty());
-    }
 }

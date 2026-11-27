@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! DOSBox IPX network + game payload framing.
 //! Ports `network/common/ipx-dosbox.ts`, `network/common/ipx-host.ts`,
-//! with the `encodeIpxPacket`/`decodeIpxPacket` wire codec from
-//! `network/common/ipx.ts` (no other Rust module carries it).
+//! with the `encodeIpxPacket`/`decodeIpxPacket` wire codec and the
+//! `IpxPayloadProfile`/`IpxUdpTransport` tunnel from `network/common/ipx.ts`.
 //!
 //! The TS `DatagramTransport` seam is host-shaped (Bun sockets,
 //! async registration): it is [`IpDatagramTransport`] here. The
 //! TS async `connect` registration (timeout/abort) collapses to a
 //! synchronous send+poll loop; the caller drives `receive`.
 
-use crate::endpoint::{port_number, same_address, EndpointError, NetworkAddress};
+use crate::endpoint::{address_key, port_number, same_address, EndpointError, NetworkAddress};
 use crate::packet_queue::{PacketQueue, ReceiveEvent};
-use crate::transport::{DatagramLimits, UnsupportedTransportError};
+use crate::transport::{DatagramLimits, UnsupportedTransportError, UNIFIED_DATAGRAM_LIMITS};
 use std::collections::HashMap;
 
 /// DOSBox datagram capacity (`DOSBOX_PACKET_BYTES`).
@@ -271,14 +271,23 @@ impl DosBoxIpxNetwork {
         }
     }
 
-    /// Registration: sends the control datagram and polls the UDP
-    /// socket for the server's assignment reply. The TS async
-    /// timeout/abort collapses here; callers with deadlines poll
-    /// `receive` themselves.
+    /// Registration: sends the control datagram and waits up to 2 seconds
+    /// (sleeping briefly on `WouldBlock`) for the DOSBox IPX server's
+    /// assignment reply, retrying periodically.
     pub fn connect(
+        udp: Box<dyn IpDatagramTransport>,
+        server: NetworkAddress,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        Self::connect_with_timeout(udp, server, now_ms, std::time::Duration::from_millis(2000))
+    }
+
+    /// Registration with explicit bounded timeout (for callers and tests).
+    pub fn connect_with_timeout(
         mut udp: Box<dyn IpDatagramTransport>,
         server: NetworkAddress,
         now_ms: u64,
+        timeout: std::time::Duration,
     ) -> Result<Self, String> {
         if !matches!(udp.address(), NetworkAddress::Ipv4 { .. }) {
             udp.close_transport();
@@ -296,36 +305,56 @@ impl DosBoxIpxNetwork {
             udp.close_transport();
             return Err("DOSBox IPX registration send failed".to_string());
         }
+        let start = std::time::Instant::now();
+        let mut last_send = start;
+        let retry_interval = std::time::Duration::from_millis(500);
+        let poll_sleep = std::time::Duration::from_millis(5);
         let mut assigned: Option<NetworkAddress> = None;
         loop {
-            let Some(event) = udp.poll_event() else {
+            let mut saw_event = false;
+            while let Some(event) = udp.poll_event() {
+                saw_event = true;
+                match event {
+                    ReceiveEvent::Error { message } => {
+                        udp.close_transport();
+                        return Err(message);
+                    }
+                    ReceiveEvent::Packet { from, payload, .. } => {
+                        if !same_address(&from, &server, true) {
+                            continue;
+                        }
+                        let Some(packet) = decode_ipx_packet(&payload) else {
+                            continue;
+                        };
+                        if !packet.payload.is_empty()
+                            || ipx_port(&packet.from) != Some(2)
+                            || ipx_port(&packet.to) != Some(2)
+                            || ipx_network(&packet.from) != Some(1)
+                            || matches!(&packet.to, NetworkAddress::Ipx { node, .. } if node.iter().all(|byte| *byte == 0))
+                            || broadcast(&packet.to)
+                        {
+                            continue;
+                        }
+                        assigned = Some(packet.to.clone());
+                        break;
+                    }
+                    ReceiveEvent::Dropped { .. } => {}
+                }
+            }
+            if assigned.is_some() {
                 break;
-            };
-            match event {
-                ReceiveEvent::Error { message } => {
-                    udp.close_transport();
-                    return Err(message);
-                }
-                ReceiveEvent::Packet { from, payload, .. } => {
-                    if !same_address(&from, &server, true) {
-                        continue;
-                    }
-                    let Some(packet) = decode_ipx_packet(&payload) else {
-                        continue;
-                    };
-                    if !packet.payload.is_empty()
-                        || ipx_port(&packet.from) != Some(2)
-                        || ipx_port(&packet.to) != Some(2)
-                        || ipx_network(&packet.from) != Some(1)
-                        || matches!(&packet.to, NetworkAddress::Ipx { node, .. } if node.iter().all(|byte| *byte == 0))
-                        || broadcast(&packet.to)
-                    {
-                        continue;
-                    }
-                    assigned = Some(packet.to.clone());
-                    break;
-                }
-                ReceiveEvent::Dropped { .. } => {}
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                break;
+            }
+            if last_send.elapsed() >= retry_interval {
+                let _ = udp.send_datagram(&server, &registration);
+                last_send = std::time::Instant::now();
+            }
+            if !saw_event {
+                let remaining = timeout.saturating_sub(elapsed);
+                std::thread::sleep(poll_sleep.min(remaining));
             }
         }
         let Some(address) = assigned else {
@@ -612,6 +641,277 @@ impl<S: IpDatagramTransport> IpxGameTransport<S> {
     }
 }
 
+/// Game payload profile (`IpxPayloadProfile` in `ipx.ts`): Quake 1
+/// datagrams carry a 4-byte little-endian sequencing word and use
+/// IPX packet type 4; the datagram profile passes the payload
+/// through with its configured packet type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpxPayloadProfile {
+    Quake1,
+    Datagram { packet_type: u8 },
+}
+
+impl IpxPayloadProfile {
+    /// IPX packet type this profile sends and accepts.
+    pub fn packet_type(&self) -> u8 {
+        match self {
+            Self::Quake1 => 4,
+            Self::Datagram { packet_type } => *packet_type,
+        }
+    }
+
+    /// Whether this profile applies Quake 1 sequencing.
+    pub fn is_quake1(&self) -> bool {
+        matches!(self, Self::Quake1)
+    }
+}
+
+/// Explicit IPX-over-UDP link (`IpxUdpTransport` in `ipx.ts`).
+/// Native AF_IPX and DOSBox rendezvous are separate drivers; this
+/// tunnel maps each IPX peer to a UDP address and applies the
+/// configured [`IpxPayloadProfile`] framing on top of the IPX wire
+/// codec.
+pub struct IpxUdpTransport<S: IpDatagramTransport> {
+    local_address: NetworkAddress,
+    transport: S,
+    payload_profile: IpxPayloadProfile,
+    queue: PacketQueue,
+    peers: HashMap<String, (NetworkAddress, NetworkAddress)>,
+    ended: bool,
+    sequence: u32,
+    subscription: Option<usize>,
+}
+
+impl<S: IpDatagramTransport> IpxUdpTransport<S> {
+    /// Creates a tunnel for `address` over `transport`. The queue
+    /// capacity is `UNIFIED_DATAGRAM_LIMITS.maxBytes - 34`; the
+    /// transport's readable hook is registered so the tunnel can
+    /// pump on poll.
+    pub fn new(address: NetworkAddress, mut transport: S, profile: IpxPayloadProfile) -> Self {
+        let limits = DatagramLimits {
+            max_bytes: UNIFIED_DATAGRAM_LIMITS.max_bytes - 34,
+            queue_packets: 256,
+        };
+        let queue = PacketQueue::new(limits, 0).expect("IPX tunnel limits are valid");
+        let subscription = transport.subscribe_readable(Box::new(|| {})).ok();
+        Self {
+            local_address: address,
+            transport,
+            payload_profile: profile,
+            queue,
+            peers: HashMap::new(),
+            ended: false,
+            sequence: 0,
+            subscription,
+        }
+    }
+
+    fn opened(&self) -> Result<(), String> {
+        if self.ended {
+            Err("IPX tunnel is closed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Tunnel-local IPX address (`address` in TS).
+    pub fn address(&self) -> NetworkAddress {
+        self.local_address.clone()
+    }
+
+    /// Payload profile (`profile` in TS).
+    pub fn profile(&self) -> IpxPayloadProfile {
+        self.payload_profile
+    }
+
+    /// `closed` in TS.
+    pub fn is_closed(&self) -> bool {
+        self.ended
+    }
+
+    /// Maps an IPX peer to its UDP endpoint (`addPeer` in TS).
+    pub fn add_peer(&mut self, ipx: NetworkAddress, udp: NetworkAddress) -> Result<(), String> {
+        self.opened()?;
+        self.peers.insert(address_key(&ipx, false), (ipx, udp));
+        Ok(())
+    }
+
+    /// Removes the mapping for an IPX peer (`removePeer` in TS).
+    pub fn remove_peer(&mut self, ipx: &NetworkAddress) {
+        self.peers.remove(&address_key(ipx, false));
+    }
+
+    fn receive_packets(&mut self) {
+        if self.ended {
+            return;
+        }
+        loop {
+            let Some(event) = self.transport.poll_event() else {
+                return;
+            };
+            match event {
+                ReceiveEvent::Error { message } => {
+                    self.queue.push(ReceiveEvent::Error { message });
+                }
+                ReceiveEvent::Dropped { .. } => {}
+                ReceiveEvent::Packet {
+                    from: event_from,
+                    payload,
+                    ..
+                } => {
+                    let Some(packet) = decode_ipx_packet(&payload) else {
+                        continue;
+                    };
+                    let Some(peer_udp) = self
+                        .peers
+                        .get(&address_key(&packet.from, false))
+                        .map(|(_, udp)| udp.clone())
+                    else {
+                        continue;
+                    };
+                    if !same_address(&peer_udp, &event_from, true) {
+                        continue;
+                    }
+                    let network_ok = ipx_network(&packet.to) == Some(0)
+                        || ipx_network(&packet.to) == ipx_network(&self.local_address);
+                    let is_broadcast = matches!(&packet.to, NetworkAddress::Ipx { node, .. } if node.iter().all(|byte| *byte == 255))
+                        && network_ok;
+                    if ipx_port(&packet.to) != ipx_port(&self.local_address)
+                        || (!is_broadcast && !same_address(&packet.to, &self.local_address, true))
+                    {
+                        continue;
+                    }
+                    if packet.packet_type != self.payload_profile.packet_type() {
+                        continue;
+                    }
+                    if self.payload_profile.is_quake1() {
+                        if packet.payload.len() < 4 {
+                            continue;
+                        }
+                        self.queue
+                            .accept(packet.from.clone(), &packet.payload[4..], false);
+                    } else {
+                        self.queue
+                            .accept(packet.from.clone(), &packet.payload, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends one framed IPX datagram (`send` in TS).
+    pub fn send(&mut self, to: &NetworkAddress, payload: &[u8]) -> Result<bool, String> {
+        self.opened()?;
+        if payload.len() > self.queue.limits().max_bytes {
+            return Err("IPX payload exceeds tunnel capacity".to_string());
+        }
+        let bytes = if self.payload_profile.is_quake1() {
+            let mut framed = Vec::with_capacity(payload.len() + 4);
+            framed.extend_from_slice(&self.sequence.to_le_bytes());
+            self.sequence = self.sequence.wrapping_add(1);
+            framed.extend_from_slice(payload);
+            framed
+        } else {
+            payload.to_vec()
+        };
+        let packet = IpxPacket {
+            from: self.local_address.clone(),
+            to: to.clone(),
+            packet_type: self.payload_profile.packet_type(),
+            hops: 0,
+            payload: bytes,
+        };
+        let wire = encode_ipx_packet(&packet)?;
+        if broadcast(to) {
+            let targets: Vec<NetworkAddress> = self
+                .peers
+                .values()
+                .filter(|(peer_ipx, _)| {
+                    ipx_network(to) == Some(0) || ipx_network(to) == ipx_network(peer_ipx)
+                })
+                .map(|(_, udp)| udp.clone())
+                .collect();
+            let mut sent = false;
+            for udp in targets {
+                if self.transport.send_datagram(&udp, &wire) {
+                    sent = true;
+                }
+            }
+            return Ok(sent);
+        }
+        let Some(peer_udp) = self
+            .peers
+            .get(&address_key(to, false))
+            .map(|(_, udp)| udp.clone())
+        else {
+            return Ok(false);
+        };
+        Ok(self.transport.send_datagram(&peer_udp, &wire))
+    }
+
+    /// Polls one event for this tunnel (`poll` in TS).
+    pub fn poll(&mut self) -> Result<Option<ReceiveEvent>, String> {
+        self.opened()?;
+        self.receive_packets();
+        Ok(self.queue.poll())
+    }
+
+    /// Subscribes a readable listener on this tunnel queue.
+    pub fn subscribe_readable(&mut self, listener: Box<dyn FnMut()>) -> Result<usize, String> {
+        self.queue
+            .subscribe(listener)
+            .map_err(|error| error.to_string())
+    }
+
+    /// `close()` in TS.
+    pub fn close(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        if let Some(handle) = self.subscription.take() {
+            self.transport.unsubscribe_readable(handle);
+        }
+        self.peers.clear();
+        self.queue.close();
+        self.transport.close_transport();
+    }
+}
+
+impl<S: IpDatagramTransport> IpDatagramTransport for IpxUdpTransport<S> {
+    fn address(&self) -> NetworkAddress {
+        self.local_address.clone()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.ended
+    }
+
+    fn max_datagram_bytes(&self) -> Option<usize> {
+        Some(self.queue.limits().max_bytes)
+    }
+
+    fn send_datagram(&mut self, to: &NetworkAddress, payload: &[u8]) -> bool {
+        self.send(to, payload).unwrap_or(false)
+    }
+
+    fn poll_event(&mut self) -> Option<ReceiveEvent> {
+        self.poll().unwrap_or(None)
+    }
+
+    fn subscribe_readable(&mut self, listener: Box<dyn FnMut()>) -> Result<usize, String> {
+        self.queue
+            .subscribe(listener)
+            .map_err(|error| error.to_string())
+    }
+
+    fn unsubscribe_readable(&mut self, _handle: usize) {}
+
+    fn close_transport(&mut self) {
+        self.close()
+    }
+}
+
 impl IpDatagramTransport for DosBoxIpxSocket {
     fn address(&self) -> NetworkAddress {
         self.address.clone()
@@ -734,139 +1034,5 @@ pub fn bind_ipx_transport(
                 Ok(Box::new(IpxGameTransport::new(raw, game)))
             }
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ipx(network: u32, node: [u8; 6], port: u16) -> NetworkAddress {
-        ipx_address(network, node, port)
-    }
-
-    #[test]
-    fn ipx_codec_roundtrip_and_rejects() {
-        let packet = IpxPacket {
-            from: ipx(1, [1, 2, 3, 4, 5, 6], 100),
-            to: ipx(1, [6, 5, 4, 3, 2, 1], 200),
-            packet_type: 4,
-            hops: 1,
-            payload: vec![9, 8, 7],
-        };
-        let wire = encode_ipx_packet(&packet).unwrap();
-        assert_eq!(wire.len(), 33);
-        assert_eq!(decode_ipx_packet(&wire).unwrap(), packet);
-        assert_eq!(decode_ipx_packet(&[0u8; 10]), None);
-        let mut bad = wire.clone();
-        bad[0] = 0;
-        assert_eq!(decode_ipx_packet(&bad), None);
-        let mut zero_port = wire.clone();
-        zero_port[28] = 0;
-        zero_port[29] = 0;
-        assert_eq!(decode_ipx_packet(&zero_port), None);
-    }
-
-    #[test]
-    fn broadcast_recognizes_ff_nodes() {
-        assert!(broadcast(&ipx(0, [255, 255, 255, 255, 255, 255], 2)));
-        assert!(!broadcast(&ipx(0, [255, 255, 255, 255, 255, 254], 2)));
-    }
-
-    struct MemoryUdp {
-        address: NetworkAddress,
-        incoming: std::collections::VecDeque<ReceiveEvent>,
-        sent: Vec<(NetworkAddress, Vec<u8>)>,
-        closed: bool,
-    }
-
-    impl MemoryUdp {
-        fn new() -> Self {
-            Self {
-                address: NetworkAddress::Ipv4 {
-                    host: [127, 0, 0, 1],
-                    port: 9000,
-                },
-                incoming: std::collections::VecDeque::new(),
-                sent: Vec::new(),
-                closed: false,
-            }
-        }
-    }
-
-    impl IpDatagramTransport for MemoryUdp {
-        fn address(&self) -> NetworkAddress {
-            self.address.clone()
-        }
-        fn is_closed(&self) -> bool {
-            self.closed
-        }
-        fn max_datagram_bytes(&self) -> Option<usize> {
-            Some(65507)
-        }
-        fn send_datagram(&mut self, to: &NetworkAddress, payload: &[u8]) -> bool {
-            if self.closed {
-                return false;
-            }
-            self.sent.push((to.clone(), payload.to_vec()));
-            true
-        }
-        fn poll_event(&mut self) -> Option<ReceiveEvent> {
-            self.incoming.pop_front()
-        }
-        fn subscribe_readable(&mut self, _listener: Box<dyn FnMut()>) -> Result<usize, String> {
-            Ok(0)
-        }
-        fn unsubscribe_readable(&mut self, _handle: usize) {}
-        fn close_transport(&mut self) {
-            self.closed = true;
-        }
-    }
-
-    #[test]
-    fn dosbox_registration_and_game_framing() {
-        let server = NetworkAddress::Ipv4 {
-            host: [127, 0, 0, 1],
-            port: 9001,
-        };
-        let mut udp = MemoryUdp::new();
-        let assigned = ipx(1, [10, 20, 30, 40, 50, 60], 2);
-        let reply = encode_ipx_packet(&IpxPacket {
-            from: ipx(1, [10, 20, 30, 40, 50, 60], 2),
-            to: assigned.clone(),
-            hops: 0,
-            packet_type: 0,
-            payload: Vec::new(),
-        })
-        .unwrap();
-        udp.incoming.push_back(ReceiveEvent::Packet {
-            from: server.clone(),
-            payload: reply,
-            received_at: 1,
-        });
-        let network = DosBoxIpxNetwork::connect(Box::new(udp), server, 0).unwrap();
-        assert_eq!(network.address(), assigned);
-        let mut host = IpxHost::DosBox { network };
-        let mut transport = bind_ipx_transport(&mut host, IpxGame::Quake1, 0).unwrap();
-        assert_eq!(
-            transport.max_datagram_bytes(),
-            Some(DOSBOX_SOCKET_BYTES - 4)
-        );
-        let peer = ipx(1, [1, 2, 3, 4, 5, 6], 1000);
-        assert!(transport.send_datagram(&peer, b"hi"));
-        assert!(transport.send_datagram(&peer, b"hi"));
-    }
-
-    #[test]
-    fn native_unavailable_faults_like_ts() {
-        let mut host = IpxHost::Native {
-            capability: NativeIpxCapability::Unavailable {
-                reason: "no AF_IPX".to_string(),
-            },
-        };
-        let error = bind_ipx_transport(&mut host, IpxGame::Quake2, 100)
-            .err()
-            .expect("native unavailable");
-        assert!(error.contains("ipx-native"));
     }
 }

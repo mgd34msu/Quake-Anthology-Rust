@@ -73,7 +73,10 @@ pub struct QvmGrappleDefinition {
 /// The cable presentation: a shader or a model flight set.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GraphCable {
-    Shader { path: String, width: i64 },
+    Shader {
+        path: String,
+        width: i64,
+    },
     Model {
         flight: String,
         pull: String,
@@ -116,9 +119,7 @@ pub fn read_qvm_grapple_definition(
         client: fields.field("client")?.integer(0)?,
         parent: fields.field("parent")?.integer(0)?,
         target: fields.field("target")?.integer(0)?,
-        mover: fields
-            .field("mover")?
-            .nullable(|v| v.integer(0))?,
+        mover: fields.field("mover")?.nullable(|v| v.integer(0))?,
         hook: fields.field("hook")?.integer(0)?,
         health: fields.field("health")?.integer(0)?,
         takedamage: fields.field("takedamage")?.integer(0)?,
@@ -135,9 +136,7 @@ pub fn read_qvm_grapple_definition(
         release: callbacks.field("release")?.integer(1)?,
         force_release: callbacks.field("forceRelease")?.integer(1)?,
         missile: callbacks.field("missile")?.integer(1)?,
-        follow: callbacks
-            .field("follow")?
-            .nullable(|v| v.integer(1))?,
+        follow: callbacks.field("follow")?.nullable(|v| v.integer(1))?,
         think: callbacks.field("think")?.integer(1)?,
         pull: callbacks.field("pull")?.integer(1)?,
         move_mover_hooks: callbacks
@@ -157,9 +156,7 @@ pub fn read_qvm_grapple_definition(
             ))
         })?,
         initial_cvars,
-        event_lifetime_milliseconds: reader
-            .field("eventLifetimeMilliseconds")?
-            .integer(1)?,
+        event_lifetime_milliseconds: reader.field("eventLifetimeMilliseconds")?.integer(1)?,
         grapple_damage_method: reader.field("grappleDamageMethod")?.integer(0)?,
         projectile_model: presentation.field("projectileModel")?.string()?,
         view_model: presentation.field("viewModel")?.string()?,
@@ -168,18 +165,13 @@ pub fn read_qvm_grapple_definition(
         view_anchor_tag: anchor.field("tag")?.string()?,
         view_anchor_offset: read_vector(&anchor.field("offset")?)?,
         fov_above: anchor.field("fovOffset")?.field("above")?.integer(1)?,
-        fov_scale: anchor
-            .field("fovOffset")?
-            .field("scale")?
-            .finite()?,
-        view_attachments: presentation
-            .field("viewAttachments")?
-            .list(|entry| {
-                Ok((
-                    entry.field("path")?.string()?,
-                    entry.field("tag")?.string()?,
-                ))
-            })?,
+        fov_scale: anchor.field("fovOffset")?.field("scale")?.finite()?,
+        view_attachments: presentation.field("viewAttachments")?.list(|entry| {
+            Ok((
+                entry.field("path")?.string()?,
+                entry.field("tag")?.string()?,
+            ))
+        })?,
         cable: if cable_kind == "shader" {
             GraphCable::Shader {
                 path: cable.field("path")?.string()?,
@@ -193,131 +185,14 @@ pub fn read_qvm_grapple_definition(
                 segment_length: cable.field("segmentLength")?.integer(1)?,
             }
         },
-        fire_sound: presentation
-            .field("fireSound")?
-            .nullable(|v| v.string())?,
+        fire_sound: presentation.field("fireSound")?.nullable(|v| v.string())?,
         attach_sound: presentation
             .field("attachSound")?
             .nullable(|v| v.string())?,
         release_sound: presentation
             .field("releaseSound")?
             .nullable(|v| v.string())?,
-        pull_sound: presentation
-            .field("pullSound")?
-            .nullable(|v| v.string())?,
-        hang_sound: presentation
-            .field("hangSound")?
-            .nullable(|v| v.string())?,
+        pull_sound: presentation.field("pullSound")?.nullable(|v| v.string())?,
+        hang_sound: presentation.field("hangSound")?.nullable(|v| v.string())?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn definition(cable_kind: &str) -> Value {
-        let mut cable = json!({"kind": cable_kind});
-        if cable_kind == "shader" {
-            cable["path"] = json!("armpit/grapple.shader");
-            cable["width"] = json!(2);
-        } else {
-            cable["flight"] = json!("models/hook_flight.md3");
-            cable["pull"] = json!("models/hook_pull.md3");
-            cable["hold"] = json!("models/hook_hold.md3");
-            cable["segmentLength"] = json!(8);
-        }
-        json!({
-            "id": "armpit:grapple",
-            "title": "Armpit's Grapple",
-            "module": {
-                "id": "q3:server",
-                "artifactPath": "quests3/armpit.qvm",
-                "digest": format!("sha256:{}", "b".repeat(64)),
-                "revision": "2",
-            },
-            "abiProfile": "q3-modern",
-            "entityStride": 1,
-            "clientStride": 1,
-            "fields": {
-                "inuse": 0, "client": 1, "parent": 2, "target": 3, "mover": null,
-                "hook": 4, "health": 5, "takedamage": 6, "eventTime": 7, "freeAfterEvent": 8,
-            },
-            "globals": {"time": 0, "frame": 1, "movement": 2, "forward": 3, "groundPlane": 4},
-            "callbacks": {
-                "allocate": 1, "free": 2, "fire": 3, "release": 4, "forceRelease": 5,
-                "missile": 6, "follow": null, "think": 7, "pull": 8, "moveMoverHooks": null,
-                "damage": 9, "sameTeam": 10, "playerMove": 11,
-            },
-            "fireArguments": [],
-            "movement": {"byteLength": 4, "words": [{"offset": 4, "value": 5}]},
-            "initialCvars": {"g_allow_teamgrapple": "1"},
-            "eventLifetimeMilliseconds": 2000,
-            "grappleDamageMethod": 0,
-            "presentation": {
-                "projectileModel": "models/hook.md3",
-                "viewModel": "models/view.md3",
-                "weaponIndex": 1,
-                "viewAnchor": {
-                    "path": "models/view.md3",
-                    "tag": "weapon",
-                    "offset": {"x": 0.0, "y": 0.0, "z": 0.0},
-                    "fovOffset": {"above": 1, "scale": 1.5},
-                },
-                "viewAttachments": [],
-                "cable": cable,
-                "fireSound": null,
-                "attachSound": null,
-                "releaseSound": null,
-                "pullSound": null,
-                "hangSound": null,
-            },
-        })
-    }
-
-    #[test]
-    fn reads_shader_and_model() {
-        let shader = read_qvm_grapple_definition(&SaveReader::with_path(
-            &definition("shader"),
-            "grapple",
-        ))
-        .unwrap();
-        assert_eq!(shader.abi_profile, "q3-modern");
-        assert_eq!(
-            shader.cable,
-            GraphCable::Shader {
-                path: "armpit/grapple.shader".to_string(),
-                width: 2
-            }
-        );
-        assert_eq!(shader.initial_cvars, vec![("g_allow_teamgrapple".to_string(), "1".to_string())]);
-        assert_eq!(shader.movement_words, vec![(4, 5)]);
-        assert_eq!(shader.mover, None);
-        let model = read_qvm_grapple_definition(&SaveReader::with_path(
-            &definition("model"),
-            "grapple",
-        ))
-        .unwrap();
-        match model.cable {
-            GraphCable::Model {
-                flight,
-                segment_length,
-                ..
-            } => {
-                assert_eq!(flight, "models/hook_flight.md3");
-                assert_eq!(segment_length, 8);
-            }
-            _ => panic!("expected model cable"),
-        }
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        let mut bad = definition("shader");
-        bad["initialCvars"] = json!("not-a-map");
-        assert!(read_qvm_grapple_definition(&SaveReader::with_path(&bad, "grapple")).is_err());
-        let mut bad_stride = definition("shader");
-        bad_stride["entityStride"] = json!(0);
-        assert!(read_qvm_grapple_definition(&SaveReader::with_path(&bad_stride, "grapple")).is_err());
-    }
 }

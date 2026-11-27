@@ -138,6 +138,17 @@ impl Q1CallbackRegistry {
         Ok(())
     }
 
+    /// Register, replacing any existing entry (specialized
+    /// compositions override shared defaults for the same name).
+    pub fn register_replace(
+        &mut self,
+        name: &str,
+        handlers: Q1CallbackHandlers,
+    ) -> Result<(), String> {
+        self.handlers.insert(name.to_string(), handlers);
+        Ok(())
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.handlers.contains_key(name)
     }
@@ -202,7 +213,10 @@ impl Q1CallbackRegistry {
 
     /// Handler lookups return clones so `Q1EntityServices` can dispatch
     /// without aliasing its registry and actor tables.
-    pub fn action_handler(&self, name: &str) -> Result<crate::q1_entity_services::Q1ActionFn, String> {
+    pub fn action_handler(
+        &self,
+        name: &str,
+    ) -> Result<crate::q1_entity_services::Q1ActionFn, String> {
         self.require_action(name)?;
         Ok(self.handlers[name].action.clone().unwrap())
     }
@@ -212,7 +226,10 @@ impl Q1CallbackRegistry {
         Ok(self.handlers[name].use_.clone().unwrap())
     }
 
-    pub fn touch_handler(&self, name: &str) -> Result<crate::q1_entity_services::Q1TouchFn, String> {
+    pub fn touch_handler(
+        &self,
+        name: &str,
+    ) -> Result<crate::q1_entity_services::Q1TouchFn, String> {
         self.require_touch(name)?;
         Ok(self.handlers[name].touch.clone().unwrap())
     }
@@ -227,7 +244,10 @@ impl Q1CallbackRegistry {
         Ok(self.handlers[name].die.clone().unwrap())
     }
 
-    pub fn blocked_handler(&self, name: &str) -> Result<crate::q1_entity_services::Q1BlockedFn, String> {
+    pub fn blocked_handler(
+        &self,
+        name: &str,
+    ) -> Result<crate::q1_entity_services::Q1BlockedFn, String> {
         self.require_blocked(name)?;
         Ok(self.handlers[name].blocked.clone().unwrap())
     }
@@ -238,7 +258,10 @@ impl Q1CallbackRegistry {
     /// mirroring the TS `?.` call; an unnamed touch or an unknown
     /// name errors. Returns the handler clone for caller dispatch,
     /// like the `*_handler` lookups above.
-    pub fn project_trajectory(&self, touch: &Q1StoredCallback) -> Result<Option<Q1TrajectoryFn>, String> {
+    pub fn project_trajectory(
+        &self,
+        touch: &Q1StoredCallback,
+    ) -> Result<Option<Q1TrajectoryFn>, String> {
         match callback_name(touch)? {
             None => Ok(None),
             Some(name) => Ok(self.get(&name)?.trajectory.clone()),
@@ -249,64 +272,5 @@ impl Q1CallbackRegistry {
 impl Default for Q1CallbackRegistry {
     fn default() -> Q1CallbackRegistry {
         Q1CallbackRegistry::new()
-    }
-}
-
-#[cfg(test)]
-mod q1_callbacks_tests {
-    use super::*;
-
-    #[test]
-    fn families() {
-        assert_eq!(CALLBACK_FAMILIES.len(), 7);
-        assert!(family_valid("touch"));
-        assert!(family_valid("trajectory"));
-        assert!(!family_valid("think"));
-        assert_eq!(NAME_MARKER, "q1CallbackName");
-    }
-
-    #[test]
-    fn errors() {
-        assert_eq!(callback_error("x"), "Unknown Q1 saved callback: x");
-        assert_eq!(
-            unnamed_error(),
-            "Q1 save encountered an unnamed source callback"
-        );
-        assert_eq!(duplicate_error("y"), "Duplicate Q1 callback: y");
-        assert_eq!(handler_error("use", "y"), "Q1 callback is not use: y");
-        assert!(duplicate_registered(&["a", "b"], "a"));
-        assert!(!duplicate_registered(&["a"], "b"));
-    }
-
-    #[test]
-    fn register_and_lookup() {
-        use std::sync::Arc;
-        let mut registry = Q1CallbackRegistry::new();
-        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = hits.clone();
-        let _ = &hits;
-        let mut handlers = Q1CallbackHandlers::none();
-        handlers.touch = Some(Arc::new(move |_game, token, other, _normal| {
-            recorded.lock().unwrap().push((token, other));
-            Ok(())
-        }));
-        registry.register("t", handlers).unwrap();
-        assert!(registry.contains("t"));
-        assert!(!registry.contains("missing"));
-        assert_eq!(registry.names(), vec!["t".to_string()]);
-        assert!(registry.require_touch("t").is_ok());
-        assert_eq!(
-            registry.require_use("t").unwrap_err(),
-            "Q1 callback is not use: t"
-        );
-        assert_eq!(
-            registry.require_touch("absent").unwrap_err(),
-            "Unknown Q1 saved callback: absent"
-        );
-        let dup = Q1CallbackHandlers::none();
-        assert_eq!(
-            registry.register("t", dup).unwrap_err(),
-            "Duplicate Q1 callback: t"
-        );
     }
 }

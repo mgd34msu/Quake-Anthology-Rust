@@ -27,7 +27,11 @@ pub const DEFAULT_MODEL_REPLACEMENT_POLICY: ModelReplacementPolicy = ModelReplac
 
 /// `loadModelReplacement` in `render/scene/models/replacements.ts`.
 pub fn load_model_replacement(family: GameFamily, policy: &ModelReplacementPolicy) -> bool {
-    family == GameFamily::Q1 || (family == GameFamily::Q2 && policy.q2_load)
+    match family {
+        GameFamily::Q1 => policy.q1_enhanced,
+        GameFamily::Q2 => policy.q2_load,
+        GameFamily::Q3 => false,
+    }
 }
 
 /// Alias model kind tag for `DecodedModel`/`ModelReplacement` in `contracts/scene.ts`.
@@ -104,9 +108,7 @@ fn with_replacement(entity: &SceneEntityModel) -> Option<SceneEntityModel> {
 
 /// `replacementEntity` in `render/scene/models/replacements.ts`.
 pub fn replacement_entity(entity: &SceneEntityModel) -> Option<SceneEntityModel> {
-    if entity.model.alias().is_none() {
-        return None;
-    }
+    entity.model.alias()?;
     with_replacement(entity)
 }
 
@@ -136,6 +138,3 @@ pub fn select_model_entity(
     }
     replacement_entity(entity).unwrap_or_else(|| entity.clone())
 }
-
-#[cfg(test)]
-mod tests;

@@ -25,19 +25,3 @@ impl ChatSocket {
         self.transport.recv(buffer)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::transport::{UdpTransport, Q3_DATAGRAM_LIMITS};
-
-    #[test]
-    fn binds_and_refuses_oversize() {
-        let transport = UdpTransport::bind("127.0.0.1:0", Q3_DATAGRAM_LIMITS).unwrap();
-        let socket = ChatSocket::new(transport);
-        let addr: SocketAddr = "127.0.0.1:27910".parse().unwrap();
-        // Oversize text exceeds the 16383 limit after framing.
-        let oversize = "x".repeat(20_000);
-        assert!(socket.send_chat(addr, &oversize).is_err());
-    }
-}

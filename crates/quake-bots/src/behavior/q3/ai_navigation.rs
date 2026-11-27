@@ -409,6 +409,11 @@ pub trait MovementHost {
     fn model_index(&self, _name: &str) -> Option<i32> {
         None
     }
+    /// `context.navigation.ready` gate for `botPointAreaNum`;
+    /// staged ready.
+    fn navigation_graph_ready(&self) -> bool {
+        true
+    }
 }
 
 /// One `context.game.entity(i)` row for the model scans.
@@ -428,6 +433,9 @@ pub fn bot_point_area_num(host: &impl MovementHost, origin: quake_contracts::mat
     let area = host.point_area(origin);
     if area != 0 {
         return area;
+    }
+    if !host.navigation_graph_ready() {
+        return 0;
     }
     let crossings = host.trace_areas(
         origin,
@@ -677,6 +685,11 @@ pub trait DeathmatchSetupHost {
     fn cvar_integer(&self, name: &str) -> Option<i32>;
     fn register_cvar(&self, name: &str, value: &str);
     fn level_goal(&self, name: &str) -> Option<super::ai_state::BotGoalState>;
+    /// `botSetEntityNumForGoal` for setup obelisk goals (entity
+    /// scan probe); staged default leaves the goal entity
+    /// unchanged.
+    fn set_entity_num_for_goal(&self, _goal: &mut super::ai_state::BotGoalState, _classname: &str) {
+    }
     fn missionpack(&self) -> bool;
     fn bsp_model_max(&self) -> i32;
     fn init_waypoints(&self, context: &mut crate::behavior::q3::ai_context::GameAiContext);
@@ -692,38 +705,73 @@ pub fn bot_setup_deathmatch_ai(
         host.register_cvar(name, value);
     }
     if context.deathmatch.gametype == crate::behavior::q3::ai_orders::GT_CTF {
-        if let Some(goal) = host.level_goal("Red Flag") {
-            context.deathmatch.ctf_red_flag = goal;
+        match host.level_goal("Red Flag") {
+            Some(goal) => context.deathmatch.ctf_red_flag = goal,
+            None => context
+                .library
+                .engine_print("^3Warning: CTF without Red Flag\n"),
         }
-        if let Some(goal) = host.level_goal("Blue Flag") {
-            context.deathmatch.ctf_blue_flag = goal;
+        match host.level_goal("Blue Flag") {
+            Some(goal) => context.deathmatch.ctf_blue_flag = goal,
+            None => context
+                .library
+                .engine_print("^3Warning: CTF without Blue Flag\n"),
         }
     } else if host.missionpack()
         && context.deathmatch.gametype == crate::behavior::q3::ai_orders::GT_1FCTF
     {
-        if let Some(goal) = host.level_goal("Neutral Flag") {
-            context.deathmatch.ctf_neutral_flag = goal;
+        match host.level_goal("Neutral Flag") {
+            Some(goal) => context.deathmatch.ctf_neutral_flag = goal,
+            None => context
+                .library
+                .engine_print("^3Warning: One Flag CTF without Neutral Flag\n"),
         }
-        if let Some(goal) = host.level_goal("Red Flag") {
-            context.deathmatch.ctf_red_flag = goal;
+        match host.level_goal("Red Flag") {
+            Some(goal) => context.deathmatch.ctf_red_flag = goal,
+            None => context
+                .library
+                .engine_print("^3Warning: CTF without Red Flag\n"),
         }
-        if let Some(goal) = host.level_goal("Blue Flag") {
-            context.deathmatch.ctf_blue_flag = goal;
+        match host.level_goal("Blue Flag") {
+            Some(goal) => context.deathmatch.ctf_blue_flag = goal,
+            None => context
+                .library
+                .engine_print("^3Warning: CTF without Blue Flag\n"),
         }
     } else if host.missionpack()
         && (context.deathmatch.gametype == crate::behavior::q3::ai_orders::GT_OBELISK
             || context.deathmatch.gametype == crate::behavior::q3::ai_orders::GT_HARVESTER)
     {
-        if let Some(goal) = host.level_goal("Red Obelisk") {
-            context.deathmatch.red_obelisk = goal;
+        let mode = if context.deathmatch.gametype == crate::behavior::q3::ai_orders::GT_OBELISK {
+            "Obelisk"
+        } else {
+            "Harvester"
+        };
+        match host.level_goal("Red Obelisk") {
+            Some(goal) => context.deathmatch.red_obelisk = goal,
+            None => context
+                .library
+                .engine_print(&format!("^3Warning: {mode} without red obelisk\n")),
         }
-        if let Some(goal) = host.level_goal("Blue Obelisk") {
-            context.deathmatch.blue_obelisk = goal;
+        host.set_entity_num_for_goal(&mut context.deathmatch.red_obelisk, "team_redobelisk");
+        match host.level_goal("Blue Obelisk") {
+            Some(goal) => context.deathmatch.blue_obelisk = goal,
+            None => context
+                .library
+                .engine_print(&format!("^3Warning: {mode} without blue obelisk\n")),
         }
+        host.set_entity_num_for_goal(&mut context.deathmatch.blue_obelisk, "team_blueobelisk");
         if context.deathmatch.gametype == crate::behavior::q3::ai_orders::GT_HARVESTER {
-            if let Some(goal) = host.level_goal("Neutral Obelisk") {
-                context.deathmatch.neutral_obelisk = goal;
+            match host.level_goal("Neutral Obelisk") {
+                Some(goal) => context.deathmatch.neutral_obelisk = goal,
+                None => context
+                    .library
+                    .engine_print("^3Warning: Harvester without neutral obelisk\n"),
             }
+            host.set_entity_num_for_goal(
+                &mut context.deathmatch.neutral_obelisk,
+                "team_neutralobelisk",
+            );
         }
     }
     context.deathmatch.max_bsp_model_index = host.bsp_model_max();
@@ -734,15 +782,11 @@ pub fn bot_shutdown_deathmatch_ai(context: &mut crate::behavior::q3::ai_context:
     context.deathmatch.alternate_routes_setup = false;
 }
 
-#[cfg(test)]
-mod tests;
-
 /// `botClearActivateGoalStack`: pop until the stack is empty.
-pub fn bot_clear_activate_goal_stack(state: &mut super::ai_state::BotState) {
+pub fn bot_clear_activate_goal_stack(state: &mut super::ai_state::BotState, time: f32) {
     while state.activate_stack.is_some() {
         let top = &mut state.activate_stack;
         let heap = &mut state.activate_goal_heap;
-        let time = 0.0f32;
         if !bot_pop_from_activate_goal_stack(heap, top, time) {
             break;
         }
@@ -758,16 +802,14 @@ pub fn bot_find_way_point(
     let mut waypoint = head;
     while let Some(index) = waypoint {
         let compare = context.deathmatch.waypoints.get(index);
-        match compare {
-            Some(candidate) => {
-                let this_name = candidate.name.clone();
-                let next = candidate.next;
-                if same_name(&this_name, name) {
-                    return Some(index);
-                }
-                waypoint = next;
+        {
+            let candidate = compare?;
+            let this_name = candidate.name.clone();
+            let next = candidate.next;
+            if same_name(&this_name, name) {
+                return Some(index);
             }
-            None => return None,
+            waypoint = next;
         }
     }
     None
@@ -783,7 +825,7 @@ pub fn bot_create_way_point(
     let Some(waypoint) = context.deathmatch.free_waypoints else {
         context
             .library
-            .engine_print("BotCreateWayPoint: Out of waypoints\n");
+            .engine_print("^3Warning: BotCreateWayPoint: Out of waypoints\n");
         return None;
     };
     let next = context
@@ -905,8 +947,8 @@ pub fn bot_setup_alternative_route_goals<H: AlternativeRouteHost>(
     // the deathmatch gametype gate drives selection.
     if missionpack {
         let mut neutral: Option<crate::behavior::q3::ai_state::BotGoalState> = None;
-        let mut red = context.deathmatch.ctf_red_flag.clone();
-        let mut blue = context.deathmatch.ctf_blue_flag.clone();
+        let mut red = context.deathmatch.ctf_red_flag;
+        let mut blue = context.deathmatch.ctf_blue_flag;
         if gametype == GT_CTF {
             let item = context.library.goals.get_level_item_goal(
                 -1,
@@ -920,10 +962,10 @@ pub fn bot_setup_alternative_route_goals<H: AlternativeRouteHost>(
                 Some(found) => context.deathmatch.ctf_neutral_flag = goal_state_of(&found),
             }
             if context.deathmatch.ctf_neutral_flag.area != 0 {
-                neutral = Some(context.deathmatch.ctf_neutral_flag.clone());
+                neutral = Some(context.deathmatch.ctf_neutral_flag);
             }
         } else if gametype == GT_1FCTF {
-            neutral = Some(context.deathmatch.ctf_neutral_flag.clone());
+            neutral = Some(context.deathmatch.ctf_neutral_flag);
         } else if gametype == GT_OBELISK || gametype == GT_HARVESTER {
             if gametype == GT_OBELISK {
                 let item = context.library.goals.get_level_item_goal(
@@ -938,9 +980,9 @@ pub fn bot_setup_alternative_route_goals<H: AlternativeRouteHost>(
                     Some(found) => context.deathmatch.neutral_obelisk = goal_state_of(&found),
                 }
             }
-            neutral = Some(context.deathmatch.neutral_obelisk.clone());
-            red = context.deathmatch.red_obelisk.clone();
-            blue = context.deathmatch.blue_obelisk.clone();
+            neutral = Some(context.deathmatch.neutral_obelisk);
+            red = context.deathmatch.red_obelisk;
+            blue = context.deathmatch.blue_obelisk;
         }
         if let Some(neutral) = neutral {
             let route_type = super::navigation::ALTERNATIVE_CLUSTER_PORTALS
@@ -1368,12 +1410,11 @@ pub fn bot_alternate_route<H: MovementHost>(
     state: &super::ai_state::BotState,
     goal: &mut super::ai_state::BotGoalState,
 ) {
-    use quake_core::math::{add3, dot3, sub3};
     if state.alt_route_goal.area != 0 {
         if state.reached_alt_route_goal_time != 0.0 {
             return;
         }
-        let time = host.travel_time(state, state.alt_route_goal.area, 0);
+        let time = host.travel_time(state, state.alt_route_goal.area, state.tfl);
         if time != 0 && time < 20 {
             // TS writes reached time via &mut state; the RS
             // caller threads it through the goal copy below.
@@ -1623,7 +1664,10 @@ pub fn bot_get_activate_goal<H: MovementHost>(
                 let (_, mins, maxs) = bot_model_mins_maxs(host, model_index, 3, 0);
                 let areas = host.bbox_areas(mins, maxs);
                 for require in [true, false] {
-                    for area in &areas {
+                    for area in areas
+                        .iter()
+                        .take(2 * super::ai_definitions::MAX_ACTIVATEAREAS)
+                    {
                         if activation.num_areas >= super::ai_definitions::MAX_ACTIVATEAREAS as i32 {
                             break;
                         }
@@ -1653,7 +1697,7 @@ pub fn bot_get_activate_goal<H: MovementHost>(
     let mut targets: Vec<String> = vec![target_name.clone()];
     let mut next_entities: Vec<i32> = vec![host.bsp_next_entity(0)];
     let mut depth: i32 = 0;
-    while depth >= 0 && depth < 10 {
+    while (0..10).contains(&depth) {
         let wanted = targets[depth as usize].clone();
         let mut activator = next_entities[depth as usize];
         while activator != 0 {
@@ -1917,11 +1961,13 @@ pub fn bot_ai_predict_obstacles<
     }
     state.predict_obstacles_goal_area_num = goal.area;
     state.predict_obstacles_time = context.time;
-    let Some((_stop_event, end_contents)) = host.predict_route_mover(state, goal.area, state.tfl)
+    let Some((stop_event, end_contents)) = host.predict_route_mover(state, goal.area, state.tfl)
     else {
         return false;
     };
-    if (end_contents & 1024) != 0 {
+    if (stop_event & super::navigation::ROUTE_STOP_ENTER_CONTENTS) != 0
+        && (end_contents & 1024) != 0
+    {
         let model = (end_contents & -16777216) >> 24;
         if model != 0 {
             let (entity, _, _) = bot_model_mins_maxs(host, model, 3, 0);

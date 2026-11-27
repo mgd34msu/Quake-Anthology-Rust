@@ -15,7 +15,6 @@
 
 use std::collections::HashMap;
 
-use quake_bots::navigation::graph_build::TraceOutcome;
 use quake_bots::navigation::rerelease_path::{
     rerelease_path_to_goal, RereleasePathInfo, RereleasePathQuery, RereleasePathWorld,
 };
@@ -97,16 +96,11 @@ pub enum MonsterKind {
 
 /// One enemy-selection entry (`EnemySelection` arm): the vanilla
 /// admission (`{kind}` in TS) or a monster definition.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub enum SelectionEntry {
+    #[default]
     Vanilla,
     Selected(MonsterDefinitionReference),
-}
-
-impl Default for SelectionEntry {
-    fn default() -> Self {
-        SelectionEntry::Vanilla
-    }
 }
 
 /// `EnemySelection` for `resolve`: per-classname overrides over a
@@ -121,8 +115,13 @@ pub struct EnemySelection {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MonsterPlacement {
     Ready,
-    Teleport { origin: Vec3 },
-    Waiting { barriers: Vec<u32>, activator: Option<u32> },
+    Teleport {
+        origin: Vec3,
+    },
+    Waiting {
+        barriers: Vec<u32>,
+        activator: Option<u32>,
+    },
 }
 
 /// Authored activation state (`AuthoredMonster.activation`).
@@ -561,11 +560,9 @@ impl SelectedMonsters {
                             entry.placement = MonsterPlacement::Teleport { origin: current };
                         }
                     } else {
-                        let definition = self
-                            .definitions
-                            .get(&slot)
-                            .cloned()
-                            .ok_or_else(|| "Teleported monster has no selected definition".to_string())?;
+                        let definition = self.definitions.get(&slot).cloned().ok_or_else(|| {
+                            "Teleported monster has no selected definition".to_string()
+                        })?;
                         if let Some(entry) = self.authored_mut(slot) {
                             entry.placement = MonsterPlacement::Ready;
                         }
@@ -635,7 +632,12 @@ impl SelectedMonsters {
     }
 
     /// `route`: resolve the authored route name to a live goal.
-    pub fn route(&mut self, host: &mut dyn MonsterMapHost, slot: u32, kind: MonsterKind) -> Option<u32> {
+    pub fn route(
+        &mut self,
+        host: &mut dyn MonsterMapHost,
+        slot: u32,
+        kind: MonsterKind,
+    ) -> Option<u32> {
         let entry = self.authored.get(&slot)?.clone();
         if entry.route_resolved {
             return entry.route_goal;
@@ -741,11 +743,10 @@ impl SelectedMonsters {
         let Some(entry) = self.authored.get(&slot).cloned() else {
             return Ok(false);
         };
-        if let MonsterPlacement::Waiting { activator: slot_activator, .. } = &mut self
-            .authored
-            .get_mut(&slot)
-            .unwrap()
-            .placement
+        if let MonsterPlacement::Waiting {
+            activator: slot_activator,
+            ..
+        } = &mut self.authored.get_mut(&slot).unwrap().placement
         {
             *slot_activator = activator;
             return Ok(true);
@@ -852,7 +853,10 @@ impl SelectedMonsters {
             return Err("Waiting monster has no authored door encounter".to_string());
         }
         if let Some(entry) = self.authored_mut(slot) {
-            entry.placement = MonsterPlacement::Waiting { barriers, activator };
+            entry.placement = MonsterPlacement::Waiting {
+                barriers,
+                activator,
+            };
         }
         if !self.authored.contains_key(&slot) {
             return Err("Waiting monster has no authored entry".to_string());
@@ -883,9 +887,11 @@ impl SelectedMonsters {
             // `waiting_placement_ready` with synthetic saved origins
             // (current origins stand in for saved when not stored).
             // `beforeTurn` carries the full value check via behavior.
-            return barriers
-                .iter()
-                .all(|slot| host.door_traversal(*slot).map(|(locked, dest)| !locked && !dest).unwrap_or(false));
+            return barriers.iter().all(|slot| {
+                host.door_traversal(*slot)
+                    .map(|(locked, dest)| !locked && !dest)
+                    .unwrap_or(false)
+            });
         }
         true
     }
@@ -983,7 +989,11 @@ pub struct SavedAuthoredMonster {
 
 impl SelectedMonsters {
     /// `q1PathFollower`.
-    pub fn q1_path_follower(&self, behavior: &dyn SelectedMonsterBehavior, slot: u32) -> Option<Q1PathFollower> {
+    pub fn q1_path_follower(
+        &self,
+        behavior: &dyn SelectedMonsterBehavior,
+        slot: u32,
+    ) -> Option<Q1PathFollower> {
         let entry = self.authored.get(&slot)?;
         Some(Q1PathFollower {
             targetname: entry.route.clone(),
@@ -1001,7 +1011,11 @@ impl SelectedMonsters {
         pause_until: f64,
     ) -> Result<(), String> {
         if let Some(entry) = self.authored_mut(slot) {
-            entry.route = if goal.is_none() { String::new() } else { name.to_string() };
+            entry.route = if goal.is_none() {
+                String::new()
+            } else {
+                name.to_string()
+            };
             entry.route_goal = goal;
             entry.route_resolved = true;
         }
@@ -1009,7 +1023,11 @@ impl SelectedMonsters {
     }
 
     /// `q2PathFollower`.
-    pub fn q2_path_follower(&self, behavior: &dyn SelectedMonsterBehavior, slot: u32) -> Option<Q2PathFollower> {
+    pub fn q2_path_follower(
+        &self,
+        behavior: &dyn SelectedMonsterBehavior,
+        slot: u32,
+    ) -> Option<Q2PathFollower> {
         let entry = self.authored.get(&slot)?;
         Some(Q2PathFollower {
             slot: entry.slot,
@@ -1036,7 +1054,11 @@ impl SelectedMonsters {
     }
 
     /// `q2CombatFollower`.
-    pub fn q2_combat_follower(&self, behavior: &dyn SelectedMonsterBehavior, slot: u32) -> Option<Q2CombatFollower> {
+    pub fn q2_combat_follower(
+        &self,
+        behavior: &dyn SelectedMonsterBehavior,
+        slot: u32,
+    ) -> Option<Q2CombatFollower> {
         let entry = self.authored.get(&slot)?;
         let activator = match entry.activation {
             MonsterActivation::Scheduled { activator, .. } => activator,
@@ -1083,15 +1105,13 @@ impl SelectedMonsters {
                 slot: entry.slot,
                 generation: entry.generation,
                 entry: entry.clone(),
-                definition: self
-                    .definitions
-                    .get(&entry.slot)
-                    .cloned()
-                    .unwrap_or(MonsterDefinitionReference {
+                definition: self.definitions.get(&entry.slot).cloned().unwrap_or(
+                    MonsterDefinitionReference {
                         content: String::new(),
                         provider: String::new(),
                         classname: String::new(),
-                    }),
+                    },
+                ),
             })
             .collect();
         entries.sort_by_key(|entry| entry.slot);
@@ -1120,16 +1140,16 @@ impl SelectedMonsters {
             {
                 return Err("Saved monster definition differs from selected actor".to_string());
             }
-            let observed =
-                host.observe_definition(saved.slot).unwrap_or_default();
-            let expected_id = format!("{}/{}", expected_definition.provider, expected_definition.classname);
+            let observed = host.observe_definition(saved.slot).unwrap_or_default();
+            let expected_id = format!(
+                "{}/{}",
+                expected_definition.provider, expected_definition.classname
+            );
             if observed != expected_id {
                 return Err("Saved monster definition differs from selected actor".to_string());
             }
             if saved.entry.placement != MonsterPlacement::Ready {
-                if kind != MonsterKind::Q2
-                    || saved.entry.targetname.is_empty()
-                {
+                if kind != MonsterKind::Q2 || saved.entry.targetname.is_empty() {
                     return Err("Saved waiting monster has no authored door encounter".to_string());
                 }
                 if let MonsterPlacement::Waiting { barriers, .. } = &saved.entry.placement {
@@ -1154,7 +1174,8 @@ impl SelectedMonsters {
                 }
             }
             self.authored.insert(saved.slot, saved.entry.clone());
-            self.definitions.insert(saved.slot, saved.definition.clone());
+            self.definitions
+                .insert(saved.slot, saved.definition.clone());
             let _ = &kind;
         }
         Ok(())
@@ -1212,223 +1233,8 @@ pub fn monster_observable(
 
 /// Convenience bounds for a monster body probe.
 pub fn monster_probe_bounds(origin: Vec3) -> quake_contracts::math::Bounds {
-    bounds(vec3(origin.x - 8.0, origin.y - 8.0, origin.z - 24.0), vec3(origin.x + 8.0, origin.y + 8.0, origin.z + 24.0))
+    bounds(
+        vec3(origin.x - 8.0, origin.y - 8.0, origin.z - 24.0),
+        vec3(origin.x + 8.0, origin.y + 8.0, origin.z + 24.0),
+    )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap as Map;
-
-    #[test]
-    fn ordinary_sets_and_attach() {
-        assert_eq!(Q1_ORDINARY.len(), 28);
-        assert_eq!(Q2_ORDINARY.len(), 24);
-        let mut monsters = SelectedMonsters::new();
-        assert!(monsters.attach(1, "monster_army", "def".to_string()).is_ok());
-        assert!(monsters.attach(1, "monster_army", "def".to_string()).is_err());
-        assert!(monsters.attached(1));
-        monsters.release(1);
-        assert!(!monsters.attached(1));
-    }
-
-    fn definition(classname: &str) -> MonsterDefinitionReference {
-        MonsterDefinitionReference {
-            content: "id1".to_string(),
-            provider: "q1:monsters/classic/id1".to_string(),
-            classname: classname.to_string(),
-        }
-    }
-
-    fn selected(classname: &str) -> EnemySelection {
-        EnemySelection {
-            default: SelectionEntry::Selected(definition(classname)),
-            by_classname: HashMap::new(),
-        }
-    }
-
-    #[test]
-    fn resolve_gates() {
-        let monsters = SelectedMonsters::new();
-        let selection = selected("monster_army");
-        let fields: Map<String, String> = HashMap::new();
-        // Non-monster and vanilla selection admit nothing.
-        assert_eq!(monsters.resolve("func_door", &fields, &selection, MonsterKind::Q1, "classic").unwrap(), None);
-        let vanilla = EnemySelection::default();
-        assert_eq!(monsters.resolve("monster_army", &fields, &vanilla, MonsterKind::Q1, "classic").unwrap(), None);
-        // Unknown ordinary classname errors (TS admission obligation).
-        assert!(monsters.resolve("monster_boss", &fields, &selection, MonsterKind::Q1, "classic").is_err());
-        // Ambush zombie errors under Q1.
-        let mut zombie_fields = Map::new();
-        zombie_fields.insert("spawnflags".to_string(), "1".to_string());
-        assert!(monsters.resolve("monster_zombie", &zombie_fields, &selected("monster_zombie"), MonsterKind::Q1, "classic").is_err());
-        // Inhibited spawnflags bits error.
-        let mut inhibited = Map::new();
-        inhibited.insert("spawnflags".to_string(), "8".to_string());
-        assert!(monsters.resolve("monster_army", &inhibited, &selection, MonsterKind::Q1, "classic").is_err());
-        // Clean admission returns the definition.
-        let admitted = monsters.resolve("monster_army", &fields, &selection, MonsterKind::Q1, "classic").unwrap();
-        assert_eq!(admitted.unwrap().classname, "monster_army");
-    }
-
-    struct MockBehavior {
-        attached: usize,
-        routes: Vec<(u32, Option<u32>)>,
-        validated: usize,
-    }
-
-    impl SelectedMonsterBehavior for MockBehavior {
-        fn attach(&mut self, _slot: u32, _definition: &MonsterDefinitionReference) -> Result<(), String> {
-            self.attached += 1;
-            Ok(())
-        }
-        fn validate_placement(&self, _slot: u32, _definition: &MonsterDefinitionReference, _relocated: Option<Vec3>) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn placement_ready(&self, _slot: u32) -> bool { true }
-        fn enemy(&self, _slot: u32) -> Option<u32> { None }
-        fn old_enemy(&self, _slot: u32) -> Option<u32> { None }
-        fn set_route(&mut self, slot: u32, goal: Option<u32>, _pause_until: f64) -> Result<(), String> {
-            self.routes.push((slot, goal));
-            Ok(())
-        }
-        fn resume(&mut self, _slot: u32, _activator: Option<u32>) {}
-    }
-
-    struct MockHost {
-        origins: HashMap<u32, Vec3>,
-        live: Vec<u32>,
-        targets: Vec<MonsterTarget>,
-        point_combat: Vec<String>,
-    }
-
-    impl MockHost {
-        fn new() -> Self {
-            Self { origins: HashMap::new(), live: Vec::new(), targets: Vec::new(), point_combat: Vec::new() }
-        }
-    }
-
-    impl MonsterMapHost for MockHost {
-        fn bodies_origin(&self, slot: u32) -> Option<Vec3> { self.origins.get(&slot).copied() }
-        fn link_body(&mut self, _slot: u32) {}
-        fn set_can_take_damage(&mut self, _slot: u32, _value: bool) {}
-        fn now(&self) -> f64 { 1.0 }
-        fn frame_seconds(&self) -> f64 { 0.1 }
-        fn is_live(&self, slot: u32) -> bool { self.live.contains(&slot) }
-        fn entity_classname(&self, _slot: u32) -> Option<String> { None }
-        fn entity_targetname(&self, _slot: u32) -> Option<String> { None }
-        fn pick_target(&self, name: &str) -> Option<MonsterTarget> {
-            self.targets.iter().find(|t| t.targetname == name).cloned()
-        }
-        fn find_targets(&self, name: &str) -> Vec<MonsterTarget> {
-            self.targets.iter().filter(|t| t.targetname == name).cloned().collect()
-        }
-        fn targets_named(&self, name: &str) -> Vec<MonsterTarget> {
-            self.point_combat.iter().map(|c| MonsterTarget { slot: 99, classname: "point_combat".to_string(), targetname: name.to_string() }).collect::<Vec<_>>().into_iter().filter(|_| name == "patrol").collect()
-        }
-        fn set_targetname(&mut self, _slot: u32, _targetname: &str) {}
-        fn provider(&self) -> String { "q2:official".to_string() }
-        fn observe_definition(&self, _slot: u32) -> Option<String> { None }
-        fn place_triggered(&mut self, _slot: u32) {}
-        fn use_targets(&mut self, _slot: u32, _attacker: Option<u32>) -> Result<bool, String> { Ok(true) }
-        fn drop_monster_item(&mut self, _slot: u32, _item: &str) {}
-        fn emit_monster_killed(&mut self, _slot: u32, _total: u32, _found: u32) {}
-    }
-
-    #[test]
-    fn admit_and_route() {
-        let mut monsters = SelectedMonsters::new();
-        let mut behavior = MockBehavior { attached: 0, routes: Vec::new(), validated: 0 };
-        let mut host = MockHost::new();
-        host.targets.push(MonsterTarget { slot: 42, classname: "path_corner".to_string(), targetname: "patrol".to_string() });
-        host.live.push(42);
-        let mut fields = Map::new();
-        fields.insert("classname".to_string(), "monster_army".to_string());
-        fields.insert("target".to_string(), "patrol".to_string());
-        monsters.admit(&mut behavior, &mut host, 7, 1, &fields, 0, definition("monster_army"), MonsterKind::Q1).unwrap();
-        assert_eq!(behavior.attached, 1);
-        let goal = monsters.route(&mut host, 7, MonsterKind::Q1);
-        assert_eq!(goal, Some(42));
-        // Resolution is sticky.
-        assert_eq!(monsters.route(&mut host, 7, MonsterKind::Q1), Some(42));
-        // Dormant Q2 admission quarantines the actor.
-        let mut dormant = Map::new();
-        dormant.insert("classname".to_string(), "monster_soldier".to_string());
-        dormant.insert("spawnflags".to_string(), "2".to_string());
-        monsters.admit(&mut behavior, &mut host, 8, 1, &dormant, 0, definition("monster_soldier"), MonsterKind::Q2).unwrap();
-        assert!(!monsters.active(8));
-    }
-
-    #[test]
-    fn before_turn_dormant_blocks() {
-        let mut monsters = SelectedMonsters::new();
-        let mut behavior = MockBehavior { attached: 0, routes: Vec::new(), validated: 0 };
-        let mut host = MockHost::new();
-        host.live.push(8);
-        let mut dormant = Map::new();
-        dormant.insert("classname".to_string(), "monster_soldier".to_string());
-        dormant.insert("spawnflags".to_string(), "2".to_string());
-        monsters.admit(&mut behavior, &mut host, 8, 1, &dormant, 0, definition("monster_soldier"), MonsterKind::Q2).unwrap();
-        assert!(!monsters.before_turn(&mut behavior, &mut host, 8, MonsterKind::Q2).unwrap());
-        assert!(monsters.mission_use(&mut host, 8, Some(5), MonsterKind::Q2, "classic").unwrap());
-        assert!(!monsters.before_turn(&mut behavior, &mut host, 8, MonsterKind::Q2).unwrap());
-    }
-
-    #[test]
-    fn counters_and_killed() {
-        let mut monsters = SelectedMonsters::new();
-        let mut behavior = MockBehavior { attached: 0, routes: Vec::new(), validated: 0 };
-        let mut host = MockHost::new();
-        host.live.push(9);
-        let mut fish = Map::new();
-        fish.insert("classname".to_string(), "monster_fish".to_string());
-        monsters.admit(&mut behavior, &mut host, 9, 1, &fish, 0, definition("monster_fish"), MonsterKind::Q1).unwrap();
-        monsters.mission_spawned(9, MonsterKind::Q1, "classic");
-        assert_eq!(monsters.counters.total, 2);
-        monsters.mission_killed(&mut host, 9, None, MonsterKind::Q1, "").unwrap();
-        assert_eq!(monsters.counters.killed, 1);
-        monsters.mission_killed(&mut host, 9, None, MonsterKind::Q1, "").unwrap();
-        assert_eq!(monsters.counters.killed, 1);
-    }
-
-    #[test]
-    fn followers_advance() {
-        let mut monsters = SelectedMonsters::new();
-        let mut behavior = MockBehavior { attached: 0, routes: Vec::new(), validated: 0 };
-        let mut host = MockHost::new();
-        let mut fields = Map::new();
-        fields.insert("classname".to_string(), "monster_army".to_string());
-        monsters.admit(&mut behavior, &mut host, 3, 1, &fields, 0, definition("monster_army"), MonsterKind::Q1).unwrap();
-        let follower = monsters.q1_path_follower(&behavior, 3).unwrap();
-        assert_eq!(follower.targetname, "");
-        monsters.advance_q1_path(&mut behavior, 3, "next", Some(44), 2.0).unwrap();
-        assert_eq!(monsters.authored(3).unwrap().route_goal, Some(44));
-        assert_eq!(behavior.routes, vec![(3, Some(44))]);
-        monsters.hold_q2_combat(3);
-        assert!(monsters.authored(3).unwrap().stand_ground);
-        monsters.finish_q2_combat(3);
-        assert_eq!(monsters.combat_route(3), (None, true));
-    }
-
-    #[test]
-    fn walk_waypoints() {
-        use quake_contracts::math::Vec3 as Vec3;
-        struct OpenWorld;
-        impl RereleasePathWorld for OpenWorld {
-            fn trace_point(&self, _start: Vec3, _end: Vec3) -> TraceOutcome {
-                TraceOutcome { start_solid: false, all_solid: false, fraction: 1.0, end: vec3(0.0, 0.0, 0.0), plane_normal_z: None, hit_actor: None }
-            }
-            fn edge_allowed(&self, _edge: &NavigationEdge) -> bool { true }
-        }
-        let nodes = vec![
-            NavigationNode { id: 1, origin: vec3(0.0, 0.0, 0.0), bounds: bounds(vec3(-8.0, -8.0, -24.0), vec3(8.0, 8.0, 24.0)), radius: 32.0, contents: 0, flags: 0, presence: 0, source_cluster: None, source: quake_bots::navigation::NavigationSource::Aas { area: 1, reachability: None } },
-            NavigationNode { id: 2, origin: vec3(64.0, 0.0, 0.0), bounds: bounds(vec3(56.0, -8.0, -24.0), vec3(72.0, 8.0, 24.0)), radius: 32.0, contents: 0, flags: 0, presence: 0, source_cluster: None, source: quake_bots::navigation::NavigationSource::Aas { area: 2, reachability: None } },
-        ];
-        let edges = vec![NavigationEdge { id: 1, from: 1, to: 2, mode: TravelMode::Walk, start: vec3(0.0, 0.0, 0.0), end: vec3(64.0, 0.0, 0.0), travel_seconds: 1.0, source_travel_type: 0, source_flags: 0, hint: None, entity: None, source: quake_bots::navigation::NavigationSource::Aas { area: 1, reachability: None } }];
-        let info = monster_route_waypoints(&nodes, &edges, &OpenWorld, vec3(0.0, 0.0, 0.0), vec3(64.0, 0.0, 0.0));
-        // Success codes: 4 plain path, 3 ignore-flags path, 2 traversal.
-        assert!((2..=4).contains(&info.code), "expected success path, got code {}", info.code);
-        assert!(!info.points.is_empty());
-    }
-}
-

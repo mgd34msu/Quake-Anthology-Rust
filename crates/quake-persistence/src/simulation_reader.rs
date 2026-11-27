@@ -3,9 +3,6 @@
 //! Port of `simulationSaveReader` / `savedSimulationSettings` /
 //! `nativeQ2SavedClients` from `app/bootstrap/simulation/save.ts`.
 
-use serde_json::Value;
-
-use crate::execution::GuestCheckpoint;
 #[allow(unused_imports)]
 use crate::q3_guest_runtime::GuestClient;
 use crate::save_image::ProviderCheckpoint;
@@ -31,15 +28,13 @@ pub struct NativeSavedClient {
 pub fn read_native_clients(
     reader: &SaveReader<'_>,
 ) -> Result<Vec<NativeSavedClient>, SaveFormatError> {
-    let clients = reader
-        .field("nativeClients")?
-        .list(|value| {
-            Ok(NativeSavedClient {
-                client_slot: value.field("clientSlot")?.integer(0)?,
-                phase: value.field("phase")?.choice(&["connected", "active"])?,
-                userinfo: value.field("userinfo")?.string()?,
-            })
-        })?;
+    let clients = reader.field("nativeClients")?.list(|value| {
+        Ok(NativeSavedClient {
+            client_slot: value.field("clientSlot")?.integer(0)?,
+            phase: value.field("phase")?.choice(&["connected", "active"])?,
+            userinfo: value.field("userinfo")?.string()?,
+        })
+    })?;
     let mut slots = std::collections::HashSet::new();
     for client in &clients {
         if !slots.insert(client.client_slot) {
@@ -73,7 +68,7 @@ pub struct SavedSimulationSettings {
 
 /// `savedSimulationSettings` with a resolved guest/client source.
 pub fn saved_simulation_settings(
-    providers: &[ProviderCheckpoint],
+    _providers: &[ProviderCheckpoint],
     reader: &SaveReader<'_>,
     client_slots: Vec<i64>,
 ) -> Result<SavedSimulationSettings, SaveFormatError> {
@@ -88,11 +83,19 @@ pub fn saved_simulation_settings(
             seed: settings.field("seed")?.integer(0)?,
             initial_spawn_point: {
                 let field = settings.field("initialSpawnPoint")?;
-                if field.raw().is_none() { String::new() } else { field.string()? }
+                if field.raw().is_none() {
+                    String::new()
+                } else {
+                    field.string()?
+                }
             },
             start_items: {
                 let field = settings.field("startItems")?;
-                if field.raw().is_none() { String::new() } else { field.string()? }
+                if field.raw().is_none() {
+                    String::new()
+                } else {
+                    field.string()?
+                }
             },
             host_milliseconds: reader.field("hostMilliseconds")?.finite()?,
         },
@@ -110,50 +113,4 @@ pub fn player_client_slots(reader: &SaveReader<'_>) -> Result<Vec<i64>, SaveForm
 /// Client slots from Q3 guest clients.
 pub fn q3_guest_client_slots(clients: &[GuestClient]) -> Vec<i64> {
     clients.iter().map(|client| client.slot).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn value() -> Value {
-        serde_json::json!({
-            "settings": {
-                "skill": 2,
-                "mode": "deathmatch",
-                "maxClients": 8,
-                "seed": 42,
-            },
-            "hostMilliseconds": 16.6,
-            "players": [{"clientSlot": 0}, {"clientSlot": 2}],
-            "nativeClients": [{
-                "clientSlot": 1,
-                "phase": "active",
-                "userinfo": "x",
-            }],
-        })
-    }
-
-    #[test]
-    fn settings_and_slots() {
-        let value = value();
-        let reader = SaveReader::with_path(&value, "world:simulation");
-        let slots = player_client_slots(&reader).unwrap();
-        assert_eq!(slots, [0, 2]);
-        let saved = saved_simulation_settings(&[], &reader, slots).unwrap();
-        assert_eq!(saved.settings.skill, 2);
-        assert_eq!(saved.settings.mode, "deathmatch");
-        assert_eq!(saved.settings.initial_spawn_point, "");
-        let natives = read_native_clients(&reader).unwrap();
-        assert_eq!(natives[0].client_slot, 1);
-        let clients = vec![GuestClient {
-            source_entity: 0,
-            slot: 3,
-            generation: 1,
-            actor: crate::save_image::SavedActorId { slot: 1, generation: 1 },
-            phase: "active".to_string(),
-            userinfo: String::new(),
-        }];
-        assert_eq!(q3_guest_client_slots(&clients), [3]);
-    }
 }

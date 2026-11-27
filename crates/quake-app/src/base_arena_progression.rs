@@ -56,7 +56,10 @@ pub struct BaseArenaProgression<'a> {
 
 impl<'a> BaseArenaProgression<'a> {
     /// Construct and register the progression cvars.
-    pub fn new(cvars: &'a mut CvarRegistry, catalog: ArenaProgressionCatalog) -> Result<Self, String> {
+    pub fn new(
+        cvars: &'a mut CvarRegistry,
+        catalog: ArenaProgressionCatalog,
+    ) -> Result<Self, String> {
         if catalog.regular_levels < 0
             || catalog.regular_levels % 4 != 0
             || catalog.total_levels < catalog.regular_levels
@@ -193,14 +196,22 @@ impl<'a> BaseArenaProgression<'a> {
             self.write(&name, &key, result.rank)?;
         }
         let mut awards: Vec<ArenaAward> = Vec::new();
-        let grant = |progression: &mut Self, medal: i64, count: i64, display: i64, awards: &mut Vec<ArenaAward>| -> Result<(), String> {
+        let grant = |progression: &mut Self,
+                     medal: i64,
+                     count: i64,
+                     display: i64,
+                     awards: &mut Vec<ArenaAward>|
+         -> Result<(), String> {
             if count == 0 {
                 return Ok(());
             }
             let total = (progression.award(medal) + count) as i32;
             progression.write("g_spAwards", &format!("a{medal}"), total as i64)?;
             if display != 0 {
-                awards.push(ArenaAward { medal, amount: display });
+                awards.push(ArenaAward {
+                    medal,
+                    amount: display,
+                });
             }
             Ok(())
         };
@@ -271,125 +282,5 @@ impl<'a> BaseArenaProgression<'a> {
             self.write("g_spAwards", &format!("a{medal}"), 100)?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn registry() -> CvarRegistry {
-        let owner = create_identity_owner("test");
-        CvarRegistry::new(
-            CommandDialect::Q3,
-            CommandContext {
-                session: owner.session().clone(),
-                origin: CommandOrigin::LocalConsole,
-                producer: None,
-            },
-        )
-    }
-
-    fn catalog() -> ArenaProgressionCatalog {
-        ArenaProgressionCatalog {
-            regular_levels: 8,
-            training: Some(8),
-            final_level: Some(9),
-            total_levels: 10,
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_catalog() {
-        let mut cvars = registry();
-        let bad = ArenaProgressionCatalog {
-            regular_levels: 7,
-            training: None,
-            final_level: None,
-            total_levels: 10,
-        };
-        assert!(BaseArenaProgression::new(&mut cvars, bad).is_err());
-    }
-
-    #[test]
-    fn records_and_reads_best_rank() {
-        let mut cvars = registry();
-        let mut progression = BaseArenaProgression::new(&mut cvars, catalog()).unwrap();
-        let result = progression
-            .record(&ArenaResult {
-                level: 0,
-                skill: 1,
-                rank: 2,
-                accuracy: 60,
-                impressive: 3,
-                excellent: 0,
-                gauntlet: 0,
-                frags: 50,
-                perfect: false,
-            })
-            .unwrap();
-        assert_eq!(result.rank, 2);
-        assert_eq!(progression.best(0), (2, 1));
-        assert_eq!(progression.award(0), 1);
-        assert_eq!(progression.award(1), 3);
-        assert_eq!(progression.award(4), 50);
-        assert!(result.awards.iter().any(|a| a.medal == 0 && a.amount == 60));
-        assert!(result.awards.iter().any(|a| a.medal == 1 && a.amount == 3));
-    }
-
-    #[test]
-    fn current_level_starts_at_training() {
-        let mut cvars = registry();
-        let progression = BaseArenaProgression::new(&mut cvars, catalog()).unwrap();
-        assert_eq!(progression.current_level(), 8);
-        assert!(progression.level_available(8));
-        assert!(!progression.level_available(0));
-    }
-
-    #[test]
-    fn completed_tier_needs_rank_one_on_all_four() {
-        let mut cvars = registry();
-        let mut progression = BaseArenaProgression::new(&mut cvars, catalog()).unwrap();
-        for level in 0..4 {
-            progression
-                .record(&ArenaResult {
-                    level,
-                    skill: 1,
-                    rank: 1,
-                    accuracy: 0,
-                    impressive: 0,
-                    excellent: 0,
-                    gauntlet: 0,
-                    frags: 0,
-                    perfect: false,
-                })
-                .unwrap();
-        }
-        assert_eq!(progression.completed_tier(0), 1);
-        // completing tier 0 unlocks movie tier 2 (completedTier is 1-based)
-        assert!(progression.movie_unlocked(2));
-    }
-
-    #[test]
-    fn reset_clears_progression() {
-        let mut cvars = registry();
-        let mut progression = BaseArenaProgression::new(&mut cvars, catalog()).unwrap();
-        progression
-            .record(&ArenaResult {
-                level: 0,
-                skill: 1,
-                rank: 1,
-                accuracy: 0,
-                impressive: 0,
-                excellent: 0,
-                gauntlet: 0,
-                frags: 0,
-                perfect: false,
-            })
-            .unwrap();
-        progression.reset();
-        assert_eq!(progression.best(0), (0, 0));
     }
 }

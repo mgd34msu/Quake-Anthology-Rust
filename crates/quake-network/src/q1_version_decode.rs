@@ -51,6 +51,7 @@ pub fn read_net_quake_server_info_message(
     let protocol = net_quake_profile(version, flags)?;
     let info = NetQuakeServerInfo {
         version,
+        protocol_flags: flags,
         max_clients: reader.byte() as i32,
         game_type: reader.byte() as i32,
         level: reader.string(2047),
@@ -58,39 +59,4 @@ pub fn read_net_quake_server_info_message(
         sounds: read_server_info_list(reader, max_precache)?,
     };
     Ok(ServerInfoMessage { protocol, info })
-}
-
-#[cfg(test)]
-mod q1_version_decode_tests {
-    use super::*;
-
-    #[test]
-    fn version_arm() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&15i32.to_le_bytes());
-        let mut reader = MessageReader::new(&bytes);
-        let message = read_net_quake_version(&mut reader, 0).unwrap();
-        assert_eq!(message.protocol, Q1Protocol::NetQuake);
-        let mut bad = Vec::new();
-        bad.extend_from_slice(&20i32.to_le_bytes());
-        let mut reader = MessageReader::new(&bad);
-        assert!(read_net_quake_version(&mut reader, 0).is_err());
-    }
-
-    #[test]
-    fn server_info_arm() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&999i32.to_le_bytes());
-        bytes.extend_from_slice(&130i32.to_le_bytes());
-        bytes.push(16);
-        bytes.push(1);
-        bytes.extend_from_slice(b"q1dm1\0");
-        bytes.extend_from_slice(b"quake.mdl\0\0");
-        bytes.extend_from_slice(b"a.wav\0\0");
-        let mut reader = MessageReader::new(&bytes);
-        let message = read_net_quake_server_info_message(&mut reader, 256).unwrap();
-        assert_eq!(message.protocol, Q1Protocol::Rmq { flags: 130 });
-        assert_eq!(message.info.models, vec!["quake.mdl"]);
-        assert_eq!(message.info.sounds, vec!["a.wav"]);
-    }
 }

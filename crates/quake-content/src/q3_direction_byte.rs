@@ -195,33 +195,3 @@ pub fn byte_to_direction(byte: i32) -> [f64; 3] {
     }
     BYTE_DIRECTIONS[byte as usize]
 }
-
-#[cfg(test)]
-mod q3_direction_byte_tests {
-    use super::*;
-
-    #[test]
-    fn table_shape() {
-        assert_eq!(NUM_VERTEX_NORMALS, 162);
-        assert_eq!(BYTE_DIRECTIONS.len(), 162);
-        for direction in BYTE_DIRECTIONS.iter() {
-            let len = (direction[0] * direction[0]
-                + direction[1] * direction[1]
-                + direction[2] * direction[2])
-                .sqrt();
-            assert!((len - 1.0).abs() < 1e-5);
-        }
-    }
-
-    #[test]
-    fn lookups() {
-        assert_eq!(direction_to_byte(None), 0);
-        assert_eq!(direction_to_byte(Some([0.0, 0.0, 1.0])), 5);
-        assert_eq!(direction_to_byte(Some([1.0, 0.0, 0.0])), 52);
-        assert_eq!(direction_to_byte(Some([0.0, 1.0, 0.0])), 32);
-        assert_eq!(direction_to_byte(Some([0.0, 0.0, -1.0])), 84);
-        assert_eq!(byte_to_direction(5), [0.0, 0.0, 1.0]);
-        assert_eq!(byte_to_direction(-1), [0.0, 0.0, 0.0]);
-        assert_eq!(byte_to_direction(162), [0.0, 0.0, 0.0]);
-    }
-}

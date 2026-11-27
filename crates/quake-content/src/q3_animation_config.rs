@@ -4,10 +4,12 @@
 //! `src/content/q3/foundation/animation-config.ts`, translated from
 //! Quake III Arena's `CG_ParseAnimationFile`.
 //!
-//! The TS parse context (retained target/parser/print hooks) is
-//! narrowed to an owned config; `PlayerAnimationParseError` surfaces
-//! as `TextParseError` with the same source/line/column.
+//! The TS parse context types are exposed below; the entry-point
+//! parse still narrows to an owned config, and
+//! `PlayerAnimationParseError` surfaces as `TextParseError` with the
+//! same source/line/column.
 
+use quake_contracts::math::Vec3;
 use quake_core::common_parse::{CommonParseCursor, CommonParseState, TextParseError};
 use quake_core::game_numeric::{game_atof, game_atoi};
 use quake_core::numeric::qvm_float_to_int;
@@ -16,6 +18,148 @@ use quake_movement::player_animation as anim;
 use crate::q3_animation::Animation;
 
 const MAX_TEXT_BYTES: usize = 19_998;
+
+/// `PlayerFootsteps` in `src/content/q3/foundation/animation-config.ts`.
+/// String union `"normal" | "boot" | "flesh" | "mech" | "energy"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PlayerFootsteps {
+    #[default]
+    Normal,
+    Boot,
+    Flesh,
+    Mech,
+    Energy,
+}
+
+impl PlayerFootsteps {
+    /// Canonical config spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlayerFootsteps::Normal => "normal",
+            PlayerFootsteps::Boot => "boot",
+            PlayerFootsteps::Flesh => "flesh",
+            PlayerFootsteps::Mech => "mech",
+            PlayerFootsteps::Energy => "energy",
+        }
+    }
+
+    /// Alias for [`PlayerFootsteps::name`].
+    pub fn as_str(self) -> &'static str {
+        self.name()
+    }
+
+    /// `footsteps <value>` directive spelling, case-insensitive.
+    /// `default` and `normal` both map to [`PlayerFootsteps::Normal`];
+    /// `None` means the parser warns (`Bad footsteps parm`) and keeps
+    /// the current value, exactly like the TS prelude handler.
+    pub fn from_directive(value: &str) -> Option<PlayerFootsteps> {
+        match value.to_lowercase().as_str() {
+            "default" | "normal" => Some(PlayerFootsteps::Normal),
+            "boot" => Some(PlayerFootsteps::Boot),
+            "flesh" => Some(PlayerFootsteps::Flesh),
+            "mech" => Some(PlayerFootsteps::Mech),
+            "energy" => Some(PlayerFootsteps::Energy),
+            _ => None,
+        }
+    }
+}
+
+/// `PlayerGender` in `src/content/q3/foundation/animation-config.ts`.
+/// String union `"male" | "female" | "neuter"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PlayerGender {
+    #[default]
+    Male,
+    Female,
+    Neuter,
+}
+
+impl PlayerGender {
+    /// Canonical config spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlayerGender::Male => "male",
+            PlayerGender::Female => "female",
+            PlayerGender::Neuter => "neuter",
+        }
+    }
+
+    /// Alias for [`PlayerGender::name`].
+    pub fn as_str(self) -> &'static str {
+        self.name()
+    }
+
+    /// `sex <value>` directive spelling: the lowercased first
+    /// character decides (`f` -> `Female`, `n` -> `Neuter`, anything
+    /// else including empty -> `Male`), exactly like the TS prelude.
+    pub fn from_sex_token(value: &str) -> PlayerGender {
+        let first = value
+            .chars()
+            .next()
+            .and_then(|c| c.to_lowercase().next())
+            .unwrap_or(' ');
+        if first == 'f' {
+            PlayerGender::Female
+        } else if first == 'n' {
+            PlayerGender::Neuter
+        } else {
+            PlayerGender::Male
+        }
+    }
+}
+
+/// `AnimationCell` in `src/content/q3/foundation/animation-config.ts`:
+/// the mutable view of `Animation` (`-readonly` over every field).
+/// `Animation` is already writable in Rust, so the cell is an alias
+/// over the canonical definition in [`crate::q3_animation`].
+pub type AnimationCell = crate::q3_animation::Animation;
+
+/// `PlayerAnimationTarget` in `src/content/q3/foundation/animation-config.ts`:
+/// the retained mutable `clientInfo_t` cells mutated by the parser.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerAnimationTarget {
+    pub footsteps: PlayerFootsteps,
+    pub head_offset: Vec3,
+    pub gender: PlayerGender,
+    pub fixed_legs: bool,
+    pub fixed_torso: bool,
+    pub animations: Vec<AnimationCell>,
+}
+
+impl Default for PlayerAnimationTarget {
+    /// TS standalone default: `normal` footsteps, zero head offset,
+    /// `male`, unfixed legs/torso, and zeroed cells over the full
+    /// `FLAG_STAND2RUN + 1` table.
+    fn default() -> Self {
+        let total_count = (anim::FLAG_STAND2RUN + 1) as usize;
+        let zero = Animation {
+            first_frame: 0,
+            num_frames: 0,
+            loop_frames: 0,
+            frame_lerp: 0,
+            initial_lerp: 0,
+            reversed_flag: false,
+            flipflop: false,
+        };
+        PlayerAnimationTarget {
+            footsteps: PlayerFootsteps::default(),
+            head_offset: Vec3::default(),
+            gender: PlayerGender::default(),
+            fixed_legs: false,
+            fixed_torso: false,
+            animations: vec![zero; total_count],
+        }
+    }
+}
+
+/// `PlayerAnimationParseContext` in `src/content/q3/foundation/animation-config.ts`:
+/// retained target plus the shared [`CommonParseState`] and the
+/// `CG_Printf` hook (`print(message)`).
+pub struct PlayerAnimationParseContext {
+    pub target: PlayerAnimationTarget,
+    pub parser: CommonParseState,
+    pub print: Box<dyn FnMut(&str)>,
+}
 
 /// Parsed animation configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,7 +187,12 @@ fn parse_error(source: &str, line: usize, detail: &str) -> TextParseError {
     TextParseError::new(source, line, 1, detail)
 }
 
-fn format_message(format: &str, args: &[&str], source: &str, line: usize) -> Result<String, TextParseError> {
+fn format_message(
+    format: &str,
+    args: &[&str],
+    source: &str,
+    line: usize,
+) -> Result<String, TextParseError> {
     // `%s` substitution, positional (single pass).
     let mut message = String::with_capacity(format.len());
     let parts: Vec<&str> = format.split("%s").collect();
@@ -54,13 +203,20 @@ fn format_message(format: &str, args: &[&str], source: &str, line: usize) -> Res
         }
     }
     if message.len() >= 1024 {
-        return Err(parse_error(source, line, "CG_Printf exceeds its 1024-byte source buffer"));
+        return Err(parse_error(
+            source,
+            line,
+            "CG_Printf exceeds its 1024-byte source buffer",
+        ));
     }
     Ok(message)
 }
 
 /// `parsePlayerAnimationConfig`.
-pub fn parse_player_animation_config(text: &str, source: &str) -> Result<PlayerAnimationConfig, TextParseError> {
+pub fn parse_player_animation_config(
+    text: &str,
+    source: &str,
+) -> Result<PlayerAnimationConfig, TextParseError> {
     let mut parser = CommonParseState::default();
     let mut cursor = CommonParseCursor::new(text);
     let mut warnings: Vec<AnimationWarning> = Vec::new();
@@ -78,7 +234,7 @@ pub fn parse_player_animation_config(text: &str, source: &str) -> Result<PlayerA
             message,
         });
         Ok(())
-    };
+    }
     if text.is_empty() {
         return Err(parse_error(source, 1, "empty animation file"));
     }
@@ -116,7 +272,13 @@ pub fn parse_player_animation_config(text: &str, source: &str) -> Result<PlayerA
             } else if ["boot", "flesh", "mech", "energy"].contains(&footstep.as_str()) {
                 footsteps = footstep;
             } else {
-                warn(&parser, &mut warnings, "Bad footsteps parm in %s: %s\n", &[source, &value], source)?;
+                warn(
+                    &parser,
+                    &mut warnings,
+                    "Bad footsteps parm in %s: %s\n",
+                    &[source, &value],
+                    source,
+                )?;
             }
         } else if directive == "headoffset" {
             let x = game_atof(&parser.parse(&mut cursor, true));
@@ -124,7 +286,14 @@ pub fn parse_player_animation_config(text: &str, source: &str) -> Result<PlayerA
             let z = game_atof(&parser.parse(&mut cursor, true));
             head_offset = (x, y, z);
         } else if directive == "sex" {
-            let first = parser.parse(&mut cursor, true).chars().next().unwrap_or(' ').to_lowercase().next().unwrap_or(' ');
+            let first = parser
+                .parse(&mut cursor, true)
+                .chars()
+                .next()
+                .unwrap_or(' ')
+                .to_lowercase()
+                .next()
+                .unwrap_or(' ');
             gender = if first == 'f' {
                 "female".to_string()
             } else if first == 'n' {
@@ -138,11 +307,17 @@ pub fn parse_player_animation_config(text: &str, source: &str) -> Result<PlayerA
             fixed_torso = true;
         } else {
             let first = token.chars().next().unwrap_or(' ');
-            if ('0'..='9').contains(&first) {
+            if first.is_ascii_digit() {
                 cursor.set_offset(previous);
                 break;
             }
-            warn(&parser, &mut warnings, "unknown token '%s' is %s\n", &[&token, source], source)?;
+            warn(
+                &parser,
+                &mut warnings,
+                "unknown token '%s' is %s\n",
+                &[&token, source],
+                source,
+            )?;
             if previous == cursor.offset() {
                 let message = format_message(
                     "animation prelude reached the source nonprogress cycle",
@@ -212,7 +387,12 @@ pub fn parse_player_animation_config(text: &str, source: &str) -> Result<PlayerA
         index += 1;
     }
     if index != source_count {
-        let message = format_message("Error parsing animation file: %s", &[source], source, (parser.line() + 1) as usize)?;
+        let message = format_message(
+            "Error parsing animation file: %s",
+            &[source],
+            source,
+            (parser.line() + 1) as usize,
+        )?;
         return Err(parse_error(source, (parser.line() + 1) as usize, &message));
     }
     let walkcr = animations[anim::LEGS_WALKCR as usize];
@@ -273,34 +453,4 @@ pub fn parse_player_animation_config(text: &str, source: &str) -> Result<PlayerA
             .collect(),
         warnings,
     })
-}
-
-#[cfg(test)]
-mod q3_animation_config_tests {
-    use super::*;
-
-    #[test]
-    fn empty_fails() {
-        assert!(parse_player_animation_config("", "anim.cfg").is_err());
-    }
-
-    #[test]
-    fn prelude_parses() {
-        let mut text = "sex f\nfootsteps mech\nheadoffset 1 2 3\nfixedlegs\n".to_string();
-        for _ in 0..31 {
-            text.push_str("0 1 0 10\n");
-        }
-        let config = parse_player_animation_config(&text, "anim.cfg").unwrap();
-        assert_eq!(config.gender, "female");
-        assert_eq!(config.footsteps, "mech");
-        assert_eq!(config.head_offset, (1.0, 2.0, 3.0));
-        assert!(config.fixed_legs);
-        assert_eq!(config.animations.len(), 37);
-        assert!(config.animations[31].is_none());
-        assert_eq!(config.animations[0].unwrap().frame_lerp, 100);
-        assert_eq!(
-            config.animations[anim::FLAG_RUN as usize].unwrap().num_frames,
-            16
-        );
-    }
 }

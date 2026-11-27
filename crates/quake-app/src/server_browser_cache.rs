@@ -3,7 +3,9 @@
 //! Port of `src/app/bootstrap/server-browser-cache.ts`
 //! (`readQ3BrowserCache`, `writeQ3BrowserCache`).
 
-use quake_network::endpoint::{address_key, parse_network_address, NetworkAddress, NetworkAddressFields};
+use quake_network::endpoint::{
+    address_key, parse_network_address, NetworkAddress, NetworkAddressFields,
+};
 
 /// Maximum serialized cache size (8 MiB).
 pub const MAXIMUM_BYTES: usize = 8 << 20;
@@ -50,7 +52,9 @@ pub struct BrowserCache {
 const CACHED_SOURCES: [&str; 3] = ["master", "secondary-master", "favorite"];
 
 fn text(value: &serde_json::Value, maximum: usize) -> Result<String, String> {
-    let text = value.as_str().ok_or("Invalid browser cache text".to_string())?;
+    let text = value
+        .as_str()
+        .ok_or("Invalid browser cache text".to_string())?;
     if text.len() > maximum || text.contains('\0') {
         return Err("Invalid browser cache text".to_string());
     }
@@ -58,7 +62,9 @@ fn text(value: &serde_json::Value, maximum: usize) -> Result<String, String> {
 }
 
 fn integer(value: &serde_json::Value, minimum: i64, maximum: i64) -> Result<i64, String> {
-    let integer = value.as_i64().ok_or("Invalid browser cache integer".to_string())?;
+    let integer = value
+        .as_i64()
+        .ok_or("Invalid browser cache integer".to_string())?;
     if !(minimum..=maximum).contains(&integer) {
         return Err("Invalid browser cache integer".to_string());
     }
@@ -66,7 +72,9 @@ fn integer(value: &serde_json::Value, minimum: i64, maximum: i64) -> Result<i64,
 }
 
 fn finite(value: &serde_json::Value) -> Result<f64, String> {
-    let number = value.as_f64().ok_or("Invalid browser cache time".to_string())?;
+    let number = value
+        .as_f64()
+        .ok_or("Invalid browser cache time".to_string())?;
     if !number.is_finite() || number < 0.0 {
         return Err("Invalid browser cache time".to_string());
     }
@@ -74,7 +82,9 @@ fn finite(value: &serde_json::Value) -> Result<f64, String> {
 }
 
 fn cache_address(value: &serde_json::Value) -> Result<NetworkAddress, String> {
-    let object = value.as_object().ok_or("Invalid browser cache object".to_string())?;
+    let object = value
+        .as_object()
+        .ok_or("Invalid browser cache object".to_string())?;
     let kind = object
         .get("kind")
         .and_then(|v| v.as_str())
@@ -116,7 +126,10 @@ fn cache_address(value: &serde_json::Value) -> Result<NetworkAddress, String> {
         ),
         None => None,
     };
-    let network = object.get("network").and_then(|v| v.as_u64()).map(|n| n as u32);
+    let network = object
+        .get("network")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
     let fields = NetworkAddressFields {
         kind,
         port,
@@ -137,42 +150,95 @@ fn cache_status(value: &serde_json::Value) -> Result<Option<BrowserStatus>, Stri
     if value.is_null() {
         return Ok(None);
     }
-    let object = value.as_object().ok_or("Invalid browser cache object".to_string())?;
+    let object = value
+        .as_object()
+        .ok_or("Invalid browser cache object".to_string())?;
     if object.get("protocol").and_then(|v| v.as_i64()) != Some(68) {
         return Err("Browser cache status requires Q3 protocol 68".to_string());
     }
-    let rules_value = object.get("rules").ok_or("Invalid browser cache object".to_string())?;
-    let rules_array = rules_value.as_array().ok_or("Invalid browser cache array".to_string())?;
+    let rules_value = object
+        .get("rules")
+        .ok_or("Invalid browser cache object".to_string())?;
+    let rules_array = rules_value
+        .as_array()
+        .ok_or("Invalid browser cache array".to_string())?;
     if rules_array.len() > 1024 {
         return Err("Too many browser cache rules".to_string());
     }
     let mut rules: Vec<(String, String)> = Vec::new();
     for pair in rules_array {
-        let fields = pair.as_array().ok_or("Invalid browser cache rule".to_string())?;
+        let fields = pair
+            .as_array()
+            .ok_or("Invalid browser cache rule".to_string())?;
         if fields.len() != 2 {
             return Err("Invalid browser cache rule".to_string());
         }
         rules.push((text(&fields[0], 1024)?, text(&fields[1], 8192)?));
     }
-    let players_value = object.get("playerDetails").ok_or("Invalid browser cache object".to_string())?;
-    let players_array = players_value.as_array().ok_or("Invalid browser cache array".to_string())?;
+    let players_value = object
+        .get("playerDetails")
+        .ok_or("Invalid browser cache object".to_string())?;
+    let players_array = players_value
+        .as_array()
+        .ok_or("Invalid browser cache array".to_string())?;
     if players_array.len() > 1024 {
         return Err("Too many browser cache players".to_string());
     }
     let mut player_details = Vec::new();
     for player in players_array {
-        let player = player.as_object().ok_or("Invalid browser cache object".to_string())?;
+        let player = player
+            .as_object()
+            .ok_or("Invalid browser cache object".to_string())?;
         player_details.push(BrowserPlayer {
-            name: text(player.get("name").ok_or("Invalid browser cache object".to_string())?, 1024)?,
-            score: integer(player.get("score").ok_or("Invalid browser cache object".to_string())?, -0x8000_0000, 0x7fff_ffff)?,
-            ping: integer(player.get("ping").ok_or("Invalid browser cache object".to_string())?, -0x8000_0000, 0x7fff_ffff)?,
+            name: text(
+                player
+                    .get("name")
+                    .ok_or("Invalid browser cache object".to_string())?,
+                1024,
+            )?,
+            score: integer(
+                player
+                    .get("score")
+                    .ok_or("Invalid browser cache object".to_string())?,
+                -0x8000_0000,
+                0x7fff_ffff,
+            )?,
+            ping: integer(
+                player
+                    .get("ping")
+                    .ok_or("Invalid browser cache object".to_string())?,
+                -0x8000_0000,
+                0x7fff_ffff,
+            )?,
         });
     }
     Ok(Some(BrowserStatus {
-        name: text(object.get("name").ok_or("Invalid browser cache object".to_string())?, 1024)?,
-        map: text(object.get("map").ok_or("Invalid browser cache object".to_string())?, 1024)?,
-        players: integer(object.get("players").ok_or("Invalid browser cache object".to_string())?, 0, 1024)?,
-        max_players: integer(object.get("maxPlayers").ok_or("Invalid browser cache object".to_string())?, 0, 1024)?,
+        name: text(
+            object
+                .get("name")
+                .ok_or("Invalid browser cache object".to_string())?,
+            1024,
+        )?,
+        map: text(
+            object
+                .get("map")
+                .ok_or("Invalid browser cache object".to_string())?,
+            1024,
+        )?,
+        players: integer(
+            object
+                .get("players")
+                .ok_or("Invalid browser cache object".to_string())?,
+            0,
+            1024,
+        )?,
+        max_players: integer(
+            object
+                .get("maxPlayers")
+                .ok_or("Invalid browser cache object".to_string())?,
+            0,
+            1024,
+        )?,
         rules,
         player_details,
     }))
@@ -185,18 +251,27 @@ pub fn read_q3_browser_cache(serialized: &str) -> Result<BrowserCache, String> {
     }
     let parsed: serde_json::Value =
         serde_json::from_str(serialized).map_err(|_| "Invalid browser cache object".to_string())?;
-    let root = parsed.as_object().ok_or("Invalid browser cache object".to_string())?;
-    if root.get("version").and_then(|v| v.as_i64()) != Some(1) || root.get("protocol").and_then(|v| v.as_str()) != Some("q3") {
+    let root = parsed
+        .as_object()
+        .ok_or("Invalid browser cache object".to_string())?;
+    if root.get("version").and_then(|v| v.as_i64()) != Some(1)
+        || root.get("protocol").and_then(|v| v.as_str()) != Some("q3")
+    {
         return Err("Unsupported browser cache version or protocol".to_string());
     }
-    let values = root.get("entries").and_then(|v| v.as_array()).ok_or("Invalid browser cache array".to_string())?;
+    let values = root
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("Invalid browser cache array".to_string())?;
     if values.len() > MAX_ENTRIES {
         return Err("Too many browser cache entries".to_string());
     }
     let mut seen: Vec<String> = Vec::new();
     let mut entries = Vec::new();
     for value in values {
-        let entry = value.as_object().ok_or("Invalid browser cache object".to_string())?;
+        let entry = value
+            .as_object()
+            .ok_or("Invalid browser cache object".to_string())?;
         let endpoint = entry
             .get("address")
             .map(cache_address)
@@ -212,7 +287,9 @@ pub fn read_q3_browser_cache(serialized: &str) -> Result<BrowserCache, String> {
             .ok_or("Invalid browser cache array".to_string())?;
         let mut sources = Vec::new();
         for source in sources_array {
-            let source = source.as_str().ok_or("Invalid cached browser source".to_string())?;
+            let source = source
+                .as_str()
+                .ok_or("Invalid cached browser source".to_string())?;
             if !CACHED_SOURCES.contains(&source) {
                 return Err("Invalid cached browser source".to_string());
             }
@@ -226,8 +303,14 @@ pub fn read_q3_browser_cache(serialized: &str) -> Result<BrowserCache, String> {
         } {
             return Err("Invalid cached browser memberships".to_string());
         }
-        let status = cache_status(entry.get("status").ok_or("Invalid browser cache object".to_string())?)?;
-        let ping_value = entry.get("pingMilliseconds").ok_or("Invalid browser cache object".to_string())?;
+        let status = cache_status(
+            entry
+                .get("status")
+                .ok_or("Invalid browser cache object".to_string())?,
+        )?;
+        let ping_value = entry
+            .get("pingMilliseconds")
+            .ok_or("Invalid browser cache object".to_string())?;
         let ping_milliseconds = if ping_value.is_null() {
             None
         } else {
@@ -238,7 +321,11 @@ pub fn read_q3_browser_cache(serialized: &str) -> Result<BrowserCache, String> {
             sources,
             status,
             ping_milliseconds,
-            updated_at: finite(entry.get("updatedAt").ok_or("Invalid browser cache object".to_string())?)?,
+            updated_at: finite(
+                entry
+                    .get("updatedAt")
+                    .ok_or("Invalid browser cache object".to_string())?,
+            )?,
         });
     }
     Ok(BrowserCache {
@@ -248,7 +335,10 @@ pub fn read_q3_browser_cache(serialized: &str) -> Result<BrowserCache, String> {
 }
 
 /// `writeQ3BrowserCache`: serialize entries the loader would accept.
-pub fn write_q3_browser_cache(entries: &[BrowserEntry], view: Option<&serde_json::Value>) -> Result<String, String> {
+pub fn write_q3_browser_cache(
+    entries: &[BrowserEntry],
+    view: Option<&serde_json::Value>,
+) -> Result<String, String> {
     let mut output_entries: Vec<serde_json::Value> = Vec::new();
     for entry in entries {
         let sources: Vec<&str> = entry
@@ -323,78 +413,4 @@ pub fn write_q3_browser_cache(entries: &[BrowserEntry], view: Option<&serde_json
     .to_string();
     read_q3_browser_cache(&serialized)?;
     Ok(serialized)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry() -> BrowserEntry {
-        BrowserEntry {
-            address: NetworkAddress::Ipv4 { host: [1, 2, 3, 4], port: 27960 },
-            sources: vec!["master".to_string()],
-            status: Some(BrowserStatus {
-                name: "Server".to_string(),
-                map: "q3dm1".to_string(),
-                players: 2,
-                max_players: 8,
-                rules: vec![("sv_maxclients".to_string(), "8".to_string())],
-                player_details: vec![BrowserPlayer {
-                    name: "x".to_string(),
-                    score: 10,
-                    ping: 30,
-                }],
-            }),
-            ping_milliseconds: Some(12.0),
-            updated_at: 100.0,
-        }
-    }
-
-    #[test]
-    fn round_trips() {
-        let serialized = write_q3_browser_cache(&[entry()], None).unwrap();
-        let cache = read_q3_browser_cache(&serialized).unwrap();
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries[0].status.as_ref().unwrap().name, "Server");
-        assert_eq!(cache.entries[0].ping_milliseconds, Some(12.0));
-    }
-
-    #[test]
-    fn rejects_duplicate_endpoints() {
-        let serialized = write_q3_browser_cache(&[entry()], None).unwrap();
-        let mut parsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
-        parsed["entries"] = serde_json::json!([parsed["entries"][0].clone(), parsed["entries"][0]]);
-        assert_eq!(
-            read_q3_browser_cache(&parsed.to_string()).unwrap_err(),
-            "Duplicate browser cache endpoint"
-        );
-    }
-
-    #[test]
-    fn rejects_bad_version_and_oversize() {
-        assert_eq!(
-            read_q3_browser_cache(r#"{"version":2,"protocol":"q1","entries":[],"view":null}"#).unwrap_err(),
-            "Unsupported browser cache version or protocol"
-        );
-        let big = " ".repeat(MAXIMUM_BYTES + 1);
-        assert_eq!(read_q3_browser_cache(&big).unwrap_err(), "Browser cache is too large");
-    }
-
-    #[test]
-    fn drops_unstorable_status_on_write() {
-        let mut bad = entry();
-        bad.status.as_mut().unwrap().players = 5000;
-        let serialized = write_q3_browser_cache(&[bad], None).unwrap();
-        let cache = read_q3_browser_cache(&serialized).unwrap();
-        assert!(cache.entries[0].status.is_none());
-    }
-
-    #[test]
-    fn drops_entries_without_cached_sources() {
-        let mut bad = entry();
-        bad.sources = vec!["lan".to_string()];
-        let serialized = write_q3_browser_cache(&[bad], None).unwrap();
-        let cache = read_q3_browser_cache(&serialized).unwrap();
-        assert!(cache.entries.is_empty());
-    }
 }

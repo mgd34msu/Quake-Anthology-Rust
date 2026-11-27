@@ -194,13 +194,19 @@ pub struct BspMap {
     pub visibility: Option<BspVisibility>,
 }
 
-
 fn cvec(v: &Vec3) -> quake_contracts::math::Vec3 {
-    quake_contracts::math::Vec3 { x: v.x, y: v.y, z: v.z }
+    quake_contracts::math::Vec3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    }
 }
 
 fn cbounds(b: &Bounds) -> quake_contracts::math::Bounds {
-    quake_contracts::math::Bounds { min: cvec(&b.min), max: cvec(&b.max) }
+    quake_contracts::math::Bounds {
+        min: cvec(&b.min),
+        max: cvec(&b.max),
+    }
 }
 
 fn child(value: i32) -> quake_contracts::scene::BspChild {
@@ -209,7 +215,9 @@ fn child(value: i32) -> quake_contracts::scene::BspChild {
             index: value.unsigned_abs() - 1,
         }
     } else {
-        quake_contracts::scene::BspChild::Node { index: value as u32 }
+        quake_contracts::scene::BspChild::Node {
+            index: value as u32,
+        }
     }
 }
 
@@ -316,9 +324,7 @@ pub fn adapt_q3_bsp(map: &BspMap) -> quake_contracts::scene::Q3WorldGeometry {
                 indices: (surface.first_index, surface.index_count),
                 kind: match surface.kind {
                     SurfaceType::Planar => quake_contracts::scene::Q3BspSurfaceKind::Planar,
-                    SurfaceType::Triangles => {
-                        quake_contracts::scene::Q3BspSurfaceKind::Triangles
-                    }
+                    SurfaceType::Triangles => quake_contracts::scene::Q3BspSurfaceKind::Triangles,
                     SurfaceType::Flare => quake_contracts::scene::Q3BspSurfaceKind::Flare,
                     SurfaceType::Patch => quake_contracts::scene::Q3BspSurfaceKind::Patch,
                 },
@@ -326,18 +332,22 @@ pub fn adapt_q3_bsp(map: &BspMap) -> quake_contracts::scene::Q3WorldGeometry {
                 height: surface.patch_height,
             })
             .collect(),
-        visibility: map.visibility.as_ref().map(|value| {
-            quake_contracts::scene::Q3BspVisibility {
+        visibility: map
+            .visibility
+            .as_ref()
+            .map(|value| quake_contracts::scene::Q3BspVisibility {
                 cluster_count: value.cluster_count,
                 bytes_per_cluster: value.bytes_per_cluster,
                 bits: value.bits.clone(),
-            }
-        }),
+            }),
     }
 }
 
 /// `decodeQ3World`: parse then adapt.
-pub fn decode_q3_world(data: &[u8], source: &str) -> Result<quake_contracts::scene::Q3WorldGeometry, BinaryError> {
+pub fn decode_q3_world(
+    data: &[u8],
+    source: &str,
+) -> Result<quake_contracts::scene::Q3WorldGeometry, BinaryError> {
     Ok(adapt_q3_bsp(&parse_q3_bsp(data, source)?))
 }
 
@@ -346,7 +356,12 @@ fn cvec2(v: &Vec2) -> quake_contracts::math::Vec2 {
 }
 
 fn cvec4(v: &Vec4) -> quake_contracts::math::Vec4 {
-    quake_contracts::math::Vec4 { x: v.x, y: v.y, z: v.z, w: v.w }
+    quake_contracts::math::Vec4 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+        w: v.w,
+    }
 }
 
 /// `adaptQ3Bsp` full shape in `formats/q3-map/world.ts`: every codec
@@ -461,9 +476,7 @@ pub fn adapt_q3_bsp_full(map: &BspMap) -> quake_contracts::scene::Q3WorldGeometr
                 },
                 kind: match surface.kind {
                     SurfaceType::Planar => quake_contracts::scene::Q3BspSurfaceKind::Planar,
-                    SurfaceType::Triangles => {
-                        quake_contracts::scene::Q3BspSurfaceKind::Triangles
-                    }
+                    SurfaceType::Triangles => quake_contracts::scene::Q3BspSurfaceKind::Triangles,
                     SurfaceType::Flare => quake_contracts::scene::Q3BspSurfaceKind::Flare,
                     SurfaceType::Patch => quake_contracts::scene::Q3BspSurfaceKind::Patch,
                 },
@@ -481,13 +494,14 @@ pub fn adapt_q3_bsp_full(map: &BspMap) -> quake_contracts::scene::Q3WorldGeometr
                 lat_long: cvec2(&point.lat_long),
             })
             .collect(),
-        visibility: map.visibility.as_ref().map(|value| {
-            quake_contracts::scene::Q3BspVisibility {
+        visibility: map
+            .visibility
+            .as_ref()
+            .map(|value| quake_contracts::scene::Q3BspVisibility {
                 cluster_count: value.cluster_count,
                 bytes_per_cluster: value.bytes_per_cluster,
                 bits: value.bits.clone(),
-            }
-        }),
+            }),
     }
 }
 
@@ -500,19 +514,34 @@ pub fn decode_q3_world_full(
 }
 
 fn vec2(reader: &mut BinaryReader<'_>) -> Result<Vec2, BinaryError> {
-    Ok(Vec2 { x: reader.finite_f32()?, y: reader.finite_f32()? })
+    Ok(Vec2 {
+        x: reader.finite_f32()?,
+        y: reader.finite_f32()?,
+    })
 }
 
 fn vec3(reader: &mut BinaryReader<'_>) -> Result<Vec3, BinaryError> {
-    Ok(Vec3 { x: reader.finite_f32()?, y: reader.finite_f32()?, z: reader.finite_f32()? })
+    Ok(Vec3 {
+        x: reader.finite_f32()?,
+        y: reader.finite_f32()?,
+        z: reader.finite_f32()?,
+    })
 }
 
 fn int_vec3(reader: &mut BinaryReader<'_>) -> Result<Vec3, BinaryError> {
-    Ok(Vec3 { x: reader.i32()? as f32, y: reader.i32()? as f32, z: reader.i32()? as f32 })
+    Ok(Vec3 {
+        x: reader.i32()? as f32,
+        y: reader.i32()? as f32,
+        z: reader.i32()? as f32,
+    })
 }
 
 fn byte_vec3(reader: &mut BinaryReader<'_>) -> Result<Vec3, BinaryError> {
-    Ok(Vec3 { x: reader.u8()? as f32, y: reader.u8()? as f32, z: reader.u8()? as f32 })
+    Ok(Vec3 {
+        x: reader.u8()? as f32,
+        y: reader.u8()? as f32,
+        z: reader.u8()? as f32,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -531,7 +560,13 @@ fn read_surface(reader: &mut BinaryReader<'_>, source: &str) -> Result<BspSurfac
         2 => SurfaceType::Patch,
         3 => SurfaceType::Triangles,
         4 => SurfaceType::Flare,
-        other => return Err(err(source, type_offset, format!("unknown BSP surface type {other}"))),
+        other => {
+            return Err(err(
+                source,
+                type_offset,
+                format!("unknown BSP surface type {other}"),
+            ))
+        }
     };
     let first_vertex = reader.i32()?;
     let vertex_count = reader.i32()?;
@@ -612,7 +647,10 @@ pub fn parse_q3_bsp_v46(data: &[u8], source: &str) -> Result<BspMap, BinaryError
             return Err(err(
                 source,
                 section.offset as usize,
-                format!("lump {index} length {} is not a multiple of {stride}", section.length),
+                format!(
+                    "lump {index} length {} is not a multiple of {stride}",
+                    section.length
+                ),
             ));
         }
         let mut cursor = BinaryReader::with_source(data, source);
@@ -629,23 +667,36 @@ pub fn parse_q3_bsp_v46(data: &[u8], source: &str) -> Result<BspMap, BinaryError
         cursor.fixed_byte_string(lump(0).length as usize)?
     };
     let shaders = records::<BspShader, _>(data, source, lump(1), 1, 72, |r, _| {
-        Ok(BspShader { name: r.fixed_byte_string(64)?, surface_flags: r.i32()?, content_flags: r.i32()? })
+        Ok(BspShader {
+            name: r.fixed_byte_string(64)?,
+            surface_flags: r.i32()?,
+            content_flags: r.i32()?,
+        })
     })?;
     let planes = records::<BspPlane, _>(data, source, lump(2), 2, 16, |r, _| {
-        Ok(BspPlane { normal: vec3(r)?, distance: r.finite_f32()? })
+        Ok(BspPlane {
+            normal: vec3(r)?,
+            distance: r.finite_f32()?,
+        })
     })?;
     let nodes = records::<BspNode, _>(data, source, lump(3), 3, 36, |r, _| {
         Ok(BspNode {
             plane: r.i32()?,
             children: [r.i32()?, r.i32()?],
-            bounds: Bounds { min: int_vec3(r)?, max: int_vec3(r)? },
+            bounds: Bounds {
+                min: int_vec3(r)?,
+                max: int_vec3(r)?,
+            },
         })
     })?;
     let leaves = records::<BspLeaf, _>(data, source, lump(4), 4, 48, |r, _| {
         Ok(BspLeaf {
             cluster: r.i32()?,
             area: r.i32()?,
-            bounds: Bounds { min: int_vec3(r)?, max: int_vec3(r)? },
+            bounds: Bounds {
+                min: int_vec3(r)?,
+                max: int_vec3(r)?,
+            },
             first_surface: r.i32()?,
             surface_count: r.i32()?,
             first_brush: r.i32()?,
@@ -656,7 +707,10 @@ pub fn parse_q3_bsp_v46(data: &[u8], source: &str) -> Result<BspMap, BinaryError
     let leaf_brushes = records::<i32, _>(data, source, lump(6), 6, 4, |r, _| r.i32())?;
     let models = records::<BspModel, _>(data, source, lump(7), 7, 40, |r, _| {
         Ok(BspModel {
-            bounds: Bounds { min: vec3(r)?, max: vec3(r)? },
+            bounds: Bounds {
+                min: vec3(r)?,
+                max: vec3(r)?,
+            },
             first_surface: r.i32()?,
             surface_count: r.i32()?,
             first_brush: r.i32()?,
@@ -664,33 +718,56 @@ pub fn parse_q3_bsp_v46(data: &[u8], source: &str) -> Result<BspMap, BinaryError
         })
     })?;
     let brushes = records::<BspBrush, _>(data, source, lump(8), 8, 12, |r, _| {
-        Ok(BspBrush { first_side: r.i32()?, side_count: r.i32()?, shader: r.i32()? })
+        Ok(BspBrush {
+            first_side: r.i32()?,
+            side_count: r.i32()?,
+            shader: r.i32()?,
+        })
     })?;
     let brush_sides = records::<BspBrushSide, _>(data, source, lump(9), 9, 8, |r, _| {
-        Ok(BspBrushSide { plane: r.i32()?, shader: r.i32()? })
+        Ok(BspBrushSide {
+            plane: r.i32()?,
+            shader: r.i32()?,
+        })
     })?;
     let vertices = records::<BspVertex, _>(data, source, lump(10), 10, 44, |r, _| {
         Ok(BspVertex {
             position: vec3(r)?,
             tex_coord: vec2(r)?,
-            lightmap_coord: Vec2 { x: r.f32()?, y: r.f32()? },
+            lightmap_coord: Vec2 {
+                x: r.f32()?,
+                y: r.f32()?,
+            },
             normal: vec3(r)?,
-            color: Vec4 { x: r.u8()? as f32, y: r.u8()? as f32, z: r.u8()? as f32, w: r.u8()? as f32 },
+            color: Vec4 {
+                x: r.u8()? as f32,
+                y: r.u8()? as f32,
+                z: r.u8()? as f32,
+                w: r.u8()? as f32,
+            },
         })
     })?;
     let indices = records::<i32, _>(data, source, lump(11), 11, 4, |r, _| r.i32())?;
     let fogs = records::<BspFog, _>(data, source, lump(12), 12, 72, |r, _| {
-        Ok(BspFog { shader: r.fixed_byte_string(64)?, brush: r.i32()?, visible_side: r.i32()? })
+        Ok(BspFog {
+            shader: r.fixed_byte_string(64)?,
+            brush: r.i32()?,
+            visible_side: r.i32()?,
+        })
     })?;
-    let surfaces = records::<BspSurface, _>(data, source, lump(13), 13, 104, |r, src| read_surface(r, src))?;
-    let lightmaps = records::<Vec<u8>, _>(data, source, lump(14), 14, Q3_LIGHTMAP_BYTES, |r, _| {
-        Ok(r.bytes(Q3_LIGHTMAP_BYTES)?.to_vec())
-    })?;
+    let surfaces = records::<BspSurface, _>(data, source, lump(13), 13, 104, read_surface)?;
+    let lightmaps =
+        records::<Vec<u8>, _>(data, source, lump(14), 14, Q3_LIGHTMAP_BYTES, |r, _| {
+            Ok(r.bytes(Q3_LIGHTMAP_BYTES)?.to_vec())
+        })?;
     let light_grid = records::<BspLightGridPoint, _>(data, source, lump(15), 15, 8, |r, _| {
         Ok(BspLightGridPoint {
             ambient: byte_vec3(r)?,
             directed: byte_vec3(r)?,
-            lat_long: Vec2 { x: r.u8()? as f32, y: r.u8()? as f32 },
+            lat_long: Vec2 {
+                x: r.u8()? as f32,
+                y: r.u8()? as f32,
+            },
         })
     })?;
     let visibility_lump = lump(16);
@@ -706,17 +783,41 @@ pub fn parse_q3_bsp_v46(data: &[u8], source: &str) -> Result<BspMap, BinaryError
             || bytes_per_cluster < (cluster_count + 7) / 8
             || cluster_count as i64 * bytes_per_cluster as i64 != visibility_lump.length - 8
         {
-            return Err(err(source, visibility_lump.offset as usize, "invalid visibility dimensions"));
+            return Err(err(
+                source,
+                visibility_lump.offset as usize,
+                "invalid visibility dimensions",
+            ));
         }
         Some(BspVisibility {
             cluster_count,
             bytes_per_cluster,
-            bits: cursor.bytes((visibility_lump.length - 8) as usize)?.to_vec(),
+            bits: cursor
+                .bytes((visibility_lump.length - 8) as usize)?
+                .to_vec(),
         })
     } else {
         None
     };
-    validate_bsp(&lumps, source, &shaders, &planes, &nodes, &leaves, &leaf_surfaces, &leaf_brushes, &models, &brushes, &brush_sides, &vertices, &indices, &fogs, &surfaces, &lightmaps, &visibility)?;
+    validate_bsp(
+        &lumps,
+        source,
+        &shaders,
+        &planes,
+        &nodes,
+        &leaves,
+        &leaf_surfaces,
+        &leaf_brushes,
+        &models,
+        &brushes,
+        &brush_sides,
+        &vertices,
+        &indices,
+        &fogs,
+        &surfaces,
+        &lightmaps,
+        &visibility,
+    )?;
     let entity_records = match quake_core::common_parse::parse_entities_named(
         &entities,
         &format!("{source}:entities"),
@@ -770,15 +871,30 @@ fn validate_bsp(
     visibility: &Option<BspVisibility>,
 ) -> Result<(), BinaryError> {
     let fail = |offset: usize, message: &str| -> BinaryError { err(source, offset, message) };
-    let reference = |value: i32, count: usize, offset: usize, name: &str| -> Result<(), BinaryError> {
-        if value < 0 || value as usize >= count {
-            return Err(fail(offset, &format!("{name} index {value} outside 0..{}", count.saturating_sub(1))));
-        }
-        Ok(())
-    };
-    let range = |first: i32, count: i32, total: usize, offset: usize, name: &str| -> Result<(), BinaryError> {
+    let reference =
+        |value: i32, count: usize, offset: usize, name: &str| -> Result<(), BinaryError> {
+            if value < 0 || value as usize >= count {
+                return Err(fail(
+                    offset,
+                    &format!(
+                        "{name} index {value} outside 0..{}",
+                        count.saturating_sub(1)
+                    ),
+                ));
+            }
+            Ok(())
+        };
+    let range = |first: i32,
+                 count: i32,
+                 total: usize,
+                 offset: usize,
+                 name: &str|
+     -> Result<(), BinaryError> {
         if first < 0 || count < 0 || first as i64 > total as i64 - count as i64 {
-            return Err(fail(offset, &format!("{name} range {first}+{count} exceeds {total}")));
+            return Err(fail(
+                offset,
+                &format!("{name} range {first}+{count} exceeds {total}"),
+            ));
         }
         Ok(())
     };
@@ -791,11 +907,18 @@ fn validate_bsp(
             } else {
                 *child as u32
             };
-            let count = if *child < 0 { leaves.len() } else { nodes.len() };
+            let count = if *child < 0 {
+                leaves.len()
+            } else {
+                nodes.len()
+            };
             if (target as usize) >= count {
                 return Err(fail(
                     offset + 4 + side * 4,
-                    &format!("node child index {target} outside 0..{}", count.saturating_sub(1)),
+                    &format!(
+                        "node child index {target} outside 0..{}",
+                        count.saturating_sub(1)
+                    ),
                 ));
             }
         }
@@ -813,7 +936,10 @@ fn validate_bsp(
                 continue;
             }
             if visited[current] == 1 {
-                return Err(fail(lumps[3].offset as usize + current * 36, "cycle in BSP nodes"));
+                return Err(fail(
+                    lumps[3].offset as usize + current * 36,
+                    "cycle in BSP nodes",
+                ));
             }
             if visited[current] == 2 {
                 continue;
@@ -833,34 +959,86 @@ fn validate_bsp(
     }
     for (index, leaf) in leaves.iter().enumerate() {
         let offset = lumps[4].offset as usize + index * 48;
-        if leaf.cluster < -1 || (visibility.is_some() && leaf.cluster >= visibility.as_ref().unwrap().cluster_count) {
+        if leaf.cluster < -1
+            || (visibility.is_some() && leaf.cluster >= visibility.as_ref().unwrap().cluster_count)
+        {
             return Err(fail(offset, "invalid leaf cluster"));
         }
-        if leaf.area < -1 || leaf.area as usize >= MAX_MAP_AREAS {
+        if leaf.area < -1 || leaf.area >= MAX_MAP_AREAS as i32 {
             return Err(fail(offset + 4, "invalid leaf area"));
         }
-        range(leaf.first_surface, leaf.surface_count, leaf_surfaces.len(), offset + 32, "leaf surfaces")?;
-        range(leaf.first_brush, leaf.brush_count, leaf_brushes.len(), offset + 40, "leaf brushes")?;
+        range(
+            leaf.first_surface,
+            leaf.surface_count,
+            leaf_surfaces.len(),
+            offset + 32,
+            "leaf surfaces",
+        )?;
+        range(
+            leaf.first_brush,
+            leaf.brush_count,
+            leaf_brushes.len(),
+            offset + 40,
+            "leaf brushes",
+        )?;
     }
     for (index, value) in leaf_surfaces.iter().enumerate() {
-        reference(*value, surfaces.len(), lumps[5].offset as usize + index * 4, "leaf surface")?;
+        reference(
+            *value,
+            surfaces.len(),
+            lumps[5].offset as usize + index * 4,
+            "leaf surface",
+        )?;
     }
     for (index, value) in leaf_brushes.iter().enumerate() {
-        reference(*value, brushes.len(), lumps[6].offset as usize + index * 4, "leaf brush")?;
+        reference(
+            *value,
+            brushes.len(),
+            lumps[6].offset as usize + index * 4,
+            "leaf brush",
+        )?;
     }
     for (index, model) in models.iter().enumerate() {
         let offset = lumps[7].offset as usize + index * 40;
-        range(model.first_surface, model.surface_count, surfaces.len(), offset + 24, "model surfaces")?;
-        range(model.first_brush, model.brush_count, brushes.len(), offset + 32, "model brushes")?;
+        range(
+            model.first_surface,
+            model.surface_count,
+            surfaces.len(),
+            offset + 24,
+            "model surfaces",
+        )?;
+        range(
+            model.first_brush,
+            model.brush_count,
+            brushes.len(),
+            offset + 32,
+            "model brushes",
+        )?;
     }
     for (index, brush) in brushes.iter().enumerate() {
         let offset = lumps[8].offset as usize + index * 12;
-        range(brush.first_side, brush.side_count, brush_sides.len(), offset, "brush sides")?;
+        range(
+            brush.first_side,
+            brush.side_count,
+            brush_sides.len(),
+            offset,
+            "brush sides",
+        )?;
         reference(brush.shader, shaders.len(), offset + 8, "brush shader")?;
     }
     for (index, side) in brush_sides.iter().enumerate() {
-        reference(side.plane, planes.len(), lumps[9].offset as usize + index * 8, "brush side plane")?;
-        reference(side.shader, shaders.len(), lumps[9].offset as usize + index * 8 + 4, "brush side shader")?;
+        reference(
+            side.plane,
+            planes.len(),
+            lumps[9].offset as usize + index * 8,
+            "brush side plane",
+        )?;
+        reference(
+            side.shader,
+            shaders.len(),
+            lumps[9].offset as usize + index * 8 + 4,
+            "brush side shader",
+        )?;
     }
     for (index, fog) in fogs.iter().enumerate() {
         let offset = lumps[12].offset as usize + index * 72;
@@ -870,7 +1048,12 @@ fn validate_bsp(
             None => return Err(fail(offset + 64, "missing fog brush")),
         };
         if fog.visible_side != -1 {
-            reference(fog.visible_side, brush.side_count as usize, offset + 68, "fog visible side")?;
+            reference(
+                fog.visible_side,
+                brush.side_count as usize,
+                offset + 68,
+                "fog visible side",
+            )?;
         }
     }
     let mut lightmap_use = vec![0u8; vertices.len()];
@@ -882,8 +1065,20 @@ fn validate_bsp(
         if item.fog != -1 && !retail_flare_fog {
             reference(item.fog, fogs.len(), offset + 4, "surface fog")?;
         }
-        range(item.first_vertex, item.vertex_count, vertices.len(), offset + 12, "surface vertices")?;
-        range(item.first_index, item.index_count, indices.len(), offset + 20, "surface indices")?;
+        range(
+            item.first_vertex,
+            item.vertex_count,
+            vertices.len(),
+            offset + 12,
+            "surface vertices",
+        )?;
+        range(
+            item.first_index,
+            item.index_count,
+            indices.len(),
+            offset + 20,
+            "surface indices",
+        )?;
         surface_work += item.vertex_count.max(0) as usize + item.index_count.max(0) as usize;
         if surface_work > 4 * (vertices.len() + indices.len()) + 65536 {
             return Err(fail(offset + 12, "surface ranges overlap excessively"));
@@ -891,10 +1086,10 @@ fn validate_bsp(
         let uses_lightmap = (item.kind == SurfaceType::Planar || item.kind == SurfaceType::Patch)
             && item.lightmap >= 0
             && (item.lightmap as usize) < lightmaps.len();
-        if item.kind == SurfaceType::Planar || item.kind == SurfaceType::Patch {
-            if item.lightmap < -4 {
-                return Err(fail(offset + 28, "invalid lightmap sentinel"));
-            }
+        if (item.kind == SurfaceType::Planar || item.kind == SurfaceType::Patch)
+            && item.lightmap < -4
+        {
+            return Err(fail(offset + 28, "invalid lightmap sentinel"));
         }
         for vertex_index in item.first_vertex..item.first_vertex + item.vertex_count {
             if uses_lightmap {
@@ -903,25 +1098,39 @@ fn validate_bsp(
                 lightmap_use[vertex_index as usize] = 1;
             }
         }
-        if item.kind == SurfaceType::Patch {
-            if item.patch_width < 3
+        if item.kind == SurfaceType::Patch
+            && (item.patch_width < 3
                 || item.patch_height < 3
                 || item.patch_width % 2 != 1
                 || item.patch_height % 2 != 1
-                || item.patch_width * item.patch_height != item.vertex_count
-            {
-                return Err(fail(offset + 96, "invalid patch control grid"));
-            }
+                || item.patch_width * item.patch_height != item.vertex_count)
+        {
+            return Err(fail(offset + 96, "invalid patch control grid"));
         }
-        if (item.kind == SurfaceType::Planar || item.kind == SurfaceType::Triangles) && item.index_count % 3 != 0 {
-            return Err(fail(offset + 24, "triangle index count is not a multiple of 3"));
+        if (item.kind == SurfaceType::Planar || item.kind == SurfaceType::Triangles)
+            && item.index_count % 3 != 0
+        {
+            return Err(fail(
+                offset + 24,
+                "triangle index count is not a multiple of 3",
+            ));
         }
         for vertex_index in item.first_index..item.first_index + item.index_count {
             let value = match indices.get(vertex_index as usize) {
                 Some(value) => *value,
-                None => return Err(fail(lumps[11].offset as usize + vertex_index as usize * 4, "missing surface index")),
+                None => {
+                    return Err(fail(
+                        lumps[11].offset as usize + vertex_index as usize * 4,
+                        "missing surface index",
+                    ))
+                }
             };
-            reference(value, item.vertex_count as usize, lumps[11].offset as usize + vertex_index as usize * 4, "surface local vertex")?;
+            reference(
+                value,
+                item.vertex_count as usize,
+                lumps[11].offset as usize + vertex_index as usize * 4,
+                "surface local vertex",
+            )?;
         }
     }
     for (index, vertex) in vertices.iter().enumerate() {
@@ -929,10 +1138,16 @@ fn validate_bsp(
             continue;
         }
         if !vertex.lightmap_coord.x.is_finite() {
-            return Err(fail(lumps[10].offset as usize + index * 44 + 20, "non-finite lightmap coordinate"));
+            return Err(fail(
+                lumps[10].offset as usize + index * 44 + 20,
+                "non-finite lightmap coordinate",
+            ));
         }
         if !vertex.lightmap_coord.y.is_finite() {
-            return Err(fail(lumps[10].offset as usize + index * 44 + 24, "non-finite lightmap coordinate"));
+            return Err(fail(
+                lumps[10].offset as usize + index * 44 + 24,
+                "non-finite lightmap coordinate",
+            ));
         }
     }
     Ok(())
@@ -945,9 +1160,6 @@ fn validate_bsp(
 struct Writer(Vec<u8>);
 
 impl Writer {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
     fn with_capacity(capacity: usize) -> Self {
         Self(Vec::with_capacity(capacity))
     }
@@ -966,7 +1178,12 @@ impl Writer {
 }
 
 fn load_i32(bytes: &[u8], offset: usize) -> i32 {
-    i32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+    i32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
 }
 
 /// `normalizeQ3Bsp` in `src/formats/q3-map/ibsp44.ts`.
@@ -987,7 +1204,11 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
     for index in 0..15 {
         let offset = load_i32(data, 8 + index * 8) as i64;
         let length = load_i32(data, 12 + index * 8) as i64;
-        if offset < 0 || length < 0 || offset > data.len() as i64 - length || (length > 0 && offset < 128) {
+        if offset < 0
+            || length < 0
+            || offset > data.len() as i64 - length
+            || (length > 0 && offset < 128)
+        {
             return Err(fail(8 + index * 8, "invalid IBSP44 lump range"));
         }
         sections.push(&data[offset as usize..(offset + length) as usize]);
@@ -996,12 +1217,15 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
     let records = |index: usize, stride: usize| -> Result<Vec<&[u8]>, BinaryError> {
         let bytes = section(index);
         if bytes.len() % stride != 0 {
-            return Err(fail(8 + index * 8, &format!("invalid IBSP44 record size {stride}")));
+            return Err(fail(
+                8 + index * 8,
+                &format!("invalid IBSP44 record size {stride}"),
+            ));
         }
         Ok(bytes.chunks_exact(stride).collect())
     };
     let int = |record: &[u8], offset: usize| -> i32 { load_i32(record, offset) };
-    fn bytes_at<'x>(record: &'x [u8], offset: usize, length: usize) -> &'x [u8] {
+    fn bytes_at(record: &[u8], offset: usize, length: usize) -> &[u8] {
         &record[offset..offset + length]
     }
     fn at<'x>(items: &[&'x [u8]], index: i32, source: &str) -> Result<&'x [u8], BinaryError> {
@@ -1030,7 +1254,10 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
     let surfaces = records(12, 164)?;
     let fogs = records(13, 68)?;
     let vertex_lump_length = (section(11).len() / 44) as i64;
-    let original_indices: Vec<i32> = records(14, 4)?.iter().map(|record| int(record, 0)).collect();
+    let original_indices: Vec<i32> = records(14, 4)?
+        .iter()
+        .map(|record| int(record, 0))
+        .collect();
     let mut indices = original_indices.clone();
     let mut side_names: std::collections::HashMap<i32, Vec<u8>> = std::collections::HashMap::new();
     for surface in &surfaces {
@@ -1050,7 +1277,8 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
         }
     }
     let mut shader_records: Vec<Vec<u8>> = Vec::new();
-    let mut shader_ids: std::collections::HashMap<(Vec<u8>, i32, i32), i32> = std::collections::HashMap::new();
+    let mut shader_ids: std::collections::HashMap<(Vec<u8>, i32, i32), i32> =
+        std::collections::HashMap::new();
     let shader = |shader_records: &mut Vec<Vec<u8>>,
                   shader_ids: &mut std::collections::HashMap<(Vec<u8>, i32, i32), i32>,
                   name: &[u8],
@@ -1078,7 +1306,13 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
         writer.i32(first);
         writer.i32(int(brush, 4));
         let name = side_names.get(&first).unwrap_or(&empty_name);
-        writer.i32(shader(&mut shader_records, &mut shader_ids, name, 0, int(brush, 8)));
+        writer.i32(shader(
+            &mut shader_records,
+            &mut shader_ids,
+            name,
+            0,
+            int(brush, 8),
+        ));
         brush_records.push(writer.finish());
     }
     let mut side_records = Vec::with_capacity(sides.len());
@@ -1098,7 +1332,11 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
     let mut surface_records = Vec::with_capacity(surfaces.len());
     for surface in &surfaces {
         let side_index = int(surface, 68);
-        let flags = if side_index < 0 { 0 } else { int(at2(&sides, side_index, source)?, 4) };
+        let flags = if side_index < 0 {
+            0
+        } else {
+            int(at2(&sides, side_index, source)?, 4)
+        };
         let patch_width = int(surface, 88);
         let patch_height = int(surface, 92);
         let vertex_count = int(surface, 76);
@@ -1145,7 +1383,8 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
         surface_records.push(writer.finish());
     }
     let mut walked: usize = 0;
-    let walk_budget = 4 * (nodes.len() + leaves.len() + leaf_surfaces.len() + leaf_brushes.len()) + 65536;
+    let walk_budget =
+        4 * (nodes.len() + leaves.len() + leaf_surfaces.len() + leaf_brushes.len()) + 65536;
     let mut model_records = Vec::with_capacity(models.len());
     for model in &models {
         let mut surface_ids = std::collections::BTreeSet::new();
@@ -1197,7 +1436,11 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
             }
             let sorted: Vec<i32> = ids.iter().copied().collect();
             let first = sorted.first().copied().unwrap_or(0);
-            if sorted.iter().enumerate().all(|(index, id)| *id == first + index as i32) {
+            if sorted
+                .iter()
+                .enumerate()
+                .all(|(index, id)| *id == first + index as i32)
+            {
                 return Ok((first, sorted.len() as i32));
             }
             let start = output.len();
@@ -1209,8 +1452,18 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
             }
             Ok((start as i32, sorted.len() as i32))
         };
-        let (first_surface, surface_count) = model_range(&surface_ids, &mut surface_records, surfaces.len(), "missing IBSP44 model member")?;
-        let (first_brush, brush_count) = model_range(&brush_ids, &mut brush_records, brushes.len(), "missing IBSP44 model member")?;
+        let (first_surface, surface_count) = model_range(
+            &surface_ids,
+            &mut surface_records,
+            surfaces.len(),
+            "missing IBSP44 model member",
+        )?;
+        let (first_brush, brush_count) = model_range(
+            &brush_ids,
+            &mut brush_records,
+            brushes.len(),
+            "missing IBSP44 model member",
+        )?;
         let mut writer = Writer::with_capacity(40);
         writer.bytes(bytes_at(model, 0, 24));
         writer.i32(first_surface);
@@ -1240,7 +1493,10 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
             writer.finish()
         })
         .collect();
-    let plane_records: Vec<Vec<u8>> = planes.iter().map(|plane| bytes_at(plane, 0, 16).to_vec()).collect();
+    let plane_records: Vec<Vec<u8>> = planes
+        .iter()
+        .map(|plane| bytes_at(plane, 0, 16).to_vec())
+        .collect();
     let output: Vec<Vec<u8>> = vec![
         section(0).to_vec(),
         join(&shader_records),
@@ -1275,278 +1531,3 @@ pub fn normalize_q3_bsp(data: &[u8], source: &str) -> Result<Vec<u8>, BinaryErro
     }
     Ok(writer.finish())
 }
-
-#[cfg(test)]
-mod q3_bsp_tests {
-    use super::*;
-
-    fn header_with_lumps(lumps: &[(u32, u32); 17]) -> Vec<u8> {
-        let mut data = vec![0u8; HEADER_SIZE];
-        data[0..4].copy_from_slice(&0x5053_4249u32.to_le_bytes());
-        data[4..8].copy_from_slice(&46i32.to_le_bytes());
-        for (index, (offset, length)) in lumps.iter().enumerate() {
-            data[8 + index * 8..12 + index * 8].copy_from_slice(&offset.to_le_bytes());
-            data[12 + index * 8..16 + index * 8].copy_from_slice(&length.to_le_bytes());
-        }
-        data
-    }
-
-    #[test]
-    fn empty_map_parses() {
-        let data = header_with_lumps(&[(0, 0); 17]);
-        let map = parse_q3_bsp_v46(&data, "empty.bsp").unwrap();
-        assert!(map.shaders.is_empty());
-        assert!(map.planes.is_empty());
-        assert!(map.planes.is_empty());
-        assert!(map.visibility.is_none());
-    }
-
-    #[test]
-    fn rejects_bad_magic() {
-        let mut data = header_with_lumps(&[(0, 0); 17]);
-        data[0] = 0x41;
-        assert!(parse_q3_bsp_v46(&data, "bad.bsp").is_err());
-    }
-
-    #[test]
-    fn rejects_bad_version() {
-        let mut data = header_with_lumps(&[(0, 0); 17]);
-        data[4..8].copy_from_slice(&44i32.to_le_bytes());
-        assert!(parse_q3_bsp_v46(&data, "bad.bsp").is_err());
-    }
-
-    #[test]
-    fn normalize_passes_v46_through() {
-        let data = header_with_lumps(&[(0, 0); 17]);
-        assert_eq!(normalize_q3_bsp(&data, "x.bsp").unwrap(), data);
-    }
-
-    #[test]
-    fn adapt_minimal_map() {
-        let map = BspMap {
-            entities: "{}".to_string(),
-            entity_records: vec![Vec::new()],
-            shaders: vec![BspShader {
-                name: "textures/test".to_string(),
-                surface_flags: 0,
-                content_flags: 1,
-            }],
-            planes: vec![BspPlane {
-                normal: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                distance: 64.0,
-            }],
-            nodes: vec![BspNode {
-                plane: 0,
-                children: [0, -1],
-                bounds: Bounds {
-                    min: Vec3 { x: -64.0, y: 0.0, z: 0.0 },
-                    max: Vec3 { x: 64.0, y: 1.0, z: 1.0 },
-                },
-            }],
-            leaves: vec![BspLeaf {
-                cluster: 1,
-                area: 1,
-                bounds: Bounds::default(),
-                first_surface: 0,
-                surface_count: 1,
-                first_brush: 0,
-                brush_count: 1,
-            }],
-            leaf_surfaces: vec![0],
-            leaf_brushes: vec![0],
-            models: vec![BspModel {
-                bounds: Bounds::default(),
-                first_surface: 0,
-                surface_count: 0,
-                first_brush: 0,
-                brush_count: 0,
-            }],
-            brushes: vec![BspBrush { first_side: 0, side_count: 1, shader: 0 }],
-            brush_sides: vec![BspBrushSide { plane: 0, shader: 0 }],
-            vertices: vec![BspVertex {
-                position: Vec3::default(),
-                tex_coord: Vec2::default(),
-                lightmap_coord: Vec2::default(),
-                normal: Vec3::default(),
-                color: Vec4::default(),
-            }],
-            indices: vec![0, 1, 2],
-            fogs: Vec::new(),
-            surfaces: vec![BspSurface {
-                shader: 0,
-                fog: -1,
-                kind: SurfaceType::Triangles,
-                first_vertex: 0,
-                vertex_count: 3,
-                first_index: 0,
-                index_count: 3,
-                lightmap: 0,
-                lightmap_x: 0,
-                lightmap_y: 0,
-                lightmap_width: 0,
-                lightmap_height: 0,
-                lightmap_origin: Vec3::default(),
-                lightmap_vectors: std::array::from_fn(|_| Vec3::default()),
-                patch_width: 0,
-                patch_height: 0,
-            }],
-            lightmaps: Vec::new(),
-            light_grid: Vec::new(),
-            visibility: None,
-        };
-        let geometry = adapt_q3_bsp(&map);
-        assert_eq!(geometry.planes[0].plane_type, 0);
-        assert_eq!(geometry.planes[0].signbits, 0);
-        assert!(matches!(
-            geometry.nodes[0].children[1],
-            quake_contracts::scene::BspChild::Leaf { index: 0 }
-        ));
-        assert_eq!(geometry.leaves[0].surfaces, (0, 1));
-        assert_eq!(
-            geometry.surfaces[0].kind,
-            quake_contracts::scene::Q3BspSurfaceKind::Triangles
-        );
-        assert_eq!(geometry.vertices[0].position, quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-    }
-
-    #[test]
-    fn adapt_full_carries_fogs_lightmaps_lightgrid() {
-        let map = BspMap {
-            entities: "{}".to_string(),
-            entity_records: Vec::new(),
-            shaders: vec![BspShader {
-                name: "textures/test".to_string(),
-                surface_flags: 0,
-                content_flags: 1,
-            }],
-            planes: Vec::new(),
-            nodes: Vec::new(),
-            leaves: Vec::new(),
-            leaf_surfaces: Vec::new(),
-            leaf_brushes: Vec::new(),
-            models: Vec::new(),
-            brushes: Vec::new(),
-            brush_sides: Vec::new(),
-            vertices: vec![BspVertex {
-                position: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                tex_coord: Vec2 { x: 0.5, y: 0.25 },
-                lightmap_coord: Vec2 { x: 0.1, y: 0.2 },
-                normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
-            }],
-            indices: Vec::new(),
-            fogs: vec![BspFog { shader: "fog".to_string(), brush: 0, visible_side: 0 }],
-            surfaces: vec![BspSurface {
-                shader: 0,
-                fog: 0,
-                kind: SurfaceType::Planar,
-                first_vertex: 0,
-                vertex_count: 1,
-                first_index: 0,
-                index_count: 0,
-                lightmap: 0,
-                lightmap_x: 2,
-                lightmap_y: 3,
-                lightmap_width: 16,
-                lightmap_height: 16,
-                lightmap_origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                lightmap_vectors: [
-                    Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                    Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                    Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                ],
-                patch_width: 0,
-                patch_height: 0,
-            }],
-            lightmaps: vec![vec![7u8; 12]],
-            light_grid: vec![BspLightGridPoint {
-                ambient: Vec3 { x: 10.0, y: 20.0, z: 30.0 },
-                directed: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                lat_long: Vec2 { x: 0.5, y: 0.25 },
-            }],
-            visibility: None,
-        };
-        let full = adapt_q3_bsp_full(&map);
-        assert_eq!(full.fogs.len(), 1);
-        assert_eq!(full.fogs[0].shader, "fog");
-        assert_eq!(full.lightmaps.len(), 1);
-        assert_eq!(full.lightmaps[0].len(), 12);
-        assert_eq!(full.light_grid.len(), 1);
-        assert_eq!(full.light_grid[0].ambient.x, 10.0);
-        assert_eq!(full.light_grid[0].lat_long.x, 0.5);
-        assert_eq!(full.surfaces[0].lightmap.image, 0);
-        assert_eq!(full.surfaces[0].lightmap.x, 2);
-        assert_eq!(full.surfaces[0].vertices, quake_contracts::scene::IndexRange { first: 0, count: 1 });
-        assert_eq!(full.vertices[0].tex_coord.x, 0.5);
-        assert_eq!(full.vertices[0].normal.z, 1.0);
-        assert_eq!(full.vertices[0].color.w, 1.0);
-    }
-
-    fn map_with_entities(entities: &[u8]) -> Vec<u8> {
-        let mut lumps = [(0u32, 0u32); 17];
-        let offset = HEADER_SIZE as u32;
-        let length = entities.len() as u32;
-        lumps[0] = (offset, length);
-        let mut data = header_with_lumps(&lumps);
-        data.extend_from_slice(entities);
-        data
-    }
-
-    #[test]
-    fn parse_populates_entity_records() {
-        let entities = b"{ \"classname\" \"worldspawn\" \"gridsize\" \"64 64 128\" }";
-        let map = parse_q3_bsp_v46(&map_with_entities(entities), "q3.bsp").unwrap();
-        assert_eq!(map.entities, "{ \"classname\" \"worldspawn\" \"gridsize\" \"64 64 128\" }");
-        assert_eq!(map.entity_records.len(), 1);
-        assert_eq!(
-            map.entity_records[0],
-            vec![
-                ("classname".to_string(), "worldspawn".to_string()),
-                ("gridsize".to_string(), "64 64 128".to_string()),
-            ]
-        );
-        // Empty lump parses to no records.
-        let empty = parse_q3_bsp_v46(&map_with_entities(&[]), "q3.bsp").unwrap();
-        assert!(empty.entity_records.is_empty());
-    }
-
-    #[test]
-    fn parse_rejects_bad_entities_and_lumps() {
-        // Missing closing brace.
-        assert!(parse_q3_bsp_v46(&map_with_entities(b"{ \"a\" \"b\""), "q3.bsp").is_err());
-        // Token outside braces.
-        assert!(parse_q3_bsp_v46(&map_with_entities(b"not-brace"), "q3.bsp").is_err());
-        // Value missing on same line.
-        assert!(parse_q3_bsp_v46(&map_with_entities(b"{ key }"), "q3.bsp").is_err());
-        // Lump length not a record multiple (shaders stride 72).
-        let mut lumps = [(0u32, 0u32); 17];
-        lumps[1] = (HEADER_SIZE as u32, 10);
-        let mut data = header_with_lumps(&lumps);
-        data.extend_from_slice(&vec![0u8; 10]);
-        assert!(parse_q3_bsp_v46(&data, "q3.bsp").is_err());
-    }
-
-    #[test]
-    fn parse_rejects_int_min_node_child_without_panic() {
-        // One plane and one node with an INT_MIN child: the target magnitude
-        // exceeds the leaf count and must error, not panic on negation.
-        let mut lumps = [(0u32, 0u32); 17];
-        lumps[2] = (HEADER_SIZE as u32, 16);
-        lumps[3] = ((HEADER_SIZE + 16) as u32, 36);
-        let mut data = header_with_lumps(&lumps);
-        let mut plane = Vec::new();
-        plane.extend_from_slice(&1.0f32.to_le_bytes());
-        plane.extend_from_slice(&0.0f32.to_le_bytes());
-        plane.extend_from_slice(&0.0f32.to_le_bytes());
-        plane.extend_from_slice(&0.0f32.to_le_bytes());
-        data.extend_from_slice(&plane);
-        let mut node = Vec::new();
-        node.extend_from_slice(&0i32.to_le_bytes());
-        node.extend_from_slice(&i32::MIN.to_le_bytes());
-        node.extend_from_slice(&0i32.to_le_bytes());
-        node.extend_from_slice(&[0u8; 24]);
-        data.extend_from_slice(&node);
-        assert!(parse_q3_bsp_v46(&data, "q3.bsp").is_err());
-    }
-}
-

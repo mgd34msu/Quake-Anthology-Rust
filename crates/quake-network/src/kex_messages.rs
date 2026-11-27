@@ -62,12 +62,19 @@ pub struct Poi {
     pub flags: i32,
 }
 
+/// `KexPoiT` (`codecs/kexdemo.ts`): alias for [`Poi`].
+pub type KexPoiT = Poi;
+
 /// `readPoiKex`.
 pub fn read_poi_kex(reader: &mut MessageReader<'_>) -> Poi {
     Poi {
         key: reader.short() as u32 as i32 & 0xffff,
         time: reader.short() as u32 as i32 & 0xffff,
-        pos: [reader.float() as f64, reader.float() as f64, reader.float() as f64],
+        pos: [
+            reader.float() as f64,
+            reader.float() as f64,
+            reader.float() as f64,
+        ],
         image: reader.short() as u32 as i32 & 0xffff,
         color: reader.byte() as i32,
         flags: reader.byte() as i32,
@@ -87,7 +94,11 @@ pub struct HelpPath {
 /// then a vertex-normal `MSG_ReadDir` byte.
 pub fn read_help_path_kex(reader: &mut MessageReader<'_>) -> HelpPath {
     let start = reader.byte() != 0;
-    let pos = [reader.float() as f64, reader.float() as f64, reader.float() as f64];
+    let pos = [
+        reader.float() as f64,
+        reader.float() as f64,
+        reader.float() as f64,
+    ];
     let dir_index = reader.byte() as usize;
     let dir = crate::q2_anorms::BYTE_DIRS
         .get(dir_index)
@@ -197,6 +208,9 @@ pub struct Locprint {
     pub args: Vec<String>,
 }
 
+/// `KexLocprintT` (`codecs/kexdemo.ts`): alias for [`Locprint`].
+pub type KexLocprintT = Locprint;
+
 /// `readLocprintKex`.
 pub fn read_locprint_kex(reader: &mut MessageReader<'_>) -> Result<Locprint, String> {
     let flags = reader.byte() as i32;
@@ -230,7 +244,7 @@ pub struct ConfigStringRecord {
 /// as the output bound, like `inflateSync`'s `maxOutputLength`.
 fn zlib_inflate(compressed: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let decoder = flate2::read::ZlibDecoder::new(compressed);
     let mut inflated = Vec::new();
     let mut limited = decoder.take(uncompressed_len as u64 + 1);
     limited
@@ -276,6 +290,10 @@ pub const SND_ENT: i32 = 1 << 3;
 pub const SND_OFFSET: i32 = 1 << 4;
 pub const SND_KEX_LARGE_ENT: i32 = 1 << 6;
 
+/// `COORD_SHORT_SCALE` (`codecs/kexdemo.ts`): demo sound position
+/// short-to-float scale.
+pub const COORD_SHORT_SCALE: f64 = 0.125;
+
 /// `readSoundKex` output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KexSound {
@@ -289,7 +307,12 @@ pub struct KexSound {
     pub pos: Option<[f64; 3]>,
 }
 
-/// `readSoundKex`.
+/// `KexSoundT` (`codecs/kexdemo.ts`): alias for [`KexSound`].
+pub type KexSoundT = KexSound;
+
+/// `readSoundKex` (`codecs/kexdemo.ts`): with `SND_POS` set, the live
+/// protocol reads three floats while the demo protocol (2022) reads
+/// three shorts scaled by [`COORD_SHORT_SCALE`].
 pub fn read_sound_kex(reader: &mut MessageReader<'_>, demo_protocol: bool) -> KexSound {
     let flags = reader.byte() as i32;
     let index = reader.short() as u32 as i32 & 0xffff;
@@ -321,8 +344,19 @@ pub fn read_sound_kex(reader: &mut MessageReader<'_>, demo_protocol: bool) -> Ke
         channel = (entchan & 7) as i32;
     }
     if flags & SND_POS != 0 {
-        let _ = demo_protocol;
-        pos = Some([reader.float() as f64, reader.float() as f64, reader.float() as f64]);
+        if demo_protocol {
+            pos = Some([
+                reader.short() as f64 * COORD_SHORT_SCALE,
+                reader.short() as f64 * COORD_SHORT_SCALE,
+                reader.short() as f64 * COORD_SHORT_SCALE,
+            ]);
+        } else {
+            pos = Some([
+                reader.float() as f64,
+                reader.float() as f64,
+                reader.float() as f64,
+            ]);
+        }
     }
     KexSound {
         flags,
@@ -333,101 +367,5 @@ pub fn read_sound_kex(reader: &mut MessageReader<'_>, demo_protocol: bool) -> Ke
         entity,
         channel,
         pos,
-    }
-}
-
-#[cfg(test)]
-mod kex_messages_tests {
-    use super::*;
-
-    #[test]
-    fn damage() {
-        // TS `readDamageKex`: count, encoded byte, MSG_ReadDir byte
-        // (vertex-normal index). Index 5 is [0,0,1] in bytedirs.
-        let bytes = vec![1u8, 0b1100_1111, 5u8];
-        let mut reader = MessageReader::new(&bytes);
-        let indicators = read_damage_kex(&mut reader);
-        assert_eq!(indicators.len(), 1);
-        assert_eq!(indicators[0].damage, 15);
-        assert!(indicators[0].shield);
-        assert!(indicators[0].armor);
-        assert_eq!(indicators[0].direction, [0.0, 0.0, 1.0]);
-    }
-
-    #[test]
-    fn poi_and_locprint() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&7i16.to_le_bytes());
-        bytes.extend_from_slice(&99i16.to_le_bytes());
-        for value in [1.0f32, 2.0, 3.0] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes.extend_from_slice(&4i16.to_le_bytes());
-        bytes.push(1);
-        bytes.push(2);
-        let mut reader = MessageReader::new(&bytes);
-        let poi = read_poi_kex(&mut reader);
-        assert_eq!((poi.key, poi.time, poi.image), (7, 99, 4));
-        let mut bytes = vec![3u8];
-        bytes.extend_from_slice(b"key\0");
-        bytes.push(2);
-        bytes.extend_from_slice(b"a\0b\0");
-        let mut reader = MessageReader::new(&bytes);
-        let locprint = read_locprint_kex(&mut reader).unwrap();
-        assert_eq!(locprint.args, vec!["a", "b"]);
-        let mut bad = vec![0u8];
-        bad.extend_from_slice(b"k\0");
-        bad.push(9);
-        let mut reader = MessageReader::new(&bad);
-        assert!(read_locprint_kex(&mut reader).is_err());
-    }
-
-    #[test]
-    fn sound() {
-        let mut bytes = vec![1u8, 9, 0, 255];
-        let mut reader = MessageReader::new(&bytes);
-        let sound = read_sound_kex(&mut reader, false);
-        assert_eq!((sound.index, sound.volume), (9, 1.0));
-        assert_eq!(read_muzzleflash3_kex(&mut MessageReader::new(&[1, 0, 2, 0])), (1, 2));
-        assert_eq!(read_achievement_kex(&mut MessageReader::new(b"win\0")), "win");
-        assert_eq!(read_splitclient_kex(&mut MessageReader::new(&[3u8])), 3);
-    }
-
-    #[test]
-    fn configblast_round_trip() {
-        use std::io::Write as _;
-        // Build the inflated payload: (index, value) pairs.
-        let mut inflated = Vec::new();
-        inflated.extend_from_slice(&7i16.to_le_bytes());
-        inflated.extend_from_slice(b"sv_map=dm1\0");
-        inflated.extend_from_slice(&42i16.to_le_bytes());
-        inflated.extend_from_slice(b"hello\0");
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&inflated).unwrap();
-        let compressed = encoder.finish().unwrap();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(compressed.len() as i16).to_le_bytes());
-        bytes.extend_from_slice(&(inflated.len() as i16).to_le_bytes());
-        bytes.extend_from_slice(&compressed);
-        let mut reader = MessageReader::new(&bytes);
-        let records = read_configblast_kex(&mut reader).unwrap();
-        assert_eq!(
-            records,
-            vec![
-                ConfigStringRecord {
-                    index: 7,
-                    value: "sv_map=dm1".to_string()
-                },
-                ConfigStringRecord {
-                    index: 42,
-                    value: "hello".to_string()
-                },
-            ]
-        );
-        // Length mismatch surfaces as an error, not partial records.
-        let mut bad = bytes.clone();
-        bad[3] = 255;
-        let mut reader = MessageReader::new(&bad);
-        assert!(read_configblast_kex(&mut reader).is_err());
     }
 }

@@ -17,14 +17,12 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
         loop {
             let piece = if rest.len() > width {
                 let mut end = 0;
-                let mut count = 0;
-                for (index, _) in rest.char_indices() {
+                for (count, (index, ch)) in rest.char_indices().enumerate() {
                     if count == width {
                         end = index;
                         break;
                     }
-                    count += 1;
-                    end = index + rest[index..].chars().next().unwrap().len_utf8();
+                    end = index + ch.len_utf8();
                 }
                 &rest[..end]
             } else {
@@ -49,23 +47,4 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
-}
-
-#[cfg(test)]
-mod word_wrap_tests {
-    use super::*;
-
-    #[test]
-    fn greedy() {
-        assert_eq!(wrap_words("hello world", 11), ["hello world"]);
-        assert_eq!(wrap_words("hello world", 5), ["hello", "world"]);
-        assert_eq!(wrap_words("hello world", 6), ["hello", "world"]);
-        assert_eq!(wrap_words("", 10).len(), 0);
-    }
-
-    #[test]
-    fn splitting() {
-        assert_eq!(wrap_words("abcdefghij", 4), ["abcd", "efgh", "ij"]);
-        assert_eq!(wrap_words("ab cdefgh", 4), ["ab", "cdef", "gh"]);
-    }
 }

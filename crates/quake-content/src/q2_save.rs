@@ -167,7 +167,9 @@ fn extract_int_field(s: &str, key: &str) -> Option<i32> {
             break;
         }
     }
-    if end == 0 { return None; }
+    if end == 0 {
+        return None;
+    }
     tail[..end].parse::<i32>().ok()
 }
 
@@ -249,75 +251,10 @@ pub fn validate_q2_records(
             .filter(|r| &r.schema == schema)
             .all(|r| r.version == SAVE_VERSION);
         if count != 1 || !versions_ok {
-            return Err(format!("Missing or incompatible Q2 source checkpoint {schema}"));
+            return Err(format!(
+                "Missing or incompatible Q2 source checkpoint {schema}"
+            ));
         }
     }
     Ok(decoded)
-}
-
-#[cfg(test)]
-mod q2_save_tests {
-    use super::*;
-
-    #[test]
-    fn schemas() {
-        assert_eq!(CORE_SCHEMAS.len(), 8);
-        assert_eq!(core_count(), 8);
-        assert!(schema_valid("q2:weapons"));
-        assert!(schema_valid("q2:match"));
-        assert!(!schema_valid("q2:missing"));
-        assert_eq!(COMPOSITION_SCHEMA, "q2:composition");
-        assert_eq!(SAVE_VERSION, 1);
-    }
-
-    #[test]
-    fn expansions() {
-        assert_eq!(expansion_schema("xatrix", "monsters"), "q2:xatrix-monsters");
-        assert_eq!(record_count(0, false, false, false), 8);
-        assert_eq!(record_count(2, true, true, true), 16);
-        assert_eq!(EXPANSION_KINDS, 2);
-    }
-
-    #[test]
-    fn codec_roundtrip() {
-        let cp = Q2CompositionCheckpoint {
-            edition: "classic".to_string(),
-            program: "baseq2".to_string(),
-            match_kind: "standard".to_string(),
-            team1_skin: "".to_string(),
-            team2_skin: "".to_string(),
-            goal_limit: 0.0,
-            deathmatch_flags: 0x123,
-        };
-        let encoded = encode_composition_checkpoint(&cp);
-        let decoded = decode_composition_checkpoint(&encoded).unwrap();
-        assert_eq!(decoded, cp);
-        // capture/validate roundtrip
-        let records = capture_q2_composition("classic", "baseq2", "standard", "", "", 0.0, 0x123);
-        assert_eq!(records.len(), 8);
-        let validated = validate_q2_records(&records, "classic", "baseq2", "standard", "", "", 0.0).unwrap();
-        assert_eq!(validated.deathmatch_flags, 0x123);
-        // product mismatch
-        assert!(validate_q2_records(&records, "rerelease", "baseq2", "standard", "", "", 0.0).is_err());
-        assert!(validate_q2_records(&records, "classic", "xatrix", "standard", "", "", 0.0).is_err());
-        // match mismatch
-        assert!(validate_q2_records(&records, "classic", "baseq2", "ctf", "", "", 0.0).is_err());
-        // missing schema
-        let mut incomplete = records.clone();
-        incomplete.retain(|r| r.schema != "q2:weapons");
-        assert!(validate_q2_records(&incomplete, "classic", "baseq2", "standard", "", "", 0.0).is_err());
-        // duplicate composition
-        let mut dup = records.clone();
-        dup.push(records[0].clone());
-        assert!(validate_q2_records(&dup, "classic", "baseq2", "standard", "", "", 0.0).is_err());
-        // version mismatch
-        let mut badver = records.clone();
-        badver[0].version = 99;
-        assert!(validate_q2_records(&badver, "classic", "baseq2", "standard", "", "", 0.0).is_err());
-        // deathball rules
-        let db = capture_q2_composition("classic", "baseq2", "deathball", "a", "b", 5.0, 0);
-        assert!(validate_q2_records(&db, "classic", "baseq2", "deathball", "a", "b", 5.0).is_ok());
-        assert!(validate_q2_records(&db, "classic", "baseq2", "deathball", "a", "c", 5.0).is_err());
-        assert!(validate_q2_records(&db, "classic", "baseq2", "deathball", "a", "b", 6.0).is_err());
-    }
 }

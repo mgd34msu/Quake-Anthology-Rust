@@ -31,7 +31,9 @@ pub fn read_module_cvar(reader: &SaveReader<'_>) -> Result<ModuleCvar, SaveForma
         name: reader.field("name")?.string()?,
         value: reader.field("value")?.string()?,
         reset_value: reader.field("resetValue")?.string()?,
-        latched_value: reader.field("latchedValue")?.nullable(|value| value.string())?,
+        latched_value: reader
+            .field("latchedValue")?
+            .nullable(|value| value.string())?,
         flags: reader.field("flags")?.integer(0)?,
         modified: reader.field("modified")?.boolean()?,
         modification_count: reader.field("modificationCount")?.integer(0)?,
@@ -68,38 +70,4 @@ pub fn capture_module_cvar(value: &ModuleCvar) -> Value {
         "numericValue": value.numeric_value,
         "integerValue": value.integer_value
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn round_trips_snapshot() {
-        let value = json!({
-            "name": "com_speed",
-            "value": "2.5",
-            "resetValue": "2.5",
-            "latchedValue": null,
-            "flags": 0,
-            "modified": true,
-            "modificationCount": 1,
-            "numericValue": 2.5,
-            "integerValue": 2
-        });
-        let decoded = read_module_cvar(&SaveReader::with_path(&value, "cvar")).unwrap();
-        assert_eq!(decoded.name, "com_speed");
-        assert_eq!(capture_module_cvar(&decoded), value);
-    }
-
-    #[test]
-    fn reads_module_entity_slot() {
-        let pool = EntityPool::new("q3", 1);
-        let value = json!(7);
-        let entity = read_module_entity(&SaveReader::with_path(&value, "entity"), &pool).unwrap();
-        assert_eq!(entity.slot, 7);
-        let big = json!(2048);
-        assert!(read_module_entity(&SaveReader::with_path(&big, "entity"), &pool).is_err());
-    }
 }

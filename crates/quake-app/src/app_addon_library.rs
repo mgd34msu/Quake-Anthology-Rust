@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_addon_library; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Add-on library live layer.
 //! Port of `src/app/bootstrap/addon-library.ts` (`AddonLibrary`,
@@ -94,13 +93,22 @@ impl AddonLibrary {
 
     /// Library scope (`LibraryMenuService::scope`).
     pub fn scope(&self) -> String {
-        let sha = self.selected.as_ref().map(|p| p.sha256.as_str()).unwrap_or("");
+        let sha = self
+            .selected
+            .as_ref()
+            .map(|p| p.sha256.as_str())
+            .unwrap_or("");
         let directory = self
             .selected_local
             .as_ref()
             .map(|item| item.directory.as_str())
             .unwrap_or("");
-        scores::addon_scope(self.selected_local.is_some(), self.selected.is_some(), sha, directory)
+        scores::addon_scope(
+            self.selected_local.is_some(),
+            self.selected.is_some(),
+            sha,
+            directory,
+        )
     }
 
     /// Status text (`LibraryMenuService::status`).
@@ -297,8 +305,7 @@ impl AddonLibrary {
     /// `refresh`): any failure here triggers the cached fallback.
     fn fetch_catalog(&mut self) -> Result<(), String> {
         let text = scores::fetch_addon_catalog(QUADDICTED_URL)?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         let mut skipped = Vec::new();
         let catalog = parse_addon_catalog(&value, &mut |reason| skipped.push(reason))?;
         self.skipped_rows = skipped;
@@ -312,8 +319,7 @@ impl AddonLibrary {
     fn load_cached_catalog(&self) -> Result<Vec<AddonPackage>, String> {
         let path = PathBuf::from(&self.options.root).join(".addons/quaddicted.json");
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         parse_addon_catalog(&value, &mut |_| {})
     }
 
@@ -526,6 +532,32 @@ impl AddonLibrary {
         self.refresh_installed()
     }
 
+    /// Raw-manifest field-type gates (TS `readInstalled` `isRecord` +
+    /// `typeof` checks): `title`/`group` must be strings and `start`
+    /// must be `null` or a string. `scores::read_installed_addons`
+    /// cannot express the distinction (non-strings collapse to `""` /
+    /// `None`), so the manifest is re-read here.
+    fn manifest_types_valid(&self, directory: &str) -> bool {
+        let path = PathBuf::from(&self.options.root)
+            .join(self.content_parent())
+            .join(directory)
+            .join(".quaddicted.json");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let Some(record) = value.as_object() else {
+            return false;
+        };
+        record.get("title").is_some_and(|v| v.is_string())
+            && record.get("group").is_some_and(|v| v.is_string())
+            && record
+                .get("start")
+                .is_some_and(|v| v.is_null() || v.is_string())
+    }
+
     /// Re-read installed add-ons, filtering tombstoned directories and
     /// purging hidden copies once per process (TS `readInstalled`).
     /// Hidden copies purge from the raw directory scan so one whose
@@ -546,6 +578,10 @@ impl AddonLibrary {
             }
         }
         let all = scores::read_installed_addons(&self.options.root, self.edition())?;
+        // `read_installed_addons` only defaults missing/wrong-typed
+        // `title`/`group` to `""` and a non-string `start` to `None`; TS
+        // `readInstalled` rejects those manifests outright (`isRecord`
+        // plus string/`null` gates), so re-validate the raw manifest.
         self.installed = all
             .into_iter()
             .filter(|item| is_managed_directory(&item.directory))
@@ -556,6 +592,7 @@ impl AddonLibrary {
                         .chars()
                         .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
             })
+            .filter(|item| self.manifest_types_valid(&item.directory))
             .filter(|item| !self.is_hidden(&item.directory))
             .collect();
         self.purged = true;
@@ -613,7 +650,8 @@ impl AddonLibrary {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot update installed add-on catalog: {e}"))?;
         }
-        std::fs::write(&file, b"").map_err(|e| format!("Cannot update installed add-on catalog: {e}"))?;
+        std::fs::write(&file, b"")
+            .map_err(|e| format!("Cannot update installed add-on catalog: {e}"))?;
         Ok(())
     }
 
@@ -675,6 +713,48 @@ impl AddonLibrary {
     }
 }
 
+/// `LibraryMenuService` wiring (TS `AddonLibrary implements
+/// LibraryMenuService`): the inherent methods already match the
+/// interface, so the trait delegates to them (`create.submit` maps to
+/// `create_import`; the `&'static str` labels become `Some`).
+impl crate::ui_controller::LibraryMenuService for AddonLibrary {
+    fn scope(&self) -> String {
+        AddonLibrary::scope(self)
+    }
+
+    fn entries(&self) -> Vec<LibraryEntry> {
+        AddonLibrary::entries(self)
+    }
+
+    fn status(&self) -> String {
+        AddonLibrary::status(self)
+    }
+
+    fn create_label(&self) -> Option<String> {
+        Some(AddonLibrary::create_label(self).to_string())
+    }
+
+    fn stop_label(&self) -> Option<String> {
+        Some(AddonLibrary::stop_label(self).to_string())
+    }
+
+    fn refresh(&mut self) {
+        AddonLibrary::refresh(self)
+    }
+
+    fn activate(&mut self, id: &str) {
+        AddonLibrary::activate(self, id)
+    }
+
+    fn create_submit(&mut self, name: &str) {
+        AddonLibrary::create_import(self, name)
+    }
+
+    fn stop_activate(&mut self) {
+        AddonLibrary::stop_activate(self)
+    }
+}
+
 /// Managed directory name check (`readInstalled` entry filter):
 /// `qd_<20 lowercase hex>_<20 lowercase hex>`.
 fn is_managed_directory(name: &str) -> bool {
@@ -713,8 +793,8 @@ pub fn local_game_directory(roots: &[String]) -> String {
 /// the bytes are not a ZIP archive).
 fn zip_top_roots(bytes: &[u8]) -> Option<Vec<String>> {
     let tail = bytes;
-    let directory = quake_content::archive_zip::read_zip_tail(tail, "local add-on", bytes.len() as i64)
-        .ok()?;
+    let directory =
+        quake_content::archive_zip::read_zip_tail(tail, "local add-on", bytes.len() as i64).ok()?;
     let entries =
         quake_content::archive_zip::read_zip_directory(bytes, "local add-on", &directory).ok()?;
     if entries.is_empty() {

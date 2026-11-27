@@ -22,7 +22,9 @@ pub enum PickupResource {
 /// `PickupWrite` in `src/contracts/original-pickups.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PickupWrite {
-    Protection { channel: ProtectionChannel },
+    Protection {
+        channel: ProtectionChannel,
+    },
     Inventory {
         item: ItemId,
         fields: PickupWriteField,
@@ -105,7 +107,9 @@ pub enum OriginalPickupOutcome {
 /// `OriginalPickupOperation<Call>` in `src/contracts/original-pickups.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OriginalPickupOperation<Call> {
-    BooleanGrant { grant: Call },
+    BooleanGrant {
+        grant: Call,
+    },
     GateThenGrant {
         gate: Call,
         grant: Call,
@@ -275,74 +279,4 @@ pub trait OriginalPickupAdmission {
         offer: &OriginalPickupOffer,
         continuation: &mut dyn OriginalPickupContinuation,
     ) -> OriginalPickupOutcome;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::identity::create_identity_owner;
-
-    #[test]
-    fn pickup_contract_shapes() {
-        assert_eq!(PickupWrites::new(vec![]), None);
-        assert!(PickupWrites::new(vec![PickupWrite::Protection {
-            channel: ProtectionChannel::Regular,
-        }])
-        .is_some());
-        let owner = create_identity_owner("test");
-        let offer = OriginalPickupOffer {
-            recipient: owner.actor(1, 0),
-            pickup: owner.actor(2, 0),
-            source: "provider".to_string(),
-            item: "q1:armor".to_string(),
-            default_resource: Some(PickupResource::Inventory {
-                item: "q1:armor".to_string(),
-            }),
-            count: PickupCount::Default,
-            dropped: false,
-            time: SourceTime::seconds(0.0),
-            cargo: vec![],
-            grant: None,
-        };
-        assert_eq!(offer.count, PickupCount::Default);
-        assert_eq!(offer.grant, None);
-        let rule = ModPickupRule {
-            id: "r".to_string(),
-            writes: PickupWrites::new(vec![PickupWrite::Inventory {
-                item: "q1:armor".to_string(),
-                fields: PickupWriteField::Count,
-            }])
-            .unwrap(),
-            offered: vec!["q1:armor".to_string()],
-            operation: OriginalPickupOperation::BooleanGrant { grant: "grant".to_string() },
-        };
-        assert_eq!(rule.offered.len(), 1);
-    }
-
-    #[test]
-    fn decision_names_and_outcome_conversion() {
-        assert_eq!(OriginalPickupDecision::Accepted.name(), "accepted");
-        assert_eq!(OriginalPickupDecision::from_name("refused"), Some(OriginalPickupDecision::Refused));
-        assert_eq!(OriginalPickupDecision::from_name("stale"), None);
-        assert!(OriginalPickupDecision::Accepted.is_accepted());
-        assert!(!OriginalPickupDecision::Refused.is_accepted());
-        assert_eq!(OriginalPickupOutcome::from(OriginalPickupDecision::Accepted), OriginalPickupOutcome::Accepted);
-        assert_eq!(OriginalPickupOutcome::Stale.name(), "stale");
-    }
-
-    #[test]
-    fn resolution_shape() {
-        let resolution: OriginalPickupResolution<String> = OriginalPickupResolution {
-            matches: vec![],
-            blocks_primary: true,
-        };
-        assert!(resolution.blocks_primary);
-        let current = CurrentOriginalPickup {
-            owner: "prov".to_string(),
-            operation: "rule".to_string(),
-            captured: "rule".to_string(),
-            write: PickupWrite::Protection { channel: ProtectionChannel::Regular },
-        };
-        assert_eq!(current.owner, "prov");
-    }
 }

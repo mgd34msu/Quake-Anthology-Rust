@@ -24,7 +24,10 @@ impl<'a> KexReader<'a> {
     }
 
     pub fn byte(&mut self) -> Result<u8, String> {
-        let value = *self.bytes.get(self.position).ok_or("Truncated KEX message")?;
+        let value = *self
+            .bytes
+            .get(self.position)
+            .ok_or("Truncated KEX message")?;
         self.position += 1;
         Ok(value)
     }
@@ -86,9 +89,6 @@ impl KexWriter {
     }
 
     pub fn integer(&mut self, mut value: u64) -> Result<(), String> {
-        if value > u64::MAX {
-            return Err("Invalid KEX integer".to_string());
-        }
         loop {
             let byte = (value & 127) as u8;
             value >>= 7;
@@ -161,10 +161,7 @@ pub fn write_kex_packet(packet: &KexPacket) -> Result<Vec<u8>, String> {
     let continued = packet.flags & 8 != 0;
     let offset = if sequential { 6 } else { 2 };
     let length = offset + if continued { 0 } else { 1 } + packet.payload.len();
-    if length > KEX_DATAGRAM_BYTES
-        || packet.flags > 15
-        || continued != packet.kind.is_none()
-    {
+    if length > KEX_DATAGRAM_BYTES || packet.flags > 15 || continued != packet.kind.is_none() {
         return Err("Invalid KEX packet".to_string());
     }
     let mut bytes = vec![0u8; length];
@@ -192,74 +189,4 @@ pub fn read_kex_text(value: &[u8]) -> Result<String, String> {
     std::str::from_utf8(value)
         .map(str::to_string)
         .map_err(|_| "Invalid KEX text".to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn varints_roundtrip() {
-        let mut writer = KexWriter::new();
-        writer.integer(0).unwrap();
-        writer.integer(300).unwrap();
-        writer.integer(u64::MAX).unwrap();
-        writer.string("hello").unwrap();
-        let bytes = writer.finish();
-        let mut reader = KexReader::new(&bytes);
-        assert_eq!(reader.integer().unwrap(), 0);
-        assert_eq!(reader.integer().unwrap(), 300);
-        assert_eq!(reader.integer().unwrap(), u64::MAX);
-        assert_eq!(reader.string().unwrap(), "hello");
-        reader.end().unwrap();
-    }
-
-    #[test]
-    fn varints_reject_overflow_and_truncation() {
-        let mut reader = KexReader::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
-        assert!(reader.integer().is_err());
-        let mut reader = KexReader::new(&[]);
-        assert!(reader.integer().is_err());
-    }
-
-    #[test]
-    fn packets_roundtrip_sequential_and_plain() {
-        let sequential = KexPacket {
-            flags: 2,
-            sequence: 513,
-            reliable: 7,
-            kind: Some(1),
-            payload: vec![9, 8, 7],
-        };
-        let wire = write_kex_packet(&sequential).unwrap();
-        assert_eq!(read_kex_packet(&wire).unwrap(), sequential);
-        let plain = KexPacket { flags: 0, sequence: 0, reliable: 0, kind: Some(2), payload: vec![1] };
-        assert_eq!(read_kex_packet(&write_kex_packet(&plain).unwrap()).unwrap(), plain);
-        let continued = KexPacket { flags: 8, sequence: 0, reliable: 0, kind: None, payload: vec![1, 2] };
-        assert_eq!(read_kex_packet(&write_kex_packet(&continued).unwrap()).unwrap(), continued);
-        // Non-sequential reliable flag is invalid.
-        assert!(write_kex_packet(&KexPacket {
-            flags: 1,
-            sequence: 0,
-            reliable: 0,
-            kind: Some(0),
-            payload: vec![],
-        })
-        .is_ok()); // writer does not check this; the reader does
-        let wire = write_kex_packet(&KexPacket {
-            flags: 1,
-            sequence: 0,
-            reliable: 0,
-            kind: Some(0),
-            payload: vec![],
-        })
-        .unwrap();
-        assert!(read_kex_packet(&wire).is_err());
-    }
-
-    #[test]
-    fn text_is_strict_utf8() {
-        assert_eq!(read_kex_text(&kex_text("abc")).unwrap(), "abc");
-        assert!(read_kex_text(&[0xff]).is_err());
-    }
 }

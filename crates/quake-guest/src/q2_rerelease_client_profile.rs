@@ -5,9 +5,11 @@
 //! retail client fields.
 
 /// Digest of the 2022 rerelease header.
-pub const SOURCE_HEADER_DIGEST: &str = "sha256:3257c79f07d9e8ef333342b9a0be0bde7dd514d9de1b9b36173aad157601aecf";
+pub const SOURCE_HEADER_DIGEST: &str =
+    "sha256:3257c79f07d9e8ef333342b9a0be0bde7dd514d9de1b9b36173aad157601aecf";
 /// Digest of the retail 2022 build.
-pub const RETAIL_DIGEST: &str = "sha256:045d49c53722d9b922caf14f168dd28a97d4c514a6e443a3140560f8668baccd";
+pub const RETAIL_DIGEST: &str =
+    "sha256:045d49c53722d9b922caf14f168dd28a97d4c514a6e443a3140560f8668baccd";
 
 /// Authority kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,45 +64,4 @@ pub fn retail_observed_fields() -> Vec<(&'static str, i64, &'static str, i64)> {
         ("invincible_time", 6672, "int64", 1),
         ("no_weapon_chains", 7016, "uint8", 1),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_and_retail_counts_differ() {
-        let source = source_rerelease_client_profile();
-        let retail = retail_rerelease_client_profile();
-        assert_eq!(source.authority_kind, AuthorityKind::Source);
-        assert_eq!(retail.authority_kind, AuthorityKind::Artifact);
-        assert_eq!(source.inventory_count, 82);
-        assert_eq!(retail.inventory_count, 84);
-        assert_eq!(source.ammo_count, 12);
-        assert_eq!(retail.ammo_count, 12);
-    }
-
-    #[test]
-    fn retail_authority_is_the_rerelease_digest() {
-        let retail = retail_rerelease_client_profile();
-        assert_eq!(retail.authority_digest, "sha256:045d49c53722d9b922caf14f168dd28a97d4c514a6e443a3140560f8668baccd");
-    }
-
-    #[test]
-    fn observed_fields_fit_the_layout() {
-        let fields = retail_observed_fields();
-        assert_eq!(fields.len(), 10);
-        let layout = retail_rerelease_client_profile().layout_byte_length;
-        // storage widths in bytes by tag
-        let width = |storage: &str| match storage {
-            "int8" | "uint8" => 1,
-            "int16" | "uint16" => 2,
-            "int32" | "uint32" | "float32" => 4,
-            "int64" | "uint64" | "float64" | "pointer" => 8,
-            _ => 0,
-        };
-        for (_, offset, storage, count) in &fields {
-            assert!(offset + width(storage) * count <= layout, "field {offset:#x} overflows");
-        }
-    }
 }

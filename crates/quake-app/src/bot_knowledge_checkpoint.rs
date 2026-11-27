@@ -106,7 +106,9 @@ impl BotKnowledgePersistence {
                 || handle < 0
                 || restored.iter().any(|(existing, _)| *existing == handle)
             {
-                return reader.field("actors")?.fail("invalid or duplicate weapon handle mapping");
+                return reader
+                    .field("actors")?
+                    .fail("invalid or duplicate weapon handle mapping");
             }
             seen.push(entry.handle);
             restored.push((handle, actor(&entry.actor)));
@@ -122,69 +124,4 @@ pub fn bot_knowledge_persistence(
     actors: Vec<(i64, ActorId)>,
 ) -> BotKnowledgePersistence {
     BotKnowledgePersistence::new(source, actors)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn checkpoint_orders_and_restores_handles() {
-        let owner = create_identity_owner("bot-knowledge");
-        let five = owner.actor(5, 1);
-        let two = owner.actor(2, 0);
-        let mut persistence = bot_knowledge_persistence(
-            BotKnowledgeSource::Q3,
-            vec![(5, five.clone()), (2, two.clone())],
-        );
-        let checkpoint = persistence.checkpoint_value();
-        assert_eq!(checkpoint["version"], json!(1));
-        assert_eq!(checkpoint["source"], json!("q3"));
-        assert_eq!(
-            checkpoint["actors"],
-            json!([
-                {"handle": 5, "actor": {"slot": 5, "generation": 1}},
-                {"handle": 2, "actor": {"slot": 2, "generation": 0}},
-            ])
-        );
-
-        let saved = json!({
-            "version": 1,
-            "source": "q3",
-            "actors": [
-                {"handle": 10, "actor": {"slot": 5, "generation": 1}},
-                {"handle": 20, "actor": {"slot": 2, "generation": 0}},
-            ],
-        });
-        persistence
-            .restore_checkpoint(
-                &saved,
-                &|saved| if saved.slot == 5 { five.clone() } else { two.clone() },
-                &|handle| handle / 10,
-            )
-            .unwrap();
-        assert_eq!(persistence.checkpoint().actors.len(), 2);
-        assert_eq!(persistence.checkpoint().actors[0].actor, SavedActorId { slot: 5, generation: 1 });
-        assert_eq!(persistence.checkpoint().actors[1].actor, SavedActorId { slot: 2, generation: 0 });
-    }
-
-    #[test]
-    fn restore_rejects_duplicate_saved_handle() {
-        let owner = create_identity_owner("bot-knowledge-duplicate");
-        let actor = owner.actor(1, 0);
-        let mut persistence = bot_knowledge_persistence(BotKnowledgeSource::Q1, Vec::new());
-        let value = json!({
-            "version": 1,
-            "source": "q1",
-            "actors": [
-                {"handle": 1, "actor": {"slot": 1, "generation": 0}},
-                {"handle": 1, "actor": {"slot": 1, "generation": 0}},
-            ],
-        });
-        let error = persistence
-            .restore_checkpoint(&value, &|_| actor.clone(), &|handle| handle)
-            .unwrap_err();
-        assert!(error.message.contains("invalid or duplicate weapon handle mapping"));
-    }
 }

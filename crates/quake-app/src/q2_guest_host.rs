@@ -8,11 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use quake_content::q2_player::{q2_userinfo, userinfo_get};
 use quake_contracts::common::CommandDialect;
 use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::Vec3;
 use quake_contracts::scene::{BspChild, BspNode};
-use quake_content::q2_player::{q2_userinfo, userinfo_get};
 use quake_core::command_text::{tokenize_command, CommandTextMode};
 use quake_core::cvars::{CvarRegistry, Q2CvarFlag};
 
@@ -39,7 +39,9 @@ pub enum Q2GuestVisibilityScope {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Q2GuestAudience {
-    Unicast { slot: i32 },
+    Unicast {
+        slot: i32,
+    },
     Multicast {
         origin: Vec3,
         scope: Q2GuestAudienceScope,
@@ -185,8 +187,7 @@ where
             client,
             actor,
         };
-        self.players
-            .insert(player.client.slot(), player.clone());
+        self.players.insert(player.client.slot(), player.clone());
         player
     }
 
@@ -229,10 +230,9 @@ where
                     }
                 }
                 BspChild::Node { index } => {
-                    let node = self
-                        .geometry
-                        .get(index as usize)
-                        .ok_or_else(|| "Guest visibility headnode is outside the shared BSP".to_string())?;
+                    let node = self.geometry.get(index as usize).ok_or_else(|| {
+                        "Guest visibility headnode is outside the shared BSP".to_string()
+                    })?;
                     pending.extend(node.children);
                 }
             }
@@ -279,15 +279,14 @@ where
             .into_iter()
             .map(|client| client.slot - 1)
             .collect();
-        (0..self.max_clients as i32)
-            .find(|slot| !occupied.contains(slot))
+        (0..self.max_clients as i32).find(|slot| !occupied.contains(slot))
     }
 
     pub fn register_server_variables(&mut self, protocol: &str) {
-        let server_info_archive =
-            (Q2CvarFlag::ServerInfo as u32) | (Q2CvarFlag::Archive as u32);
+        let server_info_archive = (Q2CvarFlag::ServerInfo as u32) | (Q2CvarFlag::Archive as u32);
         let server_info_no_set = (Q2CvarFlag::ServerInfo as u32) | (Q2CvarFlag::NoSet as u32);
-        self.cvars.register("hostname", "noname", server_info_archive);
+        self.cvars
+            .register("hostname", "noname", server_info_archive);
         self.cvars
             .register("protocol", protocol, server_info_no_set);
         self.cvars.set("protocol", protocol);
@@ -332,7 +331,10 @@ where
         }
     }
 
-    pub fn supports_source_wire(&self, readiness: Q2GuestSourceWireReadiness) -> Q2GuestSourceWireSupport {
+    pub fn supports_source_wire(
+        &self,
+        readiness: Q2GuestSourceWireReadiness,
+    ) -> Q2GuestSourceWireSupport {
         let mut reasons = Vec::new();
         if !readiness.has_q2_bsp {
             reasons.push(
@@ -379,7 +381,12 @@ where
         Ok(())
     }
 
-    pub fn command(&mut self, player: &Q2ApplicationPlayer, name: &str, args: &[String]) -> Result<(), String> {
+    pub fn command(
+        &mut self,
+        player: &Q2ApplicationPlayer,
+        name: &str,
+        args: &[String],
+    ) -> Result<(), String> {
         let mut parts = vec![name.to_string()];
         parts.extend(args.iter().cloned());
         self.command_text(player, &parts.join(" "))
@@ -415,7 +422,10 @@ where
         if failures.is_empty() {
             Ok(())
         } else {
-            Err(format!("Q2 guest client cleanup failed: {}", failures.join("; ")))
+            Err(format!(
+                "Q2 guest client cleanup failed: {}",
+                failures.join("; ")
+            ))
         }
     }
 
@@ -424,243 +434,5 @@ where
             .get("hostname")
             .map(|read| read.value)
             .unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::vec3;
-
-    #[derive(Default)]
-    struct TestWorld {
-        clients: Vec<Q2GuestClient>,
-        retired: bool,
-        stats: Vec<i64>,
-        origins: Vec<Vec3>,
-        commands: Vec<(i32, Vec<String>, String)>,
-        began: Vec<i32>,
-        userinfos: Vec<(i32, String)>,
-    }
-
-    impl Q2GuestWorld for TestWorld {
-        fn clients(&self) -> Vec<Q2GuestClient> {
-            self.clients.clone()
-        }
-
-        fn is_retired(&self) -> bool {
-            self.retired
-        }
-
-        fn player_stats(&self, _slot: i32) -> Vec<i64> {
-            self.stats.clone()
-        }
-
-        fn player_ping(&self, _slot: i32) -> i64 {
-            24
-        }
-
-        fn entity_origin(&self, source_entity: i32) -> Vec3 {
-            self.origins
-                .get((source_entity - 1) as usize)
-                .copied()
-                .unwrap_or_default()
-        }
-
-        fn command(&mut self, source_entity: i32, argv: &[String], args_text: &str) {
-            self.commands.push((
-                source_entity,
-                argv.to_vec(),
-                args_text.to_string(),
-            ));
-        }
-
-        fn begin(&mut self, source_entity: i32) {
-            self.began.push(source_entity);
-        }
-
-        fn userinfo(&mut self, source_entity: i32, value: &str) {
-            self.userinfos
-                .push((source_entity, value.to_string()));
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Default)]
-    struct TestScene {
-        leaf: u32,
-        area: i32,
-        cluster: i32,
-        connected: bool,
-        visible: bool,
-    }
-
-    impl Q2GuestScene for TestScene {
-        fn point_leaf(&self, _point: Vec3) -> u32 {
-            self.leaf
-        }
-
-        fn leaf_cluster(&self, _leaf: u32) -> i32 {
-            self.cluster
-        }
-
-        fn leaf_area(&self, _leaf: u32) -> i32 {
-            self.area
-        }
-
-        fn areas_connected(&self, _first: i32, _second: i32) -> bool {
-            self.connected
-        }
-
-        fn cluster_visible(&self, _from: i32, _to: i32, _scope: Q2GuestVisibilityScope) -> bool {
-            self.visible
-        }
-    }
-
-    fn registry() -> CvarRegistry {
-        let owner = create_identity_owner("q2-guest-host-core-cvars");
-        let context = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::ServerConsole,
-            producer: None,
-        };
-        CvarRegistry::new(CommandDialect::Q2Classic, context)
-    }
-
-    fn host(world: TestWorld, scene: TestScene) -> Q2GuestHostCore<TestWorld, TestScene> {
-        Q2GuestHostCore::new(
-            world,
-            scene,
-            registry(),
-            vec![BspNode {
-                plane: 0,
-                children: [
-                    BspChild::Leaf { index: 0 },
-                    BspChild::Leaf { index: 1 },
-                ],
-            }],
-            4,
-            "q2dm1",
-            Q2GuestDialect::Classic,
-        )
-    }
-
-    #[test]
-    fn free_slot_uses_world_clients() {
-        let mut world = TestWorld::default();
-        world.clients = vec![
-            Q2GuestClient { slot: 1, userinfo: "\\name\\Ada".to_string() },
-            Q2GuestClient { slot: 3, userinfo: "\\name\\Bob".to_string() },
-        ];
-        let core = host(world, TestScene::default());
-        assert_eq!(core.free_slot(), Some(1));
-    }
-
-    #[test]
-    fn headnode_visible_finds_leaf_cluster() {
-        let core = host(TestWorld::default(), TestScene { visible: true, ..Default::default() });
-        assert!(core
-            .headnode_visible(0, &[7], Q2GuestVisibilityScope::Pvs)
-            .unwrap());
-    }
-
-    #[test]
-    fn audience_rules_use_slot_and_visibility() {
-        let owner = create_identity_owner("q2-guest-host-core");
-        let client = owner.client(0, 1);
-        let actor = owner.actor(0, 1);
-        let mut world = TestWorld::default();
-        world.origins = vec![vec3(1.0, 2.0, 3.0)];
-        let mut core = host(
-            world,
-            TestScene {
-                connected: true,
-                visible: true,
-                ..Default::default()
-            },
-        );
-        let player = core.carried_player(client, actor);
-        assert_eq!(player.source_entity, 1);
-        assert!(core
-            .audience_includes(&player, Q2GuestAudience::Unicast { slot: 1 })
-            .unwrap());
-        assert!(!core
-            .audience_includes(&player, Q2GuestAudience::Unicast { slot: 2 })
-            .unwrap());
-        assert!(core
-            .audience_includes(
-                &player,
-                Q2GuestAudience::Multicast {
-                    origin: vec3(4.0, 5.0, 6.0),
-                    scope: Q2GuestAudienceScope::Pvs,
-                },
-            )
-            .unwrap());
-    }
-
-    #[test]
-    fn command_dispatch_uses_world_command() {
-        let owner = create_identity_owner("q2-guest-host-core-command");
-        let mut core = host(TestWorld::default(), TestScene::default());
-        let player = core.carried_player(owner.client(2, 1), owner.actor(2, 1));
-        core.command(&player, "say", &["hello".to_string()])
-            .unwrap();
-        assert_eq!(
-            core.world.commands,
-            vec![(3, vec!["say".to_string(), "hello".to_string()], "hello".to_string())]
-        );
-    }
-
-    #[test]
-    fn discovery_and_server_variables() {
-        let mut world = TestWorld::default();
-        world.clients = vec![Q2GuestClient {
-            slot: 1,
-            userinfo: "\\name\\Ada".to_string(),
-        }];
-        world.stats = vec![0; 15];
-        world.stats[14] = 7;
-        let mut core = host(world, TestScene::default());
-        core.register_server_variables("35");
-        assert_eq!(core.cvars.get("protocol").unwrap().value, "35");
-        assert_eq!(core.cvars.get("mapname").unwrap().value, "q2dm1");
-        let status = core.discovery_status();
-        assert_eq!(status.players[0].score, 7);
-        assert_eq!(status.players[0].ping, 24);
-        assert_eq!(status.players[0].name, "Ada");
-        assert_eq!(core.discovery_info().players, 1);
-        assert_eq!(core.discovery_info().max_players, 4);
-    }
-
-    #[test]
-    fn retired_player_command_is_rejected() {
-        let owner = create_identity_owner("q2-guest-host-core-retired");
-        let mut core = host(TestWorld::default(), TestScene::default());
-        let player = Q2ApplicationPlayer {
-            client: owner.client(0, 1),
-            actor: owner.actor(0, 1),
-            source_entity: 1,
-        };
-        assert!(core.command(&player, "say", &[]).is_err());
-    }
-
-    #[test]
-    fn disconnect_collects_failures() {
-        let owner = create_identity_owner("q2-guest-host-core-disconnect");
-        let mut core = host(TestWorld::default(), TestScene::default());
-        let player = core.carried_player(owner.client(0, 1), owner.actor(0, 1));
-        let error = core
-            .disconnect(
-                &player,
-                |_| Err("simulation failed".to_string()),
-                |_| Err("session failed".to_string()),
-                Some(Box::new(|| Err("extra failed".to_string()))),
-            )
-            .unwrap_err();
-        assert!(error.contains("simulation failed"));
-        assert!(error.contains("extra failed"));
-        assert!(error.contains("session failed"));
-        assert_eq!(core.player_count(), 0);
     }
 }

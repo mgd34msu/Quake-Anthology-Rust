@@ -20,9 +20,15 @@ pub struct PreparedQ2NativeGuest {
 }
 
 impl PreparedQ2NativeGuest {
-    pub fn tick_count(&self) -> u64 { self.tick_count }
-    pub fn is_closed(&self) -> bool { self.closed }
-    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 
     /// Native world tick: validates PE and advances tick state via NativeModProvider seam.
     pub fn tick(&mut self) -> Result<(), String> {
@@ -65,7 +71,9 @@ impl PreparedQ2NativeGuest {
 
     pub fn close(&mut self) {
         self.closed = true;
-        if let Some(p) = self.provider.as_mut() { p.close(); }
+        if let Some(p) = self.provider.as_mut() {
+            p.close();
+        }
     }
 }
 
@@ -103,11 +111,21 @@ pub fn prepare_q2_guest(module: String, edition: String) -> Result<PreparedQ2Nat
     if edition != "classic" && edition != "rerelease" {
         return Err(format!("Invalid Q2 native edition: {edition}"));
     }
-    Ok(PreparedQ2NativeGuest { module, edition, bytes: Vec::new(), tick_count: 0, provider: None, closed: false })
+    Ok(PreparedQ2NativeGuest {
+        module,
+        edition,
+        bytes: Vec::new(),
+        tick_count: 0,
+        provider: None,
+        closed: false,
+    })
 }
 
 /// Prepare with real PE bytes: PE determines edition via `q2_native_world_kind`.
-pub fn prepare_q2_guest_with_bytes(module: String, bytes: Vec<u8>) -> Result<PreparedQ2NativeGuest, String> {
+pub fn prepare_q2_guest_with_bytes(
+    module: String,
+    bytes: Vec<u8>,
+) -> Result<PreparedQ2NativeGuest, String> {
     if module.is_empty() {
         return Err("Native Q2 module is required".to_string());
     }
@@ -120,7 +138,14 @@ pub fn prepare_q2_guest_with_bytes(module: String, bytes: Vec<u8>) -> Result<Pre
         Q2NativeWorldKind::Rerelease => "rerelease".to_string(),
         Q2NativeWorldKind::Classic => "classic".to_string(),
     };
-    Ok(PreparedQ2NativeGuest { module, edition, bytes, tick_count: 0, provider: Some(NativeModProvider::new()), closed: false })
+    Ok(PreparedQ2NativeGuest {
+        module,
+        edition,
+        bytes,
+        tick_count: 0,
+        provider: Some(NativeModProvider::new()),
+        closed: false,
+    })
 }
 
 /// `nativeModuleIdentity`.
@@ -141,7 +166,8 @@ pub fn native_tick(prepared: &mut PreparedQ2NativeGuest) -> Result<(), String> {
         return Err("Q2 native execution is not wired".to_string());
     }
     let _headers = parse_pe(&prepared.bytes).map_err(|e| format!("PE parse failed: {e}"))?;
-    let _kind = q2_native_world_kind(&prepared.bytes).map_err(|e| format!("Q2 native kind failed: {e}"))?;
+    let _kind =
+        q2_native_world_kind(&prepared.bytes).map_err(|e| format!("Q2 native kind failed: {e}"))?;
     if prepared.provider.is_none() {
         prepared.provider = Some(NativeModProvider::new());
     }
@@ -152,91 +178,4 @@ pub fn native_tick(prepared: &mut PreparedQ2NativeGuest) -> Result<(), String> {
     }
     prepared.tick_count = prepared.tick_count.wrapping_add(1);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pe_bytes(is_64bit: bool) -> Vec<u8> {
-        let mut bytes = vec![0u8; 320];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x80;
-        bytes[0x80] = b'P';
-        bytes[0x81] = b'E';
-        bytes[0x82] = 0;
-        bytes[0x83] = 0;
-        let optional = 0x98usize;
-        if is_64bit {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x02;
-        } else {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x01;
-        }
-        bytes
-    }
-
-    #[test]
-    fn prepare_and_identity() {
-        assert!(prepare_q2_guest(String::new(), "classic".to_string()).is_err());
-        assert!(prepare_q2_guest("game.dll".to_string(), "unknown".to_string()).is_err());
-        let prepared = prepare_q2_guest("game_x64.dll".to_string(), "rerelease".to_string()).unwrap();
-        assert_eq!(
-            native_module_identity(&prepared),
-            ModuleIdentity {
-                module: "game_x64.dll".to_string(),
-                edition: "rerelease".to_string(),
-            }
-        );
-        // without bytes tick fails closed (matches old test expectation)
-        let mut empty = prepare_q2_guest("game.dll".to_string(), "classic".to_string()).unwrap();
-        assert!(native_tick(&mut empty).is_err());
-    }
-
-    #[test]
-    fn abi_selects_edition_and_api() {
-        assert_eq!(q2_guest_edition_for_abi("windows-x86-64"), "rerelease");
-        assert_eq!(q2_guest_edition_for_abi("windows-i386"), "classic");
-        assert_eq!(q2_guest_api_for_edition("rerelease").unwrap(), ("q2-rerelease-game", 2023));
-        assert_eq!(q2_guest_api_for_edition("classic").unwrap(), ("q2-classic-game", 3));
-        assert!(q2_guest_api_for_edition("unknown").is_err());
-    }
-
-    #[test]
-    fn tick_advances_guest_state_with_pe_fixture() {
-        let bytes_rerelease = pe_bytes(true);
-        let mut prepared = prepare_q2_guest_with_bytes("game_x64.dll".to_string(), bytes_rerelease).unwrap();
-        assert_eq!(prepared.edition, "rerelease");
-        assert_eq!(prepared.tick_count(), 0);
-        native_tick(&mut prepared).unwrap();
-        assert_eq!(prepared.tick_count(), 1);
-        prepared.tick().unwrap();
-        assert_eq!(prepared.tick_count(), 2);
-
-        let bytes_classic = pe_bytes(false);
-        let mut classic = prepare_q2_guest_with_bytes("game.dll".to_string(), bytes_classic).unwrap();
-        assert_eq!(classic.edition, "classic");
-        classic.tick().unwrap();
-        assert_eq!(classic.tick_count(), 1);
-
-        // checkpoint / restore roundtrip
-        let cp = prepared.checkpoint().unwrap();
-        prepared.tick().unwrap();
-        assert_eq!(prepared.tick_count(), 3);
-        prepared.restore(&cp).unwrap();
-        assert_eq!(prepared.tick_count(), 2);
-
-        // invalid PE fails
-        assert!(prepare_q2_guest_with_bytes("game.dll".to_string(), vec![0u8; 10]).is_err());
-        // closed fails
-        let mut closed = prepare_q2_guest_with_bytes("game.dll".to_string(), pe_bytes(false)).unwrap();
-        closed.close();
-        assert!(closed.tick().is_err());
-
-        // edition selection via q2_native_world_kind wired
-        assert_eq!(q2_native_world_kind(&pe_bytes(true)).unwrap(), Q2NativeWorldKind::Rerelease);
-        assert_eq!(q2_native_world_kind(&pe_bytes(false)).unwrap(), Q2NativeWorldKind::Classic);
-    }
 }

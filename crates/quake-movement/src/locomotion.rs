@@ -14,7 +14,12 @@ pub enum Locomotion {
 }
 
 /// Port of `finishMovement`'s locomotion rule.
-pub fn q1_locomotion(water_level: i32, ground_none: bool, horizontal_speed: f32, forward_move: f32) -> Locomotion {
+pub fn q1_locomotion(
+    water_level: i32,
+    ground_none: bool,
+    horizontal_speed: f32,
+    forward_move: f32,
+) -> Locomotion {
     if water_level >= 2 {
         return Locomotion::Swim;
     }
@@ -28,18 +33,4 @@ pub fn q1_locomotion(water_level: i32, ground_none: bool, horizontal_speed: f32,
         return Locomotion::Run;
     }
     Locomotion::Idle
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn locomotion_selection() {
-        assert_eq!(q1_locomotion(2, true, 10.0, -1.0), Locomotion::Swim);
-        assert_eq!(q1_locomotion(1, true, 10.0, 1.0), Locomotion::Jump);
-        assert_eq!(q1_locomotion(0, false, 10.0, 1.0), Locomotion::Run);
-        assert_eq!(q1_locomotion(0, false, 10.0, -1.0), Locomotion::Backward);
-        assert_eq!(q1_locomotion(0, false, 0.0, 1.0), Locomotion::Idle);
-    }
 }

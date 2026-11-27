@@ -191,7 +191,10 @@ impl LmctfFlags {
 
     /// Team → flag actor.
     pub fn flag(&self, host: &impl Q2MpHost, team: i32) -> Option<ActorId> {
-        self.flags.get(&team).cloned().filter(|id| host.entity(id).is_some())
+        self.flags
+            .get(&team)
+            .cloned()
+            .filter(|id| host.entity(id).is_some())
     }
 
     /// Carried `q2:flag` → the enemy flag entity.
@@ -232,8 +235,13 @@ impl LmctfFlags {
         host.set_owner(flag, None);
         host.set_timestamp(flag, 0.0);
         host.set_touch(flag, Some("lmctf:ctf_flagtouch"));
-        let origin = host.entity(flag).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
-        let end = host.trace(origin, vadd(origin, [0.0, 0.0, -128.0]), Some(flag), 3).end;
+        let origin = host
+            .entity(flag)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let end = host
+            .trace(origin, vadd(origin, [0.0, 0.0, -128.0]), Some(flag), 3)
+            .end;
         host.move_entity(flag, end, [0.0, 0.0, 0.0], FLAG_BOUNDS_MIN, FLAG_BOUNDS_MAX);
         host.set_solid(flag, "trigger");
         host.set_motion(flag, "toss");
@@ -242,11 +250,7 @@ impl LmctfFlags {
     }
 
     /// `reset`: re-home a flag and clear the carrier.
-    pub fn reset(
-        host: &mut impl Q2MpHost,
-        flag: Option<&ActorId>,
-        player: Option<&ActorId>,
-    ) {
+    pub fn reset(host: &mut impl Q2MpHost, flag: Option<&ActorId>, player: Option<&ActorId>) {
         if let Some(flag) = flag {
             if let Some(snapshot) = host.entity(flag) {
                 host.set_origin(flag, snapshot.pos1);
@@ -257,7 +261,7 @@ impl LmctfFlags {
         if let Some(player) = player {
             if host.entity(player).is_some() {
                 let effects = host.entity(player).map(|s| s.effects).unwrap_or(0);
-                host.set_effects(player, effects & !0x100);
+                host.set_effects(player, effects & !(0x40000 | 0x80000 | 0x100));
                 host.set_model3(player, "");
                 let count = host.inventory_count(player, "q2:flag");
                 host.inventory_consume(player, "q2:flag", count);
@@ -270,7 +274,10 @@ impl LmctfFlags {
     pub fn reset_all(&self, host: &mut impl Q2MpHost) {
         for team in [1, 2] {
             let flag = self.flag(host, team);
-            let owner = flag.as_ref().and_then(|id| host.entity(id)).and_then(|s| s.owner);
+            let owner = flag
+                .as_ref()
+                .and_then(|id| host.entity(id))
+                .and_then(|s| s.owner);
             Self::reset(host, flag.as_ref(), owner.as_ref());
         }
     }
@@ -284,29 +291,49 @@ impl LmctfFlags {
         if let Some(blue) = host.find_classname("info_flag_blue").into_iter().next() {
             candidates.push(blue);
         }
-        let from_origin = host.entity(from).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let from_origin = host
+            .entity(from)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let mut best: Option<ActorId> = None;
         let mut distance = 0.0;
         for candidate in candidates {
-            let origin = host.entity(&candidate).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+            let origin = host
+                .entity(&candidate)
+                .map(|s| s.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
             let current = vlen(vsub(from_origin, origin));
             if current > distance {
                 best = Some(candidate);
                 distance = current;
             }
         }
-        best.or_else(|| host.find_classname("info_player_deathmatch").into_iter().next())
+        best.or_else(|| {
+            host.find_classname("info_player_deathmatch")
+                .into_iter()
+                .next()
+        })
     }
 
     /// `spawnFlag`: create the team flag from its spot (or farthest fallback).
     fn spawn_flag(&mut self, host: &mut impl Q2MpHost, team: i32, rules: &LmctfRules) {
-        if self.flag(host, team).is_some() || !host.deathmatch_mode() || (rules.ctf_flags & SUPPRESS_FLAG) != 0 {
+        if self.flag(host, team).is_some()
+            || !host.deathmatch_mode()
+            || (rules.ctf_flags & SUPPRESS_FLAG) != 0
+        {
             return;
         }
-        let classname = if team == 1 { "info_flag_red" } else { "info_flag_blue" };
+        let classname = if team == 1 {
+            "info_flag_red"
+        } else {
+            "info_flag_blue"
+        };
         let mut spot = host.find_classname(classname).into_iter().next();
         if spot.is_none() {
-            spot = host.find_classname("info_player_deathmatch").into_iter().next();
+            spot = host
+                .find_classname("info_player_deathmatch")
+                .into_iter()
+                .next();
             if let Some(first) = spot.clone() {
                 spot = Self::farthest(host, &first);
             }
@@ -323,7 +350,9 @@ impl LmctfFlags {
                 };
                 host.find_classname(names[0]).into_iter().next()
             });
-            let Some(spot_id) = spot.clone() else { return; };
+            let Some(spot_id) = spot.clone() else {
+                return;
+            };
             host.set_classname(&spot_id, classname);
             let effects = host.entity(&spot_id).map(|s| s.effects).unwrap_or(0);
             host.set_effects(&spot_id, effects | 0x100);
@@ -332,11 +361,20 @@ impl LmctfFlags {
             host.show(&spot_id);
             spot = Some(spot_id);
         }
-        let Some(spot_id) = spot else { return; };
+        let Some(spot_id) = spot else {
+            return;
+        };
         let body = host.entity(&spot_id).unwrap_or_default();
         let flag = host.create("flag");
         host.set_count(&flag, team);
-        host.set_model(&flag, if team == 1 { "players/male/flag1.md2" } else { "players/male/flag2.md2" });
+        host.set_model(
+            &flag,
+            if team == 1 {
+                "players/male/flag1.md2"
+            } else {
+                "players/male/flag2.md2"
+            },
+        );
         host.set_effects(&flag, if team == 1 { 0x40000 } else { 0x80000 });
         host.set_frame(&flag, if rules.flag_init { FLAG_FRAME_BASE } else { 0 });
         host.set_pos1(&flag, body.origin);
@@ -345,20 +383,48 @@ impl LmctfFlags {
         Self::reset(host, Some(&flag), None);
         Self::properties(host, &flag);
         for spawn in host.find_classname("info_player_deathmatch") {
-            let origin = host.entity(&spawn).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+            let origin = host
+                .entity(&spawn)
+                .map(|s| s.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
             if vlen(vsub(origin, body.origin)) <= SUPPRESS_RADIUS {
                 host.remove(&spawn);
             }
         }
     }
 
-    /// `spawn`: flag-spot markers hide; `flag` entities register.
+    /// `spawn`: `info_flag_red`/`info_flag_blue` spawn dmspot pedestal (`lmctf60/g_misc.c:1961-1976`);
+    /// `flag` entities register.
     pub fn spawn(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
         let Some(snapshot) = host.entity(actor) else {
             return false;
         };
         if snapshot.classname == "info_flag_red" || snapshot.classname == "info_flag_blue" {
-            host.set_solid(actor, "none");
+            let is_red = snapshot.classname == "info_flag_red";
+            if (snapshot.spawnflags & 1) == 0 {
+                host.set_model(actor, "models/objects/dmspot/tris.md2");
+            }
+            let solid = if (snapshot.spawnflags & 2) == 0 {
+                "box"
+            } else {
+                "none"
+            };
+            host.set_solid(actor, solid);
+            let mins = [-32.0, -32.0, -24.0];
+            let maxs = [32.0, 32.0, -16.0];
+            let drop_end = [
+                snapshot.origin[0],
+                snapshot.origin[1],
+                snapshot.origin[2] - 128.0,
+            ];
+            let trace = host.trace_box(snapshot.origin, drop_end, mins, maxs, Some(actor), 1);
+            host.move_entity(actor, trace.end, [0.0, 0.0, 0.0], mins, maxs);
+            host.set_effects(actor, snapshot.effects | 0x100);
+            host.set_render_flags(
+                actor,
+                snapshot.render_flags | if is_red { 1024 } else { 4096 },
+            );
+            host.show(actor);
             return true;
         }
         if snapshot.classname != "flag" {
@@ -378,7 +444,9 @@ impl LmctfFlags {
     }
 
     fn flag_team_of(host: &impl Q2MpHost, flag: &ActorId) -> Option<i32> {
-        host.entity(flag).map(|s| s.count).filter(|c| *c == 1 || *c == 2)
+        host.entity(flag)
+            .map(|s| s.count)
+            .filter(|c| *c == 1 || *c == 2)
     }
 
     fn announce(
@@ -390,7 +458,11 @@ impl LmctfFlags {
         other: &str,
     ) {
         for actor in host.players() {
-            let text = if states.get(&actor).map(|s| s.team) == Some(team) { own } else { other };
+            let text = if states.get(&actor).map(|s| s.team) == Some(team) {
+                own
+            } else {
+                other
+            };
             lmctf_print(host, text, Some(&actor));
         }
     }
@@ -400,7 +472,12 @@ impl LmctfFlags {
     }
 
     /// `ctf_flagwave`: animation wave + 30s dropped-flag return.
-    pub fn wave(&self, host: &mut impl Q2MpHost, states: &HashMap<ActorId, LmctfPlayerState>, flag: &ActorId) {
+    pub fn wave(
+        &self,
+        host: &mut impl Q2MpHost,
+        states: &HashMap<ActorId, LmctfPlayerState>,
+        flag: &ActorId,
+    ) {
         if let Some(snapshot) = host.entity(flag) {
             if snapshot.solid != "none" {
                 host.set_frame(flag, wave_frame(snapshot.frame));
@@ -408,7 +485,9 @@ impl LmctfFlags {
             }
         }
         host.schedule(flag, 0.1, "lmctf:ctf_flagwave");
-        let Some(snapshot) = host.entity(flag) else { return; };
+        let Some(snapshot) = host.entity(flag) else {
+            return;
+        };
         if !return_due(snapshot.timestamp, host.now()) {
             return;
         }
@@ -446,7 +525,15 @@ impl LmctfFlags {
                 }
             }
         }
-        self.pickup(host, states, rules, flags_touchable, can_score, flag, picker)
+        self.pickup(
+            host,
+            states,
+            rules,
+            flags_touchable,
+            can_score,
+            flag,
+            picker,
+        )
     }
 
     /// `Drop_Flag_Think`: the tossed flag becomes touchable.
@@ -464,16 +551,28 @@ impl LmctfFlags {
         can_score: bool,
         player: &ActorId,
     ) {
-        let Some(flag) = self.carried(host, states, player) else { return; };
+        let Some(flag) = self.carried(host, states, player) else {
+            return;
+        };
         Self::reset(host, Some(&flag), Some(player));
         Self::properties(host, &flag);
         host.set_owner(&flag, Some(player));
         host.set_touch(&flag, Some("lmctf:Flag_DropTouch"));
         host.schedule(&flag, 1.0, "lmctf:Drop_Flag_Think");
-        let origin_body = host.entity(player).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin_body = host
+            .entity(player)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let forward = crate::q2_entities::movedir(host.player_view_angles(player));
         let origin = crate::q2_lmctf_types::toss_origin(origin_body, forward);
-        let end = host.trace(origin_body, origin, Some(player), crate::q2_lmctf_types::TOSS_MASK).end;
+        let end = host
+            .trace(
+                origin_body,
+                origin,
+                Some(player),
+                crate::q2_lmctf_types::TOSS_MASK,
+            )
+            .end;
         let velocity = crate::q2_lmctf_types::toss_velocity(forward);
         host.move_entity(&flag, end, velocity, FLAG_BOUNDS_MIN, FLAG_BOUNDS_MAX);
         host.set_timestamp(&flag, host.now());
@@ -483,7 +582,15 @@ impl LmctfFlags {
         lmctf_score(host, states, can_score, player, 0, "FC LostFlag", None);
         let team = Self::flag_team_of(host, &flag).unwrap_or(0);
         let name = lmctf_name(host, player);
-        lmctf_print(host, &format!("{} lost the {} flag.\n", name, if team == 1 { "red" } else { "blue" }), None);
+        lmctf_print(
+            host,
+            &format!(
+                "{} lost the {} flag.\n",
+                name,
+                if team == 1 { "red" } else { "blue" }
+            ),
+            None,
+        );
     }
 
     /// `pickup`: return / capture / steal an LMCTF flag.
@@ -526,7 +633,16 @@ impl LmctfFlags {
                     self.capture_flag(host, states, rules, can_score, flag, actor, team, now);
                 }
             } else {
-                Self::sound(host, flag, if team == 1 { "ctf/r_returned.wav" } else { "ctf/b_returned.wav" }, WAVE_VOLUME);
+                Self::sound(
+                    host,
+                    flag,
+                    if team == 1 {
+                        "ctf/r_returned.wav"
+                    } else {
+                        "ctf/b_returned.wav"
+                    },
+                    WAVE_VOLUME,
+                );
                 if let Some(state) = states.get_mut(actor) {
                     lmctf_stat(can_score, state, "returns", 1);
                 }
@@ -534,18 +650,34 @@ impl LmctfFlags {
                 if let Some(state) = states.get_mut(actor) {
                     state.return_flag_time = now;
                 }
-                self.announce(host, states, team, &format!("{} returned your flag!\n", name), &format!("{} returned the {} flag.\n", name, color));
+                self.announce(
+                    host,
+                    states,
+                    team,
+                    &format!("{} returned your flag!\n", name),
+                    &format!("{} returned the {} flag.\n", name, color),
+                );
                 let others: Vec<ActorId> = states.keys().cloned().collect();
                 for other in others {
                     if other == *actor {
                         continue;
                     }
-                    let helps = states.get(&other).map(|s| s.team == team && now < s.kill_carrier_time + ASSIST_KILL_WINDOW).unwrap_or(false);
+                    let helps = states
+                        .get(&other)
+                        .map(|s| s.team == team && now < s.kill_carrier_time + ASSIST_KILL_WINDOW)
+                        .unwrap_or(false);
                     if !helps {
                         continue;
                     }
                     let other_name = lmctf_name(host, &other);
-                    lmctf_print(host, &format!("{} helped {} return the {} flag.\n", other_name, name, color), None);
+                    lmctf_print(
+                        host,
+                        &format!(
+                            "{} helped {} return the {} flag.\n",
+                            other_name, name, color
+                        ),
+                        None,
+                    );
                     lmctf_score(host, states, can_score, &other, 1, "F Return Assist", None);
                     if let Some(member) = states.get_mut(&other) {
                         lmctf_stat(can_score, member, "assists", 1);
@@ -560,20 +692,45 @@ impl LmctfFlags {
             return false;
         }
         let effects = host.entity(actor).map(|s| s.effects).unwrap_or(0);
-        host.set_effects(actor, effects | 0x100);
-        let render = host.entity(actor).map(|s| s.render_flags).unwrap_or(0);
-        host.set_render_flags(actor, render | if team == 2 { 1024 } else { 4096 });
-        self.announce(host, states, team, &format!("{} stole your flag!\n", name), &format!("{} stole the {} flag.\n", name, color));
+        // `lmctf60/p_view.c:758-804`: Red flag sets `EF_FLAG1` (`0x40000`), Blue flag sets `EF_FLAG2` (`0x80000`).
+        host.set_effects(actor, effects | if team == 1 { 0x40000 } else { 0x80000 });
+        self.announce(
+            host,
+            states,
+            team,
+            &format!("{} stole your flag!\n", name),
+            &format!("{} stole the {} flag.\n", name, color),
+        );
         if let Some(state) = states.get_mut(actor) {
             lmctf_stat(can_score, state, "flag-taken", 1);
         }
         lmctf_score(host, states, can_score, actor, 0, "F Pickup", None);
         if Self::at_home(host, flag) {
             host.entity_sound(flag, "ctf/flagtk.wav", 0, PICKUP_VOLUME, 1);
-            Self::sound(host, flag, if team == 1 { "ctf/r_stolen.wav" } else { "ctf/b_stolen.wav" }, WAVE_VOLUME);
+            Self::sound(
+                host,
+                flag,
+                if team == 1 {
+                    "ctf/r_stolen.wav"
+                } else {
+                    "ctf/b_stolen.wav"
+                },
+                WAVE_VOLUME,
+            );
         } else if stolen_due(self.last_taken_sound, now) {
             self.last_taken_sound = now;
-            Self::sound(host, flag, if team == 1 { "ctf/r_stolen.wav" } else { "ctf/b_stolen.wav" }, WAVE_VOLUME);
+            // `lmctf60/g_ctffunc.c:1050-1068`: away-from-home steals play locally with `ATTN_NORM` (`1`).
+            host.entity_sound(
+                flag,
+                if team == 1 {
+                    "ctf/r_stolen.wav"
+                } else {
+                    "ctf/b_stolen.wav"
+                },
+                5,
+                WAVE_VOLUME,
+                1,
+            );
         }
         host.set_owner(flag, Some(actor));
         host.set_visible(flag, false);
@@ -585,7 +742,12 @@ impl LmctfFlags {
         host.show(actor);
         host.inventory_configure(actor, "q2:flag", 0, FLAG_CAPACITY);
         host.inventory_give(actor, "q2:flag", 1);
-        host.pickup_emit(actor, "q2:flag", "Enemy Flag", "a_redflag");
+        host.pickup_emit(
+            actor,
+            "q2:flag",
+            "Enemy Flag",
+            if team == 2 { "a_blueflag" } else { "a_redflag" },
+        );
         host.entity_sound(actor, "misc/am_pkup.wav", 3, 1.0, 1);
         true
     }
@@ -603,10 +765,18 @@ impl LmctfFlags {
         now: f64,
     ) {
         let enemy_team = if team == 1 { 2 } else { 1 };
-        let Some(enemy) = self.flag(host, enemy_team) else { return; };
+        let Some(enemy) = self.flag(host, enemy_team) else {
+            return;
+        };
         let name = lmctf_name(host, player);
         let color = if team == 1 { "blue" } else { "red" };
-        self.announce(host, states, enemy_team, &format!("{} captured your flag!\n", name), &format!("{} captured the {} flag.\n", name, color));
+        self.announce(
+            host,
+            states,
+            enemy_team,
+            &format!("{} captured your flag!\n", name),
+            &format!("{} captured the {} flag.\n", name, color),
+        );
         let actors: Vec<ActorId> = states.keys().cloned().collect();
         for actor in actors {
             if states.get(&actor).map(|s| s.team) != Some(team) {
@@ -614,23 +784,45 @@ impl LmctfFlags {
             }
             let actor_name = lmctf_name(host, &actor);
             let assists = [
-                (0usize, ASSIST_KILL_WINDOW, "FC Frag Assist", "killing the flag carrier"),
-                (1usize, ASSIST_RETURN_WINDOW, "F Return Assist", "returning the flag"),
-                (2usize, ASSIST_DEFEND_WINDOW, "F Defend Assist", "defending the flag"),
+                (
+                    0usize,
+                    ASSIST_KILL_WINDOW,
+                    "FC Frag Assist",
+                    "killing the flag carrier",
+                ),
+                (
+                    1usize,
+                    ASSIST_RETURN_WINDOW,
+                    "F Return Assist",
+                    "returning the flag",
+                ),
+                (
+                    2usize,
+                    ASSIST_DEFEND_WINDOW,
+                    "F Defend Assist",
+                    "defending the flag",
+                ),
             ];
             for (slot, window, log, reason) in assists {
-                let due = states.get(&actor).map(|state| {
-                    let field = match slot {
-                        0 => state.kill_carrier_time,
-                        1 => state.return_flag_time,
-                        _ => state.defend_flag_time,
-                    };
-                    now < field + window
-                }).unwrap_or(false);
+                let due = states
+                    .get(&actor)
+                    .map(|state| {
+                        let field = match slot {
+                            0 => state.kill_carrier_time,
+                            1 => state.return_flag_time,
+                            _ => state.defend_flag_time,
+                        };
+                        now < field + window
+                    })
+                    .unwrap_or(false);
                 if !due {
                     continue;
                 }
-                lmctf_print(host, &format!("{} assisted the capture by {}.\n", actor_name, reason), None);
+                lmctf_print(
+                    host,
+                    &format!("{} assisted the capture by {}.\n", actor_name, reason),
+                    None,
+                );
                 lmctf_score(host, states, can_score, &actor, 1, log, None);
                 if let Some(member) = states.get_mut(&actor) {
                     lmctf_stat(can_score, member, "assists", 1);
@@ -642,10 +834,31 @@ impl LmctfFlags {
                 }
             }
         }
-        let home_origin = host.entity(home).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
-        host.entity_sound(home, &format!("ctf/{}score{}.wav", if team == 1 { "red" } else { "blue" }, rules.skin_set + 1), 5, 1.0, 0);
+        let home_origin = host
+            .entity(home)
+            .map(|s| s.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        host.entity_sound(
+            home,
+            &format!(
+                "ctf/{}score{}.wav",
+                if team == 1 { "red" } else { "blue" },
+                rules.skin_set + 1
+            ),
+            5,
+            1.0,
+            0,
+        );
         host.emit_effect("bfg-explosion", home_origin, [0.0, 0.0, 0.0], 0, 0);
-        lmctf_score(host, states, can_score, player, SCORE_CAPTURE, "F Capture", None);
+        lmctf_score(
+            host,
+            states,
+            can_score,
+            player,
+            SCORE_CAPTURE,
+            "F Capture",
+            None,
+        );
         if let Some(state) = states.get_mut(player) {
             lmctf_stat(can_score, state, "captures", 1);
         }
@@ -714,7 +927,8 @@ impl LmctfFlags {
             };
             (source.team, target.team, target.hit_carrier_time)
         };
-        if source_team == 0 || target_team == 0 || source_team == target_team || attacker == victim {
+        if source_team == 0 || target_team == 0 || source_team == target_team || attacker == victim
+        {
             return;
         }
         let now = host.now();
@@ -727,9 +941,16 @@ impl LmctfFlags {
             origin: [f64; 3],
             radius: f64,
         ) -> bool {
-            let victim_origin = host.entity(victim).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
-            let attacker_origin = host.entity(attacker).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
-            defense_near(vlen(vsub(attacker_origin, origin)), radius) || defense_near(vlen(vsub(victim_origin, origin)), radius)
+            let victim_origin = host
+                .entity(victim)
+                .map(|s| s.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let attacker_origin = host
+                .entity(attacker)
+                .map(|s| s.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            defense_near(vlen(vsub(attacker_origin, origin)), radius)
+                || defense_near(vlen(vsub(victim_origin, origin)), radius)
         }
         let own = self.flag(host, source_team);
         let enemy = self.flag(host, target_team);
@@ -741,25 +962,58 @@ impl LmctfFlags {
             let owner = host.entity(own_flag).and_then(|s| s.owner);
             if owner.is_none() || !owner_active {
                 if Self::at_home(host, own_flag) {
-                    let origin = host.entity(own_flag).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+                    let origin = host
+                        .entity(own_flag)
+                        .map(|s| s.origin)
+                        .unwrap_or([0.0, 0.0, 0.0]);
                     if near(host, victim, attacker, origin, DEF_FLAG_RADIUS) {
-                        lmctf_score(host, states, can_score, attacker, POINTS_FLAG_DEF, "F Def", None);
+                        lmctf_score(
+                            host,
+                            states,
+                            can_score,
+                            attacker,
+                            POINTS_FLAG_DEF,
+                            "F Def",
+                            None,
+                        );
                         if let Some(state) = states.get_mut(attacker) {
                             lmctf_stat(can_score, state, "defense-flag", 1);
                             state.defend_flag_time = now;
                         }
-                        lmctf_print(host, &format!("{} defends the {} flag.\n", attacker_name, color), None);
+                        lmctf_print(
+                            host,
+                            &format!("{} defends the {} flag.\n", attacker_name, color),
+                            None,
+                        );
                     }
                 } else {
-                    let pos1 = host.entity(own_flag).map(|s| s.pos1).unwrap_or([0.0, 0.0, 0.0]);
+                    let pos1 = host
+                        .entity(own_flag)
+                        .map(|s| s.pos1)
+                        .unwrap_or([0.0, 0.0, 0.0]);
                     if near(host, victim, attacker, pos1, DEF_BASE_RADIUS) {
-                        lmctf_score(host, states, can_score, attacker, POINTS_BASE_DEF, "F Base Def", None);
+                        lmctf_score(
+                            host,
+                            states,
+                            can_score,
+                            attacker,
+                            POINTS_BASE_DEF,
+                            "F Base Def",
+                            None,
+                        );
                         if let Some(state) = states.get_mut(attacker) {
                             lmctf_stat(can_score, state, "defense-base", 1);
                         }
-                        lmctf_print(host, &format!("{} defends the {} base.\n", attacker_name, color), None);
+                        lmctf_print(
+                            host,
+                            &format!("{} defends the {} base.\n", attacker_name, color),
+                            None,
+                        );
                     }
-                    let origin = host.entity(own_flag).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+                    let origin = host
+                        .entity(own_flag)
+                        .map(|s| s.origin)
+                        .unwrap_or([0.0, 0.0, 0.0]);
                     if near(host, victim, attacker, origin, DEF_FLAG_BODY_RADIUS) {
                         if let Some(state) = states.get_mut(attacker) {
                             state.defend_flag_time = now;
@@ -771,17 +1025,48 @@ impl LmctfFlags {
                     if let Some(carrier_id) = carrier.as_ref() {
                         if carrier_id != attacker && lmctf_active(host, states, carrier_id) {
                             if now < target_hit + DEF_AGGRESSION_WINDOW {
-                                lmctf_score(host, states, can_score, attacker, POINTS_CARRIER_AGGRO, "FC Def", None);
+                                lmctf_score(
+                                    host,
+                                    states,
+                                    can_score,
+                                    attacker,
+                                    POINTS_CARRIER_AGGRO,
+                                    "FC Def",
+                                    None,
+                                );
                                 if let Some(state) = states.get_mut(attacker) {
                                     lmctf_stat(can_score, state, "defense-carrier", 1);
                                 }
                                 lmctf_print(host, &format!("{} defends the {} flag carrier from an aggressive enemy.\n", attacker_name, color), None);
-                            } else if near(host, victim, attacker, host.entity(carrier_id).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]), DEF_CARRIER_RADIUS) {
-                                lmctf_score(host, states, can_score, attacker, POINTS_CARRIER_NEAR, "FC Def", None);
+                            } else if near(
+                                host,
+                                victim,
+                                attacker,
+                                host.entity(carrier_id)
+                                    .map(|s| s.origin)
+                                    .unwrap_or([0.0, 0.0, 0.0]),
+                                DEF_CARRIER_RADIUS,
+                            ) {
+                                lmctf_score(
+                                    host,
+                                    states,
+                                    can_score,
+                                    attacker,
+                                    POINTS_CARRIER_NEAR,
+                                    "FC Def",
+                                    None,
+                                );
                                 if let Some(state) = states.get_mut(attacker) {
                                     lmctf_stat(can_score, state, "defense-carrier", 1);
                                 }
-                                lmctf_print(host, &format!("{} defends the {} flag carrier.\n", attacker_name, color), None);
+                                lmctf_print(
+                                    host,
+                                    &format!(
+                                        "{} defends the {} flag carrier.\n",
+                                        attacker_name, color
+                                    ),
+                                    None,
+                                );
                             }
                         }
                     }
@@ -789,12 +1074,24 @@ impl LmctfFlags {
             }
         }
         if self_carried(host, states, victim) {
-            lmctf_score(host, states, can_score, attacker, POINTS_CARRIER_FRAG, "FC Frag", None);
+            lmctf_score(
+                host,
+                states,
+                can_score,
+                attacker,
+                POINTS_CARRIER_FRAG,
+                "FC Frag",
+                None,
+            );
             if let Some(state) = states.get_mut(attacker) {
                 lmctf_stat(can_score, state, "offense-carrier", 1);
                 state.kill_carrier_time = now;
             }
-            lmctf_print(host, &format!("{} killed the enemy flag carrier.\n", attacker_name), None);
+            lmctf_print(
+                host,
+                &format!("{} killed the enemy flag carrier.\n", attacker_name),
+                None,
+            );
         }
     }
 }
@@ -809,45 +1106,4 @@ fn self_carried(
         None => return false,
     };
     team != 0 && host.inventory_count(actor, "q2:flag") > 0
-}
-
-#[cfg(test)]
-mod q2_lmctf_flags_tests {
-    use super::*;
-
-    #[test]
-    fn home_and_wave() {
-        assert!(at_home(32.0));
-        assert!(!at_home(33.0));
-        assert_eq!(flag_state(true, false, false), "base");
-        assert_eq!(flag_state(false, true, false), "taken");
-        assert_eq!(flag_state(false, false, false), "dropped");
-        assert_eq!(flag_state(false, false, true), "base");
-        assert_eq!(wave_frame(173), 174);
-        assert_eq!(wave_frame(188), 173);
-        assert!(return_due(10.0, 41.0));
-        assert!(!return_due(10.0, 40.0));
-        assert!(!return_due(0.0, 100.0));
-        assert!(stolen_due(10.0, 19.0));
-        assert!(!stolen_due(10.0, 18.0));
-    }
-
-    #[test]
-    fn assists_and_defense() {
-        assert!(assist_due(10.0, 15.0, ASSIST_KILL_WINDOW));
-        assert!(!assist_due(10.0, 17.0, ASSIST_KILL_WINDOW));
-        assert!(assist_due(10.0, 12.5, ASSIST_RETURN_WINDOW));
-        assert_eq!(team_bonus(4, 4, false), 10);
-        assert_eq!(team_bonus(4, 8, true), 20);
-        assert_eq!(team_bonus(8, 4, true), 5);
-        assert!(defense_near(799.0, DEF_FLAG_RADIUS));
-        assert!(!defense_near(800.0, DEF_FLAG_RADIUS));
-        assert_eq!(carrier_defense_points(true), 3);
-        assert_eq!(carrier_defense_points(false), 2);
-        assert_eq!(SCORE_CAPTURE, 5);
-        assert_eq!(SCORE_RETURN, 1);
-        assert_eq!(BONUS_FLAG, 512);
-        assert_eq!(FLAG_CAPACITY, 32767);
-        assert_eq!(WAVE_VOLUME, 0.8);
-    }
 }

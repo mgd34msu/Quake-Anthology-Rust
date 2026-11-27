@@ -4,8 +4,8 @@
 
 pub mod aim;
 pub mod brain;
-pub mod checkpoint;
 pub mod chat_text;
+pub mod checkpoint;
 pub mod data;
 pub mod math;
 pub mod nav;

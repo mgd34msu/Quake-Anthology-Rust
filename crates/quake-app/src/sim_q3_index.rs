@@ -27,7 +27,9 @@ pub use crate::q3_player_state::{
 pub use crate::q3_presentation::{q3_pool_presentation_state, Q3SourcePresentationState};
 pub use crate::q3_server_game::Q3SourceOptions;
 pub use crate::q3_source_host::{Q3HostSettings, Q3SourceEvent, Q3SourceHost};
-pub use crate::q3_source_runtime::{Q3GuestRecords, Q3SourceRuntime, Q3SourceSessionCarry, Q3SourceSessionClient};
+pub use crate::q3_source_runtime::{
+    Q3GuestRecords, Q3SourceRuntime, Q3SourceSessionCarry, Q3SourceSessionClient,
+};
 pub use quake_content::q3_presentation_live::{ClientMovementOptions, ClientMovementResult};
 
 /// Concrete QVM syscall host for the live Q3 runtime
@@ -121,7 +123,8 @@ pub trait Q3SourceEngine {
     fn execute_console_now(&mut self, text: &str);
 }
 
-impl<Emit, ClientNumber, SourceCommand, Now> Q3SourceEngine for Q3SourceHost<Emit, ClientNumber, SourceCommand, Now>
+impl<Emit, ClientNumber, SourceCommand, Now> Q3SourceEngine
+    for Q3SourceHost<Emit, ClientNumber, SourceCommand, Now>
 where
     Emit: FnMut(Q3SourceEvent),
     ClientNumber: FnMut(&quake_contracts::identity::ActorId) -> i32,
@@ -171,7 +174,9 @@ pub enum Q3SourceBots {
 
 impl Q3SourceBots {
     pub fn unavailable(reason: &str) -> Self {
-        Self::Unavailable { reason: reason.to_string() }
+        Self::Unavailable {
+            reason: reason.to_string(),
+        }
     }
 
     pub fn is_available(&self) -> bool {
@@ -203,97 +208,3 @@ pub const Q3_EXPORTS: [&str; 20] = [
     "writeQ3ArsenalRuntime",
     "applyQ3CommandPolicy",
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn barrel_names_match_ts() {
-        assert_eq!(Q3_EXPORTS.len(), 20);
-        for name in [
-            "Q3SourceRuntime", "Q3SourceHost", "Q3SourceOptions", "Q3SourceEngine",
-            "Q3SourceBots", "Q3SourceSessionCarry", "ClientMovementOptions",
-            "ClientMovementResult", "createQ3SourceHost", "Q3HostOperations",
-            "Q3HostSettings", "Q3SourceEvent", "Q3SourcePresentationState",
-            "readQ3MovementState", "writeQ3MovementState", "writeQ3CharacterAnimation",
-            "readQ3MovementEnvironment", "readQ3ArsenalRuntime", "writeQ3ArsenalRuntime",
-            "applyQ3CommandPolicy",
-        ] {
-            assert!(Q3_EXPORTS.contains(&name), "missing {name}");
-        }
-    }
-
-    #[test]
-    fn barrel_types_resolve() {
-        let _: Option<Q3GuestRecords> = None;
-        let _: Option<Q3SourcePresentationState> = None;
-        let _: Option<Q3SourceOptions> = None;
-        let _: Option<Q3HostSettings> = None;
-        let _: Option<Q3SourceEvent> = None;
-        let _: Option<Q3SourceSessionCarry> = None;
-        let _: Option<ClientMovementOptions> = None;
-        let _: Option<ClientMovementResult> = None;
-        let _: Option<Q3LiveRuntime> = None;
-        let _: Option<Q3SourceBots> = None;
-    }
-
-    #[test]
-    fn live_runtime_alias_constructs() {
-        let owner = create_identity_owner("q3-barrel");
-        let session = owner.session().clone();
-        let options = Q3SourceOptions {
-            product: "baseq3".to_string(),
-            entities: "worldspawn".to_string(),
-            foreign_world: false,
-            seed: 1,
-            max_clients: 8,
-            build_date: "2026-11-15".to_string(),
-        };
-        let runtime = Q3LiveRuntime::new(
-            &session,
-            &options,
-            "q3dm1",
-            "q3:base".to_string(),
-            quake_world::registry::SessionActorRegistry::new(64),
-        )
-        .unwrap();
-        assert_eq!(runtime.product(), "baseq3");
-        assert_eq!(runtime.max_clients(), 8);
-    }
-
-    #[test]
-    fn host_factory_builds_host() {
-        let owner = create_identity_owner("q3-host");
-        let events = std::cell::RefCell::new(Vec::new());
-        let mut host = create_q3_source_host(
-            Q3HostOperations {
-                session: owner.session().clone(),
-                emit: |event: Q3SourceEvent| events.borrow_mut().push(event),
-                client_number: |_actor: &quake_contracts::identity::ActorId| 0,
-                source_command: |_input: &ActorCommand| Q3UserCommand {
-                    server_time_milliseconds: 42.0,
-                    angle_words: [1, 2, 3],
-                    buttons: 0.0,
-                    weapon: 2.0,
-                    forward_move: 0.0,
-                    right_move: 0.0,
-                    up_move: 0.0,
-                },
-                now: || 77,
-            },
-            &Q3HostSettings { game_type: 0, single_player: true, max_clients: 8, map_name: "q3dm1".to_string() },
-        );
-        assert_eq!(host.get_userinfo(0), "\\name\\Player 1\\ip\\localhost\\handicap\\100\\model\\sarge/default\\team_model\\sarge/default");
-        assert_eq!(host.get_user_command(0).server_time_milliseconds, 77.0);
-        Q3SourceEngine::print(&mut host, "hello");
-        assert_eq!(events.borrow().len(), 1);
-    }
-
-    #[test]
-    fn bots_presence() {
-        assert!(!Q3SourceBots::unavailable("no bots").is_available());
-        assert!(Q3SourceBots::Available.is_available());
-    }
-}

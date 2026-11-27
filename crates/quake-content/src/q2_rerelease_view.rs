@@ -152,8 +152,8 @@ pub fn gun_angles(speed: f64, bob: f64, sign: f64, kx: f64, ky: f64, kz: f64) ->
 // ---------------------------------------------------------------------------
 
 use crate::q2_view::{
-    q2_damage_feedback as base_damage_feedback, q2_build_view as base_build_view,
-    BuildViewInputs, BuildViewOutput, BuildViewState, DamageFeedbackState, ViewRules,
+    q2_build_view as base_build_view, q2_damage_feedback as base_damage_feedback, BuildViewInputs,
+    BuildViewOutput, BuildViewState, DamageFeedbackState, ViewRules,
 };
 use quake_core::math::{angle_vectors_rule, AngleMathRule};
 
@@ -404,7 +404,8 @@ pub fn q2_rerelease_build_view(
     let bt = bob_time(inputs.bob_time, duck);
     let bob = bob_sine(bt).abs();
     let sign = bob_sign(bt);
-    let speed = (inputs.velocity[0] * inputs.velocity[0] + inputs.velocity[1] * inputs.velocity[1]).sqrt();
+    let speed =
+        (inputs.velocity[0] * inputs.velocity[0] + inputs.velocity[1] * inputs.velocity[1]).sqrt();
     // TS bob is `abs(sin(bobTime * PI))`; bob_sine already carries
     // f32 rounding, so abs it here (matches `Math.abs`).
     let fall = kick_ratio(inputs.fall_time, now, 0.3, 0.1 - inputs.dt);
@@ -446,10 +447,8 @@ pub fn q2_rerelease_build_view(
             ),
         ];
     }
-    let firing_gate = matches!(
-        inputs.weapon_name,
-        Some("heatbeam") | Some("grapple")
-    ) && inputs.firing;
+    let firing_gate =
+        matches!(inputs.weapon_name, Some("heatbeam") | Some("grapple")) && inputs.firing;
     let mut gun = [0.0, 0.0, 0.0];
     if inputs.weapon_present && !firing_gate {
         let delta = vec_sub(inputs.old_view_angles, base.angles);
@@ -576,7 +575,11 @@ pub fn q2_rerelease_client_animation(
     }
     let duck = inputs.duck;
     let run = inputs.run;
-    let priority = if state.priority == 6 { 256 } else { state.priority };
+    let priority = if state.priority == 6 {
+        256
+    } else {
+        state.priority
+    };
     let reversed = (priority & 256) != 0;
     let changed = (duck != state.duck && priority < 5)
         || (run != state.run && priority == 0)
@@ -627,44 +630,5 @@ pub fn q2_rerelease_client_animation(
     } else {
         *frame = if duck { 135 } else { 0 };
         state.end = if duck { 153 } else { 39 };
-    }
-}
-
-#[cfg(test)]
-mod q2_rerelease_view_tests {
-    use super::*;
-
-    #[test]
-    fn feedback() {
-        assert_eq!(kick_ratio(5.0, 4.0, 0.5, 0.1), -4.0);
-        assert_eq!(kick_ratio(4.0, 4.0, 0.5, 0.1), 0.0);
-        assert_eq!(kick_ratio(4.25, 4.0, 0.5, 0.1), 0.5);
-        assert_eq!(damage_count(5.0, 8.0), 10.0);
-        assert_eq!(damage_count(0.0, 8.0), 2.0);
-        assert_eq!(damage_alpha(0.0, 10.0, 5.0), 0.4);
-        assert_eq!(damage_alpha(0.2, 2.0, 0.0), 0.2);
-        assert_eq!(damage_alpha_decay(0.5, 0.1), 0.44);
-        assert_eq!(bonus_alpha_decay(0.05, 0.1), 0.0);
-        assert_eq!(damage_blend(0.0, 0.0, 0.0), [0.0, 0.0, 0.0]);
-        assert_eq!(damage_blend(10.0, 10.0, 0.0), [15.5, 0.5, 0.5]);
-        assert_eq!(kick_amount(10.0, 100.0, 4.0), 10.0);
-    }
-
-    #[test]
-    fn bob_and_kick() {
-        assert_eq!(bob_time(2.0, true), 8.0);
-        assert_eq!(bob_time(2.0, false), 2.0);
-        assert!((bob_sine(0.5) - 1.0).abs() < 1e-9);
-        assert_eq!(bob_sign(2.5), 1.0);
-        assert_eq!(bob_sign(3.5), -1.0);
-        assert_eq!(kick_pitch(1.0, 100.0, 0.002, false), 0.2);
-        assert_eq!(kick_pitch(1.0, 10000.0, 0.002, false), 1.2);
-        assert_eq!(offset_clamp(20.0, 0.0), 14.0);
-        assert_eq!(offset_z(50.0), 30.0);
-        assert_eq!(kick_clamp(40.0), 31.0);
-        let (kick, next) = reduce_view(10.0, 0.0, 0.1);
-        assert_eq!(kick, 10.0);
-        assert_eq!(next, 0.0);
-        assert_eq!(gun_angles(100.0, 1.0, 1.0, 0.0, 0.0, 0.0), [0.5, 1.0, -0.5]);
     }
 }

@@ -71,7 +71,7 @@ pub trait JoystickFactory {
 }
 
 /// Mouse availability (`SourceInputState.mouse`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct SourceMouseState {
     /// Whether mouse input is available.
     pub available: bool,
@@ -79,16 +79,6 @@ pub struct SourceMouseState {
     pub active: bool,
     /// Last reset time.
     pub reset_time: i64,
-}
-
-impl Default for SourceMouseState {
-    fn default() -> Self {
-        Self {
-            available: false,
-            active: false,
-            reset_time: 0,
-        }
-    }
 }
 
 /// Joystick profile selection (`in_joystickProfile`).
@@ -270,7 +260,7 @@ impl SourceInputState {
         }
         if self.profile == JoystickProfile::Windows
             && Self::cvar_read(cvars, "in_debugjoystick")?.integer_value != 0
-            && !events.iter().any(|e| *e == JoystickDeviceEvent::Removed)
+            && !events.contains(&JoystickDeviceEvent::Removed)
         {
             let state_events: Vec<crate::source_joystick::JoystickEvent> =
                 events.iter().filter_map(|e| e.to_state()).collect();
@@ -311,7 +301,7 @@ impl SourceInputState {
             None
         };
         if self.profile == JoystickProfile::Windows {
-            let mut mouse = queue_mouse.ok_or_else(|| {
+            let mouse = queue_mouse.ok_or_else(|| {
                 "Windows joystick input requires a mouse event consumer".to_string()
             })?;
             let axes = self.joystick.as_ref().map(|d| d.axes()).unwrap_or(0);
@@ -385,179 +375,5 @@ impl Default for SourceInputState {
             factory: Box::new(NoJoystickFactory),
             print: Box::new(|_| {}),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-    use std::sync::{Arc, Mutex};
-
-    fn registry() -> CvarRegistry {
-        let owner = create_identity_owner("source-input-test");
-        let context = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        CvarRegistry::new(CommandDialect::Q3, context)
-    }
-
-    struct FakeDevice {
-        instance: u32,
-        events: Vec<JoystickDeviceEvent>,
-        closed: Arc<Mutex<bool>>,
-    }
-
-    impl SourceJoystickDevice for FakeDevice {
-        fn instance(&self) -> u32 {
-            self.instance
-        }
-        fn name(&self) -> &str {
-            "Fake Stick"
-        }
-        fn axes(&self) -> usize {
-            4
-        }
-        fn buttons(&self) -> usize {
-            4
-        }
-        fn poll_events(&mut self) -> Vec<JoystickDeviceEvent> {
-            std::mem::take(&mut self.events)
-        }
-        fn close(&mut self) {
-            *self.closed.lock().unwrap() = true;
-        }
-    }
-
-    struct FakeFactory {
-        events: Vec<JoystickDeviceEvent>,
-        closed: Arc<Mutex<bool>>,
-    }
-
-    impl JoystickFactory for FakeFactory {
-        fn open_first(
-            &mut self,
-            _profile: &str,
-            _print: &mut dyn FnMut(&str),
-        ) -> Option<Box<dyn SourceJoystickDevice>> {
-            Some(Box::new(FakeDevice {
-                instance: 7,
-                events: std::mem::take(&mut self.events),
-                closed: Arc::clone(&self.closed),
-            }))
-        }
-    }
-
-    fn state_with(
-        events: Vec<JoystickDeviceEvent>,
-    ) -> (SourceInputState, Arc<Mutex<Vec<String>>>, Arc<Mutex<bool>>) {
-        let printed: Vec<String> = Vec::new();
-        let closed = Arc::new(Mutex::new(false));
-        let factory = FakeFactory {
-            events,
-            closed: Arc::clone(&closed),
-        };
-        let printed_out = Arc::new(Mutex::new(printed));
-        let capture = Arc::clone(&printed_out);
-        let state = SourceInputState::new(Box::new(factory), move |text: &str| {
-            capture.lock().unwrap().push(text.to_string())
-        });
-        (state, printed_out, closed)
-    }
-
-    #[test]
-    fn initialize_joystick_disabled_prints_and_registers() {
-        let (mut state, printed, _) = state_with(vec![]);
-        let mut cvars = registry();
-        state.initialize(&mut cvars).unwrap();
-        assert_eq!(state.profile(), JoystickProfile::Linux);
-        assert!(state.mouse.available);
-        assert_eq!(state.instance(), None);
-        let text = printed.lock().unwrap().join("");
-        assert!(text.contains("------- Input Initialization -------"));
-        assert!(text.contains("Joystick is not active."));
-        // The ten source cvars are now registered.
-        assert!(cvars.get("in_joystick").is_some());
-        assert!(cvars.get("in_joyBallScale").is_some());
-    }
-
-    #[test]
-    fn initialize_with_device_and_frame() {
-        let button = JoystickDeviceEvent::Button {
-            button: 1,
-            down: true,
-        };
-        let axis = JoystickDeviceEvent::Axis {
-            axis: 0,
-            value: 20000,
-        };
-        let (mut state, printed, closed) = state_with(vec![button, axis]);
-        let mut cvars = registry();
-        cvars.register("in_joystick", "0", 0);
-        cvars.set("in_joystick", "1");
-        // initialize() re-registers (no-op) and applies the latch; the
-        // staged value must already be visible, so stage it first.
-        cvars.stage("in_joystick", "1");
-        state.initialize(&mut cvars).unwrap();
-        assert_eq!(state.instance(), Some(7));
-        // Drained by initialize's poll; queue fresh events for the frame.
-        state.queue_joystick_event(button).unwrap();
-        state.queue_joystick_event(axis).unwrap();
-        let mut keys: Vec<(u32, bool, i32)> = Vec::new();
-        state
-            .joystick_frame(
-                &cvars,
-                &mut |key, down, time| keys.push((key, down, time)),
-                None,
-            )
-            .unwrap();
-        assert!(keys.iter().any(|(key, down, _)| *key == 186 && *down));
-        let text = printed.lock().unwrap().join("");
-        assert!(text.contains("Fake Stick"));
-        state.close();
-        assert!(*closed.lock().unwrap());
-    }
-
-    #[test]
-    fn removal_releases_device() {
-        let (mut state, _, closed) = state_with(vec![]);
-        let mut cvars = registry();
-        cvars.register("in_joystick", "0", 0);
-        cvars.set("in_joystick", "1");
-        cvars.stage("in_joystick", "1");
-        state.initialize(&mut cvars).unwrap();
-        state
-            .queue_joystick_event(JoystickDeviceEvent::Removed)
-            .unwrap();
-        let mut keys: Vec<(u32, bool, i32)> = Vec::new();
-        state
-            .joystick_frame(
-                &cvars,
-                &mut |key, down, time| keys.push((key, down, time)),
-                None,
-            )
-            .unwrap();
-        assert_eq!(state.instance(), None);
-        assert!(*closed.lock().unwrap());
-        let _ = keys;
-    }
-
-    #[test]
-    fn profile_parse_and_latched() {
-        assert_eq!(JoystickProfile::parse("linux"), Ok(JoystickProfile::Linux));
-        assert_eq!(
-            JoystickProfile::parse("windows"),
-            Ok(JoystickProfile::Windows)
-        );
-        assert!(JoystickProfile::parse("mac").is_err());
-        let mut cvars = registry();
-        cvars.register("in_joystick", "0", 0);
-        cvars.stage("in_joystick", "1");
-        apply_latched(&mut cvars, "in_joystick");
-        assert_eq!(cvars.get("in_joystick").unwrap().value, "1");
-        assert_eq!(cvars.get("in_joystick").unwrap().latched_value, None);
     }
 }

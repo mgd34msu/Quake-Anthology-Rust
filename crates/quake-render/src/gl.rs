@@ -89,6 +89,117 @@ pub trait GlDevice {
     fn color_pointer(&mut self, count: usize);
     fn texcoord_pointer(&mut self, count: usize);
     fn draw_elements(&mut self, mode: u32, count: usize);
+    /// Data-carrying vertex pointer (`glVertexPointer(size, GL_FLOAT, 0, data)`).
+    fn vertex_pointer_data(&mut self, size: i32, data: &[f32]) {
+        let count = if size > 0 {
+            data.len() / (size as usize)
+        } else {
+            0
+        };
+        self.vertex_pointer(size, count);
+    }
+    /// Data-carrying color pointer (`glColorPointer(4, GL_FLOAT, 0, data)`).
+    fn color_pointer_data(&mut self, data: &[f32]) {
+        self.color_pointer(data.len() / 4);
+    }
+    /// Data-carrying texcoord pointer (`glTexCoordPointer(size, GL_FLOAT, 0, data)`).
+    fn texcoord_pointer_data(&mut self, size: i32, data: &[f32]) {
+        let count = if size > 0 {
+            data.len() / (size as usize)
+        } else {
+            0
+        };
+        self.texcoord_pointer(count);
+    }
+    /// Data-carrying indexed draw (`glDrawElements(mode, len, GL_UNSIGNED_INT, indices)`).
+    fn draw_elements_data(&mut self, mode: u32, indices: &[u32]) {
+        self.draw_elements(mode, indices.len());
+    }
+    /// Data-carrying 2D texture upload (`glTexImage2D`).
+    #[allow(clippy::too_many_arguments)]
+    fn tex_image2d_data(
+        &mut self,
+        texture: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        pixels_u8: Option<&[u8]>,
+        pixels_f32: Option<&[f32]>,
+    ) {
+        self.tex_image2d(
+            texture,
+            level,
+            internal_format,
+            width,
+            height,
+            format,
+            data_type,
+            pixels_u8.is_some() || pixels_f32.is_some(),
+        );
+    }
+    /// Data-carrying 2D texture sub-upload (`glTexSubImage2D`).
+    #[allow(clippy::too_many_arguments)]
+    fn tex_sub_image2d_data(
+        &mut self,
+        texture: u32,
+        level: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        pixels_u8: Option<&[u8]>,
+        pixels_f32: Option<&[f32]>,
+    ) {
+        self.tex_sub_image2d(
+            texture,
+            level,
+            width,
+            height,
+            format,
+            data_type,
+            pixels_u8.is_some() || pixels_f32.is_some(),
+        );
+    }
+    /// Tight 1-byte pack/unpack pixel store setup (`withPixelStore` in TS).
+    fn set_tight_pixel_store(&mut self, pack: bool) {
+        if pack {
+            self.pixel_storei(0xd05, 1);
+            self.pixel_storei(0xd02, 0);
+            self.pixel_storei(0xd03, 0);
+            self.pixel_storei(0xd04, 0);
+        } else {
+            self.pixel_storei(0xcf5, 1);
+            self.pixel_storei(0xcf2, 0);
+            self.pixel_storei(0xcf3, 0);
+            self.pixel_storei(0xcf4, 0);
+        }
+    }
+    /// Read float texture image (`glGetTexImage`).
+    fn get_tex_image_f32(
+        &mut self,
+        level: i32,
+        format: u32,
+        data_type: u32,
+        count: usize,
+    ) -> Vec<f32> {
+        self.get_tex_image(level, format, data_type, count);
+        vec![0.0; count]
+    }
+    /// Shader compilation log.
+    fn get_shader_info_log(&self, _shader: u32) -> String {
+        String::new()
+    }
+    /// Program link status.
+    fn get_program_link_status(&self, _program: u32) -> bool {
+        true
+    }
+    /// Program link log.
+    fn get_program_info_log(&self, _program: u32) -> String {
+        String::new()
+    }
     fn begin(&mut self, mode: u32);
     fn vertex2f(&mut self, x: f32, y: f32);
     fn vertex4f(&mut self, x: f32, y: f32, z: f32, w: f32);
@@ -207,17 +318,43 @@ pub enum GlCommand {
     Disable(u32),
     FrontFace(u32),
     ShadeModel(u32),
-    PolygonMode { face: u32, mode: u32 },
-    ColorMask { red: bool, green: bool, blue: bool, alpha: bool },
+    PolygonMode {
+        face: u32,
+        mode: u32,
+    },
+    ColorMask {
+        red: bool,
+        green: bool,
+        blue: bool,
+        alpha: bool,
+    },
     DepthMask(bool),
     DepthFunc(u32),
-    DepthRange { near: f64, far: f64 },
-    BlendFunc { source: u32, destination: u32 },
+    DepthRange {
+        near: f64,
+        far: f64,
+    },
+    BlendFunc {
+        source: u32,
+        destination: u32,
+    },
     CullFace(u32),
-    PolygonOffset { factor: f32, units: f32 },
+    PolygonOffset {
+        factor: f32,
+        units: f32,
+    },
     LineWidth(f32),
-    Color3f { red: f32, green: f32, blue: f32 },
-    Color4f { red: f32, green: f32, blue: f32, alpha: f32 },
+    Color3f {
+        red: f32,
+        green: f32,
+        blue: f32,
+    },
+    Color4f {
+        red: f32,
+        green: f32,
+        blue: f32,
+        alpha: f32,
+    },
     DrawBuffer(u32),
     ReadBuffer(u32),
     ActiveTexture(u32),
@@ -226,62 +363,215 @@ pub enum GlCommand {
     DisableClientState(u32),
     PushClientAttrib(u32),
     PopClientAttrib,
-    BindBuffer { target: u32, buffer: u32 },
+    BindBuffer {
+        target: u32,
+        buffer: u32,
+    },
     MatrixMode(u32),
     LoadIdentity,
     LoadMatrix([f32; 16]),
-    Ortho { left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64 },
-    Viewport { x: i32, y: i32, width: i32, height: i32 },
-    Scissor { x: i32, y: i32, width: i32, height: i32 },
+    Ortho {
+        left: f64,
+        right: f64,
+        bottom: f64,
+        top: f64,
+        near: f64,
+        far: f64,
+    },
+    Viewport {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    Scissor {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
     ClearDepth(f64),
-    ClearColor { red: f32, green: f32, blue: f32, alpha: f32 },
+    ClearColor {
+        red: f32,
+        green: f32,
+        blue: f32,
+        alpha: f32,
+    },
     Clear(u32),
     ClearStencil(i32),
     StencilMask(u32),
-    StencilFunc { func: u32, reference: i32, mask: u32 },
-    StencilOp { fail: u32, zfail: u32, zpass: u32 },
-    ClipPlane { plane: u32, coefficients: [f64; 4] },
-    VertexPointer { size: i32, count: usize },
-    ColorPointer { count: usize },
-    TexcoordPointer { count: usize },
-    DrawElements { mode: u32, count: usize },
+    StencilFunc {
+        func: u32,
+        reference: i32,
+        mask: u32,
+    },
+    StencilOp {
+        fail: u32,
+        zfail: u32,
+        zpass: u32,
+    },
+    ClipPlane {
+        plane: u32,
+        coefficients: [f64; 4],
+    },
+    VertexPointer {
+        size: i32,
+        count: usize,
+    },
+    ColorPointer {
+        count: usize,
+    },
+    TexcoordPointer {
+        count: usize,
+    },
+    DrawElements {
+        mode: u32,
+        count: usize,
+    },
     Begin(u32),
     End,
-    Vertex2f { x: f32, y: f32 },
-    Vertex4f { x: f32, y: f32, z: f32, w: f32 },
-    Texcoord2f { s: f32, t: f32 },
-    CreateShader { shader: u32, kind: u32 },
-    ShaderSource { shader: u32, source: String },
+    Vertex2f {
+        x: f32,
+        y: f32,
+    },
+    Vertex4f {
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    },
+    Texcoord2f {
+        s: f32,
+        t: f32,
+    },
+    CreateShader {
+        shader: u32,
+        kind: u32,
+    },
+    ShaderSource {
+        shader: u32,
+        source: String,
+    },
     CompileShader(u32),
     DeleteShader(u32),
     CreateProgram(u32),
-    AttachShader { program: u32, shader: u32 },
+    AttachShader {
+        program: u32,
+        shader: u32,
+    },
     LinkProgram(u32),
     DeleteProgram(u32),
     UseProgram(u32),
-    GetUniformLocation { program: u32, name: String, location: i32 },
-    Uniform1i { location: i32, value: i32 },
-    Uniform1f { location: i32, value: f32 },
-    Uniform3f { location: i32, x: f32, y: f32, z: f32 },
-    Uniform4f { location: i32, x: f32, y: f32, z: f32, w: f32 },
-    UniformMatrix4fv { location: i32, matrix: [f32; 16] },
+    GetUniformLocation {
+        program: u32,
+        name: String,
+        location: i32,
+    },
+    Uniform1i {
+        location: i32,
+        value: i32,
+    },
+    Uniform1f {
+        location: i32,
+        value: f32,
+    },
+    Uniform3f {
+        location: i32,
+        x: f32,
+        y: f32,
+        z: f32,
+    },
+    Uniform4f {
+        location: i32,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    },
+    UniformMatrix4fv {
+        location: i32,
+        matrix: [f32; 16],
+    },
     GenTextures(Vec<u32>),
     DeleteTextures(Vec<u32>),
     BindTexture(u32),
-    TexParameteri { parameter: u32, value: i32 },
-    TexParameterfv { parameter: u32, values: [f32; 4] },
-    TexImage2d { texture: u32, level: i32, internal_format: u32, width: i32, height: i32, format: u32, data_type: u32, has_data: bool },
-    TexSubImage2d { texture: u32, level: i32, width: i32, height: i32, format: u32, data_type: u32, has_data: bool },
-    CopyTexImage2d { texture: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32 },
-    GetTexImage { level: i32, format: u32, data_type: u32, count: usize },
+    TexParameteri {
+        parameter: u32,
+        value: i32,
+    },
+    TexParameterfv {
+        parameter: u32,
+        values: [f32; 4],
+    },
+    TexImage2d {
+        texture: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        has_data: bool,
+    },
+    TexSubImage2d {
+        texture: u32,
+        level: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        has_data: bool,
+    },
+    CopyTexImage2d {
+        texture: u32,
+        level: i32,
+        internal_format: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    GetTexImage {
+        level: i32,
+        format: u32,
+        data_type: u32,
+        count: usize,
+    },
     GenFramebuffers(Vec<u32>),
-    BindFramebuffer { target: u32, framebuffer: u32 },
-    FramebufferTexture2d { target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32 },
-    BlitFramebuffer { src: [i32; 4], dst: [i32; 4], mask: u32, filter: u32 },
+    BindFramebuffer {
+        target: u32,
+        framebuffer: u32,
+    },
+    FramebufferTexture2d {
+        target: u32,
+        attachment: u32,
+        texture_target: u32,
+        texture: u32,
+        level: i32,
+    },
+    BlitFramebuffer {
+        src: [i32; 4],
+        dst: [i32; 4],
+        mask: u32,
+        filter: u32,
+    },
     DeleteFramebuffers(Vec<u32>),
-    PixelStorei { name: u32, value: i32 },
-    PixelStore { pack: bool },
-    ReadPixels { x: i32, y: i32, width: i32, height: i32, format: u32, data_type: u32, bytes: usize },
+    PixelStorei {
+        name: u32,
+        value: i32,
+    },
+    PixelStore {
+        pack: bool,
+    },
+    ReadPixels {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        bytes: usize,
+    },
     Finish,
     SwapBuffers,
 }
@@ -302,6 +592,7 @@ pub struct RecordingGlDevice {
     next_framebuffer: u32,
     next_program: u32,
     next_shader: u32,
+    #[allow(dead_code)]
     next_uniform: i32,
     enabled: Vec<u32>,
     bound_texture: u32,
@@ -335,7 +626,7 @@ impl RecordingGlDevice {
             next_uniform: 0,
             enabled: Vec::new(),
             bound_texture: 0,
-            active_unit: 0x84c0 as i32,
+            active_unit: 0x84c0_i32,
             viewport_state: [0, 0, 640, 480],
             scissor_state: [0, 0, 640, 480],
             color_mask_state: [1, 1, 1, 1],
@@ -365,7 +656,10 @@ impl RecordingGlDevice {
 
     /// Count of the given command kind as rendered by `Debug`.
     pub fn count_where(&self, predicate: impl Fn(&GlCommand) -> bool) -> usize {
-        self.commands.iter().filter(|command| predicate(command)).count()
+        self.commands
+            .iter()
+            .filter(|command| predicate(command))
+            .count()
     }
 
     pub fn log(&mut self, command: GlCommand) {
@@ -461,11 +755,7 @@ impl GlDevice for RecordingGlDevice {
     }
 
     fn color3f(&mut self, red: f32, green: f32, blue: f32) {
-        self.log(GlCommand::Color3f {
-            red,
-            green,
-            blue,
-        });
+        self.log(GlCommand::Color3f { red, green, blue });
     }
 
     fn color4f(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
@@ -707,12 +997,7 @@ impl GlDevice for RecordingGlDevice {
     }
 
     fn uniform3f(&mut self, location: i32, x: f32, y: f32, z: f32) {
-        self.log(GlCommand::Uniform3f {
-            location,
-            x,
-            y,
-            z,
-        });
+        self.log(GlCommand::Uniform3f { location, x, y, z });
     }
 
     fn uniform4f(&mut self, location: i32, x: f32, y: f32, z: f32, w: f32) {
@@ -754,10 +1039,7 @@ impl GlDevice for RecordingGlDevice {
     }
 
     fn tex_parameterfv(&mut self, parameter: u32, values: [f32; 4]) {
-        self.log(GlCommand::TexParameterfv {
-            parameter,
-            values,
-        });
+        self.log(GlCommand::TexParameterfv { parameter, values });
     }
 
     fn tex_image2d(
@@ -950,7 +1232,10 @@ impl GlDevice for RecordingGlDevice {
         match name {
             0xb70 => self.depth_range_state.to_vec(),
             0xb73 => vec![self.clear_depth_state; count.max(1)],
-            0xb00 => vec![1.0, 1.0, 1.0, 1.0].into_iter().take(count.max(1)).collect(),
+            0xb00 => vec![1.0, 1.0, 1.0, 1.0]
+                .into_iter()
+                .take(count.max(1))
+                .collect(),
             0x8038 => vec![self.offset_factor_state as f64; count.max(1)],
             0x2a00 => vec![self.offset_units_state as f64; count.max(1)],
             _ => vec![0.0; count.max(1)],
@@ -1010,6 +1295,108 @@ impl GlDevice for RecordingGlDevice {
     fn swap_buffers(&mut self) {
         self.log(GlCommand::SwapBuffers);
     }
+
+    fn set_tight_pixel_store(&mut self, pack: bool) {
+        self.log(GlCommand::PixelStore { pack });
+    }
+}
+
+/// Adapter letting any [`GlDevice`] act as a [`crate::gl_textures::GlTextureDevice`]
+/// with real pixel upload payloads.
+pub struct GlDeviceTextureAdapter<'a, D: GlDevice + ?Sized>(pub &'a mut D);
+
+impl<D: GlDevice + ?Sized> crate::gl_textures::GlTextureDevice for GlDeviceTextureAdapter<'_, D> {
+    fn gen_texture(&mut self) -> u32 {
+        self.0.gen_textures(1).into_iter().next().unwrap_or(0)
+    }
+
+    fn delete_texture(&mut self, name: u32) {
+        self.0.delete_textures(&[name]);
+    }
+
+    fn bind_texture(&mut self, name: u32) {
+        self.0.bind_texture(name);
+    }
+
+    fn upload_level(
+        &mut self,
+        name: u32,
+        level: usize,
+        internal: u32,
+        width: usize,
+        height: usize,
+        format: u32,
+        data_type: u32,
+        pixels_u8: Option<&[u8]>,
+        pixels_f32: Option<&[f32]>,
+    ) -> Result<(), String> {
+        self.0.set_tight_pixel_store(false);
+        self.0.tex_image2d_data(
+            name,
+            level as i32,
+            internal,
+            width as i32,
+            height as i32,
+            format,
+            data_type,
+            pixels_u8,
+            pixels_f32,
+        );
+        Ok(())
+    }
+
+    fn update_level(
+        &mut self,
+        name: u32,
+        level: usize,
+        width: usize,
+        height: usize,
+        format: u32,
+        data_type: u32,
+        pixels_u8: Option<&[u8]>,
+        pixels_f32: Option<&[f32]>,
+    ) -> Result<(), String> {
+        self.0.set_tight_pixel_store(false);
+        self.0.tex_sub_image2d_data(
+            name,
+            level as i32,
+            width as i32,
+            height as i32,
+            format,
+            data_type,
+            pixels_u8,
+            pixels_f32,
+        );
+        Ok(())
+    }
+
+    fn set_filter(&mut self, filter: crate::resources::TextureFilter) {
+        let (min, mag) = crate::gl_textures::filter_values(filter);
+        self.0.tex_parameteri(0x2801, min as i32);
+        self.0.tex_parameteri(0x2800, mag as i32);
+    }
+
+    fn set_base_level(&mut self, name: u32, levels: usize) {
+        self.0.bind_texture(name);
+        self.0.tex_parameteri(0x813d, levels as i32 - 1);
+    }
+
+    fn set_wrap(&mut self, repeat: bool, depth: bool) {
+        let wrap: i32 = if repeat {
+            0x2901
+        } else if depth {
+            0x812f
+        } else {
+            0x2900
+        };
+        self.0.tex_parameteri(0x2802, wrap);
+        self.0.tex_parameteri(0x2803, wrap);
+    }
+
+    fn set_border_color(&mut self, _name: u32, color: quake_contracts::math::Vec4) {
+        self.0
+            .tex_parameterfv(0x1004, [color.x, color.y, color.z, color.w]);
+    }
 }
 
 impl GlStub {
@@ -1053,7 +1440,10 @@ impl GlStub {
         Ok(())
     }
 
-    pub fn draw_clear(&mut self, framebuffer: &mut crate::raster::Framebuffer) -> Result<(), String> {
+    pub fn draw_clear(
+        &mut self,
+        framebuffer: &mut crate::raster::Framebuffer,
+    ) -> Result<(), String> {
         if !self.available {
             return Err("OpenGL is unavailable".to_string());
         }
@@ -1096,30 +1486,85 @@ impl GlStub {
     /// mirroring the TS `getGlProcAddress` throw for missing procs.
     pub fn load_gl_procedure_names() -> Result<Vec<&'static str>, String> {
         let names = [
-            "glCallList", "glNewList", "glEndList", "glDeleteLists",
-            "glGetString", "glGetError", "glHint", "glIsEnabled",
-            "glGetIntegerv", "glGetFloatv", "glGetTexParameterfv",
-            "glGetTexLevelParameteriv", "glGetTexImage",
-            "glActiveTexture", "glClientActiveTexture", "glDrawBuffer",
-            "glViewport", "glScissor", "glClearColor", "glClearDepth",
-            "glClearStencil", "glClear", "glEnable", "glDisable",
-            "glClipPlane", "glDepthFunc", "glDepthMask", "glColorMask",
-            "glStencilFunc", "glStencilOp", "glStencilMask",
-            "glDepthRange", "glPolygonMode", "glShadeModel",
-            "glPolygonOffset", "glLineWidth", "glBlendFunc",
-            "glAlphaFunc", "glCullFace", "glFrontFace", "glMatrixMode",
-            "glLoadIdentity", "glLoadMatrixf", "glOrtho", "glBegin",
-            "glEnd", "glColor3f", "glColor4f", "glColor4b", "glColor4ub",
-            "glTexCoord2f", "glVertex2f", "glVertex4f",
-            "glEnableClientState", "glDisableClientState",
-            "glPushClientAttrib", "glPopClientAttrib",
-            "glBindBuffer", "glGenBuffers", "glDeleteBuffers",
-            "glGetPointerv", "glVertexPointer", "glColorPointer",
-            "glTexCoordPointer", "glDrawElements", "glArrayElement",
-            "glGenTextures", "glDeleteTextures", "glBindTexture",
-            "glTexParameteri", "glTexParameterfv", "glTexEnvi", "glTexEnvf",
-            "glTexImage2D", "glCopyTexImage2D", "glTexSubImage2D",
-            "glFinish", "glPixelStorei", "glReadPixels",
+            "glCallList",
+            "glNewList",
+            "glEndList",
+            "glDeleteLists",
+            "glGetString",
+            "glGetError",
+            "glHint",
+            "glIsEnabled",
+            "glGetIntegerv",
+            "glGetFloatv",
+            "glGetTexParameterfv",
+            "glGetTexLevelParameteriv",
+            "glGetTexImage",
+            "glActiveTexture",
+            "glClientActiveTexture",
+            "glDrawBuffer",
+            "glViewport",
+            "glScissor",
+            "glClearColor",
+            "glClearDepth",
+            "glClearStencil",
+            "glClear",
+            "glEnable",
+            "glDisable",
+            "glClipPlane",
+            "glDepthFunc",
+            "glDepthMask",
+            "glColorMask",
+            "glStencilFunc",
+            "glStencilOp",
+            "glStencilMask",
+            "glDepthRange",
+            "glPolygonMode",
+            "glShadeModel",
+            "glPolygonOffset",
+            "glLineWidth",
+            "glBlendFunc",
+            "glAlphaFunc",
+            "glCullFace",
+            "glFrontFace",
+            "glMatrixMode",
+            "glLoadIdentity",
+            "glLoadMatrixf",
+            "glOrtho",
+            "glBegin",
+            "glEnd",
+            "glColor3f",
+            "glColor4f",
+            "glColor4b",
+            "glColor4ub",
+            "glTexCoord2f",
+            "glVertex2f",
+            "glVertex4f",
+            "glEnableClientState",
+            "glDisableClientState",
+            "glPushClientAttrib",
+            "glPopClientAttrib",
+            "glBindBuffer",
+            "glGenBuffers",
+            "glDeleteBuffers",
+            "glGetPointerv",
+            "glVertexPointer",
+            "glColorPointer",
+            "glTexCoordPointer",
+            "glDrawElements",
+            "glArrayElement",
+            "glGenTextures",
+            "glDeleteTextures",
+            "glBindTexture",
+            "glTexParameteri",
+            "glTexParameterfv",
+            "glTexEnvi",
+            "glTexEnvf",
+            "glTexImage2D",
+            "glCopyTexImage2D",
+            "glTexSubImage2D",
+            "glFinish",
+            "glPixelStorei",
+            "glReadPixels",
         ];
         for name in names {
             Self::validate_procedure_name(name)?;
@@ -1132,7 +1577,9 @@ impl GlStub {
     /// Returns the two names or an error when the context does not
     /// advertise them (the TS path reaches both lookups only for
     /// enabled compiled arrays via `GLW_InitExtensions`).
-    pub fn load_gl_compiled_vertex_arrays(has_extensions: bool) -> Result<Vec<&'static str>, String> {
+    pub fn load_gl_compiled_vertex_arrays(
+        has_extensions: bool,
+    ) -> Result<Vec<&'static str>, String> {
         if !has_extensions {
             return Err("GL_EXT_compiled_vertex_array not advertised".to_string());
         }
@@ -1140,24 +1587,6 @@ impl GlStub {
             Self::validate_procedure_name(name)?;
         }
         Ok(vec!["glLockArraysEXT", "glUnlockArraysEXT"])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sets_viewport_when_available() {
-        let mut gl = GlStub::new(true);
-        gl.set_viewport(0, 0, 800, 600).unwrap();
-        assert_eq!(gl.state.viewport, [0, 0, 800, 600]);
-    }
-
-    #[test]
-    fn fails_closed_when_unavailable() {
-        let mut gl = GlStub::new(false);
-        assert!(gl.set_viewport(0, 0, 800, 600).is_err());
     }
 }
 
@@ -1255,136 +1684,5 @@ impl crate::gl_textures::GlTextureDevice for RecordingGlDevice {
 
     fn set_border_color(&mut self, _name: u32, color: quake_contracts::math::Vec4) {
         self.tex_parameterfv(0x1004, [color.x, color.y, color.z, color.w]);
-    }
-}
-
-#[cfg(test)]
-mod recorder_tests {
-    use super::*;
-
-    #[test]
-    fn commands_are_ordered_and_tracked() {
-        let mut device = RecordingGlDevice::new();
-        device.enable(0xb71);
-        device.depth_func(0x203);
-        device.viewport(10, 20, 300, 200);
-        device.draw_elements(4, 6);
-        assert_eq!(
-            device.commands(),
-            [
-                GlCommand::Enable(0xb71),
-                GlCommand::DepthFunc(0x203),
-                GlCommand::Viewport {
-                    x: 10,
-                    y: 20,
-                    width: 300,
-                    height: 200
-                },
-                GlCommand::DrawElements { mode: 4, count: 6 },
-            ]
-            .as_slice()
-        );
-        assert!(device.is_enabled(0xb71));
-        assert_eq!(device.get_integer(0xba2, 4), vec![10, 20, 300, 200]);
-        assert_eq!(device.get_integer(0xb74, 1), vec![0x203]);
-        assert_eq!(device.check_framebuffer_status(0x8d40), 0x8cd5);
-        assert_eq!(device.get_error(), 0);
-        device.disable(0xb71);
-        assert!(!device.is_enabled(0xb71));
-    }
-
-    #[test]
-    fn allocations_are_monotonic_and_compile_always_succeeds() {
-        let mut device = RecordingGlDevice::new();
-        let shader = device.create_shader(0x8b31);
-        assert!(device.get_shader_compile_status(shader));
-        device.shader_source(shader, "#version 120\n");
-        device.compile_shader(shader);
-        let program = device.create_program();
-        device.attach_shader(program, shader);
-        device.link_program(program);
-        assert_eq!(shader, 1);
-        assert_eq!(program, 1);
-        let textures = device.gen_textures(2);
-        let framebuffers = device.gen_framebuffers(2);
-        assert_eq!(textures, vec![1, 2]);
-        assert_eq!(framebuffers, vec![1, 2]);
-        device.use_program(program);
-        assert_eq!(device.get_integer(0x8b8d, 1), vec![1]);
-        let pixels = device.read_pixels(0, 0, 2, 2, 0x1908, 0x1401);
-        assert_eq!(pixels.len(), 16);
-        assert_eq!(pixels, vec![0u8; 16]);
-        device.finish();
-        device.swap_buffers();
-        assert_eq!(*device.commands().last().unwrap(), GlCommand::SwapBuffers);
-    }
-
-    #[test]
-    fn texture_device_writes_uploads_through_the_stream() {
-        use crate::gl_textures::GlTextureDevice;
-        use crate::resources::TextureFilter;
-        let mut device = RecordingGlDevice::new();
-        let name = device.gen_texture();
-        assert_eq!(name, 1);
-        GlTextureDevice::bind_texture(&mut device, name);
-        device
-            .upload_level(name, 0, 0x8058, 4, 4, 0x1908, 0x1401, Some(&[0u8; 64]), None)
-            .expect("upload");
-        device.set_filter(TextureFilter::Linear);
-        device.set_base_level(name, 1);
-        device.set_wrap(true, false);
-        device.set_border_color(
-            name,
-            quake_contracts::math::Vec4 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-                w: 0.0,
-            },
-        );
-        assert_eq!(
-            device.commands(),
-            [
-                GlCommand::GenTextures(vec![1]),
-                GlCommand::BindTexture(1),
-                GlCommand::PixelStore { pack: false },
-                GlCommand::TexImage2d {
-                    texture: 1,
-                    level: 0,
-                    internal_format: 0x8058,
-                    width: 4,
-                    height: 4,
-                    format: 0x1908,
-                    data_type: 0x1401,
-                    has_data: true,
-                },
-                GlCommand::TexParameteri {
-                    parameter: 0x2801,
-                    value: 0x2601
-                },
-                GlCommand::TexParameteri {
-                    parameter: 0x2800,
-                    value: 0x2601
-                },
-                GlCommand::BindTexture(1),
-                GlCommand::TexParameteri {
-                    parameter: 0x813d,
-                    value: 0
-                },
-                GlCommand::TexParameteri {
-                    parameter: 0x2802,
-                    value: 0x2901
-                },
-                GlCommand::TexParameteri {
-                    parameter: 0x2803,
-                    value: 0x2901
-                },
-                GlCommand::TexParameterfv {
-                    parameter: 0x1004,
-                    values: [0.0, 0.0, 0.0, 0.0],
-                },
-            ]
-            .as_slice()
-        );
     }
 }

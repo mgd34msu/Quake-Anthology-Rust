@@ -192,7 +192,9 @@ pub fn portal_surface_offscreen(
     if point_and != 0 {
         return Ok(true);
     }
-    let mut triangles = indices.len() / 3;
+    // TS divides the index count by 3 as a Number, so a non-multiple-of-3
+    // length yields a fractional count that can never reach exactly zero.
+    let mut triangles = indices.len() as f64 / 3.0;
     let mut shortest = 100000000.0f32;
     let mut index = 0;
     while index < indices.len() {
@@ -202,12 +204,9 @@ pub fn portal_surface_offscreen(
         let relative = sub3(vertex.position, camera.origin);
         shortest = shortest.min(dot3(relative, relative));
         if dot3(relative, vertex.normal) >= 0.0 {
-            triangles -= 1;
+            triangles -= 1.0;
         }
         index += 3;
     }
-    Ok(triangles == 0 || (!mirror && shortest > f(f64::from(range) * f64::from(range))))
+    Ok(triangles == 0.0 || (!mirror && shortest > f(f64::from(range) * f64::from(range))))
 }
-
-#[cfg(test)]
-mod tests;

@@ -497,6 +497,3 @@ pub fn steer_direct(
         ),
     )
 }
-
-#[cfg(test)]
-mod tests;

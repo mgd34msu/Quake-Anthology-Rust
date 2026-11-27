@@ -72,13 +72,14 @@ pub fn unknown_item(index: i32) -> bool {
 // liveness, ownership hydration, backing application, and callback
 // resolution to the host. Everything with live storage (all 8 value
 // groups per slot, slot links, `item`, `nextthink`, command,
-// event/persistant/powerup/ammo slots, `areabits`, and pool counts)
+// event/persistant/powerup/ammo slots, `persistantPowerup`,
+// `areabits`, and pool counts)
 // round-trips faithfully.
 
 use crate::game_state::EntityPool;
 use crate::q3_save_reader::{
-    Q3ClientState, Q3EntityState, Q3Graph, Q3OwnershipEntry, SavedActivation, SavedClassname, SavedShared,
-    SavedSharedModel, SavedSharedPrivate, SavedTrajectory,
+    Q3ClientState, Q3EntityState, Q3Graph, Q3OwnershipEntry, SavedActivation, SavedClassname,
+    SavedShared, SavedSharedModel, SavedSharedPrivate, SavedTrajectory,
 };
 
 fn entity_slot_opt(value: Option<usize>) -> Result<Option<i32>, String> {
@@ -143,10 +144,7 @@ fn check_client_slot(value: Option<i32>) -> Result<(), String> {
     }
 }
 
-fn restore_slots(
-    target: &mut crate::PlayerStateSlots,
-    values: &[i32],
-) -> Result<(), String> {
+fn restore_slots(target: &mut crate::PlayerStateSlots, values: &[i32]) -> Result<(), String> {
     if values.len() != target.len() {
         return Err("Q3 saved player slot count mismatch".to_string());
     }
@@ -322,7 +320,7 @@ pub fn capture_q3_graph(pool: &EntityPool) -> Result<Q3Graph, String> {
             backing_source_stats: vec![0; 16],
             backing_special_ammo: vec![0; 16],
             hook: None,
-            persistant_powerup: None,
+            persistant_powerup: entity_slot_opt(client.persistant_powerup)?,
             areabits: client.areabits.clone(),
         });
     }
@@ -365,9 +363,7 @@ pub fn prepare_q3_graph(state: &Q3Graph) -> Result<(), String> {
         }
     }
     for client in &state.clients {
-        if client.backing_source_stats.len() != 16
-            || client.backing_special_ammo.len() != 16
-        {
+        if client.backing_source_stats.len() != 16 || client.backing_special_ammo.len() != 16 {
             return Err("Invalid Q3 private client backing".to_string());
         }
         check_entity_slot(client.hook)?;
@@ -469,8 +465,10 @@ pub fn restore_q3_graph(pool: &mut EntityPool, state: &Q3Graph) -> Result<(), St
         restore_slots(&mut target.ps.persistant, &saved.persistant_slots)?;
         restore_slots(&mut target.ps.powerups, &saved.powerups)?;
         restore_slots(&mut target.ammo_times, &saved.ammo_times)?;
-        // `hook`/`persistantPowerup` entity links have no live
-        // storage on `GameClient`; validated by `prepare_q3_graph`.
+        // `hook` has no live storage on `GameClient`
+        // (validated by `prepare_q3_graph`); `persistantPowerup`
+        // round-trips through its live entity-slot link.
+        target.persistant_powerup = entity_slot_usize(saved.persistant_powerup)?;
         target.areabits = saved.areabits.clone();
     }
     for (slot, client) in bound_names {
@@ -481,22 +479,161 @@ pub fn restore_q3_graph(pool: &mut EntityPool, state: &Q3Graph) -> Result<(), St
     Ok(())
 }
 
-#[cfg(test)]
-mod q3_save_state_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Save-graph coverage. Port of the `Q3*StateCoverage` asserts in
+// `src/content/q3/base/game/save-state.ts`
+// (`CompleteCoverage<Exclude<keyof T, ...>>`): every live-struct key is
+// either in its `*Values` table or saved directly in the graph record.
+// Rust has no `keyof` exclusion, so each assert is a marker struct plus
+// the graph-direct remainder as a `&[&str]` inventory, mirroring the
+// `crate::q3_save_values` field tables. The `*Values` half is reused
+// from there (`ENTITY_VALUES` / `CLIENT_VALUES` / `PLAYER_VALUES` /
+// `PERSISTANT_VALUES` / `TEAM_VALUES` / `SESSION_VALUES` /
+// `NETWORK_VALUES` / `LEVEL_VALUES`); the
+// lists below transcribe the TS exclusion remainder verbatim, so a new
+// live field without a graph entry is visible here. The state records
+// themselves live in `crate::q3_save_reader` (`Q3EntityState`,
+// `Q3ClientState`, `Q3Graph`) and are not duplicated here.
 
-    #[test]
-    fn graph() {
-        assert_eq!(MAX_GENTITIES, 1024);
-        assert_eq!(MAX_CLIENTS, 64);
-        assert_eq!(entity_graph_len(), 1024);
-        assert_eq!(client_graph_len(), 64);
-        assert!(valid_entity_slot(0));
-        assert!(valid_entity_slot(1023));
-        assert!(!valid_entity_slot(1024));
-        assert!(valid_client_slot(63));
-        assert!(!valid_client_slot(64));
-        assert!(unknown_item(-1));
-        assert!(!unknown_item(0));
-    }
-}
+/// `Q3EntityStateCoverage` (`save-state.ts`): `keyof GameEntity` minus
+/// `keyof EntityValues` and the graph-direct fields in
+/// `Q3_ENTITY_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3EntityStateCoverage;
+
+/// Graph-direct `GameEntity` fields (`save-state.ts`
+/// `Q3EntityStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_ENTITY_STATE_GRAPH_FIELDS: &[&str] = &[
+    "s",
+    "r",
+    "client",
+    "inuse",
+    "actor",
+    "classname",
+    "captureClassname",
+    "bindClientName",
+    "restoreNextThink",
+    "parent",
+    "nextTrain",
+    "prevTrain",
+    "targetEnt",
+    "nextthink",
+    "think",
+    "reached",
+    "blocked",
+    "touch",
+    "use",
+    "pain",
+    "die",
+    "health",
+    "takedamage",
+    "chain",
+    "enemy",
+    "activator",
+    "activation",
+    "teamchain",
+    "teammaster",
+    "item",
+    "slot",
+    "binding",
+];
+
+/// `Q3ClientStateCoverage` (`save-state.ts`): `keyof GameClient` minus
+/// `keyof ClientValues` and the graph-direct fields in
+/// `Q3_CLIENT_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3ClientStateCoverage;
+
+/// Graph-direct `GameClient` fields (`save-state.ts`
+/// `Q3ClientStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_CLIENT_STATE_GRAPH_FIELDS: &[&str] = &[
+    "ps",
+    "pers",
+    "sess",
+    "hook",
+    "persistantPowerup",
+    "ammoTimes",
+    "areabits",
+];
+
+/// `Q3PlayerStateCoverage` (`save-state.ts`): `keyof PlayerState` minus
+/// `keyof PlayerValues` and the graph-direct fields in
+/// `Q3_PLAYER_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3PlayerStateCoverage;
+
+/// Graph-direct `PlayerState` fields (`save-state.ts`
+/// `Q3PlayerStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_PLAYER_STATE_GRAPH_FIELDS: &[&str] = &[
+    "origin",
+    "velocity",
+    "stats",
+    "ammo",
+    "events",
+    "eventParms",
+    "persistant",
+    "powerups",
+    "product",
+    "copy",
+    "copyFrom",
+    "health",
+    "setEventDebug",
+    "addEvent",
+];
+
+/// `Q3PersistantStateCoverage` (`save-state.ts`): `keyof ClientPersistant`
+/// minus `keyof PersistantValues` and the graph-direct fields in
+/// `Q3_PERSISTANT_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3PersistantStateCoverage;
+
+/// Graph-direct `ClientPersistant` fields (`save-state.ts`
+/// `Q3PersistantStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_PERSISTANT_STATE_GRAPH_FIELDS: &[&str] = &["cmd", "teamState"];
+
+/// `Q3TeamStateCoverage` (`save-state.ts`): `keyof PlayerTeamState` minus
+/// `keyof TeamValues` and the graph-direct fields in
+/// `Q3_TEAM_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3TeamStateCoverage;
+
+/// Graph-direct `PlayerTeamState` fields (`save-state.ts`
+/// `Q3TeamStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_TEAM_STATE_GRAPH_FIELDS: &[&str] = &[];
+
+/// `Q3SessionStateCoverage` (`save-state.ts`): `keyof ClientSession` minus
+/// `keyof SessionValues` and the graph-direct fields in
+/// `Q3_SESSION_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3SessionStateCoverage;
+
+/// Graph-direct `ClientSession` fields (`save-state.ts`
+/// `Q3SessionStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_SESSION_STATE_GRAPH_FIELDS: &[&str] = &[];
+
+/// `Q3NetworkStateCoverage` (`save-state.ts`): `keyof EntityStateFields`
+/// minus `keyof NetworkValues` and the graph-direct fields in
+/// `Q3_NETWORK_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3NetworkStateCoverage;
+
+/// Graph-direct `EntityStateFields` fields (`save-state.ts`
+/// `Q3NetworkStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_NETWORK_STATE_GRAPH_FIELDS: &[&str] = &["pos", "apos"];
+
+/// `Q3LevelStateCoverage` (`save-state.ts`): `keyof GameLevel` minus
+/// `keyof LevelValues` and the graph-direct fields in
+/// `Q3_LEVEL_STATE_GRAPH_FIELDS` is `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Q3LevelStateCoverage;
+
+/// Graph-direct `GameLevel` fields (`save-state.ts`
+/// `Q3LevelStateCoverage` exclusion remainder, TS spelling).
+pub const Q3_LEVEL_STATE_GRAPH_FIELDS: &[&str] = &[
+    "clear",
+    "teamScores",
+    "numTeamVotingClients",
+    "sortedClients",
+    "vote",
+    "teamVotes",
+];

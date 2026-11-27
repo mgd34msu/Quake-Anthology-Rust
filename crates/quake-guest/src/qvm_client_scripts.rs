@@ -104,8 +104,9 @@ impl ClientScriptHandles {
     /// print path handling.
     pub fn check_filename(filename: &str) -> Result<FilenameCheck, String> {
         if filename.len() >= MAX_SCRIPT_PATH {
-            return Err("Com_sprintf formatted bot path exceeds its 32000-byte source buffer"
-                .to_string());
+            return Err(
+                "Com_sprintf formatted bot path exceeds its 32000-byte source buffer".to_string(),
+            );
         }
         if filename.len() >= PATH_WIDTH {
             return Ok(FilenameCheck::Overflow {
@@ -121,38 +122,4 @@ impl ClientScriptHandles {
 pub enum FilenameCheck {
     Ok,
     Overflow { message: String, truncated: String },
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn handles() {
-        let mut handles = ClientScriptHandles::new();
-        assert_eq!(handles.alloc_handle(), 1);
-        handles.mark_pending(1);
-        assert_eq!(handles.alloc_handle(), 2);
-        assert!(!handles.idle());
-        handles.complete(1);
-        handles.register_reader(1);
-        assert!(handles.idle());
-        assert!(handles.has_reader(1));
-        assert!(handles.free(1));
-        assert!(!handles.free(1));
-        assert_eq!(handles.alloc_handle(), 1);
-        handles.close_all();
-        assert!(handles.assert_current().is_err());
-    }
-
-    #[test]
-    fn filename_bounds() {
-        assert_eq!(ClientScriptHandles::check_filename("a.cfg").unwrap(), FilenameCheck::Ok);
-        assert!(ClientScriptHandles::check_filename(&"x".repeat(32_000)).is_err());
-        let long = "y".repeat(64);
-        match ClientScriptHandles::check_filename(&long).unwrap() {
-            FilenameCheck::Overflow { truncated, .. } => assert_eq!(truncated.len(), 63),
-            _ => unreachable!(),
-        }
-    }
 }

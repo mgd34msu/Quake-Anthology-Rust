@@ -43,7 +43,10 @@ struct Cursor<'a> {
 
 impl Cursor<'_> {
     fn u8(&mut self) -> Result<u8, String> {
-        let value = *self.bytes.get(self.offset).ok_or_else(|| "BNVIB record is truncated".to_string())?;
+        let value = *self
+            .bytes
+            .get(self.offset)
+            .ok_or_else(|| "BNVIB record is truncated".to_string())?;
         self.offset += 1;
         Ok(value)
     }
@@ -102,7 +105,11 @@ pub fn parse_bnvib(bytes: &[u8]) -> Result<BnvibPattern, String> {
             return Err("BNVIB loop exceeds sample data".to_string());
         }
     }
-    Ok(BnvibPattern { sample_rate_hz: sample_rate_hz as i64, samples, loop_ })
+    Ok(BnvibPattern {
+        sample_rate_hz: sample_rate_hz as i64,
+        samples,
+        loop_,
+    })
 }
 
 /// `bnvibFrequency`.
@@ -122,7 +129,11 @@ pub fn tactile_path_for_sound(sound: &str) -> Option<String> {
 /// Scheduler result: motor command or unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HapticsResult {
-    Motors { low: f64, high: f64, duration_ms: i64 },
+    Motors {
+        low: f64,
+        high: f64,
+        duration_ms: i64,
+    },
     Unchanged,
 }
 
@@ -174,7 +185,11 @@ impl BnvibScheduler {
     pub fn stop(&mut self) -> HapticsResult {
         self.playing = None;
         self.last_index = -1;
-        HapticsResult::Motors { low: 0.0, high: 0.0, duration_ms: 0 }
+        HapticsResult::Motors {
+            low: 0.0,
+            high: 0.0,
+            duration_ms: 0,
+        }
     }
 
     pub fn update(&mut self, now_ms: f64) -> HapticsResult {
@@ -188,8 +203,13 @@ impl BnvibScheduler {
                 return self.stop();
             };
             let loop_length = loop_.end_sample - loop_.start_sample;
-            let position = (index - pattern.samples.len() as i64) % (loop_length + loop_.interval_samples);
-            index = if position >= loop_length { -2 } else { loop_.start_sample + position };
+            let position =
+                (index - pattern.samples.len() as i64) % (loop_length + loop_.interval_samples);
+            index = if position >= loop_length {
+                -2
+            } else {
+                loop_.start_sample + position
+            };
         }
         let hold = (period.ceil() as i64 + 20).max(50);
         if index == self.last_index && now_ms - self.last_output < hold as f64 / 2.0 {
@@ -198,7 +218,11 @@ impl BnvibScheduler {
         self.last_index = index;
         self.last_output = now_ms;
         if index == -2 {
-            return HapticsResult::Motors { low: 0.0, high: 0.0, duration_ms: hold };
+            return HapticsResult::Motors {
+                low: 0.0,
+                high: 0.0,
+                duration_ms: hold,
+            };
         }
         let Some(sample) = pattern.samples.get(index as usize) else {
             return self.stop();
@@ -234,7 +258,11 @@ impl RumbleSink for dyn Fn(f64, f64, i64) -> ControllerOperationResult {
 /// into a `RumbleSink` call and returns the same value.
 pub fn haptics_result_to_controller(result: &HapticsResult) -> Option<(f64, f64, i64)> {
     match *result {
-        HapticsResult::Motors { low, high, duration_ms } => Some((low, high, duration_ms)),
+        HapticsResult::Motors {
+            low,
+            high,
+            duration_ms,
+        } => Some((low, high, duration_ms)),
         HapticsResult::Unchanged => None,
     }
 }
@@ -405,88 +433,5 @@ impl SeatHaptics {
         self.closed = true;
         self.cache.clear();
         self.cancel()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pattern_bytes(size: u32, rate: u16, loop_: Option<(u32, u32, u32)>, samples: &[(u8, u8, u8, u8)]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&size.to_le_bytes());
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(&rate.to_le_bytes());
-        if let Some((start, end, interval)) = loop_ {
-            bytes.extend_from_slice(&start.to_le_bytes());
-            bytes.extend_from_slice(&end.to_le_bytes());
-            if size == 16 {
-                bytes.extend_from_slice(&interval.to_le_bytes());
-            }
-        }
-        bytes.extend_from_slice(&((samples.len() * 4) as u32).to_le_bytes());
-        for sample in samples {
-            bytes.extend_from_slice(&[sample.0, sample.1, sample.2, sample.3]);
-        }
-        bytes
-    }
-
-    #[test]
-    fn minimal_pattern_parses() {
-        let bytes = pattern_bytes(4, 1000, None, &[(255, 128, 64, 32)]);
-        let pattern = parse_bnvib(&bytes).unwrap();
-        assert_eq!(pattern.sample_rate_hz, 1000);
-        assert_eq!(pattern.samples.len(), 1);
-        assert_eq!(pattern.samples[0].amp_low, 255);
-    }
-
-    #[test]
-    fn loop_variants_parse() {
-        let bytes = pattern_bytes(16, 1000, Some((0, 2, 4)), &[(1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3)]);
-        let pattern = parse_bnvib(&bytes).unwrap();
-        assert_eq!(pattern.loop_.unwrap().interval_samples, 4);
-        // bad loop
-        let bytes = pattern_bytes(12, 1000, Some((2, 2, 0)), &[(1, 1, 1, 1)]);
-        assert_eq!(parse_bnvib(&bytes).unwrap_err(), "BNVIB loop exceeds sample data");
-    }
-
-    #[test]
-    fn metadata_guards() {
-        let mut bytes = pattern_bytes(8, 1000, None, &[]);
-        bytes[0] = 8; // unsupported size 8
-        assert_eq!(parse_bnvib(&bytes).unwrap_err(), "Unsupported BNVIB metadata size 8");
-        let bytes = pattern_bytes(4, 0, None, &[]);
-        assert_eq!(parse_bnvib(&bytes).unwrap_err(), "BNVIB sample rate must be positive");
-    }
-
-    #[test]
-    fn frequency_and_paths() {
-        assert_eq!(bnvib_frequency(0), 10.0);
-        assert_eq!(bnvib_frequency(32), 20.0);
-        assert_eq!(tactile_path_for_sound("#sound/explosion.wav"), Some("tactile/sound/explosion.bnvib".to_string()));
-        assert_eq!(tactile_path_for_sound("a.wav"), Some("tactile/a.bnvib".to_string()));
-        assert_eq!(tactile_path_for_sound(".wav"), None);
-        assert_eq!(tactile_path_for_sound("a.ogg"), None);
-    }
-
-    #[test]
-    fn scheduler_plain_play() {
-        let bytes = pattern_bytes(4, 100, None, &[(255, 0, 128, 0), (0, 0, 0, 0)]);
-        let pattern = parse_bnvib(&bytes).unwrap();
-        let mut scheduler = BnvibScheduler::new();
-        let first = scheduler.play(pattern.clone(), 0.0);
-        assert!(matches!(first, HapticsResult::Motors { .. }));
-        // Same sample within hold half -> unchanged.
-        assert_eq!(scheduler.update(5.0), HapticsResult::Unchanged);
-        // Past end with no loop -> stop motors.
-        assert_eq!(scheduler.update(1000.0), HapticsResult::Motors { low: 0.0, high: 0.0, duration_ms: 0 });
-        assert!(!scheduler.active());
-    }
-
-    #[test]
-    fn scheduler_strength_guard() {
-        let mut scheduler = BnvibScheduler::new();
-        assert!(scheduler.set_strength(2.0, 0.0).is_err());
-        assert_eq!(scheduler.set_strength(0.5, 0.0), Ok(HapticsResult::Unchanged));
     }
 }

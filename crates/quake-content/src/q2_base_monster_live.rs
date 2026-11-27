@@ -11,13 +11,11 @@
 //! execution.
 
 use crate::q2_base_frames::{
-    FLOAT_FRAME_MAP, FLYER_FRAME_MAP, GUNNER_FRAME_MAP, HOVER_FRAME_MAP, INSANE_FRAME_MAP,
-    MEDIC_FRAME_MAP, MUTANT_FRAME_MAP, PARASITE_FRAME_MAP, base_move,
+    base_move, FLOAT_FRAME_MAP, FLYER_FRAME_MAP, GUNNER_FRAME_MAP, HOVER_FRAME_MAP,
+    INSANE_FRAME_MAP, MEDIC_FRAME_MAP, MUTANT_FRAME_MAP, PARASITE_FRAME_MAP,
 };
+use crate::q2_base_monster_defs::{q2_classic_base_monster_definitions, Q2BaseMonsterDefinition};
 use crate::q2_base_monsters as plan;
-use crate::q2_base_monster_defs::{
-    Q2BaseMonsterDefinition, q2_classic_base_monster_definitions,
-};
 use crate::q2_foundation::Q2MonsterDefinition as FoundationDef;
 use crate::q2_monster_director::{AttackState, MonsterLive, Q2MonsterDirector, Q2MonsterHost};
 use crate::q2_rerelease_frames::{Action, Q2Move};
@@ -60,7 +58,13 @@ pub const CHICK_THINK: &[&str] = &[
     "chick_rerocket",
     "chick_reslash",
 ];
-pub const FLOATER_THINK: &[&str] = &["floater_run", "floater_dead", "floater_fire_blaster", "floater_wham", "floater_zap"];
+pub const FLOATER_THINK: &[&str] = &[
+    "floater_run",
+    "floater_dead",
+    "floater_fire_blaster",
+    "floater_wham",
+    "floater_zap",
+];
 pub const FLYER_THINK: &[&str] = &[
     "flyer_run",
     "flyer_fireleft",
@@ -71,7 +75,12 @@ pub const FLYER_THINK: &[&str] = &[
     "flyer_setstart",
     "flyer_nextmove",
 ];
-pub const GLADIATOR_THINK: &[&str] = &["gladiator_run", "gladiator_dead", "GaldiatorMelee", "GladiatorGun"];
+pub const GLADIATOR_THINK: &[&str] = &[
+    "gladiator_run",
+    "gladiator_dead",
+    "GaldiatorMelee",
+    "GladiatorGun",
+];
 pub const GUNNER_THINK: &[&str] = &[
     "gunner_run",
     "gunner_dead",
@@ -83,7 +92,12 @@ pub const GUNNER_THINK: &[&str] = &[
     "GunnerFire",
     "gunner_refire_chain",
 ];
-pub const HOVER_THINK: &[&str] = &["hover_run", "hover_reattack", "hover_fire_blaster", "hover_dead"];
+pub const HOVER_THINK: &[&str] = &[
+    "hover_run",
+    "hover_reattack",
+    "hover_fire_blaster",
+    "hover_dead",
+];
 pub const INSANE_THINK: &[&str] = &[
     "insane_stand",
     "insane_walk",
@@ -134,9 +148,27 @@ pub const TANK_THINK: &[&str] = &[
     "TankRocket",
     "TankMachineGun",
 ];
-pub const SUPERTANK_THINK: &[&str] = &["supertank_run", "supertank_dead", "supertank_reattack1", "supertankRocket", "supertankMachineGun"];
-pub const BOSS2_THINK: &[&str] = &["boss2_run", "boss2_dead", "boss2_reattack_mg", "Boss2MachineGun", "Boss2Rocket"];
-pub const JORG_THINK: &[&str] = &["jorg_run", "jorg_dead", "jorg_reattack1", "jorgBFG", "jorg_firebullet"];
+pub const SUPERTANK_THINK: &[&str] = &[
+    "supertank_run",
+    "supertank_dead",
+    "supertank_reattack1",
+    "supertankRocket",
+    "supertankMachineGun",
+];
+pub const BOSS2_THINK: &[&str] = &[
+    "boss2_run",
+    "boss2_dead",
+    "boss2_reattack_mg",
+    "Boss2MachineGun",
+    "Boss2Rocket",
+];
+pub const JORG_THINK: &[&str] = &[
+    "jorg_run",
+    "jorg_dead",
+    "jorg_reattack1",
+    "jorgBFG",
+    "jorg_firebullet",
+];
 pub const MAKRON_THINK: &[&str] = &[
     "makron_run",
     "makron_dead",
@@ -156,7 +188,7 @@ pub const ACTOR_THINK: &[&str] = &["actor_run", "actor_dead", "actor_fire"];
 pub fn base_live_classnames() -> Vec<&'static str> {
     q2_classic_base_monster_definitions()
         .into_iter()
-        .map(|d| (d.classname as &'static str))
+        .map(|d| d.classname as &'static str)
         .collect()
 }
 
@@ -172,13 +204,7 @@ pub fn is_live_species(classname: &str) -> bool {
 pub fn live_registrations() -> Vec<(&'static str, &'static str, &'static str)> {
     q2_classic_base_monster_definitions()
         .into_iter()
-        .map(|d| {
-            (
-                d.classname,
-                d.kind,
-                d.initial_move,
-            )
-        })
+        .map(|d| (d.classname, d.kind, d.initial_move))
         .collect()
 }
 
@@ -193,6 +219,7 @@ pub fn to_foundation(def: &Q2BaseMonsterDefinition) -> FoundationDef {
         model: def.model,
         health: def.health,
         gib_health: def.gib_health,
+        #[allow(dead_code)]
         mass: def.mass,
         bounds_min: def.bounds_min,
         bounds_max: def.bounds_max,
@@ -209,9 +236,7 @@ pub fn to_foundation(def: &Q2BaseMonsterDefinition) -> FoundationDef {
 
 /// Register all base definitions into a director (duplicate-safe: skips
 /// already-registered classnames). Returns the registered classnames.
-pub fn register_base_monsters(
-    director: &mut Q2MonsterDirector,
-) -> Result<Vec<String>, String> {
+pub fn register_base_monsters(director: &mut Q2MonsterDirector) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for def in q2_classic_base_monster_definitions() {
         let found = to_foundation(&def);
@@ -293,7 +318,16 @@ pub fn dispatch_attack(
     enemy_health: f64,
     spawnflags: i32,
 ) -> plan::AttackPlan {
-    plan::attack_plan(classname, kind, melee, distance, rand, medic, enemy_health, spawnflags)
+    plan::attack_plan(
+        classname,
+        kind,
+        melee,
+        distance,
+        rand,
+        medic,
+        enemy_health,
+        spawnflags,
+    )
 }
 
 /// Live `pain` pure dispatch (`Definition.pain`).
@@ -314,19 +348,8 @@ pub fn dispatch_pain(
     spawnflags: i32,
 ) -> plan::PainPlan {
     plan::pain_plan(
-        classname,
-        kind,
-        damage,
-        rand,
-        rand2,
-        health,
-        max_health,
-        now,
-        pain_time,
-        skill,
-        frame,
-        velocity_z,
-        spawnflags,
+        classname, kind, damage, rand, rand2, health, max_health, now, pain_time, skill, frame,
+        velocity_z, spawnflags,
     )
 }
 
@@ -341,7 +364,9 @@ pub fn dispatch_die(
     frame: i32,
     spawnflags: i32,
 ) -> plan::DiePlan {
-    plan::die_plan(classname, kind, health, gib_health, damage, rand, frame, spawnflags)
+    plan::die_plan(
+        classname, kind, health, gib_health, damage, rand, frame, spawnflags,
+    )
 }
 
 /// Live `sight` pure dispatch (`Definition.sight`).
@@ -408,7 +433,19 @@ pub fn execute_run(
     actor: u32,
     host: &mut dyn Q2MonsterHost,
 ) -> Option<&'static str> {
-    let (classname, kind, stand_ground, current, spawnflags, frame, now, pain_time, has_enemy, has_target, enemy_is_player) = {
+    let (
+        classname,
+        kind,
+        stand_ground,
+        current,
+        spawnflags,
+        frame,
+        now,
+        pain_time,
+        has_enemy,
+        has_target,
+        enemy_is_player,
+    ) = {
         let m = director.get(actor)?;
         let enemy_is_player = m.enemy.map(|e| host.is_player(e)).unwrap_or(false);
         (
@@ -583,19 +620,8 @@ pub fn execute_pain(
     let rand = host.random();
     let rand2 = host.random();
     let plan = dispatch_pain(
-        &classname,
-        &kind,
-        damage,
-        rand,
-        rand2,
-        health,
-        max_health,
-        now,
-        pain_time,
-        skill,
-        frame,
-        velocity_z,
-        spawnflags,
+        &classname, &kind, damage, rand, rand2, health, max_health, now, pain_time, skill, frame,
+        velocity_z, spawnflags,
     );
     if plan.skin {
         if let Some(m) = director.get_mut(actor) {
@@ -642,7 +668,9 @@ pub fn execute_die(
         )
     };
     let rand = host.random();
-    let plan = dispatch_die(&classname, &kind, health, gib_health, damage, rand, frame, spawnflags);
+    let plan = dispatch_die(
+        &classname, &kind, health, gib_health, damage, rand, frame, spawnflags,
+    );
     if let Some(sound) = plan.sound {
         host.emit_sound(actor, sound);
     }
@@ -787,7 +815,11 @@ pub fn execute_search(
         }
         "gladiator" => Some("gladiator/gldsrch1.wav"),
         "gunner" => Some("gunner/gunsrch1.wav"),
-        "hover" => Some(if host.random() < 0.5 { "hover/hovsrch1.wav" } else { "hover/hovsrch2.wav" }),
+        "hover" => Some(if host.random() < 0.5 {
+            "hover/hovsrch1.wav"
+        } else {
+            "hover/hovsrch2.wav"
+        }),
         "jorg" => {
             let r = host.random();
             Some(if r <= 0.3 {
@@ -800,13 +832,20 @@ pub fn execute_search(
         }
         "medic" => Some("medic/medsrch1.wav"),
         "mutant" => Some("mutant/mutsrch1.wav"),
-        "supertank" => Some(if host.random() < 0.5 { "bosstank/btkunqv1.wav" } else { "bosstank/btkunqv2.wav" }),
+        "supertank" => Some(if host.random() < 0.5 {
+            "bosstank/btkunqv1.wav"
+        } else {
+            "bosstank/btkunqv2.wav"
+        }),
         _ => None,
     };
     if let Some(path) = sound {
         host.emit_sound(actor, path);
     }
-    if kind == "medic" && old_enemy.is_none() && medic_acquire(director, actor, &*host, true).is_some() {
+    if kind == "medic"
+        && old_enemy.is_none()
+        && medic_acquire(director, actor, &*host, true).is_some()
+    {
         director.hunt_target(actor, host);
     }
     sound
@@ -1106,25 +1145,13 @@ impl ShotPlan {
 }
 
 /// Result of executing one base frame action.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ActionOutcome {
     pub next_move: Option<&'static str>,
     pub shots: Vec<ShotPlan>,
     pub sound: Option<&'static str>,
     pub next_frame: Option<i32>,
     pub note: Option<&'static str>,
-}
-
-impl Default for ActionOutcome {
-    fn default() -> Self {
-        ActionOutcome {
-            next_move: None,
-            shots: Vec::new(),
-            sound: None,
-            next_frame: None,
-            note: None,
-        }
-    }
 }
 
 fn exec_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -1148,16 +1175,27 @@ fn exec_yaw_vectors(yaw_deg: f64) -> ([f64; 3], [f64; 3]) {
 }
 fn exec_eye(host: &dyn Q2MonsterHost, enemy: u32) -> [f64; 3] {
     let o = host.origin(enemy);
-    [o[0], o[1], o[2] + if host.is_player(enemy) { host.view_height(enemy) } else { 22.0 }]
+    [
+        o[0],
+        o[1],
+        o[2] + if host.is_player(enemy) {
+            host.view_height(enemy)
+        } else {
+            22.0
+        },
+    ]
 }
 
 #[derive(Clone, Debug)]
 struct ExecState {
     classname: String,
+    #[allow(dead_code)]
     kind: String,
+    #[allow(dead_code)]
     frame: i32,
     move_name: String,
     enemy: Option<u32>,
+    #[allow(dead_code)]
     mass: f64,
     spawnflags: i32,
     stand_ground: bool,
@@ -1180,17 +1218,6 @@ fn exec_state(director: &Q2MonsterDirector, actor: u32) -> Option<ExecState> {
         ducked: m.ducked,
         attack_finished: m.attack_finished,
     })
-}
-
-fn is_sound_action(action: &str) -> Option<&'static str> {
-    if let Some(rest) = action.strip_prefix("sound:") {
-        // Leak to static is not needed; return a static-ish view via
-        // the plan's known sounds is not possible here. The caller
-        // emits through the host seam using the owned string.
-        let _ = rest;
-        return None;
-    }
-    None
 }
 
 /// Model-frame index for a named frame in the species frame map
@@ -1234,7 +1261,12 @@ fn exec_enemy_distance(st: &ExecState, actor: u32, host: &dyn Q2MonsterHost) -> 
 }
 
 /// Emit a TS `sound(...)` callback through the host and record it.
-fn exec_sound(host: &mut dyn Q2MonsterHost, actor: u32, out: &mut ActionOutcome, path: &'static str) {
+fn exec_sound(
+    host: &mut dyn Q2MonsterHost,
+    actor: u32,
+    out: &mut ActionOutcome,
+    path: &'static str,
+) {
     host.emit_sound(actor, path);
     out.sound = Some(path);
 }
@@ -1279,7 +1311,12 @@ fn exec_hit(
 
 /// Gunner `grenade` (`forwardShot` + `fireGrenade(50, 600, 2.5, 90)`):
 /// straight along the body yaw from the origin.
-fn exec_gunner_grenade(host: &dyn Q2MonsterHost, actor: u32, st: &ExecState, out: &mut ActionOutcome) {
+fn exec_gunner_grenade(
+    host: &dyn Q2MonsterHost,
+    actor: u32,
+    st: &ExecState,
+    out: &mut ActionOutcome,
+) {
     let (fwd, _) = exec_yaw_vectors(host.body_yaw(actor));
     out.shots.push(ShotPlan {
         kind: "grenade",
@@ -1293,6 +1330,37 @@ fn exec_gunner_grenade(host: &dyn Q2MonsterHost, actor: u32, st: &ExecState, out
         kick: 0.0,
         enemy: st.enemy,
     });
+}
+
+/// TS `shot(context, flash, lead)` (`common.ts`): muzzle-projected
+/// start plus the direction to the lead-predicted enemy eye
+/// (`eye + velocity * lead`); `None` without an enemy. The flash
+/// offset comes from the edition muzzle table, projected at the
+/// body yaw (the yaw-only `project_flash`, as in
+/// `soldier_fire_start`).
+fn exec_shot(
+    host: &dyn Q2MonsterHost,
+    actor: u32,
+    enemy: Option<u32>,
+    flash: i32,
+    lead: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    let e = enemy?;
+    let offset =
+        crate::q2_foundation_muzzle::muzzle_offset(host.edition_rerelease(), flash as usize)
+            .map(|m| [m.0, m.1, m.2])
+            .unwrap_or([0.0, 0.0, 0.0]);
+    let start =
+        crate::q2_monster_director::project_flash(host.origin(actor), host.body_yaw(actor), offset);
+    let eye = exec_eye(host, e);
+    let vel = host.velocity(e);
+    let target = [
+        eye[0] + vel[0] * lead,
+        eye[1] + vel[1] * lead,
+        eye[2] + vel[2] * lead,
+    ];
+    let direction = exec_normalize(exec_sub(target, start));
+    Some((start, direction))
 }
 
 /// Execute one named base frame action over the director + host trait.
@@ -1342,7 +1410,18 @@ pub fn execute_action(
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "hit", start, direction: dir, damage: dmg as f64, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 400.0, enemy: Some(e) });
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start,
+                    direction: dir,
+                    damage: dmg as f64,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 400.0,
+                    enemy: Some(e),
+                });
             }
         }
         "berserk_attack_club" => {
@@ -1350,7 +1429,18 @@ pub fn execute_action(
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "hit", start, direction: dir, damage: dmg as f64, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 400.0, enemy: Some(e) });
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start,
+                    direction: dir,
+                    damage: dmg as f64,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 400.0,
+                    enemy: Some(e),
+                });
             }
         }
         "brain_hit_right" | "brain_hit_left" => {
@@ -1358,7 +1448,20 @@ pub fn execute_action(
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "hit", start, direction: dir, damage: dmg as f64, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 300.0, enemy: Some(e) });
+                host.emit_sound(actor, "brain/melee3.wav");
+                out.sound = Some("brain/melee3.wav");
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start,
+                    direction: dir,
+                    damage: dmg as f64,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 40.0,
+                    enemy: Some(e),
+                });
             }
         }
         "ChickSlash" => {
@@ -1366,7 +1469,20 @@ pub fn execute_action(
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "hit", start, direction: dir, damage: dmg as f64, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 100.0, enemy: Some(e) });
+                host.emit_sound(actor, "chick/chkatck3.wav");
+                out.sound = Some("chick/chkatck3.wav");
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start,
+                    direction: dir,
+                    damage: dmg as f64,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 100.0,
+                    enemy: Some(e),
+                });
             }
         }
         "flipper_bite" => {
@@ -1374,7 +1490,18 @@ pub fn execute_action(
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "hit", start, direction: dir, damage: dmg as f64, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start,
+                    direction: dir,
+                    damage: dmg as f64,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: Some(e),
+                });
             }
         }
         "flyer_slash_left" | "flyer_slash_right" => {
@@ -1382,7 +1509,20 @@ pub fn execute_action(
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "hit", start, direction: dir, damage: dmg as f64, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+                host.emit_sound(actor, "flyer/flyatck2.wav");
+                out.sound = Some("flyer/flyatck2.wav");
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start,
+                    direction: dir,
+                    damage: dmg as f64,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: Some(e),
+                });
             }
         }
         "GaldiatorMelee" => {
@@ -1390,7 +1530,23 @@ pub fn execute_action(
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "hit", start, direction: dir, damage: dmg as f64, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+                host.emit_sound(actor, "gladiator/melee2.wav");
+                out.sound = Some("gladiator/melee2.wav");
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start,
+                    direction: dir,
+                    damage: dmg as f64,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 300.0,
+                    enemy: Some(e),
+                });
+            } else {
+                host.emit_sound(actor, "gladiator/melee3.wav");
+                out.sound = Some("gladiator/melee3.wav");
             }
         }
         "parasite_drain_attack" => {
@@ -1410,7 +1566,10 @@ pub fn execute_action(
                     || crate::q2_monster_ai::parasite_drain_reachable(start, top)
                     || crate::q2_monster_ai::parasite_drain_reachable(start, bottom);
                 if reachable
-                    && host.trace_visible(start, end, actor, 1 | 2 | 8 | 16).hit_actor == Some(e)
+                    && host
+                        .trace_visible(start, end, actor, 1 | 2 | 8 | 16)
+                        .hit_actor
+                        == Some(e)
                 {
                     let first = frame_index(&st.classname, "drain03") == Some(st.frame);
                     if first {
@@ -1434,60 +1593,341 @@ pub fn execute_action(
             }
         }
         // Ranged / projectile families -> beam/bullet/rocket plans.
-        "ChickRocket" | "Boss2Rocket" | "TankRocket" | "supertankRocket" => {
+        "ChickRocket" | "TankRocket" | "supertankRocket" => {
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "rocket", start, direction: dir, damage: 50.0, speed: 500.0, effects: 0, radius: 70.0, radius_damage: 50.0, kick: 0.0, enemy: Some(e) });
+                out.shots.push(ShotPlan {
+                    kind: "rocket",
+                    start,
+                    direction: dir,
+                    damage: 50.0,
+                    speed: 500.0,
+                    effects: 0,
+                    radius: 70.0,
+                    radius_damage: 50.0,
+                    kick: 0.0,
+                    enemy: Some(e),
+                });
             }
         }
-        "GunnerFire" | "jorg_firebullet" | "TankBlaster" | "floater_fire_blaster" | "hover_fire_blaster" | "medic_fire_blaster" | "flyer_fireleft" | "flyer_fireright" => {
-            if let Some(e) = st.enemy {
-                let start = host.origin(actor);
-                let effects = match action {
-                    "floater_fire_blaster" => 64,
-                    "hover_fire_blaster" => 64,
-                    _ => 0,
+        "Boss2Rocket" => {
+            // TS 4-barrel salvo (flashes 78-81), lead 0.
+            for flash in [78, 79, 80, 81] {
+                let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, flash, 0.0) else {
+                    break;
                 };
-                let kind = if action == "GunnerFire" || action == "jorg_firebullet" { "bullet" } else { "blaster" };
-                let dmg = if action == "TankBlaster" { 30.0 } else if action == "GunnerFire" { 3.0 } else { 15.0 };
-                let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind, start, direction: dir, damage: dmg, speed: 1000.0, effects, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+                host.emit_muzzleflash(actor, flash as usize, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "rocket",
+                    start,
+                    direction: dir,
+                    damage: 50.0,
+                    speed: 500.0,
+                    effects: 0,
+                    radius: 70.0,
+                    radius_damage: 50.0,
+                    kick: 0.0,
+                    enemy: st.enemy,
+                });
             }
         }
-        "jorgBFG" | "makronBFG" => {
+        "floater_fire_blaster" => {
+            let effects = if st.frame == 34 || st.frame == 37 {
+                64
+            } else {
+                0
+            };
+            if let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, 82, 0.0) {
+                host.emit_muzzleflash(actor, 82, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "blaster",
+                    start,
+                    direction: dir,
+                    damage: 1.0,
+                    speed: 1000.0,
+                    effects,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: st.enemy,
+                });
+            }
+        }
+        "hover_fire_blaster" => {
+            let effects = if st.frame == 200 { 64 } else { 0 };
+            if let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, 62, 0.0) {
+                host.emit_muzzleflash(actor, 62, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "blaster",
+                    start,
+                    direction: dir,
+                    damage: 1.0,
+                    speed: 1000.0,
+                    effects,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: st.enemy,
+                });
+            }
+        }
+        "flyer_fireleft" | "flyer_fireright" => {
+            let flash = if action == "flyer_fireleft" { 58 } else { 59 };
+            let effects = if st.frame == 82 || st.frame == 85 || st.frame == 88 {
+                64
+            } else {
+                0
+            };
+            if let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, flash, 0.0) {
+                host.emit_muzzleflash(actor, flash as usize, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "blaster",
+                    start,
+                    direction: dir,
+                    damage: 1.0,
+                    speed: 1000.0,
+                    effects,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: st.enemy,
+                });
+            }
+        }
+        "jorg_firebullet" => {
+            for flash in [120, 126] {
+                let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, flash, -0.2) else {
+                    break;
+                };
+                host.emit_muzzleflash(actor, flash as usize, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "bullet",
+                    start,
+                    direction: dir,
+                    damage: 6.0,
+                    speed: 300.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 500.0,
+                    kick: 4.0,
+                    enemy: st.enemy,
+                });
+            }
+        }
+        "GunnerFire" => {
+            let flash = 45 + (st.frame.clamp(0, 7) % 8);
+            if let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, flash, -0.2) {
+                host.emit_muzzleflash(actor, flash as usize, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "bullet",
+                    start,
+                    direction: dir,
+                    damage: 3.0,
+                    speed: 300.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 500.0,
+                    kick: 4.0,
+                    enemy: st.enemy,
+                });
+            }
+        }
+        "TankBlaster" | "medic_fire_blaster" => {
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
+                let dmg = if action == "TankBlaster" { 30.0 } else { 15.0 };
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "bfg", start, direction: dir, damage: 50.0, speed: 300.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+                out.shots.push(ShotPlan {
+                    kind: "blaster",
+                    start,
+                    direction: dir,
+                    damage: dmg,
+                    speed: 1000.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: Some(e),
+                });
+            }
+        }
+        "jorgBFG" => {
+            host.emit_sound(actor, "boss3/bs3atck2.wav");
+            out.sound = Some("boss3/bs3atck2.wav");
+            if let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, 132, 0.0) {
+                host.emit_muzzleflash(actor, 132, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "bfg",
+                    start,
+                    direction: dir,
+                    damage: 50.0,
+                    speed: 300.0,
+                    effects: 0,
+                    radius: 200.0,
+                    radius_damage: 0.0,
+                    kick: 100.0,
+                    enemy: st.enemy,
+                });
+            }
+        }
+        "makronBFG" => {
+            host.emit_sound(actor, "makron/bfg_fire.wav");
+            out.sound = Some("makron/bfg_fire.wav");
+            if let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, 101, 0.0) {
+                host.emit_muzzleflash(actor, 101, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "bfg",
+                    start,
+                    direction: dir,
+                    damage: 50.0,
+                    speed: 300.0,
+                    effects: 0,
+                    radius: 300.0,
+                    radius_damage: 0.0,
+                    kick: 100.0,
+                    enemy: st.enemy,
+                });
             }
         }
         "MakronHyperblaster" => {
-            if let Some(e) = st.enemy {
-                let start = host.origin(actor);
-                let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "blaster", start, direction: dir, damage: 15.0, speed: 1000.0, effects: 8, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
-            }
+            let flash = (102 + (st.frame - 213).clamp(0, 16)) as usize;
+            let offset =
+                crate::q2_foundation_muzzle::muzzle_offset(host.edition_rerelease(), flash)
+                    .map(|m| [m.0, m.1, m.2])
+                    .unwrap_or([0.0, 0.0, 0.0]);
+            let base_yaw = host.body_yaw(actor);
+            let start =
+                crate::q2_monster_director::project_flash(host.origin(actor), base_yaw, offset);
+            let pitch_rad = if let Some(e) = st.enemy {
+                let diff = exec_sub(exec_eye(&*host, e), start);
+                let horiz = (diff[0] * diff[0] + diff[1] * diff[1]).sqrt();
+                (-diff[2]).atan2(horiz)
+            } else {
+                0.0
+            };
+            let sweep_yaw = if st.frame <= 221 {
+                base_yaw - 10.0 * (st.frame - 221) as f64
+            } else {
+                base_yaw + 10.0 * (st.frame - 229) as f64
+            };
+            let yaw_rad = sweep_yaw.to_radians();
+            let dir = [
+                pitch_rad.cos() * yaw_rad.cos(),
+                pitch_rad.cos() * yaw_rad.sin(),
+                -pitch_rad.sin(),
+            ];
+            host.emit_muzzleflash(actor, 102, start, dir);
+            out.shots.push(ShotPlan {
+                kind: "blaster",
+                start,
+                direction: dir,
+                damage: 15.0,
+                speed: 1000.0,
+                effects: 8,
+                radius: 0.0,
+                radius_damage: 0.0,
+                kick: 0.0,
+                enemy: st.enemy,
+            });
         }
         "MakronRailgun" | "GladiatorGun" => {
-            if let Some(e) = st.enemy {
-                let start = host.origin(actor);
-                let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "rail", start, direction: dir, damage: 50.0, speed: 100.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+            let flash = if action == "MakronRailgun" { 119 } else { 61 };
+            let offset =
+                crate::q2_foundation_muzzle::muzzle_offset(host.edition_rerelease(), flash)
+                    .map(|m| [m.0, m.1, m.2])
+                    .unwrap_or([0.0, 0.0, 0.0]);
+            let start = crate::q2_monster_director::project_flash(
+                host.origin(actor),
+                host.body_yaw(actor),
+                offset,
+            );
+            let saved = director
+                .get(actor)
+                .map(|m| m.last_sighting)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let has_saved = saved[0] != 0.0 || saved[1] != 0.0 || saved[2] != 0.0;
+            let target = if has_saved {
+                Some(saved)
+            } else {
+                st.enemy.map(|e| exec_eye(&*host, e))
+            };
+            if let Some(pos1) = target {
+                let dir = exec_normalize(exec_sub(pos1, start));
+                host.emit_muzzleflash(actor, flash, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "rail",
+                    start,
+                    direction: dir,
+                    damage: 50.0,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 100.0,
+                    enemy: st.enemy,
+                });
             }
         }
-        "TankMachineGun" | "Boss2MachineGun" | "supertankMachineGun" => {
+        "TankMachineGun" | "supertankMachineGun" => {
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
                 let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "bullet", start, direction: dir, damage: 6.0, speed: 900.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+                out.shots.push(ShotPlan {
+                    kind: "bullet",
+                    start,
+                    direction: dir,
+                    damage: 6.0,
+                    speed: 900.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: Some(e),
+                });
+            }
+        }
+        "Boss2MachineGun" => {
+            // TS dual barrels (flashes 73/133), lead -0.2, bullet 6/4
+            // with classic spread 300/500 (`speed`/`radius_damage` carry
+            // the horizontal/vertical spread for hitscan plans).
+            for flash in [73, 133] {
+                let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, flash, -0.2) else {
+                    break;
+                };
+                host.emit_muzzleflash(actor, flash as usize, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "bullet",
+                    start,
+                    direction: dir,
+                    damage: 6.0,
+                    speed: 300.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 500.0,
+                    kick: 4.0,
+                    enemy: st.enemy,
+                });
             }
         }
         "actor_fire" => {
-            if let Some(e) = st.enemy {
-                let start = host.origin(actor);
-                let dir = exec_normalize(exec_sub(exec_eye(&*host, e), start));
-                out.shots.push(ShotPlan { kind: "bullet", start, direction: dir, damage: 3.0, speed: 500.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) });
+            if let Some((start, dir)) = exec_shot(&*host, actor, st.enemy, 63, -0.2) {
+                host.emit_muzzleflash(actor, 63, start, dir);
+                out.shots.push(ShotPlan {
+                    kind: "bullet",
+                    start,
+                    direction: dir,
+                    damage: 3.0,
+                    speed: 500.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 4.0,
+                    enemy: st.enemy,
+                });
+            }
+            if let Some(m) = director.get_mut(actor) {
+                m.hold_frame = host.now() < st.pause_time;
             }
         }
         // Move / sound families that are also descriptor moves.
@@ -1496,47 +1936,171 @@ pub fn execute_action(
             out.next_move = Some("boss2_move_attack_mg");
         }
         "boss2_reattack_mg" => {
-            let front = st.enemy.map(|e| {
-                let (fwd, _) = exec_yaw_vectors(host.body_yaw(actor));
-                let dir = exec_sub(host.origin(e), host.origin(actor));
-                dir[0] * fwd[0] + dir[1] * fwd[1] + dir[2] * fwd[2] > 0.0
-            }).unwrap_or(false);
-            exec_set_move(director, actor, &mut out, if plan::boss2_reattack_mg(front, host.random()) { "boss2_move_attack_mg" } else { "boss2_move_attack_post_mg" });
+            let front = st
+                .enemy
+                .map(|e| {
+                    let (fwd, _) = exec_yaw_vectors(host.body_yaw(actor));
+                    let dir = exec_sub(host.origin(e), host.origin(actor));
+                    dir[0] * fwd[0] + dir[1] * fwd[1] + dir[2] * fwd[2] > 0.0
+                })
+                .unwrap_or(false);
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if plan::boss2_reattack_mg(front, host.random()) {
+                    "boss2_move_attack_mg"
+                } else {
+                    "boss2_move_attack_post_mg"
+                },
+            );
         }
         "jorg_reattack1" => {
             let visible = exec_visible_enemy(&st, actor, &*host);
-            exec_set_move(director, actor, &mut out, if plan::jorg_reattack(visible, host.random()) { "jorg_move_attack1" } else { "jorg_move_end_attack1" });
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if plan::jorg_reattack(visible, host.random()) {
+                    "jorg_move_attack1"
+                } else {
+                    "jorg_move_end_attack1"
+                },
+            );
         }
         "tank_reattack_blaster" => {
-            let go = plan::tank_reattack_blaster(host.skill(), exec_alive_enemy(&st, &*host), exec_visible_enemy(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "tank_move_reattack_blast" } else { "tank_move_attack_post_blast" });
+            let go = plan::tank_reattack_blaster(
+                host.skill(),
+                exec_alive_enemy(&st, &*host),
+                exec_visible_enemy(&st, actor, &*host),
+                host.random(),
+            );
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "tank_move_reattack_blast"
+                } else {
+                    "tank_move_attack_post_blast"
+                },
+            );
         }
         "tank_refire_rocket" => {
-            let go = plan::tank_refire_rocket(host.skill(), exec_alive_enemy(&st, &*host), exec_visible_enemy(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "tank_move_attack_fire_rocket" } else { "tank_move_attack_post_rocket" });
+            let go = plan::tank_refire_rocket(
+                host.skill(),
+                exec_alive_enemy(&st, &*host),
+                exec_visible_enemy(&st, actor, &*host),
+                host.random(),
+            );
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "tank_move_attack_fire_rocket"
+                } else {
+                    "tank_move_attack_post_rocket"
+                },
+            );
         }
         "gunner_refire_chain" => {
-            let go = plan::gunner_refire_chain(exec_alive_enemy(&st, &*host), exec_visible_enemy(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "gunner_move_fire_chain" } else { "gunner_move_endfire_chain" });
+            let go = plan::gunner_refire_chain(
+                exec_alive_enemy(&st, &*host),
+                exec_visible_enemy(&st, actor, &*host),
+                host.random(),
+            );
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "gunner_move_fire_chain"
+                } else {
+                    "gunner_move_endfire_chain"
+                },
+            );
         }
         "hover_reattack" => {
-            let go = plan::hover_reattack(exec_alive_enemy(&st, &*host), exec_visible_enemy(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "hover_move_attack1" } else { "hover_move_end_attack" });
+            let go = plan::hover_reattack(
+                exec_alive_enemy(&st, &*host),
+                exec_visible_enemy(&st, actor, &*host),
+                host.random(),
+            );
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "hover_move_attack1"
+                } else {
+                    "hover_move_end_attack"
+                },
+            );
         }
         "supertank_reattack1" => {
-            let go = plan::supertank_reattack(exec_visible_enemy(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "supertank_move_attack1" } else { "supertank_move_end_attack1" });
+            let go =
+                plan::supertank_reattack(exec_visible_enemy(&st, actor, &*host), host.random());
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "supertank_move_attack1"
+                } else {
+                    "supertank_move_end_attack1"
+                },
+            );
         }
         "chick_rerocket" => {
-            let go = plan::chick_rerocket(exec_alive_enemy(&st, &*host), exec_visible_enemy(&st, actor, &*host), exec_enemy_distance(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "chick_move_attack1" } else { "chick_move_end_attack1" });
+            let go = plan::chick_rerocket(
+                exec_alive_enemy(&st, &*host),
+                exec_visible_enemy(&st, actor, &*host),
+                exec_enemy_distance(&st, actor, &*host),
+                host.random(),
+            );
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "chick_move_attack1"
+                } else {
+                    "chick_move_end_attack1"
+                },
+            );
         }
         "chick_reslash" => {
-            let go = plan::chick_reslash(exec_alive_enemy(&st, &*host), exec_enemy_distance(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "chick_move_slash" } else { "chick_move_end_slash" });
+            let go = plan::chick_reslash(
+                exec_alive_enemy(&st, &*host),
+                exec_enemy_distance(&st, actor, &*host),
+                host.random(),
+            );
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "chick_move_slash"
+                } else {
+                    "chick_move_end_slash"
+                },
+            );
         }
         "medic_continue" => {
-            let visible = st.enemy.map(|e| host.trace_visible(host.origin(actor), exec_eye(&*host, e), actor, 1 | 2 | 8 | 16).fraction == 1.0).unwrap_or(false);
+            let visible = st
+                .enemy
+                .map(|e| {
+                    host.trace_visible(
+                        host.origin(actor),
+                        exec_eye(&*host, e),
+                        actor,
+                        1 | 2 | 8 | 16,
+                    )
+                    .fraction
+                        == 1.0
+                })
+                .unwrap_or(false);
             if visible && host.random() <= 0.95 {
                 director.set_move(actor, "medic_move_attackHyperBlaster");
                 out.next_move = Some("medic_move_attackHyperBlaster");
@@ -1551,7 +2115,13 @@ pub fn execute_action(
         }
         "makron_taunt" => {
             let r = host.random();
-            let path = if r <= 0.3 { "makron/voice4.wav" } else if r <= 0.6 { "makron/voice3.wav" } else { "makron/voice.wav" };
+            let path = if r <= 0.3 {
+                "makron/voice4.wav"
+            } else if r <= 0.6 {
+                "makron/voice3.wav"
+            } else {
+                "makron/voice.wav"
+            };
             host.emit_sound(actor, path);
         }
         "BossExplode" | "boss_explode" => {
@@ -1560,7 +2130,12 @@ pub fn execute_action(
         "MakronToss" => {
             // TS `makronToss`: create `monster_makron` at the Jorg origin;
             // the 0.8 s delayed `MakronSpawn` think stays host-scheduled.
-            let _ = host.summon_monster(actor, "monster_makron", host.origin(actor), host.body_yaw(actor));
+            let _ = host.summon_monster(
+                actor,
+                "monster_makron",
+                host.origin(actor),
+                host.body_yaw(actor),
+            );
             out.note = Some("makron toss spawns via host");
         }
         // Bare `sound(...)` callbacks (TS `common.ts` `sound`).
@@ -1599,7 +2174,11 @@ pub fn execute_action(
         "tank_thud" => exec_sound(host, actor, &mut out, "tank/tnkdeth2.wav"),
         "tank_windup" => exec_sound(host, actor, &mut out, "tank/tnkatck4.wav"),
         "ChickMoan" => {
-            let path = if host.random() < 0.5 { "chick/chkidle1.wav" } else { "chick/chkidle2.wav" };
+            let path = if host.random() < 0.5 {
+                "chick/chkidle1.wav"
+            } else {
+                "chick/chkidle2.wav"
+            };
             exec_sound(host, actor, &mut out, path);
         }
         "insane_scream" => {
@@ -1634,7 +2213,9 @@ pub fn execute_action(
         "flyer_loop_melee" => exec_set_move(director, actor, &mut out, "flyer_move_loop_melee"),
         "hover_attack" => exec_set_move(director, actor, &mut out, "hover_move_attack1"),
         "gunner_fire_chain" => exec_set_move(director, actor, &mut out, "gunner_move_fire_chain"),
-        "tank_doattack_rocket" => exec_set_move(director, actor, &mut out, "tank_move_attack_fire_rocket"),
+        "tank_doattack_rocket" => {
+            exec_set_move(director, actor, &mut out, "tank_move_attack_fire_rocket")
+        }
         "jorg_attack1" => exec_set_move(director, actor, &mut out, "jorg_move_attack1"),
         "parasite_do_fidget" => exec_set_move(director, actor, &mut out, "parasite_move_fidget"),
         "parasite_walk" => exec_set_move(director, actor, &mut out, "parasite_move_walk"),
@@ -1642,7 +2223,16 @@ pub fn execute_action(
         "mutant_walk_loop" => exec_set_move(director, actor, &mut out, "mutant_move_walk"),
         "parasite_run" => {
             // The `run` helper (definition `run` is `parasite_start_run`).
-            exec_set_move(director, actor, &mut out, if st.stand_ground { "parasite_move_stand" } else { "parasite_move_run" });
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if st.stand_ground {
+                    "parasite_move_stand"
+                } else {
+                    "parasite_move_run"
+                },
+            );
         }
         "flyer_setstart" => {
             // Stores next="run" in TS (the only writer in base), then start.
@@ -1655,9 +2245,9 @@ pub fn execute_action(
         // Definition stand/run/walk callbacks (`*_stand`/`*_run`/`*_walk`
         // entries and move `end` callbacks route to the same handlers).
         "actor_run" | "berserk_run" | "boss2_run" | "brain_run" | "chick_run" | "floater_run"
-        | "flyer_run" | "gladiator_run" | "gunner_run" | "hover_run" | "insane_run" | "jorg_run"
-        | "makron_run" | "medic_run" | "mutant_run" | "parasite_start_run" | "supertank_run"
-        | "tank_run" => {
+        | "flyer_run" | "gladiator_run" | "gunner_run" | "hover_run" | "insane_run"
+        | "jorg_run" | "makron_run" | "medic_run" | "mutant_run" | "parasite_start_run"
+        | "supertank_run" | "tank_run" => {
             out.next_move = execute_run(director, actor, host);
         }
         "berserk_stand" | "brain_stand" | "chick_stand" | "gunner_stand" | "insane_stand"
@@ -1700,7 +2290,16 @@ pub fn execute_action(
             }
         }
         "parasite_refidget" => {
-            exec_set_move(director, actor, &mut out, if plan::parasite_refidget(host.random()) { "parasite_move_fidget" } else { "parasite_move_end_fidget" });
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if plan::parasite_refidget(host.random()) {
+                    "parasite_move_fidget"
+                } else {
+                    "parasite_move_end_fidget"
+                },
+            );
         }
         // Species ducks (`setDuck` + one-second pause, brain has no pause;
         // gunner may lob a grenade first on skill >= 2).
@@ -1759,7 +2358,10 @@ pub fn execute_action(
         "brain_chest_closed" => {
             // Power screen back on (combat seam); a landed tentacle
             // (flag 65536) immediately re-enters attack1.
-            let landed = director.get(actor).map(|m| m.spawnflags & 65536 != 0).unwrap_or(false);
+            let landed = director
+                .get(actor)
+                .map(|m| m.spawnflags & 65536 != 0)
+                .unwrap_or(false);
             if landed {
                 if let Some(m) = director.get_mut(actor) {
                     m.spawnflags &= !65536;
@@ -1802,7 +2404,14 @@ pub fn execute_action(
             exec_sound(host, actor, &mut out, "mutant/mutsght1.wav");
             let (fwd, _) = exec_yaw_vectors(host.body_yaw(actor));
             let vel = host.velocity(actor);
-            host.add_velocity(actor, [vel[0] + fwd[0] * 600.0, vel[1] + fwd[1] * 600.0, vel[2] + 250.0]);
+            host.add_velocity(
+                actor,
+                [
+                    vel[0] + fwd[0] * 600.0,
+                    vel[1] + fwd[1] * 600.0,
+                    vel[2] + 250.0,
+                ],
+            );
             director.set_duck(actor, true);
             if let Some(m) = director.get_mut(actor) {
                 m.attack_finished = host.now() + 3.0;
@@ -1827,16 +2436,40 @@ pub fn execute_action(
             }
         }
         "flyer_check_melee" => {
-            let go = plan::flyer_check_melee(exec_enemy_distance(&st, actor, &*host), host.random());
-            exec_set_move(director, actor, &mut out, if go { "flyer_move_loop_melee" } else { "flyer_move_end_melee" });
+            let go =
+                plan::flyer_check_melee(exec_enemy_distance(&st, actor, &*host), host.random());
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                if go {
+                    "flyer_move_loop_melee"
+                } else {
+                    "flyer_move_end_melee"
+                },
+            );
         }
         "insane_cross" => {
-            exec_set_move(director, actor, &mut out, plan::insane_cross_move(host.random()));
+            exec_set_move(
+                director,
+                actor,
+                &mut out,
+                plan::insane_cross_move(host.random()),
+            );
         }
         "insane_checkdown" => {
             // Two TS draws: the 0.3 gate, then the up/down coin flip.
             if st.spawnflags & 32 == 0 && host.random() < 0.3 {
-                exec_set_move(director, actor, &mut out, if host.random() < 0.5 { "insane_move_uptodown" } else { "insane_move_jumpdown" });
+                exec_set_move(
+                    director,
+                    actor,
+                    &mut out,
+                    if host.random() < 0.5 {
+                        "insane_move_uptodown"
+                    } else {
+                        "insane_move_jumpdown"
+                    },
+                );
             }
         }
         "insane_checkup" => {
@@ -1925,7 +2558,11 @@ pub fn execute_action(
             out.next_move = execute_run(director, actor, host);
         }
         // Sounds that are bare callbacks (descriptor `sound:` equivalents).
-        _ if action.ends_with("_step_left") || action.ends_with("_step_right") || action.ends_with("_swing") || action.contains("_step") => {
+        _ if action.ends_with("_step_left")
+            || action.ends_with("_step_right")
+            || action.ends_with("_swing")
+            || action.contains("_step") =>
+        {
             out.sound = Some("step");
         }
         _ => {
@@ -1991,17 +2628,33 @@ pub fn think_dispatch(
         "stand" => execute_stand(director, actor, host),
         "walk" => execute_walk(director, actor, host),
         "run" => execute_run(director, actor, host),
-        "attack" => execute_attack(director, actor, host).or_else(|| {
+        "attack" => execute_attack(director, actor, host).or({
             // Ranged attack with no enemy keeps the move; report hold.
             None
         }),
         "melee" => execute_melee(director, actor, host),
         "idle" => execute_idle(director, actor, host),
-        "search" => return ThinkOutcome { next_move: None, sound: execute_search(director, actor, host), hold_frame: false },
-        "sight" => return ThinkOutcome { next_move: execute_sight(director, actor, host), sound: None, hold_frame: false },
+        "search" => {
+            return ThinkOutcome {
+                next_move: None,
+                sound: execute_search(director, actor, host),
+                hold_frame: false,
+            }
+        }
+        "sight" => {
+            return ThinkOutcome {
+                next_move: execute_sight(director, actor, host),
+                sound: None,
+                hold_frame: false,
+            }
+        }
         _ => None,
     };
-    ThinkOutcome { next_move: move_name, sound: None, hold_frame: false }
+    ThinkOutcome {
+        next_move: move_name,
+        sound: None,
+        hold_frame: false,
+    }
 }
 
 // Keep `MonsterLive` warning-free for re-export consumers.

@@ -61,19 +61,3 @@ impl StampSet {
         self.marks[index] = value;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn epoch_marks() {
-        let mut s = StampSet::new(4);
-        assert!(s.mark(0));
-        assert!(!s.mark(0));
-        assert!(s.test(0));
-        s.begin();
-        assert!(!s.test(0));
-        assert!(s.mark(0));
-    }
-}

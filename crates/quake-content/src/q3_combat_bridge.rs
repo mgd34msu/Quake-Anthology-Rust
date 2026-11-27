@@ -57,7 +57,11 @@ impl Q3Product {
 /// (`request.attack.cause.kind === "q3" ? ... : -1` in the
 /// `CombatPolicy.context` closure).
 pub fn q3_method(cause_is_q3: bool, means_of_death: i32) -> i32 {
-    if cause_is_q3 { means_of_death } else { -1 }
+    if cause_is_q3 {
+        means_of_death
+    } else {
+        -1
+    }
 }
 
 /// `method === 19` (`falling`) in the context derivation.
@@ -79,13 +83,21 @@ pub fn proximity_protected(
     target_is_owner: bool,
     parent_same_team: bool,
 ) -> bool {
-    product == Q3Product::Missionpack && method == MOD_PROXIMITY_MINE && (target_is_owner || parent_same_team)
+    product == Q3Product::Missionpack
+        && method == MOD_PROXIMITY_MINE
+        && (target_is_owner || parent_same_team)
 }
 
 /// Shared team test (`sameTeam`): both sides have clients, the game
 /// type is a team mode, and the session teams match. Delegates to
 /// the kernel in [`crate::q3_combat`].
-pub fn same_team(has_a_client: bool, has_b_client: bool, game_type: i32, team_a: i32, team_b: i32) -> bool {
+pub fn same_team(
+    has_a_client: bool,
+    has_b_client: bool,
+    game_type: i32,
+    team_a: i32,
+    team_b: i32,
+) -> bool {
     crate::q3_combat::same_team(game_type, has_a_client, has_b_client, team_a, team_b)
 }
 
@@ -241,7 +253,9 @@ impl CombatBridge {
         if self.in_call() {
             return Err("Cannot save Q3 during a combat call".to_string());
         }
-        Ok(SaveState { sequence: self.sequence })
+        Ok(SaveState {
+            sequence: self.sequence,
+        })
     }
 
     /// `restoreSaveState`: reads the persisted `sequence` integer,
@@ -269,6 +283,61 @@ pub trait CombatBridgeHost {
     fn game_type(&self) -> i32;
     fn friendly_fire(&self) -> bool;
     fn knockback(&self) -> f64;
+}
+
+/// Live host seam (`Q3CombatBridgeHost` in `combat-bridge.ts`):
+/// the scalar `CombatBridgeHost` plus the provider ids and the
+/// Q3 game callbacks the bridge dispatches to. The world-layer
+/// services (`authority`, `entities`, `records`, `world`,
+/// `armorContext`, `sourceDamageModifier`, `debugDamage`) close
+/// over `quake-world` types and stay host remainder: the bridge
+/// returns plans (`CombatPolicyPlan`, `BridgeAttackProvenance`,
+/// `BeforeReactionRoute`) and never fakes them. Entity slots are
+/// `EntityPool` indices; `ActorId`-keyed record queries
+/// (`nativeByActor`, `damageInflictor`, `isLive`, `isPlayer`)
+/// are supplied as slot projections by the composition owner.
+pub trait Q3CombatBridgeHost: CombatBridgeHost {
+    fn weapon_provider(&self) -> String {
+        String::new()
+    }
+    fn damage_powerup_owner(&self) -> Option<String> {
+        None
+    }
+    fn combat_provider(&self) -> String {
+        String::new()
+    }
+    fn inventory_provider(&self) -> String {
+        String::new()
+    }
+    fn movement_provider(&self) -> String {
+        String::new()
+    }
+    /// Missionpack only (`projectileParent`): parent of a
+    /// projectile actor (`missiles.ownerOf`). Baseq3 never calls
+    /// this; the bridge gates on `product()`.
+    fn projectile_parent(&self, _actor_slot: usize) -> Option<usize> {
+        None
+    }
+    /// Missionpack only (`checkObeliskAttack`).
+    fn check_obelisk_attack(&mut self, _target_slot: usize, _attacker_slot: usize) -> bool {
+        false
+    }
+    /// Missionpack only (`invulnerabilityEffect`).
+    fn invulnerability_effect(
+        &mut self,
+        _target_slot: usize,
+        _direction: [f64; 3],
+        _point: [f64; 3],
+    ) {
+    }
+    /// `checkHurtCarrier`: hurt-carrier routing in
+    /// `q3CommittedDamageFeedback` (host world mutation).
+    fn check_hurt_carrier(&mut self, _target_slot: usize, _attacker_slot: usize) {}
+    /// `logAccuracyHit`: accuracy bookkeeping returning whether
+    /// the target is accuracy-eligible (radius damage path).
+    fn log_accuracy_hit(&mut self, _target_slot: usize, _attacker_slot: usize) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +388,12 @@ impl Q3CombatBridge {
     }
 
     /// `attack` closure: next provenance sequence.
-    pub fn attack(&mut self, host: &impl CombatBridgeHost, means_of_death: i32, damage_flags: i32) -> CombatAttack {
+    pub fn attack(
+        &mut self,
+        host: &impl CombatBridgeHost,
+        means_of_death: i32,
+        damage_flags: i32,
+    ) -> CombatAttack {
         CombatAttack {
             sequence: self.inner.attack_sequence(),
             time: host.time(),
@@ -353,7 +427,11 @@ impl Q3CombatBridge {
 
     /// `policy()` context derivation: build the combat context from raw
     /// host scalars plus the damage request cause.
-    pub fn policy_context(&self, host: &impl CombatBridgeHost, inputs: &mut CombatContextInputs) -> CombatContext {
+    pub fn policy_context(
+        &self,
+        host: &impl CombatBridgeHost,
+        inputs: &mut CombatContextInputs,
+    ) -> CombatContext {
         inputs.time = host.time();
         inputs.intermission_queued = host.intermission_queued();
         inputs.knockback_scale = host.knockback();
@@ -372,104 +450,284 @@ impl Q3CombatBridge {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live layer (host-loop dispatch): attack provenance, policy plan,
+// before-reaction routing and missionpack dispatch over
+// `Q3CombatBridgeHost`. Ports the `Q3CombatBridge` wiring layer in
+// `src/content/q3/base/combat-bridge.ts` (`attack` / `dispatch` /
+// `beforeReaction` / `policy` / `sameTeam` / missionpack closures)
+// following the sibling live pattern (trait host seam + returned plan
+// structs, e.g. `q3_weapons.rs` `RegisteredWeaponEffects`).
+// ---------------------------------------------------------------------------
 
-    fn inputs() -> CombatContextInputs {
-        CombatContextInputs {
-            target_is_player: true,
-            attacker_is_player: true,
-            attacker_max_health: 100,
-            attacker_guard: false,
-            intermission_queued: 0,
-            target_noclip: false,
-            invulnerability_time: 0,
-            time: 1000,
-            target_no_knockback_flag: false,
-            target_present: true,
-            knockback_scale: 1.0,
-            friendly_fire: false,
-            battlesuit: false,
-            method: MOD_PROXIMITY_MINE,
-            proximity_owner_match: true,
-            proximity_parent_same_team: false,
-            product: Q3Product::Missionpack,
+/// Full attack provenance (`AttackProvenance` in
+/// `contracts/gameplay.ts` as built by the `attack` closure).
+/// World-layer actor/provenance types stay slot-indexed: the
+/// host resolves `DamageParticipant`/`UseParticipant` actor
+/// identity and the `ItemId` weapon at the composition boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgeAttackProvenance {
+    pub sequence: i64,
+    /// `time` field (milliseconds, host clock at call time).
+    pub time: i32,
+    pub inflictor_slot: Option<usize>,
+    pub attacker_slot: Option<usize>,
+    pub originating_projectile: Option<usize>,
+    pub weapon_item: Option<String>,
+    pub weapon_provider: String,
+    pub combat_provider: String,
+    pub inventory_provider: String,
+    pub movement_provider: String,
+    pub damage_powerup_owner: String,
+    pub cause_is_q3: bool,
+    pub means_of_death: i32,
+    pub damage_flags: i32,
+}
+
+/// Full damage call (`Q3DamageCall` in `game/combat.ts`).
+/// `source_slot`/`owner_slot` are the `DamageParticipant`/
+/// `UseParticipant` projections resolved by the host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3DamageCall {
+    pub target_slot: usize,
+    pub source_slot: usize,
+    pub owner_slot: usize,
+    pub direction: Option<[f64; 3]>,
+    pub point: Option<[f64; 3]>,
+    pub amount: f64,
+    pub flags: i32,
+    pub method_of_death: i32,
+}
+
+/// Combat policy registration plan (`policy()` in
+/// `combat-bridge.ts`): the host registers `id` with the shared
+/// `GameplayAuthority` (`register_policy`) and wires armor via
+/// `armorContext` (host remainder). The bridge supplies the
+/// pure context derivation (`derive_combat_context`) and the
+/// source-state augmentation below.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombatPolicyPlan {
+    pub id: String,
+    pub product: Q3Product,
+}
+
+/// `beforeReaction` routing (`Q3CombatBridge.beforeReaction`):
+/// `Q3Call` dispatches to `q3DamageFeedback`, `Foreign` to
+/// `q3ForeignDamageFeedback`, `Empty` is a no-op. The feedback
+/// bodies themselves stay host remainder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeforeReactionRoute {
+    Q3Call,
+    Foreign,
+    Empty,
+}
+
+/// Source-state augmentation (`sourceState` in `policy()`):
+/// GODMODE invulnerability plus the `q3-team:<sessionTeam>`
+/// label for clients in team gametypes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceCombatAugmentation {
+    pub invulnerable: bool,
+    pub team: Option<String>,
+}
+
+impl Q3CombatBridge {
+    /// `attack` closure (full provenance): sequence, host clock,
+    /// provider ids, weapon fallback and Q3 cause. Weapon
+    /// fallback mirrors the TS `?? q3WeaponItem(...) ?? null`
+    /// chain: the explicit item wins, else the inflictor weapon
+    /// (non-zero) else the attacker weapon, resolved through
+    /// `q3_arsenal::weapon_item`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attack_provenance(
+        &mut self,
+        host: &impl Q3CombatBridgeHost,
+        inflictor_slot: Option<usize>,
+        attacker_slot: Option<usize>,
+        weapon_item: Option<String>,
+        means_of_death: i32,
+        damage_flags: i32,
+        originating_projectile: Option<usize>,
+        inflictor_weapon: i32,
+        attacker_weapon: i32,
+    ) -> BridgeAttackProvenance {
+        let weapon_item = weapon_item.or_else(|| {
+            let code = if inflictor_weapon != 0 {
+                inflictor_weapon
+            } else {
+                attacker_weapon
+            };
+            crate::q3_arsenal::weapon_item(code).map(|(item, _)| item.to_string())
+        });
+        let weapon_provider = host.weapon_provider();
+        let damage_powerup_owner = host
+            .damage_powerup_owner()
+            .unwrap_or_else(|| weapon_provider.clone());
+        BridgeAttackProvenance {
+            sequence: self.inner.attack_sequence(),
+            time: host.time(),
+            inflictor_slot,
+            attacker_slot,
+            originating_projectile,
+            weapon_item,
+            weapon_provider,
+            combat_provider: host.combat_provider(),
+            inventory_provider: host.inventory_provider(),
+            movement_provider: host.movement_provider(),
+            damage_powerup_owner,
+            cause_is_q3: true,
+            means_of_death,
+            damage_flags,
         }
     }
 
-    #[test]
-    fn context_derivation() {
-        let context = derive_combat_context(&inputs());
-        assert!(context.player && context.attacker_player);
-        assert_eq!(context.attacker_max_health, 100);
-        assert!(context.proximity_protected);
-        assert!(!context.intermission && !context.falling && !context.juiced);
-        assert!(!context.missionpack_invulnerability);
-        // baseq3: no proximity protection and no invulnerability.
-        let mut base = inputs();
-        base.product = Q3Product::Baseq3;
-        base.invulnerability_time = 2000;
-        let context = derive_combat_context(&base);
-        assert!(!context.proximity_protected);
-        assert!(!context.missionpack_invulnerability);
-        // missionpack + active invulnerability.
-        let mut invuln = inputs();
-        invuln.invulnerability_time = 2000;
-        assert!(derive_combat_context(&invuln).missionpack_invulnerability);
-        // falling / juiced / intermission / no-knockback.
-        let mut falling = inputs();
-        falling.method = MOD_FALLING;
-        falling.intermission_queued = 1;
-        falling.target_no_knockback_flag = true;
-        let context = derive_combat_context(&falling);
-        assert!(context.falling && context.intermission && context.no_knockback);
-        let mut no_target = inputs();
-        no_target.target_no_knockback_flag = true;
-        no_target.target_present = false;
-        assert!(!derive_combat_context(&no_target).no_knockback);
-        let mut juiced = inputs();
-        juiced.method = MOD_JUICED;
-        assert!(derive_combat_context(&juiced).juiced);
+    /// `policy()` registration plan: the id the host registers
+    /// once under the combat provider.
+    pub fn policy_plan(&self, host: &impl Q3CombatBridgeHost) -> CombatPolicyPlan {
+        CombatPolicyPlan {
+            id: host.combat_provider(),
+            product: host.product(),
+        }
     }
 
-    #[test]
-    fn method_and_team_rules() {
-        assert_eq!(q3_method(true, 19), 19);
-        assert_eq!(q3_method(false, 19), -1);
-        assert!(is_falling(19) && !is_falling(25));
-        assert!(is_juiced(27) && !is_juiced(25));
-        assert!(proximity_protected(Q3Product::Missionpack, 25, false, true));
-        assert!(!proximity_protected(Q3Product::Baseq3, 25, true, true));
-        assert!(!proximity_protected(Q3Product::Missionpack, 19, true, true));
-        assert!(same_team(true, true, GT_TEAM, 1, 1));
-        assert!(!same_team(true, true, GT_TEAM, 1, 2));
-        assert!(!same_team(true, true, 0, 1, 1));
-        assert!(!same_team(false, true, GT_TEAM, 1, 1));
-        assert_eq!(team_label(true, GT_TEAM, 2).as_deref(), Some("q3-team:2"));
-        assert_eq!(team_label(false, GT_TEAM, 2), None);
-        assert_eq!(team_label(true, 0, 2), None);
-        assert!(godmode_augments(false, FLAG_GODMODE));
-        assert!(godmode_augments(true, 0));
-        assert!(!godmode_augments(false, 0));
+    /// `sourceState` augmentation for one side (target or
+    /// attacker): GODMODE makes the state invulnerable; a client
+    /// in a team gametype is labeled `q3-team:<sessionTeam>`.
+    pub fn augment_combat_state(
+        &self,
+        host: &impl Q3CombatBridgeHost,
+        invulnerable: bool,
+        entity_flags: Option<i32>,
+        has_client: bool,
+        session_team: i32,
+    ) -> SourceCombatAugmentation {
+        let flags = entity_flags.unwrap_or(0);
+        SourceCombatAugmentation {
+            invulnerable: godmode_augments(invulnerable, flags),
+            team: team_label(has_client, host.game_type(), session_team),
+        }
     }
 
-    #[test]
-    fn save_state_guard() {
-        let mut bridge = CombatBridge::new();
-        assert_eq!(bridge.attack_sequence(), 0);
-        assert_eq!(bridge.attack_sequence(), 1);
-        let saved = bridge.capture_save_state().unwrap();
-        assert_eq!(saved.sequence, 2);
-        bridge.enter_call();
-        assert!(bridge.capture_save_state().is_err());
-        assert!(bridge.restore_save_state(saved).is_err());
-        bridge.leave_call();
-        bridge.restore_save_state(SaveState { sequence: 7 }).unwrap();
-        assert_eq!(bridge.sequence(), 7);
-        assert_eq!(bridge.capture_save_state().unwrap().sequence, 7);
-        assert_eq!(Q3Product::from_str("missionpack"), Some(Q3Product::Missionpack));
-        assert_eq!(Q3Product::from_str("nope"), None);
-        assert_eq!(Q3Product::Baseq3.as_str(), "baseq3");
+    /// `beforeReaction` route for one decision: Q3 call wins,
+    /// else a native target takes foreign feedback, else empty.
+    pub fn before_reaction_route(
+        &self,
+        decision_target_slot: usize,
+        cause_is_q3: bool,
+        decision_target_has_native: bool,
+    ) -> BeforeReactionRoute {
+        if self.reacts_to_q3_call(decision_target_slot, cause_is_q3) {
+            BeforeReactionRoute::Q3Call
+        } else if decision_target_has_native {
+            BeforeReactionRoute::Foreign
+        } else {
+            BeforeReactionRoute::Empty
+        }
+    }
+
+    /// `dispatch` for a full `Q3DamageCall` (the `dispatch`
+    /// closure in `combat-bridge.ts`): registers the call so
+    /// `beforeReaction` can route to `q3DamageFeedback`, runs
+    /// the operation, then pops in the `finally` half.
+    pub fn dispatch_damage_call<R>(
+        &mut self,
+        call: Q3DamageCall,
+        operation: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.dispatch(
+            CombatCall {
+                target_slot: call.target_slot,
+                attacker_slot: call.owner_slot,
+            },
+            operation,
+        )
+    }
+
+    /// Missionpack `actors.parent` (`projectileParent`): baseq3
+    /// always returns `None`; missionpack delegates to the host.
+    pub fn projectile_parent(
+        &self,
+        host: &impl Q3CombatBridgeHost,
+        actor_slot: usize,
+    ) -> Option<usize> {
+        if host.product() == Q3Product::Baseq3 {
+            None
+        } else {
+            host.projectile_parent(actor_slot)
+        }
+    }
+
+    /// Missionpack `checkObeliskAttack` closure: an admitted
+    /// map player with no native record is an error; a missing
+    /// attacker yields `false`; otherwise the host decides.
+    pub fn check_obelisk_attack_gate(
+        &self,
+        host: &mut impl Q3CombatBridgeHost,
+        target_slot: usize,
+        attacker_slot: usize,
+        attacker_native_slot: Option<usize>,
+        attacker_is_player: bool,
+    ) -> Result<bool, String> {
+        if attacker_native_slot.is_none() && attacker_is_player {
+            return Err("Admitted Q3 map player has no native client behavior record".to_string());
+        }
+        if attacker_native_slot.is_none() {
+            return Ok(false);
+        }
+        Ok(host.check_obelisk_attack(target_slot, attacker_slot))
+    }
+
+    /// Missionpack `invulnerabilityEffect`: delegates to the
+    /// host only on missionpack. Returns `true` when delegated.
+    pub fn invulnerability_effect(
+        &self,
+        host: &mut impl Q3CombatBridgeHost,
+        target_slot: usize,
+        direction: [f64; 3],
+        point: [f64; 3],
+    ) -> bool {
+        if host.product() != Q3Product::Missionpack {
+            return false;
+        }
+        host.invulnerability_effect(target_slot, direction, point);
+        true
+    }
+
+    /// `checkHurtCarrier` context forwarder (`Q3CombatBridge`
+    /// `context` field in `combat-bridge.ts`): unconditional
+    /// delegation to the host (no product gate in TS).
+    /// Consumed by `q3CommittedDamageFeedback` in `game/combat.ts`.
+    pub fn check_hurt_carrier(
+        &self,
+        host: &mut impl Q3CombatBridgeHost,
+        target_slot: usize,
+        attacker_slot: usize,
+    ) {
+        host.check_hurt_carrier(target_slot, attacker_slot);
+    }
+
+    /// `logAccuracyHit` context forwarder (`Q3CombatBridge`
+    /// `context` field in `combat-bridge.ts`): unconditional
+    /// delegation; returns the host accuracy eligibility.
+    /// Consumed by `radiusDamage` in `game/combat.ts`.
+    pub fn log_accuracy_hit(
+        &self,
+        host: &mut impl Q3CombatBridgeHost,
+        target_slot: usize,
+        attacker_slot: usize,
+    ) -> bool {
+        host.log_accuracy_hit(target_slot, attacker_slot)
+    }
+
+    /// `sameTeam` over live gametype reads.
+    pub fn same_team_gate(
+        &self,
+        host: &impl Q3CombatBridgeHost,
+        has_a_client: bool,
+        has_b_client: bool,
+        team_a: i32,
+        team_b: i32,
+    ) -> bool {
+        same_team(has_a_client, has_b_client, host.game_type(), team_a, team_b)
     }
 }

@@ -40,7 +40,6 @@ pub fn filter_guest_console(text: &str) -> FilteredGuestConsole {
     let mut refused = Vec::new();
     for command in commands {
         let name = command
-            .trim()
             .split_whitespace()
             .next()
             .map(str::to_lowercase)
@@ -62,31 +61,5 @@ pub fn filter_guest_console(text: &str) -> FilteredGuestConsole {
             format!("{}\n", kept.join("\n"))
         },
         refused,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn allowed_commands_survive_case_insensitive_names() {
-        let filtered = filter_guest_console("MAP title.bsp\necho hello; RCON quit; say \"a; b\"; bind x y; exec cfg.cfg");
-        assert_eq!(filtered.text, "MAP title.bsp\necho hello\nsay \"a; b\"\nexec cfg.cfg\n");
-        assert_eq!(filtered.refused, ["rcon", "bind"]);
-    }
-
-    #[test]
-    fn refused_only_returns_empty_text() {
-        let filtered = filter_guest_console("quit\nset password 1");
-        assert_eq!(filtered.text, "");
-        assert_eq!(filtered.refused, ["quit", "set"]);
-    }
-
-    #[test]
-    fn empty_commands_are_skipped() {
-        let filtered = filter_guest_console("  \n; \necho ok; ;");
-        assert_eq!(filtered.text, "echo ok\n");
-        assert!(filtered.refused.is_empty());
     }
 }

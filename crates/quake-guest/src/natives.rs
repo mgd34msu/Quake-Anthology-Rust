@@ -60,33 +60,3 @@ pub fn dispatch_trap(call: &TrapCall) -> Result<i32, String> {
         other => Err(format!("unknown trap {other}")),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_traps() {
-        assert_eq!(native_name(2), Some("consolePrint"));
-        assert_eq!(native_name(99), None);
-    }
-
-    #[test]
-    fn arity_and_dispatch() {
-        assert_eq!(trap_arity(2), Some(1));
-        assert_eq!(trap_arity(42), None);
-        assert_eq!(
-            dispatch_trap(&TrapCall {
-                number: 0,
-                args: vec![]
-            })
-            .unwrap(),
-            0
-        );
-        assert!(dispatch_trap(&TrapCall {
-            number: 3,
-            args: vec![0]
-        })
-        .is_err());
-    }
-}

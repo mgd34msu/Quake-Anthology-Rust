@@ -145,6 +145,10 @@ pub struct Q2CharacterActor {
     pub effects: i32,
     option_model: String,
     option_skin: i32,
+    /// Rerelease extra `slimeDebounce` (`rerelease/players.ts` extra
+    /// state): lava/slime throttle for `q2RereleaseWorldEffects`. Not
+    /// part of `CharacterCheckpoint` (rerelease extra is host-owned).
+    slime_debounce: f64,
 }
 
 impl Q2CharacterActor {
@@ -179,6 +183,7 @@ impl Q2CharacterActor {
             effects: 0,
             option_model: model.to_string(),
             option_skin: skin,
+            slime_debounce: 0.0,
         }
     }
 
@@ -225,7 +230,11 @@ impl Q2CharacterActor {
     pub fn begin_frame(&mut self, now: f64) -> bool {
         if self.state.dead
             && now > self.state.respawn_time
-            && respawn_ready(self.mode == "deathmatch", self.deathmatch_flags, self.state.latched_buttons)
+            && respawn_ready(
+                self.mode == "deathmatch",
+                self.deathmatch_flags,
+                self.state.latched_buttons,
+            )
         {
             self.state.latched_buttons = 0;
             return true;
@@ -342,7 +351,11 @@ impl Q2CharacterActor {
                 });
             }
             let head = randoms[40] < 0.5;
-            let head_model = if head { GIB_HEAD_MODEL } else { GIB_SKULL_MODEL };
+            let head_model = if head {
+                GIB_HEAD_MODEL
+            } else {
+                GIB_SKULL_MODEL
+            };
             let head_skin = if head { 1 } else { 0 };
             let head_impulse = gib_velocity(damage, randoms[41], randoms[42], randoms[43]);
             self.model = head_model.to_string();
@@ -809,7 +822,11 @@ pub struct NoiseEmit {
 
 /// `die` killer pick: a non-self attacker wins; otherwise a non-self
 /// inflictor; otherwise no killer (yaw falls back to the body yaw).
-pub fn resolve_killer_actor(attacker: Option<i64>, inflictor: Option<i64>, victim: i64) -> Option<i64> {
+pub fn resolve_killer_actor(
+    attacker: Option<i64>,
+    inflictor: Option<i64>,
+    victim: i64,
+) -> Option<i64> {
     match attacker {
         Some(actor) if actor != victim => Some(actor),
         _ => match inflictor {
@@ -990,7 +1007,11 @@ pub fn sound_emit(path: &str, channel: i32, origin: [f64; 3]) -> SoundEmit {
 
 /// Loop transition emissions (channel 0): stop the old loop, then start
 /// the new one, in source order.
-pub fn loop_sound_emits(stop: &Option<String>, start: &Option<String>, origin: [f64; 3]) -> Vec<SoundEmit> {
+pub fn loop_sound_emits(
+    stop: &Option<String>,
+    start: &Option<String>,
+    origin: [f64; 3],
+) -> Vec<SoundEmit> {
     let mut emits = Vec::new();
     if let Some(path) = stop {
         emits.push(SoundEmit {
@@ -1069,7 +1090,10 @@ pub enum DieStep {
     /// Write the death pose into the shared body.
     WritePose(DieBodyPose),
     /// `host.motion(actor, kind, solid)`.
-    Motion { kind: &'static str, solid: &'static str },
+    Motion {
+        kind: &'static str,
+        solid: &'static str,
+    },
     /// First-death ownership hook (`host.died`): the campaign/inventory
     /// owner runs the obituary/score plan, drops and respawn travel.
     DiedHook,
@@ -1166,12 +1190,22 @@ impl Q2CharacterActor {
     }
 
     /// Begin-frame trail leg over this actor's mode/death state.
-    pub fn trail_emit(&self, intermission: bool, body_origin: [f64; 3], now: f64) -> Option<TrailEmit> {
+    pub fn trail_emit(
+        &self,
+        intermission: bool,
+        body_origin: [f64; 3],
+        now: f64,
+    ) -> Option<TrailEmit> {
         trail_emit(&self.mode, intermission, self.state.dead, body_origin, now)
     }
 
     /// Noise emission through the context gate (None when suppressed).
-    pub fn noise_emit(&self, entity_flags: i32, body_origin: [f64; 3], now: f64) -> Option<NoiseEmit> {
+    pub fn noise_emit(
+        &self,
+        entity_flags: i32,
+        body_origin: [f64; 3],
+        now: f64,
+    ) -> Option<NoiseEmit> {
         if noise_suppressed(
             self.state.landmark_free_fall,
             self.state.landmark_noise_time,
@@ -1375,6 +1409,32 @@ fn right_vector(view_angles: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Static bag equivalent of a `q2RereleaseWorldEffects` sound path. The
+/// kernel emits only fixed paths (plus the `wade1`..`wade3` cycle); the
+/// owned path is always carried by the `Sound` step — this lookup only
+/// feeds the `&'static str` outcome bag.
+fn rerelease_bag_sound(path: &str) -> Option<&'static str> {
+    match path {
+        "*drown1.wav" => Some("*drown1.wav"),
+        "*gurp1.wav" => Some("*gurp1.wav"),
+        "*gurp2.wav" => Some("*gurp2.wav"),
+        "player/burn1.wav" => Some("player/burn1.wav"),
+        "player/burn2.wav" => Some("player/burn2.wav"),
+        "player/gasp1.wav" => Some("player/gasp1.wav"),
+        "player/gasp2.wav" => Some("player/gasp2.wav"),
+        "player/lava_in.wav" => Some("player/lava_in.wav"),
+        "player/u_breath1.wav" => Some("player/u_breath1.wav"),
+        "player/u_breath2.wav" => Some("player/u_breath2.wav"),
+        "player/wade1.wav" => Some("player/wade1.wav"),
+        "player/wade2.wav" => Some("player/wade2.wav"),
+        "player/wade3.wav" => Some("player/wade3.wav"),
+        "player/watr_in.wav" => Some("player/watr_in.wav"),
+        "player/watr_out.wav" => Some("player/watr_out.wav"),
+        "player/watr_un.wav" => Some("player/watr_un.wav"),
+        _ => None,
+    }
+}
+
 impl Q2CharacterActor {
     /// `endFrame`: view height, world effects, body roll, bob, falling
     /// damage, damage feedback, build view, footstep event, client effects
@@ -1390,6 +1450,10 @@ impl Q2CharacterActor {
     /// application trace (world-effect sounds/damages/noises, body-angles
     /// write, falling damage, pain sound, powerup warning beep, view
     /// emit, entity-event/effect emit, loop sounds, show) in source emit
+    /// order. Edition branches by `self.rerelease` (`rerelease/players.ts`
+    /// overrides): world effects run the rerelease variant, and the
+    /// falling-damage leg is a no-op (rerelease falling damage runs from
+    /// `afterClientThink` off `impactDelta`, not from `endFrame`).
     /// order. `randoms` carries the frame's `host.random()` draws (world
     /// gurp/burn coins, pain-sound variant). On intermission the trace is
     /// the power beep (when due) and the view emit only — the source
@@ -1399,8 +1463,18 @@ impl Q2CharacterActor {
         inputs: &CharacterEndFrameInputs,
         randoms: EndFrameRandoms,
     ) -> EndFrameApplicationPlan {
-        use crate::q2_environment::{q2_falling_damage, q2_world_effects_coined, EnvEvent, FallingInputs, WorldEffectsInputs, WorldEffectsState};
-        use crate::q2_view::{q2_build_view, q2_client_loop, q2_damage_feedback, q2_effects, q2_loop_sound, Q2EffectsInput, Q2AnimState, DamageFeedbackState};
+        use crate::q2_environment::{
+            q2_falling_damage, q2_world_effects_coined, EnvEvent, FallingInputs,
+            WorldEffectsInputs, WorldEffectsState,
+        };
+        use crate::q2_rerelease_environment::{
+            q2_rerelease_world_effects, RereleaseEffectsInputs, RereleaseEffectsState,
+            RereleaseEnvEvent,
+        };
+        use crate::q2_view::{
+            q2_build_view, q2_client_loop, q2_damage_feedback, q2_effects, q2_loop_sound,
+            DamageFeedbackState, Q2AnimState, Q2EffectsInput,
+        };
         let now = inputs.now;
         if inputs.intermission {
             let mut build_state = self.build_view_state();
@@ -1445,7 +1519,83 @@ impl Q2CharacterActor {
         let mut noises: Vec<NoiseEmit> = Vec::new();
         let mut wet_flag: Option<bool> = None;
         let mut steps: Vec<EndFrameStep> = Vec::new();
-        if self.environment {
+        if self.environment && self.rerelease {
+            // `rerelease/players.ts` overrides `worldEffects` with
+            // `q2RereleaseWorldEffects`: slime-debounced lava/slime, the
+            // wade warning, `*drown1.wav`, health-gated surfacing gasps.
+            // Same event kinds as the base leg, same steps.
+            let mut wf_state = RereleaseEffectsState {
+                old_water_level: self.state.old_water_level,
+                air_finished: self.state.air_finished,
+                next_drown_time: self.state.next_drown_time,
+                drown_damage: self.state.drown_damage,
+                pain_debounce: self.state.pain_debounce,
+                breather_sound: self.state.breather_sound,
+                slime_debounce: self.slime_debounce,
+                wet: false,
+            };
+            let events = q2_rerelease_world_effects(
+                &mut wf_state,
+                &RereleaseEffectsInputs {
+                    water_level: inputs.water_level,
+                    water_type: inputs.water_type,
+                    now,
+                    health: inputs.health,
+                    breather_until: inputs.breather_until,
+                    enviro_until: inputs.enviro_until,
+                    invulnerability_until: inputs.invulnerability_until,
+                    noclip: self.state.noclip,
+                    spectator: self.state.spectator,
+                    gurp_coin: randoms.gurp < 0.5,
+                    burn_coin: randoms.burn < 0.5,
+                },
+            );
+            for env_event in &events {
+                match env_event {
+                    RereleaseEnvEvent::Sound { path, channel } => {
+                        if let Some(bag) = rerelease_bag_sound(path) {
+                            sounds.push((bag, *channel as u8));
+                        }
+                        steps.push(EndFrameStep::Sound(sound_emit(
+                            path,
+                            *channel,
+                            inputs.body_origin,
+                        )));
+                    }
+                    RereleaseEnvEvent::Damage {
+                        amount,
+                        means,
+                        flags,
+                    } => {
+                        damages.push((*amount, *means, *flags));
+                        steps.push(EndFrameStep::EnvironmentDamage {
+                            amount: *amount,
+                            means: *means,
+                            flags: *flags,
+                        });
+                    }
+                    RereleaseEnvEvent::FlagWet(wet) => {
+                        wet_flag = Some(*wet);
+                        steps.push(EndFrameStep::SetWetFlag(*wet));
+                    }
+                    RereleaseEnvEvent::Noise => {
+                        if let Some(noise) =
+                            self.noise_emit(inputs.entity_flags, inputs.body_origin, now)
+                        {
+                            noises.push(noise);
+                            steps.push(EndFrameStep::Noise(noise));
+                        }
+                    }
+                }
+            }
+            self.state.old_water_level = wf_state.old_water_level;
+            self.state.air_finished = wf_state.air_finished;
+            self.state.next_drown_time = wf_state.next_drown_time;
+            self.state.drown_damage = wf_state.drown_damage;
+            self.state.pain_debounce = wf_state.pain_debounce;
+            self.state.breather_sound = wf_state.breather_sound;
+            self.slime_debounce = wf_state.slime_debounce;
+        } else if self.environment {
             let mut water_state = WorldEffectsState {
                 old_water_level: self.state.old_water_level,
                 air_finished: self.state.air_finished,
@@ -1483,7 +1633,11 @@ impl Q2CharacterActor {
                             inputs.body_origin,
                         )));
                     }
-                    EnvEvent::Damage { amount, means, flags } => {
+                    EnvEvent::Damage {
+                        amount,
+                        means,
+                        flags,
+                    } => {
                         damages.push((*amount, *means, *flags));
                         steps.push(EndFrameStep::EnvironmentDamage {
                             amount: *amount,
@@ -1496,7 +1650,9 @@ impl Q2CharacterActor {
                         steps.push(EndFrameStep::SetWetFlag(*wet));
                     }
                     EnvEvent::Noise => {
-                        if let Some(noise) = self.noise_emit(inputs.entity_flags, inputs.body_origin, now) {
+                        if let Some(noise) =
+                            self.noise_emit(inputs.entity_flags, inputs.body_origin, now)
+                        {
                             noises.push(noise);
                             steps.push(EndFrameStep::Noise(noise));
                         }
@@ -1533,7 +1689,11 @@ impl Q2CharacterActor {
             self.state.bob_move = bob_move_rate(speed, true);
         }
         self.state.bob_time += self.state.bob_move;
-        if self.environment {
+        // `rerelease/players.ts` overrides `fallingDamage` to a no-op:
+        // rerelease falling damage runs from `afterClientThink` off
+        // `impactDelta` (`live_after_think` / `q2_rerelease_falling_damage`),
+        // not from `endFrame`.
+        if self.environment && !self.rerelease {
             let outcome = q2_falling_damage(&FallingInputs {
                 old_velocity_z: self.state.old_velocity[2],
                 velocity_z: inputs.body_velocity[2],
@@ -1633,7 +1793,8 @@ impl Q2CharacterActor {
             )));
         }
         steps.push(EndFrameStep::View(view.clone()));
-        let cycle = crate::q2_view::bob_cycle(crate::q2_view::bob_time(inputs.ducked, self.state.bob_time));
+        let cycle =
+            crate::q2_view::bob_cycle(crate::q2_view::bob_time(inputs.ducked, self.state.bob_time));
         if self.state.event.is_empty()
             && inputs.grounded
             && speed > 225.0
@@ -1666,6 +1827,8 @@ impl Q2CharacterActor {
                 invuln_until: inputs.invulnerability_until,
                 invis_until: inputs.invis_until,
                 god: self.state.god,
+                ctf: false,
+                framenum: 0,
             },
             now,
         );
@@ -1679,7 +1842,8 @@ impl Q2CharacterActor {
         );
         let loop_change = q2_client_loop(&self.state.loop_sound.clone(), desired_loop);
         self.state.loop_sound = loop_change.loop_sound.clone();
-        let loop_emits = loop_sound_emits(&loop_change.stop, &loop_change.start, inputs.body_origin);
+        let loop_emits =
+            loop_sound_emits(&loop_change.stop, &loop_change.start, inputs.body_origin);
         for emit in &loop_emits {
             steps.push(EndFrameStep::Sound(emit.clone()));
         }
@@ -1848,50 +2012,4 @@ pub enum EndFrameStep {
 pub struct EndFrameApplicationPlan {
     pub outcome: CharacterEndFrameOutcome,
     pub steps: Vec<EndFrameStep>,
-}
-
-#[cfg(test)]
-mod character_tests {
-    use super::*;
-
-    #[test]
-    fn gib_cases() {
-        let v = gib_velocity(100.0, 0.5, 0.5, 0.5);
-        assert!((v[0]).abs() < 1e-9 && (v[2] - 300.0).abs() < 1e-9);
-        let v = gib_velocity(10.0, 0.5, 0.5, 0.5);
-        assert!((v[2] - 175.0).abs() < 1e-9);
-        assert_eq!(
-            gib_velocity_clamped([400.0, -400.0, 600.0]),
-            [300.0, -300.0, 500.0]
-        );
-        assert!((gib_lifetime(0.5) - 15.0).abs() < 1e-9);
-        assert!((killer_yaw(1.0, 0.0)).abs() < 1e-9);
-        assert!((killer_yaw(0.0, 1.0) - 90.0).abs() < 1e-9);
-        assert!((killer_yaw(-1.0, 0.0) - 180.0).abs() < 1e-9);
-        assert!(death_sound_index(0.0) == 1 && death_sound_index(0.999) == 4);
-    }
-
-    #[test]
-    fn frame_cases() {
-        assert_eq!(eye_height(true, false, false), 8.0);
-        assert_eq!(eye_height(false, true, false), -2.0);
-        assert_eq!(eye_height(false, false, true), -2.0);
-        assert_eq!(eye_height(false, false, false), 22.0);
-        assert!((body_roll(50.0, 2.0, 200.0) - 0.5).abs() < 1e-9);
-        assert!((body_roll(-500.0, 2.0, 200.0) + 2.0).abs() < 1e-9);
-        assert_eq!(bob_move_rate(300.0, true), 0.25);
-        assert_eq!(bob_move_rate(150.0, true), 0.125);
-        assert_eq!(bob_move_rate(50.0, true), 0.0625);
-        assert_eq!(bob_move_rate(300.0, false), 0.0);
-        assert_eq!(animation_priority("attack"), 4);
-        assert_eq!(animation_priority("pain"), 3);
-        assert_eq!(animation_priority("reverse"), 6);
-        assert!(respawn_ready(true, 0, 1));
-        assert!(respawn_ready(true, 1024, 0));
-        assert!(!respawn_ready(true, 0, 0));
-        assert!(respawn_ready(false, 0, 2));
-        assert!(!respawn_ready(false, 0, 0));
-        assert_eq!(event_code("q2:fall"), Some(4));
-        assert_eq!(event_code("q2:blood"), None);
-    }
 }

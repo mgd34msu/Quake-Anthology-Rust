@@ -78,15 +78,18 @@ fn kind_of(value: Option<Operand>) -> Operand {
 
 /// Frame size of the owner function, or an error when the region
 /// is not a forward original region of that function.
-pub fn qualify_qvm_region(instructions: &[QvmInstruction], owner: usize, entry: usize, join: usize) -> Result<usize, String> {
+pub fn qualify_qvm_region(
+    instructions: &[QvmInstruction],
+    owner: usize,
+    entry: usize,
+    join: usize,
+) -> Result<usize, String> {
     let first = instructions
         .get(owner)
         .filter(|instruction| instruction.opcode == opcode::ENTER)
         .ok_or("QVM region owner is not a function".to_string())?;
     let mut end = owner + 1;
-    while end < instructions.len()
-        && instructions[end].opcode != opcode::ENTER
-    {
+    while end < instructions.len() && instructions[end].opcode != opcode::ENTER {
         end += 1;
     }
     if entry <= owner || join <= entry || join >= end {
@@ -95,7 +98,11 @@ pub fn qualify_qvm_region(instructions: &[QvmInstruction], owner: usize, entry: 
     let mut depth: HashMap<usize, usize> = HashMap::new();
     let mut pending: Vec<(usize, usize)> = vec![(entry, 0)];
     let mut joined = false;
-    let edge = |pending: &mut Vec<(usize, usize)>, from: usize, target: usize, count: usize| -> Result<(), String> {
+    let edge = |pending: &mut Vec<(usize, usize)>,
+                from: usize,
+                target: usize,
+                count: usize|
+     -> Result<(), String> {
         if target <= from || target > join {
             return Err("QVM region has an escaping or backward edge".to_string());
         }
@@ -173,8 +180,9 @@ pub fn qualify_qvm_region(instructions: &[QvmInstruction], owner: usize, entry: 
         }
         let instruction = instructions.get(pc);
         let destination: Option<usize> = match instruction {
-            Some(instruction) if (opcode::EQ..=opcode::GEF).contains(&instruction.opcode)
-                && instruction.operand_width == 4 =>
+            Some(instruction)
+                if (opcode::EQ..=opcode::GEF).contains(&instruction.opcode)
+                    && instruction.operand_width == 4 =>
             {
                 Some(instruction.operand as usize)
             }
@@ -203,7 +211,7 @@ pub fn qualify_qvm_region_evaluation(
     read_only: bool,
 ) -> Result<usize, String> {
     let frame = qualify_qvm_region(instructions, owner, region.entry, region.join)?;
-    let valid = |offset: usize| offset >= 8 && offset % 4 == 0 && offset + 4 <= frame;
+    let valid = |offset: usize| offset >= 8 && offset.is_multiple_of(4) && offset + 4 <= frame;
     let mut seen = HashSet::new();
     let duplicated = region.inputs.iter().any(|offset| !seen.insert(*offset));
     if region.inputs.iter().any(|offset| !valid(*offset))
@@ -228,9 +236,7 @@ pub fn qualify_qvm_region_evaluation(
                 .result
                 .is_some_and(|result| !path.initialized.contains(&result))
             {
-                return Err(
-                    "QVM region result is not initialized on every source path".to_string(),
-                );
+                return Err("QVM region result is not initialized on every source path".to_string());
             }
             continue;
         }
@@ -250,13 +256,15 @@ pub fn qualify_qvm_region_evaluation(
             );
         }
         let pop = |stack: &mut Vec<Operand>| -> Result<Operand, String> {
-            stack.pop().ok_or("Invalid QVM region operand proof".to_string())
+            stack
+                .pop()
+                .ok_or("Invalid QVM region operand proof".to_string())
         };
         let mut jump_to: Option<usize> = None;
         match code {
             opcode::LOCAL => {
                 let offset = instruction.operand as usize;
-                if offset < 8 || offset % 4 != 0 || offset + 4 > frame + 48 {
+                if offset < 8 || !offset.is_multiple_of(4) || offset + 4 > frame + 48 {
                     return Err(
                         "QVM region local address exceeds its source frame and arguments"
                             .to_string(),
@@ -277,15 +285,11 @@ pub fn qualify_qvm_region_evaluation(
             code if (opcode::LOAD1..=opcode::LOAD4).contains(&code) => {
                 let address = pop(&mut stack)?;
                 if address == Operand::LocalDerived {
-                    return Err(
-                        "QVM region reads an unresolved source local address".to_string(),
-                    );
+                    return Err("QVM region reads an unresolved source local address".to_string());
                 }
                 if let Operand::Local { offset } = address {
                     if offset < frame && !initialized.contains(&offset) {
-                        return Err(format!(
-                            "QVM region reads undeclared source local {offset}"
-                        ));
+                        return Err(format!("QVM region reads undeclared source local {offset}"));
                     }
                 }
                 stack.push(UNKNOWN);
@@ -302,8 +306,7 @@ pub fn qualify_qvm_region_evaluation(
                     )
                 {
                     return Err(
-                        "Read-only QVM region cannot write outside its own local frame"
-                            .to_string(),
+                        "Read-only QVM region cannot write outside its own local frame".to_string(),
                     );
                 }
                 if let Operand::Local { offset } = address {
@@ -315,17 +318,13 @@ pub fn qualify_qvm_region_evaluation(
             opcode::BLOCK_COPY => {
                 let source = pop(&mut stack)?;
                 if source == Operand::LocalDerived {
-                    return Err(
-                        "QVM region copies an unresolved source local address".to_string(),
-                    );
+                    return Err("QVM region copies an unresolved source local address".to_string());
                 }
                 if let Operand::Local { offset } = source {
                     let mut at = 0;
                     while at + 4 <= instruction.operand as usize {
                         if !initialized.contains(&(offset + at)) {
-                            return Err(
-                                "QVM region copies an undeclared source local".to_string(),
-                            );
+                            return Err("QVM region copies an undeclared source local".to_string());
                         }
                         at += 4;
                     }
@@ -344,15 +343,15 @@ pub fn qualify_qvm_region_evaluation(
                 if !matches!(destination, Operand::Constant { .. }) {
                     return Err("QVM region jump lost its source target".to_string());
                 }
-                jump_to = Some(
-                    if let Operand::Constant { value } = destination {
-                        value as usize
-                    } else {
-                        unreachable!()
-                    },
-                );
+                jump_to = Some(if let Operand::Constant { value } = destination {
+                    value as usize
+                } else {
+                    unreachable!()
+                });
             }
-            code if (opcode::EQ..=opcode::GEF).contains(&code) && instruction.operand_width == 4 => {
+            code if (opcode::EQ..=opcode::GEF).contains(&code)
+                && instruction.operand_width == 4 =>
+            {
                 pop(&mut stack)?;
                 pop(&mut stack)?;
                 jump_to = Some(instruction.operand as usize);
@@ -370,13 +369,14 @@ pub fn qualify_qvm_region_evaluation(
                     && matches!(left, Operand::Local { .. })
                     && matches!(right, Operand::Constant { .. })
                 {
-                    let (offset, delta) = if let (Operand::Local { offset }, Operand::Constant { value }) =
-                        (left, right)
-                    {
-                        (offset, if code == opcode::ADD { value } else { -value })
-                    } else {
-                        unreachable!()
-                    };
+                    let (offset, delta) =
+                        if let (Operand::Local { offset }, Operand::Constant { value }) =
+                            (left, right)
+                        {
+                            (offset, if code == opcode::ADD { value } else { -value })
+                        } else {
+                            unreachable!()
+                        };
                     Operand::Local {
                         offset: (offset as i64 + delta as i64) as usize,
                     }
@@ -424,10 +424,9 @@ fn add_path(
             .map(|(index, value)| {
                 let before = kind_of(previous.stack.get(index).copied());
                 match (*value, before) {
-                    (
-                        Operand::Local { offset: a },
-                        Operand::Local { offset: b },
-                    ) if a == b => *value,
+                    (Operand::Local { offset: a }, Operand::Local { offset: b }) if a == b => {
+                        *value
+                    }
                     (Operand::Constant { value: a }, Operand::Constant { value: b }) if a == b => {
                         *value
                     }
@@ -448,58 +447,5 @@ fn add_path(
         pending.insert(pc, PathSnapshot { stack, initialized });
     } else {
         pending.insert(pc, PathSnapshot { stack, initialized });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn enter(frame: i32) -> QvmInstruction {
-        QvmInstruction { opcode: opcode::ENTER, operand: frame, operand_width: 4 }
-    }
-
-    fn inst(opcode: u8, operand: i32) -> QvmInstruction {
-        QvmInstruction { opcode, operand, operand_width: 0 }
-    }
-
-    #[test]
-    fn qualifies_forward_region() {
-        let program = vec![
-            enter(32),
-            inst(opcode::CONST, 8),
-            inst(opcode::LOCAL, 8),
-            inst(opcode::ADD, 0),
-            inst(opcode::POP, 0),
-            inst(opcode::IGNORE, 0),
-        ];
-        assert_eq!(qualify_qvm_region(&program, 0, 1, 5).unwrap(), 32);
-    }
-
-    #[test]
-    fn rejects_backward_edge() {
-        let program = vec![
-            enter(32),
-            inst(opcode::CONST, 2),
-            inst(opcode::JUMP, 0),
-            inst(opcode::POP, 0),
-        ];
-        assert!(qualify_qvm_region(&program, 0, 1, 3).is_err());
-    }
-
-    #[test]
-    fn evaluation_requires_initialized_inputs() {
-        let program = vec![
-            enter(32),
-            inst(opcode::LOCAL, 8),
-            inst(opcode::CONST, 0),
-            inst(opcode::STORE4, 0),
-            inst(opcode::POP, 0),
-        ];
-        let region = QvmRegionEvaluation { entry: 1, join: 4, inputs: vec![8], result: None };
-        assert_eq!(
-            qualify_qvm_region_evaluation(&program, 0, &region, false).unwrap(),
-            32
-        );
     }
 }

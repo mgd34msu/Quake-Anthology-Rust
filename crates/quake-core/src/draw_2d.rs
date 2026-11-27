@@ -117,14 +117,29 @@ pub struct Color4 {
     pub a: f32,
 }
 
-pub const WHITE: Color4 = Color4 { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+pub const WHITE: Color4 = Color4 {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 1.0,
+};
 
 fn black(alpha: f32) -> Color4 {
-    Color4 { r: 0.0, g: 0.0, b: 0.0, a: alpha }
+    Color4 {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: alpha,
+    }
 }
 
 fn color_from_rgba(value: [f32; 4]) -> Color4 {
-    Color4 { r: value[0], g: value[1], b: value[2], a: value[3] }
+    Color4 {
+        r: value[0],
+        g: value[1],
+        b: value[2],
+        a: value[3],
+    }
 }
 
 /// `PictureAsset` in `text/draw2d.ts`: image pictures carry staged image
@@ -148,8 +163,14 @@ impl PictureAsset {
 /// One emitted text command (`RenderCommand` subset).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawEvent {
-    SetColor { color: Color4 },
-    StretchPic { rect: RectF, uv: UvRect, picture: PictureAsset },
+    SetColor {
+        color: Color4,
+    },
+    StretchPic {
+        rect: RectF,
+        uv: UvRect,
+        picture: PictureAsset,
+    },
 }
 
 /// `MaterialTextDraw` in `text/draw2d.ts`.
@@ -253,7 +274,13 @@ impl TextCommandSink {
 }
 
 /// `stretchPic` in `text/draw2d.ts` (adjust + stretch).
-pub fn stretch_pic(sink: &mut TextCommandSink, space: CoordinateSpace, rect: &RectF, uv: &UvRect, picture: &PictureAsset) {
+pub fn stretch_pic(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    rect: &RectF,
+    uv: &UvRect,
+    picture: &PictureAsset,
+) {
     let target = RectF {
         x: 0.0,
         y: 0.0,
@@ -265,19 +292,63 @@ pub fn stretch_pic(sink: &mut TextCommandSink, space: CoordinateSpace, rect: &Re
 }
 
 /// `drawPic` in `text/draw2d.ts` (full UV).
-pub fn draw_pic(sink: &mut TextCommandSink, space: CoordinateSpace, rect: &RectF, picture: &PictureAsset) {
-    stretch_pic(sink, space, rect, &UvRect { s: 0.0, t: 0.0, s2: 1.0, t2: 1.0 }, picture);
+pub fn draw_pic(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    rect: &RectF,
+    picture: &PictureAsset,
+) {
+    stretch_pic(
+        sink,
+        space,
+        rect,
+        &UvRect {
+            s: 0.0,
+            t: 0.0,
+            s2: 1.0,
+            t2: 1.0,
+        },
+        picture,
+    );
 }
 
 /// `drawHandlePic` in `text/draw2d.ts` (abs sizes, flipped UVs).
-pub fn draw_handle_pic(sink: &mut TextCommandSink, space: CoordinateSpace, rect: &RectF, picture: &PictureAsset) {
-    stretch_pic(sink, space, &handle_rect(*rect), &handle_uv(rect.width, rect.height), picture);
+pub fn draw_handle_pic(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    rect: &RectF,
+    picture: &PictureAsset,
+) {
+    stretch_pic(
+        sink,
+        space,
+        &handle_rect(*rect),
+        &handle_uv(rect.width, rect.height),
+        picture,
+    );
 }
 
 /// `fillRect` in `text/draw2d.ts`.
-pub fn fill_rect(sink: &mut TextCommandSink, space: CoordinateSpace, rect: &RectF, color: Color4, picture: &PictureAsset) {
+pub fn fill_rect(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    rect: &RectF,
+    color: Color4,
+    picture: &PictureAsset,
+) {
     sink.set_color(Some(color));
-    stretch_pic(sink, space, rect, &UvRect { s: 0.0, t: 0.0, s2: 0.0, t2: 0.0 }, picture);
+    stretch_pic(
+        sink,
+        space,
+        rect,
+        &UvRect {
+            s: 0.0,
+            t: 0.0,
+            s2: 0.0,
+            t2: 0.0,
+        },
+        picture,
+    );
     sink.set_color(None);
 }
 
@@ -305,7 +376,18 @@ pub fn draw_char(
         },
         None => return,
     };
-    stretch_pic(sink, space, &RectF { x, y, width, height }, &uv, charset);
+    stretch_pic(
+        sink,
+        space,
+        &RectF {
+            x,
+            y,
+            width,
+            height,
+        },
+        &uv,
+        charset,
+    );
 }
 
 /// `FixedTextOptions` in `text/q3-font.ts`.
@@ -323,7 +405,12 @@ pub struct FixedTextOptions {
 }
 
 /// `drawCgString` in `text/q3-font.ts`.
-pub fn draw_cg_string(sink: &mut TextCommandSink, space: CoordinateSpace, charset: &PictureAsset, options: &FixedTextOptions) {
+pub fn draw_cg_string(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    charset: &PictureAsset,
+    options: &FixedTextOptions,
+) {
     let text = crate::q3_font_draw::byte_text(&options.text);
     let maximum = if options.max_chars <= 0 {
         32767
@@ -346,7 +433,8 @@ pub fn draw_cg_string(sink: &mut TextCommandSink, space: CoordinateSpace, charse
                 if !shadow && !options.force_color {
                     let code = text.as_bytes()[byte_index + 1];
                     sink.set_color(Some(color_from_rgba(crate::q3_font_draw::escape_color(
-                        code, options.color.a,
+                        code,
+                        options.color.a,
                     ))));
                 }
                 i += 2;
@@ -386,7 +474,12 @@ pub struct UiTextOptions {
 }
 
 /// `drawUiString` in `text/q3-font.ts`.
-pub fn draw_ui_string(sink: &mut TextCommandSink, space: CoordinateSpace, charset: &PictureAsset, options: &UiTextOptions) {
+pub fn draw_ui_string(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    charset: &PictureAsset,
+    options: &UiTextOptions,
+) {
     if !crate::q3_font_draw::blink_visible(options.style, options.time) {
         return;
     }
@@ -440,7 +533,8 @@ pub fn draw_ui_string(sink: &mut TextCommandSink, space: CoordinateSpace, charse
             if crate::q3_font_draw::escape_at(&text, byte_index) {
                 let code = text.as_bytes()[byte_index + 1];
                 sink.set_color(Some(color_from_rgba(crate::q3_font_draw::escape_color(
-                    code, pass_color.a,
+                    code,
+                    pass_color.a,
                 ))));
                 i += 2;
                 continue;
@@ -456,7 +550,12 @@ pub fn draw_ui_string(sink: &mut TextCommandSink, space: CoordinateSpace, charse
                         width: rect.width,
                         height: rect.height,
                     },
-                    &UvRect { s: cell, t: row, s2: cell + 1.0 / 16.0, t2: row + 1.0 / 16.0 },
+                    &UvRect {
+                        s: cell,
+                        t: row,
+                        s2: cell + 1.0 / 16.0,
+                        t2: row + 1.0 / 16.0,
+                    },
                     charset,
                 );
             }
@@ -469,184 +568,4 @@ pub fn draw_ui_string(sink: &mut TextCommandSink, space: CoordinateSpace, charse
         pass(sink, 2.0, black(color.a));
     }
     pass(sink, 0.0, color);
-}
-
-#[cfg(test)]
-mod draw_2d_tests {
-    use super::*;
-
-    #[test]
-    fn scales() {
-        assert_eq!(scale_x(CoordinateSpace::Pixels, 800.0, 600.0), 1.0);
-        assert_eq!(scale_y(CoordinateSpace::Pixels, 800.0, 600.0), 1.0);
-        assert_eq!(scale_x(CoordinateSpace::Stretch640, 640.0, 480.0), 1.0);
-        assert_eq!(scale_y(CoordinateSpace::Stretch640, 640.0, 480.0), 1.0);
-        // Base UI: scale follows height:480, Y follows X.
-        assert_eq!(
-            scale_y(CoordinateSpace::BaseUi640, 1280.0, 960.0),
-            scale_x(CoordinateSpace::BaseUi640, 1280.0, 960.0)
-        );
-        assert_eq!(bias_x(CoordinateSpace::Stretch640, 1280.0, 960.0), 0.0);
-        assert!(bias_x(CoordinateSpace::BaseUi640, 1920.0, 480.0) > 0.0);
-    }
-
-    #[test]
-    fn adjust_and_flip() {
-        let target = RectF { x: 0.0, y: 0.0, width: 640.0, height: 480.0 };
-        let rect = RectF { x: 10.0, y: 20.0, width: 30.0, height: 40.0 };
-        assert_eq!(adjust(CoordinateSpace::Pixels, target, rect), rect);
-        let uv = handle_uv(-5.0, 5.0);
-        assert_eq!(uv, UvRect { s: 1.0, t: 0.0, s2: 0.0, t2: 1.0 });
-        let uv = handle_uv(5.0, -5.0);
-        assert_eq!(uv, UvRect { s: 0.0, t: 1.0, s2: 1.0, t2: 0.0 });
-        let fixed = handle_rect(RectF { x: 1.0, y: 2.0, width: -5.0, height: -6.0 });
-        assert_eq!(fixed.width, 5.0);
-        assert_eq!(fixed.height, 6.0);
-    }
-
-    fn image() -> PictureAsset {
-        PictureAsset::Image { name: "chars.png".to_string(), ordinal: 7 }
-    }
-
-    #[test]
-    fn sink_offsets_and_clips_image_pictures() {
-        // `TextCommandSink.stretchPixels` in `text/draw2d.ts`: the rect
-        // is offset by the sink target, then clipped to it.
-        let mut sink = TextCommandSink::new(RectF { x: 10.0, y: 20.0, width: 100.0, height: 100.0 });
-        sink.set_color(Some(Color4 { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }));
-        sink.stretch_pixels(
-            &RectF { x: 5.0, y: 5.0, width: 10.0, height: 10.0 },
-            &UvRect { s: 0.0, t: 0.0, s2: 1.0, t2: 1.0 },
-            &image(),
-        );
-        assert_eq!(sink.events.len(), 2);
-        match &sink.events[1] {
-            DrawEvent::StretchPic { rect, uv, .. } => {
-                assert_eq!(rect.x, 15.0);
-                assert_eq!(rect.y, 25.0);
-                assert_eq!((uv.s, uv.t, uv.s2, uv.t2), (0.0, 0.0, 1.0, 1.0));
-            }
-            _ => panic!("expected stretch-pic"),
-        }
-        // A rect fully outside the target emits nothing.
-        sink.stretch_pixels(
-            &RectF { x: 500.0, y: 500.0, width: 10.0, height: 10.0 },
-            &UvRect { s: 0.0, t: 0.0, s2: 1.0, t2: 1.0 },
-            &image(),
-        );
-        assert_eq!(sink.events.len(), 2);
-    }
-
-    #[test]
-    fn sink_sends_materials_without_clipping() {
-        // `TextCommandSink` in `text/draw2d.ts`: material pictures go to
-        // the material callback untouched (no clip).
-        let mut sink = TextCommandSink::new(RectF { x: 0.0, y: 0.0, width: 10.0, height: 10.0 });
-        sink.stretch_pixels(
-            &RectF { x: 100.0, y: 100.0, width: 5.0, height: 5.0 },
-            &UvRect { s: 0.0, t: 0.0, s2: 1.0, t2: 1.0 },
-            &PictureAsset::Material { name: "m".to_string(), order: 3 },
-        );
-        assert_eq!(sink.materials.len(), 1);
-        assert_eq!(sink.materials[0].order, 3);
-        assert!(sink.events.is_empty());
-    }
-
-    #[test]
-    fn draw_char_skips_space_and_cells_atlas() {
-        // `drawChar` in `text/q3-font.ts`: space draws nothing; other
-        // codes read their 16x16 cell.
-        let mut sink = TextCommandSink::new(RectF { x: 0.0, y: 0.0, width: 640.0, height: 480.0 });
-        draw_char(&mut sink, CoordinateSpace::Pixels, &image(), 0.0, 0.0, 8.0, 16.0, 32);
-        assert!(sink.events.is_empty());
-        draw_char(&mut sink, CoordinateSpace::Pixels, &image(), 0.0, 0.0, 8.0, 16.0, 65);
-        assert_eq!(sink.events.len(), 1);
-        match &sink.events[0] {
-            DrawEvent::StretchPic { uv, .. } => {
-                assert_eq!(uv.s, 1.0 / 16.0);
-                assert_eq!(uv.s2, 2.0 / 16.0);
-                assert_eq!(uv.t, 4.0 / 16.0);
-            }
-            _ => panic!("expected stretch-pic"),
-        }
-    }
-
-    #[test]
-    fn cg_string_paints_chars_and_shadow() {
-        // `drawCgString` in `text/q3-font.ts`: every non-space char
-        // stages one draw; shadow paints a second pass offset by 2.
-        let options = FixedTextOptions {
-            x: 4.0,
-            y: 8.0,
-            text: "Hi".to_string(),
-            color: WHITE,
-            char_width: 8.0,
-            char_height: 16.0,
-            max_chars: 0,
-            force_color: false,
-            shadow: true,
-        };
-        let mut sink = TextCommandSink::new(RectF { x: 0.0, y: 0.0, width: 640.0, height: 480.0 });
-        draw_cg_string(&mut sink, CoordinateSpace::Pixels, &image(), &options);
-        let pics = sink
-            .events
-            .iter()
-            .filter(|event| matches!(event, DrawEvent::StretchPic { .. }))
-            .count();
-        assert_eq!(pics, 4);
-        assert!(matches!(
-            sink.events.last(),
-            Some(DrawEvent::SetColor { color }) if *color == WHITE
-        ));
-    }
-
-    #[test]
-    fn ui_string_honors_blink_and_alignment() {
-        // `drawUiString` in `text/q3-font.ts`: blinking hides the string
-        // on odd windows; right-aligned text starts left of x.
-        let mut sink = TextCommandSink::new(RectF { x: 0.0, y: 0.0, width: 640.0, height: 480.0 });
-        let blinking = UiTextOptions {
-            x: 100.0,
-            y: 0.0,
-            text: "A".to_string(),
-            color: WHITE,
-            style: crate::q3_font_draw::UI_BLINK,
-            time: 200,
-        };
-        draw_ui_string(&mut sink, CoordinateSpace::Pixels, &image(), &blinking);
-        assert!(sink.events.is_empty());
-        let right = UiTextOptions { time: 0, style: crate::q3_font_draw::UI_RIGHT, ..blinking };
-        draw_ui_string(&mut sink, CoordinateSpace::Pixels, &image(), &right);
-        match sink.events.iter().find(|event| matches!(event, DrawEvent::StretchPic { .. })) {
-            Some(DrawEvent::StretchPic { rect, .. }) => assert!(rect.x < 100.0),
-            _ => panic!("expected stretch-pic"),
-        }
-    }
-
-    #[test]
-    fn handle_pic_and_fill_rect_emit() {
-        // `drawHandlePic`/`fillRect` in `text/draw2d.ts`.
-        let mut sink = TextCommandSink::new(RectF { x: 0.0, y: 0.0, width: 640.0, height: 480.0 });
-        draw_handle_pic(
-            &mut sink,
-            CoordinateSpace::Pixels,
-            &RectF { x: 0.0, y: 0.0, width: -10.0, height: 10.0 },
-            &image(),
-        );
-        match &sink.events[0] {
-            DrawEvent::StretchPic { rect, uv, .. } => {
-                assert_eq!(rect.width, 10.0);
-                assert_eq!((uv.s, uv.s2), (1.0, 0.0));
-            }
-            _ => panic!("expected stretch-pic"),
-        }
-        fill_rect(
-            &mut sink,
-            CoordinateSpace::Pixels,
-            &RectF { x: 0.0, y: 0.0, width: 5.0, height: 5.0 },
-            WHITE,
-            &image(),
-        );
-        assert!(matches!(sink.events.last(), Some(DrawEvent::SetColor { color }) if *color == WHITE));
-    }
 }

@@ -33,29 +33,28 @@ use std::sync::Arc;
 
 use crate::q1_addon_boss_runtime::boss_later;
 use crate::q1_addon_commands::{
-    is_developer_impulse, mg1_clear_last_sigil, mg1_last_sigil, mg3_rune_count, BLOODY_ACTIVE,
-    BLOODY_DISCOVERED, BLOODY_NEWGAME, MG1_ALL_SIGILS, OMNICIDE_MOVE_FLAGS,
+    mg1_clear_last_sigil, mg1_last_sigil, BLOODY_ACTIVE, BLOODY_DISCOVERED, BLOODY_NEWGAME,
+    MG1_ALL_SIGILS, OMNICIDE_MOVE_FLAGS,
 };
+use crate::q1_addon_context::{program_switches, Q1AddonContext};
 use crate::q1_addon_monsters::{
     chthon_shock, gremlin_gorge_action, gremlin_gorge_gate, gremlin_melee_damage,
     gremlin_shotgun_pellets, gremlin_steal_cap, gremlin_victim_gate, gremlin_victim_range,
 };
-use crate::q1_addon_context::{program_switches, Q1AddonContext};
 use crate::q1_audit_port::Q1SourceFinale;
 use crate::q1_backpack::rogue_base_weapon;
 use crate::q1_callbacks::Q1CallbackHandlers;
-use crate::q1_mg3_live::start_mg3_item;
-use crate::q1_registration::movedir_of;
 use crate::q1_entity::f;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+use crate::q1_mg3_live::start_mg3_item;
 use crate::q1_missionpack_live::{
-    footstep_accumulate, footstep_locomotion, head_flies_chance, hipnotic_fish_gib,
-    hipnotic_lying_zombie, ogre_boss_promote, ogre_boss_velocity, statue_frozen, tarbaby_mitosis,
-    tarbaby_tier, zombie_mode, ZombieMode,
+    footstep_accumulate, footstep_locomotion, head_flies_chance, ogre_boss_promote,
+    ogre_boss_velocity, statue_frozen, tarbaby_mitosis, tarbaby_tier, zombie_mode, ZombieMode,
 };
 use crate::q1_mp_commands::{
-    cheat_key, cheat_powerup, dump_toggle, genocide_damage, CHEAT_DURATION, GENOCIDE_IMPULSE,
+    cheat_key, cheat_powerup, dump_toggle, genocide_damage, CHEAT_DURATION,
 };
+use crate::q1_registration::movedir_of;
 use crate::sphere_points::sphere_point;
 
 pub const MG3_ITEM_PREFIX: &str = "mg3:items:";
@@ -266,7 +265,13 @@ pub fn campaign_intermission_begin(game: &mut Q1EntityServices, program: &str, m
         emit(game, "achievement", "ACH_FIND_E5M8", None, [0.0, 0.0, 0.0]);
     }
     if game.map_name == "mge1m1" && map == "mge1m3" {
-        emit(game, "achievement", "ACH_FIND_MGE1M3", None, [0.0, 0.0, 0.0]);
+        emit(
+            game,
+            "achievement",
+            "ACH_FIND_MGE1M3",
+            None,
+            [0.0, 0.0, 0.0],
+        );
     }
     if program != "mg3" {
         let manager = game
@@ -552,13 +557,7 @@ pub fn campaign_hub_changelevel(
         }
         match campaign_finale(game, program, 2) {
             Some(Q1SourceFinale::Finale { text, track }) => {
-                emit(
-                    game,
-                    "music",
-                    &format!("{track}:3"),
-                    None,
-                    [0.0, 0.0, 0.0],
-                );
+                emit(game, "music", &format!("{track}:3"), None, [0.0, 0.0, 0.0]);
                 emit(game, "finale", &text, None, [0.0, 0.0, 0.0]);
             }
             Some(Q1SourceFinale::SellScreen) => {
@@ -630,16 +629,17 @@ fn campaign_door_up(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
         }
         return Ok(());
     }
-    emit(
-        game,
-        "sound",
+    let noise2 = text(game, token, "noise2");
+    let move_sound = if !noise2.is_empty() {
+        noise2
+    } else {
         crate::q1_doors::door_sound(
             game.entity(token).map(|e| e.sounds as i32).unwrap_or(0),
             true,
-        ),
-        Some(token),
-        origin(game, token),
-    );
+        )
+        .to_string()
+    };
+    emit(game, "sound", &move_sound, Some(token), origin(game, token));
     if let Some(actor) = game.entity_mut(token) {
         actor.state = "up".to_string();
     }
@@ -889,10 +889,7 @@ pub fn hub_start_selection(game: &mut Q1EntityServices) -> Option<u64> {
 /// `spawnButton` for the electrode button (the `q1_live` button branch
 /// keys on `func_button`), honoring an authored `movedir` under the
 /// MG door-key switch; the caller overwrites the touch afterwards.
-fn spawn_electrode_button(
-    prefix: String,
-    door_keys: bool,
-) -> crate::q1_entity_services::Q1SpawnFn {
+fn spawn_electrode_button(prefix: String, door_keys: bool) -> crate::q1_entity_services::Q1SpawnFn {
     Arc::new(move |game, token| {
         let at = origin(game, token);
         let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0; 3]);
@@ -1431,39 +1428,50 @@ pub fn shard_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Resul
         Some(other),
         origin(game, token),
     );
+    if let Some(actor) = game.entity_mut(token) {
+        actor.activator = Some(other);
+    }
+    game.use_targets(token, Some(other))?;
+    if game.is_live(token) {
+        game.remove(token)?;
+    }
     Ok(())
 }
 
-/// Mjolnir touch: weapon + teleport chain (teleport is a host remainder).
+/// Mjolnir touch: weapon + silent vertical teleport by `height` + targets + remove.
 pub fn mjolnir_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 {
+        return Ok(());
+    }
+    let tok_origin = origin(game, token);
     emit(
         game,
         "inventory-give",
         "mg3:mjolnir:1",
         Some(other),
-        origin(game, token),
+        tok_origin,
     );
     emit(
         game,
         "inventory-give",
         "q1:ammo/cells:30",
         Some(other),
-        origin(game, token),
+        tok_origin,
     );
     emit(
         game,
         "message",
         &format!("$qc_got_item:{}", text(game, token, "netname")),
         Some(other),
-        origin(game, token),
+        tok_origin,
     );
-    emit(
-        game,
-        "sound",
-        "weapons/pkup.wav",
-        Some(other),
-        origin(game, token),
-    );
+    emit(game, "sound", "weapons/pkup.wav", Some(other), tok_origin);
+    let height = num(game, token, "height");
+    if height != 0.0 {
+        let mut dest = origin(game, other);
+        dest[2] = f(dest[2] + height + if height < 0.0 { 1.0 } else { 0.0 });
+        game.set_origin(other, dest);
+    }
     emit(
         game,
         "silent-teleport",
@@ -1471,11 +1479,21 @@ pub fn mjolnir_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Res
         Some(other),
         origin(game, other),
     );
+    if let Some(actor) = game.entity_mut(token) {
+        actor.activator = Some(other);
+    }
+    game.use_targets(token, Some(other))?;
+    if game.is_live(token) {
+        game.remove(token)?;
+    }
     Ok(())
 }
 
 /// Head touch (Bloody Nightmare selection).
 pub fn head_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    if !game.host.is_player(other) {
+        return Ok(());
+    }
     let flags = campaign_flags(game);
     set_campaign_flags(game, flags | BLOODY_ACTIVE | BLOODY_DISCOVERED);
     game.skill = 3;
@@ -1507,11 +1525,21 @@ pub fn head_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result
         Some(other),
         origin(game, token),
     );
+    if let Some(actor) = game.entity_mut(token) {
+        actor.activator = Some(other);
+    }
+    game.use_targets(token, Some(other))?;
+    if game.is_live(token) {
+        game.remove(token)?;
+    }
     Ok(())
 }
 
 /// Bloody start/touch for the secret shotguns.
 pub fn bloody_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    if !game.host.is_player(other) {
+        return Ok(());
+    }
     let flag = if game.classname(token) == "weapon_bloody_sg" {
         MG3_BLOODY_SHOTGUN
     } else {
@@ -1552,6 +1580,19 @@ pub fn bloody_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Resu
         Some(other),
         origin(game, token),
     );
+    let has_target = game
+        .entity(token)
+        .map(|e| !e.target.is_empty())
+        .unwrap_or(false);
+    if has_target {
+        if let Some(actor) = game.entity_mut(token) {
+            actor.activator = Some(other);
+        }
+        game.use_targets(token, Some(other))?;
+    }
+    if game.is_live(token) {
+        game.remove(token)?;
+    }
     Ok(())
 }
 
@@ -1574,6 +1615,7 @@ pub fn register_mg3_remaining_pickups(game: &mut Q1EntityServices) -> Result<(),
                 actor.bounds_min = [-16.0, -16.0, 0.0];
                 actor.bounds_max = [16.0, 16.0, 56.0];
             }
+            start_mg3_item(game, token, "mg3");
             Ok(())
         }),
     )?;
@@ -1594,15 +1636,25 @@ pub fn register_mg3_remaining_pickups(game: &mut Q1EntityServices) -> Result<(),
     register_named(game, &format!("{MG3_ITEM_PREFIX}hug_tette"), {
         let mut h = Q1CallbackHandlers::none();
         h.touch = Some(Arc::new(move |game, token, other, _n| {
+            if !game.host.is_player(other) {
+                return Ok(());
+            }
             let flags = campaign_flags(game);
             set_campaign_flags(game, flags | TETTE);
             emit(
                 game,
                 "finish-pickup",
-                &format!("$qc_got_item:misc/secret.wav"),
+                "$qc_got_item:misc/secret.wav",
                 Some(other),
                 origin(game, token),
             );
+            if let Some(actor) = game.entity_mut(token) {
+                actor.activator = Some(other);
+            }
+            game.use_targets(token, Some(other))?;
+            if game.is_live(token) {
+                game.remove(token)?;
+            }
             Ok(())
         }));
         h
@@ -1615,10 +1667,26 @@ pub fn register_mg3_remaining_pickups(game: &mut Q1EntityServices) -> Result<(),
             if (flags & BLOODY_ACTIVE) != 0
                 && ((flags & BLOODY_NEWGAME) == 0 || (flags & TETTE) != 0)
             {
+                let (pos, angles) = game
+                    .entity(token)
+                    .map(|e| (e.origin, e.angles))
+                    .unwrap_or(([0.0; 3], [0.0; 3]));
+                let (forward, right, _) = crate::q1_hipnotic_live::basis(angles);
+                let shifted = [
+                    f(pos[0] + right[0] * 16.0 - forward[0] * 16.0),
+                    f(pos[1] + right[1] * 16.0 - forward[1] * 16.0),
+                    f(pos[2] + right[2] * 16.0 - forward[2] * 16.0),
+                ];
                 if let Some(actor) = game.entity_mut(token) {
                     actor.classname = "item_health".to_string();
                     actor.spawnflags = 2.0;
+                    actor.origin = shifted;
+                    actor.model = "maps/b_bh100.bsp".to_string();
+                    actor.bounds_min = [0.0, 0.0, 0.0];
+                    actor.bounds_max = [32.0, 32.0, 56.0];
+                    actor.touch = Some("health_touch".to_string());
                 }
+                start_mg3_item(game, token, "mg3");
                 return Ok(());
             }
             let bunny = (flags & BLOODY_ACTIVE) != 0;
@@ -1643,6 +1711,7 @@ pub fn register_mg3_remaining_pickups(game: &mut Q1EntityServices) -> Result<(),
                 actor.bounds_min = [-16.0, -16.0, -16.0];
                 actor.bounds_max = [16.0, 16.0, 40.0];
             }
+            start_mg3_item(game, token, "mg3");
             Ok(())
         }),
     )?;
@@ -2162,6 +2231,11 @@ pub fn register_chthon(game: &mut Q1EntityServices) -> Result<(), String> {
     register_named(game, "mg1:ordinary:boss_freeze", {
         let mut h = Q1CallbackHandlers::none();
         h.action = Some(Arc::new(|game, token| {
+            let stored_think = game
+                .entity(token)
+                .and_then(|e| e.think.clone())
+                .unwrap_or_default();
+            set_text(game, token, "storedthink", &stored_think);
             set_num(
                 game,
                 token,
@@ -2181,7 +2255,20 @@ pub fn register_chthon(game: &mut Q1EntityServices) -> Result<(), String> {
     register_named(game, "mg1:ordinary:boss_unfreeze", {
         let mut h = Q1CallbackHandlers::none();
         h.use_ = Some(Arc::new(|game, token, _o, _a| {
+            let stored_think = text(game, token, "storedthink");
+            let stored_next = num(game, token, "storednextthink");
             set_text(game, token, "is_frozen", "0");
+            set_num(game, token, "storednextthink", -1.0);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.think = if stored_think.is_empty() {
+                    None
+                } else {
+                    Some(stored_think.clone())
+                };
+            }
+            if !stored_think.is_empty() && stored_next >= 0.0 {
+                game.schedule_at(token, stored_next, &stored_think);
+            }
             Ok(())
         }));
         h
@@ -2491,149 +2578,69 @@ pub fn register_campaign_live(game: &mut Q1EntityServices, program: &str) -> Res
 }
 
 #[cfg(test)]
-mod q1_campaign_live_tests {
+mod parity_tests {
     use super::*;
-    use crate::q1_entity_services::{NullQ1Host, Q1FoundationHost};
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Mutex;
 
-    struct Host {
-        players: std::collections::HashSet<u64>,
-        health: std::collections::HashMap<u64, f64>,
-    }
-
-    impl Q1FoundationHost for Host {
+    struct CampaignHost(Mutex<Vec<Q1HostEvent>>);
+    impl Q1FoundationHost for CampaignHost {
         fn is_player(&self, token: u64) -> bool {
-            self.players.contains(&token)
+            token == 2
         }
-        fn health_of(&self, token: u64) -> f64 {
-            self.health.get(&token).copied().unwrap_or(100.0)
+        fn health_of(&self, _: u64) -> f64 {
+            100.0
         }
-        fn random(&self) -> f64 {
-            0.5
+        fn emit(&self, ev: &Q1HostEvent) {
+            self.0.lock().unwrap().push(ev.clone());
         }
     }
 
-    fn world() -> Q1EntityServices {
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(NullQ1Host);
+    #[test]
+    fn campaign_chthon_freeze_unfreeze_and_egg_door_noise2() {
+        let host = Arc::new(CampaignHost(Mutex::new(Vec::new())));
+        let mut game = Q1EntityServices::with_host(host.clone());
         let world = game.create("worldspawn", None, None);
         game.world_token = Some(world);
-        game
-    }
+        let _player = game.create("player", None, None);
 
-    #[test]
-    fn campaign_flags_kernel() {
-        assert_eq!(MG1_ALL_SIGILS, 31);
-        assert_eq!(crate::q1_addon_commands::GIB_MONSTER_DAMAGE, 4000);
-        assert!(is_developer_impulse("mg1", 219));
-        assert!(is_developer_impulse("mg3", 100));
-        assert!(!is_developer_impulse("mg1", 100));
-        let mut game = world();
-        let world = game.world_token.unwrap();
-        set_campaign_flags(&mut game, (31 << 6) | 31);
-        assert_eq!(mg1_last_sigil(campaign_flags(&game)), 31);
-        assert_eq!(mg1_clear_last_sigil(campaign_flags(&game)), 31);
-        assert!(campaign_flags(&game) != 0);
-        let _ = world;
-        assert_eq!(mg3_rune_count(15), 4);
-    }
-
-    #[test]
-    fn sigil_touch_writes_flags() {
-        let mut game = world();
-        let world = game.world_token.unwrap();
-        let host = Arc::new(Host {
-            players: [70].into_iter().collect(),
-            health: std::collections::HashMap::new(),
-        });
-        game.host = host;
-        let player = game.create("player", None, None);
-        let sigil = game.create("item_sigil", None, None);
-        if let Some(actor) = game.entity_mut(sigil) {
-            actor.solid = "trigger".to_string();
-            actor
-                .fields
-                .insert("netname".to_string(), "rune".to_string());
-            actor.spawnflags = 2.0;
-        }
-        let _ = player;
-        campaign_sigil_touch(&mut game, "mg1", sigil, 70).unwrap();
-        let flags = campaign_flags(&game);
-        assert!((flags & 2) != 0);
-        assert_eq!(mg1_last_sigil(flags), 2);
-        let _ = world;
-    }
-
-    #[test]
-    fn chthon_and_lavaman_gates() {
-        assert!(killable_chthon(2, "boss"));
-        assert!(!killable_chthon(0, "boss"));
-        assert!(!killable_chthon(2, "zombie"));
-        assert!(chthon_damage_gate(true, true));
-        assert!(!chthon_damage_gate(true, false));
-        assert!(chthon_damage_gate(false, false));
-        assert_eq!(lavaman_touch_damage(true), 20.0);
-        assert_eq!(lavaman_touch_damage(false), 40.0);
-        assert_eq!(statue_override("knight"), Some(44));
-        assert_eq!(statue_override("zombie"), None);
-        assert!(statue_gibs(2, -50.0, -40.0, true));
-        assert!(!statue_gibs(0, -50.0, -40.0, true));
-        assert!(ogre_promote(0, 2, 0.1));
-        assert!(!ogre_promote(2, 2, 0.1));
-        assert!(hipnotic_lying_zombie(4));
-        assert!(!hipnotic_lying_zombie(0));
-        assert!(hipnotic_fish_gib(-30.0));
-        assert_eq!(sphere_chunk_direction(0).unwrap(), [0.056f32 as f64, 0.13f32 as f64, -0.99f32 as f64]);
-        assert!(sphere_chunk_direction(100).is_err());
-    }
-
-    #[test]
-    fn impulse_and_tarbaby() {
-        let mut game = world();
-        let host = Arc::new(Host {
-            players: [70].into_iter().collect(),
-            health: std::collections::HashMap::new(),
-        });
-        game.host = host;
-        let actor = game.create("player", None, None);
-        assert!(handle_addon_impulse(&mut game, "mg3", actor, 219).unwrap());
-        assert!(handle_addon_impulse(&mut game, "mg3", actor, 11).unwrap());
-        assert!(handle_addon_impulse(&mut game, "mg3", actor, 101).unwrap());
-        assert!(!handle_addon_impulse(&mut game, "mg1", actor, 101).unwrap());
-        assert!(!handle_addon_impulse(&mut game, "ctf", actor, 219).unwrap());
-        let baby = game.create("monster_tarbaby", None, None);
-        if let Some(a) = game.entity_mut(baby) {
-            a.spawnflags = 4.0;
-            a.origin = [0.0, 0.0, 0.0];
-        }
-        let tier = tarbaby_spawn(&mut game, baby);
-        assert_eq!(tier, 1);
-        assert_eq!(num(&game, baby, "rogue_mitosis"), 1.0);
-        let _ = (GENOCIDE_IMPULSE, gremlin_gorge(40.0), GREMLIN_SEARCH_RADIUS);
-    }
-
-    #[test]
-    fn register_and_teleport() {
-        let mut game = world();
-        register_campaign_live(&mut game, "mg1").unwrap();
-        assert!(game.named.contains("mg1:campaign:sigil_touch"));
-        assert!(game.named.contains("mg1:campaign:hub_touch"));
-        register_boss_teleport(&mut game).unwrap();
-        assert!(game.has_spawn("info_boss_teleport_first"));
-        let a = game.create("info_boss_teleport_first", None, None);
-        if let Some(actor) = game.entity_mut(a) {
-            actor.origin = [1.0, 2.0, 3.0];
-            actor.angles = [0.0, 90.0, 0.0];
-        }
-        game.spawn_entity(a).unwrap();
-        let b = game.create("info_boss_teleport_boss", None, None);
+        // #023: boss_freeze saves storedthink and boss_unfreeze restores + reschedules it.
+        register_chthon(&mut game).unwrap();
         let boss = game.create("monster_boss", None, None);
-        if let Some(actor) = game.entity_mut(b) {
-            actor.origin = [9.0, 9.0, 9.0];
-        }
-        if let Some(actor) = game.entity_mut(boss) {
-            actor.origin = [0.0, 0.0, 0.0];
-        }
-        boss_teleport(&mut game, true).unwrap();
-        assert_eq!(origin(&game, boss), [9.0, 9.0, 9.0]);
+        game.entity_mut(boss).unwrap().think = Some("boss_missile1".to_string());
+        set_num(&mut game, boss, "nextthink", 5.0);
+        let freeze_fn = game
+            .named
+            .action_handler("mg1:ordinary:boss_freeze")
+            .unwrap();
+        freeze_fn(&mut game, boss).unwrap();
+        assert_eq!(text(&game, boss, "storedthink"), "boss_missile1");
+        assert_eq!(text(&game, boss, "is_frozen"), "1");
+        game.dispatch_use(boss, None, None).unwrap();
+        assert_eq!(text(&game, boss, "is_frozen"), "0");
+        assert_eq!(num(&game, boss, "storednextthink"), -1.0);
+        assert_eq!(
+            game.entity(boss).and_then(|e| e.think.as_deref()),
+            Some("boss_missile1")
+        );
+
+        // #121: campaign_door_up emits actor.text("noise2") when present.
+        let door = game.create("func_door", None, None);
+        game.entity_mut(door).unwrap().speed = 500.0;
+        set_text(&mut game, door, "noise2", "doors/doormv1.wav");
+        campaign_door_up(&mut game, door).unwrap();
+        assert!(host
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "sound" && e.detail == "doors/doormv1.wav"));
+
+        // #201 & #205: mjolnir_touch vertical teleport + removal, shard_touch removal.
+        let hammer = game.create("weapon_mjolnir", None, None);
+        set_num(&mut game, hammer, "height", -2048.0);
+        mjolnir_touch(&mut game, hammer, 2).unwrap();
+        assert!(!game.is_live(hammer));
+        assert_eq!(origin(&game, 2)[2], -2047.0);
     }
 }

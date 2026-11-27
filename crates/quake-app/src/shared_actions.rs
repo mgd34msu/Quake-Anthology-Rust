@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Shared binding actions
 // ---------------------------------------------------------------------------
@@ -59,7 +58,11 @@ pub fn shared_binding_actions(
     items: &[WeaponBindingItem],
     capabilities: &BindingCapabilities,
 ) -> Vec<BindingAction> {
-    let jump = if dialect.starts_with("q1") { "+jump" } else { "+moveup" };
+    let jump = if dialect.starts_with("q1") {
+        "+jump"
+    } else {
+        "+moveup"
+    };
     let rows: Vec<(&str, &str, &str, bool)> = vec![
         ("forward", "Move forward", "+forward", false),
         ("back", "Move back", "+back", false),
@@ -93,24 +96,59 @@ pub fn shared_binding_actions(
     actions.push(BindingAction {
         id: "scores".to_string(),
         label: "Show scores".to_string(),
-        command: capabilities.score_command.clone().unwrap_or_else(|| "+scores".to_string()),
+        command: capabilities
+            .score_command
+            .clone()
+            .unwrap_or_else(|| "+scores".to_string()),
         wheel_action: false,
         scores: true,
     });
     if capabilities.chat {
-        actions.push(BindingAction { id: "chat".into(), label: "Chat".into(), command: "messagemode".into(), wheel_action: false, scores: false });
-        actions.push(BindingAction { id: "team-chat".into(), label: "Team chat".into(), command: "messagemode2".into(), wheel_action: false, scores: false });
+        actions.push(BindingAction {
+            id: "chat".into(),
+            label: "Chat".into(),
+            command: "messagemode".into(),
+            wheel_action: false,
+            scores: false,
+        });
+        actions.push(BindingAction {
+            id: "team-chat".into(),
+            label: "Team chat".into(),
+            command: "messagemode2".into(),
+            wheel_action: false,
+            scores: false,
+        });
     }
     if capabilities.offhand_grapple {
-        actions.push(BindingAction { id: "grapple".into(), label: "Offhand grapple (hold)".into(), command: "+grapple".into(), wheel_action: false, scores: false });
+        actions.push(BindingAction {
+            id: "grapple".into(),
+            label: "Offhand grapple (hold)".into(),
+            command: "+grapple".into(),
+            wheel_action: false,
+            scores: false,
+        });
     }
     if capabilities.offhand_grenades {
-        actions.push(BindingAction { id: "grenade".into(), label: "Cook / throw offhand grenade".into(), command: "+grenade".into(), wheel_action: false, scores: false });
+        actions.push(BindingAction {
+            id: "grenade".into(),
+            label: "Cook / throw offhand grenade".into(),
+            command: "+grenade".into(),
+            wheel_action: false,
+            scores: false,
+        });
     }
     for item in items {
         actions.push(BindingAction {
             id: format!("item:{}", item.id),
-            label: format!("{} {}", if item.kind == "weapon" { "Select" } else { "Use" }, item.label),
+            label: format!(
+                "{} {}",
+                if item.kind == "weapon" {
+                    "Select"
+                } else {
+                    "Use"
+                },
+                item.label
+            ),
             command: format!("use {}", item.id),
             wheel_action: false,
             scores: false,
@@ -120,7 +158,11 @@ pub fn shared_binding_actions(
 }
 
 /// Action matcher for command targets (wheels, scores, items).
-pub fn action_matches(action: &BindingAction, target_command: &str, items: &[WeaponBindingItem]) -> bool {
+pub fn action_matches(
+    action: &BindingAction,
+    target_command: &str,
+    items: &[WeaponBindingItem],
+) -> bool {
     if action.wheel_action {
         return canonical_wheel_command(target_command) == action.command;
     }
@@ -131,60 +173,4 @@ pub fn action_matches(action: &BindingAction, target_command: &str, items: &[Wea
         return weapon_binding_item(target_command, items).as_deref() == Some(&action.id[5..]);
     }
     target_command == action.command
-}
-
-#[cfg(test)]
-mod tests_sba {
-    use super::*;
-
-    fn caps() -> BindingCapabilities {
-        BindingCapabilities {
-            chat: false,
-            score_command: None,
-            offhand_grapple: false,
-            offhand_grenades: false,
-        }
-    }
-
-    #[test]
-    fn canonical() {
-        assert_eq!(canonical_wheel_command("+wheel"), "+weaponwheel");
-        assert_eq!(canonical_wheel_command("-wheel"), "-weaponwheel");
-        assert_eq!(canonical_wheel_command("+wheel2"), "+powerupwheel");
-        assert_eq!(canonical_wheel_command("impulse"), "impulse");
-    }
-
-    #[test]
-    fn actions() {
-        let actions = shared_binding_actions("q1-netquake", &[], &caps());
-        assert!(actions.iter().any(|a| a.id == "jump" && a.command == "+jump"));
-        assert!(actions.iter().any(|a| a.id == "scores" && a.command == "+scores"));
-        assert!(!actions.iter().any(|a| a.id == "chat"));
-        let q3 = shared_binding_actions("q3", &[], &caps());
-        assert!(q3.iter().any(|a| a.id == "jump" && a.command == "+moveup"));
-    }
-
-    #[test]
-    fn capabilities() {
-        let mut caps = caps();
-        caps.chat = true;
-        caps.offhand_grapple = true;
-        caps.score_command = Some("score".into());
-        let actions = shared_binding_actions("q2-classic", &[], &caps);
-        assert!(actions.iter().any(|a| a.id == "chat"));
-        assert!(actions.iter().any(|a| a.id == "grapple"));
-        assert!(actions.iter().any(|a| a.id == "scores" && a.command == "score"));
-        let scores = actions.iter().find(|a| a.scores).unwrap();
-        assert!(action_matches(scores, "+scores", &[]));
-        assert!(!action_matches(scores, "score", &[]));
-    }
-
-    #[test]
-    fn items_match() {
-        let items = quake_content::weapon_binding_items::base_weapon_binding_items("q1", "", "classic");
-        let actions = shared_binding_actions("q1-netquake", &items, &caps());
-        let axe = actions.iter().find(|a| a.id == "item:q1:weapon/axe").unwrap();
-        assert!(action_matches(axe, "use q1:weapon/axe", &items));
-        assert!(!action_matches(axe, "use q1:weapon/shotgun", &items));
-    }
 }

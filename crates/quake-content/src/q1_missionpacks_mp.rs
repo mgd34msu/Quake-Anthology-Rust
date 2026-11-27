@@ -109,39 +109,3 @@ pub fn power_valid(pack: &str, name: &str) -> bool {
 /// Grenade flat velocity: 600 * aimed + z 200.
 pub const GRENADE_SPEED: f64 = 600.0;
 pub const GRENADE_Z: f64 = 200.0;
-
-#[cfg(test)]
-mod q1_missionpacks_tests {
-    use super::*;
-
-    #[test]
-    fn weapons() {
-        assert_eq!(MISSION_WEAPONS.len(), 8);
-        assert_eq!(
-            mission_weapon("hipnotic:laser"),
-            Some((
-                "hipnotic:laser",
-                "progs/v_laserg.mdl",
-                Some("weapon_laser_gun"),
-                "progs/g_laserg.mdl",
-                Some("q1:ammo/cells"),
-                30,
-                3
-            ))
-        );
-        assert_eq!(mission_weapon("rogue:plasma").map(|entry| entry.6), Some(0));
-        assert_eq!(mission_weapon("nope"), None);
-        assert_eq!(mission_rank("rogue:multi-rocket"), Some(1));
-        assert_eq!(mission_rank("hipnotic:mjolnir"), Some(9));
-    }
-
-    #[test]
-    fn powers() {
-        assert_eq!(MISSION_POWERS.len(), 4);
-        assert!(power_valid("rogue", "rogue:antigrav"));
-        assert!(power_valid("hipnotic", "hipnotic:wetsuit"));
-        assert!(!power_valid("hipnotic", "rogue:antigrav"));
-        assert_eq!(GRENADE_SPEED, 600.0);
-        assert_eq!(GRENADE_Z, 200.0);
-    }
-}

@@ -36,7 +36,7 @@ pub fn travel_walk<
     let mut direction = horizontal(state.origin(), reach.start);
     let mut distance = length3(direction) as f64;
     direction = normalize3(direction);
-    let waypoint = reach.graph_edge.source.is_constructed();
+    let waypoint = !reach.graph_edge.source.is_aas();
     if !waypoint {
         step.check_blocked(state, direction, true, &mut result);
     }
@@ -345,7 +345,7 @@ pub fn travel_jump<
     let mut result = BotMoveResult::new();
     let mut run_start = step.jump_run_start(state, reach);
     let mut direction = normalize3(horizontal(reach.start, run_start));
-    if !reach.graph_edge.source.is_constructed() {
+    if reach.graph_edge.source.is_aas() {
         let start = vec3(reach.start.x, reach.start.y, reach.start.z + 1.0);
         run_start = ma(reach.start, 80.0, direction);
         let mut scan_distance = 0.0;

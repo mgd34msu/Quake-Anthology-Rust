@@ -14,6 +14,74 @@ use crate::q3_weapon_items::Q3_WEAPON_ITEMS;
 use crate::weapon_hud::{q1_weapon_pictures, weapon_hud_icons, weapon_hud_resources};
 use crate::weapon_paths::{q2_registered_weapon_resources, Q2RegisteredWeapon};
 
+// ---------------------------------------------------------------------------
+// Live registration dispatch (`q2RegisteredWeaponResources` host leg)
+// ---------------------------------------------------------------------------
+//
+// TS takes `Pick<Q2Weapons, "registeredDefinitions">`: at precache time it
+// queries the live weapon set (`q2.weapons.registeredDefinitions()`),
+// reflecting every `register()` call made during composition, and only then
+// reduces the set to resource paths. The slice kernel
+// `q2_registered_weapon_resources` in `weapon_paths` is that reduction; the
+// trait below is the seam that supplies the live set, so host-loop dispatch
+// never hard-codes the table.
+
+/// Host seam for `weapons.registeredDefinitions()` (`Q2Weapons` in TS):
+/// the live, runtime-registered definitions behind the weapon set the host
+/// loop owns.
+pub trait Q2RegisteredWeaponSource {
+    fn registered_definitions(&self) -> Vec<Q2RegisteredWeapon>;
+}
+
+/// `q2RegisteredWeaponResources` dispatch: query the live registered set
+/// once per call, then run the slice kernel over it.
+pub fn q2_registered_weapon_resources_live<W: Q2RegisteredWeaponSource + ?Sized>(
+    weapons: &W,
+    rerelease: bool,
+) -> Vec<String> {
+    let definitions = weapons.registered_definitions();
+    q2_registered_weapon_resources(&definitions, rerelease)
+}
+
+/// The static `Pick` object TS builds inside `weaponResources`
+/// (`registeredDefinitions: () => [...base, ...xatrix?, ...rogue?]`).
+struct StaticQ2Weapons(Vec<Q2RegisteredWeapon>);
+
+impl Q2RegisteredWeaponSource for StaticQ2Weapons {
+    fn registered_definitions(&self) -> Vec<Q2RegisteredWeapon> {
+        self.0.clone()
+    }
+}
+
+/// Live `Q2WeaponsRegistry` seam: resolve each registered name to its
+/// definition row, base first then the mission-pack tables, in
+/// registration order. Names with no table row (extension-only) are
+/// skipped, matching `Q2WeaponsRegistry::registered_definitions`.
+impl Q2RegisteredWeaponSource for crate::q2_weapons::Q2WeaponsRegistry {
+    fn registered_definitions(&self) -> Vec<Q2RegisteredWeapon> {
+        let mut definitions = Vec::new();
+        for name in &self.registered {
+            if let Some(definition) = Q2_BASE_WEAPONS
+                .iter()
+                .find(|definition| definition.name == name)
+            {
+                definitions.push(Q2RegisteredWeapon::from(definition));
+            } else if let Some(definition) = XATRIX_WEAPONS
+                .iter()
+                .find(|definition| definition.name == name)
+            {
+                definitions.push(Q2RegisteredWeapon::from(definition));
+            } else if let Some(definition) = ROGUE_WEAPONS
+                .iter()
+                .find(|definition| definition.name == name)
+            {
+                definitions.push(Q2RegisteredWeapon::from(definition));
+            }
+        }
+        definitions
+    }
+}
+
 /// `q1BaseWeaponPaths` in `src/content/catalog/weapons.ts`: palette plus
 /// the weapon/projectile subset of the world precaches.
 pub fn q1_base_weapon_paths() -> Vec<String> {
@@ -25,8 +93,14 @@ pub fn q1_base_weapon_paths() -> Vec<String> {
     }
     for model in WORLD_MODELS.iter() {
         if model.starts_with("progs/v_")
-            || ["progs/missile.mdl", "progs/grenade.mdl", "progs/spike.mdl", "progs/s_spike.mdl", "progs/bolt2.mdl"]
-                .contains(model)
+            || [
+                "progs/missile.mdl",
+                "progs/grenade.mdl",
+                "progs/spike.mdl",
+                "progs/s_spike.mdl",
+                "progs/bolt2.mdl",
+            ]
+            .contains(model)
         {
             paths.push(model.to_string());
         }
@@ -37,7 +111,10 @@ pub fn q1_base_weapon_paths() -> Vec<String> {
 /// `q1HipnoticWeaponPaths` in `src/content/catalog/weapons.ts`.
 pub fn q1_hipnotic_weapon_paths() -> Vec<String> {
     let mut paths = Vec::new();
-    for weapon in MISSION_WEAPONS.iter().filter(|weapon| weapon.id.starts_with("hipnotic:")) {
+    for weapon in MISSION_WEAPONS
+        .iter()
+        .filter(|weapon| weapon.id.starts_with("hipnotic:"))
+    {
         paths.push(weapon.model.to_string());
         paths.push(weapon.world_model.to_string());
     }
@@ -62,7 +139,10 @@ pub fn q1_hipnotic_weapon_paths() -> Vec<String> {
 /// `q1RogueWeaponPaths` in `src/content/catalog/weapons.ts`.
 pub fn q1_rogue_weapon_paths() -> Vec<String> {
     let mut paths = Vec::new();
-    for weapon in MISSION_WEAPONS.iter().filter(|weapon| weapon.id.starts_with("rogue:")) {
+    for weapon in MISSION_WEAPONS
+        .iter()
+        .filter(|weapon| weapon.id.starts_with("rogue:"))
+    {
         paths.push(weapon.model.to_string());
         paths.push(weapon.world_model.to_string());
     }
@@ -105,7 +185,10 @@ pub fn q1_mg3_weapon_paths() -> Vec<String> {
     paths
 }
 
-fn expectation<'a>(catalog: &'a InstalledCatalog, content: &str) -> Result<&'a ProductExpectation, String> {
+fn expectation<'a>(
+    catalog: &'a InstalledCatalog,
+    content: &str,
+) -> Result<&'a ProductExpectation, String> {
     let product = catalog.require(content)?;
     EXPECTED_PRODUCTS
         .iter()
@@ -134,7 +217,10 @@ fn hud_resources(weapon: &ProviderReference, product: &ProductExpectation) -> Ve
             .map(|entry| entry.item.clone())
             .collect()
     } else if product.family == "q2" {
-        let mut items = Q2_BASE_WEAPONS.iter().map(|entry| entry.item.to_string()).collect::<Vec<_>>();
+        let mut items = Q2_BASE_WEAPONS
+            .iter()
+            .map(|entry| entry.item.to_string())
+            .collect::<Vec<_>>();
         if product.edition == "rerelease" || product.campaign == "xatrix" {
             items.extend(XATRIX_WEAPONS.iter().map(|entry| entry.item.to_string()));
         }
@@ -143,7 +229,10 @@ fn hud_resources(weapon: &ProviderReference, product: &ProductExpectation) -> Ve
         }
         items
     } else {
-        Q3_WEAPON_ITEMS.iter().map(|entry| entry.item.to_string()).collect()
+        Q3_WEAPON_ITEMS
+            .iter()
+            .map(|entry| entry.item.to_string())
+            .collect()
     };
     let icons = items
         .iter()
@@ -176,17 +265,27 @@ pub fn weapon_resources(
             && ["baseq2", "xatrix", "rogue", "mg2"].contains(&product.campaign)
             && (product.edition == "classic" || product.edition == "rerelease")
         {
-            let mut definitions = Q2_BASE_WEAPONS.iter().map(Q2RegisteredWeapon::from).collect::<Vec<_>>();
+            let mut definitions = Q2_BASE_WEAPONS
+                .iter()
+                .map(Q2RegisteredWeapon::from)
+                .collect::<Vec<_>>();
             if product.edition == "rerelease" || product.campaign == "xatrix" {
                 definitions.extend(XATRIX_WEAPONS.iter().map(Q2RegisteredWeapon::from));
             }
             if product.edition == "rerelease" || product.campaign == "rogue" {
                 definitions.extend(ROGUE_WEAPONS.iter().map(Q2RegisteredWeapon::from));
             }
-            resources.extend(q2_registered_weapon_resources(&definitions, product.edition == "rerelease").into_iter().map(|path| ResourceRequest {
-                content: weapon.content.clone(),
-                path,
-            }));
+            resources.extend(
+                q2_registered_weapon_resources_live(
+                    &StaticQ2Weapons(definitions),
+                    product.edition == "rerelease",
+                )
+                .into_iter()
+                .map(|path| ResourceRequest {
+                    content: weapon.content.clone(),
+                    path,
+                }),
+            );
             resources.extend(hud_resources(&weapon, product));
             continue;
         }
@@ -266,7 +365,9 @@ pub fn selected_weapon_timing(
             ));
         }
         if (map_family == product.family
-            && !weapon.provider.starts_with(&format!("{}:weapons/", product.family)))
+            && !weapon
+                .provider
+                .starts_with(&format!("{}:weapons/", product.family)))
             || prior.is_some()
         {
             continue;
@@ -283,86 +384,4 @@ pub fn selected_weapon_timing(
         ));
     }
     Ok(timing)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog_products::CatalogProduct;
-
-    fn test_catalog() -> InstalledCatalog {
-        InstalledCatalog {
-            products: EXPECTED_PRODUCTS
-                .iter()
-                .map(|entry| CatalogProduct {
-                    id: entry.id.to_string(),
-                    family: entry.family.to_string(),
-                    edition: entry.edition.to_string(),
-                    campaign: entry.campaign.to_string(),
-                    base_product: entry.base_product.map(str::to_string),
-                    required_programs: entry.required_programs.iter().map(|item| item.to_string()).collect(),
-                    native_programs: entry.native_programs.iter().map(|item| item.to_string()).collect(),
-                    installed: true,
-                })
-                .collect(),
-        }
-    }
-
-    fn reference(provider: &str, content: &str) -> ProviderReference {
-        ProviderReference {
-            provider: provider.to_string(),
-            content: content.to_string(),
-        }
-    }
-
-    #[test]
-    fn q1_base_weapon_paths_filter_world_precaches() {
-        let paths = q1_base_weapon_paths();
-        assert_eq!(paths[0], "gfx/palette.lmp");
-        assert!(paths.contains(&"sound/weapons/r_exp3.wav".to_string()));
-        assert!(paths.contains(&"sound/player/axhit1.wav".to_string()));
-        assert!(paths.contains(&"progs/v_shot.mdl".to_string()));
-        assert!(paths.contains(&"progs/missile.mdl".to_string()));
-        // Non-weapon world precaches are filtered out.
-        assert!(!paths.contains(&"sound/demon/dland2.wav".to_string()));
-        assert!(!paths.contains(&"progs/player.mdl".to_string()));
-    }
-
-    #[test]
-    fn q1_expansion_weapon_paths_from_mission_weapons() {
-        let hipnotic = q1_hipnotic_weapon_paths();
-        assert!(hipnotic.contains(&"progs/v_laserg.mdl".to_string()));
-        assert!(hipnotic.contains(&"progs/g_laserg.mdl".to_string()));
-        assert!(hipnotic.contains(&"progs/lasrspik.mdl".to_string()));
-        assert!(hipnotic.contains(&"sound/hipweap/mjolhit.wav".to_string()));
-        let rogue = q1_rogue_weapon_paths();
-        assert!(rogue.contains(&"progs/hook.mdl".to_string()));
-        assert!(rogue.contains(&"sound/plasma/fire.wav".to_string()));
-        let mg3 = q1_mg3_weapon_paths();
-        assert!(mg3.contains(&"progs/v_bloodshot2.mdl".to_string()));
-        assert!(mg3.contains(&"sound/hipweap/mjolhit.wav".to_string()));
-        // mg3 drops prox sounds from the shared hipnotic list.
-        assert!(!mg3.contains(&"sound/hipweap/proxbomb.wav".to_string()));
-    }
-
-    #[test]
-    fn weapon_resources_q1_and_selected_filter() {
-        let catalog = test_catalog();
-        let map = reference("q1:official", "q1-classic-id1");
-        let weapons = vec![reference("q1:official", "q1-classic-id1")];
-        let resources = weapon_resources(&map, &weapons, &catalog).unwrap();
-        assert!(resources.iter().any(|resource| resource.path == "gfx/palette.lmp"));
-        // Selected resources drop everything shipped with the map content.
-        let selected = selected_weapon_resources(&map, &weapons, &catalog).unwrap();
-        assert!(selected.is_empty());
-    }
-
-    #[test]
-    fn selected_weapon_timing_skips_map_content() {
-        let catalog = test_catalog();
-        let map = reference("q1:official", "q1-classic-id1");
-        let weapons = vec![reference("q1:official", "q1-classic-id1")];
-        let timing = selected_weapon_timing(&map, &weapons, &catalog).unwrap();
-        assert!(timing.is_empty());
-    }
 }

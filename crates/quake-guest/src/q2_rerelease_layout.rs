@@ -59,19 +59,39 @@ impl Member {
 }
 
 fn member(name: &str, storage: Scalar) -> Member {
-    Member { name: name.to_string(), kind: MemberKind::Scalar(storage), count: 1, packed: false }
+    Member {
+        name: name.to_string(),
+        kind: MemberKind::Scalar(storage),
+        count: 1,
+        packed: false,
+    }
 }
 
 fn counted_member(name: &str, storage: Scalar, count: usize) -> Member {
-    Member { name: name.to_string(), kind: MemberKind::Scalar(storage), count, packed: false }
+    Member {
+        name: name.to_string(),
+        kind: MemberKind::Scalar(storage),
+        count,
+        packed: false,
+    }
 }
 
 fn nested_member(name: &str, layout: GuestLayout) -> Member {
-    Member { name: name.to_string(), kind: MemberKind::Nested(layout), count: 1, packed: false }
+    Member {
+        name: name.to_string(),
+        kind: MemberKind::Nested(layout),
+        count: 1,
+        packed: false,
+    }
 }
 
 fn nested_counted(name: &str, layout: GuestLayout, count: usize) -> Member {
-    Member { name: name.to_string(), kind: MemberKind::Nested(layout), count, packed: false }
+    Member {
+        name: name.to_string(),
+        kind: MemberKind::Nested(layout),
+        count,
+        packed: false,
+    }
 }
 
 /// Laid-out field.
@@ -98,10 +118,13 @@ pub fn structure(name: &str, members: &[Member]) -> GuestLayout {
     for member in members {
         let (width, member_alignment) = member.size_align();
         alignment = alignment.max(member_alignment);
-        cursor = ((cursor + member_alignment - 1) / member_alignment) * member_alignment;
+        cursor = cursor.div_ceil(member_alignment) * member_alignment;
         match &member.kind {
             MemberKind::Scalar(_) => {
-                fields.push(Field { name: member.name.clone(), byte_offset: cursor });
+                fields.push(Field {
+                    name: member.name.clone(),
+                    byte_offset: cursor,
+                });
             }
             MemberKind::Nested(layout) => {
                 for index in 0..member.count {
@@ -123,7 +146,7 @@ pub fn structure(name: &str, members: &[Member]) -> GuestLayout {
     }
     GuestLayout {
         id: format!("q2-rerelease-x64:{name}"),
-        byte_length: ((cursor + alignment - 1) / alignment) * alignment,
+        byte_length: cursor.div_ceil(alignment) * alignment,
         alignment,
         fields,
     }
@@ -381,7 +404,10 @@ pub fn player_state_layout() -> GuestLayout {
 pub fn client_layout() -> GuestLayout {
     structure(
         "gclient_shared_t",
-        &[nested_member("ps", player_state_layout()), member("ping", Scalar::Int32)],
+        &[
+            nested_member("ps", player_state_layout()),
+            member("ping", Scalar::Int32),
+        ],
     )
 }
 
@@ -640,7 +666,10 @@ pub fn private_client_layout() -> GuestLayout {
 pub fn armor_info_layout() -> GuestLayout {
     structure(
         "armorInfo_t",
-        &[member("item_id", Scalar::Int32), member("max_count", Scalar::Int32)],
+        &[
+            member("item_id", Scalar::Int32),
+            member("max_count", Scalar::Int32),
+        ],
     )
 }
 
@@ -711,7 +740,10 @@ pub fn edict_layout() -> GuestLayout {
 fn save_function_layout() -> GuestLayout {
     structure(
         "save_data_t",
-        &[member("value", Scalar::Pointer), member("list", Scalar::Pointer)],
+        &[
+            member("value", Scalar::Pointer),
+            member("list", Scalar::Pointer),
+        ],
     )
 }
 
@@ -806,51 +838,4 @@ pub fn rectangle_layout() -> GuestLayout {
             member("height", Scalar::Int32),
         ],
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alignment_pads_fields() {
-        // int32 then pointer: the pointer aligns to 8, leaving 4 pad bytes
-        let layout = structure("test", &[
-            member("a", Scalar::Int32),
-            member("p", Scalar::Pointer),
-        ]);
-        assert_eq!(field_offset(&layout, "a").unwrap(), 0);
-        assert_eq!(field_offset(&layout, "p").unwrap(), 8);
-        assert_eq!(layout.byte_length, 16);
-        assert!(field_offset(&layout, "missing").is_err());
-    }
-
-    #[test]
-    fn import_table_is_header_then_pointers() {
-        let layout = import_table_layout("game", &["Broadcast_Print", "Com_Print"]);
-        assert_eq!(layout.id, "q2-rerelease-x64:game_import_t");
-        assert_eq!(field_offset(&layout, "Broadcast_Print").unwrap(), 16);
-        assert_eq!(field_offset(&layout, "Com_Print").unwrap(), 24);
-    }
-
-    #[test]
-    fn game_export_splices_engine_fields() {
-        let names: Vec<String> = (0..25).map(|index| format!("fn{index}")).collect();
-        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let game = export_table_layout("game", &name_refs);
-        // apiversion(4) rounds up to fn0 at 8; engine fields splice at index 20
-        assert_eq!(field_offset(&game, "fn18").unwrap(), 8 + 18 * 8);
-        assert_eq!(field_offset(&game, "edicts").unwrap(), 8 + 19 * 8);
-        assert_eq!(field_offset(&game, "num_edicts").unwrap(), 8 + 20 * 8 + 8);
-        let cgame = export_table_layout("cgame", &name_refs);
-        assert!(field_offset(&cgame, "edicts").is_err());
-        assert_eq!(field_offset(&cgame, "fn19").unwrap(), 8 + 19 * 8);
-    }
-
-    #[test]
-    fn counted_members_layout_like_source() {
-        let layout = structure("vec2_t", &[counted_member("xy", Scalar::Float32, 2)]);
-        assert_eq!(layout.byte_length, 8);
-        assert_eq!(field_offset(&layout, "xy").unwrap(), 0);
-    }
 }

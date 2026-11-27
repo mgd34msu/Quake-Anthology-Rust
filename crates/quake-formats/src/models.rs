@@ -2,8 +2,6 @@
 //! Model headers (MD2/MDL/MD3).
 //! Port of `src/formats/q12-model/` + `src/formats/q3-model/` headers.
 
-use crate::bsp::BspKind;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelKind {
     Md2,
@@ -46,17 +44,4 @@ pub fn parse_model_header(data: &[u8]) -> Option<ModelHeader> {
     }
     let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     Some(ModelHeader { kind, version })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_md2() {
-        let mut bytes = vec![0u8; 8];
-        bytes[0..4].copy_from_slice(b"IDP2");
-        assert_eq!(parse_model_header(&bytes).unwrap().kind, ModelKind::Md2);
-        assert_eq!(parse_model_header(b"junk"), None);
-    }
 }

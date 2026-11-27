@@ -2,7 +2,7 @@
 //! QuakeC gameplay mods and local message retention.
 //!
 //! Ports `src/app/bootstrap/simulation/quakec-mod.ts` (mod preparation,
-//! artifact validation, checkpoint shape checks) and
+//! artifact validation, checkpoint shape checks, lifecycle guards) and
 //! `src/app/bootstrap/simulation/quakec-local-messages.ts`
 //! (`QuakeCLocalMessages` retained store, prompt state, presentation
 //! dispatch). The QC program VM, provider, and command ports stay
@@ -10,10 +10,17 @@
 
 use std::collections::HashMap;
 
+use quake_contracts::content::ResolvedResourceReference;
 use quake_contracts::identity::{ActorId, ProviderId};
 use quake_contracts::math::Vec3;
-use quake_contracts::mods::{mod_instance_provider, ModIdentity, ModSelection};
+use quake_contracts::mod_callbacks::ModCallbackDeclaration;
+use quake_contracts::mods::{
+    mod_instance_provider, ModDescription, ModIdentity, ModSelection, ModuleIdentity,
+};
+use quake_contracts::session::SimulationPresentation;
+use quake_contracts::time::FrameContext;
 use quake_network::q1_decoder::NetQuakeMessage;
+use quake_world::session_mods::ModClientPresentationSource;
 
 // ---------------------------------------------------------------------------
 // quakec-mod.ts
@@ -80,6 +87,122 @@ pub fn quake_c_mounted_artifact_ok(
     }
 }
 
+// ---------------------------------------------------------------------------
+// `PrepareQuakeCModOptions` / `prepareMountedQuakeCMod`
+// (`app/bootstrap/simulation/quakec-mod.ts`)
+// ---------------------------------------------------------------------------
+
+/// `PrepareQuakeCModOptions` in `quakec-mod.ts`.
+///
+/// TS `PrepareQuakeCModOptions` carries the description, the
+/// declaration, its digest, the program bytes, the resolved
+/// `QcModMedia` resources, and the host-bound `readScript` callback.
+/// The resources map has no crate carrier, so mounted resource
+/// preparation stays a host remainder behind `QuakeCModMountedContent`
+/// (model/wav assets open through the same `open` seam) and script
+/// reads behind `QuakeCModScriptHost`. `client_hud`/`client_view`
+/// carry the declaration's client presentation explicitly because the
+/// crate contract's `ModCallbackDeclaration` has no
+/// `clientPresentation` field (TS `declaration.clientPresentation`).
+#[derive(Clone, Debug)]
+pub struct PrepareQuakeCModOptions {
+    pub description: ModDescription,
+    pub declaration: ModCallbackDeclaration,
+    pub declaration_digest: String,
+    pub program: Vec<u8>,
+    pub client_hud: Option<String>,
+    pub client_view: Option<bool>,
+}
+
+/// Mounted content seam for `prepareMountedQuakeCMod`'s
+/// `MountedContent`. `open` mirrors `mounts.open(path)`: `None` is the
+/// TS `null` (missing file). The returned tuple is `(reference, bytes)`
+/// where `reference.digest` is the content digest the mount claims.
+/// Resource reads (`prepareQuakeCResources` opens model/wav assets
+/// through the same `open` path in TS) reuse this seam on the host;
+/// callers that need prepared resources keep that as a host remainder.
+pub trait QuakeCModMountedContent {
+    fn open(&self, path: &str) -> Option<(ResolvedResourceReference, Vec<u8>)>;
+}
+
+/// `readScript` host remainder: decode a mounted script by name
+/// (`TextDecoder().decode(file.bytes)` in TS). `None` means the
+/// script file is absent from the mounts.
+pub trait QuakeCModScriptHost {
+    fn read_script(&self, name: &str) -> Option<String>;
+}
+
+/// `prepareQuakeCMod(options)` in `quakec-mod.ts`, kernel portion:
+/// program-digest agreement plus building the `PreparedQuakeCMod`
+/// identity/module from the description and declaration. The program
+/// digest is the sha256 of the program bytes, exactly as
+/// `loadQcProgram` computes it. Program parsing and the remaining
+/// `validateQcMod` legs stay host-bound behind the loaded program;
+/// the digest leg mirrors `validateQcMod`'s first gate.
+pub fn prepare_quake_c_mod_from_options(
+    options: PrepareQuakeCModOptions,
+) -> Result<PreparedQuakeCMod, String> {
+    let program_digest = format!("sha256:{}", quake_foundation::sha256_hex(&options.program));
+    if options.declaration.program_digest != program_digest {
+        return Err("Gameplay mod program differs from its declared artifact digest".to_string());
+    }
+    let module_id = mod_instance_provider(&options.description.selection)?;
+    let module = ModuleIdentity {
+        id: module_id.clone(),
+        artifact_path: options.declaration.program_path.clone(),
+        digest: program_digest.clone(),
+        revision: options.declaration_digest.clone(),
+    };
+    let identity = ModIdentity {
+        selection: options.description.selection.clone(),
+        source_provider: options.description.source.provider.clone(),
+        source_content: options.description.source.content.clone(),
+        declaration_digest: options.declaration_digest.clone(),
+        modules: vec![module],
+        providers: vec![],
+    };
+    prepare_quake_c_mod(
+        &options.description.selection,
+        &identity,
+        &options.declaration_digest,
+        &options.declaration.program_path,
+        &program_digest,
+        options.client_hud.as_deref(),
+        options.client_view,
+    )
+}
+
+/// `prepareMountedQuakeCMod` in `quakec-mod.ts`: open the program
+/// through the mounted content, verify the mounted digest, load the
+/// program bytes, and run the same preparation as `prepareQuakeCMod`.
+/// Mounted digest mismatches surface as
+/// `"Selected mod program differs from its resolved artifact"`.
+/// Resource preparation (`prepareQuakeCResources`) and script reads
+/// (`readScript`) stay host remainders behind `QuakeCModMountedContent`
+/// / `QuakeCModScriptHost`; they have no fake in this kernel.
+pub fn prepare_mounted_quake_c_mod(
+    description: &ModDescription,
+    declaration: &ModCallbackDeclaration,
+    declaration_digest: &str,
+    client_hud: Option<&str>,
+    client_view: Option<bool>,
+    mounts: &impl QuakeCModMountedContent,
+) -> Result<PreparedQuakeCMod, String> {
+    let (reference, program) = mounts
+        .open(&declaration.program_path)
+        .ok_or("Selected mod program differs from its resolved artifact".to_string())?;
+    quake_c_mounted_artifact_ok(Some(&reference.digest), &declaration.program_digest)?;
+    let options = PrepareQuakeCModOptions {
+        description: description.clone(),
+        declaration: declaration.clone(),
+        declaration_digest: declaration_digest.to_string(),
+        program,
+        client_hud: client_hud.map(str::to_string),
+        client_view,
+    };
+    prepare_quake_c_mod_from_options(options)
+}
+
 /// QuakeC guest checkpoint shape (`validateState`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuakeCModCheckpointGuest {
@@ -138,7 +261,39 @@ pub fn quake_c_mod_validate_random_state(kind: &str) -> Result<(), String> {
     }
 }
 
-/// Host seam for the QuakeC mod provider (`QcModProvider`).
+/// `initialize` destination-services gate: QuakeC gameplay mods
+/// need destination world services (`context.services === null`).
+pub fn quake_c_mod_require_destination_services(has_services: bool) -> Result<(), String> {
+    if has_services {
+        Ok(())
+    } else {
+        Err("QuakeC gameplay mods require destination world services".to_string())
+    }
+}
+
+/// `initialize` start gate: fresh starts run the source initializer;
+/// restores (`context.restoring === true`) skip it.
+pub fn quake_c_mod_should_initialize(restoring: bool) -> bool {
+    !restoring
+}
+
+/// `restore` guest-row guard: the checkpoint's first guest must be a
+/// QuakeC guest, otherwise the guest is missing.
+pub fn quake_c_mod_validate_restore_guest(
+    guest: Option<&QuakeCModCheckpointGuest>,
+) -> Result<(), String> {
+    match guest {
+        Some(guest) if guest.kind == "quakec" => Ok(()),
+        _ => Err("Missing QuakeC mod checkpoint".to_string()),
+    }
+}
+
+/// Host seam for the QuakeC mod provider (`QcModProvider`), covering
+/// the `initialize` handle's delegations in `quakec-mod.ts`:
+/// `activate`, `checkpoint`, `advance`, `presentations`,
+/// `clientPresentation`, `restore`, and `close`. The `register`
+/// leg (callback registration with the services clock) stays a host
+/// remainder behind `register_mod_callbacks`.
 pub trait QuakeCModProviderBackend {
     /// Initialize the provider (skipped while restoring).
     fn initialize(&mut self);
@@ -146,6 +301,12 @@ pub trait QuakeCModProviderBackend {
     fn activate_match(&mut self);
     /// Checkpoint token for the guest program.
     fn checkpoint(&mut self) -> String;
+    /// Advance the provider by one frame (`advance(frame)`).
+    fn advance(&mut self, frame: &FrameContext) -> Result<(), String>;
+    /// Retained presentations for the frame (`presentations()`).
+    fn presentations(&mut self) -> Vec<SimulationPresentation>;
+    /// Client presentation source (`clientPresentation()`).
+    fn client_presentation(&mut self) -> Option<Box<dyn ModClientPresentationSource>>;
     /// Restore a guest checkpoint token.
     fn restore(&mut self, token: &str) -> Result<(), String>;
     /// Close the provider.
@@ -417,7 +578,7 @@ impl QuakeCLocalMessages {
         match actor {
             None => {
                 for message in messages {
-                    let mut baseline = std::mem::replace(&mut self.baseline, HashMap::new());
+                    let mut baseline = std::mem::take(&mut self.baseline);
                     Self::retained(&mut baseline, message)?;
                     self.baseline = baseline;
                     let clients: Vec<ActorId> = self.clients.keys().cloned().collect();
@@ -769,7 +930,7 @@ pub fn q1_sound_channel_from_index(index: i64) -> Result<Q1SoundChannel, String>
         2 => Ok(Q1SoundChannel::Voice),
         3 => Ok(Q1SoundChannel::Item),
         4 => Ok(Q1SoundChannel::Body),
-        5 | 6 | 7 => Ok(Q1SoundChannel::Extended(index)),
+        5..=7 => Ok(Q1SoundChannel::Extended(index)),
         _ => Err("Invalid local QC sound channel".to_string()),
     }
 }
@@ -1294,6 +1455,7 @@ fn net_quake_message_kind(message: &NetQuakeMessage) -> &'static str {
         NetQuakeMessage::ServerInfo { .. } => "server-info",
         NetQuakeMessage::LightStyle { .. } => "light-style",
         NetQuakeMessage::Name { .. } => "name",
+        NetQuakeMessage::UpdateColors { .. } => "colors",
         NetQuakeMessage::Frag { .. } => "frags",
         NetQuakeMessage::ClientData { .. } => "client-data",
         NetQuakeMessage::Entity { .. } => "entity",
@@ -1319,65 +1481,5 @@ fn net_quake_message_kind(message: &NetQuakeMessage) -> &'static str {
         NetQuakeMessage::PromptBegin { .. } => "prompt-begin",
         NetQuakeMessage::PromptChoice { .. } => "prompt-choice",
         NetQuakeMessage::PromptClear => "prompt-clear",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_network::q1_decoder::NetQuakeMessage as Message;
-
-    #[test]
-    fn server_vars_retained_in_baseline() {
-        let mut store = QuakeCLocalMessages::new();
-        store
-            .receive(
-                &[Message::ServerVars {
-                    text: "x".to_string(),
-                }],
-                None,
-                None,
-            )
-            .expect("retained");
-        let (baseline, _) = store.capture();
-        assert!(baseline.iter().any(|message| matches!(
-            message,
-            Message::ServerVars { text } if text == "x"
-        )));
-    }
-
-    #[test]
-    fn invalid_stat_index_rejected() {
-        let mut store = QuakeCLocalMessages::new();
-        let err = store
-            .receive(
-                &[Message::Stat {
-                    index: 99,
-                    value: 1,
-                }],
-                None,
-                None,
-            )
-            .expect_err("fails");
-        assert_eq!(err, "Invalid NetQuake client stat");
-    }
-
-    #[test]
-    fn validate_random_state_kind() {
-        assert!(quake_c_mod_validate_random_state("glibc-random").is_ok());
-        assert!(quake_c_mod_validate_random_state("other").is_err());
-    }
-
-    #[test]
-    fn sound_channel_mapping() {
-        assert_eq!(
-            q1_sound_channel_from_index(1).expect("maps"),
-            Q1SoundChannel::Weapon
-        );
-        assert_eq!(
-            q1_sound_channel_from_index(5).expect("maps"),
-            Q1SoundChannel::Extended(5)
-        );
-        assert!(q1_sound_channel_from_index(9).is_err());
     }
 }

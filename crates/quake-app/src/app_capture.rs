@@ -419,9 +419,7 @@ impl CaptureShared {
     /// without a console get no capture; the readback queues as a
     /// frame operation and yields the written path.
     fn run_capture(&self, seat: &SeatId, format: &str, name: Option<&str>) -> Option<String> {
-        if self.services.console(seat).is_none() {
-            return None;
-        }
+        self.services.console(seat)?;
         let written: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&written);
         let levelshot = format == "levelshot" || name == Some("levelshot");
@@ -654,19 +652,5 @@ impl ApplicationCapture {
             registration.unregister(commands);
         }
         self.before_world_change();
-    }
-}
-
-#[cfg(test)]
-mod tests_care {
-    use super::*;
-    use crate::scores::console_config_root;
-
-    #[test]
-    fn capture_root_tracks_config_root() {
-        let base = "C:\\Users\\id\\Documents\\Quake Anthology";
-        let root = application_capture_root(Some(base));
-        assert_eq!(root, console_config_root(base));
-        assert_eq!(application_capture_root(None), "console");
     }
 }

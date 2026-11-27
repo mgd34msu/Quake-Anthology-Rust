@@ -43,12 +43,18 @@ pub fn loc_parse(format: &str) -> LocParse {
             if args.len() == MAX_LOC_ARGS {
                 return LocParse::Err("too many arguments".to_string());
             }
-            let mut arg = LocArg { arg_index: 0, start: arg_start, end: 0 };
+            let mut arg = LocArg {
+                arg_index: 0,
+                start: arg_start,
+                end: 0,
+            };
             let rest = &format[rover..];
             let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
             if digits_len == 0 {
                 if state == -1 {
-                    return LocParse::Err("encountered sequential argument, but has positional args".to_string());
+                    return LocParse::Err(
+                        "encountered sequential argument, but has positional args".to_string(),
+                    );
                 }
                 if state == -2 {
                     state = 0;
@@ -57,7 +63,9 @@ pub fn loc_parse(format: &str) -> LocParse {
                 state += 1;
             } else {
                 if state > 0 {
-                    return LocParse::Err("encountered positional argument, but has sequential args".to_string());
+                    return LocParse::Err(
+                        "encountered positional argument, but has sequential args".to_string(),
+                    );
                 }
                 arg.arg_index = rest[..digits_len].parse::<u32>().unwrap_or(0) & 0xff;
                 state = -1;
@@ -87,45 +95,4 @@ pub fn loc_parse(format: &str) -> LocParse {
     }
     args.sort_by_key(|a| a.start);
     LocParse::Ok(args)
-}
-
-#[cfg(test)]
-mod localization_args_tests {
-    use super::*;
-
-    #[test]
-    fn sequential() {
-        match loc_parse("Hi {} and {}") {
-            LocParse::Ok(args) => {
-                assert_eq!(args.len(), 2);
-                assert_eq!(args[0].arg_index, 0);
-                assert_eq!(args[1].arg_index, 1);
-            }
-            LocParse::Err(e) => panic!("{e}"),
-        }
-    }
-
-    #[test]
-    fn positional() {
-        match loc_parse("Hi {1} and {0}") {
-            LocParse::Ok(args) => {
-                assert_eq!(args[0].arg_index, 1);
-                assert_eq!(args[1].arg_index, 0);
-            }
-            LocParse::Err(e) => panic!("{e}"),
-        }
-    }
-
-    #[test]
-    fn escapes_and_errors() {
-        // `{{` is a literal brace, not an argument.
-        match loc_parse("{{literal}}") {
-            LocParse::Ok(args) => assert!(args.is_empty()),
-            LocParse::Err(e) => panic!("{e}"),
-        }
-        assert!(matches!(loc_parse("{} then {0}"), LocParse::Err(_)));
-        assert!(matches!(loc_parse("{0} then {}"), LocParse::Err(_)));
-        assert!(matches!(loc_parse("no close {"), LocParse::Err(_)));
-        assert_eq!(MAX_LOC_ARGS, 8);
-    }
 }

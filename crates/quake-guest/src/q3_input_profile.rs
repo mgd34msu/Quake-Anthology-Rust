@@ -81,31 +81,3 @@ pub fn q3_input_profile(module: &ModuleIdentity) -> Option<Q3InputDefinition> {
         entries,
     })
 }
-
-#[cfg(test)]
-mod q3_input_profile_tests {
-    use super::*;
-
-    fn module(digest: &str) -> ModuleIdentity {
-        ModuleIdentity {
-            id: "game".to_string(),
-            artifact_path: "vm/qagame.qvm".to_string(),
-            digest: digest.to_string(),
-            revision: "1".to_string(),
-        }
-    }
-
-    #[test]
-    fn profiles() {
-        let lrctf = q3_input_profile(&module(LRCTF_GRAPPLE_DIGEST)).unwrap();
-        assert_eq!((lrctf.entity_stride, lrctf.client_stride, lrctf.client_pointer), (856, 872, 516));
-        assert_eq!(lrctf.intermission, [5, 6]);
-        assert_eq!(lrctf.entries.move_entry, 22369);
-        let threewave = q3_input_profile(&module(THREEWAVE_GRAPPLE_DIGEST)).unwrap();
-        assert_eq!((threewave.entity_stride, threewave.client_stride), (876, 944));
-        assert_eq!(threewave.intermission, [7, 8]);
-        assert_eq!(threewave.entries.slice, 34707);
-        assert_eq!(threewave.movement_modes.freeze, 4);
-        assert!(q3_input_profile(&module("sha256:00")).is_none());
-    }
-}

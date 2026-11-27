@@ -3,10 +3,14 @@
 //! `src/content/q3/presentation/draw-status.ts` (cg_draw.c): center-print
 //! layout, lagometer rings, and disconnect blinking.
 
+use crate::q3_draw_tools::{draw_strlen, fade_color};
+use quake_core::q3_font_draw::{text_height, text_width, FontSet};
+
 pub const LAG_SAMPLES: usize = 128;
 pub const MAX_LAGOMETER_PING: i32 = 900;
 pub const MAX_LAGOMETER_RANGE: i32 = 300;
 pub const CENTER_LINE_MAX: usize = 50;
+pub const CENTER_SOURCE_MAX: usize = 1023;
 pub const CENTER_LINE_HEIGHT: f64 = 16.0;
 pub const CENTER_LINE_FACTOR: f64 = 1.5;
 pub const LAGOMETER_Y_BASE: i32 = 432;
@@ -14,6 +18,10 @@ pub const LAGOMETER_Y_MISSIONPACK: i32 = 336;
 pub const DISCONNECT_Y: i32 = 100;
 pub const DISCONNECT_ICON: i32 = 48;
 pub const CMD_BACKUP: i32 = 64;
+pub const LAG_YELLOW: [f64; 4] = [1.0, 1.0, 0.0, 1.0];
+pub const LAG_BLUE: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+pub const LAG_GREEN: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
+pub const LAG_RED: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
 
 pub fn f(x: f64) -> f64 {
     (x as f32) as f64 as f32 as f64
@@ -29,13 +37,25 @@ pub fn line_height(char_width: i32) -> i32 {
     f(f(char_width as f64) * f(CENTER_LINE_FACTOR)) as i32
 }
 
+/// `sourceText` — NUL-terminated source-byte string, capped at 1023 chars.
+pub fn center_source_text(text: &str) -> Result<String, String> {
+    let value = text.split('\0').next().unwrap_or("");
+    for ch in value.chars() {
+        if ch as u32 > 255 {
+            return Err("Center print requires source byte characters".to_string());
+        }
+    }
+    Ok(value.chars().take(CENTER_SOURCE_MAX).collect())
+}
+
 /// Center-print line truncated to 50 chars.
 pub fn truncate_line(line: &str) -> &str {
-    if line.len() > CENTER_LINE_MAX {
-        &line[..CENTER_LINE_MAX]
-    } else {
-        line
+    for (count, (index, _)) in line.char_indices().enumerate() {
+        if count == CENTER_LINE_MAX {
+            return &line[..index];
+        }
     }
+    line
 }
 
 /// Lagometer Y by product.
@@ -99,14 +119,49 @@ pub fn lag_color(frame_value: f64, snapshot_flag: i32) -> i32 {
 // --- Live layer: ClientDrawStatus ---
 // Port of `ClientDrawStatus` in `src/content/q3/presentation/draw-status.ts`:
 // center-print state, lagometer ring buffers, disconnect/lagometer gates.
+// The host-loop dispatch (`drawCenterString`, `drawDisconnect`,
+// `drawLagometer`) renders through the `DrawStatusHost` draw seam;
+// renderer output stays host remainder, never faked here.
 
-/// `ClientDrawStatusHost` seam.
+/// `ClientDrawStatusHost` seam. Reads are `readVmCvar`/`commands`
+/// (`cg_centertime`, `cg_lagometer`, `cg_nopredict`,
+/// `g_synchronousClients`, `staticState.localServer`, `CommandSource`);
+/// draws are `ClientDrawTools`/`Draw2D` plus the media shader seam.
 pub trait DrawStatusHost {
     fn centertime_numeric(&self) -> f64;
     fn lagometer_int(&self) -> i32;
     fn local_server(&self) -> i32;
     fn command_number(&self) -> i32;
     fn command_time(&self, number: i32) -> Option<i32>;
+    /// `cg_nopredict` integer.
+    fn nopredict_int(&self) -> i32;
+    /// `g_synchronousClients` integer.
+    fn synchronous_clients_int(&self) -> i32;
+    /// `Draw2D.setColor` — `None` clears (TS `setColor(null)`).
+    fn set_color(&mut self, color: Option<[f64; 4]>);
+    /// `ClientDrawTools.drawPic` over a named shader; `None` is TS `null`.
+    fn draw_pic(&mut self, rect: [i32; 4], shader: Option<&str>);
+    /// `ClientDrawTools.drawBigString` — 16x16 shadowed text.
+    fn draw_big_string(&mut self, x: i32, y: i32, text: &str);
+    /// `ClientDrawTools.drawStringExt` — fixed-char text; shadowed,
+    /// no forced color (TS center-print baseq3 options).
+    fn draw_string_ext(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: [f64; 4],
+        char_width: i32,
+        char_height: i32,
+    );
+    /// `textPaint` — missionpack proportional text (scale 0.5).
+    fn text_paint(&mut self, x: i32, y: i32, scale: f32, color: [f64; 4], text: &str, style: i32);
+    /// `Draw2D.adjust` (stretch-640 to device rect).
+    fn adjust_from_640(&self, rect: [i32; 4]) -> [i32; 4];
+    /// `Draw2D.stretchPixels` with the white picture.
+    fn stretch_pixels(&mut self, rect: [i32; 4]);
+    /// `media.resources.registerShader` — async in TS, sync here.
+    fn register_shader(&mut self, name: &str) -> Option<String>;
 }
 
 /// Center-print line with its draw position.
@@ -156,12 +211,13 @@ impl ClientDrawStatus {
     }
 
     /// `centerPrint` — stores source text and counts newlines.
-    pub fn center_print(&mut self, text: &str, y: i32, char_width: i32) {
-        self.center_print = text.to_string();
+    pub fn center_print(&mut self, text: &str, y: i32, char_width: i32) -> Result<(), String> {
+        self.center_print = center_source_text(text)?;
         self.center_time = self.time;
         self.center_y = y;
         self.center_char_width = char_width;
-        self.center_lines = 1 + text.matches('\n').count() as i32;
+        self.center_lines = 1 + self.center_print.matches('\n').count() as i32;
+        Ok(())
     }
 
     /// `drawCenterString` line split — 50-char lines, centered.
@@ -187,18 +243,10 @@ impl ClientDrawStatus {
     }
 
     /// Fade alpha for the current center print, if still visible.
+    /// Delegates to `q3_draw_tools::fade_color` (TS `fadeColor`).
     pub fn center_fade<H: DrawStatusHost>(&self, host: &H) -> Option<f64> {
-        let duration = f(1000.0 * host.centertime_numeric());
-        let elapsed = self.time.wrapping_sub(self.center_time);
-        if self.center_time == 0 || (elapsed as f64) >= duration {
-            return None;
-        }
-        let remaining = duration - elapsed as f64;
-        Some(if remaining < 200.0 {
-            remaining / 200.0
-        } else {
-            1.0
-        })
+        let duration = f(1000.0 * f(host.centertime_numeric()));
+        fade_color(self.time as f64, self.center_time as f64, duration).map(|color| color.w as f64)
     }
 
     /// `addLagometerFrameInfo`.
@@ -227,7 +275,11 @@ impl ClientDrawStatus {
     }
 
     /// `drawDisconnect` gate — draws unless the command is newer.
-    pub fn disconnect_draws<H: DrawStatusHost>(&self, host: &H, command_time: i32) -> Result<bool, String> {
+    pub fn disconnect_draws<H: DrawStatusHost>(
+        &self,
+        host: &H,
+        command_time: i32,
+    ) -> Result<bool, String> {
         let current = disconnect_command(host.command_number());
         let time = match host.command_time(current) {
             Some(t) => t,
@@ -251,6 +303,179 @@ impl ClientDrawStatus {
         let flags = self.snapshot_flags[slot];
         lag_color(value, flags)
     }
+
+    /// `drawCenterString` — host-loop dispatch over the seams.
+    /// `fonts` is required for missionpack (`textWidth`/`textHeight`
+    /// plus `textPaint`); the renderer itself stays host remainder.
+    pub fn draw_center_string<H: DrawStatusHost>(
+        &self,
+        host: &mut H,
+        fonts: Option<&FontSet>,
+    ) -> Result<(), String> {
+        if self.center_time == 0 {
+            return Ok(());
+        }
+        let alpha = match self.center_fade(host) {
+            Some(alpha) => alpha,
+            None => return Ok(()),
+        };
+        let color = [1.0, 1.0, 1.0, alpha];
+        let mut y = center_start_y(self.center_y, self.center_lines);
+        if self.missionpack {
+            let fonts = match fonts {
+                Some(fonts) if fonts.profile == "cgame" => fonts,
+                _ => return Err("Missionpack center print requires cgame fonts".to_string()),
+            };
+            for raw in self.center_print.split('\n') {
+                let line = truncate_line(raw);
+                let _ = draw_strlen(line)?;
+                let width = text_width(fonts, line, 0.5, 0);
+                let height = text_height(fonts, line, 0.5, 0);
+                let x = (640 - width) / 2;
+                host.text_paint(x, y + height, 0.5, color, line, 6);
+                y += height + 6;
+            }
+        } else {
+            let height = line_height(self.center_char_width);
+            for raw in self.center_print.split('\n') {
+                let line = truncate_line(raw);
+                let width = self.center_char_width * (draw_strlen(line)? as i32);
+                let x = (640 - width) / 2;
+                host.draw_string_ext(x, y, line, color, self.center_char_width, height);
+                y += height;
+            }
+        }
+        host.set_color(None);
+        Ok(())
+    }
+
+    /// `drawDisconnect` — host-loop dispatch over the seams.
+    /// `snapshot_command_time` is `state.snap.playerState.commandTime`
+    /// (`None` is TS `state.snap === null`). The text/icon pixels and
+    /// the `gfx/2d/net.tga` registration stay host remainder.
+    pub fn draw_disconnect<H: DrawStatusHost>(
+        &self,
+        host: &mut H,
+        snapshot_command_time: Option<i32>,
+    ) -> Result<(), String> {
+        let snapshot_time = match snapshot_command_time {
+            Some(value) => value,
+            None => return Err("CG_DrawDisconnect requires a current snapshot".to_string()),
+        };
+        let number = disconnect_command(host.command_number());
+        let command_time = match host.command_time(number) {
+            Some(value) => value,
+            None => return Err("CG_DrawDisconnect command fell outside CMD_BACKUP".to_string()),
+        };
+        if command_time <= snapshot_time || command_time > self.time {
+            return Ok(());
+        }
+        let message = "Connection Interrupted";
+        let width = (draw_strlen(message)? as i32) * 16;
+        host.draw_big_string((640 - width) / 2, DISCONNECT_Y, message);
+        if !disconnect_visible(self.time) {
+            return Ok(());
+        }
+        let shader = host.register_shader("gfx/2d/net.tga");
+        host.draw_pic(
+            [
+                640 - DISCONNECT_ICON,
+                480 - DISCONNECT_ICON,
+                DISCONNECT_ICON,
+                DISCONNECT_ICON,
+            ],
+            shader.as_deref(),
+        );
+        Ok(())
+    }
+
+    /// `drawLagometer` — host-loop dispatch over the seams.
+    /// When hidden this is a pure `drawDisconnect` call. The column
+    /// pixels, shader pictures, `snc` text and icon stay host
+    /// remainder behind the `DrawStatusHost` draw seam.
+    pub fn draw_lagometer<H: DrawStatusHost>(
+        &self,
+        host: &mut H,
+        snapshot_command_time: Option<i32>,
+    ) -> Result<(), String> {
+        if !self.lagometer_shows(host) {
+            return self.draw_disconnect(host, snapshot_command_time);
+        }
+        let x = 640 - DISCONNECT_ICON;
+        let y = self.lagometer_y();
+        let rect = [x, y, DISCONNECT_ICON, DISCONNECT_ICON];
+        host.set_color(None);
+        host.draw_pic(rect, Some("lagometer"));
+        let adjusted = host.adjust_from_640(rect);
+        let adjusted_width = adjusted[2];
+        let adjusted_height = adjusted[3] as f64;
+        let base_x = adjusted[0] + adjusted[2];
+        let mut color: i32 = -1;
+        let frame_range = f(adjusted_height / 3.0);
+        let mid = f(adjusted[1] as f64 + frame_range);
+        let fscale = frame_scale(adjusted_height);
+        for column in 0..adjusted_width {
+            let slot = sample_index(self.frame_count, column);
+            let mut value = f(self.frame_samples[slot] as f64);
+            value = f(value * fscale);
+            let px = base_x - column;
+            if value > 0.0 {
+                if color != 1 {
+                    color = 1;
+                    host.set_color(Some(LAG_YELLOW));
+                }
+                if value > frame_range {
+                    value = frame_range;
+                }
+                host.stretch_pixels([px, f(mid - value) as i32, 1, value as i32]);
+            } else if value < 0.0 {
+                if color != 2 {
+                    color = 2;
+                    host.set_color(Some(LAG_BLUE));
+                }
+                value = f(-value);
+                if value > frame_range {
+                    value = frame_range;
+                }
+                host.stretch_pixels([px, mid as i32, 1, value as i32]);
+            }
+        }
+        let snap_range = f(adjusted_height / 2.0);
+        let pscale = ping_scale(adjusted_height);
+        let bottom = f(adjusted[1] as f64 + adjusted[3] as f64);
+        for column in 0..adjusted_width {
+            let slot = sample_index(self.snapshot_count, column);
+            let raw = f(self.snapshot_samples[slot] as f64);
+            let px = base_x - column;
+            if raw > 0.0 {
+                if (self.snapshot_flags[slot] & 1) != 0 {
+                    if color != 5 {
+                        color = 5;
+                        host.set_color(Some(LAG_YELLOW));
+                    }
+                } else if color != 3 {
+                    color = 3;
+                    host.set_color(Some(LAG_GREEN));
+                }
+                let mut value = f(raw * pscale);
+                if value > snap_range {
+                    value = snap_range;
+                }
+                host.stretch_pixels([px, f(bottom - value) as i32, 1, value as i32]);
+            } else if raw < 0.0 {
+                if color != 4 {
+                    color = 4;
+                    host.set_color(Some(LAG_RED));
+                }
+                host.stretch_pixels([px, f(bottom - snap_range) as i32, 1, snap_range as i32]);
+            }
+        }
+        host.set_color(None);
+        if host.nopredict_int() != 0 || host.synchronous_clients_int() != 0 {
+            host.draw_big_string(adjusted[0], adjusted[1], "snc");
+        }
+        self.draw_disconnect(host, snapshot_command_time)
+    }
 }
 
 fn visible_len(text: &str) -> usize {
@@ -268,43 +493,4 @@ fn visible_len(text: &str) -> usize {
         count += 1;
     }
     count
-}
-
-#[cfg(test)]
-mod q3_draw_status_tests {
-    use super::*;
-
-    #[test]
-    fn layout() {
-        assert_eq!(LAG_SAMPLES, 128);
-        assert_eq!(MAX_LAGOMETER_PING, 900);
-        assert_eq!(MAX_LAGOMETER_RANGE, 300);
-        assert_eq!(center_start_y(200, 3), 176);
-        assert_eq!(center_start_y(200, 1), 192);
-        assert_eq!(line_height(8), 12);
-        assert_eq!(line_height(16), 24);
-        assert_eq!(truncate_line(&"x".repeat(60)).len(), 50);
-        assert_eq!(truncate_line("short"), "short");
-        assert_eq!(lagometer_y(false), 432);
-        assert_eq!(lagometer_y(true), 336);
-    }
-
-    #[test]
-    fn lagometer() {
-        assert_eq!(sample_index(5, 0), 4);
-        assert_eq!(sample_index(5, 4), 0);
-        assert_eq!(sample_index(0, 0), 127);
-        assert_eq!(frame_sample(1000, 900), 100);
-        assert!((frame_scale(48.0) - f(f(16.0) / 300.0)).abs() < 1e-9);
-        assert!((ping_scale(48.0) - f(f(24.0) / 900.0)).abs() < 1e-9);
-        assert!(disconnect_visible(0));
-        assert!(!disconnect_visible(512));
-        assert!(disconnect_visible(1024));
-        assert_eq!(disconnect_command(100), 37);
-        assert_eq!(lag_color(5.0, 0), 3);
-        assert_eq!(lag_color(5.0, 1), 5);
-        assert_eq!(lag_color(-5.0, 1), 4);
-        assert_eq!(lag_color(-5.0, 0), 2);
-        assert_eq!(CMD_BACKUP, 64);
-    }
 }

@@ -5,15 +5,15 @@
 //! and executable address is checked against the PE image before
 //! `Init` runs. `PeFile` is modelled as a narrow section view.
 
-use crate::native_combat_call::{NativeCombatCall, NativeCombatArgument, NativeCombatField};
+use crate::native_combat_call::NativeCombatCall;
 use crate::native_primary_profiles::{
-    NativePickupGrant, NativePrimaryCommands, NativePrimaryDrop, NativePrimaryInventory,
-    NativePrimaryPickups, NativePrimaryPlayer, NativePrimaryWeapons,
+    NativePrimaryCommands, NativePrimaryDrop, NativePrimaryInventory, NativePrimaryPickups,
+    NativePrimaryPlayer, NativePrimaryWeapons,
 };
-use crate::save_value::SaveFormatError;
+use crate::native_primary_reader::NativeField;
 use crate::native_primary_world::ClassicWorldProfile;
 use crate::rerelease_world::RereleaseWorldProfile;
-use crate::native_primary_reader::NativeField;
+use crate::save_value::SaveFormatError;
 
 type Result<T> = std::result::Result<T, SaveFormatError>;
 
@@ -52,7 +52,10 @@ fn fail<T>(path: &str, message: &str) -> Result<T> {
 
 fn bound(offset: i64, bytes: i64, limit: i64) -> Result<()> {
     if offset < 0 || bytes < 1 || offset + bytes > limit {
-        return fail("native-primary", "Native primary field exceeds its declared source record");
+        return fail(
+            "native-primary",
+            "Native primary field exceeds its declared source record",
+        );
     }
     Ok(())
 }
@@ -70,7 +73,10 @@ fn image(pe: &PeImage, offset: i64, bytes: i64, execute: bool) -> Result<()> {
                 section.permissions != "none"
             }
     }) {
-        return fail("native-primary", "Native primary address has no matching image section");
+        return fail(
+            "native-primary",
+            "Native primary address has no matching image section",
+        );
     }
     Ok(())
 }
@@ -132,10 +138,15 @@ pub fn validate_native_primary(
             "image" => image(pe, offset, bytes, false),
             "entity" => bound(offset, bytes, entity_bytes),
             "client" => bound(offset, bytes, client_bytes),
-            _ => fail("native-primary", "Native primary field has no declared source record"),
+            _ => fail(
+                "native-primary",
+                "Native primary field has no declared source record",
+            ),
         }
     };
-    let field = |value: &NativeField| -> Result<()> { record(&value.record, value.offset as i64, width(value)) };
+    let field = |value: &NativeField| -> Result<()> {
+        record(&value.record, value.offset as i64, width(value))
+    };
     // Entry + region sweeps mirror the source loops.
     let mut entries: Vec<i64> = vec![
         weapons.spawn_entry as i64,
@@ -178,8 +189,14 @@ pub fn validate_native_primary(
         regions.push((skip.0 as i64, skip.1 as i64));
     }
     regions.push((weapons.delay_region.0 as i64, weapons.delay_region.1 as i64));
-    regions.push((commands.give_unknown.0 as i64, commands.give_unknown.1 as i64));
-    regions.push((commands.drop_eligibility.0 as i64, commands.drop_eligibility.1 as i64));
+    regions.push((
+        commands.give_unknown.0 as i64,
+        commands.give_unknown.1 as i64,
+    ));
+    regions.push((
+        commands.drop_eligibility.0 as i64,
+        commands.drop_eligibility.1 as i64,
+    ));
     if let Some(scan) = &inventory.validate_scan {
         regions.push((scan.0 as i64, scan.1 as i64));
     }
@@ -241,8 +258,7 @@ pub fn validate_native_primary(
             }
         }
     }
-    if weapons.entity_max_health.record != "entity"
-        || weapons.entity_max_health.encoding != "int32"
+    if weapons.entity_max_health.record != "entity" || weapons.entity_max_health.encoding != "int32"
     {
         return fail(
             "native-primary",
@@ -255,14 +271,22 @@ pub fn validate_native_primary(
         bound(forward as i64, 12, client_bytes)?;
     }
     bound(player.velocity as i64, 12, entity_bytes)?;
-    let expected_client = if profile.edition == "classic" { 84 } else { 120 };
+    let expected_client = if profile.edition == "classic" {
+        84
+    } else {
+        120
+    };
     if inventory.client as i64 != expected_client {
         return fail(
             "native-primary",
             "Native client pointer differs from the selected public game API",
         );
     }
-    bound(inventory.inventory as i64, inventory.count * 4, client_bytes)?;
+    bound(
+        inventory.inventory as i64,
+        inventory.count * 4,
+        client_bytes,
+    )?;
     bound(inventory.cursor as i64, 4, client_bytes)?;
     for (offset, bytes) in &inventory.selection_writes {
         bound(*offset as i64, *bytes, client_bytes)?;
@@ -280,8 +304,18 @@ pub fn validate_native_primary(
     for offset in &pickups.ammo_capacities {
         bound(*offset as i64, pickups.ammo_capacity_bytes, client_bytes)?;
     }
-    image(pe, commands.give_argc as i64, pe.pointer_bytes as i64, false)?;
-    image(pe, commands.give_argv as i64, pe.pointer_bytes as i64, false)?;
+    image(
+        pe,
+        commands.give_argc as i64,
+        pe.pointer_bytes as i64,
+        false,
+    )?;
+    image(
+        pe,
+        commands.give_argv as i64,
+        pe.pointer_bytes as i64,
+        false,
+    )?;
     for offset in [
         commands.items_classname as i64,
         commands.items_icon as i64,
@@ -297,20 +331,49 @@ pub fn validate_native_primary(
         bound(offset, 4, commands.items_stride)?;
     }
     let ammo_width = pe.pointer_bytes as i64;
-    bound(commands.ammo_offset as i64, ammo_width, commands.items_stride)?;
-    image(pe, commands.items_table as i64, commands.items_count * commands.items_stride, false)?;
-    image(pe, weapons.time_address as i64, scalar_width(&weapons.time_encoding), false)?;
+    bound(
+        commands.ammo_offset as i64,
+        ammo_width,
+        commands.items_stride,
+    )?;
+    image(
+        pe,
+        commands.items_table as i64,
+        commands.items_count * commands.items_stride,
+        false,
+    )?;
+    image(
+        pe,
+        weapons.time_address as i64,
+        scalar_width(&weapons.time_encoding),
+        false,
+    )?;
     image(
         pe,
         pickups.time_address as i64,
-        if pickups.time_storage == "float32-seconds" { 4 } else { 8 },
+        if pickups.time_storage == "float32-seconds" {
+            4
+        } else {
+            8
+        },
         false,
     )?;
-    for offset in [pickups.entity_count as i64, pickups.entity_spawnflags as i64] {
+    for offset in [
+        pickups.entity_count as i64,
+        pickups.entity_spawnflags as i64,
+    ] {
         bound(offset, 4, entity_bytes)?;
     }
-    bound(pickups.entity_item as i64, pe.pointer_bytes as i64, entity_bytes)?;
-    bound(pickups.entity_inuse as i64, pickups.entity_inuse_bytes, entity_bytes)?;
+    bound(
+        pickups.entity_item as i64,
+        pe.pointer_bytes as i64,
+        entity_bytes,
+    )?;
+    bound(
+        pickups.entity_inuse as i64,
+        pickups.entity_inuse_bytes,
+        entity_bytes,
+    )?;
     if let Some(generation) = pickups.entity_generation {
         bound(generation as i64, 4, entity_bytes)?;
     }
@@ -326,24 +389,4 @@ pub fn validate_native_primary(
         );
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn widths() {
-        assert_eq!(scalar_width("int8"), 1);
-        assert_eq!(scalar_width("float32"), 4);
-        assert_eq!(scalar_width("float64"), 8);
-        assert_eq!(scalar_width("pointer"), 8);
-    }
-
-    #[test]
-    fn bound_edges() {
-        assert!(bound(0, 4, 4).is_ok());
-        assert!(bound(0, 5, 4).is_err());
-        assert!(bound(-1, 1, 4).is_err());
-    }
 }

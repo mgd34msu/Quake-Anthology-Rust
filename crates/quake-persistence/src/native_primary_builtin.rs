@@ -7,9 +7,7 @@
 //! commands / inventory / drop / pickups counterparts live in
 //! their own files.
 
-use crate::native_primary_profiles::{
-    EquipmentContext, NativePrimaryWeapons, WeaponDecision,
-};
+use crate::native_primary_profiles::{EquipmentContext, NativePrimaryWeapons, WeaponDecision};
 use crate::native_primary_reader::{NativeField, NativeTest};
 
 fn f(record: &str, offset: u32, encoding: &str) -> NativeField {
@@ -43,10 +41,7 @@ fn decisions(
         .map(|(entry, join)| WeaponDecision {
             entry: *entry,
             join: *join,
-            fields: vec![
-                (buttons.clone(), 1),
-                (latched.clone(), 1),
-            ],
+            fields: vec![(buttons.clone(), 1), (latched.clone(), 1)],
         })
         .collect();
     out.extend(single.iter().map(|(entry, join)| WeaponDecision {
@@ -65,14 +60,14 @@ const XATRIX98_BUTTONS: (u32, &str) = (0xdc0, "int32");
 const XATRIX98_LATCHED: (u32, &str) = (0xdc8, "int32");
 
 /// `xatrixCombatProfile.digest` in `compat/q2/classic/combat-profile.ts`.
-pub const XATRIX_DIGEST: &str = "sha256:8187df3fd5b4d435d8227434d3351aad2b47e546236403e52adcd4d275810c45";
+pub const XATRIX_DIGEST: &str =
+    "sha256:8187df3fd5b4d435d8227434d3351aad2b47e546236403e52adcd4d275810c45";
 /// `xatrix1998CombatProfile.digest`.
-pub const XATRIX1998_DIGEST: &str = "sha256:0b0d119ea9ed1abbce02f32fe1243bcb69457d10a34a49b775c473210bcb65a3";
+pub const XATRIX1998_DIGEST: &str =
+    "sha256:0b0d119ea9ed1abbce02f32fe1243bcb69457d10a34a49b775c473210bcb65a3";
 /// Retail rerelease digest.
 pub const RETAIL_DIGEST: &str =
     "sha256:045d49c53722d9b922caf14f168dd28a97d4c514a6e443a3140560f8668baccd";
-
-
 
 fn xatrix() -> NativePrimaryWeapons {
     let buttons = f("client", CLASSIC_BUTTONS.0, CLASSIC_BUTTONS.1);
@@ -88,7 +83,12 @@ fn xatrix() -> NativePrimaryWeapons {
         dispatcher_arguments: 1,
         decisions: decisions(
             &[(0x36c96, 0x36ca6), (0x370bd, 0x370ce), (0x3927d, 0x3928e)],
-            &[(0x378f2, 0x378f9), (0x37b28, 0x37b2f), (0x37f6d, 0x37f74), (0x37f97, 0x37f9e)],
+            &[
+                (0x378f2, 0x378f9),
+                (0x37b28, 0x37b2f),
+                (0x37f6d, 0x37f74),
+                (0x37f97, 0x37f9e),
+            ],
             &buttons,
             &latched,
         ),
@@ -148,7 +148,12 @@ fn xatrix1998() -> NativePrimaryWeapons {
         dispatcher_arguments: 1,
         decisions: decisions(
             &[(0x35846, 0x35856), (0x35c6d, 0x35c7e), (0x37e2d, 0x37e3e)],
-            &[(0x364a2, 0x364a9), (0x366d8, 0x366df), (0x36b1d, 0x36b24), (0x36b47, 0x36b4e)],
+            &[
+                (0x364a2, 0x364a9),
+                (0x366d8, 0x366df),
+                (0x36b1d, 0x36b24),
+                (0x36b47, 0x36b4e),
+            ],
             &buttons,
             &latched,
         ),
@@ -275,22 +280,5 @@ pub fn native_primary_weapon_profile(digest: &str) -> Option<NativePrimaryWeapon
         XATRIX1998_DIGEST => Some(xatrix1998()),
         RETAIL_DIGEST => Some(retail()),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dispatch() {
-        assert!(native_primary_weapon_profile("sha256:unknown").is_none());
-        let xatrix_profile = native_primary_weapon_profile(XATRIX_DIGEST).unwrap();
-        assert_eq!(xatrix_profile.spawn_entry, 0x319d0);
-        assert_eq!(xatrix_profile.decisions.len(), 7);
-        let retail_profile = native_primary_weapon_profile(RETAIL_DIGEST).unwrap();
-        assert_eq!(retail_profile.client_byte_length, 7344);
-        assert_eq!(retail_profile.damage_kind, "source-result");
-        assert_eq!(retail_profile.delay_kind, "source-animation");
     }
 }

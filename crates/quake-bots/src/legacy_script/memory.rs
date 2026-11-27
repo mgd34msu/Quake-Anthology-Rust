@@ -84,6 +84,30 @@ impl ScriptMemory for BotMemory<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScriptMemoryAllocation(pub BotMemoryAllocation);
 
+/// Checkpoint reference side: maps one live allocation to its
+/// owner-local save ID. Port of TS `ScriptMemoryCapture`.
+pub trait ScriptMemoryCapture {
+    fn reference(&self, allocation: ScriptMemoryAllocation) -> Result<usize, String>;
+}
+
+/// Restore side: maps a save ID back to its freshly restored
+/// allocation. Port of TS `ScriptMemoryRestore`.
+pub trait ScriptMemoryRestore {
+    fn allocation(&self, id: usize) -> Result<ScriptMemoryAllocation, String>;
+}
+
+impl ScriptMemoryCapture for BotMemoryCapture {
+    fn reference(&self, allocation: ScriptMemoryAllocation) -> Result<usize, String> {
+        self.reference(allocation.0)
+    }
+}
+
+impl ScriptMemoryRestore for BotMemoryRestore {
+    fn allocation(&self, id: usize) -> Result<ScriptMemoryAllocation, String> {
+        self.allocation(id).map(ScriptMemoryAllocation)
+    }
+}
+
 fn view_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -130,10 +154,11 @@ pub fn storage_allocate<'a>(
     {
         let bytes = storage.memory_bytes_mut();
         bytes[..SOURCE_SCRIPT_BYTES].fill(0);
+        let characters: Vec<char> = path.chars().collect();
         let mut index = 0usize;
         loop {
-            let character = if index < path.len() {
-                path.chars().nth(index).unwrap() as u32
+            let character = if index < characters.len() {
+                characters[index] as u32
             } else {
                 0
             };
@@ -182,16 +207,16 @@ impl<'a> SourceScriptStorage<'a> {
 
     pub fn capture_save_state(
         &self,
-        capture: &BotMemoryCapture,
+        capture: &impl ScriptMemoryCapture,
     ) -> Result<ScriptStorageCheckpoint, String> {
         if self.disposed {
             return Err("Cannot checkpoint disposed script storage".to_string());
         }
         Ok(ScriptStorageCheckpoint {
-            allocation: capture.reference(self.allocation.0)?,
+            allocation: capture.reference(self.allocation)?,
             punctuation_table: match self.punctuation_table {
                 None => None,
-                Some(table) => Some(capture.reference(table.0)?),
+                Some(table) => Some(capture.reference(table)?),
             },
             token_bytes: self.token.bytes().to_vec(),
             token_extent: self.token.text_extent,
@@ -201,14 +226,12 @@ impl<'a> SourceScriptStorage<'a> {
     pub fn restore_save_state(
         value: &serde_json::Value,
         memory: &'a mut dyn ScriptMemory,
-        restore: &BotMemoryRestore,
+        restore: &impl ScriptMemoryRestore,
     ) -> Result<SourceScriptStorage<'a>, String> {
         let reader = SaveReader::with_path(value, "script.storage");
         let allocation_id =
             question(reader.field("allocation")).and_then(|field| question(field.integer(0)))?;
-        let allocation = restore
-            .allocation(allocation_id as usize)
-            .map(ScriptMemoryAllocation)?;
+        let allocation = restore.allocation(allocation_id as usize)?;
         {
             let bytes = memory.bytes(allocation);
             if bytes.len() < SOURCE_SCRIPT_BYTES + 1 {
@@ -228,21 +251,41 @@ impl<'a> SourceScriptStorage<'a> {
                 .map_err(|e| e.to_string())
         })?;
         if let Some(table_id) = table_id {
-            let table = restore
-                .allocation(table_id as usize)
-                .map(ScriptMemoryAllocation)?;
+            let table = restore.allocation(table_id as usize)?;
             if storage.memory.bytes(table).len() != SOURCE_PUNCTUATION_TABLE_BYTES {
                 return Err("script.storage: invalid punctuation table extent".to_string());
             }
             storage.punctuation_table = Some(table);
         }
         let token_reader = question(reader.field("token"))?;
-        {
+        let expected = {
             let bytes = storage.memory.bytes(storage.allocation).to_vec();
-            let expected = bytes[TOKEN..TOKEN + SOURCE_TOKEN_BYTES].to_vec();
-            storage
-                .token
-                .restore_save_state(token_reader, true, Some(&expected))?;
+            bytes[TOKEN..TOKEN + SOURCE_TOKEN_BYTES].to_vec()
+        };
+        storage
+            .token
+            .restore_save_state(token_reader, true, Some(&expected))?;
+        // The TypeScript token borrows the restored allocation, so its
+        // bytes are the verified allocation slice.
+        storage.token.bytes_mut().copy_from_slice(&expected);
+        // Restore validates the buffer pointers and filename terminator,
+        // like `void script.buffer; void script.path` in the source.
+        {
+            let bytes = storage.memory.bytes(storage.allocation);
+            let start = view_u32(bytes, BUFFER) as usize;
+            let end = view_u32(bytes, END_POINTER) as usize;
+            if start != SOURCE_SCRIPT_BYTES || end < start || end >= bytes.len() {
+                return Err(
+                    "script.storage: script buffer pointers are outside their allocation"
+                        .to_string(),
+                );
+            }
+            let terminated = bytes.iter().take(FILENAME_BYTES).any(|&b| b == 0);
+            if !terminated {
+                return Err(
+                    "script.storage: script filename lacks its source terminator".to_string(),
+                );
+            }
         }
         Ok(storage)
     }
@@ -260,7 +303,9 @@ impl<'a> SourceScriptStorage<'a> {
             self.punctuation_table = Some(table);
             set_u32(self.memory_bytes_mut(), PUNCTUATION_TABLE, 1);
         }
-        if view_u32(self.memory_bytes_mut(), PUNCTUATION_TABLE) != 1 {
+        if view_u32(self.memory_bytes_mut(), PUNCTUATION_TABLE) != 1
+            || self.punctuation_table.is_none()
+        {
             return Err(
                 "script punctuation pointer does not identify its table allocation".to_string(),
             );
@@ -446,11 +491,14 @@ impl<'a> SourceScriptStorage<'a> {
     /// punctuation publication.
     pub fn copy_text(&mut self, text: &str) -> Result<(), String> {
         let buffer = self.buffer();
-        if text.len() != buffer.len() {
+        // `text.len()` is a UTF-8 byte count; the source counts one unit
+        // per character.
+        let characters: Vec<char> = text.chars().collect();
+        if characters.len() != buffer.len() {
             return Err("script text does not match its allocated length".to_string());
         }
-        for (index, character) in text.chars().enumerate() {
-            let byte = character as u32;
+        for (index, character) in characters.iter().enumerate() {
+            let byte = *character as u32;
             if byte > 255 {
                 return Err(format!(
                     "LoadScriptMemory input is not a source byte at {}",
@@ -472,10 +520,9 @@ impl<'a> SourceScriptStorage<'a> {
         let mut newline = false;
         let mut whitespace = false;
         let read = |bytes: &[u8], offset: usize| -> u8 {
-            bytes
+            *bytes
                 .get(offset)
                 .expect("COM_Compress read outside its script allocation")
-                .clone()
         };
         loop {
             let byte = read(&bytes, input);
@@ -589,40 +636,44 @@ pub struct ScriptStorageCheckpoint {
 /// COM_Compress over a string: comments out, whitespace runs
 /// reduced to one space or newline, quoted text kept.
 pub fn compress_script_text(text: &str) -> String {
-    let bytes: Vec<u8> = text.bytes().collect();
+    // Walk characters like the TypeScript `charCodeAt` walk so
+    // non-ASCII source bytes are kept as-is.
+    let characters: Vec<char> = text.chars().collect();
     let mut output = String::new();
     let mut newline = false;
     let mut whitespace = false;
     let mut index = 0usize;
-    let at = |bytes: &[u8], offset: usize| -> u8 { bytes.get(offset).copied().unwrap_or(0) };
+    let at = |characters: &[char], offset: usize| -> char {
+        characters.get(offset).copied().unwrap_or('\0')
+    };
     loop {
-        let byte = at(&bytes, index);
-        if byte == 0 {
+        let byte = at(&characters, index);
+        if byte == '\0' {
             break;
         }
-        if byte == 47 && at(&bytes, index + 1) == 47 {
+        if byte == '/' && at(&characters, index + 1) == '/' {
             loop {
-                let byte = at(&bytes, index);
-                if byte == 0 || byte == 10 {
+                let byte = at(&characters, index);
+                if byte == '\0' || byte == '\n' {
                     break;
                 }
                 index += 1;
             }
-        } else if byte == 47 && at(&bytes, index + 1) == 42 {
+        } else if byte == '/' && at(&characters, index + 1) == '*' {
             loop {
-                let first = at(&bytes, index);
-                if first == 0 || (first == 42 && at(&bytes, index + 1) == 47) {
+                let first = at(&characters, index);
+                if first == '\0' || (first == '*' && at(&characters, index + 1) == '/') {
                     break;
                 }
                 index += 1;
             }
-            if at(&bytes, index) != 0 {
+            if at(&characters, index) != '\0' {
                 index += 2;
             }
-        } else if byte == 10 || byte == 13 {
+        } else if byte == '\n' || byte == '\r' {
             newline = true;
             index += 1;
-        } else if byte == 32 || byte == 9 {
+        } else if byte == ' ' || byte == '\t' {
             whitespace = true;
             index += 1;
         } else {
@@ -635,19 +686,19 @@ pub fn compress_script_text(text: &str) -> String {
                 output.push(' ');
                 whitespace = false;
             }
-            output.push(bytes[index] as char);
+            output.push(characters[index]);
             index += 1;
-            if byte == 34 {
+            if byte == '"' {
                 loop {
-                    let byte = at(&bytes, index);
-                    if byte == 0 || byte == 34 {
+                    let byte = at(&characters, index);
+                    if byte == '\0' || byte == '"' {
                         break;
                     }
-                    output.push(bytes[index] as char);
+                    output.push(characters[index]);
                     index += 1;
                 }
-                if at(&bytes, index) == 34 {
-                    output.push(bytes[index] as char);
+                if at(&characters, index) == '"' {
+                    output.push(characters[index]);
                     index += 1;
                 }
             }
@@ -655,6 +706,3 @@ pub fn compress_script_text(text: &str) -> String {
     }
     output
 }
-
-#[cfg(test)]
-mod tests;

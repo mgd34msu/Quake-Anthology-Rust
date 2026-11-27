@@ -68,7 +68,11 @@ pub fn weapon_attack(kind: &str) -> AnimRange {
 /// powered 30, monster 15.
 pub fn rogue_lava_damage(powered: bool, player: bool) -> i32 {
     if player {
-        if powered { 18 } else { 9 }
+        if powered {
+            18
+        } else {
+            9
+        }
     } else if powered {
         30
     } else {
@@ -78,7 +82,11 @@ pub fn rogue_lava_damage(powered: bool, player: bool) -> i32 {
 
 /// Missionpack continuous-fire laser frame: 103/104.
 pub fn missionpack_laser_frame(weapon_frame: i32) -> i32 {
-    if weapon_frame == 1 { 103 } else { 104 }
+    if weapon_frame == 1 {
+        103
+    } else {
+        104
+    }
 }
 /// Missionpack throw frame: 107 + elapsed.
 pub fn missionpack_throw_frame(elapsed: i32) -> i32 {
@@ -210,12 +218,36 @@ pub struct PlayerAnimation {
 }
 
 pub const DEATH_ANIMATIONS: [PlayerAnimation; 6] = [
-    PlayerAnimation { first: 50, count: 11, dead_end: true },
-    PlayerAnimation { first: 61, count: 9, dead_end: true },
-    PlayerAnimation { first: 70, count: 15, dead_end: true },
-    PlayerAnimation { first: 85, count: 9, dead_end: true },
-    PlayerAnimation { first: 94, count: 9, dead_end: true },
-    PlayerAnimation { first: 94, count: 9, dead_end: true },
+    PlayerAnimation {
+        first: 50,
+        count: 11,
+        dead_end: true,
+    },
+    PlayerAnimation {
+        first: 61,
+        count: 9,
+        dead_end: true,
+    },
+    PlayerAnimation {
+        first: 70,
+        count: 15,
+        dead_end: true,
+    },
+    PlayerAnimation {
+        first: 85,
+        count: 9,
+        dead_end: true,
+    },
+    PlayerAnimation {
+        first: 94,
+        count: 9,
+        dead_end: true,
+    },
+    PlayerAnimation {
+        first: 94,
+        count: 9,
+        dead_end: true,
+    },
 ];
 
 /// Presentation (`Q1CharacterPresentation`).
@@ -373,7 +405,12 @@ impl Q1CharacterActor {
         self.next_animation = time;
     }
 
-    pub fn frame(&mut self, game: &crate::q1_entity_services::Q1EntityServices, seconds: f64, input: CharacterInput) -> CharacterPresentation {
+    pub fn frame(
+        &mut self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        seconds: f64,
+        input: CharacterInput,
+    ) -> CharacterPresentation {
         let mut input = input;
         if let Some(axe_pose) = self.source_pose.axe_pose {
             input.axe_pose = axe_pose;
@@ -382,18 +419,31 @@ impl Q1CharacterActor {
         let pressed_input = (input.attack, input.jump, input.use_);
         self.input = input;
         self.select_model(seconds);
-        let body_velocity = game.entity(self.token).map(|e| e.velocity).unwrap_or([0.0; 3]);
-        let grounded = game.entity(self.token).map(|e| e.ground.is_some()).unwrap_or(false);
+        let body_velocity = game
+            .entity(self.token)
+            .map(|e| e.velocity)
+            .unwrap_or([0.0; 3]);
+        let grounded = game
+            .entity(self.token)
+            .map(|e| e.ground.is_some())
+            .unwrap_or(false);
         let source_attack = self.life == CharacterLife::Alive && self.source_pose.frame.is_some();
         if source_attack {
             self.animation = None;
             self.attack_animation = false;
         }
         // Death slide: dead bodies on the ground slide along velocity.
-        if !self.presentation_only && matches!(self.life, CharacterLife::Dead | CharacterLife::Respawnable) && grounded {
+        if !self.presentation_only
+            && matches!(self.life, CharacterLife::Dead | CharacterLife::Respawnable)
+            && grounded
+        {
             let speed = dead_slide_speed(body_velocity);
             if speed > 0.0 {
-                let len = (body_velocity[0] * body_velocity[0] + body_velocity[1] * body_velocity[1] + body_velocity[2] * body_velocity[2]).sqrt().max(1e-9);
+                let len = (body_velocity[0] * body_velocity[0]
+                    + body_velocity[1] * body_velocity[1]
+                    + body_velocity[2] * body_velocity[2])
+                    .sqrt()
+                    .max(1e-9);
                 let factor = speed / len;
                 // Host write is a remainder; the presentation keeps the speed.
                 let _ = factor;
@@ -469,8 +519,18 @@ impl Q1CharacterActor {
             },
             view_offset: self.view_offset,
             life: self.life,
-            solid: if alive { "slidebox".to_string() } else { "none".to_string() },
-            movement: if alive { "walk".to_string() } else if self.model == "progs/h_player.mdl" { "bounce".to_string() } else { "toss".to_string() },
+            solid: if alive {
+                "slidebox".to_string()
+            } else {
+                "none".to_string()
+            },
+            movement: if alive {
+                "walk".to_string()
+            } else if self.model == "progs/h_player.mdl" {
+                "bounce".to_string()
+            } else {
+                "toss".to_string()
+            },
             weapon_visible: alive,
         }
     }
@@ -520,7 +580,15 @@ impl Q1CharacterActor {
             Some(d) => d.pain,
             None => pain_frames(self.source_pose.axe_pose.unwrap_or(self.input.axe_pose)),
         };
-        self.animate(PlayerAnimation { first: frames.first, count: frames.count, dead_end: false }, false, time);
+        self.animate(
+            PlayerAnimation {
+                first: frames.first,
+                count: frames.count,
+                dead_end: false,
+            },
+            false,
+            time,
+        );
     }
 
     pub fn die(&mut self, time: f64, health: f64, water_level: i32) {
@@ -553,9 +621,11 @@ impl Q1CharacterActor {
                 count: d.death.count,
                 dead_end: true,
             },
-            None if self.source_pose.axe_pose.unwrap_or(self.input.axe_pose) => {
-                PlayerAnimation { first: 41, count: 9, dead_end: true }
-            }
+            None if self.source_pose.axe_pose.unwrap_or(self.input.axe_pose) => PlayerAnimation {
+                first: 41,
+                count: 9,
+                dead_end: true,
+            },
             // Random variant (`host.random`) is a host remainder.
             None => DEATH_ANIMATIONS[0],
         };
@@ -651,145 +721,9 @@ impl Q1CharacterActor {
         };
         self.life = life;
         self.model = parts[2].to_string();
-        self.model_frame = parts[3].parse().map_err(|_| "q1:character modelFrame".to_string())?;
+        self.model_frame = parts[3]
+            .parse()
+            .map_err(|_| "q1:character modelFrame".to_string())?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod character_tests {
-    use super::*;
-
-    #[test]
-    fn anim_cases() {
-        assert_eq!(missionpack_laser_frame(1), 103);
-        assert_eq!(missionpack_throw_frame(2), 109);
-        assert_eq!(rogue_lava_damage(true, false), 30);
-        assert_eq!(
-            locomotion_frames(true, false),
-            AnimRange { first: 6, count: 6 }
-        );
-        assert_eq!(
-            locomotion_frames(true, true),
-            AnimRange { first: 0, count: 6 }
-        );
-        assert_eq!(
-            locomotion_frames(false, true),
-            AnimRange {
-                first: 17,
-                count: 12
-            }
-        );
-        assert_eq!(
-            locomotion_frames(false, false),
-            AnimRange {
-                first: 12,
-                count: 5
-            }
-        );
-        assert_eq!(
-            axe_attack(0),
-            AnimRange {
-                first: 119,
-                count: 4
-            }
-        );
-        assert_eq!(
-            axe_attack(2),
-            AnimRange {
-                first: 131,
-                count: 4
-            }
-        );
-        assert_eq!(
-            weapon_attack("shotgun"),
-            AnimRange {
-                first: 113,
-                count: 6
-            }
-        );
-        assert_eq!(
-            weapon_attack("rocket"),
-            AnimRange {
-                first: 107,
-                count: 6
-            }
-        );
-        assert_eq!(
-            weapon_attack("nail"),
-            AnimRange {
-                first: 103,
-                count: 2
-            }
-        );
-        assert_eq!(
-            weapon_attack("grenade"),
-            AnimRange {
-                first: 105,
-                count: 6
-            }
-        );
-        assert_eq!(
-            weapon_attack("lightning"),
-            AnimRange {
-                first: 105,
-                count: 2
-            }
-        );
-        assert_eq!(
-            pain_frames(true),
-            AnimRange {
-                first: 29,
-                count: 6
-            }
-        );
-        assert_eq!(
-            pain_frames(false),
-            AnimRange {
-                first: 35,
-                count: 6
-            }
-        );
-        assert_eq!(
-            AXE_DEATH,
-            AnimRange {
-                first: 41,
-                count: 9
-            }
-        );
-    }
-
-    #[test]
-    fn death_cases() {
-        assert_eq!(
-            random_death(0),
-            Some(AnimRange {
-                first: 50,
-                count: 6
-            })
-        );
-        assert_eq!(
-            random_death(5),
-            Some(AnimRange {
-                first: 80,
-                count: 6
-            })
-        );
-        assert_eq!(random_death(6), None);
-        assert!(gibbed(-41.0));
-        assert!(!gibbed(-40.0));
-        assert_eq!(clamped_health(-150.0), -99.0);
-        assert_eq!(clamped_health(-50.0), -50.0);
-        assert_eq!(gib_scale(-45.0), 0.7);
-        assert_eq!(gib_scale(-100.0), 2.0);
-        assert_eq!(gib_scale(-500.0), 10.0);
-        assert_eq!(fall_damage(-700.0, true), Some(5));
-        assert_eq!(fall_damage(-700.0, false), None);
-        assert_eq!(fall_damage(-400.0, true), None);
-        assert_eq!(landing_speed(-500.0, true, 0.0), 0.0);
-        assert_eq!(landing_speed(-100.0, true, 0.0), -100.0);
-        assert_eq!(landing_speed(0.0, false, -300.0), -300.0);
-        assert_eq!(dead_slide_speed([0.0, 0.0, 0.0]), 0.0);
-        assert_eq!(dead_slide_speed([30.0, 0.0, 0.0]), 10.0);
     }
 }

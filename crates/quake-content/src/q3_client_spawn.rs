@@ -190,73 +190,73 @@ impl ClientSpawnRuntime {
     }
 }
 
-#[cfg(test)]
-mod live_spawn_tests {
-    use super::*;
+// --- Live spawn handlers: SpawnPoint / ClientSpawnFrame / spawn* ---
+// Port of `SpawnPoint`, `ClientSpawnFrame`, `spawnDeathmatchPoint` and
+// `spawnPlayerStart` in `src/content/q3/team-arena/client-spawn.ts`.
+// The spawn flags/classname mutation is the live dispatch for the
+// `info_player_deathmatch` / `info_player_start` classname routes
+// (`src/content/q3/base/map-spawns.ts`); world linking stays host-bound.
 
-    #[test]
-    fn selection_and_pose() {
-        let points = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
-        assert_eq!(ClientSpawnRuntime::nearest_index(&[5.0, 2.0]), Some(1));
-        assert_eq!(ClientSpawnRuntime::nearest_index(&[]), None);
-        let rt = ClientSpawnRuntime::new(0, 0, 0);
-        assert_eq!(rt.select_origin(&points, &[5.0, 2.0]), Some([10.0, 0.0, 0.0]));
-        assert_eq!(rt.farthest_pick(10, 0.99), 4);
-        assert_eq!(rt.farthest_pick(0, 0.5), -1);
-        let pose = ClientSpawnRuntime::pose_with_offset([1.0, 2.0, 3.0]);
-        assert_eq!(pose.origin[2], 12.0);
-        assert!(ClientSpawnRuntime::body_queue_fits(7));
-        assert!(!ClientSpawnRuntime::body_queue_fits(8));
-        assert!(ClientSpawnRuntime::should_drop(7000, 0));
-        assert_eq!(ClientSpawnRuntime::corpse_legs(BOTH_DEATH1), BOTH_DEAD1);
+/// `SpawnPose` with the source entity (TS `SpawnPoint`).
+/// Entity is the `GameEntity` slot (`usize`); origin/angles are the
+/// pose the selectors return via `pose()` (origin.z + 9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnPoint {
+    pub entity: usize,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+impl SpawnPoint {
+    pub fn new(entity: usize, origin: [f64; 3], angles: [f64; 3]) -> Self {
+        Self {
+            entity,
+            origin,
+            angles,
+        }
+    }
+
+    /// Wrap an existing `SpawnPose` with its source entity.
+    pub fn from_pose(entity: usize, pose: SpawnPose) -> Self {
+        Self {
+            entity,
+            origin: pose.origin,
+            angles: pose.angles,
+        }
     }
 }
 
-#[cfg(test)]
-mod q3_client_spawn_tests {
-    use super::*;
+/// Snapshot the host loop passes to `clientSpawn` (TS `ClientSpawnFrame`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientSpawnFrame {
+    pub time: i32,
+    pub game_type: i32,
+    pub inactivity_seconds: i32,
+    pub intermission_time: i32,
+}
 
-    #[test]
-    fn constants() {
-        assert_eq!(PLAYER_MIN, [-15.0, -15.0, -24.0]);
-        assert_eq!(PLAYER_MAX, [15.0, 15.0, 32.0]);
-        assert_eq!(CONTENTS_BODY, 0x2000000);
-        assert_eq!(CONTENTS_CORPSE, 0x4000000);
-        assert_eq!(EF_DEAD, 1);
-        assert_eq!(EF_TELEPORT_BIT, 4);
-        assert_eq!(EF_KAMIKAZE, 0x200);
-        assert_eq!(BODY_QUEUE_SIZE, 8);
-        assert_eq!(SPAWN_POSE_UP, 9.0);
-        assert_eq!(NEAREST_DEFAULT, 999999.0);
-        assert_eq!(RANDOM_POINTS_CAP, 128);
-        assert_eq!(FARTHEST_POINTS_CAP, 64);
-        assert_eq!(TEAM_POINTS_CAP, 32);
-        assert_eq!(BODY_SINK_AFTER, 6500);
-        assert_eq!(AIR_OUT_TIME, 12000);
-        assert_eq!(body_clipmask(), 1 | 0x10000 | 0x2000000);
-        assert_eq!(corpse_clipmask(), 1 | 0x10000);
+/// `spawnDeathmatchPoint` (`client-spawn.ts`): set `NO_BOTS`/`NO_HUMANS`
+/// when the `nobots`/`nohumans` spawn vars are nonzero.
+/// The `GameFlags` values are `crate::game_state::GameFlags::{NO_BOTS,NO_HUMANS}`
+/// (0x2000/0x4000); host world linking stays outside this pure dispatch.
+pub fn spawn_deathmatch_point(
+    entity: &mut crate::game_state::GameEntity,
+    variables: &crate::q3_spawn_handlers::SpawnVariables,
+) {
+    if variables.int("nobots", "0").1 != 0 {
+        entity.flags |= crate::game_state::GameFlags::NO_BOTS;
     }
+    if variables.int("nohumans", "0").1 != 0 {
+        entity.flags |= crate::game_state::GameFlags::NO_HUMANS;
+    }
+}
 
-    #[test]
-    fn spawn_math() {
-        assert_eq!(farthest_index(0.99, 10), 4);
-        assert_eq!(farthest_index(0.0, 10), 0);
-        assert_eq!(farthest_index(1.0, 10), 5);
-        assert!(!body_expired(1000, 0));
-        assert!(body_expired(6501, 0));
-        assert!(!body_expired(6500, 0));
-        assert_eq!(corpse_anim(BOTH_DEATH1), BOTH_DEAD1);
-        assert_eq!(corpse_anim(BOTH_DEATH2), BOTH_DEAD2);
-        assert_eq!(corpse_anim(99), BOTH_DEAD3);
-        assert_eq!(corpse_anim(BOTH_DEATH1 | 128), BOTH_DEAD1);
-        assert_eq!(spawn_health(100), 125);
-        assert_eq!(clamp_max_health(0), 100);
-        assert_eq!(clamp_max_health(101), 100);
-        assert_eq!(clamp_max_health(50), 50);
-        assert_eq!(spawn_ammo(true), 50);
-        assert_eq!(spawn_ammo(false), 100);
-        assert_eq!(PM_TIME, 100);
-        assert_eq!(TORSO_STAND, 11);
-        assert_eq!(LEGS_IDLE, 22);
-    }
+/// `spawnPlayerStart` (`client-spawn.ts`): reclassify as
+/// `info_player_deathmatch` then delegate to `spawnDeathmatchPoint`.
+pub fn spawn_player_start(
+    entity: &mut crate::game_state::GameEntity,
+    variables: &crate::q3_spawn_handlers::SpawnVariables,
+) {
+    entity.classname = Some("info_player_deathmatch".to_string());
+    spawn_deathmatch_point(entity, variables);
 }

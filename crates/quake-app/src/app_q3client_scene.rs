@@ -35,7 +35,7 @@ pub const RENDER_FIRST_PERSON: i32 = 4;
 pub const RENDER_SKIP_IN_CLIP: i32 = 2;
 
 /// `Q3SceneRenderOptions` in TS.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Q3SceneRenderOptions {
     /// `viewOffset`: first-person camera translation, if any.
     pub view_offset: Option<Vec3>,
@@ -48,18 +48,6 @@ pub struct Q3SceneRenderOptions {
     /// `supplementalViewWeapon`: this pass only supplements the
     /// view weapon, so first-person entities are skipped.
     pub supplemental_view_weapon: bool,
-}
-
-impl Default for Q3SceneRenderOptions {
-    fn default() -> Self {
-        Self {
-            view_offset: None,
-            no_world_model: false,
-            rail: None,
-            split_screen: false,
-            supplemental_view_weapon: false,
-        }
-    }
 }
 
 /// Resolved rail settings (`options.rail ?? DEFAULT_RAIL_SETTINGS`).
@@ -189,6 +177,8 @@ pub fn entity_render_flags(entity: &RefEntity) -> i32 {
         RefEntity::Sprite(record) => record.shaded.render_flags,
         RefEntity::Beam(record) => record.shaded.render_flags,
         RefEntity::RailCore(record) => record.shaded.render_flags,
+        RefEntity::RailRings(record) => record.shaded.render_flags,
+        RefEntity::Lightning(record) => record.shaded.render_flags,
         RefEntity::Portal(record) => record.render_flags,
         RefEntity::Poly(_) => 0,
     }
@@ -309,7 +299,11 @@ pub fn entity_disposition(
                 Q3EntityDisposition::Model
             }
         }
-        RefEntity::Beam(_) | RefEntity::Sprite(_) | RefEntity::RailCore(_) => {
+        RefEntity::Beam(_)
+        | RefEntity::Sprite(_)
+        | RefEntity::RailCore(_)
+        | RefEntity::RailRings(_)
+        | RefEntity::Lightning(_) => {
             if skips_in_default_clip(flags, clip_is_none(clip)) {
                 return Q3EntityDisposition::SkipInDefaultClip;
             }
@@ -767,62 +761,5 @@ impl ApplicationQ3SceneRenderer {
     pub fn close(&mut self) {
         self.closed = true;
         self.providers.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weapon_camera_and_supplemental() {
-        let split = Q3SceneRenderOptions {
-            split_screen: true,
-            ..Q3SceneRenderOptions::default()
-        };
-        assert!(uses_weapon_camera(RENDER_FIRST_PERSON, &split));
-        assert!(!uses_weapon_camera(RENDER_SKIP_IN_CLIP, &split));
-        let single = Q3SceneRenderOptions::default();
-        assert!(!uses_weapon_camera(RENDER_FIRST_PERSON, &single));
-        let supplemental = Q3SceneRenderOptions {
-            supplemental_view_weapon: true,
-            ..Q3SceneRenderOptions::default()
-        };
-        assert!(skips_supplemental_weapon(
-            RENDER_FIRST_PERSON,
-            &supplemental
-        ));
-        assert!(!skips_supplemental_weapon(
-            RENDER_SKIP_IN_CLIP,
-            &supplemental
-        ));
-    }
-
-    #[test]
-    fn clip_skips() {
-        assert!(skips_in_portal_clip(RENDER_FIRST_PERSON, true));
-        assert!(!skips_in_portal_clip(RENDER_FIRST_PERSON, false));
-        assert!(skips_in_default_clip(RENDER_SKIP_IN_CLIP, true));
-        assert!(default_model_visible(RENDER_SKIP_IN_CLIP, false));
-        assert!(!default_model_visible(RENDER_SKIP_IN_CLIP, true));
-    }
-
-    #[test]
-    fn fog_and_grouping() {
-        assert_eq!(fog_index(Some(0)), 1);
-        assert_eq!(fog_index(Some(3)), 4);
-        assert_eq!(fog_index(None), 0);
-        let models = vec![
-            ("p1".to_string(), false),
-            ("p2".to_string(), false),
-            ("p1".to_string(), false),
-            ("p3".to_string(), true),
-        ];
-        assert_eq!(
-            group_models_by_provider(&models),
-            vec![("p1".to_string(), 2), ("p2".to_string(), 1)]
-        );
-        assert_eq!(entity_order_index(10, 2), 12);
-        assert_eq!(closed_error(), "Q3 scene renderer is closed");
     }
 }

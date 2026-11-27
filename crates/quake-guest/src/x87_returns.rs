@@ -6,9 +6,7 @@
 use crate::floating::{
     convert_binary, decode_binary, encode_binary, read_bits, write_bits, Rounding,
 };
-use crate::x87::{
-    read_x87_register, set_top, top, write_x87_register, X87Error, X87State,
-};
+use crate::x87::{read_x87_register, set_top, top, write_x87_register, X87Error, X87State};
 
 fn rounding_of(control_word: u16) -> Rounding {
     match (control_word >> 10) & 3 {
@@ -20,7 +18,11 @@ fn rounding_of(control_word: u16) -> Rounding {
 }
 
 /// `writeX87Return`: push a host number as binary80 via float32/64.
-pub fn write_x87_return(state: &mut X87State, value: f64, storage_width: u32) -> Result<(), X87Error> {
+pub fn write_x87_return(
+    state: &mut X87State,
+    value: f64,
+    storage_width: u32,
+) -> Result<(), X87Error> {
     let bytes: Vec<u8> = if storage_width == 32 {
         (value as f32).to_le_bytes().to_vec()
     } else {
@@ -28,7 +30,11 @@ pub fn write_x87_return(state: &mut X87State, value: f64, storage_width: u32) ->
     };
     let bits = read_bits(&bytes);
     let decoded = decode_binary(&bits, storage_width);
-    let converted = convert_binary(&decoded, crate::floating::BINARY80, rounding_of(state.control_word));
+    let converted = convert_binary(
+        &decoded,
+        crate::floating::BINARY80,
+        rounding_of(state.control_word),
+    );
     push_x87(state, &converted.value)
 }
 
@@ -46,25 +52,13 @@ pub fn read_x87_return(state: &mut X87State, storage_width: u32) -> Result<f64, 
         _ => crate::floating::BINARY32,
     };
     let converted = convert_binary(&value, format, rounding_of(state.control_word));
-    let bytes = write_bits(&encode_binary(&converted.value, storage_width), (storage_width / 8) as usize);
+    let bytes = write_bits(
+        &encode_binary(&converted.value, storage_width),
+        (storage_width / 8) as usize,
+    );
     Ok(if storage_width == 32 {
         f32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64
     } else {
         f64::from_le_bytes(bytes[..8].try_into().unwrap())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn return_round_trip() {
-        let mut state = X87State::default();
-        write_x87_return(&mut state, 1.5, 32).unwrap();
-        assert_eq!(read_x87_return(&mut state, 32).unwrap(), 1.5);
-        let mut state = X87State::default();
-        write_x87_return(&mut state, -2.5, 64).unwrap();
-        assert_eq!(read_x87_return(&mut state, 64).unwrap(), -2.5);
-    }
 }

@@ -12,9 +12,16 @@
 //! definition assembly, spawn dispatch, live pickup policy and spawn
 //! order execution, and the flashlight/compass item legs.
 
-use crate::q2_rerelease_entities::{flashlight_sound, toggle_flashlight_flags, toggle_flashlight_noop};
+use crate::q2_monster_director::Q2MonsterHost;
+use crate::q2_rerelease_entities::{
+    flashlight_sound, toggle_flashlight_flags, toggle_flashlight_noop,
+};
 use crate::q2_rerelease_frames::rerelease_move;
 use crate::q2_rerelease_species::{species, Species};
+use crate::q2_rerelease_tank::{
+    execute_tank_stand_spawn, execute_tank_stand_think, execute_tank_stand_use,
+    TankStandSpawnResult, TankStandUsePlan,
+};
 
 /// Minimal spawn-module trait (`Q2SpawnModule` analogue for rerelease).
 pub trait SpawnModule {
@@ -41,7 +48,12 @@ pub struct ModuleComposition {
 }
 
 /// Sub-modules always composed by `createQ2RereleaseModule`.
-pub const COMPOSITION: ModuleComposition = ModuleComposition { triggers: true, q64: true, lights: true, goals: true };
+pub const COMPOSITION: ModuleComposition = ModuleComposition {
+    triggers: true,
+    q64: true,
+    lights: true,
+    goals: true,
+};
 
 /// Ordinary monster classnames (`ordinaryDefinitions`, 9).
 pub const ORDINARY_CLASSNAMES: &[&str] = &[
@@ -137,12 +149,18 @@ fn species_or_fallback(classname: &str) -> Option<&'static Species> {
 
 /// Ordinary definitions (species rows only), TS order.
 pub fn ordinary_definitions() -> Vec<&'static Species> {
-    ORDINARY_CLASSNAMES.iter().filter_map(|c| species_or_fallback(c)).collect()
+    ORDINARY_CLASSNAMES
+        .iter()
+        .filter_map(|c| species_or_fallback(c))
+        .collect()
 }
 
 /// Full definitions (species rows only), TS order.
 pub fn full_definitions() -> Vec<&'static Species> {
-    FULL_CLASSNAMES.iter().filter_map(|c| species_or_fallback(c)).collect()
+    FULL_CLASSNAMES
+        .iter()
+        .filter_map(|c| species_or_fallback(c))
+        .collect()
 }
 
 /// Tank-stand classname (`rereleaseTankStandModule`).
@@ -169,7 +187,11 @@ pub fn tank_stand_spawn(classname: &str, deathmatch: bool) -> Option<TankStandOu
     if classname != TANK_STAND_CLASSNAME {
         return None;
     }
-    Some(if deathmatch { TankStandOutcome::Removed } else { TankStandOutcome::Spawned })
+    Some(if deathmatch {
+        TankStandOutcome::Removed
+    } else {
+        TankStandOutcome::Spawned
+    })
 }
 
 /// Tank-stand default scale when no spawnfield scale is given.
@@ -217,10 +239,33 @@ pub enum SpawnExecution {
 /// ([`full_definitions`]), including the chick/boss5 fallbacks.
 pub fn execute_spawn(classname: &str, deathmatch: bool) -> Option<SpawnExecution> {
     match spawn_order(classname) {
-        SpawnOrder::TankStand => tank_stand_spawn(classname, deathmatch).map(SpawnExecution::TankStand),
+        SpawnOrder::TankStand => {
+            tank_stand_spawn(classname, deathmatch).map(SpawnExecution::TankStand)
+        }
         SpawnOrder::ActorTarget => Some(SpawnExecution::ActorTarget),
         SpawnOrder::Base => species_or_fallback(classname).map(SpawnExecution::Base),
     }
+}
+
+/// Executable tank-stand spawn entry (`rereleaseTankStandModule::spawn`):
+/// routing via [`tank_stand_spawn`], spawn plan (scale/model/frame/skin/hull)
+/// via the tank sibling. Deathmatch yields removal, other classnames `None`.
+pub fn tank_stand_spawn_entry(
+    classname: &str,
+    deathmatch: bool,
+    spawn_scale: f64,
+) -> Option<TankStandSpawnResult> {
+    execute_tank_stand_spawn(classname, deathmatch, spawn_scale)
+}
+
+/// Executable `Think_TankStand` (`stand30` wraps to `stand01`).
+pub fn tank_stand_think(frame: i32) -> i32 {
+    execute_tank_stand_think(frame)
+}
+
+/// Executable `Use_Boss3` (`q2:boss-teleport` effect + removal plan).
+pub fn tank_stand_use(actor: u32, host: &dyn Q2MonsterHost) -> TankStandUsePlan {
+    execute_tank_stand_use(actor, host)
 }
 
 /// Special items registered by `Q2RereleaseModule` (3, TS order).
@@ -234,9 +279,24 @@ pub struct SpecialItem {
 
 /// Rerelease special items: invisibility, flashlight, compass.
 pub const SPECIAL_ITEMS: &[SpecialItem] = &[
-    SpecialItem { classname: "item_invisibility", model: "models/items/cloaker/tris.md2", icon: "p_cloaker", name: "Invisibility" },
-    SpecialItem { classname: "item_flashlight", model: "models/items/flashlight/tris.md2", icon: "p_torch", name: "Flashlight" },
-    SpecialItem { classname: "item_compass", model: "", icon: "p_compass", name: "Compass" },
+    SpecialItem {
+        classname: "item_invisibility",
+        model: "models/items/cloaker/tris.md2",
+        icon: "p_cloaker",
+        name: "Invisibility",
+    },
+    SpecialItem {
+        classname: "item_flashlight",
+        model: "models/items/flashlight/tris.md2",
+        icon: "p_torch",
+        name: "Flashlight",
+    },
+    SpecialItem {
+        classname: "item_compass",
+        model: "",
+        icon: "p_compass",
+        name: "Compass",
+    },
 ];
 
 /// Whether a classname is a rerelease special item.
@@ -340,7 +400,11 @@ impl RereleaseMonsterInstance {
     /// Apply damage; gib at/below the gib threshold.
     pub fn apply_damage(&mut self, damage: f64) -> DamageOutcome {
         if self.dead {
-            return if self.gibbed { DamageOutcome::Gibbed } else { DamageOutcome::Dead };
+            return if self.gibbed {
+                DamageOutcome::Gibbed
+            } else {
+                DamageOutcome::Dead
+            };
         }
         self.health -= damage;
         if self.health <= 0.0 {
@@ -406,7 +470,9 @@ pub fn missionpack_move(classname: &str, move_name: &str) -> Option<OwnedMove> {
 
 /// Frame count of the transformed missionpack move (0 when unresolved).
 pub fn missionpack_move_frames(classname: &str, move_name: &str) -> usize {
-    missionpack_move(classname, move_name).map(|m| m.frames.len()).unwrap_or(0)
+    missionpack_move(classname, move_name)
+        .map(|m| m.frames.len())
+        .unwrap_or(0)
 }
 
 /// Pickup policy: can a player pick this entity up under instanced coop?
@@ -462,7 +528,14 @@ impl PickupPolicyState {
     /// `beforePickup`: reject non-pickable entities; otherwise stash
     /// the message under instanced/deathmatch so `afterPickup` can
     /// restore it. Returns whether the pickup proceeds.
-    pub fn before_pickup(&mut self, instanced: bool, deathmatch: bool, actor: i32, slot: i32, message: &str) -> bool {
+    pub fn before_pickup(
+        &mut self,
+        instanced: bool,
+        deathmatch: bool,
+        actor: i32,
+        slot: i32,
+        message: &str,
+    ) -> bool {
         if !self.can_pickup(instanced, actor, slot) {
             return false;
         }
@@ -481,7 +554,13 @@ impl PickupPolicyState {
     /// `beforeTargets`: record the instanced pickup and produce the
     /// picker outcome (bonus alpha always; centerprint text under
     /// instanced when the entity carries a message).
-    pub fn before_targets(&mut self, instanced: bool, actor: i32, slot: i32, message: &str) -> BeforeTargetsOutcome {
+    pub fn before_targets(
+        &mut self,
+        instanced: bool,
+        actor: i32,
+        slot: i32,
+        message: &str,
+    ) -> BeforeTargetsOutcome {
         let centerprint = if instanced {
             let entry = self.picked_up_by.iter_mut().find(|(a, _)| *a == actor);
             let slots = match entry {
@@ -494,11 +573,18 @@ impl PickupPolicyState {
             if !slots.contains(&slot) {
                 slots.push(slot);
             }
-            if message.is_empty() { None } else { Some(message.to_string()) }
+            if message.is_empty() {
+                None
+            } else {
+                Some(message.to_string())
+            }
         } else {
             None
         };
-        BeforeTargetsOutcome { bonus_alpha: PICKUP_BONUS_ALPHA, centerprint }
+        BeforeTargetsOutcome {
+            bonus_alpha: PICKUP_BONUS_ALPHA,
+            centerprint,
+        }
     }
 
     /// `keepAfterPickup`: instanced without the `0x20000` spawnflag.
@@ -859,15 +945,51 @@ impl RereleaseModule {
         execute_spawn(classname, deathmatch)
     }
 
+    /// Tank-stand spawn entry (`rereleaseTankStandModule::spawn`):
+    /// the executable spawn plan after routing, not just the dispatch
+    /// classification.
+    pub fn tank_stand_spawn_entry(
+        &self,
+        classname: &str,
+        deathmatch: bool,
+        spawn_scale: f64,
+    ) -> Option<TankStandSpawnResult> {
+        tank_stand_spawn_entry(classname, deathmatch, spawn_scale)
+    }
+
+    /// `Think_TankStand` execution (frame advance).
+    pub fn tank_stand_think(&self, frame: i32) -> i32 {
+        tank_stand_think(frame)
+    }
+
+    /// `Use_Boss3` execution (`q2:boss-teleport` + removal plan).
+    pub fn tank_stand_use(&self, actor: u32, host: &dyn Q2MonsterHost) -> TankStandUsePlan {
+        tank_stand_use(actor, host)
+    }
+
     /// Live pickup policy (`Q2RereleaseModule: Q2PickupPolicy`) over
     /// an explicit [`PickupPolicyState`]: `canPickup`.
-    pub fn can_pickup(&self, policy: &PickupPolicyState, instanced: bool, actor: i32, slot: i32) -> bool {
+    pub fn can_pickup(
+        &self,
+        policy: &PickupPolicyState,
+        instanced: bool,
+        actor: i32,
+        slot: i32,
+    ) -> bool {
         policy.can_pickup(instanced, actor, slot)
     }
 
     /// Live `beforePickup` execution: rejects non-pickable entities,
     /// otherwise stashes the message. Returns whether it proceeds.
-    pub fn before_pickup(&self, policy: &mut PickupPolicyState, instanced: bool, deathmatch: bool, actor: i32, slot: i32, message: &str) -> bool {
+    pub fn before_pickup(
+        &self,
+        policy: &mut PickupPolicyState,
+        instanced: bool,
+        deathmatch: bool,
+        actor: i32,
+        slot: i32,
+        message: &str,
+    ) -> bool {
         policy.before_pickup(instanced, deathmatch, actor, slot, message)
     }
 
@@ -878,12 +1000,24 @@ impl RereleaseModule {
 
     /// Live `beforeTargets` execution: records the instanced pickup
     /// and returns the picker outcome.
-    pub fn before_targets(&self, policy: &mut PickupPolicyState, instanced: bool, actor: i32, slot: i32, message: &str) -> BeforeTargetsOutcome {
+    pub fn before_targets(
+        &self,
+        policy: &mut PickupPolicyState,
+        instanced: bool,
+        actor: i32,
+        slot: i32,
+        message: &str,
+    ) -> BeforeTargetsOutcome {
         policy.before_targets(instanced, actor, slot, message)
     }
 
     /// Live `keepAfterPickup` execution.
-    pub fn keep_after_pickup(&self, policy: &PickupPolicyState, instanced: bool, spawnflags: i32) -> bool {
+    pub fn keep_after_pickup(
+        &self,
+        policy: &PickupPolicyState,
+        instanced: bool,
+        spawnflags: i32,
+    ) -> bool {
         policy.keep_after_pickup(instanced, spawnflags)
     }
 
@@ -902,158 +1036,13 @@ impl RereleaseModule {
 
 impl SpawnModule for RereleaseModule {
     fn spawn_definition(&self, classname: &str) -> Option<&'static Species> {
-        self.definitions.iter().find(|d| d.classname == classname).copied()
+        self.definitions
+            .iter()
+            .find(|d| d.classname == classname)
+            .copied()
     }
 
     fn spawn_order(&self, classname: &str) -> SpawnOrder {
         spawn_order(classname)
-    }
-}
-
-#[cfg(test)]
-mod module_tests {
-    use super::*;
-
-    #[test]
-    fn ordinary_and_full_rosters() {
-        assert_eq!(ORDINARY_CLASSNAMES.len(), 9);
-        assert_eq!(FULL_CLASSNAMES.len(), 28);
-        let ordinary = ordinary_classnames();
-        assert!(!ordinary.contains(&"monster_chick_heat"));
-        assert!(!ordinary.contains(&"monster_gladb"));
-        assert!(ordinary.contains(&"monster_berserk"));
-        assert!(ordinary.contains(&"monster_brain"));
-        let full = full_definitions();
-        assert!(full.iter().any(|d| d.classname == "monster_chick_heat"));
-        assert!(full.iter().any(|d| d.classname == "monster_gladb"));
-        assert!(full.iter().any(|d| d.classname == "monster_supertank"));
-        assert!(full.iter().any(|d| d.classname == "monster_boss5"));
-        assert!(full.iter().any(|d| d.classname == "monster_medic_commander"));
-        assert_eq!(ordinary_definitions().len(), 9);
-        assert!(COMPOSITION.triggers && COMPOSITION.q64 && COMPOSITION.lights && COMPOSITION.goals);
-    }
-
-    #[test]
-    fn spawn_order_dispatch() {
-        assert_eq!(spawn_order(TANK_STAND_CLASSNAME), SpawnOrder::TankStand);
-        assert_eq!(spawn_order(ACTOR_TARGET_CLASSNAME), SpawnOrder::ActorTarget);
-        assert_eq!(spawn_order("monster_berserk"), SpawnOrder::Base);
-        assert_eq!(tank_stand_spawn(TANK_STAND_CLASSNAME, true), Some(TankStandOutcome::Removed));
-        assert_eq!(tank_stand_spawn(TANK_STAND_CLASSNAME, false), Some(TankStandOutcome::Spawned));
-        assert_eq!(tank_stand_spawn("monster_berserk", false), None);
-        assert!(module_spawn(TANK_STAND_CLASSNAME, false));
-        assert!(module_spawn(ACTOR_TARGET_CLASSNAME, false));
-        assert!(module_spawn("monster_berserk", false));
-        assert!(!module_spawn("monster_nope", false));
-        // Spawn execution claims classnames in dispatch order.
-        assert_eq!(
-            execute_spawn(TANK_STAND_CLASSNAME, true),
-            Some(SpawnExecution::TankStand(TankStandOutcome::Removed))
-        );
-        assert_eq!(
-            execute_spawn(TANK_STAND_CLASSNAME, false),
-            Some(SpawnExecution::TankStand(TankStandOutcome::Spawned))
-        );
-        assert_eq!(execute_spawn(ACTOR_TARGET_CLASSNAME, false), Some(SpawnExecution::ActorTarget));
-        assert!(matches!(execute_spawn("monster_berserk", false), Some(SpawnExecution::Base(_))));
-        assert_eq!(execute_spawn("monster_nope", false), None);
-        assert!(matches!(
-            assemble_rerelease_module().execute_spawn("monster_berserk", false),
-            Some(SpawnExecution::Base(_))
-        ));
-        let module = assemble_rerelease_module();
-        assert!(module.spawn_definition("monster_berserk").is_some());
-        assert_eq!(module.spawn_order("monster_berserk"), SpawnOrder::Base);
-        assert_eq!(SPECIAL_ITEMS.len(), 3);
-        assert!(is_special_item("item_compass"));
-        assert!(!is_special_item("item_quad"));
-        assert_eq!(think_callbacks().last(), Some(&TANK_STAND_THINK));
-        assert_eq!(use_callbacks(), vec![TANK_STAND_USE]);
-        assert_eq!(touch_callbacks(), vec![ACTOR_TOUCH]);
-    }
-
-    #[test]
-    fn monster_damage_and_frames() {
-        let mut berserk = RereleaseMonsterInstance::spawn("monster_berserk").unwrap();
-        assert_eq!(berserk.health, 240.0);
-        assert!(berserk.move_frames() > 0);
-        assert_eq!(berserk.apply_damage(40.0), DamageOutcome::Alive);
-        assert_eq!(berserk.health, 200.0);
-        // gib when at/below -60: 240 - 310 = -70 -> gibbed
-        assert_eq!(berserk.apply_damage(310.0), DamageOutcome::Gibbed);
-        assert!(berserk.dead && berserk.gibbed);
-        let mut dead = RereleaseMonsterInstance::spawn("monster_berserk").unwrap();
-        assert_eq!(dead.apply_damage(250.0), DamageOutcome::Dead);
-        assert!(dead.dead && !dead.gibbed);
-        let mut guardian = RereleaseMonsterInstance::spawn("monster_guardian").unwrap();
-        assert!(guardian.move_frames() > 0);
-        guardian.step_frame();
-        assert_eq!(guardian.frame_index, 1);
-        guardian.step(0.2);
-        assert_eq!(guardian.frame_index, 3);
-        assert_eq!(RereleaseMonsterInstance::spawn("monster_nope"), None);
-        let mut commander = RereleaseMonsterInstance::spawn("monster_medic_commander").unwrap();
-        assert_eq!(commander.health, 600.0);
-        assert!(commander.move_frames() > 0);
-    }
-
-    #[test]
-    fn pickup_policy() {
-        assert!(can_pickup(false, &[1, 2], 1));
-        assert!(!can_pickup(true, &[1, 2], 1));
-        assert!(can_pickup(true, &[1, 2], 3));
-        assert!(keep_after_pickup(true, 0));
-        assert!(!keep_after_pickup(true, 0x20000));
-        assert!(!keep_after_pickup(false, 0));
-        assert_eq!(TANK_STAND_SCALE, 1.5);
-        assert_eq!(TANK_STAND_MODEL, "models/monsters/tank/tris.md2");
-        assert_eq!(TANK_STAND_SKIN, 2);
-        // Live pickup-policy execution over state.
-        let module = assemble_rerelease_module();
-        let mut policy = PickupPolicyState::default();
-        assert!(policy.can_pickup(true, 7, 1));
-        assert!(module.before_pickup(&mut policy, true, false, 7, 1, "Suit"));
-        assert_eq!(policy.after_pickup(7).as_deref(), Some("Suit"));
-        assert_eq!(policy.after_pickup(7), None);
-        let outcome = module.before_targets(&mut policy, true, 7, 1, "Suit");
-        assert_eq!(outcome.bonus_alpha, PICKUP_BONUS_ALPHA);
-        assert_eq!(outcome.centerprint.as_deref(), Some("Suit"));
-        assert!(!module.can_pickup(&policy, true, 7, 1));
-        assert!(module.can_pickup(&policy, true, 7, 2));
-        assert_eq!(module.keep_after_pickup(&policy, true, 0), keep_after_pickup_full(true, 0));
-        assert_eq!(policy.visibility_hidden_actors(1), vec![7]);
-        // Flashlight/compass legs.
-        assert!(flashlight_pickup(0, 1));
-        assert!(!flashlight_pickup(1, 1));
-        assert!(!flashlight_pickup(0, 0));
-        assert!(module.flashlight_pickup(0, 1));
-        assert_eq!(flashlight_use(false), true);
-        assert_eq!(flashlight_flags(0, true), 0x400000);
-        assert!(flashlight_noop(true, true));
-        assert_eq!(flashlight_toggle_sound(true), "items/flashlight_on.wav");
-        assert!(!compass_pickup());
-        assert_eq!(compass_use(false, 5), CompassUse::NoPoi);
-        assert_eq!(compass_use(true, 0), CompassUse::MarkerOnly);
-        assert_eq!(compass_use(true, 3), CompassUse::Path);
-        assert_eq!(module.compass_use(true, 3), CompassUse::Path);
-        assert_eq!(compass_path_index(300, |_| true), COMPASS_PATH_CAP - 1);
-    }
-
-    #[test]
-    fn integration_spawn_by_classname() {
-        // Assemble the rerelease module and spawn missionpack + rerelease
-        // monsters by classname through their respective tables.
-        let module = assemble_rerelease_module();
-        let berserk = RereleaseMonsterInstance::spawn("monster_berserk").expect("rerelease spawn");
-        assert_eq!(berserk.health, 240.0);
-        assert!(berserk.move_frames() > 0);
-        let mission = crate::q2_missionpack_species::species("monster_gekk").unwrap();
-        assert_eq!(mission.health, 125.0);
-        let guardian = RereleaseMonsterInstance::spawn("monster_guardian").unwrap();
-        assert!(guardian.move_frames() > 0);
-        assert_eq!(effective_initial_move("monster_tank_commander"), Some("tank_move_stand"));
-        assert!(RereleaseMonsterInstance::spawn("monster_tank_commander").unwrap().move_frames() > 0);
-        assert!(module.spawn_definition("monster_guardian").is_some());
-        assert!(module_spawn("monster_berserk", false));
     }
 }

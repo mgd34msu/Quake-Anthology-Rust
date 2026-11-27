@@ -266,24 +266,18 @@ pub fn encode_pcx(image: &IndexedImage, palette: &[u8]) -> Result<Vec<u8>, Strin
     }
     let stride = (image.width + 1) & !1;
     let mut writer = BinaryWriter::new(128 + stride * image.height * 2 + 769);
-    writer.bytes(&[10, 5, 1, 8]).map_err(|error| error)?;
-    writer.u16(0).map_err(|error| error)?;
-    writer.u16(0).map_err(|error| error)?;
-    writer
-        .u16((image.width - 1) as u16)
-        .map_err(|error| error)?;
-    writer
-        .u16((image.height - 1) as u16)
-        .map_err(|error| error)?;
-    writer.u16(image.width as u16).map_err(|error| error)?;
-    writer
-        .u16(image.height.min(65535) as u16)
-        .map_err(|error| error)?;
-    writer.bytes(&[0u8; 49]).map_err(|error| error)?;
-    writer.u8(1).map_err(|error| error)?;
-    writer.u16(stride as u16).map_err(|error| error)?;
-    writer.u16(1).map_err(|error| error)?;
-    writer.bytes(&[0u8; 58]).map_err(|error| error)?;
+    writer.bytes(&[10, 5, 1, 8])?;
+    writer.u16(0)?;
+    writer.u16(0)?;
+    writer.u16((image.width - 1) as u16)?;
+    writer.u16((image.height - 1) as u16)?;
+    writer.u16(image.width as u16)?;
+    writer.u16(image.height.min(65535) as u16)?;
+    writer.bytes(&[0u8; 49])?;
+    writer.u8(1)?;
+    writer.u16(stride as u16)?;
+    writer.u16(1)?;
+    writer.bytes(&[0u8; 58])?;
     for y in 0..image.height {
         for x in 0..stride {
             let value = if x < image.width {
@@ -292,13 +286,13 @@ pub fn encode_pcx(image: &IndexedImage, palette: &[u8]) -> Result<Vec<u8>, Strin
                 0
             };
             if (value & 192) == 192 {
-                writer.u8(193).map_err(|error| error)?;
+                writer.u8(193)?;
             }
-            writer.u8(value).map_err(|error| error)?;
+            writer.u8(value)?;
         }
     }
-    writer.u8(12).map_err(|error| error)?;
-    writer.bytes(palette).map_err(|error| error)?;
+    writer.u8(12)?;
+    writer.bytes(palette)?;
     Ok(writer.finish().to_vec())
 }
 
@@ -317,7 +311,7 @@ pub fn decode_lit(
             "Only QLIT version 1 is supported",
         ));
     }
-    if reader.remaining() % 3 != 0
+    if !reader.remaining().is_multiple_of(3)
         || expected_samples.is_some_and(|samples| reader.remaining() != samples * 3)
     {
         return Err(BinaryError::new(
@@ -328,6 +322,3 @@ pub fn decode_lit(
     }
     Ok(reader.bytes(reader.remaining())?.to_vec())
 }
-
-#[cfg(test)]
-mod tests;

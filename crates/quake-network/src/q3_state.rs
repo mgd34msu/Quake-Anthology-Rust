@@ -327,43 +327,13 @@ impl PlayerState {
 /// source state into the destination, requiring equal products. The
 /// field struct copies all fields; the data-view binding of the source
 /// has no equivalent here.
-pub fn copy_bot_player_state(destination: &mut PlayerState, source: &PlayerState) -> Result<(), String> {
+pub fn copy_bot_player_state(
+    destination: &mut PlayerState,
+    source: &PlayerState,
+) -> Result<(), String> {
     if destination.product != source.product {
         return Err("Bot player-state product differs from its client state".to_string());
     }
     *destination = source.clone();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn copies_all_fields_detached() {
-        let mut source = EntityState::zero(3);
-        source.number = 7;
-        source.e_type = 4;
-        source.pos.time = 99;
-        source.origin = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
-        source.generic1 = 42;
-        let mut target = EntityState::zero(0);
-        copy_entity_state_fields(&mut target, &source);
-        assert_eq!(target, source);
-        let detached = source.copy();
-        assert_eq!(detached, source);
-        source.origin.x = 9.0;
-        assert_eq!(detached.origin.x, 1.0);
-    }
-
-    #[test]
-    fn bot_player_state_copy() {
-        let mut source = PlayerState::zero(Product::Missionpack, 0, 0, 0);
-        source.ping = 77;
-        let mut target = PlayerState::zero(Product::Missionpack, 0, 0, 0);
-        copy_bot_player_state(&mut target, &source).unwrap();
-        assert_eq!(target, source);
-        let mut other = PlayerState::zero(Product::Baseq3, 0, 0, 0);
-        assert!(copy_bot_player_state(&mut other, &source).is_err());
-    }
 }

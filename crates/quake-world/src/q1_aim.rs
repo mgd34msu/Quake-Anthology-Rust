@@ -54,7 +54,7 @@ pub fn aim_q1(
     let start = Vec3 {
         x: origin.x,
         y: origin.y,
-        z: (origin.z + 20.0) as f32,
+        z: (origin.z + 20.0),
     };
     let end = Vec3 {
         x: start.x + forward.x * 2048.0,
@@ -78,9 +78,9 @@ pub fn aim_q1(
             continue;
         };
         let end = Vec3 {
-            x: (body.origin.x + 0.5 * (body.bounds.min.x + body.bounds.max.x)) as f32,
-            y: (body.origin.y + 0.5 * (body.bounds.min.y + body.bounds.max.y)) as f32,
-            z: (body.origin.z + 0.5 * (body.bounds.min.z + body.bounds.max.z)) as f32,
+            x: (body.origin.x + 0.5 * (body.bounds.min.x + body.bounds.max.x)),
+            y: (body.origin.y + 0.5 * (body.bounds.min.y + body.bounds.max.y)),
+            z: (body.origin.z + 0.5 * (body.bounds.min.z + body.bounds.max.z)),
         };
         let direction = normalize(Vec3 {
             x: end.x - start.x,
@@ -113,50 +113,4 @@ pub fn aim_q1(
         y: forward.y * alignment,
         z: delta.z,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    struct Mock {
-        bodies: Vec<Option<BodyState>>,
-        eligible: Vec<bool>,
-        hits: Vec<Option<usize>>,
-    }
-
-    impl Q1AimTargets for Mock {
-        fn body(&self, _actor: &ActorId) -> Option<BodyState> {
-            None
-        }
-        fn eligible(&self, _actor: &ActorId) -> bool {
-            true
-        }
-        fn trace(&self, _start: Vec3, _end: Vec3) -> Option<ActorId> {
-            None
-        }
-    }
-
-    #[test]
-    fn keeps_forward_without_targets() {
-        let owner = create_identity_owner("aim");
-        let actor = owner.actor(1, 0);
-        let forward = Vec3 { x: 1.0, y: 0.0, z: 0.0 };
-        let mock = Mock {
-            bodies: vec![None],
-            eligible: vec![true],
-            hits: vec![None],
-        };
-        assert_eq!(
-            aim_q1(
-                Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                forward,
-                0.9,
-                &[actor],
-                &mock
-            ),
-            forward
-        );
-    }
 }

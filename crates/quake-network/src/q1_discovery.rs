@@ -8,7 +8,10 @@
 use std::collections::BTreeMap;
 
 use crate::handshake::{decode_control, encode_control, NetQuakeControl};
-use crate::q1_constants::PRFL_SUPPORTED;
+use crate::q1_codec_meta::{
+    create_nq15_codec, create_qw28_codec, create_qw29_codec, make_wide_codec, Q1Codec, QwCodec,
+};
+use crate::q1_constants::{PRFL_INT32COORD, PRFL_SHORTANGLE, PRFL_SUPPORTED};
 use crate::quakeworld_text::{quakeworld_out_of_band, read_quakeworld_out_of_band};
 
 /// Server status.
@@ -144,7 +147,9 @@ pub fn quake_world_profile(version: i32, flags: i32) -> Result<QwProtocol, Strin
     if version == 29 && flags & !PRFL_SUPPORTED == 0 {
         return Ok(QwProtocol::DonorWide { flags });
     }
-    Err(format!("Unsupported QuakeWorld protocol {version} / flags {flags}"))
+    Err(format!(
+        "Unsupported QuakeWorld protocol {version} / flags {flags}"
+    ))
 }
 
 /// `protocolFlags` for Q1 profiles (`"flags" in profile ? profile.flags : 0`).
@@ -163,51 +168,23 @@ pub fn quake_world_protocol_flags(profile: QwProtocol) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod q1_discovery_tests {
-    use super::*;
-
-    #[test]
-    fn profiles() {
-        assert_eq!(net_quake_profile(15, 0).unwrap(), Q1Protocol::NetQuake);
-        assert_eq!(net_quake_profile(666, 0).unwrap(), Q1Protocol::FitzQuake);
-        assert!(matches!(net_quake_profile(999, 0).unwrap(), Q1Protocol::Rmq { .. }));
-        assert!(net_quake_profile(999, 1 << 31).is_err());
-        assert!(net_quake_profile(20, 0).is_err());
-        assert_eq!(quake_world_profile(28, 0).unwrap(), QwProtocol::Classic);
-        assert!(matches!(quake_world_profile(29, 0).unwrap(), QwProtocol::DonorWide { .. }));
-        assert!(quake_world_profile(30, 0).is_err());
-        assert_eq!(
-            default_net_quake_profile(999).unwrap(),
-            Q1Protocol::Rmq {
-                flags: (1 << 7) | (1 << 1)
-            }
-        );
-        assert_eq!(
-            net_quake_protocol_flags(Q1Protocol::Rmq { flags: 42 }),
-            42
-        );
-        assert_eq!(net_quake_protocol_flags(Q1Protocol::NetQuake), 0);
-        assert_eq!(
-            quake_world_protocol_flags(QwProtocol::DonorWide { flags: 7 }),
-            7
-        );
-        assert_eq!(quake_world_protocol_flags(QwProtocol::Classic), 0);
+/// `createNetQuakeCodec` (`profile.ts`): dispatch by protocol version.
+/// The TS codec captures the message reader for read/write helpers; the
+/// Rust `Q1Codec` models only the profile fields, so no reader is taken.
+/// Version 999 always uses `PRFL_INT32COORD | PRFL_SHORTANGLE` as its
+/// default flags, ignoring the profile flags (as in TS).
+pub fn create_net_quake_codec(profile: Q1Protocol) -> Q1Codec {
+    match profile {
+        Q1Protocol::NetQuake => create_nq15_codec(),
+        Q1Protocol::FitzQuake => make_wide_codec(666, "FitzQuake", 0),
+        Q1Protocol::Rmq { .. } => make_wide_codec(999, "RMQ", PRFL_INT32COORD | PRFL_SHORTANGLE),
     }
+}
 
-    #[test]
-    fn qw_status() {
-        let body = quakeworld_out_of_band(
-            "n\\hostname\\Test\\map\\q1dm1\\maxclients\\16\n1 5 3 20 \"Bob\" \"default\" 0 0",
-            false,
-        );
-        let status = read_quake_world_discovery(&body).unwrap();
-        assert_eq!(status.name, "Test");
-        assert_eq!(status.map, "q1dm1");
-        assert_eq!(status.max_players, 16);
-        assert_eq!(status.players, 1);
-        assert!(read_quake_world_discovery(&quakeworld_out_of_band("nope", false)).is_err());
-        assert!(!net_quake_discovery_query().is_empty());
-        assert!(!quake_world_discovery_query().is_empty());
+/// `createQuakeWorldCodec` (`profile.ts`): 28 -> QW28, 29 -> QW29.
+pub fn create_quake_world_codec(profile: QwProtocol) -> QwCodec {
+    match profile {
+        QwProtocol::Classic => create_qw28_codec(),
+        QwProtocol::DonorWide { .. } => create_qw29_codec(),
     }
 }

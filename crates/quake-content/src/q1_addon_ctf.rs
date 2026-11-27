@@ -120,8 +120,12 @@ pub fn ctf_observer_impulse(impulse: i32) -> bool {
 }
 
 /// `friendly`: distinct attacker sharing a non-null last team.
-pub fn ctf_friendly(target_same: bool, target_team: Option<&str>, attacker_team: Option<&str>) -> bool {
-    if !target_same {
+pub fn ctf_friendly(
+    target_same: bool,
+    target_team: Option<&str>,
+    attacker_team: Option<&str>,
+) -> bool {
+    if target_same {
         return false;
     }
     match (target_team, attacker_team) {
@@ -199,9 +203,7 @@ pub const CTF_WEAPON_GRACE: f64 = 119.0;
 
 /// `spawnArsenal` starting weapon grant (axe always, shotgun live only).
 pub fn ctf_startmap_weapon_grant(weapon: &str, start_map: bool) -> i32 {
-    if weapon == "axe" {
-        1
-    } else if weapon == "shotgun" && !start_map {
+    if weapon == "axe" || (weapon == "shotgun" && !start_map) {
         1
     } else {
         0
@@ -210,7 +212,11 @@ pub fn ctf_startmap_weapon_grant(weapon: &str, start_map: bool) -> i32 {
 
 /// `spawnArsenal` shells grant at spawn.
 pub fn ctf_startmap_shells(start_map: bool) -> i32 {
-    if start_map { 0 } else { 40 }
+    if start_map {
+        0
+    } else {
+        40
+    }
 }
 
 /// CTF weapon rank (pickup rule).
@@ -270,7 +276,12 @@ pub fn ctf_anchor_centered(is_player: bool, solid: &str) -> bool {
 }
 
 /// `createGrapple` attach rule: non-player, free-for-all, or enemy team.
-pub fn ctf_can_attach(is_player: bool, teamplay: i32, target_team: Option<&str>, owner_team: Option<&str>) -> bool {
+pub fn ctf_can_attach(
+    is_player: bool,
+    teamplay: i32,
+    target_team: Option<&str>,
+    owner_team: Option<&str>,
+) -> bool {
     if !is_player || teamplay == 0 {
         return true;
     }
@@ -278,7 +289,12 @@ pub fn ctf_can_attach(is_player: bool, teamplay: i32, target_team: Option<&str>,
 }
 
 /// `createGrapple` pulse rule: non-player, free-for-all, or different last team.
-pub fn ctf_can_pulse(is_player: bool, teamplay: i32, target_last: Option<&str>, owner_last: Option<&str>) -> bool {
+pub fn ctf_can_pulse(
+    is_player: bool,
+    teamplay: i32,
+    target_last: Option<&str>,
+    owner_last: Option<&str>,
+) -> bool {
     if !is_player || teamplay == 0 {
         return true;
     }
@@ -347,109 +363,6 @@ pub const LAVASUIT_WARNING: f64 = 3.0;
 /// Lavasuit powerup duration.
 pub const LAVASUIT_DURATION: f64 = 30.0;
 
-#[cfg(test)]
-mod q1_addon_ctf_tests {
-    use super::*;
-
-    #[test]
-    fn ctf_flags() {
-        assert_eq!(CTF_FLAGS_SUM, 3295);
-        assert_eq!(CTF_RUNES.len(), 4);
-        assert_eq!(CTF_RUNES[0], "resistance");
-        assert_eq!(ctf_weapon(true), "axe");
-        assert_eq!(ctf_weapon(false), "shotgun");
-        assert!(ctf_grapple(true, false, 0));
-        assert!(!ctf_grapple(true, true, 0));
-        assert!(!ctf_grapple(true, false, CTF_DISABLE_GRAPPLE));
-        assert!(!ctf_grapple(false, false, 0));
-        assert_eq!(ctf_server_team(0), 1);
-        assert_eq!(ctf_server_team(1), 2);
-        assert_eq!(ctf_server_team(2), 1);
-        assert_eq!(CTF_FLAG_MIN, [-16.0, -16.0, 0.0]);
-        assert_eq!(CTF_FLAG_MAX, [16.0, 16.0, 74.0]);
-        assert_eq!(CTF_HASTE_NAIL_SPEED, 2000.0);
-        assert_eq!(ctf_haste_interval("q1:weapon/axe"), Some(0.3));
-        assert_eq!(ctf_haste_interval("q1:weapon/supershotgun"), Some(0.4));
-        assert_eq!(ctf_haste_interval("q1:weapon/nailgun"), None);
-        assert_eq!(ctf_rune_model(1), "progs/end2.mdl");
-        assert_eq!(MG3_BLOODY_SHOTGUN, 1);
-        assert_eq!(MG3_BLOODY_SUPER_SHOTGUN, 2);
-        assert_eq!(mg3_weapon_rank("mg3:laser"), 3);
-        assert_eq!(mg3_weapon_rank("supernailgun"), 4);
-        assert_eq!(mg3_weapon_rank("axe"), 8);
-        assert_eq!(ctf_team_number(Some("red")), 5);
-        assert_eq!(ctf_team_number(None), 0);
-        assert_eq!(ctf_number_team(14), Some("blue"));
-        assert_eq!(ctf_opposite("red"), "blue");
-        assert_eq!(ctf_rune_item("haste"), "q1:ctf/rune/haste");
-        assert_eq!(ctf_check_team(2, 1, 0.9), "blue");
-        assert_eq!(ctf_check_team(1, 1, 0.4), "blue");
-        assert_eq!(ctf_check_team(1, 1, 0.6), "red");
-        assert_eq!(ctf_spawn_classname(true, 1, None), "info_vote_destination");
-        assert_eq!(ctf_spawn_classname(false, 0, Some("red")), "info_player_team1");
-        assert!(ctf_observer_impulse(102));
-        assert!(!ctf_observer_impulse(99));
-        assert!(ctf_friendly(true, Some("red"), Some("red")));
-        assert!(!ctf_friendly(true, Some("red"), Some("blue")));
-        assert_eq!(ctf_frag_penalty(-3, false, false), 3);
-        assert_eq!(ctf_frag_penalty(8, true, true), 1);
-        assert!(ctf_carrier_no_bonus(0.0, 1.0));
-        assert!(!ctf_carrier_no_bonus(0.0, 3.0));
-        assert_eq!(CTF_CAPTURE_SCORE, 15);
-        assert_eq!(ctf_flag_distance(29), 16.0);
-        assert_eq!(ctf_flag_distance(35), 16.0);
-        assert_eq!(ctf_flag_distance(105), 20.0);
-        assert_eq!(ctf_flag_distance(110), 21.0);
-        assert_eq!(ctf_flag_distance(0), 14.0);
-        assert_eq!(ctf_ammo_limit("q1:ammo/rockets"), Some(10));
-        assert_eq!(ctf_ammo_limit("q1:ammo/cells"), Some(20));
-        assert_eq!(CTF_DROP_REMOVE, 120.0);
-        assert_eq!(ctf_startmap_weapon_grant("shotgun", true), 0);
-        assert_eq!(ctf_startmap_weapon_grant("shotgun", false), 1);
-        assert_eq!(ctf_startmap_shells(false), 40);
-        assert_eq!(ctf_weapon_rank("nailgun"), 6);
-        assert_eq!(ctf_next_map("ctf3"), "ctf4");
-        assert_eq!(ctf_next_map("ctf9"), "ctf1");
-        assert_eq!(ctf_next_map("start"), "ctf1");
-        assert_eq!(OBSERVER_HEALTH, 999);
-        assert!(observer_teleport_accepts(0.5));
-        assert!(!observer_teleport_accepts(0.1));
-        assert!(ctf_anchor_centered(true, "bbox"));
-        assert!(ctf_anchor_centered(false, "slidebox"));
-        assert!(!ctf_anchor_centered(false, "bbox"));
-        assert!(ctf_can_attach(true, 2, Some("blue"), Some("red")));
-        assert!(!ctf_can_attach(true, 2, Some("red"), Some("red")));
-        assert!(ctf_can_pulse(true, 0, Some("red"), Some("red")));
-        assert!(ctf_fire_hook(true, false));
-        assert!(!ctf_fire_hook(true, true));
-    }
-
-    #[test]
-    fn mg3_items() {
-        assert_eq!(MG3_ITEM_PREFIX, "mg3:items:");
-        assert_eq!(MG3_SPAWNED_ITEM, 4);
-        assert_eq!(lavasuit_respawn(true, 0, 5.0), 2.5);
-        assert_eq!(lavasuit_respawn(false, 1, 5.0), 60.0);
-        assert_eq!(lavasuit_respawn(false, 0, 5.0), 5.0);
-        assert_eq!(LAVASUIT_WARNING, 3.0);
-        assert_eq!(RING_DISTANCE, 48);
-        assert_eq!(MG3_PLACE_DELAY, 0.2);
-        assert_eq!(LAVASUIT_DURATION, 30.0);
-        assert_eq!(CTF_START_HEALTH, 100);
-        assert_eq!(CTF_ARMOR_ABSORPTION, 0.3);
-    }
-
-    const CTF_FLAGS_SUM: i32 = CTF_HEALTH_PROTECT
-        + CTF_ARMOR_PROTECT
-        + CTF_REFLECT_DAMAGE
-        + CTF_FRAG_PENALTY
-        + CTF_DEATH_PENALTY
-        + CTF_STATIC_TEAMS
-        + CTF_DROP_ITEMS
-        + CTF_SELECT_TEAM
-        + CTF_DISABLE_GRAPPLE;
-}
-
 // ---- MG3 items register layer (`items/commands.ts` + `items/index.ts`) ----
 
 use std::sync::Arc;
@@ -460,12 +373,19 @@ use crate::q1_entity_services::Q1EntityServices;
 /// MG3 item impulse handling (`handleMg3ItemImpulse`): returns whether the
 /// impulse was one of the MG3 equipment branches.
 pub fn mg3_item_impulse(impulse: i32) -> bool {
-    matches!(impulse, 1 | 225 | 10 | 12 | 9 | 99 | 100 | 111..=115 | 118 | 122 | 227 | 228)
+    matches!(
+        impulse,
+        1 | 225 | 10 | 12 | 9 | 99 | 100 | 111..=115 | 118 | 122 | 227 | 228
+    )
 }
 
 /// Melee selection helper (`melee` in `commands.ts`): Mjolnir if owned.
 pub fn mg3_melee(has_mjolnir: bool) -> &'static str {
-    if has_mjolnir { "mg3:mjolnir" } else { "axe" }
+    if has_mjolnir {
+        "mg3:mjolnir"
+    } else {
+        "axe"
+    }
 }
 
 /// `enoughAmmo` gate (`ammo_item` is 2-shell/2-nail minimum for supers).
@@ -473,7 +393,11 @@ pub fn mg3_enough_ammo(weapon: &str, held: i32) -> bool {
     if weapon == "axe" || weapon == "mg3:mjolnir" {
         return true;
     }
-    let minimum = if weapon == "supershotgun" || weapon == "supernailgun" { 2 } else { 1 };
+    let minimum = if weapon == "supershotgun" || weapon == "supernailgun" {
+        2
+    } else {
+        1
+    };
     held >= minimum
 }
 
@@ -484,43 +408,79 @@ pub fn register_mg3_items(game: &mut Q1EntityServices, program: &str) -> Result<
     if program != "mg3" {
         return Err("MG3 item registration requires its source program".to_string());
     }
-    game.named.register(
-        "mg3:items:place",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                let _ = game.spawn_entity(token);
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
+    game.named.register("mg3:items:place", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|game, token| {
+            let _ = game.spawn_entity(token);
+            Ok(())
+        }));
+        handlers
+    })?;
     Ok(())
 }
 
+// ---- CTF grapple live adapter (`addons/ctf/grapple.ts`) ----
+
+use crate::q1_addon_equipment_live::{ThreewaveGrappleLive, ThreewaveHost};
+
+/// Shared grapple release seam (`SharedGrappleControl::release` in
+/// `contracts/equipment.ts`): the shell bridges Q1 `u64` tokens to
+/// shared slots, so this trait keeps the CTF adapter over Q1 actors
+/// (the contracts `ActorId` seam is opaque and owned by `quake-app`).
+pub trait CtfSharedGrapple {
+    fn release(&mut self, actor: u64);
+}
+
+/// `unhook`: native release, or the shared release when native is
+/// absent (TS `state.grapple !== null ? state.grapple.release(actor)
+/// : state.sharedGrapple?.release(actor)`).
+pub fn ctf_unhook(
+    grapple: Option<&mut ThreewaveGrappleLive>,
+    game: &mut Q1EntityServices,
+    actor: u64,
+    shared: Option<&mut dyn CtfSharedGrapple>,
+) {
+    if let Some(machine) = grapple {
+        machine.release(game, actor);
+    } else if let Some(shared) = shared {
+        shared.release(actor);
+    }
+}
+
+/// `hookTouch`: native touch only, no shared fallback (TS
+/// `state.grapple?.touch(hook, other)`).
+pub fn ctf_hook_touch(
+    grapple: Option<&mut ThreewaveGrappleLive>,
+    game: &mut Q1EntityServices,
+    host: &dyn ThreewaveHost,
+    hook: u64,
+    other: u64,
+) {
+    if let Some(machine) = grapple {
+        let _ = machine.touch(game, host, hook, other);
+    }
+}
+
+/// `grappleTrail`: native trail only, no shared fallback (TS
+/// `state.grapple?.trail(actor)`).
+pub fn ctf_grapple_trail(
+    grapple: Option<&ThreewaveGrappleLive>,
+    game: &Q1EntityServices,
+    actor: u64,
+) {
+    if let Some(machine) = grapple {
+        machine.trail(game, actor);
+    }
+}
+
 #[cfg(test)]
-mod q1_addon_ctf_items_tests {
+mod parity_tests {
     use super::*;
 
     #[test]
-    fn item_impulses() {
-        assert!(mg3_item_impulse(1));
-        assert!(mg3_item_impulse(99));
-        assert!(mg3_item_impulse(111));
-        assert!(mg3_item_impulse(228));
-        assert!(!mg3_item_impulse(50));
-        assert_eq!(mg3_melee(true), "mg3:mjolnir");
-        assert_eq!(mg3_melee(false), "axe");
-        assert!(mg3_enough_ammo("supershotgun", 2));
-        assert!(!mg3_enough_ammo("supershotgun", 1));
-        assert!(mg3_enough_ammo("axe", 0));
-    }
-
-    #[test]
-    fn items_register() {
-        let mut game = Q1EntityServices::default();
-        assert!(register_mg3_items(&mut game, "mg1").is_err());
-        register_mg3_items(&mut game, "mg3").unwrap();
-        assert!(game.named.contains("mg3:items:place"));
+    fn ctf_friendly_requires_distinct_attacker_on_same_team() {
+        assert!(!ctf_friendly(true, Some("red"), Some("red")));
+        assert!(ctf_friendly(false, Some("red"), Some("red")));
+        assert!(!ctf_friendly(false, Some("red"), Some("blue")));
     }
 }

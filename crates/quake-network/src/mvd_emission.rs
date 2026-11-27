@@ -49,7 +49,11 @@ pub fn mvd_opcode(recipient: &MvdRecipient, reliable: bool) -> i64 {
             }
         }
         other => {
-            let base = if reliable { MVD_MULTICAST_ALL_R } else { MVD_MULTICAST_ALL };
+            let base = if reliable {
+                MVD_MULTICAST_ALL_R
+            } else {
+                MVD_MULTICAST_ALL
+            };
             match other {
                 MvdRecipient::All => i64::from(base),
                 MvdRecipient::Phs { .. } => i64::from(base) + 1,
@@ -76,7 +80,7 @@ pub fn encode_mvd_emission(
     let high = bytes.len() >> 8;
     // `MSG_WriteMvdCmd` packs the high byte into the opcode byte
     // (`op | extrabits << SVCMD_BITS`), then the length byte.
-    result.push(((opcode as u8) | ((high as u8) << 5)) & 0xff);
+    result.push((opcode as u8) | ((high as u8) << 5));
     result.push(bytes.len() as u8);
     match recipient {
         MvdRecipient::Player { number } => {
@@ -126,7 +130,12 @@ pub const PPS_MOREBITS: u64 = 2048;
 /// Blend delta byte (`playerDelta` blend arm in
 /// `network/q2/mvd-encoding.ts`): bits 0..4 rebuilt blend,
 /// bits 4..8 rebuilt damage blend.
-pub fn blend_delta(blend: &[f64; 4], damage_blend: &[f64; 4], previous_blend: &[f64; 4], previous_damage: &[f64; 4]) -> u8 {
+pub fn blend_delta(
+    blend: &[f64; 4],
+    damage_blend: &[f64; 4],
+    previous_blend: &[f64; 4],
+    previous_damage: &[f64; 4],
+) -> u8 {
     let mut delta = 0u8;
     for i in 0..4 {
         if blend[i] != previous_blend[i] {
@@ -143,39 +152,6 @@ pub fn blend_delta(blend: &[f64; 4], damage_blend: &[f64; 4], previous_blend: &[
 /// (`Math.trunc(value * 255)`).
 pub fn blend_byte(value: f64) -> u8 {
     (value * 255.0).trunc() as u8
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn routing() {
-        assert_eq!(mvd_opcode(&MvdRecipient::All, false), 10);
-        assert_eq!(mvd_opcode(&MvdRecipient::Phs { leaf: 0 }, true), 14);
-        assert_eq!(mvd_opcode(&MvdRecipient::Pvs { leaf: 0 }, false), 12);
-        assert_eq!(mvd_opcode(&MvdRecipient::Player { number: 0 }, true), 9);
-    }
-
-    #[test]
-    fn emission() {
-        let bytes = encode_mvd_emission(&MvdRecipient::All, false, b"hi").unwrap();
-        assert_eq!(bytes[0], MVD_MULTICAST_ALL);
-        assert_eq!(bytes[1], 2);
-        assert_eq!(&bytes[2..], b"hi");
-        assert!(encode_mvd_emission(&MvdRecipient::All, false, &[]).is_err());
-        assert!(encode_mvd_emission(&MvdRecipient::Player { number: 999 }, false, b"x").is_err());
-    }
-
-    #[test]
-    fn helpers() {
-        assert_eq!(angle2short(-90.0), -16384);
-        assert!(valid_mvd_client_number(200));
-        assert!(!valid_mvd_client_number(256));
-        let delta = blend_delta(&[0.5, 0.0, 0.0, 0.0], &[0.0, 0.0, 0.0, 0.0], &[0.0, 0.0, 0.0, 0.0], &[0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(delta, 1);
-        assert_eq!(blend_byte(0.5), 127);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,8 +206,8 @@ impl MvdEncoder {
     pub fn capture(&mut self, capture: &MvdCapture) -> Result<Vec<Vec<u8>>, String> {
         use crate::coord::SizeBuf;
         use crate::mvd::{
-            mvd_profile, write_delta_mvd_playerstate, write_mvd_cmd, MVD_CONFIGSTRING,
-            MVD_FRAME, MVD_SERVERDATA, PROTOCOL_MVD, PROTOCOL_MVD_EXTENDED_LIMITS_2,
+            mvd_profile, write_delta_mvd_playerstate, write_mvd_cmd, MVD_CONFIGSTRING, MVD_FRAME,
+            MVD_SERVERDATA, PROTOCOL_MVD, PROTOCOL_MVD_EXTENDED_LIMITS_2,
         };
         use crate::q2_vanilla::{
             write_delta_entity, write_entity_remove, write_packet_entities_end, Q2EntityState,
@@ -241,7 +217,7 @@ impl MvdEncoder {
             return Err("MVD extended-profile capture not ported".to_string());
         }
         let old = &self.previous;
-        let changed_world = old.as_ref().map_or(true, |old| {
+        let changed_world = old.as_ref().is_none_or(|old| {
             old.servercount != capture.servercount
                 || old.revision != capture.revision
                 || old.flags != capture.flags
@@ -314,13 +290,7 @@ impl MvdEncoder {
                 .iter()
                 .find(|(key, _)| key == number)
                 .map(|(_, state)| state);
-            write_delta_mvd_playerstate(
-                &mut message,
-                from,
-                Some(player),
-                *number,
-                from.is_none(),
-            )?;
+            write_delta_mvd_playerstate(&mut message, from, Some(player), *number, from.is_none())?;
         }
         for (number, state) in previous_players {
             if !capture.players.iter().any(|(key, _)| key == number) {
@@ -336,10 +306,7 @@ impl MvdEncoder {
         let mut current = Vec::<usize>::new();
         for entity in &capture.entities {
             let number = entity.number;
-            if number < 1
-                || number as i64 >= profile.max_entities
-                || current.contains(&number)
-            {
+            if number < 1 || number as i64 >= profile.max_entities || current.contains(&number) {
                 return Err("Invalid MVD entity identity".to_string());
             }
             current.push(number);

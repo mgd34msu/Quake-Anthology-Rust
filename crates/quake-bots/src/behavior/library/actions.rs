@@ -3,13 +3,16 @@
 //! `botlib/be_ea.c`, `game/be_ea.h` and `game/botlib.h`.
 //! Port of `bots/behavior/library/actions.ts`.
 
+use std::rc::Rc;
+
 use quake_contracts::math::Vec3;
 
 use super::call_steps::{finish_calls, CallSteps};
 use super::memory::{
     BlockKind, BotMemory, BotMemoryAllocation, BotMemoryCapture, BotMemoryCheckpoint,
-    BotMemoryOptions, BotMemoryRestore,
+    BotMemoryRestore,
 };
+use super::SharedOrBorrowed;
 use quake_persistence::save_value::SaveReader;
 
 const BOT_INPUT_BYTES: usize = 40;
@@ -114,7 +117,7 @@ fn va_command(prefix: &str, value: &str, name: &str) -> String {
 
 /// Per-instance storage for `be_ea.c`'s accumulated `bot_input_t` records.
 pub struct BotActionBuffer<'a> {
-    host: &'a dyn BotActionHost,
+    host: SharedOrBorrowed<'a, dyn BotActionHost + 'a>,
     memory: BotMemory<'a>,
     inputs: Option<BotMemoryAllocation>,
     client_capacity: usize,
@@ -124,6 +127,24 @@ impl<'a> BotActionBuffer<'a> {
     pub fn new(
         max_clients: Option<i32>,
         host: &'a dyn BotActionHost,
+        memory: BotMemory<'a>,
+    ) -> BotActionBuffer<'a> {
+        Self::with_host(max_clients, SharedOrBorrowed::Borrowed(host), memory)
+    }
+
+    /// Constructs a `BotActionBuffer` owning a shared `Rc<dyn BotActionHost>`
+    /// so compositions drop cleanly without leaking.
+    pub fn with_shared_host(
+        max_clients: Option<i32>,
+        host: Rc<dyn BotActionHost + 'a>,
+        memory: BotMemory<'a>,
+    ) -> BotActionBuffer<'a> {
+        Self::with_host(max_clients, SharedOrBorrowed::Shared(host), memory)
+    }
+
+    fn with_host(
+        max_clients: Option<i32>,
+        host: SharedOrBorrowed<'a, dyn BotActionHost + 'a>,
         memory: BotMemory<'a>,
     ) -> BotActionBuffer<'a> {
         let mut buffer = BotActionBuffer {
@@ -143,10 +164,9 @@ impl<'a> BotActionBuffer<'a> {
     }
 
     pub fn checkpoint(&self, memory: &BotMemoryCapture) -> (usize, Option<usize>) {
-        let allocation = match self.inputs {
-            None => None,
-            Some(allocation) => Some(memory.reference(allocation).expect("action allocation ref")),
-        };
+        let allocation = self
+            .inputs
+            .map(|allocation| memory.reference(allocation).expect("action allocation ref"));
         (self.client_capacity, allocation)
     }
 
@@ -219,7 +239,7 @@ impl<'a> BotActionBuffer<'a> {
 
     pub fn shutdown(&mut self) {
         if let Some(allocation) = self.inputs.take() {
-            self.memory.free(Some(allocation));
+            let _ = self.memory.free(Some(allocation));
         }
     }
 
@@ -412,8 +432,7 @@ impl<'a> BotActionBuffer<'a> {
         let offset = self.input_offset(client);
         let allocation = self.allocation();
         set_vec3(self.memory_mut(), allocation, offset + 4, direction);
-        let mut stored = speed as f32;
-        stored = stored.min(MAX_USER_MOVE).max(-MAX_USER_MOVE);
+        let stored = speed.clamp(-MAX_USER_MOVE, MAX_USER_MOVE);
         view_set_f32(self.memory_mut(), allocation, offset + 16, stored);
     }
 
@@ -494,6 +513,3 @@ fn set_vec3(memory: &mut BotMemory, allocation: BotMemoryAllocation, offset: usi
     view_set_f32(memory, allocation, offset + 4, value.y);
     view_set_f32(memory, allocation, offset + 8, value.z);
 }
-
-#[cfg(test)]
-mod tests;

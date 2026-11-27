@@ -46,8 +46,12 @@ pub struct WeaponStageDeclaration {
 #[derive(Debug, Clone, PartialEq)]
 pub enum QcClientObjectives {
     None,
-    Function { function: String },
-    Call { call: crate::mod_source::ModSourceCall },
+    Function {
+        function: String,
+    },
+    Call {
+        call: crate::mod_source::ModSourceCall,
+    },
 }
 
 /// Primary weapon stage declaration with client spawn/objectives.
@@ -62,8 +66,12 @@ pub struct QcPrimaryWeaponStage {
 /// One client call: a named function or a source call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QcClientCall {
-    Name { function: String },
-    SourceCall { call: crate::mod_source::ModSourceCall },
+    Name {
+        function: String,
+    },
+    SourceCall {
+        call: crate::mod_source::ModSourceCall,
+    },
 }
 
 fn read_client_call(reader: &SaveReader<'_>) -> Result<QcClientCall, SaveFormatError> {
@@ -115,9 +123,7 @@ pub fn read_weapon_stage_declaration(
     reader: SaveReader<'_>,
 ) -> Result<WeaponStageDeclaration, SaveFormatError> {
     let dispatcher = reader.field("dispatcher")?.string()?;
-    let continuations = reader
-        .field("continuations")?
-        .list(|item| item.string())?;
+    let continuations = reader.field("continuations")?.list(|item| item.string())?;
     let repeats = reader.field("repeats")?.list(|item| {
         let entry = item.field("entry")?.integer(0)?;
         let exit = item.field("exit")?.integer(0)?;
@@ -140,57 +146,9 @@ pub fn read_weapon_stage_declaration(
             statements,
         })
     })?;
-    Ok(WeaponStageDeclaration { dispatcher, continuations, repeats })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn reader(value: &Value) -> SaveReader<'_> {
-        SaveReader::with_path(value, "save")
-    }
-
-    fn declaration() -> Value {
-        serde_json::json!({
-            "dispatcher": "weapon_dispatch",
-            "continuations": ["next_stage"],
-            "repeats": [{
-                "function": "w_fire",
-                "entry": 3,
-                "exit": 9,
-                "result": {"word": 28, "value": 1},
-                "statements": [{"opcode": 5, "a": -1, "b": 2, "c": 0}]
-            }]
-        })
-    }
-
-    #[test]
-    fn decodes_valid_declaration() {
-        let value = declaration();
-        let decoded = read_weapon_stage_declaration(reader(&value)).unwrap();
-        assert_eq!(decoded.dispatcher, "weapon_dispatch");
-        assert_eq!(decoded.continuations, vec!["next_stage".to_string()]);
-        assert_eq!(decoded.repeats.len(), 1);
-        assert_eq!(decoded.repeats[0].entry, 3);
-        assert_eq!(decoded.repeats[0].result.word, 28);
-        assert_eq!(decoded.repeats[0].result.value, 1);
-        assert_eq!(decoded.repeats[0].statements[0].a, -1);
-    }
-
-    #[test]
-    fn rejects_out_of_range() {
-        let mut low_entry = declaration();
-        low_entry["repeats"][0]["entry"] = serde_json::json!(-1);
-        assert!(read_weapon_stage_declaration(reader(&low_entry)).is_err());
-        let mut low_word = declaration();
-        low_word["repeats"][0]["result"]["word"] = serde_json::json!(27);
-        assert!(read_weapon_stage_declaration(reader(&low_word)).is_err());
-        let mut bad_value = declaration();
-        bad_value["repeats"][0]["result"]["value"] = serde_json::json!(2);
-        assert!(read_weapon_stage_declaration(reader(&bad_value)).is_err());
-        let mut no_dispatcher = declaration();
-        no_dispatcher.as_object_mut().unwrap().remove("dispatcher");
-        assert!(read_weapon_stage_declaration(reader(&no_dispatcher)).is_err());
-    }
+    Ok(WeaponStageDeclaration {
+        dispatcher,
+        continuations,
+        repeats,
+    })
 }

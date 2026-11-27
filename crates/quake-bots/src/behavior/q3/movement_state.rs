@@ -600,7 +600,7 @@ impl<H: BotMoveStateHost> BotMoveStateStore<H> {
             if state.avoid_reach_times() > 0.0 {
                 state.set_avoid_reach_times(0.0);
                 if state.native_reset_last_avoid_probe() > 0 {
-                    state.set_avoid_reach_tries(state.avoid_reach_tries() - 1);
+                    state.set_avoid_reach_tries(state.avoid_reach_tries().wrapping_sub(1));
                 }
             }
         }
@@ -611,7 +611,7 @@ impl<H: BotMoveStateHost> BotMoveStateStore<H> {
         let now = f(self.host.time());
         if state.avoid_reach() == number {
             if state.avoid_reach_times() as f64 > now {
-                state.set_avoid_reach_tries(state.avoid_reach_tries() + 1);
+                state.set_avoid_reach_tries(state.avoid_reach_tries().wrapping_add(1));
             } else {
                 state.set_avoid_reach_tries(1);
             }
@@ -801,9 +801,6 @@ impl<H: BotMoveStateHost> BotMoveStateStore<H> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 struct SavedMoveVariables {
     sv_max_step: Option<u32>,

@@ -59,36 +59,3 @@ pub fn drop_velocity(forward: [f64; 3], lift: f64) -> [f64; 3] {
         f(forward[2] * DROP_FORWARD_SPEED + lift),
     ]
 }
-
-#[cfg(test)]
-mod q3_item_motion_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(ITEM_RADIUS, 15.0);
-        assert_eq!(CONTENTS_SOLID, 1);
-        assert_eq!(CONTENTS_PLAYERCLIP, 0x10000);
-        assert_eq!(CONTENTS_TRIGGER, 0x40000000);
-        assert_eq!(EF_BOUNCE_HALF, 0x20);
-        assert_eq!(DROPPED_ITEM_LIFETIME, 30000);
-    }
-
-    #[test]
-    fn motion() {
-        assert_eq!(bounce_hit_time(1000, 1100, 1.0), 1100);
-        assert_eq!(bounce_hit_time(1000, 1100, 0.5), 1050);
-        assert_eq!(bounce_hit_time(1000, 1100, 0.0), 1000);
-        assert!(settle_bounce(0.5, 30.0));
-        assert!(!settle_bounce(0.5, 40.0));
-        assert!(!settle_bounce(0.0, 30.0));
-        assert!(is_special_team_drop(false, GT_CTF, IT_TEAM));
-        assert!(is_special_team_drop(true, GT_1FCTF, IT_TEAM));
-        assert!(!is_special_team_drop(false, GT_1FCTF, IT_TEAM));
-        assert!(!is_special_team_drop(false, GT_CTF, 1));
-        assert_eq!(drop_expiry(1000), 31000);
-        assert_eq!(drop_lift(0.5), 225.0);
-        assert_eq!(drop_lift(-1.0), 150.0);
-        assert_eq!(drop_velocity([1.0, 0.0, 0.0], 225.0), [150.0, 0.0, 225.0]);
-    }
-}

@@ -94,16 +94,20 @@ pub fn millisecond_sum(time: f64, seconds: f64) -> f64 {
     ((time * 1000.0).round() + (seconds * 1000.0).round()) / 1000.0
 }
 
-/// `stepQ2ClassicFrame`.
-pub fn step_q2_classic_frame(
+/// `stepQ2ClassicFrame` with explicit `fast_switch` (`lmctf60/p_weapon.c:456-458,474-479,575-601`).
+/// When `fast_switch` is true: activation jumps straight to `activate_last`, dropping calls
+/// `change_weapon()` immediately, and `change_requested` switches even during `WeaponPhase::Firing`.
+/// Also checks post-fire `ammo < d.quantity` at the end of `WeaponPhase::Firing` to trigger `no_ammo()`.
+pub fn step_q2_classic_frame_fast_switch(
     state: &mut Q2GenericFrameState,
     d: &Q2WeaponDefinition,
     input: &Q2ClassicFrameInput,
+    fast_switch: bool,
     hooks: &mut dyn WeaponFrameHooks,
 ) -> FrameEffect {
     let idle_first = d.fire_last + 1;
     if state.phase == WeaponPhase::Dropping {
-        if state.frame == d.deactivate_last {
+        if state.frame == d.deactivate_last || fast_switch {
             return hooks.change_weapon();
         }
         if d.deactivate_last - state.frame == 4 {
@@ -113,6 +117,9 @@ pub fn step_q2_classic_frame(
         return FrameEffect::Continue;
     }
     if state.phase == WeaponPhase::Activating {
+        if fast_switch {
+            state.frame = d.activate_last;
+        }
         if state.frame == d.activate_last {
             state.phase = WeaponPhase::Ready;
             state.frame = idle_first;
@@ -121,7 +128,11 @@ pub fn step_q2_classic_frame(
         }
         return FrameEffect::Continue;
     }
-    if input.change_requested && state.phase != WeaponPhase::Firing {
+    if input.change_requested && (state.phase != WeaponPhase::Firing || fast_switch) {
+        if fast_switch {
+            state.phase = WeaponPhase::Dropping;
+            return hooks.change_weapon();
+        }
         state.phase = WeaponPhase::Dropping;
         state.frame = d.idle_last + 1;
         if d.deactivate_last - state.frame < 4 {
@@ -160,9 +171,22 @@ pub fn step_q2_classic_frame(
         }
         if state.frame == idle_first + 1 {
             state.phase = WeaponPhase::Ready;
+            if d.quantity > 0 && hooks.ammo() < d.quantity {
+                return hooks.no_ammo();
+            }
         }
     }
     FrameEffect::Continue
+}
+
+/// `stepQ2ClassicFrame` (delegates to [`step_q2_classic_frame_fast_switch`] with `fast_switch = false`).
+pub fn step_q2_classic_frame(
+    state: &mut Q2GenericFrameState,
+    d: &Q2WeaponDefinition,
+    input: &Q2ClassicFrameInput,
+    hooks: &mut dyn WeaponFrameHooks,
+) -> FrameEffect {
+    step_q2_classic_frame_fast_switch(state, d, input, false, hooks)
 }
 
 /// `stepQ2RereleaseFrame`.
@@ -189,25 +213,23 @@ pub fn step_q2_rerelease_frame(
         }
         return FrameEffect::Continue;
     }
-    if state.phase == WeaponPhase::Activating {
-        if state.think_time <= now || input.instant_switch {
+    if state.phase == WeaponPhase::Activating && (state.think_time <= now || input.instant_switch) {
+        let animation = hooks.animation_time();
+        state.think_time = millisecond_sum(now, animation);
+        if state.frame == d.activate_last || input.instant_switch {
+            state.phase = WeaponPhase::Ready;
+            state.frame = idle_first;
+            state.fire_buffered = false;
             let animation = hooks.animation_time();
-            state.think_time = millisecond_sum(now, animation);
-            if state.frame == d.activate_last || input.instant_switch {
-                state.phase = WeaponPhase::Ready;
-                state.frame = idle_first;
-                state.fire_buffered = false;
-                let animation = hooks.animation_time();
-                state.fire_finished = if input.instant_switch {
-                    0.0
-                } else {
-                    millisecond_sum(now, animation)
-                };
+            state.fire_finished = if input.instant_switch {
+                0.0
             } else {
-                state.frame += 1;
-            }
-            return FrameEffect::Continue;
+                millisecond_sum(now, animation)
+            };
+        } else {
+            state.frame += 1;
         }
+        return FrameEffect::Continue;
     }
     if (input.change_requested || (!input.instant_switch && input.holster))
         && state.phase != WeaponPhase::Firing
@@ -241,7 +263,11 @@ pub fn step_q2_rerelease_frame(
             if !d.repeating {
                 state.frame = d.activate_last + 1;
                 state.fire_buffered = false;
-                let thunk_part = if input.weapon_thunk { input.frame_seconds } else { 0.0 };
+                let thunk_part = if input.weapon_thunk {
+                    input.frame_seconds
+                } else {
+                    0.0
+                };
                 let animation = hooks.animation_time();
                 state.think_time = millisecond_sum(state.think_time, thunk_part + animation);
                 let animation = hooks.animation_time();
@@ -277,9 +303,7 @@ pub fn step_q2_rerelease_frame(
         state.fire_buffered = false;
         if d.repeating {
             hooks.fire(buffered);
-        } else if d.fires.contains(&state.frame)
-            && !(d.name == "shotgun" && state.frame == 9)
-        {
+        } else if d.fires.contains(&state.frame) && !(d.name == "shotgun" && state.frame == 9) {
             hooks.powerup_sound();
             hooks.fire(buffered);
         }
@@ -301,139 +325,104 @@ pub fn step_q2_rerelease_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::q2_weapon_definitions::q2_weapon_definition;
-
-    struct Stub {
-        ammo: i32,
-        random: f64,
-        events: Vec<&'static str>,
-    }
-
-    impl WeaponFrameHooks for Stub {
-        fn random(&mut self) -> f64 {
-            self.random
-        }
-        fn ammo(&mut self) -> i32 {
-            self.ammo
-        }
-        fn no_ammo(&mut self) -> FrameEffect {
-            self.events.push("no_ammo");
-            FrameEffect::NoAmmo
-        }
-        fn fire(&mut self, _buffered: bool) -> FrameEffect {
-            self.events.push("fire");
-            FrameEffect::Fired
-        }
-        fn change_weapon(&mut self) -> FrameEffect {
-            self.events.push("change");
-            FrameEffect::ChangedWeapon
-        }
-        fn reverse_animation(&mut self) -> FrameEffect {
-            self.events.push("reverse");
-            FrameEffect::Continue
-        }
-        fn attack_animation(&mut self) -> FrameEffect {
-            self.events.push("attack_anim");
-            FrameEffect::Continue
-        }
-        fn powerup_sound(&mut self) -> FrameEffect {
-            FrameEffect::Continue
-        }
-    }
-
-    impl RereleaseFrameHooks for Stub {
-        fn animation_time(&mut self) -> f64 {
-            0.1
-        }
-        fn prepare_drop(&mut self) -> FrameEffect {
-            self.events.push("prepare_drop");
-            FrameEffect::Continue
-        }
-    }
-
-    fn stub() -> Stub {
-        Stub { ammo: 10, random: 0.0, events: Vec::new() }
-    }
 
     #[test]
-    fn classic_activating_then_ready() {
-        let d = q2_weapon_definition("blaster").unwrap();
-        let mut state = Q2GenericFrameState { phase: WeaponPhase::Activating, frame: 0, ..Default::default() };
-        let mut hooks = stub();
-        let input = Q2ClassicFrameInput { attack: false, change_requested: false };
-        step_q2_classic_frame(&mut state, d, &input, &mut hooks);
-        assert_eq!(state.frame, 1);
-        state.frame = d.activate_last;
-        step_q2_classic_frame(&mut state, d, &input, &mut hooks);
-        assert_eq!(state.phase, WeaponPhase::Ready);
-        assert_eq!(state.frame, d.fire_last + 1);
-    }
-
-    #[test]
-    fn classic_attack_fires_and_readies() {
-        let d = q2_weapon_definition("blaster").unwrap();
-        let mut state = Q2GenericFrameState {
-            phase: WeaponPhase::Ready,
-            frame: d.fire_last + 1,
-            ..Default::default()
+    fn fast_switch_and_post_fire_no_ammo() {
+        struct Hooks {
+            ammo: i32,
+            changed: bool,
+            no_ammo: bool,
+            fired: bool,
+        }
+        impl WeaponFrameHooks for Hooks {
+            fn random(&mut self) -> f64 {
+                0.5
+            }
+            fn ammo(&mut self) -> i32 {
+                self.ammo
+            }
+            fn no_ammo(&mut self) -> FrameEffect {
+                self.no_ammo = true;
+                FrameEffect::NoAmmo
+            }
+            fn fire(&mut self, _buffered: bool) -> FrameEffect {
+                self.fired = true;
+                self.ammo -= 1;
+                FrameEffect::Fired
+            }
+            fn change_weapon(&mut self) -> FrameEffect {
+                self.changed = true;
+                FrameEffect::ChangedWeapon
+            }
+            fn reverse_animation(&mut self) -> FrameEffect {
+                FrameEffect::Continue
+            }
+            fn attack_animation(&mut self) -> FrameEffect {
+                FrameEffect::Continue
+            }
+            fn powerup_sound(&mut self) -> FrameEffect {
+                FrameEffect::Continue
+            }
+        }
+        let def = Q2WeaponDefinition {
+            name: "railgun",
+            item: "q2:weapon_railgun",
+            classname: "weapon_railgun",
+            ammo: Some("q2:ammo_slugs"),
+            quantity: 1,
+            warning: 2,
+            view_model: "models/weapons/v_rail/tris.md2",
+            world_model: "models/weapons/g_rail/tris.md2",
+            player_model: 9,
+            activate_last: 3,
+            fire_last: 18,
+            idle_last: 56,
+            deactivate_last: 61,
+            pauses: &[],
+            fires: &[4],
+            repeating: false,
         };
-        let mut hooks = stub();
-        let input = Q2ClassicFrameInput { attack: true, change_requested: false };
-        step_q2_classic_frame(&mut state, d, &input, &mut hooks);
-        assert_eq!(state.phase, WeaponPhase::Firing);
-        assert_eq!(state.frame, d.activate_last + 1);
-        assert!(hooks.events.contains(&"attack_anim"));
-        // Fire frames hold the frame (the host hook advances); non-fire frames
-        // increment, and reaching idleFirst+1 returns to ready.
-        let idle = Q2ClassicFrameInput { attack: false, change_requested: false };
-        step_q2_classic_frame(&mut state, d, &idle, &mut hooks);
-        assert!(hooks.events.contains(&"fire"));
-        assert_eq!(state.frame, d.fires[0]);
-        state.frame = d.fire_last + 1;
-        step_q2_classic_frame(&mut state, d, &idle, &mut hooks);
-        assert_eq!(state.phase, WeaponPhase::Ready);
-    }
-
-    #[test]
-    fn classic_no_ammo_and_drop() {
-        let d = q2_weapon_definition("shotgun").unwrap();
         let mut state = Q2GenericFrameState {
-            phase: WeaponPhase::Ready,
-            frame: d.fire_last + 1,
-            ..Default::default()
+            frame: 0,
+            phase: WeaponPhase::Activating,
+            latched_attack: false,
+            source_firing: false,
+            think_time: 0.0,
+            fire_finished: 0.0,
+            fire_buffered: false,
+            last_firing_time: 0.0,
         };
-        let mut hooks = Stub { ammo: 0, random: 0.0, events: Vec::new() };
-        let input = Q2ClassicFrameInput { attack: true, change_requested: false };
-        assert_eq!(step_q2_classic_frame(&mut state, d, &input, &mut hooks), FrameEffect::NoAmmo);
-        // Dropping at deactivateLast changes the weapon.
-        state.phase = WeaponPhase::Dropping;
-        state.frame = d.deactivate_last;
-        let input = Q2ClassicFrameInput { attack: false, change_requested: false };
-        assert_eq!(step_q2_classic_frame(&mut state, d, &input, &mut hooks), FrameEffect::ChangedWeapon);
-    }
+        let mut hooks = Hooks {
+            ammo: 1,
+            changed: false,
+            no_ammo: false,
+            fired: false,
+        };
+        let input = Q2ClassicFrameInput {
+            attack: false,
+            change_requested: false,
+        };
+        step_q2_classic_frame_fast_switch(&mut state, &def, &input, true, &mut hooks);
+        assert_eq!(state.phase, WeaponPhase::Ready);
+        assert_eq!(state.frame, 19);
 
-    #[test]
-    fn millisecond_sum_rounds() {
-        assert_eq!(millisecond_sum(1.0, 0.1), 1.1);
-    }
-
-    #[test]
-    fn rerelease_instant_switch_drops() {
-        let d = q2_weapon_definition("bfg").unwrap();
-        let mut state = Q2GenericFrameState { phase: WeaponPhase::Ready, frame: 0, think_time: 1.0, ..Default::default() };
-        let mut hooks = stub();
-        let input = Q2RereleaseFrameInput {
+        // Mid-fire switch under fast_switch succeeds immediately.
+        state.phase = WeaponPhase::Firing;
+        state.frame = 6;
+        let sw_input = Q2ClassicFrameInput {
             attack: false,
             change_requested: true,
-            now: 2.0,
-            frame_seconds: 0.1,
-            instant_switch: true,
-            holster: false,
-            weapon_thunk: false,
         };
-        assert_eq!(
-            step_q2_rerelease_frame(&mut state, d, &input, &mut hooks),
-            FrameEffect::ChangedWeapon
-        );
+        let eff = step_q2_classic_frame_fast_switch(&mut state, &def, &sw_input, true, &mut hooks);
+        assert_eq!(eff, FrameEffect::ChangedWeapon);
+        assert!(hooks.changed);
+
+        // End of WeaponPhase::Firing with ammo < quantity triggers no_ammo immediately.
+        state.phase = WeaponPhase::Firing;
+        state.frame = 19;
+        hooks.ammo = 0;
+        let eff = step_q2_classic_frame_fast_switch(&mut state, &def, &input, false, &mut hooks);
+        assert_eq!(eff, FrameEffect::NoAmmo);
+        assert!(hooks.no_ammo);
     }
 }

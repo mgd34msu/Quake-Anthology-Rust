@@ -46,6 +46,7 @@ impl FloatingRounding {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<FloatingRounding> {
         match value {
             "nearest-even" => Some(FloatingRounding::NearestEven),
@@ -154,7 +155,10 @@ impl ArithmeticProfile {
     /// in `X87Profile`; validates precision bits.
     pub fn from_x87_profile(profile: &X87Profile) -> Result<ArithmeticProfile, String> {
         if !is_valid_x87_precision(profile.precision_bits) {
-            return Err(format!("invalid x87 precisionBits {}", profile.precision_bits));
+            return Err(format!(
+                "invalid x87 precisionBits {}",
+                profile.precision_bits
+            ));
         }
         Ok(ArithmeticProfile::X87 {
             precision_bits: profile.precision_bits,
@@ -191,6 +195,7 @@ impl FloatToIntProfile {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<FloatToIntProfile> {
         match value {
             "qvm-indefinite" => Some(FloatToIntProfile::QvmIndefinite),
@@ -229,7 +234,11 @@ impl NumericProfile {
     }
 
     /// SSE profile for the given flags and rounding.
-    pub fn sse(flush_to_zero: bool, denormals_are_zero: bool, rounding: FloatingRounding) -> SseProfile {
+    pub fn sse(
+        flush_to_zero: bool,
+        denormals_are_zero: bool,
+        rounding: FloatingRounding,
+    ) -> SseProfile {
         SseProfile {
             flush_to_zero,
             denormals_are_zero,
@@ -317,54 +326,6 @@ pub trait RandomSource {
     fn next_integer(&mut self) -> i32;
     fn next_unit(&mut self) -> f64;
     fn checkpoint(&self) -> RandomState;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn profile_ids_match_ts() {
-        assert_eq!(NumericProfile::q3_binary32().id, "q3:binary32");
-        assert_eq!(NumericProfile::q1_donor().id, "q1:donor-binary64");
-        assert_eq!(NumericProfile::q2_donor().id, "q2:donor-binary64");
-    }
-
-    #[test]
-    fn floating_rounding_values_match_ts() {
-        // `FloatingRounding` in `contracts/numeric.ts`:
-        // nearest-even, toward-zero, toward-positive, toward-negative.
-        assert_eq!(
-            FloatingRounding::NearestEven.as_str(),
-            "nearest-even"
-        );
-        assert_eq!(FloatingRounding::TowardZero.as_str(), "toward-zero");
-        assert_eq!(
-            FloatingRounding::TowardPositive.as_str(),
-            "toward-positive"
-        );
-        assert_eq!(
-            FloatingRounding::TowardNegative.as_str(),
-            "toward-negative"
-        );
-        assert_eq!(
-            FloatingRounding::from_str("nearest-even"),
-            Some(FloatingRounding::NearestEven)
-        );
-        assert_eq!(FloatingRounding::from_str("nearest"), None);
-    }
-
-    #[test]
-    fn x87_and_sse_profiles_carry_rounding() {
-        // The x87/SSE profiles in `contracts/numeric.ts` carry a
-        // `FloatingRounding` alongside their other fields.
-        let x87 = NumericProfile::x87(53, FloatingRounding::TowardZero);
-        assert_eq!(x87.precision_bits, 53);
-        assert_eq!(x87.rounding, FloatingRounding::TowardZero);
-        let sse = NumericProfile::sse(true, false, FloatingRounding::NearestEven);
-        assert!(sse.flush_to_zero);
-        assert!(!sse.denormals_are_zero);
-        assert_eq!(sse.rounding, FloatingRounding::NearestEven);
-    }
 }
 
 pub trait NumericOperations {

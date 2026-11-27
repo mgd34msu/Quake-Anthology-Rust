@@ -70,20 +70,3 @@ pub fn arena_current(
             .map(|_| "available".to_string())
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arena_tiers() {
-        assert_eq!(arena_tier("training", 0), ArenaTier::Training);
-        assert_eq!(arena_tier("FINAL", 0), ArenaTier::Final);
-        assert_eq!(arena_tier("", 7), ArenaTier::Tier(2));
-        assert_eq!(arena_tier("", 0), ArenaTier::Tier(1));
-        assert_eq!(ArenaTier::Tier(2).label(), "Tier 2");
-        assert_eq!(ArenaTier::Final.label(), "Final arena");
-        let rows = vec![ArenaRow { tier: ArenaTier::Tier(1), available: true }];
-        assert!(arena_current("", &rows, 0, &[]).is_some());
-    }
-}

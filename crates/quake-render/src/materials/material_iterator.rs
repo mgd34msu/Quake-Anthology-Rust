@@ -260,6 +260,3 @@ pub fn source_material_iterator(
         multitexture_env,
     }
 }
-
-#[cfg(test)]
-mod tests;

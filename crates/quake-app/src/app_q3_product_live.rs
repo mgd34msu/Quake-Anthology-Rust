@@ -156,9 +156,7 @@ pub fn startup_q3_variables(lines: &[&str]) -> Result<Vec<StartupVariable>, Stri
     let mut tokenized: Vec<Vec<String>> = Vec::with_capacity(lines.len());
     for line in lines {
         validate_source_text(line)?;
-        tokenized.push(
-            tokenize_command(line, CommandDialect::Q3, CommandTextMode::Source).argv,
-        );
+        tokenized.push(tokenize_command(line, CommandDialect::Q3, CommandTextMode::Source).argv);
     }
     let safe_index = tokenized.iter().position(|argv| {
         ["safe", "cvar_restart"]
@@ -199,9 +197,7 @@ pub struct ProductPolicyDerivation {
 /// startup variables forced into a throwaway Q3 server-console
 /// registry, then `registerQ3ProductPolicy`, then `fs_restrict`
 /// (registered `"0"`/`Init`) read as the demo force.
-pub fn derive_product_policy(
-    startup_commands: &[&str],
-) -> Result<ProductPolicyDerivation, String> {
+pub fn derive_product_policy(startup_commands: &[&str]) -> Result<ProductPolicyDerivation, String> {
     let identity = create_identity_owner(POLICY_IDENTITY);
     let mut cvars = CvarRegistry::new(
         CommandDialect::Q3,
@@ -212,7 +208,14 @@ pub fn derive_product_policy(
         },
     );
     for variable in startup_product_variables(startup_commands)? {
-        let _ = cvars.set_with_force(&variable.name, &variable.value, true);
+        if cvars
+            .set_with_force(&variable.name, &variable.value, true)
+            .is_none()
+        {
+            // TS `set` creates an unregistered cvar with the value;
+            // the Rust registry reports a miss instead.
+            let _ = cvars.register(&variable.name, &variable.value, 0);
+        }
     }
     let policy = register_q3_product_policy(&mut cvars);
     let forced = cvars
@@ -324,9 +327,7 @@ pub fn restricted_product(
 /// constructor. The sync catalog carries no user-content/add-on
 /// roots, so the TS `userContentRoot` preservation (and
 /// `addonContentRoots` reset) has no field to land on yet.
-pub fn restricted_catalog(
-    catalog: &SyncInstalledCatalog,
-) -> Result<SyncInstalledCatalog, String> {
+pub fn restricted_catalog(catalog: &SyncInstalledCatalog) -> Result<SyncInstalledCatalog, String> {
     let media = catalog.require(DEMOTA_PRODUCT)?.clone();
     let restricted = SyncInstalledCatalog {
         corpus_root: catalog.corpus_root.clone(),
@@ -363,11 +364,8 @@ pub trait Q3ProductMountHost {
     ) -> Result<Option<Vec<u8>>, String>;
     /// Open the plan and close it immediately; success is the
     /// verification (a corrupt or non-PK3 demo mount fails here).
-    fn verify_mounted_plan(
-        &mut self,
-        plan: MountPlan,
-        options: MountOptions,
-    ) -> Result<(), String>;
+    fn verify_mounted_plan(&mut self, plan: MountPlan, options: MountOptions)
+        -> Result<(), String>;
 }
 
 /// `prepareQ3ApplicationProduct` result (`{ catalog, q3Product }`).

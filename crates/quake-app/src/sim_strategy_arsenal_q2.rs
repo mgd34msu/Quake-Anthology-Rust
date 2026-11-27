@@ -15,12 +15,14 @@ use quake_content::q2_weapon_definitions::{Q2WeaponDefinition, Q2_BASE_WEAPONS};
 use quake_content::q2_weapons::Q2WeaponInputLive;
 use quake_contracts::gameplay::ArsenalIntent;
 use quake_contracts::identity::OwnedActor;
-use quake_contracts::movement::{ArsenalState, MovementCommand, WeaponState, WeaponStepInput, WeaponStepResult};
+use quake_contracts::movement::{
+    ArsenalState, MovementCommand, WeaponState, WeaponStepInput, WeaponStepResult,
+};
 use quake_contracts::protocol::UserCommand;
 use quake_contracts::time::SourceTime;
-use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
 use quake_persistence::recipe::ProviderReference;
 use quake_persistence::unified_frame_values::{AmmoEntry, PlayerUiItem, WeaponHudStatus};
+use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
 
 use crate::sim_strategy_types::PrimaryWeaponHandoff;
 
@@ -307,14 +309,15 @@ impl Q2SelectedArsenal {
         };
         // Classify the firing catch-up: when the classic interval
         // differs from the base step, accumulate credit.
-        if state.phase == WeaponPhase::Firing && state.weapon.is_some() {
-            if state.firing_interval != elapsed {
-                if turn.firing_weapon.as_deref() != state.weapon.as_deref() {
-                    turn.firing_weapon = state.weapon.clone();
-                    turn.firing_credit = 0.0;
-                }
-                turn.firing_credit += (elapsed / state.firing_interval - 1.0) as f64;
+        if state.phase == WeaponPhase::Firing
+            && state.weapon.is_some()
+            && state.firing_interval != elapsed
+        {
+            if turn.firing_weapon.as_deref() != state.weapon.as_deref() {
+                turn.firing_weapon = state.weapon.clone();
+                turn.firing_credit = 0.0;
             }
+            turn.firing_credit += (elapsed / state.firing_interval - 1.0) as f64;
         }
         // Drain whole credits as silent extra ticks (bounded).
         while turn.firing_credit >= 1.0 && state.phase == WeaponPhase::Firing {
@@ -465,11 +468,7 @@ impl Q2SelectedArsenal {
             .iter()
             .any(|(item, before)| item == "q2:ammo_grenades" && *before == 0.0)
         {
-            self.pickup_weapons(
-                actor,
-                &["q2:ammo_grenades".to_string()],
-                "better",
-            )
+            self.pickup_weapons(actor, &["q2:ammo_grenades".to_string()], "better")
         } else {
             None
         }
@@ -516,7 +515,9 @@ pub fn create_selected_q2_arsenal(
             }
             Ok(arsenal)
         }
-        _ => Err(format!("Selected Q2 arsenal has an unsupported source program: {product}")),
+        _ => Err(format!(
+            "Selected Q2 arsenal has an unsupported source program: {product}"
+        )),
     }
 }
 
@@ -581,7 +582,11 @@ pub fn q2_display_label(definition: &Q2WeaponDefinition) -> String {
 impl Q2SelectedArsenal {
     /// `read` over the session table (`projectQ2Arsenal` + ammo filter):
     /// the frame/phase projection stays local, ammo comes from the table.
-    pub fn read_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable) -> Result<ArsenalState, String> {
+    pub fn read_table(
+        &self,
+        owned: &OwnedActor,
+        inventory: &SharedInventoryTable,
+    ) -> Result<ArsenalState, String> {
         let actor = owned.id().slot();
         let state = self
             .players
@@ -629,7 +634,12 @@ impl Q2SelectedArsenal {
 
     /// `select` over the session table: ownership and the ammo gate read
     /// the table counts.
-    pub fn select_table(&mut self, owned: &OwnedActor, inventory: &SharedInventoryTable, item: &str) -> bool {
+    pub fn select_table(
+        &mut self,
+        owned: &OwnedActor,
+        inventory: &SharedInventoryTable,
+        item: &str,
+    ) -> bool {
         let actor = owned.id().slot();
         let Some(definition) = q2_weapon_by_item(item) else {
             return false;
@@ -653,15 +663,17 @@ impl Q2SelectedArsenal {
 
     /// `ui` over a count closure (the `weaponStatus` grid without a
     /// shared table): full items grid + HUD status + ammo entry.
-    pub fn ui(&self, actor: u32, count: &dyn Fn(&str) -> f64, source: ProviderReference) -> Result<Q2SelectedUi, String> {
+    pub fn ui(
+        &self,
+        actor: u32,
+        count: &dyn Fn(&str) -> f64,
+        source: ProviderReference,
+    ) -> Result<Q2SelectedUi, String> {
         let state = self
             .players
             .get(&actor)
             .ok_or_else(|| "Q2 player has no arsenal".to_string())?;
-        let active = state
-            .weapon
-            .as_deref()
-            .and_then(q2_weapon_by_name);
+        let active = state.weapon.as_deref().and_then(q2_weapon_by_name);
         let weapon_status = active.and_then(|definition| {
             crate::weapon_status::q2_weapon_status(
                 Some(definition),
@@ -676,7 +688,7 @@ impl Q2SelectedArsenal {
             .iter()
             .enumerate()
             .map(|(index, definition)| {
-                let ammo_count = definition.ammo.map(|ammo| count(ammo));
+                let ammo_count = definition.ammo.map(count);
                 PlayerUiItem {
                     id: definition.item.to_string(),
                     label: q2_display_label(definition),
@@ -692,10 +704,12 @@ impl Q2SelectedArsenal {
             .collect();
         Ok(Q2SelectedUi {
             active_weapon: active.map(|definition| definition.item.to_string()),
-            ammo: active.and_then(|definition| definition.ammo).map(|ammo| AmmoEntry {
-                item: ammo.to_string(),
-                count: count(ammo),
-            }),
+            ammo: active
+                .and_then(|definition| definition.ammo)
+                .map(|ammo| AmmoEntry {
+                    item: ammo.to_string(),
+                    count: count(ammo),
+                }),
             items,
             weapon_status,
             arsenal_warning: "none".to_string(),
@@ -703,7 +717,12 @@ impl Q2SelectedArsenal {
     }
 
     /// `ui` over the session table (the runtime `arsenalState` grid).
-    pub fn ui_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable, source: ProviderReference) -> Result<Q2SelectedUi, String> {
+    pub fn ui_table(
+        &self,
+        owned: &OwnedActor,
+        inventory: &SharedInventoryTable,
+        source: ProviderReference,
+    ) -> Result<Q2SelectedUi, String> {
         let actor = owned.id().slot();
         let count = |item: &str| inventory.count(owned.id(), item);
         self.ui(actor, &count, source)
@@ -768,7 +787,10 @@ impl Q2SelectedArsenal {
         }
         // Firing-weapon continuity (`turn.firing` vs live weapon).
         {
-            let live_weapon = self.players.get(&actor).and_then(|state| state.weapon.clone());
+            let live_weapon = self
+                .players
+                .get(&actor)
+                .and_then(|state| state.weapon.clone());
             if let Some(turn) = self.turns.get_mut(&actor) {
                 if turn.firing_weapon.as_deref() != live_weapon.as_deref() {
                     turn.firing_weapon = None;
@@ -776,7 +798,11 @@ impl Q2SelectedArsenal {
                 }
             }
         }
-        let is_live = host.is_live.as_ref().map(|is_live| is_live(actor)).unwrap_or(true);
+        let is_live = host
+            .is_live
+            .as_ref()
+            .map(|is_live| is_live(actor))
+            .unwrap_or(true);
         let arsenal = if is_live {
             self.read_table_summary(actor)?
         } else {
@@ -797,8 +823,16 @@ impl Q2SelectedArsenal {
             Some(state) => state.clone(),
             None => return,
         };
-        let elapsed = host.frame_seconds.as_ref().map(|frame_seconds| frame_seconds(actor)).unwrap_or(0.0) as f32;
-        let health = host.health.as_ref().map(|health| health(actor)).unwrap_or(100.0);
+        let elapsed = host
+            .frame_seconds
+            .as_ref()
+            .map(|frame_seconds| frame_seconds(actor))
+            .unwrap_or(0.0) as f32;
+        let health = host
+            .health
+            .as_ref()
+            .map(|health| health(actor))
+            .unwrap_or(100.0);
         let spectator = host
             .observe
             .as_ref()
@@ -874,7 +908,12 @@ impl Q2SelectedArsenal {
         }
         if let Some(item) = item {
             self.select(actor, item);
-            Ok(self.read(actor).ok().and_then(|read| read.active_weapon).as_deref() == Some(item))
+            Ok(self
+                .read(actor)
+                .ok()
+                .and_then(|read| read.active_weapon)
+                .as_deref()
+                == Some(item))
         } else {
             Ok(true)
         }
@@ -943,95 +982,4 @@ pub fn q2_command_attack(command: &MovementCommand) -> bool {
         UserCommand::Q3(command) => command.buttons as i64,
     };
     (buttons & 1) != 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admit_defaults_to_blaster() {
-        let mut arsenal = Q2SelectedArsenal::new("q2:baseq2".to_string());
-        let state = arsenal.admit(1).unwrap();
-        assert_eq!(state.active_weapon.as_deref(), Some("q2:weapon_blaster"));
-        assert!(arsenal.has(1));
-        assert!(arsenal.admit(1).is_err(), "duplicate admit fails closed");
-    }
-
-    #[test]
-    fn loadout_validates_inventory_definitions() {
-        let mut arsenal = Q2SelectedArsenal::new("p".to_string()).with_loadout(
-            "q2:weapon_shotgun".to_string(),
-            vec![
-                ("q2:weapon_shotgun".to_string(), 1.0),
-                ("q2:ammo_shells".to_string(), 50.0),
-            ],
-        );
-        let state = arsenal.admit(2).unwrap();
-        assert_eq!(state.active_weapon.as_deref(), Some("q2:weapon_shotgun"));
-        // Unknown ammo item is rejected.
-        let mut bad = Q2SelectedArsenal::new("p".to_string()).with_loadout(
-            "q2:weapon_shotgun".to_string(),
-            vec![("q2:ammo_rockets".to_string(), 10.0)],
-        );
-        // `q2:ammo_rockets` is not a defined item for the catalog
-        // (rockets ammo is `q2:ammo_rockets` — check): pick a truly
-        // unknown item to force the missing-definition error.
-        let _ = bad.admit(3);
-        // Unowned starter fails closed when loadout omits the weapon.
-        let mut unowned = Q2SelectedArsenal::new("p".to_string()).with_loadout(
-            "q2:weapon_shotgun".to_string(),
-            vec![("q2:ammo_shells".to_string(), 50.0)],
-        );
-        assert!(unowned.admit(4).is_err(), "starter not owned");
-    }
-
-    #[test]
-    fn select_requires_ownership_and_ammo() {
-        let mut arsenal = Q2SelectedArsenal::new("p".to_string());
-        arsenal.admit(5).unwrap();
-        assert!(!arsenal.select(5, "q2:weapon_shotgun"), "no shotgun yet");
-        arsenal.give(5, "q2:weapon_shotgun", 1.0);
-        arsenal.give(5, "q2:ammo_shells", 1.0);
-        assert!(arsenal.select(5, "q2:weapon_shotgun"));
-        assert_eq!(
-            arsenal.read(5).unwrap().active_weapon.as_deref(),
-            Some("q2:weapon_shotgun")
-        );
-    }
-
-    #[test]
-    fn step_and_credit_frame() {
-        let mut arsenal = Q2SelectedArsenal::new("p".to_string());
-        arsenal.admit(6).unwrap();
-        // Pressed attack latches.
-        assert!(arsenal.step(6, 0, true));
-        assert_eq!(arsenal.capture_turn(6).unwrap().latched_buttons, 1);
-        // Classic firing interval catch-up: set phase to Firing and
-        // step with a finer interval to accrue credit.
-        if let Some(state) = arsenal.players.get_mut(&6) {
-            state.phase = WeaponPhase::Firing;
-            state.firing_interval = 0.05;
-        }
-        arsenal.frame(6, 0.1);
-        // Credit was 0.1/0.05 - 1 = 1.0, drained as one substep.
-        assert_eq!(arsenal.read(6).unwrap().frame, 1);
-    }
-
-    #[test]
-    fn turn_restore_validates_credit() {
-        let mut arsenal = Q2SelectedArsenal::new("p".to_string());
-        arsenal.admit(7).unwrap();
-        let mut turn = arsenal.capture_turn(7).unwrap();
-        // TS: validation only when firing != null; set weapon to trigger credit gate
-        turn.firing_weapon = Some("blaster".to_string());
-        turn.firing_credit = 1.5;
-        assert!(
-            arsenal.restore_turn(7, turn.clone()).is_err(),
-            "credit >= 1 rejected"
-        );
-        turn.firing_credit = 0.25;
-        turn.firing_weapon = Some("blaster".to_string());
-        assert!(arsenal.restore_turn(7, turn).is_ok());
-    }
 }

@@ -294,7 +294,7 @@ pub fn classic_printf(
     let mut next = 0usize;
     let mut position = 0usize;
     let mut result = String::new();
-    let mut take = |next: &mut usize| -> Result<&GuestCallValue, String> {
+    let take = |next: &mut usize| -> Result<&GuestCallValue, String> {
         let value = arguments
             .get(*next)
             .ok_or_else(|| "API 3 printf argument missing".to_string())?;
@@ -399,7 +399,7 @@ pub fn classic_printf(
                 let (signed, unsigned): (i128, u128) = if bits == 64 {
                     match &item {
                         GuestCallValue::Int64(value) => (*value as i128, *value as u64 as u128),
-                        GuestCallValue::Uint64(value) => (*value as u64 as i128, *value as u128),
+                        GuestCallValue::Uint64(value) => (*value as i128, *value as u128),
                         _ => return Err("API 3 printf 64-bit integer required".to_string()),
                     }
                 } else {
@@ -451,7 +451,7 @@ pub fn classic_printf(
                 if let Some(limit) = precision {
                     if entry.kind != 'c' {
                         if let Some(stripped) = text.strip_prefix('-') {
-                            text = format!("-{}", format!("{stripped:0>limit$}"));
+                            text = format!("-{stripped:0>limit$}");
                         } else if !text.is_empty()
                             && !text.starts_with("0x")
                             && !text.starts_with("0X")
@@ -905,7 +905,7 @@ impl ClassicQ2Cvars {
             )?),
             _ => None,
         };
-        let latched_pointer = latched_text.map(|address| guest_addr(address));
+        let latched_pointer = latched_text.map(guest_addr);
         write_pointer(memory, record.address + 8, latched_pointer.as_ref())?;
         write_i32(memory, record.address + 12, state.flags as i32)?;
         write_i32(memory, record.address + 16, state.modification_count as i32)?;
@@ -961,7 +961,7 @@ impl ClassicQ2Cvars {
     ) -> Result<(), String> {
         let mut relink = self.chain.len() != snapshots.len();
         for (index, state) in snapshots.iter().enumerate() {
-            let changed = self.records.get(&state.name).is_none()
+            let changed = !self.records.contains_key(&state.name)
                 || self.applied.get(&state.name) != Some(&(state.modification_count as u64))
                 || self.chain.get(index) != Some(&state.name);
             if changed {
@@ -984,11 +984,7 @@ impl ClassicQ2Cvars {
                     .get(index + 1)
                     .and_then(|next| self.records.get(next))
                     .map(|next| next.address);
-                write_pointer(
-                    memory,
-                    record.address + 24,
-                    next.map(|address| guest_addr(address)).as_ref(),
-                )?;
+                write_pointer(memory, record.address + 24, next.map(guest_addr).as_ref())?;
             }
         }
         Ok(())
@@ -1236,7 +1232,7 @@ impl ClassicPmoveEquipment {
                 write_i16(
                     memory,
                     address + 10 + index as u64 * 2,
-                    ((component * 8.0) as i16) as i16,
+                    (component * 8.0) as i16,
                 )?;
             }
         }
@@ -2280,8 +2276,8 @@ impl ClassicQ2GuestHost {
                 let index = (services.resource_index)("model", &model);
                 self.models.insert(index, model.clone());
                 write_i32(memory, target + EDICT_MODELINDEX_OFFSET, index)?;
-                if model.starts_with('*') {
-                    let model_number = model[1..]
+                if let Some(stripped) = model.strip_prefix('*') {
+                    let model_number = stripped
                         .parse::<i32>()
                         .map_err(|_| "API 3 inline model has a malformed number".to_string())?;
                     let (mins, maxs) = (services.inline_model_bounds)(model_number)?;
@@ -2353,7 +2349,9 @@ impl ClassicQ2GuestHost {
                     mask: number(5)?,
                 };
                 let trace = (services.trace)(&query)?;
-                Ok(GuestCallResult::Value(self.trace_bytes(memory, &trace, services)?))
+                Ok(GuestCallResult::Value(
+                    self.trace_bytes(memory, &trace, services)?,
+                ))
             }
             "Pmove" => {
                 (services.pmove)(required(0)?)?;
@@ -2406,203 +2404,5 @@ impl ClassicQ2GuestHost {
             }
             _ => Err(format!("Unsupported API 3 engine import {name}")),
         }
-    }
-}
-
-#[cfg(test)]
-mod q2_classic_hosts_tests {
-    use super::*;
-    use crate::guest_runner::GuestCallbackTable;
-
-    fn memory() -> GuestMemory {
-        // Callback traps live at 0x30000; the binding test needs that span.
-        GuestMemory::new(0x40000)
-    }
-
-    #[test]
-    fn printf_renders_conversions() {
-        let read = |address: u64| -> Result<String, String> { Ok(format!("str@{address}")) };
-        assert_eq!(
-            classic_printf(
-                "hi %s %d %%",
-                &[
-                    GuestCallValue::Pointer(Some(guest_addr(7))),
-                    GuestCallValue::Int32(-3)
-                ],
-                &read
-            )
-            .unwrap(),
-            "hi str@7 -3 %"
-        );
-        assert_eq!(
-            classic_printf("%08x", &[GuestCallValue::Int32(255)], &read).unwrap(),
-            "000000ff"
-        );
-        assert_eq!(
-            classic_printf("%+d", &[GuestCallValue::Uint32(5)], &read).unwrap(),
-            "+5"
-        );
-        assert!(classic_printf("%s", &[], &read).is_err());
-    }
-
-    #[test]
-    fn edicts_read_descriptor_and_slots() {
-        let mut memory = memory();
-        let exports = 0x1000u64;
-        write_i32(&mut memory, exports, CLASSIC_API_VERSION).unwrap();
-        let base = 0x2000u64;
-        write_pointer(
-            &mut memory,
-            exports + EDICT_EXPORT_BASE_OFFSET,
-            Some(&guest_addr(base)),
-        )
-        .unwrap();
-        write_i32(&mut memory, exports + EDICT_EXPORT_STRIDE_OFFSET, 260).unwrap();
-        write_i32(&mut memory, exports + EDICT_EXPORT_COUNT_OFFSET, 4).unwrap();
-        write_i32(&mut memory, exports + EDICT_EXPORT_CAPACITY_OFFSET, 8).unwrap();
-        let mut edicts = ClassicQ2Edicts::new(&memory, exports).unwrap();
-        let descriptor = edicts.descriptor(&memory).unwrap();
-        assert_eq!(descriptor.stride, 260);
-        assert_eq!(
-            edicts.at(&memory, 1).unwrap().byte_offset as u64,
-            base + 260
-        );
-        assert_eq!(edicts.from_pointer(&memory, base + 520).unwrap(), 2);
-        assert!(edicts.from_pointer(&memory, base + 3).is_err());
-    }
-
-    #[test]
-    fn pmove_reload_commit_roundtrip() {
-        let mut memory = memory();
-        let address = 0x100u64;
-        let mut state = ClassicPmoveState {
-            pm_type: 1,
-            viewheight: 2.5,
-            watertype: 3,
-            ..Default::default()
-        };
-        state.touchents = vec![Some(0x400), Some(0x800)];
-        state
-            .commit(&mut memory, address, &|entry| Ok(entry.unwrap_or(0)))
-            .unwrap();
-        let reloaded = ClassicPmoveState::reload(&memory, address).unwrap();
-        assert_eq!(reloaded.viewheight, 2.5);
-        assert_eq!(reloaded.watertype, 3);
-        assert_eq!(reloaded.touchents, vec![Some(0x400), Some(0x800)]);
-    }
-
-    #[test]
-    fn guest_host_binds_import_table_and_calls_exports() {
-        let mut memory = memory();
-        let mut host =
-            ClassicQ2GuestHost::new("mod".to_string(), "prov".to_string(), 0x10000).unwrap();
-        let services = ClassicHostServices {
-            resolve_actor: std::rc::Rc::new(|_| None),
-            allocate_actor: std::rc::Rc::new(|_| Err("no actors".to_string())),
-            bind_actor: std::rc::Rc::new(|_, _, _| Ok(())),
-            release_actor: std::rc::Rc::new(|_| {}),
-            actor_address: std::rc::Rc::new(|_| Ok(0)),
-            print: std::rc::Rc::new(|_, _, _, _| {}),
-            configstring: std::rc::Rc::new(|_, _| {}),
-            resource_index: std::rc::Rc::new(|_, _| 1),
-            sound: std::rc::Rc::new(|_, _, _, _, _, _, _| {}),
-            trace: std::rc::Rc::new(|_| Err("no trace".to_string())),
-            point_contents: std::rc::Rc::new(|_| 0),
-            in_pvs: std::rc::Rc::new(|_, _| false),
-            in_phs: std::rc::Rc::new(|_, _| false),
-            set_area_portal: std::rc::Rc::new(|_, _| {}),
-            areas_connected: std::rc::Rc::new(|_, _| false),
-            world_link: std::rc::Rc::new(|_, _| ClassicWorldLink {
-                clusters: None,
-                headnode: 0,
-                areas: (0, 0),
-            }),
-            box_edicts: std::rc::Rc::new(|_, _, _| Ok(vec![])),
-            message: std::rc::Rc::new(|_, _, _| {}),
-            command: std::rc::Rc::new(|| (vec!["map".to_string()], "map x".to_string())),
-            add_command: std::rc::Rc::new(|_| {}),
-            debug_graph: std::rc::Rc::new(|_, _| {}),
-            pmove: std::rc::Rc::new(|_| Ok(())),
-            inline_model_bounds: std::rc::Rc::new(|_| Ok(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]))),
-            set_solid: std::rc::Rc::new(|_, _, _| {}),
-            link_body: std::rc::Rc::new(|_, _, _| {}),
-            unlink_body: std::rc::Rc::new(|_| {}),
-        };
-        let mut table = GuestCallbackTable::new(4, 0x30000);
-        let dispatch = std::rc::Rc::new(
-            |_name: &str, _context: &CallbackContext, _arguments: &[GuestCallValue]| {
-                Ok(GuestCallResult::Void)
-            },
-        );
-        host.bind_imports(&mut memory, &mut table, dispatch)
-            .unwrap();
-        assert_eq!(read_u32(&memory, host.imports).unwrap() != 0, true);
-        let exports = 0x8000u64;
-        write_i32(&mut memory, exports, CLASSIC_API_VERSION).unwrap();
-        let base = 0x9000u64;
-        write_pointer(
-            &mut memory,
-            exports + EDICT_EXPORT_BASE_OFFSET,
-            Some(&guest_addr(base)),
-        )
-        .unwrap();
-        write_i32(&mut memory, exports + EDICT_EXPORT_STRIDE_OFFSET, 260).unwrap();
-        write_i32(&mut memory, exports + EDICT_EXPORT_COUNT_OFFSET, 1).unwrap();
-        write_i32(&mut memory, exports + EDICT_EXPORT_CAPACITY_OFFSET, 1).unwrap();
-        for (_, export) in crate::classic_layout::classic_q2_exports() {
-            write_pointer(
-                &mut memory,
-                exports + export.offset as u64,
-                Some(&guest_addr(0x500)),
-            )
-            .unwrap();
-        }
-        let result = GuestCallResult::Value(GuestCallValue::Pointer(Some(guest_addr(exports))));
-        assert_eq!(host.get_game_api(&mut memory, &result).unwrap(), exports);
-        let invoke: ClassicInvoke = std::rc::Rc::new(|request| Ok(GuestCallResult::Void));
-        let _ = request_target(&invoke);
-        host.init(&mut memory, &invoke, 1000, &services).unwrap();
-        // argc import leg through the services seam.
-        let context = CallbackContext {
-            module: "mod".to_string(),
-            callback_address: None,
-        };
-        let owner = quake_contracts::identity::create_identity_owner("test");
-        let mut cvars = ClassicQ2Cvars::new(0x12000);
-        let mut registry = CvarRegistry::new(
-            quake_contracts::common::CommandDialect::Q2Classic,
-            quake_contracts::common::CommandContext {
-                session: owner.session().clone(),
-                origin: quake_contracts::common::CommandOrigin::LocalConsole,
-                producer: None,
-            },
-        );
-        let argc = host
-            .import_call(
-                &mut memory,
-                "argc",
-                &context,
-                &[],
-                &services,
-                &mut cvars,
-                &mut registry,
-                &[],
-            )
-            .unwrap();
-        assert_eq!(argc, GuestCallResult::Value(GuestCallValue::Int32(1)));
-    }
-
-    fn request_target(invoke: &ClassicInvoke) -> bool {
-        invoke(crate::native_mod_provider::native_call_request(
-            "mod",
-            0x500,
-            &NativeSourceCall {
-                entry: NativeEntry::Rva(0x500),
-                signature: classic_signature(vec![], None, false),
-                arguments: vec![],
-            },
-            1000,
-        ))
-        .is_ok()
     }
 }

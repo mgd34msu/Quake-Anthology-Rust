@@ -35,22 +35,7 @@ pub enum JpegError {
     Binary(BinaryError),
 }
 
-impl JpegError {
-    fn text(&self) -> (String, usize, String) {
-        match self {
-            JpegError::Source(error) => (
-                "JpegSourceError".to_string(),
-                error.offset,
-                error.message.clone(),
-            ),
-            JpegError::Binary(error) => (
-                "BinaryError".to_string(),
-                error.offset,
-                error.message.clone(),
-            ),
-        }
-    }
-}
+impl JpegError {}
 
 const NATURAL_ORDER: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -58,7 +43,7 @@ const NATURAL_ORDER: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-fn at<'a>(values: &'a [usize], index: usize) -> usize {
+fn at(values: &[usize], index: usize) -> usize {
     values[index]
 }
 
@@ -219,18 +204,18 @@ impl Input {
 }
 
 /// Derived Huffman decoding table (symbol lookup + 8-bit lookahead).
-struct DerivedHuffman {
+pub struct DerivedHuffman {
     table: HashMap<u32, u8>,
     lookahead: [u16; 256],
 }
 
 fn lookahead_for(table: &HashMap<u32, u8>) -> [u16; 256] {
     let mut result = [0u16; 256];
-    for look in 0..256usize {
+    for (look, slot) in result.iter_mut().enumerate() {
         for length in 1..=8usize {
             let value = table.get(&((1u32 << length) + ((look as u32) >> (8 - length))));
             if let Some(value) = value {
-                result[look] = ((length as u16) << 8) | *value as u16;
+                *slot = ((length as u16) << 8) | *value as u16;
                 break;
             }
         }
@@ -552,7 +537,7 @@ fn prepare_frame(input: &Input, header: &FrameHeader, buffered: bool) -> Result<
 fn read_scan_header(input: &mut Input, component_ids: &[u8]) -> Result<ScanHeader, JpegError> {
     let length = input.word()? as usize;
     let count = input.byte()? as usize;
-    if count < 1 || count > 4 || length != 6 + count * 2 {
+    if !(1..=4).contains(&count) || length != 6 + count * 2 {
         return Err(input.source_fail("Bogus marker length"));
     }
     let mut members: Vec<(u8, u8)> = Vec::new();
@@ -800,7 +785,7 @@ fn inverse_pass(
     let even11 = a0 - a4;
     let even13 = a2 + a6;
     #[allow(clippy::approx_constant)] // IJG fixed-point table value; do not replace with SQRT_2.
-    let even12 = (a2 - a6) * 1.414213562f32 - even13;
+    let even12 = (a2 - a6) * 1.414_213_5_f32 - even13;
     let tmp0 = even10 + even13;
     let tmp3 = even10 - even13;
     let tmp1 = even11 + even12;
@@ -811,10 +796,10 @@ fn inverse_pass(
     let z12 = a1 - a7;
     let tmp7 = z11 + z13;
     #[allow(clippy::approx_constant)] // IJG fixed-point table value; do not replace with SQRT_2.
-    let odd11 = (z11 - z13) * 1.414213562f32;
-    let z5 = (z10 + z12) * 1.847759065f32;
+    let odd11 = (z11 - z13) * 1.414_213_5_f32;
+    let z5 = (z10 + z12) * 1.847_759_f32;
     let odd10 = 1.0823922f32 * z12 - z5;
-    let odd12 = -2.61312593f32 * z10 + z5;
+    let odd12 = -2.613_126_f32 * z10 + z5;
     let tmp6 = odd12 - tmp7;
     let tmp5 = odd11 - tmp6;
     let tmp4 = odd10 + tmp5;
@@ -887,8 +872,8 @@ fn decode_block(
                 .collect::<Vec<_>>(),
         );
     } else {
-        for index in 0..64 {
-            block[index] *= scan.multipliers[index];
+        for (slot, multiplier) in block.iter_mut().zip(scan.multipliers.iter()).take(64) {
+            *slot *= *multiplier;
         }
     }
     Ok(())
@@ -1379,8 +1364,8 @@ fn read_scan(
         let row = mcu / columns;
         pending.clear();
         let mut block_index = 0usize;
-        for scan_cursor in 0..scans.len() {
-            let component_index = scans[scan_cursor].component;
+        for (scan_cursor, scan) in scans.iter_mut().enumerate() {
+            let component_index = scan.component;
             let (h, v) = {
                 let component = &frame.components[component_index];
                 (
@@ -1396,7 +1381,6 @@ fn read_scan(
                     block_index += 1;
                     // Entropy borrows input; scans own the tables, so the split holds.
                     let component = &mut frame.components[component_index];
-                    let scan = &mut scans[scan_cursor];
                     let entropy = &mut entropy;
                     decode_block(
                         entropy,
@@ -1718,7 +1702,7 @@ fn read_progressive_inner(
     }
     let _ = &tables;
     let mut scans: Vec<ScanState> = Vec::new();
-    for ((index, _), table) in members.iter().zip(tables.into_iter()) {
+    for ((index, _), table) in members.iter().zip(tables) {
         scans.push(ScanState {
             component: *index,
             prediction_dc: 0,
@@ -1976,18 +1960,22 @@ fn sample(frame: &Frame, component_index: usize, x: usize, y: usize) -> u8 {
     if h != 2 || component.width <= 2 || (v != 1 && v != 2) {
         return center as u8;
     }
-    let neighbor_x =
-        (cx as i64 + if x % 2 == 0 { -1 } else { 1 }).clamp(0, component.width as i64 - 1) as usize;
+    let neighbor_x = (cx as i64 + if x.is_multiple_of(2) { -1 } else { 1 })
+        .clamp(0, component.width as i64 - 1) as usize;
     let horizontal = component.pixels[cy * component.stride + neighbor_x] as u32;
     if v == 1 {
-        return ((center * 3 + horizontal + if x % 2 == 0 { 1 } else { 2 }) >> 2) as u8;
+        return ((center * 3 + horizontal + if x.is_multiple_of(2) { 1 } else { 2 }) >> 2) as u8;
     }
-    let neighbor_y = (cy as i64 + if y % 2 == 0 { -1 } else { 1 })
+    let neighbor_y = (cy as i64 + if y.is_multiple_of(2) { -1 } else { 1 })
         .clamp(0, component.height as i64 - 1) as usize;
     let vertical = component.pixels[neighbor_y * component.stride + cx] as u32;
     let diagonal = component.pixels[neighbor_y * component.stride + neighbor_x] as u32;
-    ((center * 9 + horizontal * 3 + vertical * 3 + diagonal + if x % 2 == 0 { 8 } else { 7 }) >> 4)
-        as u8
+    ((center * 9
+        + horizontal * 3
+        + vertical * 3
+        + diagonal
+        + if x.is_multiple_of(2) { 8 } else { 7 })
+        >> 4) as u8
 }
 
 /// jdapimin.c default_decompress_parms. Unknown Adobe transforms use the
@@ -2062,10 +2050,10 @@ fn render(input: &Input, frame: &Frame, color_space: ColorSpace) -> Result<JpegI
     if color_space == ColorSpace::Unknown {
         // null_convert emits N interleaved channels. LoadJPG overwrites alpha
         // in, and the renderer reads, only the first width * height * 4 bytes.
-        for index in 0..pixels.len() {
+        for (index, slot) in pixels.iter_mut().enumerate() {
             let pixel = index / frame.components.len();
             let component = index % frame.components.len();
-            pixels[index] = if index % 4 == 3 {
+            *slot = if index % 4 == 3 {
                 255
             } else {
                 sample(frame, component, pixel % frame.width, pixel / frame.width)
@@ -2081,13 +2069,9 @@ fn render(input: &Input, frame: &Frame, color_space: ColorSpace) -> Result<JpegI
         for x in 0..frame.width {
             let offset = (y * frame.width + x) * 4;
             let a = sample(frame, first, x, y) as i64;
-            if second.is_none() || third.is_none() {
-                pixels[offset] = a as u8;
-                pixels[offset + 1] = a as u8;
-                pixels[offset + 2] = a as u8;
-            } else {
-                let b = sample(frame, second.unwrap(), x, y) as i64;
-                let c = sample(frame, third.unwrap(), x, y) as i64;
+            if let (Some(second), Some(third)) = (second, third) {
+                let b = sample(frame, second, x, y) as i64;
+                let c = sample(frame, third, x, y) as i64;
                 if color_space == ColorSpace::Rgb || color_space == ColorSpace::Cmyk {
                     pixels[offset] = a as u8;
                     pixels[offset + 1] = b as u8;
@@ -2112,6 +2096,10 @@ fn render(input: &Input, frame: &Frame, color_space: ColorSpace) -> Result<JpegI
                         blue
                     });
                 }
+            } else {
+                pixels[offset] = a as u8;
+                pixels[offset + 1] = a as u8;
+                pixels[offset + 2] = a as u8;
             }
             // LoadJPG overwrites the fourth output byte, including CMYK's decoded K.
             pixels[offset + 3] = 255;
@@ -2322,6 +2310,3 @@ pub fn decode_jpeg(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

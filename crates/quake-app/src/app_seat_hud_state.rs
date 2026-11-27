@@ -60,7 +60,11 @@ pub struct HudPrompt {
 impl HudPrompt {
     /// Prompt as built by `presentation()` (`binding: ""`, `icon: null`).
     pub fn new(action: String) -> Self {
-        Self { action, binding: String::new(), icon: None }
+        Self {
+            action,
+            binding: String::new(),
+            icon: None,
+        }
     }
 }
 
@@ -76,7 +80,12 @@ pub struct HudInventoryItem {
 }
 
 /// Boss-bar tint (`color: { x: 0.8, y: 0.12, z: 0.08, w: 1 }`).
-pub const HEALTH_BAR_COLOR: Vec4 = Vec4 { x: 0.8, y: 0.12, z: 0.08, w: 1.0 };
+pub const HEALTH_BAR_COLOR: Vec4 = Vec4 {
+    x: 0.8,
+    y: 0.12,
+    z: 0.08,
+    w: 1.0,
+};
 
 /// One health bar (`HudHealthBar`: `id: boss:{slot}`, `maximum: 1`).
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +115,11 @@ pub struct HudObjective {
 /// One damage probe (`HudDamageIndicator` subset).
 #[derive(Clone, Debug, PartialEq)]
 pub enum HudDamageProbe {
-    Plain { origin: Vec3, amount: i64, expires_ms: f64 },
+    Plain {
+        origin: Vec3,
+        amount: i64,
+        expires_ms: f64,
+    },
     Directional {
         direction: Vec3,
         amount: i64,
@@ -234,9 +247,20 @@ pub struct HudUnitLevel {
 /// Presentation event payload (the `source.event` fields the seat HUD reads).
 #[derive(Clone, Debug, PartialEq)]
 pub enum HudEvent {
-    Q2Pickup { actor: String, name: String, icon: String },
-    Q2DamageIndicator { actor: String, origin: Vec3, amount: i64 },
-    Q2Help { slot: i64, text: String },
+    Q2Pickup {
+        actor: String,
+        name: String,
+        icon: String,
+    },
+    Q2DamageIndicator {
+        actor: String,
+        origin: Vec3,
+        amount: i64,
+    },
+    Q2Help {
+        slot: i64,
+        text: String,
+    },
     Q2PlayerInventory {
         actor: String,
         visible: Option<bool>,
@@ -244,14 +268,48 @@ pub enum HudEvent {
         labels: Vec<(String, String)>,
         selected: String,
     },
-    Q2PlayerHelp { actor: String, visible: bool },
-    Q2PlayerView { actor: String, layouts: u32, selected_item: String },
-    Q2PlayerScoreboard { actor: String, rows: Vec<HudScoreRow> },
-    MissionObjective { actor: String, text: String, args: Vec<String> },
-    MissionStatus { actor: String, icon_visible: bool },
-    Poi { actor: String, position: Vec3, image: String, duration: f64, color: i64 },
-    KeyedPoi { actor: String, key: i64, flags: i64, position: Vec3, image: String, color: i64, duration: f64 },
-    RemovePoi { actor: String, key: i64 },
+    Q2PlayerHelp {
+        actor: String,
+        visible: bool,
+    },
+    Q2PlayerView {
+        actor: String,
+        layouts: u32,
+        selected_item: String,
+    },
+    Q2PlayerScoreboard {
+        actor: String,
+        rows: Vec<HudScoreRow>,
+    },
+    MissionObjective {
+        actor: String,
+        text: String,
+        args: Vec<String>,
+    },
+    MissionStatus {
+        actor: String,
+        icon_visible: bool,
+    },
+    Poi {
+        actor: String,
+        position: Vec3,
+        image: String,
+        duration: f64,
+        color: i64,
+    },
+    KeyedPoi {
+        actor: String,
+        key: i64,
+        flags: i64,
+        position: Vec3,
+        image: String,
+        color: i64,
+        duration: f64,
+    },
+    RemovePoi {
+        actor: String,
+        key: i64,
+    },
     DirectionalDamage {
         actor: String,
         direction: Vec3,
@@ -260,14 +318,46 @@ pub enum HudEvent {
         armor: bool,
         shield: bool,
     },
-    HelpPath { actor: String, position: Vec3, direction: Vec3 },
-    EndOfUnit { levels: Vec<HudUnitLevel>, button_time: f64 },
-    Healthbar { actor: String, slot: i64, visible: bool, name: String, fraction: f64 },
-    HelpComputer { actor: String, visible: bool, primary: String, secondary: String },
-    Q1Client { slot: i64, client: HudClient },
-    Q1ClientLeft { slot: i64 },
-    Q1CtfStatus { actor: String, red: i64, blue: i64, flags: i64, rune_items: i64 },
-    Q1CtfCapture { team_red: bool, total: i64 },
+    HelpPath {
+        actor: String,
+        position: Vec3,
+        direction: Vec3,
+    },
+    EndOfUnit {
+        levels: Vec<HudUnitLevel>,
+        button_time: f64,
+    },
+    Healthbar {
+        actor: String,
+        slot: i64,
+        visible: bool,
+        name: String,
+        fraction: f64,
+    },
+    HelpComputer {
+        actor: String,
+        visible: bool,
+        primary: String,
+        secondary: String,
+    },
+    Q1Client {
+        slot: i64,
+        client: HudClient,
+    },
+    Q1ClientLeft {
+        slot: i64,
+    },
+    Q1CtfStatus {
+        actor: String,
+        red: i64,
+        blue: i64,
+        flags: i64,
+        rune_items: i64,
+    },
+    Q1CtfCapture {
+        team_red: bool,
+        total: i64,
+    },
 }
 
 /// One source event (`SimulationPresentationEvent` subset).
@@ -280,12 +370,13 @@ pub struct HudSourceEvent {
 }
 
 impl HudSourceEvent {
-
     fn is_localize_pending(&self) -> bool {
         self.kind == "q2-rerelease"
             && matches!(
                 self.event,
-                HudEvent::Healthbar { .. } | HudEvent::HelpComputer { .. } | HudEvent::MissionObjective { .. }
+                HudEvent::Healthbar { .. }
+                    | HudEvent::HelpComputer { .. }
+                    | HudEvent::MissionObjective { .. }
             )
     }
 }
@@ -350,17 +441,26 @@ pub fn ctf_flag_name(bits: i64) -> &'static str {
 
 /// Rune labels (`[32, Resistance]` etc. in `presentation()`).
 pub fn rune_labels(rune_items: i64) -> Vec<&'static str> {
-    [(32, "Resistance"), (64, "Strength"), (128, "Haste"), (256, "Regeneration")]
-        .into_iter()
-        .filter(|(bit, _)| (rune_items & bit) != 0)
-        .map(|(_, label)| label)
-        .collect()
+    [
+        (32, "Resistance"),
+        (64, "Strength"),
+        (128, "Haste"),
+        (256, "Regeneration"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| (rune_items & bit) != 0)
+    .map(|(_, label)| label)
+    .collect()
 }
 
 fn normalize3(value: Vec3) -> Vec3 {
     let length = (value.x as f64).hypot(value.y as f64).hypot(value.z as f64) as f32;
     let length = if length == 0.0 { 1.0 } else { length };
-    Vec3 { x: value.x / length, y: value.y / length, z: value.z / length }
+    Vec3 {
+        x: value.x / length,
+        y: value.y / length,
+        z: value.z / length,
+    }
 }
 
 fn dot3(a: Vec3, b: Vec3) -> f32 {
@@ -370,19 +470,30 @@ fn dot3(a: Vec3, b: Vec3) -> f32 {
 /// Scoreboard row (`${score}  ${name}  ${ping}ms  ${minutes}m...`).
 pub fn scoreboard_line(row: &HudScoreRow) -> String {
     let spectator = if row.spectator { "  Spectator" } else { "" };
-    format!("{}  {}  {}ms  {}m{spectator}", row.score, row.name, row.ping, row.minutes)
+    format!(
+        "{}  {}  {}ms  {}m{spectator}",
+        row.score, row.name, row.ping, row.minutes
+    )
 }
 
 /// Client score line (`${frags}  ${name}...`).
 pub fn client_score_line(client: &HudClient) -> String {
-    let team = if client.team == 0 { String::new() } else { format!("  Team {}", client.team) };
+    let team = if client.team == 0 {
+        String::new()
+    } else {
+        format!("  Team {}", client.team)
+    };
     let spectator = if client.observer { "  Spectator" } else { "" };
     format!("{}  {}{team}{spectator}", client.frags, client.name)
 }
 
 /// Unit line (`${name || map}: ${killed}/${total} kills ... m:ss`).
 pub fn unit_line(level: &HudUnitLevel) -> String {
-    let name = if level.name.is_empty() { level.map.as_str() } else { level.name.as_str() };
+    let name = if level.name.is_empty() {
+        level.map.as_str()
+    } else {
+        level.name.as_str()
+    };
     // TS: `Math.floor(time / 60)` (floor div) and `Math.floor(time % 60)`
     // (truncated remainder), padded to two columns.
     let minutes = level.time.div_euclid(60);
@@ -518,7 +629,10 @@ impl SeatHudState {
             if self.pois[index].image.is_some() {
                 continue;
             }
-            let (content, path) = (self.pois[index].content.clone(), self.pois[index].path.clone());
+            let (content, path) = (
+                self.pois[index].content.clone(),
+                self.pois[index].path.clone(),
+            );
             let Some(image) = self.load_optional(host, &content, &hud_icon_path(&path)) else {
                 continue;
             };
@@ -529,19 +643,36 @@ impl SeatHudState {
             self.pois[index].image = Some(image.id);
             if let Some(palette) = host.palette_colors(&content) {
                 let byte = (self.pois[index].color_index.max(0) as usize) * 3;
-                let component = |offset: usize| palette.get(byte + offset).copied().unwrap_or(255) as f32 / 255.0;
-                self.pois[index].color = Vec4 { x: component(0), y: component(1), z: component(2), w: 1.0 };
+                let component = |offset: usize| {
+                    palette.get(byte + offset).copied().unwrap_or(255) as f32 / 255.0
+                };
+                self.pois[index].color = Vec4 {
+                    x: component(0),
+                    y: component(1),
+                    z: component(2),
+                    w: 1.0,
+                };
             }
         }
-        let needs_damage = self.damage_picture.as_ref().is_some_and(|slot| slot.image.is_none());
+        let needs_damage = self
+            .damage_picture
+            .as_ref()
+            .is_some_and(|slot| slot.image.is_none());
         if needs_damage {
-            let content = self.damage_picture.as_ref().map(|slot| slot.content.clone()).unwrap_or_default();
+            let content = self
+                .damage_picture
+                .as_ref()
+                .map(|slot| slot.content.clone())
+                .unwrap_or_default();
             let image = self.load_optional(host, &content, DAMAGE_PICTURE_PATH);
             if let Some(slot) = self.damage_picture.as_mut() {
                 slot.image = image;
             }
         }
-        let needs_pickup = self.pickup.as_ref().is_some_and(|slot| slot.icon.is_none() && !slot.path.is_empty());
+        let needs_pickup = self
+            .pickup
+            .as_ref()
+            .is_some_and(|slot| slot.icon.is_none() && !slot.path.is_empty());
         if needs_pickup {
             let (content, path) = self
                 .pickup
@@ -564,7 +695,9 @@ impl SeatHudState {
                 let old = name.clone();
                 *name = localize(&source.content, &old, &[]);
             }
-            HudEvent::HelpComputer { primary, secondary, .. } => {
+            HudEvent::HelpComputer {
+                primary, secondary, ..
+            } => {
                 let old_primary = primary.clone();
                 let old_secondary = secondary.clone();
                 *primary = localize(&source.content, &old_primary, &[]);
@@ -581,7 +714,12 @@ impl SeatHudState {
         source
     }
 
-    fn load_optional(&mut self, host: &mut impl HudIconHost, content: &str, path: &str) -> Option<HudImage> {
+    fn load_optional(
+        &mut self,
+        host: &mut impl HudIconHost,
+        content: &str,
+        path: &str,
+    ) -> Option<HudImage> {
         let key = format!("{content}/{path}");
         if self.missing_pictures.contains(&key) {
             return None;
@@ -632,7 +770,11 @@ impl SeatHudState {
             | HudEvent::Healthbar { actor, .. }
             | HudEvent::HelpComputer { actor, .. }
             | HudEvent::Q1CtfStatus { actor, .. } => actor == &self.actor,
-            HudEvent::EndOfUnit { .. } | HudEvent::Q2Help { .. } | HudEvent::Q1Client { .. } | HudEvent::Q1ClientLeft { .. } | HudEvent::Q1CtfCapture { .. } => true,
+            HudEvent::EndOfUnit { .. }
+            | HudEvent::Q2Help { .. }
+            | HudEvent::Q1Client { .. }
+            | HudEvent::Q1ClientLeft { .. }
+            | HudEvent::Q1CtfCapture { .. } => true,
         }
     }
 
@@ -645,11 +787,21 @@ impl SeatHudState {
         let seconds = source.seconds;
         match source.event {
             HudEvent::Q2Pickup { name, icon, .. } => {
-                self.pickup = Some(PickupSlot { name, content, path: icon, icon: None, expires_ms: seconds * 1000.0 + 3000.0 });
+                self.pickup = Some(PickupSlot {
+                    name,
+                    content,
+                    path: icon,
+                    icon: None,
+                    expires_ms: seconds * 1000.0 + 3000.0,
+                });
             }
             HudEvent::Q2DamageIndicator { origin, amount, .. } => {
                 let was_full = self.damage.len() >= DAMAGE_CAPACITY;
-                self.damage.push(HudDamageProbe::Plain { origin, amount, expires_ms: seconds * 1000.0 + 800.0 });
+                self.damage.push(HudDamageProbe::Plain {
+                    origin,
+                    amount,
+                    expires_ms: seconds * 1000.0 + 800.0,
+                });
                 if !was_full && self.damage.len() > 8 {
                     self.damage.shift();
                 }
@@ -657,7 +809,13 @@ impl SeatHudState {
             HudEvent::Q2Help { slot, text } => {
                 self.help_text.insert(slot, text);
             }
-            HudEvent::Q2PlayerInventory { visible, entries, labels, selected, .. } => {
+            HudEvent::Q2PlayerInventory {
+                visible,
+                entries,
+                labels,
+                selected,
+                ..
+            } => {
                 self.inventory = if visible == Some(false) {
                     None
                 } else {
@@ -687,7 +845,11 @@ impl SeatHudState {
                     self.score_visible = false;
                 }
             }
-            HudEvent::Q2PlayerView { layouts, selected_item, .. } => {
+            HudEvent::Q2PlayerView {
+                layouts,
+                selected_item,
+                ..
+            } => {
                 if (layouts & 2) == 0 {
                     self.inventory = None;
                 } else if let Some(inventory) = &mut self.inventory {
@@ -707,36 +869,84 @@ impl SeatHudState {
                 self.inventory = None;
             }
             HudEvent::MissionObjective { text, .. } => {
-                self.objective_prints.admit(ObjectivePrint { text: text.clone(), seconds });
+                self.objective_prints.admit(ObjectivePrint {
+                    text: text.clone(),
+                    seconds,
+                });
                 self.objective = text;
             }
             HudEvent::MissionStatus { icon_visible, .. } => {
                 self.mission_visible = icon_visible;
             }
-            HudEvent::Poi { position, image, duration, color, .. } => {
+            HudEvent::Poi {
+                position,
+                image,
+                duration,
+                color,
+                ..
+            } => {
                 self.apply_poi(1, 1, position, image, color, seconds, duration, &content);
             }
-            HudEvent::KeyedPoi { key, flags, position, image, color, duration, .. } => {
-                self.apply_poi(key, flags, position, image, color, seconds, duration, &content);
+            HudEvent::KeyedPoi {
+                key,
+                flags,
+                position,
+                image,
+                color,
+                duration,
+                ..
+            } => {
+                self.apply_poi(
+                    key, flags, position, image, color, seconds, duration, &content,
+                );
             }
             HudEvent::RemovePoi { key, .. } => {
                 if key != 0 {
                     self.pois.retain(|poi| poi.key != key);
                 }
             }
-            HudEvent::DirectionalDamage { direction, damage, health, armor, shield, .. } => {
-                self.apply_directional_damage(direction, damage, health, armor, shield, seconds, &content);
+            HudEvent::DirectionalDamage {
+                direction,
+                damage,
+                health,
+                armor,
+                shield,
+                ..
+            } => {
+                self.apply_directional_damage(
+                    direction, damage, health, armor, shield, seconds, &content,
+                );
             }
-            HudEvent::HelpPath { position, direction, .. } => {
-                self.path = Some(HudHelpPath { origin: position, direction, expires_ms: seconds * 1000.0 + 10000.0 });
+            HudEvent::HelpPath {
+                position,
+                direction,
+                ..
+            } => {
+                self.path = Some(HudHelpPath {
+                    origin: position,
+                    direction,
+                    expires_ms: seconds * 1000.0 + 10000.0,
+                });
             }
-            HudEvent::EndOfUnit { levels, button_time } => {
+            HudEvent::EndOfUnit {
+                levels,
+                button_time,
+            } => {
                 let mut levels = levels;
                 levels.sort_by_key(|level| level.visit_order);
                 let lines = levels.iter().map(unit_line).collect();
-                self.report = Some(ReportSlot { lines, ready_ms: button_time * 1000.0 });
+                self.report = Some(ReportSlot {
+                    lines,
+                    ready_ms: button_time * 1000.0,
+                });
             }
-            HudEvent::Healthbar { slot, visible, name, fraction, .. } => {
+            HudEvent::Healthbar {
+                slot,
+                visible,
+                name,
+                fraction,
+                ..
+            } => {
                 if !visible {
                     self.bars.remove(&slot);
                 } else {
@@ -752,7 +962,12 @@ impl SeatHudState {
                     );
                 }
             }
-            HudEvent::HelpComputer { visible, primary, secondary, .. } => {
+            HudEvent::HelpComputer {
+                visible,
+                primary,
+                secondary,
+                ..
+            } => {
                 self.help_visible = visible;
                 if visible {
                     self.inventory = None;
@@ -760,7 +975,10 @@ impl SeatHudState {
                 }
                 self.help_computer = Some(HudHelp {
                     title: "Help computer".to_string(),
-                    lines: [primary, secondary].into_iter().filter(|line| !line.is_empty()).collect(),
+                    lines: [primary, secondary]
+                        .into_iter()
+                        .filter(|line| !line.is_empty())
+                        .collect(),
                     objectives: Vec::new(),
                 });
             }
@@ -773,7 +991,13 @@ impl SeatHudState {
             HudEvent::Q1ClientLeft { slot } => {
                 self.clients.retain(|(known, _)| *known != slot);
             }
-            HudEvent::Q1CtfStatus { red, blue, flags, rune_items, .. } => {
+            HudEvent::Q1CtfStatus {
+                red,
+                blue,
+                flags,
+                rune_items,
+                ..
+            } => {
                 self.ctf = true;
                 self.red = red;
                 self.blue = blue;
@@ -787,13 +1011,27 @@ impl SeatHudState {
                 } else {
                     self.blue = total;
                 }
-                self.capture = if team_red { "Red captured the flag".to_string() } else { "Blue captured the flag".to_string() };
+                self.capture = if team_red {
+                    "Red captured the flag".to_string()
+                } else {
+                    "Blue captured the flag".to_string()
+                };
                 self.capture_until = seconds * 1000.0 + 3000.0;
             }
         }
     }
 
-    fn apply_poi(&mut self, key: i64, flags: i64, position: Vec3, image: String, color: i64, seconds: f64, duration: f64, content: &str) {
+    fn apply_poi(
+        &mut self,
+        key: i64,
+        flags: i64,
+        position: Vec3,
+        image: String,
+        color: i64,
+        seconds: f64,
+        duration: f64,
+        content: &str,
+    ) {
         // `poi` uses key 1; `keyed-poi` uses its key (0 = anonymous).
         let now = seconds * 1000.0;
         let mut index = if key == 0 {
@@ -831,7 +1069,12 @@ impl SeatHudState {
                 origin: position,
                 expires_ms: now + duration,
                 color_index: color & 255,
-                color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+                color: Vec4 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 1.0,
+                    w: 1.0,
+                },
             };
             if index < self.pois.len() {
                 self.pois[index] = slot;
@@ -841,14 +1084,32 @@ impl SeatHudState {
         }
     }
 
-    fn apply_directional_damage(&mut self, direction: Vec3, damage: i64, health: bool, armor: bool, shield: bool, seconds: f64, content: &str) {
-        if self.damage_picture.as_ref().is_none_or(|slot| slot.content != content) {
-            self.damage_picture = Some(DamagePictureSlot { content: content.to_string(), image: None });
+    fn apply_directional_damage(
+        &mut self,
+        direction: Vec3,
+        damage: i64,
+        health: bool,
+        armor: bool,
+        shield: bool,
+        seconds: f64,
+        content: &str,
+    ) {
+        if self
+            .damage_picture
+            .as_ref()
+            .is_none_or(|slot| slot.content != content)
+        {
+            self.damage_picture = Some(DamagePictureSlot {
+                content: content.to_string(),
+                image: None,
+            });
         }
         let now = seconds * 1000.0;
         let mut found = None;
         for index in 0..self.damage.len() {
-            let Some(probe) = self.damage.at(index) else { continue };
+            let Some(probe) = self.damage.at(index) else {
+                continue;
+            };
             if probe.expires_ms() <= now {
                 found = Some(index);
                 break;
@@ -872,7 +1133,10 @@ impl SeatHudState {
         };
         let previous = self.damage.at(index).cloned();
         let retain = previous.filter(|probe| {
-            probe.expires_ms() > now && probe.direction().is_some_and(|dir| dot3(dir, direction) >= 0.95)
+            probe.expires_ms() > now
+                && probe
+                    .direction()
+                    .is_some_and(|dir| dot3(dir, direction) >= 0.95)
         });
         let flag = |value: bool| if value { 1.0 } else { 0.0 };
         let color_raw = normalize3(Vec3 {
@@ -880,10 +1144,28 @@ impl SeatHudState {
             y: flag(shield) + flag(armor),
             z: flag(armor),
         });
-        let (retain_amount, retain_color, retain_health, retain_armor, retain_shield) = match &retain {
-            Some(HudDamageProbe::Directional { amount, color, health, armor, shield, .. }) => (*amount, *color, *health, *armor, *shield),
-            _ => (0, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, false, false, false),
-        };
+        let (retain_amount, retain_color, retain_health, retain_armor, retain_shield) =
+            match &retain {
+                Some(HudDamageProbe::Directional {
+                    amount,
+                    color,
+                    health,
+                    armor,
+                    shield,
+                    ..
+                }) => (*amount, *color, *health, *armor, *shield),
+                _ => (
+                    0,
+                    Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    false,
+                    false,
+                    false,
+                ),
+            };
         let color = normalize3(Vec3 {
             x: color_raw.x + retain_color.x,
             y: color_raw.y + retain_color.y,
@@ -906,7 +1188,10 @@ impl SeatHudState {
     /// `presentation` projection (prompts/scores/help/damage at `now`).
     pub fn presentation(&self, now_ms: f64) -> HudPresentation {
         let mut prompts: Vec<HudPrompt> = if self.ctf {
-            vec![HudPrompt::new(format!("Red {} - Blue {}", self.red, self.blue))]
+            vec![HudPrompt::new(format!(
+                "Red {} - Blue {}",
+                self.red, self.blue
+            ))]
         } else {
             Vec::new()
         };
@@ -930,52 +1215,67 @@ impl SeatHudState {
             Some(self.score_rows.clone())
         } else if self.scores_held && !self.clients.is_empty() {
             // Stable sort: frags descending, ties keep client insertion order.
-            let mut clients: Vec<&HudClient> = self.clients.iter().map(|(_, client)| client).collect();
-            clients.sort_by(|left, right| right.frags.cmp(&left.frags));
-            Some(clients.into_iter().map(|client| client_score_line(client)).collect())
+            let mut clients: Vec<&HudClient> =
+                self.clients.iter().map(|(_, client)| client).collect();
+            clients.sort_by_key(|left| std::cmp::Reverse(left.frags));
+            Some(clients.into_iter().map(client_score_line).collect())
         } else {
             None
         };
-        let damage_picture = self.damage_picture.as_ref().and_then(|slot| slot.image.clone());
+        let damage_picture = self
+            .damage_picture
+            .as_ref()
+            .and_then(|slot| slot.image.clone());
         let mut damage_indicators = Vec::new();
         for probe in self.damage.to_vec() {
             if probe.expires_ms() <= now_ms {
                 continue;
             }
             let picture = match (&probe, &damage_picture) {
-                (HudDamageProbe::Directional { .. }, Some(image)) if image.is_image && image.width > 0 => Some(image.clone()),
+                (HudDamageProbe::Directional { .. }, Some(image))
+                    if image.is_image && image.width > 0 =>
+                {
+                    Some(image.clone())
+                }
                 _ => None,
             };
             damage_indicators.push(HudDamageIndicator { probe, picture });
         }
         let mut bar_entries: Vec<_> = self.bars.iter().collect();
         bar_entries.sort_by_key(|(slot, _)| *slot);
-        let health_bars: Vec<_> = bar_entries.into_iter().map(|(_, bar)| bar.clone()).collect();
+        let health_bars: Vec<_> = bar_entries
+            .into_iter()
+            .map(|(_, bar)| bar.clone())
+            .collect();
         let help: Option<HudHelp> = if let Some(report) = &self.report {
             Some(HudHelp {
                 title: "Unit complete".to_string(),
                 lines: report.lines.clone(),
                 objectives: vec![HudObjective {
-                    text: if now_ms >= report.ready_ms { "Press attack to continue".to_string() } else { String::new() },
+                    text: if now_ms >= report.ready_ms {
+                        "Press attack to continue".to_string()
+                    } else {
+                        String::new()
+                    },
                     complete: false,
                 }],
             })
         } else if let Some(lines) = scores {
-            Some(HudHelp { title: "Scores".to_string(), lines, objectives: Vec::new() })
+            Some(HudHelp {
+                title: "Scores".to_string(),
+                lines,
+                objectives: Vec::new(),
+            })
         } else if self.help_visible {
-            Some(
-                self.help_computer
-                    .clone()
-                    .unwrap_or_else(|| {
-                        let mut entries: Vec<_> = self.help_text.iter().collect();
-                        entries.sort_by_key(|(slot, _)| *slot);
-                        HudHelp {
-                            title: "Help computer".to_string(),
-                            lines: entries.into_iter().map(|(_, text)| text.clone()).collect(),
-                            objectives: Vec::new(),
-                        }
-                    }),
-            )
+            Some(self.help_computer.clone().unwrap_or_else(|| {
+                let mut entries: Vec<_> = self.help_text.iter().collect();
+                entries.sort_by_key(|(slot, _)| *slot);
+                HudHelp {
+                    title: "Help computer".to_string(),
+                    lines: entries.into_iter().map(|(_, text)| text.clone()).collect(),
+                    objectives: Vec::new(),
+                }
+            }))
         } else {
             None
         };
@@ -990,10 +1290,7 @@ impl SeatHudState {
                 expires_ms: slot.expires_ms,
             }),
             damage_indicators,
-            help_path: self
-                .path
-                .clone()
-                .filter(|path| path.expires_ms > now_ms),
+            help_path: self.path.clone().filter(|path| path.expires_ms > now_ms),
         }
     }
 }

@@ -4,7 +4,7 @@
 //! Matches TS exactly: lobby gate `startMap && pregameOver==0`, inventory
 //! remapping, grapple grant, and armor/health resets.
 
-use crate::q1_addon_ctf::{ctf_grapple, ctf_number_team, ctf_weapon, CTF_DISABLE_GRAPPLE};
+use crate::q1_addon_ctf::{ctf_grapple, ctf_number_team, ctf_weapon};
 use crate::q1_travel::{new_q1_travel, ArmorState, LiveTravelState, TravelEntry};
 
 /// Lobby check: `startMap && pregameOver==0`.
@@ -30,9 +30,15 @@ pub fn new_q1_ctf_travel(
         .iter()
         .map(|entry| {
             if entry.item == "q1:weapon/shotgun" {
-                TravelEntry { count: if lobby { 0 } else { 1 }, ..entry.clone() }
+                TravelEntry {
+                    count: if lobby { 0 } else { 1 },
+                    ..entry.clone()
+                }
             } else if entry.item == "q1:ammo/shells" {
-                TravelEntry { count: if lobby { 0 } else { 40 }, ..entry.clone() }
+                TravelEntry {
+                    count: if lobby { 0 } else { 40 },
+                    ..entry.clone()
+                }
             } else {
                 entry.clone()
             }
@@ -40,7 +46,11 @@ pub fn new_q1_ctf_travel(
         .collect();
     inventory.push(TravelEntry {
         item: "q1:ctf/weapon/grapple".to_string(),
-        count: if ctf_grapple(native_grapple_enabled, lobby, teamplay) { 1 } else { 0 },
+        count: if ctf_grapple(native_grapple_enabled, lobby, teamplay) {
+            1
+        } else {
+            0
+        },
         capacity: 1,
     });
     let armor = if lobby {
@@ -82,7 +92,15 @@ pub fn capture_q1_ctf_travel(
     native_grapple_enabled: bool,
     teamplay: i32,
 ) -> LiveTravelState {
-    new_q1_ctf_travel(edition, skill, deathmatch, start_map, pregame_over, native_grapple_enabled, teamplay)
+    new_q1_ctf_travel(
+        edition,
+        skill,
+        deathmatch,
+        start_map,
+        pregame_over,
+        native_grapple_enabled,
+        teamplay,
+    )
 }
 
 /// Pure `captureQ1CtfTravel` with extensions preserved (TS keeps extensions from saved).
@@ -96,7 +114,15 @@ pub fn capture_q1_ctf_travel_with_extensions(
     teamplay: i32,
     extensions: Vec<(String, Vec<u8>)>,
 ) -> LiveTravelState {
-    let mut fresh = new_q1_ctf_travel(edition, skill, deathmatch, start_map, pregame_over, native_grapple_enabled, teamplay);
+    let mut fresh = new_q1_ctf_travel(
+        edition,
+        skill,
+        deathmatch,
+        start_map,
+        pregame_over,
+        native_grapple_enabled,
+        teamplay,
+    );
     fresh.extensions = extensions;
     fresh
 }
@@ -114,7 +140,15 @@ pub fn decode_q1_ctf_travel(
     teamplay: i32,
 ) -> LiveTravelState {
     if start_map {
-        let mut fresh = new_q1_ctf_travel(edition, skill, deathmatch, start_map, pregame_over, native_grapple_enabled, teamplay);
+        let mut fresh = new_q1_ctf_travel(
+            edition,
+            skill,
+            deathmatch,
+            start_map,
+            pregame_over,
+            native_grapple_enabled,
+            teamplay,
+        );
         fresh.extensions = state.extensions;
         fresh
     } else {
@@ -137,7 +171,9 @@ pub fn encode_ctf_travel(last_team: i32, status: i64, access: i64) -> Vec<u8> {
 pub fn decode_ctf_travel(bytes: &[u8]) -> Result<(i32, i64, i64), String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| "Invalid q1:ctf:travel bytes".to_string())?;
-    let obj = value.as_object().ok_or_else(|| "q1:ctf:travel: expected a record".to_string())?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "q1:ctf:travel: expected a record".to_string())?;
     let get_number = |key: &str| -> Result<i64, String> {
         obj.get(key)
             .and_then(|v| v.as_i64())
@@ -165,8 +201,16 @@ use crate::q1_addon_context::Q1AddonContext;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
 fn emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
-    let at = token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at });
+    let at = token
+        .and_then(|t| game.entity(t))
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
 }
 
 /// Live `newQ1CtfTravel`: draws lobby from `world.ctf.pregameOver`, teamplay from caller.
@@ -182,7 +226,11 @@ pub fn new_q1_ctf_travel_live(
         .map(|e| e.number("ctf.pregameOver"))
         .unwrap_or(0.0) as i64;
     // game.options equivalent: edition/skill/deathmatch on services
-    let edition = if game.edition_rerelease { "rerelease" } else { "classic" };
+    let edition = if game.edition_rerelease {
+        "rerelease"
+    } else {
+        "classic"
+    };
     new_q1_ctf_travel(
         edition,
         game.skill as i64,
@@ -222,7 +270,11 @@ pub fn decode_q1_ctf_travel_live(
             .and_then(|w| game.entity(w))
             .map(|e| e.number("ctf.pregameOver"))
             .unwrap_or(0.0) as i64;
-        let edition = if game.edition_rerelease { "rerelease" } else { "classic" };
+        let edition = if game.edition_rerelease {
+            "rerelease"
+        } else {
+            "classic"
+        };
         let mut fresh = new_q1_ctf_travel(
             edition,
             game.skill as i64,
@@ -264,7 +316,11 @@ pub fn restore_ctf_travel_bytes(
     start_map: bool,
 ) -> Result<(), String> {
     let (last_team, status, access) = decode_ctf_travel(bytes)?;
-    ctx.set_player_number(actor, "ctf.lastteam", if start_map { 1.0 } else { last_team as f64 })?;
+    ctx.set_player_number(
+        actor,
+        "ctf.lastteam",
+        if start_map { 1.0 } else { last_team as f64 },
+    )?;
     ctx.set_player_number(actor, "ctf.status", status as f64)?;
     ctx.set_player_number(actor, "ctf.access", access as f64)?;
     let color = ctf_number_team(last_team);
@@ -272,10 +328,17 @@ pub fn restore_ctf_travel_bytes(
         // TS: setTraits {team: color} + colors(actor, team-1, team-1)
         if let Some(team_str) = color {
             if let Some(entity) = game.entity_mut(actor) {
-                entity.fields.insert("ctf.team".to_string(), team_str.to_string());
+                entity
+                    .fields
+                    .insert("ctf.team".to_string(), team_str.to_string());
             }
             emit(game, "combat-set-traits", team_str, Some(actor));
-            emit(game, "colors", &format!("{}:{}", last_team - 1, last_team - 1), Some(actor));
+            emit(
+                game,
+                "colors",
+                &format!("{}:{}", last_team - 1, last_team - 1),
+                Some(actor),
+            );
         }
     }
     Ok(())

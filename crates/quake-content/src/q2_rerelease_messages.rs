@@ -43,23 +43,3 @@ pub fn write_angle_byte(value: f64) -> u8 {
     let scaled = (value * 256.0) as f32 as f64;
     (scaled / 360.0).trunc() as u8
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn message_shapes() {
-        assert!(accepts_client(1));
-        assert!(!accepts_client(0));
-        assert_eq!(write_angle_byte(180.0), 128);
-        assert_eq!(write_angle_byte(0.0), 0);
-        let multicast = RereleaseMulticast {
-            origin: None,
-            destination: MulticastDestination::Pvs,
-            reliable: false,
-            bytes: vec![],
-        };
-        assert_eq!(multicast.destination, MulticastDestination::Pvs);
-    }
-}

@@ -95,6 +95,18 @@ pub fn offset_q3_view_reference(entity: &RefEntity, delta: Option<Vec3>) -> RefE
             next.old_origin = add3(next.old_origin, delta);
             RefEntity::RailCore(next)
         }
+        RefEntity::RailRings(record) => {
+            let mut next = record.clone();
+            next.origin = add3(next.origin, delta);
+            next.old_origin = add3(next.old_origin, delta);
+            RefEntity::RailRings(next)
+        }
+        RefEntity::Lightning(record) => {
+            let mut next = record.clone();
+            next.origin = add3(next.origin, delta);
+            next.old_origin = add3(next.old_origin, delta);
+            RefEntity::Lightning(next)
+        }
     }
 }
 
@@ -112,6 +124,8 @@ pub fn q3_ref_render_flags(entity: &RefEntity) -> Option<i32> {
         RefEntity::Sprite(record) => Some(record.shaded.render_flags),
         RefEntity::Beam(record) => Some(record.shaded.render_flags),
         RefEntity::RailCore(record) => Some(record.shaded.render_flags),
+        RefEntity::RailRings(record) => Some(record.shaded.render_flags),
+        RefEntity::Lightning(record) => Some(record.shaded.render_flags),
         RefEntity::Portal(record) => Some(record.render_flags),
         RefEntity::Poly(_) => None,
     }

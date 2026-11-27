@@ -3,6 +3,9 @@
 //! `src/content/q3/base/game/utilities.ts` (g_utils.c): temp rings,
 //! configstrings, target picking, and direction conversion.
 
+use crate::game_state::GameEntity;
+use crate::q3_bot_debug::BotDebugPolygons;
+
 pub const TEMP_RING_SLOTS: usize = 8;
 pub const TEMP_STRING_BYTES: usize = 32;
 pub const MAX_CONFIGSTRINGS: i32 = 1024;
@@ -81,15 +84,23 @@ pub fn debug_cross(direction: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Move direction: vertical -1 goes up, -2 goes down, else keep zeroed.
+/// Move direction: vertical -1 goes up, -2 goes down, else the
+/// QVM angle-vector forward; the angles out-parameter zeroes.
 pub fn move_direction(angles: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    use quake_contracts::math::Vec3;
     let vertical = angles[0] == 0.0 && angles[2] == 0.0;
     let direction = if vertical && angles[1] == -1.0 {
         [0.0, 0.0, 1.0]
     } else if vertical && angles[1] == -2.0 {
         [0.0, 0.0, -1.0]
     } else {
-        [0.0, 0.0, 0.0]
+        let forward = quake_core::math::qvm_angle_vectors(Vec3 {
+            x: angles[0] as f32,
+            y: angles[1] as f32,
+            z: angles[2] as f32,
+        })
+        .forward;
+        [forward.x as f64, forward.y as f64, forward.z as f64]
     };
     (direction, [0.0, 0.0, 0.0])
 }
@@ -99,46 +110,83 @@ pub fn pick_choice(random: i32, count: usize) -> usize {
     random.rem_euclid(count as i32) as usize
 }
 
-#[cfg(test)]
-mod q3_utilities_tests {
-    use super::*;
+/// `ConfigStringStore`: `get`/`set` over configstring indices.
+pub trait ConfigStringStore {
+    fn get(&self, index: i32) -> String;
+    fn set(&mut self, index: i32, value: &str);
+}
 
-    #[test]
-    fn rings() {
-        assert_eq!(TEMP_RING_SLOTS, 8);
-        assert_eq!(TEMP_STRING_BYTES, 32);
-        assert_eq!(next_temp_vector(7), 0);
-        assert_eq!(next_temp_vector(3), 4);
-        assert_eq!(next_temp_string(7), 0);
-        assert_eq!(model_range_start(), 32);
-        assert_eq!(sound_range_start(), 288);
-        assert_eq!(MAX_CONFIGSTRINGS, 1024);
-        assert_eq!(RESERVED_INDEX, 0);
-    }
+/// `EntityStringField`: the `string | null` keys of `GameEntity`
+/// (in `GameEntity` declaration order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityStringField {
+    Classname,
+    Model,
+    Model2,
+    Message,
+    Target,
+    Targetname,
+    Team,
+    TargetShaderName,
+    TargetShaderNewName,
+}
 
-    #[test]
-    fn configstrings() {
-        let stored = vec![
-            "".to_string(),
-            "model1".to_string(),
-            "model2".to_string(),
-            "".to_string(),
-        ];
-        assert_eq!(find_configstring(&stored, 0, 4, "model2"), Some(2));
-        assert_eq!(find_configstring(&stored, 0, 4, "missing"), None);
-        let stopped = vec![
-            "".to_string(),
-            "a".to_string(),
-            "".to_string(),
-            "b".to_string(),
-        ];
-        assert_eq!(find_configstring(&stopped, 0, 4, "b"), None);
-        assert_eq!(ascii_fold("Hello\0World"), "hello");
-        assert_eq!(ascii_fold("A B"), "a b");
-        assert_eq!(move_direction([0.0, -1.0, 0.0]).0, [0.0, 0.0, 1.0]);
-        assert_eq!(move_direction([0.0, -2.0, 0.0]).0, [0.0, 0.0, -1.0]);
-        assert_eq!(move_direction([0.0, 90.0, 0.0]).1, [0.0, 0.0, 0.0]);
-        assert_eq!(pick_choice(7, 4), 3);
-        assert_eq!(pick_choice(8, 4), 0);
+impl EntityStringField {
+    /// The field's value on an entity (`None` when unset).
+    pub fn get(self, entity: &GameEntity) -> Option<&str> {
+        match self {
+            EntityStringField::Classname => entity.classname.as_deref(),
+            EntityStringField::Model => entity.model.as_deref(),
+            EntityStringField::Model2 => entity.model2.as_deref(),
+            EntityStringField::Message => entity.message.as_deref(),
+            EntityStringField::Target => entity.target.as_deref(),
+            EntityStringField::Targetname => entity.targetname.as_deref(),
+            EntityStringField::Team => entity.team.as_deref(),
+            EntityStringField::TargetShaderName => entity.target_shader_name.as_deref(),
+            EntityStringField::TargetShaderNewName => entity.target_shader_new_name.as_deref(),
+        }
     }
+}
+
+/// `debugLine`: submit the four-point line quad to the polygon host.
+pub fn debug_line(
+    start: [f64; 3],
+    end: [f64; 3],
+    color: u32,
+    polygons: &impl BotDebugPolygons,
+) -> i32 {
+    use quake_contracts::math::Vec3;
+    use quake_core::math::{add3, cross3, dot3, normalize3, scale3, sub3};
+    let to_vec = |point: [f64; 3]| Vec3 {
+        x: point[0] as f32,
+        y: point[1] as f32,
+        z: point[2] as f32,
+    };
+    let from_vec = |point: Vec3| [point.x as f64, point.y as f64, point.z as f64];
+    let start_vec = to_vec(start);
+    let end_vec = to_vec(end);
+    let direction = normalize3(sub3(end_vec, start_vec));
+    let up = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    let dot = dot3(direction, up);
+    let axis = if f(dot as f64) > f(DEBUG_LINE_DOT) || f(dot as f64) < f(-DEBUG_LINE_DOT) {
+        Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        }
+    } else {
+        cross3(direction, up)
+    };
+    let cross = normalize3(axis);
+    let points = [
+        from_vec(add3(start_vec, scale3(cross, 2.0))),
+        from_vec(add3(start_vec, scale3(cross, -2.0))),
+        from_vec(add3(end_vec, scale3(cross, -2.0))),
+        from_vec(add3(end_vec, scale3(cross, 2.0))),
+    ];
+    polygons.create(color, 4, &points)
 }

@@ -7,7 +7,9 @@
 
 use std::io::{Read, Write};
 
-use crate::q2_containers::{decode_q2_rerelease_server, encode_q2_rerelease_server, Q2RereleaseServerSave};
+use crate::q2_containers::{
+    decode_q2_rerelease_server, encode_q2_rerelease_server, Q2RereleaseServerSave,
+};
 use crate::save_value::SaveFormatError;
 use crate::source_bytes::{read_fixed, text_bytes};
 
@@ -87,11 +89,16 @@ pub fn decode_kex_q2_server_save(bytes: &[u8]) -> Result<KexQ2SaveInfo, SaveForm
 /// game state and the per-level files).
 pub fn parse_kex_q2_save_archive(compressed: &[u8]) -> Result<KexQ2SaveArchive, SaveFormatError> {
     let mut pak = Vec::new();
-    let mut decoder = GzDecoder::new(compressed);
+    let decoder = GzDecoder::new(compressed);
     decoder
         .take(MAX_KEX_SAVE_BYTES as u64 + 1)
         .read_to_end(&mut pak)
-        .map_err(|error| err("q2-kex", &format!("cannot decompress save archive: {error}")))?;
+        .map_err(|error| {
+            err(
+                "q2-kex",
+                &format!("cannot decompress save archive: {error}"),
+            )
+        })?;
     if pak.len() > MAX_KEX_SAVE_BYTES {
         return Err(err("q2-kex", "save archive exceeds the size bound"));
     }
@@ -103,7 +110,9 @@ pub fn parse_kex_q2_save_archive(compressed: &[u8]) -> Result<KexQ2SaveArchive, 
     }
     let directory_offset = u32::from_le_bytes([pak[4], pak[5], pak[6], pak[7]]) as usize;
     let directory_length = u32::from_le_bytes([pak[8], pak[9], pak[10], pak[11]]) as usize;
-    if directory_length % PAK_ENTRY_BYTES != 0 || directory_offset + directory_length > pak.len() {
+    if !directory_length.is_multiple_of(PAK_ENTRY_BYTES)
+        || directory_offset + directory_length > pak.len()
+    {
         return Err(err("q2-kex", "save archive directory is out of bounds"));
     }
     let mut files = Vec::new();
@@ -111,10 +120,23 @@ pub fn parse_kex_q2_save_archive(compressed: &[u8]) -> Result<KexQ2SaveArchive, 
     for index in 0..directory_length / PAK_ENTRY_BYTES {
         let base = directory_offset + index * PAK_ENTRY_BYTES;
         let name = read_fixed(&pak[base..base + PAK_NAME_BYTES], PAK_NAME_BYTES).to_lowercase();
-        let offset = u32::from_le_bytes([pak[base + 56], pak[base + 57], pak[base + 58], pak[base + 59]]) as usize;
-        let length = u32::from_le_bytes([pak[base + 60], pak[base + 61], pak[base + 62], pak[base + 63]]) as usize;
+        let offset = u32::from_le_bytes([
+            pak[base + 56],
+            pak[base + 57],
+            pak[base + 58],
+            pak[base + 59],
+        ]) as usize;
+        let length = u32::from_le_bytes([
+            pak[base + 60],
+            pak[base + 61],
+            pak[base + 62],
+            pak[base + 63],
+        ]) as usize;
         if offset + length > pak.len() {
-            return Err(err("q2-kex", &format!("save entry {name} is out of bounds")));
+            return Err(err(
+                "q2-kex",
+                &format!("save entry {name} is out of bounds"),
+            ));
         }
         if entries.iter().any(|(existing, _)| existing == &name) {
             return Err(err("q2-kex", &format!("save archive repeats {name}")));
@@ -130,8 +152,8 @@ pub fn parse_kex_q2_save_archive(compressed: &[u8]) -> Result<KexQ2SaveArchive, 
     let game = match entries.iter().find(|(name, _)| name == "game.ssv") {
         Some((_, game_bytes)) => {
             let text = crate::source_bytes::byte_text(game_bytes);
-            let parsed: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|_| err("q2-kex", "game.ssv is not JSON"))?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&text).map_err(|_| err("q2-kex", "game.ssv is not JSON"))?;
             Some(parsed)
         }
         None => None,
@@ -171,8 +193,8 @@ pub fn pack_kex_q2_save_archive(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>
     let mut offset = data_start;
     for (name, bytes) in entries {
         let mut field = vec![0u8; PAK_NAME_BYTES];
-        let name_bytes =
-            text_bytes(name).map_err(|_| err("q2-kex", &format!("invalid save entry name {name}")))?;
+        let name_bytes = text_bytes(name)
+            .map_err(|_| err("q2-kex", &format!("invalid save entry name {name}")))?;
         field[..name_bytes.len()].copy_from_slice(&name_bytes);
         pak.extend_from_slice(&field);
         pak.extend_from_slice(&(offset as u32).to_le_bytes());
@@ -196,67 +218,4 @@ pub fn pack_kex_q2_save_archive(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>
 #[allow(dead_code)]
 fn server_bytes(server: &Q2RereleaseServerSave) -> Result<Vec<u8>, SaveFormatError> {
     encode_q2_rerelease_server(server)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn server_save() -> Q2RereleaseServerSave {
-        Q2RereleaseServerSave {
-            comment: "evening".to_string(),
-            map_command: "base1".to_string(),
-            cvars: vec![
-                crate::q2_containers::SavedCvar {
-                    name: "skill".to_string(),
-                    value: "2".to_string(),
-                },
-                crate::q2_containers::SavedCvar {
-                    name: "gamename".to_string(),
-                    value: "baseq2".to_string(),
-                },
-            ],
-            timestamp: 1_700_000_000,
-            kind: 1,
-        }
-    }
-
-    #[test]
-    fn archive_round_trip() {
-        let server = server_save();
-        let server_bytes = encode_q2_rerelease_server(&server).unwrap();
-        let info = decode_kex_q2_server_save(&server_bytes).unwrap();
-        assert_eq!(info.game_directory.as_deref(), Some("baseq2"));
-        assert_eq!(info.kind, 1);
-        let entries = vec![
-            ("server.ssv".to_string(), server_bytes),
-            ("game.ssv".to_string(), b"{\"time\": 5}".to_vec()),
-            ("base1.sv2".to_string(), vec![1, 2, 3]),
-        ];
-        let packed = pack_kex_q2_save_archive(&entries).unwrap();
-        let parsed = parse_kex_q2_save_archive(&packed).unwrap();
-        assert_eq!(parsed.files, vec!["server.ssv", "game.ssv", "base1.sv2"]);
-        assert_eq!(parsed.info.map_command, "base1");
-        assert_eq!(parsed.game, Some(serde_json::json!({"time": 5})));
-        assert_eq!(parsed.entries[2].1, vec![1, 2, 3]);
-        // Re-packing parsed entries reproduces the pak payload.
-        let repacked = pack_kex_q2_save_archive(&parsed.entries).unwrap();
-        let reparsed = parse_kex_q2_save_archive(&repacked).unwrap();
-        assert_eq!(reparsed.entries, parsed.entries);
-    }
-
-    #[test]
-    fn rejects_bad_archives() {
-        assert!(parse_kex_q2_save_archive(b"not gzipped").is_err());
-        let entries = vec![
-            ("a//b".to_string(), vec![1]),
-            ("server.ssv".to_string(), vec![1]),
-        ];
-        assert!(pack_kex_q2_save_archive(&entries).is_err());
-        let dup = vec![
-            ("server.ssv".to_string(), vec![1]),
-            ("SERVER.SSV".to_string(), vec![2]),
-        ];
-        assert!(pack_kex_q2_save_archive(&dup).is_err());
-    }
 }

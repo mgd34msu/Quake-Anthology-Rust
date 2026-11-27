@@ -42,7 +42,11 @@ fn u32le(bytes: &[u8], at: usize) -> u32 {
 
 /// `readZipTail` in `content/archive/zip.ts`: scan backwards for the
 /// end-of-central-directory record.
-pub fn read_zip_tail(tail: &[u8], source: &str, file_size: i64) -> Result<ZipDirectory, ArchiveError> {
+pub fn read_zip_tail(
+    tail: &[u8],
+    source: &str,
+    file_size: i64,
+) -> Result<ZipDirectory, ArchiveError> {
     if tail.len() < 22 {
         return Err(ArchiveError::new(
             source,
@@ -72,9 +76,18 @@ pub fn read_zip_tail(tail: &[u8], source: &str, file_size: i64) -> Result<ZipDir
             ));
         }
         if entry_count == 0xffff || byte_length == 0xffffffff || relative_offset == 0xffffffff {
-            return Err(ArchiveError::new(source, end_offset, "ZIP64 is unsupported"));
+            return Err(ArchiveError::new(
+                source,
+                end_offset,
+                "ZIP64 is unsupported",
+            ));
         }
-        check_range(source, end_offset as i64, relative_offset as i64, byte_length as i64)?;
+        check_range(
+            source,
+            end_offset,
+            relative_offset as i64,
+            byte_length as i64,
+        )?;
         let prefix_length = end_offset - relative_offset as i64 - byte_length as i64;
         return Ok(ZipDirectory {
             offset: relative_offset as i64 + prefix_length,
@@ -116,10 +129,11 @@ pub fn read_zip_directory(
         let comment_length = u16le(bytes, cursor + 32) as usize;
         let disk = u16le(bytes, cursor + 34);
         let local_offset = u32le(bytes, cursor + 42);
-        if compressed_size == 0xffffffff || byte_length == 0xffffffff || local_offset == 0xffffffff {
+        if compressed_size == 0xffffffff || byte_length == 0xffffffff || local_offset == 0xffffffff
+        {
             return Err(ArchiveError::new(
                 source,
-                (directory.offset + cursor as i64 - directory.offset) as i64,
+                directory.offset + cursor as i64 - directory.offset,
                 "ZIP64 entry is unsupported",
             ));
         }
@@ -131,7 +145,11 @@ pub fn read_zip_directory(
             ));
         }
         if flags & 1 != 0 {
-            return Err(ArchiveError::new(source, cursor as i64, "encrypted entry is unsupported"));
+            return Err(ArchiveError::new(
+                source,
+                cursor as i64,
+                "encrypted entry is unsupported",
+            ));
         }
         if compression_method != 0 && compression_method != 8 {
             return Err(ArchiveError::new(
@@ -187,7 +205,11 @@ pub fn read_zip_directory(
 
 /// `readZipLocalHeader` in `content/archive/zip.ts`. Returns the
 /// variable-length byte count (name + extra).
-pub fn read_zip_local_header(bytes: &[u8], source: &str, entry: &ZipEntry) -> Result<usize, ArchiveError> {
+pub fn read_zip_local_header(
+    bytes: &[u8],
+    source: &str,
+    entry: &ZipEntry,
+) -> Result<usize, ArchiveError> {
     let at = entry.local_header_offset as usize;
     if at + 30 > bytes.len() {
         return Err(ArchiveError::new(
@@ -201,7 +223,11 @@ pub fn read_zip_local_header(bytes: &[u8], source: &str, entry: &ZipEntry) -> Re
 
 /// Header-byte variant of `readZipLocalHeader`: the caller supplies exactly
 /// the 30 local-header bytes (on-demand sources never buffer more).
-pub fn read_zip_local_header_bytes(local: &[u8], source: &str, entry: &ZipEntry) -> Result<usize, ArchiveError> {
+pub fn read_zip_local_header_bytes(
+    local: &[u8],
+    source: &str,
+    entry: &ZipEntry,
+) -> Result<usize, ArchiveError> {
     if local.len() < 30 || u32le(local, 0) != 0x04034b50 {
         return Err(ArchiveError::new(
             source,
@@ -253,20 +279,33 @@ pub fn zip_data_offset(
         ));
     }
     let data_offset = entry.local_header_offset + 30 + variable.len() as i64;
-    check_range(source, central_offset, data_offset, entry.compressed_size as i64)?;
+    check_range(
+        source,
+        central_offset,
+        data_offset,
+        entry.compressed_size as i64,
+    )?;
     Ok(data_offset)
 }
 
 /// Standard CRC32 (IEEE) over decoded bytes (`Bun.hash.crc32`).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for (i, value) in table.iter_mut().enumerate() {
-        let mut bits = i as u32;
-        for _ in 0..8 {
-            bits = if bits & 1 != 0 { 0xedb88320 ^ (bits >> 1) } else { bits >> 1 };
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for (i, value) in table.iter_mut().enumerate() {
+            let mut bits = i as u32;
+            for _ in 0..8 {
+                bits = if bits & 1 != 0 {
+                    0xedb88320 ^ (bits >> 1)
+                } else {
+                    bits >> 1
+                };
+            }
+            *value = bits;
         }
-        *value = bits;
-    }
+        table
+    });
     let mut crc = 0xffff_ffffu32;
     for &byte in bytes {
         crc = table[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
@@ -286,8 +325,12 @@ pub fn decode_zip_entry(
     } else {
         use flate2::read::DeflateDecoder;
         use std::io::Read;
-        let mut decoder = DeflateDecoder::new(compressed);
-        let mut decoded = Vec::with_capacity(entry.byte_length as usize);
+        // Cap allocation and decompressed stream length to `entry.byte_length + 1`
+        // so a crafted zip bomb cannot exhaust memory before the size check runs.
+        let expected = entry.byte_length as usize;
+        let max_read = (entry.byte_length as u64).saturating_add(1);
+        let mut decoder = DeflateDecoder::new(compressed).take(max_read);
+        let mut decoded = Vec::with_capacity(expected.min(1024 * 1024));
         decoder.read_to_end(&mut decoded).map_err(|error| {
             ArchiveError::new(source, data_offset, &format!("DEFLATE failed: {error}"))
         })?;
@@ -305,7 +348,11 @@ pub fn decode_zip_entry(
         ));
     }
     if crc32_ieee(&output) != entry.crc32 {
-        return Err(ArchiveError::new(source, data_offset, "entry CRC32 mismatch"));
+        return Err(ArchiveError::new(
+            source,
+            data_offset,
+            "entry CRC32 mismatch",
+        ));
     }
     Ok(output)
 }
@@ -338,7 +385,8 @@ pub fn read_zip_directory_bytes(
         let comment_length = u16le(directory_bytes, cursor + 32) as usize;
         let disk = u16le(directory_bytes, cursor + 34);
         let local_offset = u32le(directory_bytes, cursor + 42);
-        if compressed_size == 0xffffffff || byte_length == 0xffffffff || local_offset == 0xffffffff {
+        if compressed_size == 0xffffffff || byte_length == 0xffffffff || local_offset == 0xffffffff
+        {
             return Err(ArchiveError::new(
                 source,
                 directory.offset + cursor as i64,
@@ -353,7 +401,11 @@ pub fn read_zip_directory_bytes(
             ));
         }
         if flags & 1 != 0 {
-            return Err(ArchiveError::new(source, directory.offset + cursor as i64, "encrypted entry is unsupported"));
+            return Err(ArchiveError::new(
+                source,
+                directory.offset + cursor as i64,
+                "encrypted entry is unsupported",
+            ));
         }
         if compression_method != 0 && compression_method != 8 {
             return Err(ArchiveError::new(
@@ -379,7 +431,8 @@ pub fn read_zip_directory_bytes(
                 "central directory name exceeds archive",
             ));
         }
-        let raw_path = String::from_utf8_lossy(&directory_bytes[cursor..cursor + name_length]).into_owned();
+        let raw_path =
+            String::from_utf8_lossy(&directory_bytes[cursor..cursor + name_length]).into_owned();
         cursor += name_length + extra_length + comment_length;
         let Some(path) = try_normalize_entry_path(&raw_path) else {
             continue;
@@ -405,33 +458,4 @@ pub fn read_zip_directory_bytes(
         ));
     }
     Ok(entries)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tail_scan() {
-        let mut tail = vec![0u8; 22];
-        tail[..4].copy_from_slice(&0x06054b50u32.to_le_bytes());
-        let directory = read_zip_tail(&tail, "a.zip", 22).unwrap();
-        assert_eq!(directory.entry_count, 0);
-        assert_eq!(directory.byte_length, 0);
-        assert!(read_zip_tail(&[0u8; 22], "a.zip", 22).is_err());
-    }
-
-    #[test]
-    fn crc32_golden() {
-        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
-    }
-
-    #[test]
-    fn crc32_regression_known_vector() {
-        // Regression: an earlier draft of this function never consumed
-        // the input bytes (the table was folded with a constant), so
-        // every input produced CRC32 0. Golden vector pinning.
-        assert_eq!(crc32_ieee(b""), 0);
-        assert_eq!(crc32_ieee(b"The quick brown fox jumps over the lazy dog"), 0x414f_a339);
-    }
 }

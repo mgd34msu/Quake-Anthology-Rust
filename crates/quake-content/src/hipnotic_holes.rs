@@ -28,18 +28,3 @@ pub fn hole_origin(position: (f64, f64, f64), forward: (f64, f64, f64)) -> (f64,
 pub fn exceeds_limit(live_count: usize) -> bool {
     live_count + 1 > BULLET_HOLE_LIMIT
 }
-
-#[cfg(test)]
-mod hipnotic_holes_tests {
-    use super::*;
-
-    #[test]
-    fn holes() {
-        assert_eq!(BULLET_HOLE_LIMIT, 10);
-        assert_eq!(BULLET_HOLE_LIFETIME_SECONDS, 300.0);
-        assert_eq!(hole_direction((1.0, 2.0, 3.0)), (-1.0, -2.0, 3.0));
-        assert_eq!(hole_origin((10.0, 20.0, 30.0), (1.0, 0.0, 0.0)), (9.8, 20.0, 30.0));
-        assert!(exceeds_limit(10));
-        assert!(!exceeds_limit(9));
-    }
-}

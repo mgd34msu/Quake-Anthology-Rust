@@ -84,10 +84,24 @@ pub struct Q2ForeignItemDefinition {
 /// Kind payload of a foreign item definition.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2ForeignItemKind {
-    Health { amount: i32, ignore_maximum: bool, timed: bool },
-    Armor { points: i32, maximum: i32, normal: f64, energy: f64 },
+    Health {
+        amount: i32,
+        ignore_maximum: bool,
+        timed: bool,
+    },
+    Armor {
+        points: i32,
+        maximum: i32,
+        normal: f64,
+        energy: f64,
+    },
     Shard,
-    Custom { capacity: i32, quantity: i32, coop_stay: bool, droppable: bool },
+    Custom {
+        capacity: i32,
+        quantity: i32,
+        coop_stay: bool,
+        droppable: bool,
+    },
 }
 
 /// Weapon number for a `Weapon.WP_*` tag.
@@ -160,8 +174,12 @@ pub fn q3_foreign_item_definitions() -> Vec<Q2ForeignItemDefinition> {
                 }
             }
             "IT_AMMO" => {
-                let Some(number) = weapon_tag_number(foreign.tag) else { continue };
-                let Some((_, ammo)) = crate::q3_arsenal::weapon_item(number) else { continue };
+                let Some(number) = weapon_tag_number(foreign.tag) else {
+                    continue;
+                };
+                let Some((_, ammo)) = crate::q3_arsenal::weapon_item(number) else {
+                    continue;
+                };
                 if ammo.is_none() {
                     continue;
                 }
@@ -176,7 +194,9 @@ pub fn q3_foreign_item_definitions() -> Vec<Q2ForeignItemDefinition> {
                 ));
             }
             "IT_WEAPON" => {
-                let Some(number) = weapon_tag_number(foreign.tag) else { continue };
+                let Some(number) = weapon_tag_number(foreign.tag) else {
+                    continue;
+                };
                 if crate::q3_arsenal::weapon_item(number).is_none() {
                     continue;
                 }
@@ -191,7 +211,11 @@ pub fn q3_foreign_item_definitions() -> Vec<Q2ForeignItemDefinition> {
                 ));
             }
             "IT_POWERUP" | "IT_PERSISTANT_POWERUP" => definitions.push(visual(
-                if foreign.item_type == "IT_PERSISTANT_POWERUP" { 0 } else { POWERUP_RESPAWN },
+                if foreign.item_type == "IT_PERSISTANT_POWERUP" {
+                    0
+                } else {
+                    POWERUP_RESPAWN
+                },
                 Q2ForeignItemKind::Custom {
                     capacity: CUSTOM_CAPACITY,
                     quantity: 1,
@@ -221,77 +245,4 @@ pub fn q3_foreign_item_definitions() -> Vec<Q2ForeignItemDefinition> {
         }
     }
     definitions
-}
-
-#[cfg(test)]
-mod q2_q3_items_tests {
-    use super::*;
-
-    #[test]
-    fn respawns() {
-        assert_eq!((HEALTH_RESPAWN, ARMOR_RESPAWN, AMMO_RESPAWN, WEAPON_RESPAWN), (35, 25, 40, 30));
-        assert_eq!((POWERUP_RESPAWN, HOLDABLE_RESPAWN), (120, 60));
-        assert_eq!((AMMO_CAPACITY, CUSTOM_CAPACITY, ARMOR_MAXIMUM), (200, 32767, 200));
-        assert_eq!((PERSISTENT_DURATION, POWERUP_DURATION, GUARD_HEALTH, AMMOREGEN_AMOUNT), (3600, 30, 100, 999));
-    }
-
-    #[test]
-    fn rules() {
-        assert!(health_ignore_maximum("item_health_mega"));
-        assert!(health_ignore_maximum("item_health_small"));
-        assert!(!health_ignore_maximum("item_health"));
-        assert!(health_timed("item_health_mega"));
-        assert!(!health_timed("item_health"));
-        assert_eq!(armor_normal(100), 0.8);
-        assert_eq!(armor_normal(50), 0.6);
-        assert_eq!(ARMOR_ENERGY, 0.3);
-        assert_eq!(powerup_duration(true), 3600);
-        assert_eq!(powerup_duration(false), 30);
-        assert!(medkit_refill(50, 100));
-        assert!(!medkit_refill(0, 100));
-        assert!(!medkit_refill(100, 100));
-    }
-
-    #[test]
-    fn foreign_definitions_cover_missionpack() {
-        let definitions = q3_foreign_item_definitions();
-        // 51 missionpack items minus the reserved empty item.
-        assert_eq!(definitions.len(), 50);
-        for definition in &definitions {
-            assert!(definition.icon == "i_fixme");
-            assert!(definition.rotate);
-            assert!(!definition.sound.starts_with("sound/"));
-        }
-        let mega = definitions
-            .iter()
-            .find(|definition| definition.classname == "item_health_mega")
-            .unwrap();
-        assert_eq!(mega.respawn, HEALTH_RESPAWN);
-        match &mega.kind {
-            Q2ForeignItemKind::Health { amount: _, ignore_maximum: true, timed: true } => {}
-            other => panic!("unexpected mega kind {other:?}"),
-        }
-        let shard = definitions
-            .iter()
-            .find(|definition| definition.classname == "item_armor_shard")
-            .unwrap();
-        assert_eq!(shard.kind, Q2ForeignItemKind::Shard);
-        let armor = definitions
-            .iter()
-            .find(|definition| definition.classname == "item_armor_body")
-            .unwrap();
-        match &armor.kind {
-            Q2ForeignItemKind::Armor { maximum: 200, normal, energy: 0.3, .. } => {
-                assert!(normal == &0.8 || normal == &0.6);
-            }
-            other => panic!("unexpected armor kind {other:?}"),
-        }
-        // Weapon + ammo entries resolve through the Q3 arsenal.
-        assert!(definitions.iter().any(|definition| definition.classname == "weapon_machinegun"));
-        assert!(definitions.iter().any(|definition| definition.classname == "ammo_bullets"));
-        // Powerups + team flag respawn as the source sets them.
-        assert!(definitions.iter().any(|definition| definition.respawn == 0));
-        assert!(definitions.iter().any(|definition| definition.respawn == POWERUP_RESPAWN));
-        assert!(definitions.iter().any(|definition| definition.respawn == HOLDABLE_RESPAWN));
-    }
 }

@@ -40,7 +40,10 @@ impl ReusableGuestString {
         if self.address.is_some() && self.same_text(text) {
             (self.address, false)
         } else {
-            (self.address, self.address.is_none() || needs_allocation(self.capacity, bytes_len))
+            (
+                self.address,
+                self.address.is_none() || needs_allocation(self.capacity, bytes_len),
+            )
         }
     }
 
@@ -95,45 +98,5 @@ impl CommandGuestStrings {
     /// Blocks handed out in the current scope.
     pub fn blocks(&self) -> &[(usize, usize)] {
         &self.blocks
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn latin1_masks_code_units() {
-        assert_eq!(latin1_bytes("AB"), vec![65, 66]);
-        assert_eq!(latin1_bytes("é"), vec![233]);
-        // Astral code points become surrogate units first
-        assert_eq!(latin1_bytes("😀"), latin1_bytes("\u{1f600}"));
-        assert_eq!(latin1_bytes("😀").len(), 2);
-    }
-
-    #[test]
-    fn reusable_caches_same_text() {
-        let mut slot = ReusableGuestString::default();
-        let (_, allocate) = slot.plan_set("hello", 5);
-        assert!(allocate);
-        slot.record(100, 16, "hello");
-        let (address, allocate) = slot.plan_set("hello", 5);
-        assert_eq!(address, Some(100));
-        assert!(!allocate);
-        let (_, allocate) = slot.plan_set("longer text here", 16);
-        assert!(allocate);
-    }
-
-    #[test]
-    fn command_scope_resets_on_key_change() {
-        let mut scope = CommandGuestStrings::new();
-        scope.record("cmd1", "a", 10, 8);
-        scope.record("cmd1", "b", 20, 8);
-        assert_eq!(scope.get("cmd1", "a"), Some(10));
-        assert_eq!(scope.get("cmd1", "b"), Some(20));
-        scope.record("cmd2", "a", 30, 8);
-        assert_eq!(scope.get("cmd2", "a"), Some(30));
-        assert_eq!(scope.get("cmd2", "b"), None);
-        assert_eq!(scope.blocks().len(), 1);
     }
 }

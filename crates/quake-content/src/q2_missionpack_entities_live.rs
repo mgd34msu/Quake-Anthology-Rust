@@ -201,9 +201,14 @@ pub fn live_checkpoint_for(pack: EntityPack, steam_id: u32) -> Q2MissionpackLive
 }
 
 /// Restore helper: xatrix restores as no-op (steam id ignored).
-pub fn live_checkpoint_restore(checkpoint: &Q2MissionpackLiveCheckpoint, pack: EntityPack) -> RogueEntitiesCheckpoint {
+pub fn live_checkpoint_restore(
+    checkpoint: &Q2MissionpackLiveCheckpoint,
+    pack: EntityPack,
+) -> RogueEntitiesCheckpoint {
     match pack {
-        EntityPack::Rogue => RogueEntitiesCheckpoint { steam_id: checkpoint.steam_id },
+        EntityPack::Rogue => RogueEntitiesCheckpoint {
+            steam_id: checkpoint.steam_id,
+        },
         EntityPack::Xatrix => RogueEntitiesCheckpoint { steam_id: 0 },
     }
 }
@@ -250,6 +255,32 @@ pub fn plat2_style(phase: Plat2Phase) -> i32 {
     }
 }
 
+/// Plat2 platform state (`platformState`): endpoints plus phase.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plat2PlatformState {
+    pub top: [f64; 3],
+    pub bottom: [f64; 3],
+    pub phase: Plat2Phase,
+}
+
+/// Platform state lookup: only `func_plat2`, `top = pos1`, `bottom = pos2`.
+pub fn plat2_platform_state(
+    classname: &str,
+    pos1: [f64; 3],
+    pos2: [f64; 3],
+    style: i32,
+) -> Option<Plat2PlatformState> {
+    if classname != "func_plat2" {
+        None
+    } else {
+        Some(Plat2PlatformState {
+            top: pos1,
+            bottom: pos2,
+            phase: plat2_phase(style),
+        })
+    }
+}
+
 /// Sound gate: `flags & 1024` mutes (`sound` early return).
 pub fn plat2_sound_muted(flags: i32) -> bool {
     (flags & 1024) != 0
@@ -264,13 +295,10 @@ pub fn plat2_sound_paths(start: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// Lip with default 8 (`numberField(spawn, "lip")` falls through to 8).
+/// Lip as authored (`numberField(spawn, "lip")` falls back to 0, used raw
+/// by `spawnPlatform`/`trigger` in `movers.ts:145,179-182`).
 pub fn plat2_lip(lip_field: f64) -> f64 {
-    if lip_field != 0.0 {
-        lip_field
-    } else {
-        core::PLAT_LIP
-    }
+    lip_field
 }
 
 /// Height: authored `height` wins, otherwise `z-size` (`spawnPlatform`).
@@ -335,7 +363,10 @@ pub fn plat2_trigger_bounds(
         max_y = min_y + 1.0;
     }
     let _ = &mut min_z;
-    ([min_x - 10.0, min_y - 10.0, min_z], [max_x + 10.0, max_y + 10.0, max_z])
+    (
+        [min_x - 10.0, min_y - 10.0, min_z],
+        [max_x + 10.0, max_y + 10.0, max_z],
+    )
 }
 
 /// Hit outcome: style + count + timestamp + return think.
@@ -362,13 +393,33 @@ pub struct Plat2HitOutcome {
 }
 
 /// Pure hit decision. `now` is `game.host.now()`.
-pub fn plat2_hit(top: bool, count: i32, spawnflags: i32, now: f64, deathmatch: bool) -> Plat2HitOutcome {
+pub fn plat2_hit(
+    top: bool,
+    count: i32,
+    spawnflags: i32,
+    now: f64,
+    deathmatch: bool,
+) -> Plat2HitOutcome {
     let style = if top { 0 } else { 1 };
-    let returning: Plat2Return = if top { Plat2Return::GoDown } else { Plat2Return::GoUp };
+    let returning: Plat2Return = if top {
+        Plat2Return::GoDown
+    } else {
+        Plat2Return::GoUp
+    };
     if (count & 1) != 0 {
         let delta = if deathmatch { 1.0 } else { 2.0 };
-        let delay = if (spawnflags & 2) == 0 { Some(5.0) } else { None };
-        let think = delay.map(|_| if (returning == Plat2Return::GoDown) { "plat2_go_down" } else { "plat2_go_up" });
+        let delay = if (spawnflags & 2) == 0 {
+            Some(5.0)
+        } else {
+            None
+        };
+        let think = delay.map(|_| {
+            if returning == Plat2Return::GoDown {
+                "plat2_go_down"
+            } else {
+                "plat2_go_up"
+            }
+        });
         Plat2HitOutcome {
             style,
             count: 4,
@@ -383,7 +434,13 @@ pub fn plat2_hit(top: bool, count: i32, spawnflags: i32, now: f64, deathmatch: b
         } else {
             None
         };
-        let think = schedule.map(|_| if (returning == Plat2Return::GoDown) { "plat2_go_down" } else { "plat2_go_up" });
+        let think = schedule.map(|_| {
+            if returning == Plat2Return::GoDown {
+                "plat2_go_down"
+            } else {
+                "plat2_go_up"
+            }
+        });
         Plat2HitOutcome {
             style,
             count: 0,
@@ -402,10 +459,24 @@ pub fn plat2_operate_blocked(count: i32, timestamp: f64, now: f64) -> bool {
 
 /// Operate other_state: style 0 uses `center > origin.z` (flag 32 selects
 /// center vs max), else `origin.z > center ? 0 : 1`.
-pub fn plat2_other_state(style: i32, spawnflags: i32, center_z: f64, max_z: f64, origin_z: f64) -> i32 {
+pub fn plat2_other_state(
+    style: i32,
+    spawnflags: i32,
+    center_z: f64,
+    max_z: f64,
+    origin_z: f64,
+) -> i32 {
     if style == 0 {
-        let probe = if (spawnflags & 32) != 0 { center_z } else { max_z };
-        if probe > origin_z { 1 } else { 0 }
+        let probe = if (spawnflags & 32) != 0 {
+            center_z
+        } else {
+            max_z
+        };
+        if probe > origin_z {
+            1
+        } else {
+            0
+        }
     } else if origin_z > center_z {
         0
     } else {
@@ -447,7 +518,10 @@ pub fn plat2_use_blocked(style: i32, timestamp: f64, now: f64) -> bool {
 
 /// Bad-area box for `up`: bounds min to max with z + 64 (`up`).
 pub fn plat2_bad_area(bounds_min: [f64; 3], bounds_max: [f64; 3]) -> ([f64; 3], [f64; 3]) {
-    (bounds_min, [bounds_max[0], bounds_max[1], bounds_min[2] + 64.0])
+    (
+        bounds_min,
+        [bounds_max[0], bounds_max[1], bounds_min[2] + 64.0],
+    )
 }
 
 /// Blocked outcome (`platBlocked`): non-person -> 100k + explode;
@@ -460,7 +534,12 @@ pub enum Plat2Blocked {
 }
 
 /// Blocked disposition given health and phase.
-pub fn plat2_blocked_decision(is_player: bool, is_monster: bool, health: f64, phase: Plat2Phase) -> Plat2Blocked {
+pub fn plat2_blocked_decision(
+    is_player: bool,
+    is_monster: bool,
+    health: f64,
+    phase: Plat2Phase,
+) -> Plat2Blocked {
     if !is_player && !is_monster {
         return Plat2Blocked::Explode;
     }
@@ -507,7 +586,11 @@ pub fn secret_forward_length(yaw: f64, size: [f64; 3], spawnflags: i32) -> [f64;
     // forward basis for yaw 0/180/90/270 (native forward, z=0)
     // Use angle_vectors_rule directly so the basis matches the host.
     let v = quake_core::math::angle_vectors_rule(
-        quake_contracts::math::Vec3 { x: 0.0, y: yaw as f32, z: 0.0 },
+        quake_contracts::math::Vec3 {
+            x: 0.0,
+            y: yaw as f32,
+            z: 0.0,
+        },
         quake_core::math::AngleMathRule::Native,
     );
     let forward = [v.forward.x as f64, v.forward.y as f64, v.forward.z as f64];
@@ -520,7 +603,11 @@ pub fn secret_right_length(yaw: f64, size: [f64; 3], spawnflags: i32) -> [f64; 3
     let extent = if axis_is_x { size[1] } else { size[0] };
     let sign = if (spawnflags & 32) != 0 { 1.0 } else { -1.0 };
     let v = quake_core::math::angle_vectors_rule(
-        quake_contracts::math::Vec3 { x: 0.0, y: yaw as f32, z: 0.0 },
+        quake_contracts::math::Vec3 {
+            x: 0.0,
+            y: yaw as f32,
+            z: 0.0,
+        },
         quake_core::math::AngleMathRule::Native,
     );
     let right = [v.right.x as f64, v.right.y as f64, v.right.z as f64];
@@ -529,8 +616,18 @@ pub fn secret_right_length(yaw: f64, size: [f64; 3], spawnflags: i32) -> [f64; 3
 
 /// Full secret stops: pos1/pos2 plus home (origin) for `movedir`.
 /// Home is always the spawn origin (TS `movedir = body.origin`).
-pub fn secret_stops(origin: [f64; 3], bounds_min: [f64; 3], bounds_max: [f64; 3], yaw: f64, spawnflags: i32) -> ([f64; 3], [f64; 3], [f64; 3]) {
-    let size = [bounds_max[0] - bounds_min[0], bounds_max[1] - bounds_min[1], bounds_max[2] - bounds_min[2]];
+pub fn secret_stops(
+    origin: [f64; 3],
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    yaw: f64,
+    spawnflags: i32,
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let size = [
+        bounds_max[0] - bounds_min[0],
+        bounds_max[1] - bounds_min[1],
+        bounds_max[2] - bounds_min[2],
+    ];
     let fwd = secret_forward_length(yaw, size, spawnflags);
     let rgt = secret_right_length(yaw, size, spawnflags);
     let (first, second) = if (spawnflags & 4) != 0 {
@@ -608,7 +705,11 @@ pub fn secret_next(step: SecretStep, spawnflags: i32) -> Option<&'static str> {
 }
 
 /// Secret move targets (host executes `linear.moveTo`).
-pub fn secret_targets(pos1: [f64; 3], pos2: [f64; 3], home: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+pub fn secret_targets(
+    pos1: [f64; 3],
+    pos2: [f64; 3],
+    home: [f64; 3],
+) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
     // secret2 -> pos2, secret4 -> pos1, secret6 -> movedir (home)
     (pos2, pos1, home, home)
 }
@@ -635,20 +736,18 @@ pub fn secret_blocked_muted(flags: i32) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Force-wall endpoints from world min/max (origin + bounds).
-pub fn force_wall_endpoints(origin: [f64; 3], bounds_min: [f64; 3], bounds_max: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+pub fn force_wall_endpoints(
+    origin: [f64; 3],
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
     let min = vadd(origin, bounds_min);
     let max = vadd(origin, bounds_max);
     let middle = vscale(vadd(min, max), 0.5);
     if (max[0] - min[0]) > (max[1] - min[1]) {
-        (
-            [min[0], middle[1], max[2]],
-            [max[0], middle[1], max[2]],
-        )
+        ([min[0], middle[1], max[2]], [max[0], middle[1], max[2]])
     } else {
-        (
-            [middle[0], min[1], max[2]],
-            [middle[0], max[1], max[2]],
-        )
+        ([middle[0], min[1], max[2]], [middle[0], max[1], max[2]])
     }
 }
 
@@ -808,7 +907,12 @@ pub fn steam_milliseconds(wait: f64) -> f64 {
 }
 
 /// Steam direction: normalize(target_center - steam_origin).
-pub fn steam_direction(target_origin: [f64; 3], target_bounds_min: [f64; 3], target_bounds_max: [f64; 3], steam_origin: [f64; 3]) -> [f64; 3] {
+pub fn steam_direction(
+    target_origin: [f64; 3],
+    target_bounds_min: [f64; 3],
+    target_bounds_max: [f64; 3],
+    steam_origin: [f64; 3],
+) -> [f64; 3] {
     let center = vscale(vadd(target_bounds_min, target_bounds_max), 0.5);
     let to = vadd(target_origin, center);
     vnorm(vsub(to, steam_origin))
@@ -837,7 +941,9 @@ pub fn steam_emit(
     wait: f64,
 ) -> SteamEmit {
     SteamEmit {
-        id: steam_emit_id(wait, steam_id).map(|v| v as i32).unwrap_or(-1),
+        id: steam_emit_id(wait, steam_id)
+            .map(|v| v as i32)
+            .unwrap_or(-1),
         origin,
         direction,
         count,
@@ -861,27 +967,45 @@ pub const KILLPLAYERS_MOD: i32 = 32;
 /// Killplayers blast type 0 (direct + 0 radius numbers in TS).
 pub const KILLPLAYERS_TYPE: i32 = 0;
 
-/// Anger loop guard: skip when monster health < 0 (`monster.use` gate).
+/// Anger loop guard (`g_rogue_newtarg.cpp:169`: skip dead monsters `health <= 0`).
 pub fn anger_allows(monster_health: f64) -> bool {
-    monster_health >= 0.0
+    monster_health > 0.0
 }
 
-/// Blacklight/orb spawn checks: deathmatch removes; else model/effects/frame.
-pub const BLACKLIGHT_MODEL: &str = "models/items/spawngro2/tris.md2";
+/// Blacklight/orb spawn checks (`g_rogue_newtarg.cpp:273-324`):
+/// both use `"models/items/spawngro3/tris.md2"` (blacklight: scale 6, skin 0, frame 0;
+/// orb: scale 8, skin 1, frame 2).
+pub const BLACKLIGHT_MODEL: &str = "models/items/spawngro3/tris.md2";
 /// Orb vs blacklight effects.
 pub fn orb_effects(is_orb: bool, effects: i32) -> i32 {
     if is_orb {
-        (effects | 0x10000000) as i32
+        effects | 0x10000000
     } else {
-        (effects | 0x80000000u32 as i32 | 0x4000000) as i32
+        effects | 0x80000000u32 as i32 | 0x4000000
     }
 }
-/// Orb vs blacklight frame (2 vs 1).
+/// Orb vs blacklight frame (`2` orb, `0` blacklight per `g_rogue_newtarg.cpp:281-324`).
 pub fn orb_frame(is_orb: bool) -> i32 {
     if is_orb {
         2
     } else {
+        0
+    }
+}
+/// Orb vs blacklight scale (`8.0` orb, `6.0` blacklight).
+pub fn orb_scale(is_orb: bool) -> f64 {
+    if is_orb {
+        8.0
+    } else {
+        6.0
+    }
+}
+/// Orb vs blacklight skin (`1` orb, `0` blacklight).
+pub fn orb_skin(is_orb: bool) -> i32 {
+    if is_orb {
         1
+    } else {
+        0
     }
 }
 /// Blacklight/orb deathmatch removal (`spawn`).
@@ -892,13 +1016,18 @@ pub fn orb_removed(deathmatch: bool) -> bool {
 /// Blacklight/orb think interval (`schedule 0.1`).
 pub const ORB_INTERVAL: f64 = 0.1;
 
-/// Random angles helper for blacklight/orb (host supplies 3 draws).
-pub fn orb_random_angles(r0: f64, r1: f64, r2: f64) -> [f64; 3] {
+/// Incremental angle step (`g_rogue_newtarg.cpp:275-277`: `angles[i] += frandom(10)`).
+pub fn orb_step_angles(angles: [f64; 3], r0: f64, r1: f64, r2: f64) -> [f64; 3] {
     [
-        (r0 * 360.0).floor(),
-        (r1 * 360.0).floor(),
-        (r2 * 360.0).floor(),
+        angles[0] + r0 * 10.0,
+        angles[1] + r1 * 10.0,
+        angles[2] + r2 * 10.0,
     ]
+}
+
+/// Random angles helper for blacklight/orb (delta `frandom(10)` per axis).
+pub fn orb_random_angles(r0: f64, r1: f64, r2: f64) -> [f64; 3] {
+    [r0 * 10.0, r1 * 10.0, r2 * 10.0]
 }
 
 /// Force-wall emit (`forceThink` event).
@@ -989,17 +1118,17 @@ pub fn repair_fx_health(health: f64) -> Option<f64> {
         None
     }
 }
-/// Repair sparks gate: health < 0 -> dead think, else sparks.
+/// Repair sparks gate (`g_xatrix_func.cpp:148`: stops sparks when `health <= 0`).
 pub fn repair_sparks_dead(health: f64) -> bool {
-    health < 0.0
+    health <= 0.0
 }
 /// Repair dead reschedule: `schedule 0.1 -> repairFx` when live.
 pub const REPAIR_DEAD_INTERVAL: f64 = 0.1;
 
-/// Ambience (`misc_amb4`): `world/amb4.wav` vol 2 + interval 2.7.
+/// Ambience (`misc_amb4`, `g_xatrix_misc.cpp:125`): `world/amb4.wav` vol 1 + interval 2.7.
 pub const AMBIENCE_SOUND: &str = "world/amb4.wav";
 pub const AMBIENCE_INTERVAL: f64 = 2.7;
-pub const AMBIENCE_VOLUME: f64 = 2.0;
+pub const AMBIENCE_VOLUME: f64 = 1.0;
 
 /// Viper missile (`misc_viper_missile`): damage default 250, model
 /// `models/objects/bomb/tris.md2`, bounds -8..8, muzzleflash 57,
@@ -1023,11 +1152,11 @@ pub fn missile_direction(origin: [f64; 3], target: [f64; 3]) -> [f64; 3] {
     vnorm(vsub(target, origin))
 }
 
-/// Nuke (`misc_nuke`): players 100k MOD 39 (normal radius 1), monsters
-/// removed.
+/// Nuke (`misc_nuke`, `g_xatrix_misc.cpp:138-143`): invokes `target_killplayers_use`
+/// (`MOD_TELEFRAG = 21` + `DAMAGE_NO_PROTECTION = 32` against all PVS-visible damageable entities).
 pub const NUKE_DAMAGE: f64 = 100000.0;
-pub const NUKE_MOD: i32 = 39;
-pub const NUKE_TYPE: i32 = 1;
+pub const NUKE_MOD: i32 = 21;
+pub const NUKE_TYPE: i32 = 0;
 
 /// Transport / crashviper models.
 pub const TRANSPORT_MODEL: &str = "models/objects/ship/tris.md2";
@@ -1278,7 +1407,10 @@ pub fn teleport_spawn(has_targetname: bool, spawnflags: i32, wait: f64) -> (Tele
     let delay = teleport_initial_delay(has_targetname, spawnflags);
     let wait = if wait == 0.0 { 0.2 } else { wait };
     (
-        TeleportSpawn { delay, has_use: has_targetname },
+        TeleportSpawn {
+            delay,
+            has_use: has_targetname,
+        },
         wait,
     )
 }
@@ -1320,6 +1452,8 @@ pub struct OrbSpawn {
     pub model: &'static str,
     pub effects: i32,
     pub frame: i32,
+    pub scale: f64,
+    pub skin: i32,
     pub removed: bool,
 }
 
@@ -1329,6 +1463,8 @@ pub fn orb_spawn(is_orb: bool, effects: i32, deathmatch: bool) -> OrbSpawn {
         model: BLACKLIGHT_MODEL,
         effects: orb_effects(is_orb, effects),
         frame: orb_frame(is_orb),
+        scale: orb_scale(is_orb),
+        skin: orb_skin(is_orb),
         removed: orb_removed(deathmatch),
     }
 }
@@ -1343,14 +1479,26 @@ pub struct LightSpawn {
 
 /// Build a rotating-light spawn plan.
 pub fn light_spawn(health_field: f64, speed: f64, spawnflags: i32, effects: i32) -> LightSpawn {
-    let health = if health_field == 0.0 { LIGHT_HEALTH_DEFAULT } else { health_field as i32 };
-    let speed = if speed == 0.0 { LIGHT_SPEED_DEFAULT } else { speed };
+    let health = if health_field == 0.0 {
+        LIGHT_HEALTH_DEFAULT
+    } else {
+        health_field as i32
+    };
+    let speed = if speed == 0.0 {
+        LIGHT_SPEED_DEFAULT
+    } else {
+        speed
+    };
     let effects = if (spawnflags & 1) != 0 {
         effects & !LIGHT_EFFECT_BIT
     } else {
         effects | LIGHT_EFFECT_BIT
     };
-    LightSpawn { health, speed, effects }
+    LightSpawn {
+        health,
+        speed,
+        effects,
+    }
 }
 
 /// Repair spawn plan (`func_object_repair` -> `object_repair`).
@@ -1363,7 +1511,11 @@ pub struct RepairSpawn {
 /// Build a repair spawn plan.
 pub fn repair_spawn(delay: f64) -> RepairSpawn {
     RepairSpawn {
-        delay: if delay == 0.0 { REPAIR_DELAY_DEFAULT } else { delay },
+        delay: if delay == 0.0 {
+            REPAIR_DELAY_DEFAULT
+        } else {
+            delay
+        },
         health: REPAIR_HEALTH,
     }
 }
@@ -1436,7 +1588,2179 @@ pub const CRUSH_MOD: i32 = 20;
 /// Crush obstacle instant kill damage (100000).
 pub const CRUSH_KILL_DAMAGE: f64 = 100000.0;
 
+// ---------------------------------------------------------------------------
+// Live execution layer: spawn/think/use/touch/die/blocked orchestration.
+// Port of the method bodies of `Q2RogueMovers` (`movers.ts`),
+// `Q2RogueEntities` (`rogue.ts`), `Q2XatrixEntities` (`xatrix.ts`)
+// and the `Q2MissionPackEntities` composition in `index.ts`, built on
+// top of the pure kernels above. Follows the `q2_base_entities_live`
+// live pattern: a `MissionPackEntitiesLiveHost` trait seam plus
+// per-source live structs and one aggregate `MissionPackEntitiesLive`
+// whose dispatch routes by callback name.
+// ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Host seam (`Q2GameServices` + `Q2MissionPackEntityHooks`).
+// ---------------------------------------------------------------------------
 
+/// Director/world seam for the missionpack live layer. Mirrors
+/// `Q2GameServices` (`move`/`solid`/`motion`/`show`/`schedule`/`cancel`/
+/// `remove`/`damage`/`sound`/`emit`/`useTargets`/`targets`/`create`/
+/// `link`/`unlink`) and the `Q2MissionPackEntityHooks` (`linear.moveTo`,
+/// `weapons.fireRocket`, `projectiles.spawnBadArea`,
+/// `movers.spawnTrain`, `teleportPlayer`, `targetAnger`, `emit`).
+/// All queries default to inert values and all mutations to no-ops so
+/// in-crate hosts compile; a real host overrides what it executes.
+///
+/// HOST REMAINDER (never faked here): world trace (`sight`, `kill_box`,
+/// `laser_think_step`), linear-motion integration behind `move_to`,
+/// `bad_area` spawning, train mover logic, monster `targetAnger` AI,
+/// rocket projectile creation, and player teleport mechanics. The host
+/// passes trace outcomes in as booleans and performs the effect.
+pub trait MissionPackEntitiesLiveHost {
+    /// Host clock (`host.now()`).
+    fn now(&self) -> f64 {
+        0.0
+    }
+    /// Host frame delta (`host.frameSeconds()`, laser reschedule).
+    fn frame_seconds(&self) -> f64 {
+        0.1
+    }
+    /// Host random (`host.random()`).
+    fn random(&mut self) -> f64 {
+        0.5
+    }
+    /// Entity is player (`host.isPlayer`).
+    fn is_player(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        false
+    }
+    /// Entity is monster (`host.isMonster`).
+    fn is_monster(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        false
+    }
+    /// Actor still live (`host.actors.isLive`).
+    fn is_live(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        true
+    }
+    /// Combat health (`host.combat.read(actor)?.health`).
+    fn health(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Combat `canTakeDamage` (`host.combat.read(actor)?.canTakeDamage`).
+    fn can_take_damage(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        false
+    }
+    /// Entity `maxHealth`.
+    fn max_health(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Body exists (`host.bodies.read(actor) !== null`).
+    fn has_body(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        true
+    }
+    /// Live entity exists (`game.entity(actor) !== null`).
+    fn has_entity(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        true
+    }
+    /// Combat entry exists (`host.combat.read(actor) !== null`).
+    fn has_combat(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        true
+    }
+    /// Body origin (`game.body(entity).origin`).
+    fn body_origin(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Body angles (`game.body(entity).angles`).
+    fn body_angles(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Body local bounds (`game.body(entity).bounds` min/max).
+    fn body_bounds(
+        &self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> ([f64; 3], [f64; 3]) {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    }
+    /// Entity classname (`entity.classname`).
+    fn classname(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> Option<String> {
+        None
+    }
+    /// Entity `spawnflags`.
+    fn spawnflags(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `flags`.
+    fn flags(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `damage`.
+    fn damage_field(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `style`.
+    fn style_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `count`.
+    fn count_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `timestamp`.
+    fn timestamp_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Entity `speed`.
+    fn speed_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Entity `accel`.
+    fn accel_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Entity `decel`.
+    fn decel_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Entity `wait`.
+    fn wait_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Entity `delay`.
+    fn delay_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> f64 {
+        0.0
+    }
+    /// Entity `target` (`entity.target` string).
+    fn target_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> String {
+        String::new()
+    }
+    /// Entity `targetname` (`entity.targetname` string).
+    fn targetname_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> String {
+        String::new()
+    }
+    /// Entity `killtarget` (`entity.killtarget` string).
+    fn killtarget_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> String {
+        String::new()
+    }
+    /// Entity `message` (`entity.message` string).
+    fn message_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> String {
+        String::new()
+    }
+    /// Entity `movedir`.
+    fn movedir_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Entity `pos1`.
+    fn pos1_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Entity `pos2`.
+    fn pos2_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Entity `enemy` link (`entity.enemy`).
+    fn enemy_of(
+        &self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> Option<crate::q2_monster_checkpoint::SavedActorId> {
+        None
+    }
+    /// Entity `owner` link (`entity.owner`, `bad_area` ownership).
+    fn owner_of(
+        &self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> Option<crate::q2_monster_checkpoint::SavedActorId> {
+        None
+    }
+    /// Entity `teamChain` link (`entity.teamChain`, secret chain).
+    fn team_chain_of(
+        &self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> Option<crate::q2_monster_checkpoint::SavedActorId> {
+        None
+    }
+    /// Entity `teamMaster` link (`entity.teamMaster`, secret master).
+    fn team_master_of(
+        &self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> Option<crate::q2_monster_checkpoint::SavedActorId> {
+        None
+    }
+    /// Solid type is `none` (`entity.solid === "none"`).
+    fn solid_is_none(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        false
+    }
+    /// Entity has a `use` callback (`entity.use !== null`, anger loop gate).
+    fn has_use(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        false
+    }
+    /// Entity `serverFlags`.
+    fn server_flags_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Spawn float field (`numberField(entity.spawn, key)`).
+    fn spawn_float(&self, _actor: crate::q2_monster_checkpoint::SavedActorId, _key: &str) -> f64 {
+        0.0
+    }
+    /// Spawn integer field (`integerField(entity.spawn, key)`).
+    fn spawn_int(&self, _actor: crate::q2_monster_checkpoint::SavedActorId, _key: &str) -> i32 {
+        0
+    }
+    /// Resolved targets (`game.targets(targetname)`; first entry wins).
+    fn targets(&self, _targetname: &str) -> Vec<crate::q2_monster_checkpoint::SavedActorId> {
+        Vec::new()
+    }
+    /// All live entity actors (`game.entities.values()` iteration).
+    fn all_actors(&self) -> Vec<crate::q2_monster_checkpoint::SavedActorId> {
+        Vec::new()
+    }
+    /// All player actors (`game.host.players()` iteration).
+    fn players(&self) -> Vec<crate::q2_monster_checkpoint::SavedActorId> {
+        Vec::new()
+    }
+    /// `plat2_trigger` whose touch is `Touch_Plat_Center2` and enemy is
+    /// the platform (`platUse` trigger search).
+    fn find_plat_trigger(
+        &self,
+        _platform: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> Option<crate::q2_monster_checkpoint::SavedActorId> {
+        None
+    }
+    /// Options edition is rerelease (`game.options.edition`).
+    fn edition_rerelease(&self) -> bool {
+        false
+    }
+    /// Options mode is deathmatch (`game.options.mode`).
+    fn deathmatch(&self) -> bool {
+        false
+    }
+    /// LOS check (`sight(game, from, target)`); host runs the trace.
+    fn sight(
+        &self,
+        _from: crate::q2_monster_checkpoint::SavedActorId,
+        _target: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> bool {
+        false
+    }
+    /// `killQ2Box(entity, game)`; host runs the trace loop.
+    fn kill_box(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        true
+    }
+    /// One-shot sound (`game.sound(entity, path, ...)`).
+    fn sound(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _path: &str) {}
+    /// Entity `sound` field (`entity.sound = loop path`).
+    fn set_sound(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _path: &str) {}
+    /// Loop-sound event (`host.emit({ kind: "sound", ..., loop })`).
+    fn emit_loop_sound(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _origin: [f64; 3],
+        _path: &str,
+        _start: bool,
+    ) {
+    }
+    /// Schedule a think (`game.schedule(entity, delay, think)`).
+    fn schedule(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _think: &str,
+        _delay: f64,
+    ) {
+    }
+    /// Cancel the pending think (`game.cancel(entity)`).
+    fn cancel(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Linear move (`hooks.movers.linear.moveTo(entity, game, dest, done)`).
+    fn move_to(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _dest: [f64; 3],
+        _done: &str,
+    ) {
+    }
+    /// Fire `use` targets (`game.useTargets(entity, activator)`).
+    fn use_targets(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _activator: Option<crate::q2_monster_checkpoint::SavedActorId>,
+    ) {
+    }
+    /// Remove an entity (`game.remove(entity)`).
+    fn remove(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Direct damage (`game.damage(target, inflictor, attacker, amount,
+    /// knockback, dir, point, normal, meansOfDeath, flags, weapon)`).
+    /// The directional/point/normal/knockback/weapon parts are host-kept;
+    /// `means` is `meansOfDeath`. Use `damage_flagged` when TS passes
+    /// damage flags.
+    fn damage(
+        &mut self,
+        _target: crate::q2_monster_checkpoint::SavedActorId,
+        _inflictor: crate::q2_monster_checkpoint::SavedActorId,
+        _attacker: crate::q2_monster_checkpoint::SavedActorId,
+        _amount: i32,
+        _means: i32,
+    ) {
+    }
+    /// Damage with flags (`game.damage(..., flags)`); defaults to plain.
+    fn damage_flagged(
+        &mut self,
+        target: crate::q2_monster_checkpoint::SavedActorId,
+        inflictor: crate::q2_monster_checkpoint::SavedActorId,
+        attacker: crate::q2_monster_checkpoint::SavedActorId,
+        amount: i32,
+        means: i32,
+        _flags: i32,
+    ) {
+        self.damage(target, inflictor, attacker, amount, means);
+    }
+    /// Create a trigger entity (`game.create(classname)`).
+    fn create_trigger(
+        &mut self,
+        _classname: &str,
+    ) -> Option<crate::q2_monster_checkpoint::SavedActorId> {
+        None
+    }
+    /// Solid type (`game.solid(entity, solid)`).
+    fn set_solid(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _solid: &str) {}
+    /// Motion kind (`game.motion(entity, kind)`).
+    fn set_motion(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _kind: &str) {}
+    /// Visibility (`entity.visible`).
+    fn set_visible(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _visible: bool) {}
+    /// Presentation refresh (`game.show(entity)`).
+    fn show(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Move origin (`game.move(entity, { origin })`).
+    fn set_origin(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _origin: [f64; 3],
+    ) {
+    }
+    /// Move velocity (`game.move(entity, { velocity })`).
+    fn set_velocity(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _velocity: [f64; 3],
+    ) {
+    }
+    /// Move angles (`game.move(entity, { angles })`).
+    fn set_angles(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _angles: [f64; 3],
+    ) {
+    }
+    /// Move bounds (`game.move(entity, { bounds })`).
+    fn set_bounds(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _min: [f64; 3],
+        _max: [f64; 3],
+    ) {
+    }
+    /// Entity `frame`.
+    fn set_frame(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _frame: i32) {}
+    /// Entity `effects`.
+    fn set_effects(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _effects: i32) {}
+    /// Entity `renderFlags`.
+    fn set_render_flags(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _flags: i32,
+    ) {
+    }
+    /// Entity `skin`.
+    fn set_skin(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _skin: i32) {}
+    /// Entity `model`.
+    fn set_model(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _model: &str) {}
+    /// Entity `classname` rewrite (`func_object_repair` -> `object_repair`).
+    fn set_classname(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _classname: &str,
+    ) {
+    }
+    /// Entity `spawnflags`.
+    fn set_spawnflags(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _flags: i32) {}
+    /// Entity `flags`.
+    fn set_flags(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _flags: i32) {}
+    /// Entity `style`.
+    fn set_style(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _style: i32) {}
+    /// Entity `count`.
+    fn set_count(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _count: i32) {}
+    /// Entity `timestamp`.
+    fn set_timestamp(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _ts: f64) {}
+    /// Entity `speed`.
+    fn set_speed(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _speed: f64) {}
+    /// Entity `accel`.
+    fn set_accel(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _accel: f64) {}
+    /// Entity `decel`.
+    fn set_decel(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _decel: f64) {}
+    /// Entity `wait`.
+    fn set_wait(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _wait: f64) {}
+    /// Entity `delay`.
+    fn set_delay(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _delay: f64) {}
+    /// Entity `damage`.
+    fn set_damage(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _damage: i32) {}
+    /// Entity `movedir`.
+    fn set_movedir(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _movedir: [f64; 3],
+    ) {
+    }
+    /// Entity `pos1`.
+    fn set_pos1(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _pos: [f64; 3]) {}
+    /// Entity `pos2`.
+    fn set_pos2(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _pos: [f64; 3]) {}
+    /// Entity `enemy` link.
+    fn set_enemy(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _enemy: Option<crate::q2_monster_checkpoint::SavedActorId>,
+    ) {
+    }
+    /// Entity `activator`.
+    fn set_activator(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _activator: Option<crate::q2_monster_checkpoint::SavedActorId>,
+    ) {
+    }
+    /// Entity `serverFlags`.
+    fn set_server_flags(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _flags: i32,
+    ) {
+    }
+    /// Combat health (`host.combat.setHealth`).
+    fn set_health(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _health: f64) {}
+    /// Combat `canTakeDamage` (`host.combat.setTraits`).
+    fn set_can_take_damage(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _can: bool,
+    ) {
+    }
+    /// Combat create (`host.combat.create` with plain-none armor).
+    fn create_combat(
+        &mut self,
+        actor: crate::q2_monster_checkpoint::SavedActorId,
+        health: f64,
+        can_take_damage: bool,
+    ) {
+        self.set_health(actor, health);
+        self.set_can_take_damage(actor, can_take_damage);
+    }
+    /// Entity `use` callback handle.
+    fn set_use(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _use: Option<&str>) {}
+    /// Entity `touch` callback handle.
+    fn set_touch(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _touch: Option<&str>,
+    ) {
+    }
+    /// Entity `die` callback handle.
+    fn set_die(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _die: Option<&str>) {}
+    /// Entity `blocked` callback handle.
+    fn set_blocked(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _blocked: Option<&str>,
+    ) {
+    }
+    /// Diagnostic log (`host.diagnostic`).
+    fn diagnostic(&mut self, _msg: String) {}
+    /// Unlink body (`host.bodies.unlink`).
+    fn unlink(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Relink body (`game.link`).
+    fn link(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Spawn a `bad_area` volume (`hooks.projectiles.spawnBadArea`).
+    fn spawn_bad_area(
+        &mut self,
+        _min: [f64; 3],
+        _max: [f64; 3],
+        _owner: crate::q2_monster_checkpoint::SavedActorId,
+    ) {
+    }
+    /// Remove `bad_area` volumes owned by the platform (`plat2_hit`).
+    fn remove_bad_areas(&mut self, _owner: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Train mover body (`hooks.movers.spawnTrain`).
+    fn spawn_train(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Player teleport hook (`hooks.teleportPlayer`).
+    fn teleport_player(
+        &mut self,
+        _player: crate::q2_monster_checkpoint::SavedActorId,
+        _origin: [f64; 3],
+        _angles: [f64; 3],
+    ) {
+    }
+    /// Monster anger hook (`hooks.targetAnger`).
+    fn target_anger(
+        &mut self,
+        _monster: crate::q2_monster_checkpoint::SavedActorId,
+        _target: crate::q2_monster_checkpoint::SavedActorId,
+    ) {
+    }
+    /// Viper rocket (`hooks.weapons.fireRocket`); `radius` is the
+    /// blast radius, `radius_damage` the inner damage.
+    fn fire_rocket(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _origin: [f64; 3],
+        _direction: [f64; 3],
+        _damage: i32,
+        _speed: f64,
+        _radius: f64,
+        _radius_damage: f64,
+    ) {
+    }
+    /// `explode` (`effect explosion1` + remove).
+    fn explode(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Generic effect (`host.emit({ kind: "effect", ... })`).
+    fn emit_effect(
+        &mut self,
+        _effect: &str,
+        _origin: [f64; 3],
+        _direction: [f64; 3],
+        _count: i32,
+        _color: i32,
+    ) {
+    }
+    /// Steam event (`hooks.emit({ kind: "steam", ... })`).
+    fn emit_steam(&mut self, _event: SteamEmit) {}
+    /// Force-wall event (`hooks.emit({ kind: "force-wall", ... })`).
+    fn emit_force_wall(&mut self, _event: ForceWallEmit) {}
+    /// Beam event (`host.emit({ kind: "beam", ... })`).
+    fn emit_beam(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _start: [f64; 3],
+        _end: [f64; 3],
+        _width: i32,
+        _color: i32,
+        _visible: bool,
+    ) {
+    }
+    /// Centerprint (`host.emit({ kind: "centerprint", ... })`).
+    fn emit_centerprint(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _text: &str,
+    ) {
+    }
+    /// Entity event (`host.emit({ kind: "entity-event", event })`).
+    fn emit_entity_event(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _event: i32,
+    ) {
+    }
+    /// Muzzleflash (`host.emit({ kind: "monster-muzzleflash", ... })`).
+    fn emit_muzzleflash(
+        &mut self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+        _flash: i32,
+        _origin: [f64; 3],
+        _direction: [f64; 3],
+    ) {
+    }
+    /// `q2TargetLaserThink` step for the MAL laser; host runs the trace
+    /// loop over the `q2_targets_live` pure kernels.
+    fn laser_think_step(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId) {}
+    /// Entity `maxHealth` field (`entity.maxHealth = ...`).
+    fn set_max_health(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _health: f64) {
+    }
+    /// Entity `visible` field (`entity.visible`).
+    fn visible_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> bool {
+        true
+    }
+    /// Entity `effects` word (`entity.effects`).
+    fn effects_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `renderFlags` (`entity.renderFlags`).
+    fn render_flags_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `frame` (`entity.frame`).
+    fn frame_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `skin` (`entity.skin`).
+    fn skin_of(&self, _actor: crate::q2_monster_checkpoint::SavedActorId) -> i32 {
+        0
+    }
+    /// Entity `activator` (`entity.activator`).
+    fn activator_of(
+        &self,
+        _actor: crate::q2_monster_checkpoint::SavedActorId,
+    ) -> Option<crate::q2_monster_checkpoint::SavedActorId> {
+        None
+    }
+    /// Set entity scale (`ent->s.scale`).
+    fn set_scale(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _scale: f64) {}
+    /// Set entity skin (`ent->s.skinnum`).
+    fn set_skin_num(&mut self, _actor: crate::q2_monster_checkpoint::SavedActorId, _skin: i32) {}
+}
 
+type SavedActorId = crate::q2_monster_checkpoint::SavedActorId;
 
+// ---------------------------------------------------------------------------
+// Rogue movers live (`movers.ts`, `Q2RogueMovers`).
+// ---------------------------------------------------------------------------
+
+/// Live rogue-mover state. Stateless (all state lives on the entity
+/// table via the host); kept as a struct for sibling-style dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RogueMoversLive;
+
+impl RogueMoversLive {
+    /// Empty live state.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// `sound(entity, game, start)`: flag-1024 mutes; one-shot
+    /// start/end sound, loop field, and loop event.
+    pub fn plat_sound(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+        start: bool,
+    ) {
+        if plat2_sound_muted(host.flags(actor)) {
+            return;
+        }
+        let (shot, loop_field) = plat2_sound_paths(start);
+        host.sound(actor, shot);
+        host.set_sound(actor, loop_field);
+        // The loop event always carries the mid path (TS `emit` literal).
+        host.emit_loop_sound(actor, host.body_origin(actor), "plats/pt1_mid.wav", start);
+    }
+
+    /// `platformState(entity)`: `func_plat2` endpoints + phase.
+    pub fn platform_state(
+        &mut self,
+        actor: SavedActorId,
+        host: &dyn MissionPackEntitiesLiveHost,
+    ) -> Option<Plat2PlatformState> {
+        let classname = host.classname(actor)?;
+        plat2_platform_state(
+            classname.as_str(),
+            host.pos1_of(actor),
+            host.pos2_of(actor),
+            host.style_of(actor),
+        )
+    }
+
+    /// `hit(entity, game, top)`: stop sound, style, return schedule,
+    /// timestamp, bad-area clear (bottom), and use-targets firing.
+    pub fn plat_hit(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+        top: bool,
+    ) {
+        self.plat_sound(actor, host, false);
+        let now = host.now();
+        let outcome = plat2_hit(
+            top,
+            host.count_of(actor),
+            host.spawnflags(actor),
+            now,
+            host.deathmatch(),
+        );
+        host.set_style(actor, outcome.style);
+        host.set_count(actor, outcome.count);
+        host.set_timestamp(actor, outcome.timestamp_delta);
+        if let (Some(delay), Some(think)) = (outcome.schedule_delay, outcome.return_think) {
+            host.schedule(actor, think, delay);
+        }
+        if outcome.clears_bad_area {
+            host.remove_bad_areas(actor);
+        }
+        host.use_targets(actor, Some(actor));
+    }
+
+    /// `plat2_go_up`: start sound, style 2, count|=2, bad-area spawn,
+    /// linear move to pos1 finishing `plat2_hit_top`.
+    pub fn plat_go_up(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        self.plat_sound(actor, host, true);
+        host.set_style(actor, 2);
+        host.set_count(actor, host.count_of(actor) | 2);
+        let (bounds_min, bounds_max) = host.body_bounds(actor);
+        let (area_min, area_max) = plat2_bad_area(bounds_min, bounds_max);
+        host.spawn_bad_area(area_min, area_max, actor);
+        host.move_to(actor, host.pos1_of(actor), "plat2_hit_top");
+    }
+
+    /// `plat2_go_down`: start sound, style 3, count|=2, linear move to
+    /// pos2 finishing `plat2_hit_bottom`.
+    pub fn plat_go_down(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        self.plat_sound(actor, host, true);
+        host.set_style(actor, 3);
+        host.set_count(actor, host.count_of(actor) | 2);
+        host.move_to(actor, host.pos2_of(actor), "plat2_hit_bottom");
+    }
+
+    /// `operate(trigger, actor)`: platform behind the trigger is driven
+    /// by the contact actor's height.
+    pub fn plat_operate(
+        &mut self,
+        trigger: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        let Some(platform) = host.enemy_of(trigger) else {
+            return;
+        };
+        if !host.has_entity(platform) || !host.has_body(other) {
+            return;
+        }
+        if plat2_operate_blocked(
+            host.count_of(platform),
+            host.timestamp_of(platform),
+            host.now(),
+        ) {
+            return;
+        }
+        let origin = host.body_origin(trigger);
+        let (bounds_min, bounds_max) = host.body_bounds(trigger);
+        let world_min = vadd(origin, bounds_min);
+        let world_max = vadd(origin, bounds_max);
+        let center_z = (world_min[2] + world_max[2]) / 2.0;
+        let style = host.style_of(platform);
+        let other_state = plat2_other_state(
+            style,
+            host.spawnflags(platform),
+            center_z,
+            world_max[2],
+            host.body_origin(other)[2],
+        );
+        let count = plat2_operate_count(style, other_state);
+        let pause = plat2_operate_pause(host.deathmatch(), style, other_state);
+        host.set_count(platform, count);
+        host.set_timestamp(platform, host.now());
+        host.schedule(platform, plat2_operate_next(style), pause);
+    }
+
+    /// `Touch_Plat_Center2`: living player/monster drives the platform.
+    pub fn plat_touch(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        if host.health(other) <= 0.0 || (!host.is_player(other) && !host.is_monster(other)) {
+            return;
+        }
+        self.plat_operate(actor, other, host);
+    }
+
+    /// `Use_Plat2`: activator drives the platform via its center trigger.
+    pub fn plat_use(
+        &mut self,
+        actor: SavedActorId,
+        activator: Option<SavedActorId>,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        let Some(activator) = activator else {
+            return;
+        };
+        if plat2_use_blocked(host.style_of(actor), host.timestamp_of(actor), host.now()) {
+            return;
+        }
+        if let Some(trigger) = host.find_plat_trigger(actor) {
+            self.plat_operate(trigger, activator, host);
+        }
+    }
+
+    /// `plat2_activate`: hand `use` to `Use_Plat2`, build the center
+    /// trigger, and start down.
+    pub fn plat_activate(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        host.set_use(actor, Some("Use_Plat2"));
+        self.plat_trigger(actor, host);
+        self.plat_go_down(actor, host);
+    }
+
+    /// `trigger(entity)`: create the invisible `plat2_trigger` volume.
+    pub fn plat_trigger(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        let (bounds_min, bounds_max) = host.body_bounds(actor);
+        let (trigger_min, trigger_max) = plat2_trigger_bounds(
+            bounds_min,
+            bounds_max,
+            host.pos1_of(actor),
+            host.pos2_of(actor),
+            host.spawn_float(actor, "lip"),
+            host.spawnflags(actor),
+        );
+        if let Some(trigger) = host.create_trigger("plat2_trigger") {
+            host.set_enemy(trigger, Some(actor));
+            host.set_touch(trigger, Some("Touch_Plat_Center2"));
+            host.set_visible(trigger, false);
+            host.set_bounds(trigger, trigger_min, trigger_max);
+            host.set_solid(trigger, "trigger");
+        }
+    }
+
+    /// `plat2_blocked`: crush obstruction; explode the non-person,
+    /// otherwise damage and reverse like the base plat crush.
+    pub fn plat_blocked(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        if !host.has_body(other) {
+            return;
+        }
+        let is_player = host.is_player(other);
+        let is_monster = host.is_monster(other);
+        if !is_player && !is_monster {
+            host.damage(other, actor, actor, CRUSH_KILL_DAMAGE as i32, CRUSH_MOD);
+            if host.has_entity(other) {
+                host.explode(other);
+            }
+            return;
+        }
+        let health = host.health(other);
+        let (bonus, damage) = plat2_blocked_damages(host.damage_field(actor), health);
+        if bonus != 0 {
+            host.damage(other, actor, actor, bonus, CRUSH_MOD);
+        }
+        host.damage(other, actor, actor, damage, CRUSH_MOD);
+        if plat2_blocked_decision(
+            is_player,
+            is_monster,
+            health,
+            plat2_phase(host.style_of(actor)),
+        ) == Plat2Blocked::Reverse
+        {
+            if host.style_of(actor) == 2 {
+                self.plat_go_down(actor, host);
+            } else if host.style_of(actor) == 3 {
+                self.plat_go_up(actor, host);
+            }
+        }
+    }
+
+    /// `spawnPlatform`: plat2 setup plus center trigger / bottom start.
+    pub fn plat_spawn(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.set_angles(actor, [0.0, 0.0, 0.0]);
+        host.set_solid(actor, "brush");
+        host.set_motion(actor, "push");
+        host.set_blocked(actor, Some("plat2_blocked"));
+        let origin = host.body_origin(actor);
+        let (bounds_min, bounds_max) = host.body_bounds(actor);
+        let plan = plat2_spawn(
+            origin,
+            bounds_min,
+            bounds_max,
+            host.spawn_float(actor, "lip"),
+            host.spawn_float(actor, "height"),
+            host.speed_of(actor),
+            host.accel_of(actor),
+            host.decel_of(actor),
+            host.damage_field(actor),
+            !host.targetname_of(actor).is_empty(),
+            host.edition_rerelease(),
+            host.spawnflags(actor),
+            host.deathmatch(),
+        );
+        host.set_speed(actor, plan.speed);
+        host.set_accel(actor, plan.accel);
+        host.set_decel(actor, plan.decel);
+        host.set_damage(actor, plan.damage);
+        host.set_pos1(actor, plan.top);
+        host.set_pos2(actor, plan.bottom);
+        host.set_style(actor, 0);
+        host.set_count(actor, 0);
+        if plan.uses_activate {
+            host.set_use(actor, Some("plat2_activate"));
+        } else {
+            host.set_use(actor, Some("Use_Plat2"));
+            self.plat_trigger(actor, host);
+            if plan.starts_bottom {
+                host.set_origin(actor, plan.bottom);
+                host.set_style(actor, 1);
+            }
+        }
+        host.show(actor);
+    }
+
+    /// `fd_secret_use`: slide every `teamChain` member to `pos1`.
+    pub fn secret_use(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        if (host.flags(actor) & 1024) != 0 {
+            return;
+        }
+        let mut member = Some(actor);
+        while let Some(cur) = member {
+            host.move_to(cur, host.pos1_of(cur), "fd_secret_move1");
+            member = match host.team_chain_of(cur) {
+                Some(next) if host.has_entity(next) => Some(next),
+                _ => None,
+            };
+        }
+    }
+
+    /// `fd_secret_killed`: restore health, make invulnerable, then use
+    /// (chasing `teamMaster` while muted and master is shootable).
+    pub fn secret_die(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let mut cur = actor;
+        loop {
+            host.set_health(cur, host.max_health(cur));
+            host.set_can_take_damage(cur, false);
+            if (host.flags(cur) & 1024) != 0 {
+                if let Some(master) = host.team_master_of(cur) {
+                    if host.has_entity(master) && host.can_take_damage(master) {
+                        cur = master;
+                        continue;
+                    }
+                }
+            }
+            self.secret_use(cur, host);
+            return;
+        }
+    }
+
+    /// `fd_secret_move3`: flag-1 doors stop after the first slide.
+    pub fn secret_move3(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        if let Some(next) = secret_next(SecretStep::Move3, host.spawnflags(actor)) {
+            host.schedule(actor, next, host.wait_of(actor));
+        }
+    }
+
+    /// `fd_secret_done`: re-arm the shootable die when anonymous or flag 16.
+    pub fn secret_done(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        if host.targetname_of(actor).is_empty() || (host.spawnflags(actor) & 16) != 0 {
+            host.set_health(actor, 1.0);
+            host.set_can_take_damage(actor, true);
+            host.set_die(actor, Some("fd_secret_killed"));
+        }
+    }
+
+    /// `secret_blocked`: crush damage unless muted.
+    pub fn secret_blocked(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        if secret_blocked_muted(host.flags(actor)) || !host.has_body(other) {
+            return;
+        }
+        host.damage(other, actor, actor, host.damage_field(actor), CRUSH_MOD);
+    }
+
+    /// `secret_touch`: living player gets the centerprint (rate-limited).
+    pub fn secret_touch(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        if !secret_touch_ready(
+            host.is_player(other),
+            host.health(other),
+            host.timestamp_of(actor),
+            host.now(),
+        ) {
+            return;
+        }
+        host.set_timestamp(actor, secret_touch_timestamp(host.now()));
+        let message = host.message_of(actor);
+        if !message.is_empty() {
+            host.emit_centerprint(other, &message);
+        }
+    }
+
+    /// `spawnSecret`: two-axis secret door with combat + chain wiring.
+    pub fn secret_spawn(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        let angles = host.body_angles(actor);
+        let yaw = angles[1];
+        host.set_angles(actor, [0.0, 0.0, 0.0]);
+        host.set_solid(actor, "brush");
+        host.set_motion(actor, "push");
+        if !secret_yaw_valid(yaw) {
+            host.diagnostic("Secret door not at 0,90,180,270!".to_string());
+            host.remove(actor);
+            return;
+        }
+        let origin = host.body_origin(actor);
+        let (bounds_min, bounds_max) = host.body_bounds(actor);
+        let plan = secret_spawn(
+            origin,
+            bounds_min,
+            bounds_max,
+            yaw,
+            host.spawnflags(actor),
+            host.damage_field(actor),
+            host.wait_of(actor),
+            !host.targetname_of(actor).is_empty(),
+        );
+        host.set_movedir(actor, plan.home);
+        host.set_pos1(actor, plan.pos1);
+        host.set_pos2(actor, plan.pos2);
+        host.set_damage(actor, plan.damage);
+        host.set_wait(actor, plan.wait);
+        host.set_speed(actor, plan.speed);
+        host.set_accel(actor, plan.accel);
+        host.set_decel(actor, plan.decel);
+        host.set_touch(actor, Some("secret_touch"));
+        host.set_blocked(actor, Some("secret_blocked"));
+        host.set_use(actor, Some("fd_secret_use"));
+        if plan.shootable {
+            host.set_max_health(actor, 1.0);
+            host.set_die(actor, Some("fd_secret_killed"));
+            host.create_combat(actor, 1.0, true);
+        }
+        host.show(actor);
+    }
+
+    /// `force_wall_think`: emit the wall beam while `wait == 0`.
+    pub fn force_think(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        if host.wait_of(actor) == 0.0 {
+            let event = force_wall_emit(
+                host.pos1_of(actor),
+                host.pos2_of(actor),
+                host.style_of(actor),
+            );
+            host.emit_force_wall(event);
+        }
+        host.schedule(actor, "force_wall_think", FORCE_WALL_INTERVAL);
+    }
+
+    /// `force_wall_use`: toggle `wait` 0/1 and brush/none solid.
+    pub fn force_use(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        match force_wall_next(host.wait_of(actor)) {
+            ForceWallNext::TurnOff => {
+                host.set_wait(actor, 1.0);
+                host.cancel(actor);
+                host.set_solid(actor, "none");
+            }
+            ForceWallNext::TurnOn => {
+                host.set_wait(actor, 0.0);
+                host.schedule(actor, "force_wall_think", FORCE_WALL_INTERVAL);
+                host.set_solid(actor, "brush");
+                host.kill_box(actor);
+                host.link(actor);
+            }
+        }
+    }
+
+    /// `spawnForceWall`: endpoints, color, on/off by flag 1.
+    pub fn force_spawn(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.set_solid(actor, "brush");
+        let origin = host.body_origin(actor);
+        let (bounds_min, bounds_max) = host.body_bounds(actor);
+        let plan = force_wall_spawn(
+            origin,
+            bounds_min,
+            bounds_max,
+            host.style_of(actor),
+            host.spawnflags(actor),
+        );
+        host.set_pos1(actor, plan.start);
+        host.set_pos2(actor, plan.end);
+        host.set_style(actor, plan.color);
+        host.set_wait(actor, 1.0);
+        host.set_use(actor, Some("force_wall_use"));
+        host.set_visible(actor, false);
+        host.set_motion(actor, "stationary");
+        if plan.on {
+            host.schedule(actor, "force_wall_think", FORCE_WALL_INTERVAL);
+        } else {
+            host.set_solid(actor, "none");
+        }
+        host.show(actor);
+    }
+
+    /// `Q2RogueMovers::spawn` dispatch over the live seam.
+    pub fn spawn(
+        &mut self,
+        actor: SavedActorId,
+        classname: &str,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match classname {
+            "func_plat2" => self.plat_spawn(actor, host),
+            "func_door_secret2" => self.secret_spawn(actor, host),
+            "func_force_wall" => self.force_spawn(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Think callback dispatch (`Q2RogueMovers::callbacks.think`).
+    pub fn dispatch_think(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "plat2_go_up" => self.plat_go_up(actor, host),
+            "plat2_go_down" => self.plat_go_down(actor, host),
+            "plat2_hit_top" => self.plat_hit(actor, host, true),
+            "plat2_hit_bottom" => self.plat_hit(actor, host, false),
+            "fd_secret_move1" => host.schedule(actor, "fd_secret_move2", 1.0),
+            "fd_secret_move2" => host.move_to(actor, host.pos2_of(actor), "fd_secret_move3"),
+            "fd_secret_move3" => self.secret_move3(actor, host),
+            "fd_secret_move4" => host.move_to(actor, host.pos1_of(actor), "fd_secret_move5"),
+            "fd_secret_move5" => host.schedule(actor, "fd_secret_move6", 1.0),
+            "fd_secret_move6" => host.move_to(actor, host.movedir_of(actor), "fd_secret_done"),
+            "fd_secret_done" => self.secret_done(actor, host),
+            "force_wall_think" => self.force_think(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Use callback dispatch (`Q2RogueMovers::callbacks.use`).
+    pub fn dispatch_use(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        activator: Option<SavedActorId>,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "Use_Plat2" => self.plat_use(actor, activator, host),
+            "plat2_activate" => self.plat_activate(actor, host),
+            "fd_secret_use" => self.secret_use(actor, host),
+            "force_wall_use" => self.force_use(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Touch callback dispatch (`Q2RogueMovers::callbacks.touch`).
+    pub fn dispatch_touch(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "Touch_Plat_Center2" => self.plat_touch(actor, other, host),
+            "secret_touch" => self.secret_touch(actor, other, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Die callback dispatch (`Q2RogueMovers::callbacks.die`).
+    pub fn dispatch_die(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "fd_secret_killed" => self.secret_die(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Blocked callback dispatch (`Q2RogueMovers::callbacks.blocked`).
+    pub fn dispatch_blocked(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "plat2_blocked" => self.plat_blocked(actor, other, host),
+            "secret_blocked" => self.secret_blocked(actor, other, host),
+            _ => return false,
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rogue entities live (`rogue.ts`, `Q2RogueEntities`).
+// ---------------------------------------------------------------------------
+
+/// Live rogue-entity state: the per-instance `steamId` counter plus
+/// stateless dispatch (also see `capture`/`restore`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RogueEntitiesLive {
+    /// `steamId` counter (`Q2RogueEntities::steamId`).
+    pub steam_id: u32,
+}
+
+impl RogueEntitiesLive {
+    /// Empty live state (steam 0).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `capture()`: steam id checkpoint.
+    pub fn capture(&self) -> Q2MissionpackLiveCheckpoint {
+        live_checkpoint_for(EntityPack::Rogue, self.steam_id)
+    }
+
+    /// `restore(state)`: write the steam id back.
+    pub fn restore(&mut self, checkpoint: &Q2MissionpackLiveCheckpoint) {
+        self.steam_id = live_checkpoint_restore(checkpoint, EntityPack::Rogue).steam_id;
+    }
+
+    /// `trigger_teleport_use`: toggle the teleport delay 0/1.
+    pub fn teleport_use(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        // The delay seam stores a float; the toggle kernel is int.
+        let delay = host.delay_of(actor) as i32;
+        host.set_delay(actor, teleport_delay_toggle(delay) as f64);
+    }
+
+    /// `trigger_teleport_touch`: fling the player to the destination.
+    pub fn teleport_touch(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        // The delay seam stores a float; the gate kernel is int.
+        if !teleport_touch_ready(host.is_player(other), host.delay_of(actor) as i32) {
+            return;
+        }
+        let Some(&destination) = host.targets(&host.target_of(actor)).first() else {
+            host.diagnostic("Teleport Destination not found!".to_string());
+            return;
+        };
+        if !host.has_entity(other) {
+            return;
+        }
+        host.emit_effect(
+            "q2:teleport_effect",
+            host.body_origin(other),
+            [0.0, 0.0, 0.0],
+            1,
+            0,
+        );
+        let dest_origin = host.body_origin(destination);
+        let dest_angles = host.body_angles(destination);
+        let origin = teleport_destination_origin(dest_origin);
+        host.unlink(other);
+        host.set_origin(other, origin);
+        host.set_velocity(other, [0.0, 0.0, 0.0]);
+        host.set_angles(other, [0.0, 0.0, 0.0]);
+        host.teleport_player(other, origin, dest_angles);
+        host.emit_entity_event(other, 6);
+        host.kill_box(other);
+        host.link(other);
+    }
+
+    /// `trigger_disguise_touch`: flag-4 players shed the 0x8000 disguise.
+    pub fn disguise_touch(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        if !host.is_player(other) {
+            return;
+        }
+        if !host.has_entity(other) {
+            return;
+        }
+        host.set_flags(
+            other,
+            disguise_flag(host.spawnflags(actor), host.flags(other)),
+        );
+    }
+
+    /// `trigger_disguise_use`: toggle solid trigger/none.
+    pub fn disguise_use(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        host.set_solid(actor, disguise_solid(host.solid_is_none(actor)));
+    }
+
+    /// `misc_nuke_core_use`: toggle visibility and refresh.
+    pub fn core_use(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.set_visible(actor, nuke_core_visible(host.visible_of(actor)));
+        host.show(actor);
+    }
+
+    /// `target_steam_start` (mirrors the `steamStart` think body,
+    /// which `spawn` calls directly when anonymous).
+    pub fn steam_start(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.set_use(actor, Some("use_target_steam"));
+        let target = host.target_of(actor);
+        if !target.is_empty() {
+            let enemy = host.targets(&target).first().copied();
+            host.set_enemy(actor, enemy);
+            if enemy.is_none() {
+                let classname = host.classname(actor).unwrap_or_default();
+                host.diagnostic(format!("{}: {} is a bad target", classname, target));
+            }
+        } else {
+            host.set_movedir(actor, live_movedir(host.body_angles(actor)));
+            host.set_angles(actor, [0.0, 0.0, 0.0]);
+        }
+        host.set_count(actor, steam_count(host.count_of(actor)));
+        host.set_speed(actor, steam_speed(host.speed_of(actor)));
+        host.set_style(actor, steam_style(host.spawn_int(actor, "sounds")));
+        host.set_wait(actor, steam_wait_ms(host.wait_of(actor)));
+        host.set_visible(actor, false);
+        host.show(actor);
+    }
+
+    /// `use_target_steam`: steam particle emission with id wraparound.
+    pub fn steam_use(
+        &mut self,
+        actor: SavedActorId,
+        other: Option<SavedActorId>,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        self.steam_id = steam_id_next(self.steam_id);
+        if host.wait_of(actor) == 0.0 {
+            let other_wait = other.map(|o| host.wait_of(o));
+            host.set_wait(actor, steam_wait_resolve(0.0, other_wait));
+        }
+        let wait = host.wait_of(actor);
+        let origin = host.body_origin(actor);
+        let direction = match host.enemy_of(actor) {
+            Some(enemy) if host.has_body(enemy) => {
+                let (target_bounds_min, target_bounds_max) = host.body_bounds(enemy);
+                let direction = steam_direction(
+                    host.body_origin(enemy),
+                    target_bounds_min,
+                    target_bounds_max,
+                    origin,
+                );
+                host.set_movedir(actor, direction);
+                direction
+            }
+            _ => host.movedir_of(actor),
+        };
+        let event = steam_emit(
+            self.steam_id,
+            origin,
+            direction,
+            host.count_of(actor),
+            host.style_of(actor),
+            host.speed_of(actor),
+            wait,
+        );
+        host.emit_steam(event);
+    }
+
+    /// `target_anger_use`: arm the killtarget and anger the monsters.
+    pub fn anger_use(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let killtarget = host.killtarget_of(actor);
+        let Some(&target) = host.targets(&killtarget).first() else {
+            return;
+        };
+        if host.target_of(actor).is_empty() {
+            return;
+        }
+        host.set_server_flags(target, anger_server_flags(host.server_flags_of(target)));
+        if !host.has_combat(target) {
+            host.create_combat(target, ANGER_HEALTH, false);
+        } else {
+            host.set_health(target, ANGER_HEALTH);
+        }
+        let monsters = host.targets(&host.target_of(actor));
+        for monster in monsters {
+            if monster == actor {
+                host.diagnostic("WARNING: entity used itself.".to_string());
+            } else if host.has_use(monster) {
+                if !anger_allows(host.health(monster)) {
+                    return;
+                }
+                host.target_anger(monster, target);
+            }
+            if !host.is_live(actor) {
+                host.diagnostic("entity was removed while using targets".to_string());
+                return;
+            }
+        }
+    }
+
+    /// `target_killplayers_use`: nuke players and any seen damageable.
+    pub fn killplayers_use(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        // Damage point (`body(origin)`) is host-kept by the damage seam.
+        for player in host.players() {
+            // TS: damage(player, self, self, 100000, 0, ..., 21, 32).
+            host.damage_flagged(
+                player,
+                actor,
+                actor,
+                KILLPLAYERS_DAMAGE as i32,
+                21,
+                KILLPLAYERS_MOD,
+            );
+        }
+        let actors = host.all_actors();
+        for target in actors {
+            if !host.has_combat(target) {
+                continue;
+            }
+            if host.health(target) < 1.0 || !host.can_take_damage(target) {
+                continue;
+            }
+            let health = host.health(target);
+            for player in host.players() {
+                if !host.has_entity(player) {
+                    continue;
+                }
+                if host.sight(player, target) {
+                    // TS: damage(target, self, self, health, 0, ..., 21, 32).
+                    host.damage_flagged(target, actor, actor, health as i32, 21, KILLPLAYERS_MOD);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Shared blacklight/orb incremental-angle step (`angles[i] += frandom(10)`).
+    pub fn orb_random_angles(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        let cur = host.body_angles(actor);
+        let r0 = host.random();
+        let r1 = host.random();
+        let r2 = host.random();
+        let angles = orb_step_angles(cur, r0, r1, r2);
+        host.set_angles(actor, angles);
+    }
+
+    /// `blacklight_think`: increment angles every `FRAME_TIME_MS` (`host.frame_seconds()`).
+    pub fn blacklight_think(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        self.orb_random_angles(actor, host);
+        host.schedule(actor, "blacklight_think", host.frame_seconds());
+    }
+
+    /// `orb_think`: increment angles + 0.1s reschedule.
+    pub fn orb_think(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        self.orb_random_angles(actor, host);
+        host.schedule(actor, "orb_think", ORB_INTERVAL);
+    }
+
+    /// `Q2RogueEntities::spawn` dispatch over the live seam.
+    pub fn spawn(
+        &mut self,
+        actor: SavedActorId,
+        classname: &str,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match classname {
+            "info_teleport_destination" => {}
+            "trigger_teleport" => {
+                let (plan, wait) = teleport_spawn(
+                    !host.targetname_of(actor).is_empty(),
+                    host.spawnflags(actor),
+                    host.wait_of(actor),
+                );
+                host.set_wait(actor, wait);
+                host.set_delay(actor, plan.delay as f64);
+                if plan.has_use {
+                    host.set_use(actor, Some("trigger_teleport_use"));
+                } else {
+                    host.set_use(actor, None);
+                }
+                host.set_touch(actor, Some("trigger_teleport_touch"));
+                host.set_movedir(actor, live_movedir(host.body_angles(actor)));
+                host.set_angles(actor, [0.0, 0.0, 0.0]);
+                host.set_solid(actor, "trigger");
+                host.set_motion(actor, "stationary");
+            }
+            "trigger_disguise" => {
+                host.set_touch(actor, Some("trigger_disguise_touch"));
+                host.set_use(actor, Some("trigger_disguise_use"));
+                host.set_visible(actor, false);
+                host.set_solid(actor, disguise_spawn_solid(host.spawnflags(actor)));
+                host.set_motion(actor, "stationary");
+                host.show(actor);
+            }
+            "target_steam" => {
+                if !host.target_of(actor).is_empty() {
+                    host.schedule(actor, "target_steam_start", 1.0);
+                } else {
+                    self.steam_start(actor, host);
+                }
+            }
+            "target_anger" => {
+                if host.target_of(actor).is_empty() || host.killtarget_of(actor).is_empty() {
+                    let missing = if host.target_of(actor).is_empty() {
+                        "target"
+                    } else {
+                        "killtarget"
+                    };
+                    host.diagnostic(format!("target_anger without {}!", missing));
+                    host.remove(actor);
+                } else {
+                    host.set_use(actor, Some("target_anger_use"));
+                    host.set_visible(actor, false);
+                    host.show(actor);
+                }
+            }
+            "target_killplayers" => {
+                host.set_use(actor, Some("target_killplayers_use"));
+                host.set_visible(actor, false);
+                host.show(actor);
+            }
+            "target_blacklight" | "target_orb" => {
+                let is_orb = classname == "target_orb";
+                let plan = orb_spawn(is_orb, host.effects_of(actor), host.deathmatch());
+                if plan.removed {
+                    host.remove(actor);
+                } else {
+                    host.set_model(actor, plan.model);
+                    host.set_effects(actor, plan.effects);
+                    host.set_frame(actor, plan.frame);
+                    host.set_scale(actor, plan.scale);
+                    host.set_skin_num(actor, plan.skin);
+                    host.set_bounds(actor, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+                    host.schedule(
+                        actor,
+                        if is_orb {
+                            "orb_think"
+                        } else {
+                            "blacklight_think"
+                        },
+                        if is_orb {
+                            ORB_INTERVAL
+                        } else {
+                            host.frame_seconds()
+                        },
+                    );
+                    host.show(actor);
+                }
+            }
+            "misc_nuke_core" => {
+                host.set_model(actor, NUKE_CORE_MODEL);
+                host.set_use(actor, Some("misc_nuke_core_use"));
+                host.show(actor);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Think callback dispatch (`Q2RogueEntities::callbacks.think`).
+    pub fn dispatch_think(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "target_steam_start" => self.steam_start(actor, host),
+            "blacklight_think" => self.blacklight_think(actor, host),
+            "orb_think" => self.orb_think(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Touch callback dispatch (`Q2RogueEntities::callbacks.touch`).
+    pub fn dispatch_touch(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "trigger_teleport_touch" => self.teleport_touch(actor, other, host),
+            "trigger_disguise_touch" => self.disguise_touch(actor, other, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Use callback dispatch (`Q2RogueEntities::callbacks.use`).
+    pub fn dispatch_use(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: Option<SavedActorId>,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "trigger_teleport_use" => self.teleport_use(actor, host),
+            "trigger_disguise_use" => self.disguise_use(actor, host),
+            "use_target_steam" => self.steam_use(actor, other, host),
+            "target_anger_use" => self.anger_use(actor, host),
+            "target_killplayers_use" => self.killplayers_use(actor, host),
+            "misc_nuke_core_use" => self.core_use(actor, host),
+            _ => return false,
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Xatrix entities live (`xatrix.ts`, `Q2XatrixEntities`).
+// ---------------------------------------------------------------------------
+
+/// `func_object_repair` bounds (`-8..8` xy, z 8..8).
+pub const REPAIR_BOUNDS_MIN: [f64; 3] = [-8.0, -8.0, 8.0];
+/// `func_object_repair` bounds max.
+pub const REPAIR_BOUNDS_MAX: [f64; 3] = [8.0, 8.0, 8.0];
+
+/// Live xatrix-entity state. Stateless (all state lives on the entity
+/// table via the host); kept as a struct for sibling-style dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XatrixEntitiesLive;
+
+impl XatrixEntitiesLive {
+    /// Empty live state.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// `sparks(entity, game, count)`: welding-sparks effect.
+    pub fn sparks(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+        count: i32,
+    ) {
+        let origin = host.body_origin(actor);
+        let color = sparks_color(host.random());
+        host.emit_effect("q2:welding_sparks", origin, [0.0, 0.0, 0.0], count, color);
+    }
+
+    /// `rotating_light_alarm`: sound + 1s reschedule, flag-1 cancels.
+    pub fn alarm(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        if alarm_cancelled(host.spawnflags(actor)) {
+            host.cancel(actor);
+            return;
+        }
+        host.sound(actor, ALARM_SOUND);
+        host.schedule(actor, "rotating_light_alarm", ALARM_INTERVAL);
+    }
+
+    /// `rotating_light_killed`: sparks, effect bit clear, free.
+    pub fn light_killed(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        self.sparks(actor, host, SPARKS_LIGHT_KILLED);
+        host.set_effects(actor, light_killed_effects(host.effects_of(actor)));
+        host.set_use(actor, None);
+        host.show(actor);
+        host.schedule(actor, crate::q2_callbacks::G_FREE_EDICT, 0.1);
+    }
+
+    /// `rotating_light_use`: toggle the light on/off.
+    pub fn light_use(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let next = light_use_next(host.spawnflags(actor), host.effects_of(actor));
+        host.set_spawnflags(actor, next.spawnflags);
+        host.set_effects(actor, next.effects);
+        if next.schedule_alarm {
+            host.schedule(actor, "rotating_light_alarm", 0.1);
+        }
+        host.show(actor);
+    }
+
+    /// `object_repair_fx`: +1 health while <=100, else sparks.
+    pub fn repair_fx(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let health = host.health(actor);
+        if let Some(next) = repair_fx_health(health) {
+            host.set_health(actor, next);
+        } else {
+            self.sparks(actor, host, SPARKS_REPAIR);
+        }
+        host.schedule(actor, "object_repair_fx", host.delay_of(actor));
+    }
+
+    /// `object_repair_dead`: fire targets, then continue in fx when live.
+    pub fn repair_dead(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.use_targets(actor, Some(actor));
+        if host.is_live(actor) {
+            host.schedule(actor, "object_repair_fx", REPAIR_DEAD_INTERVAL);
+        }
+    }
+
+    /// `object_repair_sparks`: sparks while alive, dead think below zero.
+    pub fn repair_sparks(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        if repair_sparks_dead(host.health(actor)) {
+            host.schedule(actor, "object_repair_dead", REPAIR_DEAD_INTERVAL);
+            return;
+        }
+        self.sparks(actor, host, SPARKS_REPAIR);
+        host.schedule(actor, "object_repair_sparks", host.delay_of(actor));
+    }
+
+    /// `amb4_think`: ambience loop + 2.7s reschedule.
+    pub fn ambience(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.sound(actor, AMBIENCE_SOUND);
+        host.schedule(actor, "amb4_think", AMBIENCE_INTERVAL);
+    }
+
+    /// `target_laser_think` step (shared base target laser, host trace).
+    pub fn laser_think(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.laser_think_step(actor);
+        host.schedule(actor, "target_laser_think", host.frame_seconds());
+    }
+
+    /// `misc_viper_missile_use`: fire a rocket at the named target.
+    pub fn missile_use(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let target_name = host.target_of(actor);
+        let Some(&target) = host.targets(&target_name).first() else {
+            host.diagnostic(format!("misc_viper_missile missing target {}", target_name));
+            return;
+        };
+        host.set_enemy(actor, Some(target));
+        let origin = host.body_origin(actor);
+        let direction = missile_direction(origin, host.body_origin(target));
+        let damage = host.damage_field(actor);
+        host.fire_rocket(
+            actor,
+            origin,
+            direction,
+            damage,
+            MISSILE_SPEED,
+            (damage + 20) as f64,
+            damage as f64,
+        );
+        host.emit_muzzleflash(actor, MISSILE_FLASH, origin, direction);
+        host.schedule(actor, crate::q2_callbacks::G_FREE_EDICT, 0.1);
+    }
+
+    /// `use_nuke` (`g_xatrix_misc.cpp:138-143`): invokes `target_killplayers_use`
+    /// (`MOD_TELEFRAG` + `DAMAGE_NO_PROTECTION` against all PVS-visible damageable entities).
+    pub fn nuke_use(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let mut rogue = RogueEntitiesLive::new();
+        rogue.killplayers_use(actor, host);
+        host.set_use(actor, None);
+    }
+
+    /// `mal_laser_think` (`g_xatrix_target.cpp:39-45`): visible 100ms firing pulse,
+    /// then schedules `mal_laser_think2` to hide for `wait` seconds.
+    pub fn mal_think(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let sf = host.server_flags_of(actor);
+        host.set_server_flags(actor, sf & !1);
+        host.set_visible(actor, true);
+        host.laser_think_step(actor);
+        host.schedule(actor, "mal_laser_think2", 0.1);
+    }
+
+    /// `mal_laser_think2` (`g_xatrix_target.cpp:31-37`): hidden (`SVF_NOCLIENT`) idle phase
+    /// for `wait` seconds, sets `SPAWNFLAG_LASER_ZAP`, then schedules `mal_laser_think`.
+    pub fn mal_think2(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        let sf = host.server_flags_of(actor);
+        host.set_server_flags(actor, sf | 1);
+        host.set_visible(actor, false);
+        host.set_spawnflags(actor, mal_track_flags(host.spawnflags(actor)));
+        host.schedule(actor, "mal_laser_think", host.wait_of(actor));
+    }
+
+    /// `malOn`: activate the MAL laser and start its cycle.
+    pub fn mal_on(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        // TS: `entity.activator ??= entity.actor.id`.
+        if host.activator_of(actor).is_none() {
+            host.set_activator(actor, Some(actor));
+        }
+        host.set_spawnflags(actor, mal_on_flags(host.spawnflags(actor)));
+        host.set_visible(actor, true);
+        host.show(actor);
+        host.schedule(
+            actor,
+            "mal_laser_think",
+            mal_on_period(host.wait_of(actor), host.delay_of(actor)),
+        );
+    }
+
+    /// `malOff`: deactivate the MAL laser with a zero-length beam.
+    pub fn mal_off(&mut self, actor: SavedActorId, host: &mut dyn MissionPackEntitiesLiveHost) {
+        host.set_spawnflags(actor, mal_off_flags(host.spawnflags(actor)));
+        host.set_visible(actor, false);
+        host.cancel(actor);
+        host.show(actor);
+        let origin = host.body_origin(actor);
+        host.emit_beam(
+            actor,
+            origin,
+            origin,
+            host.frame_of(actor),
+            host.skin_of(actor),
+            false,
+        );
+    }
+
+    /// `target_mal_laser_use`: toggle the laser by flag 1.
+    pub fn mal_use(
+        &mut self,
+        actor: SavedActorId,
+        activator: Option<SavedActorId>,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) {
+        host.set_activator(actor, activator);
+        match mal_use_next(host.spawnflags(actor)) {
+            MalNext::Off => self.mal_off(actor, host),
+            MalNext::On => self.mal_on(actor, host),
+        }
+    }
+
+    /// `Q2XatrixEntities::spawn` dispatch over the live seam.
+    pub fn spawn(
+        &mut self,
+        actor: SavedActorId,
+        classname: &str,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match classname {
+            "rotating_light" => {
+                let plan = light_spawn(
+                    host.spawn_float(actor, "health"),
+                    host.speed_of(actor),
+                    host.spawnflags(actor),
+                    host.effects_of(actor),
+                );
+                host.set_model(actor, LIGHT_MODEL);
+                host.set_speed(actor, plan.speed);
+                host.set_max_health(actor, plan.health as f64);
+                host.set_frame(actor, 0);
+                host.set_use(actor, Some("rotating_light_use"));
+                host.set_die(actor, Some("rotating_light_killed"));
+                host.set_effects(actor, plan.effects);
+                host.create_combat(actor, plan.health as f64, true);
+                host.set_solid(actor, "box");
+                host.set_motion(actor, "stop");
+                host.show(actor);
+            }
+            "func_object_repair" => {
+                host.set_classname(actor, REPAIR_CLASSNAME);
+                let plan = repair_spawn(host.delay_of(actor));
+                host.set_delay(actor, plan.delay);
+                // TS combat for repair: health 100, canTakeDamage false.
+                host.create_combat(actor, REPAIR_HEALTH, false);
+                host.set_bounds(actor, REPAIR_BOUNDS_MIN, REPAIR_BOUNDS_MAX);
+                host.set_solid(actor, "box");
+                host.set_motion(actor, "stationary");
+                host.schedule(actor, "object_repair_sparks", 1.0);
+            }
+            "misc_viper_missile" => {
+                let plan = missile_spawn(host.damage_field(actor));
+                host.set_damage(actor, plan.damage);
+                host.set_model(actor, plan.model);
+                host.set_visible(actor, false);
+                host.set_use(actor, Some("misc_viper_missile_use"));
+                host.set_bounds(actor, plan.bounds[0], plan.bounds[1]);
+                host.set_solid(actor, "none");
+                host.set_motion(actor, "stationary");
+                host.show(actor);
+            }
+            "misc_amb4" => {
+                host.schedule(actor, "amb4_think", 1.0);
+            }
+            "misc_nuke" => {
+                host.set_use(actor, Some("use_nuke"));
+            }
+            "misc_crashviper" | "misc_transport" => {
+                if host.target_of(actor).is_empty() {
+                    host.diagnostic(format!("{} without a target", classname));
+                    host.remove(actor);
+                } else {
+                    let transport = classname == "misc_transport";
+                    let angles = host.body_angles(actor);
+                    host.spawn_train(actor);
+                    host.set_blocked(actor, None);
+                    host.set_model(
+                        actor,
+                        if transport {
+                            TRANSPORT_MODEL
+                        } else {
+                            CRASHVIPER_MODEL
+                        },
+                    );
+                    host.set_angles(actor, angles);
+                    if transport {
+                        host.set_spawnflags(actor, host.spawnflags(actor) | 1);
+                    }
+                    host.show(actor);
+                }
+            }
+            "target_mal_laser" => {
+                let plan = mal_spawn(
+                    host.spawnflags(actor),
+                    host.damage_field(actor),
+                    host.delay_of(actor),
+                    host.wait_of(actor),
+                );
+                host.set_render_flags(actor, host.render_flags_of(actor) | plan.render_flags);
+                host.set_frame(actor, plan.frame);
+                host.set_skin(actor, plan.skin);
+                host.set_movedir(actor, live_movedir(host.body_angles(actor)));
+                host.set_delay(actor, plan.delay);
+                host.set_wait(actor, plan.wait);
+                host.set_damage(actor, plan.damage);
+                host.set_use(actor, Some("target_mal_laser_use"));
+                host.set_angles(actor, [0.0, 0.0, 0.0]);
+                host.set_bounds(actor, MAL_BOUNDS[0], MAL_BOUNDS[1]);
+                host.set_solid(actor, "none");
+                host.set_motion(actor, "stationary");
+                if (host.spawnflags(actor) & 1) != 0 {
+                    self.mal_on(actor, host);
+                } else {
+                    self.mal_off(actor, host);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Think callback dispatch (`Q2XatrixEntities::callbacks.think`).
+    pub fn dispatch_think(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "rotating_light_alarm" => self.alarm(actor, host),
+            "object_repair_sparks" => self.repair_sparks(actor, host),
+            "object_repair_dead" => self.repair_dead(actor, host),
+            "object_repair_fx" => self.repair_fx(actor, host),
+            "amb4_think" => self.ambience(actor, host),
+            "mal_laser_think" => self.mal_think(actor, host),
+            "mal_laser_think2" => self.mal_think2(actor, host),
+            "target_laser_think" => self.laser_think(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Die callback dispatch (`Q2XatrixEntities::callbacks.die`).
+    pub fn dispatch_die(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "rotating_light_killed" => self.light_killed(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Use callback dispatch (`Q2XatrixEntities::callbacks.use`).
+    pub fn dispatch_use(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        activator: Option<SavedActorId>,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match name {
+            "rotating_light_use" => self.light_use(actor, host),
+            "misc_viper_missile_use" => self.missile_use(actor, host),
+            "use_nuke" => self.nuke_use(actor, host),
+            "target_mal_laser_use" => self.mal_use(actor, activator, host),
+            _ => return false,
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate live composition (`index.ts`, `Q2MissionPackEntities`).
+// ---------------------------------------------------------------------------
+
+/// Aggregate live state: rogue movers + rogue entities + xatrix
+/// entities, mirroring the `Q2MissionPackEntities` composition
+/// (source then movers; xatrix is source-only).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissionPackEntitiesLive {
+    /// Rogue mover state (`Q2RogueMovers`, rogue pack only).
+    pub movers: RogueMoversLive,
+    /// Rogue entity state (`Q2RogueEntities`, rogue pack only).
+    pub rogue: RogueEntitiesLive,
+    /// Xatrix entity state (`Q2XatrixEntities`, xatrix pack only).
+    pub xatrix: XatrixEntitiesLive,
+}
+
+impl MissionPackEntitiesLive {
+    /// Empty aggregate live state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `Q2MissionPackEntities::spawn`: source first, then movers
+    /// (rogue only). Mirrors `source.spawn(...) || movers.spawn(...)`.
+    pub fn spawn(
+        &mut self,
+        actor: SavedActorId,
+        classname: &str,
+        pack: EntityPack,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match pack {
+            EntityPack::Xatrix => self.xatrix.spawn(actor, classname, host),
+            EntityPack::Rogue => {
+                if self.rogue.spawn(actor, classname, host) {
+                    return true;
+                }
+                self.movers.spawn(actor, classname, host)
+            }
+        }
+    }
+
+    /// `Q2MissionPackEntities::capture` (xatrix always captures steam 0).
+    pub fn capture(&self, pack: EntityPack) -> Q2MissionpackLiveCheckpoint {
+        match pack {
+            EntityPack::Rogue => self.rogue.capture(),
+            EntityPack::Xatrix => live_checkpoint_for(EntityPack::Xatrix, 0),
+        }
+    }
+
+    /// `Q2MissionPackEntities::restore`.
+    pub fn restore(&mut self, checkpoint: &Q2MissionpackLiveCheckpoint, pack: EntityPack) {
+        if pack == EntityPack::Rogue {
+            self.rogue.restore(checkpoint);
+        }
+    }
+
+    /// Think callback dispatch over the merged pack callbacks
+    /// (source then movers spread order). `G_FreeEdict` (the shared
+    /// `freeQ2Entity` remove) is registered by the entity services for
+    /// both packs (xatrix schedules it from light-kill/missile-use).
+    pub fn dispatch_think(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        pack: EntityPack,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        if name == crate::q2_callbacks::G_FREE_EDICT {
+            host.remove(actor);
+            return true;
+        }
+        match pack {
+            EntityPack::Xatrix => self.xatrix.dispatch_think(name, actor, host),
+            EntityPack::Rogue => {
+                if self.rogue.dispatch_think(name, actor, host) {
+                    return true;
+                }
+                self.movers.dispatch_think(name, actor, host)
+            }
+        }
+    }
+
+    /// Use callback dispatch over the merged pack callbacks.
+    pub fn dispatch_use(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: Option<SavedActorId>,
+        activator: Option<SavedActorId>,
+        pack: EntityPack,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match pack {
+            EntityPack::Xatrix => self.xatrix.dispatch_use(name, actor, activator, host),
+            EntityPack::Rogue => {
+                if self.rogue.dispatch_use(name, actor, other, host) {
+                    return true;
+                }
+                self.movers.dispatch_use(name, actor, activator, host)
+            }
+        }
+    }
+
+    /// Touch callback dispatch over the merged pack callbacks.
+    pub fn dispatch_touch(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        pack: EntityPack,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match pack {
+            EntityPack::Xatrix => false,
+            EntityPack::Rogue => {
+                if self.rogue.dispatch_touch(name, actor, other, host) {
+                    return true;
+                }
+                self.movers.dispatch_touch(name, actor, other, host)
+            }
+        }
+    }
+
+    /// Die callback dispatch over the merged pack callbacks.
+    pub fn dispatch_die(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        pack: EntityPack,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match pack {
+            EntityPack::Xatrix => self.xatrix.dispatch_die(name, actor, host),
+            EntityPack::Rogue => self.movers.dispatch_die(name, actor, host),
+        }
+    }
+
+    /// Blocked callback dispatch (rogue movers only).
+    pub fn dispatch_blocked(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        pack: EntityPack,
+        host: &mut dyn MissionPackEntitiesLiveHost,
+    ) -> bool {
+        match pack {
+            EntityPack::Xatrix => false,
+            EntityPack::Rogue => self.movers.dispatch_blocked(name, actor, other, host),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: TS-derived pins for registration, spawn/think/use/touch/die/blocked
+// behavior across `index.ts`, `movers.ts`, `rogue.ts` and `xatrix.ts`.
+// ---------------------------------------------------------------------------

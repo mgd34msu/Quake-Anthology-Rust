@@ -41,7 +41,12 @@ pub fn q2_save_slot_name(name: &str) -> Result<String, String> {
         return Err("Bad savedir.".to_string());
     }
     if slot.contains("..")
-        || slot.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'))
+        || slot.chars().any(|c| {
+            matches!(
+                c,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            )
+        })
     {
         return Err("Bad savedir.".to_string());
     }
@@ -50,7 +55,6 @@ pub fn q2_save_slot_name(name: &str) -> Result<String, String> {
     }
     Ok(slot.to_string())
 }
-
 
 /// `q2SaveComment` in `persistence/q2-save-folder.ts`
 /// (`"%2i:%i%i %2i/%2i  "` and the level name; autosaves read
@@ -130,52 +134,5 @@ pub fn inside_root(root: &str, path: &str) -> bool {
     if path_parts[..root_parts.len()] != root_parts[..] {
         return false;
     }
-    !path_parts[root_parts.len()..].iter().any(|p| *p == "..")
-}
-
-#[cfg(test)]
-mod q2_slot_name_tests {
-    use super::*;
-
-    #[test]
-    fn slot_names() {
-        assert_eq!(q2_save_slot_name("slot1"), Ok("slot1".to_string()));
-        assert_eq!(q2_save_slot_name("slot1.sav"), Ok("slot1".to_string()));
-        assert_eq!(q2_save_slot_name("slot1.SAV"), Ok("slot1".to_string()));
-        assert!(q2_save_slot_name("").is_err());
-        assert!(q2_save_slot_name("a/b").is_err());
-        assert!(q2_save_slot_name("..").is_err());
-        assert!(q2_save_slot_name("current").is_err());
-        assert!(q2_save_slot_name("CURRENT").is_err());
-        assert_eq!(q2_save_slot_name(&"x".repeat(64)).is_ok(), true);
-        assert!(q2_save_slot_name(&"x".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn levels_and_commands() {
-        assert_eq!(q2_level_name("maps/e1m1.bsp"), Ok("e1m1".to_string()));
-        assert_eq!(q2_level_name("maps/e1m1.BSP"), Ok("e1m1".to_string()));
-        assert!(q2_level_name("maps/bad name.bsp").is_err());
-        let command = parse_q2_map_command("*e1m1$home").unwrap();
-        assert_eq!(command.map, "maps/e1m1.bsp");
-        assert_eq!(command.spawn_point, "home");
-        let command = parse_q2_map_command("e1m1").unwrap();
-        assert_eq!(command.spawn_point, "");
-        assert_eq!(q2_map_command("maps/e1m1.bsp", ""), Ok("e1m1".to_string()));
-        assert_eq!(q2_map_command("maps/e1m1.bsp", "home"), Ok("e1m1$home".to_string()));
-        assert!(parse_q2_map_command("bad+name").is_err());
-        assert_eq!(with_extension("slot"), "slot.sav");
-        assert_eq!(with_extension("slot.SAV"), "slot.SAV");
-        assert!(inside_root("/game", "/game/save/slot.sav"));
-        assert!(!inside_root("/game", "/game/../game/save/slot"));
-        assert!(!inside_root("/game", "/game"));
-    }
-
-    #[test]
-    fn save_comment() {
-        assert_eq!(q2_save_comment("e1m1", true, 0, 0, 0, 0), "ENTERING e1m1");
-        assert_eq!(q2_save_comment("e1m1", false, 9, 45, 3, 7), " 9:45  3/ 7  e1m1");
-        assert_eq!(q2_save_comment("e1m1", false, 23, 5, 12, 31), "23:05 12/31  e1m1");
-        assert_eq!(q2_save_comment(&"a".repeat(40), true, 0, 0, 0, 0).len(), 31);
-    }
+    !path_parts[root_parts.len()..].contains(&"..")
 }

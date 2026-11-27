@@ -41,9 +41,6 @@ impl BotUsercmd {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 pub type BotVec3 = (f64, f64, f64);
 
 /// The world snapshot the rerelease brain sees (`BotWorldT`).

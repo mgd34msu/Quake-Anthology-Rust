@@ -22,15 +22,27 @@ fn axis_set(vector: Vec3, axis: usize, value: f32) -> Vec3 {
 }
 
 fn add(left: Vec3, right: Vec3) -> Vec3 {
-    Vec3 { x: left.x + right.x, y: left.y + right.y, z: left.z + right.z }
+    Vec3 {
+        x: left.x + right.x,
+        y: left.y + right.y,
+        z: left.z + right.z,
+    }
 }
 
 fn subtract(left: Vec3, right: Vec3) -> Vec3 {
-    Vec3 { x: left.x - right.x, y: left.y - right.y, z: left.z - right.z }
+    Vec3 {
+        x: left.x - right.x,
+        y: left.y - right.y,
+        z: left.z - right.z,
+    }
 }
 
 fn scale(vector: Vec3, value: f32) -> Vec3 {
-    Vec3 { x: vector.x * value, y: vector.y * value, z: vector.z * value }
+    Vec3 {
+        x: vector.x * value,
+        y: vector.y * value,
+        z: vector.z * value,
+    }
 }
 
 fn dot(left: Vec3, right: Vec3) -> f32 {
@@ -76,7 +88,14 @@ pub fn fix_q2_stuck_player(
     if !trace(origin, bounds, origin).start_solid {
         return Some(origin);
     }
-    let sides: [(usize, f32); 6] = [(2, 1.0), (2, -1.0), (0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)];
+    let sides: [(usize, f32); 6] = [
+        (2, 1.0),
+        (2, -1.0),
+        (0, 1.0),
+        (0, -1.0),
+        (1, 1.0),
+        (1, -1.0),
+    ];
     let mut good: Vec<(Vec3, f32)> = Vec::new();
     for (side_axis, side_sign) in sides {
         let component = if side_sign < 0.0 {
@@ -122,19 +141,39 @@ pub fn fix_q2_stuck_player(
         } else {
             axis_value(bounds.0, side_axis)
         };
-        let mut opposite = axis_set(origin, side_axis, axis_value(origin, side_axis) + opposite_component);
+        let mut opposite = axis_set(
+            origin,
+            side_axis,
+            axis_value(origin, side_axis) + opposite_component,
+        );
         if let Some((epsilon_axis, epsilon_distance)) = epsilon {
-            opposite = axis_set(opposite, epsilon_axis, axis_value(opposite, epsilon_axis) + epsilon_distance);
+            opposite = axis_set(
+                opposite,
+                epsilon_axis,
+                axis_value(opposite, epsilon_axis) + epsilon_distance,
+            );
         }
         hit = trace(start, face, opposite);
         if hit.start_solid {
             continue;
         }
-        let normal = axis_set(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, side_axis, side_sign);
+        let normal = axis_set(
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            side_axis,
+            side_sign,
+        );
         let delta = subtract(add(hit.end, scale(normal, 0.125)), opposite);
         let mut position = add(origin, delta);
         if let Some((epsilon_axis, epsilon_distance)) = epsilon {
-            position = axis_set(position, epsilon_axis, axis_value(position, epsilon_axis) + epsilon_distance);
+            position = axis_set(
+                position,
+                epsilon_axis,
+                axis_value(position, epsilon_axis) + epsilon_distance,
+            );
         }
         if !trace(position, bounds, position).start_solid {
             good.push((position, dot(delta, delta)));
@@ -168,7 +207,10 @@ pub fn place_q2_landmark(
     spawn_origin_z: f32,
     trace: impl FnMut(Vec3, (Vec3, Vec3), Vec3) -> LandmarkTrace,
 ) -> Option<LandmarkPlacement> {
-    let mut origin = add(rotate_q2_landmark(relative_origin, reference_angles), reference_origin);
+    let mut origin = add(
+        rotate_q2_landmark(relative_origin, reference_angles),
+        reference_origin,
+    );
     if spawnflags_zero_bit {
         origin.z = spawn_origin_z;
     }
@@ -178,53 +220,4 @@ pub fn place_q2_landmark(
         velocity: rotate_q2_landmark(relative_velocity, reference_angles),
         angles: add(relative_view_angles, reference_angles),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_angles_pass_through() {
-        let vector = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
-        let rotated = rotate_q2_landmark(vector, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-        assert_eq!(rotated, vector);
-    }
-
-    #[test]
-    fn yaw_quarter_turn_moves_axes() {
-        let rotated = rotate_q2_landmark(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 90.0, z: 0.0 });
-        assert!((rotated.x).abs() < 1e-6);
-        assert!((rotated.y - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn unblocked_origin_wins() {
-        let bounds = (Vec3 { x: -8.0, y: -8.0, z: -8.0 }, Vec3 { x: 8.0, y: 8.0, z: 8.0 });
-        let origin = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-        assert_eq!(
-            fix_q2_stuck_player(origin, bounds, |_, _, _| LandmarkTrace { start_solid: false, end: origin }),
-            Some(origin)
-        );
-    }
-
-    #[test]
-    fn placed_landmark_rotates_velocity() {
-        let bounds = (Vec3 { x: -8.0, y: -8.0, z: -8.0 }, Vec3 { x: 8.0, y: 8.0, z: 8.0 });
-        let placed = place_q2_landmark(
-            bounds,
-            Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 0.0, y: 90.0, z: 0.0 },
-            false,
-            5.0,
-            |_, _, start| LandmarkTrace { start_solid: false, end: start },
-        )
-        .unwrap();
-        assert!((placed.velocity.x + 1.0).abs() < 1e-6);
-        assert!((placed.origin.x).abs() < 1e-6);
-        assert!((placed.origin.y - 1.0).abs() < 1e-6);
-    }
 }

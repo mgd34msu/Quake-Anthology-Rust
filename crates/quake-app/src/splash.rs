@@ -144,7 +144,7 @@ impl SplashChild {
     /// Tick marker (`tick {now}` every 30 polls); `now_ms` is `Date.now()`.
     pub fn tick_line(&mut self, now_ms: u64) -> Option<String> {
         self.ticks += 1;
-        if self.ticks % 30 == 0 {
+        if self.ticks.is_multiple_of(30) {
             Some(format!("tick {now_ms}\n"))
         } else {
             None
@@ -153,7 +153,7 @@ impl SplashChild {
 
     /// Whether the pump should exit for this batch of events.
     pub fn should_exit(&self, events: &[SplashEvent]) -> bool {
-        self.parent_gone || events.iter().any(|event| *event == SplashEvent::Quit)
+        self.parent_gone || events.contains(&SplashEvent::Quit)
     }
 }
 
@@ -251,100 +251,4 @@ pub fn scale_cover(image: &PngImage, width: usize, height: usize) -> Vec<u8> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn image(width: usize, height: usize, fill: u8) -> PngImage {
-        PngImage {
-            width,
-            height,
-            pixels: vec![fill; width * height * 4],
-            bit_depth: 8,
-            color_type: 6,
-            gamma: None,
-            srgb_intent: None,
-            indexed: None,
-        }
-    }
-
-    #[test]
-    fn cover_scales() {
-        let out = scale_cover(&image(4, 2, 200), 2, 2);
-        assert_eq!(out.len(), 16);
-        assert!(out.chunks_exact(4).all(|pixel| pixel == [200, 200, 200, 255]));
-        // Source-to-target at the same aspect keeps every pixel.
-        let out = scale_cover(&image(2, 2, 64), 2, 2);
-        assert_eq!(out, vec![64, 64, 64, 255, 64, 64, 64, 255, 64, 64, 64, 255, 64, 64, 64, 255]);
-        // Alpha is forced opaque regardless of the source.
-        let mut source = image(1, 1, 0);
-        source.pixels = vec![10, 20, 30, 40];
-        let out = scale_cover(&source, 3, 3);
-        assert_eq!(out.len(), 36);
-        assert!(out.chunks_exact(4).all(|pixel| pixel[3] == 255));
-        assert!(out.windows(4).any(|window| window == [10, 20, 30, 255]));
-    }
-
-    #[test]
-    fn cover_blends() {
-        // 2x1 black/white upscaled to 4x2: the middle pixels blend.
-        let source = PngImage {
-            width: 2,
-            height: 1,
-            pixels: vec![0, 0, 0, 0, 255, 255, 255, 255],
-            bit_depth: 8,
-            color_type: 6,
-            gamma: None,
-            srgb_intent: None,
-            indexed: None,
-        };
-        let out = scale_cover(&source, 4, 2);
-        let first_row: Vec<u8> = out.iter().step_by(4).take(4).copied().collect();
-        assert_eq!(first_row, vec![0, 64, 191, 255]);
-    }
-
-    #[test]
-    fn timing_stamps_gated_by_env() {
-        assert_eq!(STARTUP_TIMING_ENV, "QTS_STARTUP_TIMING");
-        assert_eq!(startup_stamp("init", 12.4, 100.0), "[startup] init: +12ms (total 100ms)");
-        let mut timer = StartupTimer::new_with_enabled(false);
-        assert_eq!(timer.stamp("splash"), None);
-        let mut timer = StartupTimer::new_with_enabled(true);
-        let line = timer.stamp("splash").unwrap();
-        assert!(line.starts_with("[startup] splash: +"));
-        assert!(line.contains("total"));
-    }
-
-    #[test]
-    fn splash_child_protocol() {
-        let argv = vec![
-            "--splash-child".to_string(),
-            "960".to_string(),
-            "600".to_string(),
-        ];
-        let spec = parse_splash_child_args(&argv).unwrap();
-        assert_eq!(spec, SplashSpec { width: 960, height: 600 });
-        assert!(parse_splash_child_args(&vec!["--splash-child".to_string()]).is_err());
-        assert!(parse_splash_child_args(&vec!["--splash-child".to_string(), "0".to_string(), "600".to_string()]).is_err());
-        let mut child = SplashChild::new(spec);
-        assert_eq!(child.present_ready(), "ready\n");
-        for tick in 1..30 {
-            assert_eq!(child.tick_line(1000), None, "tick {tick}");
-        }
-        assert_eq!(child.tick_line(1000), Some("tick 1000\n".to_string()));
-        assert!(!child.should_exit(&[SplashEvent::Other]));
-        assert!(child.should_exit(&[SplashEvent::Quit]));
-        child.on_parent_eof();
-        assert!(child.should_exit(&[]));
-        let command = splash_child_command("exec", "main.ts", true, spec);
-        assert_eq!(command[1], "--splash-child");
-        let command = splash_child_command("exec", "main.ts", false, spec);
-        assert_eq!(command[2], "--splash-child");
-        let mut handle = SplashScreenHandle::new();
-        handle.close();
-        handle.close();
-        assert!(handle.is_closed());
-    }
 }

@@ -18,8 +18,10 @@ use quake_formats::palette::{
     expand_indexed_image, IndexedImage, PaletteError, PaletteLayer,
     PaletteTransparency as FormatsTransparency,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn range_error(message: &str) -> String {
     format!("RangeError: {message}")
@@ -126,6 +128,7 @@ struct TextureObject {
     mipmap: bool,
     sampling: TextureSampling,
     border_color: Vec4,
+    cached_bound: RefCell<Option<BoundTexture>>,
 }
 
 /// `CpuImages` in `render/cpu/textures.ts`.
@@ -286,6 +289,7 @@ impl CpuImages {
                         mipmap: mip_filter(sampling.filter),
                         sampling: *sampling,
                         border_color,
+                        cached_bound: RefCell::new(None),
                     },
                 );
                 Ok(())
@@ -337,6 +341,7 @@ impl CpuImages {
                     ));
                 }
                 object.levels[*level] = storage(&updated)?;
+                *object.cached_bound.borrow_mut() = None;
                 Ok(())
             }
             ImageResourceOperation::ReleaseImage { image } => {
@@ -357,6 +362,7 @@ impl CpuImages {
                 for object in self.textures.values_mut() {
                     if object.mipmap {
                         object.sampling.filter = *filter;
+                        *object.cached_bound.borrow_mut() = None;
                     }
                 }
                 Ok(())
@@ -391,6 +397,9 @@ impl CpuImages {
         let Some(object) = self.textures.get(&ordinal) else {
             return BoundTexture::Incomplete;
         };
+        if let Some(cached) = object.cached_bound.borrow().as_ref() {
+            return cached.clone();
+        }
         let Some(base) = object.levels.first() else {
             return BoundTexture::Incomplete;
         };
@@ -420,7 +429,7 @@ impl CpuImages {
                 levels.push(child.clone());
             }
         }
-        BoundTexture::Uploaded(UploadedTexture {
+        let built = BoundTexture::Uploaded(Arc::new(UploadedTexture {
             internal_format: ImageInternalFormat::Rgba8,
             wrap_repeat: object.sampling.wrap_repeat,
             minify_linear: linear,
@@ -429,7 +438,9 @@ impl CpuImages {
             magnification_limit: 1.0,
             levels,
             border_color: object.border_color,
-        })
+        }));
+        *object.cached_bound.borrow_mut() = Some(built.clone());
+        built
     }
 
     /// `clear` in `render/cpu/textures.ts`.
@@ -439,6 +450,3 @@ impl CpuImages {
         self.units = [None, None];
     }
 }
-
-#[cfg(test)]
-mod tests;

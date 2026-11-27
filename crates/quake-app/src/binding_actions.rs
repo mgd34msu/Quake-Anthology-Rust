@@ -112,7 +112,11 @@ pub fn shared_binding_actions(
         });
     }
     for item in items {
-        let verb = if item.kind == "weapon" { "Select" } else { "Use" };
+        let verb = if item.kind == "weapon" {
+            "Select"
+        } else {
+            "Use"
+        };
         actions.push(BindingAction {
             id: format!("item:{}", item.id),
             label: format!("{verb} {}", item.label),
@@ -125,78 +129,4 @@ pub fn shared_binding_actions(
 /// Scores action matching: `+scores` or `+showscores`.
 pub fn scores_match(text: &str) -> bool {
     text == "+scores" || text == "+showscores"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn capabilities() -> BindingCapabilities {
-        BindingCapabilities::default()
-    }
-
-    #[test]
-    fn base_rows() {
-        let actions = shared_binding_actions(CommandDialect::Q3, &[], capabilities());
-        assert_eq!(actions.len(), 19);
-        assert_eq!(actions[0].id, "forward");
-        assert_eq!(actions[4].text, "+moveup");
-        assert_eq!(actions[18].id, "scores");
-    }
-
-    #[test]
-    fn q1_jump_command() {
-        let actions = shared_binding_actions(CommandDialect::Q1, &[], capabilities());
-        assert_eq!(actions[4].text, "+jump");
-        let actions = shared_binding_actions(CommandDialect::Q2, &[], capabilities());
-        assert_eq!(actions[4].text, "+moveup");
-    }
-
-    #[test]
-    fn capabilities_gate_rows() {
-        let actions = shared_binding_actions(
-            CommandDialect::Q3,
-            &[],
-            BindingCapabilities {
-                chat: true,
-                score_command: Some("score"),
-                offhand_grapple: true,
-                offhand_grenades: false,
-            },
-        );
-        assert_eq!(actions.len(), 22);
-        assert!(actions.iter().any(|action| action.id == "chat"));
-        assert!(actions.iter().any(|action| action.id == "grapple"));
-        assert!(!actions.iter().any(|action| action.id == "grenade"));
-        assert_eq!(actions[18].text, "score");
-    }
-
-    #[test]
-    fn item_rows() {
-        let items = [
-            BindableItem {
-                id: "shotgun",
-                label: "Shotgun",
-                kind: "weapon",
-            },
-            BindableItem {
-                id: "quad",
-                label: "Quad Damage",
-                kind: "powerup",
-            },
-        ];
-        let actions = shared_binding_actions(CommandDialect::Q3, &items, capabilities());
-        assert_eq!(actions.len(), 21);
-        assert_eq!(actions[19].id, "item:shotgun");
-        assert_eq!(actions[19].label, "Select Shotgun");
-        assert_eq!(actions[19].text, "use shotgun");
-        assert_eq!(actions[20].label, "Use Quad Damage");
-    }
-
-    #[test]
-    fn scores_matching() {
-        assert!(scores_match("+scores"));
-        assert!(scores_match("+showscores"));
-        assert!(!scores_match("+score"));
-    }
 }

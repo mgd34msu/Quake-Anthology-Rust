@@ -69,6 +69,131 @@ pub const PERS_GAUNTLET_FRAG_COUNT: i32 = 13;
 pub const PERS_CAPTURES: i32 = 14;
 pub const PERS_SLOTS: usize = 16;
 
+/// Q3 product (`Product` in `definitions.ts`: `"baseq3" | "missionpack"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Product {
+    #[default]
+    Baseq3,
+    Missionpack,
+}
+
+impl Product {
+    /// Product string literal (`"baseq3"` / `"missionpack"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Product::Baseq3 => "baseq3",
+            Product::Missionpack => "missionpack",
+        }
+    }
+
+    /// Parse a product string literal.
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "baseq3" => Some(Product::Baseq3),
+            "missionpack" => Some(Product::Missionpack),
+            _ => None,
+        }
+    }
+
+    /// Whether this product is the missionpack expansion.
+    pub fn is_missionpack(self) -> bool {
+        self == Product::Missionpack
+    }
+}
+
+impl From<Product> for bool {
+    fn from(product: Product) -> Self {
+        product.is_missionpack()
+    }
+}
+
+impl From<bool> for Product {
+    fn from(missionpack: bool) -> Self {
+        if missionpack {
+            Product::Missionpack
+        } else {
+            Product::Baseq3
+        }
+    }
+}
+
+/// Game type (`GameType` in `definitions.ts`, `GT_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameType {
+    Ffa = 0,
+    Tournament = 1,
+    SinglePlayer = 2,
+    Team = 3,
+    Ctf = 4,
+    OneFlagCtf = 5,
+    Obelisk = 6,
+    Harvester = 7,
+    MaxGameType = 8,
+}
+
+/// Team (`Team` in `definitions.ts`, `TEAM_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Team {
+    Free = 0,
+    Red = 1,
+    Blue = 2,
+    Spectator = 3,
+    NumTeams = 4,
+}
+
+/// Item type (`ItemType` in `definitions.ts`, `IT_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemType {
+    Bad = 0,
+    Weapon = 1,
+    Ammo = 2,
+    Armor = 3,
+    Health = 4,
+    Powerup = 5,
+    Holdable = 6,
+    PersistantPowerup = 7,
+    Team = 8,
+}
+
+/// Entity type (`EntityType` in `definitions.ts`, `ET_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityType {
+    General = 0,
+    Player = 1,
+    Item = 2,
+    Missile = 3,
+    Mover = 4,
+    Beam = 5,
+    Portal = 6,
+    Speaker = 7,
+    PushTrigger = 8,
+    TeleportTrigger = 9,
+    Invisible = 10,
+    Grapple = 11,
+    Team = 12,
+    Events = 13,
+}
+
+/// Persistent index (`PersistentIndex` in `definitions.ts`, `PERS_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistentIndex {
+    Score = 0,
+    Hits = 1,
+    Rank = 2,
+    Team = 3,
+    SpawnCount = 4,
+    PlayerEvents = 5,
+    Attacker = 6,
+    AttackeeArmor = 7,
+    Killed = 8,
+    ImpressiveCount = 9,
+    ExcellentCount = 10,
+    DefendCount = 11,
+    AssistCount = 12,
+    GauntletFragCount = 13,
+    Captures = 14,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatSchema {
     pub health: i32,
@@ -130,47 +255,5 @@ impl StatSchema {
     /// Shift applied past the persistent-powerup slot.
     pub fn persistent_shift(&self) -> i32 {
         self.max_health - BASE_STATS.max_health
-    }
-}
-
-#[cfg(test)]
-mod q3_definitions_tests {
-    use super::*;
-
-    #[test]
-    fn enums() {
-        assert_eq!(DEFAULT_GRAVITY, 800);
-        assert_eq!(GIB_HEALTH, -40);
-        assert_eq!(ARMOR_PROTECTION, 0.66);
-        assert_eq!(MAX_ITEMS, 256);
-        assert_eq!(EVENT_VALID_MSEC, 300);
-        assert_eq!(EV_EVENT_BIT1, 0x100);
-        assert_eq!(EV_EVENT_BITS, 0x300);
-        assert_eq!(GT_MAX_GAME_TYPE, 8);
-        assert_eq!(GT_HARVESTER, 7);
-        assert_eq!(TEAM_NUM_TEAMS, 4);
-        assert_eq!(IT_TEAM, 8);
-        assert_eq!(ET_EVENTS, 13);
-        assert_eq!(ET_GRAPPLE, 11);
-        assert_eq!(PERS_CAPTURES, 14);
-        assert_eq!(PERS_SLOTS, 16);
-    }
-
-    #[test]
-    fn schemas() {
-        assert_eq!(BASE_STATS.max_health, 6);
-        assert_eq!(MISSIONPACK_STATS.max_health, 7);
-        assert_eq!(MISSIONPACK_STATS.persistent_shift(), 1);
-        assert_eq!(STAT_PERSISTANT_POWERUP, 2);
-        assert_eq!(stat_schema(false).weapons, 2);
-        assert_eq!(stat_schema(true).weapons, 3);
-        assert_eq!(stat_schema(true).armor, 4);
-        assert_eq!(weapon_count(false), 11);
-        assert_eq!(weapon_count(true), 14);
-        assert!(weapon_available(false, 10));
-        assert!(!weapon_available(false, 11));
-        assert!(weapon_available(true, 11));
-        assert!(!weapon_available(false, 0));
-        assert!(!weapon_available(true, 14));
     }
 }

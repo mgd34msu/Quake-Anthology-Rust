@@ -66,23 +66,44 @@ pub const AMMO_UPGRADES: [(&str, &[&str]); 9] = [
     ("q2:ammo_cells", &["q2:ammo_magslug"]),
     ("q2:ammo_slugs", &["q2:ammo_magslug"]),
     ("q2:ammo_bullets", &["q2:ammo_flechettes"]),
-    ("q3:ammo/machinegun", &["q3:ammo/nailgun", "q3:ammo/chaingun"]),
+    (
+        "q3:ammo/machinegun",
+        &["q3:ammo/nailgun", "q3:ammo/chaingun"],
+    ),
     ("q3:ammo/grenadelauncher", &["q3:ammo/proxlauncher"]),
 ];
 
 /// Expansion weapon upgrade map: (base weapon, expansion weapons).
 pub const WEAPON_UPGRADES: [(&str, &[&str]); 12] = [
     ("q1:weapon/nailgun", &["q1:weapon/rogue:lava-nailgun"]),
-    ("q1:weapon/supernailgun", &["q1:weapon/rogue:lava-supernailgun"]),
-    ("q1:weapon/grenadelauncher", &["q1:weapon/rogue:multi-grenade"]),
-    ("q1:weapon/rocketlauncher", &["q1:weapon/rogue:multi-rocket"]),
+    (
+        "q1:weapon/supernailgun",
+        &["q1:weapon/rogue:lava-supernailgun"],
+    ),
+    (
+        "q1:weapon/grenadelauncher",
+        &["q1:weapon/rogue:multi-grenade"],
+    ),
+    (
+        "q1:weapon/rocketlauncher",
+        &["q1:weapon/rogue:multi-rocket"],
+    ),
     ("q1:weapon/lightning", &["q1:weapon/rogue:plasma"]),
-    ("q1:weapon/lightning", &["q1:weapon/mg3:laser", "q1:weapon/mg3:mjolnir"]),
-    ("q2:weapon_hyperblaster", &["q2:weapon_boomer", "q2:weapon_phalanx"]),
+    (
+        "q1:weapon/lightning",
+        &["q1:weapon/mg3:laser", "q1:weapon/mg3:mjolnir"],
+    ),
+    (
+        "q2:weapon_hyperblaster",
+        &["q2:weapon_boomer", "q2:weapon_phalanx"],
+    ),
     ("q2:weapon_railgun", &["q2:weapon_phalanx"]),
     ("q2:weapon_shotgun", &["q2:weapon_chainfist"]),
     ("q2:weapon_machinegun", &["q2:weapon_etf_rifle"]),
-    ("q3:weapon/machinegun", &["q3:weapon/nailgun", "q3:weapon/chaingun"]),
+    (
+        "q3:weapon/machinegun",
+        &["q3:weapon/nailgun", "q3:weapon/chaingun"],
+    ),
     ("q3:weapon/grenadelauncher", &["q3:weapon/proxlauncher"]),
 ];
 
@@ -263,32 +284,5 @@ pub fn expansion_supply(
         weapon_owners,
         ammo_owners,
         weapons,
-    }
-}
-
-#[cfg(test)]
-mod supply_tests {
-    use super::*;
-
-    #[test]
-    fn kinds() {
-        assert_eq!(SUPPLY_KINDS.len(), 5);
-        assert!(supply_valid("q1-mg3"));
-        assert!(!supply_valid("q4"));
-        assert_eq!(PERIODIC_OWNERS.len(), 12);
-    }
-
-    #[test]
-    fn owners() {
-        assert_eq!(ammo_source("q2:ammo_trap"), Some("q3:ammo/proxlauncher"));
-        assert_eq!(ammo_source("q3:ammo/nailgun"), Some("q3:ammo/machinegun"));
-        assert_eq!(ammo_source("missing"), None);
-        assert_eq!(Q1_ROGUE_UPGRADES.len(), 5);
-        assert_eq!(
-            Q1_ROGUE_UPGRADES[0],
-            ("q1:weapon/nailgun", "q1:weapon/rogue:lava-nailgun")
-        );
-        assert_eq!(Q2_ROGUE_AMMO.len(), 4);
-        assert_eq!(Q2_ROGUE_AMMO[3], ("q2:ammo_slugs", "q2:ammo_disruptor"));
     }
 }

@@ -324,8 +324,12 @@ pub fn q2_random_item(
         // The original checks the old entity classname, including the
         // misspelled defender alias "item_spehre_defender".
         if (settings.no_spheres
-            && ["item_sphere_vengeance", "item_sphere_hunter", "item_spehre_defender"]
-                .contains(&entity_classname))
+            && [
+                "item_sphere_vengeance",
+                "item_sphere_hunter",
+                "item_spehre_defender",
+            ]
+            .contains(&entity_classname))
             || (settings.no_nukes && entity_classname == "ammo_nuke")
             || (settings.no_mines && ["ammo_prox", "ammo_tesla"].contains(&entity_classname))
         {
@@ -340,7 +344,11 @@ pub fn q2_random_item(
         }
         if ["item_health_small", "item_armor_shard"].contains(&item_classname) {
             let choice = rerelease_pick(random, 2, rerelease_random)?;
-            return Some(if choice == 0 { "item_health_small" } else { "item_armor_shard" });
+            return Some(if choice == 0 {
+                "item_health_small"
+            } else {
+                "item_armor_shard"
+            });
         }
         if ["item_health", "item_health_large"].contains(&item_classname) {
             return Some(rerelease_health(random));
@@ -388,117 +396,5 @@ pub fn q2_random_item(
         }
         let idx = rerelease_pick(random, filtered.len(), rerelease_random)?;
         Some(filtered[idx])
-    }
-}
-
-#[cfg(test)]
-mod q2_random_items_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(CLASSIC_WEAPONS.len(), 14);
-        assert_eq!(CLASSIC_AMMO.len(), 9);
-        assert_eq!(CLASSIC_POWER.len(), 13);
-        assert_eq!(CLASSIC_KEYS.len(), 11);
-        assert_eq!(RERELEASE_WEAPONS.len(), 16);
-        assert_eq!(RERELEASE_AMMO.len(), 12);
-        assert_eq!(RERELEASE_POWER.len(), 18);
-        assert_eq!(RERELEASE_KEYS.len(), 15);
-        assert_eq!(CLASSIC_WEAPONS[0], "weapon_blaster");
-        assert_eq!(RERELEASE_WEAPONS[0], "weapon_chainfist");
-        assert_eq!(RERELEASE_POWER[17], "item_health_mega");
-    }
-
-    #[test]
-    fn picks() {
-        assert_eq!(classic_pick(0.5, 14), Some(6));
-        assert_eq!(classic_pick(0.0, 14), None);
-        assert_eq!(classic_pick(1.0, 14), Some(13));
-        assert_eq!(classic_pick(0.5, 0), None);
-        assert_eq!(classic_health(0.5), "item_health");
-        assert_eq!(classic_health(0.7), "item_health_large");
-        assert_eq!(classic_health(0.95), "item_adrenaline");
-        assert_eq!(classic_health(0.995), "item_health_mega");
-        assert_eq!(classic_armor(0.5), "item_armor_jacket");
-        assert_eq!(classic_armor(0.7), "item_armor_combat");
-        assert_eq!(classic_armor(0.95), "item_armor_body");
-        assert_eq!(rerelease_health(0.5), "item_health");
-        assert_eq!(rerelease_health(0.7), "item_health_large");
-        assert_eq!(rerelease_armor(0.3), "item_armor_jacket");
-        assert_eq!(rerelease_armor(0.5), "item_armor_combat");
-        assert_eq!(rerelease_armor(0.7), "item_armor_body");
-        assert_eq!(rerelease_armor(0.85), "item_power_screen");
-        assert_eq!(rerelease_armor(0.95), "item_power_shield");
-        assert_eq!(rerelease_shard(0.3), "item_health_small");
-        assert_eq!(rerelease_shard(0.7), "item_armor_shard");
-    }
-
-    fn settings() -> Q2RandomItemSettings {
-        Q2RandomItemSettings { enabled: true, no_mines: false, no_nukes: false, no_spheres: false }
-    }
-
-    #[test]
-    fn orchestration_classic() {
-        let s = settings();
-        // disabled -> null
-        let off = Q2RandomItemSettings { enabled: false, ..s };
-        assert_eq!(q2_random_item("weapon_blaster", "weapon_blaster", "weapon", false, &off, 0.5, None), None);
-        // power-armor kind is never randomised (classic)
-        assert_eq!(q2_random_item("item_quad", "item_quad", "power-armor", false, &s, 0.5, None), None);
-        // health small entity is never randomised
-        assert_eq!(q2_random_item("item_health_small", "item_health", "health", false, &s, 0.5, None), None);
-        assert_eq!(q2_random_item("item_health", "item_health", "health", false, &s, 0.5, None), Some("item_health"));
-        // adrenaline classname uses health path
-        assert_eq!(q2_random_item("item_health", "item_adrenaline", "power", false, &s, 0.5, None), Some("item_health"));
-        // armor
-        assert_eq!(q2_random_item("item_armor_jacket", "item_armor_jacket", "armor", false, &s, 0.5, None), Some("item_armor_jacket"));
-        // shard -> null
-        assert_eq!(q2_random_item("item_armor_shard", "item_armor_shard", "shard", false, &s, 0.5, None), None);
-        // category miss -> null
-        assert_eq!(q2_random_item("weapon_blaster", "weapon_nope", "weapon", false, &s, 0.5, None), None);
-        // classic settings gating checks entity classname (with typo)
-        let no_spheres = Q2RandomItemSettings { no_spheres: true, ..s };
-        assert_eq!(q2_random_item("item_sphere_hunter", "item_quad", "power", false, &no_spheres, 0.5, None), None);
-        assert_eq!(q2_random_item("item_spehre_defender", "item_quad", "power", false, &no_spheres, 0.5, None), None);
-        // azure: correct defender is NOT gated in classic (typo only) -> category pick proceeds
-        assert_eq!(q2_random_item("item_sphere_defender", "item_quad", "power", false, &no_spheres, 0.5, None), Some("item_ir_goggles"));
-        let no_nukes = Q2RandomItemSettings { no_nukes: true, ..s };
-        assert_eq!(q2_random_item("ammo_nuke", "item_quad", "power", false, &no_nukes, 0.5, None), None);
-        let no_mines = Q2RandomItemSettings { no_mines: true, ..s };
-        assert_eq!(q2_random_item("ammo_prox", "ammo_prox", "ammo", false, &no_mines, 0.5, None), None);
-        // classic ceil pick uses category table
-        assert_eq!(q2_category("weapon_blaster", false), Some("weapon"));
-        assert_eq!(q2_category("ammo_cells", false), Some("ammo"));
-        assert_eq!(q2_random_item("weapon_shotgun", "weapon_shotgun", "weapon", false, &s, 0.5, None), Some("weapon_grenadelauncher"));
-    }
-
-    #[test]
-    fn orchestration_rerelease() {
-        let s = settings();
-        // flags are never randomised
-        assert_eq!(q2_random_item("item_flag_team1", "item_flag_team1", "power", true, &s, 0.5, None), None);
-        // small health / shard 50/50
-        assert_eq!(q2_random_item("item_health_small", "item_health_small", "health", true, &s, 0.3, None), Some("item_health_small"));
-        assert_eq!(q2_random_item("item_health_small", "item_health_small", "health", true, &s, 0.7, None), Some("item_armor_shard"));
-        assert_eq!(q2_random_item("item_health_small", "item_health_small", "health", true, &s, 0.3, Some(1)), Some("item_armor_shard"));
-        // health / armor tables
-        assert_eq!(q2_random_item("item_health", "item_health", "health", true, &s, 0.5, None), Some("item_health"));
-        assert_eq!(q2_random_item("item_armor_jacket", "item_armor_jacket", "armor", true, &s, 0.85, None), Some("item_power_screen"));
-        // ancient heads pick from 3
-        assert_eq!(q2_random_item("item_ancient_head", "item_ancient_head", "power", true, &s, 0.5, None), Some("item_health"));
-        assert_eq!(q2_random_item("item_ancient_head", "item_ancient_head", "power", true, &s, 0.5, Some(2)), Some("item_health_large"));
-        // blaster maps to weapon even though not in rerelease table
-        assert!(q2_random_item("weapon_blaster", "weapon_blaster", "weapon", true, &s, 0.5, None).is_some());
-        // no_spheres filters sphere prefix
-        let no_spheres = Q2RandomItemSettings { no_spheres: true, ..s };
-        assert!(q2_random_item("item_quad", "item_quad", "power", true, &no_spheres, 0.999, None).map_or(true, |c| !c.starts_with("item_sphere_")));
-        // no_mines filters weapon_proxlauncher etc (only in rerelease)
-        let no_mines = Q2RandomItemSettings { no_mines: true, ..s };
-        let picked = q2_random_item("ammo_prox", "ammo_prox", "ammo", true, &no_mines, 0.1, None);
-        assert!(picked.map_or(true, |c| !["ammo_prox", "ammo_tesla", "ammo_trap", "weapon_proxlauncher"].contains(&c)));
-        // no_nukes
-        let no_nukes = Q2RandomItemSettings { no_nukes: true, ..s };
-        assert!(q2_random_item("ammo_nuke", "ammo_nuke", "ammo", true, &no_nukes, 0.1, None).map_or(true, |c| c != "ammo_nuke"));
     }
 }

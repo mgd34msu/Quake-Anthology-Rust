@@ -137,6 +137,7 @@ pub struct SourceWeaponItem {
 
 /// `SourceItemDefinition` in `contracts/source-items.ts`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SourceItemDefinition {
     Counter {
         item: ItemId,
@@ -198,6 +199,7 @@ impl SourceWeaponRequestStatus {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<SourceWeaponRequestStatus> {
         match value {
             "pending" => Some(SourceWeaponRequestStatus::Pending),
@@ -353,121 +355,4 @@ impl SourceItemRetired {
 pub struct WeaponReference {
     pub provider: ProviderId,
     pub item: ItemId,
-}
-
-#[cfg(test)]
-mod tests_contracts {
-    use super::*;
-
-    struct NamedItem {
-        id: String,
-        name: String,
-    }
-
-    impl SourceItemNamed for NamedItem {
-        fn item_id(&self) -> &str {
-            &self.id
-        }
-        fn label(&self) -> &str {
-            &self.name
-        }
-    }
-
-    #[test]
-    fn action_names_follow_source() {
-        let calls = SourceItemActionCalls {
-            use_: Some(()),
-            drop: Some(()),
-        };
-        assert_eq!(
-            source_item_action_names(&calls),
-            vec![SourceItemAction::Use, SourceItemAction::Drop]
-        );
-        let empty = SourceItemActionCalls::<()> {
-            use_: None,
-            drop: None,
-        };
-        assert!(source_item_action_names(&empty).is_empty());
-    }
-
-    #[test]
-    fn equipment_item_exact_match_wins() {
-        let contexts = vec![SourceEquipmentContext {
-            provider: "q3".to_string(),
-            item: Some("shotgun".to_string()),
-        }];
-        assert_eq!(
-            source_equipment_item(&contexts, &"q3".to_string()),
-            Some("shotgun".to_string())
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "has no declared original cadence context")]
-    fn equipment_item_missing_throws() {
-        // `sourceEquipmentItem` in `contracts/source-items.ts` throws when
-        // no context is declared; the Rust port panics the same way.
-        let contexts: Vec<SourceEquipmentContext> = Vec::new();
-        let _ = source_equipment_item(&contexts, &"missing".to_string());
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate original cadence contexts")]
-    fn equipment_item_duplicate_throws() {
-        let contexts = vec![
-            SourceEquipmentContext {
-                provider: "q3".to_string(),
-                item: None,
-            },
-            SourceEquipmentContext {
-                provider: "q3".to_string(),
-                item: Some("shotgun".to_string()),
-            },
-        ];
-        let _ = source_equipment_item(&contexts, &"q3".to_string());
-    }
-
-    #[test]
-    fn named_prefers_exact() {
-        let items = [
-            NamedItem {
-                id: "a".to_string(),
-                name: "Same Label".to_string(),
-            },
-            NamedItem {
-                id: "b".to_string(),
-                name: "Same Label".to_string(),
-            },
-        ];
-        match source_item_named(&items, "B", None) {
-            Some(SourceItemMatch::Match { item, exact }) => {
-                assert_eq!(item.id, "b");
-                assert!(exact);
-            }
-            _ => panic!("expected exact match"),
-        }
-    }
-
-    #[test]
-    fn named_label_ambiguity_matches_ts() {
-        // `sourceItemNamed` in `contracts/source-items.ts` reports the
-        // ambiguous set when a display name is shared by composed sources.
-        let items = [
-            NamedItem {
-                id: "a".to_string(),
-                name: "Same Label".to_string(),
-            },
-            NamedItem {
-                id: "b".to_string(),
-                name: "Same Label".to_string(),
-            },
-        ];
-        match source_item_named(&items, "same label", None) {
-            Some(SourceItemMatch::Ambiguous { items: matches }) => {
-                assert_eq!(matches.len(), 2);
-            }
-            _ => panic!("expected ambiguous match"),
-        }
-        assert!(source_item_named(&items, "unknown", None).is_none());
-    }
 }

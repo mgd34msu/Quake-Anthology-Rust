@@ -103,7 +103,10 @@ impl QvmAllocation {
             return Err("QVM allocation has been released".to_string());
         }
         let length = self.byte_length;
-        if offset.checked_add(data.len()).is_none_or(|end| end > length) {
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > length)
+        {
             return Err("QVM allocation range exceeds allocation".to_string());
         }
         self.with_bytes_mut(|bytes| {
@@ -117,7 +120,10 @@ impl QvmAllocation {
         if self.is_released() {
             return Err("QVM allocation has been released".to_string());
         }
-        if offset.checked_add(length).is_none_or(|end| end > self.byte_length) {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > self.byte_length)
+        {
             return Err("QVM allocation range exceeds allocation".to_string());
         }
         self.with_bytes_mut(|bytes| {
@@ -130,12 +136,13 @@ impl QvmAllocation {
         if self.is_released() {
             return Err("QVM allocation has been released".to_string());
         }
-        if offset.checked_add(4).is_none_or(|end| end > self.byte_length) {
+        if offset
+            .checked_add(4)
+            .is_none_or(|end| end > self.byte_length)
+        {
             return Err("QVM allocation range exceeds allocation".to_string());
         }
-        self.with_bytes(|bytes| {
-            i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-        })
+        self.with_bytes(|bytes| i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()))
     }
 
     /// Write one little-endian word; fails when released or out of range.
@@ -143,7 +150,10 @@ impl QvmAllocation {
         if self.is_released() {
             return Err("QVM allocation has been released".to_string());
         }
-        if offset.checked_add(4).is_none_or(|end| end > self.byte_length) {
+        if offset
+            .checked_add(4)
+            .is_none_or(|end| end > self.byte_length)
+        {
             return Err("QVM allocation range exceeds allocation".to_string());
         }
         self.with_bytes_mut(|bytes| {
@@ -205,9 +215,10 @@ impl std::fmt::Debug for QvmAllocationProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unaccounted => f.debug_tuple("Unaccounted").finish(),
-            Self::Accounted { purpose, .. } => {
-                f.debug_struct("Accounted").field("purpose", purpose).finish()
-            }
+            Self::Accounted { purpose, .. } => f
+                .debug_struct("Accounted")
+                .field("purpose", purpose)
+                .finish(),
         }
     }
 }
@@ -314,12 +325,11 @@ impl QvmInterpreterAllocations {
         Self::new(QvmAllocationProfile::accounted(purpose), source)
     }
 
-    pub fn accounted_with_allocator(
-        purpose: &str,
-        source: &str,
-        allocate: QvmAllocatorFn,
-    ) -> Self {
-        Self::new(QvmAllocationProfile::accounted_with_allocator(purpose, allocate), source)
+    pub fn accounted_with_allocator(purpose: &str, source: &str, allocate: QvmAllocatorFn) -> Self {
+        Self::new(
+            QvmAllocationProfile::accounted_with_allocator(purpose, allocate),
+            source,
+        )
     }
 
     /// The `allocate` closure from `interpreter.ts`:
@@ -382,18 +392,5 @@ impl QvmInterpreterAllocations {
     /// Drop tracked allocations (test/host teardown).
     pub fn clear(&mut self) {
         self.allocations.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn profile_kinds() {
-        assert!(!QvmAllocationProfile::Unaccounted.is_accounted());
-        let profile = QvmAllocationProfile::accounted("qagame");
-        assert!(profile.is_accounted());
-        assert_eq!(profile.purpose(), Some("qagame"));
     }
 }

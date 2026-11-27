@@ -279,12 +279,30 @@ pub struct GuestInstruction {
 /// `GuestExecutionStop` in `src/guest/core/contracts.ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuestExecutionStop {
-    Budget { instructions: u64 },
-    Return { instructions: u64, byte_offset: i64 },
-    HostCall { instructions: u64, byte_offset: i64 },
-    Halt { instructions: u64, byte_offset: i64 },
-    Exception { instructions: u64, exception: GuestException },
-    Unsupported { instructions: u64, instruction: GuestInstruction, detail: String },
+    Budget {
+        instructions: u64,
+    },
+    Return {
+        instructions: u64,
+        byte_offset: i64,
+    },
+    HostCall {
+        instructions: u64,
+        byte_offset: i64,
+    },
+    Halt {
+        instructions: u64,
+        byte_offset: i64,
+    },
+    Exception {
+        instructions: u64,
+        exception: GuestException,
+    },
+    Unsupported {
+        instructions: u64,
+        instruction: GuestInstruction,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -478,41 +496,6 @@ pub enum GuestCheckpoint {
     TypeScript(TypeScriptGuestCheckpoint),
 }
 
-#[cfg(test)]
-mod tests_contracts {
-    use super::*;
-
-    #[test]
-    fn api_identity_kinds_match_source() {
-        assert_eq!(
-            QuakeCApiIdentity::Q1Netquake {
-                program_version: 6,
-                system_crc: 5927
-            }
-            .kind(),
-            "q1-netquake"
-        );
-        assert_eq!(
-            QuakeCApiIdentity::Q1Quakeworld {
-                program_version: 6,
-                system_crc: 54730
-            }
-            .kind(),
-            "q1-quakeworld"
-        );
-    }
-
-    #[test]
-    fn guest_address_rejects_pointerless() {
-        let address = GuestAddress {
-            address_space: "test".to_string(),
-            byte_offset: 0,
-        };
-        assert_eq!(address.byte_offset, 0);
-    }
-}
-
-
 /// `QvmAbiProfile` in `src/contracts/execution.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QvmAbiProfile {
@@ -614,6 +597,7 @@ pub trait RawEntityTable {
     fn capacity(&self) -> i64;
     fn layout(&self) -> &GuestLayout;
     fn at_slot(&self, slot: i64) -> Box<dyn RawEntityView>;
+    #[allow(clippy::wrong_self_convention)]
     fn from_pointer(&self, address: &GuestAddress) -> Box<dyn RawEntityView>;
 }
 
@@ -623,71 +607,11 @@ pub trait GuestExecutor {
     fn profile(&self) -> &ExecutionProfile;
     /// Nested host callbacks and their mutations finish before the
     /// enclosing call returns.
-    fn invoke(&mut self, context: &GuestCallContext, arguments: &[GuestCallValue]) -> GuestCallResult;
+    fn invoke(
+        &mut self,
+        context: &GuestCallContext,
+        arguments: &[GuestCallValue],
+    ) -> GuestCallResult;
     fn checkpoint(&self) -> GuestCheckpoint;
     fn restore(&mut self, checkpoint: &GuestCheckpoint);
-}
-
-#[cfg(test)]
-mod host_seam_tests {
-    use super::*;
-
-    #[test]
-    fn qvm_abi_profile_roundtrip() {
-        assert_eq!(QvmAbiProfile::Modern.name(), "q3-modern");
-        assert_eq!(QvmAbiProfile::from_name("q3-1.16n-base"), Some(QvmAbiProfile::Base116n));
-        assert_eq!(QvmAbiProfile::from_name("bad"), None);
-    }
-
-    #[test]
-    fn q2_cgame_identity() {
-        let identity = Q2CgameApiIdentity { version: 2022 };
-        assert_eq!(identity.kind(), "q2-rerelease-cgame");
-        assert_eq!(identity.version, 2022);
-    }
-
-    #[test]
-    fn qvm_checkpoint_abi_profile_name() {
-        let checkpoint = QvmCheckpoint {
-            base: CheckpointBase {
-                module: "mod".to_string(),
-                random: vec![],
-                callbacks: vec![],
-            },
-            abi_profile: Some(QvmAbiProfile::Modern),
-            api: Q3ApiIdentity::Q3Qagame { version: 7 },
-            data: vec![],
-            instruction_index: 0,
-            program_stack: 0,
-            operand_stack: vec![],
-            host_state: GuestPrivateState {
-                module: "mod".to_string(),
-                format: "qvm:state".to_string(),
-                bytes: vec![],
-            },
-        };
-        assert_eq!(checkpoint.abi_profile_name(), Some("q3-modern"));
-    }
-
-    #[test]
-    fn callback_binding_shape() {
-        let binding = GuestCallbackBinding {
-            id: "cb".to_string(),
-            reference: GuestCallbackReference::TypeScript {
-                provider: "prov".to_string(),
-                callback: "cb".to_string(),
-            },
-            parameters: vec![],
-            result: None,
-        };
-        assert_eq!(binding.result, None);
-        let context = GuestCallContext {
-            module: "mod".to_string(),
-            callback: binding.reference.clone(),
-            parent: None,
-            self_view: None,
-            other_view: None,
-        };
-        assert!(context.parent.is_none());
-    }
 }

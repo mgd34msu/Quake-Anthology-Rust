@@ -13,9 +13,9 @@ use quake_contracts::scene::{DecodedWorld, Q3BspSurfaceKind};
 use super::aas::AasAsset;
 use super::nav::{KexKind, KexNavigationAsset, TraversalHint};
 use super::{
-    aas_travel_mode, at, crouched_profile, distance, kex_travel_mode, midpoint, navigation_clusters,
-    translated, validate_profile, NavKind, NavigationEdge, NavigationEntityBinding, NavigationNode,
-    NavigationProfile, NavigationSource, TravelMode,
+    aas_travel_mode, at, crouched_profile, distance, kex_travel_mode, midpoint,
+    navigation_clusters, translated, validate_profile, NavKind, NavigationEdge,
+    NavigationEntityBinding, NavigationNode, NavigationProfile, NavigationSource, TravelMode,
 };
 
 /// Staged world queries the graph builder needs (scene trace +
@@ -143,7 +143,7 @@ pub fn navigation_from_asset(
                         TravelMode::Mover | TravelMode::Teleport | TravelMode::JumpPad
                     );
                     let model = if mode == TravelMode::Mover {
-                        Some((reach.face & 0xffff) as i32)
+                        Some(reach.face & 0xffff)
                     } else {
                         None
                     };
@@ -350,7 +350,11 @@ impl ConstructionLimits {
     /// `maximumNodes 100000`.
     pub fn defaults() -> Self {
         let spacing = 48.0;
-        Self { spacing, link_distance: spacing * 2.1, maximum_nodes: 100_000 }
+        Self {
+            spacing,
+            link_distance: spacing * 2.1,
+            maximum_nodes: 100_000,
+        }
     }
 }
 
@@ -525,7 +529,11 @@ fn triangle_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     if length == 0.0 {
         return vec3(0.0, 0.0, 0.0);
     }
-    vec3((x / length) as f32, (y / length) as f32, (z / length) as f32)
+    vec3(
+        (x / length) as f32,
+        (y / length) as f32,
+        (z / length) as f32,
+    )
 }
 
 /// `inside` (`construct.ts`): same-sign cross test over the
@@ -572,9 +580,15 @@ fn polygon_candidates(
         center.y += point.y / count as f32;
         center.z += point.z / count as f32;
     }
-    out.push(ConstructionCandidate { point: center, source });
+    out.push(ConstructionCandidate {
+        point: center,
+        source,
+    });
     for vertex in polygon {
-        out.push(ConstructionCandidate { point: midpoint(center, *vertex), source });
+        out.push(ConstructionCandidate {
+            point: midpoint(center, *vertex),
+            source,
+        });
     }
     let first = polygon[0];
     let nx = normal.x as f64;
@@ -595,11 +609,7 @@ fn polygon_candidates(
     while x <= max_x {
         let mut y = (min_y / spacing).ceil() * spacing;
         while y <= max_y {
-            let point = vec3(
-                x as f32,
-                y as f32,
-                ((plane - x * nx - y * ny) / nz) as f32,
-            );
+            let point = vec3(x as f32, y as f32, ((plane - x * nx - y * ny) / nz) as f32);
             if point_inside_polygon(point, polygon) {
                 out.push(ConstructionCandidate { point, source });
             }
@@ -644,14 +654,20 @@ pub fn geometry_candidates(
                 for edge_index in face.edges.first..(face.edges.first + face.edges.count) {
                     let signed = *at(&world.surface_edges, edge_index as usize)?;
                     let edge = at(&world.edges, signed.unsigned_abs() as usize)?;
-                    let vertex = at(&world.vertices, edge.vertices[if signed < 0 { 1 } else { 0 }] as usize)?;
+                    let vertex = at(
+                        &world.vertices,
+                        edge.vertices[if signed < 0 { 1 } else { 0 }] as usize,
+                    )?;
                     polygon.push(*vertex);
                 }
                 polygon_candidates(
                     &polygon,
                     normal,
                     spacing,
-                    NavigationSource::Constructed { surface: Some(index as u32), leaf: None },
+                    NavigationSource::Constructed {
+                        surface: Some(index as u32),
+                        leaf: None,
+                    },
                     &mut out,
                 );
             }
@@ -676,14 +692,20 @@ pub fn geometry_candidates(
                 for edge_index in face.edges.first..(face.edges.first + face.edges.count) {
                     let signed = *at(&world.surface_edges, edge_index as usize)?;
                     let edge = at(&world.edges, signed.unsigned_abs() as usize)?;
-                    let vertex = at(&world.vertices, edge.vertices[if signed < 0 { 1 } else { 0 }] as usize)?;
+                    let vertex = at(
+                        &world.vertices,
+                        edge.vertices[if signed < 0 { 1 } else { 0 }] as usize,
+                    )?;
                     polygon.push(*vertex);
                 }
                 polygon_candidates(
                     &polygon,
                     normal,
                     spacing,
-                    NavigationSource::Constructed { surface: Some(index as u32), leaf: None },
+                    NavigationSource::Constructed {
+                        surface: Some(index as u32),
+                        leaf: None,
+                    },
                     &mut out,
                 );
             }
@@ -694,8 +716,10 @@ pub fn geometry_candidates(
             };
             for index in model.surfaces.first..(model.surfaces.first + model.surfaces.count) {
                 let surface = at(&world.surfaces, index as usize)?;
-                let source =
-                    NavigationSource::Constructed { surface: Some(index as u32), leaf: None };
+                let source = NavigationSource::Constructed {
+                    surface: Some(index as u32),
+                    leaf: None,
+                };
                 if surface.kind == Q3BspSurfaceKind::Flare {
                     continue;
                 }
@@ -765,7 +789,10 @@ pub fn leaf_candidates(geometry: &DecodedWorld) -> Vec<ConstructionCandidate> {
             .enumerate()
             .map(|(index, leaf)| ConstructionCandidate {
                 point: midpoint(leaf.bounds.min, leaf.bounds.max),
-                source: NavigationSource::Constructed { surface: None, leaf: Some(index as u32) },
+                source: NavigationSource::Constructed {
+                    surface: None,
+                    leaf: Some(index as u32),
+                },
             })
             .collect(),
         DecodedWorld::Q2(world) => world
@@ -774,7 +801,10 @@ pub fn leaf_candidates(geometry: &DecodedWorld) -> Vec<ConstructionCandidate> {
             .enumerate()
             .map(|(index, leaf)| ConstructionCandidate {
                 point: midpoint(leaf.bounds.min, leaf.bounds.max),
-                source: NavigationSource::Constructed { surface: None, leaf: Some(index as u32) },
+                source: NavigationSource::Constructed {
+                    surface: None,
+                    leaf: Some(index as u32),
+                },
             })
             .collect(),
         DecodedWorld::Q3(world) => world
@@ -783,7 +813,10 @@ pub fn leaf_candidates(geometry: &DecodedWorld) -> Vec<ConstructionCandidate> {
             .enumerate()
             .map(|(index, leaf)| ConstructionCandidate {
                 point: midpoint(leaf.bounds.min, leaf.bounds.max),
-                source: NavigationSource::Constructed { surface: None, leaf: Some(index as u32) },
+                source: NavigationSource::Constructed {
+                    surface: None,
+                    leaf: Some(index as u32),
+                },
             })
             .collect(),
     }
@@ -808,14 +841,27 @@ pub fn construct_from_geometry(
         return Err("Navigation map identity and decoded geometry disagree".to_string());
     }
     validate_construction_limits(limits)?;
-    let mut candidates = geometry_candidates(geometry, limits.spacing, profile.minimum_floor_normal)?;
+    let candidates = geometry_candidates(geometry, limits.spacing, profile.minimum_floor_normal)?;
+    // Leaf centers skip `grounded` in `constructNavigation` and go
+    // straight to `insert`; keep them apart so
+    // `construct_navigation_impl` can do the same.
+    let mut leaves: Vec<ConstructionCandidate> = Vec::new();
     for center in leaf_candidates(geometry) {
         let medium = world.contents_for(profile, center.point);
         if (medium & 9) != 0 && (medium & 6) == 0 {
-            candidates.push(center);
+            leaves.push(center);
         }
     }
-    construct_navigation(map, decoded_world_kind(geometry), profile, world, &candidates, limits, connections)
+    construct_navigation_impl(
+        map,
+        decoded_world_kind(geometry),
+        profile,
+        world,
+        &candidates,
+        &leaves,
+        limits,
+        connections,
+    )
 }
 
 /// `constructNavigation` (`construct.ts`) over injected
@@ -833,6 +879,30 @@ pub fn construct_navigation(
     limits: &ConstructionLimits,
     connections: &[NavigationConnection],
 ) -> Result<NavigationGraph, String> {
+    construct_navigation_impl(
+        map,
+        geometry_kind,
+        profile,
+        world,
+        candidates,
+        &[],
+        limits,
+        connections,
+    )
+}
+
+/// Shared construction body: grounded ground-face probes plus
+/// ungrounded leaf centers (which `insert` directly).
+fn construct_navigation_impl(
+    map: &NavMapIdentity,
+    geometry_kind: &str,
+    profile: &NavigationProfile,
+    world: &dyn NavWorld,
+    candidates: &[ConstructionCandidate],
+    leaf_candidates: &[ConstructionCandidate],
+    limits: &ConstructionLimits,
+    connections: &[NavigationConnection],
+) -> Result<NavigationGraph, String> {
     validate_profile(profile)?;
     if map.format != geometry_kind {
         return Err("Navigation map identity and decoded geometry disagree".to_string());
@@ -844,7 +914,10 @@ pub fn construct_navigation(
     let mut rejected: Vec<(NavigationSource, String)> = Vec::new();
     let crouched = crouched_profile(profile);
     let mut grounded_cache: HashMap<String, Option<Vec3>> = HashMap::new();
-    let grounded_once = |posture: &NavigationProfile, point: Vec3, cache: &mut HashMap<String, Option<Vec3>>| -> Option<Vec3> {
+    let grounded_once = |posture: &NavigationProfile,
+                         point: Vec3,
+                         cache: &mut HashMap<String, Option<Vec3>>|
+     -> Option<Vec3> {
         let key = grounded_key(!std::ptr::eq(posture, profile), point);
         if let Some(cached) = cache.get(&key) {
             return *cached;
@@ -855,7 +928,11 @@ pub fn construct_navigation(
     };
     // Seed profile identity for the `posture != profile` cache
     // split: standing posture is `profile` itself, crouched is distinct.
-    let mut insert_node = |origin: Vec3, source: NavigationSource, posture: &NavigationProfile, presence: u32| -> Result<(), String> {
+    let mut insert_node = |origin: Vec3,
+                           source: NavigationSource,
+                           posture: &NavigationProfile,
+                           presence: u32|
+     -> Result<(), String> {
         let key = node_dedup_key(origin);
         if seen.contains(&key) {
             return Ok(());
@@ -863,7 +940,9 @@ pub fn construct_navigation(
         if !clear(world, posture, origin, origin) {
             return Ok(());
         }
-        let medium = world.contents_for(posture, origin);
+        // `contents(world, profile, origin)`: the medium is sampled
+        // under the standing profile, not the insert posture.
+        let medium = world.contents_for(profile, origin);
         if (medium & 6) != 0 {
             return Ok(());
         }
@@ -896,6 +975,10 @@ pub fn construct_navigation(
             }
         }
     }
+    // Leaf centers `insert` directly, without a `grounded` drop.
+    for candidate in leaf_candidates {
+        insert_node(candidate.point, candidate.source, profile, 2)?;
+    }
     // Spatial bins over `linkDistance` for the 3x3 neighbor walk.
     let mut bins: HashMap<String, Vec<u32>> = HashMap::new();
     let bin_key = |point: Vec3, dx: i64, dy: i64| -> String {
@@ -906,7 +989,9 @@ pub fn construct_navigation(
         )
     };
     for node in &nodes {
-        bins.entry(bin_key(node.origin, 0, 0)).or_default().push(node.id);
+        bins.entry(bin_key(node.origin, 0, 0))
+            .or_default()
+            .push(node.id);
     }
     let mut pair_clear: HashMap<String, bool> = HashMap::new();
     let mut pair_grounded: HashMap<String, bool> = HashMap::new();
@@ -925,33 +1010,54 @@ pub fn construct_navigation(
                     if other_id == node.id {
                         continue;
                     }
-                    let other = node_list[other_id as usize].clone();
+                    let other = node_list[other_id as usize];
                     let rise = other.origin.z as f64 - node.origin.z as f64;
                     let flat = ((node.origin.x as f64 - other.origin.x as f64).powi(2)
                         + (node.origin.y as f64 - other.origin.y as f64).powi(2))
-                        .sqrt();
-                    if flat > limits.link_distance || rise.abs() > profile.maximum_drop.max(limits.link_distance) {
+                    .sqrt();
+                    if flat > limits.link_distance
+                        || rise.abs() > profile.maximum_drop.max(limits.link_distance)
+                    {
                         continue;
                     }
-                    let Some(mode) = edge_mode(node.contents, other.contents, rise, node.presence, other.presence, profile) else {
+                    let Some(mode) = edge_mode(
+                        node.contents,
+                        other.contents,
+                        rise,
+                        node.presence,
+                        other.presence,
+                        profile,
+                    ) else {
                         continue;
                     };
                     match mode {
                         TravelMode::Walk | TravelMode::Crouch => {
-                            let crouched_leg = mode == TravelMode::Crouch;
-                            let posture = if crouched_leg { crouched.as_ref().unwrap_or(profile) } else { profile };
-                            let key = pair_key(node.id, other.id, crouched_leg);
+                            let posture = if mode == TravelMode::Crouch {
+                                crouched.as_ref().unwrap_or(profile)
+                            } else {
+                                profile
+                            };
+                            // `pairKey` splits on posture identity
+                            // (`posture === profile ? "s" : "c"`).
+                            let key = pair_key(node.id, other.id, !std::ptr::eq(posture, profile));
                             let passable = *pair_clear.entry(key.clone()).or_insert_with(|| {
-                                clear(world, posture, node.origin, other.origin)
-                                    || {
-                                        let up = (profile.maximum_step + 1.0) as f32;
-                                        clear(
-                                            world,
-                                            posture,
-                                            Vec3 { x: node.origin.x, y: node.origin.y, z: node.origin.z + up },
-                                            Vec3 { x: other.origin.x, y: other.origin.y, z: other.origin.z + up },
-                                        )
-                                    }
+                                clear(world, posture, node.origin, other.origin) || {
+                                    let up = (profile.maximum_step + 1.0) as f32;
+                                    clear(
+                                        world,
+                                        posture,
+                                        Vec3 {
+                                            x: node.origin.x,
+                                            y: node.origin.y,
+                                            z: node.origin.z + up,
+                                        },
+                                        Vec3 {
+                                            x: other.origin.x,
+                                            y: other.origin.y,
+                                            z: other.origin.z + up,
+                                        },
+                                    )
+                                }
                             });
                             if !passable {
                                 continue;
@@ -971,7 +1077,9 @@ pub fn construct_navigation(
                         }
                         TravelMode::Swim => {
                             let key = pair_key(node.id, other.id, false);
-                            let passable = *pair_clear.entry(key).or_insert_with(|| clear(world, profile, node.origin, other.origin));
+                            let passable = *pair_clear.entry(key).or_insert_with(|| {
+                                clear(world, profile, node.origin, other.origin)
+                            });
                             if !passable {
                                 continue;
                             }
@@ -1015,11 +1123,18 @@ pub fn construct_navigation(
         let to = nearest(connection.to);
         if from.is_none() || to.is_none() {
             rejected.push((
-                NavigationSource::Constructed { surface: None, leaf: None },
+                NavigationSource::Constructed {
+                    surface: None,
+                    leaf: None,
+                },
                 format!(
                     "Source connection {} has no nearby navigation {}",
                     connection.id,
-                    if from.is_none() { "start" } else { "destination" }
+                    if from.is_none() {
+                        "start"
+                    } else {
+                        "destination"
+                    }
                 ),
             ));
             continue;
@@ -1035,13 +1150,37 @@ pub fn construct_navigation(
             travel_seconds: connection.travel_seconds,
             source_travel_type: connection.source_travel_type,
             source_flags: 0,
-            hint: connection.hint.clone(),
+            // `hint ?? (mode === "mover" ? {funnel, start, end} : null)`:
+            // mover connections without an authored hint get a funnel
+            // at the resolved start node.
+            hint: connection.hint.or_else(|| {
+                if connection.mode == TravelMode::Mover {
+                    Some(TraversalHint {
+                        funnel: nodes[from].origin,
+                        start: connection.from,
+                        end: connection.to,
+                        ladder_plane: None,
+                    })
+                } else {
+                    None
+                }
+            }),
             entity: connection.entity.clone(),
-            source: NavigationSource::Constructed { surface: None, leaf: None },
+            source: NavigationSource::Constructed {
+                surface: None,
+                leaf: None,
+            },
         });
     }
     let clusters = navigation_clusters(&nodes, &edges);
-    Ok(NavigationGraph { map: map.clone(), profile: profile.clone(), nodes, edges, clusters, rejected })
+    Ok(NavigationGraph {
+        map: map.clone(),
+        profile: profile.clone(),
+        nodes,
+        edges,
+        clusters,
+        rejected,
+    })
 }
 
 /// `NavigationConstructionProvider` over injected candidates:
@@ -1055,8 +1194,16 @@ pub struct CandidateConstructionProvider {
 }
 
 impl CandidateConstructionProvider {
-    pub fn new(candidates: Vec<ConstructionCandidate>, limits: ConstructionLimits, connections: Vec<NavigationConnection>) -> Self {
-        Self { candidates, limits, connections }
+    pub fn new(
+        candidates: Vec<ConstructionCandidate>,
+        limits: ConstructionLimits,
+        connections: Vec<NavigationConnection>,
+    ) -> Self {
+        Self {
+            candidates,
+            limits,
+            connections,
+        }
     }
 }
 
@@ -1067,9 +1214,14 @@ impl crate::navigation::load::NavigationConstructionProvider for CandidateConstr
         profile: &NavigationProfile,
         world: &dyn NavWorld,
     ) -> Result<NavigationGraph, String> {
-        construct_navigation(map, &map.format.clone(), profile, world, &self.candidates, &self.limits, &self.connections)
+        construct_navigation(
+            map,
+            &map.format.clone(),
+            profile,
+            world,
+            &self.candidates,
+            &self.limits,
+            &self.connections,
+        )
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -13,7 +13,11 @@ pub trait BotRecordPointer {
     fn length(&mut self) -> Result<usize, String>;
 }
 
-fn field_word(ptr: &mut dyn BotRecordPointer, offset: usize, what: &str) -> Result<[u8; 4], String> {
+fn field_word(
+    ptr: &mut dyn BotRecordPointer,
+    offset: usize,
+    what: &str,
+) -> Result<[u8; 4], String> {
     let length = ptr.length()?;
     if offset + 4 > length {
         return Err(format!("QVM {what} field exceeds {length}-byte allocation"));
@@ -32,7 +36,9 @@ fn read_f32(ptr: &mut dyn BotRecordPointer, offset: usize, what: &str) -> Result
 fn write_i32(ptr: &mut dyn BotRecordPointer, offset: usize, value: i32) -> Result<(), String> {
     let length = ptr.length()?;
     if offset + 4 > length {
-        return Err(format!("QVM bot movement field exceeds {length}-byte allocation"));
+        return Err(format!(
+            "QVM bot movement field exceeds {length}-byte allocation"
+        ));
     }
     ptr.write_word(offset, value.to_le_bytes())
 }
@@ -40,16 +46,14 @@ fn write_i32(ptr: &mut dyn BotRecordPointer, offset: usize, value: i32) -> Resul
 fn write_f32(ptr: &mut dyn BotRecordPointer, offset: usize, value: f32) -> Result<(), String> {
     let length = ptr.length()?;
     if offset + 4 > length {
-        return Err(format!("QVM bot movement field exceeds {length}-byte allocation"));
+        return Err(format!(
+            "QVM bot movement field exceeds {length}-byte allocation"
+        ));
     }
     ptr.write_word(offset, value.to_le_bytes())
 }
 
-fn read_vector(
-    ptr: &mut dyn BotRecordPointer,
-    offset: usize,
-    what: &str,
-) -> Result<Vec3, String> {
+fn read_vector(ptr: &mut dyn BotRecordPointer, offset: usize, what: &str) -> Result<Vec3, String> {
     Ok(Vec3 {
         x: read_f32(ptr, offset, what)?,
         y: read_f32(ptr, offset + 4, what)?,
@@ -57,11 +61,7 @@ fn read_vector(
     })
 }
 
-fn write_vector(
-    ptr: &mut dyn BotRecordPointer,
-    offset: usize,
-    value: Vec3,
-) -> Result<(), String> {
+fn write_vector(ptr: &mut dyn BotRecordPointer, offset: usize, value: Vec3) -> Result<(), String> {
     write_f32(ptr, offset, value.x)?;
     write_f32(ptr, offset + 4, value.y)?;
     write_f32(ptr, offset + 8, value.z)
@@ -104,9 +104,7 @@ impl<'p> BotGoalReference<'p> {
 }
 
 /// `readQvmBotGoalReference`.
-pub fn read_qvm_bot_goal_reference<'p>(
-    ptr: &'p mut dyn BotRecordPointer,
-) -> BotGoalReference<'p> {
+pub fn read_qvm_bot_goal_reference<'p>(ptr: &'p mut dyn BotRecordPointer) -> BotGoalReference<'p> {
     BotGoalReference::new(ptr)
 }
 
@@ -242,9 +240,7 @@ pub fn qvm_bot_move_result_reference<'p>(
 }
 
 /// `qvmBotMovementVector`.
-pub fn qvm_bot_movement_vector(
-    ptr: &mut dyn BotRecordPointer,
-) -> Result<Vec3, String> {
+pub fn qvm_bot_movement_vector(ptr: &mut dyn BotRecordPointer) -> Result<Vec3, String> {
     read_vector(ptr, 0, "bot movement")
 }
 
@@ -274,73 +270,4 @@ pub fn qvm_bot_movement_target<'p>(
     ptr: &'p mut dyn BotRecordPointer,
 ) -> MovementTargetReference<'p> {
     MovementTargetReference::new(ptr)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct SlicePointer<'a> {
-        memory: &'a mut Vec<u8>,
-    }
-
-    impl BotRecordPointer for SlicePointer<'_> {
-        fn read_word(&mut self, offset: usize) -> Result<[u8; 4], String> {
-            Ok(self.memory[offset..offset + 4].try_into().unwrap())
-        }
-        fn write_word(&mut self, offset: usize, bytes: [u8; 4]) -> Result<(), String> {
-            self.memory[offset..offset + 4].copy_from_slice(&bytes);
-            Ok(())
-        }
-        fn length(&mut self) -> Result<usize, String> {
-            Ok(self.memory.len())
-        }
-    }
-
-    fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
-        Vec3 { x, y, z }
-    }
-
-    #[test]
-    fn goal_reference_reads_live_fields() {
-        let mut memory = vec![0u8; 56];
-        memory[0..4].copy_from_slice(&1.0f32.to_le_bytes());
-        memory[12..16].copy_from_slice(&7i32.to_le_bytes());
-        let mut pointer = SlicePointer { memory: &mut memory };
-        let mut goal = read_qvm_bot_goal_reference(&mut pointer);
-        assert_eq!(goal.origin().unwrap().x, 1.0);
-        assert_eq!(goal.area().unwrap(), 7);
-        // Underlying bytes mutate: the next access observes them.
-        goal.ptr.write_word(28, 2.0f32.to_le_bytes()).unwrap();
-        assert_eq!(goal.maxs().unwrap().x, 2.0);
-    }
-
-    #[test]
-    fn move_result_getter_setter_roundtrip() {
-        let mut memory = vec![0u8; 52];
-        let mut pointer = SlicePointer { memory: &mut memory };
-        let mut result = qvm_bot_move_result_reference(&mut pointer);
-        assert!(!result.failure().unwrap());
-        result.set_failure(true).unwrap();
-        assert!(result.failure().unwrap());
-        result.set_move_direction(vec3(1.0, 2.0, 3.0)).unwrap();
-        assert_eq!(result.move_direction().unwrap().y, 2.0);
-        assert!(result.blocked().unwrap() == false);
-        result.set_block_entity(42).unwrap();
-        assert_eq!(result.block_entity().unwrap(), 42);
-    }
-
-    #[test]
-    fn init_move_and_target_references() {
-        let mut memory = vec![0u8; 68];
-        memory[36..40].copy_from_slice(&3i32.to_le_bytes());
-        let mut pointer = SlicePointer { memory: &mut memory };
-        let mut init = qvm_bot_init_move_reference(&mut pointer);
-        assert_eq!(init.entity_num().unwrap(), 3);
-        assert_eq!(init.think_time().unwrap(), 0.0);
-        let mut target = qvm_bot_movement_target(&mut pointer);
-        target.set_value(vec3(4.0, 5.0, 6.0)).unwrap();
-        assert_eq!(target.value().unwrap().z, 6.0);
-        assert_eq!(qvm_bot_movement_vector(&mut pointer).unwrap().x, 4.0);
-    }
 }

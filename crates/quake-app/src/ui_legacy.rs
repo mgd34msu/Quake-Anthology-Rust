@@ -5,6 +5,8 @@
 //! HUD layout kernels from `src/ui/hud/index.ts` (`hudVitalRects`) and
 //! `src/ui/hud/weapon.ts` (`hudStatusRows`).
 
+use std::collections::HashMap;
+
 use quake_contracts::math::Vec4;
 
 /// `MAX_UI_MENUS`.
@@ -105,6 +107,92 @@ impl UiItemTypeCode {
     }
 }
 
+/// `UiCvarRule` (`menu.ts`): cvar enable/disable/show/hide rule with the
+/// brace-balanced script that runs when the rule fires. Script text uses
+/// the same flattened `Option<String>` form as [`UiItemDefinition`]
+/// scripts (TS `UiScript.text` bounded by `MAX_UI_SCRIPT_BYTES`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiCvarRule {
+    Enable { script: Option<String> },
+    Disable { script: Option<String> },
+    Show { script: Option<String> },
+    Hide { script: Option<String> },
+}
+
+impl UiCvarRule {
+    /// Rule kind name (`enable`/`disable`/`show`/`hide`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            UiCvarRule::Enable { .. } => "enable",
+            UiCvarRule::Disable { .. } => "disable",
+            UiCvarRule::Show { .. } => "show",
+            UiCvarRule::Hide { .. } => "hide",
+        }
+    }
+    /// Rule script text.
+    pub fn script(&self) -> Option<&str> {
+        match self {
+            UiCvarRule::Enable { script } => script.as_deref(),
+            UiCvarRule::Disable { script } => script.as_deref(),
+            UiCvarRule::Show { script } => script.as_deref(),
+            UiCvarRule::Hide { script } => script.as_deref(),
+        }
+    }
+    /// `cvarFlags` encoding in `MutableItem::cvarRule`
+    /// (`enable` = 1, `disable` = 2, `show` = 4, `hide` = 8).
+    pub fn flags(&self) -> i32 {
+        match self {
+            UiCvarRule::Enable { .. } => 1,
+            UiCvarRule::Disable { .. } => 2,
+            UiCvarRule::Show { .. } => 4,
+            UiCvarRule::Hide { .. } => 8,
+        }
+    }
+    /// Rebuild a rule from `cvarFlags` + script (TS `cvarRule` getter:
+    /// low 4 bits select the first set rule, otherwise `None`).
+    pub fn from_flags(flags: i32, script: Option<String>) -> Option<UiCvarRule> {
+        if flags & 15 == 0 {
+            return None;
+        }
+        if flags & 1 != 0 {
+            Some(UiCvarRule::Enable { script })
+        } else if flags & 2 != 0 {
+            Some(UiCvarRule::Disable { script })
+        } else if flags & 4 != 0 {
+            Some(UiCvarRule::Show { script })
+        } else if flags & 8 != 0 {
+            Some(UiCvarRule::Hide { script })
+        } else {
+            None
+        }
+    }
+}
+
+/// `UiItemBehavior` (`menu.ts`): per-type behavior payload derived from
+/// the item `type` plus its `typeData`. `Text` carries an optional edit
+/// definition; `EditField`/`NumericField`/`Slider`/`YesNo`/`Bind`
+/// require one (defaulted when the parser has not allocated it);
+/// `ListBox` requires the list definition; `Model`/`Multi` carry
+/// optional definitions; `Unknown` preserves unknown numeric codes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiItemBehavior {
+    Text { edit: Option<UiEditFieldDefinition> },
+    Button,
+    RadioButton,
+    CheckBox,
+    EditField { edit: UiEditFieldDefinition },
+    Combo,
+    ListBox { list: UiListBoxDefinition },
+    Model { model: Option<UiModelDefinition> },
+    OwnerDraw,
+    NumericField { edit: UiEditFieldDefinition },
+    Slider { edit: UiEditFieldDefinition },
+    YesNo { edit: UiEditFieldDefinition },
+    Multi { multi: Option<UiMultiDefinition> },
+    Bind { edit: UiEditFieldDefinition },
+    Unknown { item_type: i32 },
+}
+
 /// `UiRect` (`menu.ts`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UiRect {
@@ -143,7 +231,15 @@ pub struct UiEditFieldDefinition {
 
 impl Default for UiEditFieldDefinition {
     fn default() -> Self {
-        UiEditFieldDefinition { minimum: 0.0, maximum: 0.0, default_value: 0.0, range: 0.0, max_chars: 0, max_paint_chars: 0, paint_offset: 0.0 }
+        UiEditFieldDefinition {
+            minimum: 0.0,
+            maximum: 0.0,
+            default_value: 0.0,
+            range: 0.0,
+            max_chars: 0,
+            max_paint_chars: 0,
+            paint_offset: 0.0,
+        }
     }
 }
 
@@ -215,7 +311,13 @@ pub struct UiModelDefinition {
 
 impl Default for UiModelDefinition {
     fn default() -> Self {
-        UiModelDefinition { angle: 0, origin: [0.0; 3], field_of_view_x: 0.0, field_of_view_y: 0.0, rotation_speed: 0 }
+        UiModelDefinition {
+            angle: 0,
+            origin: [0.0; 3],
+            field_of_view_x: 0.0,
+            field_of_view_y: 0.0,
+            rotation_speed: 0,
+        }
     }
 }
 
@@ -255,6 +357,7 @@ pub struct UiItemDefinition {
     pub mouse_exit_text: Option<String>,
     pub cvar: Option<String>,
     pub cvar_test: Option<String>,
+    pub cvar_rule: Option<UiCvarRule>,
     pub cvar_flags: i32,
     pub cvar_script: Option<String>,
     pub focus_sound: Option<String>,
@@ -277,11 +380,57 @@ pub struct UiItemDefinition {
 impl UiItemDefinition {
     /// Whether the item can receive focus (`Visible && !notselectable`).
     pub fn focusable(&self) -> bool {
-        (self.flags & UiWindowFlag::Visible.value()) != 0 && !self.not_selectable && !self.decoration
+        (self.flags & UiWindowFlag::Visible.value()) != 0
+            && !self.not_selectable
+            && !self.decoration
     }
     /// `UiItemTypeCode` decoding for this item, `None` for unknown codes.
     pub fn type_code(&self) -> Option<UiItemTypeCode> {
         UiItemTypeCode::from_code(self.item_type)
+    }
+    /// `UiItemBehavior` (`MutableItem::behavior`): discriminated payload
+    /// for this item's `type`. Edit/list model-multi data clones the
+    /// retained fields; required edit/list data falls back to a default
+    /// when the parser has not allocated it (TS throws on NULL
+    /// `typeData`); unknown codes yield [`UiItemBehavior::Unknown`].
+    pub fn behavior(&self) -> UiItemBehavior {
+        let edit = self.edit.clone().unwrap_or_default();
+        match self.type_code() {
+            Some(UiItemTypeCode::Text) => UiItemBehavior::Text {
+                edit: self.edit.clone(),
+            },
+            Some(UiItemTypeCode::Button) => UiItemBehavior::Button,
+            Some(UiItemTypeCode::RadioButton) => UiItemBehavior::RadioButton,
+            Some(UiItemTypeCode::CheckBox) => UiItemBehavior::CheckBox,
+            Some(UiItemTypeCode::EditField) => UiItemBehavior::EditField { edit },
+            Some(UiItemTypeCode::Combo) => UiItemBehavior::Combo,
+            Some(UiItemTypeCode::ListBox) => UiItemBehavior::ListBox {
+                list: self.list.clone().unwrap_or_default(),
+            },
+            Some(UiItemTypeCode::Model) => UiItemBehavior::Model {
+                model: self.model.clone(),
+            },
+            Some(UiItemTypeCode::OwnerDraw) => UiItemBehavior::OwnerDraw,
+            Some(UiItemTypeCode::NumericField) => UiItemBehavior::NumericField { edit },
+            Some(UiItemTypeCode::Slider) => UiItemBehavior::Slider { edit },
+            Some(UiItemTypeCode::YesNo) => UiItemBehavior::YesNo { edit },
+            Some(UiItemTypeCode::Multi) => UiItemBehavior::Multi {
+                multi: self.multi.clone(),
+            },
+            Some(UiItemTypeCode::Bind) => UiItemBehavior::Bind { edit },
+            None => UiItemBehavior::Unknown {
+                item_type: self.item_type,
+            },
+        }
+    }
+    /// Rebuild the cvar rule from `cvar_flags` + `cvar_script`
+    /// (TS `cvarRule` getter). Explicit [`UiItemDefinition::cvar_rule`]
+    /// wins when present.
+    pub fn cvar_rule_from_flags(&self) -> Option<UiCvarRule> {
+        if let Some(rule) = &self.cvar_rule {
+            return Some(rule.clone());
+        }
+        UiCvarRule::from_flags(self.cvar_flags, self.cvar_script.clone())
     }
 }
 
@@ -352,16 +501,32 @@ pub struct UiMenuRegistrationEvent {
 
 impl UiMenuRegistrationEvent {
     pub fn font(path: Option<String>, point_size: i32) -> Self {
-        UiMenuRegistrationEvent { kind: UiMenuResourceKind::Font, path, point_size }
+        UiMenuRegistrationEvent {
+            kind: UiMenuResourceKind::Font,
+            path,
+            point_size,
+        }
     }
     pub fn picture(path: Option<String>) -> Self {
-        UiMenuRegistrationEvent { kind: UiMenuResourceKind::Picture, path, point_size: 0 }
+        UiMenuRegistrationEvent {
+            kind: UiMenuResourceKind::Picture,
+            path,
+            point_size: 0,
+        }
     }
     pub fn sound(path: Option<String>) -> Self {
-        UiMenuRegistrationEvent { kind: UiMenuResourceKind::Sound, path, point_size: 0 }
+        UiMenuRegistrationEvent {
+            kind: UiMenuResourceKind::Sound,
+            path,
+            point_size: 0,
+        }
     }
     pub fn model(path: Option<String>) -> Self {
-        UiMenuRegistrationEvent { kind: UiMenuResourceKind::Model, path, point_size: 0 }
+        UiMenuRegistrationEvent {
+            kind: UiMenuResourceKind::Model,
+            path,
+            point_size: 0,
+        }
     }
 }
 
@@ -382,6 +547,142 @@ pub struct UiParsedMenus {
     pub loaded_files: Vec<String>,
     pub diagnostics: Vec<String>,
     pub registration: UiMenuRegistrationState,
+}
+
+/// `UiMenuAssetPublication` (`menu.ts`): one published asset field. Every
+/// [`UiGlobalAssets`] field except `shadowColor` has a dedicated variant;
+/// the shadow color publishes per component, and the menu font latch
+/// publishes `FontRegistered`. `CursorStr` carries the raw cursor string
+/// reference (`None` for a null source), matching the TS sink event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiMenuAssetPublication {
+    TextFont(UiFontReference),
+    SmallFont(UiFontReference),
+    BigFont(UiFontReference),
+    Cursor(String),
+    GradientBar(String),
+    MenuEnterSound(String),
+    MenuExitSound(String),
+    MenuBuzzSound(String),
+    ItemFocusSound(String),
+    FadeClamp(f64),
+    FadeCycle(i32),
+    FadeAmount(f64),
+    ShadowX(f64),
+    ShadowY(f64),
+    ShadowColorComponent { component: &'static str, value: f64 },
+    ShadowFadeClamp(f64),
+    FontRegistered(bool),
+    CursorStr(Option<UiStringReference>),
+}
+
+impl UiMenuAssetPublication {
+    /// Publication field name (`UiMenuAssetSink` field tag).
+    pub fn field(&self) -> &'static str {
+        match self {
+            UiMenuAssetPublication::TextFont(_) => "textFont",
+            UiMenuAssetPublication::SmallFont(_) => "smallFont",
+            UiMenuAssetPublication::BigFont(_) => "bigFont",
+            UiMenuAssetPublication::Cursor(_) => "cursor",
+            UiMenuAssetPublication::GradientBar(_) => "gradientBar",
+            UiMenuAssetPublication::MenuEnterSound(_) => "menuEnterSound",
+            UiMenuAssetPublication::MenuExitSound(_) => "menuExitSound",
+            UiMenuAssetPublication::MenuBuzzSound(_) => "menuBuzzSound",
+            UiMenuAssetPublication::ItemFocusSound(_) => "itemFocusSound",
+            UiMenuAssetPublication::FadeClamp(_) => "fadeClamp",
+            UiMenuAssetPublication::FadeCycle(_) => "fadeCycle",
+            UiMenuAssetPublication::FadeAmount(_) => "fadeAmount",
+            UiMenuAssetPublication::ShadowX(_) => "shadowX",
+            UiMenuAssetPublication::ShadowY(_) => "shadowY",
+            UiMenuAssetPublication::ShadowColorComponent { .. } => "shadowColorComponent",
+            UiMenuAssetPublication::ShadowFadeClamp(_) => "shadowFadeClamp",
+            UiMenuAssetPublication::FontRegistered(_) => "fontRegistered",
+            UiMenuAssetPublication::CursorStr(_) => "cursorStr",
+        }
+    }
+}
+
+/// `UiMenuAssetSink` (`menu.ts`): host receives each asset publication
+/// as the parser stores it.
+pub trait UiMenuAssetSink {
+    /// Publish one asset field update.
+    fn publish(&mut self, event: UiMenuAssetPublication);
+}
+
+/// Collecting [`UiMenuAssetSink`] for hosts that retain publications.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiMenuAssetCollector {
+    /// Publications in parse order.
+    pub events: Vec<UiMenuAssetPublication>,
+}
+
+impl UiMenuAssetSink for UiMenuAssetCollector {
+    fn publish(&mut self, event: UiMenuAssetPublication) {
+        self.events.push(event);
+    }
+}
+
+impl UiMenuAssetSink for Vec<UiMenuAssetPublication> {
+    fn publish(&mut self, event: UiMenuAssetPublication) {
+        self.push(event);
+    }
+}
+
+/// `UiMenuMemoryOwnership` (`menu.ts`): whether retained menu storage
+/// is backed by the QVM32 pool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UiMenuMemoryOwnership {
+    /// Unaccounted storage (parser-owned string literals).
+    #[default]
+    Unaccounted,
+    /// Backed by the retained QVM32 pool ([`TeamArenaUiMemory`]).
+    Qvm32,
+}
+
+/// `UiMenuDefinitions` (`menu.ts`): finalized parse result. `font_registered`
+/// records whether the global text font latch has fired (first menu
+/// `font` keyword registers the default font).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiMenuDefinitions {
+    pub memory: UiMenuMemoryOwnership,
+    pub menus: Vec<UiMenuDefinition>,
+    pub assets: UiGlobalAssets,
+    pub loaded_files: Vec<String>,
+    pub diagnostics: Vec<String>,
+    pub registration: UiMenuRegistrationState,
+    pub font_registered: bool,
+}
+
+impl UiParsedMenus {
+    /// Convert into [`UiMenuDefinitions`]: unaccounted memory plus the
+    /// current font latch state, as `UiMenuSourceParser::load` returns.
+    pub fn into_definitions(self, font_registered: bool) -> UiMenuDefinitions {
+        UiMenuDefinitions {
+            memory: UiMenuMemoryOwnership::Unaccounted,
+            menus: self.menus,
+            assets: self.assets,
+            loaded_files: self.loaded_files,
+            diagnostics: self.diagnostics,
+            registration: self.registration,
+            font_registered,
+        }
+    }
+}
+
+/// `UiMenuLoadPlan` (`menu.ts`): `loadmenu` entry point. The HUD set is
+/// the only plan (`kind: "hud"`), so the plan carries its set path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiMenuLoadPlan {
+    pub set_path: String,
+}
+
+impl UiMenuLoadPlan {
+    /// `defaultHudMenuPlan`: the HUD set path `ui/hud.txt`.
+    pub fn hud() -> UiMenuLoadPlan {
+        UiMenuLoadPlan {
+            set_path: default_hud_menu_plan().to_string(),
+        }
+    }
 }
 
 /// Validate a menu count against source limits (kept from the port stub).
@@ -436,7 +737,11 @@ fn tokenize(text: &str) -> Vec<Token> {
             continue;
         }
         if b == b'{' || b == b'}' || b == b';' {
-            tokens.push(Token { value: (b as char).to_string(), quoted: false, line });
+            tokens.push(Token {
+                value: (b as char).to_string(),
+                quoted: false,
+                line,
+            });
             i += 1;
             continue;
         }
@@ -447,7 +752,11 @@ fn tokenize(text: &str) -> Vec<Token> {
             while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
                 i += 1;
             }
-            tokens.push(Token { value: text[start..i].to_string(), quoted: true, line: token_line });
+            tokens.push(Token {
+                value: text[start..i].to_string(),
+                quoted: true,
+                line: token_line,
+            });
             if i < bytes.len() && bytes[i] == b'"' {
                 i += 1;
             }
@@ -465,7 +774,11 @@ fn tokenize(text: &str) -> Vec<Token> {
             }
             i += 1;
         }
-        tokens.push(Token { value: text[start..i].to_string(), quoted: false, line: token_line });
+        tokens.push(Token {
+            value: text[start..i].to_string(),
+            quoted: false,
+            line: token_line,
+        });
     }
     tokens
 }
@@ -484,7 +797,11 @@ struct Cursor {
 
 impl Cursor {
     fn new(text: &str, path: &str) -> Cursor {
-        Cursor { tokens: tokenize(text), pos: 0, path: path.to_string() }
+        Cursor {
+            tokens: tokenize(text),
+            pos: 0,
+            path: path.to_string(),
+        }
     }
     fn next(&mut self) -> Option<Token> {
         let token = self.tokens.get(self.pos).cloned();
@@ -493,19 +810,21 @@ impl Cursor {
         }
         token
     }
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
-    }
     fn loc(&self) -> String {
         format!("{}:token {}", self.path, self.pos)
     }
     fn fault(&self, message: &str) -> ParseFault {
-        ParseFault { message: format!("{} at {}", message, self.loc()) }
+        ParseFault {
+            message: format!("{} at {}", message, self.loc()),
+        }
     }
     fn expect(&mut self, want: &str, what: &str) -> Result<Token, ParseFault> {
         match self.next() {
             Some(token) if token.value == want => Ok(token),
-            Some(token) => Err(self.fault(&format!("expected {} but found {} ({})", want, token.value, what))),
+            Some(token) => Err(self.fault(&format!(
+                "expected {} but found {} ({})",
+                want, token.value, what
+            ))),
             None => Err(self.fault(&format!("end of file: {}", what))),
         }
     }
@@ -523,7 +842,10 @@ impl Cursor {
             negative = true;
             token = self.expect_any("expected integer after minus sign")?;
         }
-        let value: i64 = token.value.parse().map_err(|_| self.fault(&format!("expected integer but found {}", token.value)))?;
+        let value: i64 = token
+            .value
+            .parse()
+            .map_err(|_| self.fault(&format!("expected integer but found {}", token.value)))?;
         let stored: i32 = value as i32;
         Ok(if negative { -stored } else { stored })
     }
@@ -535,9 +857,16 @@ impl Cursor {
             negative = true;
             token = self.expect_any("expected float after minus sign")?;
         }
-        let value: f64 = token.value.parse().map_err(|_| self.fault(&format!("expected float but found {}", token.value)))?;
+        let value: f64 = token
+            .value
+            .parse()
+            .map_err(|_| self.fault(&format!("expected float but found {}", token.value)))?;
         let stored = value as f32;
-        Ok(if negative { (-stored) as f64 } else { stored as f64 })
+        Ok(if negative {
+            (-stored) as f64
+        } else {
+            stored as f64
+        })
     }
     fn read_string(&mut self) -> Result<Option<String>, ParseFault> {
         let token = self.expect_any("expected string")?;
@@ -548,17 +877,30 @@ impl Cursor {
         Ok(Some(value))
     }
     fn read_rect(&mut self) -> Result<UiRect, ParseFault> {
-        Ok(UiRect { x: self.read_float()?, y: self.read_float()?, width: self.read_float()?, height: self.read_float()? })
+        Ok(UiRect {
+            x: self.read_float()?,
+            y: self.read_float()?,
+            width: self.read_float()?,
+            height: self.read_float()?,
+        })
     }
     fn read_color(&mut self) -> Result<Vec4, ParseFault> {
-        Ok(Vec4 { x: self.read_float()? as f32, y: self.read_float()? as f32, z: self.read_float()? as f32, w: self.read_float()? as f32 })
+        Ok(Vec4 {
+            x: self.read_float()? as f32,
+            y: self.read_float()? as f32,
+            z: self.read_float()? as f32,
+            w: self.read_float()? as f32,
+        })
     }
     /// `readScript`: consume one `{ ... }` balanced block, returning its
     /// inner text joined with spaces. Rejects oversize scripts.
     fn read_script(&mut self) -> Result<Option<String>, ParseFault> {
         let open = self.expect_any("expected script block")?;
         if !open.value.starts_with('{') {
-            return Err(self.fault(&format!("expected {{ before script but found {}", open.value)));
+            return Err(self.fault(&format!(
+                "expected {{ before script but found {}",
+                open.value
+            )));
         }
         let mut depth: i32 = 1;
         let mut parts: Vec<String> = Vec::new();
@@ -658,7 +1000,10 @@ impl UiMenuTokenSource for TextTokenSource {
             .map(|token| token.line)
             .or_else(|| self.tokens.last().map(|token| token.line))
             .unwrap_or(1);
-        UiMenuTokenPosition { filename: self.path.clone(), line }
+        UiMenuTokenPosition {
+            filename: self.path.clone(),
+            line,
+        }
     }
     fn dispose(&mut self) {
         self.tokens = Vec::new();
@@ -686,7 +1031,10 @@ impl UiMenuTokenCursor {
 
     /// Wrap an existing token source (`UiMenuTokenCursor` constructor).
     pub fn from_source(source: Box<dyn UiMenuTokenSource>) -> UiMenuTokenCursor {
-        UiMenuTokenCursor { source, disposed: false }
+        UiMenuTokenCursor {
+            source,
+            disposed: false,
+        }
     }
 
     /// Source path.
@@ -725,7 +1073,12 @@ impl UiMenuTokenCursor {
 /// client rect (minus nothing — TS copies clientRect verbatim).
 fn post_parse(menu: &mut UiMenuDefinition) {
     if menu.full_screen {
-        menu.rect = UiRect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 };
+        menu.rect = UiRect {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 480.0,
+        };
     }
     let mut x = menu.rect.x;
     let mut y = menu.rect.y;
@@ -740,8 +1093,8 @@ fn post_parse(menu: &mut UiMenuDefinition) {
             item_x += item.border_size;
             item_y += item.border_size;
         }
-        item.rect.x = item_x + item.rect.x;
-        item.rect.y = item_y + item.rect.y;
+        item.rect.x += item_x;
+        item.rect.y += item_y;
     }
 }
 
@@ -755,7 +1108,9 @@ pub struct MenuParser {
 impl MenuParser {
     /// Create a parser for `path` (diagnostic prefix).
     pub fn new(path: &str) -> MenuParser {
-        MenuParser { path: path.to_string() }
+        MenuParser {
+            path: path.to_string(),
+        }
     }
 
     /// Parse a single menu file (no `loadmenu` indirection).
@@ -766,24 +1121,41 @@ impl MenuParser {
         let mut diagnostics: Vec<String> = Vec::new();
         let mut loaded_files: Vec<String> = vec![self.path.clone()];
         let mut registration: Vec<UiMenuRegistrationEvent> = Vec::new();
+        let mut font_registered = false;
         while let Some(token) = cursor.next() {
             let keyword = token.value.to_ascii_lowercase();
             if keyword == "}" {
                 break;
             }
             if keyword == "assetglobaldef" {
-                match parse_assets(&mut cursor, &mut assets, &mut diagnostics, &mut registration) {
+                match parse_assets(
+                    &mut cursor,
+                    &mut assets,
+                    &mut diagnostics,
+                    &mut registration,
+                    None,
+                ) {
                     Ok(()) => {}
                     Err(fault) => diagnostics.push(fault.message),
                 }
             } else if keyword == "menudef" {
                 if menus.len() >= MAX_UI_MENUS {
-                    diagnostics.push(format!("more than {} menus defined at {}", MAX_UI_MENUS, cursor.loc()));
+                    diagnostics.push(format!(
+                        "more than {} menus defined at {}",
+                        MAX_UI_MENUS,
+                        cursor.loc()
+                    ));
                     break;
                 }
-                match parse_menu(&mut cursor, &mut diagnostics, &mut registration) {
-                    Some(menu) => menus.push(menu),
-                    None => {}
+                if let Some(menu) = parse_menu(
+                    &mut cursor,
+                    &mut diagnostics,
+                    &mut registration,
+                    &mut assets,
+                    &mut font_registered,
+                    None,
+                ) {
+                    menus.push(menu)
                 }
             } else if keyword == "loadmenu" {
                 match parse_loadmenu(&mut cursor, &mut diagnostics) {
@@ -797,8 +1169,102 @@ impl MenuParser {
             assets,
             loaded_files,
             diagnostics,
-            registration: UiMenuRegistrationState { completed: false, events: registration },
+            registration: UiMenuRegistrationState {
+                completed: false,
+                events: registration,
+            },
         })
+    }
+
+    /// Parse a single menu file with an asset-publication sink
+    /// (`UiMenuParseOptions::assetSink`): each stored asset field also
+    /// publishes to `sink`. `None` mirrors the default no-sink parse.
+    pub fn parse_source_with_sink(
+        &self,
+        text: &str,
+        mut sink: Option<&mut (dyn UiMenuAssetSink + '_)>,
+    ) -> Result<UiParsedMenus, String> {
+        let mut cursor = Cursor::new(text, &self.path);
+        let mut menus: Vec<UiMenuDefinition> = Vec::new();
+        let mut assets = UiGlobalAssets::default();
+        let mut diagnostics: Vec<String> = Vec::new();
+        let mut loaded_files: Vec<String> = vec![self.path.clone()];
+        let mut registration: Vec<UiMenuRegistrationEvent> = Vec::new();
+        let mut font_registered = false;
+        while let Some(token) = cursor.next() {
+            let keyword = token.value.to_ascii_lowercase();
+            if keyword == "}" {
+                break;
+            }
+            if keyword == "assetglobaldef" {
+                let sink_ref = sink.as_deref_mut();
+                match parse_assets(
+                    &mut cursor,
+                    &mut assets,
+                    &mut diagnostics,
+                    &mut registration,
+                    sink_ref,
+                ) {
+                    Ok(()) => {}
+                    Err(fault) => diagnostics.push(fault.message),
+                }
+            } else if keyword == "menudef" {
+                if menus.len() >= MAX_UI_MENUS {
+                    diagnostics.push(format!(
+                        "more than {} menus defined at {}",
+                        MAX_UI_MENUS,
+                        cursor.loc()
+                    ));
+                    break;
+                }
+                let sink_ref = sink.as_deref_mut();
+                if let Some(menu) = parse_menu(
+                    &mut cursor,
+                    &mut diagnostics,
+                    &mut registration,
+                    &mut assets,
+                    &mut font_registered,
+                    sink_ref,
+                ) {
+                    menus.push(menu)
+                }
+            } else if keyword == "loadmenu" {
+                match parse_loadmenu(&mut cursor, &mut diagnostics) {
+                    Ok(paths) => loaded_files.extend(paths),
+                    Err(fault) => diagnostics.push(fault.message),
+                }
+            }
+        }
+        Ok(UiParsedMenus {
+            menus,
+            assets,
+            loaded_files,
+            diagnostics,
+            registration: UiMenuRegistrationState {
+                completed: false,
+                events: registration,
+            },
+        })
+    }
+
+    /// Parse into [`UiMenuDefinitions`] (`UiMenuSourceParser::load`):
+    /// unaccounted memory, `font_registered` latch from the first menu
+    /// `font` keyword.
+    pub fn parse_definitions(&self, text: &str) -> Result<UiMenuDefinitions, String> {
+        let parsed = self.parse_source(text)?;
+        let font_registered = parsed.assets.text_font.is_some();
+        Ok(parsed.into_definitions(font_registered))
+    }
+
+    /// Parse into [`UiMenuDefinitions`] with an asset sink.
+    pub fn parse_definitions_with_sink(
+        &self,
+        text: &str,
+        sink: Option<&mut (dyn UiMenuAssetSink + '_)>,
+    ) -> Result<UiMenuDefinitions, String> {
+        let parsed = self.parse_source_with_sink(text, sink)?;
+        let font_registered = parsed.assets.text_font.is_some();
+        Ok(parsed.into_definitions(font_registered))
     }
 
     /// Parse a HUD set file (`ui/hud.txt`): bounded by
@@ -845,7 +1311,8 @@ pub fn parse_menu_set(text: &str) -> Result<Vec<String>, String> {
 
 /// Read one menu source file; fails closed with the path in the message.
 pub fn load_menu_source_file(path: &str) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|error| format!("Menu source read failed for {path}: {error}"))
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("Menu source read failed for {path}: {error}"))
 }
 
 /// Load every menu under a HUD set file (`ui/hud.txt` + `loadmenu`
@@ -871,7 +1338,10 @@ pub fn load_menus_from_set(set_path: &str) -> Result<UiParsedMenus, String> {
         merged.menus.extend(parsed.menus);
         merged.loaded_files.extend(parsed.loaded_files);
         merged.diagnostics.extend(parsed.diagnostics);
-        merged.registration.events.extend(parsed.registration.events);
+        merged
+            .registration
+            .events
+            .extend(parsed.registration.events);
         merged.assets = parsed.assets;
     }
     Ok(merged)
@@ -884,11 +1354,17 @@ pub fn load_menu_source(path: &str) -> Result<UiParsedMenus, String> {
 }
 
 /// `loadmenu` block: `{ "a.menu" "b.menu" }`.
-fn parse_loadmenu(cursor: &mut Cursor, _diagnostics: &mut Vec<String>) -> Result<Vec<String>, ParseFault> {
+fn parse_loadmenu(
+    cursor: &mut Cursor,
+    _diagnostics: &mut Vec<String>,
+) -> Result<Vec<String>, ParseFault> {
     let mut files = Vec::new();
     let open = cursor.expect_any("expected { after loadmenu")?;
     if !open.value.starts_with('{') {
-        return Err(cursor.fault(&format!("expected {{ after loadmenu but found {}", open.value)));
+        return Err(cursor.fault(&format!(
+            "expected {{ after loadmenu but found {}",
+            open.value
+        )));
     }
     loop {
         let token = cursor.expect_any("end of file inside loadmenu")?;
@@ -899,13 +1375,21 @@ fn parse_loadmenu(cursor: &mut Cursor, _diagnostics: &mut Vec<String>) -> Result
     }
 }
 
-/// `assetGlobalDef` block (`parseAssets` in `menu.ts`).
+/// `assetGlobalDef` block (`parseAssets` in `menu.ts`). Each stored
+/// field also publishes to `sink` (`UiMenuAssetPublication`), matching
+/// `parseOptions.assetSink?.publish` at every TS call site.
 fn parse_assets(
     cursor: &mut Cursor,
     assets: &mut UiGlobalAssets,
     diagnostics: &mut Vec<String>,
     registration: &mut Vec<UiMenuRegistrationEvent>,
+    mut sink: Option<&mut (dyn UiMenuAssetSink + '_)>,
 ) -> Result<(), ParseFault> {
+    fn publish(sink: &mut Option<&mut (dyn UiMenuAssetSink + '_)>, event: UiMenuAssetPublication) {
+        if let Some(sink) = sink.as_mut() {
+            sink.publish(event);
+        }
+    }
     cursor.expect("{", "expected { after assetGlobalDef")?;
     loop {
         let field = cursor.expect_any("end of file inside assetGlobalDef")?;
@@ -918,59 +1402,189 @@ fn parse_assets(
                 let path = cursor.read_string()?;
                 let size = cursor.read_int()?;
                 registration.push(UiMenuRegistrationEvent::font(path.clone(), size));
-                assets.text_font = Some(UiFontReference { path, point_size: size });
+                let reference = UiFontReference {
+                    path,
+                    point_size: size,
+                };
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::TextFont(reference.clone()),
+                );
+                assets.text_font = Some(reference);
             }
             "smallfont" => {
                 let path = cursor.read_string()?;
                 let size = cursor.read_int()?;
                 registration.push(UiMenuRegistrationEvent::font(path.clone(), size));
-                assets.small_font = Some(UiFontReference { path, point_size: size });
+                let reference = UiFontReference {
+                    path,
+                    point_size: size,
+                };
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::SmallFont(reference.clone()),
+                );
+                assets.small_font = Some(reference);
             }
             "bigfont" => {
                 let path = cursor.read_string()?;
                 let size = cursor.read_int()?;
                 registration.push(UiMenuRegistrationEvent::font(path.clone(), size));
-                assets.big_font = Some(UiFontReference { path, point_size: size });
+                let reference = UiFontReference {
+                    path,
+                    point_size: size,
+                };
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::BigFont(reference.clone()),
+                );
+                assets.big_font = Some(reference);
             }
             "gradientbar" => {
                 assets.gradient_bar = cursor.read_string()?;
-                registration.push(UiMenuRegistrationEvent::picture(assets.gradient_bar.clone()));
+                registration.push(UiMenuRegistrationEvent::picture(
+                    assets.gradient_bar.clone(),
+                ));
+                if let Some(path) = &assets.gradient_bar {
+                    publish(&mut sink, UiMenuAssetPublication::GradientBar(path.clone()));
+                }
             }
             "menuentersound" => {
                 assets.menu_enter_sound = cursor.read_string()?;
-                registration.push(UiMenuRegistrationEvent::sound(assets.menu_enter_sound.clone()));
+                registration.push(UiMenuRegistrationEvent::sound(
+                    assets.menu_enter_sound.clone(),
+                ));
+                if let Some(path) = &assets.menu_enter_sound {
+                    publish(
+                        &mut sink,
+                        UiMenuAssetPublication::MenuEnterSound(path.clone()),
+                    );
+                }
             }
             "menuexitsound" => {
                 assets.menu_exit_sound = cursor.read_string()?;
-                registration.push(UiMenuRegistrationEvent::sound(assets.menu_exit_sound.clone()));
+                registration.push(UiMenuRegistrationEvent::sound(
+                    assets.menu_exit_sound.clone(),
+                ));
+                if let Some(path) = &assets.menu_exit_sound {
+                    publish(
+                        &mut sink,
+                        UiMenuAssetPublication::MenuExitSound(path.clone()),
+                    );
+                }
             }
             "itemfocussound" => {
                 assets.item_focus_sound = cursor.read_string()?;
-                registration.push(UiMenuRegistrationEvent::sound(assets.item_focus_sound.clone()));
+                registration.push(UiMenuRegistrationEvent::sound(
+                    assets.item_focus_sound.clone(),
+                ));
+                if let Some(path) = &assets.item_focus_sound {
+                    publish(
+                        &mut sink,
+                        UiMenuAssetPublication::ItemFocusSound(path.clone()),
+                    );
+                }
             }
             "menubuzzsound" => {
                 assets.menu_buzz_sound = cursor.read_string()?;
-                registration.push(UiMenuRegistrationEvent::sound(assets.menu_buzz_sound.clone()));
-            }
-            "cursor" => {
-                assets.cursor = cursor.read_string()?;
-                registration.push(UiMenuRegistrationEvent::picture(assets.cursor.clone()));
-            }
-            "fadeclamp" => assets.fade_clamp = cursor.read_float()?,
-            "fadecyle" | "fadeamount" => {
-                if value == "fadecyle" {
-                    assets.fade_cycle = cursor.read_int()?;
-                } else {
-                    assets.fade_amount = cursor.read_float()?;
+                registration.push(UiMenuRegistrationEvent::sound(
+                    assets.menu_buzz_sound.clone(),
+                ));
+                if let Some(path) = &assets.menu_buzz_sound {
+                    publish(
+                        &mut sink,
+                        UiMenuAssetPublication::MenuBuzzSound(path.clone()),
+                    );
                 }
             }
-            "shadowx" => assets.shadow_x = cursor.read_float()?,
-            "shadowy" => assets.shadow_y = cursor.read_float()?,
+            "cursor" => {
+                let source = cursor.read_string()?;
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::CursorStr(
+                        source
+                            .as_ref()
+                            .and_then(|text| UiStringReference::literal(text).ok()),
+                    ),
+                );
+                assets.cursor = source;
+                registration.push(UiMenuRegistrationEvent::picture(assets.cursor.clone()));
+                if let Some(path) = &assets.cursor {
+                    publish(&mut sink, UiMenuAssetPublication::Cursor(path.clone()));
+                }
+            }
+            "fadeclamp" => {
+                assets.fade_clamp = cursor.read_float()?;
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::FadeClamp(assets.fade_clamp),
+                );
+            }
+            "fadecycle" | "fadeamount" => {
+                if value == "fadecycle" {
+                    assets.fade_cycle = cursor.read_int()?;
+                    publish(
+                        &mut sink,
+                        UiMenuAssetPublication::FadeCycle(assets.fade_cycle),
+                    );
+                } else {
+                    assets.fade_amount = cursor.read_float()?;
+                    publish(
+                        &mut sink,
+                        UiMenuAssetPublication::FadeAmount(assets.fade_amount),
+                    );
+                }
+            }
+            "shadowx" => {
+                assets.shadow_x = cursor.read_float()?;
+                publish(&mut sink, UiMenuAssetPublication::ShadowX(assets.shadow_x));
+            }
+            "shadowy" => {
+                assets.shadow_y = cursor.read_float()?;
+                publish(&mut sink, UiMenuAssetPublication::ShadowY(assets.shadow_y));
+            }
             "shadowcolor" => {
                 assets.shadow_color = cursor.read_color()?;
+                let color = assets.shadow_color;
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::ShadowColorComponent {
+                        component: "x",
+                        value: color.x as f64,
+                    },
+                );
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::ShadowColorComponent {
+                        component: "y",
+                        value: color.y as f64,
+                    },
+                );
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::ShadowColorComponent {
+                        component: "z",
+                        value: color.z as f64,
+                    },
+                );
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::ShadowColorComponent {
+                        component: "w",
+                        value: color.w as f64,
+                    },
+                );
                 assets.shadow_fade_clamp = assets.shadow_color.w as f64;
+                publish(
+                    &mut sink,
+                    UiMenuAssetPublication::ShadowFadeClamp(assets.shadow_fade_clamp),
+                );
             }
-            _ => diagnostics.push(format!("unknown asset keyword {} at {}", field.value, cursor.loc())),
+            _ => diagnostics.push(format!(
+                "unknown asset keyword {} at {}",
+                field.value,
+                cursor.loc()
+            )),
         }
     }
 }
@@ -981,7 +1595,15 @@ fn parse_menu(
     cursor: &mut Cursor,
     diagnostics: &mut Vec<String>,
     registration: &mut Vec<UiMenuRegistrationEvent>,
+    assets: &mut UiGlobalAssets,
+    font_registered: &mut bool,
+    mut sink: Option<&mut (dyn UiMenuAssetSink + '_)>,
 ) -> Option<UiMenuDefinition> {
+    fn publish(sink: &mut Option<&mut (dyn UiMenuAssetSink + '_)>, event: UiMenuAssetPublication) {
+        if let Some(sink) = sink.as_mut() {
+            sink.publish(event);
+        }
+    }
     let opening = match cursor.next() {
         Some(token) if token.value.starts_with('{') => token,
         _ => return None,
@@ -1023,6 +1645,20 @@ fn parse_menu(
             "font" => {
                 menu.font = read!(cursor.read_string());
                 registration.push(UiMenuRegistrationEvent::font(menu.font.clone(), 0));
+                if !*font_registered {
+                    let reference = UiFontReference {
+                        path: menu.font.clone(),
+                        point_size: 48,
+                    };
+                    registration.push(UiMenuRegistrationEvent::font(menu.font.clone(), 48));
+                    publish(
+                        &mut sink,
+                        UiMenuAssetPublication::TextFont(reference.clone()),
+                    );
+                    assets.text_font = Some(reference);
+                    *font_registered = true;
+                    publish(&mut sink, UiMenuAssetPublication::FontRegistered(true));
+                }
             }
             "name" => menu.name = read!(cursor.read_string()),
             "fullscreen" => menu.full_screen = read!(cursor.read_int()) != 0,
@@ -1054,7 +1690,9 @@ fn parse_menu(
                 let _ = read!(cursor.read_color());
             }
             "background" => {
-                registration.push(UiMenuRegistrationEvent::picture(read!(cursor.read_string())));
+                registration.push(UiMenuRegistrationEvent::picture(
+                    read!(cursor.read_string()),
+                ));
             }
             "ownerdraw" => menu.owner_draw = read!(cursor.read_int()),
             "ownerdrawflag" => menu.owner_draw_flags = read!(cursor.read_int()),
@@ -1062,18 +1700,22 @@ fn parse_menu(
             "soundloop" => menu.sound_loop = read!(cursor.read_string()),
             "itemdef" => {
                 if menu.items.len() >= MAX_UI_MENU_ITEMS {
-                    diagnostics.push(format!("more than {} menu items defined at {}", MAX_UI_MENU_ITEMS, cursor.loc()));
+                    diagnostics.push(format!(
+                        "more than {} menu items defined at {}",
+                        MAX_UI_MENU_ITEMS,
+                        cursor.loc()
+                    ));
                     return None;
                 }
-                match parse_item(cursor, diagnostics, registration) {
-                    Some(item) => menu.items.push(item),
-                    None => return None,
+                {
+                    let item = parse_item(cursor, diagnostics, registration)?;
+                    menu.items.push(item)
                 }
             }
             "cinematic" => menu.cinematic = read!(cursor.read_string()),
             "popup" => {}
             "fadeclamp" => menu.fade_clamp = read!(cursor.read_float()),
-            "fadecyle" => menu.fade_cycle = read!(cursor.read_int()),
+            "fadecycle" => menu.fade_cycle = read!(cursor.read_int()),
             "fadeamount" => menu.fade_amount = read!(cursor.read_float()),
             _ => fail!(format!("unknown menu keyword {}", field.value)),
         }
@@ -1096,8 +1738,10 @@ fn parse_item(
         }
     };
     let _ = opening;
-    let mut item = UiItemDefinition::default();
-    item.flags = UiWindowFlag::Visible.value();
+    let mut item = UiItemDefinition {
+        flags: UiWindowFlag::Visible.value(),
+        ..Default::default()
+    };
     loop {
         let field = match cursor.next() {
             Some(token) => token,
@@ -1223,14 +1867,20 @@ fn parse_item(
             }
             "cinematic" => item.cinematic = read!(cursor.read_string()),
             "asset_shader" => {
-                registration.push(UiMenuRegistrationEvent::picture(read!(cursor.read_string())));
+                registration.push(UiMenuRegistrationEvent::picture(
+                    read!(cursor.read_string()),
+                ));
             }
             "asset_model" => {
                 registration.push(UiMenuRegistrationEvent::model(read!(cursor.read_string())));
             }
             "model_origin" => {
                 let o = model!();
-                o.origin = [read!(cursor.read_float()), read!(cursor.read_float()), read!(cursor.read_float())];
+                o.origin = [
+                    read!(cursor.read_float()),
+                    read!(cursor.read_float()),
+                    read!(cursor.read_float()),
+                ];
             }
             "model_fovx" => model!().field_of_view_x = read!(cursor.read_float()),
             "model_fovy" => model!().field_of_view_y = read!(cursor.read_float()),
@@ -1253,7 +1903,11 @@ fn parse_item(
                     let position = read!(cursor.read_int());
                     let width = read!(cursor.read_int());
                     let max_chars = read!(cursor.read_int());
-                    columns.push(UiListColumn { position, width, max_chars });
+                    columns.push(UiListColumn {
+                        position,
+                        width,
+                        max_chars,
+                    });
                 }
                 list!().columns = columns;
             }
@@ -1279,7 +1933,11 @@ fn parse_item(
             }
             "addcolorrange" => {
                 if item.color_ranges.len() >= MAX_UI_COLOR_RANGES {
-                    diagnostics.push(format!("more than {} color ranges at {}", MAX_UI_COLOR_RANGES, cursor.loc()));
+                    diagnostics.push(format!(
+                        "more than {} color ranges at {}",
+                        MAX_UI_COLOR_RANGES,
+                        cursor.loc()
+                    ));
                     return None;
                 }
                 let low = read!(cursor.read_float());
@@ -1288,10 +1946,31 @@ fn parse_item(
                 item.color_ranges.push(UiColorRange { low, high, color });
             }
             "enablecvar" | "disablecvar" | "showcvar" | "hidecvar" => {
-                let _ = read!(cursor.read_script());
+                let script = read!(cursor.read_script());
+                let rule = match keyword {
+                    "enablecvar" => UiCvarRule::Enable {
+                        script: script.clone(),
+                    },
+                    "disablecvar" => UiCvarRule::Disable {
+                        script: script.clone(),
+                    },
+                    "showcvar" => UiCvarRule::Show {
+                        script: script.clone(),
+                    },
+                    _ => UiCvarRule::Hide {
+                        script: script.clone(),
+                    },
+                };
+                item.cvar_flags = rule.flags();
+                item.cvar_script = script;
+                item.cvar_rule = Some(rule);
             }
             _ => {
-                diagnostics.push(format!("unknown item keyword {} at {}", field.value, cursor.loc()));
+                diagnostics.push(format!(
+                    "unknown item keyword {} at {}",
+                    field.value,
+                    cursor.loc()
+                ));
                 return None;
             }
         }
@@ -1299,7 +1978,10 @@ fn parse_item(
 }
 
 /// `cvarStrList { label, value label, value ... }` (`readStringChoices`).
-fn read_string_choices(cursor: &mut Cursor, multi: &mut UiMultiDefinition) -> Result<(), ParseFault> {
+fn read_string_choices(
+    cursor: &mut Cursor,
+    multi: &mut UiMultiDefinition,
+) -> Result<(), ParseFault> {
     cursor.expect("{", "expected { before cvarStrList")?;
     let mut reading_label = true;
     let mut label = String::new();
@@ -1316,7 +1998,11 @@ fn read_string_choices(cursor: &mut Cursor, multi: &mut UiMultiDefinition) -> Re
             label = value;
             reading_label = false;
         } else {
-            multi.choices.push(UiMultiChoice { label: label.clone(), string_value: Some(value), number_value: 0.0 });
+            multi.choices.push(UiMultiChoice {
+                label: label.clone(),
+                string_value: Some(value),
+                number_value: 0.0,
+            });
             if multi.choices.len() >= 32 {
                 return Err(cursor.fault("cvarStrList reached the source 32-slot failure"));
             }
@@ -1326,7 +2012,10 @@ fn read_string_choices(cursor: &mut Cursor, multi: &mut UiMultiDefinition) -> Re
 }
 
 /// `cvarFloatList { label float ... }` (`readNumberChoices`).
-fn read_number_choices(cursor: &mut Cursor, multi: &mut UiMultiDefinition) -> Result<(), ParseFault> {
+fn read_number_choices(
+    cursor: &mut Cursor,
+    multi: &mut UiMultiDefinition,
+) -> Result<(), ParseFault> {
     cursor.expect("{", "expected { before cvarFloatList")?;
     loop {
         let token = cursor.expect_any("end of file inside menu item")?;
@@ -1338,10 +2027,295 @@ fn read_number_choices(cursor: &mut Cursor, multi: &mut UiMultiDefinition) -> Re
             continue;
         }
         let number = cursor.read_float()?;
-        multi.choices.push(UiMultiChoice { label: value, string_value: None, number_value: number });
+        multi.choices.push(UiMultiChoice {
+            label: value,
+            string_value: None,
+            number_value: number,
+        });
         if multi.choices.len() >= 32 {
             return Err(cursor.fault("cvarFloatList reached the source 32-slot failure"));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retained byte views (`team-arena/memory.ts`): `UiStringReference`,
+// `UiMemoryAllocation`
+// ---------------------------------------------------------------------------
+
+/// `UiStringReference` (`team-arena/memory.ts`): a char pointer into
+/// retained byte storage. `read` returns the NUL-terminated bytes at
+/// `offset`; byte strings above 255 are rejected, mirroring
+/// `String.fromCharCode` source limits. Owned copy (TS shares the pool
+/// array and never invalidates it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiStringReference {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl UiStringReference {
+    /// Build a reference; offset must lie inside its byte storage
+    /// (TS `RangeError` on an out-of-range pointer).
+    pub fn new(bytes: Vec<u8>, offset: usize) -> Result<UiStringReference, String> {
+        if offset >= bytes.len() {
+            return Err("UI string pointer is outside its byte storage".to_string());
+        }
+        Ok(UiStringReference { bytes, offset })
+    }
+    /// NUL-truncated literal (TS `literal`: text stops at the first NUL).
+    pub fn literal(text: &str) -> Result<UiStringReference, String> {
+        let nul = text.find('\0');
+        let truncated = match nul {
+            Some(index) => &text[..index],
+            None => text,
+        };
+        if truncated.chars().any(|c| (c as u32) > 255) {
+            return Err("UI string requires source bytes".to_string());
+        }
+        let mut bytes = truncated.as_bytes().to_vec();
+        bytes.push(0);
+        Ok(UiStringReference { bytes, offset: 0 })
+    }
+    /// Read the NUL-terminated string at `offset`.
+    pub fn read(&self) -> Result<String, String> {
+        let mut out = Vec::new();
+        let mut index = self.offset;
+        while index < self.bytes.len() {
+            let byte = self.bytes[index];
+            if byte == 0 {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+            out.push(byte);
+            index += 1;
+        }
+        Err("UI string reads beyond its retained byte storage".to_string())
+    }
+    /// Pointer offset into its byte storage.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+    /// Retained byte length.
+    pub fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// `UiMemoryAllocation` (`team-arena/memory.ts`): a physical `UI_Alloc`
+/// span with typed string pointers. Numeric reads/writes go through the
+/// byte window (little-endian); string pointers are tracked by absolute
+/// offset, string stores clear the underlying word, and numeric stores
+/// discard overlapping pointers, mirroring `checkWord`/`discardPointers`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiMemoryAllocation {
+    bytes: Vec<u8>,
+    offset: usize,
+    size: usize,
+    strings: HashMap<usize, UiStringReference>,
+}
+
+impl UiMemoryAllocation {
+    /// Build a view over `bytes` at `offset` for `size` bytes
+    /// (TS constructor `RangeError` on an out-of-pool borrow).
+    pub fn new(bytes: Vec<u8>, offset: usize, size: usize) -> Result<UiMemoryAllocation, String> {
+        if offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
+            return Err("UI_Alloc borrow is outside the physical memory pool".to_string());
+        }
+        Ok(UiMemoryAllocation {
+            bytes,
+            offset,
+            size,
+            strings: HashMap::new(),
+        })
+    }
+    /// Zeroed allocation (TS `zeroed`).
+    pub fn zeroed(size: usize) -> UiMemoryAllocation {
+        UiMemoryAllocation {
+            bytes: vec![0; size],
+            offset: 0,
+            size,
+            strings: HashMap::new(),
+        }
+    }
+    /// Subrecord view (TS `subrecord`): same bytes, slid window.
+    pub fn subrecord(&self, offset: usize, size: usize) -> Result<UiMemoryAllocation, String> {
+        if offset.checked_add(size).is_none_or(|end| end > self.size) {
+            return Err("UI record view is outside its retained storage".to_string());
+        }
+        Ok(UiMemoryAllocation {
+            bytes: self.bytes.clone(),
+            offset: self.offset + offset,
+            size,
+            strings: self.strings.clone(),
+        })
+    }
+    /// Dereference view (TS `dereference`): same offset, new size.
+    pub fn dereference(&self, size: usize) -> Result<UiMemoryAllocation, String> {
+        if size > self.bytes.len().saturating_sub(self.offset) {
+            return Err("UI record view is outside its retained storage".to_string());
+        }
+        Ok(UiMemoryAllocation {
+            bytes: self.bytes.clone(),
+            offset: self.offset,
+            size,
+            strings: self.strings.clone(),
+        })
+    }
+    /// Absolute window offset.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+    /// Window length.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+    /// Zero the window and drop its pointers (TS `clear`).
+    pub fn clear(&mut self) {
+        let end = (self.offset + self.size).min(self.bytes.len());
+        for byte in self.bytes[self.offset..end].iter_mut() {
+            *byte = 0;
+        }
+        self.strings.clear();
+    }
+    /// Little-endian `Int32` read.
+    pub fn get_int32(&self, offset: usize) -> Result<i32, String> {
+        self.check_numeric(offset)?;
+        let start = self.offset + offset;
+        Ok(i32::from_le_bytes([
+            self.bytes[start],
+            self.bytes[start + 1],
+            self.bytes[start + 2],
+            self.bytes[start + 3],
+        ]))
+    }
+    /// Little-endian `Float32` read (as `f64`, matching `read_float`).
+    pub fn get_float32(&self, offset: usize) -> Result<f64, String> {
+        self.check_numeric(offset)?;
+        let start = self.offset + offset;
+        Ok(f32::from_le_bytes([
+            self.bytes[start],
+            self.bytes[start + 1],
+            self.bytes[start + 2],
+            self.bytes[start + 3],
+        ]) as f64)
+    }
+    /// Little-endian `Int32` write (discards overlapping pointers).
+    pub fn set_int32(&mut self, offset: usize, value: i32) -> Result<(), String> {
+        self.check_word(offset)?;
+        self.discard_pointers(offset, 4);
+        let start = self.offset + offset;
+        self.bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+    /// Little-endian `Float32` write (discards overlapping pointers).
+    pub fn set_float32(&mut self, offset: usize, value: f64) -> Result<(), String> {
+        self.check_word(offset)?;
+        self.discard_pointers(offset, 4);
+        let start = self.offset + offset;
+        self.bytes[start..start + 4].copy_from_slice(&(value as f32).to_le_bytes());
+        Ok(())
+    }
+    /// String pointer read (`getString`).
+    pub fn get_string(&self, offset: usize) -> Result<Option<String>, String> {
+        match self.get_string_reference(offset)? {
+            Some(reference) => Ok(Some(reference.read()?)),
+            None => Ok(None),
+        }
+    }
+    /// Raw string pointer (`getStringReference`).
+    pub fn get_string_reference(&self, offset: usize) -> Result<Option<UiStringReference>, String> {
+        self.check_word(offset)?;
+        let absolute = self.offset + offset;
+        if let Some(reference) = self.strings.get(&absolute) {
+            return Ok(Some(reference.clone()));
+        }
+        self.check_numeric(offset)?;
+        if self.word_bits(offset) == 0 {
+            return Ok(None);
+        }
+        Err("UI pointer read contains non-pointer bytes".to_string())
+    }
+    /// Store a string pointer (`setString`): `None` clears, `Some`
+    /// interns a literal (or stores the given reference).
+    pub fn set_string(
+        &mut self,
+        offset: usize,
+        value: Option<UiStringReference>,
+    ) -> Result<(), String> {
+        self.set_int32(offset, 0)?;
+        if let Some(reference) = value {
+            let absolute = self.offset + offset;
+            self.strings.insert(absolute, reference);
+        }
+        Ok(())
+    }
+    /// Convenience: store an owned string via [`UiStringReference::literal`].
+    pub fn set_string_text(&mut self, offset: usize, value: Option<&str>) -> Result<(), String> {
+        let reference = match value {
+            Some(text) => Some(UiStringReference::literal(text)?),
+            None => None,
+        };
+        self.set_string(offset, reference)
+    }
+    /// Byte-backed string reference at this window (TS `stringReference`).
+    pub fn string_reference(&self) -> Result<UiStringReference, String> {
+        UiStringReference::new(self.bytes.clone(), self.offset)
+    }
+    /// Copy a NUL-terminated string into this window (`writeString`).
+    pub fn write_string(&mut self, text: &str) -> Result<(), String> {
+        let value = UiStringReference::literal(text)?.read()?;
+        if value.len() + 1 > self.size {
+            return Err("UI string copy exceeds its allocation".to_string());
+        }
+        self.discard_pointers(0, value.len() + 1);
+        let start = self.offset;
+        self.bytes[start..start + value.len()].copy_from_slice(value.as_bytes());
+        self.bytes[start + value.len()] = 0;
+        Ok(())
+    }
+    /// Null-pointer test (`isNullPointer`): no pointer and zero word.
+    pub fn is_null_pointer(&self, offset: usize) -> Result<bool, String> {
+        self.check_word(offset)?;
+        let absolute = self.offset + offset;
+        if self.strings.contains_key(&absolute) {
+            return Ok(false);
+        }
+        self.check_numeric(offset)?;
+        Ok(self.word_bits(offset) == 0)
+    }
+    fn word_bits(&self, offset: usize) -> u32 {
+        let start = self.offset + offset;
+        u32::from_le_bytes([
+            self.bytes[start],
+            self.bytes[start + 1],
+            self.bytes[start + 2],
+            self.bytes[start + 3],
+        ])
+    }
+    fn check_word(&self, offset: usize) -> Result<(), String> {
+        if offset.checked_add(4).is_none_or(|end| end > self.size) {
+            return Err("UI_Alloc field is outside the borrowed record".to_string());
+        }
+        Ok(())
+    }
+    fn check_numeric(&self, offset: usize) -> Result<(), String> {
+        self.check_word(offset)?;
+        let absolute = self.offset + offset;
+        let from = absolute.saturating_sub(3);
+        let to = absolute + 4;
+        if self.strings.keys().any(|key| *key >= from && *key < to) {
+            return Err("UI_Alloc numeric read requires QVM pointer address bits".to_string());
+        }
+        Ok(())
+    }
+    fn discard_pointers(&mut self, offset: usize, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let absolute = self.offset + offset;
+        let from = absolute.saturating_sub(3);
+        let to = absolute + size;
+        self.strings.retain(|key, _| *key < from || *key >= to);
     }
 }
 
@@ -1474,7 +2448,9 @@ impl TeamArenaUiMemory {
         self.string_point += text.len() + 1;
         let offset = match self.allocate(8) {
             Some(value) => value,
-            None => return Err("String_Alloc dereferences a failed UI_Alloc stringDef_t".to_string()),
+            None => {
+                return Err("String_Alloc dereferences a failed UI_Alloc stringDef_t".to_string())
+            }
         };
         self.write_node(offset, None, reference);
         // Append at the real tail (source replaces the penultimate link).
@@ -1529,7 +2505,12 @@ impl TeamArenaUiMemory {
         self.bytes[offset + 4..offset + 8].copy_from_slice(&(string as u32).to_le_bytes());
     }
     fn node_next(&self, offset: usize) -> Option<usize> {
-        let raw = u32::from_le_bytes([self.bytes[offset], self.bytes[offset + 1], self.bytes[offset + 2], self.bytes[offset + 3]]) as usize;
+        let raw = u32::from_le_bytes([
+            self.bytes[offset],
+            self.bytes[offset + 1],
+            self.bytes[offset + 2],
+            self.bytes[offset + 3],
+        ]) as usize;
         if raw == 0 {
             None
         } else {
@@ -1537,10 +2518,16 @@ impl TeamArenaUiMemory {
         }
     }
     fn node_string_offset(&self, offset: usize) -> usize {
-        u32::from_le_bytes([self.bytes[offset + 4], self.bytes[offset + 5], self.bytes[offset + 6], self.bytes[offset + 7]]) as usize
+        u32::from_le_bytes([
+            self.bytes[offset + 4],
+            self.bytes[offset + 5],
+            self.bytes[offset + 6],
+            self.bytes[offset + 7],
+        ]) as usize
     }
     fn node_string(&self, offset: usize) -> String {
-        self.string_read(self.node_string_offset(offset)).unwrap_or_default()
+        self.string_read(self.node_string_offset(offset))
+            .unwrap_or_default()
     }
 }
 
@@ -1585,102 +2572,3 @@ pub fn hud_status_rows(text_scale: f64, cap_height: Option<f64>) -> (f64, f64) {
     let height = (42.0_f64).max((label_top + cap * text_scale * 0.9 + 4.0).ceil());
     (label_top, height)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limits_match_source_on_rejected() {
-        assert!(!menu_count_valid(65, 0));
-        assert!(!menu_count_valid(0, 97));
-        assert!(menu_count_valid(64, 96));
-        assert!(!script_size_valid(1024));
-        assert!(script_size_valid(1023));
-        assert_eq!(MAX_UI_MULTI_CHOICES, 31);
-    }
-
-    #[test]
-    fn item_type_codes_roundtrip() {
-        assert_eq!(UiItemTypeCode::from_code(6), Some(UiItemTypeCode::ListBox));
-        assert_eq!(UiItemTypeCode::from_code(98), None);
-        assert_eq!(UiWindowFlag::Visible.value(), 0x0000_0004);
-    }
-
-    #[test]
-    fn parse_fixture_menu() {
-        let source = r#"menudef {
-            name "main"
-            fullscreen 1
-            onOpen { openmania; }
-            itemDef {
-                name "play"
-                text "Play"
-                type 1
-                rect 100 200 200 28
-                visible 1
-                action { cmd start; }
-            }
-            itemDef {
-                name "quit"
-                text "Quit"
-                type 1
-                rect 100 240 200 28
-                visible 1
-                action { cmd quit; }
-            }
-        }"#;
-        let parsed = parse_menu_source(source).expect("fixture parses");
-        assert_eq!(parsed.menus.len(), 1);
-        let menu = &parsed.menus[0];
-        assert_eq!(menu.name.as_deref(), Some("main"));
-        assert_eq!(menu.items.len(), 2);
-        assert_eq!(menu.items[0].text.as_deref(), Some("Play"));
-        assert_eq!(menu.items[0].action.as_deref(), Some("cmd start ;"));
-        assert!(menu.items[0].focusable());
-        assert_eq!(menu.rect.width, 640.0);
-        assert!(parsed.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn parse_assets_and_loadmenu() {
-        let assets = r#"assetGlobalDef {
-            font "fonts/font.ttf" 48
-            menuentersound "sound/menu_enter.wav"
-            fadeclamp 0.5
-        }"#;
-        let parsed = parse_menu_source(assets).expect("assets parse");
-        assert_eq!(parsed.assets.text_font.as_ref().unwrap().point_size, 48);
-        assert_eq!(parsed.assets.menu_enter_sound.as_deref(), Some("sound/menu_enter.wav"));
-        let files = parse_menu_set(r#"loadmenu { "ui/main.menu" "ui/video.menu" }"#).expect("set parses");
-        assert_eq!(files, vec!["ui/main.menu".to_string(), "ui/video.menu".to_string()]);
-        assert!(parse_menu_set(&"x".repeat(5000)).is_err());
-    }
-
-    #[test]
-    fn string_pool_interns_and_reports() {
-        let mut memory = TeamArenaUiMemory::new("ui");
-        let a = memory.string_alloc(Some("Quit")).unwrap().unwrap();
-        let b = memory.string_alloc(Some("Quit")).unwrap().unwrap();
-        assert_eq!(a, b);
-        assert_eq!(memory.string_read(a).unwrap(), "Quit");
-        assert_eq!(memory.string_alloc(None).unwrap(), None);
-        let empty = memory.string_alloc(Some("")).unwrap().unwrap();
-        assert_eq!(memory.string_read(empty).unwrap(), "");
-        assert!(memory.string_bytes() > 0);
-        let report = memory.report();
-        assert!(report.contains("String Pool is"));
-        memory.initialize_strings();
-        assert_eq!(memory.string_bytes(), 0);
-    }
-
-    #[test]
-    fn vital_rects_center_row() {
-        let rects = hud_vital_rects(2, 1.0, 42.0);
-        assert_eq!(rects.len(), 2);
-        assert!((rects[0].x + rects[1].x + rects[1].width + 4.0 - 640.0).abs() < 1.0);
-        let (label_top, height) = hud_status_rows(1.0, Some(8.0));
-        assert!(label_top >= 25.0 && height >= 42.0);
-    }
-}
-

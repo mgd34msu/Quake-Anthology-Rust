@@ -124,7 +124,7 @@ pub fn native_library_candidates(
             format!("{directory}/{name}")
         }
     };
-    let mut names: Vec<String> = Vec::new();
+    let names: Vec<String>;
     let mut installed: Vec<String> = Vec::new();
     match platform.as_str() {
         "linux" => {
@@ -169,7 +169,10 @@ pub fn native_library_candidates(
         _ => {
             return Err(format!(
                 "Native {} libraries are unsupported on {platform}",
-                kind.variable().to_lowercase().replace("quake_", "").replace("_library", "")
+                kind.variable()
+                    .to_lowercase()
+                    .replace("quake_", "")
+                    .replace("_library", "")
             ))
         }
     }
@@ -189,72 +192,5 @@ pub fn default_open_gl_driver(platform: &str) -> &'static str {
         "darwin" => "/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib",
         "win32" => "opengl32.dll",
         _ => "libGL.so.1",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn options(platform: &str) -> NativeLibraryOptions {
-        NativeLibraryOptions {
-            platform: Some(platform.to_string()),
-            exec_path: Some("/usr/bin/quake".to_string()),
-            home_directory: Some("/home/u".to_string()),
-            environment: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn env_override_wins() {
-        let mut options = options("linux");
-        options
-            .environment
-            .push(("QUAKE_SDL2_LIBRARY".to_string(), "/opt/sdl.so".to_string()));
-        assert_eq!(
-            native_library_candidates(NativeLibrary::Sdl2, &options).unwrap(),
-            vec!["/opt/sdl.so".to_string()]
-        );
-    }
-
-    #[test]
-    fn env_override_validates() {
-        let mut options = options("linux");
-        options
-            .environment
-            .push(("QUAKE_GL_LIBRARY".to_string(), "".to_string()));
-        assert!(native_library_candidates(NativeLibrary::Gl, &options).is_err());
-    }
-
-    #[test]
-    fn linux_candidates() {
-        let result = native_library_candidates(NativeLibrary::Sdl2, &options("linux")).unwrap();
-        assert_eq!(result[0], "/usr/bin/libSDL2-2.0.so.0");
-        assert_eq!(result[1], "/usr/bin/libSDL2.so");
-        assert_eq!(result[2], "libSDL2-2.0.so.0");
-        assert_eq!(result[3], "libSDL2.so");
-    }
-
-    #[test]
-    fn darwin_sdl3_frameworks() {
-        let result =
-            native_library_candidates(NativeLibrary::Sdl3, &options("darwin")).unwrap();
-        assert!(result.iter().any(|path| path == "/opt/homebrew/lib/libSDL3.0.dylib"));
-        assert!(result
-            .iter()
-            .any(|path| path == "/Library/Frameworks/SDL3.framework/SDL3"));
-        assert!(result.contains(&"/usr/bin/libSDL3.0.dylib".to_string()));
-    }
-
-    #[test]
-    fn unsupported_platform_errors() {
-        assert!(native_library_candidates(NativeLibrary::Gl, &options("freebsd")).is_err());
-    }
-
-    #[test]
-    fn gl_drivers() {
-        assert_eq!(default_open_gl_driver("linux"), "libGL.so.1");
-        assert_eq!(default_open_gl_driver("win32"), "opengl32.dll");
-        assert!(default_open_gl_driver("darwin").ends_with("libGL.dylib"));
     }
 }

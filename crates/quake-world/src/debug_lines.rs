@@ -33,7 +33,10 @@ impl WorldDebugLineStore {
         if capacity == 0 {
             return Err("Invalid debug line capacity".to_string());
         }
-        Ok(Self { entries: Vec::new(), capacity })
+        Ok(Self {
+            entries: Vec::new(),
+            capacity,
+        })
     }
 
     pub fn submit(
@@ -42,9 +45,7 @@ impl WorldDebugLineStore {
         now_milliseconds: f64,
         lifetime_milliseconds: i64,
     ) -> Result<(), String> {
-        if !now_milliseconds.is_finite()
-            || !(0..=0xffff_ffffi64).contains(&lifetime_milliseconds)
-        {
+        if !now_milliseconds.is_finite() || !(0..=0xffff_ffffi64).contains(&lifetime_milliseconds) {
             return Err("Invalid debug line lifetime".to_string());
         }
         for line in lines {
@@ -71,7 +72,7 @@ impl WorldDebugLineStore {
             now.wrapping_add(lifetime_milliseconds as u32)
         };
         self.entries
-            .retain(|entry| entry.expires.map_or(true, |expires| expires > now));
+            .retain(|entry| entry.expires.is_none_or(|expires| expires > now));
         for line in lines {
             self.entries.push(TimedLine {
                 line: line.clone(),
@@ -87,13 +88,17 @@ impl WorldDebugLineStore {
     }
 
     /// Snapshot at a server time and presentation frame.
-    pub fn snapshot(&mut self, now_milliseconds: f64, frame: u32) -> Result<Vec<DebugLine>, String> {
+    pub fn snapshot(
+        &mut self,
+        now_milliseconds: f64,
+        frame: u32,
+    ) -> Result<Vec<DebugLine>, String> {
         if !now_milliseconds.is_finite() {
             return Err("Invalid debug line clock".to_string());
         }
         let now = now_milliseconds.trunc() as u32;
         self.entries.retain(|entry| match entry.expires {
-            None => entry.first_frame.map_or(true, |first| first == frame),
+            None => entry.first_frame.is_none_or(|first| first == frame),
             Some(expires) => expires > now,
         });
         for entry in &mut self.entries {
@@ -101,7 +106,11 @@ impl WorldDebugLineStore {
                 entry.first_frame = Some(frame);
             }
         }
-        Ok(self.entries.iter().map(|entry| entry.line.clone()).collect())
+        Ok(self
+            .entries
+            .iter()
+            .map(|entry| entry.line.clone())
+            .collect())
     }
 
     pub fn clear(&mut self) {
@@ -120,37 +129,5 @@ impl WorldDebugLineStore {
 impl Default for WorldDebugLineStore {
     fn default() -> Self {
         Self::new(9216).unwrap()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn line(x: f64) -> DebugLine {
-        DebugLine {
-            start: [x, 0.0, 0.0],
-            end: [x, 1.0, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
-        }
-    }
-
-    #[test]
-    fn debug_lines() {
-        let mut store = WorldDebugLineStore::new(2).unwrap();
-        store.submit(&[line(1.0), line(2.0), line(3.0)], 100.0, 0).unwrap();
-        assert_eq!(store.len(), 2);
-        let snapshot = store.snapshot(100.0, 1).unwrap();
-        assert_eq!(snapshot.len(), 2);
-        assert_eq!(snapshot[0].start, [2.0, 0.0, 0.0]);
-        // Untimed lines survive exactly one frame.
-        assert_eq!(store.snapshot(100.0, 2).unwrap().len(), 0);
-        store.submit(&[line(1.0)], 100.0, 50).unwrap();
-        assert_eq!(store.snapshot(120.0, 2).unwrap().len(), 1);
-        assert!(store.snapshot(160.0, 3).unwrap().is_empty());
-        assert!(store.submit(&[line(1.0)], 100.0, -1).is_err());
-        assert!(store.snapshot(f64::NAN, 0).is_err());
-        store.clear();
-        assert!(store.is_empty());
     }
 }

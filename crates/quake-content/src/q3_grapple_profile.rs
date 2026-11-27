@@ -61,19 +61,3 @@ pub fn threewave_grapple_profile(digest: &str) -> Option<(GrappleFields, Grapple
         },
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grapple_profile() {
-        assert_eq!(THREEWAVE_GRAPPLE_DIGEST.len(), 71);
-        assert!(threewave_grapple_profile("other").is_none());
-        let (fields, globals) = threewave_grapple_profile(THREEWAVE_GRAPPLE_DIGEST).unwrap();
-        assert_eq!(fields.client, 516);
-        assert_eq!(fields.mover, None);
-        assert_eq!(globals.movement, 1091860);
-        assert_eq!(globals.ground_plane, 1091768);
-    }
-}

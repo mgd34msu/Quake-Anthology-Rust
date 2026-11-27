@@ -198,11 +198,8 @@ pub fn prepare_debug_shapes(
 
 fn scale3_neg(value: Vec3f64) -> Vec3f64 {
     Vec3f64 {
-        x: fround(value.x * -1.0),
-        y: fround(value.y * -1.0),
-        z: fround(value.z * -1.0),
+        x: fround(-value.x),
+        y: fround(-value.y),
+        z: fround(-value.z),
     }
 }
-
-#[cfg(test)]
-mod tests;

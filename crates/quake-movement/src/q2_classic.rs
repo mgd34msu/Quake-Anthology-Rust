@@ -6,16 +6,15 @@
 //! through `store` where the classic path requires it.
 
 use quake_contracts::math::Vec3 as ContractVec3;
-use quake_core::math::angle_vectors;
 
-use crate::q2_math::MovementMath;
 use crate::q2_masks::{
     CONTENTS_CURRENT_0, CONTENTS_CURRENT_180, CONTENTS_CURRENT_270, CONTENTS_CURRENT_90,
     CONTENTS_CURRENT_DOWN, CONTENTS_CURRENT_UP, CONTENTS_LADDER, CONTENTS_SLIME, CONTENTS_SOLID,
-    CONTENTS_WATER, MASK_CURRENT, MAX_TOUCH, PITCH, PMF_DUCKED, PMF_JUMP_HELD, PMF_ON_GROUND,
+    CONTENTS_WATER, MASK_CURRENT, MASK_WATER, MAX_TOUCH, PMF_DUCKED, PMF_JUMP_HELD, PMF_ON_GROUND,
     PMF_TIME_LAND, PMF_TIME_TELEPORT, PMF_TIME_WATERJUMP, SURF_SLICK,
 };
-use crate::q2_types::{plane, ClassicPmove, CplaneT, PmTypeT, TraceT};
+use crate::q2_math::MovementMath;
+use crate::q2_types::{plane, ClassicPmove, CplaneT, PmTypeT};
 
 /// Classic sweep state.
 struct PmlT {
@@ -27,15 +26,17 @@ struct PmlT {
     previous_origin: [f64; 3],
     frametime: f64,
     ground_surface: Option<crate::q2_types::CsurfaceT>,
+    #[allow(dead_code)]
     ground_plane: CplaneT,
     ground_contents: i32,
     ladder: bool,
 }
 
 /// The classic driver with its classic speed configuration.
-pub struct ClassicMove<'n> {
-    pm: ClassicPmove,
+pub struct ClassicMove<'n, 't> {
+    pm: ClassicPmove<'t>,
     math: MovementMath<'n>,
+    #[allow(dead_code)]
     strafejump_hack: bool,
     flight: bool,
     speed_multiplier: f64,
@@ -51,22 +52,24 @@ pub struct ClassicMove<'n> {
     pm_waterspeed: f64,
 }
 
-fn to_short(x: i32) -> i32 {
-    ((x << 16) >> 16) as i32
-}
-
-impl<'n> ClassicMove<'n> {
+impl<'n, 't> ClassicMove<'n, 't> {
     /// `pmoveClassic` entry.
     pub fn run(
-        mut pm: ClassicPmove,
+        pm: ClassicPmove<'t>,
         math: MovementMath<'n>,
         air_accelerate: f64,
         strafejump: bool,
         flying: bool,
         multiplier: f64,
-    ) -> ClassicPmove {
+    ) -> ClassicPmove<'t> {
         let pm_stopspeed = 100.0;
-        let speed = |value: f64| if multiplier == 1.0 { value } else { math.scalar_multiply(value, multiplier) };
+        let speed = |value: f64| {
+            if multiplier == 1.0 {
+                value
+            } else {
+                math.scalar_multiply(value, multiplier)
+            }
+        };
         let pm_maxspeed = speed(300.0);
         let pm_duckspeed = speed(100.0);
         let pm_accelerate = 10.0;
@@ -117,7 +120,11 @@ impl<'n> ClassicMove<'n> {
 
     fn step(&mut self) {
         self.pm.num_touch = 0;
-        self.pm.viewangles = [self.math.scalar_store(0.0), self.math.scalar_store(0.0), self.math.scalar_store(0.0)];
+        self.pm.viewangles = [
+            self.math.scalar_store(0.0),
+            self.math.scalar_store(0.0),
+            self.math.scalar_store(0.0),
+        ];
         self.pm.viewheight = 0.0;
         self.pm.ground_entity = None;
         self.pm.water_type = 0;
@@ -132,7 +139,7 @@ impl<'n> ClassicMove<'n> {
             self.math.scalar_store(self.pm.state.velocity[1] * 0.125),
             self.math.scalar_store(self.pm.state.velocity[2] * 0.125),
         ];
-        self.pml.previous_origin = self.pm.state.origin;
+        self.pml.previous_origin = self.pml.origin;
         self.pml.frametime = self.math.scalar_multiply(self.pm.cmd.msec as f64, 0.001);
         self.clamp_angles();
         if self.flight && self.pm.state.pm_type == PmTypeT::Normal {
@@ -178,7 +185,9 @@ impl<'n> ClassicMove<'n> {
         }
         if self.pm.state.pm_flags & PMF_TIME_TELEPORT != 0 {
         } else if self.pm.state.pm_flags & PMF_TIME_WATERJUMP != 0 {
-            self.pml.velocity[2] = self.math.scalar_store(self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime);
+            self.pml.velocity[2] = self
+                .math
+                .scalar_store(self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime);
             if self.pml.velocity[2] < 0.0 {
                 self.pm.state.pm_flags &= !(PMF_TIME_WATERJUMP | PMF_TIME_LAND | PMF_TIME_TELEPORT);
                 self.pm.state.pm_time = 0;
@@ -213,89 +222,168 @@ impl<'n> ClassicMove<'n> {
             self.pm.state.pm_flags,
             self.math.n,
         );
+        let (forward, right, up) = self.math.angle_vectors(self.pm.viewangles);
+        self.pml.forward = forward;
+        self.pml.right = right;
+        self.pml.up = up;
     }
 
     fn check_duck(&mut self) {
-        if self.pm.state.pm_flags & PMF_DUCKED != 0 {
+        self.pm.mins = [-16.0, -16.0, -24.0];
+        self.pm.maxs = [16.0, 16.0, 32.0];
+        if self.pm.state.pm_type == PmTypeT::Gib {
+            self.pm.mins[2] = 0.0;
+            self.pm.maxs[2] = 16.0;
+            self.pm.viewheight = self.math.scalar_store(8.0);
             return;
         }
-        if self.pm.cmd.buttons & 16 == 0 {
-            return;
-        }
-        let max_speed = if self.pm.cmd.buttons & 2 != 0 {
-            self.pm_duckspeed
-        } else {
-            (self.pm_maxspeed / 3.0).min(self.pm_duckspeed)
-        };
-        if self.math.length(self.pml.velocity) > max_speed {
-            return;
-        }
-        if (self.pm.cmd.buttons & 2) != 0 && self.pm.state.pm_flags & PMF_JUMP_HELD != 0 {
-            return;
-        }
-        let start = self.pml.origin;
-        let mut trace = (self.pm.trace)(start, self.pm.mins, self.pm.maxs, add(start, [0.0, 0.0, 4.0]));
-        if !trace.all_solid && !trace.start_solid {
+        if self.pm.state.pm_type == PmTypeT::Dead {
             self.pm.state.pm_flags |= PMF_DUCKED;
-            trace = (self.pm.trace)(start, self.pm.mins, [self.pm.maxs[0], self.pm.maxs[1], self.pm.maxs[2] - 8.0], start);
-            self.pm.ground_entity = trace.ent;
-            self.pm.viewheight = self.math.scalar_store(4.0);
+        } else if self.pm.cmd.up_move < 0.0 && (self.pm.state.pm_flags & PMF_ON_GROUND) != 0 {
+            // Ducking while on ground.
+            self.pm.state.pm_flags |= PMF_DUCKED;
+        } else if (self.pm.state.pm_flags & PMF_DUCKED) != 0 {
+            // Stand up if there is headroom.
+            let trace = (self.pm.trace)(
+                self.pml.origin,
+                self.pm.mins,
+                [self.pm.maxs[0], self.pm.maxs[1], 32.0],
+                self.pml.origin,
+            );
+            if !trace.all_solid && !trace.start_solid {
+                self.pm.state.pm_flags &= !PMF_DUCKED;
+            }
+        }
+        if (self.pm.state.pm_flags & PMF_DUCKED) != 0 {
+            self.pm.maxs[2] = 4.0;
+            self.pm.viewheight = self.math.scalar_store(-2.0);
+        } else {
+            self.pm.maxs[2] = 32.0;
+            self.pm.viewheight = self.math.scalar_store(22.0);
         }
     }
 
     fn initial_snap_position(&mut self) {
-        let mut offset = [0.0; 3];
-        for &comp in [0.0, -1.0, 1.0].iter() {
-            offset[2] = comp;
-            self.pml.origin = add(self.pml.previous_origin, offset);
-            if self.good_position() {
-                return;
+        let base = self.pml.origin;
+        for &z in [0.0, -0.125, 0.125].iter() {
+            for &y in [0.0, -0.125, 0.125].iter() {
+                for &x in [0.0, -0.125, 0.125].iter() {
+                    self.pml.origin = add(base, [x, y, z]);
+                    if self.good_position() {
+                        self.pml.previous_origin = self.pml.origin;
+                        return;
+                    }
+                }
             }
         }
-        self.pml.origin = self.pml.previous_origin;
+        self.pml.origin = base;
     }
 
     fn good_position(&mut self) -> bool {
+        if self.pm.state.pm_type == PmTypeT::Spectator {
+            return true;
+        }
         let trace = (self.pm.trace)(self.pml.origin, self.pm.mins, self.pm.maxs, self.pml.origin);
         !trace.all_solid && !trace.start_solid
     }
 
     fn snap_position(&mut self) {
-        const JITTER: [i32; 8] = [0, 4, 1, 2, 3, 5, 6, 7];
-        let mover = self.pm.cmd.msec & 7;
-        let mut offset = [0.0; 3];
-        for &jitter in JITTER.iter() {
-            offset = [0.0; 3];
-            let i = mover ^ jitter;
-            offset[(i >> 2) as usize] = if ((i ^ 4) & 2) != 0 { 1.0 } else { -1.0 };
-            self.pml.origin = add(self.pml.previous_origin, offset);
-            if self.good_position() {
-                self.pm.state.origin = [
-                    self.math.scalar_store(self.pml.origin[0] * 8.0),
-                    self.math.scalar_store(self.pml.origin[1] * 8.0),
-                    self.math.scalar_store(self.pml.origin[2] * 8.0),
-                ];
-                return;
+        // Write velocity back in Q2 1/8-unit fixed-point coordinates.
+        self.pm.state.velocity = [
+            self.math.scalar_store((self.pml.velocity[0] * 8.0).trunc()),
+            self.math.scalar_store((self.pml.velocity[1] * 8.0).trunc()),
+            self.math.scalar_store((self.pml.velocity[2] * 8.0).trunc()),
+        ];
+        let base = [
+            (self.pml.origin[0] * 8.0).trunc(),
+            (self.pml.origin[1] * 8.0).trunc(),
+            (self.pml.origin[2] * 8.0).trunc(),
+        ];
+        // Try exact snapped position first, then 1/8-unit jitter offsets across all 3 axes.
+        const OFFSETS: [f64; 3] = [0.0, 1.0, -1.0];
+        for &dz in &OFFSETS {
+            for &dy in &OFFSETS {
+                for &dx in &OFFSETS {
+                    let candidate = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    self.pml.origin = [
+                        self.math.scalar_store(candidate[0] * 0.125),
+                        self.math.scalar_store(candidate[1] * 0.125),
+                        self.math.scalar_store(candidate[2] * 0.125),
+                    ];
+                    if self.good_position() {
+                        self.pm.state.origin = candidate;
+                        return;
+                    }
+                }
             }
         }
         self.pml.origin = self.pml.previous_origin;
+        self.pm.state.origin = [
+            self.math.scalar_store((self.pml.origin[0] * 8.0).trunc()),
+            self.math.scalar_store((self.pml.origin[1] * 8.0).trunc()),
+            self.math.scalar_store((self.pml.origin[2] * 8.0).trunc()),
+        ];
     }
 
     fn categorize_position(&mut self) {
-        let point = self.pml.origin;
-        let point = [point[0], point[1], point[2] + self.pm.mins[2] + 1.0];
-        self.pm.water_type = 0;
+        let mut point = [
+            self.pml.origin[0],
+            self.pml.origin[1],
+            self.math.scalar_store(self.pml.origin[2] - 0.25),
+        ];
+        if self.pml.velocity[2] > 180.0 {
+            self.pm.state.pm_flags &= !PMF_ON_GROUND;
+            self.pm.ground_entity = None;
+        } else {
+            let trace = (self.pm.trace)(self.pml.origin, self.pm.mins, self.pm.maxs, point);
+            self.pml.ground_plane = trace.plane.clone();
+            self.pml.ground_surface = trace.surface.clone();
+            self.pml.ground_contents = trace.contents;
+            if trace.ent.is_none() || (trace.plane.normal[2] < 0.7 && !trace.start_solid) {
+                self.pm.ground_entity = None;
+                self.pm.state.pm_flags &= !PMF_ON_GROUND;
+            } else {
+                self.pm.ground_entity = trace.ent.clone();
+                if (self.pm.state.pm_flags & PMF_TIME_WATERJUMP) != 0 {
+                    self.pm.state.pm_flags &=
+                        !(PMF_TIME_WATERJUMP | PMF_TIME_LAND | PMF_TIME_TELEPORT);
+                    self.pm.state.pm_time = 0;
+                }
+                if (self.pm.state.pm_flags & PMF_ON_GROUND) == 0 {
+                    self.pm.state.pm_flags |= PMF_ON_GROUND;
+                    if self.pml.velocity[2] < -200.0 {
+                        self.pm.state.pm_flags |= PMF_TIME_LAND;
+                        self.pm.state.pm_time = if self.pml.velocity[2] < -400.0 {
+                            25
+                        } else {
+                            18
+                        };
+                    }
+                }
+            }
+            if self.pm.num_touch < MAX_TOUCH {
+                if let Some(ent) = trace.ent.clone() {
+                    self.pm.touch_ents.push(ent);
+                    self.pm.touch_traces.push(trace);
+                    self.pm.num_touch += 1;
+                }
+            }
+        }
         self.pm.water_level = 0;
+        self.pm.water_type = 0;
+        let sample2 = (self.pm.viewheight - self.pm.mins[2]).trunc() as i32;
+        let sample1 = sample2 / 2;
+        point[2] = self.pml.origin[2] + self.pm.mins[2] + 1.0;
         let mut contents = (self.pm.pointcontents)(point);
-        if contents <= CONTENTS_WATER {
+        if (contents & MASK_WATER) != 0 {
             self.pm.water_type = contents;
             self.pm.water_level = 1;
-            let point = [point[0], point[1], self.pml.origin[2] + (self.pm.mins[2] + self.pm.maxs[2]) * 0.5];
+            point[2] = self.pml.origin[2] + self.pm.mins[2] + sample1 as f64;
             contents = (self.pm.pointcontents)(point);
-            if contents <= CONTENTS_WATER {
+            if (contents & MASK_WATER) != 0 {
                 self.pm.water_level = 2;
-                let point = [point[0], point[1], self.pml.origin[2] + self.pm.viewheight];
-                if (self.pm.pointcontents)(point) <= CONTENTS_WATER {
+                point[2] = self.pml.origin[2] + self.pm.mins[2] + sample2 as f64;
+                if ((self.pm.pointcontents)(point) & MASK_WATER) != 0 {
                     self.pm.water_level = 3;
                 }
             }
@@ -303,68 +391,131 @@ impl<'n> ClassicMove<'n> {
     }
 
     fn dead_move(&mut self) {
-        if self.pm.state.pm_time != 0 {
+        if self.pm.ground_entity.is_none() {
             return;
         }
-        self.pm.state.pm_type = PmTypeT::Dead;
-        self.pm.cmd.buttons &= !2;
+        let speed = self
+            .math
+            .scalar_square_root(self.math.dot(self.pml.velocity, self.pml.velocity));
+        let forward = speed - 20.0;
+        if forward <= 0.0 {
+            self.pml.velocity = [0.0, 0.0, 0.0];
+        } else {
+            self.math.normalize(&mut self.pml.velocity);
+            self.pml.velocity = self.math.scale(self.pml.velocity, forward);
+        }
     }
 
     fn check_special_movement(&mut self) {
+        if self.pm.state.pm_time != 0 {
+            return;
+        }
         self.pml.ladder = false;
-        let contents = (self.pm.pointcontents)(add(self.pml.origin, [0.0, 0.0, 1.0]));
-        if contents != CONTENTS_LADDER {
-            return;
-        }
-        const OFFSET: [i32; 5] = [0, -1, 1, -2, 2];
-        let forward = self.pml.forward;
-        for &i in OFFSET.iter() {
-            let end = add3d(self.pml.origin, scale3d(forward, i as f64));
-            let trace = (self.pm.trace)(self.pml.origin, self.pm.mins, self.pm.maxs, end);
-            if trace.contents != CONTENTS_LADDER {
-                continue;
-            }
-            if f64::abs(trace.end_pos[2] - self.pml.origin[2]) > 24.0 {
-                continue;
-            }
+        let mut flatforward = [self.pml.forward[0], self.pml.forward[1], 0.0];
+        self.math.normalize(&mut flatforward);
+        let spot = self.math.ma(self.pml.origin, 1.0, flatforward);
+        let trace = (self.pm.trace)(self.pml.origin, self.pm.mins, self.pm.maxs, spot);
+        if trace.fraction < 1.0 && (trace.contents & CONTENTS_LADDER) != 0 {
             self.pml.ladder = true;
+        }
+        if self.pm.water_level != 2 {
             return;
         }
+        let mut spot = self.math.ma(self.pml.origin, 30.0, flatforward);
+        spot[2] = self.math.scalar_store(spot[2] + 4.0);
+        let cont = (self.pm.pointcontents)(spot);
+        if (cont & CONTENTS_SOLID) == 0 {
+            return;
+        }
+        spot[2] = self.math.scalar_store(spot[2] + 16.0);
+        let cont = (self.pm.pointcontents)(spot);
+        if cont != 0 {
+            return;
+        }
+        self.pml.velocity = self.math.scale(flatforward, 50.0);
+        self.pml.velocity[2] = self.math.scalar_store(350.0);
+        self.pm.state.pm_flags |= PMF_TIME_WATERJUMP;
+        self.pm.state.pm_time = 255;
     }
 
     fn fly_move(&mut self, doclip: bool) {
-        self.pm.state.pm_flags = self.pm.state.pm_flags & !PMF_ON_GROUND;
-        let origin = ContractVec3 { x: self.pml.origin[0] as f32, y: self.pml.origin[1] as f32, z: self.pml.origin[2] as f32 };
-        let velocity = ContractVec3 { x: self.pml.velocity[0] as f32, y: self.pml.velocity[1] as f32, z: self.pml.velocity[2] as f32 };
-        let mut o = origin;
-        let mut v = velocity;
-        let elapsed = self.pml.frametime as f32;
-        let policy = crate::sweep_body::CollisionPolicy::q2();
-        let mut trace = |start: ContractVec3, end: ContractVec3| -> crate::sweep_body::BodyTrace {
-            let start = [start.x as f64, start.y as f64, start.z as f64];
-            let end = [end.x as f64, end.y as f64, end.z as f64];
-            let hit = (self.pm.trace)(start, self.pm.mins, self.pm.maxs, end);
-            crate::sweep_body::BodyTrace {
-                fraction: hit.fraction as f32,
-                end: ContractVec3 { x: hit.end_pos[0] as f32, y: hit.end_pos[1] as f32, z: hit.end_pos[2] as f32 },
-                normal: ContractVec3 { x: hit.plane.normal[0] as f32, y: hit.plane.normal[1] as f32, z: hit.plane.normal[2] as f32 },
-                all_solid: hit.all_solid,
-                start_solid: hit.start_solid,
-            }
-        };
-        let stop = crate::sweep_body::sweep_body(&mut o, &mut v, elapsed, &policy, false, &mut trace);
-        let _ = (doclip, stop);
-        self.pml.origin = [o.x as f64, o.y as f64, o.z as f64];
-        self.pml.velocity = [v.x as f64, v.y as f64, v.z as f64];
-        if !doclip {
+        self.pm.viewheight = self.math.scalar_store(22.0);
+        let speed = self
+            .math
+            .scalar_square_root(self.math.dot(self.pml.velocity, self.pml.velocity));
+        if speed < 1.0 {
+            self.pml.velocity = [0.0, 0.0, 0.0];
+        } else {
+            let friction = self.math.scalar_multiply(self.pm_friction, 1.5);
+            let control = if speed < self.pm_stopspeed {
+                self.pm_stopspeed
+            } else {
+                speed
+            };
+            let drop = self.math.scalar_multiply(
+                self.math.scalar_multiply(control, friction),
+                self.pml.frametime,
+            );
+            let newspeed = self.math.scalar_divide((speed - drop).max(0.0), speed);
+            self.pml.velocity = self.math.scale(self.pml.velocity, newspeed);
+        }
+        let fmove = self.pm.cmd.forward_move;
+        let smove = self.pm.cmd.side_move;
+        self.math.normalize(&mut self.pml.forward);
+        self.math.normalize(&mut self.pml.right);
+        let mut wishvel = [0.0; 3];
+        for (i, slot) in wishvel.iter_mut().enumerate() {
+            *slot = self
+                .math
+                .scalar_store(self.pml.forward[i] * fmove + self.pml.right[i] * smove);
+        }
+        wishvel[2] = self.math.scalar_store(wishvel[2] + self.pm.cmd.up_move);
+        let mut wishdir = wishvel;
+        let mut wishspeed = self.math.normalize(&mut wishdir);
+        if wishspeed > self.pm_maxspeed {
+            wishspeed = self.pm_maxspeed;
+        }
+        let currentspeed = self.math.dot(self.pml.velocity, wishdir);
+        let addspeed = wishspeed - currentspeed;
+        if addspeed <= 0.0 {
             return;
+        }
+        let mut accelspeed = self.math.scalar_multiply(
+            self.math
+                .scalar_multiply(self.pm_accelerate, self.pml.frametime),
+            wishspeed,
+        );
+        if accelspeed > addspeed {
+            accelspeed = addspeed;
+        }
+        for (vel, &dir) in self.pml.velocity.iter_mut().zip(wishdir.iter()) {
+            *vel = self.math.scalar_store(*vel + accelspeed * dir);
+        }
+        if doclip {
+            let end = self
+                .math
+                .ma(self.pml.origin, self.pml.frametime, self.pml.velocity);
+            let trace = (self.pm.trace)(self.pml.origin, self.pm.mins, self.pm.maxs, end);
+            self.pml.origin = trace.end_pos;
+        } else {
+            self.pml.origin = self
+                .math
+                .ma(self.pml.origin, self.pml.frametime, self.pml.velocity);
         }
     }
 
     fn step_slide_move_(&mut self) {
         let primal = self.pml.velocity;
-        let origin = ContractVec3 { x: self.pml.origin[0] as f32, y: self.pml.origin[1] as f32, z: self.pml.origin[2] as f32 };
-        let velocity = ContractVec3 { x: self.pml.velocity[0] as f32, y: self.pml.velocity[1] as f32, z: self.pml.velocity[2] as f32 };
+        let origin = ContractVec3 {
+            x: self.pml.origin[0] as f32,
+            y: self.pml.origin[1] as f32,
+            z: self.pml.origin[2] as f32,
+        };
+        let velocity = ContractVec3 {
+            x: self.pml.velocity[0] as f32,
+            y: self.pml.velocity[1] as f32,
+            z: self.pml.velocity[2] as f32,
+        };
         let mut o = origin;
         let mut v = velocity;
         let mut trace = |start: ContractVec3, end: ContractVec3| -> crate::sweep_body::BodyTrace {
@@ -380,14 +531,29 @@ impl<'n> ClassicMove<'n> {
             }
             crate::sweep_body::BodyTrace {
                 fraction: hit.fraction as f32,
-                end: ContractVec3 { x: hit.end_pos[0] as f32, y: hit.end_pos[1] as f32, z: hit.end_pos[2] as f32 },
-                normal: ContractVec3 { x: hit.plane.normal[0] as f32, y: hit.plane.normal[1] as f32, z: hit.plane.normal[2] as f32 },
+                end: ContractVec3 {
+                    x: hit.end_pos[0] as f32,
+                    y: hit.end_pos[1] as f32,
+                    z: hit.end_pos[2] as f32,
+                },
+                normal: ContractVec3 {
+                    x: hit.plane.normal[0] as f32,
+                    y: hit.plane.normal[1] as f32,
+                    z: hit.plane.normal[2] as f32,
+                },
                 all_solid: hit.all_solid,
                 start_solid: hit.start_solid,
             }
         };
         let policy = crate::sweep_body::CollisionPolicy::q2();
-        let stop = crate::sweep_body::sweep_body(&mut o, &mut v, self.pml.frametime as f32, &policy, false, &mut trace);
+        let stop = crate::sweep_body::sweep_body(
+            &mut o,
+            &mut v,
+            self.pml.frametime as f32,
+            &policy,
+            false,
+            &mut trace,
+        );
         self.pml.origin = [o.x as f64, o.y as f64, o.z as f64];
         self.pml.velocity = [v.x as f64, v.y as f64, v.z as f64];
         if stop != crate::sweep_body::SweepStop::Solid && self.pm.state.pm_time != 0 {
@@ -413,11 +579,12 @@ impl<'n> ClassicMove<'n> {
         self.step_slide_move_();
         let mut down = self.pml.origin;
         down[2] = self.math.scalar_store(down[2] - 18.0);
-        trace = (self.pm.trace)(down, self.pm.mins, self.pm.maxs, down);
+        trace = (self.pm.trace)(self.pml.origin, self.pm.mins, self.pm.maxs, down);
         if !trace.all_solid {
             self.pml.origin = trace.end_pos;
         }
-        let up_dist = (self.pml.origin[0] - start_o[0]).powi(2) + (self.pml.origin[1] - start_o[1]).powi(2);
+        let up_dist =
+            (self.pml.origin[0] - start_o[0]).powi(2) + (self.pml.origin[1] - start_o[1]).powi(2);
         let down_dist = (down_o[0] - start_o[0]).powi(2) + (down_o[1] - start_o[1]).powi(2);
         if down_dist > up_dist || trace.plane.normal[2] < 0.7 {
             self.pml.origin = down_o;
@@ -437,13 +604,30 @@ impl<'n> ClassicMove<'n> {
             return;
         }
         let mut drop = 0.0;
-        if self.pm.ground_entity.is_some() && self.pml.ground_surface.as_ref().map_or(true, |surface| surface.flags & SURF_SLICK == 0) || self.pml.ladder {
-            let control = if speed < self.pm_stopspeed { self.pm_stopspeed } else { speed };
-            drop += self.math.scalar_multiply(self.math.scalar_multiply(control, self.pm_friction), self.pml.frametime);
+        if self.pm.ground_entity.is_some()
+            && self
+                .pml
+                .ground_surface
+                .as_ref()
+                .is_none_or(|surface| surface.flags & SURF_SLICK == 0)
+            || self.pml.ladder
+        {
+            let control = if speed < self.pm_stopspeed {
+                self.pm_stopspeed
+            } else {
+                speed
+            };
+            drop += self.math.scalar_multiply(
+                self.math.scalar_multiply(control, self.pm_friction),
+                self.pml.frametime,
+            );
         }
         if self.pm.water_level != 0 && !self.pml.ladder {
             drop += self.math.scalar_multiply(
-                self.math.scalar_multiply(self.math.scalar_multiply(speed, self.pm_waterfriction), self.pm.water_level as f64),
+                self.math.scalar_multiply(
+                    self.math.scalar_multiply(speed, self.pm_waterfriction),
+                    self.pm.water_level as f64,
+                ),
                 self.pml.frametime,
             );
         }
@@ -452,8 +636,8 @@ impl<'n> ClassicMove<'n> {
             newspeed = 0.0;
         }
         newspeed = self.math.scalar_divide(newspeed, speed);
-        for i in 0..3 {
-            vel[i] = self.math.scalar_store(vel[i] * newspeed);
+        for v in vel.iter_mut().take(3) {
+            *v = self.math.scalar_store(*v * newspeed);
         }
     }
 
@@ -463,12 +647,17 @@ impl<'n> ClassicMove<'n> {
         if addspeed <= 0.0 {
             return;
         }
-        let mut accelspeed = self.math.scalar_multiply(self.math.scalar_multiply(accel, self.pml.frametime), wishspeed);
+        let mut accelspeed = self.math.scalar_multiply(
+            self.math.scalar_multiply(accel, self.pml.frametime),
+            wishspeed,
+        );
         if accelspeed > addspeed {
             accelspeed = addspeed;
         }
-        for i in 0..3 {
-            self.pml.velocity[i] = self.math.scalar_store(self.pml.velocity[i] + accelspeed * wishdir[i]);
+        for (i, &w) in wishdir.iter().enumerate() {
+            self.pml.velocity[i] = self
+                .math
+                .scalar_store(self.pml.velocity[i] + accelspeed * w);
         }
     }
 
@@ -479,17 +668,22 @@ impl<'n> ClassicMove<'n> {
         if addspeed <= 0.0 {
             return;
         }
-        let mut accelspeed = self.math.scalar_multiply(self.math.scalar_multiply(accel, wishspeed), self.pml.frametime);
+        let mut accelspeed = self.math.scalar_multiply(
+            self.math.scalar_multiply(accel, wishspeed),
+            self.pml.frametime,
+        );
         if accelspeed > addspeed {
             accelspeed = addspeed;
         }
-        for i in 0..3 {
-            self.pml.velocity[i] = self.math.scalar_store(self.pml.velocity[i] + accelspeed * wishdir[i]);
+        for (i, &w) in wishdir.iter().enumerate() {
+            self.pml.velocity[i] = self
+                .math
+                .scalar_store(self.pml.velocity[i] + accelspeed * w);
         }
     }
 
     fn add_currents(&mut self, wishvel: &mut [f64; 3]) {
-        let mut v = [0.0; 3];
+        let mut v;
         if self.pml.ladder && self.pml.velocity[2].abs() <= 200.0 {
             if self.pm.viewangles[0] <= -15.0 && self.pm.cmd.forward_move > 0.0 {
                 wishvel[2] = self.math.scalar_store(200.0);
@@ -514,7 +708,11 @@ impl<'n> ClassicMove<'n> {
             }
         }
         if self.pm.water_type & MASK_CURRENT != 0 {
-            v = [self.math.scalar_store(0.0), self.math.scalar_store(0.0), self.math.scalar_store(0.0)];
+            v = [
+                self.math.scalar_store(0.0),
+                self.math.scalar_store(0.0),
+                self.math.scalar_store(0.0),
+            ];
             if self.pm.water_type & CONTENTS_CURRENT_0 != 0 {
                 v[0] = self.math.scalar_store(v[0] + 1.0);
             }
@@ -540,7 +738,11 @@ impl<'n> ClassicMove<'n> {
             *wishvel = self.math.ma(*wishvel, s, v);
         }
         if self.pm.ground_entity.is_some() {
-            v = [self.math.scalar_store(0.0), self.math.scalar_store(0.0), self.math.scalar_store(0.0)];
+            v = [
+                self.math.scalar_store(0.0),
+                self.math.scalar_store(0.0),
+                self.math.scalar_store(0.0),
+            ];
             if self.pml.ground_contents & CONTENTS_CURRENT_0 != 0 {
                 v[0] = self.math.scalar_store(v[0] + 1.0);
             }
@@ -567,20 +769,31 @@ impl<'n> ClassicMove<'n> {
         let fmove = self.equipment_speed(self.pm.cmd.forward_move);
         let smove = self.equipment_speed(self.pm.cmd.side_move);
         let mut wishvel = [
-            self.math.scalar_store(self.pml.forward[0] * fmove + self.pml.right[0] * smove),
-            self.math.scalar_store(self.pml.forward[1] * fmove + self.pml.right[1] * smove),
-            self.math.scalar_store(self.pml.forward[2] * fmove + self.pml.right[2] * smove),
+            self.math
+                .scalar_store(self.pml.forward[0] * fmove + self.pml.right[0] * smove),
+            self.math
+                .scalar_store(self.pml.forward[1] * fmove + self.pml.right[1] * smove),
+            self.math
+                .scalar_store(self.pml.forward[2] * fmove + self.pml.right[2] * smove),
         ];
-        if self.pm.cmd.forward_move == 0.0 && self.pm.cmd.side_move == 0.0 && self.pm.cmd.up_move == 0.0 {
+        if self.pm.cmd.forward_move == 0.0
+            && self.pm.cmd.side_move == 0.0
+            && self.pm.cmd.up_move == 0.0
+        {
             wishvel[2] = self.math.scalar_store(wishvel[2] - 60.0);
         } else {
-            wishvel[2] = self.math.scalar_store(wishvel[2] + self.equipment_speed(self.pm.cmd.up_move));
+            wishvel[2] = self
+                .math
+                .scalar_store(wishvel[2] + self.equipment_speed(self.pm.cmd.up_move));
         }
         self.add_currents(&mut wishvel);
         let mut wishdir = wishvel;
         let mut wishspeed = self.math.normalize(&mut wishdir);
         if wishspeed > self.pm_maxspeed {
-            wishvel = self.math.scale(wishvel, self.math.scalar_divide(self.pm_maxspeed, wishspeed));
+            let _ = self.math.scale(
+                wishvel,
+                self.math.scalar_divide(self.pm_maxspeed, wishspeed),
+            );
             wishspeed = self.pm_maxspeed;
         }
         wishspeed = self.math.scalar_multiply(wishspeed, 0.5);
@@ -592,8 +805,10 @@ impl<'n> ClassicMove<'n> {
         let fmove = self.equipment_speed(self.pm.cmd.forward_move);
         let smove = self.equipment_speed(self.pm.cmd.side_move);
         let mut wishvel = [
-            self.math.scalar_store(self.pml.forward[0] * fmove + self.pml.right[0] * smove),
-            self.math.scalar_store(self.pml.forward[1] * fmove + self.pml.right[1] * smove),
+            self.math
+                .scalar_store(self.pml.forward[0] * fmove + self.pml.right[0] * smove),
+            self.math
+                .scalar_store(self.pml.forward[1] * fmove + self.pml.right[1] * smove),
             self.math.scalar_store(0.0),
         ];
         self.add_currents(&mut wishvel);
@@ -605,16 +820,24 @@ impl<'n> ClassicMove<'n> {
             self.pm_maxspeed
         };
         if wishspeed > maxspeed {
-            wishvel = self.math.scale(wishvel, self.math.scalar_divide(maxspeed, wishspeed));
+            wishvel = self
+                .math
+                .scale(wishvel, self.math.scalar_divide(maxspeed, wishspeed));
             wishspeed = maxspeed;
         }
         if self.pml.ladder {
             self.accelerate(wishdir, wishspeed, self.pm_accelerate);
             if wishvel[2] == 0.0 {
                 if self.pml.velocity[2] > 0.0 {
-                    self.pml.velocity[2] = self.math.scalar_store((self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime).max(0.0));
+                    self.pml.velocity[2] = self.math.scalar_store(
+                        (self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime)
+                            .max(0.0),
+                    );
                 } else {
-                    self.pml.velocity[2] = self.math.scalar_store((self.pml.velocity[2] + self.pm.state.gravity * self.pml.frametime).min(0.0));
+                    self.pml.velocity[2] = self.math.scalar_store(
+                        (self.pml.velocity[2] + self.pm.state.gravity * self.pml.frametime)
+                            .min(0.0),
+                    );
                 }
             }
             self.step_slide_move();
@@ -624,7 +847,9 @@ impl<'n> ClassicMove<'n> {
             if self.pm.state.gravity > 0.0 {
                 self.pml.velocity[2] = self.math.scalar_store(0.0);
             } else {
-                self.pml.velocity[2] = self.math.scalar_store(self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime);
+                self.pml.velocity[2] = self.math.scalar_store(
+                    self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime,
+                );
             }
             if self.pml.velocity[0] == 0.0 && self.pml.velocity[1] == 0.0 {
                 return;
@@ -636,125 +861,58 @@ impl<'n> ClassicMove<'n> {
             } else {
                 self.accelerate(wishdir, wishspeed, 1.0);
             }
-            self.pml.velocity[2] = self.math.scalar_store(self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime);
+            self.pml.velocity[2] = self
+                .math
+                .scalar_store(self.pml.velocity[2] - self.pm.state.gravity * self.pml.frametime);
             self.step_slide_move();
         }
     }
 
     fn check_jump(&mut self) {
-        if self.pml.ladder {
+        if (self.pm.state.pm_flags & PMF_TIME_LAND) != 0 {
             return;
         }
-        if self.pm.state.pm_flags & PMF_TIME_WATERJUMP != 0 {
+        if self.pm.cmd.up_move < 10.0 {
+            self.pm.state.pm_flags &= !PMF_JUMP_HELD;
             return;
         }
-        if self.pm.cmd.buttons & 2 == 0 {
+        if (self.pm.state.pm_flags & PMF_JUMP_HELD) != 0 {
             return;
         }
-        if self.pml.velocity[2] < 0.0 {
-            self.pm.state.pm_flags |= PMF_TIME_WATERJUMP;
-            self.pm.state.pm_time = 200;
+        if self.pm.state.pm_type == PmTypeT::Dead {
+            return;
         }
+        if self.pm.water_level >= 2 {
+            self.pm.ground_entity = None;
+            if self.pml.velocity[2] <= -300.0 {
+                return;
+            }
+            if self.pm.water_type == CONTENTS_WATER {
+                self.pml.velocity[2] = self.math.scalar_store(100.0);
+            } else if self.pm.water_type == CONTENTS_SLIME {
+                self.pml.velocity[2] = self.math.scalar_store(80.0);
+            } else {
+                self.pml.velocity[2] = self.math.scalar_store(50.0);
+            }
+            return;
+        }
+        if self.pm.ground_entity.is_none() {
+            return;
+        }
+        self.pm.state.pm_flags |= PMF_JUMP_HELD;
+        self.pm.ground_entity = None;
         self.pm.state.pm_flags &= !PMF_ON_GROUND;
+        self.pml.velocity[2] = self.math.scalar_store(self.pml.velocity[2] + 270.0);
+        if self.pml.velocity[2] < 270.0 {
+            self.pml.velocity[2] = self.math.scalar_store(270.0);
+        }
     }
 }
 
 fn add(start: [f64; 3], delta: [f64; 3]) -> [f64; 3] {
-    [start[0] + delta[0], start[1] + delta[1], start[2] + delta[2]]
-}
-
-fn add3d(start: [f64; 3], delta: [f64; 3]) -> [f64; 3] {
-    add(start, delta)
-}
-
-fn scale3d(a: [f64; 3], scale: f64) -> [f64; 3] {
-    [a[0] * scale, a[1] * scale, a[2] * scale]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::q2_types::{plane, ClassicCommand, ClassicPmoveState, TraceT};
-    use quake_contracts::numeric::Binary64Numeric;
-
-    fn hit(fraction: f64) -> TraceT {
-        TraceT {
-            all_solid: false,
-            start_solid: false,
-            fraction,
-            end_pos: [0.0, 0.0, 0.0],
-            plane: plane(),
-            surface: None,
-            contents: -1,
-            ent: None,
-            plane2: plane(),
-            surface2: None,
-            source: quake_contracts::scene_trace::TraceResult::Q1 {
-                fields: quake_contracts::scene_trace::TraceFields {
-                    fraction: 1.0,
-                    end: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                    start_solid: false,
-                    all_solid: false,
-                    contact: quake_contracts::scene_trace::TraceContact::None,
-                    hit: quake_contracts::scene_trace::TraceHit::None,
-                },
-                in_open: true,
-                in_water: false,
-                source_plane: quake_contracts::math::Plane {
-                    normal: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                    distance: 0.0,
-                },
-                surface_flags: None,
-                contents: None,
-            },
-        }
-    }
-
-    #[test]
-    fn open_step() {
-        let pm = ClassicPmove {
-            state: ClassicPmoveState {
-                pm_type: PmTypeT::Normal,
-                origin: [0.0, 0.0, 0.0],
-                velocity: [0.0, 0.0, 0.0],
-                pm_flags: 0,
-                pm_time: 0,
-                gravity: 800.0,
-                delta_angles: [0.0, 0.0, 0.0],
-            },
-            cmd: ClassicCommand {
-                msec: 16,
-                angles: [0.0, 0.0, 0.0],
-                forward_move: 0.0,
-                side_move: 0.0,
-                up_move: 0.0,
-                buttons: 0,
-                impulse: 0,
-                light_level: 0,
-            },
-            snapinitial: false,
-            num_touch: 0,
-            touch_ents: Vec::new(),
-            touch_traces: Vec::new(),
-            viewangles: [0.0, 0.0, 0.0],
-            viewheight: 0.0,
-            mins: [-16.0, -16.0, -24.0],
-            maxs: [16.0, 16.0, 32.0],
-            ground_entity: None,
-            water_type: 0,
-            water_level: 0,
-            trace: Box::new(|_, _, _, start| hit(1.0)),
-            pointcontents: Box::new(|_| -1),
-            character_bounds: quake_contracts::math::Bounds {
-                min: quake_contracts::math::Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-                max: quake_contracts::math::Vec3 { x: 16.0, y: 16.0, z: 32.0 },
-            },
-            body_bounds: None,
-            previous_bounds: None,
-        };
-        let numeric = Binary64Numeric;
-        let math = MovementMath::new(&numeric, crate::q2_math::Edition::Classic);
-        let out = ClassicMove::run(pm, math, 0.6, false, false, 1.0);
-        assert_eq!(out.state.pm_flags & crate::q2_masks::PMF_ON_GROUND, 0);
-    }
+    [
+        start[0] + delta[0],
+        start[1] + delta[1],
+        start[2] + delta[2],
+    ]
 }

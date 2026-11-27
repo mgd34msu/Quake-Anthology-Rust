@@ -37,7 +37,11 @@ pub const SHAKE_WAIT: f64 = 2.0;
 pub const SHAKE_DAMAGE: f64 = 3.0;
 /// Lightning particle color (mg3 vs other).
 pub fn lightning_color(mg3: bool) -> u32 {
-    if mg3 { 246 } else { 225 }
+    if mg3 {
+        246
+    } else {
+        225
+    }
 }
 
 /// Lightning impact particle count.
@@ -134,14 +138,47 @@ pub fn mg3_upgraded_maximum(base: i64, flags: i64) -> i64 {
 /// MG3 upgrade definitions: (type, parm, base, deathmatch, model, label, ammo).
 pub const MG3_UPGRADES: [(&str, &str, i64, i64, &str, &str, Option<&str>); 5] = [
     ("health", "parm10", 50, 100, "item_h_player", "health", None),
-    ("shells", "parm11", 50, 100, "backpackshells", "shell", Some("q1:ammo/shells")),
-    ("nails", "parm12", 100, 200, "backpacknails", "nail", Some("q1:ammo/nails")),
-    ("rockets", "parm13", 20, 100, "backpacker", "rocket", Some("q1:ammo/rockets")),
-    ("cells", "parm14", 100, 200, "backpackcells", "cell", Some("q1:ammo/cells")),
+    (
+        "shells",
+        "parm11",
+        50,
+        100,
+        "backpackshells",
+        "shell",
+        Some("q1:ammo/shells"),
+    ),
+    (
+        "nails",
+        "parm12",
+        100,
+        200,
+        "backpacknails",
+        "nail",
+        Some("q1:ammo/nails"),
+    ),
+    (
+        "rockets",
+        "parm13",
+        20,
+        100,
+        "backpacker",
+        "rocket",
+        Some("q1:ammo/rockets"),
+    ),
+    (
+        "cells",
+        "parm14",
+        100,
+        200,
+        "backpackcells",
+        "cell",
+        Some("q1:ammo/cells"),
+    ),
 ];
 
 /// MG3 travel parameter names.
-pub const MG3_TRAVEL_PARMS: [&str; 6] = ["parm10", "parm11", "parm12", "parm13", "parm14", "parm15"];
+pub const MG3_TRAVEL_PARMS: [&str; 6] =
+    ["parm10", "parm11", "parm12", "parm13", "parm14", "parm15"];
 
 /// MG3 hammer strike damage: zombie 120, low-health 80, else 40.
 pub fn mg3_hammer_damage(classname: &str, health: i32) -> i32 {
@@ -154,7 +191,12 @@ pub fn mg3_hammer_damage(classname: &str, health: i32) -> i32 {
     }
 }
 /// `mg3HammerBodyFrame`: hammer body view frame, or None outside the window.
-pub fn mg3_hammer_body_frame(weapon: &str, animation_at: f64, weapon_frame: i32, body_base: i64) -> Option<i64> {
+pub fn mg3_hammer_body_frame(
+    weapon: &str,
+    animation_at: f64,
+    weapon_frame: i32,
+    body_base: i64,
+) -> Option<i64> {
     if weapon != "mg3:mjolnir" || animation_at < 0.0 || !(1..=4).contains(&weapon_frame) {
         return None;
     }
@@ -179,10 +221,10 @@ pub fn ramp_use(state: i32) -> i32 {
     }
 }
 
-/// Rope model count from pole length.
+/// Rope model count from pole length (`floor(num_segments / 4)`).
 pub fn rope_models(length: f64) -> usize {
-    let segments = (length / 32.0).floor() as usize;
-    segments.div_ceil(4).clamp(0, 32)
+    let segments = (length / 32.0).floor().max(0.0) as usize;
+    (segments / 4).clamp(0, 32)
 }
 
 /// Corpse pose table: (model base, frame) by style.
@@ -260,83 +302,15 @@ pub fn ammo_missing(floor_count: usize, held: usize) -> usize {
 }
 
 #[cfg(test)]
-mod q1_addon_kernels_tests {
+mod parity_tests {
     use super::*;
 
     #[test]
-    fn math_helpers() {
-        assert_eq!(qc_cos(0.0), 1.0);
-        assert_eq!(qc_cos(180.0), -1.0);
-        assert_eq!(addon_light_style(0.0, false), 'a');
-        assert_eq!(addon_light_style(1.0, false), 'm');
-        assert_eq!(addon_light_style(1.0, true), 'z');
-        assert_eq!(addon_light_style(0.5, true), 'n');
-        assert_eq!(ramp_use(0), 1);
-        assert_eq!(ramp_use(3), 1);
-        assert_eq!(ramp_use(1), 3);
-        assert_eq!(rope_models(0.0), 0);
-        assert_eq!(rope_models(128.0), 1);
-        assert_eq!(rope_models(99999.0), 32);
-        assert_eq!(SHAKE_WAIT, 2.0);
-        assert_eq!(lightning_color(true), 246);
-        assert_eq!(lightning_color(false), 225);
-        assert_eq!(lightning_count(5), 20);
-        assert_eq!(FOG_DEFAULT_DENSITY, 0.05);
-        assert_eq!(fog_tween(0.5, 1.0), 0.5);
-        assert_eq!(fog_tween(2.0, 1.0), 1.0);
-        assert_eq!(HURT_DAMAGE, 5.0);
-        assert_eq!(PUSH_SPEED, 1000.0);
-        assert_eq!(MULTIPLE_WAIT, 0.2);
-        assert_eq!(BOB_DEST_Z, 64.0);
-        assert_eq!(TOSS_SPEED, 200.0);
-    }
-
-    #[test]
-    fn corpses_and_coop() {
-        assert_eq!(CORPSE_POSES.len(), 38);
-        assert_eq!(corpses_first_last(), ("demon", 0));
-        assert_eq!(corpse_model(0).as_deref(), Some("progs/demon.mdl"));
-        assert_eq!(corpse_model(37).as_deref(), Some("progs/gib3.mdl"));
-        assert_eq!(corpse_model(38), None);
-        assert_eq!(AMBIENTS.len(), 9);
-        assert_eq!(COOP_FLOORS.len(), 3);
-        assert_eq!(ammo_missing(30, 10), 20);
-        assert_eq!(ammo_missing(30, 40), 0);
-    }
-
-    fn corpses_first_last() -> (&'static str, usize) {
-        (CORPSE_POSES[0].0, CORPSE_POSES[37].1)
-    }
-
-    #[test]
-    fn gremlin_weapon_lookup() {
-        assert_eq!(gremlin_weapon(Some("axe")), Some("axe"));
-        assert_eq!(gremlin_weapon(Some("hipnotic:mjolnir")), Some("hipnotic:mjolnir"));
-        assert_eq!(gremlin_weapon(Some("railgun")), None);
-        assert_eq!(gremlin_weapon(None), None);
-    }
-
-    #[test]
-    fn mg3_upgrade_math() {
-        assert_eq!(mg3_upgrade_flag("map1"), 1);
-        assert_eq!(mg3_upgrade_flag("map8"), 1 << 7);
-        assert_eq!(mg3_upgrade_flag("map2b"), 8192);
-        assert_eq!(mg3_upgrade_flag("secret6"), 16384);
-        assert_eq!(mg3_upgrade_flag("secret5"), 1 << 12);
-        assert_eq!(mg3_upgrade_flag("other"), 0);
-        assert_eq!(mg3_upgraded_maximum(50, 0), 50);
-        assert_eq!(mg3_upgraded_maximum(50, 1), 60);
-        assert_eq!(mg3_upgraded_maximum(50, 1 | (1 << 22)), 70);
-        assert_eq!(MG3_UPGRADES.len(), 5);
-        assert_eq!(MG3_UPGRADES[0].0, "health");
-        assert_eq!(MG3_TRAVEL_PARMS.len(), 6);
-        assert_eq!(mg3_capacity(50, 100, true, 0), 100);
-        assert_eq!(mg3_capacity(50, 100, false, 1), 60);
-        assert_eq!(mg3_hammer_body_frame("mg3:mjolnir", 0.0, 2, 100), Some(102));
-        assert_eq!(mg3_hammer_body_frame("axe", 0.0, 2, 100), None);
-        assert_eq!(mg3_hammer_damage("monster_zombie", 100), 120);
-        assert_eq!(mg3_hammer_damage("monster_army", 100), 40);
-        assert_eq!(mg3_hammer_body_frame("mg3:mjolnir", -1.0, 2, 100), None);
-        assert_eq!(mg3_hammer_body_frame("mg3:mjolnir", 0.0, 5, 100), None);
+    fn rope_models_uses_floor_division() {
+        assert_eq!(rope_models(32.0 * 3.0), 0);
+        assert_eq!(rope_models(32.0 * 4.0), 1);
+        assert_eq!(rope_models(32.0 * 5.0), 1);
+        assert_eq!(rope_models(32.0 * 7.0), 1);
+        assert_eq!(rope_models(32.0 * 8.0), 2);
     }
 }

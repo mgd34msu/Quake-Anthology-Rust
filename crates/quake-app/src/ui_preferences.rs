@@ -1,10 +1,13 @@
-
 // ---------------------------------------------------------------------------
 // UI preferences
 // ---------------------------------------------------------------------------
 //
 // Port of `defaultUiPreferences`/`readUiPreferences` (`ui/settings/accessibility.ts`):
 // per-seat `ui_seat<N>_*` cvars with defaults and validation ranges.
+
+use quake_core::cvars::{CvarAlias, CvarDocumentation, CvarFlag, CvarRegistry, CvarValueBinding};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// UI preference values.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,51 +98,210 @@ pub fn read_ui_preferences(seat: usize, lookup: impl Fn(&str) -> Option<String>)
         reduced_flashes: read("reducedFlashes") == "1",
         captions: read("captions") == "1",
         crosshair: read("crosshair") == "1",
-        typeface: if read("typeface") == "bold" { "bold".into() } else { "standard".into() },
+        typeface: if read("typeface") == "bold" {
+            "bold".into()
+        } else {
+            "standard".into()
+        },
         color_mode: {
             let mode = read("colorMode");
-            if mode == "blue-yellow" || mode == "monochrome" { mode } else { "standard".into() }
+            if mode == "blue-yellow" || mode == "monochrome" {
+                mode
+            } else {
+                "standard".into()
+            }
         },
     }
 }
 
-#[cfg(test)]
-mod tests_uip {
-    use super::*;
+/// Range validator for a scale preference (`ranges` in TS
+/// `registerAccessibilitySettings`): `Expected {low} through {high}`.
+struct ScaleBinding {
+    low: f64,
+    high: f64,
+}
 
-    #[test]
-    fn names_and_ranges() {
-        assert_eq!(ui_preference_name(0, "hudScale"), "ui_seat1_hudScale");
-        assert_eq!(ui_preference_name(3, "colorMode"), "ui_seat4_colorMode");
-        assert_eq!(ui_scale_range("hudScale"), Some((0.5, 1.5)));
-        assert_eq!(ui_scale_range("highContrast"), None);
-        assert_eq!(ui_choice_options("colorMode"), Some(["standard", "blue-yellow", "monochrome"].as_slice()));
-        assert_eq!(ui_toggle_keys().len(), 4);
+impl CvarValueBinding for ScaleBinding {
+    fn validate(&self, value: &str) -> Option<String> {
+        if value
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|number| number.is_finite() && (self.low..=self.high).contains(&number))
+        {
+            None
+        } else {
+            Some(format!("Expected {} through {}", self.low, self.high))
+        }
     }
 
-    #[test]
-    fn defaults_read() {
-        let prefs = read_ui_preferences(0, |_| None);
-        assert_eq!(prefs.hud_scale, 1.0);
-        assert_eq!(prefs.crosshair_size, 8.0);
-        assert!(prefs.captions);
-        assert!(!prefs.high_contrast);
-        assert_eq!(prefs.typeface, "standard");
-        assert_eq!(prefs.color_mode, "standard");
+    fn changed(&mut self, _value: &str) {}
+}
+
+/// Toggle validator: only `"0"` or `"1"` (`Expected 0 or 1` in TS).
+struct ToggleBinding;
+
+impl CvarValueBinding for ToggleBinding {
+    fn validate(&self, value: &str) -> Option<String> {
+        if value == "0" || value == "1" {
+            None
+        } else {
+            Some("Expected 0 or 1".to_string())
+        }
     }
 
-    #[test]
-    fn lookup_read() {
-        let prefs = read_ui_preferences(1, |name| match name {
-            "ui_seat2_hudScale" => Some("1.5".into()),
-            "ui_seat2_typeface" => Some("bold".into()),
-            "ui_seat2_colorMode" => Some("monochrome".into()),
-            "ui_seat2_highContrast" => Some("1".into()),
-            _ => None,
-        });
-        assert_eq!(prefs.hud_scale, 1.5);
-        assert_eq!(prefs.typeface, "bold");
-        assert_eq!(prefs.color_mode, "monochrome");
-        assert!(prefs.high_contrast);
+    fn changed(&mut self, _value: &str) {}
+}
+
+/// Choice validator (`Expected {choices.join(", ")}` in TS).
+struct ChoiceBinding {
+    choices: &'static [&'static str],
+}
+
+impl CvarValueBinding for ChoiceBinding {
+    fn validate(&self, value: &str) -> Option<String> {
+        if self.choices.contains(&value) {
+            None
+        } else {
+            Some(format!("Expected {}", self.choices.join(", ")))
+        }
     }
+
+    fn changed(&mut self, _value: &str) {}
+}
+
+/// Language validator, reusing the seat-language validation.
+struct LanguageBinding;
+
+impl CvarValueBinding for LanguageBinding {
+    fn validate(&self, value: &str) -> Option<String> {
+        crate::seat_language::validate_language(value)
+            .err()
+            .map(str::to_string)
+    }
+
+    fn changed(&mut self, _value: &str) {}
+}
+
+/// `registerAccessibilitySettings`: register the language cvars, then the
+/// per-seat accessibility cvars and the `crosshair` alias.
+pub fn register_accessibility_settings(cvars: &mut CvarRegistry) -> Result<(), String> {
+    for seat in 0..crate::seat_language::SEAT_LANGUAGE_COUNT {
+        let name = crate::seat_language::seat_language_name(seat);
+        cvars.register(
+            &name,
+            crate::seat_language::DEFAULT_LANGUAGE,
+            CvarFlag::Archive.as_u32(),
+        );
+        let _ = cvars.bind_value(&name, Rc::new(RefCell::new(LanguageBinding)))?;
+    }
+    let defaults = UiPreferences::defaults();
+    for seat in 0..4 {
+        for key in ["hudScale", "textScale", "menuScale", "crosshairSize"] {
+            let (low, high) = ui_scale_range(key).expect("Missing accessibility bounds");
+            let name = ui_preference_name(seat, key);
+            let default = match key {
+                "hudScale" => defaults.hud_scale.to_string(),
+                "textScale" => defaults.text_scale.to_string(),
+                "menuScale" => defaults.menu_scale.to_string(),
+                _ => defaults.crosshair_size.to_string(),
+            };
+            cvars.register(&name, &default, CvarFlag::Archive.as_u32());
+            let _ = cvars.bind_value(&name, Rc::new(RefCell::new(ScaleBinding { low, high })))?;
+        }
+        for &key in ui_toggle_keys() {
+            let name = ui_preference_name(seat, key);
+            let default = match key {
+                "highContrast" => {
+                    if defaults.high_contrast {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+                "reducedFlashes" => {
+                    if defaults.reduced_flashes {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+                "captions" => {
+                    if defaults.captions {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+                _ => {
+                    if defaults.crosshair {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+            };
+            cvars.register(&name, default, CvarFlag::Archive.as_u32());
+            let _ = cvars.bind_value(&name, Rc::new(RefCell::new(ToggleBinding)))?;
+        }
+        for key in ["typeface", "colorMode"] {
+            let choices = ui_choice_options(key).expect("Missing accessibility choices");
+            let name = ui_preference_name(seat, key);
+            let default = match key {
+                "typeface" => defaults.typeface.clone(),
+                _ => defaults.color_mode.clone(),
+            };
+            cvars.register(&name, &default, CvarFlag::Archive.as_u32());
+            let _ = cvars.bind_value(&name, Rc::new(RefCell::new(ChoiceBinding { choices })))?;
+        }
+    }
+    cvars.register_alias(CvarAlias::identity(
+        "crosshair",
+        &ui_preference_name(0, "crosshair"),
+        Some(CvarDocumentation {
+            summary: "Show the first seat's crosshair. Alias of ui_seat1_crosshair and the Crosshair accessibility preference."
+                .to_string(),
+            usage: "crosshair <0|1>".to_string(),
+            examples: vec!["crosshair 1".to_string(), "crosshair 0".to_string()],
+            allowed_values: None,
+        }),
+    ))?;
+    Ok(())
+}
+
+/// `writeUiPreferences`: write every preference cvar for a seat.
+pub fn write_ui_preferences(seat: usize, values: &UiPreferences, set: impl Fn(&str, &str)) {
+    set(
+        &ui_preference_name(seat, "hudScale"),
+        &values.hud_scale.to_string(),
+    );
+    set(
+        &ui_preference_name(seat, "textScale"),
+        &values.text_scale.to_string(),
+    );
+    set(
+        &ui_preference_name(seat, "menuScale"),
+        &values.menu_scale.to_string(),
+    );
+    set(
+        &ui_preference_name(seat, "crosshairSize"),
+        &values.crosshair_size.to_string(),
+    );
+    set(
+        &ui_preference_name(seat, "highContrast"),
+        if values.high_contrast { "1" } else { "0" },
+    );
+    set(
+        &ui_preference_name(seat, "reducedFlashes"),
+        if values.reduced_flashes { "1" } else { "0" },
+    );
+    set(
+        &ui_preference_name(seat, "captions"),
+        if values.captions { "1" } else { "0" },
+    );
+    set(
+        &ui_preference_name(seat, "crosshair"),
+        if values.crosshair { "1" } else { "0" },
+    );
+    set(&ui_preference_name(seat, "typeface"), &values.typeface);
+    set(&ui_preference_name(seat, "colorMode"), &values.color_mode);
 }

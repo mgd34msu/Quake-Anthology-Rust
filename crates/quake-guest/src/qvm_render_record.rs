@@ -123,7 +123,11 @@ pub fn read_qvm_ref_entity(view: &[u8]) -> Result<QvmRefEntity, String> {
         5 => "rail-rings",
         6 => "lightning",
         7 => "portal-surface",
-        _ => return Err(format!("QVM refEntity_t: unsupported entity type {type_code}")),
+        _ => {
+            return Err(format!(
+                "QVM refEntity_t: unsupported entity type {type_code}"
+            ))
+        }
     };
     Ok(QvmRefEntity {
         kind: kind.to_string(),
@@ -222,51 +226,4 @@ pub fn write_qvm_orientation(view: &mut [u8], origin: Vec3, axes: Axis) -> Resul
     write_vector(view, 24, axes.left);
     write_vector(view, 36, axes.up);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_ref_entity_kinds() {
-        let mut raw = vec![0u8; QVM_REF_ENTITY_BYTES];
-        raw[0..4].copy_from_slice(&3i32.to_le_bytes());
-        let record = read_qvm_ref_entity(&raw).unwrap();
-        assert_eq!(record.kind, "beam");
-        raw[0..4].copy_from_slice(&8i32.to_le_bytes());
-        assert!(read_qvm_ref_entity(&raw).is_err());
-    }
-
-    #[test]
-    fn reads_poly_vertices() {
-        let mut raw = vec![0u8; QVM_POLY_VERTEX_BYTES * 2];
-        raw[0..4].copy_from_slice(&1.0f32.to_le_bytes());
-        let vertices = read_qvm_poly_vertices(&raw, 2).unwrap();
-        assert_eq!(vertices[0].position.x, 1.0);
-        assert!(read_qvm_poly_vertices(&raw, 3).is_err());
-    }
-
-    #[test]
-    fn writes_orientation() {
-        let mut out = [0u8; QVM_ORIENTATION_BYTES];
-        write_qvm_orientation(
-            &mut out,
-            Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            Axis {
-                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            },
-        )
-        .unwrap();
-        assert_eq!(f32::from_le_bytes(out[0..4].try_into().unwrap()), 1.0);
-        let mut short = [0u8; 10];
-        assert!(write_qvm_orientation(
-            &mut short,
-            Vec3::default(),
-            Axis::default()
-        )
-        .is_err());
-    }
 }

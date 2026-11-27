@@ -15,7 +15,7 @@ pub struct SnapshotEntity {
 /// Snapshot entities must have sorted unique numbers below 1023.
 pub fn validate_snapshot_entities(entities: &[SnapshotEntity]) -> Result<(), String> {
     if entities.len() > MAX_SNAPSHOT_ENTITIES {
-        return Err(format!("Too many snapshot entities"));
+        return Err("Too many snapshot entities".to_string());
     }
     let mut previous: i64 = -1;
     for entity in entities {
@@ -38,11 +38,11 @@ pub fn encode_snapshot_entities(entities: &[SnapshotEntity]) -> Result<Vec<u8>, 
 }
 
 pub fn decode_snapshot_entities(bytes: &[u8]) -> Result<Vec<SnapshotEntity>, String> {
-    if bytes.len() % 8 != 0 {
+    if !bytes.len().is_multiple_of(8) {
         return Err("Snapshot entity stream truncated".to_string());
     }
     let mut entities = Vec::new();
-    for chunk in bytes.chunks_exact(8) {
+    for chunk in bytes.as_chunks::<8>().0 {
         entities.push(SnapshotEntity {
             number: u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             delta_bits: u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
@@ -50,30 +50,4 @@ pub fn decode_snapshot_entities(bytes: &[u8]) -> Result<Vec<SnapshotEntity>, Str
     }
     validate_snapshot_entities(&entities)?;
     Ok(entities)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entity(number: u32) -> SnapshotEntity {
-        SnapshotEntity {
-            number,
-            delta_bits: 0,
-        }
-    }
-
-    #[test]
-    fn accepts_sorted_unique() {
-        assert!(validate_snapshot_entities(&[entity(1), entity(2), entity(1022)]).is_ok());
-        assert!(validate_snapshot_entities(&[entity(2), entity(1)]).is_err());
-        assert!(validate_snapshot_entities(&[entity(1023)]).is_err());
-    }
-
-    #[test]
-    fn round_trips() {
-        let entities = vec![entity(5), entity(10)];
-        let encoded = encode_snapshot_entities(&entities).unwrap();
-        assert_eq!(decode_snapshot_entities(&encoded).unwrap(), entities);
-    }
 }

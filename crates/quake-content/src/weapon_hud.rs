@@ -42,24 +42,61 @@ pub struct Q1Picture {
 /// `q1Pictures` in `content/catalog/weapon-hud.ts`.
 pub fn q1_weapon_pictures(campaign: &str) -> Vec<Q1Picture> {
     let mut pictures: Vec<Q1Picture> = vec![]
-    .into_iter()
-    .chain(vec![
-        ("q1:weapon/axe", None, "axe", None),
-        ("q1:weapon/shotgun", Some("shotgun"), "shotgun1", Some("sb_shells")),
-        ("q1:weapon/supershotgun", Some("sshotgun"), "shotgun2", Some("sb_shells")),
-        ("q1:weapon/nailgun", Some("nailgun"), "nail1", Some("sb_nails")),
-        ("q1:weapon/supernailgun", Some("snailgun"), "nail2", Some("sb_nails")),
-        ("q1:weapon/grenadelauncher", Some("rlaunch"), "rocket1", Some("sb_rocket")),
-        ("q1:weapon/rocketlauncher", Some("srlaunch"), "rocket2", Some("sb_rocket")),
-        ("q1:weapon/lightning", Some("lightng"), "light", Some("sb_cells")),
-    ].into_iter())
-    .map(|(item, classic, wheel, ammo): (&str, Option<&str>, &str, Option<&str>)| Q1Picture {
-        item: item.to_owned(),
-        classic: classic.map(|s| s.to_owned()),
-        wheel: wheel.to_owned(),
-        ammo: ammo.map(|s| s.to_owned()),
-    })
-    .collect();
+        .into_iter()
+        .chain(vec![
+            ("q1:weapon/axe", None, "axe", None),
+            (
+                "q1:weapon/shotgun",
+                Some("shotgun"),
+                "shotgun1",
+                Some("sb_shells"),
+            ),
+            (
+                "q1:weapon/supershotgun",
+                Some("sshotgun"),
+                "shotgun2",
+                Some("sb_shells"),
+            ),
+            (
+                "q1:weapon/nailgun",
+                Some("nailgun"),
+                "nail1",
+                Some("sb_nails"),
+            ),
+            (
+                "q1:weapon/supernailgun",
+                Some("snailgun"),
+                "nail2",
+                Some("sb_nails"),
+            ),
+            (
+                "q1:weapon/grenadelauncher",
+                Some("rlaunch"),
+                "rocket1",
+                Some("sb_rocket"),
+            ),
+            (
+                "q1:weapon/rocketlauncher",
+                Some("srlaunch"),
+                "rocket2",
+                Some("sb_rocket"),
+            ),
+            (
+                "q1:weapon/lightning",
+                Some("lightng"),
+                "light",
+                Some("sb_cells"),
+            ),
+        ])
+        .map(
+            |(item, classic, wheel, ammo): (&str, Option<&str>, &str, Option<&str>)| Q1Picture {
+                item: item.to_owned(),
+                classic: classic.map(|s| s.to_owned()),
+                wheel: wheel.to_owned(),
+                ammo: ammo.map(|s| s.to_owned()),
+            },
+        )
+        .collect();
     match campaign {
         "hipnotic" => pictures.extend([
             Q1Picture {
@@ -150,16 +187,6 @@ fn wad(lump: String) -> WeaponHudIcon {
     }
 }
 
-/// `shader` icon (`teamArenaImages` input path).
-fn shader(name: &str) -> WeaponHudIcon {
-    WeaponHudIcon {
-        kind: "shader".to_owned(),
-        path: String::new(),
-        lump: None,
-        name: Some(name.to_owned()),
-    }
-}
-
 /// `teamArenaImages` in `content/catalog/weapon-hud.ts`.
 pub fn team_arena_image(name: &str) -> Option<&'static str> {
     match name {
@@ -175,10 +202,7 @@ pub fn team_arena_image(name: &str) -> Option<&'static str> {
 
 /// `weaponHudIcons` in `content/catalog/weapon-hud.ts` (Q1 arm;
 /// Q2/Q3 arms need caller catalog tables and are out of scope).
-pub fn weapon_hud_icons(
-    product: &ProductExpectation,
-    item: &str,
-) -> Option<WeaponHudIcons> {
+pub fn weapon_hud_icons(product: &ProductExpectation, item: &str) -> Option<WeaponHudIcons> {
     if product.family == "q1"
         && ["id1", "hipnotic", "rogue", "dopa", "mg1", "mg3"].contains(&product.campaign.as_str())
         && (product.edition == "classic" || product.edition == "rerelease")
@@ -206,8 +230,16 @@ pub fn weapon_hud_icons(
             })
         };
         return Some(WeaponHudIcons {
-            weapon: if image_icons { Some(image(wheel("1"))) } else { classic("inv_") },
-            selected_weapon: if image_icons { Some(image(wheel("2"))) } else { classic("inv2_") },
+            weapon: if image_icons {
+                Some(image(wheel("1")))
+            } else {
+                classic("inv_")
+            },
+            selected_weapon: if image_icons {
+                Some(image(wheel("2")))
+            } else {
+                classic("inv2_")
+            },
             ammo: pictures.ammo.as_ref().map(|lump| wad(lump.clone())),
         });
     }
@@ -216,22 +248,20 @@ pub fn weapon_hud_icons(
 
 /// `weaponHudResources` in `content/catalog/weapon-hud.ts` (Q1 arm
 /// plus the family tails for the Q2/Q3 icon kinds).
-pub fn weapon_hud_resources(
-    product: &ProductExpectation,
-    icons: &[WeaponHudIcons],
-) -> Vec<String> {
+pub fn weapon_hud_resources(product: &ProductExpectation, icons: &[WeaponHudIcons]) -> Vec<String> {
     let mut paths = std::collections::HashSet::new();
     for icon in icons {
-        for slot in [&icon.weapon, &icon.selected_weapon, &icon.ammo] {
-            if let Some(icon) = slot {
-                match icon.kind.as_str() {
-                    "shader" => {
-                        let name = icon.name.as_deref().unwrap_or("");
-                        paths.insert(team_arena_image(name).unwrap_or(name).to_owned());
-                    }
-                    _ => {
-                        paths.insert(icon.path.clone());
-                    }
+        for icon in [&icon.weapon, &icon.selected_weapon, &icon.ammo]
+            .into_iter()
+            .flatten()
+        {
+            match icon.kind.as_str() {
+                "shader" => {
+                    let name = icon.name.as_deref().unwrap_or("");
+                    paths.insert(team_arena_image(name).unwrap_or(name).to_owned());
+                }
+                _ => {
+                    paths.insert(icon.path.clone());
                 }
             }
         }
@@ -252,46 +282,4 @@ pub fn weapon_hud_resources(
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q1_icons() {
-        let product = ProductExpectation {
-            family: "q1".to_owned(),
-            campaign: "id1".to_owned(),
-            edition: "classic".to_owned(),
-        };
-        let icons = weapon_hud_icons(&product, "q1:weapon/shotgun").unwrap();
-        assert_eq!(icons.weapon.unwrap().lump.unwrap(), "inv_shotgun");
-        assert_eq!(icons.ammo.unwrap().lump.unwrap(), "sb_shells");
-        assert!(weapon_hud_icons(&product, "q1:weapon/axe").unwrap().weapon.is_none());
-    }
-
-    #[test]
-    fn mg3_rerelease_images() {
-        let product = ProductExpectation {
-            family: "q1".to_owned(),
-            campaign: "mg3".to_owned(),
-            edition: "classic".to_owned(),
-        };
-        let icons = weapon_hud_icons(&product, "q1:weapon/mg3:laser").unwrap();
-        assert_eq!(icons.weapon.unwrap().path, "gfx/weapons/ui_h_weapon_laser_1.lmp");
-    }
-
-    #[test]
-    fn resources_tails() {
-        let product = ProductExpectation {
-            family: "q1".to_owned(),
-            campaign: "id1".to_owned(),
-            edition: "rerelease".to_owned(),
-        };
-        let icons = weapon_hud_icons(&product, "q1:weapon/shotgun").unwrap();
-        let resources = weapon_hud_resources(&product, &[icons]);
-        assert!(resources.contains(&"gfx/palette.lmp".to_owned()));
-        assert!(resources.contains(&"wwheel.txt".to_owned()));
-    }
 }

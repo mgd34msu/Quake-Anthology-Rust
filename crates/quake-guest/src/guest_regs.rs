@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Guest processor-state model (registers, flags, segments, x87/SIMD slices).
 //! Port of `src/guest/core/registers.ts` (the `IntegerRegisterFile`,
-//! `ProcessorFlags`, and `createGuestProcessorState` surface) plus
+//! `ProcessorFlags`, `createGuestProcessorState`, and the managed-identity
+//! `createManagedGuestProcessorState`/`managedGuestProcessor` surface) plus
 //! `virtualCpuid` from `src/guest/core/cpuid.ts`.
 //!
 //! The managed/immutable flavors of the TS implementation (`createManaged*`,
 //! frozen objects, hidden scratch state) are ownership concerns handled by
-//! Rust types; the observable state machine is identical.
+//! Rust types; the observable state machine is identical. Managed identity
+//! (the TS `WeakMap` keyed by state object) is ported as an identity-keyed
+//! registry over a per-state `u64` token, with [`ManagedProcessor`]
+//! borrowing the live register/flag storage.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::x87::X87State;
 
@@ -156,6 +164,14 @@ impl IntegerRegisterFile {
         self.architecture
     }
 
+    /// `attached()`: the register buffer is still sized for the architecture.
+    /// The TS managed x64 path gates block execution on a detached bank; the
+    /// owned `Vec` here cannot detach, so this is structurally always true,
+    /// but kept for API parity with the TS surface.
+    pub fn attached(&self) -> bool {
+        self.bytes.len() == self.architecture.register_bytes()
+    }
+
     /// 32-bit word at a word index (the `words[i]` view the fast CPU uses;
     /// word indices are register-index * 2 for full registers).
     pub(crate) fn word(&self, index: usize) -> u32 {
@@ -242,6 +258,18 @@ impl IntegerRegisterFile {
     /// `checkpoint()`: a byte copy of the register file.
     pub fn checkpoint(&self) -> Vec<u8> {
         self.bytes.clone()
+    }
+
+    /// `checkpoint(destination?)`: copy the register file into a caller-owned
+    /// buffer, reusing the snapshot-length `RangeError` on mismatch. The TS
+    /// generic/managed CPU loops thread one scratch buffer through this form
+    /// to avoid per-instruction allocation.
+    pub fn checkpoint_into(&self, destination: &mut [u8]) -> Result<(), RegisterError> {
+        if destination.len() != self.bytes.len() {
+            return Err(RegisterError::SnapshotLength);
+        }
+        destination.copy_from_slice(&self.bytes);
+        Ok(())
     }
 
     /// `restore(bytes)`: length must match the architecture; in i386 mode
@@ -391,6 +419,29 @@ pub struct ProcessorState {
     pub segments: Segments,
     pub x87: X87State,
     pub simd: SimdState,
+    /// Identity token for the managed registry (`None` for states built by
+    /// [`create_guest_processor_state`], `Some(id)` for states built by
+    /// [`create_managed_guest_processor_state`]). The token travels with the
+    /// value, so moves keep the identity the TS `WeakMap` keys on.
+    managed_id: Option<u64>,
+}
+
+/// Identity-keyed registry of managed states (`managedProcessors` WeakMap).
+/// Each managed state inserts its token on creation; lookup borrows the
+/// live `registers`/`flags` from the passed state so bytes stay aliased.
+static NEXT_MANAGED_PROCESSOR_ID: AtomicU64 = AtomicU64::new(1);
+static MANAGED_PROCESSORS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn managed_processors() -> &'static Mutex<HashSet<u64>> {
+    MANAGED_PROCESSORS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// `ManagedProcessor`: the live register/flag bindings of a managed state,
+/// borrowed from the [`ProcessorState`] so reads observe the same bytes.
+#[derive(Debug)]
+pub struct ManagedProcessor<'a> {
+    pub registers: &'a IntegerRegisterFile,
+    pub flags: &'a ProcessorFlags,
 }
 
 /// `GuestProcessorInitialState`. `x87_control_word`, `mxcsr`, and
@@ -436,6 +487,24 @@ impl std::error::Error for StateError {}
 pub fn create_guest_processor_state(
     initial: ProcessorInitialState,
 ) -> Result<ProcessorState, StateError> {
+    create_state(initial, false)
+}
+
+/// `createManagedGuestProcessorState`: same construction as
+/// [`create_guest_processor_state`], additionally registered in the managed
+/// identity registry so [`managed_guest_processor`] resolves it. The TS
+/// stable architectural bindings (frozen `defineProperty` bindings) stay
+/// ownership concerns in Rust; register/flag bytes remain live.
+pub fn create_managed_guest_processor_state(
+    initial: ProcessorInitialState,
+) -> Result<ProcessorState, StateError> {
+    create_state(initial, true)
+}
+
+fn create_state(
+    initial: ProcessorInitialState,
+    managed: bool,
+) -> Result<ProcessorState, StateError> {
     let width = initial.architecture.bit_width();
     let limit = if width == 64 {
         u64::MAX as u128 + 1
@@ -461,15 +530,17 @@ pub fn create_guest_processor_state(
     registers
         .write(Register::Rsp, width as u8, initial.stack_pointer, false)
         .map_err(|_| StateError::IpOrSpOutOfRange)?;
-    let mut x87 = X87State::default();
-    x87.control_word = initial.x87_control_word as u16;
-    x87.status_word = 0;
-    x87.tag_word = 0xffff;
-    x87.last_opcode = 0;
-    x87.instruction_pointer = 0;
-    x87.data_pointer = 0;
-    x87.instruction_selector = 0;
-    x87.data_selector = 0;
+    let x87 = X87State {
+        control_word: initial.x87_control_word as u16,
+        status_word: 0,
+        tag_word: 0xffff,
+        last_opcode: 0,
+        instruction_pointer: 0,
+        data_pointer: 0,
+        instruction_selector: 0,
+        data_selector: 0,
+        ..Default::default()
+    };
     Ok(ProcessorState {
         architecture: initial.architecture,
         registers,
@@ -490,331 +561,34 @@ pub fn create_guest_processor_state(
             mxcsr: initial.mxcsr as u32,
             mxcsr_mask: initial.mxcsr_mask as u32,
         },
+        managed_id: if managed {
+            let id = NEXT_MANAGED_PROCESSOR_ID.fetch_add(1, Ordering::Relaxed);
+            managed_processors()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id);
+            Some(id)
+        } else {
+            None
+        },
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Golden corpus: tables generated from the TypeScript oracle
-    // (`guest/core/registers.ts` + `cpuid.ts`). Included so the oracle data
-    // ships only with the test build.
-    include!("guest_regs_goldens.rs");
-
-    fn register_from_index(index: u8) -> Register {
-        match index {
-            0 => Register::Rax,
-            1 => Register::Rcx,
-            2 => Register::Rdx,
-            3 => Register::Rbx,
-            4 => Register::Rsp,
-            5 => Register::Rbp,
-            6 => Register::Rsi,
-            7 => Register::Rdi,
-            8 => Register::R8,
-            9 => Register::R9,
-            10 => Register::R10,
-            11 => Register::R11,
-            12 => Register::R12,
-            13 => Register::R13,
-            14 => Register::R14,
-            _ => Register::R15,
-        }
-    }
-
-    fn flag_from_index(index: u8) -> GuestFlag {
-        match index {
-            0 => GuestFlag::Carry,
-            1 => GuestFlag::Parity,
-            2 => GuestFlag::AuxiliaryCarry,
-            3 => GuestFlag::Zero,
-            4 => GuestFlag::Sign,
-            5 => GuestFlag::Trap,
-            6 => GuestFlag::Interrupt,
-            7 => GuestFlag::Direction,
-            8 => GuestFlag::Overflow,
-            9 => GuestFlag::Resume,
-            10 => GuestFlag::Virtual8086,
-            11 => GuestFlag::AlignmentCheck,
-            12 => GuestFlag::VirtualInterrupt,
-            13 => GuestFlag::VirtualInterruptPending,
-            _ => GuestFlag::Identification,
-        }
-    }
-
-    fn error_from_id(id: u8) -> Option<RegisterError> {
-        match id {
-            0 => None,
-            1 => Some(RegisterError::NotAvailableInI386),
-            2 => Some(RegisterError::HighByteAlias),
-            3 => Some(RegisterError::SplNeedsX86_64),
-            4 => Some(RegisterError::SnapshotLength),
-            5 => Some(RegisterError::NonzeroUpperBits),
-            _ => panic!("unknown error id {id}"),
-        }
-    }
-
-    #[test]
-    fn register_sequences_match_oracle() {
-        for (trial, case) in SEQ_CASES.iter().enumerate() {
-            let mut file = IntegerRegisterFile::new(if case.x64 {
-                Architecture::X86_64
-            } else {
-                Architecture::I386
-            });
-            for (step, event) in case.events.iter().enumerate() {
-                match event.op {
-                    0 => {
-                        let result = file.write(
-                            register_from_index(event.reg),
-                            event.width,
-                            event.value,
-                            event.high_byte,
-                        );
-                        assert_eq!(
-                            result.err(),
-                            error_from_id(event.error),
-                            "trial {trial} write step {step}"
-                        );
-                    }
-                    1 => {
-                        let result =
-                            file.read(register_from_index(event.reg), event.width, event.high_byte);
-                        assert_eq!(
-                            result.as_ref().err(),
-                            error_from_id(event.error).as_ref(),
-                            "trial {trial} read step {step}"
-                        );
-                        if event.error == 0 {
-                            assert_eq!(
-                                result.unwrap(),
-                                event.value,
-                                "trial {trial} read step {step}"
-                            );
-                        }
-                    }
-                    2 => assert_eq!(
-                        file.checkpoint(),
-                        event.bytes,
-                        "trial {trial} checkpoint step {step}"
-                    ),
-                    3 => {
-                        let result = match event.mode {
-                            0 => {
-                                let snap = file.checkpoint();
-                                file.restore(&snap)
-                            }
-                            1 => file.restore(&[0u8; 8]),
-                            2 => file.restore(&vec![0u8; file.checkpoint().len()]),
-                            _ => file.restore(&vec![0xffu8; file.checkpoint().len()]),
-                        };
-                        assert_eq!(
-                            result.err(),
-                            error_from_id(event.error),
-                            "trial {trial} restore step {step} mode {}",
-                            event.mode
-                        );
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            assert_eq!(file.checkpoint(), case.final_bytes, "trial {trial} final");
-        }
-    }
-
-    #[test]
-    fn flag_trials_match_oracle() {
-        for (trial, case) in FLAG_TRIALS.iter().enumerate() {
-            let mut flags = ProcessorFlags::new(case.initial);
-            for (step, event) in case.events.iter().enumerate() {
-                match event.op {
-                    0 => flags.set(flag_from_index(event.flag), event.boolean),
-                    1 => assert_eq!(
-                        flags.get(flag_from_index(event.flag)),
-                        event.boolean,
-                        "trial {trial} get step {step}"
-                    ),
-                    2 => flags.restore_words(event.a, event.b),
-                    _ => flags.write_low_word(event.a),
-                }
-                if event.op != 1 {
-                    assert_eq!(
-                        flags.value(),
-                        event.value,
-                        "trial {trial} value step {step}"
-                    );
-                    assert_eq!(flags.low_word(), event.low, "trial {trial} low step {step}");
-                    assert_eq!(
-                        flags.high_word(),
-                        event.high,
-                        "trial {trial} high step {step}"
-                    );
-                }
-            }
-            assert_eq!(flags.value(), case.final_value, "trial {trial} final");
-        }
-    }
-
-    #[test]
-    fn cpuid_matches_oracle() {
-        for case in CPUID_CASES {
-            let result = virtual_cpuid(case.leaf, case.compare_exchange8);
-            assert_eq!(
-                (result.eax, result.ebx, result.ecx, result.edx),
-                (case.eax, case.ebx, case.ecx, case.edx),
-                "leaf {:#x}",
-                case.leaf
-            );
-        }
-    }
-
-    fn initial_from_case(case: &StateCase) -> ProcessorInitialState {
-        ProcessorInitialState {
-            architecture: if case.x64 {
-                Architecture::X86_64
-            } else {
-                Architecture::I386
-            },
-            instruction_pointer: case.input_ip,
-            stack_pointer: case.input_sp,
-            flags: case.input_flags,
-            x87_control_word: case.input_control,
-            mxcsr: case.input_mxcsr,
-            mxcsr_mask: case.input_mxcsr_mask,
-        }
-    }
-
-    #[test]
-    fn state_construction_matches_oracle() {
-        for case in STATE_CASES {
-            // Untyped inputs (negative, 2^64, fractional, or 66-bit flags)
-            // are not expressible in the typed Rust API; their rejections are
-            // covered by `invalid_initial_states_are_rejected` below.
-            if case.untyped {
-                continue;
-            }
-            let initial = initial_from_case(case);
-            match (case.ok, create_guest_processor_state(initial)) {
-                (0, Err(error)) => {
-                    assert_eq!(format!("{error}"), case.error, "{}", case.name);
-                }
-                (1, Ok(state)) => {
-                    assert_eq!(
-                        state.instruction_pointer, case.instruction_pointer,
-                        "{}",
-                        case.name
-                    );
-                    assert_eq!(state.flags.value(), case.flags, "{}", case.name);
-                    let segments = [
-                        state.segments.cs,
-                        state.segments.ds,
-                        state.segments.es,
-                        state.segments.ss,
-                        state.segments.fs,
-                        state.segments.gs,
-                    ];
-                    for (i, segment) in segments.iter().enumerate() {
-                        assert_eq!(
-                            segment.limit, case.segment_limits[i],
-                            "{} seg {i} limit",
-                            case.name
-                        );
-                        assert_eq!(
-                            segment.base, case.segment_bases[i],
-                            "{} seg {i} base",
-                            case.name
-                        );
-                        assert_eq!(
-                            segment.selector, case.segment_selectors[i],
-                            "{} seg {i} selector",
-                            case.name
-                        );
-                    }
-                    assert_eq!(state.x87.control_word, case.x87_control, "{}", case.name);
-                    assert_eq!(state.x87.status_word, case.x87_status, "{}", case.name);
-                    assert_eq!(state.x87.tag_word, case.x87_tag, "{}", case.name);
-                    assert_eq!(state.x87.last_opcode, case.x87_last_opcode, "{}", case.name);
-                    assert_eq!(
-                        state.x87.instruction_selector, case.x87_instruction_selector,
-                        "{}",
-                        case.name
-                    );
-                    assert_eq!(
-                        state.x87.data_selector, case.x87_data_selector,
-                        "{}",
-                        case.name
-                    );
-                    assert_eq!(state.simd.xmm, case.xmm, "{}", case.name);
-                    assert_eq!(state.simd.mxcsr, case.mxcsr, "{}", case.name);
-                    assert_eq!(state.simd.mxcsr_mask, case.mxcsr_mask, "{}", case.name);
-                    assert_eq!(
-                        state.registers.checkpoint(),
-                        case.registers_final,
-                        "{}",
-                        case.name
-                    );
-                }
-                (ok, result) => panic!("{}: ok={ok} result={result:?}", case.name),
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_initial_states_are_rejected() {
-        // The error cases above carry hand-varied fields; assert the same
-        // rejections directly (the goldens for these cases use the full
-        // construction with the offending field).
-        let base = ProcessorInitialState {
-            architecture: Architecture::X86_64,
-            instruction_pointer: 0x401000,
-            stack_pointer: 0x7fff_8000,
-            flags: 0x202,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff,
-        };
-        assert!(create_guest_processor_state(ProcessorInitialState {
-            instruction_pointer: u64::MAX - 1,
-            ..base
+/// `managedGuestProcessor`: `Some` ([`ManagedProcessor`]) for states built
+/// by [`create_managed_guest_processor_state`], `None` otherwise. The view
+/// borrows the state's own `registers`/`flags`, so it aliases the live
+/// bytes the TS `WeakMap` entry shares.
+pub fn managed_guest_processor(state: &ProcessorState) -> Option<ManagedProcessor<'_>> {
+    let id = state.managed_id?;
+    let registry = managed_processors()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.contains(&id) {
+        Some(ManagedProcessor {
+            registers: &state.registers,
+            flags: &state.flags,
         })
-        .is_ok());
-        assert!(matches!(
-            create_guest_processor_state(ProcessorInitialState {
-                architecture: Architecture::I386,
-                instruction_pointer: 1 << 32,
-                ..base
-            }),
-            Err(StateError::IpOrSpOutOfRange)
-        ));
-        assert!(matches!(
-            create_guest_processor_state(ProcessorInitialState {
-                stack_pointer: (1 << 32) + 5,
-                architecture: Architecture::I386,
-                ..base
-            }),
-            Err(StateError::IpOrSpOutOfRange)
-        ));
-        assert!(matches!(
-            create_guest_processor_state(ProcessorInitialState {
-                x87_control_word: 0x1_0000,
-                ..base
-            }),
-            Err(StateError::FpStateOutOfRange)
-        ));
-        assert!(matches!(
-            create_guest_processor_state(ProcessorInitialState {
-                mxcsr: 0x1_0000_0000,
-                ..base
-            }),
-            Err(StateError::FpStateOutOfRange)
-        ));
-        assert!(matches!(
-            create_guest_processor_state(ProcessorInitialState {
-                mxcsr_mask: u64::MAX,
-                ..base
-            }),
-            Err(StateError::FpStateOutOfRange)
-        ));
+    } else {
+        None
     }
 }

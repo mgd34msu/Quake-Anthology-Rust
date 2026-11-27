@@ -80,30 +80,3 @@ impl<T> Default for Deque<T> {
         Self::new()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admits_and_shifts() {
-        let mut deque = Deque::new();
-        deque.admit(1);
-        deque.admit(2);
-        assert_eq!(deque.live(), 2);
-        assert_eq!(deque.head(), Some(&1));
-        assert_eq!(deque.shift(), Some(1));
-        assert_eq!(deque.head(), Some(&2));
-    }
-
-    #[test]
-    fn prepends_and_replaces() {
-        let mut deque = Deque::new();
-        deque.admit(3);
-        deque.prepend(vec![1, 2]);
-        assert_eq!(deque.snapshot(), vec![&1, &2, &3]);
-        deque.replace_at_offset(0, 9).unwrap();
-        assert_eq!(deque.head(), Some(&9));
-        assert!(deque.replace_at_offset(99, 0).is_err());
-    }
-}

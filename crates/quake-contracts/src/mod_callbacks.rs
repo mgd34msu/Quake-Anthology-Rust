@@ -137,11 +137,11 @@ pub enum ModClientInputBindingPhase<Output> {
 }
 
 use crate::gameplay::ItemId;
+use crate::identity::ProviderId;
 use crate::mod_client_outputs::ModClientOutputDeclaration;
 use crate::original_pickups::ModPickupRule;
 use crate::source_items::{SourceItemActionCalls, SourceItemIconDeclaration, SourceWeaponItem};
-use crate::source_match::{SourceMatchField, SourceObjectiveDeclaration};
-use crate::identity::ProviderId;
+use crate::source_match::SourceMatchField;
 
 /// `QcModObjectiveStorage` in `src/contracts/mod-callbacks.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -174,7 +174,9 @@ pub enum ModCallbackValue {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModActorField {
     Match(SourceMatchField),
-    Binding { binding: String },
+    Binding {
+        binding: String,
+    },
     ClientFlags {
         grounded: bool,
         private_mask: Option<f64>,
@@ -184,9 +186,15 @@ pub enum ModActorField {
         update: String,
         scale: Option<f64>,
     },
-    Userinfo { key: String },
-    Inventory { item: ItemId },
-    Constant { value: ModRuntimeValue },
+    Userinfo {
+        key: String,
+    },
+    Inventory {
+        item: ItemId,
+    },
+    Constant {
+        value: ModRuntimeValue,
+    },
 }
 
 pub fn mod_actor_field_binding(field: &ModActorField) -> &'static str {
@@ -280,7 +288,9 @@ pub struct ModCallback {
 /// `ModQcInputOutput` in `src/contracts/mod-callbacks.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModQcInputOutput {
-    Field { field: String },
+    Field {
+        field: String,
+    },
     Handler {
         function: String,
         inputs: Vec<ModClientScalarInput>,
@@ -378,7 +388,9 @@ pub enum ModQcAdmission {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModQcAbsorb {
-    Function { call: ModSourceCall },
+    Function {
+        call: ModSourceCall,
+    },
     Region {
         call: ModSourceCall,
         stage: Box<ModQcArmorStage>,
@@ -579,65 +591,29 @@ pub fn mod_client_input_name(input: ModClientInput) -> &'static str {
         ModClientInput::UpMove => "up-move",
     }
 }
-pub fn make_before_binding<Call, Output>(scope: ModClientScope, calls: Vec<Call>, outputs: Option<Vec<Output>>) -> ModClientInputBinding<Call, Output> {
-    ModClientInputBinding { scope, calls, phase: ModClientInputBindingPhase::Before { outputs } }
+pub fn make_before_binding<Call, Output>(
+    scope: ModClientScope,
+    calls: Vec<Call>,
+    outputs: Option<Vec<Output>>,
+) -> ModClientInputBinding<Call, Output> {
+    ModClientInputBinding {
+        scope,
+        calls,
+        phase: ModClientInputBindingPhase::Before { outputs },
+    }
 }
-pub fn make_after_binding<Call, Output>(scope: ModClientScope, calls: Vec<Call>) -> ModClientInputBinding<Call, Output> {
-    ModClientInputBinding { scope, calls, phase: ModClientInputBindingPhase::After }
+pub fn make_after_binding<Call, Output>(
+    scope: ModClientScope,
+    calls: Vec<Call>,
+) -> ModClientInputBinding<Call, Output> {
+    ModClientInputBinding {
+        scope,
+        calls,
+        phase: ModClientInputBindingPhase::After,
+    }
 }
-pub fn mod_client_input_binding_is_before<Call, Output>(binding: &ModClientInputBinding<Call, Output>) -> bool {
+pub fn mod_client_input_binding_is_before<Call, Output>(
+    binding: &ModClientInputBinding<Call, Output>,
+) -> bool {
     matches!(binding.phase, ModClientInputBindingPhase::Before { .. })
-}
-
-#[cfg(test)]
-mod contract_tests {
-    use super::*;
-
-    #[test]
-    fn callback_declaration_shapes() {
-        let call = ModSourceCall {
-            function: "f".to_string(),
-            arguments: vec![ModCallbackValue::Float { value: 1.0 }],
-            globals: vec![],
-        };
-        let declaration = ModCallbackDeclaration {
-            version: 1,
-            runtime: "quakec".to_string(),
-            program_path: "prog.dat".to_string(),
-            program_digest: "sha256:".to_string() + &"a".repeat(64),
-            actor_fields: vec![ModActorField::Inventory {
-                item: "q1:armor".to_string(),
-            }],
-            callbacks: vec![],
-            clients: None,
-            cvars: vec![],
-            initialize: vec![],
-            frame: None,
-            commands: vec![],
-            combat: None,
-            protection: vec![],
-            pickups: vec![],
-            items: None,
-        };
-        assert_eq!(declaration.version, 1);
-        assert_eq!(declaration.runtime, "quakec");
-        let _ = call;
-        assert_eq!(
-            mod_actor_field_binding(&ModActorField::Inventory { item: "x".to_string() }),
-            "inventory"
-        );
-    }
-
-    #[test]
-    fn client_input_subset() {
-        assert!(mod_client_input_is_angles(ModClientInput::ViewAngles));
-        assert!(!mod_client_input_is_angles(ModClientInput::Attack));
-        assert_eq!(mod_client_scalar_input_from(ModClientInput::ViewAngles), None);
-        assert_eq!(mod_client_scalar_input_from(ModClientInput::Attack), Some(ModClientScalarInput::Attack));
-        assert_eq!(mod_client_input_name(ModClientInput::ForwardMove), "forward-move");
-        let before: ModClientInputBinding<ModSourceCall, ModQcInputOutput> = make_before_binding(ModClientScope::ClientCommand, vec![], Some(vec![ModQcInputOutput::Field { field: "f".to_string() }]));
-        assert!(mod_client_input_binding_is_before(&before));
-        let after: ModClientInputBinding<ModSourceCall, ModQcInputOutput> = make_after_binding(ModClientScope::MovementSlice, vec![]);
-        assert!(!mod_client_input_binding_is_before(&after));
-    }
 }

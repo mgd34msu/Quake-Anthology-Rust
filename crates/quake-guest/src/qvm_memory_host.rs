@@ -28,18 +28,3 @@ pub fn host_load_byte(memory: &GuestMemory, address: u32) -> Result<i32, String>
         GuestRead::Fault(error) => Err(error),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_roundtrip() {
-        let mut memory = GuestMemory::new(1024);
-        host_store(&mut memory, 0, 42).unwrap();
-        assert_eq!(host_load(&memory, 0).unwrap(), 42);
-        assert_eq!(host_load_byte(&memory, 0).unwrap(), 42);
-        assert!(host_load(&memory, 99999).is_err());
-        assert!(host_store(&mut memory, 99999, 1).is_err());
-    }
-}

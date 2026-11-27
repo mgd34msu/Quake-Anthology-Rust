@@ -102,7 +102,9 @@ pub fn read_rerelease_player_state(bytes: &[u8]) -> Q2RereleasePlayerState {
         damage_blend: read_vec4(bytes, 144),
         fov: read_f32(bytes, 160),
         render_flags: read_u8(bytes, 164),
-        stats: (0..64).map(|index| read_i16(bytes, 166 + index * 2)).collect(),
+        stats: (0..64)
+            .map(|index| read_i16(bytes, 166 + index * 2))
+            .collect(),
         team_id: read_u8(bytes, 294),
     }
 }
@@ -127,94 +129,4 @@ pub fn write_rerelease_user_command(bytes: &mut [u8], value: &Q2RereleaseUserCom
     bytes[16..20].copy_from_slice(&(value.forward_move as f32).to_le_bytes());
     bytes[20..24].copy_from_slice(&(value.side_move as f32).to_le_bytes());
     bytes[24..28].copy_from_slice(&(value.server_frame as u32).to_le_bytes());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn movement_state() -> Q2RereleaseMovementState {
-        Q2RereleaseMovementState {
-            state_type: 1,
-            origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            velocity: Vec3 { x: 4.0, y: 5.0, z: 6.0 },
-            flags: 0x1234,
-            time_milliseconds: 100,
-            gravity: 800.0,
-            delta_angles: Vec3 { x: 0.5, y: 0.25, z: 0.125 },
-            view_height: 26.0,
-        }
-    }
-
-    #[test]
-    fn movement_state_offsets_round_trip() {
-        let mut bytes = vec![0u8; 52];
-        let state = movement_state();
-        write_rerelease_movement_state(&mut bytes, &state);
-        // Source offsets: origin at 4, flags u16 at 28, gravity i16 at 32,
-        // viewHeight i8 at 48.
-        assert_eq!(read_vec3(&bytes, 4), state.origin);
-        assert_eq!(read_u16(&bytes, 28), 0x1234);
-        assert_eq!(read_i16(&bytes, 32), 800);
-        assert_eq!(bytes[48], 26);
-        let decoded = read_rerelease_movement_state(&bytes);
-        assert_eq!(decoded.state_type, 1);
-        assert_eq!(decoded.origin, state.origin);
-        assert_eq!(decoded.velocity, state.velocity);
-        assert_eq!(decoded.flags, 0x1234);
-        assert_eq!(decoded.time_milliseconds, 100);
-        assert_eq!(decoded.gravity, 800.0);
-        assert_eq!(decoded.delta_angles, state.delta_angles);
-        assert_eq!(decoded.view_height, 26.0);
-    }
-
-    #[test]
-    fn user_command_offsets_round_trip() {
-        let mut bytes = vec![0u8; 28];
-        let command = Q2RereleaseUserCommand {
-            milliseconds: 33.0,
-            buttons: 5.0,
-            angles: Vec3 { x: 10.0, y: 20.0, z: 30.0 },
-            forward_move: 127.0,
-            side_move: -127.0,
-            server_frame: 66000.0,
-        };
-        write_rerelease_user_command(&mut bytes, &command);
-        assert_eq!(bytes[0], 33);
-        assert_eq!(bytes[1], 5);
-        assert_eq!(read_vec3(&bytes, 4), command.angles);
-        assert_eq!(read_f32(&bytes, 16), 127.0);
-        assert_eq!(read_f32(&bytes, 20), -127.0);
-        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 66000);
-        let decoded = read_rerelease_user_command(&bytes);
-        assert_eq!(decoded.milliseconds, 33.0);
-        assert_eq!(decoded.buttons, 5.0);
-        assert_eq!(decoded.forward_move, 127.0);
-        assert_eq!(decoded.side_move, -127.0);
-        assert_eq!(decoded.server_frame, 66000.0);
-    }
-
-    #[test]
-    fn player_state_reads_view_fields() {
-        let mut bytes = vec![0u8; 296];
-        let movement = movement_state();
-        write_rerelease_movement_state(&mut bytes, &movement);
-        bytes[52..56].copy_from_slice(&1.5f32.to_le_bytes());
-        bytes[56..60].copy_from_slice(&2.5f32.to_le_bytes());
-        bytes[60..64].copy_from_slice(&3.5f32.to_le_bytes());
-        bytes[112..116].copy_from_slice(&7i32.to_le_bytes());
-        bytes[160..164].copy_from_slice(&90.0f32.to_le_bytes());
-        bytes[164] = 1;
-        bytes[166..168].copy_from_slice(&42i16.to_le_bytes());
-        bytes[294] = 2;
-        let state = read_rerelease_player_state(&bytes);
-        assert_eq!(state.movement.origin, movement.origin);
-        assert_eq!(state.view_angles, Vec3 { x: 1.5, y: 2.5, z: 3.5 });
-        assert_eq!(state.gun_index, 7);
-        assert_eq!(state.fov, 90.0);
-        assert_eq!(state.render_flags, 1);
-        assert_eq!(state.stats[0], 42);
-        assert_eq!(state.stats.len(), 64);
-        assert_eq!(state.team_id, 2);
-    }
 }

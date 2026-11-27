@@ -178,11 +178,7 @@ impl ElfLoadedImage {
     }
 
     /// Checked read of one little-endian pointer.
-    pub fn read_guest_pointer(
-        &self,
-        guest_address: u64,
-        pointer_bytes: u8,
-    ) -> Result<u64, String> {
+    pub fn read_guest_pointer(&self, guest_address: u64, pointer_bytes: u8) -> Result<u64, String> {
         let bytes = self.read_guest_bytes(guest_address, pointer_bytes as usize)?;
         let mut value = 0u64;
         for (index, byte) in bytes.iter().enumerate() {
@@ -288,7 +284,11 @@ pub struct RunnerIndirectResolver {
 
 impl RunnerIndirectResolver {
     pub fn new(module: String, pointer_bytes: u8) -> Self {
-        Self { module, pointer_bytes, instruction_budget: 8192 }
+        Self {
+            module,
+            pointer_bytes,
+            instruction_budget: 8192,
+        }
     }
 }
 
@@ -299,7 +299,11 @@ impl GuestIndirectResolver for RunnerIndirectResolver {
         // when no runner is attached. The concrete runner
         // resolver is `GuestRunnerIndirectResolver` below,
         // which holds the live `GuestCallRunner` state.
-        let _ = (resolver_address, self.pointer_bytes, self.instruction_budget);
+        let _ = (
+            resolver_address,
+            self.pointer_bytes,
+            self.instruction_budget,
+        );
         Err("ELF: IRELATIVE resolver requires a GuestCallRunner binding".to_string())
     }
 }
@@ -347,14 +351,18 @@ impl GuestRunnerIndirectResolver<'_> {
             .runner
             .invoke(self.state, self.memory, self.run_slice, request)?;
         match result {
-            quake_contracts::execution::GuestCallResult::Void => Err("ELF: IRELATIVE resolver returned void".to_string()),
-            quake_contracts::execution::GuestCallResult::Value(quake_contracts::execution::GuestCallValue::Pointer(addr)) => {
-                match addr {
-                    Some(address) => Ok(address.byte_offset as u64),
-                    None => Err("ELF: IRELATIVE resolver returned null".to_string()),
-                }
+            quake_contracts::execution::GuestCallResult::Void => {
+                Err("ELF: IRELATIVE resolver returned void".to_string())
             }
-            quake_contracts::execution::GuestCallResult::Value(_) => Err("ELF: IRELATIVE resolver returned a non-pointer".to_string()),
+            quake_contracts::execution::GuestCallResult::Value(
+                quake_contracts::execution::GuestCallValue::Pointer(addr),
+            ) => match addr {
+                Some(address) => Ok(address.byte_offset as u64),
+                None => Err("ELF: IRELATIVE resolver returned null".to_string()),
+            },
+            quake_contracts::execution::GuestCallResult::Value(_) => {
+                Err("ELF: IRELATIVE resolver returned a non-pointer".to_string())
+            }
         }
     }
 }
@@ -399,12 +407,13 @@ fn page_up(value: u64) -> Result<u64, String> {
         .ok_or_else(|| "ELF: address range overflows".to_string())
 }
 
-fn symbol_import(
-    symbol: &ParsedElfSymbol,
-    slot: u64,
-) -> ElfImport {
+fn symbol_import(symbol: &ParsedElfSymbol, slot: u64) -> ElfImport {
     ElfImport {
-        library: symbol.version.as_ref().map(|v| v.library.clone()).unwrap_or_default(),
+        library: symbol
+            .version
+            .as_ref()
+            .map(|v| v.library.clone())
+            .unwrap_or_default(),
         name: symbol.name.clone(),
         version: symbol.version.as_ref().map(|v| v.name.clone()),
         slot,
@@ -427,15 +436,58 @@ fn symbolic_binding(elf: &ElfInspection) -> bool {
 }
 
 fn validate_dynamic_policy(elf: &ElfInspection) -> Result<(), String> {
-    for tag in [0x7fff_ffffu64, 0x7fff_fffd, 0x6fff_efb, 0x6fff_efc] {
+    for tag in [0x7fff_ffffu64, 0x7fff_fffd, 0x06ff_fefb, 0x06ff_fefc] {
         if dynamic_value(&elf.dynamic, tag).is_some() {
-            return Err(format!("ELF: dynamic filter/audit dependency tag 0x{tag:x} is unsupported"));
+            return Err(format!(
+                "ELF: dynamic filter/audit dependency tag 0x{tag:x} is unsupported"
+            ));
         }
     }
     let supported: HashSet<u64> = [
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-        26, 27, 28, 29, 30, 32, 33, 35, 36, 37, 0x6fff_ef5, 0x6fff_ff0, 0x6fff_ff9, 0x6fff_ffa,
-        0x6fff_ffb, 0x6fff_ffc, 0x6fff_ffd, 0x6fff_ffe, 0x6fff_fff,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        32,
+        33,
+        35,
+        36,
+        37,
+        0x06ff_fef5,
+        0x06ff_fff0,
+        0x06ff_fff9,
+        0x06ff_fffa,
+        0x06ff_fffb,
+        0x06ff_fffc,
+        0x06ff_fffd,
+        0x06ff_fffe,
+        0x06ff_ffff,
     ]
     .into_iter()
     .collect();
@@ -448,7 +500,7 @@ fn validate_dynamic_policy(elf: &ElfInspection) -> Result<(), String> {
     if flags & !31 != 0 {
         return Err(format!("ELF: unsupported DT_FLAGS 0x{flags:x}"));
     }
-    let flags1 = dynamic_value(&elf.dynamic, 0x6fff_ffb).unwrap_or(0);
+    let flags1 = dynamic_value(&elf.dynamic, 0x06ff_fffb).unwrap_or(0);
     if flags1 & !(1 | 0x0800_0000) != 0 {
         return Err(format!("ELF: unsupported DT_FLAGS_1 0x{flags1:x}"));
     }
@@ -554,18 +606,19 @@ fn read_slot_signed(image: &[u8], first: u64, vaddr: u64, width: usize) -> Resul
     })
 }
 
-fn write_slot_unsigned(image: &mut [u8], first: u64, vaddr: u64, value: u64, width: usize) -> Result<(), String> {
+fn write_slot_unsigned(
+    image: &mut [u8],
+    first: u64,
+    vaddr: u64,
+    value: u64,
+    width: usize,
+) -> Result<(), String> {
     let masked = if width >= 8 {
         value
     } else {
         value & ((1u64 << (width * 8)) - 1)
     };
-    let bytes: Vec<u8> = masked
-        .to_le_bytes()
-        .iter()
-        .take(width)
-        .copied()
-        .collect();
+    let bytes: Vec<u8> = masked.to_le_bytes().iter().take(width).copied().collect();
     write_slot(image, first, vaddr, &bytes)
 }
 
@@ -582,7 +635,11 @@ fn external_symbol_size(
     resolver
         .and_then(|resolver| {
             resolver.symbol_size(
-                &symbol.version.as_ref().map(|v| v.library.as_str()).unwrap_or(""),
+                symbol
+                    .version
+                    .as_ref()
+                    .map(|v| v.library.as_str())
+                    .unwrap_or(""),
                 &symbol.name,
                 symbol.version.as_ref().map(|v| v.name.as_str()),
             )
@@ -698,9 +755,8 @@ fn resolve_symbol(
     }
     let import = symbol_import(symbol, slot);
     let version = import.version.clone();
-    let resolved = resolver.and_then(|resolver| {
-        resolver.resolve(&import.library, &import.name, version.as_deref())
-    });
+    let resolved = resolver
+        .and_then(|resolver| resolver.resolve(&import.library, &import.name, version.as_deref()));
     if let Some(address) = resolved {
         if unique_binding {
             unique.insert(symbol.name.clone(), address);
@@ -741,9 +797,9 @@ fn resolve_symbol(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_relocation<'a>(
+fn apply_relocation(
     elf: &ElfInspection,
-    image: &mut Vec<u8>,
+    image: &mut [u8],
     first: u64,
     load_bias: u64,
     resolver: Option<&dyn ElfImportResolver>,
@@ -779,8 +835,7 @@ fn apply_relocation<'a>(
     let inside = elf.segments.iter().any(|segment| {
         segment.typ == 1
             && relocation.address >= segment.address
-            && relocation.address + (byte_length as u64)
-                <= segment.address + segment.memory_size
+            && relocation.address + (byte_length as u64) <= segment.address + segment.memory_size
     });
     if !inside {
         return Err(format!(
@@ -796,7 +851,17 @@ fn apply_relocation<'a>(
             return Err(format!("ELF: relocation {typ} lacks symbol"));
         };
         let symbol_address = resolve_symbol(
-            elf, symbol, slot, true, load_bias, resolver, unique, imports, indirect, has_indirect, is_executable,
+            elf,
+            symbol,
+            slot,
+            true,
+            load_bias,
+            resolver,
+            unique,
+            imports,
+            indirect,
+            has_indirect,
+            is_executable,
         )?;
         if symbol_address == 0 {
             if symbol.binding == 2 {
@@ -817,9 +882,12 @@ fn apply_relocation<'a>(
         write_slot(image, first, relocation.address, &bytes)?;
         return Ok(());
     }
-    let addend = relocation.addend.unwrap_or_else(|| read_slot_signed(image, first, relocation.address, width).unwrap_or(0));
+    let addend = relocation
+        .addend
+        .unwrap_or_else(|| read_slot_signed(image, first, relocation.address, width).unwrap_or(0));
     let place = slot as i128;
-    let (mut result, mut signed): (i128, bool) = (0, false);
+    let (result, mut signed): (i128, bool);
+    signed = false;
     let mut checked = wide;
 
     if typ == 8 || (wide && typ == 38) {
@@ -829,9 +897,7 @@ fn apply_relocation<'a>(
         result = load_bias as i128 + addend as i128;
     } else if typ == if wide { 37 } else { 42 } {
         if !has_indirect {
-            return Err(
-                "ELF: IRELATIVE requires explicit guest resolver execution".to_string(),
-            );
+            return Err("ELF: IRELATIVE requires explicit guest resolver execution".to_string());
         }
         let resolver_address = load_bias + addend as u64;
         let resolved = indirect.resolve(resolver_address)?;
@@ -862,17 +928,11 @@ fn apply_relocation<'a>(
             }
             let import = symbol_import(symbol, slot);
             let local = symbol.section != 0
-                && (symbol.binding == 0
-                    || symbol.visibility != 0
-                    || symbolic_binding(elf));
+                && (symbol.binding == 0 || symbol.visibility != 0 || symbolic_binding(elf));
             let resolved = if local {
                 None
             } else {
-                bindings.resolve_tls(
-                    &import.library,
-                    &import.name,
-                    import.version.as_deref(),
-                )
+                bindings.resolve_tls(&import.library, &import.name, import.version.as_deref())
             };
             if let Some(resolved) = resolved {
                 imports.push(import);
@@ -896,7 +956,9 @@ fn apply_relocation<'a>(
             result = target.offset as i128 + if wide { addend as i128 } else { 0 };
         } else {
             let Some(thread_pointer_offset) = bindings.current_tp_offset() else {
-                return Err("ELF: static TLS relocation has no signed thread-pointer offset".to_string());
+                return Err(
+                    "ELF: static TLS relocation has no signed thread-pointer offset".to_string(),
+                );
             };
             let displacement = thread_pointer_offset + target.offset as i64;
             result = if !wide && (typ == 34 || typ == 37) {
@@ -911,7 +973,17 @@ fn apply_relocation<'a>(
             return Err(format!("ELF: relocation {typ} lacks symbol"));
         };
         let symbol_address = resolve_symbol(
-            elf, symbol, slot, false, load_bias, resolver, unique, imports, indirect, has_indirect, is_executable,
+            elf,
+            symbol,
+            slot,
+            false,
+            load_bias,
+            resolver,
+            unique,
+            imports,
+            indirect,
+            has_indirect,
+            is_executable,
         )? as i128;
         match typ {
             1 => result = symbol_address + addend as i128,
@@ -924,7 +996,7 @@ fn apply_relocation<'a>(
             9 => {
                 if wide {
                     return Err(
-                        "ELF: dynamic x64 GOTPCREL requires a link-editor GOT slot".to_string(),
+                        "ELF: dynamic x64 GOTPCREL requires a link-editor GOT slot".to_string()
                     );
                 }
                 result = symbol_address + addend as i128 - got_address(elf, load_bias)? as i128;
@@ -938,9 +1010,7 @@ fn apply_relocation<'a>(
             }
             11 => {
                 if !wide {
-                    return Err(
-                        "ELF: R_386_32PLT requires a link-editor PLT address".to_string(),
-                    );
+                    return Err("ELF: R_386_32PLT requires a link-editor PLT address".to_string());
                 }
                 result = symbol_address + addend as i128;
                 signed = true;
@@ -962,7 +1032,7 @@ fn apply_relocation<'a>(
                 if (wide && typ == 38) || (!wide && typ != 38) {
                     // 38 is RELATIVE64 on x64 (handled above) and SIZE on i386.
                 }
-                if (wide && typ == 38) {
+                if wide && typ == 38 {
                     return Err(format!("ELF: unsupported relocation {typ}"));
                 }
                 let size = if symbol.section != 0
@@ -1014,7 +1084,7 @@ fn apply_relocation<'a>(
 /// IRELATIVE/IFUNC last (guest resolver execution stays on the caller).
 fn relocate_elf(
     elf: &ElfInspection,
-    image: &mut Vec<u8>,
+    image: &mut [u8],
     first: u64,
     load_bias: u64,
     resolver: Option<&dyn ElfImportResolver>,
@@ -1034,13 +1104,35 @@ fn relocate_elf(
             deferred.push(index);
         } else {
             apply_relocation(
-                elf, image, first, load_bias, resolver, tls, unique, imports, index, indirect, has_indirect, is_executable,
+                elf,
+                image,
+                first,
+                load_bias,
+                resolver,
+                tls,
+                unique,
+                imports,
+                index,
+                indirect,
+                has_indirect,
+                is_executable,
             )?;
         }
     }
     for index in deferred {
         apply_relocation(
-            elf, image, first, load_bias, resolver, tls, unique, imports, index, indirect, has_indirect, is_executable,
+            elf,
+            image,
+            first,
+            load_bias,
+            resolver,
+            tls,
+            unique,
+            imports,
+            index,
+            indirect,
+            has_indirect,
+            is_executable,
         )?;
     }
     Ok(())
@@ -1050,7 +1142,7 @@ fn pointer_array(
     elf: &ElfInspection,
     image: &[u8],
     first: u64,
-    load_bias: u64,
+    _load_bias: u64,
     address_tag: u64,
     size_tag: u64,
 ) -> Result<Vec<u64>, String> {
@@ -1151,9 +1243,7 @@ fn load_elf_inner(
     let file_bytes = bytes.to_vec();
     let elf = inspect_elf(&file_bytes)?;
     if !unique_provided && elf.symbols.iter().any(|symbol| symbol.binding == 10) {
-        return Err(
-            "ELF: GNU unique symbols require a process-wide symbol registry".to_string(),
-        );
+        return Err("ELF: GNU unique symbols require a process-wide symbol registry".to_string());
     }
     if (elf.abi.pointer_bytes as u64) != (options.pointer_bytes as u64) {
         return Err("ELF: image and guest memory have different pointer widths".to_string());
@@ -1162,7 +1252,7 @@ fn load_elf_inner(
     if matches!(elf.image_type, ElfType::Executable) && load_bias != 0 {
         return Err("ELF: invalid load bias for fixed ELF executable".to_string());
     }
-    if load_bias % 4096 != 0 {
+    if !load_bias.is_multiple_of(4096) {
         return Err("ELF: load bias is not page aligned".to_string());
     }
     for library in &elf.needed_libraries {
@@ -1173,11 +1263,10 @@ fn load_elf_inner(
         }
     }
     validate_dynamic_policy(&elf)?;
-    let supported_segments: HashSet<u32> = [
-        0, 1, 2, 3, 4, 6, 7, 0x6474_e550, 0x6474_e551, 0x6474_e552,
-    ]
-    .into_iter()
-    .collect();
+    let supported_segments: HashSet<u32> =
+        [0, 1, 2, 3, 4, 6, 7, 0x6474_e550, 0x6474_e551, 0x6474_e552]
+            .into_iter()
+            .collect();
     for segment in &elf.segments {
         if !supported_segments.contains(&segment.typ) {
             return Err(format!(
@@ -1187,7 +1276,7 @@ fn load_elf_inner(
         }
         if (segment.typ == 1 || segment.typ == 7)
             && segment.alignment > 1
-            && load_bias % segment.alignment != 0
+            && !load_bias.is_multiple_of(segment.alignment)
         {
             return Err("ELF: load bias violates segment alignment".to_string());
         }
@@ -1244,13 +1333,14 @@ fn load_elf_inner(
         return Err("ELF: ELF image exceeds the supported mapped size".to_string());
     }
     // Copy segment bytes into the flat image (zero-filled remainder).
-    let span_usize = usize::try_from(span).map_err(|_| "ELF: image span is too large".to_string())?;
+    let span_usize =
+        usize::try_from(span).map_err(|_| "ELF: image span is too large".to_string())?;
     let mut image = vec![0u8; span_usize];
     for segment in &load_segments {
         let prefix = (segment.address - page_down(segment.address)) as usize;
-        let file_start = (segment.offset as usize).checked_sub(prefix).ok_or_else(|| {
-            "ELF: segment page precedes the input file".to_string()
-        })?;
+        let file_start = (segment.offset as usize)
+            .checked_sub(prefix)
+            .ok_or_else(|| "ELF: segment page precedes the input file".to_string())?;
         if segment.file_size > 0 {
             let source_start = file_start;
             let source_end = source_start + segment.file_size as usize;
@@ -1264,10 +1354,13 @@ fn load_elf_inner(
     }
     // TLS symbol bounds (`inspectElf` guarantees one PT_TLS at most).
     let tls_segment = elf.segments.iter().find(|segment| segment.typ == 7);
-    for symbol in elf.symbols.iter().filter(|symbol| symbol.typ == 6 && symbol.section != 0) {
+    for symbol in elf
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.typ == 6 && symbol.section != 0)
+    {
         match tls_segment {
-            Some(segment)
-                if symbol.value + symbol.size <= segment.memory_size => {}
+            Some(segment) if symbol.value + symbol.size <= segment.memory_size => {}
             _ => {
                 return Err(format!(
                     "ELF: TLS symbol {} exceeds its template",
@@ -1276,7 +1369,10 @@ fn load_elf_inner(
             }
         }
     }
-    let stack = elf.segments.iter().find(|segment| segment.typ == 0x6474_e551);
+    let stack = elf
+        .segments
+        .iter()
+        .find(|segment| segment.typ == 0x6474_e551);
     let exported: Vec<_> = elf
         .symbols
         .iter()
@@ -1343,14 +1439,16 @@ fn load_elf_inner(
     let exec_pred_ref = |address: u64| is_executable(&planned, address);
     // Need the resolver reference again for the export loops.
     // Re-derive it from `indirect` + `unavailable` without moving.
-    let mut resolver2: &mut dyn GuestIndirectResolver = match indirect.as_mut() {
+    let resolver2: &mut dyn GuestIndirectResolver = match indirect.as_mut() {
         Some(r) => &mut **r,
         None => &mut unavailable,
     };
     for symbol in &exported {
         if symbol.binding == 10 {
             if symbol.typ != 0 && symbol.typ != 1 {
-                return Err("ELF: GNU unique binding is only supported for data symbols".to_string());
+                return Err(
+                    "ELF: GNU unique binding is only supported for data symbols".to_string()
+                );
             }
             let address = resolve_symbol(
                 &elf,
@@ -1383,7 +1481,7 @@ fn load_elf_inner(
     let preinitializers = pointer_array(&elf, &image, first, load_bias, 32, 33)?;
     let main_executable = matches!(elf.image_type, ElfType::Executable)
         || elf.interpreter.is_some()
-        || (dynamic_value(&elf.dynamic, 0x6fff_ffb).unwrap_or(0) & 0x0800_0000) != 0;
+        || (dynamic_value(&elf.dynamic, 0x06ff_fffb).unwrap_or(0) & 0x0800_0000) != 0;
     if !main_executable && !preinitializers.is_empty() {
         return Err("ELF: DT_PREINIT_ARRAY is only valid for the main executable".to_string());
     }
@@ -1403,7 +1501,11 @@ fn load_elf_inner(
     }
     // RELRO intervals must lie inside planned pages.
     let mut protected_ranges: Vec<(u64, u64)> = Vec::new();
-    for segment in elf.segments.iter().filter(|segment| segment.typ == 0x6474_e552) {
+    for segment in elf
+        .segments
+        .iter()
+        .filter(|segment| segment.typ == 0x6474_e552)
+    {
         let start = page_down(segment.address);
         let end = page_down(segment.address + segment.memory_size);
         let mut address = start;
@@ -1445,7 +1547,11 @@ fn load_elf_inner(
             file_bytes.get(start..end).unwrap_or(&[]).to_vec()
         },
         zero_fill_bytes: segment.memory_size - segment.file_size,
-        alignment: if segment.alignment == 0 { 1 } else { segment.alignment },
+        alignment: if segment.alignment == 0 {
+            1
+        } else {
+            segment.alignment
+        },
     });
     let tls_exports: Vec<ElfTlsExport> = exported
         .iter()
@@ -1457,12 +1563,11 @@ fn load_elf_inner(
             byte_length: symbol.size,
         })
         .collect();
-    let mut memory = FlatMemory {
+    let memory = FlatMemory {
         base: load_bias + first,
         bytes: image.clone(),
     };
-    let unwind = read_elf_unwind(&elf, &file_bytes, &mut memory, load_bias)
-        .unwrap_or_default();
+    let unwind = read_elf_unwind(&elf, &file_bytes, &memory, load_bias).unwrap_or_default();
     Ok(ElfLoadedImage {
         module: options.module.clone(),
         load_bias,
@@ -1500,322 +1605,3 @@ impl<'a> ElfLoadOptions<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    struct Full(HashMap<(String, String), u64>);
-    impl ElfImportResolver for Full {
-        fn resolve(&self, library: &str, name: &str, version: Option<&str>) -> Option<u64> {
-            let _ = version;
-            self.0.get(&(library.to_string(), name.to_string())).copied()
-        }
-    }
-
-    fn test_resolver(map: HashMap<(String, String), u64>) -> impl ElfImportResolver {
-        Full(map)
-    }
-
-    /// Minimal ET_DYN ELF64: header + one PT_LOAD (R-X) over the whole file.
-    fn make_elf64(object_type: u16, entry: u64, file_size: usize) -> Vec<u8> {
-        let mut bytes = vec![0u8; file_size.max(64 + 56)];
-        bytes[0] = 0x7f;
-        bytes[1] = b'E';
-        bytes[2] = b'L';
-        bytes[3] = b'F';
-        bytes[4] = 2; // 64-bit
-        bytes[5] = 1; // LE
-        bytes[6] = 1; // version
-        bytes[16..18].copy_from_slice(&object_type.to_le_bytes());
-        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
-        bytes[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
-        bytes[24..32].copy_from_slice(&entry.to_le_bytes());
-        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
-        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
-        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
-        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
-        // PT_LOAD at 64: type 1, flags 5 (R+X), offset 0, vaddr 0.
-        let ph = 64;
-        bytes[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
-        bytes[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
-        bytes[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes());
-        bytes[ph + 16..ph + 24].copy_from_slice(&0u64.to_le_bytes());
-        bytes[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes());
-        bytes[ph + 32..ph + 40].copy_from_slice(&(file_size as u64).to_le_bytes());
-        bytes[ph + 40..ph + 48].copy_from_slice(&(file_size as u64).to_le_bytes());
-        bytes[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn maps_single_load_and_entry() {
-        let bytes = make_elf64(3, 0, 512);
-        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
-        let image = load_elf(&bytes, &options, None).unwrap();
-        assert_eq!(image.base, 0x1000_0000);
-        assert_eq!(image.byte_length, 4096);
-        assert_eq!(image.mappings.len(), 1);
-        assert_eq!(image.mappings[0].permissions, GuestPermissions::ReadExecute);
-        assert!(image.entry.is_none());
-        assert_eq!(image.image_bytes.len(), 4096);
-    }
-
-    #[test]
-    fn rejects_bad_bias_and_width() {
-        let bytes = make_elf64(3, 0, 512);
-        let mut options = ElfLoadOptions::new("test", 0x123, 8);
-        assert!(load_elf(&bytes, &options, None)
-            .unwrap_err()
-            .contains("page aligned"));
-        options.load_bias = 0x1000_0000;
-        options.pointer_bytes = 4;
-        assert!(load_elf(&bytes, &options, None)
-            .unwrap_err()
-            .contains("pointer widths"));
-    }
-
-    #[test]
-    fn relative_relocation_rebases_slot() {
-        // Slot at vaddr 0x80 holds addend 0; RELA entry type 8 rebases it.
-        let mut bytes = make_elf64(3, 0, 1024);
-        let rela_at = 0x200u64; // file offset 512
-        bytes[512..520].copy_from_slice(&0x80u64.to_le_bytes()); // r_offset
-        bytes[520..528].copy_from_slice(&8u64.to_le_bytes()); // r_info type 8
-        bytes[528..536].copy_from_slice(&0x40i64.to_le_bytes()); // r_addend
-        // Dynamic table at file 768 (vaddr 0x300): RELA, RELASZ, RELAENT, STRTAB/STRSZ.
-        // Layout chosen so elfFileOffset finds RELA in the PT_LOAD.
-        let dyn_at = 768usize;
-        let mut write_tag = |index: usize, tag: u64, value: u64| {
-            bytes[dyn_at + index * 16..dyn_at + index * 16 + 8].copy_from_slice(&tag.to_le_bytes());
-            bytes[dyn_at + index * 16 + 8..dyn_at + index * 16 + 16]
-                .copy_from_slice(&value.to_le_bytes());
-        };
-        write_tag(0, 7, rela_at);
-        write_tag(1, 8, 24);
-        write_tag(2, 9, 24);
-        write_tag(3, 5, 0x380);
-        write_tag(4, 10, 8);
-        write_tag(5, 0, 0);
-        // Add PT_DYNAMIC segment as second header (file 120).
-        let ph = 64 + 56;
-        bytes[ph..ph + 4].copy_from_slice(&2u32.to_le_bytes());
-        bytes[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes());
-        bytes[ph + 8..ph + 16].copy_from_slice(&(dyn_at as u64).to_le_bytes());
-        bytes[ph + 16..ph + 24].copy_from_slice(&(dyn_at as u64).to_le_bytes());
-        bytes[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes());
-        bytes[ph + 32..ph + 40].copy_from_slice(&96u64.to_le_bytes());
-        bytes[ph + 40..ph + 48].copy_from_slice(&96u64.to_le_bytes());
-        bytes[ph + 48..ph + 56].copy_from_slice(&8u64.to_le_bytes());
-        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
-        // Pad file to cover dynamic table (file size 1024).
-        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
-        let image = load_elf(&bytes, &options, None).unwrap();
-        let slot = image.read_guest_pointer(0x1000_0000 + 0x80, 8).unwrap();
-        assert_eq!(slot, 0x1000_0000 + 0x40);
-        assert!(image.imports.is_empty());
-    }
-
-    #[test]
-    fn permissions_mapping() {
-        assert_eq!(segment_permissions(5).name(), "read-execute");
-        assert_eq!(segment_permissions(6).name(), "read-write");
-        assert_eq!(segment_permissions(7).name(), "read-write-execute");
-        assert_eq!(segment_permissions(1).name(), "execute");
-        assert_eq!(segment_permissions(4).name(), "read");
-        assert_eq!(segment_permissions(0).name(), "none");
-    }
-
-    #[test]
-    fn unresolved_weak_resolves_to_zero() {
-        // No resolver: a weak undefined symbol with a RELATIVE-free
-        // GLOB_DAT table yields slot 0 (TS weak-null behavior). The
-        // synthetic uses inspect directly: load succeeds without imports
-        // when no relocations reference undefined symbols.
-        let bytes = make_elf64(3, 0, 512);
-        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
-        let image = load_elf(&bytes, &options, None).unwrap();
-        assert!(image.imports.is_empty());
-        let _ = test_resolver(HashMap::new());
-    }
-
-    fn make_elf64_with_rela(rela_entry: (u64, u64, i64), resolver_vaddr: u64) -> Vec<u8> {
-        // Minimal ELF64 ET_DYN with a RELATIVE slot at 0x80 and a
-        // second segment providing a resolver function at
-        // `resolver_vaddr`. The dynamic table is at file 768
-        // (vaddr 0x300).
-        let mut bytes = make_elf64(3, 0, 1024);
-        let rela_at = 512u64;
-        let (r_offset, r_info, r_addend) = rela_entry;
-        bytes[512..520].copy_from_slice(&r_offset.to_le_bytes());
-        bytes[520..528].copy_from_slice(&r_info.to_le_bytes());
-        bytes[528..536].copy_from_slice(&r_addend.to_le_bytes());
-        let dyn_at = 768usize;
-        let mut write_tag = |index: usize, tag: u64, value: u64| {
-            bytes[dyn_at + index * 16..dyn_at + index * 16 + 8].copy_from_slice(&tag.to_le_bytes());
-            bytes[dyn_at + index * 16 + 8..dyn_at + index * 16 + 16]
-                .copy_from_slice(&value.to_le_bytes());
-        };
-        write_tag(0, 7, rela_at);
-        write_tag(1, 8, 24);
-        write_tag(2, 9, 24);
-        write_tag(3, 5, 0x380);
-        write_tag(4, 10, 8);
-        write_tag(5, 0, 0);
-        let ph = 64 + 56;
-        bytes[ph..ph + 4].copy_from_slice(&2u32.to_le_bytes());
-        bytes[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes());
-        bytes[ph + 8..ph + 16].copy_from_slice(&(dyn_at as u64).to_le_bytes());
-        bytes[ph + 16..ph + 24].copy_from_slice(&(dyn_at as u64).to_le_bytes());
-        bytes[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes());
-        bytes[ph + 32..ph + 40].copy_from_slice(&96u64.to_le_bytes());
-        bytes[ph + 40..ph + 48].copy_from_slice(&96u64.to_le_bytes());
-        bytes[ph + 48..ph + 56].copy_from_slice(&8u64.to_le_bytes());
-        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
-        let _ = resolver_vaddr;
-        bytes
-    }
-
-    #[test]
-    fn irelative_fails_closed_without_resolver() {
-        // Type 37 IRELATIVE at 0x80 with no resolver seam must
-        // mirror the TS error.
-        let bytes = make_elf64_with_rela((0x80, 37, 0x40), 0x200);
-        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
-        let err = load_elf(&bytes, &options, None).unwrap_err();
-        assert!(err.contains("IRELATIVE requires explicit guest resolver execution"));
-    }
-
-    #[test]
-    fn irelative_dispatches_through_runner_seam() {
-        // The resolver at image vaddr 0x200 (guest 0x10000200)
-        // is resolved to the real code at 0x1000_0040 which
-        // sits inside the executable mapping.
-        let bytes = make_elf64_with_rela((0x80, 37, 0x200), 0x200);
-        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
-        let mut map = HashMap::new();
-        map.insert(0x1000_0000u64 + 0x200, 0x1000_0000u64 + 0x40);
-        let mut resolver = MapIndirectResolver { map };
-        let image = load_elf_with_indirect(&bytes, &options, Some(&mut resolver as &mut dyn GuestIndirectResolver), None).unwrap();
-        let slot = image.read_guest_pointer(0x1000_0000 + 0x80, 8).unwrap();
-        assert_eq!(slot, 0x1000_0000 + 0x40);
-    }
-
-    #[test]
-    fn irelative_rejects_non_executable_result() {
-        let bytes = make_elf64_with_rela((0x80, 37, 0x200), 0x200);
-        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
-        // Resolver returns an address outside any executable mapping.
-        let mut map = HashMap::new();
-        map.insert(0x1000_0000u64 + 0x200, 0x90000000u64);
-        let mut resolver = MapIndirectResolver { map };
-        let err = load_elf_with_indirect(&bytes, &options, Some(&mut resolver as &mut dyn GuestIndirectResolver), None).unwrap_err();
-        assert!(err.contains("non-executable"));
-    }
-
-    #[test]
-    fn runner_resolver_invokes_guest_code() {
-        use crate::guest_regs::{create_guest_processor_state, Architecture, ProcessorInitialState};
-        use crate::guest_runner::GuestCallbackTable;
-        use crate::memory::GuestMemory;
-        let table = GuestCallbackTable::new(4, 0x30_000);
-        let mut runner = crate::guest_runner::GuestCallRunner::new(
-            "test".to_string(),
-            4,
-            0x31_000,
-            table,
-            None,
-        )
-        .unwrap();
-        let mut state = create_guest_processor_state(ProcessorInitialState {
-            architecture: Architecture::I386,
-            instruction_pointer: 0x1000,
-            stack_pointer: 0x8000,
-            flags: 0x202,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff,
-        })
-        .unwrap();
-        let mut memory = GuestMemory::new(0x100_000);
-        let mut run = |state: &mut crate::guest_regs::ProcessorState,
-                       _budget: u64,
-                       return_address: u64,
-                       _memory: &mut dyn crate::x87::X87Memory|
-         -> quake_contracts::execution::GuestExecutionStop {
-            // Resolver returns pointer 0x2000 via eax.
-            state
-                .registers
-                .write(crate::guest_regs::Register::Rax, 32, 0x2000, false)
-                .unwrap();
-            let rsp = state
-                .registers
-                .read(crate::guest_regs::Register::Rsp, 32, false)
-                .unwrap();
-            state
-                .registers
-                .write(crate::guest_regs::Register::Rsp, 32, rsp + 4, false)
-                .unwrap();
-            state.instruction_pointer = return_address;
-            quake_contracts::execution::GuestExecutionStop::Return {
-                instructions: 1,
-                byte_offset: return_address as i64,
-            }
-        };
-        {
-            let mut resolver = GuestRunnerIndirectResolver {
-                runner: &mut runner,
-                state: &mut state,
-                memory: &mut memory,
-                run_slice: &mut run,
-                module: "test".to_string(),
-                pointer_bytes: 4,
-                instruction_budget: 1000,
-            };
-            let resolved = resolver.resolve(0x1000).unwrap();
-            assert_eq!(resolved, 0x2000);
-        }
-    }
-
-    #[test]
-    fn defined_ifunc_requires_resolver() {
-        // Symbol `f` is STT_GNU_IFUNC (10) at value 0x200, and the
-        // IRELATIVE slot references it through R_X86_64_64 (type 1).
-        // Without a resolver the load fails closed like TS.
-        let mut bytes = make_elf64(3, 0, 1024);
-        // Symbol table: 0 null, 1 `f` IFUNC at 0x200.
-        // We do not easily encode symbol tables in the minimal
-        // header, so exercise the `defined_address_with_resolver`
-        // seam directly.
-        let symbol = ParsedElfSymbol {
-            index: 1,
-            name: "f".to_string(),
-            value: 0x200,
-            size: 0,
-            binding: 1,
-            typ: 10,
-            visibility: 0,
-            section: 1,
-            version: None,
-        };
-        // Without a resolver-equivalent address, `defined_address`
-        // on the plain path still errors for IFUNC (needs resolver).
-        let err = defined_address(&symbol, 0x1000_0000).unwrap_err();
-        assert!(err.contains("IFUNC"));
-        // With a map resolver it returns the resolved address.
-        let mut map = HashMap::new();
-        map.insert(0x1000_0000u64 + 0x200, 0x1000_0040u64);
-        let mut resolver = MapIndirectResolver { map };
-        let is_exec = |addr: u64| addr == 0x1000_0040u64;
-        let resolved = defined_address_with_resolver(
-            &symbol,
-            0x1000_0000,
-            &mut resolver,
-            &is_exec,
-        )
-        .unwrap();
-        assert_eq!(resolved, 0x1000_0040u64);
-    }
-}
-

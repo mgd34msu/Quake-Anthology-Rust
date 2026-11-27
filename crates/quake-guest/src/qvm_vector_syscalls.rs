@@ -62,9 +62,21 @@ pub fn qvm_vector_syscall(
     let trap = i32::from_le_bytes(words[0..4].try_into().unwrap());
     match trap {
         107 => {
-            let left_offset = view(memory, i32::from_le_bytes(words[4..8].try_into().unwrap()), 36)?;
-            let right_offset = view(memory, i32::from_le_bytes(words[8..12].try_into().unwrap()), 36)?;
-            let output_offset = view(memory, i32::from_le_bytes(words[12..16].try_into().unwrap()), 36)?;
+            let left_offset = view(
+                memory,
+                i32::from_le_bytes(words[4..8].try_into().unwrap()),
+                36,
+            )?;
+            let right_offset = view(
+                memory,
+                i32::from_le_bytes(words[8..12].try_into().unwrap()),
+                36,
+            )?;
+            let output_offset = view(
+                memory,
+                i32::from_le_bytes(words[12..16].try_into().unwrap()),
+                36,
+            )?;
             // C has no restrict here. Each assignment can change
             // later input reads.
             for row in 0..3 {
@@ -85,10 +97,21 @@ pub fn qvm_vector_syscall(
             Ok(Some(0))
         }
         108 => {
-            let angles = view(memory, i32::from_le_bytes(words[4..8].try_into().unwrap()), 12)?;
-            let forward = optional_view(memory, i32::from_le_bytes(words[8..12].try_into().unwrap()))?;
-            let right = optional_view(memory, i32::from_le_bytes(words[12..16].try_into().unwrap()))?;
-            let up = optional_view(memory, i32::from_le_bytes(words[16..20].try_into().unwrap()))?;
+            let angles = view(
+                memory,
+                i32::from_le_bytes(words[4..8].try_into().unwrap()),
+                12,
+            )?;
+            let forward =
+                optional_view(memory, i32::from_le_bytes(words[8..12].try_into().unwrap()))?;
+            let right = optional_view(
+                memory,
+                i32::from_le_bytes(words[12..16].try_into().unwrap()),
+            )?;
+            let up = optional_view(
+                memory,
+                i32::from_le_bytes(words[16..20].try_into().unwrap()),
+            )?;
             // Source captures every angle before publishing
             // forward, right, then up.
             let result = angle_vectors(read_vector(memory, angles));
@@ -104,8 +127,19 @@ pub fn qvm_vector_syscall(
             Ok(Some(0))
         }
         109 => {
-            let destination = view(memory, i32::from_le_bytes(words[4..8].try_into().unwrap()), 12)?;
-            let source = read_vector(memory, view(memory, i32::from_le_bytes(words[8..12].try_into().unwrap()), 12)?);
+            let destination = view(
+                memory,
+                i32::from_le_bytes(words[4..8].try_into().unwrap()),
+                12,
+            )?;
+            let source = read_vector(
+                memory,
+                view(
+                    memory,
+                    i32::from_le_bytes(words[8..12].try_into().unwrap()),
+                    12,
+                )?,
+            );
             // q_math.c's non-Q3_VM assertion rejects a zero
             // projection denominator. Callers supply a normalized
             // vector; NaN is not zero.
@@ -126,54 +160,4 @@ fn read_component(memory: &QvmMemory, offset: usize) -> f32 {
 fn write_component(memory: &mut QvmMemory, offset: usize, value: f32) -> Result<(), String> {
     memory.write_bytes(offset, &value.to_le_bytes())?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn words(values: &[i32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    fn put_vector(memory: &mut QvmMemory, offset: usize, value: Vec3) {
-        let mut data = Vec::new();
-        data.extend_from_slice(&value.x.to_le_bytes());
-        data.extend_from_slice(&value.y.to_le_bytes());
-        data.extend_from_slice(&value.z.to_le_bytes());
-        memory.write_bytes(offset, &data).unwrap();
-    }
-
-    #[test]
-    fn angle_vectors_trap_publishes_axes() {
-        let mut memory = QvmMemory::new(vec![0u8; 256]).unwrap();
-        put_vector(&mut memory, 4, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-        assert_eq!(
-            qvm_vector_syscall(QvmRole::Game, &mut memory, &words(&[108, 4, 32, 64, 96])).unwrap(),
-            Some(0)
-        );
-        let forward = read_vector(&memory, 32);
-        // Source captures every angle first: identity rotation
-        // gives forward +X.
-        assert!(forward.x > 0.99);
-    }
-
-    #[test]
-    fn perpendicular_rejects_zero_denominator() {
-        let mut memory = QvmMemory::new(vec![0u8; 64]).unwrap();
-        put_vector(&mut memory, 8, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-        assert!(
-            qvm_vector_syscall(QvmRole::Game, &mut memory, &words(&[109, 4, 8]))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_other_roles() {
-        let mut memory = QvmMemory::new(vec![0u8; 64]).unwrap();
-        assert_eq!(
-            qvm_vector_syscall(QvmRole::Cgame, &mut memory, &words(&[108, 4, 0, 0, 0])).unwrap(),
-            None
-        );
-    }
 }

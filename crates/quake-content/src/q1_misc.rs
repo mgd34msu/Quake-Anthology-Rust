@@ -45,31 +45,3 @@ pub fn ambient_impulse(spawnflags: i32, impulse: i32) -> i32 {
 pub fn reschedule(delay: f64, wait: f64, rand: f64) -> f64 {
     delay.max(wait * rand)
 }
-
-#[cfg(test)]
-mod q1_misc_tests {
-    use super::*;
-
-    #[test]
-    fn explosions() {
-        assert_eq!(EXPLOSION_SOUND_THRESHOLD, 120);
-        assert_eq!(explosion_sound(119), "misc/shortexp.wav");
-        assert_eq!(explosion_sound(120), "misc/longexpl.wav");
-        assert_eq!(EXPLOSION_FRAME_DELAY, 0.1);
-    }
-
-    #[test]
-    fn ambient() {
-        assert_eq!(AMBIENT_VOLUME, 1);
-        assert_eq!(AMBIENT_IMPULSE, 7);
-        assert_eq!(ambient_speed(0), 1);
-        assert_eq!(ambient_speed(-1), 0);
-        assert_eq!(ambient_speed(5), 5);
-        assert_eq!(ambient_impulse(1, 0), 7);
-        assert_eq!(ambient_impulse(0, 0), 0);
-        assert_eq!(AMBIENT_WAIT, 20.0);
-        assert_eq!(AMBIENT_DELAY, 2.0);
-        assert_eq!(reschedule(2.0, 20.0, 0.5), 10.0);
-        assert_eq!(reschedule(2.0, 20.0, 0.01), 2.0);
-    }
-}

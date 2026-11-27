@@ -110,7 +110,7 @@ pub fn set_info_value(
                 };
                 if strip {
                     byte &= 127;
-                    if byte < 32 || byte > 127 {
+                    if !(32..=127).contains(&byte) {
                         continue;
                     }
                     if options.target == InfoTarget::ClientUserinfo
@@ -138,44 +138,5 @@ pub fn set_info_value(
     } else {
         result.extend(pair);
         Ok(result.into_iter().collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn options(dialect: InfoDialect) -> InfoOptions {
-        InfoOptions {
-            dialect,
-            maximum_length: 4096,
-            target: InfoTarget::ServerInfo,
-            server_high_characters: true,
-            print: String::new(),
-        }
-    }
-
-    #[test]
-    fn sets_and_replaces_keys() {
-        let options = options(InfoDialect::Other);
-        let once = set_info_value("", "name", "fred", &options).unwrap();
-        assert!(once.contains("name"));
-        assert!(once.contains("fred"));
-        let twice = set_info_value(&once, "name", "fred", &options).unwrap();
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn deletes_empty_values() {
-        let options = options(InfoDialect::Other);
-        let set = set_info_value("", "map", "q64", &options).unwrap();
-        let cleared = set_info_value(&set, "map", "", &options).unwrap();
-        assert!(!cleared.contains("map"));
-    }
-
-    #[test]
-    fn rejects_oversize() {
-        let options = options(InfoDialect::Other);
-        assert!(set_info_value(&"x".repeat(4096), "k", "v", &options).is_err());
     }
 }

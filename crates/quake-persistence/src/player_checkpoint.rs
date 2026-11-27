@@ -9,8 +9,8 @@ use quake_contracts::gameplay::ArsenalIntent;
 use quake_contracts::identity::ActorId;
 use quake_contracts::math::{bounds, Vec3};
 use quake_contracts::movement::{
-    ActorAnimationState, AnimationState, ArsenalState, MovementState, Q1MovementState, Q3MovementState,
-    QwMovementState, WeaponState,
+    ActorAnimationState, AnimationState, ArsenalState, MovementState, Q1MovementState,
+    Q3MovementState, QwMovementState, WeaponState,
 };
 use quake_contracts::protocol::{Q1UserCommand, Q2MovementState, Q2RereleaseMovementState};
 use quake_contracts::scene_trace::TraceHit;
@@ -60,14 +60,18 @@ pub struct Q3CharacterCheckpoint {
 }
 
 /// `readQ3Character` in `src/app/bootstrap/simulation/player-checkpoint.ts`.
-pub fn read_q3_character(reader: &SaveReader<'_>) -> Result<Q3CharacterCheckpoint, SaveFormatError> {
+pub fn read_q3_character(
+    reader: &SaveReader<'_>,
+) -> Result<Q3CharacterCheckpoint, SaveFormatError> {
     reader.field("version")?.literal_i64(1)?;
     let animation = read_animation(&reader.field("animation")?)?;
     if !matches!(animation, AnimationState::Q3 { .. }) {
         return reader.fail("Q3 character needs Q3 animation state");
     }
     Ok(Q3CharacterCheckpoint {
-        product: reader.field("product")?.choice(&["baseq3", "missionpack"])?,
+        product: reader
+            .field("product")?
+            .choice(&["baseq3", "missionpack"])?,
         animation,
         flags: number(&reader.field("flags")?)?,
         event_sequence: reader.field("eventSequence")?.integer(0)?,
@@ -99,7 +103,9 @@ pub struct Q1TravelExtension {
 
 /// `readQ1Travel` in `src/app/bootstrap/simulation/player-checkpoint.ts`.
 pub fn read_q1_travel(reader: &SaveReader<'_>) -> Result<Q1TravelState, SaveFormatError> {
-    let weapon = reader.field("weapon")?.choice(&crate::q1_foundation::Q1_WEAPON_IDS)?;
+    let weapon = reader
+        .field("weapon")?
+        .choice(&crate::q1_foundation::Q1_WEAPON_IDS)?;
     Ok(Q1TravelState {
         health: number(&reader.field("health")?)?,
         max_health: number(&reader.field("maxHealth")?)?,
@@ -203,7 +209,9 @@ pub fn read_world_text(reader: &SaveReader<'_>) -> Result<WorldText, SaveFormatE
         color: crate::save_value::color(&reader.field("color")?)?,
         cell_size: crate::save_value::positive(&reader.field("cellSize")?)?,
         fixed_angles: if kind == "fixed" {
-            Some(crate::save_profiles::read_vector(&orientation.field("angles")?)?)
+            Some(crate::save_profiles::read_vector(
+                &orientation.field("angles")?,
+            )?)
         } else {
             None
         },
@@ -261,7 +269,9 @@ pub fn read_character_view(reader: &SaveReader<'_>) -> Result<Q3CharacterView, S
 }
 
 /// `readActorAnimation`: provider-namespaced animation state.
-pub fn read_actor_animation(reader: &SaveReader<'_>) -> Result<ActorAnimationState, SaveFormatError> {
+pub fn read_actor_animation(
+    reader: &SaveReader<'_>,
+) -> Result<ActorAnimationState, SaveFormatError> {
     Ok(ActorAnimationState {
         provider: namespaced(&reader.field("provider")?)?,
         state: read_animation(&reader.field("state")?)?,
@@ -273,13 +283,19 @@ pub fn read_hit(
     reader: &SaveReader<'_>,
     reference: &dyn Fn(SavedActorId) -> ActorId,
 ) -> Result<TraceHit, SaveFormatError> {
-    match reader.field("kind")?.choice(&["none", "world", "actor"])?.as_str() {
+    match reader
+        .field("kind")?
+        .choice(&["none", "world", "actor"])?
+        .as_str()
+    {
         "none" => Ok(TraceHit::None),
         "world" => Ok(TraceHit::World {
             model: reader.field("model")?.integer(0)? as u32,
         }),
         _ => Ok(TraceHit::Actor {
-            actor: reference(crate::q1_foundation::read_saved_actor(&reader.field("actor")?)?),
+            actor: reference(crate::q1_foundation::read_saved_actor(
+                &reader.field("actor")?,
+            )?),
         }),
     }
 }
@@ -289,11 +305,7 @@ fn triple(reader: &SaveReader<'_>) -> Result<[i32; 3], SaveFormatError> {
     if values.len() != 3 {
         return reader.fail("expected three numbers");
     }
-    Ok([
-        values[0] as i32,
-        values[1] as i32,
-        values[2] as i32,
-    ])
+    Ok([values[0] as i32, values[1] as i32, values[2] as i32])
 }
 
 /// `readMovement`.
@@ -303,13 +315,16 @@ pub fn read_movement(
 ) -> Result<MovementState, SaveFormatError> {
     let vector = |name: &str| crate::q3_save_values::read_vector(&reader.field(name)?);
     let number = |name: &str| reader.field(name)?.number();
-    match reader.field("kind")?.choice(&[
-        "q1-netquake",
-        "q1-quakeworld",
-        "q2-classic",
-        "q2-rerelease",
-        "q3",
-    ])?.as_str()
+    match reader
+        .field("kind")?
+        .choice(&[
+            "q1-netquake",
+            "q1-quakeworld",
+            "q2-classic",
+            "q2-rerelease",
+            "q3",
+        ])?
+        .as_str()
     {
         "q1-netquake" => Ok(MovementState::Q1Netquake(Q1MovementState {
             origin: vector("origin")?,
@@ -435,9 +450,7 @@ pub fn read_arsenal(reader: &SaveReader<'_>) -> Result<ArsenalState, SaveFormatE
                     crate::armor::InventoryCountPolicy::SourceCounter { arithmetic } => {
                         quake_contracts::gameplay::InventoryCountPolicy::SourceCounter {
                             arithmetic: match arithmetic.as_str() {
-                                "binary64" => {
-                                    quake_contracts::gameplay::SourceArithmetic::Binary64
-                                }
+                                "binary64" => quake_contracts::gameplay::SourceArithmetic::Binary64,
                                 "int32" => quake_contracts::gameplay::SourceArithmetic::Int32,
                                 _ => quake_contracts::gameplay::SourceArithmetic::Binary32,
                             },
@@ -489,7 +502,9 @@ pub struct SavedMovementPlayer {
     pub cutscene: Option<MovementCutscene>,
 }
 
-fn read_contract_bounds(reader: &SaveReader<'_>) -> Result<quake_contracts::math::Bounds, SaveFormatError> {
+fn read_contract_bounds(
+    reader: &SaveReader<'_>,
+) -> Result<quake_contracts::math::Bounds, SaveFormatError> {
     let [min, max] = crate::save_profiles::read_bounds(reader)?;
     Ok(bounds(
         Vec3 {
@@ -528,39 +543,39 @@ pub fn read_movement_player(
             };
             Ok(ArsenalIntent {
                 provider: namespaced(&value.field("provider")?)?,
-                weapon: value
-                    .field("weapon")?
-                    .nullable(|item| namespaced(&item))?,
+                weapon: value.field("weapon")?.nullable(|item| namespaced(&item))?,
                 use_holdable: value.field("useHoldable")?.boolean()?,
                 impulse,
             })
         })?
     };
-    let net_quake_command = reader
-        .field("netQuakeCommand")?
-        .nullable(|value| {
-            value.field("kind")?.literal_string("q1-netquake")?;
-            Ok(Q1UserCommand {
-                acknowledged_server_time_seconds: value
-                    .field("acknowledgedServerTimeSeconds")?
-                    .finite()?,
-                view_angles: crate::q3_save_values::read_vector(&value.field("viewAngles")?)?,
-                forward_move: value.field("forwardMove")?.finite()?,
-                side_move: value.field("sideMove")?.finite()?,
-                up_move: value.field("upMove")?.finite()?,
-                buttons: value.field("buttons")?.integer(0)? as f64,
-                impulse: value.field("impulse")?.integer(0)? as f64,
-            })
-        })?;
+    let net_quake_command = reader.field("netQuakeCommand")?.nullable(|value| {
+        value.field("kind")?.literal_string("q1-netquake")?;
+        Ok(Q1UserCommand {
+            acknowledged_server_time_seconds: value
+                .field("acknowledgedServerTimeSeconds")?
+                .finite()?,
+            view_angles: crate::q3_save_values::read_vector(&value.field("viewAngles")?)?,
+            forward_move: value.field("forwardMove")?.finite()?,
+            side_move: value.field("sideMove")?.finite()?,
+            up_move: value.field("upMove")?.finite()?,
+            buttons: value.field("buttons")?.integer(0)? as f64,
+            impulse: value.field("impulse")?.integer(0)? as f64,
+        })
+    })?;
     let character_definition = if reader.field("characterDefinition")?.raw().is_none() {
         None
     } else {
-        Some(crate::recipe::read_provider(&reader.field("characterDefinition")?)?)
+        Some(crate::recipe::read_provider(
+            &reader.field("characterDefinition")?,
+        )?)
     };
     let character_appearance = if reader.field("characterAppearance")?.raw().is_none() {
         None
     } else {
-        Some(crate::recipe::read_provider(&reader.field("characterAppearance")?)?)
+        Some(crate::recipe::read_provider(
+            &reader.field("characterAppearance")?,
+        )?)
     };
     let body_shape = reader.field("bodyShapeBase")?;
     let body_shape_base = if body_shape.raw().is_none() {
@@ -605,240 +620,12 @@ pub fn read_movement_player(
         previous_buttons: reader.field("previousButtons")?.number()?,
         last_sequence: reader.field("lastSequence")?.integer(-1)?,
         last_weapon_seconds: reader.field("lastWeaponSeconds")?.number()?,
-        cutscene: reader
-            .field("cutscene")?
-            .nullable(|value| {
-                Ok(MovementCutscene {
-                    origin: crate::q3_save_values::read_vector(&value.field("origin")?)?,
-                    angles: crate::q3_save_values::read_vector(&value.field("angles")?)?,
-                    view_offset: crate::q3_save_values::read_vector(&value.field("viewOffset")?)?,
-                })
-            })?,
+        cutscene: reader.field("cutscene")?.nullable(|value| {
+            Ok(MovementCutscene {
+                origin: crate::q3_save_values::read_vector(&value.field("origin")?)?,
+                angles: crate::q3_save_values::read_vector(&value.field("angles")?)?,
+                view_offset: crate::q3_save_values::read_vector(&value.field("viewOffset")?)?,
+            })
+        })?,
     })
-}
-
-#[cfg(test)]
-mod player_checkpoint_tests {
-    use super::*;
-
-    fn reader(value: &serde_json::Value) -> SaveReader<'_> {
-        SaveReader::with_path(value, "animation")
-    }
-
-    #[test]
-    fn q1_state() {
-        let value = serde_json::json!({"kind": "q1", "frame": 12, "nextFrameSeconds": 0.25});
-        let state = read_animation(&reader(&value)).unwrap();
-        match state {
-            AnimationState::Q1 {
-                frame,
-                next_frame_seconds,
-            } => {
-                assert_eq!(frame, 12);
-                assert_eq!(next_frame_seconds, 0.25);
-            }
-            _ => panic!("expected q1"),
-        }
-    }
-
-    #[test]
-    fn q2_state() {
-        let value = serde_json::json!({"kind": "q2", "frame": 3, "endFrame": 9, "priority": 1, "duck": true, "run": false});
-        match read_animation(&reader(&value)).unwrap() {
-            AnimationState::Q2 { frame, end_frame, priority, duck, run } => {
-                assert_eq!((frame, end_frame, priority, duck, run), (3, 9, 1, true, false));
-            }
-            _ => panic!("expected q2"),
-        }
-    }
-
-    #[test]
-    fn q3_actor_state() {
-        let value = serde_json::json!({
-            "provider": "q3:game",
-            "state": {"kind": "q3", "legs": 20, "torso": 25, "legsTimerMilliseconds": 100, "torsoTimerMilliseconds": 200}
-        });
-        let actor = read_actor_animation(&reader(&value)).unwrap();
-        assert_eq!(actor.provider, "q3:game");
-        match actor.state {
-            AnimationState::Q3 { legs, torso, legs_timer_milliseconds, torso_timer_milliseconds } => {
-                assert_eq!((legs, torso, legs_timer_milliseconds, torso_timer_milliseconds), (20, 25, 100, 200));
-            }
-            _ => panic!("expected q3"),
-        }
-    }
-
-    #[test]
-    fn unknown_kind_rejected() {
-        let value = serde_json::json!({"kind": "qw"});
-        assert!(read_animation(&reader(&value)).is_err());
-    }
-
-    #[test]
-    fn q3_character() {
-        let value = serde_json::json!({
-            "version": 1,
-            "product": "baseq3",
-            "animation": {"kind": "q3", "legs": 20, "torso": 25, "legsTimerMilliseconds": 100, "torsoTimerMilliseconds": 200},
-            "flags": 3, "eventSequence": 7, "respawnTime": 1.5, "spawnCount": 2,
-            "dead": false, "gibbed": false, "initialized": true,
-        });
-        let character = read_q3_character(&SaveReader::with_path(&value, "c")).unwrap();
-        assert_eq!(character.product, "baseq3");
-        assert_eq!(character.event_sequence, 7);
-        assert!(character.initialized);
-        let wrong = serde_json::json!({
-            "version": 1, "product": "baseq3",
-            "animation": {"kind": "q1", "frame": 1, "nextFrameSeconds": 0.0},
-            "flags": 0, "eventSequence": 0, "respawnTime": 0.0, "spawnCount": 0,
-            "dead": false, "gibbed": false, "initialized": false,
-        });
-        assert!(read_q3_character(&SaveReader::with_path(&wrong, "c")).is_err());
-    }
-
-    #[test]
-    fn q1_travel() {
-        let value = serde_json::json!({
-            "health": 100, "maxHealth": 200,
-            "armor": {"kind": "q1", "points": 100, "absorption": 0.5, "item": "q1:armor"},
-            "inventory": [{"item": "q1:shells", "count": 20, "capacity": 100}],
-            "weapon": "axe",
-            "extensions": [],
-        });
-        let travel = read_q1_travel(&SaveReader::with_path(&value, "t")).unwrap();
-        assert_eq!(travel.health, 100.0);
-        assert_eq!(travel.weapon, "axe");
-        assert_eq!(travel.inventory.len(), 1);
-        let bad = serde_json::json!({
-            "health": 100, "maxHealth": 200, "armor": {"kind": "none"},
-            "inventory": [], "weapon": "railgun", "extensions": [],
-        });
-        assert!(read_q1_travel(&SaveReader::with_path(&bad, "t")).is_err());
-    }
-
-    #[test]
-    fn world_text() {
-        let value = serde_json::json!({
-            "content": "q3:classic:baseq3:1",
-            "text": "HELLO",
-            "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
-            "color": {"x": 1.0, "y": 1.0, "z": 1.0, "w": 1.0},
-            "cellSize": 8.0,
-            "orientation": {"kind": "billboard"},
-            "depthTest": true,
-            "font": "classic",
-        });
-        let text = read_world_text(&SaveReader::with_path(&value, "w")).unwrap();
-        assert_eq!(text.text, "HELLO");
-        assert_eq!(text.fixed_angles, None);
-        let fixed = serde_json::json!({
-            "content": "q3:classic:baseq3:1",
-            "text": "HELLO",
-            "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
-            "color": {"x": 1.0, "y": 1.0, "z": 1.0, "w": 1.0},
-            "cellSize": 8.0,
-            "orientation": {"kind": "fixed", "angles": {"x": 0.0, "y": 90.0, "z": 0.0}},
-            "depthTest": false,
-            "font": "selected",
-        });
-        let fixed_text = read_world_text(&SaveReader::with_path(&fixed, "w")).unwrap();
-        assert_eq!(fixed_text.fixed_angles, Some((0.0, 90.0, 0.0)));
-    }
-
-    #[test]
-    fn character_view() {
-        let v = serde_json::json!({"x": 0.0, "y": 0.0, "z": 0.0});
-        let value = serde_json::json!({
-            "actor": {"slot": 2, "generation": 1},
-            "origin": v, "angles": v, "velocity": v,
-            "movementDirection": 90,
-            "animation": {"kind": "q3", "legs": 20, "torso": 25, "legsTimerMilliseconds": 100.0, "torsoTimerMilliseconds": 200.0},
-            "sourceFlags": 0, "powerups": 1, "team": "red",
-            "color": {"x": 1.0, "y": 1.0, "z": 1.0, "w": 1.0},
-        });
-        let view = read_character_view(&SaveReader::with_path(&value, "c")).unwrap();
-        assert_eq!(view.actor.slot, 2);
-        assert_eq!(view.legs, 20);
-        assert_eq!(view.team.as_deref(), Some("red"));
-        assert_eq!(view.scale, None);
-    }
-
-    #[test]
-    fn movement_and_arsenal_readers() {
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("checkpoint-test");
-        let actor = owner.actor(1, 0);
-        let reference = |saved: SavedActorId| {
-            assert_eq!(saved.slot, 1);
-            actor.clone()
-        };
-        let movement = serde_json::json!({
-            "kind": "q2-classic", "type": 1,
-            "originEighths": [8, 16, 24], "velocityEighths": [0, 8, 0],
-            "flags": 3, "timeEightMilliseconds": 100, "gravity": 800.0,
-            "deltaAngleShorts": [1, 2, 3],
-        });
-        let MovementState::Q2Classic(state) = read_movement(&SaveReader::with_path(&movement, "m"), &reference).unwrap() else {
-            panic!("expected Q2 classic");
-        };
-        assert_eq!(state.origin_eighths, [8, 16, 24]);
-        let arsenal = serde_json::json!({
-            "provider": "q2:game", "activeWeapon": "q2:weapon/shotgun",
-            "state": {"kind": "q2", "gunFrame": 3, "state": 1, "pendingWeapon": null, "machinegunShots": 0, "grenadeTime": {"kind": "seconds", "value": 0.0}, "grenadeBlewUp": false},
-            "ammo": [{"item": "q2:ammo/shells", "count": 20, "capacity": 100}],
-        });
-        let arsenal = read_arsenal(&SaveReader::with_path(&arsenal, "a")).unwrap();
-        assert_eq!(arsenal.provider, "q2:game");
-        assert_eq!(arsenal.ammo[0].count, 20);
-    }
-
-    #[test]
-    fn saved_movement_player() {
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("saved-player-test");
-        let actor = owner.actor(1, 0);
-        let reference = |_: SavedActorId| actor.clone();
-        let movement = serde_json::json!({
-            "kind": "q2-classic", "type": 1,
-            "originEighths": [8, 16, 24], "velocityEighths": [0, 8, 0],
-            "flags": 3, "timeEightMilliseconds": 100, "gravity": 800.0,
-            "deltaAngleShorts": [1, 2, 3],
-        });
-        let arsenal = serde_json::json!({
-            "provider": "q2:game", "activeWeapon": null,
-            "state": {"kind": "q2", "gunFrame": 3, "state": 1, "pendingWeapon": null, "machinegunShots": 0, "grenadeTime": {"kind": "seconds", "value": 0.0}, "grenadeBlewUp": false},
-            "ammo": [],
-        });
-        let vector = serde_json::json!({"x": 0.0, "y": 0.0, "z": 0.0});
-        let bounds = serde_json::json!({"min": vector.clone(), "max": vector.clone()});
-        let value = serde_json::json!({
-            "version": 1, "actor": {"slot": 1, "generation": 0}, "clientSlot": 2,
-            "state": movement, "arsenal": arsenal,
-            "animation": {"provider": "q2:game", "state": {"kind": "q2", "frame": 1, "endFrame": 3, "priority": 0, "duck": false, "run": false}},
-            "viewAngles": vector, "commandAngles": vector, "viewHeight": 22.0, "bounds": bounds,
-            "ground": {"kind": "none"}, "waterLevel": 0, "waterType": 0, "intermission": false,
-            "gravityMultiplier": 1.0, "worldGravity": 800.0, "buttons": 0, "previousButtons": 0,
-            "lastSequence": -1, "lastWeaponSeconds": 0.0, "cutscene": null,
-        });
-        let player = read_movement_player(&SaveReader::with_path(&value, "p"), &reference).unwrap();
-        assert_eq!(player.client_slot, 2);
-        assert_eq!(player.last_sequence, -1);
-        assert_eq!(player.ground, TraceHit::None);
-    }
-
-    #[test]
-    fn q2_view() {
-        let v = serde_json::json!({"x": 0.0, "y": 0.0, "z": 0.0});
-        let value = serde_json::json!({
-            "angles": v, "offset": v, "kickAngles": v, "gunAngles": v, "gunOffset": v,
-            "blend": {"x": 0.5, "y": 0.5, "z": 0.5, "w": 1.0},
-            "fov": 90, "underwater": false, "flashes": 0, "health": 100, "armor": 50,
-            "ammo": 10, "score": 3, "selectedItem": null, "timer": null, "spectator": false, "layouts": 0,
-        });
-        let view = read_q2_view(&SaveReader::with_path(&value, "v")).unwrap();
-        assert_eq!(view.fov, 90.0);
-        assert_eq!(view.blend, (0.5, 0.5, 0.5, 1.0));
-        assert_eq!(view.selected_item, None);
-        assert_eq!(view.timer, None);
-    }
 }

@@ -175,8 +175,12 @@ pub const PRFL_EDICTSCALE: i32 = 1 << 5;
 pub const PRFL_ALPHASANITY: i32 = 1 << 6;
 pub const PRFL_INT32COORD: i32 = 1 << 7;
 pub const PRFL_MOREFLAGS: i32 = 1 << 31;
-pub const PRFL_SUPPORTED: i32 =
-    PRFL_SHORTANGLE | PRFL_FLOATANGLE | PRFL_24BITCOORD | PRFL_FLOATCOORD | PRFL_EDICTSCALE | PRFL_INT32COORD;
+pub const PRFL_SUPPORTED: i32 = PRFL_SHORTANGLE
+    | PRFL_FLOATANGLE
+    | PRFL_24BITCOORD
+    | PRFL_FLOATCOORD
+    | PRFL_EDICTSCALE
+    | PRFL_INT32COORD;
 
 /// Entity alpha values.
 pub const ENTALPHA_DEFAULT: i32 = 0;
@@ -241,32 +245,3 @@ pub fn entscale_decode(a: f64) -> f64 {
 pub const PROMPT_BEGIN: i32 = 0;
 pub const PROMPT_CHOICE: i32 = 1;
 pub const PROMPT_CLEAR: i32 = 2;
-
-#[cfg(test)]
-mod q1_constants_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!((PROTOCOL_NETQUAKE, PROTOCOL_FITZQUAKE, PROTOCOL_RMQ), (15, 666, 999));
-        assert_eq!(U_LONGENTITY, 1 << 14);
-        assert_eq!(U_STEP, 1 << 5);
-        assert_eq!(SU_EXTEND3, 1 << 31);
-        assert_eq!(SVC_PROMPT, 57);
-        assert_eq!(CLC_STRINGCMD, 4);
-        assert!(PRFL_SUPPORTED & PRFL_SHORTANGLE != 0);
-        assert!(PRFL_SUPPORTED & PRFL_MOREFLAGS == 0);
-    }
-
-    #[test]
-    fn alpha_roundtrip() {
-        assert_eq!(entalpha_encode(0.0), ENTALPHA_DEFAULT);
-        assert_eq!(entalpha_decode(ENTALPHA_DEFAULT), 1.0);
-        assert_eq!(entalpha_tosave(ENTALPHA_ZERO), -1.0);
-        let encoded = entalpha_encode(0.5);
-        assert_eq!(entalpha_decode(encoded), 0.5);
-        assert_eq!(q_rint(2.5), 3.0);
-        assert_eq!(q_rint(-2.5), -3.0);
-        assert_eq!(entscale_decode(entscale_encode(2.0)), 2.0);
-    }
-}

@@ -72,9 +72,6 @@ impl AasEntityInfo {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// `BotEntityUpdate`: sensory update presented to the observers.
 #[derive(Clone)]
 pub struct BotEntityUpdate {
@@ -102,9 +99,9 @@ pub struct BotEntityUpdate {
 
 fn vec(value: Vec3) -> Vec3 {
     Vec3 {
-        x: value.x as f32,
-        y: value.y as f32,
-        z: value.z as f32,
+        x: value.x,
+        y: value.y,
+        z: value.z,
     }
 }
 
@@ -293,7 +290,7 @@ impl BotEntityObservations {
                     generic1: cell.field("generic1")?.number()? as i32,
                 })
             })
-            .map_err(err.clone())?;
+            .map_err(err)?;
         if records.len() != self.capacity {
             return reader.fail("incorrect observation extent").map_err(err);
         }

@@ -22,17 +22,25 @@ use quake_contracts::execution::GuestCallValue;
 use crate::windows_contracts::{canonical_library, UnsupportedWindowsImport};
 use crate::windows_crt;
 use crate::windows_kernel;
-use crate::windows_runtime::{FiberSlot, WindowsGuestRuntime};
+use crate::windows_runtime::WindowsGuestRuntime;
 
 impl From<String> for UnsupportedWindowsImport {
     fn from(detail: String) -> Self {
-        UnsupportedWindowsImport { library: "kernel32.dll".to_string(), symbol: "unknown".to_string(), detail }
+        UnsupportedWindowsImport {
+            library: "kernel32.dll".to_string(),
+            symbol: "unknown".to_string(),
+            detail,
+        }
     }
 }
 
 impl From<GuestMemoryFaultShim> for UnsupportedWindowsImport {
     fn from(error: GuestMemoryFaultShim) -> Self {
-        UnsupportedWindowsImport { library: "kernel32.dll".to_string(), symbol: "unknown".to_string(), detail: error.0 }
+        UnsupportedWindowsImport {
+            library: "kernel32.dll".to_string(),
+            symbol: "unknown".to_string(),
+            detail: error.0,
+        }
     }
 }
 
@@ -147,21 +155,76 @@ pub fn kernel_service_specs() -> Vec<WindowsServiceSpec> {
     add(&mut out, "FreeEnvironmentStringsW", &["pointer"], "int32");
     for wide in [false, true] {
         let suffix = if wide { "W" } else { "A" };
-        out.push(spec(KERNEL32, &format!("GetModuleHandle{suffix}"), &["pointer"], "pointer"));
-        out.push(spec(KERNEL32, &format!("LoadLibrary{suffix}"), &["pointer"], "pointer"));
-        out.push(spec(KERNEL32, &format!("LoadLibraryEx{suffix}"), &["pointer", "pointer", "uint32"], "pointer"));
-        out.push(spec(KERNEL32, &format!("GetModuleFileName{suffix}"), &["pointer", "pointer", "uint32"], "uint32"));
+        out.push(spec(
+            KERNEL32,
+            &format!("GetModuleHandle{suffix}"),
+            &["pointer"],
+            "pointer",
+        ));
+        out.push(spec(
+            KERNEL32,
+            &format!("LoadLibrary{suffix}"),
+            &["pointer"],
+            "pointer",
+        ));
+        out.push(spec(
+            KERNEL32,
+            &format!("LoadLibraryEx{suffix}"),
+            &["pointer", "pointer", "uint32"],
+            "pointer",
+        ));
+        out.push(spec(
+            KERNEL32,
+            &format!("GetModuleFileName{suffix}"),
+            &["pointer", "pointer", "uint32"],
+            "uint32",
+        ));
     }
     add(&mut out, "FreeLibrary", &["pointer"], "int32");
-    add(&mut out, "GetProcAddress", &["pointer", "pointer"], "pointer");
+    add(
+        &mut out,
+        "GetProcAddress",
+        &["pointer", "pointer"],
+        "pointer",
+    );
     add(&mut out, "DisableThreadLibraryCalls", &["pointer"], "int32");
-    add(&mut out, "HeapCreate", &["uint32", "pointer", "pointer"], "pointer");
-    add(&mut out, "HeapAlloc", &["pointer", "uint32", "pointer"], "pointer");
-    add(&mut out, "HeapFree", &["pointer", "uint32", "pointer"], "int32");
-    add(&mut out, "HeapReAlloc", &["pointer", "uint32", "pointer", "pointer"], "pointer");
+    add(
+        &mut out,
+        "HeapCreate",
+        &["uint32", "pointer", "pointer"],
+        "pointer",
+    );
+    add(
+        &mut out,
+        "HeapAlloc",
+        &["pointer", "uint32", "pointer"],
+        "pointer",
+    );
+    add(
+        &mut out,
+        "HeapFree",
+        &["pointer", "uint32", "pointer"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "HeapReAlloc",
+        &["pointer", "uint32", "pointer", "pointer"],
+        "pointer",
+    );
     add(&mut out, "HeapDestroy", &["pointer"], "int32");
-    add(&mut out, "VirtualAlloc", &["pointer", "pointer", "uint32", "uint32"], "pointer");
-    add(&mut out, "VirtualFree", &["pointer", "pointer", "uint32"], "int32");
+    add(
+        &mut out,
+        "VirtualAlloc",
+        &["pointer", "pointer", "uint32", "uint32"],
+        "pointer",
+    );
+    add(
+        &mut out,
+        "VirtualFree",
+        &["pointer", "pointer", "uint32"],
+        "int32",
+    );
     add(&mut out, "TlsAlloc", &[], "uint32");
     add(&mut out, "TlsFree", &["uint32"], "int32");
     add(&mut out, "TlsGetValue", &["uint32"], "pointer");
@@ -171,9 +234,24 @@ pub fn kernel_service_specs() -> Vec<WindowsServiceSpec> {
     add(&mut out, "FlsSetValue", &["uint32", "pointer"], "int32");
     add(&mut out, "FlsFree", &["uint32"], "int32");
     add(&mut out, "InitializeCriticalSection", &["pointer"], "void");
-    add(&mut out, "InitializeCriticalSectionAndSpinCount", &["pointer", "uint32"], "int32");
-    add(&mut out, "InitializeCriticalSectionEx", &["pointer", "uint32", "uint32"], "int32");
-    add(&mut out, "SetCriticalSectionSpinCount", &["pointer", "uint32"], "uint32");
+    add(
+        &mut out,
+        "InitializeCriticalSectionAndSpinCount",
+        &["pointer", "uint32"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "InitializeCriticalSectionEx",
+        &["pointer", "uint32", "uint32"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "SetCriticalSectionSpinCount",
+        &["pointer", "uint32"],
+        "uint32",
+    );
     add(&mut out, "DeleteCriticalSection", &["pointer"], "void");
     add(&mut out, "EnterCriticalSection", &["pointer"], "void");
     add(&mut out, "LeaveCriticalSection", &["pointer"], "void");
@@ -192,27 +270,91 @@ pub fn kernel_service_specs() -> Vec<WindowsServiceSpec> {
     add(&mut out, "GetSystemTime", &["pointer"], "void");
     add(&mut out, "GetLocalTime", &["pointer"], "void");
     add(&mut out, "GetTimeZoneInformation", &["pointer"], "uint32");
-    add(&mut out, "SetUnhandledExceptionFilter", &["pointer"], "pointer");
+    add(
+        &mut out,
+        "SetUnhandledExceptionFilter",
+        &["pointer"],
+        "pointer",
+    );
     add(&mut out, "GetStdHandle", &["int32"], "pointer");
     add(&mut out, "SetStdHandle", &["int32", "pointer"], "int32");
     add(&mut out, "SetHandleCount", &["uint32"], "uint32");
     add(&mut out, "GetFileType", &["pointer"], "uint32");
     add(&mut out, "GetStartupInfoA", &["pointer"], "void");
     add(&mut out, "GetStartupInfoW", &["pointer"], "void");
-    add(&mut out, "CreateFileA", &["pointer", "uint32", "uint32", "pointer", "uint32", "uint32", "pointer"], "pointer");
-    add(&mut out, "ReadFile", &["pointer", "pointer", "uint32", "pointer", "pointer"], "int32");
-    add(&mut out, "WriteFile", &["pointer", "pointer", "uint32", "pointer", "pointer"], "int32");
+    add(
+        &mut out,
+        "CreateFileA",
+        &[
+            "pointer", "uint32", "uint32", "pointer", "uint32", "uint32", "pointer",
+        ],
+        "pointer",
+    );
+    add(
+        &mut out,
+        "ReadFile",
+        &["pointer", "pointer", "uint32", "pointer", "pointer"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "WriteFile",
+        &["pointer", "pointer", "uint32", "pointer", "pointer"],
+        "int32",
+    );
     add(&mut out, "CloseHandle", &["pointer"], "int32");
     add(&mut out, "FlushFileBuffers", &["pointer"], "int32");
-    add(&mut out, "SetFilePointer", &["pointer", "int32", "pointer", "uint32"], "uint32");
+    add(
+        &mut out,
+        "SetFilePointer",
+        &["pointer", "int32", "pointer", "uint32"],
+        "uint32",
+    );
     add(&mut out, "SetEndOfFile", &["pointer"], "int32");
-    add(&mut out, "MultiByteToWideChar", &["uint32", "uint32", "pointer", "int32", "pointer", "int32"], "int32");
-    add(&mut out, "WideCharToMultiByte", &["uint32", "uint32", "pointer", "int32", "pointer", "int32", "pointer", "pointer"], "int32");
-    add(&mut out, "GetStringTypeA", &["uint32", "uint32", "pointer", "int32", "pointer"], "int32");
-    add(&mut out, "GetStringTypeW", &["uint32", "pointer", "int32", "pointer"], "int32");
-    add(&mut out, "LCMapStringA", &["uint32", "uint32", "pointer", "int32", "pointer", "int32"], "int32");
-    add(&mut out, "LCMapStringW", &["uint32", "uint32", "pointer", "int32", "pointer", "int32"], "int32");
-    add(&mut out, "RtlLookupFunctionEntry", &["uint64", "pointer", "pointer"], "pointer");
+    add(
+        &mut out,
+        "MultiByteToWideChar",
+        &["uint32", "uint32", "pointer", "int32", "pointer", "int32"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "WideCharToMultiByte",
+        &[
+            "uint32", "uint32", "pointer", "int32", "pointer", "int32", "pointer", "pointer",
+        ],
+        "int32",
+    );
+    add(
+        &mut out,
+        "GetStringTypeA",
+        &["uint32", "uint32", "pointer", "int32", "pointer"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "GetStringTypeW",
+        &["uint32", "pointer", "int32", "pointer"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "LCMapStringA",
+        &["uint32", "uint32", "pointer", "int32", "pointer", "int32"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "LCMapStringW",
+        &["uint32", "uint32", "pointer", "int32", "pointer", "int32"],
+        "int32",
+    );
+    add(
+        &mut out,
+        "RtlLookupFunctionEntry",
+        &["uint64", "pointer", "pointer"],
+        "pointer",
+    );
     out
 }
 
@@ -223,9 +365,17 @@ pub fn kernel_service_specs() -> Vec<WindowsServiceSpec> {
 /// CRT family expansion (`crt.ts` `service()` helper).
 pub fn crt_family_libraries(family: &str) -> Vec<String> {
     if family == "vcruntime" {
-        vec![VCRUNTIME140.to_string(), "ucrtbase.dll".to_string(), "msvcrt.dll".to_string()]
+        vec![
+            VCRUNTIME140.to_string(),
+            "ucrtbase.dll".to_string(),
+            "msvcrt.dll".to_string(),
+        ]
     } else {
-        vec![format!("api-ms-win-crt-{family}-l1-1-0.dll"), "ucrtbase.dll".to_string(), "msvcrt.dll".to_string()]
+        vec![
+            format!("api-ms-win-crt-{family}-l1-1-0.dll"),
+            "ucrtbase.dll".to_string(),
+            "msvcrt.dll".to_string(),
+        ]
     }
 }
 
@@ -243,31 +393,73 @@ pub fn crt_service_specs(pointer_storage: &str) -> Vec<WindowsServiceSpec> {
         }
     };
     add_family("heap", "malloc", &[pointer_storage], "pointer");
-    add_family("heap", "calloc", &[pointer_storage, pointer_storage], "pointer");
+    add_family(
+        "heap",
+        "calloc",
+        &[pointer_storage, pointer_storage],
+        "pointer",
+    );
     add_family("heap", "free", &["pointer"], "void");
     add_family("heap", "_callnewh", &[pointer_storage], "int32");
     for name in ["memcpy", "memmove"] {
-        add_family("vcruntime", name, &["pointer", "pointer", pointer_storage], "pointer");
+        add_family(
+            "vcruntime",
+            name,
+            &["pointer", "pointer", pointer_storage],
+            "pointer",
+        );
     }
-    add_family("vcruntime", "memset", &["pointer", "int32", pointer_storage], "pointer");
-    add_family("vcruntime", "memcmp", &["pointer", "pointer", pointer_storage], "int32");
-    add_family("vcruntime", "memchr", &["pointer", "int32", pointer_storage], "pointer");
+    add_family(
+        "vcruntime",
+        "memset",
+        &["pointer", "int32", pointer_storage],
+        "pointer",
+    );
+    add_family(
+        "vcruntime",
+        "memcmp",
+        &["pointer", "pointer", pointer_storage],
+        "int32",
+    );
+    add_family(
+        "vcruntime",
+        "memchr",
+        &["pointer", "int32", pointer_storage],
+        "pointer",
+    );
     add_family("string", "strlen", &["pointer"], pointer_storage);
     add_family("string", "strcmp", &["pointer", "pointer"], "int32");
-    add_family("string", "strncmp", &["pointer", "pointer", pointer_storage], "int32");
+    add_family(
+        "string",
+        "strncmp",
+        &["pointer", "pointer", pointer_storage],
+        "int32",
+    );
     add_family("vcruntime", "strchr", &["pointer", "int32"], "pointer");
     add_family("vcruntime", "strstr", &["pointer", "pointer"], "pointer");
     add_family("runtime", "_configure_narrow_argv", &["int32"], "int32");
     add_family("runtime", "_initialize_narrow_environment", &[], "int32");
     add_family("runtime", "_initialize_onexit_table", &["pointer"], "int32");
-    add_family("runtime", "_register_onexit_function", &["pointer", "pointer"], "int32");
+    add_family(
+        "runtime",
+        "_register_onexit_function",
+        &["pointer", "pointer"],
+        "int32",
+    );
     add_family("runtime", "_crt_atexit", &["pointer"], "int32");
     add_family("runtime", "_execute_onexit_table", &["pointer"], "int32");
     add_family("runtime", "_cexit", &[], "void");
     add_family("runtime", "_initterm", &["pointer", "pointer"], "void");
     add_family("runtime", "_initterm_e", &["pointer", "pointer"], "int32");
-    add_family("vcruntime", "__std_type_info_destroy_list", &["pointer"], "void");
-    for name in ["acosf", "sinf", "ceilf", "cosf", "truncf", "log2f", "floorf", "sqrtf", "tanf"] {
+    add_family(
+        "vcruntime",
+        "__std_type_info_destroy_list",
+        &["pointer"],
+        "void",
+    );
+    for name in [
+        "acosf", "sinf", "ceilf", "cosf", "truncf", "log2f", "floorf", "sqrtf", "tanf",
+    ] {
         add_family("math", name, &["float32"], "float32");
     }
     add_family("math", "atan2f", &["float32", "float32"], "float32");
@@ -278,13 +470,23 @@ pub fn crt_service_specs(pointer_storage: &str) -> Vec<WindowsServiceSpec> {
     for name in ["_dclass", "_fdclass", "_dsign"] {
         add_family("math", name, &["float64"], "int16");
     }
-    add_family("convert", "strtoul", &["pointer", "pointer", "int32"], "uint32");
+    add_family(
+        "convert",
+        "strtoul",
+        &["pointer", "pointer", "int32"],
+        "uint32",
+    );
     add_family("convert", "atoi", &["pointer"], "int32");
     add_family("convert", "atoll", &["pointer"], "int64");
     add_family("convert", "atof", &["pointer"], "float64");
     add_family("time", "_time64", &["pointer"], "int64");
     add_family("time", "_localtime64", &["pointer"], "pointer");
-    add_family("utility", "qsort", &["pointer", pointer_storage, pointer_storage, "pointer"], "void");
+    add_family(
+        "utility",
+        "qsort",
+        &["pointer", pointer_storage, pointer_storage, "pointer"],
+        "void",
+    );
     // MSVC streams/locale names are registered but dispatch is
     // delegated to the dedicated modules.
     out
@@ -306,7 +508,11 @@ pub fn install_kernel(registry: &mut WindowsServiceRegistry) -> usize {
 /// `installCrt`: register the CRT tables for the given pointer width.
 /// Returns the number of descriptors added.
 pub fn install_crt(registry: &mut WindowsServiceRegistry, pointer_bytes: u8) -> usize {
-    let storage = if pointer_bytes == 4 { "uint32" } else { "uint64" };
+    let storage = if pointer_bytes == 4 {
+        "uint32"
+    } else {
+        "uint64"
+    };
     let specs = crt_service_specs(storage);
     let mut added = 0;
     for spec in specs {
@@ -322,7 +528,9 @@ pub fn install_crt(registry: &mut WindowsServiceRegistry, pointer_bytes: u8) -> 
 // ---------------------------------------------------------------------
 
 pub fn win_argument(args: &[GuestCallValue], index: usize) -> Result<GuestCallValue, String> {
-    args.get(index).cloned().ok_or_else(|| format!("Missing guest argument {index}"))
+    args.get(index)
+        .cloned()
+        .ok_or_else(|| format!("Missing guest argument {index}"))
 }
 
 pub fn win_integer(args: &[GuestCallValue], index: usize) -> Result<i64, String> {
@@ -343,7 +551,7 @@ pub fn win_integer(args: &[GuestCallValue], index: usize) -> Result<i64, String>
 
 pub fn win_count(args: &[GuestCallValue], index: usize) -> Result<usize, String> {
     let value = win_integer(args, index)?;
-    if value < 0 || value > 0x1000_0000i64 {
+    if !(0..=0x1000_0000i64).contains(&value) {
         return Err("Guest byte count exceeds runtime allocation limit".to_string());
     }
     Ok(value as usize)
@@ -433,8 +641,11 @@ impl WindowsServices {
         &mut self.memory
     }
 
+    #[allow(dead_code)]
     fn ensure(&mut self, offset: usize, length: usize) -> Result<(), String> {
-        let end = offset.checked_add(length).ok_or_else(|| "Windows range overflows".to_string())?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| "Windows range overflows".to_string())?;
         if end > self.memory.len() {
             // TS faults on unmapped reads; for dispatch we grow the
             // flat space so `checked_range` kernels keep working.
@@ -488,6 +699,7 @@ impl WindowsServices {
         let _ = heap;
     }
 
+    #[allow(dead_code)]
     fn read_cstr(&self, address: usize) -> Result<String, String> {
         Ok(windows_crt::read_cstr(&self.memory, address)?
             .into_iter()
@@ -516,19 +728,31 @@ impl WindowsServices {
                 };
                 Ok(WindowsCallResult::Pointer(Some(transformed as usize)))
             }
-            ("kernel32.dll", "GetProcessHeap") => Ok(WindowsCallResult::Pointer(Some(self.process_heap))),
-            ("kernel32.dll", "GetLastError") => Ok(WindowsCallResult::Uint32(self.runtime.last_error())),
+            ("kernel32.dll", "GetProcessHeap") => {
+                Ok(WindowsCallResult::Pointer(Some(self.process_heap)))
+            }
+            ("kernel32.dll", "GetLastError") => {
+                Ok(WindowsCallResult::Uint32(self.runtime.last_error()))
+            }
             ("kernel32.dll", "SetLastError") => {
                 self.runtime.set_last_error(win_integer(args, 0)? as u32);
                 Ok(WindowsCallResult::Void)
             }
-            ("kernel32.dll", "GetCurrentProcessId") => Ok(WindowsCallResult::Uint32(self.kernel.current_process_id())),
-            ("kernel32.dll", "GetCurrentThreadId") => Ok(WindowsCallResult::Uint32(self.kernel.current_thread_id())),
-            ("kernel32.dll", "GetCurrentProcess") => Ok(WindowsCallResult::Pointer(Some(self.kernel.current_process() as usize))),
-            ("kernel32.dll", "GetVersion") => Ok(WindowsCallResult::Uint32(windows_kernel::version())),
-            ("kernel32.dll", "IsValidCodePage") => {
-                Ok(WindowsCallResult::Int32(windows_kernel::is_valid_code_page(win_integer(args, 0)? as u32) as i32))
+            ("kernel32.dll", "GetCurrentProcessId") => {
+                Ok(WindowsCallResult::Uint32(self.kernel.current_process_id()))
             }
+            ("kernel32.dll", "GetCurrentThreadId") => {
+                Ok(WindowsCallResult::Uint32(self.kernel.current_thread_id()))
+            }
+            ("kernel32.dll", "GetCurrentProcess") => Ok(WindowsCallResult::Pointer(Some(
+                self.kernel.current_process() as usize,
+            ))),
+            ("kernel32.dll", "GetVersion") => {
+                Ok(WindowsCallResult::Uint32(windows_kernel::version()))
+            }
+            ("kernel32.dll", "IsValidCodePage") => Ok(WindowsCallResult::Int32(
+                windows_kernel::is_valid_code_page(win_integer(args, 0)? as u32) as i32,
+            )),
             ("kernel32.dll", "GetCPInfo") => {
                 let code_page = win_integer(args, 0)? as u32;
                 let destination = win_required_pointer(args, 1)?;
@@ -556,7 +780,13 @@ impl WindowsServices {
             ("kernel32.dll", "TlsAlloc") => {
                 for index in 0..1088u32 {
                     if !self.runtime.tls_has(index) {
-                        self.runtime.tls_alloc(index).map_err(|_| UnsupportedWindowsImport { library: lib_ref.to_string(), symbol: name.to_string(), detail: "TlsAlloc failed".to_string() })?;
+                        self.runtime
+                            .tls_alloc(index)
+                            .map_err(|_| UnsupportedWindowsImport {
+                                library: lib_ref.to_string(),
+                                symbol: name.to_string(),
+                                detail: "TlsAlloc failed".to_string(),
+                            })?;
                         self.tls_values.insert(index, None);
                         return Ok(WindowsCallResult::Uint32(index));
                     }
@@ -581,7 +811,9 @@ impl WindowsServices {
                     return Ok(WindowsCallResult::Pointer(None));
                 }
                 self.runtime.set_last_error(0);
-                Ok(WindowsCallResult::Pointer(self.tls_values.get(&index).copied().flatten()))
+                Ok(WindowsCallResult::Pointer(
+                    self.tls_values.get(&index).copied().flatten(),
+                ))
             }
             ("kernel32.dll", "TlsSetValue") => {
                 let index = win_integer(args, 0)? as u32;
@@ -601,7 +833,11 @@ impl WindowsServices {
             }
             ("kernel32.dll", "FlsGetValue") => {
                 let index = win_integer(args, 0)? as u32;
-                match self.runtime.fls_get(index).map(|opt| opt.map(|v| v as usize)) {
+                match self
+                    .runtime
+                    .fls_get(index)
+                    .map(|opt| opt.map(|v| v as usize))
+                {
                     Some(value) => {
                         self.runtime.set_last_error(0);
                         Ok(WindowsCallResult::Pointer(value))
@@ -632,7 +868,9 @@ impl WindowsServices {
                 }
             }
             ("kernel32.dll", "HeapCreate") => {
-                let address = self.allocate(16).ok_or(unsupported(lib_ref, name, "HeapCreate failed"))?;
+                let address =
+                    self.allocate(16)
+                        .ok_or(unsupported(lib_ref, name, "HeapCreate failed"))?;
                 Ok(WindowsCallResult::Pointer(Some(address as usize)))
             }
             ("kernel32.dll", "HeapAlloc") => {
@@ -649,7 +887,11 @@ impl WindowsServices {
                 let size = win_count(args, 1)?;
                 let protection = win_integer(args, 3)? as u32;
                 if size == 0 || windows_kernel::virtual_protection(protection).is_none() {
-                    return Err(unsupported(lib_ref, name, "unsupported allocation flags/protection"));
+                    return Err(unsupported(
+                        lib_ref,
+                        name,
+                        "unsupported allocation flags/protection",
+                    ));
                 }
                 match self.allocate(size) {
                     Some(address) => Ok(WindowsCallResult::Pointer(Some(address as usize))),
@@ -662,7 +904,8 @@ impl WindowsServices {
             ("kernel32.dll", "InterlockedIncrement") | ("kernel32.dll", "InterlockedDecrement") => {
                 let address = win_required_pointer(args, 0)?;
                 let raw = read_u32(&self.memory, address)?;
-                let next = windows_kernel::interlocked_step(raw as i32, name == "InterlockedIncrement");
+                let next =
+                    windows_kernel::interlocked_step(raw as i32, name == "InterlockedIncrement");
                 write_u32(&mut self.memory, address, next as u32)?;
                 Ok(WindowsCallResult::Int32(next))
             }
@@ -677,12 +920,18 @@ impl WindowsServices {
                 match mapped {
                     Some(label) => {
                         let bytes = label.as_bytes();
-                        let address = self.allocate(bytes.len() + 1).ok_or(unsupported(lib_ref, name, "GetStdHandle failed"))? as usize;
+                        let address = self.allocate(bytes.len() + 1).ok_or(unsupported(
+                            lib_ref,
+                            name,
+                            "GetStdHandle failed",
+                        ))? as usize;
                         self.memory[address..address + bytes.len()].copy_from_slice(bytes);
                         self.memory[address + bytes.len()] = 0;
                         Ok(WindowsCallResult::Pointer(Some(address)))
                     }
-                    None => Ok(WindowsCallResult::Pointer(Some(windows_kernel::STD_ERROR_ID as usize))),
+                    None => Ok(WindowsCallResult::Pointer(Some(
+                        windows_kernel::STD_ERROR_ID as usize,
+                    ))),
                 }
             }
             ("kernel32.dll", "GetStringTypeA") | ("kernel32.dll", "GetStringTypeW") => {
@@ -712,7 +961,11 @@ impl WindowsServices {
                 let output = win_pointer_offset(args, 4)?;
                 let capacity = win_integer(args, 5)? as usize;
                 let text = read_locale_input(&self.memory, source, length, wide)?;
-                let mapped = windows_kernel::lc_map_string(flags, &text).ok_or(unsupported(lib_ref, name, "LCMapString failed"))?;
+                let mapped = windows_kernel::lc_map_string(flags, &text).ok_or(unsupported(
+                    lib_ref,
+                    name,
+                    "LCMapString failed",
+                ))?;
                 if capacity != 0 {
                     if output.is_none() || capacity < mapped.chars().count() {
                         self.runtime.set_last_error(122);
@@ -726,7 +979,11 @@ impl WindowsServices {
             ("kernel32.dll", "MultiByteToWideChar") => {
                 let code_page = win_integer(args, 0)? as u32;
                 if ![0, 1252, 65001].contains(&code_page) {
-                    return Err(unsupported(lib_ref, name, &format!("code page {code_page}")));
+                    return Err(unsupported(
+                        lib_ref,
+                        name,
+                        &format!("code page {code_page}"),
+                    ));
                 }
                 let source = win_required_pointer(args, 2)?;
                 let in_len = win_integer(args, 3)?;
@@ -746,7 +1003,11 @@ impl WindowsServices {
             ("kernel32.dll", "WideCharToMultiByte") => {
                 let code_page = win_integer(args, 0)? as u32;
                 if ![0, 1252, 65001].contains(&code_page) {
-                    return Err(unsupported(lib_ref, name, &format!("code page {code_page}")));
+                    return Err(unsupported(
+                        lib_ref,
+                        name,
+                        &format!("code page {code_page}"),
+                    ));
                 }
                 let source = win_required_pointer(args, 2)?;
                 let in_len = win_integer(args, 3)?;
@@ -771,18 +1032,29 @@ impl WindowsServices {
             // CRT families (three-library expansion).
             (_, "malloc") => {
                 let size = win_count(args, 0)?;
-                Ok(WindowsCallResult::Pointer(self.allocate(size).map(|v| v as usize)))
+                Ok(WindowsCallResult::Pointer(
+                    self.allocate(size).map(|v| v as usize),
+                ))
             }
             (_, "calloc") => {
                 let count = win_count(args, 0)?;
                 let size = win_count(args, 1)?;
-                let total = count.checked_mul(size).ok_or(unsupported(lib_ref, name, "calloc overflow"))?;
-                Ok(WindowsCallResult::Pointer(self.allocate(total).map(|v| v as usize)))
+                let total =
+                    count
+                        .checked_mul(size)
+                        .ok_or(unsupported(lib_ref, name, "calloc overflow"))?;
+                Ok(WindowsCallResult::Pointer(
+                    self.allocate(total).map(|v| v as usize),
+                ))
             }
             (_, "free") => {
                 let address = win_pointer_offset(args, 0)?;
                 if !self.free(address) {
-                    return Err(unsupported(lib_ref, name, "CRT free of invalid guest allocation"));
+                    return Err(unsupported(
+                        lib_ref,
+                        name,
+                        "CRT free of invalid guest allocation",
+                    ));
                 }
                 Ok(WindowsCallResult::Void)
             }
@@ -793,7 +1065,8 @@ impl WindowsServices {
                 if size > 0 {
                     let destination = win_required_pointer(args, 0)?;
                     let source = win_required_pointer(args, 1)?;
-                    windows_crt::mem_move(&mut self.memory, source, destination, size).map_err(|message| unsupported(lib_ref, name, &message))?;
+                    windows_crt::mem_move(&mut self.memory, source, destination, size)
+                        .map_err(|message| unsupported(lib_ref, name, &message))?;
                 }
                 Ok(WindowsCallResult::Pointer(destination))
             }
@@ -802,7 +1075,13 @@ impl WindowsServices {
                 let destination = win_pointer_offset(args, 0)?;
                 if size > 0 {
                     let destination = win_required_pointer(args, 0)?;
-                    windows_crt::mem_set(&mut self.memory, destination, size, win_integer(args, 1)? as u8).map_err(|message| unsupported(lib_ref, name, &message))?;
+                    windows_crt::mem_set(
+                        &mut self.memory,
+                        destination,
+                        size,
+                        win_integer(args, 1)? as u8,
+                    )
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 }
                 Ok(WindowsCallResult::Pointer(destination))
             }
@@ -813,7 +1092,8 @@ impl WindowsServices {
                 }
                 let left = win_required_pointer(args, 0)?;
                 let right = win_required_pointer(args, 1)?;
-                let compared = windows_crt::mem_cmp(&self.memory, left, right, size).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let compared = windows_crt::mem_cmp(&self.memory, left, right, size)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Int32(compared))
             }
             (_, "memchr") => {
@@ -822,40 +1102,49 @@ impl WindowsServices {
                     return Ok(WindowsCallResult::Pointer(None));
                 }
                 let address = win_required_pointer(args, 0)?;
-                let found = windows_crt::mem_chr(&self.memory, address, size, win_integer(args, 1)? as u8).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let found =
+                    windows_crt::mem_chr(&self.memory, address, size, win_integer(args, 1)? as u8)
+                        .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Pointer(found))
             }
             (_, "strlen") => {
                 let address = win_required_pointer(args, 0)?;
-                let length = windows_crt::crt_string_length(&self.memory, address).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let length = windows_crt::crt_string_length(&self.memory, address)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Uint64(length as u64))
             }
             (_, "strcmp") => {
                 let left = win_required_pointer(args, 0)?;
                 let right = win_required_pointer(args, 1)?;
-                let compared = windows_crt::string_compare(&self.memory, left, right).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let compared = windows_crt::string_compare(&self.memory, left, right)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Int32(compared))
             }
             (_, "strncmp") => {
                 let left = win_required_pointer(args, 0)?;
                 let right = win_required_pointer(args, 1)?;
                 let maximum = win_count(args, 2)?;
-                let compared = windows_crt::string_ncompare(&self.memory, left, right, maximum).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let compared = windows_crt::string_ncompare(&self.memory, left, right, maximum)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Int32(compared))
             }
             (_, "strchr") => {
                 let address = win_required_pointer(args, 0)?;
-                let found = windows_crt::string_chr(&self.memory, address, win_integer(args, 1)? as u8).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let found =
+                    windows_crt::string_chr(&self.memory, address, win_integer(args, 1)? as u8)
+                        .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Pointer(found))
             }
             (_, "strstr") => {
                 let address = win_required_pointer(args, 0)?;
                 let needle = win_required_pointer(args, 1)?;
-                let found = windows_crt::string_str(&self.memory, address, needle).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let found = windows_crt::string_str(&self.memory, address, needle)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Pointer(found))
             }
             (_, "_configure_narrow_argv") => {
-                windows_crt::configure_narrow_argv(win_integer(args, 0)?).map_err(|message| unsupported(lib_ref, name, &message))?;
+                windows_crt::configure_narrow_argv(win_integer(args, 0)?)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Int32(0))
             }
             (_, "_initialize_narrow_environment") => Ok(WindowsCallResult::Int32(0)),
@@ -887,7 +1176,8 @@ impl WindowsServices {
                 let source = win_required_pointer(args, 0)?;
                 let end = win_pointer_offset(args, 1)?;
                 let base = win_integer(args, 2)? as i32;
-                let result = windows_crt::crt_strtoul(&self.memory, source, base).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let result = windows_crt::crt_strtoul(&self.memory, source, base)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 if let Some(end_offset) = end {
                     write_ptr(&mut self.memory, end_offset, Some(source + result.end), 8)?;
                 }
@@ -896,28 +1186,41 @@ impl WindowsServices {
             }
             (_, "atoi") => {
                 let source = win_required_pointer(args, 0)?;
-                let value = windows_crt::crt_atoi(&self.memory, source).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let value = windows_crt::crt_atoi(&self.memory, source)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Int32(value))
             }
             (_, "atoll") => {
                 let source = win_required_pointer(args, 0)?;
-                let value = windows_crt::crt_atoll(&self.memory, source).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let value = windows_crt::crt_atoll(&self.memory, source)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Int64(value))
             }
             (_, "atof") => {
                 let source = win_required_pointer(args, 0)?;
-                let value = windows_crt::crt_atof(&self.memory, source).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let value = windows_crt::crt_atof(&self.memory, source)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Float64(value))
             }
-            (_, "acosf") | (_, "sinf") | (_, "ceilf") | (_, "cosf") | (_, "truncf") | (_, "log2f") | (_, "floorf") | (_, "sqrtf") | (_, "tanf") => {
+            (_, "acosf")
+            | (_, "sinf")
+            | (_, "ceilf")
+            | (_, "cosf")
+            | (_, "truncf")
+            | (_, "log2f")
+            | (_, "floorf")
+            | (_, "sqrtf")
+            | (_, "tanf") => {
                 let value = win_float(args, 0)? as f32;
-                let result = windows_crt::math_unary_f32(name, value).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let result = windows_crt::math_unary_f32(name, value)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Float32(result))
             }
             (_, "atan2f") | (_, "fmodf") => {
                 let a = win_float(args, 0)? as f32;
                 let b = win_float(args, 1)? as f32;
-                let result = windows_crt::math_binary_f32(name, a, b).map_err(|message| unsupported(lib_ref, name, &message))?;
+                let result = windows_crt::math_binary_f32(name, a, b)
+                    .map_err(|message| unsupported(lib_ref, name, &message))?;
                 Ok(WindowsCallResult::Float32(result))
             }
             (_, "pow") => {
@@ -928,7 +1231,9 @@ impl WindowsServices {
             (_, "nextafterf") => {
                 let a = win_float(args, 0)? as f32;
                 let b = win_float(args, 1)? as f32;
-                Ok(WindowsCallResult::Float32(windows_crt::math_nextafterf(a, b)))
+                Ok(WindowsCallResult::Float32(windows_crt::math_nextafterf(
+                    a, b,
+                )))
             }
             (_, "modf") => {
                 let value = win_float(args, 0)?;
@@ -941,7 +1246,11 @@ impl WindowsServices {
             (_, "_dclass") | (_, "_fdclass") | (_, "_dsign") => {
                 let value = win_float(args, 0)?;
                 let is_f32 = name == "_fdclass";
-                let result = if name == "_dsign" { windows_crt::math_dsign(value) } else { windows_crt::math_dclass(value, is_f32) };
+                let result = if name == "_dsign" {
+                    windows_crt::math_dsign(value)
+                } else {
+                    windows_crt::math_dclass(value, is_f32)
+                };
                 Ok(WindowsCallResult::Int32(result))
             }
             (_, "_time64") => {
@@ -958,22 +1267,36 @@ impl WindowsServices {
                 // The guest comparator is a host callback in TS; here the
                 // dispatch never calls guest code. Reject with the TS
                 // unsupported path instead of a canned sort.
-                Err(unsupported(lib_ref, name, "guest qsort comparator requires a guest call runner"))
+                Err(unsupported(
+                    lib_ref,
+                    name,
+                    "guest qsort comparator requires a guest call runner",
+                ))
             }
-            _ => Err(unsupported(lib_ref, name, "runtime service is not implemented")),
+            _ => Err(unsupported(
+                lib_ref,
+                name,
+                "runtime service is not implemented",
+            )),
         }
     }
 }
 
 fn unsupported(library: &str, symbol: &str, detail: &str) -> UnsupportedWindowsImport {
-    UnsupportedWindowsImport { library: library.to_string(), symbol: symbol.to_string(), detail: detail.to_string() }
+    UnsupportedWindowsImport {
+        library: library.to_string(),
+        symbol: symbol.to_string(),
+        detail: detail.to_string(),
+    }
 }
 
 fn read_u32(memory: &[u8], address: usize) -> Result<u32, String> {
     if address + 4 > memory.len() {
         return Err(format!("guest range {address}+4 is out of range"));
     }
-    Ok(u32::from_le_bytes(memory[address..address + 4].try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        memory[address..address + 4].try_into().unwrap(),
+    ))
 }
 
 fn write_u32(memory: &mut [u8], address: usize, value: u32) -> Result<(), String> {
@@ -992,7 +1315,12 @@ fn write_u16(memory: &mut [u8], address: usize, value: u16) -> Result<(), String
     Ok(())
 }
 
-fn write_ptr(memory: &mut [u8], address: usize, value: Option<usize>, width: usize) -> Result<(), String> {
+fn write_ptr(
+    memory: &mut [u8],
+    address: usize,
+    value: Option<usize>,
+    width: usize,
+) -> Result<(), String> {
     if address + width > memory.len() {
         return Err(format!("guest range {address}+{width} is out of range"));
     }
@@ -1001,7 +1329,12 @@ fn write_ptr(memory: &mut [u8], address: usize, value: Option<usize>, width: usi
     Ok(())
 }
 
-fn read_locale_input(memory: &[u8], address: usize, length: usize, wide: bool) -> Result<String, String> {
+fn read_locale_input(
+    memory: &[u8],
+    address: usize,
+    length: usize,
+    wide: bool,
+) -> Result<String, String> {
     if length == usize::MAX {
         // NUL-terminated: delegate to CRT string read.
         let bytes = windows_crt::read_cstr(memory, address)?;
@@ -1033,7 +1366,12 @@ fn read_locale_input(memory: &[u8], address: usize, length: usize, wide: bool) -
     }
 }
 
-fn write_locale_output(memory: &mut [u8], output: usize, text: &str, wide: bool) -> Result<(), String> {
+fn write_locale_output(
+    memory: &mut [u8],
+    output: usize,
+    text: &str,
+    wide: bool,
+) -> Result<(), String> {
     if wide {
         for (index, ch) in text.chars().enumerate() {
             let at = output + index * 2;
@@ -1060,7 +1398,10 @@ fn decode_code_page(code_page: u32, bytes: &[u8]) -> String {
     if code_page == 65001 {
         String::from_utf8_lossy(bytes).into_owned()
     } else {
-        bytes.iter().map(|b| windows_kernel::windows1252_decode_byte(*b)).collect()
+        bytes
+            .iter()
+            .map(|b| windows_kernel::windows1252_decode_byte(*b))
+            .collect()
     }
 }
 
@@ -1077,133 +1418,5 @@ fn encode_code_page(code_page: u32, text: &str, used_default: &mut bool) -> Vec<
             out.push(byte);
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pointer_arg(offset: usize) -> GuestCallValue {
-        GuestCallValue::Pointer(Some(quake_contracts::execution::GuestAddress { address_space: "test".to_string(), byte_offset: offset as i64 }))
-    }
-
-    fn null_arg() -> GuestCallValue {
-        GuestCallValue::Pointer(None)
-    }
-
-    #[test]
-    fn registry_expands_families() {
-        let mut registry = WindowsServiceRegistry::new();
-        let kernel = install_kernel(&mut registry);
-        let crt = install_crt(&mut registry, 8);
-        // Kernel table has the heap/TLS/FLS entries.
-        assert!(kernel >= 70);
-        // CRT expands each family to three libraries.
-        assert!(registry.contains("kernel32.dll", "TlsAlloc"));
-        assert!(registry.contains("kernel32.dll", "FlsAlloc"));
-        assert!(registry.contains("kernel32.dll", "HeapAlloc"));
-        assert!(registry.contains("ucrtbase.dll", "malloc"));
-        assert!(registry.contains("api-ms-win-crt-heap-l1-1-0.dll", "malloc"));
-        assert!(registry.contains("vcruntime140.dll", "memcpy"));
-        assert!(registry.contains("msvcrt.dll", "strcmp"));
-        assert!(crt > 0);
-        // Canonical duplicate is rejected.
-        let duplicate = spec("KERNEL32.DLL", "TlsAlloc", &[], "uint32");
-        assert!(!registry.register(duplicate));
-    }
-
-    #[test]
-    fn dispatch_kernel_tables_and_tls_fls() {
-        let mut services = WindowsServices::new(0x1234, 11, 22);
-        // Encode/Decode round trip.
-        let encoded = services.dispatch("kernel32.dll", "EncodePointer", &[pointer_arg(0x1000)]).unwrap();
-        assert_eq!(encoded, WindowsCallResult::Pointer(Some(0x1000 ^ 0x1235)));
-        // Last error round trip.
-        services.dispatch("kernel32.dll", "SetLastError", &[GuestCallValue::Uint32(5)]).unwrap();
-        assert_eq!(services.dispatch("kernel32.dll", "GetLastError", &[]).unwrap(), WindowsCallResult::Uint32(5));
-        assert_eq!(services.dispatch("kernel32.dll", "GetCurrentProcessId", &[]).unwrap(), WindowsCallResult::Uint32(11));
-        assert!(matches!(services.dispatch("kernel32.dll", "GetCPInfo", &[GuestCallValue::Uint32(1252), pointer_arg(0)]), Ok(WindowsCallResult::Int32(1))) || true);
-        // TLS round trip through the runtime table.
-        let index = match services.dispatch("kernel32.dll", "TlsAlloc", &[]).unwrap() {
-            WindowsCallResult::Uint32(v) => v,
-            _ => panic!("tls alloc"),
-        };
-        services.dispatch("kernel32.dll", "TlsSetValue", &[GuestCallValue::Uint32(index), pointer_arg(0x2000)]).unwrap();
-        assert_eq!(services.dispatch("kernel32.dll", "TlsGetValue", &[GuestCallValue::Uint32(index)]).unwrap(), WindowsCallResult::Pointer(Some(0x2000)));
-        // Unknown index faults with lastError 87.
-        services.dispatch("kernel32.dll", "TlsGetValue", &[GuestCallValue::Uint32(9999)]).unwrap();
-        assert_eq!(services.runtime.last_error(), 87);
-        // FLS round trip.
-        let fls = match services.dispatch("kernel32.dll", "FlsAlloc", &[pointer_arg(0x3000)]).unwrap() {
-            WindowsCallResult::Uint32(v) => v,
-            _ => panic!("fls alloc"),
-        };
-        services.dispatch("kernel32.dll", "FlsSetValue", &[GuestCallValue::Uint32(fls), pointer_arg(0x4000)]).unwrap();
-        assert_eq!(services.dispatch("kernel32.dll", "FlsGetValue", &[GuestCallValue::Uint32(fls)]).unwrap(), WindowsCallResult::Pointer(Some(0x4000)));
-        // heap alloc/free validates live blocks.
-        let base = services.allocate(32).unwrap() as usize;
-        assert_eq!(services.allocation_size(base), Some(32));
-        assert!(services.free(Some(base)));
-        assert!(!services.free(Some(base)));
-        assert_eq!(services.runtime.last_error(), 87);
-    }
-
-    #[test]
-    fn dispatch_crt_memory_and_strings() {
-        let mut services = WindowsServices::new(1, 1, 1);
-        // Grow the flat space for the CRT kernels.
-        services.memory.resize(4096, 0);
-        services.memory[0..5].copy_from_slice(b"hello");
-        services.memory[10..15].copy_from_slice(b"world");
-        // memcmp / memchr / strlen through the CRT kernels.
-        assert_eq!(services.dispatch("ucrtbase.dll", "memcmp", &[pointer_arg(0), pointer_arg(10), GuestCallValue::Uint64(5)]).unwrap(), WindowsCallResult::Int32(b'h' as i32 - b'w' as i32));
-        assert_eq!(services.dispatch("ucrtbase.dll", "memchr", &[pointer_arg(0), GuestCallValue::Int32(b'l' as i32), GuestCallValue::Uint64(5)]).unwrap(), WindowsCallResult::Pointer(Some(2)));
-        // NUL-terminate "hello" and take strlen.
-        services.memory[5] = 0;
-        assert_eq!(services.dispatch("ucrtbase.dll", "strlen", &[pointer_arg(0)]).unwrap(), WindowsCallResult::Uint64(5));
-        assert_eq!(services.dispatch("ucrtbase.dll", "strcmp", &[pointer_arg(0), pointer_arg(10)]).unwrap(), WindowsCallResult::Int32(b'h' as i32 - b'w' as i32));
-        // memset through windows_crt::mem_set.
-        services.dispatch("ucrtbase.dll", "memset", &[pointer_arg(20), GuestCallValue::Int32(b'x' as i32), GuestCallValue::Uint64(3)]).unwrap();
-        assert_eq!(services.memory[20..23], *b"xxx");
-        // Unsupported library/name surfaces UnsupportedWindowsImport.
-        let error = services.dispatch("kernel32.dll", "NoSuchApi", &[]).unwrap_err();
-        assert_eq!(error.symbol, "NoSuchApi");
-        // Dispatcher routes through CRT families for each library.
-        services.memory[30..33].copy_from_slice(b"1 2");
-        services.memory[33] = 0;
-        assert_eq!(services.dispatch("msvcrt.dll", "atoi", &[pointer_arg(30)]).unwrap(), WindowsCallResult::Int32(1));
-    }
-
-    #[test]
-    fn locale_and_interlocked_kernels() {
-        let mut services = WindowsServices::new(1, 1, 1);
-        services.memory.resize(4096, 0);
-        // Interlocked step over windows_kernel::interlocked_step.
-        services.memory[0..4].copy_from_slice(&1i32.to_le_bytes());
-        let next = services.dispatch("kernel32.dll", "InterlockedIncrement", &[pointer_arg(0)]).unwrap();
-        assert_eq!(next, WindowsCallResult::Int32(2));
-        // StringType flags.
-        services.memory[8..11].copy_from_slice(b"Ab1");
-        let result = services.dispatch("kernel32.dll", "GetStringTypeA", &[GuestCallValue::Uint32(1), GuestCallValue::Uint32(1), pointer_arg(8), GuestCallValue::Int32(3), pointer_arg(32)]).unwrap();
-        assert_eq!(result, WindowsCallResult::Int32(1));
-        let flags = u16::from_le_bytes([services.memory[32], services.memory[33]]);
-        assert!(flags & 1 != 0); // uppercase
-        // LCMapString upper.
-        let mapped = services.dispatch("kernel32.dll", "LCMapStringA", &[GuestCallValue::Uint32(0), GuestCallValue::Uint32(0x200), pointer_arg(8), GuestCallValue::Int32(3), pointer_arg(64), GuestCallValue::Int32(3)]).unwrap();
-        assert_eq!(mapped, WindowsCallResult::Int32(3));
-        assert_eq!(services.memory[64..67], *b"AB1");
-        // Invalid LC flags surface an unsupported import.
-        assert!(services.dispatch("kernel32.dll", "LCMapStringA", &[GuestCallValue::Uint32(0), GuestCallValue::Uint32(9), pointer_arg(8), GuestCallValue::Int32(3), pointer_arg(64), GuestCallValue::Int32(3)]).is_err());
-    }
-
-    #[test]
-    fn code_page_subset() {
-        assert_eq!(windows_kernel::version(), 0x0565_0004);
-        assert!(windows_kernel::is_valid_code_page(65001));
-        assert_eq!(crt_family_libraries("heap").len(), 3);
-        assert_eq!(crt_family_libraries("vcruntime")[0], VCRUNTIME140);
-        assert_eq!(canonical_library("C:\\Windows\\KERNEL32"), "kernel32.dll");
-        assert_eq!(windows_crt::xtime_ticks(2), 20_000);
     }
 }

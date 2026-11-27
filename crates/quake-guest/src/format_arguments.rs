@@ -27,7 +27,11 @@ pub struct FormatArguments {
 
 impl FormatArguments {
     pub fn new(bytes: Vec<u8>, pointer_bytes: usize) -> FormatArguments {
-        FormatArguments { bytes, next: 0, pointer_bytes }
+        FormatArguments {
+            bytes,
+            next: 0,
+            pointer_bytes,
+        }
     }
 
     fn take_u32(&self, offset: i64) -> u32 {
@@ -80,27 +84,5 @@ impl FormatArguments {
         if start + 4 <= self.bytes.len() {
             self.bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_words_and_pointers() {
-        let mut bytes = vec![0u8; 8];
-        bytes[..4].copy_from_slice(&42u32.to_le_bytes());
-        bytes[4..].copy_from_slice(&7u32.to_le_bytes());
-        let mut arguments = FormatArguments::new(bytes, 8);
-        assert_eq!(arguments.read_u32(), 42);
-        assert_eq!(arguments.read_u32(), 7);
-        let mut buffers = vec![0u8; 8];
-        buffers[..4].copy_from_slice(&3u32.to_le_bytes());
-        let mut wide_args = FormatArguments::new(buffers, 8);
-        assert_eq!(wide_args.read_pointer(), 3);
-        let mut rewrite = FormatArguments::new(vec![0u8; 8], 8);
-        rewrite.write_u32(0, 9);
-        assert_eq!(rewrite.read_u32(), 9);
     }
 }

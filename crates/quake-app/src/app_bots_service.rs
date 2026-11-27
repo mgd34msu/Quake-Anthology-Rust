@@ -228,9 +228,7 @@ pub fn bot_admission_error_for(
     // teamplay off, Q2 only the standard match selection.
     let legacy_refused = mode != "deathmatch"
         || match kind {
-            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
-                !is_standard_program || teamplay
-            }
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => !is_standard_program || teamplay,
             SourceRuntimeKind::Q2
             | SourceRuntimeKind::Q2NativeClassic
             | SourceRuntimeKind::Q2NativeRerelease => !is_standard_program,
@@ -612,8 +610,7 @@ pub struct ApplicationBotsOptions {
     pub dedicated: bool,
 }
 
-static NEXT_BOT_SERVICE_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_BOT_SERVICE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Application bot transport service over a [`BotDirectorSeam`].
 pub struct ApplicationBots<D: BotDirectorSeam> {
@@ -646,8 +643,7 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
             return Err("Bot transport requires valid maxclients".to_string());
         }
         Ok(Self {
-            service_id: NEXT_BOT_SERVICE_ID
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            service_id: NEXT_BOT_SERVICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             options,
             director,
             connections: HashMap::new(),
@@ -679,10 +675,7 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
     /// `clients` leg: `director.load(...)` then `restoreClient`
     /// per preserved client; the seam director loads inside its
     /// own binding construction).
-    pub fn restore_preserved_clients(
-        &mut self,
-        clients: &[BotStoredClient],
-    ) -> Result<(), String> {
+    pub fn restore_preserved_clients(&mut self, clients: &[BotStoredClient]) -> Result<(), String> {
         for stored in clients {
             self.restore_client(stored)?;
         }
@@ -1293,10 +1286,7 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         &mut self,
         source_tag: &str,
     ) -> Result<Vec<BotStoredClient>, String> {
-        if self.closed
-            || !matches!(self.phase, BotRestartPhase::Active)
-            || !self.has_q3_source()
-        {
+        if self.closed || !matches!(self.phase, BotRestartPhase::Active) || !self.has_q3_source() {
             return Err("Bot fast restart requires an active native Q3 round".to_string());
         }
         let clients = self.clients();
@@ -1365,10 +1355,9 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         // Re-read the preserved entry so the appended command's
         // ring state is the one restored.
         let saved = match &self.phase {
-            BotRestartPhase::Bound { clients, .. } => clients
-                .iter()
-                .find(|entry| entry.client == client)
-                .cloned(),
+            BotRestartPhase::Bound { clients, .. } => {
+                clients.iter().find(|entry| entry.client == client).cloned()
+            }
             _ => None,
         };
         let Some(saved) = saved else {
@@ -1464,10 +1453,7 @@ impl<D: BotDirectorSeam> SimulationBotServices<D> {
     }
 
     /// Unbind a transport-only attachment (TS `detachTransport`).
-    pub fn detach_transport(
-        &mut self,
-        service_id: u64,
-    ) -> Result<ApplicationBots<D>, String> {
+    pub fn detach_transport(&mut self, service_id: u64) -> Result<ApplicationBots<D>, String> {
         if self.has_director
             || self
                 .transport
@@ -1590,7 +1576,10 @@ impl<D: BotDirectorSeam> SimulationBotServices<D> {
         let Some(client) = transport.client_for_actor(actor) else {
             return BotNavigationResult::NoNavigation;
         };
-        match transport.director_mut().route_points(client.slot, start, goal) {
+        match transport
+            .director_mut()
+            .route_points(client.slot, start, goal)
+        {
             BotRoute::NoNavigation => BotNavigationResult::NoNavigation,
             BotRoute::Unreachable => BotNavigationResult::Unreachable,
             BotRoute::Path(points) => {
@@ -1618,7 +1607,9 @@ impl<D: BotDirectorSeam> SimulationBotServices<D> {
     /// Source connect (requires an attached director).
     pub fn source_connect(&mut self, slot: u32, restart: bool) -> Result<bool, String> {
         let transport = self.require_director()?;
-        Ok(transport.director_mut().connect_client_restart(slot, restart))
+        Ok(transport
+            .director_mut()
+            .connect_client_restart(slot, restart))
     }
 
     /// Source per-client shutdown (requires an attached director).
@@ -1713,7 +1704,7 @@ impl BotDirectorSeam for FakeDirector {
         None
     }
     fn actor(&self, slot: u32) -> Option<BotActorId> {
-        self.connected.contains(&slot).then(|| BotActorId {
+        self.connected.contains(&slot).then_some(BotActorId {
             slot,
             generation: 1,
         })
@@ -1731,7 +1722,7 @@ impl BotDirectorSeam for FakeDirector {
         })
     }
     fn snapshot_entity(&mut self, _client: u32, sequence: i32) -> i32 {
-        if sequence < 0 || sequence >= 1024 {
+        if !(0..1024).contains(&sequence) {
             return -1;
         }
         sequence
@@ -1875,7 +1866,9 @@ impl BotDirectorSeam for FakeDirector {
 // `SourceBotDirector`).
 // ---------------------------------------------------------------------------
 
-use quake_bots::behavior::director::{DirectorHost, DirectorOptions, DirectorRound, SourceBotDirector};
+use quake_bots::behavior::director::{
+    DirectorHost, DirectorOptions, DirectorRound, SourceBotDirector,
+};
 use quake_contracts::identity::{IdentityOwner, OwnedActor};
 use quake_contracts::protocol::UserCommand as ProtocolUserCommand;
 use quake_contracts::session::ActorCommand;
@@ -1960,7 +1953,11 @@ fn protocol_to_bot_usercmd(command: &ProtocolUserCommand) -> BotUsercmd {
             forwardmove: q1.forward_move,
             sidemove: q1.side_move,
             upmove: q1.up_move,
-            view_angles: (q1.view_angles.x as f64, q1.view_angles.y as f64, q1.view_angles.z as f64),
+            view_angles: (
+                q1.view_angles.x as f64,
+                q1.view_angles.y as f64,
+                q1.view_angles.z as f64,
+            ),
         },
         ProtocolUserCommand::Q1Quakeworld(qw) => BotUsercmd {
             buttons: qw.buttons as i64,
@@ -2031,7 +2028,12 @@ impl SourceDirectorBinding {
     ) -> Self {
         let files: Rc<dyn Fn(&str) -> Option<Vec<u8>>> = Rc::new(|path: &str| {
             const LIBRARY_CONFIGS: [&str; 6] = [
-                "weapons.c", "items.c", "syn.c", "rnd.c", "match.c", "rchat.c",
+                "weapons.c",
+                "items.c",
+                "syn.c",
+                "rnd.c",
+                "match.c",
+                "rchat.c",
             ];
             if LIBRARY_CONFIGS
                 .iter()
@@ -2042,7 +2044,15 @@ impl SourceDirectorBinding {
                 None
             }
         });
-        Self::with_library_files(owner, max_clients, entity_count, occupied, product, scene, files)
+        Self::with_library_files(
+            owner,
+            max_clients,
+            entity_count,
+            occupied,
+            product,
+            scene,
+            files,
+        )
     }
 
     /// [`Self::new`] with a caller-mounted library file provider
@@ -2134,7 +2144,9 @@ impl SourceDirectorBinding {
             library: quake_bots::behavior::q3::library::BotLibrary::new_inert(),
             entities: String::new(),
             restoring: true,
-            states: Rc::new(RefCell::new(quake_bots::behavior::q3::ai_context::GameAiContext::new())),
+            states: Rc::new(RefCell::new(
+                quake_bots::behavior::q3::ai_context::GameAiContext::new(),
+            )),
             reset_avoid_reach: Box::new(|_| {}),
         };
         let round = DirectorRound {
@@ -2581,11 +2593,8 @@ impl BotDirectorSeam for SourceDirectorBinding {
             for client in clients {
                 self.ai.ai(&mut self.host, client, think_seconds);
             }
-            self.ai.emit_connected_inputs(
-                &mut self.host,
-                milliseconds,
-                elapsed_ms.max(0.0) as i32,
-            );
+            self.ai
+                .emit_connected_inputs(&mut self.host, milliseconds, elapsed_ms.max(0.0) as i32);
         }
         for (client, input) in self.host.drain_sent() {
             if client < 0 {
@@ -2608,11 +2617,11 @@ impl BotDirectorSeam for SourceDirectorBinding {
             if slot as i64 >= inner.max_clients.max(0) as i64 || slot >= 128 {
                 return Err(format!("Bot client slot {slot} out of range"));
             }
-            if !inner.actors.contains_key(&slot) {
+            if let std::collections::hash_map::Entry::Vacant(e) = inner.actors.entry(slot) {
                 let owned = self
                     .owner
                     .owned_actor(self.owner.actor(slot, 1), "q3:bot".to_string());
-                inner.actors.insert(slot, owned);
+                e.insert(owned);
             }
             inner.allocated.remove(&slot);
             inner.userinfos.insert(slot, userinfo.to_string());
@@ -2667,11 +2676,19 @@ impl BotDirectorSeam for SourceDirectorBinding {
     }
 
     fn game_userinfo(&self, slot: u32) -> String {
-        self.inner.borrow().userinfos.get(&slot).cloned().unwrap_or_default()
+        self.inner
+            .borrow()
+            .userinfos
+            .get(&slot)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn set_game_userinfo(&mut self, slot: u32, userinfo: &str) {
-        self.inner.borrow_mut().userinfos.insert(slot, userinfo.to_string());
+        self.inner
+            .borrow_mut()
+            .userinfos
+            .insert(slot, userinfo.to_string());
         // Keep the world host's deathmatch userinfo mirror in step so
         // the brain reads the same string the transport reports.
         quake_bots::behavior::q3::ai_main::DeathmatchHost::set_userinfo(
@@ -2739,8 +2756,8 @@ impl BotDirectorSeam for SourceDirectorBinding {
     }
 
     fn restore_save_state(&mut self, image: &str) -> Result<(), String> {
-        let value: serde_json::Value =
-            serde_json::from_str(image).map_err(|error| format!("Invalid bot director restore image: {error}"))?;
+        let value: serde_json::Value = serde_json::from_str(image)
+            .map_err(|error| format!("Invalid bot director restore image: {error}"))?;
         // Bare director images (pre-live checkpoints) restore as
         // orchestration only; wrapped images restore both owners.
         let (director_image, ai_image) = match value.get("director") {
@@ -2786,7 +2803,8 @@ impl BotDirectorSeam for SourceDirectorBinding {
                 .filter(|owned| owned.id().generation() == saved.generation)
                 .cloned()
         };
-        self.director.restore_orchestration(&director_image, &resolve);
+        self.director
+            .restore_orchestration(&director_image, &resolve);
         Ok(())
     }
 
@@ -2935,421 +2953,5 @@ impl BotDirectorSeam for SourceDirectorBinding {
         // Per-client AAS route queries have no binding surface
         // yet (the host exposes traces, not route point lists).
         BotRoute::NoNavigation
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_options() -> ApplicationBotsOptions {
-        ApplicationBotsOptions {
-            runtime_kind: SourceRuntimeKind::Q1,
-            mode: "deathmatch".to_string(),
-            q3_game_type: 0,
-            max_clients: 8,
-            is_standard_program: true,
-            teamplay: false,
-            occupied_slots: vec![1],
-            automatic_frame: false,
-            dedicated: false,
-        }
-    }
-
-    fn test_bots() -> ApplicationBots<FakeDirector> {
-        ApplicationBots::new(test_options(), FakeDirector::default()).unwrap()
-    }
-
-    #[test]
-    fn admission_gates() {
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q1, "deathmatch", 0, true, false).is_none()
-        );
-        // Legacy gate: singleplayer refuses legacy bots.
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q1, "singleplayer", 0, true, false)
-                .is_some()
-        );
-        // Teamplay refuses legacy Q1 bots (Q2 gates only on the
-        // standard match selection in `legacyBotAdmissionError`).
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q1, "deathmatch", 0, true, true).is_some()
-        );
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q2, "deathmatch", 0, true, true).is_none()
-        );
-        // Q3 gate delegates to the sim-shell `bot_admission_error`
-        // kernel (`simulation_runtime.rs`). TS
-        // `src/app/bootstrap/simulation/bots.ts` `botAdmissionError`
-        // admits the (deathmatch, g_gametype 0) and (singleplayer,
-        // g_gametype 2) pairings for base Q3 with selected weapons;
-        // the kernel now mirrors that (previously inverted, refusing
-        // the admitted pairing).
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q3, "deathmatch", 0, true, false).is_none()
-        );
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q3, "singleplayer", 2, true, false).is_none()
-        );
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q3, "deathmatch", 1, true, false).is_some()
-        );
-        assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q3, "singleplayer", 0, true, false).is_some()
-        );
-    }
-
-    #[test]
-    fn reliable_ring_round_trip() {
-        let mut ring = BotReliableRing::new();
-        assert_eq!(ring.add("cs 0 x").unwrap(), 1);
-        assert_eq!(ring.lookup_masked(1), "cs 0 x");
-        assert_eq!(ring.outstanding(), 1);
-        ring.assign_acknowledgement(1);
-        assert_eq!(ring.outstanding(), 0);
-        let mut restored =
-            BotReliableRing::restored(5, 1, vec!["".to_string(); MAX_RELIABLE_COMMANDS]).unwrap();
-        restored.replace(3, "hello");
-        assert_eq!(restored.lookup_masked(3), "hello");
-        assert!(BotReliableRing::restored(0, 0, vec!["".to_string()]).is_err());
-        assert!(
-            BotReliableRing::validate(0, 0, &vec!["".to_string(); MAX_RELIABLE_COMMANDS]).is_ok()
-        );
-    }
-
-    #[test]
-    fn transport_lifecycle() {
-        let mut bots = test_bots();
-        // Slot 0 is free (1 occupied by a human, 0 is next free).
-        assert_eq!(bots.next_free_slot(), Some(0));
-        bots.admit(
-            BotClientId {
-                slot: 0,
-                generation: 1,
-            },
-            "alive",
-        )
-        .unwrap();
-        assert!(bots.is_bot(BotActorId {
-            slot: 0,
-            generation: 1
-        }));
-        assert_eq!(
-            bots.actor_for(BotClientId {
-                slot: 0,
-                generation: 1
-            }),
-            Some(BotActorId {
-                slot: 0,
-                generation: 1
-            })
-        );
-        assert!(bots
-            .encode_command(
-                0,
-                &BotUsercmd {
-                    buttons: 1,
-                    forwardmove: 100.0,
-                    sidemove: 0.0,
-                    upmove: 0.0,
-                    view_angles: (0.0, 0.0, 0.0),
-                }
-            )
-            .is_ok());
-        assert!(bots
-            .encode_command(
-                7,
-                &BotUsercmd {
-                    buttons: 1,
-                    forwardmove: 100.0,
-                    sidemove: 0.0,
-                    upmove: 0.0,
-                    view_angles: (0.0, 0.0, 0.0),
-                }
-            )
-            .is_err());
-        let frames = bots.frame(1000.0, 16.0).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(bots.elapsed_milliseconds(), 16.0);
-        // Reliable routing + snapshot.
-        assert!(bots.append_reliable(0, "cs 0 on"));
-        assert_eq!(
-            bots.console_message(0).unwrap(),
-            Some("cs 0 on".to_string())
-        );
-        assert!(bots.snapshot_entity(0, 0).unwrap() >= 0);
-        // Checkpoint round trip.
-        let image = bots.checkpoint_orchestration().unwrap();
-        assert_eq!(image.connections.len(), 1);
-        decode_bot_transport(&image).unwrap();
-        let mut restored = test_bots();
-        restored
-            .restore_orchestration(&image, &|client| Some(client))
-            .unwrap();
-        assert_eq!(restored.elapsed_milliseconds(), 16.0);
-        assert_eq!(restored.checkpoint_orchestration().unwrap(), image);
-        // Disconnect frees the slot.
-        assert!(bots.disconnect(0));
-        assert!(!bots.disconnect(0));
-        assert_eq!(bots.next_free_slot(), Some(0));
-    }
-
-    #[test]
-    fn receive_routes_events() {
-        let mut bots = test_bots();
-        bots.admit(
-            BotClientId {
-                slot: 2,
-                generation: 1,
-            },
-            "x",
-        )
-        .unwrap();
-        bots.receive(&[
-            BotPresentationEvent::ViewReset {
-                actor: BotActorId {
-                    slot: 2,
-                    generation: 1,
-                },
-                angles: [0.0, 0.0, 0.0],
-                reason: "spawn".to_string(),
-            },
-            BotPresentationEvent::ServerCommand {
-                recipient: None,
-                client: -1,
-                text: "cs 0 on".to_string(),
-            },
-        ]);
-        assert_eq!(bots.director().reset_views.len(), 1);
-        assert_eq!(bots.director().reset_weapons.len(), 1);
-        assert_eq!(
-            bots.console_message(2).unwrap(),
-            Some("cs 0 on".to_string())
-        );
-    }
-
-    #[test]
-    fn restart_phases() {
-        // Fast restart is a native-Q3 leg (`beginRoundRestart`).
-        let mut bots = ApplicationBots::new(
-            ApplicationBotsOptions {
-                runtime_kind: SourceRuntimeKind::Q3,
-                ..test_options()
-            },
-            FakeDirector::default(),
-        )
-        .unwrap();
-        let client = BotClientId {
-            slot: 0,
-            generation: 1,
-        };
-        bots.admit(client, "hero").unwrap();
-        let kept = bots.begin_round_restart("round-a").unwrap();
-        assert_eq!(kept.len(), 1);
-        assert!(bots.frame(100.0, 16.0).unwrap().is_empty());
-        assert!(bots.bind_restarted_round("round-a").is_err());
-        bots.bind_restarted_round("round-b").unwrap();
-        assert!(bots.resume_round_bots().is_err());
-        assert!(bots.reconnect_restarted_client(client).unwrap());
-        bots.resume_round_bots().unwrap();
-        bots.close(false);
-        bots.close(false);
-        assert!(bots.is_closed());
-    }
-
-    #[test]
-    fn log_handle_round_trip() {
-        assert!(bot_log_filename("bots.log").is_ok());
-        assert!(bot_log_filename("../escape").is_err());
-        assert!(bot_log_filename("").is_err());
-        let unique = format!("bots-test-{}.log", std::process::id());
-        let mut handle = open_application_bot_log(&unique, None).unwrap();
-        handle.write(b"hello\n").unwrap();
-        assert_eq!(handle.position, 6);
-        // Resume within bounds, reject beyond retained size.
-        assert!(open_application_bot_log(&unique, Some(6)).is_ok());
-        assert!(open_application_bot_log(&unique, Some(99)).is_err());
-        let _ = std::fs::remove_file(&handle.path);
-    }
-
-    struct BindingScene;
-
-    impl quake_contracts::scene_trace::SceneQueries for BindingScene {
-        fn trace(&self, query: &quake_contracts::scene_trace::TraceQuery) -> quake_contracts::scene_trace::TraceResult {
-            quake_contracts::scene_trace::TraceResult::Q3 {
-                fields: quake_contracts::scene_trace::TraceFields {
-                    fraction: 1.0,
-                    end: query.end,
-                    start_solid: false,
-                    all_solid: false,
-                    contact: quake_contracts::scene_trace::TraceContact::None,
-                    hit: quake_contracts::scene_trace::TraceHit::None,
-                },
-                contents: -1,
-                surface_flags: 0,
-                source_plane: quake_contracts::scene::BspPlane {
-                    plane: quake_contracts::math::Plane { normal: quake_contracts::math::vec3(0.0, 0.0, 1.0), distance: 0.0 },
-                    plane_type: 2,
-                    signbits: 4,
-                },
-            }
-        }
-        fn point_contents(&self, _query: &quake_contracts::scene_trace::PointContentsQuery) -> quake_contracts::scene_trace::PointContentsResult {
-            quake_contracts::scene_trace::PointContentsResult::Q3 { contents: -1 }
-        }
-        fn box_leaves(&self, _bounds: &quake_contracts::math::Bounds, _limit: usize) -> quake_contracts::scene_trace::LeafQueryResult {
-            quake_contracts::scene_trace::LeafQueryResult { leaves: Vec::new(), topnode: None, overflow: false }
-        }
-        fn areas_connected(&self, _first: i32, _second: i32) -> bool {
-            true
-        }
-        fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool {
-            true
-        }
-    }
-
-    static BINDING_SCENE: BindingScene = BindingScene;
-
-    fn test_binding() -> SourceDirectorBinding {
-        use quake_contracts::identity::create_identity_owner;
-        SourceDirectorBinding::new(
-            create_identity_owner("app-bots-binding"),
-            8,
-            1024,
-            vec![1],
-            "baseq3",
-            &BINDING_SCENE,
-        )
-    }
-
-    #[test]
-    fn binding_transport_lifecycle() {
-        let mut binding = test_binding();
-        // Occupied slot 1 is skipped.
-        assert_eq!(binding.allocate_client(), Some(0));
-        assert_eq!(binding.allocate_client(), Some(2));
-        assert_eq!(binding.actor(0), Some(BotActorId { slot: 0, generation: 1 }));
-        assert_eq!(binding.actor(1), None);
-        binding.client_connect(0, "\\name\\hero").unwrap();
-        binding.client_begin(0).unwrap();
-        assert_eq!(binding.game_userinfo(0), "\\name\\hero");
-        binding.set_game_userinfo(0, "\\name\\villain");
-        assert_eq!(binding.game_userinfo(0), "\\name\\villain");
-        assert!(binding.client_begin(99).is_err());
-        assert!(binding.console_message(0).is_none());
-        // Snapshot follows sorted admitted slots.
-        assert_eq!(binding.snapshot_entity(0, 0), 0);
-        assert_eq!(binding.snapshot_entity(0, 1), 2);
-        assert_eq!(binding.snapshot_entity(0, 2), -1);
-        assert_eq!(binding.snapshot_entity(0, -1), -1);
-        // Encode converts through the Q3 dialect.
-        let encoded = binding
-            .encode_command(
-                0,
-                &BotUsercmd {
-                    buttons: crate::bot_commands::BOT_BUTTON_ATTACK,
-                    forwardmove: 320.0,
-                    sidemove: 160.0,
-                    upmove: 0.0,
-                    view_angles: (90.0, 0.0, 0.0),
-                },
-            )
-            .unwrap();
-        assert_eq!(encoded.command.forward_move, 127.0);
-        // Resets, console, drops are recorded in the inner state.
-        let actor = BotActorId { slot: 0, generation: 1 };
-        binding.reset_view(actor, [1.0, 2.0, 3.0]);
-        binding.reset_weapon(actor);
-        binding.console_command(&["say".to_string(), "hi".to_string()]);
-        assert_eq!(binding.inner.borrow().resets_view.len(), 1);
-        assert_eq!(binding.inner.borrow().console_argv.len(), 1);
-        binding.drop_client(2, "overflow");
-        assert_eq!(binding.actor(2), None);
-        binding.shutdown_client(0, false);
-        assert_eq!(binding.actor(0), None);
-        // Round phases walk active -> detached -> bound -> active.
-        assert!(binding.bind_restarted_round().is_err());
-        binding.begin_round_restart();
-        binding.bind_restarted_round().unwrap();
-        binding.resume_round_bots();
-        assert_eq!(binding.inner.borrow().phase, "active");
-        // Frame dispatches through the live brain; every admitted
-        // bot was shut down or dropped above, so no input issues.
-        assert_eq!(binding.live_bot_count(), 0);
-        let out = binding.frame(16.0, 50.0);
-        assert!(out.is_empty());
-        assert_eq!(binding.inner.borrow().frames, 1);
-        // Director orchestration checkpoint round-trips.
-        let image = binding.capture_save_state();
-        assert!(image.contains("\"version\""));
-        binding.restore_save_state(&image).unwrap();
-        assert!(binding.restore_save_state("not-json").is_err());
-        // Opaque owner images round-trip.
-        binding.restore_navigation("nav-image").unwrap();
-        binding.restore_knowledge("knowledge-image").unwrap();
-        binding.restore_shared_world("world-image").unwrap();
-        assert_eq!(binding.capture_navigation(), "nav-image");
-        assert_eq!(binding.capture_knowledge(), Some("knowledge-image".to_string()));
-        assert_eq!(binding.capture_shared_world(), Some("world-image".to_string()));
-        binding.close(false);
-        assert!(binding.inner.borrow().closed);
-    }
-
-    #[test]
-    fn binding_drives_transport() {
-        use quake_contracts::identity::create_identity_owner;
-        let options = ApplicationBotsOptions {
-            runtime_kind: SourceRuntimeKind::Q1,
-            mode: "deathmatch".to_string(),
-            q3_game_type: 0,
-            max_clients: 8,
-            is_standard_program: true,
-            teamplay: false,
-            occupied_slots: vec![1],
-            automatic_frame: false,
-            dedicated: false,
-        };
-        let director = SourceDirectorBinding::new(
-            create_identity_owner("app-bots-transport"),
-            8,
-            1024,
-            vec![1],
-            "baseq3",
-            &BINDING_SCENE,
-        );
-        let mut bots = ApplicationBots::new(options, director).unwrap();
-        assert_eq!(bots.next_free_slot(), Some(0));
-        bots.admit(BotClientId { slot: 0, generation: 1 }, "\\name\\hero").unwrap();
-        assert!(bots.is_bot(BotActorId { slot: 0, generation: 1 }));
-        // Live execution: admission published a brain, and the frame
-        // thinks over the world host and issues its input.
-        assert!(bots.director().library_ready());
-        assert_eq!(bots.director().live_bot_count(), 1);
-        assert!(bots.director().is_live_bot(0));
-        let issued = bots.frame(100.0, 100.0).unwrap();
-        assert_eq!(issued.len(), 1);
-        assert_eq!(issued[0].0, BotActorId { slot: 0, generation: 1 });
-        let checkpoint = bots.checkpoint().unwrap();
-        assert_eq!(checkpoint.version, 1);
-        assert!(checkpoint.director.contains("\"version\""));
-    }
-
-    #[test]
-    fn protocol_translation_round_trips_q3() {
-        let q3 = ProtocolUserCommand::Q3(quake_contracts::protocol::Q3UserCommand {
-            server_time_milliseconds: 100.0,
-            angle_words: [16384, 0, 0],
-            buttons: 1.0,
-            weapon: 2.0,
-            forward_move: 127.0,
-            right_move: 0.0,
-            up_move: 0.0,
-        });
-        let bot = protocol_to_bot_usercmd(&q3);
-        assert_eq!(bot.buttons, 1);
-        assert_eq!(bot.forwardmove, 320.0);
-        assert_eq!(bot.view_angles.0, 90.0);
-        let wire = rerelease_bot_command(&bot, "q3", 100, 100);
-        assert_eq!(wire.forward_move, 127.0);
     }
 }

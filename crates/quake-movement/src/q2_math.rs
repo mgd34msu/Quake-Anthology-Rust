@@ -36,7 +36,11 @@ impl<'a> MovementMath<'a> {
     }
 
     pub fn dot(&self, a: [f64; 3], b: [f64; 3]) -> f64 {
-        self.n.add(self.n.add(self.n.multiply(a[0], b[0]), self.n.multiply(a[1], b[1])), self.n.multiply(a[2], b[2]))
+        self.n.add(
+            self.n
+                .add(self.n.multiply(a[0], b[0]), self.n.multiply(a[1], b[1])),
+            self.n.multiply(a[2], b[2]),
+        )
     }
 
     pub fn copy(&self, a: [f64; 3]) -> [f64; 3] {
@@ -80,9 +84,12 @@ impl<'a> MovementMath<'a> {
 
     pub fn cross(&self, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         self.copy([
-            self.n.subtract(self.n.multiply(a[1], b[2]), self.n.multiply(a[2], b[1])),
-            self.n.subtract(self.n.multiply(a[2], b[0]), self.n.multiply(a[0], b[2])),
-            self.n.subtract(self.n.multiply(a[0], b[1]), self.n.multiply(a[1], b[0])),
+            self.n
+                .subtract(self.n.multiply(a[1], b[2]), self.n.multiply(a[2], b[1])),
+            self.n
+                .subtract(self.n.multiply(a[2], b[0]), self.n.multiply(a[0], b[2])),
+            self.n
+                .subtract(self.n.multiply(a[0], b[1]), self.n.multiply(a[1], b[0])),
         ])
     }
 
@@ -90,7 +97,10 @@ impl<'a> MovementMath<'a> {
     pub fn angle_vectors(&self, angles: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
         let radians = match self.edition {
             Edition::Classic => std::f64::consts::PI * 2.0 / 360.0,
-            Edition::Rerelease => self.n.divide(self.n.multiply(self.n.store(std::f64::consts::PI), 2.0), 360.0),
+            Edition::Rerelease => self.n.divide(
+                self.n.multiply(self.n.store(std::f64::consts::PI), 2.0),
+                360.0,
+            ),
         };
         let yaw = self.scalar(angles[1] * radians);
         let pitch = self.scalar(angles[0] * radians);
@@ -104,28 +114,52 @@ impl<'a> MovementMath<'a> {
             self.n.store(-sp),
         ];
         let right = [
-            self.n.store(self.n.add(self.n.multiply(self.n.multiply(-sr, sp), cy), self.n.multiply(cr, sy))),
-            self.n.store(self.n.subtract(self.n.multiply(self.n.multiply(-sr, sp), sy), self.n.multiply(cr, cy))),
+            self.n.store(self.n.add(
+                self.n.multiply(self.n.multiply(-sr, sp), cy),
+                self.n.multiply(cr, sy),
+            )),
+            self.n.store(self.n.subtract(
+                self.n.multiply(self.n.multiply(-sr, sp), sy),
+                self.n.multiply(cr, cy),
+            )),
             self.n.store(self.n.multiply(-sr, cp)),
         ];
         let up = [
-            self.n.store(self.n.add(self.n.multiply(self.n.multiply(cr, sp), cy), self.n.multiply(sr, sy))),
-            self.n.store(self.n.subtract(self.n.multiply(self.n.multiply(cr, sp), sy), self.n.multiply(sr, cy))),
+            self.n.store(self.n.add(
+                self.n.multiply(self.n.multiply(cr, sp), cy),
+                self.n.multiply(sr, sy),
+            )),
+            self.n.store(self.n.subtract(
+                self.n.multiply(self.n.multiply(cr, sp), sy),
+                self.n.multiply(sr, cy),
+            )),
             self.n.store(self.n.multiply(cr, cp)),
         ];
         (forward, right, up)
     }
 
     pub fn add(&self, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-        self.vec3(self.n.add(a[0], b[0]), self.n.add(a[1], b[1]), self.n.add(a[2], b[2]))
+        self.vec3(
+            self.n.add(a[0], b[0]),
+            self.n.add(a[1], b[1]),
+            self.n.add(a[2], b[2]),
+        )
     }
 
     pub fn sub(&self, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-        self.vec3(self.n.subtract(a[0], b[0]), self.n.subtract(a[1], b[1]), self.n.subtract(a[2], b[2]))
+        self.vec3(
+            self.n.subtract(a[0], b[0]),
+            self.n.subtract(a[1], b[1]),
+            self.n.subtract(a[2], b[2]),
+        )
     }
 
     pub fn muls(&self, a: [f64; 3], b: f64) -> [f64; 3] {
-        self.vec3(self.n.multiply(a[0], b), self.n.multiply(a[1], b), self.n.multiply(a[2], b))
+        self.vec3(
+            self.n.multiply(a[0], b),
+            self.n.multiply(a[1], b),
+            self.n.multiply(a[2], b),
+        )
     }
 
     pub fn add_eq(&self, a: &mut [f64; 3], b: [f64; 3]) {
@@ -144,7 +178,9 @@ impl<'a> MovementMath<'a> {
 
     /// `SlideClipVelocity`: clip with the 0.1 zeroes.
     pub fn slide_clip_velocity(&self, a: [f64; 3], normal: [f64; 3], overbounce: f64) -> [f64; 3] {
-        let backoff = self.n.multiply(self.dot(a, normal), self.scalar(overbounce));
+        let backoff = self
+            .n
+            .multiply(self.dot(a, normal), self.scalar(overbounce));
         let mut out = [0.0; 3];
         for i in 0..3 {
             out[i] = self.n.subtract(a[i], self.n.multiply(normal[i], backoff));
@@ -160,11 +196,22 @@ impl<'a> MovementMath<'a> {
         if a <= 0.0 {
             return;
         }
-        let alpha = self.n.add(blend[3], self.n.multiply(self.n.subtract(1.0, blend[3]), a));
+        let alpha = self
+            .n
+            .add(blend[3], self.n.multiply(self.n.subtract(1.0, blend[3]), a));
         let fraction = self.n.divide(blend[3], alpha);
-        blend[0] = self.n.add(self.n.multiply(blend[0], fraction), self.n.multiply(r, self.n.subtract(1.0, fraction)));
-        blend[1] = self.n.add(self.n.multiply(blend[1], fraction), self.n.multiply(g, self.n.subtract(1.0, fraction)));
-        blend[2] = self.n.add(self.n.multiply(blend[2], fraction), self.n.multiply(b, self.n.subtract(1.0, fraction)));
+        blend[0] = self.n.add(
+            self.n.multiply(blend[0], fraction),
+            self.n.multiply(r, self.n.subtract(1.0, fraction)),
+        );
+        blend[1] = self.n.add(
+            self.n.multiply(blend[1], fraction),
+            self.n.multiply(g, self.n.subtract(1.0, fraction)),
+        );
+        blend[2] = self.n.add(
+            self.n.multiply(blend[2], fraction),
+            self.n.multiply(b, self.n.subtract(1.0, fraction)),
+        );
         blend[3] = alpha;
     }
 
@@ -205,25 +252,5 @@ impl<'a> MovementMath<'a> {
 
     pub fn clamp(&self, value: f64, min: f64, max: f64) -> f64 {
         value.min(max).max(min)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::numeric::Binary64Numeric;
-
-    #[test]
-    fn math_helpers() {
-        let numeric = Binary64Numeric;
-        let math = MovementMath::new(&numeric, Edition::Classic);
-        assert_eq!(math.dot([1.0, 0.0, 0.0], [1.0, 2.0, 3.0]), 1.0);
-        assert_eq!(math.length([3.0, 4.0, 0.0]), 5.0);
-        let (forward, _right, _up) = math.angle_vectors([0.0, 90.0, 0.0]);
-        assert!(forward[0].abs() < 1e-12);
-        assert_eq!(forward[1], 1.0);
-        assert_eq!(math.short2angle(32768.0), 180.0);
-        let slid = math.slide_clip_velocity([10.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0);
-        assert_eq!(slid, [0.0, 0.0, 0.0]);
     }
 }

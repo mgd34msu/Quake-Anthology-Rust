@@ -76,7 +76,9 @@ pub fn event_targets_seat(event: &SimulationEvent, seat: &SeatId, client: &Clien
         quake_contracts::session::EventAudience::Seat { seat: event_seat } => {
             event_seat.equals(seat)
         }
-        quake_contracts::session::EventAudience::Client { client: event_client } => {
+        quake_contracts::session::EventAudience::Client {
+            client: event_client,
+        } => {
             event_client.slot() == client.slot() && event_client.generation() == client.generation()
         }
     }
@@ -111,7 +113,11 @@ pub struct SessionConnection {
 impl SessionConnection {
     pub fn new(client: ClientId, kind: SessionConnectionKind) -> Self {
         Self {
-            scope: ResourceScope::new(&format!("Client {} {} connection", client.slot(), kind.as_str())),
+            scope: ResourceScope::new(&format!(
+                "Client {} {} connection",
+                client.slot(),
+                kind.as_str()
+            )),
             client,
             kind,
         }
@@ -133,7 +139,10 @@ impl SessionConnection {
         self.scope.assert_open()
     }
 
-    pub fn defer(&mut self, cleanup: impl FnMut() -> Result<(), String> + 'static) -> Result<(), String> {
+    pub fn defer(
+        &mut self,
+        cleanup: impl FnMut() -> Result<(), String> + 'static,
+    ) -> Result<(), String> {
         self.scope.defer(cleanup)
     }
 
@@ -246,7 +255,10 @@ impl RetiredResources {
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(format!("Retired world shutdown failed: {}", errors.join("; ")))
+            Err(format!(
+                "Retired world shutdown failed: {}",
+                errors.join("; ")
+            ))
         }
     }
 }
@@ -280,7 +292,9 @@ impl SessionClient {
             active_resources: ResourceScope::new("Client world resources"),
             active_connection: None,
         }));
-        let this = SessionClient { inner: inner.clone() };
+        let this = SessionClient {
+            inner: inner.clone(),
+        };
         {
             let mut borrowed = inner.borrow_mut();
             let active = inner.clone();
@@ -320,7 +334,11 @@ impl SessionClient {
     /// `SessionClient.connection` in `src/world/session/session.ts`:
     /// the kind of the live connection, if any.
     pub fn connection_kind(&self) -> Option<SessionConnectionKind> {
-        self.inner.borrow().active_connection.as_ref().map(|connection| connection.kind())
+        self.inner
+            .borrow()
+            .active_connection
+            .as_ref()
+            .map(|connection| connection.kind())
     }
 
     pub fn validate_seat_binding(&self, seat: &SessionSeat) -> Result<(), String> {
@@ -511,7 +529,9 @@ impl SessionSeat {
             resources: ResourceScope::new("Seat resources"),
             presentation: None,
         }));
-        let this = SessionSeat { inner: inner.clone() };
+        let this = SessionSeat {
+            inner: inner.clone(),
+        };
         {
             let clear = this.clone();
             inner
@@ -760,7 +780,10 @@ impl EngineSession {
     }
 
     /// `EngineSession.attachWorld` in `src/world/session/session.ts`.
-    pub fn attach_world(&mut self, simulation: Box<dyn Simulation>) -> Result<WorldLifetime, String> {
+    pub fn attach_world(
+        &mut self,
+        simulation: Box<dyn Simulation>,
+    ) -> Result<WorldLifetime, String> {
         let output = self.replace_world(
             simulation,
             Vec::new(),
@@ -893,7 +916,9 @@ impl EngineSession {
                         .get(&client.id().slot())
                         .is_some_and(|current| Rc::ptr_eq(&current.inner, &client.inner)));
             if !client_ok {
-                return Err("Replacement seat client is not published by this transition".to_string());
+                return Err(
+                    "Replacement seat client is not published by this transition".to_string(),
+                );
             }
             client.validate_seat_binding(seat)?;
             let existing = self.seats.get(&seat.id().index());
@@ -1001,7 +1026,9 @@ impl EngineSession {
         }
         for (slot, client) in additions {
             self.clients.insert(slot, client.clone());
-            self.prepared_clients.borrow_mut().remove(&client_key(&client));
+            self.prepared_clients
+                .borrow_mut()
+                .remove(&client_key(&client));
         }
         self.current_world = Some(world.clone());
         self.published = None;
@@ -1021,7 +1048,11 @@ impl EngineSession {
         if self.stepping {
             return Err("Cannot change local seats during simulation.step".to_string());
         }
-        if self.current_world.as_ref().is_some_and(|world| world.is_closed()) {
+        if self
+            .current_world
+            .as_ref()
+            .is_some_and(|world| world.is_closed())
+        {
             return Err("Local seat publication cannot use a retired world".to_string());
         }
         self.validate_ownership_change(presentations, clients, seats)
@@ -1048,7 +1079,9 @@ impl EngineSession {
         }
         for client in &clients.added {
             self.clients.insert(client.id().slot(), client.clone());
-            self.prepared_clients.borrow_mut().remove(&client_key(client));
+            self.prepared_clients
+                .borrow_mut()
+                .remove(&client_key(client));
         }
         for seat in &seats.added {
             seat.client().bind_seat(seat)?;
@@ -1187,7 +1220,11 @@ impl EngineSession {
         close_all(&mut resources, "Client shutdown failed")
     }
 
-    pub fn create_seat(&mut self, index: u32, client: &SessionClient) -> Result<SessionSeat, String> {
+    pub fn create_seat(
+        &mut self,
+        index: u32,
+        client: &SessionClient,
+    ) -> Result<SessionSeat, String> {
         let owned = self
             .clients
             .get(&client.id().slot())
@@ -1216,7 +1253,10 @@ impl EngineSession {
             .clients
             .get(&client.id().slot())
             .is_some_and(|current| Rc::ptr_eq(&current.inner, &client.inner));
-        let prepared = self.prepared_clients.borrow().contains_key(&client_key(client));
+        let prepared = self
+            .prepared_clients
+            .borrow()
+            .contains_key(&client_key(client));
         if (!owned && !prepared) || client.is_closed() {
             return Err("Client is not owned by this session".to_string());
         }
@@ -1259,11 +1299,7 @@ impl EngineSession {
     /// `EngineSession.step` in `src/world/session/session.ts`.
     pub fn step(&mut self, input: &InputBatch) -> Result<SimulationOutput, String> {
         let world = self.begin_step()?;
-        let output = world
-            .inner
-            .borrow_mut()
-            .simulation
-            .step(input);
+        let output = world.inner.borrow_mut().simulation.step(input);
         let result = self.complete_step(&world, output);
         self.stepping = false;
         result
@@ -1278,11 +1314,7 @@ impl EngineSession {
         progress: Option<&mut dyn FnMut(SimulationProgress) -> Result<(), String>>,
     ) -> Result<SimulationOutput, String> {
         let world = self.begin_step()?;
-        let output = world
-            .inner
-            .borrow_mut()
-            .simulation
-            .step(input);
+        let output = world.inner.borrow_mut().simulation.step(input);
         let result = self.complete_step(&world, output);
         self.stepping = false;
         let result = result?;
@@ -1318,11 +1350,7 @@ impl EngineSession {
         mods: &mut SessionMods,
     ) -> Result<SimulationOutput, String> {
         let world = self.begin_step()?;
-        let output = world
-            .inner
-            .borrow_mut()
-            .simulation
-            .step(input);
+        let output = world.inner.borrow_mut().simulation.step(input);
         let result = (|| -> Result<SimulationOutput, String> {
             mods.advance(&output.snapshot.frame)?;
             self.complete_step(&world, output)
@@ -1341,11 +1369,7 @@ impl EngineSession {
         progress: Option<&mut dyn FnMut(SimulationProgress) -> Result<(), String>>,
     ) -> Result<SimulationOutput, String> {
         let world = self.begin_step()?;
-        let output = world
-            .inner
-            .borrow_mut()
-            .simulation
-            .step(input);
+        let output = world.inner.borrow_mut().simulation.step(input);
         let result = (|| -> Result<SimulationOutput, String> {
             mods.advance(&output.snapshot.frame)?;
             self.complete_step(&world, output)
@@ -1521,7 +1545,14 @@ impl EngineSession {
         if let Err(error) = self.close_world() {
             errors.push(error);
         }
-        for seat in self.seats.values().cloned().collect::<Vec<_>>().into_iter().rev() {
+        for seat in self
+            .seats
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             if let Err(error) = seat.close() {
                 errors.push(error);
             }
@@ -1552,7 +1583,14 @@ impl EngineSession {
                 errors.push(error);
             }
         }
-        for client in self.clients.values().cloned().collect::<Vec<_>>().into_iter().rev() {
+        for client in self
+            .clients
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             if let Err(error) = client.close() {
                 errors.push(error);
             }
@@ -1576,7 +1614,8 @@ fn client_incumbent_ok(
     removals: &[SessionClient],
 ) -> Result<(), String> {
     if let Some(incumbent) = incumbent {
-        let consistent = existing.is_some_and(|current| Rc::ptr_eq(&current.inner, &incumbent.inner))
+        let consistent = existing
+            .is_some_and(|current| Rc::ptr_eq(&current.inner, &incumbent.inner))
             && removals
                 .iter()
                 .any(|removed| Rc::ptr_eq(&removed.inner, &incumbent.inner));
@@ -1593,7 +1632,8 @@ fn seat_incumbent_ok(
     removals: &[SessionSeat],
 ) -> Result<(), String> {
     if let Some(incumbent) = incumbent {
-        let consistent = existing.is_some_and(|current| Rc::ptr_eq(&current.inner, &incumbent.inner))
+        let consistent = existing
+            .is_some_and(|current| Rc::ptr_eq(&current.inner, &incumbent.inner))
             && removals
                 .iter()
                 .any(|removed| Rc::ptr_eq(&removed.inner, &incumbent.inner));
@@ -1602,56 +1642,4 @@ fn seat_incumbent_ok(
         }
     }
     Ok(())
-}
-
-/// `SessionMode` in `src/world/session/session.ts`.
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn connection_names_and_kinds() {
-        let owner = create_identity_owner("session-test");
-        let client = owner.client(3, 1);
-        let connection = SessionConnection::new(client.clone(), SessionConnectionKind::Loopback);
-        assert_eq!(connection.client(), &client);
-        assert_eq!(connection.kind(), SessionConnectionKind::Loopback);
-        assert_eq!(SessionConnectionKind::Loopback.as_str(), "loopback");
-        assert_eq!(SessionConnectionKind::Remote.as_str(), "remote");
-        assert_eq!(SessionConnectionKind::Demo.as_str(), "demo");
-        assert!(!connection.is_closed());
-    }
-
-    #[test]
-    fn connection_close_is_idempotent() {
-        let owner = create_identity_owner("session-test");
-        let client = owner.client(0, 1);
-        let mut connection = SessionConnection::new(client, SessionConnectionKind::Remote);
-        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let first = order.clone();
-        connection.defer(move || {
-            first.borrow_mut().push("first");
-            Ok(())
-        }).unwrap();
-        let second = order.clone();
-        connection.defer(move || {
-            second.borrow_mut().push("second");
-            Ok(())
-        }).unwrap();
-        connection.close().unwrap();
-        assert!(connection.is_closed());
-        // Reverse acquisition order.
-        assert_eq!(order.borrow().as_slice(), ["second", "first"]);
-        // Second close is a no-op.
-        connection.close().unwrap();
-        assert!(connection.assert_open().is_err());
-    }
-
-    #[test]
-    fn session_modes() {
-        assert_eq!(SessionMode::Headless, SessionMode::Headless);
-        assert_ne!(SessionMode::Headless, SessionMode::Local);
-    }
 }

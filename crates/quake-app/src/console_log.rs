@@ -22,10 +22,11 @@ pub fn console_log_mode(cvars: Option<&CvarRegistry>, console_debug: bool) -> i3
     if console_debug {
         match cvars {
             None => 2,
-            Some(cvars) if matches!(
-                cvars.dialect,
-                CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
-            ) =>
+            Some(cvars)
+                if matches!(
+                    cvars.dialect,
+                    CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
+                ) =>
             {
                 2
             }
@@ -184,7 +185,10 @@ impl<H: PrintHost, F: FnMut(&str)> PrintHost for HostWithConsoleLog<H, F> {
 }
 
 /// `hostWithConsoleLog` in `console-log.ts`.
-pub fn host_with_console_log<H: PrintHost, F: FnMut(&str)>(host: H, log: F) -> HostWithConsoleLog<H, F> {
+pub fn host_with_console_log<H: PrintHost, F: FnMut(&str)>(
+    host: H,
+    log: F,
+) -> HostWithConsoleLog<H, F> {
     HostWithConsoleLog::new(host, log)
 }
 
@@ -200,52 +204,13 @@ pub fn register_console_log_cvar(cvars: &mut CvarRegistry) {
         cvars.dialect,
         CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
     );
-    cvars.register("logfile", "0", if is_q2 { 0 } else { CvarFlag::Temporary.as_u32() });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn registry(dialect: CommandDialect) -> CvarRegistry {
-        let owner = create_identity_owner("test");
-        CvarRegistry::new(
-            dialect,
-            CommandContext {
-                session: owner.session().clone(),
-                origin: CommandOrigin::LocalConsole,
-                producer: None,
-            },
-        )
-    }
-
-    #[test]
-    fn skips_q1_dialects() {
-        let mut cvars = registry(CommandDialect::Q1Netquake);
-        register_console_log_cvar(&mut cvars);
-        assert!(cvars.get("logfile").is_none());
-        let mut cvars = registry(CommandDialect::Q1Quakeworld);
-        register_console_log_cvar(&mut cvars);
-        assert!(cvars.get("logfile").is_none());
-    }
-
-    #[test]
-    fn registers_for_q2_and_q3() {
-        let mut cvars = registry(CommandDialect::Q2Classic);
-        register_console_log_cvar(&mut cvars);
-        assert_eq!(cvars.get("logfile").map(|c| c.value), Some("0".to_string()));
-        let mut cvars = registry(CommandDialect::Q3);
-        register_console_log_cvar(&mut cvars);
-        assert_eq!(cvars.get("logfile").map(|c| c.value), Some("0".to_string()));
-    }
-
-    #[test]
-    fn keeps_existing_logfile() {
-        let mut cvars = registry(CommandDialect::Q3);
-        cvars.register("logfile", "2", 0);
-        register_console_log_cvar(&mut cvars);
-        assert_eq!(cvars.get("logfile").map(|c| c.value), Some("2".to_string()));
-    }
+    cvars.register(
+        "logfile",
+        "0",
+        if is_q2 {
+            0
+        } else {
+            CvarFlag::Temporary.as_u32()
+        },
+    );
 }

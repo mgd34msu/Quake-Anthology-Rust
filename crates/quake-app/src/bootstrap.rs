@@ -6,29 +6,35 @@
 //! `describeFailure`, `writeCrashLog`).
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use quake_contracts::content::GameFamily;
-use quake_contracts::identity::ActorId;
+use quake_content::catalog_products::EXPECTED_PRODUCTS;
+use quake_content::mount_gate::{
+    Mount, MountKind, MountOptions, MountPlan, MountedContent, PrefixOrder, SourceInput,
+};
+use quake_content::user_data;
+use quake_contracts::content::{
+    ArchiveFormat, ArchiveMount, ContentMount, GameFamily, LooseMount, PrefixMountOrder,
+    ResolvedMountPlan,
+};
+use quake_contracts::identity::{ActorId, SeatId};
 use quake_contracts::math::Vec3;
-use quake_contracts::mods::{mod_selection_key, ModSelection};
+use quake_contracts::mods::{mod_selection_key, ModIdentity, ModSelection};
 use quake_contracts::session::{
     Q1Fog, Q1FogEvent, Q1FogTransition, SimulationPresentation, SimulationPresentationEvent,
 };
-use quake_content::catalog_products::EXPECTED_PRODUCTS;
-use quake_content::mount_gate::MountedContent;
-use quake_content::user_data;
 use quake_foundation::BoundedQueue;
 use quake_network::q1_discovery::Q1Protocol;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use crate::app_component_media_live::{ComponentMediaState, MediaEvent};
 use crate::app_options::{
-    parse_application_command, ApplicationCommand, ApplicationOptions, DisplayOverrides, ExplicitRules,
-    MatchRules, NetworkConfig, NetworkTransport, Q2Protocol, RendererSelection, WeaponBehavior,
+    parse_application_command, ApplicationCommand, ApplicationOptions, DisplayOverrides,
+    ExplicitRules, MatchRules, NetworkConfig, NetworkTransport, Q2Protocol, RendererSelection,
+    WeaponBehavior,
 };
 use crate::simulation_runtime::{
-    create_simulation, SimulationOptions, SourceRuntime, SourceRuntimeKind, SharedSimulation,
+    create_simulation, SharedSimulation, SimulationOptions, SourceRuntime, SourceRuntimeKind,
 };
 
 /// Crash-log size cap (`CRASH_LOG_LIMIT_BYTES` in `src/main.ts`).
@@ -78,19 +84,21 @@ fn redact_line(line: &str) -> String {
         while let Some(rel) = lower[search..].find(token) {
             let pos = search + rel;
             let end = pos + token.len();
-            let after_ok = lower[end..].chars().next().map_or(true, |ch| !ch.is_alphanumeric() && ch != '_');
+            let after_ok = lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
             let before_ok = pos == 0 || {
                 let before = &lower[..pos];
                 ["rcon_", "mvd_", "spectator_", "sv_", "cl_"]
                     .iter()
                     .any(|prefix| {
                         before.ends_with(prefix)
-                            && (before.len() == prefix.len()
-                                || {
-                                    let start = before.len() - prefix.len();
-                                    let prev = before[..start].chars().last().unwrap();
-                                    !prev.is_alphanumeric() && prev != '_'
-                                })
+                            && (before.len() == prefix.len() || {
+                                let start = before.len() - prefix.len();
+                                let prev = before[..start].chars().last().unwrap();
+                                !prev.is_alphanumeric() && prev != '_'
+                            })
                     })
                     || {
                         let prev = before.chars().last().unwrap();
@@ -211,8 +219,7 @@ pub fn write_crash_log(
     failure: &str,
     recent: &BoundedQueue<String>,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(directory)
-        .map_err(|error| format!("crash log directory: {error}"))?;
+    std::fs::create_dir_all(directory).map_err(|error| format!("crash log directory: {error}"))?;
     let path = directory.join("crash.log");
     if let Ok(metadata) = std::fs::metadata(&path) {
         if metadata.len() > CRASH_LOG_LIMIT_BYTES as u64 {
@@ -240,10 +247,9 @@ pub fn write_crash_log(
 }
 
 fn now_milliseconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis() as u64 + 1
 }
 
 /// Product-to-runtime-kind routing (`src/app/bootstrap/content.ts`
@@ -251,7 +257,9 @@ fn now_milliseconds() -> u64 {
 /// Builtin expectations are looked up in `EXPECTED_PRODUCTS`; custom
 /// products fall back to family prefix heuristics.
 pub fn runtime_for_product(product: &str) -> (SourceRuntimeKind, String) {
-    let expectation = EXPECTED_PRODUCTS.iter().find(|expected| expected.id == product);
+    let expectation = EXPECTED_PRODUCTS
+        .iter()
+        .find(|expected| expected.id == product);
     if let Some(expected) = expectation {
         let edition = expected.edition.to_string();
         let kind = match expected.family {
@@ -322,7 +330,9 @@ pub fn runtime_for_options(options: &ApplicationOptions) -> SourceRuntime {
     // (`game_x64.dll` for rerelease, `gamex86.dll` for classic).
     if let Some(library) = options.q2_game_library.as_ref() {
         let lower = library.to_ascii_lowercase();
-        let rerelease = lower.contains("x64") || edition == "rerelease" || options.product.contains("rerelease");
+        let rerelease = lower.contains("x64")
+            || edition == "rerelease"
+            || options.product.contains("rerelease");
         let kind = if rerelease {
             SourceRuntimeKind::Q2NativeRerelease
         } else {
@@ -359,7 +369,7 @@ pub fn runtime_for_options(options: &ApplicationOptions) -> SourceRuntime {
             } else {
                 SourceRuntimeKind::Q3Qvm
             }
-        },
+        }
         _ => SourceRuntimeKind::Q1,
     };
     SourceRuntime {
@@ -385,7 +395,11 @@ pub fn llm_settings_directory() -> PathBuf {
 fn is_compiled_executable() -> bool {
     if let Ok(exe) = std::env::current_exe() {
         let text = exe.to_string_lossy();
-        if text.contains("/$bunfs/") || text.contains("\\$bunfs\\") || text.starts_with("B:/~BUN/") || text.contains("B:/~BUN/") {
+        if text.contains("/$bunfs/")
+            || text.contains("\\$bunfs\\")
+            || text.starts_with("B:/~BUN/")
+            || text.contains("B:/~BUN/")
+        {
             return true;
         }
     }
@@ -476,9 +490,14 @@ fn validate_protocol_gates(options: &ApplicationOptions) -> Result<(), String> {
     let runtime = runtime_for_options(options);
     let is_q2 = matches!(
         runtime.kind,
-        SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
+        SourceRuntimeKind::Q2
+            | SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease
     );
-    let is_q1 = matches!(runtime.kind, SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec);
+    let is_q1 = matches!(
+        runtime.kind,
+        SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec
+    );
     if options.q2_protocol.is_some() && !is_q2 {
         return Err("--q2-protocol requires a Quake II source game".to_string());
     }
@@ -486,7 +505,9 @@ fn validate_protocol_gates(options: &ApplicationOptions) -> Result<(), String> {
         return Err("--q1-protocol requires a Quake I source game".to_string());
     }
     if options.q1_protocol.is_some() && options.product == "q1-quakeworld" {
-        return Err("--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string());
+        return Err(
+            "--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string(),
+        );
     }
     Ok(())
 }
@@ -519,15 +540,18 @@ fn validate_network_bind(options: &ApplicationOptions) -> Result<(), String> {
 /// recipe's `serverDefinitionsForSelection` (`application.ts`), which the
 /// headless bootstrap does not assemble. Returns the raw text on success.
 fn validate_server_profile_text(text: &str) -> Result<(), String> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|cause| format!("Server profile is not valid JSON: {cause}"))?;
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|cause| format!("Server profile is not valid JSON: {cause}"))?;
     let Some(record) = value.as_object() else {
         return Err("Expected a server profile object".to_string());
     };
     if record.get("version").and_then(|value| value.as_i64()) != Some(1) {
         return Err("Unsupported server profile".to_string());
     }
-    if !record.get("overrides").is_some_and(|value| value.is_array()) {
+    if !record
+        .get("overrides")
+        .is_some_and(|value| value.is_array())
+    {
         return Err("Unsupported server profile".to_string());
     }
     Ok(())
@@ -576,6 +600,16 @@ fn simulation_for_options(options: &ApplicationOptions) -> Result<SharedSimulati
         dedicated: options.dedicated,
     };
     let mut simulation = create_simulation(simulation_options, runtime)?;
+    simulation.install_map_from_catalog(
+        &options.corpus_root,
+        options.user_content_root.as_deref(),
+        options.map_product.as_deref(),
+    )?;
+    simulation.install_guest_program_from_catalog(
+        &options.corpus_root,
+        options.user_content_root.as_deref(),
+        options.q2_game_library.as_deref(),
+    )?;
     let seats = options.seats.max(1);
     for seat in 0..seats {
         let name = if seat == 0 {
@@ -898,7 +932,11 @@ impl CaptureOwner {
 
     /// Next screenshot name (`FrameCapture` naming under `root`).
     pub fn next_shot_name(&self) -> String {
-        format!("{}/shot{:04}.tga", self.root.trim_end_matches('/'), self.shot_counter + 1)
+        format!(
+            "{}/shot{:04}.tga",
+            self.root.trim_end_matches('/'),
+            self.shot_counter + 1
+        )
     }
 
     /// Whether a readback is in flight (`pendingReadback`).
@@ -972,7 +1010,8 @@ impl Application {
                 seat_index: index,
             })
             .collect();
-        let capture_root = crate::app_capture::application_capture_root(options.user_content_root.as_deref());
+        let capture_root =
+            crate::app_capture::application_capture_root(options.user_content_root.as_deref());
         Ok(Self {
             options,
             simulation: Some(simulation),
@@ -1007,8 +1046,8 @@ impl Application {
         &self.options
     }
 
-    /// Registered default unified-component receiver (`UnifiedComponentConsumers`
-    /// minimal echo/ack consumer; QVM scene execution stays host-bound).
+    /// Registered default unified-component consumer
+    /// (`UnifiedComponentConsumers`; QVM scene execution stays host-bound).
     pub fn component_receiver(&self) -> &ComponentReceiver {
         &self.component_receiver
     }
@@ -1021,7 +1060,10 @@ impl Application {
 
     /// Map content product (`--map-game` falls back to `--game`).
     pub fn effective_map_product(&self) -> &str {
-        self.options.map_product.as_deref().unwrap_or(&self.options.product)
+        self.options
+            .map_product
+            .as_deref()
+            .unwrap_or(&self.options.product)
     }
 
     /// Q3 bot difficulty (`--bot-skill`; applied as `g_spSkill` on the host).
@@ -1066,7 +1108,7 @@ impl Application {
 
     /// Explicit rule provenance (`--seats`/`--skill`/`--mode` last-wins).
     pub fn explicit_rules(&self) -> ExplicitRules {
-        self.options.explicit_rules.clone()
+        self.options.explicit_rules
     }
 
     /// Q3 map launch (`--vm-game`/`--q2-game` companions; recorded, not run).
@@ -1111,7 +1153,10 @@ impl Application {
 
     /// Character provider + model (`--character`/`--model`).
     pub fn character(&self) -> (GameFamily, &str) {
-        (self.options.character, self.options.character_model.as_str())
+        (
+            self.options.character,
+            self.options.character_model.as_str(),
+        )
     }
 
     /// Simulation authority for bot-asset selection from the product family.
@@ -1425,7 +1470,8 @@ impl Application {
     /// (`nextCapture.activate` in `publishWorld`).
     pub fn stage_capture(&mut self) -> CaptureOwner {
         let _ = self.capture_before_world_change();
-        let root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
+        let root =
+            crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
         CaptureOwner::new(root)
     }
 
@@ -1479,12 +1525,15 @@ impl Application {
         if remote_client {
             return Err("vid_restart is a local client command.".to_string());
         }
-        let kind = kind.unwrap_or_else(|| match self.options.renderer {
+        let kind = kind.unwrap_or(match self.options.renderer {
             crate::app_options::ApplicationRenderer::Cpu => VideoRestartKind::Cpu,
             crate::app_options::ApplicationRenderer::Gl => VideoRestartKind::Gl,
         });
         let render_worker = self.options.render_worker.unwrap_or(false);
-        let request = VideoRestartRequest { kind, render_worker };
+        let request = VideoRestartRequest {
+            kind,
+            render_worker,
+        };
         self.video_pending = Some(request);
         Ok(request)
     }
@@ -1518,7 +1567,9 @@ impl Application {
     /// via the `local_seat_change` planning kernel). The planned client is
     /// admitted on the simulation; session publication
     /// (`EngineSession.publishLocalSeats`) stays host-bound.
-    pub fn join_local_seat(&mut self) -> Result<crate::local_seat_change::LocalSeatIdentity, String> {
+    pub fn join_local_seat(
+        &mut self,
+    ) -> Result<crate::local_seat_change::LocalSeatIdentity, String> {
         if self.closed {
             return Err("Local player changes require an active world".to_string());
         }
@@ -1532,8 +1583,8 @@ impl Application {
             .as_ref()
             .map(|simulation| simulation.clients().len())
             .unwrap_or(0);
-        for index in 0..admitted.min(occupied_len) {
-            occupied[index] = true;
+        for slot in occupied.iter_mut().take(admitted.min(occupied_len)) {
+            *slot = true;
         }
         let plan = crate::local_seat_change::plan_local_seat_change(
             &self.local_seats,
@@ -1556,7 +1607,10 @@ impl Application {
     /// hot-remove kernel, so the simulation retains the client until the
     /// next world replacement; the ledger drops the seat and records the
     /// retirement step (`guest seat retirement` in `retirePreviousWorld`).
-    pub fn drop_local_seat(&mut self, seat_index: usize) -> Result<crate::local_seat_change::LocalSeatIdentity, String> {
+    pub fn drop_local_seat(
+        &mut self,
+        seat_index: usize,
+    ) -> Result<crate::local_seat_change::LocalSeatIdentity, String> {
         if self.closed {
             return Err("Local player changes require an active world".to_string());
         }
@@ -1588,7 +1642,11 @@ impl Application {
     /// (`capture retirement` + `nextCapture.activate`) follow the
     /// `retirePreviousWorld` / `publishWorld` order over the live
     /// owner state machines.
-    pub fn change_level(&mut self, map: &str, spawn_point: &str) -> Result<ChangeLevelOutcome, String> {
+    pub fn change_level(
+        &mut self,
+        map: &str,
+        spawn_point: &str,
+    ) -> Result<ChangeLevelOutcome, String> {
         if self.closed {
             return Err("World travel requires an idle open application".to_string());
         }
@@ -1598,93 +1656,59 @@ impl Application {
         if !self.world_operation.is_idle() {
             return Err("Another world operation is in progress".to_string());
         }
-        // Stage the capture (`stageCapture`): drain the old owner
-        // before the commit; the next owner is armed on publish.
+        // Validate the target map and stage the next simulation BEFORE retiring
+        // outgoing owners so a bad map or staging error preserves the live world.
+        let normalized = crate::app_options::map_resource_path(map)?;
+        let kind = runtime_for_options(&self.options).kind;
+        let route = if matches!(
+            kind,
+            SourceRuntimeKind::Q2
+                | SourceRuntimeKind::Q2NativeClassic
+                | SourceRuntimeKind::Q2NativeRerelease
+        ) && (self.options.network.is_offline()
+            && matches!(
+                self.options.mode,
+                crate::app_options::GameMode::Singleplayer | crate::app_options::GameMode::Coop
+            )) {
+            ChangeLevelRoute::NativeTravel
+        } else {
+            ChangeLevelRoute::ReplaceWorld
+        };
+        let next_root =
+            crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
+        let next_capture = CaptureOwner::new(next_root);
+        self.world_operation = WorldOperation::Traveling;
+        let mut next_options = self.options.clone();
+        next_options.map = normalized.clone();
+        let next = match simulation_for_options(&next_options) {
+            Ok(sim) => sim,
+            Err(error) => {
+                self.world_operation = WorldOperation::Idle;
+                return Err(error);
+            }
+        };
+        // Stage succeeded — now retire outgoing owners and swap atomically.
         let _ = self.capture_before_world_change();
-        let next_root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
-        let mut next_capture = CaptureOwner::new(next_root);
-        // Retire the outgoing world owners in TS order so the
-        // retirement ledger records every step before the swap.
         let ranked = self.close_rankings(false);
         self.retire_step("ranking retirement", ranked);
         let captured = self.capture_close();
         self.retire_step("capture retirement", captured);
         let _carried_bots = self.migrate_bots();
-        let _ = &mut next_capture;
-        let normalized = crate::app_options::map_resource_path(map)?;
-        let kind = runtime_for_options(&self.options).kind;
-        let route = if matches!(
-            kind,
-            SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
-        ) && (self.options.network.is_offline()
-                && matches!(
-                    self.options.mode,
-                    crate::app_options::GameMode::Singleplayer | crate::app_options::GameMode::Coop
-                ))
-        {
-            ChangeLevelRoute::NativeTravel
-        } else {
-            ChangeLevelRoute::ReplaceWorld
-        };
-        self.world_operation = WorldOperation::Traveling;
-        // World replacement transaction (`WorldReplacement` rollback in
-        // `src/app/bootstrap/world-replacement.ts`): the staged simulation
-        // is owned by the transaction until commit; on a staging failure
-        // the transaction rolls back in reverse acquisition order,
-        // collecting close failures as an aggregate.
-        let mut tx = crate::scores::WorldReplacement::new(
-            Box::new(|| Ok(())) as crate::scores::WorldCloser,
-            None,
-        );
-        let result = (|| -> Result<ChangeLevelOutcome, String> {
-            let mut next_options = self.options.clone();
-            next_options.map = normalized.clone();
-            let next = simulation_for_options(&next_options)?;
-            // Stage the new simulation in the transaction; commit hands
-            // it to the application. On a later staging failure the
-            // rollback closes the staged simulation.
-            let next_clone: Option<SharedSimulation> = None;
-            let _ = &next_clone;
-            tx.simulation = None;
-            self.options = next_options;
-            self.simulation = Some(next);
-            self.world_generation += 1;
-            Ok(ChangeLevelOutcome {
-                map: normalized,
-                route,
-                spawn_point: spawn_point.to_string(),
-                world_generation: self.world_generation,
-            })
-        })();
-        // Commit the transaction on success; on failure roll back any
-        // staged resources (here the staged simulation slot, if one was
-        // installed before the failure).
-        if let Some(cause) = result.as_ref().err() {
-            let cause = cause.clone();
-            match tx.rollback(&cause, None) {
-                Err(crate::scores::WorldRollbackError::Original(original)) => {
-                    self.world_operation = WorldOperation::Idle;
-                    return Err(original);
-                }
-                Err(crate::scores::WorldRollbackError::Aggregate { errors, message }) => {
-                    self.world_operation = WorldOperation::Idle;
-                    // Preserve the original failure first, aggregating
-                    // any rollback close failures behind it.
-                    return Err(format!("{message}: {}", errors.join("; ")));
-                }
-                Ok(()) => {}
-            }
-        } else {
-            tx.committed = true;
+        if let Some(mut old_sim) = self.simulation.take() {
+            let _ = old_sim.close();
         }
+        self.options = next_options;
+        self.simulation = Some(next);
+        self.world_generation += 1;
         self.world_operation = WorldOperation::Idle;
-        // Publish the committed world (`publishWorld`): arm the
-        // staged capture for the new world (owned ownership leg).
-        if result.is_ok() {
-            self.capture = next_capture;
-            let _ = self.capture_activate();
-        }
-        result
+        self.capture = next_capture;
+        let _ = self.capture_activate();
+        Ok(ChangeLevelOutcome {
+            map: normalized,
+            route,
+            spawn_point: spawn_point.to_string(),
+            world_generation: self.world_generation,
+        })
     }
 
     /// Resolve a save name to a write path: bare names land under the save
@@ -1762,7 +1786,11 @@ impl Application {
     /// network games and restores outside an idle open application fail
     /// with the TS messages. The restore reads a world-resume record
     /// written by `save_game` and rebuilds the world over its map/seats.
-    pub fn load_game(&mut self, path: &str, source_product: Option<&str>) -> Result<LoadGameOutcome, String> {
+    pub fn load_game(
+        &mut self,
+        path: &str,
+        source_product: Option<&str>,
+    ) -> Result<LoadGameOutcome, String> {
         if self.options.network.is_server() {
             return Err("Save/load unavailable while hosting a network game.".to_string());
         }
@@ -1810,10 +1838,12 @@ impl Application {
             self.local_seats = seats
                 .into_iter()
                 .enumerate()
-                .map(|(position, seat_index)| crate::local_seat_change::LocalSeatIdentity {
-                    client_index: position,
-                    seat_index,
-                })
+                .map(
+                    |(position, seat_index)| crate::local_seat_change::LocalSeatIdentity {
+                        client_index: position,
+                        seat_index,
+                    },
+                )
                 .collect();
             if self.local_seats.is_empty() {
                 self.local_seats = vec![crate::local_seat_change::LocalSeatIdentity {
@@ -1991,7 +2021,8 @@ impl GraphicalApplication {
         for (index, presentation) in presentations.iter_mut().enumerate() {
             presentation.publish_layout(index as i64, seat_count)?;
         }
-        let capture_root = crate::app_capture::application_capture_root(options.user_content_root.as_deref());
+        let capture_root =
+            crate::app_capture::application_capture_root(options.user_content_root.as_deref());
         Ok(Self {
             options,
             window: Some(window),
@@ -2069,7 +2100,7 @@ impl GraphicalApplication {
     /// (`presentations.forEach(publishLayout)` after a seat join/drop
     /// in `application.ts`).
     pub fn publish_layouts(&mut self, count: i64) -> Result<(), String> {
-        if count < 1 || count > 4 || count as usize != self.presentations.len() {
+        if !(1..=4).contains(&count) || count as usize != self.presentations.len() {
             return Err("Invalid local seat layout".to_string());
         }
         for (index, presentation) in self.presentations.iter_mut().enumerate() {
@@ -2296,7 +2327,8 @@ impl GraphicalApplication {
     /// (`nextCapture.activate` in `publishWorld`).
     pub fn stage_capture(&mut self) -> CaptureOwner {
         let _ = self.capture_before_world_change();
-        let root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
+        let root =
+            crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
         CaptureOwner::new(root)
     }
 
@@ -2459,22 +2491,23 @@ impl GraphicalApplication {
         let mut next_capture = self.stage_capture();
         // Stage the new batch before touching the live one so a staging
         // failure leaves the live seats untouched.
-        let mut staged: Vec<crate::app_presentation_host::WorldSeatPresentationHost> = Vec::new();
-        let stage_result = (|| -> Result<Vec<crate::app_presentation_host::WorldSeatPresentationHost>, String> {
-            let mut built = Vec::new();
-            for index in 0..new_seat_count {
-                built.push(
-                    crate::app_presentation_host::WorldSeatPresentationHost::open(
-                        index as usize,
-                        new_seat_count,
-                    )?,
-                );
-            }
-            for (index, presentation) in built.iter_mut().enumerate() {
-                presentation.publish_layout(index as i64, new_seat_count)?;
-            }
-            Ok(built)
-        })();
+        let staged: Vec<crate::app_presentation_host::WorldSeatPresentationHost> = Vec::new();
+        let stage_result =
+            (|| -> Result<Vec<crate::app_presentation_host::WorldSeatPresentationHost>, String> {
+                let mut built = Vec::new();
+                for index in 0..new_seat_count {
+                    built.push(
+                        crate::app_presentation_host::WorldSeatPresentationHost::open(
+                            index as usize,
+                            new_seat_count,
+                        )?,
+                    );
+                }
+                for (index, presentation) in built.iter_mut().enumerate() {
+                    presentation.publish_layout(index as i64, new_seat_count)?;
+                }
+                Ok(built)
+            })();
         let _ = &mut next_capture;
         match stage_result {
             Ok(built) => {
@@ -2532,7 +2565,10 @@ impl GraphicalApplication {
     /// Current window slice when open (for the startup loop's
     /// `quit_requested` check).
     pub fn window_quit_requested(&self) -> bool {
-        self.window.as_ref().map(|slice| slice.quit_requested()).unwrap_or(false)
+        self.window
+            .as_ref()
+            .map(|slice| slice.quit_requested())
+            .unwrap_or(false)
     }
 }
 
@@ -2632,7 +2668,7 @@ impl StartupPlan {
         let q3_map_launch = options.q3_map_launch.clone();
         let q3_product = options.q3_product.clone();
         let authored_campaign_start = options.authored_campaign_start;
-        let explicit_rules = options.explicit_rules.clone();
+        let explicit_rules = options.explicit_rules;
         let team_arena_skirmish = options.team_arena_skirmish.clone();
         let remote_content = options.remote_content.clone();
         let user_content_root = options.user_content_root.clone();
@@ -2782,8 +2818,10 @@ impl Bootstrap {
                 Ok(StartupPlan::from_options(options))
             }
             ApplicationCommand::ListContent { corpus_root } => {
-                let mut options = ApplicationOptions::default();
-                options.corpus_root = corpus_root.clone();
+                let options = ApplicationOptions {
+                    corpus_root: corpus_root.clone(),
+                    ..ApplicationOptions::default()
+                };
                 Ok(StartupPlan::from_options(options))
             }
             ApplicationCommand::Help => Err("Show help".to_string()),
@@ -2836,17 +2874,44 @@ pub fn dispatch_command(command: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Component receiver (default echo/ack consumer).
-// Port of the minimal `UnifiedComponentConsumers` loop in
-// `src/app/bootstrap/network/unified-component-consumer.ts` (`update`
-// admission checks) as implemented by the Rust `UnifiedComponentUpdate`
-// reader in `quake-persistence/src/unified_components.rs`. The receiver
-// validates reliable revisions and per-source command/configstring history
-// exactly like TS `update`, then echoes an acknowledgement
-// (`ComponentAcknowledgement`) for the admitted revision. QVM scene
-// execution (`accept` frames, scene/context/files bindings) stays
-// host-bound: there is no `UnifiedComponentFrames` type in Rust yet, so
-// no frame acceptance is claimed here.
+// Component consumer (live unified-component receive loop).
+// Port of `UnifiedComponentConsumers` in
+// `src/app/bootstrap/network/unified-component-consumer.ts` over the Rust
+// `UnifiedComponentUpdate` / `UnifiedComponentFrames` wire types in
+// `quake-persistence/src/unified_components.rs` /
+// `unified_frame_values.rs`. `ComponentReceiver` is the registered default
+// consumer on every `Application`: `received_update` admits reliable
+// revisions (consecutive revision, admitted-identity stability, reliable
+// command/configstring history, replicated-owner retirement) and `accept`
+// admits volatile frames against the admitted revision. When
+// `UnifiedComponentConsumerOptions` are supplied, new admissions must
+// match a locally qualified presentation and carry an original gamestate,
+// like TS; the default receiver has no content layer (echo mode) and
+// skips qualification. New admissions derive their `files()` binding
+// descriptor (the writable store root plus the `borrowModFileMounts`
+// plan) from the options `files_root` when one is set. An attached
+// [`ComponentContentScope`] ports the installed-content resolution
+// behind `LoadedApplicationContent::forContent` (`for_content`): the
+// borrowed plan is derived over the resolved installed content and the
+// borrowed [`MountedContent`] is opened into the entry (retire drops
+// it, an update failure drops created ones, `close` drops all), like
+// TS `entry.borrowed` / `entry.mounts.close()`. Without a scope the
+// plan is derived over no installed content (the TS
+// `installed === undefined` branch) and no mounts are opened;
+// `borrowed` is true either way, like TS `borrowWithLooseMount`
+// returning a fresh borrowed scope. The viewer legs are parameterized:
+// `context_for` / `client_command_for` take the viewer like TS
+// `source.context(viewer)` / `clientCommand(viewer, args)` and `context`
+// / `client_command` are their stored-viewer forms;
+// `assert_current_for` ports the per-entry `source.assertCurrent()`
+// leg. QVM guest execution (`source.context`/`files`/`clientCommand`
+// guest bodies) stays host-bound. Replicated-owner admission executes
+// against [`ComponentMediaState`] (`events.admitReplicatedOwner` on
+// each admitted source, `events.retireReplicatedOwner` only for an
+// activation replacement, like TS `retire(entry, activation = true)`):
+// retired events are surfaced in `media_events`, alongside the
+// retirement intents the host still reconciles, and the component
+// commands stay recorded for the host-bound command sink.
 // ---------------------------------------------------------------------------
 
 /// Echo of an admitted component revision (the ack the publisher waits for).
@@ -2860,24 +2925,619 @@ pub struct ComponentAcknowledgement {
     pub native_providers: Vec<String>,
 }
 
-struct ComponentSourceState {
+/// Locally qualified remote-component presentation
+/// (`PreparedMod.presentation` in TS): the runtime/ABI/source triple a
+/// remote activation must match. Guest declaration bodies stay host-bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QualifiedComponentPresentation {
+    /// Admitted mod identity.
+    pub identity: ModIdentity,
+    /// ABI profile (`declaration.gameplay.abiProfile`).
+    pub abi: String,
+    /// Runtime (`declaration.runtime`).
+    pub runtime: String,
+    /// Source provider (`presentation.source.id`).
+    pub source_provider: String,
+}
+
+/// `UnifiedComponentConsumerOptions` in
+/// `src/app/bootstrap/network/unified-component-consumer.ts` (data half):
+/// the qualified presentation list, the current viewer and the
+/// `ModUserFiles` root. The TS `content`/`events` objects are ports in
+/// this file (an attached [`ComponentContentScope`] resolves the
+/// installed content and [`ComponentMediaState`] executes the
+/// replicated-owner admission); the `files` object and the
+/// `assertCurrent`/`command` closures stay with the host, and the
+/// component-command sink records intents for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnifiedComponentConsumerOptions {
+    /// Locally qualified presentations new admissions must match.
+    pub qualified: Vec<QualifiedComponentPresentation>,
+    /// Current viewer (`options.viewer()` in TS).
+    pub viewer: Option<quake_persistence::save_image::SavedActorId>,
+    /// `ModUserFiles` root (`options.files` in TS, data half): per-entry
+    /// `files()` bindings derive from it via
+    /// `quake_world::session_mods::ModUserFiles::for_selection`. `None`
+    /// leaves entries without a files binding.
+    pub files_root: Option<String>,
+}
+
+/// Per-entry files binding (`source.files()` in TS): the writable
+/// user-file store root plus the derived `borrowModFileMounts` plan.
+/// When a [`ComponentContentScope`] is attached, the borrowed
+/// `MountedContent` is opened by the receiver from the plan and held
+/// per entry; without one it stays host-bound (the host reads the
+/// plan descriptor); see the section header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentFilesBinding {
+    /// Writable user-file store root (`writable.root` in TS).
+    pub store_root: String,
+    /// Borrowed mount plan id (`borrowModFileMounts` plan).
+    pub plan_id: String,
+    /// Borrowed loose-mount identity id.
+    pub mount_identity_id: String,
+    /// Whether the borrowed mounts differ from installed content
+    /// (`borrowed` in TS): `borrowWithLooseMount` always scopes, so
+    /// this is true whether the installed content resolves or the
+    /// plan is the TS `installed === undefined` branch.
+    pub borrowed: bool,
+}
+
+/// Derive one entry's `borrowModFileMounts` plan
+/// (`files.for(selection)` + `borrowModFileMounts(selection, content,
+/// installed, writable)` in TS). `None` when the selection cannot
+/// resolve a store (TS `for()`/`borrowModFileMounts` never fail; an
+/// invalid selection already fails the qualified-presentation gate).
+/// `installed` is the resolved for-content plan when a
+/// [`ComponentContentScope`] is attached, else `None`.
+fn component_file_mount_plan(
+    files_root: &str,
+    identity: &ModIdentity,
+    installed: Option<&ResolvedMountPlan>,
+) -> Option<quake_world::session_mods::ModFileMountPlan> {
+    let mut files = quake_world::session_mods::ModUserFiles::new(files_root.to_string());
+    let store = files.for_selection(&identity.selection).ok()?;
+    Some(quake_world::session_mods::borrow_mod_file_mounts(
+        &identity.selection,
+        &identity.source_content,
+        installed,
+        &store,
+    ))
+}
+
+/// The `files()` binding descriptor for one entry from its derived
+/// plan.
+fn component_files_binding(
+    plan: &quake_world::session_mods::ModFileMountPlan,
+) -> ComponentFilesBinding {
+    ComponentFilesBinding {
+        store_root: plan.mount.root_path.clone(),
+        plan_id: plan.plan_id.clone(),
+        mount_identity_id: plan.mount.identity.id.clone(),
+        borrowed: true,
+    }
+}
+
+/// `ArchiveFormat` over a catalog/mount format name (`"pak"` /
+/// `"pk3"` / `"kpf"` / `"zip"`, as produced by the catalog and read by
+/// `mount_gate`).
+fn archive_format_of(format: &str) -> Result<ArchiveFormat, String> {
+    match format.to_ascii_lowercase().as_str() {
+        "pak" => Ok(ArchiveFormat::Pak),
+        "pk3" => Ok(ArchiveFormat::Pk3),
+        "kpf" => Ok(ArchiveFormat::Kpf),
+        "zip" => Ok(ArchiveFormat::Zip),
+        other => Err(format!("Unknown archive format {other}")),
+    }
+}
+
+/// Mount format name for one [`ArchiveFormat`].
+fn archive_format_name(format: &ArchiveFormat) -> &'static str {
+    match format {
+        ArchiveFormat::Pak => "pak",
+        ArchiveFormat::Pk3 => "pk3",
+        ArchiveFormat::Kpf => "kpf",
+        ArchiveFormat::Zip => "zip",
+    }
+}
+
+/// One mount-gate mount as a contracts content mount (the
+/// installed-content direction of `borrowModFileMounts`).
+fn content_mount_of(mount: &Mount) -> Result<ContentMount, String> {
+    match &mount.kind {
+        MountKind::Archive {
+            archive_path,
+            archive_digest,
+            format,
+        } => Ok(ContentMount::Archive(ArchiveMount {
+            identity: mount.identity.clone(),
+            format: archive_format_of(format)?,
+            archive_path: archive_path.clone(),
+            archive_digest: archive_digest.clone(),
+        })),
+        MountKind::Loose { root_path } => Ok(ContentMount::Loose(LooseMount {
+            identity: mount.identity.clone(),
+            root_path: root_path.clone(),
+        })),
+    }
+}
+
+/// One contracts content mount as a mount-gate mount. `user` marks the
+/// scoped overlay (the borrowed loose mount in `borrowModFileMounts`).
+fn mount_of(content_mount: &ContentMount, user: bool) -> Mount {
+    match content_mount {
+        ContentMount::Archive(mount) => Mount {
+            identity: mount.identity.clone(),
+            kind: MountKind::Archive {
+                archive_path: mount.archive_path.clone(),
+                archive_digest: mount.archive_digest.clone(),
+                format: archive_format_name(&mount.format).to_string(),
+            },
+            user,
+        },
+        ContentMount::Loose(mount) => Mount {
+            identity: mount.identity.clone(),
+            kind: MountKind::Loose {
+                root_path: mount.root_path.clone(),
+            },
+            user,
+        },
+    }
+}
+
+/// One archive member set read from disk (`QvmGrappleHost::open_plan`
+/// in `app_qvm_grapple_selection.rs`): digest-checked members for the
+/// `SourceInput` behind one archive mount.
+fn archive_source_input(
+    mount_index: usize,
+    archive_path: &str,
+    archive_digest: &str,
+    format: &str,
+) -> Result<SourceInput, String> {
+    use quake_content::archive_open::open_archive_file;
+    let bytes = std::fs::read(archive_path).map_err(|error| error.to_string())?;
+    if quake_content::mount_gate::digest_bytes(&bytes) != archive_digest {
+        return Err(format!(
+            "Archive bytes changed before mount: {archive_path}"
+        ));
+    }
+    let mut archive = open_archive_file(archive_path, Some(format)).map_err(|error| {
+        format!(
+            "Open archive {archive_path}: {}:{}: {}",
+            error.source, error.offset, error.message
+        )
+    })?;
+    let mut members = Vec::new();
+    for entry in archive.entries() {
+        if entry.is_directory {
+            continue;
+        }
+        let bytes = archive.read_entry(entry.ordinal).map_err(|error| {
+            format!(
+                "Read archive entry {}: {}:{}: {}",
+                entry.path, error.source, error.offset, error.message
+            )
+        })?;
+        members.push((entry.path.clone(), bytes));
+    }
+    archive.close();
+    Ok(SourceInput::Archive {
+        mount_index,
+        members,
+    })
+}
+
+/// Sources for one plan (`MountKind` dispatch, as the grapple host).
+fn source_inputs_for(plan: &MountPlan) -> Result<Vec<SourceInput>, String> {
+    let mut inputs = Vec::new();
+    for (mount_index, mount) in plan.mounts.iter().enumerate() {
+        match &mount.kind {
+            MountKind::Archive {
+                archive_path,
+                archive_digest,
+                format,
+            } => inputs.push(archive_source_input(
+                mount_index,
+                archive_path,
+                archive_digest,
+                format,
+            )?),
+            MountKind::Loose { .. } => inputs.push(SourceInput::Loose { mount_index }),
+        }
+    }
+    Ok(inputs)
+}
+
+/// Open one catalog plan (`openMountPlan` in `content.ts`).
+fn open_catalog_mounts(plan: MountPlan, options: MountOptions) -> Result<MountedContent, String> {
+    let inputs = source_inputs_for(&plan)?;
+    MountedContent::open_plan(plan, inputs, options)
+}
+
+/// Open the borrowed mounts for one entry (`borrowModFileMounts` in
+/// TS): the user store fronts the installed mounts, and the headless
+/// open duplicates member bytes like the sibling catalog opens. The
+/// front loose mount carries the scoped-overlay flag.
+fn open_borrowed_file_mounts(
+    plan: &quake_world::session_mods::ModFileMountPlan,
+) -> Result<MountedContent, String> {
+    let mounts = plan
+        .mounts
+        .iter()
+        .enumerate()
+        .map(|(index, content_mount)| mount_of(content_mount, index == 0))
+        .collect::<Vec<_>>();
+    let gate_plan = MountPlan {
+        id: plan.plan_id.clone(),
+        mounts,
+        default_order: plan.default_order.clone(),
+        prefix_orders: plan
+            .prefix_orders
+            .iter()
+            .map(|order| PrefixOrder {
+                prefix: order.prefix.clone(),
+                mounts: order.mounts.clone(),
+            })
+            .collect(),
+    };
+    open_catalog_mounts(gate_plan, MountOptions::default())
+}
+
+/// Installed content scope (`LoadedApplicationContent.forContent` in
+/// `content.ts`): resolves per-content installed mounts over the sync
+/// catalog behind a provider mount plan, caches them per content, and
+/// holds the opened mounts until [`close`](Self::close). A mount
+/// failure fails the admission like TS rather than caching the miss
+/// (TS `cacheEvictingRejection`). The borrow variant
+/// (`mounts.borrowMountPlan ?? openMountPlan`) is an owned open here,
+/// the headless shape the sibling catalog opens already use.
+pub struct ComponentContentScope {
+    catalog: Option<quake_content::catalog_index::SyncInstalledCatalog>,
+    map_entities_content: Option<String>,
+    match_content: Option<String>,
+    pure_archives: Vec<String>,
+    q3_demo: bool,
+    scoped: HashMap<String, ResolvedMountPlan>,
+    opened: HashMap<String, MountedContent>,
+    closed: bool,
+}
+
+impl ComponentContentScope {
+    /// Open a scope over the installed catalog.
+    pub fn from_catalog(catalog: quake_content::catalog_index::SyncInstalledCatalog) -> Self {
+        Self {
+            catalog: Some(catalog),
+            map_entities_content: None,
+            match_content: None,
+            pure_archives: Vec::new(),
+            q3_demo: false,
+            scoped: HashMap::new(),
+            opened: HashMap::new(),
+            closed: false,
+        }
+    }
+
+    /// The recipe map-entities/match content pair (`this.recipe.map` /
+    /// `this.recipe.match` in TS): the match mounts merge when the
+    /// requested content is the map entities content and the match
+    /// content differs.
+    pub fn with_match_rule(mut self, map_entities_content: &str, match_content: &str) -> Self {
+        self.map_entities_content = Some(map_entities_content.to_string());
+        self.match_content = Some(match_content.to_string());
+        self
+    }
+
+    /// Server-approved archives (`pure` in `LoadedApplicationContent`
+    /// in TS). Empty imposes no restriction.
+    pub fn with_pure_archives(mut self, pure_archives: Vec<String>) -> Self {
+        self.pure_archives = pure_archives;
+        self
+    }
+
+    /// Q3 demo restriction (`q3Product` demo restriction in TS):
+    /// opens the plans with `{ q3Restriction: "demo" }`.
+    pub fn with_q3_demo(mut self, q3_demo: bool) -> Self {
+        self.q3_demo = q3_demo;
+        self
+    }
+
+    /// Whether the scope is closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Scoped opens held (`openedMounts()` over scoped entries).
+    pub fn opened_count(&self) -> usize {
+        if self.closed {
+            0
+        } else {
+            self.opened.len()
+        }
+    }
+
+    /// Scoped cache keys held (`scoped` in TS).
+    pub fn scoped_count(&self) -> usize {
+        self.scoped.len()
+    }
+
+    /// `close()` in TS: idempotent; the held opened mounts close
+    /// immediately on drop.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.opened.clear();
+        self.scoped.clear();
+    }
+
+    /// `forContent` in `content.ts`: the installed plan for one
+    /// content, opening the underlying mounts on first use. The
+    /// returned plan is the borrow input for `borrowModFileMounts`;
+    /// the opened mounts are held by this scope (TS `opened`).
+    pub fn for_content(&mut self, content: &str) -> Result<ResolvedMountPlan, String> {
+        if self.closed {
+            return Err("Application content is closed".to_string());
+        }
+        if let Some(plan) = self.scoped.get(content) {
+            return Ok(plan.clone());
+        }
+        let catalog = self
+            .catalog
+            .as_ref()
+            .ok_or_else(|| "Application content has no installed catalog".to_string())?;
+        let mut all = catalog.mounts_for(content)?;
+        if self.map_entities_content.as_deref() == Some(content) {
+            if let Some(match_id) = self.match_content.clone() {
+                if match_id != content {
+                    let rules = catalog.mounts_for(&match_id)?;
+                    all.extend(rules);
+                }
+            }
+        }
+        let mounts = crate::app_hosts_a::dedupe_mounts(all);
+        let filtered =
+            crate::app_hosts_a::validate_pure_archives(content, &mounts, &self.pure_archives)?;
+        let (plan, mut options) =
+            crate::app_hosts_a::provider_mount_plan(content, mounts.clone(), self.q3_demo);
+        options.pure_archives = filtered;
+        let opened = open_catalog_mounts(plan.clone(), options)?;
+        if self.closed {
+            return Err("Application content closed during mount".to_string());
+        }
+        let mut contracts_mounts = Vec::new();
+        for mount in &mounts {
+            contracts_mounts.push(content_mount_of(mount)?);
+        }
+        let contracts = ResolvedMountPlan {
+            id: plan.id.clone(),
+            mounts: contracts_mounts,
+            default_order: plan.default_order.clone(),
+            prefix_orders: plan
+                .prefix_orders
+                .iter()
+                .map(|order| PrefixMountOrder {
+                    prefix: order.prefix.clone(),
+                    mounts: order.mounts.clone(),
+                })
+                .collect(),
+        };
+        self.scoped.insert(content.to_string(), contracts.clone());
+        self.opened.insert(content.to_string(), opened);
+        Ok(contracts)
+    }
+}
+
+/// Retirement intent for one dropped or replaced entry
+/// (`retire(entry, activation)` in TS): `activation` is true only when
+/// the provider persists with a new owner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentRetirement {
+    /// Source provider.
+    pub provider: String,
+    /// Retired owner token.
+    pub owner: quake_persistence::unified_frame_values::PresentationOwner,
+    /// Whether the retirement replaces a live activation.
+    pub activation: bool,
+}
+
+/// Component-command intent (`options.command(owner, generation, args)`
+/// in TS), recorded for the host-bound command sink.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentComponentCommand {
+    /// Source provider.
+    pub provider: String,
+    /// Command owner token.
+    pub owner: quake_persistence::unified_frame_values::PresentationOwner,
+    /// Source generation at command time.
+    pub generation: i64,
+    /// Command arguments.
+    pub arguments: Vec<String>,
+}
+
+/// One admitted source (`Entry` in TS): the latest reliable metadata, the
+/// retained configstring/command history, the latest frame and the
+/// derived files binding (`mounts`/`writable` in TS, see
+/// [`ComponentFilesBinding`]).
+#[derive(Clone, Debug)]
+struct ComponentConsumerEntry {
+    source: quake_persistence::unified_components::UnifiedComponentSource,
+    game_state: Option<quake_persistence::presentation_game_state::SourceGameStateRecord>,
+    commands: Vec<quake_persistence::unified_components::ComponentCommand>,
     command_sequence: i64,
-    game_state_revision: i64,
+    frame: Option<quake_persistence::unified_frame_values::UnifiedComponentFrame>,
+    frame_game_state: Option<quake_persistence::presentation_game_state::SourceGameStateRecord>,
+    baseline: Option<quake_persistence::unified_frame_values::UnifiedComponentScene>,
+    files: Option<ComponentFilesBinding>,
+}
+
+/// `samePresentationOwner` over the persistence wire owner.
+fn same_presentation_owner(
+    left: &quake_persistence::unified_frame_values::PresentationOwner,
+    right: &quake_persistence::unified_frame_values::PresentationOwner,
+) -> bool {
+    left.provider == right.provider && left.generation == right.generation
+}
+
+/// Persistence wire owner as the contracts owner
+/// (`ComponentMediaState` admission in TS `PresentationOwner` terms).
+fn contracts_owner(
+    owner: &quake_persistence::unified_frame_values::PresentationOwner,
+) -> quake_contracts::presentation::PresentationOwner {
+    quake_contracts::presentation::PresentationOwner {
+        provider: owner.provider.clone(),
+        generation: owner.generation,
+    }
+}
+
+/// Composed scene context (`QvmSceneContext` in TS): the frame scene
+/// composed with the retained configstring/commands/bindings, plus the
+/// retained baseline scene (`baseline ??= scene` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentSceneContext {
+    /// Scene revision.
+    pub revision: i64,
+    /// Scene snapshot (server time, flags, area mask, entities).
+    pub snapshot: quake_persistence::unified_frame_values::UnifiedComponentSceneSnapshot,
+    /// Retain configstring revision (`gameStateRevision` in TS).
+    pub game_state_revision: i64,
+    /// Actor bindings (`actors` in TS).
+    pub actors: Vec<quake_persistence::unified_frame_values::UnifiedComponentBinding>,
+    /// Retained reliable commands (`commands` in TS, capped at 64).
+    pub commands: Vec<quake_persistence::unified_components::ComponentCommand>,
+    /// Retained baseline scene (`baseline` in TS): the first scene of
+    /// the current activation.
+    pub baseline: Option<quake_persistence::unified_frame_values::UnifiedComponentScene>,
+}
+
+/// Consumer context (`source.context(viewer)` in TS): the viewer-gated
+/// frame snapshot plus the composed scene when one is live.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentConsumerContext {
+    /// Viewer client number.
+    pub client_number: i64,
+    /// Configstring record at frame time.
+    pub game_state: Option<quake_persistence::presentation_game_state::SourceGameStateRecord>,
+    /// Configstring revision at frame time.
+    pub game_state_revision: i64,
+    /// Snapshot server time.
+    pub server_time: i64,
+    /// QVM player-state record bytes.
+    pub player_state: Vec<u8>,
+    /// Whether the weapon was presented.
+    pub weapon_presented: bool,
+    /// Composed scene when the runtime is `qvm-scene`.
+    pub scene: Option<ComponentSceneContext>,
 }
 
 /// Default unified-component receiver registered on every `Application`.
-/// Mirrors `UnifiedComponentConsumers` admission errors verbatim so a
-/// remote host fails the same way in Rust as in TS.
+/// Ports `UnifiedComponentConsumers` in TS: `received_update` admits
+/// reliable revisions and `accept` admits volatile frames. Mirrors TS
+/// admission errors verbatim so a remote host fails the same way in Rust
+/// as in TS.
 pub struct ComponentReceiver {
     revision: i64,
-    sources: Vec<(String, ComponentSourceState)>,
+    entries: Vec<ComponentConsumerEntry>,
+    retired: Vec<ComponentRetirement>,
+    sent_commands: Vec<SentComponentCommand>,
+    options: Option<UnifiedComponentConsumerOptions>,
+    viewer: Option<quake_persistence::save_image::SavedActorId>,
     closed: bool,
+    content_scope: Option<ComponentContentScope>,
+    borrowed_mounts: HashMap<String, MountedContent>,
+    media: ComponentMediaState,
+    media_events: Vec<MediaEvent>,
 }
 
 impl ComponentReceiver {
     /// Register the default (echo/ack) receiver.
     pub fn register_default() -> Self {
-        Self { revision: 0, sources: Vec::new(), closed: false }
+        Self {
+            revision: 0,
+            entries: Vec::new(),
+            retired: Vec::new(),
+            sent_commands: Vec::new(),
+            options: None,
+            viewer: None,
+            closed: false,
+            content_scope: None,
+            borrowed_mounts: HashMap::new(),
+            media: ComponentMediaState::new(),
+            media_events: Vec::new(),
+        }
+    }
+
+    /// Register a consumer over `options` (`UnifiedComponentConsumers`
+    /// with `UnifiedComponentConsumerOptions` in TS).
+    pub fn with_options(options: UnifiedComponentConsumerOptions) -> Self {
+        let viewer = options.viewer.clone();
+        Self {
+            revision: 0,
+            entries: Vec::new(),
+            retired: Vec::new(),
+            sent_commands: Vec::new(),
+            options: Some(options),
+            viewer,
+            closed: false,
+            content_scope: None,
+            borrowed_mounts: HashMap::new(),
+            media: ComponentMediaState::new(),
+            media_events: Vec::new(),
+        }
+    }
+
+    /// Attach the installed-content scope (`options.content` in TS):
+    /// new admissions resolve their installed content through
+    /// [`ComponentContentScope::for_content`] and open the borrowed
+    /// mounts per entry.
+    pub fn attach_content_scope(&mut self, scope: ComponentContentScope) {
+        self.content_scope = Some(scope);
+    }
+
+    /// Attached installed-content scope, when one is set.
+    pub fn content_scope(&self) -> Option<&ComponentContentScope> {
+        self.content_scope.as_ref()
+    }
+
+    /// Attached installed-content scope mutably, when one is set.
+    pub fn content_scope_mut(&mut self) -> Option<&mut ComponentContentScope> {
+        self.content_scope.as_mut()
+    }
+
+    /// Borrowed mounts held open per provider (`entry.mounts` in TS).
+    pub fn borrowed_mount(&self, provider: &str) -> Option<&MountedContent> {
+        self.borrowed_mounts.get(provider)
+    }
+
+    /// Number of borrowed mounts held open.
+    pub fn borrowed_mount_count(&self) -> usize {
+        self.borrowed_mounts.len()
+    }
+
+    /// Replicated-owner media state (`options.events` in TS).
+    pub fn media_state(&self) -> &ComponentMediaState {
+        &self.media
+    }
+
+    /// Replicated-owner media state mutably (`options.events` in TS).
+    pub fn media_state_mut(&mut self) -> &mut ComponentMediaState {
+        &mut self.media
+    }
+
+    /// Retired media events executed since open (`retireOwner` events
+    /// in TS, surfaced instead of admitted to the presentation ring).
+    pub fn media_events(&self) -> &[MediaEvent] {
+        &self.media_events
+    }
+
+    /// Drain the executed retired media events.
+    pub fn take_media_events(&mut self) -> Vec<MediaEvent> {
+        std::mem::take(&mut self.media_events)
+    }
+
+    /// Current viewer (`options.viewer()` in TS).
+    pub fn set_viewer(&mut self, viewer: Option<quake_persistence::save_image::SavedActorId>) {
+        self.viewer = viewer;
     }
 
     fn current(&self) -> Result<(), String> {
@@ -2893,22 +3553,71 @@ impl ComponentReceiver {
     }
 
     pub fn source_providers(&self) -> Vec<String> {
-        self.sources.iter().map(|(provider, _)| provider.clone()).collect()
+        self.entries
+            .iter()
+            .map(|entry| entry.source.owner.provider.clone())
+            .collect()
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed
     }
 
+    /// Retirement intents since open, in order (`retire` in TS; the
+    /// `ComponentMediaState` execution for activation replacements
+    /// runs alongside, see `media_events`).
+    pub fn retired_owners(&self) -> &[ComponentRetirement] {
+        &self.retired
+    }
+
+    /// Recorded component-command intents (`options.command` in TS).
+    pub fn sent_commands(&self) -> &[SentComponentCommand] {
+        &self.sent_commands
+    }
+
+    /// Drain the recorded component-command intents.
+    pub fn take_sent_commands(&mut self) -> Vec<SentComponentCommand> {
+        std::mem::take(&mut self.sent_commands)
+    }
+
+    /// `close` (`UnifiedComponentConsumers.close` in TS): retires every
+    /// entry with `activation = false` (no replicated-owner retirement
+    /// for those) and closes the borrowed mounts. Headless
+    /// mounts-close is infallible, so no aggregate is returned.
+    /// Idempotent.
     pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
         self.closed = true;
+        for entry in &self.entries {
+            self.retired.push(ComponentRetirement {
+                provider: entry.source.owner.provider.clone(),
+                owner: entry.source.owner.clone(),
+                activation: false,
+            });
+        }
+        self.entries.clear();
+        self.borrowed_mounts.clear();
     }
 
     /// `UnifiedComponentConsumers.update` admission: the revision must be
-    /// consecutive; each source's reliable command window must continue
-    /// from `commandBase` without a gap; configstring history never goes
-    /// backwards and a missing gamestate must not change revision. On
-    /// success the receiver echoes the admitted revision.
+    /// consecutive; an existing activation must keep its identity/ABI/
+    /// runtime; a new activation must match a qualified presentation
+    /// (when options are supplied) and carry an original gamestate;
+    /// each source's reliable command window must continue from the
+    /// retained sequence without a gap; configstring history never goes
+    /// backwards and a missing gamestate must not change revision.
+    /// Dropped/replaced entries retire; retained reliable commands are
+    /// capped at 64. New admissions derive their files binding from the
+    /// options `files_root` when one is set: over the resolved
+    /// installed content (`forContent` + `borrowModFileMounts`) with the
+    /// borrowed mounts opened, or over no installed content without
+    /// one. Each admitted source is admitted to the media owner
+    /// (`admitReplicatedOwner`); an activation replacement also retires
+    /// the previous owner (`retireReplicatedOwner`) and closes its
+    /// borrowed mounts. On success the receiver echoes the admitted
+    /// revision.
     pub fn received_update(
         &mut self,
         update: &quake_persistence::unified_components::UnifiedComponentUpdate,
@@ -2917,45 +3626,183 @@ impl ComponentReceiver {
         if update.revision != self.revision + 1 {
             return Err("Remote component reliable revision is not consecutive".to_string());
         }
-        let mut next: Vec<(String, ComponentSourceState)> = Vec::new();
+        // Stage the next admission set; nothing commits until every
+        // source validates (TS builds `next` and swaps `entries` only on
+        // success, closing staged borrowed mounts on failure).
+        let mut next: Vec<ComponentConsumerEntry> = Vec::new();
+        let mut created_mounts: Vec<(String, MountedContent)> = Vec::new();
         for source in &update.sources {
             let provider = source.owner.provider.clone();
-            let previous = self
-                .sources
+            let previous_index = self
+                .entries
                 .iter()
-                .find(|(known, _)| *known == provider)
-                .map(|(_, state)| state);
-            // Reliable command window: sequences continue from commandBase.
-            let mut sequence = source.command_base;
+                .position(|entry| entry.source.owner.provider == provider);
+            let same = previous_index.is_some_and(|index| {
+                let entry = &self.entries[index];
+                same_presentation_owner(&entry.source.owner, &source.owner)
+                    && entry.source.generation == source.generation
+            });
+            let mut entry = if same {
+                let index = previous_index.unwrap();
+                let entry = &self.entries[index];
+                if !quake_contracts::mods::same_mod_identity(
+                    &entry.source.identity,
+                    &source.identity,
+                ) || entry.source.abi != source.abi
+                    || entry.source.runtime != source.runtime
+                {
+                    return Err(
+                        "Remote component activation changed its admitted identity".to_string()
+                    );
+                }
+                self.entries[index].clone()
+            } else {
+                if let Some(options) = &self.options {
+                    let qualified = options
+                        .qualified
+                        .iter()
+                        .find(|candidate| {
+                            quake_contracts::mods::same_mod_identity(
+                                &candidate.identity,
+                                &source.identity,
+                            )
+                        })
+                        .filter(|candidate| {
+                            candidate.runtime == source.runtime
+                                && candidate.abi == source.abi
+                                && candidate.source_provider == provider
+                        });
+                    if qualified.is_none() {
+                        return Err(
+                            "Remote component differs from its locally qualified presentation"
+                                .to_string(),
+                        );
+                    }
+                    if source.game_state.is_none() {
+                        return Err(
+                            "Remote component activation has no original gamestate".to_string()
+                        );
+                    }
+                }
+                // Installed content behind the borrowed plan
+                // (`content.forContent(source.content)` in TS) and the
+                // borrowed mounts themselves
+                // (`borrowModFileMounts(...)`, opened here and closed
+                // on retire). No scope: the TS
+                // `installed === undefined` branch.
+                let installed: Option<ResolvedMountPlan> = match self.content_scope.as_mut() {
+                    Some(scope) => Some(scope.for_content(&source.identity.source_content)?),
+                    None => None,
+                };
+                let file_plan = self
+                    .options
+                    .as_ref()
+                    .and_then(|options| options.files_root.as_deref())
+                    .and_then(|files_root| {
+                        component_file_mount_plan(files_root, &source.identity, installed.as_ref())
+                    });
+                if let Some(plan) = &file_plan {
+                    created_mounts.push((provider.clone(), open_borrowed_file_mounts(plan)?));
+                }
+                ComponentConsumerEntry {
+                    source: source.clone(),
+                    game_state: source.game_state.clone(),
+                    commands: Vec::new(),
+                    command_sequence: source.command_base,
+                    frame: None,
+                    frame_game_state: None,
+                    baseline: None,
+                    // `files.for(selection)` + `borrowModFileMounts` in
+                    // TS: the writable store root plus the mount plan
+                    // ride the entry for the `files()` leg. This is
+                    // per-admission (a replacement entry re-derives);
+                    // a same-activation update keeps the previous one.
+                    files: file_plan.as_ref().map(component_files_binding),
+                }
+            };
+            // Reliable command window: `commandBase` continues the retained
+            // sequence and sequences run base+1.. without a gap.
+            if source.command_base != entry.command_sequence {
+                return Err("Remote component reliable command history has a gap".to_string());
+            }
+            let mut expected = source.command_base;
             for command in &source.commands {
-                sequence += 1;
-                if command.sequence != sequence {
+                expected += 1;
+                if command.sequence != expected {
                     return Err("Remote component reliable command history has a gap".to_string());
                 }
             }
-            if let Some(saved) = previous {
-                if sequence != saved.command_sequence
-                    && !source.commands.is_empty()
-                    && source.command_base != saved.command_sequence
-                {
-                    return Err("Remote component reliable command history has a gap".to_string());
-                }
-                if source.game_state_revision < saved.game_state_revision {
-                    return Err("Remote component configstring history has a gap".to_string());
-                }
-                if source.game_state.is_none()
-                    && source.game_state_revision != saved.game_state_revision
+            // Configstring history against the previous metadata revision
+            // (a replacement compares against itself, trivially passing).
+            if same {
+                let kept = self.entries[previous_index.unwrap()]
+                    .source
+                    .game_state_revision;
+                if source.game_state_revision < kept
+                    || (source.game_state.is_none() && source.game_state_revision != kept)
                 {
                     return Err("Remote component configstring history has a gap".to_string());
                 }
             }
-            next.push((
-                provider,
-                ComponentSourceState {
-                    command_sequence: sequence,
-                    game_state_revision: source.game_state_revision,
-                },
-            ));
+            entry.source = source.clone();
+            next.push(entry);
+        }
+        self.current()?;
+        // Retire dropped entries (`retire(entry, activation)` in TS):
+        // `activation` is true only when the provider persists with a
+        // new owner. Retired entries execute the replicated-owner
+        // retirement (`retireReplicatedOwner`) only for activation
+        // replacements, and close their borrowed mounts either way.
+        let mut retired: Vec<ComponentRetirement> = Vec::new();
+        for old in &self.entries {
+            let carried = next.iter().any(|entry| {
+                entry.source.owner.provider == old.source.owner.provider
+                    && same_presentation_owner(&entry.source.owner, &old.source.owner)
+                    && entry.source.generation == old.source.generation
+            });
+            if !carried {
+                let activation = next.iter().any(|entry| {
+                    entry.source.owner.provider == old.source.owner.provider
+                        && !same_presentation_owner(&entry.source.owner, &old.source.owner)
+                });
+                retired.push(ComponentRetirement {
+                    provider: old.source.owner.provider.clone(),
+                    owner: old.source.owner.clone(),
+                    activation,
+                });
+                if activation {
+                    if let Some(retired_event) = self
+                        .media
+                        .retire_replicated_owner(&contracts_owner(&old.source.owner))
+                    {
+                        self.media_events.push(retired_event);
+                    }
+                }
+                self.borrowed_mounts.remove(&old.source.owner.provider);
+            }
+        }
+        self.retired.extend(retired);
+        // Apply the admitted metadata/history per source (TS second loop):
+        // the latest record wins, a null gamestate keeps the retained one,
+        // and reliable commands are retained capped at 64.
+        for source in &update.sources {
+            let entry = next
+                .iter_mut()
+                .find(|entry| entry.source.owner.provider == source.owner.provider)
+                .unwrap();
+            if source.game_state.is_some() {
+                entry.game_state = source.game_state.clone();
+            }
+            entry.commands.extend(source.commands.iter().cloned());
+            if entry.commands.len() > 64 {
+                let excess = entry.commands.len() - 64;
+                entry.commands.drain(..excess);
+            }
+            entry.command_sequence = source
+                .commands
+                .last()
+                .map(|command| command.sequence)
+                .unwrap_or(source.command_base);
         }
         let acknowledgement = ComponentAcknowledgement {
             revision: update.revision,
@@ -2971,8 +3818,303 @@ impl ComponentReceiver {
                 .collect(),
         };
         self.revision = update.revision;
-        self.sources = next;
+        self.entries = next;
+        // Stage the created borrowed mounts now that retirals have
+        // closed the replaced ones (same-provider replacements drop
+        // the old scope before the new one opens, like TS).
+        for (provider, mounted) in created_mounts {
+            self.borrowed_mounts.insert(provider, mounted);
+        }
+        // Admit each admitted source to the media owner
+        // (`events.admitReplicatedOwner(owner, content)` in TS): a
+        // failure fails the update after the swap, like TS.
+        for source in &update.sources {
+            let retired_event = self.media.admit_replicated_owner(
+                contracts_owner(&source.owner),
+                &source.identity.source_content,
+            )?;
+            if let Some(retired_event) = retired_event {
+                self.media_events.push(retired_event);
+            }
+        }
         Ok(acknowledgement)
+    }
+
+    /// `UnifiedComponentConsumers.accept` in TS: admit volatile frames
+    /// against the admitted reliable revision. A stale revision returns
+    /// `Ok(false)`; a mismatched revision or source count fails like TS.
+    /// Each frame must match its admitted source, viewer and binding
+    /// (`qvm-scene` iff a scene is present), and its scene snapshot must
+    /// continue the reliable command/time history. On success the frame
+    /// and its configstrings are retained (`frame`/`frameGameState` in
+    /// TS) and the first scene is retained as the baseline.
+    pub fn accept(
+        &mut self,
+        frames: &quake_persistence::unified_frame_values::UnifiedComponentFrames,
+        viewer: &quake_persistence::save_image::SavedActorId,
+    ) -> Result<bool, String> {
+        self.current()?;
+        if frames.revision < self.revision {
+            return Ok(false);
+        }
+        if frames.revision != self.revision || frames.sources.len() != self.entries.len() {
+            return Err("Remote component frame lacks reliable admission".to_string());
+        }
+        for frame in &frames.sources {
+            let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.source.owner.provider == frame.owner.provider)
+            else {
+                return Err(
+                    "Remote component frame differs from its source or recipient admission"
+                        .to_string(),
+                );
+            };
+            let scene_matches = (entry.source.runtime == "qvm-scene") == frame.scene.is_some();
+            let bound = frame.bindings.iter().any(|binding| {
+                binding.actor == *viewer && binding.slot == frame.client_number && !binding.owned
+            });
+            if !same_presentation_owner(&entry.source.owner, &frame.owner)
+                || entry.source.generation != frame.generation
+                || entry.source.abi != frame.abi
+                || entry.source.game_state_revision != frame.game_state_revision
+                || frame.viewer != *viewer
+                || !bound
+                || !scene_matches
+            {
+                return Err(
+                    "Remote component frame differs from its source or recipient admission"
+                        .to_string(),
+                );
+            }
+            if let Some(scene) = &frame.scene {
+                if scene.snapshot.server_command_sequence != entry.command_sequence
+                    || scene.snapshot.server_time != frame.snapshot.server_time
+                {
+                    return Err(
+                        "Remote component snapshot lost its reliable source history".to_string()
+                    );
+                }
+            }
+        }
+        for frame in &frames.sources {
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.source.owner.provider == frame.owner.provider)
+                .unwrap();
+            entry.frame = Some(frame.clone());
+            entry.frame_game_state = entry.game_state.clone();
+            if let Some(scene) = &frame.scene {
+                if entry.baseline.is_none() {
+                    entry.baseline = Some(scene.clone());
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `sources()` in TS: admitted owners with a live frame.
+    pub fn sources(
+        &self,
+    ) -> Result<Vec<quake_persistence::unified_frame_values::PresentationOwner>, String> {
+        self.current()?;
+        Ok(self
+            .entries
+            .iter()
+            .filter(|entry| entry.frame.is_some())
+            .map(|entry| entry.source.owner.clone())
+            .collect())
+    }
+
+    /// `clientSources()` in TS: admitted owners with a live frame and a
+    /// HUD client presentation. The TS HUD-claim gate (`client !== null`
+    /// from `declaration.hud`) stays host-bound — the wire types carry
+    /// no HUD declaration — so this lists the same live owners as
+    /// `sources`.
+    pub fn client_sources(
+        &self,
+    ) -> Result<Vec<quake_persistence::unified_frame_values::PresentationOwner>, String> {
+        self.sources()
+    }
+
+    /// `clientCommand` in TS (the `options.command` sink) for the
+    /// currently stored viewer; see `client_command_for`.
+    pub fn client_command(&mut self, provider: &str, arguments: Vec<String>) -> Result<(), String> {
+        self.current()?;
+        let retired = "Remote component command viewer is retired".to_string();
+        let viewer = self.viewer.clone().ok_or_else(|| retired.clone())?;
+        self.client_command_for(provider, &viewer, arguments)
+    }
+
+    /// `clientCommand(viewer, args)` in TS: forwards a component command
+    /// for `provider` when the viewer holds a live context
+    /// (`source.context(viewer) !== null`); the TS retired error when it
+    /// does not. The intent is recorded in `sent_commands` for the
+    /// host-bound sink.
+    pub fn client_command_for(
+        &mut self,
+        provider: &str,
+        viewer: &quake_persistence::save_image::SavedActorId,
+        arguments: Vec<String>,
+    ) -> Result<(), String> {
+        self.current()?;
+        let retired = "Remote component command viewer is retired".to_string();
+        if self.context_for(provider, viewer).is_none() {
+            return Err(retired);
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.source.owner.provider == provider)
+            .ok_or_else(|| retired.clone())?;
+        let owner = entry.source.owner.clone();
+        let generation = entry.source.generation;
+        self.sent_commands.push(SentComponentCommand {
+            provider: provider.to_string(),
+            owner,
+            generation,
+            arguments,
+        });
+        Ok(())
+    }
+
+    /// `source.assertCurrent()` in TS: fails with the TS retired error
+    /// when the receiver is closed or the provider has no admitted
+    /// activation.
+    pub fn assert_current_for(&self, provider: &str) -> Result<(), String> {
+        self.current()?;
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.source.owner.provider == provider)
+        {
+            return Err("Remote component activation is retired".to_string());
+        }
+        Ok(())
+    }
+
+    /// `source.files()` in TS: the writable store root plus the borrowed
+    /// mount plan for `provider`; `None` when the source has no
+    /// admitted activation or no files root was set. The borrowed
+    /// `MountedContent` itself is held by the receiver when a
+    /// [`ComponentContentScope`] is attached (see
+    /// [`ComponentReceiver::borrowed_mount`]).
+    pub fn files(&self, provider: &str) -> Option<&ComponentFilesBinding> {
+        self.entries
+            .iter()
+            .find(|entry| entry.source.owner.provider == provider)
+            .and_then(|entry| entry.files.as_ref())
+    }
+
+    /// Retained configstrings for `provider` (`entry.gameState` in TS).
+    pub fn game_state(
+        &self,
+        provider: &str,
+    ) -> Option<&quake_persistence::presentation_game_state::SourceGameStateRecord> {
+        self.entries
+            .iter()
+            .find(|entry| entry.source.owner.provider == provider)
+            .and_then(|entry| entry.game_state.as_ref())
+    }
+
+    /// Frame bindings for `provider` (`source.bindings` in TS); empty
+    /// when the source has no live frame.
+    pub fn bindings(
+        &self,
+        provider: &str,
+    ) -> Vec<quake_persistence::unified_frame_values::UnifiedComponentBinding> {
+        self.entries
+            .iter()
+            .find(|entry| entry.source.owner.provider == provider)
+            .and_then(|entry| entry.frame.as_ref())
+            .map(|frame| frame.bindings.clone())
+            .unwrap_or_default()
+    }
+
+    /// Actor bound to `slot` for `provider` (`source.actor` in TS).
+    pub fn actor(
+        &self,
+        provider: &str,
+        slot: i64,
+    ) -> Option<quake_persistence::save_image::SavedActorId> {
+        self.bindings(provider)
+            .into_iter()
+            .find(|binding| binding.slot == slot)
+            .map(|binding| binding.actor)
+    }
+
+    /// Whether `actor` is a live binding for `provider`
+    /// (`source.live` in TS).
+    pub fn live(
+        &self,
+        provider: &str,
+        actor: &quake_persistence::save_image::SavedActorId,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.source.owner.provider == provider)
+        else {
+            return false;
+        };
+        let Some(frame) = &entry.frame else {
+            return false;
+        };
+        let Some(viewer) = &self.viewer else {
+            return false;
+        };
+        &frame.viewer == viewer && frame.bindings.iter().any(|binding| binding.actor == *actor)
+    }
+
+    /// `source.context(viewer)` in TS for the currently stored viewer;
+    /// see `context_for`.
+    pub fn context(&self, provider: &str) -> Option<ComponentConsumerContext> {
+        let viewer = self.viewer.clone()?;
+        self.context_for(provider, &viewer)
+    }
+
+    /// `source.context(viewer)` in TS: the viewer-gated frame snapshot
+    /// plus the composed scene when one is live. `None` when the stored
+    /// viewer is not `viewer` or the frame was addressed to another
+    /// viewer (`options.viewer()?.equals(viewer)` /
+    /// `frame.viewer.equals(viewer)` in TS), and when the source has no
+    /// live frame.
+    pub fn context_for(
+        &self,
+        provider: &str,
+        viewer: &quake_persistence::save_image::SavedActorId,
+    ) -> Option<ComponentConsumerContext> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.source.owner.provider == provider)?;
+        let frame = entry.frame.as_ref()?;
+        let current = self.viewer.as_ref()?;
+        if *current != *viewer || frame.viewer != *viewer {
+            return None;
+        }
+        let scene = frame.scene.as_ref().map(|scene| ComponentSceneContext {
+            revision: scene.revision,
+            snapshot: scene.snapshot.clone(),
+            game_state_revision: frame.game_state_revision,
+            actors: frame.bindings.clone(),
+            commands: entry.commands.clone(),
+            baseline: entry.baseline.clone(),
+        });
+        Some(ComponentConsumerContext {
+            client_number: frame.client_number,
+            game_state: entry.frame_game_state.clone(),
+            game_state_revision: frame.game_state_revision,
+            server_time: frame.snapshot.server_time,
+            player_state: frame.snapshot.player_state.clone(),
+            weapon_presented: frame.weapon_presented,
+            scene,
+        })
     }
 }
 
@@ -3021,7 +4163,10 @@ impl MountedBotAssetCatalog {
         q3_product: &str,
         language: &str,
     ) -> Self {
-        let products = contents.iter().map(|(product, _)| product.clone()).collect::<Vec<_>>();
+        let products = contents
+            .iter()
+            .map(|(product, _)| product.clone())
+            .collect::<Vec<_>>();
         Self {
             contents: contents.into_iter().map(|(_, content)| content).collect(),
             products,
@@ -3032,7 +4177,11 @@ impl MountedBotAssetCatalog {
     }
 
     fn content_for(&self, product: &str) -> Option<&MountedContent> {
-        let id = if product == "primary" { self.primary.as_str() } else { product };
+        let id = if product == "primary" {
+            self.primary.as_str()
+        } else {
+            product
+        };
         self.products
             .iter()
             .position(|known| known == id)
@@ -3126,7 +4275,8 @@ pub fn open_archive_mount(
         members.push((entry.path.clone(), bytes));
     }
     archive.close();
-    let archive_digest = digest_bytes(std::fs::read(archive_path).unwrap_or_default().as_slice());
+    let archive_digest =
+        quake_content::mount_gate::digest_file(archive_path).unwrap_or_else(|_| digest_bytes(&[]));
     let plan = MountPlan {
         id: format!("plan:{product}"),
         mounts: vec![Mount {
@@ -3145,7 +4295,14 @@ pub fn open_archive_mount(
         default_order: vec!["archive".to_string()],
         prefix_orders: Vec::new(),
     };
-    MountedContent::open_plan(plan, vec![SourceInput::Archive { mount_index: 0, members }], MountOptions::default())
+    MountedContent::open_plan(
+        plan,
+        vec![SourceInput::Archive {
+            mount_index: 0,
+            members,
+        }],
+        MountOptions::default(),
+    )
 }
 
 /// `bots/*.txt` enumeration for one mounted product (asset_list shape).
@@ -3228,7 +4385,10 @@ impl Q1FogPresentationHost {
 
     fn accepts(&self, content: &str) -> bool {
         content == self.content
-            || self.accepted_contents.iter().any(|accepted| accepted == content)
+            || self
+                .accepted_contents
+                .iter()
+                .any(|accepted| accepted == content)
     }
 
     fn resolved(
@@ -3293,7 +4453,12 @@ impl Q1FogPresentationHost {
                         start: context.seconds,
                         duration,
                     };
-                    output.push(Self::resolved(context, Some(actor.clone()), &next, *actor_sky));
+                    output.push(Self::resolved(
+                        context,
+                        Some(actor.clone()),
+                        &next,
+                        *actor_sky,
+                    ));
                 }
                 output
             }
@@ -3302,22 +4467,22 @@ impl Q1FogPresentationHost {
                     return Vec::new();
                 }
                 let key = fog_key(&actor);
-                let previous_target = match self
-                    .actors
-                    .iter()
-                    .find(|(known, _, _, _)| *known == key)
-                {
-                    Some((_, _, retained, _)) => retained.target.clone(),
-                    None => self.global.target.clone(),
-                };
+                let previous_target =
+                    match self.actors.iter().find(|(known, _, _, _)| *known == key) {
+                        Some((_, _, retained, _)) => retained.target.clone(),
+                        None => self.global.target.clone(),
+                    };
                 let next = Q1FogTransition {
                     previous: previous_target,
                     target,
                     start: context.seconds,
                     duration,
                 };
-                let sky = sky;
-                if let Some(entry) = self.actors.iter_mut().find(|(known, _, _, _)| *known == key) {
+                if let Some(entry) = self
+                    .actors
+                    .iter_mut()
+                    .find(|(known, _, _, _)| *known == key)
+                {
                     entry.1 = actor.clone();
                     entry.2 = next.clone();
                     entry.3 = sky;
@@ -3338,7 +4503,12 @@ impl Q1FogPresentationHost {
             self.global_sky_factor,
         )];
         for (_, actor, transition, sky) in &self.actors {
-            output.push(Self::resolved(context, Some(actor.clone()), transition, *sky));
+            output.push(Self::resolved(
+                context,
+                Some(actor.clone()),
+                transition,
+                *sky,
+            ));
         }
         output
     }
@@ -3558,7 +4728,9 @@ impl StartupLiveLoad {
 
     /// Schedule the run steps (`begin_execute` in TS `execute` setup).
     pub fn begin(&mut self, startup_lines: &[String], startup_commands: &[String]) {
-        self.host.startup.begin_execute(startup_lines, startup_commands);
+        self.host
+            .startup
+            .begin_execute(startup_lines, startup_commands);
     }
 
     /// Whether startup work remains (TS `pending`).
@@ -3660,994 +4832,625 @@ pub fn load_startup_application(
     Ok((application, frames))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Application host and saved/guest state (`ApplicationHost`,
+// `SavedApplicationClients`, `LocalQ3GuestBrowser`, `LocalQ3GuestWorld`
+// and the `ApplicationCommandRequest` envelope in `application.ts`).
+// ---------------------------------------------------------------------------
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
+/// Pending-command ring capacity for a local Q3 guest world (TS: the
+/// `EventRing<ApplicationCommandRequest>(16384)` in `openSource` /
+/// `stageWorld`). `16384 == 2^14`, so it is a legal `EventRing`
+/// capacity.
+pub const LOCAL_Q3_GUEST_COMMAND_CAPACITY: usize = 16384;
 
-    #[test]
-    fn parses_plan() {
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game", "q1-classic-id1", "--renderer", "cpu",
-        ]))
-        .unwrap();
-        assert_eq!(plan.product.as_deref(), Some("q1-classic-id1"));
-        assert_eq!(plan.renderer, "cpu");
-        assert_eq!(plan.options.product, "q1-classic-id1");
-    }
+/// Browser-view `cl_maxPing` default when no guest seat exists yet
+/// (`openGuestBrowser` in `application.ts`).
+pub const LOCAL_Q3_GUEST_MAX_PING_DEFAULT: i64 = 800;
 
-    #[test]
-    fn walks_through_frames() {
-        let plan = Bootstrap::plan_from_args(&args(&["--game", "q1-classic-id1"])).unwrap();
-        let report = walkthrough(&plan, 3);
-        assert_eq!(report.frames, 3);
-        assert!(report.quit);
-        assert_eq!(report.commands.len(), 3);
-        assert_eq!(report.commands[2], "Quitting");
-    }
+/// Browser-view `cl_serverStatusResendTime` default when no guest
+/// seat exists yet (`openGuestBrowser`).
+pub const LOCAL_Q3_GUEST_STATUS_RESEND_DEFAULT: i64 = 750;
 
-    #[test]
-    fn rejects_unknown_renderer() {
-        assert!(Bootstrap::plan_from_args(&args(&["--renderer", "vulkan"])).is_err());
-        assert!(Bootstrap::plan_from_args(&args(&["--bogus"])).is_err());
-    }
+/// World-channel entity slot for the local Q3 guest world sound
+/// (`1022` in `prepareLocalGuestSeat`'s `actorAt` leg).
+pub const LOCAL_Q3_GUEST_WORLD_SOUND_SLOT: u32 = 1022;
 
-    #[test]
-    fn application_executes_to_first_tick() {
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.map = "maps/start.bsp".to_string();
-        options.frame_limit = Some(1);
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(application.run().unwrap(), 1);
-        assert_eq!(application.frames(), 1);
-        assert_eq!(application.simulation().unwrap().clock_frame(), 1);
-        application.request_quit();
-        assert!(application.is_stopping());
-        application.close();
-        assert!(application.is_closed());
-        assert!(application.step().is_err());
-    }
+/// Routed command envelope (`ApplicationCommandRequest` in
+/// `application.ts`): the `ComponentClientCommandRequest` component
+/// leg (`target: "component-client"`) carries the same name /
+/// arguments / seat shape, so one record carries either leg. The
+/// optional TS `source` command context has no headless twin yet;
+/// `has_source` records whether one was attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationCommandRequest {
+    /// Target (`"application"` | `"client"` | `"source"` |
+    /// `"component-client"`).
+    pub target: String,
+    /// Command name (`name` in TS).
+    pub name: String,
+    /// Command arguments (`arguments_` in TS).
+    pub arguments: Vec<String>,
+    /// Local seat the command targets, when any (`seat` in TS).
+    pub seat: Option<SeatId>,
+    /// Whether a command source context was attached (`source` in TS).
+    pub has_source: bool,
+}
 
-    #[test]
-    fn application_honors_frame_limit_and_dedicated() {
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.frame_limit = Some(60);
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(application.run().unwrap(), 60);
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.dedicated = true;
-        options.frame_limit = Some(2);
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(application.run().unwrap(), 2);
-    }
-
-    #[test]
-    fn plan_records_startup_commands() {
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game", "q1-classic-id1", "+sv_maxspeed", "500", "+say", "hello",
-        ]))
-        .unwrap();
-        assert_eq!(plan.startup_commands.len(), 2);
-        assert!(plan.startup_commands[0].starts_with("sv_maxspeed"));
-        assert!(plan.startup_commands[1].starts_with("say"));
-        // No commands: empty queue, not a default placeholder.
-        let plan = Bootstrap::plan_from_args(&args(&["--game", "q1-classic-id1"])).unwrap();
-        assert!(plan.startup_commands.is_empty());
-    }
-
-    #[test]
-    fn application_queues_startup_commands() {
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.startup_commands = vec!["sv_maxspeed 500".to_string(), "map e1m1".to_string()];
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(
-            application.pending_startup_commands().to_vec(),
-            vec!["sv_maxspeed 500".to_string(), "map e1m1".to_string()]
-        );
-        // Options blob still carries the source values.
-        assert_eq!(application.options().startup_commands.len(), 2);
-        // Draining empties the queue; a second take gives nothing.
-        let taken = application.take_pending_startup_commands();
-        assert_eq!(taken.len(), 2);
-        assert!(application.pending_startup_commands().is_empty());
-        assert!(application.take_pending_startup_commands().is_empty());
-        // Empty startup commands queue as empty.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        let application = Application::open(options).unwrap();
-        assert!(application.pending_startup_commands().is_empty());
-    }
-
-    #[test]
-    fn plan_records_display_overrides() {
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game",
-            "q1-classic-id1",
-            "--width",
-            "1280",
-            "--height",
-            "720",
-            "--gamma",
-            "2",
-        ]))
-        .unwrap();
-        assert_eq!(plan.display_overrides.width, Some(1280));
-        assert_eq!(plan.display_overrides.height, Some(720));
-        assert_eq!(plan.display_overrides.gamma, Some(2.0));
-        assert_eq!(plan.options.width, 1280);
-        assert_eq!(plan.options.height, 720);
-        assert_eq!(plan.options.gamma, 2.0);
-        // Defaults leave overrides empty while effective size stays default.
-        let plan = Bootstrap::plan_from_args(&args(&["--game", "q1-classic-id1"])).unwrap();
-        assert_eq!(plan.display_overrides.width, None);
-        assert_eq!(plan.display_overrides.height, None);
-        assert_eq!(plan.display_overrides.gamma, None);
-        assert_eq!(plan.options.width, 960);
-        // Application exposes the same overrides.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.width = 800;
-        options.display_overrides.width = Some(800);
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.display_overrides().width, Some(800));
-    }
-
-    #[test]
-    fn plan_and_application_record_network_and_bind() {
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game",
-            "q1-classic-id1",
-            "--dedicated",
-            "--listen",
-            "27960",
-            "--bind",
-            "127.0.0.1",
-        ]))
-        .unwrap();
-        assert!(matches!(
-            plan.network,
-            NetworkConfig::NativeServer { ref host, ref port }
-                if host.as_str() == "127.0.0.1" && *port == 27960
-        ));
-        assert_eq!(plan.network.kind_str(), "native-server");
-        assert_eq!(plan.network_bind(), Some(("127.0.0.1", 27960)));
-        assert!(plan.options.dedicated);
-        // Dedicated application records the same bind and runs.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.dedicated = true;
-        options.network = NetworkConfig::NativeServer {
-            host: "127.0.0.1".to_string(),
-            port: 27960,
-        };
-        options.frame_limit = Some(2);
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(application.network_bind(), Some(("127.0.0.1", 27960)));
-        assert_eq!(application.network().kind_str(), "native-server");
-        assert_eq!(application.run().unwrap(), 2);
-        // Offline has no bind.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.network_bind(), None);
-        assert!(application.network().is_offline());
-        // Unified and Q2 server kinds also record their bind.
-        let mut options = ApplicationOptions::default();
-        options.product = "q2-classic-baseq2".to_string();
-        options.network = NetworkConfig::Q2Server {
-            host: "0.0.0.0".to_string(),
-            port: 27960,
-        };
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.network_bind(), Some(("0.0.0.0", 27960)));
-    }
-
-    #[test]
-    fn network_transport_and_trusted_recorded() {
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game",
-            "q1-classic-id1",
-            "--listen",
-            "27960",
-            "--ipx-dosbox",
-            "relay:213",
-            "--lan-only",
-        ]))
-        .unwrap();
-        assert!(matches!(
-            plan.network_transport,
-            Some(NetworkTransport::IpxDosbox { ref relay }) if relay.as_str() == "relay:213"
-        ));
-        assert!(plan.trusted_networks_only);
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.network = NetworkConfig::NativeServer {
-            host: "0.0.0.0".to_string(),
-            port: 27960,
-        };
-        options.network_transport = Some(NetworkTransport::IpxNative);
-        options.trusted_networks_only = true;
-        let application = Application::open(options).unwrap();
-        assert_eq!(
-            application.network_transport(),
-            &Some(NetworkTransport::IpxNative)
-        );
-        assert!(application.trusted_networks_only());
-    }
-
-    #[test]
-    fn rules_recorded_without_mode_reresolution() {
-        let plan = Bootstrap::plan_from_args(&args(&["--game", "q1-classic-id1", "--rules", "ctf"]))
-            .unwrap();
-        assert_eq!(plan.rules, Some(MatchRules::Ctf));
-        // Options parse already resolved mode to deathmatch; bootstrap
-        // records rules without re-resolving.
-        assert_eq!(plan.options.mode, crate::app_options::GameMode::Deathmatch);
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.rules = Some(MatchRules::Standard);
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.rules(), Some(MatchRules::Standard));
-        // Absent rules record as None (standard singleplayer default).
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.rules(), None);
-    }
-
-    #[test]
-    fn mods_recorded_and_validated() {
-        let plan = Bootstrap::plan_from_args(&args(&["--mod", "prod/comp", "--game", "q1-classic-id1"]))
-            .unwrap();
-        assert_eq!(plan.mods.len(), 1);
-        assert_eq!(plan.mods[0].product, "prod");
-        assert_eq!(plan.mods[0].id, "comp");
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.mods = vec![ModSelection {
-            product: "prod".to_string(),
-            id: "comp".to_string(),
-        }];
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.mods().len(), 1);
-        assert_eq!(application.mods()[0].id, "comp");
-        // Programmatically invalid mod selection fails closed at open.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.mods = vec![ModSelection {
-            product: "bad product".to_string(),
-            id: "comp".to_string(),
-        }];
-        assert!(Application::open(options).is_err());
-    }
-
-    #[test]
-    fn protocols_recorded_and_gated() {
-        // Q2 protocol with a Q2 product: recorded and accepted.
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game",
-            "q2-classic-baseq2",
-            "--listen-q2",
-            "27960",
-            "--q2-protocol",
-            "34",
-        ]))
-        .unwrap();
-        assert_eq!(
-            plan.q2_protocol,
-            Some(crate::app_options::Q2Protocol::Classic { version: 34 })
-        );
-        assert_eq!(plan.q1_protocol, None);
-        let mut options = ApplicationOptions::default();
-        options.product = "q2-classic-baseq2".to_string();
-        options.q2_protocol = Some(crate::app_options::Q2Protocol::Classic { version: 34 });
-        options.network = NetworkConfig::Q2Server {
-            host: "0.0.0.0".to_string(),
-            port: 27960,
-        };
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.q2_protocol().map(|protocol| protocol.version()), Some(34));
-        // Q2 protocol with a Q1 product fails the source-family gate.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.q2_protocol = Some(crate::app_options::Q2Protocol::Classic { version: 34 });
-        options.network = NetworkConfig::Q2Server {
-            host: "0.0.0.0".to_string(),
-            port: 27960,
-        };
-        assert_eq!(
-            Application::open(options).err().unwrap(),
-            "--q2-protocol requires a Quake II source game"
-        );
-        // Q1 protocol with a Q1 product: recorded and accepted.
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game",
-            "q1-classic-id1",
-            "--listen",
-            "27960",
-            "--q1-protocol",
-            "666",
-        ]))
-        .unwrap();
-        assert_eq!(plan.q1_protocol, Some(Q1Protocol::FitzQuake));
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.q1_protocol = Some(Q1Protocol::NetQuake);
-        options.network = NetworkConfig::NativeServer {
-            host: "0.0.0.0".to_string(),
-            port: 27960,
-        };
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.q1_protocol(), Some(Q1Protocol::NetQuake));
-        // Q1 protocol with a Q2 product fails the source-family gate.
-        let mut options = ApplicationOptions::default();
-        options.product = "q2-classic-baseq2".to_string();
-        options.q1_protocol = Some(Q1Protocol::NetQuake);
-        options.network = NetworkConfig::NativeServer {
-            host: "0.0.0.0".to_string(),
-            port: 27960,
-        };
-        assert_eq!(
-            Application::open(options).err().unwrap(),
-            "--q1-protocol requires a Quake I source game"
-        );
-    }
-
-    #[test]
-    fn server_profile_path_loaded() {
-        let dir = std::env::temp_dir().join(format!(
-            "quake-bootstrap-profile-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("profile.json");
-        std::fs::write(&path, "{\"version\":1,\"overrides\":[]}").unwrap();
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.server_profile_path = Some(path.to_string_lossy().to_string());
-        let application = Application::open(options).unwrap();
-        assert_eq!(
-            application.server_profile_text(),
-            Some("{\"version\":1,\"overrides\":[]}")
-        );
-        assert_eq!(application.server_profile_path().map(str::to_string), Some(path.to_string_lossy().to_string()));
-        // Plan records the path.
-        let plan = StartupPlan::from_options(application.options().clone());
-        assert_eq!(plan.server_profile_path, Some(path.to_string_lossy().to_string()));
-        std::fs::remove_dir_all(&dir).unwrap();
-        // Missing file fails closed.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.server_profile_path =
-            Some("/quake-missing-server-profile-xyz.json".to_string());
-        assert!(Application::open(options).is_err());
-        // Invalid JSON fails closed; wrong version fails closed.
-        let dir = std::env::temp_dir().join(format!(
-            "quake-bootstrap-profile-bad-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad = dir.join("bad.json");
-        std::fs::write(&bad, "not json").unwrap();
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.server_profile_path = Some(bad.to_string_lossy().to_string());
-        assert!(Application::open(options).is_err());
-        std::fs::write(&bad, "{\"version\":2,\"overrides\":[]}").unwrap();
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.server_profile_path = Some(bad.to_string_lossy().to_string());
-        assert!(Application::open(options).is_err());
-        // Inline profile text is validated the same way.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.server_profile = Some("{\"version\":1,\"overrides\":[]}".to_string());
-        let application = Application::open(options).unwrap();
-        assert_eq!(
-            application.server_profile_text(),
-            Some("{\"version\":1,\"overrides\":[]}")
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-        // Absent profile leaves no text.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.server_profile_text(), None);
-        assert_eq!(application.server_profile_path(), None);
-    }
-
-    #[test]
-    fn crash_log_redacts_and_formats() {
-        let argv = args(&["run", "--password", "hunter2"]);
-        assert_eq!(redact_arguments(&argv)[2], "<redacted>");
-        assert_eq!(redact_output("sv_password is hunter2"), "sv_password is <redacted>");
-        assert_eq!(redact_output("no secrets here"), "no secrets here");
-        assert_eq!(describe_failure("boom"), "boom");
-        let mut recent = BoundedQueue::new(RECENT_OUTPUT_CAPACITY);
-        recent.push("hello\n".to_string());
-        assert_eq!(crash_log_tail(&recent), "hello\n");
-        let entry = format_crash_entry(
-            "1.2.8-dev",
-            "2026-11-15T00:00:00Z",
-            "quake-anthology",
-            &argv,
-            "boom",
-            "hello",
-        );
-        assert!(entry.contains("Quake Anthology 1.2.8-dev"));
-        assert!(!entry.contains("hunter2"));
-        assert!(entry.contains("--- recent output ---"));
-    }
-
-    // -- Wave-8 wiring tests -------------------------------------------------
-
-    fn component_update(
-        revision: i64,
-        provider: &str,
-        command_base: i64,
-        sequences: &[i64],
-        game_revision: i64,
-        with_state: bool,
-    ) -> quake_persistence::unified_components::UnifiedComponentUpdate {
-        use quake_persistence::unified_components::{
-            ComponentCommand, UnifiedComponentSource, UnifiedComponentUpdate,
-        };
-        use quake_persistence::unified_frame_values::PresentationOwner;
-        UnifiedComponentUpdate {
-            revision,
-            sources: vec![UnifiedComponentSource {
-                owner: PresentationOwner {
-                    provider: provider.to_string(),
-                    generation: 1,
-                },
-                identity: quake_contracts::mods::ModIdentity {
-                    selection: ModSelection {
-                        product: "baseq3".to_string(),
-                        id: "mod1".to_string(),
-                    },
-                    source_provider: "q3:game".to_string(),
-                    source_content: "q3:baseq3:1:baseq3".to_string(),
-                    declaration_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                        .to_string(),
-                    modules: Vec::new(),
-                    providers: Vec::new(),
-                },
-                generation: 0,
-                abi: "q3-modern".to_string(),
-                runtime: "qvm-scene".to_string(),
-                game_state_revision: game_revision,
-                game_state: if with_state {
-                    Some(quake_persistence::presentation_game_state::SourceGameStateRecord {
-                        string_offsets: [0; 1024],
-                        string_data: vec![0; 16000],
-                        data_count: 1,
-                    })
-                } else {
-                    None
-                },
-                command_base,
-                commands: sequences
-                    .iter()
-                    .map(|sequence| ComponentCommand {
-                        sequence: *sequence,
-                        arguments: vec!["cmd".to_string()],
-                    })
-                    .collect(),
-            }],
-            native: Vec::new(),
+impl ApplicationCommandRequest {
+    /// Application-level command (`target: "application"`).
+    pub fn application(name: &str, arguments: Vec<String>) -> Self {
+        Self {
+            target: "application".to_string(),
+            name: name.to_string(),
+            arguments,
+            seat: None,
+            has_source: false,
         }
     }
 
-    #[test]
-    fn component_receiver_echoes_ack() {
-        use crate::monster_sources_app::SimulationAuthority;
-        let mut receiver = ComponentReceiver::register_default();
-        assert_eq!(receiver.accepted_revision(), 0);
-        let ack = receiver
-            .received_update(&component_update(1, "q3:game", 0, &[1, 2], 0, false))
-            .unwrap();
-        assert_eq!(ack.revision, 1);
-        assert_eq!(ack.providers, vec!["q3:game".to_string()]);
-        assert_eq!(ack.native_providers, Vec::<String>::new());
-        assert_eq!(receiver.accepted_revision(), 1);
-        assert_eq!(receiver.source_providers(), vec!["q3:game".to_string()]);
-        // Consecutive revision echoes; gap fails with the TS message.
-        let ack = receiver
-            .received_update(&component_update(2, "q3:game", 2, &[3], 0, false))
-            .unwrap();
-        assert_eq!(ack.revision, 2);
-        assert_eq!(
-            receiver.received_update(&component_update(4, "q3:game", 3, &[4], 0, false)),
-            Err("Remote component reliable revision is not consecutive".to_string())
-        );
-        // Command window gap fails even at the right revision.
-        assert_eq!(
-            receiver.received_update(&component_update(3, "q3:game", 2, &[4], 0, false)),
-            Err("Remote component reliable command history has a gap".to_string())
-        );
-        // Application registers the default receiver at open.
-        let mut options = ApplicationOptions::default();
-        options.product = "q3-classic-baseq3".to_string();
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(application.component_receiver().accepted_revision(), 0);
-        let ack = application
-            .component_receiver_mut()
-            .received_update(&component_update(1, "q3:game", 0, &[], 0, false))
-            .unwrap();
-        assert_eq!(ack.revision, 1);
-        assert_eq!(
-            application.bot_authority(),
-            SimulationAuthority::Q3
-        );
-        // Closed receiver fails like TS `current()`.
-        let mut receiver = ComponentReceiver::register_default();
-        receiver.close();
-        assert_eq!(
-            receiver.received_update(&component_update(1, "q3:game", 0, &[], 0, false)),
-            Err("Remote component collection is retired".to_string())
-        );
-    }
-
-    #[test]
-    fn cli_fields_recorded_in_plan_and_application() {
-        let plan = Bootstrap::plan_from_args(&args(&[
-            "--game",
-            "q1-classic-id1",
-            "--map-game",
-            "q1-rerelease-id1",
-            "--movement",
-            "q2",
-            "--character",
-            "q3",
-            "--model",
-            "sarge",
-            "--bot-skill",
-            "4",
-            "--render-worker",
-            "1",
-            "-condebug",
-            "--hidden",
-            "--allow-load-paths",
-            "--user-content-root",
-            "/tmp/user",
-            "--vm-game",
-            "1",
-            "--progs",
-            "progs.dat",
-            "--q2-game",
-            "game.dll",
-        ]))
-        .unwrap();
-        assert_eq!(plan.map_product.as_deref(), Some("q1-rerelease-id1"));
-        assert_eq!(plan.effective_map_product(), "q1-rerelease-id1");
-        assert_eq!(plan.movement, GameFamily::Q2);
-        assert_eq!(plan.character, GameFamily::Q3);
-        assert_eq!(plan.character_model, "sarge");
-        assert_eq!(plan.bot_skill, Some(4));
-        assert_eq!(plan.render_worker, Some(true));
-        assert!(plan.console_debug);
-        assert!(plan.hidden);
-        assert!(plan.allow_load_paths);
-        assert_eq!(plan.user_content_root.as_deref(), Some("/tmp/user"));
-        assert_eq!(plan.vm_game, Some(1));
-        assert_eq!(plan.quake_c_program.as_deref(), Some("progs.dat"));
-        assert_eq!(plan.q2_game_library.as_deref(), Some("game.dll"));
-        // Application exposes the same CLI-consumed fields.
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.map_product = Some("q1-rerelease-id1".to_string());
-        options.bot_skill = Some(4);
-        options.user_content_root = Some("/tmp/user".to_string());
-        options.allow_load_paths = true;
-        options.hidden = true;
-        options.console_debug = true;
-        options.render_worker = Some(true);
-        let application = Application::open(options).unwrap();
-        assert_eq!(application.effective_map_product(), "q1-rerelease-id1");
-        assert_eq!(application.bot_skill(), Some(4));
-        assert_eq!(application.user_content_root(), Some("/tmp/user"));
-        assert!(application.allow_load_paths());
-        assert!(application.is_hidden());
-        assert!(application.console_debug());
-        assert_eq!(application.render_worker(), Some(true));
-        assert_eq!(application.character().1, "sarge");
-    }
-
-    fn test_mount(
-        product: &str,
-        members: Vec<(&str, &[u8])>,
-    ) -> quake_content::mount_gate::MountedContent {
-        use quake_content::mount_gate::{
-            digest_bytes, Mount, MountKind, MountOptions, MountPlan, MountedContent, SourceInput,
-        };
-        let plan = MountPlan {
-            id: format!("plan:{product}"),
-            mounts: vec![Mount {
-                identity: quake_contracts::content::MountIdentity {
-                    content: product.to_string(),
-                    id: "archive".to_string(),
-                    generation: 1,
-                },
-                kind: MountKind::Archive {
-                    archive_path: format!("{product}.pk3"),
-                    archive_digest: digest_bytes(product.as_bytes()),
-                    format: "pak".to_string(),
-                },
-                user: false,
-            }],
-            default_order: vec!["archive".to_string()],
-            prefix_orders: Vec::new(),
-        };
-        MountedContent::open_plan(
-            plan,
-            vec![SourceInput::Archive {
-                mount_index: 0,
-                members: members
-                    .into_iter()
-                    .map(|(path, bytes)| (path.to_string(), bytes.to_vec()))
-                    .collect(),
-            }],
-            MountOptions::default(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn bot_catalog_wires_mounted_content() {
-        use crate::monster_sources_app::{BotAssetCatalog, BotAssetKind, SimulationAuthority};
-        let primary = test_mount(
-            "q1-classic-id1",
-            vec![("bots/weapons.txt", b"native".as_slice()), ("bots/rogue.txt", b"r".as_slice())],
-        );
-        let q3 = test_mount("q3-baseq3", vec![("bots/default.txt", b"q3".as_slice())]);
-        let catalog = MountedBotAssetCatalog::from_mounts(
-            vec![
-                ("q1-classic-id1".to_string(), primary),
-                ("q3-baseq3".to_string(), q3),
-                (
-                    "q1-rerelease-id1".to_string(),
-                    test_mount("q1-rerelease-id1", vec![("bots/extra.txt", b"e".as_slice())]),
-                ),
-            ],
-            "q1-classic-id1",
-            "q3-baseq3",
-            "english",
-        );
-        assert!(catalog.has_weapon_knowledge("primary"));
-        assert!(catalog.has_weapon_knowledge("q1-classic-id1"));
-        assert!(!catalog.has_weapon_knowledge("q3-baseq3"));
-        assert!(catalog.bot_files("primary").contains(&"weapons.txt".to_string()));
-        assert!(catalog.bot_files("primary").contains(&"rogue.txt".to_string()));
-        assert_eq!(catalog.sibling("q1").as_deref(), Some("q1-rerelease-id1"));
-        assert_eq!(catalog.sibling("q2"), None);
-        assert_eq!(catalog.q3_product(), "q3-baseq3");
-        assert_eq!(catalog.language(), "english");
-        // Loaded through the TS decision tree: native weapons select rerelease.
-        let assets = catalog.load_bot_assets(SimulationAuthority::Q1, false).unwrap();
-        assert_eq!(assets.kind, BotAssetKind::Rerelease);
-        assert!(assets.robot_files.contains(&"weapons.txt".to_string()));
-        // Q3 authority wins without native files.
-        let empty_primary = test_mount("q1-classic-id1", vec![]);
-        let q3_mount = test_mount("q3-baseq3", vec![("bots/default.txt", b"q3".as_slice())]);
-        let fallback = MountedBotAssetCatalog::from_mounts(
-            vec![
-                ("q1-classic-id1".to_string(), empty_primary),
-                ("q3-baseq3".to_string(), q3_mount),
-            ],
-            "q1-classic-id1",
-            "q3-baseq3",
-            "english",
-        );
-        let assets = fallback.load_bot_assets(SimulationAuthority::Q1, false).unwrap();
-        assert_eq!(assets.kind, BotAssetKind::Q3);
-        // Archive bridge: real PAK members resolve through `open_archive_file`.
-        let dir = std::env::temp_dir().join(format!(
-            "quake-bootstrap-botcat-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pak_path = dir.join("bots.pak");
-        let mut bytes = b"PACK".to_vec();
-        bytes.extend(12u32.to_le_bytes());
-        bytes.extend_from_slice(&(2 * 64u32).to_le_bytes());
-        let mut offset = 12u32 + 128;
-        for (path, payload) in [("bots/weapons.txt", &b"native"[..]), ("bots/a.txt", &b"a"[..])] {
-            let mut entry = vec![0u8; 64];
-            entry[..path.len()].copy_from_slice(path.as_bytes());
-            entry[56..60].copy_from_slice(&offset.to_le_bytes());
-            entry[60..64].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&entry);
-            offset += payload.len() as u32;
+    /// Seat-targeted command (the `"client"` / `"source"` /
+    /// `"component-client"` legs of `ApplicationCommandRequest`).
+    pub fn for_seat(target: &str, name: &str, arguments: Vec<String>, seat: SeatId) -> Self {
+        Self {
+            target: target.to_string(),
+            name: name.to_string(),
+            arguments,
+            seat: Some(seat),
+            has_source: false,
         }
-        bytes.extend_from_slice(b"nativea");
-        std::fs::write(&pak_path, &bytes).unwrap();
-        let mounted = open_archive_mount(
-            "q1-classic-id1",
-            pak_path.to_str().unwrap(),
-            None,
-        )
-        .unwrap();
-        assert!(mounted.exists("bots/weapons.txt").unwrap());
-        assert!(mounted_bot_files(&mounted).contains(&"weapons.txt".to_string()));
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Embedder-side application host (`ApplicationHost` in
+/// `application.ts`): the console sink plus the embedder's
+/// optional lobby, rankings, LLM, save-root and loading state.
+/// The optional legs default to absent (headless), so a host that
+/// only prints console text needs no overrides. Extends
+/// [`crate::console_log::PrintHost`] (the `print` sink
+/// `hostWithConsoleLog` wraps).
+pub trait ApplicationHost: crate::console_log::PrintHost {
+    /// Save root (`saveDirectory` in TS; `None` falls back to the
+    /// user-data `saves` root).
+    fn save_directory(&self) -> Option<&Path> {
+        None
     }
 
-    #[test]
-    fn q1_fog_resolution_into_presentation_event() {
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("fog");
-        let actor = owner.actor(0, 0);
-        let initial = Q1FogTransition {
-            previous: Q1Fog { density: 0.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
-            target: Q1Fog { density: 0.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
-            start: 0.0,
-            duration: 0.0,
-        };
-        let mut host = Q1FogPresentationHost::new("q1:base", Vec::new(), initial);
-        let context = Q1FogPresentationContext {
-            sequence: 7,
-            content: "q1:base".to_string(),
-            seconds: 12.0,
-            source_entity: Some(Some(3.0)),
-        };
-        let events = host.update(
-            &context,
-            &Q1Fog { density: 0.5, color: Vec3 { x: 1.0, y: 2.0, z: 0.0 } },
-            2.0,
-            5.0,
-            Some(actor.clone()),
-            &|candidate| candidate.equals(&actor),
-        );
-        assert_eq!(events.len(), 1);
-        let event = &events[0];
-        assert_eq!(event.sequence, 7);
-        assert_eq!(event.recipient, Some(actor.clone()));
-        match &event.event {
-            SimulationPresentationEvent::Q1Fog { event } => {
-                assert_eq!(event.player, Some(actor.clone()));
-                assert_eq!(event.transition.target.density, 0.5);
-                // Color channels clamp to 0..1, sky factor clamps to 0..1.
-                assert_eq!(event.transition.target.color.y, 1.0);
-                assert_eq!(event.sky_factor, 1.0);
+    /// Read-only save roots from other engines
+    /// (`externalSaveDirectories` in TS).
+    fn external_save_directories(&self) -> &[PathBuf] {
+        &[]
+    }
+
+    /// Ranking service game key (`rankings.gameKey` in TS), when a
+    /// ranking provider is bound.
+    fn rankings_game_key(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether a local match-rankings service is bound
+    /// (`localRankings` in TS).
+    fn local_rankings_present(&self) -> bool {
+        false
+    }
+
+    /// Whether a retained lobby is bound (`lobby` in TS).
+    fn lobby_present(&self) -> bool {
+        false
+    }
+
+    /// Whether an LLM settings/command surface is bound (`llm` in TS).
+    fn llm_present(&self) -> bool {
+        false
+    }
+
+    /// Whether window visibility is deferred until first frame
+    /// (`loading.deferWindowVisibility` in TS).
+    fn defer_window_visibility(&self) -> bool {
+        false
+    }
+
+    /// Loading-stage announcement (`loading.stage` in TS).
+    fn loading_stage(&mut self, _message: &str) {}
+}
+
+/// Headless `ApplicationHost`: captures console output and loading
+/// stages in memory (the headless equivalent of the embedder's
+/// console + loading sink). Save roots, ranking keys and the
+/// lobby/LLM flags carry the embedder's optional state.
+pub struct LocalApplicationHost {
+    save_directory: Option<PathBuf>,
+    external_save_directories: Vec<PathBuf>,
+    rankings_game_key: Option<String>,
+    lobby_present: bool,
+    llm_present: bool,
+    defer_window_visibility: bool,
+    print_output: Vec<String>,
+    loading_stages: Vec<String>,
+}
+
+impl LocalApplicationHost {
+    /// Empty host: no save roots, no lobby/LLM, no ranking key.
+    pub fn new() -> Self {
+        Self {
+            save_directory: None,
+            external_save_directories: Vec::new(),
+            rankings_game_key: None,
+            lobby_present: false,
+            llm_present: false,
+            defer_window_visibility: false,
+            print_output: Vec::new(),
+            loading_stages: Vec::new(),
+        }
+    }
+
+    /// With a save root (`saveDirectory` in TS).
+    pub fn with_save_directory(mut self, directory: PathBuf) -> Self {
+        self.save_directory = Some(directory);
+        self
+    }
+
+    /// With read-only save roots from other engines
+    /// (`externalSaveDirectories` in TS).
+    pub fn with_external_save_directories(mut self, directories: Vec<PathBuf>) -> Self {
+        self.external_save_directories = directories;
+        self
+    }
+
+    /// With a ranking game key (`rankings.gameKey` in TS).
+    pub fn with_rankings_game_key(mut self, game_key: String) -> Self {
+        self.rankings_game_key = Some(game_key);
+        self
+    }
+
+    /// Mark the retained lobby as bound (`lobby` in TS).
+    pub fn with_lobby(mut self, present: bool) -> Self {
+        self.lobby_present = present;
+        self
+    }
+
+    /// Mark the LLM surface as bound (`llm` in TS).
+    pub fn with_llm(mut self, present: bool) -> Self {
+        self.llm_present = present;
+        self
+    }
+
+    /// Defer window visibility (`loading.deferWindowVisibility`).
+    pub fn with_defer_window_visibility(mut self, defer: bool) -> Self {
+        self.defer_window_visibility = defer;
+        self
+    }
+
+    /// Captured console output (`print`).
+    pub fn print_output(&self) -> &[String] {
+        &self.print_output
+    }
+
+    /// Captured loading stages (`loading.stage`).
+    pub fn loading_stages(&self) -> &[String] {
+        &self.loading_stages
+    }
+
+    /// Drain the captured console output.
+    pub fn take_print_output(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.print_output)
+    }
+}
+
+impl Default for LocalApplicationHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::console_log::PrintHost for LocalApplicationHost {
+    fn print(&mut self, text: &str) {
+        self.print_output.push(text.to_string());
+    }
+}
+
+impl ApplicationHost for LocalApplicationHost {
+    fn save_directory(&self) -> Option<&Path> {
+        self.save_directory.as_deref()
+    }
+
+    fn external_save_directories(&self) -> &[PathBuf] {
+        &self.external_save_directories
+    }
+
+    fn rankings_game_key(&self) -> Option<&str> {
+        self.rankings_game_key.as_deref()
+    }
+
+    fn lobby_present(&self) -> bool {
+        self.lobby_present
+    }
+
+    fn llm_present(&self) -> bool {
+        self.llm_present
+    }
+
+    fn defer_window_visibility(&self) -> bool {
+        self.defer_window_visibility
+    }
+
+    fn loading_stage(&mut self, message: &str) {
+        self.loading_stages.push(message.to_string());
+    }
+}
+
+/// `Application.operatorHost` (`operatorHost` in `application.ts`):
+/// wraps a host so console output can be redirected to the server
+/// operator's output while it is bound, falling back to the
+/// wrapped host's `print` otherwise. All other host state is
+/// delegated (`{...host}` spread in TS).
+pub struct OperatorHost<H: ApplicationHost> {
+    host: H,
+    write: Option<Vec<String>>,
+}
+
+impl<H: ApplicationHost> OperatorHost<H> {
+    /// Wrap `host` with operator-output redirection, initially unbound.
+    pub fn new(host: H) -> Self {
+        Self { host, write: None }
+    }
+
+    /// Whether operator output is currently bound.
+    pub fn write_active(&self) -> bool {
+        self.write.is_some()
+    }
+
+    /// Bind operator output (`operatorOutput.write` in TS).
+    pub fn bind_operator_output(&mut self) {
+        if self.write.is_none() {
+            self.write = Some(Vec::new());
+        }
+    }
+
+    /// Unbind operator output, restoring the wrapped host's `print`.
+    pub fn unbind_operator_output(&mut self) {
+        self.write = None;
+    }
+
+    /// Drain the captured operator output.
+    pub fn drained_operator_output(&mut self) -> Vec<String> {
+        // Draining reads the sink; the binding stays active (TS
+        // `operatorOutput.write` remains bound until unbind).
+        self.write.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The wrapped host.
+    pub fn inner(&self) -> &H {
+        &self.host
+    }
+
+    /// The wrapped host mutably.
+    pub fn inner_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
+}
+
+impl<H: ApplicationHost> crate::console_log::PrintHost for OperatorHost<H> {
+    fn print(&mut self, text: &str) {
+        if let Some(write) = self.write.as_mut() {
+            write.push(text.to_string());
+        } else {
+            self.host.print(text);
+        }
+    }
+}
+
+impl<H: ApplicationHost> ApplicationHost for OperatorHost<H> {
+    fn save_directory(&self) -> Option<&Path> {
+        self.host.save_directory()
+    }
+
+    fn external_save_directories(&self) -> &[PathBuf] {
+        self.host.external_save_directories()
+    }
+
+    fn rankings_game_key(&self) -> Option<&str> {
+        self.host.rankings_game_key()
+    }
+
+    fn local_rankings_present(&self) -> bool {
+        self.host.local_rankings_present()
+    }
+
+    fn lobby_present(&self) -> bool {
+        self.host.lobby_present()
+    }
+
+    fn llm_present(&self) -> bool {
+        self.host.llm_present()
+    }
+
+    fn defer_window_visibility(&self) -> bool {
+        self.host.defer_window_visibility()
+    }
+
+    fn loading_stage(&mut self, message: &str) {
+        self.host.loading_stage(message);
+    }
+}
+
+/// `Application.operatorHost` entry point (`openSource` wraps the
+/// embedder's host this way before opening the first world).
+pub fn operator_host<H: ApplicationHost>(host: H) -> OperatorHost<H> {
+    OperatorHost::new(host)
+}
+
+/// `Application.hostPrint` (`hostPrint` in `application.ts`): the
+/// print closure over a host. In Rust this is a call through the
+/// host itself; the free function keeps the TS call sites (`print:
+/// Application.hostPrint(host)`) readable.
+pub fn host_print<H: ApplicationHost>(host: &mut H, text: &str) {
+    host.print(text);
+}
+
+/// `Application.frontendPrint` (`frontendPrint` in
+/// `application.ts`): prints to the host and to every local seat
+/// console. `locals` are the graphical presentation's local
+/// consoles (`owner.application.graphical.input.locals` in TS).
+pub fn frontend_print<H: ApplicationHost>(
+    host: &mut H,
+    locals: &mut [&mut dyn crate::console_log::PrintHost],
+    text: &str,
+) {
+    host.print(text);
+    for local in locals.iter_mut() {
+        local.print(text);
+    }
+}
+
+/// Restored session-client selection (`SavedApplicationClients` in
+/// `application.ts`): the ordered restored client identities plus
+/// the added/removed session clients around a save restore, and
+/// bot-identity resolution for the saved transport. Client
+/// identities ride [`crate::app_bots_service::BotClientId`] (slot +
+/// generation mirror `SessionClient`).
+pub struct SavedApplicationClients {
+    /// Restored client identities in save slot order (`clients` in TS).
+    pub clients: Vec<crate::app_bots_service::BotClientId>,
+    /// Session clients opened for this restore (`added` in TS).
+    pub added: Vec<crate::app_bots_service::BotClientId>,
+    /// Previous bot clients retired by this restore (`removed` in TS).
+    pub removed: Vec<crate::app_bots_service::BotClientId>,
+    saved_bots: HashMap<u32, crate::app_bots_service::BotClientId>,
+    restored_bots: HashMap<u32, crate::app_bots_service::BotClientId>,
+}
+
+impl SavedApplicationClients {
+    /// Resolve a saved bot identity to its restored live client
+    /// (`resolveBotClient` in TS): matches only when the saved
+    /// slot's generation is unchanged.
+    pub fn resolve_bot_client(
+        &self,
+        saved: &crate::app_bots_service::BotClientId,
+    ) -> Option<crate::app_bots_service::BotClientId> {
+        match self.saved_bots.get(&saved.slot) {
+            Some(saved_client) if saved_client.generation == saved.generation => {
+                self.restored_bots.get(&saved.slot).copied()
             }
-            other => panic!("expected Q1Fog presentation event, got {other:?}"),
+            _ => None,
         }
-        // Unknown content yields no presentation events (TS `accepts` gate).
-        let foreign = Q1FogPresentationContext {
-            sequence: 8,
-            content: "q1:other".to_string(),
-            seconds: 13.0,
-            source_entity: None,
-        };
-        assert!(host
-            .update(
-                &foreign,
-                &Q1Fog { density: 1.0, color: Vec3 { x: 0.0, y: 0.0, z: 0.0 } },
-                1.0,
-                0.5,
-                None,
-                &|_| true,
-            )
-            .is_empty());
-        // Global update re-applies to the retained actor; retire clears it.
-        let context = Q1FogPresentationContext {
-            sequence: 9,
-            content: "q1:base".to_string(),
-            seconds: 14.0,
-            source_entity: None,
-        };
-        let events = host.update(
-            &context,
-            &Q1Fog { density: 0.25, color: Vec3 { x: 0.1, y: 0.2, z: 0.3 } },
-            1.0,
-            0.5,
-            None,
-            &|candidate| candidate.equals(&actor),
+    }
+}
+
+/// Prepare restored session clients (`prepareSavedClients` in
+/// `application.ts`): matches the session's human clients to the
+/// non-bot save slots, rejects closed current bots, conflicts
+/// between saved bot slots and local seats, and client slots with
+/// no restored identity.
+///
+/// `slots` are the save's client slots, `saved_bot_clients` the
+/// saved transport's bot identities, `previous_bots` the live bot
+/// identities before the restore, `human_clients` the live session
+/// human-client identities, `closed_clients` the live clients
+/// already closed, and `local_seat_client_slots` the local seats'
+/// client slots.
+///
+/// The Rust bot clients are plain slot/generation identities
+/// (`app_bots_service::BotClientId` mirrors `SessionClient`), so
+/// the TS cleanup leg (`client.close()` on the added clients,
+/// collapsing into `AggregateError`) is a no-op here: on failure
+/// the selection is dropped and the single cause is returned.
+pub fn prepare_saved_clients(
+    slots: &[u32],
+    saved_bot_clients: &[crate::app_bots_service::BotClientId],
+    previous_bots: &[crate::app_bots_service::BotClientId],
+    human_clients: &[crate::app_bots_service::BotClientId],
+    closed_clients: &[crate::app_bots_service::BotClientId],
+    local_seat_client_slots: &[u32],
+) -> Result<SavedApplicationClients, String> {
+    let previous: HashMap<u32, crate::app_bots_service::BotClientId> = previous_bots
+        .iter()
+        .map(|client| (client.slot, *client))
+        .collect();
+    let saved: HashMap<u32, crate::app_bots_service::BotClientId> = saved_bot_clients
+        .iter()
+        .map(|client| (client.slot, *client))
+        .collect();
+    let human_slots: Vec<u32> = slots
+        .iter()
+        .copied()
+        .filter(|slot| !saved.contains_key(slot))
+        .collect();
+    if human_clients.len() != human_slots.len()
+        || human_clients
+            .iter()
+            .any(|client| !human_slots.contains(&client.slot))
+    {
+        return Err(
+            "Saved human players do not match the connected session client slots".to_string(),
         );
-        assert_eq!(events.len(), 2);
-        host.retire(&actor);
-        assert_eq!(host.presentation(&context).len(), 1);
-        // Stateless one-shot resolution carries the same variant + clamps.
-        let one_shot = resolve_q1_fog_event(
-            &context,
-            Some(actor.clone()),
-            Q1Fog { density: 0.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
-            Q1Fog { density: -1.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
-            1.0,
-            -2.0,
-        );
-        match &one_shot.event {
-            SimulationPresentationEvent::Q1Fog { event } => {
-                assert_eq!(event.transition.target.density, 0.0);
-                assert_eq!(event.sky_factor, 0.0);
+    }
+    for slot in local_seat_client_slots {
+        if saved.contains_key(slot) || !human_clients.iter().any(|client| client.slot == *slot) {
+            return Err("Saved bot slots conflict with a local seat".to_string());
+        }
+    }
+    let mut added = Vec::new();
+    let mut restored: HashMap<u32, crate::app_bots_service::BotClientId> = HashMap::new();
+    for bot in saved_bot_clients {
+        if let Some(existing) = previous.get(&bot.slot) {
+            if closed_clients.contains(existing) {
+                return Err("Current bot client is closed".to_string());
             }
-            other => panic!("expected Q1Fog presentation event, got {other:?}"),
+            restored.insert(bot.slot, *existing);
+        } else {
+            added.push(*bot);
+            restored.insert(bot.slot, *bot);
+        }
+    }
+    let mut clients = Vec::new();
+    for slot in slots {
+        if let Some(client) = restored.get(slot) {
+            clients.push(*client);
+        } else if let Some(client) = human_clients.iter().find(|client| client.slot == *slot) {
+            clients.push(*client);
+        } else {
+            return Err("Saved client slot has no restored session identity".to_string());
+        }
+    }
+    let removed = previous_bots
+        .iter()
+        .copied()
+        .filter(|client| !saved.contains_key(&client.slot))
+        .collect();
+    Ok(SavedApplicationClients {
+        clients,
+        added,
+        removed,
+        saved_bots: saved,
+        restored_bots: restored,
+    })
+}
+
+/// One local Q3 guest seat (`LocalQ3GuestSeat` in `application.ts`):
+/// a single authoritative simulation owns every local and remote
+/// player's game state, so this is the QVM guest's per-seat view.
+/// `S` is the guest client state (`LocalQ3ClientState`), `C` the
+/// seat cvar registry (`CvarRegistry`), and `P` the bound Q3
+/// presentation client (`ApplicationQ3Client`, `None` until the
+/// seat binds).
+pub struct LocalQ3GuestSeat<S, C, P> {
+    /// Guest client state.
+    pub state: S,
+    /// Seat cvar registry.
+    pub cvars: C,
+    /// Last published userinfo (mutable in TS).
+    pub userinfo: String,
+    /// Bound Q3 presentation client, when the seat is live.
+    pub client: Option<P>,
+}
+
+impl<S, C, P> LocalQ3GuestSeat<S, C, P> {
+    /// Bind a seat record (`world.seats.set` in TS).
+    pub fn new(state: S, cvars: C, userinfo: String, client: Option<P>) -> Self {
+        Self {
+            state,
+            cvars,
+            userinfo,
+            client,
         }
     }
 
-    // -- W13 local orchestration tests --------------------------------------
+    /// Whether the seat has its presentation client bound.
+    pub fn is_client_bound(&self) -> bool {
+        self.client.is_some()
+    }
+}
 
-    #[test]
-    fn change_level_rebuilds_and_bumps_generation() {
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        let mut application = Application::open(options).unwrap();
-        let generation = application.world_generation();
-        let outcome = application.change_level("start", "").unwrap();
-        assert_eq!(outcome.map, "maps/start.bsp");
-        assert_eq!(outcome.world_generation, generation + 1);
-        assert_eq!(outcome.route, ChangeLevelRoute::ReplaceWorld);
-        assert_eq!(application.world_operation(), WorldOperation::Idle);
-        assert!(application.change_level("../evil", "").is_err());
+/// Local Q3 guest world (`LocalQ3GuestWorld` in `application.ts`):
+/// the QVM guest authority, the per-seat guest state keyed by seat
+/// (`seats` in TS), and the pending command ring carried across
+/// world replacements (`pendingCommands` in TS, capacity 16384).
+/// The worlds are rebuilt per map; the browser below outlives them.
+pub struct LocalQ3GuestWorld<S, C, P> {
+    /// World-channel sound entity (`worldSound` in TS).
+    pub world_sound: ActorId,
+    /// Q3 application-server authority
+    /// (`createQ3ApplicationServerHost` in TS).
+    pub authority: crate::sim_family_sessions::Q3ApplicationServerAuthority,
+    /// Guest seat state by seat (`seats` in TS).
+    pub seats: HashMap<SeatId, LocalQ3GuestSeat<S, C, P>>,
+    /// Pending commands for the next world (`pendingCommands`).
+    pub pending_commands: quake_foundation::EventRing<ApplicationCommandRequest>,
+}
+
+impl<S, C, P> LocalQ3GuestWorld<S, C, P> {
+    /// Open a guest world over `authority` (TS: `authority.prepare`
+    /// runs after this in `openSource` / `stageWorld`).
+    pub fn new(
+        world_sound: ActorId,
+        authority: crate::sim_family_sessions::Q3ApplicationServerAuthority,
+    ) -> Self {
+        Self {
+            world_sound,
+            authority,
+            seats: HashMap::new(),
+            pending_commands: quake_foundation::EventRing::new(LOCAL_Q3_GUEST_COMMAND_CAPACITY),
+        }
     }
 
-    #[test]
-    fn change_level_routes_q2_offline_campaign_native() {
-        let mut options = ApplicationOptions::default();
-        options.product = "q2-classic-baseq2".to_string();
-        options.mode = crate::app_options::GameMode::Singleplayer;
-        let mut application = Application::open(options).unwrap();
-        let outcome = application.change_level("base1", "start").unwrap();
-        assert_eq!(outcome.route, ChangeLevelRoute::NativeTravel);
-        assert_eq!(outcome.spawn_point, "start");
+    /// World sound minted for the `local-qvm-world-audio` owner
+    /// (`createIdentityOwner("local-qvm-world-audio").actor(1022,
+    /// 0)` in `application.ts`).
+    pub fn local_world_sound() -> ActorId {
+        quake_contracts::identity::create_identity_owner("local-qvm-world-audio")
+            .actor(LOCAL_Q3_GUEST_WORLD_SOUND_SLOT, 0)
     }
 
-    #[test]
-    fn save_and_load_round_trip_through_resume_record() {
-        let root = std::env::temp_dir().join(format!(
-            "w13-bootstrap-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        let mut application = Application::open(options).unwrap();
-        let saved = application
-            .save_game(&root, &["quicksave"], false)
-            .unwrap();
-        assert_eq!(saved.format, "shared");
-        assert!(std::path::Path::new(&saved.path).exists());
-        // Bad save args surface the `save_requests` usage verbatim.
-        assert!(application.save_game(&root, &[], false).is_err());
-        let loaded = application.load_game(&saved.path, None).unwrap();
-        assert_eq!(loaded.map, "maps/base1.bsp");
-        assert_eq!(loaded.seats, vec![0]);
-        assert_eq!(application.world_operation(), WorldOperation::Idle);
-        std::fs::remove_dir_all(&root).ok();
+    /// Admit one pending command (`queueLocalGuestCommand` in TS;
+    /// routing to the application's `requestedCommands` instead
+    /// when this world is the live one stays with the caller).
+    /// Returns the ring id, or 0 when the ring is full (ordinary
+    /// backpressure, matching `EventRing`).
+    pub fn queue_command(&mut self, command: ApplicationCommandRequest) -> u64 {
+        self.pending_commands.append(command)
     }
 
-    #[test]
-    fn load_rejected_while_hosting() {
-        let mut options = ApplicationOptions::default();
-        options.network = crate::app_options::NetworkConfig::NativeServer {
-            host: "0.0.0.0".to_string(),
-            port: 27015,
-        };
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(
-            application.load_game("/nonexistent", None),
-            Err("Save/load unavailable while hosting a network game.".to_string())
-        );
+    /// Bind a guest seat record (the `world.seats.set` leg of
+    /// `prepareLocalGuestSeat` in TS).
+    pub fn admit_seat(&mut self, seat: SeatId, local: LocalQ3GuestSeat<S, C, P>) {
+        self.seats.insert(seat, local);
     }
 
-    #[test]
-    fn video_restart_request_and_drain() {
-        let mut application = Application::open(ApplicationOptions::default()).unwrap();
-        assert_eq!(application.video_generation(), 0);
-        assert!(application.drain_video_restart().unwrap().is_none());
-        let request = application
-            .request_video_restart(Some(VideoRestartKind::Cpu), false)
-            .unwrap();
-        assert_eq!(request.kind, VideoRestartKind::Cpu);
-        assert!(application.video_pending());
-        assert_eq!(
-            application.request_video_restart(None, true),
-            Err("vid_restart is a local client command.".to_string())
-        );
-        let outcome = application.drain_video_restart().unwrap().unwrap();
-        assert_eq!(outcome.generation, 1);
-        assert_eq!(application.video_generation(), 1);
-        assert!(!application.video_pending());
-        application.close();
-        assert_eq!(
-            application.request_video_restart(None, false),
-            Err("Video restart owner has retired".to_string())
-        );
+    /// Guest seat state for `seat`, when bound.
+    pub fn seat(&self, seat: &SeatId) -> Option<&LocalQ3GuestSeat<S, C, P>> {
+        self.seats.get(seat)
     }
 
-    #[test]
-    fn seat_join_drop_drive_the_ledger() {
-        let mut options = ApplicationOptions::default();
-        options.seats = 2;
-        options.product = "q1-classic-id1".to_string();
-        let mut application = Application::open(options).unwrap();
-        assert_eq!(application.local_seats().len(), 2);
-        // Join admits a third local past the `-seats` seed (cap is four).
-        let added = application.join_local_seat().unwrap();
-        assert_eq!(added.seat_index, 2);
-        assert_eq!(application.local_seats().len(), 3);
-        let removed = application.drop_local_seat(1).unwrap();
-        assert_eq!(removed.seat_index, 1);
-        assert_eq!(application.local_seats().len(), 2);
-        // The ledger regrows to three; the server slot pool stays
-        // occupied by the retained simulation client, so the next join
-        // fails on slots (no hot-remove kernel) rather than seat capacity.
-        application.join_local_seat().unwrap();
-        assert_eq!(
-            application.join_local_seat(),
-            Err("The server has no free player slots".to_string())
-        );
-        // A fresh four-seat world fails on seat capacity instead.
-        let mut full_options = ApplicationOptions::default();
-        full_options.seats = 4;
-        let mut full = Application::open(full_options).unwrap();
-        assert_eq!(
-            full.join_local_seat(),
-            Err("All local player slots are occupied".to_string())
-        );
-        assert_eq!(application.retirement_errors().len(), 0);
-        application.retire_step("probe", Err("boom".to_string()));
-        assert_eq!(application.retirement_errors()[0].label, "probe");
-        assert!(application.drop_local_seat(9).is_err());
+    /// Guest seat state mutably for `seat`, when bound.
+    pub fn seat_mut(&mut self, seat: &SeatId) -> Option<&mut LocalQ3GuestSeat<S, C, P>> {
+        self.seats.get_mut(seat)
     }
 
-    #[test]
-    fn closed_application_rejects_orchestration() {
-        let mut application = Application::open(ApplicationOptions::default()).unwrap();
-        application.close();
-        assert!(application.is_closed());
-        assert!(application.change_level("start", "").is_err());
-        assert!(application.save_game(std::path::Path::new("."), &["x"], false).is_err());
-        assert!(application.join_local_seat().is_err());
-        assert_eq!(application.step(), Err("Application closed during step".to_string()));
+    /// Number of bound guest seats.
+    pub fn seat_count(&self) -> usize {
+        self.seats.len()
     }
+}
 
-    #[test]
-    fn lifecycle_matches_main_ts_precedence() {
-        assert_eq!(lifecycle_result(Ok(7), Ok(())), Ok(7));
-        assert_eq!(
-            lifecycle_result(Ok(7), Err("close".to_string())),
-            Err("close".to_string())
-        );
-        assert_eq!(
-            lifecycle_result(Err("run".to_string()), Err("close".to_string())),
-            Err("run".to_string())
-        );
-        assert_eq!(
-            lifecycle_result(Err("run".to_string()), Ok(())),
-            Err("run".to_string())
-        );
-        let options = ApplicationOptions::default();
-        assert!(splash_required(&options));
-        let mut dedicated = ApplicationOptions::default();
-        dedicated.dedicated = true;
-        assert!(!splash_required(&dedicated));
-        let mut hidden = ApplicationOptions::default();
-        hidden.hidden = true;
-        assert!(!splash_required(&hidden));
-    }
+/// Local Q3 guest server browser (`LocalQ3GuestBrowser` in
+/// `application.ts`): the startup server browser plus the Q3
+/// browser view driving it. `H` is the browser host
+/// (`app_server_browser_live::StartupServerBrowser`) and `V` the
+/// browser view (`Q3BrowserView` in
+/// `network/q3/browser-view.ts`; the Rust `StartupServerBrowser`
+/// already exposes the drive seam). The browser outlives world
+/// replacements (`guestBrowser` in TS).
+pub struct LocalQ3GuestBrowser<H, V> {
+    /// Startup server browser.
+    pub host: H,
+    /// Q3 browser view.
+    pub view: V,
+}
 
-    #[test]
-    fn lifecycle_runs_open_step_close() {
-        let outcome = run_lifecycle(ApplicationOptions::default()).unwrap();
-        assert!(outcome.closed);
-        assert!(outcome.splash_opened);
-        assert!(outcome.frames >= 1);
+impl<H, V> LocalQ3GuestBrowser<H, V> {
+    /// Open the browser pair (`openGuestBrowser` in `application.ts`).
+    pub fn new(host: H, view: V) -> Self {
+        Self { host, view }
     }
 }

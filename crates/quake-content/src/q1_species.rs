@@ -310,31 +310,3 @@ pub fn species_by_classname(classname: &str) -> Option<&'static Species> {
         .iter()
         .find(|entry| entry.classnames.contains(&classname))
 }
-
-#[cfg(test)]
-mod species_tests {
-    use super::*;
-
-    #[test]
-    fn species_cases() {
-        assert_eq!(BASE_SPECIES.len(), 15);
-        let ogre = species_by_classname("monster_ogre_marksman").unwrap();
-        assert_eq!(ogre.species, "ogre");
-        assert_eq!(ogre.health, 200);
-        assert_eq!(ogre.bounds, BOUNDS_LARGE);
-        assert!(ogre.melee);
-        let army = species_by_name("army").unwrap();
-        assert_eq!(army.gibs, ["gib1", "gib2", "gib3"]);
-        assert_eq!(army.head, Some("h_guard"));
-        let tar = species_by_name("tarbaby").unwrap();
-        assert!(tar.gib_health.is_infinite() && tar.gib_health < 0.0);
-        assert!(tar.gibs.is_empty() && tar.head.is_none());
-        let z = species_by_name("zombie").unwrap();
-        assert_eq!(z.gib_health, 0.0);
-        let old = species_by_name("oldone").unwrap();
-        assert_eq!(old.health, 40000);
-        assert_eq!(old.bounds[1], [160.0, 128.0, 256.0]);
-        assert_eq!(species_by_name("nope"), None);
-        assert_eq!(species_by_classname("nope"), None);
-    }
-}

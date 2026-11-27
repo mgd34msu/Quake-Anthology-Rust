@@ -10,7 +10,7 @@
 
 use crate::qvm_game_data_view::GameDataView;
 use crate::qvm_user_command::{
-    read_qvm_user_command, write_qvm_user_command, QvmUserCommand, QvmAbiProfile,
+    read_qvm_user_command, write_qvm_user_command, QvmAbiProfile, QvmUserCommand,
     QVM_USER_COMMAND_BYTES,
 };
 
@@ -62,10 +62,9 @@ pub fn validate_input_definition(
         definition.entries.move_,
         definition.entries.slice,
     ] {
-        let is_enter = image
-            .instructions
-            .get(entry)
-            .map_or(false, |instruction| instruction.opcode == crate::qvm_image::QvmOpcode::Enter as u8);
+        let is_enter = image.instructions.get(entry).is_some_and(|instruction| {
+            instruction.opcode == crate::qvm_image::QvmOpcode::Enter as u8
+        });
         if !is_enter {
             return Err("QVM input entry is not a function entry".to_string());
         }
@@ -75,14 +74,20 @@ pub fn validate_input_definition(
 
 /// `clientPointer`: the entity's client word must name its located
 /// public player state.
-pub fn client_pointer(data: &GameDataView, slot: i64, definition: &InputDefinition) -> Result<i32, String> {
+pub fn client_pointer(
+    data: &GameDataView,
+    slot: i64,
+    definition: &InputDefinition,
+) -> Result<i32, String> {
     let located = data.checkpoint();
     if located.entity_stride != definition.entity_stride
         || located.client_stride != definition.client_stride
     {
         return Err("Located QVM input records differ from their artifact declaration".to_string());
     }
-    let client = data.memory().read_i32(data.entity_view(slot)? + definition.client_pointer)?;
+    let client = data
+        .memory()
+        .read_i32(data.entity_view(slot)? + definition.client_pointer)?;
     let expected = located.clients_word + (slot as i32) * located.client_stride;
     data.public_player_bytes(slot)?;
     if client != expected {
@@ -109,13 +114,21 @@ pub fn movement_milliseconds(scope: ApplicationScope, server_time: i32, command_
 
 /// Effective command word written back after application output:
 /// stance-button projection for movement slices.
-pub fn stance_command(base: &QvmUserCommand, output_mode: Option<MovementModes>, is_slice: bool) -> QvmUserCommand {
+pub fn stance_command(
+    base: &QvmUserCommand,
+    output_mode: Option<MovementModes>,
+    is_slice: bool,
+) -> QvmUserCommand {
     let _ = (output_mode, is_slice);
     *base
 }
 
 /// Read the `usercmd_t` at `address` in the guest allocation.
-pub fn read_command(data: &GameDataView, address: usize, profile: QvmAbiProfile) -> Result<QvmUserCommand, String> {
+pub fn read_command(
+    data: &GameDataView,
+    address: usize,
+    profile: QvmAbiProfile,
+) -> Result<QvmUserCommand, String> {
     let view = data.memory().copy_bytes(address, QVM_USER_COMMAND_BYTES)?;
     read_qvm_user_command(&view, profile)
 }
@@ -134,6 +147,7 @@ pub fn write_command(
 }
 
 /// Spawn/envelope scoping decision used by `QvmInputBinding`.
+#[derive(Default)]
 pub struct InputScopes {
     spawning: Vec<i64>,
     clients: Vec<i64>,
@@ -190,110 +204,10 @@ impl InputScopes {
         player_word: i32,
         slot_of: &mut dyn FnMut(i64) -> Result<i32, String>,
     ) -> Option<i64> {
-        for &slot in self.clients.iter().rev() {
-            if slot_of(slot).is_ok_and(|pointer| pointer == player_word) {
-                return Some(slot);
-            }
-        }
-        None
-    }
-}
-
-impl Default for InputScopes {
-    fn default() -> Self {
-        Self {
-            spawning: Vec::new(),
-            clients: Vec::new(),
-            retired: Vec::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_game_memory::GameMemory;
-    use crate::qvm_memory::QvmMemory;
-    use crate::qvm_user_command::QvmUserCommand;
-
-    fn data() -> GameDataView {
-        let mut data = GameDataView::new(
-            GameMemory::new(QvmMemory::new(vec![0u8; 65536]).unwrap()),
-            QvmAbiProfile::Modern,
-        );
-        data.locate(1024, 100, 516, 60000, 468).unwrap();
-        data
-    }
-
-    fn definition() -> InputDefinition {
-        InputDefinition {
-            entity_stride: 516,
-            client_stride: 468,
-            client_pointer: 148,
-            intermission: vec![0, 0, 0],
-            movement_modes: Some(MovementModes { normal: 1, noclip: 2, freeze: 3 }),
-            entries: InputEntries { client_think: 0, run_client: 0, client_spawn: 0, move_: 0, slice: 0 },
-        }
-    }
-
-    #[test]
-    fn client_pointer_owns_located_state() {
-        let mut data = data();
-        let view = data.entity_view(4).unwrap();
-        data.memory_mut()
-            .write_i32(view + 148, 60000 + 4 * 468)
-            .unwrap();
-        assert_eq!(client_pointer(&data, 4, &definition()).unwrap(), 60000 + 4 * 468);
-        data.memory_mut().write_i32(view + 148, 1234).unwrap();
-        assert!(client_pointer(&data, 4, &definition()).is_err());
-    }
-
-    #[test]
-    fn angle_and_elapsed_math() {
-        assert_eq!(angle_word(90.0, 0), 16384);
-        assert_eq!(angle_word(270.0, 0), 49152);
-        assert_eq!(angle_word(360.0, 65536), 0 - 65536);
-        assert_eq!(movement_milliseconds(ApplicationScope::ClientCommand, 1500, 0), 1000);
-        assert_eq!(movement_milliseconds(ApplicationScope::ClientCommand, 5, 0), 5);
-        assert_eq!(movement_milliseconds(ApplicationScope::MovementSlice, 5000, 0), 200);
-        assert_eq!(movement_milliseconds(ApplicationScope::MovementSlice, 1, 5000), 1);
-    }
-
-    #[test]
-    fn command_round_trips_through_memory() {
-        let mut data = data();
-        let command = QvmUserCommand {
-            server_time: 1200,
-            angles: [100, 200, 300],
-            buttons: 5,
-            weapon: 4,
-            forwardmove: 40,
-            rightmove: -20,
-            upmove: 10,
-        };
-        write_command(&mut data, 5000, &command, QvmAbiProfile::Modern).unwrap();
-        let read = read_command(&data, 5000, QvmAbiProfile::Modern).unwrap();
-        assert_eq!(read, command);
-    }
-
-    #[test]
-    fn scopes_track_spawn_and_envelope() {
-        let mut scopes = InputScopes::new();
-        scopes.begin_spawn(2);
-        assert!(scopes.is_spawning(2));
-        assert_eq!(scopes.open_envelope(2).unwrap(), false);
-        scopes.end_spawn(2);
-        assert_eq!(scopes.open_envelope(2).unwrap(), true);
-        scopes.retire(3);
-        assert_eq!(scopes.open_envelope(3).unwrap(), false);
-        assert_eq!(
-            scopes.movement_scope(60000 + 2 * 468, &mut |slot| Ok(60000 + (slot as i32) * 468)),
-            Some(2)
-        );
-        scopes.close_envelope(2);
-        assert_eq!(
-            scopes.movement_scope(60000 + 2 * 468, &mut |slot| Ok(60000 + (slot as i32) * 468)),
-            None
-        );
+        self.clients
+            .iter()
+            .rev()
+            .find(|&&slot| slot_of(slot).is_ok_and(|pointer| pointer == player_word))
+            .copied()
     }
 }

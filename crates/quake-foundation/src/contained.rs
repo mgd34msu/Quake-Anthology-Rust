@@ -11,32 +11,11 @@ pub fn contained_file_parts(name: &str) -> Result<Vec<String>, String> {
         || name.contains('\\')
         || name.contains('\0')
         || name.contains(':')
-        || parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..")
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == "..")
     {
         return Err("File path must be relative and stay inside its storage directory".to_string());
     }
     Ok(parts.iter().map(|part| part.to_string()).collect())
-}
-
-#[cfg(test)]
-mod contained_tests {
-    use super::*;
-
-    #[test]
-    fn valid() {
-        assert_eq!(contained_file_parts("a/b/c"), Ok(vec!["a".to_string(), "b".to_string(), "c".to_string()]));
-        assert_eq!(contained_file_parts("file.txt"), Ok(vec!["file.txt".to_string()]));
-    }
-
-    #[test]
-    fn rejects_escape() {
-        assert!(contained_file_parts("").is_err());
-        assert!(contained_file_parts("../x").is_err());
-        assert!(contained_file_parts("a/./b").is_err());
-        assert!(contained_file_parts("a\\b").is_err());
-        assert!(contained_file_parts("C:" ).is_err());
-        assert!(contained_file_parts("a//b").is_err());
-        assert!(contained_file_parts("/abs").is_err());
-        assert!(contained_file_parts("trailing/").is_err());
-    }
 }

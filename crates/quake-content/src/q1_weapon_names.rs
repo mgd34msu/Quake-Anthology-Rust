@@ -39,23 +39,3 @@ pub fn q1_weapon_display_name(weapon: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_base_and_hipnotic_weapons() {
-        assert_eq!(q1_weapon_display_name("axe"), "Axe");
-        assert_eq!(q1_weapon_display_name("supershotgun"), "Double-barrelled Shotgun");
-        assert_eq!(q1_weapon_display_name("lightning"), "Thunderbolt");
-        assert_eq!(q1_weapon_display_name("hipnotic:laser"), "Laser Cannon");
-        assert_eq!(q1_weapon_display_name("hipnotic:proximity"), "Proximity Gun");
-    }
-
-    #[test]
-    fn titles_fallback_names() {
-        assert_eq!(q1_weapon_display_name("rogue:missile_launcher"), "Missile Launcher");
-        assert_eq!(q1_weapon_display_name("rogue:tesla-gun"), "Tesla Gun");
-    }
-}

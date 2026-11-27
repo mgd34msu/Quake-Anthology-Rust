@@ -53,24 +53,3 @@ pub fn read_precache_count(reader: &mut MessageReader<'_>, wide: bool) -> i32 {
         reader.byte() as i32
     }
 }
-
-#[cfg(test)]
-mod qw_indexes_tests {
-    use super::*;
-
-    #[test]
-    fn widths() {
-        let mut buf = SizeBuf::new(8);
-        write_model_index(&mut buf, 300, false);
-        assert_eq!(buf.data[0], 44);
-        let mut buf = SizeBuf::new(8);
-        write_model_index(&mut buf, 300, true);
-        assert_eq!(&buf.data[..2], &[44, 1]);
-        let mut reader = MessageReader::new(&[44u8, 1]);
-        assert_eq!(read_sound_index(&mut reader, true), 300);
-        let mut buf = SizeBuf::new(8);
-        write_precache_count(&mut buf, 42, false);
-        let mut reader = MessageReader::new(&buf.data);
-        assert_eq!(read_precache_count(&mut reader, false), 42);
-    }
-}

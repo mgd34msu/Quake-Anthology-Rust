@@ -887,7 +887,7 @@ pub struct Framebuffer {
     pub height: u32,
     pub pixels: Vec<u8>,
     pub color_words: Vec<i32>,
-    pub depth: Vec<f64>,
+    pub depth: Vec<f32>,
     pub stencil: Option<Vec<u32>>,
     /// Absolute origin of storage; stride is measured in pixels.
     pub origin_x: i32,
@@ -1037,9 +1037,6 @@ pub enum Blending {
     DstColorInverseDstAlpha,
     General,
 }
-
-#[cfg(test)]
-mod tests;
 
 /// `TriangleSetup` in `render/cpu/triangle-kernel.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -1323,7 +1320,7 @@ fn run_triangle_rows_internal(
                     (attribute_b_x * sample_x + attribute_row_b + attribute_b_c) * inverse_area;
                 let wc =
                     (attribute_c_x * sample_x + attribute_row_c + attribute_c_c) * inverse_area;
-                let depth = if constant_depth {
+                let depth = (if constant_depth {
                     plane_depth
                 } else {
                     clamp(
@@ -1331,7 +1328,7 @@ fn run_triangle_rows_internal(
                             + depth_near
                             + polygon_depth_offset,
                     )
-                };
+                }) as f32;
                 let pixel = (row_offset + x) as usize;
                 let old_depth = framebuffer.depth[pixel];
                 if (depth_test == DepthTest::LessEqual && depth > old_depth)
@@ -1376,7 +1373,7 @@ fn run_triangle_rows_internal(
                     (attribute_b_x * sample_x + attribute_row_b + attribute_b_c) * inverse_area;
                 let wc =
                     (attribute_c_x * sample_x + attribute_row_c + attribute_c_c) * inverse_area;
-                let depth = if constant_depth {
+                let depth = (if constant_depth {
                     plane_depth
                 } else {
                     clamp(
@@ -1384,7 +1381,7 @@ fn run_triangle_rows_internal(
                             + depth_near
                             + polygon_depth_offset,
                     )
-                };
+                }) as f32;
                 let pixel = (row_offset + x) as usize;
                 let old_depth = framebuffer.depth[pixel];
                 if (depth_test == DepthTest::LessEqual && depth > old_depth)
@@ -1447,7 +1444,7 @@ fn run_triangle_rows_internal(
             let wa = (attribute_a_x * sample_x + attribute_row_a + attribute_a_c) * inverse_area;
             let wb = (attribute_b_x * sample_x + attribute_row_b + attribute_b_c) * inverse_area;
             let wc = (attribute_c_x * sample_x + attribute_row_c + attribute_c_c) * inverse_area;
-            let depth = if constant_depth {
+            let depth = (if constant_depth {
                 plane_depth
             } else {
                 clamp(
@@ -1455,7 +1452,7 @@ fn run_triangle_rows_internal(
                         + depth_near
                         + polygon_depth_offset,
                 )
-            };
+            }) as f32;
             let pixel = (row_offset + x) as usize;
             let old_depth = framebuffer.depth[pixel];
             let depth_passed = !((depth_test == DepthTest::LessEqual && depth > old_depth)

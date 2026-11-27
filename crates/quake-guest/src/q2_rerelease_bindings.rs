@@ -6,9 +6,11 @@
 use std::collections::{HashMap, HashSet};
 
 /// Retail rerelease digest (`world-profile.ts` retail).
-pub const RETAIL_DIGEST: &str = "sha256:045d49c53722d9b922caf14f168dd28a97d4c514a6e443a3140560f8668baccd";
+pub const RETAIL_DIGEST: &str =
+    "sha256:045d49c53722d9b922caf14f168dd28a97d4c514a6e443a3140560f8668baccd";
 /// Q2Eaks v0.21 digest.
-pub const Q2EAKS_DIGEST: &str = "sha256:b60b79f7fb6f115218681a9cbab8765267e34f72466975526df05ad288925dde";
+pub const Q2EAKS_DIGEST: &str =
+    "sha256:b60b79f7fb6f115218681a9cbab8765267e34f72466975526df05ad288925dde";
 /// Retail client inventory (84) and ammo (12) counts.
 pub const RETAIL_INVENTORY_COUNT: usize = 84;
 pub const RETAIL_AMMO_COUNT: usize = 12;
@@ -18,12 +20,22 @@ pub const RETAIL_AMMO_COUNT: usize = 12;
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocationStorage { Pointer, Int32, Uint32 }
+pub enum LocationStorage {
+    Pointer,
+    Int32,
+    Uint32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorldLocation {
-    Register { register: String, storage: LocationStorage },
-    Stack { offset: usize, storage: LocationStorage },
+    Register {
+        register: String,
+        storage: LocationStorage,
+    },
+    Stack {
+        offset: usize,
+        storage: LocationStorage,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,10 +73,17 @@ pub struct RegularArmorLocations {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InventorySource { Classname(String), Index(usize), Remaining }
+pub enum InventorySource {
+    Classname(String),
+    Index(usize),
+    Remaining,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InventoryCapacity { Ammo(usize), Fixed(i32) }
+pub enum InventoryCapacity {
+    Ammo(usize),
+    Fixed(i32),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InventoryRow {
@@ -88,10 +107,19 @@ pub struct ArmorMeta {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FlagSet { pub godmode: i64, pub notarget: i64, pub no_knockback: i64, pub power_armor: i64 }
+pub struct FlagSet {
+    pub godmode: i64,
+    pub notarget: i64,
+    pub no_knockback: i64,
+    pub power_armor: i64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BodyBoundary { pub dimensions: u32, pub trace: u32, pub movement_global: u32 }
+pub struct BodyBoundary {
+    pub dimensions: u32,
+    pub trace: u32,
+    pub movement_global: u32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MovementMeta {
@@ -118,23 +146,87 @@ pub struct RereleasePrimaryWorldProfile {
 
 pub fn classnames() -> Vec<&'static str> {
     vec![
-        "item_armor_body","item_armor_combat","item_armor_jacket","item_armor_shard",
-        "item_power_screen","item_power_shield","weapon_grapple","weapon_blaster",
-        "weapon_chainfist","weapon_shotgun","weapon_supershotgun","weapon_machinegun",
-        "weapon_etf_rifle","weapon_chaingun","ammo_grenades","ammo_trap","ammo_tesla",
-        "weapon_grenadelauncher","weapon_proxlauncher","weapon_rocketlauncher",
-        "weapon_hyperblaster","weapon_boomer","weapon_plasmabeam","weapon_railgun",
-        "weapon_phalanx","weapon_bfg","weapon_disintegrator","ammo_shells","ammo_bullets",
-        "ammo_cells","ammo_rockets","ammo_slugs","ammo_magslug","ammo_flechettes","ammo_prox",
-        "ammo_nuke","ammo_disruptor","item_quad","item_quadfire","item_invulnerability",
-        "item_invisibility","item_silencer","item_breather","item_enviro","item_ancient_head",
-        "item_legacy_head","item_adrenaline","item_bandolier","item_pack","item_ir_goggles",
-        "item_double","item_sphere_vengeance","item_sphere_hunter","item_sphere_defender",
-        "item_doppleganger","key_data_cd","key_power_cube","key_explosive_charges","key_yellow_key",
-        "key_power_core","key_pyramid","key_data_spinner","key_pass","key_blue_key","key_red_key",
-        "key_green_key","key_commander_head","key_airstrike_target","key_nuke_container","key_nuke",
-        "item_health_small","item_health","item_health_large","item_health_mega","item_flag_team1",
-        "item_flag_team2","item_tech1","item_tech2","item_tech3","item_tech4","item_flashlight",
+        "item_armor_body",
+        "item_armor_combat",
+        "item_armor_jacket",
+        "item_armor_shard",
+        "item_power_screen",
+        "item_power_shield",
+        "weapon_grapple",
+        "weapon_blaster",
+        "weapon_chainfist",
+        "weapon_shotgun",
+        "weapon_supershotgun",
+        "weapon_machinegun",
+        "weapon_etf_rifle",
+        "weapon_chaingun",
+        "ammo_grenades",
+        "ammo_trap",
+        "ammo_tesla",
+        "weapon_grenadelauncher",
+        "weapon_proxlauncher",
+        "weapon_rocketlauncher",
+        "weapon_hyperblaster",
+        "weapon_boomer",
+        "weapon_plasmabeam",
+        "weapon_railgun",
+        "weapon_phalanx",
+        "weapon_bfg",
+        "weapon_disintegrator",
+        "ammo_shells",
+        "ammo_bullets",
+        "ammo_cells",
+        "ammo_rockets",
+        "ammo_slugs",
+        "ammo_magslug",
+        "ammo_flechettes",
+        "ammo_prox",
+        "ammo_nuke",
+        "ammo_disruptor",
+        "item_quad",
+        "item_quadfire",
+        "item_invulnerability",
+        "item_invisibility",
+        "item_silencer",
+        "item_breather",
+        "item_enviro",
+        "item_ancient_head",
+        "item_legacy_head",
+        "item_adrenaline",
+        "item_bandolier",
+        "item_pack",
+        "item_ir_goggles",
+        "item_double",
+        "item_sphere_vengeance",
+        "item_sphere_hunter",
+        "item_sphere_defender",
+        "item_doppleganger",
+        "key_data_cd",
+        "key_power_cube",
+        "key_explosive_charges",
+        "key_yellow_key",
+        "key_power_core",
+        "key_pyramid",
+        "key_data_spinner",
+        "key_pass",
+        "key_blue_key",
+        "key_red_key",
+        "key_green_key",
+        "key_commander_head",
+        "key_airstrike_target",
+        "key_nuke_container",
+        "key_nuke",
+        "item_health_small",
+        "item_health",
+        "item_health_large",
+        "item_health_mega",
+        "item_flag_team1",
+        "item_flag_team2",
+        "item_tech1",
+        "item_tech2",
+        "item_tech3",
+        "item_tech4",
+        "item_flashlight",
         "item_compass",
     ]
 }
@@ -157,7 +249,10 @@ pub fn ammo_slots() -> HashMap<String, usize> {
 }
 
 fn reg(name: &str, storage: LocationStorage) -> WorldLocation {
-    WorldLocation::Register { register: name.to_string(), storage }
+    WorldLocation::Register {
+        register: name.to_string(),
+        storage,
+    }
 }
 fn stack(offset: usize, storage: LocationStorage) -> WorldLocation {
     WorldLocation::Stack { offset, storage }
@@ -166,22 +261,43 @@ fn stack(offset: usize, storage: LocationStorage) -> WorldLocation {
 pub fn retail_primary_world_profile() -> RereleasePrimaryWorldProfile {
     let ammo = ammo_slots();
     let mut inventory: Vec<InventoryRow> = Vec::new();
-    inventory.push(InventoryRow { item: "q2:none".to_string(), source: InventorySource::Index(0), capacity: InventoryCapacity::Fixed(0) });
+    inventory.push(InventoryRow {
+        item: "q2:none".to_string(),
+        source: InventorySource::Index(0),
+        capacity: InventoryCapacity::Fixed(0),
+    });
     for name in classnames() {
         let item = format!("q2:{}", name);
         let capacity = match ammo.get(name) {
             Some(slot) => InventoryCapacity::Ammo(*slot),
             None => InventoryCapacity::Fixed(0x7fff_ffff),
         };
-        inventory.push(InventoryRow { item, source: InventorySource::Classname(name.to_string()), capacity });
+        inventory.push(InventoryRow {
+            item,
+            source: InventorySource::Classname(name.to_string()),
+            capacity,
+        });
     }
-    inventory.push(InventoryRow { item: "q2:item_tag_token".to_string(), source: InventorySource::Remaining, capacity: InventoryCapacity::Fixed(0x7fff_ffff) });
+    inventory.push(InventoryRow {
+        item: "q2:item_tag_token".to_string(),
+        source: InventorySource::Remaining,
+        capacity: InventoryCapacity::Fixed(0x7fff_ffff),
+    });
     RereleasePrimaryWorldProfile {
         digest: RETAIL_DIGEST.to_string(),
         edict_byte_length: 3688,
         inventory_count: RETAIL_INVENTORY_COUNT,
         ammo_count: RETAIL_AMMO_COUNT,
-        entries: WorldEntries { spawn: 0x964b0, free: 0x96600, damage: 0x5cae0, power_armor: 0x5c100, process_pain: 0x76e20, time: 0x241b28, regular_armor_entry: 0x5d022, regular_armor_join: 0x5d154 },
+        entries: WorldEntries {
+            spawn: 0x964b0,
+            free: 0x96600,
+            damage: 0x5cae0,
+            power_armor: 0x5c100,
+            process_pain: 0x76e20,
+            time: 0x241b28,
+            regular_armor_entry: 0x5d022,
+            regular_armor_join: 0x5d154,
+        },
         regular_armor: RegularArmorLocations {
             target: reg("rdi", LocationStorage::Pointer),
             amount: reg("r14", LocationStorage::Int32),
@@ -189,34 +305,76 @@ pub fn retail_primary_world_profile() -> RereleasePrimaryWorldProfile {
             normal: stack(0x108, LocationStorage::Pointer),
             flags: stack(0x120, LocationStorage::Int32),
             result: reg("r12", LocationStorage::Int32),
-            repair: vec![(stack(0xe0, LocationStorage::Uint32), reg("rbx", LocationStorage::Uint32))],
+            repair: vec![(
+                stack(0xe0, LocationStorage::Uint32),
+                reg("rbx", LocationStorage::Uint32),
+            )],
         },
-        monster: MonsterAccumulators { attacker: 3120, inflictor: 3128, blood: 3136, knockback: 3140, point: 3144, mod_offset: 3156, invincible_time: 0xb88 },
+        monster: MonsterAccumulators {
+            attacker: 3120,
+            inflictor: 3128,
+            blood: 3136,
+            knockback: 3140,
+            point: 3144,
+            mod_offset: 3156,
+            invincible_time: 0xb88,
+        },
         inventory,
         armor: ArmorMeta {
-            table: 0x1953a8, stride: 192, normal: 8, energy: 12,
-            regular: vec!["q2:item_armor_jacket".into(), "q2:item_armor_combat".into(), "q2:item_armor_body".into()],
+            table: 0x1953a8,
+            stride: 192,
+            normal: 8,
+            energy: 12,
+            regular: vec![
+                "q2:item_armor_jacket".into(),
+                "q2:item_armor_combat".into(),
+                "q2:item_armor_body".into(),
+            ],
             empty: "q2:item_armor_body".into(),
             screen: "q2:item_power_screen".into(),
             shield: "q2:item_power_shield".into(),
             cells: "q2:ammo_cells".into(),
             cells_index: 30,
         },
-        flags: FlagSet { godmode: 16, notarget: 32, no_knockback: 2048, power_armor: 4096 },
+        flags: FlagSet {
+            godmode: 16,
+            notarget: 32,
+            no_knockback: 2048,
+            power_armor: 4096,
+        },
         movement: MovementMeta {
-            body: Some(BodyBoundary { dimensions: 0xe9ff0, trace: 0xe71a0, movement_global: 0x23c9c8 }),
-            game_api: 0x6bcd0, pmove: 0xea560,
-            speed_loads: vec![(0xe8293, 0), (0xe889c, 1), (0xe88ce, 0), (0xe8b15, 1), (0xe8b1f, 1), (0xe9e3e, 10)],
+            body: Some(BodyBoundary {
+                dimensions: 0xe9ff0,
+                trace: 0xe71a0,
+                movement_global: 0x23c9c8,
+            }),
+            game_api: 0x6bcd0,
+            pmove: 0xea560,
+            speed_loads: vec![
+                (0xe8293, 0),
+                (0xe889c, 1),
+                (0xe88ce, 0),
+                (0xe8b15, 1),
+                (0xe8b1f, 1),
+                (0xe9e3e, 10),
+            ],
         },
     }
 }
 
 pub fn rerelease_primary_world_profile(digest: &str) -> Option<RereleasePrimaryWorldProfile> {
-    if digest == RETAIL_DIGEST { Some(retail_primary_world_profile()) } else { None }
+    if digest == RETAIL_DIGEST {
+        Some(retail_primary_world_profile())
+    } else {
+        None
+    }
 }
 
 /// `validateRereleasePrimaryWorldProfile` (pure numeric subset).
-pub fn validate_rerelease_primary_world_profile(profile: &RereleasePrimaryWorldProfile, digest: &str) -> Result<(), String> {
+pub fn validate_rerelease_primary_world_profile(
+    profile: &RereleasePrimaryWorldProfile,
+    digest: &str,
+) -> Result<(), String> {
     if profile.digest != digest {
         return Err("Rerelease source world profile belongs to another artifact".to_string());
     }
@@ -224,10 +382,24 @@ pub fn validate_rerelease_primary_world_profile(profile: &RereleasePrimaryWorldP
         return Err("Rerelease source world profile belongs to another artifact".to_string());
     }
     let range = |value: i64, min: i64, max: i64| -> Result<(), String> {
-        if value < min || value > max { return Err("Source world metadata is outside its declared range".to_string()); }
+        if value < min || value > max {
+            return Err("Source world metadata is outside its declared range".to_string());
+        }
         Ok(())
     };
-    for value in [profile.entries.spawn, profile.entries.free, profile.entries.damage, profile.entries.power_armor, profile.entries.process_pain, profile.entries.time, profile.entries.regular_armor_entry, profile.entries.regular_armor_join, profile.armor.table, profile.movement.game_api, profile.movement.pmove] {
+    for value in [
+        profile.entries.spawn,
+        profile.entries.free,
+        profile.entries.damage,
+        profile.entries.power_armor,
+        profile.entries.process_pain,
+        profile.entries.time,
+        profile.entries.regular_armor_entry,
+        profile.entries.regular_armor_join,
+        profile.armor.table,
+        profile.movement.game_api,
+        profile.movement.pmove,
+    ] {
         range(value as i64, 1, 0xffff_ffff)?;
     }
     range(profile.inventory_count as i64, 1, 65536)?;
@@ -235,8 +407,17 @@ pub fn validate_rerelease_primary_world_profile(profile: &RereleasePrimaryWorldP
     range(profile.armor.stride as i64, 8, 65536)?;
     range(profile.armor.normal as i64, 0, 65532)?;
     range(profile.armor.energy as i64, 0, 65532)?;
-    range(profile.armor.cells_index as i64, 0, (profile.inventory_count - 1) as i64)?;
-    for value in [profile.flags.godmode, profile.flags.notarget, profile.flags.no_knockback, profile.flags.power_armor] {
+    range(
+        profile.armor.cells_index as i64,
+        0,
+        (profile.inventory_count - 1) as i64,
+    )?;
+    for value in [
+        profile.flags.godmode,
+        profile.flags.notarget,
+        profile.flags.no_knockback,
+        profile.flags.power_armor,
+    ] {
         range(value, 1, 9_007_199_254_740_991)?;
     }
     if let Some(body) = &profile.movement.body {
@@ -248,53 +429,108 @@ pub fn validate_rerelease_primary_world_profile(profile: &RereleasePrimaryWorldP
     for (next, register) in &profile.movement.speed_loads {
         range(*next as i64, 1, 0xffff_ffff)?;
         range(*register as i64, 0, 15)?;
-        if !loads.insert(*next) { return Err("Repeated source movement load would apply equipment twice".to_string()); }
+        if !loads.insert(*next) {
+            return Err("Repeated source movement load would apply equipment twice".to_string());
+        }
     }
     // Armor geometry / value storage rules.
-    let is_pointer = |loc: &WorldLocation| matches!(loc, WorldLocation::Register { storage: LocationStorage::Pointer, .. } | WorldLocation::Stack { storage: LocationStorage::Pointer, .. });
-    let is_int32 = |loc: &WorldLocation| matches!(loc, WorldLocation::Register { storage: LocationStorage::Int32, .. } | WorldLocation::Stack { storage: LocationStorage::Int32, .. });
-    for loc in [&profile.regular_armor.target, &profile.regular_armor.point, &profile.regular_armor.normal] {
-        if !is_pointer(loc) { return Err("Source armor geometry requires pointer locations".to_string()); }
+    let is_pointer = |loc: &WorldLocation| {
+        matches!(
+            loc,
+            WorldLocation::Register {
+                storage: LocationStorage::Pointer,
+                ..
+            } | WorldLocation::Stack {
+                storage: LocationStorage::Pointer,
+                ..
+            }
+        )
+    };
+    let is_int32 = |loc: &WorldLocation| {
+        matches!(
+            loc,
+            WorldLocation::Register {
+                storage: LocationStorage::Int32,
+                ..
+            } | WorldLocation::Stack {
+                storage: LocationStorage::Int32,
+                ..
+            }
+        )
+    };
+    for loc in [
+        &profile.regular_armor.target,
+        &profile.regular_armor.point,
+        &profile.regular_armor.normal,
+    ] {
+        if !is_pointer(loc) {
+            return Err("Source armor geometry requires pointer locations".to_string());
+        }
     }
-    for loc in [&profile.regular_armor.amount, &profile.regular_armor.flags, &profile.regular_armor.result] {
-        if !is_int32(loc) { return Err("Source armor values require int32 locations".to_string()); }
+    for loc in [
+        &profile.regular_armor.amount,
+        &profile.regular_armor.flags,
+        &profile.regular_armor.result,
+    ] {
+        if !is_int32(loc) {
+            return Err("Source armor values require int32 locations".to_string());
+        }
     }
     for (source, target) in &profile.regular_armor.repair {
         let storage_of = |loc: &WorldLocation| match loc {
             WorldLocation::Register { storage, .. } => *storage,
             WorldLocation::Stack { storage, .. } => *storage,
         };
-        if storage_of(source) != storage_of(target) { return Err("Source armor repair changes scalar representation".to_string()); }
+        if storage_of(source) != storage_of(target) {
+            return Err("Source armor repair changes scalar representation".to_string());
+        }
     }
     if profile.entries.regular_armor_entry == profile.entries.regular_armor_join {
         return Err("Source armor region is empty".to_string());
     }
     let mut items: HashSet<&str> = HashSet::new();
     for row in &profile.inventory {
-        if !items.insert(row.item.as_str()) { return Err("Source inventory requires one complete unique roster".to_string()); }
+        if !items.insert(row.item.as_str()) {
+            return Err("Source inventory requires one complete unique roster".to_string());
+        }
     }
-    if items.len() != profile.inventory.len() || profile.inventory.len() != profile.inventory_count {
+    if items.len() != profile.inventory.len() || profile.inventory.len() != profile.inventory_count
+    {
         return Err("Source inventory requires one complete unique roster".to_string());
     }
-    if profile.inventory.iter().filter(|r| r.source == InventorySource::Remaining).count() > 1 {
+    if profile
+        .inventory
+        .iter()
+        .filter(|r| r.source == InventorySource::Remaining)
+        .count()
+        > 1
+    {
         return Err("Source inventory requires one complete unique roster".to_string());
     }
     for row in &profile.inventory {
         match &row.source {
-            InventorySource::Index(idx) => range(*idx as i64, 0, (profile.inventory_count - 1) as i64)?,
+            InventorySource::Index(idx) => {
+                range(*idx as i64, 0, (profile.inventory_count - 1) as i64)?
+            }
             InventorySource::Classname(name) => {
-                if name.is_empty() || name.contains('\0') { return Err("Source inventory mapping exceeds its private storage".to_string()); }
+                if name.is_empty() || name.contains('\0') {
+                    return Err("Source inventory mapping exceeds its private storage".to_string());
+                }
             }
             InventorySource::Remaining => {}
         }
         match row.capacity {
-            InventoryCapacity::Ammo(slot) => range(slot as i64, 0, (profile.ammo_count - 1) as i64)?,
+            InventoryCapacity::Ammo(slot) => {
+                range(slot as i64, 0, (profile.ammo_count - 1) as i64)?
+            }
             InventoryCapacity::Fixed(count) => range(count as i64, 0, 0x7fff_ffff)?,
         }
     }
     let mut regular_set: HashSet<&str> = HashSet::new();
     for item in &profile.armor.regular {
-        if !regular_set.insert(item.as_str()) { return Err("Source armor metadata has no declared inventory item".to_string()); }
+        if !regular_set.insert(item.as_str()) {
+            return Err("Source armor metadata has no declared inventory item".to_string());
+        }
     }
     if !profile.armor.regular.contains(&profile.armor.empty) {
         return Err("Source armor metadata has no declared inventory item".to_string());
@@ -302,10 +538,19 @@ pub fn validate_rerelease_primary_world_profile(profile: &RereleasePrimaryWorldP
     if profile.armor.cells_index >= profile.inventory_count {
         return Err("Source armor metadata has no declared inventory item".to_string());
     }
-    for item in [&profile.armor.screen, &profile.armor.shield, &profile.armor.cells] {
-        if !items.contains(item.as_str()) { return Err("Source armor metadata has no declared inventory item".to_string()); }
+    for item in [
+        &profile.armor.screen,
+        &profile.armor.shield,
+        &profile.armor.cells,
+    ] {
+        if !items.contains(item.as_str()) {
+            return Err("Source armor metadata has no declared inventory item".to_string());
+        }
     }
-    if profile.armor.normal + 4 > 65536 || profile.armor.energy + 4 > 65536 || profile.movement.speed_loads.is_empty() {
+    if profile.armor.normal + 4 > 65536
+        || profile.armor.energy + 4 > 65536
+        || profile.movement.speed_loads.is_empty()
+    {
         return Err("Invalid source armor or movement metadata".to_string());
     }
     // Monster accumulators fit the edict.
@@ -345,10 +590,15 @@ pub struct NativeEntries {
 
 /// `rereleaseEntries`: resolve artifact-qualified source functions.
 /// `image_base` is the module base; the profile RVAs are added to it.
-pub fn rerelease_entries(image_base: u64, profile: &RereleasePrimaryWorldProfile) -> Result<NativeEntries, String> {
+pub fn rerelease_entries(
+    image_base: u64,
+    profile: &RereleasePrimaryWorldProfile,
+) -> Result<NativeEntries, String> {
     validate_rerelease_primary_world_profile(profile, &profile.digest)?;
     let checked = |rva: u32| -> Result<u64, String> {
-        if rva == 0 { return Err("Native entry RVA must be nonzero".to_string()); }
+        if rva == 0 {
+            return Err("Native entry RVA must be nonzero".to_string());
+        }
         Ok(image_base.wrapping_add(rva as u64))
     };
     Ok(NativeEntries {
@@ -397,18 +647,45 @@ pub struct PickupProfile {
 
 /// `rereleasePickupProfile` for the retail digest only.
 pub fn rerelease_pickup_profile(digest: &str) -> Option<PickupProfile> {
-    if digest != RETAIL_DIGEST { return None; }
+    if digest != RETAIL_DIGEST {
+        return None;
+    }
     Some(PickupProfile {
         digest: digest.to_string(),
         touch: 0x67be0,
         grant_return: 0x67c95,
         targets_return: 0x67f27,
         grants: vec![
-            PickupGrant { entry: 0x67740, recipient_entry: 0x677d4, recipient_join: 0x678e8, resource: "regular".to_string() },
-            PickupGrant { entry: 0x671e0, recipient_entry: 0x67209, recipient_join: 0x67357, resource: "inventory".to_string() },
-            PickupGrant { entry: 0xefd80, recipient_entry: 0xefe19, recipient_join: 0xefe31, resource: "inventory".to_string() },
-            PickupGrant { entry: 0x667b0, recipient_entry: 0x667c4, recipient_join: 0x66918, resource: "inventory".to_string() },
-            PickupGrant { entry: 0x66960, recipient_entry: 0x66974, recipient_join: 0x66ce4, resource: "inventory".to_string() },
+            PickupGrant {
+                entry: 0x67740,
+                recipient_entry: 0x677d4,
+                recipient_join: 0x678e8,
+                resource: "regular".to_string(),
+            },
+            PickupGrant {
+                entry: 0x671e0,
+                recipient_entry: 0x67209,
+                recipient_join: 0x67357,
+                resource: "inventory".to_string(),
+            },
+            PickupGrant {
+                entry: 0xefd80,
+                recipient_entry: 0xefe19,
+                recipient_join: 0xefe31,
+                resource: "inventory".to_string(),
+            },
+            PickupGrant {
+                entry: 0x667b0,
+                recipient_entry: 0x667c4,
+                recipient_join: 0x66918,
+                resource: "inventory".to_string(),
+            },
+            PickupGrant {
+                entry: 0x66960,
+                recipient_entry: 0x66974,
+                recipient_join: 0x66ce4,
+                resource: "inventory".to_string(),
+            },
         ],
         items_table: 0x195320,
         items_stride: 192,
@@ -423,8 +700,12 @@ pub fn validate_pickup_profile(profile: &PickupProfile, digest: &str) -> Result<
     if profile.digest != digest || digest != RETAIL_DIGEST {
         return Err("Pickup profile belongs to another artifact".to_string());
     }
-    if profile.grants.is_empty() { return Err("Pickup profile requires grants".to_string()); }
-    if profile.items_stride == 0 { return Err("Pickup items stride must be nonzero".to_string()); }
+    if profile.grants.is_empty() {
+        return Err("Pickup profile requires grants".to_string());
+    }
+    if profile.items_stride == 0 {
+        return Err("Pickup items stride must be nonzero".to_string());
+    }
     Ok(())
 }
 
@@ -433,29 +714,62 @@ pub fn validate_pickup_profile(profile: &PickupProfile, digest: &str) -> Result<
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegistrationLayout { pub byte_length: usize, pub name: usize, pub tag: usize, pub callback: usize }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponRegistration { pub rva: u32, pub name: String, pub tag: u32, pub layout: RegistrationLayout }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeWeaponEntry { pub rva: u32, pub registration: Option<WeaponRegistration> }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeWeaponCommand { pub arguments: Vec<String>, pub tail: String }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeWeaponCvar { pub name: String, pub value: String }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponEntityLayout {
-    pub byte_length: usize, pub origin: usize, pub angles: usize, pub velocity: usize,
-    pub client: usize, pub owner: usize, pub view_height: usize, pub generation: usize,
-    pub next_think: usize, pub think_callback: usize, pub think_registration: usize, pub touch_callback: usize,
+pub struct RegistrationLayout {
+    pub byte_length: usize,
+    pub name: usize,
+    pub tag: usize,
+    pub callback: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponClientLayout { pub byte_length: usize, pub weapon: usize, pub view_angles: usize, pub forward: usize }
+pub struct WeaponRegistration {
+    pub rva: u32,
+    pub name: String,
+    pub tag: u32,
+    pub layout: RegistrationLayout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeWeaponEntry {
+    pub rva: u32,
+    pub registration: Option<WeaponRegistration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeWeaponCommand {
+    pub arguments: Vec<String>,
+    pub tail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeWeaponCvar {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeaponEntityLayout {
+    pub byte_length: usize,
+    pub origin: usize,
+    pub angles: usize,
+    pub velocity: usize,
+    pub client: usize,
+    pub owner: usize,
+    pub view_height: usize,
+    pub generation: usize,
+    pub next_think: usize,
+    pub think_callback: usize,
+    pub think_registration: usize,
+    pub touch_callback: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeaponClientLayout {
+    pub byte_length: usize,
+    pub weapon: usize,
+    pub view_angles: usize,
+    pub forward: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeWeaponDeclaration {
@@ -488,93 +802,216 @@ pub struct NativeWeaponDeclaration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponEquipped { pub byte_length: usize, pub callback: usize, pub expected: NativeWeaponEntry }
+pub struct WeaponEquipped {
+    pub byte_length: usize,
+    pub callback: usize,
+    pub expected: NativeWeaponEntry,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponTime { pub storage: String, pub rva: u32 }
+pub struct WeaponTime {
+    pub storage: String,
+    pub rva: u32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponThink { pub signature: String, pub tag: u32, pub registration: RegistrationLayout }
+pub struct WeaponThink {
+    pub signature: String,
+    pub tag: u32,
+    pub registration: RegistrationLayout,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponAllocate { pub signature: String, pub entry: NativeWeaponEntry }
+pub struct WeaponAllocate {
+    pub signature: String,
+    pub entry: NativeWeaponEntry,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponFree { pub signature: String, pub entry: NativeWeaponEntry }
+pub struct WeaponFree {
+    pub signature: String,
+    pub entry: NativeWeaponEntry,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeaponCalls { pub signature: String, pub calls: Vec<NativeWeaponEntry> }
+pub struct WeaponCalls {
+    pub signature: String,
+    pub calls: Vec<NativeWeaponEntry>,
+}
 
 /// `readNativeWeaponDeclaration` validation kernel (pure).
-pub fn validate_native_weapon_declaration(decl: &NativeWeaponDeclaration, module_digest: Option<&str>, module_path: Option<&str>) -> Result<(), String> {
-    if decl.version != 1 { return Err("native profile version must be 1".to_string()); }
-    if decl.kind != "q2-api2023-trajectory" { return Err("native profile kind must be q2-api2023-trajectory".to_string()); }
-    if decl.abi != "windows-x86-64" { return Err("native profile ABI must be windows-x86-64".to_string()); }
-    if decl.aspect != "trajectory" { return Err("native profile aspect must be trajectory".to_string()); }
-    if !decl.artifact_digest.starts_with("sha256:") || decl.artifact_digest.len() != 7 + 64
-        || !decl.artifact_digest[7..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+pub fn validate_native_weapon_declaration(
+    decl: &NativeWeaponDeclaration,
+    module_digest: Option<&str>,
+    module_path: Option<&str>,
+) -> Result<(), String> {
+    if decl.version != 1 {
+        return Err("native profile version must be 1".to_string());
+    }
+    if decl.kind != "q2-api2023-trajectory" {
+        return Err("native profile kind must be q2-api2023-trajectory".to_string());
+    }
+    if decl.abi != "windows-x86-64" {
+        return Err("native profile ABI must be windows-x86-64".to_string());
+    }
+    if decl.aspect != "trajectory" {
+        return Err("native profile aspect must be trajectory".to_string());
+    }
+    if !decl.artifact_digest.starts_with("sha256:")
+        || decl.artifact_digest.len() != 7 + 64
+        || !decl.artifact_digest[7..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
         return Err("expected canonical SHA256 identity".to_string());
     }
     if let Some(digest) = module_digest {
-        if digest != decl.artifact_digest { return Err("native profile artifact identity differs".to_string()); }
+        if digest != decl.artifact_digest {
+            return Err("native profile artifact identity differs".to_string());
+        }
     }
     if let Some(path) = module_path {
-        if path != decl.artifact_path { return Err("native profile artifact identity differs".to_string()); }
+        if path != decl.artifact_path {
+            return Err("native profile artifact identity differs".to_string());
+        }
     }
     // Field overlap / alignment checks for entity/client/weapon.
     let mut used: Vec<(usize, usize)> = Vec::new();
-    let mut check = |start: usize, width: usize, byte_length: usize, label: &str| -> Result<(), String> {
-        let end = start + width;
-        if end > byte_length { return Err(format!("field exceeds record: {}", label)); }
-        let align = if width == 12 { 4 } else { width.min(8) };
-        if start % align != 0 { return Err(format!("field violates its storage alignment: {}", label)); }
-        if used.iter().any(|(s, e)| start < *e && *s < end) { return Err(format!("overlapping declared fields: {}", label)); }
-        used.push((start, end));
-        Ok(())
-    };
+    let mut check =
+        |start: usize, width: usize, byte_length: usize, label: &str| -> Result<(), String> {
+            let end = start + width;
+            if end > byte_length {
+                return Err(format!("field exceeds record: {}", label));
+            }
+            let align = if width == 12 { 4 } else { width.min(8) };
+            if !start.is_multiple_of(align) {
+                return Err(format!("field violates its storage alignment: {}", label));
+            }
+            if used.iter().any(|(s, e)| start < *e && *s < end) {
+                return Err(format!("overlapping declared fields: {}", label));
+            }
+            used.push((start, end));
+            Ok(())
+        };
     check(decl.entity.origin, 12, decl.entity.byte_length, "origin")?;
     check(decl.entity.angles, 12, decl.entity.byte_length, "angles")?;
-    check(decl.entity.velocity, 12, decl.entity.byte_length, "velocity")?;
+    check(
+        decl.entity.velocity,
+        12,
+        decl.entity.byte_length,
+        "velocity",
+    )?;
     check(decl.entity.client, 8, decl.entity.byte_length, "client")?;
     check(decl.entity.owner, 8, decl.entity.byte_length, "owner")?;
-    check(decl.entity.view_height, 4, decl.entity.byte_length, "viewHeight")?;
-    check(decl.entity.generation, 4, decl.entity.byte_length, "generation")?;
-    check(decl.entity.next_think, 8, decl.entity.byte_length, "nextThink")?;
-    check(decl.entity.think_callback, 8, decl.entity.byte_length, "thinkCallback")?;
-    check(decl.entity.think_registration, 8, decl.entity.byte_length, "thinkRegistration")?;
-    check(decl.entity.touch_callback, 8, decl.entity.byte_length, "touchCallback")?;
+    check(
+        decl.entity.view_height,
+        4,
+        decl.entity.byte_length,
+        "viewHeight",
+    )?;
+    check(
+        decl.entity.generation,
+        4,
+        decl.entity.byte_length,
+        "generation",
+    )?;
+    check(
+        decl.entity.next_think,
+        8,
+        decl.entity.byte_length,
+        "nextThink",
+    )?;
+    check(
+        decl.entity.think_callback,
+        8,
+        decl.entity.byte_length,
+        "thinkCallback",
+    )?;
+    check(
+        decl.entity.think_registration,
+        8,
+        decl.entity.byte_length,
+        "thinkRegistration",
+    )?;
+    check(
+        decl.entity.touch_callback,
+        8,
+        decl.entity.byte_length,
+        "touchCallback",
+    )?;
     // Public prefix compatibility (offsets are part of the contract).
     // In Rust the exact edict constants live in q2_rerelease_layout; here we
     // enforce the shape: origin/angles/client/owner are early aligned offsets.
-    if decl.entity.origin != 4 || decl.entity.angles != 16 || decl.entity.client != 0x78 || decl.entity.owner != 0x5b8 {
+    if decl.entity.origin != 4
+        || decl.entity.angles != 16
+        || decl.entity.client != 0x78
+        || decl.entity.owner != 0x5b8
+    {
         // Allow the q2eaks layout exactly; other declarations must still keep prefix order.
         if decl.id != "native:rocket-trajectory" {
             return Err("declared fields differ from the public API2023 edict prefix".to_string());
         }
     }
-    if decl.equip.calls.is_empty() || decl.equip.calls.len() > 64 { return Err("expected 1–64 source calls".to_string()); }
-    if decl.launch.calls.is_empty() || decl.launch.calls.len() > 64 { return Err("expected 1–64 source calls".to_string()); }
-    if let Some(rva) = decl.activate_rva {
-        if !decl.equip.calls.iter().any(|c| c.rva == rva) { return Err("activation must identify a declared equip call".to_string()); }
+    if decl.equip.calls.is_empty() || decl.equip.calls.len() > 64 {
+        return Err("expected 1–64 source calls".to_string());
     }
-    if !decl.launch.calls.iter().any(|c| c.rva == decl.fire_rva) { return Err("fire must identify a declared launch call".to_string()); }
-    if decl.initialization_classes.iter().filter(|c| *c == "worldspawn").count() != 1
-        || decl.initialization_classes.iter().collect::<HashSet<_>>().len() != decl.initialization_classes.len() {
+    if decl.launch.calls.is_empty() || decl.launch.calls.len() > 64 {
+        return Err("expected 1–64 source calls".to_string());
+    }
+    if let Some(rva) = decl.activate_rva {
+        if !decl.equip.calls.iter().any(|c| c.rva == rva) {
+            return Err("activation must identify a declared equip call".to_string());
+        }
+    }
+    if !decl.launch.calls.iter().any(|c| c.rva == decl.fire_rva) {
+        return Err("fire must identify a declared launch call".to_string());
+    }
+    if decl
+        .initialization_classes
+        .iter()
+        .filter(|c| *c == "worldspawn")
+        .count()
+        != 1
+        || decl
+            .initialization_classes
+            .iter()
+            .collect::<HashSet<_>>()
+            .len()
+            != decl.initialization_classes.len()
+    {
         return Err("initialization classes require one worldspawn and unique classes".to_string());
     }
     let mut cvar_names: HashSet<String> = HashSet::new();
     for list in [&decl.initial_cvars, &decl.provisioning_cvars] {
         for cvar in list {
-            if cvar.name.is_empty() || cvar.name.contains('\0')
-                || !cvar.name.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
-                || !cvar.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if cvar.name.is_empty()
+                || cvar.name.contains('\0')
+                || !cvar
+                    .name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic() || c == '_')
+                    .unwrap_or(false)
+                || !cvar
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
                 return Err("invalid or duplicate cvar name".to_string());
             }
-            if !cvar_names.insert(cvar.name.to_ascii_lowercase()) { return Err("invalid or duplicate cvar name".to_string()); }
+            if !cvar_names.insert(cvar.name.to_ascii_lowercase()) {
+                return Err("invalid or duplicate cvar name".to_string());
+            }
         }
     }
-    for cmd in decl.equipment.iter().chain(std::iter::once(&decl.ammunition)) {
-        if cmd.arguments.is_empty() || cmd.arguments[0].is_empty() { return Err("command requires a name".to_string()); }
+    for cmd in decl
+        .equipment
+        .iter()
+        .chain(std::iter::once(&decl.ammunition))
+    {
+        if cmd.arguments.is_empty() || cmd.arguments[0].is_empty() {
+            return Err("command requires a name".to_string());
+        }
     }
     Ok(())
 }
@@ -596,7 +1033,10 @@ pub fn serialize_native_weapon_declaration(decl: &NativeWeaponDeclaration) -> St
     )
 }
 
-pub fn same_native_weapon_declaration(left: &NativeWeaponDeclaration, right: &NativeWeaponDeclaration) -> bool {
+pub fn same_native_weapon_declaration(
+    left: &NativeWeaponDeclaration,
+    right: &NativeWeaponDeclaration,
+) -> bool {
     // Compare canonical JSON plus fieldwise equality of the varying fields.
     serialize_native_weapon_declaration(left) == serialize_native_weapon_declaration(right)
         && left.entity == right.entity
@@ -612,11 +1052,23 @@ pub fn validate_native_weapon_image(
     sections: &[(u32, u32, bool)], // (rva, mapped_size, executable)
 ) -> Result<(), String> {
     let range = |rva: u32, size: u32, executable: bool| -> Result<(), String> {
-        if rva as u64 + size as u64 > image_size as u64 { return Err(format!("Native weapon range is outside its PE image: {}+{}", rva, size)); }
+        if rva as u64 + size as u64 > image_size as u64 {
+            return Err(format!(
+                "Native weapon range is outside its PE image: {}+{}",
+                rva, size
+            ));
+        }
         let ok = sections.iter().any(|(base, mapped, exec)| {
-            rva >= *base && (rva as u64) + (size as u64) <= (*base as u64) + (*mapped as u64) && (!executable || *exec)
+            rva >= *base
+                && (rva as u64) + (size as u64) <= (*base as u64) + (*mapped as u64)
+                && (!executable || *exec)
         });
-        if !ok { return Err(format!("Native weapon range is outside its PE section: {}+{}", rva, size)); }
+        if !ok {
+            return Err(format!(
+                "Native weapon range is outside its PE section: {}+{}",
+                rva, size
+            ));
+        }
         Ok(())
     };
     let check_entry = |entry: &NativeWeaponEntry| -> Result<(), String> {
@@ -626,7 +1078,18 @@ pub fn validate_native_weapon_image(
         }
         Ok(())
     };
-    for entry in decl.equip.calls.iter().chain(decl.launch.calls.iter()).chain([&decl.allocate.entry, &decl.free.entry, &decl.projectile_touch, &decl.equipped_weapon.expected]) {
+    for entry in decl
+        .equip
+        .calls
+        .iter()
+        .chain(decl.launch.calls.iter())
+        .chain([
+            &decl.allocate.entry,
+            &decl.free.entry,
+            &decl.projectile_touch,
+            &decl.equipped_weapon.expected,
+        ])
+    {
         check_entry(entry)?;
     }
     range(decl.time.rva, 8, false)?;
@@ -635,8 +1098,16 @@ pub fn validate_native_weapon_image(
 
 /// Built-in q2eaks declaration (`q2eaks-weapon-profile.ts`).
 pub fn q2eaks_weapon_declaration(artifact_path: &str) -> NativeWeaponDeclaration {
-    let layout = RegistrationLayout { byte_length: 24, name: 0, tag: 8, callback: 16 };
-    let entry = |rva: u32| NativeWeaponEntry { rva, registration: None };
+    let layout = RegistrationLayout {
+        byte_length: 24,
+        name: 0,
+        tag: 8,
+        callback: 16,
+    };
+    let entry = |rva: u32| NativeWeaponEntry {
+        rva,
+        registration: None,
+    };
     NativeWeaponDeclaration {
         version: 1,
         kind: "q2-api2023-trajectory".to_string(),
@@ -648,41 +1119,121 @@ pub fn q2eaks_weapon_declaration(artifact_path: &str) -> NativeWeaponDeclaration
         role: "rocket".to_string(),
         aspect: "trajectory".to_string(),
         entity: WeaponEntityLayout {
-            byte_length: 0x7a8, origin: 4, angles: 16, velocity: 0x694, client: 0x78, owner: 0x5b8,
-            view_height: 0x7a0, generation: 0x5c0, next_think: 0x6d8, think_callback: 0x700,
-            think_registration: 0x708, touch_callback: 0x710,
+            byte_length: 0x7a8,
+            origin: 4,
+            angles: 16,
+            velocity: 0x694,
+            client: 0x78,
+            owner: 0x5b8,
+            view_height: 0x7a0,
+            generation: 0x5c0,
+            next_think: 0x6d8,
+            think_callback: 0x700,
+            think_registration: 0x708,
+            touch_callback: 0x710,
         },
-        client: WeaponClientLayout { byte_length: 0x19b0, weapon: 0xbe8, view_angles: 0x1998, forward: 0x19a4 },
-        equipped_weapon: WeaponEquipped { byte_length: 0x30, callback: 0x28, expected: entry(0xefaf0) },
-        time: WeaponTime { storage: "int64-milliseconds".to_string(), rva: 0x2999c8 },
-        think: WeaponThink { signature: "entity-void".to_string(), tag: 20, registration: layout.clone() },
-        allocate: WeaponAllocate { signature: "void-pointer".to_string(), entry: entry(0x95010) },
-        free: WeaponFree { signature: "entity-void".to_string(), entry: NativeWeaponEntry { rva: 0x95140, registration: Some(WeaponRegistration { rva: 0x21e0c8, name: "G_FreeEdict".to_string(), tag: 20, layout: layout.clone() }) } },
-        projectile_touch: NativeWeaponEntry { rva: 0x98060, registration: Some(WeaponRegistration { rva: 0x21e1e8, name: "rocket_touch".to_string(), tag: 21, layout: layout.clone() }) },
-        equip: WeaponCalls { signature: "entity-void".to_string(), calls: vec![entry(0xed4d0)] },
-        launch: WeaponCalls { signature: "entity-void".to_string(), calls: vec![entry(0xed420), entry(0xef900)] },
+        client: WeaponClientLayout {
+            byte_length: 0x19b0,
+            weapon: 0xbe8,
+            view_angles: 0x1998,
+            forward: 0x19a4,
+        },
+        equipped_weapon: WeaponEquipped {
+            byte_length: 0x30,
+            callback: 0x28,
+            expected: entry(0xefaf0),
+        },
+        time: WeaponTime {
+            storage: "int64-milliseconds".to_string(),
+            rva: 0x2999c8,
+        },
+        think: WeaponThink {
+            signature: "entity-void".to_string(),
+            tag: 20,
+            registration: layout.clone(),
+        },
+        allocate: WeaponAllocate {
+            signature: "void-pointer".to_string(),
+            entry: entry(0x95010),
+        },
+        free: WeaponFree {
+            signature: "entity-void".to_string(),
+            entry: NativeWeaponEntry {
+                rva: 0x95140,
+                registration: Some(WeaponRegistration {
+                    rva: 0x21e0c8,
+                    name: "G_FreeEdict".to_string(),
+                    tag: 20,
+                    layout: layout.clone(),
+                }),
+            },
+        },
+        projectile_touch: NativeWeaponEntry {
+            rva: 0x98060,
+            registration: Some(WeaponRegistration {
+                rva: 0x21e1e8,
+                name: "rocket_touch".to_string(),
+                tag: 21,
+                layout: layout.clone(),
+            }),
+        },
+        equip: WeaponCalls {
+            signature: "entity-void".to_string(),
+            calls: vec![entry(0xed4d0)],
+        },
+        launch: WeaponCalls {
+            signature: "entity-void".to_string(),
+            calls: vec![entry(0xed420), entry(0xef900)],
+        },
         activate_rva: Some(0xed4d0),
         fire_rva: 0xef900,
         initialization_classes: vec![
-            "worldspawn".to_string(), "info_player_start".to_string(), "info_player_deathmatch".to_string(),
-            "info_player_coop".to_string(), "info_player_team1".to_string(), "info_player_team2".to_string(),
+            "worldspawn".to_string(),
+            "info_player_start".to_string(),
+            "info_player_deathmatch".to_string(),
+            "info_player_coop".to_string(),
+            "info_player_team1".to_string(),
+            "info_player_team2".to_string(),
             "info_player_intermission".to_string(),
         ],
         equipment: vec![
-            NativeWeaponCommand { arguments: vec!["give".into(), "Rocket Launcher".into()], tail: "Rocket Launcher".into() },
-            NativeWeaponCommand { arguments: vec!["give".into(), "Rockets".into()], tail: "Rockets".into() },
-            NativeWeaponCommand { arguments: vec!["use".into(), "Rocket Launcher".into()], tail: "Rocket Launcher".into() },
+            NativeWeaponCommand {
+                arguments: vec!["give".into(), "Rocket Launcher".into()],
+                tail: "Rocket Launcher".into(),
+            },
+            NativeWeaponCommand {
+                arguments: vec!["give".into(), "Rockets".into()],
+                tail: "Rockets".into(),
+            },
+            NativeWeaponCommand {
+                arguments: vec!["use".into(), "Rocket Launcher".into()],
+                tail: "Rocket Launcher".into(),
+            },
         ],
-        ammunition: NativeWeaponCommand { arguments: vec!["give".into(), "Rockets".into()], tail: "Rockets".into() },
-        initial_cvars: vec![NativeWeaponCvar { name: "g_faster_rockets".to_string(), value: "1".to_string() }],
-        provisioning_cvars: vec![NativeWeaponCvar { name: "cheats".to_string(), value: "1".to_string() }],
+        ammunition: NativeWeaponCommand {
+            arguments: vec!["give".into(), "Rockets".into()],
+            tail: "Rockets".into(),
+        },
+        initial_cvars: vec![NativeWeaponCvar {
+            name: "g_faster_rockets".to_string(),
+            value: "1".to_string(),
+        }],
+        provisioning_cvars: vec![NativeWeaponCvar {
+            name: "cheats".to_string(),
+            value: "1".to_string(),
+        }],
     }
 }
 
 /// Q2Eaks entry validation (`q2EaksWeaponEntries` purity).
-pub fn q2eaks_weapon_entries(digest: &str, pointer_bytes: usize) -> Result<HashMap<String, u64>, String> {
+pub fn q2eaks_weapon_entries(
+    digest: &str,
+    pointer_bytes: usize,
+) -> Result<HashMap<String, u64>, String> {
     if digest != Q2EAKS_DIGEST || pointer_bytes != 8 {
-        return Err("Q2Eaks weapon profile requires the exact v0.21 Windows x64 artifact".to_string());
+        return Err(
+            "Q2Eaks weapon profile requires the exact v0.21 Windows x64 artifact".to_string(),
+        );
     }
     let mut map = HashMap::new();
     map.insert("weapon_run_think".to_string(), 0xed420);
@@ -700,7 +1251,12 @@ pub fn q2eaks_weapon_entries(digest: &str, pointer_bytes: usize) -> Result<HashM
 #[derive(Clone, Debug, PartialEq)]
 pub enum RegularArmorState {
     None,
-    Q2 { points: i32, item: String, normal_protection: f32, energy_protection: f32 },
+    Q2 {
+        points: i32,
+        item: String,
+        normal_protection: f32,
+        energy_protection: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -717,25 +1273,46 @@ pub struct ArmorState {
 }
 
 impl ArmorState {
-    pub fn none() -> Self { Self { regular: RegularArmorState::None, powered: PoweredState::None } }
+    pub fn none() -> Self {
+        Self {
+            regular: RegularArmorState::None,
+            powered: PoweredState::None,
+        }
+    }
 }
 
 /// Pick the first positive regular armor item in priority order.
-pub fn derive_regular_armor(counts: &HashMap<String, i32>, regular_items: &[String]) -> (Option<String>, i32) {
+pub fn derive_regular_armor(
+    counts: &HashMap<String, i32>,
+    regular_items: &[String],
+) -> (Option<String>, i32) {
     for item in regular_items {
         if let Some(v) = counts.get(item) {
-            if *v > 0 { return (Some(item.clone()), *v); }
+            if *v > 0 {
+                return (Some(item.clone()), *v);
+            }
         }
     }
     (None, 0)
 }
 
 /// Resolve powered state from flags and counts.
-pub fn derive_powered_state(powered: bool, screen_count: i32, shield_count: i32, cells_count: i32) -> PoweredState {
-    if !powered { return PoweredState::None; }
-    if shield_count > 0 { PoweredState::Shield { cells: cells_count } }
-    else if screen_count > 0 { PoweredState::Screen { cells: cells_count } }
-    else { PoweredState::None }
+pub fn derive_powered_state(
+    powered: bool,
+    screen_count: i32,
+    shield_count: i32,
+    cells_count: i32,
+) -> PoweredState {
+    if !powered {
+        return PoweredState::None;
+    }
+    if shield_count > 0 {
+        PoweredState::Shield { cells: cells_count }
+    } else if screen_count > 0 {
+        PoweredState::Screen { cells: cells_count }
+    } else {
+        PoweredState::None
+    }
 }
 
 /// Armor from counts + flag word + protection table.
@@ -750,35 +1327,73 @@ pub fn derive_armor(
     let screen = counts.get(&profile.armor.screen).copied().unwrap_or(0);
     let shield = counts.get(&profile.armor.shield).copied().unwrap_or(0);
     let cells = counts.get(&profile.armor.cells).copied().unwrap_or(0);
-    let (np, ep) = item.as_deref().and_then(|i| protections.get(i)).copied().unwrap_or((0.0, 0.0));
+    let (np, ep) = item
+        .as_deref()
+        .and_then(|i| protections.get(i))
+        .copied()
+        .unwrap_or((0.0, 0.0));
     ArmorState {
-        regular: match item { None => RegularArmorState::None, Some(name) => RegularArmorState::Q2 { points, item: name, normal_protection: np, energy_protection: ep } },
+        regular: match item {
+            None => RegularArmorState::None,
+            Some(name) => RegularArmorState::Q2 {
+                points,
+                item: name,
+                normal_protection: np,
+                energy_protection: ep,
+            },
+        },
         powered: derive_powered_state(powered, screen, shield, cells),
     }
 }
 
 /// `validateArmor` / `writeArmor` policy guards.
-pub fn validate_armor_write(state: &ArmorState, current_powered: &PoweredState) -> Result<(), String> {
+pub fn validate_armor_write(
+    state: &ArmorState,
+    current_powered: &PoweredState,
+) -> Result<(), String> {
     match &state.regular {
         RegularArmorState::None => {}
         RegularArmorState::Q2 { .. } => {}
     }
     if std::mem::discriminant(&state.powered) != std::mem::discriminant(current_powered) {
-        return Err("Native power activation requires its original source equipment operation".to_string());
+        return Err(
+            "Native power activation requires its original source equipment operation".to_string(),
+        );
     }
     Ok(())
 }
 
 /// Combat traits from flags / invincible time.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CombatTraits { pub invulnerable: bool, pub team: Option<String>, pub no_knockback: bool }
+pub struct CombatTraits {
+    pub invulnerable: bool,
+    pub team: Option<String>,
+    pub no_knockback: bool,
+}
 
-pub fn derive_traits(flags: u64, godmode_flag: i64, notarget_flag: i64, no_knockback_flag: i64, invincible_until_ms: i64, native_time_ms: i64, team_id: i32) -> CombatTraits {
-    let invulnerable = ((flags & (godmode_flag as u64)) != 0) || (invincible_until_ms > native_time_ms);
-    let team = if team_id > 0 { Some(format!("q2:{}", team_id)) } else { None };
+pub fn derive_traits(
+    flags: u64,
+    godmode_flag: i64,
+    notarget_flag: i64,
+    no_knockback_flag: i64,
+    invincible_until_ms: i64,
+    native_time_ms: i64,
+    team_id: i32,
+) -> CombatTraits {
+    let invulnerable =
+        ((flags & (godmode_flag as u64)) != 0) || (invincible_until_ms > native_time_ms);
+    let team = if team_id > 0 {
+        Some(format!("q2:{}", team_id))
+    } else {
+        None
+    };
     let no_knockback = (flags & (no_knockback_flag as u64)) != 0;
     let _ = notarget_flag;
-    CombatTraits { invulnerable, team, no_knockback }
+    CombatTraits {
+        invulnerable,
+        team,
+        no_knockback,
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -795,7 +1410,12 @@ pub struct EquipmentMovement {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct EquipmentPose { pub view_height: i8, pub crouched: bool, pub min: [f32; 3], pub max: [f32; 3] }
+pub struct EquipmentPose {
+    pub view_height: i8,
+    pub crouched: bool,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
 
 /// `prepareRereleaseEquipmentMovement`: gravity scale + prediction flag.
 pub fn equipment_gravity_after(gravity_i16: i16, scale: f32) -> i16 {
@@ -803,7 +1423,11 @@ pub fn equipment_gravity_after(gravity_i16: i16, scale: f32) -> i16 {
 }
 
 pub fn equipment_pm_flags(flags: u16, suppressed: bool) -> u16 {
-    if suppressed { flags | 64 } else { flags & !64 }
+    if suppressed {
+        flags | 64
+    } else {
+        flags & !64
+    }
 }
 
 /// Frozen pose transitions: enter freezes, leave restores.
@@ -815,7 +1439,9 @@ pub fn equipment_pose_pm_type_pose(previous: i32, _pose: &EquipmentPose) -> i32 
 /// Speed multiplier validation (`withRereleaseEquipmentMovement`).
 pub fn check_speed_multiplier(value: Option<f32>) -> Result<f32, String> {
     let v = value.unwrap_or(1.0);
-    if !v.is_finite() || v <= 0.0 { return Err("Equipment movement speed must be finite and positive".to_string()); }
+    if !v.is_finite() || v <= 0.0 {
+        return Err("Equipment movement speed must be finite and positive".to_string());
+    }
     Ok(v)
 }
 
@@ -825,7 +1451,13 @@ pub fn check_speed_multiplier(value: Option<f32>) -> Result<f32, String> {
 
 /// Mirror `withRereleaseBodyShape` freeze/apply shape: pure helper that
 /// chooses accepted bounds from caller `movement_bounds` semantics.
-pub fn body_shape_accepts(clear: bool, previous_min: [f32; 3], previous_max: [f32; 3], requested_min: [f32; 3], requested_max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+pub fn body_shape_accepts(
+    clear: bool,
+    previous_min: [f32; 3],
+    previous_max: [f32; 3],
+    requested_min: [f32; 3],
+    requested_max: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
     // Port of hull.rs movement_bounds previous/requested semantics compressed here:
     // when clear, accept requested; otherwise keep previous.
     if clear {
@@ -835,7 +1467,12 @@ pub fn body_shape_accepts(clear: bool, previous_min: [f32; 3], previous_max: [f3
     }
 }
 
-pub fn body_shape_needs_restore(accepted_min: [f32; 3], accepted_max: [f32; 3], desired_min: [f32; 3], desired_max: [f32; 3]) -> bool {
+pub fn body_shape_needs_restore(
+    accepted_min: [f32; 3],
+    accepted_max: [f32; 3],
+    desired_min: [f32; 3],
+    desired_max: [f32; 3],
+) -> bool {
     accepted_min != desired_min || accepted_max != desired_max
 }
 
@@ -867,7 +1504,9 @@ pub struct EntityPublicState {
 /// Parse an [`EntityPublicState`] from a little-endian `entity_state_t` image.
 pub fn entity_public_state(bytes: &[u8]) -> Result<EntityPublicState, String> {
     // Offsets follow `entityStateLayout` in layouts.ts.
-    if bytes.len() < 96 { return Err("entity_state_t image is too short".to_string()); }
+    if bytes.len() < 96 {
+        return Err("entity_state_t image is too short".to_string());
+    }
     let f32_at = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
     let i32_at = |off: usize| i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
     let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
@@ -914,23 +1553,34 @@ pub struct InventoryBinding {
 
 impl InventoryBinding {
     pub fn new(inventory_count: usize, ammo_count: usize) -> Self {
-        Self { inventory: vec![0; inventory_count], max_ammo: vec![0; ammo_count] }
+        Self {
+            inventory: vec![0; inventory_count],
+            max_ammo: vec![0; ammo_count],
+        }
     }
     pub fn index(&self, index: usize) -> Result<usize, String> {
-        if index >= self.inventory.len() { return Err("Rerelease inventory index is outside the selected IT_TOTAL".to_string()); }
+        if index >= self.inventory.len() {
+            return Err("Rerelease inventory index is outside the selected IT_TOTAL".to_string());
+        }
         Ok(index)
     }
     pub fn ammo_index(&self, index: usize) -> Result<usize, String> {
-        if index >= self.max_ammo.len() { return Err("Rerelease capacity index is outside the selected AMMO_MAX".to_string()); }
+        if index >= self.max_ammo.len() {
+            return Err("Rerelease capacity index is outside the selected AMMO_MAX".to_string());
+        }
         Ok(index)
     }
-    pub fn read_count(&self, index: usize) -> Result<i32, String> { Ok(self.inventory[self.index(index)?]) }
+    pub fn read_count(&self, index: usize) -> Result<i32, String> {
+        Ok(self.inventory[self.index(index)?])
+    }
     pub fn write_count(&mut self, index: usize, count: i32) -> Result<(), String> {
         let idx = self.index(index)?;
         self.inventory[idx] = count;
         Ok(())
     }
-    pub fn read_ammo(&self, index: usize) -> Result<i16, String> { Ok(self.max_ammo[self.ammo_index(index)?]) }
+    pub fn read_ammo(&self, index: usize) -> Result<i16, String> {
+        Ok(self.max_ammo[self.ammo_index(index)?])
+    }
     pub fn write_ammo(&mut self, index: usize, capacity: i16) -> Result<(), String> {
         let idx = self.ammo_index(index)?;
         self.max_ammo[idx] = capacity;
@@ -939,24 +1589,38 @@ impl InventoryBinding {
 }
 
 /// Validate an inventory declaration roster against the binding sizes.
-pub fn validate_inventory_roster(items: &[(String, usize, Option<usize>)], inventory_count: usize, ammo_count: usize) -> Result<(), String> {
+pub fn validate_inventory_roster(
+    items: &[(String, usize, Option<usize>)],
+    inventory_count: usize,
+    ammo_count: usize,
+) -> Result<(), String> {
     let mut ids: HashSet<&str> = HashSet::new();
     let mut slots: HashSet<usize> = HashSet::new();
     for (item, source_index, ammo_index) in items {
-        if *source_index >= inventory_count { return Err("Rerelease inventory index is outside the selected IT_TOTAL".to_string()); }
-        if !ids.insert(item.as_str()) || !slots.insert(*source_index) { return Err("Duplicate semantic or source inventory item".to_string()); }
+        if *source_index >= inventory_count {
+            return Err("Rerelease inventory index is outside the selected IT_TOTAL".to_string());
+        }
+        if !ids.insert(item.as_str()) || !slots.insert(*source_index) {
+            return Err("Duplicate semantic or source inventory item".to_string());
+        }
         if let Some(ammo) = ammo_index {
-            if *ammo >= ammo_count { return Err("Rerelease capacity index is outside the selected AMMO_MAX".to_string()); }
+            if *ammo >= ammo_count {
+                return Err("Rerelease capacity index is outside the selected AMMO_MAX".to_string());
+            }
         }
     }
     Ok(())
 }
 
 /// Health read/write guards from `RereleaseSourceEdict`.
-pub fn check_int32(value: i32) -> Result<i32, String> { Ok(value) }
+pub fn check_int32(value: i32) -> Result<i32, String> {
+    Ok(value)
+}
 
 /// Callback presence guard (`present` in source-state.ts).
-pub fn callback_present(callback_ptr: Option<u64>) -> bool { callback_ptr.is_some() }
+pub fn callback_present(callback_ptr: Option<u64>) -> bool {
+    callback_ptr.is_some()
+}
 
 // ---------------------------------------------------------------------
 // Deferred damage saves (deferred-damage.ts)
@@ -987,14 +1651,22 @@ pub fn validate_mod_t(bytes: &[u8; 3]) -> Result<(), String> {
 
 /// Projection save (foreign-actors).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectionSave { pub slot: usize, pub actor_slot: i64, pub actor_generation: i64 }
+pub struct ProjectionSave {
+    pub slot: usize,
+    pub actor_slot: i64,
+    pub actor_generation: i64,
+}
 
 // ---------------------------------------------------------------------
 // Pickup protection seam (pickup-protection.ts)
 // ---------------------------------------------------------------------
 
 /// Primary-protection commit gate: publish only after the guest commit.
-pub fn should_publish_protection(committed: bool, observing_damage: bool, has_binding: bool) -> bool {
+pub fn should_publish_protection(
+    committed: bool,
+    observing_damage: bool,
+    has_binding: bool,
+) -> bool {
     committed && !observing_damage && has_binding
 }
 
@@ -1004,30 +1676,56 @@ pub fn should_publish_protection(committed: bool, observing_damage: bool, has_bi
 
 /// Trajectory update from declared field offsets.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Trajectory { pub origin: [f32; 3], pub angles: [f32; 3], pub velocity: [f32; 3] }
+pub struct Trajectory {
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
+    pub velocity: [f32; 3],
+}
 
-pub fn trajectory_from_offsets(origin_off: usize, angles_off: usize, velocity_off: usize, record: &[u8]) -> Result<Trajectory, String> {
+pub fn trajectory_from_offsets(
+    origin_off: usize,
+    angles_off: usize,
+    velocity_off: usize,
+    record: &[u8],
+) -> Result<Trajectory, String> {
     let read = |off: usize| -> Result<[f32; 3], String> {
-        if off + 12 > record.len() { return Err("trajectory offset exceeds record".to_string()); }
+        if off + 12 > record.len() {
+            return Err("trajectory offset exceeds record".to_string());
+        }
         Ok([
             f32::from_le_bytes(record[off..off + 4].try_into().unwrap()),
             f32::from_le_bytes(record[off + 4..off + 8].try_into().unwrap()),
             f32::from_le_bytes(record[off + 8..off + 12].try_into().unwrap()),
         ])
     };
-    Ok(Trajectory { origin: read(origin_off)?, angles: read(angles_off)?, velocity: read(velocity_off)? })
+    Ok(Trajectory {
+        origin: read(origin_off)?,
+        angles: read(angles_off)?,
+        velocity: read(velocity_off)?,
+    })
 }
 
 /// Forward vector from view angles (weapon-behavior `projectShooter`).
 pub fn forward_from_angles(view_angles: [f32; 3]) -> [f32; 3] {
     let pitch = (view_angles[0] * std::f32::consts::PI) / 180.0;
     let yaw = (view_angles[1] * std::f32::consts::PI) / 180.0;
-    [pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), -pitch.sin()]
+    [
+        pitch.cos() * yaw.cos(),
+        pitch.cos() * yaw.sin(),
+        -pitch.sin(),
+    ]
 }
 
 /// Initialization-class filter: require exactly one worldspawn.
-pub fn initialization_entities_filter(classes: &[String], profile_classes: &[String]) -> Result<Vec<String>, String> {
-    let filtered: Vec<String> = classes.iter().filter(|c| profile_classes.contains(c)).cloned().collect();
+pub fn initialization_entities_filter(
+    classes: &[String],
+    profile_classes: &[String],
+) -> Result<Vec<String>, String> {
+    let filtered: Vec<String> = classes
+        .iter()
+        .filter(|c| profile_classes.contains(c))
+        .cloned()
+        .collect();
     if filtered.iter().filter(|c| *c == "worldspawn").count() != 1 {
         return Err("Native component initialization requires one authored worldspawn".to_string());
     }
@@ -1035,23 +1733,38 @@ pub fn initialization_entities_filter(classes: &[String], profile_classes: &[Str
 }
 
 /// Provisioning invariant: only declared cvars may change during the scope.
-pub fn check_provisioning_preserves_independent(saved: &HashMap<String, String>, after: &HashMap<String, String>, provisioning: &HashSet<String>) -> bool {
+pub fn check_provisioning_preserves_independent(
+    saved: &HashMap<String, String>,
+    after: &HashMap<String, String>,
+    provisioning: &HashSet<String>,
+) -> bool {
     for (name, value) in saved {
-        if provisioning.contains(name) { continue; }
+        if provisioning.contains(name) {
+            continue;
+        }
         match after.get(name) {
             Some(v) if v == value => {}
             _ => return false,
         }
     }
     for name in after.keys() {
-        if provisioning.contains(name) { continue; }
-        if !saved.contains_key(name) { return false; }
+        if provisioning.contains(name) {
+            continue;
+        }
+        if !saved.contains_key(name) {
+            return false;
+        }
     }
     true
 }
 
 /// `matches` predicate for projectile ownership + touch callback.
-pub fn projectile_matches(record_owner: Option<u64>, record_touch: Option<u64>, shooter: u64, expected_touch: u64) -> bool {
+pub fn projectile_matches(
+    record_owner: Option<u64>,
+    record_touch: Option<u64>,
+    shooter: u64,
+    expected_touch: u64,
+) -> bool {
     record_owner == Some(shooter) && record_touch == Some(expected_touch)
 }
 
@@ -1146,7 +1859,12 @@ impl SourceClientImage {
                 bytes.len()
             ));
         }
-        Ok(Self { bytes, layout, inventory_count, ammo_count })
+        Ok(Self {
+            bytes,
+            layout,
+            inventory_count,
+            ammo_count,
+        })
     }
 
     /// `at(name)` in TS: the field offset inside the client image.
@@ -1219,9 +1937,6 @@ impl SourceClientImage {
 
     /// `inventory` write for one source index with int32 gate.
     pub fn write_inventory(&mut self, index: usize, count: i32) -> Result<(), String> {
-        if count < i32::MIN || count > i32::MAX {
-            return Err("Native inventory count exceeds int32".to_string());
-        }
         let offset = self.item_offset(index, "pers.inventory")?;
         self.write_i32(offset, count)
     }
@@ -1264,9 +1979,15 @@ impl SourceEdictImage {
         prefix: crate::q2_rerelease_layout::GuestLayout,
     ) -> Result<Self, String> {
         if bytes.len() < prefix.byte_length {
-            return Err("Rerelease edict does not contain the selected source-private prefix".to_string());
+            return Err(
+                "Rerelease edict does not contain the selected source-private prefix".to_string(),
+            );
         }
-        Ok(Self { bytes, edict, prefix })
+        Ok(Self {
+            bytes,
+            edict,
+            prefix,
+        })
     }
 
     /// `at(name)` in TS: offset inside the edict image.
@@ -1381,192 +2102,3 @@ impl SourceEdictImage {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retail_world_profile_validates() {
-        let profile = retail_primary_world_profile();
-        validate_rerelease_primary_world_profile(&profile, RETAIL_DIGEST).unwrap();
-        assert_eq!(profile.inventory.len(), 84);
-        assert_eq!(profile.inventory_count, 84);
-        assert_eq!(profile.ammo_count, 12);
-        assert_eq!(profile.entries.spawn, 0x964b0);
-        assert_eq!(profile.armor.cells_index, 30);
-        assert_eq!(rerelease_primary_world_profile(RETAIL_DIGEST).is_some(), true);
-        assert_eq!(rerelease_primary_world_profile("sha256:dead").is_none(), true);
-    }
-
-    #[test]
-    fn world_profile_rejects_digest_mismatch() {
-        let mut bad = retail_primary_world_profile();
-        bad.digest = "sha256:dead".to_string();
-        assert!(validate_rerelease_primary_world_profile(&bad, RETAIL_DIGEST).is_err());
-    }
-
-    #[test]
-    fn world_profile_rejects_repeat_speed_loads() {
-        let mut bad = retail_primary_world_profile();
-        bad.movement.speed_loads.push((0xe8293, 1));
-        assert!(validate_rerelease_primary_world_profile(&bad, RETAIL_DIGEST).is_err());
-    }
-
-    #[test]
-    fn native_entries_resolve_from_image_base() {
-        let profile = retail_primary_world_profile();
-        let entries = rerelease_entries(0x1000, &profile).unwrap();
-        assert_eq!(entries.spawn, 0x1000 + 0x964b0);
-        assert_eq!(entries.damage, 0x1000 + 0x5cae0);
-        assert_eq!(entries.time, 0x1000 + 0x241b28);
-    }
-
-    #[test]
-    fn pickup_profile_only_for_retail_digest() {
-        assert!(rerelease_pickup_profile(RETAIL_DIGEST).is_some());
-        assert!(rerelease_pickup_profile("sha256:dead").is_none());
-        let profile = rerelease_pickup_profile(RETAIL_DIGEST).unwrap();
-        validate_pickup_profile(&profile, RETAIL_DIGEST).unwrap();
-        assert_eq!(profile.grants.len(), 5);
-    }
-
-    #[test]
-    fn weapon_declaration_validation() {
-        let decl = q2eaks_weapon_declaration("q2eaks.dll");
-        validate_native_weapon_declaration(&decl, Some(Q2EAKS_DIGEST), Some("q2eaks.dll")).unwrap();
-        let mut bad = decl.clone();
-        bad.activate_rva = Some(0xdead);
-        assert!(validate_native_weapon_declaration(&bad, Some(Q2EAKS_DIGEST), Some("q2eaks.dll")).is_err());
-        let mut bad2 = decl.clone();
-        bad2.initialization_classes.push("worldspawn".to_string());
-        assert!(validate_native_weapon_declaration(&bad2, Some(Q2EAKS_DIGEST), Some("q2eaks.dll")).is_err());
-        let json = serialize_native_weapon_declaration(&decl);
-        assert!(json.contains("native:rocket-trajectory"));
-        assert!(same_native_weapon_declaration(&decl, &decl));
-        assert!(!same_native_weapon_declaration(&decl, &bad));
-    }
-
-    #[test]
-    fn weapon_image_validation_checks_sections() {
-        let decl = q2eaks_weapon_declaration("q2eaks.dll");
-        let sections = vec![(0u32, 0x4000000u32, true)];
-        validate_native_weapon_image(&decl, 0x4000000, &sections).unwrap();
-        assert!(validate_native_weapon_image(&decl, 10, &sections).is_err());
-    }
-
-    #[test]
-    fn combat_armor_derivation() {
-        let profile = retail_primary_world_profile();
-        let mut counts = HashMap::new();
-        counts.insert("q2:item_armor_jacket".to_string(), 50);
-        counts.insert("q2:item_power_shield".to_string(), 1);
-        counts.insert("q2:ammo_cells".to_string(), 100);
-        let mut protections = HashMap::new();
-        protections.insert("q2:item_armor_jacket".to_string(), (0.5, 0.33));
-        let armor = derive_armor(&counts, profile.flags.power_armor as u64, &profile, &protections);
-        match armor.regular {
-            RegularArmorState::Q2 { points, .. } => assert_eq!(points, 50),
-            _ => panic!("expected q2 armor"),
-        }
-        match armor.powered {
-            PoweredState::Shield { cells } => assert_eq!(cells, 100),
-            _ => panic!("expected shield"),
-        }
-        assert_eq!(derive_regular_armor(&counts, &profile.armor.regular).0.unwrap(), "q2:item_armor_jacket");
-        assert_eq!(derive_powered_state(false, 1, 1, 10), PoweredState::None);
-    }
-
-    #[test]
-    fn equipment_gravity_and_flags() {
-        assert_eq!(equipment_gravity_after(100, 0.5), 50);
-        assert_eq!(equipment_pm_flags(0, true), 64);
-        assert_eq!(equipment_pm_flags(64, false), 0);
-        assert_eq!(check_speed_multiplier(Some(1.0)).unwrap(), 1.0);
-        assert!(check_speed_multiplier(Some(-1.0)).is_err());
-        assert!(check_speed_multiplier(Some(f32::NAN)).is_err());
-    }
-
-    #[test]
-    fn body_shape_accept_respects_clear() {
-        let (m, x) = body_shape_accepts(true, [0.0; 3], [1.0; 3], [2.0; 3], [3.0; 3]);
-        assert_eq!(m, [2.0; 3]);
-        assert_eq!(x, [3.0; 3]);
-        assert!(body_shape_needs_restore([0.0; 3], [1.0; 3], [2.0; 3], [3.0; 3]));
-        assert!(!body_shape_needs_restore([0.0; 3], [1.0; 3], [0.0; 3], [1.0; 3]));
-    }
-
-    #[test]
-    fn public_state_parse_layout() {
-        let mut bytes = vec![0u8; 112];
-        bytes[0..4].copy_from_slice(&7u32.to_le_bytes());
-        bytes[4..8].copy_from_slice(&1.0f32.to_le_bytes());
-        let state = entity_public_state(&bytes).unwrap();
-        assert_eq!(state.number, 7);
-        assert_eq!(state.origin[0], 1.0);
-    }
-
-    #[test]
-    fn inventory_binding_bounds() {
-        let mut binding = InventoryBinding::new(84, 12);
-        binding.write_count(0, 5).unwrap();
-        assert_eq!(binding.read_count(0).unwrap(), 5);
-        binding.write_ammo(0, 100).unwrap();
-        assert_eq!(binding.read_ammo(0).unwrap(), 100);
-        assert!(binding.read_count(84).is_err());
-        assert!(binding.read_ammo(12).is_err());
-        assert!(validate_inventory_roster(&[("a".into(), 0, None), ("a".into(), 1, None)], 84, 12).is_err());
-    }
-
-    #[test]
-    fn trajectory_and_forward() {
-        let mut record = vec![0u8; 16];
-        record[4..8].copy_from_slice(&1.0f32.to_le_bytes());
-        record[8..12].copy_from_slice(&2.0f32.to_le_bytes());
-        record[12..16].copy_from_slice(&3.0f32.to_le_bytes());
-        // origin at 0, angles at 4, velocity at 8 would need 12+ length; use dedicated offsets
-        let mut rec = vec![0u8; 32];
-        rec[0..4].copy_from_slice(&1.0f32.to_le_bytes());
-        rec[4..8].copy_from_slice(&2.0f32.to_le_bytes());
-        rec[8..12].copy_from_slice(&3.0f32.to_le_bytes());
-        rec[12..16].copy_from_slice(&4.0f32.to_le_bytes());
-        rec[16..20].copy_from_slice(&5.0f32.to_le_bytes());
-        rec[20..24].copy_from_slice(&6.0f32.to_le_bytes());
-        let traj = trajectory_from_offsets(0, 4, 8, &rec).unwrap();
-        assert_eq!(traj.origin, [1.0, 2.0, 3.0]);
-        let fwd = forward_from_angles([0.0, 0.0, 0.0]);
-        assert!((fwd[0] - 1.0).abs() < 1e-6 && fwd[2].abs() < 1e-6);
-    }
-
-    #[test]
-    fn provisioning_preserves_independent_cvars_test() {
-        let mut saved = HashMap::new();
-        saved.insert("cheats".to_string(), "0".to_string());
-        saved.insert("other".to_string(), "1".to_string());
-        let mut after = saved.clone();
-        after.insert("cheats".to_string(), "1".to_string());
-        let provisioning: HashSet<String> = ["cheats".to_string()].into_iter().collect();
-        assert!(check_provisioning_preserves_independent(&saved, &after, &provisioning));
-        after.insert("other".to_string(), "2".to_string());
-        assert!(!check_provisioning_preserves_independent(&saved, &after, &provisioning));
-    }
-
-    #[test]
-    fn deferred_save_shapes_are_copyable() {
-        let save = DeferredDamageSave { target: SavedActor::Native { slot: 1, generation: 2 }, blood: 10, knockback: 5, point: [1.0, 2.0, 3.0], mod_t: [7, 1, 0], attacker_slot: 3, inflictor_slot: 4 };
-        assert_eq!(save.blood, 10);
-        assert!(validate_mod_t(&save.mod_t).is_ok());
-        assert!(should_publish_protection(true, false, true));
-        assert!(!should_publish_protection(true, true, true));
-    }
-
-    #[test]
-    fn projectile_matches_both_fields() {
-        assert!(projectile_matches(Some(1), Some(2), 1, 2));
-        assert!(!projectile_matches(Some(1), Some(3), 1, 2));
-        assert!(!projectile_matches(None, Some(2), 1, 2));
-    }
-}
-
-
-

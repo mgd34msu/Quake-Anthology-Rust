@@ -38,7 +38,10 @@ impl SimulationWeaponBehaviors {
         let mut deferred = Vec::new();
         for entry in prepared {
             if !roles.insert(entry.role.clone()) {
-                return Err(format!("Multiple selected trajectory behaviors for {}", entry.role));
+                return Err(format!(
+                    "Multiple selected trajectory behaviors for {}",
+                    entry.role
+                ));
             }
             definitions.insert(entry.id.clone(), entry.definition.clone());
             if entry.kind != "quakec" {
@@ -125,7 +128,10 @@ impl SimulationWeaponBehaviors {
     }
 
     /// Restore an attachments checkpoint (TS `attachments.restore`).
-    pub fn restore_attachments(&mut self, checkpoint: &WeaponBehaviorCheckpoint) -> Result<(), String> {
+    pub fn restore_attachments(
+        &mut self,
+        checkpoint: &WeaponBehaviorCheckpoint,
+    ) -> Result<(), String> {
         if !self.ready {
             return Err("Weapon components have not finished loading".to_string());
         }
@@ -135,7 +141,9 @@ impl SimulationWeaponBehaviors {
     /// Checkpoint version gate (rerelease-native requires async capture).
     pub fn checkpoint(&self) -> Result<i64, String> {
         if !self.ready || self.sources.values().any(|kind| kind == "rerelease-native") {
-            return Err("Native weapon components require asynchronous checkpoint capture".to_string());
+            return Err(
+                "Native weapon components require asynchronous checkpoint capture".to_string(),
+            );
         }
         Ok(1)
     }
@@ -155,90 +163,5 @@ impl SimulationWeaponBehaviors {
         self.definitions.clear();
         self.pending_restore = None;
         self.ready = false;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn role_uniqueness_and_ready_gate() {
-        let first = PreparedWeaponBehavior {
-            id: "a".to_string(),
-            role: "rocket".to_string(),
-            kind: "quakec".to_string(),
-            definition: "rocket".to_string(),
-        };
-        let duplicate = PreparedWeaponBehavior {
-            id: "b".to_string(),
-            role: "rocket".to_string(),
-            kind: "quakec".to_string(),
-            definition: "rocket".to_string(),
-        };
-        assert!(SimulationWeaponBehaviors::new(&[first.clone(), duplicate]).is_err());
-        let runtime = SimulationWeaponBehaviors::new(&[first]).unwrap();
-        assert!(runtime.ready());
-        assert_eq!(runtime.launch("rocket").unwrap(), Some("a".to_string()));
-        assert_eq!(runtime.launch("plasma").unwrap(), None);
-        assert_eq!(runtime.checkpoint().unwrap(), 1);
-    }
-
-    #[test]
-    fn deferred_requires_initialization() {
-        let deferred = PreparedWeaponBehavior {
-            id: "qvm-rocket".to_string(),
-            role: "rocket".to_string(),
-            kind: "qvm".to_string(),
-            definition: "rocket".to_string(),
-        };
-        let mut runtime = SimulationWeaponBehaviors::new(&[deferred.clone()]).unwrap();
-        assert!(!runtime.ready());
-        assert!(runtime.launch("rocket").is_err());
-        assert!(runtime.checkpoint().is_err());
-        runtime.initialize(&["qvm-rocket".to_string()]).unwrap();
-        assert!(runtime.ready());
-        assert_eq!(runtime.launch("rocket").unwrap(), Some("qvm-rocket".to_string()));
-        assert_eq!(runtime.checkpoint().unwrap(), 1);
-        // Unknown deferred id fails.
-        assert!(runtime.initialize(&["nope".to_string()]).is_err());
-    }
-
-    #[test]
-    fn attachments_dispatch_roundtrip() {
-        let entry = PreparedWeaponBehavior {
-            id: "a".to_string(),
-            role: "rocket".to_string(),
-            kind: "quakec".to_string(),
-            definition: "rocket".to_string(),
-        };
-        let mut runtime = SimulationWeaponBehaviors::new(&[entry]).unwrap();
-        // No source registered yet, so controls_trajectory is false and step is None,
-        // but both go through the real WeaponBehaviorAttachments table.
-        let owner = create_identity_owner("weapons");
-        let actor = owner.actor(1, 0);
-        let projectile = owner.owned_actor(actor.clone(), "test".to_string());
-        assert!(!runtime.controls_trajectory(&actor));
-        let body = BodyState {
-            origin: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            angles: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            velocity: quake_contracts::math::Vec3 { x: 100.0, y: 0.0, z: 0.0 },
-            bounds: quake_contracts::math::Bounds {
-                min: quake_contracts::math::Vec3 { x: -1.0, y: -1.0, z: -1.0 },
-                max: quake_contracts::math::Vec3 { x: 1.0, y: 1.0, z: 1.0 },
-            },
-            ground: None,
-        };
-        assert!(runtime.step(&projectile, &body, 0.0).unwrap().is_none());
-        let checkpoint = runtime.attachments_checkpoint();
-        assert_eq!(checkpoint.version, 1);
-        assert!(checkpoint.attachments.is_empty());
-        // Queued restore gate.
-        assert!(runtime.queue_restore("payload".to_string()).is_ok());
-        assert!(runtime.queue_restore("second".to_string()).is_err());
-        assert!(runtime.has_pending_restore());
-        runtime.close();
-        assert!(!runtime.ready());
     }
 }

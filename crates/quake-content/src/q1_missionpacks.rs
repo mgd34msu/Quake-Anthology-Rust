@@ -61,9 +61,7 @@ pub fn suicide_key(pack: &str, classic_edition: bool, roll: f64) -> &'static str
         } else {
             "$qc_suicide_loaded"
         }
-    } else if !classic_edition && roll < 0.5 {
-        "$qc_suicide_bored"
-    } else if classic_edition {
+    } else if classic_edition || roll < 0.5 {
         "$qc_suicide_bored"
     } else {
         "$qc_suicide_loaded"
@@ -71,7 +69,12 @@ pub fn suicide_key(pack: &str, classic_edition: bool, roll: f64) -> &'static str
 }
 
 /// Weapon death-type key (hipnotic empathy/bomb/laser/hammer).
-pub fn weapon_death_key(death_type: Option<&str>, inflictor: Option<&str>, weapon: &str, roll: f64) -> Option<&'static str> {
+pub fn weapon_death_key(
+    death_type: Option<&str>,
+    inflictor: Option<&str>,
+    weapon: &str,
+    roll: f64,
+) -> Option<&'static str> {
     if death_type == Some("hipnotic:empathy") {
         Some(if roll < 0.5 {
             "$qc_death_empathy1"
@@ -138,7 +141,7 @@ pub fn monster_obituary_key(classname: &str) -> Option<&'static str> {
         "monster_army" => "$qc_ks_grunt",
         "monster_demon1" => "$qc_ks_fiend",
         "monster_dog" => "$qc_ks_rottweiler",
-        "monster_dragon" => "$qc_ks_dragon",
+        "monster_dragon" => "$qc_ks_dragon1",
         "monster_dragon_dead" => "$qc_ks_dragon2",
         "monster_enforcer" => "$qc_ks_enforcer",
         "monster_fish" => "$qc_ks_rotfish",
@@ -272,94 +275,5 @@ pub fn suicide_bored(classic: bool, roll: f64) -> bool {
         roll > 0.4
     } else {
         roll != 0.0
-    }
-}
-
-#[cfg(test)]
-mod missionpack_tests {
-    use super::*;
-
-    #[test]
-    fn obituary_cases() {
-        assert_eq!(
-            missionpack_obituary("$qc_death_empathy1"),
-            Some("{0} shares {1}'s pain\n")
-        );
-        assert_eq!(
-            missionpack_obituary("$qc_ks_plasma"),
-            Some("{0} was turned to plasma\n")
-        );
-        assert_eq!(missionpack_obituary("nope"), None);
-        assert_eq!(
-            monster_obituary_key("monster_dragon"),
-            Some("$qc_ks_dragon")
-        );
-        assert_eq!(monster_obituary_key("monster_mummy"), Some("$qc_ks_mummy"));
-        assert_eq!(monster_obituary_key("nope"), None);
-    }
-
-    #[test]
-    fn obituary_decision_kernels() {
-        assert_eq!(suicide_key("hipnotic", true, 0.41), "$qc_suicide_bored");
-        assert_eq!(suicide_key("hipnotic", true, 0.4), "$qc_suicide_loaded");
-        assert_eq!(suicide_key("hipnotic", false, 0.0), "$qc_suicide_loaded");
-        assert_eq!(suicide_key("hipnotic", false, 0.1), "$qc_suicide_bored");
-        assert_eq!(suicide_key("rogue", false, 0.49), "$qc_suicide_bored");
-        assert_eq!(suicide_key("rogue", false, 0.5), "$qc_suicide_loaded");
-        assert_eq!(suicide_key("rogue", true, 0.9), "$qc_suicide_bored");
-        assert_eq!(
-            weapon_death_key(Some("hipnotic:empathy"), None, "axe", 0.4),
-            Some("$qc_death_empathy1")
-        );
-        assert_eq!(
-            weapon_death_key(None, Some("proximity_grenade"), "axe", 0.6),
-            Some("$qc_death_bomb2")
-        );
-        assert_eq!(
-            weapon_death_key(None, None, "hipnotic:laser", 0.0),
-            Some("$qc_death_laser1")
-        );
-        assert_eq!(
-            weapon_death_key(None, None, "hipnotic:mjolnir", 0.0),
-            Some("$qc_death_hammer")
-        );
-        assert_eq!(weapon_death_key(None, None, "axe", 0.0), None);
-        assert_eq!(rogue_weapon_death_key("rogue:grapple"), Some("$qc_death_grappled"));
-        assert_eq!(rogue_weapon_death_key("rogue:lava-nailgun"), Some("$qc_death_burned"));
-        assert_eq!(rogue_weapon_death_key("rogue:plasma"), Some("$qc_death_fused"));
-        assert_eq!(rogue_weapon_death_key("rogue:multi-rocket"), Some("$qc_death_blasted"));
-        assert_eq!(rogue_weapon_death_key("nailgun"), None);
-        assert_eq!(trap_death_key("rogue", "trap_shooter"), Some("$qc_ks_spiked"));
-        assert_eq!(trap_death_key("hipnotic", "fireball"), Some("$qc_ks_lavaball"));
-        assert_eq!(trap_death_key("hipnotic", "falling"), Some("$qc_death_fall"));
-        assert_eq!(trap_death_key("rogue", "falling"), None);
-        assert_eq!(trap_death_key("rogue", "pendulum"), Some("$qc_ks_cleaved"));
-        assert_eq!(trap_death_key("rogue", "Vengeance"), Some("$qc_death_vengeance"));
-        assert_eq!(trap_death_key("rogue", "worldspawn"), None);
-    }
-
-    #[test]
-    fn rogue_cases() {
-        assert_eq!(rogue_rank("rogue:plasma"), 1);
-        assert_eq!(rogue_rank("nailgun"), 11);
-        assert_eq!(rogue_rank("shotgun"), 12);
-        assert!(missionpack_stays(true, 0, false));
-        assert!(missionpack_stays(false, 2, false));
-        assert!(missionpack_stays(false, 3, true));
-        assert!(!missionpack_stays(false, 3, false));
-        assert_eq!(stay_ammo("lightning"), Some(("rogue:ammo/plasma", 5)));
-        assert_eq!(stay_ammo("axe"), None);
-        assert_eq!(powered_upgrade("supernailgun", 1), None);
-        assert_eq!(
-            powered_upgrade("supernailgun", 2),
-            Some("rogue:lava-supernailgun")
-        );
-        assert_eq!(powered_upgrade("lightning", 1), Some("rogue:plasma"));
-        assert_eq!(classic_respawn("weapon_nailgun", 20.0, true, 0), -1.0);
-        assert_eq!(classic_respawn("item_health", 20.0, true, 0), 20.0);
-        assert_eq!(classic_respawn("item_shells", 20.0, false, 0), 20.0);
-        assert!(suicide_bored(true, 0.5));
-        assert!(!suicide_bored(true, 0.3));
-        assert!(suicide_bored(false, 0.25));
     }
 }

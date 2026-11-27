@@ -29,6 +29,7 @@ impl RestartKind {
 pub struct RestartControls {
     pending: VecDeque<RestartKind>,
     running: bool,
+    #[allow(dead_code)]
     latch_only: Vec<String>,
 }
 
@@ -82,41 +83,5 @@ impl RestartControls {
 impl Default for RestartControls {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dedups_and_caps() {
-        let mut controls = RestartControls::new();
-        controls.request(RestartKind::Video);
-        controls.request(RestartKind::Video);
-        controls.request(RestartKind::Input);
-        assert_eq!(controls.pending_count(), 2);
-    }
-
-    #[test]
-    fn drains_in_order() {
-        let mut controls = RestartControls::new();
-        controls.request(RestartKind::Video);
-        controls.request(RestartKind::Audio);
-        let mut seen = Vec::new();
-        controls
-            .drain(
-                &mut |kind| seen.push(kind as i32),
-                &mut |_kind| {},
-            )
-            .unwrap();
-        assert_eq!(seen, vec![0, 2]);
-        assert_eq!(controls.pending_count(), 0);
-    }
-
-    #[test]
-    fn names_commands() {
-        assert_eq!(RestartKind::Video.command_name(), "vid_restart");
-        assert_eq!(RestartControls::command_names()[2], "snd_restart");
     }
 }

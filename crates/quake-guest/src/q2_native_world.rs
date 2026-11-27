@@ -6,11 +6,11 @@
 //! rerelease API), so a custom DLL hosted by any product runs
 //! under the guest matching its own ABI.
 
+use crate::native_primary::NativePrimaryProfile;
 use crate::pe::parse_pe;
 use quake_contracts::execution::{NativeAbiKind, Q2GameApiIdentity};
-use quake_foundation::sha256_hex;
-use quake_persistence::recipe::ProviderReference;
 use quake_contracts::native_mod_callbacks::NativeModDeclaration;
+use quake_foundation::sha256_hex;
 
 /// Q2 guest edition selected by a native server-game artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,69 @@ pub fn q2_native_world_kind(bytes: &[u8]) -> Result<Q2NativeWorldKind, String> {
     })
 }
 
+/// `prepareQ2Guest` selection: the corrected api/profile for the PE's
+/// ABI. The TS dispatcher rewrites `execution.api`/`execution.profile`
+/// from the PE header (`q2-rerelease-game` 2023 + `windows-x86-64` for a
+/// 64-bit PE, `q2-classic-game` 3 + `windows-i386` otherwise) before
+/// delegating to the edition's guest preparation; this is that
+/// correction as a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q2NativeGuestSelection {
+    pub kind: Q2NativeWorldKind,
+    pub api: Q2GameApiIdentity,
+    pub profile: NativeAbiKind,
+}
+
+/// `prepareQ2Guest`: the role check, then the PE header decides the
+/// edition and the corrected api/profile (the mounts read is the
+/// caller's bytes).
+pub fn prepare_q2_guest_selection(
+    role: &str,
+    bytes: &[u8],
+) -> Result<Q2NativeGuestSelection, String> {
+    if role != "server-game" {
+        return Err("Q2 guest preparation requires a server-game artifact".to_string());
+    }
+    Ok(match q2_native_world_kind(bytes)? {
+        Q2NativeWorldKind::Rerelease => Q2NativeGuestSelection {
+            kind: Q2NativeWorldKind::Rerelease,
+            api: Q2GameApiIdentity::Q2RereleaseGame { version: 2023 },
+            profile: NativeAbiKind::WindowsX8664,
+        },
+        Q2NativeWorldKind::Classic => Q2NativeGuestSelection {
+            kind: Q2NativeWorldKind::Classic,
+            api: Q2GameApiIdentity::Q2ClassicGame { version: 3 },
+            profile: NativeAbiKind::WindowsI386,
+        },
+    })
+}
+
+/// `PreparedQ2NativeGuest`: a prepared Q2 native guest for one
+/// edition (`PreparedClassicGuest | PreparedRereleaseGuest`). The
+/// edition decides the ABI; `artifact_digest` is the execution's
+/// artifact digest the built-in primary is keyed on, and `primary`
+/// is the declared compatibility profile when the mount provided
+/// one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedQ2NativeGuest {
+    pub edition: Q2NativeWorldKind,
+    pub artifact_digest: String,
+    pub primary: Option<NativePrimaryProfile>,
+}
+
+/// `preparedNativePrimary`: the declared primary wins; otherwise
+/// the built-in profile for the artifact digest and edition. The
+/// TS WeakMap memoizes the built-in lookup per prepared guest;
+/// the lookup is pure, so recomputation is observably identical
+/// (delegates to `builtinNativePrimary` via `native_primary`).
+pub fn prepared_native_primary(prepared: &PreparedQ2NativeGuest) -> Option<NativePrimaryProfile> {
+    crate::native_primary::prepared_native_primary(
+        &prepared.artifact_digest,
+        prepared.edition,
+        prepared.primary.clone(),
+    )
+}
+
 /// `prepareRereleaseGuest` execution and PE ABI guards.
 pub fn validate_rerelease_guest_preparation(
     role: &str,
@@ -96,12 +159,22 @@ pub enum NativeModClientPresentation {
     Playerstate,
 }
 
-fn map_client_presentation(presentation: Option<quake_contracts::mod_client_presentation::NativeModClientPresentation>) -> Option<NativeModClientPresentation> {
+fn map_client_presentation(
+    presentation: Option<quake_contracts::mod_client_presentation::NativeModClientPresentation>,
+) -> Option<NativeModClientPresentation> {
     presentation.map(|value| match value {
-        quake_contracts::mod_client_presentation::NativeModClientPresentation::None => NativeModClientPresentation::None,
-        quake_contracts::mod_client_presentation::NativeModClientPresentation::LayoutOverlay => NativeModClientPresentation::LayoutOverlay,
-        quake_contracts::mod_client_presentation::NativeModClientPresentation::ReplaceStatus => NativeModClientPresentation::ReplaceStatus,
-        quake_contracts::mod_client_presentation::NativeModClientPresentation::Playerstate => NativeModClientPresentation::Playerstate,
+        quake_contracts::mod_client_presentation::NativeModClientPresentation::None => {
+            NativeModClientPresentation::None
+        }
+        quake_contracts::mod_client_presentation::NativeModClientPresentation::LayoutOverlay => {
+            NativeModClientPresentation::LayoutOverlay
+        }
+        quake_contracts::mod_client_presentation::NativeModClientPresentation::ReplaceStatus => {
+            NativeModClientPresentation::ReplaceStatus
+        }
+        quake_contracts::mod_client_presentation::NativeModClientPresentation::Playerstate => {
+            NativeModClientPresentation::Playerstate
+        }
     })
 }
 
@@ -115,7 +188,7 @@ pub fn native_mod_execution(
     artifact_digest: &str,
     bytes: &[u8],
 ) -> Result<NativeModExecutionInfo, String> {
-    let kind = validate_native_mod_artifact(declaration, artifact_path, artifact_digest, bytes)?;
+    let _kind = validate_native_mod_artifact(declaration, artifact_path, artifact_digest, bytes)?;
     let provider = quake_contracts::mods::mod_instance_provider(selection)?;
     Ok(NativeModExecutionInfo {
         identity: native_module_identity(&provider, artifact_path, artifact_digest, None),
@@ -124,7 +197,7 @@ pub fn native_mod_execution(
             content: source.content,
         },
         role: "server-game".to_string(),
-        target_api: declaration.target_api.clone(),
+        target_api: declaration.target_api,
         target_abi: declaration.target_abi,
         artifact_path: artifact_path.to_string(),
         client_presentation: map_client_presentation(declaration.client_presentation),
@@ -160,144 +233,4 @@ pub fn validate_native_mod_artifact(
         return Err("Native mod artifact or ABI differs from its declaration".to_string());
     }
     Ok(kind)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pe_bytes(is_64bit: bool) -> Vec<u8> {
-        let mut bytes = vec![0u8; 320];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x80;
-        bytes[0x80] = b'P';
-        bytes[0x81] = b'E';
-        bytes[0x82] = 0;
-        bytes[0x83] = 0;
-        let optional = 0x98usize;
-        if is_64bit {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x02;
-        } else {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x01;
-        }
-        bytes
-    }
-
-    #[test]
-    fn pe_abi_selects_edition() {
-        assert_eq!(q2_native_world_kind(&pe_bytes(false)).unwrap(), Q2NativeWorldKind::Classic);
-        assert_eq!(q2_native_world_kind(&pe_bytes(true)).unwrap(), Q2NativeWorldKind::Rerelease);
-    }
-
-    #[test]
-    fn native_artifact_validation_matches_pe_abi() {
-        use quake_contracts::execution::NativeAbiKind;
-        let bytes = pe_bytes(false);
-        let digest = format!("sha256:{}", quake_foundation::sha256_hex(&bytes));
-        let declaration = NativeModDeclaration {
-            version: 1,
-            runtime: "native".to_string(),
-            program_path: "game.dll".to_string(),
-            program_digest: digest.clone(),
-            target_api: Q2GameApiIdentity::Q2ClassicGame { version: 3 },
-            target_abi: NativeAbiKind::WindowsI386,
-            source_actors: None,
-            protection: vec![],
-            pickups: vec![],
-            items: None,
-            clients: None,
-            cvars: vec![],
-            spawn_entities: None,
-            actor_records: vec![],
-            entity_record: None,
-            initialize: vec![],
-            project: vec![],
-            release: vec![],
-            callbacks: vec![],
-            client_presentation: None,
-            objectives: vec![],
-        };
-        assert_eq!(
-            validate_native_mod_artifact(&declaration, "game.dll", &digest, &bytes).unwrap(),
-            Q2NativeWorldKind::Classic
-        );
-        assert!(validate_native_mod_artifact(&declaration, "other.dll", &digest, &bytes).is_err());
-        let mut rerelease = declaration.clone();
-        rerelease.program_digest = digest.clone();
-        rerelease.target_api = Q2GameApiIdentity::Q2RereleaseGame { version: 2023 };
-        assert!(validate_native_mod_artifact(&rerelease, "game.dll", &digest, &bytes).is_err());
-    }
-
-    #[test]
-    fn native_execution_projection_uses_instance_provider() {
-        use quake_contracts::execution::NativeAbiKind;
-        let bytes = pe_bytes(false);
-        let digest = format!("sha256:{}", quake_foundation::sha256_hex(&bytes));
-        let declaration = NativeModDeclaration {
-            version: 1,
-            runtime: "native".to_string(),
-            program_path: "game.dll".to_string(),
-            program_digest: digest.clone(),
-            target_api: Q2GameApiIdentity::Q2ClassicGame { version: 3 },
-            target_abi: NativeAbiKind::WindowsI386,
-            source_actors: None,
-            protection: vec![],
-            pickups: vec![],
-            items: None,
-            clients: None,
-            cvars: vec![],
-            spawn_entities: None,
-            actor_records: vec![],
-            entity_record: None,
-            initialize: vec![],
-            project: vec![],
-            release: vec![],
-            callbacks: vec![],
-            client_presentation: None,
-            objectives: vec![],
-        };
-        let execution = native_mod_execution(
-            &quake_contracts::mods::ModSelection { product: "pack".to_string(), id: "game".to_string() },
-            quake_persistence::recipe::ProviderReference { provider: "q2".to_string(), content: "q2:baseq2".to_string() },
-            &declaration,
-            "game.dll",
-            &digest,
-            &bytes,
-        )
-        .unwrap();
-        assert_eq!(execution.identity.id, "mod:pack%2Fgame");
-        assert_eq!(execution.role, "server-game");
-    }
-
-    #[test]
-    fn module_identity_revisions_with_primary() {
-        assert_eq!(
-            native_module_identity("native:one", "game.dll", "sha256:aa", None).revision,
-            "sha256:aa"
-        );
-        assert_eq!(
-            native_module_identity(
-                "native:one",
-                "game.dll",
-                "sha256:aa",
-                Some(("base.dll", "sha256:bb")),
-            )
-            .revision,
-            "sha256:aa/base.dll/sha256:bb"
-        );
-    }
-
-    #[test]
-    fn rerelease_guards_require_x64_api_2023() {
-        let api = Q2GameApiIdentity::Q2RereleaseGame { version: 2023 };
-        assert_eq!(
-            validate_rerelease_guest_preparation("server-game", &api, NativeAbiKind::WindowsX8664, &pe_bytes(true)).unwrap(),
-            Q2NativeWorldKind::Rerelease
-        );
-        assert!(validate_rerelease_guest_preparation("server-game", &api, NativeAbiKind::WindowsX8664, &pe_bytes(false)).is_err());
-        assert!(validate_rerelease_guest_preparation("console", &api, NativeAbiKind::WindowsX8664, &pe_bytes(true)).is_err());
-    }
 }

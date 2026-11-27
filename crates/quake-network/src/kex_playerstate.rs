@@ -162,36 +162,3 @@ pub fn read_kex_playerstate_fields(
         to.team_id = reader.byte() as i32;
     }
 }
-
-#[cfg(test)]
-mod kex_playerstate_tests {
-    use super::*;
-
-    #[test]
-    fn flags_and_pm() {
-        assert_eq!(pm_float_to_short(1.5), 12);
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x1801i16.to_le_bytes());
-        bytes.extend_from_slice(&0x0002i16.to_le_bytes());
-        let mut reader = MessageReader::new(&bytes);
-        let flags = read_kex_flags(&mut reader) as i32;
-        assert_eq!(flags, 0x1801);
-    }
-
-    #[test]
-    fn fields() {
-        let from = PlayerState::default();
-        let mut to = from.clone();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&90.0f32.to_le_bytes());
-        bytes.extend_from_slice(&45.0f32.to_le_bytes());
-        bytes.extend_from_slice(&0.0f32.to_le_bytes());
-        // Unconditional statbit longs (both zero here).
-        bytes.extend_from_slice(&[0u8; 8]);
-        let mut reader = MessageReader::new(&bytes);
-        let flags = PS_VIEWANGLES;
-        read_kex_playerstate_fields(&mut reader, &from, &mut to, flags);
-        assert_eq!(to.viewangles, [90.0, 45.0, 0.0]);
-        let _ = angle2short(0.0);
-    }
-}

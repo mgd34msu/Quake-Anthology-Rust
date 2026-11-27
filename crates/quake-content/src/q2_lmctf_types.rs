@@ -84,7 +84,7 @@ pub fn create_lmctf_rules() -> LmctfRules {
         ref_password: String::new(),
         auto_lock: false,
         countdown_seconds: 15,
-        quad_seconds: 30,
+        quad_seconds: DEFAULT_QUAD_SECONDS,
     }
 }
 
@@ -152,8 +152,167 @@ pub fn rune_kind(classname: &str) -> Option<&'static str> {
 pub const DEFAULT_RUNES: i32 = 15;
 /// Default countdown seconds.
 pub const DEFAULT_COUNTDOWN: i32 = 15;
-/// Default quad seconds.
-pub const DEFAULT_QUAD_SECONDS: i32 = 30;
+/// Default quad seconds (`LM_QUAD_DEFAULT_TIME = 60` in `lmctf60/g_local.h:1367`).
+pub const DEFAULT_QUAD_SECONDS: i32 = 60;
+/// `ctfflags` bits (`lmctf60/q_shared.h:1055-1075`).
+pub const CTF_TEAM_RESET: i32 = 4;
+pub const CTF_RANDOM_MAPS: i32 = 4096;
+pub const CTF_RANDOM_QUAD: i32 = 8192;
+pub const CTF_RANDOM_DEATH_MSG: i32 = 16384;
+
+/// `disabled_weps` bitmask (`lmctf60/g_local.h:136-138`):
+/// `DIS_BFG=1`, `DIS_HYPERBLASTER=2`, `DIS_RAILGUN=4`, `DIS_ROCKETLAUNCHER=8`,
+/// `DIS_GRENADELAUNCHER=16`, `DIS_CHAINGUN=32`, `DIS_MACHINEGUN=64`,
+/// `DIS_SUPERSHOTGUN=128`, `DIS_SHOTGUN=256`, `DIS_PLASMA=512`.
+pub fn lmctf_disabled_weapon_bit(classname: &str) -> Option<i32> {
+    match classname {
+        "weapon_bfg" => Some(1),
+        "weapon_hyperblaster" => Some(2),
+        "weapon_railgun" => Some(4),
+        "weapon_rocketlauncher" => Some(8),
+        "weapon_grenadelauncher" => Some(16),
+        "weapon_chaingun" => Some(32),
+        "weapon_machinegun" => Some(64),
+        "weapon_supershotgun" => Some(128),
+        "weapon_shotgun" => Some(256),
+        "weapon_plasma" => Some(512),
+        _ => None,
+    }
+}
+
+/// Whether `classname` is inhibited by `disabled_weapons` in LMCTF DM (`g_items.c:1267-1321`).
+pub fn lmctf_weapon_disabled(classname: &str, disabled_weapons: i32) -> bool {
+    lmctf_disabled_weapon_bit(classname).is_some_and(|bit| (disabled_weapons & bit) != 0)
+}
+
+/// Compute `item_quad` DM respawn delay (`g_items.c:184,1207-1208`):
+/// when `CTF_RANDOM_QUAD (8192)` is set, `50 + (rand_u32 % 31)` (50..=80s); else `rules.quad_seconds`.
+pub fn lmctf_quad_respawn_seconds(rules: &LmctfRules, rand_u32: u32) -> i32 {
+    if (rules.ctf_flags & CTF_RANDOM_QUAD) != 0 {
+        50 + (rand_u32 % 31) as i32
+    } else {
+        rules.quad_seconds.clamp(1, 1199)
+    }
+}
+
+/// Maplist entry with optional min/max player bounds (`lmctf60/g_main.c:558-563,662-664`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LmctfMapEntry {
+    pub map: String,
+    pub min_players: i32,
+    pub max_players: i32,
+}
+
+/// Parse one `maplist` entry (`"mapname"` or `"mapname min max"`).
+pub fn parse_maplist_entry(line: &str) -> Option<LmctfMapEntry> {
+    let mut parts = line.split_whitespace();
+    let map = parts.next()?.to_string();
+    let min_players = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    let max_players = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(i32::MAX);
+    Some(LmctfMapEntry {
+        map,
+        min_players,
+        max_players,
+    })
+}
+
+/// `getRandomMapByPlayerCount(playerCount())` (`lmctf60/g_main.c:558-563,662-664`):
+/// filters `map_list` entries whose `[min_players, max_players]` covers `player_count`
+/// (falling back to all entries if none match) and picks one using `random01`.
+pub fn select_random_map_by_player_count(
+    map_list: &[String],
+    player_count: i32,
+    random01: f64,
+) -> Option<String> {
+    let entries: Vec<LmctfMapEntry> = map_list
+        .iter()
+        .filter_map(|s| parse_maplist_entry(s))
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let eligible: Vec<&LmctfMapEntry> = entries
+        .iter()
+        .filter(|e| player_count >= e.min_players && player_count <= e.max_players)
+        .collect();
+    let pool: Vec<&LmctfMapEntry> = if eligible.is_empty() {
+        entries.iter().collect()
+    } else {
+        eligible
+    };
+    let idx =
+        ((random01.clamp(0.0, 0.999999) * pool.len() as f64).floor() as usize).min(pool.len() - 1);
+    Some(pool[idx].map.clone())
+}
+
+/// Parsed `skins.txt` `[red]`/`[blue]` team skin allowlist (`lmctf60/g_skins.c:27-257`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LmctfSkinAllowlist {
+    pub red: Vec<String>,
+    pub blue: Vec<String>,
+}
+
+impl LmctfSkinAllowlist {
+    /// `SkinsReadFile`: parse `[red]` and `[blue]` `model/skin` sections, ignoring `#`/`//` comments.
+    pub fn parse(contents: &str) -> Self {
+        let mut list = Self::default();
+        let mut section = 0i32;
+        for raw in contents.lines() {
+            let line = raw
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if line.is_empty() {
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            if lower == "[red]" {
+                section = 1;
+            } else if lower == "[blue]" {
+                section = 2;
+            } else if section == 1 {
+                list.red.push(lower);
+            } else if section == 2 {
+                list.blue.push(lower);
+            }
+        }
+        list
+    }
+
+    /// `SkinAllowed(team, skin)`: true if the team's list is empty or contains `model/skin` (case-insensitive).
+    pub fn allowed(&self, team: i32, skin: &str) -> bool {
+        let target = match team {
+            1 => &self.red,
+            2 => &self.blue,
+            _ => return true,
+        };
+        if target.is_empty() {
+            return true;
+        }
+        let lower = skin.trim().to_ascii_lowercase();
+        target.iter().any(|allowed| allowed == &lower)
+    }
+
+    /// First allowed fallback skin for a team when the requested skin is disallowed.
+    pub fn fallback(&self, team: i32) -> Option<&str> {
+        let target = match team {
+            1 => &self.red,
+            2 => &self.blue,
+            _ => return None,
+        };
+        target.first().map(String::as_str)
+    }
+}
 /// Player extra-flag defaults: 16 | 32.
 pub const PLAYER_EXTRA_FLAGS: i32 = 48;
 /// Rune flag bits: damage 1, resist 2, haste 4, regen 8, vampire 16.
@@ -168,13 +327,9 @@ pub fn toss_origin(origin: [f64; 3], forward: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Toss velocity: forward*200, z 300.
+/// Toss velocity (`ctf_TossEnt`): `VectorScale(forward, 200, vel); vel[2] = 300;`.
 pub fn toss_velocity(forward: [f64; 3]) -> [f64; 3] {
-    [
-        forward[0] * 200.0,
-        forward[1] * 200.0,
-        forward[2] * 200.0 + 300.0,
-    ]
+    [forward[0] * 200.0, forward[1] * 200.0, 300.0]
 }
 
 /// Toss trace mask.
@@ -226,60 +381,36 @@ pub fn is_active(
 }
 
 #[cfg(test)]
-mod q2_lmctf_types_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn runes() {
-        assert_eq!(LMCTF_RUNES.len(), 5);
-        assert_eq!(
-            LMCTF_RUNES[0],
-            (
-                "damage",
-                1,
-                "damage_rune",
-                "models/ctf/damage/tris.md2",
-                "a_strength",
-                "Damage Artifact"
-            )
-        );
-        assert_eq!(LMCTF_RUNES[1].0, "haste");
-        assert_eq!(LMCTF_RUNES[4].0, "vampire");
-        assert_eq!(rune_kind("damage_rune"), Some("damage"));
-        assert_eq!(rune_kind("haste_rune"), Some("haste"));
-        assert_eq!(rune_kind("unknown"), None);
-        assert_eq!(DEFAULT_RUNES, 15);
-        assert_eq!(DEFAULT_COUNTDOWN, 15);
-        assert_eq!(DEFAULT_QUAD_SECONDS, 30);
-        assert_eq!(PLAYER_EXTRA_FLAGS, 48);
-        assert_eq!(RUNE_BITS, [1, 2, 4, 8, 16]);
-    }
+    fn lmctf_quad_disabled_weapons_maplist_and_skins() {
+        let mut rules = create_lmctf_rules();
+        assert_eq!(rules.quad_seconds, 60);
+        assert_eq!(lmctf_quad_respawn_seconds(&rules, 10), 60);
+        rules.ctf_flags |= CTF_RANDOM_QUAD;
+        assert_eq!(lmctf_quad_respawn_seconds(&rules, 10), 60);
+        assert_eq!(lmctf_quad_respawn_seconds(&rules, 0), 50);
+        assert_eq!(lmctf_quad_respawn_seconds(&rules, 30), 80);
 
-    #[test]
-    fn toss_and_names() {
+        assert!(lmctf_weapon_disabled("weapon_bfg", 1));
+        assert!(lmctf_weapon_disabled("weapon_plasma", 512));
+        assert!(!lmctf_weapon_disabled("weapon_railgun", 1));
+
+        let maps = vec!["small 0 4".to_string(), "big 5 16".to_string()];
         assert_eq!(
-            toss_origin([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            [24.0, 0.0, -16.0]
+            select_random_map_by_player_count(&maps, 2, 0.5).as_deref(),
+            Some("small")
         );
-        assert_eq!(toss_velocity([1.0, 0.0, 0.0]), [200.0, 0.0, 300.0]);
-        assert_eq!(renormalized("item_flag_team1"), "info_flag_red");
-        assert_eq!(renormalized("item_flag_team2"), "info_flag_blue");
-        assert_eq!(renormalized("info_player_team1"), "info_player_red");
-        assert_eq!(renormalized("info_player_team2"), "info_player_blue");
-        assert_eq!(renormalized("info_player_start"), "info_player_start");
-        assert_eq!(team_spawn_classname(1), "info_player_red");
-        assert_eq!(team_spawn_classname(2), "info_player_blue");
-        assert_eq!(flag_spot_classname(2), "info_flag_blue");
-        assert!(password_match("pw", "pw"));
-        assert!(!password_match("", ""));
-        let rules = create_lmctf_rules();
-        assert_eq!(rules.runes, 15);
-        assert_eq!(rules.countdown_seconds, 15);
-        assert_eq!(rules.quad_seconds, 30);
-        assert!(rules.map_list.is_empty());
-        assert!(is_active(true, false, 1, true, true));
-        assert!(!is_active(true, true, 1, true, true));
-        assert!(!is_active(true, false, 0, true, true));
-        assert!(is_active(true, false, 0, false, true));
+        assert_eq!(
+            select_random_map_by_player_count(&maps, 8, 0.5).as_deref(),
+            Some("big")
+        );
+
+        let skins = LmctfSkinAllowlist::parse("[red]\nmale/ctf_r\n[blue]\nmale/ctf_b\n");
+        assert!(skins.allowed(1, "male/ctf_r"));
+        assert!(!skins.allowed(1, "male/ctf_b"));
+        assert!(skins.allowed(2, "male/ctf_b"));
     }
 }

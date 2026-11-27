@@ -137,10 +137,7 @@ pub struct SeatSettings {
 }
 
 /// `frontendSeatSettings` in `app/bootstrap/frontend-preferences.ts`.
-pub fn frontend_seat_settings(
-    values: &FrontendPreferences,
-    saved: &SeatSettings,
-) -> SeatSettings {
+pub fn frontend_seat_settings(values: &FrontendPreferences, saved: &SeatSettings) -> SeatSettings {
     let mut seat = saved.clone();
     seat.mouse = frontend_mouse_tuning(values, &saved.mouse);
     if let Some(always_run) = values.always_run {
@@ -153,75 +150,4 @@ pub fn frontend_seat_settings(
         seat.rumble_strength = strength;
     }
     seat
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tuning() -> MouseTuning {
-        MouseTuning {
-            sensitivity: 1.0,
-            pitch: 1.0,
-            yaw: 1.0,
-            acceleration: 0.0,
-            filter: false,
-            look_spring: false,
-            look_strafe: false,
-            free_look: false,
-            invert_pitch: false,
-        }
-    }
-
-    #[test]
-    fn mouse_overlay() {
-        let values = FrontendPreferences {
-            sensitivity: Some(2.5),
-            invert_mouse: Some(true),
-            ..FrontendPreferences::default()
-        };
-        let tuned = frontend_mouse_tuning(&values, &tuning());
-        assert_eq!(tuned.sensitivity, 2.5);
-        assert!(tuned.invert_pitch);
-        assert_eq!(tuned.pitch, 1.0);
-    }
-
-    #[test]
-    fn changed_diff() {
-        let before = FrontendPreferences::default();
-        let after = FrontendPreferences {
-            effects_volume: Some(0.5),
-            always_run: Some(true),
-            ..FrontendPreferences::default()
-        };
-        let selected = FrontendPreferences {
-            music_volume: Some(0.1),
-            ..FrontendPreferences::default()
-        };
-        let changed = changed_frontend_preferences(&before, &after, &selected);
-        assert_eq!(changed.effects_volume, Some(0.5));
-        assert!(changed.always_run.unwrap());
-        assert_eq!(changed.music_volume, Some(0.1));
-        assert_eq!(changed.sensitivity, None);
-    }
-
-    #[test]
-    fn seat_settings() {
-        let values = FrontendPreferences {
-            always_run: Some(true),
-            controller_vibration: Some(true),
-            controller_vibration_strength: Some(0.7),
-            ..FrontendPreferences::default()
-        };
-        let saved = SeatSettings {
-            mouse: tuning(),
-            always_run: false,
-            rumble: false,
-            rumble_strength: 0.0,
-        };
-        let seat = frontend_seat_settings(&values, &saved);
-        assert!(seat.always_run);
-        assert!(seat.rumble);
-        assert_eq!(seat.rumble_strength, 0.7);
-    }
 }

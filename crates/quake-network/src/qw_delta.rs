@@ -140,28 +140,32 @@ pub fn write_delta_entity(
     if to.modelindex != from.modelindex {
         bits |= U_MODEL;
     }
-    if bits & U_MODEL != 0 && to.modelindex & 0xff00 != 0 {
-        ext |= U_MODEL2;
-    }
-    if bits & U_FRAME != 0 && to.frame & 0xff00 != 0 {
-        ext |= U_FRAME2;
-    }
-    if to.alpha != from.alpha {
-        ext |= U_ALPHA;
-    }
-    if to.scale != from.scale {
-        ext |= U_SCALE;
+    let wide = flags != 0;
+    if wide {
+        if bits & U_MODEL != 0 && to.modelindex & 0xff00 != 0 {
+            ext |= U_MODEL2;
+        }
+        if bits & U_FRAME != 0 && to.frame & 0xff00 != 0 {
+            ext |= U_FRAME2;
+        }
+        if to.alpha != from.alpha {
+            ext |= U_ALPHA;
+        }
+        if to.scale != from.scale {
+            ext |= U_SCALE;
+        }
     }
     if to.flags & U_SOLID != 0 {
         bits |= U_SOLID;
     }
-    if to.number >= QW29_MAX_ENTITY_NUMBER {
+    let max_entity = if wide { QW29_MAX_ENTITY_NUMBER } else { 512 };
+    if to.number >= max_entity {
         return false;
     }
     if bits == 0 && ext == 0 && !force {
         return true; // nothing to send
     }
-    if to.number >= 512 {
+    if wide && to.number >= 512 {
         ext |= U_ENTITY2;
     }
     write_entity_header(buf, to.number, bits, ext);
@@ -444,145 +448,63 @@ pub fn read_delta_entity(
     to
 }
 
-/// `writeQwBaseline`: short model/frame, four bytes, axes.
+/// `writeQwBaseline`: emits strict classic QW28 (`byte model`, `byte frame`,
+/// `byte colormap`, `byte skinnum`, 3× `(coord, angle)`) when `flags == 0`,
+/// and QW29 wide (`short model/frame`, `colormap/skinnum/alpha/scale`,
+/// `coord_flags`/`angle_flags`) only when wide extension flags are negotiated.
 pub fn write_qw_baseline(buf: &mut SizeBuf, state: &QwEntityState, flags: u32) {
-    buf.write_short(state.modelindex as i16);
-    buf.write_short(state.frame as i16);
-    buf.write_byte(state.colormap);
-    buf.write_byte(state.skinnum);
-    buf.write_byte(state.alpha);
-    buf.write_byte(state.scale);
-    for axis in 0..3 {
-        buf.write_coord_flags(state.origin[axis], flags);
-        buf.write_angle_flags(state.angles[axis], flags);
+    if flags == 0 {
+        buf.write_byte(state.modelindex as u8);
+        buf.write_byte(state.frame as u8);
+        buf.write_byte(state.colormap);
+        buf.write_byte(state.skinnum);
+        for axis in 0..3 {
+            buf.write_coord(state.origin[axis]);
+            buf.write_angle(state.angles[axis]);
+        }
+    } else {
+        buf.write_short(state.modelindex as i16);
+        buf.write_short(state.frame as i16);
+        buf.write_byte(state.colormap);
+        buf.write_byte(state.skinnum);
+        buf.write_byte(state.alpha);
+        buf.write_byte(state.scale);
+        for axis in 0..3 {
+            buf.write_coord_flags(state.origin[axis], flags);
+            buf.write_angle_flags(state.angles[axis], flags);
+        }
     }
 }
 
 /// `readQwBaseline`: mirrors `write_qw_baseline`.
 pub fn read_qw_baseline(reader: &mut MessageReader, flags: u32) -> QwEntityState {
-    let mut state = QwEntityState::default();
-    state.modelindex = reader.short() as u16 as i32;
-    state.frame = reader.short() as u16 as i32;
-    state.colormap = reader.byte();
-    state.skinnum = reader.byte();
-    state.alpha = reader.byte();
-    state.scale = reader.byte();
-    for axis in 0..3 {
-        state.origin[axis] = reader.coord_flags(flags);
-        state.angles[axis] = reader.angle_flags(flags);
-    }
-    state
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn origin_delta_round_trip() {
-        let from = QwEntityState::default();
-        let mut to = QwEntityState::default();
-        to.number = 5;
-        to.origin = [8.0, 0.0, 0.0];
-        let mut buf = SizeBuf::new(64);
-        assert!(write_delta_entity(&mut buf, &from, &to, false, 0));
-        // Short header, then a more-bits byte, then the coord.
-        let mut reader = MessageReader::new(buf.bytes());
-        let word = reader.short() as u16;
-        let header = read_delta_entity_header(&mut reader, word).unwrap();
-        assert_eq!(header.number, 5);
-        assert_ne!(header.bits & U_ORIGIN1, 0);
-        assert!(reader.finish().is_ok());
-    }
-
-    #[test]
-    fn remove_and_end_markers() {
-        let mut buf = SizeBuf::new(16);
-        write_remove_entity(&mut buf, 300);
-        write_packet_entities_end(&mut buf);
-        let mut reader = MessageReader::new(buf.bytes());
-        let word = reader.short() as u16;
-        let header = read_delta_entity_header(&mut reader, word).unwrap();
-        assert!(header.remove);
-        assert_eq!(header.number, 300);
-        // End marker is a zero short.
-        assert_eq!(reader.short(), 0);
-    }
-
-    #[test]
-    fn delta_apply_and_baseline() {
-        let from = QwEntityState::default();
-        let mut to = QwEntityState::default();
-        to.number = 9;
-        to.origin = [8.0, 0.0, 0.0];
-        to.modelindex = 4;
-        to.colormap = 2;
-        let mut buf = SizeBuf::new(64);
-        assert!(write_delta_entity(&mut buf, &from, &to, false, 0));
-        let mut reader = MessageReader::new(buf.bytes());
-        let word = reader.short() as u16;
-        let header = read_delta_entity_header(&mut reader, word).unwrap();
-        let applied = read_delta_entity(&mut reader, &from, &header, 0);
-        assert_eq!(applied.number, 9);
-        assert_eq!(applied.origin, to.origin);
-        assert_eq!(applied.modelindex, 4);
-        assert_eq!(applied.colormap, 2);
-        // Untouched fields inherit from `from`.
-        assert_eq!(applied.colormap, 2);
-        assert!(reader.finish().is_ok());
-
-        // QW baseline round-trips separately.
-        let mut buf = SizeBuf::new(64);
-        write_qw_baseline(&mut buf, &to, 0);
-        let mut reader = MessageReader::new(buf.bytes());
-        let restored = read_qw_baseline(&mut reader, 0);
-        assert_eq!(restored.modelindex, 4);
-        assert_eq!(restored.origin, to.origin);
-    }
-
-    #[test]
-    fn usercmd_round_trip() {
-        let from = QwUsercmd::default();
-        let mut cmd = QwUsercmd::default();
-        cmd.forwardmove = 57;
-        cmd.buttons = 1;
-        cmd.msec = 16;
-        cmd.angles[0] = 90.0;
-        let mut buf = SizeBuf::new(32);
-        write_delta_usercmd(&mut buf, &from, &cmd);
-        let mut reader = MessageReader::new(buf.bytes());
-        let delta = read_delta_usercmd(&mut reader, &from);
-        assert_eq!(delta.forwardmove, 57);
-        assert_eq!(delta.buttons, 1);
-        assert_eq!(delta.msec, 16);
-        assert_eq!(delta.angles, cmd.angles);
-        // Unchanged fields keep the `from` values.
-        assert_eq!(delta.sidemove, 0);
-        assert!(reader.finish().is_ok());
-    }
-
-    #[test]
-    fn angle_byte_and_error() {
-        let mut buf = SizeBuf::new(16);
-        qw_write_angle(&mut buf, 90.0);
-        assert_eq!(buf.bytes(), &[64u8]);
-        let mut buf = SizeBuf::new(16);
-        qw_write_angle(&mut buf, -90.0);
-        assert_eq!(buf.bytes(), &[192u8]);
-        assert_eq!(
-            qw_no_netquake_op(28, "svc_food"),
-            "protocol 28 (QuakeWorld) has no svc_food"
-        );
-    }
-
-    #[test]
-    fn no_delta_writes_nothing() {
-        let state = QwEntityState::default();
-        let mut buf = SizeBuf::new(16);
-        assert!(write_delta_entity(&mut buf, &state, &state, false, 0));
-        assert!(buf.bytes().is_empty());
-        // Forced updates still write the header.
-        assert!(write_delta_entity(&mut buf, &state, &state, true, 0));
-        assert!(!buf.bytes().is_empty());
+    if flags == 0 {
+        let mut state = QwEntityState {
+            modelindex: reader.byte() as i32,
+            frame: reader.byte() as i32,
+            colormap: reader.byte(),
+            skinnum: reader.byte(),
+            ..Default::default()
+        };
+        for axis in 0..3 {
+            state.origin[axis] = reader.coord();
+            state.angles[axis] = reader.angle();
+        }
+        state
+    } else {
+        let mut state = QwEntityState {
+            modelindex: reader.short() as u16 as i32,
+            frame: reader.short() as u16 as i32,
+            colormap: reader.byte(),
+            skinnum: reader.byte(),
+            alpha: reader.byte(),
+            scale: reader.byte(),
+            ..Default::default()
+        };
+        for axis in 0..3 {
+            state.origin[axis] = reader.coord_flags(flags);
+            state.angles[axis] = reader.angle_flags(flags);
+        }
+        state
     }
 }

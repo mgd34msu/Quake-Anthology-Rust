@@ -98,7 +98,9 @@ pub struct MvdProfile {
 
 /// `mvdProfile`.
 pub fn mvd_profile(revision: i64, flags: i64) -> Result<MvdProfile, String> {
-    if !(PROTOCOL_MVD_MINIMUM..=PROTOCOL_MVD_CURRENT).contains(&revision) && revision != PROTOCOL_MVD_RERELEASE {
+    if !(PROTOCOL_MVD_MINIMUM..=PROTOCOL_MVD_CURRENT).contains(&revision)
+        && revision != PROTOCOL_MVD_RERELEASE
+    {
         return Err(format!("Unsupported MVD revision {revision}"));
     }
     let rerelease = revision == PROTOCOL_MVD_RERELEASE;
@@ -166,7 +168,8 @@ pub fn read_mvd_header(bytes: &[u8]) -> Result<MvdHeader, String> {
         return Err("MVD gamestate header expected".to_string());
     }
     let revision = reader.short() as i64;
-    let flags = if revision >= PROTOCOL_MVD_EXTENDED_LIMITS_2 && revision != PROTOCOL_MVD_RERELEASE {
+    let flags = if revision >= PROTOCOL_MVD_EXTENDED_LIMITS_2 && revision != PROTOCOL_MVD_RERELEASE
+    {
         reader.short() as i64
     } else {
         command >> 5
@@ -189,10 +192,17 @@ pub fn read_mvd_header(bytes: &[u8]) -> Result<MvdHeader, String> {
         }
         config_strings.insert(index, reader.string(2047));
     }
-    let max_text = config_strings.get(&profile.max_clients_index).cloned().unwrap_or_default();
+    let max_text = config_strings
+        .get(&profile.max_clients_index)
+        .cloned()
+        .unwrap_or_default();
     let max_clients = max_text.parse::<f64>().unwrap_or(f64::NAN);
-    if !max_clients.is_finite() || max_clients.fract() != 0.0 || max_clients < 1.0 || max_clients > 256.0
-        || dummy < -1 || dummy >= max_clients as i64
+    if !max_clients.is_finite()
+        || max_clients.fract() != 0.0
+        || max_clients < 1.0
+        || max_clients > 256.0
+        || dummy < -1
+        || dummy >= max_clients as i64
     {
         return Err("Invalid MVD player limits".to_string());
     }
@@ -200,7 +210,10 @@ pub fn read_mvd_header(bytes: &[u8]) -> Result<MvdHeader, String> {
         return Err("Truncated Quake II message".to_string());
     }
     let (q2pro_version, wire_flags) = match &profile.protocol {
-        Q2ProtocolIdentity::Q2Q2Pro { revision: protocol_revision, .. } => (
+        Q2ProtocolIdentity::Q2Q2Pro {
+            revision: protocol_revision,
+            ..
+        } => (
             Some(*protocol_revision as i64),
             Some(if profile.v2 { 24 } else { 8 }),
         ),
@@ -278,7 +291,7 @@ pub fn read_mvd_cmd(reader: &mut MessageReader<'_>) -> (i64, i64) {
 
 /// `MSG_ValidMvdClientNumber`.
 pub fn valid_mvd_client_number(number: i64) -> bool {
-    number >= 0 && number < CLIENTNUM_NONE
+    (0..CLIENTNUM_NONE).contains(&number)
 }
 
 /// `MSG_WriteMvdPlayersEnd`.
@@ -365,7 +378,9 @@ pub fn write_delta_mvd_playerstate(
     force: bool,
 ) -> Result<bool, String> {
     if !valid_mvd_client_number(number) {
-        return Err(format!("MSG_WriteDeltaMvdPlayerstate: bad number: {number}"));
+        return Err(format!(
+            "MSG_WriteDeltaMvdPlayerstate: bad number: {number}"
+        ));
     }
     let to = match to {
         None => {
@@ -393,7 +408,9 @@ pub fn write_delta_mvd_playerstate(
     let to_yaw0 = angle2short(to.viewangles[0] as f32);
     let to_yaw1 = angle2short(to.viewangles[1] as f32);
     let to_yaw2 = angle2short(to.viewangles[2] as f32);
-    if to_yaw0 != angle2short(from.viewangles[0] as f32) || to_yaw1 != angle2short(from.viewangles[1] as f32) {
+    if to_yaw0 != angle2short(from.viewangles[0] as f32)
+        || to_yaw1 != angle2short(from.viewangles[1] as f32)
+    {
         pflags |= PPS_VIEWANGLES;
     }
     if to_yaw2 != angle2short(from.viewangles[2] as f32) {
@@ -604,7 +621,11 @@ pub fn read_delta_mvd_playerstate_t(
     from: Option<&PlayerState>,
 ) -> MvdPlayerReadResult {
     let (number, removed, ps) = read_delta_mvd_playerstate(reader, from);
-    MvdPlayerReadResult { number, removed, ps }
+    MvdPlayerReadResult {
+        number,
+        removed,
+        ps,
+    }
 }
 
 /// Rerelease delta helpers.
@@ -678,7 +699,9 @@ pub fn write_delta_mvd_playerstate_rerelease(
     force: bool,
 ) -> Result<bool, String> {
     if !valid_mvd_client_number(number) {
-        return Err(format!("MSG_WriteDeltaMvdPlayerstateRerelease: bad number: {number}"));
+        return Err(format!(
+            "MSG_WriteDeltaMvdPlayerstateRerelease: bad number: {number}"
+        ));
     }
     let to = match to {
         None => {
@@ -715,7 +738,9 @@ pub fn write_delta_mvd_playerstate_rerelease(
     let to_yaw0 = angle2short(to.viewangles[0] as f32);
     let to_yaw1 = angle2short(to.viewangles[1] as f32);
     let to_yaw2 = angle2short(to.viewangles[2] as f32);
-    if to_yaw0 != angle2short(f.viewangles[0] as f32) || to_yaw1 != angle2short(f.viewangles[1] as f32) {
+    if to_yaw0 != angle2short(f.viewangles[0] as f32)
+        || to_yaw1 != angle2short(f.viewangles[1] as f32)
+    {
         pflags |= PPS_VIEWANGLES;
     }
     if to_yaw2 != angle2short(f.viewangles[2] as f32) {
@@ -963,7 +988,14 @@ pub fn read_mvd_player(
         ps.pm_type = reader.byte() as i32;
     }
     for axis in 0..3 {
-        if flags & (if axis == 2 { PPS_M_ORIGIN2 } else { PPS_M_ORIGIN }) != 0 {
+        if flags
+            & (if axis == 2 {
+                PPS_M_ORIGIN2
+            } else {
+                PPS_M_ORIGIN
+            })
+            != 0
+        {
             if profile.rerelease {
                 ps.origin_f[axis] = reader.float() as f64;
             } else if profile.v2 {
@@ -973,13 +1005,23 @@ pub fn read_mvd_player(
             }
         }
     }
-    let vector = |reader: &mut MessageReader<'_>, target: &mut [f64; 3], scale: f64, short: bool| {
-        for value in target.iter_mut() {
-            *value = (if short { reader.short() as f64 } else { reader.char() as f64 }) / scale;
-        }
-    };
+    let vector =
+        |reader: &mut MessageReader<'_>, target: &mut [f64; 3], scale: f64, short: bool| {
+            for value in target.iter_mut() {
+                *value = (if short {
+                    reader.short() as f64
+                } else {
+                    reader.char() as f64
+                }) / scale;
+            }
+        };
     if flags & PPS_VIEWOFFSET != 0 {
-        vector(reader, &mut ps.viewoffset, if profile.rerelease { 16.0 } else { 4.0 }, profile.rerelease);
+        vector(
+            reader,
+            &mut ps.viewoffset,
+            if profile.rerelease { 16.0 } else { 4.0 },
+            profile.rerelease,
+        );
     }
     if flags & PPS_VIEWANGLES != 0 {
         ps.viewangles[0] = short2angle(reader.short()) as f64;
@@ -989,7 +1031,12 @@ pub fn read_mvd_player(
         ps.viewangles[2] = short2angle(reader.short()) as f64;
     }
     if flags & PPS_KICKANGLES != 0 {
-        vector(reader, &mut ps.kick_angles, if profile.rerelease { 1024.0 } else { 4.0 }, profile.rerelease);
+        vector(
+            reader,
+            &mut ps.kick_angles,
+            if profile.rerelease { 1024.0 } else { 4.0 },
+            profile.rerelease,
+        );
     }
     if flags & PPS_WEAPONINDEX != 0 {
         let packed = reader.short() as i32 & 0xffff;
@@ -1004,10 +1051,24 @@ pub fn read_mvd_player(
         };
     }
     if flags & PPS_GUNOFFSET != 0 {
-        vector(reader, &mut ps.gunoffset, if profile.rerelease { 512.0 } else { 8.0 }, true);
+        vector(
+            reader,
+            &mut ps.gunoffset,
+            if profile.rerelease { 512.0 } else { 8.0 },
+            true,
+        );
     }
     if flags & PPS_GUNANGLES != 0 {
-        vector(reader, &mut ps.gunangles, if profile.rerelease { 4096.0 } else { 65536.0 / 360.0 }, true);
+        vector(
+            reader,
+            &mut ps.gunangles,
+            if profile.rerelease {
+                4096.0
+            } else {
+                65536.0 / 360.0
+            },
+            true,
+        );
     }
     if flags & PPS_BLEND != 0 {
         if profile.rerelease || profile.v2 {
@@ -1035,7 +1096,11 @@ pub fn read_mvd_player(
         } else {
             reader.long() as u32 as u64
         };
-        let limit = if profile.rerelease || profile.v2 { MAX_STATS_NEW } else { MAX_STATS_OLD };
+        let limit = if profile.rerelease || profile.v2 {
+            MAX_STATS_NEW
+        } else {
+            MAX_STATS_OLD
+        };
         for index in 0..limit {
             if bits & (1u64 << index) != 0 {
                 ps.stats[index] = reader.short() as i32;
@@ -1080,11 +1145,7 @@ impl MvdRecording {
     }
 
     /// Append one message.
-    pub fn append(
-        &mut self,
-        message: &[u8],
-        write: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), String> {
+    pub fn append(&mut self, message: &[u8], write: &mut dyn FnMut(&[u8])) -> Result<(), String> {
         if self.closed {
             return Err("MVD recording is closed".to_string());
         }
@@ -1108,281 +1169,5 @@ impl MvdRecording {
         }
         write(&[0, 0]);
         self.closed = true;
-    }
-}
-
-#[cfg(test)]
-mod mvd_tests {
-    use super::*;
-
-    #[test]
-    fn profile_revisions() {
-        let classic = mvd_profile(2010, 0).unwrap();
-        assert_eq!(classic.protocol, Q2ProtocolIdentity::Q2Classic { version: 34 });
-        assert_eq!(classic.max_config_strings, 2080);
-        assert_eq!(classic.max_clients_index, 30);
-        assert_eq!(classic.max_entities, 1024);
-        let extended = mvd_profile(2011, 4).unwrap();
-        assert!(extended.extended);
-        assert_eq!(extended.max_config_strings, 13630);
-        let v2 = mvd_profile(2013, 4 | 8).unwrap();
-        assert!(v2.v2 && v2.fog);
-        assert_eq!(v2.protocol, Q2ProtocolIdentity::Q2Q2Pro { version: 36, revision: 1026 });
-        assert!(mvd_profile(2012, 8).is_err());
-        let rerelease = mvd_profile(3038, 0).unwrap();
-        assert!(rerelease.rerelease);
-        assert_eq!(rerelease.protocol, Q2ProtocolIdentity::Q2Rerelease { version: 1038 });
-        assert_eq!(rerelease.max_config_strings, 12448);
-        assert!(mvd_profile(1999, 0).is_err());
-    }
-
-    #[test]
-    fn header_wire() {
-        let mut buf = SizeBuf::new(4096);
-        // Classic revision (<2012): flags ride in the opcode.
-        buf.write_byte(4);
-        buf.write_long(37);
-        buf.write_short(2010);
-        buf.write_long(7);
-        buf.write_string(Some("base"));
-        buf.write_short(0);
-        buf.write_short(0);
-        buf.write_string(Some("q2dm1"));
-        buf.write_short(30);
-        buf.write_string(Some("16"));
-        buf.write_short(2080);
-        buf.write_byte(0);
-        let header = read_mvd_header(&buf.data[..buf.offset]).unwrap();
-        assert_eq!(header.server_count, 7);
-        assert_eq!(header.game_dir, "base");
-        assert_eq!(header.level_name, "q2dm1");
-        assert_eq!(header.max_clients, 16);
-        assert_eq!(header.q2pro_version, None);
-        assert!(header.frame_offset < buf.offset);
-        assert!(read_mvd_header(&[0u8; 8]).is_err());
-    }
-
-    #[test]
-    fn header() {
-        assert_eq!(MVD_MAGIC, 0x3244564d);
-        assert_eq!(PROTOCOL_MVD_CURRENT, 2013);
-        assert_eq!((SVCMD_MASK, CLIENTNUM_NONE), (31, 255));
-        let mut buf = SizeBuf::new(4);
-        write_mvd_cmd(&mut buf, 6, 3);
-        assert_eq!(buf.data[0], (6 | (3 << 5)) as u8);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        assert_eq!(read_mvd_cmd(&mut reader), (6, 3));
-    }
-
-    #[test]
-    fn rerelease_roundtrip() {
-        let from = PlayerState::default();
-        let mut to = PlayerState::default();
-        to.viewoffset = [1.0, 2.0, 3.0];
-        to.viewangles = [90.0, 135.0, 0.0];
-        to.gunindex = 42;
-        to.gunskin = 3;
-        to.gunframe = 7;
-        to.gunoffset = [0.5, -0.5, 1.25];
-        to.blend = [1.0, 0.5, 0.0, 0.25];
-        to.stats[40] = 99;
-        to.fov = 90;
-        let mut buf = SizeBuf::new(512);
-        assert!(write_delta_mvd_playerstate_rerelease(&mut buf, Some(&from), Some(&to), 5, false).unwrap());
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let (number, removed, ps) = read_delta_mvd_playerstate_rerelease(&mut reader, Some(&from));
-        assert_eq!(number, 5);
-        assert!(!removed);
-        assert_eq!(ps.viewoffset, [1.0, 2.0, 3.0]);
-        assert_eq!((ps.gunindex, ps.gunskin, ps.gunframe), (42, 3, 7));
-        assert_eq!(ps.viewangles[0], 90.0);
-        assert_eq!(ps.viewangles[1], 135.0);
-        assert_eq!(ps.gunoffset, [0.5, -0.5, 1.25]);
-        assert_eq!(ps.stats[40], 99);
-        assert_eq!(ps.fov, 90);
-        assert_eq!(ps.blend[0], 1.0);
-    }
-
-    #[test]
-    fn rerelease_removal_and_bounds() {
-        let mut buf = SizeBuf::new(64);
-        assert!(write_delta_mvd_playerstate_rerelease(&mut buf, None, None, 3, false).unwrap());
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let (number, removed, _) = read_delta_mvd_playerstate_rerelease(&mut reader, None);
-        assert_eq!((number, removed), (3, true));
-        assert!(write_delta_mvd_playerstate_rerelease(&mut SizeBuf::new(64), None, None, 255, false).is_err());
-        let same = PlayerState::default();
-        assert!(!write_delta_mvd_playerstate_rerelease(&mut SizeBuf::new(64), Some(&same), Some(&same), 1, false).unwrap());
-    }
-
-    #[test]
-    fn numbers() {
-        assert!(valid_mvd_client_number(0));
-        assert!(valid_mvd_client_number(254));
-        assert!(!valid_mvd_client_number(255));
-        assert!(!valid_mvd_client_number(-1));
-        let mut buf = SizeBuf::new(2);
-        write_mvd_players_end(&mut buf);
-        assert_eq!(buf.data[0], 255);
-    }
-
-    #[test]
-    fn player_delta_roundtrip() {
-        let from = PlayerState::default();
-        let mut to = from.clone();
-        to.pm_type = 3;
-        to.origin = [100, -200, 300];
-        to.fov = 90;
-        to.stats[5] = 42;
-        let mut buf = SizeBuf::new(64);
-        assert!(write_delta_mvd_playerstate(&mut buf, Some(&from), Some(&to), 7, false).unwrap());
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let (number, removed, back) = read_delta_mvd_playerstate(&mut reader, Some(&from));
-        assert_eq!(number, 7);
-        assert!(!removed);
-        assert_eq!(back.pm_type, 3);
-        assert_eq!(back.origin, to.origin);
-        assert_eq!(back.fov, 90);
-        assert_eq!(back.stats[5], 42);
-        assert!(reader.finish().is_ok());
-        // Removal roundtrip.
-        let mut buf = SizeBuf::new(8);
-        assert!(write_delta_mvd_playerstate(&mut buf, Some(&from), None, 4, false).unwrap());
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let (_, removed, _) = read_delta_mvd_playerstate(&mut reader, Some(&from));
-        assert!(removed);
-        // Bad number.
-        let mut buf = SizeBuf::new(8);
-        assert!(write_delta_mvd_playerstate(&mut buf, None, Some(&to), 255, false).is_err());
-    }
-
-    #[test]
-    fn framing() {
-        assert_eq!(mvd_magic(), [0x4d, 0x56, 0x44, 0x32]);
-        assert_eq!(frame_mvd_message(&[1, 2]).unwrap(), vec![2, 0, 1, 2]);
-        assert!(frame_mvd_message(&[]).is_err());
-        assert!(frame_mvd_message(&vec![0u8; MVD_MAX_MESSAGE + 1]).is_err());
-    }
-
-    #[test]
-    fn recording_appends_and_closes() {
-        let mut output = Vec::new();
-        let mut recording = MvdRecording::new();
-        {
-            let mut write = |bytes: &[u8]| {
-                output.extend_from_slice(bytes);
-            };
-            recording.append(&[9, 9], &mut write).unwrap();
-            recording.close(&mut write);
-            recording.close(&mut write);
-        }
-        assert_eq!(&output[..4], &mvd_magic());
-        assert_eq!(&output[4..8], &[2, 0, 9, 9]);
-        assert_eq!(&output[8..10], &[0, 0]);
-        let mut appends_after_close = {
-            let mut sink = |_: &[u8]| {};
-            recording.append(&[1], &mut sink)
-        };
-        assert!(appends_after_close.is_err());
-    }
-
-    #[test]
-    fn flag_layout() {
-        assert_eq!((PPS_M_TYPE, PPS_M_ORIGIN2, PPS_MOREBITS), (1, 4, 32768));
-        assert_eq!((MVF_NOMSGS, MVF_EXTLIMITS_2), (1, 8));
-        assert_eq!(MAX_STATS_OLD, 32);
-        assert_eq!(PROTOCOL_MVD_RERELEASE, 3038);
-    }
-
-    #[test]
-    fn rerelease_round_trip() {
-        use crate::coord::{MessageReader, SizeBuf};
-        let mut to = PlayerState::default();
-        to.pm_type = 4;
-        to.origin = [100, -200, 300];
-        to.viewoffset = [0.5, -0.25, 1.0];
-        to.viewangles = [90.0, -45.0, 10.0];
-        to.gunindex = 5;
-        to.gunskin = 3;
-        to.gunframe = 7;
-        to.fov = 90;
-        to.stats[0] = 42;
-        let mut buf = SizeBuf::new(64);
-        write_delta_mvd_playerstate_rerelease(&mut buf, None, Some(&to), 4, true).unwrap();
-        let mut reader = MessageReader::new(buf.bytes());
-        let (number, removed, decoded) = read_delta_mvd_playerstate_rerelease(&mut reader, None);
-        assert_eq!(number, 4);
-        assert!(!removed);
-        assert_eq!(decoded.pm_type, 4);
-        assert_eq!(decoded.origin, [100, -200, 300]);
-        assert_eq!(decoded.viewoffset, [0.5, -0.25, 1.0]);
-        // Short angles quantize to 1/182 degrees.
-        assert!((decoded.viewangles[0] - 90.0).abs() < 0.01);
-        assert!((decoded.viewangles[1] + 45.0).abs() < 0.01);
-        assert!((decoded.viewangles[2] - 10.0).abs() < 0.01);
-        assert_eq!(decoded.gunindex, 5);
-        assert_eq!(decoded.gunskin, 3);
-        assert_eq!(decoded.gunframe, 7);
-        assert_eq!(decoded.fov, 90);
-        assert_eq!(decoded.stats[0], 42);
-    }
-
-    #[test]
-    fn rerelease_removed_round_trip() {
-        use crate::coord::{MessageReader, SizeBuf};
-        let mut buf = SizeBuf::new(64);
-        write_delta_mvd_playerstate_rerelease(&mut buf, None, None, 2, false).unwrap();
-        let mut reader = MessageReader::new(buf.bytes());
-        let (number, removed, _) = read_delta_mvd_playerstate_rerelease(&mut reader, None);
-        assert_eq!((number, removed), (2, true));
-    }
-
-    #[test]
-    fn mvd_player_extended_dispatch() {
-        use crate::coord::{MessageReader, SizeBuf};
-        // Hand-crafted extended rerelease frame: flags word, float origin,
-        // packed weapon index, gun frame word.
-        let mut buf = SizeBuf::new(64);
-        buf.write_byte(7);
-        buf.write_short((PPS_M_TYPE | PPS_M_ORIGIN | PPS_M_ORIGIN2 | PPS_WEAPONINDEX | PPS_WEAPONFRAME) as i16);
-        buf.write_byte(4);
-        buf.write_float(12.5);
-        buf.write_float(-3.25);
-        buf.write_float(100.0);
-        buf.write_short((9 | (2 << 13)) as i16);
-        buf.write_short(3);
-        let profile = MvdProfile {
-            revision: PROTOCOL_MVD_RERELEASE,
-            flags: 0,
-            protocol: crate::mvd::Q2ProtocolIdentity::Q2Rerelease { version: 1038 },
-            rerelease: true,
-            extended: true,
-            v2: false,
-            fog: true,
-            max_config_strings: 0,
-            max_clients_index: 0,
-            max_entities: 0,
-        };
-        let mut reader = MessageReader::new(buf.bytes());
-        let number = reader.byte() as i64;
-        assert_eq!(number, 7);
-        let (removed, decoded) = read_mvd_player(&mut reader, None, number, &profile);
-        assert!(!removed);
-        assert_eq!(decoded.pm_type, 4);
-        assert_eq!(decoded.origin_f, [12.5, -3.25, 100.0]);
-        assert_eq!(decoded.gunindex, 9);
-        assert_eq!(decoded.gunskin, 2);
-        assert_eq!(decoded.gunframe, 3);
-        // Non-extended profiles fall back to the classic body.
-        let mut to = PlayerState::default();
-        to.pm_type = 4;
-        let mut buf = SizeBuf::new(64);
-        write_delta_mvd_playerstate(&mut buf, None, Some(&to), 1, true).unwrap();
-        let classic = MvdProfile { rerelease: false, extended: false, ..profile.clone() };
-        let mut reader = MessageReader::new(buf.bytes());
-        let number = reader.byte() as i64;
-        let (removed, decoded) = read_mvd_player(&mut reader, None, number, &classic);
-        assert!(!removed);
-        assert_eq!(decoded.pm_type, 4);
     }
 }

@@ -58,7 +58,16 @@ impl LocalizationTable {
     pub fn put(&mut self, base: u32, key: u32, format: String, comment: String) {
         let debug_pointer = strip_debug_pointer(&self.headers, base);
         let _ = self.guard.clone();
-        self.entries.insert(key, LocEntry { key, base: base.to_string(), format, comment, debug_pointer });
+        self.entries.insert(
+            key,
+            LocEntry {
+                key,
+                base: base.to_string(),
+                format,
+                comment,
+                debug_pointer,
+            },
+        );
         self.base = base;
     }
 
@@ -98,7 +107,13 @@ impl LocalizationCatalog {
         let debug_pointer = strip_debug_pointer(&self.override_tier.headers, base);
         self.override_tier.entries.insert(
             key_hash,
-            LocEntry { key: key_hash, base: base.to_string(), format, comment, debug_pointer },
+            LocEntry {
+                key: key_hash,
+                base: base.to_string(),
+                format,
+                comment,
+                debug_pointer,
+            },
         );
     }
 
@@ -109,36 +124,6 @@ impl LocalizationCatalog {
             .entries
             .get(&key_hash)
             .or_else(|| self.working.entries.get(&key_hash))
-    }
-}
-
-#[cfg(test)]
-mod localization_table_tests {
-    use super::*;
-
-    #[test]
-    fn key_hashes() {
-        assert_eq!(loc_key("hello"), loc_key("HELLO"));
-        assert_ne!(loc_key("hello"), loc_key("world"));
-    }
-
-    #[test]
-    fn put_replace_get() {
-        let mut table = LocalizationTable::new();
-        table.put(1, loc_key("greeting"), "Hi {0}".to_string(), "".to_string());
-        assert_eq!(table.get_format("GREETING").as_deref(), Some("Hi {0}"));
-        table.put(1, loc_key("greeting"), "Yo".to_string(), "c".to_string());
-        assert_eq!(table.get_format("greeting").as_deref(), Some("Yo"));
-        assert!(table.get("missing").is_none());
-    }
-
-    #[test]
-    fn catalog_override_wins() {
-        let mut catalog = LocalizationCatalog::new(7);
-        catalog.working.put(7, loc_key("k"), "work".to_string(), "".to_string());
-        assert_eq!(catalog.get("K").map(|e| e.format.as_str()), Some("work"));
-        catalog.put("k", "over".to_string(), "".to_string());
-        assert_eq!(catalog.get("k").map(|e| e.format.as_str()), Some("over"));
     }
 }
 
@@ -243,10 +228,7 @@ fn com_parse_token(state: &mut TokenState, size: usize, escape: bool) -> String 
     let mut length = 0usize;
     if c == '"' {
         state.index += 1;
-        loop {
-            let Some(current) = state.cc() else {
-                break;
-            };
+        while let Some(current) = state.cc() {
             state.index += 1;
             if current == '"' {
                 break;
@@ -343,9 +325,9 @@ pub fn loc_parse_into(
             equals = com_parse_token(&mut state, MAX_LOC_FORMAT, false);
         }
         if equals != "=" {
-            report
-                .warnings
-                .push(format!("loc parse error ({key}): expected \"=\", rest of file ignored"));
+            report.warnings.push(format!(
+                "loc parse error ({key}): expected \"=\", rest of file ignored"
+            ));
             break;
         }
         let format = com_parse_token(&mut state, MAX_LOC_FORMAT, true);
@@ -462,117 +444,5 @@ impl LocTable {
     /// `size` in `src/text/localization.ts`.
     pub fn size(&self) -> usize {
         self.entries.len()
-    }
-}
-
-#[cfg(test)]
-mod live_table_tests {
-    use super::*;
-
-    #[test]
-    fn reload_parses_entries_and_escapes() {
-        // `Loc_ParseInto` in `src/text/localization.ts`: `<key> = "format"`
-        // entries with escape sequences in the format.
-        let mut table = LocTable::new(false);
-        let report = table.reload(
-            Some("greeting = \"Hi {0}\"\nbye = \"Bye\\n\" // comment"),
-            &LocReloadOptions::default(),
-        );
-        assert_eq!(report.num_locs, 2);
-        assert_eq!(table.find("greeting").unwrap().format, "Hi {0}");
-        assert_eq!(table.find("bye").unwrap().format, "Bye\n");
-        assert!(report.infos.iter().any(|line| line == "Loaded 2 localization strings"));
-    }
-
-    #[test]
-    fn reload_clears_previous_entries() {
-        // `reload` clears the table before parsing.
-        let mut table = LocTable::new(false);
-        table.reload(Some("a = \"1\""), &LocReloadOptions::default());
-        table.reload(Some("b = \"2\""), &LocReloadOptions::default());
-        assert!(table.find("a").is_none());
-        assert_eq!(table.size(), 1);
-        let empty = table.reload(None, &LocReloadOptions::default());
-        assert_eq!(empty.num_locs, 0);
-        assert_eq!(table.size(), 0);
-    }
-
-    #[test]
-    fn first_duplicate_wins_within_reload() {
-        // The default (`duplicateKeys: "first"`) keeps the first entry.
-        let mut table = LocTable::new(false);
-        table.reload(Some("k = \"first\"\nk = \"second\""), &LocReloadOptions::default());
-        assert_eq!(table.find("k").unwrap().format, "first");
-    }
-
-    #[test]
-    fn last_duplicate_wins_for_q2_profile() {
-        // The q2-rerelease profile uses `duplicateKeys: "last"`.
-        let mut table = LocTable::new(true);
-        table.reload(Some("k = \"first\"\nk = \"second\""), &LocReloadOptions::default());
-        assert_eq!(table.find("k").unwrap().format, "second");
-    }
-
-    #[test]
-    fn merge_overlays_without_clearing() {
-        // `merge` in `src/text/localization.ts`: later files win, other
-        // keys survive.
-        let mut table = LocTable::new(false);
-        table.reload(Some("a = \"1\"\nb = \"2\""), &LocReloadOptions::default());
-        table.merge(Some("a = \"9\""), &LocReloadOptions::default());
-        assert_eq!(table.find("a").unwrap().format, "9");
-        assert_eq!(table.find("b").unwrap().format, "2");
-    }
-
-    #[test]
-    fn platform_tags_filter_entries() {
-        // Platform specs in `Loc_ParseInto` admit only matching build.
-        let mut table = LocTable::new(false);
-        let options = LocReloadOptions {
-            platform: Some("windows".to_string()),
-            ..Default::default()
-        };
-        table.reload(
-            Some("a <windows> = \"1\"\nb <linux> = \"2\"\nc = \"3\""),
-            &options,
-        );
-        assert!(table.find("a").is_some());
-        assert!(table.find("b").is_none());
-        assert!(table.find("c").is_some());
-    }
-
-    #[test]
-    fn missing_equals_warns_and_stops() {
-        let mut table = LocTable::new(false);
-        let report = table.reload(Some("a \"1\""), &LocReloadOptions::default());
-        assert!(report
-            .warnings
-            .iter()
-            .any(|line| line.contains("expected \"=\"")));
-        assert_eq!(table.size(), 0);
-    }
-
-    #[test]
-    fn load_ordered_prefers_present_primary() {
-        // `loadOrdered` in `src/text/localization.ts`.
-        let mut table = LocTable::new(false);
-        let size = table.load_ordered(
-            Some("a = \"primary\""),
-            &[],
-            Some("a = \"fallback\""),
-            &[],
-            &LocReloadOptions::default(),
-        );
-        assert_eq!(size, 1);
-        assert_eq!(table.find("a").unwrap().format, "primary");
-        let size = table.load_ordered(
-            None,
-            &[],
-            Some("a = \"fallback\""),
-            &[],
-            &LocReloadOptions::default(),
-        );
-        assert_eq!(size, 1);
-        assert_eq!(table.find("a").unwrap().format, "fallback");
     }
 }

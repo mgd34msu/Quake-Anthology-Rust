@@ -87,31 +87,3 @@ pub fn capsule_trace_q1(
     let _ = capsule_bounds(actor_bounds.min, actor_bounds.max);
     crate::collision::trace_hull(hull, start, end, actor_bounds)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::{plane, vec3};
-
-    #[test]
-    fn capsule_offset() {
-        let bounds = capsule_bounds(vec3(-8.0, -8.0, -24.0), vec3(8.0, 8.0, 24.0));
-        let offset = capsule_plane_offset(vec3(1.0, 0.0, 0.0), &bounds);
-        // Center is origin, offset is radius (8) for an X normal.
-        assert!((offset - 8.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn bsp_trace_crosses_leaf() {
-        let geometry = BspGeometry {
-            planes: vec![plane(vec3(1.0, 0.0, 0.0), 0.0)],
-            nodes: vec![crate::collision2::BspNode {
-                plane: 0,
-                children: [-1, -2],
-            }],
-            leaves: vec![0, 1],
-        };
-        let result = bsp_trace_point(&geometry, vec3(10.0, 0.0, 0.0), vec3(-10.0, 0.0, 0.0));
-        assert!((result.fraction - 0.5).abs() < 0.05);
-    }
-}

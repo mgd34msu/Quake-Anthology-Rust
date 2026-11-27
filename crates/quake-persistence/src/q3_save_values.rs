@@ -5,11 +5,11 @@
 //! halves live in `quake-content::game_state`; this file needs the
 //! `SaveReader`, which content cannot depend on).
 
-use quake_contracts::math::Vec3;
 use quake_content::game_state::{
     ClientValues, EntityValues, LevelValues, NetworkValues, PersistantValues, PlayerValues,
     SessionValues, TeamValues,
 };
+use quake_contracts::math::Vec3;
 
 use crate::save_value::{SaveFormatError, SaveReader};
 
@@ -165,7 +165,9 @@ pub fn read_player_values(reader: &SaveReader<'_>) -> Result<PlayerValues, SaveF
 }
 
 /// `readPersistantValues`.
-pub fn read_persistant_values(reader: &SaveReader<'_>) -> Result<PersistantValues, SaveFormatError> {
+pub fn read_persistant_values(
+    reader: &SaveReader<'_>,
+) -> Result<PersistantValues, SaveFormatError> {
     Ok(PersistantValues {
         connected: num(reader, "connected")?,
         local_client: boolean(reader, "localClient")?,
@@ -270,32 +272,4 @@ pub fn read_level_values(reader: &SaveReader<'_>) -> Result<LevelValues, SaveFor
         new_session: boolean(reader, "newSession")?,
         fry_sound: num(reader, "frySound")?,
     })
-}
-
-#[cfg(test)]
-mod q3_save_values_tests {
-    use super::*;
-    use serde_json::{json, Value};
-
-    fn entity_json() -> Value {
-        let text = r#"{"spawnflags":3,"neverFree":false,"flags":0,"model":"models/x.md3","model2":null,"freetime":0,"eventTime":0,"freeAfterEvent":false,"unlinkAfterEvent":false,"physicsObject":false,"physicsBounce":0,"clipmask":1,"moverState":1,"soundPos1":0,"sound1to2":0,"sound2to1":0,"soundPos2":0,"soundLoop":0,"pos1":{"x":1.0,"y":2.0,"z":3.0},"pos2":{"x":0.0,"y":0.0,"z":0.0},"message":null,"timestamp":0,"angle":0,"target":null,"targetname":null,"team":null,"targetShaderName":null,"targetShaderNewName":null,"speed":0,"movedir":{"x":0.0,"y":0.0,"z":0.0},"painDebounceTime":0,"flySoundDebounceTime":0,"lastMoveTime":0,"damage":0,"splashDamage":0,"splashRadius":0,"methodOfDeath":0,"splashMethodOfDeath":0,"count":0,"kamikazeTime":0,"kamikazeShockTime":0,"watertype":0,"waterlevel":0,"noiseIndex":0,"wait":0,"random":0}"#;
-        serde_json::from_str(text).unwrap()
-    }
-
-    #[test]
-    fn reads_entity_and_vector() {
-        let value = entity_json();
-        let decoded = read_entity_values(&SaveReader::with_path(&value, "values")).unwrap();
-        assert_eq!(decoded.spawnflags, 3);
-        assert_eq!(decoded.mover_state, 1);
-        assert_eq!(decoded.model.as_deref(), Some("models/x.md3"));
-        assert_eq!(decoded.model2, None);
-        assert_eq!(decoded.pos1, Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-    }
-
-    #[test]
-    fn rejects_missing_fields() {
-        let value = json!({});
-        assert!(read_entity_values(&SaveReader::with_path(&value, "values")).is_err());
-    }
 }

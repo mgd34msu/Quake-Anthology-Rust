@@ -7,4 +7,6 @@ description = "Host platform: paths, native libraries, input, codecs"
 
 [dependencies]
 quake-foundation = { path = "../quake-foundation" }
-quake-contracts = { path = "../quake-contracts" }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

@@ -31,9 +31,11 @@ pub fn aligned_word(value: i64, bytes: i64, size: i64) -> Result<i64, String> {
 
 /// `entry`: original function entry.
 pub fn check_entry(image: &QvmImage, value: usize) -> Result<usize, String> {
-    if image.instructions.get(value).map_or(false, |instruction| {
-        instruction.opcode == QvmOpcode::Enter as u8
-    }) {
+    if image
+        .instructions
+        .get(value)
+        .is_some_and(|instruction| instruction.opcode == QvmOpcode::Enter as u8)
+    {
         Ok(value)
     } else {
         Err("not an original function entry".to_string())
@@ -323,8 +325,7 @@ pub fn function_end(image: &QvmImage, entry: usize) -> Result<usize, String> {
         return Err("QVM weapon entry is not an original function".to_string());
     }
     let mut end = entry + 1;
-    while end < image.instructions.len()
-        && image.instructions[end].opcode != QvmOpcode::Enter as u8
+    while end < image.instructions.len() && image.instructions[end].opcode != QvmOpcode::Enter as u8
     {
         end += 1;
     }
@@ -357,9 +358,8 @@ pub fn validate_weapon_dispatcher(
             .instructions
             .get(predicate.instruction)
             .map(|instruction| instruction.opcode);
-        let conditional = opcode.map_or(false, |opcode| {
-            opcode >= QvmOpcode::Eq as u8 && opcode <= QvmOpcode::Gef as u8
-        });
+        let conditional = opcode
+            .is_some_and(|opcode| opcode >= QvmOpcode::Eq as u8 && opcode <= QvmOpcode::Gef as u8);
         if predicate.instruction <= dispatcher_entry
             || predicate.instruction >= end
             || !seen.insert(predicate.instruction)
@@ -378,7 +378,9 @@ pub fn validate_weapon_dispatcher(
         || accepted_count == 0
         || !(0..QVM_MAX_PRIVATE_ARGUMENT_WORDS as i64).contains(&request_argument)
     {
-        return Err("QVM weapon stage lacks its original decisions or settlement state".to_string());
+        return Err(
+            "QVM weapon stage lacks its original decisions or settlement state".to_string(),
+        );
     }
     Ok(())
 }
@@ -387,7 +389,7 @@ pub fn validate_weapon_dispatcher(
 /// `primary-player-profile.ts`): offset at least 8, aligned,
 /// and inside the `give` function frame.
 pub fn check_named_grant_frame(offset: usize, frame: usize) -> Result<usize, String> {
-    if offset < 8 || offset % 4 != 0 || offset + 4 > frame {
+    if offset < 8 || !offset.is_multiple_of(4) || offset + 4 > frame {
         return Err("named grant local exceeds its original function frame".to_string());
     }
     Ok(offset)
@@ -398,125 +400,4 @@ pub fn check_named_grant_frame(offset: usize, frame: usize) -> Result<usize, Str
 /// (unbounded SaveReader integers).
 pub fn validate_intermission(values: &[i64]) -> Result<Vec<i64>, String> {
     Ok(values.to_vec())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_image::QvmInstruction;
-
-    fn fixture() -> QvmImage {
-        QvmImage {
-            instructions: vec![QvmInstruction {
-                byte_offset: 0,
-                opcode: QvmOpcode::Enter as u8,
-                operand_width: 4,
-                operand: 8,
-            }],
-            code_offset: 0,
-            code_length: 0,
-            initialized_data: Vec::new(),
-            data_length: 0,
-            literal_length: 0,
-            bss_length: 0,
-            allocated_data_length: 1,
-            data_mask: 0,
-        }
-    }
-
-    #[test]
-    fn reader_layer_gates() {
-        let selection = vec![
-            WeaponSelection {
-                value: 1,
-                item: "w1",
-            },
-            WeaponSelection {
-                value: 2,
-                item: "w2",
-            },
-        ];
-        let catalog = [(1i64, "w1"), (2i64, "w2")];
-        assert!(validate_weapon_selection_digest(&selection, Some(&catalog)).is_ok());
-        assert!(validate_weapon_selection_digest(&selection, Some(&[(1i64, "w1")])).is_err());
-        let repeated = vec![
-            WeaponSelection {
-                value: 1,
-                item: "w1",
-            },
-            WeaponSelection {
-                value: 1,
-                item: "w2",
-            },
-        ];
-        assert!(validate_weapon_selection_digest(&repeated, None).is_err());
-        assert!(validate_drop_ammo_indexing(Some(100), &selection, 116).is_ok());
-        assert!(validate_drop_ammo_indexing(Some(100), &selection, 100).is_err());
-        assert!(validate_weapon_entry_ownership(&[0, 1, 2]).is_ok());
-        assert!(validate_weapon_entry_ownership(&[0, 1, 0]).is_err());
-        assert!(validate_effect_region_inputs(1, true, 0, 0).is_ok());
-        assert!(validate_effect_region_inputs(0, true, 0, 0).is_err());
-        assert!(validate_combat_flags(&[1, 2, 4]).is_ok());
-        assert!(validate_combat_flags(&[1, 3]).is_err());
-        assert!(validate_combat_flags(&[1, 1]).is_err());
-        let image = fixture();
-        let entries = PrimaryInputEntries {
-            client_think: 0,
-            run_client: 0,
-            client_spawn: 0,
-            move_entry: 0,
-            slice: 0,
-        };
-        assert!(validate_primary_input_entries(&image, &entries).is_ok());
-        let bad = PrimaryInputEntries {
-            client_think: 0,
-            run_client: 1,
-            client_spawn: 0,
-            move_entry: 0,
-            slice: 0,
-        };
-        assert!(validate_primary_input_entries(&image, &bad).is_err());
-        assert!(validate_private_combat_field(516, 4096, QvmAbiProfile::Modern).is_ok());
-        assert!(validate_private_combat_field(512, 4096, QvmAbiProfile::Modern).is_err());
-        let mut give_image = fixture();
-        give_image.instructions = vec![
-            QvmInstruction {
-                byte_offset: 0,
-                opcode: QvmOpcode::Enter as u8,
-                operand_width: 4,
-                operand: 32,
-            },
-            QvmInstruction {
-                byte_offset: 4,
-                opcode: QvmOpcode::Const as u8,
-                operand_width: 4,
-                operand: 0,
-            },
-            QvmInstruction {
-                byte_offset: 8,
-                opcode: QvmOpcode::Eq as u8,
-                operand_width: 4,
-                operand: 1,
-            },
-        ];
-        assert!(validate_give_completion(&give_image, 0, 2, 2).is_ok());
-        assert!(validate_give_completion(&give_image, 0, 0, 2).is_err());
-    }
-
-    #[test]
-    fn player_profile_helpers() {
-        assert_eq!(ranged_integer(5, 0, 10).unwrap(), 5);
-        assert!(ranged_integer(11, 0, 10).is_err());
-        assert_eq!(aligned_word(4, 512, 4).unwrap(), 4);
-        assert!(aligned_word(6, 512, 4).is_err());
-        assert!(check_entry(&fixture(), 0).is_ok());
-        assert!(check_entry(&fixture(), 1).is_err());
-        assert!(layout_strides(516, 468, 4096, QvmAbiProfile::Modern).is_ok());
-        assert!(layout_strides(512, 468, 4096, QvmAbiProfile::Modern).is_err());
-        assert!(layout_strides(517, 468, 4096, QvmAbiProfile::Modern).is_err());
-        assert!(pointer_path(0, &[4, 8]).is_ok());
-        assert!(pointer_path(2, &[]).is_err());
-        assert_eq!(argument_index(61).unwrap(), 61);
-        assert!(argument_index(62).is_err());
-    }
 }

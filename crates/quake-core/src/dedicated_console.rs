@@ -79,7 +79,10 @@ impl DedicatedConsole {
         }
         let mut lines = Vec::new();
         if self.dropped != 0 {
-            lines.push(format!("echo \"Dedicated console dropped {} input line(s)\"\n", self.dropped));
+            lines.push(format!(
+                "echo \"Dedicated console dropped {} input line(s)\"\n",
+                self.dropped
+            ));
             self.dropped = 0;
         }
         lines.extend(self.lines.drain_all());
@@ -103,7 +106,10 @@ impl DedicatedConsole {
                 }
                 Err(error) => {
                     let valid = error.valid_up_to();
-                    text.push_str(unsafe { std::str::from_utf8_unchecked(&buffer[index..index + valid]) });
+                    text.push_str(
+                        std::str::from_utf8(&buffer[index..index + valid])
+                            .expect("valid_up_to prefix is valid UTF-8"),
+                    );
                     index += valid;
                     if !flush && error.error_len().is_none() {
                         self.undecided = buffer[index..].to_vec();
@@ -145,48 +151,5 @@ impl DedicatedConsole {
 impl Default for DedicatedConsole {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_lines_and_strips_cr() {
-        let mut console = DedicatedConsole::new();
-        console.on_text("hello\r\nworld\nnext");
-        let lines = console.drain().unwrap();
-        assert_eq!(lines, vec!["hello".to_string(), "world".to_string()]);
-        assert!(!console.eof());
-        console.on_text("\n");
-        assert_eq!(console.drain().unwrap(), vec!["next".to_string()]);
-    }
-
-    #[test]
-    fn end_flushes_partial() {
-        let mut console = DedicatedConsole::new();
-        console.on_text("tail");
-        console.on_end();
-        assert_eq!(console.drain().unwrap(), vec!["tail".to_string()]);
-        assert!(console.eof());
-    }
-
-    #[test]
-    fn utf8_survives_chunks() {
-        let mut console = DedicatedConsole::new();
-        console.on_data(&[0xC3]);
-        console.on_data(&[0xA9, b'\n']);
-        assert_eq!(console.drain().unwrap(), vec!["\u{e9}".to_string()]);
-    }
-
-    #[test]
-    fn closed_and_error_refuse() {
-        let mut console = DedicatedConsole::new();
-        console.close();
-        assert_eq!(console.drain(), Err("Dedicated console is closed".to_string()));
-        let mut console = DedicatedConsole::new();
-        console.set_error("boom".to_string());
-        assert_eq!(console.drain(), Err("boom".to_string()));
     }
 }

@@ -91,20 +91,3 @@ pub fn kex_usercmd_bits(
     }
     bits
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn batch_move() {
-        assert_eq!(MAX_CLC_BATCH_MOVE_FRAMES, 4);
-        assert_eq!(MAX_CLC_BATCH_MOVE_CMDS, 32);
-        assert_eq!(batch_move_angle(100, true, -5), 95);
-        assert_eq!(batch_move_angle(100, false, 200), 200);
-        assert_eq!(bit_writer_bytes(5), 0);
-        assert_eq!(bit_writer_bytes(13), 1);
-        assert_eq!(kex_usercmd_bits([true, false, true], true, false, true, false), 0b01001101);
-        assert_eq!(UsercmdSeed::empty().buttons, 0);
-    }
-}

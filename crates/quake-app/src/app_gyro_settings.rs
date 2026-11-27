@@ -19,7 +19,9 @@ use quake_contracts::identity::SeatId;
 
 use crate::settings_hosts::{GyroCalibration, SettingsHost};
 use crate::ui_controller::{menu_row, NativeUiController};
-use crate::ui_legacy::{UiEditFieldDefinition, UiItemDefinition, UiItemTypeCode, UiMenuDefinition, UiRect, UiWindowFlag};
+use crate::ui_legacy::{
+    UiEditFieldDefinition, UiItemDefinition, UiItemTypeCode, UiMenuDefinition, UiRect, UiWindowFlag,
+};
 
 /// Gyro menu root (`menu:settings:gyro` in `gyro.ts`).
 pub const GYRO_MENU: &str = "menu:settings:gyro";
@@ -167,7 +169,11 @@ impl GyroSettingsMenuState {
 /// route to the state handlers. The disabled device/status/reconnect/saved
 /// rows are no-ops in TS, and `gyro:back` is host-side
 /// ([`close_gyro_settings_menu`]).
-pub fn apply_gyro_action<T: GyroSettingsUi>(state: &mut GyroSettingsMenuState, settings: &mut T, action: &str) {
+pub fn apply_gyro_action<T: GyroSettingsUi>(
+    state: &mut GyroSettingsMenuState,
+    settings: &mut T,
+    action: &str,
+) {
     match action {
         GYRO_CALIBRATE_ACTION => state.activate_calibrate(settings),
         GYRO_CANCEL_ACTION => state.activate_cancel(settings),
@@ -178,7 +184,12 @@ pub fn apply_gyro_action<T: GyroSettingsUi>(state: &mut GyroSettingsMenuState, s
 
 /// Apply one sensitivity slider `change` by control id
 /// (`ui:gyro:yawSensitivity` / `ui:gyro:pitchSensitivity`).
-pub fn apply_gyro_slider_change<T: GyroSettingsUi>(state: &mut GyroSettingsMenuState, settings: &mut T, control_id: &str, value: f64) {
+pub fn apply_gyro_slider_change<T: GyroSettingsUi>(
+    state: &mut GyroSettingsMenuState,
+    settings: &mut T,
+    control_id: &str,
+    value: f64,
+) {
     match control_id {
         GYRO_YAW_CONTROL => state.change_yaw_sensitivity(settings, value),
         GYRO_PITCH_CONTROL => state.change_pitch_sensitivity(settings, value),
@@ -189,7 +200,11 @@ pub fn apply_gyro_slider_change<T: GyroSettingsUi>(state: &mut GyroSettingsMenuS
 /// Close the gyro menu (`Back` activate and the menu `close` closure):
 /// pops the controller menu and cancels calibration. When no menu is open
 /// this is a no-op, matching TS `closeMenu` returning before `close`.
-pub fn close_gyro_settings_menu<T: GyroSettingsUi>(controller: &mut NativeUiController, state: &mut GyroSettingsMenuState, settings: &mut T) -> bool {
+pub fn close_gyro_settings_menu<T: GyroSettingsUi>(
+    controller: &mut NativeUiController,
+    state: &mut GyroSettingsMenuState,
+    settings: &mut T,
+) -> bool {
     let closed = controller.close_menu();
     if closed {
         state.close(settings);
@@ -199,7 +214,12 @@ pub fn close_gyro_settings_menu<T: GyroSettingsUi>(controller: &mut NativeUiCont
 
 /// Status line (`status` in `gyro.ts`); a non-empty `error` wins, as the
 /// status row renders `error || status`.
-pub fn gyro_status(device_present: bool, capable: bool, calibration: &GyroCalibration, error: &str) -> String {
+pub fn gyro_status(
+    device_present: bool,
+    capable: bool,
+    calibration: &GyroCalibration,
+    error: &str,
+) -> String {
     if !error.is_empty() {
         return error.to_string();
     }
@@ -210,7 +230,9 @@ pub fn gyro_status(device_present: bool, capable: bool, calibration: &GyroCalibr
         return "This controller has no gyroscope.".to_string();
     }
     match calibration {
-        GyroCalibration::Calibrating { progress, .. } => format!("Keep still: {}%", (progress * 100.0).round() as i64),
+        GyroCalibration::Calibrating { progress, .. } => {
+            format!("Keep still: {}%", (progress * 100.0).round() as i64)
+        }
         GyroCalibration::Ready => "Calibration complete.".to_string(),
         GyroCalibration::Idle => "Place the controller on a steady surface.".to_string(),
     }
@@ -219,7 +241,11 @@ pub fn gyro_status(device_present: bool, capable: bool, calibration: &GyroCalibr
 /// Device row label (`(device?.name ?? "Controller").slice(0, 50)`; the
 /// Rust cut counts characters where TS counts UTF-16 code units).
 pub fn gyro_device_label(device_name: Option<&str>) -> String {
-    device_name.unwrap_or("Controller").chars().take(50).collect()
+    device_name
+        .unwrap_or("Controller")
+        .chars()
+        .take(50)
+        .collect()
 }
 
 /// One factory invocation's locals in `registerGyroSettingsMenu`: the
@@ -259,16 +285,36 @@ pub fn gyro_menu_snapshot<T: GyroSettingsUi>(settings: &T, error: &str) -> GyroM
         capable,
         controls_enabled: capable && !settings.busy(),
         checked: input_present && settings.enabled(),
-        yaw_sensitivity: if input_present { settings.yaw_sensitivity() } else { DEFAULT_SENSITIVITY },
-        pitch_sensitivity: if input_present { settings.pitch_sensitivity() } else { DEFAULT_SENSITIVITY },
+        yaw_sensitivity: if input_present {
+            settings.yaw_sensitivity()
+        } else {
+            DEFAULT_SENSITIVITY
+        },
+        pitch_sensitivity: if input_present {
+            settings.pitch_sensitivity()
+        } else {
+            DEFAULT_SENSITIVITY
+        },
         status: gyro_status(device.is_some(), capable, &calibration, error),
-        calibrate_label: if matches!(calibration, GyroCalibration::Ready) { "Recalibrate" } else { "Calibrate" },
+        calibrate_label: if matches!(calibration, GyroCalibration::Ready) {
+            "Recalibrate"
+        } else {
+            "Calibrate"
+        },
         message: settings.message(),
         calibration,
     }
 }
 
-fn gyro_item(id: &str, label: &str, row: usize, item_type: UiItemTypeCode, enabled: bool, action: Option<&str>, edit: Option<UiEditFieldDefinition>) -> UiItemDefinition {
+fn gyro_item(
+    id: &str,
+    label: &str,
+    row: usize,
+    item_type: UiItemTypeCode,
+    enabled: bool,
+    action: Option<&str>,
+    edit: Option<UiEditFieldDefinition>,
+) -> UiItemDefinition {
     UiItemDefinition {
         name: Some(id.to_string()),
         text: Some(label.to_string()),
@@ -296,28 +342,87 @@ fn slider_edit(minimum: f64, maximum: f64, value: f64) -> UiEditFieldDefinition 
 /// row, `Gyro aiming` toggle (checkbox item), calibrate/cancel/status/
 /// reset/reconnect/saved buttons, yaw/pitch sliders (0..10, step 0.1,
 /// current tuning or 1 with no input), and `Back` at row 11.
-pub fn gyro_menu_definition<T: GyroSettingsUi>(settings: &T, state: &GyroSettingsMenuState, title: &str) -> UiMenuDefinition {
+pub fn gyro_menu_definition<T: GyroSettingsUi>(
+    settings: &T,
+    state: &GyroSettingsMenuState,
+    title: &str,
+) -> UiMenuDefinition {
     let snap = gyro_menu_snapshot(settings, &state.error);
     let enabled = snap.controls_enabled;
     let calibrating = matches!(snap.calibration, GyroCalibration::Calibrating { .. });
-    let button = |id: &str, label: &str, row: usize, on: bool, action: Option<&str>| gyro_item(id, label, row, UiItemTypeCode::Button, on, action, None);
+    let button = |id: &str, label: &str, row: usize, on: bool, action: Option<&str>| {
+        gyro_item(id, label, row, UiItemTypeCode::Button, on, action, None)
+    };
     let items = vec![
         button(GYRO_DEVICE_CONTROL, &snap.device_label, 0, false, None),
-        gyro_item(GYRO_ENABLED_CONTROL, "Gyro aiming", 1, UiItemTypeCode::CheckBox, enabled, None, None),
-        button(GYRO_CALIBRATE_CONTROL, snap.calibrate_label, 2, enabled && !calibrating, Some(GYRO_CALIBRATE_ACTION)),
-        button(GYRO_CANCEL_CONTROL, "Cancel calibration", 3, calibrating, Some(GYRO_CANCEL_ACTION)),
+        gyro_item(
+            GYRO_ENABLED_CONTROL,
+            "Gyro aiming",
+            1,
+            UiItemTypeCode::CheckBox,
+            enabled,
+            None,
+            None,
+        ),
+        button(
+            GYRO_CALIBRATE_CONTROL,
+            snap.calibrate_label,
+            2,
+            enabled && !calibrating,
+            Some(GYRO_CALIBRATE_ACTION),
+        ),
+        button(
+            GYRO_CANCEL_CONTROL,
+            "Cancel calibration",
+            3,
+            calibrating,
+            Some(GYRO_CANCEL_ACTION),
+        ),
         button(GYRO_STATUS_CONTROL, &snap.status, 4, false, None),
-        button(GYRO_RESET_CONTROL, "Reset calibration", 5, enabled, Some(GYRO_RESET_ACTION)),
-        button(GYRO_RECONNECT_CONTROL, "Recalibrate after reconnecting.", 6, false, None),
+        button(
+            GYRO_RESET_CONTROL,
+            "Reset calibration",
+            5,
+            enabled,
+            Some(GYRO_RESET_ACTION),
+        ),
+        button(
+            GYRO_RECONNECT_CONTROL,
+            "Recalibrate after reconnecting.",
+            6,
+            false,
+            None,
+        ),
         button(GYRO_SAVED_CONTROL, &snap.message, 7, false, None),
-        gyro_item(GYRO_YAW_CONTROL, "Gyro yaw sensitivity", 8, UiItemTypeCode::Slider, enabled, None, Some(slider_edit(YAW_MIN, YAW_MAX, snap.yaw_sensitivity))),
-        gyro_item(GYRO_PITCH_CONTROL, "Gyro pitch sensitivity", 9, UiItemTypeCode::Slider, enabled, None, Some(slider_edit(PITCH_MIN, PITCH_MAX, snap.pitch_sensitivity))),
+        gyro_item(
+            GYRO_YAW_CONTROL,
+            "Gyro yaw sensitivity",
+            8,
+            UiItemTypeCode::Slider,
+            enabled,
+            None,
+            Some(slider_edit(YAW_MIN, YAW_MAX, snap.yaw_sensitivity)),
+        ),
+        gyro_item(
+            GYRO_PITCH_CONTROL,
+            "Gyro pitch sensitivity",
+            9,
+            UiItemTypeCode::Slider,
+            enabled,
+            None,
+            Some(slider_edit(PITCH_MIN, PITCH_MAX, snap.pitch_sensitivity)),
+        ),
         button(GYRO_BACK_CONTROL, "Back", 11, true, Some(GYRO_BACK_ACTION)),
     ];
     UiMenuDefinition {
         name: Some(title.to_string()),
         full_screen: false,
-        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0,
+            width: 512.0,
+            height: 308.0,
+        },
         items,
         ..UiMenuDefinition::default()
     }
@@ -325,8 +430,9 @@ pub fn gyro_menu_definition<T: GyroSettingsUi>(settings: &T, state: &GyroSetting
 
 /// `registerGyroSettingsMenu` over a live `NativeUiController`, rendering
 /// the current [`GyroSettingsMenuState::error`] in the status row. Returns
-/// the registered root id (TS returns `{ root, dispose }`; the Rust
-/// controller has no unregister, so there is no disposer).
+/// the registered root id (TS returns `{ root, dispose }`; the `dispose`
+/// leg is [`NativeUiController::unregister_menu`], so no separate disposer
+/// is returned here).
 pub fn register_gyro_settings_menu_with_state<T: GyroSettingsUi>(
     controller: &mut NativeUiController,
     settings: &T,
@@ -343,7 +449,12 @@ pub fn register_gyro_settings_menu<T: GyroSettingsUi>(
     settings: &mut T,
     title: &str,
 ) -> Result<String, String> {
-    register_gyro_settings_menu_with_state(controller, settings, &GyroSettingsMenuState::new(), title)
+    register_gyro_settings_menu_with_state(
+        controller,
+        settings,
+        &GyroSettingsMenuState::new(),
+        title,
+    )
 }
 
 /// [`SettingsHost`] adapter for [`GyroSettingsUi`] (`app/bootstrap/ui.ts`
@@ -365,7 +476,9 @@ impl GyroSettingsUi for SettingsHostGyroSettingsUi<'_> {
         self.seat.clone()
     }
     fn device(&self) -> Option<(String, bool)> {
-        self.host.gyro_device().map(|device| (device.name, device.capable))
+        self.host
+            .gyro_device()
+            .map(|device| (device.name, device.capable))
     }
     fn busy(&self) -> bool {
         self.host.gyro_busy()

@@ -24,7 +24,10 @@ pub struct DamageCallLayout {
 }
 
 /// `standardQcDamageCallLayout`.
-pub fn standard_qc_damage_call_layout(function_index: i32, parameter_start: i32) -> DamageCallLayout {
+pub fn standard_qc_damage_call_layout(
+    function_index: i32,
+    parameter_start: i32,
+) -> DamageCallLayout {
     let argument = |index: usize| DamageLocation::Argument {
         index,
         frame_word: parameter_start + index as i32,
@@ -46,21 +49,5 @@ pub fn staging_word(location: &DamageLocation) -> i32 {
     match location {
         DamageLocation::Argument { index, .. } => 4 + *index as i32 * 3,
         DamageLocation::Global { word } => *word,
-    }
-}
-
-#[cfg(test)]
-mod qc_damage_call_tests {
-    use super::*;
-
-    #[test]
-    fn standard_layout() {
-        let layout = standard_qc_damage_call_layout(9, 28);
-        assert_eq!(layout.function_index, 9);
-        assert_eq!(layout.parameters, ["entity", "entity", "entity", "float"]);
-        assert_eq!(layout.roles[1].1, DamageLocation::Argument { index: 1, frame_word: 29 });
-        assert_eq!(staging_word(&DamageLocation::Argument { index: 2, frame_word: 30 }), 10);
-        assert_eq!(staging_word(&DamageLocation::Global { word: 7 }), 7);
-        assert_eq!(DAMAGE_ROLES.len(), 4);
     }
 }

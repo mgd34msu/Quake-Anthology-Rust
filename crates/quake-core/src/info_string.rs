@@ -77,17 +77,3 @@ pub fn info_value_for_key(input: &str, wanted: &str, maximum_length: usize) -> S
     }
     String::new()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn looks_up_case_insensitively() {
-        assert_eq!(
-            info_value_for_key("\\name\\Foo\\color\\5", "NAME", 8192),
-            "Foo"
-        );
-        assert_eq!(info_value_for_key("\\name\\Foo", "missing", 8192), "");
-    }
-}

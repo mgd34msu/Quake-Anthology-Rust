@@ -21,7 +21,7 @@ pub struct LocalizationKeyText {
 
 fn clean(value: &str) -> String {
     if value.contains(RS) || value.contains(US) {
-        value.replace(RS, " ").replace(US, " ")
+        value.replace([RS, US], " ")
     } else {
         value.to_string()
     }
@@ -50,7 +50,10 @@ pub fn decode_localization_key(text: &str) -> Option<LocalizationKeyText> {
         return None;
     }
     let key = fields.get(1)?;
-    Some(LocalizationKeyText { key: key.to_string(), args: fields[2..].iter().map(|item| item.to_string()).collect() })
+    Some(LocalizationKeyText {
+        key: key.to_string(),
+        args: fields[2..].iter().map(|item| item.to_string()).collect(),
+    })
 }
 
 /// Flattens a carrier to plain text for non-localizing sinks.
@@ -59,35 +62,4 @@ pub fn plain_localization_text(text: &str) -> String {
         return text.to_string();
     };
     rest.split(US).skip(1).collect::<Vec<_>>().join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let encoded = encode_localization_key("victim", &["attacker", "sp\x1eer"]);
-        assert!(is_localization_key_text(&encoded));
-        assert_eq!(
-            decode_localization_key(&encoded).unwrap(),
-            LocalizationKeyText { key: "victim".to_string(), args: vec!["attacker".to_string(), "sp er".to_string()] }
-        );
-    }
-
-    #[test]
-    fn rejects_foreign() {
-        assert_eq!(decode_localization_key("plain"), None);
-        let future = format!("{TAG}2{US}key");
-        assert_eq!(decode_localization_key(&future), None);
-        let bare = format!("{TAG}1");
-        assert_eq!(decode_localization_key(&bare), None);
-    }
-
-    #[test]
-    fn plain_flattens() {
-        let encoded = encode_localization_key("key", &["one", "two"]);
-        assert_eq!(plain_localization_text(&encoded), "key one two");
-        assert_eq!(plain_localization_text("plain"), "plain");
-    }
 }

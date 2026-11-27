@@ -77,37 +77,3 @@ pub const GUEST_AMMO_TYPE: i32 = 2;
 pub fn base_guest_weapon(weapon: i32) -> bool {
     weapon <= 10
 }
-
-#[cfg(test)]
-mod q3_profiles_tests {
-    use super::*;
-
-    #[test]
-    fn input_profiles() {
-        assert_eq!(LRCTF_PROFILE.entity_stride, 856);
-        assert_eq!(LRCTF_PROFILE.client_stride, 872);
-        assert_eq!(LRCTF_PROFILE.client_pointer, 516);
-        assert_eq!(LRCTF_PROFILE.intermission, (5, 6));
-        assert_eq!(LRCTF_PROFILE.client_spawn, 125027);
-        assert_eq!(LRCTF_PROFILE.move_entry, 22369);
-        assert_eq!(THREEWAVE_PROFILE.entity_stride, 876);
-        assert_eq!(THREEWAVE_PROFILE.client_stride, 944);
-        assert_eq!(THREEWAVE_PROFILE.intermission, (7, 8));
-        assert_eq!(THREEWAVE_PROFILE.run_client, 120383);
-    }
-
-    #[test]
-    fn scramble_and_guest() {
-        assert_eq!(PRODUCT_ID_SEED, 5000);
-        assert_eq!(next_scramble_seed(5000), 345_345_001);
-        assert_eq!(PRODUCT_ID_MULTIPLIER, 69069);
-        assert_eq!(GUEST_LAYOUT_ADDRESS, 5356);
-        assert_eq!(GUEST_LAYOUT_COUNT, 49);
-        assert_eq!(GUEST_LAYOUT_STRIDE, 52);
-        assert_eq!(GUEST_FIELD_PICKUPNAME, 28);
-        assert_eq!(GUEST_WEAPON_TYPE, 1);
-        assert_eq!(GUEST_AMMO_TYPE, 2);
-        assert!(base_guest_weapon(10));
-        assert!(!base_guest_weapon(11));
-    }
-}

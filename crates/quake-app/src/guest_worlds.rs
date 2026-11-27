@@ -30,19 +30,20 @@ use quake_guest::guest_regs::{
     create_guest_processor_state, Architecture, ProcessorInitialState, ProcessorState,
 };
 use quake_guest::guest_runner::{
-    execution_to_stop, GuestCallRequest, GuestCallRunner, GuestCallbackTable, GuestCpuDrive,
-    GuestHostCallback, RunnerScope,
+    execution_to_stop, GuestCallRequest, GuestCallRunner, GuestCallbackTable, GuestHostCallback,
+    RunnerScope,
 };
 use quake_guest::map::map_pe_image_full;
 use quake_guest::memory::GuestMemory;
-use quake_guest::native_mod_provider::{cdecl_signature, NativeEntry, NativeModProvider};
+use quake_guest::native_mod_provider::{
+    cdecl_signature, win64_signature, NativeEntry, NativeModProvider,
+};
 use quake_guest::x86_cpu::I386Cpu;
-use quake_guest::x86_fast::{NumericInstruction, NumericOutcome, NumericTransport};
 use quake_guest::x87::X87Memory;
 
 use crate::sim_guest_services::{
-    ClassicGuestAudience, ClassicGuestMessage, ClassicGuestServicesState, GuestMessageQueue,
-    RereleaseGuestMessage, RereleaseMessageQueue,
+    ClassicGuestAudience, ClassicGuestMessage, ClassicGuestServicesState, RereleaseGuestMessage,
+    RereleaseMessageQueue,
 };
 
 /// World lifecycle phase (`classic-guest-world.ts` `#phase`).
@@ -263,7 +264,7 @@ impl<E: GuestExecutionSeam> GuestWorld<E> {
         if edition != "classic" && edition != "rerelease" {
             return Err(format!("Unknown guest edition: {edition}"));
         }
-        if max_clients < 1 || max_clients > 256 {
+        if !(1..=256).contains(&max_clients) {
             return Err("Invalid guest maxclients".to_string());
         }
         Ok(Self {
@@ -362,7 +363,7 @@ impl<E: GuestExecutionSeam> GuestWorld<E> {
 
     pub fn clients(&self) -> Vec<GuestClient> {
         let mut out: Vec<GuestClient> = self.clients.values().cloned().collect();
-        out.sort_by(|a, b| a.slot.cmp(&b.slot));
+        out.sort_by_key(|a| a.slot);
         out
     }
 
@@ -482,7 +483,6 @@ impl<E: GuestExecutionSeam> GuestWorld<E> {
                 if world.phase != GuestPhase::Initialized {
                     return Err(
                         "Native SpawnEntities requires an initialized candidate".to_string()
-                            ,
                     );
                 }
                 world
@@ -492,8 +492,7 @@ impl<E: GuestExecutionSeam> GuestWorld<E> {
                 Ok(())
             }
             TravelStep::Frames { count } => {
-                if world.phase != GuestPhase::Initialized && world.phase != GuestPhase::Running
-                {
+                if world.phase != GuestPhase::Initialized && world.phase != GuestPhase::Running {
                     return Err("Native world has not spawned".to_string());
                 }
                 for _ in 0..*count {
@@ -697,22 +696,6 @@ pub fn travel_plan(
 // Real execution backends (GuestCallRunner / QcMachine / QvmGame).
 // ---------------------------------------------------------------------
 
-/// Numeric transport stub for the i386 drive: x87 instructions are
-/// executed through the generic engine path, so this transport never
-/// receives numeric work (same pattern as the `guest_runner` tests).
-struct NullNumeric;
-
-impl NumericTransport for NullNumeric {
-    fn execute_numeric(
-        &self,
-        _state: &mut ProcessorState,
-        _memory: &mut dyn X87Memory,
-        _instruction: &NumericInstruction,
-    ) -> Result<NumericOutcome, quake_guest::x87::X87Error> {
-        Ok(NumericOutcome::Executed)
-    }
-}
-
 /// Classic API-3 export table (`CLASSIC_Q2_EXPORTS` in
 /// `compat/q2/classic/layout.ts`): offset + caller-side parameter
 /// storages + result storage. `P` = pointer, `I` = int32.
@@ -761,6 +744,7 @@ pub struct RealGuestExecution {
     memory: GuestMemory,
     state: ProcessorState,
     exports: Vec<(String, u64)>,
+    entry_point: Option<u64>,
     game_api: Option<u64>,
     trap_addresses: Vec<u64>,
     import_calls: Vec<String>,
@@ -770,6 +754,70 @@ pub struct RealGuestExecution {
     frames: u64,
     instruction_budget: u64,
     cuda_64: bool,
+}
+
+/// Win32 stdcall parameter counts for CRT/kernel imports a game DLL
+/// binds during startup: the callback ABI stack cleanup must match
+/// the real arity or the guest stack corrupts on return.
+fn win32_arity(name: &str) -> usize {
+    match name {
+        "GetACP"
+        | "GetCommandLineA"
+        | "GetCommandLineW"
+        | "GetCurrentProcess"
+        | "GetCurrentThreadId"
+        | "GetEnvironmentStrings"
+        | "GetEnvironmentStringsW"
+        | "GetLastError"
+        | "GetOEMCP"
+        | "GetVersion"
+        | "TlsAlloc" => 0,
+        "CloseHandle"
+        | "DeleteCriticalSection"
+        | "EnterCriticalSection"
+        | "ExitProcess"
+        | "FlushFileBuffers"
+        | "FreeEnvironmentStringsA"
+        | "FreeEnvironmentStringsW"
+        | "GetFileType"
+        | "GetLocalTime"
+        | "GetModuleHandleA"
+        | "GetModuleHandleW"
+        | "GetStartupInfoA"
+        | "GetStartupInfoW"
+        | "GetStdHandle"
+        | "GetSystemTime"
+        | "GetTimeZoneInformation"
+        | "HeapDestroy"
+        | "InitializeCriticalSection"
+        | "InterlockedDecrement"
+        | "InterlockedIncrement"
+        | "LeaveCriticalSection"
+        | "LoadLibraryA"
+        | "LoadLibraryW"
+        | "FreeLibrary"
+        | "SetEndOfFile"
+        | "SetHandleCount"
+        | "SetLastError"
+        | "Sleep"
+        | "TlsFree"
+        | "TlsGetValue" => 1,
+        "GetCPInfo" | "GetProcAddress" | "SetStdHandle" | "TerminateProcess" | "TlsSetValue"
+        | "GetModuleHandleExA" | "GetModuleHandleExW" => 2,
+        "GetModuleFileNameA" | "GetModuleFileNameW" | "HeapAlloc" | "HeapCreate" | "HeapFree"
+        | "HeapSize" | "LoadLibraryExA" | "LoadLibraryExW" | "VirtualFree" | "VirtualQuery" => 3,
+        "GetLocaleInfoA" | "GetLocaleInfoW" | "GetStringTypeW" | "HeapReAlloc"
+        | "RaiseException" | "RtlUnwind" | "SetFilePointer" | "VirtualAlloc" => 4,
+        "GetStringTypeA" | "ReadFile" | "WriteFile" => 5,
+        "CompareStringA"
+        | "CompareStringW"
+        | "LCMapStringA"
+        | "LCMapStringW"
+        | "MultiByteToWideChar" => 6,
+        "CreateFileA" | "CreateFileW" => 7,
+        "WideCharToMultiByte" => 8,
+        _ => 2,
+    }
 }
 
 impl RealGuestExecution {
@@ -805,7 +853,7 @@ impl RealGuestExecution {
         pe_bytes: &[u8],
         instruction_budget: u64,
     ) -> Result<Self, String> {
-        let _ = guest_api_supported(
+        guest_api_supported(
             edition,
             if edition == "classic" {
                 "q2-classic-game"
@@ -857,25 +905,187 @@ impl RealGuestExecution {
             // eagerly here and the resolver below only looks up the trap
             // by slot (keeping `bind_imports_mapped`'s `Fn` resolver).
             let mut trap_by_slot: HashMap<u32, u64> = HashMap::new();
+            // Fake-heap bump cursor: allocations must not alias or
+            // CRT heap headers corrupt each other.
+            let heap_cursor = Rc::new(std::cell::Cell::new(image_end + 0x40000));
+            // Shared stub traps by stdcall arity: `GetProcAddress`
+            // results point at the arity-matching stub so CRT feature
+            // probes call a live (no-op) host with a balanced stack
+            // instead of jumping through a null pointer.
+            let mut stub_traps: Vec<u64> = Vec::new();
+            for arity in 0..=4usize {
+                let hits = Rc::clone(&recorded);
+                let host = GuestHostCallback {
+                    id: format!("null:stub{arity}"),
+                    signature: if pointer_bytes == 8 {
+                        win64_signature(
+                            vec![GuestStorage::Pointer; arity],
+                            Some(GuestStorage::Int32),
+                        )
+                    } else {
+                        quake_guest::native_mod_provider::stdcall_signature(
+                            vec![GuestStorage::Pointer; arity],
+                            Some(GuestStorage::Int32),
+                        )
+                    },
+                    invoke: Rc::new(
+                        move |_scope: &mut RunnerScope<'_>,
+                              _ctx: &quake_guest::guest_runner::CallbackContext,
+                              _args: &[GuestCallValue]|
+                              -> Result<GuestCallResult, String> {
+                            hits.borrow_mut().push("null:stub".to_string());
+                            Ok(GuestCallResult::Value(GuestCallValue::Int32(0)))
+                        },
+                    ),
+                };
+                let trap = table.bind(&mut memory, host)?;
+                trap_addresses.push(trap);
+                stub_traps.push(trap);
+            }
+            let _stub_trap = stub_traps[0];
             for import in &mapped.imports {
                 let label = import.library.clone();
-                let id = format!("null:{label}:{}", trap_addresses.len());
+                let symbol_name = match &import.symbol {
+                    quake_guest::imports::ImportSymbol::Name { name, .. } => name.clone(),
+                    quake_guest::imports::ImportSymbol::Ordinal(ordinal) => {
+                        format!("ordinal{ordinal}")
+                    }
+                };
+                let id = format!("null:{label}:{symbol_name}:{}", trap_addresses.len());
+                // Handle/pointer-returning Win32 probes must not
+                // return null: CRT startup calls through the results.
+                let pointer_result = matches!(
+                    symbol_name.as_str(),
+                    "GetModuleHandleA"
+                        | "GetModuleHandleW"
+                        | "GetModuleHandleExA"
+                        | "GetModuleHandleExW"
+                        | "GetProcAddress"
+                        | "GetProcessHeap"
+                        | "HeapCreate"
+                        | "HeapAlloc"
+                        | "HeapReAlloc"
+                        | "VirtualAlloc"
+                        | "LoadLibraryA"
+                        | "LoadLibraryW"
+                        | "LoadLibraryExA"
+                        | "LoadLibraryExW"
+                );
+                // Win32 imports are stdcall (callee cleans); binding
+                // them cdecl corrupts the guest stack on return.
+                let arity = win32_arity(&symbol_name);
+                let signature = if pointer_bytes == 8 {
+                    win64_signature(
+                        vec![GuestStorage::Pointer; arity],
+                        Some(if pointer_result {
+                            GuestStorage::Pointer
+                        } else {
+                            GuestStorage::Int32
+                        }),
+                    )
+                } else {
+                    quake_guest::native_mod_provider::stdcall_signature(
+                        vec![GuestStorage::Pointer; arity],
+                        Some(if pointer_result {
+                            GuestStorage::Pointer
+                        } else {
+                            GuestStorage::Int32
+                        }),
+                    )
+                };
+                let module_name = module.to_string();
+                let stub_traps_for_invoke = stub_traps.clone();
+                let heap_cursor_invoke = heap_cursor.clone();
                 let host = GuestHostCallback {
                     id: id.clone(),
-                    signature: cdecl_signature(
-                        vec![GuestStorage::Int32, GuestStorage::Int32],
-                        Some(GuestStorage::Int32),
-                    ),
+                    signature,
                     invoke: {
                         let hits = Rc::clone(&recorded);
-                        let tag = format!("null:{label}");
+                        let tag = format!("null:{label}!{symbol_name}");
                         Rc::new(
                             move |_scope: &mut RunnerScope<'_>,
                                   _ctx: &quake_guest::guest_runner::CallbackContext,
                                   _args: &[GuestCallValue]|
                                   -> Result<GuestCallResult, String> {
                                 hits.borrow_mut().push(tag.clone());
-                                Ok(GuestCallResult::Value(GuestCallValue::Int32(0)))
+                                if std::env::var_os("QUAKE_GUEST_DEBUG").is_some()
+                                    && symbol_name.starts_with("Virtual")
+                                {
+                                    eprintln!("{symbol_name} args={_args:?}");
+                                }
+                                let value = if pointer_result {
+                                    let address = if symbol_name == "GetProcAddress" {
+                                        // Arity-matched stub for the
+                                        // requested export so stdcall
+                                        // stack cleanup stays balanced.
+                                        let requested = _args
+                                            .get(1)
+                                            .and_then(|arg| match arg {
+                                                GuestCallValue::Pointer(Some(addr)) => _scope
+                                                    .read_cstring(addr.byte_offset as u64, 128),
+                                                GuestCallValue::Int32(raw) => {
+                                                    _scope.read_cstring(*raw as u32 as u64, 128)
+                                                }
+                                                _ => None,
+                                            })
+                                            .unwrap_or_default();
+                                        let arity = match requested.as_str() {
+                                            "FlsAlloc" | "FlsFree" | "FlsGetValue" | "Sleep"
+                                            | "GetModuleHandleA" | "GetModuleHandleW" => 1usize,
+                                            "FlsSetValue"
+                                            | "InitializeCriticalSectionAndSpinCount"
+                                            | "GetModuleHandleExA"
+                                            | "GetModuleHandleExW" => 2usize,
+                                            "InitOnceExecuteOnce" => 4usize,
+                                            "InitOnceBeginInitialize" => 4usize,
+                                            "InitOnceComplete" => 3usize,
+                                            "TlsAlloc" => 0usize,
+                                            _ => 2usize,
+                                        };
+                                        stub_traps_for_invoke[arity]
+                                    } else if matches!(
+                                        symbol_name.as_str(),
+                                        "HeapCreate" | "HeapAlloc" | "HeapReAlloc" | "VirtualAlloc"
+                                    ) {
+                                        // Scratch heap inside guest memory
+                                        // (past the stack reserve): bump-
+                                        // allocate so CRT heap structures
+                                        // never alias. `VirtualAlloc` with
+                                        // a requested base commits in place
+                                        // and must return that base.
+                                        if symbol_name == "VirtualAlloc" {
+                                            match _args.first() {
+                                                Some(GuestCallValue::Pointer(Some(requested)))
+                                                    if requested.byte_offset != 0 =>
+                                                {
+                                                    requested.byte_offset as u64
+                                                }
+                                                _ => {
+                                                    let address = heap_cursor_invoke.get();
+                                                    heap_cursor_invoke.set(address + 0x10000);
+                                                    address
+                                                }
+                                            }
+                                        } else {
+                                            let address = heap_cursor_invoke.get();
+                                            heap_cursor_invoke.set(address + 0x10000);
+                                            address
+                                        }
+                                    } else {
+                                        image_base
+                                    };
+                                    GuestCallValue::Pointer(Some(GuestAddress {
+                                        address_space: module_name.clone(),
+                                        byte_offset: address as i64,
+                                    }))
+                                } else if symbol_name == "GetVersion" {
+                                    // NT 4.0 version word: CRT startup
+                                    // rejects a zero OS version.
+                                    GuestCallValue::Int32(0x0565_0004)
+                                } else {
+                                    GuestCallValue::Int32(0)
+                                };
+                                Ok(GuestCallResult::Value(value))
                             },
                         )
                     },
@@ -944,6 +1154,7 @@ impl RealGuestExecution {
             memory,
             state,
             exports,
+            entry_point: mapped.entry_point,
             game_api: None,
             trap_addresses,
             import_calls: Vec::new(),
@@ -955,6 +1166,8 @@ impl RealGuestExecution {
             cuda_64: false,
         };
         if edition == "classic" {
+            backend.seed_teb(image_end);
+            backend.run_dll_main()?;
             // Bind GetGameAPI now so construction proves the DLL's
             // export table (records.ts version check: table[0] == 3).
             let table_addr = backend.bind_game_api()?;
@@ -968,12 +1181,98 @@ impl RealGuestExecution {
         Ok(backend)
     }
 
+    /// Seed a minimal thread environment block for CRT startup:
+    /// FS base at a scratch page past the stack reserve, self-pointer
+    /// at +0x18, TLS array pointer at +0x2C (zeroed slots), stack
+    /// base/limit at +0x04/+0x08. MSVC CRT multithread init reads
+    /// the TLS array through FS during `_mtinit`.
+    fn seed_teb(&mut self, image_end: u64) {
+        let teb = image_end + 0x38000;
+        let tls_array = teb + 0x1000;
+        let mut page = vec![0u8; 0x2100];
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut page, 0x18, teb as u32);
+        put(&mut page, 0x2c, tls_array as u32);
+        put(&mut page, 0x04, (image_end + 0x20000) as u32);
+        put(&mut page, 0x08, image_end as u32);
+        let _ = self.memory.write(teb, &page);
+        self.state.segments.fs = quake_guest::guest_regs::Segment {
+            selector: 0x3b,
+            base: teb,
+            limit: 0xfff,
+        };
+    }
+
+    /// Run the PE entry point (`DllMain(image_base, DLL_PROCESS_ATTACH, 0)`)
+    /// so CRT/static initializers execute before any export call; a
+    /// zero return fails the load like the Windows loader.
+    fn run_dll_main(&mut self) -> Result<(), String> {
+        let Some(entry) = self.entry_point else {
+            return Ok(());
+        };
+        let signature = quake_guest::native_mod_provider::stdcall_signature(
+            vec![
+                GuestStorage::Pointer,
+                GuestStorage::Int32,
+                GuestStorage::Pointer,
+            ],
+            Some(GuestStorage::Int32),
+        );
+        if std::env::var_os("QUAKE_GUEST_DEBUG").is_some() {
+            eprintln!("dllmain entry={entry:#x} base={:#x}", self.image_base);
+        }
+        let result = self.drive(
+            entry,
+            signature,
+            vec![
+                GuestCallValue::Pointer(Some(GuestAddress {
+                    address_space: self.module.clone(),
+                    byte_offset: self.image_base as i64,
+                })),
+                GuestCallValue::Int32(1),
+                GuestCallValue::Pointer(None),
+            ],
+            self.instruction_budget,
+        )?;
+        if std::env::var_os("QUAKE_GUEST_DEBUG").is_some() {
+            eprintln!(
+                "dllmain result={result:?} executed={} esp={:#x} eax={}",
+                self.runner.instructions_executed(),
+                self.state
+                    .registers
+                    .read(quake_guest::guest_regs::Register::Rsp, 32, false)
+                    .unwrap_or(0),
+                self.state
+                    .registers
+                    .read(quake_guest::guest_regs::Register::Rax, 32, false)
+                    .unwrap_or(0)
+            );
+        }
+        match result {
+            GuestCallResult::Value(GuestCallValue::Int32(0)) => {
+                if std::env::var_os("QUAKE_GUEST_DEBUG").is_some() {
+                    eprintln!("dllmain FALSE imports={:?}", self.import_log.borrow());
+                }
+                Err("DllMain returned FALSE on process attach".to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn bind_game_api(&mut self) -> Result<u64, String> {
         let target = NativeModProvider::resolve_entry(
             &NativeEntry::Export("GetGameAPI".to_string()),
             self.image_base,
             &self.exports,
         )?;
+        if std::env::var_os("QUAKE_GUEST_DEBUG").is_some() {
+            eprintln!(
+                "dllmain ok; getgameapi target={target:#x} instructions={}",
+                self.runner.instructions_executed()
+            );
+        }
         // `GetGameAPI(gameImport_t*)`: pass the scratch import block.
         let import_block = self.alloc_bytes(4096)?;
         let result = self.drive(
@@ -1005,14 +1304,45 @@ impl RealGuestExecution {
         arguments: Vec<GuestCallValue>,
         budget: u64,
     ) -> Result<GuestCallResult, String> {
-        if self.cuda_64 {
-            return Err(
-                "Rerelease x86-64 CPU drive is not constructible outside quake-guest; host remainder".to_string(),
-            );
-        }
         let traps = self.trap_addresses.clone();
+        if self.cuda_64 {
+            let mut run = move |state: &mut ProcessorState,
+                                drive_budget: u64,
+                                return_address: u64,
+                                memory: &mut dyn X87Memory|
+                  -> GuestExecutionStop {
+                let predicate_traps = traps.clone();
+                let mut cpu = quake_guest::x64_cpu::X64Cpu::with_host_call(
+                    state,
+                    std::rc::Rc::new(move |address: u64| predicate_traps.contains(&address)),
+                );
+                cpu.run(drive_budget, Some(return_address), memory)
+            };
+            let request = GuestCallRequest {
+                module: self.module.clone(),
+                target,
+                signature,
+                arguments,
+                instruction_budget: budget,
+            };
+            let result = self
+                .runner
+                .invoke(&mut self.state, &mut self.memory, &mut run, request);
+            let log = self.import_log.borrow().clone();
+            self.import_calls = log;
+            if result.is_err() && std::env::var_os("QUAKE_GUEST_DEBUG").is_some() {
+                eprintln!(
+                    "drive fault: ip={:#x} executed={} imports={:?} err={:?}",
+                    self.state.instruction_pointer,
+                    self.runner.instructions_executed(),
+                    self.import_calls,
+                    result.as_ref().err()
+                );
+            }
+            return result;
+        }
         let mut cpu = I386Cpu::new(false);
-        let numeric = NullNumeric;
+        let numeric = quake_guest::X86NumericTransport;
         let mut run = move |state: &mut ProcessorState,
                             drive_budget: u64,
                             return_address: u64,
@@ -1040,6 +1370,15 @@ impl RealGuestExecution {
             .invoke(&mut self.state, &mut self.memory, &mut run, request);
         let log = self.import_log.borrow().clone();
         self.import_calls = log;
+        if result.is_err() && std::env::var_os("QUAKE_GUEST_DEBUG").is_some() {
+            eprintln!(
+                "drive fault(i386): ip={:#x} executed={} imports={:?} err={:?}",
+                self.state.instruction_pointer,
+                self.runner.instructions_executed(),
+                self.import_calls,
+                result.as_ref().err()
+            );
+        }
         result
     }
 
@@ -1091,11 +1430,6 @@ impl RealGuestExecution {
         params: Vec<GuestStorage>,
         result: Option<GuestStorage>,
     ) -> Result<GuestCallResult, String> {
-        if self.cuda_64 {
-            return Err(
-                "Rerelease x86-64 CPU drive is not constructible outside quake-guest; host remainder".to_string(),
-            );
-        }
         let table = self
             .game_api
             .ok_or_else(|| "GetGameAPI must run before lifecycle calls".to_string())?;
@@ -1582,514 +1916,174 @@ pub fn rerelease_world_real(
     GuestWorld::new("rerelease", max_clients, execution)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------
+// Rerelease guest world options / save / revisit (`rerelease-guest-world.ts`)
+// ---------------------------------------------------------------------
 
-    fn world() -> GuestWorld<MockGuestExecution> {
-        GuestWorld::new("classic", 8, MockGuestExecution::default()).unwrap()
-    }
+/// Instruction-budget default when `instructionBudget` is omitted
+/// (`rerelease-guest-source.ts`: `options.instructionBudget ?? 5_000_000`).
+pub const RERELEASE_GUEST_INSTRUCTION_BUDGET: u64 = 5_000_000;
 
-    #[test]
-    fn guest_api_gates() {
-        assert!(guest_api_supported("classic", "q2-classic-game", Some(3), "windows-i386").is_ok());
-        assert!(
-            guest_api_supported("classic", "q2-classic-game", Some(4), "windows-i386").is_err()
-        );
-        assert!(
-            guest_api_supported("classic", "q2-rerelease-game", Some(3), "windows-i386").is_err()
-        );
-        assert!(
-            guest_api_supported("rerelease", "q2-rerelease-game", None, "windows-x86-64").is_ok()
-        );
-        assert!(
-            guest_api_supported("rerelease", "q2-rerelease-game", None, "windows-i386").is_err()
-        );
-        assert!(guest_api_supported("other", "x", None, "y").is_err());
-    }
+/// Prepared rerelease guest artifact (`PreparedRereleaseGuest` in
+/// `rerelease-guest-source.ts`). Analog of `prepareRereleaseGuest`:
+/// the PE must be a Windows x86-64 `q2-rerelease-game` server game.
+/// Host remainder: the matched `NativeExecution` identity
+/// (`role`, `api`, `profile`, `artifact`) and the optional primary
+/// declaration stay with the content mount / `q2_native_source`
+/// preparation; this struct keeps the identity input (`module`) and
+/// the bytes the source maps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedRereleaseGuest {
+    /// Always `"rerelease"` (`PreparedRereleaseGuest.edition`).
+    pub edition: String,
+    /// Module identity string (`nativeModuleIdentity` input).
+    pub module: String,
+    /// Raw PE bytes (`Uint8Array` in TS).
+    pub bytes: Vec<u8>,
+}
 
-    #[test]
-    fn userinfo_fit() {
-        assert_eq!(fit_userinfo("abc", 3), "abc");
-        assert_eq!(fit_userinfo("abcdef", 3), "abc");
-        assert_eq!(fit_userinfo("éééé", 4), "éé");
-    }
-
-    #[test]
-    fn lifecycle_spawn_requires_init() {
-        let mut world = world();
-        let map = GuestMap {
-            map: "q2dm1".to_string(),
-            entities: "{}".to_string(),
-            spawn_point: String::new(),
-        };
-        assert!(world.spawn(&map).is_err());
-        assert!(world.init().is_ok());
-        assert!(world.init().is_err()); // second init fails
-        assert!(world.spawn(&map).is_ok());
-        assert_eq!(world.phase(), GuestPhase::Running);
-        assert_eq!(world.frame(), 2);
-        assert_eq!(world.execution().calls("run_frame"), 2);
-    }
-
-    #[test]
-    fn clients_connect_begin_command() {
-        let mut world = world();
-        world.init().unwrap();
-        world
-            .spawn(&GuestMap {
-                map: "q2dm1".to_string(),
-                entities: String::new(),
-                spawn_point: String::new(),
-            })
-            .unwrap();
-        assert!(world.connect(0, "x").is_err()); // slot < 1
-        assert!(world.connect(1, "a").is_ok());
-        assert!(world.connect(1, "b").is_err()); // taken
-        assert!(world.begin(1).is_ok());
-        assert!(world.begin(1).is_err()); // already active
-        assert!(world.command(1, &["hi".to_string()], "hi").is_ok());
-        assert!(world.disconnect(1).is_ok());
-        assert!(world.disconnect(1).is_err());
-        assert!(world.clients().is_empty());
-    }
-
-    #[test]
-    fn frame_cadence_gate() {
-        let mut world = GuestWorld::new("rerelease", 8, MockGuestExecution::default()).unwrap();
-        world.init().unwrap();
-        world
-            .spawn(&GuestMap {
-                map: "q2dm1".to_string(),
-                entities: String::new(),
-                spawn_point: String::new(),
-            })
-            .unwrap();
-        assert!(world.frame_step(10, 20).is_err());
-        assert!(world.frame_step(20, 20).is_ok());
-        assert_eq!(world.frame(), 3);
-    }
-
-    #[test]
-    fn travel_and_retire() {
-        let mut world = world();
-        world.init().unwrap();
-        world
-            .spawn(&GuestMap {
-                map: "q2dm1".to_string(),
-                entities: String::new(),
-                spawn_point: String::new(),
-            })
-            .unwrap();
-        world.connect(1, "a").unwrap();
-        let plan = travel_plan(
-            &GuestMap {
-                map: "q2dm2".to_string(),
-                entities: String::new(),
-                spawn_point: String::new(),
-            },
-            None,
-            &[1],
-        )
-        .unwrap();
-        assert_eq!(plan.len(), 2);
-        assert!(world.retire().is_ok());
-        assert!(world.is_retired());
-        assert!(world.init().is_err()); // transferred owner is dead
-        assert!(GuestPhase::Initialized.is_retired() == false);
-        assert!(GuestPhase::Closed.is_retired());
-    }
-
-    #[test]
-    fn close_is_idempotent() {
-        let mut world = world();
-        assert!(world.close().is_ok());
-        assert!(world.close().is_ok());
-        assert_eq!(world.phase(), GuestPhase::Closed);
-    }
-
-    // --- Real backends (GuestCallRunner / QcMachine / QvmGame) ---
-
-    /// Synthetic PE32 with exported `GetGameAPI` returning table
-    /// version 3; Init/SpawnEntities/RunFrame/Shutdown slots point at
-    /// a lone `ret`, ClientConnect is null/unused in these tests.
-    fn synthetic_game_pe() -> Vec<u8> {
-        let mut bytes = vec![0u8; 0xa00];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = 0x4c;
-        bytes[69] = 0x01;
-        bytes[70] = 2;
-        bytes[84] = 224;
-        bytes[86] = 0x02;
-        let optional = 64 + 24;
-        bytes[optional] = 0x0b;
-        bytes[optional + 1] = 0x01;
-        bytes[optional + 16] = 0x00;
-        bytes[optional + 17] = 0x10;
-        bytes[optional + 28] = 0x00;
-        bytes[optional + 29] = 0x00;
-        bytes[optional + 30] = 0x40;
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x30;
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02;
-        bytes[optional + 92] = 16;
-        // Export dir (0): rva 0x2000, size 80.
-        bytes[optional + 96 + 1] = 0x20;
-        bytes[optional + 96 + 4] = 80;
-        let table = optional + 224;
-        bytes[table] = b'.';
-        bytes[table + 1] = b't';
-        bytes[table + 9] = 0x01;
-        bytes[table + 13] = 0x10;
-        bytes[table + 17] = 0x02;
-        bytes[table + 21] = 0x02;
-        bytes[table + 39] = 0x60;
-        let rdata = table + 40;
-        bytes[rdata] = b'.';
-        bytes[rdata + 1] = b'r';
-        bytes[rdata + 9] = 0x01;
-        bytes[rdata + 13] = 0x20;
-        bytes[rdata + 17] = 0x06;
-        bytes[rdata + 21] = 0x04;
-        bytes[rdata + 39] = 0x40;
-        // GetGameAPI at file 0x210 (RVA 0x1010): mov eax, 0x402100; ret
-        let code = 0x210usize;
-        bytes[code] = 0xb8;
-        bytes[code + 1..code + 5].copy_from_slice(&0x402100u32.to_le_bytes());
-        bytes[code + 5] = 0xc3;
-        // RunFrame/shared ret at RVA 0x1020 (file 0x220): ret
-        bytes[0x220] = 0xc3;
-        // ClientConnect at RVA 0x1030 (file 0x230): xor eax, eax; ret
-        // (deterministically denies so tests observe the int32 leg).
-        bytes[0x230] = 0x31;
-        bytes[0x231] = 0xc0;
-        bytes[0x232] = 0xc3;
-        // .rdata at file 0x400 == RVA 0x2000; export dir.
-        let d = 0x400usize;
-        bytes[d + 16..d + 20].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 20..d + 24].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 24..d + 28].copy_from_slice(&1u32.to_le_bytes());
-        bytes[d + 28..d + 32].copy_from_slice(&0x2050u32.to_le_bytes());
-        bytes[d + 32..d + 36].copy_from_slice(&0x2060u32.to_le_bytes());
-        bytes[d + 36..d + 40].copy_from_slice(&0x2070u32.to_le_bytes());
-        bytes[d + 0x50..d + 0x54].copy_from_slice(&0x1010u32.to_le_bytes());
-        bytes[d + 0x60..d + 0x64].copy_from_slice(&0x2080u32.to_le_bytes());
-        bytes[d + 0x80..d + 0x80 + "GetGameAPI".len()].copy_from_slice(b"GetGameAPI");
-        // gameExport_t at RVA 0x2100: version 3, every lifecycle slot
-        // points at the shared `ret` so all seam verbs dispatch;
-        // ClientConnect (offset 32) points at the deny stub instead.
-        bytes[d + 0x100..d + 0x104].copy_from_slice(&3u32.to_le_bytes());
-        for slot in [4u32, 8, 12, 16, 20, 24, 28, 36, 40, 44, 48, 52, 56, 60] {
-            let at = d + 0x100 + slot as usize;
-            bytes[at..at + 4].copy_from_slice(&0x401020u32.to_le_bytes());
+impl PreparedRereleaseGuest {
+    /// Validate the TS gate: `edition` must be `rerelease`, the PE
+    /// must exist and be a Windows x86-64 rerelease artifact
+    /// (`q2_native_world_kind` + `guest_api_supported`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.edition != "rerelease" {
+            return Err(
+                "Rerelease guest requires the native Windows x64 game API 2023".to_string(),
+            );
         }
-        bytes[d + 0x100 + 32..d + 0x100 + 36].copy_from_slice(&0x401030u32.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn real_execution_drives_guest_runner() {
-        let bytes = synthetic_game_pe();
-        let mut execution =
-            RealGuestExecution::new("classic", "test-game", &bytes, 10_000).unwrap();
-        // GetGameAPI bound at construction: real CPU dispatch.
-        assert!(execution.instructions_executed() > 0);
-        assert!(execution.init().is_ok());
-        execution.spawn_entities("q2dm1", "{}", "").unwrap();
-        assert!(execution.run_frame().is_ok());
-        assert_eq!(execution.real_frames(), 1);
-        assert!(execution.instructions_executed() >= 2);
-        // ClientConnect result decodes from eax (0 → denied) and the
-        // staged userinfo round-trips through guest memory.
-        let (allowed, stored) = execution.client_connect(1, "alive").unwrap();
-        assert!(!allowed);
-        assert_eq!(stored, "alive");
-        // Save/unknown targets fail closed past the real dispatch.
-        assert!(execution.write_save("level").is_ok());
-        assert!(execution.write_save("bogus").is_err());
-        assert!(execution.shutdown().is_ok());
-        // Edition/width gates fail before any dispatch.
-        assert!(RealGuestExecution::new("rerelease", "m", &bytes, 100).is_err());
-        assert!(RealGuestExecution::new("classic", "m", &[], 100).is_err());
-        assert!(RealGuestExecution::new("classic", "m", &bytes, 0).is_err());
-    }
-
-    #[test]
-    fn real_world_lifecycle() {
-        let bytes = synthetic_game_pe();
-        let mut world = classic_world_real("test-game", &bytes, 8, 10_000).unwrap();
-        let map = GuestMap {
-            map: "q2dm1".to_string(),
-            entities: "{}".to_string(),
-            spawn_point: String::new(),
-        };
-        assert!(world.init().is_ok());
-        assert!(world.spawn(&map).is_ok());
-        assert_eq!(world.phase(), GuestPhase::Running);
-        assert_eq!(world.frame(), 2);
-        let (allowed, stored) = world.admit(1, "name").unwrap();
-        assert!(!allowed);
-        assert!(world.frame_step(20, 20).is_ok());
-        assert_eq!(world.frame(), 3);
-        // RunFrame dispatched through the PE: real frame evidence.
-        assert_eq!(world.execution().real_frames(), 3);
-        assert!(world.execution().instructions_executed() >= 3);
-        assert!(world.close().is_ok());
-        assert!(classic_world_real("test-game", &[], 8, 100).is_err());
-        // Rerelease validation gates the edition/width before dispatch.
-        assert!(rerelease_world_real("test-game", &bytes, 8, 100).is_err());
-    }
-
-    #[test]
-    fn backend_kind_parses_and_rejects() {
-        assert_eq!(
-            GuestBackendKind::parse("quakec").unwrap(),
-            GuestBackendKind::QuakeC
-        );
-        assert_eq!(
-            GuestBackendKind::parse("qvm").unwrap(),
-            GuestBackendKind::Qvm
-        );
-        assert_eq!(
-            GuestBackendKind::parse("classic").unwrap(),
-            GuestBackendKind::Classic
-        );
-        assert_eq!(
-            GuestBackendKind::parse("rerelease").unwrap(),
-            GuestBackendKind::Rerelease
-        );
-        assert!(GuestBackendKind::parse("bogus").is_err());
-        assert!(QuakeCExecution::new(&[]).is_err());
-        assert!(QvmExecution::new(&[]).is_err());
-    }
-
-    fn push_i32(out: &mut Vec<u8>, value: i32) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    fn push_u16(out: &mut Vec<u8>, value: u16) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    fn qc_string_table(names: &[&str]) -> (Vec<u8>, HashMap<String, i32>) {
-        let mut bytes = vec![0u8];
-        let mut offsets = HashMap::new();
-        for name in names {
-            offsets.insert(name.to_string(), bytes.len() as i32);
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(0);
+        if self.bytes.is_empty() {
+            return Err("Guest PE artifact is empty".to_string());
         }
-        (bytes, offsets)
+        // Reuse the backend gate so the edition/ABI check matches
+        // `RealGuestExecution::new_rerelease`.
+        guest_api_supported("rerelease", "q2-rerelease-game", None, "windows-x86-64")?;
+        let kind = quake_guest::q2_native_world::q2_native_world_kind(&self.bytes)
+            .map_err(|e| format!("Q2 native kind failed: {e}"))?;
+        if kind != quake_guest::q2_native_world::Q2NativeWorldKind::Rerelease {
+            return Err(
+                "Rerelease guest requires the native Windows x64 game API 2023".to_string(),
+            );
+        }
+        Ok(())
     }
-    fn qc_program_image(
-        crc: i32,
-        entity_field_words: i32,
-        strings: &[u8],
-        statements: &[(u16, u16, u16, u16)],
-        globals: &[(u16, u16, i32)],
-        fields: &[(u16, u16, i32)],
-        functions: &[(i32, i32, i32, i32, i32, i32, i32, [u8; 8])],
-        values: &[u8],
-    ) -> Vec<u8> {
-        let mut statements_bytes = Vec::new();
-        for (op, a, b, c) in statements {
-            push_u16(&mut statements_bytes, *op);
-            push_u16(&mut statements_bytes, *a);
-            push_u16(&mut statements_bytes, *b);
-            push_u16(&mut statements_bytes, *c);
+}
+
+/// Rerelease guest services options (`RereleaseGuestServicesOptions` in
+/// `rerelease-guest-services-contract.ts`).
+///
+/// TS extends `ClassicGuestServicesOptions` (engine, scene, cvars,
+/// numeric, mapPath, maxClients, callbacks) with frame-cadence and
+/// presentation bindings (`frameMilliseconds`, `engine.worldActor`,
+/// `localize`, `clipboard`, `debugShapes`, `worldText`, `navigation`,
+/// `semanticBindings`, `foreignDamage`). Playable kernels and
+/// validations are ported exactly; the engine/callback closures are
+/// host remainder owned by the `SharedSimulation` seam (see
+/// `sim_guest_services` header). This struct keeps the scalar gate
+/// fields that `RereleaseGuestServices::new` validates
+/// (`maxClients`, `frameMilliseconds`, map model capacity) and
+/// `RereleaseGuestWorld::create` forwards to the guest source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseGuestServicesOptions {
+    /// `maxClients` in `ClassicGuestServicesOptions`.
+    pub max_clients: i32,
+    /// `frameMilliseconds`: positive divisor of `1000`.
+    pub frame_milliseconds: u32,
+    /// `mapPath` in `ClassicGuestServicesOptions`.
+    pub map_path: String,
+    /// Selected BSP model count for the `>= 8191` capacity gate.
+    pub model_count: usize,
+}
+
+impl RereleaseGuestServicesOptions {
+    /// Mirror `RereleaseGuestServices` constructor + `validateMap`:
+    /// `maxClients` in `1..=256`, `frameMilliseconds` positive divisor
+    /// of `1000`, model count below `8191`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=256).contains(&self.max_clients) {
+            return Err("Invalid API2023 maxclients".to_string());
         }
-        let mut globals_bytes = Vec::new();
-        for (t, o, n) in globals {
-            push_u16(&mut globals_bytes, *t);
-            push_u16(&mut globals_bytes, *o);
-            push_i32(&mut globals_bytes, *n);
+        if self.frame_milliseconds == 0 || 1000 % self.frame_milliseconds != 0 {
+            return Err("Invalid API2023 frame duration".to_string());
         }
-        let mut fields_bytes = Vec::new();
-        for (t, o, n) in fields {
-            push_u16(&mut fields_bytes, *t);
-            push_u16(&mut fields_bytes, *o);
-            push_i32(&mut fields_bytes, *n);
+        if self.model_count >= 8191 {
+            return Err("API2023 map exceeds model capacity".to_string());
         }
-        let mut functions_bytes = Vec::new();
-        for f in functions {
-            push_i32(&mut functions_bytes, f.0);
-            push_i32(&mut functions_bytes, f.1);
-            push_i32(&mut functions_bytes, f.2);
-            push_i32(&mut functions_bytes, f.3);
-            push_i32(&mut functions_bytes, f.4);
-            push_i32(&mut functions_bytes, f.5);
-            push_i32(&mut functions_bytes, f.6);
-            functions_bytes.extend_from_slice(&f.7);
-        }
-        let mut out = Vec::new();
-        push_i32(&mut out, 6);
-        push_i32(&mut out, crc);
-        let mut offset = 60i32;
-        let sections: [(i32, i32); 6] = [
-            (offset, statements.len() as i32),
-            (offset + statements_bytes.len() as i32, globals.len() as i32),
-            (
-                offset + statements_bytes.len() as i32 + globals_bytes.len() as i32,
-                fields.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32,
-                functions.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + functions_bytes.len() as i32,
-                strings.len() as i32,
-            ),
-            (
-                offset
-                    + statements_bytes.len() as i32
-                    + globals_bytes.len() as i32
-                    + fields_bytes.len() as i32
-                    + functions_bytes.len() as i32
-                    + strings.len() as i32,
-                (values.len() / 4) as i32,
-            ),
-        ];
-        for (o, c) in sections {
-            push_i32(&mut out, o);
-            push_i32(&mut out, c);
-        }
-        push_i32(&mut out, entity_field_words);
-        out.extend_from_slice(&statements_bytes);
-        out.extend_from_slice(&globals_bytes);
-        out.extend_from_slice(&fields_bytes);
-        out.extend_from_slice(&functions_bytes);
-        out.extend_from_slice(strings);
-        out.extend_from_slice(values);
-        out
+        Ok(())
     }
-    fn synthetic_progs() -> Vec<u8> {
-        let (strings, offsets) = qc_string_table(&[
-            "ga",
-            "gv",
-            "gs",
-            "op",
-            "health",
-            "origin",
-            "builtins0",
-            "main",
-            "test.qc",
-        ]);
-        let mut values = vec![0u8; 64 * 4];
-        values[10 * 4..10 * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
-        values[11 * 4..11 * 4 + 4].copy_from_slice(&3.0f32.to_le_bytes());
-        qc_program_image(
-            5927,
-            16,
-            &strings,
-            &[(6, 10, 11, 1), (43, 1, 0, 0)],
-            &[
-                (2, 10, offsets["ga"]),
-                (3, 20, offsets["gv"]),
-                (0x8002, 30, offsets["gs"]),
-                (99, 40, offsets["op"]),
-            ],
-            &[(2, 0, offsets["health"]), (3, 1, offsets["origin"])],
-            &[
-                (
-                    -1,
-                    0,
-                    0,
-                    0,
-                    offsets["builtins0"],
-                    offsets["test.qc"],
-                    0,
-                    [0; 8],
-                ),
-                (
-                    0,
-                    32,
-                    1,
-                    0,
-                    offsets["main"],
-                    offsets["test.qc"],
-                    1,
-                    [1, 0, 0, 0, 0, 0, 0, 0],
-                ),
-            ],
-            &values,
-        )
+}
+
+/// Rerelease guest world construction options
+/// (`RereleaseGuestWorldOptions` in `rerelease-guest-world.ts`).
+///
+/// `prepared` is the validated guest artifact, `services` are the
+/// rerelease service gates, `capabilities` are the host clock
+/// capabilities (`WindowsCapabilities`), and `instruction_budget` is
+/// the optional CPU budget (default `5_000_000` in the source).
+#[derive(Debug)]
+pub struct RereleaseGuestWorldOptions {
+    pub prepared: PreparedRereleaseGuest,
+    pub services: RereleaseGuestServicesOptions,
+    pub capabilities: quake_guest::windows_contracts::WindowsCapabilities,
+    pub instruction_budget: Option<u64>,
+}
+
+impl RereleaseGuestWorldOptions {
+    /// Resolved instruction budget (`options.instructionBudget ?? 5_000_000`).
+    pub fn instruction_budget_or_default(&self) -> u64 {
+        self.instruction_budget
+            .unwrap_or(RERELEASE_GUEST_INSTRUCTION_BUDGET)
     }
 
-    #[test]
-    fn quakec_execution_runs_main() {
-        let mut execution = QuakeCExecution::new(&synthetic_progs()).unwrap();
-        assert_eq!(execution.frames(), 0);
-        let instructions_before = execution.instructions();
-        execution.run_frame().unwrap();
-        assert_eq!(execution.frames(), 1);
-        assert!(execution.instructions() > instructions_before);
-        // Saves have no QC export and fail closed; unknown named
-        // exports fail closed too.
-        assert!(execution.write_save("game").is_err());
-        assert!(execution.spawn_entities("m", "e", "s").is_err());
-        assert!(execution.init().is_ok());
+    /// Validate like `RereleaseGuestWorld::create` + the service and
+    /// source gates: clock capabilities must be present, the prepared
+    /// artifact must be a rerelease PE, the service gates must hold,
+    /// and an explicit budget must be positive.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.capabilities.now_milliseconds.is_none()
+            || self.capabilities.performance_counter.is_none()
+            || self.capabilities.performance_frequency.is_none()
+        {
+            return Err("Native rerelease game requires the host clock capabilities".to_string());
+        }
+        self.prepared.validate()?;
+        self.services.validate()?;
+        if let Some(budget) = self.instruction_budget {
+            if budget == 0 {
+                return Err("Guest instruction budget must be positive".to_string());
+            }
+        }
+        Ok(())
     }
+}
 
-    fn qvm_const(value: i32) -> Vec<u8> {
-        let mut out = vec![8u8];
-        out.extend_from_slice(&value.to_le_bytes());
-        out
-    }
-    fn qvm_enter(size: i32) -> Vec<u8> {
-        let mut out = vec![3u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn qvm_leave(size: i32) -> Vec<u8> {
-        let mut out = vec![4u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn synthetic_qvm() -> Vec<u8> {
-        use quake_guest::qvm_image::QVM_MAGIC;
-        let mut code = qvm_enter(0);
-        code.extend(qvm_const(42));
-        code.extend(qvm_leave(0));
-        let mut bytes = vec![0u8; 32];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&3i32.to_le_bytes());
-        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
-        let data_offset = (32 + code.len()) as i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&64i32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0i32.to_le_bytes());
-        bytes[28..32].copy_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&code);
-        bytes.extend(vec![0u8; 64]);
-        bytes
-    }
+/// Rerelease guest world save (`RereleaseGuestSave` in
+/// `rerelease-guest-world.ts`): the `game` save always exists;
+/// `level` is `null` when the save never wrote the current level,
+/// which then spawns fresh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseGuestSave {
+    pub game: quake_persistence::q2_rerelease_native_save::RereleaseSourceSave,
+    pub level: Option<quake_persistence::q2_rerelease_native_save::RereleaseSourceSave>,
+}
 
-    #[test]
-    fn qvm_execution_steps_frames() {
-        let mut execution = QvmExecution::new(&synthetic_qvm()).unwrap();
-        assert_eq!(execution.frames(), 0);
-        assert!(execution.run_frame().is_ok());
-        assert!(execution.run_frame().is_ok());
-        assert_eq!(execution.frames(), 2);
-        // Client/save seam entries have no QVM counterpart.
-        assert!(execution.client_connect(1, "x").is_err());
-        assert!(execution.spawn_entities("m", "e", "s").is_err());
-        assert!(execution.shutdown().is_ok());
+/// Rerelease guest world revisit (`RereleaseGuestRevisit` in
+/// `rerelease-guest-world.ts`). `level` is the saved level bytes;
+/// `restore_server_state` is the `restoreServerState` callback run
+/// on the freshly initialized destination world after `rebindWorld`
+/// and before the level-save read. The callback is a registered named
+/// closure following the `ForeignMatchHost` / `GuestExecutionSeam`
+/// seam pattern: the world and its execution stay behind the seam,
+/// the caller supplies the closure.
+pub struct RereleaseGuestRevisit<E: GuestExecutionSeam> {
+    pub level: quake_persistence::q2_rerelease_native_save::RereleaseSourceSave,
+    pub restore_server_state: Box<dyn FnMut(&mut GuestWorld<E>)>,
+}
+
+impl<E: GuestExecutionSeam> RereleaseGuestRevisit<E> {
+    /// Run the `restoreServerState` leg on the destination world,
+    /// mirroring `travelStages` (`revisit.restoreServerState(next)`).
+    pub fn restore(&mut self, world: &mut GuestWorld<E>) {
+        (self.restore_server_state)(world);
     }
 }

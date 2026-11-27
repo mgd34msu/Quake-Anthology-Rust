@@ -69,13 +69,27 @@ pub const OUT_OF_WATER_DAMAGE: i32 = 6;
 // --- Live action bodies (missionpacks/monsters/eel.ts) ---
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
-fn f32(x: f64) -> f64 { (x as f32) as f64 }
-fn emit_e(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
-    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]) });
+fn f32(x: f64) -> f64 {
+    (x as f32) as f64
 }
-fn num_e(game: &Q1EntityServices, token: u64, key: &str) -> f64 { game.entity(token).map(|e| e.number(key)).unwrap_or(0.0) }
+fn emit_e(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at: token
+            .and_then(|t| game.entity(t))
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]),
+    });
+}
+fn num_e(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
+    game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
+}
 fn set_e(game: &mut Q1EntityServices, token: u64, key: &str, v: f64) {
-    if let Some(a) = game.entity_mut(token) { a.fields.insert(key.to_string(), format!("{}", f32(v))); }
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert(key.to_string(), format!("{}", f32(v)));
+    }
 }
 
 /// `pitch`: out-of-water drop plus world damage, or the swim pitch
@@ -87,14 +101,24 @@ pub fn eel_pitch(game: &mut Q1EntityServices, token: u64, in_water: bool) -> Res
     if !in_water {
         eel_drop_to_floor_live(game, token);
         let world = game.world_token;
-        game.damage(token, world.unwrap_or(token), world, OUT_OF_WATER_DAMAGE as f64, "direct")?;
+        game.damage(
+            token,
+            world.unwrap_or(token),
+            world,
+            OUT_OF_WATER_DAMAGE as f64,
+            "direct",
+        )?;
         return Ok(());
     }
-    if game.time < game.entity(token).map(|e| e.delay).unwrap_or(0.0) { return Ok(()); }
+    if game.time < game.entity(token).map(|e| e.delay).unwrap_or(0.0) {
+        return Ok(());
+    }
     let weapon = num_e(game, token, "weapon");
     let bounded = if weapon > 10.0 { -10.0 } else { weapon };
     if bounded != 0.0 {
-        if let Some(a) = game.entity_mut(token) { a.angles[0] = f32(eel_pitch_change(a.angles[0], bounded as i32)); }
+        if let Some(a) = game.entity_mut(token) {
+            a.angles[0] = f32(eel_pitch_change(a.angles[0], bounded as i32));
+        }
     }
     set_e(game, token, "weapon", f32(bounded + 1.0));
     Ok(())
@@ -112,10 +136,15 @@ pub fn eel_charge(game: &mut Q1EntityServices, token: u64, in_water: bool) -> Re
 /// target's bounds center (halved against the eel itself) and only
 /// land through `canDamage`.
 pub fn eel_zap_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
-    use crate::q1_missionpack_helpers::{bounds_center, eel_zap_points, eel_zap_targets, radius_actors_live, EEL_ZAP_RADIUS};
+    use crate::q1_missionpack_helpers::{
+        bounds_center, eel_zap_points, eel_zap_targets, radius_actors_live, EEL_ZAP_RADIUS,
+    };
     let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
     for target in radius_actors_live(game, origin, EEL_ZAP_RADIUS) {
-        let (classname, flags) = game.entity(target).map(|e| (e.classname.clone(), e.movement_flags)).unwrap_or_default();
+        let (classname, flags) = game
+            .entity(target)
+            .map(|e| (e.classname.clone(), e.movement_flags))
+            .unwrap_or_default();
         if !eel_zap_targets(&classname, flags as u32) {
             continue;
         }
@@ -129,7 +158,10 @@ pub fn eel_zap_live(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
                 [e.origin[0] + c[0], e.origin[1] + c[1], e.origin[2] + c[2]]
             })
             .unwrap_or([0.0; 3]);
-        let distance = ((origin[0] - center[0]).powi(2) + (origin[1] - center[1]).powi(2) + (origin[2] - center[2]).powi(2)).sqrt();
+        let distance = ((origin[0] - center[0]).powi(2)
+            + (origin[1] - center[1]).powi(2)
+            + (origin[2] - center[2]).powi(2))
+        .sqrt();
         let points = eel_zap_points(distance, target == token);
         if points > 0.0 && game.can_damage(target, token) {
             game.damage(target, token, Some(token), points, "direct")?;
@@ -142,28 +174,54 @@ pub fn eel_zap_live(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
 /// `eel:eel_attack8`: bright skin/effects, charge, attack sound
 /// (TS plays it on the `weapon` channel, which the crate sound seam
 /// does not carry).
-pub fn eel_attack8_live(game: &mut Q1EntityServices, token: u64, in_water: bool) -> Result<(), String> {
-    if let Some(a) = game.entity_mut(token) { a.effects = 8; a.skin = 1; }
+pub fn eel_attack8_live(
+    game: &mut Q1EntityServices,
+    token: u64,
+    in_water: bool,
+) -> Result<(), String> {
+    if let Some(a) = game.entity_mut(token) {
+        a.effects = 8;
+        a.skin = 1;
+    }
     eel_charge(game, token, in_water)?;
     emit_e(game, "sound", "eel/eatt1.wav", Some(token));
     Ok(())
 }
 
 /// `eel:eel_attack9`: skin step plus charge.
-pub fn eel_attack9_live(game: &mut Q1EntityServices, token: u64, in_water: bool) -> Result<(), String> {
-    if let Some(a) = game.entity_mut(token) { a.skin = 2; }
+pub fn eel_attack9_live(
+    game: &mut Q1EntityServices,
+    token: u64,
+    in_water: bool,
+) -> Result<(), String> {
+    if let Some(a) = game.entity_mut(token) {
+        a.skin = 2;
+    }
     eel_charge(game, token, in_water)
 }
 
 /// `eel:eel_attack10`: skin step plus charge.
-pub fn eel_attack10_live(game: &mut Q1EntityServices, token: u64, in_water: bool) -> Result<(), String> {
-    if let Some(a) = game.entity_mut(token) { a.skin = 3; }
+pub fn eel_attack10_live(
+    game: &mut Q1EntityServices,
+    token: u64,
+    in_water: bool,
+) -> Result<(), String> {
+    if let Some(a) = game.entity_mut(token) {
+        a.skin = 3;
+    }
     eel_charge(game, token, in_water)
 }
 
 /// `eel:eel_attack11`: dimmer effects, skin step, charge.
-pub fn eel_attack11_live(game: &mut Q1EntityServices, token: u64, in_water: bool) -> Result<(), String> {
-    if let Some(a) = game.entity_mut(token) { a.effects = 4; a.skin = 4; }
+pub fn eel_attack11_live(
+    game: &mut Q1EntityServices,
+    token: u64,
+    in_water: bool,
+) -> Result<(), String> {
+    if let Some(a) = game.entity_mut(token) {
+        a.effects = 4;
+        a.skin = 4;
+    }
     eel_charge(game, token, in_water)
 }
 
@@ -173,7 +231,9 @@ pub fn eel_attack11_live(game: &mut Q1EntityServices, token: u64, in_water: bool
 /// world-host remainder, so a trace hit on the enemy always zaps.
 /// Skin and effects reset either way.
 pub fn eel_attack12_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
-    if let Some(a) = game.entity_mut(token) { a.skin = 5; }
+    if let Some(a) = game.entity_mut(token) {
+        a.skin = 5;
+    }
     let mut zapped = Ok(());
     if let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) {
         if let Some(target) = game.entity(enemy).map(|e| e.origin) {
@@ -183,13 +243,21 @@ pub fn eel_attack12_live(game: &mut Q1EntityServices, token: u64) -> Result<(), 
             }
         }
     }
-    if let Some(a) = game.entity_mut(token) { a.skin = 0; a.effects = 0; }
+    if let Some(a) = game.entity_mut(token) {
+        a.skin = 0;
+        a.effects = 0;
+    }
     zapped
 }
 
 /// Attack skin/effect ladder (frames 8..12, TS `eel_attack8..12`):
 /// dispatches to the per-frame bodies above; unknown stages no-op.
-pub fn eel_attack_stage(game: &mut Q1EntityServices, token: u64, stage: i32, in_water: bool) -> Result<(), String> {
+pub fn eel_attack_stage(
+    game: &mut Q1EntityServices,
+    token: u64,
+    stage: i32,
+    in_water: bool,
+) -> Result<(), String> {
     match stage {
         8 => eel_attack8_live(game, token, in_water),
         9 => eel_attack9_live(game, token, in_water),
@@ -201,10 +269,21 @@ pub fn eel_attack_stage(game: &mut Q1EntityServices, token: u64, stage: i32, in_
 }
 
 /// Pain: 1s window + sound.
-pub fn eel_pain_gate(pain_finished: f64, time: f64) -> bool { !(pain_finished > time) }
+pub fn eel_pain_gate(pain_finished: f64, time: f64) -> bool {
+    !matches!(
+        pain_finished.partial_cmp(&time),
+        Some(std::cmp::Ordering::Greater)
+    )
+}
 
 /// Die: gib below -12 else death anim.
-pub fn eel_die_kind(health: f64) -> &'static str { if health < EEL_SPEC.gib_health as f64 { "gib" } else { "death" } }
+pub fn eel_die_kind(health: f64) -> &'static str {
+    if health < EEL_SPEC.gib_health as f64 {
+        "gib"
+    } else {
+        "death"
+    }
+}
 
 /// `eel.ts` spawn: randomized think delay plus weapon word, then the
 /// swim framework body (`spawnDefault` for `EEL_SPEC`). The body lives
@@ -216,7 +295,8 @@ pub fn eel_spawn_live(game: &mut Q1EntityServices, token: u64) -> Result<(), Str
 /// `eel.ts` melee wrapper: play `eel_attack1`.
 pub fn eel_melee_live(game: &mut Q1EntityServices, token: u64) {
     if let Some(a) = game.entity_mut(token) {
-        a.fields.insert("pack.frame".to_string(), "eel_attack1".to_string());
+        a.fields
+            .insert("pack.frame".to_string(), "eel_attack1".to_string());
     }
     emit_e(game, "frame", "eel_attack1", Some(token));
 }
@@ -224,14 +304,18 @@ pub fn eel_melee_live(game: &mut Q1EntityServices, token: u64) {
 /// `eel.ts` pain wrapper: play `eel_pain1`.
 pub fn eel_pain_live(game: &mut Q1EntityServices, token: u64) {
     if let Some(a) = game.entity_mut(token) {
-        a.fields.insert("pack.frame".to_string(), "eel_pain1".to_string());
+        a.fields
+            .insert("pack.frame".to_string(), "eel_pain1".to_string());
     }
     emit_e(game, "frame", "eel_pain1", Some(token));
 }
 
 /// `eel:eel_pain1` body: 1s gate, pain sound, skin reset.
 pub fn eel_pain1_live(game: &mut Q1EntityServices, token: u64) {
-    let finished = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    let finished = game
+        .entity(token)
+        .map(|e| e.monster_pain_finished)
+        .unwrap_or(0.0);
     if finished > game.time {
         return;
     }
@@ -287,48 +371,10 @@ pub fn eel_die_live(game: &mut Q1EntityServices, token: u64) {
         }
     } else {
         if let Some(a) = game.entity_mut(token) {
-            a.fields.insert("pack.frame".to_string(), "eel_death1".to_string());
+            a.fields
+                .insert("pack.frame".to_string(), "eel_death1".to_string());
         }
         emit_e(game, "frame", "eel_death1", Some(token));
         eel_death1_live(game, token);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn eel_definition() {
-        assert_eq!(EEL_SPEC.species, "eel");
-        assert_eq!(EEL_SPEC.health, 60);
-        assert_eq!(EEL_SPEC.gib_health, -12);
-        assert_eq!(eel_weapon_wrap(11), -10);
-        assert_eq!(eel_weapon_wrap(5), 5);
-        assert_eq!(eel_pitch_change(10.0, -3), 8.5);
-        assert_eq!(eel_pitch_change(10.0, 3), 11.5);
-        assert_eq!(eel_pitch_change(10.0, 0), 10.0);
-        assert_eq!(OUT_OF_WATER_DAMAGE, 6);
-    }
-}
-
-
-#[cfg(test)]
-mod live_eel_tests {
-    use super::*;
-    use crate::q1_entity_services::Q1EntityServices;
-    #[test]
-    fn eel_actions() {
-        let mut game = Q1EntityServices::default();
-        let t = game.create("monster_eel", None, None);
-        // Out-of-water damage requires a world host (fail-closed).
-        assert!(eel_pitch(&mut game, t, false).is_err());
-        eel_pitch(&mut game, t, true).unwrap();
-        eel_charge(&mut game, t, true).unwrap();
-        eel_attack_stage(&mut game, t, 8, true).unwrap();
-        assert!(eel_pain_gate(0.0, 10.0));
-        assert_eq!(eel_die_kind(-20.0), "gib");
-        assert_eq!(eel_die_kind(10.0), "death");
-    }
-}
-

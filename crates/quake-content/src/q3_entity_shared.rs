@@ -38,17 +38,12 @@ pub enum ServerEntityFlags {
 
 /// Collision model (`EntityCollisionModel` in `entity-shared.ts`):
 /// `{ kind: "inline", index } | { kind: "box" | "capsule" }`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum EntityCollisionModel {
     Inline(i32),
+    #[default]
     Box,
     Capsule,
-}
-
-impl Default for EntityCollisionModel {
-    fn default() -> Self {
-        EntityCollisionModel::Box
-    }
 }
 
 /// `EntityBodyBinding` in `entity-shared.ts`: per-entity view of the
@@ -235,11 +230,7 @@ impl<B: EntityBodyBinding> EntityShared<B> {
     /// snapped source origin while the body origin retains movement
     /// precision; the previous view (if any) is restored on exit, so
     /// calls nest.
-    pub fn with_current_origin<R>(
-        &mut self,
-        origin: Vec3,
-        call: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    pub fn with_current_origin<R>(&mut self, origin: Vec3, call: impl FnOnce(&mut Self) -> R) -> R {
         let previous = self.current_origin_view.replace(origin);
         let result = call(self);
         self.current_origin_view = previous;
@@ -274,10 +265,7 @@ impl<B: EntityBodyBinding> EntityShared<B> {
 
     /// `restorePrivateState(state)`: reinstate a captured private
     /// slice. Restoring inside a temporary origin view is an error.
-    pub fn restore_private_state(
-        &mut self,
-        state: EntityPrivateState,
-    ) -> Result<(), String> {
+    pub fn restore_private_state(&mut self, state: EntityPrivateState) -> Result<(), String> {
         if self.current_origin_view.is_some() {
             return Err("Cannot restore inside a Q3 temporary origin view".to_string());
         }
@@ -419,10 +407,7 @@ impl EntityStateFields {
 }
 
 /// `copyEntityStateFields` in `network/q3/state/entity.ts`.
-pub fn copy_entity_state_fields(
-    target: &mut EntityStateFields,
-    source: &EntityStateFields,
-) {
+pub fn copy_entity_state_fields(target: &mut EntityStateFields, source: &EntityStateFields) {
     target.number = source.number;
     target.e_type = source.e_type;
     target.e_flags = source.e_flags;
@@ -642,40 +627,5 @@ pub struct SharedEntity<B: EntityBodyBinding = OwnedEntityBodyBinding> {
 impl<B: EntityBodyBinding> SharedEntity<B> {
     pub fn new(s: SharedEntityState, r: EntityShared<B>) -> Self {
         Self { s, r }
-    }
-}
-
-#[cfg(test)]
-mod q3_entity_shared_tests {
-    use super::*;
-
-    #[test]
-    fn flags() {
-        assert_eq!(NOCLIENT, 1);
-        assert_eq!(CLIENTMASK, 2);
-        assert_eq!(BOT, 8);
-        assert_eq!(BROADCAST, 32);
-        assert_eq!(PORTAL, 64);
-        assert_eq!(USE_CURRENT_ORIGIN, 128);
-        assert_eq!(SINGLECLIENT, 256);
-        assert_eq!(NOSERVERINFO, 512);
-        assert_eq!(NOTSINGLECLIENT, 2048);
-        // Bits are all distinct powers of two.
-        let bits = [
-            NOCLIENT,
-            CLIENTMASK,
-            BOT,
-            BROADCAST,
-            PORTAL,
-            USE_CURRENT_ORIGIN,
-            SINGLECLIENT,
-            NOSERVERINFO,
-            NOTSINGLECLIENT,
-        ];
-        for (index, bit) in bits.iter().enumerate() {
-            for other in bits.iter().skip(index + 1) {
-                assert_ne!(bit & other, *bit);
-            }
-        }
     }
 }

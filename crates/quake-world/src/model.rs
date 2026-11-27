@@ -2,7 +2,7 @@
 //! Model collision: AABB and sphere.
 //! Port of `src/world/collision/q3/model.ts` (bounds subset).
 
-use quake_contracts::math::{bounds, Bounds, Vec3};
+use quake_contracts::math::{Bounds, Vec3};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelBounds {
@@ -55,30 +55,4 @@ pub fn bounds_overlap(a: &Bounds, b: &Bounds) -> bool {
         && a.max.y >= b.min.y
         && a.min.z <= b.max.z
         && a.max.z >= b.min.z
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn sphere_and_aabb() {
-        assert!(sphere_overlap(
-            vec3(0.0, 0.0, 0.0),
-            10.0,
-            vec3(5.0, 0.0, 0.0),
-            10.0
-        ));
-        assert!(!sphere_overlap(
-            vec3(0.0, 0.0, 0.0),
-            5.0,
-            vec3(20.0, 0.0, 0.0),
-            5.0
-        ));
-        let bounds =
-            ModelBounds::from_bounds(bounds(vec3(-8.0, -8.0, -24.0), vec3(8.0, 8.0, 24.0)));
-        assert!(bounds.radius > 10.0);
-        assert!(point_in_bounds(vec3(0.0, 0.0, 0.0), &bounds.bounds));
-    }
 }

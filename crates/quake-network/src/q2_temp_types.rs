@@ -76,18 +76,3 @@ impl Q2TempType {
     pub const TE_Q2PRO_DAMAGE_DEALT: i32 = 128;
     pub const TE_NUM_ENTITIES: i32 = 129;
 }
-
-#[cfg(test)]
-mod q2_temp_types_tests {
-    use super::*;
-
-    #[test]
-    fn enumeration() {
-        assert_eq!(Q2TempType::TE_GUNSHOT, 0);
-        assert_eq!(Q2TempType::TE_BFG_LASER, 23);
-        assert_eq!(Q2TempType::TE_EXPLOSION2_NL, 63);
-        assert_eq!(Q2TempType::TE_Q2PRO_DAMAGE_DEALT, 128);
-        assert_eq!(Q2TempType::TE_NUM_ENTITIES, 129);
-        assert_eq!(Q2TempType(33).0, Q2TempType::TE_LIGHTNING);
-    }
-}

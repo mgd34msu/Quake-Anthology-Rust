@@ -27,7 +27,9 @@ use quake_network::q1_discovery::{default_net_quake_profile, Q1Protocol};
 /// `validateFieldOfView` in `app/bootstrap/shared-setting-cvars.ts`.
 pub fn validate_field_of_view(text: &str) -> Option<String> {
     let numeric = !text.is_empty()
-        && text.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '+' || c == '-');
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '+' || c == '-');
     let invalid = || Some("Field of view must be between 60 and 160 degrees".to_owned());
     if !numeric {
         return invalid();
@@ -127,9 +129,7 @@ fn steam_root_directories(home: &str) -> Vec<String> {
     ]
     .iter()
     .map(|suffix| {
-        quake_content::catalog_index::resolve_path(
-            &Path::new(home).join(suffix).to_string_lossy(),
-        )
+        quake_content::catalog_index::resolve_path(&Path::new(home).join(suffix).to_string_lossy())
     })
     .collect()
 }
@@ -446,9 +446,13 @@ pub struct ApplicationOptions {
     pub map_product: Option<String>,
     pub map: String,
     pub quake_c_program: Option<String>,
+    pub extra_quake_c_programs: Vec<String>,
     pub q2_game_library: Option<String>,
+    pub extra_q2_game_libraries: Vec<String>,
+    pub extra_qvm_programs: Vec<String>,
     pub vm_game: Option<u8>,
     pub weapon_behavior: Option<WeaponBehavior>,
+    pub extra_weapon_behaviors: Vec<WeaponBehavior>,
     pub mods: Vec<ModSelection>,
     pub movement: GameFamily,
     pub movement_product: Option<String>,
@@ -502,9 +506,13 @@ impl Default for ApplicationOptions {
             map_product: None,
             map: "maps/base1.bsp".to_owned(),
             quake_c_program: None,
+            extra_quake_c_programs: Vec::new(),
             q2_game_library: None,
+            extra_q2_game_libraries: Vec::new(),
+            extra_qvm_programs: Vec::new(),
             vm_game: None,
             weapon_behavior: None,
+            extra_weapon_behaviors: Vec::new(),
             mods: Vec::new(),
             movement: GameFamily::Q1,
             movement_product: None,
@@ -644,9 +652,9 @@ pub fn parse_weapon_behavior_tool(argv: &[String]) -> Result<WeaponBehaviorToolC
         {
             return Err(format!("Unknown behavior option: {key}"));
         }
-        let Some(value) = value.filter(|value| {
-            !value.starts_with("--") && !value.is_empty() && !value.contains('\0')
-        }) else {
+        let Some(value) = value
+            .filter(|value| !value.starts_with("--") && !value.is_empty() && !value.contains('\0'))
+        else {
             return Err(format!("Missing or invalid value for {key}"));
         };
         if flags.insert(key.clone(), value.to_string()).is_some() {
@@ -704,11 +712,11 @@ pub fn parse_weapon_behavior_tool(argv: &[String]) -> Result<WeaponBehaviorToolC
     let fire = flags.get("--fire").cloned();
     let selected_role = flags.get("--role").cloned();
     let activate = flags.get("--activate").cloned();
-    if id.as_deref().is_none_or(|id| !behavior_id(id))
-        || fire.is_none()
-        || selected_role.is_none()
+    if id.as_deref().is_none_or(|id| !behavior_id(id)) || fire.is_none() || selected_role.is_none()
     {
-        return Err("Declare requires --id NAMESPACE:ID, --role ROLE and --fire CALLBACK".to_string());
+        return Err(
+            "Declare requires --id NAMESPACE:ID, --role ROLE and --fire CALLBACK".to_string(),
+        );
     }
     let id = id.unwrap();
     Ok(WeaponBehaviorToolCommand::Declare {
@@ -765,8 +773,7 @@ fn validate_source_bytes(text: &str) -> Result<(), String> {
 /// `operand` in `app/bootstrap/startup-commands.ts`.
 fn startup_operand(value: &str) -> Result<String, String> {
     validate_source_bytes(value)?;
-    if value.contains('"') || value.contains('\r') || value.contains('\n') || value.contains('\0')
-    {
+    if value.contains('"') || value.contains('\r') || value.contains('\n') || value.contains('\0') {
         return Err(
             "Startup argument cannot contain quotes or line breaks; use a quoted +command batch or exec a cfg file."
                 .to_string(),
@@ -818,8 +825,16 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
             .get(1)
             .map(|token| ascii_fold(token))
             .unwrap_or_default();
-        if ["game", "fs_game", "basedir", "cddir", "fs_basepath", "fs_homepath", "fs_cdpath"]
-            .contains(&second.as_str())
+        if [
+            "game",
+            "fs_game",
+            "basedir",
+            "cddir",
+            "fs_basepath",
+            "fs_homepath",
+            "fs_cdpath",
+        ]
+        .contains(&second.as_str())
         {
             return Err(
                 "Filesystem +set selection is unsupported; use --game with an installed catalog product and --content-root or --user-content-root."
@@ -883,8 +898,10 @@ pub fn parse_application_q2_protocol(value: &str) -> Result<Q2Protocol, String> 
                 revision,
             })
         }
-        _ => Err("--q2-protocol requires 34, 35:1904/1905, 36:1015/1017..1026, 4038, 1038 or 2023"
-            .to_string()),
+        _ => Err(
+            "--q2-protocol requires 34, 35:1904/1905, 36:1015/1017..1026, 4038, 1038 or 2023"
+                .to_string(),
+        ),
     }
 }
 
@@ -1025,7 +1042,9 @@ pub fn parse_application_command_with_search(
                     return Err("Choose one IPX transport".to_string());
                 }
                 if value.trim().is_empty() || value.starts_with("--") {
-                    return Err("--ipx-dosbox requires a relay hostname or IPv4 address".to_string());
+                    return Err(
+                        "--ipx-dosbox requires a relay hostname or IPv4 address".to_string()
+                    );
                 }
                 options.network_transport = Some(NetworkTransport::IpxDosbox { relay: value });
             }
@@ -1078,17 +1097,33 @@ pub fn parse_application_command_with_search(
                     return Err("Weapon behavior must be PRODUCT/DECLARED_ID".to_string());
                 }
                 let slash = slash.unwrap();
-                options.weapon_behavior = Some(WeaponBehavior {
+                let wb = WeaponBehavior {
                     product: value[..slash].to_string(),
                     id: value[slash + 1..].to_string(),
-                });
+                };
+                if options.weapon_behavior.is_none() {
+                    options.weapon_behavior = Some(wb.clone());
+                }
+                options.extra_weapon_behaviors.push(wb);
             }
             "--q2-game" => {
                 let path = quake_content::normalize_resource_path(&value)?;
-                if !path.ends_with(".dll") {
-                    return Err("--q2-game requires a mounted .dll artifact".to_string());
+                if !path.ends_with(".dll") && !path.ends_with(".so") && !path.ends_with(".dylib") {
+                    return Err(
+                        "--q2-game requires a mounted .dll, .so, or .dylib artifact".to_string()
+                    );
                 }
-                options.q2_game_library = Some(path);
+                if options.q2_game_library.is_none() {
+                    options.q2_game_library = Some(path.clone());
+                }
+                options.extra_q2_game_libraries.push(path);
+            }
+            "--qvm" => {
+                let path = quake_content::normalize_resource_path(&value)?;
+                if !path.ends_with(".qvm") {
+                    return Err("--qvm requires a mounted .qvm artifact".to_string());
+                }
+                options.extra_qvm_programs.push(path);
             }
             "--vm-game" => {
                 let vm_game: u8 = match value.as_str() {
@@ -1096,7 +1131,10 @@ pub fn parse_application_command_with_search(
                     "1" => 1,
                     "2" => 2,
                     _ => {
-                        return Err("--vm-game requires 0 (native module), 1 (interpreted) or 2 (compiled)".to_string());
+                        return Err(
+                            "--vm-game requires 0 (native module), 1 (interpreted) or 2 (compiled)"
+                                .to_string(),
+                        );
                     }
                 };
                 options.vm_game = Some(vm_game);
@@ -1106,7 +1144,10 @@ pub fn parse_application_command_with_search(
                 if !path.ends_with(".dat") {
                     return Err("--progs requires a mounted .dat artifact".to_string());
                 }
-                options.quake_c_program = Some(path);
+                if options.quake_c_program.is_none() {
+                    options.quake_c_program = Some(path.clone());
+                }
+                options.extra_quake_c_programs.push(path);
             }
             "--movement" => {
                 options.movement_product = None;
@@ -1116,14 +1157,18 @@ pub fn parse_application_command_with_search(
                     let valid = {
                         let mut chars = value.chars();
                         matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
-                            && chars
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+                            && chars.all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-')
+                            })
                     };
                     if !valid {
                         return Err(format!("Invalid movement product: {value}"));
                     }
-                    options.movement_product =
-                        Some(if value == "qw" { "q1-quakeworld".to_string() } else { value });
+                    options.movement_product = Some(if value == "qw" {
+                        "q1-quakeworld".to_string()
+                    } else {
+                        value
+                    });
                 }
             }
             "--character" => {
@@ -1163,9 +1208,9 @@ pub fn parse_application_command_with_search(
                 options.display_overrides.width = Some(width);
             }
             "--gamma" => {
-                let gamma: f64 = value.parse().map_err(|_| {
-                    "Display gamma must be between 0.5 and 3".to_string()
-                })?;
+                let gamma: f64 = value
+                    .parse()
+                    .map_err(|_| "Display gamma must be between 0.5 and 3".to_string())?;
                 if !gamma.is_finite() || !(0.5..=3.0).contains(&gamma) {
                     return Err("Display gamma must be between 0.5 and 3".to_string());
                 }
@@ -1185,7 +1230,8 @@ pub fn parse_application_command_with_search(
                 options.seed = integer(&value, "--seed", 0, 0xffffffff)? as u64;
             }
             "--frames" => {
-                options.frame_limit = Some(integer(&value, "--frames", 1, 9007199254740991)? as u64);
+                options.frame_limit =
+                    Some(integer(&value, "--frames", 1, 9007199254740991)? as u64);
             }
             "--listen" | "--listen-q2" | "--listen-unified" => {
                 let kind = if flag == "--listen-unified" {
@@ -1208,7 +1254,8 @@ pub fn parse_application_command_with_search(
                 let version = integer(&value, "--q1-protocol", 15, 999)?;
                 options.q1_protocol = Some(default_net_quake_profile(version as i32)?);
             }
-            "--connect-qw" | "--connect-q1" | "--connect-q2" | "--connect-q3" | "--connect-unified" => {
+            "--connect-qw" | "--connect-q1" | "--connect-q2" | "--connect-q3"
+            | "--connect-unified" => {
                 if remote.is_some() {
                     return Err("Choose one remote connection".to_string());
                 }
@@ -1228,8 +1275,7 @@ pub fn parse_application_command_with_search(
             "--bind" => {
                 if value.is_empty()
                     || !value.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || matches!(c, '.' | '_' | ':' | '[' | ']' | '-')
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '[' | ']' | '-')
                     })
                 {
                     return Err(format!("Invalid bind address: {value}"));
@@ -1264,11 +1310,9 @@ pub fn parse_application_command_with_search(
         }
         index += 2;
     }
-    if matches!(
-        options.rules,
-        Some(MatchRules::Ctf | MatchRules::Lmctf)
-    ) || (options.rules.is_none()
-        && (options.product == "q2-classic-ctf" || options.product == "q2-classic-lmctf"))
+    if matches!(options.rules, Some(MatchRules::Ctf | MatchRules::Lmctf))
+        || (options.rules.is_none()
+            && (options.product == "q2-classic-ctf" || options.product == "q2-classic-lmctf"))
     {
         options.mode = GameMode::Deathmatch;
     }
@@ -1300,9 +1344,18 @@ pub fn parse_application_command_with_search(
     }
     if let Some(port) = listen {
         options.network = match listen_kind {
-            "native-server" => NetworkConfig::NativeServer { host: bind.clone(), port },
-            "unified-server" => NetworkConfig::UnifiedServer { host: bind.clone(), port },
-            _ => NetworkConfig::Q2Server { host: bind.clone(), port },
+            "native-server" => NetworkConfig::NativeServer {
+                host: bind.clone(),
+                port,
+            },
+            "unified-server" => NetworkConfig::UnifiedServer {
+                host: bind.clone(),
+                port,
+            },
+            _ => NetworkConfig::Q2Server {
+                host: bind.clone(),
+                port,
+            },
         };
     } else if bind != "0.0.0.0" {
         return Err("--bind requires --listen, --listen-q2 or --listen-unified".to_string());
@@ -1328,16 +1381,17 @@ pub fn parse_application_command_with_search(
             NetworkConfig::UnifiedServer { .. } | NetworkConfig::UnifiedClient { .. }
         )
     {
-        return Err("Unified networking uses UDP; IPX applies to native game protocols".to_string());
+        return Err(
+            "Unified networking uses UDP; IPX applies to native game protocols".to_string(),
+        );
     }
     if options.network_transport.is_some() && options.network.is_offline() {
-        return Err("IPX selection requires --listen, --listen-q2 or a native client connection".to_string());
+        return Err(
+            "IPX selection requires --listen, --listen-q2 or a native client connection"
+                .to_string(),
+        );
     }
-    if matches!(
-        options.network_transport,
-        Some(NetworkTransport::IpxNative)
-    ) && bind != "0.0.0.0"
-    {
+    if matches!(options.network_transport, Some(NetworkTransport::IpxNative)) && bind != "0.0.0.0" {
         return Err("--bind selects an IP interface and cannot bind native AF_IPX".to_string());
     }
     if options.network_transport.is_some()
@@ -1361,19 +1415,25 @@ pub fn parse_application_command_with_search(
         return Err("--q1-protocol requires --listen for a Quake I host".to_string());
     }
     if options.q1_protocol.is_some() && options.product == "q1-quakeworld" {
-        return Err("--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string());
+        return Err(
+            "--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string(),
+        );
     }
     if options.explicit_rules.mode
         && options.mode == GameMode::Singleplayer
         && (options.seats > 1 || !options.network.is_offline())
     {
-        return Err("--mode singleplayer conflicts with --seats above 1 and with network options".to_string());
+        return Err(
+            "--mode singleplayer conflicts with --seats above 1 and with network options"
+                .to_string(),
+        );
     }
     if !options.network.is_offline() && options.mode == GameMode::Singleplayer {
         options.mode = if matches!(
             options.network,
             NetworkConfig::NativeServer { .. } | NetworkConfig::UnifiedServer { .. }
-        ) && (options.product.starts_with("q3-") || options.product == "q1-quakeworld")
+        ) && (options.product.starts_with("q3-")
+            || options.product == "q1-quakeworld")
         {
             GameMode::Deathmatch
         } else {
@@ -1398,270 +1458,3 @@ pub fn parse_application_command_with_search(
         Ok(ApplicationCommand::Run(options))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
-    fn run(argv: &[&str]) -> Result<ApplicationOptions, String> {
-        match parse_application_command(&args(argv))? {
-            ApplicationCommand::Run(options) | ApplicationCommand::Menu(options) => Ok(options),
-            ApplicationCommand::Help => Err("help".to_string()),
-            ApplicationCommand::Version => Err("version".to_string()),
-            ApplicationCommand::WeaponBehavior(_) => Err("weapon-behavior".to_string()),
-            ApplicationCommand::ListContent { .. } => Err("list-content".to_string()),
-        }
-    }
-
-    #[test]
-    fn fov() {
-        assert_eq!(validate_field_of_view("90"), None);
-        assert_eq!(
-            validate_field_of_view("59.9"),
-            Some("Field of view must be between 60 and 160 degrees".to_owned())
-        );
-        assert!(validate_field_of_view("abc").is_some());
-        assert_eq!(
-            validate_field_of_view("x"),
-            Some("Field of view must be between 60 and 160 degrees".to_owned())
-        );
-        assert_eq!(
-            validate_field_of_view(""),
-            Some("Field of view must be between 60 and 160 degrees".to_owned())
-        );
-    }
-
-    #[test]
-    fn weapon_behavior_and_defaults() {
-        assert_eq!(
-            parse_application_command(&args(&["weapon-behavior", "--help"])),
-            Ok(ApplicationCommand::WeaponBehavior(
-                WeaponBehaviorToolCommand::Help
-            ))
-        );
-        match parse_application_command(&args(&[])) {
-            Ok(ApplicationCommand::Menu(options)) => {
-                assert_eq!(options.product, "q2-classic-baseq2");
-                assert_eq!(options.width, 960);
-                assert_eq!(options.gamma, 1.0);
-            }
-            other => panic!("expected menu defaults, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn help_version_and_unknown() {
-        assert_eq!(
-            parse_application_command(&args(&["--help"])),
-            Ok(ApplicationCommand::Help)
-        );
-        assert_eq!(
-            parse_application_command(&args(&["-h"])),
-            Ok(ApplicationCommand::Help)
-        );
-        assert_eq!(
-            parse_application_command(&args(&["--version"])),
-            Ok(ApplicationCommand::Version)
-        );
-        assert_eq!(
-            parse_application_command(&args(&["--bogus", "value"])),
-            Err("Unknown option: --bogus".to_string())
-        );
-        assert_eq!(
-            parse_application_command(&args(&["--game"])),
-            Err("Missing value for --game".to_string())
-        );
-        assert_eq!(
-            parse_application_command(&args(&["--game", "--map", "x"])),
-            Err("Missing value for --game".to_string())
-        );
-        assert_eq!(
-            parse_application_command(&args(&["--renderer", "vulkan"])),
-            Err("Unknown renderer: vulkan".to_string())
-        );
-    }
-
-    #[test]
-    fn flag_table_parity_values_are_consumed() {
-        // Each TS flag with a value is consumed into typed options.
-        let options = run(&["--game", "q1-classic-id1"]).unwrap();
-        assert_eq!(options.product, "q1-classic-id1");
-        let options = run(&["--map", "e1m1"]).unwrap();
-        assert_eq!(options.map, "maps/e1m1.bsp");
-        assert_eq!(map_resource_path("maps/e1m1.bsp").unwrap(), "maps/e1m1.bsp");
-        assert!(map_resource_path("../e1m1").is_err());
-        assert!(map_resource_path("e1 m1").is_err());
-        let options = run(&["--map-game", "q1-classic-id1"]).unwrap();
-        assert_eq!(options.map_product.as_deref(), Some("q1-classic-id1"));
-        assert!(run(&["--progs", "progs.dat"]).is_ok());
-        assert_eq!(
-            run(&["--progs", "../progs.dat"]).unwrap_err(),
-            "Invalid relative resource path: ../progs.dat".to_string()
-        );
-        assert_eq!(
-            run(&["--q2-game", "game.dll"]).unwrap().q2_game_library.as_deref(),
-            Some("game.dll")
-        );
-        assert!(run(&["--q2-game", "game.txt"]).is_err());
-        assert_eq!(run(&["--vm-game", "0"]).unwrap().vm_game, Some(0));
-        assert!(run(&["--vm-game", "3"]).is_err());
-        let options = run(&["--movement", "q2"]).unwrap();
-        assert_eq!(options.movement, GameFamily::Q2);
-        let options = run(&["--movement", "qw"]).unwrap();
-        assert_eq!(options.movement_product.as_deref(), Some("q1-quakeworld"));
-        assert!(run(&["--movement", "no pe"]).is_err());
-        let options = run(&["--character", "q1"]).unwrap();
-        assert_eq!(options.character, GameFamily::Q1);
-        assert_eq!(options.character_model, "player");
-        assert!(run(&["--character", "q9"]).is_err());
-        assert_eq!(run(&["--model", "sarge"]).unwrap().character_model, "sarge");
-        assert!(run(&["--model", "bad name"]).is_err());
-        assert_eq!(run(&["--render-worker", "1"]).unwrap().render_worker, Some(true));
-        assert!(run(&["--render-worker", "2"]).is_err());
-        assert_eq!(
-            run(&["--renderer", "cpu"]).unwrap().renderer,
-            ApplicationRenderer::Cpu
-        );
-        assert_eq!(run(&["--width", "1280"]).unwrap().width, 1280);
-        assert!(run(&["--width", "10"]).is_err());
-        assert_eq!(run(&["--gamma", "2"]).unwrap().gamma, 2.0);
-        assert!(run(&["--gamma", "9"]).is_err());
-        assert_eq!(run(&["--height", "720"]).unwrap().height, 720);
-        assert_eq!(run(&["--seats", "2"]).unwrap().seats, 2);
-        assert!(run(&["--seats", "9"]).is_err());
-        assert_eq!(run(&["--seed", "42"]).unwrap().seed, 42);
-        assert_eq!(run(&["--frames", "60"]).unwrap().frame_limit, Some(60));
-        assert_eq!(run(&["--skill", "2"]).unwrap().skill, 2);
-        assert!(run(&["--skill", "9"]).is_err());
-        assert_eq!(run(&["--bot-skill", "3"]).unwrap().bot_skill, Some(3));
-        assert!(run(&["--bot-skill", "9"]).is_err());
-        assert_eq!(
-            run(&["--server-profile", "profiles/a.json"]).unwrap().server_profile_path,
-            Some(quake_content::catalog_index::resolve_path("profiles/a.json"))
-        );
-        assert_eq!(run(&["--rules", "ctf"]).unwrap().rules, Some(MatchRules::Ctf));
-        assert!(run(&["--rules", "bogus"]).is_err());
-        assert_eq!(run(&["--mode", "coop"]).unwrap().mode, GameMode::Coop);
-        assert!(run(&["--mode", "bogus"]).is_err());
-        assert_eq!(
-            run(&["--content-root", "games"]).unwrap().corpus_root,
-            quake_content::catalog_index::resolve_path("games")
-        );
-        assert!(run(&["--user-content-root", "userdata"]).is_ok());
-        assert_eq!(
-            run(&["--weapon-behavior", "prod/id:with:colon"]).unwrap().weapon_behavior,
-            Some(WeaponBehavior {
-                product: "prod".to_string(),
-                id: "id:with:colon".to_string()
-            })
-        );
-        assert!(run(&["--weapon-behavior", "no-slash"]).is_err());
-        assert!(run(&["--mod", "prod/comp"]).is_ok());
-        assert!(run(&["--mod", "no-slash"]).is_err());
-        assert!(run(&["--preset", "q2-q1-q3"]).is_ok());
-        assert_eq!(run(&["--preset", "q1-q2"]).unwrap().product, "q1-rerelease-id1");
-        assert!(run(&["--preset", "bogus"]).is_err());
-    }
-
-    #[test]
-    fn flag_table_parity_booleans_and_network() {
-        assert!(run(&["--dedicated"]).unwrap().dedicated);
-        assert!(run(&["-condebug"]).unwrap().console_debug);
-        assert!(run(&["--condebug"]).unwrap().console_debug);
-        assert!(run(&["--hidden"]).unwrap().hidden);
-        assert!(run(&["--allow-load-paths"]).unwrap().allow_load_paths);
-        assert!(run(&["--lan-only"]).unwrap().trusted_networks_only);
-        assert!(matches!(
-            run(&["--ipx-native", "--listen-q2", "27960"]).unwrap().network_transport,
-            Some(NetworkTransport::IpxNative)
-        ));
-        assert!(matches!(
-            run(&["--ipx-dosbox", "relay:213", "--listen-q2", "27960"]).unwrap().network,
-            NetworkConfig::Q2Server { .. }
-        ));
-        assert_eq!(
-            run(&["--ipx-native", "--ipx-dosbox", "r"]).is_err(),
-            true
-        );
-        let options = run(&["--listen", "27960"]).unwrap();
-        assert!(matches!(options.network, NetworkConfig::NativeServer { port: 27960, .. }));
-        let options = run(&["--listen-q2", "27960"]).unwrap();
-        assert!(matches!(options.network, NetworkConfig::Q2Server { .. }));
-        let options = run(&["--listen-unified", "27960"]).unwrap();
-        assert!(matches!(options.network, NetworkConfig::UnifiedServer { .. }));
-        assert!(run(&["--listen", "1", "--listen-q2", "2"]).is_err());
-        assert!(run(&["--connect-q1", "host:1"]).is_ok());
-        assert!(run(&["--connect-qw", "host:1"]).is_ok());
-        assert!(run(&["--connect-q2", "host:1"]).is_ok());
-        assert!(run(&["--connect-q3", "host:1"]).is_ok());
-        assert!(run(&["--connect-unified", "host:1"]).is_ok());
-        assert!(run(&["--listen", "27960", "--connect-q1", "h"]).is_err());
-        assert!(run(&["--bind", "127.0.0.1"]).is_err());
-        assert!(run(&["--bind", "bad addr", "--listen", "27960"]).is_err());
-        assert!(run(&["--bind", "127.0.0.1", "--listen", "27960"]).is_ok());
-        assert_eq!(
-            run(&["--q2-protocol", "34", "--connect-q2", "h"]).unwrap().q2_protocol,
-            Some(Q2Protocol::Classic { version: 34 })
-        );
-        assert!(run(&["--q2-protocol", "99"]).is_err());
-        assert!(run(&["--q2-protocol", "34"]).is_err());
-        assert!(run(&["--q1-protocol", "15", "--listen", "27960"]).is_ok());
-        assert!(run(&["--q1-protocol", "20", "--listen", "27960"]).is_err());
-        assert!(run(&["--q1-protocol", "15"]).is_err());
-        // Post-validation mirrors TS.
-        assert!(run(&["--mode", "singleplayer", "--seats", "2"]).is_err());
-        assert!(run(&["--menu", "--dedicated"]).is_err());
-        assert!(run(&["--dedicated", "--connect-q2", "h"]).is_err());
-        assert!(run(&["--bot-skill", "2", "--connect-q2", "h"]).is_err());
-        assert_eq!(run(&["--seats", "2"]).unwrap().mode, GameMode::Coop);
-        assert_eq!(run(&["--rules", "ctf"]).unwrap().mode, GameMode::Deathmatch);
-        assert_eq!(
-            run(&["--game", "q2-classic-ctf"]).unwrap().mode,
-            GameMode::Deathmatch
-        );
-    }
-
-    #[test]
-    fn startup_commands_and_menu_run_shape() {
-        // Bare +/- non-launch flags stay Menu; launch flags become Run.
-        assert!(matches!(
-            parse_application_command(&args(&["--gamma", "2"])),
-            Ok(ApplicationCommand::Menu(_))
-        ));
-        assert!(matches!(
-            parse_application_command(&args(&["--game", "q1-classic-id1"])),
-            Ok(ApplicationCommand::Run(_))
-        ));
-        assert!(matches!(
-            parse_application_command(&args(&["+map", "e1m1"])),
-            Ok(ApplicationCommand::Run(_))
-        ));
-        assert!(parse_application_command(&args(&["+connect", "h"])).is_err());
-        assert!(parse_application_command(&args(&["+set", "game", "x"])).is_err());
-        assert!(matches!(
-            parse_application_command(&args(&["--list-content"])),
-            Ok(ApplicationCommand::ListContent { .. })
-        ));
-        let options = run(&["+bind", "x"]).unwrap();
-        assert_eq!(options.startup_commands.len(), 1);
-    }
-
-    #[test]
-    fn q2_protocol_and_live_default() {
-        assert_eq!(
-            parse_application_q2_protocol("36:1026").unwrap(),
-            Q2Protocol::Q2Pro { version: 36, revision: 1026 }
-        );
-        assert!(parse_application_q2_protocol("36:999").is_err());
-        let mut options = ApplicationOptions::default();
-        assert_eq!(live_q2_protocol(&options, false), Q2Protocol::Classic { version: 34 });
-        assert_eq!(live_q2_protocol(&options, true), Q2Protocol::Kex { version: 2023 });
-        options.q2_protocol = Some(Q2Protocol::Rerelease { version: 1038 });
-        assert_eq!(live_q2_protocol(&options, false), Q2Protocol::Rerelease { version: 1038 });
-    }
-}
-

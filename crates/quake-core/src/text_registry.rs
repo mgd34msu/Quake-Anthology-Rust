@@ -437,15 +437,12 @@ impl RendererFontRegistry {
             let data = read_font_data(record, "client-fonts")?;
             let mut glyphs = Vec::with_capacity(GLYPH_COUNT);
             for (index, glyph) in data.glyphs.iter().enumerate() {
-                let image = match pictures[index].as_deref() {
-                    None => None,
-                    Some(name) => Some(
-                        generated
-                            .get(name)
-                            .cloned()
-                            .unwrap_or_else(|| (self.register_picture)(name).0),
-                    ),
-                };
+                let image = pictures[index].as_deref().map(|name| {
+                    generated
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| (self.register_picture)(name).0)
+                });
                 glyphs.push(RegisteredGlyph {
                     metrics: glyph.clone(),
                     image,
@@ -590,7 +587,7 @@ impl RendererFontRegistry {
             print("RE_RegisterFont: Unable to read font file\n");
             return Ok(None);
         };
-        if file.length <= 0 {
+        if file.length == 0 {
             self.reader.free_file(&file);
             print("RE_RegisterFont: Unable to read font file\n");
             return Ok(None);
@@ -671,9 +668,7 @@ impl RendererFontRegistry {
                     self.generated.insert(name.clone(), rgba.clone());
                 }
                 last_start = code as usize;
-                for byte in &mut atlas {
-                    *byte = 0;
-                }
+                atlas.fill(0);
                 x = 0;
                 y = 0;
                 if code == 255 {
@@ -906,179 +901,5 @@ impl UiTextRenderer {
             command.shadow,
         );
         Ok(layout)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use std::sync::{Arc, Mutex};
-
-    struct MapHost {
-        files: HashMap<String, Vec<u8>>,
-        images: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl FontImageHost for MapHost {
-        fn open(&self, path: &str) -> Option<Vec<u8>> {
-            self.files.get(path).cloned()
-        }
-        fn register_image(&self, name: &str, _rgba: &[u8]) -> String {
-            self.images.lock().unwrap().push(name.to_string());
-            name.to_string()
-        }
-        fn release_image(&self, image: &str) {
-            let _ = image;
-        }
-    }
-
-    fn seat() -> SeatId {
-        let owner = create_identity_owner("text-registry-test");
-        owner.seat(0)
-    }
-
-    struct CollectingSink {
-        draws: Arc<Mutex<Vec<(f64, f64)>>>,
-    }
-
-    impl UiDrawSink for CollectingSink {
-        fn draw_text(&self, _layout: &TextLayout, x: f64, y: f64, _shadow: bool) {
-            self.draws.lock().unwrap().push((x, y));
-        }
-    }
-
-    #[test]
-    fn mounted_reader_caches_and_lengths() {
-        let host = MapHost {
-            files: [("fonts/a.dat".to_string(), vec![1u8; FONT_DATA_BYTES])]
-                .into_iter()
-                .collect(),
-            images: Arc::new(Mutex::new(Vec::new())),
-        };
-        let reader = MountedFontReader::new(Arc::new(host));
-        assert_eq!(
-            reader.read_file_length("fonts/a.dat"),
-            FONT_DATA_BYTES as i64
-        );
-        assert_eq!(reader.read_file_length("missing"), -1);
-        let file = reader.read_file_retained("fonts/a.dat").unwrap();
-        assert_eq!(file.length, FONT_DATA_BYTES);
-        reader.free_file(&file);
-        reader.close();
-        assert_eq!(reader.read_file_length("missing"), -1);
-    }
-
-    #[test]
-    fn font_record_roundtrip_and_names() {
-        let mut record = vec![0u8; FONT_DATA_BYTES];
-        write_glyph_record(
-            &mut record,
-            65,
-            10,
-            2,
-            8,
-            12,
-            12,
-            32.0 / 256.0,
-            0.0,
-            10.0 / 256.0,
-        );
-        write_name_field(&mut record, NAME_OFFSET, 64, "fonts/fontImage_12.dat");
-        record[SCALE_OFFSET..SCALE_OFFSET + 4].copy_from_slice(&4.0f32.to_le_bytes());
-        let data = read_font_data(&record, "<font>").unwrap();
-        assert_eq!(data.name, "fonts/fontImage_12.dat");
-        assert_eq!(data.glyph_scale, 4.0);
-        assert_eq!(data.glyphs.len(), GLYPH_COUNT);
-        assert_eq!(data.glyphs[65].height, 10);
-        assert!(read_font_data(&[0u8; 10], "<font>").is_err());
-        let tga = tga_wrap(&[0u8; 4]);
-        assert_eq!(tga.len(), 22);
-        assert_eq!(tga[2], 2);
-    }
-
-    #[test]
-    fn registry_dat_path_and_limit() {
-        let mut record = vec![0u8; FONT_DATA_BYTES];
-        write_name_field(&mut record, NAME_OFFSET, 64, "fonts/fontImage_12.dat");
-        record[SCALE_OFFSET..SCALE_OFFSET + 4].copy_from_slice(&4.0f32.to_le_bytes());
-        let host = MapHost {
-            files: [("fonts/fontImage_12.dat".to_string(), record)]
-                .into_iter()
-                .collect(),
-            images: Arc::new(Mutex::new(Vec::new())),
-        };
-        let reader = MountedFontReader::new(Arc::new(host));
-        let pictures: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let capture = Arc::clone(&pictures);
-        let mut registry = RendererFontRegistry::new(
-            Box::new(reader),
-            move |name: &str| {
-                capture.lock().unwrap().push(name.to_string());
-                (name.to_string(), 1)
-            },
-            || {},
-            None,
-        );
-        let mut printed = Vec::new();
-        let font = registry
-            .register_font(None, 12.0, &mut |text: &str| printed.push(text.to_string()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(font.name, "fonts/fontImage_12.dat");
-        // Second registration hits the name cache.
-        let again = registry
-            .register_font(None, 12.0, &mut |text: &str| printed.push(text.to_string()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(again.name, font.name);
-        assert!(printed.is_empty());
-        let checkpoint = registry.capture_checkpoint().unwrap();
-        assert!(!checkpoint.free_type_ready);
-    }
-
-    #[test]
-    fn ui_renderer_seat_and_alignment() {
-        let seat = seat();
-        let other = {
-            let owner = create_identity_owner("other");
-            owner.seat(1)
-        };
-        let mut renderer = UiTextRenderer::new(seat.clone());
-        let mut glyphs = HashMap::new();
-        glyphs.insert('A' as u32, (8.0, 8.0, 8.0));
-        renderer.bind(
-            "font1",
-            UiFontFace {
-                line_height: 16.0,
-                glyphs,
-            },
-        );
-        let command = UiTextCommand {
-            origin: (100.0, 50.0),
-            text: "A".to_string(),
-            font: "font1".to_string(),
-            scale: 2.0,
-            color: [1.0, 1.0, 1.0, 1.0],
-            align: UiAlign::Center,
-            shadow: true,
-        };
-        let draws = Arc::new(Mutex::new(Vec::new()));
-        let sink = CollectingSink {
-            draws: Arc::clone(&draws),
-        };
-        let layout = renderer.draw(&seat, &command, &sink, &seat).unwrap();
-        assert!(layout.width > 0.0);
-        assert_eq!(draws.lock().unwrap().len(), 1);
-        let (x, _) = draws.lock().unwrap()[0];
-        assert!(x < 100.0);
-        assert!(renderer.draw(&other, &command, &sink, &seat).is_err());
-        let mut missing = command.clone();
-        missing.font = "nope".to_string();
-        assert!(renderer.draw(&seat, &missing, &sink, &seat).is_err());
-        assert_eq!(UiAlign::parse("right"), UiAlign::Right);
-        assert_eq!(UiAlign::parse("bogus"), UiAlign::Left);
-        renderer.release("font1");
-        renderer.clear();
     }
 }

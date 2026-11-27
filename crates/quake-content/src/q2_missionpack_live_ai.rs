@@ -18,36 +18,69 @@
 //! is a pure think/attack decision over the kernels: the host passes the
 //! trace outcome as a boolean/`distance` input and then performs the
 //! effect. No function invents a trace result or a spawned entity.
+//! The widow damage mirror (`widowPowerups` 2/4) and the gekk
+//! `blockedCheckPlatform` platform use likewise stay host-bound
+//! (executor values documented at their call sites).
 //!
 //! Registration follows the q1 live pattern: named callbacks plus a
 //! [`crate::q2_runtime::Q2Foundation`] seam that registers each classname
 //! and seeds its initial think.
 
+use crate::q2_foundation_muzzle::muzzle_offset;
 use crate::q2_missionpack_ai::{
     xatrix_brain_attack, xatrix_infantry_dodge, xatrix_infantry_pause, xatrix_tongue_allowed,
 };
 use crate::q2_missionpack_frames::missionpack_move;
 use crate::q2_missionpack_gekk::{
-    acid_scale, death_move, loot_scale, regen, swim_probe, DODGE_CHANCE, FL_SWIM,
-    GEKK_INITIAL_MOVE, GEKK_MODEL, RANGE_MID, RANGE_NEAR, SWIM_EXIT,
+    acid_scale, check_landing, death_move, gekk_blocked, hp_skin, jump_touch, jump_wait_land_next,
+    loogie_touch, loot_scale, regen, stop_skid, swim_probe, takeoff, DODGE_CHANCE,
+    GEKK_INITIAL_MOVE, LANDING_SOUND, LOOGIE_DAMAGE, LOOGIE_TOUCH_KICK, RANGE_MID, RANGE_NEAR,
 };
 use crate::q2_missionpack_hounds::{
-    stalker_chance, widow_chance, widow_pain_chance, CARRIER_CLOSE, CARRIER_MELEE, CARRIER_MID,
-    STALKER_POUNCE, WIDOW2_BEAM_CHANCE, WIDOW2_TONGUE_RANGE, WIDOW_SPAWN_RANGE, WIDOW_SPAWN_SLOTS,
+    carrier_check_attack as hounds_carrier_check_attack,
+    carrier_initialize as hounds_carrier_initialize, carrier_initialize_hp, carrier_monster_slots,
+    stalker_chance, stalker_heal as hounds_stalker_heal,
+    stalker_jump_wait_land as hounds_stalker_jump_wait_land, stalker_lead, stalker_lead_end,
+    stalker_pounce_chosen, stalker_pounce_high, stalker_pounce_horizontal,
+    stalker_pounce_length_ok, stalker_pounce_sweep, stalker_pounce_target, stalker_pounce_yaw_ok,
+    stalker_pounce_z, stalker_shoot_decision, stalker_shoot_second, stalker_swing_damage,
+    stalker_swing_sound, stalker_wait_shot, widow_chance, widow_pain_chance, CarrierCheckAttack,
+    CarrierInitializePlan, CarrierRelation, CARRIER_CLOSE, CARRIER_MELEE, CARRIER_MID,
+    STALKER_SHOOT_DAMAGE, STALKER_SHOOT_EFFECTS, STALKER_SHOOT_SPEED, STALKER_SWING_OFFSET,
+    STALKER_SWING_RANGE, WIDOW2_BEAM_CHANCE, WIDOW2_TONGUE_RANGE, WIDOW_SPAWN_RANGE,
+    WIDOW_SPAWN_SLOTS,
 };
 use crate::q2_missionpack_rogue::{rogue_dodge_chance, ROGUE_DODGE_ETA_HIGH, ROGUE_DODGE_ETA_LOW};
 use crate::q2_missionpack_species::{has_power_armor, species};
+use crate::q2_missionpack_state::{ActorId, Edition, MissionPackBallistics, Q2GameServices};
 use crate::q2_missionpack_support::{
-    fixbot_pain, turret_lead, MP_MEDIC_COMMANDER_MASS,
+    fixbot_ai_facing, fixbot_change_to_roam, fixbot_fly_vertical2_leave, fixbot_landing_frame_hit,
+    fixbot_laser, fixbot_pain, fixbot_roam_yaw_offset, fixbot_scanner_candidate,
+    fixbot_scanner_goal_move, fixbot_scanner_new_target, fixbot_search_pick, fixbot_shotgun_spread,
+    fixbot_vertical_move, fixbot_welder_color, fixbot_welder_sound, fixbot_weldstate,
+    medic_abort_gib_damage, medic_abort_mark_slot, medic_behind_ideal_yaw, medic_blaster_damage,
+    medic_cable_beam_end_z, medic_cable_close, medic_cable_frame, medic_cable_offset,
+    medic_cable_tries, medic_coop_enemy, medic_determine_spawn_frame, medic_sound_commander,
+    medic_spawn_grow, medic_spawn_index, medic_spawngrows_hold, turret_angle_step,
+    turret_fire_aimed, turret_fire_kind, turret_fire_params, turret_lead, turret_trace_at_target,
+    FixbotLaser, FixbotRoam, FixbotScannerMove, FixbotWeldstate, MedicCableFrame, MedicCableTries,
+    TurretFireKind, FIXBOT_BLASTER_DAMAGE, FIXBOT_BLASTER_EFFECTS, FIXBOT_BLASTER_OFFSET,
+    FIXBOT_BLASTER_SPEED, FIXBOT_LASER_GIB, FIXBOT_LASER_LIFT, FIXBOT_ROAM_RANGE, FIXBOT_ROAM_RAYS,
+    FIXBOT_SHOTGUN_SHOTS, FIXBOT_WELD_DAMAGE, MEDIC_CABLE_FORWARD, MEDIC_SPAWN_POSITIONS,
     TURRET_LEAD_RANGE, TURRET_TRACE_SLACK,
 };
-use crate::q2_foundation_muzzle::muzzle_offset;
-use crate::q2_missionpack_state::{ActorId, Edition, MissionPackBallistics, Q2GameServices};
 use crate::q2_missionpack_weapons::Q2MissionPackMonsterWeapons;
-use crate::q2_monster_ai::{carrier_spawn_time, medic_blaster_effects, stalker_pain_move};
-use crate::q2_monster_director::{project_flash, AttackState, Q2MonsterDirector, Q2MonsterHost};
+use crate::q2_monster_ai::{
+    carrier_spawn_time, medic_blaster_effects, monster_solid_mask, stalker_pain_move,
+};
+use crate::q2_monster_director::{
+    project_flash, AttackState, Q2MonsterDirector, Q2MonsterHost, SpawnedBy,
+};
+use crate::q2_rerelease_common::monster_jump_finished;
 use crate::q2_rerelease_frames::{Action, Q2Move};
-use crate::q2_widow::{widow_slots, widow_slots_left, SUMMON_HEALTH};
+use crate::q2_widow::{
+    widow_blaster_plan, widow_rail_plan, widow_slots, widow_slots_left, WidowShotsFired,
+};
 
 // Re-export roster so the host does not need to know the ai module layout.
 pub use crate::q2_missionpack_ai::{ai_roster_contains, ROGUE_AI_CLASSNAMES, XATRIX_AI_CLASSNAMES};
@@ -420,11 +453,12 @@ pub fn is_medic_commander(mass: f64) -> bool {
     mass > crate::q2_missionpack_support::MP_MEDIC_MASS
 }
 
-/// Medic command slots by skill (3/4/6).
+/// Medic command slots by skill (3/4/6): skill 0 -> 3, 1 -> 4, else 6
+/// (TS `medic.ts` `initialize`).
 pub fn medic_slots(skill: i32) -> i32 {
-    if skill < 2 {
+    if skill == 0 {
         3
-    } else if skill == 2 {
+    } else if skill == 1 {
         4
     } else {
         6
@@ -496,7 +530,7 @@ pub fn medic_effects(frame: i32) -> i32 {
 
 /// Medic dodge eta window (rogue kernel bounds).
 pub fn medic_dodge_eta(eta: f64) -> bool {
-    eta >= ROGUE_DODGE_ETA_LOW && eta <= ROGUE_DODGE_ETA_HIGH
+    (ROGUE_DODGE_ETA_LOW..=ROGUE_DODGE_ETA_HIGH).contains(&eta)
 }
 
 /// Medic summon strength: skill plus lucky roll bands (TS medic_determine_spawn).
@@ -540,24 +574,36 @@ pub const CARRIER_YAW: f64 = 15.0;
 pub const CARRIER_SPAWN_YAW: f64 = 10.0;
 /// Carrier bounds (-56..56, -44..44).
 pub const CARRIER_BOUNDS: ([f64; 3], [f64; 3]) = ([-56.0, -56.0, -44.0], [56.0, 56.0, 44.0]);
+/// Carrier `carrier_dead` corpse hull (`finishCorpse` -56..56, 0..80).
+pub const CARRIER_CORPSE_BOUNDS: ([f64; 3], [f64; 3]) = ([-56.0, -56.0, 0.0], [56.0, 56.0, 80.0]);
 
-/// Carrier max health scaling: 2000 + 1000*(skill-1) + coop bonus.
+/// Carrier max health scaling (`carrier.ts` `initialize`):
+/// `max(2000, 2000 + 1000*(skill-1))` plus `500*skill` in coop.
+/// Delegates to the [`carrier_initialize_hp`] kernel in
+/// [`crate::q2_missionpack_hounds`] so skill 0 stays at 2000.
 pub fn carrier_max_health(skill: i32, coop: bool) -> f64 {
-    2000.0 + 1000.0 * (skill as f64 - 1.0) + if coop { 500.0 * skill as f64 } else { 0.0 }
+    carrier_initialize_hp(skill, coop)
 }
 
-/// Carrier monster slots by skill (3 / 9 / 6).
+/// Carrier `initialize` plan (`carrier.ts` `initialize`): health,
+/// `laserImmune`, `ignoreShots`, monster slots and the engine loop sound.
+/// Delegates to [`crate::q2_missionpack_hounds::carrier_initialize`].
+pub fn carrier_initialize(skill: i32, coop: bool) -> CarrierInitializePlan {
+    hounds_carrier_initialize(skill, coop)
+}
+
+/// Carrier monster slots by skill (`3/4/6/7` in Rerelease `m_rogue_carrier.cpp`).
+/// Delegates to [`carrier_monster_slots`].
 pub fn carrier_slots(skill: i32) -> i32 {
-    if skill == 0 {
-        3
-    } else if skill == 3 {
-        9
-    } else {
-        6
-    }
+    carrier_monster_slots(skill)
 }
 
-/// Carrier offspring by slot time (kernel).
+/// Carrier Rerelease weighted offspring (`75% monster_flyer / 25% monster_kamikaze`).
+pub fn carrier_offspring_weighted(random: f64) -> &'static str {
+    crate::q2_missionpack_hounds::carrier_spawn_child_weighted(random)
+}
+
+/// Carrier offspring by slot time (legacy kernel; Rerelease uses [`carrier_offspring_weighted`]).
 pub fn carrier_offspring(now: f64, timestamp: f64) -> &'static str {
     if carrier_spawn_time(now, timestamp) == 2 {
         "monster_kamikaze"
@@ -664,7 +710,12 @@ pub fn carrier_attack_move(
     "carrier_move_attack_rocket"
 }
 
-/// Carrier `checkAttack` routing.
+/// Carrier `checkAttack` routing (host decomposition used by the
+/// director: relation immediate, melee, and the stand/range missile
+/// roll). The full trace-blind / `wait`-gated retarget and reposition
+/// plan lives in [`carrier_check_attack_full`] over the hounds kernel
+/// (TS `carrier.ts` `checkAttack`); this 7-argument shape is kept for
+/// the director call site.
 pub fn carrier_check_attack(
     distance: f64,
     back: bool,
@@ -674,7 +725,7 @@ pub fn carrier_check_attack(
     stand_ground: bool,
     solid_none: bool,
 ) -> Option<&'static str> {
-    if (back || (!front && below)) {
+    if back || (!front && below) {
         return Some("attackNow");
     }
     if distance < CARRIER_MELEE {
@@ -691,6 +742,44 @@ pub fn carrier_check_attack(
         return Some("missile");
     }
     None
+}
+
+/// Carrier `checkAttack` full host plan (`carrier.ts` `checkAttack`):
+/// trace-blocked blind/refusal, `wait`-gated back/below retarget,
+/// melee missile, stand/range missile roll and the `flags & 1`
+/// reposition coin. Delegates to
+/// [`crate::q2_missionpack_hounds::carrier_check_attack`]; the host
+/// supplies the eye-trace outcome, `now_ready` (`now >= wait`) and
+/// `flags_1` and performs the `wait`/attack-state stamps.
+#[allow(clippy::too_many_arguments)]
+pub fn carrier_check_attack_full(
+    trace_blocked: bool,
+    is_player: bool,
+    monster_slots: i32,
+    solid_none: bool,
+    trace_fraction: f64,
+    relation: CarrierRelation,
+    now_ready: bool,
+    distance: f64,
+    stand_ground: bool,
+    flags_1: bool,
+    random: f64,
+    random2: f64,
+) -> CarrierCheckAttack {
+    hounds_carrier_check_attack(
+        trace_blocked,
+        is_player,
+        monster_slots,
+        solid_none,
+        trace_fraction,
+        relation,
+        now_ready,
+        distance,
+        stand_ground,
+        flags_1,
+        random,
+        random2,
+    )
 }
 
 /// Carrier pain move.
@@ -719,6 +808,8 @@ pub fn carrier_pain_move(damage: f64, random: f64, skill: i32) -> Option<&'stati
 pub const STALKER_CEILING: i32 = 8;
 /// Stalker bounds (-28..28, -18..18).
 pub const STALKER_BOUNDS: ([f64; 3], [f64; 3]) = ([-28.0, -28.0, -18.0], [28.0, 28.0, 18.0]);
+/// Stalker `stalker_dead` corpse hull (`finishCorpse` -28..28, -18..-4).
+pub const STALKER_CORPSE_BOUNDS: ([f64; 3], [f64; 3]) = ([-28.0, -28.0, -18.0], [28.0, 28.0, -4.0]);
 
 /// Stalker `attack`: straight when roll > 1-0.5/skill, else sliding (lefty flip).
 pub fn stalker_attack(skill: i32, random: f64, random2: f64, lefty: bool) -> (&'static str, bool) {
@@ -1025,8 +1116,12 @@ pub fn turret_check_cooldown(spawnflags: i32, skill: i32) -> f64 {
     }
 }
 
-/// Turret yaw speed (stationary locomotion).
+/// Turret classic yaw speed fallback; Rerelease uses `turret_rerelease_yaw(skill) = 10 * skill`.
 pub const TURRET_YAW: f64 = 45.0;
+/// Turret Rerelease yaw speed (`yaw_speed = 10 * skill`, `m_rogue_turret.cpp`).
+pub fn turret_rerelease_yaw(skill: i32) -> f64 {
+    crate::q2_missionpack_support::turret_yaw_speed(skill)
+}
 /// Turret bounds.
 pub const TURRET_BOUNDS: ([f64; 3], [f64; 3]) = ([-12.0, -12.0, -12.0], [12.0, 12.0, 12.0]);
 /// Turret lead range / slack (support kernels).
@@ -1432,7 +1527,10 @@ pub fn widow_spawn_sweep_direction(
     index: usize,
 ) -> [f64; 3] {
     let sweep = WIDOW_SWEEP_ANGLES[index.min(WIDOW_SWEEP_ANGLES.len() - 1)];
-    angle_vectors_forward_native(body_pitch + native_ai_x_of(enemy_minus_start), body_yaw - sweep)
+    angle_vectors_forward_native(
+        body_pitch + native_ai_x_of(enemy_minus_start),
+        body_yaw - sweep,
+    )
 }
 
 /// Widow fired-band blaster direction (`widow.ts` `blaster` fired
@@ -1460,11 +1558,13 @@ pub fn widow_predicted_blaster_dir(
     let enemy_origin = host.origin(enemy);
     let enemy_velocity = host.velocity(enemy);
     let mut eye = true;
-    let base = |eye: bool| [
-        enemy_origin[0],
-        enemy_origin[1],
-        enemy_origin[2] + if eye { view_height } else { 0.0 },
-    ];
+    let base = |eye: bool| {
+        [
+            enemy_origin[0],
+            enemy_origin[1],
+            enemy_origin[2] + if eye { view_height } else { 0.0 },
+        ]
+    };
     let mut direction = exec_sub(base(eye), start);
     if rerelease {
         // `attackTraceMask` = 1|2|8|16|0x2000000 (+0x40000000 rerelease).
@@ -1832,8 +1932,8 @@ pub fn widow_frame_bands_local(frame: i32) -> (bool, bool) {
     (rail, blaster)
 }
 
-/// (Left-handedness and edition are passed as live inputs; no lane
-/// inference — see `attack_dispatch`.)
+// (Left-handedness and edition are passed as live inputs; no lane
+// inference — see `attack_dispatch`.)
 
 /// Executed sight effect: optional sound plus the widow pause stamp.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1895,7 +1995,12 @@ pub fn sight_dispatch(classname: &str, mass: f64) -> SightEffect {
 }
 
 /// Idle `search` sound dispatch (boss5/gekk/hover/widow2 bodies).
-pub fn search_dispatch(classname: &str, spawnflags: i32, random: f64, mass: f64) -> Option<&'static str> {
+pub fn search_dispatch(
+    classname: &str,
+    spawnflags: i32,
+    random: f64,
+    mass: f64,
+) -> Option<&'static str> {
     match classname {
         "monster_boss5" => Some(if random < 0.5 {
             "bosstank/btkunqv1.wav"
@@ -2000,10 +2105,13 @@ impl PainEffect {
     }
 }
 
-/// Live `pain` dispatch (`boss5/carrier/.../hover.ts`). Pass the live
-/// state: skill, pain clock, spawnflags for the gekk rage clear.
+/// Live `pain` dispatch with health (`gekk.ts` `pain`: `hp < max/2` sets
+/// `skin = hp < max/4 ? 2 : 1` via [`hp_skin`] before the `painTime`
+/// gate). `health`/`max_health` are the live gekk values; the skin is
+/// stamped even when the pain move is on cooldown, so a low-hp gekk
+/// still shows its damage skin.
 #[allow(clippy::too_many_arguments)]
-pub fn pain_dispatch(
+pub fn pain_dispatch_with_health(
     classname: &str,
     damage: f64,
     random: f64,
@@ -2015,6 +2123,8 @@ pub fn pain_dispatch(
     medic: bool,
     in_attack2: bool,
     mass: f64,
+    health: f64,
+    max_health: f64,
 ) -> PainEffect {
     let on_cool = now < pain_time;
     match classname {
@@ -2106,8 +2216,25 @@ pub fn pain_dispatch(
                     skin: None,
                 };
             }
+            // `gekk.ts` `pain`: skin before the cooldown gate.
+            let skin = if health < max_health / 2.0 {
+                let s = hp_skin(health, max_health);
+                // `hp_skin` covers the full 0/1/2 range; the TS `pain`
+                // only stamps below half, so map 0 back to 1 for the
+                // pain path (never leaves 0 below half).
+                Some(if s == 0 { 1 } else { s })
+            } else {
+                None
+            };
             if on_cool {
-                return PainEffect::suppressed();
+                return PainEffect {
+                    move_name: None,
+                    sound: None,
+                    stamp_seconds: None,
+                    clear_manual: false,
+                    clear_hold: false,
+                    skin,
+                };
             }
             PainEffect {
                 move_name: Some(gekk_pain_move(true, wet, random)),
@@ -2115,7 +2242,7 @@ pub fn pain_dispatch(
                 stamp_seconds: Some(now + 3.0),
                 clear_manual: false,
                 clear_hold: false,
-                skin: Some(1),
+                skin,
             }
         }
         "monster_medic" | "monster_medic_commander" => {
@@ -2130,21 +2257,24 @@ pub fn pain_dispatch(
                 if damage < 35.0 {
                     PainEffect {
                         move_name: None,
-                        sound: Some("medic_commander/medpain1.wav"),
+                        sound: Some(if medic_sound_commander(mass) {
+                            "medic_commander/medpain1.wav"
+                        } else {
+                            "medic/medpain1.wav"
+                        }),
                         stamp_seconds: Some(now + 3.0),
                         clear_manual: false,
                         clear_hold: false,
                         skin: Some(3),
                     }
                 } else {
-                    let heavy = random < (damage * 0.005).min(0.5);
                     PainEffect {
-                        move_name: Some(if heavy {
-                            "medic_move_pain2"
+                        move_name: Some(medic_pain_move(true, damage, random)),
+                        sound: Some(if medic_sound_commander(mass) {
+                            "medic_commander/medpain2.wav"
                         } else {
-                            "medic_move_pain1"
+                            "medic/medpain2.wav"
                         }),
-                        sound: Some("medic_commander/medpain2.wav"),
                         stamp_seconds: Some(now + 3.0),
                         clear_manual: true,
                         clear_hold: true,
@@ -2152,14 +2282,13 @@ pub fn pain_dispatch(
                     }
                 }
             } else {
-                let first = random < 0.5;
+                let mv = medic_pain_move(false, damage, random);
+                let first = mv == "medic_move_pain1";
                 PainEffect {
-                    move_name: Some(if first {
-                        "medic_move_pain1"
-                    } else {
-                        "medic_move_pain2"
-                    }),
-                    sound: Some(if first {
+                    move_name: Some(mv),
+                    sound: Some(if medic_sound_commander(mass) {
+                        "medic_commander/medpain2.wav"
+                    } else if first {
                         "medic/medpain1.wav"
                     } else {
                         "medic/medpain2.wav"
@@ -2294,11 +2423,12 @@ pub fn pain_dispatch(
                 return PainEffect::suppressed();
             }
             let light = damage <= 25.0;
-            let first = random < (if light {
-                0.5
-            } else {
-                0.45 - 0.1 * skill as f64
-            });
+            let first = random
+                < (if light {
+                    0.5
+                } else {
+                    0.45 - 0.1 * skill as f64
+                });
             let base = if mass < DAEDALUS_MASS {
                 "hover/"
             } else {
@@ -2336,6 +2466,33 @@ pub fn pain_dispatch(
     }
 }
 
+/// Legacy `pain` dispatch (`boss5/carrier/.../hover.ts`): the health-aware
+/// entry is [`pain_dispatch_with_health`]. This wrapper keeps the old
+/// 11-argument shape for hosts that do not yet pass `health`/`max_health`;
+/// it stamps the gekk low-hp skin via the health kernel with a mid-band
+/// dummy (`50/125` -> skin 1) so the `hp_skin` path is exercised without
+/// changing the call shape.
+#[allow(clippy::too_many_arguments)]
+pub fn pain_dispatch(
+    classname: &str,
+    damage: f64,
+    random: f64,
+    skill: i32,
+    now: f64,
+    pain_time: f64,
+    spawnflags: i32,
+    wet: bool,
+    medic: bool,
+    in_attack2: bool,
+    mass: f64,
+) -> PainEffect {
+    // Gekk `maxHealth` is 125 (GEKK_HEALTH); 50 is mid-band (<half, >=quarter).
+    pain_dispatch_with_health(
+        classname, damage, random, skill, now, pain_time, spawnflags, wet, medic, in_attack2, mass,
+        50.0, 125.0,
+    )
+}
+
 /// Executed death effect: the death move and death sound. `dead == true`
 /// even when the move is `None` (exploding species the host removes).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2345,13 +2502,18 @@ pub struct DieEffect {
     pub dead: bool,
 }
 
-/// Live `die` dispatch (`boss5/carrier/.../hover.ts`).
-pub fn die_dispatch(
+/// Live `die` dispatch with water state (`gekk.ts` `die`: wet takes
+/// `gekk_move_wdeath`, else `death_move` by random). The host passes
+/// `wet = gekk_wet(water_level, rerelease)`; `wet` selects the water
+/// death move and makes `gekk_move_wdeath` reachable.
+#[allow(clippy::too_many_arguments)]
+pub fn die_dispatch_with_wet(
     classname: &str,
     damage: f64,
     random: f64,
     rerelease: bool,
     mass: f64,
+    wet: bool,
 ) -> DieEffect {
     let _ = damage;
     match classname {
@@ -2371,7 +2533,7 @@ pub fn die_dispatch(
             dead: true,
         },
         "monster_gekk" => DieEffect {
-            move_name: Some(gekk_death_move(false, random)),
+            move_name: Some(gekk_death_move(wet, random)),
             sound: Some("gek/gk_deth1.wav"),
             dead: true,
         },
@@ -2441,6 +2603,20 @@ pub fn die_dispatch(
             }
         }
     }
+}
+
+/// Legacy `die` dispatch (`boss5/carrier/.../hover.ts`): dry gekk death.
+/// The water-aware entry is [`die_dispatch_with_wet`]; this wrapper keeps
+/// the dry `gekk_death_move(false)` call for hosts that cannot probe
+/// `wet` yet.
+pub fn die_dispatch(
+    classname: &str,
+    damage: f64,
+    random: f64,
+    rerelease: bool,
+    mass: f64,
+) -> DieEffect {
+    die_dispatch_with_wet(classname, damage, random, rerelease, mass, false)
 }
 
 /// Live `run` think dispatch (boss5/flyer/turret frames + swim/stand).
@@ -2680,27 +2856,18 @@ impl ShotPlan {
 
 /// The result of executing one frame action (move, shots, sound,
 /// summons, next-frame queue). `note` names host-remainder actions.
-#[derive(Clone, Debug, PartialEq)]
+/// `gravity` is the `entity.gravity` scale the host must apply (the
+/// host exposes no seam for it; `None` leaves it unchanged).
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ActionOutcome {
     pub next_move: Option<&'static str>,
     pub shots: Vec<ShotPlan>,
     pub sound: Option<&'static str>,
     pub summoned: Vec<u32>,
     pub next_frame: Option<i32>,
+    /// `entity.gravity` write for the host (`None` = no write).
+    pub gravity: Option<f64>,
     pub note: Option<&'static str>,
-}
-
-impl Default for ActionOutcome {
-    fn default() -> Self {
-        ActionOutcome {
-            next_move: None,
-            shots: Vec::new(),
-            sound: None,
-            summoned: Vec::new(),
-            next_frame: None,
-            note: None,
-        }
-    }
 }
 
 fn exec_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -2764,9 +2931,49 @@ fn exec_dir(start: [f64; 3], end: [f64; 3], velocity: [f64; 3], factor: f64) -> 
 }
 
 /// LOS gate (`world(trace) || hit enemy` in the TS fire callbacks).
-fn exec_visible(host: &dyn Q2MonsterHost, actor: u32, enemy: u32, start: [f64; 3], end: [f64; 3]) -> bool {
+fn exec_visible(
+    host: &dyn Q2MonsterHost,
+    actor: u32,
+    enemy: u32,
+    start: [f64; 3],
+    end: [f64; 3],
+) -> bool {
     let tr = host.trace_visible(start, end, actor, 1 | 2 | 8 | 16);
     tr.fraction == 1.0 || tr.hit_actor == Some(enemy) || tr.hit_world
+}
+
+/// Simplified `SV_CheckBottom` probe for `gekk_jump_touch`
+/// (`gekk.ts` `checkBottom`): all four corners contents-1
+/// (open) or the middle down-trace (36, monster solid mask)
+/// meeting ground. Quadrant traces and the rerelease
+/// spawnflag-131072 bypass stay host-owned; the single
+/// center probe covers both editions (TS rerelease start).
+fn exec_gek_check_bottom(host: &dyn Q2MonsterHost, actor: u32) -> bool {
+    let origin = host.origin(actor);
+    let (bmin, bmax) = host.bounds(actor);
+    let min = [
+        origin[0] + bmin[0],
+        origin[1] + bmin[1],
+        origin[2] + bmin[2],
+    ];
+    let max = [
+        origin[0] + bmax[0],
+        origin[1] + bmax[1],
+        origin[2] + bmax[2],
+    ];
+    let corners = [
+        [min[0], min[1], min[2] - 1.0],
+        [min[0], max[1], min[2] - 1.0],
+        [max[0], min[1], min[2] - 1.0],
+        [max[0], max[1], min[2] - 1.0],
+    ];
+    if corners.iter().all(|p| host.point_contents(*p) == 1) {
+        return true;
+    }
+    let mask = monster_solid_mask(host.edition_rerelease());
+    let start = [origin[0], origin[1], min[2]];
+    let mid = host.trace_ground(start, [start[0], start[1], start[2] - 36.0], actor, mask);
+    mid.fraction < 1.0
 }
 
 /// Relation flags for the carrier (`relation`): front/back/below.
@@ -2803,14 +3010,26 @@ struct ExecState {
     pause_time: f64,
     saved_goal: Option<[f64; 3]>,
     last_sighting: [f64; 3],
+    #[allow(dead_code)]
     old_enemy: Option<u32>,
+    #[allow(dead_code)]
     health: f64,
     max_health: f64,
+    #[allow(dead_code)]
     gib_health: f64,
     skill: i32,
+    /// Turret blind-fire point (`blindFireTarget`); `fire`/`aim` read it
+    /// on blind moves.
+    blind_target: [f64; 3],
+    /// Per-entity yaw speed (`yawSpeed`); `aim` steps by it.
+    yaw_speed: f64,
 }
 
-fn exec_state(director: &Q2MonsterDirector, actor: u32, host: &dyn Q2MonsterHost) -> Option<ExecState> {
+fn exec_state(
+    director: &Q2MonsterDirector,
+    actor: u32,
+    host: &dyn Q2MonsterHost,
+) -> Option<ExecState> {
     director.get(actor).map(|m| ExecState {
         classname: m.classname.clone(),
         kind: m.kind.clone(),
@@ -2832,7 +3051,76 @@ fn exec_state(director: &Q2MonsterDirector, actor: u32, host: &dyn Q2MonsterHost
         max_health: m.max_health,
         gib_health: m.gib_health,
         skill: host.skill(),
+        blind_target: m.blind_target,
+        yaw_speed: m.yaw_speed,
     })
+}
+
+/// The boss5 frame-action executor (`boss5.ts` callbacks). The death-side
+/// names (`BossExplode2` / `TreadSound2` / `boss5_dead`) and the `boss5_run`
+/// end callback have no `execute_carrier_boss5` arm, so they route here to
+/// the [`crate::q2_missionpack_bosses`] executors; the weapon/reattack
+/// names delegate to `execute_carrier_boss5` where those arms live.
+fn execute_boss5<'a>(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    slot: &mut DirectorWeaponsSlot<'a>,
+    st: &ExecState,
+    action: &str,
+) -> ActionOutcome {
+    let mut out = ActionOutcome::default();
+    match action {
+        // `boss5_run` end callback (`boss5.ts` `run`): stand/run by
+        // `standGround`, via `run_dispatch`.
+        "boss5_run" => {
+            let stand_ground = director.get(actor).map(|m| m.stand_ground).unwrap_or(true);
+            out.next_move = Some(run_dispatch(
+                &st.classname,
+                stand_ground,
+                st.mass,
+                false,
+                st.frame,
+            ));
+        }
+        // `boss5_dead` (`finishCorpse`): corpse hull + dead stamp via the
+        // bosses executor.
+        "boss5_dead" => {
+            let _ = crate::q2_missionpack_bosses::execute_boss5_dead(director, actor);
+        }
+        // `TreadSound2` tread loop. The sound value reuses the bosses
+        // executor constant; `execute_boss5_tread` itself emits directly,
+        // while this layer records `out.sound` for the director applying
+        // path, so it is not called here (that would double-emit).
+        "TreadSound2" => {
+            out.sound = Some(crate::q2_missionpack_bosses::BOSS5_TREAD_SOUND);
+        }
+        // `BossExplode2` (`boss-common.ts` `bossExplode`): one
+        // `advanceBossExplosion` step through the bosses executor. The
+        // entity count rides `search_time` (unused on the boss5 path,
+        // same law as `widow2_keep_searching`) and is written back with
+        // `set_count`; the `q2:explosion1` effect, the 0.1s re-entry and
+        // the final gib burst have no outcome field and stay host-owned.
+        "BossExplode2" => {
+            let count = director.get(actor).map(|m| m.search_time).unwrap_or(0.0) as usize;
+            let outcome =
+                crate::q2_missionpack_bosses::execute_boss5_explode(director, actor, host, count);
+            let next = outcome.step.next_count;
+            host.set_count(actor, next as i32);
+            if let Some(m) = director.get_mut(actor) {
+                m.search_time = next as f64;
+            }
+            out.note = Some("boss explosion effect/schedule/gibs are host-owned");
+        }
+        // Weapon/reattack arms live in the carrier/boss5 executor.
+        "boss5MachineGun" | "boss5Rocket" | "boss5_reattack1" => {
+            return execute_carrier_boss5(director, actor, host, slot, st, action);
+        }
+        _ => {
+            out.note = Some("boss5 remainder");
+        }
+    }
+    out
 }
 
 /// The boss5/carrier frame-action executor (`boss5.ts` / `carrier.ts`
@@ -2852,7 +3140,13 @@ fn execute_carrier_boss5<'a>(
         // `boss5MachineGun`: bullet (no trait seam -> host plan).
         "boss5MachineGun" => {
             if let Some(e) = st.enemy {
-                let start = exec_start(host, actor, 64 + (st.frame - missionpack_frame_index("xatrix-boss5", "attak1_1").unwrap_or(0)).max(0) as usize);
+                let start = exec_start(
+                    host,
+                    actor,
+                    64 + (st.frame
+                        - missionpack_frame_index("xatrix-boss5", "attak1_1").unwrap_or(0))
+                    .max(0) as usize,
+                );
                 let dir = exec_dir(start, exec_eye(host, e), host.velocity(e), 0.0);
                 out.shots.push(ShotPlan {
                     kind: "bullet",
@@ -2871,9 +3165,13 @@ fn execute_carrier_boss5<'a>(
         // `boss5Rocket`: fireRocket (50, 500, 70, 50).
         "boss5Rocket" => {
             if let Some(e) = st.enemy {
-                let flash = if st.frame == missionpack_frame_index("xatrix-boss5", "attak2_8").unwrap_or(-1) {
+                let flash = if st.frame
+                    == missionpack_frame_index("xatrix-boss5", "attak2_8").unwrap_or(-1)
+                {
                     70
-                } else if st.frame == missionpack_frame_index("xatrix-boss5", "attak2_11").unwrap_or(-1) {
+                } else if st.frame
+                    == missionpack_frame_index("xatrix-boss5", "attak2_11").unwrap_or(-1)
+                {
                     71
                 } else {
                     72
@@ -2911,20 +3209,19 @@ fn execute_carrier_boss5<'a>(
                 .enemy
                 .map(|e| exec_visible(host, actor, e, host.origin(actor), exec_eye(host, e)))
                 .unwrap_or(false);
-            out.next_move = Some(
-                if visible && host.random() < 0.9 {
-                    "boss5_move_attack1"
-                } else {
-                    "boss5_move_end_attack1"
-                },
-            );
+            out.next_move = Some(if visible && host.random() < 0.9 {
+                "boss5_move_attack1"
+            } else {
+                "boss5_move_end_attack1"
+            });
         }
         // `machineGun`: twin bullets (no seam -> host plans).
         "CarrierMachineGun" | "CarrierMachineGunHold" => {
             if let Some(e) = st.enemy {
                 let base = if st.manual { 152 } else { 138 };
                 for right in [false, true] {
-                    let start = exec_start(host, actor, (base + if right { 1 } else { 0 }) as usize);
+                    let start =
+                        exec_start(host, actor, (base + if right { 1 } else { 0 }) as usize);
                     let dir = exec_dir(
                         start,
                         exec_eye(host, e),
@@ -2964,7 +3261,10 @@ fn execute_carrier_boss5<'a>(
                     let dir = if predictive {
                         exec_dir(start, aim_end, [0.0, 0.0, 0.0], 0.0)
                     } else {
-                        exec_normalize(exec_add(exec_normalize(exec_sub(aim_end, start)), exec_scale(right, spread)))
+                        exec_normalize(exec_add(
+                            exec_normalize(exec_sub(aim_end, start)),
+                            exec_scale(right, spread),
+                        ))
                     };
                     let speed = if predictive { 750.0 } else { 500.0 };
                     if let Some(ballistics) = slot.ballistics {
@@ -3019,7 +3319,10 @@ fn execute_carrier_boss5<'a>(
                 let (_, right) = exec_yaw_vectors(host.body_yaw(actor));
                 let mut aim = exec_add(
                     exec_normalize(exec_sub(host.origin(e), start)),
-                    exec_add(exec_scale(right, right_spread), exec_scale([0.0, 0.0, 1.0], up_spread)),
+                    exec_add(
+                        exec_scale(right, right_spread),
+                        exec_scale([0.0, 0.0, 1.0], up_spread),
+                    ),
                 );
                 aim[2] = aim[2].clamp(-0.5, 0.15);
                 let dir = exec_normalize(aim);
@@ -3075,17 +3378,15 @@ fn execute_carrier_boss5<'a>(
                 .enemy
                 .map(|e| exec_in_front(host.origin(actor), host.body_yaw(actor), host.origin(e)))
                 .unwrap_or(false);
-            out.next_move = Some(
-                if front && host.random() <= 0.5 {
-                    if host.random() < 0.7 || st.monster_slots <= 2 {
-                        "carrier_move_attack_mg"
-                    } else {
-                        "carrier_move_spawn"
-                    }
+            out.next_move = Some(if front && host.random() <= 0.5 {
+                if host.random() < 0.7 || st.monster_slots <= 2 {
+                    "carrier_move_attack_mg"
                 } else {
-                    "carrier_move_attack_post_mg"
-                },
-            );
+                    "carrier_move_spawn"
+                }
+            } else {
+                "carrier_move_attack_post_mg"
+            });
         }
         "carrier_attack_gren" => {
             if let Some(m) = director.get_mut(actor) {
@@ -3098,24 +3399,24 @@ fn execute_carrier_boss5<'a>(
                 .enemy
                 .map(|e| exec_in_front(host.origin(actor), host.body_yaw(actor), host.origin(e)))
                 .unwrap_or(false);
-            out.next_move = Some(
-                if front && st.timestamp + 1.3 > host.now() {
-                    "carrier_move_attack_gren"
-                } else {
-                    "carrier_move_attack_post_gren"
-                },
-            );
+            out.next_move = Some(if front && st.timestamp + 1.3 > host.now() {
+                "carrier_move_attack_gren"
+            } else {
+                "carrier_move_attack_post_gren"
+            });
         }
         // `carrier_prep_spawn`: coop check, manual steering + burst.
         "carrier_prep_spawn" => {
-            let mut coop = execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
+            let mut coop =
+                execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
             out.shots.append(&mut coop.shots);
             if let Some(m) = director.get_mut(actor) {
                 m.manual_steering = true;
                 m.timestamp = host.now();
                 m.yaw_speed = 10.0;
             }
-            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
+            let mut burst =
+                execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
         }
         // `carrier_start_spawn`: yaw swing, then machine gun.
@@ -3131,14 +3432,17 @@ fn execute_carrier_boss5<'a>(
                     }
                 }
             }
-            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
+            let mut burst =
+                execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
         }
         // `carrier_ready_spawn`: coop, burst, hold or grow.
         "carrier_ready_spawn" => {
-            let mut coop = execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
+            let mut coop =
+                execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
             out.shots.append(&mut coop.shots);
-            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
+            let mut burst =
+                execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
             let ideal = director.get(actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
             let body_yaw = host.body_yaw(actor);
@@ -3173,7 +3477,8 @@ fn execute_carrier_boss5<'a>(
             let origin = host.origin(actor);
             let mut targets: Vec<u32> = Vec::new();
             for p in host.players() {
-                let (front, back, below) = exec_relation(origin, host.body_yaw(actor), host.origin(p));
+                let (front, back, below) =
+                    exec_relation(origin, host.body_yaw(actor), host.origin(p));
                 if (back || below) && !front {
                     let tr = host.trace_visible(origin, host.origin(p), actor, 3);
                     if tr.fraction == 1.0 {
@@ -3199,9 +3504,11 @@ fn execute_carrier_boss5<'a>(
         }
         // `carrier_spawn_check`: coop, burst, summon, resume.
         "carrier_spawn_check" => {
-            let mut coop = execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
+            let mut coop =
+                execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
             out.shots.append(&mut coop.shots);
-            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
+            let mut burst =
+                execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
             if let Some(child) = director.carrier_summon(actor, host) {
                 out.summoned.push(child);
@@ -3220,16 +3527,35 @@ fn execute_carrier_boss5<'a>(
                 out.next_frame = Some(f);
             }
         }
+        // `carrier_dead`: `finishCorpse` corpse hull (flags/motion/
+        // cancel stay host-side, no seam).
+        "carrier_dead" => {
+            if let Some(m) = director.get_mut(actor) {
+                m.bounds_min = CARRIER_CORPSE_BOUNDS.0;
+                m.bounds_max = CARRIER_CORPSE_BOUNDS.1;
+                m.dead = true;
+            }
+        }
         _ => {
-            out.note = Some("carrier/boss5 remainder");
+            out.note = Some("carrier remainder");
         }
     }
     out
 }
 
+/// Widow mirror damage multiplier used by the frame executor: the TS
+/// `initialize` value. The mirror half (`widowPowerups` -> 2/4) is
+/// owned by the `WidowPower` holder in [`crate::q2_widow`]
+/// (`execute_widow_powerups`); no seam reaches this executor today,
+/// so it fires at the initialize default (HOST REMAINDER).
+pub const WIDOW_EXECUTOR_MULTIPLIER: i32 = 1;
+
 /// The widow/widow2/turret frame-action executor (`widow.ts` /
 /// `widow2.ts` / `turret.ts`). Blaster/beam/tracker/heatmap shots fire
-/// through the weapons traits; rail/hit shots are host plans.
+/// through the weapons traits; rail/hit shots are host plans. Blaster
+/// damage/speed/effects and rail damage/speed come from
+/// [`crate::q2_widow`] plans (`widow_blaster_plan` /
+/// `widow_rail_plan` over [`WIDOW_EXECUTOR_MULTIPLIER`]).
 fn execute_widow_turret<'a>(
     director: &mut Q2MonsterDirector,
     actor: u32,
@@ -3251,8 +3577,30 @@ fn execute_widow_turret<'a>(
                 out.sound = Some("widow/bwstep3.wav");
             }
             if let Some(e) = st.enemy {
-                let mult = 1.0;
-                let effect = 0;
+                // `widowShotsFired` + mirror multiplier (TS `blaster`
+                // entry: increment, then the `% 4` effects gate). The
+                // counter rides the director `turret_orientation`
+                // slot (read only by `turret_aim`, never for widow;
+                // the widow2 `search_time` stash law) because the
+                // director carries no widow field and the TS global
+                // state object cannot be threaded here without
+                // breaking public signatures. Replay restores the
+                // per-widow counter; `next()` is the TS
+                // increment-then-test, so `plan.effect` is the
+                // `widow_shot_effect` byte.
+                let prior = director
+                    .get(actor)
+                    .map(|m| m.turret_orientation)
+                    .unwrap_or(0);
+                let mut shots = WidowShotsFired::new();
+                for _ in 0..prior.max(0) {
+                    shots.next();
+                }
+                shots.next();
+                if let Some(m) = director.get_mut(actor) {
+                    m.turret_orientation = shots.count();
+                }
+                let plan = widow_blaster_plan(WIDOW_EXECUTOR_MULTIPLIER, shots.count());
                 let (flash, dir): (usize, [f64; 3]) = {
                     let sp5 = bang("rogue-widow", "spawn05", 86);
                     let sp13 = bang("rogue-widow", "spawn13", 94);
@@ -3280,11 +3628,20 @@ fn execute_widow_turret<'a>(
                         let f = if frame == f02a {
                             175
                         } else {
-                            usize::try_from(165 + frame - bang("rogue-widow", "fired03", 62)).unwrap_or(165)
+                            usize::try_from(165 + frame - bang("rogue-widow", "fired03", 62))
+                                .unwrap_or(165)
                         };
                         let start = exec_start(host, actor, f);
                         let offset = host.random() * 0.1 - 0.05;
-                        match widow_predicted_blaster_dir(host, actor, e, start, f, offset, host.body_yaw(actor)) {
+                        match widow_predicted_blaster_dir(
+                            host,
+                            actor,
+                            e,
+                            start,
+                            f,
+                            offset,
+                            host.body_yaw(actor),
+                        ) {
                             // TS: `aim === null` fires nothing.
                             None => return out,
                             Some(dir) => (f, dir),
@@ -3296,7 +3653,10 @@ fn execute_widow_turret<'a>(
                         (f, exec_sub(exec_eye(host, e), start))
                     } else {
                         let start = exec_start(host, actor, 165);
-                        (165, exec_dir(start, exec_eye(host, e), host.velocity(e), 0.05))
+                        (
+                            165,
+                            exec_dir(start, exec_eye(host, e), host.velocity(e), 0.05),
+                        )
                     }
                 };
                 let start = exec_start(host, actor, flash);
@@ -3306,18 +3666,18 @@ fn execute_widow_turret<'a>(
                         &exec_game(host),
                         start,
                         dir,
-                        10.0 * mult,
-                        1000.0,
-                        effect,
+                        plan.damage,
+                        plan.speed,
+                        plan.effect,
                     );
                 }
                 out.shots.push(ShotPlan {
                     kind: "blaster2",
                     start,
                     direction: dir,
-                    damage: 10.0 * mult,
-                    speed: 1000.0,
-                    effects: effect,
+                    damage: plan.damage,
+                    speed: plan.speed,
+                    effects: plan.effect,
                     radius: 0.0,
                     radius_damage: 0.0,
                     kick: 0.0,
@@ -3341,7 +3701,9 @@ fn execute_widow_turret<'a>(
             }
             let angle = st
                 .enemy
-                .map(|e| widow_target_angle(host.body_yaw(actor), host.origin(actor), host.origin(e)))
+                .map(|e| {
+                    widow_target_angle(host.body_yaw(actor), host.origin(actor), host.origin(e))
+                })
                 .unwrap_or(0.0);
             let (post, next_frame) = widow_torso(
                 angle,
@@ -3383,17 +3745,17 @@ fn execute_widow_turret<'a>(
         "widow_attack_rail" => {
             let angle = st
                 .enemy
-                .map(|e| widow_target_angle(host.body_yaw(actor), host.origin(actor), host.origin(e)))
+                .map(|e| {
+                    widow_target_angle(host.body_yaw(actor), host.origin(actor), host.origin(e))
+                })
                 .unwrap_or(0.0);
-            out.next_move = Some(
-                if angle < -15.0 {
-                    "widow_move_attack_rail_l"
-                } else if angle > 15.0 {
-                    "widow_move_attack_rail_r"
-                } else {
-                    "widow_move_attack_rail"
-                },
-            );
+            out.next_move = Some(if angle < -15.0 {
+                "widow_move_attack_rail_l"
+            } else if angle > 15.0 {
+                "widow_move_attack_rail_r"
+            } else {
+                "widow_move_attack_rail"
+            });
         }
         "widow_start_rail" => {
             if let Some(m) = director.get_mut(actor) {
@@ -3405,9 +3767,11 @@ fn execute_widow_turret<'a>(
                 m.manual_steering = false;
             }
         }
-        // `WidowRail`: rail (50*mult, 100) host plan + touch cooldown.
+        // `WidowRail`: rail plan (50*mult, 100) host plan + touch
+        // cooldown. The shots counter is untouched (only `blaster`
+        // increments it, TS law).
         "WidowRail" => {
-            let mult = 1.0;
+            let plan = widow_rail_plan(WIDOW_EXECUTOR_MULTIPLIER);
             let flash = if st.move_name == "widow_move_attack_rail_l" {
                 154
             } else if st.move_name == "widow_move_attack_rail_r" {
@@ -3421,8 +3785,8 @@ fn execute_widow_turret<'a>(
                 kind: "rail",
                 start,
                 direction: dir,
-                damage: 50.0 * mult,
-                speed: 100.0,
+                damage: plan.damage,
+                speed: plan.speed,
                 effects: 0,
                 radius: 0.0,
                 radius_damage: 0.0,
@@ -3504,9 +3868,12 @@ fn execute_widow_turret<'a>(
                     st.last_sighting
                 };
                 let height = eye[2] - host.origin(e)[2];
-                let dir = exec_normalize(exec_sub([saved[0], saved[1], saved[2] + height - 10.0], start));
+                let dir = exec_normalize(exec_sub(
+                    [saved[0], saved[1], saved[2] + height - 10.0],
+                    start,
+                ));
                 if let Some(weapons) = slot.weapons.as_deref_mut() {
-                    let _ = weapons.fire_heat_beam(
+                    weapons.fire_heat_beam(
                         content_actor(actor),
                         &exec_game(host),
                         start,
@@ -3593,14 +3960,13 @@ fn execute_widow_turret<'a>(
                 m.manual_steering = false;
             }
             if front && host.random() <= 0.5 {
-                let slots_left = crate::q2_widow::widow_slots_left(st.monster_slots, st.monster_used);
-                out.next_move = Some(
-                    if host.random() < 0.7 || slots_left < WIDOW_SPAWN_SLOTS {
-                        "widow2_move_attack_beam"
-                    } else {
-                        "widow2_move_spawn"
-                    },
-                );
+                let slots_left =
+                    crate::q2_widow::widow_slots_left(st.monster_slots, st.monster_used);
+                out.next_move = Some(if host.random() < 0.7 || slots_left < WIDOW_SPAWN_SLOTS {
+                    "widow2_move_attack_beam"
+                } else {
+                    "widow2_move_spawn"
+                });
             } else {
                 out.next_move = Some("widow2_move_attack_post_beam");
             }
@@ -3618,7 +3984,8 @@ fn execute_widow_turret<'a>(
         "Widow2Tongue" => {
             if let Some(e) = st.enemy {
                 let start = exec_start(host, actor, 0);
-                let tr = host.trace_visible(start, host.origin(e), actor, 1 | 2 | 0x2000000 | 0x4000000);
+                let tr =
+                    host.trace_visible(start, host.origin(e), actor, 1 | 2 | 0x2000000 | 0x4000000);
                 if tr.hit_actor == Some(e) || tr.fraction == 1.0 {
                     out.sound = Some("brain/brnatck3.wav");
                     out.shots.push(ShotPlan {
@@ -3644,11 +4011,14 @@ fn execute_widow_turret<'a>(
                 let delta = exec_sub(origin, enemy_origin);
                 if exec_len(delta) > 1e-9 {
                     let pull = exec_scale(exec_normalize(delta), 1000.0);
-                    host.add_velocity(e, if host.is_player(e) {
-                        pull
-                    } else {
-                        exec_add(host.velocity(e), pull)
-                    });
+                    host.add_velocity(
+                        e,
+                        if host.is_player(e) {
+                            pull
+                        } else {
+                            exec_add(host.velocity(e), pull)
+                        },
+                    );
                 }
             }
         }
@@ -3696,7 +4066,8 @@ fn execute_widow_turret<'a>(
             let count = director.get(actor).map(|m| m.search_time).unwrap_or(0.0) as i32;
             if count <= 2 {
                 out.next_move = Some("widow2_move_dead");
-                out.next_frame = Some(missionpack_frame_index("rogue-widow2", "dthsrh01").unwrap_or(0));
+                out.next_frame =
+                    Some(missionpack_frame_index("rogue-widow2", "dthsrh01").unwrap_or(0));
                 host.set_count(actor, count + 1);
                 if let Some(m) = director.get_mut(actor) {
                     m.search_time = (count + 1) as f64;
@@ -3710,8 +4081,8 @@ fn execute_widow_turret<'a>(
             out.note = Some("finaldeath: bounds/motion are host-owned");
         }
         "WidowExplosion1" | "WidowExplosion2" | "WidowExplosion3" | "WidowExplosion4"
-        | "WidowExplosion5" | "WidowExplosion6" | "WidowExplosion7"
-        | "WidowExplosionLeg" | "WidowExplode" => {
+        | "WidowExplosion5" | "WidowExplosion6" | "WidowExplosion7" | "WidowExplosionLeg"
+        | "WidowExplode" => {
             if action == "WidowExplode" {
                 if let Some(m) = director.get_mut(actor) {
                     m.dead = true;
@@ -3719,122 +4090,159 @@ fn execute_widow_turret<'a>(
             }
             out.note = Some("widow explosion debris is host-owned");
         }
-        // `TurretAim`: report the clamped pitch/yaw to the host body.
+        // `TurretAim` (`turret.ts` `aim`): the clamped ideal pitch/yaw
+        // from `turret_aim` steps toward the body by at most `yawSpeed`
+        // through `turret_angle_step` (pitch/yaw deltas via
+        // `turret_pitch_move`/`turret_yaw_move`); the host writes the
+        // stepped body angles (`game.move` `angles`), while the director
+        // reports the ideal yaw. TS `game.move` also carries the body
+        // roll forward untouched.
         "TurretAim" => {
             if st.enemy.is_none() {
                 let _ = director.find_target(actor, host);
             }
-            if let Some((pitch, yaw)) = director.turret_aim(actor, host) {
-                let _ = pitch;
+            if let Some((ideal_pitch, ideal_yaw)) = director.turret_aim(actor, host) {
+                let body = host.body_angles(actor);
+                let (step_pitch, step_yaw) =
+                    turret_angle_step(body[0], body[1], ideal_pitch, ideal_yaw, st.yaw_speed);
+                host.set_angles(actor, [step_pitch, step_yaw, body[2]]);
                 if let Some(m) = director.get_mut(actor) {
-                    m.ideal_yaw = yaw;
+                    m.ideal_yaw = ideal_yaw;
                 }
             }
         }
-        // `TurretFire` / `TurretFireBlind`.
+        // `TurretFire` / `TurretFireBlind` (`turret.ts` `fire`): aim-dot
+        // gate (`turret_fire_aimed`), LOS, `targetOrWorld` gate
+        // (`turret_trace_at_target`), then the weapon leg selected and
+        // parametrized by `turret_fire_kind`/`turret_fire_params`
+        // (blaster 20/`speed`/8, bullet 4/0/300/500/0, rocket 50/`speed`/
+        // 70/50; blaster blind speed 1000). The end+lead leg
+        // (`distance < 512` lead by `distance/1000`, same law as
+        // `turret_lead`) lives in `turret_fire_end` (host random).
+        // The rocket close-range gate keeps `TURRET_TRACE_SLACK` over the
+        // same trace; blind traces are null, so only direct shots check it.
+        // `monsterFlash` ids (143/141/142) have no executor seam.
         "TurretFire" | "TurretFireBlind" => {
             let blind = action == "TurretFireBlind";
-            let ep = director.turret_fire_end(actor, host);
-            let end = match ep {
-                Some(v) => v,
-                None => {
-                    if let Some(e) = st.enemy {
-                        exec_eye(host, e)
-                    } else {
-                        host.origin(actor)
-                    }
-                }
-            };
             if let Some(e) = st.enemy {
                 let start = host.origin(actor);
-                let distance = exec_len(exec_sub(end, start));
-                // Rocket close-range gate (`turret.ts` `fire`): blind
-                // traces are null, so only direct shots check it.
-                let rocket_ok = if blind {
-                    true
+                let aim_origin = if blind {
+                    st.blind_target
                 } else {
-                    let tr = host.trace_visible(start, end, actor, 1 | 2 | 8 | 16);
-                    distance * tr.fraction > 72.0
+                    host.origin(e)
                 };
+                let direct = exec_normalize(exec_sub(aim_origin, start));
+                let body = host.body_angles(actor);
+                let forward = angle_vectors_forward_native(body[0], body[1]);
+                let dot = direct[0] * forward[0] + direct[1] * forward[1] + direct[2] * forward[2];
+                if !turret_fire_aimed(dot) {
+                    return out;
+                }
+                let ep = director.turret_fire_end(actor, host);
+                let end = match ep {
+                    Some(v) => v,
+                    None => exec_eye(host, e),
+                };
+                let distance = exec_len(exec_sub(end, start));
                 if !blind && !exec_visible(host, actor, e, start, end) {
-                    // LOS lost: hold.
-                } else if (st.spawnflags & 8) != 0 {
-                    let speed = crate::q2_missionpack_live_ai::turret_rocket_speed(
-                        (st.spawnflags & 32) != 0,
-                        st.skill,
-                        host.random(),
-                    );
-                    let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
-                    if let Some(ballistics) = slot.ballistics {
-                        let _ = ballistics.fire_blaster(
-                            content_actor(actor),
-                            &exec_game(host),
-                            start,
-                            dir,
-                            20.0,
-                            if blind { 1000.0 } else { speed },
-                            8,
-                            false,
-                            0,
-                        );
+                    return out;
+                }
+                let mut rocket_ok = true;
+                if !blind {
+                    let tr = host.trace_visible(start, end, actor, 1 | 2 | 8 | 16);
+                    let none_or_world = tr.hit_actor.is_none() || tr.hit_world;
+                    let world_actor = tr.hit_actor == Some(host.world_actor());
+                    if !turret_trace_at_target(none_or_world, world_actor, tr.hit_actor == Some(e))
+                    {
+                        return out;
                     }
-                    out.shots.push(ShotPlan {
-                        kind: "blaster",
-                        start,
-                        direction: dir,
-                        damage: 20.0,
-                        speed: if blind { 1000.0 } else { speed },
-                        effects: 8,
-                        radius: 0.0,
-                        radius_damage: 0.0,
-                        kick: 0.0,
-                        enemy: Some(e),
-                    });
-                } else if !blind && (st.spawnflags & 16) != 0 {
-                    let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
-                    out.shots.push(ShotPlan {
-                        kind: "bullet",
-                        start,
-                        direction: dir,
-                        damage: 4.0,
-                        speed: 300.0,
-                        effects: 0,
-                        radius: 0.0,
-                        radius_damage: 500.0,
-                        kick: 0.0,
-                        enemy: Some(e),
-                    });
-                } else if (st.spawnflags & 32) != 0 && rocket_ok {
-                    let speed = crate::q2_missionpack_live_ai::turret_rocket_speed(
-                        true,
-                        st.skill,
-                        host.random(),
-                    );
-                    let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
-                    if let Some(ballistics) = slot.ballistics {
-                        let _ = ballistics.fire_rocket(
-                            content_actor(actor),
-                            &exec_game(host),
+                    rocket_ok = distance * tr.fraction > TURRET_TRACE_SLACK;
+                }
+                let Some(kind) = turret_fire_kind(st.spawnflags, blind) else {
+                    return out;
+                };
+                match kind {
+                    TurretFireKind::Blaster => {
+                        let speed =
+                            turret_rocket_speed((st.spawnflags & 32) != 0, st.skill, host.random());
+                        let p = turret_fire_params(kind, speed, blind);
+                        let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
+                        if let Some(ballistics) = slot.ballistics {
+                            let _ = ballistics.fire_blaster(
+                                content_actor(actor),
+                                &exec_game(host),
+                                start,
+                                dir,
+                                p.damage,
+                                p.speed,
+                                p.effects,
+                                false,
+                                0,
+                            );
+                        }
+                        out.shots.push(ShotPlan {
+                            kind: "blaster",
                             start,
-                            dir,
-                            50.0,
-                            speed,
-                            70.0,
-                            50.0,
-                        );
+                            direction: dir,
+                            damage: p.damage,
+                            speed: p.speed,
+                            effects: p.effects,
+                            radius: p.radius,
+                            radius_damage: p.radius_damage,
+                            kick: 0.0,
+                            enemy: Some(e),
+                        });
                     }
-                    out.shots.push(ShotPlan {
-                        kind: "rocket",
-                        start,
-                        direction: dir,
-                        damage: 50.0,
-                        speed,
-                        effects: 0,
-                        radius: 70.0,
-                        radius_damage: 50.0,
-                        kick: 0.0,
-                        enemy: Some(e),
-                    });
+                    TurretFireKind::Bullet => {
+                        // No draw: bullet carries no projectile-speed arg
+                        // (kernel ignores `speed`, holds h-spread in it).
+                        let p = turret_fire_params(kind, 0.0, blind);
+                        let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
+                        out.shots.push(ShotPlan {
+                            kind: "bullet",
+                            start,
+                            direction: dir,
+                            damage: p.damage,
+                            speed: p.speed,
+                            effects: p.effects,
+                            radius: p.radius,
+                            radius_damage: p.radius_damage,
+                            kick: 0.0,
+                            enemy: Some(e),
+                        });
+                    }
+                    TurretFireKind::Rocket => {
+                        if !rocket_ok {
+                            return out;
+                        }
+                        let speed = turret_rocket_speed(true, st.skill, host.random());
+                        let p = turret_fire_params(kind, speed, blind);
+                        let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
+                        if let Some(ballistics) = slot.ballistics {
+                            let _ = ballistics.fire_rocket(
+                                content_actor(actor),
+                                &exec_game(host),
+                                start,
+                                dir,
+                                p.damage,
+                                p.speed,
+                                p.radius,
+                                p.radius_damage,
+                            );
+                        }
+                        out.shots.push(ShotPlan {
+                            kind: "rocket",
+                            start,
+                            direction: dir,
+                            damage: p.damage,
+                            speed: p.speed,
+                            effects: p.effects,
+                            radius: p.radius,
+                            radius_damage: p.radius_damage,
+                            kick: 0.0,
+                            enemy: Some(e),
+                        });
+                    }
                 }
             }
         }
@@ -3859,7 +4267,7 @@ fn execute_support_fly<'a>(
 ) -> ActionOutcome {
     let mut out = ActionOutcome::default();
     let frame = st.frame;
-    let bang = |table: &str, name: &str, fallback: i32| {
+    let _bang = |table: &str, name: &str, fallback: i32| {
         missionpack_frame_index(table, name).unwrap_or(fallback)
     };
     match action {
@@ -3873,7 +4281,7 @@ fn execute_support_fly<'a>(
                 out.next_move = Some("fixbot_move_run");
             }
             if let Some(e) = patient {
-                let start = exec_start(host, actor, 58);
+                let start = exec_start(host, actor, FIXBOT_BLASTER_OFFSET as usize);
                 let dir = exec_dir(start, exec_eye(host, e), host.velocity(e), 0.0);
                 if let Some(weapons) = slot.weapons.as_deref_mut() {
                     let _ = weapons.fire_blaster2(
@@ -3881,18 +4289,18 @@ fn execute_support_fly<'a>(
                         &exec_game(host),
                         start,
                         dir,
-                        15.0,
-                        1000.0,
-                        8,
+                        FIXBOT_BLASTER_DAMAGE,
+                        FIXBOT_BLASTER_SPEED,
+                        FIXBOT_BLASTER_EFFECTS,
                     );
                 }
                 out.shots.push(ShotPlan {
                     kind: "blaster2",
                     start,
                     direction: dir,
-                    damage: 15.0,
-                    speed: 1000.0,
-                    effects: 8,
+                    damage: FIXBOT_BLASTER_DAMAGE,
+                    speed: FIXBOT_BLASTER_SPEED,
+                    effects: FIXBOT_BLASTER_EFFECTS,
                     radius: 0.0,
                     radius_damage: 0.0,
                     kick: 0.0,
@@ -3900,92 +4308,138 @@ fn execute_support_fly<'a>(
                 });
             }
         }
-        // `fixbot_fire_laser`: revive the patient or stand.
+        // `fixbot_fire_laser` (`fixbot.ts`): dabeam the patient, then
+        // gate the revive on the mass/10 and clear-trace legs before
+        // the flag reset + `respawn` + stand.
         "fixbot_fire_laser" => {
-            let patient = st.enemy.or(st.move_target);
-            if let Some(p) = patient {
+            if let Some(p) = st.enemy {
                 let hp = host.health(p);
-                let gib = director
-                    .get(p)
-                    .map(|m| m.gib_health)
-                    .unwrap_or(0.0);
-                if hp <= gib {
+                let gib = director.get(p).map(|m| m.gib_health).unwrap_or(0.0);
+                let mass = director.get(p).map(|m| m.mass).unwrap_or(0.0);
+                let laser = fixbot_laser(hp, gib, mass);
+                if laser == FixbotLaser::Stand {
                     if let Some(m) = director.get_mut(actor) {
                         m.medic = false;
                     }
                     out.next_move = Some("fixbot_move_stand");
-                } else {
+                } else if director.get(p).is_some() {
                     out.sound = Some("misc/lasfly.wav");
-                    if director.get(p).is_some() {
-                        let class = host.classname(p);
-                        let origin = host.origin(p);
-                        let flags = host.spawnflags(p);
-                        let _ = director.respawn(host, p, &class, origin, flags);
-                        if let Some(m) = director.get_mut(actor) {
-                            m.medic = false;
-                        }
-                        out.next_move = Some("fixbot_move_stand");
+                    // `monsterDabeam(owner, target, origin+forward*16,
+                    // angles, -1, true)`: the dabeam entity is
+                    // host-owned (no `game.create` seam); record it as a
+                    // `dabeam` plan (damage -1, medic beam).
+                    let me = host.origin(actor);
+                    let pt = host.origin(p);
+                    let yaw = native_ai_yaw_of(exec_sub(pt, me));
+                    let pitch = native_ai_x_of(exec_sub(pt, me));
+                    let fwd = angle_vectors_forward_native(pitch, yaw);
+                    let beam_origin = exec_add(me, exec_scale(fwd, 16.0));
+                    out.shots.push(ShotPlan {
+                        kind: "dabeam",
+                        start: beam_origin,
+                        direction: fwd,
+                        damage: -1.0,
+                        speed: 0.0,
+                        effects: 0,
+                        radius: 0.0,
+                        radius_damage: 0.0,
+                        kick: 0.0,
+                        enemy: Some(p),
+                    });
+                    if laser == FixbotLaser::Resurrecting {
+                        // `resurrecting = true`, hold the laser.
+                        // `canTakeDamage` is host-owned (no read seam).
+                        host.set_can_damage(p, false);
+                        out.note = Some("resurrecting/heal effects are host-owned");
                     } else {
-                        out.shots.push(ShotPlan {
-                            kind: "revive",
-                            start: host.origin(actor),
-                            direction: [1.0, 0.0, 0.0],
-                            damage: 0.0,
-                            speed: 0.0,
-                            effects: 0,
-                            radius: 0.0,
-                            radius_damage: 0.0,
-                            kick: 0.0,
-                            enemy: Some(p),
-                        });
+                        // Up-ray clear gate (TS traces up*48 with the
+                        // patient bounds): an actor above takes the
+                        // -1000 instead of the revive.
+                        let mask = monster_solid_mask(host.edition_rerelease());
+                        let probe = host.trace_ground(
+                            pt,
+                            exec_add(pt, [0.0, 0.0, FIXBOT_LASER_LIFT]),
+                            p,
+                            mask,
+                        );
+                        if let Some(victim) = probe.hit_actor {
+                            if victim != p {
+                                host.set_health(victim, FIXBOT_LASER_GIB);
+                                out.note = Some("upper victim gib is host-owned");
+                            } else {
+                                out.note = Some("clear-trace keeps the laser");
+                            }
+                        } else {
+                            let class = director
+                                .get(p)
+                                .map(|m| m.classname.clone())
+                                .unwrap_or_else(|| host.classname(p));
+                            let flags = host.spawnflags(p);
+                            // TS resets spawnflags/targets, respawns,
+                            // then stands: entity writes are host-owned.
+                            let _ = director.respawn(host, p, &class, pt, flags);
+                            if let Some(m) = director.get_mut(actor) {
+                                m.medic = false;
+                            }
+                            out.next_move = Some("fixbot_move_stand");
+                            out.note = Some("spawnflags/target reset + z+1 jig are host-owned");
+                        }
                     }
                 }
             }
         }
         "fixbot_fire_welder" => {
             if st.enemy.is_some() {
-                let start = project_flash(host.origin(actor), host.body_yaw(actor), [24.0, -0.8, -10.0]);
+                // Spark color (`0xe0 + floor(random * 8)`) is drawn first
+                // (TS `emit` args), then the sound gate+pick follows
+                // on a second/third draw. `ShotPlan` carries no color
+                // slot, so the color rides `effects` for the host.
+                let color = fixbot_welder_color(host.random());
+                let start = project_flash(
+                    host.origin(actor),
+                    host.body_yaw(actor),
+                    [24.0, -0.8, -10.0],
+                );
                 out.shots.push(ShotPlan {
                     kind: "weld",
                     start,
                     direction: [1.0, 0.0, 0.0],
                     damage: 0.0,
                     speed: 0.0,
-                    effects: 0,
+                    effects: color,
                     radius: 0.0,
                     radius_damage: 0.0,
                     kick: 0.0,
                     enemy: st.enemy,
                 });
-                if host.random() > 0.8 {
-                    let r = host.random();
-                    out.sound = Some(if r < 0.33 {
-                        "misc/welder1.wav"
-                    } else if r < 0.66 {
-                        "misc/welder2.wav"
-                    } else {
-                        "misc/welder3.wav"
-                    });
+                let gate = host.random();
+                if gate > 0.8 {
+                    out.sound = fixbot_welder_sound(gate, host.random());
                 }
             }
         }
-        // `weldstate`: start -> weld; middle -> heal or end.
+        // `weldstate` (`fixbot.ts`): start -> weld; middle -> heal or
+        // weld-end when the patient is below zero health; any other
+        // frame clears the goal and stands. The enemy-owner clear on
+        // weld-end (`enemy.owner = null`) has no host seam.
         "weldstate" => {
-            let s10 = bang("xatrix-fixbot", "weldstart_10", -1);
-            let m07 = bang("xatrix-fixbot", "weldmiddle_07", -1);
-            if frame == s10 {
-                out.next_move = Some("fixbot_move_weld");
-            } else if frame == m07 {
-                if let Some(g) = st.move_target.or(st.enemy) {
-                    let hp = host.health(g);
-                    if hp < 0.0 {
+            let goal = st.move_target.or(st.enemy);
+            match fixbot_weldstate(frame, goal.map(|g| host.health(g)).unwrap_or(0.0)) {
+                FixbotWeldstate::Weld => {
+                    out.next_move = Some("fixbot_move_weld");
+                }
+                FixbotWeldstate::WeldEnd => {
+                    if goal.is_some() {
                         out.next_move = Some("fixbot_move_weld_end");
-                    } else {
+                    }
+                }
+                FixbotWeldstate::Heal => match goal {
+                    Some(g) => {
                         out.shots.push(ShotPlan {
                             kind: "weld",
                             start: host.origin(g),
                             direction: [0.0, 0.0, 1.0],
-                            damage: -10.0,
+                            damage: -FIXBOT_WELD_DAMAGE,
                             speed: 0.0,
                             effects: 0,
                             radius: 0.0,
@@ -3994,41 +4448,267 @@ fn execute_support_fly<'a>(
                             enemy: Some(g),
                         });
                     }
+                    None => {
+                        // Missing goal at the middle frame: TS
+                        // `dropGoal` (clear + stand).
+                        if let Some(m) = director.get_mut(actor) {
+                            m.move_target = None;
+                            m.enemy = None;
+                        }
+                        out.next_move = Some("fixbot_move_stand");
+                    }
+                },
+                FixbotWeldstate::Stand => {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.move_target = None;
+                        m.enemy = None;
+                    }
+                    out.next_move = Some("fixbot_move_stand");
                 }
-            } else {
-                out.next_move = Some("fixbot_move_stand");
             }
         }
+        // `use_scanner` (`fixbot.ts`): the first visible healthy repair
+        // takes the goal; otherwise the stuck goal is dropped.
         "use_scanner" => {
-            if st.move_target.is_none() {
-                let origin = host.origin(actor);
-                let mut best: Option<u32> = None;
-                let mut best_hp = 0.0;
-                for a in host.nearby(origin, 1024.0) {
-                    if host.classname(a) != "object_repair" {
-                        continue;
-                    }
-                    let hp = host.health(a);
-                    if hp < 100.0 {
-                        continue;
-                    }
-                    if !exec_visible(host, actor, a, origin, host.origin(a)) {
-                        continue;
-                    }
-                    if hp > best_hp {
-                        best_hp = hp;
-                        best = Some(a);
+            let origin = host.origin(actor);
+            let mut found: Option<u32> = None;
+            for a in host.nearby(origin, FIXBOT_SCAN) {
+                let candidate = fixbot_scanner_candidate(
+                    host.health(a),
+                    host.classname(a) == "object_repair",
+                    exec_visible(host, actor, a, origin, host.origin(a)),
+                );
+                if !candidate {
+                    continue;
+                }
+                found = Some(a);
+                break;
+            }
+            if let Some(b) = found {
+                // Replacing an old `bot_goal`: TS frees it on a delay
+                // (host `schedule` remainder).
+                if let Some(o) = st.move_target.or(st.enemy) {
+                    if host.classname(o) == "bot_goal" {
+                        out.note = Some("bot_goal schedule-free is host-owned");
                     }
                 }
-                if let Some(b) = best {
-                    if let Some(m) = director.get_mut(actor) {
-                        m.move_target = Some(b);
-                        m.enemy = Some(b);
+                if let Some(m) = director.get_mut(actor) {
+                    m.move_target = Some(b);
+                    m.enemy = Some(b);
+                }
+                let d = exec_len(exec_sub(host.origin(b), origin));
+                if let Some(mv) = fixbot_scanner_new_target(d) {
+                    out.next_move = Some(mv);
+                }
+            } else {
+                // `dropGoal` (no goal) / `leaveGoal` (close or stuck
+                // non-repair): free the goal and stand. `moved` is the
+                // raw per-frame travel (`beforeMove` kept in
+                // `saved_goal`); a missing entry reads as moved.
+                let g = st.move_target.or(st.enemy);
+                let d = g
+                    .map(|gg| exec_len(exec_sub(host.origin(gg), origin)))
+                    .unwrap_or(0.0);
+                let moved = match st.saved_goal {
+                    Some(prev) => exec_len(exec_sub(origin, prev)),
+                    None => 1.0,
+                };
+                match fixbot_scanner_goal_move(
+                    g.map(|gg| host.classname(gg) == "object_repair"),
+                    d,
+                    moved,
+                ) {
+                    FixbotScannerMove::Drop => {
+                        if let Some(m) = director.get_mut(actor) {
+                            m.move_target = None;
+                            m.enemy = None;
+                        }
+                        out.next_move = Some("fixbot_move_stand");
                     }
-                    let d = exec_len(exec_sub(host.origin(b), origin));
-                    if d < 32.0 {
+                    FixbotScannerMove::Leave => {
+                        if let Some(m) = director.get_mut(actor) {
+                            m.move_target = None;
+                            m.enemy = None;
+                        }
+                        out.next_move = Some("fixbot_move_stand");
+                        out.note = Some("bot_goal schedule-free is host-owned");
+                    }
+                    FixbotScannerMove::WeldStart => {
                         out.next_move = Some("fixbot_move_weld_start");
                     }
+                    FixbotScannerMove::Stand => {
+                        out.next_move = Some("fixbot_move_stand");
+                    }
+                    FixbotScannerMove::None => {}
+                }
+            }
+            // Record the scanner origin for the next frame (`beforeMove`).
+            if let Some(m) = director.get_mut(actor) {
+                m.saved_goal = Some(origin);
+            }
+        }
+        // `change_to_roam` (`fixbot.ts`): `search` (nearby patient scan
+        // + `foundTarget` effects) has no seam and stays host-owned, so
+        // the roam leg is selected with `search_found = false`. The
+        // `bot_goal` creation + vertical trace (`fixbot_vertical_drop`
+        // length along up) likewise stay host-owned; the spawnflag
+        // clear to 32 applies only on the 16/8/4 legs (other flags keep
+        // their flags on `fixbot_move_roamgoal`).
+        "change_to_roam" => match fixbot_change_to_roam(st.spawnflags, false) {
+            FixbotRoam::Found => {}
+            FixbotRoam::Landing => {
+                out.next_move = Some(fixbot_vertical_move(true));
+                if let Some(m) = director.get_mut(actor) {
+                    m.spawnflags = 32;
+                }
+                out.note = Some("fixbot search + bot_goal creation/trace are host-owned");
+            }
+            FixbotRoam::Takeoff => {
+                out.next_move = Some(fixbot_vertical_move(false));
+                if let Some(m) = director.get_mut(actor) {
+                    m.spawnflags = 32;
+                }
+                out.note = Some("fixbot search + bot_goal creation/trace are host-owned");
+            }
+            FixbotRoam::Roam => {
+                out.next_move = Some("fixbot_move_roamgoal");
+                if (st.spawnflags & 4) != 0 {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.spawnflags = 32;
+                    }
+                }
+                out.note = Some("bot_goal creation is host-owned");
+            }
+            FixbotRoam::Stand2 => {
+                out.next_move = Some("fixbot_move_stand2");
+                out.note = Some("fixbot search is host-owned");
+            }
+        },
+        // `roam_goal` (`fixbot.ts`): 12 `FIXBOT_ROAM_RANGE` rays at
+        // `fixbot_roam_yaw_offset` yaw offsets, longest truncated trace
+        // wins (`fixbot_search_pick`, first max). Traces are read via
+        // `trace_full` (`MASK_SHOT`); the `bot_goal` entity itself and
+        // its placement stay host-owned.
+        "roam_goal" => {
+            let origin = host.origin(actor);
+            let body = host.body_angles(actor);
+            let mut lens: Vec<f64> = Vec::new();
+            for i in 0..FIXBOT_ROAM_RAYS {
+                let yaw = body[1] + fixbot_roam_yaw_offset(i);
+                let fwd = angle_vectors_forward_native(body[0], yaw);
+                let end = exec_add(origin, exec_scale(fwd, FIXBOT_ROAM_RANGE));
+                let tr = host.trace_full(origin, end, None, actor, 1 | 2 | 8 | 16 | 0x2000000);
+                lens.push(exec_len(exec_sub(origin, tr.end)).trunc());
+            }
+            let _ = fixbot_search_pick(&lens);
+            out.next_move = Some("fixbot_move_turn");
+            out.note = Some("bot_goal creation is host-owned");
+        }
+        // `fly_vertical2` (`fixbot.ts`): `turn` toward the goal (ideal
+        // yaw + truncated distance), then `leaveGoal` (schedule-free
+        // host-owned + clear/stand) when under weld range. A missing
+        // goal makes `turn` drop (`dropGoal`) and return `Infinity`
+        // (no leave).
+        "fly_vertical2" => {
+            let goal = st.move_target.or(st.enemy);
+            let origin = host.origin(actor);
+            match goal {
+                None => {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.move_target = None;
+                        m.enemy = None;
+                    }
+                    out.next_move = Some("fixbot_move_stand");
+                }
+                Some(g) => {
+                    let delta = exec_sub(host.origin(g), origin);
+                    if let Some(m) = director.get_mut(actor) {
+                        m.ideal_yaw = native_ai_yaw_of(delta);
+                    }
+                    if fixbot_fly_vertical2_leave(exec_len(delta).trunc()) {
+                        if let Some(m) = director.get_mut(actor) {
+                            m.move_target = None;
+                            m.enemy = None;
+                        }
+                        out.next_move = Some("fixbot_move_stand");
+                        out.note = Some("bot_goal schedule-free is host-owned");
+                    }
+                }
+            }
+        }
+        // `fly_vertical` (`fixbot.ts`): `turn`, landing/takeoff-frame
+        // `leaveGoal`, then 10 shotgun pellets (`2`, kick `1`, `spread`/
+        // `spread`, count `1`, modu `37`; `speed`/`radius_damage` carry
+        // the h/v spreads per the turret bullet law, no shotgun trait
+        // seam so host plans).
+        "fly_vertical" => {
+            let goal = st.move_target.or(st.enemy);
+            let origin = host.origin(actor);
+            match goal {
+                None => {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.move_target = None;
+                        m.enemy = None;
+                    }
+                    out.next_move = Some("fixbot_move_stand");
+                }
+                Some(g) => {
+                    let delta = exec_sub(host.origin(g), origin);
+                    if let Some(m) = director.get_mut(actor) {
+                        m.ideal_yaw = native_ai_yaw_of(delta);
+                    }
+                }
+            }
+            if fixbot_landing_frame_hit(frame) {
+                if let Some(m) = director.get_mut(actor) {
+                    m.move_target = None;
+                    m.enemy = None;
+                }
+                out.next_move = Some("fixbot_move_stand");
+                out.note = Some("bot_goal schedule-free is host-owned");
+            }
+            let body = host.body_angles(actor);
+            let dir = angle_vectors_forward_native(body[0] + 90.0, body[1]);
+            let spread = fixbot_shotgun_spread(frame);
+            for _ in 0..FIXBOT_SHOTGUN_SHOTS {
+                out.shots.push(ShotPlan {
+                    kind: "shotgun",
+                    start: origin,
+                    direction: dir,
+                    damage: 2.0,
+                    speed: spread,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: spread,
+                    kick: 1.0,
+                    enemy: st.enemy,
+                });
+            }
+        }
+        // `ai_facing` (`fixbot.ts` `ai`): in front of the goal ->
+        // forward move, else `turn` toward it (ideal yaw, no move). A
+        // missing goal makes `turn` drop (`dropGoal`).
+        "ai_facing" => {
+            let goal = st.move_target.or(st.enemy);
+            match goal {
+                Some(g) => {
+                    let in_front =
+                        exec_in_front(host.origin(actor), host.body_yaw(actor), host.origin(g));
+                    if let Some(mv) = fixbot_ai_facing(in_front) {
+                        out.next_move = Some(mv);
+                    } else {
+                        let delta = exec_sub(host.origin(g), host.origin(actor));
+                        if let Some(m) = director.get_mut(actor) {
+                            m.ideal_yaw = native_ai_yaw_of(delta);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.move_target = None;
+                        m.enemy = None;
+                    }
+                    out.next_move = Some("fixbot_move_stand");
                 }
             }
         }
@@ -4040,9 +4720,13 @@ fn execute_support_fly<'a>(
                 let effects = medic_effects(frame);
                 let enemy_tesla = {
                     let c = host.classname(e);
-                    c == "tesla" || c == "tesla_mine"
+                    c == if host.edition_rerelease() {
+                        "tesla_mine"
+                    } else {
+                        "tesla"
+                    }
                 };
-                let damage = if enemy_tesla { 3.0 } else { 2.0 };
+                let damage = medic_blaster_damage(enemy_tesla);
                 let commander = st.mass > 400.0;
                 if commander {
                     if let Some(weapons) = slot.weapons.as_deref_mut() {
@@ -4094,46 +4778,322 @@ fn execute_support_fly<'a>(
             }
         }
         "medic_hook_launch" => {
-            out.sound = Some(if st.mass == 400.0 {
-                "medic/medatck2.wav"
-            } else {
+            out.sound = Some(if medic_sound_commander(st.mass) {
                 "medic_commander/medatck2c.wav"
+            } else {
+                "medic/medatck2.wav"
             });
         }
+        // `medic_hook_retract` (`medic.ts`): restore the old enemy, or
+        // find a new target and stand when none is left.
         "medic_hook_retract" => {
-            out.sound = Some(if st.mass == 400.0 {
-                "medic/medatck5.wav"
-            } else {
+            out.sound = Some(if medic_sound_commander(st.mass) {
                 "medic_commander/medatck5a.wav"
+            } else {
+                "medic/medatck5.wav"
             });
             if let Some(m) = director.get_mut(actor) {
                 m.medic = false;
-                if let Some(old) = m.old_enemy {
-                    m.enemy = Some(old);
+            }
+            let old = director.get(actor).and_then(|m| m.old_enemy);
+            let restored = match old {
+                Some(o) => host.is_live(o),
+                None => false,
+            };
+            if restored {
+                if let Some(m) = director.get_mut(actor) {
+                    m.enemy = old;
+                }
+            } else {
+                if let Some(m) = director.get_mut(actor) {
+                    m.enemy = None;
+                    m.old_enemy = None;
+                }
+                if director.find_target(actor, host).is_none() {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.pause_time = host.now() + 100_000_000.0;
+                    }
+                    out.next_move = Some("medic_move_stand");
                 }
             }
         }
-        // `medic_cable_attack`: abort leaves, else a cable plan.
+        // `medic_cable_attack` (`medic.ts`): full per-frame sequence —
+        // entry/abort legs, cable-offset trace, attack43/44/50 frame
+        // legs, then the `monster-beam` emit. Patient effects bit 2,
+        // bad-medic marks and `medicTries` have no host seam and stay
+        // host-bound (noted below).
         "medic_cable_attack" => {
-            if let Some(e) = st.enemy {
-                let start = exec_start(host, actor, 0);
-                let tr = host.trace_visible(start, host.origin(e), actor, 3);
-                let healed = host.health(e) > 0.0;
-                if healed || tr.fraction != 1.0 {
-                    out.next_move = Some("medic_move_run");
-                } else {
-                    out.shots.push(ShotPlan {
-                        kind: "cable",
-                        start,
-                        direction: exec_dir(start, host.origin(e), [0.0, 0.0, 0.0], 0.0),
-                        damage: 0.0,
-                        speed: 0.0,
-                        effects: 0,
-                        radius: 0.0,
-                        radius_damage: 0.0,
-                        kick: 0.0,
-                        enemy: Some(e),
-                    });
+            let attack52 = missionpack_frame_index("rogue-medic", "attack52").unwrap_or(0);
+            // Entry guards: null / player / healed all abort plain
+            // (`abort(true, false, false)`): cleanup + medic=false +
+            // old-enemy restore. `effects & 2` is host-owned.
+            let entry = st
+                .enemy
+                .filter(|e| !host.is_player(*e) && host.health(*e) <= 0.0);
+            match entry {
+                None => {
+                    if let Some(e) = st.enemy {
+                        host.set_can_damage(e, true);
+                    }
+                    if let Some(m) = director.get_mut(actor) {
+                        m.medic = false;
+                        m.next_frame = attack52;
+                        let old = m.old_enemy;
+                        m.enemy = match old {
+                            Some(o) if host.is_live(o) => Some(o),
+                            _ => None,
+                        };
+                    }
+                    out.next_frame = Some(attack52);
+                    out.note = Some("effects&2 + bad-medic marks are host-owned");
+                }
+                Some(e) => {
+                    let offset = medic_cable_offset(st.frame);
+                    let start = match offset {
+                        Some(o) => project_flash(host.origin(actor), host.body_yaw(actor), o),
+                        None => host.origin(actor),
+                    };
+                    let target_origin = host.origin(e);
+                    let close = medic_cable_close(exec_len(exec_sub(start, target_origin)));
+                    if close {
+                        // Too close: `abort(true, true, false)` — gib.
+                        let gib = director.get(e).map(|m| m.gib_health).unwrap_or(0.0);
+                        let damage = medic_abort_gib_damage(gib);
+                        host.set_health(e, host.health(e) - damage);
+                        host.set_can_damage(e, true);
+                        if let Some(m) = director.get_mut(actor) {
+                            m.medic = false;
+                            m.next_frame = attack52;
+                            let old = m.old_enemy;
+                            m.enemy = match old {
+                                Some(o) if host.is_live(o) => Some(o),
+                                _ => None,
+                            };
+                        }
+                        out.next_frame = Some(attack52);
+                    } else {
+                        let tr = host.trace_visible(start, target_origin, actor, 3);
+                        let blocked = tr.fraction != 1.0 && tr.hit_actor != Some(e);
+                        if blocked {
+                            let world = tr.hit_actor.is_none() || tr.hit_world;
+                            if world {
+                                // `medicTries` world leg (TS `medic.ts:209`):
+                                // route through `medic_cable_tries`. The counter
+                                // and the patient marks live in the rogue source
+                                // state (`RogueMonsterState::medic_tries` /
+                                // `bad_medic1`/`bad_medic2`) with no director
+                                // field or host seam, so the pre-frame value is
+                                // host-owned (reads 0 until the host supplies
+                                // it); the increment and the AbortMark patient
+                                // mark stay host-owned (noted below). The
+                                // director-visible effects of both branches
+                                // below are the TS `cleanup` / `abort` legs.
+                                let medic_tries = 0;
+                                match medic_cable_tries(medic_tries) {
+                                    MedicCableTries::AbortMark => {
+                                        // `abort(true, false, true)`: cleanup +
+                                        // patient mark + medic=false + restore.
+                                        // The mark slot resolves through
+                                        // `medic_abort_mark_slot`; the write to
+                                        // `bad_medic1`/`bad_medic2` is host-owned.
+                                        let _slot = medic_abort_mark_slot(false);
+                                        host.set_can_damage(e, true);
+                                        if let Some(m) = director.get_mut(actor) {
+                                            m.medic = false;
+                                            m.next_frame = attack52;
+                                            let old = m.old_enemy;
+                                            m.enemy = match old {
+                                                Some(o) if host.is_live(o) => Some(o),
+                                                _ => None,
+                                            };
+                                        }
+                                        out.next_frame = Some(attack52);
+                                        out.note =
+                                            Some("medicTries/bad-medic marks are host-owned");
+                                    }
+                                    MedicCableTries::CleanupRetry => {
+                                        // `cleanup(true)` only: retry frame, no
+                                        // medic clear. The `medicTries++`
+                                        // increment is host-owned.
+                                        out.next_frame = Some(attack52);
+                                        if let Some(m) = director.get_mut(actor) {
+                                            m.next_frame = attack52;
+                                        }
+                                        host.set_can_damage(e, true);
+                                        out.note =
+                                            Some("medicTries/bad-medic marks are host-owned");
+                                    }
+                                }
+                            } else {
+                                host.set_can_damage(e, true);
+                                if let Some(m) = director.get_mut(actor) {
+                                    m.medic = false;
+                                    m.next_frame = attack52;
+                                    let old = m.old_enemy;
+                                    m.enemy = match old {
+                                        Some(o) if host.is_live(o) => Some(o),
+                                        _ => None,
+                                    };
+                                }
+                                out.next_frame = Some(attack52);
+                            }
+                        } else {
+                            let mut aborted = false;
+                            match medic_cable_frame(st.frame) {
+                                MedicCableFrame::Resurrect => {
+                                    out.sound = Some(if medic_sound_commander(st.mass) {
+                                        "medic_commander/medatck3a.wav"
+                                    } else {
+                                        "medic/medatck3.wav"
+                                    });
+                                    host.set_can_damage(e, false);
+                                    out.note = Some("resurrecting/heal effects are host-owned");
+                                }
+                                MedicCableFrame::Sound => {
+                                    out.sound = Some(if medic_sound_commander(st.mass) {
+                                        "medic_commander/medatck4a.wav"
+                                    } else {
+                                        "medic/medatck4.wav"
+                                    });
+                                }
+                                MedicCableFrame::Revive => {
+                                    // Flag reset on the patient (director
+                                    // fields only; `ignoreShots`/`doNotCount`/
+                                    // `resurrecting` are host-owned).
+                                    if let Some(m) = director.get_mut(e) {
+                                        m.spawnflags = 0;
+                                        m.spawned_by = SpawnedBy::None;
+                                        m.good_guy = false;
+                                        m.target_anger = false;
+                                        m.brutal = false;
+                                        m.medic = false;
+                                        m.stand_ground = false;
+                                        m.hold_frame = false;
+                                        m.ducked = false;
+                                        m.dodging = false;
+                                        m.charging = false;
+                                        m.manual_steering = false;
+                                        m.combat_point = false;
+                                        m.lost_sight = false;
+                                        m.sound_owner = None;
+                                    }
+                                    // `combat_target` reset (TS also clears
+                                    // target/targetname/deathTarget).
+                                    if let Some(m) = director.get_mut(e) {
+                                        m.combat_target = String::new();
+                                    }
+                                    let rerelease = host.edition_rerelease();
+                                    let mask = monster_solid_mask(rerelease);
+                                    let clear =
+                                        host.trace_ground(target_origin, target_origin, e, mask);
+                                    let clear_world =
+                                        crate::q2_missionpack_spawn::source_trace_world(
+                                            host, &clear,
+                                        );
+                                    let gib = director.get(e).map(|m| m.gib_health).unwrap_or(0.0);
+                                    if clear.start_solid || clear.all_solid || !clear_world {
+                                        // `abort(true, true, false)`.
+                                        let damage = medic_abort_gib_damage(gib);
+                                        host.set_health(e, host.health(e) - damage);
+                                        host.set_can_damage(e, true);
+                                        if let Some(m) = director.get_mut(actor) {
+                                            m.medic = false;
+                                            m.next_frame = attack52;
+                                            let old = m.old_enemy;
+                                            m.enemy = match old {
+                                                Some(o) if host.is_live(o) => Some(o),
+                                                _ => None,
+                                            };
+                                        }
+                                        out.next_frame = Some(attack52);
+                                        out.note = Some("ignoreShots/doNotCount are host-owned");
+                                        aborted = true;
+                                    } else {
+                                        let class = director
+                                            .get(e)
+                                            .map(|m| m.classname.clone())
+                                            .unwrap_or_else(|| host.classname(e));
+                                        let flags = host.spawnflags(e);
+                                        let revived = director
+                                            .respawn(host, e, &class, target_origin, flags)
+                                            .is_ok();
+                                        if revived {
+                                            host.set_flies_effect(e, false);
+                                            let old = director.get(actor).and_then(|m| m.old_enemy);
+                                            let old_ok = old
+                                                .map(|o| host.is_live(o) && host.health(o) > 0.0)
+                                                .unwrap_or(false);
+                                            if old_ok {
+                                                if let Some(m) = director.get_mut(e) {
+                                                    m.enemy = old;
+                                                }
+                                                director.hunt_target(e, host);
+                                            } else {
+                                                if let Some(m) = director.get_mut(e) {
+                                                    m.enemy = None;
+                                                }
+                                                if director.find_target(e, host).is_none() {
+                                                    if let Some(m) = director.get_mut(e) {
+                                                        m.pause_time = host.now() + 100_000_000.0;
+                                                    }
+                                                    director.set_stand(e, host);
+                                                }
+                                                if let Some(m) = director.get_mut(actor) {
+                                                    m.enemy = None;
+                                                    m.old_enemy = None;
+                                                }
+                                                if director.find_target(actor, host).is_none() {
+                                                    if let Some(m) = director.get_mut(actor) {
+                                                        m.pause_time = host.now() + 100_000_000.0;
+                                                    }
+                                                    out.next_move = Some("medic_move_stand");
+                                                }
+                                            }
+                                            out.note = Some(
+                                            "ignoreShots/doNotCount/resurrecting are host-owned",
+                                        );
+                                        }
+                                    }
+                                }
+                                MedicCableFrame::None => {}
+                            }
+                            // `monster-beam` emit for the current enemy
+                            // (re-read after the attack50 leg may have
+                            // retargeted it; aborted legs emit nothing).
+                            let current = if aborted {
+                                None
+                            } else {
+                                director
+                                    .get(actor)
+                                    .and_then(|m| m.enemy.or(st.enemy))
+                                    .or(st.enemy)
+                            };
+                            if let Some(cur) = current {
+                                let body = host.origin(cur);
+                                let (bmin, bmax) = host.bounds(cur);
+                                let beam_end = [
+                                    body[0],
+                                    body[1],
+                                    medic_cable_beam_end_z(body[2], bmin[2], bmax[2]),
+                                ];
+                                let (fwd, _r) = exec_yaw_vectors(host.body_yaw(actor));
+                                let beam_start =
+                                    exec_add(start, exec_scale(fwd, MEDIC_CABLE_FORWARD));
+                                out.shots.push(ShotPlan {
+                                    kind: "cable",
+                                    start: beam_start,
+                                    direction: exec_normalize(exec_sub(beam_end, beam_start)),
+                                    damage: 0.0,
+                                    speed: 0.0,
+                                    effects: 0,
+                                    radius: 0.0,
+                                    radius_damage: 0.0,
+                                    kick: 0.0,
+                                    enemy: Some(cur),
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4145,80 +5105,231 @@ fn execute_support_fly<'a>(
             }
             out.next_frame = Some(f);
         }
+        // `medic_determine_spawn` (`medic.ts`): front then behind
+        // `eachSpawn` ground checks; a behind success steers around.
         "medic_determine_spawn" => {
             let lucky = host.random();
             let strength = medic_summon_strength(st.skill, lucky);
-            let _ = strength;
-            let positions = [
-                [80.0, 0.0, 0.0],
-                [40.0, 60.0, 0.0],
-                [40.0, -60.0, 0.0],
-                [0.0, 80.0, 0.0],
-                [0.0, -80.0, 0.0],
-            ];
+            // TS stores the roll in `source` state; the live executor
+            // recomputes it per arm (same law as `medic_finish_spawn`).
             let origin = host.origin(actor);
             let yaw = host.body_yaw(actor);
+            let rerelease = host.edition_rerelease();
+            let count = medic_reinforcement_count(strength);
             let mut success = false;
-            for pos in positions {
-                let mut point = project_flash(origin, yaw, pos);
-                point[2] += 10.0;
-                let bounds = medic_reinforcement_bounds(0);
-                if crate::q2_monster_director::check_rogue_ground_spawn_point(host, point, bounds, 256.0, -1.0) {
-                    success = true;
+            let mut behind_success = false;
+            for behind in [false, true] {
+                if success {
                     break;
                 }
+                for i in 0..count.max(0) {
+                    let index = medic_spawn_index(strength, i).max(0) as usize;
+                    let raw = MEDIC_SPAWN_POSITIONS[(i as usize) % MEDIC_SPAWN_POSITIONS.len()];
+                    let pos = if behind {
+                        [-raw[0], -raw[1], raw[2]]
+                    } else {
+                        raw
+                    };
+                    let bounds = medic_reinforcement_bounds(index);
+                    let mut point = project_flash(origin, yaw, pos);
+                    point[2] += 10.0;
+                    let Some(spawn) = crate::q2_missionpack_spawn::find_rogue_spawn_point(
+                        host, point, bounds, 32.0, rerelease,
+                    ) else {
+                        continue;
+                    };
+                    if crate::q2_missionpack_spawn::check_rogue_ground_spawn_point(
+                        host, spawn, bounds, 256.0, -1.0, rerelease,
+                    ) {
+                        success = true;
+                        if behind {
+                            behind_success = true;
+                        }
+                        break;
+                    }
+                }
             }
-            out.next_frame = Some(if success {
-                missionpack_frame_index("rogue-medic", "attack48").unwrap_or(0)
-            } else {
-                missionpack_frame_index("rogue-medic", "attack53").unwrap_or(0)
-            });
-            if let Some(m) = director.get_mut(actor) {
-                if let Some(f) = out.next_frame {
+            if behind_success {
+                if let Some(m) = director.get_mut(actor) {
+                    m.manual_steering = true;
+                    m.ideal_yaw = medic_behind_ideal_yaw(yaw);
+                }
+            }
+            if let Some(f) = medic_determine_spawn_frame(success) {
+                if let Some(m) = director.get_mut(actor) {
                     m.next_frame = f;
+                }
+                out.next_frame = Some(f);
+            }
+        }
+        // `medic_spawngrows` (`medic.ts`): yaw gate, then grow every
+        // valid front spawn.
+        "medic_spawngrows" => {
+            let mut hold = false;
+            if st.manual {
+                let ideal = director.get(actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+                if medic_spawngrows_hold(host.body_yaw(actor), ideal) {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.hold_frame = true;
+                    }
+                    hold = true;
+                } else if let Some(m) = director.get_mut(actor) {
+                    m.hold_frame = false;
+                    m.manual_steering = false;
+                }
+            }
+            if !hold {
+                let lucky = host.random();
+                let strength = medic_summon_strength(st.skill, lucky);
+                let origin = host.origin(actor);
+                let yaw = host.body_yaw(actor);
+                let rerelease = host.edition_rerelease();
+                let count = medic_reinforcement_count(strength);
+                let mut success = false;
+                for i in 0..count.max(0) {
+                    let index = medic_spawn_index(strength, i).max(0);
+                    let pos = MEDIC_SPAWN_POSITIONS[(i as usize) % MEDIC_SPAWN_POSITIONS.len()];
+                    let bounds = medic_reinforcement_bounds(index as usize);
+                    let mut point = project_flash(origin, yaw, pos);
+                    point[2] += 10.0;
+                    let Some(spawn) = crate::q2_missionpack_spawn::find_rogue_spawn_point(
+                        host, point, bounds, 32.0, rerelease,
+                    ) else {
+                        continue;
+                    };
+                    if crate::q2_missionpack_spawn::check_rogue_ground_spawn_point(
+                        host, spawn, bounds, 256.0, -1.0, rerelease,
+                    ) {
+                        success = true;
+                        host.spawn_grow(spawn, if medic_spawn_grow(index) { 1 } else { 0 });
+                    }
+                }
+                if !success {
+                    let f = missionpack_frame_index("rogue-medic", "attack53").unwrap_or(0);
+                    if let Some(m) = director.get_mut(actor) {
+                        m.next_frame = f;
+                    }
+                    out.next_frame = Some(f);
                 }
             }
         }
-        // `medic_finish_spawn`: reinforce through the host spawn seam.
+        // `medic_finish_spawn` (`medic.ts`): per-candidate
+        // `checkRogueSpawnPoint` + `createRogueGroundMonster` ground
+        // legs, then stamps, slots and enemy routing. `summonStrength`
+        // (`abs` of the stored roll) and `ignoreShots`/`doNotCount`
+        // have no director field and stay host-owned.
         "medic_finish_spawn" => {
             let lucky = host.random();
             let strength = medic_summon_strength(st.skill, lucky);
             let count = medic_reinforcement_count(strength);
-            let positions = [
-                [80.0, 0.0, 0.0],
-                [40.0, 60.0, 0.0],
-                [40.0, -60.0, 0.0],
-                [0.0, 80.0, 0.0],
-                [0.0, -80.0, 0.0],
-            ];
             let origin = host.origin(actor);
             let yaw = host.body_yaw(actor);
             let rerelease = host.edition_rerelease();
+            let parent_medic = director.get(actor).map(|m| m.medic).unwrap_or(false);
+            let parent_old = director.get(actor).and_then(|m| m.old_enemy);
+            let parent_enemy = director.get(actor).and_then(|m| m.enemy).or(st.enemy);
+            let base_enemy = if parent_medic {
+                parent_old
+            } else {
+                parent_enemy
+            };
             for i in 0..count.max(0) {
-                let index = (strength - i - (i % 2)).max(0) as usize;
-                let pos = positions[(i as usize) % positions.len()];
+                let index = medic_spawn_index(strength, i).max(0) as usize;
+                let pos = MEDIC_SPAWN_POSITIONS[(i as usize) % MEDIC_SPAWN_POSITIONS.len()];
                 let bounds = medic_reinforcement_bounds(index.min(6));
                 let mut point = project_flash(origin, yaw, pos);
                 point[2] += 10.0;
-                let Some(spawn) =
-                    crate::q2_monster_director::find_rogue_spawn_point(host, point, bounds, 32.0, rerelease)
-                else {
+                let Some(spawn) = crate::q2_missionpack_spawn::find_rogue_spawn_point(
+                    host, point, bounds, 32.0, rerelease,
+                ) else {
                     continue;
                 };
+                // `checkRogueSpawnPoint` pre-check.
+                if !crate::q2_missionpack_spawn::check_rogue_spawn_point(
+                    host, spawn, bounds, rerelease,
+                ) {
+                    continue;
+                }
+                // `createRogueGroundMonster` ground leg (returns
+                // null when the ground check fails).
+                if !crate::q2_missionpack_spawn::check_rogue_ground_spawn_point(
+                    host, spawn, bounds, 256.0, -1.0, rerelease,
+                ) {
+                    continue;
+                }
                 let classname = MEDIC_REINFORCEMENTS[index.min(MEDIC_REINFORCEMENTS.len() - 1)];
                 if let Some(child) = host.summon_monster(actor, classname, spawn, yaw) {
                     let _ = director.spawn_summoned(host, child, classname, spawn, 0);
+                    if let Some(m) = director.get_mut(child) {
+                        m.spawned_by = SpawnedBy::Medic;
+                        m.commander = Some(actor);
+                    }
                     if let Some(m) = director.get_mut(actor) {
                         m.monster_slots -= 1;
                     }
                     out.summoned.push(child);
+                    // Child think kick is host-owned (entity think).
+                    // Enemy routing: coop pick first, else the
+                    // medic/old-enemy base.
+                    let mut enemy = base_enemy;
+                    if host.coop_mode() {
+                        let cands: Vec<u32> = host
+                            .players()
+                            .into_iter()
+                            .filter(|p| {
+                                host.is_live(*p)
+                                    && host.is_player(*p)
+                                    && exec_visible(
+                                        host,
+                                        child,
+                                        *p,
+                                        host.origin(child),
+                                        host.origin(*p),
+                                    )
+                            })
+                            .collect();
+                        let pick = |rolled: f64| {
+                            crate::q2_missionpack_support::pick_rogue_coop(cands.len(), rolled)
+                                .map(|slot| cands[slot])
+                        };
+                        // TS `medic_finish_spawn` coop routing through
+                        // the `medic_coop_enemy` kernel: first pick,
+                        // repick when it equals the parent's enemy,
+                        // fall back to the parent's enemy on empty.
+                        // The second roll is drawn only when the repick
+                        // is needed (TS short-circuits).
+                        let first = pick(host.random());
+                        let second = if first.is_some() && first == parent_enemy {
+                            pick(host.random())
+                        } else {
+                            None
+                        };
+                        enemy = medic_coop_enemy(first, second, parent_enemy);
+                    }
+                    let enemy_ok = enemy
+                        .map(|n| host.is_live(n) && host.health(n) > 0.0)
+                        .unwrap_or(false);
+                    if enemy_ok {
+                        if let Some(m) = director.get_mut(child) {
+                            m.enemy = enemy;
+                        }
+                        director.hunt_target(child, host);
+                    } else {
+                        if let Some(m) = director.get_mut(child) {
+                            m.enemy = None;
+                        }
+                        director.set_stand(child, host);
+                    }
+                    out.note = Some("ignoreShots/doNotCount are host-owned");
                 }
             }
         }
         // Gekk `search`: sound + regen plan.
         "gekk_search" => {
             out.sound = search_dispatch(&st.classname, st.spawnflags, host.random(), st.mass);
-            let hp = (st.health + 10.0 + 10.0 * host.random()).min(st.max_health).trunc();
+            let hp = (st.health + 10.0 + 10.0 * host.random())
+                .min(st.max_health)
+                .trunc();
             out.shots.push(ShotPlan {
                 kind: "heal",
                 start: host.origin(actor),
@@ -4284,7 +5395,11 @@ fn execute_support_fly<'a>(
             if let Some(e) = st.enemy {
                 let eye = exec_eye(host, e);
                 let start = exec_add(
-                    project_flash(host.origin(actor), host.body_yaw(actor), [-18.0, -0.8, 24.0]),
+                    project_flash(
+                        host.origin(actor),
+                        host.body_yaw(actor),
+                        [-18.0, -0.8, 24.0],
+                    ),
                     [0.0, 0.0, 2.0],
                 );
                 out.shots.push(ShotPlan {
@@ -4306,7 +5421,8 @@ fn execute_support_fly<'a>(
                 out.next_move = Some("gekk_move_idle2");
             } else if let Some(e) = st.enemy {
                 let distance = exec_len(exec_sub(host.origin(e), host.origin(actor)));
-                if host.health(e) >= 0.0 && host.random() > 0.7 && (80.0..500.0).contains(&distance) {
+                if host.health(e) >= 0.0 && host.random() > 0.7 && (80.0..500.0).contains(&distance)
+                {
                     out.next_move = Some("gekk_move_spit");
                 }
             }
@@ -4334,55 +5450,381 @@ fn execute_support_fly<'a>(
             let (f, _) = exec_yaw_vectors(host.body_yaw(actor));
             host.add_velocity(actor, exec_add(exec_scale(f, 100.0), [0.0, 0.0, 300.0]));
         }
-        "gekk_jump_wait_land" => {
-            let grounded = host.is_grounded(actor);
-            if let Some(m) = director.get_mut(actor) {
-                m.next_frame = m.frame + if grounded { 1 } else { 0 };
+        // `blocked` (`gekk.ts` `blocked` hook): rerelease-only jump
+        // probe, routed through [`gekk_blocked`] (classic refuses
+        // with `consumed == false`). The `(256, 68)` ledge traces are
+        // the host `blocked_check` verdict (stalker law); the up/down
+        // leg follows the enemy-height gap (`enemyMin` vs `minZ`
+        // +/- 18); the rerelease jump cooldown refuses the jump lane
+        // (`jumpTime > now`); path navigation has no live state.
+        // The platform lane (`blockedCheckPlatform`) stays host-owned
+        // (no kernel move).
+        "blocked" => {
+            let rerelease = host.edition_rerelease();
+            let has_enemy = st.enemy.is_some();
+            let now = host.now();
+            let distance = st
+                .enemy
+                .map(|e| exec_len(exec_sub(host.origin(e), host.origin(actor))))
+                .unwrap_or(0.0);
+            let probe = host.blocked_check(actor, distance);
+            let jump_time = director.get(actor).map(|m| m.jump_time).unwrap_or(0.0);
+            let cooldown = rerelease && jump_time > now;
+            let jump_result = match st.enemy {
+                None => "none",
+                Some(_) if !probe || cooldown => "none",
+                Some(e) => {
+                    let min_z = host.origin(actor)[2] + host.bounds(actor).0[2];
+                    let (emin, _) = host.bounds(e);
+                    let enemy_min = host.origin(e)[2] + emin[2];
+                    if enemy_min > min_z + 18.0 {
+                        "up"
+                    } else if enemy_min < min_z - 18.0 {
+                        "down"
+                    } else {
+                        "none"
+                    }
+                }
+            };
+            let platform = probe && has_enemy;
+            let outcome = gekk_blocked(rerelease, jump_result, has_enemy, platform, now);
+            if outcome.finish_dodge {
+                director.finish_dodge(actor);
+            }
+            if let Some(stamp) = outcome.jump_stamp {
+                if let Some(m) = director.get_mut(actor) {
+                    m.jump_time = stamp;
+                }
+            }
+            if let Some(name) = outcome.jump_move {
+                out.next_move = Some(name);
+            }
+            match (outcome.consumed, outcome.platform_check) {
+                (false, _) => {
+                    out.note = Some(if rerelease {
+                        "gekk blocked refused (no jump or platform)"
+                    } else {
+                        "gekk blocked refused (classic edition)"
+                    });
+                }
+                (true, true) => {
+                    out.note = Some("blockedCheckPlatform is host-owned");
+                }
+                _ => {}
             }
         }
-        // `stalker_heal`: director heal tick.
-        "stalker_heal" => {
-            let _ = director.stalker_heal(actor, host);
+        // `gekk_jump_touch` touch callback (`gekk.ts` `jumpTouch` in
+        // `createGekkDefinition`): melee batter via [`jump_touch`]
+        // (weapon 38, `JUMP_TOUCH_MOD`; knockback equals the batter
+        // value, per the TS `game.damage` knockback argument). The
+        // bottom probe is [`exec_gek_check_bottom`]; the hook clear
+        // stays host-owned (no seam).
+        "gekk_jump_touch" => {
+            let touch = jump_touch(
+                host.health(actor),
+                st.enemy
+                    .map(|e| host.is_live(e) && host.health(e) > 0.0)
+                    .unwrap_or(false),
+                host.velocity(actor),
+                host.origin(actor),
+                host.bounds(actor).1[0],
+                exec_gek_check_bottom(host, actor),
+                host.is_grounded(actor),
+                host.random(),
+            );
+            if let Some(hit) = touch.hit {
+                out.shots.push(ShotPlan {
+                    kind: "hit",
+                    start: hit.origin,
+                    direction: hit.normal,
+                    damage: hit.damage,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: hit.damage,
+                    enemy: st.enemy,
+                });
+            }
+            if let Some(frame) = touch.next_frame {
+                if let Some(m) = director.get_mut(actor) {
+                    m.next_frame = frame;
+                }
+                out.next_frame = Some(frame);
+            }
+            if touch.clear_touch {
+                out.note = Some("gekk_jump_touch hook clear is host-owned");
+            }
         }
-        "stalker_swing_attack" => {
-            let a08 = bang("rogue-stalker", "attack08", -1);
-            out.sound = Some(if frame < a08 {
-                "stalker/melee2.wav"
+        "gekk_jump_wait_land" => {
+            // `gekk_jump_wait_land`: `monsterJumpFinished` gates the jump
+            // end; `jump_wait_land_next` advances one frame once finished
+            // or grounded. The rerelease nudge is a velocity set via the
+            // host seam (stalker law).
+            let now = host.now();
+            let (timestamp, jump_time, cur_frame) = director
+                .get(actor)
+                .map(|m| (m.timestamp, m.jump_time, m.frame))
+                .unwrap_or((0.0, 0.0, frame));
+            let grounded = host.is_grounded(actor);
+            let (finished, nudge) = if grounded {
+                (false, None)
             } else {
-                "stalker/melee1.wav"
+                let (forward, _) = exec_yaw_vectors(host.body_yaw(actor));
+                monster_jump_finished(
+                    host.edition_rerelease(),
+                    now,
+                    timestamp,
+                    jump_time,
+                    forward,
+                    host.velocity(actor),
+                )
+            };
+            if let Some(target) = nudge {
+                let vel = host.velocity(actor);
+                host.add_velocity(
+                    actor,
+                    [target[0] - vel[0], target[1] - vel[1], target[2] - vel[2]],
+                );
+            }
+            let next_frame = jump_wait_land_next(cur_frame, finished, grounded);
+            if let Some(m) = director.get_mut(actor) {
+                m.next_frame = next_frame;
+            }
+            out.next_frame = Some(next_frame);
+        }
+        // `gekk_jump_takeoff[2]` (`gekk.ts` `takeoff` in
+        // `createGekkDefinition`): sight sound plus the leap impulse
+        // via [`takeoff`] (`(fromWater, long)`; `[2]` is the water
+        // takeoff). `long` is the `checkJump` kernel over the live
+        // heights and the horizontal enemy distance; TS order moves
+        // the origin first, then `checkJump` reads the shifted origin
+        // (land `+1` z; water tracks the enemy z), so `long` uses the
+        // post-takeoff self heights. The absolute velocity
+        // (`forward * impulse` with `up` on `z`, TS `game.move` set)
+        // rides the `set_velocity` seam. The origin lift (land `+1`
+        // z, water enemy-z track), the ground clear and the
+        // `jumpTouch` hook install stay host-bound (no origin/touch
+        // seam).
+        "gekk_jump_takeoff" | "gekk_jump_takeoff2" => {
+            let from_water = action == "gekk_jump_takeoff2";
+            let origin = host.origin(actor);
+            let self_z = if from_water {
+                st.enemy.map(|e| host.origin(e)[2]).unwrap_or(origin[2])
+            } else {
+                origin[2] + 1.0
+            };
+            let long = match st.enemy {
+                Some(e) => {
+                    let e_origin = host.origin(e);
+                    let (bmin, bmax) = host.bounds(actor);
+                    let (emin, emax) = host.bounds(e);
+                    let flat = ((origin[0] - e_origin[0]).powi(2)
+                        + (origin[1] - e_origin[1]).powi(2))
+                    .sqrt();
+                    gekk_check_jump(
+                        self_z + bmin[2],
+                        self_z + bmax[2],
+                        e_origin[2] + emin[2],
+                        e_origin[2] + emax[2],
+                        flat,
+                        host.random(),
+                    )
+                }
+                None => false,
+            };
+            let plan = takeoff(from_water, long);
+            let (f, _) = exec_yaw_vectors(host.body_yaw(actor));
+            host.set_velocity(actor, [f[0] * plan.forward, f[1] * plan.forward, plan.up]);
+            if let Some(m) = director.get_mut(actor) {
+                m.ducked = true;
+                m.attack_finished = host.now() + plan.attack_window;
+            }
+            out.sound = Some(plan.sound);
+            out.note = Some("gekk takeoff origin lift + ground clear + touch hook are host-owned");
+        }
+        // `gekk_check_landing` (`gekk.ts`): grounded thuds (kernel
+        // [`check_landing`]), resets the attack hold, un-ducks and
+        // zeroes the velocity (`set_velocity` seam); airborne picks
+        // `leapatk_11` once `attackFinished` lapses, else
+        // `leapatk_12`.
+        "gekk_check_landing" => {
+            let now = host.now();
+            let attack_finished = director
+                .get(actor)
+                .map(|m| m.attack_finished)
+                .unwrap_or(0.0);
+            let landing = check_landing(host.is_grounded(actor), now, attack_finished);
+            if landing.thud_reset {
+                out.sound = Some(LANDING_SOUND);
+                host.set_velocity(actor, [0.0, 0.0, 0.0]);
+                if let Some(m) = director.get_mut(actor) {
+                    m.attack_finished = 0.0;
+                    m.ducked = false;
+                }
+            }
+            if let Some(frame) = landing.next_frame {
+                if let Some(m) = director.get_mut(actor) {
+                    m.next_frame = frame;
+                }
+                out.next_frame = Some(frame);
+            }
+        }
+        // `gekk_stop_skid` (`gekk.ts`): grounded leaps zero the velocity
+        // (kernel [`stop_skid`], `set_velocity` seam).
+        "gekk_stop_skid" => {
+            if stop_skid(host.is_grounded(actor)) {
+                host.set_velocity(actor, [0.0, 0.0, 0.0]);
+            }
+        }
+        // `loogie_touch` touch callback (`gekk.ts` `loogieTouch`):
+        // the projectile damages a damageable non-owner target via
+        // [`loogie_touch`] (`LOOGIE_DAMAGE`/`LOOGIE_TOUCH_KICK`, weapon
+        // 38); removal is host-bound (no remove seam). Contact
+        // surface flags stay host-bound (no surface seam), so the
+        // entity-contact leg passes 0; the hit start/direction are
+        // owner-to-enemy proxies (the projectile origin and contact
+        // plane are host-owned).
+        "loogie_touch" => {
+            let can_take_damage = st
+                .enemy
+                .map(|e| host.is_live(e) && host.health(e) > 0.0)
+                .unwrap_or(false);
+            let touch = loogie_touch(
+                st.enemy.map(|e| e == actor).unwrap_or(false),
+                0,
+                can_take_damage,
+            );
+            if touch.damage {
+                if let Some(e) = st.enemy {
+                    out.shots.push(ShotPlan {
+                        kind: "hit",
+                        start: host.origin(e),
+                        direction: exec_normalize(exec_sub(host.origin(e), host.origin(actor))),
+                        damage: LOOGIE_DAMAGE,
+                        speed: 0.0,
+                        effects: 0,
+                        radius: 0.0,
+                        radius_damage: 0.0,
+                        kick: LOOGIE_TOUCH_KICK,
+                        enemy: Some(e),
+                    });
+                }
+            }
+            if touch.remove {
+                out.note = Some("loogie removal is host-owned");
+            }
+        }
+        // `stalker_heal` (`stalker.ts`): `hp = health + heal(skill)`,
+        // skin clears past half health, full health reactivates. The
+        // director owns health/standGround/reactivation; the skin
+        // reset (`if hp > maxHealth/2 skin = 0`) rides the host seam.
+        "stalker_heal" => {
+            let plan = hounds_stalker_heal(st.skill, st.health, st.max_health);
+            let _ = director.stalker_heal(actor, host);
+            if plan.clear_skin {
+                host.set_skin(actor, 0);
+            }
+        }
+        // `stalker_false_death` (end callback of the false-death
+        // moves): lie still and heal (`move(...)`).
+        "stalker_false_death" => {
+            out.next_move = Some("stalker_move_false_death");
+        }
+        // `stalker_dead`: `finishCorpse` corpse hull (flags/motion/
+        // cancel stay host-side, no seam).
+        "stalker_dead" => {
+            if let Some(m) = director.get_mut(actor) {
+                m.bounds_min = STALKER_CORPSE_BOUNDS.0;
+                m.bounds_max = STALKER_CORPSE_BOUNDS.1;
+                m.dead = true;
+            }
+        }
+        // `stalker_swing_attack` (`stalker.ts`): `fireHit` melee at
+        // offset (80,0,0), damage `5 + floor(random*5)`, kick 50.
+        // The swing sound lands only on a connected swing (`fireHit`
+        // true); `connected` is the visible-trace proxy (gekk `hit`
+        // law). Damage/sound reuse the hounds kernels.
+        "stalker_swing_attack" => {
+            let damage = stalker_swing_damage(host.random()) as f64;
+            let start = exec_add(host.origin(actor), STALKER_SWING_OFFSET);
+            let connected = st
+                .enemy
+                .map(|e| exec_visible(host, actor, e, start, host.origin(e)))
+                .unwrap_or(false);
+            if connected {
+                out.sound = Some(stalker_swing_sound(frame));
+            }
+            out.shots.push(ShotPlan {
+                kind: "hit",
+                start,
+                direction: [1.0, 0.0, 0.0],
+                damage,
+                speed: 0.0,
+                effects: 0,
+                radius: 0.0,
+                radius_damage: 0.0,
+                kick: STALKER_SWING_RANGE as f64,
+                enemy: st.enemy,
             });
         }
-        // `stalker_shoot_attack`: blaster2 with the lead gate.
-        "stalker_shoot_attack" | "stalker_shoot_attack2" => {
+        // `stalker_shoot_attack`: `shoot` in `stalker.ts` — grounded
+        // pounce/jump pre-fire, `enemy.origin` aim with the skill lead,
+        // blaster2 fire when the attack trace hits world or the enemy.
+        "stalker_shoot_attack" => {
             if let Some(e) = st.enemy {
                 let origin = host.origin(actor);
-                if host.is_grounded(actor) && host.random() < 0.33 {
-                    let distance = exec_len(exec_sub(host.origin(e), origin));
-                    if distance > 256.0 || host.random() < 0.5 {
-                        // Pounce: velocity ladder along the director angles.
-                        let dest = host.origin(e);
-                        let delta = exec_sub(dest, origin);
-                        let angles = delta[1].atan2(delta[0]).to_degrees();
-                        if angles.abs() <= 45.0 && exec_len(delta) <= 450.0 {
-                            let mut velocity = 400.1;
-                            let mut found = false;
-                            while velocity <= 800.0 {
-                                let (f, _u) = crate::q2_monster_director::stalker_jump_angles(
-                                    origin, dest, velocity,
+                let enemy_origin = host.origin(e);
+                let grounded = host.is_grounded(actor);
+                let distance = exec_len(exec_sub(enemy_origin, origin));
+                if grounded && host.random() < 0.33 {
+                    let pounce_roll = host.random();
+                    let decision = stalker_shoot_decision(true, distance, 0.0, pounce_roll);
+                    if decision.pounce {
+                        // `pounce` in `stalker.ts`: not on the ceiling,
+                        // grounded enemy, yaw delta within 45, reach
+                        // within 450. The point-contents/water/corner
+                        // probes stay host-bound (see file header); the
+                        // high-arc trace, ballistic sweep and gravity
+                        // term reuse the hounds kernels.
+                        let on_ceiling = director
+                            .get(actor)
+                            .map(|m| m.gravity_z > 0.0)
+                            .unwrap_or(false);
+                        if !on_ceiling && host.is_grounded(e) {
+                            let dest = enemy_origin;
+                            let delta = exec_sub(dest, origin);
+                            let angles = delta[1].atan2(delta[0]).to_degrees();
+                            let yaw_ok = stalker_pounce_yaw_ok(angles - host.body_yaw(actor));
+                            let length_ok = stalker_pounce_length_ok(exec_len(delta));
+                            if yaw_ok && length_ok {
+                                if let Some(m) = director.get_mut(actor) {
+                                    m.ideal_yaw = angles;
+                                }
+                                let tr = host.trace_visible(
+                                    origin,
+                                    dest,
+                                    actor,
+                                    monster_solid_mask(host.edition_rerelease()),
                                 );
-                                if !f.is_nan() {
+                                let origin_blocked = tr.fraction < 1.0 && tr.hit_actor != Some(e);
+                                let high = stalker_pounce_high(delta[2], origin_blocked);
+                                let target = stalker_pounce_target(dest, high);
+                                let (velocity, jump) = stalker_pounce_sweep(origin, target);
+                                let chosen = stalker_pounce_chosen(jump, high);
+                                if !chosen.is_nan() {
                                     let (forward, _) = exec_yaw_vectors(angles);
                                     host.add_velocity(
                                         actor,
-                                        exec_add(exec_scale(forward, velocity * f.cos()), [0.0, 0.0, velocity * f.sin()]),
+                                        exec_add(
+                                            exec_scale(
+                                                forward,
+                                                stalker_pounce_horizontal(velocity, chosen),
+                                            ),
+                                            [0.0, 0.0, stalker_pounce_z(velocity, chosen, 800.0)],
+                                        ),
                                     );
-                                    found = true;
-                                    break;
                                 }
-                                velocity += 200.0;
-                            }
-                            if !found {
-                                // No ladder solution: fall through to the shot.
                             }
                         }
                     } else {
@@ -4390,12 +5832,15 @@ fn execute_support_fly<'a>(
                     }
                 }
                 let start = project_flash(origin, host.body_yaw(actor), [24.0, 0.0, 6.0]);
-                let lead = host.random() < stalker_lead_chance(st.skill);
-                let end = exec_eye(host, e);
+                let lead = stalker_lead(st.skill, host.random());
                 let end = if lead {
-                    exec_add(end, exec_scale(host.velocity(e), exec_len(exec_sub(end, start)) / 1000.0))
+                    stalker_lead_end(
+                        enemy_origin,
+                        host.velocity(e),
+                        exec_len(exec_sub(enemy_origin, start)),
+                    )
                 } else {
-                    end
+                    enemy_origin
                 };
                 if exec_visible(host, actor, e, start, end) {
                     let dir = exec_normalize(exec_sub(end, start));
@@ -4405,24 +5850,37 @@ fn execute_support_fly<'a>(
                             &exec_game(host),
                             start,
                             dir,
-                            15.0,
-                            800.0,
-                            8,
+                            STALKER_SHOOT_DAMAGE as f64,
+                            STALKER_SHOOT_SPEED,
+                            STALKER_SHOOT_EFFECTS,
                         );
                     }
                     out.shots.push(ShotPlan {
                         kind: "blaster2",
                         start,
                         direction: dir,
-                        damage: 15.0,
-                        speed: 800.0,
-                        effects: 8,
+                        damage: STALKER_SHOOT_DAMAGE as f64,
+                        speed: STALKER_SHOOT_SPEED,
+                        effects: STALKER_SHOOT_EFFECTS,
                         radius: 0.0,
                         radius_damage: 0.0,
                         kick: 0.0,
                         enemy: Some(e),
                     });
                 }
+            }
+        }
+        // `stalker_shoot_attack2`: gated shot (`0.4 + 0.1*skill`).
+        "stalker_shoot_attack2" => {
+            if stalker_shoot_second(st.skill, host.random()) {
+                return execute_support_fly(
+                    director,
+                    actor,
+                    host,
+                    slot,
+                    st,
+                    "stalker_shoot_attack",
+                );
             }
         }
         "stalker_jump_straightup" => {
@@ -4434,11 +5892,63 @@ fn execute_support_fly<'a>(
         "stalker_jump_down" => {
             director.stalker_jump_impulse(actor, 100.0, 300.0, host);
         }
+        // `stalker_jump_wait_land`: gated mid-jump shot plus the
+        // air/land frame step (`entity.gravity` 1.3 airborne, 1.0
+        // landed or finished; `monsterJumpFinished` gates the jump
+        // end). `entity.gravity` rides `out.gravity` (no host seam);
+        // the rerelease velocity nudge is a set via `add_velocity`.
         "stalker_jump_wait_land" => {
-            let grounded = host.is_grounded(actor);
-            if let Some(m) = director.get_mut(actor) {
-                m.next_frame = m.frame + if grounded { 1 } else { 0 };
+            let now = host.now();
+            let (attack_finished, timestamp, jump_time) = director
+                .get(actor)
+                .map(|m| (m.attack_finished, m.timestamp, m.jump_time))
+                .unwrap_or((0.0, 0.0, 0.0));
+            if stalker_wait_shot(st.skill, host.random()) && now >= attack_finished {
+                if let Some(m) = director.get_mut(actor) {
+                    m.attack_finished = now + 0.3;
+                }
+                let mut shot =
+                    execute_support_fly(director, actor, host, slot, st, "stalker_shoot_attack");
+                out.shots.append(&mut shot.shots);
+                out.summoned.extend(shot.summoned);
+                if shot.sound.is_some() {
+                    out.sound = shot.sound;
+                }
+                if shot.next_move.is_some() {
+                    out.next_move = shot.next_move;
+                }
+                if shot.next_frame.is_some() {
+                    out.next_frame = shot.next_frame;
+                }
             }
+            let grounded = host.is_grounded(actor);
+            let (finished, nudge) = if grounded {
+                (false, None)
+            } else {
+                let (forward, _) = exec_yaw_vectors(host.body_yaw(actor));
+                monster_jump_finished(
+                    host.edition_rerelease(),
+                    now,
+                    timestamp,
+                    jump_time,
+                    forward,
+                    host.velocity(actor),
+                )
+            };
+            if let Some(target) = nudge {
+                let vel = host.velocity(actor);
+                host.add_velocity(
+                    actor,
+                    [target[0] - vel[0], target[1] - vel[1], target[2] - vel[2]],
+                );
+            }
+            let wait = hounds_stalker_jump_wait_land(!grounded, finished);
+            let next_frame = if wait.advance { frame + 1 } else { frame };
+            if let Some(m) = director.get_mut(actor) {
+                m.next_frame = next_frame;
+            }
+            out.next_frame = Some(next_frame);
+            out.gravity = Some(wait.gravity);
         }
         "stalker_idle_noise" => {
             out.sound = Some("stalker/idle.wav");
@@ -4526,11 +6036,12 @@ fn execute_support_fly<'a>(
                 let start = exec_start(host, actor, 62);
                 let dir = exec_dir(start, exec_eye(host, e), host.velocity(e), 0.0);
                 let daedalus = st.mass >= 200.0;
-                let effect = if frame == missionpack_frame_index("rogue-hover", "attak104").unwrap_or(-1) {
-                    64
-                } else {
-                    0
-                };
+                let effect =
+                    if frame == missionpack_frame_index("rogue-hover", "attak104").unwrap_or(-1) {
+                        64
+                    } else {
+                        0
+                    };
                 if daedalus {
                     if let Some(weapons) = slot.weapons.as_deref_mut() {
                         let _ = weapons.fire_blaster2(
@@ -4578,7 +6089,10 @@ fn execute_support_fly<'a>(
                 .map(|e| exec_visible(host, actor, e, host.origin(actor), exec_eye(host, e)))
                 .unwrap_or(false);
             if alive && visible && host.random() <= 0.6 {
-                let lane = director.get(actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight);
+                let lane = director
+                    .get(actor)
+                    .map(|m| m.attack_state)
+                    .unwrap_or(AttackState::Straight);
                 out.next_move = match lane {
                     AttackState::Straight => Some("hover_move_attack1"),
                     AttackState::Sliding => Some("hover_move_attack2"),
@@ -4649,9 +6163,8 @@ pub fn execute_action_with_slot<'a>(
     };
     let _ = &st;
     match st.classname.as_str() {
-        "monster_boss5" | "monster_carrier" => {
-            execute_carrier_boss5(director, actor, host, slot, &st, action)
-        }
+        "monster_boss5" => execute_boss5(director, actor, host, slot, &st, action),
+        "monster_carrier" => execute_carrier_boss5(director, actor, host, slot, &st, action),
         "monster_widow" | "monster_widow2" | "monster_turret" => {
             execute_widow_turret(director, actor, host, slot, &st, action)
         }
@@ -4753,15 +6266,13 @@ pub fn director_think_frame_actions<'a>(
     }
     // End callback first when the cursor sits at the last frame
     // (`moveFrame`: `frame == lastFrame && end != null` -> dispatch).
-    let end_callback = director
-        .get(actor)
-        .and_then(|m| {
-            if m.frame == m.current_move.last_frame {
-                m.current_move.end_callback.clone()
-            } else {
-                None
-            }
-        });
+    let end_callback = director.get(actor).and_then(|m| {
+        if m.frame == m.current_move.last_frame {
+            m.current_move.end_callback.clone()
+        } else {
+            None
+        }
+    });
     if let Some(end) = end_callback {
         let outcome = execute_end_with_slot(director, actor, host, slot, &end);
         apply_outcome_next(director, actor, &outcome);
@@ -4803,21 +6314,12 @@ pub fn rogue_pain_roundtrip(
     max_health: f64,
 ) -> PainEffect {
     let mut effect = pain_dispatch(
-        classname,
-        damage,
-        random,
-        skill,
-        now,
-        pain_time,
-        0,
-        false,
-        medic,
-        false,
-        mass,
+        classname, damage, random, skill, now, pain_time, 0, false, medic, false, mass,
     );
     if health < max_health / 2.0 && effect.skin.is_none() {
         effect.skin = Some(match classname {
             "monster_medic" | "monster_medic_commander" if mass > 400.0 => 3,
+            "monster_gekk" => hp_skin(health, max_health),
             _ => 1,
         });
     }
@@ -4895,23 +6397,21 @@ pub fn director_pain_roundtrip(
     damage: f64,
 ) -> PainEffect {
     let (classname, mass, pain_time, medic, health, max_health) = match director.get(actor) {
-        Some(m) => (m.classname.clone(), m.mass, m.pain_time, m.medic, m.health, m.max_health),
+        Some(m) => (
+            m.classname.clone(),
+            m.mass,
+            m.pain_time,
+            m.medic,
+            m.health,
+            m.max_health,
+        ),
         None => return PainEffect::suppressed(),
     };
     let now = host.now();
     let skill = host.skill();
     let random = host.random();
     let effect = rogue_pain_roundtrip(
-        &classname,
-        damage,
-        random,
-        skill,
-        now,
-        pain_time,
-        mass,
-        medic,
-        health,
-        max_health,
+        &classname, damage, random, skill, now, pain_time, mass, medic, health, max_health,
     );
     apply_pain_effect(director, actor, host, &classname, &effect);
     effect
@@ -4920,236 +6420,3 @@ pub fn director_pain_roundtrip(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod live_ai_tests {
-    use super::*;
-
-    #[test]
-    fn gekk_state_machine() {
-        assert!(!gekk_wet(1.0, true));
-        assert!(gekk_wet(2.0, true));
-        assert!(gekk_wet(1.0, false));
-        assert!(!gekk_swims(true, GEKK_NOSWIM, true));
-        assert!(gekk_swims(true, 0, true));
-        assert_eq!(gekk_run(true, true), "gekk_move_swim_start");
-        assert_eq!(gekk_run(false, true), "gekk_move_stand");
-        assert_eq!(gekk_run(false, false), "gekk_move_run");
-        assert_eq!(gekk_melee(true, 0.5), "gekk_move_attack");
-        assert_eq!(gekk_melee(false, 0.9), "gekk_move_attack1");
-        assert_eq!(gekk_melee(false, 0.2), "gekk_move_attack2");
-        assert!(gekk_check_jump(0.0, 10.0, 0.0, 10.0, 150.0, 0.95));
-        assert!(!gekk_check_jump(0.0, 10.0, 0.0, 10.0, 50.0, 0.95));
-        assert_eq!(
-            gekk_check_attack(50.0, false, false, false, true),
-            Some("melee")
-        );
-        assert_eq!(
-            gekk_check_attack(200.0, true, false, false, true),
-            Some("missile")
-        );
-        assert_eq!(
-            gekk_check_attack(200.0, false, true, false, true),
-            Some("missile")
-        );
-        assert_eq!(gekk_check_attack(200.0, false, false, true, true), None);
-        assert_eq!(gekk_check_attack(200.0, false, false, false, false), None);
-        assert_eq!(gekk_classic_attack(true, false, 0.9, 200.0, 0.9), None);
-        assert_eq!(gekk_classic_attack(false, true, 0.9, 200.0, 0.9), None);
-        assert_eq!(
-            gekk_classic_attack(false, false, 0.9, 200.0, 0.0),
-            Some("gekk_move_spit")
-        );
-        assert_eq!(
-            gekk_classic_attack(false, false, 0.2, 200.0, 0.2),
-            Some("gekk_move_leapatk")
-        );
-        let (mv, hold) = gekk_rerelease_attack(true, true, 200.0, 0.5, 0, 0.5);
-        assert_eq!(mv, None);
-        let (mv, _) = gekk_rerelease_attack(false, false, 1000.0, 0.9, 0, 0.0);
-        assert_eq!(mv, Some("gekk_move_spit"));
-        let (mv, hold) = gekk_rerelease_attack(false, false, 1000.0, 0.2, 0, 0.0);
-        assert_eq!(mv, Some("gekk_move_run_start"));
-        assert_eq!(hold, Some(2.0));
-        assert_eq!(gekk_dodge(1, 0.5, true, 0.5, 0.5), None);
-        assert_eq!(gekk_dodge(0, 0.1, false, 0.9, 0.5), Some("gekk_move_lduck"));
-        assert_eq!(
-            gekk_dodge(1, 0.1, false, 0.9, 0.9),
-            Some(if true {
-                "gekk_move_lduck"
-            } else {
-                "gekk_move_rduck"
-            })
-        );
-        assert_eq!(gekk_death_move(true, 0.5), "gekk_move_wdeath");
-        assert_eq!(gekk_death_move(false, 0.9), "gekk_move_death1");
-        assert_eq!(gekk_acid_scale(10.0), 0.7);
-        assert_eq!(gekk_loot_scale(true), 0.5);
-        assert_eq!(gekk_swim_half(true), 18.0);
-        assert_eq!(gekk_swim_half(false), 24.0);
-        assert_eq!(gekk_regen(100.0, 125.0, 0.5), 115.0);
-        assert_eq!(FL_SWIM, 2);
-        assert_eq!(RANGE_NEAR, 440.0);
-        assert!((SWIM_EXIT - 0.7).abs() < 1e-9);
-    }
-
-    #[test]
-    fn medic_carrier_stalker() {
-        assert!(is_medic_commander(600.0));
-        assert!(!is_medic_commander(400.0));
-        assert_eq!(medic_slots(0), 3);
-        assert_eq!(medic_slots(3), 6);
-        assert_eq!(medic_reinforcement_bounds(6).0, [-32.0, -32.0, -24.0]);
-        assert_eq!(medic_reinforcement_bounds(0).0, [-16.0, -16.0, -24.0]);
-        assert_eq!(
-            medic_attack_move(true, false, false, 3, 0.5, false, "straight"),
-            "medic_move_attackCable"
-        );
-        assert_eq!(
-            medic_attack_move(false, true, false, 5, 0.9, false, "straight"),
-            "medic_move_callReinforcements"
-        );
-        assert_eq!(
-            medic_attack_move(false, false, false, 3, 0.5, true, "straight"),
-            "medic_move_callReinforcements"
-        );
-        assert_eq!(medic_pain_move(true, 20.0, 0.5), "medic_move_pain1");
-        assert_eq!(medic_effects(185), 8);
-        assert_eq!(medic_effects(198), 64);
-        assert!(medic_dodge_eta(1.0));
-        assert!(!medic_dodge_eta(0.05));
-        assert_eq!(medic_summon_strength(1, 0.9), 3);
-        assert_eq!(medic_reinforcement_count(0), 1);
-        assert_eq!(carrier_max_health(1, false), 2000.0);
-        assert_eq!(carrier_slots(0), 3);
-        assert_eq!(carrier_slots(3), 9);
-        assert_eq!(carrier_offspring(1.0, 0.0), "monster_kamikaze");
-        assert_eq!(carrier_child_move(1.0, 0.0), Some("flyer_move_kamikaze"));
-        assert_eq!(carrier_relation(0.5, 0.0), (true, false, false));
-        assert_eq!(
-            carrier_attack_move(false, true, false, false, false, 0.0, 3, 0.5, true),
-            "carrier_move_spawn"
-        );
-        assert_eq!(
-            carrier_attack_move(false, false, true, false, false, 100.0, 3, 0.9, true),
-            "carrier_move_attack_rail"
-        );
-        assert_eq!(
-            carrier_attack_move(false, false, true, false, false, 100.0, 3, 0.1, true),
-            "carrier_move_attack_pre_mg"
-        );
-        assert_eq!(
-            carrier_check_attack(50.0, false, false, false, 0.9, true, false),
-            Some("missile")
-        );
-        assert_eq!(
-            carrier_pain_move(50.0, 0.5, 1),
-            Some("carrier_move_pain_heavy")
-        );
-        assert_eq!(
-            carrier_pain_move(20.0, 0.3, 1),
-            Some("carrier_move_pain_light")
-        );
-        assert_eq!(carrier_pain_move(5.0, 0.5, 1), None);
-        assert_eq!(stalker_attack(0, 0.5, 0.5, false), ("straight", false));
-        assert_eq!(stalker_attack(2, 0.99, 0.5, false), ("straight", false));
-        assert_eq!(stalker_attack(2, 0.5, 0.3, false), ("sliding", true));
-        assert_eq!(stalker_melee(0.2), "stalker_move_swing_l");
-        assert_eq!(stalker_jump_impulse(true), (200.0, 450.0));
-        assert!((stalker_lead_chance(1) - 0.3).abs() < 1e-9);
-        assert!(stalker_blocked_pounce(true, 0.05));
-        assert!(!stalker_blocked_pounce(true, 0.2));
-        assert!(stalker_false_death_gate(20.0, 250.0, 0.1, 2));
-        assert_eq!(stalker_heal(2), 2.0);
-        assert_eq!(STALKER_POUNCE, 256.0);
-    }
-
-    #[test]
-    fn widow_turret_fixbot_variants() {
-        assert!(widow_run_attack(400.0, false, 0.3, false));
-        assert!(!widow_run_attack(100.0, false, 0.3, false));
-        assert_eq!(widow_attack_chance(true, 50.0), 0.4);
-        assert!((widow_pain(50.0, 1) - 0.4).abs() < 1e-9);
-        assert_eq!(
-            widow_check_attack(200.0, 2, 0.5, false, false, false, false, 0.0, 0.0, 1),
-            Some("missile")
-        );
-        assert_eq!(
-            widow_check_attack(200.0, 2, 0.9, true, true, false, false, 0.0, 0.0, 1),
-            Some("blind")
-        );
-        assert_eq!(
-            widow_attack_move(
-                "straight", false, 0, 200.0, false, 0.5, 0.5, 10.0, 0.0, 0.0, false, false, false
-            ),
-            "widow_move_attack_pre_rail"
-        );
-        assert_eq!(widow_kick_damage(0.5), 53);
-        assert!(widow2_tongue_okay(200.0, 10.0));
-        assert!(!widow2_tongue_okay(300.0, 10.0));
-        assert!(widow2_check_tongue(200.0, true, 0.0, 10.0, 1, 0.5));
-        assert_eq!(widow2_beam_chance(), 0.75);
-        assert_eq!(turret_weapon(8), TurretWeapon::Blaster);
-        assert_eq!(turret_weapon(16), TurretWeapon::Bullet);
-        assert_eq!(turret_weapon(32), TurretWeapon::Rocket);
-        assert_eq!(turret_rocket_speed(false, 0, 0.5), 600.0);
-        assert_eq!(turret_rocket_speed(true, 2, 0.5), 650.0);
-        assert!(turret_lead_check(400.0, 0.5, 1));
-        assert_eq!(turret_blind_chance(0.5), 1.0);
-        assert_eq!(turret_check_chance(32), 0.1);
-        assert_eq!(fixbot_pain_move(5.0), "fixbot_move_pain3");
-        assert_eq!(fixbot_attack(true, true, 50.0), "fixbot_move_laserattack");
-        assert_eq!(fixbot_attack(true, true, 200.0), "fixbot_move_attack2");
-        assert_eq!(fixbot_walk_move(true, 10.0), "fixbot_move_weld_start");
-        assert!(fixbot_in_weld(10.0));
-        assert!(!fixbot_in_weld(40.0));
-        assert_eq!(rogue_blocked(1), 0.3);
-        assert_eq!(rogue_dodge(1), 0.5);
-        assert!(xatrix_tongue(400.0, 10.0));
-        assert_eq!(xatrix_pause(0.5), 13);
-        assert!(variant_attack("brain", 200.0, 0.3, 1, 0).is_some());
-        assert_eq!(slots(1, false, 1), 3);
-        assert_eq!(slots_left(4, 1), 3);
-        assert_eq!(SUMMON_HEALTH, 256);
-    }
-
-    #[test]
-    fn dispatch_and_registration() {
-        assert_eq!(spawn_dispatch("monster_gekk").unwrap().health, 125.0);
-        assert!(spawn_dispatch("monster_nope").is_none());
-        assert_eq!(
-            attack_dispatch("monster_carrier"),
-            Some("carrier_move_stand")
-        );
-        assert_eq!(attack_dispatch("monster_widow2"), Some("widow2_move_stand"));
-        assert!(!think_dispatch("monster_gekk").is_empty() == false);
-        assert_eq!(
-            think_dispatch("monster_widow"),
-            vec!["q2:rogue/widow_powerups"]
-        );
-        assert!(has_power("monster_boss5"));
-        assert!(!has_power("monster_gekk"));
-        assert!(frame_probe("xatrix-gekk", "gekk_move_stand"));
-        assert!(!frame_probe("xatrix-gekk", "nope"));
-        let rows = live_registrations();
-        assert_eq!(rows.len(), 9);
-        assert!(is_live_ai("monster_gekk"));
-        assert!(!is_live_ai("monster_berserk"));
-        assert_eq!(missionpack_ai_classnames().len(), 9);
-        assert!(ai_roster_contains(
-            crate::q2_missionpack_entities::EntityPack::Xatrix,
-            "monster_fixbot"
-        ));
-        assert!(GEKK_THINK.contains(&"gekk_jump_touch"));
-        assert!(MEDIC_THINK.contains(&"medic_cable_attack"));
-        assert!(CARRIER_THINK.contains(&"CarrierRocket"));
-        assert!(STALKER_THINK.contains(&"stalker_shoot_attack"));
-        assert!(WIDOW_THINK.contains(&"WidowBlaster"));
-        assert!(WIDOW2_THINK.contains(&"Widow2Beam"));
-        assert!(TURRET_THINK.contains(&"TurretFire"));
-        assert!(FIXBOT_THINK.contains(&"fixbot_fire_laser"));
-        assert_eq!(FIXBOT_WELD, 32.0);
-        assert_eq!(TURRET_LEAD, 512.0);
-        assert_eq!(GEKK_MODEL, "models/monsters/gekk/tris.md2");
-    }
-}

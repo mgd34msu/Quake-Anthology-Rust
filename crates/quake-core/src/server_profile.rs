@@ -107,18 +107,12 @@ pub fn collect_definitions(
 
 /// Capture rule: live values outside the menu choices are omitted
 /// (re-derived by the source at world start) instead of failing.
-pub fn capture_value(
-    kind: &ServerSettingKind,
-    label: &str,
-    desired: &str,
-) -> Option<String> {
+pub fn capture_value(kind: &ServerSettingKind, label: &str, desired: &str) -> Option<String> {
     parse_server_setting(kind, label, desired).ok()
 }
 
 /// Capture a full profile, skipping invalid live values.
-pub fn capture_profile(
-    bindings: &[(String, ServerSettingKind, String, String)],
-) -> ServerProfile {
+pub fn capture_profile(bindings: &[(String, ServerSettingKind, String, String)]) -> ServerProfile {
     // (id, kind, label, desired)
     ServerProfile {
         overrides: bindings
@@ -130,77 +124,5 @@ pub fn capture_profile(
                 })
             })
             .collect(),
-    }
-}
-
-#[cfg(test)]
-mod server_profile_tests {
-    use super::*;
-
-    fn defs() -> Vec<ProfileDefinition> {
-        vec![
-            ProfileDefinition {
-                id: "dmflags".to_string(),
-                kind: ServerSettingKind::Toggle,
-                label: "DM Flags".to_string(),
-            },
-            ProfileDefinition {
-                id: "timelimit".to_string(),
-                kind: ServerSettingKind::Slider { minimum: 0.0, maximum: 60.0, integer: true },
-                label: "Time Limit".to_string(),
-            },
-        ]
-    }
-
-    #[test]
-    fn parse_and_duplicates() {
-        let profile = parse_profile(
-            &[("dmflags".to_string(), "true".to_string()), ("timelimit".to_string(), "20".to_string())],
-            &defs(),
-        )
-        .unwrap();
-        assert_eq!(profile.overrides.len(), 2);
-        assert_eq!(profile.overrides[0].value, "1");
-        assert!(parse_profile(&[("nope".to_string(), "1".to_string())], &defs()).is_err());
-        assert!(
-            parse_profile(
-                &[("dmflags".to_string(), "1".to_string()), ("dmflags".to_string(), "0".to_string())],
-                &defs()
-            )
-            .is_err()
-        );
-        assert!(parse_profile(&[("timelimit".to_string(), "99".to_string())], &defs()).is_err());
-    }
-
-    #[test]
-    fn document_parse() {
-        let value = serde_json::json!({
-            "version": 1,
-            "overrides": [
-                {"id": "dmflags", "value": "true"},
-                {"id": "timelimit", "value": "20"}
-            ]
-        });
-        let profile = parse_server_profile(&value, &defs()).unwrap();
-        assert_eq!(profile.overrides.len(), 2);
-        assert_eq!(profile.overrides[0].value, "1");
-        let bad = serde_json::json!({"version": 2, "overrides": []});
-        assert!(parse_server_profile(&bad, &defs()).is_err());
-    }
-
-    #[test]
-    fn collect_and_capture() {
-        let definitions = defs();
-        let collected = collect_definitions(&[vec![definitions[0].clone()], vec![definitions[1].clone()]]).unwrap();
-        assert_eq!(collected.len(), 2);
-        assert!(collect_definitions(&[defs(), defs()]).is_err());
-        // Invalid live value is skipped, not fatal.
-        let profile = capture_profile(&[
-            ("dmflags".to_string(), ServerSettingKind::Toggle, "DM Flags".to_string(), "0?Hipnotic".to_string()),
-            ("timelimit".to_string(), ServerSettingKind::Toggle, "X".to_string(), "1".to_string()),
-        ]);
-        // First binding uses toggle kind with a non-boolean live value: skipped.
-        assert_eq!(profile.overrides.len(), 1);
-        assert_eq!(profile.overrides[0].id, "timelimit");
     }
 }

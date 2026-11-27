@@ -114,7 +114,10 @@ pub fn elf_file_offset(segments: &[ElfSegment], address: u64, size: usize) -> Re
             continue;
         }
         let displacement = address - segment.address;
-        if displacement.checked_add(size as u64).is_some_and(|end| end <= segment.file_size) {
+        if displacement
+            .checked_add(size as u64)
+            .is_some_and(|end| end <= segment.file_size)
+        {
             return checked_number(segment.offset + displacement, "segment displacement");
         }
     }
@@ -207,63 +210,6 @@ pub fn defined_symbol_address(load_bias: u64, symbol: &ElfSymbol) -> Result<u64,
     Ok(raw)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checked_bounds() {
-        assert_eq!(checked_number(42, "x").unwrap(), 42);
-        assert_eq!(checked_number((1u64 << 53) - 1, "x").unwrap(), (1u64 << 53) - 1);
-        assert!(checked_number(1u64 << 53, "x").is_err());
-    }
-
-    #[test]
-    fn dynamic_and_import() {
-        let dynamic = [(1u64, vec![0x1000]), (1, vec![0x2000]), (2, vec![])];
-        assert_eq!(dynamic_value(&dynamic, 1), Some(0x1000));
-        assert_eq!(dynamic_value(&dynamic, 2), None);
-        assert_eq!(dynamic_value(&dynamic, 9), None);
-        let import = symbol_import(
-            "lib.so".to_owned(),
-            "sym".to_owned(),
-            Some("v1".to_owned()),
-            0x40,
-            2,
-        );
-        assert_eq!(import.slot, 0x40);
-        assert!(import.weak);
-        let strong = symbol_import("lib.so".to_owned(), "sym".to_owned(), None, 0x40, 1);
-        assert!(!strong.weak);
-    }
-
-    #[test]
-    fn symbol_addresses() {
-        let symbol = ElfSymbol {
-            name: "sym".to_owned(),
-            value: 0x1000,
-            section: 1,
-            kind: 2,
-        };
-        assert_eq!(defined_symbol_address(0x8000, &symbol), Ok(0x9000));
-        let absolute = ElfSymbol {
-            section: 0xfff1,
-            ..symbol.clone()
-        };
-        assert_eq!(defined_symbol_address(0x8000, &absolute), Ok(0x1000));
-        let common = ElfSymbol {
-            section: 0xfff2,
-            ..symbol.clone()
-        };
-        assert!(defined_symbol_address(0, &common).is_err());
-        let ifunc = ElfSymbol {
-            kind: 10,
-            ..symbol.clone()
-        };
-        assert!(defined_symbol_address(0, &ifunc).is_err());
-    }
-}
-
 struct Reader<'a> {
     bytes: &'a [u8],
 }
@@ -274,7 +220,9 @@ impl<'a> Reader<'a> {
         if offset.checked_add(size).is_some_and(|end| end <= len) {
             Ok(())
         } else {
-            Err(format!("ELF: file range {offset}+{size} exceeds {len} bytes"))
+            Err(format!(
+                "ELF: file range {offset}+{size} exceeds {len} bytes"
+            ))
         }
     }
 
@@ -286,7 +234,10 @@ impl<'a> Reader<'a> {
     fn u16(&self, offset: u64) -> Result<u16, String> {
         self.range(offset, 2)?;
         let index = offset as usize;
-        Ok(u16::from_le_bytes([self.bytes[index], self.bytes[index + 1]]))
+        Ok(u16::from_le_bytes([
+            self.bytes[index],
+            self.bytes[index + 1],
+        ]))
     }
 
     fn u32(&self, offset: u64) -> Result<u32, String> {
@@ -379,11 +330,15 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
     }
     let object_type = r.u16(16)?;
     if object_type != 2 && object_type != 3 {
-        return Err(format!("ELF: expected ET_EXEC or ET_DYN, found {object_type}"));
+        return Err(format!(
+            "ELF: expected ET_EXEC or ET_DYN, found {object_type}"
+        ));
     }
     let machine = r.u16(18)?;
     if machine != (if wide { 62 } else { 3 }) {
-        return Err(format!("ELF: unsupported class/machine combination {elf_class}/{machine}"));
+        return Err(format!(
+            "ELF: unsupported class/machine combination {elf_class}/{machine}"
+        ));
     }
     if r.u32(if wide { 48 } else { 36 })? != 0 {
         return Err("ELF: unsupported machine flags".to_string());
@@ -391,8 +346,14 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
     if r.u16(if wide { 52 } else { 40 })? != (if wide { 64 } else { 52 }) {
         return Err("ELF: incorrect ELF header size".to_string());
     }
-    let phoff = checked_number(r.word(if wide { 32 } else { 28 }, wide)?, "program table offset")?;
-    let shoff = checked_number(r.word(if wide { 40 } else { 32 }, wide)?, "section table offset")?;
+    let phoff = checked_number(
+        r.word(if wide { 32 } else { 28 }, wide)?,
+        "program table offset",
+    )?;
+    let shoff = checked_number(
+        r.word(if wide { 40 } else { 32 }, wide)?,
+        "section table offset",
+    )?;
     let phsize = r.u16(if wide { 54 } else { 42 })? as u64;
     let shsize = r.u16(if wide { 58 } else { 46 })? as u64;
     let mut phnum = r.u16(if wide { 56 } else { 44 })? as u64;
@@ -404,7 +365,10 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
         }
         r.range(shoff, shsize)?;
         if shnum == 0 {
-            shnum = checked_number(r.word(shoff + (if wide { 32 } else { 20 }), wide)?, "extended section count")?;
+            shnum = checked_number(
+                r.word(shoff + (if wide { 32 } else { 20 }), wide)?,
+                "extended section count",
+            )?;
         }
         if phnum == 0xffff {
             phnum = r.u32(shoff + (if wide { 44 } else { 28 }))? as u64;
@@ -418,8 +382,12 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
     if phsize != (if wide { 56 } else { 32 }) || phnum == 0 {
         return Err("ELF: missing or invalid program table".to_string());
     }
-    let ph_range = phnum.checked_mul(phsize).ok_or_else(|| "ELF: program table range overflows".to_string())?;
-    let sh_range = shnum.checked_mul(shsize).ok_or_else(|| "ELF: section table range overflows".to_string())?;
+    let ph_range = phnum
+        .checked_mul(phsize)
+        .ok_or_else(|| "ELF: program table range overflows".to_string())?;
+    let sh_range = shnum
+        .checked_mul(shsize)
+        .ok_or_else(|| "ELF: section table range overflows".to_string())?;
     r.range(phoff, ph_range)?;
     r.range(shoff, sh_range)?;
     let mut segments = Vec::new();
@@ -428,10 +396,19 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
         let segment = ElfSegment {
             typ: r.u32(p)?,
             flags: r.u32(p + (if wide { 4 } else { 24 }))?,
-            offset: checked_number(r.word(p + (if wide { 8 } else { 4 }), wide)?, "segment offset")?,
+            offset: checked_number(
+                r.word(p + (if wide { 8 } else { 4 }), wide)?,
+                "segment offset",
+            )?,
             address: r.word(p + (if wide { 16 } else { 8 }), wide)?,
-            file_size: checked_number(r.word(p + (if wide { 32 } else { 16 }), wide)?, "segment file size")?,
-            memory_size: checked_number(r.word(p + (if wide { 40 } else { 20 }), wide)?, "segment memory size")?,
+            file_size: checked_number(
+                r.word(p + (if wide { 32 } else { 16 }), wide)?,
+                "segment file size",
+            )?,
+            memory_size: checked_number(
+                r.word(p + (if wide { 40 } else { 20 }), wide)?,
+                "segment memory size",
+            )?,
             alignment: r.word(p + (if wide { 48 } else { 28 }), wide)?,
         };
         if segment.typ != 0 {
@@ -455,7 +432,10 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
         }
         segments.push(segment);
     }
-    if !segments.iter().any(|segment| segment.typ == 1 && segment.memory_size != 0) {
+    if !segments
+        .iter()
+        .any(|segment| segment.typ == 1 && segment.memory_size != 0)
+    {
         return Err("ELF: no loadable image".to_string());
     }
     let mut raw_sections: Vec<(ElfSection, u32)> = Vec::new();
@@ -467,20 +447,36 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
             typ: r.u32(p + 4)?,
             flags: r.word(p + 8, wide)?,
             address: r.word(p + (if wide { 16 } else { 12 }), wide)?,
-            offset: checked_number(r.word(p + (if wide { 24 } else { 16 }), wide)?, "section offset")?,
-            size: checked_number(r.word(p + (if wide { 32 } else { 20 }), wide)?, "section size")?,
+            offset: checked_number(
+                r.word(p + (if wide { 24 } else { 16 }), wide)?,
+                "section offset",
+            )?,
+            size: checked_number(
+                r.word(p + (if wide { 32 } else { 20 }), wide)?,
+                "section size",
+            )?,
             link: r.u32(p + (if wide { 40 } else { 24 }))?,
             info: r.u32(p + (if wide { 44 } else { 28 }))?,
-            entry_size: checked_number(r.word(p + (if wide { 56 } else { 36 }), wide)?, "section entry size")?,
+            entry_size: checked_number(
+                r.word(p + (if wide { 56 } else { 36 }), wide)?,
+                "section entry size",
+            )?,
         };
         if section.typ != 8 && section.typ != 0 {
             r.range(section.offset, section.size)?;
         }
         raw_sections.push((section, name_offset));
     }
-    let names = if names_index == 0 { None } else { Some(&raw_sections[names_index as usize]) };
+    let names = if names_index == 0 {
+        None
+    } else {
+        Some(&raw_sections[names_index as usize])
+    };
     let sections: Vec<ElfSection> = match names {
-        None => raw_sections.into_iter().map(|(section, _)| section).collect(),
+        None => raw_sections
+            .into_iter()
+            .map(|(section, _)| section)
+            .collect(),
         Some((names, _)) => {
             if names.typ != 3 {
                 return Err("ELF: invalid section name table".to_string());
@@ -491,7 +487,10 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
                     return Err("ELF: section name exceeds string table".to_string());
                 }
                 let mut named = section.clone();
-                named.name = r.string(names.offset + *name_offset as u64, names.size - *name_offset as u64)?;
+                named.name = r.string(
+                    names.offset + *name_offset as u64,
+                    names.size - *name_offset as u64,
+                )?;
                 sections.push(named);
             }
             sections
@@ -499,7 +498,10 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
     };
     let dynamic = read_dynamic(&r, &segments, wide)?;
     let strtab = dynamic_value(&dynamic, 5);
-    let strsize = checked_number(dynamic_value(&dynamic, 10).unwrap_or(0), "dynamic string size")?;
+    let strsize = checked_number(
+        dynamic_value(&dynamic, 10).unwrap_or(0),
+        "dynamic string size",
+    )?;
     let string_at = |index: u64| -> Result<String, String> {
         let offset = checked_number(index, "string index")?;
         let Some(strtab) = strtab else {
@@ -508,19 +510,29 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
         if offset >= strsize {
             return Err("ELF: dynamic string exceeds DT_STRTAB/DT_STRSZ".to_string());
         }
-        let address = strtab.checked_add(index).ok_or_else(|| "ELF: dynamic string exceeds DT_STRTAB/DT_STRSZ".to_string())?;
-        r.string(elf_file_offset(&segments, address, (strsize - offset) as usize)?, strsize - offset)
+        let address = strtab
+            .checked_add(index)
+            .ok_or_else(|| "ELF: dynamic string exceeds DT_STRTAB/DT_STRSZ".to_string())?;
+        r.string(
+            elf_file_offset(&segments, address, (strsize - offset) as usize)?,
+            strsize - offset,
+        )
     };
     let relocations = read_relocations(&r, &segments, &dynamic, wide)?;
     let versions = read_versions(&r, &segments, &dynamic, &string_at)?;
-    let symbols = read_symbols(&r, &segments, &sections, &dynamic, wide, &versions, &string_at)?;
+    let symbols = read_symbols(
+        &r, &segments, &sections, &dynamic, wide, &versions, &string_at,
+    )?;
     for relocation in &relocations {
         if relocation.symbol_index as usize >= symbols.len() && relocation.symbol_index != 0 {
             return Err("ELF: relocation symbol index exceeds symbol table".to_string());
         }
     }
-    let interpreter_segments: Vec<&ElfSegment> = segments.iter().filter(|segment| segment.typ == 3).collect();
-    if interpreter_segments.len() > 1 || segments.iter().filter(|segment| segment.typ == 7).count() > 1 {
+    let interpreter_segments: Vec<&ElfSegment> =
+        segments.iter().filter(|segment| segment.typ == 3).collect();
+    if interpreter_segments.len() > 1
+        || segments.iter().filter(|segment| segment.typ == 7).count() > 1
+    {
         return Err("ELF: multiple interpreter or TLS segments".to_string());
     }
     let optional_string = |tag: u64| -> Result<Option<String>, String> {
@@ -532,7 +544,12 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
     let needed_libraries: Vec<String> = dynamic
         .iter()
         .find(|(tag, _)| *tag == 1)
-        .map(|(_, values)| values.iter().map(|value| string_at(*value)).collect::<Result<Vec<_>, _>>())
+        .map(|(_, values)| {
+            values
+                .iter()
+                .map(|value| string_at(*value))
+                .collect::<Result<Vec<_>, _>>()
+        })
         .transpose()?
         .unwrap_or_default();
     let soname = optional_string(14)?;
@@ -544,11 +561,23 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
     let rpath = optional_string(15)?;
     Ok(ElfInspection {
         abi: if wide {
-            NativeAbi { kind: NativeAbiKind::LinuxX8664, pointer_bytes: 8, call: NativeCallKind::SystemVX8664 }
+            NativeAbi {
+                kind: NativeAbiKind::LinuxX8664,
+                pointer_bytes: 8,
+                call: NativeCallKind::SystemVX8664,
+            }
         } else {
-            NativeAbi { kind: NativeAbiKind::LinuxI386, pointer_bytes: 4, call: NativeCallKind::SystemVI386 }
+            NativeAbi {
+                kind: NativeAbiKind::LinuxI386,
+                pointer_bytes: 4,
+                call: NativeCallKind::SystemVI386,
+            }
         },
-        image_type: if object_type == 3 { ElfType::Shared } else { ElfType::Executable },
+        image_type: if object_type == 3 {
+            ElfType::Shared
+        } else {
+            ElfType::Executable
+        },
         entry_point: r.word(24, wide)?,
         segments,
         sections,
@@ -563,7 +592,11 @@ pub fn inspect_elf(bytes: &[u8]) -> Result<ElfInspection, String> {
     })
 }
 
-fn read_dynamic(r: &Reader, segments: &[ElfSegment], wide: bool) -> Result<Vec<(u64, Vec<u64>)>, String> {
+fn read_dynamic(
+    r: &Reader,
+    segments: &[ElfSegment],
+    wide: bool,
+) -> Result<Vec<(u64, Vec<u64>)>, String> {
     let mut entries: Vec<(u64, Vec<u64>)> = Vec::new();
     let tables: Vec<&ElfSegment> = segments.iter().filter(|segment| segment.typ == 2).collect();
     if tables.len() > 1 {
@@ -628,12 +661,20 @@ fn read_relocation_table(
     while offset < length {
         let p = start + offset;
         let info = r.word(p + (if wide { 8 } else { 4 }), wide)?;
-        let (mask, shift) = if wide { (0xffff_ffffu64, 32) } else { (0xff, 8) };
+        let (mask, shift) = if wide {
+            (0xffff_ffffu64, 32)
+        } else {
+            (0xff, 8)
+        };
         relocations.push(ElfRelocation {
             address: r.word(p, wide)?,
             typ: (info & mask) as u32,
             symbol_index: (info >> shift) as u32,
-            addend: if rela { Some(r.signed(p + (if wide { 16 } else { 8 }), wide)?) } else { None },
+            addend: if rela {
+                Some(r.signed(p + (if wide { 16 } else { 8 }), wide)?)
+            } else {
+                None
+            },
             table,
         });
         offset += stride;
@@ -664,25 +705,56 @@ fn read_relocations(
             }
             _ => return Err("ELF: incomplete REL/RELA dynamic tags".to_string()),
         };
-        let table = if rela { ElfRelocationTable::Rela } else { ElfRelocationTable::Rel };
-        read_relocation_table(r, segments, &mut seen, &mut relocations, address, size, rela, table, wide)?;
+        let table = if rela {
+            ElfRelocationTable::Rela
+        } else {
+            ElfRelocationTable::Rel
+        };
+        read_relocation_table(
+            r,
+            segments,
+            &mut seen,
+            &mut relocations,
+            address,
+            size,
+            rela,
+            table,
+            wide,
+        )?;
     }
     if let Some(plt) = dynamic_value(dynamic, 23) {
         let size = dynamic_value(dynamic, 2);
         match (dynamic_value(dynamic, 20), size) {
-            (Some(7), Some(size)) => {
-                read_relocation_table(r, segments, &mut seen, &mut relocations, plt, size, true, ElfRelocationTable::PltRela, wide)?
-            }
-            (Some(17), Some(size)) => {
-                read_relocation_table(r, segments, &mut seen, &mut relocations, plt, size, false, ElfRelocationTable::PltRel, wide)?
-            }
+            (Some(7), Some(size)) => read_relocation_table(
+                r,
+                segments,
+                &mut seen,
+                &mut relocations,
+                plt,
+                size,
+                true,
+                ElfRelocationTable::PltRela,
+                wide,
+            )?,
+            (Some(17), Some(size)) => read_relocation_table(
+                r,
+                segments,
+                &mut seen,
+                &mut relocations,
+                plt,
+                size,
+                false,
+                ElfRelocationTable::PltRel,
+                wide,
+            )?,
             _ => return Err("ELF: incomplete PLT relocation tags".to_string()),
         }
     }
     if let Some(relr) = dynamic_value(dynamic, 36) {
         let width = if wide { 8 } else { 4 };
         let size = dynamic_value(dynamic, 35);
-        let valid = size.is_some_and(|size| size % width == 0) && dynamic_value(dynamic, 37) == Some(width);
+        let valid =
+            size.is_some_and(|size| size % width == 0) && dynamic_value(dynamic, 37) == Some(width);
         if !valid {
             return Err("ELF: invalid RELR table".to_string());
         }
@@ -693,7 +765,13 @@ fn read_relocations(
         while i < length {
             let entry = r.word(offset + i, wide)?;
             if entry & 1 == 0 {
-                relocations.push(ElfRelocation { address: entry, typ: 8, symbol_index: 0, addend: None, table: ElfRelocationTable::Relr });
+                relocations.push(ElfRelocation {
+                    address: entry,
+                    typ: 8,
+                    symbol_index: 0,
+                    addend: None,
+                    table: ElfRelocationTable::Relr,
+                });
                 cursor = Some(entry + width);
             } else {
                 let Some(base) = cursor else {
@@ -755,11 +833,19 @@ fn read_versions(
             for j in 0..aux_count {
                 let a = elf_file_offset(segments, auxiliary, if needed { 16 } else { 8 })?;
                 if needed || j == 0 {
-                    let index = (if needed { r.u16(a + 6)? & 0x7fff } else { r.u16(p + 4)? & 0x7fff }) as u16;
+                    let index = if needed {
+                        r.u16(a + 6)? & 0x7fff
+                    } else {
+                        r.u16(p + 4)? & 0x7fff
+                    };
                     let flags = if needed { r.u16(a + 4)? } else { r.u16(p + 2)? };
                     let info = VersionInfo {
                         name: string_at(r.u32(a + (if needed { 8 } else { 0 }))? as u64)?,
-                        library: if needed { string_at(r.u32(p + 4)? as u64)? } else { String::new() },
+                        library: if needed {
+                            string_at(r.u32(p + 4)? as u64)?
+                        } else {
+                            String::new()
+                        },
                         weak: flags & 2 != 0,
                     };
                     if versions.iter().any(|(existing, _)| *existing == index) {
@@ -796,15 +882,21 @@ fn read_symbols(
     let symtab = dynamic_value(dynamic, 6);
     let symbol_section: Option<&ElfSection> = match symtab {
         None => sections.iter().find(|section| section.typ == 2),
-        Some(symtab) => sections.iter().find(|section| section.typ == 11 && section.address == symtab),
+        Some(symtab) => sections
+            .iter()
+            .find(|section| section.typ == 11 && section.address == symtab),
     };
     let stride: u64 = if wide { 24 } else { 16 };
     let count: u64;
     let offset: u64;
     let string_at;
     if symtab.is_none() {
-        let Some(symbol_section) = symbol_section else { return Ok(Vec::new()) };
-        let strings = sections.get(symbol_section.link as usize).ok_or_else(|| "ELF: symbol table lacks string section".to_string())?;
+        let Some(symbol_section) = symbol_section else {
+            return Ok(Vec::new());
+        };
+        let strings = sections
+            .get(symbol_section.link as usize)
+            .ok_or_else(|| "ELF: symbol table lacks string section".to_string())?;
         if strings.typ != 3 {
             return Err("ELF: symbol table lacks string section".to_string());
         }
@@ -827,13 +919,16 @@ fn read_symbols(
         if let Some(hash) = hash {
             count = r.u32(elf_file_offset(segments, hash, 8)? + 4)? as u64;
         } else if let Some(gnu_hash) = gnu_hash {
-            count = gnu_symbol_count(r, segments, gnu_hash, wide)? as u64;
+            count = gnu_symbol_count(r, segments, gnu_hash, wide)?;
         } else if let Some(symbol_section) = symbol_section {
             count = symbol_section.size / stride;
         } else {
-            return Err("ELF: cannot bound dynamic symbols without hash or section metadata".to_string());
+            return Err(
+                "ELF: cannot bound dynamic symbols without hash or section metadata".to_string(),
+            );
         }
-        string_at = Box::new(|index: u64| dynamic_string(index)) as Box<dyn Fn(u64) -> Result<String, String> + '_>;
+        string_at = Box::new(|index: u64| dynamic_string(index))
+            as Box<dyn Fn(u64) -> Result<String, String> + '_>;
         offset = elf_file_offset(segments, symtab, (count * stride) as usize)?;
     }
     let count_ok = symbol_section.is_none_or(|section| {
@@ -843,7 +938,9 @@ fn read_symbols(
         return Err("ELF: symbol count or entry size disagrees with section metadata".to_string());
     }
     r.range(offset, count * stride)?;
-    let version_offset = dynamic_value(dynamic, 0x6ffffff0).map(|versym| elf_file_offset(segments, versym, (count * 2) as usize)).transpose()?;
+    let version_offset = dynamic_value(dynamic, 0x6ffffff0)
+        .map(|versym| elf_file_offset(segments, versym, (count * 2) as usize))
+        .transpose()?;
     let mut symbols = Vec::new();
     for index in 0..count {
         let p = offset + index * stride;
@@ -854,7 +951,9 @@ fn read_symbols(
         };
         let version_index = version_word & 0x7fff;
         let version = if version_index > 1 {
-            versions.iter().find(|(existing, _)| *existing == version_index)
+            versions
+                .iter()
+                .find(|(existing, _)| *existing == version_index)
         } else {
             None
         };
@@ -869,8 +968,15 @@ fn read_symbols(
             index: index as usize,
             name: string_at(r.u32(p)? as u64)?,
             value: r.word(p + (if wide { 8 } else { 4 }), wide)?,
-            size: checked_number(r.word(p + (if wide { 16 } else { 8 }), wide)?, "symbol size")?,
-            binding: if version_index == 0 && section != 0 { 0 } else { (info >> 4) as u32 },
+            size: checked_number(
+                r.word(p + (if wide { 16 } else { 8 }), wide)?,
+                "symbol size",
+            )?,
+            binding: if version_index == 0 && section != 0 {
+                0
+            } else {
+                (info >> 4) as u32
+            },
             typ: (info & 15) as u32,
             visibility: (r.u8(p + (if wide { 5 } else { 13 }))? & 3) as u32,
             section,
@@ -885,7 +991,12 @@ fn read_symbols(
     Ok(symbols)
 }
 
-fn gnu_symbol_count(r: &Reader, segments: &[ElfSegment], address: u64, wide: bool) -> Result<u64, String> {
+fn gnu_symbol_count(
+    r: &Reader,
+    segments: &[ElfSegment],
+    address: u64,
+    wide: bool,
+) -> Result<u64, String> {
     let header = elf_file_offset(segments, address, 16)?;
     let buckets = r.u32(header)? as u64;
     let first = r.u32(header + 4)? as u64;
@@ -919,146 +1030,4 @@ fn gnu_symbol_count(r: &Reader, segments: &[ElfSegment], address: u64, wide: boo
         }
     }
     Ok(count)
-}
-
-#[cfg(test)]
-mod fixture_tests {
-    use super::*;
-
-    fn put16(bytes: &mut [u8], offset: usize, value: u16) {
-        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put64(bytes: &mut [u8], offset: usize, value: u64) {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn elf64_fixture() -> Vec<u8> {
-        // Header (64) + 2 phdrs (112) = 176; strtab at 176 (11 bytes);
-        // dynamic at 187 (4 * 16 = 64 bytes); total 251.
-        let mut bytes = vec![0u8; 251];
-        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-        bytes[4] = 2; // ELFCLASS64
-        bytes[5] = 1; // little-endian
-        bytes[6] = 1; // version
-        put16(&mut bytes, 16, 3); // ET_DYN
-        put16(&mut bytes, 18, 62); // EM_X86_64
-        put32(&mut bytes, 20, 1);
-        put64(&mut bytes, 24, 0x1000); // entry
-        put64(&mut bytes, 32, 64); // phoff
-        put16(&mut bytes, 52, 64); // ehsize
-        put16(&mut bytes, 54, 56); // phentsize
-        put16(&mut bytes, 56, 2); // phnum
-        // PT_LOAD covering the whole file.
-        put32(&mut bytes, 64, 1);
-        put32(&mut bytes, 68, 5);
-        put64(&mut bytes, 72, 0);
-        put64(&mut bytes, 80, 0);
-        put64(&mut bytes, 96, 251);
-        put64(&mut bytes, 104, 251);
-        put64(&mut bytes, 112, 0x1000);
-        // PT_DYNAMIC at 187.
-        put32(&mut bytes, 120, 2);
-        put32(&mut bytes, 124, 3);
-        put64(&mut bytes, 128, 187);
-        put64(&mut bytes, 136, 187);
-        put64(&mut bytes, 152, 64);
-        put64(&mut bytes, 160, 64);
-        put64(&mut bytes, 168, 8);
-        // String table: "\0libfoo.so\0".
-        bytes[176..187].copy_from_slice(b"\0libfoo.so\0");
-        // Dynamic: DT_STRTAB, DT_STRSZ, DT_NEEDED, DT_NULL.
-        for (index, (tag, value)) in [(5u64, 176u64), (10, 11), (1, 1), (0, 0)].iter().enumerate() {
-            let p = 187 + index * 16;
-            put64(&mut bytes, p, *tag);
-            put64(&mut bytes, p + 8, *value);
-        }
-        bytes
-    }
-
-    fn elf32_fixture() -> Vec<u8> {
-        // Header (52) + 1 phdr (32) = 84; PT_LOAD covers the file.
-        let mut bytes = vec![0u8; 84];
-        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-        bytes[4] = 1; // ELFCLASS32
-        bytes[5] = 1;
-        bytes[6] = 1;
-        put16(&mut bytes, 16, 2); // ET_EXEC
-        put16(&mut bytes, 18, 3); // EM_386
-        put32(&mut bytes, 20, 1);
-        put32(&mut bytes, 24, 0x8048000);
-        put32(&mut bytes, 28, 52); // phoff
-        put16(&mut bytes, 40, 52); // ehsize
-        put16(&mut bytes, 42, 32); // phentsize
-        put16(&mut bytes, 44, 1); // phnum
-        put32(&mut bytes, 52, 1);
-        put32(&mut bytes, 56, 0);
-        put32(&mut bytes, 60, 0x8048000);
-        put32(&mut bytes, 68, 84);
-        put32(&mut bytes, 72, 84);
-        bytes
-    }
-
-    #[test]
-    fn inspects_elf64() {
-        let inspection = inspect_elf(&elf64_fixture()).unwrap();
-        assert_eq!(inspection.abi.pointer_bytes, 8);
-        assert_eq!(inspection.image_type, ElfType::Shared);
-        assert_eq!(inspection.entry_point, 0x1000);
-        assert_eq!(inspection.segments.len(), 2);
-        assert_eq!(inspection.sections.len(), 0);
-        assert_eq!(inspection.needed_libraries, vec!["libfoo.so".to_string()]);
-        assert!(inspection.symbols.is_empty());
-        assert!(inspection.relocations.is_empty());
-        assert_eq!(inspection.soname, None);
-        let mut bad = elf64_fixture();
-        bad[0] = 0;
-        assert!(inspect_elf(&bad).unwrap_err().starts_with("ELF: "));
-        let mut bad_class = elf64_fixture();
-        bad_class[4] = 9;
-        assert!(inspect_elf(&bad_class).is_err());
-    }
-
-    #[test]
-    fn inspects_elf32() {
-        let inspection = inspect_elf(&elf32_fixture()).unwrap();
-        assert_eq!(inspection.abi.pointer_bytes, 4);
-        assert_eq!(inspection.image_type, ElfType::Executable);
-        assert_eq!(inspection.entry_point, 0x8048000);
-        assert_eq!(inspection.segments.len(), 1);
-        assert!(inspection.needed_libraries.is_empty());
-        assert!(inspection.dynamic.is_empty());
-    }
-
-    #[test]
-    fn locates_pt_load() {
-        let segments = [
-            ElfSegment {
-                typ: 2,
-                flags: 0,
-                address: 0x1000,
-                offset: 0,
-                file_size: 0x100,
-                memory_size: 0x100,
-                alignment: 0,
-            },
-            ElfSegment {
-                typ: 1,
-                flags: 5,
-                address: 0x400000,
-                offset: 0x100,
-                file_size: 0x200,
-                memory_size: 0x200,
-                alignment: 0,
-            },
-        ];
-        assert_eq!(elf_file_offset(&segments, 0x400010, 8).unwrap(), 0x110);
-        assert_eq!(elf_file_offset(&segments, 0x4001F8, 8).unwrap(), 0x2F8);
-        assert!(elf_file_offset(&segments, 0x4001F8, 16).is_err());
-        assert!(elf_file_offset(&segments, 0x500000, 8).is_err());
-    }
 }

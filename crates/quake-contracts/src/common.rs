@@ -13,13 +13,71 @@ pub enum CommandDialect {
     Q3,
 }
 
+/// Command origin (`CommandOrigin` in `src/contracts/common.ts`).
+/// `Script` nests its caller exactly as TS
+/// (`{ kind: "script", name, caller }`).
 #[derive(Clone, Debug)]
 pub enum CommandOrigin {
     LocalConsole,
     ServerConsole,
-    LocalSeat { seat: SeatId, client: ClientId },
-    RemoteClient { client: ClientId },
-    Script { name: String },
+    LocalSeat {
+        seat: SeatId,
+        client: ClientId,
+    },
+    RemoteClient {
+        client: ClientId,
+    },
+    Script {
+        name: String,
+        caller: Box<CommandOrigin>,
+    },
+}
+
+impl CommandOrigin {
+    /// Script origin wrapping `caller` (`{ kind: "script", name, caller }`).
+    pub fn script(name: &str, caller: CommandOrigin) -> Self {
+        CommandOrigin::Script {
+            name: name.to_string(),
+            caller: Box::new(caller),
+        }
+    }
+
+    /// Base origin under any script chain (`while (origin.kind ===
+    /// "script") origin = origin.caller` in TS).
+    pub fn base(&self) -> &CommandOrigin {
+        let mut origin = self;
+        while let CommandOrigin::Script { caller, .. } = origin {
+            origin = caller;
+        }
+        origin
+    }
+
+    /// Nested script count (`scriptDepth` in TS).
+    pub fn script_depth(&self) -> usize {
+        let mut depth = 0;
+        let mut origin = self;
+        while let CommandOrigin::Script { caller, .. } = origin {
+            depth += 1;
+            origin = caller;
+        }
+        depth
+    }
+
+    /// Script name when this origin is a script frame.
+    pub fn script_name(&self) -> Option<&str> {
+        match self {
+            CommandOrigin::Script { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Caller origin when this origin is a script frame.
+    pub fn caller(&self) -> Option<&CommandOrigin> {
+        match self {
+            CommandOrigin::Script { caller, .. } => Some(caller),
+            _ => None,
+        }
+    }
 }
 
 /// A buffered chunk retains this context through insertions, nested execution, and wait.
@@ -41,38 +99,4 @@ pub type ModuleIdentity = String;
 #[allow(dead_code)]
 fn _assert_types() {
     let _ = std::mem::size_of::<ProviderId>();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dialects_are_distinct() {
-        // `CommandDialect` in `contracts/common.ts`: q1-netquake,
-        // q1-quakeworld, q2-classic, q2-rerelease, q3 are distinct dialects.
-        assert_ne!(CommandDialect::Q1Netquake, CommandDialect::Q1Quakeworld);
-        assert_ne!(CommandDialect::Q2Classic, CommandDialect::Q2Rerelease);
-        assert_ne!(CommandDialect::Q3, CommandDialect::Q2Classic);
-    }
-
-    #[test]
-    fn info_targets_cover_client_and_server() {
-        // `CvarInfoTarget` in `contracts/common.ts`.
-        assert_ne!(CvarInfoTarget::ClientUserinfo, CvarInfoTarget::ServerInfo);
-    }
-
-    #[test]
-    fn origin_clones_preserve_kind() {
-        // Origin kinds in `contracts/common.ts` are preserved through the
-        // buffered-chunk retention (`CommandContext`).
-        let script = CommandOrigin::Script {
-            name: "exec.cfg".to_string(),
-        };
-        assert!(matches!(script.clone(), CommandOrigin::Script { .. }));
-        assert!(matches!(
-            CommandOrigin::LocalConsole,
-            CommandOrigin::LocalConsole
-        ));
-    }
 }

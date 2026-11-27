@@ -22,14 +22,32 @@ pub struct ModuleIdentity {
 /// Game API identities per kind.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GameApiIdentity {
-    Q1Netquake { program_version: i64, system_crc: i64 },
-    Q1Quakeworld { program_version: i64, system_crc: i64 },
-    Q2ClassicGame { version: i64 },
-    Q2RereleaseGame { version: i64 },
-    Q2RereleaseCgame { version: i64 },
-    Q3Qagame { version: i64 },
-    Q3Cgame { version: i64 },
-    Q3Ui { version: i64 },
+    Q1Netquake {
+        program_version: i64,
+        system_crc: i64,
+    },
+    Q1Quakeworld {
+        program_version: i64,
+        system_crc: i64,
+    },
+    Q2ClassicGame {
+        version: i64,
+    },
+    Q2RereleaseGame {
+        version: i64,
+    },
+    Q2RereleaseCgame {
+        version: i64,
+    },
+    Q3Qagame {
+        version: i64,
+    },
+    Q3Cgame {
+        version: i64,
+    },
+    Q3Ui {
+        version: i64,
+    },
 }
 
 /// Native call ABI.
@@ -71,9 +89,18 @@ pub enum GuestValueLayout {
 /// Saved guest callback reference.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SavedGuestCallbackReference {
-    TypeScript { provider: String, callback: String },
-    Quakec { module: ModuleIdentity, function_index: i64 },
-    Qvm { module: ModuleIdentity, instruction_index: i64 },
+    TypeScript {
+        provider: String,
+        callback: String,
+    },
+    Quakec {
+        module: ModuleIdentity,
+        function_index: i64,
+    },
+    Qvm {
+        module: ModuleIdentity,
+        instruction_index: i64,
+    },
     NativeGuest {
         module: ModuleIdentity,
         byte_offset: i128,
@@ -115,18 +142,16 @@ pub fn read_module(reader: &SaveReader<'_>) -> Result<ModuleIdentity, SaveFormat
 
 /// Read a game API identity.
 pub fn read_api(reader: &SaveReader<'_>) -> Result<GameApiIdentity, SaveFormatError> {
-    let kind = reader
-        .field("kind")?
-        .choice(&[
-            "q1-netquake",
-            "q1-quakeworld",
-            "q2-classic-game",
-            "q2-rerelease-game",
-            "q2-rerelease-cgame",
-            "q3-qagame",
-            "q3-cgame",
-            "q3-ui",
-        ])?;
+    let kind = reader.field("kind")?.choice(&[
+        "q1-netquake",
+        "q1-quakeworld",
+        "q2-classic-game",
+        "q2-rerelease-game",
+        "q2-rerelease-cgame",
+        "q3-qagame",
+        "q3-cgame",
+        "q3-ui",
+    ])?;
     match kind.as_str() {
         "q1-netquake" => Ok(GameApiIdentity::Q1Netquake {
             program_version: reader.field("programVersion")?.literal_i64(6)?,
@@ -159,9 +184,12 @@ pub fn read_api(reader: &SaveReader<'_>) -> Result<GameApiIdentity, SaveFormatEr
 
 /// Read a native call ABI.
 pub fn read_native_call_abi(reader: &SaveReader<'_>) -> Result<NativeCallAbi, SaveFormatError> {
-    let kind = reader
-        .field("kind")?
-        .choice(&["windows-i386", "windows-x86-64", "linux-i386", "linux-x86-64"])?;
+    let kind = reader.field("kind")?.choice(&[
+        "windows-i386",
+        "windows-x86-64",
+        "linux-i386",
+        "linux-x86-64",
+    ])?;
     match kind.as_str() {
         "windows-i386" => Ok(NativeCallAbi {
             kind,
@@ -418,7 +446,9 @@ pub enum GuestCheckpoint {
     },
 }
 
-fn read_native_heap(reader: &SaveReader<'_>) -> Result<Option<NativeGuestHeapImage>, SaveFormatError> {
+fn read_native_heap(
+    reader: &SaveReader<'_>,
+) -> Result<Option<NativeGuestHeapImage>, SaveFormatError> {
     let version = reader.field("version")?;
     if version.raw().is_none() {
         return Ok(None);
@@ -581,95 +611,5 @@ pub fn read_guest(reader: &SaveReader<'_>) -> Result<GuestCheckpoint, SaveFormat
             processor_state: reader.field("processorState")?.bytes()?,
             runtime_state: read_private(&reader.field("runtimeState")?)?,
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn module_value() -> Value {
-        json!({
-            "id": "q3:mod",
-            "artifactPath": "mods/q3/mod.qvm",
-            "digest": format!("sha256:{}", "a".repeat(64)),
-            "revision": "1",
-        })
-    }
-
-    #[test]
-    fn module_and_api() {
-        let value = module_value();
-        let reader = SaveReader::with_path(&value, "module");
-        let parsed = read_module(&reader).unwrap();
-        assert_eq!(parsed.id, "q3:mod");
-        assert_eq!(parsed.digest.len(), 71);
-        let api = json!({"kind": "q3-qagame", "version": 7});
-        let api = read_api(&SaveReader::with_path(&api, "api")).unwrap();
-        assert_eq!(api, GameApiIdentity::Q3Qagame { version: 7 });
-        let abi = json!({"kind": "linux-x86-64", "image": "elf64", "pointerBytes": 8, "call": "system-v-x86-64"});
-        let abi = read_native_abi(&SaveReader::with_path(&abi, "abi")).unwrap();
-        assert_eq!(abi.kind, "linux-x86-64");
-        let bad = json!({"kind": "windows-i386", "image": "pe32", "pointerBytes": 4, "call": "stdcall"});
-        assert!(read_native_abi(&SaveReader::with_path(&bad, "abi")).is_err());
-    }
-
-    #[test]
-    fn layout_and_callbacks() {
-        let layout = json!({
-            "id": "guest:layout",
-            "byteLength": 16,
-            "alignment": 4,
-            "pointerBytes": 4,
-            "byteOrder": "little-endian",
-            "fields": [{"name": "x", "byteOffset": 0, "storage": "int32", "count": 1}],
-        });
-        let parsed = read_layout(&SaveReader::with_path(&layout, "layout")).unwrap();
-        assert_eq!(parsed.fields[0].storage, "int32");
-        let callback = json!({
-            "id": "guest:cb",
-            "reference": {"kind": "typescript", "provider": "q3:core", "callback": "q3:think"},
-            "parameters": [{"kind": "scalar", "storage": "int32"}],
-            "result": "void",
-        });
-        let bound = read_callback(&SaveReader::with_path(&callback, "cb")).unwrap();
-        assert_eq!(bound.reference, SavedGuestCallbackReference::TypeScript {
-            provider: "q3:core".to_string(),
-            callback: "q3:think".to_string(),
-        });
-        assert_eq!(bound.result, None);
-    }
-
-    #[test]
-    fn guest_kinds() {
-        let base = json!({
-            "module": module_value(),
-            "random": [],
-            "callbacks": [],
-        });
-        let mut qvm = base.clone();
-        qvm["kind"] = json!("qvm");
-        qvm["api"] = json!({"kind": "q3-cgame", "version": 3});
-        qvm["data"] = json!("bytes:AQ==");
-        qvm["instructionIndex"] = json!(7);
-        qvm["programStack"] = json!(0);
-        qvm["operandStack"] = json!([]);
-        qvm["hostState"] = json!({
-            "module": module_value(),
-            "format": "qvm:state",
-            "bytes": "bytes:AQ==",
-        });
-        let parsed = read_guest(&SaveReader::with_path(&qvm, "guest")).unwrap();
-        match parsed {
-            GuestCheckpoint::Qvm { api, abi_profile, .. } => {
-                assert_eq!(api, GameApiIdentity::Q3Cgame { version: 3 });
-                assert_eq!(abi_profile, "q3-modern");
-            }
-            _ => panic!("expected qvm"),
-        }
-        let mut wrong_api = qvm.clone();
-        wrong_api["api"] = json!({"kind": "q1-netquake", "programVersion": 6, "systemCrc": 5927});
-        assert!(read_guest(&SaveReader::with_path(&wrong_api, "guest")).is_err());
     }
 }

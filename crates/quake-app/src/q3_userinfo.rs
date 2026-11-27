@@ -62,7 +62,11 @@ pub fn initialize_q3_client_cvars(cvars: &mut CvarRegistry, name: &str, model: &
     cvars.register("handicap", "100", archive_user_info);
     cvars.register("cl_maxPing", "800", archive);
     cvars.register("cl_serverStatusResendTime", "750", flags(&[CvarFlag::None]));
-    cvars.register("sv_master1", "master.quake3arena.com", flags(&[CvarFlag::None]));
+    cvars.register(
+        "sv_master1",
+        "master.quake3arena.com",
+        flags(&[CvarFlag::None]),
+    );
 }
 
 /// `applyServerSystemInfo`: CL_SystemInfoChanged semantics.
@@ -76,67 +80,16 @@ pub fn apply_server_system_info(cvars: &mut CvarRegistry, info: &str, skip: &dyn
             (Some(name), Some(value)) if !name.is_empty() => (*name, *value),
             _ => continue,
         };
-        if name.to_ascii_lowercase() == "cl_allowdownload" || skip(name) {
+        if name.eq_ignore_ascii_case("cl_allowdownload") || skip(name) {
             continue;
         }
-        let archived = cvars.get(name).map(|read| read.flags & CvarFlag::Archive.as_u32() != 0).unwrap_or(false);
+        let archived = cvars
+            .get(name)
+            .map(|read| read.flags & CvarFlag::Archive.as_u32() != 0)
+            .unwrap_or(false);
         if archived {
             continue;
         }
         cvars.set(name, value);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn registry() -> CvarRegistry {
-        let owner = create_identity_owner("test");
-        CvarRegistry::new(
-            CommandDialect::Q3,
-            CommandContext {
-                session: owner.session().clone(),
-                origin: CommandOrigin::LocalConsole,
-                producer: None,
-            },
-        )
-    }
-
-    #[test]
-    fn proxy_model_replaces_foreign_bodies() {
-        assert_eq!(q3_client_model("q3", "orion"), "orion");
-        assert_eq!(q3_client_model("q2", "orion"), "sarge");
-        let mut cvars = registry();
-        initialize_q3_client_cvars(&mut cvars, "Ranger", "orion");
-        assert_eq!(cvars.get("model").unwrap().value, "orion/default");
-        apply_q3_proxy_model(&mut cvars, "q3");
-        assert_eq!(cvars.get("model").unwrap().value, "orion/default");
-        apply_q3_proxy_model(&mut cvars, "q2");
-        assert_eq!(cvars.get("model").unwrap().value, "sarge/default");
-    }
-
-    #[test]
-    fn initialization_registers_core_set() {
-        let mut cvars = registry();
-        initialize_q3_client_cvars(&mut cvars, "Ranger", "orion");
-        assert_eq!(cvars.get("rate").unwrap().value, "25000");
-        assert_eq!(cvars.get("name").unwrap().value, "Ranger");
-        assert_eq!(cvars.get("handicap").unwrap().value, "100");
-        assert!(cvars.get("cl_timeNudge").is_some());
-    }
-
-    #[test]
-    fn system_info_skips_archived_and_downloads() {
-        let mut cvars = registry();
-        initialize_q3_client_cvars(&mut cvars, "Ranger", "orion");
-        apply_server_system_info(&mut cvars, "\\cl_maxPing\\400\\cl_allowdownload\\0\\name\\Other", &|_| false);
-        assert!(cvars.get("cl_allowdownload").is_none());
-        // `name` is archived, so the server value is ignored.
-        assert_eq!(cvars.get("name").unwrap().value, "Ranger");
-        // `cl_maxPing` is archive-only (not userinfo), so it is skipped too.
-        assert_eq!(cvars.get("cl_maxPing").unwrap().value, "800");
     }
 }

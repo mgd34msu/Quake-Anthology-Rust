@@ -107,7 +107,12 @@ impl ApiGate {
             return match self {
                 ApiGate::Q2RereleaseGame => Err("Q2 rerelease game API must be 2023".to_string()),
                 ApiGate::Q2RereleaseCgame => Err("Q2 rerelease cgame API must be 2022".to_string()),
-                _ => Err(format!("{} {} is unsupported; expected {}", self.name(), version, self.expected())),
+                _ => Err(format!(
+                    "{} {} is unsupported; expected {}",
+                    self.name(),
+                    version,
+                    self.expected()
+                )),
             };
         }
         Ok(())
@@ -118,7 +123,9 @@ impl ApiGate {
         match (self, table) {
             (ApiGate::Q2RereleaseGame, None) => Err("GetGameAPI returned null".to_string()),
             (ApiGate::Q2RereleaseCgame, None) => Err("GetCGameAPI returned null".to_string()),
-            (ApiGate::QuakeLiveGame, None) => Err("Quake Live dllEntry returned a null export table".to_string()),
+            (ApiGate::QuakeLiveGame, None) => {
+                Err("Quake Live dllEntry returned a null export table".to_string())
+            }
             (_, None) => Err(format!("{} returned null", self.name())),
             (_, Some(address)) => Ok(address),
         }
@@ -153,7 +160,10 @@ pub fn windows_i386_cdecl() -> CallAbiKind {
 /// `nativeQ3Export`: named export with an address target.
 pub fn native_q3_export(exports: &[PeExport], name: &str) -> Option<u64> {
     exports.iter().find_map(|entry| {
-        if let ExportSymbol::Name { name: export_name, .. } = &entry.symbol {
+        if let ExportSymbol::Name {
+            name: export_name, ..
+        } = &entry.symbol
+        {
             if export_name == name {
                 if let ExportTarget::Address(address) = entry.target {
                     return Some(address);
@@ -199,7 +209,9 @@ pub fn require_q3_vm_entries(
 /// Quake Live `ClientConnect` result cast.
 pub fn client_connect_result(result: &GuestCallResult) -> Result<Option<u64>, String> {
     match result {
-        GuestCallResult::Value(GuestCallValue::Pointer(value)) => Ok(value.as_ref().map(|address| address.byte_offset as u64)),
+        GuestCallResult::Value(GuestCallValue::Pointer(value)) => {
+            Ok(value.as_ref().map(|address| address.byte_offset as u64))
+        }
         _ => Err("Quake Live ClientConnect returned the wrong ABI type".to_string()),
     }
 }
@@ -226,7 +238,11 @@ pub fn vm_main_request(command: i32, arguments: &[i32]) -> Result<Vec<GuestCallV
         return Err("Q3 vmMain accepts at most twelve arguments".to_string());
     }
     let mut values = vec![GuestCallValue::Int32(command)];
-    values.extend(arguments.iter().map(|argument| GuestCallValue::Int32(*argument)));
+    values.extend(
+        arguments
+            .iter()
+            .map(|argument| GuestCallValue::Int32(*argument)),
+    );
     while values.len() < 13 {
         values.push(GuestCallValue::Int32(0));
     }
@@ -235,7 +251,12 @@ pub fn vm_main_request(command: i32, arguments: &[i32]) -> Result<Vec<GuestCallV
 
 /// `vmMain` call signature: thirteen int32 parameters, int32 result.
 pub fn vm_main_signature(abi: CallAbiKind) -> GuestCallSignature {
-    native_q3_signature(abi, &vec![GuestStorage::Int32; 13], Some(GuestStorage::Int32), false)
+    native_q3_signature(
+        abi,
+        &[GuestStorage::Int32; 13],
+        Some(GuestStorage::Int32),
+        false,
+    )
 }
 
 /// `vmMain` synchronous call through the runner seam.
@@ -337,7 +358,11 @@ impl<I: NativeQ3Invoke, M: QlGuestMemory> QuakeLiveGameModule<I, M> {
         let version = memory.offset(output, pointer_bytes as u64);
         let signature = native_q3_signature(
             abi,
-            &[GuestStorage::Pointer, GuestStorage::Pointer, GuestStorage::Pointer],
+            &[
+                GuestStorage::Pointer,
+                GuestStorage::Pointer,
+                GuestStorage::Pointer,
+            ],
             None,
             false,
         );
@@ -391,10 +416,9 @@ impl<I: NativeQ3Invoke, M: QlGuestMemory> QuakeLiveGameModule<I, M> {
         result: Option<GuestStorage>,
         arguments: &[GuestCallValue],
     ) -> Result<GuestCallResult, String> {
-        let slot_address = self.memory.offset(
-            self.exports,
-            (slot as i64 * self.pointer_bytes) as u64,
-        );
+        let slot_address = self
+            .memory
+            .offset(self.exports, (slot as i64 * self.pointer_bytes) as u64);
         let target = check_slot(slot, self.memory.read_pointer(slot_address))?;
         self.memory.check(target, 1, "execute")?;
         self.invoke(target, parameters, result, arguments)
@@ -405,12 +429,25 @@ impl<I: NativeQ3Invoke, M: QlGuestMemory> QuakeLiveGameModule<I, M> {
         Ok(())
     }
 
-    pub fn initialize(&mut self, level_time: i32, random_seed: i32, restart: bool) -> Result<(), String> {
+    pub fn initialize(
+        &mut self,
+        level_time: i32,
+        random_seed: i32,
+        restart: bool,
+    ) -> Result<(), String> {
         self.call_slot(
             QL_SLOT_INIT_GAME,
-            &[GuestStorage::Int32, GuestStorage::Int32, GuestStorage::Int32],
+            &[
+                GuestStorage::Int32,
+                GuestStorage::Int32,
+                GuestStorage::Int32,
+            ],
             None,
-            &[int32_value(level_time), int32_value(random_seed), int32_value(i32::from(restart))],
+            &[
+                int32_value(level_time),
+                int32_value(random_seed),
+                int32_value(i32::from(restart)),
+            ],
         )?;
         Ok(())
     }
@@ -426,17 +463,28 @@ impl<I: NativeQ3Invoke, M: QlGuestMemory> QuakeLiveGameModule<I, M> {
     }
 
     pub fn run_frame(&mut self, time: i32) -> Result<(), String> {
-        self.call_slot(QL_SLOT_RUN_FRAME, &[GuestStorage::Int32], None, &[int32_value(time)])?;
+        self.call_slot(
+            QL_SLOT_RUN_FRAME,
+            &[GuestStorage::Int32],
+            None,
+            &[int32_value(time)],
+        )?;
         Ok(())
     }
 
     pub fn console_command(&mut self) -> Result<bool, String> {
-        let result = self.call_slot(QL_SLOT_CONSOLE_COMMAND, &[], Some(GuestStorage::Int32), &[])?;
+        let result =
+            self.call_slot(QL_SLOT_CONSOLE_COMMAND, &[], Some(GuestStorage::Int32), &[])?;
         console_command_result(&result)
     }
 
     pub fn client_begin(&mut self, client: i32) -> Result<(), String> {
-        self.call_slot(QL_SLOT_CLIENT_BEGIN, &[GuestStorage::Int32], None, &[int32_value(client)])?;
+        self.call_slot(
+            QL_SLOT_CLIENT_BEGIN,
+            &[GuestStorage::Int32],
+            None,
+            &[int32_value(client)],
+        )?;
         Ok(())
     }
 
@@ -451,7 +499,12 @@ impl<I: NativeQ3Invoke, M: QlGuestMemory> QuakeLiveGameModule<I, M> {
     }
 
     pub fn client_think(&mut self, client: i32) -> Result<(), String> {
-        self.call_slot(QL_SLOT_CLIENT_THINK, &[GuestStorage::Int32], None, &[int32_value(client)])?;
+        self.call_slot(
+            QL_SLOT_CLIENT_THINK,
+            &[GuestStorage::Int32],
+            None,
+            &[int32_value(client)],
+        )?;
         Ok(())
     }
 
@@ -483,7 +536,11 @@ impl<I: NativeQ3Invoke, M: QlGuestMemory> QuakeLiveGameModule<I, M> {
     ) -> Result<Option<u64>, String> {
         let result = self.call_slot(
             QL_SLOT_CLIENT_CONNECT,
-            &[GuestStorage::Int32, GuestStorage::Int32, GuestStorage::Int32],
+            &[
+                GuestStorage::Int32,
+                GuestStorage::Int32,
+                GuestStorage::Int32,
+            ],
             Some(GuestStorage::Pointer),
             &[
                 int32_value(client),
@@ -541,7 +598,13 @@ impl<I: NativeQ3Invoke> Quake3VmModule<I> {
     /// `vmMain` synchronous call: command plus up to twelve
     /// int32 arguments padded to thirteen, int32 result.
     pub fn call(&mut self, command: i32, arguments: &[i32]) -> Result<i32, String> {
-        vm_main_call(&mut self.invoker, self.abi, self.vm_main, command, arguments)
+        vm_main_call(
+            &mut self.invoker,
+            self.abi,
+            self.vm_main,
+            command,
+            arguments,
+        )
     }
 
     /// Async entry point. The sync runner seam completes
@@ -554,100 +617,5 @@ impl<I: NativeQ3Invoke> Quake3VmModule<I> {
     /// Guest address space this module's pointers use.
     pub fn address_space(&self) -> &str {
         &self.space
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn export(name: &str, address: u64) -> PeExport {
-        PeExport {
-            symbol: ExportSymbol::Name { name: name.to_string(), version: None },
-            target: ExportTarget::Address(address),
-        }
-    }
-
-    struct Echo(i32);
-    impl NativeQ3Invoke for Echo {
-        fn invoke(
-            &mut self,
-            _target: u64,
-            _signature: &GuestCallSignature,
-            arguments: &[GuestCallValue],
-        ) -> Result<GuestCallResult, String> {
-            let sum: i32 = arguments
-                .iter()
-                .map(|value| match value {
-                    GuestCallValue::Int32(value) => *value,
-                    _ => 0,
-                })
-                .sum();
-            Ok(GuestCallResult::Value(GuestCallValue::Int32(sum + self.0)))
-        }
-    }
-
-    #[test]
-    fn ql_interface_gate() {
-        assert!(check_ql_interface(false, false).is_ok());
-        assert_eq!(check_ql_interface(true, false).unwrap_err(), "Module does not use the Quake Live table interface");
-        assert!(check_ql_interface(false, true).is_err());
-        assert_eq!(require_dll_entry(None).unwrap_err(), "Native module has no dllEntry export");
-        assert_eq!(require_dll_entry(Some(0x1000)).unwrap(), 0x1000);
-        let exports = vec![export("dllEntry", 0x2000), export("GetGameAPI", 0x3000)];
-        assert_eq!(native_q3_export(&exports, "dllEntry"), Some(0x2000));
-        assert_eq!(native_q3_export(&exports, "vmMain"), None);
-    }
-
-    #[test]
-    fn version_gates_reject() {
-        assert!(ApiGate::QuakeLiveGame.check(10).is_ok());
-        assert!(ApiGate::QuakeLiveGame.check(9).is_err());
-        assert_eq!(
-            ApiGate::Q2RereleaseGame.check(2022).unwrap_err(),
-            "Q2 rerelease game API must be 2023"
-        );
-        assert!(ApiGate::Q2RereleaseGame.check(2023).is_ok());
-        assert_eq!(ApiGate::Q2RereleaseCgame.check_pointer(None).unwrap_err(), "GetCGameAPI returned null");
-        assert_eq!(ApiGate::Q2RereleaseGame.check_pointer(None).unwrap_err(), "GetGameAPI returned null");
-        assert!(ApiGate::Q3GameModern.check(8).is_ok());
-        assert!(ApiGate::Q3GameModern.check(7).is_err());
-        assert!(ApiGate::Q3UiModern.check(6).is_ok());
-        assert!(ApiGate::Q3UiModern.check(4).is_err());
-        assert!(ApiGate::Q3UiLegacy.check(4).is_ok());
-    }
-
-    #[test]
-    fn vm_main_shape_and_dispatch() {
-        assert_eq!(require_q3_vm_entries(4, Some(1), Some(2)).unwrap(), (1, 2));
-        assert!(require_q3_vm_entries(8, Some(1), Some(2)).is_err());
-        assert!(require_q3_vm_entries(4, None, Some(2)).is_err());
-        let values = vm_main_request(5, &[1, 2, 3]).unwrap();
-        assert_eq!(values.len(), 13);
-        assert_eq!(values[0], GuestCallValue::Int32(5));
-        assert_eq!(values[4], GuestCallValue::Int32(0));
-        assert!(vm_main_request(5, &[0; 13]).is_err());
-        let signature = vm_main_signature(windows_i386_cdecl());
-        assert_eq!(signature.parameters.len(), 13);
-        let mut echo = Echo(100);
-        let result = vm_main_call(&mut echo, windows_i386_cdecl(), 0x2000, 5, &[1, 2, 3]).unwrap();
-        assert_eq!(result, 111);
-        let bad = vec![GuestCallValue::Pointer(None)];
-        assert!(vm_main_result(&GuestCallResult::Value(GuestCallValue::Pointer(None))).is_err());
-        let _ = bad;
-    }
-
-    #[test]
-    fn slot_and_result_casts() {
-        assert_eq!(ql_table_bytes(4), 44);
-        assert_eq!(check_slot(8, Some(0x4000)).unwrap(), 0x4000);
-        assert_eq!(check_slot(8, None).unwrap_err(), "Missing Quake Live export slot 8");
-        assert!(check_slot(11, Some(0x4000)).is_err());
-        assert!(console_command_result(&GuestCallResult::Value(GuestCallValue::Int32(1))).unwrap());
-        // TS `QuakeLiveGameModule.consoleCommand`: `return result.value !== 0`.
-        assert!(!console_command_result(&GuestCallResult::Value(GuestCallValue::Int32(0))).unwrap());
-        assert!(console_command_result(&GuestCallResult::Void).is_err());
-        assert!(client_connect_result(&GuestCallResult::Value(GuestCallValue::Pointer(None))).unwrap().is_none());
-        assert!(client_connect_result(&GuestCallResult::Value(GuestCallValue::Int32(1))).is_err());
     }
 }

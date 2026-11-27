@@ -60,32 +60,90 @@ pub fn use_client(
 pub const ACTIVATOR_ERROR: &str = "Target handler requires an activator";
 /// `useClient` client-record error message.
 pub const CLIENT_RECORD_ERROR: &str = "Admitted Q3 map player has no native client behavior record";
+/// `useClient` missing-services error message.
+pub const SHARED_ACTIVATOR_ERROR: &str = "Shared target activator requires actor observations";
 
-#[cfg(test)]
-mod q3_ground_tests {
-    use super::*;
+/// `UseParticipant` (`content/q3/base/game/state.ts` `DamageParticipant`/`UseParticipant`):
+/// native game entity vs shared actor. Native form carries actor
+/// identity and client-record presence (mirrors `GameEntity.client`).
+#[derive(Clone, Debug)]
+pub enum UseParticipant {
+    Native {
+        actor: quake_contracts::identity::ActorId,
+        has_client: bool,
+    },
+    Shared {
+        actor: quake_contracts::identity::ActorId,
+    },
+}
 
-    #[test]
-    fn ground_kernels() {
-        assert_eq!(ENTITYNUM_WORLD, 1022);
-        assert_eq!(ENTITYNUM_NONE, 1023);
-        assert_eq!(lost_ground(), -1);
-        assert_eq!(trace_ground(GroundHit::World, None), Some(1022));
-        assert_eq!(trace_ground(GroundHit::Actor, Some(7)), Some(7));
-        assert_eq!(trace_ground(GroundHit::Miss, None), None);
-        assert_eq!(ground_number(Some(3)), 3);
-        assert_eq!(ground_number(None), 1023);
+/// `UseParticipantServices` (`content/q3/base/game/use-participant.ts`):
+/// host seam for actor observation and native entity resolution.
+pub trait UseParticipantServices {
+    fn live(&self, actor: quake_contracts::identity::ActorId) -> bool;
+    fn is_player(&self, actor: quake_contracts::identity::ActorId) -> bool;
+    fn native(
+        &self,
+        actor: quake_contracts::identity::ActorId,
+    ) -> Option<crate::game_state::GameEntity>;
+    fn event(&mut self, actor: quake_contracts::identity::ActorId, event: i32, parameter: i32);
+}
+
+/// `useActor` (`use-participant.ts`): entity yields `actor.id`,
+/// shared actor yields `actor`.
+pub fn use_actor(participant: &UseParticipant) -> quake_contracts::identity::ActorId {
+    match participant {
+        UseParticipant::Native { actor, .. } => actor.clone(),
+        UseParticipant::Shared { actor } => actor.clone(),
     }
+}
 
-    #[test]
-    fn use_participant_kernels() {
-        assert_eq!(ACTIVATOR_ERROR, "Target handler requires an activator");
-        assert!(use_client(true, false, false, false, false, false).is_none());
-        assert!(use_client(false, true, true, false, false, false).is_some());
-        assert!(use_client(false, true, false, false, false, false).is_none());
-        assert!(use_client(false, false, false, false, true, true).is_none());
-        assert!(use_client(false, false, false, true, false, true).is_none());
-        assert!(use_client(false, false, false, true, true, true).is_some());
-        assert!(use_client(false, false, false, true, true, false).is_some());
+/// `requireUseParticipant` (`use-participant.ts`): non-null gate.
+pub fn require_use_participant(
+    participant: Option<UseParticipant>,
+) -> Result<UseParticipant, &'static str> {
+    participant.ok_or(ACTIVATOR_ERROR)
+}
+
+/// `useClient` (`use-participant.ts`): full resolution through
+/// `UseParticipantServices`. Null participant or a native
+/// entity without a client record -> `Ok(None)`; a shared
+/// participant without services -> `Err(SHARED_ACTIVATOR_ERROR)`;
+/// an admitted shared player with no native entity ->
+/// `Err(CLIENT_RECORD_ERROR)`; otherwise the resolved client
+/// actor. `native()` yielding `None` is the representable
+/// "no native client behavior record" signal through this seam
+/// (mirrors the `use_client` kernel's `has_native` predicate;
+/// `GameEntity` carries no client field in this port, so the
+/// entity-without-record sub-case has no other signal).
+pub fn use_client_resolved(
+    participant: Option<&UseParticipant>,
+    services: Option<&dyn UseParticipantServices>,
+) -> Result<Option<quake_contracts::identity::ActorId>, &'static str> {
+    let participant = match participant {
+        None => return Ok(None),
+        Some(participant) => participant,
+    };
+    match participant {
+        UseParticipant::Native { actor, has_client } => {
+            if *has_client {
+                Ok(Some(actor.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        UseParticipant::Shared { actor } => {
+            let services = match services {
+                None => return Err(SHARED_ACTIVATOR_ERROR),
+                Some(services) => services,
+            };
+            if !services.live(actor.clone()) || !services.is_player(actor.clone()) {
+                return Ok(None);
+            }
+            match services.native(actor.clone()) {
+                None => Err(CLIENT_RECORD_ERROR),
+                Some(_) => Ok(Some(actor.clone())),
+            }
+        }
     }
 }

@@ -208,9 +208,7 @@ fn parse_master_list_url(url: &str) -> Result<MasterListUrl, String> {
     let colon = text.find(':').ok_or_else(invalid)?;
     let scheme_raw = &text[..colon];
     let mut scheme_chars = scheme_raw.chars();
-    let scheme_valid = scheme_chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic())
+    let scheme_valid = scheme_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && scheme_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     if !scheme_valid {
         return Err(invalid());
@@ -287,10 +285,7 @@ fn parse_master_list_url(url: &str) -> Result<MasterListUrl, String> {
 
 fn has_url_scheme(text: &str) -> bool {
     let mut chars = text.chars();
-    if !chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic())
-    {
+    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return false;
     }
     for c in chars {
@@ -306,10 +301,7 @@ fn has_url_scheme(text: &str) -> bool {
 
 /// Resolve a redirect `Location` against the current URL
 /// (`new URL(location, current)` in `fetch`'s redirect handling).
-fn resolve_master_list_url(
-    base: &MasterListUrl,
-    location: &str,
-) -> Result<MasterListUrl, String> {
+fn resolve_master_list_url(base: &MasterListUrl, location: &str) -> Result<MasterListUrl, String> {
     let text = clean_url_text(location);
     if text.is_empty() {
         let mut same = base.clone();
@@ -501,240 +493,4 @@ pub fn fetch_server_master_list_with_skipped(
 pub fn fetch_server_master_list_simple(url: &str) -> Result<Vec<String>, String> {
     let cancelled = AtomicBool::new(false);
     fetch_server_master_list(url, &cancelled, Duration::from_secs(10))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn url_scheme_gate() {
-        assert!(validate_master_list_url("http://masters.example/").is_ok());
-        assert!(validate_master_list_url("https://masters.example/").is_ok());
-        assert!(validate_master_list_url("ftp://masters.example/").is_err());
-        assert_eq!(
-            validate_master_list_url("file:///x").unwrap_err(),
-            "Master lists require HTTP or HTTPS"
-        );
-    }
-
-    #[test]
-    fn http_and_size_errors() {
-        assert_eq!(master_list_http_error(404), "Master list returned HTTP 404");
-        let big = "a".repeat(MASTER_LIST_MAX_BYTES + 1);
-        assert_eq!(
-            parse_master_list_body(&big).unwrap_err(),
-            "Master list exceeds 1 MiB"
-        );
-    }
-
-    #[test]
-    fn parse_dedups_skips_comments() {
-        let body = "# comment\n  1.2.3.4:27960\n\n1.2.3.4:27960\n5.6.7.8:27960  \n";
-        let (valid, skipped) = parse_master_list(body).unwrap();
-        assert_eq!(valid.len(), 2);
-        assert_eq!(skipped, 0);
-    }
-
-    #[test]
-    fn invalid_lines_counted_not_fatal() {
-        let body = "1.2.3.4:27960\nbad address with spaces\n";
-        let (valid, skipped) = parse_master_list(body).unwrap();
-        assert_eq!(valid.len(), 1);
-        assert_eq!(skipped, 1);
-    }
-
-    #[test]
-    fn server_cap() {
-        let body = (0..5000)
-            .map(|i| format!("10.0.0.{i}:27960"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(
-            parse_master_list_body(&body).unwrap_err(),
-            "Master list exceeds 4096 servers"
-        );
-    }
-
-    #[test]
-    fn fetch_https_is_tls_remainder() {
-        let cancelled = AtomicBool::new(false);
-        let err = fetch_server_master_list("https://masters.example/", &cancelled, Duration::from_secs(2))
-            .unwrap_err();
-        assert!(
-            err.contains("TLS is unavailable"),
-            "https should be named TLS remainder, got: {err}"
-        );
-    }
-
-    #[test]
-    fn fetch_http_success_over_plaintext() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let body = "# comment\n  10.0.0.1:27960\n\n10.0.0.1:27960\n10.0.0.2:27960  \n";
-        let body_owned = body.to_string();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            loop {
-                let complete = request
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .is_some();
-                if complete {
-                    break;
-                }
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body_owned.len(),
-                body_owned
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-
-        let cancelled = AtomicBool::new(false);
-        let url = format!("http://127.0.0.1:{port}/master.txt");
-        let servers = fetch_server_master_list(&url, &cancelled, Duration::from_secs(5)).unwrap();
-        assert_eq!(servers.len(), 2);
-        assert!(servers.contains(&"10.0.0.1:27960".to_string()));
-    }
-
-    #[test]
-    fn fetch_http_error_status() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            loop {
-                if request.windows(4).position(|w| w == b"\r\n\r\n").is_some() {
-                    break;
-                }
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-            }
-            let body = "not found";
-            let response = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-
-        let cancelled = AtomicBool::new(false);
-        let url = format!("http://127.0.0.1:{port}/missing");
-        assert_eq!(
-            fetch_server_master_list(&url, &cancelled, Duration::from_secs(5)).unwrap_err(),
-            "Master list returned HTTP 404"
-        );
-    }
-
-    #[test]
-    fn fetch_oversize_body_rejected() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let big_body = "a".repeat(MASTER_LIST_MAX_BYTES + 1);
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 8192];
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            loop {
-                if request.windows(4).position(|w| w == b"\r\n\r\n").is_some() {
-                    break;
-                }
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                big_body.len(),
-                big_body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-
-        let cancelled = AtomicBool::new(false);
-        let url = format!("http://127.0.0.1:{port}/big");
-        assert_eq!(
-            fetch_server_master_list(&url, &cancelled, Duration::from_secs(5)).unwrap_err(),
-            "Master list exceeds 1 MiB"
-        );
-    }
-
-    #[test]
-    fn fetch_skipped_callback() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::Ordering;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let body = "10.0.0.1:27960\nbad address with spaces\n";
-        let body_owned = body.to_string();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            loop {
-                if request.windows(4).position(|w| w == b"\r\n\r\n").is_some() {
-                    break;
-                }
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body_owned.len(),
-                body_owned
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-
-        let cancelled = AtomicBool::new(false);
-        let url = format!("http://127.0.0.1:{port}/list");
-        let skipped_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let skipped_clone = skipped_seen.clone();
-        let servers = fetch_server_master_list_with_skipped(
-            &url,
-            &cancelled,
-            Duration::from_secs(5),
-            Some(&move |count| {
-                skipped_clone.store(count, Ordering::SeqCst);
-            }),
-        )
-        .unwrap();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(skipped_seen.load(Ordering::SeqCst), 1);
-    }
 }

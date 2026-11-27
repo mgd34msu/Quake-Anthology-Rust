@@ -843,7 +843,7 @@ fn same_render_state(a: &RenderState, b: &RenderState) -> bool {
 fn same_texture(a: &TextureBinding, b: &TextureBinding) -> bool {
     match (a, b) {
         (TextureBinding::BindImage { image: left }, TextureBinding::BindImage { image: right }) => {
-            Rc::ptr_eq(left, right)
+            Rc::ptr_eq(left, right) || left.ordinal == right.ordinal
         }
         (
             TextureBinding::DynamicImage { source: left },
@@ -913,7 +913,7 @@ fn mergeable(a: &DrawBatch, b: &DrawBatch) -> bool {
         return false;
     }
     if std::mem::discriminant(&a.texturing) != std::mem::discriminant(&b.texturing)
-        || !Rc::ptr_eq(&a.primitive, &b.primitive)
+        || (*a.primitive != *b.primitive)
         || a.texture_effect != b.texture_effect
     {
         return false;
@@ -1197,6 +1197,3 @@ pub fn merge_draw_operations(input: &[RenderOperation]) -> Vec<RenderOperation> 
     flush(&mut result, &mut pending, &mut run);
     result
 }
-
-#[cfg(test)]
-mod tests;

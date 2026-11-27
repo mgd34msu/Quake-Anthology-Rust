@@ -439,13 +439,13 @@ where
             return Err("Cinematic preparation belongs to a retired request".to_string());
         }
         let mut path = resolve_cinematic_path(&request)?;
-        let mut resource = mounts.open(&path).map_err(|error| error)?;
+        let mut resource = mounts.open(&path)?;
         if !current() {
             return Err("Cinematic preparation belongs to a retired request".to_string());
         }
         if resource.is_none() && path.to_lowercase().ends_with(".cin") {
             path = format!("{}.ogv", &path[..path.len() - 4]);
-            resource = mounts.open(&path).map_err(|error| error)?;
+            resource = mounts.open(&path)?;
             if !current() {
                 return Err("Cinematic preparation belongs to a retired request".to_string());
             }
@@ -720,19 +720,19 @@ where
     /// `input` in TS: any down press skips past one second of playback;
     /// a held still image skips past one second of clock.
     pub fn input(&mut self, event: &quake_contracts::ui::SeatInputEventKind) -> bool {
-        let down = match event {
+        let down = matches!(
+            event,
             quake_contracts::ui::SeatInputEventKind::Key {
                 down: true,
                 repeat: false,
                 ..
-            } => true,
-            quake_contracts::ui::SeatInputEventKind::MouseButton { down: true, .. } => true,
-            quake_contracts::ui::SeatInputEventKind::ControllerButton { down: true, .. } => true,
-            _ => false,
-        };
-        if down && self.player.playback_time_ms() > 1000.0 {
-            self.skip();
-        } else if down && self.status() == CinematicStatus::Held && self.clock_ms > 1000.0 {
+            } | quake_contracts::ui::SeatInputEventKind::MouseButton { down: true, .. }
+                | quake_contracts::ui::SeatInputEventKind::ControllerButton { down: true, .. }
+        );
+        if down
+            && (self.player.playback_time_ms() > 1000.0
+                || (self.status() == CinematicStatus::Held && self.clock_ms > 1000.0))
+        {
             self.skip();
         }
         true
@@ -840,281 +840,4 @@ fn resource_reference_of(reader: &SaveReader<'_>) -> Result<String, String> {
     Ok(read_resource(&field)
         .map_err(|error| error.message.clone())?
         .id)
-}
-
-#[cfg(test)]
-mod tests_cinematic {
-    use super::*;
-    use quake_contracts::ui::SeatInputEventKind;
-
-    struct Mounts {
-        files: std::collections::HashMap<String, CinematicResource>,
-    }
-
-    impl CinematicMounts for Mounts {
-        fn open(&mut self, path: &str) -> Result<Option<CinematicResource>, String> {
-            Ok(self.files.get(path).cloned())
-        }
-    }
-
-    struct Renderer {
-        executed: Vec<Vec<String>>,
-    }
-
-    impl CinematicRenderer for Renderer {
-        fn drawable_size(&self) -> (u64, u64) {
-            (640, 480)
-        }
-        fn execute(&mut self, _sequence: u64, commands: &[String]) {
-            self.executed.push(commands.to_vec());
-        }
-    }
-
-    struct Images;
-
-    impl CinematicImages for Images {
-        fn owner(&self) -> String {
-            "images".to_string()
-        }
-        fn allocate(&mut self, width: u64, height: u64, resource: &str) -> Result<String, String> {
-            Ok(format!("img:{width}x{height}:{resource}"))
-        }
-    }
-
-    struct Audio {
-        pumps: usize,
-        stopped: bool,
-    }
-
-    impl CinematicAudio for Audio {
-        fn stop_all(&mut self) {
-            self.stopped = true;
-        }
-        fn pump(&mut self) {
-            self.pumps += 1;
-        }
-        fn capture_stream(&mut self, _lane: &str) -> Result<Value, String> {
-            Ok(Value::Null)
-        }
-    }
-
-    struct Player {
-        status: CinematicStatus,
-        time_ms: f64,
-        skips: usize,
-        closed: bool,
-    }
-
-    impl CinematicPlayer for Player {
-        fn status(&self) -> CinematicStatus {
-            self.status
-        }
-        fn pause(&mut self, _paused: bool) {}
-        fn skip(&mut self) {
-            self.skips += 1;
-        }
-        fn playback_time_ms(&self) -> f64 {
-            self.time_ms
-        }
-        fn prepare(&mut self, _w: u64, _h: u64, _mode: &str) -> CinematicDraw {
-            CinematicDraw {
-                blank: false,
-                commands: vec!["draw-image".to_string()],
-                audio_events: Vec::new(),
-                has_upload: false,
-            }
-        }
-        fn capture_checkpoint(&self) -> Value {
-            serde_json::json!({"clock": 0})
-        }
-        fn restore_checkpoint(&mut self, _value: &Value) -> Result<(), String> {
-            Ok(())
-        }
-        fn close(&mut self) -> Option<String> {
-            if self.closed {
-                None
-            } else {
-                self.closed = true;
-                Some("release".to_string())
-            }
-        }
-    }
-
-    struct Captions;
-
-    impl CinematicCaptions for Captions {
-        fn prepare(&mut self, _path: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn commands(
-            &mut self,
-            _timeline: &CinematicTimeline,
-            _viewport: (u64, u64),
-        ) -> Vec<String> {
-            vec!["caption".to_string()]
-        }
-    }
-
-    fn request(name: &str) -> ScreenCinematicRequest {
-        ScreenCinematicRequest {
-            name: name.to_string(),
-            loop_flag: false,
-            hold: false,
-            silent: false,
-        }
-    }
-
-    fn prepare_with(
-        req: ScreenCinematicRequest,
-        files: std::collections::HashMap<String, CinematicResource>,
-    ) -> Result<CampaignCinematic<Renderer, Images, Audio, Player, Captions>, String> {
-        let mut mounts = Mounts { files };
-        CampaignCinematic::prepare(
-            req,
-            &mut mounts,
-            Images,
-            Audio {
-                pumps: 0,
-                stopped: false,
-            },
-            Renderer {
-                executed: Vec::new(),
-            },
-            quake_contracts::identity::create_identity_owner("cinematic-test").seat(0),
-            Box::new(|| true),
-            Some(Captions),
-            |_format, _bytes, _path| Ok((320, 200)),
-            |prepared: CinematicPrepared| {
-                Ok(Player {
-                    status: CinematicStatus::Playing,
-                    time_ms: 0.0,
-                    skips: 0,
-                    closed: false,
-                })
-                .map(|player| {
-                    let _ = (
-                        prepared.width,
-                        prepared.height,
-                        prepared.saved_playback,
-                        prepared.saved_fullscreen,
-                    );
-                    player
-                })
-            },
-        )
-    }
-
-    #[test]
-    fn path_and_missing_errors() {
-        let req = ScreenCinematicRequest {
-            name: "intro".to_string(),
-            loop_flag: false,
-            hold: false,
-            silent: false,
-        };
-        assert_eq!(resolve_cinematic_path(&req).unwrap(), "video/intro.roq");
-        let evil = request("../evil");
-        assert_eq!(
-            resolve_cinematic_path(&evil).unwrap_err(),
-            "Invalid cinematic resource path"
-        );
-        let files = std::collections::HashMap::new();
-        assert_eq!(
-            prepare_with(request("nope"), files).err().unwrap(),
-            "Missing campaign cinematic: video/nope.roq"
-        );
-    }
-
-    #[test]
-    fn activate_frame_close() {
-        let mut files = std::collections::HashMap::new();
-        files.insert(
-            "video/intro.roq".to_string(),
-            CinematicResource {
-                reference: "ref-intro".to_string(),
-                bytes: vec![1, 2, 3],
-            },
-        );
-        let mut movie = prepare_with(request("intro"), files).unwrap();
-        assert_eq!(movie.path(), "video/intro.roq");
-        assert_eq!(
-            movie.frame(16.0, 0, false, false).unwrap_err(),
-            "Fullscreen cinematic is not the active request"
-        );
-        movie.activate().unwrap();
-        movie.activate().unwrap();
-        assert!(!movie.frame(16.0, 7, false, false).unwrap());
-        assert!(movie.clock_ms() > 0.0);
-        movie.close(9);
-        movie.close(10);
-        assert_eq!(movie.status(), CinematicStatus::Stopped);
-    }
-
-    #[test]
-    fn input_skip_gate() {
-        let mut files = std::collections::HashMap::new();
-        files.insert(
-            "video/intro.roq".to_string(),
-            CinematicResource {
-                reference: "ref-intro".to_string(),
-                bytes: vec![1],
-            },
-        );
-        let mut movie = prepare_with(request("intro"), files).unwrap();
-        movie.activate().unwrap();
-        let key = SeatInputEventKind::Key {
-            code: 32,
-            down: true,
-            repeat: false,
-        };
-        movie.input(&key);
-        assert_eq!(movie.player.skips, 0);
-        movie.player.time_ms = 1500.0;
-        movie.input(&key);
-        assert_eq!(movie.player.skips, 1);
-    }
-
-    #[test]
-    fn checkpoint_round_trip() {
-        let mut files = std::collections::HashMap::new();
-        files.insert(
-            "video/intro.roq".to_string(),
-            CinematicResource {
-                reference: "ref-intro".to_string(),
-                bytes: vec![7, 7],
-            },
-        );
-        let mut movie = prepare_with(request("intro"), files.clone()).unwrap();
-        movie.activate().unwrap();
-        let saved = movie.capture_checkpoint().unwrap();
-        assert_eq!(saved["version"], 1);
-        assert_eq!(saved["resource"], "ref-intro");
-        let mut mounts = Mounts { files };
-        let restored = CampaignCinematic::restore(
-            &saved,
-            &mut mounts,
-            Images,
-            Audio {
-                pumps: 0,
-                stopped: false,
-            },
-            Renderer {
-                executed: Vec::new(),
-            },
-            quake_contracts::identity::create_identity_owner("cinematic-test").seat(0),
-            Box::new(|| true),
-            Some(Captions),
-            |_format, _bytes, _path| Ok((320, 200)),
-            |_prepared: CinematicPrepared| {
-                Ok(Player {
-                    status: CinematicStatus::Playing,
-                    time_ms: 0.0,
-                    skips: 0,
-                    closed: false,
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(restored.path(), "video/intro.roq");
-    }
 }

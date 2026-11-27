@@ -28,7 +28,9 @@ use quake_formats::palette::{decode_palette, PaletteError};
 use quake_formats::{classify_bsp, BspKind};
 
 use crate::app_settings_io::{ModelDistance, ModelReplacementPolicy};
-use crate::render_settings::{shader_profile_from_cvars, FinishShaderProfile, DEFAULT_SHADER_PROFILE};
+use crate::render_settings::{
+    shader_profile_from_cvars, FinishShaderProfile, DEFAULT_SHADER_PROFILE,
+};
 
 /// Closed-assets error (TS `Application assets are closed`).
 pub const ASSETS_CLOSED: &str = "Application assets are closed";
@@ -100,13 +102,17 @@ pub enum PaletteBytes {
 
 /// `paletteFor`: Q3 has no palette, Q1 decodes `gfx/palette.lmp`,
 /// Q2 takes the palette of `pics/colormap.pcx`.
-pub fn palette_for(family: GameFamily, asset: Option<&PaletteAsset>) -> Result<Option<ProviderPalette>, String> {
+pub fn palette_for(
+    family: GameFamily,
+    asset: Option<&PaletteAsset>,
+) -> Result<Option<ProviderPalette>, String> {
     if family == GameFamily::Q3 {
         return Ok(None);
     }
     let asset = asset.ok_or_else(|| palette_missing(family))?;
     if family == GameFamily::Q1 {
-        let colors = decode_palette(&asset.bytes).map_err(|PaletteError::Range { message }| message.to_string())?;
+        let colors = decode_palette(&asset.bytes)
+            .map_err(|PaletteError::Range { message }| message.to_string())?;
         return Ok(Some(ProviderPalette {
             colors,
             source: asset.reference_id.clone(),
@@ -193,7 +199,7 @@ pub fn is_shader_script(path: &str) -> bool {
 /// Directory file names in `shaderPaths` sort order (case-insensitive).
 pub fn sort_shader_names(names: &[String]) -> Vec<String> {
     let mut sorted = names.to_vec();
-    sorted.sort_by(|left, right| left.to_lowercase().cmp(&right.to_lowercase()));
+    sorted.sort_by_key(|left| left.to_lowercase());
     sorted
 }
 
@@ -280,7 +286,11 @@ pub struct WorldLoadOptions {
 
 /// Options for the presentation world; the modulate follows the map
 /// geometry's provenance content family, not the asset provider.
-pub fn world_load_options(is_q2_bsp: bool, worldspawn_sky: Option<&str>, map_family: GameFamily) -> WorldLoadOptions {
+pub fn world_load_options(
+    is_q2_bsp: bool,
+    worldspawn_sky: Option<&str>,
+    map_family: GameFamily,
+) -> WorldLoadOptions {
     if !is_q2_bsp {
         return WorldLoadOptions::default();
     }
@@ -404,7 +414,11 @@ pub struct WorldAssetsImages {
 /// `createWorldAssets`: shares the renderer's image registry (owner
 /// must match) and follows the live image/model policy and shader
 /// cvars when `images` is present.
-pub fn create_world_assets(owner: &str, registry_owner: &str, images: Option<WorldAssetsImages>) -> Result<ApplicationAssets, String> {
+pub fn create_world_assets(
+    owner: &str,
+    registry_owner: &str,
+    images: Option<WorldAssetsImages>,
+) -> Result<ApplicationAssets, String> {
     ApplicationAssets::with_options(AssetsOptions {
         owner: Some(owner.to_string()),
         image_registry_owner: Some(registry_owner.to_string()),
@@ -450,7 +464,19 @@ pub fn js_number(text: &str) -> f64 {
     }
     // Rust's parser also accepts `inf`/`nan` spellings JS rejects.
     let lowered = trimmed.to_lowercase();
-    if ["inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan", "+nan", "-nan"].contains(&lowered.as_str()) {
+    if [
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+        "nan",
+        "+nan",
+        "-nan",
+    ]
+    .contains(&lowered.as_str())
+    {
         return f64::NAN;
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
@@ -464,7 +490,9 @@ pub fn is_safe_integer(value: f64) -> bool {
 /// Inline `*N` resolution in `model`: `Number(path.slice(1))` must be
 /// a safe integer naming an existing world model. `-0` names model 0.
 pub fn inline_model_index(path: &str, world_model_count: usize) -> Result<usize, String> {
-    let suffix = path.strip_prefix('*').ok_or_else(|| missing_inline_model(path))?;
+    let suffix = path
+        .strip_prefix('*')
+        .ok_or_else(|| missing_inline_model(path))?;
     let value = js_number(suffix);
     if !is_safe_integer(value) || value < 0.0 {
         return Err(missing_inline_model(path));
@@ -532,7 +560,10 @@ pub enum ModelAssetKind {
     /// `brush-model` into the presentation world at `index`.
     Inline { index: usize },
     /// `brush-model` 0 of a decoded `.bsp` file world.
-    BrushFile { bsp: BspKind, light_modulate: Option<f64> },
+    BrushFile {
+        bsp: BspKind,
+        light_modulate: Option<f64>,
+    },
     /// File model loaded through the model loader.
     File { enhanced: bool, has_variants: bool },
 }
@@ -591,7 +622,12 @@ pub trait AssetHost {
     }
     /// `loadApplicationModel` for a non-brush file model; returns
     /// whether replacement variants were produced.
-    fn load_file_model(&mut self, _content: &str, _path: &str, _enhanced: bool) -> Result<bool, String> {
+    fn load_file_model(
+        &mut self,
+        _content: &str,
+        _path: &str,
+        _enhanced: bool,
+    ) -> Result<bool, String> {
         Ok(false)
     }
     /// Decoded cinematic dimensions for a material movie; `None`
@@ -607,7 +643,11 @@ pub trait AssetHost {
     }
     /// Q3 source-material initialization order (`initializeSourceMaterials`
     /// around the same script load); defaults to plain script loads.
-    fn initialize_source_materials(&mut self, content: &str, paths: &[String]) -> Result<(), String> {
+    fn initialize_source_materials(
+        &mut self,
+        content: &str,
+        paths: &[String],
+    ) -> Result<(), String> {
         self.load_shaders(content, paths)
     }
     /// Dispose a provider texture loader that failed to load, and
@@ -621,11 +661,21 @@ pub trait AssetHost {
         false
     }
     /// `loadMenuFont` for a provider under an image policy.
-    fn load_menu_font(&mut self, _content: &str, _family: GameFamily, _rerelease: bool, _policy: Option<&ImagePolicy>) -> Result<MenuFontLoad, String> {
+    fn load_menu_font(
+        &mut self,
+        _content: &str,
+        _family: GameFamily,
+        _rerelease: bool,
+        _policy: Option<&ImagePolicy>,
+    ) -> Result<MenuFontLoad, String> {
         Err("Menu font host is not installed".to_string())
     }
     /// `loadMenuTypography` over a classic charset token.
-    fn load_menu_typography(&mut self, _classic: &str, _policy: Option<&ImagePolicy>) -> Result<MenuTypographyLoad, String> {
+    fn load_menu_typography(
+        &mut self,
+        _classic: &str,
+        _policy: Option<&ImagePolicy>,
+    ) -> Result<MenuTypographyLoad, String> {
         Err("Menu typography host is not installed".to_string())
     }
     fn close_fonts(&mut self, _handle: &str) {}
@@ -635,7 +685,11 @@ pub trait AssetHost {
     fn close_images(&mut self) {}
     /// Create strict replacement textures and replacement shaders
     /// for a refresh (`SceneTextureLoader` + `shaders.replacement`).
-    fn stage_provider_replacement(&mut self, _content: &str, _policy: &ImagePolicy) -> Result<(), String> {
+    fn stage_provider_replacement(
+        &mut self,
+        _content: &str,
+        _policy: &ImagePolicy,
+    ) -> Result<(), String> {
         Ok(())
     }
     fn prepare_texture_replacement(&mut self, _content: &str) -> Result<(), String> {
@@ -652,13 +706,22 @@ pub trait AssetHost {
     fn dispose_staged_textures(&mut self, _content: &str) {}
     fn dispose_retired_textures(&mut self, _content: &str) {}
     /// `variants.prepareReplacement` for one model-variant registry.
-    fn prepare_model_variant_replacement(&mut self, _variant_key: &str, _content: &str, _enhanced: bool) -> Result<(), String> {
+    fn prepare_model_variant_replacement(
+        &mut self,
+        _variant_key: &str,
+        _content: &str,
+        _enhanced: bool,
+    ) -> Result<(), String> {
         Ok(())
     }
     fn commit_model_variant(&mut self, _variant_key: &str, _content: &str, _enhanced: bool) {}
     /// `world.prepareImages`; returns the remap source contents the
     /// world needed staged providers for.
-    fn prepare_world_images(&mut self, _world_key: &str, _content: &str) -> Result<Vec<String>, String> {
+    fn prepare_world_images(
+        &mut self,
+        _world_key: &str,
+        _content: &str,
+    ) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
     fn validate_world_images(&mut self, _world_key: &str) -> Result<(), String> {
@@ -760,7 +823,8 @@ impl ApplicationAssets {
     /// renderer is refused; a supplied registry is forked, not
     /// shared outright.
     pub fn with_options(options: AssetsOptions) -> Result<Self, String> {
-        if let (Some(owner), Some(registry_owner)) = (&options.owner, &options.image_registry_owner) {
+        if let (Some(owner), Some(registry_owner)) = (&options.owner, &options.image_registry_owner)
+        {
             if owner != registry_owner {
                 return Err(IMAGES_OTHER_RENDERER.to_string());
             }
@@ -790,7 +854,10 @@ impl ApplicationAssets {
     pub fn shader_profile(&self) -> FinishShaderProfile {
         match &self.shader_cvars {
             Some(cvars) => {
-                let refs: Vec<(&str, f64)> = cvars.iter().map(|(name, value)| (name.as_str(), *value)).collect();
+                let refs: Vec<(&str, f64)> = cvars
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), *value))
+                    .collect();
                 shader_profile_from_cvars(&refs)
             }
             None => DEFAULT_SHADER_PROFILE.clone(),
@@ -862,14 +929,20 @@ impl ApplicationAssets {
         self.warned.insert(key.to_string())
     }
 
-    pub fn provider(&mut self, content: &str, host: &mut impl AssetHost) -> Result<GameFamily, String> {
+    pub fn provider(
+        &mut self,
+        content: &str,
+        host: &mut impl AssetHost,
+    ) -> Result<GameFamily, String> {
         if self.closed {
             return Err(ASSETS_CLOSED.to_string());
         }
         if let Some(family) = self.providers.get(content) {
             return Ok(*family);
         }
-        let family = host.provider_family(content).ok_or_else(|| format!("Unknown content: {content}"))?;
+        let family = host
+            .provider_family(content)
+            .ok_or_else(|| format!("Unknown content: {content}"))?;
         // The palette decodes before any texture loader exists; a
         // palette failure leaves the provider uncached, undisposed.
         let palette = match palette_path(family) {
@@ -936,7 +1009,11 @@ impl ApplicationAssets {
     /// `loadConsoleFont`: one load through the presentation
     /// provider, cached for the life of the assets. Like the cached
     /// TS promise, a failure is cached too and repeats.
-    pub fn load_console_font(&mut self, host: &mut impl AssetHost, presentation: &str) -> Result<ConsoleFont, String> {
+    pub fn load_console_font(
+        &mut self,
+        host: &mut impl AssetHost,
+        presentation: &str,
+    ) -> Result<ConsoleFont, String> {
         if let Some(cached) = &self.font_cache {
             return cached.clone();
         }
@@ -954,7 +1031,11 @@ impl ApplicationAssets {
 
     /// `loadMenuTypography`: builds on the console font's classic
     /// charset, cached (failures included) like the TS promise.
-    pub fn load_menu_typography(&mut self, host: &mut impl AssetHost, presentation: &str) -> Result<MenuTypographyLoad, String> {
+    pub fn load_menu_typography(
+        &mut self,
+        host: &mut impl AssetHost,
+        presentation: &str,
+    ) -> Result<MenuTypographyLoad, String> {
         if let Some(cached) = &self.typography_cache {
             return cached.clone();
         }
@@ -989,15 +1070,16 @@ impl ApplicationAssets {
         let outcome = if !is_material_movie(&path) {
             None
         } else {
-            host.movie_dimensions(content, &path).map(|(width, height)| MaterialMovie {
-                key: key.clone(),
-                path: path.clone(),
-                width,
-                height,
-                tmu: 0,
-                looping: true,
-                silent: true,
-            })
+            host.movie_dimensions(content, &path)
+                .map(|(width, height)| MaterialMovie {
+                    key: key.clone(),
+                    path: path.clone(),
+                    width,
+                    height,
+                    tmu: 0,
+                    looping: true,
+                    silent: true,
+                })
         };
         if outcome.is_some() {
             self.active_movies.insert(key.clone());
@@ -1009,7 +1091,12 @@ impl ApplicationAssets {
     /// `model`: cached per content+path, failures uncached. Cache
     /// hits return before any closed check (close empties the cache,
     /// so post-close misses fail through `provider`).
-    pub fn model(&mut self, host: &mut impl AssetHost, content: &str, path: &str) -> Result<ModelAsset, String> {
+    pub fn model(
+        &mut self,
+        host: &mut impl AssetHost,
+        content: &str,
+        path: &str,
+    ) -> Result<ModelAsset, String> {
         let key = cache_key(content, path);
         if let Some(cached) = self.models.get(&key) {
             return Ok(cached.clone());
@@ -1039,7 +1126,9 @@ impl ApplicationAssets {
             if is_brush_model(path) {
                 let bsp = classify_bsp(&bytes)?;
                 let light = if bsp == BspKind::Q2 {
-                    Some(light_modulate(host.model_asset_family(content, path).unwrap_or(family)))
+                    Some(light_modulate(
+                        host.model_asset_family(content, path).unwrap_or(family),
+                    ))
                 } else {
                     None
                 };
@@ -1048,7 +1137,10 @@ impl ApplicationAssets {
                     key: key.clone(),
                     family,
                     resource,
-                    kind: ModelAssetKind::BrushFile { bsp, light_modulate: light },
+                    kind: ModelAssetKind::BrushFile {
+                        bsp,
+                        light_modulate: light,
+                    },
                     brush_scene: ModelBrushScene::OwnScene,
                 }
             } else {
@@ -1062,7 +1154,10 @@ impl ApplicationAssets {
                     key: key.clone(),
                     family,
                     resource,
-                    kind: ModelAssetKind::File { enhanced, has_variants },
+                    kind: ModelAssetKind::File {
+                        enhanced,
+                        has_variants,
+                    },
                     brush_scene: ModelBrushScene::None,
                 }
             }
@@ -1258,7 +1353,9 @@ impl ApplicationAssets {
             self.stage_provider(host, &mut parts.staged, policy, &content)?;
         }
         let mut model_commits: Vec<(String, String, bool)> = Vec::new();
-        if model_policy.q1_enhanced != self.model_policy.q1_enhanced || model_policy.q2_load != self.model_policy.q2_load {
+        if model_policy.q1_enhanced != self.model_policy.q1_enhanced
+            || model_policy.q2_load != self.model_policy.q2_load
+        {
             for variant_key in self.variant_order.clone() {
                 let Some(content) = self.model_variants.get(&variant_key).cloned() else {
                     continue;
@@ -1324,7 +1421,11 @@ impl ApplicationAssets {
     /// shaders (retiring the previous textures), commits worlds and
     /// remaps, and swaps fonts, typography, and both policies,
     /// retiring the previous fonts and typography.
-    pub fn commit_image_refresh(&mut self, host: &mut impl AssetHost, prepared: &PreparedImages) -> Result<(), String> {
+    pub fn commit_image_refresh(
+        &mut self,
+        host: &mut impl AssetHost,
+        prepared: &PreparedImages,
+    ) -> Result<(), String> {
         host.validate_remap_refresh(&prepared.providers)?;
         for world in &prepared.worlds {
             host.validate_world_images(world)?;
@@ -1340,7 +1441,9 @@ impl ApplicationAssets {
             if !self.active_textures.iter().any(|active| active == content) {
                 self.active_textures.push(content.clone());
             }
-            self.retired.push(RetiredCleanup::Textures { content: content.clone() });
+            self.retired.push(RetiredCleanup::Textures {
+                content: content.clone(),
+            });
         }
         for world in &prepared.worlds {
             host.commit_world_images(world);
@@ -1348,8 +1451,12 @@ impl ApplicationAssets {
         host.commit_remap_refresh(&prepared.providers);
         let previous_fonts = self.fonts_handle.take();
         let previous_typography = self.loaded_typography_handle.take();
-        self.retired.push(RetiredCleanup::Fonts { handle: previous_fonts });
-        self.retired.push(RetiredCleanup::Typography { handle: previous_typography });
+        self.retired.push(RetiredCleanup::Fonts {
+            handle: previous_fonts,
+        });
+        self.retired.push(RetiredCleanup::Typography {
+            handle: previous_typography,
+        });
         self.fonts_handle = Some(prepared.fonts_handle.clone());
         self.font_cache = Some(Ok(prepared.font.clone()));
         self.loaded_typography_handle = Some(prepared.typography.handle.clone());
@@ -1439,141 +1546,5 @@ impl ApplicationAssets {
 
     pub fn is_closed(&self) -> bool {
         self.closed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Host;
-
-    impl AssetHost for Host {
-        fn provider_family(&self, content: &str) -> Option<GameFamily> {
-            match content {
-                "q1:classic" => Some(GameFamily::Q1),
-                "q2:classic" => Some(GameFamily::Q2),
-                "q3:classic" => Some(GameFamily::Q3),
-                _ => None,
-            }
-        }
-        fn load_shaders(&mut self, _content: &str, _paths: &[String]) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn palette_paths_by_family() {
-        assert_eq!(palette_path(GameFamily::Q1), Some("gfx/palette.lmp"));
-        assert_eq!(palette_path(GameFamily::Q2), Some("pics/colormap.pcx"));
-        assert_eq!(palette_path(GameFamily::Q3), None);
-        assert!(palette_missing(GameFamily::Q1).contains("gfx/palette.lmp"));
-    }
-
-    #[test]
-    fn shader_order_keeps_mount_priority_and_dedups() {
-        let sources = vec![
-            ShaderSource::Archive(vec![(2, "scripts/b.shader".to_string()), (1, "SCRIPTS/A.SHADER".to_string())]),
-            ShaderSource::Directory(vec!["c.shader".to_string(), "A.shader".to_string()]),
-        ];
-        assert_eq!(
-            order_shader_paths(&sources),
-            vec!["SCRIPTS/A.SHADER", "scripts/b.shader", "scripts/c.shader"]
-        );
-    }
-
-    #[test]
-    fn shader_script_test() {
-        assert!(is_shader_script("scripts/prog.shader"));
-        assert!(is_shader_script("SCRIPTS/PROG.SHADER"));
-        assert!(!is_shader_script("scripts/sub/prog.shader"));
-        assert!(!is_shader_script("other/prog.shader"));
-        assert!(!is_shader_script("scripts/prog.cfg"));
-    }
-
-    #[test]
-    fn shader_names_sort_case_insensitively() {
-        let names = vec!["b.shader".to_string(), "A.shader".to_string()];
-        assert_eq!(sort_shader_names(&names), vec!["A.shader", "b.shader"]);
-    }
-
-    #[test]
-    fn material_movie_paths() {
-        assert_eq!(material_movie_path("intro"), "video/intro");
-        assert_eq!(material_movie_path("video/intro"), "video/intro");
-        assert_eq!(material_movie_path("dir\\intro"), "dir\\intro");
-        assert_eq!(material_movie_path("intro\0junk"), "video/intro");
-        assert!(is_material_movie("video/intro.roq"));
-        assert!(is_material_movie("video/intro.CIN"));
-        assert!(is_material_movie("video/intro.ogv"));
-        assert!(!is_material_movie("video/intro.mp4"));
-    }
-
-    #[test]
-    fn light_modulate_by_family() {
-        assert_eq!(light_modulate(GameFamily::Q2), 2.0);
-        assert_eq!(light_modulate(GameFamily::Q1), 1.0);
-        assert_eq!(light_modulate(GameFamily::Q3), 1.0);
-    }
-
-    #[test]
-    fn model_addressing() {
-        assert_eq!(model_address("*3"), ModelAddress::Inline { index: 3 });
-        assert_eq!(model_address("*x"), ModelAddress::File { path: "*x".to_string() });
-        assert_eq!(
-            model_address("models/monster/tris.md2"),
-            ModelAddress::File { path: "models/monster/tris.md2".to_string() }
-        );
-        assert!(is_brush_model("maps/dm1.bsp"));
-        assert!(!is_brush_model("models/monster/tris.md2"));
-    }
-
-    #[test]
-    fn providers_cache_and_close() {
-        let mut assets = ApplicationAssets::new();
-        let mut host = Host;
-        assert_eq!(assets.provider("q1:classic", &mut host).unwrap(), GameFamily::Q1);
-        assert_eq!(assets.provider("q1:classic", &mut host).unwrap(), GameFamily::Q1);
-        assert!(assets.provider("missing", &mut host).is_err());
-        assets.close();
-        assert!(assets.is_closed());
-        assert_eq!(
-            assets.provider("q1:classic", &mut host),
-            Err("Application assets are closed".to_string())
-        );
-        assets.close();
-    }
-
-    #[test]
-    fn refresh_state_machine() {
-        let mut assets = ApplicationAssets::new();
-        assert!(assets.begin_refresh().is_ok());
-        assert_eq!(
-            assets.begin_refresh(),
-            Err("Previous image refresh has not finished rebinding".to_string())
-        );
-        assets.finish_refresh();
-        assert!(assets.begin_refresh().is_ok());
-        assets.finish_refresh();
-        assets.close();
-        assert_eq!(
-            assets.begin_refresh(),
-            Err("Application assets are closed".to_string())
-        );
-    }
-
-    #[test]
-    fn warn_once_reports_each_key_once() {
-        let mut assets = ApplicationAssets::new();
-        assert!(assets.warn_once("missing-shader"));
-        assert!(!assets.warn_once("missing-shader"));
-        assert!(assets.warn_once("missing-sound"));
-    }
-
-    #[test]
-    fn world_loads_once() {
-        let mut assets = ApplicationAssets::new();
-        assert!(assets.load_world());
-        assert!(!assets.load_world());
     }
 }

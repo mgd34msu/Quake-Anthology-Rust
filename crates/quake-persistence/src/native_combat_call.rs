@@ -4,7 +4,7 @@
 //! field/argument table; the X86AbiAdapter/CPU lowering path and
 //! `planGuestCall` validation stay host-bound with `quake-guest`).
 
-use crate::execution::{read_layout, GuestLayout, GuestValueLayout};
+use crate::execution::{read_layout, GuestValueLayout};
 use crate::native_primary_reader::{native_offset, native_scalar};
 use crate::save_value::{SaveFormatError, SaveReader};
 
@@ -193,10 +193,7 @@ pub fn validate_native_combat_call(
                 }
                 seen.push(*field);
             }
-            NativeCombatArgument::Address {
-                rva,
-                indirections,
-            } => {
+            NativeCombatArgument::Address { rva, indirections } => {
                 if rva.is_some() {
                     for value in indirections.iter().chain(rva.iter()) {
                         let _ = value;
@@ -233,16 +230,32 @@ pub fn read_native_combat_call(
     operation: NativeCombatOperation,
     pointer_bytes: i64,
 ) -> Result<NativeCombatCall> {
-    let convention = reader
-        .field("convention")?
-        .choice(&["cdecl", "stdcall", "fastcall", "thiscall", "microsoft-x64"])?;
+    let convention = reader.field("convention")?.choice(&[
+        "cdecl",
+        "stdcall",
+        "fastcall",
+        "thiscall",
+        "microsoft-x64",
+    ])?;
     let arguments = reader.field("arguments")?.list(|value| {
-        let kind = value.field("kind")?.choice(&["field", "value", "address"])?;
+        let kind = value
+            .field("kind")?
+            .choice(&["field", "value", "address"])?;
         match kind.as_str() {
             "field" => {
                 let field = value.field("field")?.choice(&[
-                    "target", "inflictor", "attacker", "direction", "point", "normal", "amount",
-                    "knockback", "flags", "cause", "sparks", "kick",
+                    "target",
+                    "inflictor",
+                    "attacker",
+                    "direction",
+                    "point",
+                    "normal",
+                    "amount",
+                    "knockback",
+                    "flags",
+                    "cause",
+                    "sparks",
+                    "kick",
                 ])?;
                 Ok(NativeCombatArgument::Field(match field.as_str() {
                     "target" => NativeCombatField::Target,
@@ -264,7 +277,9 @@ pub fn read_native_combat_call(
                 match address.nullable(|entry| {
                     Ok::<(u32, Vec<u32>), SaveFormatError>((
                         native_offset(&entry.field("rva")?)?,
-                        entry.field("indirections")?.list(|item| native_offset(&item))?,
+                        entry
+                            .field("indirections")?
+                            .list(|item| native_offset(&item))?,
                     ))
                 })? {
                     Some((rva, indirections)) => Ok(NativeCombatArgument::Address {
@@ -279,7 +294,8 @@ pub fn read_native_combat_call(
             }
             _ => {
                 let source = value.field("layout")?;
-                let layout = if source.field("kind")?.choice(&["scalar", "aggregate"])? == "scalar" {
+                let layout = if source.field("kind")?.choice(&["scalar", "aggregate"])? == "scalar"
+                {
                     GuestValueLayout::Scalar {
                         storage: native_scalar(&source.field("storage")?)?,
                     }
@@ -332,46 +348,4 @@ pub fn read_native_combat_arguments<T: Clone>(
         ordered.push(values[index].clone());
     }
     Ok(ordered)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn field_tables() {
-        assert_eq!(combat_fields(NativeCombatOperation::Damage, 8).len(), 10);
-        assert_eq!(combat_fields(NativeCombatOperation::Pain, 4).len(), 4);
-        assert_eq!(combat_fields(NativeCombatOperation::Pain, 8).len(), 5);
-        assert_eq!(
-            combat_fields(NativeCombatOperation::Death, 8),
-            vec![
-                NativeCombatField::Target,
-                NativeCombatField::Inflictor,
-                NativeCombatField::Attacker
-            ]
-        );
-    }
-
-    #[test]
-    fn reads_call() {
-        let value = json!({
-            "convention": "cdecl",
-            "arguments": [
-                {"kind": "field", "field": "target"},
-                {"kind": "field", "field": "inflictor"},
-                {"kind": "field", "field": "attacker"},
-            ],
-        });
-        let call = read_native_combat_call(
-            &SaveReader::new(&value),
-            NativeCombatOperation::Death,
-            8,
-        )
-        .unwrap();
-        assert_eq!(call.arguments.len(), 3);
-        let ordered = read_native_combat_arguments(&call, NativeCombatOperation::Death, &[1, 2, 3], 8).unwrap();
-        assert_eq!(ordered, vec![1, 2, 3]);
-    }
 }

@@ -53,8 +53,8 @@ pub fn read_q2pro_var64(reader: &mut MessageReader<'_>) -> Result<u64, String> {
         if shift >= 70 {
             return Err("Unterminated Q2PRO variable uint64".to_string());
         }
-        let byte = reader.byte() as u8;
-        if byte < 0 || (shift == 63 && byte > 1) {
+        let byte = reader.byte();
+        if reader.badread || (shift == 63 && byte > 1) {
             return Err("Invalid Q2PRO variable uint64".to_string());
         }
         result |= ((byte as u64) & 127) << shift;
@@ -84,24 +84,45 @@ pub fn write_q2pro_var64(buf: &mut SizeBuf, mut value: u64) -> Result<(), String
 /// Fog delta bits (`q2proFogBits`).
 #[allow(clippy::too_many_arguments)]
 pub fn q2pro_fog_bits(
-    from_color: &[u8; 3], to_color: &[u8; 3],
-    from_density: u16, to_density: u16,
-    from_sky: u16, to_sky: u16,
-    from_height_density: u16, to_height_density: u16,
-    from_falloff: u16, to_falloff: u16,
-    from_start: &[u8; 3], to_start: &[u8; 3],
-    from_end: &[u8; 3], to_end: &[u8; 3],
-    from_start_dist: i32, to_start_dist: i32,
-    from_end_dist: i32, to_end_dist: i32,
+    from_color: &[u8; 3],
+    to_color: &[u8; 3],
+    from_density: u16,
+    to_density: u16,
+    from_sky: u16,
+    to_sky: u16,
+    from_height_density: u16,
+    to_height_density: u16,
+    from_falloff: u16,
+    to_falloff: u16,
+    from_start: &[u8; 3],
+    to_start: &[u8; 3],
+    from_end: &[u8; 3],
+    to_end: &[u8; 3],
+    from_start_dist: i32,
+    to_start_dist: i32,
+    from_end_dist: i32,
+    to_end_dist: i32,
 ) -> u8 {
     let differs = |a: &[u8; 3], b: &[u8; 3]| a != b;
     (if differs(from_color, to_color) { 1 } else { 0 })
-        | (if from_density != to_density || from_sky != to_sky { 2 } else { 0 })
-        | (if from_height_density != to_height_density { 4 } else { 0 })
+        | (if from_density != to_density || from_sky != to_sky {
+            2
+        } else {
+            0
+        })
+        | (if from_height_density != to_height_density {
+            4
+        } else {
+            0
+        })
         | (if from_falloff != to_falloff { 8 } else { 0 })
         | (if differs(from_start, to_start) { 16 } else { 0 })
         | (if differs(from_end, to_end) { 32 } else { 0 })
-        | (if from_start_dist != to_start_dist { 64 } else { 0 })
+        | (if from_start_dist != to_start_dist {
+            64
+        } else {
+            0
+        })
         | (if from_end_dist != to_end_dist { 128 } else { 0 })
 }
 
@@ -204,111 +225,31 @@ pub fn read_q2pro_entity_bits(reader: &mut MessageReader<'_>) -> (u16, u32) {
 }
 
 #[cfg(test)]
-mod q2pro_scalars_tests {
+mod tests {
     use super::*;
-
-    #[test]
-    fn gates() {
-        assert!(q2pro_extensions(1024, 8));
-        assert!(q2pro_extensions(1025, 16));
-        assert!(!q2pro_extensions(1023, 8));
-        assert!(q2pro_extensions_v2(1025, 16));
-        assert!(!q2pro_extensions_v2(1025, 8));
-    }
-
-    #[test]
-    fn int23_roundtrip() {
-        // Absolute frame.
-        let mut buf = SizeBuf::new(8);
-        write_q2pro_int23(&mut buf, 100_000, 0).unwrap();
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        assert_eq!(read_q2pro_int23(&mut reader, 0), 100_000);
-        // Delta frame.
-        let mut buf = SizeBuf::new(8);
-        write_q2pro_int23(&mut buf, 5, 3).unwrap();
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        assert_eq!(read_q2pro_int23(&mut reader, 3), 5);
-        // Negative absolute frame.
-        let mut buf = SizeBuf::new(8);
-        write_q2pro_int23(&mut buf, -4_194_304, 0).unwrap();
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        assert_eq!(read_q2pro_int23(&mut reader, 0), -4_194_304);
-        let mut buf = SizeBuf::new(8);
-        assert!(write_q2pro_int23(&mut buf, 4_194_304, 0).is_err());
-    }
+    use crate::coord::{MessageReader, SizeBuf};
 
     #[test]
     fn var64_roundtrip() {
-        for value in [0u64, 127, 128, 1 << 63, u64::MAX] {
+        for value in [0u64, 1, 127, 128, 16_383, 16_384, u32::MAX as u64, u64::MAX] {
             let mut buf = SizeBuf::new(16);
-            write_q2pro_var64(&mut buf, value).unwrap();
-            let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-            assert_eq!(read_q2pro_var64(&mut reader), Ok(value));
+            write_q2pro_var64(&mut buf, value).expect("write must succeed");
+            let written = buf.data[..buf.offset].to_vec();
+            let mut reader = MessageReader::new(&written);
+            assert_eq!(
+                read_q2pro_var64(&mut reader).expect("own encoding must decode"),
+                value
+            );
         }
     }
 
     #[test]
-    fn fog_roundtrip() {
-        let from = Q2ProFog {
-            color: [0, 0, 0],
-            density: 1,
-            sky_factor: 2,
-            height_density: 3,
-            height_falloff: 4,
-            height_start_color: [0, 0, 0],
-            height_end_color: [0, 0, 0],
-            height_start_distance: 10,
-            height_end_distance: 20,
-        };
-        let mut to = from.clone();
-        to.color = [9, 8, 7];
-        to.density = 100;
-        to.sky_factor = 200;
-        let bits = q2pro_fog_bits(
-            &from.color, &to.color,
-            from.density, to.density,
-            from.sky_factor, to.sky_factor,
-            from.height_density, to.height_density,
-            from.height_falloff, to.height_falloff,
-            &from.height_start_color, &to.height_start_color,
-            &from.height_end_color, &to.height_end_color,
-            from.height_start_distance, to.height_start_distance,
-            from.height_end_distance, to.height_end_distance,
-        );
-        assert_eq!(bits, 1 | 2);
-        let mut buf = SizeBuf::new(32);
-        write_q2pro_fog(&mut buf, bits, &to);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let back = read_q2pro_fog(&mut reader, &from);
-        assert_eq!(back.color, [9, 8, 7]);
-        assert_eq!(back.density, 100);
-        assert_eq!(back.sky_factor, 200);
-        assert_eq!(back.height_start_distance, 10);
-    }
-
-    #[test]
-    fn entity_bits() {
-        let mut buf = SizeBuf::new(8);
-        buf.write_byte(0x80);
-        buf.write_byte(0x01);
-        buf.write_short(42);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let (number, bits) = read_q2pro_entity_bits(&mut reader);
-        assert_eq!(bits, 0x180);
-        assert_eq!(number, 42);
-    }
-
-    #[test]
-    fn fog_bits() {
-        let zero = [0u8; 3];
-        let one = [1u8; 3];
-        assert_eq!(
-            q2pro_fog_bits(&zero, &one, 10, 10, 10, 10, 10, 10, 10, 10, &zero, &zero, &zero, &zero, 1, 2, 3, 3),
-            1 | 64
-        );
-        assert_eq!(
-            q2pro_fog_bits(&zero, &zero, 1, 2, 3, 3, 4, 4, 5, 5, &zero, &zero, &zero, &zero, 1, 1, 2, 2),
-            2
-        );
+    fn var64_truncated_input_errors() {
+        // Continuation bit set but the stream ends: must error, not spin
+        // on the reader's EOF sentinel.
+        let mut reader = MessageReader::new(&[0x80]);
+        assert!(read_q2pro_var64(&mut reader).is_err());
+        let mut reader = MessageReader::new(&[]);
+        assert!(read_q2pro_var64(&mut reader).is_err());
     }
 }

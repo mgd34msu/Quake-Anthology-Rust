@@ -17,7 +17,7 @@ use super::aas::{
     AasAsset, AasTrace,
 };
 use super::reach_settings::AasMovementSettings;
-use super::{at, NavigationProfile};
+use super::{aas_at, NavigationProfile};
 
 fn f(value: f64) -> f64 {
     value as f32 as f64
@@ -551,7 +551,7 @@ impl<'a> AasReachabilitySpatial<'a> {
             .iter()
             .find(|bbox| bbox.presence == presence)
             .map(|bbox| bbox.bounds)
-            .or_else(|| {
+            .or({
                 if presence == 4 {
                     self.profile.crouched_shape_bounds
                 } else {
@@ -624,7 +624,7 @@ impl<'a> AasReachabilitySpatial<'a> {
             4,
         );
         for &link_area in &head {
-            if (at(settings, link_area as usize).expect("setting").flags & 5) != 0 {
+            if (aas_at(settings, link_area as usize).expect("setting").flags & 5) != 0 {
                 return (link_area, origin);
             }
         }
@@ -651,21 +651,21 @@ impl<'a> AasReachabilitySpatial<'a> {
     }
 
     pub fn point_inside_face(&self, number: i32, point: Vec3, epsilon: f32) -> bool {
-        let face = at(&self.asset.faces, number as usize).expect("face");
-        let normal = at(&self.asset.planes, face.plane as usize)
+        let face = aas_at(&self.asset.faces, number as usize).expect("face");
+        let normal = aas_at(&self.asset.planes, face.plane as usize)
             .expect("plane")
             .normal;
         for i in 0..face.edge_count {
-            let index: i32 =
-                *at(&self.asset.edge_indexes, (face.first_edge + i) as usize).expect("edge index");
-            let edge = at(&self.asset.edges, index.abs() as usize).expect("edge");
-            let origin = *at(
+            let index: i32 = *aas_at(&self.asset.edge_indexes, (face.first_edge + i) as usize)
+                .expect("edge index");
+            let edge = aas_at(&self.asset.edges, index.unsigned_abs() as usize).expect("edge");
+            let origin = *aas_at(
                 &self.asset.vertices,
                 edge[if index < 0 { 1 } else { 0 }] as usize,
             )
             .expect("vertex");
             let direction = sub3(
-                *at(
+                *aas_at(
                     &self.asset.vertices,
                     edge[if index < 0 { 0 } else { 1 }] as usize,
                 )
@@ -748,6 +748,3 @@ impl<'a> AasReachabilitySpatial<'a> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

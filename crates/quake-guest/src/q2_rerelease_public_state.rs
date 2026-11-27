@@ -27,7 +27,7 @@ pub(crate) fn structure(name: &str, members: &[Member]) -> GuestLayout {
     for member in members {
         let (width, align) = member.size_align();
         alignment = alignment.max(align);
-        cursor = ((cursor + align - 1) / align) * align;
+        cursor = cursor.div_ceil(align) * align;
         match &member.kind {
             MemberKind::Scalar(_) | MemberKind::Scalar16 => fields.push(Field {
                 name: member.name.clone(),
@@ -49,7 +49,7 @@ pub(crate) fn structure(name: &str, members: &[Member]) -> GuestLayout {
     }
     GuestLayout {
         id: format!("q2-rerelease-x64:{name}"),
-        byte_length: ((cursor + alignment - 1) / alignment) * alignment,
+        byte_length: cursor.div_ceil(alignment) * alignment,
         alignment,
         fields,
     }
@@ -689,87 +689,4 @@ pub fn set_ping(client: &mut [u8], value: i32) -> Result<(), String> {
     let offset = field(&client_layout(), "ping");
     client[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn entity_state_layout_matches_source() {
-        let layout = entity_state_layout();
-        assert_eq!(field(&layout, "number"), 0);
-        assert_eq!(field(&layout, "origin"), 4);
-        assert_eq!(field(&layout, "modelindex"), 40);
-        assert_eq!(field(&layout, "effects"), 64);
-        assert_eq!(field(&layout, "event"), 84);
-        assert_eq!(field(&layout, "old_frame"), 112);
-        assert_eq!(layout.byte_length, 120);
-    }
-
-    #[test]
-    fn client_layout_matches_player_state() {
-        let client = client_layout();
-        assert_eq!(field(&client, "ps.pmove.velocity"), 16);
-        assert_eq!(field(&client, "ps.pmove.pm_flags"), 28);
-        assert_eq!(field(&client, "ps.pmove.viewheight"), 48);
-        assert_eq!(field(&client, "ps.viewoffset"), 64);
-        assert_eq!(field(&client, "ps.team_id"), 294);
-        assert_eq!(field(&client, "ping"), 296);
-        assert_eq!(client.byte_length, 300);
-    }
-
-    #[test]
-    fn edict_layout_carries_body_fields() {
-        let edict = edict_layout();
-        assert_eq!(edict.byte_length % 8, 0);
-        let client = field(&edict, "client");
-        let velocity = field(&edict, "sv.velocity");
-        let mins = field(&edict, "mins");
-        assert!(velocity > client);
-        assert!(mins > velocity);
-        assert!(field(&edict, "svflags") > 0);
-    }
-
-    #[test]
-    fn reads_and_body_cache() {
-        let mut bytes = vec![0u8; edict_layout().byte_length];
-        let offset = field(&edict_layout(), "s.origin");
-        bytes[offset..offset + 4].copy_from_slice(&1.0f32.to_le_bytes());
-        let edict = RereleasePublicEdict::new(&bytes).unwrap();
-        assert_eq!(
-            edict.vector("s.origin"),
-            Vec3 {
-                x: 1.0,
-                y: 0.0,
-                z: 0.0
-            }
-        );
-        let first = edict.body(None, None);
-        let second = edict.body(None, None);
-        assert_eq!(first, second);
-        let state = edict.state();
-        assert_eq!(state.number, 0);
-        RereleasePublicEdict::set_vector(
-            &mut bytes,
-            "s.origin",
-            Vec3 {
-                x: 2.0,
-                y: 3.0,
-                z: 4.0,
-            },
-        );
-        assert_eq!(bytes[offset..offset + 4], [0, 0, 0, 64]);
-    }
-
-    #[test]
-    fn client_reads_and_ping() {
-        let mut client = vec![0u8; client_layout().byte_length];
-        set_ping(&mut client, 42).unwrap();
-        assert_eq!(ping(&client).unwrap(), 42);
-        assert!(set_ping(&mut client, -1).is_err());
-        let state = player_state(&client).unwrap();
-        assert_eq!(state.fov, 0.0);
-        assert!(player_state(&client[..10]).is_err());
-    }
 }

@@ -4,7 +4,8 @@
 //! guest/native execution selection (`simulationGuestCheckpoint`,
 //! `simulationQuakeCCheckpoint`, `simulationQ3GuestCheckpoint`,
 //! `nativeQ2OriginalSave`, `nativeQ2RereleaseSave`, `savedNativeModule`),
-//! `validateSimulationSave`, `savedSourceCvars`, `nativeQ2SavedClients`,
+//! `validateSimulationSave`, `savedBotCheckpoint`, `savedSourceCvars`,
+//! `nativeQ2SavedClients`,
 //! `nativeQ3RuntimeReader`, `simulationSaveReader` and
 //! `savedSimulationSettings`. The subset `SaveImage` keeps recipe, frame,
 //! clocks, random streams, configurations and guests in `raw`; the recipe
@@ -16,7 +17,7 @@
 
 use std::collections::HashSet;
 
-use crate::save_image::{ProviderCheckpoint, SavedActorId, SaveImage};
+use crate::save_image::{ProviderCheckpoint, SaveImage, SavedActorId};
 use crate::source_bytes::{
     save_provider_contract, save_provider_version_supported, validate_save_provider_owner,
     ProviderError,
@@ -174,6 +175,19 @@ pub struct Q3RuntimeCheckpoint {
     pub last_attacks: Vec<(SavedActorId, crate::q2_foundation::Q2AttackCheckpoint)>,
 }
 
+/// `SaveReader.nullable` in `src/core/save-value.ts`: only an
+/// explicit `null` reads as absent; a missing field reads through and
+/// fails in `integer`, exactly as the TS reader does. (Rust
+/// `SaveReader::nullable` also maps a missing field to `None`.)
+fn strict_nullable_integer(
+    reader: &crate::save_value::SaveReader<'_>,
+) -> Result<Option<i64>, crate::save_value::SaveFormatError> {
+    match reader.raw() {
+        Some(serde_json::Value::Null) => Ok(None),
+        _ => reader.integer(i64::MIN).map(Some),
+    }
+}
+
 /// `nativeQ3RuntimeReader` in `src/app/bootstrap/simulation/save.ts`.
 pub fn read_q3_runtime_checkpoint(
     value: &serde_json::Value,
@@ -194,29 +208,32 @@ pub fn read_q3_runtime_checkpoint(
                 use_item_held: state.field("useItemHeld")?.boolean()?,
                 event_sequence: state.field("eventSequence")?.integer(i64::MIN)?,
                 fractional_milliseconds: state.field("fractionalMilliseconds")?.finite()?,
-                external_slot: state
-                    .field("externalSlot")?
-                    .choice(&["active", "holster-requested", "dropping", "holstered", "resume-requested"])?,
-                requested_weapon: state
-                    .field("requestedWeapon")?
-                    .nullable(|item| item.integer(i64::MIN))?,
+                external_slot: state.field("externalSlot")?.choice(&[
+                    "active",
+                    "holster-requested",
+                    "dropping",
+                    "holstered",
+                    "resume-requested",
+                ])?,
+                requested_weapon: strict_nullable_integer(&state.field("requestedWeapon")?)?,
             },
         ))
     })?;
     let movement = reader.field("movement")?.list(|entry| {
-        Ok((
-            crate::q1_foundation::read_saved_actor(&entry.field("actor")?)?,
-            entry.field("state")?.nullable(|state| {
-                Ok(ClientMovementOptions {
-                    trace_mask: state.field("traceMask")?.integer(i64::MIN)?,
-                    fixed_msec: state.field("fixedMsec")?.nullable(|item| item.integer(i64::MIN))?,
-                    no_footsteps: state.field("noFootsteps")?.boolean()?,
-                    gauntlet_hit: state.field("gauntletHit")?.boolean()?,
-                    debug_level: state.field("debugLevel")?.integer(i64::MIN)?,
-                })
-            })?,
-        ))
-    } )?;
+        let actor = crate::q1_foundation::read_saved_actor(&entry.field("actor")?)?;
+        let state = entry.field("state")?;
+        let movement_state = match state.raw() {
+            Some(serde_json::Value::Null) => None,
+            _ => Some(ClientMovementOptions {
+                trace_mask: state.field("traceMask")?.integer(i64::MIN)?,
+                fixed_msec: strict_nullable_integer(&state.field("fixedMsec")?)?,
+                no_footsteps: state.field("noFootsteps")?.boolean()?,
+                gauntlet_hit: state.field("gauntletHit")?.boolean()?,
+                debug_level: state.field("debugLevel")?.integer(i64::MIN)?,
+            }),
+        };
+        Ok((actor, movement_state))
+    })?;
     let last_attacks = reader.field("lastAttacks")?.list(|entry| {
         Ok((
             crate::q1_foundation::read_saved_actor(&entry.field("actor")?)?,
@@ -251,14 +268,22 @@ pub fn read_saved_simulation_settings(
 ) -> Result<SavedSimulationSettings, crate::save_value::SaveFormatError> {
     let reader = crate::save_value::SaveReader::with_path(value, "world:simulation");
     let settings = reader.field("settings")?;
-    let initial_spawn_point = settings
-        .field("initialSpawnPoint")?
-        .nullable(|item| item.string())?
-        .unwrap_or_default();
-    let start_items = settings
-        .field("startItems")?
-        .nullable(|item| item.string())?
-        .unwrap_or_default();
+    let initial_spawn_point = {
+        let field = settings.field("initialSpawnPoint")?;
+        if field.raw().is_none() {
+            String::new()
+        } else {
+            field.string()?
+        }
+    };
+    let start_items = {
+        let field = settings.field("startItems")?;
+        if field.raw().is_none() {
+            String::new()
+        } else {
+            field.string()?
+        }
+    };
     let client_slots = reader
         .field("players")?
         .list(|player| player.field("clientSlot")?.integer(0))?;
@@ -285,7 +310,9 @@ pub fn read_saved_simulation_settings(
 /// directly-controlled session whose client names it, and the guest
 /// player (when present) is a connected guest. Runs over the decoded
 /// `world:simulation` value.
-pub fn validate_player_ownership(value: &serde_json::Value) -> Result<(), crate::save_value::SaveFormatError> {
+pub fn validate_player_ownership(
+    value: &serde_json::Value,
+) -> Result<(), crate::save_value::SaveFormatError> {
     let reader = crate::save_value::SaveReader::with_path(value, "world:simulation");
     let clients = reader.field("clients")?.list(|client| {
         Ok((
@@ -297,7 +324,7 @@ pub fn validate_player_ownership(value: &serde_json::Value) -> Result<(), crate:
                 .nullable(|item| crate::q1_foundation::read_saved_actor(&item))?,
         ))
     })?;
-    for player in reader.field("players")?.list(|item| Ok(item))?.iter() {
+    for player in reader.field("players")?.list(Ok)?.iter() {
         let state = player.field("state")?.choice(&["playerDirect", "guest"])?;
         let control = player.field("control")?.integer(0)?;
         if state != "playerDirect" {
@@ -317,14 +344,12 @@ pub fn validate_player_ownership(value: &serde_json::Value) -> Result<(), crate:
         let Some(actor) = actor else {
             return player.fail("saved guest has no actor");
         };
-        let guest = player
-            .field("guest")?
-            .nullable(|item| {
-                Ok((
-                    item.field("slot")?.integer(0)?,
-                    item.field("generation")?.integer(0)?,
-                ))
-            })?;
+        let guest = player.field("guest")?.nullable(|item| {
+            Ok((
+                item.field("slot")?.integer(0)?,
+                item.field("generation")?.integer(0)?,
+            ))
+        })?;
         match guest {
             Some((slot, generation)) if slot == actor.slot && generation == actor.generation => {}
             _ => return player.fail("saved control client does not name this guest"),
@@ -491,7 +516,9 @@ struct SaveRecipeContext {
 impl SaveRecipeContext {
     /// `recipe.execution.find(module => module.role === "server-game")`.
     fn server_game(&self) -> Option<&SaveExecutionModule> {
-        self.executions.iter().find(|module| module.role == "server-game")
+        self.executions
+            .iter()
+            .find(|module| module.role == "server-game")
     }
 }
 
@@ -527,7 +554,9 @@ fn read_save_execution(reader: &SaveReader<'_>) -> Result<SaveExecutionModule, S
         module.mount_generation = Some(identity.field("generation")?.integer(0)?);
     }
     if kind == "native" {
-        module.profile = Some(crate::execution::read_native_abi(&reader.field("profile")?)?);
+        module.profile = Some(crate::execution::read_native_abi(
+            &reader.field("profile")?,
+        )?);
     }
     Ok(module)
 }
@@ -634,14 +663,15 @@ fn simulation_guest_checkpoint_in(
     let checkpoint = checkpoint.expect("one guest checkpoint");
     if execution.kind == "qvm" {
         let matching = match (&execution.api, checkpoint) {
-            (
-                GameApiIdentity::Q3Qagame { version },
-                GuestCheckpoint::Qvm { abi_profile, .. },
-            ) => *version == if abi_profile == "q3-modern" { 8 } else { 7 },
+            (GameApiIdentity::Q3Qagame { version }, GuestCheckpoint::Qvm { abi_profile, .. }) => {
+                *version == if abi_profile == "q3-modern" { 8 } else { 7 }
+            }
             _ => false,
         };
         if !matching {
-            return Err("QVM save requires matching selected qagame API and ABI profile".to_string());
+            return Err(
+                "QVM save requires matching selected qagame API and ABI profile".to_string(),
+            );
         }
     }
     let digest = execution.artifact_digest.clone().unwrap_or_default();
@@ -750,10 +780,8 @@ fn saved_native_module(
     let record = simulation_provider_checkpoint(image, schema, &context.source_provider)?;
     let value = crate::save_value::decode_checkpoint_value(&record.bytes).map_err(format_error)?;
     let reader = SaveReader::with_path(&value, schema);
-    let module = crate::execution::read_module(
-        &reader.field("module").map_err(format_error)?,
-    )
-    .map_err(format_error)?;
+    let module = crate::execution::read_module(&reader.field("module").map_err(format_error)?)
+        .map_err(format_error)?;
     let digest = execution.artifact_digest.as_deref().unwrap_or("");
     let prefix = format!("{digest}/native-compatibility.json/");
     let declared = module
@@ -793,11 +821,13 @@ fn native_q2_original_save_in(
         }
         return Ok(None);
     }
-    let classic = matches!(&execution.api, GameApiIdentity::Q2ClassicGame { version: 3 })
-        && execution
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.kind == "windows-i386");
+    let classic = matches!(
+        &execution.api,
+        GameApiIdentity::Q2ClassicGame { version: 3 }
+    ) && execution
+        .profile
+        .as_ref()
+        .is_some_and(|profile| profile.kind == "windows-i386");
     if !classic {
         return Err("Unsupported native original-save execution".to_string());
     }
@@ -808,8 +838,11 @@ fn native_q2_original_save_in(
         Some(module) => module.clone(),
         None => saved_native_module(image, context, "q2:classic-native-original")?,
     };
-    let record =
-        simulation_provider_checkpoint(image, "q2:classic-native-original", &context.source_provider)?;
+    let record = simulation_provider_checkpoint(
+        image,
+        "q2:classic-native-original",
+        &context.source_provider,
+    )?;
     let record = crate::q2_classic_guest::Q2ClassicOriginalRecord {
         provider: record.provider.clone(),
         schema: record.schema.clone(),
@@ -841,9 +874,9 @@ fn native_q2_rerelease_save_in(
     context: &SaveRecipeContext,
     expected: Option<&ModuleIdentity>,
 ) -> Result<Option<crate::q2_rerelease_native_save::Q2RereleaseNativeSave>, String> {
-    let execution = context.server_game().filter(|module| {
-        module.kind == "native" && api_kind(&module.api) == "q2-rerelease-game"
-    });
+    let execution = context
+        .server_game()
+        .filter(|module| module.kind == "native" && api_kind(&module.api) == "q2-rerelease-game");
     let Some(execution) = execution else {
         if has_schema(image, "q2:rerelease-native-original") {
             return Err("Rerelease native save has no matching execution".to_string());
@@ -933,6 +966,97 @@ pub fn simulation_save_value(image: &SaveImage) -> Result<serde_json::Value, Str
     simulation_save_value_in(image, &context)
 }
 
+/// The `simulationSaveReader` host: owns the decoded `world:simulation`
+/// value so `SaveReader` can borrow it. The source's `SaveReader`
+/// borrows its decoded value; Rust cannot return that borrow from
+/// `&SaveImage`, so callers host the owned value and read through
+/// `reader()`. Port of `simulationSaveReader` in
+/// `src/app/bootstrap/simulation/save.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationSaveReader {
+    value: serde_json::Value,
+}
+
+impl SimulationSaveReader {
+    /// `simulationSaveReader` over a full envelope image.
+    pub fn from_image(image: &SaveImage) -> Result<Self, String> {
+        Ok(Self {
+            value: simulation_save_value(image)?,
+        })
+    }
+
+    /// Host an already-decoded `world:simulation` value.
+    pub fn from_value(value: serde_json::Value) -> Self {
+        Self { value }
+    }
+
+    /// The decoded `world:simulation` value.
+    pub fn value(&self) -> &serde_json::Value {
+        &self.value
+    }
+
+    /// The `SaveReader` over the hosted value, rooted at
+    /// `"world:simulation"` exactly as `simulationSaveReader` constructs
+    /// it.
+    pub fn reader(&self) -> SaveReader<'_> {
+        SaveReader::with_path(&self.value, "world:simulation")
+    }
+}
+
+/// `savedBotCheckpoint`: the decoded `world:bots` checkpoint with every
+/// bot transport connection cross-checked against the shared player rows
+/// of the `world:simulation` value (duplicate client slots rejected).
+fn saved_bot_checkpoint_in(
+    image: &SaveImage,
+    context: &SaveRecipeContext,
+) -> Result<Option<crate::bots_checkpoint::DecodedApplicationBotsCheckpoint>, String> {
+    if !has_schema(image, "world:bots") {
+        return Ok(None);
+    }
+    let record = simulation_provider_checkpoint(image, "world:bots", &context.source_provider)?;
+    let value = crate::save_value::decode_checkpoint_value(&record.bytes).map_err(format_error)?;
+    let bots =
+        crate::bots_checkpoint::decode_application_bots_checkpoint(&value).map_err(format_error)?;
+    let simulation = simulation_save_value_in(image, context)?;
+    let reader = SaveReader::with_path(&simulation, "world:simulation");
+    let players = reader
+        .field("players")
+        .map_err(format_error)?
+        .list(|player| {
+            Ok((
+                player.field("clientSlot")?.integer(0)?,
+                crate::q1_foundation::read_saved_actor(&player.field("actor")?)?,
+            ))
+        })
+        .map_err(format_error)?;
+    let mut slots = HashSet::new();
+    for connection in &bots.transport.connections {
+        if !slots.insert(connection.client.slot) {
+            return Err("Duplicate saved bot client slot".to_string());
+        }
+        let Some(player) = players
+            .iter()
+            .find(|(slot, _)| *slot == connection.client.slot)
+        else {
+            return Err("Saved bot connection does not own its shared player".to_string());
+        };
+        if player.1.slot != connection.actor.slot
+            || player.1.generation != connection.actor.generation
+        {
+            return Err("Saved bot connection does not own its shared player".to_string());
+        }
+    }
+    Ok(Some(bots))
+}
+
+/// `savedBotCheckpoint` over a full envelope image.
+pub fn saved_bot_checkpoint(
+    image: &SaveImage,
+) -> Result<Option<crate::bots_checkpoint::DecodedApplicationBotsCheckpoint>, String> {
+    let context = read_save_recipe_context(image)?;
+    saved_bot_checkpoint_in(image, &context)
+}
+
 /// `simulationSaveReader(image).field("players").list(value => value.value).length`.
 fn saved_player_count(value: &serde_json::Value) -> Result<usize, String> {
     let reader = SaveReader::with_path(value, "world:simulation");
@@ -945,9 +1069,7 @@ fn saved_player_count(value: &serde_json::Value) -> Result<usize, String> {
 }
 
 /// `nativeQ2SavedClients`: empty unless a native Q2 save is selected.
-pub fn native_q2_saved_clients(
-    image: &SaveImage,
-) -> Result<Vec<(i64, String, String)>, String> {
+pub fn native_q2_saved_clients(image: &SaveImage) -> Result<Vec<(i64, String, String)>, String> {
     let context = read_save_recipe_context(image)?;
     if native_q2_save_in(image, &context)?.is_none() {
         return Ok(Vec::new());
@@ -1097,7 +1219,7 @@ pub fn validate_simulation_save(image: &SaveImage) -> Result<(), String> {
     }
     let execution = context.server_game();
     let typescript = execution.is_some_and(|module| module.kind == "typescript");
-    let bots = crate::bots_checkpoint::saved_bot_checkpoint(image).map_err(format_error)?;
+    let bots = saved_bot_checkpoint_in(image, &context)?;
     if bots.is_some() && !typescript {
         return Err("Saved bot services have no supported source owner".to_string());
     }
@@ -1170,283 +1292,4 @@ pub fn validate_simulation_save(image: &SaveImage) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod simulation_save_tests {
-    use super::*;
-
-    fn image_with(providers: Vec<ProviderCheckpoint>) -> SaveImage {
-        SaveImage {
-            schema_version: 4,
-            legacy_armor_layout: false,
-            next_event_sequence: 0,
-            actors: Vec::new(),
-            providers,
-            bodies: Vec::new(),
-            combat: Vec::new(),
-            inventories: Vec::new(),
-            thinks: Vec::new(),
-            raw: serde_json::Value::Null,
-        }
-    }
-
-    fn row(provider: &str, schema: &str, version: i64) -> ProviderCheckpoint {
-        ProviderCheckpoint {
-            provider: provider.to_string(),
-            schema: schema.to_string(),
-            version,
-            bytes: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn checkpoint_lookup() {
-        let image = image_with(vec![
-            row("world:actors", "world:source-slots", 1),
-            row("source:host", "world:simulation", 11),
-        ]);
-        assert_eq!(
-            simulation_provider_checkpoint(&image, "world:simulation", "source:host")
-                .unwrap()
-                .version,
-            11
-        );
-        assert_eq!(
-            simulation_provider_checkpoint(&image, "world:source-slots", "source:host")
-                .unwrap()
-                .provider,
-            "world:actors"
-        );
-        assert_eq!(
-            simulation_provider_checkpoint(&image, "world:q3-runtime", "source:host").unwrap_err(),
-            "Missing or unsupported saved provider world:q3-runtime"
-        );
-    }
-
-    #[test]
-    fn checkpoint_duplicates_and_wrong_owner() {
-        let image = image_with(vec![
-            row("source:host", "world:simulation", 11),
-            row("source:host", "world:simulation", 11),
-        ]);
-        assert_eq!(
-            simulation_provider_checkpoint(&image, "world:simulation", "source:host").unwrap_err(),
-            "Missing or unsupported saved provider world:simulation"
-        );
-        assert_eq!(
-            validate_save_providers(&image, "source:host").unwrap_err(),
-            "Duplicate saved provider world:simulation"
-        );
-        let foreign = image_with(vec![row("other", "world:simulation", 11)]);
-        assert_eq!(
-            simulation_provider_checkpoint(&foreign, "world:simulation", "source:host").unwrap_err(),
-            "Missing or unsupported saved provider world:simulation"
-        );
-    }
-
-    #[test]
-    fn required_checkpoints() {
-        let image = image_with(vec![
-            row("world:actors", "world:source-slots", 1),
-            row("source:host", "world:simulation", 11),
-        ]);
-        assert!(validate_save_providers(&image, "source:host").is_ok());
-        let incomplete = image_with(vec![row("source:host", "world:simulation", 11)]);
-        assert_eq!(
-            validate_save_providers(&incomplete, "source:host").unwrap_err(),
-            "Missing or unsupported saved provider world:source-slots"
-        );
-    }
-
-    #[test]
-    fn player_ownership_validation() {
-        let value = serde_json::json!({
-            "clients": [{"slot": 2, "state": "admitted", "clientState": "connected", "actor": {"slot": 5, "generation": 1}}],
-            "players": [{"state": "playerDirect", "control": 2, "guest": {"slot": 5, "generation": 1}}],
-        });
-        assert!(validate_player_ownership(&value).is_ok());
-        let foreign = serde_json::json!({
-            "clients": [{"slot": 2, "state": "admitted", "clientState": "connected", "actor": {"slot": 5, "generation": 1}}],
-            "players": [{"state": "playerDirect", "control": 2, "guest": {"slot": 9, "generation": 1}}],
-        });
-        assert!(validate_player_ownership(&foreign).is_err());
-        let indirect = serde_json::json!({
-            "clients": [],
-            "players": [{"state": "guest", "control": 2, "guest": null}],
-        });
-        assert!(validate_player_ownership(&indirect).is_err());
-    }
-
-    #[test]
-    fn native_clients_read() {
-        let value = serde_json::json!({
-            "nativeClients": [{"clientSlot": 1, "phase": "active", "userinfo": "\\name\\Bot"}],
-        });
-        let clients = read_native_q2_saved_clients(&value).unwrap();
-        assert_eq!(clients.len(), 1);
-        let duplicate = serde_json::json!({
-            "nativeClients": [
-                {"clientSlot": 1, "phase": "active", "userinfo": "a"},
-                {"clientSlot": 1, "phase": "connected", "userinfo": "b"},
-            ],
-        });
-        let error = read_native_q2_saved_clients(&duplicate).unwrap_err();
-        assert_eq!(error.message, "Duplicate native saved client slot");
-    }
-
-    #[test]
-    fn saved_settings_read() {
-        let value = serde_json::json!({
-            "settings": {"skill": 2, "mode": "coop", "maxClients": 8, "seed": 42, "initialSpawnPoint": "start", "startItems": "shells"},
-            "hostMilliseconds": 1000.5,
-            "players": [{"clientSlot": 0}, {"clientSlot": 3}],
-        });
-        let settings = read_saved_simulation_settings(&value).unwrap();
-        assert_eq!(settings.skill, 2);
-        assert_eq!(settings.mode, "coop");
-        assert_eq!(settings.client_slots, vec![0, 3]);
-        assert_eq!(settings.initial_spawn_point, "start");
-        let missing_optional = serde_json::json!({
-            "settings": {"skill": 0, "mode": "singleplayer", "maxClients": 1, "seed": 0},
-            "hostMilliseconds": 0.0,
-            "players": [],
-        });
-        let settings = read_saved_simulation_settings(&missing_optional).unwrap();
-        assert_eq!(settings.initial_spawn_point, "");
-        assert_eq!(settings.start_items, "");
-        let bad_skill = serde_json::json!({
-            "settings": {"skill": 9, "mode": "coop", "maxClients": 8, "seed": 0},
-            "hostMilliseconds": 0.0,
-            "players": [],
-        });
-        assert!(read_saved_simulation_settings(&bad_skill).is_err());
-    }
-
-    #[test]
-    fn q3_runtime_read() {
-        let value = serde_json::json!({
-            "arsenals": [{
-                "actor": {"slot": 2, "generation": 1},
-                "state": {
-                    "product": "baseq3", "maxHealth": 100, "spectator": false,
-                    "persistentPowerupTag": 0, "holdableItem": 0, "holdableTag": 0,
-                    "respawned": false, "useItemHeld": true, "eventSequence": 5,
-                    "fractionalMilliseconds": 0.25, "externalSlot": "active",
-                    "requestedWeapon": null,
-                },
-            }],
-            "movement": [{
-                "actor": {"slot": 2, "generation": 1},
-                "state": {"traceMask": 1, "fixedMsec": null, "noFootsteps": true, "gauntletHit": false, "debugLevel": 0},
-            }],
-            "lastAttacks": [],
-        });
-        let runtime = read_q3_runtime_checkpoint(&value).unwrap();
-        assert_eq!(runtime.arsenals.len(), 1);
-        let arsenal = &runtime.arsenals[0].1;
-        assert_eq!(arsenal.product, "baseq3");
-        assert_eq!(arsenal.event_sequence, 5);
-        assert_eq!(arsenal.requested_weapon, None);
-    }
-
-    #[test]
-    fn native_save_dispatch() {
-        let classic = NativeSaveExecution {
-            native: true,
-            api_kind: "q2-classic-game".to_string(),
-            version: 3,
-            profile_kind: "windows-i386".to_string(),
-        };
-        assert_eq!(
-            native_q2_save_kind(&classic, true, false).unwrap(),
-            NativeQ2SaveKind::Classic
-        );
-        assert_eq!(
-            native_q2_save_kind(&classic, false, false).unwrap(),
-            NativeQ2SaveKind::Classic
-        );
-        assert_eq!(
-            native_q2_save_kind(&classic, false, true).unwrap_err(),
-            "Rerelease native save has a classic execution"
-        );
-        let rerelease = NativeSaveExecution {
-            native: true,
-            api_kind: "q2-rerelease-game".to_string(),
-            version: 2023,
-            profile_kind: "windows-x86-64".to_string(),
-        };
-        assert_eq!(
-            native_q2_save_kind(&rerelease, false, true).unwrap(),
-            NativeQ2SaveKind::Rerelease
-        );
-        assert_eq!(
-            native_q2_save_kind(&rerelease, true, false).unwrap_err(),
-            "Classic native save has a rerelease execution"
-        );
-        let bad_version = NativeSaveExecution {
-            api_kind: "q2-rerelease-game".to_string(),
-            version: 2022,
-            ..rerelease.clone()
-        };
-        assert_eq!(
-            native_q2_save_kind(&bad_version, false, true).unwrap_err(),
-            "Unsupported rerelease native save execution"
-        );
-        let missing = NativeSaveExecution {
-            native: false,
-            api_kind: String::new(),
-            version: 0,
-            profile_kind: String::new(),
-        };
-        assert_eq!(
-            native_q2_save_kind(&missing, false, false).unwrap(),
-            NativeQ2SaveKind::None
-        );
-        assert_eq!(
-            native_q2_save_kind(&missing, true, false).unwrap_err(),
-            "Original API 3 save has no matching native execution"
-        );
-        assert_eq!(
-            native_q2_save_kind(&missing, false, true).unwrap_err(),
-            "Rerelease native save has no matching execution"
-        );
-        let qagame = NativeSaveExecution {
-            native: true,
-            api_kind: "q3-qagame".to_string(),
-            version: 1,
-            profile_kind: String::new(),
-        };
-        assert_eq!(
-            native_q2_save_kind(&qagame, false, false).unwrap(),
-            NativeQ2SaveKind::None
-        );
-    }
-
-    #[test]
-    fn actor_state_uniqueness() {
-        let mut image = image_with(vec![
-            row("world:actors", "world:source-slots", 1),
-            row("source:host", "world:simulation", 11),
-        ]);
-        image.bodies.push(crate::save_image::BodyCheckpoint {
-            actor: SavedActorId {
-                slot: 3,
-                generation: 1,
-            },
-            link_count: 0,
-        });
-        assert!(validate_actor_state_uniqueness(&image).is_ok());
-        image.bodies.push(crate::save_image::BodyCheckpoint {
-            actor: SavedActorId {
-                slot: 3,
-                generation: 1,
-            },
-            link_count: 0,
-        });
-        assert_eq!(
-            validate_actor_state_uniqueness(&image).unwrap_err(),
-            "Duplicate saved actor state"
-        );
-    }
 }

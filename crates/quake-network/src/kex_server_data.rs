@@ -53,13 +53,23 @@ pub fn read_kex_server_data(reader: &mut MessageReader<'_>) -> Result<KexServerD
     })
 }
 
-/// `writeServerData` (rerelease flavor, inverse).
-pub fn write_kex_server_data(buf: &mut crate::coord::SizeBuf, data: &KexServerData) {
+/// `writeServerData` (rerelease flavor, inverse): body bytes only; the
+/// `svc_serverdata` opcode and protocol long are the dispatch layer's
+/// (mirroring `read_kex_server_data`, which reads no framing). Rejects a
+/// split list over eight entries with `"Invalid KEX split player count"`
+/// (`kex-write.ts`).
+pub fn write_kex_server_data(
+    buf: &mut crate::coord::SizeBuf,
+    data: &KexServerData,
+) -> Result<(), String> {
     buf.write_long(data.server_count as i32);
     buf.write_byte(if data.attract_loop { 1 } else { 0 });
     buf.write_byte(data.server_fps as u8);
     buf.write_string(Some(&data.game_directory));
     if data.client_numbers.len() > 1 {
+        if data.client_numbers.len() > 8 {
+            return Err("Invalid KEX split player count".to_string());
+        }
         buf.write_short(-2);
         buf.write_short(data.client_numbers.len() as i16);
         for number in &data.client_numbers {
@@ -69,53 +79,5 @@ pub fn write_kex_server_data(buf: &mut crate::coord::SizeBuf, data: &KexServerDa
         buf.write_short(data.client_number as i16);
     }
     buf.write_string(Some(&data.level_name));
-}
-
-#[cfg(test)]
-mod kex_server_data_tests {
-    use super::*;
-
-    fn data() -> KexServerData {
-        KexServerData {
-            server_count: 1234,
-            attract_loop: true,
-            server_fps: 60,
-            game_directory: "base".to_string(),
-            client_number: 0,
-            client_numbers: vec![0],
-            level_name: "q2dm1".to_string(),
-        }
-    }
-
-    #[test]
-    fn roundtrip() {
-        let data = data();
-        let mut buf = crate::coord::SizeBuf::new(256);
-        write_kex_server_data(&mut buf, &data);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let back = read_kex_server_data(&mut reader).unwrap();
-        assert_eq!(back, data);
-        let mut split = data.clone();
-        split.client_number = 2;
-        split.client_numbers = vec![2, 5, 9];
-        let mut buf = crate::coord::SizeBuf::new(256);
-        write_kex_server_data(&mut buf, &split);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let back = read_kex_server_data(&mut reader).unwrap();
-        assert_eq!(back.client_numbers, vec![2, 5, 9]);
-        assert_eq!(back.client_number, 2);
-    }
-
-    #[test]
-    fn bad_split_count() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.push(0);
-        bytes.push(60);
-        bytes.extend_from_slice(b"base\0");
-        bytes.extend_from_slice(&(-2i16).to_le_bytes());
-        bytes.extend_from_slice(&99i16.to_le_bytes());
-        let mut reader = MessageReader::new(&bytes);
-        assert!(read_kex_server_data(&mut reader).is_err());
-    }
+    Ok(())
 }

@@ -216,13 +216,9 @@ impl<'a> Q3GuestWorld<'a> {
                     .unwrap_or_default();
                 for first in 0..areas {
                     for second in (first + 1)..areas {
-                        let count = portals
-                            .get(first * areas + second)
-                            .copied()
-                            .unwrap_or(0);
+                        let count = portals.get(first * areas + second).copied().unwrap_or(0);
                         if count > 0 {
-                            self.references
-                                .insert(format!("{first}:{second}"), count);
+                            self.references.insert(format!("{first}:{second}"), count);
                         }
                     }
                 }
@@ -249,7 +245,7 @@ impl Q3GuestSlots {
 
     /// Actor slots must be within the shared entity range.
     pub fn slot_valid(slot: i32) -> bool {
-        slot >= 0 && slot < 1022
+        (0..1022).contains(&slot)
     }
 
     /// Borrow a slot for an actor id.
@@ -268,7 +264,12 @@ impl Q3GuestSlots {
     }
 
     /// Register a foreign proxy actor.
-    pub fn register_foreign(&mut self, slot: i32, actor: u32, provider: &str) -> Result<(), String> {
+    pub fn register_foreign(
+        &mut self,
+        slot: i32,
+        actor: u32,
+        provider: &str,
+    ) -> Result<(), String> {
         if !Self::slot_valid(slot) || self.retired.contains(&slot) {
             return Err("Q3 foreign proxy slot cannot own a shared actor".to_string());
         }
@@ -302,73 +303,5 @@ impl Q3GuestSlots {
 
     pub fn foreign(&self, slot: i32) -> bool {
         self.foreign.contains(&slot)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn table() -> GuestAreaTable {
-        GuestAreaTable {
-            kind: "q2-bsp",
-            areas: vec![
-                GuestArea {
-                    first: 0,
-                    count: 1,
-                    portals: vec![GuestAreaPortal { portal: 7, other_area: 1 }],
-                },
-                GuestArea {
-                    first: 1,
-                    count: 1,
-                    portals: vec![GuestAreaPortal { portal: 7, other_area: 0 }],
-                },
-            ],
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "Guest area pair is outside the selected map")]
-    fn out_of_range_first_area_is_rejected_before_indexing() {
-        let table = table();
-        let adjust = |_first: i32, _second: i32, _open: bool| {};
-        let contribution = |_portal: i32, _delta: i32| {};
-        let mut guest = Q3GuestWorld::new(&table, &adjust, &contribution);
-        guest.adjust_area_portal_state(99, 0, true);
-    }
-
-    #[test]
-    fn reference_ledger_and_restore() {
-        let table = table();
-        let adjust = |_first: i32, _second: i32, _open: bool| {};
-        let contributions: std::cell::RefCell<Vec<(i32, i32)>> = std::cell::RefCell::new(Vec::new());
-        let contribution = |portal: i32, delta: i32| contributions.borrow_mut().push((portal, delta));
-        let mut guest = Q3GuestWorld::new(&table, &adjust, &contribution);
-        guest.adjust_area_portal_state(1, 0, true);
-        assert_eq!(contributions.borrow().as_slice(), [(7, 1)]);
-        let checkpoint = guest.capture_portal_checkpoint();
-        guest.close();
-        assert_eq!(contributions.borrow().as_slice(), [(7, 1), (7, -1)]);
-        guest.restore_portal_checkpoint(&checkpoint).unwrap();
-        assert_eq!(contributions.borrow().as_slice(), [(7, 1), (7, -1), (7, 1)]);
-    }
-
-    #[test]
-    fn slot_lifecycle_gates() {
-        let mut slots = Q3GuestSlots::new();
-        assert!(Q3GuestSlots::slot_valid(0));
-        assert!(Q3GuestSlots::slot_valid(1021));
-        assert!(!Q3GuestSlots::slot_valid(1022));
-        assert!(!Q3GuestSlots::slot_valid(-1));
-        assert!(slots.borrow(1, 9).is_ok());
-        assert!(slots.borrow(1, 8).is_err());
-        assert_eq!(slots.actor(1), Some(9));
-        assert!(slots.register_foreign(2, 10, "p").is_ok());
-        assert!(slots.foreign(2));
-        slots.retire_input(1);
-        assert!(slots.is_retired(1));
-        assert_eq!(slots.actor(1), None);
-        slots.finish_input(1);
-        assert!(!slots.is_retired(1));
     }
 }

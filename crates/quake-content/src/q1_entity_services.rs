@@ -128,7 +128,6 @@ pub fn next_dynamic_slot(max_clients: i32) -> i32 {
 /// dispatch), `cloneEntity` + state extensions, full `damage()`
 /// request pipeline, physics/projectile stepping, intermission/travel,
 /// and the `sound`/`message`/`effect` event helpers.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -136,8 +135,10 @@ use crate::q1_callbacks::Q1CallbackRegistry;
 use crate::q1_entity::{targetname_epoch, Q1Actor};
 
 pub type Q1ActionFn = Arc<dyn Fn(&mut Q1EntityServices, u64) -> Result<(), String>>;
-pub type Q1UseFn = Arc<dyn Fn(&mut Q1EntityServices, u64, Option<u64>, Option<u64>) -> Result<(), String>>;
-pub type Q1TouchFn = Arc<dyn Fn(&mut Q1EntityServices, u64, u64, Option<[f64; 3]>) -> Result<(), String>>;
+pub type Q1UseFn =
+    Arc<dyn Fn(&mut Q1EntityServices, u64, Option<u64>, Option<u64>) -> Result<(), String>>;
+pub type Q1TouchFn =
+    Arc<dyn Fn(&mut Q1EntityServices, u64, u64, Option<[f64; 3]>) -> Result<(), String>>;
 pub type Q1PainFn = Arc<dyn Fn(&mut Q1EntityServices, u64, Option<u64>, f64) -> Result<(), String>>;
 pub type Q1DieFn = Arc<dyn Fn(&mut Q1EntityServices, u64, Option<u64>) -> Result<(), String>>;
 pub type Q1BlockedFn = Arc<dyn Fn(&mut Q1EntityServices, u64, u64) -> Result<(), String>>;
@@ -147,6 +148,14 @@ pub type Q1DoorLinkFn = Arc<dyn Fn(&mut Q1EntityServices) -> Result<(), String>>
 /// Source path-corner touch (`registerPathTouch`): `(corner, mover)`
 /// tokens; `true` claims the touch (TS `sourcePathTouch` first match).
 pub type Q1PathTouchFn = Arc<dyn Fn(&Q1EntityServices, u64, u64) -> bool>;
+
+/// Foreign pickup hook (`foreignPickup` in `entity-services.ts`,
+/// assigned by the composition `registerQ3PickupHook` in
+/// `q3-pickups.ts`): classnames the Q1 foundation does not define,
+/// supplied by the composition (for example Q3 items). The token
+/// model passes classname + entity count (TS passes the actor and
+/// reads `entity.classname` / `entity.count`).
+pub type Q1ForeignPickupFn = crate::q1_q3_pickups::Q3ForeignPickupHook;
 
 /// A world-host event the foundation emits (lightstyle, ambient sound,
 /// secret/achievement, intermission, teleport). `detail` carries the
@@ -272,10 +281,15 @@ pub struct Q1EntityServices {
     pub skill: i32,
     pub coop: bool,
     pub foreign_world: bool,
+    /// Source item-start installed (`game.sourceItemStart !== null`,
+    /// addon mg1/mg3): gates the source coop pickup rules (`shared`
+    /// respawn, envirosuit 2.5s regen; see `pickup_consume`).
+    pub source_item_start: bool,
     pub edition_rerelease: bool,
     pub gravity: f64,
     pub precaches: crate::q1_precache::PrecacheRegistry,
     pub map_name: String,
+    pub program: String,
     pub world_token: Option<u64>,
     pub entity_epoch: u64,
     name_index: HashMap<String, Vec<u64>>,
@@ -308,6 +322,12 @@ pub struct Q1EntityServices {
     /// The single pickup-rules owner (`pickupRules`), consulted by
     /// `give_pickup`/`pickup_consume` at the TS decision points.
     pickup_rules: Option<crate::q1_extensions::LivePickupRules>,
+    /// Foreign pickup hook (`foreignPickup` in `entity-services.ts`):
+    /// classnames the Q1 foundation does not define, supplied by the
+    /// composition (for example `registerQ3PickupHook` in
+    /// `q3-pickups.ts`). Consulted by `give_pickup` where TS
+    /// `pickupDefinition` falls through to `game.foreignPickup`.
+    pub foreign_pickup: Option<Q1ForeignPickupFn>,
     /// Registered weapon definitions in registration order
     /// (`registeredWeapons`); replacements keep their position.
     registered_weapons: Vec<crate::q1_extensions::LiveWeaponDefinition>,
@@ -339,10 +359,12 @@ impl Default for Q1EntityServices {
             skill: 0,
             coop: false,
             foreign_world: false,
+            source_item_start: false,
             edition_rerelease: false,
             gravity: 800.0,
             precaches: crate::q1_precache::PrecacheRegistry::new(),
             map_name: String::new(),
+            program: String::new(),
             world_token: None,
             entity_epoch: 0,
             name_index: HashMap::new(),
@@ -361,6 +383,7 @@ impl Default for Q1EntityServices {
             path_touches: Vec::new(),
             weapon_rules: Vec::new(),
             pickup_rules: None,
+            foreign_pickup: None,
             registered_weapons: Vec::new(),
             player_extensions: Vec::new(),
             weapon_order: None,
@@ -371,9 +394,72 @@ impl Default for Q1EntityServices {
 
 impl Q1EntityServices {
     pub fn with_host(host: Arc<dyn Q1FoundationHost>) -> Q1EntityServices {
-        let mut services = Q1EntityServices::default();
-        services.host = host;
-        services
+        Q1EntityServices {
+            host,
+            ..Default::default()
+        }
+    }
+
+    /// True when this runtime is executing the MG3 program.
+    pub fn is_mg3(&self) -> bool {
+        self.program == "mg3"
+            || self
+                .world_token
+                .and_then(|w| self.entity(w))
+                .map(|e| e.text("program") == "mg3")
+                .unwrap_or(false)
+    }
+
+    /// True when this runtime is executing MG1 (or DOPA).
+    pub fn is_mg1(&self) -> bool {
+        matches!(self.program.as_str(), "mg1" | "dopa")
+            || self
+                .world_token
+                .and_then(|w| self.entity(w))
+                .map(|e| matches!(e.text("program").as_str(), "mg1" | "dopa"))
+                .unwrap_or(false)
+    }
+
+    /// MG3 `combat.qc:281-311`: fire and remove any `trigger_health_relay`
+    /// whose `targetname == targ.health_target` when `health / max_health < relay.health`.
+    pub fn trigger_health_relays(&mut self, target: u64) -> Result<(), String> {
+        let Some((health_target, max_health)) = self.entity(target).map(|e| {
+            let ht = e.text("health_target");
+            let mh = if e.max_health > 0.0 {
+                e.max_health
+            } else {
+                e.number("max_health")
+            };
+            (ht, mh)
+        }) else {
+            return Ok(());
+        };
+        if health_target.is_empty() || max_health <= 0.0 {
+            return Ok(());
+        }
+        let health_percent = self.health(target) / max_health;
+        let relays: Vec<u64> = self
+            .entities
+            .iter()
+            .filter(|e| e.classname == "trigger_health_relay" && e.targetname == health_target)
+            .map(|e| e.token)
+            .collect();
+        for relay in relays {
+            if !self.is_live(relay) {
+                continue;
+            }
+            let threshold = self
+                .entity(relay)
+                .map(|e| e.number("health"))
+                .unwrap_or(0.0);
+            if health_percent < threshold {
+                self.use_targets(relay, Some(target))?;
+                if self.is_live(relay) {
+                    self.remove(relay)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs `register` so spawns it adds never displace owned handlers —
@@ -455,11 +541,18 @@ impl Q1EntityServices {
         &mut self,
         rules: crate::q1_extensions::LiveWeaponRules,
     ) -> Result<(), String> {
-        if self.weapon_rules.iter().any(|existing| existing.id == rules.id) {
+        if self
+            .weapon_rules
+            .iter()
+            .any(|existing| existing.id == rules.id)
+        {
             return Err(format!("Duplicate Q1 weapon rules: {}", rules.id));
         }
         if rules.consume_ammo.is_some()
-            && self.weapon_rules.iter().any(|rule| rule.consume_ammo.is_some())
+            && self
+                .weapon_rules
+                .iter()
+                .any(|rule| rule.consume_ammo.is_some())
         {
             return Err("Q1 source ammunition consumption already registered".to_string());
         }
@@ -471,7 +564,10 @@ impl Q1EntityServices {
     /// the foundation ledger consume (missing entry succeeds only for
     /// amount 0; insufficient count fails without a write).
     pub fn consume_weapon_ammo(&mut self, player: u64, item: &str, amount: i32) -> bool {
-        let consume = self.weapon_rules.iter().find_map(|rules| rules.consume_ammo);
+        let consume = self
+            .weapon_rules
+            .iter()
+            .find_map(|rules| rules.consume_ammo);
         if let Some(consume) = consume {
             return consume(self, player, item, amount);
         }
@@ -495,8 +591,11 @@ impl Q1EntityServices {
 
     /// `weaponBeforeFire`: every ruleset's hook runs in order.
     pub fn weapon_before_fire(&mut self, player: u64) {
-        let hooks: Vec<crate::q1_extensions::RulesBeforeFire> =
-            self.weapon_rules.iter().filter_map(|rules| rules.before_fire).collect();
+        let hooks: Vec<crate::q1_extensions::RulesBeforeFire> = self
+            .weapon_rules
+            .iter()
+            .filter_map(|rules| rules.before_fire)
+            .collect();
         for hook in hooks {
             hook(self, player);
         }
@@ -546,6 +645,20 @@ impl Q1EntityServices {
         self.pickup_rules.as_ref()
     }
 
+    /// Foreign pickup lookup (`game.foreignPickup?.(entity) ?? null`
+    /// in `pickups.ts` `pickupDefinition`): the installed
+    /// [`Q1ForeignPickupFn`] hook for one actor token. `None` when no
+    /// hook is installed, the token is unknown, or the hook rejects
+    /// the classname.
+    pub fn foreign_pickup_definition(
+        &self,
+        token: u64,
+    ) -> Option<crate::q1_q3_pickups::ForeignPickupSpec> {
+        let hook = self.foreign_pickup?;
+        let actor = self.entity(token)?;
+        hook(&actor.classname, actor.count as i32)
+    }
+
     /// `registerWeapon`: base weapons and duplicates are rejected.
     pub fn register_weapon(
         &mut self,
@@ -571,7 +684,11 @@ impl Q1EntityServices {
         {
             return Err(format!("No Q1 weapon to replace: {}", definition.id));
         }
-        match self.registered_weapons.iter().position(|entry| entry.id == definition.id) {
+        match self
+            .registered_weapons
+            .iter()
+            .position(|entry| entry.id == definition.id)
+        {
             Some(position) => self.registered_weapons[position] = definition,
             None => self.registered_weapons.push(definition),
         }
@@ -583,7 +700,9 @@ impl Q1EntityServices {
         &self,
         weapon: &str,
     ) -> Option<&crate::q1_extensions::LiveWeaponDefinition> {
-        self.registered_weapons.iter().find(|entry| entry.id == weapon)
+        self.registered_weapons
+            .iter()
+            .find(|entry| entry.id == weapon)
     }
 
     /// `registerWeaponOrder`: a single fallback-order owner; the
@@ -607,7 +726,11 @@ impl Q1EntityServices {
         &mut self,
         extension: crate::q1_extensions::PlayerExtension,
     ) -> Result<(), String> {
-        if self.player_extensions.iter().any(|existing| existing.id == extension.id) {
+        if self
+            .player_extensions
+            .iter()
+            .any(|existing| existing.id == extension.id)
+        {
             return Err(format!("Duplicate Q1 player extension: {}", extension.id));
         }
         self.player_extensions.push(extension);
@@ -622,8 +745,12 @@ impl Q1EntityServices {
         }
         let mut capacity: Option<u32> = None;
         for extension in &self.player_extensions {
-            let Some(hook) = extension.capacity else { continue };
-            let Some(value) = hook(self, actor, item) else { continue };
+            let Some(hook) = extension.capacity else {
+                continue;
+            };
+            let Some(value) = hook(self, actor, item) else {
+                continue;
+            };
             if capacity.is_some() {
                 return Err(format!("Multiple Q1 capacity owners for {item}"));
             }
@@ -652,7 +779,10 @@ impl Q1EntityServices {
 
     /// `weaponItem`: the registered item, else `q1:weapon/<weapon>`.
     pub fn weapon_item(&self, weapon: &str) -> String {
-        match self.registered_weapon(weapon).and_then(|definition| definition.item.clone()) {
+        match self
+            .registered_weapon(weapon)
+            .and_then(|definition| definition.item.clone())
+        {
             Some(item) => item,
             None => crate::q1_types::weapon_item(weapon),
         }
@@ -692,7 +822,10 @@ impl Q1EntityServices {
             }
         }
         if purpose == "best" && weapon == "lightning" {
-            let water_level = self.entity(player).map(|actor| actor.water_level).unwrap_or(0);
+            let water_level = self
+                .entity(player)
+                .map(|actor| actor.water_level)
+                .unwrap_or(0);
             if water_level > 1 {
                 return false;
             }
@@ -734,12 +867,23 @@ impl Q1EntityServices {
         if !available {
             return false;
         }
-        let at = self.entity(player).map(|actor| actor.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let at = self
+            .entity(player)
+            .map(|actor| actor.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         if let Some(actor) = self.entity_mut(player) {
-            actor.fields.insert("weapon".to_string(), weapon.to_string());
-            actor.fields.insert("weaponFrame".to_string(), "0".to_string());
-            actor.fields.insert("continuousFiring".to_string(), "0".to_string());
-            actor.fields.insert("weaponAnimationAt".to_string(), "-1".to_string());
+            actor
+                .fields
+                .insert("weapon".to_string(), weapon.to_string());
+            actor
+                .fields
+                .insert("weaponFrame".to_string(), "0".to_string());
+            actor
+                .fields
+                .insert("continuousFiring".to_string(), "0".to_string());
+            actor
+                .fields
+                .insert("weaponAnimationAt".to_string(), "-1".to_string());
         }
         self.host.emit(&Q1HostEvent {
             kind: "weapon".to_string(),
@@ -782,7 +926,11 @@ impl Q1EntityServices {
         let (holstered, weapon, gate) = match self.entity(player) {
             Some(actor) => {
                 let stored = actor.text("weapon");
-                let weapon = if stored.is_empty() { "shotgun".to_string() } else { stored };
+                let weapon = if stored.is_empty() {
+                    "shotgun".to_string()
+                } else {
+                    stored
+                };
                 let gate = if actor.text("continuousFiring") == "1" {
                     actor.number("nextWeaponFrame")
                 } else {
@@ -879,7 +1027,9 @@ impl Q1EntityServices {
     }
 
     pub fn classname(&self, token: u64) -> String {
-        self.entity(token).map(|e| e.classname.clone()).unwrap_or_default()
+        self.entity(token)
+            .map(|e| e.classname.clone())
+            .unwrap_or_default()
     }
 
     pub fn remove(&mut self, token: u64) -> Result<(), String> {
@@ -959,9 +1109,7 @@ impl Q1EntityServices {
             if self.keeping_owned_spawns {
                 return Ok(());
             }
-            return Err(format!(
-                "Q1 spawn handler already registered: {classname}"
-            ));
+            return Err(format!("Q1 spawn handler already registered: {classname}"));
         }
         self.spawners.insert(classname.to_string(), handler);
         Ok(())
@@ -1016,20 +1164,23 @@ impl Q1EntityServices {
     }
 
     pub fn schedule_at(&mut self, token: u64, due: f64, name: &str) {
+        let due = crate::q1_entity::f(due);
         let push_movement = self
             .entity(token)
             .map(|e| e.movement == "push")
             .unwrap_or(false);
-        if push_movement {
-            self.cancel(token);
-            return;
-        }
-        let due = crate::q1_entity::f(due);
         if let Some(actor) = self.entity_mut(token) {
             actor.next_think = due;
             actor.think = Some(name.to_string());
         }
-        self.scheduled.retain(|t| t.token != token && t.name != name);
+        if push_movement {
+            // Push movers drive their own `ltime` deadline rather than the
+            // world-time `scheduled` queue, so clear any stale world-time
+            // entry while preserving `actor.next_think` / `actor.think`.
+            self.scheduled.retain(|t| t.token != token);
+            return;
+        }
+        self.scheduled.retain(|t| t.token != token);
         self.sequence = self.sequence.wrapping_add(1);
         self.scheduled.push(ScheduledThink {
             due,
@@ -1068,21 +1219,30 @@ impl Q1EntityServices {
 
     /// Step time and fire every due think in (due, sequence) order.
     pub fn step_time(&mut self, now: f64) -> Result<(), String> {
+        let prev_time = self.time;
         self.time = crate::q1_entity::f(now);
-        loop {
-            let next = self
-                .scheduled
-                .iter()
-                .filter(|t| t.due <= self.time)
-                .min_by(|a, b| {
-                    a.due
-                        .partial_cmp(&b.due)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(a.sequence.cmp(&b.sequence))
-                })
-                .cloned();
-            let Some(think) = next else { break };
-            self.scheduled.retain(|t| !(t.token == think.token && t.name == think.name && t.sequence == think.sequence));
+        let delta = crate::q1_entity::f(self.time - prev_time);
+        if delta > 0.0 {
+            self.frame_seconds = delta;
+        }
+        // Snapshot semantics: only thinks due at entry fire this step.
+        // Thinks scheduled during the step (even with zero delay) wait
+        // for the next step, matching the QC per-frame think pass and
+        // preventing zero-delay self-reschedulers from spinning here.
+        let mut due: Vec<_> = self
+            .scheduled
+            .iter()
+            .filter(|t| t.due <= self.time)
+            .cloned()
+            .collect();
+        due.sort_by(|a, b| {
+            a.due
+                .partial_cmp(&b.due)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.sequence.cmp(&b.sequence))
+        });
+        self.scheduled.retain(|t| t.due > self.time);
+        for think in due {
             if !self.contains(think.token) {
                 continue;
             }
@@ -1098,12 +1258,21 @@ impl Q1EntityServices {
     }
 
     /// `calcMove`: linear travel toward `destination`, `done` on arrival.
-    pub fn calc_move(&mut self, token: u64, destination: [f64; 3], speed: f64, done: &str) -> Result<(), String> {
-        if !(speed > 0.0) {
+    pub fn calc_move(
+        &mut self,
+        token: u64,
+        destination: [f64; 3],
+        speed: f64,
+        done: &str,
+    ) -> Result<(), String> {
+        if !matches!(speed.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater)) {
             return Err("Q1 mover speed must be positive".to_string());
         }
         self.cancel(token);
-        let origin = self.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin = self
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let delta = [
             destination[0] - origin[0],
             destination[1] - origin[1],
@@ -1121,10 +1290,7 @@ impl Q1EntityServices {
                 crate::q1_entity::f(delta[2] * crate::q1_entity::f(1.0 / travel)),
             ]
         };
-        let ltime = self
-            .entity(token)
-            .map(|e| e.number("ltime"))
-            .unwrap_or(0.0);
+        let ltime = self.entity(token).map(|e| e.number("ltime")).unwrap_or(0.0);
         if let Some(actor) = self.entity_mut(token) {
             actor.move_destination = Some(destination);
             actor.move_done = Some(done.to_string());
@@ -1149,7 +1315,12 @@ impl Q1EntityServices {
         slot.clone()
     }
 
-    pub fn dispatch_touch(&mut self, token: u64, other: u64, normal: Option<[f64; 3]>) -> Result<(), String> {
+    pub fn dispatch_touch(
+        &mut self,
+        token: u64,
+        other: u64,
+        normal: Option<[f64; 3]>,
+    ) -> Result<(), String> {
         match self.callback_name(token, "touch") {
             None => Ok(()),
             Some(name) => {
@@ -1160,7 +1331,12 @@ impl Q1EntityServices {
         }
     }
 
-    pub fn dispatch_use(&mut self, token: u64, other: Option<u64>, activator: Option<u64>) -> Result<(), String> {
+    pub fn dispatch_use(
+        &mut self,
+        token: u64,
+        other: Option<u64>,
+        activator: Option<u64>,
+    ) -> Result<(), String> {
         match self.callback_name(token, "use") {
             None => Ok(()),
             Some(name) => {
@@ -1171,7 +1347,12 @@ impl Q1EntityServices {
         }
     }
 
-    pub fn dispatch_pain(&mut self, token: u64, attacker: Option<u64>, damage: f64) -> Result<(), String> {
+    pub fn dispatch_pain(
+        &mut self,
+        token: u64,
+        attacker: Option<u64>,
+        damage: f64,
+    ) -> Result<(), String> {
         match self.callback_name(token, "pain") {
             None => Ok(()),
             Some(name) => {
@@ -1208,7 +1389,12 @@ impl Q1EntityServices {
     /// each live target's use in slot order (TS `targetActors` + loop).
     pub fn use_targets(&mut self, user: u64, activator: Option<u64>) -> Result<(), String> {
         let (delay, target, killtarget, message) = match self.entity(user) {
-            Some(actor) => (actor.delay, actor.target.clone(), actor.killtarget.clone(), actor.message.clone()),
+            Some(actor) => (
+                actor.delay,
+                actor.target.clone(),
+                actor.killtarget.clone(),
+                actor.message.clone(),
+            ),
             None => return Ok(()),
         };
         if delay != 0.0 {
@@ -1258,7 +1444,8 @@ impl Q1EntityServices {
         amount: f64,
         death_type: &str,
     ) -> Result<(), String> {
-        self.host.damage(target, inflictor, attacker, amount, death_type)
+        self.host
+            .damage(target, inflictor, attacker, amount, death_type)
     }
 
     /// `radiusDamage`: reverse edict order, `canTakeDamage`-style gate
@@ -1271,7 +1458,10 @@ impl Q1EntityServices {
         ignore: Option<u64>,
         death_type: &str,
     ) -> Result<(), String> {
-        let source_origin = self.entity(inflictor).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let source_origin = self
+            .entity(inflictor)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let targets: Vec<(u64, [f64; 3], bool, String, bool)> = self
             .entities
             .iter()
@@ -1283,9 +1473,16 @@ impl Q1EntityServices {
                     e.origin[1] + (e.bounds_min[1] + e.bounds_max[1]) * 0.5,
                     e.origin[2] + (e.bounds_min[2] + e.bounds_max[2]) * 0.5,
                 ];
-                (e.token, center, e.damageable, e.classname.clone(), self.host.is_player(e.token))
+                (
+                    e.token,
+                    center,
+                    e.damageable,
+                    e.classname.clone(),
+                    self.host.is_player(e.token),
+                )
             })
             .collect();
+        let inflictor_classname = self.classname(inflictor);
         for (token, center, _, classname, _player) in targets {
             if !self.contains(token) {
                 continue;
@@ -1293,7 +1490,7 @@ impl Q1EntityServices {
             let distance = ((center[0] - source_origin[0]).powi(2)
                 + (center[1] - source_origin[1]).powi(2)
                 + (center[2] - source_origin[2]).powi(2))
-                .sqrt();
+            .sqrt();
             if distance > amount + 40.0 {
                 continue;
             }
@@ -1301,8 +1498,10 @@ impl Q1EntityServices {
             if attacker == Some(token) {
                 points *= 0.5;
             }
-            if classname == "monster_shambler" {
+            if classname == "monster_shambler" || classname == "monster_super_shambler" {
                 points *= 0.5;
+            } else if classname == "monster_zombie" && inflictor_classname == "ogre_missile" {
+                points += 20.0;
             }
             if points > 0.0 && self.host.visible(source_origin, center) {
                 self.damage(token, inflictor, attacker, points, death_type)?;
@@ -1367,9 +1566,14 @@ impl Q1EntityServices {
         if !self.contains(token) {
             return;
         }
-        let at = self.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let at = self
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         if let Some(actor) = self.entity_mut(token) {
-            actor.fields.insert("health".to_string(), format!("{health}"));
+            actor
+                .fields
+                .insert("health".to_string(), format!("{health}"));
         }
         self.host.emit(&Q1HostEvent {
             kind: "health".to_string(),
@@ -1396,9 +1600,14 @@ impl Q1EntityServices {
         if !self.contains(token) {
             return;
         }
-        let at = self.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let at = self
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         if let Some(actor) = self.entity_mut(token) {
-            actor.fields.insert("armor_points".to_string(), format!("{points}"));
+            actor
+                .fields
+                .insert("armor_points".to_string(), format!("{points}"));
             actor
                 .fields
                 .insert("armor_absorption".to_string(), format!("{absorption}"));
@@ -1429,7 +1638,11 @@ impl Q1EntityServices {
         monsters: bool,
     ) -> Q1Trace {
         let f = crate::q1_entity::f;
-        let delta = [f(end[0] - start[0]), f(end[1] - start[1]), f(end[2] - start[2])];
+        let delta = [
+            f(end[0] - start[0]),
+            f(end[1] - start[1]),
+            f(end[2] - start[2]),
+        ];
         let mut best = Q1Trace {
             fraction: 1.0,
             end,
@@ -1538,9 +1751,12 @@ impl Q1EntityServices {
         let push = target_body.movement == "push";
         let destination = if push {
             [
-                target_body.origin[0] + (target_body.bounds_min[0] + target_body.bounds_max[0]) * 0.5,
-                target_body.origin[1] + (target_body.bounds_min[1] + target_body.bounds_max[1]) * 0.5,
-                target_body.origin[2] + (target_body.bounds_min[2] + target_body.bounds_max[2]) * 0.5,
+                target_body.origin[0]
+                    + (target_body.bounds_min[0] + target_body.bounds_max[0]) * 0.5,
+                target_body.origin[1]
+                    + (target_body.bounds_min[1] + target_body.bounds_max[1]) * 0.5,
+                target_body.origin[2]
+                    + (target_body.bounds_min[2] + target_body.bounds_max[2]) * 0.5,
             ]
         } else {
             target_body.origin
@@ -1616,6 +1832,7 @@ impl Q1EntityServices {
             }
             self.set_armor(target, points, absorption);
         }
+        self.trigger_health_relays(target)?;
         let new_health = f(self.health(target) - take);
         let died = new_health <= 0.0;
         // TS die binding clamps lethal health at -99.
@@ -1625,7 +1842,10 @@ impl Q1EntityServices {
             new_health
         };
         self.set_health(target, final_health);
-        let at = self.entity(target).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let at = self
+            .entity(target)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         self.host.emit(&Q1HostEvent {
             kind: "damage".to_string(),
             detail: format!("{amount}"),
@@ -1645,11 +1865,14 @@ impl Q1EntityServices {
     /// `pickupTouch` → `definition.take`): item/ammo/health/armor
     /// application over the crate's `inv:*` and armor ledgers.
     /// Returns `false` for classnames the foundation does not define
-    /// as pickups (including `weapon_axe`/`weapon_shotgun`, which
-    /// the TS `pickupDefinition` excludes); `true` once a defined
-    /// pickup was handled (a dead player or a refusal still counts
-    /// as handled, per `givePickup`). Respawn arms `SUB_regen`
-    /// only when the pickup callbacks are registered.
+    /// as pickups and the [`Q1ForeignPickupFn`] hook rejects
+    /// (including `weapon_axe`/`weapon_shotgun`, which the TS
+    /// `pickupDefinition` excludes); `true` once a defined pickup
+    /// was handled (a dead player or a refusal still counts as
+    /// handled, per `givePickup`). Unknown classnames fall through
+    /// to the foreign hook exactly where TS `pickupDefinition`
+    /// falls through to `game.foreignPickup`. Respawn arms
+    /// `SUB_regen` only when the pickup callbacks are registered.
     pub fn give_pickup(&mut self, item: u64, player: u64) -> Result<bool, String> {
         let (classname, spawnflags, origin) = match self.entity(item) {
             None => return Ok(false),
@@ -1681,7 +1904,7 @@ impl Q1EntityServices {
                 | "weapon_lightning"
         );
         if !known {
-            return Ok(false);
+            return self.give_foreign_pickup(item, player, origin);
         }
         // `pickupPlayer`: a dead player takes nothing.
         if self.health(player) <= 0.0 {
@@ -1709,9 +1932,7 @@ impl Q1EntityServices {
                     crate::q1_spawns2::inv_give(self, player, item_id, count);
                 }
             }
-            if !weapon.is_empty()
-                && crate::q1_pickups2::weapon_rank(&weapon) != usize::MAX
-            {
+            if !weapon.is_empty() && crate::q1_pickups2::weapon_rank(&weapon) != usize::MAX {
                 crate::q1_spawns2::inv_give(self, player, &format!("q1:weapon/{weapon}"), 1);
             }
             self.pickup_sound(item, "weapons/lock4.wav", origin);
@@ -1722,10 +1943,19 @@ impl Q1EntityServices {
         if classname == "item_health" {
             let big = (spawnflags & 1) != 0;
             let mega = !big && (spawnflags & 2) != 0;
-            let amount = if big { 15.0 } else if mega { 100.0 } else { 25.0 };
-            // MG3's 500 mega cap has no flag on this crate; 250 stands.
+            let amount = if big {
+                15.0
+            } else if mega {
+                100.0
+            } else {
+                25.0
+            };
             let cap = if mega {
-                crate::q1_pickups2::MEGA_CAP as f64
+                if self.is_mg3() {
+                    500.0
+                } else {
+                    crate::q1_pickups2::MEGA_CAP as f64
+                }
             } else {
                 self.entity(player).map(|e| e.max_health).unwrap_or(0.0)
             };
@@ -1754,7 +1984,15 @@ impl Q1EntityServices {
                     }
                     self.schedule(item, crate::q1_pickups2::MEGA_ROTATE_DELAY, "health_rot");
                 } else {
-                    self.pickup_consume(item, if mega { crate::q1_pickups2::RESPAWN_MEGA } else { crate::q1_pickups2::RESPAWN_HEALTH }, false);
+                    self.pickup_consume(
+                        item,
+                        if mega {
+                            crate::q1_pickups2::RESPAWN_MEGA
+                        } else {
+                            crate::q1_pickups2::RESPAWN_HEALTH
+                        },
+                        false,
+                    );
                 }
                 self.use_targets(item, Some(player))?;
             }
@@ -1807,9 +2045,15 @@ impl Q1EntityServices {
                 .entity(player)
                 .map(|e| e.text("autoSwitch"))
                 .unwrap_or_default();
-            let mode = if mode.is_empty() { "always" } else { mode.as_str() };
+            let mode = if mode.is_empty() {
+                "always"
+            } else {
+                mode.as_str()
+            };
             let auto = match &self.pickup_rules {
-                Some(rules) if rules.auto_switch.is_some() => rules.auto_switch(self, player, owned),
+                Some(rules) if rules.auto_switch.is_some() => {
+                    rules.auto_switch(self, player, owned)
+                }
                 _ => crate::q1_pickups2::auto_switch(mode, owned),
             };
             if auto {
@@ -1822,7 +2066,11 @@ impl Q1EntityServices {
                 } else {
                     current
                 };
-                let selection = if self.deathmatch == 0 { "always" } else { "better" };
+                let selection = if self.deathmatch == 0 {
+                    "always"
+                } else {
+                    "better"
+                };
                 // `q1WeaponPickupSelection`: rules rank wins over `rank`.
                 let pick = match &self.pickup_rules {
                     Some(rules) if rules.weapon_rank.is_some() => {
@@ -1882,8 +2130,7 @@ impl Q1EntityServices {
                 "rockets" => "q1:ammo/rockets",
                 _ => "q1:ammo/cells",
             };
-            // MG3 cell amounts have no flag on this crate; base table stands.
-            let amount = crate::q1_pickups2::ammo_amount(kind, big, false).unwrap_or(0);
+            let amount = crate::q1_pickups2::ammo_amount(kind, big, self.is_mg3()).unwrap_or(0);
             crate::q1_spawns2::inv_give(self, player, ammo_item_id, amount);
             let message = match classname.as_str() {
                 "item_shells" => Some("$qc_shells"),
@@ -1914,8 +2161,15 @@ impl Q1EntityServices {
             };
             crate::q1_spawns2::inv_give(self, player, key, 1);
             self.pickup_message(player, "$qc_got_item");
-            let authored = self.entity(item).map(|e| e.number("worldtype") as i64).unwrap_or(0);
-            let world_type = if (1..=3).contains(&authored) { authored - 1 } else { 0 };
+            let authored = self
+                .entity(item)
+                .map(|e| e.number("worldtype") as i64)
+                .unwrap_or(0);
+            let world_type = if (1..=3).contains(&authored) {
+                authored - 1
+            } else {
+                0
+            };
             self.pickup_sound(
                 item,
                 if world_type == 2 {
@@ -1949,10 +2203,7 @@ impl Q1EntityServices {
         if powerup.is_empty() {
             return Ok(false);
         }
-        let horde = self
-            .entities
-            .iter()
-            .any(|e| e.classname == "horde_manager");
+        let horde = self.entities.iter().any(|e| e.classname == "horde_manager");
         let duration = crate::q1_pickups2::powerup_duration(powerup, horde) as f64;
         let expires = crate::q1_entity::f(self.time + duration);
         self.host.emit(&Q1HostEvent {
@@ -1964,13 +2215,60 @@ impl Q1EntityServices {
         self.pickup_message(player, "$qc_got_item");
         self.pickup_sound(item, sound, origin);
         self.pickup_effect(item, origin);
-        self.pickup_consume(
-            item,
-            crate::q1_pickups2::powerup_respawn(powerup),
-            true,
-        );
+        self.pickup_consume(item, crate::q1_pickups2::powerup_respawn(powerup), true);
         self.use_targets(item, Some(player))?;
         Ok(true)
+    }
+
+    /// Foreign leg of `givePickup` (`pickups.ts` `pickupDefinition`
+    /// fallthrough to `game.foreignPickup`): the installed hook's
+    /// specification drives the `take` closures through
+    /// `apply_foreign_pickup` over `self` as [`Q1PickupEffects`].
+    /// Returns `false` when no foreign pickup is defined; a dead
+    /// player or a refusal still counts as handled. Taken hides the
+    /// item under the spec's respawn (the DM2 artifact gate keys on
+    /// the entity classname prefix, like TS `pickupTouch`); Leave
+    /// leaves it in place. No pickup
+    /// message: TS `sendPickupMessage` covers only Q1 classnames
+    /// (`weaponNames`/`ammoNames`/`powerupNames`), so foreign
+    /// classnames emit nothing.
+    fn give_foreign_pickup(
+        &mut self,
+        item: u64,
+        player: u64,
+        origin: [f64; 3],
+    ) -> Result<bool, String> {
+        let Some(spec) = self.foreign_pickup_definition(item) else {
+            return Ok(false);
+        };
+        if self.health(player) <= 0.0 {
+            return Ok(true);
+        }
+        let mode = self
+            .entity(player)
+            .map(|e| e.text("autoSwitch"))
+            .unwrap_or_default();
+        let auto_switch_never = mode == "never";
+        // TS `pickupTouch`: the DM2 respawn exception keys on the
+        // entity classname prefix `item_artifact_`, not on the
+        // definition `bounds` (foreign `bounds: "artifact"` powerups
+        // like `item_quad` do not respawn in DM2).
+        let artifact = spec.classname.starts_with("item_artifact_");
+        let sound = spec.sound.clone();
+        let respawn = spec.respawn;
+        let outcome =
+            crate::q1_q3_pickups::apply_foreign_pickup(self, &spec, player, auto_switch_never);
+        match outcome {
+            crate::q1_q3_pickups::PickupOutcome::Taken => {
+                self.pickup_sound(item, &sound, origin);
+                self.pickup_effect(item, origin);
+                self.pickup_consume(item, respawn, artifact);
+                self.use_targets(item, Some(player))?;
+                Ok(true)
+            }
+            crate::q1_q3_pickups::PickupOutcome::Leave => Ok(true),
+            crate::q1_q3_pickups::PickupOutcome::Refused => Ok(true),
+        }
     }
 
     fn pickup_message(&self, player: u64, text: &str) {
@@ -2003,7 +2301,12 @@ impl Q1EntityServices {
     /// Hide the item and arm `SUB_regen` under the deathmatch rule
     /// (`respawns` in `pickupTouch`); otherwise cancel its think.
     /// The pickup-rules `respawn` hook overrides the definition
-    /// seconds before the gate, exactly like `pickupTouch`.
+    /// seconds before the gate, exactly like `pickupTouch`. The
+    /// coop envirosuit special case (source item-start + coop +
+    /// `item_artifact_envirosuit`) takes the 2.5s `SUB_regen` path
+    /// ahead of the gate and clears the item target; the caller
+    /// fires the targets exactly once, as `pickupTouch` returns
+    /// after its own `useTargets`.
     fn pickup_consume(&mut self, item: u64, respawn: i32, artifact: bool) {
         if let Some(actor) = self.entity_mut(item) {
             actor.solid = "none".to_string();
@@ -2013,9 +2316,23 @@ impl Q1EntityServices {
             Some(rules) => rules.respawn(self, item, respawn as f64),
             None => respawn as f64,
         };
-        let respawns = self.deathmatch != 0
-            && effective > 0.0
-            && (self.deathmatch != 2 || artifact);
+        let envirosuit = self
+            .entity(item)
+            .map(|actor| actor.classname == "item_artifact_envirosuit")
+            .unwrap_or(false);
+        if self.source_item_start && self.coop && envirosuit {
+            if let Some(actor) = self.entity_mut(item) {
+                actor.target = String::new();
+            }
+            if self.named.contains("SUB_regen") {
+                self.schedule(item, 2.5, "SUB_regen");
+            } else {
+                self.cancel(item);
+            }
+            return;
+        }
+        let respawns =
+            self.deathmatch != 0 && effective > 0.0 && (self.deathmatch != 2 || artifact);
         if respawns && self.named.contains("SUB_regen") {
             self.schedule(item, effective, "SUB_regen");
         } else {
@@ -2042,156 +2359,334 @@ impl Q1EntityServices {
     pub fn unknown_spawn_error(classname: &str, ordinal: Option<usize>) -> String {
         format!(
             "Q1 official spawn not yet implemented: {classname} at source entity {}",
-            ordinal.map(|o| o.to_string()).unwrap_or_else(|| "null".to_string())
+            ordinal
+                .map(|o| o.to_string())
+                .unwrap_or_else(|| "null".to_string())
         )
     }
 }
 
-#[cfg(test)]
-mod q1_entity_services_tests {
-    use super::*;
-
-    #[test]
-    fn punch_and_time() {
-        assert_eq!(qc_time(1.5), 1.5);
-        assert_eq!(drop_punch([3.0, 4.0, 0.0], 0.0), [3.0, 4.0, 0.0]);
-        assert_eq!(drop_punch([3.0, 4.0, 0.0], 1.0), [0.0, 0.0, 0.0]);
-        assert_eq!(drop_punch([0.0, 0.0, 0.0], 0.5), [0.0, 0.0, 0.0]);
-        let decayed = drop_punch([0.0, 30.0, 40.0], 1.0);
-        assert!(decayed[1] > 0.0 && decayed[2] > 0.0);
-        assert!(explosion_removes(6));
-        assert!(!explosion_removes(5));
+// Foreign pickup take-time effects (`foreignQ3Pickup` `take` closures
+// in `q3-pickups.ts`, tenant `apply_foreign_pickup` over
+// [`Q1PickupEffects`]): health/armor writes go through the crate's
+// health/armor ledgers, grants through the `inv:*` ledger, powerups
+// through the `powerup:*` expiry field + event (TS `givePowerup`),
+// gravity through the movement-host seam, kamikaze damage through
+// the host-routed `radius_damage`/`damage` pair, and weapon takes
+// through the same eligibility/offer/selection shape as the
+// foundation `give_pickup` weapon leg (TS `takeWeapon`).
+impl crate::q1_q3_pickups::Q1PickupEffects for Q1EntityServices {
+    fn health(&self, actor: u64) -> i32 {
+        self.health(actor) as i32
     }
 
-    #[test]
-    fn ammo_and_damage() {
-        assert_eq!(START_AMMO.len(), 4);
-        assert_eq!(START_AMMO[0], ("q1:ammo/shells", 25, 100));
-        assert_eq!(ammo_item("shotgun"), Some("q1:ammo/shells"));
-        assert_eq!(ammo_item("supershotgun"), Some("q1:ammo/shells"));
-        assert_eq!(ammo_item("nailgun"), Some("q1:ammo/nails"));
-        assert_eq!(ammo_item("supernailgun"), Some("q1:ammo/nails"));
-        assert_eq!(ammo_item("grenadelauncher"), Some("q1:ammo/rockets"));
-        assert_eq!(ammo_item("rocketlauncher"), Some("q1:ammo/rockets"));
-        assert_eq!(ammo_item("lightning"), Some("q1:ammo/cells"));
-        assert_eq!(ammo_item("axe"), None);
-        assert_eq!(initial_max_health(true, 3, 0), 50);
-        assert_eq!(initial_max_health(true, 3, 1), 100);
-        assert_eq!(initial_max_health(false, 3, 0), 100);
-        assert_eq!(radius_points(100.0, 40.0, false, false), 80);
-        assert_eq!(radius_points(100.0, 40.0, true, false), 40);
-        assert_eq!(radius_points(100.0, 40.0, false, true), 40);
-        assert_eq!(radius_points(100.0, 40.0, true, true), 20);
-        assert!(message_all_players(MESSAGE_ALL_PLAYERS));
-        assert!(!message_all_players(1));
-        assert_eq!(MESSAGE_ALL_PLAYERS, 8388608);
-        assert_eq!(GRENADE_FIX_INTERVAL, 0.05);
-        assert_eq!(next_dynamic_slot(16), 17);
+    fn max_health(&self, actor: u64) -> i32 {
+        self.entity(actor).map(|e| e.max_health as i32).unwrap_or(0)
     }
 
-    #[test]
-    fn actor_table_and_slots() {
-        use quake_formats::parse_q1_entities;
-        let mut services = Q1EntityServices::default();
-        services.max_clients = 8;
-        let raw = "{\"classname\" \"worldspawn\"}{\"classname\" \"info_null\" \"targetname\" \"a\"}";
-        let parsed = parse_q1_entities(raw).unwrap();
-        let world = services.create("worldspawn", Some(&parsed[0]), Some(0));
-        let info = services.create("info_null", Some(&parsed[1]), Some(1));
-        let pending = services.create("func_timer", None, None);
-        assert_eq!(services.entity(world).unwrap().slot, 0);
-        assert_eq!(services.entity(info).unwrap().slot, 9);
-        assert!(services.entity(pending).unwrap().slot >= 2);
-        assert_eq!(services.find("a"), vec![info]);
-        assert_eq!(services.path_goal("a"), Some(info));
-        assert_eq!(services.path_goal(""), Some(world));
-        services.remove(info).unwrap();
-        assert_eq!(services.find("a"), Vec::<u64>::new());
-        assert_eq!(services.presentations().len(), 2);
+    fn set_health(&mut self, actor: u64, health: i32) {
+        self.set_health(actor, health as f64);
     }
 
-    #[test]
-    fn think_order_and_cancel() {
-        use crate::q1_callbacks::Q1CallbackHandlers;
-        use std::sync::{Arc, Mutex};
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut services = Q1EntityServices::default();
-        for (name, delay) in [("c", 3.0), ("a", 1.0), ("b", 1.0), ("d", 2.0)] {
-            let recorded = log.clone();
-            let name_owned = name.to_string();
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(move |game, token| {
-                recorded.lock().unwrap().push(name_owned.clone());
-                if name_owned == "a" {
-                    game.schedule(token, 0.005, "c");
-                }
-                Ok(())
-            }));
-            services.named.register(name, handlers).unwrap();
-            let token = services.create("func_timer", None, None);
-            services.schedule(token, delay, name);
+    fn regular_armor(&self, actor: u64) -> Option<i32> {
+        let (points, _) = self.armor(actor);
+        if points > 0.0 {
+            Some(points as i32)
+        } else {
+            None
         }
-        services.step_time(1.0).unwrap();
-        services.step_time(2.0).unwrap();
-        services.step_time(3.0).unwrap();
-        let order = log.lock().unwrap().clone();
-        assert_eq!(order, vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()]);
-        assert_eq!(services.pending_thinks(), 0);
     }
 
-    #[test]
-    fn use_targets_fires_named_handlers() {
-        use crate::q1_callbacks::Q1CallbackHandlers;
-        use std::sync::{Arc, Mutex};
-        let used = Arc::new(Mutex::new(Vec::new()));
-        let mut services = Q1EntityServices::default();
-        let recorded = used.clone();
-        let mut handlers = Q1CallbackHandlers::none();
-        handlers.use_ = Some(Arc::new(move |_game, token, _other, _activator| {
-            recorded.lock().unwrap().push(token);
+    fn is_source_armor(&self, actor: u64) -> bool {
+        let _ = actor;
+        // TS `armor.kind === "source"`; this crate's regular-armor
+        // ledger is kindless (points/absorption only, the Q1 shape),
+        // so no live actor carries a source armor.
+        false
+    }
+
+    fn set_regular_armor(&mut self, actor: u64, points: i32, protection: f64) {
+        self.set_armor(actor, points as f64, protection);
+    }
+
+    fn give(&mut self, actor: u64, item: &str, amount: i32) -> i32 {
+        if amount == 0 {
+            return 0;
+        }
+        crate::q1_spawns2::inv_give(self, actor, item, amount);
+        amount
+    }
+
+    fn give_powerup(&mut self, actor: u64, kind: &str, duration: i32) {
+        let expires = crate::q1_entity::f(self.time + duration as f64);
+        let at = self
+            .entity(actor)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        if let Some(entity) = self.entity_mut(actor) {
+            entity
+                .fields
+                .insert(format!("powerup:{kind}"), format!("{expires}"));
+        }
+        self.host.emit(&Q1HostEvent {
+            kind: "powerup".to_string(),
+            detail: format!("{kind}:{expires}"),
+            token: Some(actor),
+            at,
+        });
+    }
+
+    fn set_gravity(&mut self, actor: u64, gravity: f64) {
+        // TS guards on `host.setGravity !== undefined`; the host seam
+        // fails closed without one, which this swallows.
+        let _ = self.host.set_gravity(actor, gravity);
+    }
+
+    fn radius_damage(&mut self, actor: u64, amount: i32) {
+        // `radiusDamage(player, player, 300, null, null)` in TS: the
+        // `deathType` parameter defaults to `""` there; only the
+        // following `damage(..., "kamikaze")` direct leg carries it.
+        let _ = self.radius_damage(actor, Some(actor), amount as f64, None, "");
+    }
+
+    fn direct_damage(&mut self, actor: u64, amount: i32, cause: &str) {
+        let _ = self.damage(actor, actor, Some(actor), amount as f64, cause);
+    }
+
+    fn choose_best(&self, actor: u64) -> Option<String> {
+        Some(self.choose_best(actor))
+    }
+
+    fn ammo_pickup_selection(&mut self, actor: u64, best: Option<&str>, auto_switch: bool) {
+        // `q1AmmoPickupSelection`: re-select only when auto-switching
+        // and the current weapon is still the pre-pickup best.
+        if !auto_switch {
+            return;
+        }
+        let Some(best) = best else {
+            return;
+        };
+        let current = self
+            .entity(actor)
+            .map(|e| e.text("weapon"))
+            .unwrap_or_default();
+        let current = if current.is_empty() {
+            "shotgun".to_string()
+        } else {
+            current
+        };
+        if current == best {
+            let next = self.choose_best(actor);
+            self.select_weapon(actor, &next);
+        }
+    }
+
+    fn weapon_eligibility(&self, actor: u64, item: &str) -> (bool, bool) {
+        // `weaponEligibility`: pickup-rules leave wins over coop/dm.
+        let leave = match &self.pickup_rules {
+            Some(rules) if rules.weapon_leave.is_some() => rules.weapon_leave(self),
+            _ => crate::q1_pickups::weapon_leave(self.coop, self.deathmatch),
+        };
+        let owned = crate::q1_spawns2::inv_count(self, actor, item) > 0;
+        (leave, owned)
+    }
+
+    fn take_weapon(&mut self, actor: u64, weapon: &str) -> crate::q1_q3_pickups::PickupOutcome {
+        // `takeWeapon`: eligibility, give weapon + bundled ammo,
+        // then auto-switch selection. Message/sound/effect/hide stay
+        // with the `givePickup` caller, exactly like the foundation
+        // weapon leg.
+        let item = self.weapon_item(weapon);
+        let (leave, owned) = self.weapon_eligibility(actor, &item);
+        if leave && owned {
+            return crate::q1_q3_pickups::PickupOutcome::Refused;
+        }
+        crate::q1_spawns2::inv_give(self, actor, &item, 1);
+        let selected = match &self.pickup_rules {
+            Some(rules) => rules.weapon_granted(self, actor, weapon),
+            None => weapon.to_string(),
+        };
+        if let Some(ammo) = self.weapon_ammo(weapon) {
+            let offered = crate::q1_pickups2::weapon_offer_amount(weapon);
+            let granted = match &self.pickup_rules {
+                Some(rules) => rules.weapon_ammo_grant(self, actor, weapon, offered),
+                None => offered,
+            };
+            crate::q1_spawns2::inv_give(self, actor, &ammo, granted);
+        }
+        let auto = match &self.pickup_rules {
+            Some(rules) if rules.auto_switch.is_some() => rules.auto_switch(self, actor, owned),
+            _ => {
+                let mode = self
+                    .entity(actor)
+                    .map(|e| e.text("autoSwitch"))
+                    .unwrap_or_default();
+                let mode = if mode.is_empty() {
+                    "always"
+                } else {
+                    mode.as_str()
+                };
+                crate::q1_pickups2::auto_switch(mode, owned)
+            }
+        };
+        if auto {
+            let current = self
+                .entity(actor)
+                .map(|e| e.text("weapon"))
+                .unwrap_or_default();
+            let current = if current.is_empty() {
+                "shotgun".to_string()
+            } else {
+                current
+            };
+            let selection = if self.deathmatch == 0 {
+                "always"
+            } else {
+                "better"
+            };
+            let pick = match &self.pickup_rules {
+                Some(rules) if rules.weapon_rank.is_some() => {
+                    selection == "always"
+                        || rules.weapon_rank(&selected) < rules.weapon_rank(&current)
+                }
+                _ => crate::q1_pickups2::should_select(
+                    selection,
+                    crate::q1_pickups2::weapon_rank(&selected),
+                    crate::q1_pickups2::weapon_rank(&current),
+                ),
+            };
+            if pick {
+                crate::q1_selection::select_weapon_live(self, actor, &selected);
+            }
+        }
+        if leave {
+            crate::q1_q3_pickups::PickupOutcome::Leave
+        } else {
+            crate::q1_q3_pickups::PickupOutcome::Taken
+        }
+    }
+
+    fn teleport_random(&mut self, actor: u64) -> bool {
+        // Holdable teleporter/portal: random spot among
+        // `info_player_deathmatch` / `info_player_start`, write the
+        // player body to the spot origin with zero velocity.
+        let spots: Vec<u64> = self
+            .entities
+            .iter()
+            .filter(|e| {
+                e.classname == "info_player_deathmatch" || e.classname == "info_player_start"
+            })
+            .map(|e| e.token)
+            .collect();
+        if spots.is_empty() || !self.contains(actor) {
+            return false;
+        }
+        let index = (self.host.random() * spots.len() as f64).floor() as usize;
+        let index = index.min(spots.len() - 1);
+        let spot = spots[index];
+        let Some(destination) = self.entity(spot).map(|e| e.origin) else {
+            return false;
+        };
+        if let Some(entity) = self.entity_mut(actor) {
+            entity.origin = destination;
+            entity.velocity = [0.0, 0.0, 0.0];
+            entity.ground = None;
+        }
+        self.link(actor);
+        true
+    }
+
+    fn inventory_count(&self, item: &str) -> usize {
+        // The trait carries no actor, and `apply_foreign_pickup`
+        // never calls this seam; total the ledger table so the
+        // value is at least a faithful count of held copies.
+        let total: i32 = self
+            .entities
+            .iter()
+            .map(|e| e.number(&format!("inv:{item}")) as i32)
+            .sum();
+        total.max(0) as usize
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct RadiusHost {
+        damages: Mutex<Vec<(u64, f64)>>,
+    }
+    impl Q1FoundationHost for RadiusHost {
+        fn visible(&self, _: [f64; 3], _: [f64; 3]) -> bool {
+            true
+        }
+        fn is_player(&self, token: u64) -> bool {
+            token == 1
+        }
+        fn emit(&self, _: &Q1HostEvent) {}
+        fn damage(
+            &self,
+            target: u64,
+            _: u64,
+            _: Option<u64>,
+            amount: f64,
+            _: &str,
+        ) -> Result<(), String> {
+            self.damages.lock().unwrap().push((target, amount));
             Ok(())
-        }));
-        services.named.register("sink_use", handlers).unwrap();
-        let user = services.create("trigger_relay", None, None);
-        let target = services.create("trigger_multiple", None, None);
-        let other = services.create("info_null", None, None);
-        services.entity_mut(user).unwrap().target = "marked".to_string();
-        services.entity_mut(target).unwrap().set_targetname("marked".to_string());
-        services.entity_mut(other).unwrap().set_targetname("marked".to_string());
-        services.entity_mut(target).unwrap().use_ = Some("sink_use".to_string());
-        services.entity_mut(other).unwrap().use_ = Some("sink_use".to_string());
-        services.use_targets(user, None).unwrap();
-        assert_eq!(used.lock().unwrap().clone(), vec![target, other]);
+        }
     }
 
     #[test]
-    fn spawn_registry_and_unknown() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        let mut services = Q1EntityServices::default();
-        let counted = calls.clone();
-        services
-            .register_spawn(
-                "teleport_fog",
-                Arc::new(move |_game, _token| {
-                    *counted.lock().unwrap() += 1;
-                    Ok(())
-                }),
-            )
+    fn radius_damage_super_shambler_halved_and_ogre_missile_bonus_vs_zombie() {
+        let host = Arc::new(RadiusHost {
+            damages: Mutex::new(Vec::new()),
+        });
+        let mut game = Q1EntityServices::with_host(host.clone());
+        let ogre_shot = game.create("ogre_missile", None, None);
+        let super_shambler = game.create("monster_super_shambler", None, None);
+        let zombie = game.create("monster_zombie", None, None);
+        for t in [super_shambler, zombie] {
+            if let Some(a) = game.entity_mut(t) {
+                a.damageable = true;
+                a.solid = "slidebox".to_string();
+            }
+        }
+        game.radius_damage(ogre_shot, None, 40.0, None, "grenade")
             .unwrap();
-        assert!(services.has_spawn("teleport_fog"));
-        let token = services.create("teleport_fog", None, None);
-        services.spawn_entity(token).unwrap();
-        assert_eq!(*calls.lock().unwrap(), 1);
-        let unknown = services.create("do_not_exist", None, None);
+        let hits = host.damages.lock().unwrap().clone();
+        assert!(hits.contains(&(super_shambler, 20.0)));
+        assert!(hits.contains(&(zombie, 60.0)));
+    }
+
+    #[test]
+    fn mg3_pickups_use_500_megahealth_cap_and_10_20_cells() {
+        let host = Arc::new(RadiusHost {
+            damages: Mutex::new(Vec::new()),
+        });
+        let mut game = Q1EntityServices::with_host(host);
+        game.program = "mg3".to_string();
+        let player = game.create("player", None, None);
+        game.set_health(player, 420.0);
+        let mega = game.create("item_health", None, None);
+        game.entity_mut(mega).unwrap().spawnflags = 2.0;
+        assert!(game.give_pickup(mega, player).unwrap());
+        assert_eq!(game.health(player), 500.0);
+
+        let small_cells = game.create("item_cells", None, None);
+        assert!(game.give_pickup(small_cells, player).unwrap());
         assert_eq!(
-            services.spawn_entity(unknown).unwrap_err(),
-            "Q1 official spawn not yet implemented: do_not_exist at source entity null"
+            crate::q1_spawns2::inv_count(&game, player, "q1:ammo/cells"),
+            10
         );
-        let dup = Arc::new(|_g: &mut Q1EntityServices, _t: u64| Ok(()));
+
+        let big_cells = game.create("item_cells", None, None);
+        game.entity_mut(big_cells).unwrap().spawnflags = 1.0;
+        assert!(game.give_pickup(big_cells, player).unwrap());
         assert_eq!(
-            services.register_spawn("teleport_fog", dup).unwrap_err(),
-            "Q1 spawn handler already registered: teleport_fog"
+            crate::q1_spawns2::inv_count(&game, player, "q1:ammo/cells"),
+            30
         );
     }
 }

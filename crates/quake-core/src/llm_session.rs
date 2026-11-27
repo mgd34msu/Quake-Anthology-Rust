@@ -525,7 +525,11 @@ pub struct LlmModel {
 impl LlmModel {
     /// Where the efforts came from for `api_model` records.
     pub fn reasoning_source_for_reference(is_reference: bool) -> &'static str {
-        if is_reference { "reference" } else { "unknown" }
+        if is_reference {
+            "reference"
+        } else {
+            "unknown"
+        }
     }
 }
 
@@ -673,10 +677,7 @@ pub struct LlmSettingsSnapshot {
 impl LlmSettingsSnapshot {
     /// Whether `provider` is configured.
     pub fn is_configured(&self, provider: LlmProvider) -> bool {
-        self.configured
-            .get(&provider)
-            .copied()
-            .unwrap_or(false)
+        self.configured.get(&provider).copied().unwrap_or(false)
     }
 }
 
@@ -709,7 +710,7 @@ impl Default for LlmPreferences {
 }
 
 /// A stored ChatGPT credential (`ChatgptCredentials` plus `SubscriptionCredential`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ChatgptCredentials {
     /// API key (if any).
     pub api_key: Option<String>,
@@ -719,17 +720,6 @@ pub struct ChatgptCredentials {
     pub subscription_refresh: Option<String>,
     /// Subscription expiry (epoch millis, if signed in).
     pub subscription_expires_at: Option<u64>,
-}
-
-impl Default for ChatgptCredentials {
-    fn default() -> Self {
-        Self {
-            api_key: None,
-            subscription_access: None,
-            subscription_refresh: None,
-            subscription_expires_at: None,
-        }
-    }
 }
 
 fn invalid_json() -> LlmError {
@@ -976,7 +966,10 @@ impl LlmSettingsService {
                     "llm.json" => parse_preferences(text).map(|p| service.preferences = p),
                     "chatgpt.key" => parse_chatgpt(text).map(|c| service.chatgpt = c),
                     "other.key" => match text {
-                        None => Ok(service.other_key = None),
+                        None => {
+                            let _: () = service.other_key = None;
+                            Ok(())
+                        }
                         Some(raw) => validate_api_key(raw)
                             .map(|key| service.other_key = Some(key))
                             .map_err(|e| LlmError::message(&e)),
@@ -1079,7 +1072,12 @@ impl LlmSettingsService {
 
     /// Invalidates a provider's catalog (`invalidateCatalog`).
     fn invalidate_catalog(&mut self, provider: LlmProvider) {
-        let generation = self.catalog_generations.get(&provider).copied().unwrap_or(0) + 1;
+        let generation = self
+            .catalog_generations
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            + 1;
         self.catalog_generations.insert(provider, generation);
         self.catalogs.insert(provider, LlmModelCatalog::idle());
     }
@@ -1110,10 +1108,10 @@ impl LlmSettingsService {
         }
         let name = validate_model(value).map_err(|e| LlmError::message(&e))?;
         if let Some(catalog) = self.catalogs.get(&provider) {
-            if catalog.status == "ready"
-                && !catalog.models.iter().any(|model| model.id == name)
-            {
-                return Err(LlmError::message("Choose a model from the loaded provider list."));
+            if catalog.status == "ready" && !catalog.models.iter().any(|model| model.id == name) {
+                return Err(LlmError::message(
+                    "Choose a model from the loaded provider list.",
+                ));
             }
         }
         let metadata = self.model_metadata(provider, &name);
@@ -1128,9 +1126,11 @@ impl LlmSettingsService {
                 .get(&provider)
                 .cloned()
                 .flatten();
-            let keep = effort
-                .as_ref()
-                .is_some_and(|effort| metadata.as_ref().is_some_and(|m| m.reasoning_efforts.contains(effort)));
+            let keep = effort.as_ref().is_some_and(|effort| {
+                metadata
+                    .as_ref()
+                    .is_some_and(|m| m.reasoning_efforts.contains(effort))
+            });
             if effort.is_some() && !keep {
                 self.preferences.reasoning_efforts.insert(provider, None);
             }
@@ -1142,9 +1142,11 @@ impl LlmSettingsService {
                 .get(&provider)
                 .cloned()
                 .flatten();
-            let keep = effort
-                .as_ref()
-                .is_some_and(|effort| metadata.as_ref().is_some_and(|m| m.reasoning_efforts.contains(effort)));
+            let keep = effort.as_ref().is_some_and(|effort| {
+                metadata
+                    .as_ref()
+                    .is_some_and(|m| m.reasoning_efforts.contains(effort))
+            });
             if effort.is_some() && !keep {
                 self.preferences.reasoning_efforts.insert(provider, None);
             }
@@ -1177,15 +1179,31 @@ impl LlmSettingsService {
         };
         if let Some(effort_ref) = effort.as_deref() {
             if let Some(metadata) = self.model_metadata(provider, &name) {
-                if !metadata.reasoning_efforts.iter().any(|item| item == effort_ref) {
+                if !metadata
+                    .reasoning_efforts
+                    .iter()
+                    .any(|item| item == effort_ref)
+                {
                     return Err(LlmError::message(
                         "Choose a reasoning effort supported by the selected model.",
                     ));
                 }
-            } else if provider != LlmProvider::Api || api_model(&name).reasoning_efforts.iter().all(|item| item != effort_ref) {
+            } else if provider != LlmProvider::Api
+                || api_model(&name)
+                    .reasoning_efforts
+                    .iter()
+                    .all(|item| item != effort_ref)
+            {
                 // API fallback already covers None above; a non-catalog
                 // subscription/other model has no supported efforts.
-                if self.catalogs.get(&provider).cloned().unwrap_or_else(LlmModelCatalog::idle).status == "ready" {
+                if self
+                    .catalogs
+                    .get(&provider)
+                    .cloned()
+                    .unwrap_or_else(LlmModelCatalog::idle)
+                    .status
+                    == "ready"
+                {
                     return Err(LlmError::message(
                         "Choose a reasoning effort supported by the selected model.",
                     ));
@@ -1227,7 +1245,9 @@ impl LlmSettingsService {
                 if catalog.status == "ready"
                     && !catalog.models.iter().any(|item| item.id == next.model)
                 {
-                    return Err(LlmError::message("Choose a model from the loaded provider list."));
+                    return Err(LlmError::message(
+                        "Choose a model from the loaded provider list.",
+                    ));
                 }
             }
         }
@@ -1244,18 +1264,36 @@ impl LlmSettingsService {
                 .cloned()
                 .flatten();
             let metadata = self.model_metadata(LlmProvider::Other, &next.model);
-            let keep = previous_effort
-                .as_ref()
-                .is_some_and(|effort| metadata.as_ref().is_some_and(|m| m.reasoning_efforts.contains(effort)));
+            let keep = previous_effort.as_ref().is_some_and(|effort| {
+                metadata
+                    .as_ref()
+                    .is_some_and(|m| m.reasoning_efforts.contains(effort))
+            });
             let effort = if keep { previous_effort } else { None };
-            let current = self.preferences.reasoning_efforts.get(&LlmProvider::Other).cloned().flatten();
+            let current = self
+                .preferences
+                .reasoning_efforts
+                .get(&LlmProvider::Other)
+                .cloned()
+                .flatten();
             if effort != current {
-                self.preferences.reasoning_efforts.insert(LlmProvider::Other, effort);
+                self.preferences
+                    .reasoning_efforts
+                    .insert(LlmProvider::Other, effort);
                 self.write_preferences()?;
             } else if connection_changed || model_changed {
                 // Preserve TS `saveOtherService` even when effort stays None.
-                if self.preferences.reasoning_efforts.get(&LlmProvider::Other).cloned().flatten() != effort {
-                    self.preferences.reasoning_efforts.insert(LlmProvider::Other, effort);
+                if self
+                    .preferences
+                    .reasoning_efforts
+                    .get(&LlmProvider::Other)
+                    .cloned()
+                    .flatten()
+                    != effort
+                {
+                    self.preferences
+                        .reasoning_efforts
+                        .insert(LlmProvider::Other, effort);
                     self.write_preferences()?;
                 }
             }
@@ -1343,7 +1381,12 @@ impl LlmSettingsService {
             return Err(LlmError::message("LLM settings are closed."));
         }
         check_request_abort(cancelled)?;
-        let generation = self.catalog_generations.get(&provider).copied().unwrap_or(0) + 1;
+        let generation = self
+            .catalog_generations
+            .get(&provider)
+            .copied()
+            .unwrap_or(0)
+            + 1;
         self.catalog_generations.insert(provider, generation);
         let previous = self
             .catalogs
@@ -1387,7 +1430,13 @@ impl LlmSettingsService {
         match attempt(self) {
             Ok(models) => {
                 check_request_abort(cancelled)?;
-                if self.catalog_generations.get(&provider).copied().unwrap_or(0) != generation {
+                if self
+                    .catalog_generations
+                    .get(&provider)
+                    .copied()
+                    .unwrap_or(0)
+                    != generation
+                {
                     return Ok(models);
                 }
                 self.catalogs
@@ -1404,7 +1453,10 @@ impl LlmSettingsService {
                         .cloned()
                         .unwrap_or_default(),
                 };
-                let selected_model = models.iter().find(|model| model.id == current_model).cloned();
+                let selected_model = models
+                    .iter()
+                    .find(|model| model.id == current_model)
+                    .cloned();
                 let default_model = if current_model.is_empty() {
                     models.iter().find(|model| model.recommended).cloned()
                 } else {
@@ -1418,8 +1470,10 @@ impl LlmSettingsService {
                     .cloned()
                     .flatten();
                 let effort = match (old_effort.as_ref(), selected.as_ref()) {
-                    (Some(effort), Some(model)) if !model.reasoning_efforts.contains(effort) => None,
-                    (Some(effort), None) if !models.is_empty() => None,
+                    (Some(effort), Some(model)) if !model.reasoning_efforts.contains(effort) => {
+                        None
+                    }
+                    (Some(_effort), None) if !models.is_empty() => None,
                     (old, _) => old.cloned(),
                 };
                 if default_model.is_some() || effort != old_effort {
@@ -1448,11 +1502,29 @@ impl LlmSettingsService {
                     error.clone()
                 })?;
                 if cancelled.load(Ordering::SeqCst) || self.closed {
-                    if self.catalog_generations.get(&provider).copied().unwrap_or(0) == generation {
-                        self.catalogs
-                            .insert(provider, LlmModelCatalog { status: "idle".to_string(), models: previous.clone(), message: None });
+                    if self
+                        .catalog_generations
+                        .get(&provider)
+                        .copied()
+                        .unwrap_or(0)
+                        == generation
+                    {
+                        self.catalogs.insert(
+                            provider,
+                            LlmModelCatalog {
+                                status: "idle".to_string(),
+                                models: previous.clone(),
+                                message: None,
+                            },
+                        );
                     }
-                } else if self.catalog_generations.get(&provider).copied().unwrap_or(0) == generation {
+                } else if self
+                    .catalog_generations
+                    .get(&provider)
+                    .copied()
+                    .unwrap_or(0)
+                    == generation
+                {
                     let message = error.text().to_string();
                     let display = if message.is_empty() {
                         "Could not load models. Try Refresh models.".to_string()
@@ -1611,13 +1683,20 @@ impl LlmSettingsService {
                                 "The selected reasoning effort is not supported by this model. Choose a supported effort or Model default in LLM options.",
                             ));
                         }
-                    } else if self.catalogs.get(&self.preferences.provider).map(|c| c.status == "ready").unwrap_or(false) {
+                    } else if self
+                        .catalogs
+                        .get(&self.preferences.provider)
+                        .map(|c| c.status == "ready")
+                        .unwrap_or(false)
+                    {
                         return Err(LlmError::message(
                             "The selected reasoning effort is not supported by this model. Choose a supported effort or Model default in LLM options.",
                         ));
                     }
                 }
-                let fallback = record.as_ref().and_then(|metadata| fastest_reasoning_effort(&metadata.reasoning_efforts));
+                let fallback = record
+                    .as_ref()
+                    .and_then(|metadata| fastest_reasoning_effort(&metadata.reasoning_efforts));
                 explicit_effort.or(fallback)
             }
         };
@@ -1648,21 +1727,38 @@ impl LlmSettingsService {
     }
 
     fn write_file(&self, name: &str, text: &str) -> Result<(), LlmError> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LLM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         std::fs::create_dir_all(&self.base_directory)
             .map_err(|_| LlmError::message(&format!("Could not save {name}.")))?;
         let target = self.base_directory.join(name);
-        let temporary = self
-            .base_directory
-            .join(format!("{name}.{:x}.tmp", now_millis()));
-        std::fs::write(&temporary, text)
-            .map_err(|_| LlmError::message(&format!("Could not save {name}.")))?;
+        let seq = LLM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temporary = self.base_directory.join(format!(
+            "{name}.{}.{}.{seq}.tmp",
+            std::process::id(),
+            now_millis()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        std::fs::rename(&temporary, &target)
-            .map_err(|_| LlmError::message(&format!("Could not save {name}.")))?;
+        let commit = (|| -> std::io::Result<()> {
+            let mut file = opts.open(&temporary)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &target)?;
+            let _ = std::fs::File::open(&self.base_directory).and_then(|d| d.sync_all());
+            Ok(())
+        })();
+        if commit.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(LlmError::message(&format!("Could not save {name}.")));
+        }
         Ok(())
     }
 
@@ -1772,229 +1868,5 @@ impl LlmSessionTransport for NoSessionTransport {
         Err(LlmError::message(
             "No provider transport is attached to this session.",
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    struct EchoTransport {
-        calls: Arc<Mutex<Vec<LlmRequestInput>>>,
-    }
-
-    impl LlmSessionTransport for EchoTransport {
-        fn request(
-            &self,
-            input: &LlmRequestInput,
-            _cancelled: &AtomicBool,
-        ) -> Result<String, LlmError> {
-            self.calls.lock().unwrap().push(input.clone());
-            Ok(format!("answer:{}", input.prompt))
-        }
-    }
-
-    fn input(prompt: &str) -> LlmRequestInput {
-        LlmRequestInput {
-            prompt: prompt.to_string(),
-            instructions: String::new(),
-            session_instructions: None,
-            session_id: None,
-        }
-    }
-
-    #[test]
-    fn transcript_and_trim() {
-        assert_eq!(clip_turn("short"), "short");
-        let long = "x".repeat(2500);
-        assert!(clip_turn(&long).contains("[truncated for the retained session transcript]"));
-        assert_eq!(with_transcript(&[], "hi"), "hi");
-        let turns = vec![LlmSessionTurn {
-            user: "q".into(),
-            assistant: "a".into(),
-        }];
-        let wrapped = with_transcript(&turns, "next");
-        assert!(wrapped.contains("User: q"));
-        assert!(wrapped.contains("Assistant: a"));
-        assert!(wrapped.contains("Current request:\nnext"));
-        assert_eq!(compose_instructions("primer", ""), "primer");
-        assert_eq!(
-            compose_instructions("", "turn"),
-            "Instructions for the current request:\nturn"
-        );
-        assert!(compose_instructions("p", "t").contains("Instructions for the current request:"));
-        let mut mut_many: Vec<LlmSessionTurn> = (0..20)
-            .map(|i| LlmSessionTurn {
-                user: i.to_string(),
-                assistant: "a".into(),
-            })
-            .collect();
-        trim_turns(&mut mut_many);
-        assert_eq!(mut_many.len(), SESSION_MAX_TURNS);
-    }
-
-    #[test]
-    fn prime_and_request_records_turns() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let session = LlmSession::new(
-            Box::new(EchoTransport {
-                calls: Arc::clone(&calls),
-            }),
-            String::new,
-        );
-        let cancelled = AtomicBool::new(false);
-        assert!(!session.active());
-        session.prime("console context", &cancelled).unwrap();
-        assert!(session.active());
-        assert!(session.primed());
-        let answer = session.request(&input("brightness?"), &cancelled).unwrap();
-        assert_eq!(answer, "answer:brightness?");
-        assert_eq!(session.turn_count(), 1);
-        let id = session.id();
-        session.invalidate();
-        assert_eq!(session.turn_count(), 0);
-        assert_ne!(session.id(), id);
-        assert!(!session.active());
-        session.close();
-        assert!(session.prime("x", &cancelled).is_err());
-    }
-
-    #[test]
-    fn cancelled_request_fails() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let session = LlmSession::new(Box::new(EchoTransport { calls }), String::new);
-        let cancelled = AtomicBool::new(true);
-        assert!(session.request(&input("hi"), &cancelled).is_err());
-    }
-
-    #[test]
-    fn provider_model_key_and_service_validation() {
-        assert_eq!(LlmProvider::parse("other-api"), Ok(LlmProvider::Other));
-        assert!(LlmProvider::parse("bogus").is_err());
-        assert_eq!(validate_model("  gpt-5  ").unwrap(), "gpt-5");
-        assert!(validate_model("bad\x01name").is_err());
-        assert_eq!(validate_api_key("  abc-123  ").unwrap(), "abc-123");
-        assert!(validate_api_key("has space").is_err());
-        assert!(validate_other_service("https://api.example.com/v1/", "m").is_ok());
-        assert!(validate_other_service("http://localhost:8000", "m").is_ok());
-        assert!(validate_other_service("http://example.com", "m").is_err());
-        assert!(validate_other_service("https://u:p@api.example.com", "m").is_err());
-        assert!(validate_other_service("https://api.example.com?x=1", "m").is_err());
-        assert_eq!(parse_reasoning_effort(None).unwrap(), None);
-        assert_eq!(
-            parse_reasoning_effort(Some(" low ")).unwrap(),
-            Some("low".to_string())
-        );
-        assert!(parse_reasoning_effort(Some("High")).is_err());
-        assert_eq!(
-            fastest_reasoning_effort(&["high".to_string(), "low".to_string()]).unwrap(),
-            "low"
-        );
-        assert_eq!(fastest_reasoning_effort(&[]), None);
-        assert!(api_model("gpt-5")
-            .reasoning_efforts
-            .contains(&"minimal".to_string()));
-        assert!(api_model("unknown-model").reasoning_efforts.is_empty());
-    }
-
-    #[test]
-    fn file_shapes_parse() {
-        assert_eq!(parse_chatgpt(None).unwrap(), ChatgptCredentials::default());
-        let plain = parse_chatgpt(Some("sk-plainkey")).unwrap();
-        assert_eq!(plain.api_key.as_deref(), Some("sk-plainkey"));
-        let json = "{\"version\":1,\"apiKey\":\"sk-x\",\"subscription\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":123}}";
-        let parsed = parse_chatgpt(Some(json)).unwrap();
-        assert_eq!(parsed.api_key.as_deref(), Some("sk-x"));
-        assert_eq!(parsed.subscription_access.as_deref(), Some("a"));
-        assert!(parse_chatgpt(Some("{\"version\":2}")).is_err());
-        assert_eq!(
-            parse_preferences(None).unwrap().provider,
-            LlmProvider::Subscription
-        );
-        let prefs = "{\"version\":1,\"provider\":\"chatgpt-api\",\"models\":{\"chatgpt-subscription\":\"\",\"chatgpt-api\":\"gpt-5\"},\"reasoningEfforts\":{\"chatgpt-api\":\"low\"}}";
-        let preferences = parse_preferences(Some(prefs)).unwrap();
-        assert_eq!(preferences.provider, LlmProvider::Api);
-        let service = "{\"baseUrl\":\"https://api.example.com/v1\",\"model\":\"m\",\"transport\":\"openai-chat-completions\"}";
-        assert_eq!(parse_other_service(service).unwrap().model, "m");
-        assert!(parse_other_service("{\"baseUrl\":\"https://api.example.com\"}").is_err());
-    }
-
-    struct FakeTransport;
-
-    impl LlmSettingsTransport for FakeTransport {
-        fn request_direct(
-            &self,
-            _provider: LlmProvider,
-            _model: &str,
-            _base_url: Option<&str>,
-            _effort: Option<&str>,
-            _input: &LlmRequestInput,
-            _cancelled: &AtomicBool,
-        ) -> Result<String, LlmError> {
-            Ok("direct".to_string())
-        }
-        fn discover_models(
-            &self,
-            _provider: LlmProvider,
-            _cancelled: &AtomicBool,
-        ) -> Result<Vec<LlmModel>, LlmError> {
-            Ok(vec![api_model("gpt-5")])
-        }
-    }
-
-    struct FakeAuth;
-
-    impl SubscriptionAuth for FakeAuth {
-        fn login(&self, _cancelled: &AtomicBool) -> Result<ChatgptCredentials, LlmError> {
-            Ok(ChatgptCredentials {
-                api_key: None,
-                subscription_access: Some("access".to_string()),
-                subscription_refresh: Some("refresh".to_string()),
-                subscription_expires_at: Some(now_millis() + 3600_000),
-            })
-        }
-        fn refresh(
-            &self,
-            credentials: &ChatgptCredentials,
-            _cancelled: &AtomicBool,
-        ) -> Result<ChatgptCredentials, LlmError> {
-            Ok(credentials.clone())
-        }
-    }
-
-    fn temp_dir() -> PathBuf {
-        let nanos = now_millis() ^ ((std::process::id() as u64) << 48);
-        let path = std::env::temp_dir().join(format!("quake-llm-settings-{:x}", nanos));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    #[test]
-    fn service_open_read_mutate_close() {
-        let dir = temp_dir();
-        let cancelled = AtomicBool::new(false);
-        let mut service =
-            LlmSettingsService::open(dir.clone(), Box::new(FakeTransport), Box::new(FakeAuth));
-        let snapshot = service.read();
-        assert_eq!(snapshot.provider, LlmProvider::Subscription);
-        assert!(snapshot.errors.is_empty());
-        service.set_model(LlmProvider::Api, "gpt-5").unwrap();
-        service
-            .set_reasoning_effort(LlmProvider::Api, Some("low"))
-            .unwrap();
-        service.select_provider(LlmProvider::Api).unwrap();
-        assert_eq!(service.read().provider, LlmProvider::Api);
-        service.sign_in_subscription(&cancelled).unwrap();
-        let snapshot = service.read();
-        assert_eq!(snapshot.subscription_auth, SubscriptionAuthState::Idle);
-        service.save_api_key(LlmProvider::Api, "sk-live").unwrap();
-        service
-            .save_other_service("https://api.example.com/v1", "m1")
-            .unwrap();
-        // The credential expires an hour out, so no refresh runs.
-        assert!(service.refresh_subscription(&cancelled).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

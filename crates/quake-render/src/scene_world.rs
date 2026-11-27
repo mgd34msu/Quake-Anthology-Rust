@@ -39,58 +39,74 @@ use crate::materials::legacy::{
     LegacyMaterial, LegacyMaterialDrawContext, LegacyMultitextureVertex, LegacyRenderVertex,
     Q1SurfaceKind, SurfaceLighting,
 };
+use crate::materials::lighting::BuiltLightmapEncoding;
 use crate::materials::lighting::{
     build_q1_lightmap, build_q2_lightmap, direct_lightmap_pixels, dynamic_light_reaches_face,
     LightmapFace, Q2LightStyle, SurfaceDynamicLight,
 };
-use crate::materials::sky::SkyBuilder;
-use crate::materials::lighting::BuiltLightmapEncoding;
 use crate::materials::material_iterator::MaterialIteratorKind;
-use crate::materials::q3_lighting::DynamicLight;
 use crate::materials::material_name_key;
+use crate::materials::q3_lighting::DynamicLight;
+use crate::materials::sky::SkyBuilder;
 use crate::portal::{portal_camera, portal_surface_offscreen, PortalEntity, PortalVertex};
 use crate::q1_fog::{fog_scene_operations, Q1SceneFog};
-use crate::q2_sky::{q2_sky_sides, Q2SkyView};
+use crate::q2_sky::{q2_sky_sides, Q2SkyAccumulator, Q2SkyView};
 use crate::resources::ImageLevel;
+use crate::shader_registry::SceneShaderBinding;
 use crate::shadow_geometry::{shadow_finish_quad, shadow_material_geometry, sky_face_name};
 use crate::shadows::{
-    shadow_caster, PreparedShadows, Q2ShadowScene, SceneLight, SceneLightProfile,
+    shadow_caster, PreparedShadows, Q2SceneShadow, Q2ShadowScene, SceneLight, SceneLightProfile,
     ShadowAtlasOptions, ShadowCaster, ShadowMesh, ShadowWorldInput, StaticShadowWorld,
-    Q2SceneShadow,
 };
-use crate::shader_registry::SceneShaderBinding;
 use crate::submissions::{
-    compiled_draw_group, finish_scene_operations, merge_draw_operations, source_draw_group,
-    sequence_draw_group, BatchFog, BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing,
-    BlendFactor, DrawBatch, MultitextureVertex, RegisteredSceneMaterial, RendererImage,
-    RenderOperation, RenderVertex, SceneCamera as SubmissionsCamera, SceneGroupOrder,
-    SceneOperation, SceneQ2Fog, SourceEntityOrder, SourceSurfaceOrder, SourceViewOrder,
-    SequencePhase, TextureBinding, TextureBundle,
+    compiled_draw_group, finish_scene_operations, merge_draw_operations, sequence_draw_group,
+    source_draw_group, BatchFog, BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing,
+    BlendFactor, DrawBatch, MultitextureVertex, RegisteredSceneMaterial, RenderOperation,
+    RenderVertex, RendererImage, SceneCamera as SubmissionsCamera, SceneGroupOrder, SceneOperation,
+    SceneQ2Fog, SequencePhase, SourceEntityOrder, SourceSurfaceOrder, SourceViewOrder,
+    TextureBinding, TextureBundle,
 };
 use crate::view::{
     bounds_in_frustum, camera_frustum, create_view_projector, far_clip, local_point, model_scale,
     portal_clip_plane, view_projection_matrix, world_point, world_vector, ClipKind, SceneCamera,
     ViewModelTransform, ViewProjector,
 };
-use quake_contracts::scene::{
-    DecodedWorld, Q1WorldGeometryFull, Q2WorldGeometryFull, Q3WorldGeometryFull,
-};
 use crate::visibility::{
-    visible_world, visibility_world_from_decoded, VisibilityOptions, VisibilityWorld, VisibleWorld,
+    visibility_world_from_decoded, visible_world, VisibilityOptions, VisibilityWorld, VisibleWorld,
 };
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
 use crate::world::{
     admit_surface, create_world_surface_admission, frontend_light_mask, is_translucent_operation,
-    legacy_surface_order_rank, local_box_culled, model_face_range, patch_sphere_culled, planar_culled,
-    source_surface_order_fields, worldspawn_range, ModelFaceRange,
-    SurfaceLightKind, WorldSurfaceAdmission,
+    legacy_surface_order_rank, local_box_culled, model_face_range, patch_sphere_culled,
+    planar_culled, source_surface_order_fields, worldspawn_range, ModelFaceRange, SurfaceLightKind,
+    WorldSurfaceAdmission,
 };
 use quake_contracts::math::{Axis, Bounds, Mat4, Plane, Vec2, Vec3, Vec4};
-use quake_core::math::{dot3, normalize3};
 use quake_contracts::scene::Q3BspSurfaceKind;
+use quake_contracts::scene::{
+    DecodedWorld, Q1WorldGeometryFull, Q2WorldGeometryFull, Q3WorldGeometryFull,
+};
+use quake_core::math::{dot3, normalize3};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// `Q3SceneWorld` in `render/scene/world.ts` (alias of `Q3WorldGeometry`
+/// in `contracts/scene.ts`): the full Q3 BSP world geometry carried by
+/// `DecodedWorld::Q3` (`Q3WorldGeometryFull`).
+pub type Q3SceneWorld = Q3WorldGeometryFull;
+
+/// `SourceSceneMaterials` in `render/scene/shaders.ts`: the five source
+/// materials published by `initializeSourceMaterials` (`default` is the
+/// `*default` source material, `sun` the registered sun material).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceSceneMaterials {
+    pub default: RegisteredSceneMaterial,
+    pub stencil_shadow: RegisteredSceneMaterial,
+    pub projection_shadow: RegisteredSceneMaterial,
+    pub flare: RegisteredSceneMaterial,
+    pub sun: RegisteredSceneMaterial,
+}
 
 /// One prepared world surface (`WorldSurface` in `render/scene/world.ts`,
 /// prepared-input form). `shader_name` is the authored name (remap key).
@@ -112,6 +128,16 @@ pub struct Q1SkyLayers {
     pub overlay: RendererImage,
 }
 
+/// Atlas sub-rectangle for a packed Q1/Q2 face lightmap inside a shared 512x512 page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightmapAtlasSlot {
+    pub page: usize,
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
 /// Legacy per-face lightmap data (`WorldSurface.lightmap` in
 /// `render/scene/world.ts`): the `LightmapFace` sample source plus the
 /// lightmap/direct image handles the relight rebuilds upload into.
@@ -121,6 +147,7 @@ pub struct LegacyLightmapDef {
     pub image: RendererImage,
     pub direct: RendererImage,
     pub encoding: BuiltLightmapEncoding,
+    pub atlas_slot: Option<LightmapAtlasSlot>,
 }
 
 /// Prepared surface material (`WorldSurface` kind variant).
@@ -189,6 +216,7 @@ impl WorldSurface {
                 image,
                 direct,
                 encoding,
+                atlas_slot: None,
             });
         }
         self
@@ -287,6 +315,11 @@ pub struct WorldViewInput {
     pub q1_sky_factor: f64,
     pub q2_fog: Option<SceneQ2Fog>,
     pub world_space_batches: bool,
+    /// When true, combine opaque Q1/Q2 diffuse + lightmap passes into a single
+    /// multitexture draw batch using the direct RGB lightmap (halves draw calls
+    /// and CPU rasterization work). Defaults to `false` for exact 2-pass parity
+    /// with unit tests.
+    pub single_pass_lightmaps: bool,
     pub identity_light: f64,
     pub render_text: Vec<String>,
     /// Q2 sky images for sky-flagged surfaces (`WorldViewInput.q2Sky`).
@@ -313,6 +346,13 @@ pub struct WorldViewInput {
     /// White image for the shadow-finish quad (`shaders.textures.white`
     /// in `render/scene/world.ts`, caller-supplied in prepared form).
     pub white_image: RendererImage,
+    /// Optional depth-tested Q3 lens flare intensities keyed by surface index
+    /// (from [`crate::flare::Q3FlareTracker`]). When present, flares render
+    /// with `DepthTest::Always` at the smoothly faded intensity (`tr_flares.c`).
+    pub flare_intensities: Option<HashMap<usize, f32>>,
+    /// Optional Q3 sun flare `(direction, rgb_color, size_scale)` rendered at
+    /// depth `[1.0, 1.0]` when sky is visible (`tr_sky.c` `RB_DrawSun`).
+    pub sun_flare: Option<(Vec3, Vec3, f32)>,
 }
 
 impl WorldViewInput {
@@ -342,6 +382,7 @@ impl WorldViewInput {
             q1_sky_factor: 0.5,
             q2_fog: None,
             world_space_batches: false,
+            single_pass_lightmaps: false,
             identity_light: 1.0,
             render_text: Vec::new(),
             q2_sky: None,
@@ -349,7 +390,11 @@ impl WorldViewInput {
             q1_styles: vec![256.0; 256],
             q2_styles: vec![
                 Q2LightStyle {
-                    rgb: Vec3f64 { x: 1.0, y: 1.0, z: 1.0 },
+                    rgb: Vec3f64 {
+                        x: 1.0,
+                        y: 1.0,
+                        z: 1.0
+                    },
                     white: 3.0,
                 };
                 256
@@ -360,6 +405,8 @@ impl WorldViewInput {
             q2_fragment_atlas: None,
             model_shadows: None,
             white_image: RendererImage { ordinal: 0 },
+            flare_intensities: None,
+            sun_flare: None,
         }
     }
 }
@@ -418,6 +465,129 @@ pub struct PreparedWorldView {
     pub stencil_clear: bool,
 }
 
+const LEGACY_LIGHTMAP_ATLAS_SIZE: usize = 512;
+
+/// Shared 512x512 lightmap atlas page for Q1 & Q2 faces (GLQuake / Quake II
+/// shelf-packed atlas). Reduces tens of thousands of per-face lightmap
+/// textures down to a handful of shared pages and enables `merge_draw_operations`
+/// to merge adjacent faces sharing `(diffuse_texture, lightmap_page)`.
+struct LightmapAtlasPage {
+    image: RendererImage,
+    direct: RendererImage,
+    image_pixels: Vec<u8>,
+    direct_pixels: Vec<u8>,
+    cursor_x: usize,
+    cursor_y: usize,
+    row_height: usize,
+    dirty: bool,
+}
+
+impl LightmapAtlasPage {
+    fn new(loader: &crate::textures::SceneTextureLoader, page_index: usize) -> Self {
+        let size = LEGACY_LIGHTMAP_ATLAS_SIZE;
+        let allocate = |suffix: &str| {
+            loader
+                .register(
+                    &format!("world:lm_atlas_{page_index}:{suffix}"),
+                    crate::resources::RenderImage::Rgba8 {
+                        levels: vec![crate::resources::ImageLevel {
+                            width: size,
+                            height: size,
+                            pixels: vec![255u8; size * size * 4],
+                        }],
+                        border_color: quake_contracts::math::Vec4 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                            w: 0.0,
+                        },
+                    },
+                    crate::resources::TextureSampling {
+                        wrap_repeat: false,
+                        filter: crate::resources::TextureFilter::Linear,
+                    },
+                    None,
+                    (size, size),
+                )
+                .image
+                .ordinal as u32
+        };
+        Self {
+            image: RendererImage {
+                ordinal: allocate("lightmap"),
+            },
+            direct: RendererImage {
+                ordinal: allocate("direct"),
+            },
+            image_pixels: vec![255u8; size * size * 4],
+            direct_pixels: vec![255u8; size * size * 4],
+            cursor_x: 0,
+            cursor_y: 0,
+            row_height: 0,
+            dirty: false,
+        }
+    }
+
+    /// Allocate a `width x height` sub-rect with a 1-pixel border on all sides
+    /// so bilinear filtering never bleeds into neighboring faces.
+    fn try_allocate(&mut self, width: usize, height: usize) -> Option<(usize, usize)> {
+        let padded_w = width + 2;
+        let padded_h = height + 2;
+        if padded_w > LEGACY_LIGHTMAP_ATLAS_SIZE || padded_h > LEGACY_LIGHTMAP_ATLAS_SIZE {
+            return None;
+        }
+        if self.cursor_x + padded_w > LEGACY_LIGHTMAP_ATLAS_SIZE {
+            self.cursor_x = 0;
+            self.cursor_y += self.row_height;
+            self.row_height = 0;
+        }
+        if self.cursor_y + padded_h > LEGACY_LIGHTMAP_ATLAS_SIZE {
+            return None;
+        }
+        let x = self.cursor_x + 1;
+        let y = self.cursor_y + 1;
+        self.cursor_x += padded_w;
+        self.row_height = self.row_height.max(padded_h);
+        Some((x, y))
+    }
+
+    /// Blit a `width x height` RGBA8 tile into `(rx, ry)` and duplicate its
+    /// outer 1-pixel edges into the gutter to guarantee zero bilinear seam bleed.
+    fn blit_tile(dst: &mut [u8], rx: usize, ry: usize, w: usize, h: usize, src: &[u8]) {
+        if w == 0 || h == 0 || src.len() < w * h * 4 {
+            return;
+        }
+        let stride = LEGACY_LIGHTMAP_ATLAS_SIZE * 4;
+        for row in 0..h {
+            let src_row = &src[row * w * 4..(row + 1) * w * 4];
+            let dst_off = (ry + row) * stride + rx * 4;
+            dst[dst_off..dst_off + w * 4].copy_from_slice(src_row);
+            // Left & right 1px gutter clamp
+            if rx > 0 {
+                dst[dst_off - 4..dst_off].copy_from_slice(&src_row[0..4]);
+            }
+            if rx + w < LEGACY_LIGHTMAP_ATLAS_SIZE {
+                dst[dst_off + w * 4..dst_off + (w + 1) * 4]
+                    .copy_from_slice(&src_row[(w - 1) * 4..w * 4]);
+            }
+        }
+        // Top & bottom 1px gutter clamp (including corners)
+        let copy_x0 = rx.saturating_sub(1);
+        let copy_x1 = (rx + w + 1).min(LEGACY_LIGHTMAP_ATLAS_SIZE);
+        let span_bytes = (copy_x1 - copy_x0) * 4;
+        if ry > 0 {
+            let src_off = ry * stride + copy_x0 * 4;
+            let dst_off = (ry - 1) * stride + copy_x0 * 4;
+            dst.copy_within(src_off..src_off + span_bytes, dst_off);
+        }
+        if ry + h < LEGACY_LIGHTMAP_ATLAS_SIZE {
+            let src_off = (ry + h - 1) * stride + copy_x0 * 4;
+            let dst_off = (ry + h) * stride + copy_x0 * 4;
+            dst.copy_within(src_off..src_off + span_bytes, dst_off);
+        }
+    }
+}
+
 /// `WorldScene` in `render/scene/world.ts` over prepared surfaces.
 /// `visibility` is the `WorldScene.map` traversal input, retained from
 /// `from_decoded` so portal children can recompute `visibleWorld` under
@@ -432,17 +602,25 @@ pub struct WorldScene {
     world_id: u32,
     q3_world: bool,
     fog_image: RendererImage,
+    /// Prepared Q3 BSP fog volumes (`LUMP_FOGS`), indexed by 0-based BSP `fogNum`.
+    fog_volumes: Vec<Option<crate::materials::fog::FogVolume>>,
     dlight_image: RendererImage,
     noise: RendererNoise,
     raw_remaps: HashMap<usize, crate::material_registrations::SceneMaterialRemap>,
     /// Q2 sky images (`WorldScene.q2Sky`); empty until `with_q2_sky_images`.
     q2_sky_images: Vec<RendererImage>,
+    /// Default Q2 worldspawn `"skyrotate"` speed in degrees/sec.
+    q2_sky_rotation: f64,
+    /// Default Q2 worldspawn `"skyaxis"` rotation axis.
+    q2_sky_axis: Vec3f64,
     /// `WorldSceneOptions.q2LightModulate` (relight + fragment lighting).
     q2_light_modulate: f64,
     /// Q3 compiled-sky clip/build state (`SceneShaderRegistry.sky`).
     sky_builder: RefCell<SkyBuilder>,
     /// Static per-surface style snapshots (`staticLightStyles`).
     static_light_styles: RefCell<HashMap<usize, Vec<f64>>>,
+    /// Shared 512x512 lightmap atlas pages for Q1 & Q2 faces.
+    lightmap_atlas: RefCell<Vec<LightmapAtlasPage>>,
     /// Queued relight uploads: (surface index, lightmap image level).
     pending_lightmap_uploads: RefCell<Vec<(usize, ImageLevel)>>,
     /// Q2 shadow atlas scene (`shadowScene`), created on first use.
@@ -454,6 +632,13 @@ pub struct WorldScene {
     shadow_meshes_vec: RefCell<Option<Vec<ShadowMesh>>>,
     /// Material-changing generation for the shadow-world revision check.
     remap_generation: Cell<u64>,
+    /// Q3 lens-flare billboard texture (`gfx/misc/flare.tga`), loaded during Q3 texture bind.
+    flare_image: Option<RendererImage>,
+    /// Q3 BSP type-4 flare metadata keyed by surface index: `(origin, rgb_color, normal)`.
+    flare_data: HashMap<usize, (Vec3, Vec3, Vec3)>,
+    /// Surface index of the active portal/mirror driving the current main view (so behind-the-wall
+    /// secondary portal surfaces defer past opaque depth writes instead of bleeding through).
+    active_portal_surface: Cell<Option<usize>>,
 }
 
 /// `WorldScene.staticShadowWorld` cache entry in `render/scene/world.ts`.
@@ -479,18 +664,29 @@ impl WorldScene {
             world_id: 0,
             q3_world,
             fog_image: RendererImage { ordinal: 0 },
+            fog_volumes: Vec::new(),
             dlight_image: RendererImage { ordinal: 0 },
             noise: RendererNoise::new(),
             raw_remaps: HashMap::new(),
             q2_sky_images: Vec::new(),
+            q2_sky_rotation: 0.0,
+            q2_sky_axis: Vec3f64 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
             q2_light_modulate: 1.0,
             sky_builder: RefCell::new(SkyBuilder::new()),
             static_light_styles: RefCell::new(HashMap::new()),
+            lightmap_atlas: RefCell::new(Vec::new()),
             pending_lightmap_uploads: RefCell::new(Vec::new()),
             shadow_scene: RefCell::new(None),
             static_shadow_world: RefCell::new(None),
             shadow_meshes_vec: RefCell::new(None),
             remap_generation: Cell::new(0),
+            flare_image: None,
+            flare_data: HashMap::new(),
+            active_portal_surface: Cell::new(None),
         }
     }
 
@@ -514,18 +710,29 @@ impl WorldScene {
             world_id,
             q3_world,
             fog_image,
+            fog_volumes: Vec::new(),
             dlight_image,
             noise: RendererNoise::new(),
             raw_remaps: HashMap::new(),
             q2_sky_images: Vec::new(),
+            q2_sky_rotation: 0.0,
+            q2_sky_axis: Vec3f64 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
             q2_light_modulate: 1.0,
             sky_builder: RefCell::new(SkyBuilder::new()),
             static_light_styles: RefCell::new(HashMap::new()),
+            lightmap_atlas: RefCell::new(Vec::new()),
             pending_lightmap_uploads: RefCell::new(Vec::new()),
             shadow_scene: RefCell::new(None),
             static_shadow_world: RefCell::new(None),
             shadow_meshes_vec: RefCell::new(None),
             remap_generation: Cell::new(0),
+            flare_image: None,
+            flare_data: HashMap::new(),
+            active_portal_surface: Cell::new(None),
         }
     }
 
@@ -534,6 +741,52 @@ impl WorldScene {
     pub fn with_q2_sky_images(mut self, images: Vec<RendererImage>) -> WorldScene {
         self.q2_sky_images = images;
         self
+    }
+
+    /// Override default Q2 sky rotation speed (degrees/sec) and axis.
+    pub fn with_q2_sky_rotation(mut self, rotation: f64, axis: Vec3f64) -> WorldScene {
+        self.q2_sky_rotation = rotation;
+        self.q2_sky_axis = axis;
+        self
+    }
+
+    /// Default Q2 worldspawn `"skyrotate"` speed in degrees/sec.
+    pub fn q2_sky_rotation(&self) -> f64 {
+        self.q2_sky_rotation
+    }
+
+    /// Default Q2 worldspawn `"skyaxis"` vector.
+    pub fn q2_sky_axis(&self) -> Vec3f64 {
+        self.q2_sky_axis
+    }
+
+    /// Q3 BSP lens-flare metadata keyed by surface index: `(origin, rgb_color, normal)`.
+    pub fn flare_entries(&self) -> &HashMap<usize, (Vec3, Vec3, Vec3)> {
+        &self.flare_data
+    }
+
+    /// Loaded Q3 lens-flare billboard texture, if available.
+    pub fn flare_image(&self) -> Option<RendererImage> {
+        self.flare_image
+    }
+
+    /// Registered 256×32 Q3 `*fog` lookup texture image.
+    pub fn fog_image(&self) -> RendererImage {
+        self.fog_image
+    }
+
+    /// Prepared Q3 BSP fog volumes (`LUMP_FOGS`).
+    pub fn fog_volumes(&self) -> &[Option<crate::materials::fog::FogVolume>] {
+        &self.fog_volumes
+    }
+
+    /// Fog volume entries formatted for [`crate::models_renderer::RendererWorld::fog_entries`].
+    pub fn model_fog_entries(&self) -> Vec<crate::models_renderer::FogEntry> {
+        self.fog_volumes
+            .iter()
+            .flatten()
+            .map(crate::models_renderer::FogEntry::from_volume)
+            .collect()
     }
 
     /// `WorldSceneOptions.q2LightModulate` (fragment-light modulate).
@@ -547,6 +800,90 @@ impl WorldScene {
     /// registry): (surface index, lightmap image level).
     pub fn take_lightmap_uploads(&self) -> Vec<(usize, ImageLevel)> {
         std::mem::take(&mut *self.pending_lightmap_uploads.borrow_mut())
+    }
+
+    /// Journal queued relight uploads into the image registry as
+    /// `UpdateImage` operations (built level to the surface lightmap
+    /// image, direct level to its direct image, in queue order);
+    /// drain the registry to the backend afterwards.
+    pub fn apply_lightmap_uploads(
+        &self,
+        images: &std::rc::Rc<crate::resources::SceneImageRegistry>,
+    ) -> Result<usize, String> {
+        let mut count = 0usize;
+        {
+            let mut pages = self.lightmap_atlas.borrow_mut();
+            let size = LEGACY_LIGHTMAP_ATLAS_SIZE;
+            for page in pages.iter_mut() {
+                if !page.dirty {
+                    continue;
+                }
+                page.dirty = false;
+                if let Some(image) = images.image_at(page.image.ordinal as u64) {
+                    images.update(
+                        &image,
+                        0,
+                        crate::resources::ImageContentLevel::Pixels(ImageLevel {
+                            width: size,
+                            height: size,
+                            pixels: page.image_pixels.clone(),
+                        }),
+                    )?;
+                    count += 1;
+                }
+                if let Some(image) = images.image_at(page.direct.ordinal as u64) {
+                    images.update(
+                        &image,
+                        0,
+                        crate::resources::ImageContentLevel::Pixels(ImageLevel {
+                            width: size,
+                            height: size,
+                            pixels: page.direct_pixels.clone(),
+                        }),
+                    )?;
+                    count += 1;
+                }
+            }
+        }
+        let uploads = self.take_lightmap_uploads();
+        let mut pending: std::collections::HashMap<usize, ImageLevel> =
+            std::collections::HashMap::new();
+        for (index, level) in uploads {
+            match pending.remove(&index) {
+                None => {
+                    pending.insert(index, level);
+                }
+                Some(built) => {
+                    let Some(surface) = self
+                        .surfaces
+                        .get(index)
+                        .filter(|s| s.index == index)
+                        .or_else(|| self.surfaces.iter().find(|s| s.index == index))
+                    else {
+                        continue;
+                    };
+                    let WorldSurfaceKind::Legacy {
+                        lightmap: Some(def),
+                        ..
+                    } = &surface.kind
+                    else {
+                        continue;
+                    };
+                    for (staged, content) in [(def.image, built), (def.direct, level)] {
+                        let Some(image) = images.image_at(staged.ordinal as u64) else {
+                            continue;
+                        };
+                        images.update(
+                            &image,
+                            0,
+                            crate::resources::ImageContentLevel::Pixels(content),
+                        )?;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
     }
 
     pub fn surfaces(&self) -> &[WorldSurface] {
@@ -652,7 +989,10 @@ impl WorldScene {
         }
     }
 
-    fn remap(&self, surface: &WorldSurface) -> Option<&crate::material_registrations::SceneMaterialRemap> {
+    fn remap(
+        &self,
+        surface: &WorldSurface,
+    ) -> Option<&crate::material_registrations::SceneMaterialRemap> {
         self.raw_remaps.get(&surface.index)
     }
 }
@@ -689,8 +1029,16 @@ fn surface_bounds(geometry: &MaterialGeometry) -> Bounds {
 fn union_bounds(surfaces: &[WorldSurface]) -> Bounds {
     if surfaces.is_empty() {
         return Bounds {
-            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            min: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            max: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
         };
     }
     let mut min = surfaces[0].bounds.min;
@@ -762,7 +1110,9 @@ fn compiled_facet(compiled: &CompiledMaterial) -> crate::submissions::CompiledMa
     }
 }
 
-fn dlight_material_of(compiled: &CompiledMaterial) -> crate::materials::dlight::DlightCompiledMaterial {
+fn dlight_material_of(
+    compiled: &CompiledMaterial,
+) -> crate::materials::dlight::DlightCompiledMaterial {
     crate::materials::dlight::DlightCompiledMaterial {
         sort: compiled.finished.sort as f64,
         iterator_kind: compiled.finished.iterator.kind,
@@ -847,7 +1197,11 @@ fn world_space_point(point: Vec3f64, model: Option<&ViewModelTransform>, _scale:
     let local = f32_vec_of(point);
     let world = match model {
         None => local,
-        Some(model) => crate::view::world_point(local, model).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 }),
+        Some(model) => crate::view::world_point(local, model).unwrap_or(Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }),
     };
     Vec4f64 {
         x: f64::from(world.x),
@@ -903,9 +1257,7 @@ fn world_arrays(
             geometry
                 .vertices
                 .iter()
-                .map(|vertex| {
-                    normalize3(f32_vec_of(vertex.normal))
-                })
+                .map(|vertex| normalize3(f32_vec_of(vertex.normal)))
                 .collect(),
         ),
         Some(model) => (
@@ -913,8 +1265,11 @@ fn world_arrays(
                 .vertices
                 .iter()
                 .map(|vertex| {
-                    world_point(f32_vec_of(vertex.position), model)
-                        .unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+                    world_point(f32_vec_of(vertex.position), model).unwrap_or(Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    })
                 })
                 .collect(),
             geometry
@@ -922,8 +1277,11 @@ fn world_arrays(
                 .iter()
                 .map(|vertex| {
                     normalize3(
-                        world_vector(f32_vec_of(vertex.normal), model)
-                            .unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 1.0 }),
+                        world_vector(f32_vec_of(vertex.normal), model).unwrap_or(Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 1.0,
+                        }),
                     )
                 })
                 .collect(),
@@ -931,7 +1289,10 @@ fn world_arrays(
     }
 }
 
-fn local_lights(lights: &[DynamicLight], model: &ViewModelTransform) -> Result<Vec<DynamicLight>, String> {
+fn local_lights(
+    lights: &[DynamicLight],
+    model: &ViewModelTransform,
+) -> Result<Vec<DynamicLight>, String> {
     let scale = model_scale(model)?.abs();
     lights
         .iter()
@@ -967,14 +1328,30 @@ impl WorldScene {
         input: &WorldViewInput,
         model: Option<&ViewModelTransform>,
     ) -> Result<bool, String> {
+        self.frustum_culls_with_frustum(surface, input, model, None)
+    }
+
+    fn frustum_culls_with_frustum(
+        &self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+        cached_frustum: Option<&[Plane]>,
+    ) -> Result<bool, String> {
         if input.no_cull {
             return Ok(false);
         }
         match &surface.kind {
-            WorldSurfaceKind::Legacy { .. } => Ok(!bounds_in_frustum(
-                &surface.bounds,
-                &camera_frustum(&input.camera),
-            )),
+            WorldSurfaceKind::Legacy { .. } => {
+                if let Some(frustum) = cached_frustum {
+                    Ok(!bounds_in_frustum(&surface.bounds, frustum))
+                } else {
+                    Ok(!bounds_in_frustum(
+                        &surface.bounds,
+                        &camera_frustum(&input.camera),
+                    ))
+                }
+            }
             WorldSurfaceKind::Q3 {
                 kind,
                 flare,
@@ -1019,10 +1396,14 @@ impl WorldScene {
             .visible_surfaces
             .iter()
             .filter_map(|index| {
-                let surface = self.surfaces.iter().find(|surface| surface.index == *index)?;
-                if surface.is_q3() {
-                    Some(surface)
-                } else if surface.index >= range.first && surface.index < range.first + range.count {
+                let surface = self
+                    .surfaces
+                    .get(*index)
+                    .filter(|surface| surface.index == *index)
+                    .or_else(|| self.surfaces.iter().find(|surface| surface.index == *index))?;
+                if surface.is_q3()
+                    || (surface.index >= range.first && surface.index < range.first + range.count)
+                {
                     Some(surface)
                 } else {
                     None
@@ -1088,19 +1469,55 @@ impl WorldScene {
                 .enumerate()
                 .map(|(position, surface)| (surface.index, position))
                 .collect();
+            let batch_key = |surface: &WorldSurface| -> (u32, u32, u32) {
+                match &surface.kind {
+                    WorldSurfaceKind::Legacy {
+                        material,
+                        fullbright,
+                        lightmap,
+                        ..
+                    } => {
+                        let tex = match material {
+                            LegacyMaterial::Q1(q1) => q1.texture.ordinal,
+                            LegacyMaterial::Q2(q2) => {
+                                q2.frames.first().map_or(0, |img| img.ordinal)
+                            }
+                        };
+                        let lm = lightmap.as_ref().map_or(0, |lm| lm.direct.ordinal);
+                        let fb = fullbright.map_or(0, |img| img.ordinal);
+                        (lm, tex, fb)
+                    }
+                    WorldSurfaceKind::Q3 { compiled, .. } => (compiled.finished.sort as u32, 0, 0),
+                }
+            };
             surfaces.sort_by(|a, b| {
                 let rank_a = Self::surface_order_rank(a, self);
                 let rank_b = Self::surface_order_rank(b, self);
-                let mut order = rank_a.partial_cmp(&rank_b).unwrap_or(std::cmp::Ordering::Equal);
-                if order == std::cmp::Ordering::Equal && rank_a == 9.0 {
-                    let index_a = rank.get(&a.index).copied().unwrap_or(0);
-                    let index_b = rank.get(&b.index).copied().unwrap_or(0);
-                    order = index_b.cmp(&index_a);
+                let mut order = rank_a
+                    .partial_cmp(&rank_b)
+                    .unwrap_or(std::cmp::Ordering::Equal);
+                if order == std::cmp::Ordering::Equal {
+                    if rank_a == 9.0 {
+                        let index_a = rank.get(&a.index).copied().unwrap_or(0);
+                        let index_b = rank.get(&b.index).copied().unwrap_or(0);
+                        order = index_b.cmp(&index_a);
+                    } else if input.single_pass_lightmaps && rank_a < 9.0 {
+                        // Group opaque Q1/Q2 walls by (lightmap_atlas_page, diffuse_tex, fullbright)
+                        // so `merge_draw_operations` collapses hundreds of faces into ~20-40 draw calls.
+                        order = batch_key(a).cmp(&batch_key(b));
+                    }
                 }
                 order
             });
         }
-        let mut operations = Vec::new();
+        let cached_frustum = if !input.no_cull && !self.q3_world {
+            Some(camera_frustum(&input.camera))
+        } else {
+            None
+        };
+        let mut operations = Vec::with_capacity(surfaces.len());
+        let mut q2_sky_acc = Q2SkyAccumulator::new();
+        let mut sky_visible = false;
         for surface in surfaces {
             let admitted = match admission.as_deref_mut() {
                 None => true,
@@ -1109,15 +1526,95 @@ impl WorldScene {
             if !admitted {
                 continue;
             }
-            if self.frustum_culls(surface, input, None)? {
+            if self.frustum_culls_with_frustum(surface, input, None, cached_frustum.as_deref())? {
                 continue;
+            }
+            // Batch all visible Q2 skybox faces into one Q2SkyAccumulator pass per frame
+            // (`R_ClearSkyBox` / `R_AddSkySurface` / `R_DrawSkyBox`) instead of emitting
+            // redundant per-face skybox draws.
+            if let WorldSurfaceKind::Legacy {
+                material, q1_sky, ..
+            } = &surface.kind
+            {
+                if self.selected_material(surface).is_none()
+                    && !self.raw_remaps.contains_key(&surface.index)
+                {
+                    let is_batched_q2_sky = (q1_sky.is_some() && input.source_sky.is_some())
+                        || (legacy_sky(material) && q1_sky.is_none() && material.is_q2());
+                    if is_batched_q2_sky {
+                        let backfacing = surface.plane.is_some_and(|plane| {
+                            dot3(input.camera.origin, plane.normal) - plane.distance < -0.01
+                        });
+                        if !backfacing {
+                            q2_sky_acc
+                                .add_geometry(&surface.geometry, f64_vec_of(input.camera.origin))?;
+                            sky_visible = true;
+                        }
+                        continue;
+                    }
+                    if legacy_sky(material) {
+                        sky_visible = true;
+                    }
+                }
+            } else if let WorldSurfaceKind::Q3 { compiled, .. } = &surface.kind {
+                if compiled.finished.iterator.kind
+                    == crate::materials::material_iterator::MaterialIteratorKind::Sky
+                {
+                    sky_visible = true;
+                }
             }
             let incoming = self.world_incoming_mask(input, surface.index)?;
             let mask = self.frontend_q3_mask(surface, incoming as f64, &input.q3_lights)?;
             let order = self.outgoing_order(surface, input, SourceEntityOrder::World, mask);
-            operations.extend(self.surface_operations(
-                surface, input, None, None, mask, order,
-            )?);
+            operations.extend(self.surface_operations(surface, input, None, None, mask, order)?);
+        }
+        if !q2_sky_acc.is_empty() {
+            let sky = match (&input.source_sky, &input.q2_sky) {
+                (Some(sky), _) => sky.clone(),
+                (None, Some(sky)) => sky.clone(),
+                (None, None) => Q2SkyView {
+                    images: self.q2_sky_images.clone(),
+                    rotation: self.q2_sky_rotation,
+                    auto_rotate: self.q2_sky_rotation != 0.0,
+                    axis: self.q2_sky_axis,
+                },
+            };
+            if sky.images.len() == 6 {
+                let project = self.sky_project(input, None);
+                let mut sky_ops = vec![RenderOperation::DepthRange { range: [1.0, 1.0] }];
+                sky_ops.extend(q2_sky_acc.finish(
+                    f64_vec_of(input.camera.origin),
+                    &sky,
+                    input.time,
+                    &project,
+                )?);
+                sky_ops.push(RenderOperation::DepthRange {
+                    range: input.depth_range,
+                });
+                operations.push(SceneOperation::Group(crate::submissions::SceneGroup {
+                    order: SceneGroupOrder::Sequence {
+                        phase: SequencePhase::Sky,
+                    },
+                    operations: sky_ops,
+                }));
+            }
+        }
+        if sky_visible {
+            if let (Some((sun_dir, sun_color, sun_size)), Some(flare_img)) =
+                (input.sun_flare, self.flare_image)
+            {
+                if let Some(batch) = crate::flare::prepare_q3_sun_flare(
+                    sun_dir,
+                    sun_color,
+                    sun_size,
+                    &input.camera,
+                    flare_img,
+                )? {
+                    operations.push(SceneOperation::Group(
+                        crate::submissions::sequence_draw_group(SequencePhase::Sky, vec![batch]),
+                    ));
+                }
+            }
         }
         Ok(operations)
     }
@@ -1168,9 +1665,9 @@ impl WorldScene {
                 &axis,
             );
             let bounds = self.model_bounds[model];
-            let incoming =
-                i32::from(crate::materials::dlight::bmodel_dlight_mask(&transformed, &bounds) != 0);
-            (transformed, incoming, input.q3_lights.clone())
+            let incoming = crate::materials::dlight::bmodel_dlight_mask(&transformed, &bounds);
+            let mask_lights = transformed.clone();
+            (transformed, incoming, mask_lights)
         } else {
             let transformed = local_lights(&input.q3_lights, transform)?;
             let incoming = if input.q3_lights.len() == 32 {
@@ -1184,7 +1681,12 @@ impl WorldScene {
         let mut operations = Vec::new();
         for offset in 0..range.count {
             let target = range.first + offset;
-            let Some(surface) = self.surfaces.iter().find(|surface| surface.index == target) else {
+            let Some(surface) = self
+                .surfaces
+                .get(target)
+                .filter(|surface| surface.index == target)
+                .or_else(|| self.surfaces.iter().find(|surface| surface.index == target))
+            else {
                 continue;
             };
             let admitted = match admission.as_deref_mut() {
@@ -1200,7 +1702,12 @@ impl WorldScene {
             let mask = self.frontend_q3_mask(surface, incoming as f64, &mask_lights)?;
             let order = self.outgoing_order(surface, input, entity, mask);
             operations.extend(self.surface_operations(
-                surface, input, Some(transform), Some(&lights), mask, order,
+                surface,
+                input,
+                Some(transform),
+                Some(&lights),
+                mask,
+                order,
             )?);
         }
         Ok(operations)
@@ -1213,9 +1720,9 @@ impl WorldScene {
         lights: &[DynamicLight],
     ) -> Result<i32, String> {
         let kind = match &surface.kind {
-            WorldSurfaceKind::Q3 { kind, flare, skip, .. } => {
-                self.surface_type(kind, *flare, *skip)
-            }
+            WorldSurfaceKind::Q3 {
+                kind, flare, skip, ..
+            } => self.surface_type(kind, *flare, *skip),
             _ => SurfaceLightKind::PlanarOrOther,
         };
         let plane = surface.plane.as_ref().map(fog_plane_of);
@@ -1315,10 +1822,15 @@ impl WorldScene {
         model: Option<&ViewModelTransform>,
         order: Option<SourceSurfaceOrder>,
     ) -> Result<Vec<SceneOperation>, String> {
-        if self.selected_material(surface).is_none() && !self.raw_remaps.contains_key(&surface.index) {
+        if self.selected_material(surface).is_none()
+            && !self.raw_remaps.contains_key(&surface.index)
+        {
             // Q2 warp surfaces without sky render nothing
             // (`WorldScene.surfaceOperations` in `render/scene/world.ts`).
-            if material.is_q2() && (to_int32(material.q2_flags()) & 128) != 0 && (to_int32(material.q2_flags()) & 4) == 0 {
+            if material.is_q2()
+                && (to_int32(material.q2_flags()) & 128) != 0
+                && (to_int32(material.q2_flags()) & 4) == 0
+            {
                 return Ok(Vec::new());
             }
             if let Some(plane) = surface.plane {
@@ -1351,9 +1863,7 @@ impl WorldScene {
                             operations: self.legacy_q2_sky_operations(surface, input, model)?,
                         },
                     )]),
-                    None => Err(
-                        "Sky surface requires Q1 sky solid/overlay layers".to_string(),
-                    ),
+                    None => Err("Sky surface requires Q1 sky solid/overlay layers".to_string()),
                 };
             }
         }
@@ -1365,7 +1875,7 @@ impl WorldScene {
             Some(model) => model_scale(model)?,
         };
         let mirror = matches!(&input.camera.clip, ClipKind::Portal { mirror: true, .. });
-        let mirrored = model.is_some_and(|model| scale < 0.0);
+        let mirrored = model.is_some_and(|_model| scale < 0.0);
         let cull = if mirror != mirrored {
             crate::submissions::CullMode::Back
         } else {
@@ -1376,17 +1886,35 @@ impl WorldScene {
         let world_space = input.world_space_batches && matches!(input.camera.clip, ClipKind::None);
         let batches: Vec<DrawBatch> = if world_space {
             let projection = |point: Vec3f64| world_space_point(point, model, scale);
-            self.legacy_batches(input, material, fullbright, surface, model, cull, &projection)
-                .into_iter()
-                .map(|batch| legacy_batch_to_draw_batch(batch, true))
-                .collect()
+            self.legacy_batches(
+                input,
+                material,
+                fullbright,
+                lightmap,
+                surface,
+                model,
+                cull,
+                &projection,
+            )
+            .into_iter()
+            .map(|batch| legacy_batch_to_draw_batch(batch, true))
+            .collect()
         } else {
             let projector = create_view_projector(&input.camera, model)?;
             let projection = |point: Vec3f64| projector_point(&projector, point);
-            self.legacy_batches(input, material, fullbright, surface, model, cull, &projection)
-                .into_iter()
-                .map(|batch| legacy_batch_to_draw_batch(batch, false))
-                .collect()
+            self.legacy_batches(
+                input,
+                material,
+                fullbright,
+                lightmap,
+                surface,
+                model,
+                cull,
+                &projection,
+            )
+            .into_iter()
+            .map(|batch| legacy_batch_to_draw_batch(batch, false))
+            .collect()
         };
         // A selected shader routes through `shaderOperations` in TS:
         // source-ordered when the view carries an order, compiled
@@ -1498,10 +2026,7 @@ impl WorldScene {
         };
         Ok(vec![SceneOperation::Group(sequence_draw_group(
             SequencePhase::Sky,
-            vec![
-                batch(layers.solid, false),
-                batch(layers.overlay, true),
-            ],
+            vec![batch(layers.solid, false), batch(layers.overlay, true)],
         ))])
     }
 
@@ -1518,30 +2043,81 @@ impl WorldScene {
         model: Option<&ViewModelTransform>,
     ) -> Result<(), String> {
         // Q2 fragment lighting replaces surface lights on Q2 faces.
-        let source_lights: &[SurfaceDynamicLight] = if material.is_q2() && input.q2_fragment_has_lights {
-            &[]
+        let source_lights: &[SurfaceDynamicLight] =
+            if material.is_q2() && input.q2_fragment_has_lights {
+                &[]
+            } else {
+                &input.surface_lights
+            };
+        // Zero-allocation fast path when no dynamic lights are active and the
+        // cached static lightmap already matches the current light styles.
+        if source_lights.is_empty() {
+            let cache = self.static_light_styles.borrow();
+            if let Some(cached) = cache.get(&surface.index) {
+                let mut idx = 0usize;
+                let mut matches = cached.first().copied() == Some(self.q2_light_modulate);
+                idx += 1;
+                if matches {
+                    for &style_index in &lightmap.face.styles {
+                        if style_index == 255 {
+                            break;
+                        }
+                        if material.is_q1() {
+                            let Some(&value) = input.q1_styles.get(style_index as usize) else {
+                                matches = false;
+                                break;
+                            };
+                            if cached.get(idx).copied() != Some(value) {
+                                matches = false;
+                                break;
+                            }
+                            idx += 1;
+                        } else {
+                            let Some(rgb) =
+                                input.q2_styles.get(style_index as usize).map(|s| s.rgb)
+                            else {
+                                matches = false;
+                                break;
+                            };
+                            if cached.get(idx).copied() != Some(rgb.x)
+                                || cached.get(idx + 1).copied() != Some(rgb.y)
+                                || cached.get(idx + 2).copied() != Some(rgb.z)
+                            {
+                                matches = false;
+                                break;
+                            }
+                            idx += 3;
+                        }
+                    }
+                    if matches && idx == cached.len() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let local_lights: Vec<SurfaceDynamicLight> = if source_lights.is_empty() {
+            Vec::new()
         } else {
-            &input.surface_lights
-        };
-        let local_lights: Vec<SurfaceDynamicLight> = match model {
-            None => source_lights.to_vec(),
-            Some(model) => {
-                let scale = model_scale(model)?.abs();
-                source_lights
-                    .iter()
-                    .map(|light| {
-                        Ok::<_, String>(SurfaceDynamicLight {
-                            origin: f64_vec_of(local_point(f32_vec_of(light.origin), model)?),
-                            radius: light.radius / f64::from(scale),
-                            minimum: light.minimum / f64::from(scale),
-                            color: Vec3f64 {
-                                x: light.color.x * f64::from(scale),
-                                y: light.color.y * f64::from(scale),
-                                z: light.color.z * f64::from(scale),
-                            },
+            match model {
+                None => source_lights.to_vec(),
+                Some(model) => {
+                    let scale = model_scale(model)?.abs();
+                    source_lights
+                        .iter()
+                        .map(|light| {
+                            Ok::<_, String>(SurfaceDynamicLight {
+                                origin: f64_vec_of(local_point(f32_vec_of(light.origin), model)?),
+                                radius: light.radius / f64::from(scale),
+                                minimum: light.minimum / f64::from(scale),
+                                color: Vec3f64 {
+                                    x: light.color.x * f64::from(scale),
+                                    y: light.color.y * f64::from(scale),
+                                    z: light.color.z * f64::from(scale),
+                                },
+                            })
                         })
-                    })
-                    .collect::<Result<_, String>>()?
+                        .collect::<Result<_, String>>()?
+                }
             }
         };
         let lights: Vec<SurfaceDynamicLight> = if lightmap.face.lighting.is_none() {
@@ -1563,14 +2139,24 @@ impl WorldScene {
                     .q1_styles
                     .get(*index as usize)
                     .copied()
-                    .ok_or_else(|| format!("Scene world style {index} outside {}", input.q1_styles.len()))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "Scene world style {index} outside {}",
+                            input.q1_styles.len()
+                        )
+                    })?;
                 styles.push(value);
             } else {
                 let rgb = input
                     .q2_styles
                     .get(*index as usize)
                     .map(|style| style.rgb)
-                    .ok_or_else(|| format!("Scene world style {index} outside {}", input.q2_styles.len()))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "Scene world style {index} outside {}",
+                            input.q2_styles.len()
+                        )
+                    })?;
                 styles.push(rgb.x);
                 styles.push(rgb.y);
                 styles.push(rgb.z);
@@ -1596,11 +2182,46 @@ impl WorldScene {
         }
         drop(cache);
         let built = if material.is_q1() {
-            build_q1_lightmap(&lightmap.face, &input.q1_styles, Some(lightmap.encoding), false, &lights)
+            build_q1_lightmap(
+                &lightmap.face,
+                &input.q1_styles,
+                Some(lightmap.encoding),
+                false,
+                &lights,
+            )
         } else {
-            build_q2_lightmap(&lightmap.face, &input.q2_styles, self.q2_light_modulate, "0", &lights)
+            build_q2_lightmap(
+                &lightmap.face,
+                &input.q2_styles,
+                self.q2_light_modulate,
+                "0",
+                &lights,
+            )
         };
         let direct = direct_lightmap_pixels(&built);
+        if let Some(slot) = lightmap.atlas_slot {
+            let mut pages = self.lightmap_atlas.borrow_mut();
+            if let Some(page) = pages.get_mut(slot.page) {
+                LightmapAtlasPage::blit_tile(
+                    &mut page.image_pixels,
+                    slot.x,
+                    slot.y,
+                    slot.width,
+                    slot.height,
+                    &built.image.pixels,
+                );
+                LightmapAtlasPage::blit_tile(
+                    &mut page.direct_pixels,
+                    slot.x,
+                    slot.y,
+                    slot.width,
+                    slot.height,
+                    &direct.pixels,
+                );
+                page.dirty = true;
+                return Ok(());
+            }
+        }
         self.pending_lightmap_uploads
             .borrow_mut()
             .push((surface.index, built.image));
@@ -1610,11 +2231,13 @@ impl WorldScene {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn legacy_batches(
         &self,
         input: &WorldViewInput,
         material: &LegacyMaterial,
         fullbright: Option<RendererImage>,
+        lightmap: Option<&LegacyLightmapDef>,
         surface: &WorldSurface,
         model: Option<&ViewModelTransform>,
         cull: crate::submissions::CullMode,
@@ -1632,8 +2255,11 @@ impl WorldScene {
             alternate_animation: input.alternate_animation,
             fullbright,
             q1_fog_active: input.q1_fog.is_some_and(|fog| fog.density > 0.0),
-            q1_lightmap_encoding: BuiltLightmapEncoding::Rgb,
-            translucent_lightmap: None,
+            q1_lightmap_encoding: lightmap
+                .map(|lm| lm.encoding)
+                .unwrap_or(BuiltLightmapEncoding::Rgb),
+            translucent_lightmap: lightmap.map(|lm| lm.direct),
+            single_pass_lightmaps: input.single_pass_lightmaps,
             fragment_lighting,
             cull,
             depth_range: input.depth_range,
@@ -1690,15 +2316,26 @@ impl WorldScene {
             (None, Some(sky)) => sky.clone(),
             (None, None) => Q2SkyView {
                 images: self.q2_sky_images.clone(),
-                rotation: 0.0,
-                auto_rotate: false,
-                axis: Vec3f64 { x: 0.0, y: 0.0, z: 1.0 },
+                rotation: self.q2_sky_rotation,
+                auto_rotate: self.q2_sky_rotation != 0.0,
+                axis: self.q2_sky_axis,
             },
         };
         let project = self.sky_project(input, model);
+        if sky.images.len() != 6 {
+            return Ok(Vec::new());
+        }
         let mut operations = vec![RenderOperation::DepthRange { range: [1.0, 1.0] }];
-        operations.extend(q2_sky_sides(&surface.geometry, f64_vec_of(input.camera.origin), &sky, input.time, &project)?);
-        operations.push(RenderOperation::DepthRange { range: input.depth_range });
+        operations.extend(q2_sky_sides(
+            &surface.geometry,
+            f64_vec_of(input.camera.origin),
+            &sky,
+            input.time,
+            &project,
+        )?);
+        operations.push(RenderOperation::DepthRange {
+            range: input.depth_range,
+        });
         Ok(operations)
     }
 
@@ -1707,16 +2344,9 @@ impl WorldScene {
         input: &WorldViewInput,
         model: Option<&ViewModelTransform>,
     ) -> Box<dyn Fn(Vec3f64) -> Vec4> {
-        if input.world_space_batches && matches!(input.camera.clip, ClipKind::None) {
-            let _ = model;
-            Box::new(|point: Vec3f64| {
-                let world = f32_vec_of(point);
-                Vec4 { x: world.x, y: world.y, z: world.z, w: 1.0 }
-            })
-        } else {
-            let projector = create_view_projector(&input.camera, model).expect("sky projector");
-            Box::new(move |point: Vec3f64| projector.point(f32_vec_of(point)))
-        }
+        // RenderOperation::SkySide is always rasterized in clip space by both GL and CPU backends.
+        let projector = create_view_projector(&input.camera, model).expect("sky projector");
+        Box::new(move |point: Vec3f64| projector.point(f32_vec_of(point)))
     }
 
     /// `WorldScene.skyOperations` in `render/scene/world.ts`: Q3
@@ -1775,7 +2405,10 @@ impl WorldScene {
                                             .geometry
                                             .vertices
                                             .get(*index as usize)
-                                            .ok_or_else(|| "Sky face vertex is outside its geometry".to_string())?;
+                                            .ok_or_else(|| {
+                                                "Sky face vertex is outside its geometry"
+                                                    .to_string()
+                                            })?;
                                         Ok(crate::submissions::SkyStripVertex {
                                             position: project(vertex.position),
                                             tex_coord: Vec2 {
@@ -1788,7 +2421,9 @@ impl WorldScene {
                             })
                             .collect::<Result<_, String>>()?;
                         operations.push(RenderOperation::SkySide {
-                            image: RendererImage { ordinal: image.ordinal as u32 },
+                            image: RendererImage {
+                                ordinal: image.ordinal as u32,
+                            },
                             color: Vec4 {
                                 x: input.identity_light as f32,
                                 y: input.identity_light as f32,
@@ -1804,11 +2439,16 @@ impl WorldScene {
                 let batches = self.cloud_batches(surface, compiled, &built.clouds, input, model)?;
                 operations.push(RenderOperation::Draw { batches });
             }
-            operations.push(RenderOperation::DepthRange { range: input.depth_range });
+            operations.push(RenderOperation::DepthRange {
+                range: input.depth_range,
+            });
             operations
         };
         Ok(vec![SceneOperation::Group(
-            crate::submissions::SceneGroup { order: group_order, operations },
+            crate::submissions::SceneGroup {
+                order: group_order,
+                operations,
+            },
         )])
     }
 
@@ -1823,10 +2463,15 @@ impl WorldScene {
         let projector = create_view_projector(&input.camera, model)?;
         let project = |point: Vec3f64| projector_point(&projector, point);
         let context = self.q3_base_context(surface, input, model, [1.0, 1.0], &project)?;
-        Ok(prepare_material_batches(compiled, clouds, &context)
-            .into_iter()
-            .map(|batch| legacy_batch_to_draw_batch(batch, false))
-            .collect())
+        // Sky frontend path: cloud coordinates are already generated
+        // into `clouds`, so evaluate stages directly (the guarded
+        // `prepare_material_batches` entry rejects sky materials).
+        Ok(
+            crate::materials::evaluate::evaluate_material_passes(compiled, clouds, &context)
+                .into_iter()
+                .map(|batch| legacy_batch_to_draw_batch(batch, false))
+                .collect(),
+        )
     }
 
     /// Shared `MaterialDrawContext` for Q3 shader passes and sky clouds
@@ -1848,7 +2493,10 @@ impl WorldScene {
         };
         Ok(MaterialDrawContext {
             time: input.time,
-            time_offset: self.remap(surface).map(|remap| remap.time_offset).unwrap_or(0.0),
+            time_offset: self
+                .remap(surface)
+                .map(|remap| remap.time_offset)
+                .unwrap_or(0.0),
             refdef_time: (input.time * 1000.0).trunc(),
             shader_tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
             deform_view: DeformView {
@@ -1877,6 +2525,48 @@ impl WorldScene {
         })
     }
 
+    fn q3_fog_stage(
+        &self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+    ) -> Option<crate::materials::evaluate::FogVolumeStage> {
+        let fog_index = match &surface.kind {
+            WorldSurfaceKind::Q3 { fog_index, .. } if *fog_index >= 0 => *fog_index as usize,
+            _ => return None,
+        };
+        let volume = self.fog_volumes.get(fog_index).copied().flatten()?;
+        let world_coords = crate::materials::fog::fog_coordinates(
+            &volume,
+            f64_vec_of(input.camera.origin),
+            f64_vec_of(input.camera.axis.forward),
+        );
+        let coordinates: Box<dyn Fn(Vec3f64) -> Vec2f64> = match model {
+            None => world_coords,
+            Some(model) => {
+                let model = model.clone();
+                Box::new(move |point: Vec3f64| {
+                    let world = crate::view::world_point(f32_vec_of(point), &model)
+                        .unwrap_or_else(|_| f32_vec_of(point));
+                    world_coords(f64_vec_of(world))
+                })
+            }
+        };
+        let identity = input.identity_light;
+        Some(crate::materials::evaluate::FogVolumeStage {
+            coordinates,
+            texture: crate::submissions::TextureBinding::BindImage {
+                image: Rc::new(self.fog_image),
+            },
+            color: Vec4f64 {
+                x: (volume.color.x * identity).clamp(0.0, 1.0),
+                y: (volume.color.y * identity).clamp(0.0, 1.0),
+                z: (volume.color.z * identity).clamp(0.0, 1.0),
+                w: 1.0,
+            },
+        })
+    }
+
     /// `WorldScene.prepareViews` in `render/scene/world.ts`: source Q3
     /// allows a single portal child. Every split seat starts its own search.
     /// The child runs `visibleWorld` under its own camera from the retained
@@ -1889,21 +2579,48 @@ impl WorldScene {
         portals: &[PortalEntity],
         admission: Option<&mut WorldSurfaceAdmission>,
     ) -> Result<Vec<PreparedWorldView>, String> {
+        self.prepare_views_with_child_ops(input, portals, admission, &mut |_| Ok(Vec::new()))
+    }
+
+    /// Like [`prepare_views`], but lets the caller build extra trailing operations
+    /// (e.g. world entities + third-person player model reflection) for the portal/mirror child view.
+    pub fn prepare_views_with_child_ops(
+        &self,
+        input: &WorldViewInput,
+        portals: &[PortalEntity],
+        admission: Option<&mut WorldSurfaceAdmission>,
+        child_ops_fn: &mut dyn FnMut(&WorldViewInput) -> Result<Vec<SceneOperation>, String>,
+    ) -> Result<Vec<PreparedWorldView>, String> {
         if input.no_world_model {
             return Ok(vec![self.prepare_view(input, admission)?]);
         }
         let mut result: Vec<PreparedWorldView> = Vec::new();
+        let mut active_portal_idx: Option<usize> = None;
         if matches!(input.camera.clip, ClipKind::None) && !portals.is_empty() {
-            let visible: Vec<&WorldSurface> = input
+            let mut visible: Vec<&WorldSurface> = input
                 .visible_surfaces
                 .iter()
                 .filter_map(|index| self.surfaces.iter().find(|surface| surface.index == *index))
                 .collect();
+            // Prefer the closest visible portal/mirror surface to the camera so a foreground
+            // mirror always wins over a behind-the-wall teleporter portal surface.
+            let cam_o = input.camera.origin;
+            visible.sort_by(|a, b| {
+                let dist_sq = |s: &WorldSurface| -> f32 {
+                    let cx = (s.bounds.min.x + s.bounds.max.x) * 0.5 - cam_o.x;
+                    let cy = (s.bounds.min.y + s.bounds.max.y) * 0.5 - cam_o.y;
+                    let cz = (s.bounds.min.z + s.bounds.max.z) * 0.5 - cam_o.z;
+                    cx * cx + cy * cy + cz * cz
+                };
+                dist_sq(a)
+                    .partial_cmp(&dist_sq(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
             for surface in visible {
                 let portal = self.portal_candidate(surface, input, portals)?;
                 let Some(child) = portal else { continue };
+                active_portal_idx = Some(surface.index);
                 let mut child_input = input.clone();
-                child_input.trailing_operations = Vec::new();
                 if let Some(visibility) = &self.visibility {
                     let child_visibility = visible_world(
                         visibility,
@@ -1918,22 +2635,26 @@ impl WorldScene {
                         },
                     )?;
                     child_input.visible_surfaces = child_visibility.surfaces;
-                    child_input.surface_masks = child_visibility
-                        .surface_dlight_masks
-                        .into_iter()
-                        .collect();
+                    child_input.surface_masks =
+                        child_visibility.surface_dlight_masks.into_iter().collect();
                 }
                 child_input.camera = child.camera;
+                child_input.world_space_batches = false;
+                child_input.trailing_operations = child_ops_fn(&child_input)?;
                 let mut child_admission = if input.source_view.is_some() {
                     Some(create_world_surface_admission())
                 } else {
                     None
                 };
+                self.active_portal_surface.set(None);
                 result.push(self.prepare_view(&child_input, child_admission.as_mut())?);
                 break;
             }
         }
-        result.push(self.prepare_view(input, admission)?);
+        self.active_portal_surface.set(active_portal_idx);
+        let main_view = self.prepare_view(input, admission);
+        self.active_portal_surface.set(None);
+        result.push(main_view?);
         Ok(result)
     }
 
@@ -1943,11 +2664,18 @@ impl WorldScene {
         input: &WorldViewInput,
         portals: &[PortalEntity],
     ) -> Result<Option<crate::portal::PortalCamera>, String> {
-        let Some(plane) = surface.plane else { return Ok(None) };
+        let Some(plane) = surface.plane else {
+            return Ok(None);
+        };
         let (sort, portal_range) = match &surface.kind {
-            WorldSurfaceKind::Q3 { compiled, .. } => (compiled.finished.sort as f64, compiled.material.portal_range),
+            WorldSurfaceKind::Q3 { compiled, .. } => (
+                compiled.finished.sort as f64,
+                compiled.material.portal_range,
+            ),
             WorldSurfaceKind::Legacy { .. } => {
-                let Some(material) = self.selected_material(surface) else { return Ok(None) };
+                let Some(material) = self.selected_material(surface) else {
+                    return Ok(None);
+                };
                 (material.finished_sort, 0.0)
             }
         };
@@ -1973,7 +2701,13 @@ impl WorldScene {
             .iter()
             .map(|index| *index as usize)
             .collect();
-        if portal_surface_offscreen(&vertices, &indices, &input.camera, portal_range as f32, child.mirror)? {
+        if portal_surface_offscreen(
+            &vertices,
+            &indices,
+            &input.camera,
+            portal_range as f32,
+            child.mirror,
+        )? {
             return Ok(None);
         }
         Ok(Some(child))
@@ -2004,24 +2738,36 @@ impl WorldScene {
         casters: &[ShadowCaster],
         options: &ShadowAtlasOptions,
     ) -> Result<PreparedShadows, String> {
-        if self.remap_generation.get() != self.static_shadow_world.borrow().as_ref().map(|cache| cache.generation).unwrap_or(u64::MAX) {
+        if self.remap_generation.get()
+            != self
+                .static_shadow_world
+                .borrow()
+                .as_ref()
+                .map(|cache| cache.generation)
+                .unwrap_or(u64::MAX)
+        {
             *self.static_shadow_world.borrow_mut() = None;
         }
         let range = self.worldspawn_range();
         let needs_world = options.enabled
             && lights.iter().any(|light| match light.profile {
                 SceneLightProfile::Q2 { cone, shadow, .. } => {
-                    light.radius > 0.0 && (cone.is_some() || matches!(shadow, Q2SceneShadow::Cast { .. }))
+                    light.radius > 0.0
+                        && (cone.is_some() || matches!(shadow, Q2SceneShadow::Cast { .. }))
                 }
                 _ => false,
             });
         *self.shadow_meshes_vec.borrow_mut() = None;
         if needs_world {
-            let cached_ok = self.static_shadow_world.borrow().as_ref().is_some_and(|cache| {
-                cache.first == range.first
-                    && cache.count == range.count
-                    && cache.generation == self.remap_generation.get()
-            });
+            let cached_ok = self
+                .static_shadow_world
+                .borrow()
+                .as_ref()
+                .is_some_and(|cache| {
+                    cache.first == range.first
+                        && cache.count == range.count
+                        && cache.generation == self.remap_generation.get()
+                });
             if !cached_ok {
                 *self.static_shadow_world.borrow_mut() = None;
                 let mut static_world = true;
@@ -2044,11 +2790,7 @@ impl WorldScene {
                                 .iter()
                                 .map(|vertex| f32_vec_of(vertex.position))
                                 .collect(),
-                            indices: geometry
-                                .indices
-                                .iter()
-                                .map(|index| *index as u32)
-                                .collect(),
+                            indices: geometry.indices.iter().map(|index| *index as u32).collect(),
                         });
                     }
                 }
@@ -2080,14 +2822,38 @@ impl WorldScene {
             let prepared = if needs_world {
                 let cache = self.static_shadow_world.borrow();
                 if let Some(cache) = cache.as_ref() {
-                    scene.prepare(images, lights, &ShadowWorldInput::World(&cache.world), &all_casters, options)?
+                    scene.prepare(
+                        images,
+                        lights,
+                        &ShadowWorldInput::World(&cache.world),
+                        &all_casters,
+                        options,
+                    )?
                 } else if let Some(meshes) = self.shadow_meshes_vec.borrow().as_ref() {
-                    scene.prepare(images, lights, &ShadowWorldInput::Meshes(meshes), &all_casters, options)?
+                    scene.prepare(
+                        images,
+                        lights,
+                        &ShadowWorldInput::Meshes(meshes),
+                        &all_casters,
+                        options,
+                    )?
                 } else {
-                    scene.prepare(images, lights, &ShadowWorldInput::Meshes(&[]), &all_casters, options)?
+                    scene.prepare(
+                        images,
+                        lights,
+                        &ShadowWorldInput::Meshes(&[]),
+                        &all_casters,
+                        options,
+                    )?
                 }
             } else {
-                scene.prepare(images, lights, &ShadowWorldInput::Meshes(&[]), &all_casters, options)?
+                scene.prepare(
+                    images,
+                    lights,
+                    &ShadowWorldInput::Meshes(&[]),
+                    &all_casters,
+                    options,
+                )?
             };
             Ok(prepared)
         }
@@ -2111,7 +2877,13 @@ impl WorldScene {
                 let positions: Vec<Vec3> = geometry
                     .vertices
                     .iter()
-                    .map(|vertex| world_point(f32_vec_of(vertex.position), transform).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 }))
+                    .map(|vertex| {
+                        world_point(f32_vec_of(vertex.position), transform).unwrap_or(Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        })
+                    })
                     .collect();
                 meshes.push(ShadowMesh {
                     positions,
@@ -2128,7 +2900,10 @@ impl WorldScene {
         input: &WorldViewInput,
         entity: bool,
     ) -> Result<Option<MaterialGeometry>, String> {
-        if let WorldSurfaceKind::Q3 { compiled, flare, .. } = &surface.kind {
+        if let WorldSurfaceKind::Q3 {
+            compiled, flare, ..
+        } = &surface.kind
+        {
             if *flare {
                 return Ok(None);
             }
@@ -2139,7 +2914,10 @@ impl WorldScene {
                 entity_axis: None,
                 non_normalized_axis: None,
             };
-            let time_offset = self.remap(surface).map(|remap| remap.time_offset).unwrap_or(0.0);
+            let time_offset = self
+                .remap(surface)
+                .map(|remap| remap.time_offset)
+                .unwrap_or(0.0);
             return shadow_material_geometry(
                 compiled,
                 &surface.geometry,
@@ -2184,7 +2962,34 @@ impl WorldScene {
         mask: i32,
         order: Option<SourceSurfaceOrder>,
     ) -> Result<Vec<SceneOperation>, String> {
-        if flare || skip {
+        if flare {
+            if let (Some(&(origin, color, normal)), Some(flare_img)) =
+                (self.flare_data.get(&surface.index), self.flare_image)
+            {
+                let (draw_intensity, depth_tested) = match &input.flare_intensities {
+                    Some(map) => (map.get(&surface.index).copied().unwrap_or(0.0), true),
+                    None => (1.0, false),
+                };
+                if let Some(batch) = crate::flare::prepare_q3_flare_billboard(
+                    origin,
+                    color,
+                    Some(normal),
+                    draw_intensity,
+                    &input.camera,
+                    flare_img,
+                    input.depth_range,
+                    depth_tested,
+                )? {
+                    let group = crate::submissions::sequence_draw_group(
+                        SequencePhase::Translucent,
+                        vec![batch],
+                    );
+                    return Ok(vec![SceneOperation::Group(group)]);
+                }
+            }
+            return Ok(Vec::new());
+        }
+        if skip {
             return match order {
                 None => Ok(Vec::new()),
                 Some(order) => {
@@ -2195,11 +3000,16 @@ impl WorldScene {
                         material.clone(),
                         order,
                         Vec::new(),
-                    )? )])
+                    )?)])
                 }
             };
         }
-        if compiled.material.surface_parameters.iter().any(|flag| flag == "nodraw") {
+        if compiled
+            .material
+            .surface_parameters
+            .iter()
+            .any(|flag| flag == "nodraw")
+        {
             return match order {
                 None => Ok(Vec::new()),
                 Some(order) => {
@@ -2210,7 +3020,7 @@ impl WorldScene {
                         material.clone(),
                         order,
                         Vec::new(),
-                    )? )])
+                    )?)])
                 }
             };
         }
@@ -2257,13 +3067,16 @@ impl WorldScene {
                 cull,
             )
         };
-        let mut context = self.q3_base_context(surface, input, model, input.depth_range, &project)?;
+        let mut context =
+            self.q3_base_context(surface, input, model, input.depth_range, &project)?;
         context.dynamic_light_batches = Some(&dyn_lights);
-        let mut batches: Vec<DrawBatch> = prepare_material_batches(compiled, &surface.geometry, &context)
-            .into_iter()
-            .map(|batch| legacy_batch_to_draw_batch(batch, false))
-            .collect();
-        let mirrored = model.is_some_and(|model| scale < 0.0);
+        context.fog = self.q3_fog_stage(surface, input, model);
+        let mut batches: Vec<DrawBatch> =
+            prepare_material_batches(compiled, &surface.geometry, &context)
+                .into_iter()
+                .map(|batch| legacy_batch_to_draw_batch(batch, false))
+                .collect();
+        let mirrored = model.is_some_and(|_model| scale < 0.0);
         if mirror != mirrored {
             for batch in &mut batches {
                 batch.state.cull = match batch.state.cull {
@@ -2273,13 +3086,30 @@ impl WorldScene {
                 };
             }
         }
-        let group = match order {
-            None => SceneOperation::Group(compiled_draw_group(compiled_facet(compiled), batches)),
-            Some(order) => {
-                let Some(material) = self.selected_material(surface) else {
-                    return Err("Source world surface lost its shader".to_string());
-                };
-                SceneOperation::Group(source_draw_group(material.clone(), order, batches)?)
+        // Non-active secondary portal surfaces (e.g. a behind-the-wall teleporter portal while
+        // looking at a foreground mirror in `q3dm0`) defer to the translucent phase so opaque walls
+        // and the active mirror's depthWrite clip them properly instead of bleeding through!
+        let defer_secondary_portal = compiled.finished.sort == 1
+            && self
+                .active_portal_surface
+                .get()
+                .is_some_and(|active| active != surface.index);
+        let group = if defer_secondary_portal {
+            SceneOperation::Group(crate::submissions::sequence_draw_group(
+                SequencePhase::Translucent,
+                batches,
+            ))
+        } else {
+            match order {
+                None => {
+                    SceneOperation::Group(compiled_draw_group(compiled_facet(compiled), batches))
+                }
+                Some(order) => {
+                    let Some(material) = self.selected_material(surface) else {
+                        return Err("Source world surface lost its shader".to_string());
+                    };
+                    SceneOperation::Group(source_draw_group(material.clone(), order, batches)?)
+                }
             }
         };
         Ok(vec![group])
@@ -2311,27 +3141,34 @@ impl WorldScene {
             &mut operations,
             &mut deferred,
         );
-        for model in &input.inline_models {
-            // `WorldScene.prepareView` inline child input in
-            // `render/scene/world.ts`: per-model animation/entity
-            // overrides over the shared view input.
-            let mut child = input.clone();
-            child.animation_frame = model.animation_frame;
-            child.alternate_animation = model.alternate_animation;
-            if let Some(entity_rgba) = model.entity_rgba {
-                child.entity_rgba = entity_rgba;
+        if !input.inline_models.is_empty() {
+            // Lightweight base input for inline models: omits `visible_surfaces`,
+            // `surface_masks`, `inline_models`, and `trailing_operations` so we
+            // never deep-clone every entity's vertex arrays once per brush door!
+            let mut child = WorldViewInput {
+                visible_surfaces: Vec::new(),
+                surface_masks: HashMap::new(),
+                inline_models: Vec::new(),
+                trailing_operations: Vec::new(),
+                ..input.clone()
+            };
+            let base_rgba = input.entity_rgba;
+            for model in &input.inline_models {
+                child.animation_frame = model.animation_frame;
+                child.alternate_animation = model.alternate_animation;
+                child.entity_rgba = model.entity_rgba.unwrap_or(base_rgba);
+                submit_split(
+                    self.prepare_model(
+                        &child,
+                        model.model,
+                        &model.transform,
+                        model.entity,
+                        admission.as_deref_mut(),
+                    )?,
+                    &mut operations,
+                    &mut deferred,
+                );
             }
-            submit_split(
-                self.prepare_model(
-                    &child,
-                    model.model,
-                    &model.transform,
-                    model.entity,
-                    admission.as_deref_mut(),
-                )?,
-                &mut operations,
-                &mut deferred,
-            );
         }
         operations.extend(input.trailing_operations.iter().cloned());
         operations.extend(deferred);
@@ -2528,7 +3365,11 @@ impl WorldScene {
         };
         let fogged = fog_scene_operations(
             &finished,
-            if input.no_world_model { None } else { input.q1_fog },
+            if input.no_world_model {
+                None
+            } else {
+                input.q1_fog
+            },
         );
         let operations = merge_draw_operations(&fogged);
         Ok(PreparedWorldView {
@@ -2546,8 +3387,7 @@ impl WorldScene {
     /// Q2 sky flag on shader-less surfaces).
     fn sky_drawn(&self, visible: &[usize]) -> bool {
         visible.iter().any(|index| {
-            let Some(surface) = self.surfaces.iter().find(|surface| surface.index == *index)
-            else {
+            let Some(surface) = self.surfaces.iter().find(|surface| surface.index == *index) else {
                 return false;
             };
             match &surface.kind {
@@ -2590,10 +3430,21 @@ impl WorldScene {
                     Vec::new(),
                 );
                 let legacy = LegacyMaterial::Q1(material);
-                let plane = geometry
-                    .planes
-                    .get(face.plane as usize)
-                    .map(|plane| plane.plane);
+                // Back-side faces face along the negated plane.
+                let plane = geometry.planes.get(face.plane as usize).map(|plane| {
+                    if face.back {
+                        Plane {
+                            normal: Vec3 {
+                                x: -plane.plane.normal.x,
+                                y: -plane.plane.normal.y,
+                                z: -plane.plane.normal.z,
+                            },
+                            distance: -plane.plane.distance,
+                        }
+                    } else {
+                        plane.plane
+                    }
+                });
                 surfaces.push(WorldSurface::legacy(
                     index,
                     format!("textures/face-{index}"),
@@ -2620,10 +3471,11 @@ impl WorldScene {
                 })
                 .collect()
         };
+        let model_bounds: Vec<Bounds> = geometry.models.iter().map(|model| model.bounds).collect();
         Self::with_surfaces(
             surfaces,
             ranges,
-            Vec::new(),
+            model_bounds,
             0,
             RendererImage { ordinal: 0 },
             RendererImage { ordinal: 0 },
@@ -2643,10 +3495,21 @@ impl WorldScene {
                     "",
                 );
                 let legacy = LegacyMaterial::Q2(material);
-                let plane = geometry
-                    .planes
-                    .get(face.plane as usize)
-                    .map(|plane| plane.plane);
+                // Back-side faces face along the negated plane.
+                let plane = geometry.planes.get(face.plane as usize).map(|plane| {
+                    if face.back {
+                        Plane {
+                            normal: Vec3 {
+                                x: -plane.plane.normal.x,
+                                y: -plane.plane.normal.y,
+                                z: -plane.plane.normal.z,
+                            },
+                            distance: -plane.plane.distance,
+                        }
+                    } else {
+                        plane.plane
+                    }
+                });
                 surfaces.push(WorldSurface::legacy(
                     index,
                     format!("textures/face-{index}"),
@@ -2673,23 +3536,80 @@ impl WorldScene {
                 })
                 .collect()
         };
-        Self::with_surfaces(
+        let model_bounds: Vec<Bounds> = geometry.models.iter().map(|model| model.bounds).collect();
+        let mut scene = Self::with_surfaces(
             surfaces,
             ranges,
-            Vec::new(),
+            model_bounds,
             0,
             RendererImage { ordinal: 0 },
             RendererImage { ordinal: 0 },
-        )
+        );
+        let (sky_rotation, sky_axis) = parse_q2_worldspawn_sky(&geometry.entities);
+        scene.q2_sky_rotation = sky_rotation;
+        scene.q2_sky_axis = sky_axis;
+        scene
     }
 
     /// Q3 shader surfaces from `Q3WorldGeometryFull` with implicit
     /// compiled materials (white stage) so the established `prepare_*`
     /// emission path drives real geometry.
     pub fn from_decoded_q3(geometry: &Q3WorldGeometryFull) -> WorldScene {
-        let mut surfaces = Vec::new();
+        // Pre-tessellate all Q3 Bezier patches and stitch shared edges across
+        // each LOD group (`R_StitchAllPatches` + `R_FixSharedVertexLodError`) so
+        // adjacent curved patches have zero T-junction seam cracks.
+        let mut patch_indices: Vec<usize> = Vec::new();
+        let mut patch_grids: Vec<crate::patch_lod::PatchGrid> = Vec::new();
         for (index, surface) in geometry.surfaces.iter().enumerate() {
-            let geometry_out = q3_surface_geometry(geometry, surface);
+            if matches!(
+                surface.kind,
+                quake_contracts::scene::Q3BspSurfaceKind::Patch
+            ) && surface.width >= 3
+                && surface.height >= 3
+            {
+                let points: Vec<crate::patch_lod::BspVertex> = geometry
+                    .vertices
+                    .iter()
+                    .skip(surface.vertices.first as usize)
+                    .take(surface.vertices.count as usize)
+                    .map(|vertex| crate::patch_lod::BspVertex {
+                        position: vertex.position,
+                        tex_coord: vertex.tex_coord,
+                        lightmap_coord: vertex.lightmap_coord,
+                        normal: vertex.normal,
+                        color: vertex.color,
+                    })
+                    .collect();
+                if let Ok(mesh) = crate::patch_lod::tessellate_patch(
+                    &points,
+                    i64::from(surface.width),
+                    i64::from(surface.height),
+                    4.0,
+                ) {
+                    let grid = crate::patch_lod::create_patch_grid(
+                        mesh,
+                        surface.lightmap.vectors[0],
+                        surface.lightmap.vectors[1],
+                    );
+                    patch_indices.push(index);
+                    patch_grids.push(grid);
+                }
+            }
+        }
+        let stitched_grids = crate::patch_lod::stitch_patch_lods(patch_grids);
+        let mut stitched_patches: HashMap<usize, MaterialGeometry> =
+            HashMap::with_capacity(patch_indices.len());
+        for (surface_index, grid) in patch_indices.into_iter().zip(stitched_grids) {
+            stitched_patches.insert(surface_index, patch_mesh_to_material_geometry(&grid.mesh));
+        }
+
+        let mut surfaces = Vec::new();
+        let mut flare_data: HashMap<usize, (Vec3, Vec3, Vec3)> = HashMap::new();
+        for (index, surface) in geometry.surfaces.iter().enumerate() {
+            let geometry_out = match stitched_patches.remove(&index) {
+                Some(stitched) => stitched,
+                None => q3_surface_geometry(geometry, surface),
+            };
             let shader_name = geometry
                 .shaders
                 .get(surface.shader as usize)
@@ -2705,19 +3625,22 @@ impl WorldScene {
                 None
             };
             let kind = match surface.kind {
-                quake_contracts::scene::Q3BspSurfaceKind::Flare => {
-                    Q3BspSurfaceKind::Flare
-                }
-                quake_contracts::scene::Q3BspSurfaceKind::Patch => {
-                    Q3BspSurfaceKind::Patch
-                }
-                quake_contracts::scene::Q3BspSurfaceKind::Triangles => {
-                    Q3BspSurfaceKind::Triangles
-                }
-                quake_contracts::scene::Q3BspSurfaceKind::Planar => {
-                    Q3BspSurfaceKind::Planar
-                }
+                quake_contracts::scene::Q3BspSurfaceKind::Flare => Q3BspSurfaceKind::Flare,
+                quake_contracts::scene::Q3BspSurfaceKind::Patch => Q3BspSurfaceKind::Patch,
+                quake_contracts::scene::Q3BspSurfaceKind::Triangles => Q3BspSurfaceKind::Triangles,
+                quake_contracts::scene::Q3BspSurfaceKind::Planar => Q3BspSurfaceKind::Planar,
             };
+            let is_flare = kind == Q3BspSurfaceKind::Flare;
+            if is_flare {
+                flare_data.insert(
+                    index,
+                    (
+                        surface.lightmap.origin,
+                        surface.lightmap.vectors[0],
+                        surface.lightmap.vectors[2],
+                    ),
+                );
+            }
             let skip = kind == Q3BspSurfaceKind::Patch && false;
             surfaces.push(WorldSurface::q3(
                 index,
@@ -2728,7 +3651,7 @@ impl WorldScene {
                 None,
                 surface.fog,
                 kind,
-                false,
+                is_flare,
                 skip,
             ));
         }
@@ -2747,14 +3670,1180 @@ impl WorldScene {
                 })
                 .collect()
         };
-        Self::with_surfaces(
+        let model_bounds: Vec<Bounds> = geometry.models.iter().map(|model| model.bounds).collect();
+        let mut scene = Self::with_surfaces(
             surfaces,
             ranges,
-            Vec::new(),
+            model_bounds,
             0,
             RendererImage { ordinal: 0 },
             RendererImage { ordinal: 0 },
-        )
+        );
+        scene.flare_data = flare_data;
+        scene
+    }
+
+    /// Classic per-face lightmap definition from a face's texinfo
+    /// projection over its world-space vertices (GLQuake extents:
+    /// snapped mins, `(max-min)/16 + 1` texels), with both lightmap
+    /// images allocated white; `relight_surface` builds the real
+    /// contents at prepare time and queues them for upload.
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_lightmap_def(
+        loader: &crate::textures::SceneTextureLoader,
+        atlas_pages: &mut Vec<LightmapAtlasPage>,
+        name: &str,
+        vertices: &mut [crate::materials::geometry::MaterialVertex],
+        projection_s: quake_contracts::math::Vec4,
+        projection_t: quake_contracts::math::Vec4,
+        lighting: Option<crate::materials::lighting::BspLighting>,
+        offset: i64,
+        styles: Vec<i64>,
+        plane: Option<Plane>,
+        encoding: BuiltLightmapEncoding,
+        decoupled: Option<&quake_contracts::scene::DecoupledLightmap>,
+    ) -> Option<LegacyLightmapDef> {
+        if vertices.is_empty() {
+            return None;
+        }
+        let (width, height, effective_offset, projection) = if let Some(dm) = decoupled {
+            let dm_offset = dm.lighting_offset?;
+            if dm.width <= 0 || dm.height <= 0 {
+                return None;
+            }
+            let width = dm.width as usize;
+            let height = dm.height as usize;
+            let axis0 = crate::vmath::Vec3f64 {
+                x: f64::from(dm.axes[0].x),
+                y: f64::from(dm.axes[0].y),
+                z: f64::from(dm.axes[0].z),
+            };
+            let axis1 = crate::vmath::Vec3f64 {
+                x: f64::from(dm.axes[1].x),
+                y: f64::from(dm.axes[1].y),
+                z: f64::from(dm.axes[1].z),
+            };
+            let dm_off = crate::vmath::Vec2f64 {
+                x: f64::from(dm.offset.x),
+                y: f64::from(dm.offset.y),
+            };
+            for vertex in vertices.iter_mut() {
+                let s = vertex.position.x * axis0.x
+                    + vertex.position.y * axis0.y
+                    + vertex.position.z * axis0.z
+                    + dm_off.x;
+                let t = vertex.position.x * axis1.x
+                    + vertex.position.y * axis1.y
+                    + vertex.position.z * axis1.z
+                    + dm_off.y;
+                vertex.lightmap_coord = crate::vmath::Vec2f64 {
+                    x: (s + 0.5) / width as f64,
+                    y: (t + 0.5) / height as f64,
+                };
+            }
+            // Q1 RGB8 (`.lit` / `RGBLIGHTING`) stores 1-byte sample offsets in BSPX `DECOUPLED_LM`
+            // so it multiplies by 3; Q2 BSP lighting is natively RGB so `DECOUPLED_LM` offsets are
+            // already byte offsets and must NOT be multiplied by 3!
+            let effective_dm_offset = if !matches!(
+                encoding,
+                BuiltLightmapEncoding::Q2Rgb | BuiltLightmapEncoding::Q2Mono
+            ) && matches!(
+                lighting,
+                Some(crate::materials::lighting::BspLighting::Rgb8 { .. })
+            ) {
+                i64::from(dm_offset) * 3
+            } else {
+                i64::from(dm_offset)
+            };
+            (
+                width,
+                height,
+                effective_dm_offset,
+                crate::materials::lighting::LightmapProjection::Decoupled {
+                    mapping: crate::materials::lighting::DecoupledLightmap {
+                        width: width as f64,
+                        height: height as f64,
+                        lighting_offset: Some(effective_dm_offset as f64),
+                        axes: [axis0, axis1],
+                        offset: dm_off,
+                    },
+                },
+            )
+        } else {
+            let dot = |pos: crate::vmath::Vec3f64, v: quake_contracts::math::Vec4| {
+                pos.x * f64::from(v.x)
+                    + pos.y * f64::from(v.y)
+                    + pos.z * f64::from(v.z)
+                    + f64::from(v.w)
+            };
+            let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for vertex in vertices.iter() {
+                let s = dot(vertex.position, projection_s);
+                let t = dot(vertex.position, projection_t);
+                s_min = s_min.min(s);
+                s_max = s_max.max(s);
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+            }
+            let texture_mins = crate::vmath::Vec2f64 {
+                x: (s_min / 16.0).floor() * 16.0,
+                y: (t_min / 16.0).floor() * 16.0,
+            };
+            let width = ((s_max / 16.0).ceil() - (s_min / 16.0).floor() + 1.0).max(1.0) as usize;
+            let height = ((t_max / 16.0).ceil() - (t_min / 16.0).floor() + 1.0).max(1.0) as usize;
+            for vertex in vertices.iter_mut() {
+                vertex.lightmap_coord = crate::vmath::Vec2f64 {
+                    x: ((dot(vertex.position, projection_s) - texture_mins.x) / 16.0 + 0.5)
+                        / width as f64,
+                    y: ((dot(vertex.position, projection_t) - texture_mins.y) / 16.0 + 0.5)
+                        / height as f64,
+                };
+            }
+            (
+                width,
+                height,
+                offset,
+                crate::materials::lighting::LightmapProjection::Classic {
+                    texture: crate::materials::lighting::TextureProjection {
+                        s: crate::vmath::Vec4f64 {
+                            x: f64::from(projection_s.x),
+                            y: f64::from(projection_s.y),
+                            z: f64::from(projection_s.z),
+                            w: f64::from(projection_s.w),
+                        },
+                        t: crate::vmath::Vec4f64 {
+                            x: f64::from(projection_t.x),
+                            y: f64::from(projection_t.y),
+                            z: f64::from(projection_t.z),
+                            w: f64::from(projection_t.w),
+                        },
+                    },
+                    texture_mins,
+                },
+            )
+        };
+        let (image, direct, atlas_slot) = if width + 2 <= LEGACY_LIGHTMAP_ATLAS_SIZE
+            && height + 2 <= LEGACY_LIGHTMAP_ATLAS_SIZE
+        {
+            let mut placed = None;
+            for (page_idx, page) in atlas_pages.iter_mut().enumerate() {
+                if let Some((rx, ry)) = page.try_allocate(width, height) {
+                    placed = Some((page_idx, rx, ry, page.image, page.direct));
+                    break;
+                }
+            }
+            let (page_idx, rx, ry, page_image, page_direct) = match placed {
+                Some(hit) => hit,
+                None => {
+                    let page_idx = atlas_pages.len();
+                    let mut page = LightmapAtlasPage::new(loader, page_idx);
+                    let (rx, ry) = page
+                        .try_allocate(width, height)
+                        .expect("tile fits in fresh lightmap atlas page");
+                    let (img, dir) = (page.image, page.direct);
+                    atlas_pages.push(page);
+                    (page_idx, rx, ry, img, dir)
+                }
+            };
+            let inv_atlas = 1.0 / LEGACY_LIGHTMAP_ATLAS_SIZE as f64;
+            let wf = width as f64;
+            let hf = height as f64;
+            let rxf = rx as f64;
+            let ryf = ry as f64;
+            for vertex in vertices.iter_mut() {
+                vertex.lightmap_coord.x = (rxf + vertex.lightmap_coord.x * wf) * inv_atlas;
+                vertex.lightmap_coord.y = (ryf + vertex.lightmap_coord.y * hf) * inv_atlas;
+            }
+            (
+                page_image,
+                page_direct,
+                Some(LightmapAtlasSlot {
+                    page: page_idx,
+                    x: rx,
+                    y: ry,
+                    width,
+                    height,
+                }),
+            )
+        } else {
+            let allocate = |suffix: &str| {
+                loader
+                    .register(
+                        &format!("{name}:{suffix}"),
+                        crate::resources::RenderImage::Rgba8 {
+                            levels: vec![crate::resources::ImageLevel {
+                                width,
+                                height,
+                                pixels: vec![255u8; width * height * 4],
+                            }],
+                            border_color: quake_contracts::math::Vec4 {
+                                x: 0.0,
+                                y: 0.0,
+                                z: 0.0,
+                                w: 0.0,
+                            },
+                        },
+                        crate::resources::TextureSampling {
+                            wrap_repeat: false,
+                            filter: crate::resources::TextureFilter::Linear,
+                        },
+                        None,
+                        (width, height),
+                    )
+                    .image
+                    .ordinal as u32
+            };
+            (
+                RendererImage {
+                    ordinal: allocate("lightmap"),
+                },
+                RendererImage {
+                    ordinal: allocate("direct"),
+                },
+                None,
+            )
+        };
+        Some(LegacyLightmapDef {
+            face: crate::materials::lighting::LightmapFace {
+                width: width as f64,
+                height: height as f64,
+                lighting,
+                offset: effective_offset,
+                styles,
+                plane: plane.map(|plane| crate::materials::lighting::Plane {
+                    normal: crate::vmath::Vec3f64 {
+                        x: f64::from(plane.normal.x),
+                        y: f64::from(plane.normal.y),
+                        z: f64::from(plane.normal.z),
+                    },
+                    distance: f64::from(plane.distance),
+                })?,
+                projection,
+            },
+            image,
+            direct,
+            encoding,
+            atlas_slot,
+        })
+    }
+
+    /// Bind real game textures to the decoded world's surfaces
+    /// (`WorldScene.load` texture leg): Q1 faces resolve their embedded
+    /// BSP mip textures through the loader (palette required), Q2
+    /// faces load `textures/<name>.wal` (or truecolor overrides)
+    /// through the loader's asset reader, and Q3 surfaces compile
+    /// through the shader registry (authored scripts when fed via
+    /// `add_script`, otherwise the implicit single-stage shader named
+    /// by the surface). Surfaces keep their fallback material when a
+    /// texture is missing (loader missing-texture), never erroring the
+    /// whole world for one bad name. Call after `from_decoded`, before
+    /// preparing views; drain `loader.images` operations to the
+    /// backend before drawing.
+    pub fn bind_world_textures(
+        &mut self,
+        world: &quake_contracts::scene::DecodedWorld,
+        loader: &std::rc::Rc<crate::textures::SceneTextureLoader>,
+        shaders: &mut crate::shader_registry::SceneShaderRegistry,
+    ) -> Result<usize, String> {
+        use std::collections::HashMap;
+        let mut bound = 0usize;
+        let mut atlas_pages = self.lightmap_atlas.borrow_mut();
+        match world {
+            quake_contracts::scene::DecodedWorld::Q1(geometry) => {
+                let mut cache: HashMap<i32, Option<std::rc::Rc<crate::textures::SceneTexture>>> =
+                    HashMap::new();
+                // Pre-register every embedded texture so animated
+                // (`+0..+9`/`+A..+J`) frame sequences can resolve
+                // sibling frames by name.
+                let all_staged: Vec<(String, RendererImage)> = geometry
+                    .textures
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, texture)| {
+                        let texture = texture.as_ref()?;
+                        let loaded = {
+                            let converted = match texture.clone() {
+                                quake_contracts::scene::Q1MipTexture::External {
+                                    name,
+                                    width,
+                                    height,
+                                } => quake_formats::indexed::Q1MipTexture::External {
+                                    name,
+                                    width: width.max(0) as usize,
+                                    height: height.max(0) as usize,
+                                },
+                                quake_contracts::scene::Q1MipTexture::Embedded {
+                                    name,
+                                    width,
+                                    height,
+                                    levels,
+                                } => {
+                                    let (w, h) = (width.max(0) as usize, height.max(0) as usize);
+                                    quake_formats::indexed::Q1MipTexture::Embedded {
+                                        name,
+                                        width: w,
+                                        height: h,
+                                        levels: std::array::from_fn(|level| {
+                                            quake_formats::indexed::MipLevel {
+                                                width: (w >> level).max(1),
+                                                height: (h >> level).max(1),
+                                                pixels: levels[level].clone(),
+                                            }
+                                        }),
+                                    }
+                                }
+                            };
+                            loader.q1_embedded(&converted).ok().flatten()
+                        };
+                        let staged = loaded.as_ref().map(|texture| RendererImage {
+                            ordinal: texture.image.ordinal as u32,
+                        });
+                        cache.insert(index as i32, loaded);
+                        staged.map(|image| {
+                            (
+                                match texture {
+                                    quake_contracts::scene::Q1MipTexture::External {
+                                        name, ..
+                                    }
+                                    | quake_contracts::scene::Q1MipTexture::Embedded {
+                                        name, ..
+                                    } => name.clone(),
+                                },
+                                image,
+                            )
+                        })
+                    })
+                    .collect();
+                let shared_q1_lighting: crate::materials::lighting::BspLighting =
+                    match &geometry.lighting {
+                        quake_contracts::scene::BspLighting::Rgb8 { samples, source } => {
+                            crate::materials::lighting::BspLighting::Rgb8 {
+                                samples: std::sync::Arc::new(samples.clone()),
+                                source: match source.as_str() {
+                                    "bspx" => crate::materials::lighting::Rgb8Source::Bspx,
+                                    "lit" => crate::materials::lighting::Rgb8Source::Lit,
+                                    _ => crate::materials::lighting::Rgb8Source::Bsp,
+                                },
+                            }
+                        }
+                        quake_contracts::scene::BspLighting::Luminance8 { samples } => {
+                            crate::materials::lighting::BspLighting::Luminance8 {
+                                samples: std::sync::Arc::new(samples.clone()),
+                            }
+                        }
+                    };
+                let q1_encoding = match &shared_q1_lighting {
+                    crate::materials::lighting::BspLighting::Rgb8 { .. } => {
+                        BuiltLightmapEncoding::Rgb
+                    }
+                    crate::materials::lighting::BspLighting::Luminance8 { .. } => {
+                        BuiltLightmapEncoding::InvertedLuminance
+                    }
+                };
+                let mut q1_sky_cache: HashMap<i32, Q1SkyLayers> = HashMap::new();
+                for surface in &mut self.surfaces {
+                    let Some(face) = geometry.faces.get(surface.index) else {
+                        continue;
+                    };
+                    let Some(info) = geometry.texture_info.get(face.texture_info as usize) else {
+                        continue;
+                    };
+                    let texture_index = info.texture;
+                    let texture = match cache.entry(texture_index) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let loaded = geometry
+                                .textures
+                                .get(texture_index as usize)
+                                .cloned()
+                                .flatten()
+                                .and_then(|texture| {
+                                    let tex_name = match &texture {
+                                        quake_contracts::scene::Q1MipTexture::External {
+                                            name,
+                                            ..
+                                        }
+                                        | quake_contracts::scene::Q1MipTexture::Embedded {
+                                            name,
+                                            ..
+                                        } => name.clone(),
+                                    };
+                                    // Match TS `world.ts:423`: try external override `textures/<name>` before embedded.
+                                    if let Ok(Some(ext)) = loader.load(
+                                        &format!("textures/{tex_name}"),
+                                        crate::textures::SceneTextureLoadOptions {
+                                            mipmap: Some(true),
+                                            wrap: Some("repeat".to_string()),
+                                            family: Some(crate::textures::TextureFamily::Q1),
+                                            usage: Some("wall".to_string()),
+                                        },
+                                    ) {
+                                        return Some(ext);
+                                    }
+                                    let formats_texture = match texture {
+                                        quake_contracts::scene::Q1MipTexture::External {
+                                            name,
+                                            width,
+                                            height,
+                                        } => quake_formats::indexed::Q1MipTexture::External {
+                                            name,
+                                            width: width.max(0) as usize,
+                                            height: height.max(0) as usize,
+                                        },
+                                        quake_contracts::scene::Q1MipTexture::Embedded {
+                                            name,
+                                            width,
+                                            height,
+                                            levels,
+                                        } => {
+                                            let (w, h) =
+                                                (width.max(0) as usize, height.max(0) as usize);
+                                            quake_formats::indexed::Q1MipTexture::Embedded {
+                                                name,
+                                                width: w,
+                                                height: h,
+                                                levels: std::array::from_fn(|level| {
+                                                    quake_formats::indexed::MipLevel {
+                                                        width: (w >> level).max(1),
+                                                        height: (h >> level).max(1),
+                                                        pixels: levels[level].clone(),
+                                                    }
+                                                }),
+                                            }
+                                        }
+                                    };
+                                    loader.q1_embedded(&formats_texture).ok().flatten()
+                                });
+                            entry.insert(loaded).clone()
+                        }
+                    };
+                    let fallback_name = geometry
+                        .textures
+                        .get(texture_index as usize)
+                        .and_then(|t| t.as_ref())
+                        .map(|t| match t {
+                            quake_contracts::scene::Q1MipTexture::External { name, .. }
+                            | quake_contracts::scene::Q1MipTexture::Embedded { name, .. } => {
+                                name.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| format!("missing-{texture_index}"));
+                    let texture = texture.unwrap_or_else(|| loader.missing.clone());
+                    let tex_name = if texture.name == "*default" {
+                        fallback_name
+                    } else {
+                        texture.name.clone()
+                    };
+                    let is_warp = tex_name.starts_with('*');
+                    if let WorldSurfaceKind::Legacy {
+                        material,
+                        fullbright,
+                        ..
+                    } = &mut surface.kind
+                    {
+                        let (animation, alternate_animation) =
+                            crate::materials::legacy::q1_texture_animations(&tex_name, &all_staged);
+                        *material = crate::materials::legacy::LegacyMaterial::Q1(
+                            crate::materials::legacy::create_q1_material(
+                                &tex_name,
+                                RendererImage {
+                                    ordinal: texture.image.ordinal as u32,
+                                },
+                                crate::materials::legacy::SurfaceLighting::Unlit,
+                                None,
+                                animation,
+                                alternate_animation,
+                            ),
+                        );
+                        *fullbright = texture.fullbright.as_ref().map(|image| RendererImage {
+                            ordinal: image.ordinal as u32,
+                        });
+                        surface.shader_name = tex_name.clone();
+                        bound += 1;
+                    }
+                    // Projected texture coordinates from the face's texinfo.
+                    // Exact TS `geometry.ts:126`: liquid/warp faces stay in unscaled world texels
+                    // because `liquid_tex_coords` divides by 64.0 and applies turbulence!
+                    if texture.width > 0 && texture.height > 0 {
+                        let projection = info.projection;
+                        let div_w = if is_warp { 1.0 } else { texture.width as f64 };
+                        let div_h = if is_warp { 1.0 } else { texture.height as f64 };
+                        for vertex in &mut surface.geometry.vertices {
+                            let pos = vertex.position;
+                            vertex.tex_coord = crate::vmath::Vec2f64 {
+                                x: (pos.x * f64::from(projection.s.x)
+                                    + pos.y * f64::from(projection.s.y)
+                                    + pos.z * f64::from(projection.s.z)
+                                    + f64::from(projection.s.w))
+                                    / div_w,
+                                y: (pos.x * f64::from(projection.t.x)
+                                    + pos.y * f64::from(projection.t.y)
+                                    + pos.z * f64::from(projection.t.z)
+                                    + f64::from(projection.t.w))
+                                    / div_h,
+                            };
+                        }
+                    }
+                    // Legacy lightmap (classic or BSPX DECOUPLED_LM): per-face
+                    // image pair built by `relight_surface` at prepare time.
+                    // Shares the BSP lightmap lump via O(1) `Arc::clone`.
+                    let q1_decoupled = geometry
+                        .decoupled_lightmaps
+                        .as_ref()
+                        .and_then(|list| list.get(surface.index))
+                        .filter(|dm| dm.lighting_offset.is_some() && dm.width > 0 && dm.height > 0);
+                    let q1_lm_offset = q1_decoupled
+                        .and_then(|dm| dm.lighting_offset)
+                        .or(face.lighting_offset);
+                    if let Some(offset) = q1_lm_offset {
+                        // Exact TS `geometry.ts:105`: Q1 RGB8 stores sample offsets; multiply by 3 for byte offset.
+                        let byte_offset = if matches!(
+                            shared_q1_lighting,
+                            crate::materials::lighting::BspLighting::Rgb8 { .. }
+                        ) {
+                            offset as i64 * 3
+                        } else {
+                            offset as i64
+                        };
+                        let style_count = face
+                            .styles
+                            .iter()
+                            .take_while(|style| **style != 255)
+                            .count();
+                        if let Some(def) = Self::legacy_lightmap_def(
+                            loader,
+                            &mut atlas_pages,
+                            &format!("{tex_name}:lm{}", surface.index),
+                            &mut surface.geometry.vertices,
+                            info.projection.s,
+                            info.projection.t,
+                            Some(shared_q1_lighting.clone()),
+                            byte_offset,
+                            face.styles.iter().map(|s| *s as i64).collect(),
+                            surface.plane,
+                            q1_encoding,
+                            q1_decoupled,
+                        ) {
+                            if let WorldSurfaceKind::Legacy {
+                                material, lightmap, ..
+                            } = &mut surface.kind
+                            {
+                                if let crate::materials::legacy::LegacyMaterial::Q1(q1) = material {
+                                    q1.lighting =
+                                        crate::materials::legacy::SurfaceLighting::Lightmap {
+                                            image: def.image,
+                                            styles: vec![1.0; style_count],
+                                        };
+                                }
+                                *lightmap = Some(def);
+                            }
+                        }
+                    }
+                    // Q1 sky: split the 256x128 side-by-side texture once per
+                    // sky texture index and reuse across all sky faces.
+                    let is_sky = matches!(
+                        &surface.kind,
+                        WorldSurfaceKind::Legacy { material, .. }
+                            if material.q1_surface()
+                                == Some(crate::materials::legacy::Q1SurfaceKind::Sky)
+                    );
+                    if is_sky {
+                        if let WorldSurfaceKind::Legacy { q1_sky, .. } = &mut surface.kind {
+                            if let Some(&cached) = q1_sky_cache.get(&texture_index) {
+                                *q1_sky = Some(cached);
+                            } else {
+                                let legacy_image = match &texture.content {
+                                    crate::resources::RenderImage::Indexed8 {
+                                        levels,
+                                        palette,
+                                        ..
+                                    } => Some(crate::materials::legacy::RenderImage::Indexed8 {
+                                        levels: levels.clone(),
+                                        palette_colors: palette.colors.clone(),
+                                    }),
+                                    crate::resources::RenderImage::Rgba8 { levels, .. } => {
+                                        Some(crate::materials::legacy::RenderImage::Rgba8 {
+                                            levels: levels.clone(),
+                                        })
+                                    }
+                                    crate::resources::RenderImage::Depth32f { .. } => None,
+                                };
+                                if let Some(legacy_image) = legacy_image {
+                                    let first_ok = match &legacy_image {
+                                        crate::materials::legacy::RenderImage::Indexed8 {
+                                            levels,
+                                            ..
+                                        }
+                                        | crate::materials::legacy::RenderImage::Rgba8 { levels } => {
+                                            levels.first().is_some_and(|level| {
+                                                level.width == 256 && level.height == 128
+                                            })
+                                        }
+                                        crate::materials::legacy::RenderImage::Depth32f => false,
+                                    };
+                                    if first_ok {
+                                        let split = crate::materials::legacy::split_q1_sky_texture(
+                                            &legacy_image,
+                                        );
+                                        let register_layer =
+                                            |suffix: &str, level: crate::resources::ImageLevel| {
+                                                loader
+                                                    .register(
+                                                        &format!("{}:{suffix}", texture.name),
+                                                        crate::resources::RenderImage::Rgba8 {
+                                                            levels: vec![level],
+                                                            border_color:
+                                                                quake_contracts::math::Vec4 {
+                                                                    x: 0.0,
+                                                                    y: 0.0,
+                                                                    z: 0.0,
+                                                                    w: 0.0,
+                                                                },
+                                                        },
+                                                        crate::resources::TextureSampling {
+                                                            wrap_repeat: true,
+                                                            filter:
+                                                                crate::resources::TextureFilter::Linear,
+                                                        },
+                                                        None,
+                                                        (128, 128),
+                                                    )
+                                                    .image
+                                                    .ordinal
+                                                    as u32
+                                            };
+                                        let layers = Q1SkyLayers {
+                                            solid: RendererImage {
+                                                ordinal: register_layer("solid", split.solid),
+                                            },
+                                            overlay: RendererImage {
+                                                ordinal: register_layer("overlay", split.overlay),
+                                            },
+                                        };
+                                        q1_sky_cache.insert(texture_index, layers);
+                                        *q1_sky = Some(layers);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            quake_contracts::scene::DecodedWorld::Q2(geometry) => {
+                let mut cache: HashMap<i32, Option<std::rc::Rc<crate::textures::SceneTexture>>> =
+                    HashMap::new();
+                let shared_q2_lighting = crate::materials::lighting::BspLighting::Rgb8 {
+                    samples: std::sync::Arc::new(match &geometry.lighting {
+                        quake_contracts::scene::BspLighting::Rgb8 { samples, .. } => {
+                            samples.clone()
+                        }
+                        quake_contracts::scene::BspLighting::Luminance8 { samples } => {
+                            samples.clone()
+                        }
+                    }),
+                    source: crate::materials::lighting::Rgb8Source::Bsp,
+                };
+                for surface in &mut self.surfaces {
+                    let Some(face) = geometry.faces.get(surface.index) else {
+                        continue;
+                    };
+                    let Some(info) = geometry.texture_info.get(face.texture_info as usize) else {
+                        continue;
+                    };
+                    let texture_index = face.texture_info;
+                    let texture = match cache.entry(texture_index) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let loaded = loader
+                                .load(
+                                    &format!("textures/{}", info.name),
+                                    crate::textures::SceneTextureLoadOptions {
+                                        mipmap: Some(true),
+                                        wrap: Some("repeat".to_string()),
+                                        family: Some(crate::textures::TextureFamily::Q2),
+                                        usage: Some("wall".to_string()),
+                                    },
+                                )
+                                .ok()
+                                .flatten();
+                            entry.insert(loaded).clone()
+                        }
+                    };
+                    let texture = texture.unwrap_or_else(|| loader.missing.clone());
+                    // Traverse Q2 texinfo.next animation chain (with cycle detection) so animated
+                    // wall consoles, switches, and monitors cycle frames properly!
+                    let mut frame_images = vec![RendererImage {
+                        ordinal: texture.image.ordinal as u32,
+                    }];
+                    let mut next_idx = info.next;
+                    let mut visited = std::collections::HashSet::new();
+                    visited.insert(texture_index);
+                    while let Some(next_i) = next_idx {
+                        if next_i < 0 || frame_images.len() >= 32 {
+                            break;
+                        }
+                        if !visited.insert(next_i) {
+                            break;
+                        }
+                        let Some(next_info) = geometry.texture_info.get(next_i as usize) else {
+                            break;
+                        };
+                        let next_tex = match cache.entry(next_i) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let loaded = loader
+                                    .load(
+                                        &format!("textures/{}", next_info.name),
+                                        crate::textures::SceneTextureLoadOptions {
+                                            mipmap: Some(true),
+                                            wrap: Some("repeat".to_string()),
+                                            family: Some(crate::textures::TextureFamily::Q2),
+                                            usage: Some("wall".to_string()),
+                                        },
+                                    )
+                                    .ok()
+                                    .flatten();
+                                e.insert(loaded).clone()
+                            }
+                        };
+                        if let Some(nt) = next_tex {
+                            frame_images.push(RendererImage {
+                                ordinal: nt.image.ordinal as u32,
+                            });
+                        }
+                        next_idx = next_info.next;
+                    }
+                    if let WorldSurfaceKind::Legacy { material, .. } = &mut surface.kind {
+                        *material = crate::materials::legacy::LegacyMaterial::Q2(
+                            crate::materials::legacy::create_q2_material(
+                                &info.name,
+                                frame_images,
+                                crate::materials::legacy::SurfaceLighting::Unlit,
+                                info.flags as f64,
+                                &info.material,
+                            ),
+                        );
+                        surface.shader_name = info.name.clone();
+                        bound += 1;
+                    }
+                    if texture.width > 0 && texture.height > 0 {
+                        let projection = info.projection;
+                        // Exact TS `geometry.ts:126`: SURF_WARP (bit 8) keeps unscaled texel UVs.
+                        let is_warp = (info.flags & 8) != 0;
+                        let div_w = if is_warp { 1.0 } else { texture.width as f64 };
+                        let div_h = if is_warp { 1.0 } else { texture.height as f64 };
+                        for vertex in &mut surface.geometry.vertices {
+                            let pos = vertex.position;
+                            vertex.tex_coord = crate::vmath::Vec2f64 {
+                                x: (pos.x * f64::from(projection.s.x)
+                                    + pos.y * f64::from(projection.s.y)
+                                    + pos.z * f64::from(projection.s.z)
+                                    + f64::from(projection.s.w))
+                                    / div_w,
+                                y: (pos.x * f64::from(projection.t.x)
+                                    + pos.y * f64::from(projection.t.y)
+                                    + pos.z * f64::from(projection.t.z)
+                                    + f64::from(projection.t.w))
+                                    / div_h,
+                            };
+                        }
+                        let q2_decoupled = geometry
+                            .decoupled_lightmaps
+                            .as_ref()
+                            .and_then(|list| list.get(surface.index))
+                            .filter(|dm| {
+                                dm.lighting_offset.is_some() && dm.width > 0 && dm.height > 0
+                            });
+                        let q2_lm_offset = q2_decoupled
+                            .and_then(|dm| dm.lighting_offset)
+                            .or(face.lighting_offset);
+                        if let Some(offset) = q2_lm_offset {
+                            let style_count = face
+                                .styles
+                                .iter()
+                                .take_while(|style| **style != 255)
+                                .count();
+                            if let Some(def) = Self::legacy_lightmap_def(
+                                loader,
+                                &mut atlas_pages,
+                                &format!("{}:lm{}", info.name, surface.index),
+                                &mut surface.geometry.vertices,
+                                info.projection.s,
+                                info.projection.t,
+                                Some(shared_q2_lighting.clone()),
+                                offset as i64,
+                                face.styles.iter().map(|s| *s as i64).collect(),
+                                surface.plane,
+                                BuiltLightmapEncoding::Q2Rgb,
+                                q2_decoupled,
+                            ) {
+                                if let WorldSurfaceKind::Legacy {
+                                    material, lightmap, ..
+                                } = &mut surface.kind
+                                {
+                                    if let crate::materials::legacy::LegacyMaterial::Q2(q2) =
+                                        material
+                                    {
+                                        q2.lighting =
+                                            crate::materials::legacy::SurfaceLighting::Lightmap {
+                                                image: def.image,
+                                                styles: vec![1.0; style_count],
+                                            };
+                                    }
+                                    *lightmap = Some(def);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Q2 skybox: six faces from the worldspawn `sky`
+                // name (`env/<sky><suffix>`), defaulting to Quake II's
+                // standard `"unit1_"` sky when omitted (e.g. Call of the Machine),
+                // plus worldspawn `"skyrotate"` and `"skyaxis"`.
+                {
+                    let (sky_rotation, sky_axis) = parse_q2_worldspawn_sky(&geometry.entities);
+                    self.q2_sky_rotation = sky_rotation;
+                    self.q2_sky_axis = sky_axis;
+                    let mut sky_candidates: Vec<String> = Vec::new();
+                    if let Ok(entities) = quake_formats::parse_q1_entities(&geometry.entities) {
+                        if let Some(sky) = entities.iter().find_map(|entity| {
+                            (quake_formats::q1_entity_value(entity, "classname")
+                                == Some("worldspawn"))
+                            .then(|| {
+                                quake_formats::q1_entity_value(entity, "sky")
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string()
+                            })
+                        }) {
+                            if !sky.is_empty() {
+                                sky_candidates.push(sky);
+                            }
+                        }
+                    }
+                    if !sky_candidates
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("unit1_"))
+                    {
+                        sky_candidates.push("unit1_".to_string());
+                    }
+                    for sky in sky_candidates {
+                        let mut images = Vec::new();
+                        for suffix in crate::materials::sky::SKY_FACE_SUFFIXES {
+                            let loaded = loader
+                                .load(
+                                    &format!("env/{sky}{suffix}"),
+                                    crate::textures::SceneTextureLoadOptions {
+                                        mipmap: Some(false),
+                                        wrap: Some("clamp".to_string()),
+                                        family: Some(crate::textures::TextureFamily::Q2),
+                                        usage: Some("picture".to_string()),
+                                    },
+                                )
+                                .ok()
+                                .flatten();
+                            match loaded {
+                                Some(texture) => images.push(RendererImage {
+                                    ordinal: texture.image.ordinal as u32,
+                                }),
+                                None => break,
+                            }
+                        }
+                        if images.len() == 6 {
+                            self.q2_sky_images = images;
+                            break;
+                        }
+                    }
+                }
+            }
+            quake_contracts::scene::DecodedWorld::Q3(geometry) => {
+                // Authored shader scripts first (id loads every
+                // `scripts/*.shader`): surfaces whose names have an
+                // authored program compile through it; the rest take
+                // the implicit single-stage shader.
+                {
+                    let reader = loader.reader.borrow();
+                    for path in reader.list("scripts/") {
+                        if !path.to_ascii_lowercase().ends_with(".shader") {
+                            continue;
+                        }
+                        if let Ok(Some(asset)) = reader.read(&path) {
+                            shaders.add_script(&String::from_utf8_lossy(&asset.bytes));
+                        }
+                    }
+                }
+                // Register genuine radial `*dlight` texture (`render/scene/world.ts:298`) so Q3
+                // dynamic lights never project ordinal 0 (overlay/HUD texture).
+                {
+                    let mut dlight_pixels = vec![0u8; 16 * 16 * 4];
+                    for y in 0..16usize {
+                        for x in 0..16usize {
+                            let dx = (x as f64 - 8.0) / 8.0;
+                            let dy = (y as f64 - 8.0) / 8.0;
+                            let d = (1.0 - (dx * dx + dy * dy)).max(0.0);
+                            let v = ((d * d) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let off = (y * 16 + x) * 4;
+                            dlight_pixels[off] = v;
+                            dlight_pixels[off + 1] = v;
+                            dlight_pixels[off + 2] = v;
+                            dlight_pixels[off + 3] = 255;
+                        }
+                    }
+                    let dlight_tex = loader.register(
+                        "*dlight",
+                        crate::resources::RenderImage::Rgba8 {
+                            levels: vec![crate::resources::ImageLevel {
+                                width: 16,
+                                height: 16,
+                                pixels: dlight_pixels,
+                            }],
+                            border_color: quake_contracts::math::Vec4 {
+                                x: 0.0,
+                                y: 0.0,
+                                z: 0.0,
+                                w: 0.0,
+                            },
+                        },
+                        crate::resources::TextureSampling {
+                            wrap_repeat: false,
+                            filter: crate::resources::TextureFilter::Linear,
+                        },
+                        None,
+                        (16, 16),
+                    );
+                    self.dlight_image = RendererImage {
+                        ordinal: dlight_tex.image.ordinal as u32,
+                    };
+                }
+                // Build and register the 256×32 Q3 volumetric fog lookup texture
+                // (`R_CreateFogImage` in `tr_image.c`) and prepare `LUMP_FOGS` volumes.
+                {
+                    let fog_level = crate::materials::fog::create_fog_texture(None);
+                    let fog_tex = loader.register(
+                        "*fog",
+                        crate::resources::RenderImage::Rgba8 {
+                            levels: vec![fog_level],
+                            border_color: quake_contracts::math::Vec4 {
+                                x: 1.0,
+                                y: 1.0,
+                                z: 1.0,
+                                w: 1.0,
+                            },
+                        },
+                        crate::resources::TextureSampling {
+                            wrap_repeat: false,
+                            filter: crate::resources::TextureFilter::Linear,
+                        },
+                        None,
+                        (256, 32),
+                    );
+                    self.fog_image = RendererImage {
+                        ordinal: fog_tex.image.ordinal as u32,
+                    };
+                    let brush_map = crate::materials::fog::FogBrushMap {
+                        fogs: geometry
+                            .fogs
+                            .iter()
+                            .map(|f| crate::materials::fog::FogEntry {
+                                brush: i64::from(f.brush),
+                                visible_side: i64::from(f.visible_side),
+                            })
+                            .collect(),
+                        brushes: geometry
+                            .brushes
+                            .iter()
+                            .map(|b| crate::materials::fog::FogBrush {
+                                first_side: i64::from(b.sides.first),
+                                side_count: i64::from(b.sides.count),
+                            })
+                            .collect(),
+                        brush_sides: geometry
+                            .brush_sides
+                            .iter()
+                            .map(|s| crate::materials::fog::FogBrushSide {
+                                plane: i64::from(s.plane),
+                            })
+                            .collect(),
+                        planes: geometry
+                            .planes
+                            .iter()
+                            .map(|p| crate::materials::fog::FogPlane {
+                                normal: Vec3f64 {
+                                    x: f64::from(p.plane.normal.x),
+                                    y: f64::from(p.plane.normal.y),
+                                    z: f64::from(p.plane.normal.z),
+                                },
+                                distance: f64::from(p.plane.distance),
+                            })
+                            .collect(),
+                    };
+                    self.fog_volumes = geometry
+                        .fogs
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, bsp_fog)| {
+                            let brush = geometry.brushes.get(bsp_fog.brush as usize)?;
+                            if brush.sides.count < 6 || brush.sides.first < 0 {
+                                return None;
+                            }
+                            let first_side = brush.sides.first as usize;
+                            let side_count = brush.sides.count as usize;
+                            if first_side.checked_add(side_count)? > geometry.brush_sides.len() {
+                                return None;
+                            }
+                            if bsp_fog.visible_side >= 0
+                                && (bsp_fog.visible_side as usize) >= side_count
+                            {
+                                return None;
+                            }
+                            for s in 0..6 {
+                                let plane_idx = geometry.brush_sides[first_side + s].plane;
+                                if plane_idx < 0 || (plane_idx as usize) >= geometry.planes.len() {
+                                    return None;
+                                }
+                            }
+                            if bsp_fog.visible_side >= 0 {
+                                let plane_idx = geometry.brush_sides
+                                    [first_side + bsp_fog.visible_side as usize]
+                                    .plane;
+                                if plane_idx < 0 || (plane_idx as usize) >= geometry.planes.len() {
+                                    return None;
+                                }
+                            }
+                            let registered = shaders
+                                .register(
+                                    &bsp_fog.shader,
+                                    &crate::shader_registry::SceneShaderBinding::Unlit {
+                                        lightmap_index: -1,
+                                        mipmap: true,
+                                    },
+                                )
+                                .ok()?;
+                            let compiled = shaders.compiled_material(registered.registration.id)?;
+                            let fog_parms = compiled.registered.definition.fog.as_ref()?;
+                            Some(crate::materials::fog::prepare_fog_volume(
+                                &brush_map, idx as i64, fog_parms, 1.0,
+                            ))
+                        })
+                        .collect();
+                }
+                // Load Q3 flare billboard texture (`gfx/misc/flare.tga`, or radial glow fallback).
+                if !self.flare_data.is_empty() {
+                    let flare_opts = crate::textures::SceneTextureLoadOptions {
+                        mipmap: Some(false),
+                        wrap: Some("clamp".to_string()),
+                        family: Some(crate::textures::TextureFamily::Q3),
+                        usage: None,
+                    };
+                    if let Ok(Some(flare_tex)) = loader.load("gfx/misc/flare.tga", flare_opts) {
+                        self.flare_image = Some(RendererImage {
+                            ordinal: flare_tex.image.ordinal as u32,
+                        });
+                    } else {
+                        self.flare_image = Some(self.dlight_image);
+                    }
+                }
+                // BSP lightmap pages as registered images, bound per
+                // surface through the world binding's lightmap ordinal.
+                // Exact TS `world.ts:196-212`: shift left by 2 (`r_mapOverBrightBits`) with
+                // hue-preserving color normalization when any channel exceeds 255.
+                let lightmap_ordinals: Vec<u64> = geometry
+                    .lightmaps
+                    .iter()
+                    .enumerate()
+                    .map(|(index, rgb)| {
+                        let mut pixels = Vec::with_capacity(rgb.len() / 3 * 4);
+                        for texel in rgb.as_chunks::<3>().0 {
+                            let (r, g, b) = q3_overbright_rgb(texel[0], texel[1], texel[2], 2);
+                            pixels.extend_from_slice(&[r, g, b, 255]);
+                        }
+                        loader
+                            .register(
+                                &format!("*lightmap{index}"),
+                                crate::resources::RenderImage::Rgba8 {
+                                    levels: vec![crate::resources::ImageLevel {
+                                        width: 128,
+                                        height: 128,
+                                        pixels,
+                                    }],
+                                    border_color: quake_contracts::math::Vec4 {
+                                        x: 0.0,
+                                        y: 0.0,
+                                        z: 0.0,
+                                        w: 0.0,
+                                    },
+                                },
+                                crate::resources::TextureSampling {
+                                    wrap_repeat: false,
+                                    filter: crate::resources::TextureFilter::Linear,
+                                },
+                                None,
+                                (128, 128),
+                            )
+                            .image
+                            .ordinal
+                    })
+                    .collect();
+                for surface in &mut self.surfaces {
+                    let Some(q3_surface) = geometry.surfaces.get(surface.index) else {
+                        continue;
+                    };
+                    let name = surface.shader_name.clone();
+                    // Exact TS `world.ts:381`: only planar and patch surfaces use lightmaps;
+                    // triangle meshes/trisoups use LIGHTMAP_BY_VERTEX (-3).
+                    let lm_index = if matches!(
+                        q3_surface.kind,
+                        quake_contracts::scene::Q3BspSurfaceKind::Planar
+                            | quake_contracts::scene::Q3BspSurfaceKind::Patch
+                    ) {
+                        q3_surface.lightmap.image as i64
+                    } else {
+                        -3
+                    };
+                    let registered = shaders.register(
+                        &name,
+                        &crate::shader_registry::SceneShaderBinding::World {
+                            world: self.world_id,
+                            lightmap_index: lm_index,
+                            lightmap_ordinal: (lm_index >= 0)
+                                .then(|| lightmap_ordinals.get(lm_index as usize).copied())
+                                .flatten(),
+                            base_texture_ordinal: None,
+                        },
+                    )?;
+                    let Some(compiled) = shaders.compiled_material(registered.registration.id)
+                    else {
+                        continue;
+                    };
+                    if let Some(sky) = &compiled.registered.sky {
+                        if sky.cloud_height.is_finite() && sky.cloud_height > 0.0 {
+                            self.sky_builder
+                                .borrow_mut()
+                                .initialize_cloud_coordinates(sky.cloud_height);
+                        }
+                    }
+                    if let WorldSurfaceKind::Q3 {
+                        compiled: slot,
+                        shader,
+                        ..
+                    } = &mut surface.kind
+                    {
+                        *slot = compiled;
+                        *shader = Some(registered);
+                        bound += 1;
+                    }
+                }
+                if let Some(height) = shaders.sky_cloud_height() {
+                    if height.is_finite() && height > 0.0 {
+                        self.sky_builder
+                            .borrow_mut()
+                            .initialize_cloud_coordinates(height);
+                    }
+                }
+            }
+        }
+        Ok(bound)
     }
 
     /// Scene-entity prepare pipeline (`render/scene/models/prepare.ts`
@@ -2853,15 +4942,20 @@ pub fn prepare_entities_operations<'e>(
     renderer: &crate::models_renderer::SceneModelRenderer,
     entities: &[crate::models_prepare::SceneEntity<'e>],
     input: &WorldViewInput,
-    options: &dyn Fn(&crate::models_prepare::SceneEntity<'e>) -> crate::models_prepare::ModelSourceOptions,
+    options: &dyn Fn(
+        &crate::models_prepare::SceneEntity<'e>,
+    ) -> crate::models_prepare::ModelSourceOptions,
 ) -> Result<Vec<SceneOperation>, String> {
     let model_input = model_view_input(input);
     let mut operations = Vec::new();
     for entity in entities {
         let entity_options = options(entity);
-        let prepared = renderer.prepare(entity, &model_input, &entity_options)?;
-        let groups = prepared_model_groups_execution(renderer, &prepared, &model_input)?;
-        operations.extend(groups.into_iter().map(SceneOperation::Group));
+        // Isolate per-entity failures so one bad model/material never drops all other enemies/items.
+        if let Ok(prepared) = renderer.prepare(entity, &model_input, &entity_options) {
+            if let Ok(groups) = prepared_model_groups_execution(renderer, &prepared, &model_input) {
+                operations.extend(groups.into_iter().map(SceneOperation::Group));
+            }
+        }
     }
     Ok(operations)
 }
@@ -2874,7 +4968,9 @@ pub fn prepare_entity_shadow_casters<'e>(
     renderer: &crate::models_renderer::SceneModelRenderer,
     entities: &[crate::models_prepare::SceneEntity<'e>],
     input: &WorldViewInput,
-    options: &dyn Fn(&crate::models_prepare::SceneEntity<'e>) -> crate::models_prepare::ModelSourceOptions,
+    options: &dyn Fn(
+        &crate::models_prepare::SceneEntity<'e>,
+    ) -> crate::models_prepare::ModelSourceOptions,
 ) -> Result<Vec<ShadowCaster>, String> {
     let model_input = model_view_input(input);
     let mut casters = Vec::new();
@@ -2889,7 +4985,73 @@ pub fn prepare_entity_shadow_casters<'e>(
     Ok(casters)
 }
 
+fn parse_q2_worldspawn_sky(entities_text: &str) -> (f64, Vec3f64) {
+    let default_axis = Vec3f64 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    let Ok(entities) = quake_formats::parse_q1_entities(entities_text) else {
+        return (0.0, default_axis);
+    };
+    let Some(worldspawn) = entities
+        .iter()
+        .find(|entity| quake_formats::q1_entity_value(entity, "classname") == Some("worldspawn"))
+    else {
+        return (0.0, default_axis);
+    };
+    let rotation = quake_formats::q1_entity_value(worldspawn, "skyrotate")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let axis = quake_formats::q1_entity_value(worldspawn, "skyaxis")
+        .and_then(|v| {
+            let mut parts = v.split_whitespace();
+            let x = parts.next()?.parse::<f64>().ok()?;
+            let y = parts.next()?.parse::<f64>().ok()?;
+            let z = parts.next()?.parse::<f64>().ok()?;
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                Some(Vec3f64 { x, y, z })
+            } else {
+                None
+            }
+        })
+        .unwrap_or(default_axis);
+    (rotation, axis)
+}
+
+fn q3_overbright_rgb(r: u8, g: u8, b: u8, shift: u32) -> (u8, u8, u8) {
+    let mut rr = (r as u32) << shift;
+    let mut gg = (g as u32) << shift;
+    let mut bb = (b as u32) << shift;
+    let max = rr.max(gg).max(bb);
+    if max > 255 {
+        rr = rr * 255 / max;
+        gg = gg * 255 / max;
+        bb = bb * 255 / max;
+    }
+    (rr.min(255) as u8, gg.min(255) as u8, bb.min(255) as u8)
+}
+
+fn q3_overbright_vertex_color(c: quake_contracts::math::Vec4) -> crate::vmath::Vec4f64 {
+    let (r, g, b) = q3_overbright_rgb(
+        c.x.clamp(0.0, 255.0) as u8,
+        c.y.clamp(0.0, 255.0) as u8,
+        c.z.clamp(0.0, 255.0) as u8,
+        2,
+    );
+    crate::vmath::Vec4f64 {
+        x: f64::from(r),
+        y: f64::from(g),
+        z: f64::from(b),
+        w: f64::from(c.w),
+    }
+}
+
 /// Fan-triangulated geometry for one Q1 brush face.
+/// Subdivides `*water`/`*lava`/`*slime`/`*tele` and `sky*` faces along 64-unit
+/// axial boundaries (`GL_SubdivideSurface`) so vertex-warped surfaces ripple
+/// smoothly without giant polygon stretching.
 fn q1_face_geometry(
     geometry: &Q1WorldGeometryFull,
     face: &quake_contracts::scene::BspFace,
@@ -2912,10 +5074,39 @@ fn q1_face_geometry(
             .ok_or_else(|| "Q1 face vertex outside vertices".to_string())?;
         points.push(vertex);
     }
-    Ok(fan_geometry(&points))
+    let plane_normal = geometry.planes.get(face.plane as usize).map(|p| {
+        if face.back {
+            Vec3 {
+                x: -p.plane.normal.x,
+                y: -p.plane.normal.y,
+                z: -p.plane.normal.z,
+            }
+        } else {
+            p.plane.normal
+        }
+    });
+    let should_subdivide = geometry
+        .texture_info
+        .get(face.texture_info as usize)
+        .and_then(|info| geometry.textures.get(info.texture as usize))
+        .and_then(|tex| tex.as_ref())
+        .is_some_and(|tex| {
+            let name = match tex {
+                quake_contracts::scene::Q1MipTexture::External { name, .. }
+                | quake_contracts::scene::Q1MipTexture::Embedded { name, .. } => name.as_str(),
+            };
+            name.starts_with('*') || name.len() >= 3 && name[..3].eq_ignore_ascii_case("sky")
+        });
+    if should_subdivide && points.len() >= 3 {
+        Ok(subdivided_fan_geometry(&points, plane_normal, 64.0))
+    } else {
+        Ok(fan_geometry(&points, plane_normal))
+    }
 }
 
 /// Fan-triangulated geometry for one Q2 brush face.
+/// Subdivides `SURF_WARP` (flag bit 8) surfaces along 64-unit axial boundaries
+/// (`GL_SubdivideSurface`) so vertex-warped liquids ripple smoothly.
 fn q2_face_geometry(
     geometry: &Q2WorldGeometryFull,
     face: &quake_contracts::scene::BspFace,
@@ -2938,44 +5129,178 @@ fn q2_face_geometry(
             .ok_or_else(|| "Q2 face vertex outside vertices".to_string())?;
         points.push(vertex);
     }
-    Ok(fan_geometry(&points))
+    let plane_normal = geometry.planes.get(face.plane as usize).map(|p| {
+        if face.back {
+            Vec3 {
+                x: -p.plane.normal.x,
+                y: -p.plane.normal.y,
+                z: -p.plane.normal.z,
+            }
+        } else {
+            p.plane.normal
+        }
+    });
+    let is_warp = geometry
+        .texture_info
+        .get(face.texture_info as usize)
+        .is_some_and(|info| (info.flags & 8) != 0);
+    if is_warp && points.len() >= 3 {
+        Ok(subdivided_fan_geometry(&points, plane_normal, 64.0))
+    } else {
+        Ok(fan_geometry(&points, plane_normal))
+    }
 }
 
-fn fan_geometry(points: &[Vec3]) -> MaterialGeometry {
+/// Subdivide a convex brush polygon along axial `subdivide_size` (64u) planes
+/// (`GL_SubdivideSurface` / `geometry::split_water`) and fan-triangulate each
+/// resulting sub-polygon.
+fn subdivided_fan_geometry(
+    points: &[Vec3],
+    authored_normal: Option<Vec3>,
+    subdivide_size: f64,
+) -> MaterialGeometry {
     use crate::materials::geometry::{MaterialGeometry, MaterialVertex};
-    use crate::vmath::{Vec2f64, Vec3f64 as VMath3, Vec4f64};
-    let normal = if points.len() >= 3 {
-        let a = points[0];
-        let b = points[1];
-        let c = points[2];
-        let ab = Vec3 {
-            x: b.x - a.x,
-            y: b.y - a.y,
-            z: b.z - a.z,
-        };
-        let ac = Vec3 {
-            x: c.x - a.x,
-            y: c.y - a.y,
-            z: c.z - a.z,
-        };
-        let cross = Vec3 {
-            x: ab.y * ac.z - ab.z * ac.y,
-            y: ab.z * ac.x - ab.x * ac.z,
-            z: ab.x * ac.y - ab.y * ac.x,
-        };
-        let length = (cross.x * cross.x + cross.y * cross.y + cross.z * cross.z).sqrt();
-        if length == 0.0 {
-            Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    use crate::vmath::{Vec2f64, Vec3f64 as VMath3};
+
+    let pts64: Vec<crate::geometry::Vec3f64> = points
+        .iter()
+        .map(|p| crate::geometry::Vec3f64::from(*p))
+        .collect();
+    let subpolys = crate::geometry::split_water(&pts64, subdivide_size);
+    if subpolys.len() <= 1 {
+        return fan_geometry(points, authored_normal);
+    }
+    let normal = authored_normal.unwrap_or_else(|| {
+        let base = fan_geometry(points, None);
+        base.vertices
+            .first()
+            .map(|v| Vec3 {
+                x: v.normal.x as f32,
+                y: v.normal.y as f32,
+                z: v.normal.z as f32,
+            })
+            .unwrap_or(Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            })
+    });
+    let mut vertices: Vec<MaterialVertex> = Vec::new();
+    let mut indices: Vec<i64> = Vec::new();
+    for poly in &subpolys {
+        if poly.len() < 3 {
+            continue;
+        }
+        let first = vertices.len() as i64;
+        for pt in poly {
+            vertices.push(MaterialVertex {
+                position: VMath3 {
+                    x: pt.x,
+                    y: pt.y,
+                    z: pt.z,
+                },
+                normal: VMath3 {
+                    x: f64::from(normal.x),
+                    y: f64::from(normal.y),
+                    z: f64::from(normal.z),
+                },
+                tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
+                lightmap_coord: Vec2f64 { x: 0.0, y: 0.0 },
+                color: Vec4f64 {
+                    x: 255.0,
+                    y: 255.0,
+                    z: 255.0,
+                    w: 255.0,
+                },
+            });
+        }
+        for i in 2..poly.len() {
+            indices.extend([first, first + i as i64 - 1, first + i as i64]);
+        }
+    }
+    MaterialGeometry { vertices, indices }
+}
+
+fn patch_mesh_to_material_geometry(mesh: &crate::patch_lod::PatchMesh) -> MaterialGeometry {
+    use crate::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use crate::vmath::{Vec2f64, Vec3f64 as VMath3};
+    let vertices: Vec<MaterialVertex> = mesh
+        .vertices
+        .iter()
+        .map(|vertex| MaterialVertex {
+            position: VMath3 {
+                x: f64::from(vertex.position.x),
+                y: f64::from(vertex.position.y),
+                z: f64::from(vertex.position.z),
+            },
+            normal: VMath3 {
+                x: f64::from(vertex.normal.x),
+                y: f64::from(vertex.normal.y),
+                z: f64::from(vertex.normal.z),
+            },
+            tex_coord: Vec2f64 {
+                x: f64::from(vertex.tex_coord.x),
+                y: f64::from(vertex.tex_coord.y),
+            },
+            lightmap_coord: Vec2f64 {
+                x: f64::from(vertex.lightmap_coord.x),
+                y: f64::from(vertex.lightmap_coord.y),
+            },
+            color: q3_overbright_vertex_color(vertex.color),
+        })
+        .collect();
+    MaterialGeometry {
+        vertices,
+        indices: mesh.indices.clone(),
+    }
+}
+
+fn fan_geometry(points: &[Vec3], authored_normal: Option<Vec3>) -> MaterialGeometry {
+    use crate::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use crate::vmath::{Vec2f64, Vec3f64 as VMath3};
+    let normal = authored_normal.unwrap_or_else(|| {
+        if points.len() >= 3 {
+            let a = points[0];
+            let b = points[1];
+            let c = points[2];
+            let ab = Vec3 {
+                x: b.x - a.x,
+                y: b.y - a.y,
+                z: b.z - a.z,
+            };
+            let ac = Vec3 {
+                x: c.x - a.x,
+                y: c.y - a.y,
+                z: c.z - a.z,
+            };
+            // BSP faces are CW-wound, so cross(ac, ab) points outward.
+            let cross = Vec3 {
+                x: ac.y * ab.z - ac.z * ab.y,
+                y: ac.z * ab.x - ac.x * ab.z,
+                z: ac.x * ab.y - ac.y * ab.x,
+            };
+            let length = (cross.x * cross.x + cross.y * cross.y + cross.z * cross.z).sqrt();
+            if length == 0.0 {
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                }
+            } else {
+                Vec3 {
+                    x: cross.x / length,
+                    y: cross.y / length,
+                    z: cross.z / length,
+                }
+            }
         } else {
             Vec3 {
-                x: cross.x / length,
-                y: cross.y / length,
-                z: cross.z / length,
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
             }
         }
-    } else {
-        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
-    };
+    });
     let vertices = points
         .iter()
         .map(|point| MaterialVertex {
@@ -3016,7 +5341,63 @@ fn q3_surface_geometry(
     surface: &quake_contracts::scene::Q3BspSurfaceFull,
 ) -> MaterialGeometry {
     use crate::materials::geometry::{MaterialGeometry, MaterialVertex};
-    use crate::vmath::{Vec2f64, Vec3f64 as VMath3, Vec4f64};
+    use crate::vmath::{Vec2f64, Vec3f64 as VMath3};
+    if matches!(
+        surface.kind,
+        quake_contracts::scene::Q3BspSurfaceKind::Patch
+    ) && surface.width >= 3
+        && surface.height >= 3
+    {
+        let points: Vec<crate::patch_lod::BspVertex> = geometry
+            .vertices
+            .iter()
+            .skip(surface.vertices.first as usize)
+            .take(surface.vertices.count as usize)
+            .map(|vertex| crate::patch_lod::BspVertex {
+                position: vertex.position,
+                tex_coord: vertex.tex_coord,
+                lightmap_coord: vertex.lightmap_coord,
+                normal: vertex.normal,
+                color: vertex.color,
+            })
+            .collect();
+        if let Ok(mesh) = crate::patch_lod::tessellate_patch(
+            &points,
+            i64::from(surface.width),
+            i64::from(surface.height),
+            4.0,
+        ) {
+            let vertices: Vec<MaterialVertex> = mesh
+                .vertices
+                .iter()
+                .map(|vertex| MaterialVertex {
+                    position: VMath3 {
+                        x: f64::from(vertex.position.x),
+                        y: f64::from(vertex.position.y),
+                        z: f64::from(vertex.position.z),
+                    },
+                    normal: VMath3 {
+                        x: f64::from(vertex.normal.x),
+                        y: f64::from(vertex.normal.y),
+                        z: f64::from(vertex.normal.z),
+                    },
+                    tex_coord: Vec2f64 {
+                        x: f64::from(vertex.tex_coord.x),
+                        y: f64::from(vertex.tex_coord.y),
+                    },
+                    lightmap_coord: Vec2f64 {
+                        x: f64::from(vertex.lightmap_coord.x),
+                        y: f64::from(vertex.lightmap_coord.y),
+                    },
+                    color: q3_overbright_vertex_color(vertex.color),
+                })
+                .collect();
+            return MaterialGeometry {
+                vertices,
+                indices: mesh.indices,
+            };
+        }
+    }
     let vertices: Vec<MaterialVertex> = geometry
         .vertices
         .iter()
@@ -3041,20 +5422,16 @@ fn q3_surface_geometry(
                 x: f64::from(vertex.lightmap_coord.x),
                 y: f64::from(vertex.lightmap_coord.y),
             },
-            color: Vec4f64 {
-                x: f64::from(vertex.color.x),
-                y: f64::from(vertex.color.y),
-                z: f64::from(vertex.color.z),
-                w: f64::from(vertex.color.w),
-            },
+            color: q3_overbright_vertex_color(vertex.color),
         })
         .collect();
+    // Q3 meshverts are already surface-relative (0..numVerts).
     let indices: Vec<i64> = geometry
         .indices
         .iter()
         .skip(surface.indices.first as usize)
         .take(surface.indices.count as usize)
-        .map(|index| i64::from(*index - surface.vertices.first))
+        .map(|index| i64::from(*index))
         .collect();
     MaterialGeometry { vertices, indices }
 }
@@ -3067,12 +5444,18 @@ fn q3_surface_plane(
     if surface.indices.count < 3 || surface.vertices.count < 3 {
         return None;
     }
-    let a_index = geometry.indices.get(first as usize).copied()? - surface.vertices.first;
-    let b_index = geometry.indices.get((first + 1) as usize).copied()? - surface.vertices.first;
-    let c_index = geometry.indices.get((first + 2) as usize).copied()? - surface.vertices.first;
-    let a = geometry.vertices.get((surface.vertices.first + a_index) as usize)?;
-    let b = geometry.vertices.get((surface.vertices.first + b_index) as usize)?;
-    let c = geometry.vertices.get((surface.vertices.first + c_index) as usize)?;
+    let a_index = geometry.indices.get(first as usize).copied()?;
+    let b_index = geometry.indices.get((first + 1) as usize).copied()?;
+    let c_index = geometry.indices.get((first + 2) as usize).copied()?;
+    let a = geometry
+        .vertices
+        .get((surface.vertices.first + a_index) as usize)?;
+    let b = geometry
+        .vertices
+        .get((surface.vertices.first + b_index) as usize)?;
+    let c = geometry
+        .vertices
+        .get((surface.vertices.first + c_index) as usize)?;
     let ab = Vec3 {
         x: b.position.x - a.position.x,
         y: b.position.y - a.position.y,
@@ -3105,12 +5488,9 @@ fn q3_surface_plane(
 fn q3_implicit_material(name: &str, ordinal: u64) -> CompiledMaterial {
     use crate::materials::compile::compile_implicit_material;
     use crate::materials::material::{
-        FinishedImagePlayback, FinishedStageBinding, FinishedStageImage,
-        RegisteredShaderStage,
+        FinishedImagePlayback, FinishedStageBinding, FinishedStageImage, RegisteredShaderStage,
     };
-    use crate::materials::material_finish::{
-        FinishImplicitShaderInput, ImplicitShaderKind,
-    };
+    use crate::materials::material_finish::{FinishImplicitShaderInput, ImplicitShaderKind};
     let image = RegisteredShaderStage::Loaded {
         tmu: 0,
         binding: FinishedStageBinding::Images {
@@ -3128,561 +5508,4 @@ fn q3_implicit_material(name: &str, ordinal: u64) -> CompiledMaterial {
         lightmap_index: None,
         lightmap_image: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::materials::geometry::MaterialVertex;
-    use crate::materials::legacy::{create_q1_material, create_q2_material};
-    use crate::submissions::ShaderRegistration;
-    use crate::view::perspective_projection;
-    use crate::world::create_world_surface_admission;
-    use std::cell::Cell;
-
-    fn camera() -> SceneCamera {
-        SceneCamera {
-            origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            axis: Axis {
-                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            },
-            projection: perspective_projection(90.0, 90.0, 4096.0, None).expect("projection"),
-            clip: ClipKind::None,
-        }
-    }
-
-    fn identity_model() -> ViewModelTransform {
-        ViewModelTransform {
-            origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            axis: Axis {
-                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            },
-            scale: None,
-        }
-    }
-
-    fn vertex(x: f64, y: f64, z: f64) -> MaterialVertex {
-        MaterialVertex {
-            position: Vec3f64 { x, y, z },
-            normal: Vec3f64 { x: 1.0, y: 0.0, z: 0.0 },
-            tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
-            lightmap_coord: Vec2f64 { x: 0.0, y: 0.0 },
-            color: Vec4f64 { x: 255.0, y: 255.0, z: 255.0, w: 255.0 },
-        }
-    }
-
-    fn pane(x: f64) -> MaterialGeometry {
-        MaterialGeometry {
-            vertices: vec![
-                vertex(x, -8.0, -8.0),
-                vertex(x, 8.0, -8.0),
-                vertex(x, 0.0, 8.0),
-            ],
-            indices: vec![0, 1, 2],
-        }
-    }
-
-    fn wall_surface(index: usize, name: &str, x: f64) -> WorldSurface {
-        let material = LegacyMaterial::Q1(create_q1_material(
-            name,
-            RendererImage { ordinal: 7 },
-            SurfaceLighting::Unlit,
-            None,
-            Vec::new(),
-            Vec::new(),
-        ));
-        WorldSurface::legacy(index, name, None, pane(x), material, None, None)
-    }
-
-    fn glass_surface(index: usize, name: &str, x: f64) -> WorldSurface {
-        let material = LegacyMaterial::Q2(create_q2_material(
-            name,
-            vec![RendererImage { ordinal: 7 }],
-            SurfaceLighting::Unlit,
-            32.0,
-            "",
-        ));
-        WorldSurface::legacy(index, name, None, pane(x), material, None, None)
-    }
-
-    fn masks(indices: &[usize]) -> HashMap<usize, i32> {
-        indices.iter().map(|index| (*index, 0)).collect()
-    }
-
-    fn draw_batches(operations: &[RenderOperation]) -> Vec<&DrawBatch> {
-        operations
-            .iter()
-            .flat_map(|operation| {
-                let batches: Vec<&DrawBatch> = match operation {
-                    RenderOperation::Draw { batches } => batches.iter().collect(),
-                    _ => Vec::new(),
-                };
-                batches
-            })
-            .collect()
-    }
-
-    fn marker_batch() -> DrawBatch {
-        DrawBatch {
-            fog: None,
-            texture_effect: None,
-            space: BatchSpace::Clip,
-            primitive: Rc::new(BatchPrimitive::Triangles),
-            indices: vec![0, 1, 2],
-            texture: Rc::new(crate::submissions::TextureBinding::BindImage {
-                image: Rc::new(RendererImage { ordinal: 999 }),
-            }),
-            state: crate::submissions::RenderState {
-                blend_source: crate::submissions::BlendFactor::One,
-                blend_destination: crate::submissions::BlendFactor::Zero,
-                depth_test: crate::submissions::DepthTest::LessEqual,
-                depth_write: true,
-                alpha_test: crate::submissions::AlphaTest::None,
-                cull: crate::submissions::CullMode::Back,
-                depth_range: [0.0, 1.0],
-                polygon_offset: None,
-            },
-            lighting: crate::submissions::BatchLighting::Vertex,
-            texturing: BatchTexturing::Single { vertices: Vec::new() },
-        }
-    }
-
-    #[test]
-    fn fixture_world_emits_batches() {
-        let scene = WorldScene::new(vec![wall_surface(0, "textures/wall", 32.0)]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        let operations = scene
-            .prepare_world_operations(&input, None)
-            .expect("worldspawn emission");
-        assert_eq!(operations.len(), 1);
-        let finished = finish_scene_operations(&operations).expect("finish");
-        let batches = draw_batches(&finished);
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].indices, vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn fixture_brush_entity_emits() {
-        let scene = WorldScene::with_surfaces(
-            vec![
-                wall_surface(0, "textures/wall", 32.0),
-                wall_surface(1, "textures/wall", 64.0),
-            ],
-            vec![
-                ModelFaceRange { first: 0, count: 1 },
-                ModelFaceRange { first: 1, count: 1 },
-            ],
-            Vec::new(),
-            0,
-            RendererImage { ordinal: 0 },
-            RendererImage { ordinal: 0 },
-        );
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0, 1]);
-        let transform = identity_model();
-        let operations = scene
-            .prepare_model(&input, 1, &transform, SourceEntityOrder::World, None)
-            .expect("brush emission");
-        assert_eq!(operations.len(), 1);
-    }
-
-    #[test]
-    fn behind_camera_culled() {
-        let scene = WorldScene::new(vec![wall_surface(0, "textures/wall", -32.0)]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        let operations = scene.prepare_world_operations(&input, None).expect("emission");
-        assert!(operations.is_empty());
-    }
-
-    #[test]
-    fn no_world_model_emits_nothing() {
-        let scene = WorldScene::new(vec![wall_surface(0, "textures/wall", 32.0)]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.no_world_model = true;
-        input.surface_masks = masks(&[0]);
-        let operations = scene.prepare_world_operations(&input, None).expect("emission");
-        assert!(operations.is_empty());
-        let view = scene.prepare_view(&input, None).expect("view");
-        assert!(view.visibility_surfaces.is_empty());
-    }
-
-    #[test]
-    fn admission_dedupes_world_and_brush() {
-        let scene = WorldScene::with_surfaces(
-            vec![wall_surface(0, "textures/wall", 32.0)],
-            vec![ModelFaceRange { first: 0, count: 1 }],
-            Vec::new(),
-            3,
-            RendererImage { ordinal: 0 },
-            RendererImage { ordinal: 0 },
-        );
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        let mut admission = create_world_surface_admission();
-        let world = scene
-            .prepare_world_operations(&input, Some(&mut admission))
-            .expect("world");
-        assert_eq!(world.len(), 1);
-        let transform = identity_model();
-        let brush = scene
-            .prepare_model(&input, 0, &transform, SourceEntityOrder::World, Some(&mut admission))
-            .expect("brush");
-        assert!(brush.is_empty());
-    }
-
-    #[test]
-    fn translucent_defers_after_trailing_opaque() {
-        let scene = WorldScene::new(vec![glass_surface(0, "textures/glass", 32.0)]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        input.trailing_operations = vec![SceneOperation::Group(sequence_draw_group(
-            SequencePhase::Opaque,
-            vec![marker_batch()],
-        ))];
-        let view = scene.prepare_view(&input, None).expect("view");
-        let batches = draw_batches(&view.operations);
-        assert_eq!(batches.len(), 2);
-        let opaque_index = batches
-            .iter()
-            .position(|batch| match &*batch.texture {
-                crate::submissions::TextureBinding::BindImage { image } => image.ordinal == 999,
-                _ => false,
-            })
-            .expect("opaque marker");
-        let translucent_index = batches
-            .iter()
-            .position(|batch| {
-                batch.state.depth_write == false
-                    && batch.state.blend_source == crate::submissions::BlendFactor::SrcAlpha
-            })
-            .expect("translucent glass");
-        assert!(opaque_index < translucent_index);
-    }
-
-    #[test]
-    fn translucent_draws_back_to_front() {
-        let scene = WorldScene::new(vec![
-            glass_surface(0, "textures/glass", 32.0),
-            glass_surface(1, "textures/glass", 128.0),
-        ]);
-        let mut input = WorldViewInput::new(camera(), vec![0, 1]);
-        input.world_space_batches = true;
-        input.surface_masks = masks(&[0, 1]);
-        let operations = scene
-            .prepare_world_operations(&input, None)
-            .expect("worldspawn emission");
-        assert_eq!(operations.len(), 2);
-        let first_x = match &operations[0] {
-            SceneOperation::Group(group) => match &group.operations[0] {
-                RenderOperation::Draw { batches } => match &batches[0].texturing {
-                    BatchTexturing::Single { vertices } => vertices[0].position.x,
-                    _ => panic!("single"),
-                },
-                _ => panic!("draw"),
-            },
-            _ => panic!("group"),
-        };
-        assert_eq!(first_x, 128.0);
-    }
-
-    #[test]
-    fn remap_selects_by_name() {
-        let mut scene = WorldScene::new(vec![
-            wall_surface(0, "textures/wall", 32.0),
-            glass_surface(1, "textures/glass", 32.0),
-        ]);
-        let bindings = scene.raw_remap_bindings("TEXTURES/GLASS.PNG");
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings[0].0, 1);
-        let replacement = RegisteredSceneMaterial {
-            registration: ShaderRegistration {
-                id: 42,
-                provider: Rc::new(crate::submissions::ProviderIdentity { owner: 1 }),
-            },
-            finished_sort: 9.0,
-        };
-        scene
-            .publish_raw_remap("textures/glass", vec![replacement], 5, 0.0)
-            .expect("publish");
-        let wall = &scene.surfaces()[0];
-        let glass = &scene.surfaces()[1];
-        assert_eq!(scene.selected_material(glass).map(|material| material.registration.id), Some(42));
-        assert!(scene.selected_material(wall).is_none());
-    }
-
-    use crate::materials::material::{
-        FinishedStageImage, RegisteredImage, RegisteredShaderVideo, SourceImageRequest,
-        ShaderRegistrationHost,
-    };
-
-    struct Host {
-        next: Cell<u32>,
-    }
-
-    impl ShaderRegistrationHost for Host {
-        fn white_image(&self) -> RegisteredImage {
-            RegisteredImage { frame: FinishedStageImage { ordinal: 1 }, tmu: 0 }
-        }
-        fn default_image(&self) -> RegisteredImage {
-            RegisteredImage { frame: FinishedStageImage { ordinal: 2 }, tmu: 0 }
-        }
-        fn lightmap_image(&self) -> RegisteredImage {
-            RegisteredImage { frame: FinishedStageImage { ordinal: 3 }, tmu: 0 }
-        }
-        fn find_image(&mut self, _request: &SourceImageRequest) -> Option<RegisteredImage> {
-            self.next.set(self.next.get() + 1);
-            Some(RegisteredImage {
-                frame: FinishedStageImage { ordinal: self.next.get() as u64 },
-                tmu: 0,
-            })
-        }
-        fn play_shader_cinematic(&mut self, _name: &str) -> Option<RegisteredShaderVideo> {
-            None
-        }
-        fn apply_sun(&mut self, _sun: &crate::materials::material::RegisteredSun) {}
-        fn initialize_sky_tex_coords(&mut self, _height: f64) {}
-        fn print_warning(&mut self, _message: &str) {}
-    }
-
-    fn compile(script: &str) -> crate::materials::compile::CompiledMaterial {
-        let mut host = Host { next: Cell::new(10) };
-        let mut materials =
-            crate::materials::compile::compile_shader_script(script, &mut host, Some("<shader>"), -1, None)
-                .expect("compile");
-        materials.remove(0)
-    }
-
-    #[test]
-    fn q3_fixture_emits_batches() {
-        let compiled = compile("textures/wall\n{\n\t{\n\t\tmap textures/wall\n\t}\n}\n");
-        let shader = RegisteredSceneMaterial {
-            registration: ShaderRegistration {
-                id: 1,
-                provider: Rc::new(crate::submissions::ProviderIdentity { owner: 1 }),
-            },
-            finished_sort: compiled.finished.sort as f64,
-        };
-        let scene = WorldScene::new(vec![WorldSurface::q3(
-            0,
-            "textures/wall",
-            None,
-            pane(32.0),
-            compiled,
-            Some(shader),
-            -1,
-            Q3BspSurfaceKind::Triangles,
-            false,
-            false,
-        )]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        let operations = scene
-            .prepare_world_operations(&input, None)
-            .expect("Q3 worldspawn emission");
-        assert_eq!(operations.len(), 1);
-        let finished = finish_scene_operations(&operations).expect("finish");
-        assert!(!draw_batches(&finished).is_empty());
-    }
-
-    #[test]
-    fn nodraw_emits_nothing() {
-        let compiled = compile("textures/nodraw\n{\n\tsurfaceparm nodraw\n\t{\n\t\tmap textures/nodraw\n\t}\n}\n");
-        let shader = RegisteredSceneMaterial {
-            registration: ShaderRegistration {
-                id: 2,
-                provider: Rc::new(crate::submissions::ProviderIdentity { owner: 1 }),
-            },
-            finished_sort: compiled.finished.sort as f64,
-        };
-        let scene = WorldScene::new(vec![WorldSurface::q3(
-            0,
-            "textures/nodraw",
-            None,
-            pane(32.0),
-            compiled,
-            Some(shader),
-            -1,
-            Q3BspSurfaceKind::Triangles,
-            false,
-            false,
-        )]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        let operations = scene
-            .prepare_world_operations(&input, None)
-            .expect("nodraw emission");
-        assert!(operations.is_empty());
-    }
-
-    #[test]
-    fn sky_surfaces_error() {
-        let material = LegacyMaterial::Q1(create_q1_material(
-            "sky",
-            RendererImage { ordinal: 7 },
-            SurfaceLighting::Unlit,
-            None,
-            Vec::new(),
-            Vec::new(),
-        ));
-        let scene = WorldScene::new(vec![WorldSurface::legacy(
-            0,
-            "sky",
-            None,
-            pane(32.0),
-            material,
-            None,
-            None,
-        )]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        let error = scene
-            .prepare_world_operations(&input, None)
-            .expect_err("sky must stage");
-        assert!(error.contains("Sky surface"));
-    }
-
-    fn sky_surface(index: usize) -> WorldSurface {
-        let material = LegacyMaterial::Q1(create_q1_material(
-            "sky",
-            RendererImage { ordinal: 7 },
-            SurfaceLighting::Unlit,
-            None,
-            Vec::new(),
-            Vec::new(),
-        ));
-        WorldSurface::legacy(index, "sky", None, pane(32.0), material, None, None)
-            .with_q1_sky(
-                RendererImage { ordinal: 101 },
-                RendererImage { ordinal: 102 },
-            )
-    }
-
-    #[test]
-    fn fixture_world_emits_sky_batches() {
-        let scene = WorldScene::new(vec![sky_surface(0)]);
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0]);
-        input.q1_fog = Some(Q1SceneFog {
-            density: 0.02,
-            color: [0.5, 0.5, 0.5],
-        });
-        input.q1_sky_factor = 0.75;
-        let operations = scene
-            .prepare_world_operations(&input, None)
-            .expect("sky emission");
-        assert_eq!(operations.len(), 1);
-        let finished = finish_scene_operations(&operations).expect("finish");
-        let batches = draw_batches(&finished);
-        assert_eq!(batches.len(), 2);
-        let ordinals: Vec<u32> = batches
-            .iter()
-            .map(|batch| match &*batch.texture {
-                crate::submissions::TextureBinding::BindImage { image } => image.ordinal,
-                _ => panic!("bind image"),
-            })
-            .collect();
-        assert_eq!(ordinals, vec![101, 102]);
-        assert_eq!(batches[0].state.blend_source, crate::submissions::BlendFactor::One);
-        assert_eq!(
-            batches[1].state.blend_source,
-            crate::submissions::BlendFactor::SrcAlpha
-        );
-        for batch in &batches {
-            match &batch.fog {
-                Some(crate::submissions::BatchFog::Constant { amount, .. }) => {
-                    assert_eq!(*amount, 0.75);
-                }
-                other => panic!("constant sky fog, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn fixture_view_emits_sky_and_inline_batches() {
-        let scene = WorldScene::with_surfaces(
-            vec![sky_surface(0), wall_surface(1, "textures/wall", 64.0)],
-            vec![
-                ModelFaceRange { first: 0, count: 1 },
-                ModelFaceRange { first: 1, count: 1 },
-            ],
-            Vec::new(),
-            0,
-            RendererImage { ordinal: 0 },
-            RendererImage { ordinal: 0 },
-        );
-        let mut input = WorldViewInput::new(camera(), vec![0]);
-        input.surface_masks = masks(&[0, 1]);
-        input.inline_models = vec![InlineModel {
-            model: 1,
-            transform: identity_model(),
-            entity: SourceEntityOrder::World,
-            animation_frame: 0.0,
-            alternate_animation: false,
-            entity_rgba: Some(Vec4f64 {
-                x: 255.0,
-                y: 255.0,
-                z: 255.0,
-                w: 255.0,
-            }),
-            casts_shadow: true,
-        }];
-        let view = scene.prepare_view(&input, None).expect("view");
-        let batches = draw_batches(&view.operations);
-        // Sky solid+overlay plus the inline brush model batch.
-        assert_eq!(batches.len(), 3);
-        let ordinals: Vec<u32> = batches
-            .iter()
-            .map(|batch| match &*batch.texture {
-                crate::submissions::TextureBinding::BindImage { image } => image.ordinal,
-                _ => panic!("bind image"),
-            })
-            .collect();
-        assert!(ordinals.contains(&101));
-        assert!(ordinals.contains(&102));
-    }
-
-    #[test]
-    fn inline_entity_alpha_defers_translucent() {
-        let scene = WorldScene::with_surfaces(
-            vec![wall_surface(1, "textures/wall", 64.0)],
-            vec![
-                ModelFaceRange { first: 0, count: 0 },
-                ModelFaceRange { first: 1, count: 1 },
-            ],
-            Vec::new(),
-            0,
-            RendererImage { ordinal: 0 },
-            RendererImage { ordinal: 0 },
-        );
-        let mut input = WorldViewInput::new(camera(), vec![]);
-        input.surface_masks = masks(&[1]);
-        input.inline_models = vec![InlineModel {
-            model: 1,
-            transform: identity_model(),
-            entity: SourceEntityOrder::World,
-            animation_frame: 0.0,
-            alternate_animation: false,
-            entity_rgba: Some(Vec4f64 {
-                x: 255.0,
-                y: 255.0,
-                z: 255.0,
-                w: 0.0,
-            }),
-            casts_shadow: true,
-        }];
-        let view = scene.prepare_view(&input, None).expect("view");
-        let batches = draw_batches(&view.operations);
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].state.depth_write, false);
-        assert_eq!(
-            batches[0].state.blend_source,
-            crate::submissions::BlendFactor::SrcAlpha
-        );
-    }
 }

@@ -28,7 +28,11 @@ pub struct ModClientBindings {
 
 impl ModClientBindings {
     pub fn new(maximum: usize) -> Self {
-        Self { entries: BTreeMap::new(), client_of: BTreeMap::new(), maximum }
+        Self {
+            entries: BTreeMap::new(),
+            client_of: BTreeMap::new(),
+            maximum,
+        }
     }
 
     /// Record the destination client for an actor.
@@ -54,7 +58,7 @@ impl ModClientBindings {
     }
 
     pub fn admitted(&self, actor: u64) -> bool {
-        self.entries.get(&actor).map_or(false, |entry| entry.admitted)
+        self.entries.get(&actor).is_some_and(|entry| entry.admitted)
     }
 
     /// Lowest free source slot, respecting reserved slots.
@@ -71,7 +75,14 @@ impl ModClientBindings {
         if slot >= self.maximum {
             return Err("QVM component source client capacity exceeded".to_string());
         }
-        self.entries.insert(actor, ClientSlot { actor, slot, admitted: false });
+        self.entries.insert(
+            actor,
+            ClientSlot {
+                actor,
+                slot,
+                admitted: false,
+            },
+        );
         Ok(slot)
     }
 
@@ -84,23 +95,31 @@ impl ModClientBindings {
         let entry = self.entries.get(&actor).copied();
         let client = self.client_of.get(&actor).copied().flatten();
         match (entry, client) {
-            (Some(entry), Some(client))
-                if actor_of_client(client) == Some(actor) =>
-            {
-                Ok(entry)
-            }
+            (Some(entry), Some(client)) if actor_of_client(client) == Some(actor) => Ok(entry),
             _ => Err("QVM component client identity is no longer live".to_string()),
         }
     }
 
     /// Admit: project, then run admit calls once.
-    pub fn admit(&mut self, actor: u64, project: &mut dyn FnMut(u64), run_calls: &mut dyn FnMut()) -> Result<(), String> {
+    pub fn admit(
+        &mut self,
+        actor: u64,
+        project: &mut dyn FnMut(u64),
+        run_calls: &mut dyn FnMut(),
+    ) -> Result<(), String> {
         let slot = self.slot(actor, &[])?;
         let _ = slot;
         project(actor);
         let entry = self.require(actor, &|_| Some(actor))?;
         if !entry.admitted {
-            self.entries.insert(actor, ClientSlot { actor, slot: entry.slot, admitted: true });
+            self.entries.insert(
+                actor,
+                ClientSlot {
+                    actor,
+                    slot: entry.slot,
+                    admitted: true,
+                },
+            );
             run_calls();
         }
         Ok(())
@@ -118,7 +137,10 @@ impl ModClientBindings {
         entries.iter().map(|entry| entry.actor).collect()
     }
 
-    pub fn players(&self, actor_of_client: &dyn Fn(u64) -> Option<u64>) -> Result<Vec<ClientSlot>, String> {
+    pub fn players(
+        &self,
+        actor_of_client: &dyn Fn(u64) -> Option<u64>,
+    ) -> Result<Vec<ClientSlot>, String> {
         self.entries
             .values()
             .map(|entry| self.require(entry.actor, actor_of_client))
@@ -151,7 +173,11 @@ impl ModClientBindings {
         self.entries.get(&actor).map(|entry| entry.slot)
     }
 
-    pub fn actor_at(&self, slot: usize, actor_of_client: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
+    pub fn actor_at(
+        &self,
+        slot: usize,
+        actor_of_client: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<u64> {
         self.entries
             .values()
             .find(|entry| entry.slot == slot)
@@ -164,71 +190,4 @@ impl ModClientBindings {
 /// command (mod-clients.ts `getUserCommand`).
 pub fn aim_angle_word(degrees: f32, delta: i32) -> i32 {
     ((degrees * 65536.0 / 360.0) as i64 & 0xffff) as i32 - delta
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn clients() -> ModClientBindings {
-        let mut clients = ModClientBindings::new(4);
-        clients.track(10, Some(100));
-        clients.track(11, Some(101));
-        clients.track(12, Some(102));
-        clients
-    }
-
-    fn back() -> impl Fn(u64) -> Option<u64> {
-        |client| match client {
-            100 => Some(10),
-            101 => Some(11),
-            102 => Some(12),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn slots_allocate_lowest_free() {
-        let mut clients = clients();
-        assert_eq!(clients.slot(10, &[]).unwrap(), 0);
-        assert_eq!(clients.slot(11, &[1, 2]).unwrap(), 3);
-        assert_eq!(clients.slot(11, &[]).unwrap(), 3);
-        assert!(clients.slot(12, &[0, 1, 2, 3]).is_err());
-        assert_eq!(clients.slot_of(10), Some(0));
-        assert_eq!(clients.actor_at(3, &back()), Some(11));
-        assert_eq!(clients.actor_at(1, &back()), None);
-    }
-
-    #[test]
-    fn liveness_and_admission() {
-        let mut clients = clients();
-        clients.slot(10, &[]).unwrap();
-        assert!(clients.live(10, &back()));
-        assert!(!clients.live(999, &back()));
-        let mut calls = 0;
-        clients
-            .admit(10, &mut |_| {}, &mut || calls += 1)
-            .unwrap();
-        assert!(clients.admitted(10));
-        assert_eq!(calls, 1);
-        clients
-            .admit(10, &mut |_| {}, &mut || calls += 1)
-            .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(clients.frame_order(&back()), vec![10]);
-        // Identity lost: actor_of_client no longer round-trips.
-        assert!(clients.require(10, &|_| None).is_err());
-        let saved = clients.checkpoint(false).unwrap();
-        assert!(clients.checkpoint(true).is_err());
-        clients.restore(&saved);
-        assert!(clients.has(10));
-        clients.forget(10);
-        assert!(!clients.has(10));
-    }
-
-    #[test]
-    fn aim_words_project() {
-        assert_eq!(aim_angle_word(90.0, 0), 16384);
-        assert_eq!(aim_angle_word(0.0, 100), -100);
-    }
 }

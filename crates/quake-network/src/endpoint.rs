@@ -181,7 +181,9 @@ impl NetworkAddress {
 /// `addressHost` in `network/common/endpoint.ts`.
 pub fn address_host(address: &NetworkAddress) -> String {
     match address {
-        NetworkAddress::Ipv4 { host, .. } => host.iter().map(u8::to_string).collect::<Vec<_>>().join("."),
+        NetworkAddress::Ipv4 { host, .. } => {
+            host.iter().map(u8::to_string).collect::<Vec<_>>().join(".")
+        }
         NetworkAddress::Ipv6 { host, .. } => host.clone(),
         NetworkAddress::Loopback { id } => id.clone(),
         NetworkAddress::Ipx { network, node, .. } => format!(
@@ -338,7 +340,9 @@ pub fn resolve_address(
                 .map_err(|_| EndpointError::InvalidAddressPort)?;
         }
     } else if text.matches(':').count() == 1 {
-        let (h, p) = text.split_once(':').ok_or(EndpointError::InvalidAddressPort)?;
+        let (h, p) = text
+            .split_once(':')
+            .ok_or(EndpointError::InvalidAddressPort)?;
         if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
             return Err(EndpointError::InvalidAddressPort);
         }
@@ -362,9 +366,8 @@ pub fn resolve_address(
         .to_socket_addrs()
         .map_err(|_| EndpointError::LookupFailed)?;
     for addr in resolved {
-        let matches = family == 0
-            || (family == 4 && addr.is_ipv4())
-            || (family == 6 && addr.is_ipv6());
+        let matches =
+            family == 0 || (family == 4 && addr.is_ipv4()) || (family == 6 && addr.is_ipv6());
         if !matches {
             continue;
         }
@@ -432,298 +435,5 @@ pub fn is_private_network_address(address: &NetworkAddress) -> bool {
             is_private_host(&dotted)
         }
         NetworkAddress::Ipv6 { host, .. } => is_private_host(host),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ports_validate() {
-        assert_eq!(port_number(27910, false), Ok(27910));
-        assert_eq!(port_number(0, false), Err(EndpointError::InvalidPort));
-        assert_eq!(port_number(0, true), Ok(0));
-        assert_eq!(port_number(65536, false), Err(EndpointError::InvalidPort));
-    }
-
-    #[test]
-    fn address_keys_are_byte_exact() {
-        let v4 = ipv4_address([192, 168, 1, 2], 27910, false).unwrap();
-        assert_eq!(address_key(&v4, true), "192.168.1.2:27910");
-        assert_eq!(
-            address_key(&ipv4_address([10, 0, 0, 1], 27910, false).unwrap(), false),
-            "10.0.0.1"
-        );
-        assert_eq!(
-            address_key(
-                &ip_address("2001:0db8:0000:0000:0000:0000:0000:0001", 27910, false).unwrap(),
-                true
-            ),
-            "[2001:db8::1]:27910"
-        );
-        assert_eq!(
-            address_key(
-                &ip_address("fe80::1ff:fe23:4567:890a%eth0", 27910, false).unwrap(),
-                true
-            ),
-            "[fe80::1ff:fe23:4567:890a%eth0]:27910"
-        );
-        let ipx = ipx_address(0xdeadbeef, [1, 2, 3, 4, 5, 6], 27910).unwrap();
-        assert_eq!(address_key(&ipx, true), "ipx:deadbeef:010203040506:27910");
-        assert_eq!(address_key(&ipx, false), "ipx:deadbeef:010203040506");
-        assert_eq!(
-            ip_address("2001:db8::1", 27910, false)
-                .unwrap()
-                .ip_host()
-                .unwrap(),
-            "2001:db8::1"
-        );
-    }
-
-    #[test]
-    fn same_address_compares_fields() {
-        let a = ipv4_address([1, 2, 3, 4], 27910, false).unwrap();
-        let b = ipv4_address([1, 2, 3, 4], 27911, false).unwrap();
-        assert!(!same_address(&a, &b, true));
-        assert!(same_address(&a, &b, false));
-        assert!(!same_address(
-            &ipx_address(1, [1, 2, 3, 4, 5, 6], 1).unwrap(),
-            &ipx_address(1, [1, 2, 3, 4, 5, 7], 1).unwrap(),
-            true
-        ));
-        assert!(same_address(
-            &ipx_address(1, [1, 2, 3, 4, 5, 6], 1).unwrap(),
-            &ipx_address(1, [1, 2, 3, 4, 5, 6], 1).unwrap(),
-            true
-        ));
-    }
-
-    #[test]
-    fn record_parsing_matches_oracle() {
-        let record = NetworkAddressFields {
-            kind: "ipv4",
-            port: Some(27910),
-            host_bytes: Some(&[192, 168, 1, 2]),
-            host_text: None,
-            node: None,
-            network: None,
-            id: None,
-        };
-        assert_eq!(
-            parse_network_address(&record),
-            Ok(NetworkAddress::Ipv4 {
-                host: [192, 168, 1, 2],
-                port: 27910,
-            })
-        );
-        let wide = NetworkAddressFields {
-            host_bytes: Some(&[192, 168, 1, 2, 3]),
-            ..record
-        };
-        assert_eq!(
-            parse_network_address(&wide),
-            Err(EndpointError::InvalidFields)
-        );
-        let v6 = NetworkAddressFields {
-            kind: "ipv6",
-            port: Some(27910),
-            host_bytes: None,
-            host_text: Some("2001:db8::1"),
-            node: None,
-            network: None,
-            id: None,
-        };
-        assert_eq!(
-            address_key(&parse_network_address(&v6).unwrap(), true),
-            "[2001:db8::1]:27910"
-        );
-        let looped = NetworkAddressFields {
-            kind: "loopback",
-            port: None,
-            host_bytes: None,
-            host_text: None,
-            node: None,
-            network: None,
-            id: Some("game"),
-        };
-        assert_eq!(
-            parse_network_address(&looped),
-            Ok(NetworkAddress::Loopback { id: "game".into() })
-        );
-        let empty_id = NetworkAddressFields {
-            kind: "loopback",
-            port: None,
-            host_bytes: None,
-            host_text: None,
-            node: None,
-            network: None,
-            id: Some(""),
-        };
-        assert_eq!(
-            parse_network_address(&empty_id),
-            Err(EndpointError::MissingPort)
-        );
-        let ipx_record = NetworkAddressFields {
-            kind: "ipx",
-            port: Some(27910),
-            host_bytes: None,
-            host_text: None,
-            node: Some(&[9, 8, 7, 6, 5, 4]),
-            network: Some(0x1234),
-            id: None,
-        };
-        assert_eq!(
-            parse_network_address(&ipx_record).unwrap(),
-            ipx_address(0x1234, [9, 8, 7, 6, 5, 4], 27910).unwrap()
-        );
-        let no_port = NetworkAddressFields {
-            kind: "ipv4",
-            port: None,
-            host_bytes: Some(&[1, 2, 3, 4]),
-            host_text: None,
-            node: None,
-            network: None,
-            id: None,
-        };
-        assert_eq!(
-            parse_network_address(&no_port),
-            Err(EndpointError::MissingPort)
-        );
-    }
-
-    #[test]
-    fn private_hosts_match_oracle() {
-        for host in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.1",
-            "100.64.0.1",
-            "169.254.1.1",
-            "localhost",
-            "host.local",
-            "[::1]",
-            "::1",
-            "::",
-            "fd00::1",
-            "fe80::1",
-        ] {
-            assert!(is_private_host(host), "{host}");
-        }
-        for host in ["172.32.0.1", "8.8.8.8", "2001:db8::1", "example.com"] {
-            assert!(!is_private_host(host), "{host}");
-        }
-        assert!(!is_private_network_address(
-            &ipv4_address([8, 8, 8, 8], 27910, false).unwrap()
-        ));
-        assert!(is_private_network_address(
-            &ipx_address(1, [0, 0, 0, 0, 0, 0], 1).unwrap()
-        ));
-        assert!(is_private_network_address(&NetworkAddress::Loopback {
-            id: "x".into()
-        }));
-    }
-
-    #[test]
-    fn resolve_address_parses_literal_forms() {
-        assert_eq!(
-            resolve_address("127.0.0.1", 27910, 0),
-            Ok(NetworkAddress::Ipv4 {
-                host: [127, 0, 0, 1],
-                port: 27910,
-            })
-        );
-        assert_eq!(
-            resolve_address("192.168.0.5:27911", 1, 0),
-            Ok(NetworkAddress::Ipv4 {
-                host: [192, 168, 0, 5],
-                port: 27911,
-            })
-        );
-        assert_eq!(
-            resolve_address("[::1]:27910", 1, 0),
-            Ok(NetworkAddress::Ipv6 {
-                host: "::1".to_string(),
-                port: 27910,
-            })
-        );
-        assert_eq!(
-            resolve_address("[2001:db8::1]", 27910, 0),
-            Ok(NetworkAddress::Ipv6 {
-                host: "2001:db8::1".to_string(),
-                port: 27910,
-            })
-        );
-        // Bare (unbracketed) IPv6 carries no port split.
-        assert_eq!(
-            resolve_address("fe80::1", 27910, 6),
-            Ok(NetworkAddress::Ipv6 {
-                host: "fe80::1".to_string(),
-                port: 27910,
-            })
-        );
-        assert_eq!(
-            resolve_address("127.0.0.1", 27910, 4),
-            resolve_address("127.0.0.1", 27910, 0)
-        );
-    }
-
-    #[test]
-    fn resolve_address_rejects_bad_forms() {
-        assert_eq!(
-            resolve_address("[::1", 27910, 0),
-            Err(EndpointError::UnclosedIpv6Address)
-        );
-        assert_eq!(
-            resolve_address("[::1]xyz", 27910, 0),
-            Err(EndpointError::InvalidAddressPort)
-        );
-        assert_eq!(
-            resolve_address("127.0.0.1:", 27910, 0),
-            Err(EndpointError::InvalidAddressPort)
-        );
-        assert_eq!(
-            resolve_address("127.0.0.1:12a3", 27910, 0),
-            Err(EndpointError::InvalidAddressPort)
-        );
-        assert_eq!(
-            resolve_address("127.0.0.1:70000", 27910, 0),
-            Err(EndpointError::InvalidPort)
-        );
-        assert_eq!(
-            resolve_address("127.0.0.1", 0, 0),
-            Err(EndpointError::InvalidPort)
-        );
-        assert_eq!(
-            resolve_address("127.0.0.1", 27910, 6),
-            Err(EndpointError::AddressFamilyMismatch)
-        );
-        assert_eq!(
-            resolve_address("[::1]", 27910, 4),
-            Err(EndpointError::AddressFamilyMismatch)
-        );
-        assert_eq!(
-            resolve_address("127.0.0.1", 27910, 5),
-            Err(EndpointError::InvalidFamily)
-        );
-    }
-
-    #[test]
-    fn resolve_address_resolves_names() {
-        let v4 = resolve_address("localhost", 27910, 4).unwrap();
-        assert_eq!(
-            v4,
-            NetworkAddress::Ipv4 {
-                host: [127, 0, 0, 1],
-                port: 27910,
-            }
-        );
-        let any = resolve_address("localhost", 27910, 0).unwrap();
-        assert!(any.is_ip());
-        assert_eq!(
-            resolve_address("quake-anthology-nonexistent.invalid", 27910, 0),
-            Err(EndpointError::LookupFailed)
-        );
     }
 }

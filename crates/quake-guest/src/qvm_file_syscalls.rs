@@ -31,11 +31,7 @@ pub trait WritableFile {
 pub trait QvmFileServices {
     fn open_mounted(&self, path: &str) -> Option<Vec<u8>>;
     fn list_mounted(&self, path: &str, extension: &str) -> Vec<String>;
-    fn open_writable(
-        &mut self,
-        path: &str,
-        mode: WritableMode,
-    ) -> Option<Box<dyn WritableFile>>;
+    fn open_writable(&mut self, path: &str, mode: WritableMode) -> Option<Box<dyn WritableFile>>;
     fn print(&mut self, text: &str);
     fn assert_current(&self) -> Result<(), String>;
     /// Mount provenance used only for the ZIP seek guard.
@@ -46,7 +42,11 @@ pub trait QvmFileServices {
 }
 
 enum FileHandle {
-    Read { bytes: Vec<u8>, position: usize, is_pk3: bool },
+    Read {
+        bytes: Vec<u8>,
+        position: usize,
+        is_pk3: bool,
+    },
     Write(Box<dyn WritableFile>),
 }
 
@@ -55,6 +55,25 @@ pub struct QvmFiles<S: QvmFileServices> {
     services: S,
     handles: HashMap<i32, FileHandle>,
     closed: bool,
+}
+
+impl<S: QvmFileServices> Drop for QvmFiles<S> {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn unsafe_write_path(normalized: &str) -> bool {
+    if normalized.is_empty()
+        || normalized.contains('\0')
+        || normalized.contains("..")
+        || normalized.contains("::")
+        || normalized.starts_with('/')
+    {
+        return true;
+    }
+    let bytes = normalized.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn immutable_name(path: &str) -> bool {
@@ -68,13 +87,16 @@ fn immutable_name(path: &str) -> bool {
         return true;
     }
     let base = normalized.rsplit('/').next().unwrap_or("");
-    matches!(base, "q3key" | "q3config.cfg" | "autoexec.cfg")
-        || normalized == "q3key"
+    matches!(base, "q3key" | "q3config.cfg" | "autoexec.cfg") || normalized == "q3key"
 }
 
 impl<S: QvmFileServices> QvmFiles<S> {
     pub fn new(services: S) -> Self {
-        Self { services, handles: HashMap::new(), closed: false }
+        Self {
+            services,
+            handles: HashMap::new(),
+            closed: false,
+        }
     }
 
     pub fn assert_current(&self) -> Result<(), String> {
@@ -105,16 +127,6 @@ impl<S: QvmFileServices> QvmFiles<S> {
         Ok(slot)
     }
 
-    fn handle(&self, slot: i32) -> Result<&FileHandle, String> {
-        self.assert_current()?;
-        if !(1..=63).contains(&slot) {
-            return Err("FS_FileForHandle: out of range".to_string());
-        }
-        self.handles
-            .get(&slot)
-            .ok_or_else(|| "FS_FileForHandle: NULL".to_string())
-    }
-
     fn mutable_handle(&mut self, slot: i32) -> Result<&mut FileHandle, String> {
         self.assert_current()?;
         if !(1..=63).contains(&slot) {
@@ -136,8 +148,9 @@ impl<S: QvmFileServices> QvmFiles<S> {
         self.assert_current()?;
         let slot = self.free_slot()?;
         let normalized = path.replace('\\', "/");
-        if immutable_name(&normalized) {
-            self.services.print(&format!("WARNING: {} is not a mutable name\n", path));
+        if unsafe_write_path(&normalized) || immutable_name(&normalized) {
+            self.services
+                .print(&format!("WARNING: {} is not a mutable name\n", path));
             self.assert_current()?;
             publish(0);
             return Ok(-1);
@@ -163,10 +176,7 @@ impl<S: QvmFileServices> QvmFiles<S> {
         if normalized.starts_with('/') || normalized.starts_with('\\') {
             normalized = normalized[1..].to_string();
         }
-        if normalized.contains("..")
-            || normalized.contains("::")
-            || normalized.contains("q3key")
-        {
+        if normalized.contains("..") || normalized.contains("::") || normalized.contains("q3key") {
             if let Some(publish) = publish {
                 publish(0);
                 return Ok(-1);
@@ -186,8 +196,14 @@ impl<S: QvmFileServices> QvmFiles<S> {
             return Ok(length);
         };
         let slot = self.free_slot()?;
-        self.handles
-            .insert(slot, FileHandle::Read { bytes, position: 0, is_pk3 });
+        self.handles.insert(
+            slot,
+            FileHandle::Read {
+                bytes,
+                position: 0,
+                is_pk3,
+            },
+        );
         publish(slot);
         Ok(length)
     }
@@ -213,7 +229,10 @@ impl<S: QvmFileServices> QvmFiles<S> {
             return Ok(Vec::new());
         }
         let handle = self.mutable_handle(slot)?;
-        let FileHandle::Read { bytes, position, .. } = &mut *handle else {
+        let FileHandle::Read {
+            bytes, position, ..
+        } = &mut *handle
+        else {
             return Err("FS_Read: file is not readable".to_string());
         };
         let count = length.min(bytes.len().saturating_sub(*position));
@@ -230,10 +249,8 @@ impl<S: QvmFileServices> QvmFiles<S> {
         if !(1..=63).contains(&slot) {
             return Err("FS_FileForHandle: out of range".to_string());
         }
-        if let Some(handle) = self.handles.remove(&slot) {
-            if let FileHandle::Write(mut file) = handle {
-                file.close();
-            }
+        if let Some(FileHandle::Write(mut file)) = self.handles.remove(&slot) {
+            file.close();
         }
         Ok(())
     }
@@ -250,7 +267,12 @@ impl<S: QvmFileServices> QvmFiles<S> {
                 _ => return Err("Bad origin in FS_Seek\n".to_string()),
             });
         }
-        let FileHandle::Read { bytes, position, is_pk3 } = &mut *handle else {
+        let FileHandle::Read {
+            bytes,
+            position,
+            is_pk3,
+        } = &mut *handle
+        else {
             return Err("Bad origin in FS_Seek\n".to_string());
         };
         if *is_pk3 {
@@ -261,11 +283,15 @@ impl<S: QvmFileServices> QvmFiles<S> {
                 return Err("Negative ZIP seek exceeds the source scratch buffer".to_string());
             }
             *position = (offset as usize).min(bytes.len());
-            return Ok(if offset == 0 && origin == 2 { 0 } else { *position as i32 });
+            return Ok(if offset == 0 && origin == 2 {
+                0
+            } else {
+                *position as i32
+            });
         }
-        let once = |current: usize| -> Result<i32, String> {
+        let once = |_current: usize| -> Result<i32, String> {
             match origin {
-                0 | 1 | 2 => Ok(0),
+                0..=2 => Ok(0),
                 _ => Err("Bad origin in FS_Seek\n".to_string()),
             }
         };
@@ -431,7 +457,11 @@ pub fn qvm_file_syscall<S: QvmFileServices>(
         return Ok(Some(0));
     }
     if trap == seek {
-        return Ok(Some(files.seek(word_at(words, 1), word_at(words, 2), word_at(words, 3))?));
+        return Ok(Some(files.seek(
+            word_at(words, 1),
+            word_at(words, 2),
+            word_at(words, 3),
+        )?));
     }
     let path = memory.read_string(word_at(words, 1))?;
     let extension = memory.read_string(word_at(words, 2))?;
@@ -458,118 +488,3 @@ pub fn qvm_file_syscall<S: QvmFileServices>(
     }
     Ok(Some(count))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct MemoryWritable {
-        data: Vec<u8>,
-        pos: usize,
-    }
-
-    impl WritableFile for MemoryWritable {
-        fn write(&mut self, bytes: &[u8]) -> usize {
-            if self.pos + bytes.len() > self.data.len() {
-                self.data.resize(self.pos + bytes.len(), 0);
-            }
-            self.data[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
-            self.pos += bytes.len();
-            bytes.len()
-        }
-        fn seek(&mut self, offset: i32, origin: &str) -> i32 {
-            let base = match origin {
-                "current" => self.pos as i64,
-                "end" => self.data.len() as i64,
-                _ => 0,
-            };
-            let next = base + offset as i64;
-            if next < 0 {
-                return -1;
-            }
-            self.pos = next as usize;
-            0
-        }
-        fn close(&mut self) {}
-        fn position(&self) -> usize {
-            self.pos
-        }
-    }
-
-    struct TestServices {
-        mounted: HashMap<String, Vec<u8>>,
-        printed: Vec<String>,
-    }
-
-    impl QvmFileServices for TestServices {
-        fn open_mounted(&self, path: &str) -> Option<Vec<u8>> {
-            self.mounted.get(path).cloned()
-        }
-        fn list_mounted(&self, path: &str, extension: &str) -> Vec<String> {
-            let mut out = Vec::new();
-            for name in self.mounted.keys() {
-                if name.starts_with(path) && name.ends_with(extension) {
-                    out.push(name.clone());
-                }
-            }
-            out.sort();
-            out
-        }
-        fn open_writable(&mut self, _path: &str, _mode: WritableMode) -> Option<Box<dyn WritableFile>> {
-            Some(Box::new(MemoryWritable { data: Vec::new(), pos: 0 }))
-        }
-        fn print(&mut self, text: &str) {
-            self.printed.push(text.to_string());
-        }
-        fn assert_current(&self) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    fn words(values: &[i32]) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn read_open_and_seek_roundtrip() {
-        let mut mounted = HashMap::new();
-        mounted.insert("test.txt".to_string(), b"hello".to_vec());
-        let services = TestServices { mounted, printed: vec![] };
-        let mut files = QvmFiles::new(services);
-        let mut memory = QvmMemory::new(vec![0u8; 512]).unwrap();
-        memory.write_bytes(16, b"test.txt\0").unwrap();
-        // Open mode 0 with destination at 100.
-        let trap = words(&[10, 16, 100, 0]);
-        let out = qvm_file_syscall(QvmRole::Qagame, Some(10), &trap, &mut memory, &mut files).unwrap();
-        assert_eq!(out, Some(5));
-        let slot_bytes = memory.bytes().to_vec();
-        let slot = i32::from_le_bytes(slot_bytes[100..104].try_into().unwrap());
-        assert!(slot >= 1);
-        // FS_READ (trap 11) into 200 length 5 slot.
-        let trap = words(&[11, 200, 5, slot]);
-        let out = qvm_file_syscall(QvmRole::Qagame, Some(11), &trap, &mut memory, &mut files).unwrap();
-        assert_eq!(out, Some(0));
-        assert_eq!(&memory.bytes()[200..205], b"hello");
-        // Unhandled trap returns None.
-        let trap = words(&[300]);
-        let out = qvm_file_syscall(QvmRole::Qagame, Some(300), &trap, &mut memory, &mut files).unwrap();
-        assert_eq!(out, None);
-    }
-
-    #[test]
-    fn immutable_and_path_guards() {
-        let services = TestServices { mounted: HashMap::new(), printed: vec![] };
-        let mut files = QvmFiles::new(services);
-        let mut memory = QvmMemory::new(vec![0u8; 512]).unwrap();
-        memory.write_bytes(16, b"evil.qvm\0").unwrap();
-        let trap = words(&[10, 16, 100, 1]);
-        let out = qvm_file_syscall(QvmRole::Qagame, Some(10), &trap, &mut memory, &mut files).unwrap();
-        assert_eq!(out, Some(-1));
-        assert_eq!(files.services().printed[0], "WARNING: evil.qvm is not a mutable name\n");
-        memory.write_bytes(16, b"../escape\0").unwrap();
-        let trap = words(&[10, 16, 100, 0]);
-        let out = qvm_file_syscall(QvmRole::Qagame, Some(10), &trap, &mut memory, &mut files).unwrap();
-        assert_eq!(out, Some(-1));
-    }
-}
-

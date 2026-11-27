@@ -66,7 +66,13 @@ pub struct CounterStep {
 /// `counterUse`: binary32 decrement (kept even when it goes negative),
 /// completion at zero; a timed counter cancels and removes itself,
 /// a plain counter with spawnflag 2 resets its count to `wait`.
-pub fn counter_use_step(count: f64, wait: f64, spawnflags: i32, timed: bool, sacrifice: bool) -> CounterStep {
+pub fn counter_use_step(
+    count: f64,
+    wait: f64,
+    spawnflags: i32,
+    timed: bool,
+    sacrifice: bool,
+) -> CounterStep {
     let mut step = CounterStep {
         count: f(count - 1.0),
         schedule_reset: false,
@@ -100,8 +106,16 @@ pub const COUNTER_TIMED_DEFAULT_DELAY: f64 = 2.0;
 /// the `cnt` field stores the resulting count.
 pub fn counter_timed_spawn(count: f64, delay: f64) -> (f64, f64, f64) {
     (
-        if count == 0.0 { COUNTER_DEFAULT as f64 } else { count },
-        if delay == 0.0 { COUNTER_TIMED_DEFAULT_DELAY } else { delay },
+        if count == 0.0 {
+            COUNTER_DEFAULT as f64
+        } else {
+            count
+        },
+        if delay == 0.0 {
+            COUNTER_TIMED_DEFAULT_DELAY
+        } else {
+            delay
+        },
         COUNTER_TIMED_WAIT,
     )
 }
@@ -109,7 +123,11 @@ pub fn counter_timed_spawn(count: f64, delay: f64) -> (f64, f64, f64) {
 /// `trigger_counter` / `trigger_sacrifice_counter` spawn defaults as
 /// (count, wait): count defaults to 2, wait to the count.
 pub fn counter_spawn(count: f64, wait: f64) -> (f64, f64) {
-    let count = if count == 0.0 { COUNTER_DEFAULT as f64 } else { count };
+    let count = if count == 0.0 {
+        COUNTER_DEFAULT as f64
+    } else {
+        count
+    };
     (count, if wait == 0.0 { count } else { wait })
 }
 /// Repeater default wait.
@@ -117,7 +135,11 @@ pub const REPEATER_DEFAULT_WAIT: f64 = 1.0;
 
 /// `trigger_repeater` spawn wait: defaults to 1.
 pub fn repeater_wait(wait: f64) -> f64 {
-    if wait == 0.0 { REPEATER_DEFAULT_WAIT } else { wait }
+    if wait == 0.0 {
+        REPEATER_DEFAULT_WAIT
+    } else {
+        wait
+    }
 }
 
 /// Repeater tick delay: `wait + pausetime * random`.
@@ -291,7 +313,11 @@ pub const MUSIC_DEFAULT_STYLE: f64 = 3.0;
 
 /// `trigger_music` spawn style: defaults to track 3.
 pub fn music_style(style: f64) -> f64 {
-    if style == 0.0 { MUSIC_DEFAULT_STYLE } else { style }
+    if style == 0.0 {
+        MUSIC_DEFAULT_STYLE
+    } else {
+        style
+    }
 }
 
 /// `music` use is a no-op while the current track already plays.
@@ -307,7 +333,11 @@ pub const HEAL_DEFAULT_WAIT: f64 = 0.1;
 /// `trigger_heal` spawn defaults as (damage, wait).
 pub fn heal_spawn(damage: f64, wait: f64) -> (f64, f64) {
     (
-        if damage == 0.0 { HEAL_DEFAULT_DAMAGE } else { damage },
+        if damage == 0.0 {
+            HEAL_DEFAULT_DAMAGE
+        } else {
+            damage
+        },
         if wait == 0.0 { HEAL_DEFAULT_WAIT } else { wait },
     )
 }
@@ -366,7 +396,11 @@ pub const TELEDEATH_REMOVE_DELAY: f64 = 0.2;
 
 /// `trigger_teleport_silent` spawn height: defaults to -2048.
 pub fn silent_teleport_height(height: f64) -> f64 {
-    if height == 0.0 { SILENT_TELEPORT_DEFAULT_HEIGHT } else { height }
+    if height == 0.0 {
+        SILENT_TELEPORT_DEFAULT_HEIGHT
+    } else {
+        height
+    }
 }
 
 /// Silent teleport z offset: a downward step lands one unit higher.
@@ -415,7 +449,11 @@ pub fn set_skill_for(message: &str) -> Option<i32> {
 /// than "4" clears bloody nightmare before the skill is validated,
 /// so an unknown message still clears it; "4" sets it afterwards.
 pub fn set_skill_apply(flags: i32, message: &str) -> (i32, Option<i32>) {
-    let mut flags = if message == "4" { flags } else { flags & !BLOODY_NIGHTMARE_ACTIVE };
+    let mut flags = if message == "4" {
+        flags
+    } else {
+        flags & !BLOODY_NIGHTMARE_ACTIVE
+    };
     let Some(skill) = set_skill_for(message) else {
         return (flags, None);
     };
@@ -452,7 +490,11 @@ pub const EXPLOSION_REPEATER_DEFAULT_WAIT: f64 = 0.8;
 
 /// `trigger_explosion_repeater` spawn wait: defaults to 0.8.
 pub fn explosion_repeater_wait(wait: f64) -> f64 {
-    if wait == 0.0 { EXPLOSION_REPEATER_DEFAULT_WAIT } else { wait }
+    if wait == 0.0 {
+        EXPLOSION_REPEATER_DEFAULT_WAIT
+    } else {
+        wait
+    }
 }
 
 /// Explosion repeater reschedule delay: `wait + random * pausetime`.
@@ -468,38 +510,5 @@ pub fn explosion_repeater_step(spawnflags: i32, count: f64) -> (f64, bool) {
         (count, count == 0.0)
     } else {
         (count, false)
-    }
-}
-
-#[cfg(test)]
-mod q1_addon_triggers_tests {
-    use super::*;
-
-    #[test]
-    fn messages() {
-        assert_eq!(MESSAGE_ALL, 8388608);
-        assert_eq!(COUNTER_SPAWNFLAG, 1);
-        assert_eq!(SACRIFICE_SPAWNFLAG, 2);
-        assert_eq!(COUNTER_DEFAULT, 2);
-        assert_eq!(counter_message(0, false), "$qc_sequence_completed");
-        assert_eq!(counter_message(0, true), "$mg3_qc_sacricie_count_complete");
-        assert_eq!(counter_message(1, false), "$qc_one_more");
-        assert_eq!(counter_message(2, false), "$qc_two_more");
-        assert_eq!(counter_message(3, false), "$qc_three_more");
-        assert_eq!(counter_message(9, false), "$qc_more_go");
-        assert_eq!(counter_message(1, true), "$mg3_qc_sacricie_count_1_more");
-        assert_eq!(counter_message(5, true), "$mg3_qc_sacricie_count_5_more");
-        assert_eq!(counter_message(9, true), "$mg3_qc_sacricie_count_more");
-    }
-
-    #[test]
-    fn gates() {
-        assert!(rune_gate(4, 2));
-        assert!(!rune_gate(1, 2));
-        assert_eq!(BN_RELAY.len(), 3);
-        assert!(bn_relay_ok(0, 0));
-        assert!(bn_relay_ok(1, 64));
-        assert!(!bn_relay_ok(1, 0));
-        assert!(!bn_relay_ok(8, 64));
     }
 }

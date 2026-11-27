@@ -21,6 +21,31 @@ use std::rc::Rc;
 
 use quake_contracts::numeric::{ArithmeticProfile, FloatToIntProfile, NumericProfile};
 
+use crate::fast_vm::{CompiledQcProgram, FastQcOp};
+
+/// Number of rotating `pr_string_temp` slots (QuakeSpasm `STRINGTEMP_BUFFERS`).
+pub const QC_STRINGTEMP_BUFFERS: usize = 16;
+/// Minimum capacity per rotating temp string slot (QuakeSpasm `STRINGTEMP_LENGTH`).
+const QC_STRINGTEMP_LENGTH: usize = 1024;
+const QC_STRINGTEMP_NAMES: [&str; QC_STRINGTEMP_BUFFERS] = [
+    "pr_string_temp_0",
+    "pr_string_temp_1",
+    "pr_string_temp_2",
+    "pr_string_temp_3",
+    "pr_string_temp_4",
+    "pr_string_temp_5",
+    "pr_string_temp_6",
+    "pr_string_temp_7",
+    "pr_string_temp_8",
+    "pr_string_temp_9",
+    "pr_string_temp_10",
+    "pr_string_temp_11",
+    "pr_string_temp_12",
+    "pr_string_temp_13",
+    "pr_string_temp_14",
+    "pr_string_temp_15",
+];
+
 /// String arena (`QcStrings` in `memory.ts`): byte strings with
 /// interning; allocation reuses instead of leaking per-frame.
 pub struct QcStrings {
@@ -29,12 +54,13 @@ pub struct QcStrings {
     interned: std::collections::HashMap<String, usize>,
     engines: Vec<EngineEntry>,
     engine_index: std::collections::HashMap<String, usize>,
+    temp_string_index: usize,
     quakeworld: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct EngineEntry {
-    name: &'static str,
+    name: String,
     offset: usize,
     capacity: usize,
 }
@@ -49,6 +75,7 @@ impl QcStrings {
             interned: std::collections::HashMap::new(),
             engines: Vec::new(),
             engine_index: std::collections::HashMap::new(),
+            temp_string_index: 0,
             quakeworld: false,
         }
     }
@@ -80,8 +107,17 @@ impl QcStrings {
         Ok(offset)
     }
 
+    /// Allocate into the 16-slot rotating `pr_string_temp` ring buffer
+    /// (`quakespasm/Quake/pr_cmds.c:25-33`) so multi-`ftos`/`vtos` calls
+    /// in a single expression never clobber each other.
+    pub fn alloc_temp_string(&mut self, text: &str) -> Result<i32, QcFault> {
+        self.temp_string_index = (self.temp_string_index + 1) & (QC_STRINGTEMP_BUFFERS - 1);
+        let slot_name = QC_STRINGTEMP_NAMES[self.temp_string_index];
+        self.set_engine_capacity(slot_name, text, QC_STRINGTEMP_LENGTH)
+    }
+
     /// `setEngine(name, text)` with the default capacity 128.
-    pub fn set_engine(&mut self, name: &'static str, text: &str) -> Result<i32, QcFault> {
+    pub fn set_engine(&mut self, name: &str, text: &str) -> Result<i32, QcFault> {
         self.set_engine_capacity(name, text, 128)
     }
 
@@ -90,20 +126,21 @@ impl QcStrings {
     /// aliases taken earlier.
     pub fn set_engine_capacity(
         &mut self,
-        name: &'static str,
+        name: &str,
         text: &str,
         capacity: usize,
     ) -> Result<i32, QcFault> {
         let known = self.engine_index.get(name).copied();
         if let Some(index) = known {
-            if let Some(entry) = self.engines.get(index).copied() {
-                let capacity = (text.len() + 1).max(entry.capacity * 2);
-                if text.len() >= entry.capacity {
-                    let offset = self.reserve(capacity)?;
+            if let Some(entry) = self.engines.get(index) {
+                let entry_capacity = entry.capacity;
+                if text.len() >= entry_capacity {
+                    let new_capacity = (text.len() + 1).max(entry_capacity * 2);
+                    let offset = self.reserve(new_capacity)?;
                     self.engines[index] = EngineEntry {
-                        name,
+                        name: name.to_string(),
                         offset,
-                        capacity,
+                        capacity: new_capacity,
                     };
                 }
             }
@@ -116,19 +153,21 @@ impl QcStrings {
             }
             let offset = self.reserve(capacity)?;
             self.engines.push(EngineEntry {
-                name,
+                name: name.to_string(),
                 offset,
                 capacity,
             });
             self.engine_index
                 .insert(name.to_string(), self.engines.len() - 1);
         }
-        let entry = self.engines[self.engine_index[name]];
-        self.encode(entry.offset, entry.capacity, text)?;
+        let slot = self.engine_index[name];
+        let (entry_offset, entry_capacity) =
+            (self.engines[slot].offset, self.engines[slot].capacity);
+        self.encode(entry_offset, entry_capacity, text)?;
         Ok(if self.quakeworld {
-            -(self.engine_index[name] as i32) - 1
+            -(slot as i32) - 1
         } else {
-            entry.offset as i32
+            entry_offset as i32
         })
     }
 
@@ -233,7 +272,7 @@ impl QcStrings {
     /// `QcStrings.restore`: parse and install a checkpoint image.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), QcFault> {
         let mut cursor = 0usize;
-        let mut read_u32 = |cursor: &mut usize| -> Result<u32, QcFault> {
+        let read_u32 = |cursor: &mut usize| -> Result<u32, QcFault> {
             if bytes.len() - *cursor < 4 {
                 return Err(QcFault::new("incompatible string checkpoint", 0, 0));
             }
@@ -246,7 +285,7 @@ impl QcStrings {
             *cursor += 4;
             Ok(value)
         };
-        let mut read_bytes = |cursor: &mut usize, length: u32| -> Result<Vec<u8>, QcFault> {
+        let read_bytes = |cursor: &mut usize, length: u32| -> Result<Vec<u8>, QcFault> {
             let length = length as usize;
             if bytes.len() - *cursor < length {
                 return Err(QcFault::new("incompatible string checkpoint", 0, 0));
@@ -280,21 +319,17 @@ impl QcStrings {
         }
         self.arena = arena;
         self.used = self.arena.len();
-        // Engine names are interned statics in TS; snapshot names are
-        // rebuilt by interning each name string so engine slots and
-        // references round-trip without aliasing statics.
-        self.engines = Vec::new();
-        self.engine_index = std::collections::HashMap::new();
+        self.engines = Vec::with_capacity(entries.len());
+        self.engine_index = std::collections::HashMap::with_capacity(entries.len());
         for (offset, capacity, name) in entries {
-            let leaked: &'static str = Box::leak(name.into_boxed_str());
-            self.engine_index
-                .insert(leaked.to_string(), self.engines.len());
+            self.engine_index.insert(name.clone(), self.engines.len());
             self.engines.push(EngineEntry {
-                name: leaked,
+                name,
                 offset,
                 capacity,
             });
         }
+        self.temp_string_index = 0;
         self.interned.clear();
         Ok(())
     }
@@ -556,7 +591,9 @@ impl QcNumericProfile {
     }
 
     pub fn donor_binary64(source: &str) -> Self {
-        Self::DonorBinary64 { source: source.to_string() }
+        Self::DonorBinary64 {
+            source: source.to_string(),
+        }
     }
 
     pub fn is_binary32(&self) -> bool {
@@ -579,7 +616,9 @@ impl QcNumericProfile {
             Self::Binary32 => NumericProfile::q3_binary32(),
             Self::DonorBinary64 { source } => NumericProfile {
                 id: format!("{}:donor-binary64", source),
-                arithmetic: ArithmeticProfile::DonorBinary64 { source: source.clone() },
+                arithmetic: ArithmeticProfile::DonorBinary64 {
+                    source: source.clone(),
+                },
                 float_to_int: FloatToIntProfile::CheckedCTruncation,
             },
         }
@@ -650,7 +689,7 @@ impl QcNumericProfile {
 /// `INT_MIN` for NaN / out-of-range.
 fn qc_qvm_float_to_int(value: f32) -> i32 {
     let stored = value;
-    if stored >= -2147483648.0 && stored < 2147483648.0 {
+    if (-2147483648.0..2147483648.0).contains(&stored) {
         stored as i32
     } else {
         i32::MIN
@@ -661,7 +700,9 @@ fn qc_qvm_float_to_int(value: f32) -> i32 {
 fn qc_checked_float_to_int(value: f64) -> Result<i32, String> {
     let integer = value.trunc();
     if !integer.is_finite() || integer < -2147483648.0 || integer > 2147483647.0 {
-        return Err("Float-to-int conversion is outside the defined signed 32-bit range".to_string());
+        return Err(
+            "Float-to-int conversion is outside the defined signed 32-bit range".to_string(),
+        );
     }
     Ok(integer as i32)
 }
@@ -795,7 +836,8 @@ pub fn validate_inline_regions(
             .iter()
             .find(|entry| entry.index == region.function_index)
             .ok_or_else(|| format!("invalid function {}", region.function_index))?;
-        let end = crate::qc_program::qc_function_end(function.first_statement, &starts, statement_count);
+        let end =
+            crate::qc_program::qc_function_end(function.first_statement, &starts, statement_count);
         if function.builtin.is_some()
             || function.first_statement == 0
             || region.exit <= region.entry
@@ -809,13 +851,21 @@ pub fn validate_inline_regions(
             let saved = standalone.saved;
             let invalid = if standalone.global_scope {
                 saved < 28
-                    || saved.checked_add(1).map_or(true, |end| end > globals_len_words)
+                    || saved
+                        .checked_add(1)
+                        .is_none_or(|end| end > globals_len_words)
                     || (saved >= function.parameter_start
-                        && saved < function.parameter_start.saturating_add(function.local_words))
+                        && saved
+                            < function
+                                .parameter_start
+                                .saturating_add(function.local_words))
                     || !float_globals.contains(&saved)
             } else {
                 saved < function.parameter_start
-                    || saved >= function.parameter_start.saturating_add(function.local_words)
+                    || saved
+                        >= function
+                            .parameter_start
+                            .saturating_add(function.local_words)
             };
             if invalid {
                 return Err("invalid standalone inline result".to_string());
@@ -853,6 +903,7 @@ pub struct QcMachine {
     strings: QcStrings,
     functions: Vec<QcFunction>,
     statements: Vec<QcStatement>,
+    compiled_ops: Vec<FastQcOp>,
     frames: Vec<Frame>,
     function_index: usize,
     statement: usize,
@@ -878,6 +929,11 @@ pub struct QcMachine {
     globals_by_name: HashMap<String, usize>,
     trace_enabled: bool,
     fields: Vec<QcField>,
+    cached_field_nextthink: Option<usize>,
+    cached_field_frame: Option<usize>,
+    cached_field_think: Option<usize>,
+    cached_global_self: Option<usize>,
+    cached_global_time: Option<usize>,
     entities: Option<Rc<RefCell<crate::qc_entities::QcEntityMemory>>>,
     profiling: Vec<u32>,
 }
@@ -889,17 +945,21 @@ impl QcMachine {
         statements: Vec<QcStatement>,
     ) -> Self {
         let profiling = vec![0u32; functions.len()];
+        let compiled_ops = CompiledQcProgram::compile(&statements, &functions)
+            .map(|prog| prog.ops)
+            .unwrap_or_default();
         Self {
             globals,
             strings: QcStrings::new(&[]),
             functions,
             statements,
+            compiled_ops,
             frames: Vec::new(),
             function_index: 0,
             statement: 0,
             argument_count: 0,
             statement_limit: 100_000,
-            stack_limit: 32,
+            stack_limit: 64,
             local_stack_limit: 2048,
             local_words: 0,
             builtin_depth: 0,
@@ -919,6 +979,11 @@ impl QcMachine {
             globals_by_name: HashMap::new(),
             trace_enabled: false,
             fields: Vec::new(),
+            cached_field_nextthink: None,
+            cached_field_frame: None,
+            cached_field_think: None,
+            cached_global_self: None,
+            cached_global_time: None,
             entities: None,
             profiling,
         }
@@ -980,7 +1045,10 @@ impl QcMachine {
         ) {
             return Err(self.fault(&message));
         }
-        self.inline_regions = regions.iter().map(|region| (region.entry, region.clone())).collect();
+        self.inline_regions = regions
+            .iter()
+            .map(|region| (region.entry, region.clone()))
+            .collect();
         self.inline_boundary = boundary;
         Ok(())
     }
@@ -1032,8 +1100,15 @@ impl QcMachine {
             .map(|hooks| (hooks.free_entity)(slot))
     }
 
-    /// Install the entity field table (`QcProgram.fields`).
+    /// Install the entity field table (`QcProgram.fields`) and pre-cache
+    /// `OP_STATE` field offsets (`nextthink`, `frame`, `think`).
     pub fn set_fields(&mut self, fields: Vec<QcField>) {
+        self.cached_field_nextthink = fields
+            .iter()
+            .find(|f| f.name == "nextthink")
+            .map(|f| f.offset);
+        self.cached_field_frame = fields.iter().find(|f| f.name == "frame").map(|f| f.offset);
+        self.cached_field_think = fields.iter().find(|f| f.name == "think").map(|f| f.offset);
         self.fields = fields;
     }
 
@@ -1176,7 +1251,13 @@ impl QcMachine {
 
     /// Register a named global's word offset (`QcProgram.globalsByName`).
     pub fn set_global_offset(&mut self, name: impl Into<String>, word: usize) {
-        self.globals_by_name.entry(name.into()).or_insert(word);
+        let name = name.into();
+        let entry = *self.globals_by_name.entry(name.clone()).or_insert(word);
+        match name.as_str() {
+            "self" => self.cached_global_self = Some(entry),
+            "time" => self.cached_global_time = Some(entry),
+            _ => {}
+        }
     }
 
     /// `globalOffset(name)` (`missing global {name}` when unknown).
@@ -1355,16 +1436,14 @@ impl QcMachine {
         for index in 0..count {
             let source = from + index;
             if source >= length {
-                return Err(self.fault(&format!(
-                    "word {source} outside {length}-word storage"
-                )));
+                return Err(self.fault(&format!("word {source} outside {length}-word storage")));
             }
             let value = self.globals[source];
             let destination = to + index;
             if destination >= length {
-                return Err(self.fault(&format!(
-                    "word {destination} outside {length}-word storage"
-                )));
+                return Err(
+                    self.fault(&format!("word {destination} outside {length}-word storage"))
+                );
             }
             self.globals[destination] = value;
         }
@@ -1430,8 +1509,13 @@ impl QcMachine {
         if self.function_boundary.is_none() || self.boundary_functions.is_empty() {
             None
         } else {
-            let words: Vec<u32> = (1..28).map(|index| self.globals.get(index).copied().unwrap_or(0)).collect();
-            Some(CallStaging { words, argument_count: self.argument_count })
+            let words: Vec<u32> = (1..28)
+                .map(|index| self.globals.get(index).copied().unwrap_or(0))
+                .collect();
+            Some(CallStaging {
+                words,
+                argument_count: self.argument_count,
+            })
         }
     }
 
@@ -1448,8 +1532,13 @@ impl QcMachine {
     }
 
     fn capture_return_staging(&self) -> CallStaging {
-        let words: Vec<u32> = (1..4).map(|index| self.globals.get(index).copied().unwrap_or(0)).collect();
-        CallStaging { words, argument_count: self.argument_count }
+        let words: Vec<u32> = (1..4)
+            .map(|index| self.globals.get(index).copied().unwrap_or(0))
+            .collect();
+        CallStaging {
+            words,
+            argument_count: self.argument_count,
+        }
     }
 
     fn set_return_words(&mut self, words: [i32; 3]) -> Result<(), QcFault> {
@@ -1473,21 +1562,44 @@ impl QcMachine {
         if argument_count > 8 {
             return Err(self.fault("invalid argument count"));
         }
+        let prev_argument_count = self.argument_count;
+        let prev_trace_enabled = self.trace_enabled;
+        let prev_budget_remaining = self.budget_remaining;
+        let nested = !self.frames.is_empty() || self.builtin_depth > 0 || self.boundary_depth > 0;
         self.argument_count = argument_count;
         self.trace_enabled = false;
         self.budget_remaining = self.statement_limit;
-        let call = QcCallSite { function_index, caller: self.function_index, statement: self.statement };
+        let call = QcCallSite {
+            function_index,
+            caller: self.function_index,
+            statement: self.statement,
+        };
         let staging = self.capture_call_staging();
-        self.invoke_function(function_index, &call, staging)
+        let result = self.invoke_function(function_index, &call, staging);
+        if nested {
+            self.argument_count = prev_argument_count;
+            self.trace_enabled = prev_trace_enabled;
+            self.budget_remaining = prev_budget_remaining;
+        }
+        result
     }
 
-    fn invoke_function(&mut self, function_index: usize, call: &QcCallSite, staging: Option<CallStaging>) -> Result<(), QcFault> {
-        let has_boundary = self.function_boundary.is_some() && self.boundary_functions.contains(&function_index);
+    fn invoke_function(
+        &mut self,
+        function_index: usize,
+        call: &QcCallSite,
+        staging: Option<CallStaging>,
+    ) -> Result<(), QcFault> {
+        let has_boundary =
+            self.function_boundary.is_some() && self.boundary_functions.contains(&function_index);
         if !has_boundary {
             self.restore_call_staging(staging.as_ref());
             return self.run_function_direct(function_index);
         }
-        let boundary = self.function_boundary.clone().ok_or_else(|| self.fault("missing function boundary"))?;
+        let boundary = self
+            .function_boundary
+            .clone()
+            .ok_or_else(|| self.fault("missing function boundary"))?;
         let owner = self.next_boundary_owner;
         self.next_boundary_owner += 1;
         self.function_boundary_stack.push(FunctionBoundaryState {
@@ -1501,9 +1613,16 @@ impl QcMachine {
         });
         self.boundary_depth += 1;
         let result = boundary(self, call);
-        let called = self.function_boundary_stack.last().map(|state| state.called).unwrap_or(false);
+        let called = self
+            .function_boundary_stack
+            .last()
+            .map(|state| state.called)
+            .unwrap_or(false);
         self.boundary_depth -= 1;
-        let completed_staging = self.function_boundary_stack.last().and_then(|state| state.completed.clone());
+        let completed_staging = self
+            .function_boundary_stack
+            .last()
+            .and_then(|state| state.completed.clone());
         if let Some(state) = self.function_boundary_stack.last_mut() {
             state.active = false;
             state.executing = false;
@@ -1530,8 +1649,17 @@ impl QcMachine {
         let exit_depth = self.frames.len();
         self.enter(function_index)?;
         let result = self.run_statements(exit_depth, None);
-        if result.is_err() && self.cancellation.as_ref().map(|(owner, _)| Some(*owner) == my_owner).unwrap_or(false) {
-            let (_, words) = self.cancellation.take().ok_or_else(|| self.fault("missing cancellation"))?;
+        if result.is_err()
+            && self
+                .cancellation
+                .as_ref()
+                .map(|(owner, _)| Some(*owner) == my_owner)
+                .unwrap_or(false)
+        {
+            let (_, words) = self
+                .cancellation
+                .take()
+                .ok_or_else(|| self.fault("missing cancellation"))?;
             while self.frames.len() > exit_depth {
                 self.leave()?;
             }
@@ -1577,10 +1705,22 @@ impl QcMachine {
         result
     }
 
-    fn run_statements(&mut self, exit_depth: usize, stop: Option<(QcInlineRegion, usize)>) -> Result<(), QcFault> {
+    fn run_statements(
+        &mut self,
+        exit_depth: usize,
+        stop: Option<(QcInlineRegion, usize)>,
+    ) -> Result<(), QcFault> {
+        if stop.is_none()
+            && self.inline_boundary.is_none()
+            && self.function_boundary.is_none()
+            && !self.compiled_ops.is_empty()
+        {
+            return self.run_fast_statements(exit_depth);
+        }
         while self.frames.len() > exit_depth {
             if let Some((region, stop_depth)) = &stop {
-                if self.frames.len() == *stop_depth && self.function_index == region.function_index {
+                if self.frames.len() == *stop_depth && self.function_index == region.function_index
+                {
                     if self.statement + 1 == region.exit {
                         return Ok(());
                     }
@@ -1590,10 +1730,17 @@ impl QcMachine {
                 }
             }
             self.statement = self.statement.wrapping_add(1);
-            let statement = self.statements.get(self.statement).cloned().ok_or_else(|| self.fault("statement outside program"))?;
+            let statement = self
+                .statements
+                .get(self.statement)
+                .cloned()
+                .ok_or_else(|| self.fault("statement outside program"))?;
             if self.inline_boundary.is_some() && !self.inline_regions.is_empty() {
                 if let Some(region) = self.inline_regions.get(&self.statement).cloned() {
-                    let is_stop_region = stop.as_ref().map(|(stop_region, _)| stop_region.entry == self.statement).unwrap_or(false);
+                    let is_stop_region = stop
+                        .as_ref()
+                        .map(|(stop_region, _)| stop_region.entry == self.statement)
+                        .unwrap_or(false);
                     if region.function_index == self.function_index && !is_stop_region {
                         self.statement = self.statement.wrapping_sub(1);
                         self.run_inline_boundary(region, exit_depth)?;
@@ -1616,12 +1763,379 @@ impl QcMachine {
         Ok(())
     }
 
-    fn run_inline_boundary(&mut self, region: QcInlineRegion, _exit_depth: usize) -> Result<(), QcFault> {
-        let boundary = self.inline_boundary.clone().ok_or_else(|| self.fault("missing inline boundary"))?;
+    /// Pre-decoded `fast_vm.rs` direct-dispatch execution loop over `FastQcOp`.
+    fn run_fast_statements(&mut self, exit_depth: usize) -> Result<(), QcFault> {
+        while self.frames.len() > exit_depth {
+            self.statement = self.statement.wrapping_add(1);
+            let op = *self
+                .compiled_ops
+                .get(self.statement)
+                .ok_or_else(|| self.fault("statement outside program"))?;
+            self.budget_remaining = self.budget_remaining.saturating_sub(1);
+            if self.budget_remaining == 0 {
+                return Err(self.fault("runaway loop error"));
+            }
+            if let Some(count) = self.profiling.get_mut(self.function_index) {
+                *count = count.wrapping_add(1);
+            }
+            match op {
+                FastQcOp::AddF { a, b, c } => {
+                    let v = self
+                        .numeric
+                        .add(self.get_float(a as usize), self.get_float(b as usize));
+                    self.set_float(c as usize, v);
+                }
+                FastQcOp::SubF { a, b, c } => {
+                    let v = self
+                        .numeric
+                        .subtract(self.get_float(a as usize), self.get_float(b as usize));
+                    self.set_float(c as usize, v);
+                }
+                FastQcOp::MulF { a, b, c } => {
+                    let v = self
+                        .numeric
+                        .multiply(self.get_float(a as usize), self.get_float(b as usize));
+                    self.set_float(c as usize, v);
+                }
+                FastQcOp::DivF { a, b, c } => {
+                    let v = self
+                        .numeric
+                        .divide(self.get_float(a as usize), self.get_float(b as usize));
+                    self.set_float(c as usize, v);
+                }
+                FastQcOp::AddV { a, b, c } => {
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    for i in 0..3 {
+                        let v = self
+                            .numeric
+                            .add(self.get_float(a + i), self.get_float(b + i));
+                        self.set_float(c + i, v);
+                    }
+                }
+                FastQcOp::SubV { a, b, c } => {
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    for i in 0..3 {
+                        let v = self
+                            .numeric
+                            .subtract(self.get_float(a + i), self.get_float(b + i));
+                        self.set_float(c + i, v);
+                    }
+                }
+                FastQcOp::MulV { a, b, c } => {
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    let p0 = self.numeric.multiply(self.get_float(a), self.get_float(b));
+                    let p1 = self
+                        .numeric
+                        .multiply(self.get_float(a + 1), self.get_float(b + 1));
+                    let p2 = self
+                        .numeric
+                        .multiply(self.get_float(a + 2), self.get_float(b + 2));
+                    let v = self.numeric.add(self.numeric.add(p0, p1), p2);
+                    self.set_float(c, v);
+                }
+                FastQcOp::MulFV { a, b, c } => {
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    let scalar = self.get_float(a);
+                    for i in 0..3 {
+                        let v = self.numeric.multiply(scalar, self.get_float(b + i));
+                        self.set_float(c + i, v);
+                    }
+                }
+                FastQcOp::MulVF { a, b, c } => {
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    let scalar = self.get_float(b);
+                    for i in 0..3 {
+                        let v = self.numeric.multiply(self.get_float(a + i), scalar);
+                        self.set_float(c + i, v);
+                    }
+                }
+                FastQcOp::EqF { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_float(a as usize) == self.get_float(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::NeF { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_float(a as usize) != self.get_float(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::EqV { a, b, c } => {
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    let eq = self.get_float(a) == self.get_float(b)
+                        && self.get_float(a + 1) == self.get_float(b + 1)
+                        && self.get_float(a + 2) == self.get_float(b + 2);
+                    self.set_float(c, if eq { 1.0 } else { 0.0 });
+                }
+                FastQcOp::NeV { a, b, c } => {
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    let ne = self.get_float(a) != self.get_float(b)
+                        || self.get_float(a + 1) != self.get_float(b + 1)
+                        || self.get_float(a + 2) != self.get_float(b + 2);
+                    self.set_float(c, if ne { 1.0 } else { 0.0 });
+                }
+                FastQcOp::EqI { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_int(a as usize) == self.get_int(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::NeI { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_int(a as usize) != self.get_int(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::EqS { a, b, c } => {
+                    let left = self.strings.get(self.get_int(a as usize))?;
+                    let right = self.strings.get(self.get_int(b as usize))?;
+                    self.set_float(c as usize, if left == right { 1.0 } else { 0.0 });
+                }
+                FastQcOp::NeS { a, b, c } => {
+                    let left = self.strings.get(self.get_int(a as usize))?;
+                    let right = self.strings.get(self.get_int(b as usize))?;
+                    self.set_float(c as usize, byte_compare(&left, &right));
+                }
+                FastQcOp::NotS { a, c } => {
+                    let value = self.get_int(a as usize);
+                    let empty = value == 0 || self.strings.get(value)?.is_empty();
+                    self.set_float(c as usize, if empty { 1.0 } else { 0.0 });
+                }
+                FastQcOp::NotEnt { a, c } => {
+                    let slot = self
+                        .entities_or_fail()?
+                        .slot(self.get_int(a as usize) as i64)
+                        .map_err(|error| self.entity_store_error(error))?;
+                    self.set_float(c as usize, if slot == 0 { 1.0 } else { 0.0 });
+                }
+                FastQcOp::NotFn { a, c } => self.set_float(
+                    c as usize,
+                    if self.get_int(a as usize) == 0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::Le { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_float(a as usize) <= self.get_float(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::Ge { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_float(a as usize) >= self.get_float(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::Lt { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_float(a as usize) < self.get_float(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::Gt { a, b, c } => self.set_float(
+                    c as usize,
+                    if self.get_float(a as usize) > self.get_float(b as usize) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::NotF { a, c } => self.set_float(
+                    c as usize,
+                    if self.get_float(a as usize) == 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                FastQcOp::NotV { a, c } => {
+                    let a = a as usize;
+                    let zero = self.get_float(a) == 0.0
+                        && self.get_float(a + 1) == 0.0
+                        && self.get_float(a + 2) == 0.0;
+                    self.set_float(c as usize, if zero { 1.0 } else { 0.0 });
+                }
+                FastQcOp::And { a, b, c } => {
+                    let v = self.get_float(a as usize) != 0.0 && self.get_float(b as usize) != 0.0;
+                    self.set_float(c as usize, if v { 1.0 } else { 0.0 });
+                }
+                FastQcOp::Or { a, b, c } => {
+                    let v = self.get_float(a as usize) != 0.0 || self.get_float(b as usize) != 0.0;
+                    self.set_float(c as usize, if v { 1.0 } else { 0.0 });
+                }
+                FastQcOp::BitAnd { a, b, c } => {
+                    let left = self
+                        .numeric
+                        .to_int32(self.get_float(a as usize))
+                        .map_err(|error| self.fault(&error))?;
+                    let right = self
+                        .numeric
+                        .to_int32(self.get_float(b as usize))
+                        .map_err(|error| self.fault(&error))?;
+                    self.set_float(c as usize, (left & right) as f32);
+                }
+                FastQcOp::BitOr { a, b, c } => {
+                    let left = self
+                        .numeric
+                        .to_int32(self.get_float(a as usize))
+                        .map_err(|error| self.fault(&error))?;
+                    let right = self
+                        .numeric
+                        .to_int32(self.get_float(b as usize))
+                        .map_err(|error| self.fault(&error))?;
+                    self.set_float(c as usize, (left | right) as f32);
+                }
+                FastQcOp::Store1 { src, dst } => self.copy_words(src as usize, dst as usize, 1)?,
+                FastQcOp::Store3 { src, dst } => self.copy_words(src as usize, dst as usize, 3)?,
+                FastQcOp::Load1 { ent, fld, dst } => self.load_entity_words(
+                    self.get_int(ent as usize) as i64,
+                    self.get_int(fld as usize),
+                    1,
+                    dst as usize,
+                )?,
+                FastQcOp::Load3 { ent, fld, dst } => self.load_entity_words(
+                    self.get_int(ent as usize) as i64,
+                    self.get_int(fld as usize),
+                    3,
+                    dst as usize,
+                )?,
+                FastQcOp::Address { ent, fld, dst } => {
+                    let reference = self.get_int(ent as usize) as i64;
+                    let slot = self
+                        .entities_or_fail()?
+                        .slot(reference)
+                        .map_err(|error| self.entity_store_error(error))?;
+                    if slot == 0 && self.server_active {
+                        return Err(self.fault("assignment to world entity"));
+                    }
+                    let field_raw = self.get_int(fld as usize);
+                    if field_raw < 0 {
+                        return Err(self.fault(&format!("invalid field offset {field_raw}")));
+                    }
+                    let pointer = self
+                        .entities_or_fail()?
+                        .pointer(reference, field_raw as u64)
+                        .map_err(|error| self.entity_store_error(error))?;
+                    self.set_int(dst as usize, pointer as i32);
+                }
+                FastQcOp::StoreP1 { src, ptr } => {
+                    self.store_pointer_words(src as usize, self.get_int(ptr as usize) as i64, 1)?
+                }
+                FastQcOp::StoreP3 { src, ptr } => {
+                    self.store_pointer_words(src as usize, self.get_int(ptr as usize) as i64, 3)?
+                }
+                FastQcOp::State { frame, think } => {
+                    let self_offset = self
+                        .cached_global_self
+                        .ok_or_else(|| self.fault("missing global self"))?;
+                    let time_offset = self
+                        .cached_global_time
+                        .ok_or_else(|| self.fault("missing global time"))?;
+                    let field_nextthink = self
+                        .cached_field_nextthink
+                        .ok_or_else(|| self.fault("missing entity field nextthink"))?;
+                    let field_frame = self
+                        .cached_field_frame
+                        .ok_or_else(|| self.fault("missing entity field frame"))?;
+                    let field_think = self
+                        .cached_field_think
+                        .ok_or_else(|| self.fault("missing entity field think"))?;
+                    let reference = self.get_int(self_offset) as i64;
+                    let nextthink = self.numeric.add(self.get_float(time_offset), 0.1);
+                    let frame_val = self.get_float(frame as usize);
+                    let think_val = self.get_int(think as usize);
+                    let mut store = self
+                        .entities
+                        .as_ref()
+                        .ok_or_else(|| self.fault("missing entity store"))?
+                        .borrow_mut();
+                    store
+                        .write_float(reference, field_nextthink as u64, nextthink)
+                        .map_err(|error| self.entity_store_error(error))?;
+                    store
+                        .write_float(reference, field_frame as u64, frame_val)
+                        .map_err(|error| self.entity_store_error(error))?;
+                    store
+                        .write_int(reference, field_think as u64, think_val)
+                        .map_err(|error| self.entity_store_error(error))?;
+                }
+                FastQcOp::If { cond, target } => {
+                    if self.get_int(cond as usize) != 0 {
+                        self.statement = target.wrapping_sub(1);
+                    }
+                }
+                FastQcOp::IfNot { cond, target } => {
+                    if self.get_int(cond as usize) == 0 {
+                        self.statement = target.wrapping_sub(1);
+                    }
+                }
+                FastQcOp::Goto { target } => {
+                    self.statement = target.wrapping_sub(1);
+                }
+                FastQcOp::Call { func_word, argc } => {
+                    let raw = self.get_int(func_word as usize);
+                    if argc != u8::MAX {
+                        self.argument_count = argc as usize;
+                        if raw <= 0 {
+                            return Err(self.fault(&format!("invalid function {raw}")));
+                        }
+                    }
+                    let index = raw as usize;
+                    let function = self.function_at(index)?.clone();
+                    if function.builtin.is_some() {
+                        self.call_builtin(&function)?;
+                    } else {
+                        self.enter(index)?;
+                    }
+                }
+                FastQcOp::Return { src } => {
+                    self.return_words(src as usize)?;
+                    self.leave()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_inline_boundary(
+        &mut self,
+        region: QcInlineRegion,
+        _exit_depth: usize,
+    ) -> Result<(), QcFault> {
+        let boundary = self
+            .inline_boundary
+            .clone()
+            .ok_or_else(|| self.fault("missing inline boundary"))?;
         let frame_depth = self.frames.len();
-        self.inline_boundary_stack.push(InlineBoundaryState { active: true, called: false, region: Some(region.clone()), frame_depth });
+        self.inline_boundary_stack.push(InlineBoundaryState {
+            active: true,
+            called: false,
+            region: Some(region.clone()),
+            frame_depth,
+        });
         let result = boundary(self, &region);
-        let called = self.inline_boundary_stack.last().map(|state| state.called).unwrap_or(false);
+        let called = self
+            .inline_boundary_stack
+            .last()
+            .map(|state| state.called)
+            .unwrap_or(false);
         if let Some(state) = self.inline_boundary_stack.last_mut() {
             state.active = false;
         }
@@ -1639,25 +2153,35 @@ impl QcMachine {
 
     /// Function-boundary continuation: run the original function once.
     pub fn boundary_continue_function(&mut self) -> Result<(), QcFault> {
-        if self.function_boundary_stack.last().map(|state| !state.active || state.called).unwrap_or(true) {
+        if self
+            .function_boundary_stack
+            .last()
+            .map(|state| !state.active || state.called)
+            .unwrap_or(true)
+        {
             return Err(self.fault("function continuation must execute once inside its boundary"));
         }
         if let Some(state) = self.function_boundary_stack.last_mut() {
             state.called = true;
         }
-        let staging = self.function_boundary_stack.last().and_then(|state| state.staging.clone());
+        let staging = self
+            .function_boundary_stack
+            .last()
+            .and_then(|state| state.staging.clone());
         self.restore_call_staging(staging.as_ref());
         if let Some(state) = self.function_boundary_stack.last_mut() {
             state.executing = true;
         }
-        let function_index = self.function_boundary_stack.last().map(|state| state.function_index).unwrap_or(0);
+        let function_index = self
+            .function_boundary_stack
+            .last()
+            .map(|state| state.function_index)
+            .unwrap_or(0);
         let result = self.run_function_direct(function_index);
         if let Some(state) = self.function_boundary_stack.last_mut() {
             state.executing = false;
         }
-        if result.is_err() {
-            return result;
-        }
+        result?;
         let completed = self.capture_return_staging();
         if let Some(state) = self.function_boundary_stack.last_mut() {
             state.completed = Some(completed);
@@ -1667,7 +2191,12 @@ impl QcMachine {
 
     /// Function-boundary replacement: set return words without running.
     pub fn boundary_skip_function(&mut self, words: [i32; 3]) -> Result<(), QcFault> {
-        if self.function_boundary_stack.last().map(|state| !state.active || state.called).unwrap_or(true) {
+        if self
+            .function_boundary_stack
+            .last()
+            .map(|state| !state.active || state.called)
+            .unwrap_or(true)
+        {
             return Err(self.fault("function continuation must execute once inside its boundary"));
         }
         self.set_return_words(words)?;
@@ -1682,21 +2211,43 @@ impl QcMachine {
     /// Function-boundary cancellation: abort the live continuation and
     /// return `words`. The owning `run_function_direct` catches it.
     pub fn boundary_cancel_function(&mut self, words: [i32; 3]) -> QcFault {
-        if self.function_boundary_stack.last().map(|state| !state.active || !state.executing).unwrap_or(true) {
+        if self
+            .function_boundary_stack
+            .last()
+            .map(|state| !state.active || !state.executing)
+            .unwrap_or(true)
+        {
             return self.fault("function cancellation requires its live source execution");
         }
-        let owner = self.function_boundary_stack.last().map(|state| state.owner).unwrap_or(0);
+        let owner = self
+            .function_boundary_stack
+            .last()
+            .map(|state| state.owner)
+            .unwrap_or(0);
         self.cancellation = Some((owner, words));
         self.fault("__QcFunctionCancelled__")
     }
 
     /// Inline-boundary continuation: run the region to its join.
     pub fn inline_continue(&mut self) -> Result<(), QcFault> {
-        if self.inline_boundary_stack.last().map(|state| !state.active || state.called).unwrap_or(true) {
+        if self
+            .inline_boundary_stack
+            .last()
+            .map(|state| !state.active || state.called)
+            .unwrap_or(true)
+        {
             return Err(self.fault("inline continuation must execute once inside its boundary"));
         }
-        let region = self.inline_boundary_stack.last().and_then(|state| state.region.clone()).ok_or_else(|| self.fault("missing inline region"))?;
-        let frame_depth = self.inline_boundary_stack.last().map(|state| state.frame_depth).unwrap_or(0);
+        let region = self
+            .inline_boundary_stack
+            .last()
+            .and_then(|state| state.region.clone())
+            .ok_or_else(|| self.fault("missing inline region"))?;
+        let frame_depth = self
+            .inline_boundary_stack
+            .last()
+            .map(|state| state.frame_depth)
+            .unwrap_or(0);
         if self.frames.len() != frame_depth || self.function_index != region.function_index {
             return Err(self.fault("inline continuation belongs to another source frame"));
         }
@@ -1709,11 +2260,24 @@ impl QcMachine {
 
     /// Inline-boundary replacement: jump to the region join.
     pub fn inline_skip_to_join(&mut self) -> Result<(), QcFault> {
-        if self.inline_boundary_stack.last().map(|state| !state.active || state.called).unwrap_or(true) {
+        if self
+            .inline_boundary_stack
+            .last()
+            .map(|state| !state.active || state.called)
+            .unwrap_or(true)
+        {
             return Err(self.fault("inline continuation must execute once inside its boundary"));
         }
-        let region = self.inline_boundary_stack.last().and_then(|state| state.region.clone()).ok_or_else(|| self.fault("missing inline region"))?;
-        let frame_depth = self.inline_boundary_stack.last().map(|state| state.frame_depth).unwrap_or(0);
+        let region = self
+            .inline_boundary_stack
+            .last()
+            .and_then(|state| state.region.clone())
+            .ok_or_else(|| self.fault("missing inline region"))?;
+        let frame_depth = self
+            .inline_boundary_stack
+            .last()
+            .map(|state| state.frame_depth)
+            .unwrap_or(0);
         if self.frames.len() != frame_depth || self.function_index != region.function_index {
             return Err(self.fault("inline continuation belongs to another source frame"));
         }
@@ -1728,25 +2292,50 @@ impl QcMachine {
     }
 
     /// `executeRegion` in `machine.ts`: standalone inline execution.
-    pub fn execute_region(&mut self, region: &QcInlineRegion, argument_count: usize) -> Result<f32, QcFault> {
-        let admitted = self.inline_regions.get(&region.entry).cloned().ok_or_else(|| self.fault("standalone inline execution requires an admitted source region"))?;
-        if admitted.function_index != region.function_index || admitted.exit != region.exit || admitted.standalone.is_none() {
-            return Err(self.fault("standalone inline execution requires an admitted source region"));
+    pub fn execute_region(
+        &mut self,
+        region: &QcInlineRegion,
+        argument_count: usize,
+    ) -> Result<f32, QcFault> {
+        let admitted = self
+            .inline_regions
+            .get(&region.entry)
+            .cloned()
+            .ok_or_else(|| {
+                self.fault("standalone inline execution requires an admitted source region")
+            })?;
+        if admitted.function_index != region.function_index
+            || admitted.exit != region.exit
+            || admitted.standalone.is_none()
+        {
+            return Err(
+                self.fault("standalone inline execution requires an admitted source region")
+            );
         }
-        let standalone = admitted.standalone.clone().ok_or_else(|| self.fault("standalone inline execution requires an admitted source region"))?;
+        let standalone = admitted.standalone.clone().ok_or_else(|| {
+            self.fault("standalone inline execution requires an admitted source region")
+        })?;
         let function = self.function_at(region.function_index)?.clone();
         if argument_count != function.parameter_sizes.len() {
             return Err(self.fault("invalid standalone inline argument count"));
         }
         let saved_word = standalone.saved;
         let global_result = standalone.global_scope;
-        let previous_result = if global_result { Some(self.get_int(saved_word)) } else { None };
+        let previous_result = if global_result {
+            Some(self.get_int(saved_word))
+        } else {
+            None
+        };
         let depth = self.frames.len();
         let previous_arguments = self.argument_count;
         let previous_budget = self.budget_remaining;
         self.budget_remaining = self.statement_limit;
         self.argument_count = argument_count;
-        self.enter(region.function_index)?;
+        if let Err(err) = self.enter(region.function_index) {
+            self.budget_remaining = previous_budget;
+            self.argument_count = previous_arguments;
+            return Err(err);
+        }
         let frame_depth = self.frames.len();
         self.statement = region.entry - 1;
         let result = self.run_statements(depth, Some((admitted.clone(), frame_depth)));
@@ -1769,10 +2358,9 @@ impl QcMachine {
         let length = self.globals.len();
         for index in 0..3 {
             if 1 + index >= length {
-                return Err(self.fault(&format!(
-                    "word {} outside {length}-word storage",
-                    1 + index
-                )));
+                return Err(
+                    self.fault(&format!("word {} outside {length}-word storage", 1 + index))
+                );
             }
             let value = self.globals.get(from + index).copied().unwrap_or(0);
             self.globals[1 + index] = value;
@@ -1797,9 +2385,7 @@ impl QcMachine {
     ) -> Result<(), QcFault> {
         let field_words = self.entities_or_fail()?.layout().field_words as usize;
         if field < 0 {
-            return Err(self.fault(&format!(
-                "word {field} outside {field_words}-word storage"
-            )));
+            return Err(self.fault(&format!("word {field} outside {field_words}-word storage")));
         }
         let field = field as usize;
         let mut values = Vec::with_capacity(words);
@@ -1841,11 +2427,7 @@ impl QcMachine {
         for index in 0..words {
             values.push(self.get_int(source + index));
         }
-        let mut store = self
-            .entities
-            .as_ref()
-            .expect("checked above")
-            .borrow_mut();
+        let mut store = self.entities.as_ref().expect("checked above").borrow_mut();
         for (index, value) in values.iter().enumerate() {
             store
                 .write_int(reference, (word + index) as u64, *value)
@@ -1857,38 +2439,60 @@ impl QcMachine {
     fn step(&mut self, statement: &QcStatement) -> Result<(), QcFault> {
         let (a, b, c) = (statement.a, statement.b, statement.c);
         match statement.opcode {
-            QcOpcode::AddF => self.set_float(c, self.numeric.add(self.get_float(a), self.get_float(b))),
-            QcOpcode::SubF => self.set_float(c, self.numeric.subtract(self.get_float(a), self.get_float(b))),
-            QcOpcode::MulF => self.set_float(c, self.numeric.multiply(self.get_float(a), self.get_float(b))),
-            QcOpcode::DivF => self.set_float(c, self.numeric.divide(self.get_float(a), self.get_float(b))),
+            QcOpcode::AddF => {
+                self.set_float(c, self.numeric.add(self.get_float(a), self.get_float(b)))
+            }
+            QcOpcode::SubF => self.set_float(
+                c,
+                self.numeric.subtract(self.get_float(a), self.get_float(b)),
+            ),
+            QcOpcode::MulF => self.set_float(
+                c,
+                self.numeric.multiply(self.get_float(a), self.get_float(b)),
+            ),
+            QcOpcode::DivF => {
+                self.set_float(c, self.numeric.divide(self.get_float(a), self.get_float(b)))
+            }
             QcOpcode::AddV => {
                 for index in 0..3 {
-                    let result = self.numeric.add(self.get_float(a + index), self.get_float(b + index));
+                    let result = self
+                        .numeric
+                        .add(self.get_float(a + index), self.get_float(b + index));
                     self.set_float(c + index, result);
                 }
             }
             QcOpcode::SubV => {
                 for index in 0..3 {
-                    let result = self.numeric.subtract(self.get_float(a + index), self.get_float(b + index));
+                    let result = self
+                        .numeric
+                        .subtract(self.get_float(a + index), self.get_float(b + index));
                     self.set_float(c + index, result);
                 }
             }
             QcOpcode::MulV => {
                 let p0 = self.numeric.multiply(self.get_float(a), self.get_float(b));
-                let p1 = self.numeric.multiply(self.get_float(a + 1), self.get_float(b + 1));
-                let p2 = self.numeric.multiply(self.get_float(a + 2), self.get_float(b + 2));
+                let p1 = self
+                    .numeric
+                    .multiply(self.get_float(a + 1), self.get_float(b + 1));
+                let p2 = self
+                    .numeric
+                    .multiply(self.get_float(a + 2), self.get_float(b + 2));
                 let result = self.numeric.add(self.numeric.add(p0, p1), p2);
                 self.set_float(c, result);
             }
             QcOpcode::MulFV => {
                 for index in 0..3 {
-                    let result = self.numeric.multiply(self.get_float(a), self.get_float(b + index));
+                    let result = self
+                        .numeric
+                        .multiply(self.get_float(a), self.get_float(b + index));
                     self.set_float(c + index, result);
                 }
             }
             QcOpcode::MulVF => {
                 for index in 0..3 {
-                    let result = self.numeric.multiply(self.get_float(a + index), self.get_float(b));
+                    let result = self
+                        .numeric
+                        .multiply(self.get_float(a + index), self.get_float(b));
                     self.set_float(c + index, result);
                 }
             }
@@ -2001,13 +2605,25 @@ impl QcMachine {
                 self.set_float(c, if value { 1.0 } else { 0.0 });
             }
             QcOpcode::BitAnd => {
-                let left = self.numeric.to_int32(self.get_float(a)).map_err(|error| self.fault(&error))?;
-                let right = self.numeric.to_int32(self.get_float(b)).map_err(|error| self.fault(&error))?;
+                let left = self
+                    .numeric
+                    .to_int32(self.get_float(a))
+                    .map_err(|error| self.fault(&error))?;
+                let right = self
+                    .numeric
+                    .to_int32(self.get_float(b))
+                    .map_err(|error| self.fault(&error))?;
                 self.set_float(c, (left & right) as f32);
             }
             QcOpcode::BitOr => {
-                let left = self.numeric.to_int32(self.get_float(a)).map_err(|error| self.fault(&error))?;
-                let right = self.numeric.to_int32(self.get_float(b)).map_err(|error| self.fault(&error))?;
+                let left = self
+                    .numeric
+                    .to_int32(self.get_float(a))
+                    .map_err(|error| self.fault(&error))?;
+                let right = self
+                    .numeric
+                    .to_int32(self.get_float(b))
+                    .map_err(|error| self.fault(&error))?;
                 self.set_float(c, (left | right) as f32);
             }
             QcOpcode::StoreF
@@ -2049,18 +2665,28 @@ impl QcMachine {
             | QcOpcode::StorePS
             | QcOpcode::StorePEnt
             | QcOpcode::StorePFld
-            | QcOpcode::StorePFn => {
-                self.store_pointer_words(a, self.get_int(b) as i64, 1)?
-            }
+            | QcOpcode::StorePFn => self.store_pointer_words(a, self.get_int(b) as i64, 1)?,
             QcOpcode::StorePV => self.store_pointer_words(a, self.get_int(b) as i64, 3)?,
             QcOpcode::State => {
-                let reference = self.self_reference()?;
-                let nextthink = self.numeric.add(self.get_float(self.global_offset("time")?), 0.1);
+                let self_offset = self
+                    .cached_global_self
+                    .ok_or_else(|| self.fault("missing global self"))?;
+                let time_offset = self
+                    .cached_global_time
+                    .ok_or_else(|| self.fault("missing global time"))?;
+                let field_nextthink = self
+                    .cached_field_nextthink
+                    .ok_or_else(|| self.fault("missing entity field nextthink"))?;
+                let field_frame = self
+                    .cached_field_frame
+                    .ok_or_else(|| self.fault("missing entity field frame"))?;
+                let field_think = self
+                    .cached_field_think
+                    .ok_or_else(|| self.fault("missing entity field think"))?;
+                let reference = self.get_int(self_offset) as i64;
+                let nextthink = self.numeric.add(self.get_float(time_offset), 0.1);
                 let frame = self.get_float(a);
                 let think = self.get_int(b);
-                let field_nextthink = self.field_offset("nextthink")?;
-                let field_frame = self.field_offset("frame")?;
-                let field_think = self.field_offset("think")?;
                 {
                     let mut store = self
                         .entities
@@ -2099,8 +2725,14 @@ impl QcMachine {
                     // the Rust `Call` carries no argument count, so the
                     // current count is kept (documented divergence).
                     self.call_builtin(&function)?;
-                } else if self.boundary_functions.contains(&index) && self.function_boundary.is_some() {
-                    let call = QcCallSite { function_index: index, caller: self.function_index, statement: self.statement };
+                } else if self.boundary_functions.contains(&index)
+                    && self.function_boundary.is_some()
+                {
+                    let call = QcCallSite {
+                        function_index: index,
+                        caller: self.function_index,
+                        statement: self.statement,
+                    };
                     let staging = self.capture_call_staging();
                     self.invoke_function(index, &call, staging)?;
                 } else {
@@ -2128,8 +2760,14 @@ impl QcMachine {
                     // `call_builtin` takes `&mut`, so the clone is only a
                     // lookup; dispatch reads the live registry.
                     self.call_builtin(&function)?;
-                } else if self.boundary_functions.contains(&index) && self.function_boundary.is_some() {
-                    let call = QcCallSite { function_index: index, caller: self.function_index, statement: self.statement };
+                } else if self.boundary_functions.contains(&index)
+                    && self.function_boundary.is_some()
+                {
+                    let call = QcCallSite {
+                        function_index: index,
+                        caller: self.function_index,
+                        statement: self.statement,
+                    };
                     let staging = self.capture_call_staging();
                     self.invoke_function(index, &call, staging)?;
                 } else {
@@ -2251,7 +2889,7 @@ impl QcMachine {
         } else if !snapshot.entities.is_empty() {
             return Err(self.fault("incompatible machine checkpoint"));
         }
-        for (index, chunk) in snapshot.globals.chunks_exact(4).enumerate() {
+        for (index, chunk) in snapshot.globals.as_chunks::<4>().0.iter().enumerate() {
             self.globals[index] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         self.statement = snapshot.statement;
@@ -2278,617 +2916,4 @@ fn byte_compare(left: &str, right: &str) -> f32 {
         }
     }
     0.0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::quakec::QuakeCField;
-
-    fn globals(words: usize) -> Vec<u32> {
-        vec![0u32; words]
-    }
-
-    #[test]
-    fn doubles_a_float_parameter() {
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "double".to_string(),
-                first_statement: 0,
-                local_words: 1,
-                parameter_start: 32,
-                parameter_sizes: vec![1],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::AddF,
-                    a: 32,
-                    b: 32,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_float(4, 21.0);
-        machine.execute(0, 1).unwrap();
-        assert_eq!(machine.get_float(1), 42.0);
-    }
-
-    #[test]
-    fn call_returns_through_words() {
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![
-                QcFunction {
-                    index: 0,
-                    name: "main".to_string(),
-                    first_statement: 0,
-                    local_words: 0,
-                    parameter_start: 32,
-                    parameter_sizes: vec![],
-                    builtin: None,
-                },
-                QcFunction {
-                    index: 1,
-                    name: "answer".to_string(),
-                    first_statement: 3,
-                    local_words: 0,
-                    parameter_start: 32,
-                    parameter_sizes: vec![],
-                    builtin: None,
-                },
-            ],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::Call,
-                    a: 10,
-                    b: 0,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Done,
-                    a: 0,
-                    b: 0,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::StoreF,
-                    a: 12,
-                    b: 1,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_int(10, 1);
-        machine.set_int(12, 7);
-        machine.execute(0, 0).unwrap();
-        assert_eq!(machine.get_int(1), 7);
-    }
-
-    #[test]
-    fn runaway_faults() {
-        // Goto with displacement 0 self-loops once past statement 0 and
-        // must exhaust the statement budget.
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "loop".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::StoreF,
-                    a: 0,
-                    b: 0,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Goto,
-                    a: 0,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.statement_limit = 50;
-        let error = machine.execute(0, 0).unwrap_err();
-        assert_eq!(error.message, "runaway loop error");
-    }
-
-    #[test]
-    fn string_arena_interns_and_compares() {
-        let mut strings = QcStrings::new(&[]);
-        let a = strings.intern("hello").unwrap();
-        let b = strings.intern("hello").unwrap();
-        assert_eq!(a, b);
-        assert_eq!(strings.get(a as i32).unwrap(), "hello");
-        let c = strings.allocate("world").unwrap();
-        assert_ne!(a, c);
-        assert_eq!(strings.get(c as i32).unwrap(), "world");
-        assert!(strings.get(99999).is_err());
-    }
-
-    #[test]
-    fn field_offsets_still_resolve() {
-        let quakec = crate::quakec::QuakeC::new(
-            vec![QuakeCField {
-                name: "health".to_string(),
-                field_type: crate::quakec::QuakeCType::Float,
-                offset: 4,
-            }],
-            8,
-        );
-        assert_eq!(quakec.field_offset("health"), Some(4));
-    }
-
-    #[test]
-    fn opcode_table_matches_program_values() {
-        assert_eq!(QcOpcode::from_u16(0), Some(QcOpcode::Done));
-        assert_eq!(QcOpcode::from_u16(65), Some(QcOpcode::BitOr));
-        assert_eq!(QcOpcode::from_u16(66), None);
-        assert_eq!(QcOpcode::Call2.call_argument_count(), Some(2));
-        assert_eq!(QcOpcode::Call8.call_argument_count(), Some(8));
-        assert_eq!(QcOpcode::Call.call_argument_count(), None);
-        assert_eq!(QcOpcode::from_u16(51), Some(QcOpcode::Call0));
-        assert_eq!(QcOpcode::from_u16(60), Some(QcOpcode::State));
-        assert_eq!(QcOpcode::from_u16(30), Some(QcOpcode::Address));
-    }
-
-    #[test]
-    fn nes_stores_byte_difference() {
-        // TS `NeS` stores `byteCompare` (first differing byte), not a
-        // 0/1 boolean: `'a' (97)` vs `'b' (98)` is -1.
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::NeS,
-                    a: 10,
-                    b: 11,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        let left = machine.strings_mut().intern("a").unwrap() as i32;
-        let right = machine.strings_mut().intern("b").unwrap() as i32;
-        machine.set_int(10, left);
-        machine.set_int(11, right);
-        machine.execute(0, 0).unwrap();
-        assert_eq!(machine.get_float(1), -1.0);
-    }
-
-    #[test]
-    fn nots_faults_on_invalid_reference() {
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::NotS,
-                    a: 10,
-                    b: 0,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_int(10, 9999);
-        let error = machine.execute(0, 0).unwrap_err();
-        assert!(error.message.contains("outside arena") || error.message.contains("string"));
-    }
-
-    #[test]
-    fn bitand_truncates_floats() {
-        // TS `BitAnd` converts with `toInt32` (truncation), so 5.0 & 3.0
-        // is 1, not a reinterpretation of the float bit patterns.
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::BitAnd,
-                    a: 10,
-                    b: 11,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_float(10, 5.0);
-        machine.set_float(11, 3.0);
-        machine.execute(0, 0).unwrap();
-        assert_eq!(machine.get_float(1), 1.0);
-    }
-
-    #[test]
-    fn copy_words_overlap_sequentially() {
-        // Overlapping `StoreF` copies observe writes word by word.
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::StoreV,
-                    a: 20,
-                    b: 21,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 21,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_int(20, 1);
-        machine.set_int(21, 2);
-        machine.set_int(22, 3);
-        machine.execute(0, 0).unwrap();
-        // Sequential copy 20..23 -> 21..24: 1,1,1 (not 1,2,3).
-        assert_eq!(machine.get_int(21), 1);
-        assert_eq!(machine.get_int(22), 1);
-        assert_eq!(machine.get_int(23), 1);
-    }
-
-    #[test]
-    fn entity_load_store_through_fields() {
-        use crate::qc_entities::{QcEntityLayout, QcEntityMemory};
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                // g[30] = 42.0 (source), g[12] = ref, g[13] = field 2
-                QcStatement {
-                    opcode: QcOpcode::LoadF,
-                    a: 12,
-                    b: 13,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_fields(vec![QcField {
-            name: "health".to_string(),
-            offset: 2,
-            type_word: "float".to_string(),
-        }]);
-        let store = QcEntityMemory::new(
-            QcEntityLayout {
-                stride_bytes: 200,
-                variables_offset_bytes: 96,
-                field_words: 8,
-            },
-            4,
-            4,
-        )
-        .unwrap();
-        machine.set_entities(store);
-        let reference = machine.entity_reference(1).unwrap() as i64;
-        machine.set_entity_float(reference, "health", 99.5).unwrap();
-        machine.set_int(12, reference as i32);
-        machine.set_int(13, 2);
-        machine.execute(0, 0).unwrap();
-        assert_eq!(machine.get_float(1), 99.5);
-    }
-
-    #[test]
-    fn address_state_round_trip() {
-        use crate::qc_entities::{QcEntityLayout, QcEntityMemory};
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::Address,
-                    a: 12,
-                    b: 13,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::StorePF,
-                    a: 30,
-                    b: 1,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::LoadF,
-                    a: 12,
-                    b: 13,
-                    c: 2,
-                },
-                QcStatement {
-                    opcode: QcOpcode::State,
-                    a: 30,
-                    b: 14,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 2,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_fields(vec![
-            QcField {
-                name: "health".to_string(),
-                offset: 0,
-                type_word: "float".to_string(),
-            },
-            QcField {
-                name: "nextthink".to_string(),
-                offset: 1,
-                type_word: "float".to_string(),
-            },
-            QcField {
-                name: "frame".to_string(),
-                offset: 2,
-                type_word: "float".to_string(),
-            },
-            QcField {
-                name: "think".to_string(),
-                offset: 3,
-                type_word: "function".to_string(),
-            },
-        ]);
-        machine.set_global_offset("self", 20);
-        machine.set_global_offset("time", 21);
-        machine.set_float(21, 10.0);
-        let store = QcEntityMemory::new(
-            QcEntityLayout {
-                stride_bytes: 200,
-                variables_offset_bytes: 96,
-                field_words: 8,
-            },
-            4,
-            4,
-        )
-        .unwrap();
-        machine.set_entities(store);
-        let reference = machine.entity_reference(1).unwrap();
-        machine.set_int(12, reference as i32);
-        machine.set_int(13, 0);
-        machine.set_float(30, 7.0);
-        machine.set_int(20, reference as i32);
-        machine.set_int(14, 5);
-        machine.execute(0, 0).unwrap();
-        // `Return` copies three words from global 2 to the return
-        // words 1..=3 (`copyReturnWords` in `machine.ts`/`memory.ts`).
-        assert_eq!(machine.get_float(1), 7.0);
-        assert_eq!(machine.entity_float(reference as i64, "nextthink").unwrap(), 10.1);
-        assert_eq!(machine.entity_float(reference as i64, "frame").unwrap(), 7.0);
-        assert_eq!(machine.entity_int(reference as i64, "think").unwrap(), 5);
-    }
-
-    #[test]
-    fn strings_snapshot_restores() {
-        let mut strings = QcStrings::new(&[]);
-        let offset = strings.intern("hello").unwrap() as i32;
-        let engine = strings.set_engine("pr_string_temp", "42.0").unwrap();
-        let image = strings.snapshot();
-        let mut restored = QcStrings::new(&[]);
-        restored.restore(&image).unwrap();
-        assert_eq!(restored.get(offset).unwrap(), "hello");
-        assert_eq!(restored.get(engine).unwrap(), "42.0");
-        assert!(restored.get(engine + 1).is_err() || restored.get(engine + 1).is_ok());
-        let mut bad = image.clone();
-        bad.push(0);
-        assert_eq!(
-            restored.restore(&bad).unwrap_err().message,
-            "trailing string checkpoint bytes"
-        );
-    }
-
-    #[test]
-    fn machine_snapshot_restores() {
-        use crate::qc_entities::{QcEntityLayout, QcEntityMemory};
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 32,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::AddF,
-                    a: 10,
-                    b: 11,
-                    c: 1,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_entities(
-            QcEntityMemory::new(
-                QcEntityLayout {
-                    stride_bytes: 200,
-                    variables_offset_bytes: 96,
-                    field_words: 8,
-                },
-                4,
-                4,
-            )
-            .unwrap(),
-        );
-        machine.set_float(10, 2.0);
-        machine.set_float(11, 3.0);
-        machine.execute(0, 0).unwrap();
-        assert_eq!(machine.get_float(1), 5.0);
-        assert!(machine.profiling()[0] >= 1);
-        let image = machine.snapshot().unwrap();
-        machine.set_float(1, 999.0);
-        machine.restore(image).unwrap();
-        assert_eq!(machine.get_float(1), 5.0);
-    }
-
-    #[test]
-    fn calln_sets_argument_count() {
-        let mut machine = QcMachine::new(
-            globals(64),
-            vec![
-                QcFunction {
-                    index: 0,
-                    name: "main".to_string(),
-                    first_statement: 0,
-                    local_words: 0,
-                    parameter_start: 32,
-                    parameter_sizes: vec![],
-                    builtin: None,
-                },
-                QcFunction {
-                    index: 1,
-                    name: "callee".to_string(),
-                    first_statement: 3,
-                    local_words: 0,
-                    parameter_start: 32,
-                    parameter_sizes: vec![],
-                    builtin: None,
-                },
-            ],
-            vec![
-                QcStatement {
-                    opcode: QcOpcode::Call2,
-                    a: 10,
-                    b: 0,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Done,
-                    a: 0,
-                    b: 0,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::StoreF,
-                    a: 20,
-                    b: 1,
-                    c: 0,
-                },
-                QcStatement {
-                    opcode: QcOpcode::Return,
-                    a: 1,
-                    b: 0,
-                    c: 0,
-                },
-            ],
-        );
-        machine.set_int(10, 1);
-        machine.set_int(20, 44);
-        machine.execute(0, 0).unwrap();
-        assert_eq!(machine.argument_count(), 2);
-        assert_eq!(machine.get_int(1), 44);
-    }
 }

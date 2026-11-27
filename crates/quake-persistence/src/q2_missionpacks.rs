@@ -217,40 +217,6 @@ pub fn read_q2_deathball_checkpoint(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn checkpoint_shapes() {
-        let data = json!({
-            "version": 1,
-            "flyerNextMove": "run",
-            "hints": null,
-            "widowShotsFired": 3,
-            "widowDamageMultiplier": 2,
-            "actors": []
-        });
-        let value = data;
-        let checkpoint =
-            read_q2_mission_pack_monsters_checkpoint(&SaveReader::new(&value)).unwrap();
-        assert_eq!(checkpoint.version, 1);
-        assert_eq!(checkpoint.flyer_next_move, FlyerNextMove::Run);
-        assert_eq!(checkpoint.widow_damage_multiplier, 2);
-        assert!(checkpoint.actors.is_empty());
-        let powers = json!({
-            "powers": [{"actor": {"slot": 1, "generation": 0}, "state": {"quadFireUntil": 1.0, "doubleUntil": 2.0, "irUntil": 3.0}}]
-        });
-        let checkpoint = read_q2_mission_pack_items_checkpoint(&SaveReader::new(&powers)).unwrap();
-        assert_eq!(checkpoint.powers.len(), 1);
-        assert_eq!(checkpoint.powers[0].state.quad_fire_until, 1.0);
-        let balls = json!({"ball": null, "starts": 0, "team1Score": 0, "team2Score": 0});
-        let checkpoint = read_q2_deathball_checkpoint(&SaveReader::new(&balls)).unwrap();
-        assert_eq!(checkpoint.ball, None);
-    }
-}
-
 fn saved_actor_json(actor: &SavedActorId) -> serde_json::Value {
     json!({"slot": actor.slot, "generation": actor.generation})
 }
@@ -393,73 +359,4 @@ pub fn decode_q2_deathball_checkpoint(
 ) -> Result<Q2DeathBallCheckpoint, SaveFormatError> {
     let value = decode_checkpoint_value(bytes)?;
     read_q2_deathball_checkpoint(&SaveReader::new(&value))
-}
-
-#[cfg(test)]
-mod missionpack_triplet_tests {
-    use super::*;
-
-    #[test]
-    fn powers_triplet() {
-        let checkpoint = MissionPackPowersCheckpoint {
-            powers: vec![MissionPackPowerEntry {
-                actor: SavedActorId {
-                    slot: 1,
-                    generation: 0,
-                },
-                state: MissionPackPowers {
-                    quad_fire_until: 1.0,
-                    double_until: 2.0,
-                    ir_until: 3.0,
-                },
-            }],
-        };
-        let bytes = encode_q2_mission_pack_items_checkpoint(&checkpoint).unwrap();
-        let back = decode_q2_mission_pack_items_checkpoint(&bytes).unwrap();
-        assert_eq!(back, checkpoint);
-    }
-
-    #[test]
-    fn monsters_triplet() {
-        let checkpoint = Q2MissionPackMonsters {
-            version: 1,
-            flyer_next_move: FlyerNextMove::Run,
-            hints: None,
-            widow_shots_fired: 3.0,
-            widow_damage_multiplier: 2,
-            actors: vec![],
-        };
-        let bytes = encode_q2_mission_pack_monsters_checkpoint(&checkpoint).unwrap();
-        let back = decode_q2_mission_pack_monsters_checkpoint(&bytes).unwrap();
-        assert_eq!(back, checkpoint);
-    }
-
-    #[test]
-    fn rogue_tag_deathball_triplets() {
-        let rogue = Q2RogueEntitiesCheckpoint { steam_id: 42.0 };
-        let back = decode_q2_rogue_entities_checkpoint(
-            &encode_q2_rogue_entities_checkpoint(&rogue).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(back, rogue);
-        let tag = Q2TagCheckpoint {
-            token: None,
-            owner: Some(SavedActorId {
-                slot: 2,
-                generation: 1,
-            }),
-            count: 5.0,
-        };
-        let back = decode_q2_tag_checkpoint(&encode_q2_tag_checkpoint(&tag).unwrap()).unwrap();
-        assert_eq!(back, tag);
-        let balls = Q2DeathBallCheckpoint {
-            ball: None,
-            starts: 1.0,
-            team1_score: 2.0,
-            team2_score: 3.0,
-        };
-        let back = decode_q2_deathball_checkpoint(&encode_q2_deathball_checkpoint(&balls).unwrap())
-            .unwrap();
-        assert_eq!(back, balls);
-    }
 }

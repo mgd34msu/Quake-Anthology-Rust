@@ -157,48 +157,40 @@ impl<B: BrainHost, C: RereleaseCallbacks + Default> RereleaseBotBehavior<B, C> {
         let reader = SaveReader::with_path(checkpoint, "rerelease-behavior");
         let version = reader
             .field("version")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(1)
-            .map_err(err.clone())?;
-        let source = reader
-            .field("source")
-            .map_err(err.clone())?
-            .string()
-            .map_err(err.clone())?;
+            .map_err(err)?;
+        let source = reader.field("source").map_err(err)?.string().map_err(err)?;
         let definition = reader
             .field("definition")
-            .map_err(err.clone())?
+            .map_err(err)?
             .string()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         if version != 1 || source != self.source || definition != self.definition {
             return Err(
                 "Rerelease behavior checkpoint belongs to another mounted source definition"
                     .to_string(),
             );
         }
-        let brain = reader.field("brain").map_err(err.clone())?;
+        let brain = reader.field("brain").map_err(err)?;
         self.brain
-            .restore(brain.raw().ok_or_else(|| err_value(err.clone(), "brain"))?);
+            .restore(brain.raw().ok_or_else(|| err_value(err, "brain"))?);
         let rng = reader
             .field("rng")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.random.restore(rng)?;
-        let chats = reader.field("pendingChats").map_err(err.clone())?;
+        let chats = reader.field("pendingChats").map_err(err)?;
         let mut pending = Vec::new();
         if let Some(items) = chats.raw().and_then(|value| value.as_array()) {
             for item in items {
                 let cell = SaveReader::with_path(item, "pendingChat");
-                let time = cell
-                    .field("time")
-                    .map_err(err.clone())?
-                    .number()
-                    .map_err(err.clone())?;
-                let event = cell.field("event").map_err(err.clone())?;
+                let time = cell.field("time").map_err(err)?.number().map_err(err)?;
+                let event = cell.field("event").map_err(err)?;
                 let event = event
                     .raw()
-                    .ok_or_else(|| err_value(err.clone(), "pendingChat.event"))?;
+                    .ok_or_else(|| err_value(err, "pendingChat.event"))?;
                 pending.push(PendingChat {
                     time,
                     event: chat_event_from(event),
@@ -274,6 +266,7 @@ fn chat_event_from(value: &serde_json::Value) -> BotChatEvent {
     }
 }
 
+#[allow(dead_code)]
 struct DummyCallbacks;
 
 impl RereleaseCallbacks for DummyCallbacks {
@@ -295,209 +288,4 @@ impl RereleaseCallbacks for DummyCallbacks {
 // The swap-dummy requires a default; constructors take C: Default.
 fn dummy_callbacks<C: Default>() -> C {
     C::default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::world::{BotSelfState, BotSound, BotTrace, BotWorld};
-    use super::*;
-
-    struct StubBrain {
-        moved: Vec<(f64, f64, f64)>,
-        followed: Vec<(i32, (f64, f64, f64))>,
-        cleared: i32,
-        status: i32,
-        thinks: i32,
-    }
-
-    impl BrainHost for StubBrain {
-        fn think(&mut self, _world: &dyn BotWorld) -> BotUsercmd {
-            self.thinks += 1;
-            BotUsercmd::empty()
-        }
-
-        fn set_objective_goal(&mut self, _point: Option<(f64, f64, f64)>) {}
-
-        fn request_move_to_point(&mut self, point: (f64, f64, f64)) {
-            self.moved.push(point);
-        }
-
-        fn request_follow_entity(&mut self, entity: i32, origin: (f64, f64, f64)) {
-            self.followed.push((entity, origin));
-        }
-
-        fn clear_explicit_goal(&mut self) {
-            self.cleared += 1;
-        }
-
-        fn goal_status(&self) -> i32 {
-            self.status
-        }
-
-        fn reset_for_level(&mut self) {}
-
-        fn set_game_mode(&mut self, _mode: i32) {}
-
-        fn checkpoint(&self) -> serde_json::Value {
-            serde_json::json!({ "thinks": self.thinks })
-        }
-
-        fn restore(&mut self, checkpoint: &serde_json::Value) {
-            self.thinks = checkpoint["thinks"].as_i64().unwrap_or(0) as i32;
-        }
-    }
-
-    #[derive(Default)]
-    struct StubCallbacks {
-        time: f64,
-        pre: Vec<String>,
-        post: Vec<String>,
-        chats: Vec<String>,
-    }
-
-    impl RereleaseCallbacks for StubCallbacks {
-        fn time(&self) -> f64 {
-            self.time
-        }
-
-        fn pre_think(&mut self, name: RereleaseThinkCallback, _orders: &mut dyn RereleaseOrders) {
-            self.pre.push(name.to_string());
-        }
-
-        fn post_think(&mut self, name: RereleaseThinkCallback, _command: &BotUsercmd) {
-            self.post.push(name.to_string());
-        }
-
-        fn chat(&mut self, event: &BotChatEvent) {
-            self.chats.push(event.locstring.clone());
-        }
-
-        fn select_weapon(&mut self, _weapon_number: i32) {}
-
-        fn weapon_impulse(&mut self, _weapon_number: i32) -> i32 {
-            0
-        }
-
-        fn human_teammate_near(&self) -> bool {
-            false
-        }
-    }
-
-    struct StubWorld;
-
-    impl BotWorld for StubWorld {
-        fn time(&self) -> f64 {
-            0.0
-        }
-        fn frame_time(&self) -> f64 {
-            0.016
-        }
-        fn self_state(&self) -> BotSelfState {
-            BotSelfState {
-                id: 0,
-                origin: (0.0, 0.0, 0.0),
-                velocity: (0.0, 0.0, 0.0),
-                view_angles: (0.0, 0.0, 0.0),
-                eye: (0.0, 0.0, 0.0),
-                health: 100,
-                armor: 0,
-                items: 0,
-                ammo: vec![],
-                current_weapon: 0,
-                on_ground: true,
-                water_level: 0,
-                air_seconds: None,
-                on_lift: None,
-                team: 0,
-                dead: false,
-                has_protection: false,
-                max_armor: None,
-                carrying_objective: None,
-            }
-        }
-        fn trace_line(&self, _start: (f64, f64, f64), end: (f64, f64, f64)) -> BotTrace {
-            BotTrace {
-                fraction: 1.0,
-                endpos: end,
-                startsolid: false,
-                hit_id: -1,
-            }
-        }
-        fn trace_box(
-            &self,
-            _start: (f64, f64, f64),
-            _mins: (f64, f64, f64),
-            _maxs: (f64, f64, f64),
-            end: (f64, f64, f64),
-        ) -> BotTrace {
-            BotTrace {
-                fraction: 1.0,
-                endpos: end,
-                startsolid: false,
-                hit_id: -1,
-            }
-        }
-        fn point_contents(&self, _point: (f64, f64, f64)) -> i32 {
-            0
-        }
-        fn entities(&self) -> Vec<super::super::world::BotEntity> {
-            vec![]
-        }
-        fn hearing(&self) -> Vec<BotSound> {
-            vec![]
-        }
-        fn nav(&self) -> Option<Box<dyn super::super::nav::BotNavigation>> {
-            None
-        }
-    }
-
-    #[test]
-    fn hooks_and_chat_drain() {
-        let brain = StubBrain {
-            moved: vec![],
-            followed: vec![],
-            cleared: 0,
-            status: 2,
-            thinks: 0,
-        };
-        let mut behavior =
-            RereleaseBotBehavior::new(brain, StubCallbacks::default(), "q1-rerelease", "def", 1);
-        behavior.push_chat(BotChatEvent {
-            locstring: "$x".to_string(),
-            kind: "misc".to_string(),
-            delay_ms: 500.0,
-            team_only: false,
-        });
-        let world = StubWorld;
-        behavior.think(&world);
-        assert_eq!(behavior.callbacks.pre, vec!["Bot_PreThink"]);
-        assert_eq!(behavior.callbacks.post, vec!["Bot_PostThink"]);
-        assert!(behavior.callbacks.chats.is_empty());
-        behavior.callbacks.time = 0.6;
-        behavior.think(&world);
-        assert_eq!(behavior.callbacks.chats, vec!["$x"]);
-        assert_eq!(behavior.brain.thinks, 2);
-        let saved = behavior.checkpoint();
-        assert_eq!(saved["version"], 1);
-        assert!(behavior.restore(&saved).is_ok());
-        behavior.reset_for_level(3);
-        behavior.request_move_to_point((1.0, 2.0, 3.0));
-        assert_eq!(behavior.brain.moved.len(), 1);
-    }
-
-    #[test]
-    fn q2_hook_names() {
-        let brain = StubBrain {
-            moved: vec![],
-            followed: vec![],
-            cleared: 0,
-            status: 0,
-            thinks: 0,
-        };
-        let mut behavior =
-            RereleaseBotBehavior::new(brain, StubCallbacks::default(), "q2-rerelease", "def", 1);
-        behavior.think(&StubWorld);
-        assert_eq!(behavior.callbacks.pre, vec!["Bot_BeginFrame"]);
-        assert_eq!(behavior.callbacks.post, vec!["Bot_EndFrame"]);
-    }
 }

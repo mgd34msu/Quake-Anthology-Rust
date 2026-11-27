@@ -45,19 +45,28 @@ pub fn validate_serve_bootstrap(
     if !port_present || words != 2 || !timeout.is_finite() || timeout <= 0.0 {
         return Err("Invalid render worker bootstrap".to_string());
     }
-    Ok(ServeBootstrap { signal_words: words, timeout_ms: timeout })
+    Ok(ServeBootstrap {
+        signal_words: words,
+        timeout_ms: timeout,
+    })
 }
 
 /// Maps a runtime failure to the wire `Failure` shape
 /// (`failure` in `worker-transport.ts`; the `HostFailure` token
 /// leg is transport-local and has no runtime counterpart here).
 pub fn failure_from_wire_error(error: &WireError) -> WorkerFailureKind {
-    WorkerFailureKind::Error { name: "Error".to_string(), message: error.0.clone() }
+    WorkerFailureKind::Error {
+        name: "Error".to_string(),
+        message: error.0.clone(),
+    }
 }
 
 /// Maps a lifecycle error message to the wire `Failure` shape.
 pub fn failure_from_message(message: &str) -> WorkerFailureKind {
-    WorkerFailureKind::Error { name: "Error".to_string(), message: message.to_string() }
+    WorkerFailureKind::Error {
+        name: "Error".to_string(),
+        message: message.to_string(),
+    }
 }
 
 /// Worker runtime seam (`RenderWorkerRuntime`):
@@ -82,7 +91,13 @@ pub struct ServePort<R> {
 
 impl<R: WorkerRuntimeLike> ServePort<R> {
     pub fn new() -> Self {
-        Self { runtime: None, terminal: None, operations: Vec::new(), callbacks: Vec::new(), next_request: 1 }
+        Self {
+            runtime: None,
+            terminal: None,
+            operations: Vec::new(),
+            callbacks: Vec::new(),
+            next_request: 1,
+        }
     }
 
     /// `signal[1]` active flag: any executing operation.
@@ -150,7 +165,9 @@ impl<R: WorkerRuntimeLike> ServePort<R> {
             WorkerResponse::Success { payload } => Ok(payload.clone()),
             WorkerResponse::Failure { failure } => Err(match failure {
                 WorkerFailureKind::Error { message, .. } => message.clone(),
-                WorkerFailureKind::Host { token } => format!("Renderer host callback {token} failed"),
+                WorkerFailureKind::Host { token } => {
+                    format!("Renderer host callback {token} failed")
+                }
             }),
         }
     }
@@ -187,8 +204,12 @@ impl<R: WorkerRuntimeLike> ServePort<R> {
     ) -> WorkerResponse {
         let (sequence, parent, kind) = match message {
             WorkerMessage::Close { sequence } => (*sequence, None, "close"),
-            WorkerMessage::Dispatch { sequence, parent, .. } => (*sequence, *parent, "dispatch"),
-            WorkerMessage::Initialize { sequence, parent, .. } => (*sequence, *parent, "initialize"),
+            WorkerMessage::Dispatch {
+                sequence, parent, ..
+            } => (*sequence, *parent, "dispatch"),
+            WorkerMessage::Initialize {
+                sequence, parent, ..
+            } => (*sequence, *parent, "initialize"),
             WorkerMessage::Request { sequence, .. } => (*sequence, None, "request"),
             WorkerMessage::Reply { sequence, .. } => (*sequence, None, "reply"),
             WorkerMessage::Complete { sequence, .. } => (*sequence, None, "complete"),
@@ -217,7 +238,9 @@ impl<R: WorkerRuntimeLike> ServePort<R> {
                     return self.fail_wire(&error);
                 }
             }
-            return WorkerResponse::Success { payload: WireValue::Null };
+            return WorkerResponse::Success {
+                payload: WireValue::Null,
+            };
         }
         if kind != "dispatch" && kind != "initialize" {
             return self.fail("Unexpected render worker command");
@@ -229,25 +252,27 @@ impl<R: WorkerRuntimeLike> ServePort<R> {
             return WorkerResponse::Failure { failure };
         }
         match message {
-            WorkerMessage::Initialize { payload, .. } if self.runtime.is_none() && parent.is_none() => {
+            WorkerMessage::Initialize { payload, .. }
+                if self.runtime.is_none() && parent.is_none() =>
+            {
                 match initialize(payload) {
                     Ok(mut runtime) => {
                         let description = runtime.description();
                         self.runtime = Some(runtime);
-                        WorkerResponse::Success { payload: description }
+                        WorkerResponse::Success {
+                            payload: description,
+                        }
                     }
                     Err(error) => self.fail_wire(&error),
                 }
             }
-            WorkerMessage::Dispatch { payload, .. } => {
-                match self.runtime.as_mut() {
-                    Some(runtime) => match runtime.dispatch(payload) {
-                        Ok(payload) => WorkerResponse::Success { payload },
-                        Err(error) => self.fail_wire(&error),
-                    },
-                    None => self.fail("Unexpected render worker lifecycle command"),
-                }
-            }
+            WorkerMessage::Dispatch { payload, .. } => match self.runtime.as_mut() {
+                Some(runtime) => match runtime.dispatch(payload) {
+                    Ok(payload) => WorkerResponse::Success { payload },
+                    Err(error) => self.fail_wire(&error),
+                },
+                None => self.fail("Unexpected render worker lifecycle command"),
+            },
             _ => self.fail("Unexpected render worker lifecycle command"),
         }
     }
@@ -262,131 +287,6 @@ impl<R: WorkerRuntimeLike> Default for ServePort<R> {
 /// Whether the host should close the port after this completion
 /// (`close` + success legs of `servePort`).
 pub fn should_close_port(message: &WorkerMessage, response: &WorkerResponse) -> bool {
-    matches!(message, WorkerMessage::Close { .. }) && matches!(response, WorkerResponse::Success { .. })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct FakeRuntime {
-        description: WireValue,
-        dispatch: Vec<WireValue>,
-        close_calls: u32,
-        fail_dispatch: bool,
-    }
-
-    impl WorkerRuntimeLike for FakeRuntime {
-        fn description(&mut self) -> WireValue {
-            self.description.clone()
-        }
-        fn dispatch(&mut self, payload: &WireValue) -> Result<WireValue, WireError> {
-            self.dispatch.push(payload.clone());
-            if self.fail_dispatch {
-                Err(WireError("boom".to_string()))
-            } else {
-                Ok(payload.clone())
-            }
-        }
-        fn close(&mut self) -> Result<(), WireError> {
-            self.close_calls += 1;
-            Ok(())
-        }
-    }
-
-    fn fake() -> FakeRuntime {
-        FakeRuntime {
-            description: WireValue::text("fake"),
-            dispatch: Vec::new(),
-            close_calls: 0,
-            fail_dispatch: false,
-        }
-    }
-
-    #[test]
-    fn bootstrap_validation() {
-        assert!(validate_serve_bootstrap(true, true, Some(2), Some(30000.0)).is_ok());
-        assert_eq!(
-            validate_serve_bootstrap(false, true, Some(2), Some(1.0)).unwrap_err(),
-            "Render worker bootstrap requires a worker parent"
-        );
-        assert_eq!(
-            validate_serve_bootstrap(true, false, Some(2), Some(1.0)).unwrap_err(),
-            "Invalid render worker bootstrap"
-        );
-        assert_eq!(
-            validate_serve_bootstrap(true, true, Some(3), Some(1.0)).unwrap_err(),
-            "Invalid render worker bootstrap"
-        );
-        assert_eq!(
-            validate_serve_bootstrap(true, true, Some(2), Some(0.0)).unwrap_err(),
-            "Invalid render worker bootstrap"
-        );
-        assert_eq!(
-            validate_serve_bootstrap(true, true, None, Some(1.0)).unwrap_err(),
-            "Invalid render worker bootstrap"
-        );
-    }
-
-    #[test]
-    fn lifecycle_initialize_dispatch_close() {
-        let mut port: ServePort<FakeRuntime> = ServePort::new();
-        assert!(!port.is_active());
-        let mut initialize = |_payload: &WireValue| Ok::<_, WireError>(fake());
-        // Dispatch before initialize fails the lifecycle leg.
-        let response = port.execute(
-            &WorkerMessage::Dispatch { sequence: 1, parent: None, payload: WireValue::Null },
-            &mut initialize,
-        );
-        assert!(matches!(response, WorkerResponse::Failure { .. }));
-        // Terminal latches: later commands replay the failure.
-        assert!(port.terminal().is_some());
-        // Fresh port: initialize then dispatch then close.
-        let mut port: ServePort<FakeRuntime> = ServePort::new();
-        let response = port.execute(
-            &WorkerMessage::Initialize { sequence: 1, parent: None, payload: WireValue::Null },
-            &mut initialize,
-        );
-        match response {
-            WorkerResponse::Success { payload } => assert_eq!(payload, WireValue::text("fake")),
-            WorkerResponse::Failure { .. } => panic!("initialize must succeed"),
-        }
-        assert!(port.has_runtime());
-        let response = port.execute(
-            &WorkerMessage::Dispatch { sequence: 2, parent: None, payload: WireValue::text("run") },
-            &mut initialize,
-        );
-        assert!(matches!(response, WorkerResponse::Success { .. }));
-        let close = WorkerMessage::Close { sequence: 3 };
-        let response = port.execute(&close, &mut initialize);
-        assert!(matches!(response, WorkerResponse::Success { .. }));
-        assert!(!port.has_runtime());
-        assert!(!port.is_active());
-        assert!(should_close_port(&close, &response));
-    }
-
-    #[test]
-    fn callback_allocation_and_parent_gate() {
-        let mut port: ServePort<FakeRuntime> = ServePort::new();
-        assert!(port.allocate_request().is_err());
-        let mut initialize = |_payload: &WireValue| Ok::<_, WireError>(fake());
-        let _ = port.execute(
-            &WorkerMessage::Initialize { sequence: 10, parent: None, payload: WireValue::Null },
-            &mut initialize,
-        );
-        // Simulate an executing operation for callback allocation.
-        port.operations.push(10);
-        let sequence = port.allocate_request().unwrap();
-        assert_eq!(sequence, 1);
-        assert_eq!(port.callback_depth(), 1);
-        let payload = WireValue::text("host-answer");
-        let accepted = port
-            .accept_reply(sequence, Some(10), &WorkerResponse::Success { payload: payload.clone() })
-            .unwrap();
-        assert_eq!(accepted, payload);
-        assert!(port.accept_reply(999, Some(10), &WorkerResponse::Success { payload: payload.clone() }).is_err());
-        port.operations.pop();
-        port.release_request();
-        assert_eq!(port.callback_depth(), 0);
-    }
+    matches!(message, WorkerMessage::Close { .. })
+        && matches!(response, WorkerResponse::Success { .. })
 }

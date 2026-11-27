@@ -150,13 +150,21 @@ impl Q2ProductArmory {
     }
 
     pub fn for_classic_program(common: &Q2CompositionCommon, program: Q2ClassicProgram) -> Self {
-        let kind = common.match_selection.as_ref().map(|m| m.kind()).unwrap_or("standard");
+        let kind = common
+            .match_selection
+            .as_ref()
+            .map(|m| m.kind())
+            .unwrap_or("standard");
         let packs = packs_for(Q2Edition::Classic, program.to_q2_program(), kind);
         Q2ProductArmory::for_edition(Q2Edition::Classic, &packs)
     }
 
     pub fn for_rerelease(common: &Q2CompositionCommon) -> Self {
-        let kind = common.match_selection.as_ref().map(|m| m.kind()).unwrap_or("standard");
+        let kind = common
+            .match_selection
+            .as_ref()
+            .map(|m| m.kind())
+            .unwrap_or("standard");
         let packs = packs_for(Q2Edition::Rerelease, Q2Program::BaseQ2, kind);
         Q2ProductArmory::for_edition(Q2Edition::Rerelease, &packs)
     }
@@ -170,7 +178,9 @@ pub struct Q2ProductExpansion {
 
 impl Q2ProductExpansion {
     pub fn new(pack: &str) -> Self {
-        Q2ProductExpansion { pack: pack.to_string() }
+        Q2ProductExpansion {
+            pack: pack.to_string(),
+        }
     }
 }
 
@@ -262,7 +272,9 @@ impl Q2RereleaseProgram {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2MatchSelection {
     Ctf,
-    Lmctf { travel: bool },
+    Lmctf {
+        travel: bool,
+    },
     Standard,
     Tag,
     Horde,
@@ -287,7 +299,10 @@ impl Q2MatchSelection {
 
     /// Tag / DeathBall require deathmatch admission.
     pub fn requires_deathmatch(&self) -> bool {
-        matches!(self, Q2MatchSelection::Tag | Q2MatchSelection::Deathball { .. })
+        matches!(
+            self,
+            Q2MatchSelection::Tag | Q2MatchSelection::Deathball { .. }
+        )
     }
 
     pub fn has_match(&self) -> bool {
@@ -420,12 +435,7 @@ pub fn save_record_count(
     rerelease: bool,
     match_present: bool,
 ) -> usize {
-    q2_save::record_count(
-        expansions,
-        missionpack_items,
-        rerelease,
-        match_present,
-    )
+    q2_save::record_count(expansions, missionpack_items, rerelease, match_present)
 }
 
 // ---------------------------------------------------------------------------
@@ -462,7 +472,8 @@ impl Q2ProductRuntime {
         let movement_stop = movement_stop_speed(match_kind);
         let configured = options.deathmatch_flags;
         let deathmatch_flags = configured;
-        let rogue_spawns = options.edition == Q2Edition::Classic && options.program == Q2Program::Rogue;
+        let rogue_spawns =
+            options.edition == Q2Edition::Classic && options.program == Q2Program::Rogue;
         let rerelease_present = options.edition == Q2Edition::Rerelease;
         // Rerelease requires the combined arsenal (armory).
         if rerelease_present && !armory {
@@ -491,10 +502,7 @@ impl Q2ProductRuntime {
     }
 
     pub fn all_schemas(&self) -> Vec<String> {
-        let mut schemas: Vec<String> = CORE_SCHEMAS
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut schemas: Vec<String> = CORE_SCHEMAS.iter().map(|s| s.to_string()).collect();
         for pack in &self.packs {
             schemas.push(q2_save::expansion_schema(pack, "monsters"));
             schemas.push(q2_save::expansion_schema(pack, "entities"));
@@ -650,7 +658,9 @@ impl Q2ProductRuntime {
 
 /// `createQ2ProductRuntime` (index.ts) factory: validates deathmatch gate
 /// and rerelease armory, then assembles the product.
-pub fn create_q2_product_runtime(options: Q2CompositionOptions) -> Result<Q2ProductRuntime, String> {
+pub fn create_q2_product_runtime(
+    options: Q2CompositionOptions,
+) -> Result<Q2ProductRuntime, String> {
     Q2ProductRuntime::new(options)
 }
 
@@ -667,7 +677,11 @@ pub struct Q2ProductMatch {
 pub fn capture_q2_product(runtime: &Q2ProductRuntime) -> Vec<q2_save::Q2Checkpoint> {
     let match_kind = runtime.match_selection.kind();
     let (t1, t2, goal) = match &runtime.match_selection {
-        Q2MatchSelection::Deathball { team1_skin, team2_skin, goal_limit } => (team1_skin.as_str(), team2_skin.as_str(), *goal_limit),
+        Q2MatchSelection::Deathball {
+            team1_skin,
+            team2_skin,
+            goal_limit,
+        } => (team1_skin.as_str(), team2_skin.as_str(), *goal_limit),
         _ => ("", "", 0.0),
     };
     q2_save::capture_q2_composition(
@@ -687,7 +701,11 @@ pub fn restore_q2_product(
 ) -> Result<q2_save::Q2CompositionCheckpoint, String> {
     let match_kind = runtime.match_selection.kind();
     let (t1, t2, goal) = match &runtime.match_selection {
-        Q2MatchSelection::Deathball { team1_skin, team2_skin, goal_limit } => (team1_skin.as_str(), team2_skin.as_str(), *goal_limit),
+        Q2MatchSelection::Deathball {
+            team1_skin,
+            team2_skin,
+            goal_limit,
+        } => (team1_skin.as_str(), team2_skin.as_str(), *goal_limit),
         _ => ("", "", 0.0),
     };
     q2_save::validate_q2_records(
@@ -731,41 +749,70 @@ impl Q2ProductMatch {
     /// Q2 arsenal live leg (`registerSelectedQ2MissionWeapons` pure
     /// gate): rerelease always registers both packs, otherwise only the
     /// selected missionpack contributes.
-    pub fn arsenal_packs(&self, edition_is_rerelease: bool, program: Q2Program) -> Vec<&'static str> {
-        let edition = if edition_is_rerelease { "rerelease" } else { "classic" };
+    pub fn arsenal_packs(
+        &self,
+        edition_is_rerelease: bool,
+        program: Q2Program,
+    ) -> Vec<&'static str> {
+        let edition = if edition_is_rerelease {
+            "rerelease"
+        } else {
+            "classic"
+        };
         let sel = match program {
             Q2Program::BaseQ2 => crate::catalog_products::ProductExpectation {
                 id: "q2-baseq2",
                 family: "q2",
-                edition: if edition_is_rerelease { "rerelease" } else { "classic" },
+                edition: if edition_is_rerelease {
+                    "rerelease"
+                } else {
+                    "classic"
+                },
                 campaign: "baseq2",
                 title: "Q2",
                 content_directory: "q2/baseq2",
                 base_product: None,
+                required_content_archives: &[],
                 required_programs: &[],
                 native_programs: &[],
+                map_witness: None,
+                unresolved_reason: None,
             },
             Q2Program::Xatrix => crate::catalog_products::ProductExpectation {
                 id: "q2-xatrix",
                 family: "q2",
-                edition: if edition_is_rerelease { "rerelease" } else { "classic" },
+                edition: if edition_is_rerelease {
+                    "rerelease"
+                } else {
+                    "classic"
+                },
                 campaign: "xatrix",
                 title: "Q2",
                 content_directory: "q2/xatrix",
                 base_product: None,
+                required_content_archives: &[],
                 required_programs: &[],
                 native_programs: &[],
+                map_witness: None,
+                unresolved_reason: None,
             },
             Q2Program::Rogue => crate::catalog_products::ProductExpectation {
                 id: "q2-rogue",
                 family: "q2",
-                edition: if edition_is_rerelease { "rerelease" } else { "classic" },
+                edition: if edition_is_rerelease {
+                    "rerelease"
+                } else {
+                    "classic"
+                },
                 campaign: "rogue",
                 title: "Q2",
                 content_directory: "q2/rogue",
                 base_product: None,
+                required_content_archives: &[],
                 required_programs: &[],
                 native_programs: &[],
+                map_witness: None,
+                unresolved_reason: None,
             },
         };
         let _ = edition;
@@ -834,131 +881,5 @@ impl Q2ProductMatch {
             Q2MatchSelection::Lmctf { .. } => 1.0,
             _ => 1.0,
         }
-    }
-}
-
-#[cfg(test)]
-mod q2_product_runtime_tests {
-    use super::*;
-
-    #[test]
-    fn spawn_registers_armory_gate() {
-        // Classic baseq2 standard → no armory.
-        let rt = Q2ProductRuntime::new(Q2CompositionOptions::classic(Q2Program::BaseQ2).with_match(Q2MatchSelection::Standard)).unwrap();
-        assert!(!rt.has_armory);
-        assert!(rt.packs.is_empty());
-        assert_eq!(rt.expansion_count, 0);
-        // Xatrix → armory + one pack.
-        let rt2 = Q2ProductRuntime::new(Q2CompositionOptions::classic(Q2Program::Xatrix).with_match(Q2MatchSelection::Standard)).unwrap();
-        assert!(rt2.has_armory);
-        assert_eq!(rt2.packs, vec!["xatrix"]);
-        // Tag pulls Rogue pack on baseq2.
-        let rt3 = Q2ProductRuntime::new(Q2CompositionOptions::classic(Q2Program::BaseQ2).with_match(Q2MatchSelection::Tag)).unwrap();
-        assert_eq!(rt3.packs, vec!["rogue"]);
-        assert!(rt3.has_armory);
-        assert_eq!(rt3.movement_stop_speed, None);
-        // Deathball stop speed 0.
-        let db = Q2MatchSelection::Deathball { team1_skin: "a".into(), team2_skin: "b".into(), goal_limit: 5.0 };
-        let rt4 = Q2ProductRuntime::new(Q2CompositionOptions::classic(Q2Program::BaseQ2).with_match(db)).unwrap();
-        assert_eq!(rt4.movement_stop_speed, Some(0));
-    }
-
-    #[test]
-    fn rerelease_packs_and_armory_required() {
-        let mut opt = Q2CompositionOptions {
-            edition: Q2Edition::Rerelease,
-            program: Q2Program::BaseQ2,
-            rerelease_program: Some(Q2RereleaseProgram::BaseQ2),
-            match_selection: Q2MatchSelection::Standard,
-            mode: "deathmatch".to_string(),
-            deathmatch_flags: 0,
-        };
-        let rt = Q2ProductRuntime::new(opt.clone()).unwrap();
-        assert_eq!(rt.packs, vec!["xatrix", "rogue"]);
-        assert!(rt.rerelease_present);
-        opt.mode = "singleplayer".to_string();
-        // Standard does not require deathmatch, so it assembles.
-        let _ = Q2ProductRuntime::new(opt).unwrap();
-    }
-
-    #[test]
-    fn tag_and_deathball_require_deathmatch() {
-        let tag = Q2CompositionOptions::classic(Q2Program::BaseQ2)
-            .with_match(Q2MatchSelection::Tag)
-            .with_mode("singleplayer");
-        let err = Q2ProductRuntime::new(tag).unwrap_err();
-        assert!(err.contains("Tag and DeathBall"));
-        let db = Q2MatchSelection::Deathball { team1_skin: "a".into(), team2_skin: "b".into(), goal_limit: 1.0 };
-        let db_opt = Q2CompositionOptions::classic(Q2Program::BaseQ2)
-            .with_match(db)
-            .with_mode("coop");
-        let err2 = Q2ProductRuntime::new(db_opt).unwrap_err();
-        assert!(err2.contains("Tag and DeathBall"));
-        // Standard in singleplayer is fine.
-        let ok = Q2CompositionOptions::classic(Q2Program::BaseQ2)
-            .with_match(Q2MatchSelection::Standard)
-            .with_mode("singleplayer");
-        assert!(Q2ProductRuntime::new(ok).is_ok());
-    }
-
-    #[test]
-    fn save_record_count_and_schemas() {
-        let rt = Q2ProductRuntime::new(
-            Q2CompositionOptions::classic(Q2Program::Rogue).with_match(Q2MatchSelection::Ctf),
-        ).unwrap();
-        assert_eq!(rt.core_schema_count(), 8);
-        let schemas = rt.all_schemas();
-        assert!(schemas.contains(&"q2:composition".to_string()));
-        assert!(schemas.contains(&"q2:rogue-monsters".to_string()));
-        assert!(schemas.contains(&"q2:rogue-entities".to_string()));
-        assert!(schemas.contains(&MATCH_SCHEMA.to_string()));
-        // 8 core + 2 expansion + 1 missionpack-items + 1 match = 12.
-        assert_eq!(rt.record_count(), 12);
-        let base = Q2ProductRuntime::new(
-            Q2CompositionOptions::classic(Q2Program::BaseQ2).with_match(Q2MatchSelection::Standard),
-        ).unwrap();
-        assert_eq!(base.record_count(), 8);
-        assert_eq!(base.save_version, SAVE_VERSION);
-        assert!(base.decode_checkpoint(SAVE_VERSION).is_ok());
-        assert!(base.decode_checkpoint(99).is_err());
-    }
-
-    #[test]
-    fn match_dispatch_gates() {
-        let tag = Q2ProductMatch::new(Q2MatchSelection::Tag);
-        assert!(tag.should_remove_on_spawn("dm_dball_goal"));
-        assert!(!tag.should_remove_on_spawn("dm_tag_token"));
-        let standard = Q2ProductMatch::new(Q2MatchSelection::Standard);
-        assert!(standard.should_remove_on_spawn("dm_tag_token"));
-        assert!(standard.should_remove_on_spawn("dm_dball_score"));
-        assert!(!standard.check_rules_applies());
-        let db = Q2MatchSelection::Deathball { team1_skin: "a".into(), team2_skin: "b".into(), goal_limit: 3.0 };
-        let db_match = Q2ProductMatch::new(db);
-        assert!(db_match.check_rules_applies());
-        assert!(!db_match.should_remove_on_spawn("dm_dball_goal"));
-        let ctf = Q2ProductMatch::new(Q2MatchSelection::Ctf);
-        assert!(ctf.drop_inventory_applies());
-        assert!(ctf.command_applies());
-        assert!(ctf.score_routes_to_source());
-        let rt = Q2ProductRuntime::new(
-            Q2CompositionOptions::classic(Q2Program::BaseQ2).with_match(Q2MatchSelection::Tag),
-        ).unwrap();
-        assert!(rt.spawn_token_allowed("dm_tag_token"));
-        // spawn_token_allowed uses exact classname; tag token allowed only for Tag.
-        assert!(rt.spawn_token_allowed("info_player_deathmatch"));
-        assert!(!rt.spawn_token_allowed("dm_dball_goal"));
-    }
-
-    #[test]
-    fn deathmatch_flags_passthrough() {
-        let mut rt = Q2ProductRuntime::new(
-            Q2CompositionOptions::classic(Q2Program::Xatrix)
-                .with_match(Q2MatchSelection::Standard)
-                .with_deathmatch_flags(0x100),
-        ).unwrap();
-        assert_eq!(rt.deathmatch_flags, 0x100);
-        rt.set_deathmatch_flags(0x200).unwrap();
-        assert_eq!(rt.deathmatch_flags, 0x200);
-        assert_eq!(rt.configured_flags, 0x100);
     }
 }

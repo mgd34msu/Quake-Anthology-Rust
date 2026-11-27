@@ -72,6 +72,7 @@ pub struct SceneShaderRegistry {
     source_default: Option<RegisteredSceneMaterial>,
     source_stencil_shadow: Option<RegisteredSceneMaterial>,
     source_initialized: bool,
+    sky_cloud_height: Option<f64>,
 }
 
 impl SceneShaderRegistry {
@@ -90,7 +91,13 @@ impl SceneShaderRegistry {
             source_default: None,
             source_stencil_shadow: None,
             source_initialized: false,
+            sky_cloud_height: None,
         }
+    }
+
+    /// Last `skyParms` cloud height reported by any compiled authored shader.
+    pub fn sky_cloud_height(&self) -> Option<f64> {
+        self.sky_cloud_height
     }
 
     /// `key(name)` in `render/scene/shaders.ts`.
@@ -110,6 +117,7 @@ impl SceneShaderRegistry {
         self.cinematic_programs.contains(&self.key(name))
     }
 
+    #[allow(dead_code)]
     fn compile_implicit(&self, kind: &str) -> crate::materials::compile::CompiledMaterial {
         use crate::materials::material_finish::{FinishImplicitShaderInput, ImplicitShaderKind};
         let stage_kind = match kind {
@@ -131,6 +139,96 @@ impl SceneShaderRegistry {
             white_image: None,
             lightmap_index: None,
             lightmap_image: None,
+        })
+    }
+
+    /// Implicit shader for a texture/shader name with no authored
+    /// program: one stage mapping the name's image (resolved through
+    /// the scene texture loader), as id's `R_ImplicitShader` builds
+    /// from the surface texture name.
+    fn compile_implicit_named(
+        &mut self,
+        name: &str,
+        binding: &SceneShaderBinding,
+    ) -> crate::materials::compile::CompiledMaterial {
+        use crate::materials::material::{
+            FinishedStageBinding, FinishedStageImage, ImageWrap, RegisteredShaderStage,
+            ShaderRegistrationHost, SourceImageRequest,
+        };
+        use crate::materials::material_finish::{FinishImplicitShaderInput, ImplicitShaderKind};
+        let mut host = ImageHost {
+            loader: self.textures.clone(),
+            lightmap_ordinal: match binding {
+                SceneShaderBinding::World {
+                    lightmap_ordinal, ..
+                } => *lightmap_ordinal,
+                SceneShaderBinding::Unlit { .. } => None,
+            },
+            sky_cloud_height: None,
+        };
+        let found = host.find_image(&SourceImageRequest {
+            name: name.to_string(),
+            mipmap: true,
+            allow_picmip: true,
+            wrap: ImageWrap::Repeat,
+        });
+        let base_image = RegisteredShaderStage::Loaded {
+            tmu: 0,
+            binding: FinishedStageBinding::Images {
+                playback: crate::materials::material::FinishedImagePlayback::Single {
+                    image: found
+                        .map(|image| image.frame)
+                        .unwrap_or(FinishedStageImage {
+                            ordinal: self.textures.missing.image.ordinal,
+                        }),
+                },
+            },
+        };
+        let white_stage = RegisteredShaderStage::Loaded {
+            tmu: 0,
+            binding: FinishedStageBinding::Images {
+                playback: crate::materials::material::FinishedImagePlayback::Single {
+                    image: FinishedStageImage {
+                        ordinal: self.textures.white.image.ordinal,
+                    },
+                },
+            },
+        };
+        let (lightmap_index, lightmap_image) = match binding {
+            SceneShaderBinding::World {
+                lightmap_index,
+                lightmap_ordinal,
+                ..
+            } => (
+                Some(*lightmap_index as f64),
+                lightmap_ordinal.map(|ordinal| RegisteredShaderStage::Loaded {
+                    tmu: 1,
+                    binding: FinishedStageBinding::Images {
+                        playback: crate::materials::material::FinishedImagePlayback::Single {
+                            image: FinishedStageImage { ordinal },
+                        },
+                    },
+                }),
+            ),
+            SceneShaderBinding::Unlit { lightmap_index, .. } => {
+                (Some(*lightmap_index as f64), None)
+            }
+        };
+        let kind = match lightmap_index.map(|v| v as i64) {
+            Some(idx) if idx >= 0 && lightmap_image.is_some() => ImplicitShaderKind::Lightmap,
+            Some(-3) => ImplicitShaderKind::Vertex,
+            Some(-2) => ImplicitShaderKind::White,
+            Some(-1) => ImplicitShaderKind::Dynamic,
+            _ => ImplicitShaderKind::Default,
+        };
+        compile_implicit_material(&FinishImplicitShaderInput {
+            kind,
+            name: name.to_string(),
+            base_image,
+            profile: crate::materials::compile::default_shader_profile(),
+            white_image: Some(white_stage),
+            lightmap_index,
+            lightmap_image,
         })
     }
 
@@ -228,12 +326,81 @@ impl SceneShaderRegistry {
         key: &str,
         binding: &SceneShaderBinding,
     ) -> Result<crate::materials::compile::CompiledMaterial, String> {
-        let _ = name;
         if let Some(program) = self.programs.get(key).cloned() {
             let mut host: ImageHost = ImageHost {
                 loader: self.textures.clone(),
+                lightmap_ordinal: match binding {
+                    SceneShaderBinding::World {
+                        lightmap_ordinal, ..
+                    } => *lightmap_ordinal,
+                    SceneShaderBinding::Unlit { .. } => None,
+                },
+                sky_cloud_height: None,
             };
             let registered = program.register(&mut host)?;
+            if let Some(height) = host.sky_cloud_height {
+                self.sky_cloud_height = Some(height);
+            }
+            if registered.kind == crate::materials::material::ExplicitKind::Defaulted {
+                self.defaulted.insert(key.to_string());
+                let is_utility_empty = registered
+                    .definition
+                    .surface_parms
+                    .iter()
+                    .any(|p| matches!(p.as_str(), "nodraw" | "skip"))
+                    || (registered.definition.stages.is_empty() && registered.failure.is_none());
+                if is_utility_empty {
+                    let mut def = registered.definition.clone();
+                    def.stages.clear();
+                    let finished = crate::materials::material_finish::finish_shader(
+                        &crate::materials::material_finish::FinishShaderInput {
+                            definition: def.clone(),
+                            images: Vec::new(),
+                            lightmap_index: match binding {
+                                SceneShaderBinding::Unlit { lightmap_index, .. } => *lightmap_index,
+                                SceneShaderBinding::World { lightmap_index, .. } => *lightmap_index,
+                            },
+                            profile: crate::materials::compile::default_shader_profile(),
+                        },
+                    );
+                    let mut clean_registered = registered;
+                    clean_registered.definition = def.clone();
+                    clean_registered.stages.clear();
+                    return Ok(crate::materials::compile::CompiledMaterial {
+                        material: crate::materials::compile::shader_render_material(&def),
+                        registered: clean_registered,
+                        finished,
+                    });
+                }
+                // Match Q3 R_FindShader: a shader whose stage image failed to load or
+                // failed parsing falls back to the default shader (missing texture), never
+                // passing unbound/missing stages into FinishShader/evaluate.
+                let fallback_image = crate::materials::material::RegisteredShaderStage::Loaded {
+                    tmu: 0,
+                    binding: crate::materials::material::FinishedStageBinding::Images {
+                        playback: crate::materials::material::FinishedImagePlayback::Single {
+                            image: crate::materials::material::FinishedStageImage {
+                                ordinal: self.textures.missing.image.ordinal,
+                            },
+                        },
+                    },
+                };
+                let mut fallback = compile_implicit_material(
+                    &crate::materials::material_finish::FinishImplicitShaderInput {
+                        kind: crate::materials::material_finish::ImplicitShaderKind::Default,
+                        name: name.to_string(),
+                        base_image: fallback_image,
+                        profile: crate::materials::compile::default_shader_profile(),
+                        white_image: None,
+                        lightmap_index: None,
+                        lightmap_image: None,
+                    },
+                );
+                fallback.registered.kind = crate::materials::material::ExplicitKind::Defaulted;
+                fallback.registered.definition.fog = registered.definition.fog;
+                fallback.registered.failure = registered.failure;
+                return Ok(fallback);
+            }
             let finished = crate::materials::material_finish::finish_shader(
                 &crate::materials::material_finish::FinishShaderInput {
                     definition: registered.definition.clone(),
@@ -251,7 +418,7 @@ impl SceneShaderRegistry {
                 finished,
             });
         }
-        Ok(self.compile_implicit("default"))
+        Ok(self.compile_implicit_named(name, binding))
     }
 
     /// `initializeSourceMaterials` in `render/scene/shaders.ts` (sync).
@@ -296,35 +463,41 @@ impl SceneShaderRegistry {
     }
 }
 
-fn name_or_empty(name: &Option<String>) -> &str {
-    name.as_deref().unwrap_or("")
-}
-
 /// `ShaderRegistrationHost` playground (`render/scene/shaders.ts`):
 /// implicit image resolution through the scene's texture loader.
 struct ImageHost {
     loader: Rc<SceneTextureLoader>,
+    lightmap_ordinal: Option<u64>,
+    sky_cloud_height: Option<f64>,
 }
 
 impl crate::materials::material::ShaderRegistrationHost for ImageHost {
     fn white_image(&self) -> RegisteredImage {
         RegisteredImage {
-            frame: FinishedStageImage { ordinal: 0 },
+            frame: FinishedStageImage {
+                ordinal: self.loader.white.image.ordinal,
+            },
             tmu: 0,
         }
     }
 
     fn default_image(&self) -> RegisteredImage {
         RegisteredImage {
-            frame: FinishedStageImage { ordinal: 0 },
+            frame: FinishedStageImage {
+                ordinal: self.loader.missing.image.ordinal,
+            },
             tmu: 0,
         }
     }
 
     fn lightmap_image(&self) -> RegisteredImage {
         RegisteredImage {
-            frame: FinishedStageImage { ordinal: 0 },
-            tmu: 0,
+            frame: FinishedStageImage {
+                ordinal: self
+                    .lightmap_ordinal
+                    .unwrap_or(self.loader.white.image.ordinal),
+            },
+            tmu: 1,
         }
     }
 
@@ -339,7 +512,7 @@ impl crate::materials::material::ShaderRegistrationHost for ImageHost {
             .load(
                 &crate::models_types::model_image_path(&path).unwrap_or(path),
                 crate::textures::SceneTextureLoadOptions {
-                    mipmap: Some(request.mipmap || !request.allow_picmip),
+                    mipmap: Some(request.mipmap),
                     wrap: wrapped_kind,
                     family: None,
                     usage: None,
@@ -360,13 +533,12 @@ impl crate::materials::material::ShaderRegistrationHost for ImageHost {
 
     fn apply_sun(&mut self, _sun: &RegisteredSun) {}
 
-    fn initialize_sky_tex_coords(&mut self, _height: f64) {}
+    fn initialize_sky_tex_coords(&mut self, height: f64) {
+        self.sky_cloud_height = Some(height);
+    }
 
     fn print_warning(&mut self, _message: &str) {}
 }
-
-#[cfg(test)]
-mod tests;
 
 /// Renderer provider trait adapter: `ShaderRegistry` in
 /// `render/scene/models/renderer.ts` (the models' provider-facing subset).

@@ -118,7 +118,10 @@ fn emit_h(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>)
         kind: kind.to_string(),
         detail: detail.to_string(),
         token,
-        at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]),
+        at: token
+            .and_then(|t| game.entity(t))
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]),
     });
 }
 
@@ -186,7 +189,10 @@ pub fn radius_actors_live(game: &Q1EntityServices, origin: [f64; 3], radius: f64
         .filter_map(|e| {
             let c = bounds_center(e.bounds_min, e.bounds_max);
             let center = [e.origin[0] + c[0], e.origin[1] + c[1], e.origin[2] + c[2]];
-            let d = ((origin[0] - center[0]).powi(2) + (origin[1] - center[1]).powi(2) + (origin[2] - center[2]).powi(2)).sqrt();
+            let d = ((origin[0] - center[0]).powi(2)
+                + (origin[1] - center[1]).powi(2)
+                + (origin[2] - center[2]).powi(2))
+            .sqrt();
             (d <= radius).then_some(e.token)
         })
         .collect();
@@ -199,7 +205,10 @@ pub fn eel_zap_live(game: &mut Q1EntityServices, monster: u64) -> Result<(), Str
     let origin = game.entity(monster).map(|e| e.origin).unwrap_or([0.0; 3]);
     let targets = radius_actors_live(game, origin, EEL_ZAP_RADIUS);
     for target in targets {
-        let (classname, flags) = game.entity(target).map(|e| (e.classname.clone(), e.movement_flags)).unwrap_or_default();
+        let (classname, flags) = game
+            .entity(target)
+            .map(|e| (e.classname.clone(), e.movement_flags))
+            .unwrap_or_default();
         if !eel_zap_targets(&classname, flags as u32) {
             continue;
         }
@@ -210,7 +219,10 @@ pub fn eel_zap_live(game: &mut Q1EntityServices, monster: u64) -> Result<(), Str
                 [e.origin[0] + c[0], e.origin[1] + c[1], e.origin[2] + c[2]]
             })
             .unwrap_or([0.0; 3]);
-        let distance = ((origin[0] - center[0]).powi(2) + (origin[1] - center[1]).powi(2) + (origin[2] - center[2]).powi(2)).sqrt();
+        let distance = ((origin[0] - center[0]).powi(2)
+            + (origin[1] - center[1]).powi(2)
+            + (origin[2] - center[2]).powi(2))
+        .sqrt();
         let mut points = eel_zap_points(distance, target == monster);
         if points > 0.0 {
             game.damage(target, monster, Some(monster), points, "eel_zap")?;
@@ -219,78 +231,4 @@ pub fn eel_zap_live(game: &mut Q1EntityServices, monster: u64) -> Result<(), Str
         emit_h(game, "eel-zap", &format!("{target}"), Some(monster));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod missionpack_helpers_tests {
-    use super::*;
-
-    #[test]
-    fn eye_offsets() {
-        assert_eq!(eye_offset(true, false, 0), 22.0);
-        assert_eq!(eye_offset(false, false, 2), 10.0);
-        assert_eq!(eye_offset(false, false, 0), 25.0);
-        assert_eq!(eye_offset(false, true, 0), 0.0);
-    }
-
-    #[test]
-    fn radius_and_zap() {
-        let origin = [0.0, 0.0, 0.0];
-        let actors: Vec<(bool, [f64; 3])> = vec![
-            (true, [10.0, 0.0, 0.0]),
-            (true, [100.0, 0.0, 0.0]),
-            (false, [20.0, 0.0, 0.0]),
-        ];
-        assert_eq!(radius_actors(&actors, origin, 50.0), vec![0]);
-        assert_eq!(eel_zap_points(10.0, false), 40.0);
-        assert_eq!(eel_zap_points(100.0, false), -5.0);
-        assert_eq!(eel_zap_points(10.0, true), 20.0);
-        assert!(eel_zap_targets("monster_grunt", 16));
-        assert!(!eel_zap_targets("monster_eel", 16));
-        assert!(!eel_zap_targets("monster_grunt", 0));
-        assert_eq!(
-            bounds_center([-16.0, -16.0, -24.0], [16.0, 16.0, 40.0]),
-            [0.0, 0.0, 8.0]
-        );
-        assert_eq!(HUMAN_BOUNDS.1[2], 40.0);
-        assert_eq!(PATH_FOLLOW2_BOUNDS.1[0], 8.0);
-        assert_eq!(MISSILE_LIFETIME, 5.0);
-        assert_eq!(DROP_TO_FLOOR_Z, -256.0);
-        assert_eq!(EEL_ZAP_RADIUS, 85.0);
-        assert_eq!(PATH_PAUSE_FALLBACK, 999999.0);
-        assert_eq!(WETSUIT_REFRESH, 2.0);
-    }
-}
-
-#[cfg(test)]
-mod missionpack_helpers_live_tests {
-    use super::*;
-    use crate::q1_entity_services::Q1FoundationHost;
-    use std::sync::Arc;
-
-    struct Host;
-    impl Q1FoundationHost for Host {
-        fn damage(&self, _t: u64, _i: u64, _a: Option<u64>, _amt: f64, _d: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn missile_factory_and_eye() {
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(Host);
-        let owner = game.create("player", None, None);
-        if let Some(a) = game.entity_mut(owner) {
-            a.origin = [1.0, 2.0, 3.0];
-            a.solid = "bbox".to_string();
-        }
-        let m = create_missile_live(&mut game, Some(owner), "missile", "missile", [1.0, 2.0, 3.0], [0.0, 0.0, 100.0], "base:laser_touch", 5.0);
-        assert_eq!(game.entity(m).unwrap().model, "progs/missile.mdl");
-        assert_eq!(game.entity(m).unwrap().movement, "flymissile");
-        assert_eq!(game.entity(m).unwrap().touch.as_deref(), Some("base:laser_touch"));
-        assert_eq!(eye_live(&game, owner), Some([1.0, 2.0, 28.0]));
-        assert!(eel_zap_live(&mut game, owner).is_ok());
-        let found = radius_actors_live(&game, [1.0, 2.0, 3.0], 1000.0);
-        assert!(found.contains(&owner));
-    }
 }

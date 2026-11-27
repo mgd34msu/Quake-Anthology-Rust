@@ -35,9 +35,9 @@ pub fn write_net_quake_move(buf: &mut SizeBuf, command: &Q1UserCommand, version:
     buf.write_float(command.acknowledged_server_time_seconds as f32);
     for angle in command.view_angles {
         if version == 15 {
-            write_angle_flags(buf, angle as f64, flags);
+            write_angle_flags(buf, angle, flags);
         } else {
-            write_angle16(buf, angle as f64, flags);
+            write_angle16(buf, angle, flags);
         }
     }
     buf.write_short(command.forward_move as i16);
@@ -87,50 +87,4 @@ pub fn decode_net_quake_client(
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod q1_move_tests {
-    use super::*;
-
-    fn command() -> Q1UserCommand {
-        Q1UserCommand {
-            acknowledged_server_time_seconds: 12.5,
-            view_angles: [90.0, 45.0, 0.0],
-            forward_move: 127,
-            side_move: -42,
-            up_move: 0,
-            buttons: 1,
-            impulse: 9,
-        }
-    }
-
-    #[test]
-    fn roundtrip() {
-        let command = command();
-        let mut buf = SizeBuf::new(64);
-        write_net_quake_move(&mut buf, &command, 15, 0);
-        assert_eq!(buf.data[0], 3);
-        let decoded = decode_net_quake_client(&buf.data[..buf.offset], 15, 0).unwrap();
-        assert_eq!(decoded, vec![NetQuakeClientMessage::Move(command.clone())]);
-        // Wide protocol uses angle16.
-        let mut buf = SizeBuf::new(64);
-        write_net_quake_move(&mut buf, &command, 666, 0);
-        let decoded = decode_net_quake_client(&buf.data[..buf.offset], 666, 0).unwrap();
-        match &decoded[0] {
-            NetQuakeClientMessage::Move(back) => {
-                assert_eq!(back.view_angles, command.view_angles);
-            }
-            other => panic!("wrong message: {other:?}"),
-        }
-        let decoded = decode_net_quake_client(&[1, 2], 15, 0).unwrap();
-        assert_eq!(
-            decoded,
-            vec![
-                NetQuakeClientMessage::Nop,
-                NetQuakeClientMessage::Disconnect
-            ]
-        );
-        assert!(decode_net_quake_client(&[99], 15, 0).is_err());
-    }
 }

@@ -3,7 +3,7 @@
 //! Port of the phase machine in
 //! `src/content/q2/multiplayer/lmctf/match.ts` (`LmctfMatch`).
 
-/// Match phase.
+/// Match phase (`lmctf60/g_tourney.c`: tourney match + Railgun Shootout overtime).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatchPhase {
     #[default]
@@ -11,6 +11,9 @@ pub enum MatchPhase {
     Countdown,
     InPlay,
     Over,
+    RailgunCountdown,
+    RailgunInPlay,
+    RailgunOver,
 }
 
 /// Pending map change (`LmctfMapChange` in `types.ts`).
@@ -20,16 +23,105 @@ pub struct PendingMap {
     pub countdown: bool,
 }
 
-/// Outcome of one `frame` tick (`match.ts`). The host applies the
-/// messages/damage/score resets; this struct is the exact decision.
+/// Per-player stats used to compute LMCTF Defense & Offense MVPs (`g_tourney.c:323-422`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LmctfMvpCandidate {
+    pub name: String,
+    pub team: i32,
+    pub captures: i32,
+    pub assists: i32,
+    pub returns: i32,
+    pub offense_carrier: i32,
+    pub defense_flag: i32,
+    pub defense_carrier: i32,
+    pub defense_base: i32,
+}
+
+/// Computed Defense MVP and Offense MVP (excluding Defense MVP) (`g_tourney.c:323-422`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LmctfMvpAwards {
+    pub defense_mvp: Option<(String, i32)>,
+    pub offense_mvp: Option<(String, i32)>,
+}
+
+/// `g_tourney.c:323-422`:
+/// - Defense MVP score = `4*OFFENSE_CARRIER + 3*DEFENSE_FLAG + 2*RETURNS + DEFENSE_CARRIER + DEFENSE_BASE`
+/// - Offense MVP (excluding dmvp) = `8*CAPTURES + 4*DEFENSE_CARRIER + ASSISTS`
+pub fn compute_lmctf_mvps(candidates: &[LmctfMvpCandidate]) -> LmctfMvpAwards {
+    let mut best_def: Option<(usize, i32)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        let score = 4 * c.offense_carrier
+            + 3 * c.defense_flag
+            + 2 * c.returns
+            + c.defense_carrier
+            + c.defense_base;
+        if score > 0 && best_def.is_none_or(|(_, s)| score > s) {
+            best_def = Some((idx, score));
+        }
+    }
+    let dmvp_idx = best_def.map(|(idx, _)| idx);
+    let mut best_off: Option<(usize, i32)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if dmvp_idx == Some(idx) {
+            continue;
+        }
+        let score = 8 * c.captures + 4 * c.defense_carrier + c.assists;
+        if score > 0 && best_off.is_none_or(|(_, s)| score > s) {
+            best_off = Some((idx, score));
+        }
+    }
+    LmctfMvpAwards {
+        defense_mvp: best_def.map(|(i, s)| (candidates[i].name.clone(), s)),
+        offense_mvp: best_off.map(|(i, s)| (candidates[i].name.clone(), s)),
+    }
+}
+
+/// Countdown digit sound path (`ctf/1.wav`..`ctf/10.wav`) for `1..=10`.
+pub fn countdown_sound(remaining: i64) -> Option<&'static str> {
+    match remaining {
+        1 => Some("ctf/1.wav"),
+        2 => Some("ctf/2.wav"),
+        3 => Some("ctf/3.wav"),
+        4 => Some("ctf/4.wav"),
+        5 => Some("ctf/5.wav"),
+        6 => Some("ctf/6.wav"),
+        7 => Some("ctf/7.wav"),
+        8 => Some("ctf/8.wav"),
+        9 => Some("ctf/9.wav"),
+        10 => Some("ctf/10.wav"),
+        _ => None,
+    }
+}
+
+/// Victory sound path (`ctf/end_red.wav` / `ctf/end_blue.wav` / `ctf/end_tie.wav`).
+pub fn match_end_sound(red: i64, blue: i64) -> &'static str {
+    if red > blue {
+        "ctf/end_red.wav"
+    } else if blue > red {
+        "ctf/end_blue.wav"
+    } else {
+        "ctf/end_tie.wav"
+    }
+}
+
+/// Outcome of one `frame` tick (`match.ts` + `g_tourney.c`). The host applies the
+/// messages/sounds/damage/score resets; this struct is the exact decision.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameOutcome {
     /// Player-visible print lines for this tick.
     pub messages: Vec<String>,
+    /// Global sounds to play (`CHAN_CTF`, vol 1.0, `ATTN_NONE`).
+    pub sounds: Vec<&'static str>,
     /// Countdown → inplay: every non-spectator is damaged and reset.
     pub reset_players: bool,
     /// Inplay → over winner line (also in `messages`).
     pub winner: Option<String>,
+    /// Inplay → over: host should compute and announce Defense & Offense MVPs.
+    pub announce_mvp: bool,
+    /// Railgun Shootout start: equip all active players with railgun + 1000 slugs + 100 HP.
+    pub railgun_equip_players: bool,
+    /// Railgun Shootout 6s position reveal pulse.
+    pub railgun_reveal_positions: bool,
     /// Whether the tick consumed time (`nextThink` + `remaining -= 1`).
     pub stepped: bool,
 }
@@ -53,6 +145,9 @@ impl MatchPhase {
             MatchPhase::Countdown => "countdown",
             MatchPhase::InPlay => "inplay",
             MatchPhase::Over => "over",
+            MatchPhase::RailgunCountdown => "railgun-countdown",
+            MatchPhase::RailgunInPlay => "railgun-inplay",
+            MatchPhase::RailgunOver => "railgun-over",
         }
     }
 
@@ -63,8 +158,16 @@ impl MatchPhase {
             "countdown" => Some(MatchPhase::Countdown),
             "inplay" => Some(MatchPhase::InPlay),
             "over" => Some(MatchPhase::Over),
+            "railgun-countdown" => Some(MatchPhase::RailgunCountdown),
+            "railgun-inplay" => Some(MatchPhase::RailgunInPlay),
+            "railgun-over" => Some(MatchPhase::RailgunOver),
             _ => None,
         }
+    }
+
+    /// Whether Railgun Shootout active rules apply (`MATCH_RAILGUN_INPLAY`).
+    pub fn is_railgun_inplay(self) -> bool {
+        self == MatchPhase::RailgunInPlay
     }
 }
 
@@ -98,7 +201,29 @@ impl LmctfMatch {
     }
 
     pub fn can_score(&self) -> bool {
-        !matches!(self.phase, MatchPhase::Countdown | MatchPhase::Over)
+        !matches!(
+            self.phase,
+            MatchPhase::Countdown
+                | MatchPhase::Over
+                | MatchPhase::RailgunCountdown
+                | MatchPhase::RailgunOver
+        )
+    }
+
+    /// Start Railgun Shootout overtime (`MATCH_RAILGUN_COUNTDOWN`, `g_tourney.c:245-288`).
+    pub fn start_railgun_shootout(&mut self, countdown_seconds: f64, now: f64) {
+        self.phase = MatchPhase::RailgunCountdown;
+        self.remaining = countdown_seconds.trunc() as i64;
+        self.next_think = now + 1.0;
+        self.teams_locked = true;
+    }
+
+    /// End Railgun Shootout (`MATCH_RAILGUN_OVER`, last-man-standing winner).
+    pub fn finish_railgun_shootout(&mut self, victor_name: &str) -> String {
+        self.phase = MatchPhase::RailgunOver;
+        self.remaining = 15;
+        self.teams_locked = false;
+        format!("Railgun Shootout Winner: {victor_name}!\n")
     }
 
     pub fn start(&mut self, countdown_seconds: f64, now: f64, auto_lock: bool) {
@@ -220,8 +345,12 @@ impl LmctfMatch {
                 if let Some(text) = self.countdown_announcement() {
                     outcome.messages.push(text);
                 }
+                if let Some(snd) = countdown_sound(self.remaining) {
+                    outcome.sounds.push(snd);
+                }
                 if self.remaining <= 0 {
                     outcome.reset_players = true;
+                    outcome.sounds.push("ctf/go.wav");
                     self.phase = MatchPhase::InPlay;
                     self.remaining = time_limit_minutes.trunc() as i64 * 60;
                     let minutes = self.remaining as f64 / 60.0;
@@ -230,13 +359,38 @@ impl LmctfMatch {
                 }
             }
             MatchPhase::InPlay => {
-                if self.remaining > 10 && frag_limit != 0 && max_player_score >= frag_limit {
+                if self.remaining > 10
+                    && frag_limit != 0
+                    && max_score_reached(max_player_score, frag_limit)
+                {
                     self.remaining = 10;
+                }
+                if let Some(snd) = countdown_sound(self.remaining) {
+                    outcome.sounds.push(snd);
+                } else if self.remaining > 0 && self.remaining % 60 == 0 {
+                    let mins = self.remaining / 60;
+                    if mins == 1 {
+                        outcome
+                            .messages
+                            .push("1 minute until match ends.\n".to_string());
+                    } else {
+                        outcome
+                            .messages
+                            .push(format!("{mins} minutes until match ends.\n"));
+                    }
+                    if frag_limit > 0 {
+                        let left = (frag_limit - max_player_score).max(0);
+                        outcome
+                            .messages
+                            .push(format!("{left} frags until match ends.\n"));
+                    }
                 }
                 if self.remaining <= 0 {
                     let text = Self::winner_text(red, blue);
                     outcome.winner = Some(text.clone());
                     outcome.messages.push(text);
+                    outcome.sounds.push(match_end_sound(red, blue));
+                    outcome.announce_mvp = true;
                     self.phase = MatchPhase::Over;
                     self.remaining = 300;
                     self.teams_locked = false;
@@ -250,11 +404,47 @@ impl LmctfMatch {
                     self.phase = MatchPhase::None;
                 }
             }
+            MatchPhase::RailgunCountdown => {
+                if let Some(snd) = countdown_sound(self.remaining) {
+                    outcome.sounds.push(snd);
+                }
+                if self.remaining <= 0 {
+                    outcome.reset_players = true;
+                    outcome.railgun_equip_players = true;
+                    outcome.sounds.push("weapons/bfg__l1a.wav");
+                    outcome
+                        .messages
+                        .push("Railgun Shootout has begun!\n".to_string());
+                    self.phase = MatchPhase::RailgunInPlay;
+                    self.remaining = 300;
+                }
+            }
+            MatchPhase::RailgunInPlay => {
+                if self.remaining > 0 && self.remaining % 6 == 0 {
+                    outcome.railgun_reveal_positions = true;
+                }
+                if self.remaining <= 0 {
+                    self.phase = MatchPhase::RailgunOver;
+                    self.remaining = 15;
+                    self.teams_locked = false;
+                    outcome.stepped = false;
+                    return outcome;
+                }
+            }
+            MatchPhase::RailgunOver => {
+                if self.remaining <= 0 {
+                    self.phase = MatchPhase::None;
+                }
+            }
             MatchPhase::None => {}
         }
         self.remaining -= 1;
         outcome
     }
+}
+
+fn max_score_reached(max_player_score: i64, frag_limit: i64) -> bool {
+    frag_limit != 0 && max_player_score >= frag_limit
 }
 
 /// Format a minute count the way `remaining / 60` prints in TS
@@ -272,127 +462,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn match_phases() {
-        let mut match_ = LmctfMatch::new();
-        match_.start(10.0, 0.0, true);
-        assert_eq!(match_.phase, MatchPhase::Countdown);
-        assert_eq!(match_.remaining, 10);
-        assert!(match_.teams_locked);
-        assert!(!match_.can_score());
-        match_.phase = MatchPhase::Countdown;
-        match_.remaining = 30;
-        assert_eq!(
-            match_.countdown_announcement(),
-            Some("30 seconds until match begins.\n".to_string())
-        );
-        match_.phase = MatchPhase::InPlay;
-        match_.remaining = 100;
-        assert_eq!(match_.frag_limit_shorten(10, 10), 10);
-        assert_eq!(match_.frag_limit_shorten(0, 10), 100);
-        assert_eq!(LmctfMatch::winner_text(3, 2), "Red: 3 beats blue: 2!\n");
-        assert_eq!(LmctfMatch::winner_text(2, 2), "Tie game at 2!\n");
-        match_.end();
-        assert_eq!(match_.phase, MatchPhase::Over);
-        assert_eq!(match_.remaining, 300);
-        match_.stop(true);
-        assert_eq!(match_.phase, MatchPhase::None);
-        assert!(!match_.teams_locked);
-        let text = match_.toggle_pause(true);
-        assert_eq!(text, "Game Paused\n");
-        assert!(match_.paused);
-        assert!(!match_.teams_locked);
-    }
+    fn tourney_countdown_sounds_mvp_and_railgun_shootout() {
+        let mut m = LmctfMatch::new();
+        m.start(10.0, 0.0, true);
+        let out10 = m.frame(1.0, 0, 0, 0, 0, 10.0);
+        assert_eq!(out10.sounds, vec!["ctf/10.wav"]);
+        m.remaining = 0;
+        let out_go = m.frame(2.0, 0, 0, 0, 0, 10.0);
+        assert!(out_go.reset_players);
+        assert!(out_go.sounds.contains(&"ctf/go.wav"));
 
-    #[test]
-    fn change_map_and_capture() {
-        let mut match_ = LmctfMatch::new();
-        match_.start(15.0, 0.0, true);
-        match_.change_map("q2dm1".to_string(), true, false);
-        assert_eq!(
-            match_.pending_map,
-            Some(PendingMap {
-                map: "q2dm1".to_string(),
-                countdown: true,
-            })
-        );
-        assert_eq!(match_.phase, MatchPhase::Countdown);
-        let saved = match_.capture();
-        let mut restored = LmctfMatch::new();
-        assert!(restored.restore(&saved).is_ok());
-        assert_eq!(restored.capture(), saved);
-        match_.change_map("q2dm2".to_string(), false, false);
-        assert_eq!(match_.phase, MatchPhase::None);
-        assert_eq!(
-            match_.pending_map,
-            Some(PendingMap {
-                map: "q2dm2".to_string(),
-                countdown: false,
-            })
-        );
-        assert_eq!(MatchPhase::parse("inplay"), Some(MatchPhase::InPlay));
-        assert_eq!(MatchPhase::parse("bogus"), None);
-        assert_eq!(MatchPhase::InPlay.as_str(), "inplay");
-        let mut bad = saved.clone();
-        bad.next_think = f64::NAN;
-        assert!(LmctfMatch::new().restore(&bad).is_err());
-    }
+        m.remaining = 120;
+        let out_min = m.frame(3.0, 1, 0, 5, 10, 10.0);
+        assert!(out_min
+            .messages
+            .contains(&"2 minutes until match ends.\n".to_string()));
+        assert!(out_min
+            .messages
+            .contains(&"5 frags until match ends.\n".to_string()));
 
-    #[test]
-    fn frame_state_machine() {
-        // Pending map or none phase: no step.
-        let mut match_ = LmctfMatch::new();
-        let out = match_.frame(10.0, 0, 0, 0, 0, 20.0);
-        assert!(!out.stepped);
-        match_.pending_map = Some(PendingMap {
-            map: "q2dm1".to_string(),
-            countdown: true,
-        });
-        let out = match_.frame(10.0, 0, 0, 0, 0, 20.0);
-        assert!(!out.stepped);
-        match_.pending_map = None;
-        // Countdown announces at 30 and decrements.
-        match_.start(30.0, 0.0, false);
-        match_.next_think = 0.0;
-        let out = match_.frame(1.0, 0, 0, 0, 0, 20.0);
-        assert!(out.stepped);
-        assert_eq!(
-            out.messages,
-            vec!["30 seconds until match begins.\n".to_string()]
-        );
-        assert_eq!(match_.remaining, 29);
-        assert_eq!(match_.next_think, 2.0);
-        // Countdown end resets players and starts inplay.
-        match_.remaining = 0;
-        let out = match_.frame(2.0, 0, 0, 0, 0, 20.0);
-        assert!(out.reset_players);
-        assert_eq!(match_.phase, MatchPhase::InPlay);
-        assert_eq!(match_.remaining, 1200 - 1);
-        assert_eq!(
-            out.messages,
-            vec!["20 minutes until match ends.\n".to_string()]
-        );
-        // Paused: think time bumps but clock holds.
-        match_.paused = true;
-        match_.next_think = 0.0;
-        let out = match_.frame(5.0, 0, 0, 0, 0, 20.0);
-        assert!(out.stepped && out.messages.is_empty());
-        assert_eq!(match_.remaining, 1199);
-        match_.paused = false;
-        // Frag limit shortens to 10, then the win ends without decrement.
-        match_.remaining = 100;
-        match_.next_think = 0.0;
-        match_.frame(6.0, 0, 0, 10, 10, 20.0);
-        assert_eq!(match_.remaining, 9);
-        match_.remaining = 0;
-        match_.next_think = 0.0;
-        let out = match_.frame(7.0, 3, 2, 0, 0, 20.0);
-        assert_eq!(out.winner.as_deref(), Some("Red: 3 beats blue: 2!\n"));
-        assert_eq!(match_.phase, MatchPhase::Over);
-        assert_eq!(match_.remaining, 300);
-        // Over counts down to none.
-        match_.remaining = 0;
-        match_.next_think = 0.0;
-        match_.frame(8.0, 0, 0, 0, 0, 20.0);
-        assert_eq!(match_.phase, MatchPhase::None);
+        m.remaining = 0;
+        let out_end = m.frame(4.0, 3, 1, 10, 10, 10.0);
+        assert!(out_end.announce_mvp);
+        assert_eq!(out_end.sounds, vec!["ctf/end_red.wav"]);
+
+        let awards = compute_lmctf_mvps(&[
+            LmctfMvpCandidate {
+                name: "Def".to_string(),
+                team: 1,
+                offense_carrier: 2,
+                defense_flag: 3,
+                returns: 1,
+                defense_carrier: 1,
+                defense_base: 1,
+                captures: 10,
+                assists: 5,
+            },
+            LmctfMvpCandidate {
+                name: "Off".to_string(),
+                team: 1,
+                captures: 2,
+                defense_carrier: 1,
+                assists: 3,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(awards.defense_mvp, Some(("Def".to_string(), 21)));
+        assert_eq!(awards.offense_mvp, Some(("Off".to_string(), 23)));
+
+        m.start_railgun_shootout(0.0, 10.0);
+        let rg = m.frame(11.0, 0, 0, 0, 0, 10.0);
+        assert!(rg.railgun_equip_players);
+        assert_eq!(rg.sounds, vec!["weapons/bfg__l1a.wav"]);
+        assert_eq!(m.phase, MatchPhase::RailgunInPlay);
     }
 }

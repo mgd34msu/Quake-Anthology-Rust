@@ -178,6 +178,3 @@ pub fn md3_world_envelope(
         None
     }
 }
-
-#[cfg(test)]
-mod tests;

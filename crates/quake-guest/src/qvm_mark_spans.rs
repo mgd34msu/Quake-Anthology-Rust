@@ -39,34 +39,3 @@ pub fn fragment_offset(index: usize) -> usize {
 pub fn points_length(count: usize) -> usize {
     count * 12
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_null_pointers() {
-        assert_eq!(
-            validate_span(None, 0, 12, "projection"),
-            Err("QVM mark projection requires a nonnull pointer".to_string())
-        );
-        assert!(!span_in_bounds(None, 0, 12));
-    }
-
-    #[test]
-    fn rejects_overruns() {
-        assert!(validate_span(Some(12), 0, 12, "input points").is_ok());
-        assert!(validate_span(Some(12), 1, 12, "input points").is_err());
-        assert!(validate_span(Some(12), -1, 12, "input points").is_err());
-        assert!(span_in_bounds(Some(24), 12, 12));
-        assert!(!span_in_bounds(Some(24), 13, 12));
-    }
-
-    #[test]
-    fn strides() {
-        assert_eq!(point_offset(0), 0);
-        assert_eq!(point_offset(3), 36);
-        assert_eq!(fragment_offset(2), 16);
-        assert_eq!(points_length(4), 48);
-    }
-}

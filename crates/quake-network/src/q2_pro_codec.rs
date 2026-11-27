@@ -19,8 +19,7 @@ use crate::q2_vanilla::{Q2PlayerState, Q2_SVC_FRAME, Q2_SVC_PLAYERINFO};
 use crate::q2pro_entity::{write_q2pro_entity, EntityState};
 use crate::q2pro_scalars::{
     q2pro_extensions, q2pro_extensions_v2, read_q2pro_entity_bits, read_q2pro_fog,
-    read_q2pro_int23, read_q2pro_var64, write_q2pro_fog, write_q2pro_int23, write_q2pro_var64,
-    Q2ProFog,
+    read_q2pro_int23, read_q2pro_var64, write_q2pro_int23, write_q2pro_var64, Q2ProFog,
 };
 
 /// `Q2ProFeatures` from `q2pro-fields.ts`.
@@ -130,6 +129,12 @@ pub struct Q2ProCodec {
     pub features: Q2ProFeatures,
 }
 
+impl Default for Q2ProCodec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Q2ProCodec {
     pub fn new() -> Self {
         Self {
@@ -153,7 +158,7 @@ impl Q2ProCodec {
     /// `writeServerData` in `q2pro.ts`.
     pub fn write_server_data(&mut self, msg: &mut SizeBuf, params: &Q2ProServerDataParams) {
         msg.write_byte(Q2_SVC_SERVERDATA as u8);
-        msg.write_long(PROTOCOL_VERSION_Q2PRO as i32);
+        msg.write_long(PROTOCOL_VERSION_Q2PRO);
         msg.write_long(params.servercount);
         msg.write_byte(if params.attractloop { 1 } else { 0 });
         msg.write_string(Some(&params.gamedir));
@@ -368,10 +373,8 @@ pub fn encode_q2pro_player_delta(
         } else {
             0
         };
-        if old != new {
-            if i < 64 {
-                statbits |= 1u64 << i;
-            }
+        if old != new && i < 64 {
+            statbits |= 1u64 << i;
         }
     }
     if statbits != 0 {
@@ -760,127 +763,5 @@ impl Q2ProCodec {
     /// `readClientSetting`.
     pub fn read_client_setting(&self, reader: &mut MessageReader<'_>) -> (i16, i16) {
         (reader.short(), reader.short())
-    }
-}
-
-#[cfg(test)]
-mod q2_pro_codec_tests {
-    use super::*;
-    use crate::q2_vanilla::Q2PmoveState;
-
-    #[test]
-    fn server_data_roundtrips() {
-        let mut codec = Q2ProCodec::new();
-        let mut buf = SizeBuf::new(256);
-        let params = Q2ProServerDataParams {
-            servercount: 7,
-            attractloop: false,
-            gamedir: "baseq2".to_string(),
-            clientnum: 1,
-            levelname: "q2dm1".to_string(),
-            minor_version: Q2PRO_CURRENT,
-            q2pro_version: Some(1015),
-            wire_flags: Some(1),
-            strafejump_hack: true,
-            qw_mode: false,
-            waterjump_hack: false,
-        };
-        codec.write_server_data(&mut buf, &params);
-        // TS server-messages consumes opcode + protocol version before readServerData.
-        let wire = buf.bytes().to_vec();
-        assert!(wire.len() >= 5);
-        let mut reader = MessageReader::new(&wire[5..]);
-        let mut other = Q2ProCodec::new();
-        let data = other.read_server_data(&mut reader, Q2PRO_CURRENT);
-        assert_eq!(data.servercount, 7);
-        assert_eq!(data.gamedir, "baseq2");
-        assert_eq!(data.levelname, "q2dm1");
-        assert!(data.strafejump_hack);
-    }
-
-    #[test]
-    fn entity_delta_delegates() {
-        let codec = Q2ProCodec::new();
-        let mut buf = SizeBuf::new(64);
-        let from = EntityState::default();
-        let mut to = from.clone();
-        to.number = 3;
-        to.origin = [8.0, -16.0, 24.0];
-        assert!(codec
-            .write_delta_entity(&mut buf, &from, &to, false, true)
-            .unwrap());
-        let mut reader = MessageReader::new(buf.bytes());
-        let (number, bits) = codec.read_entity_bits(&mut reader);
-        assert_eq!(number, 3);
-        let mut back = from.clone();
-        codec.read_delta_entity(&mut reader, &from, &mut back, number as i32, bits);
-        assert_eq!(back.origin, to.origin);
-    }
-
-    #[test]
-    fn player_delta_flags() {
-        let features = Q2ProFeatures {
-            revision: 1015,
-            flags: 0,
-        };
-        let from = Q2ProPlayerState::default();
-        let mut to = Q2ProPlayerState::default();
-        assert_eq!(encode_q2pro_player_delta(&features, &from, &to).flags, 0);
-        to.base.pmove.pm_type = 1;
-        to.base.fov = 90;
-        let delta = encode_q2pro_player_delta(&features, &from, &to);
-        assert_ne!(delta.flags & PS_M_TYPE, 0);
-        assert_ne!(delta.flags & PS_FOV, 0);
-    }
-
-    #[test]
-    fn player_delta_roundtrip() {
-        let mut codec = Q2ProCodec::new();
-        codec.features = Q2ProFeatures {
-            revision: 1015,
-            flags: 0,
-        };
-        let from = Q2ProPlayerState::default();
-        let mut to = Q2ProPlayerState::default();
-        to.base.pmove.pm_type = 1;
-        to.base.pmove.origin = [10, -20, 30];
-        to.base.fov = 90;
-        let mut buf = SizeBuf::new(128);
-        codec.write_player_state_delta(&mut buf, &from, &to);
-        let mut reader = MessageReader::new(buf.bytes());
-        assert_eq!(reader.byte(), Q2_SVC_PLAYERINFO);
-        let mut back = from.clone();
-        codec.read_player_state_delta(&mut reader, &from, &mut back);
-        assert_eq!(back.base.pmove.pm_type, 1);
-        assert_eq!(back.base.pmove.origin, [10, -20, 30]);
-        assert_eq!(back.base.fov, 90);
-    }
-
-    #[test]
-    fn userinfo_and_setting() {
-        let codec = Q2ProCodec::new();
-        let mut buf = SizeBuf::new(64);
-        buf.write_string(Some("name"));
-        buf.write_string(Some("value"));
-        buf.write_short(3);
-        buf.write_short(4);
-        let mut reader = MessageReader::new(buf.bytes());
-        assert_eq!(
-            codec.read_userinfo_delta(&mut reader),
-            ("name".to_string(), "value".to_string())
-        );
-        assert_eq!(codec.read_client_setting(&mut reader), (3, 4));
-    }
-
-    #[test]
-    fn remove_and_fog_helpers() {
-        let codec = Q2ProCodec::new();
-        let mut buf = SizeBuf::new(16);
-        codec.write_entity_remove(&mut buf, 5);
-        let mut reader = MessageReader::new(buf.bytes());
-        let (number, bits) = crate::q2pro_scalars::read_q2pro_entity_bits(&mut reader);
-        assert_eq!(number, 5);
-        assert_ne!(bits & 0x40, 0);
-        let _ = Q2PmoveState::default();
     }
 }

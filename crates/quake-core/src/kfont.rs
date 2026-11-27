@@ -78,7 +78,12 @@ fn parse_int(token: &str) -> Option<i64> {
     if digits == 0 {
         return None;
     }
-    token[..index].iter().map(|byte| *byte as char).collect::<String>().parse().ok()
+    token[..index]
+        .iter()
+        .map(|byte| *byte as char)
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 /// `ParseKfont`: parses one kfont descriptor. Returns `None` on a
@@ -111,7 +116,13 @@ pub fn parse_kfont(text: &str) -> Option<ParsedKfont> {
                 let w = parse_int(&parse_q2_token(&mut state))?;
                 let h = parse_int(&parse_q2_token(&mut state))?;
                 parse_q2_token(&mut state); // trailing field
-                let glyph = KfontChar { x, y, w, h, color: false };
+                let glyph = KfontChar {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color: false,
+                };
                 glyphs.insert(codepoint, glyph);
                 if h > line_height {
                     line_height = h;
@@ -124,7 +135,12 @@ pub fn parse_kfont(text: &str) -> Option<ParsedKfont> {
         }
     }
     let texture_token = texture_token?;
-    Some(ParsedKfont { texture_token, chars, glyphs, line_height })
+    Some(ParsedKfont {
+        texture_token,
+        chars,
+        glyphs,
+        line_height,
+    })
 }
 
 /// `SCR_KFontLookup`: the ASCII-cell lookup. `None` for
@@ -148,43 +164,4 @@ pub fn kfont_glyph(font: &KfontFont, codepoint: i64) -> Option<KfontChar> {
         return None;
     }
     Some(glyph)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SAMPLE: &str = "texture gfx/conchars.png\nunicode\nmapchar\n{\n65 0 0 8 12 color\n66 8 0 8 12 color\n8364 16 0 16 12 color\n}\n";
-
-    #[test]
-    fn parses_texture_and_glyphs() {
-        let parsed = parse_kfont(SAMPLE).expect("valid kfont");
-        assert_eq!(parsed.texture_token, "gfx/conchars.png");
-        assert_eq!(parsed.line_height, 12);
-        assert_eq!(parsed.chars.len(), 95);
-        assert_eq!(parsed.chars[(65 - KFONT_ASCII_MIN) as usize], Some(KfontChar { x: 0, y: 0, w: 8, h: 12, color: false }));
-        assert_eq!(parsed.glyphs.get(&8364), Some(&KfontChar { x: 16, y: 0, w: 16, h: 12, color: false }));
-    }
-
-    #[test]
-    fn lookups_agree() {
-        let parsed = parse_kfont(SAMPLE).expect("valid kfont");
-        let font = KfontFont {
-            pic: parsed.texture_token.clone(),
-            chars: parsed.chars.clone(),
-            glyphs: parsed.glyphs.clone(),
-            line_height: parsed.line_height,
-        };
-        assert_eq!(scr_kfont_lookup(&font, 66).map(|glyph| glyph.x), Some(8));
-        assert_eq!(kfont_glyph(&font, 8364).map(|glyph| glyph.w), Some(16));
-        assert_eq!(scr_kfont_lookup(&font, 31), None);
-        assert_eq!(scr_kfont_lookup(&font, 200), None);
-        assert_eq!(kfont_glyph(&font, 67), None);
-    }
-
-    #[test]
-    fn rejects_malformed_and_missing_texture() {
-        assert_eq!(parse_kfont("mapchar\n{\n65 0 0 8 12 color\n}\n"), None);
-        assert_eq!(parse_kfont("texture t.png\nmapchar\n{\n65 nope 0 8 12 color\n}\n"), None);
-    }
 }

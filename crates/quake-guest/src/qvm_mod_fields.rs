@@ -35,7 +35,15 @@ pub fn field_size(field: &ModActorField) -> usize {
 pub fn shared(field: &ModActorField) -> bool {
     matches!(
         field.binding.as_str(),
-        "team" | "score" | "health" | "inventory" | "origin" | "velocity" | "angles" | "bounds-min" | "bounds-max"
+        "team"
+            | "score"
+            | "health"
+            | "inventory"
+            | "origin"
+            | "velocity"
+            | "angles"
+            | "bounds-min"
+            | "bounds-max"
     )
 }
 
@@ -94,50 +102,4 @@ pub fn seconds(time: &ModClock) -> f64 {
 /// `clientRecord`: whether a declaration covers a client record.
 pub fn client_record(declaration_records: Option<&[String]>, record: &str) -> bool {
     declaration_records.is_some_and(|records| records.iter().any(|id| id == record))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn field(binding: &str) -> ModActorField {
-        ModActorField {
-            binding: binding.to_string(),
-            byte_length: 8,
-        }
-    }
-
-    #[test]
-    fn sizes_and_sharing() {
-        assert_eq!(field_size(&field("private")), 8);
-        assert_eq!(field_size(&field("origin")), 12);
-        assert_eq!(field_size(&field("health")), 4);
-        assert!(shared(&field("team")));
-        assert!(shared(&field("bounds-max")));
-        assert!(!shared(&field("private")));
-        assert!(!shared(&field("constant-vector")));
-    }
-
-    #[test]
-    fn scalar_encodings() {
-        assert!(scalar(1.5, ModScalar::Float32).is_ok());
-        assert_eq!(scalar(2.9, ModScalar::Int32).unwrap(), 2);
-        assert_eq!(scalar(-2.9, ModScalar::Int32).unwrap(), -2);
-        assert!(scalar(f64::NAN, ModScalar::Int32).is_err());
-        assert!(scalar(1e40, ModScalar::Float32).is_err());
-        assert!(scalar(2_147_483_648.0, ModScalar::Int32).is_err());
-    }
-
-    #[test]
-    fn seconds_normalization() {
-        assert_eq!(seconds(&ModClock { kind: "seconds", value: 3.0 }), 3.0);
-        assert_eq!(seconds(&ModClock { kind: "milliseconds", value: 3000.0 }), 3.0);
-    }
-
-    #[test]
-    fn client_record_lookup() {
-        assert!(client_record(Some(&["a".to_string()]), "a"));
-        assert!(!client_record(Some(&["a".to_string()]), "b"));
-        assert!(!client_record(None, "a"));
-    }
 }

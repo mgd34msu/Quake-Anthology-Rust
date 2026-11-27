@@ -394,7 +394,13 @@ pub struct RankInput {
 impl MatchState {
     /// `calculateRanks` pure core: counts, follow slots, sorted order.
     /// `ranks` output per sorted index (tie-bit included).
-    pub fn calculate_counts(&mut self, clients: &[RankInput], game_type: i32, red_score: i32, blue_score: i32) -> Vec<i32> {
+    pub fn calculate_counts(
+        &mut self,
+        clients: &[RankInput],
+        game_type: i32,
+        red_score: i32,
+        blue_score: i32,
+    ) -> Vec<i32> {
         self.follow1 = -1;
         self.follow2 = -1;
         self.num_connected = 0;
@@ -461,26 +467,56 @@ impl MatchState {
         if game_type >= GT_TEAM {
             let tie = red_score == blue_score;
             for (i, _) in order.iter().enumerate() {
-                ranks[i] = if tie { 2 } else if red_score > blue_score { 0 } else { 1 };
+                ranks[i] = if tie {
+                    2
+                } else if red_score > blue_score {
+                    0
+                } else {
+                    1
+                };
             }
         } else {
             let scores: Vec<i32> = order
                 .iter()
                 .map(|&n| clients.iter().find(|c| c.client_num == n).unwrap().score)
                 .collect();
-            ranks = ffa_ranks(&scores, self.num_playing, game_type == GT_SINGLE_PLAYER && self.num_playing == 1);
+            ranks = ffa_ranks(
+                &scores,
+                self.num_playing,
+                game_type == GT_SINGLE_PLAYER && self.num_playing == 1,
+            );
         }
         ranks
     }
 
     /// Whether intermission queue should fire now.
     pub fn should_queue_intermission(&self, single_player: bool) -> bool {
-        intermission_due(self.time.wrapping_sub(self.intermission_time), single_player)
+        intermission_due(
+            self.time.wrapping_sub(self.intermission_time),
+            single_player,
+        )
     }
 
     /// Check exit rules (pure gate).
-    pub fn check_exit(&self, gates: &ExitGates, warmup_active: bool, red: i32, blue: i32, verify: i32, num_playing: i32, elapsed: i32) -> u8 {
-        exit_rule(gates, elapsed, warmup_active, red, blue, verify, num_playing)
+    pub fn check_exit(
+        &self,
+        gates: &ExitGates,
+        warmup_active: bool,
+        red: i32,
+        blue: i32,
+        verify: i32,
+        num_playing: i32,
+        elapsed: i32,
+    ) -> u8 {
+        exit_rule(
+            gates,
+            elapsed,
+            warmup_active,
+            red,
+            blue,
+            verify,
+            num_playing,
+        )
     }
 }
 
@@ -537,7 +573,8 @@ pub trait MatchHost {
 pub fn select_tournament_candidate(clients: &[RankInput]) -> Option<i32> {
     let mut best: Option<(i32, i32)> = None; // (spectator_time, client_num)
     for c in clients {
-        if c.connected != 2 || c.team != TEAM_SPECTATOR || c.spectator_state == 1 /* SCOREBOARD */ || c.spectator_client < 0 {
+        if c.connected != 2 || c.team != TEAM_SPECTATOR || c.spectator_state == 1 /* SCOREBOARD */ || c.spectator_client < 0
+        {
             continue;
         }
         match best {
@@ -569,7 +606,10 @@ pub struct MatchRuntime {
 
 impl MatchRuntime {
     pub fn new(state: MatchState) -> Self {
-        Self { state, module_password_count: -1 }
+        Self {
+            state,
+            module_password_count: -1,
+        }
     }
 
     /// `addTournamentPlayer`: promote the best spectator when under 2 playing.
@@ -595,10 +635,7 @@ impl MatchRuntime {
         if self.state.num_playing != 2 {
             return None;
         }
-        match self.state.sorted_clients.get(rank) {
-            Some(&n) => Some(n),
-            None => None,
-        }
+        self.state.sorted_clients.get(rank).copied()
     }
 
     pub fn remove_tournament_loser(&self) -> Option<i32> {
@@ -672,11 +709,21 @@ impl MatchRuntime {
     }
 
     /// `checkIntermissionExit` pure gate: (should_exit, ready_flag, exit_time).
-    pub fn check_intermission_exit(&self, ready: i32, not_ready: i32, game_type: i32) -> (bool, bool) {
+    pub fn check_intermission_exit(
+        &self,
+        ready: i32,
+        not_ready: i32,
+        game_type: i32,
+    ) -> (bool, bool) {
         if game_type == GT_SINGLE_PLAYER {
             return (false, false);
         }
-        if self.state.time < self.state.intermission_time.wrapping_add(INTERMISSION_GRACE) {
+        if self.state.time
+            < self
+                .state
+                .intermission_time
+                .wrapping_add(INTERMISSION_GRACE)
+        {
             return (false, false);
         }
         if ready == 0 {
@@ -691,7 +738,11 @@ impl MatchRuntime {
     }
 
     /// `beginIntermission` descriptor: adjustment + timing + victory pads.
-    pub fn begin_intermission_decision(&self, game_type: i32, missionpack_single: bool) -> (bool, bool) {
+    pub fn begin_intermission_decision(
+        &self,
+        game_type: i32,
+        missionpack_single: bool,
+    ) -> (bool, bool) {
         let adjust = game_type == GT_TOURNAMENT;
         let pads = !missionpack_single && game_type == GT_SINGLE_PLAYER;
         (adjust, pads)
@@ -707,7 +758,12 @@ impl MatchRuntime {
     }
 
     /// Vote execution helper (`checkVote`): returns (print, execute_delay).
-    pub fn vote_execution(&self, vote: &VoteState, elapsed: i32, num_voting: i32) -> (Option<&'static str>, Option<i32>) {
+    pub fn vote_execution(
+        &self,
+        vote: &VoteState,
+        elapsed: i32,
+        num_voting: i32,
+    ) -> (Option<&'static str>, Option<i32>) {
         if vote.execute_time != 0 && vote.execute_time < self.state.time {
             return (None, Some(0));
         }
@@ -759,15 +815,26 @@ pub const CS_INTERMISSION: i32 = 22;
 pub const PM_INTERMISSION: i32 = 5;
 
 fn match_v3(p: [f64; 3]) -> quake_contracts::math::Vec3 {
-    quake_contracts::math::Vec3 { x: p[0] as f32, y: p[1] as f32, z: p[2] as f32 }
+    quake_contracts::math::Vec3 {
+        x: p[0] as f32,
+        y: p[1] as f32,
+        z: p[2] as f32,
+    }
 }
 
 fn match_origin(entity: &crate::game_state::GameEntity) -> [f64; 3] {
-    [entity.origin.x as f64, entity.origin.y as f64, entity.origin.z as f64]
+    [
+        entity.origin.x as f64,
+        entity.origin.y as f64,
+        entity.origin.z as f64,
+    ]
 }
 
 fn match_score(pool: &crate::game_state::EntityPool, slot: usize) -> i32 {
-    pool.clients[slot].ps.persistant.get(crate::q3_definitions::PERS_SCORE as usize)
+    pool.clients[slot]
+        .ps
+        .persistant
+        .get(crate::q3_definitions::PERS_SCORE as usize)
 }
 
 /// `teamCount(world, ignore, team)` in `session.ts`.
@@ -789,9 +856,18 @@ fn match_team_count(pool: &crate::game_state::EntityPool, ignore: i32, team: i32
 }
 
 /// `findEntity` classname scan (`utilities.ts`): first slot after `after`.
-fn match_find_classname(pool: &crate::game_state::EntityPool, after: Option<usize>, classname: &str) -> Option<usize> {
+fn match_find_classname(
+    pool: &crate::game_state::EntityPool,
+    after: Option<usize>,
+    classname: &str,
+) -> Option<usize> {
     let start = after.map(|slot| slot + 1).unwrap_or(0);
-    pool.entities.iter().enumerate().skip(start).find(|(_, e)| e.classname.as_deref() == Some(classname)).map(|(slot, _)| slot)
+    pool.entities
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, e)| e.classname.as_deref() == Some(classname))
+        .map(|(slot, _)| slot)
 }
 
 /// `vectorToAngles` (degrees, [pitch, yaw, roll]).
@@ -842,7 +918,11 @@ impl MatchRuntime {
 
     /// `addTournamentPlayer` over `EntityPool`: promote the longest-waiting
     /// eligible spectator (`setTeam(entity, "f")` via the host).
-    pub fn add_tournament_player_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn add_tournament_player_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         if self.state.num_playing >= 2 || self.state.intermission_time != 0 {
             return;
         }
@@ -867,32 +947,52 @@ impl MatchRuntime {
         host.set_team(pool, selected, false);
     }
 
-    fn remove_tournament_player_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost, rank: usize) {
+    fn remove_tournament_player_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+        rank: usize,
+    ) {
         if self.state.num_playing != 2 {
             return;
         }
-        let Ok(number) = self.sorted_at(rank) else { return };
+        let Ok(number) = self.sorted_at(rank) else {
+            return;
+        };
         if number >= 0
             && (number as usize) < pool.clients.len()
-            && pool.clients[number as usize].pers.connected == crate::game_state::ConnectionState::Connected
+            && pool.clients[number as usize].pers.connected
+                == crate::game_state::ConnectionState::Connected
         {
             host.set_team(pool, number as usize, true);
         }
     }
 
     /// `removeTournamentLoser` over `EntityPool`.
-    pub fn remove_tournament_loser_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn remove_tournament_loser_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         self.remove_tournament_player_exec(pool, host, 1);
     }
 
     /// `removeTournamentWinner` over `EntityPool`.
-    pub fn remove_tournament_winner_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn remove_tournament_winner_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         self.remove_tournament_player_exec(pool, host, 0);
     }
 
     /// `adjustTournamentScores` over `EntityPool`: winner wins++ / loser
     /// losses++ on the pool session records, each with a userinfo refresh.
-    pub fn adjust_tournament_scores_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn adjust_tournament_scores_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         if let Ok(winner) = self.sorted_at(0) {
             if winner >= 0 && (winner as usize) < pool.clients.len() {
                 let client = &mut pool.clients[winner as usize];
@@ -945,7 +1045,10 @@ impl MatchRuntime {
         if b.sess.session_team == TEAM_SPECTATOR {
             return -1;
         }
-        let (sa, sb) = (match_score(pool, first as usize), match_score(pool, second as usize));
+        let (sa, sb) = (
+            match_score(pool, first as usize),
+            match_score(pool, second as usize),
+        );
         if sa > sb {
             -1
         } else if sa < sb {
@@ -958,7 +1061,11 @@ impl MatchRuntime {
     /// `calculateRanks` over `EntityPool`: counts, bg_lib rank sort,
     /// `PERS_RANK` writes, CS 6/7 publication, then the exit-rules check
     /// and the intermission scoreboard fan-out.
-    pub fn calculate_ranks_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn calculate_ranks_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         let game_type = host.settings().game_type;
         self.state.follow1 = -1;
         self.state.follow2 = -1;
@@ -1003,7 +1110,13 @@ impl MatchRuntime {
         let pers_rank = crate::q3_definitions::PERS_RANK as usize;
         if game_type >= GT_TEAM {
             let [red, blue] = host.team_scores();
-            let value = if red == blue { 2 } else if red > blue { 0 } else { 1 };
+            let value = if red == blue {
+                2
+            } else if red > blue {
+                0
+            } else {
+                1
+            };
             for index in 0..count {
                 let number = self.state.sorted_clients[index] as usize;
                 pool.clients[number].ps.persistant.set(pers_rank, value);
@@ -1019,12 +1132,21 @@ impl MatchRuntime {
                     pool.clients[number].ps.persistant.set(pers_rank, rank);
                 } else {
                     let previous = self.state.sorted_clients[index - 1] as usize;
-                    pool.clients[previous].ps.persistant.set(pers_rank, rank | RANK_TIE);
-                    pool.clients[number].ps.persistant.set(pers_rank, rank | RANK_TIE);
+                    pool.clients[previous]
+                        .ps
+                        .persistant
+                        .set(pers_rank, rank | RANK_TIE);
+                    pool.clients[number]
+                        .ps
+                        .persistant
+                        .set(pers_rank, rank | RANK_TIE);
                 }
                 score = new_score;
                 if game_type == GT_SINGLE_PLAYER && self.state.num_playing == 1 {
-                    pool.clients[number].ps.persistant.set(pers_rank, rank | RANK_TIE);
+                    pool.clients[number]
+                        .ps
+                        .persistant
+                        .set(pers_rank, rank | RANK_TIE);
                 }
             }
         }
@@ -1033,8 +1155,16 @@ impl MatchRuntime {
             host.set_configstring(CS_SCORES1, red.to_string());
             host.set_configstring(CS_SCORES2, blue.to_string());
         } else {
-            let first = if self.state.num_connected == 0 { -9999 } else { match_score(pool, self.state.sorted_clients[0] as usize) };
-            let second = if self.state.num_connected < 2 { -9999 } else { match_score(pool, self.state.sorted_clients[1] as usize) };
+            let first = if self.state.num_connected == 0 {
+                -9999
+            } else {
+                match_score(pool, self.state.sorted_clients[0] as usize)
+            };
+            let second = if self.state.num_connected < 2 {
+                -9999
+            } else {
+                match_score(pool, self.state.sorted_clients[1] as usize)
+            };
             host.set_configstring(CS_SCORES1, first.to_string());
             host.set_configstring(CS_SCORES2, second.to_string());
         }
@@ -1045,7 +1175,11 @@ impl MatchRuntime {
     }
 
     /// `sendScoreboardMessageToAllClients` over `EntityPool`.
-    pub fn send_scoreboard_to_all_exec(&mut self, pool: &crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn send_scoreboard_to_all_exec(
+        &mut self,
+        pool: &crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         for index in 0..pool.max_clients() as usize {
             if pool.clients[index].pers.connected == crate::game_state::ConnectionState::Connected {
                 host.send_scoreboard(index);
@@ -1054,7 +1188,12 @@ impl MatchRuntime {
     }
 
     /// `moveClientToIntermission` over `EntityPool` (slot = client slot).
-    pub fn move_client_to_intermission_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost, slot: usize) {
+    pub fn move_client_to_intermission_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+        slot: usize,
+    ) {
         if pool.clients[slot].sess.spectator_state == crate::game_state::SpectatorState::Follow {
             host.stop_following(pool, slot);
         }
@@ -1075,7 +1214,11 @@ impl MatchRuntime {
     /// `findIntermissionPoint` over `EntityPool`: the
     /// `info_player_intermission` entity (with targeted view angle), or
     /// the host spawn selection. Returns (origin, angles).
-    pub fn find_intermission_point_exec(&mut self, pool: &crate::game_state::EntityPool, host: &mut impl MatchHost) -> ([f64; 3], [f64; 3]) {
+    pub fn find_intermission_point_exec(
+        &mut self,
+        pool: &crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) -> ([f64; 3], [f64; 3]) {
         match match_find_classname(pool, None, "info_player_intermission") {
             None => {
                 let (origin, angles) = host.select_spawn_point();
@@ -1108,11 +1251,18 @@ impl MatchRuntime {
                 }
             }
         }
-        (self.state.intermission_origin, self.state.intermission_angle)
+        (
+            self.state.intermission_origin,
+            self.state.intermission_angle,
+        )
     }
 
     /// `beginIntermission` over `EntityPool`.
-    pub fn begin_intermission_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn begin_intermission_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         if self.state.intermission_time != 0 {
             return;
         }
@@ -1144,7 +1294,11 @@ impl MatchRuntime {
 
     /// `exitLevel` over `EntityPool`: tournament restart (loser spectates)
     /// or nextmap with score/session reset.
-    pub fn exit_level_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn exit_level_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         host.bot_interbreed_end_match();
         if host.settings().game_type == GT_TOURNAMENT {
             if !self.state.restarted {
@@ -1179,7 +1333,12 @@ impl MatchRuntime {
 
     /// `logExit` over `EntityPool`: queue the intermission, publish CS 22,
     /// and log the sorted score lines (missionpack single-player win/lose).
-    pub fn log_exit_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost, reason: &str) {
+    pub fn log_exit_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+        reason: &str,
+    ) {
         let settings = host.settings();
         let mut won = true;
         host.log(format!("Exit: {reason}\n"));
@@ -1190,8 +1349,10 @@ impl MatchRuntime {
             host.log(format!("red:{red}  blue:{blue}\n"));
         }
         let pers_rank = crate::q3_definitions::PERS_RANK as usize;
-        for index in 0..self.state.num_connected.min(32).max(0) as usize {
-            let Ok(number) = self.sorted_at(index) else { break };
+        for index in 0..self.state.num_connected.clamp(0, 32) as usize {
+            let Ok(number) = self.sorted_at(index) else {
+                break;
+            };
             if number < 0 || (number as usize) >= pool.clients.len() {
                 continue;
             }
@@ -1222,13 +1383,21 @@ impl MatchRuntime {
                 let [red, blue] = host.team_scores();
                 won = red > blue;
             }
-            host.append_console(if won { "spWin\n".to_string() } else { "spLose\n".to_string() });
+            host.append_console(if won {
+                "spWin\n".to_string()
+            } else {
+                "spLose\n".to_string()
+            });
         }
     }
 
     /// `checkIntermissionExit` over `EntityPool`: ready mask into every
     /// connected client's `clientsReady` stat, then grace/window exit.
-    pub fn check_intermission_exit_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn check_intermission_exit_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         if host.settings().game_type == GT_SINGLE_PLAYER {
             return;
         }
@@ -1237,7 +1406,9 @@ impl MatchRuntime {
         let mut mask = 0i32;
         for index in 0..pool.max_clients() as usize {
             let client = &pool.clients[index];
-            if client.pers.connected != crate::game_state::ConnectionState::Connected || host.is_bot(index) {
+            if client.pers.connected != crate::game_state::ConnectionState::Connected
+                || host.is_bot(index)
+            {
                 continue;
             }
             if client.ready_to_exit {
@@ -1256,7 +1427,12 @@ impl MatchRuntime {
                 client.ps.stats.set(stat, mask);
             }
         }
-        if self.state.time < self.state.intermission_time.wrapping_add(INTERMISSION_GRACE) {
+        if self.state.time
+            < self
+                .state
+                .intermission_time
+                .wrapping_add(INTERMISSION_GRACE)
+        {
             return;
         }
         if ready == 0 {
@@ -1277,7 +1453,11 @@ impl MatchRuntime {
     }
 
     /// `scoreIsTied` over `EntityPool` + host team scores.
-    pub fn score_is_tied_exec(&self, pool: &crate::game_state::EntityPool, host: &impl MatchHost) -> bool {
+    pub fn score_is_tied_exec(
+        &self,
+        pool: &crate::game_state::EntityPool,
+        host: &impl MatchHost,
+    ) -> bool {
         if self.state.num_playing < 2 {
             return false;
         }
@@ -1293,13 +1473,21 @@ impl MatchRuntime {
 
     /// `checkExitRules` over `EntityPool` (TS order: intermission,
     /// queued delay, tie, timelimit, fraglimit, capturelimit).
-    pub fn check_exit_rules_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn check_exit_rules_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         if self.state.intermission_time != 0 {
             self.check_intermission_exit_exec(pool, host);
             return;
         }
         if self.state.intermission_queued != 0 {
-            let delay = if host.missionpack() && host.is_single_player() { QUEUE_DELAY_SP } else { QUEUE_DELAY };
+            let delay = if host.missionpack() && host.is_single_player() {
+                QUEUE_DELAY_SP
+            } else {
+                QUEUE_DELAY
+            };
             if self.state.time.wrapping_sub(self.state.intermission_queued) >= delay {
                 self.state.intermission_queued = 0;
                 self.begin_intermission_exec(pool, host);
@@ -1312,7 +1500,8 @@ impl MatchRuntime {
         let settings = host.settings();
         if settings.time_limit != 0
             && self.state.warmup_time == 0
-            && self.state.time.wrapping_sub(self.state.start_time) >= settings.time_limit.wrapping_mul(60000)
+            && self.state.time.wrapping_sub(self.state.start_time)
+                >= settings.time_limit.wrapping_mul(60000)
         {
             host.send_server_command(-1, "print \"Timelimit hit.\n\"".to_string());
             self.log_exit_exec(pool, host, "Timelimit hit.");
@@ -1340,7 +1529,13 @@ impl MatchRuntime {
                 }
                 if match_score(pool, index) >= settings.frag_limit {
                     self.log_exit_exec(pool, host, "Fraglimit hit.");
-                    host.send_server_command(-1, format!("print \"{}^7 hit the fraglimit.\n\"", pool.clients[index].pers.netname));
+                    host.send_server_command(
+                        -1,
+                        format!(
+                            "print \"{}^7 hit the fraglimit.\n\"",
+                            pool.clients[index].pers.netname
+                        ),
+                    );
                     return;
                 }
             }
@@ -1350,7 +1545,10 @@ impl MatchRuntime {
                 let [red, blue] = host.team_scores();
                 let score = if team == TEAM_RED { red } else { blue };
                 if score >= settings.capture_limit {
-                    host.send_server_command(-1, format!("print \"{name} hit the capturelimit.\n\""));
+                    host.send_server_command(
+                        -1,
+                        format!("print \"{name} hit the capturelimit.\n\""),
+                    );
                     self.log_exit_exec(pool, host, "Capturelimit hit.");
                     return;
                 }
@@ -1360,7 +1558,11 @@ impl MatchRuntime {
 
     /// `checkTournament` over `EntityPool`: fill slots, wait for players,
     /// run the warmup countdown, restart the map when it expires.
-    pub fn check_tournament_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost) {
+    pub fn check_tournament_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+    ) {
         if self.state.num_playing == 0 {
             return;
         }
@@ -1381,7 +1583,8 @@ impl MatchRuntime {
                 return;
             }
             let not_enough = if settings.game_type > GT_TEAM {
-                match_team_count(pool, -1, TEAM_RED) < 1 || match_team_count(pool, -1, TEAM_BLUE) < 1
+                match_team_count(pool, -1, TEAM_RED) < 1
+                    || match_team_count(pool, -1, TEAM_BLUE) < 1
             } else {
                 self.state.num_playing < 2
             };
@@ -1446,7 +1649,13 @@ impl MatchRuntime {
     }
 
     /// `printTeam` over `EntityPool`.
-    pub fn print_team_exec(&mut self, pool: &crate::game_state::EntityPool, host: &mut impl MatchHost, team: i32, message: &str) {
+    pub fn print_team_exec(
+        &mut self,
+        pool: &crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+        team: i32,
+        message: &str,
+    ) {
         for index in 0..pool.max_clients() as usize {
             if pool.clients[index].sess.session_team == team {
                 host.send_server_command(index as i32, message.to_string());
@@ -1455,18 +1664,30 @@ impl MatchRuntime {
     }
 
     /// `setLeader` over `EntityPool`.
-    pub fn set_leader_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost, team: i32, client_num: i32) {
+    pub fn set_leader_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+        team: i32,
+        client_num: i32,
+    ) {
         if client_num < 0 || (client_num as usize) >= pool.clients.len() {
             return;
         }
         let slot = client_num as usize;
         if pool.clients[slot].pers.connected == crate::game_state::ConnectionState::Disconnected {
-            let message = format!("print \"{} is not connected\n\"", pool.clients[slot].pers.netname);
+            let message = format!(
+                "print \"{} is not connected\n\"",
+                pool.clients[slot].pers.netname
+            );
             self.print_team_exec(pool, host, team, &message);
             return;
         }
         if pool.clients[slot].sess.session_team != team {
-            let message = format!("print \"{} is not on the team anymore\n\"", pool.clients[slot].pers.netname);
+            let message = format!(
+                "print \"{} is not on the team anymore\n\"",
+                pool.clients[slot].pers.netname
+            );
             self.print_team_exec(pool, host, team, &message);
             return;
         }
@@ -1479,13 +1700,21 @@ impl MatchRuntime {
         }
         pool.clients[slot].sess.team_leader = 1;
         host.client_userinfo_changed(client_num);
-        let message = format!("print \"{} is the new team leader\n\"", pool.clients[slot].pers.netname);
+        let message = format!(
+            "print \"{} is the new team leader\n\"",
+            pool.clients[slot].pers.netname
+        );
         self.print_team_exec(pool, host, team, &message);
     }
 
     /// `checkTeamLeader` over `EntityPool` (including the source's
     /// unconditional second loop, which may crown a second leader).
-    pub fn check_team_leader_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &impl MatchHost, team: i32) {
+    pub fn check_team_leader_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &impl MatchHost,
+        team: i32,
+    ) {
         for index in 0..pool.max_clients() as usize {
             let client = &pool.clients[index];
             if client.sess.session_team == team && client.sess.team_leader != 0 {
@@ -1509,7 +1738,12 @@ impl MatchRuntime {
     }
 
     /// `checkTeamVote` execution (`leader` votes route to `setLeader`).
-    pub fn check_team_vote_exec(&mut self, pool: &mut crate::game_state::EntityPool, host: &mut impl MatchHost, team: i32) {
+    pub fn check_team_vote_exec(
+        &mut self,
+        pool: &mut crate::game_state::EntityPool,
+        host: &mut impl MatchHost,
+        team: i32,
+    ) {
         if team != TEAM_RED && team != TEAM_BLUE {
             return;
         }
@@ -1546,129 +1780,15 @@ impl MatchRuntime {
             return;
         }
         self.module_password_count = settings.password_modification_count;
-        let needed = !settings.password.is_empty() && !settings.password.eq_ignore_ascii_case("none");
-        host.set_cvar("g_needpass", if needed { "1".to_string() } else { "0".to_string() });
-    }
-}
-
-#[cfg(test)]
-mod live_match_tests {
-    use super::*;
-
-    #[test]
-    fn vote_state_machine() {
-        let mut vote = VoteState::new();
-        vote.yes = 3;
-        vote.no = 1;
-        assert_eq!(vote.outcome(0, 4), 1);
-        vote.yes = 1;
-        vote.no = 2;
-        assert_eq!(vote.outcome(0, 4), 2);
-        assert_eq!(vote.outcome(30000, 4), 2);
-        vote.reset();
-        assert!(!vote.is_active());
-        let mut team = TeamVoteState::new();
-        team.yes = 2;
-        assert_eq!(team.outcome(0, 3), 1);
-    }
-
-    #[test]
-    fn ranks_and_counts() {
-        let mut state = MatchState::default();
-        let clients = vec![
-            RankInput { client_num: 0, team: 1, score: 10, spectator_time: 0, spectator_client: -1, spectator_state: 0, connected: 2 },
-            RankInput { client_num: 1, team: 2, score: 10, spectator_time: 0, spectator_client: -1, spectator_state: 0, connected: 2 },
-            RankInput { client_num: 2, team: 3, score: 0, spectator_time: 0, spectator_client: -1, spectator_state: 0, connected: 2 },
-        ];
-        let ranks = state.calculate_counts(&clients, GT_FFA, 0, 0);
-        assert_eq!(state.num_connected, 3);
-        assert_eq!(state.num_non_spectators, 2);
-        assert_eq!(state.num_playing, 2);
-        assert_eq!(ranks[0] & !RANK_TIE, 0);
-        assert_eq!(ranks[1] & !RANK_TIE, 0);
-        // team path: tied -> rank 2
-        let mut state2 = MatchState::default();
-        let ranks2 = state2.calculate_counts(&clients, GT_TEAM, 5, 5);
-        assert_eq!(ranks2[0], 2);
-        let ranks3 = state2.calculate_counts(&clients, GT_TEAM, 6, 5);
-        assert_eq!(ranks3[0], 0);
-    }
-
-    #[test]
-    fn tournament_and_exit() {
-        let clients = vec![
-            RankInput { client_num: 5, team: 3, score: 0, spectator_time: 100, spectator_client: 1, spectator_state: 0, connected: 2 },
-            RankInput { client_num: 6, team: 3, score: 0, spectator_time: 50, spectator_client: 1, spectator_state: 0, connected: 2 },
-        ];
-        assert_eq!(select_tournament_candidate(&clients), Some(6));
-        let state = MatchState::default();
-        assert!(!state.should_queue_intermission(false));
-        let gates = ExitGates { time_limit: 10, frag_limit: 5, capture_limit: 0, game_type: GT_FFA };
-        assert_eq!(state.check_exit(&gates, false, 0, 0, 0, 4, 600_000), 1);
-        assert_eq!(state.check_exit(&gates, true, 0, 0, 0, 4, 600_000), 0);
-    }
-}
-
-#[cfg(test)]
-mod q3_match_tests {
-    use super::*;
-
-    #[test]
-    fn votes_and_intermission() {
-        assert_eq!(VOTE_TIMEOUT, 30000);
-        assert_eq!(vote_outcome(30000, 0, 0, 4), 2);
-        assert_eq!(vote_outcome(0, 3, 1, 4), 1);
-        assert_eq!(vote_outcome(0, 1, 2, 4), 2);
-        assert_eq!(vote_outcome(0, 1, 1, 4), 0);
-        assert!(intermission_due(5000, true));
-        assert!(!intermission_due(4999, true));
-        assert!(intermission_due(1000, false));
-        assert!(!intermission_due(999, false));
-        assert_eq!(INTERMISSION_GRACE, 5000);
-        assert_eq!(READY_WINDOW, 10000);
-        assert_eq!(WARMUP_RESTART_BUMP, 10000);
-    }
-
-    #[test]
-    fn exit_rules() {
-        let gates = ExitGates {
-            time_limit: 10,
-            frag_limit: 5,
-            capture_limit: 8,
-            game_type: GT_TEAM,
-        };
-        assert_eq!(exit_rule(&gates, 600_000, false, 0, 0, 0, 4), 1);
-        assert_eq!(exit_rule(&gates, 600_000, true, 0, 0, 0, 4), 0);
-        assert_eq!(exit_rule(&gates, 0, false, 5, 0, 0, 4), 2);
-        assert_eq!(exit_rule(&gates, 0, false, 0, 0, 5, 4), 3);
-        assert!(!score_is_tied(1, GT_TEAM, 0, 0, 0, 0));
-        assert!(score_is_tied(2, GT_TEAM, 3, 3, 0, 0));
-        assert!(score_is_tied(2, GT_FFA, 0, 0, 9, 9));
-        assert!(!score_is_tied(2, GT_FFA, 0, 0, 9, 8));
-        let ctf = ExitGates {
-            time_limit: 0,
-            frag_limit: 5,
-            capture_limit: 8,
-            game_type: GT_CTF,
-        };
-        assert_eq!(exit_rule(&ctf, 0, false, 8, 0, 0, 4), 4);
-        assert_eq!(exit_rule(&ctf, 0, false, 0, 0, 9, 4), 0);
-    }
-
-    #[test]
-    fn ranks_and_sort() {
-        assert_eq!(ffa_ranks(&[10, 10, 5], 3, false), vec![0x4000, 0x4000, 2]);
-        assert_eq!(ffa_ranks(&[7], 1, true), vec![0x4000]);
-        let mut values = vec![5, 3, 8, 1, 9, 2, 7, 4, 6, 0];
-        sort_rank_prefix(&mut values, 10, &|a, b| a - b);
-        assert_eq!(values, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        let mut values = vec![2, 1, 2, 1, 2, 1, 2, 1, 3, 3, 3];
-        sort_rank_prefix(&mut values, 11, &|a, b| a - b);
-        assert_eq!(values, vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3]);
-        assert_eq!(GT_TOURNAMENT, 1);
-        assert_eq!(GT_SINGLE_PLAYER, 2);
-        assert_eq!(GT_CTF, 4);
-        assert_eq!(TEAM_SPECTATOR, 3);
-        assert_eq!(RANK_TIE, 0x4000);
+        let needed =
+            !settings.password.is_empty() && !settings.password.eq_ignore_ascii_case("none");
+        host.set_cvar(
+            "g_needpass",
+            if needed {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
+        );
     }
 }

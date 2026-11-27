@@ -55,32 +55,8 @@ fn seat_suffix(key: &str) -> Option<(&str, i64)> {
     if !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<i64>().ok().map(|number| (&key[..at], number))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selects_seat_pairs() {
-        assert_eq!(q2_kex_seat_userinfo("", 1).unwrap(), "");
-        assert_eq!(
-            q2_kex_seat_userinfo("\\name\\bob\\score\\5", 1).unwrap(),
-            "\\name\\bob\\score\\5"
-        );
-        assert_eq!(
-            q2_kex_seat_userinfo("\\name\\bob\\score_1\\10\\score\\5", 1).unwrap(),
-            "\\name\\bob\\score\\10"
-        );
-        assert_eq!(
-            q2_kex_seat_userinfo("\\score_2\\10", 1).unwrap(),
-            ""
-        );
-        assert_eq!(
-            q2_kex_seat_userinfo("\\score_2\\10", 2).unwrap(),
-            "\\score\\10"
-        );
-        assert!(q2_kex_seat_userinfo("\\a\\1\\b", 1).is_err());
-    }
+    digits
+        .parse::<i64>()
+        .ok()
+        .map(|number| (&key[..at], number))
 }

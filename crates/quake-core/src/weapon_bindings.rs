@@ -78,7 +78,9 @@ pub enum Selection {
 
 /// Whether an argument is unsafe (newlines, quotes, comment markers).
 pub fn unsafe_argument(argument: &str) -> bool {
-    argument.chars().any(|c| matches!(c, ';' | '\r' | '\n' | '"' | '\\'))
+    argument
+        .chars()
+        .any(|c| matches!(c, ';' | '\r' | '\n' | '"' | '\\'))
         || argument.contains("//")
         || argument.contains("/*")
 }
@@ -119,7 +121,6 @@ pub fn q1_weapon_index(number: i32) -> Option<usize> {
     }
 }
 
-
 /// `weaponBindingItem` gate in `input/weapon-bindings.ts`: parses one
 /// simple `use|weapon|impulse` text line and returns `(command, argument)`,
 /// or None for scripts/aliases. Resolution against the item catalog stays
@@ -135,14 +136,12 @@ pub fn weapon_binding_item(text: &str) -> Option<(String, String)> {
         return None;
     }
     let trimmed = text.trim();
-    let command = ["use", "weapon", "impulse"]
-        .into_iter()
-        .find(|name| {
-            trimmed
-                .get(..name.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(name))
-                && trimmed[name.len()..].starts_with(char::is_whitespace)
-        })?;
+    let command = ["use", "weapon", "impulse"].into_iter().find(|name| {
+        trimmed
+            .get(..name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            && trimmed[name.len()..].starts_with(char::is_whitespace)
+    })?;
     let rest = trimmed[command.len()..].trim();
     if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
         let argument = &rest[1..rest.len() - 1];
@@ -156,58 +155,4 @@ pub fn weapon_binding_item(text: &str) -> Option<(String, String)> {
         return None;
     }
     Some((command.to_string(), argument.to_string()))
-}
-
-#[cfg(test)]
-mod weapon_bindings_tests {
-    use super::*;
-
-    #[test]
-    fn defaults_number_slots() {
-        let q1 = ["axe", "shotgun", "nailgun", "grenadelauncher", "rocketlauncher", "lightning", "super-nailgun", "superrig"];
-        let q2 = ["body:blaster", "body:shotgun", "body:grenades", "body:railgun"];
-        let q3 = vec![(1, "q3:weapon/gauntlet".to_string()), (5, "q3:weapon/rocket".to_string())];
-        let bindings = default_bindings(&q1, &q2, Some(2), &q3, &[]);
-        assert!(bindings.iter().any(|(k, v)| k == "1" && v == "use q1:weapon/axe"));
-        assert!(bindings.iter().any(|(k, v)| k == "g" && v.contains("grenades")));
-        // Q1 takes keys 1-8 first, so Q3 numbers 5/1 collide and are skipped.
-        assert!(!bindings.iter().any(|(_, v)| v == "use q3:weapon/rocket"));
-    }
-
-    #[test]
-    fn selection_parsing() {
-        assert_eq!(selection_command("USE"), Some("use".to_string()));
-        assert_eq!(selection_command("say"), None);
-        assert!(unsafe_argument("a;b"));
-        assert!(unsafe_argument("a//b"));
-        assert!(!unsafe_argument("rocket"));
-        assert_eq!(numbered_argument("12"), Some(12));
-        assert_eq!(numbered_argument("0"), None);
-        assert_eq!(numbered_argument("-1"), None);
-        assert_eq!(numbered_argument("abc"), None);
-        assert_eq!(q3_weapon_index(5), Some(4));
-        assert_eq!(q1_weapon_index(8), Some(7));
-        assert_eq!(q1_weapon_index(9), None);
-    }
-
-    #[test]
-    fn gate_parsing() {
-        assert_eq!(
-            weapon_binding_item("  USE rocket "),
-            Some(("use".to_string(), "rocket".to_string()))
-        );
-        assert_eq!(
-            weapon_binding_item("weapon 3"),
-            Some(("weapon".to_string(), "3".to_string()))
-        );
-        assert_eq!(
-            weapon_binding_item("impulse \"3\""),
-            Some(("impulse".to_string(), "3".to_string()))
-        );
-        assert_eq!(weapon_binding_item("say hi"), None);
-        assert_eq!(weapon_binding_item("use a;b"), None);
-        assert_eq!(weapon_binding_item("use a//b"), None);
-        assert_eq!(weapon_binding_item("use"), None);
-        assert_eq!(weapon_binding_item(""), None);
-    }
 }

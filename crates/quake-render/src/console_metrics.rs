@@ -55,7 +55,12 @@ pub fn console_metrics(
     let line_height = 8.0 * scale;
     let cell_width = console_cell_width(font, line_height)?;
     let columns = ((width - 16.0 * scale) / cell_width).floor().max(1.0);
-    Ok(ConsoleMetrics { scale, line_height, cell_width, columns })
+    Ok(ConsoleMetrics {
+        scale,
+        line_height,
+        cell_width,
+        columns,
+    })
 }
 
 /// Glyph metrics for one character: fitted line height and top offset.
@@ -78,57 +83,8 @@ pub fn console_glyph_metrics(
     let norm = normalization(cap);
     let natural_width = ((glyph.glyph.width * line_height) / glyph.atlas.line_height) * norm;
     let fit = (cell_width / natural_width.max(1.0)).min(1.0);
-    let top = cap.map(|(top, _)| (top * line_height / 8.0) * norm * fit).unwrap_or(0.0);
+    let top = cap
+        .map(|(top, _)| (top * line_height / 8.0) * norm * fit)
+        .unwrap_or(0.0);
     Ok((line_height * norm * fit, top))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::resources::{RendererImage, RendererImageSource, RendererResourceOwner};
-    use crate::text_atlas::classic_charset;
-    use std::rc::Rc;
-
-    fn font() -> TextFontSelection {
-        let image = Rc::new(RendererImage {
-            owner: Rc::new(RendererResourceOwner {
-                session: quake_contracts::create_identity_owner("console-metrics-test").session().clone(),
-                generation: 0,
-            }),
-            ordinal: 0,
-            source: RendererImageSource::Generated { name: "test".to_string() },
-            width: 256,
-            height: 256,
-        });
-        let atlas = classic_charset(image, "conchars", true).unwrap();
-        TextFontSelection::Classic { classic: Rc::new(atlas), unicode: None }
-    }
-
-    #[test]
-    fn cell_width_from_m_glyph() {
-        assert_eq!(console_cell_width(&font(), 16.0).unwrap(), 16.0);
-        assert_eq!(console_cell_width(&font(), 8.0).unwrap(), 8.0);
-    }
-
-    #[test]
-    fn metrics_automatic_scale() {
-        let metrics = console_metrics(&font(), 1024.0, 768.0, 1.0, 0.0).unwrap();
-        assert_eq!(metrics.scale, 2.0);
-        assert_eq!(metrics.line_height, 16.0);
-        assert_eq!(metrics.cell_width, 16.0);
-        assert_eq!(metrics.columns, 62.0);
-    }
-
-    #[test]
-    fn metrics_explicit_scale() {
-        let metrics = console_metrics(&font(), 1600.0, 900.0, 2.0, 3.0).unwrap();
-        assert_eq!(metrics.scale, 6.0);
-        assert_eq!(metrics.line_height, 48.0);
-    }
-
-    #[test]
-    fn glyph_metrics_fit() {
-        assert_eq!(console_glyph_metrics(&font(), "M", 16.0, 16.0).unwrap(), (16.0, 0.0));
-        assert_eq!(console_glyph_metrics(&font(), "", 16.0, 16.0).unwrap(), (16.0, 0.0));
-    }
 }

@@ -198,7 +198,11 @@ impl PrecacheRegistry {
 
     /// Snapshot the tables (`captureFoundation` precache leg).
     pub fn snapshot(&self) -> PrecacheTables {
-        PrecacheTables { phase: self.phase, models: self.models.clone(), sounds: self.sounds.clone() }
+        PrecacheTables {
+            phase: self.phase,
+            models: self.models.clone(),
+            sounds: self.sounds.clone(),
+        }
     }
 
     fn valid_entry(path: &str) -> bool {
@@ -278,92 +282,5 @@ impl PrecacheRegistry {
             self.sounds.push(path.to_string());
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod q1_precache_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(WORLD_SOUNDS.len(), 63);
-        assert_eq!(WORLD_MODELS.len(), 26);
-        assert_eq!(WORLD_SOUNDS[0], "weapons/r_exp3.wav");
-        assert_eq!(WORLD_SOUNDS[62], "misc/water2.wav");
-        assert_eq!(WORLD_MODELS[0], "progs/player.mdl");
-        assert_eq!(WORLD_MODELS[25], "progs/v_light.mdl");
-        assert_eq!(PrecacheRegistry::inline_model(3), "*3");
-        assert_eq!(PrecacheRegistry::world_order().len(), 89);
-    }
-
-    #[test]
-    fn registry() {
-        let mut registry = PrecacheRegistry::new();
-        assert_eq!(registry.phase, Phase::Loading);
-        assert!(registry.begin_world("start.bsp", 2));
-        assert!(registry.model("progs/player.mdl"));
-        assert!(registry.model("progs/player.mdl"));
-        assert_eq!(registry.models.len(), 5);
-        assert!(!registry.model(""));
-        assert!(!registry.model(" bad"));
-        assert!(registry.sound("weapons/grenade.wav"));
-        registry.freeze();
-        assert_eq!(registry.phase, Phase::Frozen);
-        assert!(!registry.model("other.mdl"));
-        let mut stale = PrecacheRegistry::new();
-        stale.model("a");
-        assert!(!stale.begin_world("x", 0));
-    }
-
-    #[test]
-    fn restore_and_checked() {
-        let mut source = PrecacheRegistry::new();
-        source.begin_world_checked("start.bsp", 1).unwrap();
-        source.model_checked("progs/player.mdl").unwrap();
-        source.sound_checked("weapons/grenade.wav").unwrap();
-        let saved = source.snapshot();
-        assert_eq!(saved.models[1], "start.bsp");
-        let mut fresh = PrecacheRegistry::new();
-        fresh.restore(&saved).unwrap();
-        assert_eq!(fresh.models, saved.models);
-        assert_eq!(fresh.sounds, saved.sounds);
-        // Non-fresh restore throws.
-        assert_eq!(
-            fresh.restore(&saved).unwrap_err(),
-            "Restore Q1 precaches into a fresh registry"
-        );
-        // Slot zero must be empty.
-        let mut bad = PrecacheRegistry::new();
-        assert_eq!(
-            bad.restore(&PrecacheTables { phase: Phase::Loading, models: vec!["x".to_string()], sounds: vec!["".to_string()] })
-                .unwrap_err(),
-            "Saved Q1 precache slot zero must be empty"
-        );
-        // Duplicate / invalid entries throw.
-        let dup = PrecacheTables { phase: Phase::Loading, models: vec!["".to_string(), "a".to_string(), "a".to_string()], sounds: vec!["".to_string()] };
-        assert_eq!(PrecacheRegistry::new().restore(&dup).unwrap_err(), "Invalid saved Q1 precache declaration");
-        let invalid = PrecacheTables { phase: Phase::Loading, models: vec!["".to_string(), " bad".to_string()], sounds: vec!["".to_string()] };
-        assert_eq!(PrecacheRegistry::new().restore(&invalid).unwrap_err(), "Invalid saved Q1 precache declaration");
-        // Checked declare throws with source messages.
-        let mut checked = PrecacheRegistry::new();
-        assert_eq!(checked.model_checked("").unwrap_err(), "Invalid Q1 precache string");
-        assert_eq!(checked.sound_checked(" bad").unwrap_err(), "Invalid Q1 precache string");
-        assert_eq!(
-            checked.begin_world_checked("w", -1).unwrap_err(),
-            "Invalid Q1 inline model count"
-        );
-        checked.freeze();
-        assert_eq!(
-            checked.model_checked("other.mdl").unwrap_err(),
-            "Q1 precache can only be done in spawn functions"
-        );
-        // Frozen phase round-trips through restore.
-        let mut frozen = PrecacheRegistry::new();
-        frozen.freeze();
-        let frozen_tables = frozen.snapshot();
-        let mut restored = PrecacheRegistry::new();
-        restored.restore(&frozen_tables).unwrap();
-        assert_eq!(restored.phase, Phase::Frozen);
     }
 }

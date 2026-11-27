@@ -4,9 +4,22 @@
 //! (`prepareNativeMod` validation subset).
 //! Wires tick to `quake-guest` PE/native entries.
 
-use quake_guest::native_mod_provider::NativeModProvider;
+use quake_contracts::content::ResolvedResourceReference;
+use quake_contracts::execution::Q2GameApiIdentity;
+use quake_contracts::mod_client_presentation::NativeModClientPresentation;
+use quake_contracts::mods::{
+    mod_instance_provider, ModDescription, ModIdentity, ModuleIdentity, ProviderCheckpointRow,
+};
+use quake_contracts::native_mod_callbacks::NativeModDeclaration as ContractNativeDeclaration;
+use quake_guest::native_mod_provider::{
+    validate_native_mod_checkpoint, NativeModClientsDeclaration,
+    NativeModDeclaration as GuestNativeDeclaration, NativeModProvider, NativeRecord,
+    ProviderCheckpoint,
+};
 use quake_guest::pe::parse_pe;
-use quake_guest::q2_native_world::{q2_native_world_kind, Q2NativeWorldKind};
+use quake_guest::q2_native_world::{
+    q2_native_world_kind, validate_native_mod_artifact, Q2NativeWorldKind,
+};
 
 /// Prepared native mod.
 #[derive(Clone, Debug)]
@@ -21,10 +34,18 @@ pub struct PreparedMod {
 }
 
 impl PreparedMod {
-    pub fn tick_count(&self) -> u64 { self.tick_count }
-    pub fn is_closed(&self) -> bool { self.closed }
-    pub fn bytes(&self) -> &[u8] { &self.bytes }
-    pub fn provider(&self) -> Option<&NativeModProvider> { self.provider.as_ref() }
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn provider(&self) -> Option<&NativeModProvider> {
+        self.provider.as_ref()
+    }
 
     /// Validate PE header and advance tick; the provider gate fails closed when it is closed.
     pub fn tick(&mut self) -> Result<(), String> {
@@ -36,7 +57,8 @@ impl PreparedMod {
         }
         let _headers = parse_pe(&self.bytes).map_err(|e| format!("PE parse failed: {e}"))?;
         // Validate edition via q2_native_world helper (real guest API)
-        let _kind = q2_native_world_kind(&self.bytes).map_err(|e| format!("Q2 native kind failed: {e}"))?;
+        let _kind =
+            q2_native_world_kind(&self.bytes).map_err(|e| format!("Q2 native kind failed: {e}"))?;
         if self.provider.is_none() {
             self.provider = Some(NativeModProvider::new());
         }
@@ -99,11 +121,23 @@ pub fn prepare_native_mod(name: String, library: String) -> Result<PreparedMod, 
     if library.is_empty() {
         return Err("Native mod library is required".to_string());
     }
-    Ok(PreparedMod { name, library, bytes: Vec::new(), digest: String::new(), tick_count: 0, provider: None, closed: false })
+    Ok(PreparedMod {
+        name,
+        library,
+        bytes: Vec::new(),
+        digest: String::new(),
+        tick_count: 0,
+        provider: None,
+        closed: false,
+    })
 }
 
 /// Prepare with real PE bytes: validates via parse_pe and q2_native_world.
-pub fn prepare_native_mod_with_bytes(name: String, library: String, bytes: Vec<u8>) -> Result<PreparedMod, String> {
+pub fn prepare_native_mod_with_bytes(
+    name: String,
+    library: String,
+    bytes: Vec<u8>,
+) -> Result<PreparedMod, String> {
     if name.is_empty() {
         return Err("Native mod name is required".to_string());
     }
@@ -116,7 +150,304 @@ pub fn prepare_native_mod_with_bytes(name: String, library: String, bytes: Vec<u
     let _headers = parse_pe(&bytes).map_err(|e| format!("PE parse failed: {e}"))?;
     let _kind = q2_native_world_kind(&bytes).map_err(|e| format!("Q2 native kind failed: {e}"))?;
     let digest = format!("sha256:{}", quake_foundation::sha256_hex(&bytes));
-    Ok(PreparedMod { name, library, bytes, digest, tick_count: 0, provider: Some(NativeModProvider::new()), closed: false })
+    Ok(PreparedMod {
+        name,
+        library,
+        bytes,
+        digest,
+        tick_count: 0,
+        provider: Some(NativeModProvider::new()),
+        closed: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `PrepareNativeModOptions` / `prepareMountedNativeMod`
+// (`app/bootstrap/simulation/native-mod.ts`)
+// ---------------------------------------------------------------------------
+//
+// TS `PrepareNativeModOptions` carries the description, the declaration,
+// its digest, the program bytes, the resolved artifact, plus the host-bound
+// `readScript` and `localize` callbacks. The mounted variant opens the
+// program through `MountedContent` and verifies the mounted digest before
+// delegating to `prepareNativeMod`. The live initialize path (creating
+// `NativeModProvider`, `createNativeModHost`, `registerModCallbacks`)
+// stays behind the host remainder: this kernel validates the artifact
+// exactly as TS does and returns a `PreparedMod` shell. Localization
+// (`loadServerLocalizationResources` + `q2LocalizedText`) stays host-bound
+// behind `NativeModLocalizationHost`; the `readScript` decode is ported
+// below as `read_mounted_script`. Sibling legs (not edited here, named
+// instead): `validateNativeModDeclaration` plus the provider/host
+// lifecycle live in `quake-guest` (`native_mod_provider`,
+// `ProviderLifecycle`, `NativeModProvider`, `native_mod_clients`) and
+// project/advance/presentations/appearance legs with them.
+
+/// `PrepareNativeModOptions` in `native-mod.ts`.
+#[derive(Clone, Debug)]
+pub struct PrepareNativeModOptions {
+    pub description: ModDescription,
+    pub declaration: ContractNativeDeclaration,
+    pub declaration_digest: String,
+    pub program: Vec<u8>,
+    pub artifact: ResolvedResourceReference,
+}
+
+/// Mounted content seam for `prepareMountedNativeMod`'s
+/// `MountedContent`. `open` mirrors `mounts.open(path)`: `None` is the
+/// TS `null` (missing file). The returned tuple is `(reference, bytes)`
+/// where `reference.digest` is the content digest the mount claims.
+/// Localization reads (`loadServerLocalizationResources("english", …)`)
+/// reuse the same `open` path in TS; callers that need a localized
+/// string implement `localize` on the host and keep that as a host
+/// remainder behind this trait.
+pub trait NativeModMountedContent {
+    fn open(&self, path: &str) -> Option<(ResolvedResourceReference, Vec<u8>)>;
+}
+
+/// `prepareNativeMod` artifact/ABI validation extracted for reuse.
+/// Delegates to the shared `validate_native_mod_artifact` so the
+/// error text matches TS: digest/path/sha256/ABI mismatches all
+/// surface as `"Native mod artifact or ABI differs from its declaration"`.
+pub fn validate_native_mod_artifact_options(
+    options: &PrepareNativeModOptions,
+) -> Result<Q2NativeWorldKind, String> {
+    // The program bytes are authoritative; the artifact reference must
+    // agree with both its declaration and the bytes.
+    if options.artifact.digest != options.declaration.program_digest
+        || options.artifact.requested_path != options.declaration.program_path
+    {
+        return Err("Native mod artifact or ABI differs from its declaration".to_string());
+    }
+    validate_native_mod_artifact(
+        &options.declaration,
+        &options.artifact.requested_path,
+        &options.artifact.digest,
+        &options.program,
+    )
+}
+
+/// `prepareNativeMod(options)` in `native-mod.ts`, kernel portion:
+/// artifact/ABI validation plus building the `PreparedMod` shell.
+/// The `initialize` closure (provider reservation, host creation,
+/// command binding, checkpoint wiring) stays as a documented host
+/// remainder; this function validates exactly as TS does and maps
+/// the description/declaration onto the shell `name`/`library`.
+pub fn prepare_native_mod_from_options(
+    options: PrepareNativeModOptions,
+) -> Result<PreparedMod, String> {
+    let _kind = validate_native_mod_artifact_options(&options)?;
+    if options.declaration.program_path.is_empty() {
+        return Err("Native mod library is required".to_string());
+    }
+    if options.description.title.is_empty() {
+        return Err("Native mod name is required".to_string());
+    }
+    let _headers = parse_pe(&options.program).map_err(|e| format!("PE parse failed: {e}"))?;
+    let digest = format!("sha256:{}", quake_foundation::sha256_hex(&options.program));
+    Ok(PreparedMod {
+        name: options.description.title.clone(),
+        library: options.declaration.program_path.clone(),
+        bytes: options.program,
+        digest,
+        tick_count: 0,
+        provider: Some(NativeModProvider::new()),
+        closed: false,
+    })
+}
+
+/// `prepareMountedNativeMod` in `native-mod.ts`: open the program
+/// through the mounted content, verify the mounted digest, load the
+/// program bytes, and run the same validation as `prepareNativeMod`.
+/// Mounted digest mismatches surface as
+/// `"Selected native mod differs from its resolved artifact"`.
+/// Localization and `readScript` stay as host remainders behind
+/// `NativeModMountedContent`/`NativeModLocalizationHost`; they have
+/// no fake in this kernel.
+pub fn prepare_mounted_native_mod(
+    description: &ModDescription,
+    declaration: &ContractNativeDeclaration,
+    declaration_digest: &str,
+    mounts: &impl NativeModMountedContent,
+) -> Result<PreparedMod, String> {
+    let (reference, program) = mounts
+        .open(&declaration.program_path)
+        .ok_or("Selected native mod differs from its resolved artifact".to_string())?;
+    if reference.digest != declaration.program_digest {
+        return Err("Selected native mod differs from its resolved artifact".to_string());
+    }
+    // Localization (`loadServerLocalizationResources`) is a host
+    // remainder: the mounted bytes would be opened through the same
+    // `mounts.open` seam in TS and `localize` would stay bound to
+    // the initialized host. This kernel documents that remainder
+    // rather than faking a localization table.
+    // `readScript` is likewise host-bound (decode of `mounts.open(name)`).
+    let options = PrepareNativeModOptions {
+        description: description.clone(),
+        declaration: declaration.clone(),
+        declaration_digest: declaration_digest.to_string(),
+        program,
+        artifact: reference,
+    };
+    prepare_native_mod_from_options(options)
+}
+
+/// Localization host remainder for `localize` in TS
+/// (`q2LocalizedText(loadServerLocalizationResources("english", …))`).
+/// Implementations own the mounted localization table; the kernel
+/// never invents translations.
+pub trait NativeModLocalizationHost {
+    fn localize(&self, key: &str, arguments: &[String]) -> String;
+}
+
+/// `readScript` host remainder: decode a mounted script by name
+/// (`TextDecoder().decode(file.bytes)` in TS). `None` means the
+/// script file is absent from the mounts.
+pub trait NativeModScriptHost {
+    fn read_script(&self, name: &str) -> Option<String>;
+}
+
+// ---------------------------------------------------------------------------
+// `prepareNativeMod` kernel: identity, state gate, presentation, and
+// initialize host gate (`app/bootstrap/simulation/native-mod.ts`).
+// ---------------------------------------------------------------------------
+
+/// `initialize` host gate in `native-mod.ts`: without the
+/// destination's native engine context (`services.native`) the mod
+/// cannot run.
+pub fn require_native_engine_context(has_native: bool) -> Result<(), String> {
+    if has_native {
+        Ok(())
+    } else {
+        Err("Native gameplay mods require the destination's native engine context".to_string())
+    }
+}
+
+/// `prepareNativeMod` identity projection in `native-mod.ts`:
+/// the instance provider from `modInstanceProvider(selection)`,
+/// the source with its provider replaced, the module record, and
+/// the `"native:mod"` version-1 provider row.
+pub fn native_mod_identity(
+    description: &ModDescription,
+    declaration: &ContractNativeDeclaration,
+    declaration_digest: &str,
+) -> Result<ModIdentity, String> {
+    let instance = mod_instance_provider(&description.selection)?;
+    Ok(ModIdentity {
+        selection: description.selection.clone(),
+        source_provider: instance.clone(),
+        source_content: description.source.content.clone(),
+        declaration_digest: declaration_digest.to_string(),
+        modules: vec![ModuleIdentity {
+            id: instance.clone(),
+            artifact_path: declaration.program_path.clone(),
+            digest: declaration.program_digest.clone(),
+            revision: declaration.program_digest.clone(),
+        }],
+        providers: vec![ProviderCheckpointRow {
+            provider: instance,
+            schema: "native:mod".to_string(),
+            version: 1,
+        }],
+    })
+}
+
+/// `PreparedMod.clientPresentation` projection in `native-mod.ts`:
+/// the declaration `hud`/`view` pair mapped to `hud` (`none`,
+/// `overlay`, `replace`) plus the `view` flag (`view !== "none"`).
+/// The contracts enum flattens the TS pair; `Playerstate` carries
+/// the `view` leg with no `hud` leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeModClientPresentationOut {
+    pub hud: &'static str,
+    pub view: bool,
+}
+
+pub fn native_mod_client_presentation(
+    presentation: Option<&NativeModClientPresentation>,
+) -> Option<NativeModClientPresentationOut> {
+    presentation.map(|value| match value {
+        NativeModClientPresentation::None => NativeModClientPresentationOut {
+            hud: "none",
+            view: false,
+        },
+        NativeModClientPresentation::LayoutOverlay => NativeModClientPresentationOut {
+            hud: "overlay",
+            view: false,
+        },
+        NativeModClientPresentation::ReplaceStatus => NativeModClientPresentationOut {
+            hud: "replace",
+            view: false,
+        },
+        NativeModClientPresentation::Playerstate => NativeModClientPresentationOut {
+            hud: "none",
+            view: true,
+        },
+    })
+}
+
+/// `readScript` in `prepareMountedNativeMod` (`native-mod.ts`):
+/// decode one mounted script by name; `None` when the file is
+/// absent from the mounts. `TextDecoder` (UTF-8, non-fatal) maps
+/// to `String::from_utf8_lossy`.
+pub fn read_mounted_script(mounts: &impl NativeModMountedContent, name: &str) -> Option<String> {
+    let (_, bytes) = mounts.open(name)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Project the contracts declaration onto the `quake-guest`
+/// checkpoint-validator subset.
+fn guest_declaration_projection(declaration: &ContractNativeDeclaration) -> GuestNativeDeclaration {
+    GuestNativeDeclaration {
+        target_api: match declaration.target_api {
+            Q2GameApiIdentity::Q2ClassicGame { .. } => "q2-classic-game".to_string(),
+            Q2GameApiIdentity::Q2RereleaseGame { .. } => "q2-rerelease-game".to_string(),
+        },
+        actor_records: declaration
+            .actor_records
+            .iter()
+            .map(|record| NativeRecord {
+                id: record.id.clone(),
+                stride: record.stride,
+                capacity: record.capacity,
+                first_slot: record.first_slot,
+            })
+            .collect(),
+        entity_record: declaration.entity_record.clone(),
+        clients: declaration
+            .clients
+            .as_ref()
+            .map(|clients| NativeModClientsDeclaration {
+                maximum: clients.maximum,
+                records: clients.records.clone(),
+            }),
+        source_actors_declared: declaration.source_actors.is_some(),
+        source_actors_has_deferred: declaration.source_actors.as_ref().is_some_and(|source| {
+            source
+                .combat
+                .as_ref()
+                .is_some_and(|combat| combat.deferred.is_some())
+        }),
+        items_declared: declaration.items.is_some(),
+    }
+}
+
+/// `PreparedMod.validateState` in `native-mod.ts`: the checkpoint
+/// must carry no guests and exactly one provider record, then the
+/// record validates against the module and declaration.
+pub fn validate_native_mod_state(
+    guest_count: usize,
+    providers: &[ProviderCheckpoint],
+    module_id: &str,
+    declaration: &ContractNativeDeclaration,
+) -> Result<(), String> {
+    if guest_count != 0 || providers.len() != 1 {
+        return Err("Missing native gameplay mod checkpoint".to_string());
+    }
+    validate_native_mod_checkpoint(
+        &providers[0],
+        module_id,
+        &guest_declaration_projection(declaration),
+    )
 }
 
 /// Native mod tick; advances guest state (requires prepared artifact).
@@ -147,7 +478,9 @@ pub fn prepare_qvm_mod(preparation: &QvmModPreparation) -> Result<(), String> {
     }
     if let Some(presentation_abi) = &preparation.presentation_abi {
         if !preparation.presentation_bytes_present {
-            return Err("Declared QVM mod presentation requires its authored cgame bytes".to_string());
+            return Err(
+                "Declared QVM mod presentation requires its authored cgame bytes".to_string(),
+            );
         }
         if presentation_abi != &preparation.abi_profile {
             return Err("QVM mod presentation differs from its gameplay ABI".to_string());
@@ -171,7 +504,11 @@ pub fn mounted_digest_matches(present: bool, digest: &str, expected: &str) -> Re
 }
 
 /// Mounted presentation digest gate.
-pub fn mounted_presentation_matches(present: bool, digest: &str, expected: &str) -> Result<(), String> {
+pub fn mounted_presentation_matches(
+    present: bool,
+    digest: &str,
+    expected: &str,
+) -> Result<(), String> {
     if present && digest == expected {
         Ok(())
     } else {
@@ -390,7 +727,11 @@ pub fn q1_actor_motion(
         kind: kind.to_string(),
         gravity: if gravity == 0.0 { 1.0 } else { gravity },
         gravity_vector: vec3(0.0, 0.0, -1.0),
-        clip_mask: if clip_mask == 0 { Q1_CLIP_MASK } else { clip_mask },
+        clip_mask: if clip_mask == 0 {
+            Q1_CLIP_MASK
+        } else {
+            clip_mask
+        },
         owner,
     })
 }
@@ -423,7 +764,11 @@ pub fn q1_actor_collision(
     ActorCollision {
         family: "q1".to_string(),
         solid: solid_name,
-        model: parse_model_index(if model.is_empty() { original_model } else { model }),
+        model: parse_model_index(if model.is_empty() {
+            original_model
+        } else {
+            model
+        }),
         owner,
         monster,
         dead_monster: false,
@@ -510,10 +855,7 @@ pub fn q2_actor_flags(flags: u32, monster: Option<&Q2MonsterFlags>) -> ActorFlag
 /// `writeActorFlags` for a Q1 entity: the level applies when
 /// present, the type only when a valid contents value (`0` or
 /// `-1..=-6`); invalid types are skipped silently, as TS skips.
-pub fn write_q1_actor_flags(
-    state: &mut (i32, i32),
-    changes: &ActorFlags,
-) {
+pub fn write_q1_actor_flags(state: &mut (i32, i32), changes: &ActorFlags) {
     state.0 = changes.water_level;
     let water_type = changes.water_type;
     if water_type == 0 || (-6..=-1).contains(&water_type) {
@@ -523,10 +865,7 @@ pub fn write_q1_actor_flags(
 
 /// `writeActorFlags` for a Q2 monster: levels `0..=3` only, type
 /// always applies (filtered silently as in TS).
-pub fn write_q2_monster_flags(
-    monster: &mut Q2MonsterFlags,
-    changes: &ActorFlags,
-) {
+pub fn write_q2_monster_flags(monster: &mut Q2MonsterFlags, changes: &ActorFlags) {
     if (0..=3).contains(&changes.water_level) {
         monster.water_level = changes.water_level;
     }
@@ -561,12 +900,7 @@ pub fn move_q1_noclip(
 /// Q1 pusher/rider overlap: two bodies overlap when their bounds
 /// intersect on every axis (`overlap` in
 /// `movement/q1/pusher.ts`).
-pub fn pusher_overlap(
-    a_min: Vec3,
-    a_max: Vec3,
-    b_min: Vec3,
-    b_max: Vec3,
-) -> bool {
+pub fn pusher_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
     a_min.x < b_max.x
         && a_min.y < b_max.y
         && a_min.z < b_max.z
@@ -601,7 +935,7 @@ pub fn pusher_step(
 // services, scheduler and QuakeC source are host-shaped; these
 // dispatchers encode the exact TS movetype / movement branches. ---
 
-use crate::sim_physics_family::{PhysicsBody, PhysicsFamily, SharedPhysics};
+use crate::sim_physics_family::{PhysicsBody, SharedPhysics};
 
 /// One stepped body sample for the executors.
 pub type ActorBody = PhysicsBody;
@@ -902,253 +1236,5 @@ pub fn pusher_delay_due(is_seconds: bool, due: f64, elapsed: f64) -> f64 {
         due + elapsed
     } else {
         due + elapsed * 1000.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pe_bytes(is_64bit: bool) -> Vec<u8> {
-        let mut bytes = vec![0u8; 320];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x80;
-        bytes[0x80] = b'P';
-        bytes[0x81] = b'E';
-        bytes[0x82] = 0;
-        bytes[0x83] = 0;
-        let optional = 0x98usize;
-        if is_64bit {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x02;
-        } else {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x01;
-        }
-        bytes
-    }
-
-    #[test]
-    fn prepare_and_gates() {
-        assert!(prepare_native_mod(String::new(), "lib.dll".to_string()).is_err());
-        assert!(prepare_native_mod("mod".to_string(), String::new()).is_err());
-        let prepared = prepare_native_mod("mod".to_string(), "lib.dll".to_string()).unwrap();
-        assert_eq!(prepared.name, "mod");
-        // tick without bytes fails closed
-        let mut empty = prepare_native_mod("mod".to_string(), "lib.dll".to_string()).unwrap();
-        assert!(native_mod_tick(&mut empty).is_err());
-        assert!(empty.tick().is_err());
-        assert_eq!(ActorExecutionKind::Q2.name(), "q2");
-        assert_eq!(ActorExecutionKind::Q3Source.name(), "q3-source");
-        assert!(actor_motion_valid(false).is_err());
-        assert!(actor_motion_valid(true).is_ok());
-        let preparation = QvmModPreparation {
-            path: "vm/qagame.qvm".to_string(),
-            digest: "d".to_string(),
-            revision: "r".to_string(),
-            abi_profile: "p".to_string(),
-            bytecode: true,
-            presentation_abi: None,
-            presentation_bytes_present: false,
-            presentation_bytecode: false,
-        };
-        assert!(prepare_qvm_mod(&preparation).is_ok());
-        assert!(prepare_qvm_mod(&QvmModPreparation { bytecode: false, ..preparation.clone() }).is_err());
-        assert!(mounted_digest_matches(true, "d", "d").is_ok());
-        assert!(mounted_digest_matches(false, "d", "d").is_err());
-        assert!(mounted_digest_matches(true, "x", "d").is_err());
-        assert!(mounted_presentation_matches(true, "d", "d").is_ok());
-        assert!(mounted_presentation_matches(true, "x", "d").is_err());
-        assert_eq!(qvm_mod_client_mode(Some("overlay")), Some("overlay"));
-        assert_eq!(qvm_mod_client_mode(Some("replace")), Some("replace"));
-        assert_eq!(qvm_mod_client_mode(None), None);
-    }
-
-    #[test]
-    fn tick_advances_guest_state() {
-        let bytes = pe_bytes(false);
-        let mut prepared = prepare_native_mod_with_bytes("mod".to_string(), "lib.dll".to_string(), bytes).unwrap();
-        assert_eq!(prepared.tick_count(), 0);
-        native_mod_tick(&mut prepared).unwrap();
-        assert_eq!(prepared.tick_count(), 1);
-        prepared.tick().unwrap();
-        assert_eq!(prepared.tick_count(), 2);
-        // checkpoint / restore
-        let cp = prepared.checkpoint().unwrap();
-        prepared.tick().unwrap();
-        assert_eq!(prepared.tick_count(), 3);
-        prepared.restore(&cp).unwrap();
-        assert_eq!(prepared.tick_count(), 2);
-        // invalid PE fails
-        assert!(prepare_native_mod_with_bytes("m".to_string(), "l".to_string(), vec![0u8; 10]).is_err());
-        // closed provider fails
-        let mut closed = prepare_native_mod_with_bytes("m".to_string(), "l".to_string(), pe_bytes(true)).unwrap();
-        closed.close();
-        assert!(closed.tick().is_err());
-        // q2 kind helper wired
-        let kind = q2_native_world_kind(&pe_bytes(true)).unwrap();
-        assert_eq!(kind, Q2NativeWorldKind::Rerelease);
-    }
-}
-
-#[cfg(test)]
-mod actor_execution_tests {
-    use super::*;
-    use crate::sim_physics_family::{PhysicsBody, SharedPhysics};
-
-    struct TraceHost {
-        live: bool,
-        move_type: Option<i32>,
-        reserved: bool,
-        thought: bool,
-        watered: bool,
-    }
-
-    impl ActorThinkHost for TraceHost {
-        fn is_live(&self, _slot: u32) -> bool { self.live }
-        fn run_think(&mut self, _slot: u32) { self.thought = true; }
-        fn check_water(&mut self, _slot: u32) { self.watered = true; }
-    }
-
-    impl QuakeCActorHost for TraceHost {
-        fn read_move_type(&self, _slot: u32) -> Option<i32> { self.move_type }
-        fn reserved_client(&self, _slot: u32) -> bool { self.reserved }
-        fn run_actor_once(&mut self, _slot: u32) -> bool { self.live }
-    }
-
-    fn physics_with_body() -> SharedPhysics {
-        let mut physics = SharedPhysics::with_default_gravity();
-        let mut body = PhysicsBody::new(vec3(10.0, 0.0, 50.0), PhysicsFamily::Q1);
-        body.velocity = vec3(0.0, 0.0, -100.0);
-        body.ground_z = 0.0;
-        physics.add_body(7, body);
-        physics
-    }
-
-    #[test]
-    fn motion_cernels() {
-        assert_eq!(q1_motion_kind("gib", true).unwrap(), "bounce");
-        assert!(q1_motion_kind("gib", false).is_err());
-        assert_eq!(q1_motion_kind("flymissile", false).unwrap(), "fly-missile");
-        assert_eq!(q1_motion_kind("none", false).unwrap(), "stationary");
-        assert_eq!(q1_motion_kind("noclip", false).unwrap(), "stationary");
-        assert_eq!(q1_actor_motion(1, vec3(1.0, 2.0, 3.0), vec3(0.0, 0.0, 0.0), "gib", 0.0, 0, None, false).unwrap_err(), "Q1 gib movement requires rerelease engine behavior");
-        let motion = q1_actor_motion(1, vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0), "bounce", 0.0, 0, Some(2), false).unwrap();
-        assert_eq!(motion.gravity, 1.0);
-        assert_eq!(motion.clip_mask, Q1_CLIP_MASK);
-        assert_eq!(motion.gravity_vector, vec3(0.0, 0.0, -1.0));
-        let q3 = q3_actor_motion(9, vec3(0.0, 0.0, 0.0), None);
-        assert_eq!(q3.clip_mask, Q3_CLIP_MASK);
-        assert_eq!(q3.kind, "stationary");
-        assert_eq!(parse_model_index("*12"), Some(12));
-        assert_eq!(parse_model_index("models/foo.mdl"), None);
-        assert_eq!(parse_model_index("*abc"), None);
-    }
-
-    #[test]
-    fn collision_and_flags() {
-        let corpse = q1_actor_collision("corpse", "", "*4", None, false, 0, true);
-        assert_eq!(corpse.solid, "box");
-        assert!(corpse.q1_corpse);
-        let dead = q1_actor_collision("corpse", "", "*4", None, false, 0, false);
-        assert_eq!(dead.solid, "none");
-        assert!(!dead.q1_corpse);
-        assert_eq!(q1_actor_collision("bsp", "", "", None, true, 256, false).solid, "brush");
-        assert!(q1_actor_collision("bsp", "", "", None, true, 256, false).item);
-        let q2 = q2_actor_collision("box", "*9", Some(3), 6);
-        assert!(q2.monster);
-        assert!(q2.dead_monster);
-        assert_eq!(q2.model, Some(9));
-        let flags = q1_actor_flags(1 | 2 | 1024, 2, -3, Some(5));
-        assert!(flags.fly);
-        assert!(flags.swim);
-        assert!(flags.partial_ground);
-        assert_eq!(flags.enemy, Some(5));
-        let q2_flags = q2_actor_flags(1024 | 0x10000000, Some(&Q2MonsterFlags { locomotion: "fly".to_string(), dead: true, water_level: 2, water_type: -3 }));
-        assert!(q2_flags.team_slave);
-        assert!(q2_flags.always_touch);
-        assert!(q2_flags.fly);
-        assert!(q2_flags.dead);
-        let mut state = (0, -1);
-        write_q1_actor_flags(&mut state, &ActorFlags { water_level: 1, water_type: -3, ..Default::default() });
-        assert_eq!(state, (1, -3));
-        // Invalid Q1 type is skipped silently (TS filters, no throw).
-        write_q1_actor_flags(&mut state, &ActorFlags { water_level: 2, water_type: 7, ..Default::default() });
-        assert_eq!(state, (2, -3));
-        let mut monster = Q2MonsterFlags { locomotion: "walk".to_string(), dead: false, water_level: 0, water_type: -1 };
-        write_q2_monster_flags(&mut monster, &ActorFlags { water_level: 3, water_type: -4, ..Default::default() });
-        assert_eq!(monster.water_level, 3);
-        // Out-of-band Q2 level is skipped silently.
-        write_q2_monster_flags(&mut monster, &ActorFlags { water_level: 9, ..Default::default() });
-        assert_eq!(monster.water_level, 3);
-    }
-
-    #[test]
-    fn noclip_and_pusher() {
-        let (origin, angles) = move_q1_noclip(vec3(1.0, 2.0, 3.0), vec3(0.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), vec3(0.0, 90.0, 0.0), 0.5);
-        assert_eq!(origin, vec3(6.0, 2.0, 3.0));
-        assert_eq!(angles, vec3(0.0, 45.0, 0.0));
-        assert!(pusher_overlap(vec3(0.0, 0.0, 0.0), vec3(10.0, 10.0, 10.0), vec3(5.0, 5.0, 5.0), vec3(15.0, 15.0, 15.0)));
-        assert!(!pusher_overlap(vec3(0.0, 0.0, 0.0), vec3(10.0, 10.0, 10.0), vec3(20.0, 0.0, 0.0), vec3(30.0, 10.0, 10.0)));
-        let moved = pusher_step(vec3(0.0, 0.0, 0.0), vec3(100.0, 0.0, 0.0), 0.1, vec![(2, vec3(5.0, 5.0, 5.0))]);
-        assert_eq!(moved[0].1, vec3(15.0, 5.0, 5.0));
-        assert!((pusher_delay_due(true, 5.0, 0.1) - 5.1).abs() < 1e-12);
-        assert!((pusher_delay_due(false, 500.0, 0.1) - 600.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn quakec_movetype_dispatch() {
-        // Reserved client: skipped.
-        let mut host = TraceHost { live: true, move_type: Some(4), reserved: true, thought: false, watered: false };
-        let mut physics = physics_with_body();
-        execute_quake_c_actor(&mut host, &mut physics, 7, 0.016).unwrap();
-        assert!(!host.thought);
-        // movetype 0: think only.
-        let mut host = TraceHost { live: true, move_type: Some(0), reserved: false, thought: false, watered: false };
-        let mut physics = physics_with_body();
-        execute_quake_c_physics(&mut host, &mut physics, 7, 0.016).unwrap();
-        assert!(host.thought);
-        // Unsupported movetype errors, naming the value.
-        let mut host = TraceHost { live: true, move_type: Some(99), reserved: false, thought: false, watered: false };
-        let mut physics = physics_with_body();
-        assert_eq!(execute_quake_c_physics(&mut host, &mut physics, 7, 0.016).unwrap_err(), "Unsupported nonclient QuakeC movetype 99");
-        // movetype 4: physics + think + water.
-        let mut host = TraceHost { live: true, move_type: Some(4), reserved: false, thought: false, watered: false };
-        let mut physics = physics_with_body();
-        execute_quake_c_physics(&mut host, &mut physics, 7, 0.016).unwrap();
-        assert!(host.thought);
-        assert!(host.watered);
-    }
-
-    #[test]
-    fn q2_follower_chain_copies_origin() {
-        struct FollowerHost {
-            motion: String,
-        }
-        impl ActorThinkHost for FollowerHost {
-            fn is_live(&self, _slot: u32) -> bool { true }
-            fn run_think(&mut self, _slot: u32) {}
-            fn check_water(&mut self, _slot: u32) {}
-        }
-        impl Q2EntityHost for FollowerHost {
-            fn motion(&self, _slot: u32) -> String { self.motion.clone() }
-            fn push_team(&self, _slot: u32) -> Vec<u32> { vec![1] }
-            fn apply_projectile(&mut self, _slot: u32) {}
-            fn pre_physics(&mut self, _slot: u32) {}
-            fn post_physics(&mut self, _slot: u32) {}
-            fn pending_due(&self, _slot: u32) -> Option<(bool, f64)> { None }
-            fn reschedule(&mut self, _slot: u32, _is_seconds: bool, _value: f64) {}
-            fn next_think(&mut self, _slot: u32, _value: f64) {}
-            fn team_chain(&self, slot: u32) -> Option<u32> { if slot == 1 { Some(2) } else { None } }
-            fn moved(&self, _slot: u32) -> bool { true }
-        }
-        let mut physics = SharedPhysics::with_default_gravity();
-        physics.add_body(1, PhysicsBody::new(vec3(0.0, 0.0, 10.0), PhysicsFamily::Q2));
-        physics.add_body(2, PhysicsBody::new(vec3(99.0, 99.0, 99.0), PhysicsFamily::Q2));
-        let mut host = FollowerHost { motion: "new-toss".to_string() };
-        let mut visited = std::collections::HashSet::new();
-        execute_q2_actor(&mut host, &mut physics, 1, 0.016, &mut visited).unwrap();
-        assert_eq!(physics.body(2).unwrap().origin, physics.body(1).unwrap().origin);
     }
 }

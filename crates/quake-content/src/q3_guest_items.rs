@@ -12,7 +12,7 @@
 //! (`mount_gate.rs`): the loader asks the reader for the raw bytes
 //! only, keeping archive/loose resolution outside this module.
 
-use crate::q3_weapon_items::{Q3_WEAPON_ITEMS, q3_weapon_item};
+use crate::q3_weapon_items::{q3_weapon_item, Q3_WEAPON_ITEMS};
 
 /// `sha256:9751bad9...` declared layout for the Threewave 1.7 module.
 pub const THREEWAVE_DIGEST: &str =
@@ -103,13 +103,17 @@ pub fn parse_qvm_item_layout(value: &serde_json::Value) -> Result<QvmItemLayout,
         .get("address")
         .ok_or_else(|| "qvm-items.json items.address: missing".to_string())?;
     let address = match address_value {
-        serde_json::Value::Number(_) => QvmItemAddress::Immediate(field_integer(object, "address", 4)?),
+        serde_json::Value::Number(_) => {
+            QvmItemAddress::Immediate(field_integer(object, "address", 4)?)
+        }
         serde_json::Value::Object(_) => {
             let global = address_value
                 .as_object()
                 .and_then(|o| o.get("global"))
                 .and_then(|v| v.as_i64())
-                .ok_or_else(|| "qvm-items.json items.address.global: expected an integer".to_string())?;
+                .ok_or_else(|| {
+                    "qvm-items.json items.address.global: expected an integer".to_string()
+                })?;
             QvmItemAddress::Global(global as i32)
         }
         _ => return Err("qvm-items.json items.address: expected a number or record".to_string()),
@@ -120,9 +124,9 @@ pub fn parse_qvm_item_layout(value: &serde_json::Value) -> Result<QvmItemLayout,
     let count = match count_value {
         serde_json::Value::Number(_) => QvmItemCount::Immediate(field_integer(object, "count", 1)?),
         serde_json::Value::Object(_) => {
-            let count_object = count_value
-                .as_object()
-                .ok_or_else(|| "qvm-items.json items.count: expected an integer or record".to_string())?;
+            let count_object = count_value.as_object().ok_or_else(|| {
+                "qvm-items.json items.count: expected an integer or record".to_string()
+            })?;
             QvmItemCount::Global {
                 global: field_integer(count_object, "global", 0)?,
                 maximum: field_integer(count_object, "maximum", 1)?,
@@ -133,11 +137,7 @@ pub fn parse_qvm_item_layout(value: &serde_json::Value) -> Result<QvmItemLayout,
     let source_live = match object.get("source") {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::String(source)) if source == "live" => true,
-        _ => {
-            return Err(
-                "qvm-items.json items.source: expected \"live\" when present".to_string(),
-            )
-        }
+        _ => return Err("qvm-items.json items.source: expected \"live\" when present".to_string()),
     };
     let layout = QvmItemLayout {
         address,
@@ -238,10 +238,7 @@ fn read_string(data: &[u8], pointer: i32) -> Result<String, String> {
         .position(|b| *b == 0)
         .map(|at| start + at)
         .ok_or_else(|| "QVM item string is unterminated".to_string())?;
-    Ok(data[start..end]
-        .iter()
-        .map(|b| *b as char)
-        .collect())
+    Ok(data[start..end].iter().map(|b| *b as char).collect())
 }
 
 /// `readQvmItemCatalog` in `compat/qvm/item-catalog.ts` over the
@@ -273,7 +270,10 @@ pub fn read_qvm_item_catalog(
     let total = (count as usize)
         .checked_mul(stride_usize)
         .ok_or_else(|| "QVM item table exceeds initialized module data".to_string())?;
-    if table_usize.checked_add(total).is_none_or(|end| end > data.len()) {
+    if table_usize
+        .checked_add(total)
+        .is_none_or(|end| end > data.len())
+    {
         return Err("QVM item table exceeds initialized module data".to_string());
     }
     let mut items = Vec::new();
@@ -386,8 +386,7 @@ pub fn catalog_weapons(
         }
         seen.push(entry.tag);
         let original = crate::q3_items::ITEMS.iter().find(|item| {
-            item.item_type == "IT_WEAPON"
-                && item.classname.is_some_and(|c| c == entry.class_name)
+            item.item_type == "IT_WEAPON" && item.classname.is_some_and(|c| c == entry.class_name)
         });
         let canonical = original.and_then(|item| weapon_tag_number(item.tag));
         let canonical_weapon = canonical.and_then(q3_weapon_item);
@@ -396,8 +395,7 @@ pub fn catalog_weapons(
             .find(|a| a.item_type == layout.ammo_type && a.tag == entry.tag);
         let canonical_ammo = ammo_entry.and_then(|ammo| {
             let original_ammo = crate::q3_items::ITEMS.iter().find(|item| {
-                item.item_type == "IT_AMMO"
-                    && item.classname.is_some_and(|c| c == ammo.class_name)
+                item.item_type == "IT_AMMO" && item.classname.is_some_and(|c| c == ammo.class_name)
             });
             original_ammo
                 .and_then(|item| weapon_tag_number(item.tag))
@@ -415,13 +413,9 @@ pub fn catalog_weapons(
                 .map(|weapon| weapon.item.to_string())
                 .unwrap_or_else(|| format!("q3:guest/{digest}/{}", entry.class_name))
         });
-        let ammo = match ammo_entry {
-            None => None,
-            Some(ammo) => Some(
-                canonical_ammo
-                    .unwrap_or_else(|| format!("q3:guest/{digest}/{}", ammo.class_name)),
-            ),
-        };
+        let ammo = ammo_entry.map(|ammo| {
+            canonical_ammo.unwrap_or_else(|| format!("q3:guest/{digest}/{}", ammo.class_name))
+        });
         weapons.push(Q3GuestWeapon {
             weapon: entry.tag,
             item,
@@ -456,13 +450,14 @@ pub fn q3_guest_weapons<R: MountReader>(
     private_inventory: bool,
     selection: Option<&[(i32, String)]>,
 ) -> Result<Vec<Q3GuestWeapon>, String> {
-    let mut layout = declared_layout.or_else(|| declared_layout_for_digest(artifact.digest.as_str()));
+    let mut layout =
+        declared_layout.or_else(|| declared_layout_for_digest(artifact.digest.as_str()));
     if declared_layout.is_none() {
         if let Some(bytes) = mounts.open_bytes("qvm-items.json")? {
             let text = String::from_utf8(bytes)
                 .map_err(|_| "qvm-items.json: invalid UTF-8".to_string())?;
-            let value: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|error| format!("qvm-items.json: {error}"))?;
+            let value: serde_json::Value =
+                serde_json::from_str(&text).map_err(|error| format!("qvm-items.json: {error}"))?;
             if value.get("version").and_then(|v| v.as_i64()) != Some(1) {
                 return Err("qvm-items.json.version: expected 1".to_string());
             }
@@ -498,5 +493,10 @@ pub fn q3_guest_weapons<R: MountReader>(
         return Ok(Vec::new());
     }
     let entries = read_qvm_item_catalog(initialized_data, layout, private_inventory)?;
-    Ok(catalog_weapons(&artifact.digest, layout, &entries, selection))
+    Ok(catalog_weapons(
+        &artifact.digest,
+        layout,
+        &entries,
+        selection,
+    ))
 }

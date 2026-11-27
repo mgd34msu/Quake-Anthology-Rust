@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bot asset file store.
 //! Port of `src/bots/behavior/assets.ts` (`BotAssetFiles`,
-//! `loadBotAssetFiles` candidate planning).
+//! `loadBotAssetFiles` candidate planning, `loadMountedBotAssetFiles`).
 //!
 //! Navigation graphs are read through mounted resources by the navigation
 //! loader, never through these files.
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::Path;
 
 use crate::behavior::assets::{asset_hash_entry, asset_key};
 
@@ -35,7 +37,10 @@ pub enum AssetCandidate {
 
 /// Plan candidates: ordered paths filtered by the candidate rules, then
 /// extras appended; duplicates and directories dropped.
-pub fn plan_asset_candidates(ordered_paths: &[String], extra_paths: &[String]) -> Vec<AssetCandidate> {
+pub fn plan_asset_candidates(
+    ordered_paths: &[String],
+    extra_paths: &[String],
+) -> Vec<AssetCandidate> {
     let mut loaded: HashSet<String> = HashSet::new();
     let mut candidates = Vec::new();
     let mut ordered: Vec<&String> = ordered_paths
@@ -119,7 +124,10 @@ impl BotAssetFiles {
 
     /// Legacy digest: like provenance but over legacy overrides, and
     /// unread files included when their bytes are available.
-    pub fn legacy_provenance(&self, unread_bytes: &HashMap<String, Vec<u8>>) -> Result<String, String> {
+    pub fn legacy_provenance(
+        &self,
+        unread_bytes: &HashMap<String, Vec<u8>>,
+    ) -> Result<String, String> {
         let mut digest_input: Vec<u8> = Vec::new();
         for path in &self.paths {
             let normalized = asset_key(path);
@@ -170,61 +178,215 @@ impl BotAssetFiles {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Loaders: `BotAssetResources`, `loadBotAssetFiles`,
+// `loadMountedBotAssetFiles` (`assets.ts`). Sync port with minimal seams
+// local to this module (the crate has no `quake-content` dependency, so
+// `MountedContent`/`InstalledCatalog` views are carried as small structs
+// the host builds from its own mount plan + catalog).
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn candidate_rules() {
-        assert!(is_bot_asset_candidate("bots/talent.bot"));
-        assert!(is_bot_asset_candidate("botfiles/x.txt"));
-        assert!(is_bot_asset_candidate("scripts/foo.txt"));
-        assert!(is_bot_asset_candidate("scripts/foo.arena"));
-        assert!(!is_bot_asset_candidate("scripts/foo.dat"));
-        assert!(!is_bot_asset_candidate("maps/q3dm1.bsp"));
-    }
+/// One opened bot resource (`Pick<OpenedResource, "bytes">` in `assets.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotOpenedResource {
+    pub bytes: Vec<u8>,
+}
 
-    #[test]
-    fn navigation_paths_are_unread() {
-        assert!(is_navigation_path("bots/navigation/nav.aas"));
-        let candidates = plan_asset_candidates(
-            &["bots/navigation/nav.aas".to_string(), "bots/talent.bot".to_string()],
-            &[],
-        );
-        assert_eq!(candidates.len(), 2);
-        assert!(matches!(candidates[0], AssetCandidate::Unread { .. }));
-        assert!(matches!(candidates[1], AssetCandidate::Loaded { .. }));
-    }
+/// Mounted-resource seam (`BotAssetResources` in `assets.ts`): `open`
+/// resolves a resource path to its bytes, or `None` on a miss. Errors
+/// propagate, like the TS `await` throw.
+pub trait BotAssetResources {
+    fn open(&mut self, path: &str) -> Result<Option<BotOpenedResource>, String>;
+}
 
-    #[test]
-    fn duplicates_and_directories_dropped() {
-        let candidates = plan_asset_candidates(
-            &["bots/A.bot".to_string(), "bots/a.bot".to_string(), "bots/".to_string()],
-            &[],
-        );
-        assert_eq!(candidates.len(), 1);
-    }
+/// A mount kind (`ContentMount` subset used by the bot listing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BotMountKind {
+    Loose { root_path: String },
+    Archive { archive_path: String },
+}
 
-    #[test]
-    fn store_round_trips() {
-        let mut store = BotAssetFiles::new();
-        store.add("bots/talent.bot", b"data", None);
-        store.add_unread("bots/navigation/x.aas");
-        assert_eq!(store.read("bots/talent.bot"), Some(b"data".to_vec()));
-        assert_eq!(store.read("BOTS/TALENT.BOT"), Some(b"data".to_vec()));
-        assert_eq!(store.read("bots/navigation/x.aas"), None);
-        assert_eq!(store.list("bots", ".bot"), vec!["talent.bot"]);
-    }
+/// One mount (`ContentMount` subset: identity id + kind).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotMount {
+    pub id: String,
+    pub kind: BotMountKind,
+}
 
-    #[test]
-    fn provenance_is_stable_and_hex() {
-        let mut store = BotAssetFiles::new();
-        store.add("bots/a.bot", b"one", None);
-        let first = store.provenance().unwrap();
-        let second = store.provenance().unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 64);
-        store.add("bots/b.bot", b"two", None);
-        assert_ne!(store.provenance().unwrap(), first);
+/// A prefix-specific order (`PrefixMountOrder` in `contracts/content.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotPrefixOrder {
+    pub prefix: String,
+    pub mounts: Vec<String>,
+}
+
+/// Mount-plan view (`ResolvedMountPlan` subset: mounts + orders).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotMountPlan {
+    pub mounts: Vec<BotMount>,
+    pub default_order: Vec<String>,
+    pub prefix_orders: Vec<BotPrefixOrder>,
+}
+
+/// One archive entry (`CatalogArchive` entry subset: path only;
+/// ordinal/byteLength are unused by the bot listing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotCatalogArchiveEntry {
+    pub path: String,
+}
+
+/// An archive index (`CatalogArchive` subset: path + entries).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotCatalogArchive {
+    pub path: String,
+    pub entries: Vec<BotCatalogArchiveEntry>,
+}
+
+/// A catalog product (`CatalogProduct` subset: archives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotCatalogProduct {
+    pub archives: Vec<BotCatalogArchive>,
+}
+
+/// Installed-catalog view
+/// (`Pick<InstalledCatalog, "products" | "rootArchives">`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotInstalledCatalog {
+    pub root_archives: Vec<BotCatalogArchive>,
+    pub products: Vec<BotCatalogProduct>,
+}
+
+impl BotAssetFiles {
+    /// Paths recorded as unread (navigation) in listing order. Callers
+    /// open each via resources and pass the bytes to [`BotAssetFiles::legacy_provenance`]
+    /// keyed by `asset_key`, mirroring `prepareLegacyProvenance`.
+    pub fn unread_paths(&self) -> Vec<String> {
+        self.paths
+            .iter()
+            .filter(|path| self.unread.contains(&asset_key(path)))
+            .cloned()
+            .collect()
     }
+}
+
+/// Recursive loose listing (`loose` closure in `loadMountedBotAssetFiles`):
+/// `ENOENT` lists nothing, other failures propagate; each directory's
+/// entries are sorted by name before the depth-first walk.
+fn collect_loose_paths(root: &str, directory: &str, paths: &mut Vec<String>) -> Result<(), String> {
+    let location = Path::new(root).join(directory);
+    let entries = match std::fs::read_dir(&location) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut named: Vec<(String, std::fs::FileType)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        named.push((entry.file_name().to_string_lossy().into_owned(), file_type));
+    }
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, file_type) in named {
+        let path = format!("{directory}/{name}");
+        if file_type.is_dir() {
+            collect_loose_paths(root, &path, paths)?;
+        } else if file_type.is_file() {
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Enumerate source mounts in precedence order (`loadMountedBotAssetFiles`
+/// listing half): every payload path under `botfiles/`, `bots/`, `scripts/`
+/// from loose roots and catalog archives, in that directory order. The
+/// result is unfiltered; candidate filtering happens in
+/// [`load_bot_asset_files`].
+pub fn mounted_bot_paths(
+    plan: &BotMountPlan,
+    catalog: &BotInstalledCatalog,
+) -> Result<Vec<String>, String> {
+    let mut archives: HashMap<&str, &BotCatalogArchive> = HashMap::new();
+    for archive in &catalog.root_archives {
+        archives.insert(archive.path.as_str(), archive);
+    }
+    for product in &catalog.products {
+        for archive in &product.archives {
+            archives.insert(archive.path.as_str(), archive);
+        }
+    }
+    let mut paths = Vec::new();
+    for directory in ["botfiles", "bots", "scripts"] {
+        let needle = format!("{directory}/");
+        let order = plan
+            .prefix_orders
+            .iter()
+            .find(|entry| {
+                needle
+                    .to_ascii_lowercase()
+                    .starts_with(&entry.prefix.to_ascii_lowercase())
+            })
+            .map(|entry| entry.mounts.as_slice())
+            .unwrap_or(plan.default_order.as_slice());
+        for id in order {
+            let mount = plan
+                .mounts
+                .iter()
+                .find(|mount| &mount.id == id)
+                .ok_or_else(|| format!("Bot listing references missing mount {id}"))?;
+            match &mount.kind {
+                BotMountKind::Loose { root_path } => {
+                    collect_loose_paths(root_path, directory, &mut paths)?
+                }
+                BotMountKind::Archive { archive_path } => {
+                    let archive = archives.get(archive_path.as_str()).ok_or_else(|| {
+                        format!("Bot listing lacks mounted archive index {archive_path}")
+                    })?;
+                    for entry in &archive.entries {
+                        if asset_key(&entry.path).starts_with(&needle) {
+                            paths.push(entry.path.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// `loadBotAssetFiles` in `assets.ts`: plan candidates, open each loaded
+/// file through resources (misses skipped), record navigation files as
+/// unread. `orderedPaths` is the pre-sorted source listing.
+pub fn load_bot_asset_files<R: BotAssetResources>(
+    resources: &mut R,
+    ordered_paths: &[String],
+    extra_paths: &[String],
+) -> Result<BotAssetFiles, String> {
+    let mut files = BotAssetFiles::new();
+    for candidate in plan_asset_candidates(ordered_paths, extra_paths) {
+        match candidate {
+            AssetCandidate::Loaded { path } => {
+                if let Some(opened) = resources.open(&path)? {
+                    files.add(&path, &opened.bytes, None);
+                }
+            }
+            AssetCandidate::Unread { path } => files.add_unread(&path),
+        }
+    }
+    Ok(files)
+}
+
+/// `loadMountedBotAssetFiles` in `assets.ts`: enumerate source mounts in
+/// precedence order, then resolve every payload through those same mounts.
+/// `plan` is the [`BotMountPlan`] view of the mounts behind `resources`
+/// (the host builds it from the `MountPlan` it used to open, since the
+/// crate carries no `MountedContent` type).
+pub fn load_mounted_bot_asset_files<R: BotAssetResources>(
+    resources: &mut R,
+    plan: &BotMountPlan,
+    catalog: &BotInstalledCatalog,
+    extra_paths: &[String],
+) -> Result<BotAssetFiles, String> {
+    let paths = mounted_bot_paths(plan, catalog)?;
+    load_bot_asset_files(resources, &paths, extra_paths)
 }

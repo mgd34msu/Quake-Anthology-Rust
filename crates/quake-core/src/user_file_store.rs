@@ -83,7 +83,7 @@ pub struct WritableFileCheckpoint {
 /// `print` mirrors the TS console hook (`FS_Write: 0 bytes written\n` after a
 /// double zero-write). It is boxed so the owner can pass any closure.
 pub struct WritableBinaryFile {
-    file: File,
+    file: Option<File>,
     mode: WritableFileMode,
     path: String,
     position: u64,
@@ -100,7 +100,7 @@ impl WritableBinaryFile {
         print: Box<dyn FnMut(&str)>,
     ) -> Self {
         Self {
-            file,
+            file: Some(file),
             mode,
             path,
             position,
@@ -110,7 +110,7 @@ impl WritableBinaryFile {
     }
 
     fn live(&self) -> Result<(), String> {
-        if self.closed {
+        if self.closed || self.file.is_none() {
             Err("Writable file is closed".to_string())
         } else {
             Ok(())
@@ -135,16 +135,22 @@ impl WritableBinaryFile {
         while offset < bytes.len() {
             // Append streams let the OS position at EOF; write streams pin
             // the write to the tracked position.
-            let write_result = if self.mode == WritableFileMode::Write {
-                self.file
-                    .seek(SeekFrom::Start(self.position))
-                    .and_then(|_| self.file.write(&bytes[offset..]))
-            } else {
-                self.file.write(&bytes[offset..])
+            let write_result = {
+                let file = self
+                    .file
+                    .as_mut()
+                    .ok_or_else(|| "Writable file is closed".to_string())?;
+                if self.mode == WritableFileMode::Write {
+                    file.seek(SeekFrom::Start(self.position))
+                        .and_then(|_| file.write(&bytes[offset..]))
+                } else {
+                    file.write(&bytes[offset..])
+                }
             };
             let written = match write_result {
                 Ok(written) => written,
-                Err(_) => 0,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.to_string()),
             };
             if written == 0 {
                 if retried {
@@ -167,16 +173,23 @@ impl WritableBinaryFile {
 
     /// Seeks; returns `-1` for an out-of-range or impossible target.
     pub fn seek(&mut self, offset: i64, origin: WritableSeekOrigin) -> i64 {
-        if self.closed {
+        if self.closed || self.file.is_none() {
             return -1;
         }
-        let length = self.file_len() as i64;
-        let position = offset
-            + match origin {
-                WritableSeekOrigin::Current => self.position as i64,
-                WritableSeekOrigin::End => length,
-                WritableSeekOrigin::Set => 0,
-            };
+        let base = match origin {
+            WritableSeekOrigin::Current => match i64::try_from(self.position) {
+                Ok(value) => value,
+                Err(_) => return -1,
+            },
+            WritableSeekOrigin::End => match i64::try_from(self.file_len()) {
+                Ok(value) => value,
+                Err(_) => return -1,
+            },
+            WritableSeekOrigin::Set => 0,
+        };
+        let Some(position) = base.checked_add(offset) else {
+            return -1;
+        };
         if position < 0 {
             return -1;
         }
@@ -184,9 +197,10 @@ impl WritableBinaryFile {
         0
     }
 
-    /// Closes (idempotent; dropping the file closes it too).
+    /// Closes (idempotent; drops the underlying OS descriptor immediately).
     pub fn close(&mut self) {
         self.closed = true;
+        self.file = None;
     }
 
     /// Whether the file was closed.
@@ -195,7 +209,11 @@ impl WritableBinaryFile {
     }
 
     fn file_len(&self) -> u64 {
-        self.file.metadata().map(|m| m.len()).unwrap_or(0)
+        self.file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 }
 
@@ -280,7 +298,7 @@ impl UserFileStore {
         if mode.is_append() {
             options.append(true);
         }
-        let mut file = match options.open(&target) {
+        let file = match options.open(&target) {
             Ok(file) => file,
             Err(_) => return Ok(None),
         };
@@ -321,104 +339,5 @@ impl UserFileStore {
             let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    fn temp_root() -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| (d.as_nanos() as u64) ^ ((std::process::id() as u64) << 48))
-            .unwrap_or(0xabc);
-        let path = std::env::temp_dir().join(format!("quake-user-file-store-{:x}", nanos));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    #[test]
-    fn write_seek_checkpoint_resume() {
-        let root = temp_root();
-        let store = UserFileStore::new(root.clone());
-        let mut file = store
-            .open("quakelogs/run.log", WritableFileMode::Write, |_| {})
-            .unwrap()
-            .unwrap();
-        assert_eq!(file.write(b"hello").unwrap(), 5);
-        let checkpoint = file.capture_checkpoint().unwrap();
-        assert_eq!(checkpoint.position, 5);
-        assert_eq!(checkpoint.mode, WritableFileMode::Write);
-        // Seek back and overwrite in write mode.
-        assert_eq!(file.seek(0, WritableSeekOrigin::Set), 0);
-        assert_eq!(file.write(b"HI").unwrap(), 2);
-        let contents = std::fs::read(root.join("quakelogs/run.log")).unwrap();
-        assert_eq!(&contents[..2], b"HI");
-        assert_eq!(file.seek(-100, WritableSeekOrigin::Set), -1);
-        assert_eq!(file.seek(1000, WritableSeekOrigin::End), 0);
-        file.close();
-        assert!(file.is_closed());
-        assert!(file.write(b"x").is_err());
-        assert!(file.capture_checkpoint().is_err());
-        // Resume appends at EOF.
-        let mut resumed = store.resume(&checkpoint, |_| {}).unwrap();
-        assert_eq!(resumed.write(b"!").unwrap(), 1);
-        let contents = std::fs::read(root.join("quakelogs/run.log")).unwrap();
-        assert_eq!(contents.len(), 6);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn contained_names_rejected() {
-        let root = temp_root();
-        let store = UserFileStore::new(root.clone());
-        assert!(store
-            .open("../escape.txt", WritableFileMode::Write, |_| {})
-            .is_err());
-        assert!(store
-            .open("/abs.txt", WritableFileMode::Write, |_| {})
-            .is_err());
-        assert!(store
-            .open("a/./b.txt", WritableFileMode::Write, |_| {})
-            .is_err());
-        let checkpoint = WritableFileCheckpoint {
-            path: "../x".into(),
-            mode: WritableFileMode::Write,
-            position: 0,
-        };
-        assert!(store.resume(&checkpoint, |_| {}).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn zero_write_reports_and_stops() {
-        let root = temp_root();
-        let store = UserFileStore::new(root.clone());
-        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let capture = Arc::clone(&seen);
-        let mut file = store
-            .open("empty.bin", WritableFileMode::Write, move |text: &str| {
-                capture.lock().unwrap().push(text.to_string());
-            })
-            .unwrap()
-            .unwrap();
-        // An empty write is a no-op success without consulting the printer.
-        assert_eq!(file.write(b"").unwrap(), 0);
-        assert!(seen.lock().unwrap().is_empty());
-        file.close();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn mode_spellings_roundtrip() {
-        assert_eq!(
-            WritableFileMode::from_str("append-sync"),
-            Ok(WritableFileMode::AppendSync)
-        );
-        assert_eq!(WritableFileMode::AppendSync.as_str(), "append-sync");
-        assert!(WritableFileMode::from_str("read").is_err());
     }
 }

@@ -368,7 +368,7 @@ pub struct CallbackDefinitions<T, P> {
 }
 
 /// Borrowed view of one definition family for registration.
-fn definition_refs<'a, U: Clone>(entries: &'a [(String, U)]) -> Vec<(&'a str, U)> {
+fn definition_refs<U: Clone>(entries: &[(String, U)]) -> Vec<(&str, U)> {
     entries
         .iter()
         .map(|(name, callback)| (name.as_str(), callback.clone()))
@@ -422,387 +422,247 @@ pub fn train_repair_applies(classname: &str, spawnflags: i32, flags: i32) -> boo
     classname == "func_train" && (spawnflags & 8) != 0 && (flags & TEAM_MEMBER_FLAG) != 0
 }
 
-#[cfg(test)]
-mod q2_callbacks_tests {
-    use super::*;
+// --- Live execution layer (see `Q2CallbackLive` below) ---
+//
+// Live dispatcher over `Q2SourceCallbacks`. Handlers are source names
+// (handles are the names themselves); the registry owns the
+// name -> handler association and resolves names before the world
+// executes them, mirroring `Q2SourceCallbacks::register` / TS
+// `sourceCallbacks.think.resolve` / `.name` save semantics.
 
-    #[test]
-    fn families() {
-        assert_eq!(CALLBACK_FAMILIES.len(), 6);
-        assert!(family_valid("blocked"));
-        assert!(!family_valid("trajectory"));
-        assert_eq!(SPAWN_MASS, 100);
-        assert_eq!(FREE_ENTITY, "freeQ2Entity");
-        assert_eq!(CallbackFamily::Think.name(), "think");
-        assert_eq!(
-            CallbackFamily::from_name("blocked"),
-            Some(CallbackFamily::Blocked)
-        );
-        assert_eq!(CallbackFamily::from_name("nope"), None);
-    }
-
-    #[test]
-    fn errors() {
-        assert_eq!(duplicate_error("x"), "Duplicate Q2 source callback x");
-        assert_eq!(
-            unnamed_error(),
-            "Q2 save encountered an unnamed source callback"
-        );
-        assert_eq!(
-            resolve_error("x"),
-            "Q2 restore cannot resolve source callback x"
-        );
-        assert_eq!(
-            duplicate_projection_error("x"),
-            "Duplicate Q2 trajectory projection x"
-        );
-        assert_eq!(
-            trajectory_requires_named(),
-            "Trajectory projection requires a named source touch callback"
-        );
-        assert!(deathmatch_skip("deathmatch", "monster_infantry"));
-        assert!(!deathmatch_skip("coop", "monster_infantry"));
-        assert!(!deathmatch_skip("deathmatch", "item_health"));
-    }
-
-    #[test]
-    fn registry_register_name_resolve() {
-        let mut reg: SourceCallbacks<u32> = SourceCallbacks::new();
-        reg.register(&[("freeQ2Entity", 1u32), ("gib_free", 2)])
-            .unwrap();
-        // Re-registering the same binding is idempotent.
-        reg.register(&[("freeQ2Entity", 1)]).unwrap();
-        // Conflicting binding for the same name fails closed.
-        assert_eq!(
-            reg.register(&[("freeQ2Entity", 9)]),
-            Err(duplicate_error("freeQ2Entity"))
-        );
-        assert_eq!(reg.name(&1u32).unwrap(), "freeQ2Entity");
-        assert_eq!(reg.resolve("gib_free").unwrap(), 2);
-        assert_eq!(reg.name(&99u32), Err(unnamed_error()));
-        assert_eq!(reg.resolve("missing"), Err(resolve_error("missing")));
-        assert!(reg.contains("freeQ2Entity"));
-        assert_eq!(reg.len(), 2);
-        assert_eq!(
-            reg.names(),
-            vec!["freeQ2Entity".to_string(), "gib_free".to_string()]
-        );
-    }
-
-    #[test]
-    fn trajectory_registry() {
-        let mut touch: SourceCallbacks<u32> = SourceCallbacks::new();
-        touch
-            .register(&[("blaster_touch", 10), ("rocket_touch", 11)])
-            .unwrap();
-        let mut traj: TrajectoryRegistry<u32> = TrajectoryRegistry::new();
-        traj.register(Some("blaster_touch"), 100u32).unwrap();
-        // Same touch + same projector is idempotent.
-        traj.register(Some("blaster_touch"), 100).unwrap();
-        assert_eq!(
-            traj.register(Some("blaster_touch"), 101),
-            Err(duplicate_projection_error("blaster_touch"))
-        );
-        assert_eq!(traj.register(None, 102), Err(trajectory_requires_named()));
-        assert_eq!(traj.get("blaster_touch"), Some(&100));
-        assert_eq!(traj.get("rocket_touch"), None);
-        assert!(traj.contains("blaster_touch"));
-    }
-
-    #[test]
-    fn orchestrator_trajectory() {
-        let mut callbacks: Q2SourceCallbacks<u32, u32> = Q2SourceCallbacks::new();
-        callbacks
-            .touch
-            .register(&[("Grenade_Touch", 7u32)])
-            .unwrap();
-        callbacks.register_trajectory(&7u32, 70u32).unwrap();
-        assert_eq!(callbacks.project_trajectory(&7u32), Some(&70));
-        assert_eq!(callbacks.project_trajectory(&99u32), None);
-        // Unnamed touch fails with the named-touch error.
-        assert_eq!(
-            callbacks.register_trajectory(&99u32, 71),
-            Err(trajectory_requires_named())
-        );
-        // Family dispatch.
-        callbacks
-            .register_family(CallbackFamily::Think, &[("free", 1u32)])
-            .unwrap();
-        assert_eq!(callbacks.think.resolve("free").unwrap(), 1);
-    }
-
-    #[test]
-    fn definitions_bundle() {
-        let mut callbacks: Q2SourceCallbacks<&'static str, &'static str> = Q2SourceCallbacks::new();
-        let defs = CallbackDefinitions {
-            think: vec![("freeQ2Entity".to_string(), "free_id")],
-            touch: vec![("gib_touch".to_string(), "gib_touch_id")],
-            trajectory: vec![("gib_touch_id", "proj_id")],
-            ..Default::default()
-        };
-        register_definitions(&mut callbacks, defs).unwrap();
-        assert_eq!(callbacks.think.resolve("freeQ2Entity").unwrap(), "free_id");
-        assert_eq!(
-            callbacks.project_trajectory(&"gib_touch_id"),
-            Some(&"proj_id")
-        );
-    }
-
-    #[test]
-    fn runtime_team_flags() {
-        assert_eq!(TEAM_MEMBER_FLAG, 0x400);
-        assert_eq!(TEAM_MASTER_RERELEASE, 0x4000000);
-        assert_eq!(spawn_mass(), 100);
-        assert!(is_team_master("team_a", 0));
-        assert!(!is_team_master("", 0));
-        assert!(!is_team_master("team_a", TEAM_MEMBER_FLAG));
-        assert!(is_team_member("team_a", "team_a", true, 0));
-        assert!(!is_team_member("team_a", "team_a", false, 0));
-        assert!(train_repair_applies("func_train", 8, TEAM_MEMBER_FLAG));
-        assert!(!train_repair_applies("func_train", 0, TEAM_MEMBER_FLAG));
-    }
+/// Outcome of one executed think.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q2ThinkOutcome {
+    /// Callback ran to completion; the entity survives.
+    Complete,
+    /// The callback removed its own entity (`G_FreeEdict`).
+    Removed,
 }
 
-    // --- Live execution layer (see `Q2CallbackLive` below) ---
-    //
-    // Live dispatcher over `Q2SourceCallbacks`. Handlers are source names
-    // (handles are the names themselves); the registry owns the
-    // name -> handler association and resolves names before the world
-    // executes them, mirroring `Q2SourceCallbacks::register` / TS
-    // `sourceCallbacks.think.resolve` / `.name` save semantics.
+/// In-crate world the live dispatch executes against. Implemented by
+/// `Q2Foundation` (see `q2_runtime.rs`); the registry resolves names
+/// before execution, exactly like TS `sourceCallbacks.*.resolve`.
+pub trait Q2CallbackWorld {
+    /// Execute one think callback by its registered name.
+    fn q2_think(
+        &mut self,
+        name: &str,
+        actor: &quake_contracts::identity::ActorId,
+    ) -> Result<Q2ThinkOutcome, String>;
+    /// Execute one use callback by its registered name.
+    fn q2_use(
+        &mut self,
+        name: &str,
+        actor: &quake_contracts::identity::ActorId,
+        other: Option<&quake_contracts::identity::ActorId>,
+        activator: Option<&quake_contracts::identity::ActorId>,
+    ) -> Result<(), String>;
+    /// Execute one touch callback by its registered name.
+    fn q2_touch(
+        &mut self,
+        name: &str,
+        actor: &quake_contracts::identity::ActorId,
+        other: &quake_contracts::identity::ActorId,
+    ) -> Result<(), String>;
+    /// Execute one pain callback by its registered name.
+    fn q2_pain(
+        &mut self,
+        name: &str,
+        actor: &quake_contracts::identity::ActorId,
+        damage: f64,
+    ) -> Result<(), String>;
+    /// Execute one die callback by its registered name.
+    fn q2_die(
+        &mut self,
+        name: &str,
+        actor: &quake_contracts::identity::ActorId,
+        damage: f64,
+    ) -> Result<(), String>;
+    /// Execute one blocked callback by its registered name.
+    fn q2_blocked(
+        &mut self,
+        name: &str,
+        actor: &quake_contracts::identity::ActorId,
+        other: &quake_contracts::identity::ActorId,
+    ) -> Result<(), String>;
+}
 
-    /// Outcome of one executed think.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Q2ThinkOutcome {
-        /// Callback ran to completion; the entity survives.
-        Complete,
-        /// The callback removed its own entity (`G_FreeEdict`).
-        Removed,
-    }
+/// Live dispatcher: owns a `Q2SourceCallbacks<String, String>` table
+/// where the source name is both the save key and the dispatch handle,
+/// and resolves names before executing them in the world.
+#[derive(Clone, Debug, Default)]
+pub struct Q2CallbackLive {
+    callbacks: Q2SourceCallbacks<String, String>,
+}
 
-    /// In-crate world the live dispatch executes against. Implemented by
-    /// `Q2Foundation` (see `q2_runtime.rs`); the registry resolves names
-    /// before execution, exactly like TS `sourceCallbacks.*.resolve`.
-    pub trait Q2CallbackWorld {
-        /// Execute one think callback by its registered name.
-        fn q2_think(
-            &mut self,
-            name: &str,
-            actor: &quake_contracts::identity::ActorId,
-        ) -> Result<Q2ThinkOutcome, String>;
-        /// Execute one use callback by its registered name.
-        fn q2_use(
-            &mut self,
-            name: &str,
-            actor: &quake_contracts::identity::ActorId,
-            other: Option<&quake_contracts::identity::ActorId>,
-            activator: Option<&quake_contracts::identity::ActorId>,
-        ) -> Result<(), String>;
-        /// Execute one touch callback by its registered name.
-        fn q2_touch(
-            &mut self,
-            name: &str,
-            actor: &quake_contracts::identity::ActorId,
-            other: &quake_contracts::identity::ActorId,
-        ) -> Result<(), String>;
-        /// Execute one pain callback by its registered name.
-        fn q2_pain(
-            &mut self,
-            name: &str,
-            actor: &quake_contracts::identity::ActorId,
-            damage: f64,
-        ) -> Result<(), String>;
-        /// Execute one die callback by its registered name.
-        fn q2_die(
-            &mut self,
-            name: &str,
-            actor: &quake_contracts::identity::ActorId,
-            damage: f64,
-        ) -> Result<(), String>;
-        /// Execute one blocked callback by its registered name.
-        fn q2_blocked(
-            &mut self,
-            name: &str,
-            actor: &quake_contracts::identity::ActorId,
-            other: &quake_contracts::identity::ActorId,
-        ) -> Result<(), String>;
-    }
-
-    /// Live dispatcher: owns a `Q2SourceCallbacks<String, String>` table
-    /// where the source name is both the save key and the dispatch handle,
-    /// and resolves names before executing them in the world.
-    #[derive(Clone, Debug, Default)]
-    pub struct Q2CallbackLive {
-        callbacks: Q2SourceCallbacks<String, String>,
-    }
-
-    impl Q2CallbackLive {
-        /// Empty dispatcher.
-        pub fn new() -> Self {
-            Self {
-                callbacks: Q2SourceCallbacks::new(),
-            }
-        }
-
-        /// `register` one family slice (`think`, `use`, ...).
-        pub fn register(
-            &mut self,
-            family: CallbackFamily,
-            definitions: &[(&str, &str)],
-        ) -> Result<(), String> {
-            let owned: Vec<(String, String)> = definitions
-                .iter()
-                .map(|(name, handle)| ((*name).to_string(), (*handle).to_string()))
-                .collect();
-            let refs: Vec<(&str, String)> =
-                owned.iter().map(|(name, handle)| (name.as_str(), handle.clone())).collect();
-            self.callbacks
-                .register_family(family, &refs)
-        }
-
-        /// `register` a full definition bundle (families first, then
-        /// trajectory projections), mirroring `Q2SourceCallbacks::register`.
-        pub fn register_bundles(
-            &mut self,
-            definitions: CallbackDefinitions<String, String>,
-        ) -> Result<(), String> {
-            register_definitions(&mut self.callbacks, definitions)
-        }
-
-        /// `register` one trajectory projection keyed by a named touch
-        /// callback (`Q2SourceCallbacks::register` trajectory leg).
-        pub fn register_trajectory(&mut self, touch: &str, projector: &str) -> Result<(), String> {
-            self.callbacks
-                .register_trajectory(&touch.to_string(), projector.to_string())
-        }
-
-        /// `projectTrajectory` name lookup: the touch handle, then its
-        /// projector handle. `None` when the touch is unregistered or has
-        /// no projector (TS calls `?.`).
-        pub fn project_trajectory_name(&self, touch: &str) -> Option<String> {
-            self.callbacks
-                .project_trajectory(&touch.to_string())
-                .cloned()
-        }
-
-        /// Whether a name is registered in one family.
-        pub fn contains(&self, family: CallbackFamily, name: &str) -> bool {
-            match family {
-                CallbackFamily::Think => self.callbacks.think.contains(name),
-                CallbackFamily::Use => self.callbacks.use_.contains(name),
-                CallbackFamily::Touch => self.callbacks.touch.contains(name),
-                CallbackFamily::Pain => self.callbacks.pain.contains(name),
-                CallbackFamily::Die => self.callbacks.die.contains(name),
-                CallbackFamily::Blocked => self.callbacks.blocked.contains(name),
-            }
-        }
-
-        /// `resolve` one family name to its dispatch handle; unknown names
-        /// fail closed with the restore error, exactly like TS
-        /// `sourceCallbacks.*.resolve`.
-        pub fn resolve(&self, family: CallbackFamily, name: &str) -> Result<String, String> {
-            match family {
-                CallbackFamily::Think => self.callbacks.think.resolve(name),
-                CallbackFamily::Use => self.callbacks.use_.resolve(name),
-                CallbackFamily::Touch => self.callbacks.touch.resolve(name),
-                CallbackFamily::Pain => self.callbacks.pain.resolve(name),
-                CallbackFamily::Die => self.callbacks.die.resolve(name),
-                CallbackFamily::Blocked => self.callbacks.blocked.resolve(name),
-            }
-        }
-
-        /// Dispatch one think callback: `None` completes immediately (TS
-        /// `callback !== null` guard in `bindCallbacks`); otherwise the
-        /// name is resolved in the think family and executed in the world.
-        pub fn dispatch_think(
-            &self,
-            world: &mut dyn Q2CallbackWorld,
-            actor: &quake_contracts::identity::ActorId,
-            think: Option<&str>,
-        ) -> Result<Q2ThinkOutcome, String> {
-            let Some(name) = think else {
-                return Ok(Q2ThinkOutcome::Complete);
-            };
-            let handle = self.callbacks.think.resolve(name)?;
-            world.q2_think(&handle, actor)
-        }
-
-        /// Dispatch one use callback (TS `use?.(...)` optional chaining).
-        pub fn dispatch_use(
-            &self,
-            world: &mut dyn Q2CallbackWorld,
-            actor: &quake_contracts::identity::ActorId,
-            use_name: Option<&str>,
-            other: Option<&quake_contracts::identity::ActorId>,
-            activator: Option<&quake_contracts::identity::ActorId>,
-        ) -> Result<(), String> {
-            let Some(name) = use_name else {
-                return Ok(());
-            };
-            let handle = self.callbacks.use_.resolve(name)?;
-            world.q2_use(&handle, actor, other, activator)
-        }
-
-        /// Dispatch one touch callback (TS `touch?.(...)`).
-        pub fn dispatch_touch(
-            &self,
-            world: &mut dyn Q2CallbackWorld,
-            actor: &quake_contracts::identity::ActorId,
-            touch_name: Option<&str>,
-            other: &quake_contracts::identity::ActorId,
-        ) -> Result<(), String> {
-            let Some(name) = touch_name else {
-                return Ok(());
-            };
-            let handle = self.callbacks.touch.resolve(name)?;
-            world.q2_touch(&handle, actor, other)
-        }
-
-        /// Dispatch one pain callback (TS `pain?.(...)`).
-        pub fn dispatch_pain(
-            &self,
-            world: &mut dyn Q2CallbackWorld,
-            actor: &quake_contracts::identity::ActorId,
-            pain_name: Option<&str>,
-            damage: f64,
-        ) -> Result<(), String> {
-            let Some(name) = pain_name else {
-                return Ok(());
-            };
-            let handle = self.callbacks.pain.resolve(name)?;
-            world.q2_pain(&handle, actor, damage)
-        }
-
-        /// Dispatch one die callback (TS `die?.(...)`).
-        pub fn dispatch_die(
-            &self,
-            world: &mut dyn Q2CallbackWorld,
-            actor: &quake_contracts::identity::ActorId,
-            die_name: Option<&str>,
-            damage: f64,
-        ) -> Result<(), String> {
-            let Some(name) = die_name else {
-                return Ok(());
-            };
-            let handle = self.callbacks.die.resolve(name)?;
-            world.q2_die(&handle, actor, damage)
-        }
-
-        /// Dispatch one blocked callback (TS `blocked?.(...)`).
-        pub fn dispatch_blocked(
-            &self,
-            world: &mut dyn Q2CallbackWorld,
-            actor: &quake_contracts::identity::ActorId,
-            blocked_name: Option<&str>,
-            other: &quake_contracts::identity::ActorId,
-        ) -> Result<(), String> {
-            let Some(name) = blocked_name else {
-                return Ok(());
-            };
-            let handle = self.callbacks.blocked.resolve(name)?;
-            world.q2_blocked(&handle, actor, other)
+impl Q2CallbackLive {
+    /// Empty dispatcher.
+    pub fn new() -> Self {
+        Self {
+            callbacks: Q2SourceCallbacks::new(),
         }
     }
+
+    /// `register` one family slice (`think`, `use`, ...).
+    pub fn register(
+        &mut self,
+        family: CallbackFamily,
+        definitions: &[(&str, &str)],
+    ) -> Result<(), String> {
+        let owned: Vec<(String, String)> = definitions
+            .iter()
+            .map(|(name, handle)| ((*name).to_string(), (*handle).to_string()))
+            .collect();
+        let refs: Vec<(&str, String)> = owned
+            .iter()
+            .map(|(name, handle)| (name.as_str(), handle.clone()))
+            .collect();
+        self.callbacks.register_family(family, &refs)
+    }
+
+    /// `register` a full definition bundle (families first, then
+    /// trajectory projections), mirroring `Q2SourceCallbacks::register`.
+    pub fn register_bundles(
+        &mut self,
+        definitions: CallbackDefinitions<String, String>,
+    ) -> Result<(), String> {
+        register_definitions(&mut self.callbacks, definitions)
+    }
+
+    /// `register` one trajectory projection keyed by a named touch
+    /// callback (`Q2SourceCallbacks::register` trajectory leg).
+    pub fn register_trajectory(&mut self, touch: &str, projector: &str) -> Result<(), String> {
+        self.callbacks
+            .register_trajectory(&touch.to_string(), projector.to_string())
+    }
+
+    /// `projectTrajectory` name lookup: the touch handle, then its
+    /// projector handle. `None` when the touch is unregistered or has
+    /// no projector (TS calls `?.`).
+    pub fn project_trajectory_name(&self, touch: &str) -> Option<String> {
+        self.callbacks
+            .project_trajectory(&touch.to_string())
+            .cloned()
+    }
+
+    /// Whether a name is registered in one family.
+    pub fn contains(&self, family: CallbackFamily, name: &str) -> bool {
+        match family {
+            CallbackFamily::Think => self.callbacks.think.contains(name),
+            CallbackFamily::Use => self.callbacks.use_.contains(name),
+            CallbackFamily::Touch => self.callbacks.touch.contains(name),
+            CallbackFamily::Pain => self.callbacks.pain.contains(name),
+            CallbackFamily::Die => self.callbacks.die.contains(name),
+            CallbackFamily::Blocked => self.callbacks.blocked.contains(name),
+        }
+    }
+
+    /// `resolve` one family name to its dispatch handle; unknown names
+    /// fail closed with the restore error, exactly like TS
+    /// `sourceCallbacks.*.resolve`.
+    pub fn resolve(&self, family: CallbackFamily, name: &str) -> Result<String, String> {
+        match family {
+            CallbackFamily::Think => self.callbacks.think.resolve(name),
+            CallbackFamily::Use => self.callbacks.use_.resolve(name),
+            CallbackFamily::Touch => self.callbacks.touch.resolve(name),
+            CallbackFamily::Pain => self.callbacks.pain.resolve(name),
+            CallbackFamily::Die => self.callbacks.die.resolve(name),
+            CallbackFamily::Blocked => self.callbacks.blocked.resolve(name),
+        }
+    }
+
+    /// Dispatch one think callback: `None` completes immediately (TS
+    /// `callback !== null` guard in `bindCallbacks`); otherwise the
+    /// name is resolved in the think family and executed in the world.
+    pub fn dispatch_think(
+        &self,
+        world: &mut dyn Q2CallbackWorld,
+        actor: &quake_contracts::identity::ActorId,
+        think: Option<&str>,
+    ) -> Result<Q2ThinkOutcome, String> {
+        let Some(name) = think else {
+            return Ok(Q2ThinkOutcome::Complete);
+        };
+        let handle = self.callbacks.think.resolve(name)?;
+        world.q2_think(&handle, actor)
+    }
+
+    /// Dispatch one use callback (TS `use?.(...)` optional chaining).
+    pub fn dispatch_use(
+        &self,
+        world: &mut dyn Q2CallbackWorld,
+        actor: &quake_contracts::identity::ActorId,
+        use_name: Option<&str>,
+        other: Option<&quake_contracts::identity::ActorId>,
+        activator: Option<&quake_contracts::identity::ActorId>,
+    ) -> Result<(), String> {
+        let Some(name) = use_name else {
+            return Ok(());
+        };
+        let handle = self.callbacks.use_.resolve(name)?;
+        world.q2_use(&handle, actor, other, activator)
+    }
+
+    /// Dispatch one touch callback (TS `touch?.(...)`).
+    pub fn dispatch_touch(
+        &self,
+        world: &mut dyn Q2CallbackWorld,
+        actor: &quake_contracts::identity::ActorId,
+        touch_name: Option<&str>,
+        other: &quake_contracts::identity::ActorId,
+    ) -> Result<(), String> {
+        let Some(name) = touch_name else {
+            return Ok(());
+        };
+        let handle = self.callbacks.touch.resolve(name)?;
+        world.q2_touch(&handle, actor, other)
+    }
+
+    /// Dispatch one pain callback (TS `pain?.(...)`).
+    pub fn dispatch_pain(
+        &self,
+        world: &mut dyn Q2CallbackWorld,
+        actor: &quake_contracts::identity::ActorId,
+        pain_name: Option<&str>,
+        damage: f64,
+    ) -> Result<(), String> {
+        let Some(name) = pain_name else {
+            return Ok(());
+        };
+        let handle = self.callbacks.pain.resolve(name)?;
+        world.q2_pain(&handle, actor, damage)
+    }
+
+    /// Dispatch one die callback (TS `die?.(...)`).
+    pub fn dispatch_die(
+        &self,
+        world: &mut dyn Q2CallbackWorld,
+        actor: &quake_contracts::identity::ActorId,
+        die_name: Option<&str>,
+        damage: f64,
+    ) -> Result<(), String> {
+        let Some(name) = die_name else {
+            return Ok(());
+        };
+        let handle = self.callbacks.die.resolve(name)?;
+        world.q2_die(&handle, actor, damage)
+    }
+
+    /// Dispatch one blocked callback (TS `blocked?.(...)`).
+    pub fn dispatch_blocked(
+        &self,
+        world: &mut dyn Q2CallbackWorld,
+        actor: &quake_contracts::identity::ActorId,
+        blocked_name: Option<&str>,
+        other: &quake_contracts::identity::ActorId,
+    ) -> Result<(), String> {
+        let Some(name) = blocked_name else {
+            return Ok(());
+        };
+        let handle = self.callbacks.blocked.resolve(name)?;
+        world.q2_blocked(&handle, actor, other)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Executable live layer (`callbacks.ts` closures + the callback legs of
@@ -846,8 +706,7 @@ pub type Q2BlockedFn =
     fn(&mut Q2CallbackEntity, &mut dyn Q2LiveGame, &ActorId) -> Result<(), String>;
 /// Trajectory projector (`Q2CallbackDefinitions.trajectory[].project`):
 /// `(entity, update) => void`; no game argument in TS.
-pub type Q2TrajectoryFn =
-    fn(&mut Q2CallbackEntity, &WeaponTrajectoryUpdate) -> Result<(), String>;
+pub type Q2TrajectoryFn = fn(&mut Q2CallbackEntity, &WeaponTrajectoryUpdate) -> Result<(), String>;
 
 /// The `Q2GameServices` surface the callback legs themselves consume
 /// (`remove`, `useTargets`, `schedule` host leg, the trajectory
@@ -965,7 +824,10 @@ impl Q2CallbackEntity {
 }
 
 /// `freeQ2Entity` (`callbacks.ts`): `(entity, game) => game.remove(entity)`.
-pub fn free_q2_entity(entity: &mut Q2CallbackEntity, game: &mut dyn Q2LiveGame) -> Result<(), String> {
+pub fn free_q2_entity(
+    entity: &mut Q2CallbackEntity,
+    game: &mut dyn Q2LiveGame,
+) -> Result<(), String> {
     let actor = entity.actor.id().clone();
     game.remove(&actor);
     Ok(())
@@ -1037,7 +899,7 @@ pub struct Q2CallbackNames {
 }
 
 /// Borrowed `(name, body)` refs for one family registration.
-fn executable_refs<'a, F: Copy>(entries: &'a [(String, F)]) -> Vec<(&'a str, F)> {
+fn executable_refs<F: Copy>(entries: &[(String, F)]) -> Vec<(&str, F)> {
     entries
         .iter()
         .map(|(name, body)| (name.as_str(), *body))

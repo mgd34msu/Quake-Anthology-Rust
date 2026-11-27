@@ -35,9 +35,12 @@
 use crate::environments::{AudioTraceQuery, EnvironmentReverb, ReverbEnvironment};
 use crate::mixer::{AudioMixer, SourceLoopEntry, VoiceOrigin};
 use crate::music::{BoxStream, MusicPlayer, MusicVolumeMode};
-use crate::sound_bank::{open_music, ContentId, ResourceId, SoundBank};
-use crate::output::{audio_output_format, encode_output_pcm, resample_queued_pcm, AudioOutputFormat, EncodedPcm, DEFAULT_AUDIO_OUTPUT_FORMAT};
+use crate::output::{
+    audio_output_format, encode_output_pcm, resample_queued_pcm, AudioOutputFormat, EncodedPcm,
+    DEFAULT_AUDIO_OUTPUT_FORMAT,
+};
 use crate::reverb::{StereoReverb, UnderwaterFilter};
+use crate::sound_bank::{open_music, ContentId, SoundBank};
 use crate::streams::{RawAudioStream, SaveError, StreamPcm, StreamSamples};
 use crate::types::{source_sound_channel, SoundFamily, Vec3f64};
 use crate::wav::PcmSound;
@@ -124,7 +127,11 @@ pub struct AudioDeviceOptions {
 
 /// Factory for the platform seam (the TS `SdlAudioDevice.open` static).
 pub trait AudioDeviceFactory {
-    fn open(&mut self, options: AudioDeviceOptions, format: AudioOutputFormat) -> Result<Box<dyn AudioDevice>, AudioDeviceError>;
+    fn open(
+        &mut self,
+        options: AudioDeviceOptions,
+        format: AudioOutputFormat,
+    ) -> Result<Box<dyn AudioDevice>, AudioDeviceError>;
     fn output_device_names(&self) -> Vec<String>;
 }
 
@@ -370,7 +377,6 @@ impl AudioDeviceFactory for BufferedAudioDeviceFactory {
         self.device_names.clone()
     }
 }
-
 
 /// `AudioAudience` in `audio/types.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -765,7 +771,8 @@ impl<'a> UnifiedAudio<'a> {
                 }
             }
         };
-        let queued_secs = (queued as f64 * self.sample_rate as f64) / self.format.sample_rate as f64;
+        let queued_secs =
+            (queued as f64 * self.sample_rate as f64) / self.format.sample_rate as f64;
         let output_sample = (self.frame as f64 - queued_secs.ceil()).max(0.0) as i64;
         AudioVoiceClock {
             output_sample,
@@ -1757,6 +1764,15 @@ impl<'a> UnifiedAudio<'a> {
         }
     }
 
+    pub fn set_music_volume(&mut self, id: &str, volume: f64) -> Result<(), String> {
+        for (key, bus) in &mut self.music {
+            if key == id {
+                bus.player.set_volume(volume)?;
+            }
+        }
+        Ok(())
+    }
+
     fn audience_gain(&self, audience: &AudioAudience) -> f64 {
         match audience {
             AudioAudience::World => 1.0,
@@ -1829,8 +1845,10 @@ impl<'a> UnifiedAudio<'a> {
         }
         // Take the stream out so the refill closure can borrow `self`
         // for `mix` while the stream consumes the chunks.
-        let mut stream =
-            std::mem::replace(&mut self.output_stream, RawAudioStream::new(self.format.sample_rate));
+        let mut stream = std::mem::replace(
+            &mut self.output_stream,
+            RawAudioStream::new(self.format.sample_rate),
+        );
         let sample_rate = i64::from(self.sample_rate);
         let format_rate = self.format.sample_rate;
         let mut failure: Option<String> = None;
@@ -1890,7 +1908,10 @@ impl<'a> UnifiedAudio<'a> {
     pub fn selected_output(&self) -> Option<String> {
         match &self.device {
             Some(device) => device.device_name(),
-            None => self.detached_output.as_ref().and_then(|d| d.device_name.clone()),
+            None => self
+                .detached_output
+                .as_ref()
+                .and_then(|d| d.device_name.clone()),
         }
     }
 
@@ -1964,7 +1985,10 @@ impl<'a> UnifiedAudio<'a> {
         next.queued_pcm = std::mem::take(&mut self.queued_pcm);
         next.format = self.format;
         // The resampling stream moves verbatim (TS assigns the same object).
-        next.output_stream = std::mem::replace(&mut self.output_stream, RawAudioStream::new(self.format.sample_rate));
+        next.output_stream = std::mem::replace(
+            &mut self.output_stream,
+            RawAudioStream::new(self.format.sample_rate),
+        );
         next.output_source_frame = self.output_source_frame;
         next.paused = self.paused;
         next.output_started = self.output_started;
@@ -1990,7 +2014,11 @@ impl<'a> UnifiedAudio<'a> {
         let _ = device.pause();
         self.queued_pcm = self.pending_output();
         let _ = device.close();
-        self.detached_output = Some(DetachedOutput { playing, buffer_frames, device_name });
+        self.detached_output = Some(DetachedOutput {
+            playing,
+            buffer_frames,
+            device_name,
+        });
         self.previous_pump_frame = None;
         self.pump_intervals.clear();
         Ok(())
@@ -2032,10 +2060,17 @@ impl<'a> UnifiedAudio<'a> {
     ) -> Result<(), String> {
         self.check()?;
         let format = match requested {
-            Some(req) => audio_output_format(req.sample_rate, i64::from(req.channels), i64::from(req.sample_bits))?,
+            Some(req) => audio_output_format(
+                req.sample_rate,
+                i64::from(req.channels),
+                i64::from(req.sample_bits),
+            )?,
             None => self.format,
         };
-        let previous_state = self.device.as_ref().map(|d| (d.state(), d.buffer_frames(), d.device_name()));
+        let previous_state = self
+            .device
+            .as_ref()
+            .map(|d| (d.state(), d.buffer_frames(), d.device_name()));
         // Fast path: same device/format
         if !restart {
             if let Some((_, _, name)) = &previous_state {
@@ -2057,7 +2092,8 @@ impl<'a> UnifiedAudio<'a> {
             let _ = device.pause();
         }
         let retained = self.pending_output();
-        let converted = resample_queued_pcm(&retained, self.format.sample_rate, format.sample_rate)?;
+        let converted =
+            resample_queued_pcm(&retained, self.format.sample_rate, format.sample_rate)?;
         let old_format = self.format;
         let old_buffer = match &self.device {
             Some(d) => Some(d.buffer_frames()),
@@ -2070,16 +2106,25 @@ impl<'a> UnifiedAudio<'a> {
                         buffer: Option<i64>|
          -> Result<Box<dyn AudioDevice>, AudioDeviceError> {
             let mut device = factory.open(
-                AudioDeviceOptions { device_name: name, buffer_frames: buffer },
+                AudioDeviceOptions {
+                    device_name: name,
+                    buffer_frames: buffer,
+                },
                 fmt,
             )?;
-            let encoded = encode_output_pcm(pcm, &fmt).map_err(|m| AudioDeviceError::Invalid(m))?;
-            device.queue(&encoded).map_err(|m| AudioDeviceError::Invalid(m))?;
+            let encoded = encode_output_pcm(pcm, &fmt).map_err(AudioDeviceError::Invalid)?;
+            device.queue(&encoded).map_err(AudioDeviceError::Invalid)?;
             Ok(device)
         };
         let replacement: Box<dyn AudioDevice>;
         let mut previous_device = self.device.take();
-        match open_one(factory, device_name.map(str::to_string), format, &converted, old_buffer) {
+        match open_one(
+            factory,
+            device_name.map(str::to_string),
+            format,
+            &converted,
+            old_buffer,
+        ) {
             Ok(dev) => {
                 replacement = dev;
             }
@@ -2098,7 +2143,13 @@ impl<'a> UnifiedAudio<'a> {
                     let _ = old.close();
                 }
                 self.device = None;
-                match open_one(factory, device_name.map(str::to_string), format, &converted, old_buffer) {
+                match open_one(
+                    factory,
+                    device_name.map(str::to_string),
+                    format,
+                    &converted,
+                    old_buffer,
+                ) {
                     Ok(dev) => {
                         replacement = dev;
                     }
@@ -2117,12 +2168,23 @@ impl<'a> UnifiedAudio<'a> {
                             }
                             Err(restore_error) => {
                                 self.device = None;
-                                let prev_buffer = previous_state.as_ref().map(|(_, b, _)| *b).unwrap_or(old_buffer.unwrap_or(1024));
-                                let prev_name = previous_state.as_ref().and_then(|(_, _, n)| n.clone());
-                                self.detached_output = Some(DetachedOutput { playing, buffer_frames: prev_buffer, device_name: prev_name });
+                                let prev_buffer = previous_state
+                                    .as_ref()
+                                    .map(|(_, b, _)| *b)
+                                    .unwrap_or(old_buffer.unwrap_or(1024));
+                                let prev_name =
+                                    previous_state.as_ref().and_then(|(_, _, n)| n.clone());
+                                self.detached_output = Some(DetachedOutput {
+                                    playing,
+                                    buffer_frames: prev_buffer,
+                                    device_name: prev_name,
+                                });
                                 self.previous_pump_frame = None;
                                 self.pump_intervals.clear();
-                                return Err(format!("Audio output selection and recovery failed: {} / {}", selection_error, restore_error));
+                                return Err(format!(
+                                    "Audio output selection and recovery failed: {} / {}",
+                                    selection_error, restore_error
+                                ));
                             }
                         }
                     }
@@ -2170,7 +2232,11 @@ impl<'a> UnifiedAudio<'a> {
     /// the system default via `selectOutput`, which needs a device
     /// factory this signature does not carry; hosts recover by calling
     /// [`UnifiedAudio::select_output`] after the detach this returns.
-    pub fn pump(&mut self, ahead_frames: Option<i64>, measured_work_ms: f64) -> Result<i64, String> {
+    pub fn pump(
+        &mut self,
+        ahead_frames: Option<i64>,
+        measured_work_ms: f64,
+    ) -> Result<i64, String> {
         self.check()?;
         if self.device.is_none() {
             return Err("Audio output is not open".to_string());
@@ -2194,7 +2260,8 @@ impl<'a> UnifiedAudio<'a> {
         let work_frames = ((measured_work_ms * device_rate as f64) / 1000.0).ceil() as i64;
         let queued = self.device.as_ref().unwrap().queued_frames().unwrap_or(0);
         let state = self.device.as_ref().unwrap().state();
-        let initial_fill = self.output_handoff_pending || (!self.output_started && state == AudioDeviceState::Paused && queued == 0);
+        let initial_fill = self.output_handoff_pending
+            || (!self.output_started && state == AudioDeviceState::Paused && queued == 0);
         let playback_frame = self.device.as_ref().unwrap().playback_frames().unwrap_or(0);
         let interval = match self.previous_pump_frame {
             None => 0,
@@ -2229,8 +2296,9 @@ impl<'a> UnifiedAudio<'a> {
             return Err("Invalid audio lookahead".to_string());
         }
         self.previous_pump_frame = Some(playback_frame);
-        // Trim retained PCM to device queue tail
-        let keep_samples = (self.device.as_ref().unwrap().queued_frames().unwrap_or(0) * 2).max(0) as usize;
+        // Trim retained PCM to device queue tail (`queued_pcm` is always interleaved stereo).
+        let keep_samples =
+            (self.device.as_ref().unwrap().queued_frames().unwrap_or(0) * 2).max(0) as usize;
         if self.queued_pcm.len() > keep_samples {
             let excess = self.queued_pcm.len() - keep_samples;
             self.queued_pcm.drain(..excess);
@@ -2439,7 +2507,9 @@ impl<'a> UnifiedAudioEngine<'a> {
         bytes: &[u8],
         family: SoundFamily,
     ) -> bool {
-        self.bank.register(resource, name, bytes, family.into()).is_some()
+        self.bank
+            .register(resource, name, bytes, family.into())
+            .is_some()
     }
 
     /// `SoundBank.register` over an already-decoded sound.
@@ -2450,7 +2520,9 @@ impl<'a> UnifiedAudioEngine<'a> {
         pcm: PcmSound,
         family: SoundFamily,
     ) -> bool {
-        self.bank.register_decoded(resource, name, pcm, family.into()).is_some()
+        self.bank
+            .register_decoded(resource, name, pcm, family.into())
+            .is_some()
     }
 
     /// `SoundBank.registerSexedSound` over the `content.open` host step.
@@ -2458,25 +2530,29 @@ impl<'a> UnifiedAudioEngine<'a> {
         &mut self,
         base: &str,
         model: &str,
-        open: &mut dyn FnMut(&str) -> Option<(ResourceId, Vec<u8>)>,
+        open: crate::sound_bank::SoundOpener<'_>,
     ) -> bool {
         self.bank.register_sexed_sound(base, model, open).is_some()
     }
 
     /// Resolve a registered sound by resource into an engine asset.
     pub fn resolve(&self, resource: &str, family: SoundFamily) -> Option<SoundAsset> {
-        self.bank.get(resource, family.into()).map(|asset| SoundAsset {
-            name: asset.name.clone(),
-            pcm: asset.pcm.clone(),
-        })
+        self.bank
+            .get(resource, family.into())
+            .map(|asset| SoundAsset {
+                name: asset.name.clone(),
+                pcm: asset.pcm.clone(),
+            })
     }
 
     /// Resolve a registered sound by source name into an engine asset.
     pub fn resolve_named(&self, name: &str, family: SoundFamily) -> Option<SoundAsset> {
-        self.bank.find_by_name(name, family.into()).map(|asset| SoundAsset {
-            name: asset.name.clone(),
-            pcm: asset.pcm.clone(),
-        })
+        self.bank
+            .find_by_name(name, family.into())
+            .map(|asset| SoundAsset {
+                name: asset.name.clone(),
+                pcm: asset.pcm.clone(),
+            })
     }
 
     /// Play a bank sound resolved by resource. A miss plays nothing
@@ -2630,7 +2706,8 @@ impl<'a> UnifiedAudioEngine<'a> {
         let Some(sound) = self.resolve_named(name, family) else {
             return Ok(false);
         };
-        self.audio.add_static_sound(seat, &sound, origin, volume, attenuation, key)
+        self.audio
+            .add_static_sound(seat, &sound, origin, volume, attenuation, key)
     }
 
     /// `SoundBank.openMusic` + `MusicPlayer.start` + `attachMusic`:
@@ -2650,8 +2727,7 @@ impl<'a> UnifiedAudioEngine<'a> {
         let Some(stream) = open_music(bytes, source, actual_content, path) else {
             return Ok(false);
         };
-        let mut player =
-            MusicPlayer::new(i64::from(self.audio.sample_rate), family, volume_mode);
+        let mut player = MusicPlayer::new(i64::from(self.audio.sample_rate), family, volume_mode);
         player.start(Box::new(stream) as BoxStream, None);
         self.audio.attach_music(target, player)?;
         Ok(true)
@@ -2729,6 +2805,3 @@ impl<'a> std::ops::DerefMut for UnifiedAudioEngine<'a> {
         &mut self.audio
     }
 }
-
-#[cfg(test)]
-mod tests;

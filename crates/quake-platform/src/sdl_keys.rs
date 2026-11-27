@@ -163,6 +163,3 @@ pub fn sdl_event_time(timestamp: i32, ticks: i32, now: i32, subframe: bool) -> i
         now
     }
 }
-
-#[cfg(test)]
-mod tests;

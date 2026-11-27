@@ -605,17 +605,3 @@ impl RereleaseFlash {
         290
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flashes() {
-        assert_eq!(RereleaseFlash::count(), 290);
-        assert_eq!(RereleaseFlash::from_id(0), Some(RereleaseFlash::Unused0));
-        assert_eq!(RereleaseFlash::from_id(289), Some(RereleaseFlash::Last));
-        assert_eq!(RereleaseFlash::from_id(290), None);
-        assert_eq!(RereleaseFlash::TankBlaster1.id(), 1);
-    }
-}

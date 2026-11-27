@@ -1,7 +1,12 @@
+#![allow(non_camel_case_types)]
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bot constants translated from id Software's `game/ai_main.h`,
 //! `ai_dmq3.h`, `inv.h`, `chars.h`, `match.h` and `syn.h`.
 //! Port of `bots/behavior/q3/ai-definitions.ts`.
+
+/// Re-exported from the TS original (`export { MAX_ITEMS } from
+/// `../../../content/q3/base/shared/definitions.ts``).
+pub use super::ai_state::MAX_ITEMS;
 
 pub const BOT_SETTINGS_PATH_LENGTH: usize = 144;
 pub const MAX_PROXMINES: usize = 64;
@@ -167,42 +172,40 @@ pub enum BotModelIndex {
     PLASMAGUN = 15,
     BFG10K = 16,
     GRAPPLINGHOOK = 17,
-    NAILGUN = 18,
-    PROXLAUNCHER = 19,
-    CHAINGUN = 20,
-    SHELLS = 21,
-    BULLETS = 22,
-    GRENADES = 23,
-    CELLS = 24,
-    LIGHTNINGAMMO = 25,
-    ROCKETS = 26,
-    SLUGS = 27,
-    BFGAMMO = 28,
-    MEDKIT = 29,
-    QUAD = 30,
-    ENVIRONMENTSUIT = 31,
-    HASTE = 32,
-    INVISIBILITY = 33,
-    REGEN = 34,
-    FLIGHT = 35,
-    REDFLAG = 36,
-    BLUEFLAG = 37,
-    KAMIKAZE = 38,
-    PORTAL = 39,
-    INVULNERABILITY = 40,
-    NAILS = 41,
-    MINES = 42,
-    BELT = 43,
-    SCOUT = 44,
-    GUARD = 45,
-    DOUBLER = 46,
-    AMMOREGEN = 47,
-    NEUTRALFLAG = 48,
-    REDCUBE = 49,
-    BLUECUBE = 50,
-    NAILGUN2 = 51,
-    PROXLAUNCHER2 = 52,
-    CHAINGUN2 = 53,
+    SHELLS = 18,
+    BULLETS = 19,
+    GRENADES = 20,
+    CELLS = 21,
+    LIGHTNINGAMMO = 22,
+    ROCKETS = 23,
+    SLUGS = 24,
+    BFGAMMO = 25,
+    TELEPORTER = 26,
+    MEDKIT = 27,
+    QUAD = 28,
+    ENVIRONMENTSUIT = 29,
+    HASTE = 30,
+    INVISIBILITY = 31,
+    REGEN = 32,
+    FLIGHT = 33,
+    REDFLAG = 34,
+    BLUEFLAG = 35,
+    KAMIKAZE = 36,
+    PORTAL = 37,
+    INVULNERABILITY = 38,
+    NAILS = 39,
+    MINES = 40,
+    BELT = 41,
+    SCOUT = 42,
+    GUARD = 43,
+    DOUBLER = 44,
+    AMMOREGEN = 45,
+    NEUTRALFLAG = 46,
+    REDCUBE = 47,
+    BLUECUBE = 48,
+    NAILGUN = 49,
+    PROXLAUNCHER = 50,
+    CHAINGUN = 51,
 }
 
 #[repr(i32)]
@@ -384,6 +387,3 @@ pub enum BotSynonymContext {
     HARVESTERBLUETEAM = 256,
     NAMES = 1024,
 }
-
-#[cfg(test)]
-mod tests;

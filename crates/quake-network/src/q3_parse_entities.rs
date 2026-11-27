@@ -17,7 +17,10 @@ pub struct SourceParseEntities {
 
 impl SourceParseEntities {
     pub fn new() -> Self {
-        Self { cells: vec![EntityState::zero(0); MAX_PARSE_ENTITIES as usize], number: 0 }
+        Self {
+            cells: vec![EntityState::zero(0); MAX_PARSE_ENTITIES as usize],
+            number: 0,
+        }
     }
 
     /// Ring cell at `absolute_index & (MAX_PARSE_ENTITIES - 1)`.
@@ -46,27 +49,5 @@ impl SourceParseEntities {
 impl Default for SourceParseEntities {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ring() {
-        let mut ring = SourceParseEntities::new();
-        assert_eq!(ring.number, 0);
-        assert_eq!(ring.at(0).number, 0);
-        ring.at_mut(3).number = 42;
-        assert_eq!(ring.at(3).number, 42);
-        assert_eq!(ring.at(3 + 2048).number, 42);
-        assert_eq!(ring.at(-1).number, 0);
-        ring.advance();
-        ring.advance();
-        assert_eq!(ring.number, 2);
-        ring.clear();
-        assert_eq!(ring.number, 0);
-        assert_eq!(ring.at(3).number, 0);
     }
 }

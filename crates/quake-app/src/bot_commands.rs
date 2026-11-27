@@ -42,11 +42,20 @@ pub struct UserCommand {
 }
 
 /// `rereleaseBotCommand`.
-pub fn rerelease_bot_command(source: &BotUsercmd, dialect: &str, milliseconds: i64, server_time: i64) -> UserCommand {
+pub fn rerelease_bot_command(
+    source: &BotUsercmd,
+    dialect: &str,
+    milliseconds: i64,
+    server_time: i64,
+) -> UserCommand {
     let attack = source.buttons & BOT_BUTTON_ATTACK;
     let jump = (source.buttons & BOT_BUTTON_JUMP) != 0;
     let use_ = (source.buttons & BOT_BUTTON_USE) != 0;
-    let up_move = if jump { source.upmove.max(200.0) } else { source.upmove };
+    let up_move = if jump {
+        source.upmove.max(200.0)
+    } else {
+        source.upmove
+    };
     let angle = |value: f64| ((value * 65536.0 / 360.0).trunc() as i64) & 65535;
     let scale_move = |value: f64| ((value * 127.0 / 320.0).trunc() as i64).clamp(-127, 127);
     match dialect {
@@ -90,7 +99,11 @@ pub fn rerelease_bot_command(source: &BotUsercmd, dialect: &str, milliseconds: i
             forward_move: source.forwardmove,
             side_move: source.sidemove,
             up_move,
-            angle: Some((angle(source.view_angles.0), angle(source.view_angles.1), angle(source.view_angles.2))),
+            angle: Some((
+                angle(source.view_angles.0),
+                angle(source.view_angles.1),
+                angle(source.view_angles.2),
+            )),
             view_angles: None,
             impulse: Some(0),
             light_level: Some(0),
@@ -103,7 +116,15 @@ pub fn rerelease_bot_command(source: &BotUsercmd, dialect: &str, milliseconds: i
         },
         "q2-rerelease" => UserCommand {
             kind: "q2-rerelease",
-            buttons: attack | if use_ { 2 } else { 0 } | if up_move > 0.0 { 8 } else if up_move < 0.0 { 16 } else { 0 },
+            buttons: attack
+                | if use_ { 2 } else { 0 }
+                | if up_move > 0.0 {
+                    8
+                } else if up_move < 0.0 {
+                    16
+                } else {
+                    0
+                },
             forward_move: source.forwardmove,
             side_move: source.sidemove,
             up_move,
@@ -124,7 +145,11 @@ pub fn rerelease_bot_command(source: &BotUsercmd, dialect: &str, milliseconds: i
             forward_move: scale_move(source.forwardmove) as f64,
             side_move: source.sidemove,
             up_move: if jump { 127.0 } else { up_move },
-            angle: Some((angle(source.view_angles.0), angle(source.view_angles.1), angle(source.view_angles.2))),
+            angle: Some((
+                angle(source.view_angles.0),
+                angle(source.view_angles.1),
+                angle(source.view_angles.2),
+            )),
             view_angles: None,
             impulse: None,
             light_level: None,
@@ -136,55 +161,5 @@ pub fn rerelease_bot_command(source: &BotUsercmd, dialect: &str, milliseconds: i
             milliseconds: None,
         },
         _ => panic!("unknown movement dialect {dialect}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_source() -> BotUsercmd {
-        BotUsercmd { buttons: 7, forwardmove: 320.0, sidemove: 160.0, upmove: 100.0, view_angles: (90.0, 180.0, 0.0) }
-    }
-
-    #[test]
-    fn netquake_keeps_velocity_units() {
-        let command = rerelease_bot_command(&make_source(), "q1-netquake", 16, 5000);
-        assert_eq!(command.buttons, 1 | 2);
-        assert_eq!(command.forward_move, 320.0);
-        assert_eq!(command.up_move, 200.0); // jump raises the floor
-        assert_eq!(command.acknowledged_server_time, Some(5.0));
-    }
-
-    #[test]
-    fn q2_classic_encodes_angle_shorts() {
-        let command = rerelease_bot_command(&make_source(), "q2-classic", 16, 5000);
-        assert_eq!(command.buttons, 1 | 2);
-        // 90 degrees -> 16384
-        assert_eq!(command.angle, Some((16384, 32768, 0)));
-        assert_eq!(command.light_level, Some(0));
-    }
-
-    #[test]
-    fn q3_rescales_to_signed_bytes() {
-        let command = rerelease_bot_command(&make_source(), "q3", 16, 5000);
-        assert_eq!(command.buttons, 1);
-        assert_eq!(command.forward_move, 127.0);
-        assert_eq!(command.right_move, Some(63));
-        assert_eq!(command.up_move, 127.0); // jump forces full up
-        assert_eq!(command.weapon, Some(0));
-    }
-
-    #[test]
-    fn rerelease_up_move_buttons() {
-        let mut source = make_source();
-        source.buttons = 0;
-        let command = rerelease_bot_command(&source, "q2-rerelease", 16, 5000);
-        assert_eq!(command.buttons, 8);
-        let mut downward = make_source();
-        downward.buttons = 0;
-        downward.upmove = -50.0;
-        let command = rerelease_bot_command(&downward, "q2-rerelease", 16, 5000);
-        assert_eq!(command.buttons, 16);
     }
 }

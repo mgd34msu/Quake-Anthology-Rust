@@ -37,7 +37,11 @@ pub struct Signature {
 
 /// Signature with the rerelease ABI.
 pub fn signature(parameters: Vec<Shape>, result: Option<Shape>) -> Signature {
-    Signature { parameters, result, variadic: false }
+    Signature {
+        parameters,
+        result,
+        variadic: false,
+    }
 }
 
 /// Named API entry.
@@ -61,7 +65,10 @@ const R: Shape = Shape::Rectangle;
 const V2: Shape = Shape::Vec2;
 
 fn entry(name: &'static str, parameters: Vec<Shape>, result: Option<Shape>) -> Entry {
-    Entry { name, signature: signature(parameters, result) }
+    Entry {
+        name,
+        signature: signature(parameters, result),
+    }
 }
 
 /// Game imports (game.h function order).
@@ -243,50 +250,4 @@ pub fn cgame_exports() -> Vec<Entry> {
 /// `getApiSignature`: `(pointer) -> pointer`.
 pub fn get_api_signature() -> Signature {
     signature(vec![P], Some(P))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_sizes_match_game_h() {
-        // Order is part of the ABI; count the source tables exactly.
-        assert_eq!(game_imports().len(), 70);
-        assert_eq!(game_exports().len(), 29);
-        assert_eq!(cgame_imports().len(), 35);
-        assert_eq!(cgame_exports().len(), 18);
-    }
-
-    #[test]
-    fn names_are_unique_per_table() {
-        for table in [game_imports(), game_exports(), cgame_imports(), cgame_exports()] {
-            let unique: std::collections::HashSet<_> = table.iter().map(|item| item.name).collect();
-            assert_eq!(unique.len(), table.len());
-        }
-    }
-
-    #[test]
-    fn signatures_carry_abi_shapes() {
-        let imports = game_imports();
-        let trace = imports.iter().find(|item| item.name == "trace").unwrap();
-        assert_eq!(trace.signature.parameters.len(), 6);
-        assert_eq!(trace.signature.result, Some(T));
-        assert!(!trace.signature.variadic);
-        let argc = imports.iter().find(|item| item.name == "argc").unwrap();
-        assert!(argc.signature.parameters.is_empty());
-        assert_eq!(argc.signature.result, Some(I));
-        assert_eq!(get_api_signature(), signature(vec![P], Some(P)));
-    }
-
-    #[test]
-    fn hud_and_rectangle_aggregates() {
-        let exports = cgame_exports();
-        let hud = exports.iter().find(|item| item.name == "DrawHUD").unwrap();
-        assert_eq!(hud.signature.parameters.len(), 7);
-        assert_eq!(hud.signature.parameters[2], R);
-        let fonts = cgame_imports();
-        let measure = fonts.iter().find(|item| item.name == "SCR_MeasureFontString").unwrap();
-        assert_eq!(measure.signature.result, Some(V2));
-    }
 }

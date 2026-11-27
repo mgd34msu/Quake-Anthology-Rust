@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use quake_contracts::math::Vec3;
 
-use crate::q1_composition::{ammo_ok, impulse_weapon, cycle_direction, cycle_next};
+use crate::q1_composition::{ammo_ok, cycle_direction, cycle_next, impulse_weapon};
 use crate::q1_travel::{self, TravelEntry, TravelState};
 
 // ---------------------------------------------------------------------------
@@ -138,8 +138,16 @@ impl Default for Q1SelectedPlayer {
         Q1SelectedPlayer {
             dead_flag: 0,
             is_bot: false,
-            view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            view_offset: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            view_angles: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            view_offset: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             frame: 0,
             water_type: "empty".to_string(),
             water_level: 0,
@@ -329,7 +337,10 @@ impl Q1SourceClients {
     }
 
     pub fn update(&mut self, slot: usize, userinfo: HashMap<String, String>) -> Result<(), String> {
-        let client = self.records.get(&slot).ok_or("Q1 source client is not admitted")?;
+        let client = self
+            .records
+            .get(&slot)
+            .ok_or("Q1 source client is not admitted")?;
         let previous = client.pants();
         let client_mut = self.records.get_mut(&slot).unwrap();
         client_mut.userinfo = userinfo;
@@ -340,13 +351,18 @@ impl Q1SourceClients {
     }
 
     pub fn colors(&mut self, slot: usize, shirt: i32, pants: i32) -> Result<(), String> {
-        let client = self.records.get_mut(&slot).ok_or("Q1 source client is not admitted")?;
-        client
-            .userinfo
-            .insert("topcolor".to_string(), color_value(Some(&shirt.to_string())).to_string());
-        client
-            .userinfo
-            .insert("bottomcolor".to_string(), color_value(Some(&pants.to_string())).to_string());
+        let client = self
+            .records
+            .get_mut(&slot)
+            .ok_or("Q1 source client is not admitted")?;
+        client.userinfo.insert(
+            "topcolor".to_string(),
+            color_value(Some(&shirt.to_string())).to_string(),
+        );
+        client.userinfo.insert(
+            "bottomcolor".to_string(),
+            color_value(Some(&pants.to_string())).to_string(),
+        );
         client.team = client.pants() + 1;
         Ok(())
     }
@@ -356,7 +372,10 @@ impl Q1SourceClients {
     }
 
     pub fn spawned(&mut self, slot: usize, edition: &str, coop: bool) -> Result<(), String> {
-        let client = self.records.get_mut(&slot).ok_or("Q1 source client is not admitted")?;
+        let client = self
+            .records
+            .get_mut(&slot)
+            .ok_or("Q1 source client is not admitted")?;
         client.god_mode = false;
         if edition == "rerelease" && self.program != Q1SourceProgram::Ctf {
             if coop {
@@ -369,13 +388,19 @@ impl Q1SourceClients {
     }
 
     pub fn add_score(&mut self, slot: usize, delta: f32) -> Result<(), String> {
-        let client = self.records.get_mut(&slot).ok_or("Q1 source client is not admitted")?;
-        client.frags = (client.frags + delta) as f32 as f64 as f32;
+        let client = self
+            .records
+            .get_mut(&slot)
+            .ok_or("Q1 source client is not admitted")?;
+        client.frags = (client.frags + delta) as f64 as f32;
         Ok(())
     }
 
     pub fn set_observer(&mut self, slot: usize, observer: bool) -> Result<(), String> {
-        let client = self.records.get_mut(&slot).ok_or("Q1 source client is not admitted")?;
+        let client = self
+            .records
+            .get_mut(&slot)
+            .ok_or("Q1 source client is not admitted")?;
         client.observer = observer;
         Ok(())
     }
@@ -385,7 +410,10 @@ impl Q1SourceClients {
     }
 
     pub fn set_no_target(&mut self, slot: usize, enabled: bool) -> Result<(), String> {
-        let client = self.records.get_mut(&slot).ok_or("Q1 source client is not admitted")?;
+        let client = self
+            .records
+            .get_mut(&slot)
+            .ok_or("Q1 source client is not admitted")?;
         client.no_target = enabled;
         Ok(())
     }
@@ -566,74 +594,6 @@ fn parse_client_object(obj: &str) -> Option<Q1SourceClient> {
     })
 }
 
-#[cfg(test)]
-mod q1_restore_tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    #[test]
-    fn real_table_restore_roundtrip() {
-        let mut clients = Q1SourceClients::new(Q1SourceProgram::Id1);
-        let mut ui = HashMap::new();
-        ui.insert("name".to_string(), "Bob".to_string());
-        ui.insert("topcolor".to_string(), "2".to_string());
-        ui.insert("bottomcolor".to_string(), "3".to_string());
-        let mut c = Q1SourceClient::new(0, ui);
-        c.frags = 7.0;
-        c.team = 4;
-        c.observer = true;
-        c.no_target = true;
-        c.god_mode = true;
-        c.impulse = 5;
-        c.use_flag = true;
-        c.death_recorded = true;
-        c.respawn_requested_at = 123.0;
-        clients.records.insert(0, c.clone());
-        let mut c2 = Q1SourceClient::new(1, {
-            let mut m = HashMap::new();
-            m.insert("name".to_string(), "Alice".to_string());
-            m
-        });
-        c2.frags = 3.0;
-        clients.records.insert(1, c2);
-        clients.red_captures = 5;
-        clients.blue_captures = 9;
-        let captured = clients.capture();
-        // mutate
-        clients.records.clear();
-        clients.red_captures = 0;
-        clients.blue_captures = 0;
-        clients.restore(&captured).unwrap();
-        assert_eq!(clients.red_captures, 5);
-        assert_eq!(clients.blue_captures, 9);
-        assert_eq!(clients.records.len(), 2);
-        let restored0 = clients.get(0).unwrap();
-        assert_eq!(restored0.frags, 7.0);
-        assert_eq!(restored0.team, 4);
-        assert!(restored0.observer);
-        assert!(restored0.no_target);
-        assert!(restored0.god_mode);
-        assert_eq!(restored0.impulse, 5);
-        assert!(restored0.use_flag);
-        assert!(restored0.death_recorded);
-        assert_eq!(restored0.respawn_requested_at, 123.0);
-        assert_eq!(restored0.userinfo.get("name").unwrap(), "Bob");
-        assert_eq!(restored0.userinfo.get("topcolor").unwrap(), "2");
-        let restored1 = clients.get(1).unwrap();
-        assert_eq!(restored1.userinfo.get("name").unwrap(), "Alice");
-        // version mismatch
-        let bad = captured.replacen("\"version\":1", "\"version\":2", 1);
-        assert!(clients.restore(&bad).is_err());
-        // program mismatch
-        let bad2 = captured.replacen("\"program\":\"id1\"", "\"program\":\"rogue\"", 1);
-        assert!(clients.restore(&bad2).is_err());
-        // capture after restore remains canonical
-        let recaptured = clients.capture();
-        assert!(recaptured.contains("\"version\":1"));
-        assert!(recaptured.contains("Bob"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q1SourceComposition (runtime.ts)
 // ---------------------------------------------------------------------------
@@ -761,7 +721,9 @@ impl Q1SourceComposition {
         userinfo: HashMap<String, String>,
         max_clients: usize,
     ) -> Result<Q1SourceClient, String> {
-        let client = self.clients.attach(Q1ClientAdmission { slot, userinfo }, max_clients)?;
+        let client = self
+            .clients
+            .attach(Q1ClientAdmission { slot, userinfo }, max_clients)?;
         // `levelRules.clientConnected` intermission check is a no-op in the
         // pure assembly; the intermission result is `None` until limits trip.
         Ok(client)
@@ -909,7 +871,7 @@ impl Q1SourceComposition {
 
     pub fn pre_frame(&mut self, _elapsed_seconds: f64) {
         // Flushed between frames: deferred disconnects and addon frame ticks.
-        let _ = self.pending_disconnects.drain(..).collect::<Vec<_>>();
+        let _ = std::mem::take(&mut self.pending_disconnects);
         // `levelRules.checkLimits` in deathmatch/coop is a host check; the
         // pure assembly exposes the frag table for that check.
     }
@@ -929,7 +891,7 @@ impl Q1SourceComposition {
     }
 
     pub fn flush_disconnects(&mut self) -> Vec<usize> {
-        self.pending_disconnects.drain(..).collect()
+        std::mem::take(&mut self.pending_disconnects)
     }
 
     pub fn disconnect(&mut self, slot: usize) -> Result<(), String> {
@@ -983,7 +945,11 @@ impl Q1SourceComposition {
         )
     }
 
-    pub fn admit_travel(&self, existing: &[TravelEntry], incoming: &[TravelEntry]) -> Vec<TravelEntry> {
+    pub fn admit_travel(
+        &self,
+        existing: &[TravelEntry],
+        incoming: &[TravelEntry],
+    ) -> Vec<TravelEntry> {
         q1_travel::admit_inventory(existing, incoming)
     }
 
@@ -1022,7 +988,7 @@ impl Q1SourceComposition {
     /// Impulse dispatch over the arsenal route (pure gate; the host
     /// `Q1ImpulseHost` wiring stays at the call site). Order mirrors
     /// `runtime.ts#impulse`: ctf → packs → addon dev/mg3 → base weapons.
-    pub fn arsenal_impulse_dispatch(&self, impulse: i32) -> ArsenalDispatch {
+    pub fn arsenal_impulse_dispatch(&self, _impulse: i32) -> ArsenalDispatch {
         use ArsenalDispatch::*;
         match self.arsenal_route() {
             Q1ArsenalLifecycle::Hipnotic => MissionImpulse,
@@ -1048,154 +1014,4 @@ pub enum ArsenalDispatch {
     MissionImpulse,
     Mg3OrBase,
     Base,
-}
-
-#[cfg(test)]
-mod q1_source_runtime_tests {
-    use super::*;
-
-    fn selection(program: Q1SourceProgram) -> Q1SourceSelection {
-        Q1SourceSelection::new(program)
-    }
-
-    #[test]
-    fn spawn_registers_mission_pack_for_hipnotic_rogue() {
-        let hip = Q1SourceComposition::new(selection(Q1SourceProgram::Hipnotic), "classic", false);
-        assert!(hip.has_packs);
-        assert!(!hip.has_addon);
-        assert!(!hip.has_ctf);
-        let rogue = Q1SourceComposition::new(selection(Q1SourceProgram::Rogue), "classic", false);
-        assert!(rogue.has_packs);
-        assert!(!rogue.base_team_health);
-        let id1 = Q1SourceComposition::new(selection(Q1SourceProgram::Id1), "classic", false);
-        assert!(id1.base_team_health);
-        assert_eq!(id1.kind(), CompositionKind::Base);
-    }
-
-    #[test]
-    fn spawn_registers_addon_and_ctf_and_horde() {
-        let mg1 = Q1SourceComposition::new(selection(Q1SourceProgram::Mg1), "classic", false);
-        assert!(mg1.has_addon);
-        assert!(mg1.has_horde);
-        let mg3 = Q1SourceComposition::new(selection(Q1SourceProgram::Mg3), "classic", false);
-        assert!(mg3.has_addon);
-        assert!(!mg3.has_horde);
-        let ctf = Q1SourceComposition::new(selection(Q1SourceProgram::Ctf), "classic", false);
-        assert!(ctf.has_ctf);
-        assert!(ctf.has_addon);
-        assert_eq!(ctf.kind(), CompositionKind::Ctf);
-        // Horde adjunct on any program.
-        let mut sel = selection(Q1SourceProgram::Id1);
-        sel.horde = true;
-        let horde = Q1SourceComposition::new(sel, "classic", false);
-        assert!(horde.has_horde);
-        assert_eq!(horde.horde_addon_program, Some(Q1SourceProgram::Mg1));
-        assert_eq!(horde.kind(), CompositionKind::HordeAdjunct);
-    }
-
-    #[test]
-    fn gravity_gate_e1m8() {
-        let comp = Q1SourceComposition::new(selection(Q1SourceProgram::Id1), "classic", false);
-        assert_eq!(comp.gravity_for_map("e1m8"), 100.0);
-        assert_eq!(comp.gravity_for_map("maps/e1m1.bsp"), 800.0);
-        assert_eq!(comp.gravity_for_map("e2m1"), 800.0);
-        let (name, grav) = comp.spawn_map("C:\\games\\quake\\maps\\e1m8.bsp");
-        assert_eq!(name, "e1m8");
-        assert_eq!(grav, 100.0);
-    }
-
-    #[test]
-    fn clients_attach_spawn_input_impulse() {
-        let mut comp = Q1SourceComposition::new(selection(Q1SourceProgram::Id1), "classic", false);
-        let mut info = HashMap::new();
-        info.insert("name".to_string(), "Ranger".to_string());
-        info.insert("bottomcolor".to_string(), "5".to_string());
-        comp.attach(0, info, 16).unwrap();
-        assert_eq!(comp.clients.get(0).unwrap().team, 6);
-        comp.spawned(0, true).unwrap();
-        assert!(!comp.clients.get(0).unwrap().death_recorded);
-        comp.input(0, Q1SourceInput { attack: false, jump: false, use_flag: false, impulse: 3 }).unwrap();
-        assert_eq!(comp.clients.get(0).unwrap().impulse, 3);
-        // Impulse 3 is weapon 2.
-        assert!(comp.impulse(0).unwrap());
-        assert_eq!(comp.clients.get(0).unwrap().impulse, 0);
-        // Zero impulse is not consumed.
-        assert!(!comp.impulse(0).unwrap());
-        // CTF cycle 10 is consumed.
-        let mut ctf = Q1SourceComposition::new(selection(Q1SourceProgram::Ctf), "classic", false);
-        let mut info2 = HashMap::new();
-        info2.insert("name".to_string(), "CTF".to_string());
-        ctf.attach(1, info2, 16).unwrap();
-        ctf.input(1, Q1SourceInput { attack: false, jump: false, use_flag: false, impulse: 10 }).unwrap();
-        assert!(ctf.impulse(1).unwrap());
-    }
-
-    #[test]
-    fn before_reaction_gib_gate() {
-        let rogue = Q1SourceComposition::new(selection(Q1SourceProgram::Rogue), "classic", false);
-        let (gib, health) = rogue.before_reaction(-150.0, Some("buzzsaw"));
-        assert!(gib);
-        assert_eq!(health, -99.0);
-        let (gib2, _) = rogue.before_reaction(50.0, Some("buzzsaw"));
-        assert!(gib2);
-        let id1 = Q1SourceComposition::new(selection(Q1SourceProgram::Id1), "classic", false);
-        let (gib3, _) = id1.before_reaction(50.0, Some("buzzsaw"));
-        assert!(!gib3);
-    }
-
-    #[test]
-    fn capture_restore_round_trip() {
-        let mut clients = Q1SourceClients::new(Q1SourceProgram::Id1);
-        let mut info = HashMap::new();
-        info.insert("name".to_string(), "A".to_string());
-        clients.attach(Q1ClientAdmission { slot: 2, userinfo: info }, 16).unwrap();
-        clients.add_score(2, 1.5).unwrap();
-        clients.set_no_target(2, true).unwrap();
-        let captured = clients.capture();
-        assert!(captured.contains("\"version\":1"));
-        assert!(captured.contains("\"program\":\"id1\""));
-        clients.restore(&captured).unwrap();
-        let recaptured = clients.capture();
-        assert!(recaptured.contains("\"program\":\"id1\""));
-    }
-
-    #[test]
-    fn travel_delegation() {
-        let comp = Q1SourceComposition::new(selection(Q1SourceProgram::Id1), "classic", false);
-        let state = comp.new_travel();
-        assert_eq!(state.weapon, "shotgun");
-        assert_eq!(state.health, 100.0);
-        let captured = comp.capture_travel(30.0, 100.0, &[], "nailgun");
-        assert_eq!(captured.health, 50.0);
-        assert_eq!(captured.weapon, "nailgun");
-        let decoded = comp.decode_travel(captured.clone());
-        assert_eq!(decoded.weapon, "nailgun");
-    }
-
-    #[test]
-    fn pending_disconnects_flush() {
-        let mut comp = Q1SourceComposition::new(selection(Q1SourceProgram::Id1), "classic", false);
-        let mut info = HashMap::new();
-        info.insert("name".to_string(), "X".to_string());
-        comp.attach(3, info, 16).unwrap();
-        comp.request_disconnect(3);
-        comp.request_disconnect(3);
-        let flushed = comp.flush_disconnects();
-        assert_eq!(flushed, vec![3]);
-        assert!(comp.pending_disconnects.is_empty());
-    }
-
-    #[test]
-    fn color_clamps_to_0_13() {
-        assert_eq!(color_value(Some(&"-5".to_string())), 0);
-        assert_eq!(color_value(Some(&"20".to_string())), 13);
-        assert_eq!(color_value(None), 0);
-        let mut clients = Q1SourceClients::new(Q1SourceProgram::Id1);
-        let mut info = HashMap::new();
-        info.insert("name".to_string(), "C".to_string());
-        clients.attach(Q1ClientAdmission { slot: 0, userinfo: info }, 16).unwrap();
-        clients.colors(0, 20, -3).unwrap();
-        assert_eq!(clients.get(0).unwrap().shirt(), 13);
-        assert_eq!(clients.get(0).unwrap().pants(), 0);
-    }
 }

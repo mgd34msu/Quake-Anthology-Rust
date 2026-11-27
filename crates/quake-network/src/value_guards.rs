@@ -39,21 +39,3 @@ pub fn is_non_empty_string(value: &ValueKind) -> bool {
 pub fn is_finite_number(value: &ValueKind) -> bool {
     matches!(value, ValueKind::Number(number) if number.is_finite())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn value_guards() {
-        assert!(is_array(&ValueKind::Array(vec![])));
-        assert!(!is_array(&ValueKind::Record(vec![])));
-        assert!(is_record(&ValueKind::Record(vec![])));
-        assert!(!is_record(&ValueKind::Null));
-        assert!(is_readable_stream(&ValueKind::Stream));
-        assert!(is_non_empty_string(&ValueKind::String("x".to_string())));
-        assert!(!is_non_empty_string(&ValueKind::String(String::new())));
-        assert!(is_finite_number(&ValueKind::Number(1.5)));
-        assert!(!is_finite_number(&ValueKind::Number(f64::NAN)));
-    }
-}

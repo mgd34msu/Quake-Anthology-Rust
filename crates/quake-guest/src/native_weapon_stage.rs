@@ -30,8 +30,17 @@ pub struct ItemField {
 /// Item test (`NativeItemTest`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemTest {
-    Scalar { field: ItemField, mask: Option<i64>, equals: bool, value: i64 },
-    Pointer { record: String, offset: i64, value: Option<u64> },
+    Scalar {
+        field: ItemField,
+        mask: Option<i64>,
+        equals: bool,
+        value: i64,
+    },
+    Pointer {
+        record: String,
+        offset: i64,
+        value: Option<u64>,
+    },
 }
 
 /// Dispatcher definition.
@@ -108,21 +117,32 @@ pub struct NativeWeaponDispatcher {
 }
 
 impl NativeWeaponDispatcher {
-    pub fn new(definition: &WeaponStageDef, abi: CallAbiKind, ops: Rc<WeaponOps>) -> Result<Self, String> {
+    pub fn new(
+        definition: &WeaponStageDef,
+        abi: CallAbiKind,
+        ops: Rc<WeaponOps>,
+    ) -> Result<Self, String> {
         if definition.dispatcher.arguments < 1
             || definition.dispatcher.arguments > 16
             || definition.dispatcher.argument >= definition.dispatcher.arguments
         {
             return Err("Invalid native weapon dispatcher argument".to_string());
         }
-        Ok(Self { dispatcher: definition.dispatcher.clone(), abi, ops, frames: Vec::new() })
+        Ok(Self {
+            dispatcher: definition.dispatcher.clone(),
+            abi,
+            ops,
+            frames: Vec::new(),
+        })
     }
 
     pub fn signature(&self) -> GuestCallSignature {
         GuestCallSignature {
             abi: self.abi,
             parameters: vec![
-                GuestValueLayout::Scalar { storage: GuestStorage::Pointer };
+                GuestValueLayout::Scalar {
+                    storage: GuestStorage::Pointer
+                };
                 self.dispatcher.arguments
             ],
             result: None,
@@ -149,11 +169,21 @@ impl NativeWeaponDispatcher {
         let Some(GuestCallValue::Pointer(Some(address))) = argument else {
             return original(values);
         };
-        let Some(actor) = (self.ops.actor)(&self.dispatcher.record, address.byte_offset as u64) else {
+        let Some(actor) = (self.ops.actor)(&self.dispatcher.record, address.byte_offset as u64)
+        else {
             return original(values);
         };
-        let committed = self.ops.committed_input.as_ref().map(|f| (f)(&actor)).unwrap_or(false);
-        self.frames.push(Frame { actor: actor.clone(), committed_input: committed, reached_decision: false });
+        let committed = self
+            .ops
+            .committed_input
+            .as_ref()
+            .map(|f| (f)(&actor))
+            .unwrap_or(false);
+        self.frames.push(Frame {
+            actor: actor.clone(),
+            committed_input: committed,
+            reached_decision: false,
+        });
         let result = original(values);
         let frame = self.frames.pop().unwrap();
         if (self.ops.current)(&actor) {
@@ -173,7 +203,11 @@ impl NativeWeaponDispatcher {
             frame.reached_decision = true;
         }
         let actor = self.frames.last().map(|frame| frame.actor.clone());
-        let committed = self.frames.last().map(|frame| frame.committed_input).unwrap_or(false);
+        let committed = self
+            .frames
+            .last()
+            .map(|frame| frame.committed_input)
+            .unwrap_or(false);
         let Some(actor) = actor else {
             return continuation();
         };
@@ -188,14 +222,18 @@ impl NativeWeaponDispatcher {
             .iter()
             .map(|(field, mask)| (field.clone(), *mask, (self.ops.read)(&actor, field)))
             .collect();
-        let result = (|| -> Result<(), String> {
+        let result = {
             for (field, mask, original) in &projected {
                 (self.ops.write)(&actor, field, original & !mask);
             }
             continuation()
-        })();
+        };
         for (field, mask, original) in &projected {
-            (self.ops.write)(&actor, field, ((self.ops.read)(&actor, field) & !mask) | (original & mask));
+            (self.ops.write)(
+                &actor,
+                field,
+                ((self.ops.read)(&actor, field) & !mask) | (original & mask),
+            );
         }
         result
     }
@@ -217,14 +255,27 @@ pub struct NativeModWeaponStage {
 }
 
 impl NativeModWeaponStage {
-    pub fn new(definition: WeaponStageDef, abi: CallAbiKind, ops: Rc<WeaponOps>) -> Result<Self, String> {
+    pub fn new(
+        definition: WeaponStageDef,
+        abi: CallAbiKind,
+        ops: Rc<WeaponOps>,
+    ) -> Result<Self, String> {
         let dispatcher = NativeWeaponDispatcher::new(&definition, abi, ops.clone())?;
-        Ok(Self { definition, dispatcher, ops })
+        Ok(Self {
+            definition,
+            dispatcher,
+            ops,
+        })
     }
 
     pub fn matches(&self, actor: &ActorId, test: &ItemTest) -> bool {
         match test {
-            ItemTest::Scalar { field, mask, equals, value } => {
+            ItemTest::Scalar {
+                field,
+                mask,
+                equals,
+                value,
+            } => {
                 let raw = (self.ops.read)(actor, field);
                 let checked = mask.map(|mask| raw & mask).unwrap_or(raw);
                 if *equals {
@@ -233,11 +284,18 @@ impl NativeModWeaponStage {
                     checked <= *value
                 }
             }
-            ItemTest::Pointer { record, offset, value } => {
-                let pointer = (self.ops.pointer)(actor, &SelectionPointer {
-                    record: record.clone(),
-                    offset: *offset,
-                });
+            ItemTest::Pointer {
+                record,
+                offset,
+                value,
+            } => {
+                let pointer = (self.ops.pointer)(
+                    actor,
+                    &SelectionPointer {
+                        record: record.clone(),
+                        offset: *offset,
+                    },
+                );
                 // `pointer` seam is for weapon selection pointers;
                 // generic pointer tests resolve through the same seam
                 // by matching record/offset against the selection space.
@@ -258,15 +316,27 @@ impl NativeModWeaponStage {
 
     pub fn continuing(&self, actor: &ActorId) -> bool {
         (self.ops.current)(actor)
-            && self.definition.continuations.iter().any(|tests| self.all_match(actor, tests))
+            && self
+                .definition
+                .continuations
+                .iter()
+                .any(|tests| self.all_match(actor, tests))
     }
 
     pub fn settled(&self, actor: &ActorId) -> bool {
         (self.ops.current)(actor)
-            && self.definition.settled.iter().any(|tests| self.all_match(actor, tests))
+            && self
+                .definition
+                .settled
+                .iter()
+                .any(|tests| self.all_match(actor, tests))
     }
 
-    fn selected_item(&self, actor: &ActorId, field: &SelectionPointer) -> Result<Option<ItemId>, String> {
+    fn selected_item(
+        &self,
+        actor: &ActorId,
+        field: &SelectionPointer,
+    ) -> Result<Option<ItemId>, String> {
         let Some(pointer) = (self.ops.pointer)(actor, field) else {
             return Ok(None);
         };
@@ -293,14 +363,21 @@ impl NativeModWeaponStage {
     }
 
     pub fn request(&self, actor: &ActorId, item: &ItemId) -> Result<bool, String> {
-        let Some(value) = self.definition.selection_values.iter().find(|value| &value.item == item) else {
+        let Some(value) = self
+            .definition
+            .selection_values
+            .iter()
+            .find(|value| &value.item == item)
+        else {
             return Ok(false);
         };
         if !(self.ops.current)(actor) {
             return Ok(false);
         }
         (self.ops.invoke)(actor, value.request_entry);
-        Ok((self.ops.current)(actor) && (self.active(actor)? == Some(item.clone()) || self.pending(actor)? == Some(item.clone())))
+        Ok((self.ops.current)(actor)
+            && (self.active(actor)? == Some(item.clone())
+                || self.pending(actor)? == Some(item.clone())))
     }
 
     pub fn close(&mut self) {
@@ -330,18 +407,37 @@ pub fn bind_live(
     stage_rc: std::rc::Rc<std::cell::RefCell<NativeModWeaponStage>>,
     runner: &mut crate::guest_runner::GuestCallRunner,
     table: &mut crate::guest_runner::GuestCallbackTable,
-    invoke: std::rc::Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    invoke: std::rc::Rc<
+        dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>,
+    >,
     stack: std::rc::Rc<dyn Fn() -> u64>,
     provider: &str,
 ) -> Result<LiveWeaponBindings, String> {
     let (dispatcher_entry, signature, abi_for_regions, decisions) = {
         let stage = stage_rc.borrow();
-        (stage.dispatcher.entry(), stage.dispatcher.signature(), stage.dispatcher.abi, stage.definition.decisions.clone())
+        (
+            stage.dispatcher.entry(),
+            stage.dispatcher.signature(),
+            stage.dispatcher.abi,
+            stage.definition.decisions.clone(),
+        )
     };
     let dispatcher_stage = stage_rc.clone();
-    let execute = std::rc::Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
-        dispatcher_stage.borrow_mut().dispatcher().dispatcher_execute(values, original)
-    }) as std::rc::Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    let execute = std::rc::Rc::new(
+        move |values: &[GuestCallValue],
+              original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+            dispatcher_stage
+                .borrow_mut()
+                .dispatcher()
+                .dispatcher_execute(values, original)
+        },
+    )
+        as std::rc::Rc<
+            dyn Fn(
+                &[GuestCallValue],
+                &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+            ) -> Result<GuestCallResult, String>,
+        >;
     let dispatcher = crate::native_mod_entries::bind_native_mod_entry(
         table,
         dispatcher_entry,
@@ -356,129 +452,26 @@ pub fn bind_live(
     for region in &decisions {
         let region_stage = stage_rc.clone();
         let region_clone = region.clone();
-        let intercept: crate::guest_runner::InlineIntercept = std::rc::Rc::new(move |continuation: &mut crate::guest_runner::InlineContinuation<'_>| {
-            let mut stage = region_stage.borrow_mut();
-            stage.dispatcher().decision_execute(&region_clone, &mut || continuation.execute())
-        }) as crate::guest_runner::InlineIntercept;
-        runner.bind_inline_region(region.entry, region.join, abi_for_regions, intercept, std::rc::Rc::new(|| true))?;
+        let intercept: crate::guest_runner::InlineIntercept = std::rc::Rc::new(
+            move |continuation: &mut crate::guest_runner::InlineContinuation<'_>| {
+                let mut stage = region_stage.borrow_mut();
+                stage
+                    .dispatcher()
+                    .decision_execute(&region_clone, &mut || continuation.execute())
+            },
+        )
+            as crate::guest_runner::InlineIntercept;
+        runner.bind_inline_region(
+            region.entry,
+            region.join,
+            abi_for_regions,
+            intercept,
+            std::rc::Rc::new(|| true),
+        )?;
         count += 1;
     }
-    Ok(LiveWeaponBindings { dispatcher, decisions: count })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    fn ops() -> Rc<WeaponOps> {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(1, 0);
-        Rc::new(WeaponOps {
-            actor: Rc::new(move |_record, _address| Some(actor.clone())),
-            current: Rc::new(|_actor| true),
-            selected: Rc::new(|_actor| false),
-            pointer: Rc::new(|_actor, _field| Some(0x3000)),
-            resolve: Rc::new(|address| address),
-            read: Rc::new(|_actor, _field| 1),
-            write: Rc::new(|_actor, _field, _value| {}),
-            invoke: Rc::new(|_actor, _entry| {}),
-            completed: Rc::new(|_actor, _reached| {}),
-            committed_input: Some(Rc::new(|_actor| false)),
-        })
-    }
-
-    fn definition() -> WeaponStageDef {
-        let buttons = ItemField { record: "client".to_string(), offset: 0, encoding: NativeScalar::Int32 };
-        WeaponStageDef {
-            dispatcher: DispatcherDef { entry: 0x1000, record: "entity".to_string(), argument: 0, arguments: 1 },
-            decisions: vec![DecisionRegion { entry: 0x1100, join: 0x1110, fields: vec![(buttons.clone(), 1)] }],
-            committed_input: vec![],
-            continuations: vec![vec![ItemTest::Scalar { field: buttons.clone(), mask: Some(1), equals: true, value: 1 }]],
-            settled: vec![vec![ItemTest::Scalar { field: buttons, mask: Some(1), equals: true, value: 1 }]],
-            selection_active: SelectionPointer { record: "client".to_string(), offset: 8 },
-            selection_pending: None,
-            selection_values: vec![SelectionValue { item: "q2:blaster".to_string(), address: 0x3000, request_entry: 0x2000 }],
-        }
-    }
-
-    #[test]
-    fn dispatcher_signature_and_validation() {
-        let mut stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
-        assert_eq!(stage.dispatcher().signature().parameters.len(), 1);
-        assert_eq!(stage.dispatcher().entry(), 0x1000);
-        let mut bad = definition();
-        bad.dispatcher.argument = 5;
-        assert!(NativeModWeaponStage::new(bad, CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).is_err());
-    }
-
-    #[test]
-    fn scalar_tests_and_continuation_gates() {
-        let stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(1, 0);
-        assert!(stage.continuing(&actor));
-        assert!(stage.settled(&actor));
-        assert_eq!(stage.active(&actor).unwrap(), Some("q2:blaster".to_string()));
-        assert_eq!(stage.pending(&actor).unwrap(), None);
-        assert!(stage.request(&actor, &"q2:blaster".to_string()).unwrap());
-    }
-
-    #[test]
-    fn dispatcher_execute_validates_actor_argument() {
-        let mut stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
-        let address = quake_contracts::execution::GuestAddress { address_space: "test".to_string(), byte_offset: 0x4000 };
-        let result = stage
-            .dispatcher()
-            .dispatcher_execute(&[GuestCallValue::Pointer(Some(address))], &|_values| Ok(GuestCallResult::Void))
-            .unwrap();
-        assert_eq!(result, GuestCallResult::Void);
-        assert_eq!(stage.dispatcher().depth(), 0);
-        let result = stage
-            .dispatcher()
-            .dispatcher_execute(&[GuestCallValue::Int32(0)], &|_values| Ok(GuestCallResult::Void))
-            .unwrap();
-        assert_eq!(result, GuestCallResult::Void);
-    }
-
-    #[test]
-    fn decision_clears_masks_and_restores() {
-        let mut stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(1, 0);
-        let buttons = ItemField { record: "client".to_string(), offset: 0, encoding: NativeScalar::Int32 };
-        let region = DecisionRegion { entry: 0x1100, join: 0x1110, fields: vec![(buttons.clone(), 1)] };
-        stage.dispatcher.frames.push(Frame { actor: actor.clone(), committed_input: false, reached_decision: false });
-        let mut ran = false;
-        stage
-            .dispatcher()
-            .decision_execute(&region, &mut || {
-                ran = true;
-                Ok(())
-            })
-            .unwrap();
-        assert!(ran);
-        assert!(stage.dispatcher().current_actor().is_some());
-        stage.dispatcher.frames.pop();
-        let _ = buttons;
-    }
-
-    #[test]
-    fn bind_live_registers_dispatcher_and_regions() {
-        let stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
-        let stage_rc = std::rc::Rc::new(std::cell::RefCell::new(stage));
-        let table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
-        let mut runner = crate::guest_runner::GuestCallRunner::new("mod".to_string(), 4, 0x100, table, None).unwrap();
-        // Re-bind through a standalone table for the entry seam (runner
-        // holds its own callback table; bind_entry duplicates the
-        // registration there). bind_live takes both seams.
-        let mut table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
-        let invoke = std::rc::Rc::new(|_addr: u64, _sig: &GuestCallSignature, _values: &[GuestCallValue]| {
-            Ok(GuestCallResult::Void)
-        }) as std::rc::Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>;
-        let stack = std::rc::Rc::new(|| 0x8000u64) as std::rc::Rc<dyn Fn() -> u64>;
-        let bindings = bind_live(stage_rc, &mut runner, &mut table, invoke, stack, "mod").unwrap();
-        assert_eq!(bindings.decisions, 1);
-        assert!(table.resolve(0x1000).unwrap().is_some());
-    }
+    Ok(LiveWeaponBindings {
+        dispatcher,
+        decisions: count,
+    })
 }

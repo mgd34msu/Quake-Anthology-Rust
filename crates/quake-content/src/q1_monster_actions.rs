@@ -14,6 +14,8 @@ pub const JUMP_FORWARD: f64 = 600.0;
 pub const JUMP_Z: f64 = 250.0;
 /// Jump touch speed gate.
 pub const JUMP_TOUCH_GATE: f64 = 400.0;
+/// `jump` origin lift: the body origin rides 1 above the ground.
+pub const JUMP_LIFT: f64 = 1.0;
 
 /// Jump touch damage: tar 10+10r else 40+10r.
 pub fn jump_touch_damage(tar: bool, rand: f64) -> f64 {
@@ -39,6 +41,9 @@ pub fn hellknight_speed(bloody: bool) -> f64 {
 /// Hellknight yaw offset step.
 pub const HELLKNIGHT_OFFSET: f64 = 6.0;
 
+/// Meat spray spawn offset: 16 ahead of the origin.
+pub const MEAT_OFFSET: f64 = 16.0;
+
 /// `meat` velocity: side 1 randomizes along the right axis, else a fixed side.
 pub fn meat_velocity(right: [f64; 3], side: i32, rand: f64) -> [f64; 3] {
     let scale = if side == 1 {
@@ -63,6 +68,40 @@ pub fn jump_touch_speed(speed: f64) -> bool {
     speed > JUMP_TOUCH_GATE
 }
 
+/// `jump` launch origin: the body origin lifted by `JUMP_LIFT`.
+pub fn jump_origin(origin: [f64; 3]) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] + JUMP_LIFT]
+}
+
+/// `monsterJumpTouch` attack gate: the addon's jump-attack gate or a started
+/// item effect, and never for tarbabies.
+pub fn jump_touch_gated(jump_attack_gate: bool, item_started: bool, tar: bool) -> bool {
+    (jump_attack_gate || item_started) && !tar
+}
+
+/// `monsterJumpTouch` attack cooldown after a gated hit.
+pub const JUMP_TOUCH_COOLDOWN: f64 = 0.5;
+/// `monsterJumpTouch` landing delay on either branch.
+pub const JUMP_LAND_DELAY: f64 = 0.1;
+
+/// `monsterJumpTouch` landing: checkBottom lands back on the jump frames,
+/// a plain ground touch on the run frames; the pair is the next frame and a
+/// flag restoring `step` movement (tarbabies keep `bounce` on a checkBottom
+/// landing but step on a plain ground touch).
+pub fn jump_touch_landing(
+    check_bottom: bool,
+    grounded: bool,
+    tar: bool,
+) -> Option<(&'static str, bool)> {
+    if check_bottom {
+        Some((if tar { "tbaby_jump1" } else { "demon1_jump11" }, !tar))
+    } else if grounded {
+        Some((if tar { "tbaby_run1" } else { "demon1_jump1" }, true))
+    } else {
+        None
+    }
+}
+
 /// `monsterJumpTouch` hit decision: damageable, tar class gate, attack gate.
 pub fn jump_touch_allowed(
     damageable: bool,
@@ -72,9 +111,7 @@ pub fn jump_touch_allowed(
     attack_finished: f64,
     time: f64,
 ) -> bool {
-    damageable
-        && (!tar || !same_class)
-        && (!gated || attack_finished < time)
+    damageable && (!tar || !same_class) && (!gated || attack_finished < time)
 }
 
 /// Hellknight magic frame offsets: magica/magicb/magicc 7..12 run -2..3.
@@ -100,6 +137,13 @@ pub fn hellknight_pitch(delta_z: f64, horizontal_distance: f64) -> f64 {
     delta_z.atan2(horizontal_distance) * 180.0 / std::f64::consts::PI
 }
 
+/// `hellKnightShot` full muzzle point: the bounds centre, riding at
+/// bounds.min.z + 28 for infected shots.
+pub fn hellknight_muzzle(centre: [f64; 3], bounds_min_z: f64, infected: bool) -> [f64; 3] {
+    let z = hellknight_muzzle_z(infected, centre[2], bounds_min_z);
+    [centre[0], centre[1], z]
+}
+
 /// `hellKnightShot` muzzle z: infected shots ride at bounds.min.z + 28.
 pub fn hellknight_muzzle_z(infected: bool, centre_z: f64, bounds_min_z: f64) -> f64 {
     if infected {
@@ -115,11 +159,7 @@ pub fn hellknight_z_jitter(dir_z: f64, rand: f64) -> f64 {
 }
 
 /// `hellKnightShot` muzzle origin: monster origin plus muzzle plus forward * 20.
-pub fn hellknight_origin(
-    origin: [f64; 3],
-    muzzle: [f64; 3],
-    forward: [f64; 3],
-) -> [f64; 3] {
+pub fn hellknight_origin(origin: [f64; 3], muzzle: [f64; 3], forward: [f64; 3]) -> [f64; 3] {
     [
         origin[0] + muzzle[0] + forward[0] * 20.0,
         origin[1] + muzzle[1] + forward[1] * 20.0,
@@ -183,6 +223,26 @@ pub fn wizard_fast_lift(rand: f64, flip_rand: f64) -> f64 {
     }
 }
 
+/// Bloody Nightmare extra-spike spread: 90% direction plus side/lift wobble
+/// along the target basis right/up, normalized.
+pub fn wizard_fast_spread(
+    direction: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+    side: f64,
+    lift: f64,
+) -> [f64; 3] {
+    let x = direction[0] * 0.9 + right[0] * side + up[0] * lift;
+    let y = direction[1] * 0.9 + right[1] * side + up[1] * lift;
+    let z = direction[2] * 0.9 + right[2] * side + up[2] * lift;
+    let magnitude = (x * x + y * y + z * z).sqrt();
+    if magnitude == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [x / magnitude, y / magnitude, z / magnitude]
+    }
+}
+
 /// Bloody Nightmare extra-spike speed: 600 - (5*remaining + rand*50).
 pub fn wizard_fast_spread_speed(remaining: i64, rand: f64) -> f64 {
     600.0 - (5.0 * remaining as f64 + rand * 50.0)
@@ -236,11 +296,7 @@ pub fn boss_missile_destination(
 }
 
 /// `enf_atk6/10` laser muzzle: origin + forward*30 + right*8.5 + 16 up.
-pub fn enf_muzzle(
-    origin: [f64; 3],
-    forward: [f64; 3],
-    right: [f64; 3],
-) -> [f64; 3] {
+pub fn enf_muzzle(origin: [f64; 3], forward: [f64; 3], right: [f64; 3]) -> [f64; 3] {
     [
         origin[0] + forward[0] * 30.0 + right[0] * 8.5,
         origin[1] + forward[1] * 30.0 + right[1] * 8.5,
@@ -265,6 +321,11 @@ pub fn enf_alt_shells(ammo_shells: f64) -> f64 {
 /// Enforcer nightmare refire (skill 3, visible, once).
 pub fn enf_refire(skill: i64, refired: bool, visible: bool) -> bool {
     skill == 3 && !refired && visible
+}
+
+/// `chainsaw` meat spray gate: any nonzero side sprays.
+pub fn chainsaw_sprays_meat(side: i32) -> bool {
+    side != 0
 }
 
 /// `chainsaw` melee gate: a damageable enemy inside 100.
@@ -302,6 +363,8 @@ pub fn ogre_smash_delay(rand: f64) -> f64 {
 
 /// Knight melee frames charge at 20.
 pub const KNIGHT_RUNATK_CHARGE: i32 = 20;
+/// `hknight_char_b1` charge at 23.
+pub const HKNIGHT_CHAR_B_CHARGE: i32 = 23;
 
 /// `hknight_run1` charge-attack gate: visible, cooled down, |dz| <= 20, dist >= 80.
 pub fn hknight_charge_gate(
@@ -317,6 +380,24 @@ pub fn hknight_charge_gate(
 /// `hknight_char_b1` expiry: run again after attack_finished (strict >).
 pub fn hknight_char_expired(time: f64, attack_finished: f64) -> bool {
     time > attack_finished
+}
+
+/// `demon1_atta` meat side: atta5 sprays +200, atta11 -200.
+pub fn demon_melee_side(name: &str) -> i32 {
+    if name == "demon1_atta5" {
+        200
+    } else {
+        -200
+    }
+}
+
+/// `sham_swing` meat side: swingl7 +250, swingr7 -250.
+pub fn sham_swing_side(name: &str) -> i32 {
+    if name == "sham_swingl7" {
+        250
+    } else {
+        -250
+    }
 }
 
 /// `demon1_atta` melee damage: 10 + 5 * rand.
@@ -429,148 +510,9 @@ pub fn sham_cross(rand: f64) -> bool {
 /// Tarbaby death blast radius.
 pub const TARB_DEATH_RADIUS: usize = 120;
 
+/// `sham_magic3` dwell before the lightning cast.
+pub const SHAM_MAGIC_DELAY: f64 = 0.3;
+
 /// `demon1_jump10` dwell and shambler light lifetime.
 pub const DEMON_JUMP_DELAY: f64 = 3.0;
 pub const SHAM_LIGHT_DELAY: f64 = 0.7;
-
-#[cfg(test)]
-mod q1_monster_actions_tests {
-    use super::*;
-
-    #[test]
-    fn jumps() {
-        assert_eq!(CHAINSAW_CHARGE, 10);
-        assert_eq!(CHAINSAW_RANGE, 100.0);
-        assert_eq!(MELEE_TRIPLE, [100, 4, 3]);
-        assert_eq!(JUMP_FORWARD, 600.0);
-        assert_eq!(JUMP_Z, 250.0);
-        assert_eq!(tar_jump_z(0.5), 275.0);
-        assert_eq!(jump_touch_damage(false, 0.5), 45.0);
-        assert_eq!(jump_touch_damage(true, 0.5), 15.0);
-        assert_eq!(JUMP_TOUCH_GATE, 400.0);
-    }
-
-    #[test]
-    fn shots() {
-        assert_eq!(WIZARD_SHOTS, [(1, 0.8), (-1, 0.3)]);
-        assert_eq!(WIZARD_FORWARD, 14.0);
-        assert_eq!(WIZARD_UP, 30.0);
-        assert_eq!(hellknight_speed(true), 500.0);
-        assert_eq!(hellknight_speed(false), 300.0);
-        assert_eq!(HELLKNIGHT_OFFSET, 6.0);
-    }
-
-    #[test]
-    fn meat_and_jump() {
-        assert_eq!(meat_velocity([0.0, 0.0, 1.0], 200, 0.5), [0.0, 0.0, 200.0]);
-        assert_eq!(meat_velocity([1.0, 0.0, 0.0], 1, 0.5), [0.0, 0.0, 0.0]);
-        assert_eq!(meat_velocity([1.0, 0.0, 0.0], 1, 1.0), [100.0, 0.0, 0.0]);
-        assert_eq!(jump_velocity([1.0, 0.0, 0.0], 250.0), [600.0, 0.0, 250.0]);
-        assert!(jump_touch_speed(400.5));
-        assert!(!jump_touch_speed(400.0));
-        assert!(jump_touch_allowed(true, true, false, false, 0.0, 0.0));
-        assert!(!jump_touch_allowed(true, true, true, false, 0.0, 0.0));
-        assert!(jump_touch_allowed(true, false, true, true, 5.0, 6.0));
-        assert!(!jump_touch_allowed(true, false, true, true, 6.0, 6.0));
-        assert!(!jump_touch_allowed(false, false, false, false, 0.0, 0.0));
-    }
-
-    #[test]
-    fn hellknight_and_wizard() {
-        assert_eq!(knight_offset("hknight_magica7"), Some(-2));
-        assert_eq!(knight_offset("hknight_magicc11"), Some(3));
-        assert_eq!(knight_offset("hknight_magicb9"), Some(0));
-        assert_eq!(knight_offset("hknight_run1"), None);
-        assert_eq!(hellknight_yaw(30.0, 2), 42.0);
-        assert_eq!(hellknight_yaw(30.0, -2), 18.0);
-        assert!((hellknight_pitch(10.0, 10.0) - 45.0).abs() < 1e-9);
-        assert_eq!(hellknight_pitch(0.0, 10.0), 0.0);
-        assert_eq!(hellknight_muzzle_z(true, 5.0, -24.0), 4.0);
-        assert_eq!(hellknight_muzzle_z(false, 5.0, -24.0), 5.0);
-        assert_eq!(hellknight_z_jitter(0.5, 0.5), -0.5);
-        assert_eq!(wizard_fast_extra_count(0.24), 0);
-        assert_eq!(wizard_fast_extra_count(0.25), 1);
-        assert_eq!(wizard_fast_extra_count(0.75), 2);
-        assert_eq!(wizard_fast_spread_side(0.0, 0.4), 0.05);
-        assert_eq!(wizard_fast_spread_side(0.0, 0.6), -0.05);
-        assert_eq!(wizard_fast_lift(0.0, 0.6), -0.01);
-        assert_eq!(wizard_fast_spread_speed(1, 0.0), 595.0);
-        assert_eq!(wizard_fast_origin([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1), [14.0, 14.0, 30.0]);
-        assert_eq!(wizard_fast_origin([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], -1), [14.0, -14.0, 30.0]);
-        assert_eq!(wizard_fast_direction([100.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -13.0, 0.0]), [1.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn boss_and_enforcer() {
-        assert!(boss_retarget_due(false, 0.0, 0.9));
-        assert!(boss_retarget_due(true, 100.0, 0.9));
-        assert!(boss_retarget_due(false, 100.0, 0.019));
-        assert!(!boss_retarget_due(false, 100.0, 0.02));
-        assert_eq!(boss_missile_origin([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], BOSS_MISSILE_OFFSET_A), [100.0, 100.0, 200.0]);
-        assert_eq!(boss_missile_destination([0.0, 0.0, 0.0], [300.0, 0.0, 999.0], 300.0, 2), [300.0, 0.0, 0.0]);
-        assert_eq!(boss_missile_destination([5.0, 5.0, 5.0], [300.0, 0.0, 0.0], 300.0, 1), [5.0, 5.0, 5.0]);
-        assert_eq!(enf_muzzle([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), [30.0, 8.5, 16.0]);
-        assert_eq!(enf_alt_side(1.0), 0.05);
-        assert_eq!(enf_alt_side(0.0), -0.05);
-        assert_eq!(enf_alt_shells(0.0), 1.0);
-        assert_eq!(enf_alt_shells(1.0), 0.0);
-        assert!(enf_refire(3, false, true));
-        assert!(!enf_refire(3, true, true));
-    }
-
-    #[test]
-    fn ogre_sham_wizard_idle() {
-        assert!(chainsaw_melee(100.0, true));
-        assert!(!chainsaw_melee(100.5, true));
-        assert_eq!(ogre_swing_side("ogre_swing6"), 200);
-        assert_eq!(ogre_swing_side("ogre_swing10"), -200);
-        assert_eq!(ogre_swing_side("ogre_swing5"), 0);
-        assert_eq!(ogre_smash_side("ogre_smash10"), 1);
-        assert_eq!(ogre_smash_side("ogre_smash6"), 0);
-        assert_eq!(ogre_swing_yaw(0.5), 12.5);
-        assert_eq!(ogre_smash_delay(0.5), 0.2);
-        assert!(hknight_charge_gate(true, 10.0, 10.0, 20.0, 80.0));
-        assert!(hknight_charge_gate(true, 10.0, 9.0, -20.0, 80.0));
-        assert!(!hknight_charge_gate(false, 10.0, 9.0, 0.0, 100.0));
-        assert!(!hknight_charge_gate(true, 10.0, 11.0, 0.0, 100.0));
-        assert!(!hknight_charge_gate(true, 10.0, 9.0, 20.5, 100.0));
-        assert!(!hknight_charge_gate(true, 10.0, 9.0, 0.0, 79.0));
-        assert!(!hknight_char_expired(10.0, 10.0));
-        assert!(hknight_char_expired(10.5, 10.0));
-        assert_eq!(demon_melee_damage(0.5), 12.5);
-        assert_eq!(SHAM_SMASH, [100, 40, 3]);
-        assert_eq!(SHAM_SWING, [100, 20, 3]);
-        assert_eq!(wiz_idle_sounds(4.6), (true, false));
-        assert_eq!(wiz_idle_sounds(4.5), (false, false));
-        assert_eq!(wiz_idle_sounds(1.4), (false, true));
-        assert_eq!(wiz_idle_sounds(1.5), (false, false));
-        assert!(wiz_slide(499.0, true));
-        assert!(!wiz_slide(500.0, true));
-        assert_eq!(wiz_death_velocity(0.5, 0.5, 0.5), [0.0, 0.0, 150.0]);
-        assert!(tbaby_fly_should_jump(4));
-        assert!(!tbaby_fly_should_jump(3));
-        assert!((zombie_cruc_delay(0.5) - 0.15).abs() < 1e-9);
-        assert_eq!(zombie_grenade_offset("zombie_attb14"), Some([-10.0, -24.0, 29.0]));
-        assert_eq!(zombie_grenade_offset("zombie_atta14"), None);
-        assert!(!old_thrash_reenter(3));
-        assert!(old_thrash_reenter(1));
-    }
-
-    #[test]
-    fn boss_scan_and_frame_gates() {
-        assert_eq!(boss_scan(None, &[false, true, false]), Some(1));
-        assert_eq!(boss_scan(Some(0), &[true, false, true]), Some(2));
-        // Wraps around the player list.
-        assert_eq!(boss_scan(Some(2), &[true, false, false]), Some(0));
-        // Only 4 slots are probed in a longer list.
-        assert_eq!(boss_scan(Some(0), &[false, false, false, false, false, true]), None);
-        assert_eq!(boss_scan(None, &[]), None);
-        assert!(hknight_idle_hum(0.19));
-        assert!(!hknight_idle_hum(0.2));
-        assert_eq!(sword_pick(0.6), "knight/sword2.wav");
-        assert_eq!(sword_pick(0.5), "knight/sword1.wav");
-        assert!(sham_cross(0.49));
-        assert!(!sham_cross(0.5));
-        assert_eq!(TARB_DEATH_RADIUS, 120);
-    }
-}

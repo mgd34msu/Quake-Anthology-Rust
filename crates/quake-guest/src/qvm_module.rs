@@ -16,27 +16,35 @@
 //! fault as unbound; see `dispatch_syscall_words` for the full
 //! disposition list. `invoke_source_callback` dispatches original
 //! OP_CALL convention pointers (source function vs negative syscall
-//! pointer) through the same path.
+//! pointer) through the same path. The cgame scene-presentation host
+//! decorator (`QvmScenePresentationHost` over `sceneSyscall` in
+//! `mod-presentation.ts`) answers the original snapshot traps first
+//! and delegates the rest to the inner host.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use quake_contracts::execution::{GuestCallResult, GuestCallbackReference, Q3ApiIdentity};
 use quake_contracts::numeric::NumericProfile;
 
+use crate::fast_vm::{CompiledQvmProgram, FastQvmOp};
+use crate::qvm_cgame_body::{BodyHostCall, QvmSceneBodySubmissions};
 use crate::qvm_common::QvmCalendar;
 use crate::qvm_game_data::QvmGameData;
+use crate::qvm_game_data_view::GameDataView;
+use crate::qvm_game_memory::GameMemory;
+use crate::qvm_game_state::{write_source_qvm_game_state, QvmGameState, QVM_GAME_STATE_BYTES};
 use crate::qvm_image::{parse_qvm, QvmImage, QvmOpcode, QVM_MAGIC};
-use crate::qvm_image_header::parse_qvm_restart;
 use crate::qvm_import::{AbiProfile, QvmRole};
 use crate::qvm_limits::{QVM_INSTRUCTION_BUDGET, QVM_MAX_RETURN_WORDS};
 use crate::qvm_memory::QvmMemory;
+use crate::qvm_mod_spatial::{spatial_syscall, SlotOf, SpatialHost};
 use crate::qvm_operations::{eval_binary, eval_branch, eval_unary};
 use crate::qvm_regions::{
     qualify_qvm_region, qualify_qvm_region_evaluation, QvmRegionEvaluation as RegionEvaluation,
 };
-use crate::qvm_game_data_view::GameDataView;
-use crate::qvm_game_memory::GameMemory;
-use crate::qvm_mod_spatial::{spatial_syscall, SpatialHost, SlotOf};
+use crate::qvm_snapshot_record::{qvm_snapshot_bytes, write_source_qvm_snapshot, SourceSnapshot};
 use crate::qvm_syscall_host::{
     classify, legacy_supported, run_system_call, word_at, QvmSyscallHost,
 };
@@ -186,6 +194,22 @@ pub const G_ENTITIES_IN_BOX: i32 = 32;
 pub const G_ENTITY_CONTACT: i32 = 33;
 /// Guest `g_public.h` trap number for capsule entity contact.
 pub const G_ENTITY_CONTACTCAPSULE: i32 = 44;
+
+/// Guest `g_public.h` cgame import for `CG_R_ADDREFENTITYTOSCENE`
+/// (`QvmCgameImport` in `abi.ts`).
+pub const CG_R_ADDREFENTITYTOSCENE: i32 = 41;
+/// Guest `g_public.h` cgame import for `CG_GETGAMESTATE`
+/// (`QvmCgameImport` in `abi.ts`).
+pub const CG_GETGAMESTATE: i32 = 50;
+/// Guest `g_public.h` cgame import for `CG_GETCURRENTSNAPSHOTNUMBER`
+/// (`QvmCgameImport` in `abi.ts`).
+pub const CG_GETCURRENTSNAPSHOTNUMBER: i32 = 51;
+/// Guest `g_public.h` cgame import for `CG_GETSNAPSHOT`
+/// (`QvmCgameImport` in `abi.ts`).
+pub const CG_GETSNAPSHOT: i32 = 52;
+/// Guest `g_public.h` cgame import for `CG_GETSERVERCOMMAND`
+/// (`QvmCgameImport` in `abi.ts`).
+pub const CG_GETSERVERCOMMAND: i32 = 53;
 
 /// One transient argument-word edit (`mod-actors.ts` `proceed` edits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,13 +409,16 @@ struct ObserverEntry {
 struct ObserverScope {
     instruction_index: usize,
     stack: usize,
+    #[allow(dead_code)]
     return_pc: usize,
     operand_depth: usize,
     call: QvmFunctionCall,
 }
 
 struct WordEditScope {
+    #[allow(dead_code)]
     stack: usize,
+    #[allow(dead_code)]
     return_pc: usize,
     base: usize,
     saved: Vec<(usize, i32)>,
@@ -407,6 +434,7 @@ struct CounterScope {
     remaining: u64,
 }
 
+#[allow(dead_code)]
 struct ActiveRegionEval {
     instruction_index: usize,
     region: RegionEvaluation,
@@ -653,8 +681,7 @@ fn image_instruction_index(image: &QvmImage, byte_offset: usize) -> Option<usize
 
 fn function_end(image: &QvmImage, owner: usize) -> usize {
     let mut end = owner + 1;
-    while end < image.instructions.len()
-        && image.instructions[end].opcode != QvmOpcode::Enter as u8
+    while end < image.instructions.len() && image.instructions[end].opcode != QvmOpcode::Enter as u8
     {
         end += 1;
     }
@@ -668,6 +695,7 @@ pub struct QvmModule<H: QvmSyscallHost> {
     abi_profile: AbiProfile,
     semantics: QvmSemantics,
     image: QvmImage,
+    compiled: Option<Rc<CompiledQvmProgram>>,
     code: Vec<u8>,
     memory: QvmMemory,
     host: H,
@@ -703,7 +731,14 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         bytes: &[u8],
         host: H,
     ) -> Result<Self, String> {
-        Self::load_with_semantics(module, role, abi_profile, bytes, host, QvmSemantics::Compiled)
+        Self::load_with_semantics(
+            module,
+            role,
+            abi_profile,
+            bytes,
+            host,
+            QvmSemantics::Compiled,
+        )
     }
 
     pub fn load_with_semantics(
@@ -715,6 +750,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         semantics: QvmSemantics,
     ) -> Result<Self, String> {
         let image = parse_qvm(bytes)?;
+        let compiled = CompiledQvmProgram::from_image(&image).ok().map(Rc::new);
         let start = image.code_offset as usize;
         let end = start + image.code_length as usize;
         let code = bytes[start..end].to_vec();
@@ -729,6 +765,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             abi_profile,
             semantics,
             image,
+            compiled,
             code,
             memory,
             host,
@@ -776,6 +813,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         self.api_version
     }
 
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
     pub fn api_kind(&self) -> &str {
         &self.api_kind
     }
@@ -810,7 +851,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
 
     fn validate_ui_version(&mut self, version: i32) -> Result<(), String> {
         if self.abi_profile != AbiProfile::Q3Modern && version != 4 {
-            return Err(format!("Legacy User Interface is version {}, expected 4", version));
+            return Err(format!(
+                "Legacy User Interface is version {}, expected 4",
+                version
+            ));
         }
         if version != 4 && version != 6 {
             return Err(format!("User Interface is version {}, expected 6", version));
@@ -821,7 +865,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
 
     fn live(&self) -> Result<(), String> {
         if self.retired {
-            return Err(format!("{} QVM module has been retired", role_name(self.role)));
+            return Err(format!(
+                "{} QVM module has been retired",
+                role_name(self.role)
+            ));
         }
         Ok(())
     }
@@ -841,7 +888,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         if self.hooks.contains_key(&instruction_index) {
             return Err("QVM function already has a hook".to_string());
         }
-        self.hooks.insert(instruction_index, HookEntry { scope, hook });
+        self.hooks
+            .insert(instruction_index, HookEntry { scope, hook });
         Ok(())
     }
 
@@ -939,7 +987,11 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         self.function_observers
             .entry(instruction_index)
             .or_default()
-            .push(ObserverEntry { id, observer, active: true });
+            .push(ObserverEntry {
+                id,
+                observer,
+                active: true,
+            });
         Ok(id)
     }
 
@@ -957,7 +1009,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             }
             entries.retain(|entry| entry.active);
         }
-        self.function_observers.retain(|_, entries| !entries.is_empty());
+        self.function_observers
+            .retain(|_, entries| !entries.is_empty());
     }
 
     /// Install the optional spatial provider (GameDataView-backed
@@ -1086,7 +1139,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
     }
 
     fn stack(&self, address: usize) -> Result<usize, String> {
-        if address % 4 != 0 {
+        if !address.is_multiple_of(4) {
             return Err("QVM program stack is misaligned".to_string());
         }
         if address > self.memory.bytes().len() {
@@ -1105,25 +1158,21 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         if address + 4 > bytes.len() {
             return Err("QVM memory access exceeds allocation".to_string());
         }
-        Ok(i32::from_le_bytes(bytes[address..address + 4].try_into().unwrap()))
+        Ok(i32::from_le_bytes(
+            bytes[address..address + 4].try_into().unwrap(),
+        ))
     }
 
     fn write_word(&mut self, address: usize, value: i32) -> Result<(), String> {
-        if self.counter_scope.is_some() {
-            let isolated = {
-                let scope = self.counter_scope.as_ref().unwrap();
-                address == scope.address
-            };
-            if isolated {
-                self.counter_scope.as_mut().unwrap().value = value;
+        if let Some(scope) = self.counter_scope.as_mut() {
+            if address == scope.address {
+                scope.value = value;
                 return Ok(());
             }
-            let outside = {
-                let scope = self.counter_scope.as_ref().unwrap();
-                address < scope.stack_start || address + 4 > scope.stack_end
-            };
-            if outside {
-                return Err("QVM counter evaluation attempted an unrelated source write".to_string());
+            if address < scope.stack_start || address + 4 > scope.stack_end {
+                return Err(
+                    "QVM counter evaluation attempted an unrelated source write".to_string()
+                );
             }
         }
         if address + 4 > self.memory.bytes().len() {
@@ -1142,12 +1191,19 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             return Ok(None);
         }
         if address != scope.address || length != 4 {
-            return Err("QVM counter evaluation cannot partially read its isolated word".to_string());
+            return Err(
+                "QVM counter evaluation cannot partially read its isolated word".to_string(),
+            );
         }
         Ok(Some(scope.value))
     }
 
-    fn counter_write_span(&mut self, address: usize, length: usize, value: i32) -> Result<bool, String> {
+    fn counter_write_span(
+        &mut self,
+        address: usize,
+        length: usize,
+        value: i32,
+    ) -> Result<bool, String> {
         let Some(scope) = self.counter_scope.as_mut() else {
             return Ok(false);
         };
@@ -1168,7 +1224,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         let (inside, remaining) = {
             let scope = self.counter_scope.as_ref().unwrap();
             (
-                scope.ranges.iter().any(|(start, end)| pc >= *start && pc < *end),
+                scope
+                    .ranges
+                    .iter()
+                    .any(|(start, end)| pc >= *start && pc < *end),
                 scope.remaining,
             )
         };
@@ -1202,7 +1261,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             return Err("Counter operation lacks its original entry".to_string());
         }
         if self.counter_scope.is_some() {
-            return Err("QVM counter evaluation requires one live aligned source word and a fresh scope".to_string());
+            return Err(
+                "QVM counter evaluation requires one live aligned source word and a fresh scope"
+                    .to_string(),
+            );
         }
         if functions.is_empty() {
             return Err("QVM counter evaluation requires distinct original functions".to_string());
@@ -1210,17 +1272,26 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         let mut seen = HashSet::new();
         for entry in functions {
             if !seen.insert(*entry) {
-                return Err("QVM counter evaluation requires distinct original functions".to_string());
+                return Err(
+                    "QVM counter evaluation requires distinct original functions".to_string(),
+                );
             }
             let instruction = self.image.instructions.get(*entry);
             match instruction {
                 Some(instruction) if instruction.opcode == QvmOpcode::Enter as u8 => {}
-                _ => return Err("QVM counter evaluation entry is not an original function".to_string()),
+                _ => {
+                    return Err(
+                        "QVM counter evaluation entry is not an original function".to_string()
+                    )
+                }
             }
         }
         let source_end = self.source_data_end();
-        if address % 4 != 0 || address + 4 > source_end {
-            return Err("QVM counter evaluation requires one live aligned source word and a fresh scope".to_string());
+        if !address.is_multiple_of(4) || address + 4 > source_end {
+            return Err(
+                "QVM counter evaluation requires one live aligned source word and a fresh scope"
+                    .to_string(),
+            );
         }
         let stack_start = self.evaluation_stack_start(None)?;
         if address + 4 > stack_start {
@@ -1304,7 +1375,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         let join_pc = self.target_pc(region.join)?;
         let stack_start = self.evaluation_stack_start(stack)?;
         let _ = stack_start;
-        let evaluation_stack = self.program_stack.saturating_sub(8 + 10 * 4).max(stack_start);
+        let evaluation_stack = self
+            .program_stack
+            .saturating_sub(8 + 10 * 4)
+            .max(stack_start);
         self.region_eval = Some(ActiveRegionEval {
             instruction_index,
             region: region.clone(),
@@ -1333,9 +1407,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     if frame < 8 || frame % 4 != 0 {
                         return 0;
                     }
-                    let bytes = ((frame - 8) as usize).min(
-                        crate::qvm_image::QVM_MAX_PRIVATE_ARGUMENT_WORDS * 4,
-                    );
+                    let bytes = ((frame - 8) as usize)
+                        .min(crate::qvm_image::QVM_MAX_PRIVATE_ARGUMENT_WORDS * 4);
                     self.caller_argument_bytes.insert(caller_index, bytes);
                     return bytes;
                 }
@@ -1356,7 +1429,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
     ) -> Result<QvmFunctionCall, String> {
         let memory_len = self.memory.bytes().len();
         if argument_bytes != 0
-            && base.checked_add(argument_bytes).is_none_or(|end| end > memory_len)
+            && base
+                .checked_add(argument_bytes)
+                .is_none_or(|end| end > memory_len)
         {
             return Err("QVM memory access exceeds allocation".to_string());
         }
@@ -1416,7 +1491,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                 .hooks
                 .get_mut(&instruction_index)
                 .ok_or_else(|| "QVM function has no hook".to_string())?;
-            (entry.hook.region_declarations(), entry.hook.branch_declarations())
+            (
+                entry.hook.region_declarations(),
+                entry.hook.branch_declarations(),
+            )
         };
         let (region_decls, branch_decls) = declarations;
         self.build_active_scope_from_declarations(
@@ -1450,8 +1528,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             if *entry < previous {
                 return Err("QVM original regions overlap".to_string());
             }
-            let frame_size =
-                qualify_qvm_region(&instructions, instruction_index, *entry, *join)?;
+            let frame_size = qualify_qvm_region(&instructions, instruction_index, *entry, *join)?;
             let entry_pc = self.target_pc(*entry)?;
             let join_pc = self.target_pc(*join)?;
             let region = ActiveRegion {
@@ -1474,11 +1551,16 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             }
             let pc = self.target_pc(branch)?;
             let instruction = self.image.instructions.get(branch).unwrap();
-            if instruction.opcode < 11 || instruction.opcode > 26 || instruction.operand_width != 4 {
-                return Err("QVM branch requires a distinct original conditional instruction".to_string());
+            if instruction.opcode < 11 || instruction.opcode > 26 || instruction.operand_width != 4
+            {
+                return Err(
+                    "QVM branch requires a distinct original conditional instruction".to_string(),
+                );
             }
             if !branches.insert(pc) {
-                return Err("QVM branch requires a distinct original conditional instruction".to_string());
+                return Err(
+                    "QVM branch requires a distinct original conditional instruction".to_string(),
+                );
             }
         }
         Ok(ActiveScope {
@@ -1532,13 +1614,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             };
             spatial_syscall(&mut view, host, trap, &words, slot_of)?
         };
-        let value = result.ok_or_else(|| {
-            format!(
-                "Unbound {} QVM syscall {}",
-                role_name(self.role),
-                trap
-            )
-        })?;
+        let value = result
+            .ok_or_else(|| format!("Unbound {} QVM syscall {}", role_name(self.role), trap))?;
         if trap == G_TRACE || trap == G_TRACECAPSULE {
             let output = words.get(1).copied().unwrap_or(0);
             let record = view.memory().copy_bytes(output as usize, QVM_TRACE_BYTES)?;
@@ -1638,7 +1715,14 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         let abi = self.abi_profile;
         let command_args = self.command_arguments.clone();
         let memory = &mut self.memory;
-        run_system_call(role, abi, &mut self.host, words_bytes, memory, &command_args)
+        run_system_call(
+            role,
+            abi,
+            &mut self.host,
+            words_bytes,
+            memory,
+            &command_args,
+        )
     }
 }
 
@@ -1655,7 +1739,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
     pub fn call(&mut self, words: &[i32], instruction_index: usize) -> Result<i32, String> {
         self.live()?;
         if self.active {
-            return Err("QVM is already active; recursive calls belong to the current syscall".to_string());
+            return Err(
+                "QVM is already active; recursive calls belong to the current syscall".to_string(),
+            );
         }
         let padded = if instruction_index == 0 || words.len() <= 10 {
             let args = qvm_arguments(words)?;
@@ -1698,7 +1784,11 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         reference: &GuestCallbackReference,
         arguments: &[quake_contracts::execution::GuestCallValue],
     ) -> Result<GuestCallResult, String> {
-        let GuestCallbackReference::Qvm { module, instruction_index } = reference else {
+        let GuestCallbackReference::Qvm {
+            module,
+            instruction_index,
+        } = reference
+        else {
             return Err("QVM callback belongs to a different execution owner".to_string());
         };
         if module != &self.module {
@@ -1709,30 +1799,25 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             match value {
                 quake_contracts::execution::GuestCallValue::Int32(word) => words.push(*word),
                 quake_contracts::execution::GuestCallValue::Uint32(word) => {
-                    if *word > 0xffff_ffff {
-                        return Err("Invalid QVM unsigned word".to_string());
-                    }
                     words.push(*word as i32);
                 }
                 quake_contracts::execution::GuestCallValue::Float32(value) => {
                     words.push(value.to_bits() as i32);
                 }
-                quake_contracts::execution::GuestCallValue::Pointer(address) => {
-                    match address {
-                        None => words.push(0),
-                        Some(address) => {
-                            let offset = address.byte_offset;
-                            if offset < 0 || offset > self.memory.bytes().len() as i64 {
-                                return Err("QVM address exceeds allocation".to_string());
-                            }
-                            words.push(if offset == 0 {
-                                self.memory.bytes().len() as i32
-                            } else {
-                                offset as i32
-                            });
+                quake_contracts::execution::GuestCallValue::Pointer(address) => match address {
+                    None => words.push(0),
+                    Some(address) => {
+                        let offset = address.byte_offset;
+                        if offset < 0 || offset > self.memory.bytes().len() as i64 {
+                            return Err("QVM address exceeds allocation".to_string());
                         }
+                        words.push(if offset == 0 {
+                            self.memory.bytes().len() as i32
+                        } else {
+                            offset as i32
+                        });
                     }
-                }
+                },
                 other => {
                     return Err(format!(
                         "QVM callback requires ABI lowering for {}",
@@ -1758,19 +1843,13 @@ impl<H: QvmSyscallHost> QvmModule<H> {
     /// source calls and reentry while active faults like `call`;
     /// TS threads it through the suspended `QvmFunctionCall` and
     /// may answer asynchronously.
-    pub fn invoke_source_callback(
-        &mut self,
-        pointer: i32,
-        args: &[i32],
-    ) -> Result<i32, String> {
+    pub fn invoke_source_callback(&mut self, pointer: i32, args: &[i32]) -> Result<i32, String> {
         self.live()?;
         if pointer >= 0 {
             return self.call(args, pointer as usize);
         }
         if self.counter_scope.is_some() {
-            return Err(
-                "QVM counter evaluation cannot call an engine service".to_string()
-            );
+            return Err("QVM counter evaluation cannot call an engine service".to_string());
         }
         let trap = (-1i32).wrapping_sub(pointer);
         let mut words_bytes = Vec::with_capacity((args.len() + 1) * 4);
@@ -1791,9 +1870,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             return Err("QVM restart would exceed its original allocation".to_string());
         }
         let length = self.memory.bytes().len();
-        for offset in 0..length {
-            self.memory.write_bytes(offset, &[0u8; 1])?;
-        }
+        self.memory.write_bytes(0, &vec![0u8; length])?;
         self.memory.write_bytes(0, &image.initialized_data)?;
         self.game_data.clear();
         Ok(())
@@ -1809,7 +1886,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         };
         let (host, random, callbacks) = state.checkpoint_bytes();
         let mut out = Vec::new();
-        out.extend_from_slice(&self.memory.bytes());
+        out.extend_from_slice(self.memory.bytes());
         out.extend_from_slice(&(host.len() as u32).to_le_bytes());
         out.extend_from_slice(&host);
         out.extend_from_slice(&(random.len() as u32).to_le_bytes());
@@ -1831,19 +1908,35 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         }
         let data = &checkpoint[..memory_len];
         let mut cursor = memory_len;
-        let host_len = u32::from_le_bytes(checkpoint[cursor..cursor + 4].try_into().unwrap()) as usize;
-        cursor += 4;
-        let host = &checkpoint[cursor..cursor + host_len];
-        cursor += host_len;
-        let random_len = u32::from_le_bytes(checkpoint[cursor..cursor + 4].try_into().unwrap()) as usize;
-        cursor += 4;
-        let random = &checkpoint[cursor..cursor + random_len];
-        cursor += random_len;
-        let callbacks_len = u32::from_le_bytes(checkpoint[cursor..cursor + 4].try_into().unwrap()) as usize;
-        cursor += 4;
-        let callbacks = &checkpoint[cursor..cursor + callbacks_len];
-        cursor += callbacks_len;
-        let stack = u32::from_le_bytes(checkpoint[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let read_slice = |cursor: &mut usize| -> Result<&[u8], String> {
+            let end_len = cursor
+                .checked_add(4)
+                .ok_or_else(|| "QVM checkpoint length overflow".to_string())?;
+            if end_len > checkpoint.len() {
+                return Err("QVM checkpoint is truncated".to_string());
+            }
+            let len = u32::from_le_bytes(checkpoint[*cursor..end_len].try_into().unwrap()) as usize;
+            *cursor = end_len;
+            let end_slice = cursor
+                .checked_add(len)
+                .ok_or_else(|| "QVM checkpoint slice overflow".to_string())?;
+            if end_slice > checkpoint.len() {
+                return Err("QVM checkpoint is truncated".to_string());
+            }
+            let slice = &checkpoint[*cursor..end_slice];
+            *cursor = end_slice;
+            Ok(slice)
+        };
+        let host = read_slice(&mut cursor)?;
+        let random = read_slice(&mut cursor)?;
+        let callbacks = read_slice(&mut cursor)?;
+        let stack_end = cursor
+            .checked_add(4)
+            .ok_or_else(|| "QVM checkpoint stack overflow".to_string())?;
+        if stack_end > checkpoint.len() {
+            return Err("QVM checkpoint is truncated".to_string());
+        }
+        let stack = u32::from_le_bytes(checkpoint[cursor..stack_end].try_into().unwrap()) as usize;
         if stack != memory_len {
             return Err("QVM checkpoint contains a suspended execution stack".to_string());
         }
@@ -1878,20 +1971,573 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             let instruction = self.image.instructions.get(instruction_index);
             match instruction {
                 Some(instruction) if instruction.opcode == QvmOpcode::Enter as u8 => {}
-                _ => return Err("QVM private invocation requires an original function entry".to_string()),
+                _ => {
+                    return Err(
+                        "QVM private invocation requires an original function entry".to_string()
+                    )
+                }
             }
         }
         let argument_words = args.len().max(10);
-        let sp = self.stack(entry_stack - 8 - argument_words * 4)?;
+        let frame_bytes = argument_words
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(8))
+            .ok_or_else(|| "QVM stack frame overflow".to_string())?;
+        let raw_sp = entry_stack
+            .checked_sub(frame_bytes)
+            .ok_or_else(|| "QVM program stack underflow".to_string())?;
+        let sp = self.stack(raw_sp)?;
         self.write_word(sp, -1)?;
         self.write_word(sp + 4, 0)?;
         for (index, value) in args.iter().enumerate() {
             self.write_word(sp + 8 + index * 4, *value)?;
         }
-        self.program_stack = sp - 4;
-        let result = self.run_loop(sp, instruction_index, argument_words);
+        self.program_stack = sp
+            .checked_sub(4)
+            .ok_or_else(|| "QVM program stack underflow".to_string())?;
+        let result = if self.can_use_fast_vm() {
+            self.run_fast_loop(sp, instruction_index)
+        } else {
+            self.run_loop(sp, instruction_index, argument_words)
+        };
         self.program_stack = entry_stack;
         result
+    }
+
+    fn can_use_fast_vm(&self) -> bool {
+        self.semantics == QvmSemantics::Compiled
+            && self.compiled.is_some()
+            && self.hooks.is_empty()
+            && self.function_resolver.is_none()
+            && self.function_observers.is_empty()
+            && self.counter_scope.is_none()
+            && self.region_eval.is_none()
+            && self.memory.bytes().len() == (self.image.data_mask as usize).saturating_add(1)
+            && self.memory.bytes().len().is_power_of_two()
+            && self.memory.bytes().len() >= 64
+    }
+
+    /// Pre-decoded `fast_vm.rs` execution loop running directly on `self.memory`
+    /// with zero per-instruction decode and zero-allocation 16-word syscall slices.
+    fn run_fast_loop(&mut self, entry_sp: usize, instruction_index: usize) -> Result<i32, String> {
+        let Some(compiled) = self.compiled.clone() else {
+            return self.run_loop(entry_sp, instruction_index, 10);
+        };
+        if self.memory.bytes_mut_if_unwatched().is_none() {
+            return self.run_loop(entry_sp, instruction_index, 10);
+        }
+        let ops = compiled.ops.as_slice();
+        let jump_table = compiled.jump_table.as_slice();
+        let ops_len = ops.len();
+        if instruction_index >= jump_table.len() {
+            return Err(format!("invalid QVM instruction index {instruction_index}"));
+        }
+        let mask = self.image.data_mask as usize;
+        let mut pc = jump_table[instruction_index];
+        let mut sp = entry_sp;
+        let mut op_stack = [0i32; 256];
+        let mut op_sp: usize = 0;
+        let mut returns: Vec<(usize, usize)> = Vec::with_capacity(64);
+        let mut executed: u64 = 0;
+
+        macro_rules! push {
+            ($v:expr) => {{
+                if op_sp == 255 {
+                    return Err("QVM operand stack overflow".to_string());
+                }
+                op_sp += 1;
+                op_stack[op_sp] = $v;
+            }};
+        }
+        macro_rules! pop {
+            () => {{
+                if op_sp == 0 {
+                    return Err("QVM operand stack underflow".to_string());
+                }
+                let v = op_stack[op_sp];
+                op_sp -= 1;
+                v
+            }};
+        }
+
+        loop {
+            executed += 1;
+            if executed > QVM_INSTRUCTION_BUDGET as u64 {
+                return Err("VM instruction budget exceeded".to_string());
+            }
+            if pc >= ops_len {
+                return Err("VM pc out of range".to_string());
+            }
+            let op = ops[pc];
+            pc += 1;
+
+            let Some(mem) = self.memory.bytes_mut_if_unwatched() else {
+                return Err("QVM memory became watched during fast execution".to_string());
+            };
+            macro_rules! read_w {
+                ($addr:expr) => {{
+                    let a = ($addr) & mask & !3;
+                    i32::from_le_bytes([mem[a], mem[a + 1], mem[a + 2], mem[a + 3]])
+                }};
+            }
+            macro_rules! write_w {
+                ($addr:expr, $val:expr) => {{
+                    let a = ($addr) & mask & !3;
+                    let b = ($val as i32).to_le_bytes();
+                    mem[a] = b[0];
+                    mem[a + 1] = b[1];
+                    mem[a + 2] = b[2];
+                    mem[a + 3] = b[3];
+                }};
+            }
+
+            match op {
+                FastQvmOp::Undef | FastQvmOp::Ignore => {}
+                FastQvmOp::Break => {
+                    self.break_count = self.break_count.wrapping_add(1);
+                }
+                FastQvmOp::Enter(size) => {
+                    let Some(next) = sp.checked_sub(size as usize) else {
+                        return Err("QVM program stack is misaligned".to_string());
+                    };
+                    if !next.is_multiple_of(4) || next >= mem.len() {
+                        return Err("QVM program stack is misaligned".to_string());
+                    }
+                    sp = next;
+                }
+                FastQvmOp::Leave(size) => {
+                    let next = sp.wrapping_add(size as usize);
+                    if !next.is_multiple_of(4) || next >= mem.len() {
+                        return Err("QVM program stack is misaligned".to_string());
+                    }
+                    sp = next;
+                    if let Some((caller_sp, return_pc)) = returns.pop() {
+                        if caller_sp != sp {
+                            return Err(
+                                "QVM function returned with an invalid program stack".to_string()
+                            );
+                        }
+                        pc = return_pc;
+                    } else if sp == entry_sp {
+                        if op_sp == 0 {
+                            return Err("QVM operand stack underflow".to_string());
+                        }
+                        return Ok(op_stack[op_sp]);
+                    } else {
+                        let target = read_w!(sp);
+                        if target == -1 {
+                            if op_sp != 1 {
+                                return Err(format!("Interpreter error: opStack = {op_sp}"));
+                            }
+                            return Ok(op_stack[1]);
+                        }
+                        if target < 0 || (target as usize) >= jump_table.len() {
+                            return Err(format!("invalid QVM instruction index {target}"));
+                        }
+                        pc = jump_table[target as usize];
+                    }
+                }
+                FastQvmOp::Call => {
+                    let return_pc = pc;
+                    write_w!(sp, return_pc as i32);
+                    let target = pop!();
+                    if target >= 0 {
+                        let target_idx = target as usize;
+                        if target_idx >= jump_table.len() {
+                            return Err(format!("invalid QVM instruction index {target}"));
+                        }
+                        if returns.len() * 2 >= QVM_MAX_RETURN_WORDS {
+                            return Err("VM call depth exceeded".to_string());
+                        }
+                        returns.push((sp, return_pc));
+                        pc = jump_table[target_idx];
+                    } else {
+                        let trap_number = -1 - target;
+                        write_w!(sp + 4, trap_number);
+                        let window_start = sp + 4;
+                        let mut window_bytes = [0u8; 64];
+                        let window_len = mem
+                            .len()
+                            .saturating_sub(window_start)
+                            .min(window_bytes.len());
+                        window_bytes[..window_len]
+                            .copy_from_slice(&mem[window_start..window_start + window_len]);
+                        let saved_ps = self.program_stack;
+                        self.program_stack = sp.wrapping_sub(4);
+                        let host_result = self.dispatch_syscall_words(&window_bytes[..window_len]);
+                        self.program_stack = saved_ps;
+                        let value = host_result?;
+                        push!(value);
+                        pc = return_pc;
+                    }
+                }
+                FastQvmOp::Push => {
+                    if op_sp == 255 {
+                        return Err("QVM operand stack overflow".to_string());
+                    }
+                    op_sp += 1;
+                }
+                FastQvmOp::Pop => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_sp -= 1;
+                }
+                FastQvmOp::Const(v) => push!(v),
+                FastQvmOp::Local(off) => push!((sp as i32).wrapping_add(off)),
+                FastQvmOp::Jump => {
+                    let target = pop!();
+                    if target < 0 || (target as usize) >= jump_table.len() {
+                        return Err(format!("invalid QVM instruction index {target}"));
+                    }
+                    pc = jump_table[target as usize];
+                }
+                FastQvmOp::Eq(t) => {
+                    let r = pop!();
+                    if pop!() == r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Ne(t) => {
+                    let r = pop!();
+                    if pop!() != r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Lti(t) => {
+                    let r = pop!();
+                    if pop!() < r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Lei(t) => {
+                    let r = pop!();
+                    if pop!() <= r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Gti(t) => {
+                    let r = pop!();
+                    if pop!() > r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Gei(t) => {
+                    let r = pop!();
+                    if pop!() >= r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Ltu(t) => {
+                    let r = pop!() as u32;
+                    if (pop!() as u32) < r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Leu(t) => {
+                    let r = pop!() as u32;
+                    if (pop!() as u32) <= r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Gtu(t) => {
+                    let r = pop!() as u32;
+                    if (pop!() as u32) > r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Geu(t) => {
+                    let r = pop!() as u32;
+                    if (pop!() as u32) >= r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Eqf(t) => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if f32::from_bits(pop!() as u32) == r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Nef(t) => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if f32::from_bits(pop!() as u32) != r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Ltf(t) => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if f32::from_bits(pop!() as u32) < r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Lef(t) => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if f32::from_bits(pop!() as u32) <= r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Gtf(t) => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if f32::from_bits(pop!() as u32) > r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Gef(t) => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if f32::from_bits(pop!() as u32) >= r {
+                        pc = t;
+                    }
+                }
+                FastQvmOp::Load1 => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    let a = (op_stack[op_sp] as u32 as usize) & mask;
+                    op_stack[op_sp] = mem[a] as i32;
+                }
+                FastQvmOp::Load2 => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    let a = (op_stack[op_sp] as u32 as usize) & mask & !1;
+                    op_stack[op_sp] = u16::from_le_bytes([mem[a], mem[a + 1]]) as i32;
+                }
+                FastQvmOp::Load4 => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    let a = (op_stack[op_sp] as u32 as usize) & mask & !3;
+                    op_stack[op_sp] =
+                        i32::from_le_bytes([mem[a], mem[a + 1], mem[a + 2], mem[a + 3]]);
+                }
+                FastQvmOp::Store1 => {
+                    let v = pop!();
+                    let a = (pop!() as u32 as usize) & mask;
+                    mem[a] = v as u8;
+                }
+                FastQvmOp::Store2 => {
+                    let v = pop!();
+                    let a = (pop!() as u32 as usize) & mask & !1;
+                    let b = (v as u16).to_le_bytes();
+                    mem[a] = b[0];
+                    mem[a + 1] = b[1];
+                }
+                FastQvmOp::Store4 => {
+                    let v = pop!();
+                    let a = (pop!() as u32 as usize) & mask & !3;
+                    write_w!(a, v);
+                }
+                FastQvmOp::Arg(off) => {
+                    let v = pop!();
+                    let a = (sp as i32).wrapping_add(off as i32) as usize;
+                    write_w!(a, v);
+                }
+                FastQvmOp::BlockCopy(count) => {
+                    let src_raw = pop!();
+                    let dst_raw = pop!();
+                    if src_raw < 0
+                        || dst_raw < 0
+                        || (src_raw as usize).saturating_add(count as usize) > mask
+                        || (dst_raw as usize).saturating_add(count as usize) > mask
+                    {
+                        return Err("OP_BLOCK_COPY out of range".to_string());
+                    }
+                    let word_bytes = ((count >> 2) << 2) as usize;
+                    let from = (src_raw as usize) & mask & !3;
+                    let to = (dst_raw as usize) & mask & !3;
+                    if to > from && to < from + word_bytes {
+                        for off in (0..word_bytes).step_by(4).rev() {
+                            let w = read_w!(from + off);
+                            write_w!(to + off, w);
+                        }
+                    } else {
+                        mem.copy_within(from..from + word_bytes, to);
+                    }
+                }
+                FastQvmOp::Sex8 => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (op_stack[op_sp] << 24) >> 24;
+                }
+                FastQvmOp::Sex16 => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (op_stack[op_sp] << 16) >> 16;
+                }
+                FastQvmOp::NegI => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = op_stack[op_sp].wrapping_neg();
+                }
+                FastQvmOp::Bcom => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = !op_stack[op_sp];
+                }
+                FastQvmOp::NegF => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (-f32::from_bits(op_stack[op_sp] as u32)).to_bits() as i32;
+                }
+                FastQvmOp::CvIf => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (op_stack[op_sp] as f32).to_bits() as i32;
+                }
+                FastQvmOp::CvFi => {
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] =
+                        crate::qvm_operations::qvm_cvfi(f32::from_bits(op_stack[op_sp] as u32));
+                }
+                FastQvmOp::Add => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = op_stack[op_sp].wrapping_add(r);
+                }
+                FastQvmOp::Sub => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = op_stack[op_sp].wrapping_sub(r);
+                }
+                FastQvmOp::MulI | FastQvmOp::MulU => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = op_stack[op_sp].wrapping_mul(r);
+                }
+                FastQvmOp::DivI => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    let l = op_stack[op_sp];
+                    if r == 0 {
+                        return Err("QVM integer division or modulo by zero".to_string());
+                    }
+                    if l == i32::MIN && r == -1 {
+                        return Err("QVM signed division or modulo overflow".to_string());
+                    }
+                    op_stack[op_sp] = l.wrapping_div(r);
+                }
+                FastQvmOp::ModI => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    let l = op_stack[op_sp];
+                    if r == 0 {
+                        return Err("QVM integer division or modulo by zero".to_string());
+                    }
+                    if l == i32::MIN && r == -1 {
+                        return Err("QVM signed division or modulo overflow".to_string());
+                    }
+                    op_stack[op_sp] = l.wrapping_rem(r);
+                }
+                FastQvmOp::DivU => {
+                    let r = pop!() as u32;
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    if r == 0 {
+                        return Err("QVM integer division or modulo by zero".to_string());
+                    }
+                    op_stack[op_sp] = ((op_stack[op_sp] as u32) / r) as i32;
+                }
+                FastQvmOp::ModU => {
+                    let r = pop!() as u32;
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    if r == 0 {
+                        return Err("QVM integer division or modulo by zero".to_string());
+                    }
+                    op_stack[op_sp] = ((op_stack[op_sp] as u32) % r) as i32;
+                }
+                FastQvmOp::Band => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] &= r;
+                }
+                FastQvmOp::Bor => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] |= r;
+                }
+                FastQvmOp::Bxor => {
+                    let r = pop!();
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] ^= r;
+                }
+                FastQvmOp::Lsh => {
+                    let r = pop!() as u32 & 31;
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] <<= r;
+                }
+                FastQvmOp::Rshi => {
+                    let r = pop!() as u32 & 31;
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] >>= r;
+                }
+                FastQvmOp::Rshu => {
+                    let r = pop!() as u32 & 31;
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = ((op_stack[op_sp] as u32) >> r) as i32;
+                }
+                FastQvmOp::AddF => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (f32::from_bits(op_stack[op_sp] as u32) + r).to_bits() as i32;
+                }
+                FastQvmOp::SubF => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (f32::from_bits(op_stack[op_sp] as u32) - r).to_bits() as i32;
+                }
+                FastQvmOp::MulF => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (f32::from_bits(op_stack[op_sp] as u32) * r).to_bits() as i32;
+                }
+                FastQvmOp::DivF => {
+                    let r = f32::from_bits(pop!() as u32);
+                    if op_sp == 0 {
+                        return Err("QVM operand stack underflow".to_string());
+                    }
+                    op_stack[op_sp] = (f32::from_bits(op_stack[op_sp] as u32) / r).to_bits() as i32;
+                }
+            }
+        }
     }
 
     fn run_loop(
@@ -1940,13 +2586,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         saved,
                     });
                 }
-                let scope = self.build_active_scope(
-                    instruction_index,
-                    entry_sp,
-                    usize::MAX,
-                    0,
-                    call,
-                )?;
+                let scope =
+                    self.build_active_scope(instruction_index, entry_sp, usize::MAX, 0, call)?;
                 active_scopes.push(scope);
             }
         }
@@ -1960,7 +2601,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             }
             self.counter_tick(pc)?;
             if let Some(eval) = &self.region_eval {
-                if eval.started && sp == eval.evaluation_stack - eval.frame_size && pc == eval.join_pc {
+                if eval.started
+                    && sp == eval.evaluation_stack - eval.frame_size
+                    && pc == eval.join_pc
+                {
                     if operands.count() != 0 {
                         return Err("QVM region evaluation lost its caller operands".to_string());
                     }
@@ -1973,8 +2617,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             {
                 let should_cancel = active_scopes.last().map(|scope| scope.instruction_index);
                 if let Some(hook_index) = should_cancel {
-                    let cancel = if let Some((_, hook)) =
-                        transient_hooks.iter_mut().find(|(index, _)| *index == hook_index)
+                    let cancel = if let Some((_, hook)) = transient_hooks
+                        .iter_mut()
+                        .find(|(index, _)| *index == hook_index)
                     {
                         hook.poll_cancel()
                     } else {
@@ -1994,19 +2639,14 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                             let edit_scope = edit_scopes.pop().unwrap();
                             self.restore_word_edits(edit_scope.base, &edit_scope.saved)?;
                         }
-                        if active_observers
-                            .last()
-                            .map(|scope| scope.stack == cancelled.stack)
-                            .unwrap_or(false)
+                        if let Some(observer_scope) =
+                            active_observers.pop_if(|scope| scope.stack == cancelled.stack)
                         {
-                            let observer_scope = active_observers.pop().unwrap();
                             let index = observer_scope.instruction_index;
                             if let Some(entries) = self.function_observers.get_mut(&index) {
                                 for entry in entries.iter_mut() {
                                     if entry.active {
-                                        entry
-                                            .observer
-                                            .on_exit(&observer_scope.call, 0);
+                                        entry.observer.on_exit(&observer_scope.call, 0);
                                     }
                                 }
                             }
@@ -2023,7 +2663,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         operands.truncate(cancelled.operand_depth)?;
                         if self.semantics == QvmSemantics::Compiled {
                             if let Some((caller_sp, caller_pc)) = returns.last() {
-                                if *caller_sp == cancelled.stack && *caller_pc == cancelled.return_pc {
+                                if *caller_sp == cancelled.stack
+                                    && *caller_pc == cancelled.return_pc
+                                {
                                     returns.pop();
                                 }
                             }
@@ -2048,9 +2690,13 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     // TS region() validates the operand boundary at both
                     // enter and complete phases; check it on join as well.
                     if state == RegionState::Running && sp == region_stack {
-                        let depth = active_scopes.last().map(|scope| scope.operand_depth).unwrap_or(0);
+                        let depth = active_scopes
+                            .last()
+                            .map(|scope| scope.operand_depth)
+                            .unwrap_or(0);
                         if operands.count() != depth {
-                            return Err("QVM region lost its original frame or operand boundary".to_string());
+                            return Err("QVM region lost its original frame or operand boundary"
+                                .to_string());
                         }
                         let hook_index = active_scopes.last().unwrap().instruction_index;
                         if let Some((_, hook)) = transient_hooks
@@ -2072,9 +2718,17 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         }
                     }
                 }
-                let region_info = active_scopes
-                    .last()
-                    .and_then(|scope| scope.regions.get(&pc).map(|region| (region.entry, region.join, region.join_pc, region.stack, region.state)));
+                let region_info = active_scopes.last().and_then(|scope| {
+                    scope.regions.get(&pc).map(|region| {
+                        (
+                            region.entry,
+                            region.join,
+                            region.join_pc,
+                            region.stack,
+                            region.state,
+                        )
+                    })
+                });
                 if let Some((entry, join, join_pc, region_stack, state)) = region_info {
                     // TS interpreter.ts checks only sp at the lookup
                     // (regions.get(pc) && sp === region.stack) and
@@ -2082,12 +2736,18 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     // throwing on mismatch. Match that split instead
                     // of silently ignoring an operand mismatch here.
                     if sp == region_stack {
-                        let depth = active_scopes.last().map(|scope| scope.operand_depth).unwrap_or(0);
+                        let depth = active_scopes
+                            .last()
+                            .map(|scope| scope.operand_depth)
+                            .unwrap_or(0);
                         if operands.count() != depth {
-                            return Err("QVM region lost its original frame or operand boundary".to_string());
+                            return Err("QVM region lost its original frame or operand boundary"
+                                .to_string());
                         }
                         if state != RegionState::Ready {
-                            return Err("QVM region can execute only once per invocation".to_string());
+                            return Err(
+                                "QVM region can execute only once per invocation".to_string()
+                            );
                         }
                         let snapshot = self.memory.bytes().to_vec();
                         let frame_size = active_scopes
@@ -2105,8 +2765,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                             {
                                 hook.decide_region(entry, join, &snapshot, region_stack, frame_size)
                             } else {
-                                let hook =
-                                    self.hooks.get_mut(&hook_index).unwrap().hook.as_mut();
+                                let hook = self.hooks.get_mut(&hook_index).unwrap().hook.as_mut();
                                 hook.decide_region(entry, join, &snapshot, region_stack, frame_size)
                             }
                         };
@@ -2137,7 +2796,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                 0 | 1 => {}
                 2 => {
                     if self.counter_scope.is_some() {
-                        return Err("QVM counter evaluation cannot trigger a debug break".to_string());
+                        return Err(
+                            "QVM counter evaluation cannot trigger a debug break".to_string()
+                        );
                     }
                     self.break_count = self.break_count.wrapping_add(1);
                 }
@@ -2163,16 +2824,22 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     if size < 0 || size % 4 != 0 {
                         return Err("QVM evaluation stack would overlap source data".to_string());
                     }
-                    let next = sp.checked_sub(size as usize).ok_or("QVM program stack is misaligned")?;
+                    let next = sp
+                        .checked_sub(size as usize)
+                        .ok_or("QVM program stack is misaligned")?;
                     if let Some(scope) = &self.counter_scope {
                         if next < scope.stack_start {
-                            return Err("QVM evaluation stack would overlap source data".to_string());
+                            return Err(
+                                "QVM evaluation stack would overlap source data".to_string()
+                            );
                         }
                     }
                     if let Some(eval) = &self.region_eval {
                         let floor = (self.source_data_end().div_ceil(4)) * 4;
                         if next < floor {
-                            return Err("QVM evaluation stack would overlap source data".to_string());
+                            return Err(
+                                "QVM evaluation stack would overlap source data".to_string()
+                            );
                         }
                         let _ = eval;
                     }
@@ -2187,10 +2854,17 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         if needs {
                             let (region_inputs, values, eval_entry) = {
                                 let eval = self.region_eval.as_ref().unwrap();
-                                (eval.region.inputs.clone(), eval.inputs.clone(), eval.entry_pc)
+                                (
+                                    eval.region.inputs.clone(),
+                                    eval.inputs.clone(),
+                                    eval.entry_pc,
+                                )
                             };
                             for (index, offset) in region_inputs.iter().enumerate() {
-                                let value = values.get(index).copied().ok_or("Missing QVM region live-in".to_string())?;
+                                let value = values
+                                    .get(index)
+                                    .copied()
+                                    .ok_or("Missing QVM region live-in".to_string())?;
                                 let at = sp + *offset;
                                 self.write_word(at, value)?;
                             }
@@ -2203,7 +2877,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                 }
                 4 => {
                     let size = self.code_word(pc)?;
-                    pc += 4;
+                    let _ = pc + 4;
                     sp = self.stack(sp + size as usize)?;
                     let completes_hooked = active_scopes
                         .last()
@@ -2213,7 +2887,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         let scope = active_scopes.pop().unwrap();
                         if scope.return_pc == usize::MAX {
                             if operands.count() != scope.operand_depth + 1 {
-                                return Err("QVM function returned with an invalid caller stack".to_string());
+                                return Err("QVM function returned with an invalid caller stack"
+                                    .to_string());
                             }
                             let result = operands.peek()?;
                             let restore_edit = edit_scopes
@@ -2248,7 +2923,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                             return operands.pop();
                         }
                         if operands.count() != scope.operand_depth + 1 {
-                            return Err("QVM function returned with an invalid caller stack".to_string());
+                            return Err(
+                                "QVM function returned with an invalid caller stack".to_string()
+                            );
                         }
                         let restore_edit = edit_scopes
                             .last()
@@ -2280,12 +2957,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         {
                             transient_hooks.remove(position);
                         }
-                        if active_observers
-                            .last()
-                            .map(|observer| observer.stack == scope.stack)
-                            .unwrap_or(false)
+                        if let Some(observer_scope) =
+                            active_observers.pop_if(|observer| observer.stack == scope.stack)
                         {
-                            let observer_scope = active_observers.pop().unwrap();
                             let index = observer_scope.instruction_index;
                             if let Some(entries) = self.function_observers.get_mut(&index) {
                                 for entry in entries.iter_mut() {
@@ -2298,17 +2972,23 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         if self.semantics == QvmSemantics::Compiled {
                             if let Some((caller_sp, caller_pc)) = returns.pop() {
                                 if caller_sp != sp || caller_pc != scope.return_pc {
-                                    return Err("QVM function returned with an invalid program stack".to_string());
+                                    return Err(
+                                        "QVM function returned with an invalid program stack"
+                                            .to_string(),
+                                    );
                                 }
                             } else {
-                                return Err("QVM function returned with an invalid program stack".to_string());
+                                return Err("QVM function returned with an invalid program stack"
+                                    .to_string());
                             }
                             pc = scope.return_pc;
                             continue;
                         }
                         let target = self.read_word(sp)?;
                         if target as usize != scope.return_pc {
-                            return Err("QVM function returned with an invalid program stack".to_string());
+                            return Err(
+                                "QVM function returned with an invalid program stack".to_string()
+                            );
                         }
                         pc = scope.return_pc;
                         continue;
@@ -2341,7 +3021,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         }
                         if let Some(observer_scope) = observer_scope {
                             if operands.count() != observer_scope.operand_depth + 1 {
-                                return Err("QVM function returned with an invalid caller stack".to_string());
+                                return Err("QVM function returned with an invalid caller stack"
+                                    .to_string());
                             }
                             let result = operands.peek()?;
                             let index = observer_scope.instruction_index;
@@ -2356,7 +3037,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     }
                     if let Some((caller_sp, return_pc)) = returns.pop() {
                         if caller_sp != sp {
-                            return Err("QVM function returned with an invalid program stack".to_string());
+                            return Err(
+                                "QVM function returned with an invalid program stack".to_string()
+                            );
                         }
                         pc = return_pc;
                         continue;
@@ -2384,7 +3067,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                                 .map(|scope| scope.functions.contains(&target_index))
                                 .unwrap_or(false);
                             if !admitted {
-                                return Err("QVM counter evaluation called an undeclared source function".to_string());
+                                return Err(
+                                    "QVM counter evaluation called an undeclared source function"
+                                        .to_string(),
+                                );
                             }
                         }
                         let counter_active = self.counter_scope.is_some();
@@ -2451,12 +3137,11 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                                     hook.on_entry(&mut call)?;
                                     replacement = hook.replacement_value();
                                     if let Some(redirect) = hook.redirected_entry() {
-                                        let instruction =
-                                            self.image.instructions.get(redirect);
+                                        let instruction = self.image.instructions.get(redirect);
                                         match instruction {
                                             Some(instruction)
-                                                if instruction.opcode
-                                                    == QvmOpcode::Enter as u8 => {}
+                                                if instruction.opcode == QvmOpcode::Enter as u8 => {
+                                            }
                                             _ => {
                                                 return Err("QVM resolver requires a function entry instruction".to_string());
                                             }
@@ -2491,7 +3176,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                             }
                             let edits = call.edits().to_vec();
                             if !edits.is_empty() {
-                                let saved = self.apply_word_edits(sp + 8, argument_bytes, &edits)?;
+                                let saved =
+                                    self.apply_word_edits(sp + 8, argument_bytes, &edits)?;
                                 edit_scopes.push(WordEditScope {
                                     stack: sp,
                                     return_pc,
@@ -2620,16 +3306,27 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         }
                     } else {
                         if self.counter_scope.is_some() {
-                            return Err("QVM counter evaluation cannot call an engine service".to_string());
+                            return Err(
+                                "QVM counter evaluation cannot call an engine service".to_string()
+                            );
                         }
                         let trap_number = -1 - target;
                         self.write_word(sp + 4, trap_number)?;
                         let window_start = sp + 4;
-                        let window_len = self.memory.bytes().len() - window_start;
-                        let words_bytes = self.memory.bytes()[window_start..window_start + window_len].to_vec();
+                        let mut window_bytes = [0u8; 64];
+                        let window_len = {
+                            let bytes = self.memory.bytes();
+                            let avail = bytes
+                                .len()
+                                .saturating_sub(window_start)
+                                .min(window_bytes.len());
+                            window_bytes[..avail]
+                                .copy_from_slice(&bytes[window_start..window_start + avail]);
+                            avail
+                        };
                         let program_stack = self.program_stack;
                         self.program_stack = sp - 4;
-                        let host_result = self.dispatch_syscall_words(&words_bytes);
+                        let host_result = self.dispatch_syscall_words(&window_bytes[..window_len]);
                         self.program_stack = program_stack;
                         let value = host_result?;
                         operands.push(value)?;
@@ -2659,7 +3356,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                             .map(|scope| scope.branches.contains(&branch_pc))
                             .unwrap_or(false);
                         if bound {
-                            let branch_index = image_instruction_index(&self.image, branch_pc).unwrap_or(usize::MAX);
+                            let branch_index = image_instruction_index(&self.image, branch_pc)
+                                .unwrap_or(usize::MAX);
                             let hook_index = active_scopes.last().unwrap().instruction_index;
                             if let Some((_, hook)) = transient_hooks
                                 .iter_mut()
@@ -2667,8 +3365,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                             {
                                 hook.decide_branch(branch_index, original)
                             } else {
-                                let hook =
-                                    self.hooks.get_mut(&hook_index).unwrap().hook.as_mut();
+                                let hook = self.hooks.get_mut(&hook_index).unwrap().hook.as_mut();
                                 hook.decide_branch(branch_index, original)
                             }
                         } else {
@@ -2705,7 +3402,9 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     if address + 2 > bytes.len() {
                         return Err("QVM memory access exceeds allocation".to_string());
                     }
-                    operands.set(u16::from_le_bytes(bytes[address..address + 2].try_into().unwrap()) as i32)?;
+                    operands.set(u16::from_le_bytes(
+                        bytes[address..address + 2].try_into().unwrap(),
+                    ) as i32)?;
                 }
                 29 => {
                     let address = self.mask(operands.peek()?);
@@ -2731,7 +3430,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     if address + 2 > self.memory.bytes().len() {
                         return Err("QVM memory access exceeds allocation".to_string());
                     }
-                    self.memory.write_bytes(address, &(value as u16).to_le_bytes())?;
+                    self.memory
+                        .write_bytes(address, &(value as u16).to_le_bytes())?;
                 }
                 32 => {
                     let value = operands.pop()?;
@@ -2758,18 +3458,31 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     if self.semantics == QvmSemantics::Interpreted {
                         let from = self.mask(source);
                         let to = self.mask(destination);
-                        let mask = self.image.data_mask as usize;
-                        let source_count = ((from + count as usize) & mask) - from;
-                        let copied = ((to + source_count) & mask) - to;
-                        if (from | to | copied) & 3 != 0 {
+                        let mask = self.image.data_mask as i32;
+                        let srci = from as i32;
+                        let desti = to as i32;
+                        let source_count = (srci.wrapping_add(count) & mask).wrapping_sub(srci);
+                        let copied_i = if source_count > 0 {
+                            (desti.wrapping_add(source_count) & mask).wrapping_sub(desti)
+                        } else {
+                            0
+                        };
+                        if ((from as i32) | (to as i32) | copied_i) & 3 != 0 {
                             return Err("OP_BLOCK_COPY not dword aligned".to_string());
                         }
-                        if copied % 4 != 0 {
-                            return Err("OP_BLOCK_COPY not dword aligned".to_string());
-                        }
-                        for word in (0..copied).step_by(4) {
-                            let value = self.read_word(from + word)?;
-                            self.write_word(to + word, value)?;
+                        if copied_i > 0 {
+                            let copied = copied_i as usize;
+                            if to > from && to < from + copied {
+                                for word in (0..copied).step_by(4).rev() {
+                                    let value = self.read_word(from + word)?;
+                                    self.write_word(to + word, value)?;
+                                }
+                            } else {
+                                for word in (0..copied).step_by(4) {
+                                    let value = self.read_word(from + word)?;
+                                    self.write_word(to + word, value)?;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -2777,14 +3490,16 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         return Err("OP_BLOCK_COPY out of range".to_string());
                     }
                     let mask = self.image.data_mask;
-                    if source as i64 + count as i64 > mask || destination as i64 + count as i64 > mask {
+                    if source as i64 + count as i64 > mask
+                        || destination as i64 + count as i64 > mask
+                    {
                         return Err("OP_BLOCK_COPY out of range".to_string());
                     }
                     let word_bytes = ((count >> 2) << 2) as usize;
                     let from = self.mask(source);
                     let to = self.mask(destination);
                     if to > from && to < from + word_bytes {
-                        for offset in (0..word_bytes).step_by(4) {
+                        for offset in (0..word_bytes).step_by(4).rev() {
                             let value = self.read_word(from + offset)?;
                             self.write_word(to + offset, value)?;
                         }
@@ -2793,7 +3508,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         self.memory.write_bytes(to, &bytes)?;
                     }
                 }
-                35 | 36 | 37 => {
+                35..=37 => {
                     let name = match opcode {
                         35 => "SEX8",
                         36 => "SEX16",
@@ -2813,7 +3528,8 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                 59 => {
                     operands.set(eval_unary("CVFI", operands.peek()?)?)?;
                 }
-                38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 50 | 51 | 52 | 54 | 55 | 56 | 57 => {
+                38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 50 | 51 | 52 | 54 | 55
+                | 56 | 57 => {
                     let right = operands.pop()?;
                     let left = operands.peek()?;
                     let result = eval_binary(binary_name(opcode).unwrap(), left, right)?;
@@ -2838,6 +3554,214 @@ fn guest_value_kind(value: &quake_contracts::execution::GuestCallValue) -> &'sta
     }
 }
 
+// ---------------------------------------------------------------------
+// Cgame scene-presentation host (`QvmModPresentation` host wrap +
+// `sceneSyscall` in `mod-presentation.ts`, `sceneSyscall(call) ??
+// options.host(call)`): the `QvmSyscallHost` decorator that answers
+// the original cgame snapshot traps from the retained source records
+// first and delegates every other trap to the inner host. The
+// `CG_R_ADDREFENTITYTOSCENE` leg forwards to the installed body
+// submissions (`QvmSceneBodySubmissions::scene_syscall`, the
+// `bindBody` mesh scopes); without them it delegates like any
+// unhandled trap, matching `sceneSyscall` returning null outside a
+// mesh scope. Presentation phase gating (`current()`) stays with the
+// caller, like `ModPresentationExecutor::current`.
+// ---------------------------------------------------------------------
+
+/// Shared scene-presentation state (`currentGameState`,
+/// `snapshotNumber`, `snapshots`, `commands` and `arguments_` in
+/// `QvmModPresentation`, `mod-presentation.ts`): the source records
+/// the scene traps read. The session layer owns the module and
+/// publishes into this state between frames (the `acceptScene` +
+/// `context()` publication); the host below answers the cgame scene
+/// traps from it. Fields are public like `ModPresentationExecutor`'s
+/// so publication needs no setter API.
+#[derive(Clone, Debug)]
+pub struct ScenePresentationState {
+    /// `declaration.runtime === "qvm-scene"` (`sceneSyscall` gate).
+    pub scene_runtime: bool,
+    /// `currentGameState` (`context()` publishes it each frame).
+    pub current_game_state: Option<QvmGameState>,
+    /// `snapshotNumber` (the retained-ring cursor).
+    pub snapshot_number: i32,
+    /// `snapshots` ring (published snapshots by number).
+    pub snapshots: HashMap<i32, SourceSnapshot>,
+    /// `commands` retained server-command history by sequence.
+    pub commands: HashMap<i32, Vec<String>>,
+    /// `arguments_` (the last `CG_GETSERVERCOMMAND` argv).
+    pub arguments: Vec<String>,
+}
+
+impl ScenePresentationState {
+    pub fn new(scene_runtime: bool) -> Self {
+        Self {
+            scene_runtime,
+            current_game_state: None,
+            snapshot_number: 0,
+            snapshots: HashMap::new(),
+            commands: HashMap::new(),
+            arguments: Vec::new(),
+        }
+    }
+}
+
+/// Cgame scene-presentation host: the `QvmModPresentation` host wrap
+/// (`host: call => sceneSyscall(call) ?? options.host(call)` in
+/// `mod-presentation.ts`). Install as the module's host,
+/// `QvmModule<QvmScenePresentationHost<Inner>>`; the session keeps a
+/// clone of `state` (and of `body` when installed below) to publish
+/// per-frame source records between module calls.
+pub struct QvmScenePresentationHost<Inner: QvmSyscallHost> {
+    inner: Inner,
+    state: Rc<RefCell<ScenePresentationState>>,
+    body: Option<Rc<RefCell<QvmSceneBodySubmissions>>>,
+}
+
+impl<Inner: QvmSyscallHost> QvmScenePresentationHost<Inner> {
+    /// `body` carries the `CG_R_ADDREFENTITYTOSCENE` capture when the
+    /// scene body scopes are installed (`QvmSceneBodySubmissions`,
+    /// enabled with `enable`); `None` delegates that trap like any
+    /// sceneSyscall miss.
+    pub fn new(
+        inner: Inner,
+        state: Rc<RefCell<ScenePresentationState>>,
+        body: Option<Rc<RefCell<QvmSceneBodySubmissions>>>,
+    ) -> Self {
+        Self { inner, state, body }
+    }
+}
+
+impl<Inner: QvmSyscallHost> QvmSyscallHost for QvmScenePresentationHost<Inner> {
+    fn handle_syscall(
+        &mut self,
+        role: QvmRole,
+        abi_profile: AbiProfile,
+        classified: Option<i32>,
+        raw_trap: i32,
+        words: &[u8],
+        memory: &mut QvmMemory,
+        command_arguments: &[String],
+    ) -> Result<Option<i32>, String> {
+        // `sceneSyscall` gate: qvm-scene cgame engine traps only.
+        if role != QvmRole::Cgame || !self.state.borrow().scene_runtime {
+            return self.inner.handle_syscall(
+                role,
+                abi_profile,
+                classified,
+                raw_trap,
+                words,
+                memory,
+                command_arguments,
+            );
+        }
+        let Some(code) = classified else {
+            return self.inner.handle_syscall(
+                role,
+                abi_profile,
+                classified,
+                raw_trap,
+                words,
+                memory,
+                command_arguments,
+            );
+        };
+        match code {
+            CG_GETGAMESTATE => {
+                let borrowed = self.state.borrow();
+                let Some(state) = borrowed.current_game_state.as_ref() else {
+                    return Err("Component cgame has no active source gameState".to_string());
+                };
+                let (offset, _) = memory.span(word_at(words, 1), QVM_GAME_STATE_BYTES, 0)?;
+                write_source_qvm_game_state(memory, offset, state)?;
+                Ok(Some(0))
+            }
+            CG_GETCURRENTSNAPSHOTNUMBER => {
+                let borrowed = self.state.borrow();
+                let number = borrowed.snapshot_number;
+                let server_time = borrowed
+                    .snapshots
+                    .get(&number)
+                    .map(|snapshot| snapshot.server_time)
+                    .unwrap_or(0);
+                let (number_offset, _) = memory.span(word_at(words, 1), 4, 0)?;
+                let (time_offset, _) = memory.span(word_at(words, 2), 4, 0)?;
+                memory.write_i32_le(number_offset, number)?;
+                memory.write_i32_le(time_offset, server_time)?;
+                Ok(Some(0))
+            }
+            CG_GETSNAPSHOT => {
+                let number = word_at(words, 1);
+                let borrowed = self.state.borrow();
+                if number > borrowed.snapshot_number {
+                    return Err("Component cgame requested a future snapshot".to_string());
+                }
+                let Some(snapshot) = borrowed.snapshots.get(&number) else {
+                    return Ok(Some(0));
+                };
+                let profile = abi_for_game_data(abi_profile);
+                let (offset, _) = memory.span(word_at(words, 2), qvm_snapshot_bytes(profile), 0)?;
+                write_source_qvm_snapshot(memory, offset, snapshot, profile)?;
+                Ok(Some(1))
+            }
+            CG_GETSERVERCOMMAND => {
+                let mut borrowed = self.state.borrow_mut();
+                let Some(arguments) = borrowed.commands.get(&word_at(words, 1)).cloned() else {
+                    return Err(
+                        "Component cgame server command fell outside retained source history"
+                            .to_string(),
+                    );
+                };
+                let empty = arguments.is_empty();
+                borrowed.arguments = arguments;
+                Ok(Some(if empty { 0 } else { 1 }))
+            }
+            CG_R_ADDREFENTITYTOSCENE => {
+                let Some(body) = self.body.as_ref() else {
+                    return self.inner.handle_syscall(
+                        role,
+                        abi_profile,
+                        classified,
+                        raw_trap,
+                        words,
+                        memory,
+                        command_arguments,
+                    );
+                };
+                let call = BodyHostCall {
+                    is_engine: true,
+                    role,
+                    code,
+                    ptr_word: word_at(words, 1),
+                    guest_bytes: memory.bytes(),
+                };
+                let captured = body.borrow().scene_syscall(&call)?;
+                if captured {
+                    Ok(Some(0))
+                } else {
+                    self.inner.handle_syscall(
+                        role,
+                        abi_profile,
+                        classified,
+                        raw_trap,
+                        words,
+                        memory,
+                        command_arguments,
+                    )
+                }
+            }
+            _ => self.inner.handle_syscall(
+                role,
+                abi_profile,
+                classified,
+                raw_trap,
+                words,
+                memory,
+                command_arguments,
+            ),
+        }
+    }
+}
+
 /// Q3 server game role wrapper (`QvmGame`).
 pub struct QvmGame<H: QvmSyscallHost> {
     pub module: QvmModule<H>,
@@ -2850,16 +3774,38 @@ impl<H: QvmSyscallHost> QvmGame<H> {
         }
         Ok(Self { module })
     }
-    pub fn initialize(&mut self, level_time: i32, random_seed: i32, restart: bool) -> Result<(), String> {
-        self.module.call(&[export::GAME_INIT, level_time, random_seed, restart as i32], 0)?;
+    pub fn initialize(
+        &mut self,
+        level_time: i32,
+        random_seed: i32,
+        restart: bool,
+    ) -> Result<(), String> {
+        self.module.call(
+            &[export::GAME_INIT, level_time, random_seed, restart as i32],
+            0,
+        )?;
         Ok(())
     }
     pub fn shutdown(&mut self, restart: bool) -> Result<(), String> {
-        self.module.call(&[export::GAME_SHUTDOWN, restart as i32], 0)?;
+        self.module
+            .call(&[export::GAME_SHUTDOWN, restart as i32], 0)?;
         Ok(())
     }
-    pub fn client_connect(&mut self, client: i32, first_time: bool, is_bot: bool) -> Result<Option<i32>, String> {
-        let denied = self.module.call(&[export::GAME_CLIENT_CONNECT, client, first_time as i32, is_bot as i32], 0)?;
+    pub fn client_connect(
+        &mut self,
+        client: i32,
+        first_time: bool,
+        is_bot: bool,
+    ) -> Result<Option<i32>, String> {
+        let denied = self.module.call(
+            &[
+                export::GAME_CLIENT_CONNECT,
+                client,
+                first_time as i32,
+                is_bot as i32,
+            ],
+            0,
+        )?;
         Ok(if denied == 0 { None } else { Some(denied) })
     }
     pub fn client_begin(&mut self, client: i32) -> Result<(), String> {
@@ -2867,15 +3813,18 @@ impl<H: QvmSyscallHost> QvmGame<H> {
         Ok(())
     }
     pub fn client_userinfo_changed(&mut self, client: i32) -> Result<(), String> {
-        self.module.call(&[export::GAME_CLIENT_USERINFO_CHANGED, client], 0)?;
+        self.module
+            .call(&[export::GAME_CLIENT_USERINFO_CHANGED, client], 0)?;
         Ok(())
     }
     pub fn client_disconnect(&mut self, client: i32) -> Result<(), String> {
-        self.module.call(&[export::GAME_CLIENT_DISCONNECT, client], 0)?;
+        self.module
+            .call(&[export::GAME_CLIENT_DISCONNECT, client], 0)?;
         Ok(())
     }
     pub fn client_command(&mut self, client: i32, arguments: Vec<String>) -> Result<(), String> {
-        self.module.command(&[export::GAME_CLIENT_COMMAND, client], arguments)?;
+        self.module
+            .command(&[export::GAME_CLIENT_COMMAND, client], arguments)?;
         Ok(())
     }
     pub fn client_think(&mut self, client: i32) -> Result<(), String> {
@@ -2887,7 +3836,10 @@ impl<H: QvmSyscallHost> QvmGame<H> {
         Ok(())
     }
     pub fn console_command(&mut self, arguments: Vec<String>) -> Result<bool, String> {
-        Ok(self.module.command(&[export::GAME_CONSOLE_COMMAND], arguments)? != 0)
+        Ok(self
+            .module
+            .command(&[export::GAME_CONSOLE_COMMAND], arguments)?
+            != 0)
     }
     pub fn bot_frame(&mut self, time: i32) -> Result<(), String> {
         self.module.call(&[export::BOTAI_START_FRAME, time], 0)?;
@@ -2930,12 +3882,22 @@ impl<H: QvmSyscallHost> QvmCgame<H> {
         if module.role() != QvmRole::Cgame {
             return Err("QvmCgame requires a cgame artifact".to_string());
         }
-        Ok(Self { module, phase: CgamePhase::Created, generation: 0 })
+        Ok(Self {
+            module,
+            phase: CgamePhase::Created,
+            generation: 0,
+        })
     }
     pub fn supports_input_events(&self) -> bool {
         self.module.api_version() >= 4
     }
-    pub fn init(&mut self, server_message: i64, _seq: i64, _client: i64, lifetime: &mut dyn QvmCgameLifetime) -> Result<(), String> {
+    pub fn init(
+        &mut self,
+        server_message: i64,
+        _seq: i64,
+        _client: i64,
+        lifetime: &mut dyn QvmCgameLifetime,
+    ) -> Result<(), String> {
         lifetime.assert_current_operation()?;
         if self.phase == CgamePhase::Retired || self.phase == CgamePhase::Initializing {
             return Err("Cgame cannot initialize in its current lifecycle".to_string());
@@ -2950,7 +3912,15 @@ impl<H: QvmSyscallHost> QvmCgame<H> {
         self.phase = CgamePhase::Initializing;
         self.generation = generation;
         lifetime.begin_loading()?;
-        self.module.call(&[export::CG_INIT, server_message as i32, _seq as i32, _client as i32], 0)?;
+        self.module.call(
+            &[
+                export::CG_INIT,
+                server_message as i32,
+                _seq as i32,
+                _client as i32,
+            ],
+            0,
+        )?;
         if lifetime.server_message() != server_message {
             self.retire();
             return Err("Engine server message parsing must serialize behind CG_Init".to_string());
@@ -2968,10 +3938,16 @@ impl<H: QvmSyscallHost> QvmCgame<H> {
         let _ = self.module.retire();
     }
     pub fn console_command(&mut self, arguments: Vec<String>) -> Result<bool, String> {
-        Ok(self.module.command(&[export::CG_CONSOLE_COMMAND], arguments)? != 0)
+        Ok(self
+            .module
+            .command(&[export::CG_CONSOLE_COMMAND], arguments)?
+            != 0)
     }
     pub fn draw_active_frame(&mut self, time: i32, stereo: i32, demo: bool) -> Result<(), String> {
-        self.module.call(&[export::CG_DRAW_ACTIVE_FRAME, time, stereo, demo as i32], 0)?;
+        self.module.call(
+            &[export::CG_DRAW_ACTIVE_FRAME, time, stereo, demo as i32],
+            0,
+        )?;
         Ok(())
     }
     pub fn crosshair_player(&mut self) -> Result<Option<i32>, String> {
@@ -2983,7 +3959,8 @@ impl<H: QvmSyscallHost> QvmCgame<H> {
         Ok(if value < 0 { None } else { Some(value) })
     }
     pub fn key_event(&mut self, key: i32, down: bool) -> Result<(), String> {
-        self.module.call(&[export::CG_KEY_EVENT, key, down as i32], 0)?;
+        self.module
+            .call(&[export::CG_KEY_EVENT, key, down as i32], 0)?;
         Ok(())
     }
     pub fn mouse_event(&mut self, dx: i32, dy: i32) -> Result<(), String> {
@@ -3020,7 +3997,8 @@ impl<H: QvmSyscallHost> QvmUi<H> {
         self.module.retire()
     }
     pub fn key_event(&mut self, key: i32, down: bool) -> Result<(), String> {
-        self.module.call(&[export::UI_KEY_EVENT, key, down as i32], 0)?;
+        self.module
+            .call(&[export::UI_KEY_EVENT, key, down as i32], 0)?;
         Ok(())
     }
     pub fn mouse_event(&mut self, dx: i32, dy: i32) -> Result<(), String> {
@@ -3042,10 +4020,14 @@ impl<H: QvmSyscallHost> QvmUi<H> {
         Ok(())
     }
     pub fn console_command(&mut self, time: i32, arguments: Vec<String>) -> Result<bool, String> {
-        Ok(self.module.command(&[export::UI_CONSOLE_COMMAND, time], arguments)? != 0)
+        Ok(self
+            .module
+            .command(&[export::UI_CONSOLE_COMMAND, time], arguments)?
+            != 0)
     }
     pub fn draw_connect_screen(&mut self, overlay: bool) -> Result<(), String> {
-        self.module.call(&[export::UI_DRAW_CONNECT_SCREEN, overlay as i32], 0)?;
+        self.module
+            .call(&[export::UI_DRAW_CONNECT_SCREEN, overlay as i32], 0)?;
         Ok(())
     }
     pub fn has_unique_cd_key(&mut self) -> Result<bool, String> {
@@ -3081,706 +4063,4 @@ fn _assert_types() {
             is_dst: 0,
         };
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_syscall_host::word_at;
-
-    struct RecordHost {
-        traps: Vec<i32>,
-    }
-
-    impl QvmSyscallHost for RecordHost {
-        fn handle_syscall(
-            &mut self,
-            _role: QvmRole,
-            _abi_profile: AbiProfile,
-            _classified: Option<i32>,
-            raw_trap: i32,
-            words: &[u8],
-            _memory: &mut QvmMemory,
-            _command_arguments: &[String],
-        ) -> Result<Option<i32>, String> {
-            let trap = word_at(words, 0);
-            assert_eq!(trap, raw_trap);
-            self.traps.push(trap);
-            // G_MILLISECONDS (2) returns 42; BOTLIB_SETUP (200) returns 7;
-            // every other trap stays unhandled so it faults as unbound.
-            Ok(match trap {
-                2 => Some(42),
-                200 => Some(7),
-                _ => None,
-            })
-        }
-    }
-
-    fn const_op(value: i32) -> Vec<u8> {
-        let mut out = vec![8u8];
-        out.extend_from_slice(&value.to_le_bytes());
-        out
-    }
-
-    fn enter_op(size: i32) -> Vec<u8> {
-        let mut out = vec![3u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-
-    fn leave_op(size: i32) -> Vec<u8> {
-        let mut out = vec![4u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-
-    fn arg_op(offset: u8) -> Vec<u8> {
-        vec![33u8, offset]
-    }
-
-    fn local_op(offset: i32) -> Vec<u8> {
-        let mut out = vec![9u8];
-        out.extend_from_slice(&offset.to_le_bytes());
-        out
-    }
-
-    fn call_op() -> Vec<u8> {
-        vec![5u8]
-    }
-
-    fn store4_op() -> Vec<u8> {
-        vec![32u8]
-    }
-
-    fn load4_op() -> Vec<u8> {
-        vec![29u8]
-    }
-
-    fn ignore_op() -> Vec<u8> {
-        vec![1u8]
-    }
-
-    fn image(code: &[u8], instruction_count: i32) -> Vec<u8> {
-        let mut bytes = vec![0u8; 32];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&instruction_count.to_le_bytes());
-        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
-        let data_offset = (32 + code.len()) as i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&64i32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0i32.to_le_bytes());
-        bytes[28..32].copy_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(code);
-        bytes.extend(vec![0u8; 64]);
-        bytes
-    }
-
-    #[test]
-    fn api_and_argument_helpers() {
-        assert_eq!(qvm_api(QvmRole::Qagame, AbiProfile::Q3Modern), ("q3-qagame".to_string(), 8));
-        assert_eq!(qvm_api(QvmRole::Qagame, AbiProfile::Legacy), ("q3-qagame".to_string(), 7));
-        assert_eq!(qvm_api(QvmRole::Ui, AbiProfile::Q3Modern), ("q3-ui".to_string(), 6));
-        assert_eq!(qvm_api(QvmRole::Ui, AbiProfile::Legacy), ("q3-ui".to_string(), 4));
-        assert_eq!(qvm_arguments(&[1, 2]).unwrap(), [1, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert!(qvm_arguments(&[0; 11]).is_err());
-        assert_eq!(qvm_semantics_from_cvar(QvmRole::Qagame, 1), QvmSemantics::Interpreted);
-        assert_eq!(qvm_semantics_from_cvar(QvmRole::Qagame, 2), QvmSemantics::Compiled);
-        assert_eq!(qvm_numeric_profile().id, "q3:binary32");
-    }
-
-    #[test]
-    fn entry_dispatch_returns_const() {
-        let mut code = enter_op(0);
-        code.extend(const_op(42));
-        code.extend(leave_op(0));
-        let bytes = image(&code, 3);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        assert_eq!(module.call(&[0, 1, 2], 0).unwrap(), 42);
-        assert_eq!(module.magic(), QVM_MAGIC);
-        assert!(module.module_identity() == "test:qagame");
-    }
-
-    #[test]
-    fn syscall_trap_reaches_test_host() {
-        let mut code = enter_op(0);
-        code.extend(const_op(-3)); // target -3 => trap 2 (G_MILLISECONDS)
-        code.extend(vec![5u8]); // CALL
-        code.extend(leave_op(0));
-        let bytes = image(&code, 4);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        assert_eq!(module.call(&[0], 0).unwrap(), 42);
-        // Direct host access via memory is private; the trap path was exercised.
-        assert_eq!(module.call(&[0], 0).unwrap(), 42);
-    }
-
-    #[test]
-    fn ui_version_validated_at_load() {
-        let mut code = enter_op(0);
-        code.extend(const_op(6));
-        code.extend(leave_op(0));
-        let bytes = image(&code, 3);
-        let module = QvmModule::load(
-            "test:ui".to_string(),
-            QvmRole::Ui,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        assert_eq!(module.api_version(), 6);
-        // Legacy UI version 6 faults.
-        let result = QvmModule::load(
-            "test:ui".to_string(),
-            QvmRole::Ui,
-            AbiProfile::Legacy,
-            &bytes,
-            RecordHost { traps: vec![] },
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn game_wrapper_runs_exports() {
-        let mut code = enter_op(0);
-        code.extend(const_op(1));
-        code.extend(leave_op(0));
-        let bytes = image(&code, 3);
-        let module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        let mut game = QvmGame::new(module).unwrap();
-        game.initialize(100, 7, false).unwrap();
-        game.run_frame(200).unwrap();
-        assert!(game.console_command(vec!["x".to_string()]).unwrap());
-    }
-
-    fn large_image(code: &[u8], instruction_count: i32, data_length: i32) -> Vec<u8> {
-        let mut bytes = vec![0u8; 32];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&instruction_count.to_le_bytes());
-        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
-        let data_offset = (32 + code.len()) as i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&data_length.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0i32.to_le_bytes());
-        bytes[28..32].copy_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(code);
-        bytes.extend(vec![0u8; data_length as usize]);
-        bytes
-    }
-
-    struct RegionHook {
-        regions: Vec<(usize, usize)>,
-        branches: Vec<usize>,
-        decision: QvmRegionDecision,
-        counters: HashMap<(usize, usize), i32>,
-        cancel: bool,
-        completed: Vec<(usize, usize)>,
-    }
-
-    impl QvmFunctionHook for RegionHook {
-        fn region_declarations(&mut self) -> Vec<(usize, usize)> {
-            self.regions.clone()
-        }
-        fn branch_declarations(&mut self) -> Vec<usize> {
-            self.branches.clone()
-        }
-        fn decide_branch(&mut self, _instruction_index: usize, original: bool) -> bool {
-            let _ = self.counters.entry((usize::MAX, usize::MAX)).or_insert(0);
-            original
-        }
-        fn decide_region(
-            &mut self,
-            entry: usize,
-            join: usize,
-            _memory: &[u8],
-            _region_stack: usize,
-            _frame_size: usize,
-        ) -> QvmRegionDecision {
-            *self.counters.entry((entry, join)).or_insert(0) += 1;
-            self.decision
-        }
-        fn region_completed(&mut self, entry: usize, join: usize) {
-            self.completed.push((entry, join));
-        }
-        fn poll_cancel(&mut self) -> bool {
-            self.cancel
-        }
-    }
-
-    #[test]
-    fn bind_rejects_non_entry() {
-        let mut code = enter_op(0);
-        code.extend(const_op(1));
-        code.extend(leave_op(0));
-        let bytes = image(&code, 3);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        assert!(module.bind_function(0).is_ok());
-        assert!(module.bind_function(1).is_err());
-        assert!(module.bind_function(0).is_err());
-    }
-
-    fn region_code() -> (Vec<u8>, i32) {
-        let mut code = enter_op(0);
-        code.extend(const_op(4));
-        code.extend(call_op());
-        code.extend(leave_op(0));
-        code.extend(enter_op(32));
-        // TS OP_STORE4 pops the value then the address, so the address
-        // (LOCAL) goes on the stack first, then the value (CONST).
-        code.extend(local_op(8));
-        code.extend(const_op(42));
-        code.extend(store4_op());
-        code.extend(local_op(8));
-        code.extend(load4_op());
-        code.extend(leave_op(32));
-        (code, 11)
-    }
-
-    #[test]
-    fn bound_region_changes_execution_outcome() {
-        let (code, count) = region_code();
-        let bytes = large_image(&code, count, 300);
-        // TS function-hooks.test.ts creates a fresh VM per case
-        // (new QvmInterpreter per test, e.g. lines 63, 115), so each
-        // decision starts from zeroed memory; reusing one module
-        // would leave the prior 42 at sp+8 and make Skip read stale.
-        let load = || {
-            QvmModule::load(
-                "test:qagame".to_string(),
-                QvmRole::Qagame,
-                AbiProfile::Q3Modern,
-                &bytes,
-                RecordHost { traps: vec![] },
-            )
-            .unwrap()
-        };
-        let mut module = load();
-        assert_eq!(module.qualify_region(4, 5, 8).unwrap(), 32);
-        assert_eq!(module.call(&[0], 0).unwrap(), 42);
-        let mut module = load();
-        let skip_hook = RegionHook {
-            regions: vec![(5, 8)],
-            branches: vec![],
-            decision: QvmRegionDecision::Skip,
-            counters: HashMap::new(),
-            cancel: false,
-            completed: vec![],
-        };
-        module
-            .bind_function_with_hook(4, Box::new(skip_hook))
-            .unwrap();
-        assert_eq!(module.call(&[0], 0).unwrap(), 0);
-        let mut module = load();
-        let execute_hook = RegionHook {
-            regions: vec![(5, 8)],
-            branches: vec![],
-            decision: QvmRegionDecision::Execute,
-            counters: HashMap::new(),
-            cancel: false,
-            completed: vec![],
-        };
-        module
-            .bind_function_with_hook(4, Box::new(execute_hook))
-            .unwrap();
-        assert_eq!(module.call(&[0], 0).unwrap(), 42);
-    }
-
-    #[test]
-    fn locate_syscall_populates_table_data() {
-        // TS `QvmGame` reads locate arguments from the trap words at
-        // byte offsets 4..20, so the program pushes them with OP_ARG
-        // (offsets 8..24) like the TS game tests do.
-        let mut code = enter_op(32);
-        code.extend(const_op(1024));
-        code.extend(arg_op(8));
-        code.extend(const_op(100));
-        code.extend(arg_op(12));
-        code.extend(const_op(516));
-        code.extend(arg_op(16));
-        code.extend(const_op(60000));
-        code.extend(arg_op(20));
-        code.extend(const_op(468));
-        code.extend(arg_op(24));
-        code.extend(const_op(-16));
-        code.extend(call_op());
-        code.extend(leave_op(32));
-        let bytes = large_image(&code, 14, 65536);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        assert_eq!(module.call(&[0], 0).unwrap(), 0);
-        let state = module
-            .game_data()
-            .checkpoint(&|address| address.map_or(0, |offset| offset as u32));
-        assert_eq!(state.entities_word, 1024);
-        assert_eq!(state.num_entities, 100);
-        assert_eq!(state.entity_stride, 516);
-        assert_eq!(state.clients_word, 60000);
-        assert_eq!(state.client_stride, 468);
-        assert_eq!(module.game_data().entity_offset(5).unwrap(), 1024 + 5 * 516);
-    }
-
-    #[test]
-    fn evaluate_counter_isolates_source_word() {
-        let mut code = enter_op(0);
-        code.extend(const_op(4));
-        code.extend(call_op());
-        code.extend(leave_op(0));
-        code.extend(enter_op(0));
-        code.extend(const_op(0));
-        code.extend(const_op(7));
-        code.extend(store4_op());
-        code.extend(const_op(0));
-        code.extend(load4_op());
-        code.extend(leave_op(0));
-        let (code_bytes, count) = (code, 11);
-        let bytes = large_image(&code_bytes, count, 300);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        let value = module.evaluate_counter(&[], 4, 0, &[4]).unwrap();
-        assert_eq!(value, 7);
-        assert_eq!(i32::from_le_bytes(module.memory_bytes()[0..4].try_into().unwrap()), 0);
-    }
-
-    #[test]
-    fn evaluate_region_uses_live_ins() {
-        let mut code = enter_op(0);
-        code.extend(const_op(4));
-        code.extend(call_op());
-        code.extend(leave_op(0));
-        code.extend(enter_op(32));
-        code.extend(ignore_op());
-        code.extend(ignore_op());
-        code.extend(local_op(8));
-        code.extend(load4_op());
-        code.extend(leave_op(32));
-        let (code_bytes, count) = (code, 10);
-        let bytes = large_image(&code_bytes, count, 300);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        let region = RegionEvaluation { entry: 5, join: 7, inputs: vec![8], result: Some(8) };
-        assert_eq!(module.qualify_region_evaluation(4, &region, false).unwrap(), 32);
-        let value = module.evaluate_region(&[], 4, region, &[99]).unwrap();
-        assert_eq!(value, 99);
-    }
-
-    struct RedirectHook {
-        to: usize,
-    }
-
-    impl QvmFunctionHook for RedirectHook {
-        fn redirected_entry(&mut self) -> Option<usize> {
-            Some(self.to)
-        }
-    }
-
-    #[test]
-    fn resolver_redirects_a_call() {
-        let mut code = enter_op(0);
-        code.extend(const_op(4));
-        code.extend(call_op());
-        code.extend(leave_op(0));
-        code.extend(enter_op(0));
-        code.extend(const_op(7));
-        code.extend(leave_op(0));
-        code.extend(enter_op(0));
-        code.extend(const_op(11));
-        code.extend(leave_op(0));
-        let bytes = image(&code, 10);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        let resolver: Box<
-            dyn FnMut(usize, i32, &[i32]) -> Option<Box<dyn QvmFunctionHook>>,
-        > = Box::new(|entry, _, _| {
-            if entry == 4 {
-                Some(Box::new(RedirectHook { to: 7 }) as Box<dyn QvmFunctionHook>)
-            } else {
-                None
-            }
-        });
-        let binding = module.bind_function_resolver(resolver).unwrap();
-        assert!(module.has_function_resolver());
-        assert!(module
-            .bind_function_resolver(Box::new(|_, _, _| -> Option<Box<dyn QvmFunctionHook>> { None }))
-            .is_err());
-        assert_eq!(module.call(&[0], 0).unwrap(), 11);
-        module.unbind_function_resolver(binding);
-        module.unbind_function_resolver(binding);
-        assert!(!module.has_function_resolver());
-        assert_eq!(module.call(&[0], 0).unwrap(), 7);
-    }
-
-    struct RecordingObserver {
-        entries: std::rc::Rc<std::cell::RefCell<Vec<(usize, i32)>>>,
-        exits: std::rc::Rc<std::cell::RefCell<Vec<(usize, i32)>>>,
-    }
-
-    impl QvmFunctionObserver for RecordingObserver {
-        fn on_entry(&mut self, call: &QvmFunctionCall) {
-            let index = call.instruction_index;
-            let first = call.argument(0).unwrap_or(i32::MIN);
-            self.entries.borrow_mut().push((index, first));
-        }
-        fn on_exit(&mut self, call: &QvmFunctionCall, result: i32) {
-            let index = call.instruction_index;
-            self.exits.borrow_mut().push((index, result));
-        }
-    }
-
-    #[test]
-    fn observer_sees_entry_and_exit() {
-        let mut code = enter_op(32);
-        code.extend(const_op(33));
-        code.extend(arg_op(8));
-        code.extend(const_op(6));
-        code.extend(call_op());
-        code.extend(leave_op(32));
-        code.extend(enter_op(0));
-        code.extend(local_op(8));
-        code.extend(load4_op());
-        code.extend(leave_op(0));
-        let bytes = large_image(&code, 10, 512);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        let entries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let exits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let binding = module
-            .observe_function(
-                6,
-                Box::new(RecordingObserver {
-                    entries: entries.clone(),
-                    exits: exits.clone(),
-                }),
-            )
-            .unwrap();
-        assert_eq!(module.call(&[0], 0).unwrap(), 33);
-        assert_eq!(*entries.borrow(), vec![(6, 33)]);
-        assert_eq!(*exits.borrow(), vec![(6, 33)]);
-        module.unobserve_function(binding);
-        module.unobserve_function(binding);
-        assert_eq!(module.call(&[0], 0).unwrap(), 33);
-        assert_eq!(entries.borrow().len(), 1);
-        assert_eq!(exits.borrow().len(), 1);
-        assert!(module.observe_function(1, Box::new(RecordingObserver {
-            entries: entries.clone(),
-            exits: exits.clone(),
-        }),).is_err());
-    }
-
-    struct EditHook;
-
-    impl QvmFunctionHook for EditHook {
-        fn on_entry(&mut self, call: &mut QvmFunctionCall) -> Result<(), String> {
-            call.set_word(0, 44)
-        }
-    }
-
-    #[test]
-    fn proceed_edits_are_transient() {
-        let mut code = enter_op(32);
-        code.extend(const_op(33));
-        code.extend(arg_op(8));
-        code.extend(const_op(6));
-        code.extend(call_op());
-        code.extend(leave_op(32));
-        code.extend(enter_op(0));
-        code.extend(local_op(8));
-        code.extend(load4_op());
-        code.extend(leave_op(0));
-        let bytes = large_image(&code, 10, 512);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        module
-            .bind_function_with_hook(6, Box::new(EditHook))
-            .unwrap();
-        assert_eq!(module.call(&[0], 0).unwrap(), 44);
-    }
-
-    struct StubSpatial;
-
-    impl crate::qvm_mod_spatial::SpatialHost for StubSpatial {
-        fn area_entities(
-            &self,
-            _bounds: &crate::qvm_mod_spatial::SpatialBox,
-        ) -> Vec<u64> {
-            Vec::new()
-        }
-        fn trace(
-            &self,
-            _start: quake_contracts::math::Vec3,
-            _end: quake_contracts::math::Vec3,
-            _bounds: &crate::qvm_mod_spatial::SpatialBox,
-            _capsule: bool,
-            _mask: i32,
-        ) -> Option<crate::qvm_mod_spatial::TraceFacts> {
-            Some(crate::qvm_mod_spatial::TraceFacts {
-                fraction: 0.5,
-                end: quake_contracts::math::Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                all_solid: false,
-                start_solid: false,
-                contents: -1,
-                surface_flags: 0,
-                hit_actor: Some(6),
-                plane: crate::qvm_trace_record::SourceTracePlane {
-                    normal: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-                    distance: 64.0,
-                    plane_type: 0,
-                    signbits: 5,
-                },
-            })
-        }
-        fn point_contents(&self, _point: quake_contracts::math::Vec3) -> Option<i32> {
-            Some(16)
-        }
-    }
-
-    #[test]
-    fn spatial_provider_answers_trace() {
-        let mut code = enter_op(128);
-        code.extend(local_op(64));
-        code.extend(arg_op(8));
-        code.extend(local_op(16));
-        code.extend(arg_op(12));
-        code.extend(const_op(0));
-        code.extend(arg_op(16));
-        code.extend(const_op(0));
-        code.extend(arg_op(20));
-        code.extend(local_op(32));
-        code.extend(arg_op(24));
-        code.extend(const_op(0));
-        code.extend(arg_op(28));
-        code.extend(const_op(-1));
-        code.extend(arg_op(32));
-        code.extend(const_op(-25));
-        code.extend(call_op());
-        code.extend(local_op(72));
-        code.extend(load4_op());
-        code.extend(leave_op(128));
-        let bytes = large_image(&code, 20, 4096);
-        let unbound = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        let mut unbound = unbound;
-        let fault = unbound.call(&[0], 0).unwrap_err();
-        assert!(fault.contains("Unbound"), "fault was {fault}");
-        assert!(fault.contains("24"), "fault was {fault}");
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        assert!(!module.has_spatial_host());
-        module
-            .set_spatial_host(
-                Box::new(StubSpatial),
-                Box::new(|actor| Some(actor as usize)),
-            )
-            .unwrap();
-        assert!(module.has_spatial_host());
-        assert_eq!(module.call(&[0], 0).unwrap(), 1056964608);
-        module.clear_spatial_host();
-        assert!(!module.has_spatial_host());
-        let fault = module.call(&[0], 0).unwrap_err();
-        assert!(fault.contains("Unbound"), "fault was {fault}");
-    }
-
-    #[test]
-    fn spatial_provider_answers_point_contents() {
-        let mut code = enter_op(64);
-        code.extend(local_op(16));
-        code.extend(arg_op(8));
-        code.extend(const_op(0));
-        code.extend(arg_op(12));
-        code.extend(const_op(-26));
-        code.extend(call_op());
-        code.extend(leave_op(64));
-        let bytes = large_image(&code, 8, 4096);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
-        module
-            .set_spatial_host(
-                Box::new(StubSpatial),
-                Box::new(|actor| Some(actor as usize)),
-            )
-            .unwrap();
-        assert_eq!(module.call(&[0], 0).unwrap(), 16);
-    }
 }

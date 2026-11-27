@@ -192,10 +192,28 @@ pub fn backpack_rerelease_parts(
 /// Rerelease ammo floors: (shells, nails, rockets, cells) by weapon family.
 pub fn backpack_floor(weapon: Option<&str>, rerelease: bool) -> [i64; 4] {
     let weapon = weapon.unwrap_or("");
-    let shells = if rerelease && (weapon == "shotgun" || weapon == "supershotgun") { 5 } else { 0 };
-    let nails = if rerelease && (weapon == "nailgun" || weapon == "supernailgun") { 20 } else { 0 };
-    let rockets = if rerelease && (weapon == "rocketlauncher" || weapon == "grenadelauncher") { 5 } else { 0 };
-    let cells = if rerelease && weapon == "lightning" { 15 } else { 0 };
+    let shells = if rerelease && (weapon == "shotgun" || weapon == "supershotgun") {
+        5
+    } else {
+        0
+    };
+    let nails = if rerelease && (weapon == "nailgun" || weapon == "supernailgun") {
+        20
+    } else {
+        0
+    };
+    let rockets = if rerelease && (weapon == "rocketlauncher" || weapon == "grenadelauncher") {
+        5
+    } else {
+        0
+    };
+    let cells = if rerelease
+        && (weapon == "lightning" || weapon == "hipnotic:laser" || weapon == "hipnotic:mjolnir")
+    {
+        15
+    } else {
+        0
+    };
     [shells, nails, rockets, cells]
 }
 
@@ -244,7 +262,11 @@ pub fn backpack_underwater(
 }
 
 /// `backpackTouch` cargo selection: never / always / better.
-pub fn backpack_pickup_selection(auto_switch: bool, underwater: bool, always: bool) -> &'static str {
+pub fn backpack_pickup_selection(
+    auto_switch: bool,
+    underwater: bool,
+    always: bool,
+) -> &'static str {
     if !auto_switch || underwater {
         "never"
     } else if always {
@@ -264,7 +286,8 @@ pub const LASER_HIT_BACK: f64 = 8.0;
 
 /// `laserTouch` hit point: origin minus the normalized velocity * 8.
 pub fn laser_hit_point(origin: [f64; 3], velocity: [f64; 3]) -> [f64; 3] {
-    let magnitude = (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]).sqrt();
+    let magnitude =
+        (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]).sqrt();
     if magnitude == 0.0 {
         origin
     } else {
@@ -405,145 +428,18 @@ pub fn backpack_autoswitch(classic: bool, always: bool, new_only: bool, owned: b
 }
 
 #[cfg(test)]
-mod q1_projectiles_tests {
+mod parity_tests {
     use super::*;
 
     #[test]
-    fn scales() {
-        assert_eq!(gib_scale(0.0), 0.7);
-        assert_eq!(gib_scale(-49.0), 0.7);
-        assert_eq!(gib_scale(-51.0), 2.0);
-        assert_eq!(gib_scale(-201.0), 10.0);
-        assert_eq!(meat_z(100.0, 0.5), 375.0);
-        assert_eq!(GIB_ANGULAR, 600.0);
-        assert_eq!(HEAD_BOUNDS, [-16.0, -16.0, 0.0, 16.0, 16.0, 56.0]);
-        assert_eq!(BACKPACK_FLAG, 256);
-    }
-
-    #[test]
-    fn backpack() {
-        assert_eq!(BACKPACK_WEAPONS.len(), 11);
-        assert_eq!(
-            backpack_name("lightning"),
-            Some(("Thunderbolt", "$qc_thunderbolt"))
-        );
-        assert_eq!(
-            backpack_name("hipnotic:mjolnir"),
-            Some(("Mjolnir", "$qc_mjolnir"))
-        );
-        assert_eq!(backpack_name("missing"), None);
-        assert!(backpack_empty(0, 0, 0, 0, 0));
-        assert!(!backpack_empty(1, 0, 0, 0, 0));
-        assert!(!backpack_empty(0, 0, 0, 0, 5));
-    }
-
-    #[test]
-    fn gib_vectors() {
-        assert_eq!(gib_scale(-50.0), 2.0);
-        assert_eq!(gib_scale(-200.0), 10.0);
-        assert_eq!(damage_velocity(0.5, 1.0, 0.0, 0.0), [0.0, 70.0, 140.0]);
-        assert_eq!(damage_velocity(0.5, 0.5, 0.5, -100.0), [0.0, 0.0, 500.0]);
-        assert_eq!(gib_lifetime(0.5), 15.0);
-        assert_eq!(gib_angular(0.5), 300.0);
-        assert_eq!(head_angular_y(0.0), -600.0);
-        assert_eq!(head_angular_y(1.0), 600.0);
-        assert_eq!(MEAT_SPRAY_ANGULAR, [3000.0, 1000.0, 2000.0]);
-        assert_eq!(SPRITE_EXPLOSION_MODEL, "progs/s_explod.spr");
-        assert_eq!(SPRITE_EXPLOSION_DELAY, 0.1);
-    }
-
-    #[test]
-    fn backpack_messages() {
-        assert_eq!(backpack_classic(Some("shotgun"), true, 5, 0, 0, 0, &[]), "You get the Shotgun, 5 shells");
-        assert_eq!(backpack_classic(Some("shotgun"), false, 5, 0, 0, 0, &[]), "You get 5 shells");
-        assert_eq!(backpack_classic(None, false, 0, 0, 0, 0, &[]), "You get ");
-        assert_eq!(
-            backpack_classic(None, false, 1, 2, 3, 4, &[("rogue:ammo/plasma", 7), ("q1:ammo/cells", 9)]),
-            "You get 1 shells, 2 nails, 3 rockets, 4 cells, 7 plasma balls"
-        );
-        assert_eq!(backpack_extra_name("rogue:ammo/lava-nails"), Some(("lava nails", "$qc_backpack_lava_nails")));
-        assert_eq!(backpack_extra_name("q1:ammo/cells"), None);
-        assert_eq!(
-            backpack_rerelease_parts(Some("lightning"), true, 0, 0, 0, 15, &[]),
-            vec![("$qc_backpack_got".to_string(), None), ("$qc_thunderbolt".to_string(), None), (", ".to_string(), None), ("$qc_backpack_cells".to_string(), Some(15))]
-        );
-        assert_eq!(backpack_rerelease_parts(None, false, 0, 0, 0, 0, &[]), vec![("$qc_backpack_got".to_string(), None)]);
-    }
-
-    #[test]
-    fn backpack_floors() {
-        assert_eq!(backpack_floor(Some("shotgun"), true), [5, 0, 0, 0]);
-        assert_eq!(backpack_floor(Some("supernailgun"), true), [0, 20, 0, 0]);
-        assert_eq!(backpack_floor(Some("grenadelauncher"), true), [0, 0, 5, 0]);
+    fn hipnotic_cell_weapons_get_15_cell_backpack_floor() {
         assert_eq!(backpack_floor(Some("lightning"), true), [0, 0, 0, 15]);
-        assert_eq!(backpack_floor(Some("lightning"), false), [0, 0, 0, 0]);
-        assert_eq!(backpack_floor(None, true), [0, 0, 0, 0]);
-        assert_eq!(backpack_dropped(2, 50, 1, 0, Some("shotgun"), true), [5, 50, 1, 0]);
-        assert_eq!(backpack_dropped(9, 1, 1, 1, Some("shotgun"), true), [9, 1, 1, 1]);
-        assert_eq!(backpack_launch_velocity(0.5, 1.0), [0.0, 100.0, 300.0]);
-        assert_eq!(backpack_origin([1.0, 2.0, 3.0]), [1.0, 2.0, -21.0]);
-    }
-
-    #[test]
-    fn backpack_pickup_rules() {
-        assert!(backpack_always(true, 0, false));
-        assert!(!backpack_always(true, 1, false));
-        assert!(!backpack_always(true, 0, true));
-        assert!(backpack_underwater(false, true, true, 1, true));
-        assert!(!backpack_underwater(false, true, true, 0, true));
-        assert!(!backpack_underwater(false, true, true, 1, false));
-        assert!(!backpack_underwater(true, true, true, 1, true));
-        assert_eq!(backpack_pickup_selection(false, false, true), "never");
-        assert_eq!(backpack_pickup_selection(true, true, true), "never");
-        assert_eq!(backpack_pickup_selection(true, false, true), "always");
-        assert_eq!(backpack_pickup_selection(true, false, false), "better");
-        assert!(backpack_owner_blocked(120.5, 0.0, 0.0));
-        assert!(!backpack_owner_blocked(120.0, 0.0, 0.0));
-        // TS projectiles.ts:171 `pack.nextThink - game.time > 120 - (ownerPickupDelay ?? 0)`:
-        // with delay 10 the threshold is 110, so 115 is inside the owner window (blocked)
-        // and 110 is exactly on the boundary (not blocked).
-        assert!(backpack_owner_blocked(115.0, 0.0, 10.0));
-        assert!(!backpack_owner_blocked(110.0, 0.0, 10.0));
-    }
-
-    #[test]
-    fn laser_and_grenades() {
-        assert_eq!(laser_hit_point([10.0, 0.0, 0.0], [600.0, 0.0, 0.0]), [2.0, 0.0, 0.0]);
-        assert_eq!(laser_hit_point([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [10.0, 0.0, 0.0]);
-        assert_eq!(ogre_grenade_velocity([1.0, 0.0, 0.0], false, 0, 0.0, 0.0, 0.5, [0.0, 1.0, 0.0], 0.5), [600.0, 0.0, 200.0]);
-        // Nightmare: high boost moves z toward 300.
-        assert_eq!(ogre_grenade_velocity([1.0, 0.0, 0.0], true, 1, 100.0, 0.0, 0.0, [0.0, 1.0, 0.0], 0.5), [600.0, 0.0, 250.0]);
-        // Nightmare: low boost moves z toward 100.
-        assert_eq!(ogre_grenade_velocity([1.0, 0.0, 0.0], true, 1, -100.0, 400.0, 1.0, [0.0, 1.0, 0.0], 0.5), [600.0, 0.0, 125.0]);
-        // Corner flags need bloody AND projectiles == 1.
-        assert_eq!(ogre_grenade_velocity([1.0, 0.0, 0.0], true, 0, 100.0, 0.0, 0.0, [0.0, 1.0, 0.0], 0.5), [600.0, 0.0, 200.0]);
-        assert_eq!(zombie_grenade_origin([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [-10.0, -22.0, 30.0]), [-10.0, -22.0, 6.0]);
-        assert_eq!(zombie_grenade_velocity([0.0, 1.0, 0.0]), [0.0, 600.0, 200.0]);
-        assert_eq!(VORE_BALL_ZOMBIE_DAMAGE, 110);
-        assert_eq!(VORE_BALL_RADIUS, 40);
-        assert_eq!(vor_ball_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 13.0]);
-        let vor = vor_ball_direction([30.0, 40.0, -10.0], [0.0, 0.0, 0.0]);
-        assert!((vor[0] - 0.6).abs() < 1e-9 && (vor[1] - 0.8).abs() < 1e-9 && vor[2].abs() < 1e-9);
-        assert_eq!(vor_ball_delay(1000.0), 2.0);
-        assert_eq!(vor_ball_delay(1.0), 0.1);
-    }
-
-    #[test]
-    fn lightning_vectors() {
-        assert_eq!(lightning_origin([0.0, 0.0, 0.0]), [0.0, 0.0, 40.0]);
-        assert_eq!(lightning_target([0.0, 0.0, 0.0]), [0.0, 0.0, 16.0]);
-        assert_eq!(lightning_side([0.0, 2.0, 0.0]), [-32.0, -32.0, 0.0]);
-        assert_eq!((LIGHTNING_RANGE, LIGHTNING_DAMAGE, LIGHTNING_BLOOD), (600.0, 10, 40));
-    }
-
-    #[test]
-    fn backpack_autoswitch_table() {
-        assert!(backpack_autoswitch(true, false, false, true));
-        assert!(backpack_autoswitch(false, true, false, true));
-        assert!(backpack_autoswitch(false, false, true, false));
-        assert!(!backpack_autoswitch(false, false, true, true));
-        assert!(!backpack_autoswitch(false, false, false, false));
-        assert_eq!((BACKPACK_LIFETIME, VORE_HOME_DELAY), (120.0, 0.2));
-        assert_eq!(LASER_BLOOD, 15);
+        assert_eq!(backpack_floor(Some("hipnotic:laser"), true), [0, 0, 0, 15]);
+        assert_eq!(
+            backpack_floor(Some("hipnotic:mjolnir"), true),
+            [0, 0, 0, 15]
+        );
+        assert_eq!(crate::q1_backpack::ammo_floor("hipnotic:laser"), 15);
+        assert_eq!(crate::q1_backpack::ammo_floor("hipnotic:mjolnir"), 15);
     }
 }

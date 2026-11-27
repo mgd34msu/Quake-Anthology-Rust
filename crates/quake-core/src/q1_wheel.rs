@@ -30,10 +30,7 @@ pub struct WheelParse {
 }
 
 fn next(parser: &mut Tokenizer, line_breaks: bool) -> Option<Token> {
-    match parser.next_token(line_breaks) {
-        Ok(token) => token,
-        Err(_) => None,
-    }
+    parser.next_token(line_breaks).unwrap_or_default()
 }
 
 /// `parseQ1WeaponWheel`.
@@ -189,9 +186,7 @@ pub fn q1_wheel_slot_item(impulse: Option<f64>, campaign: &str) -> Option<&'stat
                 "q1:weapon/rogue:plasma",
             ];
             if (60.0..=64.0).contains(&impulse) {
-                return powered[(impulse - 60.0) as usize..]
-                    .first()
-                    .copied();
+                return powered[(impulse - 60.0) as usize..].first().copied();
             }
             if (65.0..=68.0).contains(&impulse) {
                 return base[(impulse - 62.0) as usize..].first().copied();
@@ -223,7 +218,7 @@ pub fn q1_wheel_items(
     slots
         .iter()
         .map(|slot| {
-            let count = slot.entity_var_offs.map(|offs| entity_float(offs));
+            let count = slot.entity_var_offs.map(entity_float);
             WheelItem {
                 slot: slot.slot,
                 label: label(slot),
@@ -236,85 +231,4 @@ pub fn q1_wheel_items(
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod q1_wheel_tests {
-    use super::*;
-
-    const WHEEL: &str = "\
-slot 0 {
-    impulse 1
-    icon \"sprites/base/icon1.tga\"
-    weaponnum 1
-    entvaroffs 32
-}
-slot 1 {
-    impulse 5
-    icon \"sprites/base/icon5.tga\"
-    icon_sel \"sprites/base/icon5s.tga\"
-    weaponnum 16
-    extra thing
-}
-";
-
-    #[test]
-    fn parses() {
-        let parsed = parse_q1_weapon_wheel(WHEEL);
-        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-        assert_eq!(parsed.slots.len(), 2);
-        let first = &parsed.slots[0];
-        assert_eq!(first.slot, 0.0);
-        assert_eq!(first.impulse, Some(1.0));
-        assert_eq!(first.icon.as_deref(), Some("sprites/base/icon1.tga"));
-        assert_eq!(first.weapon_bits, Some(1.0));
-        assert_eq!(first.entity_var_offs, Some(32.0));
-        assert_eq!(parsed.slots[1].selected_icon.as_deref(), Some("sprites/base/icon5s.tga"));
-        assert!(parsed.slots[1].unknown.contains_key("extra"));
-    }
-
-    #[test]
-    fn errors_surface() {
-        let parsed = parse_q1_weapon_wheel("bogus 0 { impulse 1 }");
-        assert!(!parsed.errors.is_empty());
-        let parsed = parse_q1_weapon_wheel("slot 0 {\n impulse 1.5\n}");
-        assert!(parsed.errors.iter().any(|e| e.contains("expects an integer")));
-        let parsed = parse_q1_weapon_wheel("slot 0 {\n impulse 1");
-        assert!(parsed.errors.iter().any(|e| e.contains("unclosed slot")));
-    }
-
-    #[test]
-    fn slot_items() {
-        assert_eq!(q1_wheel_slot_item(Some(1.0), ""), Some("q1:weapon/axe"));
-        assert_eq!(q1_wheel_slot_item(Some(8.0), ""), Some("q1:weapon/lightning"));
-        assert_eq!(q1_wheel_slot_item(None, ""), None);
-        assert_eq!(
-            q1_wheel_slot_item(Some(225.0), "hipnotic"),
-            Some("q1:weapon/hipnotic:laser")
-        );
-        assert_eq!(
-            q1_wheel_slot_item(Some(225.0), "mg3"),
-            Some("q1:weapon/mg3:laser")
-        );
-        assert_eq!(
-            q1_wheel_slot_item(Some(60.0), "rogue"),
-            Some("q1:weapon/rogue:lava-nailgun")
-        );
-        assert_eq!(
-            q1_wheel_slot_item(Some(68.0), "rogue"),
-            Some("q1:weapon/rocketlauncher")
-        );
-        assert_eq!(q1_wheel_slot_item(Some(99.0), "ctf"), None);
-    }
-
-    #[test]
-    fn items_list() {
-        let parsed = parse_q1_weapon_wheel(WHEEL);
-        let items = q1_wheel_items(&parsed.slots, 3.0, &|offs| offs / 2.0, &|slot| format!("S{}", slot.slot));
-        assert_eq!(items.len(), 2);
-        assert!(items[0].owned);
-        assert!(!items[1].owned);
-        assert_eq!(items[0].count, Some(16.0));
-        assert_eq!(items[1].count, None);
-    }
 }

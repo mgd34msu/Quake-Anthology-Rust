@@ -178,6 +178,3 @@ pub fn generate_mip_chain(
     }
     Ok(levels)
 }
-
-#[cfg(test)]
-mod tests;

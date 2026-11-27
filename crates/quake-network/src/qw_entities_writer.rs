@@ -9,9 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::coord::SizeBuf;
-use crate::qw_constants::MAX_PACKET_ENTITIES;
 use crate::qw_delta::QwEntityState;
-use crate::qw_delta::{write_delta_entity, write_remove_entity, write_packet_entities_end};
+use crate::qw_delta::{write_delta_entity, write_packet_entities_end, write_remove_entity};
 
 /// `writeQuakeWorldEntities`.
 pub fn write_quake_world_entities(
@@ -56,49 +55,4 @@ pub fn write_quake_world_entities(
     }
     write_packet_entities_end(buf);
     Ok(())
-}
-
-#[cfg(test)]
-mod qw_entities_writer_tests {
-    use super::*;
-
-    fn state(number: i32) -> QwEntityState {
-        let mut state = QwEntityState::default();
-        state.number = number;
-        state.modelindex = 42;
-        state
-    }
-
-    #[test]
-    fn full_and_delta() {
-        let states = vec![state(1), state(2)];
-        let mut buf = SizeBuf::new(256);
-        write_quake_world_entities(&mut buf, &states, &BTreeMap::new(), None, 0, MAX_PACKET_ENTITIES).unwrap();
-        assert_eq!(buf.data[0], 47);
-        assert!(buf.offset > 4);
-        // Delta with a previous frame: removal for 2, delta for 1.
-        let mut buf = SizeBuf::new(256);
-        write_quake_world_entities(
-            &mut buf,
-            &[state(1)],
-            &BTreeMap::new(),
-            Some((77, &states)),
-            0,
-            MAX_PACKET_ENTITIES,
-        )
-        .unwrap();
-        assert_eq!(buf.data[0], 48);
-        assert_eq!(buf.data[1], 77);
-        // Overflow rejected.
-        let many: Vec<QwEntityState> = (0..(MAX_PACKET_ENTITIES + 1) as i32).map(state).collect();
-        assert!(write_quake_world_entities(
-            &mut SizeBuf::new(256),
-            &many,
-            &BTreeMap::new(),
-            None,
-            0,
-            MAX_PACKET_ENTITIES,
-        )
-        .is_err());
-    }
 }

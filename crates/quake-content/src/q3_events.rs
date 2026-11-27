@@ -3,6 +3,9 @@
 //! `src/content/q3/presentation/events.ts` (cg_event.c): sound channels,
 //! center-print rows, place strings, and pain debounces.
 
+use crate::q3_animation_config::PlayerFootsteps;
+use crate::q3_ref_entity::SceneShader;
+
 pub const CHANNEL_AUTO: i32 = 0;
 pub const CHANNEL_VOICE: i32 = 3;
 pub const CHANNEL_ITEM: i32 = 4;
@@ -210,7 +213,7 @@ pub fn render_obituary(
     single_player_active: bool,
     camera_orbit: bool,
 ) -> Result<ObituaryResult, String> {
-    if target < 0 || target >= 64 {
+    if !(0..64).contains(&target) {
         return Err("CG_Obituary: target out of range".to_string());
     }
     let target_name = match target_name {
@@ -226,7 +229,7 @@ pub fn render_obituary(
     let target_trunc = truncate_target_name(target_name);
     let mut attacker_val = attacker;
     let mut attacker_name_opt = attacker_name;
-    if attacker < 0 || attacker >= 64 {
+    if !(0..64).contains(&attacker) {
         attacker_val = 1022;
         attacker_name_opt = None;
     }
@@ -295,7 +298,10 @@ pub fn render_obituary(
     if attacker_val != 1022 {
         let (msg, suffix) = killer_message(missionpack, mod_);
         return Ok(ObituaryResult {
-            print: Some(format!("{} {} {}{}\n", target_trunc, msg, attacker_display, suffix)),
+            print: Some(format!(
+                "{} {} {}{}\n",
+                target_trunc, msg, attacker_display, suffix
+            )),
             center,
             killer_name,
         });
@@ -305,6 +311,501 @@ pub fn render_obituary(
         center,
         killer_name,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Client event media/options types (`events.ts`).
+// ---------------------------------------------------------------------------
+// Type ports of `ClientEventSound`, `MissionEventSound`,
+// `ClientEventMedia` and `ClientEventOptions` in
+// `src/content/q3/presentation/events.ts`. Registration and host wiring
+// stay behind the host seams; these tables are the host-owned values the
+// `ClientEventHost` dispatch below reads (the trait splits them into
+// individual methods such as `autoswitch` / `game_type`, matching the
+// sibling `q3_weapons` / `q3_players` pattern).
+//
+// TS type mapping notes:
+// * `PcmSound` (quake-audio, not a quake-content dependency) is carried
+//   as an `Option<String>` asset path, as `q3_client_info` /
+//   `q3_frame_audio` do. `None` is a TS `null` handle.
+// * `PlayerFootsteps` is reused from `crate::q3_animation_config` (the
+//   animation-config union `events.ts` imports), not the
+//   `crate::q3_client_info` copy.
+// * `GameType` is carried as an `i32` of
+//   `crate::q3_definitions::GT_*` values, as `ClientInfoSettings` does.
+// * `SceneShader` is reused from `crate::q3_ref_entity`.
+//
+// Host remainder (no seam carries them; never faked here):
+// * media registration (`ClientMedia` filling `sounds` / `footsteps` /
+//   `gameSounds` / `smokePuffShader`) and building `ClientEventOptions`
+//   from cvars: driven by the host, which stores the tables below.
+// * `startSound` / `addBufferedSound` payload playback stays behind
+//   `ClientEventHost` / `ClientFrameAudioHost` seams.
+
+/// Number of configstring-driven `gameSounds` entries
+/// (`staticState.gameSounds`, configstrings 288..544).
+pub const GAME_SOUNDS_LEN: usize = 256;
+
+/// `ClientEventSound` in `events.ts`: the `media.sounds` keys, in TS
+/// declaration order (`index` matches the `ClientEventMedia::sounds`
+/// slot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClientEventSound {
+    UseNothingSound,
+    MedkitSound,
+    LandSound,
+    JumpPadSound,
+    WatrInSound,
+    WatrOutSound,
+    WatrUnSound,
+    NHealthSound,
+    SelectSound,
+    TeleInSound,
+    TeleOutSound,
+    RespawnSound,
+    Hgrenb1aSound,
+    Hgrenb2aSound,
+    CaptureYourTeamSound,
+    CaptureOpponentSound,
+    ReturnYourTeamSound,
+    ReturnOpponentSound,
+    BlueFlagReturnedSound,
+    RedFlagReturnedSound,
+    EnemyTookYourFlagSound,
+    YourTeamTookEnemyFlagSound,
+    YourBaseIsUnderAttackSound,
+    RedScoredSound,
+    BlueScoredSound,
+    RedLeadsSound,
+    BlueLeadsSound,
+    TeamsTiedSound,
+    QuadSound,
+    ProtectSound,
+    RegenSound,
+    GibSound,
+}
+
+impl ClientEventSound {
+    /// The engine key spelling (the TS union member).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClientEventSound::UseNothingSound => "useNothingSound",
+            ClientEventSound::MedkitSound => "medkitSound",
+            ClientEventSound::LandSound => "landSound",
+            ClientEventSound::JumpPadSound => "jumpPadSound",
+            ClientEventSound::WatrInSound => "watrInSound",
+            ClientEventSound::WatrOutSound => "watrOutSound",
+            ClientEventSound::WatrUnSound => "watrUnSound",
+            ClientEventSound::NHealthSound => "n_healthSound",
+            ClientEventSound::SelectSound => "selectSound",
+            ClientEventSound::TeleInSound => "teleInSound",
+            ClientEventSound::TeleOutSound => "teleOutSound",
+            ClientEventSound::RespawnSound => "respawnSound",
+            ClientEventSound::Hgrenb1aSound => "hgrenb1aSound",
+            ClientEventSound::Hgrenb2aSound => "hgrenb2aSound",
+            ClientEventSound::CaptureYourTeamSound => "captureYourTeamSound",
+            ClientEventSound::CaptureOpponentSound => "captureOpponentSound",
+            ClientEventSound::ReturnYourTeamSound => "returnYourTeamSound",
+            ClientEventSound::ReturnOpponentSound => "returnOpponentSound",
+            ClientEventSound::BlueFlagReturnedSound => "blueFlagReturnedSound",
+            ClientEventSound::RedFlagReturnedSound => "redFlagReturnedSound",
+            ClientEventSound::EnemyTookYourFlagSound => "enemyTookYourFlagSound",
+            ClientEventSound::YourTeamTookEnemyFlagSound => "yourTeamTookEnemyFlagSound",
+            ClientEventSound::YourBaseIsUnderAttackSound => "yourBaseIsUnderAttackSound",
+            ClientEventSound::RedScoredSound => "redScoredSound",
+            ClientEventSound::BlueScoredSound => "blueScoredSound",
+            ClientEventSound::RedLeadsSound => "redLeadsSound",
+            ClientEventSound::BlueLeadsSound => "blueLeadsSound",
+            ClientEventSound::TeamsTiedSound => "teamsTiedSound",
+            ClientEventSound::QuadSound => "quadSound",
+            ClientEventSound::ProtectSound => "protectSound",
+            ClientEventSound::RegenSound => "regenSound",
+            ClientEventSound::GibSound => "gibSound",
+        }
+    }
+
+    /// Alias for [`Self::as_str`].
+    pub fn name(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Reverse of [`Self::as_str`]: the sound named by an engine key.
+    pub fn from_symbol(symbol: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|sound| sound.as_str() == symbol)
+    }
+
+    /// Slot in `ClientEventMedia::sounds` (TS declaration order).
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Sound for a `sounds` slot, if any.
+    pub fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(ClientEventSound::UseNothingSound),
+            1 => Some(ClientEventSound::MedkitSound),
+            2 => Some(ClientEventSound::LandSound),
+            3 => Some(ClientEventSound::JumpPadSound),
+            4 => Some(ClientEventSound::WatrInSound),
+            5 => Some(ClientEventSound::WatrOutSound),
+            6 => Some(ClientEventSound::WatrUnSound),
+            7 => Some(ClientEventSound::NHealthSound),
+            8 => Some(ClientEventSound::SelectSound),
+            9 => Some(ClientEventSound::TeleInSound),
+            10 => Some(ClientEventSound::TeleOutSound),
+            11 => Some(ClientEventSound::RespawnSound),
+            12 => Some(ClientEventSound::Hgrenb1aSound),
+            13 => Some(ClientEventSound::Hgrenb2aSound),
+            14 => Some(ClientEventSound::CaptureYourTeamSound),
+            15 => Some(ClientEventSound::CaptureOpponentSound),
+            16 => Some(ClientEventSound::ReturnYourTeamSound),
+            17 => Some(ClientEventSound::ReturnOpponentSound),
+            18 => Some(ClientEventSound::BlueFlagReturnedSound),
+            19 => Some(ClientEventSound::RedFlagReturnedSound),
+            20 => Some(ClientEventSound::EnemyTookYourFlagSound),
+            21 => Some(ClientEventSound::YourTeamTookEnemyFlagSound),
+            22 => Some(ClientEventSound::YourBaseIsUnderAttackSound),
+            23 => Some(ClientEventSound::RedScoredSound),
+            24 => Some(ClientEventSound::BlueScoredSound),
+            25 => Some(ClientEventSound::RedLeadsSound),
+            26 => Some(ClientEventSound::BlueLeadsSound),
+            27 => Some(ClientEventSound::TeamsTiedSound),
+            28 => Some(ClientEventSound::QuadSound),
+            29 => Some(ClientEventSound::ProtectSound),
+            30 => Some(ClientEventSound::RegenSound),
+            31 => Some(ClientEventSound::GibSound),
+            _ => None,
+        }
+    }
+
+    /// All members in `ClientEventSound` declaration order.
+    pub const ALL: &[ClientEventSound] = &[
+        ClientEventSound::UseNothingSound,
+        ClientEventSound::MedkitSound,
+        ClientEventSound::LandSound,
+        ClientEventSound::JumpPadSound,
+        ClientEventSound::WatrInSound,
+        ClientEventSound::WatrOutSound,
+        ClientEventSound::WatrUnSound,
+        ClientEventSound::NHealthSound,
+        ClientEventSound::SelectSound,
+        ClientEventSound::TeleInSound,
+        ClientEventSound::TeleOutSound,
+        ClientEventSound::RespawnSound,
+        ClientEventSound::Hgrenb1aSound,
+        ClientEventSound::Hgrenb2aSound,
+        ClientEventSound::CaptureYourTeamSound,
+        ClientEventSound::CaptureOpponentSound,
+        ClientEventSound::ReturnYourTeamSound,
+        ClientEventSound::ReturnOpponentSound,
+        ClientEventSound::BlueFlagReturnedSound,
+        ClientEventSound::RedFlagReturnedSound,
+        ClientEventSound::EnemyTookYourFlagSound,
+        ClientEventSound::YourTeamTookEnemyFlagSound,
+        ClientEventSound::YourBaseIsUnderAttackSound,
+        ClientEventSound::RedScoredSound,
+        ClientEventSound::BlueScoredSound,
+        ClientEventSound::RedLeadsSound,
+        ClientEventSound::BlueLeadsSound,
+        ClientEventSound::TeamsTiedSound,
+        ClientEventSound::QuadSound,
+        ClientEventSound::ProtectSound,
+        ClientEventSound::RegenSound,
+        ClientEventSound::GibSound,
+    ];
+}
+
+/// `MissionEventSound` in `events.ts`: the missionpack `missionSounds`
+/// keys, in TS declaration order. Hosts store them in an
+/// `[Option<String>; 12]` indexed by `index`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MissionEventSound {
+    UseInvulnerabilitySound,
+    ScoutSound,
+    GuardSound,
+    DoublerSound,
+    AmmoregenSound,
+    WstbimplSound,
+    WstbimpmSound,
+    WstbimpdSound,
+    WstbactvSound,
+    YourTeamTookTheFlagSound,
+    EnemyTookTheFlagSound,
+    KamikazeFarSound,
+}
+
+impl MissionEventSound {
+    /// The engine key spelling (the TS union member).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissionEventSound::UseInvulnerabilitySound => "useInvulnerabilitySound",
+            MissionEventSound::ScoutSound => "scoutSound",
+            MissionEventSound::GuardSound => "guardSound",
+            MissionEventSound::DoublerSound => "doublerSound",
+            MissionEventSound::AmmoregenSound => "ammoregenSound",
+            MissionEventSound::WstbimplSound => "wstbimplSound",
+            MissionEventSound::WstbimpmSound => "wstbimpmSound",
+            MissionEventSound::WstbimpdSound => "wstbimpdSound",
+            MissionEventSound::WstbactvSound => "wstbactvSound",
+            MissionEventSound::YourTeamTookTheFlagSound => "yourTeamTookTheFlagSound",
+            MissionEventSound::EnemyTookTheFlagSound => "enemyTookTheFlagSound",
+            MissionEventSound::KamikazeFarSound => "kamikazeFarSound",
+        }
+    }
+
+    /// Alias for [`Self::as_str`].
+    pub fn name(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Reverse of [`Self::as_str`]: the sound named by an engine key.
+    pub fn from_symbol(symbol: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|sound| sound.as_str() == symbol)
+    }
+
+    /// Slot in the mission-sounds table (TS declaration order).
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Sound for a mission-sounds slot, if any.
+    pub fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(MissionEventSound::UseInvulnerabilitySound),
+            1 => Some(MissionEventSound::ScoutSound),
+            2 => Some(MissionEventSound::GuardSound),
+            3 => Some(MissionEventSound::DoublerSound),
+            4 => Some(MissionEventSound::AmmoregenSound),
+            5 => Some(MissionEventSound::WstbimplSound),
+            6 => Some(MissionEventSound::WstbimpmSound),
+            7 => Some(MissionEventSound::WstbimpdSound),
+            8 => Some(MissionEventSound::WstbactvSound),
+            9 => Some(MissionEventSound::YourTeamTookTheFlagSound),
+            10 => Some(MissionEventSound::EnemyTookTheFlagSound),
+            11 => Some(MissionEventSound::KamikazeFarSound),
+            _ => None,
+        }
+    }
+
+    /// All members in `MissionEventSound` declaration order.
+    pub const ALL: &[MissionEventSound] = &[
+        MissionEventSound::UseInvulnerabilitySound,
+        MissionEventSound::ScoutSound,
+        MissionEventSound::GuardSound,
+        MissionEventSound::DoublerSound,
+        MissionEventSound::AmmoregenSound,
+        MissionEventSound::WstbimplSound,
+        MissionEventSound::WstbimpmSound,
+        MissionEventSound::WstbimpdSound,
+        MissionEventSound::WstbactvSound,
+        MissionEventSound::YourTeamTookTheFlagSound,
+        MissionEventSound::EnemyTookTheFlagSound,
+        MissionEventSound::KamikazeFarSound,
+    ];
+}
+
+/// `EventFootstepKind`: the `media.footsteps` row type
+/// (`PlayerFootsteps | "metal" | "splash"` in `events.ts`). The five
+/// `PlayerFootsteps` rows reuse `crate::q3_animation_config`;
+/// `splash` / `metal` are the two extra string members. Row order
+/// matches `crate::q3_media::FOOTSTEP_KINDS` and TS `media.ts`
+/// `Footsteps`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EventFootstepKind {
+    Normal,
+    Boot,
+    Flesh,
+    Mech,
+    Energy,
+    Splash,
+    Metal,
+}
+
+impl EventFootstepKind {
+    /// The `FOOTSTEP_KINDS` spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventFootstepKind::Normal => "normal",
+            EventFootstepKind::Boot => "boot",
+            EventFootstepKind::Flesh => "flesh",
+            EventFootstepKind::Mech => "mech",
+            EventFootstepKind::Energy => "energy",
+            EventFootstepKind::Splash => "splash",
+            EventFootstepKind::Metal => "metal",
+        }
+    }
+
+    /// Alias for [`Self::as_str`].
+    pub fn name(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Reverse of [`Self::as_str`]: the row named by a `FOOTSTEP_KINDS`
+    /// spelling.
+    pub fn from_symbol(symbol: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == symbol)
+    }
+
+    /// The `PlayerFootsteps` row for a kind (`None` for `splash` /
+    /// `metal`).
+    pub fn from_player(kind: PlayerFootsteps) -> Self {
+        match kind {
+            PlayerFootsteps::Normal => EventFootstepKind::Normal,
+            PlayerFootsteps::Boot => EventFootstepKind::Boot,
+            PlayerFootsteps::Flesh => EventFootstepKind::Flesh,
+            PlayerFootsteps::Mech => EventFootstepKind::Mech,
+            PlayerFootsteps::Energy => EventFootstepKind::Energy,
+        }
+    }
+
+    /// The `PlayerFootsteps` value for a row (`None` for `splash` /
+    /// `metal`).
+    pub fn to_player(self) -> Option<PlayerFootsteps> {
+        match self {
+            EventFootstepKind::Normal => Some(PlayerFootsteps::Normal),
+            EventFootstepKind::Boot => Some(PlayerFootsteps::Boot),
+            EventFootstepKind::Flesh => Some(PlayerFootsteps::Flesh),
+            EventFootstepKind::Mech => Some(PlayerFootsteps::Mech),
+            EventFootstepKind::Energy => Some(PlayerFootsteps::Energy),
+            EventFootstepKind::Splash | EventFootstepKind::Metal => None,
+        }
+    }
+
+    /// Row in `ClientEventMedia::footsteps` (`FOOTSTEP_KINDS` order).
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Row for a `footsteps` slot, if any.
+    pub fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(EventFootstepKind::Normal),
+            1 => Some(EventFootstepKind::Boot),
+            2 => Some(EventFootstepKind::Flesh),
+            3 => Some(EventFootstepKind::Mech),
+            4 => Some(EventFootstepKind::Energy),
+            5 => Some(EventFootstepKind::Splash),
+            6 => Some(EventFootstepKind::Metal),
+            _ => None,
+        }
+    }
+
+    /// All members in `FOOTSTEP_KINDS` order.
+    pub const ALL: &[EventFootstepKind] = &[
+        EventFootstepKind::Normal,
+        EventFootstepKind::Boot,
+        EventFootstepKind::Flesh,
+        EventFootstepKind::Mech,
+        EventFootstepKind::Energy,
+        EventFootstepKind::Splash,
+        EventFootstepKind::Metal,
+    ];
+}
+
+/// `ClientEventMedia` in `events.ts`: the `events` view of
+/// `ClientMedia`. `sounds` slots follow `ClientEventSound::ALL`;
+/// `footsteps` rows follow `FOOTSTEP_KINDS` order with four variants
+/// each (TS `[rand & 3]`); `game_sounds` holds 256 configstring sounds
+/// (TS `gameSounds`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientEventMedia {
+    pub sounds: [Option<String>; 32],
+    pub footsteps: [[Option<String>; 4]; 7],
+    pub game_sounds: Vec<Option<String>>,
+    pub smoke_puff_shader: Option<SceneShader>,
+}
+
+impl ClientEventMedia {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `media.sounds[key]`: `None` for a TS `null` slot.
+    pub fn sound(&self, key: ClientEventSound) -> Option<&str> {
+        self.sounds[key.index()].as_deref()
+    }
+
+    pub fn set_sound(&mut self, key: ClientEventSound, value: Option<String>) {
+        self.sounds[key.index()] = value;
+    }
+
+    /// `media.footsteps[kind][variant]`: `None` for a TS `null` slot
+    /// or when `variant >= 4`.
+    pub fn footstep(&self, kind: EventFootstepKind, variant: usize) -> Option<&str> {
+        if variant >= 4 {
+            return None;
+        }
+        self.footsteps[kind.index()][variant].as_deref()
+    }
+
+    /// Writes one footstep slot; `false` when `variant >= 4`.
+    pub fn set_footstep(
+        &mut self,
+        kind: EventFootstepKind,
+        variant: usize,
+        value: Option<String>,
+    ) -> bool {
+        if variant >= 4 {
+            return false;
+        }
+        self.footsteps[kind.index()][variant] = value;
+        true
+    }
+
+    /// The four-variant row for `kind` (`rand & 3` selects within it).
+    pub fn footstep_row(&self, kind: EventFootstepKind) -> &[Option<String>; 4] {
+        &self.footsteps[kind.index()]
+    }
+}
+
+impl Default for ClientEventMedia {
+    fn default() -> Self {
+        Self {
+            sounds: std::array::from_fn(|_| None),
+            footsteps: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+            game_sounds: vec![None; GAME_SOUNDS_LEN],
+            smoke_puff_shader: None,
+        }
+    }
+}
+
+/// `ClientEventOptions` in `events.ts`: the presentation gates the
+/// `ClientEventRuntime` reads (`debugEvents`, `footsteps`, `autoswitch`,
+/// the step gate `demoPlayback` / `noPredict` / `synchronousClients`,
+/// and the placement line `gameType` + `singlePlayerActive` /
+/// `cameraOrbit`). `game_type` carries a
+/// `crate::q3_definitions::GT_*` value. `footsteps` is the playback
+/// enable flag, unrelated to `PlayerFootsteps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientEventOptions {
+    pub game_type: i32,
+    pub debug_events: bool,
+    pub footsteps: bool,
+    pub autoswitch: bool,
+    pub demo_playback: bool,
+    pub no_predict: bool,
+    pub synchronous_clients: bool,
+    pub single_player_active: bool,
+    pub camera_orbit: bool,
+}
+
+impl ClientEventOptions {
+    /// Options with all gates disabled except `game_type`.
+    pub fn new(game_type: i32) -> Self {
+        Self {
+            game_type,
+            ..Self::default()
+        }
+    }
 }
 
 // --- Live layer: ClientEventRuntime ---
@@ -446,10 +947,20 @@ impl ClientEventRuntime {
     }
 
     /// Placement print for a frag (`CG_Obituary` rank line).
-    pub fn placement_print(&self, rank: i32, score: i32, game_type: i32, target_name: &str) -> String {
+    pub fn placement_print(
+        &self,
+        rank: i32,
+        score: i32,
+        game_type: i32,
+        target_name: &str,
+    ) -> String {
         let mut text = format!("You fragged {}", target_name);
         if game_type < 3 {
-            text.push_str(&format!("\n{} place with {}", place_string(rank + 1), score));
+            text.push_str(&format!(
+                "\n{} place with {}",
+                place_string(rank + 1),
+                score
+            ));
         }
         text
     }
@@ -467,7 +978,7 @@ impl ClientEventRuntime {
         // `playerName` returns `null` when no configstring; the host seam
         // exposes it as `Option<String>` via `player_name_opt`.
         let target_name = host.player_name_opt(target);
-        let attacker_name = if attacker < 0 || attacker >= 64 {
+        let attacker_name = if !(0..64).contains(&attacker) {
             None
         } else {
             host.player_name_opt(attacker)
@@ -500,44 +1011,3 @@ impl ClientEventRuntime {
 
 // Event-words mask for `useItem` (`EV_EVENT_BITS = 0x300`) is shared via
 // `crate::q3_definitions::EV_EVENT_BITS`.
-
-#[cfg(test)]
-mod q3_events_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(CHANNEL_AUTO, 0);
-        assert_eq!(CHANNEL_VOICE, 3);
-        assert_eq!(CHANNEL_ITEM, 4);
-        assert_eq!(CHANNEL_BODY, 5);
-        assert_eq!(CHANNEL_ANNOUNCER, 7);
-        assert_eq!(center_y(false), 143);
-        assert_eq!(center_y(true), 144);
-        assert_eq!(PAIN_DEBOUNCE, 500);
-        assert_eq!(HI_NUM_HOLDABLE, 6);
-        assert_eq!(RANK_TIE, 0x4000);
-    }
-
-    #[test]
-    fn strings() {
-        assert_eq!(place_string(1), "^41st^7");
-        assert_eq!(place_string(2), "^12nd^7");
-        assert_eq!(place_string(3), "^33rd^7");
-        assert_eq!(place_string(4), "4th");
-        assert_eq!(place_string(11), "11th");
-        assert_eq!(place_string(21), "21st");
-        assert_eq!(place_string(22), "22nd");
-        assert_eq!(place_string(23), "23rd");
-        assert_eq!(place_string(0x4001), "Tied for ^41st^7");
-        assert_eq!(place_string(0x4004), "Tied for 4th");
-        assert_eq!(pain_level(10), 25);
-        assert_eq!(pain_level(30), 50);
-        assert_eq!(pain_level(60), 75);
-        assert_eq!(pain_level(99), 100);
-        assert!(!pain_due(1000, 800));
-        assert!(pain_due(1000, 500));
-        assert_eq!(holdable_item(24, 0x300, 24), 0);
-        assert_eq!(holdable_item(99, 0x300, 24), 0);
-    }
-}

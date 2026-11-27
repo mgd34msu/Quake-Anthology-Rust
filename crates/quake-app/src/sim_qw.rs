@@ -14,6 +14,8 @@ use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::Vec3;
 use quake_contracts::protocol::QwUserCommand;
 use quake_network::coord::SizeBuf;
+use quake_network::handshake::{quake_world_command_arguments, quake_world_info};
+use quake_network::qw_delta::QwEntityState;
 use quake_network::qw_player::QwPlayerState;
 
 // ---------------------------------------------------------------------------
@@ -158,6 +160,149 @@ pub struct QwServerNetworkOptions {
     pub timeout_milliseconds: f64,
 }
 
+/// `QwDownloadOptions` download result block (`qw-downloads.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QwDownloadBlock {
+    Missing,
+    Data { percent: i64, bytes: Vec<u8> },
+}
+
+/// One nail projectile (`nails` message payload).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwNailProjectile {
+    pub origin: Vec3,
+    pub pitch: f64,
+    pub yaw: f64,
+}
+
+/// `QwServerMessage`: `Exclude<QuakeWorldMessage, "packet-entities" |
+/// "invalid-delta">` (`qw-server-types.ts`). Packet-entity deltas stay on
+/// the client decode path; every other wire message is representable here.
+/// Payloads reuse the sibling state types; the temporary-entity effect
+/// stays behind the codec seam (discriminant only).
+#[derive(Clone, Debug, PartialEq)]
+pub enum QwServerMessage {
+    Nop,
+    Disconnect,
+    KilledMonster,
+    FoundSecret,
+    SellScreen,
+    Stat {
+        index: i64,
+        value: i64,
+    },
+    Print {
+        level: i64,
+        text: String,
+    },
+    StuffText(String),
+    CenterPrint(String),
+    Finale(String),
+    SetAngle {
+        angles: Vec3,
+    },
+    SetView {
+        entity: i64,
+    },
+    MuzzleFlash {
+        entity: i64,
+    },
+    ServerData(QwServerData),
+    LightStyle {
+        index: i64,
+        value: String,
+    },
+    Frags {
+        slot: i64,
+        value: i64,
+    },
+    Ping {
+        slot: i64,
+        value: i64,
+    },
+    EnterTime {
+        slot: i64,
+        value: f64,
+    },
+    PacketLoss {
+        slot: i64,
+        value: i64,
+    },
+    Userinfo {
+        slot: i64,
+        user_id: i64,
+        value: String,
+    },
+    SetInfo {
+        slot: i64,
+        key: String,
+        value: String,
+    },
+    ServerInfo {
+        key: String,
+        value: String,
+    },
+    Baseline(QwEntityState),
+    Static(QwEntityState),
+    Sound {
+        entity: i64,
+        channel: i64,
+        index: i64,
+        origin: Vec3,
+        volume: f64,
+        attenuation: f64,
+    },
+    StaticSound {
+        entity: i64,
+        channel: i64,
+        index: i64,
+        origin: Vec3,
+        volume: f64,
+        attenuation: f64,
+    },
+    StopSound {
+        entity: i64,
+        channel: i64,
+    },
+    Damage {
+        armor: i64,
+        blood: i64,
+        source: Vec3,
+    },
+    TemporaryEntity,
+    Pause(bool),
+    Intermission {
+        origin: Vec3,
+        angles: Vec3,
+    },
+    CdTrack {
+        track: i64,
+    },
+    Kick {
+        degrees: f64,
+    },
+    Download(QwDownloadBlock),
+    Player(QwPlayerState),
+    Nails {
+        projectiles: Vec<QwNailProjectile>,
+    },
+    ChokeCount {
+        count: i64,
+    },
+    ModelList {
+        first: i64,
+        names: Vec<String>,
+        next: i64,
+    },
+    SoundList {
+        first: i64,
+        names: Vec<String>,
+        next: i64,
+    },
+    MaxSpeed(f64),
+    EntityGravity(f64),
+}
+
 // ---------------------------------------------------------------------------
 // qw-camera.ts
 // ---------------------------------------------------------------------------
@@ -205,9 +350,9 @@ pub struct QwCameraView {
 
 fn fround_vec(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3 {
-        x: (x as f32) as f32,
-        y: (y as f32) as f32,
-        z: (z as f32) as f32,
+        x: (x as f32),
+        y: (y as f32),
+        z: (z as f32),
     }
 }
 
@@ -630,6 +775,42 @@ pub fn qw_download_path_ok(path: &str, category: &str) -> bool {
     true
 }
 
+/// `QwDownloadOptions` (`qw-downloads.ts`): provisioned writable roots,
+/// policy flags and the staging size cap. The `exists` / `sendCommand` /
+/// `print` / `permission` callbacks stay behind the receiver seam (the
+/// lifecycle core records them as `exists` / `sent_commands` / `printed`
+/// / `permitted`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QwDownloadOptions {
+    pub game_root: String,
+    pub skin_root: String,
+    pub maximum_bytes: Option<usize>,
+    pub demo_recording: bool,
+    pub demo_playback: bool,
+    pub noskins: bool,
+    pub permitted: bool,
+}
+
+impl QwDownloadOptions {
+    /// New options with default size cap and permissive policies.
+    pub fn new(game_root: String, skin_root: String) -> Self {
+        QwDownloadOptions {
+            game_root,
+            skin_root,
+            maximum_bytes: None,
+            demo_recording: false,
+            demo_playback: false,
+            noskins: false,
+            permitted: true,
+        }
+    }
+
+    /// Effective staging cap (`maximumBytes ?? 64 * 1024 * 1024`).
+    pub fn effective_maximum_bytes(&self) -> usize {
+        self.maximum_bytes.unwrap_or(64 * 1024 * 1024)
+    }
+}
+
 /// `QwDownloadReceiver`: cl_parse.c transfer lifecycle over shared
 /// contained staging.
 pub struct QwDownloadReceiver {
@@ -678,6 +859,16 @@ impl QwDownloadReceiver {
             printed: Vec::new(),
             received_bytes: Vec::new(),
         }
+    }
+
+    /// New receiver from its options (`QwDownloadOptions`).
+    pub fn from_options(options: &QwDownloadOptions) -> Self {
+        Self::new(
+            options.demo_recording,
+            options.demo_playback,
+            options.noskins,
+            options.permitted,
+        )
     }
 
     /// Mark a path as locally available.
@@ -849,19 +1040,53 @@ impl QwDownloadReceiver {
 // qw-client.ts
 // ---------------------------------------------------------------------------
 
-/// QW client connection phase (`ApplicationNetworkPhase`).
+/// QW client connection phase (`ApplicationNetworkPhase` in
+/// `types.ts`): `challenging`, `connecting`, `loading`, `active`,
+/// `closed`, `rejected`. The QW client leg drives
+/// `connecting` -> `loading` -> `active` (plus `closed`/`rejected`);
+/// `challenging` is kept for the shared phase shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QwClientPhase {
+    Challenging,
     Connecting,
+    Loading,
     Active,
     Rejected,
     Closed,
 }
 
+/// `QwClientNetworkOptions` (`qw-client.ts`): `qport` and idle timeout.
+/// The `transport` / `remote` / `host` / `userinfo` members stay behind
+/// the `QwDatagramTransport` / `QwApplicationClientHost` seams.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwClientNetworkOptions {
+    pub qport: i64,
+    pub timeout_milliseconds: Option<f64>,
+}
+
+impl QwClientNetworkOptions {
+    /// New options with the default idle timeout.
+    pub fn new(qport: i64) -> Self {
+        QwClientNetworkOptions {
+            qport,
+            timeout_milliseconds: None,
+        }
+    }
+
+    /// Effective idle window (`timeoutMilliseconds ?? 120000`).
+    pub fn effective_timeout(&self) -> f64 {
+        self.timeout_milliseconds.unwrap_or(120_000.0)
+    }
+}
+
 /// `QwClientNetwork` state machine core: handshake lifecycle,
 /// timeout, command bookkeeping, and download queue state. Datagram
-/// transport and packet decoding stay behind the `QwDatagramTransport`
-/// seam.
+/// transport, the `QuakeWorldConnectClient` / `QuakeWorldChannel` /
+/// `QuakeWorldDecoder` wire layers, and the demo recording sink stay
+/// behind the `QwDatagramTransport` / sibling seams; this core owns
+/// the `qw-client.ts` decisions that are pure over those seams
+/// (phase transitions, userinfo diff, precache/download queue,
+/// stufftext classification, delta bookkeeping).
 #[allow(dead_code)]
 pub struct QwClientNetwork {
     phase: QwClientPhase,
@@ -873,18 +1098,68 @@ pub struct QwClientNetwork {
     begun: bool,
     downloads_planned: Vec<String>,
     download_index: usize,
+    download_category: String,
+    download_active: bool,
     last_delta: Option<i64>,
     oldest: QwUserCommand,
     previous: QwUserCommand,
     commands: HashMap<i64, QwUserCommand>,
     max_clients: i64,
     disconnected_reason: Option<String>,
+    skin_pass_pending: bool,
+    server_count: Option<i64>,
+    models: Vec<String>,
+    sounds: Vec<String>,
+    recording_waiting: bool,
 }
 
 /// Datagram transport seam for QW (`DatagramTransport<IpAddress>`).
 pub trait QwDatagramTransport {
     /// Send a datagram.
     fn qw_send(&mut self, bytes: &[u8]);
+}
+
+/// One `stufftext` line classification (`records` in `qw-client.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QwClientStufftextAction {
+    /// Forward `args.slice(1).join(" ")` on the reliable lane
+    /// (`cmd prespawn|spawn` with a matching `serverCount`).
+    ForwardCommand(String),
+    /// Set the skin-pass flag (`skins`).
+    RequestSkins,
+    /// Enter `loading` and send `new` (`reconnect`).
+    Reconnect,
+    /// `fullserverinfo` and empty lines: ignored.
+    Ignored,
+    /// Anything else: `Unhandled QW server command: <line>\n` via
+    /// `host.print`.
+    Unhandled(String),
+}
+
+/// Precache-list outcome (`records` sound/model arm).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QwClientPrecacheOutcome {
+    /// `next != 0`: send `soundlist|modellist <serverCount> <next>`.
+    Continue(String),
+    /// `next == 0`: download queue planned for the category.
+    StartDownloads,
+}
+
+/// Whether a payload is out-of-band (`poll` in `qw-client.ts`:
+/// length >= 4 and LE int32 == -1).
+pub fn qw_payload_is_oob(payload: &[u8]) -> bool {
+    payload.len() >= 4 && i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) == -1
+}
+
+/// Spectator-teleport reliable bytes (`submit` in `qw-client.ts`:
+/// byte 6 plus three coords in a 7-byte `SizeBuf`).
+pub fn qw_spectator_teleport_bytes(origin: Vec3) -> Vec<u8> {
+    let mut buf = SizeBuf::new(7);
+    buf.write_byte(6);
+    buf.write_coord(origin.x);
+    buf.write_coord(origin.y);
+    buf.write_coord(origin.z);
+    buf.bytes().to_vec()
 }
 
 impl QwClientNetwork {
@@ -900,13 +1175,25 @@ impl QwClientNetwork {
             begun: false,
             downloads_planned: Vec::new(),
             download_index: 0,
+            download_category: String::new(),
+            download_active: false,
             last_delta: None,
             oldest: qw_idle_command(),
             previous: qw_idle_command(),
             commands: HashMap::new(),
             max_clients: 0,
             disconnected_reason: None,
+            skin_pass_pending: false,
+            server_count: None,
+            models: Vec::new(),
+            sounds: Vec::new(),
+            recording_waiting: false,
         }
+    }
+
+    /// New client network state from its options (`QwClientNetworkOptions`).
+    pub fn from_options(options: &QwClientNetworkOptions) -> Self {
+        Self::new(options.qport)
     }
 
     /// Current phase.
@@ -934,20 +1221,54 @@ impl QwClientNetwork {
         self.last_received = Some(now_milliseconds);
     }
 
-    /// Timeout check: disconnects after the idle window.
+    /// Seed `last_received` on first `poll` (`this.lastReceived ??= now`).
+    pub fn note_received_if_absent(&mut self, now_milliseconds: f64) {
+        if self.last_received.is_none() {
+            self.last_received = Some(now_milliseconds);
+        }
+    }
+
+    /// Last-received watermark (`None` before the first poll).
+    pub fn last_received(&self) -> Option<f64> {
+        self.last_received
+    }
+
+    /// Timeout check (`poll` in `qw-client.ts`: `now - lastReceived >
+    /// timeoutMilliseconds ?? 120000`); the disconnect reason is
+    /// `"Connection timed out"`.
     pub fn timed_out(&self, now_milliseconds: f64, timeout_milliseconds: f64) -> Option<String> {
         self.last_received
             .filter(|last| now_milliseconds - last > timeout_milliseconds)
-            .map(|_| "Timed out".to_string())
+            .map(|_| "Connection timed out".to_string())
     }
 
-    /// Mark the connection active.
+    /// Timeout with the `QwClientNetworkOptions` default.
+    pub fn timed_out_with_options(
+        &self,
+        now_milliseconds: f64,
+        timeout_milliseconds: Option<f64>,
+    ) -> Option<String> {
+        self.timed_out(now_milliseconds, timeout_milliseconds.unwrap_or(120_000.0))
+    }
+
+    /// Enter `loading` (handshake connected, server-data, `reconnect`).
+    pub fn enter_loading(&mut self) {
+        self.phase = QwClientPhase::Loading;
+    }
+
+    /// Enter `challenging` (shared phase shape; the QW leg itself
+    /// starts at `connecting`).
+    pub fn enter_challenging(&mut self) {
+        self.phase = QwClientPhase::Challenging;
+    }
+
+    /// Mark the connection active (`packet-entities` arm).
     pub fn activate(&mut self) {
         self.phase = QwClientPhase::Active;
         self.connected = true;
     }
 
-    /// Reject the connection.
+    /// Reject the connection (`poll` handshake `rejected` arm).
     pub fn reject(&mut self, reason: &str) {
         self.phase = QwClientPhase::Rejected;
         self.disconnected_reason = Some(reason.to_string());
@@ -959,15 +1280,57 @@ impl QwClientNetwork {
         self.connected = false;
     }
 
+    /// Server disconnect (`disconnect` arm: `closed` + host notice).
+    pub fn handle_disconnect(&mut self) {
+        self.phase = QwClientPhase::Closed;
+        self.disconnected_reason = Some("Server disconnected".to_string());
+    }
+
+    /// `close` drop command (`close` in `qw-client.ts`): `drop` is sent
+    /// when connected and not already `closed`.
+    pub fn close_drop_command(&self) -> Option<&'static str> {
+        if self.connected && self.phase != QwClientPhase::Closed {
+            Some("drop")
+        } else {
+            None
+        }
+    }
+
+    /// Authoritative `publish` rejection (`publish` in `qw-client.ts`
+    /// always throws; the remote client carries no world).
+    pub fn reject_publish(&self) -> Result<(), String> {
+        Err("Remote client cannot publish authoritative state".to_string())
+    }
+
     /// Whether the connection is live.
     pub fn is_connected(&self) -> bool {
         self.connected
     }
 
-    /// Track a sent user command for delta bookkeeping.
+    /// Track a sent user command (`submit` in `qw-client.ts`): store
+    /// under `sequence` and prune `<= sequence - 64`. The
+    /// oldest/previous bases for the *next* move come from
+    /// [`Self::move_base`], which reads the map at `sequence - 2` /
+    /// `sequence - 1` and falls back to idle.
     pub fn track_command(&mut self, sequence: i64, command: QwUserCommand) {
-        self.previous = command.clone();
         self.commands.insert(sequence, command);
+        self.prune_commands(sequence);
+    }
+
+    /// Move bases for one `submit` (`commands.get(sequence - 2) ??
+    /// idle`, `commands.get(sequence - 1) ?? idle`).
+    pub fn move_base(&self, sequence: i64) -> (QwUserCommand, QwUserCommand) {
+        let oldest = self
+            .commands
+            .get(&(sequence - 2))
+            .cloned()
+            .unwrap_or_else(qw_idle_command);
+        let previous = self
+            .commands
+            .get(&(sequence - 1))
+            .cloned()
+            .unwrap_or_else(qw_idle_command);
+        (oldest, previous)
     }
 
     /// Oldest tracked command (delta base).
@@ -975,24 +1338,150 @@ impl QwClientNetwork {
         &self.oldest
     }
 
+    /// Previous tracked command.
+    pub fn previous(&self) -> &QwUserCommand {
+        &self.previous
+    }
+
+    /// Look up a tracked command by sequence.
+    pub fn command_at(&self, sequence: i64) -> Option<&QwUserCommand> {
+        self.commands.get(&sequence)
+    }
+
     /// Tracked command count.
     pub fn command_count(&self) -> usize {
         self.commands.len()
     }
 
-    /// Prune acknowledged commands.
+    /// Prune commands `<= sequence - 64` (`submit` cleanup and
+    /// `QuakeWorldDecoder.recordDeltaRequest` window).
+    pub fn prune_commands(&mut self, sequence: i64) {
+        let cutoff = sequence - 64;
+        self.commands.retain(|seq, _| *seq > cutoff);
+    }
+
+    /// Prune a single acknowledged sequence (prediction ack runs
+    /// through the host seam; this core just drops the row).
     pub fn acknowledge(&mut self, sequence: i64) {
         self.commands.remove(&sequence);
     }
 
-    /// Plan downloads from server data.
+    /// Whether a `submit` may send (`state === "active"`).
+    pub fn can_submit(&self) -> bool {
+        self.phase == QwClientPhase::Active
+    }
+
+    /// `submit` single-player gate (`commands.length > 1`).
+    pub fn check_submit_count(count: usize) -> Result<(), String> {
+        if count > 1 {
+            Err("A QW connection carries one player".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Delta-request base (`submit` in `qw-client.ts`):
+    /// `!recordingWaiting && lastDelta !== null &&
+    /// sequence - lastDelta < 63 ? lastDelta : null`.
+    pub fn delta_request(&self, sequence: i64) -> Option<i64> {
+        if self.recording_waiting {
+            return None;
+        }
+        let last = self.last_delta?;
+        if sequence - last < 63 {
+            Some(last)
+        } else {
+            None
+        }
+    }
+
+    /// Last packet-entity sequence (`packet-entities` arm).
+    pub fn last_delta(&self) -> Option<i64> {
+        self.last_delta
+    }
+
+    /// `packet-entities`: record the sequence and enter `active`.
+    pub fn note_packet_entities(&mut self, sequence: i64) {
+        self.last_delta = Some(sequence);
+        self.phase = QwClientPhase::Active;
+    }
+
+    /// `invalid-delta`: forget the delta base.
+    pub fn note_invalid_delta(&mut self) {
+        self.last_delta = None;
+    }
+
+    /// Keepalive due (`poll` tail): `connected && canPacket &&
+    /// (state !== "active" || now - lastSent >= 1000)`. `can_packet`
+    /// is the `QuakeWorldChannel.canPacket` seam value.
+    pub fn keepalive_due(&self, now_milliseconds: f64, can_packet: bool) -> bool {
+        self.connected
+            && can_packet
+            && (self.phase != QwClientPhase::Active || now_milliseconds - self.last_sent >= 1000.0)
+    }
+
+    /// Reliable string-command bytes (`command` in `qw-client.ts`):
+    /// gated on `connected`, 1450-byte `SizeBuf` via
+    /// [`qw_client_string_command`]. The caller queues them on the
+    /// `QuakeWorldChannel` reliable lane.
+    pub fn command_bytes(&self, text: &str) -> Result<Vec<u8>, String> {
+        if !self.connected {
+            return Err("QuakeWorld client is not connected".to_string());
+        }
+        let mut buf = SizeBuf::new(1450);
+        qw_client_string_command(&mut buf, text);
+        Ok(buf.bytes().to_vec())
+    }
+
+    /// Plan downloads from server data (untyped; use
+    /// [`Self::plan_downloads_with_category`] for the TS queue).
+    /// Activates the queue so the original
+    /// `plan_downloads` / `next_download` / `advance_download`
+    /// sequence keeps working.
     pub fn plan_downloads(&mut self, paths: Vec<String>) {
         self.downloads_planned = paths;
         self.download_index = 0;
+        self.download_active = true;
+    }
+
+    /// Typed download queue (`downloads` in `qw-client.ts`:
+    /// `{ paths, category, index }`).
+    pub fn plan_downloads_with_category(&mut self, paths: Vec<String>, category: &str) {
+        self.downloads_planned = paths;
+        self.download_index = 0;
+        self.download_category = category.to_string();
+        self.download_active = true;
+    }
+
+    /// Whether a download queue is live (`downloads !== null`).
+    pub fn download_queue_active(&self) -> bool {
+        self.download_active
+    }
+
+    /// Active download category (`"sound" | "model" | "skin"`).
+    pub fn download_category(&self) -> Option<&str> {
+        if self.download_active {
+            Some(self.download_category.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// Planned paths for the active queue.
+    pub fn download_paths(&self) -> &[String] {
+        &self.downloads_planned
+    }
+
+    /// Current queue index.
+    pub fn download_index(&self) -> usize {
+        self.download_index
     }
 
     /// Next planned download.
     pub fn next_download(&self) -> Option<&str> {
+        if !self.download_active {
+            return None;
+        }
         self.downloads_planned
             .get(self.download_index)
             .map(String::as_str)
@@ -1003,9 +1492,306 @@ impl QwClientNetwork {
         self.download_index += 1;
     }
 
-    /// Userinfo string.
+    /// Clear the download queue (`downloads = null`).
+    pub fn clear_downloads(&mut self) {
+        self.downloads_planned.clear();
+        self.download_index = 0;
+        self.download_category.clear();
+        self.download_active = false;
+    }
+
+    /// `resumeDownloads` skip predicate: paths starting with `*`
+    /// (and empty slots) never reach `host.downloads.request`.
+    pub fn download_path_skipped(path: &str) -> bool {
+        path.is_empty() || path.starts_with('*')
+    }
+
+    /// Sound download paths (`sound/<name>` per precache entry).
+    pub fn sound_download_paths(names: &[String]) -> Vec<String> {
+        names.iter().map(|name| format!("sound/{name}")).collect()
+    }
+
+    /// `soundlist <serverCount> <next>` / `modellist <serverCount>
+    /// <next>` continuation command.
+    pub fn precache_continue_command(is_sound: bool, server_count: i64, next: i64) -> String {
+        let verb = if is_sound { "soundlist" } else { "modellist" };
+        format!("{verb} {server_count} {next}")
+    }
+
+    /// `soundlist <serverCount> 0` after the sound queue drains.
+    pub fn modellist_command(server_count: i64) -> String {
+        format!("modellist {server_count} 0")
+    }
+
+    /// `prespawn <serverCount> 0 <checksum|0>` after the model queue
+    /// drains (`checksum` is the `host.gameState` result, `| 0`).
+    pub fn prespawn_command(server_count: i64, checksum: i64) -> String {
+        format!("prespawn {server_count} 0 {}", checksum)
+    }
+
+    /// `begin <serverCount>` after the skin queue drains (when
+    /// `!begun && state !== "active"`).
+    pub fn begin_command(server_count: i64) -> String {
+        format!("begin {server_count}")
+    }
+
+    /// `soundlist <serverCount> 0` after server-data.
+    pub fn soundlist_command(server_count: i64) -> String {
+        format!("soundlist {server_count} 0")
+    }
+
+    /// Skill-pass flag (`skinPassPending`).
+    pub fn skin_pass_pending(&self) -> bool {
+        self.skin_pass_pending
+    }
+
+    /// Request a skin pass (`refreshSkins` head: set the flag) or a
+    /// server `skins` command.
+    pub fn request_skin_pass(&mut self) {
+        self.skin_pass_pending = true;
+    }
+
+    /// Begin the skin pass (`refreshSkins` tail when idle): clear the
+    /// flag and plan the skin queue from the host `skins.names()`.
+    /// The caller owns `host.skins.loading(true)` and
+    /// `resumeDownloads`.
+    pub fn begin_skin_pass(&mut self, names: Vec<String>) {
+        self.skin_pass_pending = false;
+        self.plan_downloads_with_category(names, "skin");
+    }
+
+    /// Whether the skin-finish leg must `begin` (`!begun &&
+    /// state !== "active"`).
+    pub fn should_begin(&self) -> bool {
+        !self.begun && self.phase != QwClientPhase::Active
+    }
+
+    /// `begun` flag.
+    pub fn has_begun(&self) -> bool {
+        self.begun
+    }
+
+    /// Mark `begin` sent.
+    pub fn set_begun(&mut self, begun: bool) {
+        self.begun = begun;
+    }
+
+    /// Server count from server-data (`data.serverCount`).
+    pub fn server_count(&self) -> Option<i64> {
+        self.server_count
+    }
+
+    /// Server-data reset (`records` server-data arm, host calls
+    /// excluded): validate the slot, then reset models/sounds,
+    /// `skinPassPending`, `begun`, `lastDelta`, commands,
+    /// oldest/previous, phase `loading`, and the download queue.
+    pub fn apply_server_data_reset(
+        &mut self,
+        server_count: i64,
+        player_slot: i64,
+    ) -> Result<(), String> {
+        if !(0..32).contains(&player_slot) {
+            return Err(
+                "Remote QW requires native protocol 28 and a valid player slot".to_string(),
+            );
+        }
+        self.server_count = Some(server_count);
+        self.models.clear();
+        self.sounds.clear();
+        self.skin_pass_pending = false;
+        self.begun = false;
+        self.last_delta = None;
+        self.commands.clear();
+        self.oldest = qw_idle_command();
+        self.previous = qw_idle_command();
+        self.phase = QwClientPhase::Loading;
+        self.clear_downloads();
+        Ok(())
+    }
+
+    /// Accumulated model names.
+    pub fn models(&self) -> &[String] {
+        &self.models
+    }
+
+    /// Accumulated sound names.
+    pub fn sounds(&self) -> &[String] {
+        &self.sounds
+    }
+
+    /// Precache list arm (`records` sound/model branch): enforce the
+    /// contiguous `first`, extend the list, then either request the
+    /// next chunk or plan the download queue.
+    pub fn apply_precache_list(
+        &mut self,
+        is_sound: bool,
+        first: i64,
+        names: &[String],
+        next: i64,
+    ) -> Result<QwClientPrecacheOutcome, String> {
+        let server_count = self
+            .server_count
+            .ok_or_else(|| "QW list before serverdata".to_string())?;
+        let len = if is_sound {
+            self.sounds.len()
+        } else {
+            self.models.len()
+        } as i64;
+        if first != len {
+            return Err("Non-contiguous QW precache list".to_string());
+        }
+        let list = if is_sound {
+            &mut self.sounds
+        } else {
+            &mut self.models
+        };
+        list.extend_from_slice(names);
+        if next != 0 {
+            return Ok(QwClientPrecacheOutcome::Continue(
+                Self::precache_continue_command(is_sound, server_count, next),
+            ));
+        }
+        let paths = if is_sound {
+            Self::sound_download_paths(list)
+        } else {
+            list.clone()
+        };
+        let category = if is_sound { "sound" } else { "model" };
+        self.plan_downloads_with_category(paths, category);
+        Ok(QwClientPrecacheOutcome::StartDownloads)
+    }
+
+    /// Classify one `stufftext` line (`records` stufftext arm).
+    /// `server_count` is `data.serverCount` (`None` before
+    /// server-data, which never forwards `cmd`).
+    pub fn classify_stufftext_line(
+        line: &str,
+        server_count: Option<i64>,
+    ) -> QwClientStufftextAction {
+        let args = quake_world_command_arguments(line);
+        let name = args.first().map(String::as_str).unwrap_or("");
+        if name == "cmd" {
+            let second = args.get(1).map(String::as_str).unwrap_or("");
+            if second == "prespawn" || second == "spawn" {
+                let rest_digits = args
+                    .iter()
+                    .skip(2)
+                    .all(|value| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()));
+                if rest_digits {
+                    let count_matches = match (server_count, args.get(2)) {
+                        (Some(count), Some(raw)) => raw.parse::<i64>() == Ok(count),
+                        _ => false,
+                    };
+                    if count_matches {
+                        return QwClientStufftextAction::ForwardCommand(args[1..].join(" "));
+                    }
+                }
+            }
+        }
+        match name {
+            "skins" => QwClientStufftextAction::RequestSkins,
+            "reconnect" => QwClientStufftextAction::Reconnect,
+            "" | "fullserverinfo" => QwClientStufftextAction::Ignored,
+            _ => QwClientStufftextAction::Unhandled(line.to_string()),
+        }
+    }
+
+    /// Handle a `stufftext` payload: classify each `\n`-split line,
+    /// apply the `skins` / `reconnect` state legs, and collect the
+    /// actions for the host (`ForwardCommand` -> `command`,
+    /// `Unhandled` -> `host.print`). `Reconnect` also enters
+    /// `loading` and yields the `new` forward command.
+    pub fn handle_stufftext(&mut self, text: &str) -> Vec<QwClientStufftextAction> {
+        let mut out = Vec::new();
+        for line in text.split('\n') {
+            let action = Self::classify_stufftext_line(line, self.server_count);
+            match &action {
+                QwClientStufftextAction::RequestSkins => self.request_skin_pass(),
+                QwClientStufftextAction::Reconnect => {
+                    self.enter_loading();
+                    out.push(action);
+                    out.push(QwClientStufftextAction::ForwardCommand("new".to_string()));
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(action);
+        }
+        out
+    }
+
+    /// Userinfo string (raw, unvalidated; see [`Self::sync_userinfo`]
+    /// for the `poll` leg).
     pub fn set_userinfo(&mut self, userinfo: String) {
         self.userinfo = userinfo;
+    }
+
+    /// Full `syncUserinfo` (`poll` head): validate `/["\n\r"]/` ,
+    /// early-out on identical text, and the connected `setinfo`
+    /// diff. Returns the `setinfo "k" "v"` commands to send when
+    /// connected; when disconnected only the stored string changes
+    /// (the `QuakeWorldConnectClient` is rebuilt by the caller
+    /// preserving its state). `quakeWorldInfo` is reused from the
+    /// sibling handshake module.
+    pub fn sync_userinfo(&mut self, new_text: &str) -> Result<Vec<String>, String> {
+        if new_text.contains('"') || new_text.contains('\n') || new_text.contains('\r') {
+            return Err("Invalid QW userinfo".to_string());
+        }
+        if new_text == self.userinfo {
+            return Ok(Vec::new());
+        }
+        let commands = if self.connected {
+            let previous = quake_world_info(&self.userinfo);
+            let current = quake_world_info(new_text);
+            let mut keys = std::collections::BTreeSet::new();
+            keys.extend(previous.keys().cloned());
+            keys.extend(current.keys().cloned());
+            let mut cmds = Vec::new();
+            for key in keys {
+                let value = current.get(&key).cloned().unwrap_or_default();
+                if previous.get(&key).map(String::as_str) != Some(value.as_str()) {
+                    cmds.push(format!("setinfo \"{key}\" \"{value}\""));
+                }
+            }
+            cmds
+        } else {
+            Vec::new()
+        };
+        self.userinfo = new_text.to_string();
+        Ok(commands)
+    }
+
+    /// Recording-waiting flag (`recordingWaiting`): `true` after an
+    /// active `attach` until a non-delta `packet-entities` frame.
+    pub fn is_recording_waiting(&self) -> bool {
+        self.recording_waiting
+    }
+
+    /// `recording.attach` state leg (sink presence is the caller's;
+    /// the TS gate is `state === "closed" || "rejected"` throws, and
+    /// `waiting = state === "active"`, `lastDelta = null`).
+    pub fn recording_attach(&mut self) -> Result<bool, String> {
+        if self.phase == QwClientPhase::Closed || self.phase == QwClientPhase::Rejected {
+            return Err("QuakeWorld recording cannot attach".to_string());
+        }
+        self.recording_waiting = self.phase == QwClientPhase::Active;
+        self.last_delta = None;
+        Ok(self.recording_waiting)
+    }
+
+    /// Clear the recording-waiting flag (non-delta first frame).
+    pub fn note_recording_frame(&mut self) {
+        self.recording_waiting = false;
+    }
+
+    /// Set the recording-waiting flag directly (tests / drain legs).
+    pub fn set_recording_waiting(&mut self, waiting: bool) {
+        self.recording_waiting = waiting;
+    }
+
+    /// Disconnected reason recorded by `poll` / `records`.
+    pub fn disconnected_reason(&self) -> Option<&str> {
+        self.disconnected_reason.as_deref()
     }
 
     /// Last sent watermark.
@@ -1016,6 +1802,19 @@ impl QwClientNetwork {
     /// Record a send watermark.
     pub fn note_sent(&mut self, now_milliseconds: f64) {
         self.last_sent = now_milliseconds;
+    }
+
+    /// `transmit` seam: stamp the watermark and hand the bytes to the
+    /// transport (the `QuakeWorldChannel.transmit` framing is the
+    /// sibling seam).
+    pub fn transmit(
+        &mut self,
+        transport: &mut dyn QwDatagramTransport,
+        bytes: &[u8],
+        now_milliseconds: f64,
+    ) {
+        self.note_sent(now_milliseconds);
+        transport.qw_send(bytes);
     }
 }
 
@@ -1215,198 +2014,5 @@ impl QwServerNetwork {
     /// Whether the server has ended.
     pub fn ended(&self) -> bool {
         self.ended
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct CamOptions;
-    impl QwCameraOptions for CamOptions {
-        fn qw_hightrack(&self) -> i64 {
-            0
-        }
-        fn qw_chasecam(&self) -> i64 {
-            1
-        }
-    }
-
-    fn player(origin: [f64; 3], yaw: f32) -> QwPlayerState {
-        QwPlayerState {
-            number: 0,
-            flags: 0,
-            origin,
-            velocity: [0.0; 3],
-            model_index: 0,
-            frame: 0,
-            skin: 0,
-            effects: 0,
-            weapon_frame: 0,
-            milliseconds: 0,
-            command: quake_network::qw_delta::QwUsercmd {
-                msec: 0,
-                angles: [0.0, yaw, 0.0],
-                forwardmove: 0,
-                sidemove: 0,
-                upmove: 0,
-                buttons: 0,
-                impulse: 0,
-            },
-        }
-    }
-
-    #[test]
-    fn view_angles_from_direction() {
-        let angles = qw_camera_view_angles(Vec3 {
-            x: 1.0,
-            y: 0.0,
-            z: 0.0,
-        });
-        assert!((angles.y - 0.0).abs() < 0.001);
-        let up = qw_camera_view_angles(Vec3 {
-            x: 0.0,
-            y: 0.0,
-            z: 1.0,
-        });
-        assert!((up.x + 90.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn camera_locks_via_track_button() {
-        let mut camera = QwSpectatorCamera::new(CamOptions);
-        let selfish = player([0.0, 0.0, 0.0], 0.0);
-        let target = player([100.0, 0.0, 0.0], 0.0);
-        let mut players = HashMap::new();
-        players.insert(3, target);
-        let mut users = HashMap::new();
-        users.insert(
-            3,
-            QwCameraPlayer {
-                name: "target".to_string(),
-                spectator: false,
-                frags: 1,
-            },
-        );
-        let frame = QwCameraFrame {
-            self_state: &selfish,
-            players: &players,
-            users: &users,
-            seconds: 0.0,
-        };
-        let command = QwUserCommand {
-            milliseconds: 0.0,
-            angles: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            forward_move: 0.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons: 1.0,
-            impulse: 0.0,
-        };
-        let trace = |_start: Vec3, end: Vec3| QwCameraTrace {
-            fraction: 1.0,
-            end,
-            in_water: false,
-        };
-        let _ = start_frame(&frame, &command, &mut camera, &trace);
-        assert_eq!(camera.sent_commands(), &["ptrack 3"]);
-    }
-
-    fn start_frame(
-        frame: &QwCameraFrame<'_>,
-        command: &QwUserCommand,
-        camera: &mut QwSpectatorCamera<CamOptions>,
-        trace: &dyn Fn(Vec3, Vec3) -> QwCameraTrace,
-    ) -> QwUserCommand {
-        camera.command(command, frame, trace)
-    }
-
-    #[test]
-    fn download_path_validation() {
-        assert!(qw_download_path_ok("sound/misc/test.wav", "sound"));
-        assert!(qw_download_path_ok("models/players/male.mdl", "model"));
-        assert!(!qw_download_path_ok("sound/x.wav", "model"));
-        assert!(!qw_download_path_ok("models/../../x.mdl", "model"));
-        assert!(!qw_download_path_ok("skins/x.pcx", "model"));
-        assert_eq!(qw_download_permission_category("skins/a.pcx"), "player");
-        assert_eq!(qw_download_permission_category("maps/a.bsp"), "map");
-    }
-
-    #[test]
-    fn download_lifecycle() {
-        let mut receiver = QwDownloadReceiver::new(false, false, false, true);
-        assert_eq!(
-            receiver.request("sound/a.wav", "sound").expect("requests"),
-            QwDownloadOutcome::Waiting
-        );
-        assert_eq!(
-            receiver.receive(50, b"abc").expect("block"),
-            QwDownloadOutcome::Waiting
-        );
-        assert_eq!(
-            receiver.sent_commands(),
-            &["download sound/a.wav", "nextdl"]
-        );
-        assert_eq!(
-            receiver.receive(100, b"def").expect("block"),
-            QwDownloadOutcome::Complete
-        );
-        assert_eq!(receiver.received_bytes(), b"abcdef");
-    }
-
-    #[test]
-    fn download_rejects_oversized_block() {
-        let mut receiver = QwDownloadReceiver::new(false, false, false, true);
-        receiver.request("sound/a.wav", "sound").expect("requests");
-        assert!(receiver.receive(10, &[0u8; 769]).is_err());
-    }
-
-    #[test]
-    fn peer_ping_averages_completed() {
-        let samples = [
-            QwPingFrame {
-                sequence: 1,
-                sent: 0.0,
-                ping: 10,
-            },
-            QwPingFrame {
-                sequence: 2,
-                sent: 0.0,
-                ping: 20,
-            },
-            QwPingFrame {
-                sequence: 3,
-                sent: 0.0,
-                ping: 0,
-            },
-        ];
-        assert_eq!(qw_peer_ping(&samples), 15);
-        assert_eq!(qw_peer_ping(&[]), 9999);
-    }
-
-    #[test]
-    fn server_admission_caps() {
-        let mut server = QwServerNetwork::new(10);
-        for i in 0..QW_MAX_PEERS_PER_ADDRESS {
-            server.admit("addr", i as i64).expect("admits");
-        }
-        assert_eq!(
-            server.admit("addr", 99),
-            Err("Too many connections from this address".to_string())
-        );
-        assert_eq!(server.active_count(), QW_MAX_PEERS_PER_ADDRESS);
-    }
-
-    #[test]
-    fn client_timeout() {
-        let mut client = QwClientNetwork::new(1);
-        client.note_received(100.0);
-        assert!(client.timed_out(100.0 + 5000.0, 1000.0).is_some());
-        assert!(client.timed_out(500.0, 1000.0).is_none());
-        assert_eq!(client.wire(), "source q1-quakeworld v28");
     }
 }

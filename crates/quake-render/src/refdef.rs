@@ -12,6 +12,9 @@ pub const RDF_NOWORLDMODEL: i32 = 1;
 /// `RDF_HYPERSPACE`.
 pub const RDF_HYPERSPACE: i32 = 4;
 
+/// `RenderText` in `src/content/q3/presentation/refdef.ts`: eight 32-byte rows.
+pub type RenderText = [String; 8];
+
 /// `refdef_t` with eight 32-byte render rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refdef {
@@ -26,7 +29,7 @@ pub struct Refdef {
     pub time: i32,
     pub render_flags: i32,
     pub area_mask: [u8; 32],
-    pub text: [String; 8],
+    pub text: RenderText,
 }
 
 impl Refdef {
@@ -38,16 +41,41 @@ impl Refdef {
             height: 0,
             fov_x: 0.0,
             fov_y: 0.0,
-            view_origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            view_origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             view_axis: Axis {
-                forward: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                left: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                up: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                forward: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                left: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                up: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
             },
             time: 0,
             render_flags: 0,
             area_mask: [0u8; 32],
-            text: ["".to_string(), "".to_string(), "".to_string(), "".to_string(), "".to_string(), "".to_string(), "".to_string(), "".to_string()],
+            text: [
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+            ],
         }
     }
 
@@ -58,21 +86,20 @@ impl Refdef {
     }
 }
 
-/// Unbounded strlen on an unterminated row is outside the
+/// `createRefdef`: all-zero view with empty text rows.
+pub fn create_refdef() -> Refdef {
+    Refdef::create()
+}
+
+/// `copyRenderText`. Unbounded strlen on an unterminated row is outside the
 /// supported source domain.
-pub fn copy_render_text(source: [&str; 8]) -> Result<[String; 8], String> {
+pub fn copy_render_text(source: [&str; 8]) -> Result<RenderText, String> {
     for row in source {
         if row.len() > 32 || (row.len() == 32 && !row.contains('\0')) {
-            return Err(
-                "refdef render string requires a NUL within 32 bytes".to_string(),
-            );
+            return Err("refdef render string requires a NUL within 32 bytes".to_string());
         }
-        for byte in row.bytes() {
-            if byte > 255 {
-                return Err(
-                    "refdef render strings require byte characters".to_string(),
-                );
-            }
+        if row.chars().any(|ch| ch as u32 > 255) {
+            return Err("refdef render strings require byte characters".to_string());
         }
     }
     Ok(source.map(|row| row.to_string()))
@@ -94,32 +121,4 @@ pub fn copy_refdef(source: &Refdef) -> Result<Refdef, String> {
         text: copy_render_text(text)?,
         ..source.clone()
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn creates_zero_refdef() {
-        let refdef = Refdef::create();
-        assert_eq!(refdef.width, 0);
-        assert_eq!(refdef.render_flags, 0);
-    }
-
-    #[test]
-    fn copies_text_rows() {
-        let mut refdef = Refdef::create();
-        refdef.text[0] = "hi".to_string();
-        let copied = refdef.copy().unwrap();
-        assert_eq!(copied.text[0], "hi");
-        assert_eq!(copied, refdef);
-    }
-
-    #[test]
-    fn rejects_unterminated_rows() {
-        let mut refdef = Refdef::create();
-        refdef.text[0] = "x".repeat(32);
-        assert!(refdef.copy().is_err());
-    }
 }

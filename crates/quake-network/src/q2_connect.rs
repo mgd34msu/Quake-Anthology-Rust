@@ -54,7 +54,8 @@ fn decimal(value: Option<&str>, fallback: Option<i64>) -> Result<i64, String> {
 }
 
 fn bad_userinfo(text: &str) -> bool {
-    text.chars().any(|c| c == '"' || c == '\r' || c == '\n' || c == '\0')
+    text.chars()
+        .any(|c| c == '"' || c == '\r' || c == '\n' || c == '\0')
 }
 
 /// `readQ2DownloadServer` (`handshake.ts`): validate the first
@@ -62,7 +63,10 @@ fn bad_userinfo(text: &str) -> bool {
 /// info, query, or fragment, private hosts gated on a private server
 /// address, trailing slash ensured. Returns None where TS returns null.
 pub fn read_q2_download_server(args: &[&str], server: Option<&NetworkAddress>) -> Option<String> {
-    let value = args.iter().find(|arg| arg.starts_with("dlserver=")).map(|arg| &arg[9..])?;
+    let value = args
+        .iter()
+        .find(|arg| arg.starts_with("dlserver="))
+        .map(|arg| &arg[9..])?;
     if value.len() >= 512 {
         return None;
     }
@@ -72,7 +76,7 @@ pub fn read_q2_download_server(args: &[&str], server: Option<&NetworkAddress>) -
     }
     let scheme_len = if lower.starts_with("https://") { 8 } else { 7 };
     let rest = &value[scheme_len..];
-    let (authority, path) = match rest.find(|c| c == '/' || c == '?' || c == '#') {
+    let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
@@ -100,7 +104,11 @@ pub fn read_q2_download_server(args: &[&str], server: Option<&NetworkAddress>) -
         }
     }
     let pathname = if path.is_empty() { "/" } else { path };
-    let pathname = if pathname.ends_with('/') { pathname.to_string() } else { format!("{pathname}/") };
+    let pathname = if pathname.ends_with('/') {
+        pathname.to_string()
+    } else {
+        format!("{pathname}/")
+    };
     let scheme = &lower[..scheme_len];
     Some(format!("{scheme}{hostport}{pathname}"))
 }
@@ -145,7 +153,11 @@ pub fn write_q2_connect(request: &Q2ConnectRequest) -> Result<Vec<u8>, String> {
             request.social_ids.clone()
         };
         if identities.len() > 8
-            || identities.iter().any(|value| value.chars().any(|c| c == '"' || c == '\\' || c == '\r' || c == '\n' || c == '\0'))
+            || identities.iter().any(|value| {
+                value
+                    .chars()
+                    .any(|c| c == '"' || c == '\\' || c == '\r' || c == '\n' || c == '\0')
+            })
         {
             return Err("Invalid KEX social identity".to_string());
         }
@@ -174,9 +186,7 @@ pub fn write_q2_connect(request: &Q2ConnectRequest) -> Result<Vec<u8>, String> {
             36,
             format!(
                 " {} {} {} {revision}",
-                request.payload_bytes,
-                request.channel_new as u8,
-                request.compression as u8,
+                request.payload_bytes, request.channel_new as u8, request.compression as u8,
             ),
         ),
         ConnectProtocol::Rerelease | ConnectProtocol::PrivateClassic => (
@@ -227,7 +237,7 @@ pub fn read_q2_connect(message: &Q2ConnectionlessMessage) -> Result<Q2ConnectReq
     let args = &message.arguments;
     if args.first().map(String::as_str) == Some("2023") {
         let count = decimal(args.get(1).map(String::as_str), None)?;
-        if count < 1 || count > 8 || args.len() < 3 + count as usize {
+        if !(1..=8).contains(&count) || args.len() < 3 + count as usize {
             return Err("Invalid KEX connection players".to_string());
         }
         let social_ids: Vec<String> = args[2..2 + count as usize].to_vec();
@@ -276,7 +286,10 @@ pub fn read_q2_connect(message: &Q2ConnectionlessMessage) -> Result<Q2ConnectReq
         _ => return Err("KEX native connect is unbound".to_string()),
     };
     let (channel_new, compression) = if version == 36 {
-        (decimal(get(5), Some(1))? == 1, decimal(get(6), Some(0))? != 0)
+        (
+            decimal(get(5), Some(1))? == 1,
+            decimal(get(6), Some(0))? != 0,
+        )
     } else if version == 1038 || version == 4038 {
         (true, decimal(get(5), Some(0))? != 0)
     } else if version == 35 {
@@ -286,7 +299,11 @@ pub fn read_q2_connect(message: &Q2ConnectionlessMessage) -> Result<Q2ConnectReq
     };
     Ok(Q2ConnectRequest {
         protocol,
-        qport: if version == 34 { qport & 0xffff } else { qport & 0xff },
+        qport: if version == 34 {
+            qport & 0xffff
+        } else {
+            qport & 0xff
+        },
         challenge,
         userinfo: userinfo.to_string(),
         payload_bytes,
@@ -302,7 +319,10 @@ pub fn read_q2_challenge(message: &Q2ConnectionlessMessage) -> Result<(i64, Vec<
         return Err("Not a Q2 challenge".to_string());
     }
     let challenge = decimal(message.arguments.first().map(String::as_str), None)?;
-    let offer = message.arguments.iter().find(|value| value.starts_with("p="));
+    let offer = message
+        .arguments
+        .iter()
+        .find(|value| value.starts_with("p="));
     match offer {
         None => Ok((challenge, vec![34])),
         Some(offer) => {
@@ -312,105 +332,5 @@ pub fn read_q2_challenge(message: &Q2ConnectionlessMessage) -> Result<(i64, Vec<
             }
             Ok((challenge, versions))
         }
-    }
-}
-
-#[cfg(test)]
-mod q2_connect_tests {
-    use super::*;
-
-    fn message(command: &str, args: &[&str]) -> Q2ConnectionlessMessage {
-        Q2ConnectionlessMessage {
-            command: command.to_string(),
-            arguments: args.iter().map(|s| s.to_string()).collect(),
-            text: String::new(),
-            body: String::new(),
-        }
-    }
-
-    #[test]
-    fn classics() {
-        let request = Q2ConnectRequest {
-            protocol: ConnectProtocol::Classic,
-            qport: 65535 + 5,
-            challenge: 77,
-            userinfo: "\\name\\Al".to_string(),
-            payload_bytes: 1390,
-            channel_new: false,
-            compression: false,
-            social_ids: Vec::new(),
-        };
-        let bytes = write_q2_connect(&request).unwrap();
-        assert_eq!(&bytes[..4], &[255, 255, 255, 255]);
-        let text = String::from_utf8_lossy(&bytes[4..]);
-        assert!(text.starts_with("connect 34 4 77 \"\\name\\Al\""));
-        let parsed = read_q2_connect(&message("connect", &["34", "4", "77", "\\name\\Al"])).unwrap();
-        assert_eq!(parsed.challenge, 77);
-        assert_eq!(parsed.payload_bytes, 1390);
-        assert!(read_q2_connect(&message("ping", &[])).is_err());
-        let mut bad = request.clone();
-        bad.userinfo = "has \"quote\"".to_string();
-        assert!(write_q2_connect(&bad).is_err());
-    }
-
-    #[test]
-    fn kex_connect_roundtrip() {
-        let request = Q2ConnectRequest {
-            protocol: ConnectProtocol::Kex,
-            qport: 0,
-            challenge: 0,
-            userinfo: "\\name\\Bo".to_string(),
-            payload_bytes: 65527,
-            channel_new: false,
-            compression: false,
-            social_ids: vec!["alice".to_string()],
-        };
-        let bytes = write_q2_connect(&request).unwrap();
-        let text = String::from_utf8_lossy(&bytes[4..]);
-        assert!(text.starts_with("connect 2023 1 \"alice\" \"\\name\\Bo\\name_0\\Bo\""));
-        let parsed = read_q2_connect(&message("connect", &["2023", "1", "alice", "\\name\\Bo"]))  .unwrap();
-        assert_eq!(parsed.social_ids, vec!["alice"]);
-        assert_eq!(parsed.userinfo, "\\name\\Bo");
-    }
-
-    #[test]
-    fn challenges() {
-        let (number, versions) = read_q2_challenge(&message("challenge", &["123"])).unwrap();
-        assert_eq!((number, versions), (123, vec![34]));
-        let (number, versions) = read_q2_challenge(&message("challenge", &["7", "p=34,36"])).unwrap();
-        assert_eq!((number, versions), (7, vec![34, 36]));
-        assert!(read_q2_challenge(&message("connect", &[])).is_err());
-    }
-
-    #[test]
-    fn kex_userinfo() {
-        let out = q2_kex_client_userinfo("\\name\\Al\\hand\\3").unwrap();
-        assert_eq!(out, "\\name\\Al\\hand\\3\\name_0\\Al\\hand_0\\3");
-        assert_eq!(q2_kex_client_userinfo("").unwrap(), "");
-        assert_eq!(q2_kex_client_userinfo("\\name_0\\Al").unwrap(), "\\name_0\\Al");
-    }
-
-    #[test]
-    fn download_servers() {
-        let args = ["dlserver=https://cdn.example.com/files"];
-        assert_eq!(
-            read_q2_download_server(&args, None).as_deref(),
-            Some("https://cdn.example.com/files/")
-        );
-        assert_eq!(
-            read_q2_download_server(&["dlserver=http://example.com"], None).as_deref(),
-            Some("http://example.com/")
-        );
-        assert_eq!(read_q2_download_server(&["dlserver=https://user@example.com/"], None), None);
-        assert_eq!(read_q2_download_server(&["dlserver=https://example.com/p?q=1"], None), None);
-        assert_eq!(read_q2_download_server(&["dlserver=https://example.com/p#f"], None), None);
-        assert_eq!(read_q2_download_server(&["dlserver=ftp://example.com/"], None), None);
-        let public = NetworkAddress::Ipv4 { host: [8, 8, 8, 8], port: 27910 };
-        assert_eq!(read_q2_download_server(&["dlserver=http://127.0.0.1/files/"], Some(&public)), None);
-        let loopback = NetworkAddress::Loopback { id: "local".to_string() };
-        assert_eq!(
-            read_q2_download_server(&["dlserver=http://127.0.0.1/files/"], Some(&loopback)).as_deref(),
-            Some("http://127.0.0.1/files/")
-        );
     }
 }

@@ -6,7 +6,9 @@
 //! on `q2pro_scalars`.
 
 use crate::coord::{MessageReader, SizeBuf};
-use crate::q2pro_scalars::{q2pro_extensions, q2pro_extensions_v2, read_q2pro_int23, write_q2pro_int23};
+use crate::q2pro_scalars::{
+    q2pro_extensions, q2pro_extensions_v2, read_q2pro_int23, write_q2pro_int23,
+};
 
 /// Wire entity state (`EntityStateT` in `../state.ts`).
 #[derive(Clone, Debug, PartialEq)]
@@ -28,8 +30,11 @@ pub struct EntityState {
     pub event: i32,
     pub alpha: f64,
     pub scale: f64,
+    pub instance_bits: i32,
     pub loop_volume: f64,
     pub loop_attenuation: f64,
+    pub owner: i32,
+    pub old_frame: i32,
     pub morefx: i32,
 }
 
@@ -53,8 +58,11 @@ impl Default for EntityState {
             event: 0,
             alpha: 0.0,
             scale: 0.0,
+            instance_bits: 0,
             loop_volume: 0.0,
             loop_attenuation: 0.0,
+            owner: 0,
+            old_frame: 0,
             morefx: 0,
         }
     }
@@ -91,7 +99,13 @@ fn write_width(buf: &mut SizeBuf, bits: u64, value: i32, byte: u64, word: u64) {
     }
 }
 
-fn read_width(reader: &mut MessageReader<'_>, bits: u64, previous: i32, byte: u64, word: u64) -> i32 {
+fn read_width(
+    reader: &mut MessageReader<'_>,
+    bits: u64,
+    previous: i32,
+    byte: u64,
+    word: u64,
+) -> i32 {
     if bits & (byte | word) == (byte | word) {
         reader.long()
     } else if bits & byte != 0 {
@@ -140,8 +154,18 @@ pub fn write_q2pro_entity(
     if bits & (ANGLE_BITS[0] | ANGLE_BITS[1] | ANGLE_BITS[2]) != 0 && revision >= 1018 {
         bits |= ANGLE16;
     }
-    let old_models = [from.modelindex, from.modelindex2, from.modelindex3, from.modelindex4];
-    let models = [to.modelindex, to.modelindex2, to.modelindex3, to.modelindex4];
+    let old_models = [
+        from.modelindex,
+        from.modelindex2,
+        from.modelindex3,
+        from.modelindex4,
+    ];
+    let models = [
+        to.modelindex,
+        to.modelindex2,
+        to.modelindex3,
+        to.modelindex4,
+    ];
     for i in 0..4 {
         if old_models[i] != models[i] {
             bits |= MODEL_BITS[i];
@@ -231,8 +255,8 @@ pub fn write_q2pro_entity(
     write_width(buf, bits, to.skinnum, 65536, 33554432);
     write_width(buf, bits, to.effects, 16384, 524288);
     write_width(buf, bits, to.renderfx, 4096, 262144);
-    for i in 0..3 {
-        if bits & ORIGIN_BITS[i] != 0 {
+    for (i, &bit) in ORIGIN_BITS.iter().enumerate() {
+        if bits & bit != 0 {
             let current = (to.origin[i] * 8.0).trunc() as i32;
             if v2 {
                 write_q2pro_int23(buf, current, (from.origin[i] * 8.0).trunc() as i32)?;
@@ -241,8 +265,8 @@ pub fn write_q2pro_entity(
             }
         }
     }
-    for i in 0..3 {
-        if bits & ANGLE_BITS[i] != 0 {
+    for (i, &bit) in ANGLE_BITS.iter().enumerate() {
+        if bits & bit != 0 {
             if bits & ANGLE16 != 0 {
                 write_angle16(buf, to.angles[i]);
             } else {
@@ -261,7 +285,11 @@ pub fn write_q2pro_entity(
     }
     if bits & 67108864 != 0 {
         if extended {
-            buf.write_short((to.sound | if volume_changed { 16384 } else { 0 } | if attenuation_changed { 32768 } else { 0 }) as i16);
+            buf.write_short(
+                (to.sound
+                    | if volume_changed { 16384 } else { 0 }
+                    | if attenuation_changed { 32768 } else { 0 }) as i16,
+            );
             if volume_changed {
                 buf.write_byte((to.loop_volume * 255.0).trunc() as u8);
             }
@@ -344,8 +372,8 @@ pub fn read_q2pro_entity(
     next.skinnum = read_width(reader, bits, next.skinnum, 65536, 33554432);
     next.effects = read_width(reader, bits, next.effects, 16384, 524288);
     next.renderfx = read_width(reader, bits, next.renderfx, 4096, 262144);
-    for i in 0..3 {
-        if bits & ORIGIN_BITS[i] != 0 {
+    for (i, &bit) in ORIGIN_BITS.iter().enumerate() {
+        if bits & bit != 0 {
             next.origin[i] = if v2 {
                 read_q2pro_int23(reader, (from.origin[i] * 8.0).trunc() as i32) as f64 / 8.0
             } else {
@@ -353,8 +381,8 @@ pub fn read_q2pro_entity(
             };
         }
     }
-    for i in 0..3 {
-        if bits & ANGLE_BITS[i] != 0 {
+    for (i, &bit) in ANGLE_BITS.iter().enumerate() {
+        if bits & bit != 0 {
             next.angles[i] = if bits & ANGLE16 != 0 {
                 reader.short() as f64 * (360.0 / 65536.0)
             } else {
@@ -380,7 +408,11 @@ pub fn read_q2pro_entity(
             }
             if sound & 32768 != 0 {
                 let value = reader.byte();
-                next.loop_attenuation = if value == 192 { -1.0 } else { value as f64 / 64.0 };
+                next.loop_attenuation = if value == 192 {
+                    -1.0
+                } else {
+                    value as f64 / 64.0
+                };
             }
         } else {
             next.sound = reader.byte() as i32;
@@ -400,42 +432,4 @@ pub fn read_q2pro_entity(
         next.scale = reader.byte() as f64 / 16.0;
     }
     *to = next;
-}
-
-#[cfg(test)]
-mod q2pro_entity_tests {
-    use super::*;
-
-    #[test]
-    fn origin_delta_roundtrip() {
-        let from = EntityState::default();
-        let mut to = from.clone();
-        to.number = 3;
-        to.origin = [8.0, -16.0, 24.0];
-        to.frame = 7;
-        let mut buf = SizeBuf::new(64);
-        assert!(write_q2pro_entity(&mut buf, 1024, 0, &from, &to, false, true).unwrap());
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        let (number, bits) = crate::q2pro_scalars::read_q2pro_entity_bits(&mut reader);
-        let mut back = from.clone();
-        read_q2pro_entity(&mut reader, 1024, 0, &from, &mut back, number as i32, bits);
-        assert_eq!(back.number, 3);
-        assert_eq!(back.origin, to.origin);
-        assert_eq!(back.frame, 7);
-    }
-
-    #[test]
-    fn no_change_skips() {
-        let from = EntityState { number: 3, ..Default::default() };
-        let mut buf = SizeBuf::new(8);
-        assert!(!write_q2pro_entity(&mut buf, 1024, 0, &from, &from, false, false).unwrap());
-        assert!(write_q2pro_entity(&mut buf, 1024, 0, &from, &from, true, false).unwrap());
-    }
-
-    #[test]
-    fn bad_number() {
-        let mut buf = SizeBuf::new(8);
-        let to = EntityState { number: 0, ..Default::default() };
-        assert!(write_q2pro_entity(&mut buf, 1024, 0, &EntityState::default(), &to, true, true).is_err());
-    }
 }

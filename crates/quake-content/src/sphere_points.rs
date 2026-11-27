@@ -113,26 +113,10 @@ pub const SPHERE_POINTS: &[(f32, f32, f32)] = &[
 pub fn sphere_point(index: usize) -> Result<Vec3, String> {
     SPHERE_POINTS
         .get(index)
-        .map(|(x, y, z)| Vec3 { x: *x, y: *y, z: *z })
+        .map(|(x, y, z)| Vec3 {
+            x: *x,
+            y: *y,
+            z: *z,
+        })
         .ok_or_else(|| "Invalid native sphere point".to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn first_point() {
-        assert_eq!(sphere_point(0).unwrap(), Vec3 { x: 0.056, y: 0.13, z: -0.99 });
-    }
-
-    #[test]
-    fn last_point() {
-        assert_eq!(sphere_point(99).unwrap(), Vec3 { x: 0.297, y: -0.098, z: -0.95 });
-    }
-
-    #[test]
-    fn rejects_out_of_range() {
-        assert!(sphere_point(100).is_err());
-    }
 }

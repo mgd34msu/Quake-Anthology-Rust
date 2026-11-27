@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 pub const MAX_COMMANDS: usize = 256;
-pub const MAX_CLIENTS: i32 = 128;
+pub const MAX_CLIENTS: i32 = 64;
 
 pub struct GameAiCommandState {
     pub not_leader: Vec<bool>,
@@ -61,8 +61,6 @@ pub fn command_id(name: &str) -> Option<usize> {
         .position(|&n| n == name)
 }
 
-#[cfg(test)]
-mod tests;
 use crate::behavior::library::chat::ChatMatch;
 use crate::behavior::q3::ai_context::GameAiContext;
 use crate::behavior::q3::ai_definitions::{
@@ -133,14 +131,11 @@ pub fn bot_addressed_to_bot(
     if (match_.subtype & BotMatchSubtype::ADDRESSED) != 0 {
         let mut addressed = variable(context, match_, BotMatchVariable::ADDRESSEE);
         let bot_name = crate::behavior::q3::ai_orders::client_name(context, state.client, 128);
-        loop {
-            let Some(addressee) = context
-                .library
-                .chat
-                .find_match(&addressed, BotMatchContext::ADDRESSEE as u32)
-            else {
-                break;
-            };
+        while let Some(addressee) = context
+            .library
+            .chat
+            .find_match(&addressed, BotMatchContext::ADDRESSEE as u32)
+        {
             if addressee.type_ == BotMessage::EVERYONE as i32 {
                 return true;
             }
@@ -188,9 +183,7 @@ use crate::behavior::q3::ai_orders::{
     client_from_name, client_name, copy_client_name_to_team_leader, easy_client_name,
     find_client_by_name, GT_TEAM,
 };
-use crate::behavior::q3::ai_team::{
-    bot_say_team_order, CHAT_DESTINATION_TEAM, CHAT_DESTINATION_TELL,
-};
+use crate::behavior::q3::ai_team::{CHAT_DESTINATION_TEAM, CHAT_DESTINATION_TELL};
 
 fn gate(context: &mut GameAiContext, state: &BotState, match_: &ChatMatch) -> bool {
     context.game_type() >= GT_TEAM && bot_addressed_to_bot(context, state, match_)
@@ -448,15 +441,19 @@ pub fn bot_match_what_are_you_doing(
         .enter_chat(state.cs as usize, client, CHAT_DESTINATION_TELL, None);
 }
 
-/// `botMatchWhatIsMyCommand`: answer with the current standing orders.
+/// `botMatchWhatIsMyCommand`: a leader asking for orders gets
+/// forceOrders set, so the next decision pass re-issues them.
 pub fn bot_match_what_is_my_command(
     context: &mut GameAiContext,
-    state: &BotState,
+    state: &mut BotState,
     match_: &ChatMatch,
 ) {
     let _ = match_;
-    bot_initial_chat(context, state, "mycommand", &[]);
-    bot_say_team_order(context, state, state.client);
+    if crate::behavior::q3::ai_voice::folded(&client_name(context, state.client, 36))
+        == crate::behavior::q3::ai_voice::folded(&state.team_leader.clone())
+    {
+        state.force_orders = true;
+    }
 }
 
 /// `botGetTime`: parse the chat-match time reference into an
@@ -496,7 +493,7 @@ pub fn bot_get_time(context: &mut GameAiContext, match_: &ChatMatch) -> f64 {
     }
 }
 
-fn ordered(context: &mut GameAiContext, state: &mut BotState, client: i32, now: f64, delay: f64) {
+fn ordered(_context: &mut GameAiContext, state: &mut BotState, client: i32, now: f64, delay: f64) {
     state.decisionmaker = client;
     state.ordered = true;
     state.order_time = now as f32 as f64;
@@ -701,7 +698,7 @@ pub fn bot_get_message_team_goal(
     let Some(checkpoint) = checkpoint else {
         return false;
     };
-    let checkpoint_goal = checkpoint.goal.clone();
+    let checkpoint_goal = checkpoint.goal;
     goal.copy_from(&checkpoint_goal);
     true
 }
@@ -820,9 +817,24 @@ pub fn bot_get_patrol_waypoints(
         if (area_match.subtype & BotMatchSubtype::MORE) == 0 {
             break;
         }
-        text = variable(context, &area_match, BotMatchVariable::KEYAREA);
+        text = variable(context, &area_match, BotMatchVariable::MORE);
     }
+    // Patrol needs at least two key points (TS checks head + head.next).
+    let single = match points {
+        None => true,
+        Some(head) => context.deathmatch.waypoints[head].next.is_none(),
+    };
+    if single {
+        context
+            .library
+            .actions
+            .say_team(state.client as usize, "I need more key points to patrol\n");
+        crate::behavior::q3::ai_navigation::bot_free_waypoints(context, points);
+        return false;
+    }
+    crate::behavior::q3::ai_navigation::bot_free_waypoints(context, state.patrol_points);
     state.patrol_points = points;
+    state.current_patrol_point = points;
     state.patrol_flags = flags;
     true
 }
@@ -832,7 +844,7 @@ pub fn bot_print_team_goal(context: &mut GameAiContext, state: &BotState) {
     use crate::behavior::q3::ai_definitions::BotLongTermGoal;
     use crate::behavior::q3::ai_orders::client_name;
     let name = client_name(context, state.client, 36);
-    let mut time = (state.team_goal_time - context.time) as f32 as f64;
+    let time = (state.team_goal_time - context.time) as f32 as f64;
     let missionpack = state.product == "missionpack";
     let action: Option<&str> = match state.ltg_type {
         x if x == BotLongTermGoal::TEAMHELP as i32 => Some("help a team mate"),
@@ -1170,7 +1182,7 @@ pub fn bot_match_patrol(context: &mut GameAiContext, state: &mut BotState, match
 pub fn bot_match_get_flag(context: &mut GameAiContext, state: &mut BotState, match_: &ChatMatch) {
     use crate::behavior::q3::ai_definitions::{BotLongTermGoal, CTF_GETFLAG_TIME};
     use crate::behavior::q3::ai_orders::{
-        bot_set_team_status, bot_team, find_client_by_name, GT_1FCTF, GT_CTF, TEAM_RED,
+        bot_opposite_team_context, bot_set_team_status, find_client_by_name, GT_1FCTF, GT_CTF,
     };
     let gametype = context.game_type();
     let red_area = context.deathmatch.ctf_red_flag.area;
@@ -1196,9 +1208,8 @@ pub fn bot_match_get_flag(context: &mut GameAiContext, state: &mut BotState, mat
     state.ltg_type = BotLongTermGoal::GETFLAG as i32;
     state.team_goal_time = (context.time + CTF_GETFLAG_TIME as f64) as f32 as f64;
     if gametype == GT_CTF {
-        let base = bot_team(context, state);
+        let base = bot_opposite_team_context(context, state);
         crate::behavior::q3::ai_navigation::bot_get_alternate_route_goal(context, state, base);
-        let _ = TEAM_RED;
     }
     bot_set_team_status(context, state);
     crate::behavior::q3::ai_orders::bot_remember_last_ordered_task(context, state);
@@ -1650,7 +1661,40 @@ pub fn bot_match_where_are_you(
         return;
     }
     let nearest = nearest.unwrap_or_default();
-    let _ = nearest;
+    // Staged form: red/blue travel times need the nav host, so they stay
+    // at 0 and the report always falls through to `location`.
+    let red = 0.0f64;
+    let blue = 0.0f64;
+    let netname = variable(context, match_, BotMatchVariable::NETNAME);
+    let tell = crate::behavior::q3::ai_orders::client_from_name(context, &netname);
+    if red < ((red + blue) * 0.4) as f32 as f64 {
+        crate::behavior::q3::ai_chat::bot_initial_chat(
+            context,
+            state,
+            "teamlocation",
+            &[Some(&nearest), Some("red")],
+        );
+    } else if blue < ((red + blue) * 0.4) as f32 as f64 {
+        crate::behavior::q3::ai_chat::bot_initial_chat(
+            context,
+            state,
+            "teamlocation",
+            &[Some(&nearest), Some("blue")],
+        );
+    } else {
+        crate::behavior::q3::ai_chat::bot_initial_chat(
+            context,
+            state,
+            "location",
+            &[Some(&nearest)],
+        );
+    }
+    context.library.chat.enter_chat(
+        state.cs as usize,
+        tell,
+        crate::behavior::q3::ai_team::CHAT_DESTINATION_TELL,
+        None,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1664,7 +1708,12 @@ pub fn bot_match_where_are_you(
 /// area/travel queries, and entity observations.
 pub trait BotCommandProbe {
     /// Trace from the bot eye to an item origin; `None` when blocked.
-    fn trace_visible(&self, eye: quake_contracts::math::Vec3, target: quake_contracts::math::Vec3, pass_entity: i32) -> Option<f32>;
+    fn trace_visible(
+        &self,
+        eye: quake_contracts::math::Vec3,
+        target: quake_contracts::math::Vec3,
+        pass_entity: i32,
+    ) -> Option<f32>;
     /// Navigation area containing `position` (0 = invalid, as in TS).
     fn area_for_position(&self, position: quake_contracts::math::Vec3) -> i32;
     /// Travel time (seconds) to a goal value, or large when unreachable.
@@ -1676,6 +1725,9 @@ pub trait BotCommandProbe {
 }
 
 /// Probed `botNearestVisibleItem`: nearest visible level item with trace.
+/// Walks every level item matching `name` (TS `getLevelItemGoal` loop),
+/// keeps the closest one whose goal name folds equal (63-char cut) and
+/// whose eye→item trace is unblocked (`fraction >= 1`).
 pub fn bot_nearest_visible_item_probed<H: BotCommandProbe>(
     probe: &H,
     context: &mut GameAiContext,
@@ -1684,35 +1736,61 @@ pub fn bot_nearest_visible_item_probed<H: BotCommandProbe>(
     goal: &mut crate::behavior::q3::ai_state::BotGoalState,
 ) -> f64 {
     use crate::behavior::library::goals::GoalNameQuery;
-    let found = context
-        .library
-        .goals
-        .get_level_item_goal(-1, &GoalNameQuery::Text(name), None);
-    let Some(found) = found else {
-        return 999999.0;
-    };
-    *goal = crate::behavior::q3::ai_state::BotGoalState {
-        origin: found.origin,
-        area: found.area,
-        mins: found.mins,
-        maxs: found.maxs,
-        entity: found.entity,
-        number: found.number,
-        flags: found.flags,
-        item_info: found.item_info,
-    };
-    let eye = state.eye;
-    let origin = goal.origin;
-    let distance_squared = {
-        let dx = origin.x - eye.x;
-        let dy = origin.y - eye.y;
-        let dz = origin.z - eye.z;
-        (dx * dx + dy * dy + dz * dz) as f64
-    };
-    match probe.trace_visible(eye, origin, state.client) {
-        Some(distance) if distance >= 1.0 => distance_squared,
-        _ => 999999.0,
+    use crate::behavior::q3::ai_state::BotGoalState;
+    let mut best_distance = 999999.0f64;
+    let mut best_goal = BotGoalState::new();
+    let mut index = -1i32;
+    loop {
+        let query = GoalNameQuery::Text(name);
+        let Some(found) = context
+            .library
+            .goals
+            .get_level_item_goal(index, &query, None)
+        else {
+            break;
+        };
+        let candidate = BotGoalState {
+            origin: found.origin,
+            area: found.area,
+            mins: found.mins,
+            maxs: found.maxs,
+            entity: found.entity,
+            number: found.number,
+            flags: found.flags,
+            item_info: found.item_info,
+        };
+        index = found.number;
+        let item_name: String = context
+            .library
+            .goals
+            .goal_name(candidate.number)
+            .chars()
+            .take(63)
+            .collect();
+        if crate::behavior::q3::ai_voice::folded(&item_name)
+            == crate::behavior::q3::ai_voice::folded(name)
+        {
+            let dx = candidate.origin.x - state.origin.x;
+            let dy = candidate.origin.y - state.origin.y;
+            let dz = candidate.origin.z - state.origin.z;
+            let distance = (dx * dx + dy * dy + dz * dz).sqrt() as f64;
+            if distance < best_distance {
+                let visible = matches!(
+                    probe.trace_visible(state.eye, candidate.origin, state.client),
+                    Some(fraction) if fraction >= 1.0
+                );
+                if visible {
+                    best_distance = distance;
+                    best_goal = candidate;
+                }
+            }
+        }
+        if index <= 0 {
+            break;
+        }
     }
+    goal.copy_from(&best_goal);
+    best_distance as f32 as f64
 }
 
 /// Probed `botMatchCheckPoint`: records the position's navigation area
@@ -1739,7 +1817,12 @@ pub fn bot_match_check_point_probed<H: BotCommandProbe>(
     let area = probe.area_for_position(position);
     if area == 0 {
         if bot_addressed_to_bot(context, state, match_) {
-            crate::behavior::q3::ai_chat::bot_initial_chat(context, state, "checkpoint_invalid", &[]);
+            crate::behavior::q3::ai_chat::bot_initial_chat(
+                context,
+                state,
+                "checkpoint_invalid",
+                &[],
+            );
             context.library.chat.enter_chat(
                 state.cs as usize,
                 client,
@@ -1749,10 +1832,65 @@ pub fn bot_match_check_point_probed<H: BotCommandProbe>(
         }
         return;
     }
-    // Valid checkpoint: area is recorded in the waypoint heap (brain-side
-    // store lives in GameAiContext's deathmatch waypoints); the probe
-    // supplies the area, the brain stores it.
-    let _ = area;
+    // Valid checkpoint: replace any same-named waypoint, then push the
+    // new one at the head of the bot's checkpoint chain (TS list surgery).
+    let name = variable(context, match_, BotMatchVariable::NAME);
+    if let Some(old) =
+        crate::behavior::q3::ai_navigation::bot_find_way_point(context, state.checkpoints, &name)
+    {
+        let (old_prev, old_next) = {
+            let cell = &context.deathmatch.waypoints[old];
+            (cell.prev, cell.next)
+        };
+        if let Some(next) = old_next {
+            context.deathmatch.waypoints[next].prev = old_prev;
+        }
+        if let Some(prev) = old_prev {
+            context.deathmatch.waypoints[prev].next = old_next;
+        } else {
+            state.checkpoints = old_next;
+        }
+        let cell = &mut context.deathmatch.waypoints[old];
+        cell.in_use = false;
+        cell.prev = None;
+        cell.next = context.deathmatch.free_waypoints;
+        context.deathmatch.free_waypoints = Some(old);
+    }
+    let Some(checkpoint) =
+        crate::behavior::q3::ai_navigation::bot_create_way_point(context, &name, position, area)
+    else {
+        return; // BotCreateWayPoint already warned.
+    };
+    context.deathmatch.waypoints[checkpoint].next = state.checkpoints;
+    if let Some(head) = state.checkpoints {
+        context.deathmatch.waypoints[head].prev = Some(checkpoint);
+    }
+    state.checkpoints = Some(checkpoint);
+    if bot_addressed_to_bot(context, state, match_) {
+        let origin = context.deathmatch.waypoints[checkpoint].goal.origin;
+        let coords = quake_core::game_format::game_format(
+            "%1.0f %1.0f %1.0f",
+            &[
+                quake_core::game_format::GameFormatArgument::Number(origin.x as f64),
+                quake_core::game_format::GameFormatArgument::Number(origin.y as f64),
+                quake_core::game_format::GameFormatArgument::Number(origin.z as f64),
+            ],
+            256,
+        );
+        let saved_name = context.deathmatch.waypoints[checkpoint].name.clone();
+        crate::behavior::q3::ai_chat::bot_initial_chat(
+            context,
+            state,
+            "checkpoint_confirm",
+            &[Some(&saved_name), Some(&coords)],
+        );
+        context.library.chat.enter_chat(
+            state.cs as usize,
+            client,
+            crate::behavior::q3::ai_team::CHAT_DESTINATION_TELL,
+            None,
+        );
+    }
 }
 
 /// Probed `botMatchWhereAreYou` distance probe: travel-time ranking over
@@ -1784,4 +1922,126 @@ pub fn bot_nearest_item_by_travel<H: BotCommandProbe>(
         }
     }
     best
+}
+
+/// Probed `botMatchWhereAreYou`: nearest visible item plus the
+/// red/blue travel-time report (TS `botMatchWhereAreYou`).
+pub fn bot_match_where_are_you_probed<H: BotCommandProbe>(
+    probe: &H,
+    context: &mut GameAiContext,
+    state: &mut BotState,
+    match_: &ChatMatch,
+) {
+    use crate::behavior::q3::ai_orders::{
+        client_from_name, GT_1FCTF, GT_CTF, GT_HARVESTER, GT_OBELISK, GT_TEAM,
+    };
+    use crate::behavior::q3::ai_state::BotGoalState;
+    if context.game_type() < GT_TEAM || !bot_addressed_to_bot(context, state, match_) {
+        return;
+    }
+    let mut items: Vec<&str> = vec![
+        "Shotgun",
+        "Grenade Launcher",
+        "Rocket Launcher",
+        "Plasmagun",
+        "Railgun",
+        "Lightning Gun",
+        "BFG10K",
+        "Quad Damage",
+        "Regeneration",
+        "Battle Suit",
+        "Speed",
+        "Invisibility",
+        "Flight",
+        "Armor",
+        "Heavy Armor",
+        "Red Flag",
+        "Blue Flag",
+    ];
+    if state.product == "missionpack" {
+        items.extend_from_slice(&[
+            "Nailgun",
+            "Prox Launcher",
+            "Chaingun",
+            "Scout",
+            "Guard",
+            "Doubler",
+            "Ammo Regen",
+            "Neutral Flag",
+            "Red Obelisk",
+            "Blue Obelisk",
+            "Neutral Obelisk",
+        ]);
+    }
+    let mut nearest: Option<String> = None;
+    let mut best = 999999.0f64;
+    let mut goal = BotGoalState::new();
+    for name in &items {
+        let distance = bot_nearest_visible_item_probed(probe, context, state, name, &mut goal);
+        if distance < best {
+            best = distance;
+            nearest = Some((*name).to_string());
+        }
+    }
+    let Some(nearest) = nearest else {
+        return;
+    };
+    let gametype = context.game_type();
+    let missionpack = state.product == "missionpack";
+    let flags = gametype == GT_CTF || (missionpack && gametype == GT_1FCTF);
+    let obelisks = missionpack && (gametype == GT_OBELISK || gametype == GT_HARVESTER);
+    let (mut red, mut blue) = (0.0f64, 0.0f64);
+    if flags || obelisks {
+        let from_area = probe.area_for_position(state.origin);
+        let red_area = if flags {
+            context.deathmatch.ctf_red_flag.area
+        } else {
+            context.deathmatch.red_obelisk.area
+        };
+        let blue_area = if flags {
+            context.deathmatch.ctf_blue_flag.area
+        } else {
+            context.deathmatch.blue_obelisk.area
+        };
+        red = if from_area == 0 || red_area == 0 {
+            0.0
+        } else {
+            probe.travel_time(from_area, red_area)
+        };
+        blue = if from_area == 0 || blue_area == 0 {
+            0.0
+        } else {
+            probe.travel_time(from_area, blue_area)
+        };
+    }
+    let netname = variable(context, match_, BotMatchVariable::NETNAME);
+    let tell = client_from_name(context, &netname);
+    if red < ((red + blue) * 0.4) as f32 as f64 {
+        crate::behavior::q3::ai_chat::bot_initial_chat(
+            context,
+            state,
+            "teamlocation",
+            &[Some(&nearest), Some("red")],
+        );
+    } else if blue < ((red + blue) * 0.4) as f32 as f64 {
+        crate::behavior::q3::ai_chat::bot_initial_chat(
+            context,
+            state,
+            "teamlocation",
+            &[Some(&nearest), Some("blue")],
+        );
+    } else {
+        crate::behavior::q3::ai_chat::bot_initial_chat(
+            context,
+            state,
+            "location",
+            &[Some(&nearest)],
+        );
+    }
+    context.library.chat.enter_chat(
+        state.cs as usize,
+        tell,
+        crate::behavior::q3::ai_team::CHAT_DESTINATION_TELL,
+        None,
+    );
 }

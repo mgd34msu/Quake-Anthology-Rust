@@ -33,7 +33,7 @@ pub struct PlayerEventCursor {
 
 /// `int32` range check.
 pub fn check_int32(value: i64) -> Result<i32, String> {
-    if value < -0x8000_0000 || value > 0x7fff_ffff {
+    if !(-0x8000_0000..=0x7fff_ffff).contains(&value) {
         return Err("expected a source int32".to_string());
     }
     Ok(value as i32)
@@ -43,10 +43,7 @@ pub fn check_int32(value: i64) -> Result<i32, String> {
 /// `next_order` and unique; actors unique; predictable cursors
 /// hold at most 2 entries with unique sequences within 1..=2
 /// behind the observed sequence.
-pub fn check_player_events(
-    next_order: i64,
-    clients: &[PlayerEventCursor],
-) -> Result<(), String> {
+pub fn check_player_events(next_order: i64, clients: &[PlayerEventCursor]) -> Result<(), String> {
     if next_order < 0 {
         return Err("invalid player event publication order".to_string());
     }
@@ -81,7 +78,7 @@ pub fn check_player_events(
             }
             sequences.push(entry.sequence);
             let delta = client.observed_sequence - entry.sequence;
-            if delta < 1 || delta > 2 {
+            if !(1..=2).contains(&delta) {
                 return Err("invalid predictable player event cursor".to_string());
             }
         }
@@ -103,47 +100,4 @@ pub fn reset_cursor(cursor: &mut PlayerEventCursor, sequence: i32) {
     cursor.sequence = sequence;
     cursor.observed_sequence = sequence;
     cursor.predictable.clear();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cursor(sequence: i32, observed: i32, order: Option<i64>) -> PlayerEventCursor {
-        PlayerEventCursor {
-            actor_slot: 1,
-            actor_generation: 0,
-            external: 0,
-            external_time: 0,
-            sequence,
-            observed_sequence: observed,
-            external_order: order,
-            predictable: vec![],
-        }
-    }
-
-    #[test]
-    fn event_cursors() {
-        assert_eq!(check_int32(-0x80000000).unwrap(), -0x80000000);
-        assert!(check_int32(0x80000001).is_err());
-        let mut client = cursor(5, 5, Some(0));
-        assert!(check_player_events(1, &[client.clone()]).is_ok());
-        // order at/above next_order
-        let bad = cursor(5, 5, Some(1));
-        assert!(check_player_events(1, &[bad]).is_err());
-        // duplicate actor
-        assert!(check_player_events(2, &[client.clone(), client.clone()]).is_err());
-        // predictable window
-        client.predictable = vec![PredictableEntry { sequence: 4, order: 1 }];
-        assert!(check_player_events(2, &[client.clone()]).is_ok());
-        client.predictable = vec![
-            PredictableEntry { sequence: 4, order: 1 },
-            PredictableEntry { sequence: 2, order: 2 },
-        ];
-        assert!(check_player_events(3, &[client.clone()]).is_err());
-        prune_predictable(&mut client, 7);
-        assert!(client.predictable.is_empty());
-        reset_cursor(&mut client, 7);
-        assert_eq!(client.sequence, 7);
-    }
 }

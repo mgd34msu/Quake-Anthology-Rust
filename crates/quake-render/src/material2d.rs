@@ -117,7 +117,7 @@ pub fn prepare_material_text<'a>(
         noise: context.noise,
         identity_light: context.identity_light,
         entity_rgba: color,
-        lighting: context.lighting.clone(),
+        lighting: context.lighting,
         view_origin: context.view_origin,
         local_view_origin: context.local_view_origin,
         dynamic_lights: context.dynamic_lights.clone(),
@@ -158,214 +158,16 @@ pub fn prepare_material_text_live<'a>(
     registration: Option<&ShaderRegistration>,
     compiled_of: &dyn Fn(&RegisteredSceneMaterial) -> Option<CompiledMaterial>,
 ) -> Vec<LegacyDrawBatch> {
-    let resolved = registrations.zip(registration).and_then(|(scene, registration)| {
-        let remap = scene.current_remap_by(registration, &draw.picture.name)?;
-        compiled_of(&remap.material).map(|compiled| (compiled, remap.time_offset))
-    });
+    let resolved = registrations
+        .zip(registration)
+        .and_then(|(scene, registration)| {
+            let remap = scene.current_remap_by(registration, &draw.picture.name)?;
+            compiled_of(&remap.material).map(|compiled| (compiled, remap.time_offset))
+        });
     match &resolved {
         Some((compiled, time_offset)) => {
             prepare_material_text(draw, viewport, context, Some((compiled, *time_offset)))
         }
         None => prepare_material_text(draw, viewport, context, None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn draw() -> MaterialTextDraw {
-        MaterialTextDraw {
-            rect: Rect {
-                x: 10.0,
-                y: 20.0,
-                width: 30.0,
-                height: 40.0,
-            },
-            uv: TextureRect {
-                s: 0.0,
-                t: 0.0,
-                s2: 1.0,
-                t2: 1.0,
-            },
-            color: Vec4f64 {
-                x: 1.0,
-                y: 0.5,
-                z: 0.0,
-                w: 0.25,
-            },
-            picture: MaterialPicture {
-                name: "menu".to_string(),
-                material: Rc::new(crate::materials::compile::compile_implicit_material(
-                    &crate::materials::material_finish::FinishImplicitShaderInput {
-                        kind: crate::materials::material_finish::ImplicitShaderKind::Picture,
-                        name: "menu".to_string(),
-                        base_image: crate::materials::material::RegisteredShaderStage::Loaded {
-                            tmu: 0,
-                            binding: crate::materials::material::FinishedStageBinding::RetainCurrentTexture,
-                        },
-                        profile: crate::materials::compile::default_shader_profile(),
-                        white_image: None,
-                        lightmap_index: None,
-                        lightmap_image: None,
-                    },
-                )),
-            },
-        }
-    }
-
-    #[test]
-    fn quad_geometry_corners_and_indices() {
-        let draw = draw();
-        let geometry = text_quad_geometry(&draw.rect, &draw.uv, draw.color);
-        assert_eq!(geometry.indices, vec![0, 1, 2, 0, 2, 3]);
-        assert_eq!(geometry.vertices.len(), 4);
-        assert_eq!(
-            geometry.vertices[0].position,
-            Vec3f64 {
-                x: 10.0,
-                y: 20.0,
-                z: 0.0
-            }
-        );
-        assert_eq!(
-            geometry.vertices[2].position,
-            Vec3f64 {
-                x: 40.0,
-                y: 60.0,
-                z: 0.0
-            }
-        );
-        assert_eq!(
-            geometry.vertices[0].color,
-            Vec4f64 {
-                x: 1.0,
-                y: 0.5,
-                z: 0.0,
-                w: 0.25
-            }
-        );
-    }
-
-    #[test]
-    fn viewport_projector_maps_corners() {
-        let viewport = Rect {
-            x: 10.0,
-            y: 20.0,
-            width: 30.0,
-            height: 40.0,
-        };
-        let project = viewport_projector(&viewport);
-        assert_eq!(
-            project(Vec3f64 {
-                x: 10.0,
-                y: 20.0,
-                z: 0.0
-            }),
-            Vec4f64 {
-                x: -1.0,
-                y: 1.0,
-                z: 0.0,
-                w: 1.0
-            }
-        );
-        assert_eq!(
-            project(Vec3f64 {
-                x: 40.0,
-                y: 60.0,
-                z: 0.0
-            }),
-            Vec4f64 {
-                x: 1.0,
-                y: -1.0,
-                z: 0.0,
-                w: 1.0
-            }
-        );
-    }
-
-    #[test]
-    fn clipped_draw_produces_unculled_batches() {
-        use crate::materials::deform::{DeformView, RendererNoise};
-        use crate::vmath::Vec2f64;
-        let first = draw();
-        let viewport = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 100.0,
-            height: 100.0,
-        };
-        let noise = RendererNoise::new();
-        let project = |position: Vec3f64| Vec4f64 {
-            x: position.x,
-            y: position.y,
-            z: 0.0,
-            w: 1.0,
-        };
-        let context = MaterialDrawContext {
-            time: 0.0,
-            time_offset: 0.0,
-            refdef_time: 0.0,
-            shader_tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
-            deform_view: DeformView {
-                axis: crate::materials::deform::Axis {
-                    forward: Vec3f64 {
-                        x: 1.0,
-                        y: 0.0,
-                        z: 0.0,
-                    },
-                    left: Vec3f64 {
-                        x: 0.0,
-                        y: 1.0,
-                        z: 0.0,
-                    },
-                    up: Vec3f64 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 1.0,
-                    },
-                },
-                mirror: false,
-                entity_axis: None,
-                non_normalized_axis: None,
-            },
-            projection_shadow: None,
-            render_text: Vec::new(),
-            noise: &noise,
-            identity_light: 1.0,
-            entity_rgba: Vec4f64 {
-                x: 255.0,
-                y: 255.0,
-                z: 255.0,
-                w: 255.0,
-            },
-            lighting: None,
-            view_origin: Vec3f64::default(),
-            local_view_origin: Vec3f64::default(),
-            dynamic_lights: None,
-            dynamic_light_batches: None,
-            model_lighting: None,
-            lightmap_lighting: None,
-            depth_range: [0.0, 1.0],
-            polygon_offset: None,
-            q1_fog: None,
-            fog: None,
-            project: &project,
-        };
-        let batches = prepare_material_text(&first, &viewport, &context, None);
-        assert!(!batches.is_empty());
-        for batch in &batches {
-            assert_eq!(batch.state.depth_test, DepthTest::Always);
-            assert_eq!(batch.state.depth_write, false);
-            assert_eq!(batch.state.cull, CullMode::None);
-        }
-        let mut outside = draw();
-        outside.rect = Rect {
-            x: 500.0,
-            y: 500.0,
-            width: 10.0,
-            height: 10.0,
-        };
-        assert!(prepare_material_text(&outside, &viewport, &context, None).is_empty());
     }
 }

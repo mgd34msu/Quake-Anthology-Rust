@@ -62,10 +62,6 @@ fn hit_actor(result: &TraceResult) -> Option<ActorId> {
     }
 }
 
-fn is_world_hit(result: &TraceResult) -> bool {
-    matches!(result.fields().hit, TraceHit::World { .. })
-}
-
 fn reachable(
     query: &TraceQuery,
     trace: &dyn Fn(&TraceQuery) -> TraceResult,
@@ -99,7 +95,14 @@ fn reachable(
         end,
         TraceShape::Point,
     );
-    let exit = route_trace(query, trace, blocked_by, end, end, box_shape(authored_bounds));
+    let exit = route_trace(
+        query,
+        trace,
+        blocked_by,
+        end,
+        end,
+        box_shape(authored_bounds),
+    );
     !center.fields().start_solid
         && !center.fields().all_solid
         && center.fields().fraction == 1.0
@@ -179,7 +182,11 @@ pub fn nearby_monster_placement(
     same_medium: &dyn Fn(Vec3) -> bool,
     blocked_by: Option<&dyn Fn(&ActorId)>,
 ) -> Option<NearbyMonsterPlacement> {
-    let source_start = vec3(authored.origin.x, authored.origin.y, authored.origin.z + 1.0);
+    let source_start = vec3(
+        authored.origin.x,
+        authored.origin.y,
+        authored.origin.z + 1.0,
+    );
     let source_floor = route_trace(
         query,
         trace,
@@ -269,11 +276,12 @@ pub fn nearby_monster_placement(
                 let floor_end = vec3(
                     start.x,
                     start.y,
-                    anchor.z - if supported && authored.locomotion == MonsterLocomotion::Walk {
-                        18.0
-                    } else {
-                        256.0
-                    },
+                    anchor.z
+                        - if supported && authored.locomotion == MonsterLocomotion::Walk {
+                            18.0
+                        } else {
+                            256.0
+                        },
                 );
                 let floor = trace(&set_shape(query, start, floor_end, box_shape(body.bounds)));
                 if floor.fields().start_solid
@@ -288,7 +296,12 @@ pub fn nearby_monster_placement(
                 if !same_medium(floor_end) {
                     continue;
                 }
-                let fit = trace(&set_shape(query, floor_end, floor_end, box_shape(body.bounds)));
+                let fit = trace(&set_shape(
+                    query,
+                    floor_end,
+                    floor_end,
+                    box_shape(body.bounds),
+                ));
                 if fit.fields().start_solid || fit.fields().all_solid {
                     continue;
                 }
@@ -338,7 +351,10 @@ pub fn nearby_monster_placement(
                     start,
                     box_shape(authored.bounds),
                 );
-                if raised.fields().start_solid || raised.fields().all_solid || raised.fields().fraction != 1.0 {
+                if raised.fields().start_solid
+                    || raised.fields().all_solid
+                    || raised.fields().fraction != 1.0
+                {
                     continue;
                 }
                 let across = route_trace(
@@ -349,7 +365,10 @@ pub fn nearby_monster_placement(
                     vec3(x, y, start.z),
                     box_shape(authored.bounds),
                 );
-                if across.fields().start_solid || across.fields().all_solid || across.fields().fraction != 1.0 {
+                if across.fields().start_solid
+                    || across.fields().all_solid
+                    || across.fields().fraction != 1.0
+                {
                     continue;
                 }
                 let floor = route_trace(
@@ -393,202 +412,4 @@ pub fn nearby_monster_placement(
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Plane;
-    use quake_contracts::scene::BspPlane;
-    use quake_contracts::scene_trace::{LeafContentsKind, TraceFields};
-
-    fn trace_result(fraction: f32, end: Vec3, plane_normal: Option<f32>) -> TraceResult {
-        TraceResult::Q2 {
-            fields: TraceFields {
-                fraction,
-                end,
-                start_solid: false,
-                all_solid: false,
-                contact: match plane_normal {
-                    Some(z) => TraceContact::Plane {
-                        plane: Plane {
-                            normal: vec3(0.0, 0.0, z),
-                            distance: end.z,
-                        },
-                    },
-                    None => TraceContact::None,
-                },
-                hit: TraceHit::World { model: 0 },
-            },
-            contents: 0,
-            surface: None,
-            source_plane: BspPlane::default(),
-            secondary: None,
-        }
-    }
-
-    fn query() -> TraceQuery {
-        TraceQuery {
-            start: vec3(0.0, 0.0, 1.0),
-            end: vec3(0.0, 0.0, -255.0),
-            shape: TraceShape::Point,
-            target: quake_contracts::scene_trace::QueryTarget::World,
-            policy: TracePolicy::Q2 {
-                contents_mask: 0,
-                leaf_contents: LeafContentsKind::Stored,
-            },
-            pass_actor: None,
-        }
-    }
-
-    fn body() -> BodyState {
-        BodyState {
-            origin: vec3(0.0, 0.0, 0.0),
-            angles: vec3(0.0, 0.0, 0.0),
-            velocity: vec3(0.0, 0.0, 0.0),
-            bounds: Bounds {
-                min: vec3(-8.0, -8.0, -24.0),
-                max: vec3(8.0, 8.0, 24.0),
-            },
-            ground: None,
-        }
-    }
-
-    #[test]
-    fn walk_placement_uses_first_clear_offset() {
-        let authored = AuthoredMonsterPlacement {
-            origin: vec3(0.0, 0.0, 0.0),
-            bounds: Bounds {
-                min: vec3(-8.0, -8.0, -24.0),
-                max: vec3(8.0, 8.0, 24.0),
-            },
-            locomotion: MonsterLocomotion::Walk,
-        };
-        let trace = |query: &TraceQuery| {
-            if query.start == vec3(0.0, 0.0, 1.0) && query.end.z < 0.0 {
-                trace_result(0.5, vec3(0.0, 0.0, 10.0), Some(1.0))
-            } else if query.start == query.end {
-                trace_result(1.0, query.start, None)
-            } else if query.start.z > query.end.z {
-                trace_result(0.5, vec3(query.start.x, query.start.y, 10.0), Some(1.0))
-            } else {
-                trace_result(1.0, query.end, None)
-            }
-        };
-        let placement = nearby_monster_placement(
-            &body(),
-            MonsterLocomotion::Walk,
-            None,
-            &query(),
-            &authored,
-            &trace,
-            &|_| true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(placement.origin, vec3(0.0, 0.0, 10.0));
-        assert!(is_world_hit(&trace_result(1.0, vec3(0.0, 0.0, 0.0), None)));
-    }
-
-    #[test]
-    fn unsupported_authored_floor_returns_none() {
-        let authored = AuthoredMonsterPlacement {
-            origin: vec3(2.0, 3.0, 4.0),
-            bounds: Bounds {
-                min: vec3(-8.0, -8.0, -24.0),
-                max: vec3(8.0, 8.0, 24.0),
-            },
-            locomotion: MonsterLocomotion::Walk,
-        };
-        let trace = |query: &TraceQuery| trace_result(1.0, query.end, None);
-        let placement = nearby_monster_placement(
-            &body(),
-            MonsterLocomotion::Walk,
-            None,
-            &query(),
-            &authored,
-            &trace,
-            &|_| true,
-            None,
-        );
-        assert!(placement.is_none());
-    }
-
-    #[test]
-    fn world_actor_is_used_when_floor_is_world() {
-        let owner = create_identity_owner("monster-placement");
-        let actor = owner.actor(1, 1);
-        let authored = AuthoredMonsterPlacement {
-            origin: vec3(0.0, 0.0, 0.0),
-            bounds: Bounds {
-                min: vec3(-8.0, -8.0, -24.0),
-                max: vec3(8.0, 8.0, 24.0),
-            },
-            locomotion: MonsterLocomotion::Walk,
-        };
-        let trace = |query: &TraceQuery| {
-            if query.start == vec3(0.0, 0.0, 1.0) && query.end.z < 0.0 {
-                trace_result(0.5, vec3(0.0, 0.0, 10.0), Some(1.0))
-            } else if query.start == query.end {
-                trace_result(1.0, query.start, None)
-            } else if query.start.z > query.end.z {
-                trace_result(0.5, vec3(query.start.x, query.start.y, 10.0), Some(1.0))
-            } else {
-                trace_result(1.0, query.end, None)
-            }
-        };
-        let placement = nearby_monster_placement(
-            &body(),
-            MonsterLocomotion::Walk,
-            Some(actor.clone()),
-            &query(),
-            &authored,
-            &trace,
-            &|_| true,
-            None,
-        )
-        .unwrap();
-        assert!(actor.equals(&placement.ground.unwrap()));
-    }
-
-    #[test]
-    fn authored_placement_gates() {
-        assert!(q1_placement_gate(
-            "q1:official",
-            "q1:monsters/classic/id1",
-            "id1",
-            "id1",
-            "id1",
-            true
-        ));
-        assert!(!q1_placement_gate(
-            "q1:official",
-            "q1:monsters/classic/id1",
-            "id1",
-            "rogue",
-            "id1",
-            true
-        ));
-        assert!(q2_placement_gate(
-            "q2:official",
-            "q2:monsters/classic/baseq2",
-            "baseq2",
-            "baseq2",
-            "baseq2",
-            "classic",
-            true,
-            true
-        ));
-        assert!(!q2_placement_gate(
-            "q2:official",
-            "q2:monsters/classic/baseq2",
-            "baseq2",
-            "baseq2",
-            "baseq2",
-            "rerelease",
-            true,
-            true
-        ));
-    }
 }

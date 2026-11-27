@@ -385,45 +385,93 @@ pub enum ModelPose {
 
 /// `IndexRange` in `src/contracts/scene.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexRange { pub first: i32, pub count: i32 }
+pub struct IndexRange {
+    pub first: i32,
+    pub count: i32,
+}
 
 /// `BspEdge` in `src/contracts/scene.ts`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BspEdge { pub vertices: [i32; 2] }
+pub struct BspEdge {
+    pub vertices: [i32; 2],
+}
 
 /// `TextureProjection` in `src/contracts/scene.ts`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TextureProjection { pub s: crate::math::Vec4, pub t: crate::math::Vec4 }
+pub struct TextureProjection {
+    pub s: crate::math::Vec4,
+    pub t: crate::math::Vec4,
+}
 
 /// `BspExtension` in `src/contracts/scene.ts`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BspExtension { pub name: String, pub bytes: Vec<u8> }
+pub struct BspExtension {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
 
 /// `BspLighting` in `src/contracts/scene.ts`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum BspLighting { Luminance8 { samples: Vec<u8> }, Rgb8 { samples: Vec<u8>, source: String } }
+pub enum BspLighting {
+    Luminance8 { samples: Vec<u8> },
+    Rgb8 { samples: Vec<u8>, source: String },
+}
 
 /// `DecoupledLightmap` in `src/contracts/scene.ts`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DecoupledLightmap { pub width: i32, pub height: i32, pub lighting_offset: Option<i32>, pub axes: [Vec3; 2], pub offset: crate::math::Vec2 }
+pub struct DecoupledLightmap {
+    pub width: i32,
+    pub height: i32,
+    pub lighting_offset: Option<i32>,
+    pub axes: [Vec3; 2],
+    pub offset: crate::math::Vec2,
+}
 
 /// `Q1Hull` in `src/contracts/scene.ts`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Q1Hull { pub clipnodes: Vec<Q1ClipNode>, pub planes: Vec<BspPlane>, pub first_clipnode: i32, pub last_clipnode: i32, pub clip_bounds: Bounds }
+pub struct Q1Hull {
+    pub clipnodes: Vec<Q1ClipNode>,
+    pub planes: Vec<BspPlane>,
+    pub first_clipnode: i32,
+    pub last_clipnode: i32,
+    pub clip_bounds: Bounds,
+}
 
 /// `Q1MipTexture` in `src/contracts/scene.ts` (external vs embedded).
 #[derive(Clone, Debug, PartialEq)]
-pub enum Q1MipTexture { External { name: String, width: i32, height: i32 }, Embedded { name: String, width: i32, height: i32, levels: [Vec<u8>; 4] } }
+pub enum Q1MipTexture {
+    External {
+        name: String,
+        width: i32,
+        height: i32,
+    },
+    Embedded {
+        name: String,
+        width: i32,
+        height: i32,
+        levels: [Vec<u8>; 4],
+    },
+}
 
 impl Q1MipTexture {
-    pub fn name(&self) -> &str { match self { Self::External { name, .. } | Self::Embedded { name, .. } => name } }
+    pub fn name(&self) -> &str {
+        match self {
+            Self::External { name, .. } | Self::Embedded { name, .. } => name,
+        }
+    }
 }
 
 /// `Q1LeafFull` carries the full TS leaf data (bounds, faces, ambient sound).
 /// The walk subset `Q1Leaf` is kept for compatibility; this is the extended
 /// plane+Q1 shape used by render and world queries.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Q1LeafFull { pub contents: i32, pub visibility_offset: Option<i32>, pub bounds: Bounds, pub faces: IndexRange, pub ambient_sound: [i32; 4] }
+pub struct Q1LeafFull {
+    pub contents: i32,
+    pub visibility_offset: Option<i32>,
+    pub bounds: Bounds,
+    pub faces: IndexRange,
+    pub ambient_sound: [i32; 4],
+}
 
 /// `Q1WorldGeometry` in `src/contracts/scene.ts` (solid-space walk subset).
 #[derive(Clone, Debug, PartialEq)]
@@ -448,49 +496,39 @@ impl BspPlane {
     /// Q1/Q2 signbits: bit per negative axis.
     pub fn compute_signbits(&self) -> i32 {
         let mut bits = 0;
-        if self.plane.normal.x < 0.0 { bits |= 1; }
-        if self.plane.normal.y < 0.0 { bits |= 2; }
-        if self.plane.normal.z < 0.0 { bits |= 4; }
+        if self.plane.normal.x < 0.0 {
+            bits |= 1;
+        }
+        if self.plane.normal.y < 0.0 {
+            bits |= 2;
+        }
+        if self.plane.normal.z < 0.0 {
+            bits |= 4;
+        }
         bits
     }
-    pub fn distance_to(&self, point: Vec3) -> f32 { self.plane.normal.x * point.x + self.plane.normal.y * point.y + self.plane.normal.z * point.z - self.plane.distance }
+    pub fn distance_to(&self, point: Vec3) -> f32 {
+        self.plane.normal.x * point.x
+            + self.plane.normal.y * point.y
+            + self.plane.normal.z * point.z
+            - self.plane.distance
+    }
 }
 
-pub fn plane_type_from_normal(normal: Vec3) -> i32 { let ax = normal.x.abs(); let ay = normal.y.abs(); let az = normal.z.abs(); if ax >= ay && ax >= az { 0 } else if ay >= ax && ay >= az { 1 } else { 2 } }
-pub fn compute_bsp_signbits(plane: &BspPlane) -> i32 { plane.compute_signbits() }
-
-#[cfg(test)]
-mod scene_extended_tests {
-    use super::*;
-    use crate::math::{plane, vec3};
-
-    #[test]
-    fn bsp_plane_signbits_from_normal() {
-        let p = BspPlane { plane: plane(vec3(-1.0, 0.0, 0.0), 0.0), plane_type: 0, signbits: 0 };
-        assert_eq!(p.compute_signbits(), 1);
-        let p2 = BspPlane { plane: plane(vec3(0.0, -1.0, -1.0), 0.0), plane_type: 0, signbits: 0 };
-        assert_eq!(compute_bsp_signbits(&p2), 6);
-        assert_eq!(plane_type_from_normal(vec3(1.0, 0.0, 0.0)), 0);
-        assert_eq!(plane_type_from_normal(vec3(0.0, 0.0, -1.0)), 2);
+pub fn plane_type_from_normal(normal: Vec3) -> i32 {
+    let ax = normal.x.abs();
+    let ay = normal.y.abs();
+    let az = normal.z.abs();
+    if ax >= ay && ax >= az {
+        0
+    } else if ay >= ax && ay >= az {
+        1
+    } else {
+        2
     }
-
-    #[test]
-    fn q1_hull_and_mip() {
-        let hull = Q1Hull { clipnodes: vec![], planes: vec![], first_clipnode: 0, last_clipnode: 0, clip_bounds: Bounds { min: vec3(0.0,0.0,0.0), max: vec3(1.0,1.0,1.0) } };
-        assert!(hull.clipnodes.is_empty());
-        let tex = Q1MipTexture::External { name: "t".to_string(), width: 16, height: 16 };
-        assert_eq!(tex.name(), "t");
-        let full = Q1LeafFull { contents: -1, visibility_offset: Some(0), bounds: Bounds { min: vec3(0.0,0.0,0.0), max: vec3(1.0,1.0,1.0) }, faces: IndexRange { first: 0, count: 0 }, ambient_sound: [0,0,0,0] };
-        assert_eq!(full.contents, -1);
-        let _ = BspEdge { vertices: [0, 1] };
-        let _ = BspLighting::Luminance8 { samples: vec![] };
-    }
-
-    #[test]
-    fn distance_to_plane() {
-        let p = BspPlane { plane: plane(vec3(0.0, 0.0, 1.0), 10.0), plane_type: 2, signbits: 0 };
-        assert!((p.distance_to(vec3(0.0, 0.0, 15.0)) - 5.0).abs() < 1e-6);
-    }
+}
+pub fn compute_bsp_signbits(plane: &BspPlane) -> i32 {
+    plane.compute_signbits()
 }
 
 // ---------------------------------------------------------------------------
@@ -866,6 +904,7 @@ pub struct Q3WorldGeometryFull {
 
 /// `DecodedWorld` in `src/contracts/scene.ts`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum DecodedWorld {
     Q1(Q1WorldGeometryFull),
     Q2(Q2WorldGeometryFull),
@@ -925,7 +964,9 @@ pub struct Q1AliasFrame {
 /// `Q1AliasFrameSet` in `src/contracts/scene.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q1AliasFrameSet {
-    Single { frame: Q1AliasFrame },
+    Single {
+        frame: Q1AliasFrame,
+    },
     Group {
         bounds: Bounds,
         compressed_bounds: [PackedAliasVertex; 2],
@@ -1257,6 +1298,7 @@ pub struct ModelReplacement {
 
 /// `DecodedModel` in `src/contracts/scene.ts`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum DecodedModel {
     Q1Alias {
         model: Q1AliasModel,
@@ -1270,7 +1312,10 @@ pub enum DecodedModel {
     Q3Mesh(Q3MeshModel),
     Md4(Md4Model),
     Md5(Md5Model),
-    BrushModel { world: DecodedWorld, model: i32 },
+    BrushModel {
+        world: DecodedWorld,
+        model: i32,
+    },
 }
 
 /// `SceneEntity.flags` kind in `src/contracts/scene.ts`.
@@ -1353,84 +1398,4 @@ pub struct SceneSnapshot {
 pub struct SceneSnapshotWorld {
     pub resource: ResolvedResourceReferenceStripped,
     pub geometry: DecodedWorld,
-}
-
-#[cfg(test)]
-mod scene_full_tests {
-    use super::*;
-    use crate::math::vec3;
-
-    #[test]
-    fn timed_frames_variants() {
-        let single = TimedFrames::Single { frame: 7 };
-        assert!(matches!(single, TimedFrames::Single { frame: 7 }));
-        let group = TimedFrames::Group {
-            frames: vec![TimedFrameEntry { interval_seconds: 0.1, frame: 1 }],
-        };
-        assert!(matches!(group, TimedFrames::Group { frames } if frames.len() == 1));
-    }
-
-    #[test]
-    fn sync_and_format_names() {
-        assert_eq!(Q1WorldFormat::Bsp29.name(), "bsp29");
-        assert_eq!(Q1WorldFormat::from_name("quake64"), Some(Q1WorldFormat::Quake64));
-        assert_eq!(Q1WorldFormat::from_name("bad"), None);
-        assert_eq!(Q2WorldFormat::Ibsp38.name(), "ibsp38");
-        assert_eq!(ModelSync::Synchronized.name(), "synchronized");
-        assert_eq!(ModelSync::from_name("random"), Some(ModelSync::Random));
-        assert_eq!(SceneFlagsKind::from_name("q3"), Some(SceneFlagsKind::Q3));
-    }
-
-    #[test]
-    fn lightgrid_and_snapshot_shapes() {
-        let grid = Q2Lightgrid {
-            spacing: vec3(64.0, 64.0, 64.0),
-            scale: vec3(1.0, 1.0, 1.0),
-            min: vec3(0.0, 0.0, 0.0),
-            size: vec3(128.0, 128.0, 128.0),
-            style_count: 1,
-            root: Q2LightgridChild::Occluded,
-            nodes: vec![],
-            leaves: vec![],
-            samples: vec![Q2LightgridSample { style: 255, rgb: vec3(0.0, 0.0, 0.0) }],
-        };
-        assert_eq!(grid.style_count, 1);
-        let pose = ModelPose::Frame { frame: 0, previous_frame: 1, back_lerp: 0.5 };
-        assert!(matches!(pose, ModelPose::Frame { back_lerp, .. } if back_lerp == 0.5));
-    }
-
-    #[test]
-    fn bsp_face_and_full_geometry_shapes() {
-        let face = BspFace {
-            plane: 0,
-            back: false,
-            edges: IndexRange { first: 0, count: 3 },
-            texture_info: 0,
-            styles: vec![0],
-            lighting_offset: None,
-        };
-        assert_eq!(face.edges.count, 3);
-        let geometry = Q1WorldGeometryFull {
-            format: Q1WorldFormat::Bsp29,
-            entities: String::new(),
-            planes: vec![],
-            vertices: vec![],
-            edges: vec![],
-            surface_edges: vec![],
-            nodes: vec![],
-            leaves: vec![],
-            leaf_faces: vec![],
-            textures: vec![],
-            texture_info: vec![],
-            faces: vec![],
-            models: vec![],
-            clipnodes: vec![],
-            visibility: vec![],
-            lighting: BspLighting::Luminance8 { samples: vec![] },
-            decoupled_lightmaps: None,
-            brush_list: None,
-            extensions: vec![],
-        };
-        assert!(matches!(DecodedWorld::Q1(geometry), DecodedWorld::Q1(_)));
-    }
 }

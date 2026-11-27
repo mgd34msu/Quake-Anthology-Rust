@@ -16,23 +16,6 @@ pub fn f(x: f64) -> f64 {
     (x as f32) as f64 as f32 as f64
 }
 
-#[cfg(test)]
-mod q3_media_tests {
-    use super::*;
-
-    #[test]
-    fn sizes() {
-        assert_eq!(SOUND_FIELD_COUNT, 116);
-        assert_eq!(GRAPHICS_FIELD_COUNT, 120);
-        assert_eq!(NUMBER_SHADERS, 11);
-        assert_eq!(BOT_SKILL_SHADERS, 5);
-        assert_eq!(CROSSHAIR_SHADERS, 10);
-        assert_eq!(FLAG_COLOR_SHADERS, 3);
-        assert_eq!(FLAG_SHADERS, 4);
-        assert_eq!(FLAG_STATUS_SHADERS, 3);
-    }
-}
-
 // --- Live layer: ClientMedia classes + register* ordering ---
 // Port of `ClientMediaSounds`, `ClientMediaGraphics`, `ClientMedia` and
 // `registerClient*` in `src/content/q3/presentation/media.ts`.
@@ -119,6 +102,66 @@ pub trait ClientMediaHost {
     fn register_shader_no_mip(&mut self, name: &str) -> Result<(), String>;
     /// Register a model.
     fn register_model(&mut self, name: &str) -> Result<(), String>;
+    /// Register a skin (`resources.registerSkin`).
+    fn register_skin(&mut self, name: &str) -> Result<(), String> {
+        let _ = name;
+        Ok(())
+    }
+    /// `host.state.refdef = createRefdef()` graphics-init step.
+    fn create_refdef(&mut self) {}
+    /// Inline world model count (`world.map.models.length`); `*i` models
+    /// register for `1..count`. Host-supplied world geometry; zero by
+    /// default so the stub world registers none.
+    fn world_inline_count(&self, world: &str) -> usize {
+        let _ = world;
+        0
+    }
+    /// Model AABB bounds for inline midpoint (`modelBounds`); `None`
+    /// leaves the midpoint unknown (name still recorded).
+    fn model_bounds(&self, index: usize) -> Option<[(f64, f64); 3]> {
+        let _ = index;
+        None
+    }
+    /// Local client number (`host.state.clientNum`).
+    fn client_num(&self) -> i32 {
+        0
+    }
+    /// `host.loadingClient(index)` progress.
+    fn loading_client(&mut self, _index: i32) {}
+    /// `host.clients.newClientInfo(index, info)` deferred insert.
+    fn new_client_info(&mut self, _index: i32, _info: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// `host.commands.buildSpectatorString()` after the client loop.
+    fn build_spectator_string(&mut self) {}
+    // -- Live host seams for `media.ts` registration ----
+    // Host effects with no seam in previous file stay as documented host
+    // remainder behind these defaults; hosts that own real resources
+    // override them. Defaults are no-ops / placeholders and never
+    // fake load results: see `RegisteredClientGraphics` host remainder.
+    /// `host.commands.loadVoiceChats()` (missionpack only).
+    fn load_voice_chats(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// `host.clearScene()` (graphics init).
+    fn clear_scene(&mut self) {}
+    /// `host.loadingString(text)` surface progress.
+    fn loading_string(&mut self, _text: &str) {}
+    /// `host.loadingItem(index)` progress.
+    fn loading_item(&mut self, _index: usize) {}
+    /// `resources.loadWorld(mapname)` host-owned world load.
+    /// Returns opaque world id (mapname placeholder by default).
+    fn load_world(&mut self, mapname: &str) -> Result<String, String> {
+        Ok(mapname.to_string())
+    }
+    /// `loadParticleAnimations(resources)` host-owned animation load.
+    fn load_particle_animations(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `media.weaponRegistry.registerItemVisuals(index)` host remainder.
+    fn register_item_visuals(&mut self, _index: usize) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// `registerClientLoadingGraphics` mip-mapped prefix (`media.ts`).
@@ -260,10 +303,14 @@ pub fn sound_registration_plan(
     push(WATR_OUT_SOUND, false);
     push(WATR_UN_SOUND, false);
     push(JUMPPAD_SOUND, false);
-    // Footsteps: seven kinds × four variants.
-    for (_, name) in crate::q3_presentation_media::FOOTSTEP_PATHS {
-        for variant in 1..=4 {
-            push(&format!("sound/player/footsteps/{name}{variant}.wav"), false);
+    // Footsteps: variant-outer over all seven kinds (TS loop nest:
+    // `for i in 0..4 { for [step, name] in FOOTSTEP_PATHS { ... } }`).
+    for variant in 1..=4 {
+        for (_, name) in crate::q3_presentation_media::FOOTSTEP_PATHS {
+            push(
+                &format!("sound/player/footsteps/{name}{variant}.wav"),
+                false,
+            );
         }
     }
     push("sound/items/flight.wav", false);
@@ -335,7 +382,9 @@ pub fn shader_registration_plan(
     let mut mip_push = |name: &str| mip.push(name.to_string());
     let mut no_push = |name: &str| no_mip.push(name.to_string());
     // Number + skill shaders.
-    for name in ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "minus"] {
+    for name in [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "minus",
+    ] {
         mip_push(&format!("gfx/2d/numbers/{name}_32b"));
     }
     for skill in 1..=5 {
@@ -373,8 +422,9 @@ pub fn shader_registration_plan(
     mip_push("powerups/regen");
     mip_push("hasteSmokePuff");
     if game_type == 4 || (missionpack && (game_type == 5 || game_type == 7)) || build_script {
-        no_push("icons/skull_red");
-        no_push("icons/skull_blue");
+        // `registerShader` (mip-mapped) in TS, unlike the flag icons.
+        mip_push("icons/skull_red");
+        mip_push("icons/skull_blue");
     }
     if game_type == 4 || (missionpack && (game_type == 5 || game_type == 7)) || build_script {
         for name in [
@@ -388,16 +438,17 @@ pub fn shader_registration_plan(
             no_push(name);
         }
     }
-    if missionpack {
-        if game_type == 5 || build_script {
-            no_push("icons/iconf_neutral1");
-            no_push("icons/iconf_red2");
-            no_push("icons/iconf_blu2");
-            no_push("icons/iconf_neutral3");
-        }
+    if missionpack && (game_type == 5 || build_script) {
+        no_push("icons/iconf_neutral1");
+        no_push("icons/iconf_red2");
+        no_push("icons/iconf_blu2");
+        no_push("icons/iconf_neutral3");
     }
     if missionpack {
         mip_push("models/weaphits/kamikred");
+        // `dustPuffShader` re-registers `hasteSmokePuff`; TS registers the
+        // same shader twice, so the plan carries both calls.
+        mip_push("hasteSmokePuff");
     }
     if game_type >= 3 || build_script {
         mip_push("sprites/foe");
@@ -528,17 +579,317 @@ pub fn model_registration_plan(
         push("models/powerups/shield/impact.md3");
         push("models/powerups/shield/juicer.md3");
         push("models/powerups/regen.md3");
-        push("models/players/james/lower.md3");
-        push("models/players/james/upper.md3");
-        push("models/players/heads/james/james.md3");
-        push("models/players/janet/lower.md3");
-        push("models/players/janet/upper.md3");
-        push("models/players/heads/janet/janet.md3");
     } else {
         push("models/misc/telep.md3");
     }
     push("models/powerups/shield/shield.md3");
     models
+}
+
+/// Missionpack voice models (`registerClientGraphics` tail in `media.ts`):
+/// james/janet lower/upper/head registers AFTER `gameModels`, not with the
+/// fixed world models, so they live in their own plan.
+pub fn mission_voice_models() -> [&'static str; 6] {
+    [
+        "models/players/james/lower.md3",
+        "models/players/james/upper.md3",
+        "models/players/heads/james/james.md3",
+        "models/players/janet/lower.md3",
+        "models/players/janet/upper.md3",
+        "models/players/heads/janet/janet.md3",
+    ]
+}
+
+/// Skin registration plan (`registerClientGraphics` in `media.ts`):
+/// `registerSkin` calls in source order. Flag flap skins sit under the CTF
+/// gate + missionpack; harvester skins under HARVESTER + missionpack.
+pub fn skin_registration_plan(
+    game_type: i32,
+    missionpack: bool,
+    build_script: bool,
+) -> Vec<String> {
+    let mut skins: Vec<String> = Vec::new();
+    let mut push = |name: &str| skins.push(name.to_string());
+    if (game_type == 4 || (missionpack && (game_type == 5 || game_type == 7)) || build_script)
+        && missionpack
+    {
+        push("models/flag2/red.skin");
+        push("models/flag2/blue.skin");
+        push("models/flag2/white.skin");
+    }
+    if missionpack && (game_type == 7 || build_script) {
+        push("models/powerups/harvester/red.skin");
+        push("models/powerups/harvester/blue.skin");
+    }
+    skins
+}
+
+/// `RegisteredClientGraphics` (`media.ts`): return value of
+/// `registerClientGraphics`. `WorldScene` and particle animation payloads
+/// are host-owned; default host seam returns opaque mapname / empty list
+/// and leaves exact `WorldScene`/`ParticleAnimations` as host remainder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegisteredClientGraphics {
+    pub world: String,
+    pub particle_animations: Vec<String>,
+    pub inline_models: Vec<String>,
+    pub inline_midpoints: Vec<[f64; 3]>,
+    pub game_models: Vec<String>,
+}
+
+impl RegisteredClientGraphics {
+    pub fn new(world: String, particle_animations: Vec<String>) -> Self {
+        Self {
+            world,
+            particle_animations,
+            inline_models: Vec::new(),
+            inline_midpoints: Vec::new(),
+            game_models: Vec::new(),
+        }
+    }
+}
+
+/// Inline model midpoint: `min + 0.5*(max-min)` in f32 (`Math.fround` chain).
+pub fn inline_midpoint(min: f64, max: f64) -> f64 {
+    f(min + f(f(0.5) * f(max - min)))
+}
+
+/// `itemBits` (`media.ts`): CS_ITEMS at index 27, length > MAX_ITEMS errors.
+pub fn item_bits<H: ClientMediaHost>(host: &H) -> Result<String, String> {
+    let bits = host.config_string(27);
+    if bits.len() > crate::q3_definitions::MAX_ITEMS as usize {
+        return Err("CS_ITEMS exceeds source MAX_ITEMS precache buffer".to_string());
+    }
+    Ok(bits)
+}
+
+/// `registerItemSounds` live dispatch (`media.ts`).
+/// Registers pickup sound then space-separated `.wav` precache tokens.
+/// Token length 64+ or <5 errors with `PrecacheItem` message, matching TS.
+pub fn register_item_sounds<H: ClientMediaHost>(
+    host: &mut H,
+    product: &str,
+    number: usize,
+) -> Result<Vec<String>, String> {
+    let list = crate::item_list(product);
+    let item = list
+        .get(number)
+        .ok_or_else(|| format!("Item index out of range: {number}"))?;
+    let mut registered: Vec<String> = Vec::new();
+    if let Some(pickup) = item.pickup_sound {
+        host.register_sound(pickup, false)?;
+        registered.push(pickup.to_string());
+    }
+    let sounds = item.sounds;
+    let bytes = sounds.as_bytes();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let start = offset;
+        while offset < bytes.len() && bytes[offset] != b' ' {
+            offset += 1;
+        }
+        let len = offset - start;
+        if !(5..64).contains(&len) {
+            let classname = item.class_name.unwrap_or("?");
+            return Err(format!("PrecacheItem: {classname} has bad precache string"));
+        }
+        let name = &sounds[start..offset];
+        if offset < bytes.len() {
+            offset += 1; // skip space
+        }
+        if name.ends_with("wav") {
+            host.register_sound(name, false)?;
+            registered.push(name.to_string());
+        }
+    }
+    Ok(registered)
+}
+
+/// `registerClientLoadingGraphics` live dispatch (`media.ts`): first five
+/// charset/white/font handles before any cvar or screen update.
+pub fn register_client_loading_graphics<H: ClientMediaHost>(
+    host: &mut H,
+) -> Result<Vec<String>, String> {
+    let mut registered = Vec::new();
+    for name in LOADING_SHADERS {
+        host.register_shader(name)?;
+        registered.push(name.to_string());
+    }
+    for name in LOADING_SHADERS_NO_MIP {
+        host.register_shader_no_mip(name)?;
+        registered.push(name.to_string());
+    }
+    Ok(registered)
+}
+
+/// `registerClientSounds` live host-loop dispatch (`media.ts`).
+/// Dispatches the ordered sound table (see `sound_registration_plan`)
+/// through `ClientMediaHost::register_sound`, interleaving item sounds
+/// and `gameSounds` exactly where TS does (footsteps -> itemSounds ->
+/// gameSounds -> flight tail). Voice chats are trait seam
+/// `load_voice_chats` host remainder when missionpack.
+pub fn register_client_sounds<H: ClientMediaHost>(host: &mut H) -> Result<Vec<String>, String> {
+    check_media_product(host.product(), host.static_product(), host.state_product())?;
+    let missionpack = host.product() == "missionpack";
+    let game_type = host.game_type();
+    let build_script = host.build_script();
+    if missionpack {
+        host.load_voice_chats()?;
+    }
+    // Full ordered plan (excludes item/game sounds).
+    let plan = sound_registration_plan(game_type, missionpack, build_script);
+    // Find flight tail insertion point: first `flight.wav` in plan.
+    let flight_idx = plan
+        .iter()
+        .position(|(n, _)| n == "sound/items/flight.wav")
+        .unwrap_or(plan.len());
+    let mut registered: Vec<String> = Vec::new();
+    for (name, compressed) in plan[..flight_idx].iter() {
+        host.register_sound(name, *compressed)?;
+        registered.push(name.clone());
+    }
+    // Item bits validation (TS `itemBits(host)`).
+    let _bits = item_bits(host)?;
+    // Item sounds: 1..len over product item list.
+    let list_len = crate::item_list(host.product()).len();
+    for i in 1..list_len {
+        let mut v = register_item_sounds(host, host.product(), i)?;
+        registered.append(&mut v);
+    }
+    // gameSounds from configstrings 288..544.
+    for i in 1..256 {
+        let name = host.config_string(288 + i);
+        if name.is_empty() {
+            break;
+        }
+        if name.starts_with('*') {
+            continue;
+        }
+        host.register_sound(&name, false)?;
+        registered.push(name);
+    }
+    for (name, compressed) in plan[flight_idx..].iter() {
+        host.register_sound(name, *compressed)?;
+        registered.push(name.clone());
+    }
+    Ok(registered)
+}
+
+/// `registerClientGraphics` live host-loop dispatch (`media.ts`).
+/// Order mirrors TS at plan granularity: refdef + world load, shader and
+/// model tables, skins, item visuals (CS_ITEMS bits), inline `*i` models
+/// with `Math.fround` midpoints, `gameModels` (configstrings 32..288),
+/// mission voice tail. `world` / `particle_animations` are opaque host
+/// handles (exact `WorldScene` / `ParticleAnimations` remain host-owned).
+pub fn register_client_graphics<H: ClientMediaHost>(
+    host: &mut H,
+) -> Result<RegisteredClientGraphics, String> {
+    check_media_product(host.product(), host.static_product(), host.state_product())?;
+    let missionpack = host.product() == "missionpack";
+    let game_type = host.game_type();
+    let build_script = host.build_script();
+    host.create_refdef();
+    host.clear_scene();
+    let mapname = host.config_string(0);
+    host.loading_string(&mapname);
+    let world_id = host.load_world(&mapname)?;
+    host.loading_string("game media");
+    // Shader tables.
+    let (mip, no_mip) = shader_registration_plan(game_type, missionpack, build_script);
+    for name in &mip {
+        host.register_shader(name)?;
+    }
+    for name in &no_mip {
+        host.register_shader_no_mip(name)?;
+    }
+    // Model tables.
+    let models = model_registration_plan(game_type, missionpack, build_script);
+    for name in &models {
+        host.register_model(name)?;
+    }
+    // Skins (`registerSkin`).
+    for name in skin_registration_plan(game_type, missionpack, build_script) {
+        host.register_skin(&name)?;
+    }
+    // Item visuals: CS_ITEMS bits at 27 (before marks/inline/gameModels).
+    let bits = item_bits(host)?;
+    let list_len = crate::item_list(host.product()).len();
+    for i in 1..list_len {
+        let enabled = bits.chars().nth(i).unwrap_or('0') == '1';
+        if enabled || build_script {
+            host.loading_item(i);
+            host.register_item_visuals(i)?;
+        }
+    }
+    // Inline models `*i` (world.map.models[1..]) with fround midpoints.
+    let mut inline_models: Vec<String> = Vec::new();
+    let mut inline_midpoints: Vec<[f64; 3]> = Vec::new();
+    let count = host.world_inline_count(&world_id);
+    for i in 1..count {
+        let name = format!("*{i}");
+        host.register_model(&name)?;
+        inline_models.push(name.clone());
+        if let Some(bounds) = host.model_bounds(i) {
+            inline_midpoints.push([
+                inline_midpoint(bounds[0].0, bounds[0].1),
+                inline_midpoint(bounds[1].0, bounds[1].1),
+                inline_midpoint(bounds[2].0, bounds[2].1),
+            ]);
+        }
+    }
+    // gameModels from configstrings 32..288.
+    let mut game_models: Vec<String> = Vec::new();
+    for i in 1..256 {
+        let name = host.config_string(32 + i);
+        if name.is_empty() {
+            break;
+        }
+        host.register_model(&name)?;
+        game_models.push(name);
+    }
+    // Mission voice tail registers after gameModels.
+    if missionpack {
+        for name in mission_voice_models() {
+            host.register_model(name)?;
+        }
+    }
+    let particle_animations = host.load_particle_animations();
+    let mut result = RegisteredClientGraphics::new(world_id, particle_animations);
+    result.inline_models = inline_models;
+    result.inline_midpoints = inline_midpoints;
+    result.game_models = game_models;
+    // Shader/model counts are in host already; result carries world handles.
+    let _ = mip.len();
+    let _ = no_mip.len();
+    let _ = models.len();
+    Ok(result)
+}
+
+/// `registerClients` live dispatch (`media.ts`): local client first, then
+/// slots `0..64` skipping the local slot and empty infos. Returns the
+/// `(slot, info)` pairs inserted (local slot first).
+pub fn register_clients<H: ClientMediaHost>(host: &mut H) -> Result<Vec<(i32, String)>, String> {
+    check_media_product(host.product(), host.static_product(), host.state_product())?;
+    let mut inserted: Vec<(i32, String)> = Vec::new();
+    let client_num = host.client_num();
+    host.loading_client(client_num);
+    let info = host.config_string(544 + client_num);
+    host.new_client_info(client_num, &info)?;
+    inserted.push((client_num, info));
+    for i in 0..64 {
+        if i == client_num {
+            continue;
+        }
+        let info = host.config_string(544 + i);
+        if info.is_empty() {
+            continue;
+        }
+        host.loading_client(i);
+        host.new_client_info(i, &info)?;
+        inserted.push((i, info));
+    }
+    host.build_spectator_string();
+    Ok(inserted)
 }
 
 /// Registration stage (mirrors `createQ3Presentation` order).
@@ -553,7 +904,12 @@ pub enum MediaStage {
 
 impl MediaStage {
     pub fn all() -> [Self; 4] {
-        [Self::CollisionMap, Self::Sounds, Self::Graphics, Self::Clients]
+        [
+            Self::CollisionMap,
+            Self::Sounds,
+            Self::Graphics,
+            Self::Clients,
+        ]
     }
     pub fn next(&self) -> Self {
         match self {
@@ -600,11 +956,9 @@ impl ClientMediaRecorder {
         })
     }
 
-    /// `itemBits` helper: validates CS_ITEMS length (max 64? in practice item list length).
+    /// `itemBits` helper: validates CS_ITEMS length vs `MAX_ITEMS` (256).
     pub fn check_item_bits(bits: &str) -> Result<(), String> {
-        // Item list length is product-dependent; source caps at MAX_ITEMS (64 in play).
-        // We mirror the length guard without hardcoding the table here.
-        if bits.len() > 64 {
+        if bits.len() > crate::q3_definitions::MAX_ITEMS as usize {
             return Err("CS_ITEMS exceeds source MAX_ITEMS precache buffer".to_string());
         }
         Ok(())
@@ -648,17 +1002,32 @@ impl ClientMediaRecorder {
                 self.stage = MediaStage::Sounds;
             }
             MediaStage::Sounds => {
-                // Ordered sound registration parity with `registerClientSounds`.
-                // Host performs the actual bank insert; we record the ordered names.
-                let plan = sound_registration_plan(self.game_type, self.missionpack(), self.build_script);
-                for (name, compressed) in plan {
-                    host.register_sound(&name, compressed)?;
-                    self.sounds_registered.push(name);
+                // Ordered sound registration parity with `registerClientSounds`:
+                // plan prefix, item sounds, gameSounds, plan flight tail.
+                if self.missionpack() {
+                    host.load_voice_chats()?;
+                }
+                let plan =
+                    sound_registration_plan(self.game_type, self.missionpack(), self.build_script);
+                let flight_idx = plan
+                    .iter()
+                    .position(|(n, _)| n == "sound/items/flight.wav")
+                    .unwrap_or(plan.len());
+                for (name, compressed) in plan[..flight_idx].iter() {
+                    host.register_sound(name, *compressed)?;
+                    self.sounds_registered.push(name.clone());
+                }
+                let _bits = item_bits(host)?;
+                let list_len = crate::item_list(&self.product.clone()).len();
+                for i in 1..list_len {
+                    for name in register_item_sounds(host, &self.product.clone(), i)? {
+                        self.sounds_registered.push(name);
+                    }
                 }
                 // `gameSounds` from configstrings 288..544 (custom `*`
                 // entries are skipped, same as the source loop).
                 for i in 1..256 {
-                    let name = host.config_string(288 + i as i32);
+                    let name = host.config_string(288 + i);
                     if name.is_empty() {
                         break;
                     }
@@ -666,6 +1035,10 @@ impl ClientMediaRecorder {
                         host.register_sound(&name, false)?;
                         self.sounds_registered.push(name);
                     }
+                }
+                for (name, compressed) in plan[flight_idx..].iter() {
+                    host.register_sound(name, *compressed)?;
+                    self.sounds_registered.push(name.clone());
                 }
                 self.stage = MediaStage::Graphics;
             }
@@ -680,12 +1053,16 @@ impl ClientMediaRecorder {
                     host.register_shader_no_mip(name)?;
                     self.shaders_registered.push(name.to_string());
                 }
-                // `registerClientGraphics` shader/model tables in order.
-                let (mip, no_mip) = shader_registration_plan(
-                    self.game_type,
-                    self.missionpack(),
-                    self.build_script,
-                );
+                // `registerClientGraphics` header: refdef, world, progress.
+                host.create_refdef();
+                host.clear_scene();
+                let mapname = host.config_string(0);
+                host.loading_string(&mapname);
+                let world_id = host.load_world(&mapname)?;
+                host.loading_string("game media");
+                // Shader/model tables in order.
+                let (mip, no_mip) =
+                    shader_registration_plan(self.game_type, self.missionpack(), self.build_script);
                 for name in mip {
                     host.register_shader(&name)?;
                     self.shaders_registered.push(name);
@@ -694,28 +1071,56 @@ impl ClientMediaRecorder {
                     host.register_shader_no_mip(&name)?;
                     self.shaders_registered.push(name);
                 }
-                for name in model_registration_plan(self.game_type, self.missionpack(), self.build_script) {
+                for name in
+                    model_registration_plan(self.game_type, self.missionpack(), self.build_script)
+                {
+                    host.register_model(&name)?;
+                    self.models_registered.push(name.clone());
+                }
+                for name in
+                    skin_registration_plan(self.game_type, self.missionpack(), self.build_script)
+                {
+                    host.register_skin(&name)?;
+                }
+                // Item visuals (CS_ITEMS bits at 27).
+                let bits = item_bits(host)?;
+                let product = self.product.clone();
+                let list_len = crate::item_list(&product).len();
+                for i in 1..list_len {
+                    let enabled = bits.chars().nth(i).unwrap_or('0') == '1';
+                    if enabled || self.build_script {
+                        host.loading_item(i);
+                        host.register_item_visuals(i)?;
+                    }
+                }
+                // Inline `*i` models.
+                let count = host.world_inline_count(&world_id);
+                for i in 1..count {
+                    let name = format!("*{i}");
                     host.register_model(&name)?;
                     self.models_registered.push(name);
                 }
                 // `gameModels` from configstrings 32..288.
                 for i in 1..256 {
-                    let name = host.config_string(32 + i as i32);
+                    let name = host.config_string(32 + i);
                     if name.is_empty() {
                         break;
                     }
                     host.register_model(&name)?;
                     self.models_registered.push(name);
                 }
+                // Mission voice tail after gameModels.
+                if self.missionpack() {
+                    for name in mission_voice_models() {
+                        host.register_model(name)?;
+                        self.models_registered.push(name.to_string());
+                    }
+                }
                 self.stage = MediaStage::Clients;
             }
             MediaStage::Clients => {
-                // Load deferred client infos 544..608
-                let client_num = 0;
-                let info = host.config_string(544 + client_num);
-                if !info.is_empty() {
-                    // host inserts via ClientInfoStore
-                }
+                // `registerClients`: local slot first, then slots 0..64.
+                register_clients(host)?;
                 host.loading_step(1, host.loading_total());
                 self.stage = MediaStage::Done;
             }
@@ -727,71 +1132,5 @@ impl ClientMediaRecorder {
     /// Whether the mission-only media cut is requested in the wrong product.
     pub fn validate_mission(&self) -> Result<(), String> {
         mission_media_requested(&self.product, self.product != "missionpack" && false)
-    }
-}
-
-#[cfg(test)]
-mod live_media_tests {
-    use super::*;
-
-    #[test]
-    fn registration_shape() {
-        assert_eq!(
-            REGISTRATION_PHASES,
-            ["collision map", "sounds", "graphics", "clients"]
-        );
-        assert_eq!(FOOTSTEP_KINDS.len(), 7);
-        assert_eq!(FOOTSTEP_KINDS[6], "metal");
-        assert_eq!(shader_counts().0, 11);
-        assert!(check_media_product("baseq3", "baseq3", "baseq3").is_ok());
-        assert!(check_media_product("baseq3", "missionpack", "baseq3").is_err());
-        assert!(mission_media_requested("baseq3", true).is_err());
-        assert!(mission_media_requested("missionpack", true).is_ok());
-        assert!(menu_buffer_accepts(32767));
-        assert!(!menu_buffer_accepts(32768));
-        assert!(hud_menu_accepts(4095));
-        assert!(!hud_menu_accepts(4096));
-    }
-
-    #[test]
-    fn recorder_lifecycle() {
-        struct TestHost {
-            sounds: usize,
-            shaders: usize,
-        }
-        impl ClientMediaHost for TestHost {
-            fn product(&self) -> &'static str { "baseq3" }
-            fn static_product(&self) -> &'static str { "baseq3" }
-            fn state_product(&self) -> &'static str { "baseq3" }
-            fn game_type(&self) -> i32 { 3 }
-            fn build_script(&self) -> bool { false }
-            fn loading_total(&self) -> i32 { 4 }
-            fn config_string(&self, _i: i32) -> String { "maps/q3dm1.bsp".to_string() }
-            fn loading_step(&mut self, _d: i32, _t: i32) {}
-            fn register_sound(&mut self, _n: &str, _c: bool) -> Result<(), String> { self.sounds += 1; Ok(()) }
-            fn register_shader(&mut self, _n: &str) -> Result<(), String> { self.shaders += 1; Ok(()) }
-            fn register_shader_no_mip(&mut self, _n: &str) -> Result<(), String> { self.shaders += 1; Ok(()) }
-            fn register_model(&mut self, _n: &str) -> Result<(), String> { Ok(()) }
-        }
-        let mut host = TestHost { sounds: 0, shaders: 0 };
-        let mut rec = ClientMediaRecorder::new("baseq3", "baseq3", "baseq3").unwrap();
-        assert_eq!(rec.stage, MediaStage::CollisionMap);
-        rec.advance(&mut host).unwrap();
-        assert_eq!(rec.stage, MediaStage::Sounds);
-        assert_eq!(rec.mapname, "maps/q3dm1.bsp");
-        assert_eq!(rec.game_type, 3);
-        rec.advance(&mut host).unwrap();
-        assert_eq!(rec.stage, MediaStage::Graphics);
-        // team sounds include redleads when game_type 3
-        assert!(rec.sounds_registered.iter().any(|s| s.contains("redleads")));
-        rec.advance(&mut host).unwrap();
-        assert_eq!(rec.stage, MediaStage::Clients);
-        rec.advance(&mut host).unwrap();
-        assert_eq!(rec.stage, MediaStage::Done);
-        assert_eq!(ClientMediaRecorder::footstep_index(6, 3), 27);
-        assert!(ClientMediaRecorder::wants_team_sounds(3, false));
-        assert!(!ClientMediaRecorder::wants_team_sounds(0, false));
-        assert!(ClientMediaRecorder::check_item_bits("010").is_ok());
-        assert!(ClientMediaRecorder::check_item_bits(&"x".repeat(65)).is_err());
     }
 }

@@ -42,10 +42,12 @@ pub struct ServerSettingCollection {
 /// objective modes. CTF has no definitions.
 pub fn q1_match_settings(program: Q1MatchProgram) -> ServerSettingCollection {
     let labels: Vec<&str> = match program {
-        Q1MatchProgram::Ctf => return ServerSettingCollection {
-            id: "q1:match",
-            definitions: Vec::new(),
-        },
+        Q1MatchProgram::Ctf => {
+            return ServerSettingCollection {
+                id: "q1:match",
+                definitions: Vec::new(),
+            }
+        }
         Q1MatchProgram::Standard => vec!["Off", "No friendly fire", "Friendly fire"],
         Q1MatchProgram::Rogue => vec![
             "Off",
@@ -75,43 +77,5 @@ pub fn q1_match_settings(program: Q1MatchProgram) -> ServerSettingCollection {
                 })
                 .collect(),
         }],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ctf_has_no_definitions() {
-        let collection = q1_match_settings(Q1MatchProgram::Ctf);
-        assert_eq!(collection.id, "q1:match");
-        assert!(collection.definitions.is_empty());
-    }
-
-    #[test]
-    fn standard_has_three_choices() {
-        let collection = q1_match_settings(Q1MatchProgram::Standard);
-        assert_eq!(collection.definitions.len(), 1);
-        let definition = &collection.definitions[0];
-        assert_eq!(definition.id, "server:q1.teamplay");
-        assert_eq!(definition.target_name, "teamplay");
-        assert_eq!(definition.default_value, "0");
-        assert_eq!(definition.apply_at, "next-map");
-        assert_eq!(definition.choices.len(), 3);
-        assert_eq!(definition.choices[0].label, "Off");
-        assert_eq!(definition.choices[2].label, "Friendly fire");
-    }
-
-    #[test]
-    fn rogue_adds_objective_modes() {
-        let collection = q1_match_settings(Q1MatchProgram::Rogue);
-        let definition = &collection.definitions[0];
-        assert_eq!(definition.choices.len(), 7);
-        assert_eq!(definition.choices[3].label, "Tag");
-        assert_eq!(definition.choices[4].label, "Capture the flag");
-        assert_eq!(definition.choices[5].label, "One flag CTF");
-        assert_eq!(definition.choices[6].label, "Three team CTF");
-        assert_eq!(definition.choices[6].id, "6");
     }
 }

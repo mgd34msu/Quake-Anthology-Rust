@@ -147,7 +147,10 @@ impl SavedGameLoad {
 /// Execution gate for changing worlds (`replaceWorld` in
 /// `application.ts`): a running campaign cinematic and an
 /// in-flight world operation both block the replacement.
-pub fn campaign_world_change_blocker(campaign_movie: bool, world_operation: &str) -> Option<String> {
+pub fn campaign_world_change_blocker(
+    campaign_movie: bool,
+    world_operation: &str,
+) -> Option<String> {
     if campaign_movie {
         return Some("Finish or skip the campaign cinematic before changing worlds".to_string());
     }
@@ -172,7 +175,12 @@ pub struct CampaignSavePending {
 
 impl CampaignSavePending {
     pub fn any(&self) -> bool {
-        self.team_arena || self.map || self.native_travel || self.restart || self.transition || self.save
+        self.team_arena
+            || self.map
+            || self.native_travel
+            || self.restart
+            || self.transition
+            || self.save
     }
 }
 
@@ -530,7 +538,10 @@ pub fn require_cinematic_current(current: bool) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CinematicActivationError {
     Activation(String),
-    Aggregate { errors: Vec<String>, message: String },
+    Aggregate {
+        errors: Vec<String>,
+        message: String,
+    },
 }
 
 impl CinematicActivationError {
@@ -677,7 +688,10 @@ pub fn campaign_travel_error_message(error: &str) -> String {
 /// world failure rethrows the original error; otherwise the
 /// returned message goes to the host and to every local
 /// console, which the caller opens so its focus stays in sync.
-pub fn report_campaign_travel_error(fatal_world_failure: bool, error: &str) -> Result<String, String> {
+pub fn report_campaign_travel_error(
+    fatal_world_failure: bool,
+    error: &str,
+) -> Result<String, String> {
     if fatal_world_failure {
         return Err(error.to_string());
     }

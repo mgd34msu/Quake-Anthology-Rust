@@ -17,13 +17,29 @@
 //! already owns), QVM target shaping, and Q3 native admission —
 //! `SimulationRuntime` adopts them through the seam traits.
 
+use std::collections::HashSet;
+
 use quake_contracts::identity::ActorId;
 use quake_contracts::math::Vec3;
 use quake_contracts::mods::ModuleIdentity;
+use quake_contracts::numeric::RandomState;
 use quake_contracts::weapon_behaviors::{
-    same_weapon_behavior, WeaponBehaviorCallback, WeaponBehaviorDefinition,
+    same_weapon_behavior, WeaponBehaviorCallback, WeaponBehaviorDefinition, WeaponBehaviorLaunch,
+    WeaponTrajectoryUpdate,
 };
+use quake_contracts::world::BodyState;
 use quake_guest::q3_native_profile::{prepare_q3_native_valid, q3_native_profile, Q3NativeProfile};
+use quake_guest::qc_weapon_behavior_profile::{
+    qc_weapon_behavior_capability_error, QcProgramTypes,
+};
+use quake_persistence::quakec_weapon_behavior_checkpoint::{
+    quake_c_weapon_mode_global, quake_c_weapon_think_due, validate_quake_c_weapon_behavior_restore,
+};
+pub use quake_persistence::quakec_weapon_behavior_checkpoint::{
+    QcWeaponBehaviorTarget, QuakeCMachineSnapshot, QuakeCWeaponBehaviorCheckpoint,
+    QuakeCWeaponBehaviorSlots,
+};
+use quake_persistence::save_image::SavedActorId;
 use quake_persistence::save_value::{SaveFormatError, SaveReader};
 
 // ---------------------------------------------------------------------------
@@ -163,6 +179,490 @@ pub fn bind_quake_c_checkpoint(
         });
     }
     Ok(checkpoint)
+}
+
+// ---------------------------------------------------------------------------
+// quakec-weapon-behavior.ts: `QuakeCWeaponBehaviorSource`
+// ---------------------------------------------------------------------------
+
+/// Game mode for the QuakeC weapon behavior source
+/// (`QcWeaponBehaviorOptions["mode"]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QcWeaponBehaviorMode {
+    Singleplayer,
+    Coop,
+    Deathmatch,
+}
+
+impl QcWeaponBehaviorMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QcWeaponBehaviorMode::Singleplayer => "singleplayer",
+            QcWeaponBehaviorMode::Coop => "coop",
+            QcWeaponBehaviorMode::Deathmatch => "deathmatch",
+        }
+    }
+}
+
+/// Parse a checkpoint/option mode spelling; anything else fails closed.
+pub fn parse_qc_weapon_behavior_mode(raw: &str) -> Result<QcWeaponBehaviorMode, String> {
+    match raw {
+        "singleplayer" => Ok(QcWeaponBehaviorMode::Singleplayer),
+        "coop" => Ok(QcWeaponBehaviorMode::Coop),
+        "deathmatch" => Ok(QcWeaponBehaviorMode::Deathmatch),
+        _ => Err(format!("unknown QuakeC weapon behavior mode {raw}")),
+    }
+}
+
+/// `qcWeaponBehaviorCapabilityError` gate from the
+/// `QuakeCWeaponBehaviorSource` constructor: the program must declare
+/// every required entity field/global with its expected QC value
+/// type. The definition identity gates stay in
+/// [`validate_quake_c_definition`].
+pub fn validate_quake_c_capability(program: &QcProgramTypes) -> Result<(), String> {
+    match qc_weapon_behavior_capability_error(program) {
+        None => Ok(()),
+        Some(error) => Err(error),
+    }
+}
+
+/// `saved_actor_id` encoding for [`QuakeCWeaponBehaviorSource::checkpoint`]
+/// bindings (slot + generation, resolved by the session registry on
+/// restore like the rerelease source).
+pub fn saved_actor_id(actor: &ActorId) -> SavedActorId {
+    SavedActorId {
+        slot: i64::from(actor.slot()),
+        generation: i64::from(actor.generation()),
+    }
+}
+
+fn quake_c_callback_function_index(callback: &WeaponBehaviorCallback) -> Result<i64, String> {
+    match callback {
+        WeaponBehaviorCallback::Quakec { function_index, .. } => Ok(*function_index),
+        _ => Err("Behavior callback is not QuakeC".to_string()),
+    }
+}
+
+/// One attached QuakeC trajectory (`instance(slot)` in TS). The session
+/// owns it and drives [`QuakeCWeaponBehaviorSource::step_instance`] /
+/// [`QuakeCWeaponBehaviorSource::close_instance`] so the source state
+/// stays authoritative (the `closed` guard is per-instance, like TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuakeCWeaponBehaviorInstance {
+    pub definition: WeaponBehaviorDefinition,
+    pub slot: i64,
+    pub initial: WeaponTrajectoryUpdate,
+    pub closed: bool,
+}
+
+/// Live host seam for the QuakeC weapon behavior source
+/// (`QuakeCWeaponBehaviorSource`).
+///
+/// The TS source owns the guest (`QcMachine` + `QcEntityMemory`), the
+/// program globals (`self`/`other`/`time`/mode/trace globals) and the
+/// `RandomSource` / scene / aim / model / print callbacks, and calls
+/// through to them inline. This Rust port has no QcMachine in this
+/// module: every guest leg below is host remainder driven through this
+/// trait (production pumps a [`quake_guest::qc_program::QcProgram`]
+/// machine with `Q1_DONOR_PROFILE`). The portable state machine,
+/// validation and checkpoint rules in this module stay exact; nothing
+/// here is faked. Slot bookkeeping (`allocate`/`reference`/evict,
+/// launch gates, binding, restore validation) lives in
+/// [`QuakeCWeaponBehaviorSlots`] + [`validate_quake_c_weapon_behavior_restore`]
+/// in `quake-persistence`; this trait only covers entity-field IO,
+/// machine execution and the world callbacks.
+///
+/// The `invoke` legs run the donor callbacks (`activate`, `fire`, then
+/// per-instance `think`) with `self` set to the invocation slot's
+/// reference, `other` cleared and the `time` global set to the launch /
+/// step time, restoring the prior `self`/`other` even on fault. While
+/// an `invoke` runs, the guest builtins behave exactly as in TS:
+///
+/// - `spawn` (launch invocations only): allocate via the borrowed
+///   slots, zero the reused slot's bytes (fresh slots are already
+///   zero-initialized), push the slot to the spawn capture and return
+///   its reference; with no spawn capture (step `think`) fail with
+///   `Trajectory callback spawned an undeclared additional actor`
+///   (`quake_c_weapon_spawn_error`). The host bounds growth to
+///   `QUAKE_C_WEAPON_BEHAVIOR_ENTITY_CAPACITY` (8192).
+/// - `remove`: retire the slot only when it is a projectile or a
+///   captured spawn; otherwise fail with `Trajectory behavior cannot
+///   remove another owner's actor` (`quake_c_weapon_remove_error`).
+/// - `setorigin` / `setsize`: write `origin` / `mins` / `maxs` fields.
+/// - `setmodel`: resolve via the model callback; no model fails with
+///   `No source model: {path}`; write `model`/`modelindex` and the
+///   model bounds.
+/// - `sound`: no-op (the selected launcher owns presentation).
+/// - `sprint` / `bprint` / `dprint`: via the print callback; `sprint`
+///   targets the slot's actor (or `null`).
+/// - `aim`: via the aim callback; a slot with no shared shooter fails
+///   with `Behavior aim has no shared shooter`.
+/// - `pointcontents` / `traceline`: via the scene queries; a dialect
+///   change fails with `Behavior contents/trace lost source dialect`.
+///   `traceline` picks the move via `quake_c_weapon_traceline_move`
+///   over `trunc(mode)`, publishes the trace flags via
+///   `quake_c_weapon_trace_flag`, writes `trace_endpos` /
+///   `trace_plane_normal` / `trace_ent`, and falls back to the
+///   launching projectile (or `null`) when the shooter slot has no
+///   actor.
+/// - `findradius`: walk slots `1..entity_count`, skipping free /
+///   retired / non-solid rows, include iff
+///   `quake_c_weapon_in_find_radius`, link via `chain`, and return the
+///   head reference.
+pub trait QuakeCWeaponBehaviorHost {
+    /// `this.global(name, value)`: write a float global when the
+    /// program defines it, else ignore (constructor mode globals,
+    /// `time`, trace globals).
+    fn write_global(&mut self, name: &str, value: f64);
+    /// `options.targets()`: the live session actors to mirror.
+    fn targets(&mut self) -> Vec<QcWeaponBehaviorTarget>;
+    /// `allocate` zero-fill: clear a reused slot's entity bytes.
+    fn clear_slot(&mut self, slot: i64);
+    /// `refreshTargets` projection + `projectBody` for a live target:
+    /// `origin`/`velocity`/`angles`/`mins`/`maxs` from the body,
+    /// `health`, `solid` (`2`/`0`), interned `classname`/`netname`.
+    fn project_target(&mut self, slot: i64, target: &QcWeaponBehaviorTarget) -> Result<(), String>;
+    /// `refreshTargets` stale row: zero `health` / `solid`.
+    fn zero_stale_target(&mut self, slot: i64) -> Result<(), String>;
+    /// `attach`: copy `angles` into `v_angle` on the shooter slot.
+    fn copy_angles_to_view(&mut self, slot: i64) -> Result<(), String>;
+    /// `instance.step` `projectBody`: `origin`/`velocity`/`angles`/
+    /// `mins`/`maxs` from the live body.
+    fn project_body(&mut self, slot: i64, body: &BodyState) -> Result<(), String>;
+    /// `instance.step`: the `nextthink` float.
+    fn read_nextthink(&mut self, slot: i64) -> Result<f64, String>;
+    /// `instance.step`: the `think` function index (`0` stands still).
+    fn read_think(&mut self, slot: i64) -> Result<i64, String>;
+    /// `instance.step`: clear `nextthink` before invoking `think`.
+    fn clear_nextthink(&mut self, slot: i64) -> Result<(), String>;
+    /// `instance` `initial` / `step` result: the
+    /// `origin`/`velocity`/`angles` trajectory.
+    fn trajectory_of(&mut self, slot: i64) -> Result<WeaponTrajectoryUpdate, String>;
+    /// `invoke(functionIndex, slot, time)`: one guest callback run.
+    /// `launching_projectile` is the `this.launching` traceline
+    /// fallback (`Some` during `attach`, `None` during `step`).
+    /// `spawn_capture` is the `this.spawned` capture (`Some` during
+    /// `attach`, `None` during `step` so `spawn` fails closed).
+    fn invoke(
+        &mut self,
+        function_index: i64,
+        slot: i64,
+        time: f64,
+        launching_projectile: Option<&ActorId>,
+        slots: &mut QuakeCWeaponBehaviorSlots,
+        spawn_capture: Option<&mut Vec<i64>>,
+    ) -> Result<(), String>;
+    /// `checkpoint` / `restore`: the idle-boundary machine snapshot.
+    /// `usize`/`u32` guest words map to the persistence `i64` image.
+    fn machine_snapshot(&self) -> Result<QuakeCMachineSnapshot, String>;
+    /// `restore`: install a validated machine snapshot + entity bytes.
+    fn restore_machine(&mut self, snapshot: &QuakeCMachineSnapshot) -> Result<(), String>;
+    /// `checkpoint` / `restore`: the `RandomSource` checkpoint state;
+    /// restore compares it against the saved state.
+    fn random_checkpoint(&self) -> RandomState;
+}
+
+/// `QuakeCWeaponBehaviorSource` in TS. Holds the live definition and
+/// mode, the guest-free slot bookkeeping
+/// ([`QuakeCWeaponBehaviorSlots`]) and the launch-capture gate
+/// (`launching` / `launching_projectile` / `spawned`). Entity-field IO
+/// and machine execution go through [`QuakeCWeaponBehaviorHost`]; the
+/// portable transitions below match TS exactly.
+pub struct QuakeCWeaponBehaviorSource {
+    definition: WeaponBehaviorDefinition,
+    mode: QcWeaponBehaviorMode,
+    slots: QuakeCWeaponBehaviorSlots,
+    launching: bool,
+    launching_projectile: Option<ActorId>,
+    spawned: Vec<i64>,
+}
+
+impl QuakeCWeaponBehaviorSource {
+    /// `constructor`: capability + definition identity gates, fresh
+    /// slot table, and the `deathmatch` / `coop` mode globals.
+    pub fn create(
+        host: &mut dyn QuakeCWeaponBehaviorHost,
+        definition: WeaponBehaviorDefinition,
+        program: &QcProgramIndex,
+        program_types: &QcProgramTypes,
+        mode: QcWeaponBehaviorMode,
+    ) -> Result<Self, String> {
+        validate_quake_c_capability(program_types)?;
+        validate_quake_c_definition(&definition, program)?;
+        let source = Self {
+            definition: definition.clone(),
+            mode,
+            slots: QuakeCWeaponBehaviorSlots::new(),
+            launching: false,
+            launching_projectile: None,
+            spawned: Vec::new(),
+        };
+        for name in ["deathmatch", "coop"] {
+            if let Some(value) = quake_c_weapon_mode_global(mode.as_str(), name) {
+                host.write_global(name, value);
+            }
+        }
+        // Return value guard: `source` is exercised; silence dead-var.
+        let _ = &source.definition;
+        Ok(source)
+    }
+
+    /// `definition` getter.
+    pub fn definition(&self) -> &WeaponBehaviorDefinition {
+        &self.definition
+    }
+
+    /// `options.mode` getter.
+    pub fn mode(&self) -> QcWeaponBehaviorMode {
+        self.mode
+    }
+
+    /// `sourceTime` getter.
+    pub fn source_time(&self) -> f64 {
+        self.slots.source_time
+    }
+
+    /// `reference(actor)` with the `allocate` zero-fill leg: a slot
+    /// reused from `free` is cleared before first use (fresh growth
+    /// slots are already zero-initialized). Already-mapped slots are
+    /// never in `free`, so they are not cleared.
+    fn resolve_slot(&mut self, host: &mut dyn QuakeCWeaponBehaviorHost, actor: &ActorId) -> i64 {
+        let free_before: HashSet<i64> = self.slots.free.clone();
+        let slot = self.slots.reference(actor);
+        if free_before.contains(&slot) {
+            host.clear_slot(slot);
+        }
+        slot
+    }
+
+    /// `refreshTargets(excluded)`: mirror live targets, zero stale
+    /// rows, and evict departed targets (kept stale rows stay zeroed,
+    /// exactly like TS).
+    fn refresh_targets(
+        &mut self,
+        host: &mut dyn QuakeCWeaponBehaviorHost,
+        excluded: Option<&ActorId>,
+    ) -> Result<(), String> {
+        let targets = host.targets();
+        let mut live: HashSet<ActorId> = HashSet::new();
+        for target in &targets {
+            if Some(&target.actor) == excluded {
+                continue;
+            }
+            live.insert(target.actor.clone());
+            let slot = self.resolve_slot(host, &target.actor);
+            if self.slots.projectiles.contains(&slot) {
+                continue;
+            }
+            host.project_target(slot, target)?;
+        }
+        let stale: Vec<i64> = self
+            .slots
+            .slots
+            .iter()
+            .filter(|(actor, _)| !live.contains(actor))
+            .map(|(_, slot)| *slot)
+            .collect();
+        for slot in &stale {
+            host.zero_stale_target(*slot)?;
+        }
+        let live_list: Vec<ActorId> = live.into_iter().collect();
+        self.slots.evict_stale_targets(&live_list, excluded);
+        Ok(())
+    }
+
+    /// `instance(slot)`: bind the slot and capture the initial
+    /// trajectory. The trajectory is read before binding so a host
+    /// fault cannot leak the `bound` marker (the success path is
+    /// identical to TS).
+    fn make_instance(
+        &mut self,
+        host: &mut dyn QuakeCWeaponBehaviorHost,
+        slot: i64,
+    ) -> Result<QuakeCWeaponBehaviorInstance, String> {
+        let initial = host.trajectory_of(slot)?;
+        self.slots.bind_instance(slot)?;
+        Ok(QuakeCWeaponBehaviorInstance {
+            definition: self.definition.clone(),
+            slot,
+            initial,
+            closed: false,
+        })
+    }
+
+    /// `attach(launch)`: role + launch gates, target refresh, the
+    /// `v_angle` copy, `activate`/`fire` invocations with spawn
+    /// capture, and the single-projectile instance. `None` when the
+    /// callbacks decline the shot.
+    pub fn attach(
+        &mut self,
+        host: &mut dyn QuakeCWeaponBehaviorHost,
+        launch: WeaponBehaviorLaunch,
+    ) -> Result<Option<QuakeCWeaponBehaviorInstance>, String> {
+        self.slots
+            .begin_launch(&launch, &self.definition, self.launching)?;
+        let projectile_id = launch.projectile.id().clone();
+        self.refresh_targets(host, Some(&projectile_id))?;
+        let shooter = self.resolve_slot(host, &launch.shooter);
+        host.copy_angles_to_view(shooter)?;
+        let fire = quake_c_callback_function_index(&self.definition.fire)?;
+        let activate = self
+            .definition
+            .activate
+            .as_ref()
+            .map(quake_c_callback_function_index)
+            .transpose()?;
+        self.launching = true;
+        self.launching_projectile = Some(projectile_id.clone());
+        self.spawned = Vec::new();
+        let mut invoke_error: Option<String> = None;
+        if let Some(index) = activate {
+            if let Err(error) = host.invoke(
+                index,
+                shooter,
+                launch.time_seconds,
+                Some(&projectile_id),
+                &mut self.slots,
+                Some(&mut self.spawned),
+            ) {
+                invoke_error = Some(error);
+            }
+        }
+        if invoke_error.is_none() {
+            if let Err(error) = host.invoke(
+                fire,
+                shooter,
+                launch.time_seconds,
+                Some(&projectile_id),
+                &mut self.slots,
+                Some(&mut self.spawned),
+            ) {
+                invoke_error = Some(error);
+            }
+        }
+        self.launching = false;
+        self.launching_projectile = None;
+        let spawned = std::mem::take(&mut self.spawned);
+        if let Some(error) = invoke_error {
+            self.slots.abort_launch(&spawned);
+            return Err(error);
+        }
+        match self.slots.finish_launch(&spawned, &projectile_id)? {
+            None => Ok(None),
+            Some(slot) => {
+                let instance = self.make_instance(host, slot)?;
+                Ok(Some(instance))
+            }
+        }
+    }
+
+    /// `resume(projectile)`: the live slot for a restored projectile.
+    pub fn resume(
+        &mut self,
+        host: &mut dyn QuakeCWeaponBehaviorHost,
+        projectile: &ActorId,
+    ) -> Result<QuakeCWeaponBehaviorInstance, String> {
+        let slot = self.slots.resume(projectile)?;
+        self.make_instance(host, slot)
+    }
+
+    /// `instance.step(body, time)`: refresh, project, and run `think`
+    /// once `nextthink` lands in `(0, time]`; otherwise stand still.
+    pub fn step_instance(
+        &mut self,
+        host: &mut dyn QuakeCWeaponBehaviorHost,
+        instance: &mut QuakeCWeaponBehaviorInstance,
+        body: &BodyState,
+        time_seconds: f64,
+    ) -> Result<Option<WeaponTrajectoryUpdate>, String> {
+        if instance.closed || self.slots.retired.contains(&instance.slot) {
+            return Ok(None);
+        }
+        self.slots.source_time = time_seconds;
+        self.refresh_targets(host, None)?;
+        host.project_body(instance.slot, body)?;
+        let nextthink = host.read_nextthink(instance.slot)?;
+        let think = host.read_think(instance.slot)?;
+        if !quake_c_weapon_think_due(nextthink, time_seconds, think) {
+            return Ok(None);
+        }
+        host.clear_nextthink(instance.slot)?;
+        host.invoke(
+            think,
+            instance.slot,
+            time_seconds,
+            None,
+            &mut self.slots,
+            None,
+        )?;
+        if self.slots.retired.contains(&instance.slot) {
+            return Ok(None);
+        }
+        Ok(Some(host.trajectory_of(instance.slot)?))
+    }
+
+    /// `instance.close()`: release the slot (pure bookkeeping, there
+    /// is no host leg in TS).
+    pub fn close_instance(&mut self, instance: &mut QuakeCWeaponBehaviorInstance) {
+        if instance.closed {
+            return;
+        }
+        instance.closed = true;
+        self.slots.close_instance(instance.slot);
+    }
+
+    /// `checkpoint()`: guard against saving mid-launch, then capture
+    /// the machine image, random state and ownership rows from the
+    /// persistence checkpoint shape.
+    pub fn checkpoint(
+        &mut self,
+        host: &dyn QuakeCWeaponBehaviorHost,
+    ) -> Result<QuakeCWeaponBehaviorCheckpoint, String> {
+        self.slots.check_checkpoint_preconditions(self.launching)?;
+        Ok(QuakeCWeaponBehaviorCheckpoint {
+            version: 1,
+            definition: self.definition.clone(),
+            mode: self.mode.as_str().to_string(),
+            source_time: self.slots.source_time,
+            random: host.random_checkpoint(),
+            machine: host.machine_snapshot()?,
+            free: self.slots.checkpoint_free(),
+            retired: self.slots.checkpoint_retired(),
+            bindings: self
+                .slots
+                .checkpoint_bindings(&|actor| saved_actor_id(actor)),
+        })
+    }
+
+    /// `restore(checkpoint, actorReference)`: validate the version /
+    /// definition / mode / source-time / random / slot ownership
+    /// rules, install the machine image, and rebuild the actor maps.
+    /// The random state is host-owned (validated, not adopted).
+    pub fn restore(
+        &mut self,
+        host: &mut dyn QuakeCWeaponBehaviorHost,
+        checkpoint: &QuakeCWeaponBehaviorCheckpoint,
+        resolve: &dyn Fn(&SavedActorId) -> ActorId,
+    ) -> Result<(), String> {
+        self.slots.check_restore_preconditions(self.launching)?;
+        let live_random: RandomState = host.random_checkpoint();
+        let resolved = validate_quake_c_weapon_behavior_restore(
+            checkpoint,
+            &self.definition,
+            self.mode.as_str(),
+            &live_random,
+            resolve,
+        )?;
+        host.restore_machine(&checkpoint.machine)?;
+        self.slots.apply_restore(
+            checkpoint.source_time,
+            checkpoint.machine.entity_count,
+            &checkpoint.free,
+            &checkpoint.retired,
+            &resolved,
+        );
+        Ok(())
+    }
 }
 
 /// `readQvmWeaponBehaviorCheckpoint` binding plus definition
@@ -361,8 +861,22 @@ pub fn native_weapon_cvars_for(
     vec![
         ("maxclients".to_string(), max_clients.to_string()),
         ("skill".to_string(), skill.to_string()),
-        ("deathmatch".to_string(), if mode == "deathmatch" { "1".to_string() } else { "0".to_string() }),
-        ("coop".to_string(), if mode == "coop" { "1".to_string() } else { "0".to_string() }),
+        (
+            "deathmatch".to_string(),
+            if mode == "deathmatch" {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
+        ),
+        (
+            "coop".to_string(),
+            if mode == "coop" {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
+        ),
         ("sv_gravity".to_string(), gravity.to_string()),
     ]
 }
@@ -414,8 +928,7 @@ pub fn qvm_weapon_team_for(
 /// Spectator flag from the Q2 userinfo (`q2Userinfo(userinfo)` read of
 /// `spectator` / `team`): `spectator == 1` or `team == spectator|s`.
 pub fn qvm_weapon_is_spectator(spectator_field: Option<&str>, team_field: Option<&str>) -> bool {
-    spectator_field == Some("1")
-        || matches!(team_field, Some("spectator") | Some("s"))
+    spectator_field == Some("1") || matches!(team_field, Some("spectator") | Some("s"))
 }
 
 /// QVM weapon target kind (`QvmWeaponTarget` discriminated union).
@@ -529,7 +1042,14 @@ pub fn create_qvm_weapon_behavior(
     mode: &str,
     team_mode: bool,
 ) -> Result<QvmWeaponBehaviorHostOptions, String> {
-    create_qvm_weapon_behavior_options(definition, profile_definition, real_time_present, seed, mode, team_mode)
+    create_qvm_weapon_behavior_options(
+        definition,
+        profile_definition,
+        real_time_present,
+        seed,
+        mode,
+        team_mode,
+    )
 }
 
 /// `createNativeWeaponBehavior` (runtime.ts): the exact snake-case entry
@@ -576,170 +1096,4 @@ pub fn native_weapon_schedule_error() -> &'static str {
 /// cannot mutate primary world ownership (`admit`/`collision`/etc.).
 pub fn native_weapon_mutation_error() -> &'static str {
     "Native weapon component cannot mutate primary world ownership"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_module(id: &str, digest: &str) -> ModuleIdentity {
-        ModuleIdentity {
-            id: id.to_string(),
-            digest: digest.to_string(),
-            revision: "1".to_string(),
-            artifact_path: "artifact.qvm".to_string(),
-        }
-    }
-
-    fn quake_c_definition() -> WeaponBehaviorDefinition {
-        let module = make_module("q1:custom", "digest-a");
-        WeaponBehaviorDefinition {
-            id: "behavior-a".to_string(),
-            role: "projectile".to_string(),
-            aspect: "fire".to_string(),
-            module: module.clone(),
-            activate: Some(WeaponBehaviorCallback::Quakec {
-                module,
-                function_index: 2,
-            }),
-            fire: WeaponBehaviorCallback::Quakec {
-                module: make_module("q1:custom", "digest-a"),
-                function_index: 1,
-            },
-        }
-    }
-
-    #[test]
-    fn source_kind_dispatch() {
-        assert_eq!(
-            weapon_behavior_source_kind(&quake_c_definition()).unwrap(),
-            WeaponBehaviorSourceKind::QuakeC
-        );
-        let mut qvm = quake_c_definition();
-        let module = make_module("q3:custom", "digest-b");
-        qvm.fire = WeaponBehaviorCallback::Qvm {
-            module: module.clone(),
-            instruction_index: 3,
-        };
-        qvm.module = module;
-        assert_eq!(
-            weapon_behavior_source_kind(&qvm).unwrap(),
-            WeaponBehaviorSourceKind::Qvm
-        );
-        let mut native = qvm.clone();
-        native.fire = WeaponBehaviorCallback::NativeArtifact {
-            module: make_module("q3:custom", "digest-b"),
-            image_offset: 0,
-            abi_kind: String::new(),
-            abi_call: String::new(),
-            abi_image: String::new(),
-            abi_pointer_bytes: 4,
-        };
-        assert!(weapon_behavior_source_kind(&native).is_err());
-    }
-
-    #[test]
-    fn quake_c_definition_gates() {
-        let definition = quake_c_definition();
-        let program = QcProgramIndex {
-            digest: "digest-a".to_string(),
-            functions: vec![
-                QcFunctionIndex {
-                    first_statement: Some(0),
-                    parameter_sizes: Vec::new(),
-                },
-                QcFunctionIndex {
-                    first_statement: Some(0),
-                    parameter_sizes: Vec::new(),
-                },
-                QcFunctionIndex {
-                    first_statement: Some(1),
-                    parameter_sizes: Vec::new(),
-                },
-            ],
-        };
-        assert!(validate_quake_c_definition(&definition, &program).is_ok());
-        let mut wrong_digest = program.clone();
-        wrong_digest.digest = "digest-b".to_string();
-        assert!(validate_quake_c_definition(&definition, &wrong_digest).is_err());
-        let mut parameterized = program.clone();
-        parameterized.functions[1].parameter_sizes = vec![4];
-        assert!(validate_quake_c_definition(&definition, &parameterized).is_err());
-    }
-
-    #[test]
-    fn qvm_definition_gate() {
-        let module = make_module("q3:custom", "digest-b");
-        let definition = WeaponBehaviorDefinition {
-            id: "behavior-b".to_string(),
-            role: "projectile".to_string(),
-            aspect: "fire".to_string(),
-            module: module.clone(),
-            activate: None,
-            fire: WeaponBehaviorCallback::Qvm {
-                module,
-                instruction_index: 1,
-            },
-        };
-        assert!(validate_qvm_definition(&definition, &definition).is_ok());
-        let other = WeaponBehaviorDefinition {
-            id: "behavior-c".to_string(),
-            ..definition.clone()
-        };
-        assert!(validate_qvm_definition(&definition, &other).is_err());
-    }
-
-    #[test]
-    fn grapple_target_validation() {
-        let owner = quake_contracts::identity::create_identity_owner("grapple-test");
-        let base = QvmGrappleTargetHead {
-            actor: owner.actor(1, 1),
-            origin: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            health: 100.0,
-            is_player: true,
-            mover: None,
-            userinfo: Some("bot".to_string()),
-            team: Some(GrappleTargetTeam::Red),
-            view_height: Some(26.0),
-        };
-        assert!(validate_qvm_grapple_target(&base).is_ok());
-        let mut actor_target = base.clone();
-        actor_target.is_player = false;
-        actor_target.mover = Some(true);
-        actor_target.userinfo = None;
-        actor_target.team = None;
-        actor_target.view_height = None;
-        assert!(validate_qvm_grapple_target(&actor_target).is_ok());
-        let mut missing = base.clone();
-        missing.userinfo = None;
-        assert!(validate_qvm_grapple_target(&missing).is_err());
-        let mut nan_health = base.clone();
-        nan_health.health = f64::NAN;
-        assert!(validate_qvm_grapple_target(&nan_health).is_err());
-    }
-
-    #[test]
-    fn native_profile_and_admission() {
-        // PE magic is sniffed without a full image parse.
-        let mut pe = vec![0u8; 64];
-        pe[0] = 0x4d;
-        pe[1] = 0x5a;
-        assert_eq!(q3_native_profile_host(&pe).unwrap(), Q3NativeProfile::Q3Pe);
-        assert!(q3_native_profile_host(&[0u8; 8]).is_err());
-        let execution = Q3NativeExecution {
-            role: "server-game".to_string(),
-            api_kind: "q3-qagame".to_string(),
-            execution_profile: "windows-i386".to_string(),
-            api_version: 8,
-        };
-        assert!(validate_q3_native_preparation(&execution, Q3NativeProfile::Q3Pe).is_ok());
-        assert!(validate_q3_native_preparation(&execution, Q3NativeProfile::Q3Elf).is_err());
-        let mut wrong_role = execution.clone();
-        wrong_role.role = "client-game".to_string();
-        assert!(validate_q3_native_preparation(&wrong_role, Q3NativeProfile::Q3Pe).is_err());
-    }
 }

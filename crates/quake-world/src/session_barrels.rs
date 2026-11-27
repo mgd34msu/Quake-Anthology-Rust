@@ -19,8 +19,8 @@ pub mod session {
     pub use crate::clocks::SourceClock;
     pub use crate::resources::{ResourceScope, SessionResource};
     pub use crate::session::{
-        event_targets_seat, EngineSession, SessionClient, SessionConnection, SessionSeat,
-        SessionMode, WorldLifetime,
+        event_targets_seat, EngineSession, SessionClient, SessionConnection, SessionMode,
+        SessionSeat, WorldLifetime,
     };
 }
 
@@ -31,12 +31,12 @@ pub mod actors {
     use quake_contracts::math::Bounds;
     use quake_contracts::session::SavedActorId;
 
-    use crate::body::{BodyState, LinkedBody};
     use crate::actor_callbacks::ActorCallbackKind;
+    use crate::body::{BodyState, LinkedBody};
 
     pub use crate::actor_callbacks::ActorCallbackTable;
     pub use crate::body::{
-        copy_bounds, copy_body, copy_vector, translated_body_bounds, BodyStateBinding,
+        copy_body, copy_bounds, copy_vector, translated_body_bounds, BodyStateBinding,
     };
     pub use crate::registry::SessionActorRegistry;
     pub use crate::source_slots::{
@@ -96,14 +96,13 @@ pub mod gameplay {
 
     use crate::damage_modifier::DamageRequest;
     use crate::gameplay::{
-        ArmorDamageFlags, ArmorResult, ArmorState, AttackDamageFlags, CombatState,
-        InventoryEntry, PolicyDecision, Q1CombatContext, Q2CombatContext, Q3CombatContext,
-        VictimArmorContext,
+        ArmorState, AttackDamageFlags, CombatState, InventoryEntry, PolicyDecision,
     };
 
     pub use crate::gameplay::{
         absorb_native_armor, attack_damage_flags, copy_armor, copy_combat, native_victim_armor,
-        Q1DamageSourceEffects, Q2DamageSourceEffects, SharedInventoryTable,
+        ArmorDamageFlags, ArmorResult, Q1CombatContext, Q1DamageSourceEffects, Q2CombatContext,
+        Q2DamageSourceEffects, Q3CombatContext, SharedInventoryTable, VictimArmorContext,
     };
     pub use crate::gameplay_authority::{
         CombatStateBinding, CombatTraits, GameplayAuthority, GameplayHooks, PowerArmorCellBinding,
@@ -131,9 +130,8 @@ pub mod gameplay {
     /// under Q3 combat without replacing its protection stages.
     pub struct Q1CombatPolicyOptions {
         pub id: ProviderId,
-        pub context: Box<
-            dyn Fn(&DamageRequest, &CombatState, Option<&CombatState>) -> Q1CombatContext,
-        >,
+        pub context:
+            Box<dyn Fn(&DamageRequest, &CombatState, Option<&CombatState>) -> Q1CombatContext>,
         pub armor: VictimArmorPolicy,
         pub source_effects: Option<Box<dyn Q1DamageSourceEffects>>,
     }
@@ -141,9 +139,8 @@ pub mod gameplay {
     /// `Q2CombatPolicyOptions` in `src/world/gameplay/policies.ts`.
     pub struct Q2CombatPolicyOptions {
         pub id: ProviderId,
-        pub context: Box<
-            dyn Fn(&DamageRequest, &CombatState, Option<&CombatState>) -> Q2CombatContext,
-        >,
+        pub context:
+            Box<dyn Fn(&DamageRequest, &CombatState, Option<&CombatState>) -> Q2CombatContext>,
         pub armor: VictimArmorPolicy,
         pub source_effects: Option<Box<dyn Q2DamageSourceEffects>>,
     }
@@ -153,9 +150,8 @@ pub mod gameplay {
     /// Q3 has no source-effect hook).
     pub struct Q3CombatPolicyOptions {
         pub id: ProviderId,
-        pub context: Box<
-            dyn Fn(&DamageRequest, &CombatState, Option<&CombatState>) -> Q3CombatContext,
-        >,
+        pub context:
+            Box<dyn Fn(&DamageRequest, &CombatState, Option<&CombatState>) -> Q3CombatContext>,
         pub armor: VictimArmorPolicy,
     }
 
@@ -180,7 +176,10 @@ pub mod gameplay {
             (self.options.context)(request, target, attacker)
         }
 
-        /// `createQ1CombatPolicy.prepare` base form.
+        /// `createQ1CombatPolicy.prepare` amount form: threads the
+        /// `beforeQuad`/`afterQuad` rewrites in `gameplay::decide_q1_with_effects`
+        /// order; `Err` (cancel) falls back to the pre-hook amount to match
+        /// that sibling. Use [`Q1CombatPolicy::prepare`] for cancellation.
         pub fn prepare_amount(
             &self,
             request: &DamageRequest,
@@ -189,14 +188,70 @@ pub mod gameplay {
             amount: f32,
             damage_powerup_owner: Option<&str>,
         ) -> f32 {
-            crate::gameplay::prepare_q1_amount(
-                amount,
-                &self.context(request, target, attacker),
-                damage_powerup_owner,
-            )
+            let context = self.context(request, target, attacker);
+            if let Some(effects) = &self.options.source_effects {
+                let pre = effects
+                    .before_quad(amount)
+                    .and_then(|result| result.ok())
+                    .unwrap_or(amount);
+                // TS recomputes the context for the quad check when
+                // `beforeQuad` is present; the Rust hook trait cannot
+                // distinguish presence, so recompute whenever effects exist.
+                let quad_context = self.context(request, target, attacker);
+                let scaled =
+                    crate::gameplay::prepare_q1_amount(pre, &quad_context, damage_powerup_owner);
+                effects
+                    .after_quad(scaled)
+                    .and_then(|result| result.ok())
+                    .unwrap_or(scaled)
+            } else {
+                crate::gameplay::prepare_q1_amount(amount, &context, damage_powerup_owner)
+            }
         }
 
-        /// `createQ1CombatPolicy.decide` base form.
+        /// `createQ1CombatPolicy.prepare` full form (TS `DamagePreparation`):
+        /// `canTakeDamage` or either hook `Err` cancels; otherwise the
+        /// rewritten quad-scaled amount continues. Reuses
+        /// [`crate::pipeline::Preparation`] for the return shape.
+        pub fn prepare(
+            &self,
+            request: &DamageRequest,
+            target: &CombatState,
+            attacker: Option<&CombatState>,
+            amount: f32,
+            damage_powerup_owner: Option<&str>,
+        ) -> crate::pipeline::Preparation {
+            if !target.can_take_damage {
+                return crate::pipeline::Preparation::Cancel;
+            }
+            if let Some(effects) = &self.options.source_effects {
+                let pre = match effects.before_quad(amount) {
+                    Some(Ok(value)) => value,
+                    Some(Err(_)) => return crate::pipeline::Preparation::Cancel,
+                    None => amount,
+                };
+                let quad_context = self.context(request, target, attacker);
+                let scaled =
+                    crate::gameplay::prepare_q1_amount(pre, &quad_context, damage_powerup_owner);
+                let after = match effects.after_quad(scaled) {
+                    Some(Ok(value)) => value,
+                    Some(Err(_)) => return crate::pipeline::Preparation::Cancel,
+                    None => scaled,
+                };
+                crate::pipeline::Preparation::Continue(after)
+            } else {
+                let context = self.context(request, target, attacker);
+                crate::pipeline::Preparation::Continue(crate::gameplay::prepare_q1_amount(
+                    amount,
+                    &context,
+                    damage_powerup_owner,
+                ))
+            }
+        }
+
+        /// `createQ1CombatPolicy.decide`: dispatches to the with-effects
+        /// form `gameplay::decide_q1_with_effects` when `source_effects`
+        /// is installed, otherwise to the base `gameplay::decide_q1`.
         pub fn decide(
             &self,
             request: &DamageRequest,
@@ -209,17 +264,33 @@ pub mod gameplay {
             victim: &VictimArmorContext,
             damage_powerup_owner: Option<&str>,
         ) -> PolicyDecision {
-            crate::gameplay::decide_q1(
-                target,
-                attacker,
-                target_id,
-                attacker_id,
-                amount,
-                flags,
-                &self.context(request, target, attacker),
-                victim,
-                damage_powerup_owner,
-            )
+            let context = self.context(request, target, attacker);
+            if let Some(effects) = &self.options.source_effects {
+                crate::gameplay::decide_q1_with_effects(
+                    target,
+                    attacker,
+                    target_id,
+                    attacker_id,
+                    amount,
+                    flags,
+                    &context,
+                    victim,
+                    damage_powerup_owner,
+                    &**effects,
+                )
+            } else {
+                crate::gameplay::decide_q1(
+                    target,
+                    attacker,
+                    target_id,
+                    attacker_id,
+                    amount,
+                    flags,
+                    &context,
+                    victim,
+                    damage_powerup_owner,
+                )
+            }
         }
     }
 
@@ -246,7 +317,10 @@ pub mod gameplay {
             (self.options.context)(request, target, attacker)
         }
 
-        /// `createQ2CombatPolicy.decide` base form.
+        /// `createQ2CombatPolicy.decide`: dispatches to the with-effects
+        /// form `gameplay::decide_q2_with_effects` when `source_effects`
+        /// is installed, otherwise to the base `gameplay::decide_q2`.
+        /// (`afterHealth` runs inside that with-effects form.)
         pub fn decide(
             &self,
             request: &DamageRequest,
@@ -261,19 +335,37 @@ pub mod gameplay {
             flags: &AttackDamageFlags,
             victim: &VictimArmorContext,
         ) -> PolicyDecision {
-            crate::gameplay::decide_q2(
-                target,
-                attacker,
-                target_id,
-                attacker_id,
-                amount,
-                knockback,
-                direction,
-                delivery,
-                flags,
-                &self.context(request, target, attacker),
-                victim,
-            )
+            let context = self.context(request, target, attacker);
+            if let Some(effects) = &self.options.source_effects {
+                crate::gameplay::decide_q2_with_effects(
+                    target,
+                    attacker,
+                    target_id,
+                    attacker_id,
+                    amount,
+                    knockback,
+                    direction,
+                    delivery,
+                    flags,
+                    &context,
+                    victim,
+                    &**effects,
+                )
+            } else {
+                crate::gameplay::decide_q2(
+                    target,
+                    attacker,
+                    target_id,
+                    attacker_id,
+                    amount,
+                    knockback,
+                    direction,
+                    delivery,
+                    flags,
+                    &context,
+                    victim,
+                )
+            }
         }
     }
 

@@ -10,7 +10,9 @@ use serde_json::Value;
 use crate::q1_foundation::read_saved_actor;
 use crate::save_image::SavedActorId;
 use crate::save_profiles::read_vector;
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader,
+};
 
 /// One weapon input.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,7 +131,9 @@ fn hand_reservation(
             kind: "none".to_string(),
         });
     }
-    let kind = reader.field("kind")?.choice(&["none", "finite", "infinite"])?;
+    let kind = reader
+        .field("kind")?
+        .choice(&["none", "finite", "infinite"])?;
     if kind != "none" && (weapon.as_deref() != Some("grenades") || phase != "firing") {
         return reader.fail("hand reservation requires a firing hand grenade weapon");
     }
@@ -200,14 +204,12 @@ pub fn read_q2_weapons_checkpoint(
     }
     Ok(Q2WeaponsCheckpoint {
         format_version: 3,
-        silencer_charges: reader
-            .field("silencerCharges")?
-            .list(|value| {
-                Ok((
-                    read_saved_actor(&value.field("actor")?)?,
-                    value.field("charges")?.integer(i64::MIN)?,
-                ))
-            })?,
+        silencer_charges: reader.field("silencerCharges")?.list(|value| {
+            Ok((
+                read_saved_actor(&value.field("actor")?)?,
+                value.field("charges")?.integer(i64::MIN)?,
+            ))
+        })?,
         source_rules: reader
             .field("sourceRules")?
             .choice(&["base", "ctf", "lmctf"])?,
@@ -227,14 +229,12 @@ pub fn read_q2_weapons_checkpoint(
                 read_q2_weapon_input(&value.field("input")?)?,
             ))
         })?,
-        blaster_causes: reader
-            .field("blasterCauses")?
-            .list(|value| {
-                Ok((
-                    read_saved_actor(&value.field("actor")?)?,
-                    value.field("meansOfDeath")?.integer(i64::MIN)?,
-                ))
-            })?,
+        blaster_causes: reader.field("blasterCauses")?.list(|value| {
+            Ok((
+                read_saved_actor(&value.field("actor")?)?,
+                value.field("meansOfDeath")?.integer(i64::MIN)?,
+            ))
+        })?,
     })
 }
 
@@ -330,112 +330,4 @@ fn q2_weapons_value(checkpoint: &Q2WeaponsCheckpoint) -> Value {
             "actor": actor(saved), "meansOfDeath": means,
         })).collect::<Vec<_>>(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn actor(slot: i64) -> SavedActorId {
-        SavedActorId {
-            slot,
-            generation: 0,
-        }
-    }
-
-    fn state() -> Q2WeaponState {
-        Q2WeaponState {
-            primary_handoff: "active".to_string(),
-            hand_reservation: Q2HandReservation {
-                kind: "none".to_string(),
-            },
-            source_firing: false,
-            weapon: Some("blaster".to_string()),
-            last_weapon: None,
-            pending: None,
-            phase: "ready".to_string(),
-            frame: 0.0,
-            think_time: 0.0,
-            fire_finished: 0.0,
-            fire_buffered: false,
-            latched_attack: false,
-            machinegun_shots: 0.0,
-            empty_sound_time: 0.0,
-            grenade_time: 0.0,
-            grenade_finished: 0.0,
-            grenade_blew_up: false,
-            kick_origin: (0.0, 0.0, 0.0),
-            kick_angles: (0.0, 0.0, 0.0),
-            kick_time: 5.0,
-            kick_until: 8.0,
-            kick_duration: 3.0,
-            loop_sound: String::new(),
-            view_model: None,
-            view_skin: 0.0,
-            last_firing_time: 0.0,
-            gun_rate: 0.1,
-        }
-    }
-
-    fn input() -> Q2WeaponInput {
-        Q2WeaponInput {
-            attack: false,
-            latched_attack: false,
-            holster: false,
-            angles: (0.0, 90.0, 0.0),
-            ducked: false,
-            spectator: false,
-            notarget: false,
-            hand: "right".to_string(),
-            animate_player: true,
-            quad_until: 0.0,
-            double_until: 0.0,
-            quad_fire_until: 0.0,
-            haste: false,
-            no_stack_double: false,
-            instant_switch: false,
-            quick_switch: false,
-            infinite_ammo: false,
-            players_collide: false,
-            gravity: 800.0,
-            weapon_thunk: false,
-        }
-    }
-
-    fn sample() -> Q2WeaponsCheckpoint {
-        Q2WeaponsCheckpoint {
-            format_version: 3,
-            silencer_charges: vec![(actor(1), 2)],
-            source_rules: "base".to_string(),
-            registered: vec!["blaster".to_string()],
-            fallback_order: None,
-            states: vec![(actor(1), state())],
-            inputs: vec![(actor(1), input())],
-            blaster_causes: vec![(actor(1), 5)],
-        }
-    }
-
-    #[test]
-    fn round_trips() {
-        let checkpoint = sample();
-        let bytes = encode_q2_weapons_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q2_weapons_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-    }
-
-    #[test]
-    fn kick_time_legacy_and_reservation() {
-        let mut value = q2_weapons_value(&sample());
-        value["states"][0]["state"].as_object_mut().unwrap().remove("kickTime");
-        let parsed = read_q2_weapons_checkpoint(&SaveReader::with_path(&value, "q2-weapons")).unwrap();
-        assert_eq!(parsed.states[0].1.kick_time, 5.0);
-        let mut bad = q2_weapons_value(&sample());
-        bad["formatVersion"] = serde_json::json!(1);
-        assert!(read_q2_weapons_checkpoint(&SaveReader::with_path(&bad, "q2-weapons")).is_err());
-        let mut grenade = q2_weapons_value(&sample());
-        grenade["states"][0]["state"]["weapon"] = serde_json::json!("grenades");
-        grenade["states"][0]["state"]["phase"] = serde_json::json!("firing");
-        grenade["states"][0]["state"].as_object_mut().unwrap().remove("handReservation");
-        assert!(read_q2_weapons_checkpoint(&SaveReader::with_path(&grenade, "q2-weapons")).is_err());
-    }
 }

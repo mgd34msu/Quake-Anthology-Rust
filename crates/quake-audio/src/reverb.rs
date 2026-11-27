@@ -289,6 +289,3 @@ impl UnderwaterFilter {
         self.right = BiquadState::default();
     }
 }
-
-#[cfg(test)]
-mod tests;

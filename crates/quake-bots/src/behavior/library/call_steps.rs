@@ -41,7 +41,7 @@ pub fn finish_calls<T>(steps: CallSteps<T>) -> T {
 
 /// After the first wait, resume each call in order. The runtime is
 /// synchronous, so waits are driven immediately.
-pub fn run_calls<T>(mut steps: CallSteps<T>) -> T {
+pub fn run_calls<T>(steps: CallSteps<T>) -> T {
     let mut step = (steps.0)();
     loop {
         match step {

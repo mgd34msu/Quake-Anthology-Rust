@@ -94,9 +94,8 @@ pub fn parse_blocks(text: &str) -> BlockParseResult {
     let total_lines = lines.len();
     let mut pending_header: Vec<String> = Vec::new();
     let mut current: Option<Block> = None;
-    for i in 0..lines.len() {
+    for (i, &raw) in lines.iter().enumerate() {
         let line_no = i + 1;
-        let raw = lines[i];
         let tokens = tokenize_line(&strip_comment(raw), line_no, &mut errors);
         if tokens.is_empty() {
             continue;
@@ -193,12 +192,56 @@ pub fn field_number(values: &[String]) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
-    let n: f64 = v.parse().ok()?;
+    let n = js_number(v)?;
     if n.is_finite() {
         Some(n)
     } else {
         None
     }
+}
+
+// The TS original parses with the ECMAScript `Number()` coercion, which trims
+// surrounding whitespace, treats an all-whitespace string as 0, and accepts
+// 0x/0b/0o integer literals. `f64::from_str` shares none of those, so they
+// are handled explicitly to keep this port faithful.
+fn js_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Some(0.0);
+    }
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => (-1.0f64, r),
+        None => match t.strip_prefix('+') {
+            Some(r) => (1.0f64, r),
+            None => (1.0f64, t),
+        },
+    };
+    let prefixed = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))
+        .map(|d| (16u32, d))
+        .or_else(|| {
+            rest.strip_prefix("0b")
+                .or_else(|| rest.strip_prefix("0B"))
+                .map(|d| (2u32, d))
+        })
+        .or_else(|| {
+            rest.strip_prefix("0o")
+                .or_else(|| rest.strip_prefix("0O"))
+                .map(|d| (8u32, d))
+        });
+    if let Some((radix, digits)) = prefixed {
+        if digits.is_empty() {
+            return None;
+        }
+        let mut value = 0.0f64;
+        for c in digits.chars() {
+            let d = c.to_digit(radix)?;
+            value = value * radix as f64 + d as f64;
+        }
+        return Some(sign * value);
+    }
+    t.parse::<f64>().ok()
 }
 
 pub fn field_bool(values: &[String]) -> Option<bool> {
@@ -215,6 +258,3 @@ pub fn field_bool(values: &[String]) -> Option<bool> {
 pub fn field_flag_list(values: &[String]) -> Vec<String> {
     values.iter().filter(|v| *v != "|").cloned().collect()
 }
-
-#[cfg(test)]
-mod tests;

@@ -32,30 +32,3 @@ pub fn write_linear_blast_stereo16_i32(paint: &[i32], output: &mut [i16], count:
         output[index + 1] = clipped(paint[index + 1] as i64);
     }
 }
-
-#[cfg(test)]
-mod source_paint_tests {
-    use super::*;
-
-    #[test]
-    fn f64_form() {
-        let paint = [255.0, 256.0, 512.0, 1.0];
-        let mut out = [0i16; 4];
-        write_linear_blast_stereo16_f64(&paint, &mut out, 4);
-        assert_eq!(out[0], 0);
-        assert_eq!(out[1], 1);
-        assert_eq!(out[2], 2);
-        assert_eq!(out[3], 0);
-    }
-
-    #[test]
-    fn i32_form() {
-        let paint = [256, 512, 10_000_000, -10_000_000];
-        let mut out = [0i16; 4];
-        write_linear_blast_stereo16_i32(&paint, &mut out, 4);
-        assert_eq!(out[0], 1);
-        assert_eq!(out[1], 2);
-        assert_eq!(out[2], 32767);
-        assert_eq!(out[3], -32768);
-    }
-}

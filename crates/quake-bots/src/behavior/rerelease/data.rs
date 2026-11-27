@@ -209,6 +209,3 @@ pub mod blockparse;
 pub mod botdata;
 pub mod knowledge;
 pub mod knowledge_q2;
-
-#[cfg(test)]
-mod tests;

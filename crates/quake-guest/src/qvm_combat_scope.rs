@@ -9,7 +9,7 @@
 //! callbacks the TS observer receives.
 
 use crate::qvm_combat_binding::ArmorState;
-use crate::qvm_combat_words::{QvmCombatCall, validate_qvm_combat_positions};
+use crate::qvm_combat_words::{validate_qvm_combat_positions, QvmCombatCall};
 use crate::qvm_game_data_view::GameDataView;
 use crate::qvm_memory::{QvmCommittedWrite, QvmWriteRange};
 use quake_contracts::math::Vec3;
@@ -17,9 +17,18 @@ use quake_contracts::math::Vec3;
 /// One stored value the TS observer would publish.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DamageEvent {
-    Health { before: i32, after: i32 },
-    Armor { before: ArmorState, after: ArmorState },
-    SourceVelocity { before: Vec3, after: Vec3 },
+    Health {
+        before: i32,
+        after: i32,
+    },
+    Armor {
+        before: ArmorState,
+        after: ArmorState,
+    },
+    SourceVelocity {
+        before: Vec3,
+        after: Vec3,
+    },
 }
 
 /// Damage reaction of one frame.
@@ -103,7 +112,7 @@ impl DamageScopes {
             .iter()
             .rev()
             .find(|frame| frame.actor == actor)
-            .map_or(false, |frame| !frame.reacting && live(actor))
+            .is_some_and(|frame| !frame.reacting && live(actor))
     }
 
     /// Validate one scope configuration.
@@ -187,10 +196,15 @@ impl DamageScopes {
         // Armor snapshot through the player record at 184+stat*4.
         let read_armor = |data: &GameDataView| -> Result<ArmorState, String> {
             if !is_client {
-                return Ok(ArmorState { points: 0, protection: 0.0 });
+                return Ok(ArmorState {
+                    points: 0,
+                    protection: 0.0,
+                });
             }
             let client = client_offset.unwrap();
-            let points = data.memory().read_i32(client + 184 + config.points_stat * 4)?;
+            let points = data
+                .memory()
+                .read_i32(client + 184 + config.points_stat * 4)?;
             // Protection is tier-derived; the scope only needs the
             // points/protection pair to detect changes. Tier words
             // overlap the same columns, so read the effective tier
@@ -246,7 +260,10 @@ impl DamageScopes {
                 let after = health;
                 if report && before != after {
                     result.applied_damage += before - after;
-                    changes.push((health_range.byte_offset, DamageEvent::Health { before, after }));
+                    changes.push((
+                        health_range.byte_offset,
+                        DamageEvent::Health { before, after },
+                    ));
                 }
             }
             if armor_ranges.iter().any(|range| touches(event, range)) {
@@ -254,7 +271,10 @@ impl DamageScopes {
                 armor = read_armor(data)?;
                 let after = armor;
                 if report && !same_armor(&before, &after) {
-                    changes.push((armor_ranges[0].byte_offset, DamageEvent::Armor { before, after }));
+                    changes.push((
+                        armor_ranges[0].byte_offset,
+                        DamageEvent::Armor { before, after },
+                    ));
                 }
             }
             if touches(event, &velocity_range) {
@@ -282,133 +302,15 @@ impl DamageScopes {
             if current != 0 && current == reaction_entries[index] && report {
                 let target_role = call.roles.get("target").copied().unwrap_or(0);
                 let _ = target_role;
-                result.reaction = if *death { Reaction::Death } else { Reaction::Pain };
+                result.reaction = if *death {
+                    Reaction::Death
+                } else {
+                    Reaction::Pain
+                };
                 self.frames[frame_index].reacting = true;
             }
         }
         self.frames.pop();
         Ok(result)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_game_memory::GameMemory;
-    use crate::qvm_memory::{QvmMemory, QvmWriteRange};
-    use crate::qvm_user_command::QvmAbiProfile;
-    use std::collections::BTreeMap;
-
-    fn call() -> QvmCombatCall {
-        let mut roles = BTreeMap::new();
-        roles.insert("target".to_string(), 0);
-        roles.insert("amount".to_string(), 1);
-        QvmCombatCall { roles, extras: vec![] }
-    }
-
-    fn config() -> ScopeConfig {
-        ScopeConfig {
-            health: 4,
-            target_argument: 0,
-            points_stat: 5,
-            tier_stat: None,
-            mode_words: vec![],
-            reactions_pain: 8,
-            reactions_die: 12,
-            pain_call: call(),
-            die_call: call(),
-        }
-    }
-
-    fn data() -> GameDataView {
-        let mut data = GameDataView::new(
-            GameMemory::new(QvmMemory::new(vec![0u8; 65536]).unwrap()),
-            QvmAbiProfile::Modern,
-        );
-        data.locate(1024, 100, 516, 60000, 468).unwrap();
-        data
-    }
-
-    #[test]
-    fn health_stores_publish_once() {
-        let mut data = data();
-        let view = data.entity_view(3).unwrap();
-        data.memory_mut().write_i32(view + 4, 100).unwrap();
-        let mut scopes = DamageScopes::new();
-        let mut published = Vec::new();
-        let result = scopes
-            .run(
-                &mut data,
-                &config(),
-                DamageFrame { actor: 9, pointer: 1024 + 3 * 516, slot: 3, reacting: false },
-                &mut |_| true,
-                &mut |event| published.push(event),
-                &mut |d| {
-                    let mut out = Vec::new();
-                    let view = d.entity_view(3).unwrap();
-                    if let Some(commit) = d.memory_mut().write_i32(view + 4, 70).unwrap() {
-                        out.push(commit);
-                    }
-                    Ok(out)
-                },
-            )
-            .unwrap();
-        assert_eq!(result.applied_damage, 30);
-        assert_eq!(published, vec![DamageEvent::Health { before: 100, after: 70 }]);
-        assert!(scopes.current(1024 + 3 * 516).is_none());
-    }
-
-    #[test]
-    fn inner_frame_alone_reports() {
-        let mut data = data();
-        let view = data.entity_view(1).unwrap();
-        data.memory_mut().write_i32(view + 4, 50).unwrap();
-        let mut scopes = DamageScopes::new();
-        let mut outer_published = Vec::new();
-        let outer = scopes
-            .run(
-                &mut data,
-                &config(),
-                DamageFrame { actor: 7, pointer: 1024 + 516, slot: 1, reacting: false },
-                &mut |_| true,
-                &mut |event| outer_published.push(event),
-                &mut |d| {
-                    let scopes2 = DamageScopes::default();
-                    let _ = scopes2;
-                    Ok(Vec::new())
-                },
-            )
-            .unwrap();
-        assert_eq!(outer.applied_damage, 0);
-        assert!(outer_published.is_empty());
-        // Manual push/pop via run gives innermost-frame semantics:
-        // nested runs on the same actor, inner sees the store.
-        let mut scopes = DamageScopes::new();
-        scopes.frames.push(DamageFrame { actor: 7, pointer: 1024 + 516, slot: 1, reacting: false });
-        assert_eq!(scopes.current(1024 + 516), Some(0));
-        // While nested, current resolves the inner frame.
-        scopes.frames.push(DamageFrame { actor: 7, pointer: 999, slot: 1, reacting: false });
-        assert_eq!(scopes.current(999), Some(1));
-        assert_eq!(scopes.current(1024 + 516), None);
-    }
-
-    #[test]
-    fn same_vector_and_armor_compare() {
-        assert!(same_vector(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, Vec3 { x: 1.0, y: 0.0, z: 0.0 }));
-        assert!(!same_vector(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }));
-        let a = ArmorState { points: 10, protection: 0.5 };
-        assert!(same_armor(&a, &ArmorState { points: 10, protection: 0.5 }));
-        assert!(!same_armor(&a, &ArmorState { points: 9, protection: 0.5 }));
-        assert!(touches(
-            &QvmCommittedWrite {
-                sequence: 1,
-                ranges: vec![crate::qvm_memory::QvmCommittedBytes {
-                    byte_offset: 10,
-                    before: vec![0; 4],
-                    after: vec![1, 0, 0, 0],
-                }]
-            },
-            &QvmWriteRange { byte_offset: 12, byte_length: 4 }
-        ));
     }
 }

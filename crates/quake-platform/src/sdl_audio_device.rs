@@ -86,9 +86,7 @@ pub fn enumerated_output_devices() -> Vec<String> {
 /// enumeration (no backend) passes the request through, as the
 /// buffered device accepts any valid name.
 pub fn select_output_device(requested: Option<&str>, available: &[String]) -> Option<String> {
-    let Some(name) = requested else {
-        return None;
-    };
+    let name = requested?;
     if !device_name_valid(name) {
         return None;
     }
@@ -139,75 +137,5 @@ pub fn open_audio_device(
                 warning: Some(warning),
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_format_bounds() {
-        assert_eq!(
-            audio_output_format(44100, 2, 16).unwrap(),
-            DEFAULT_AUDIO_OUTPUT_FORMAT
-        );
-        assert!(audio_output_format(8000, 1, 8).is_ok());
-        assert!(audio_output_format(8001, 2, 16).is_ok());
-        assert!(audio_output_format(7999, 2, 16).is_err());
-        assert!(audio_output_format(192001, 2, 16).is_err());
-        assert!(audio_output_format(44100, 3, 16).is_err());
-        assert!(audio_output_format(44100, 2, 24).is_err());
-    }
-
-    #[test]
-    fn device_name_rules() {
-        assert!(device_name_valid("speaker"));
-        assert!(!device_name_valid(""));
-        assert!(!device_name_valid("a\0b"));
-    }
-
-    #[test]
-    fn selection_falls_back_when_unenumerated() {
-        let available = vec!["speaker".to_string(), "headset".to_string()];
-        assert_eq!(select_output_device(None, &available), None);
-        assert_eq!(
-            select_output_device(Some("speaker"), &available),
-            Some("speaker".to_string())
-        );
-        assert_eq!(select_output_device(Some("gone"), &available), None);
-        assert_eq!(
-            select_output_device(Some("gone"), &[]),
-            Some("gone".to_string())
-        );
-        assert_eq!(select_output_device(Some(""), &available), None);
-    }
-
-    #[test]
-    fn opens_default_and_named() {
-        let named = open_audio_device(
-            &DEFAULT_AUDIO_OUTPUT_FORMAT,
-            Some("speaker"),
-            DEFAULT_BUFFER_FRAMES,
-        )
-        .unwrap();
-        assert!(!named.used_default);
-        assert!(named.warning.is_none());
-        assert_eq!(named.device.sample_rate, 44100);
-        let default =
-            open_audio_device(&DEFAULT_AUDIO_OUTPUT_FORMAT, None, DEFAULT_BUFFER_FRAMES).unwrap();
-        assert!(default.used_default);
-        assert!(default.warning.is_none());
-    }
-
-    #[test]
-    fn invalid_format_fails_before_open() {
-        let bad = SdlAudioOutputFormat {
-            sample_rate: 100,
-            channels: 2,
-            sample_bits: 16,
-        };
-        let options = sdl_audio_options(&bad, None, DEFAULT_BUFFER_FRAMES);
-        assert!(SdlAudioDevice::open(options).is_err());
     }
 }

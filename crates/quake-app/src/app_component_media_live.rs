@@ -39,8 +39,8 @@
 use std::collections::HashMap;
 
 use quake_contracts::presentation::{
-    ComponentPresentationMediaRequest, PresentationOwner, presentation_owner_key,
-    same_presentation_owner,
+    presentation_owner_key, same_presentation_owner, ComponentPresentationMediaRequest,
+    PresentationOwner,
 };
 
 use crate::scores::{media_request_kind, presentation_audio_control_v2};
@@ -221,13 +221,13 @@ pub fn shader_domain(original: &str) -> String {
 /// `normalizeShaderName` (`materials/material.ts`): strip extension at the
 /// first `.`/NUL and lower-case.
 pub fn normalize_shader_name(name: &str) -> String {
-    let end = name.find(|c| c == '.' || c == '\0').unwrap_or(name.len());
+    let end = name.find(['.', '\0']).unwrap_or(name.len());
     name[..end].to_ascii_lowercase()
 }
 
 /// `stripShaderExtension` step (kept for parity; `shader_domain` folds it).
 pub fn strip_shader_extension(name: &str) -> String {
-    let end = name.find(|c| c == '.' || c == '\0').unwrap_or(name.len());
+    let end = name.find(['.', '\0']).unwrap_or(name.len());
     name[..end].to_string()
 }
 
@@ -302,7 +302,11 @@ pub fn local_persistent_slot(request: &LocalMediaRequest) -> String {
 
 /// Persistent domain for a retained source event (local-media half plus
 /// the music/shader domains used by `retireOwner` filtering).
-pub fn retained_domain(kind: &str, sub_kind: Option<&str>, local: Option<&LocalMediaRequest>) -> Option<String> {
+pub fn retained_domain(
+    kind: &str,
+    sub_kind: Option<&str>,
+    local: Option<&LocalMediaRequest>,
+) -> Option<String> {
     if let Some(local_request) = local {
         return Some(local_persistent_domain(&local_request.event));
     }
@@ -496,9 +500,10 @@ impl ComponentMediaState {
                 .iter()
                 .find(|entry| entry.token.provider == token.provider);
             match active {
-                Some(state) if state.status == OwnerStatus::Active
-                    && same_presentation_owner(Some(&state.token), Some(token))
-                    && state.content == content => {}
+                Some(state)
+                    if state.status == OwnerStatus::Active
+                        && same_presentation_owner(Some(&state.token), Some(token))
+                        && state.content == content => {}
                 _ => {
                     return Err(
                         "Local media requires its active presentation owner and content"
@@ -514,11 +519,10 @@ impl ComponentMediaState {
                 || owner
                     .as_ref()
                     .is_some_and(|token| token.generation < self.restored_owner_generation))
-            && self
-                .persistent
-                .values()
-                .any(|value| value.sequence < self.restored_through
-                    && local_persistent_domain(&value.event) == domain)
+            && self.persistent.values().any(|value| {
+                value.sequence < self.restored_through
+                    && local_persistent_domain(&value.event) == domain
+            })
         {
             return Ok(());
         }
@@ -575,7 +579,8 @@ impl ComponentMediaState {
         if !is_shader_remap(&request.event) {
             return true;
         }
-        let ComponentPresentationMediaRequest::ShaderRemap { original_name, .. } = &request.event else {
+        let ComponentPresentationMediaRequest::ShaderRemap { original_name, .. } = &request.event
+        else {
             return false;
         };
         let domain = shader_domain(original_name);
@@ -634,7 +639,7 @@ impl ComponentMediaState {
             .filter(|entry| local_persistent_domain(&entry.event) == domain)
             .cloned()
             .collect();
-        candidates.sort_by(|a, b| b.sequence.cmp(&a.sequence));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.sequence));
         let resolved = match candidates.first() {
             Some(winner) => {
                 let mut resolved = winner.clone();
@@ -673,7 +678,11 @@ impl ComponentMediaState {
 
     /// Bind an owner for the publish gate (`bindOwner` with
     /// `restoring: false`).
-    pub fn bind_owner(&mut self, provider: &str, content: &str) -> Result<PresentationOwner, String> {
+    pub fn bind_owner(
+        &mut self,
+        provider: &str,
+        content: &str,
+    ) -> Result<PresentationOwner, String> {
         self.bind_owner_restoring(provider, content, false)
     }
 
@@ -688,7 +697,11 @@ impl ComponentMediaState {
         content: &str,
         restoring: bool,
     ) -> Result<PresentationOwner, String> {
-        if let Some(prior) = self.owners.iter().find(|entry| entry.token.provider == provider) {
+        if let Some(prior) = self
+            .owners
+            .iter()
+            .find(|entry| entry.token.provider == provider)
+        {
             if prior.status == OwnerStatus::Active {
                 return Err(format!("Presentation owner is already active: {provider}"));
             }
@@ -698,7 +711,10 @@ impl ComponentMediaState {
         }
         if restoring
             && self.legacy_persistence
-            && self.persistent.values().any(|event| event.content == content)
+            && self
+                .persistent
+                .values()
+                .any(|event| event.content == content)
         {
             return Err(format!(
                 "Legacy save has persistent presentation in component {provider}'s content without recorded ownership; primary and component output cannot be distinguished"
@@ -857,8 +873,7 @@ impl ComponentMediaState {
                     Some(winner) => winner,
                     None => {
                         let ComponentPresentationMediaRequest::ShaderRemap {
-                            original_name,
-                            ..
+                            original_name, ..
                         } = &removed.event
                         else {
                             continue;
@@ -1011,9 +1026,7 @@ impl ComponentMediaState {
                     return Err("Persistent event has no saved presentation owner".to_string());
                 }
                 if saved.map(|entry| entry.content.as_str()) != Some(request.content.as_str()) {
-                    return Err(
-                        "Invalid local presentation media content or sequence".to_string()
-                    );
+                    return Err("Invalid local presentation media content or sequence".to_string());
                 }
             }
             if request.sequence >= self.presentation_sequence {
@@ -1033,24 +1046,9 @@ fn note_retired_shader(
     event: LocalMediaRequest,
 ) {
     let domain = local_persistent_domain(&event.event);
-    match local_shaders
-        .iter_mut()
-        .find(|(known, _)| *known == domain)
-    {
+    match local_shaders.iter_mut().find(|(known, _)| *known == domain) {
         Some(entry) => entry.1 = event,
         None => local_shaders.push((domain, event)),
-    }
-}
-
-fn request_event(event: &ComponentPresentationMediaRequest) -> &ComponentPresentationMediaRequest {
-    event
-}
-
-fn request_event_kind(event: &ComponentPresentationMediaRequest) -> &'static str {
-    match event {
-        ComponentPresentationMediaRequest::Music { .. } => "music",
-        ComponentPresentationMediaRequest::MusicStop => "music-stop",
-        ComponentPresentationMediaRequest::ShaderRemap { .. } => KIND_SHADER_REMAP,
     }
 }
 
@@ -1088,14 +1086,16 @@ pub fn prepare_presentation_audio<A: ComponentMediaAudioHost>(
     let mut ordered: Vec<RetainedKind> = filtered_source
         .into_iter()
         .map(|event| RetainedKind::Source(event.sequence, event))
-        .chain(pending.into_iter().map(|request| RetainedKind::Local(request)))
+        .chain(pending.into_iter().map(RetainedKind::Local))
         .collect();
     ordered.sort_by_key(|entry| entry.sequence());
 
     for entry in ordered {
         match entry {
             RetainedKind::Source(_, event) => {
-                if event.kind != KIND_PRESENTATION_OWNER && event.sequence < state.applied_media_sequence() {
+                if event.kind != KIND_PRESENTATION_OWNER
+                    && event.sequence < state.applied_media_sequence()
+                {
                     continue;
                 }
                 let sequence = event.sequence;

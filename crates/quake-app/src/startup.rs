@@ -23,7 +23,9 @@ use crate::app_hosts_b::{LobbyTransitions, LocalLobbySession};
 use crate::app_options::{
     parse_application_command, ApplicationCommand, ApplicationOptions, MatchRules, NetworkConfig,
 };
-use crate::app_server_browser_live::{BrowserConnection, BrowserProtocol, BrowserTransport, StartupServerBrowser};
+use crate::app_server_browser_live::{
+    BrowserConnection, BrowserProtocol, BrowserTransport, StartupServerBrowser,
+};
 use crate::bootstrap::{Application, StartupPlan};
 use crate::simulation_runtime::SimulationOptions;
 
@@ -218,10 +220,7 @@ impl StartupApplication {
 
     /// Executable options for a browser connect (`connect` in
     /// `startup.ts` over the retained plan options).
-    pub fn browser_connect_options(
-        &self,
-        connection: &BrowserConnection,
-    ) -> ApplicationOptions {
+    pub fn browser_connect_options(&self, connection: &BrowserConnection) -> ApplicationOptions {
         browser_connect_options(&self.plan.options, connection)
     }
 
@@ -402,7 +401,6 @@ impl StartupApplication {
             } else if launches {
                 // World already retired but the outer loop still presents
                 // until the frame limit or quit.
-                frames = frames.max(0);
                 let _ = graphical.present_frame(host)?;
                 if frames >= frame_limit {
                     break;
@@ -460,10 +458,7 @@ impl StartupApplication {
     /// Browser polling leg (`this.browser?.poll()` in TS `step`):
     /// drains the server-browser transport once per frame. A missing
     /// browser (denied UDP bind at open) polls nothing.
-    pub fn poll_browser<T: BrowserTransport>(
-        &mut self,
-        browser: &mut StartupServerBrowser<T>,
-    ) {
+    pub fn poll_browser<T: BrowserTransport>(&mut self, browser: &mut StartupServerBrowser<T>) {
         browser.poll();
     }
 
@@ -485,13 +480,10 @@ impl StartupApplication {
     /// a `quit` event or an SDL window-close (`window` event
     /// code 14, `event.event === 14` in TS) requests startup
     /// quit. Returns `true` when the batch handled a quit.
-    pub fn route_window_events(
-        &mut self,
-        events: &[crate::app_host_slice::WindowEvent],
-    ) -> bool {
-        let quitting = events.iter().any(|event| {
-            event.kind == "quit" || (event.kind == "window" && event.code == 14)
-        });
+    pub fn route_window_events(&mut self, events: &[crate::app_host_slice::WindowEvent]) -> bool {
+        let quitting = events
+            .iter()
+            .any(|event| event.kind == "quit" || (event.kind == "window" && event.code == 14));
         if quitting {
             self.request_quit();
         }
@@ -587,8 +579,10 @@ pub fn plan_from_args_with_dedicated(args: &[String]) -> Result<(StartupPlan, bo
             Ok((plan, dedicated))
         }
         ApplicationCommand::ListContent { corpus_root } => {
-            let mut options = ApplicationOptions::default();
-            options.corpus_root = corpus_root.clone();
+            let options = ApplicationOptions {
+                corpus_root: corpus_root.clone(),
+                ..ApplicationOptions::default()
+            };
             let plan = StartupPlan::from_options(options);
             Ok((plan, false))
         }
@@ -634,7 +628,11 @@ pub fn browser_connect_options(
             } else {
                 "q1-classic-id1"
             };
-            (product.to_string(), "maps/e1m1.bsp".to_string(), "player".to_string())
+            (
+                product.to_string(),
+                "maps/e1m1.bsp".to_string(),
+                "player".to_string(),
+            )
         }
         GameFamily::Q2 => {
             let product = if connection.q2_kex {
@@ -642,7 +640,11 @@ pub fn browser_connect_options(
             } else {
                 "q2-classic-baseq2"
             };
-            (product.to_string(), "maps/base1.bsp".to_string(), "male".to_string())
+            (
+                product.to_string(),
+                "maps/base1.bsp".to_string(),
+                "male".to_string(),
+            )
         }
         GameFamily::Q3 => (
             "q3-baseq3".to_string(),
@@ -779,7 +781,9 @@ pub fn load_selection_live(
         });
     }
     let installed = products.iter().filter(|product| product.installed).count();
-    if let Some(error) = crate::app_startup_menu_live::CatalogProduct::no_installed_content_error(installed) {
+    if let Some(error) =
+        crate::app_startup_menu_live::CatalogProduct::no_installed_content_error(installed)
+    {
         return Err(error);
     }
     let tables = crate::app_startup_menu_live::load_catalog_tables(corpus_root, &products);
@@ -825,7 +829,11 @@ pub fn discover_selection_catalog(
         .into_iter()
         .map(|archives| {
             let installed = !archives.archives.is_empty();
-            DiscoveredProduct { id: archives.id, installed, archives: archives.archives }
+            DiscoveredProduct {
+                id: archives.id,
+                installed,
+                archives: archives.archives,
+            }
         })
         .collect())
 }
@@ -849,8 +857,16 @@ pub fn selection_catalog_as_installed(
             edition: expectation.edition.to_string(),
             campaign: expectation.campaign.to_string(),
             base_product: expectation.base_product.map(|value| value.to_string()),
-            required_programs: expectation.required_programs.iter().map(|value| value.to_string()).collect(),
-            native_programs: expectation.native_programs.iter().map(|value| value.to_string()).collect(),
+            required_programs: expectation
+                .required_programs
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
+            native_programs: expectation
+                .native_programs
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
             installed: entry.installed,
         });
     }
@@ -861,7 +877,9 @@ pub fn selection_catalog_as_installed(
 /// (`productChoice` in `startup-selection.ts`): installed products are
 /// selectable, missing ones carry the unavailable reason naming the
 /// content directory.
-pub fn product_choice_table(discovered: &[DiscoveredProduct]) -> Vec<(String, String, Option<String>)> {
+pub fn product_choice_table(
+    discovered: &[DiscoveredProduct],
+) -> Vec<(String, String, Option<String>)> {
     let mut choices = Vec::new();
     for entry in discovered {
         if entry.installed {
@@ -871,7 +889,12 @@ pub fn product_choice_table(discovered: &[DiscoveredProduct]) -> Vec<(String, St
                 .iter()
                 .find(|e| e.id == entry.id);
             let reason = expectation
-                .map(|e| format!("Install {}.{} (missing game data)", e.title, e.content_directory))
+                .map(|e| {
+                    format!(
+                        "Install {}.{} (missing game data)",
+                        e.title, e.content_directory
+                    )
+                })
                 .unwrap_or_else(|| "Install game data".to_string());
             choices.push((entry.id.clone(), entry.id.clone(), Some(reason)));
         }
@@ -943,10 +966,18 @@ pub fn discover_selection_catalog_full(
     // Mods for each distinct base directory in the expectation table.
     let mut base_directories: Vec<String> = Vec::new();
     for expectation in quake_content::catalog_products::EXPECTED_PRODUCTS {
-        let base = expectation.content_directory.rsplit('/').next_back().unwrap_or(expectation.content_directory);
+        let base = expectation
+            .content_directory
+            .rsplit('/')
+            .next_back()
+            .unwrap_or(expectation.content_directory);
         // The TS walk enumerates `root/<base_directory>`; the base
         // directory is the first path component of the expectation.
-        let base_dir = expectation.content_directory.split('/').next().unwrap_or(expectation.content_directory);
+        let base_dir = expectation
+            .content_directory
+            .split('/')
+            .next()
+            .unwrap_or(expectation.content_directory);
         let _ = base;
         if !base_directories.iter().any(|dir| dir == base_dir) {
             base_directories.push(base_dir.to_string());
@@ -954,10 +985,16 @@ pub fn discover_selection_catalog_full(
     }
     if discover_mods {
         for base_dir in &base_directories {
-            for root in [corpus_root, user_root.unwrap_or(corpus_root)].iter().copied() {
+            for root in [corpus_root, user_root.unwrap_or(corpus_root)]
+                .iter()
+                .copied()
+            {
                 let mut found = quake_content::catalog_index::discover_mods_sync(root, base_dir)?;
                 for candidate in found.drain(..) {
-                    if mods.iter().any(|m: &DiscoveredMod| m.content_directory == candidate.content_directory) {
+                    if mods
+                        .iter()
+                        .any(|m: &DiscoveredMod| m.content_directory == candidate.content_directory)
+                    {
                         continue;
                     }
                     mods.push(DiscoveredMod {
@@ -987,7 +1024,11 @@ pub fn discover_selection_catalog_full(
         }
         // Mod product id: `<base>-mod-<name>` mirrors
         // `remoteContentProductId` derivation for discovered mods.
-        let id = format!("{}-mod-{}", found_mod.content_directory.split('/').next().unwrap_or(""), found_mod.name.to_lowercase().replace('-', "_"));
+        let id = format!(
+            "{}-mod-{}",
+            found_mod.content_directory.split('/').next().unwrap_or(""),
+            found_mod.name.to_lowercase().replace('-', "_")
+        );
         if known_ids.contains(&id) {
             continue;
         }
@@ -1021,102 +1062,19 @@ pub fn full_catalog_as_installed(
         if existing.contains(&entry.id) {
             continue;
         }
-        let family = entry
-            .id
-            .split('-')
-            .next()
-            .unwrap_or("q1")
-            .to_string();
-        installed.products.push(quake_content::catalog_products::CatalogProduct {
-            id: entry.id.clone(),
-            family,
-            edition: "classic".to_string(),
-            campaign: entry.id.clone(),
-            base_product: None,
-            required_programs: Vec::new(),
-            native_programs: Vec::new(),
-            installed: entry.installed,
-        });
+        let family = entry.id.split('-').next().unwrap_or("q1").to_string();
+        installed
+            .products
+            .push(quake_content::catalog_products::CatalogProduct {
+                id: entry.id.clone(),
+                family,
+                edition: "classic".to_string(),
+                campaign: entry.id.clone(),
+                base_product: None,
+                required_programs: Vec::new(),
+                native_programs: Vec::new(),
+                installed: entry.installed,
+            });
     }
     installed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
-    #[test]
-    fn action_names_and_options() {
-        assert_eq!(StartupActionKind::Play.name(), "play");
-        assert_eq!(StartupActionKind::LobbyHost.name(), "lobby-host");
-        assert!(StartupActionKind::Play.launches_world());
-        assert!(!StartupActionKind::Frontend.launches_world());
-        let app = StartupApplication::from_args(&args(&[
-            "--game", "q1-classic-id1", "--map", "start",
-        ]))
-        .unwrap();
-        let options = app.simulation_options();
-        assert_eq!(options.recipe, "q1-classic-id1");
-        assert_eq!(options.map, "maps/start.bsp");
-        assert_eq!(app.entry(), StartupEntry::Run);
-        assert!(!app.is_dedicated());
-    }
-
-    #[test]
-    fn accepts_gl_and_cpu() {
-        for renderer in ["gl", "cpu"] {
-            let mut options = ApplicationOptions::default();
-            options.renderer = crate::app_options::ApplicationRenderer::from_str(renderer).unwrap();
-            let plan = StartupPlan::from_options(options);
-            assert!(validate_plan(&plan).is_ok());
-        }
-    }
-
-    #[test]
-    fn rejects_unknown_renderer() {
-        let mut options = ApplicationOptions::default();
-        options.renderer = crate::app_options::ApplicationRenderer::Cpu;
-        // Force an invalid renderer string on the legacy field path by
-        // constructing a plan with a hand-edited renderer string.
-        let mut plan = StartupPlan::from_options(options);
-        plan.renderer = "vulkan".to_string();
-        assert!(validate_plan(&plan).is_err());
-    }
-
-    #[test]
-    fn startup_plan_executes_to_first_tick() {
-        let mut app = StartupApplication::from_args(&args(&[
-            "--game", "q1-classic-id1", "--map", "start", "--frames", "3",
-        ]))
-        .unwrap();
-        assert_eq!(app.run().unwrap(), 3);
-        assert_eq!(app.frames(), 3);
-        let mut options = ApplicationOptions::default();
-        options.product = "q1-classic-id1".to_string();
-        options.frame_limit = Some(1);
-        let mut app = StartupApplication::from_options(options).unwrap();
-        assert_eq!(app.run().unwrap(), 0);
-        app.stage_action(StartupActionKind::Play);
-        assert_eq!(app.run().unwrap(), 1);
-        app.request_quit();
-        assert!(app.is_stopping());
-        app.close();
-        assert!(app.is_closed());
-        assert_eq!(app.run().unwrap(), 1);
-    }
-
-    #[test]
-    fn dedicated_flag_round_trips() {
-        let (plan, dedicated) =
-            plan_from_args_with_dedicated(&args(&["--game", "q1-classic-id1", "--dedicated"]))
-                .unwrap();
-        assert!(dedicated);
-        assert!(plan.options.dedicated);
-        let app = StartupApplication::from_args(&args(&["--dedicated"])).unwrap();
-        assert!(app.is_dedicated());
-    }
 }

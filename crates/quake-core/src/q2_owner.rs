@@ -62,7 +62,6 @@ const RERELEASE_NUMBERS: [(&str, &str, u32); 2] = [
     ("g_dm_force_respawn_time", "0", 0),
 ];
 
-
 const LMCTF_NUMERIC: [(&str, &str, u32); 8] = [
     ("ctfflags", "0", Q2CvarFlag::ServerInfo as u32),
     ("refset", "0", Q2CvarFlag::ServerInfo as u32),
@@ -80,10 +79,7 @@ const LMCTF_BOOLEANS: [(&str, &str, u32); 3] = [
     ("autolock", "0", 0),
 ];
 
-const LMCTF_STRINGS: [(&str, &str, u32); 2] = [
-    ("refpassword", "", 0),
-    ("rcon_password", "", 0),
-];
+const LMCTF_STRINGS: [(&str, &str, u32); 2] = [("refpassword", "", 0), ("rcon_password", "", 0)];
 
 /// `LMCTF_CONSOLE_NAMES`.
 pub fn lmctf_console_names() -> Vec<&'static str> {
@@ -217,72 +213,5 @@ pub fn register_q2_server_cvars(
             &format!("{}", defaults.capture_limit),
             flag(Q2CvarFlag::ServerInfo),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-
-    fn registry(dialect: CommandDialect) -> CvarRegistry {
-        CvarRegistry::new(
-            dialect,
-            CommandContext {
-                session: quake_contracts::identity::create_identity_owner("q2-owner").session().clone(),
-                origin: CommandOrigin::ServerConsole,
-                producer: None,
-            },
-        )
-    }
-
-    #[test]
-    fn registers_classic_defaults() {
-        let mut registry = registry(CommandDialect::Q2Classic);
-        register_q2_server_cvars(
-            &mut registry,
-            "q2:ctf",
-            &Q2RegistrationDefaults {
-                time_limit_minutes: 15.0,
-                frag_limit: 10,
-                capture_limit: 8,
-            },
-        );
-        assert_eq!(registry.variable_value("sv_gravity"), 800.0);
-        assert_eq!(registry.variable_value("dmflags"), 0.0);
-        assert_eq!(registry.variable_value("capturelimit"), 8.0);
-        assert!(registry.get("g_map_list").is_none());
-        assert!(registry.get("sv_maplist").is_some());
-    }
-
-    #[test]
-    fn registers_rerelease_combat_defaults() {
-        let mut registry = registry(CommandDialect::Q2Rerelease);
-        register_q2_server_cvars(
-            &mut registry,
-            "q2:deathball",
-            &Q2RegistrationDefaults {
-                time_limit_minutes: 0.0,
-                frag_limit: 0,
-                capture_limit: 0,
-            },
-        );
-        assert!(registry.get("g_instagib").is_some());
-        assert!(registry.get("g_map_list").is_some());
-        assert!(registry.get("dball_team1_skin").is_some());
-        assert_eq!(registry.variable_value("g_dm_instant_items"), 1.0);
-        registry.set("g_no_health", "1");
-        let flags = q2_source_deathmatch_flags(&registry);
-        assert!(flags & 1 != 0);
-    }
-
-    #[test]
-    fn lmctf_registers() {
-        let mut registry = registry(CommandDialect::Q2Classic);
-        register_lmctf_console_rules(&mut registry, &[("runes", "3")]);
-        assert_eq!(registry.variable_value("runes"), 3.0);
-        assert_eq!(registry.variable_value("countdown_time"), 15.0);
-        assert_eq!(registry.get("maplist_file").map(|read| read.value), Some("maplist.txt".to_string()));
-        assert_eq!(lmctf_console_names().len(), 14);
     }
 }

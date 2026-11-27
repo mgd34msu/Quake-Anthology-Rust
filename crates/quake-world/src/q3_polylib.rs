@@ -5,9 +5,7 @@
 
 use quake_contracts::math::{vec3, Bounds, Plane, Vec3};
 
-#[path = "q3poly_goldens.rs"]
-#[allow(dead_code)]
-pub mod q3poly_goldens;
+use crate::q3_allocation::{WindingMemory, ZoneAllocation};
 
 const ON_EPSILON: f64 = 0.1; // Math.fround(0.1)
 const MAX_MAP_BOUNDS: f64 = 65535.0;
@@ -98,24 +96,52 @@ fn fixed(value: f32, digits: usize) -> String {
 
 /// `CollisionWinding`: a convex winding stored in a bump allocation.
 /// `points` keeps the whole capacity (zero-filled past numPoints).
+/// `allocation` carries the zone bytes (`4 + points * 12`) the library
+/// allocated through its memory host, kept in sync with the points.
 pub struct CollisionWinding {
     points: Vec<Vec3>,
     num_points: usize,
     freed: bool,
+    allocation: Option<ZoneAllocation>,
 }
 
 impl CollisionWinding {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, allocation: ZoneAllocation) -> Self {
         Self {
             points: vec![vec3(0.0, 0.0, 0.0); capacity],
             num_points: 0,
             freed: false,
+            allocation: Some(allocation),
         }
     }
 
     fn check(&self) {
         if self.freed {
             panic!("Winding allocation is freed");
+        }
+    }
+
+    /// The zone allocation backing this winding (`allocation` in
+    /// `polylib.ts`); `None` once `free` returned it to the memory host.
+    pub fn allocation(&self) -> Option<&ZoneAllocation> {
+        self.allocation.as_ref()
+    }
+
+    /// Mirrors the point count into the allocation (`setInt32(0, ...)`).
+    fn write_count(&mut self) {
+        if let Some(allocation) = &mut self.allocation {
+            allocation.bytes[..4].copy_from_slice(&(self.num_points as u32).to_le_bytes());
+        }
+    }
+
+    /// Mirrors one point into the allocation (`setFloat32` at `4 + i * 12`).
+    fn write_point(&mut self, index: usize) {
+        if let Some(allocation) = &mut self.allocation {
+            let point = self.points[index];
+            let offset = 4 + index * 12;
+            allocation.bytes[offset..offset + 4].copy_from_slice(&point.x.to_le_bytes());
+            allocation.bytes[offset + 4..offset + 8].copy_from_slice(&point.y.to_le_bytes());
+            allocation.bytes[offset + 8..offset + 12].copy_from_slice(&point.z.to_le_bytes());
         }
     }
 
@@ -142,6 +168,7 @@ impl CollisionWinding {
             panic!("Winding count outside allocation");
         }
         self.num_points = value;
+        self.write_count();
     }
 
     pub fn set_point(&mut self, index: usize, point: Vec3) {
@@ -150,6 +177,7 @@ impl CollisionWinding {
             panic!("Winding point {index} outside allocation");
         }
         self.points[index] = point;
+        self.write_point(index);
     }
 
     pub fn append(&mut self, point: Vec3) {
@@ -161,6 +189,9 @@ impl CollisionWinding {
     pub fn mark_freed(&mut self) {
         if self.freed {
             panic!("FreeWinding: freed a freed winding");
+        }
+        if let Some(allocation) = &mut self.allocation {
+            allocation.bytes[..4].copy_from_slice(&0xdead_deadu32.to_le_bytes());
         }
         self.freed = true;
     }
@@ -174,9 +205,31 @@ pub struct CollisionWindingLibrary {
     pub c_winding_allocs: i32,
     pub c_winding_points: i32,
     pub c_removed: i32,
+    /// The winding memory host (`memory: CollisionWindingMemory | null`
+    /// in `polylib.ts`); `None` allocates plain heap bytes.
+    pub memory: Option<Box<dyn WindingMemory>>,
 }
 
 impl CollisionWindingLibrary {
+    /// No memory host (TS `null`): winding allocations are plain heap bytes.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With a winding memory host (`new CollisionWindingLibrary(host)`
+    /// in `polylib.ts`): winding allocations route through `memory`.
+    pub fn with_memory(memory: impl WindingMemory + 'static) -> Self {
+        Self {
+            memory: Some(Box::new(memory)),
+            ..Self::default()
+        }
+    }
+
+    /// The winding memory host, if any.
+    pub fn memory(&self) -> Option<&dyn WindingMemory> {
+        self.memory.as_deref()
+    }
+
     pub fn alloc(&mut self, points: usize) -> CollisionWinding {
         self.c_winding_allocs = self.c_winding_allocs.wrapping_add(1);
         self.c_winding_points = self.c_winding_points.wrapping_add(points as i32);
@@ -187,12 +240,23 @@ impl CollisionWindingLibrary {
         if points as i64 > ((0x7fff_ffffi64 - 4) / 12) {
             panic!("Invalid winding allocation size");
         }
-        CollisionWinding::new(points)
+        let size = 4 + points * 12;
+        let mut allocation = match &mut self.memory {
+            Some(memory) => memory.allocate(size),
+            None => ZoneAllocation::new(size),
+        };
+        allocation.fill_zero();
+        CollisionWinding::new(points, allocation)
     }
 
     pub fn free(&mut self, winding: &mut CollisionWinding) {
         winding.mark_freed();
         self.c_active_windings = self.c_active_windings.wrapping_sub(1);
+        if let Some(allocation) = winding.allocation.take() {
+            if let Some(memory) = &mut self.memory {
+                memory.free(allocation);
+            }
+        }
     }
 
     pub fn copy(&mut self, winding: &CollisionWinding) -> CollisionWinding {
@@ -621,121 +685,4 @@ pub fn winding_bounds(points: &[Vec3]) -> Bounds {
         );
     }
     Bounds { min, max }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use q3poly_goldens;
-
-    fn square(lib: &mut CollisionWindingLibrary) -> CollisionWinding {
-        let mut w = lib.alloc(4);
-        w.set_point(0, vec3(0.0, 0.0, 0.0));
-        w.set_point(1, vec3(10.0, 0.0, 0.0));
-        w.set_point(2, vec3(10.0, 10.0, 0.0));
-        w.set_point(3, vec3(0.0, 10.0, 0.0));
-        w.set_num_points(4);
-        w
-    }
-
-    fn tuples(points: &[Vec3]) -> Vec<(f32, f32, f32)> {
-        points.iter().map(|p| (p.x, p.y, p.z)).collect()
-    }
-
-    #[test]
-    fn polylib_matches_oracle() {
-        let mut lib = CollisionWindingLibrary::default();
-        // Oracle winding block (alloc 4, reverse), in /tmp/q3poly_golden.ts order.
-        let w = square(&mut lib);
-        assert_eq!(w.num_points(), 4);
-        assert_eq!(lib.area(&w) as f32, q3poly_goldens::WINDING_AREA);
-        assert_eq!(
-            (lib.center(&w).x, lib.center(&w).y, lib.center(&w).z),
-            q3poly_goldens::WINDING_CENTER
-        );
-        let mut r = lib.reverse(&w);
-        assert_eq!(
-            (r.point(0).x, r.point(0).y, r.point(0).z),
-            q3poly_goldens::WINDING_REVERSE_FIRST
-        );
-        assert_eq!(r.num_points(), 4);
-        let b = lib.bounds(&r);
-        assert_eq!(
-            (b.min.x, b.min.y, b.min.z),
-            q3poly_goldens::WINDING_BOUNDS_MIN
-        );
-        assert_eq!(
-            (b.max.x, b.max.y, b.max.z),
-            q3poly_goldens::WINDING_BOUNDS_MAX
-        );
-        lib.check(&w);
-        lib.free(&mut r);
-        let mut w = w;
-        lib.free(&mut w);
-
-        let mut w = lib.alloc(6);
-        for (i, p) in [
-            (0.0, 0.0, 0.0),
-            (5.0, 0.0, 0.0),
-            (10.0, 0.0, 0.0),
-            (10.0, 10.0, 0.0),
-            (10.0, 20.0, 0.0),
-            (0.0, 10.0, 0.0),
-        ]
-        .iter()
-        .enumerate()
-        {
-            w.set_point(i, vec3(p.0, p.1, p.2));
-        }
-        w.set_num_points(6);
-        lib.remove_colinear_points(&mut w);
-        assert_eq!(tuples(w.points()), q3poly_goldens::COLINEAR_POINTS.to_vec());
-        assert_eq!(lib.c_removed, q3poly_goldens::COLINEAR_REMOVED);
-        lib.free(&mut w);
-
-        let w = square(&mut lib);
-        let plane = Plane {
-            normal: vec3(1.0, 0.0, 0.0),
-            distance: 5.0,
-        };
-        let (front, back) = lib.clip(&w, &plane, ON_EPSILON);
-        let mut front = front.unwrap();
-        let mut back = back.unwrap();
-        assert_eq!(
-            tuples(front.points()),
-            q3poly_goldens::CLIP_FRONT.unwrap().to_vec()
-        );
-        assert_eq!(
-            tuples(back.points()),
-            q3poly_goldens::CLIP_BACK.unwrap().to_vec()
-        );
-        assert_eq!(
-            lib.on_plane_side(&w, &plane) as u8,
-            q3poly_goldens::CLIP_SIDE
-        );
-        lib.free(&mut front);
-        lib.free(&mut back);
-        let mut w = w;
-        let chopped = lib.chop(&mut w, &plane).unwrap();
-        assert_eq!(
-            tuples(chopped.points()),
-            q3poly_goldens::CHOP_FRONT.unwrap().to_vec()
-        );
-        let mut chopped = chopped;
-        lib.free(&mut chopped);
-
-        let w = lib.base_for_plane(&Plane {
-            normal: vec3(0.0, 0.0, 1.0),
-            distance: 3.0,
-        });
-        assert_eq!(tuples(w.points()), q3poly_goldens::BASE_POINTS.to_vec());
-        let b = winding_bounds(w.points());
-        assert_eq!((b.min.x, b.min.y, b.min.z), q3poly_goldens::BASE_BOUNDS_MIN);
-        assert_eq!((b.max.x, b.max.y, b.max.z), q3poly_goldens::BASE_BOUNDS_MAX);
-        let mut w = w;
-        lib.free(&mut w);
-        assert_eq!(lib.c_winding_allocs, q3poly_goldens::COUNTER_ALLOCS);
-        assert_eq!(lib.c_winding_points, q3poly_goldens::COUNTER_POINTS);
-        assert_eq!(lib.c_active_windings, q3poly_goldens::COUNTER_ACTIVE);
-    }
 }

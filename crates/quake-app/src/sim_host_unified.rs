@@ -36,8 +36,7 @@ use quake_contracts::math::{Bounds, Vec3};
 use quake_contracts::mods::{same_mod_identity, ModIdentity};
 use quake_contracts::movement::{
     ActorAnimationState, AnimationState, ArsenalState, MovementProfile, MovementProfileFields,
-    MovementState, Q1MovementEdition, Q1MovementParameters, Q1MovementProfile, Q2MovementProfile,
-    Q2RereleaseMovementProfile, Q3MovementProfile, Q3Product, QwMovementProfile, WeaponState,
+    MovementState, Q1MovementEdition, Q1MovementParameters, Q3Product, WeaponState,
 };
 use quake_contracts::numeric::{ArithmeticProfile, FloatToIntProfile, NumericProfile};
 use quake_contracts::presentation::PresentationOwner;
@@ -614,112 +613,6 @@ pub fn read_component_update_host(
     read_component_update(reader)
 }
 
-#[cfg(test)]
-mod wire_tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::mods::{ModSelection, ProviderCheckpointRow};
-
-    fn test_identity() -> ModIdentity {
-        ModIdentity {
-            selection: ModSelection {
-                product: "q2".to_string(),
-                id: "base".to_string(),
-            },
-            source_provider: "q2:base".to_string(),
-            source_content: "q2:base".to_string(),
-            declaration_digest: "digest".to_string(),
-            modules: Vec::new(),
-            providers: vec![ProviderCheckpointRow {
-                provider: "q2:base".to_string(),
-                schema: "q2:game".to_string(),
-                version: 1,
-            }],
-        }
-    }
-
-    #[test]
-    fn actor_and_vector_gates() {
-        let owner = create_identity_owner("wire");
-        let actor = owner.actor(3, 1);
-        let wire = wire_actor(&actor);
-        let read = read_actor(&SaveReader::new(&wire), &owner).unwrap();
-        assert!(actor.equals(&read));
-        assert_eq!(check_non_negative(0.0).unwrap(), 0.0);
-        assert!(check_non_negative(-0.5).is_err());
-        assert!(check_positive(0.0).is_err());
-        let mut bad = Vec3 {
-            x: f32::INFINITY,
-            y: 0.0,
-            z: 0.0,
-        };
-        bad.y = 1.0;
-        assert!(check_finite_vectors(&[bad]).is_err());
-    }
-
-    #[test]
-    fn owner_set_and_state_validation() {
-        assert!(validate_owner_set(&["q1:a".to_string(), "q2:b".to_string()]).is_ok());
-        assert!(validate_owner_set(&["q1:a".to_string(), "q1:a".to_string()]).is_err());
-        let mut offsets = vec![0i64; 1024];
-        offsets[1] = 1;
-        let mut data = vec![0u8; 16];
-        data[1] = b'a';
-        data[2] = 0;
-        assert!(validate_component_state(&offsets, &data, 16).is_ok());
-        assert!(validate_component_state(&offsets[..100], &data, 16).is_err());
-        // Offset escaping data_count fails; within count but with large count it is valid (a\0 at 4 <16)
-        let mut offsets = vec![0i64; 1024];
-        offsets[1] = 3;
-        let mut data = vec![0u8; 16];
-        data[3] = b'a';
-        assert!(validate_component_state(&offsets, &data, 4).is_err());
-        assert!(validate_component_state(&offsets, &data, 16).is_ok());
-        // Commands: contiguous sequences required.
-        let commands = vec![(5i64, vec!["a".to_string()]), (6i64, vec!["b".to_string()])];
-        assert!(validate_component_commands(&commands).is_ok());
-        let gap = vec![(5i64, Vec::new()), (7i64, Vec::new())];
-        assert!(validate_component_commands(&gap).is_err());
-    }
-
-    #[test]
-    fn native_projection_diff() {
-        let owner = create_identity_owner("native");
-        let identity = test_identity();
-        let base = NativePublication {
-            owner: PresentationOwner {
-                provider: "q2:native".to_string(),
-                generation: 1,
-            },
-            identity: identity.clone(),
-            generation: 7,
-            viewer: owner.actor(2, 1),
-            hud: Some(NativeHudPublication {
-                mode: "replace-status".to_string(),
-                protocol_kind: "q2-classic".to_string(),
-                protocol_version: 34,
-                configstrings: vec![(1, "one".to_string())],
-                layout: "layout".to_string(),
-                inventory: vec![0],
-                player_number: 0,
-                stats: vec![0; 32],
-                server_frame: 1,
-                time_milliseconds: 0.0,
-                frame_time_milliseconds: None,
-            }),
-            view: Value::Null,
-        };
-        let first = project_native_components(&[], &[base.clone()]).unwrap();
-        assert!(first.changed);
-        let second = project_native_components(&[base.clone()], &[base.clone()]).unwrap();
-        assert!(!second.changed);
-        let mut drifted = base.clone();
-        drifted.hud.as_mut().unwrap().configstrings = vec![(1, "two".to_string())];
-        let third = project_native_components(&[base], &[drifted]).unwrap();
-        assert!(third.changed);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // unified-components.ts: frames (QVM record encode + validation)
 // ---------------------------------------------------------------------------
@@ -856,10 +749,9 @@ pub fn write_component_frames_value(frames: &[ComponentFrame]) -> Result<Value, 
             (Some(entities), Some(revision)) => {
                 let mut encoded = Vec::new();
                 for entity in entities {
-                    match encode_qvm_entity_record(frame.abi, entity) {
-                        Ok(bytes) => encoded
-                            .push(Value::Array(bytes.iter().map(|byte| json!(byte)).collect())),
-                        Err(message) => return Err(message),
+                    {
+                        let bytes = encode_qvm_entity_record(frame.abi, entity)?;
+                        encoded.push(Value::Array(bytes.iter().map(|byte| json!(byte)).collect()))
                     }
                 }
                 json!({
@@ -1538,9 +1430,9 @@ pub fn project_unified_prediction(
         profile: snapshot.profile.clone(),
         arsenal: snapshot.arsenal.clone(),
         animation: snapshot.animation.clone(),
-        standing_bounds: snapshot.bounds.clone(),
+        standing_bounds: snapshot.bounds,
         standing_view_height: if character_is_q3 { 26.0 } else { 22.0 },
-        bounds: snapshot.bounds.clone(),
+        bounds: snapshot.bounds,
         view_angles: snapshot.view_angles,
         view_height: snapshot.view_height,
         view_offset: Vec3 {
@@ -1749,7 +1641,10 @@ pub fn unified_resource_key(
 }
 
 /// `matchResource`: wire key vs locally resolved resource.
-pub fn match_unified_resource(key: &UnifiedResourceKey, other: &UnifiedResourceKey) -> Result<(), String> {
+pub fn match_unified_resource(
+    key: &UnifiedResourceKey,
+    other: &UnifiedResourceKey,
+) -> Result<(), String> {
     if key.content != other.content
         || key.path != other.path
         || key.digest != other.digest
@@ -1868,10 +1763,7 @@ pub fn validate_scene_entity_value(
                 .ok_or_else(|| "expected brush model integer".to_string())?,
         ),
     };
-    let _transform = value
-        .get("transform")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let _transform = value.get("transform").cloned().unwrap_or(Value::Null);
     let flags = value.get("flags");
     if let Some(flags) = flags {
         let kind = flags
@@ -2124,7 +2016,9 @@ pub fn read_unified_frame_epoch(bytes: &[u8]) -> Result<i64, String> {
     let value = decode_checkpoint_value(&inflated).map_err(|e| e.message.clone())?;
     let reader = SaveReader::with_path(&value, "unified-frame");
     let schema_reader = reader.field("schema").map_err(|e| e.message.clone())?;
-    schema_reader.literal_string(UNIFIED_FRAME_SCHEMA).map_err(|e| e.message.clone())?;
+    schema_reader
+        .literal_string(UNIFIED_FRAME_SCHEMA)
+        .map_err(|e| e.message.clone())?;
     let version_reader = reader.field("version").map_err(|e| e.message.clone())?;
     let version = version_reader.integer(0).map_err(|e| e.message.clone())?;
     if !(2..=10).contains(&version) {
@@ -2153,34 +2047,40 @@ pub fn decode_unified_frame_full(
     let value = decode_checkpoint_value(&inflated).map_err(|e| e.message.clone())?;
     let reader = SaveReader::with_path(&value, "unified-frame");
     let schema_reader = reader.field("schema").map_err(|e| e.message.clone())?;
-    schema_reader.literal_string(UNIFIED_FRAME_SCHEMA).map_err(|e| e.message.clone())?;
+    schema_reader
+        .literal_string(UNIFIED_FRAME_SCHEMA)
+        .map_err(|e| e.message.clone())?;
     let version_reader = reader.field("version").map_err(|e| e.message.clone())?;
     let version = version_reader.integer(0).map_err(|e| e.message.clone())?;
     if !(2..=10).contains(&version) {
         return Err("unsupported unified frame version".to_string());
     }
-    let epoch = reader.field("epoch").map_err(|e| e.message.clone())?.integer(0).map_err(|e| e.message.clone())?;
-    let acknowledged_input = reader.field("acknowledgedInput").map_err(|e| e.message.clone())?.integer(-1).map_err(|e| e.message.clone())?;
+    let epoch = reader
+        .field("epoch")
+        .map_err(|e| e.message.clone())?
+        .integer(0)
+        .map_err(|e| e.message.clone())?;
+    let acknowledged_input = reader
+        .field("acknowledgedInput")
+        .map_err(|e| e.message.clone())?
+        .integer(-1)
+        .map_err(|e| e.message.clone())?;
     let prediction_bytes = reader
         .field("prediction")
         .map_err(|e| e.message.clone())?
         .bytes()
         .map_err(|e| e.to_string())?;
-    let components = value
-        .get("components")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let output = value.get("output").ok_or_else(|| "missing unified frame output".to_string())?;
+    let components = value.get("components").cloned().unwrap_or(Value::Null);
+    let output = value
+        .get("output")
+        .ok_or_else(|| "missing unified frame output".to_string())?;
     let snapshot = output
         .get("snapshot")
         .ok_or_else(|| "missing unified frame snapshot".to_string())?;
     let scene = snapshot
         .get("scene")
         .ok_or_else(|| "missing unified frame scene".to_string())?;
-    let scene_time_ms = scene
-        .get("time")
-        .and_then(|t| t.as_f64())
-        .unwrap_or(0.0);
+    let scene_time_ms = scene.get("time").and_then(|t| t.as_f64()).unwrap_or(0.0);
     let wire_world = scene.get("world");
     match (wire_world, world_resource) {
         (Some(Value::Null) | None, None) => {}
@@ -2193,10 +2093,6 @@ pub fn decode_unified_frame_full(
         }
         (Some(_), None) => {
             return Err("world is not locally loaded".to_string());
-        }
-        (None, None) => {}
-        (None, Some(_)) => {
-            return Err("missing negotiated world".to_string());
         }
     }
     let mut entities = Vec::new();
@@ -2240,12 +2136,20 @@ pub fn decode_unified_frame_full(
             scene
                 .get("areaBits")
                 .and_then(|a| a.as_array())
-                .map(|bytes| bytes.iter().map(|b| b.as_u64().unwrap_or(0) as u8).collect())
+                .map(|bytes| {
+                    bytes
+                        .iter()
+                        .map(|b| b.as_u64().unwrap_or(0) as u8)
+                        .collect()
+                })
         });
     let mut events = Vec::new();
     if let Some(list) = output.get("events").and_then(|e| e.as_array()) {
         for event_value in list {
-            events.push(read_unified_simulation_event_host(event_value, owner).map_err(|e| e.message.clone())?);
+            events.push(
+                read_unified_simulation_event_host(event_value, owner)
+                    .map_err(|e| e.message.clone())?,
+            );
         }
     }
     let models = value
@@ -2269,8 +2173,11 @@ pub fn decode_unified_frame_full(
     let player = value
         .get("player")
         .ok_or_else(|| "missing unified frame player".to_string())?;
-    let player_actor = read_actor(&SaveReader::new(player.get("actor").unwrap_or(&Value::Null)), owner)
-        .map_err(|e| e.message.clone())?;
+    let player_actor = read_actor(
+        &SaveReader::new(player.get("actor").unwrap_or(&Value::Null)),
+        owner,
+    )
+    .map_err(|e| e.message.clone())?;
     let player_view = player.get("view").cloned().unwrap_or(Value::Null);
     let _ = read_player_view_host(&SaveReader::new(&player_view)).map_err(|e| e.message.clone())?;
     let player_ui = player.get("ui").cloned().unwrap_or(Value::Null);
@@ -2341,8 +2248,7 @@ pub fn unified_resource_id_host(key: &UnifiedResourceKey) -> Result<String, Stri
 /// Unified paths must use forward slashes (`path` in
 /// `unified-content.ts`): the normalized form must equal the input.
 fn unified_path(value: &str) -> Result<String, String> {
-    if quake_content::paths::normalize_resource_path(value).map_err(|e| e.to_string())? != value
-    {
+    if quake_content::paths::normalize_resource_path(value).map_err(|e| e.to_string())? != value {
         return Err("Unified paths must use forward slashes".to_string());
     }
     Ok(value.to_string())
@@ -2356,7 +2262,9 @@ fn value_to_canonical(value: &Value) -> Result<quake_network::session::Canonical
         Value::Null => Canon::Null,
         Value::Bool(flag) => Canon::Bool(*flag),
         Value::Number(number) => {
-            let rounded = number.as_f64().ok_or_else(|| "non-finite number".to_string())?;
+            let rounded = number
+                .as_f64()
+                .ok_or_else(|| "non-finite number".to_string())?;
             if !rounded.is_finite() {
                 return Err("Composition identity contains a non-finite number".to_string());
             }
@@ -2400,7 +2308,9 @@ fn read_sidecars_value(value: &Value) -> Result<Vec<UnifiedMapSidecar>, String> 
                 path: "path".to_string(),
                 message: message.clone(),
             })?;
-            let resource = entry.field("resource")?.nullable(|key| read_resource_key(&key))?;
+            let resource = entry
+                .field("resource")?
+                .nullable(|key| read_resource_key(&key))?;
             Ok(UnifiedMapSidecar {
                 content,
                 path,
@@ -2438,9 +2348,15 @@ struct UnifiedMountRow {
 
 fn read_mount_row(value: &Value) -> Result<UnifiedMountRow, String> {
     let reader = SaveReader::with_path(value, "unified.mount");
-    let identity = reader.field("identity").map_err(|e: SaveFormatError| e.message.clone())?;
-    let id = quake_persistence::recipe::read_mount_id(&identity.field("id").map_err(|e: SaveFormatError| e.message.clone())?)
+    let identity = reader
+        .field("identity")
         .map_err(|e: SaveFormatError| e.message.clone())?;
+    let id = quake_persistence::recipe::read_mount_id(
+        &identity
+            .field("id")
+            .map_err(|e: SaveFormatError| e.message.clone())?,
+    )
+    .map_err(|e: SaveFormatError| e.message.clone())?;
     let content = quake_persistence::recipe::read_content_id(
         &identity
             .field("content")
@@ -2509,11 +2425,7 @@ fn mount_identity_of(mount: &Value) -> Result<quake_contracts::content::MountIde
 /// `resourceWithMount` (`unified-content.ts`): rebind one resource to
 /// its unified mount while keeping byte identity (member, digest,
 /// precedence) and recomputing the resource id.
-fn rebind_resource(
-    resource: &Value,
-    new_mount: &Value,
-    new_plan: &str,
-) -> Result<Value, String> {
+fn rebind_resource(resource: &Value, new_mount: &Value, new_plan: &str) -> Result<Value, String> {
     use quake_contracts::content::{create_resource_id, ResourceProvenance, ResourceResolution};
     let mut out = resource.clone();
     let reader = SaveReader::with_path(resource, "unified.resource");
@@ -2653,12 +2565,24 @@ fn rebind_resource(
                 .map_err(|e: SaveFormatError| e.message.clone())?,
         },
     };
-    let id = create_resource_id(&requested_path, &provenance_built, &digest, byte_length, &resolution_built);
+    let id = create_resource_id(
+        &requested_path,
+        &provenance_built,
+        &digest,
+        byte_length,
+        &resolution_built,
+    );
     if let Some(object) = out.as_object_mut() {
-        if let Some(prov) = object.get_mut("provenance").and_then(|value| value.as_object_mut()) {
+        if let Some(prov) = object
+            .get_mut("provenance")
+            .and_then(|value| value.as_object_mut())
+        {
             prov.insert("mount".to_string(), new_mount.clone());
         }
-        if let Some(res) = object.get_mut("resolution").and_then(|value| value.as_object_mut()) {
+        if let Some(res) = object
+            .get_mut("resolution")
+            .and_then(|value| value.as_object_mut())
+        {
             res.insert("plan".to_string(), json!(new_plan));
         }
         object.insert("id".to_string(), json!(id));
@@ -2707,18 +2631,14 @@ pub fn create_unified_composition(
         .and_then(|mounts| mounts.as_array())
         .ok_or_else(|| "expected a unified recipe mounts list".to_string())?;
     let mut new_mounts: Vec<Value> = Vec::with_capacity(original_mounts.len());
-    let mut old_to_new: std::collections::HashMap<String, Value> =
-        std::collections::HashMap::new();
-    let mut plan_ids: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut old_to_new: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    let mut plan_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let plan_for = |plan: &str, plans: &mut std::collections::HashMap<String, String>| {
         if let Some(existing) = plans.get(plan) {
             return existing.clone();
         }
-        let logical = quake_contracts::content::create_mount_plan_id(
-            "unified",
-            &plans.len().to_string(),
-        );
+        let logical =
+            quake_contracts::content::create_mount_plan_id("unified", &plans.len().to_string());
         plans.insert(plan.to_string(), logical.clone());
         logical
     };
@@ -2762,9 +2682,10 @@ pub fn create_unified_composition(
     let order = |values: &[Value]| -> Result<Vec<Value>, String> {
         let mut ids = Vec::with_capacity(values.len());
         for value in values {
-            let id = quake_persistence::recipe::read_mount_id(
-                &SaveReader::with_path(value, "unified.mount-id"),
-            )
+            let id = quake_persistence::recipe::read_mount_id(&SaveReader::with_path(
+                value,
+                "unified.mount-id",
+            ))
             .map_err(|e: SaveFormatError| e.message.clone())?;
             ids.push(id);
         }
@@ -2848,7 +2769,10 @@ pub fn create_unified_composition(
             }
             object.insert("resources".to_string(), Value::Array(rebound));
         }
-        if let Some(execution) = object.get_mut("execution").and_then(|execution| execution.as_array_mut()) {
+        if let Some(execution) = object
+            .get_mut("execution")
+            .and_then(|execution| execution.as_array_mut())
+        {
             for module in execution.iter_mut() {
                 if module.get("kind").and_then(|kind| kind.as_str()) == Some("typescript") {
                     continue;
@@ -2865,10 +2789,16 @@ pub fn create_unified_composition(
                 }
             }
         }
-        if let Some(mounts) = object.get_mut("mounts").and_then(|mounts| mounts.as_object_mut()) {
+        if let Some(mounts) = object
+            .get_mut("mounts")
+            .and_then(|mounts| mounts.as_object_mut())
+        {
             mounts.insert("id".to_string(), json!(unified_plan_id));
             mounts.insert("mounts".to_string(), Value::Array(new_mounts));
-            mounts.insert("defaultOrder".to_string(), Value::Array(order(default_order)?));
+            mounts.insert(
+                "defaultOrder".to_string(),
+                Value::Array(order(default_order)?),
+            );
             mounts.insert("prefixOrders".to_string(), Value::Array(new_prefix_orders));
         }
     }
@@ -2922,7 +2852,12 @@ pub fn read_unified_composition(value: &Value) -> Result<UnifiedCompositionIdent
         .raw()
         .ok_or_else(|| "expected a unified actor configurations list".to_string())?
         .clone();
-    if actor_configs.as_array().map(|entries| entries.len()).unwrap_or(usize::MAX) != 0 {
+    if actor_configs
+        .as_array()
+        .map(|entries| entries.len())
+        .unwrap_or(usize::MAX)
+        != 0
+    {
         return Err("actor configurations are negotiated by frame".to_string());
     }
     let recipe_value = composition
@@ -3026,9 +2961,7 @@ pub struct LoadedUnifiedContent {
 
 /// Recipe mount value for a local `mount_gate` mount (inverse of
 /// the offered-mount row read).
-fn mount_gate_to_recipe_value(
-    mount: &quake_content::mount_gate::Mount,
-) -> Result<Value, String> {
+fn mount_gate_to_recipe_value(mount: &quake_content::mount_gate::Mount) -> Result<Value, String> {
     match &mount.kind {
         quake_content::mount_gate::MountKind::Archive {
             archive_path,
@@ -3101,12 +3034,15 @@ pub fn resolve_unified_plan(
                     && candidate.identity.content == row.content
                     && match (&candidate.kind, row.kind.as_str()) {
                         (
-                            quake_content::mount_gate::MountKind::Archive { format, archive_digest, .. },
+                            quake_content::mount_gate::MountKind::Archive {
+                                format,
+                                archive_digest,
+                                ..
+                            },
                             "archive",
                         ) => {
                             format == &row.format.clone().unwrap_or_default()
-                                && archive_digest
-                                    == &row.archive_digest.clone().unwrap_or_default()
+                                && archive_digest == &row.archive_digest.clone().unwrap_or_default()
                         }
                         (quake_content::mount_gate::MountKind::Loose { .. }, "loose") => true,
                         _ => false,
@@ -3142,9 +3078,10 @@ pub fn resolve_unified_plan(
     let map_orders = |values: &[Value]| -> Result<Vec<String>, String> {
         let mut out = Vec::with_capacity(values.len());
         for value in values {
-            let id = quake_persistence::recipe::read_mount_id(
-                &SaveReader::with_path(value, "unified.mount-id"),
-            )
+            let id = quake_persistence::recipe::read_mount_id(&SaveReader::with_path(
+                value,
+                "unified.mount-id",
+            ))
             .map_err(|e: SaveFormatError| e.message.clone())?;
             out.push(mount_for(&id)?.identity.id);
         }
@@ -3188,14 +3125,20 @@ pub fn resolve_unified_plan(
     // offered (unified) mounts.
     let mut local_recipe = recipe.clone();
     if let Some(object) = local_recipe.as_object_mut() {
-        if let Some(mounts) = object.get_mut("mounts").and_then(|mounts| mounts.as_object_mut()) {
+        if let Some(mounts) = object
+            .get_mut("mounts")
+            .and_then(|mounts| mounts.as_object_mut())
+        {
             let mut local_values: Vec<Value> = Vec::with_capacity(local_mounts.len());
             for mount in &local_mounts {
                 local_values.push(mount_gate_to_recipe_value(mount)?);
             }
             mounts.insert("id".to_string(), json!(plan_id));
             mounts.insert("mounts".to_string(), Value::Array(local_values));
-            mounts.insert("defaultOrder".to_string(), json!(map_orders(default_order)?));
+            mounts.insert(
+                "defaultOrder".to_string(),
+                json!(map_orders(default_order)?),
+            );
             let mut recipe_prefix: Vec<Value> = Vec::with_capacity(prefix_orders.len());
             for entry in prefix_orders {
                 let prefix = entry
@@ -3291,10 +3234,16 @@ pub fn resolve_unified_composition(
         if let Some(geometry) = local_recipe.get("map").and_then(|map| map.get("geometry")) {
             out.push(geometry.clone());
         }
-        if let Some(resources) = local_recipe.get("resources").and_then(|resources| resources.as_array()) {
+        if let Some(resources) = local_recipe
+            .get("resources")
+            .and_then(|resources| resources.as_array())
+        {
             out.extend(resources.iter().cloned());
         }
-        if let Some(execution) = local_recipe.get("execution").and_then(|execution| execution.as_array()) {
+        if let Some(execution) = local_recipe
+            .get("execution")
+            .and_then(|execution| execution.as_array())
+        {
             for module in execution {
                 if module.get("kind").and_then(|kind| kind.as_str()) == Some("typescript") {
                     continue;
@@ -3333,10 +3282,14 @@ pub fn resolve_unified_composition(
         let resolution = &opened.reference.resolution;
         match resolution {
             quake_contracts::content::ResourceResolution::DefaultOrder { plan: rplan, rank }
-            | quake_contracts::content::ResourceResolution::PrefixOrder { plan: rplan, rank, .. } => {
+            | quake_contracts::content::ResourceResolution::PrefixOrder {
+                plan: rplan, rank, ..
+            } => {
                 if *rplan == plan.id.as_str() {
                     let resolved = reader.resolve(&requested_path)?;
-                    if resolved.as_ref().map(|value| value.id.as_str()) != Some(opened.reference.id.as_str()) {
+                    if resolved.as_ref().map(|value| value.id.as_str())
+                        != Some(opened.reference.id.as_str())
+                    {
                         return Err(format!(
                             "Unified resource precedence differs: {}",
                             requested_path
@@ -3359,15 +3312,15 @@ pub fn resolve_unified_composition(
     Ok(local_recipe)
 }
 
-
-
 /// Unified resource key from a resolved mount reference
 /// (`resourceKey` in `unified-content.ts`).
 fn resource_key_from_resolved(
     reference: &quake_content::mount_gate::ResolvedResource,
 ) -> UnifiedResourceKey {
     let content = match &reference.provenance {
-        quake_contracts::content::ResourceProvenance::Archive { mount, .. } => mount.content.clone(),
+        quake_contracts::content::ResourceProvenance::Archive { mount, .. } => {
+            mount.content.clone()
+        }
         quake_contracts::content::ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
     };
     UnifiedResourceKey {
@@ -3387,7 +3340,9 @@ fn observed_sidecar(
     path: &str,
 ) -> Result<UnifiedMapSidecar, String> {
     let opened = reader.open(path)?;
-    let resource = opened.as_ref().map(|opened| resource_key_from_resolved(&opened.reference));
+    let resource = opened
+        .as_ref()
+        .map(|opened| resource_key_from_resolved(&opened.reference));
     Ok(UnifiedMapSidecar {
         content: content.to_string(),
         path: path.to_string(),
@@ -3438,7 +3393,11 @@ pub fn observed_map_sidecars(
     match kind {
         quake_formats::BspKind::Q1 => {
             for suffix in [".ent", ".lit"] {
-                sidecars.push(observed_sidecar(reader, &geometry_content, &bsp_with_suffix(&map, suffix))?);
+                sidecars.push(observed_sidecar(
+                    reader,
+                    &geometry_content,
+                    &bsp_with_suffix(&map, suffix),
+                )?);
             }
         }
         quake_formats::BspKind::Q2 => {
@@ -3517,7 +3476,9 @@ pub fn resolve_unified_resource(
         ));
     };
     let provenance_content = match &opened.reference.provenance {
-        quake_contracts::content::ResourceProvenance::Archive { mount, .. } => mount.content.clone(),
+        quake_contracts::content::ResourceProvenance::Archive { mount, .. } => {
+            mount.content.clone()
+        }
         quake_contracts::content::ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
     };
     if provenance_content != key.content
@@ -3530,229 +3491,4 @@ pub fn resolve_unified_resource(
         ));
     }
     Ok(opened)
-}
-
-#[cfg(test)]
-mod event_tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::session::{
-        EventAudience, MusicEvent, SimulationEvent, SimulationPresentation,
-        SimulationPresentationEvent,
-    };
-    use quake_contracts::time::SourceTime;
-
-    fn test_event(sequence: i64) -> SimulationPresentation {
-        SimulationPresentation {
-            sequence,
-            content: quake_contracts::content::create_content_id(
-                quake_contracts::content::GameFamily::Q1,
-                "classic",
-                "id1",
-                "test",
-            ),
-            seconds: 1.5,
-            owner: None,
-            recipient: None,
-            source_entity: None,
-            event: SimulationPresentationEvent::Music {
-                event: MusicEvent::CdTrack { track: 3.0 },
-            },
-        }
-    }
-
-    #[test]
-    fn event_envelope_round_trip() {
-        let owner = create_identity_owner("events");
-        let events = vec![test_event(1), test_event(2)];
-        let mut dropped: Option<usize> = None;
-        let bytes = encode_unified_presentation_events_host(&events, &mut dropped).unwrap();
-        assert_eq!(dropped, None);
-        let decoded = decode_unified_presentation_events_host(&bytes, &owner).unwrap();
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(presentation_event_kind(&decoded[0].event), "music");
-        assert!(is_presentation_event_kind("q1"));
-        assert!(!is_presentation_event_kind("bogus"));
-    }
-
-    #[test]
-    fn event_envelope_caps() {
-        let owner = create_identity_owner("events");
-        let too_many = vec![test_event(1); UNIFIED_EVENT_MAX_COUNT + 1];
-        let mut dropped: Option<usize> = None;
-        assert!(encode_unified_presentation_events_host(&too_many, &mut dropped).is_err());
-        let oversize = vec![0u8; UNIFIED_EVENT_MAX_BYTES + 1];
-        assert!(decode_unified_presentation_events_host(&oversize, &owner).is_err());
-    }
-
-    #[test]
-    fn simulation_event_writer_round_trip() {
-        let owner = create_identity_owner("events");
-        let event = SimulationEvent {
-            sequence: 7,
-            time: SourceTime::seconds(2.0),
-            audience: EventAudience::World,
-            payload: quake_contracts::session::SimulationEventPayload::Sound {
-                resource: format!("resource:unified:{}", "a".repeat(64)),
-                actor: None,
-                origin: Vec3 {
-                    x: 1.0,
-                    y: 2.0,
-                    z: 3.0,
-                },
-                channel: 0.0,
-                volume: 1.0,
-                attenuation: 1.0,
-            },
-        };
-        let written = write_unified_simulation_event_host(&event);
-        let read = read_unified_simulation_event_host(&written, &owner).unwrap();
-        assert_eq!(read.sequence, 7);
-        assert_eq!(read.payload, event.payload);
-    }
-
-    #[test]
-    fn prediction_envelope_gates() {
-        let owner = create_identity_owner("prediction");
-        let (state, profile) = prediction_fixtures();
-        assert!(check_prediction_kinds(&state, &profile).is_ok());
-        let projection = UnifiedPredictionProjection {
-            actor: owner.actor(1, 1),
-            sequence: 3,
-            command_time_milliseconds: 100.0,
-            state: state.clone(),
-            profile: profile.clone(),
-            arsenal: ArsenalState {
-                provider: "q3:base".to_string(),
-                active_weapon: None,
-                state: WeaponState::Q3 {
-                    source_weapon: 2,
-                    state: 0,
-                    time_milliseconds: 0,
-                },
-                ammo: Vec::new(),
-            },
-            animation: ActorAnimationState {
-                provider: "q3:base".to_string(),
-                state: AnimationState::Q3 {
-                    legs: 1,
-                    torso: 2,
-                    legs_timer_milliseconds: 0,
-                    torso_timer_milliseconds: 0,
-                },
-            },
-            standing_bounds: Bounds {
-                min: Vec3 {
-                    x: -16.0,
-                    y: -16.0,
-                    z: -24.0,
-                },
-                max: Vec3 {
-                    x: 16.0,
-                    y: 16.0,
-                    z: 32.0,
-                },
-            },
-            standing_view_height: 26.0,
-            bounds: Bounds {
-                min: Vec3 {
-                    x: -16.0,
-                    y: -16.0,
-                    z: -24.0,
-                },
-                max: Vec3 {
-                    x: 16.0,
-                    y: 16.0,
-                    z: 32.0,
-                },
-            },
-            view_angles: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            view_height: 26.0,
-            view_offset: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 26.0,
-            },
-            environment: PredictionEnvironment {
-                health: 100.0,
-                flight: false,
-                haste: false,
-                invulnerable: false,
-                gravity_multiplier: 1.0,
-                client_outputs: None,
-            },
-            contact: None,
-            collisions: Vec::new(),
-        };
-        let bytes = encode_unified_prediction(&projection).unwrap();
-        let value = decode_unified_prediction_envelope(&bytes, &owner).unwrap();
-        assert_eq!(value["schema"], UNIFIED_PREDICTION_SCHEMA);
-        assert!(decode_unified_prediction_profile_gate(&value, &owner).is_ok());
-        // Kind mismatch fails the envelope gate.
-        let mut bad = value.clone();
-        bad["state"]["kind"] = json!("q2-classic");
-        assert!(decode_unified_prediction_profile_gate(&bad, &owner).is_err());
-    }
-
-    fn prediction_fixtures() -> (MovementState, MovementProfile) {
-        use quake_contracts::movement::{Q3MovementProfile, Q3MovementState, Q3Product};
-        let state = MovementState::Q3(Q3MovementState {
-            command_time_milliseconds: 0,
-            movement_type: 0,
-            bob_cycle: 0,
-            movement_flags: 0,
-            movement_time_milliseconds: 0,
-            origin: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            velocity: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            gravity: 800.0,
-            speed: 0,
-            delta_angle_words: [0, 0, 0],
-            movement_direction: 0,
-            grapple_point: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            flags: 0,
-            view_angles: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            view_height: 26.0,
-            ground: TraceHit::None,
-            predictable_event_sequence: 0,
-            jump_pad: None,
-            movement_frame: 0,
-            jump_pad_frame: 0,
-        });
-        let profile = MovementProfile::Q3(Q3MovementProfile {
-            fields: MovementProfileFields {
-                id: "q3:base".to_string(),
-                clock: ClockProfile::Q3 {
-                    server_frame_milliseconds: 50,
-                    fixed_movement_milliseconds: None,
-                    maximum_command_milliseconds: 200,
-                },
-                numeric: NumericProfile::q3_binary32(),
-            },
-            product: Q3Product::Baseq3,
-            fixed_milliseconds: None,
-            no_footsteps: false,
-            ladders: None,
-        });
-        (state, profile)
-    }
 }

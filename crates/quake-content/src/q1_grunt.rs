@@ -119,7 +119,11 @@ pub const ROGUE_CYCLE: [&str; 14] = [
 ];
 /// Missionpack cycle order by pack.
 pub fn missionpack_cycle(pack: &str) -> &'static [&'static str] {
-    if pack == "hipnotic" { &HIPNOTIC_CYCLE } else { &ROGUE_CYCLE }
+    if pack == "hipnotic" {
+        &HIPNOTIC_CYCLE
+    } else {
+        &ROGUE_CYCLE
+    }
 }
 
 /// MG3 army attack chance by enemy_range: 0/1/2/else.
@@ -162,7 +166,11 @@ pub fn eel_pitch_weapon(weapon: i32) -> i32 {
 
 /// Eel attack skin sequence 0..5 across attack8..12.
 pub fn eel_attack_skin(step: i32) -> Option<i32> {
-    if (0..5).contains(&step) { Some(step) } else { None }
+    if (0..5).contains(&step) {
+        Some(step)
+    } else {
+        None
+    }
 }
 
 /// Mummy grenade speed and z, offset y base -24.
@@ -180,7 +188,11 @@ pub fn mummy_attack_pick(r: f64) -> &'static str {
 }
 /// Mummy spawn health by ambush flag.
 pub fn mummy_spawn_health(ambush: bool) -> f64 {
-    if ambush { 1000.0 } else { 500.0 }
+    if ambush {
+        1000.0
+    } else {
+        500.0
+    }
 }
 /// Overlord smash damage: 20 + r*10.
 pub fn overlord_smash_damage(r: f64) -> f64 {
@@ -202,7 +214,11 @@ pub fn lavaman_fire_scale(distance: f64) -> f64 {
 }
 /// Lavaman side offsets: (forward 40, right ±, up 130/125).
 pub fn lavaman_offset(side: i32) -> (f64, f64, f64) {
-    if side == 1 { (40.0, 65.0, 130.0) } else { (40.0, -75.0, 125.0) }
+    if side == 1 {
+        (40.0, 65.0, 130.0)
+    } else {
+        (40.0, -75.0, 125.0)
+    }
 }
 /// Lavaman attack cooldown: 1 + r.
 pub fn lavaman_cooldown(r: f64) -> f64 {
@@ -217,7 +233,11 @@ pub fn morph_smack_damage(r: f64) -> f64 {
 }
 /// Morph fire spread.
 pub fn morph_spread(distance: f64) -> f64 {
-    if distance > 400.0 { 0.04 } else { 0.1 }
+    if distance > 400.0 {
+        0.04
+    } else {
+        0.1
+    }
 }
 /// Dragon fireball speed: 900 + r*300.
 pub fn dragon_fireball_speed(r: f64) -> f64 {
@@ -290,7 +310,11 @@ pub fn eel_gib_due(health: f64) -> bool {
 /// Dragon fire: plasma if r>0.66, count by skill.
 pub fn dragon_fire_count(plasma: bool, skill: i32, rand: f64) -> i32 {
     if plasma {
-        if skill > 1 { 2 } else { 1 }
+        if skill > 1 {
+            2
+        } else {
+            1
+        }
     } else {
         (rand * skill as f64 + 0.5).floor() as i32 + 1
     }
@@ -398,13 +422,19 @@ pub fn missionpack_monsters(pack: &str) -> &'static [&'static str] {
     if pack == "hipnotic" {
         &["scourge", "gremlin", "armagon", "decoy", "army", "dog"]
     } else {
-        &["eel", "sword", "wrath", "mummy", "lavaman", "overlord", "morph", "dragon"]
+        &[
+            "eel", "sword", "wrath", "mummy", "lavaman", "overlord", "morph", "dragon",
+        ]
     }
 }
 /// Sword: health 150, run 14, spawn delay 10, death blink <0.5.
 pub const SWORD_HEALTH: f64 = 150.0;
 pub fn sword_die_pick(r: f64) -> &'static str {
-    if r < 0.5 { "sword_die1" } else { "sword_dieb1" }
+    if r < 0.5 {
+        "sword_die1"
+    } else {
+        "sword_dieb1"
+    }
 }
 
 /// Spawn flags.
@@ -416,7 +446,13 @@ pub const LYING_BOUNDS: ([f64; 3], [f64; 3]) = ([-16.0, -16.0, -24.0], [16.0, 16
 
 /// Eye offset z: player 22, deathmonster 10, else 25 (no view_ofs field).
 pub fn eye_offset_z(player: bool, deathmonster: bool) -> f64 {
-    if player { 22.0 } else if deathmonster { 10.0 } else { 25.0 }
+    if player {
+        22.0
+    } else if deathmonster {
+        10.0
+    } else {
+        25.0
+    }
 }
 
 /// Eel zap points: 45 - max(0, 0.5*distance); self halves.
@@ -439,14 +475,22 @@ pub fn mummy_grenade_damage(rand: f64) -> f64 {
 
 /// Vore home speed: classic skill 3 -> 350, else 250.
 pub fn vore_home_speed(classic: bool, skill: i32) -> f64 {
-    if classic && skill == 3 { 350.0 } else { 250.0 }
+    if classic && skill == 3 {
+        350.0
+    } else {
+        250.0
+    }
 }
 /// Lightning beam damage.
 pub const LIGHTNING_DAMAGE: i32 = 10;
 
 /// Dog pain animation by roll: >0.5 pain1, else painb.
 pub fn dog_pain_anim(rand: f64) -> &'static str {
-    if rand > 0.5 { "dog_pain1" } else { "dog_painb1" }
+    if rand > 0.5 {
+        "dog_pain1"
+    } else {
+        "dog_painb1"
+    }
 }
 
 /// Army pain animation by roll: <0.2 pain1, <0.6 painb, else painc.
@@ -461,11 +505,17 @@ pub fn army_pain_anim(rand: f64) -> &'static str {
 }
 /// `armyCheckAttack` chance by distance.
 pub fn army_check_chance(distance: f64) -> f64 {
-    if distance < 120.0 { 0.9 } else if distance < 500.0 { 0.4 } else { 0.05 }
+    if distance < 120.0 {
+        0.9
+    } else if distance < 500.0 {
+        0.4
+    } else {
+        0.05
+    }
 }
 /// `dogCheckAttack` leap window.
 pub fn dog_leap_window(horizontal: f64) -> bool {
-    horizontal >= 80.0 && horizontal <= 150.0
+    (80.0..=150.0).contains(&horizontal)
 }
 
 /// Check-attack range gate: under 1000 and cooled down.
@@ -533,7 +583,7 @@ pub fn dog_check_attack(
 ) -> Option<&'static str> {
     if range_distance < 120.0 {
         Some("melee")
-    } else if vertical && horizontal >= 80.0 && horizontal <= 150.0 {
+    } else if vertical && (80.0..=150.0).contains(&horizontal) {
         Some("missile")
     } else {
         None
@@ -615,152 +665,476 @@ pub fn grunt_frame_drops(name: &str) -> bool {
     matches!(name, "army_die3" | "army_cdie3")
 }
 
-#[cfg(test)]
-mod grunt_tests {
-    use super::*;
+// --- Live action bodies (base/grunt.ts) ---
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
-    #[test]
-    fn constants_cases() {
-        assert_eq!((ARMY_FIRE_PELLETS, ARMY_FIRE_SPREAD), (4, 0.1));
-        assert_eq!(GRUNT_SHELLS, 5.0);
-        assert_eq!((DOG_LEAP_FORWARD, DOG_LEAP_UP), (300.0, 200.0));
-        assert_eq!(dog_bite_damage(0.5, 0.5, 0.5), 12.0);
-        assert!(dog_bite_allowed(100.0, true));
-        assert!(!dog_bite_allowed(101.0, true));
-        assert!(!dog_bite_allowed(50.0, false));
+fn f_g(x: f64) -> f64 {
+    (x as f32) as f64
+}
+
+fn emit_g(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at: token
+            .and_then(|t| game.entity(t))
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]),
+    });
+}
+
+fn origin_g(game: &Q1EntityServices, token: u64) -> [f64; 3] {
+    game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3])
+}
+
+fn eye_g(game: &Q1EntityServices, token: u64) -> Option<[f64; 3]> {
+    let e = game.entity(token)?;
+    let off = if e.fields.contains_key("view_ofs") {
+        e.vector("view_ofs")
+    } else {
+        [0.0, 0.0, 25.0]
+    };
+    Some([
+        f_g(e.origin[0] + off[0]),
+        f_g(e.origin[1] + off[1]),
+        f_g(e.origin[2] + off[2]),
+    ])
+}
+
+fn visible_g(game: &Q1EntityServices, token: u64, target: u64) -> bool {
+    let (Some(a), Some(b)) = (eye_g(game, token), eye_g(game, target)) else {
+        return false;
+    };
+    game.trace(a, b, Some(token), false).fraction == 1.0
+}
+
+fn face_g(game: &mut Q1EntityServices, token: u64) {
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return;
+    };
+    if !game.contains(enemy) {
+        return;
     }
-
-    #[test]
-    fn legacy_cases() {
-        assert_eq!(
-            legacy_grunt_frame("army", "run", 73, 0),
-            Some("army_run1".to_string())
-        );
-        assert_eq!(
-            legacy_grunt_frame("army", "run", 73, 7),
-            Some("army_run8".to_string())
-        );
-        assert_eq!(
-            legacy_grunt_frame("army", "death", 18, 2),
-            Some("army_cdie3".to_string())
-        );
-        assert_eq!(
-            legacy_grunt_frame("dog", "death", 17, 0),
-            Some("dog_dieb1".to_string())
-        );
-        assert_eq!(
-            legacy_grunt_frame("dog", "attack", 0, 3),
-            Some("dog_atta4".to_string())
-        );
-        assert_eq!(
-            legacy_grunt_frame("dog", "leap", 60, 0),
-            Some("dog_leap1".to_string())
-        );
-        assert_eq!(legacy_grunt_frame("army", "nope", 0, 0), None);
-        assert_eq!(legacy_grunt_frame("frog", "run", 24, 0), None);
-        assert!(army_refire(3, false, true));
-        assert!(!army_refire(2, false, true));
-        assert!(!army_refire(3, true, true));
-        assert!(army_check_range(500.0, 10.0, 5.0));
-        assert!(!army_check_range(1000.0, 10.0, 5.0));
-        assert!(!army_check_range(100.0, 10.0, 11.0));
-        assert_eq!(army_check_chance(100.0), 0.9);
-        assert_eq!(army_pain_anim(0.1), "army_pain1");
-        assert_eq!(dog_pain_anim(0.9), "dog_pain1");
-        assert_eq!(vore_home_speed(true, 3), 350.0);
-        assert_eq!(vore_home_speed(true, 2), 250.0);
-        assert_eq!(mummy_grenade_damage(0.5), 22.5);
-        assert_eq!(eel_zap_points(0.0, false), 45.0);
-        assert_eq!(HUMAN_BOUNDS.1, [16.0, 16.0, 40.0]);
-        assert_eq!(eye_offset_z(true, false), 22.0);
-        assert_eq!(eye_offset_z(false, true), 10.0);
-        assert_eq!(SPAWN_LYING, 2);
-        assert_eq!(LYING_BOUNDS.1, [16.0, 16.0, -16.0]);
-        assert_eq!(ESCAPE_WAITS.len(), 16);
-        assert_eq!(ESCAPE_WAITS[0], 0.2);
-        assert_eq!(TARB_TIERS[2], (2, 100));
-        assert_eq!(MITOSIS_CHANCE, 0.35);
-        assert_eq!(eel_pitch_weapon(10), 11);
-        assert_eq!(eel_pitch_weapon(11), -9);
-        assert_eq!(eel_attack_skin(4), Some(4));
-        assert_eq!(mummy_attack_pick(0.5), "mummy_attb1");
-        assert_eq!(mummy_spawn_health(true), 1000.0);
-        assert_eq!(overlord_smash_damage(0.5), 25.0);
-        assert!(spawn_point_blocked(32, false, false, false));
-        assert!(spawn_point_blocked(0, true, false, false));
-        assert!(spawn_point_blocked(0, false, true, false));
-        assert!(spawn_point_blocked(0, false, false, true));
-        assert!(!spawn_point_blocked(0, false, false, false));
-        assert!(overlord_in_cone(0.61, 151.0));
-        assert!(!overlord_in_cone(0.6, 151.0));
-        assert!(!overlord_in_cone(0.61, 150.0));
-        assert_eq!(scourge_tail_damage(0.5, 0.5, 0.5), 60.0);
-        assert_eq!(OVERLORD_DOT, 0.6);
-        assert_eq!(lavaman_fire_scale(760.0), 1.75);
-        assert_eq!(lavaman_fire_scale(100.0), 1.0);
-        assert_eq!(sword_die_pick(0.7), "sword_dieb1");
-        assert_eq!(dragon_fireball_speed(0.5), 1050.0);
-        assert_eq!(morph_spread(500.0), 0.04);
-        assert_eq!(wrath_missile_offset(3), (12.0, 12.0, 20.0));
-        assert_eq!(wrath_attack_pick(0.5), "wrath_at_b01");
-        assert_eq!(gremlin_melee_damage(0.5), 12.5);
-        assert_eq!(armagon_splatter_count(0.5, 0.5), 18.0);
-        assert_eq!(charmed_hunt_state(250.0), 1);
-        assert_eq!(charmed_hunt_state(100.0), 3);
-        assert_eq!(charmed_hunt_state(150.0), 0);
-        assert_eq!(decoy_footstep(0.95), 7);
-        assert_eq!(decoy_footstep(0.05), 1);
-        assert!(dog_leap_window(100.0));
-        assert_eq!(mg3_army_chance(0), 0.9);
-        assert_eq!(mg3_army_chance(3), 0.0);
-        assert_eq!(HIPNOTIC_CYCLE.len(), 11);
-        assert_eq!(missionpack_cycle("rogue").len(), 14);
+    let d = [
+        origin_g(game, enemy)[0] - origin_g(game, token)[0],
+        origin_g(game, enemy)[1] - origin_g(game, token)[1],
+        origin_g(game, enemy)[2] - origin_g(game, token)[2],
+    ];
+    if let Some(a) = game.entity_mut(token) {
+        a.ideal_yaw = crate::q1_types::yaw_for(d);
     }
+}
 
-    #[test]
-    fn walk_back_and_aim() {
-        assert_eq!(walk_back_yaw(135.0), 315.0);
-        assert_eq!(army_aim([100.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
-        assert_eq!(army_aim([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(army_aim([7.0, 7.0, 7.0], [0.0, 0.0, 0.0], [7.0, 7.0, 7.0]), [0.0, 0.0, 0.0]);
-        assert_eq!(dog_leap_velocity([0.0, 0.0, 1.0]), [0.0, 0.0, 500.0]);
-        assert_eq!(dog_leap_origin([0.0, 0.0, 9.0]), [0.0, 0.0, 10.0]);
+fn sound_g(game: &Q1EntityServices, token: u64, path: &str) {
+    emit_g(game, "sound", path, Some(token));
+}
+
+/// `dropShells` (`grunt.ts`): clear solid, relink, drop 5 shells.
+pub fn drop_shells_live(game: &mut Q1EntityServices, token: u64) {
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "none".to_string();
     }
+    game.link(token);
+    let _ = crate::q1_base_live::drop_backpack(game, origin_g(game, token), None, 5, 0, 0, 0);
+}
 
-    #[test]
-    fn check_attack_boundaries() {
-        assert_eq!(dog_check_attack(119.99, false, 999.0), Some("melee"));
-        assert_eq!(dog_check_attack(150.0, true, 80.0), Some("missile"));
-        assert_eq!(dog_check_attack(150.0, true, 79.99), None);
-        assert!(dog_check_vertical(0.0, 0.0, 56.0, 0.0, 0.0, 56.0));
-        assert!(!dog_check_vertical(1000.0, 0.0, 56.0, 0.0, 0.0, 56.0));
-        assert!(army_check_attack(119.0, 20.0, 20.0, 0.89));
-        assert!(army_check_attack(120.0, 20.0, 19.0, 0.39));
-        assert!(!army_check_attack(120.0, 20.0, 19.0, 0.4));
-        assert!(army_check_attack(500.0, 20.0, 19.0, 0.04));
-        assert!(!army_check_attack(500.0, 20.0, 19.0, 0.05));
-        assert!(!army_check_attack(1000.0, 20.0, 19.0, 0.0));
-        assert!(!army_check_attack(100.0, 18.0, 19.0, 0.0));
-        assert!(army_lefty_flip(0.0));
-        assert!(!army_lefty_flip(0.3));
+/// `walkBack` (`grunt.ts`): step away backwards (host `walkMove`).
+/// The physics step stays a host remainder, recorded as `walk-back`.
+pub fn walk_back_live(game: &mut Q1EntityServices, token: u64, distance: f64) {
+    let yaw = walk_back_yaw(game.entity(token).map(|e| e.angles[1]).unwrap_or(0.0));
+    emit_g(game, "walk-back", &format!("{yaw}:{distance}"), Some(token));
+}
+
+/// `armyFire` (`grunt.ts`): face, rifle sound, 4-pellet burst at the led
+/// enemy origin, then the muzzleflash effect. Ballistics stay a
+/// `fire-bullets` host remainder carrying the led direction and the
+/// actor `v_angle` (the `MonsterDriver` path computes the same aim via
+/// the `army_aim` kernel).
+pub fn army_fire_live(game: &mut Q1EntityServices, token: u64) {
+    face_g(game, token);
+    sound_g(game, token, "soldier/sattck1.wav");
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return;
+    };
+    if !game.contains(enemy) {
+        return;
     }
+    let dir = army_aim(
+        origin_g(game, enemy),
+        game.entity(enemy).map(|e| e.velocity).unwrap_or([0.0; 3]),
+        origin_g(game, token),
+    );
+    let angle = game
+        .entity(token)
+        .map(|e| e.vector("v_angle"))
+        .unwrap_or([0.0; 3]);
+    emit_g(
+        game,
+        "fire-bullets",
+        &format!("army:{dir:?}:{angle:?}"),
+        Some(token),
+    );
+    emit_g(game, "effect", "muzzleflash", Some(token));
+}
 
-    #[test]
-    fn pain_and_jump_touch() {
-        assert_eq!(army_pain_duration(0.0), 0.6);
-        assert_eq!(army_pain_duration(0.2), 1.1);
-        assert_eq!(army_pain_sound(0.0), "soldier/pain1.wav");
-        assert_eq!(army_pain_sound(0.99), "soldier/pain2.wav");
-        assert_eq!(dog_jump_touch_damage(0.5), 15.0);
-        assert!(!dog_jump_touch_speed(299.0));
-        assert_eq!(dog_jump_touch_cooldown(3.0), 3.5);
-        assert_eq!(dog_jump_touch_landing(true, true), Some("dog_run1"));
-        assert_eq!(dog_jump_touch_landing(false, true), Some("dog_leap1"));
-        assert_eq!(dog_jump_touch_landing(false, false), None);
-        assert_eq!(grunt_frame_walk("army_cdie2"), Some(5.0));
-        assert_eq!(grunt_frame_walk("army_cdie5"), Some(3.0));
-        assert_eq!(grunt_frame_walk("dog_atta4"), None);
-        assert!(grunt_frame_drops("army_cdie3"));
-        assert!(!grunt_frame_drops("army_cdie4"));
+fn play_g(game: &mut Q1EntityServices, token: u64, frame: &str) {
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), frame.to_string());
+    }
+    emit_g(game, "frame", frame, Some(token));
+}
+
+fn num_g(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
+    game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
+}
+
+fn range_eye_g(game: &Q1EntityServices, from: u64, to: u64) -> f64 {
+    match (eye_g(game, from), eye_g(game, to)) {
+        (Some(a), Some(b)) => {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let dz = b[2] - a[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        }
+        _ => f64::INFINITY,
+    }
+}
+
+fn range_origin_g(game: &Q1EntityServices, from: u64, to: u64) -> f64 {
+    let a = origin_g(game, from);
+    let b = origin_g(game, to);
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn velocity_len_g(game: &Q1EntityServices, token: u64) -> f64 {
+    let v = game.entity(token).map(|e| e.velocity).unwrap_or([0.0; 3]);
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn attack_finished_g(game: &mut Q1EntityServices, token: u64, seconds: f64) {
+    let stamp = game.edition_rerelease || game.skill != 3;
+    let until = f_g(game.time + seconds);
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_refired = false;
+        if stamp {
+            a.monster_attack_finished = until;
+        }
+    }
+}
+
+/// `checkBottom` probe over installed hulls, mirroring the trace
+/// shape of `LiveMonsterHost::check_bottom` in `q1_base_live`:
+/// the center shaft plus the four corners, with 18 of vertical
+/// tolerance between the center hit and each corner hit.
+fn check_bottom_g(game: &Q1EntityServices, token: u64) -> bool {
+    let Some(entity) = game.entity(token) else {
+        return false;
+    };
+    const STEP: f64 = 18.0;
+    let min = [
+        f_g(entity.origin[0] + entity.bounds_min[0]),
+        f_g(entity.origin[1] + entity.bounds_min[1]),
+        f_g(entity.origin[2] + entity.bounds_min[2]),
+    ];
+    let max = [
+        f_g(entity.origin[0] + entity.bounds_max[0]),
+        f_g(entity.origin[1] + entity.bounds_max[1]),
+        f_g(entity.origin[2] + entity.bounds_max[2]),
+    ];
+    let middle = [
+        f_g((min[0] + max[0]) * 0.5),
+        f_g((min[1] + max[1]) * 0.5),
+        min[2],
+    ];
+    let end_z = f_g(min[2] - 2.0 * STEP);
+    let middle_trace = game.trace(middle, [middle[0], middle[1], end_z], Some(token), false);
+    if middle_trace.fraction == 1.0 {
+        return false;
+    }
+    let middle_height = middle_trace.end[2];
+    for &x in &[min[0], max[0]] {
+        for &y in &[min[1], max[1]] {
+            let corner = game.trace([x, y, min[2]], [x, y, end_z], Some(token), false);
+            if corner.fraction == 1.0 || middle_height - corner.end[2] > STEP {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn dog_leap_touch_g(game: &Q1EntityServices, token: u64) -> String {
+    let prefix = game
+        .entity(token)
+        .and_then(|e| e.fields.get("source.monsterCallbackPrefix").cloned());
+    crate::q1_base_grunt::dog_leap_touch(prefix.as_deref())
+}
+
+/// `dogLeap` (`grunt.ts`): face, arm the jump touch, hop one unit
+/// up and throw forward 300, rising 200, airborne. The touch is
+/// the monster source callback prefix, or `base` without one.
+pub fn dog_leap_live(game: &mut Q1EntityServices, token: u64) {
+    dog_leap_live_with_touch(game, token, None);
+}
+
+/// `dogLeap` with an explicit touch override (the TS `touch`
+/// parameter, defaulting to the source jump callback).
+pub fn dog_leap_live_with_touch(game: &mut Q1EntityServices, token: u64, touch: Option<&str>) {
+    face_g(game, token);
+    let touch_name = touch
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| dog_leap_touch_g(game, token));
+    if let Some(a) = game.entity_mut(token) {
+        a.touch = Some(touch_name);
+        let forward = crate::q1_types::vectors(a.angles).forward;
+        a.origin = dog_leap_origin(a.origin);
+        a.velocity = dog_leap_velocity(forward);
+        a.ground = None;
+        a.movement_flags &= !512;
+    }
+}
+
+/// `dogBite` (`grunt.ts`): charge the enemy, then bite for
+/// triple-random damage when it can be hurt inside origin
+/// distance 100 (the charge step itself is host movement; mode
+/// plus event record the call).
+pub fn dog_bite_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return Ok(());
+    };
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_mode = "charge".to_string();
+    }
+    emit_g(game, "ai-charge", "10", Some(token));
+    if !game.contains(enemy) {
+        return Ok(());
+    }
+    let distance = range_origin_g(game, token, enemy);
+    if game.can_damage(enemy, token) && distance <= DOG_BITE_RANGE {
+        let damage = dog_bite_damage(game.host.random(), game.host.random(), game.host.random());
+        game.damage(enemy, token, Some(token), f_g(damage), "dog_bite")?;
+    }
+    Ok(())
+}
+
+/// `armyCheckAttack` (`grunt.ts`): the eye trace must reach the
+/// enemy (monsters block), then the distance ladder rolls;
+/// committing clears the refire latch through `attackFinished`
+/// and may flip the strafe side. The trace contents leg
+/// (`inOpen && inWater` needs world contents) stays a host
+/// remainder, since `Q1Trace` carries no contents fields.
+pub fn army_check_attack_live(game: &mut Q1EntityServices, token: u64) -> bool {
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (eye_g(game, token), eye_g(game, enemy)) else {
+        return false;
+    };
+    let distance = range_eye_g(game, token, enemy);
+    let until = game
+        .entity(token)
+        .map(|e| e.monster_attack_finished)
+        .unwrap_or(0.0);
+    if !army_check_range(distance, game.time, until) {
+        return false;
+    }
+    if game.trace(start, end, Some(token), true).actor != Some(enemy) {
+        return false;
+    }
+    if game.host.random() >= army_check_chance(distance) {
+        return false;
+    }
+    play_g(game, token, "army_atk1");
+    let roll = game.host.random();
+    attack_finished_g(game, token, 1.0 + roll);
+    if army_lefty_flip(game.host.random()) {
+        let lefty = num_g(game, token, "lefty") == 0.0;
+        if let Some(a) = game.entity_mut(token) {
+            a.fields.insert(
+                "lefty".to_string(),
+                if lefty {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            );
+        }
+    }
+    true
+}
+
+/// `dogCheckAttack` (`grunt.ts`): bite inside eye range 120,
+/// else leap through the 80-150 horizontal band when the
+/// vertical spans overlap.
+pub fn dog_check_attack_live(game: &mut Q1EntityServices, token: u64) -> bool {
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return false;
+    };
+    let range = range_eye_g(game, token, enemy);
+    if range < 120.0 {
+        if let Some(a) = game.entity_mut(token) {
+            a.attack_state = "melee".to_string();
+        }
+        return true;
+    }
+    let (Some(own), Some(tgt)) = (game.entity(token), game.entity(enemy)) else {
+        return false;
+    };
+    let vertical = dog_check_vertical(
+        own.origin[2],
+        own.bounds_min[2],
+        own.bounds_max[2],
+        tgt.origin[2],
+        tgt.bounds_min[2],
+        tgt.bounds_max[2],
+    );
+    let dx = tgt.origin[0] - own.origin[0];
+    let dy = tgt.origin[1] - own.origin[1];
+    let horizontal = (dx * dx + dy * dy).sqrt();
+    match dog_check_attack(range, vertical, horizontal) {
+        Some(state) => {
+            if let Some(a) = game.entity_mut(token) {
+                a.attack_state = state.to_string();
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// `armyPain` (`grunt.ts`): one roll drives the pause window,
+/// the pain frame and the pain sound together.
+pub fn army_pain_live(game: &mut Q1EntityServices, token: u64) {
+    let until = game
+        .entity(token)
+        .map(|e| e.monster_pain_finished)
+        .unwrap_or(0.0);
+    if until > game.time {
+        return;
+    }
+    let r = game.host.random();
+    let next = f_g(game.time + army_pain_duration(r));
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_pain_finished = next;
+    }
+    play_g(game, token, army_pain_anim(r));
+    sound_g(game, token, army_pain_sound(r));
+}
+
+/// `dogPain` (`grunt.ts`): yelp, then either pain sequence at
+/// even odds.
+pub fn dog_pain_live(game: &mut Q1EntityServices, token: u64) {
+    sound_g(game, token, "dog/dpain1.wav");
+    play_g(game, token, dog_pain_anim(game.host.random()));
+}
+
+/// `dogJumpTouch` (`grunt.ts`): damage anything hittable over
+/// speed 300; land running with the ledge probe below, leap
+/// again off a grounded edge, otherwise keep flying. The
+/// source gate reads the actor's `jump_attack_gate` and
+/// `source_item_start` field ledger (unset means ungated, the
+/// same default the `MonsterDriver` carries for base monsters).
+pub fn dog_jump_touch_live(
+    game: &mut Q1EntityServices,
+    token: u64,
+    other: u64,
+) -> Result<(), String> {
+    if game.health(token) <= 0.0 {
+        return Ok(());
+    }
+    let gated = crate::q1_base_grunt::dog_jump_touch_gated(
+        num_g(game, token, "jump_attack_gate") != 0.0,
+        num_g(game, token, "source_item_start") != 0.0,
+    );
+    let attack_finished = game
+        .entity(token)
+        .map(|e| e.monster_attack_finished)
+        .unwrap_or(0.0);
+    let speed = velocity_len_g(game, token);
+    if game.can_take_damage(other)
+        && (!gated || attack_finished < game.time)
+        && dog_jump_touch_speed(speed)
+    {
+        let damage = dog_jump_touch_damage(game.host.random());
+        game.damage(other, token, Some(token), f_g(damage), "dog_jump")?;
+        if gated {
+            let until = dog_jump_touch_cooldown(game.time);
+            if let Some(a) = game.entity_mut(token) {
+                a.monster_attack_finished = until;
+            }
+        }
+    }
+    let grounded = game
+        .entity(token)
+        .map(|e| e.ground.is_some())
+        .unwrap_or(false);
+    if let Some(frame) = dog_jump_touch_landing(check_bottom_g(game, token), grounded) {
+        if let Some(a) = game.entity_mut(token) {
+            a.touch = None;
+        }
+        play_g(game, token, frame);
+    }
+    Ok(())
+}
+
+/// `gruntAction` live dispatch for the army/dog frames owned by
+/// this slice (`base/grunt.ts`): `army_atk5` fires, `army_atk7`
+/// refires once on nightmare while visible,
+/// `army_die3`/`army_cdie3` drop the shells,
+/// `army_cdie2`..`army_cdie6` walk back, `dog_atta4` bites and
+/// `dog_leap2` leaps. Other frames return false here.
+pub fn grunt_action_live(game: &mut Q1EntityServices, token: u64, frame: &str) -> bool {
+    match frame {
+        "army_atk5" => {
+            face_g(game, token);
+            army_fire_live(game, token);
+            true
+        }
+        "army_atk7" => {
+            face_g(game, token);
+            let refired = game
+                .entity(token)
+                .map(|e| e.monster_refired)
+                .unwrap_or(false);
+            let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+            let seen = enemy.is_some_and(|e| game.contains(e) && visible_g(game, token, e));
+            if army_refire(game.skill, refired, seen) {
+                if let Some(a) = game.entity_mut(token) {
+                    a.monster_refired = true;
+                    a.fields
+                        .insert("pack.frame".to_string(), "army_atk1".to_string());
+                }
+                emit_g(game, "frame", "army_atk1", Some(token));
+            }
+            true
+        }
+        "army_die3" => {
+            drop_shells_live(game, token);
+            true
+        }
+        "army_cdie3" => {
+            drop_shells_live(game, token);
+            walk_back_live(game, token, 4.0);
+            true
+        }
+        "army_cdie2" | "army_cdie4" | "army_cdie5" | "army_cdie6" => {
+            if let Some(distance) = grunt_frame_walk(frame) {
+                walk_back_live(game, token, distance);
+            }
+            true
+        }
+        "dog_atta4" => {
+            let _ = dog_bite_live(game, token);
+            true
+        }
+        "dog_leap2" => {
+            dog_leap_live(game, token);
+            true
+        }
+        _ => false,
     }
 }

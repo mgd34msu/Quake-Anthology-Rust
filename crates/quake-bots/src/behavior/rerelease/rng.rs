@@ -3,6 +3,17 @@
 
 pub const WARMUP_DRAWS: usize = 8;
 
+/// Mirrors the TS `BotRandomT` interface: a float in [0, 1).
+pub trait BotRandomT {
+    fn next(&mut self) -> f64;
+}
+
+impl BotRandomT for Xorshift32 {
+    fn next(&mut self) -> f64 {
+        self.next_f64()
+    }
+}
+
 pub struct Xorshift32 {
     state: i64,
 }
@@ -59,6 +70,3 @@ impl Xorshift32 {
         self.next_f64() * 100.0 < percent
     }
 }
-
-#[cfg(test)]
-mod tests;

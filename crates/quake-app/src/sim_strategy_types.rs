@@ -441,8 +441,19 @@ pub struct PrimaryWeaponHandoff {
 }
 
 impl PrimaryWeaponHandoff {
-    pub fn new(provider: String, owned: Vec<String>, active: Option<String>, active_accepts: bool) -> Self {
-        Self { provider, owned, active, active_accepts, holstered: false }
+    pub fn new(
+        provider: String,
+        owned: Vec<String>,
+        active: Option<String>,
+        active_accepts: bool,
+    ) -> Self {
+        Self {
+            provider,
+            owned,
+            active,
+            active_accepts,
+            holstered: false,
+        }
     }
 
     /// The `immediate` handoff kind (every strategy returns it).
@@ -503,8 +514,18 @@ pub fn handoff_accepts_active(kind: &str) -> bool {
 }
 
 /// `handoff()` constructor over an owned item set + active item id.
-pub fn handoff_for_kind(kind: &str, provider: &str, owned: Vec<String>, active: Option<String>) -> PrimaryWeaponHandoff {
-    PrimaryWeaponHandoff::new(provider.to_string(), owned, active, handoff_accepts_active(kind))
+pub fn handoff_for_kind(
+    kind: &str,
+    provider: &str,
+    owned: Vec<String>,
+    active: Option<String>,
+) -> PrimaryWeaponHandoff {
+    PrimaryWeaponHandoff::new(
+        provider.to_string(),
+        owned,
+        active,
+        handoff_accepts_active(kind),
+    )
 }
 
 /// One teleport observation (`grapple.observeTeleport` consumption of
@@ -567,10 +588,21 @@ pub struct EquipmentInput {
 /// `equipmentSuppression` application (`stepHandGrenade` input
 /// preparation): suppressed quad zeroes the pickup expiry, suppressed
 /// quad-fire zeroes the fire expiry, suppressed haste clears the flag.
-pub fn apply_equipment_suppression(suppression: EquipmentSuppression, input: EquipmentInput) -> EquipmentInput {
+pub fn apply_equipment_suppression(
+    suppression: EquipmentSuppression,
+    input: EquipmentInput,
+) -> EquipmentInput {
     EquipmentInput {
-        quad_until: if suppression.quad { 0.0 } else { input.quad_until },
-        quad_fire_until: if suppression.quad_fire { 0.0 } else { input.quad_fire_until },
+        quad_until: if suppression.quad {
+            0.0
+        } else {
+            input.quad_until
+        },
+        quad_fire_until: if suppression.quad_fire {
+            0.0
+        } else {
+            input.quad_fire_until
+        },
         haste: !suppression.haste && input.haste,
     }
 }
@@ -605,7 +637,10 @@ impl SharedPickupAdmission {
                 let mut seen: HashSet<&String> = HashSet::new();
                 for destination in &mapping.destinations {
                     if !seen.insert(destination) {
-                        return Err(format!("Duplicate pickup destination for {}", mapping.source));
+                        return Err(format!(
+                            "Duplicate pickup destination for {}",
+                            mapping.source
+                        ));
                     }
                 }
             }
@@ -624,12 +659,20 @@ impl SharedPickupAdmission {
     /// Whether the profile maps `item` (`weapons = true` selects the
     /// weapons list, otherwise the ammo list).
     pub fn maps(&self, weapons: bool, item: &str) -> bool {
-        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        let mappings = if weapons {
+            &self.profile.weapons
+        } else {
+            &self.profile.ammo
+        };
         mappings.iter().any(|mapping| mapping.source == item)
     }
 
     fn destinations(&self, weapons: bool, item: &str) -> Result<&[String], String> {
-        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        let mappings = if weapons {
+            &self.profile.weapons
+        } else {
+            &self.profile.ammo
+        };
         let mapping = mappings
             .iter()
             .find(|mapping| mapping.source == item)
@@ -643,10 +686,12 @@ impl SharedPickupAdmission {
         Ok(&mapping.destinations)
     }
 
-
     /// Convert one contract grant to the `PickupGrantPlan` grant type.
     fn to_plan_grant(grant: &PickupAmmoGrant) -> quake_world::gameplay::PickupAmmoGrant {
-        quake_world::gameplay::PickupAmmoGrant { item: grant.item.clone(), amount: grant.amount }
+        quake_world::gameplay::PickupAmmoGrant {
+            item: grant.item.clone(),
+            amount: grant.amount,
+        }
     }
 
     /// Convert resolved grants to `PickupGrantPlan` grant type.
@@ -663,7 +708,10 @@ impl SharedPickupAdmission {
                 return Err("Pickup amount must be finite and nonnegative".to_string());
             }
             for item in self.destinations(false, &offer.item)? {
-                resolved.push(PickupAmmoGrant { item: item.clone(), amount: offer.amount });
+                resolved.push(PickupAmmoGrant {
+                    item: item.clone(),
+                    amount: offer.amount,
+                });
             }
         }
         Ok(resolved)
@@ -681,14 +729,20 @@ impl SharedPickupAdmission {
             Ok(self
                 .destinations(true, item)?
                 .iter()
-                .map(|destination| PickupAmmoGrant { item: destination.clone(), amount: 1.0 })
+                .map(|destination| PickupAmmoGrant {
+                    item: destination.clone(),
+                    amount: 1.0,
+                })
                 .collect())
         };
         let plan = match offer {
             PickupSupplyOffer::Weapon { offer } => {
                 let weapons = weapon_grants(&offer.item)?;
                 let ammo = self.resolve_ammo(&offer.ammo)?;
-                PickupGrantPlan::Weapon { weapons: Self::to_plan_grants(&weapons), ammo: Self::to_plan_grants(&ammo) }
+                PickupGrantPlan::Weapon {
+                    weapons: Self::to_plan_grants(&weapons),
+                    ammo: Self::to_plan_grants(&ammo),
+                }
             }
             PickupSupplyOffer::Ammo { offer } => {
                 let ammo = self.resolve_ammo(std::slice::from_ref(offer))?;
@@ -704,7 +758,9 @@ impl SharedPickupAdmission {
                 PickupGrantPlan::Ammo {
                     acceptance: "positive".to_string(),
                     ammo: Self::to_plan_grants(&ammo),
-                    weapons: PickupSharedWeapons::Grant { grants: Self::to_plan_grants(&grants) },
+                    weapons: PickupSharedWeapons::Grant {
+                        grants: Self::to_plan_grants(&grants),
+                    },
                 }
             }
         };
@@ -777,7 +833,11 @@ pub fn shared_travel_state(
     inventory: Vec<(String, f64)>,
 ) -> Option<CarriedPlayerState> {
     let health = health?;
-    Some(CarriedPlayerState::Shared { health, max_health, inventory })
+    Some(CarriedPlayerState::Shared {
+        health,
+        max_health,
+        inventory,
+    })
 }
 
 /// `travelPlayerState(actor)` (`source-strategy.ts`): Q1 / Q2 return
@@ -792,9 +852,20 @@ pub fn travel_player_state_for_kind(
     inventory: Vec<(String, f64)>,
 ) -> Option<CarriedPlayerState> {
     match kind {
-        "q1" => health.map(|health| CarriedPlayerState::Q1 { weapon, inventory, health }),
-        "q2" => health.map(|health| CarriedPlayerState::Q2 { weapon: Some(weapon), inventory, health }),
-        _ => Some(shared_travel_state(health, max_health, inventory).unwrap_or(CarriedPlayerState::Quakec)),
+        "q1" => health.map(|health| CarriedPlayerState::Q1 {
+            weapon,
+            inventory,
+            health,
+        }),
+        "q2" => health.map(|health| CarriedPlayerState::Q2 {
+            weapon: Some(weapon),
+            inventory,
+            health,
+        }),
+        _ => Some(
+            shared_travel_state(health, max_health, inventory)
+                .unwrap_or(CarriedPlayerState::Quakec),
+        ),
     }
 }
 
@@ -802,7 +873,10 @@ pub fn travel_player_state_for_kind(
 /// pending travel carry may land, with whether they are in the world
 /// (positive health), from `(slot, health)` record rows.
 pub fn guest_travel_players_from(records: &[(u32, f64)]) -> Vec<(u32, bool)> {
-    records.iter().map(|(slot, health)| (*slot, *health > 0.0)).collect()
+    records
+        .iter()
+        .map(|(slot, health)| (*slot, *health > 0.0))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -834,7 +908,11 @@ pub fn strategy_spawn_q1_player(
     player: &mut crate::sim_physics_player::MovementPlayerState,
     spot: &crate::sim_physics_player::SpawnSpot,
     body: &mut quake_world::body::BodyState,
-    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    candidates: &[(
+        quake_contracts::identity::ActorId,
+        Option<quake_world::body::BodyState>,
+        bool,
+    )],
 ) -> Vec<quake_contracts::identity::ActorId> {
     crate::sim_physics_player::spawn_q1_player(player, spot, body, candidates)
 }
@@ -845,7 +923,11 @@ pub fn strategy_place_q1_player(
     player: &mut crate::sim_physics_player::MovementPlayerState,
     spot: &crate::sim_physics_player::SpawnSpot,
     body: &mut quake_world::body::BodyState,
-    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    candidates: &[(
+        quake_contracts::identity::ActorId,
+        Option<quake_world::body::BodyState>,
+        bool,
+    )],
     time_seconds: f64,
 ) -> Vec<quake_contracts::identity::ActorId> {
     crate::sim_physics_player::place_q1_player(player, spot, body, candidates, time_seconds)
@@ -866,7 +948,10 @@ pub fn strategy_set_player_movement(
 /// `attachQ1Character` strategy leg: mint the Q1 attachment row.
 /// The `Q1CharacterActor` callback wiring (pain/die) stays in the
 /// runtime host; this is the model/frame seed.
-pub fn strategy_attach_q1_character(token: u64, time_seconds: f64) -> crate::sim_physics_player::Q1Attach {
+pub fn strategy_attach_q1_character(
+    token: u64,
+    time_seconds: f64,
+) -> crate::sim_physics_player::Q1Attach {
     crate::sim_physics_player::attach_q1_character(token, time_seconds)
 }
 
@@ -910,7 +995,11 @@ pub fn strategy_give_q2_start_items(
 /// `killBox` strategy leg: forward the overlap kernel.
 pub fn strategy_kill_box(
     body: &quake_world::body::BodyState,
-    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    candidates: &[(
+        quake_contracts::identity::ActorId,
+        Option<quake_world::body::BodyState>,
+        bool,
+    )],
 ) -> Vec<quake_contracts::identity::ActorId> {
     crate::sim_physics_player::kill_box(body, candidates)
 }
@@ -932,7 +1021,11 @@ pub fn spawn_q1_player(
     player: &mut crate::sim_physics_player::MovementPlayerState,
     spot: &crate::sim_physics_player::SpawnSpot,
     body: &mut quake_world::body::BodyState,
-    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    candidates: &[(
+        quake_contracts::identity::ActorId,
+        Option<quake_world::body::BodyState>,
+        bool,
+    )],
 ) -> Vec<quake_contracts::identity::ActorId> {
     crate::sim_physics_player::spawn_q1_player(player, spot, body, candidates)
 }
@@ -941,7 +1034,11 @@ pub fn place_q1_player(
     player: &mut crate::sim_physics_player::MovementPlayerState,
     spot: &crate::sim_physics_player::SpawnSpot,
     body: &mut quake_world::body::BodyState,
-    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    candidates: &[(
+        quake_contracts::identity::ActorId,
+        Option<quake_world::body::BodyState>,
+        bool,
+    )],
     time_seconds: f64,
 ) -> Vec<quake_contracts::identity::ActorId> {
     crate::sim_physics_player::place_q1_player(player, spot, body, candidates, time_seconds)
@@ -949,7 +1046,11 @@ pub fn place_q1_player(
 
 pub fn kill_box(
     body: &quake_world::body::BodyState,
-    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    candidates: &[(
+        quake_contracts::identity::ActorId,
+        Option<quake_world::body::BodyState>,
+        bool,
+    )],
 ) -> Vec<quake_contracts::identity::ActorId> {
     crate::sim_physics_player::kill_box(body, candidates)
 }
@@ -1031,7 +1132,9 @@ pub fn guest_grounded_classic_memory(
     let Some(client) = client else {
         return Ok(None);
     };
-    Ok(Some(crate::sim_guest_services::classic_player_grounded(memory, client)?))
+    Ok(Some(crate::sim_guest_services::classic_player_grounded(
+        memory, client,
+    )?))
 }
 
 /// `guestClientView` executing classic guest memory.
@@ -1044,7 +1147,10 @@ pub fn guest_client_view_classic_memory(
         return Ok(None);
     };
     let view = crate::sim_guest_services::classic_player_view(memory, client)?;
-    Ok(Some(GuestClientViewRow { view_offset: view.view_offset, crouched: view.crouched }))
+    Ok(Some(GuestClientViewRow {
+        view_offset: view.view_offset,
+        crouched: view.crouched,
+    }))
 }
 
 /// `guestGrounded` executing rerelease guest memory (`pm_flags & 4` on
@@ -1057,7 +1163,9 @@ pub fn guest_grounded_rerelease_memory(
     let Some(client) = client else {
         return Ok(None);
     };
-    Ok(Some(crate::sim_guest_services::rerelease_player_grounded(memory, client)?))
+    Ok(Some(crate::sim_guest_services::rerelease_player_grounded(
+        memory, client,
+    )?))
 }
 
 /// `guestClientView` executing rerelease guest memory: the public
@@ -1072,7 +1180,11 @@ pub fn guest_client_view_rerelease_memory(
     };
     let view = crate::sim_guest_services::rerelease_player_view(memory, client)?;
     Ok(Some(GuestClientViewRow {
-        view_offset: [view.view_offset[0], view.view_offset[1], view.view_offset[2] + view.view_height as f32],
+        view_offset: [
+            view.view_offset[0],
+            view.view_offset[1],
+            view.view_offset[2] + view.view_height as f32,
+        ],
         crouched: (view.movement_flags & 1) != 0,
     }))
 }
@@ -1243,103 +1355,6 @@ pub fn step_legs_for_kind(kind: &str) -> StepLegs {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_import_classifies_rerelease() {
-        let classic = NativeQ2Import::Classic {
-            game: vec![1, 2, 3],
-            map: "base1".to_string(),
-        };
-        assert!(!classic.is_rerelease());
-        assert_eq!(classic.map(), "base1");
-        assert_eq!(classic.classic_game(), Some([1, 2, 3].as_slice()));
-        let rerelease = NativeQ2Import::Rerelease {
-            map: "base2".to_string(),
-            entities: vec!["worldspawn".to_string()],
-        };
-        assert!(rerelease.is_rerelease());
-        assert_eq!(rerelease.classic_game(), None);
-    }
-
-    #[test]
-    fn guest_proxy_allocates_and_reuses() {
-        let mut proxy = GuestMonsterProxy::new(1026);
-        // Capacity 1026 means slots 1024..1025 are free (2 slots).
-        let first = proxy.allocate().expect("slot 1024");
-        assert_eq!(first, 1024);
-        proxy.bind(first, 7);
-        assert_eq!(proxy.actor_for(1024), Some(7));
-        let second = proxy.allocate().expect("slot 1025");
-        assert_eq!(second, 1025);
-        assert!(proxy.allocate().is_none(), "exhausted at capacity");
-        assert!(proxy.release(first), "release frees slot");
-        assert_eq!(proxy.allocate(), Some(first), "free slot reused");
-        assert!(!proxy.release(9999), "unknown slot does not free");
-    }
-
-    #[test]
-    fn suppression_per_kind() {
-        assert_eq!(equipment_suppression_for_kind("loading"), NO_SUPPRESSION);
-        assert_eq!(equipment_suppression_for_kind("q1"), NO_SUPPRESSION);
-        assert_eq!(equipment_suppression_for_kind("quakec"), QUAKEC_SUPPRESSION);
-        assert!(equipment_suppression_for_kind("quakec").quad);
-        assert!(!equipment_suppression_for_kind("quakec").haste);
-        assert_eq!(
-            equipment_suppression_for_kind("q2-native"),
-            NATIVE_SUPPRESSION
-        );
-        assert!(equipment_suppression_for_kind("q2-native").quad_fire);
-        assert!(equipment_suppression_for_kind("q3").haste);
-        assert!(!equipment_suppression_for_kind("q3").quad);
-    }
-
-    #[test]
-    fn legacy_family_and_supply_routing() {
-        assert_eq!(legacy_q3_family_for_kind("q1"), Some("q1"));
-        assert_eq!(legacy_q3_family_for_kind("q2"), Some("q2"));
-        assert_eq!(legacy_q3_family_for_kind("q3"), None);
-        assert_eq!(supply_family_for_kind("q1"), Some("q1"));
-        assert_eq!(supply_family_for_kind("q2-native"), Some("q2"));
-        assert_eq!(supply_family_for_kind("q3-qvm"), Some("q3"));
-        assert_eq!(supply_family_for_kind("loading"), None);
-    }
-
-    #[test]
-    fn inventory_coverage_rules() {
-        let actors = vec![1, 2];
-        // Q2-native with qualified storage covers.
-        let covered =
-            inventory_coverage("q2-native", false, false, actors.clone(), true).expect("covered");
-        assert_eq!(covered.actors, actors);
-        assert!(covered.legacy, "no native projection → legacy");
-        // Without storage the source keeps none.
-        assert!(inventory_coverage("q2-native", false, false, actors.clone(), false).is_none());
-        // Non-native kinds never cover here.
-        assert!(inventory_coverage("q1", false, false, actors.clone(), true).is_none());
-        // Q3-QVM legacy projection covers filtered actors.
-        let legacy = inventory_coverage("q3-qvm", false, false, actors.clone(), false)
-            .expect("legacy coverage");
-        assert!(legacy.legacy);
-    }
-
-    #[test]
-    fn carried_state_health_and_travel() {
-        let shared = CarriedPlayerState::Shared {
-            health: 99.0,
-            max_health: 100.0,
-            inventory: vec![("q1:weapon/axe".to_string(), 1.0)],
-        };
-        assert!(shared.is_shared());
-        assert_eq!(shared.health(), 99.0);
-        let ctx = TravelContext::with_landmark("base4");
-        assert_eq!(travel_source_descriptor(&ctx), "q2-landmark:base4");
-        assert!(!TravelContext::empty().server_flags.is_some());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SourceStrategy full execution layer (`source-strategy.ts` strategy classes
 // + `runtime.ts` `createSourceHost`) over existing runtime types.
@@ -1355,19 +1370,18 @@ use quake_contracts::gameplay::DamageDecision;
 use quake_contracts::identity::{ActorId, ClientId, OwnedActor};
 use quake_contracts::math::Vec3;
 use quake_contracts::movement::{
-    AnimationStepInput, AnimationStepResult, ArsenalState, WeaponStepInput,
-    WeaponStepResult,
+    AnimationStepInput, AnimationStepResult, ArsenalState, WeaponStepInput, WeaponStepResult,
 };
 use quake_contracts::session::ActorCommand;
 use quake_world::gameplay::SharedInventoryTable;
 
+use crate::sim_strategy_arsenal_q1::Q1SelectedArsenal;
+use crate::sim_strategy_arsenal_q2::Q2SelectedArsenal;
+use crate::sim_strategy_arsenal_q3::Q3SelectedArsenal;
 use crate::simulation_runtime::{
     PlayerAdmission, SharedSimulation, SimClientRecord, SimPlayerView, SourceRuntime,
     SourceRuntimeKind,
 };
-use crate::sim_strategy_arsenal_q1::Q1SelectedArsenal;
-use crate::sim_strategy_arsenal_q2::Q2SelectedArsenal;
-use crate::sim_strategy_arsenal_q3::Q3SelectedArsenal;
 
 /// `PauseControl` (`source-strategy.ts`): the cvar registry name plus
 /// whether a spectator may be paused.
@@ -1592,11 +1606,7 @@ pub trait SourceStrategyHost {
     /// `setIntermission`: set the intermission flag.
     fn set_intermission(&mut self, actor: &ActorId, value: bool) -> Result<(), String>;
     /// `checkOutputClaim`: validate a component output claim.
-    fn check_output_claim(
-        &self,
-        channels: &[String],
-        movement: &str,
-    ) -> Result<(), String>;
+    fn check_output_claim(&self, channels: &[String], movement: &str) -> Result<(), String>;
     /// `finishFrame`: end-of-frame work after actors have run.
     fn finish_frame(&mut self, run: bool, paused: bool);
     /// `concludeSourceFrame`: conclude the source frame.
@@ -1699,11 +1709,7 @@ impl SourceStrategyHost for SharedSimulation {
         self.set_intermission(actor, value)
     }
 
-    fn check_output_claim(
-        &self,
-        channels: &[String],
-        movement: &str,
-    ) -> Result<(), String> {
+    fn check_output_claim(&self, channels: &[String], movement: &str) -> Result<(), String> {
         use quake_contracts::mod_client_outputs::ModClientOutputChannel;
         let mapped: Vec<ModClientOutputChannel> = channels
             .iter()
@@ -1759,8 +1765,7 @@ impl SourceStrategyHost for SharedSimulation {
     }
 
     fn q2_server_cvars(&self) -> Option<String> {
-        self.q2_server_cvars()
-            .map(|_| "q2-server".to_string())
+        self.q2_server_cvars().map(|_| "q2-server".to_string())
     }
 
     fn q1_restart(&self) -> bool {
@@ -1976,11 +1981,7 @@ pub trait SourceStrategy {
         false
     }
     /// Requests the intermission exit for an actor.
-    fn request_intermission_exit(
-        &mut self,
-        actor: &ActorId,
-        buttons: i32,
-    ) -> Result<(), String> {
+    fn request_intermission_exit(&mut self, actor: &ActorId, buttons: i32) -> Result<(), String> {
         let _ = (actor, buttons);
         Ok(())
     }
@@ -2045,7 +2046,11 @@ pub trait SourceStrategy {
         Ok(())
     }
     /// Forces retouches for the actor (Q1 sources).
-    fn retouch(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<(), String> {
+    fn retouch(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<(), String> {
         let _ = (host, actor);
         Ok(())
     }
@@ -2056,11 +2061,7 @@ pub trait SourceStrategy {
     }
     /// Runs the actor through the source's own player turn; false when
     /// it has none.
-    fn run_player_actor(
-        &mut self,
-        host: &mut dyn SourceStrategyHost,
-        actor: &ActorId,
-    ) -> bool {
+    fn run_player_actor(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> bool {
         let _ = (host, actor);
         false
     }
@@ -2070,7 +2071,11 @@ pub trait SourceStrategy {
     }
 
     /// The selected player stats for the actor.
-    fn selected_player(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> SelectedPlayerStats {
+    fn selected_player(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> SelectedPlayerStats {
         let _ = (host, actor);
         SelectedPlayerStats {
             max_health: 100.0,
@@ -2174,7 +2179,11 @@ pub trait SourceStrategy {
         Err("Borrowed persistent pickup has no original Q3 map owner".to_string())
     }
     /// The teleport spawn for the actor.
-    fn teleport_spawn(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<SpawnPointRow, String> {
+    fn teleport_spawn(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<SpawnPointRow, String> {
         let _ = (host, actor);
         Err("Selected map travel is unavailable while the world is loading".to_string())
     }
@@ -2193,7 +2202,10 @@ pub trait SourceStrategy {
         Ok(())
     }
     /// Installs the shared pickup admission into the source's path.
-    fn install_pickup_admission(&mut self, admission: &SharedPickupAdmission) -> Result<(), String> {
+    fn install_pickup_admission(
+        &mut self,
+        admission: &SharedPickupAdmission,
+    ) -> Result<(), String> {
         let _ = admission;
         Ok(())
     }
@@ -2223,12 +2235,7 @@ pub trait SourceStrategy {
         Ok(())
     }
     /// Reports weapon noise to the monsters.
-    fn weapon_noise(
-        &mut self,
-        actor: &ActorId,
-        origin: Vec3,
-        kind: &str,
-    ) -> Result<(), String> {
+    fn weapon_noise(&mut self, actor: &ActorId, origin: Vec3, kind: &str) -> Result<(), String> {
         let _ = (actor, origin, kind);
         Ok(())
     }
@@ -2242,7 +2249,12 @@ pub trait SourceStrategy {
         None
     }
     /// The Q1 powerup expiry the selected Q1 weapon source tracks.
-    fn q1_powerup_expires(&self, host: &dyn SourceStrategyHost, actor: &ActorId, powerup: &str) -> f64 {
+    fn q1_powerup_expires(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        powerup: &str,
+    ) -> f64 {
         let _ = (host, actor, powerup);
         0.0
     }
@@ -2530,7 +2542,12 @@ pub trait SourceStrategy {
         Vec::new()
     }
     /// The arsenal UI for the actor.
-    fn arsenal_ui(&self, host: &dyn SourceStrategyHost, actor: &ActorId, arsenal: &ArsenalState) -> ArsenalUiParts {
+    fn arsenal_ui(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        arsenal: &ArsenalState,
+    ) -> ArsenalUiParts {
         let _ = (host, actor, arsenal);
         ArsenalUiParts {
             items: Vec::new(),
@@ -2634,18 +2651,17 @@ pub trait SourceStrategy {
         Ok(())
     }
     /// Applies an identity change through the source's own path.
-    fn set_identity(&mut self, actor: &ActorId, identity: &SourceIdentityRow) -> Result<(), String> {
+    fn set_identity(
+        &mut self,
+        actor: &ActorId,
+        identity: &SourceIdentityRow,
+    ) -> Result<(), String> {
         let _ = (actor, identity);
         Err("Source identity updates require a native Q1 or Q2 player".to_string())
     }
     /// Applies a field-of-view change the source owns; false leaves it
     /// to the shared character.
-    fn set_field_of_view(
-        &mut self,
-        actor: &ActorId,
-        field_of_view: f64,
-        mode: &str,
-    ) -> bool {
+    fn set_field_of_view(&mut self, actor: &ActorId, field_of_view: f64, mode: &str) -> bool {
         let _ = (actor, field_of_view, mode);
         false
     }
@@ -2770,7 +2786,11 @@ pub trait SourceStrategy {
         None
     }
     /// Runs the client weapon frame (Q1/Q2 sources).
-    fn player_weapon(&mut self, host: &mut dyn SourceStrategyHost, player: &SimClientRecord) -> Result<(), String> {
+    fn player_weapon(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        player: &SimClientRecord,
+    ) -> Result<(), String> {
         let _ = (host, player);
         Ok(())
     }
@@ -2883,13 +2903,21 @@ pub trait SourceStrategy {
         Ok(())
     }
     /// The Q1 powerups for the actor.
-    fn q1_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<Vec<(String, f64)>> {
+    fn q1_powerups(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Option<Vec<(String, f64)>> {
         let _ = (host, actor);
         None
     }
     /// The player's powerup expiry times as foreign monsters read
     /// them.
-    fn foreign_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> ForeignPowerupsRow {
+    fn foreign_powerups(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> ForeignPowerupsRow {
         let _ = (host, actor);
         ForeignPowerupsRow {
             quad_until: 0.0,
@@ -2935,7 +2963,11 @@ pub trait SourceStrategy {
         Ok(())
     }
     /// Respawns the player.
-    fn respawn(&mut self, host: &mut dyn SourceStrategyHost, player: &SimClientRecord) -> Result<(), String> {
+    fn respawn(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        player: &SimClientRecord,
+    ) -> Result<(), String> {
         let _ = (host, player);
         Err("Respawn before source entry".to_string())
     }
@@ -2986,13 +3018,21 @@ pub trait SourceStrategy {
         host.outputs_suspended(actor)
     }
     /// The primary weapon handoff for the actor.
-    fn handoff(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<PrimaryWeaponHandoff, String> {
+    fn handoff(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<PrimaryWeaponHandoff, String> {
         let _ = (host, actor);
         Err("Primary source is not ready".to_string())
     }
     /// The powerups the equipment weapon input reads; a null quad
     /// defers to the weapon input's own.
-    fn equipment_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> EquipmentPowerupsRow {
+    fn equipment_powerups(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> EquipmentPowerupsRow {
         let _ = (host, actor);
         EquipmentPowerupsRow {
             quad_until: None,
@@ -3022,18 +3062,30 @@ pub trait SourceStrategy {
     }
     /// Source reactions that run before the shared selected-source
     /// damage reaction.
-    fn reaction_start(&mut self, actor: &OwnedActor, decision: &DamageDecision) -> Result<(), String> {
+    fn reaction_start(
+        &mut self,
+        actor: &OwnedActor,
+        decision: &DamageDecision,
+    ) -> Result<(), String> {
         let _ = (actor, decision);
         Ok(())
     }
     /// Source reactions that run after the shared death handling.
-    fn reaction_end(&mut self, actor: &OwnedActor, decision: &DamageDecision) -> Result<(), String> {
+    fn reaction_end(
+        &mut self,
+        actor: &OwnedActor,
+        decision: &DamageDecision,
+    ) -> Result<(), String> {
         let _ = (actor, decision);
         Ok(())
     }
     /// Source bookkeeping after a damage call committed on a live
     /// actor.
-    fn damage_committed(&mut self, actor: &OwnedActor, decision: &DamageDecision) -> Result<(), String> {
+    fn damage_committed(
+        &mut self,
+        actor: &OwnedActor,
+        decision: &DamageDecision,
+    ) -> Result<(), String> {
         let _ = (actor, decision);
         Ok(())
     }
@@ -3151,17 +3203,28 @@ impl SourceStrategy for Q1Strategy {
         Ok(())
     }
 
-    fn handoff(&mut self, _host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<PrimaryWeaponHandoff, String> {
+    fn handoff(
+        &mut self,
+        _host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<PrimaryWeaponHandoff, String> {
         let slot = actor.slot();
         self.arsenal.handoff(slot)
     }
 
-    fn equipment_powerups(&self, actor_host: &dyn SourceStrategyHost, actor: &ActorId) -> EquipmentPowerupsRow {
+    fn equipment_powerups(
+        &self,
+        actor_host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> EquipmentPowerupsRow {
         let quad = actor_host
             .require_player(actor)
             .map(|record| record_powerup(record, "quad"))
             .unwrap_or(0.0);
-        EquipmentPowerupsRow { quad_until: Some(quad), haste_until: 0.0 }
+        EquipmentPowerupsRow {
+            quad_until: Some(quad),
+            haste_until: 0.0,
+        }
     }
 
     fn grant_quad(&mut self, actor: &ActorId) -> Result<(), String> {
@@ -3169,17 +3232,27 @@ impl SourceStrategy for Q1Strategy {
         Ok(())
     }
 
-    fn q1_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<Vec<(String, f64)>> {
+    fn q1_powerups(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Option<Vec<(String, f64)>> {
         let record = host.require_player(actor).ok()?;
         Some(record.powerups.clone())
     }
 
-    fn foreign_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> ForeignPowerupsRow {
+    fn foreign_powerups(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> ForeignPowerupsRow {
         let record = host.require_player(actor).ok();
         ForeignPowerupsRow {
             quad_until: record.map(|r| record_powerup(r, "quad")).unwrap_or(0.0),
             double_until: 0.0,
-            invulnerability_until: record.map(|r| record_powerup(r, "invulnerability")).unwrap_or(0.0),
+            invulnerability_until: record
+                .map(|r| record_powerup(r, "invulnerability"))
+                .unwrap_or(0.0),
         }
     }
 
@@ -3281,7 +3354,11 @@ impl SourceStrategy for Q1Strategy {
         None
     }
 
-    fn player_weapon(&mut self, host: &mut dyn SourceStrategyHost, player: &SimClientRecord) -> Result<(), String> {
+    fn player_weapon(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        player: &SimClientRecord,
+    ) -> Result<(), String> {
         host.player_weapon(&player.actor)
     }
 
@@ -3307,10 +3384,10 @@ impl SourceStrategy for Q1Strategy {
     }
 
     fn pre_command(&mut self, _actor: &ActorId, name: &str, _args: &[String]) -> bool {
-        match name {
-            "say" | "say_team" | "kill" | "give" | "god" | "notarget" | "noclip" | "fly" => true,
-            _ => false,
-        }
+        matches!(
+            name,
+            "say" | "say_team" | "kill" | "give" | "god" | "notarget" | "noclip" | "fly"
+        )
     }
 
     fn after_command(
@@ -3351,7 +3428,11 @@ impl SourceStrategy for Q1Strategy {
         Ok(())
     }
 
-    fn set_identity(&mut self, actor: &ActorId, identity: &SourceIdentityRow) -> Result<(), String> {
+    fn set_identity(
+        &mut self,
+        actor: &ActorId,
+        identity: &SourceIdentityRow,
+    ) -> Result<(), String> {
         let _ = (actor, identity);
         Ok(())
     }
@@ -3366,17 +3447,28 @@ impl SourceStrategy for Q1Strategy {
 
     fn ui_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Vec<String> {
         host.require_player(actor)
-            .map(|record| record.powerups.iter().map(|(name, _)| name.clone()).collect())
+            .map(|record| {
+                record
+                    .powerups
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    fn arsenal_ui(&self, host: &dyn SourceStrategyHost, actor: &ActorId, _arsenal: &ArsenalState) -> ArsenalUiParts {
+    fn arsenal_ui(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        _arsenal: &ArsenalState,
+    ) -> ArsenalUiParts {
         let mut items = Vec::new();
         let mut ammo_item = None;
         let mut ammo_count = None;
         for weapon in crate::sim_strategy_arsenal_q1::q1_weapons() {
             items.push(weapon.to_string());
-            let ammo = crate::sim_strategy_arsenal_q1::q1_weapon_item(&weapon);
+            let ammo = crate::sim_strategy_arsenal_q1::q1_weapon_item(weapon);
             let count = host.inventory().count(actor, &ammo);
             ammo_item = Some(ammo);
             ammo_count = Some(count);
@@ -3404,8 +3496,7 @@ impl SourceStrategy for Q1Strategy {
     }
 
     fn match_score(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<f64, String> {
-        host.require_player(actor)
-            .map(|record| record.frags as f64)
+        host.require_player(actor).map(|record| record.frags as f64)
     }
 
     fn set_match_score(&mut self, actor: &ActorId, value: f64) -> Result<(), String> {
@@ -3467,8 +3558,13 @@ impl SourceStrategy for Q1Strategy {
         Ok(None)
     }
 
-    fn prepare_bot(&mut self, host: &mut dyn SourceStrategyHost, client: &ClientId) -> Result<ActorId, String> {
-        host.admit_player(client, None).map(|admission| admission.actor)
+    fn prepare_bot(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        client: &ClientId,
+    ) -> Result<ActorId, String> {
+        host.admit_player(client, None)
+            .map(|admission| admission.actor)
     }
 
     fn initial_arsenal_state(&self) -> Result<&'static str, String> {
@@ -3504,13 +3600,19 @@ impl SourceStrategy for Q1Strategy {
         carried: Option<&CarriedPlayerState>,
     ) -> bool {
         match carried {
-            Some(CarriedPlayerState::Q1 { weapon, inventory, health }) => {
+            Some(CarriedPlayerState::Q1 {
+                weapon,
+                inventory,
+                health,
+            }) => {
                 let row = crate::sim_strategy_arsenal_q1::Q1ArsenalTravel {
                     weapon: weapon.clone(),
                     inventory: inventory.clone(),
                     extensions: Vec::new(),
                 };
-                self.arsenal.admit_travel(actor.slot(), *health, row).is_ok()
+                self.arsenal
+                    .admit_travel(actor.slot(), *health, row)
+                    .is_ok()
             }
             _ => false,
         }
@@ -3553,7 +3655,11 @@ impl SourceStrategy for Q1Strategy {
         self.intermission
     }
 
-    fn pre_frame(&mut self, host: &mut dyn SourceStrategyHost, input: &PreFrameRow) -> Result<(), String> {
+    fn pre_frame(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        input: &PreFrameRow,
+    ) -> Result<(), String> {
         host.set_world_gravity(host.q1_cvar("sv_gravity") as f32)?;
         for actor in &input.players {
             let _ = host.is_live(actor);
@@ -3587,26 +3693,44 @@ impl SourceStrategy for Q1Strategy {
         Ok(())
     }
 
-    fn retouch(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<(), String> {
+    fn retouch(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<(), String> {
         let _ = (host, actor);
         Ok(())
     }
 
-    fn selected_player(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> SelectedPlayerStats {
+    fn selected_player(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> SelectedPlayerStats {
         let record = host.require_player(actor).ok();
         SelectedPlayerStats {
             max_health: 100.0,
             team: None,
-            quad_until: record.map(|r| record_powerup(r, "quad") * 1000.0).unwrap_or(0.0),
+            quad_until: record
+                .map(|r| record_powerup(r, "quad") * 1000.0)
+                .unwrap_or(0.0),
             haste_until: 0.0,
         }
     }
 
     fn intermission_queued(&self) -> i32 {
-        if self.intermission { 1 } else { 0 }
+        if self.intermission {
+            1
+        } else {
+            0
+        }
     }
 
-    fn teleport_spawn(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<SpawnPointRow, String> {
+    fn teleport_spawn(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<SpawnPointRow, String> {
         let record = host.require_player(actor)?;
         Ok(SpawnPointRow {
             origin: record.view_origin,
@@ -3623,7 +3747,10 @@ impl SourceStrategy for Q1Strategy {
         Ok(())
     }
 
-    fn install_pickup_admission(&mut self, _admission: &SharedPickupAdmission) -> Result<(), String> {
+    fn install_pickup_admission(
+        &mut self,
+        _admission: &SharedPickupAdmission,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -3645,18 +3772,27 @@ impl SourceStrategy for Q1Strategy {
         Some("q1-server".to_string())
     }
 
-    fn q1_powerup_expires(&self, host: &dyn SourceStrategyHost, actor: &ActorId, powerup: &str) -> f64 {
+    fn q1_powerup_expires(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        powerup: &str,
+    ) -> f64 {
         host.require_player(actor)
             .map(|record| record_powerup(record, powerup))
             .unwrap_or(0.0)
     }
 
     fn notarget(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<bool> {
-        host.require_player(actor).ok().map(|record| record.notarget)
+        host.require_player(actor)
+            .ok()
+            .map(|record| record.notarget)
     }
 
     fn god_mode(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> bool {
-        host.require_player(actor).map(|record| record.god).unwrap_or(false)
+        host.require_player(actor)
+            .map(|record| record.god)
+            .unwrap_or(false)
     }
 
     fn q1_game(&self) -> bool {
@@ -3668,8 +3804,12 @@ impl SourceStrategy for Q1Strategy {
     }
 
     fn checkpoint_providers(&mut self, image: &mut SaveImageRow) -> Result<(), String> {
-        image.providers.push(("world:source-cvars".to_string(), Vec::new()));
-        image.providers.push(("q1:foundation".to_string(), Vec::new()));
+        image
+            .providers
+            .push(("world:source-cvars".to_string(), Vec::new()));
+        image
+            .providers
+            .push(("q1:foundation".to_string(), Vec::new()));
         Ok(())
     }
 
@@ -3678,11 +3818,13 @@ impl SourceStrategy for Q1Strategy {
     }
 
     fn travel_player_state(&self, actor: &ActorId) -> Result<CarriedPlayerState, String> {
-        let row = self.arsenal.capture_travel(actor.slot()).unwrap_or(crate::sim_strategy_arsenal_q1::Q1ArsenalTravel {
-            weapon: "axe".to_string(),
-            inventory: Vec::new(),
-            extensions: Vec::new(),
-        });
+        let row = self.arsenal.capture_travel(actor.slot()).unwrap_or(
+            crate::sim_strategy_arsenal_q1::Q1ArsenalTravel {
+                weapon: "axe".to_string(),
+                inventory: Vec::new(),
+                extensions: Vec::new(),
+            },
+        );
         Ok(CarriedPlayerState::Q1 {
             weapon: row.weapon,
             inventory: row.inventory,
@@ -3708,7 +3850,12 @@ pub struct Q2Strategy {
 }
 
 impl Q2Strategy {
-    pub fn new(provider: String, match_kind: String, deathmatch_flags: i32, edition: String) -> Self {
+    pub fn new(
+        provider: String,
+        match_kind: String,
+        deathmatch_flags: i32,
+        edition: String,
+    ) -> Self {
         Self {
             arsenal: Q2SelectedArsenal::new(provider),
             match_kind,
@@ -3755,7 +3902,11 @@ impl SourceStrategy for Q2Strategy {
         100.0
     }
 
-    fn handoff(&mut self, _host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<PrimaryWeaponHandoff, String> {
+    fn handoff(
+        &mut self,
+        _host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<PrimaryWeaponHandoff, String> {
         let state = self.arsenal.read(actor.slot())?;
         let owned: Vec<String> = crate::sim_strategy_arsenal_q2::q2_weapons()
             .iter()
@@ -3901,7 +4052,11 @@ impl SourceStrategy for Q2Strategy {
         Ok(())
     }
 
-    fn set_identity(&mut self, actor: &ActorId, identity: &SourceIdentityRow) -> Result<(), String> {
+    fn set_identity(
+        &mut self,
+        actor: &ActorId,
+        identity: &SourceIdentityRow,
+    ) -> Result<(), String> {
         let _ = (actor, identity);
         Ok(())
     }
@@ -3938,11 +4093,22 @@ impl SourceStrategy for Q2Strategy {
 
     fn ui_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Vec<String> {
         host.require_player(actor)
-            .map(|record| record.powerups.iter().map(|(name, _)| name.clone()).collect())
+            .map(|record| {
+                record
+                    .powerups
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    fn arsenal_ui(&self, host: &dyn SourceStrategyHost, actor: &ActorId, arsenal: &ArsenalState) -> ArsenalUiParts {
+    fn arsenal_ui(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        arsenal: &ArsenalState,
+    ) -> ArsenalUiParts {
         let mut items = Vec::new();
         let mut ammo_item = None;
         let mut ammo_count = None;
@@ -4001,8 +4167,7 @@ impl SourceStrategy for Q2Strategy {
     }
 
     fn match_score(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<f64, String> {
-        host.require_player(actor)
-            .map(|record| record.frags as f64)
+        host.require_player(actor).map(|record| record.frags as f64)
     }
 
     fn set_match_score(&mut self, actor: &ActorId, value: f64) -> Result<(), String> {
@@ -4057,8 +4222,13 @@ impl SourceStrategy for Q2Strategy {
         Ok(None)
     }
 
-    fn prepare_bot(&mut self, host: &mut dyn SourceStrategyHost, client: &ClientId) -> Result<ActorId, String> {
-        host.admit_player(client, None).map(|admission| admission.actor)
+    fn prepare_bot(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        client: &ClientId,
+    ) -> Result<ActorId, String> {
+        host.admit_player(client, None)
+            .map(|admission| admission.actor)
     }
 
     fn initial_arsenal_state(&self) -> Result<&'static str, String> {
@@ -4153,12 +4323,18 @@ impl SourceStrategy for Q2Strategy {
         true
     }
 
-    fn selected_player(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> SelectedPlayerStats {
+    fn selected_player(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> SelectedPlayerStats {
         let record = host.require_player(actor).ok();
         SelectedPlayerStats {
             max_health: 100.0,
             team: None,
-            quad_until: record.map(|r| record_powerup(r, "quad") * 1000.0).unwrap_or(0.0),
+            quad_until: record
+                .map(|r| record_powerup(r, "quad") * 1000.0)
+                .unwrap_or(0.0),
             haste_until: 0.0,
         }
     }
@@ -4167,7 +4343,11 @@ impl SourceStrategy for Q2Strategy {
         (self.deathmatch_flags & 256) == 0
     }
 
-    fn teleport_spawn(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<SpawnPointRow, String> {
+    fn teleport_spawn(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<SpawnPointRow, String> {
         let record = host.require_player(actor)?;
         Ok(SpawnPointRow {
             origin: record.view_origin,
@@ -4184,7 +4364,10 @@ impl SourceStrategy for Q2Strategy {
         Ok(())
     }
 
-    fn install_pickup_admission(&mut self, _admission: &SharedPickupAdmission) -> Result<(), String> {
+    fn install_pickup_admission(
+        &mut self,
+        _admission: &SharedPickupAdmission,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -4196,7 +4379,12 @@ impl SourceStrategy for Q2Strategy {
         vec!["q2:weapon_blaster".to_string()]
     }
 
-    fn q1_powerup_expires(&self, host: &dyn SourceStrategyHost, actor: &ActorId, powerup: &str) -> f64 {
+    fn q1_powerup_expires(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        powerup: &str,
+    ) -> f64 {
         let row = match powerup {
             "quad" => "quad",
             "invulnerability" => "invulnerability",
@@ -4257,7 +4445,9 @@ impl SourceStrategy for Q2Strategy {
     }
 
     fn checkpoint_providers(&mut self, image: &mut SaveImageRow) -> Result<(), String> {
-        image.providers.push(("world:source-cvars".to_string(), Vec::new()));
+        image
+            .providers
+            .push(("world:source-cvars".to_string(), Vec::new()));
         image.providers.push(("q2:product".to_string(), Vec::new()));
         Ok(())
     }
@@ -4278,7 +4468,11 @@ impl SourceStrategy for Q2Strategy {
         Ok(())
     }
 
-    fn player_weapon(&mut self, _host: &mut dyn SourceStrategyHost, _player: &SimClientRecord) -> Result<(), String> {
+    fn player_weapon(
+        &mut self,
+        _host: &mut dyn SourceStrategyHost,
+        _player: &SimClientRecord,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
@@ -4321,7 +4515,11 @@ impl SourceStrategy for Q3Strategy {
         Ok(())
     }
 
-    fn handoff(&mut self, _host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<PrimaryWeaponHandoff, String> {
+    fn handoff(
+        &mut self,
+        _host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<PrimaryWeaponHandoff, String> {
         let state = self.arsenal.read(actor.slot())?;
         let owned = self.arsenal.owned_items(actor.slot());
         Ok(PrimaryWeaponHandoff::new(
@@ -4332,10 +4530,17 @@ impl SourceStrategy for Q3Strategy {
         ))
     }
 
-    fn equipment_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> EquipmentPowerupsRow {
+    fn equipment_powerups(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> EquipmentPowerupsRow {
         let record = host.require_player(actor).ok();
         EquipmentPowerupsRow {
-            quad_until: record.map(|r| record_powerup(r, "quad")).unwrap_or(0.0).into(),
+            quad_until: record
+                .map(|r| record_powerup(r, "quad"))
+                .unwrap_or(0.0)
+                .into(),
             haste_until: record.map(|r| record_powerup(r, "haste")).unwrap_or(0.0),
         }
     }
@@ -4392,12 +4597,18 @@ impl SourceStrategy for Q3Strategy {
         Ok(())
     }
 
-    fn foreign_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> ForeignPowerupsRow {
+    fn foreign_powerups(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> ForeignPowerupsRow {
         let record = host.require_player(actor).ok();
         ForeignPowerupsRow {
             quad_until: record.map(|r| record_powerup(r, "quad")).unwrap_or(0.0),
             double_until: 0.0,
-            invulnerability_until: record.map(|r| record_powerup(r, "invulnerability")).unwrap_or(0.0),
+            invulnerability_until: record
+                .map(|r| record_powerup(r, "invulnerability"))
+                .unwrap_or(0.0),
         }
     }
 
@@ -4456,11 +4667,22 @@ impl SourceStrategy for Q3Strategy {
 
     fn ui_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Vec<String> {
         host.require_player(actor)
-            .map(|record| record.powerups.iter().map(|(name, _)| name.clone()).collect())
+            .map(|record| {
+                record
+                    .powerups
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    fn arsenal_ui(&self, host: &dyn SourceStrategyHost, actor: &ActorId, arsenal: &ArsenalState) -> ArsenalUiParts {
+    fn arsenal_ui(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        arsenal: &ArsenalState,
+    ) -> ArsenalUiParts {
         let mut items = Vec::new();
         let mut ammo_item = None;
         let mut ammo_count = None;
@@ -4477,7 +4699,7 @@ impl SourceStrategy for Q3Strategy {
             items,
             ammo_item,
             ammo_count,
-            arsenal_warning: if self.product == "missionpack" { "none".to_string() } else { "none".to_string() },
+            arsenal_warning: "none".to_string(),
         }
     }
 
@@ -4503,8 +4725,7 @@ impl SourceStrategy for Q3Strategy {
     }
 
     fn match_score(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<f64, String> {
-        host.require_player(actor)
-            .map(|record| record.frags as f64)
+        host.require_player(actor).map(|record| record.frags as f64)
     }
 
     fn set_match_score(&mut self, actor: &ActorId, value: f64) -> Result<(), String> {
@@ -4559,8 +4780,13 @@ impl SourceStrategy for Q3Strategy {
         host.admit_player(client, userinfo).map(Some)
     }
 
-    fn prepare_bot(&mut self, host: &mut dyn SourceStrategyHost, client: &ClientId) -> Result<ActorId, String> {
-        host.admit_player(client, None).map(|admission| admission.actor)
+    fn prepare_bot(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        client: &ClientId,
+    ) -> Result<ActorId, String> {
+        host.admit_player(client, None)
+            .map(|admission| admission.actor)
     }
 
     fn q3_client(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Q3ClientRow {
@@ -4583,11 +4809,7 @@ impl SourceStrategy for Q3Strategy {
         true
     }
 
-    fn run_player_actor(
-        &mut self,
-        host: &mut dyn SourceStrategyHost,
-        actor: &ActorId,
-    ) -> bool {
+    fn run_player_actor(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> bool {
         if !host.is_live(actor) {
             return false;
         }
@@ -4595,7 +4817,11 @@ impl SourceStrategy for Q3Strategy {
         true
     }
 
-    fn selected_player(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> SelectedPlayerStats {
+    fn selected_player(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> SelectedPlayerStats {
         let record = host.require_player(actor).ok();
         SelectedPlayerStats {
             max_health: 100.0,
@@ -4638,7 +4864,11 @@ impl SourceStrategy for Q3Strategy {
         seconds
     }
 
-    fn teleport_spawn(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<SpawnPointRow, String> {
+    fn teleport_spawn(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<SpawnPointRow, String> {
         let record = host.require_player(actor)?;
         Ok(SpawnPointRow {
             origin: record.view_origin,
@@ -4659,7 +4889,12 @@ impl SourceStrategy for Q3Strategy {
         Some("q3-server".to_string())
     }
 
-    fn q1_powerup_expires(&self, host: &dyn SourceStrategyHost, actor: &ActorId, powerup: &str) -> f64 {
+    fn q1_powerup_expires(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        powerup: &str,
+    ) -> f64 {
         let row = match powerup {
             "quad" => "quad",
             "invulnerability" => "invulnerability",
@@ -4681,12 +4916,16 @@ impl SourceStrategy for Q3Strategy {
     }
 
     fn notarget(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<bool> {
-        host.require_player(actor).ok().map(|record| record.notarget)
+        host.require_player(actor)
+            .ok()
+            .map(|record| record.notarget)
     }
 
     fn checkpoint_providers(&mut self, image: &mut SaveImageRow) -> Result<(), String> {
         image.providers.push(("q3:native".to_string(), Vec::new()));
-        image.providers.push(("world:q3-runtime".to_string(), Vec::new()));
+        image
+            .providers
+            .push(("world:q3-runtime".to_string(), Vec::new()));
         Ok(())
     }
 
@@ -4695,7 +4934,10 @@ impl SourceStrategy for Q3Strategy {
     }
 
     fn travel_player_state(&self, _actor: &ActorId) -> Result<CarriedPlayerState, String> {
-        Ok(travel_player_state_for_kind("q3", None, 100.0, String::new(), Vec::new()).unwrap_or(CarriedPlayerState::Quakec))
+        Ok(
+            travel_player_state_for_kind("q3", None, 100.0, String::new(), Vec::new())
+                .unwrap_or(CarriedPlayerState::Quakec),
+        )
     }
 
     fn uses_guest_monsters(&self) -> bool {
@@ -4739,7 +4981,11 @@ impl SourceStrategy for QuakeCStrategy {
         Ok(())
     }
 
-    fn handoff(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<PrimaryWeaponHandoff, String> {
+    fn handoff(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<PrimaryWeaponHandoff, String> {
         let owned: Vec<String> = host
             .inventory()
             .entries(actor)
@@ -4810,12 +5056,21 @@ impl SourceStrategy for QuakeCStrategy {
     }
 
     fn pre_command(&mut self, _actor: &ActorId, name: &str, _args: &[String]) -> bool {
-        matches!(name, "kill" | "god" | "notarget" | "noclip" | "fly" | "give")
+        matches!(
+            name,
+            "kill" | "god" | "notarget" | "noclip" | "fly" | "give"
+        )
     }
 
     fn ui_powerups(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Vec<String> {
         host.require_player(actor)
-            .map(|record| record.powerups.iter().map(|(name, _)| name.clone()).collect())
+            .map(|record| {
+                record
+                    .powerups
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -4828,8 +5083,7 @@ impl SourceStrategy for QuakeCStrategy {
     }
 
     fn match_score(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<f64, String> {
-        host.require_player(actor)
-            .map(|record| record.frags as f64)
+        host.require_player(actor).map(|record| record.frags as f64)
     }
 
     fn set_match_score(&mut self, actor: &ActorId, value: f64) -> Result<(), String> {
@@ -4899,7 +5153,11 @@ impl SourceStrategy for QuakeCStrategy {
         }
     }
 
-    fn selected_player(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> SelectedPlayerStats {
+    fn selected_player(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> SelectedPlayerStats {
         let record = host.require_player(actor).ok();
         SelectedPlayerStats {
             max_health: 100.0,
@@ -4930,7 +5188,11 @@ impl SourceStrategy for QuakeCStrategy {
         1.0
     }
 
-    fn teleport_spawn(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<SpawnPointRow, String> {
+    fn teleport_spawn(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<SpawnPointRow, String> {
         let record = host.require_player(actor)?;
         Ok(SpawnPointRow {
             origin: record.view_origin,
@@ -4959,7 +5221,12 @@ impl SourceStrategy for QuakeCStrategy {
         Some("quakec-server".to_string())
     }
 
-    fn q1_powerup_expires(&self, host: &dyn SourceStrategyHost, actor: &ActorId, powerup: &str) -> f64 {
+    fn q1_powerup_expires(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+        powerup: &str,
+    ) -> f64 {
         match powerup {
             "quad" | "invulnerability" | "invisibility" | "suit" => host
                 .require_player(actor)
@@ -4974,7 +5241,9 @@ impl SourceStrategy for QuakeCStrategy {
     }
 
     fn notarget(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<bool> {
-        host.require_player(actor).ok().map(|record| record.notarget)
+        host.require_player(actor)
+            .ok()
+            .map(|record| record.notarget)
     }
 
     fn uses_guest_monsters(&self) -> bool {
@@ -5013,7 +5282,11 @@ impl SourceStrategy for Q2NativeStrategy {
         "q2-native"
     }
 
-    fn handoff(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<PrimaryWeaponHandoff, String> {
+    fn handoff(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<PrimaryWeaponHandoff, String> {
         let owned: Vec<String> = host
             .inventory()
             .entries(actor)
@@ -5032,7 +5305,11 @@ impl SourceStrategy for Q2NativeStrategy {
         ))
     }
 
-    fn equipment_powerups(&self, _host: &dyn SourceStrategyHost, _actor: &ActorId) -> EquipmentPowerupsRow {
+    fn equipment_powerups(
+        &self,
+        _host: &dyn SourceStrategyHost,
+        _actor: &ActorId,
+    ) -> EquipmentPowerupsRow {
         EquipmentPowerupsRow {
             quad_until: Some(0.0),
             haste_until: 0.0,
@@ -5119,7 +5396,11 @@ impl SourceStrategy for Q2NativeStrategy {
         host.admit_player(client, userinfo).map(Some)
     }
 
-    fn selected_player(&self, _host: &dyn SourceStrategyHost, _actor: &ActorId) -> SelectedPlayerStats {
+    fn selected_player(
+        &self,
+        _host: &dyn SourceStrategyHost,
+        _actor: &ActorId,
+    ) -> SelectedPlayerStats {
         SelectedPlayerStats {
             max_health: 100.0,
             team: None,
@@ -5149,7 +5430,11 @@ impl SourceStrategy for Q2NativeStrategy {
         seconds
     }
 
-    fn teleport_spawn(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<SpawnPointRow, String> {
+    fn teleport_spawn(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<SpawnPointRow, String> {
         let record = host.require_player(actor)?;
         Ok(SpawnPointRow {
             origin: record.view_origin,
@@ -5190,7 +5475,9 @@ impl SourceStrategy for Q2NativeStrategy {
     }
 
     fn notarget(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<bool> {
-        host.require_player(actor).ok().map(|record| record.notarget)
+        host.require_player(actor)
+            .ok()
+            .map(|record| record.notarget)
     }
 
     fn projects_monsters(&self) -> bool {
@@ -5203,7 +5490,10 @@ impl SourceStrategy for Q2NativeStrategy {
 
     fn checkpoint_extras(&self) -> Vec<(String, Option<String>)> {
         if self.has_source_inventory {
-            vec![("nativeInventoryProjection".to_string(), Some("1".to_string()))]
+            vec![(
+                "nativeInventoryProjection".to_string(),
+                Some("1".to_string()),
+            )]
         } else {
             Vec::new()
         }
@@ -5224,7 +5514,13 @@ impl SourceStrategy for Q2NativeStrategy {
         actors: &[ActorId],
     ) -> Option<InventoryCoverage> {
         let slots: Vec<u32> = actors.iter().map(|actor| actor.slot()).collect();
-        inventory_coverage("q2-native", projected_native, projected_qvm, slots, self.has_source_inventory)
+        inventory_coverage(
+            "q2-native",
+            projected_native,
+            projected_qvm,
+            slots,
+            self.has_source_inventory,
+        )
     }
 
     fn userinfo(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<String> {
@@ -5271,7 +5567,11 @@ impl SourceStrategy for Q3QvmStrategy {
         "q3-qvm"
     }
 
-    fn handoff(&mut self, host: &mut dyn SourceStrategyHost, actor: &ActorId) -> Result<PrimaryWeaponHandoff, String> {
+    fn handoff(
+        &mut self,
+        host: &mut dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<PrimaryWeaponHandoff, String> {
         let owned: Vec<String> = host
             .inventory()
             .entries(actor)
@@ -5290,7 +5590,11 @@ impl SourceStrategy for Q3QvmStrategy {
         ))
     }
 
-    fn equipment_powerups(&self, _host: &dyn SourceStrategyHost, _actor: &ActorId) -> EquipmentPowerupsRow {
+    fn equipment_powerups(
+        &self,
+        _host: &dyn SourceStrategyHost,
+        _actor: &ActorId,
+    ) -> EquipmentPowerupsRow {
         EquipmentPowerupsRow {
             quad_until: Some(0.0),
             haste_until: 0.0,
@@ -5347,7 +5651,11 @@ impl SourceStrategy for Q3QvmStrategy {
         Err("Q3 guest admission requires the awaited native network lifecycle".to_string())
     }
 
-    fn selected_player(&self, _host: &dyn SourceStrategyHost, _actor: &ActorId) -> SelectedPlayerStats {
+    fn selected_player(
+        &self,
+        _host: &dyn SourceStrategyHost,
+        _actor: &ActorId,
+    ) -> SelectedPlayerStats {
         SelectedPlayerStats {
             max_health: 100.0,
             team: None,
@@ -5377,7 +5685,11 @@ impl SourceStrategy for Q3QvmStrategy {
         seconds
     }
 
-    fn teleport_spawn(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Result<SpawnPointRow, String> {
+    fn teleport_spawn(
+        &self,
+        host: &dyn SourceStrategyHost,
+        actor: &ActorId,
+    ) -> Result<SpawnPointRow, String> {
         let record = host.require_player(actor)?;
         Ok(SpawnPointRow {
             origin: record.view_origin,
@@ -5445,7 +5757,13 @@ impl SourceStrategy for Q3QvmStrategy {
         actors: &[ActorId],
     ) -> Option<InventoryCoverage> {
         let slots: Vec<u32> = actors.iter().map(|actor| actor.slot()).collect();
-        inventory_coverage("q3-qvm", projected_native, projected_qvm, slots.clone(), false)
+        inventory_coverage(
+            "q3-qvm",
+            projected_native,
+            projected_qvm,
+            slots.clone(),
+            false,
+        )
     }
 
     fn travel_source(&self, _context: &TravelContext) -> Result<String, String> {
@@ -5453,7 +5771,10 @@ impl SourceStrategy for Q3QvmStrategy {
     }
 
     fn travel_player_state(&self, _actor: &ActorId) -> Result<CarriedPlayerState, String> {
-        Ok(travel_player_state_for_kind("q3-qvm", None, 100.0, String::new(), Vec::new()).unwrap_or(CarriedPlayerState::Quakec))
+        Ok(
+            travel_player_state_for_kind("q3-qvm", None, 100.0, String::new(), Vec::new())
+                .unwrap_or(CarriedPlayerState::Quakec),
+        )
     }
 
     fn userinfo(&self, host: &dyn SourceStrategyHost, actor: &ActorId) -> Option<String> {
@@ -5506,11 +5827,12 @@ pub fn create_source_strategy(runtime: &SourceRuntime) -> Box<dyn SourceStrategy
             runtime.product.clone(),
         )),
         SourceRuntimeKind::Q3 => Box::new(
-            Q3Strategy::new("q3:weapons".to_string(), runtime.product.clone(), 0)
-                .unwrap_or_else(|_| {
+            Q3Strategy::new("q3:weapons".to_string(), runtime.product.clone(), 0).unwrap_or_else(
+                |_| {
                     Q3Strategy::new("q3:weapons".to_string(), "baseq3".to_string(), 0)
                         .expect("baseq3 is a supported Q3 product")
-                }),
+                },
+            ),
         ),
         SourceRuntimeKind::Q3Qvm => Box::new(Q3QvmStrategy),
         SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {

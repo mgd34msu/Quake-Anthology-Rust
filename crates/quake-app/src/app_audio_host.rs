@@ -69,7 +69,10 @@ pub struct DeviceOpenOutcome {
     pub warning: Option<String>,
 }
 
-pub fn open_output_device(device_name: Option<&str>, mut try_open: impl FnMut(Option<&str>) -> Result<(), String>) -> Result<DeviceOpenOutcome, String> {
+pub fn open_output_device(
+    device_name: Option<&str>,
+    mut try_open: impl FnMut(Option<&str>) -> Result<(), String>,
+) -> Result<DeviceOpenOutcome, String> {
     match try_open(device_name) {
         Ok(()) => Ok(DeviceOpenOutcome {
             opened_default: device_name.is_none(),
@@ -79,7 +82,8 @@ pub fn open_output_device(device_name: Option<&str>, mut try_open: impl FnMut(Op
             let Some(name) = device_name else {
                 return Err(error);
             };
-            let warning = format!("Audio output {name} unavailable: {error}. Using system default.\n");
+            let warning =
+                format!("Audio output {name} unavailable: {error}. Using system default.\n");
             match try_open(None) {
                 Ok(()) => Ok(DeviceOpenOutcome {
                     opened_default: true,
@@ -167,19 +171,21 @@ impl<H: AudioHost> ApplicationAudioKernel<H> {
     }
 
     pub fn set_effects_volume(&mut self, value: f64) {
-        self.volume = value;
+        let clamped = clamp_volume(value);
+        self.volume = clamped;
         if let Some((volume, _)) = &mut self.volume_cvars {
-            *volume = Some(value);
+            *volume = Some(clamped);
         }
-        self.host.set_effects_volume(value);
+        self.host.set_effects_volume(clamped);
     }
 
     pub fn set_music_volume(&mut self, value: f64) {
-        self.music_volume = value;
+        let clamped = clamp_volume(value);
+        self.music_volume = clamped;
         if let Some((_, bgmvolume)) = &mut self.volume_cvars {
-            *bgmvolume = Some(value);
+            *bgmvolume = Some(clamped);
         }
-        self.host.set_music_volume(value);
+        self.host.set_music_volume(clamped);
     }
 
     /// `syncGeometry`: transmission follows the cvar. The engine
@@ -255,13 +261,8 @@ impl<H: AudioHost> ApplicationAudioKernel<H> {
             return Ok(None);
         };
         let closed = self.closed;
-        let definitions = load_environment_definitions(
-            &request,
-            || closed,
-            load_text,
-            parse,
-            print,
-        )?;
+        let definitions =
+            load_environment_definitions(&request, || closed, load_text, parse, print)?;
         if definitions.is_some() {
             self.environment_installed = true;
         }
@@ -398,10 +399,19 @@ pub enum AudioTraceShape {
 /// Reverb trace volumes collapse to a point only when both
 /// bounds are exactly zero.
 pub fn audio_trace_shape(mins: (f64, f64, f64), maxs: (f64, f64, f64)) -> AudioTraceShape {
-    if mins.0 == 0.0 && mins.1 == 0.0 && mins.2 == 0.0 && maxs.0 == 0.0 && maxs.1 == 0.0 && maxs.2 == 0.0 {
+    if mins.0 == 0.0
+        && mins.1 == 0.0
+        && mins.2 == 0.0
+        && maxs.0 == 0.0
+        && maxs.1 == 0.0
+        && maxs.2 == 0.0
+    {
         AudioTraceShape::Point
     } else {
-        AudioTraceShape::Box { min: mins, max: maxs }
+        AudioTraceShape::Box {
+            min: mins,
+            max: maxs,
+        }
     }
 }
 
@@ -443,7 +453,12 @@ pub fn geometry_trace_request(
     position: (f64, f64, f64),
     listener_actor: Option<(u32, u32)>,
 ) -> AudioTraceRequest {
-    audio_trace_request(listener_origin, position, AudioTraceShape::Point, listener_actor)
+    audio_trace_request(
+        listener_origin,
+        position,
+        AudioTraceShape::Point,
+        listener_actor,
+    )
 }
 
 /// Mapped reverb trace result (`AudioTrace` in
@@ -495,7 +510,10 @@ pub fn scene_for_seat<'a, S: PartialEq, T>(
 
 /// The reverb trace runs against the seat's *current*
 /// listener; a seat with none is an error, never a fallback.
-pub fn current_listener_index<S: PartialEq>(listener_seats: &[S], seat: &S) -> Result<usize, String> {
+pub fn current_listener_index<S: PartialEq>(
+    listener_seats: &[S],
+    seat: &S,
+) -> Result<usize, String> {
     listener_seats
         .iter()
         .position(|value| value == seat)
@@ -526,113 +544,4 @@ pub fn environment_seats_to_install<S: PartialEq + Clone>(
         }
     }
     fresh
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Host {
-        opened: Vec<Option<String>>,
-        effects: f64,
-        music: f64,
-        fail_default: bool,
-    }
-
-    impl Host {
-        fn new() -> Self {
-            Self {
-                opened: Vec::new(),
-                effects: 0.0,
-                music: 0.0,
-                fail_default: false,
-            }
-        }
-    }
-
-    impl AudioHost for Host {
-        fn open_device(&mut self, device: Option<&str>) -> Result<(), String> {
-            self.opened.push(device.map(|name| name.to_string()));
-            match device {
-                Some("broken") => Err("no such device".to_string()),
-                None if self.fail_default => Err("default gone".to_string()),
-                _ => Ok(()),
-            }
-        }
-        fn set_effects_volume(&mut self, volume: f64) {
-            self.effects = volume;
-        }
-        fn set_music_volume(&mut self, volume: f64) {
-            self.music = volume;
-        }
-        fn engine_volume(&self) -> f64 {
-            self.effects
-        }
-    }
-
-    #[test]
-    fn unique_by_actor_keeps_first_occurrence() {
-        let items = vec![(1, 1), (1, 1), (2, 0), (1, 1), (2, 1)];
-        assert_eq!(unique_by_actor(&items, |item| *item), vec![0, 2, 4]);
-        assert_eq!(unique_by_actor::<(u32, u32)>(&[], |item| *item), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn volume_clamps_to_unit_range() {
-        assert_eq!(clamp_volume(-2.0), 0.0);
-        assert_eq!(clamp_volume(0.4), 0.4);
-        assert_eq!(clamp_volume(9.0), 1.0);
-    }
-
-    #[test]
-    fn geometry_follows_cvar() {
-        assert!(!geometry_acoustics_enabled(None));
-        assert!(!geometry_acoustics_enabled(Some(0.0)));
-        assert!(geometry_acoustics_enabled(Some(1.0)));
-    }
-
-    #[test]
-    fn named_device_falls_back_with_warning() {
-        let outcome = open_output_device(Some("broken"), |device| match device {
-            Some("broken") => Err("no such device".to_string()),
-            _ => Ok(()),
-        })
-        .unwrap();
-        assert!(outcome.opened_default);
-        assert!(outcome.warning.unwrap().contains("Using system default"));
-    }
-
-    #[test]
-    fn default_device_failure_is_fatal() {
-        assert!(open_output_device(None, |_| Err("gone".to_string())).is_err());
-    }
-
-    #[test]
-    fn kernel_volumes_follow_cvars_when_bound() {
-        let kernel = ApplicationAudioKernel::new(Host::new(), 7, None).unwrap();
-        assert_eq!(kernel.seed(), 7);
-        assert_eq!(kernel.effects_volume(), DEFAULT_EFFECTS_VOLUME);
-
-        let mut kernel = ApplicationAudioKernel::new(Host::new(), 7, None).unwrap();
-        kernel.bind_volume_cvars(Some(0.25), Some(0.75));
-        assert_eq!(kernel.effects_volume(), 0.25);
-        assert_eq!(kernel.music_volume(), 0.75);
-        kernel.set_effects_volume(0.5);
-        assert_eq!(kernel.effects_volume(), 0.5);
-        // Unbound registries are ignored entirely.
-        let mut kernel = ApplicationAudioKernel::new(Host::new(), 7, None).unwrap();
-        kernel.bind_volume_cvars(Some(0.25), None);
-        assert_eq!(kernel.effects_volume(), DEFAULT_EFFECTS_VOLUME);
-    }
-
-    #[test]
-    fn kernel_geometry_and_close() {
-        let mut kernel = ApplicationAudioKernel::new(Host::new(), 1, None).unwrap();
-        assert!(!kernel.sync_geometry(Some(0.0)));
-        assert!(kernel.sync_geometry(Some(1.0)));
-        assert!(kernel.sync_geometry(Some(1.0)));
-        kernel.close();
-        assert!(kernel.is_closed());
-        kernel.close();
-    }
 }

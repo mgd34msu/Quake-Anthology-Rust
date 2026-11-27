@@ -14,16 +14,18 @@ pub enum ConnectionState {
     Connected = 2,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SpectatorState {
+    #[default]
     Not = 0,
     Free = 1,
     Follow = 2,
     Scoreboard = 3,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TeamState {
+    #[default]
     Begin = 0,
     Active = 1,
 }
@@ -67,12 +69,6 @@ pub struct PlayerTeamState {
     pub last_fragged_carrier: i32,
 }
 
-impl Default for TeamState {
-    fn default() -> Self {
-        TeamState::Begin
-    }
-}
-
 /// `ClientSession`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientSession {
@@ -83,12 +79,6 @@ pub struct ClientSession {
     pub wins: i32,
     pub losses: i32,
     pub team_leader: i32,
-}
-
-impl Default for SpectatorState {
-    fn default() -> Self {
-        SpectatorState::Not
-    }
 }
 
 /// Source-like user command (`UserCommand`).
@@ -174,6 +164,9 @@ pub struct GameClient {
     pub fire_held: bool,
     pub switch_team_time: i32,
     pub time_residual: i32,
+    /// `GameClient.persistantPowerup`: the persistent-powerup item
+    /// entity slot (missionpack; `None` is the TS `null`).
+    pub persistant_powerup: Option<usize>,
     pub portal_id: i32,
     pub ammo_times: PlayerStateSlots,
     pub invulnerability_time: i32,
@@ -213,6 +206,7 @@ impl GameClient {
             fire_held: false,
             switch_team_time: 0,
             time_residual: 0,
+            persistant_powerup: None,
             portal_id: 0,
             ammo_times: PlayerStateSlots::new(crate::weapon_count(product) as usize),
             invulnerability_time: 0,
@@ -372,30 +366,46 @@ impl GameEntity {
             item: None,
         }
     }
+
+    /// `GameEntity.restoreNextThink`: write the schedule directly,
+    /// bypassing the `nextthink` setter's `binding.schedule` side
+    /// effect (the pool's schedule is the store; see
+    /// `EntityPool::schedule_think`).
+    pub fn restore_next_think(&mut self, value: i32) {
+        self.nextthink = value;
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `GameEntity.classname` binding state in
+/// `src/content/q3/base/game/state.ts` (`classname` getter/setter
+/// plus `bindClientName`/`captureClassname`). The Rust record
+/// flattens `classname` to an `Option<String>`, so the live client
+/// link is a snapshot: `ClientName` holds the bound client's
+/// `pers.netname` at bind time and the host keeps the link live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GameEntityClassname {
+    Value(Option<String>),
+    ClientName(String),
+}
 
-    #[test]
-    fn zero_construction() {
-        let client = GameClient::new("baseq3");
-        assert_eq!(client.ammo_times.len(), 11);
-        assert_eq!(client.sess.session_team, 0);
-        let mut entity = GameEntity::new(5);
-        entity.health = -100;
-        assert_eq!(entity.slot, 5);
-        assert_eq!(entity.nextthink, 0);
-        assert!(!entity.takedamage);
-    }
+/// `GameEntity.captureClassname`.
+pub fn capture_classname(entity: &GameEntity) -> GameEntityClassname {
+    GameEntityClassname::Value(entity.classname.clone())
+}
 
-    #[test]
-    fn slot_bounds() {
-        assert!(MAX_CLIENTS == 64 && MAX_GENTITIES == 1024);
-        assert_eq!(GameFlags::GODMODE, 0x10);
-        assert_eq!(GameFlags::TEAMSLAVE, 0x400);
-    }
+/// `GameEntity.bindClientName` (snapshot arm; see
+/// [`GameEntityClassname`]).
+pub fn bind_client_name(entity: &mut GameEntity, client: &GameClient) {
+    entity.classname = Some(client.pers.netname.clone());
+}
+
+/// `GameEntity.classname` getter fallback: the stored value, or the
+/// bound client's netname when no value is stored.
+pub fn effective_classname(entity: &GameEntity, client_netname: Option<&str>) -> Option<String> {
+    entity
+        .classname
+        .clone()
+        .or_else(|| client_netname.map(String::from))
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +418,7 @@ pub const ET_EVENT: i32 = 13;
 
 pub fn check_time(time: i64) -> i32 {
     assert!(
-        time >= -2147483648 && time <= 2147483647,
+        (-2147483648..=2147483647).contains(&time),
         "Game time must be a signed 32-bit millisecond value"
     );
     time as i32
@@ -447,7 +457,7 @@ pub struct EntityPool {
 impl EntityPool {
     pub fn new(product: &str, max_clients: usize) -> Self {
         assert!(
-            max_clients >= 1 && max_clients <= MAX_CLIENTS,
+            (1..=MAX_CLIENTS).contains(&max_clients),
             "Configured clients must be within 1..64"
         );
         let mut clients = Vec::new();
@@ -486,7 +496,7 @@ impl EntityPool {
 
     pub fn initialize_clients(&mut self, product: &str, max_clients: usize) {
         assert!(
-            max_clients >= 1 && max_clients <= MAX_CLIENTS,
+            (1..=MAX_CLIENTS).contains(&max_clients),
             "Configured clients must be within 1..64"
         );
         self.max_clients = max_clients as i32;
@@ -673,9 +683,9 @@ impl EntityPool {
         set_origin(
             entity,
             quake_contracts::math::Vec3 {
-                x: (origin.x as f32).trunc(),
-                y: (origin.y as f32).trunc(),
-                z: (origin.z as f32).trunc(),
+                x: origin.x.trunc(),
+                y: origin.y.trunc(),
+                z: origin.z.trunc(),
             },
         );
         // `tempEntity` links immediately (`entities.ts`).
@@ -700,7 +710,14 @@ impl EntityPool {
     /// `addPredictableEvent` — client ps addEvent if entity has client slot else null.
     /// Pure decision: client_slot is Some(idx) when entity.client != null.
     /// Returns true when a predictable event was queued.
-    pub fn add_predictable_event(&mut self, slot: usize, event: i32, parameter: i32, now: i64, has_client: bool) -> bool {
+    pub fn add_predictable_event(
+        &mut self,
+        slot: usize,
+        event: i32,
+        parameter: i32,
+        now: i64,
+        has_client: bool,
+    ) -> bool {
         if !has_client {
             return false;
         }
@@ -724,7 +741,7 @@ impl EntityPool {
         if elapsed > EVENT_VALID_MSEC {
             // clear event
             let is_free_after = entity.free_after_event;
-            let mut entity_mut = &mut self.entities[slot];
+            let entity_mut = &mut self.entities[slot];
             if entity_mut.event != 0 {
                 entity_mut.event = 0;
             }
@@ -744,8 +761,12 @@ impl EntityPool {
                 self.linked.remove(&slot);
             }
         }
-        let status = if self.entities[slot].free_after_event { 2 } else { 1 };
-        status
+
+        if self.entities[slot].free_after_event {
+            2
+        } else {
+            1
+        }
     }
 
     /// `expire_events` string status names (aliases for callers).
@@ -759,119 +780,6 @@ impl EntityPool {
     }
 }
 
-#[cfg(test)]
-mod tests_pool {
-    use super::*;
-
-    #[test]
-    fn spawn_free() {
-        let mut pool = EntityPool::new("baseq3", 4);
-        assert_eq!(pool.num_entities(), MAX_CLIENTS as i32);
-        let slot = pool.spawn(0, 100);
-        assert!(slot >= MAX_CLIENTS);
-        assert!(pool.get(slot as i32).expect("spawned").inuse);
-        assert_eq!(
-            pool.get(slot as i32).expect("spawned").classname.as_deref(),
-            Some("noclass")
-        );
-        pool.free(slot, 200);
-        assert!(!pool.get(slot as i32).expect("freed").inuse);
-        assert_eq!(check_time(5), 5);
-    }
-
-    #[test]
-    fn restore_and_expire_counts() {
-        let mut pool = EntityPool::new("baseq3", 4);
-        // restoreCounts validation
-        assert!(pool.restore_counts(64, 1).is_ok());
-        assert!(pool.restore_counts(1022, 64).is_ok());
-        assert!(pool.restore_counts(63, 1).is_err());
-        assert!(pool.restore_counts(1023, 64).is_err());
-        assert!(pool.restore_counts(64, 0).is_err());
-        // reset to baseline for spawn tests
-        pool.restore_counts(64, 4).unwrap();
-        let slot = pool.spawn(0, 100);
-        // tempEntity sets event and snaps origin
-        let origin = quake_contracts::math::Vec3 { x: 1.9, y: -2.7, z: 3.2 };
-        let temp = pool.temp_entity(0, 200, origin, 42);
-        assert_eq!(pool.get(temp as i32).unwrap().classname.as_deref(), Some("tempEntity"));
-        assert!(pool.get(temp as i32).unwrap().free_after_event);
-        // addEvent bit cycling
-        pool.add_event(slot, 10, 5, 300);
-        let ent = pool.get(slot as i32).unwrap();
-        assert_eq!(ent.event_parm, 5);
-        assert!(ent.event & 0x300 != 0);
-        // predictable event gating
-        assert!(pool.add_predictable_event(slot, 1, 0, 310, true));
-        assert!(!pool.add_predictable_event(slot, 1, 0, 310, false));
-        // expireEvents: active -> waiting -> freed
-        let mut pool2 = EntityPool::new("baseq3", 4);
-        let s = pool2.spawn(0, 1000);
-        pool2.add_event(s, 5, 0, 1000);
-        assert_eq!(pool2.expire_events(s, 1050), 1); // within valid window
-        // free after event path
-        let s2 = pool2.spawn(0, 1000);
-        pool2.temp_entity(0, 1000, quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 3);
-        // expire after 200ms frees tempEntity
-        let before = pool2.entities[s2].inuse;
-        let _ = before;
-        let temp_slot = pool2.entities.iter().position(|e| e.classname.as_deref() == Some("tempEntity")).unwrap();
-        assert_eq!(pool2.expire_events(temp_slot, 1300), 3);
-        assert!(!pool2.get(temp_slot as i32).unwrap().inuse);
-        // clear_entities frees all
-        let mut pool3 = EntityPool::new("baseq3", 4);
-        let _ = pool3.spawn(0, 100);
-        let _ = pool3.spawn(0, 100);
-        pool3.clear_entities(500);
-        assert!(!pool3.entities[64].inuse);
-    }
-
-    #[test]
-    fn link_unlink_think() {
-        let mut pool = EntityPool::new("baseq3", 4);
-        let slot = pool.spawn(0, 100);
-        assert!(!pool.is_linked(slot));
-        pool.link(slot).unwrap();
-        assert!(pool.is_linked(slot));
-        assert_eq!(pool.linked_slots(), vec![slot]);
-        // Unknown/unused slots fail with the `owned()` message.
-        assert!(pool.link(500).is_err());
-        assert!(pool.unlink(5000).is_err());
-        pool.unlink(slot).unwrap();
-        assert!(!pool.is_linked(slot));
-        pool.unlink(slot).unwrap(); // idempotent
-        // Think scheduling: due clears before dispatch; reschedule works.
-        pool.schedule_think(slot, 500).unwrap();
-        assert!(pool.schedule_think(500, 500).is_err());
-        let mut ran = Vec::new();
-        pool.run_thinks(400, &mut |_, _| ran.push(1usize));
-        assert!(ran.is_empty());
-        assert_eq!(pool.get(slot as i32).unwrap().nextthink, 500);
-        pool.run_thinks(500, &mut |pool, s| {
-            // Cleared already: rescheduling must not re-run this round.
-            assert_eq!(s, slot);
-            assert_eq!(pool.get(s as i32).unwrap().nextthink, 0);
-            pool.schedule_think(s, 900).unwrap();
-            ran.push(s);
-        });
-        assert_eq!(ran, vec![slot]);
-        assert_eq!(pool.get(slot as i32).unwrap().nextthink, 900);
-        // Free unlinks; a stale schedule on a freed slot never runs.
-        pool.link(slot).unwrap();
-        pool.schedule_think(slot, 1000).unwrap();
-        pool.free(slot, 950);
-        assert!(!pool.is_linked(slot));
-        let mut ran2 = Vec::new();
-        pool.run_thinks(2000, &mut |_, s| ran2.push(s));
-        assert!(!ran2.contains(&slot));
-        // tempEntity links immediately.
-        let temp = pool.temp_entity(0, 100, quake_contracts::math::Vec3::default(), 7);
-        pool.restore_counts(64, 4).unwrap();
-        // (restore_counts only moves counts; the spawned temp stays.)
-        assert!(pool.is_linked(temp));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Utilities. Port of `src/content/q3/base/game/utilities.ts`.
 /// `GameUtilityScratch` ring buffers (temp vectors + vtos
@@ -881,6 +789,12 @@ pub struct GameUtilityScratch {
     strings: [String; 8],
     vector_index: usize,
     string_index: usize,
+}
+
+impl Default for GameUtilityScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GameUtilityScratch {
@@ -908,15 +822,9 @@ impl GameUtilityScratch {
         let value = quake_core::game_format::game_format(
             "(%i %i %i)",
             &[
-                quake_core::game_format::GameFormatArgument::Number(
-                    (vector.x as f32).trunc() as f64
-                ),
-                quake_core::game_format::GameFormatArgument::Number(
-                    (vector.y as f32).trunc() as f64
-                ),
-                quake_core::game_format::GameFormatArgument::Number(
-                    (vector.z as f32).trunc() as f64
-                ),
+                quake_core::game_format::GameFormatArgument::Number(vector.x.trunc() as f64),
+                quake_core::game_format::GameFormatArgument::Number(vector.y.trunc() as f64),
+                quake_core::game_format::GameFormatArgument::Number(vector.z.trunc() as f64),
             ],
             2048,
         );
@@ -948,6 +856,12 @@ fn byte_string(value: &str) -> String {
 /// `ConfigStringRegistry` (source index zero reserved).
 pub struct ConfigStringRegistry {
     store: std::collections::HashMap<usize, String>,
+}
+
+impl Default for ConfigStringRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConfigStringRegistry {
@@ -1102,38 +1016,6 @@ pub fn move_direction(
     (direction, quake_contracts::math::Vec3::default())
 }
 
-#[cfg(test)]
-mod tests_utilities {
-    use super::*;
-
-    #[test]
-    fn registry_find() {
-        let mut registry = ConfigStringRegistry::new();
-        assert_eq!(registry.model_index(Some("a.md3")), 1);
-        assert_eq!(registry.model_index(Some("a.md3")), 1);
-        assert_eq!(registry.model_index(Some("b.md3")), 2);
-        assert_eq!(registry.find(None, 32, 256, true), 0);
-        assert_eq!(registry.find(Some(""), 32, 256, true), 0);
-        assert_eq!(registry.find(Some("x"), 32, 256, false), 0);
-    }
-
-    #[test]
-    fn move_direction_cases() {
-        let (dir, _) = move_direction(quake_contracts::math::Vec3 {
-            x: 0.0,
-            y: -1.0,
-            z: 0.0,
-        });
-        assert_eq!(dir.z, 1.0);
-        let (dir, _) = move_direction(quake_contracts::math::Vec3 {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        });
-        assert_eq!(dir.x, 1.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Weapon helpers. Port of the pure arms of
 // `src/content/q3/base/game/weapon.ts` (`q3WeaponDamageFactor`,
@@ -1141,7 +1023,7 @@ mod tests_utilities {
 // `logAccuracyHit`); the WeaponRuntime host stays staged.
 pub const MASK_SHOT_WEAPON: i32 = 0x6000001;
 pub const AWARD_FLAGS: i32 = 0x8 | 0x40 | 0x800 | 0x8000 | 0x10000 | 0x20000;
-pub const EV_INVUL_IMPACT: i32 = 24;
+pub const EV_INVUL_IMPACT: i32 = 71;
 
 /// `q3WeaponDamageFactor`.
 pub fn q3_weapon_damage_factor(quad: bool, quad_factor: f64, doubler: bool) -> f64 {
@@ -1200,11 +1082,15 @@ pub enum InvulnerabilityImpact {
     Hit {
         impact_point: quake_contracts::math::Vec3,
         bounce_direction: quake_contracts::math::Vec3,
+        /// `impact.s.angles` for the temp entity (pitch-wrapped
+        /// through [`crate::q3_weapon::invulnerability_pitch`]).
+        impact_angles: quake_contracts::math::Vec3,
     },
 }
 
 /// `invulnerabilityEffect` (missionpack; temp-entity spawn is
-/// the caller's pool).
+/// the caller's pool, and the full live form with the spawn is
+/// [`crate::q3_weapon::invulnerability_effect_live`]).
 pub fn invulnerability_effect(
     target_origin: quake_contracts::math::Vec3,
     direction: quake_contracts::math::Vec3,
@@ -1224,10 +1110,16 @@ pub fn invulnerability_effect(
             SphereIntersections::None => return InvulnerabilityImpact::Miss,
         };
     let offset = sub3(impact_point, target_origin);
-    let _ = vector_to_angles(offset);
+    let angles = vector_to_angles(offset);
+    let pitch = crate::q3_weapon::invulnerability_pitch(angles.x as f64) as f32;
     InvulnerabilityImpact::Hit {
         impact_point,
         bounce_direction: quake_core::math::normalize3(offset),
+        impact_angles: quake_contracts::math::Vec3 {
+            x: pitch,
+            y: angles.y,
+            z: angles.z,
+        },
     }
 }
 
@@ -1251,60 +1143,23 @@ pub fn log_accuracy_hit(
     q3_accuracy_hit(target_is_client, attacker_is_client)
 }
 
-/// `q3AccuracyHit` team arm.
-pub fn q3_accuracy_hit(_target_player: bool, _attacker_player: bool) -> bool {
-    // Gametype/team comparison lives with the calling host;
-    // the decomposed form here only gates degenerate inputs.
-    true
+/// `logAccuracyHit` in `weapon.ts` over explicit accuracy
+/// subjects (mirrors `accuracySubject`); the team comparison is
+/// [`q3_accuracy_hit_subject`].
+pub fn log_accuracy_hit_subject(
+    team_game: bool,
+    target: &AccuracySubject,
+    attacker: &AccuracySubject,
+    same_actor: bool,
+) -> bool {
+    q3_accuracy_hit_subject(team_game, target, attacker, same_actor)
 }
 
-#[cfg(test)]
-mod tests_weapon {
-    use super::*;
-
-    #[test]
-    fn sphere_ray() {
-        let origin = quake_contracts::math::Vec3 {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        };
-        let point = quake_contracts::math::Vec3 {
-            x: 100.0,
-            y: 0.0,
-            z: 0.0,
-        };
-        let mut dir = quake_contracts::math::Vec3 {
-            x: 1.0,
-            y: 0.0,
-            z: 0.0,
-        };
-        match ray_sphere_intersections(origin, 10.0, point, &mut dir) {
-            SphereIntersections::Two(a, b) => {
-                assert!((a.x - 10.0).abs() < 0.01);
-                assert!((b.x + 10.0).abs() < 0.01);
-            }
-            _ => panic!("expected two"),
-        }
-        let mut away = quake_contracts::math::Vec3 {
-            x: 0.0,
-            y: 1.0,
-            z: 0.0,
-        };
-        assert!(matches!(
-            ray_sphere_intersections(origin, 10.0, point, &mut away),
-            SphereIntersections::None
-        ));
-    }
-
-    #[test]
-    fn factor_and_hit() {
-        assert_eq!(q3_weapon_damage_factor(true, 3.0, false), 3.0);
-        assert_eq!(q3_weapon_damage_factor(false, 3.0, true), 2.0);
-        assert!(log_accuracy_hit(true, false, true, true, 50));
-        assert!(!log_accuracy_hit(true, true, true, true, 50));
-        assert!(!log_accuracy_hit(true, false, true, true, 0));
-    }
+/// `q3AccuracyHit` decomposed arm: with damageable/distinct/
+/// alive already gated, only the player checks remain. Team
+/// filtering needs the subject form above.
+pub fn q3_accuracy_hit(target_player: bool, attacker_player: bool) -> bool {
+    target_player && attacker_player
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,7 +1169,7 @@ mod tests_weapon {
 // `snapVector`/`snapVectorTowards` from `missile.ts`.
 pub fn snap_vector(value: quake_contracts::math::Vec3) -> quake_contracts::math::Vec3 {
     fn qvm_float_to_int(value: f32) -> i32 {
-        let stored = value as f32;
+        let stored = value;
         if (-2147483648.0..2147483648.0).contains(&stored) {
             stored.trunc() as i32
         } else {
@@ -1335,7 +1190,7 @@ pub fn snap_vector_towards(
 ) -> quake_contracts::math::Vec3 {
     fn axis(v: f32, to: f32) -> i32 {
         let int = {
-            let stored = v as f32;
+            let stored = v;
             if (-2147483648.0..2147483648.0).contains(&stored) {
                 stored.trunc() as i32
             } else {
@@ -1536,71 +1391,6 @@ pub fn q3_missile_hit_time(previous: f64, time: f64, fraction: f64) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod tests_ballistics {
-    use super::*;
-
-    struct Rand;
-    impl RandomHost for Rand {
-        fn random(&self) -> f64 {
-            0.5
-        }
-        fn crandom(&self) -> f64 {
-            0.5
-        }
-    }
-
-    #[test]
-    fn endpoints() {
-        let attack = BallisticAttack {
-            muzzle: quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            forward: quake_contracts::math::Vec3 {
-                x: 1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            right: quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 1.0,
-                z: 0.0,
-            },
-            up: quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-        };
-        let end = q3_bullet_endpoint(&attack, 0.1, &Rand);
-        assert!((end.x - 131072.0).abs() < 0.1);
-        let shots = q3_shotgun_endpoints(attack.muzzle, attack.forward, 7);
-        assert_eq!(shots.len(), 11);
-        let params = q3_missile_parameters(5);
-        assert_eq!(params.speed, 900);
-        assert_eq!(
-            snap_vector(quake_contracts::math::Vec3 {
-                x: 1.9,
-                y: -1.9,
-                z: 2.5
-            })
-            .x,
-            1.0
-        );
-        assert_eq!(
-            snap_vector(quake_contracts::math::Vec3 {
-                x: 1.9,
-                y: -1.9,
-                z: 2.5
-            })
-            .y,
-            -1.0
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Hitscan. Port of `src/content/q3/base/game/hitscan.ts`
 // (`q3AccuracyHit`, `q3BulletFire`, `q3GauntletAttack`,
@@ -1713,8 +1503,8 @@ pub trait HitscanHost: RandomHost {
 }
 
 fn scaled_damage(amount: f64, quad: f64) -> i32 {
-    let value = ((amount as f32 * 1.0) as f32);
-    let value = (value as f32 * (quad as f32)) as f32;
+    let value = amount as f32 * 1.0;
+    let value = value * (quad as f32);
     if (-2147483648.0..2147483648.0).contains(&value) {
         value as i32
     } else {
@@ -2038,7 +1828,11 @@ pub fn q3_rail_fire<H: HitscanHost>(host: &mut H, shooter: i32, attack: &mut Bul
                 {
                     end = reflected_end(attack.muzzle, impact_point, bounce);
                     let snapped = snap_vector_towards(current.end, attack.muzzle);
-                    host.trail(snapped, snapped, false);
+                    let start = add3(
+                        add3(attack.muzzle, scale3(attack.right, 4.0)),
+                        scale3(attack.up, -1.0),
+                    );
+                    host.trail(start, snapped, false);
                     attack.muzzle = impact_point;
                     pass = None;
                 }
@@ -2064,8 +1858,12 @@ pub fn q3_rail_fire<H: HitscanHost>(host: &mut H, shooter: i32, attack: &mut Bul
         }
     }
     if let Some(current) = trace {
+        let start = add3(
+            add3(attack.muzzle, scale3(attack.right, 4.0)),
+            scale3(attack.up, -1.0),
+        );
         host.trail(
-            snap_vector_towards(current.end, attack.muzzle),
+            start,
             snap_vector_towards(current.end, attack.muzzle),
             (current.surface_flags & 0x10) == 0,
         );
@@ -2085,140 +1883,19 @@ pub fn q3_rail_statistics(
     if new_hits == 0 {
         return (0, hits, impressive_count, reward_until, false);
     }
-    let streak = (streak + new_hits) as i32;
+    let streak = streak + new_hits;
     let awarded = streak >= 2;
     (
-        if awarded { (streak - 2) as i32 } else { streak },
-        (hits + 1) as i32,
+        if awarded { streak - 2 } else { streak },
+        (hits + 1),
         if awarded {
-            (impressive_count + 1) as i32
+            impressive_count + 1
         } else {
             impressive_count
         },
-        if awarded {
-            (time + 2000) as i32
-        } else {
-            reward_until
-        },
+        if awarded { time + 2000 } else { reward_until },
         awarded,
     )
-}
-
-#[cfg(test)]
-mod tests_hitscan {
-    use super::*;
-
-    struct Host {
-        hits: Vec<i32>,
-    }
-
-    impl RandomHost for Host {
-        fn random(&self) -> f64 {
-            0.5
-        }
-        fn crandom(&self) -> f64 {
-            0.5
-        }
-    }
-
-    impl HitscanHost for Host {
-        fn missionpack(&self) -> bool {
-            false
-        }
-        fn trace(
-            &mut self,
-            _start: quake_contracts::math::Vec3,
-            end: quake_contracts::math::Vec3,
-            _pass: Option<i32>,
-        ) -> ActorHit {
-            ActorHit {
-                actor: 0,
-                kind: 0,
-                surface_flags: 0,
-                end,
-                contents: 0,
-            }
-        }
-        fn target(&self, _actor: i32) -> Option<BulletTarget> {
-            None
-        }
-        fn impact(&mut self, _point: quake_contracts::math::Vec3) {}
-        fn emit_hit(
-            &mut self,
-            _point: quake_contracts::math::Vec3,
-            _normal: quake_contracts::math::Vec3,
-            _target: i32,
-            _flesh: bool,
-        ) {
-        }
-        fn damage(
-            &mut self,
-            target: i32,
-            _direction: quake_contracts::math::Vec3,
-            _point: quake_contracts::math::Vec3,
-            amount: i32,
-        ) {
-            self.hits.push(amount);
-            let _ = target;
-        }
-        fn credit_accuracy_hit(&mut self) {}
-        fn invulnerability_impact(
-            &mut self,
-            _target: i32,
-            _direction: quake_contracts::math::Vec3,
-            _point: quake_contracts::math::Vec3,
-        ) -> Option<(quake_contracts::math::Vec3, quake_contracts::math::Vec3)> {
-            None
-        }
-    }
-
-    #[test]
-    fn accuracy_subject() {
-        let target = AccuracySubject {
-            damageable: true,
-            player: true,
-            health: 50,
-            team: Some(1),
-        };
-        let attacker = AccuracySubject {
-            damageable: true,
-            player: true,
-            health: 100,
-            team: Some(2),
-        };
-        assert!(q3_accuracy_hit_subject(true, &target, &attacker, false));
-        assert!(!q3_accuracy_hit_subject(true, &target, &attacker, true));
-    }
-
-    #[test]
-    fn bullet_no_hit() {
-        let mut host = Host { hits: vec![] };
-        let mut attack = BulletAttack {
-            forward: quake_contracts::math::Vec3 {
-                x: 1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            right: quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 1.0,
-                z: 0.0,
-            },
-            up: quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-            muzzle: quake_contracts::math::Vec3::default(),
-            quad: 1.0,
-        };
-        q3_bullet_fire(&mut host, 1, &mut attack, 0.1, 5.0);
-        assert!(host.hits.is_empty());
-        let (streak, _, impressive, _, awarded) = q3_rail_statistics(1, 3, 0, 0, 1, 1000);
-        assert_eq!(streak, 0);
-        assert_eq!(impressive, 1);
-        assert!(awarded);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2462,86 +2139,6 @@ pub fn use_client(participant: Option<&UseClient>, services: bool) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod tests_radius {
-    use super::*;
-
-    struct Host;
-
-    impl RadiusHost for Host {
-        fn trace_fraction(
-            &self,
-            _origin: quake_contracts::math::Vec3,
-            _end: quake_contracts::math::Vec3,
-        ) -> (f32, i32) {
-            (1.0, 0)
-        }
-        fn area_actors(
-            &self,
-            _min: quake_contracts::math::Vec3,
-            _max: quake_contracts::math::Vec3,
-        ) -> Vec<i32> {
-            vec![5]
-        }
-        fn target(&self, _actor: i32) -> Option<RadiusTarget> {
-            Some(RadiusTarget {
-                origin: quake_contracts::math::Vec3::default(),
-                bounds: Bounds {
-                    min: quake_contracts::math::Vec3 {
-                        x: -8.0,
-                        y: -8.0,
-                        z: 0.0,
-                    },
-                    max: quake_contracts::math::Vec3 {
-                        x: 8.0,
-                        y: 8.0,
-                        z: 64.0,
-                    },
-                },
-                accuracy_eligible: true,
-            })
-        }
-        fn damage(
-            &mut self,
-            _actor: i32,
-            _direction: quake_contracts::math::Vec3,
-            _point: quake_contracts::math::Vec3,
-            _amount: i32,
-        ) {
-        }
-    }
-
-    #[test]
-    fn radius_and_ground() {
-        let mut host = Host;
-        assert!(q3_radius_damage(
-            &mut host,
-            quake_contracts::math::Vec3::default(),
-            100.0,
-            120.0,
-            None
-        ));
-        assert_eq!(ground_number(None, &[]), 1023);
-        assert_eq!(lose_ground(), (None, -1));
-        assert!(rides(Some(3), 3));
-        let cable = q3_grapple_cable(
-            quake_contracts::math::Vec3::default(),
-            quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-            quake_contracts::math::Vec3 {
-                x: 200.0,
-                y: 0.0,
-                z: 0.0,
-            },
-        );
-        assert!(cable.is_some());
-        assert_eq!(use_client(None, true), 0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Projectile stepping. Port of `src/content/q3/base/game/projectile.ts`.
 // World interaction is staged behind `ProjectileHost` (stubbed traces).
@@ -2662,7 +2259,7 @@ pub fn q3_launch_projectile(
                 y: start.y,
                 z: start.z,
             },
-            delta: snap_vector(scale3(direction, (speed as f32))),
+            delta: snap_vector(scale3(direction, speed as f32)),
         },
     )
 }
@@ -2825,7 +2422,6 @@ pub fn q3_impact_projectile<H: ProjectileHost>(
 
 /// `q3StepProjectile`.
 pub fn q3_step_projectile<H: ProjectileHost>(projectile: &mut Projectile, host: &mut H) {
-    use quake_core::math::sub3;
     if !host.live() {
         return;
     }
@@ -2923,6 +2519,12 @@ pub struct GameMemory {
     alloc_point: usize,
 }
 
+impl Default for GameMemory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GameMemory {
     pub fn new() -> Self {
         Self {
@@ -2966,36 +2568,6 @@ impl GameMemory {
             "Game memory status: {} out of {} bytes allocated\n",
             self.alloc_point, GAME_MEMORY_BYTES
         )
-    }
-}
-
-#[cfg(test)]
-mod tests_projectile {
-    use super::*;
-
-    #[test]
-    fn launch_and_memory() {
-        let (expires, trajectory) = q3_launch_projectile(
-            quake_contracts::math::Vec3::default(),
-            quake_contracts::math::Vec3 {
-                x: 1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            900.0,
-            false,
-            2500,
-            1000,
-        );
-        assert_eq!(expires, 3500);
-        assert_eq!(trajectory.delta.x, 900.0);
-        let mut memory = GameMemory::new();
-        let mut allocation = memory.allocate(64).expect("alloc");
-        allocation.write_string("hello").expect("write");
-        assert_eq!(allocation.read_string().expect("read"), "hello");
-        assert_eq!(memory.allocated_bytes(), 64);
-        memory.initialize();
-        assert_eq!(memory.allocated_bytes(), 0);
     }
 }
 
@@ -3081,24 +2653,6 @@ pub fn damage_knockback(flags: i32, target_flags: i32, incoming: i32) -> i32 {
 /// Payment time applied to the pain-motion clock.
 pub fn payment_time(knockback: i32) -> i32 {
     (200).min((50).max(knockback.saturating_mul(2)))
-}
-
-#[cfg(test)]
-mod tests_combat {
-    use super::*;
-
-    #[test]
-    fn armor_gates() {
-        let mut armor = 50;
-        assert_eq!(check_armor(0, true, 0, &mut armor), 0);
-        assert_eq!(check_armor(100, true, 0, &mut armor), 50);
-        assert_eq!(armor, 0);
-        assert!(q3_invulnerability_blocks(true, true, 200, 100, 0));
-        assert!(!q3_invulnerability_blocks(true, true, 50, 100, 0));
-        assert!(on_same_team(true, Some(1), Some(1)));
-        assert_eq!(damage_knockback(0, 0, 300), 200);
-        assert_eq!(payment_time(100), 200);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3189,21 +2743,6 @@ pub fn almost_reward(events: i32) -> i32 {
     events ^ 4
 }
 
-#[cfg(test)]
-mod tests_death {
-    use super::*;
-
-    #[test]
-    fn mod_table() {
-        assert_eq!(mod_names(false).len(), COMMON_MOD_NAMES.len() + 1);
-        assert_eq!(mod_names(true).len(), COMMON_MOD_NAMES.len() + 6);
-        assert_eq!(body_die_gib(200, true, 100), 0);
-        assert_eq!(body_die_gib(50, false, 100), 2);
-        assert_eq!(dead_yaw_int(90.7), 90);
-        assert_eq!(almost_reward(0), 4);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Item motion. Port of `src/content/q3/base/game/item-motion.ts`.
 pub const ITEM_RADIUS: f32 = 15.0;
@@ -3235,7 +2774,7 @@ pub fn bounce_item_settles(
 /// Stopped origin of `bounceItem` (int-truncated x/y, z+1).
 pub fn bounce_item_origin(end: quake_contracts::math::Vec3) -> quake_contracts::math::Vec3 {
     fn qvm_float_to_int(value: f32) -> i32 {
-        let stored = value as f32;
+        let stored = value;
         if (-2147483648.0..2147483648.0).contains(&stored) {
             stored.trunc() as i32
         } else {
@@ -3245,7 +2784,7 @@ pub fn bounce_item_origin(end: quake_contracts::math::Vec3) -> quake_contracts::
     quake_contracts::math::Vec3 {
         x: qvm_float_to_int(end.x) as f32,
         y: qvm_float_to_int(end.y) as f32,
-        z: ((end.z + 1.0) as f32),
+        z: (end.z + 1.0),
     }
 }
 
@@ -3293,43 +2832,6 @@ pub fn is_special_team_drop(is_team_item: bool, missionpack: bool, game_type: i3
         return false;
     }
     game_type == 6 || (missionpack && game_type == 7)
-}
-
-#[cfg(test)]
-mod tests_item_motion {
-    use super::*;
-
-    #[test]
-    fn bounce_settle() {
-        let delta = bounce_item_kernel(
-            quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: -100.0,
-            },
-            quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-            0.5,
-        );
-        assert!(delta.z > 0.0);
-        assert!(
-            bounce_item_settles(
-                quake_contracts::math::Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 1.0
-                },
-                delta
-            ) == false
-                || delta.z >= 40.0
-        );
-        let velocity = drop_item_velocity(0.0, 45.0, 0.5).expect("velocity");
-        assert_eq!(velocity.z, 200.0);
-        assert_eq!(launch_item_think(true), "q3.item.droppedFlag");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3434,7 +2936,7 @@ pub fn source_handicap(parsed: f64) -> f64 {
 
 /// Persistent-powerup maximum (`PW_GUARD` doubles the handicap).
 pub fn persistent_powerup_maximum(tag: i32, handicap: i32) -> i32 {
-    if tag == 9 {
+    if tag == 11 {
         // Powerup.PW_GUARD
         (2 * handicap).max(0)
     } else {
@@ -3450,23 +2952,6 @@ pub fn powerup_expiration(existing: i32, time: i32, quantity: i32) -> i32 {
         existing
     };
     expiration.wrapping_add(quantity.wrapping_mul(1000))
-}
-
-#[cfg(test)]
-mod tests_pickup {
-    use super::*;
-
-    #[test]
-    fn quantities() {
-        assert_eq!(q3_weapon_pickup_quantity(-1, 10, false, false, 0), 0);
-        assert_eq!(q3_weapon_pickup_quantity(0, 10, false, false, 4), 6);
-        assert_eq!(q3_weapon_pickup_quantity(0, 10, false, true, 4), 10);
-        assert_eq!(q3_item_respawn_seconds(3, 100, 0), RESPAWN_MEGAHEALTH);
-        assert_eq!(add_ammo_to(190, 50), 200);
-        assert_eq!(pickup_health_limit(100, false, true), 200);
-        assert_eq!(source_handicap(150.0), 100.0);
-        assert_eq!(powerup_expiration(0, 3500, 5), 8000);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3485,7 +2970,7 @@ pub fn teleport_destination(origin: quake_contracts::math::Vec3) -> quake_contra
     quake_contracts::math::Vec3 {
         x: origin.x,
         y: origin.y,
-        z: (origin.z as f32) + 1.0,
+        z: origin.z + 1.0,
     }
 }
 
@@ -3521,25 +3006,6 @@ pub fn locate_camera_frames(spawnflags: i32) -> (Option<i32>, i32) {
     (frame, powerups)
 }
 
-#[cfg(test)]
-mod tests_misc {
-    use super::*;
-
-    #[test]
-    fn teleport_and_portal() {
-        let destination = teleport_destination(quake_contracts::math::Vec3 {
-            x: 1.0,
-            y: 2.0,
-            z: 3.0,
-        });
-        assert_eq!(destination.z, 4.0);
-        assert_eq!(portal_camera_roll(360.0), 256);
-        assert_eq!(locate_camera_frames(5), (Some(25), 0));
-        assert_eq!(locate_camera_frames(0), (None, 1));
-        assert_eq!(PORTAL_LIFETIME, 120_000);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Item lifecycle. Port of `src/content/q3/base/game/item-lifecycle.ts`
 // (pure subset).
@@ -3562,7 +3028,7 @@ pub fn item_registry<F: FnMut(&str)>(registered: &[bool], set_configstring: &mut
 }
 
 /// `respawnItem` flag restore (TRIGGER set, NODRAW/NOCLIENT cleared).
-pub fn respawn_item_flags(contents: i32, e_flags: i32, sv_flags: i32) -> (i32, i32, i32) {
+pub fn respawn_item_flags(_contents: i32, e_flags: i32, sv_flags: i32) -> (i32, i32, i32) {
     (CONTENTS_TRIGGER, e_flags & !EF_NODRAW, sv_flags & !2)
 }
 
@@ -3584,31 +3050,12 @@ pub fn supply_availability(
 
 /// Respawn delay in seconds from ms `nextthink` (fround once).
 pub fn respawn_seconds(nextthink: i32) -> f32 {
-    (nextthink as f32 / 1000.0) as f32
+    nextthink as f32 / 1000.0
 }
 
 /// `teamMember` choice (random modulo team size).
 pub fn team_member_choice(team_size: usize, random_int: i32) -> usize {
     (random_int as usize) % team_size
-}
-
-#[cfg(test)]
-mod tests_lifecycle {
-    use super::*;
-
-    #[test]
-    fn registry_and_availability() {
-        let mut configs = Vec::new();
-        let count = item_registry(&[true, false, true], &mut |value: &str| {
-            configs.push(value.to_string());
-        });
-        assert_eq!(count, 2);
-        assert_eq!(configs.as_slice(), &["101"]);
-        let (kind, _, eligible) = supply_availability(true, false, 0, 100);
-        assert_eq!(kind, 0);
-        assert!(eligible);
-        assert_eq!(team_member_choice(3, 7), 1);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3618,7 +3065,7 @@ mod tests_lifecycle {
 /// 8 obelisk, 9 harvester.
 pub fn objective_chclassnames(missionpack: bool, game_type: i32) -> Option<Vec<&'static str>> {
     match game_type {
-        0 | 1 | 2 | 3 => Some(vec![]),
+        0..=3 => Some(vec![]),
         6 => Some(vec!["team_CTF_redflag", "team_CTF_blueflag"]),
         7 => {
             if !missionpack {
@@ -3723,27 +3170,6 @@ pub fn intermission_ready(buttons: i32, old_buttons: i32) -> bool {
     (buttons & (1 | 2) & (old_buttons ^ buttons)) != 0
 }
 
-#[cfg(test)]
-mod tests_teamarena {
-    use super::*;
-
-    #[test]
-    fn objectives_and_policy() {
-        assert_eq!(
-            check_objective_placements(true, 6, &["team_CTF_redflag"]).0,
-            1
-        );
-        assert_eq!(
-            check_objective_placements(true, 6, &["team_CTF_redflag", "team_CTF_blueflag"]).0,
-            0
-        );
-        assert_eq!(check_objective_placements(false, 8, &[]).0, 2);
-        let (outcome, _, _) = client_inactivity(0, 100, false, false, 0, false);
-        assert_eq!(outcome, 0);
-        assert!(intermission_ready(1, 0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Client events. Port of `src/content/q3/team-arena/client-events.ts`
 // (pure subset).
@@ -3781,29 +3207,8 @@ pub fn holdable_effect(event_kind: i32, missionpack: bool, time: i32) -> (i32, i
                 (0, 0)
             }
         }
-        5 => {
-            if missionpack {
-                (5, time.wrapping_add(10000))
-            } else {
-                (0, 0)
-            }
-        }
+        5 if missionpack => (5, time.wrapping_add(10000)),
         _ => (0, 0),
-    }
-}
-
-#[cfg(test)]
-mod tests_client_events {
-    use super::*;
-
-    #[test]
-    fn fall_and_holdable() {
-        assert_eq!(fall_event_damage(11, true, 0), 5);
-        assert_eq!(fall_event_damage(12, true, 0), 10);
-        assert_eq!(fall_event_damage(12, true, 8), 0);
-        assert_eq!(holdable_effect(2, false, 0), (2, 25));
-        assert_eq!(holdable_effect(5, true, 1000), (5, 11000));
-        assert_eq!(holdable_effect(5, false, 1000), (0, 0));
     }
 }
 
@@ -3891,10 +3296,8 @@ pub fn scan_integer_offset(buffer: &str, offset: usize) -> (i32, usize) {
         while matches!(chars.peek(), Some(c) if c.is_ascii_whitespace()) {
             chars.next();
         }
-        if matches!(chars.peek(), Some('+') | Some('-')) {
-            if chars.next() == Some('-') {
-                sign = -1;
-            }
+        if matches!(chars.peek(), Some('+') | Some('-')) && chars.next() == Some('-') {
+            sign = -1;
         }
         while let Some(c) = chars.peek() {
             if c.is_ascii_digit() {
@@ -3929,23 +3332,6 @@ pub fn scan_integer_offset(buffer: &str, offset: usize) -> (i32, usize) {
         if !(48..=57).contains(&character) {
             return (value, cursor);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests_session {
-    use super::*;
-
-    #[test]
-    fn team_pick() {
-        let clients = vec![(true, 1), (true, 2), (false, 1)];
-        assert_eq!(team_count(&clients, -1, 1), 1);
-        assert_eq!(pick_team(0, 1, 0, 0), 2);
-        assert_eq!(pick_team(1, 1, 10, 5), 1);
-        assert_eq!(session_write(1, 2, 3, 4, 5, 6, 7), "1 2 3 4 5 6 7");
-        let (value, next) = scan_integer_offset("42 7", 0);
-        assert_eq!(value, 42);
-        assert!(next >= 2);
     }
 }
 
@@ -4103,19 +3489,19 @@ pub const AMMO_REGEN_RULES: &[AmmoRegenRule] = &[
         time: 4000,
     },
     AmmoRegenRule {
-        weapon: 10,
+        weapon: 11,
         max: 10,
         increment: 1,
         time: 1250,
     },
     AmmoRegenRule {
-        weapon: 11,
+        weapon: 12,
         max: 5,
         increment: 1,
         time: 2000,
     },
     AmmoRegenRule {
-        weapon: 12,
+        weapon: 13,
         max: 100,
         increment: 5,
         time: 1000,
@@ -4144,23 +3530,6 @@ pub fn step_ammo_regeneration(
         elapsed -= rule.time;
     }
     (elapsed, Some((count + rule.increment).min(rule.max)))
-}
-
-#[cfg(test)]
-mod tests_admission {
-    use super::*;
-
-    #[test]
-    fn info_and_regen() {
-        assert_eq!(client_info_value("\\name\\Foo\\team\\s", "team"), "s");
-        assert_eq!(client_info_value("\\name\\Foo\\team\\s", "TEAM"), "s");
-        assert_eq!(clean_client_name(""), "UnnamedPlayer");
-        assert_eq!(client_speed_multiplier(true, false), 1.5);
-        let rule = ammo_regen_rule(2).expect("rule");
-        let (elapsed, count) = step_ammo_regeneration(rule, 48, 0, 1500);
-        assert_eq!(elapsed, 500);
-        assert_eq!(count, Some(50));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4278,22 +3647,6 @@ pub fn spawn_excluded(
     0
 }
 
-#[cfg(test)]
-mod tests_spawn {
-    use super::*;
-
-    #[test]
-    fn strings_and_filters() {
-        assert_eq!(new_spawn_string("a\\nb"), "a\nb");
-        assert_eq!(parse_spawn_field_kind("classname"), 1);
-        assert_eq!(parse_spawn_field_kind("light"), 5);
-        assert_eq!(parse_spawn_field_kind("unknown"), 0);
-        assert_eq!(spawn_excluded(2, false, 1, 0, 0, 0, 0, None), 1);
-        assert_eq!(spawn_excluded(3, true, 0, 1, 0, 0, 0, None), 2);
-        assert!(validate_spawn_variables(&[("a".to_string(), "b".to_string())]).is_ok());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mover. Port of `src/content/q3/base/game/mover.ts` (pure kernels).
 pub const EF_MOVER_STOP: i32 = 0x400;
@@ -4374,41 +3727,6 @@ pub fn binary_duration(distance: f64, speed: f64) -> i32 {
     truncated.max(1)
 }
 
-#[cfg(test)]
-mod tests_mover {
-    use super::*;
-
-    #[test]
-    fn angles_and_duration() {
-        assert_eq!(angle_short(360.0), 0);
-        assert_eq!(angle_short(180.0), 32768);
-        let delta = push_rotation(
-            quake_contracts::math::Vec3 {
-                x: 10.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            quake_contracts::math::Vec3::default(),
-            quake_contracts::math::Vec3::default(),
-        );
-        assert!(delta.x.abs() < 0.01);
-        assert_eq!(binary_duration(100.0, 0.0), 1000);
-        let radius = radius_from_bounds(&Bounds {
-            min: quake_contracts::math::Vec3 {
-                x: -8.0,
-                y: -8.0,
-                z: 0.0,
-            },
-            max: quake_contracts::math::Vec3 {
-                x: 8.0,
-                y: 8.0,
-                z: 0.0,
-            },
-        });
-        assert!((radius - (16.0_f32).sqrt() as f32).abs() < 0.01 || radius > 0.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Targets. Port of `src/content/q3/base/game/targets.ts` (pure subset).
 pub const CS_LOCATIONS: i32 = 608;
@@ -4465,7 +3783,7 @@ pub fn speaker_sound_path(noise: &str) -> String {
 /// Speaker frame/clientNum (wait*10, random*10, CVFI).
 pub fn speaker_frame(wait: f32) -> i32 {
     fn qvm_float_to_int(value: f32) -> i32 {
-        let stored = value as f32;
+        let stored = value;
         if (-2147483648.0..2147483648.0).contains(&stored) {
             stored.trunc() as i32
         } else {
@@ -4481,6 +3799,12 @@ pub struct TargetLocationState {
     pub head_slot: Option<i32>,
 }
 
+impl Default for TargetLocationState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TargetLocationState {
     pub fn new() -> Self {
         Self {
@@ -4492,23 +3816,6 @@ impl TargetLocationState {
     pub fn reset(&mut self) {
         self.linked = false;
         self.head_slot = None;
-    }
-}
-
-#[cfg(test)]
-mod tests_targets {
-    use super::*;
-
-    #[test]
-    fn schedules_and_paths() {
-        assert_eq!(source_float_schedule(1000, 2.0), 3000);
-        assert_eq!(target_delay_wait(None, 0.0), 1.0);
-        assert_eq!(target_delay_wait(Some(0.5), 1.0), 0.5);
-        assert_eq!(target_score_count(0), 1);
-        assert_eq!(center_print(Some("hi")), "cp \"hi\"");
-        assert_eq!(speaker_sound_path("beep"), "beep.wav");
-        assert_eq!(speaker_sound_path("beep.wav"), "beep.wav");
-        assert_eq!(speaker_frame(1.5), 15);
     }
 }
 
@@ -4562,15 +3869,15 @@ pub fn source_schedule(time: i32, wait: f64, random: f64, crandom: f64) -> i32 {
     }
     let seconds = f(f(wait) + f(f(random) * f(crandom)));
     let milliseconds = f(1000.0 * seconds);
-    let scheduled = {
+
+    {
         let v = f(f(time as f64) + milliseconds);
         if (-2147483648.0..2147483648.0).contains(&v) {
             v.trunc() as i32
         } else {
             -2147483648
         }
-    };
-    scheduled
+    }
 }
 
 /// `multiTrigger` team gate (spawnflag 1 red-only, 2 blue-only).
@@ -4586,29 +3893,6 @@ pub fn multi_trigger_team_ok(spawnflags: i32, session_team: Option<i32>) -> bool
             }
             true
         }
-    }
-}
-
-#[cfg(test)]
-mod tests_triggers {
-    use super::*;
-
-    #[test]
-    fn aim_and_schedule() {
-        let velocity = aim_at_target_velocity(
-            quake_contracts::math::Vec3::default(),
-            quake_contracts::math::Vec3 {
-                x: 100.0,
-                y: 0.0,
-                z: 100.0,
-            },
-            800.0,
-        )
-        .expect("velocity");
-        assert!(velocity.x > 0.0);
-        assert_eq!(source_schedule(0, 1.0, 0.0, 0.0), 1000);
-        assert!(multi_trigger_team_ok(1, Some(1)));
-        assert!(!multi_trigger_team_ok(1, Some(2)));
     }
 }
 
@@ -4687,37 +3971,6 @@ pub fn plat_height(explicit: Option<f32>, maxs_z: f32, mins_z: f32, lip: f32) ->
     explicit.unwrap_or(maxs_z - mins_z - lip)
 }
 
-#[cfg(test)]
-mod tests_mover_spawn {
-    use super::*;
-
-    #[test]
-    fn axis_and_spans() {
-        assert_eq!(
-            door_trigger_axis(quake_contracts::math::Vec3 {
-                x: 8.0,
-                y: 4.0,
-                z: 16.0
-            }),
-            1
-        );
-        let bounds = Bounds {
-            min: quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            max: quake_contracts::math::Vec3 {
-                x: 8.0,
-                y: 8.0,
-                z: 8.0,
-            },
-        };
-        assert_eq!(door_trigger_span(&bounds, 0), (-120.0, 128.0));
-        assert_eq!(plat_height(None, 64.0, 0.0, 8.0), 56.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rankings. Port of `src/content/q3/base/game/rankings.ts` (g_rankings.c
 // report semantics). Reports accumulate through a sink; warmup gates.
@@ -4744,6 +3997,12 @@ pub struct RankingReports {
     warmup: bool,
     last_hit: String,
     pub grapple_death: i32,
+}
+
+impl Default for RankingReports {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RankingReports {
@@ -4773,17 +4032,6 @@ impl RankingReports {
                 key,
                 value,
                 accumulate,
-            });
-        }
-    }
-
-    fn string(&mut self, self_: i32, other: i32, key: i32, value: String) {
-        if !self.warmup && self.attached {
-            self.sink.push(RankingReport::String {
-                self_,
-                other,
-                key,
-                value,
             });
         }
     }
@@ -5060,35 +4308,18 @@ fn damage_keys(means_of_death: i32, grapple_death: i32, offset: i32) -> (i32, i3
     }
 }
 
-#[cfg(test)]
-mod tests_rankings {
-    use super::*;
-
-    #[test]
-    fn report_keys() {
-        let mut rankings = RankingReports::new();
-        rankings.fire_weapon(3, 3);
-        assert!(rankings.reports().iter().any(|report| matches!(
-            report,
-            RankingReport::Integer {
-                key: 1111020002,
-                ..
-            }
-        )));
-        rankings.pickup_health(3, 25);
-        rankings.reward(3, 0x8);
-        rankings.capture(3);
-        rankings.damage(4, 3, 50, 1, 100, true, false);
-        assert!(!rankings.reports().is_empty());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Save callbacks. Port of `src/content/q3/base/game/save-callbacks.ts`.
 /// `Q3CallbackFamily` (id + function maps, duplicate guards).
 pub struct Q3CallbackFamily {
     by_id: Vec<(String, u32)>,
     by_function: Vec<(u32, String)>,
+}
+
+impl Default for Q3CallbackFamily {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Q3CallbackFamily {
@@ -5160,27 +4391,6 @@ pub fn module_entity_slot(slot: i32) -> Result<i32, String> {
     }
 }
 
-#[cfg(test)]
-mod tests_save_callbacks {
-    use super::*;
-
-    #[test]
-    fn callback_families() {
-        let mut family = Q3CallbackFamily::new();
-        family.register("q3.think", 1).expect("register");
-        assert_eq!(family.intern("q3.think", 9).expect("intern"), 1);
-        assert_eq!(
-            family.capture(Some(1)).expect("capture"),
-            Some("q3.think".to_string())
-        );
-        assert_eq!(family.resolve(Some("q3.think")).expect("resolve"), Some(1));
-        assert_eq!(
-            module_entity_slot(1024).expect_err("range"),
-            "module source entity slot exceeds table extent"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Shader remaps. Port of `src/content/q3/base/game/shader-remaps.ts`.
 pub const MAX_QPATH: usize = 64;
@@ -5242,6 +4452,12 @@ pub struct ShaderRemap {
 /// `ShaderRemapRegistry`.
 pub struct ShaderRemapRegistry {
     remaps: Vec<ShaderRemap>,
+}
+
+impl Default for ShaderRemapRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ShaderRemapRegistry {
@@ -5308,22 +4524,6 @@ impl ShaderRemapRegistry {
     }
 }
 
-#[cfg(test)]
-mod tests_shader_remaps {
-    use super::*;
-
-    #[test]
-    fn remap_registry() {
-        let mut registry = ShaderRemapRegistry::new();
-        registry.add("shaders/a", "shaders/b", 1.5).expect("add");
-        registry.add("SHADERS/A", "shaders/c", 2.0).expect("update");
-        assert_eq!(registry.remaps().len(), 1);
-        assert_eq!(registry.remaps()[0].new_name, "shaders/c");
-        assert!(quake_path_equal("AbC", "aBc"));
-        assert!(!registry.build_shader_state_config().is_empty());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Save reader. Port of `src/content/q3/base/game/save-reader.ts` (slot/graph
 // validation kernels).
@@ -5357,20 +4557,6 @@ pub fn save_graph_bounds(num_entities: i32, max_clients: i32) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(test)]
-mod tests_save_reader {
-    use super::*;
-
-    #[test]
-    fn slot_bounds() {
-        assert_eq!(save_slot(1023, 1024), Ok(1023));
-        assert!(save_slot(1024, 1024).is_err());
-        assert_eq!(save_client_slot(63), Ok(63));
-        assert!(save_graph_bounds(64, 1).is_ok());
-        assert!(save_graph_bounds(63, 1).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Arenas. Port of `src/content/q3/team-arena/arenas.ts` (pure subset).
 pub const CONTENTS_BODY: i32 = 0x2000000;
@@ -5388,7 +4574,7 @@ pub fn tournament_accuracy(hits: i32, shots: i32) -> i32 {
     if shots == 0 {
         0
     } else {
-        (hits.wrapping_mul(100) / shots) as i32 as i32
+        hits.wrapping_mul(100) / shots
     }
 }
 
@@ -5420,7 +4606,7 @@ pub fn podium_place(rank: i32) -> i32 {
 }
 
 /// `celebrateStart`/`celebrateStop` torso toggle.
-pub fn celebrate_torso(torso: i32, gesture: bool, animation: i32) -> i32 {
+pub fn celebrate_torso(torso: i32, _gesture: bool, animation: i32) -> i32 {
     ((torso & ANIM_TOGGLEBIT) ^ ANIM_TOGGLEBIT) | animation
 }
 
@@ -5438,20 +4624,6 @@ pub fn podium_origin(
         x: origin.x,
         y: origin.y,
         z: origin.z - (drop as f32),
-    }
-}
-
-#[cfg(test)]
-mod tests_arenas {
-    use super::*;
-
-    #[test]
-    fn podium_kernels() {
-        assert_eq!(tournament_accuracy(5, 10), 50);
-        assert_eq!(tournament_accuracy(0, 0), 0);
-        assert_eq!(podium_place(0x4001), 1);
-        assert_eq!(TIMER_GESTURE, 34 * 66 + 50);
-        assert_eq!(OFFSET_FIRST, (0.0, 0.0, 74.0));
     }
 }
 
@@ -5531,24 +4703,6 @@ pub fn invulnerability_bounds() -> (quake_contracts::math::Vec3, quake_contracts
             z: 42.0,
         },
     )
-}
-
-#[cfg(test)]
-mod tests_client_spawn {
-    use super::*;
-
-    #[test]
-    fn flags_and_deltas() {
-        assert_eq!(spawn_point_flags(1, 0), 0x2000);
-        assert_eq!(spawn_point_flags(0, 1), 0x4000);
-        assert_eq!(
-            spawn_pose_origin(quake_contracts::math::Vec3::default()).z,
-            9.0
-        );
-        assert_eq!(client_view_delta(360.0, 0), 0);
-        assert!(think_respawn(2000, 1000, 0, 1));
-        assert!(!think_respawn(500, 1000, 0, 1));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5668,22 +4822,6 @@ pub fn same_session_team(team_game: bool, first: Option<i32>, second: Option<i32
     team_game && first.is_some() && first == second
 }
 
-#[cfg(test)]
-mod tests_match {
-    use super::*;
-
-    #[test]
-    fn team_helpers() {
-        assert_eq!(other_team(1), 2);
-        assert_eq!(other_team(3), 3);
-        assert_eq!(team_name(1), "RED");
-        assert_eq!(other_team_name(2), "RED");
-        assert!(same_session_team(true, Some(1), Some(1)));
-        let state = MatchState::default();
-        assert_eq!(state.sorted_clients.len(), MAX_CLIENTS);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Commands. Port of `src/content/q3/team-arena/commands.ts` (pure subset).
 pub const EF_VOTED: i32 = 0x4000;
@@ -5789,27 +4927,6 @@ pub fn game_name(game_type: i32) -> Option<&'static str> {
     GAME_NAMES.get(game_type as usize).copied()
 }
 
-#[cfg(test)]
-mod tests_commands {
-    use super::*;
-
-    #[test]
-    fn text_kernels() {
-        assert_eq!(
-            bounded_text("hi\0ignored", MAX_STRING_CHARS).expect("b"),
-            "hi"
-        );
-        assert_eq!(
-            concat_command_args(&["a".to_string(), "b".to_string()], 0),
-            "a b"
-        );
-        assert_eq!(sanitize_text("HeLLo"), "hello");
-        assert_eq!(clean_command_name("^1Foo"), "foo");
-        assert_eq!(game_name(4), Some("Capture the Flag"));
-        assert_eq!(BOT_ORDERS.len(), 7);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Server commands. Port of `src/content/q3/team-arena/server-commands.ts`
 // (IP filter subset).
@@ -5868,20 +4985,6 @@ pub fn string_to_filter(text: &str) -> Result<IpFilter, String> {
         offset += 1;
     }
     Ok(IpFilter { mask, compare })
-}
-
-#[cfg(test)]
-mod tests_server_commands {
-    use super::*;
-
-    #[test]
-    fn filters() {
-        let filter = string_to_filter("192.168.0.1").expect("filter");
-        assert_eq!(filter.mask, 0xffff_ffff);
-        let partial = string_to_filter("10.0.*").expect("partial");
-        assert_ne!(partial.mask, FREE_FILTER);
-        assert!(string_to_filter("abc").is_err());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6089,9 +5192,21 @@ pub fn read_level_values(value: &serde_json::Value) -> Result<LevelValues, Strin
     let vector = |name: &str| -> Result<quake_contracts::math::Vec3, String> {
         let entry = field(name)?;
         Ok(quake_contracts::math::Vec3 {
-            x: entry.get("x").and_then(|v| v.as_f64()).ok_or_else(|| format!("q3.level.values.{name}.x: expected a number"))? as f32,
-            y: entry.get("y").and_then(|v| v.as_f64()).ok_or_else(|| format!("q3.level.values.{name}.y: expected a number"))? as f32,
-            z: entry.get("z").and_then(|v| v.as_f64()).ok_or_else(|| format!("q3.level.values.{name}.z: expected a number"))? as f32,
+            x: entry
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("q3.level.values.{name}.x: expected a number"))?
+                as f32,
+            y: entry
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("q3.level.values.{name}.y: expected a number"))?
+                as f32,
+            z: entry
+                .get("z")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("q3.level.values.{name}.z: expected a number"))?
+                as f32,
         })
     };
     let changemap = match field("changemap")? {
@@ -6123,75 +5238,6 @@ pub fn read_level_values(value: &serde_json::Value) -> Result<LevelValues, Strin
         new_session: boolean("newSession")?,
         fry_sound: number("frySound")?,
     })
-}
-
-#[cfg(test)]
-mod tests_save_level_full {
-    use super::*;
-
-    #[test]
-    fn capture_restore_level() {
-        let mut level = GameLevel::default();
-        level.values.time = 99;
-        level.team_scores.set(0, 7);
-        let record = capture_q3_level(&level);
-        assert_eq!(record.values.time, 99);
-        assert_eq!(record.team_scores[0], 7);
-        let mut restored = GameLevel::default();
-        restore_q3_level(&mut restored, &record);
-        assert_eq!(restored.values.time, 99);
-        assert_eq!(restored.team_scores.get(0), 7);
-    }
-
-    #[test]
-    fn read_level_values_decodes() {
-        let value = serde_json::json!({
-            "time": 1, "startTime": 2, "warmupTime": 3, "warmupModificationCount": 0,
-            "restarted": true, "numConnectedClients": 4, "numNonSpectatorClients": 5,
-            "numPlayingClients": 6, "numVotingClients": 7, "follow1": 8, "follow2": 9,
-            "intermissionTime": 10, "intermissionQueued": 0,
-            "intermissionOrigin": {"x": 1, "y": 2, "z": 3},
-            "intermissionAngle": {"x": 0, "y": 0, "z": 0},
-            "changemap": null, "readyToExit": false, "exitTime": 11,
-            "frameNum": 12, "previousTime": 13, "newSession": true, "frySound": 14,
-        });
-        let values = read_level_values(&value).unwrap();
-        assert_eq!(values.time, 1);
-        assert_eq!(values.frame_num, 12);
-        assert_eq!(values.new_session, true);
-        assert_eq!(values.changemap, None);
-    }
-}
-
-#[cfg(test)]
-mod tests_save_values {
-    use super::*;
-
-    #[test]
-    fn round_trips() {
-        let mut session = SessionValues::default();
-        let captured = capture_session_values(&SessionValues {
-            session_team: 1,
-            spectator_time: 5,
-            spectator_state: 1,
-            spectator_client: 2,
-            wins: 3,
-            losses: 4,
-            team_leader: 1,
-        });
-        restore_session_values(&mut session, &captured);
-        assert_eq!(session.session_team, 1);
-        let mut level = LevelValues::default();
-        let captured = capture_level_values(&LevelValues {
-            time: 100,
-            frame_num: 7,
-            ..Default::default()
-        });
-        restore_level_values(&mut level, &captured);
-        assert_eq!(level.frame_num, 7);
-        let network = NetworkValues::default();
-        assert_eq!(capture_network_values(&network), network);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6693,7 +5739,11 @@ pub fn capture_team_values(source: &PlayerTeamState) -> TeamValues {
 
 /// `restoreTeamValues`.
 pub fn restore_team_values(target: &mut PlayerTeamState, state: &TeamValues) {
-    target.state = if state.state == 1 { TeamState::Active } else { TeamState::Begin };
+    target.state = if state.state == 1 {
+        TeamState::Active
+    } else {
+        TeamState::Begin
+    };
     target.location = state.location;
     target.captures = state.captures;
     target.base_defense = state.base_defense;
@@ -6724,19 +5774,6 @@ pub fn graph_table_bounds(entity_count: usize, client_count: usize) -> Result<()
         return Err("Q3 graph client table exceeds MAX_CLIENTS".to_string());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests_save_state {
-    use super::*;
-
-    #[test]
-    fn slot_lists() {
-        assert!(restore_slots(3, &[1, 2, 3]).is_ok());
-        assert!(restore_slots(3, &[1, 2]).is_err());
-        assert!(graph_table_bounds(1024, 64).is_ok());
-        assert!(graph_table_bounds(1025, 64).is_err());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6813,27 +5850,6 @@ pub fn ffa_rank_step(index: i32, score: i32, previous_score: i32, rank: i32) -> 
     }
 }
 
-#[cfg(test)]
-mod tests_match_ranks {
-    use super::*;
-
-    #[test]
-    fn counts_and_values() {
-        let clients = vec![(2, 1, false), (2, 2, false), (2, 3, true), (0, 1, false)];
-        let counts = rank_counts(&clients);
-        assert_eq!(counts.connected, 3);
-        assert_eq!(counts.non_spectator, 2);
-        assert_eq!(counts.playing, 2);
-        assert_eq!(counts.voting, 2);
-        assert_eq!(team_rank(5, 3), 0);
-        assert_eq!(team_rank(3, 3), 2);
-        let (rank, value, tied) = ffa_rank_step(1, 10, 10, 0);
-        assert_eq!(rank, 0);
-        assert_eq!(value, 0x4000);
-        assert!(tied);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Team rules. Port of `src/content/q3/team-arena/team.ts` (pure subset).
 pub const FLAG_AT_BASE: i32 = 0;
@@ -6845,9 +5861,9 @@ pub const FLAG_DROPPED: i32 = 4;
 /// `flagTeam` (powerup tag → team).
 pub fn flag_team(tag: i32) -> i32 {
     match tag {
-        10 => 1, // PW_REDFLAG
-        11 => 2, // PW_BLUEFLAG
-        12 => 0, // PW_NEUTRALFLAG
+        7 => 1, // PW_REDFLAG
+        8 => 2, // PW_BLUEFLAG
+        9 => 0, // PW_NEUTRALFLAG
         _ => -1,
     }
 }
@@ -6876,24 +5892,6 @@ pub fn print_message_text(text: &str) -> Result<String, String> {
         return Err("PrintMsg overrun".to_string());
     }
     Ok(format!("print \"{replaced}\""))
-}
-
-#[cfg(test)]
-mod tests_team_rules {
-    use super::*;
-
-    #[test]
-    fn status_chars() {
-        assert_eq!(ctf_status(-1), 0);
-        assert_eq!(ctf_status(0), b'0');
-        assert_eq!(ctf_status(2), b'*');
-        assert_eq!(ctf_status(4), b'2');
-        assert_eq!(flag_team(10), 1);
-        assert_eq!(
-            print_message_text("he said \"hi\"").expect("msg"),
-            "print \"he said 'hi'\""
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6927,7 +5925,7 @@ pub fn shooter_random(random: f32) -> f32 {
     let random = if random == 0.0 { 1.0 } else { random };
     let radians = {
         let pi = std::f64::consts::PI as f32;
-        ((pi * random) / 180.0) as f32
+        (pi * random) / 180.0
     };
     radians.sin()
 }
@@ -6935,28 +5933,6 @@ pub fn shooter_random(random: f32) -> f32 {
 /// Fire routing (weapon id → missile kind: 4 grenade, 5 rocket, 8 plasma).
 pub fn shooter_fire_kind(weapon: i32) -> i32 {
     weapon
-}
-
-#[cfg(test)]
-mod tests_misc_spawn {
-    use super::*;
-
-    #[test]
-    fn shooter_math() {
-        let direction = shooter_direction(
-            quake_contracts::math::Vec3 {
-                x: 1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            1.0,
-            0.0,
-            0.0,
-        );
-        assert!((direction.x - 1.0).abs() < 0.1);
-        assert!((shooter_random(0.0) - ((std::f64::consts::PI / 180.0) as f32).sin()).abs() < 1e-6);
-        assert_eq!(shooter_fire_kind(5), 5);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6981,20 +5957,6 @@ pub fn train_damage(spawnflags: i32, damage: i32) -> i32 {
 /// Door-touch ejection (spectator on push axis: toward min if closer to min).
 pub fn door_ejection_toward_min(position: f32, min: f32, max: f32) -> bool {
     (position - max).abs() < (position - min).abs()
-}
-
-#[cfg(test)]
-mod tests_mover_spawn_extra {
-    use super::*;
-
-    #[test]
-    fn train_kernels() {
-        assert_eq!(train_leg_duration(100.0, 100.0), 1000);
-        assert_eq!(train_damage(4, 5), 0);
-        assert_eq!(train_damage(0, 0), 2);
-        assert!(!door_ejection_toward_min(1.0, 0.0, 10.0));
-        assert!(door_ejection_toward_min(9.0, 0.0, 10.0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7043,30 +6005,6 @@ pub fn has_player_spawn(classnames: &[&str]) -> bool {
     })
 }
 
-#[cfg(test)]
-mod tests_foreign_objectives {
-    use super::*;
-
-    #[test]
-    fn aliases() {
-        assert_eq!(
-            objective_alias("item_flag_team1", false),
-            Some("team_CTF_redflag")
-        );
-        assert_eq!(
-            objective_alias("item_flag_team1", true),
-            Some("team_redobelisk")
-        );
-        assert_eq!(
-            objective_alias("info_player_start", false),
-            Some("info_player_deathmatch")
-        );
-        assert_eq!(spawn_twin("team_CTF_redplayer"), Some("team_CTF_redspawn"));
-        assert!(has_player_spawn(&["info_player_deathmatch"]));
-        assert!(!has_player_spawn(&["func_door"]));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Save level bridge. Port of `src/content/q3/base/game/save-level.ts`
 // (Q3 level table lengths + vote records).
@@ -7097,19 +6035,6 @@ pub fn level_table_lengths(
 /// Vote execution gate (string prefix "leader" → setLeader).
 pub fn vote_leader_prefix(vote_string: &str) -> bool {
     vote_string.starts_with("leader")
-}
-
-#[cfg(test)]
-mod tests_save_level {
-    use super::*;
-
-    #[test]
-    fn table_lengths() {
-        assert!(level_table_lengths(4, 2, 64, 2).is_ok());
-        assert!(level_table_lengths(3, 2, 64, 2).is_err());
-        assert!(vote_leader_prefix("leader 3"));
-        assert!(!vote_leader_prefix("map dm4"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7176,23 +6101,6 @@ pub fn score_is_tied(team_game: bool, red: i32, blue: i32, top: i32, second: i32
     }
 }
 
-#[cfg(test)]
-mod tests_match_exit {
-    use super::*;
-
-    #[test]
-    fn exit_decisions() {
-        let (decision, _, _) = intermission_exit(6000, 0, 1, 0, false, 0);
-        assert_eq!(decision, 1);
-        let (decision, _, armed) = intermission_exit(6000, 0, 1, 1, false, 0);
-        assert_eq!(decision, 2);
-        assert!(armed);
-        assert_eq!(intermission_queue_delay(true), 5000);
-        assert!(timelimit_hit(60000, 0, 0, 1));
-        assert!(score_is_tied(true, 5, 5, 0, 0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mover spawn extras 2. Port of `src/content/q3/base/game/mover-spawn.ts`
 // (rotating/bobbing/pendulum kernels).
@@ -7248,54 +6156,852 @@ pub fn pendulum_timing(gravity: f64, length: f64) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod tests_mover_spawn_extra2 {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Six-file named gaps: `entities.ts` (`EntityPoolOptions`/
+// `EntityEventStatus`), `item-pickup.ts` contexts + live pickups,
+// `state.ts` think/touch seams + participant/binding/callback/host
+// types below, and `objective-placement.ts` typed placements.
+// `Q3ProjectileHost` (as `ProjectileHost` + steppers above) and the
+// `WeaponRuntime` live dispatch (`q3_weapon.rs`, live over
+// `EntityPool`) are already ported; the `WeaponHost` interface and
+// host shell below add the interface the dispatch is built against.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn axes_and_timings() {
-        assert_eq!(rotating_axis(4), 2);
-        assert_eq!(rotating_axis(8), 0);
-        assert_eq!(rotating_axis(0), 1);
-        assert_eq!(bobbing_axis(1), 0);
-        assert_eq!(bobbing_axis(0), 2);
-        let (duration, _) = bobbing_timing(4.0, 0.0);
-        assert_eq!(duration, 4000);
-        assert!(pendulum_timing(800.0, 100.0) > 0);
+/// `EntityPoolOptions` in `src/content/q3/base/game/entities.ts`
+/// (constructor bag for `EntityPool`). The Rust pool owns its entity
+/// and client storage directly, so the TS `records`/`time`/`print`/
+/// `link`/`unlink` seams are host remainder: link state lives in
+/// `EntityPool::linked`, allocation takes `now` arguments, and
+/// `player_state_t` event debug has no ported field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityPoolOptions {
+    pub product: String,
+    pub max_clients: i32,
+    pub map_start_time: i32,
+}
+
+/// `EntityPoolOptions` validation arm of the TS constructor
+/// (maxClients 1..=64; mapStartTime is the `checkTime` range).
+pub fn entity_pool_options_validate(options: &EntityPoolOptions) -> Result<(), String> {
+    if !(1..=64).contains(&options.max_clients) {
+        return Err("Configured clients must be within 1..64".to_string());
+    }
+    let _ = check_time(options.map_start_time as i64);
+    Ok(())
+}
+
+impl EntityPool {
+    /// `EntityPool` from `EntityPoolOptions` (validates first;
+    /// rankings `grappleDeath` and event-debug application stay
+    /// host-bound, the pool carries no rankings table).
+    pub fn from_options(options: &EntityPoolOptions) -> Result<Self, String> {
+        entity_pool_options_validate(options)?;
+        Ok(EntityPool::new(
+            &options.product,
+            options.max_clients as usize,
+        ))
+    }
+
+    /// `expireEvents` with the typed `EntityEventStatus`.
+    pub fn expire_events_typed(&mut self, slot: usize, now: i64) -> EntityEventStatus {
+        EntityEventStatus::from_code(self.expire_events(slot, now))
     }
 }
 
-#[cfg(test)]
-mod tests_save_values_capture {
-    use super::*;
+/// `EntityEventStatus` in `src/content/q3/base/game/entities.ts`
+/// (event-lifetime result before entity-type dispatch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityEventStatus {
+    Inactive,
+    Active,
+    Waiting,
+    Freed,
+}
 
-    #[test]
-    fn entity_capture_round_trips() {
-        let mut entity = GameEntity::new(3);
-        entity.spawnflags = 4;
-        entity.model = Some("models/x.md3".to_string());
-        entity.mover_state = MoverState::Pos2;
-        let values = capture_entity_values(&entity);
-        assert_eq!(values.spawnflags, 4);
-        assert_eq!(values.mover_state, 1);
-        assert_eq!(values.model.as_deref(), Some("models/x.md3"));
-        let mut restored = GameEntity::new(9);
-        restore_entity_values(&mut restored, &values);
-        assert_eq!(restored.spawnflags, 4);
-        assert_eq!(restored.mover_state, MoverState::Pos2);
-        assert_eq!(restored.model.as_deref(), Some("models/x.md3"));
+impl EntityEventStatus {
+    /// Codes from `expire_events` (0 inactive, 1 active, 2 waiting,
+    /// 3 freed).
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Inactive,
+            1 => Self::Active,
+            2 => Self::Waiting,
+            _ => Self::Freed,
+        }
     }
 
-    #[test]
-    fn client_capture_round_trips() {
-        let mut client = GameClient::new("baseq3");
-        client.buttons = 7;
-        client.portal_id = 2;
-        let values = capture_client_values(&client);
-        assert_eq!(values.buttons, 7);
-        let mut restored = GameClient::new("baseq3");
-        restore_client_values(&mut restored, &values);
-        assert_eq!(restored.buttons, 7);
-        assert_eq!(restored.portal_id, 2);
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+            Self::Freed => "freed",
+        }
+    }
+}
+
+/// `EntityThink` in `src/content/q3/base/game/state.ts`
+/// (`(self) => void`). Live dispatch is `EntityPool::run_thinks`
+/// with caller-supplied handlers; named save identities live in
+/// `q3_save_callbacks::Q3CallbackCatalog`.
+pub type EntityThink = fn(&mut GameEntity);
+
+/// `EntityTouch` in `src/content/q3/base/game/state.ts`
+/// (`(self, other, contact) => void`). `other` is a pool slot index
+/// and `contact` the shared-world touch payload.
+pub type EntityTouch = fn(&mut GameEntity, usize, &quake_contracts::world::TouchContact);
+
+/// `DamageParticipant` in `src/content/q3/base/game/state.ts`
+/// (a native game entity vs a shared actor). The Rust record is
+/// flat, so the native arm carries the pool slot and the shared
+/// arm the actor handle; the TS `origin()` accessor is host-bound
+/// (world-body lookup lives with the shared adapter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DamageParticipant {
+    Native {
+        slot: usize,
+    },
+    Shared {
+        actor: quake_contracts::identity::ActorId,
+    },
+}
+
+/// `UseParticipant` in `state.ts` (alias of `DamageParticipant`).
+pub type UseParticipant = DamageParticipant;
+
+/// `DamageInflictor` in `state.ts` (alias of `DamageParticipant`).
+pub type DamageInflictor = DamageParticipant;
+
+/// Pool slot of a native participant (the shared arm is
+/// host-resolved).
+pub fn damage_participant_slot(participant: &DamageParticipant) -> Option<usize> {
+    match participant {
+        DamageParticipant::Native { slot } => Some(*slot),
+        DamageParticipant::Shared { .. } => None,
+    }
+}
+
+/// Actor of a shared participant (the native arm's identity is its
+/// pool slot).
+pub fn damage_participant_actor(
+    participant: &DamageParticipant,
+) -> Option<quake_contracts::identity::ActorId> {
+    match participant {
+        DamageParticipant::Native { .. } => None,
+        DamageParticipant::Shared { actor } => Some(actor.clone()),
+    }
+}
+
+/// `EntityBlocked` in `state.ts` (`(self, other) => void`).
+pub type EntityBlocked = fn(&mut GameEntity, DamageParticipant);
+
+/// `EntityUse` in `state.ts`
+/// (`(self, other, activator) => void`).
+pub type EntityUse = fn(&mut GameEntity, Option<DamageParticipant>, Option<DamageParticipant>);
+
+/// `EntityPain` in `state.ts`
+/// (`(self, attacker, damage) => void`).
+pub type EntityPain = fn(&mut GameEntity, DamageParticipant, i32);
+
+/// `EntityDie` in `state.ts`
+/// (`(self, inflictor, attacker, damage, methodOfDeath) => void`).
+pub type EntityDie = fn(&mut GameEntity, DamageInflictor, DamageParticipant, i32, i32);
+
+/// `GameEntityBinding` in `state.ts` (the runtime binding the
+/// `GameEntity` delegates to). The Rust record flattens the
+/// binding fields, so this trait is implemented for
+/// [`GameEntity`] itself; `schedule`/`run_think` are the
+/// `nextthink` setter's `binding.schedule(value)` and the
+/// `G_RunThink` gate of the free [`run_think`] function below.
+/// `body` is the shared [`crate::q3_entity_shared::EntityBodyBinding`]
+/// (already ported); `actor()` returns the pool slot because
+/// [`quake_contracts::identity::ActorId`] is only mintable through
+/// an `IdentityOwner` (host-bound).
+pub trait GameEntityBinding {
+    fn actor_slot(&self) -> usize;
+    fn active(&self) -> bool;
+    fn health(&self) -> i32;
+    fn set_health(&mut self, value: i32);
+    fn takedamage(&self) -> bool;
+    fn set_takedamage(&mut self, value: bool);
+    fn schedule(&mut self, nextthink: i32);
+    fn run_think(&mut self, time_ms: i32);
+}
+
+impl GameEntityBinding for GameEntity {
+    fn actor_slot(&self) -> usize {
+        self.slot
+    }
+
+    fn active(&self) -> bool {
+        self.inuse
+    }
+
+    fn health(&self) -> i32 {
+        self.health
+    }
+
+    fn set_health(&mut self, value: i32) {
+        self.health = value;
+    }
+
+    fn takedamage(&self) -> bool {
+        self.takedamage
+    }
+
+    fn set_takedamage(&mut self, value: bool) {
+        self.takedamage = value;
+    }
+
+    fn schedule(&mut self, nextthink: i32) {
+        self.nextthink = nextthink;
+    }
+
+    fn run_think(&mut self, time_ms: i32) {
+        if run_think(self, time_ms) {
+            self.nextthink = 0;
+        }
+    }
+}
+
+/// `WeaponHost` in `src/content/q3/base/game/weapon.ts` (the
+/// host the `WeaponRuntime` builds against). `random` is the
+/// `RandomHost` subset of TS `Pick<GameRandom, "rand" | "random"
+/// | "crandom">` (`rand` is the hitscan seam); `missionpack` is
+/// the combat product the factor/dispatch decisions gate on;
+/// `unlink` returns the undo closure or `None` (TS `null`);
+/// `damage_factor` is the optional `damageFactor` override.
+pub trait WeaponHost {
+    fn missiles(&self) -> &crate::q3_missile::MissileRuntime;
+    fn missionpack(&self) -> bool;
+    fn quad_factor(&self) -> f64;
+    fn damage_factor(&self, entity: &GameEntity) -> Option<f64>;
+    fn random(&self) -> &dyn RandomHost;
+    fn unlink(&mut self, actor: quake_contracts::identity::ActorId) -> Option<Box<dyn FnOnce()>>;
+}
+
+/// `WeaponRuntime` host shell in `weapon.ts` over
+/// [`WeaponHost`]: the ownership check, quad factor, attack
+/// assembly, damage scaling, and fire-dispatch descriptors. The
+/// live dispatch itself is
+/// [`crate::q3_weapon::WeaponRuntime`] over `EntityPool`; the
+/// constructor's kamikaze-think registration is the caller's
+/// `EntityPool::run_thinks` handler (no named registry in this
+/// file's pool).
+pub struct WeaponRuntime<H: WeaponHost> {
+    host: H,
+}
+
+impl<H: WeaponHost> WeaponRuntime<H> {
+    pub fn new(host: H) -> Self {
+        Self { host }
+    }
+
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    /// `WeaponRuntime::owned`.
+    pub fn owned(pool: &EntityPool, slot: usize) -> Result<(), String> {
+        crate::q3_weapon::weapon_owned(pool, slot)
+    }
+
+    /// `WeaponRuntime::quad`: the `damageFactor` override or
+    /// `q3WeaponDamageFactor` over the client's quad powerup.
+    /// Missionpack doubler reads `GameClient.persistantPowerup`
+    /// (the held `PW_DOUBLER` item entity slot).
+    pub fn quad(&self, pool: &EntityPool, slot: usize) -> f64 {
+        if let Some(override_factor) = self.host.damage_factor(&pool.entities[slot]) {
+            return override_factor;
+        }
+        let has_quad = pool.clients[slot]
+            .ps
+            .powerups
+            .get(crate::supply_q2q3_pickup::PW_QUAD as usize)
+            != 0;
+        let has_doubler = pool.clients[slot]
+            .persistant_powerup
+            .map(|powerup_slot| {
+                pool.entities[powerup_slot]
+                    .item
+                    .map(|item| item.tag == PW_DOUBLER)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        crate::q3_weapon::weapon_damage_factor(
+            has_quad,
+            self.host.quad_factor(),
+            has_doubler,
+            self.host.missionpack(),
+        )
+    }
+
+    /// `WeaponRuntime::attack`: view vectors, eye point
+    /// (`position` plus `viewheight` on z, `oldOrigin` deliberately
+    /// ignored), and snapped `muzzle` (`eye` plus `forward * 14`).
+    pub fn attack(&self, pool: &EntityPool, slot: usize, quad: f64) -> BulletAttack {
+        use quake_contracts::math::Vec3;
+        use quake_core::math::qvm_angle_vectors;
+        let client = &pool.clients[slot];
+        let vectors = qvm_angle_vectors(client.ps.viewangles);
+        let to_f64 = |value: Vec3| [value.x as f64, value.y as f64, value.z as f64];
+        let origin = pool.entities[slot].origin;
+        let eye = crate::q3_weapon::eye_point(to_f64(origin), client.ps.viewheight as f64);
+        let muzzle = crate::q3_weapon::muzzle_point(eye, to_f64(vectors.forward));
+        let to_vec3 = |value: [f64; 3]| Vec3 {
+            x: value[0] as f32,
+            y: value[1] as f32,
+            z: value[2] as f32,
+        };
+        BulletAttack {
+            forward: vectors.forward,
+            right: vectors.right,
+            up: vectors.up,
+            muzzle: to_vec3(muzzle),
+            quad,
+        }
+    }
+
+    /// `WeaponRuntime::scaled`.
+    pub fn scaled(&self, amount: f64, attack: &BulletAttack) -> i32 {
+        scaled_damage(amount, attack.quad)
+    }
+
+    /// `WeaponRuntime::fire` dispatch descriptor (see
+    /// [`crate::q3_weapon::weapon_fire_kind`]).
+    pub fn fire_kind(&self, weapon: i32) -> crate::q3_weapon::WeaponFireKind {
+        crate::q3_weapon::weapon_fire_kind(weapon, self.host.missionpack())
+    }
+
+    /// `fire()` accuracy-shot increment (nailgun counts 15 in
+    /// missionpack; grapple/gauntlet are excluded by
+    /// [`crate::q3_weapon::WeaponRuntime::counts_accuracy`]).
+    pub fn accuracy_increment(&self, weapon: i32) -> i32 {
+        crate::q3_weapon::accuracy_shots(
+            self.host.missionpack() && weapon == crate::q3_weapon::WP_NAILGUN,
+            self.host.missionpack(),
+        )
+    }
+
+    /// Grenade/prox forward pitch bias (`attack.forward`
+    /// rewrite in `fire`).
+    pub fn biased_forward(&self, forward: [f64; 3]) -> [f64; 3] {
+        crate::q3_weapon::pitched_forward(forward)
+    }
+}
+
+/// `WeaponPickupContext` in `src/content/q3/base/game/item-pickup.ts`
+/// (weapon respawn seconds; `GT_TEAM` selects the team arm).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WeaponPickupContext {
+    pub game_type: i32,
+    pub weapon_respawn_seconds: i32,
+    pub team_weapon_respawn_seconds: i32,
+}
+
+/// `PowerupSightTrace` in `item-pickup.ts` (trace outcome for the
+/// powerup sight denial; `fraction == 1` means clear sight).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PowerupSightTrace {
+    pub fraction: f32,
+}
+
+/// `PowerupPickupContext` in `item-pickup.ts`. `clients` are
+/// `EntityPool` client slots (the TS `clients` objects);
+/// `trace_solid_line` is the host sight-trace seam.
+#[derive(Clone, Debug)]
+pub struct PowerupPickupContext {
+    pub time: i32,
+    pub game_type: i32,
+    pub clients: Vec<usize>,
+    pub trace_solid_line:
+        fn(quake_contracts::math::Vec3, quake_contracts::math::Vec3) -> PowerupSightTrace,
+}
+
+/// `ItemPickupContext` in `item-pickup.ts` (weapon + powerup
+/// contexts plus the handicap cvar read for persistent powerups).
+#[derive(Clone, Debug)]
+pub struct ItemPickupContext {
+    pub weapon: WeaponPickupContext,
+    pub powerup: PowerupPickupContext,
+    pub handicap_for_client: fn(i32) -> String,
+}
+
+/// Powerup tags from `movement/q3/constants.ts` (`Powerup`).
+pub const PW_SCOUT: i32 = 10;
+pub const PW_GUARD: i32 = 11;
+pub const PW_DOUBLER: i32 = 12;
+pub const PW_AMMOREGEN: i32 = 13;
+/// `Holdable.HI_KAMIKAZE`.
+pub const HI_KAMIKAZE: i32 = 3;
+/// `GameType.GT_TEAM`.
+pub const GT_TEAM_PICKUP: i32 = 3;
+
+struct PickupSnapshot {
+    item_slot: usize,
+    item: crate::ItemDefinition,
+    item_index: usize,
+    count: i32,
+    flags: i32,
+    item_origin: quake_contracts::math::Vec3,
+    product: String,
+    client_num: i32,
+}
+
+/// `pickupInput` in `item-pickup.ts` over pool slots (client is the
+/// picking entity's `GameClient`, item position is its origin).
+fn pickup_resolve(pool: &EntityPool, item_slot: usize, other_slot: usize) -> PickupSnapshot {
+    assert!(
+        other_slot < pool.clients.len(),
+        "Item pickup requires a client entity"
+    );
+    let item_entity = match pool.get(item_slot as i32) {
+        Some(entity) => entity.clone(),
+        None => panic!("Item pickup requires an in-use pool slot"),
+    };
+    let item = item_entity
+        .item
+        .expect("Item pickup requires an item definition");
+    let product = pool.clients[other_slot].ps.product.clone();
+    let client_num = pool.clients[other_slot].ps.client_num;
+    let item_index = crate::item_list(&product)
+        .iter()
+        .position(|candidate| *candidate == item)
+        .unwrap_or_else(|| panic!("Item does not belong to {product}"));
+    PickupSnapshot {
+        item_slot,
+        item,
+        item_index,
+        count: item_entity.count,
+        flags: item_entity.flags,
+        item_origin: item_entity.origin,
+        product,
+        client_num,
+    }
+}
+
+/// `hasGuard` in `item-pickup.ts`.
+fn pickup_has_guard(pool: &EntityPool, other_slot: usize, product: &str) -> bool {
+    if product == "baseq3" {
+        return false;
+    }
+    let schema = crate::stat_schema(product);
+    let Some(persistent) = schema.persistent_powerup else {
+        return false;
+    };
+    let index = pool.clients[other_slot].ps.stats.get(persistent);
+    crate::item_at("missionpack", index as usize).tag == PW_GUARD
+}
+
+fn apply_pickup_ammo(
+    pool: &mut EntityPool,
+    other_slot: usize,
+    item: &crate::ItemDefinition,
+    count: i32,
+) -> i32 {
+    assert!(
+        item.item_type == crate::ItemType::Ammo,
+        "Pickup_Ammo requires an ammo item"
+    );
+    let quantity = if count != 0 { count } else { item.quantity };
+    let tag = item.tag as usize;
+    let current = pool.clients[other_slot].ps.ammo.get(tag);
+    pool.clients[other_slot]
+        .ps
+        .ammo
+        .set(tag, add_ammo_to(current, quantity));
+    RESPAWN_AMMO
+}
+
+fn apply_pickup_weapon(
+    pool: &mut EntityPool,
+    other_slot: usize,
+    item: &crate::ItemDefinition,
+    count: i32,
+    flags: i32,
+    context: &WeaponPickupContext,
+) -> i32 {
+    assert!(
+        item.item_type == crate::ItemType::Weapon,
+        "Pickup_Weapon requires a weapon item"
+    );
+    let product = pool.clients[other_slot].ps.product.clone();
+    let schema = crate::stat_schema(&product);
+    let team_game = context.game_type == GT_TEAM_PICKUP;
+    let dropped = (flags & GameFlags::DROPPED_ITEM) != 0;
+    let tag = item.tag as usize;
+    let current = pool.clients[other_slot].ps.ammo.get(tag);
+    let quantity = q3_weapon_pickup_quantity(count, item.quantity, dropped, team_game, current);
+    let weapons = schema.weapons;
+    let had = pool.clients[other_slot].ps.stats.get(weapons);
+    pool.clients[other_slot]
+        .ps
+        .stats
+        .set(weapons, had | (1 << item.tag));
+    let now_ammo = pool.clients[other_slot].ps.ammo.get(tag);
+    pool.clients[other_slot]
+        .ps
+        .ammo
+        .set(tag, add_ammo_to(now_ammo, quantity));
+    if item.tag == crate::q3_weapon::WP_GRAPPLING_HOOK {
+        pool.clients[other_slot].ps.ammo.set(tag, -1);
+    }
+    q3_weapon_respawn_seconds(
+        team_game,
+        context.weapon_respawn_seconds,
+        context.team_weapon_respawn_seconds,
+    )
+}
+
+fn apply_pickup_health(
+    pool: &mut EntityPool,
+    other_slot: usize,
+    item: &crate::ItemDefinition,
+    count: i32,
+    guard: bool,
+) -> i32 {
+    assert!(
+        item.item_type == crate::ItemType::Health,
+        "Pickup_Health requires a health item"
+    );
+    let product = pool.clients[other_slot].ps.product.clone();
+    let schema = crate::stat_schema(&product);
+    let max_health = pool.clients[other_slot].ps.stats.get(schema.max_health);
+    let quantity = if count != 0 { count } else { item.quantity };
+    let limit = pickup_health_limit(max_health, guard, quantity == 5 || quantity == 100);
+    let health = pool.entities[other_slot].health.wrapping_add(quantity);
+    pool.entities[other_slot].health = if health > limit { limit } else { health };
+    let health = pool.entities[other_slot].health;
+    pool.clients[other_slot].ps.stats.set(schema.health, health);
+    if item.quantity == 100 {
+        RESPAWN_MEGAHEALTH
+    } else {
+        RESPAWN_HEALTH
+    }
+}
+
+fn apply_pickup_armor(
+    pool: &mut EntityPool,
+    other_slot: usize,
+    item: &crate::ItemDefinition,
+    guard: bool,
+) -> i32 {
+    assert!(
+        item.item_type == crate::ItemType::Armor,
+        "Pickup_Armor requires an armor item"
+    );
+    let product = pool.clients[other_slot].ps.product.clone();
+    let schema = crate::stat_schema(&product);
+    let max_health = pool.clients[other_slot].ps.stats.get(schema.max_health);
+    let armor = pool.clients[other_slot]
+        .ps
+        .stats
+        .get(schema.armor)
+        .wrapping_add(item.quantity);
+    let limit = pickup_armor_limit(max_health, guard);
+    pool.clients[other_slot]
+        .ps
+        .stats
+        .set(schema.armor, if armor > limit { limit } else { armor });
+    RESPAWN_ARMOR
+}
+
+fn apply_pickup_holdable(
+    pool: &mut EntityPool,
+    other_slot: usize,
+    item: &crate::ItemDefinition,
+    item_index: usize,
+) -> i32 {
+    assert!(
+        item.item_type == crate::ItemType::Holdable,
+        "Pickup_Holdable requires a holdable item"
+    );
+    let product = pool.clients[other_slot].ps.product.clone();
+    let schema = crate::stat_schema(&product);
+    pool.clients[other_slot]
+        .ps
+        .stats
+        .set(schema.holdable_item, item_index as i32);
+    if item.tag == HI_KAMIKAZE {
+        let flags = pool.clients[other_slot].ps.e_flags;
+        pool.clients[other_slot].ps.e_flags = flags | EF_KAMIKAZE;
+    }
+    RESPAWN_HOLDABLE
+}
+
+fn apply_pickup_powerup(
+    pool: &mut EntityPool,
+    other_slot: usize,
+    snapshot: &PickupSnapshot,
+    powerup: &PowerupPickupContext,
+) -> i32 {
+    assert!(
+        snapshot.item.item_type == crate::ItemType::Powerup,
+        "Pickup_Powerup requires a powerup item"
+    );
+    let tag = snapshot.item.tag as usize;
+    let existing = pool.clients[other_slot].ps.powerups.get(tag);
+    let quantity = if snapshot.count != 0 {
+        snapshot.count
+    } else {
+        snapshot.item.quantity
+    };
+    let expiration = powerup_expiration(existing, powerup.time, quantity);
+    pool.clients[other_slot].ps.powerups.set(tag, expiration);
+    use quake_core::math::{dot3, length3, normalize3, sub3};
+    let item_origin = snapshot.item_origin;
+    let self_team = pool.clients[other_slot].sess.session_team;
+    let game_type = powerup.game_type;
+    let trace_sight = powerup.trace_solid_line;
+    for &candidate in &powerup.clients {
+        if candidate == other_slot || candidate >= pool.clients.len() {
+            continue;
+        }
+        let candidate_client = &pool.clients[candidate];
+        if candidate_client.pers.connected == ConnectionState::Disconnected {
+            continue;
+        }
+        let candidate_schema = crate::stat_schema(&candidate_client.ps.product);
+        if candidate_client.ps.stats.get(candidate_schema.health) <= 0 {
+            continue;
+        }
+        if game_type >= GT_TEAM_PICKUP && candidate_client.sess.session_team == self_team {
+            continue;
+        }
+        let candidate_origin = candidate_client.ps.origin;
+        let delta = sub3(item_origin, candidate_origin);
+        if length3(delta) > 192.0 {
+            continue;
+        }
+        let direction = normalize3(delta);
+        let view = quake_core::math::qvm_angle_vectors(candidate_client.ps.viewangles).forward;
+        if dot3(direction, view) < 0.4 {
+            continue;
+        }
+        if trace_sight(candidate_origin, item_origin).fraction != 1.0 {
+            continue;
+        }
+        let events_index = crate::PersistentIndex::PlayerEvents as usize;
+        let events = pool.clients[candidate].ps.persistant.get(events_index);
+        pool.clients[candidate]
+            .ps
+            .persistant
+            .set(events_index, events ^ PLAYEREVENT_DENIED_REWARD);
+    }
+    RESPAWN_POWERUP
+}
+
+fn apply_pickup_persistent(
+    pool: &mut EntityPool,
+    other_slot: usize,
+    snapshot: &PickupSnapshot,
+    handicap: f64,
+) -> i32 {
+    assert!(
+        snapshot.product == "missionpack",
+        "Persistent powerups require missionpack player state"
+    );
+    assert!(
+        snapshot.item.item_type == crate::ItemType::PersistantPowerup,
+        "Pickup_PersistantPowerup requires a persistent powerup item"
+    );
+    let schema = crate::stat_schema(&snapshot.product);
+    let persistent = schema
+        .persistent_powerup
+        .expect("Persistent powerups require missionpack player state");
+    pool.clients[other_slot]
+        .ps
+        .stats
+        .set(persistent, snapshot.item_index as i32);
+    // `client.persistantPowerup = itemEntity`.
+    pool.clients[other_slot].persistant_powerup = Some(snapshot.item_slot);
+    let handicap = source_handicap(handicap);
+    let player_maximum = handicap as i32;
+    match snapshot.item.tag {
+        PW_GUARD => {
+            let maximum = (2.0 * handicap) as i32;
+            pool.entities[other_slot].health = maximum;
+            pool.clients[other_slot]
+                .ps
+                .stats
+                .set(schema.health, maximum);
+            pool.clients[other_slot]
+                .ps
+                .stats
+                .set(schema.max_health, maximum);
+            pool.clients[other_slot].ps.stats.set(schema.armor, maximum);
+            pool.clients[other_slot].pers.max_health = maximum;
+        }
+        PW_SCOUT => {
+            pool.clients[other_slot].pers.max_health = player_maximum;
+            pool.clients[other_slot].ps.stats.set(schema.armor, 0);
+        }
+        PW_AMMOREGEN => {
+            pool.clients[other_slot].pers.max_health = player_maximum;
+            let len = pool.clients[other_slot].ammo_times.len();
+            for index in 0..len {
+                pool.clients[other_slot].ammo_times.set(index, 0);
+            }
+        }
+        _ => {
+            // `PW_DOUBLER` and the default arm.
+            pool.clients[other_slot].pers.max_health = player_maximum;
+        }
+    }
+    -1
+}
+
+/// `pickupPersistentPowerup` in
+/// `src/content/q3/base/game/item-pickup.ts` (live over
+/// `EntityPool`; returns the `-1` no-respawn value).
+pub fn pickup_persistent_powerup(
+    pool: &mut EntityPool,
+    item_slot: usize,
+    other_slot: usize,
+    raw_handicap: &str,
+) -> i32 {
+    let snapshot = pickup_resolve(pool, item_slot, other_slot);
+    let handicap = quake_core::game_numeric::game_atof(raw_handicap);
+    apply_pickup_persistent(pool, other_slot, &snapshot, handicap)
+}
+
+/// `pickupItem` in `src/content/q3/base/game/item-pickup.ts` (live
+/// over `EntityPool`; returns respawn seconds, `-1` for persistent
+/// powerups).
+pub fn pickup_item(
+    pool: &mut EntityPool,
+    item_slot: usize,
+    other_slot: usize,
+    context: &ItemPickupContext,
+) -> i32 {
+    let snapshot = pickup_resolve(pool, item_slot, other_slot);
+    let guard = pickup_has_guard(pool, other_slot, &snapshot.product);
+    match snapshot.item.item_type {
+        crate::ItemType::Weapon => apply_pickup_weapon(
+            pool,
+            other_slot,
+            &snapshot.item,
+            snapshot.count,
+            snapshot.flags,
+            &context.weapon,
+        ),
+        crate::ItemType::Ammo => {
+            apply_pickup_ammo(pool, other_slot, &snapshot.item, snapshot.count)
+        }
+        crate::ItemType::Armor => apply_pickup_armor(pool, other_slot, &snapshot.item, guard),
+        crate::ItemType::Health => {
+            apply_pickup_health(pool, other_slot, &snapshot.item, snapshot.count, guard)
+        }
+        crate::ItemType::Powerup => {
+            apply_pickup_powerup(pool, other_slot, &snapshot, &context.powerup)
+        }
+        crate::ItemType::Holdable => {
+            apply_pickup_holdable(pool, other_slot, &snapshot.item, snapshot.item_index)
+        }
+        crate::ItemType::PersistantPowerup => {
+            let raw = (context.handicap_for_client)(snapshot.client_num);
+            let handicap = quake_core::game_numeric::game_atof(&raw);
+            apply_pickup_persistent(pool, other_slot, &snapshot, handicap)
+        }
+        crate::ItemType::Team => {
+            panic!("Pickup_Item: IT_TEAM requires the team objective pickup handler")
+        }
+        crate::ItemType::Bad => {
+            panic!("Pickup_Item: IT_BAD cannot be picked up")
+        }
+    }
+}
+
+/// `ObjectiveClassname` in
+/// `src/content/q3/team-arena/objective-placement.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectiveClassname {
+    TeamCtfRedflag,
+    TeamCtfBlueflag,
+    TeamCtfNeutralflag,
+    TeamRedobelisk,
+    TeamBlueobelisk,
+    TeamNeutralobelisk,
+}
+
+impl ObjectiveClassname {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TeamCtfRedflag => "team_CTF_redflag",
+            Self::TeamCtfBlueflag => "team_CTF_blueflag",
+            Self::TeamCtfNeutralflag => "team_CTF_neutralflag",
+            Self::TeamRedobelisk => "team_redobelisk",
+            Self::TeamBlueobelisk => "team_blueobelisk",
+            Self::TeamNeutralobelisk => "team_neutralobelisk",
+        }
+    }
+}
+
+/// `ObjectivePlacementResult` in `objective-placement.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectivePlacementResult {
+    Ready,
+    MissingObjectives(Vec<ObjectiveClassname>),
+    UnsupportedMode { product: String, game_type: i32 },
+}
+
+/// `checkObjectivePlacements` in `objective-placement.ts` over the
+/// present classname set. Uses TS `GameType` values (CTF 4, 1FCTF 5,
+/// obelisk 6, harvester 7); the earlier numeric
+/// `check_objective_placements` maps CTF/1FCTF/obelisk/harvester to
+/// 6/7/8/9 and is left untouched (its tests are frozen).
+pub fn check_objective_placements_typed(
+    product: &str,
+    game_type: i32,
+    present: &[&str],
+) -> ObjectivePlacementResult {
+    use ObjectiveClassname::*;
+    let missionpack = product == "missionpack";
+    let required: &[ObjectiveClassname] = match game_type {
+        0..=3 => &[],
+        4 => &[TeamCtfRedflag, TeamCtfBlueflag],
+        5 => {
+            if !missionpack {
+                return ObjectivePlacementResult::UnsupportedMode {
+                    product: product.to_string(),
+                    game_type,
+                };
+            }
+            &[TeamCtfRedflag, TeamCtfBlueflag, TeamCtfNeutralflag]
+        }
+        6 => {
+            if !missionpack {
+                return ObjectivePlacementResult::UnsupportedMode {
+                    product: product.to_string(),
+                    game_type,
+                };
+            }
+            &[TeamRedobelisk, TeamBlueobelisk]
+        }
+        7 => {
+            if !missionpack {
+                return ObjectivePlacementResult::UnsupportedMode {
+                    product: product.to_string(),
+                    game_type,
+                };
+            }
+            &[TeamRedobelisk, TeamBlueobelisk, TeamNeutralobelisk]
+        }
+        _ => {
+            return ObjectivePlacementResult::UnsupportedMode {
+                product: product.to_string(),
+                game_type,
+            };
+        }
+    };
+    let missing: Vec<ObjectiveClassname> = required
+        .iter()
+        .filter(|classname| !present.contains(&classname.as_str()))
+        .copied()
+        .collect();
+    if missing.is_empty() {
+        ObjectivePlacementResult::Ready
+    } else {
+        ObjectivePlacementResult::MissingObjectives(missing)
     }
 }

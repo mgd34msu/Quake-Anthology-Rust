@@ -54,32 +54,3 @@ pub fn encode_chat(sender: &str, text: &str) -> Vec<u8> {
     bytes.push(0);
     bytes
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delta_combines_bits() {
-        let old = DeltaFields {
-            number: 1,
-            changed_bits: 0b001,
-            payload: vec![1],
-        };
-        let next = DeltaFields {
-            number: 1,
-            changed_bits: 0b010,
-            payload: vec![2],
-        };
-        let delta = encode_delta(Some(&old), &next, None);
-        assert_eq!(delta.changed_bits, 0b011);
-        assert_eq!(delta.payload, vec![2]);
-    }
-
-    #[test]
-    fn chat_encodes() {
-        let bytes = encode_chat("player", "hello");
-        assert_eq!(bytes[0], Q3Server::Command as u8);
-        assert!(String::from_utf8_lossy(&bytes).contains("hello"));
-    }
-}

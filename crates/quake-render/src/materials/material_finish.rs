@@ -15,12 +15,11 @@ use crate::materials::material_iterator::{
 use crate::materials::source_state::{source_state_bits, SourceStateBit};
 use crate::submissions::{BlendFactor, CullMode, DepthTest};
 
-fn fround(value: f64) -> f64 {
-    value as f32 as f64
-}
-
 /// `FinishImageMetadata` in `materials/material-finish.ts`.
 pub type FinishImageMetadata = RegisteredShaderStage;
+
+/// `FogColorAdjustment` in `materials/material-finish.ts`.
+pub type FogColorAdjustment = FogAdjustment;
 
 /// `FinishShaderProfile` in `materials/material-finish.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +62,14 @@ pub struct FinishedShader {
     pub iterator: MaterialIterator,
     pub fog_pass: FogPass,
     pub diagnostics: Vec<FinishShaderDiagnostic>,
+}
+
+/// `FinishFailedShaderInput` in `materials/material-finish.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinishFailedShaderInput {
+    pub name: String,
+    pub lightmap_index: i64,
+    pub profile: FinishShaderProfile,
 }
 
 /// `FinishShaderInput` in `materials/material-finish.ts`.
@@ -195,12 +202,8 @@ fn fog_adjustment(stage: &WorkingStage) -> FogAdjustment {
 
 fn with_bundle(target: &mut ShaderStage, source: &ShaderStage) {
     target.map = source.map.clone();
-    target.tc_gen = source.tc_gen.clone();
+    target.tc_gen = source.tc_gen;
     target.tc_mods = source.tc_mods.clone();
-}
-
-fn copy_working(source: &WorkingStage) -> WorkingStage {
-    source.clone()
 }
 
 fn vertex_lighting_collapse(
@@ -291,12 +294,13 @@ fn vertex_lighting_collapse(
             }
         }
     }
-    for index in 1..8 {
-        stages[index] = None;
+    for stage in stages.iter_mut().take(8).skip(1) {
+        *stage = None;
     }
 }
 
 fn finished_stage(stage: &WorkingStage) -> FinishedShaderStage {
+    let active = stage.active && stage.image_tmu.is_some() && stage.binding.is_some();
     FinishedIteratorStage {
         stage: stage.stage.clone(),
         state_bits: stage.state_bits,
@@ -308,9 +312,9 @@ fn finished_stage(stage: &WorkingStage) -> FinishedShaderStage {
         alpha_wave: stage.alpha_wave,
         is_lightmap: stage.is_lightmap,
         vertex_lightmap: stage.vertex_lightmap,
-        active: stage.active && stage.image_tmu.is_some() && stage.binding.is_some(),
-        image_tmu: stage.image_tmu,
-        binding: stage.binding.clone(),
+        active,
+        image_tmu: if active { stage.image_tmu } else { None },
+        binding: if active { stage.binding.clone() } else { None },
     }
 }
 
@@ -762,6 +766,3 @@ pub fn implicit_shader_input(input: &FinishImplicitShaderInput) -> FinishShaderI
         profile: input.profile.clone(),
     }
 }
-
-#[cfg(test)]
-mod tests;

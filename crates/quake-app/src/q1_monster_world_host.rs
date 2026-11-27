@@ -55,15 +55,16 @@ use std::sync::{Arc, Mutex};
 
 use quake_content::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 use quake_content::q1_monsters::{
-    BackpackSpawn, EffectSpawn, LightningBeam, MissileSpawn, MonsterHost, WizardShot,
+    BackpackSpawn, EffectSpawn, LightningBeam, MissileSpawn, MonsterHost, ShamblerLightSpawn,
+    WizardShot,
 };
 use quake_contracts::identity::{create_identity_owner, ActorId, IdentityOwner, OwnedActor};
 use quake_contracts::math::{vec3, Bounds, Vec3};
 use quake_world::authority::{apply_damage, DamageRequest};
-use quake_world::collision::{
-    hull_point_contents, trace_hull, trace_point, Q1Hull, TraceResult,
+use quake_world::collision::{hull_point_contents, trace_hull, trace_point, Q1Hull, TraceResult};
+use quake_world::gameplay::{
+    Arithmetic, ArmorState, CombatState, RegularArmorState, VictimArmorContext,
 };
-use quake_world::gameplay::{ArmorState, Arithmetic, CombatState, RegularArmorState, VictimArmorContext};
 use quake_world::{BodyState, BodyTable};
 
 /// Provider label baked into the owned actors minted by this host.
@@ -87,7 +88,10 @@ fn from_vec3(value: Vec3) -> [f64; 3] {
 }
 
 fn bounds_from_parts(min: [f64; 3], max: [f64; 3]) -> Bounds {
-    Bounds { min: to_vec3(min), max: to_vec3(max) }
+    Bounds {
+        min: to_vec3(min),
+        max: to_vec3(max),
+    }
 }
 
 /// `angleMod` (`q1_monster_decisions`): 65536-quantized angle in [0,360).
@@ -257,6 +261,8 @@ pub struct Q1MonsterWorldHost {
     wizard_shots: Mutex<Vec<WizardShot>>,
     beams: Mutex<Vec<LightningBeam>>,
     effects: Mutex<Vec<EffectSpawn>>,
+    shambler_lights: Mutex<Vec<(u32, ShamblerLightSpawn)>>,
+    shambler_light_frames: Mutex<HashMap<u32, i32>>,
     removed: Mutex<Vec<u32>>,
     next_spawn: Mutex<u32>,
     assigned_players: Mutex<HashSet<u32>>,
@@ -268,7 +274,11 @@ impl Q1MonsterWorldHost {
     /// / `MockQ1Host`).
     pub fn new(seed: u64) -> Q1MonsterWorldHost {
         Q1MonsterWorldHost {
-            rng: Mutex::new(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }),
+            rng: Mutex::new(if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            }),
             hull: Mutex::new(None),
             owner: create_identity_owner(Q1_MONSTER_WORLD_PROVIDER),
             bodies: Mutex::new(BodySync {
@@ -292,6 +302,8 @@ impl Q1MonsterWorldHost {
             wizard_shots: Mutex::new(Vec::new()),
             beams: Mutex::new(Vec::new()),
             effects: Mutex::new(Vec::new()),
+            shambler_lights: Mutex::new(Vec::new()),
+            shambler_light_frames: Mutex::new(HashMap::new()),
             removed: Mutex::new(Vec::new()),
             next_spawn: Mutex::new(1),
             assigned_players: Mutex::new(HashSet::new()),
@@ -549,7 +561,12 @@ impl Q1MonsterWorldHost {
     /// Services token for a monster slot (filled by
     /// [`Q1MonsterWorldHost::sync_from_services`]).
     pub fn token_of(&self, actor: u32) -> Option<u64> {
-        self.bodies.lock().unwrap().slot_to_token.get(&actor).copied()
+        self.bodies
+            .lock()
+            .unwrap()
+            .slot_to_token
+            .get(&actor)
+            .copied()
     }
 
     /// Slot for a services token (reverse of [`Q1MonsterWorldHost::token_of`]).
@@ -595,7 +612,14 @@ impl Q1MonsterWorldHost {
             .insert(actor, classname.to_string());
     }
 
-    pub fn set_movement(&self, actor: u32, movement: &str, flags: i32, ideal_yaw: f64, yaw_speed: f64) {
+    pub fn set_movement(
+        &self,
+        actor: u32,
+        movement: &str,
+        flags: i32,
+        ideal_yaw: f64,
+        yaw_speed: f64,
+    ) {
         self.bodies.lock().unwrap().movement.insert(
             actor,
             MonsterMovementState {
@@ -609,19 +633,13 @@ impl Q1MonsterWorldHost {
 
     pub fn set_flags(&self, actor: u32, flags: i32) {
         let mut sync = self.bodies.lock().unwrap();
-        let entry = sync
-            .movement
-            .entry(actor)
-            .or_insert_with(MonsterMovementState::default);
+        let entry = sync.movement.entry(actor).or_default();
         entry.flags = flags;
     }
 
     pub fn set_ideal_yaw(&self, actor: u32, ideal_yaw: f64) {
         let mut sync = self.bodies.lock().unwrap();
-        let entry = sync
-            .movement
-            .entry(actor)
-            .or_insert_with(MonsterMovementState::default);
+        let entry = sync.movement.entry(actor).or_default();
         entry.ideal_yaw = ideal_yaw;
     }
 
@@ -663,6 +681,32 @@ impl Q1MonsterWorldHost {
 
     pub fn effects(&self) -> Vec<EffectSpawn> {
         self.effects.lock().unwrap().clone()
+    }
+
+    pub fn shambler_lights(&self) -> Vec<(u32, ShamblerLightSpawn)> {
+        self.shambler_lights.lock().unwrap().clone()
+    }
+
+    /// Current `shambler_light` frame (`sham_magic4` -> 1,
+    /// `sham_magic5` -> 2), `None` until the light is spawned.
+    pub fn shambler_light_frame(&self, light: u32) -> Option<i32> {
+        self.shambler_light_frames
+            .lock()
+            .unwrap()
+            .get(&light)
+            .copied()
+    }
+
+    pub fn shambler_light_frames(&self) -> Vec<(u32, i32)> {
+        let mut frames: Vec<(u32, i32)> = self
+            .shambler_light_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(actor, frame)| (*actor, *frame))
+            .collect();
+        frames.sort_by_key(|(actor, _)| *actor);
+        frames
     }
 
     pub fn removed(&self) -> Vec<u32> {
@@ -726,7 +770,11 @@ impl Q1MonsterWorldHost {
             minimum[2],
         ];
         let end_z = minimum[2] - 2.0 * Q1_STEP_HEIGHT as f32;
-        let middle_trace = trace_point(&hull, vec3(middle[0], middle[1], middle[2]), vec3(middle[0], middle[1], end_z));
+        let middle_trace = trace_point(
+            &hull,
+            vec3(middle[0], middle[1], middle[2]),
+            vec3(middle[0], middle[1], end_z),
+        );
         if middle_trace.fraction == 1.0 {
             return false;
         }
@@ -734,7 +782,8 @@ impl Q1MonsterWorldHost {
         for &x in &[minimum[0], maximum[0]] {
             for &y in &[minimum[1], maximum[1]] {
                 let corner = trace_point(&hull, vec3(x, y, minimum[2]), vec3(x, y, end_z));
-                if corner.fraction == 1.0 || middle_height - corner.endpos.z > Q1_STEP_HEIGHT as f32 {
+                if corner.fraction == 1.0 || middle_height - corner.endpos.z > Q1_STEP_HEIGHT as f32
+                {
                     return false;
                 }
             }
@@ -791,7 +840,12 @@ impl Q1MonsterWorldHost {
                         destination[2] += offset as f32;
                     }
                 }
-                let trace = trace_hull(&hull, state.origin, vec3(destination[0], destination[1], destination[2]), &bounds);
+                let trace = trace_hull(
+                    &hull,
+                    state.origin,
+                    vec3(destination[0], destination[1], destination[2]),
+                    &bounds,
+                );
                 if trace.fraction == 1.0 {
                     if flags & Q1_FLAG_SWIM != 0
                         && hull_point_contents(&hull, trace.endpos) == Q1_CONTENTS_EMPTY
@@ -802,10 +856,16 @@ impl Q1MonsterWorldHost {
                     sync.table.write(&owned, state.clone());
                     sync.table.link(&owned, Some(state.origin));
                     drop(sync);
-                    self.moved.lock().unwrap().push((actor, from_vec3(state.origin)));
+                    self.moved
+                        .lock()
+                        .unwrap()
+                        .push((actor, from_vec3(state.origin)));
                     return true;
                 }
-                if self.nearest_body_origin(&sync, actor, state.origin).is_none() {
+                if self
+                    .nearest_body_origin(&sync, actor, state.origin)
+                    .is_none()
+                {
                     break;
                 }
             }
@@ -818,13 +878,23 @@ impl Q1MonsterWorldHost {
             raised_z,
         ];
         let end = [start[0], start[1], raised_z - 2.0 * Q1_STEP_HEIGHT as f32];
-        let mut trace = trace_hull(&hull, vec3(start[0], start[1], start[2]), vec3(end[0], end[1], end[2]), &bounds);
+        let mut trace = trace_hull(
+            &hull,
+            vec3(start[0], start[1], start[2]),
+            vec3(end[0], end[1], end[2]),
+            &bounds,
+        );
         if trace.allsolid {
             return false;
         }
         if trace.startsolid {
             let lowered = [start[0], start[1], start[2] - Q1_STEP_HEIGHT as f32];
-            trace = trace_hull(&hull, vec3(lowered[0], lowered[1], lowered[2]), vec3(end[0], end[1], end[2]), &bounds);
+            trace = trace_hull(
+                &hull,
+                vec3(lowered[0], lowered[1], lowered[2]),
+                vec3(end[0], end[1], end[2]),
+                &bounds,
+            );
             if trace.allsolid || trace.startsolid {
                 return false;
             }
@@ -845,7 +915,10 @@ impl Q1MonsterWorldHost {
                 m.flags &= !Q1_FLAG_ONGROUND;
             }
             drop(sync);
-            self.moved.lock().unwrap().push((actor, from_vec3(state.origin)));
+            self.moved
+                .lock()
+                .unwrap()
+                .push((actor, from_vec3(state.origin)));
             return true;
         }
         let landed_origin = trace.endpos;
@@ -856,7 +929,10 @@ impl Q1MonsterWorldHost {
             if flags & Q1_FLAG_PARTIALGROUND != 0 {
                 sync.table.link(&owned, Some(landed.origin));
                 drop(sync);
-                self.moved.lock().unwrap().push((actor, from_vec3(landed.origin)));
+                self.moved
+                    .lock()
+                    .unwrap()
+                    .push((actor, from_vec3(landed.origin)));
                 return true;
             }
             // Roll back to the original origin.
@@ -876,7 +952,10 @@ impl Q1MonsterWorldHost {
         }
         sync.table.link(&owned, Some(landed.origin));
         drop(sync);
-        self.moved.lock().unwrap().push((actor, from_vec3(landed.origin)));
+        self.moved
+            .lock()
+            .unwrap()
+            .push((actor, from_vec3(landed.origin)));
         true
     }
 
@@ -912,7 +991,11 @@ impl Q1MonsterWorldHost {
             minimum[2],
         ];
         let end_z = minimum[2] - 2.0 * Q1_STEP_HEIGHT as f32;
-        let middle_trace = trace_point(hull, vec3(middle[0], middle[1], middle[2]), vec3(middle[0], middle[1], end_z));
+        let middle_trace = trace_point(
+            hull,
+            vec3(middle[0], middle[1], middle[2]),
+            vec3(middle[0], middle[1], end_z),
+        );
         if middle_trace.fraction == 1.0 {
             return false;
         }
@@ -920,7 +1003,8 @@ impl Q1MonsterWorldHost {
         for &x in &[minimum[0], maximum[0]] {
             for &y in &[minimum[1], maximum[1]] {
                 let corner = trace_point(hull, vec3(x, y, minimum[2]), vec3(x, y, end_z));
-                if corner.fraction == 1.0 || middle_height - corner.endpos.z > Q1_STEP_HEIGHT as f32 {
+                if corner.fraction == 1.0 || middle_height - corner.endpos.z > Q1_STEP_HEIGHT as f32
+                {
                     return false;
                 }
             }
@@ -930,12 +1014,7 @@ impl Q1MonsterWorldHost {
 
     /// Nearest other live body origin (swim steer stand-in). Caller holds
     /// the bodies lock; this reads the same table without re-locking.
-    fn nearest_body_origin(
-        &self,
-        sync: &BodySync,
-        actor: u32,
-        from: Vec3,
-    ) -> Option<[f64; 3]> {
+    fn nearest_body_origin(&self, sync: &BodySync, actor: u32, from: Vec3) -> Option<[f64; 3]> {
         let mut best: Option<(f32, [f64; 3])> = None;
         for (other, id) in &sync.ids {
             if *other == actor {
@@ -964,10 +1043,7 @@ impl Q1MonsterWorldHost {
             if !sync.ids.contains_key(&actor) {
                 return false;
             }
-            let entry = sync
-                .movement
-                .entry(actor)
-                .or_insert_with(MonsterMovementState::default);
+            let entry = sync.movement.entry(actor).or_default();
             entry.ideal_yaw = yaw;
             let ideal = entry.ideal_yaw;
             let yaw_speed = entry.yaw_speed;
@@ -1017,7 +1093,11 @@ impl Q1MonsterWorldHost {
                 sync.owned.get(&actor).cloned(),
             ) {
                 // `link` bumps the spatial publication count.
-                let origin = sync.table.read(&id).map(|s| s.origin).unwrap_or(vec3(0.0, 0.0, 0.0));
+                let origin = sync
+                    .table
+                    .read(&id)
+                    .map(|s| s.origin)
+                    .unwrap_or(vec3(0.0, 0.0, 0.0));
                 sync.table.link(&owned, Some(origin));
             }
         }
@@ -1028,6 +1108,388 @@ impl Q1MonsterWorldHost {
 /// QC `time` rounding (`q1_entity::f`): binary32 round-trip.
 fn time_round(value: f64) -> f64 {
     (value as f32) as f64
+}
+
+impl Q1MonsterWorldHost {
+    // Shared-receiver forms of the `MonsterHost` mutating methods:
+    // every field is behind a `Mutex`, so `&self` suffices. The
+    // `MonsterHost` impls (for this type and for `Arc<Self>`) delegate here.
+    pub fn host_random(&self) -> f64 {
+        let mut state = self.rng.lock().unwrap();
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        let raw = x.wrapping_mul(2685821657736338717);
+        ((raw >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    pub fn host_play_sound(&self, entity: u32, path: &str) {
+        let at = self.body_origin_at(entity).unwrap_or([0.0, 0.0, 0.0]);
+        self.sounds.lock().unwrap().push((entity, path.to_string()));
+        self.events.lock().unwrap().push(Q1HostEvent {
+            kind: "sound".to_string(),
+            detail: path.to_string(),
+            token: Some(entity as u64),
+            at,
+        });
+    }
+
+    pub fn host_schedule_frame(&self, entity: u32, delay: f64) {
+        self.schedules.lock().unwrap().push((entity, delay));
+    }
+
+    pub fn host_move_to_goal(&self, entity: u32, goal: u32, distance: i32) {
+        let Some(state) = self.body(entity) else {
+            return;
+        };
+        let flags = self
+            .bodies
+            .lock()
+            .unwrap()
+            .movement
+            .get(&entity)
+            .map(|m| m.flags)
+            .unwrap_or(Q1_FLAG_ONGROUND);
+        if !is_walk_gated(flags) {
+            return;
+        }
+        // Range mode: already close enough to the goal box, no step.
+        if let Some(target) = self.body(goal) {
+            if close_enough(
+                absolute_bounds(&state),
+                absolute_bounds(&target),
+                distance as f64,
+            ) {
+                return;
+            }
+        }
+        let ideal = self
+            .bodies
+            .lock()
+            .unwrap()
+            .movement
+            .get(&entity)
+            .map(|m| m.ideal_yaw)
+            .unwrap_or(0.0);
+        // `moveToGoal` shape: try the current ideal first (1-in-4 rolls a
+        // chase instead), otherwise fall through to chase directions.
+        let roll = self.host_random() * 4.0;
+        if roll.fract() > 0.2 {
+            // `next_integer() & 3 == 1` roll in TS uses an integer stream;
+            // `random() * 4` mirrors the same 1-in-4 chase detour.
+            if (roll as i32 & 3) == 1 {
+                self.new_chase_direction(entity, goal, distance);
+                return;
+            }
+            if self.step_direction(entity, ideal, distance as f64) {
+                return;
+            }
+        } else if (roll as i32 & 3) == 1 {
+            self.new_chase_direction(entity, goal, distance);
+            return;
+        }
+        if !self.step_direction(entity, ideal, distance as f64) {
+            self.new_chase_direction(entity, goal, distance);
+        }
+    }
+
+    pub fn host_walk_move(&self, entity: u32, yaw: f64, distance: i32) -> bool {
+        if !self.bodies.lock().unwrap().ids.contains_key(&entity) {
+            return false;
+        }
+        let flags = self
+            .bodies
+            .lock()
+            .unwrap()
+            .movement
+            .get(&entity)
+            .map(|m| m.flags)
+            .unwrap_or(Q1_FLAG_ONGROUND);
+        if !is_walk_gated(flags) {
+            return false;
+        }
+        self.step_direction(entity, yaw, distance as f64)
+    }
+
+    pub fn host_deal_damage(&self, target: u32, attacker: u32, damage: f64) {
+        self.apply_damage_internal(target, attacker, None, damage, "monster");
+    }
+
+    pub fn host_radius_damage(&self, inflictor: u32, attacker: u32, amount: f64) {
+        let source_origin = self.body_origin_at(inflictor).unwrap_or([0.0, 0.0, 0.0]);
+        // Reverse slot order mirrors `Q1EntityServices::radius_damage`.
+        let mut targets: Vec<(u32, [f64; 3], String)> = {
+            let sync = self.bodies.lock().unwrap();
+            let mut items: Vec<(u32, [f64; 3], String)> = sync
+                .combat
+                .keys()
+                .filter_map(|slot| {
+                    let state = sync.table.read(sync.ids.get(slot)?)?;
+                    let damageable = sync
+                        .combat
+                        .get(slot)
+                        .map(|c| c.can_take_damage)
+                        .unwrap_or(false);
+                    if !damageable {
+                        return None;
+                    }
+                    let classname = sync.classnames.get(slot).cloned().unwrap_or_default();
+                    // Center of the body box (foundation `radius_damage` shape).
+                    let origin = from_vec3(state.origin);
+                    let bounds_min = from_vec3(state.bounds.min);
+                    let bounds_max = from_vec3(state.bounds.max);
+                    let center = [
+                        origin[0] + (bounds_min[0] + bounds_max[0]) * 0.5,
+                        origin[1] + (bounds_min[1] + bounds_max[1]) * 0.5,
+                        origin[2] + (bounds_min[2] + bounds_max[2]) * 0.5,
+                    ];
+                    Some((*slot, center, classname))
+                })
+                .collect();
+            items.sort_by_key(|a| std::cmp::Reverse(a.0));
+            items
+        };
+        // Snapshot the inflictor body for falloff.
+        let inflictor_origin = source_origin;
+        for (slot, center, classname) in targets.drain(..) {
+            if !self.bodies.lock().unwrap().ids.contains_key(&slot) {
+                continue;
+            }
+            let distance = ((center[0] - inflictor_origin[0]).powi(2)
+                + (center[1] - inflictor_origin[1]).powi(2)
+                + (center[2] - inflictor_origin[2]).powi(2))
+            .sqrt();
+            if distance > amount + 40.0 {
+                continue;
+            }
+            let self_damage = slot == attacker;
+            let points = quake_content::q1_entity_services::radius_points(
+                amount,
+                distance,
+                self_damage,
+                classname == "monster_shambler",
+            );
+            if points > 0 && self.visible(inflictor_origin, center) {
+                self.apply_damage_internal(
+                    slot,
+                    inflictor,
+                    Some(attacker),
+                    points as f64,
+                    "radius",
+                );
+            }
+        }
+    }
+
+    pub fn host_set_health(&self, actor: u32, health: i32) {
+        self.set_health_interior(actor, health as f64);
+        let at = self.body_origin_at(actor).unwrap_or([0.0, 0.0, 0.0]);
+        self.events.lock().unwrap().push(Q1HostEvent {
+            kind: "health".to_string(),
+            detail: format!("{health}"),
+            token: Some(actor as u64),
+            at,
+        });
+    }
+
+    pub fn host_set_velocity(&self, actor: u32, velocity: [f64; 3]) {
+        let mut sync = self.bodies.lock().unwrap();
+        if !sync.ids.contains_key(&actor) {
+            let id = self.owner.actor(actor, 0);
+            let owned = self
+                .owner
+                .owned_actor(id.clone(), Q1_MONSTER_WORLD_PROVIDER.to_string());
+            sync.owned.insert(actor, owned);
+            sync.ids.insert(actor, id.clone());
+            let state = BodyState {
+                origin: vec3(0.0, 0.0, 0.0),
+                angles: vec3(0.0, 0.0, 0.0),
+                velocity: to_vec3(velocity),
+                bounds: bounds_from_parts([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]),
+                ground: None,
+            };
+            let owned = sync.owned.get(&actor).unwrap().clone();
+            sync.table.write(&owned, state);
+            sync.table.link(&owned, None);
+            return;
+        }
+        let Some(id) = sync.ids.get(&actor).cloned() else {
+            return;
+        };
+        let Some(owned) = sync.owned.get(&actor).cloned() else {
+            return;
+        };
+        let mut state = sync.table.read(&id).unwrap_or(BodyState {
+            origin: vec3(0.0, 0.0, 0.0),
+            angles: vec3(0.0, 0.0, 0.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            bounds: bounds_from_parts([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]),
+            ground: None,
+        });
+        state.velocity = to_vec3(velocity);
+        sync.table.write(&owned, state);
+    }
+
+    pub fn host_set_origin(&self, actor: u32, origin: [f64; 3]) {
+        let mut sync = self.bodies.lock().unwrap();
+        if !sync.ids.contains_key(&actor) {
+            let id = self.owner.actor(actor, 0);
+            let owned = self
+                .owner
+                .owned_actor(id.clone(), Q1_MONSTER_WORLD_PROVIDER.to_string());
+            sync.owned.insert(actor, owned);
+            sync.ids.insert(actor, id.clone());
+            let state = BodyState {
+                origin: to_vec3(origin),
+                angles: vec3(0.0, 0.0, 0.0),
+                velocity: vec3(0.0, 0.0, 0.0),
+                bounds: bounds_from_parts([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]),
+                ground: None,
+            };
+            let owned = sync.owned.get(&actor).unwrap().clone();
+            sync.table.write(&owned, state);
+            sync.table.link(&owned, None);
+            return;
+        }
+        let Some(id) = sync.ids.get(&actor).cloned() else {
+            return;
+        };
+        let Some(owned) = sync.owned.get(&actor).cloned() else {
+            return;
+        };
+        let mut state = sync.table.read(&id).unwrap_or(BodyState {
+            origin: vec3(0.0, 0.0, 0.0),
+            angles: vec3(0.0, 0.0, 0.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            bounds: bounds_from_parts([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]),
+            ground: None,
+        });
+        let new_origin = to_vec3(origin);
+        state.origin = new_origin;
+        sync.table.write(&owned, state);
+        sync.table.link(&owned, Some(new_origin));
+    }
+
+    pub fn host_remove_entity(&self, actor: u32) {
+        self.removed.lock().unwrap().push(actor);
+        self.release(actor);
+    }
+
+    pub fn host_emit_effect(&self, effect: &EffectSpawn) {
+        self.effects.lock().unwrap().push(effect.clone());
+        self.events.lock().unwrap().push(Q1HostEvent {
+            kind: "effect".to_string(),
+            detail: effect.kind.clone(),
+            token: effect.owner.map(|o| o as u64),
+            at: effect.origin,
+        });
+    }
+
+    pub fn host_spawn_missile(&self, spawn: &MissileSpawn) {
+        let actor = self.mint_spawn();
+        self.missiles.lock().unwrap().push((actor, spawn.clone()));
+        // Publish the projectile body so BSP/actor traces can hit it.
+        self.register_body(
+            actor,
+            &spawn.classname,
+            spawn.origin,
+            [0.0, 0.0, 0.0],
+            spawn.velocity,
+            [-4.0, -4.0, -4.0],
+            [4.0, 4.0, 4.0],
+            1.0,
+            0.0,
+            0.0,
+            false,
+            "none",
+            0,
+            0.0,
+            20.0,
+            None,
+        );
+    }
+
+    pub fn host_spawn_backpack(&self, spawn: &BackpackSpawn) {
+        let actor = self.mint_spawn();
+        self.backpacks.lock().unwrap().push((actor, spawn.clone()));
+        self.register_body(
+            actor,
+            "item_backpack",
+            spawn.origin,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [-16.0, -16.0, -8.0],
+            [16.0, 16.0, 8.0],
+            1.0,
+            0.0,
+            0.0,
+            false,
+            "none",
+            0,
+            0.0,
+            20.0,
+            None,
+        );
+    }
+
+    pub fn host_spawn_shambler_light(&self, spawn: &ShamblerLightSpawn) -> Option<u32> {
+        let actor = self.mint_spawn();
+        self.shambler_lights
+            .lock()
+            .unwrap()
+            .push((actor, spawn.clone()));
+        // `sham_magic3` lights start on frame 0; `sham_magic4`/`5` step to
+        // 1/2 through `set_shambler_light_frame`.
+        self.shambler_light_frames.lock().unwrap().insert(actor, 0);
+        // Publish the light body at the shambler origin/angles so BSP/actor
+        // traces and `body_origin`/`body_angles` read the live pose; the
+        // `progs/s_light.mdl` model and shambler owner ride on the spawn
+        // record, and the actor is linked by `register_body`.
+        self.register_body(
+            actor,
+            &spawn.classname,
+            spawn.origin,
+            spawn.angles,
+            [0.0, 0.0, 0.0],
+            [-4.0, -4.0, -4.0],
+            [4.0, 4.0, 4.0],
+            1.0,
+            0.0,
+            0.0,
+            false,
+            "none",
+            0,
+            0.0,
+            20.0,
+            None,
+        );
+        // `SUB_Remove` after the 0.7s lifetime (`SHAM_LIGHT_DELAY`).
+        self.schedules.lock().unwrap().push((actor, spawn.lifetime));
+        Some(actor)
+    }
+
+    pub fn host_set_shambler_light_frame(&self, light: u32, frame: i32) {
+        self.shambler_light_frames
+            .lock()
+            .unwrap()
+            .insert(light, frame);
+    }
+
+    pub fn host_spawn_wizard_shot(&self, shot: &WizardShot) {
+        self.wizard_shots.lock().unwrap().push(shot.clone());
+    }
+
+    pub fn host_fire_lightning(&self, beam: &LightningBeam) {
+        self.beams.lock().unwrap().push(beam.clone());
+        self.events.lock().unwrap().push(Q1HostEvent {
+            kind: "effect".to_string(),
+            detail: "lightning".to_string(),
+            token: Some(beam.owner as u64),
+            at: beam.start,
+        });
+    }
 }
 
 impl MonsterHost for Q1MonsterWorldHost {
@@ -1050,22 +1512,37 @@ impl MonsterHost for Q1MonsterWorldHost {
     }
 
     fn random(&mut self) -> f64 {
-        let mut state = self.rng.lock().unwrap();
-        let mut x = *state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        *state = x;
-        let raw = x.wrapping_mul(2685821657736338717);
-        ((raw >> 11) as f64) / ((1u64 << 53) as f64)
+        self.host_random()
     }
 
     fn body_origin(&self, actor: u32) -> [f64; 3] {
-        self.body(actor).map(|state| from_vec3(state.origin)).unwrap_or([0.0, 0.0, 0.0])
+        self.body(actor)
+            .map(|state| from_vec3(state.origin))
+            .unwrap_or([0.0, 0.0, 0.0])
     }
 
     fn velocity(&self, actor: u32) -> [f64; 3] {
-        self.body(actor).map(|state| from_vec3(state.velocity)).unwrap_or([0.0, 0.0, 0.0])
+        self.body(actor)
+            .map(|state| from_vec3(state.velocity))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+
+    fn body_angles(&self, actor: u32) -> [f64; 3] {
+        self.body(actor)
+            .map(|state| from_vec3(state.angles))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+
+    fn is_grounded(&self, actor: u32) -> bool {
+        self.body(actor)
+            .map(|state| state.ground.is_some())
+            .unwrap_or(false)
+    }
+
+    fn check_bottom(&self, actor: u32) -> bool {
+        // Delegate to the inherent world-backed `check_bottom` (method
+        // resolution prefers the inherent impl over this trait method).
+        self.check_bottom(actor)
     }
 
     fn players(&self) -> Vec<u32> {
@@ -1076,9 +1553,7 @@ impl MonsterHost for Q1MonsterWorldHost {
         let guard = self.hull.lock().unwrap();
         match guard.as_ref() {
             None => true,
-            Some(hull) => {
-                trace_point(hull, to_vec3(from_eye), to_vec3(to_eye)).fraction == 1.0
-            }
+            Some(hull) => trace_point(hull, to_vec3(from_eye), to_vec3(to_eye)).fraction == 1.0,
         }
     }
 
@@ -1088,17 +1563,14 @@ impl MonsterHost for Q1MonsterWorldHost {
         let guard = self.hull.lock().unwrap();
         match guard.as_ref() {
             None => true,
-            Some(hull) => {
-                trace_point(hull, to_vec3(from_eye), to_vec3(to_eye)).fraction == 1.0
-            }
+            Some(hull) => trace_point(hull, to_vec3(from_eye), to_vec3(to_eye)).fraction == 1.0,
         }
     }
 
     fn can_damage(&self, target: u32, attacker: u32) -> bool {
         let target_origin = self.body(target).map(|s| s.origin);
         let attacker_origin = self.body(attacker).map(|s| s.origin);
-        let (Some(target_origin), Some(attacker_origin)) = (target_origin, attacker_origin)
-        else {
+        let (Some(target_origin), Some(attacker_origin)) = (target_origin, attacker_origin) else {
             return false;
         };
         let guard = self.hull.lock().unwrap();
@@ -1144,280 +1616,211 @@ impl MonsterHost for Q1MonsterWorldHost {
     }
 
     fn play_sound(&mut self, entity: u32, path: &str) {
-        let at = self.body_origin_at(entity).unwrap_or([0.0, 0.0, 0.0]);
-        self.sounds.lock().unwrap().push((entity, path.to_string()));
-        self.events.lock().unwrap().push(Q1HostEvent {
-            kind: "sound".to_string(),
-            detail: path.to_string(),
-            token: Some(entity as u64),
-            at,
-        });
+        self.host_play_sound(entity, path)
     }
 
     fn schedule_frame(&mut self, entity: u32, delay: f64) {
-        self.schedules.lock().unwrap().push((entity, delay));
+        self.host_schedule_frame(entity, delay)
     }
 
     fn move_to_goal(&mut self, entity: u32, goal: u32, distance: i32) {
-        let Some(state) = self.body(entity) else {
-            return;
-        };
-        let flags = self
-            .bodies
-            .lock()
-            .unwrap()
-            .movement
-            .get(&entity)
-            .map(|m| m.flags)
-            .unwrap_or(Q1_FLAG_ONGROUND);
-        if !is_walk_gated(flags) {
-            return;
-        }
-        // Range mode: already close enough to the goal box, no step.
-        if let Some(target) = self.body(goal) {
-            if close_enough(absolute_bounds(&state), absolute_bounds(&target), distance as f64) {
-                return;
-            }
-        }
-        let ideal = self
-            .bodies
-            .lock()
-            .unwrap()
-            .movement
-            .get(&entity)
-            .map(|m| m.ideal_yaw)
-            .unwrap_or(0.0);
-        // `moveToGoal` shape: try the current ideal first (1-in-4 rolls a
-        // chase instead), otherwise fall through to chase directions.
-        let roll = self.random() * 4.0;
-        if roll.fract() > 0.2 {
-            // `next_integer() & 3 == 1` roll in TS uses an integer stream;
-            // `random() * 4` mirrors the same 1-in-4 chase detour.
-            if (roll as i32 & 3) == 1 {
-                self.new_chase_direction(entity, goal, distance);
-                return;
-            }
-            if self.step_direction(entity, ideal, distance as f64) {
-                return;
-            }
-        } else if (roll as i32 & 3) == 1 {
-            self.new_chase_direction(entity, goal, distance);
-            return;
-        }
-        if !self.step_direction(entity, ideal, distance as f64) {
-            self.new_chase_direction(entity, goal, distance);
-        }
+        self.host_move_to_goal(entity, goal, distance)
     }
 
     fn walk_move(&mut self, entity: u32, yaw: f64, distance: i32) -> bool {
-        if !self.bodies.lock().unwrap().ids.contains_key(&entity) {
-            return false;
-        }
-        let flags = self
-            .bodies
-            .lock()
-            .unwrap()
-            .movement
-            .get(&entity)
-            .map(|m| m.flags)
-            .unwrap_or(Q1_FLAG_ONGROUND);
-        if !is_walk_gated(flags) {
-            return false;
-        }
-        self.step_direction(entity, yaw, distance as f64)
+        self.host_walk_move(entity, yaw, distance)
     }
 
     fn deal_damage(&mut self, target: u32, attacker: u32, damage: f64) {
-        self.apply_damage_internal(target, attacker, None, damage, "monster");
+        self.host_deal_damage(target, attacker, damage)
     }
 
     fn radius_damage(&mut self, inflictor: u32, attacker: u32, amount: f64) {
-        let source_origin = self.body_origin_at(inflictor).unwrap_or([0.0, 0.0, 0.0]);
-        // Reverse slot order mirrors `Q1EntityServices::radius_damage`.
-        let mut targets: Vec<(u32, [f64; 3], String)> = {
-            let sync = self.bodies.lock().unwrap();
-            let mut items: Vec<(u32, [f64; 3], String)> = sync
-                .combat
-                .keys()
-                .filter_map(|slot| {
-                    let state = sync.table.read(sync.ids.get(slot)?)?;
-                    let damageable = sync
-                        .combat
-                        .get(slot)
-                        .map(|c| c.can_take_damage)
-                        .unwrap_or(false);
-                    if !damageable {
-                        return None;
-                    }
-                    let classname = sync.classnames.get(slot).cloned().unwrap_or_default();
-                    // Center of the body box (foundation `radius_damage` shape).
-                    let origin = from_vec3(state.origin);
-                    let bounds_min = from_vec3(state.bounds.min);
-                    let bounds_max = from_vec3(state.bounds.max);
-                    let center = [
-                        origin[0] + (bounds_min[0] + bounds_max[0]) * 0.5,
-                        origin[1] + (bounds_min[1] + bounds_max[1]) * 0.5,
-                        origin[2] + (bounds_min[2] + bounds_max[2]) * 0.5,
-                    ];
-                    Some((*slot, center, classname))
-                })
-                .collect();
-            items.sort_by(|a, b| b.0.cmp(&a.0));
-            items
-        };
-        // Snapshot the inflictor body for falloff.
-        let inflictor_origin = source_origin;
-        for (slot, center, classname) in targets.drain(..) {
-            if !self.bodies.lock().unwrap().ids.contains_key(&slot) {
-                continue;
-            }
-            let distance = ((center[0] - inflictor_origin[0]).powi(2)
-                + (center[1] - inflictor_origin[1]).powi(2)
-                + (center[2] - inflictor_origin[2]).powi(2))
-                .sqrt();
-            if distance > amount + 40.0 {
-                continue;
-            }
-            let self_damage = slot == attacker;
-            let points = quake_content::q1_entity_services::radius_points(
-                amount,
-                distance,
-                self_damage,
-                classname == "monster_shambler",
-            );
-            if points > 0 && self.visible(inflictor_origin, center) {
-                self.apply_damage_internal(slot, inflictor, Some(attacker), points as f64, "radius");
-            }
-        }
+        self.host_radius_damage(inflictor, attacker, amount)
     }
 
     fn set_health(&mut self, actor: u32, health: i32) {
-        self.set_health_interior(actor, health as f64);
-        let at = self.body_origin_at(actor).unwrap_or([0.0, 0.0, 0.0]);
-        self.events.lock().unwrap().push(Q1HostEvent {
-            kind: "health".to_string(),
-            detail: format!("{health}"),
-            token: Some(actor as u64),
-            at,
-        });
+        self.host_set_health(actor, health)
     }
 
     fn set_velocity(&mut self, actor: u32, velocity: [f64; 3]) {
-        let mut sync = self.bodies.lock().unwrap();
-        if !sync.ids.contains_key(&actor) {
-            let id = self.owner.actor(actor, 0);
-            let owned = self
-                .owner
-                .owned_actor(id.clone(), Q1_MONSTER_WORLD_PROVIDER.to_string());
-            sync.owned.insert(actor, owned);
-            sync.ids.insert(actor, id.clone());
-            let state = BodyState {
-                origin: vec3(0.0, 0.0, 0.0),
-                angles: vec3(0.0, 0.0, 0.0),
-                velocity: to_vec3(velocity),
-                bounds: bounds_from_parts([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]),
-                ground: None,
-            };
-            let owned = sync.owned.get(&actor).unwrap().clone();
-            sync.table.write(&owned, state);
-            sync.table.link(&owned, None);
-            return;
-        }
-        let Some(id) = sync.ids.get(&actor).cloned() else {
-            return;
-        };
-        let Some(owned) = sync.owned.get(&actor).cloned() else {
-            return;
-        };
-        let mut state = sync.table.read(&id).unwrap_or(BodyState {
-            origin: vec3(0.0, 0.0, 0.0),
-            angles: vec3(0.0, 0.0, 0.0),
-            velocity: vec3(0.0, 0.0, 0.0),
-            bounds: bounds_from_parts([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]),
-            ground: None,
-        });
-        state.velocity = to_vec3(velocity);
-        sync.table.write(&owned, state);
+        self.host_set_velocity(actor, velocity)
+    }
+
+    fn set_origin(&mut self, actor: u32, origin: [f64; 3]) {
+        self.host_set_origin(actor, origin)
     }
 
     fn remove_entity(&mut self, actor: u32) {
-        self.removed.lock().unwrap().push(actor);
-        self.release(actor);
+        self.host_remove_entity(actor)
     }
 
     fn emit_effect(&mut self, effect: &EffectSpawn) {
-        self.effects.lock().unwrap().push(effect.clone());
-        self.events.lock().unwrap().push(Q1HostEvent {
-            kind: "effect".to_string(),
-            detail: effect.kind.clone(),
-            token: effect.owner.map(|o| o as u64),
-            at: effect.origin,
-        });
+        self.host_emit_effect(effect)
     }
 
     fn spawn_missile(&mut self, spawn: &MissileSpawn) {
-        let actor = self.mint_spawn();
-        self.missiles.lock().unwrap().push((actor, spawn.clone()));
-        // Publish the projectile body so BSP/actor traces can hit it.
-        self.register_body(
-            actor,
-            &spawn.classname,
-            spawn.origin,
-            [0.0, 0.0, 0.0],
-            spawn.velocity,
-            [-4.0, -4.0, -4.0],
-            [4.0, 4.0, 4.0],
-            1.0,
-            0.0,
-            0.0,
-            false,
-            "none",
-            0,
-            0.0,
-            20.0,
-            None,
-        );
+        self.host_spawn_missile(spawn)
     }
 
     fn spawn_backpack(&mut self, spawn: &BackpackSpawn) {
-        let actor = self.mint_spawn();
-        self.backpacks.lock().unwrap().push((actor, spawn.clone()));
-        self.register_body(
-            actor,
-            "item_backpack",
-            spawn.origin,
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [-16.0, -16.0, -8.0],
-            [16.0, 16.0, 8.0],
-            1.0,
-            0.0,
-            0.0,
-            false,
-            "none",
-            0,
-            0.0,
-            20.0,
-            None,
-        );
+        self.host_spawn_backpack(spawn)
+    }
+
+    fn spawn_shambler_light(&mut self, spawn: &ShamblerLightSpawn) -> Option<u32> {
+        self.host_spawn_shambler_light(spawn)
+    }
+
+    fn set_shambler_light_frame(&mut self, light: u32, frame: i32) {
+        self.host_set_shambler_light_frame(light, frame)
     }
 
     fn spawn_wizard_shot(&mut self, shot: &WizardShot) {
-        self.wizard_shots.lock().unwrap().push(shot.clone());
+        self.host_spawn_wizard_shot(shot)
     }
 
     fn fire_lightning(&mut self, beam: &LightningBeam) {
-        self.beams.lock().unwrap().push(beam.clone());
-        self.events.lock().unwrap().push(Q1HostEvent {
-            kind: "effect".to_string(),
-            detail: "lightning".to_string(),
-            token: Some(beam.owner as u64),
-            at: beam.start,
-        });
+        self.host_fire_lightning(beam)
     }
 
     fn is_live(&self, actor: u32) -> bool {
         self.bodies.lock().unwrap().ids.contains_key(&actor)
+    }
+}
+
+/// Driver-facing handle over the shared host: drivers step monsters
+/// through `&mut SharedMonsterHost`, which delegates to the host's
+/// interior-mutable inherent methods — never fabricating `&mut` to the
+/// `Arc` pointee.
+pub struct SharedMonsterHost(pub std::sync::Arc<Q1MonsterWorldHost>);
+
+impl MonsterHost for SharedMonsterHost {
+    fn time(&self) -> f64 {
+        <Q1MonsterWorldHost as MonsterHost>::time(&self.0)
+    }
+
+    fn health(&self, actor: u32) -> f64 {
+        <Q1MonsterWorldHost as MonsterHost>::health(&self.0, actor)
+    }
+
+    fn is_player(&self, actor: u32) -> bool {
+        <Q1MonsterWorldHost as MonsterHost>::is_player(&self.0, actor)
+    }
+
+    fn random(&mut self) -> f64 {
+        self.0.host_random()
+    }
+
+    fn body_origin(&self, actor: u32) -> [f64; 3] {
+        <Q1MonsterWorldHost as MonsterHost>::body_origin(&self.0, actor)
+    }
+
+    fn velocity(&self, actor: u32) -> [f64; 3] {
+        <Q1MonsterWorldHost as MonsterHost>::velocity(&self.0, actor)
+    }
+
+    fn body_angles(&self, actor: u32) -> [f64; 3] {
+        <Q1MonsterWorldHost as MonsterHost>::body_angles(&self.0, actor)
+    }
+
+    fn is_grounded(&self, actor: u32) -> bool {
+        <Q1MonsterWorldHost as MonsterHost>::is_grounded(&self.0, actor)
+    }
+
+    fn check_bottom(&self, actor: u32) -> bool {
+        <Q1MonsterWorldHost as MonsterHost>::check_bottom(&self.0, actor)
+    }
+
+    fn players(&self) -> Vec<u32> {
+        <Q1MonsterWorldHost as MonsterHost>::players(&self.0)
+    }
+
+    fn visible(&self, from_eye: [f64; 3], to_eye: [f64; 3]) -> bool {
+        <Q1MonsterWorldHost as MonsterHost>::visible(&self.0, from_eye, to_eye)
+    }
+
+    fn clear_shot(&self, from_eye: [f64; 3], to_eye: [f64; 3]) -> bool {
+        <Q1MonsterWorldHost as MonsterHost>::clear_shot(&self.0, from_eye, to_eye)
+    }
+
+    fn can_damage(&self, target: u32, attacker: u32) -> bool {
+        <Q1MonsterWorldHost as MonsterHost>::can_damage(&self.0, target, attacker)
+    }
+
+    fn classname(&self, actor: u32) -> String {
+        <Q1MonsterWorldHost as MonsterHost>::classname(&self.0, actor)
+    }
+
+    fn play_sound(&mut self, entity: u32, path: &str) {
+        self.0.host_play_sound(entity, path)
+    }
+
+    fn schedule_frame(&mut self, entity: u32, delay: f64) {
+        self.0.host_schedule_frame(entity, delay)
+    }
+
+    fn move_to_goal(&mut self, entity: u32, goal: u32, distance: i32) {
+        self.0.host_move_to_goal(entity, goal, distance)
+    }
+
+    fn walk_move(&mut self, entity: u32, yaw: f64, distance: i32) -> bool {
+        self.0.host_walk_move(entity, yaw, distance)
+    }
+
+    fn deal_damage(&mut self, target: u32, attacker: u32, damage: f64) {
+        self.0.host_deal_damage(target, attacker, damage)
+    }
+
+    fn radius_damage(&mut self, inflictor: u32, attacker: u32, amount: f64) {
+        self.0.host_radius_damage(inflictor, attacker, amount)
+    }
+
+    fn set_health(&mut self, actor: u32, health: i32) {
+        self.0.host_set_health(actor, health)
+    }
+
+    fn set_velocity(&mut self, actor: u32, velocity: [f64; 3]) {
+        self.0.host_set_velocity(actor, velocity)
+    }
+
+    fn set_origin(&mut self, actor: u32, origin: [f64; 3]) {
+        self.0.host_set_origin(actor, origin)
+    }
+
+    fn remove_entity(&mut self, actor: u32) {
+        self.0.host_remove_entity(actor)
+    }
+
+    fn emit_effect(&mut self, effect: &EffectSpawn) {
+        self.0.host_emit_effect(effect)
+    }
+
+    fn spawn_missile(&mut self, spawn: &MissileSpawn) {
+        self.0.host_spawn_missile(spawn)
+    }
+
+    fn spawn_backpack(&mut self, spawn: &BackpackSpawn) {
+        self.0.host_spawn_backpack(spawn)
+    }
+
+    fn spawn_shambler_light(&mut self, spawn: &ShamblerLightSpawn) -> Option<u32> {
+        self.0.host_spawn_shambler_light(spawn)
+    }
+
+    fn set_shambler_light_frame(&mut self, light: u32, frame: i32) {
+        self.0.host_set_shambler_light_frame(light, frame)
+    }
+
+    fn spawn_wizard_shot(&mut self, shot: &WizardShot) {
+        self.0.host_spawn_wizard_shot(shot)
+    }
+
+    fn fire_lightning(&mut self, beam: &LightningBeam) {
+        self.0.host_fire_lightning(beam)
+    }
+
+    fn is_live(&self, actor: u32) -> bool {
+        <Q1MonsterWorldHost as MonsterHost>::is_live(&self.0, actor)
     }
 }
 
@@ -1431,10 +1834,13 @@ impl Q1MonsterWorldHost {
         amount: f64,
         death_type: &str,
     ) {
-        self.damage_log
-            .lock()
-            .unwrap()
-            .push((target, inflictor, attacker, amount, death_type.to_string()));
+        self.damage_log.lock().unwrap().push((
+            target,
+            inflictor,
+            attacker,
+            amount,
+            death_type.to_string(),
+        ));
         let mut sync = self.bodies.lock().unwrap();
         if !sync.ids.contains_key(&target) {
             let id = self.owner.actor(target, 0);
@@ -1475,7 +1881,11 @@ impl Q1MonsterWorldHost {
                 }
             }
         }
-        let point = sync.table.read(&target_id).map(|b| b.origin).unwrap_or(direction);
+        let point = sync
+            .table
+            .read(&target_id)
+            .map(|b| b.origin)
+            .unwrap_or(direction);
         let request = DamageRequest {
             target: target_id.clone(),
             amount: amount as f32,
@@ -1491,7 +1901,11 @@ impl Q1MonsterWorldHost {
             q2: None,
         };
         match apply_damage(Some(&state), &target_id, &request, &flags, &context) {
-            quake_world::authority::DamageOutcome::Committed { new_health, new_armor, .. } => {
+            quake_world::authority::DamageOutcome::Committed {
+                new_health,
+                new_armor,
+                ..
+            } => {
                 let entry = sync.combat.get_mut(&target).unwrap();
                 entry.health = new_health;
                 entry.armor = new_armor;

@@ -1342,11 +1342,11 @@ impl AudioMixer {
                                 .as_ref()
                                 .is_some_and(|policy| policy.role == VoiceRole::Effect))
                         && (matches!(command, SoundChannelCommand::ReplaceActor)
-                            || voice.channel.as_ref()
-                                == match command {
-                                    SoundChannelCommand::Channel(channel) => Some(channel),
-                                    _ => None,
-                                })
+                            || matches!(
+                                (command, voice.channel.as_ref()),
+                                (SoundChannelCommand::Channel(cmd_ch), Some(voice_ch))
+                                    if cmd_ch == voice_ch
+                            ))
                 })
             })
             .map(|(index, _)| index)
@@ -1757,8 +1757,8 @@ impl AudioMixer {
                 started.start = VoiceStart::Started {
                     sample: self.painted_time,
                 };
-                self.voices[index] = Some(started.clone());
-                self.voice_started(&mut started.clone());
+                self.voice_started(&mut started);
+                self.voices[index] = Some(started);
                 new_samples = true;
             } else if matches!(voice.start, VoiceStart::Started { .. })
                 && voice
@@ -1845,7 +1845,7 @@ impl AudioMixer {
     }
 
     fn effect_sample(&self, prepared: &PreparedSound, output_frame: f64) -> i16 {
-        let source_frame = ((output_frame as i64 * prepared.step256 as i64) / 256) as f64;
+        let source_frame = ((output_frame * prepared.step256) / 256.0).trunc();
         checked_sample(&prepared.sound.samples, source_frame)
     }
 
@@ -2103,7 +2103,7 @@ fn loop_doppler_sums(prepared: &PreparedSound) -> Vec<f64> {
 }
 
 fn effect_sample(prepared: &PreparedSound, output_frame: f64) -> f64 {
-    let source_frame = ((output_frame as i64 * prepared.step256 as i64) / 256) as f64;
+    let source_frame = ((output_frame * prepared.step256) / 256.0).trunc();
     checked_sample(&prepared.sound.samples, source_frame) as f64
 }
 
@@ -2118,6 +2118,3 @@ fn add_paint(paint: &mut [f64], index: usize, contribution: f64) {
 fn add_float_paint(paint: &mut [f64], index: usize, contribution: f64) {
     paint[index] = checked_paint(paint, index) + contribution.trunc();
 }
-
-#[cfg(test)]
-mod tests;

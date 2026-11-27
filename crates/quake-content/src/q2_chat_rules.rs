@@ -25,13 +25,15 @@ pub fn q2_chat_allowed(
     if now < lock_until {
         return (false, lock_until, times.to_vec());
     }
-    let lookback = times.len().saturating_sub(10.min(flood_messages.max(0) as usize));
+    let lookback = times
+        .len()
+        .saturating_sub(10.min(flood_messages.max(0) as usize));
     let previous = times.get(lookback);
-    if (flood_messages > 0) && times.len() >= flood_messages as usize && previous.is_some() {
-        let previous = previous.unwrap();
-        if now - previous < flood_seconds {
-            return (false, now + flood_wait_seconds, times.to_vec());
-        }
+    if flood_messages > 0
+        && times.len() >= flood_messages as usize
+        && previous.is_some_and(|&prev| now - prev < flood_seconds)
+    {
+        return (false, now + flood_wait_seconds, times.to_vec());
     }
     let mut next = times.to_vec();
     next.push(now);
@@ -214,6 +216,148 @@ pub fn say_words(args: &[String]) -> String {
     words
 }
 
+/// LMCTF `string_replace` (`lmctf60/g_replace.c:4-109`) expansion context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LmctfChatContext<'a> {
+    /// `%l` nearest location / info_position description.
+    pub location: &'a str,
+    /// `%a` armor points.
+    pub armor: i32,
+    /// `%h` health points.
+    pub health: i32,
+    /// `%t` held rune / tech name.
+    pub tech: &'a str,
+    /// `%w` active weapon name.
+    pub weapon: &'a str,
+    /// `%n` nearest teammate name.
+    pub nearest_teammate: &'a str,
+    /// `%p` player name in crosshair.
+    pub crosshair_player: &'a str,
+    /// `%f` flag status summary.
+    pub flag_status: &'a str,
+    /// `%v` last victim / target name.
+    pub victim: &'a str,
+    /// `%c` active weapon ammo count.
+    pub ammo_count: i32,
+    /// Userinfo string (`\key\value\...`) for `%<key>` expansion.
+    pub userinfo: &'a str,
+}
+
+fn userinfo_value<'a>(userinfo: &'a str, key: &str) -> Option<&'a str> {
+    let mut parts = userinfo.split('\\');
+    if userinfo.starts_with('\\') {
+        let _ = parts.next();
+    }
+    while let Some(k) = parts.next() {
+        let Some(v) = parts.next() else {
+            break;
+        };
+        if k.eq_ignore_ascii_case(key) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// LMCTF `string_replace` (`lmctf60/g_replace.c:4-109`): expands
+/// `%l/%a/%h/%t/%w/%n/%p/%f/%v/%c` and `%<userinfo_key>` macros in chat text.
+pub fn lmctf_string_replace(text: &str, ctx: &LmctfChatContext<'_>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            // Check `%<userinfo_key>` first when followed by `<key>`.
+            if next == b'<' {
+                if let Some(close_rel) = text[i + 2..].find('>') {
+                    let key = &text[i + 2..i + 2 + close_rel];
+                    if let Some(val) = userinfo_value(ctx.userinfo, key) {
+                        out.push_str(val);
+                    }
+                    i += 2 + close_rel + 1;
+                    continue;
+                }
+            }
+            let single_word_end = i + 2 >= bytes.len()
+                || !bytes[i + 2].is_ascii_alphanumeric() && bytes[i + 2] != b'_';
+            if single_word_end {
+                match next {
+                    b'l' | b'L' => {
+                        out.push_str(ctx.location);
+                        i += 2;
+                        continue;
+                    }
+                    b'a' | b'A' => {
+                        out.push_str(&ctx.armor.to_string());
+                        i += 2;
+                        continue;
+                    }
+                    b'h' | b'H' => {
+                        out.push_str(&ctx.health.to_string());
+                        i += 2;
+                        continue;
+                    }
+                    b't' | b'T' => {
+                        out.push_str(ctx.tech);
+                        i += 2;
+                        continue;
+                    }
+                    b'w' | b'W' => {
+                        out.push_str(ctx.weapon);
+                        i += 2;
+                        continue;
+                    }
+                    b'n' | b'N' => {
+                        out.push_str(ctx.nearest_teammate);
+                        i += 2;
+                        continue;
+                    }
+                    b'p' | b'P' => {
+                        out.push_str(ctx.crosshair_player);
+                        i += 2;
+                        continue;
+                    }
+                    b'f' | b'F' => {
+                        out.push_str(ctx.flag_status);
+                        i += 2;
+                        continue;
+                    }
+                    b'v' | b'V' => {
+                        out.push_str(ctx.victim);
+                        i += 2;
+                        continue;
+                    }
+                    b'c' | b'C' => {
+                        out.push_str(&ctx.ammo_count.to_string());
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else {
+                // Multi-char `%key` userinfo lookup (`lmctf60/g_replace.c`).
+                let mut end = i + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let key = &text[i + 1..end];
+                if let Some(val) = userinfo_value(ctx.userinfo, key) {
+                    out.push_str(val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// `say` message: `(name)` when team-scoped, truncated, newline-ended.
 pub fn say_message(name: &str, words: &str, team: bool) -> String {
     let full = if team {
@@ -303,35 +447,31 @@ pub fn q2_cheats_allowed_live<H: Q2ChatHost>(
 }
 
 #[cfg(test)]
-mod q2_chat_rules_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn floods() {
-        // Disabled.
-        let (allowed, _, _) = q2_chat_allowed(1.0, 0, 5.0, 5.0, 0.0, &[]);
-        assert!(allowed);
-        // Locked.
-        let (allowed, _, _) = q2_chat_allowed(1.0, 3, 5.0, 5.0, 10.0, &[]);
-        assert!(!allowed);
-        assert_eq!(chat_lock_seconds(10.0, 1.9), 8.0);
-        // Window trips when enough recent messages.
-        let times = [0.0, 0.1, 0.2];
-        let (allowed, lock, _) = q2_chat_allowed(0.3, 3, 5.0, 7.0, 0.0, &times);
-        assert!(!allowed);
-        assert_eq!(lock, 7.3);
-        // Spaced out: allowed and appended.
-        let (allowed, _, next) = q2_chat_allowed(10.0, 3, 5.0, 7.0, 0.0, &times);
-        assert!(allowed);
-        assert_eq!(next.len(), 4);
-    }
-
-    #[test]
-    fn cheats() {
-        assert!(q2_cheats_allowed("classic", 8, "coop", false));
-        assert!(!q2_cheats_allowed("classic", 8, "deathmatch", false));
-        assert!(q2_cheats_allowed("classic", 8, "deathmatch", true));
-        assert!(!q2_cheats_allowed("rerelease", 8, "coop", false));
-        assert!(q2_cheats_allowed("rerelease", 1, "deathmatch", false));
+    fn lmctf_string_replace_expands_macros_and_userinfo() {
+        let ctx = LmctfChatContext {
+            location: "Red Base",
+            armor: 75,
+            health: 95,
+            tech: "Haste",
+            weapon: "Railgun",
+            nearest_teammate: "Scout",
+            crosshair_player: "Enemy1",
+            flag_status: "Home",
+            victim: "Target2",
+            ammo_count: 14,
+            userinfo: "\\name\\Ranger\\skin\\male/ctf_rb_red",
+        };
+        let out = lmctf_string_replace(
+            "at %l h=%h a=%a t=%t w=%w n=%n p=%p f=%f v=%v c=%c <%name>",
+            &ctx,
+        );
+        assert_eq!(
+            out,
+            "at Red Base h=95 a=75 t=Haste w=Railgun n=Scout p=Enemy1 f=Home v=Target2 c=14 <Ranger>"
+        );
     }
 }

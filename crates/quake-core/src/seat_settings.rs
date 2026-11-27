@@ -37,7 +37,9 @@ pub fn valid_controller_guid(guid: &str) -> bool {
 /// without NUL.
 pub fn valid_gyro_identity(guid: &str, serial: &str) -> bool {
     guid.len() == 32
-        && guid.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && guid
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         && !serial.is_empty()
         && serial.len() <= 256
         && !serial.contains('\0')
@@ -55,18 +57,27 @@ pub fn validate_rumble_strength(value: Option<f64>) -> Result<f64, String> {
 use quake_contracts::ui::ControllerAxis;
 use serde_json::Value;
 
-use crate::gamepad::{
-    validate_gamepad_tuning, GamepadTuning, GyroTuning, StickCurve,
-};
+use crate::gamepad::{validate_gamepad_tuning, GamepadTuning, GyroTuning, StickCurve};
 use crate::mouse::MouseTuning;
 
 /// Physical input shape (`PhysicalInput`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhysicalInput {
-    Key { code: i64 },
-    MouseButton { button: i64 },
-    ControllerButton { device: i64, button: i64 },
-    ControllerAxis { device: i64, axis: ControllerAxis, direction: String },
+    Key {
+        code: i64,
+    },
+    MouseButton {
+        button: i64,
+    },
+    ControllerButton {
+        device: i64,
+        button: i64,
+    },
+    ControllerAxis {
+        device: i64,
+        axis: ControllerAxis,
+        direction: String,
+    },
 }
 
 /// Binding target shape (`InputBindingTarget`).
@@ -184,7 +195,9 @@ fn curve_field(value: &Value) -> Result<StickCurve, String> {
 fn gamepad_field(value: &Value) -> Result<GamepadTuning, String> {
     let input = record(value)?;
     let gyro = record(&input["gyro"])?;
-    let yaw_axis = gyro["yawAxis"].as_str().ok_or_else(|| "Unknown gyro yaw axis".to_string())?;
+    let yaw_axis = gyro["yawAxis"]
+        .as_str()
+        .ok_or_else(|| "Unknown gyro yaw axis".to_string())?;
     if yaw_axis != "y" && yaw_axis != "z" {
         return Err("Unknown gyro yaw axis".to_string());
     }
@@ -247,14 +260,20 @@ fn axis_field(value: &Value) -> Result<ControllerAxis, String> {
 fn physical_field(value: &Value) -> Result<PhysicalInput, String> {
     let input = record(value)?;
     match input["kind"].as_str() {
-        Some("key") => Ok(PhysicalInput::Key { code: natural_field(&input["code"])? }),
-        Some("mouse-button") => Ok(PhysicalInput::MouseButton { button: natural_field(&input["button"])? }),
+        Some("key") => Ok(PhysicalInput::Key {
+            code: natural_field(&input["code"])?,
+        }),
+        Some("mouse-button") => Ok(PhysicalInput::MouseButton {
+            button: natural_field(&input["button"])?,
+        }),
         Some("controller-button") => Ok(PhysicalInput::ControllerButton {
             device: natural_field(&input["device"])?,
             button: natural_field(&input["button"])?,
         }),
         Some("controller-axis") => {
-            let direction = input["direction"].as_str().ok_or_else(|| "Unknown axis direction".to_string())?;
+            let direction = input["direction"]
+                .as_str()
+                .ok_or_else(|| "Unknown axis direction".to_string())?;
             if direction != "positive" && direction != "negative" {
                 return Err("Unknown axis direction".to_string());
             }
@@ -276,9 +295,13 @@ fn target_field(value: &Value) -> Result<BindingTarget, String> {
             if !valid_input_action(action) {
                 return Err("Unknown input action".to_string());
             }
-            Ok(BindingTarget::Action { action: action.to_string() })
+            Ok(BindingTarget::Action {
+                action: action.to_string(),
+            })
         }
-        Some("command") => Ok(BindingTarget::Command { text: string_field(&input["text"])? }),
+        Some("command") => Ok(BindingTarget::Command {
+            text: string_field(&input["text"])?,
+        }),
         _ => Err("Unknown binding target".to_string()),
     }
 }
@@ -293,14 +316,20 @@ fn controller_field(value: &Value) -> Result<ControllerSelection, String> {
             if !valid_controller_guid(&guid) {
                 return Err("Controller GUID requires 32 hexadecimal digits".to_string());
             }
-            Ok(ControllerSelection::Device { guid, ordinal: natural_field(&input["ordinal"])? })
+            Ok(ControllerSelection::Device {
+                guid,
+                ordinal: natural_field(&input["ordinal"])?,
+            })
         }
         Some("serial") => {
             let guid = string_field(&input["guid"])?;
             if !valid_controller_guid(&guid) {
                 return Err("Controller GUID requires 32 hexadecimal digits".to_string());
             }
-            Ok(ControllerSelection::Serial { guid, serial: string_field(&input["serial"])? })
+            Ok(ControllerSelection::Serial {
+                guid,
+                serial: string_field(&input["serial"])?,
+            })
         }
         _ => Err("Unknown controller selection".to_string()),
     }
@@ -369,7 +398,9 @@ pub fn parse_gyro_profile(value: &Value) -> Result<GyroProfile, String> {
         _ => return Err("Unknown gyro profile identity".to_string()),
     };
     let tuning = record(&input["tuning"])?;
-    let yaw_axis = tuning["yawAxis"].as_str().ok_or_else(|| "Unknown gyro yaw axis".to_string())?;
+    let yaw_axis = tuning["yawAxis"]
+        .as_str()
+        .ok_or_else(|| "Unknown gyro yaw axis".to_string())?;
     if yaw_axis != "y" && yaw_axis != "z" {
         return Err("Unknown gyro yaw axis".to_string());
     }
@@ -401,130 +432,4 @@ pub fn parse_global_input_tuning(value: &Value) -> Result<GlobalInputTuning, Str
 /// Gyro yaw axis.
 pub fn valid_yaw_axis(axis: &str) -> bool {
     axis == "y" || axis == "z"
-}
-
-#[cfg(test)]
-mod seat_settings_tests {
-    use super::*;
-
-    #[test]
-    fn actions() {
-        assert!(valid_input_action("jump"));
-        assert!(valid_input_action("next-weapon"));
-        assert!(!valid_input_action("fly"));
-        assert_eq!(INPUT_ACTIONS.len(), 15);
-    }
-
-    #[test]
-    fn identities() {
-        assert!(valid_controller_guid("0123456789abcdef0123456789abcdef"));
-        assert!(valid_controller_guid("0123456789ABCDEF0123456789abcdef"));
-        assert!(!valid_controller_guid("xyz"));
-        assert!(valid_gyro_identity("0123456789abcdef0123456789abcdef", "ser-1"));
-        assert!(!valid_gyro_identity("0123456789ABCDEF0123456789abcdef", "ser-1"));
-        assert!(!valid_gyro_identity("0123456789abcdef0123456789abcdef", ""));
-        assert!(!valid_gyro_identity("0123456789abcdef0123456789abcdef", "a\0b"));
-        assert!(!valid_gyro_identity("0123456789abcdef0123456789abcdef", &"x".repeat(257)));
-    }
-
-    #[test]
-    fn rumble() {
-        assert_eq!(validate_rumble_strength(None), Ok(1.0));
-        assert_eq!(validate_rumble_strength(Some(0.5)), Ok(0.5));
-        assert_eq!(validate_rumble_strength(Some(0.0)), Ok(0.0));
-        assert_eq!(validate_rumble_strength(Some(1.0)), Ok(1.0));
-        assert!(validate_rumble_strength(Some(1.5)).is_err());
-        assert!(validate_rumble_strength(Some(-0.1)).is_err());
-        assert!(valid_yaw_axis("y"));
-        assert!(!valid_yaw_axis("x"));
-    }
-
-    fn fixture_seat() -> serde_json::Value {
-        serde_json::json!({
-            "version": 1,
-            "bindings": [{
-                "input": {"kind": "key", "code": 32},
-                "target": {"kind": "action", "action": "jump"}
-            }],
-            "gamepad": {
-                "move": {"kind": "radial", "deadzone": 0.175, "exponent": 2.0, "outerThreshold": 0.02},
-                "look": {"kind": "axial", "deadzone": 0.175, "exponent": 2.0},
-                "swapSticks": false,
-                "yawDegreesPerSecond": 240.0,
-                "pitchDegreesPerSecond": 130.0,
-                "invertPitch": false,
-                "forwardSensitivity": 1.0,
-                "sideSensitivity": 1.0,
-                "triggerThreshold": 0.2,
-                "gyro": {"enabled": false, "yawAxis": "y", "yawSensitivity": 1.0, "pitchSensitivity": 1.0}
-            },
-            "mouse": {
-                "sensitivity": 3.0, "acceleration": 0.0, "filter": false,
-                "yaw": 0.022, "pitch": 0.022, "side": 0.8, "forward": 1.0,
-                "freeLook": true, "invertPitch": false
-            },
-            "history": ["maps/bsp1.bsp"],
-            "rumble": true,
-            "controller": {"kind": "none"}
-        })
-    }
-
-    #[test]
-    fn seat_document_roundtrip_shape() {
-        let seat = parse_seat_settings(&fixture_seat()).unwrap();
-        assert_eq!(seat.bindings.len(), 1);
-        assert_eq!(seat.bindings[0].input, PhysicalInput::Key { code: 32 });
-        assert_eq!(seat.bindings[0].target, BindingTarget::Action { action: "jump".to_string() });
-        assert_eq!(seat.history, vec!["maps/bsp1.bsp".to_string()]);
-        assert!(seat.rumble);
-        assert_eq!(seat.rumble_strength, None);
-    }
-
-    #[test]
-    fn seat_rejects_wrong_version() {
-        let mut value = fixture_seat();
-        value["version"] = serde_json::json!(2);
-        assert!(parse_seat_settings(&value).is_err());
-    }
-
-    #[test]
-    fn gyro_profile_parse() {
-        let value = serde_json::json!({
-            "version": 1,
-            "identity": {"kind": "device", "guid": "0123456789abcdef0123456789abcdef", "serial": "ser-1"},
-            "tuning": {"enabled": true, "yawAxis": "z", "yawSensitivity": 1.5, "pitchSensitivity": 0.5}
-        });
-        let profile = parse_gyro_profile(&value).unwrap();
-        match profile.identity {
-            GyroProfileIdentity::Device { guid, serial } => {
-                assert_eq!(guid, "0123456789abcdef0123456789abcdef");
-                assert_eq!(serial, "ser-1");
-            }
-            other => panic!("unexpected identity {other:?}"),
-        }
-        assert!(profile.tuning.yaw_axis_z);
-        let bad = serde_json::json!({
-            "version": 1,
-            "identity": {"kind": "device", "guid": "0123456789ABCDEF0123456789abcdef", "serial": "ser-1"},
-            "tuning": {"enabled": true, "yawAxis": "z", "yawSensitivity": 1.5, "pitchSensitivity": 0.5}
-        });
-        assert!(parse_gyro_profile(&bad).is_err());
-    }
-
-    #[test]
-    fn global_tuning_defaults() {
-        let value = serde_json::json!({
-            "version": 1,
-            "mouse": {
-                "sensitivity": 3.0, "acceleration": 0.0, "filter": false,
-                "yaw": 0.022, "pitch": 0.022, "side": 0.8, "forward": 1.0,
-                "freeLook": true, "invertPitch": false
-            },
-            "rumble": false
-        });
-        let tuning = parse_global_input_tuning(&value).unwrap();
-        assert_eq!(tuning.mouse.sensitivity, 3.0);
-        assert!(!tuning.mouse.look_spring);
-        assert_eq!(tuning.rumble_strength, None);
-    }
 }

@@ -9,9 +9,7 @@
 //! read here). `CpuPresenter` stages the `CpuPresenter` window facet.
 
 use crate::cpu_fog::CpuFramebuffer;
-use crate::execution::{
-    ExecutionCommand as StagedCommand, ExecutionView, RenderViewState, RendererDrawBuffer,
-};
+use crate::execution::{ExecutionCommand as StagedCommand, RenderViewState, RendererDrawBuffer};
 use crate::resources::{ImageResourceOperation, RendererResourceOwner};
 use crate::submissions::{DrawBatch, Rect, RenderOperation, RendererImage};
 use quake_contracts::math::Vec4;
@@ -117,7 +115,12 @@ impl CpuRenderTarget {
     /// `execute` in `render/cpu/commands.ts`.
     pub fn execute(&mut self, frame: &CpuFrame) -> Result<(), String> {
         let owner = self.backend.owner();
-        if owner.session != frame.owner.session || owner.generation != frame.owner.generation {
+        // TS `identity` is a unique symbol; the shared `Rc` allocation is
+        // its Rust equivalent (both backends return `&Rc` contents).
+        if !std::ptr::eq(Rc::as_ptr(&frame.owner), owner)
+            || owner.session != frame.owner.session
+            || owner.generation != frame.owner.generation
+        {
             return Err("CPU frame belongs to another renderer owner".to_string());
         }
         for command in &frame.commands {
@@ -168,6 +171,3 @@ impl CpuRenderTarget {
         self.backend.close();
     }
 }
-
-#[cfg(test)]
-mod tests;

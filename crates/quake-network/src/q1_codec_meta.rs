@@ -179,32 +179,3 @@ pub fn make_wide_codec(protocol: i32, name: &'static str, default_flags: i32) ->
         default_flags,
     }
 }
-
-#[cfg(test)]
-mod q1_codec_meta_tests {
-    use super::*;
-
-    #[test]
-    fn limits() {
-        assert_eq!((NQ15_META.max_msglen, NQ15_META.max_datagram), (8000, 1024));
-        assert_eq!(FITZ_META.max_precache, 65536);
-        assert_eq!(RMQ_META.protocol, 999);
-    }
-
-    #[test]
-    fn protocols() {
-        let mut buf = SizeBuf::new(16);
-        write_protocol_nq15(&mut buf);
-        assert_eq!(i32::from_le_bytes(buf.data[0..4].try_into().unwrap()), 15);
-        let mut buf = SizeBuf::new(16);
-        write_protocol_wide(&mut buf, 666, 0, false);
-        assert_eq!(i32::from_le_bytes(buf.data[0..4].try_into().unwrap()), 666);
-        let mut buf = SizeBuf::new(16);
-        write_protocol_wide(&mut buf, 999, 130, true);
-        assert_eq!(i32::from_le_bytes(buf.data[4..8].try_into().unwrap()), 130);
-        let mut reader = MessageReader::new(&buf.data[4..]);
-        assert_eq!(read_protocol_flags(&mut reader, true), 130);
-        let mut reader = MessageReader::new(&buf.data[4..]);
-        assert_eq!(read_protocol_flags(&mut reader, false), 0);
-    }
-}

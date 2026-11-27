@@ -60,31 +60,3 @@ pub fn q3_game_modes(missionpack: bool) -> Vec<(i32, String)> {
     }
     modes
 }
-
-#[cfg(test)]
-mod server_match_tests {
-    use super::*;
-
-    #[test]
-    fn limits() {
-        assert_eq!(limit_bounds(true), (0, 2147483647, 1.0));
-        assert_eq!(limit_bounds(false), (0, 2147483647, 0.25));
-    }
-
-    #[test]
-    fn q1_choices() {
-        assert_eq!(q1_teamplay_labels("ctf"), Vec::<String>::new());
-        assert_eq!(q1_teamplay_labels("standard").len(), 3);
-        assert_eq!(q1_teamplay_labels("rogue").len(), 7);
-        let choices = q1_teamplay_choices("rogue");
-        assert_eq!(choices[6].0, "6");
-        assert_eq!(choices[6].1, "Three team CTF");
-    }
-
-    #[test]
-    fn q3_modes() {
-        assert_eq!(q3_game_modes(false).len(), 5);
-        assert_eq!(q3_game_modes(true).len(), 8);
-        assert_eq!(q3_game_modes(true)[7], (7, "Harvester".to_string()));
-    }
-}

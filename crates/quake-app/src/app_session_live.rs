@@ -41,8 +41,8 @@ use quake_world::session::{
 use quake_world::ResourceScope;
 
 use crate::app_component_scene::{
-    ComponentCommandPublication, ComponentPlayer, ComponentSceneCommand, ComponentSceneContext,
-    ComponentSceneSource, ComponentSnapshotEntity, select_component_scene, stage_area_mask,
+    select_component_scene, stage_area_mask, ComponentCommandPublication, ComponentPlayer,
+    ComponentSceneCommand, ComponentSceneContext, ComponentSceneSource, ComponentSnapshotEntity,
 };
 use crate::simulation_runtime::{PlayerAdmission, SharedSimulation};
 
@@ -139,10 +139,7 @@ pub fn live_connection_kind(client: &SessionClient) -> Option<SessionConnectionK
 /// Disconnect one client (`EngineSession.closeClient` in
 /// `session.ts`: `session.closeClient(id)`). Retires bound seats
 /// in reverse order and closes the client resources.
-pub fn disconnect_live_client(
-    session: &mut EngineSession,
-    id: &ClientId,
-) -> Result<(), String> {
+pub fn disconnect_live_client(session: &mut EngineSession, id: &ClientId) -> Result<(), String> {
     session.close_client(id)
 }
 
@@ -225,7 +222,9 @@ pub fn step_live(
 pub fn step_async_live(
     session: &mut EngineSession,
     input: &InputBatch,
-    progress: Option<&mut dyn FnMut(quake_contracts::session::SimulationProgress) -> Result<(), String>>,
+    progress: Option<
+        &mut dyn FnMut(quake_contracts::session::SimulationProgress) -> Result<(), String>,
+    >,
 ) -> Result<SimulationOutput, String> {
     session.step_async(input, progress)
 }
@@ -235,10 +234,7 @@ pub fn step_async_live(
 /// publish decoded snapshots without a local server loop).
 /// Guards `Snapshot belongs to another session` and fans the events
 /// out through `SessionSeat::receive` (audience-filtered).
-pub fn publish_live(
-    session: &mut EngineSession,
-    output: &SimulationOutput,
-) -> Result<(), String> {
+pub fn publish_live(session: &mut EngineSession, output: &SimulationOutput) -> Result<(), String> {
     session.publish(output)
 }
 
@@ -246,10 +242,7 @@ pub fn publish_live(
 /// `session.ts`: world → all, seat → matching seat, client →
 /// matching client). Exposed for the component-scene receive leg
 /// and for callers that fan events outside `EngineSession::publish`.
-pub fn live_event_targets_seat(
-    event: &SimulationEvent,
-    seat: &SessionSeat,
-) -> bool {
+pub fn live_event_targets_seat(event: &SimulationEvent, seat: &SessionSeat) -> bool {
     let seat_id = seat.id();
     let client_id = seat.client().id();
     event_targets_seat(event, &seat_id, &client_id)
@@ -257,10 +250,7 @@ pub fn live_event_targets_seat(
 
 /// Deliver one batch to one seat (`SessionSeat.receive` in
 /// `session.ts`: audience-filtered `presentation.receive`).
-pub fn receive_live(
-    seat: &SessionSeat,
-    events: &[SimulationEvent],
-) -> Result<(), String> {
+pub fn receive_live(seat: &SessionSeat, events: &[SimulationEvent]) -> Result<(), String> {
     seat.receive(events)
 }
 
@@ -992,10 +982,7 @@ pub fn component_commands_for_viewer<'a>(
     commands
         .iter()
         .filter(|command| {
-            command.recipient.is_none()
-                || command.recipient.as_deref() == Some(viewer)
+            command.recipient.is_none() || command.recipient.as_deref() == Some(viewer)
         })
         .collect()
 }
-
-

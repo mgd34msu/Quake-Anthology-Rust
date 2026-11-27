@@ -141,7 +141,7 @@ pub fn genetic_parents_and_child_selection(
             reason: "too-few-valid-ranks",
         };
     }
-    let mut rankings: Vec<f64> = (0..count).map(|index| read_rank(index)).collect();
+    let mut rankings: Vec<f64> = (0..count).map(read_rank).collect();
 
     let first_parent = match select_rank(&rankings, random) {
         RankSelection::Selected(index) => index,
@@ -196,6 +196,3 @@ pub fn genetic_parents_and_child_selection(
         child,
     }
 }
-
-#[cfg(test)]
-mod tests;

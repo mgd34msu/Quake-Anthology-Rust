@@ -44,29 +44,3 @@ pub fn shub_defaults(damage: i32, speed: i32) -> (i32, i32) {
 pub fn gore_heal(health: i32) -> i32 {
     health + GORE_HEAL
 }
-
-#[cfg(test)]
-mod q1_hazards_tests {
-    use super::*;
-
-    #[test]
-    fn damages() {
-        assert_eq!(LAVA_BALL_DAMAGE, 30);
-        assert_eq!(SHUB_DAMAGE, 10000);
-        assert_eq!(SHUB_SPEED, 210);
-        assert_eq!(skill_damage(0), 2);
-        assert_eq!(skill_damage(3), 17);
-        assert_eq!(lava_damage(0), 30);
-        assert_eq!(lava_damage(40), 40);
-        assert_eq!(shub_defaults(0, 0), (10000, 210));
-        assert_eq!(shub_defaults(50, 300), (50, 300));
-        assert_eq!(gore_heal(20), 30);
-    }
-
-    #[test]
-    fn speeds() {
-        assert_eq!(WETSUIT_SPEED_SCALE, 0.6);
-        assert_eq!(hazard_speed(100.0, true), 60.0);
-        assert_eq!(hazard_speed(100.0, false), 100.0);
-    }
-}

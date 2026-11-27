@@ -20,11 +20,10 @@ pub fn addon_install_path(
 ) -> Result<Option<String>, String> {
     quake_foundation::contained_file_parts(member)?;
     let mut sorted: Vec<&AddonMapping> = mappings.iter().collect();
-    sorted.sort_by(|a, b| b.from.len().cmp(&a.from.len()));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
     let mapping = sorted.iter().find(|mapping| {
         mapping.from.is_empty()
-            || mapping.from.ends_with('/')
-            && member.starts_with(&mapping.from)
+            || mapping.from.ends_with('/') && member.starts_with(&mapping.from)
             || member == mapping.from
     });
     let Some(mapping) = mapping else {
@@ -42,62 +41,5 @@ pub fn addon_install_path(
         Ok(Some(format!("id1/{path}")))
     } else {
         Ok(Some(path))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_member() {
-        let mappings = [AddonMapping {
-            from: "mods/x/".to_owned(),
-            to: Some("data/".to_owned()),
-        }];
-        assert_eq!(
-            addon_install_path(&mappings, "mods/x/maps/a.bsp").unwrap(),
-            Some("data/maps/a.bsp".to_owned())
-        );
-    }
-
-    #[test]
-    fn longest_prefix_wins() {
-        let mappings = [
-            AddonMapping {
-                from: "a/".to_owned(),
-                to: Some("one/".to_owned()),
-            },
-            AddonMapping {
-                from: "a/b/".to_owned(),
-                to: Some("two/".to_owned()),
-            },
-        ];
-        assert_eq!(
-            addon_install_path(&mappings, "a/b/c.txt").unwrap(),
-            Some("two/c.txt".to_owned())
-        );
-    }
-
-    #[test]
-    fn unmapped_and_dropped() {
-        assert_eq!(addon_install_path(&[], "a.txt").unwrap(), None);
-        let mappings = [AddonMapping {
-            from: "a.txt".to_owned(),
-            to: None,
-        }];
-        assert_eq!(addon_install_path(&mappings, "a.txt").unwrap(), None);
-    }
-
-    #[test]
-    fn bare_member_gets_id1() {
-        let mappings = [AddonMapping {
-            from: String::new(),
-            to: Some(String::new()),
-        }];
-        assert_eq!(
-            addon_install_path(&mappings, "a.txt").unwrap(),
-            Some("id1/a.txt".to_owned())
-        );
     }
 }

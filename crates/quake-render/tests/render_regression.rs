@@ -1,0 +1,2107 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Regression and pipeline tests for CPU software rendering and OpenGL command emission.
+
+use std::rc::Rc;
+
+use quake_contracts::identity::create_identity_owner;
+use quake_contracts::math::{Vec2, Vec4};
+use quake_render::cpu_rasterizer::SoftwareRenderer;
+use quake_render::execution::{RenderViewState, RendererBackend};
+use quake_render::gl::GlCommand;
+use quake_render::gl_renderer::{GlCapabilities, GlRenderer};
+use quake_render::resources::{
+    rgba_image, ImageLevel, MediaClock, RendererResourceOwner, SceneImageRegistry, TextureFilter,
+    TextureSampling,
+};
+use quake_render::submissions::{
+    AlphaTest, BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing, BlendFactor, CullMode,
+    DepthTest, DrawBatch, Rect, RenderState, RenderVertex, RendererImage, TextureBinding,
+};
+
+fn test_owner() -> Rc<RendererResourceOwner> {
+    Rc::new(RendererResourceOwner {
+        session: create_identity_owner("render-test").session().clone(),
+        generation: 0,
+    })
+}
+
+fn white_texture(images: &Rc<SceneImageRegistry>) -> RendererImage {
+    let img = images
+        .register(
+            "*white",
+            rgba_image(ImageLevel {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 255, 255, 255],
+            }),
+            TextureSampling {
+                filter: TextureFilter::Nearest,
+                wrap_repeat: false,
+            },
+            None,
+        )
+        .expect("register white");
+    RendererImage {
+        ordinal: img.ordinal as u32,
+    }
+}
+
+fn clip_quad_batch(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: Vec4,
+    image: RendererImage,
+    blend: (BlendFactor, BlendFactor),
+) -> DrawBatch {
+    let verts = vec![
+        RenderVertex {
+            position: Vec4 {
+                x: x0,
+                y: y0,
+                z: 0.0,
+                w: 1.0,
+            },
+            tex_coord: Vec2 { x: 0.0, y: 0.0 },
+            color,
+        },
+        RenderVertex {
+            position: Vec4 {
+                x: x1,
+                y: y0,
+                z: 0.0,
+                w: 1.0,
+            },
+            tex_coord: Vec2 { x: 1.0, y: 0.0 },
+            color,
+        },
+        RenderVertex {
+            position: Vec4 {
+                x: x1,
+                y: y1,
+                z: 0.0,
+                w: 1.0,
+            },
+            tex_coord: Vec2 { x: 1.0, y: 1.0 },
+            color,
+        },
+        RenderVertex {
+            position: Vec4 {
+                x: x0,
+                y: y1,
+                z: 0.0,
+                w: 1.0,
+            },
+            tex_coord: Vec2 { x: 0.0, y: 1.0 },
+            color,
+        },
+    ];
+    DrawBatch {
+        fog: None,
+        texture_effect: None,
+        space: BatchSpace::Clip,
+        primitive: Rc::new(BatchPrimitive::Triangles),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        texture: Rc::new(TextureBinding::BindImage {
+            image: Rc::new(image),
+        }),
+        state: RenderState {
+            blend_source: blend.0,
+            blend_destination: blend.1,
+            depth_test: DepthTest::Always,
+            depth_write: false,
+            alpha_test: AlphaTest::None,
+            cull: CullMode::None,
+            depth_range: [0.0, 1.0],
+            polygon_offset: None,
+        },
+        lighting: BatchLighting::Vertex,
+        texturing: BatchTexturing::Single { vertices: verts },
+    }
+}
+
+/// Regression test for the Phase 1 polygon-seam crack bug in `cpu_rasterizer.rs`.
+/// A fullscreen quad split into two triangles (and a 2x2 grid of quads with fractional
+/// NDC edges) must cover EVERY pixel without leaving a single 1-pixel clear-color seam.
+#[test]
+fn cpu_rasterizer_has_zero_polygon_seam_cracks() {
+    let owner = test_owner();
+    let images = SceneImageRegistry::new(owner.clone(), MediaClock::system());
+    let white = white_texture(&images);
+
+    let (w, h) = (64usize, 64usize);
+    let mut cpu = SoftwareRenderer::new(w, h, owner, 8, 8, 8).expect("cpu renderer");
+    for op in images.drain_operations().expect("drain") {
+        cpu.apply_image_resource(&op).expect("upload");
+    }
+
+    let view = RenderViewState {
+        viewport: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: w as f64,
+            height: h as f64,
+        },
+        clear_depth: Some(1.0),
+        clear_color: Some(Vec4 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+            w: 1.0,
+        }),
+        clear_stencil: false,
+        clip_plane: None,
+        view_projection: None,
+    };
+    cpu.begin_view(&view).expect("begin_view");
+
+    // 2x2 grid of quads meeting at fractional NDC seam (-0.13, +0.27) so both
+    // horizontal, vertical, and diagonal shared triangle edges are stress-tested.
+    let sx = -0.13f32;
+    let sy = 0.27f32;
+    let red = Vec4 {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+    for (x0, y0, x1, y1) in [
+        (-1.0, -1.0, sx, sy),
+        (sx, -1.0, 1.0, sy),
+        (-1.0, sy, sx, 1.0),
+        (sx, sy, 1.0, 1.0),
+    ] {
+        let batch = clip_quad_batch(
+            x0,
+            y0,
+            x1,
+            y1,
+            red,
+            white,
+            (BlendFactor::One, BlendFactor::Zero),
+        );
+        cpu.draw(&batch).expect("draw quad");
+    }
+    cpu.finish().expect("finish");
+
+    let pixels = cpu.pixels();
+    let mut seam_cracks = 0usize;
+    for chunk in pixels.as_chunks::<4>().0 {
+        if chunk[0] < 250 || chunk[2] > 5 {
+            seam_cracks += 1;
+        }
+    }
+    assert_eq!(
+        seam_cracks, 0,
+        "found {seam_cracks} uncovered seam pixels across shared polygon edges"
+    );
+}
+
+#[test]
+fn cpu_rasterizer_gamma_brightens_midtones_and_validates_bounds() {
+    let owner = test_owner();
+
+    let render_midtone = |gamma: f64| -> u8 {
+        let mut cpu = SoftwareRenderer::new(16, 16, owner.clone(), 8, 8, 8).expect("cpu");
+        let local_images = SceneImageRegistry::new(owner.clone(), MediaClock::system());
+        let local_white = white_texture(&local_images);
+        for op in local_images.drain_operations().expect("drain") {
+            cpu.apply_image_resource(&op).expect("upload");
+        }
+        cpu.set_output_gamma(gamma).expect("gamma");
+        let view = RenderViewState {
+            viewport: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            clear_depth: Some(1.0),
+            clear_color: Some(Vec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            }),
+            clear_stencil: false,
+            clip_plane: None,
+            view_projection: None,
+        };
+        cpu.begin_view(&view).expect("begin");
+        let mid = Vec4 {
+            x: 0.5,
+            y: 0.5,
+            z: 0.5,
+            w: 1.0,
+        };
+        let batch = clip_quad_batch(
+            -1.0,
+            -1.0,
+            1.0,
+            1.0,
+            mid,
+            local_white,
+            (BlendFactor::One, BlendFactor::Zero),
+        );
+        cpu.draw(&batch).expect("draw");
+        cpu.finish().expect("finish");
+        cpu.pixels()[0]
+    };
+
+    let g1 = render_midtone(1.0);
+    let g2 = render_midtone(2.0);
+    assert!(
+        g2 > g1 + 30,
+        "gamma 2.0 ({g2}) should be significantly brighter than gamma 1.0 ({g1})"
+    );
+}
+
+#[test]
+fn gl_renderer_emits_expected_command_stream() {
+    let owner = test_owner();
+    let images = SceneImageRegistry::new(owner.clone(), MediaClock::system());
+    let white = white_texture(&images);
+
+    let mut gl = GlRenderer::new(owner, 320, 200, GlCapabilities::recording()).expect("gl");
+    gl.clear_commands();
+    for op in images.drain_operations().expect("drain") {
+        gl.apply_image_resource(&op);
+    }
+    let view = RenderViewState {
+        viewport: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 200.0,
+        },
+        clear_depth: Some(1.0),
+        clear_color: Some(Vec4 {
+            x: 0.1,
+            y: 0.2,
+            z: 0.3,
+            w: 1.0,
+        }),
+        clear_stencil: true,
+        clip_plane: None,
+        view_projection: None,
+    };
+    gl.begin_view(&view);
+    let batch = clip_quad_batch(
+        -0.5,
+        -0.5,
+        0.5,
+        0.5,
+        Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        white,
+        (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha),
+    );
+    gl.draw_batch(&batch).expect("gl draw_batch");
+    gl.finish();
+    gl.present();
+
+    let cmds = gl.commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, GlCommand::TexImage2d { .. })),
+        "expected TexImage2d upload"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            GlCommand::Viewport {
+                width: 320,
+                height: 200,
+                ..
+            }
+        )),
+        "expected Viewport(320, 200)"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, GlCommand::DrawElements { count: 6, .. })),
+        "expected DrawElements(6)"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(c, GlCommand::Finish)),
+        "expected Finish"
+    );
+}
+
+struct EmptyAssetReader;
+
+impl quake_render::textures::SceneAssetReader for EmptyAssetReader {
+    fn read(&self, _path: &str) -> Result<Option<quake_render::textures::SceneAsset>, String> {
+        Ok(None)
+    }
+
+    fn list(&self, _prefix: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+fn empty_texture_loader(
+    owner: Rc<RendererResourceOwner>,
+) -> Rc<quake_render::textures::SceneTextureLoader> {
+    let images = SceneImageRegistry::new(owner, MediaClock::system());
+    let reader: Rc<std::cell::RefCell<dyn quake_render::textures::SceneAssetReader>> =
+        Rc::new(std::cell::RefCell::new(EmptyAssetReader));
+    Rc::new(quake_render::textures::SceneTextureLoader::new(
+        images, reader, None, None, None, false,
+    ))
+}
+
+/// Regression test: Q3 planar and triangle-mesh BSP surfaces must apply the
+/// `<< 2` overbright shift with hue-preserving normalization (matching
+/// `tr_bsp.c` `R_ColorShiftLightingBytes`), not just patch surfaces.
+#[test]
+fn q3_planar_and_triangle_vertex_colors_apply_overbright_shift() {
+    use quake_contracts::math::Vec3;
+    use quake_contracts::scene::{
+        IndexRange, Q3BspLightmap, Q3BspShader, Q3BspSurfaceFull, Q3BspSurfaceKind,
+        Q3BspVertexFull, Q3WorldGeometryFull,
+    };
+    use quake_render::scene_world::WorldScene;
+
+    let make_vert = |x: f32, y: f32, color: Vec4| Q3BspVertexFull {
+        position: Vec3 { x, y, z: 0.0 },
+        tex_coord: Vec2 { x: 0.0, y: 0.0 },
+        lightmap_coord: Vec2 { x: 0.0, y: 0.0 },
+        normal: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+        color,
+    };
+
+    let geom = Q3WorldGeometryFull {
+        entities: String::new(),
+        shaders: vec![Q3BspShader {
+            name: "textures/test/wall".to_string(),
+            surface_flags: 0,
+            content_flags: 0,
+        }],
+        planes: Vec::new(),
+        nodes: Vec::new(),
+        leaves: Vec::new(),
+        leaf_surfaces: Vec::new(),
+        leaf_brushes: Vec::new(),
+        models: Vec::new(),
+        brushes: Vec::new(),
+        brush_sides: Vec::new(),
+        vertices: vec![
+            // Planar surface vertices
+            make_vert(
+                0.0,
+                0.0,
+                Vec4 {
+                    x: 40.0,
+                    y: 20.0,
+                    z: 10.0,
+                    w: 255.0,
+                },
+            ),
+            make_vert(
+                64.0,
+                0.0,
+                Vec4 {
+                    x: 100.0,
+                    y: 50.0,
+                    z: 25.0,
+                    w: 200.0,
+                },
+            ),
+            make_vert(
+                0.0,
+                64.0,
+                Vec4 {
+                    x: 32.0,
+                    y: 32.0,
+                    z: 32.0,
+                    w: 255.0,
+                },
+            ),
+            // Triangles surface vertices
+            make_vert(
+                0.0,
+                0.0,
+                Vec4 {
+                    x: 50.0,
+                    y: 25.0,
+                    z: 0.0,
+                    w: 180.0,
+                },
+            ),
+            make_vert(
+                32.0,
+                0.0,
+                Vec4 {
+                    x: 50.0,
+                    y: 25.0,
+                    z: 0.0,
+                    w: 180.0,
+                },
+            ),
+            make_vert(
+                0.0,
+                32.0,
+                Vec4 {
+                    x: 50.0,
+                    y: 25.0,
+                    z: 0.0,
+                    w: 180.0,
+                },
+            ),
+        ],
+        indices: vec![0, 1, 2, 0, 1, 2],
+        fogs: Vec::new(),
+        surfaces: vec![
+            Q3BspSurfaceFull {
+                shader: 0,
+                fog: -1,
+                vertices: IndexRange { first: 0, count: 3 },
+                indices: IndexRange { first: 0, count: 3 },
+                lightmap: Q3BspLightmap {
+                    image: -3,
+                    origin: Vec3::default(),
+                    vectors: [Vec3::default(); 3],
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                kind: Q3BspSurfaceKind::Planar,
+                width: 0,
+                height: 0,
+            },
+            Q3BspSurfaceFull {
+                shader: 0,
+                fog: -1,
+                vertices: IndexRange { first: 3, count: 3 },
+                indices: IndexRange { first: 3, count: 3 },
+                lightmap: Q3BspLightmap {
+                    image: -3,
+                    origin: Vec3::default(),
+                    vectors: [Vec3::default(); 3],
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                kind: Q3BspSurfaceKind::Triangles,
+                width: 0,
+                height: 0,
+            },
+        ],
+        lightmaps: Vec::new(),
+        light_grid: Vec::new(),
+        visibility: None,
+    };
+
+    let scene = WorldScene::from_decoded_q3(&geom);
+    let planar = &scene.surfaces()[0].geometry.vertices;
+    assert_eq!(planar[0].color.x, 160.0);
+    assert_eq!(planar[0].color.y, 80.0);
+    assert_eq!(planar[0].color.z, 40.0);
+    assert_eq!(planar[0].color.w, 255.0);
+
+    // Hue-preserving normalization when shifted value exceeds 255: (400, 200, 100) * 255 / 400
+    assert_eq!(planar[1].color.x, 255.0);
+    assert_eq!(planar[1].color.y, 127.0);
+    assert_eq!(planar[1].color.z, 63.0);
+    assert_eq!(planar[1].color.w, 200.0);
+
+    let tris = &scene.surfaces()[1].geometry.vertices;
+    assert_eq!(tris[0].color.x, 200.0);
+    assert_eq!(tris[0].color.y, 100.0);
+    assert_eq!(tris[0].color.z, 0.0);
+    assert_eq!(tris[0].color.w, 180.0);
+}
+
+/// Regression test: Q3 shader runtime guards for `ExplicitKind::Defaulted`,
+/// `alphaGen portal 0`, `WaveKind::Noise` in `alphaGen wave` & `tcMod stretch`,
+/// `rgbGen lightingDiffuse` without entity lighting, and `autoSprite2` short indices.
+#[test]
+fn q3_shader_runtime_panic_guards_never_panic() {
+    use quake_render::materials::color::{evaluate_stage_color, StageColorContext};
+    use quake_render::materials::deform::{deform_geometry, Axis, DeformView, RendererNoise};
+    use quake_render::materials::evaluate::{prepare_material_batches, MaterialDrawContext};
+    use quake_render::materials::geometry::{
+        MaterialDeformState, MaterialGeometry, MaterialVertex,
+    };
+    use quake_render::materials::material::{
+        evaluate_tex_coords, AlphaGenerator, ColorGenerator, ExplicitKind, RegisteredShaderStage,
+        ShaderMap, ShaderStage, TexCoordContext, TexCoordGenerator, TexCoordModifier,
+        VertexDeformation, WaveKind, Waveform,
+    };
+    use quake_render::shader_registry::{SceneShaderBinding, SceneShaderRegistry};
+    use quake_render::vmath::{Vec2f64, Vec3f64, Vec4f64};
+
+    // 1. ExplicitKind::Defaulted (missing stage image) falls back cleanly without panicking.
+    let loader = empty_texture_loader(test_owner());
+    let mut registry = SceneShaderRegistry::new(loader);
+    registry.add_script(
+        r#"
+        textures/test/missing_stage
+        {
+            {
+                map textures/does_not_exist/missing.tga
+            }
+        }
+        textures/common/nodraw_test
+        {
+            surfaceparm nodraw
+        }
+        "#,
+    );
+    let reg = registry
+        .register(
+            "textures/test/missing_stage",
+            &SceneShaderBinding::Unlit {
+                lightmap_index: -1,
+                mipmap: true,
+            },
+        )
+        .expect("register missing stage shader");
+    let compiled = registry
+        .compiled_material(reg.registration.id)
+        .expect("compiled fallback");
+    assert_eq!(compiled.registered.kind, ExplicitKind::Defaulted);
+    assert!(
+        compiled
+            .registered
+            .stages
+            .iter()
+            .all(|s| !matches!(s, RegisteredShaderStage::Missing)),
+        "defaulted shader must never pass Missing/Unbound stages into finish_shader"
+    );
+
+    let noise = RendererNoise::new();
+    let unit_vert = MaterialVertex {
+        position: Vec3f64 {
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+        },
+        normal: Vec3f64 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+        tex_coord: Vec2f64 { x: 0.5, y: 0.5 },
+        lightmap_coord: Vec2f64 { x: 0.5, y: 0.5 },
+        color: Vec4f64 {
+            x: 255.0,
+            y: 255.0,
+            z: 255.0,
+            w: 255.0,
+        },
+    };
+    let tri_geom = MaterialGeometry {
+        vertices: vec![unit_vert.clone(), unit_vert.clone(), unit_vert.clone()],
+        indices: vec![0, 1, 2],
+    };
+    let project = |p: Vec3f64| Vec4f64 {
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        w: 1.0,
+    };
+    let draw_ctx = MaterialDrawContext {
+        time: 1.25,
+        time_offset: 0.0,
+        refdef_time: 1250.0,
+        shader_tex_coord: Vec2f64::default(),
+        deform_view: DeformView {
+            axis: Axis {
+                forward: Vec3f64 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                left: Vec3f64 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                up: Vec3f64 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
+            },
+            mirror: false,
+            entity_axis: None,
+            non_normalized_axis: None,
+        },
+        projection_shadow: None,
+        render_text: Vec::new(),
+        noise: &noise,
+        identity_light: 1.0,
+        entity_rgba: Vec4f64 {
+            x: 255.0,
+            y: 255.0,
+            z: 255.0,
+            w: 255.0,
+        },
+        lighting: None,
+        view_origin: Vec3f64::default(),
+        local_view_origin: Vec3f64::default(),
+        dynamic_lights: None,
+        dynamic_light_batches: None,
+        model_lighting: None,
+        lightmap_lighting: None,
+        depth_range: [0.0, 1.0],
+        polygon_offset: None,
+        q1_fog: None,
+        fog: None,
+        project: &project,
+    };
+    let batches = prepare_material_batches(&compiled, &tri_geom, &draw_ctx);
+    assert!(
+        !batches.is_empty(),
+        "defaulted fallback should emit a draw batch"
+    );
+
+    let nodraw_reg = registry
+        .register(
+            "textures/common/nodraw_test",
+            &SceneShaderBinding::Unlit {
+                lightmap_index: -1,
+                mipmap: true,
+            },
+        )
+        .expect("register nodraw");
+    let nodraw_compiled = registry
+        .compiled_material(nodraw_reg.registration.id)
+        .expect("compiled nodraw");
+    let nodraw_batches = prepare_material_batches(&nodraw_compiled, &tri_geom, &draw_ctx);
+    assert!(nodraw_batches.is_empty());
+
+    // 2. alphaGen portal with range <= 0.0 returns alpha = 1.0 cleanly.
+    let base_stage = ShaderStage {
+        map: ShaderMap::WhiteImage,
+        blend: (BlendFactor::One, BlendFactor::Zero),
+        depth_func: DepthTest::LessEqual,
+        depth_write: true,
+        alpha_func: AlphaTest::None,
+        rgb_gen: ColorGenerator::Identity,
+        alpha_gen: AlphaGenerator::Portal { range: 0.0 },
+        tc_gen: TexCoordGenerator::Texture,
+        tc_mods: Vec::new(),
+        detail: false,
+    };
+    let color_ctx = StageColorContext {
+        time: 1.5,
+        identity_light: 1.0,
+        entity_rgba: Vec4f64 {
+            x: 255.0,
+            y: 255.0,
+            z: 255.0,
+            w: 255.0,
+        },
+        lighting: None,
+        view_origin: Vec3f64::default(),
+        local_view_origin: Vec3f64::default(),
+        noise: &noise,
+        previous_color: Vec4f64 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+    };
+    let portal_col =
+        evaluate_stage_color(&base_stage, &unit_vert, &color_ctx, false, None).expect("portal(0)");
+    assert_eq!(portal_col.w, 1.0);
+
+    // 3. WaveKind::Noise in alphaGen wave & tcMod stretch never panics.
+    let noise_wave = Waveform {
+        kind: WaveKind::Noise,
+        base: 0.5,
+        amplitude: 0.25,
+        phase: 0.1,
+        frequency: 2.0,
+    };
+    let noise_alpha_stage = ShaderStage {
+        alpha_gen: AlphaGenerator::Wave { wave: noise_wave },
+        ..base_stage.clone()
+    };
+    let noise_alpha = evaluate_stage_color(&noise_alpha_stage, &unit_vert, &color_ctx, false, None)
+        .expect("alphaGen wave noise");
+    assert!(noise_alpha.w.is_finite() && (0.0..=1.0).contains(&noise_alpha.w));
+
+    let noise_stretch_stage = ShaderStage {
+        tc_mods: vec![TexCoordModifier::Stretch { wave: noise_wave }],
+        ..base_stage.clone()
+    };
+    let uv = evaluate_tex_coords(
+        &noise_stretch_stage,
+        Vec2f64 { x: 0.25, y: 0.75 },
+        unit_vert.position,
+        unit_vert.normal,
+        1.5,
+        &TexCoordContext::default(),
+    )
+    .expect("tcMod stretch noise");
+    assert!(uv.x.is_finite() && uv.y.is_finite());
+
+    // 4. rgbGen lightingDiffuse with lighting: None falls back cleanly to identity white.
+    let diffuse_stage = ShaderStage {
+        rgb_gen: ColorGenerator::LightingDiffuse,
+        alpha_gen: AlphaGenerator::Identity,
+        ..base_stage
+    };
+    let diffuse_col = evaluate_stage_color(&diffuse_stage, &unit_vert, &color_ctx, false, None)
+        .expect("lightingDiffuse(None)");
+    assert_eq!(diffuse_col.x, 1.0);
+    assert_eq!(diffuse_col.y, 1.0);
+    assert_eq!(diffuse_col.z, 1.0);
+    assert_eq!(diffuse_col.w, 1.0);
+
+    // 5. autoSprite2 bounds-checks short mesh.indices without panicking.
+    let quad_short_indices = MaterialGeometry {
+        vertices: vec![
+            unit_vert.clone(),
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 20.0,
+                    y: 20.0,
+                    z: 30.0,
+                },
+                ..unit_vert.clone()
+            },
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 20.0,
+                    y: 40.0,
+                    z: 30.0,
+                },
+                ..unit_vert.clone()
+            },
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 10.0,
+                    y: 40.0,
+                    z: 30.0,
+                },
+                ..unit_vert
+            },
+        ],
+        indices: vec![0, 1, 2],
+    };
+    let mut deform_state = MaterialDeformState::new(quad_short_indices, 1.0, Vec::new(), None);
+    let deformed = deform_geometry(
+        &mut deform_state,
+        &[VertexDeformation::AutoSprite2],
+        &draw_ctx.deform_view,
+        1.0,
+        &noise,
+        None,
+    )
+    .expect("autoSprite2 short indices");
+    assert_eq!(deformed.vertices.len(), 4);
+}
+
+/// Regression test: Q1 BSPX `DECOUPLED_LM` combined with RGB8 (`.lit` / `RGBLIGHTING`)
+/// must multiply the sample offset by 3 to obtain the byte offset into the RGB lightmap lump.
+#[test]
+fn q1_decoupled_lightmap_rgb8_multiplies_offset_by_three() {
+    use quake_contracts::math::{Bounds, Plane, Vec3};
+    use quake_contracts::scene::{
+        BspEdge, BspFace, BspLighting, BspPlane, DecodedWorld, DecoupledLightmap, IndexRange,
+        Q1MipTexture, Q1TextureInfoFull, Q1WorldFormat, Q1WorldGeometryFull, Q1WorldModelFull,
+        TextureProjection,
+    };
+    use quake_render::materials::lighting::build_q1_lightmap;
+    use quake_render::scene_world::{WorldScene, WorldSurfaceKind};
+    use quake_render::shader_registry::SceneShaderRegistry;
+
+    // Sample offset 4 -> byte offset 12 (for RGB8). Put distinct sentinel colors at
+    // byte offset 4 (blue) vs byte offset 12 (bright red) so any unmultiplied offset bug fails immediately!
+    let mut samples = vec![0u8; 32];
+    // Wrong (unmultiplied) offset 4: blue (0, 0, 120)
+    samples[4] = 0;
+    samples[5] = 0;
+    samples[6] = 120;
+    // Correct (4 * 3 = 12) byte offset: bright red (120, 10, 0)
+    samples[12] = 120;
+    samples[13] = 10;
+    samples[14] = 0;
+
+    let geom = Q1WorldGeometryFull {
+        format: Q1WorldFormat::Bsp29,
+        entities: String::new(),
+        planes: vec![BspPlane {
+            plane: Plane {
+                normal: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
+                distance: 0.0,
+            },
+            plane_type: 2,
+            signbits: 0,
+        }],
+        textures: vec![Some(Q1MipTexture::External {
+            name: "wall".to_string(),
+            width: 16,
+            height: 16,
+        })],
+        vertices: vec![
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 16.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 16.0,
+                y: 16.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 0.0,
+                y: 16.0,
+                z: 0.0,
+            },
+        ],
+        visibility: Vec::new(),
+        nodes: Vec::new(),
+        texture_info: vec![Q1TextureInfoFull {
+            projection: TextureProjection {
+                s: Vec4 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                t: Vec4 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+            },
+            texture: 0,
+            flags: 0,
+        }],
+        faces: vec![BspFace {
+            plane: 0,
+            back: false,
+            edges: IndexRange { first: 0, count: 4 },
+            texture_info: 0,
+            styles: vec![0, 255, 255, 255],
+            lighting_offset: Some(0),
+        }],
+        lighting: BspLighting::Rgb8 {
+            samples,
+            source: "lit".to_string(),
+        },
+        decoupled_lightmaps: Some(vec![DecoupledLightmap {
+            width: 1,
+            height: 1,
+            lighting_offset: Some(4),
+            axes: [
+                Vec3 {
+                    x: 1.0 / 16.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: 0.0,
+                    y: 1.0 / 16.0,
+                    z: 0.0,
+                },
+            ],
+            offset: Vec2 { x: 0.0, y: 0.0 },
+        }]),
+        brush_list: None,
+        extensions: Vec::new(),
+        clipnodes: Vec::new(),
+        leaves: Vec::new(),
+        leaf_faces: Vec::new(),
+        edges: vec![
+            BspEdge { vertices: [0, 1] },
+            BspEdge { vertices: [1, 2] },
+            BspEdge { vertices: [2, 3] },
+            BspEdge { vertices: [3, 0] },
+        ],
+        surface_edges: vec![0, 1, 2, 3],
+        models: vec![Q1WorldModelFull {
+            bounds: Bounds {
+                min: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                max: Vec3 {
+                    x: 16.0,
+                    y: 16.0,
+                    z: 0.0,
+                },
+            },
+            origin: Vec3::default(),
+            headnodes: vec![0; 4],
+            visible_leaves: 0,
+            faces: IndexRange { first: 0, count: 1 },
+        }],
+    };
+
+    let loader = empty_texture_loader(test_owner());
+    let mut shaders = SceneShaderRegistry::new(loader.clone());
+    let decoded = DecodedWorld::Q1(geom);
+    let mut scene = WorldScene::from_decoded(&decoded);
+    scene
+        .bind_world_textures(&decoded, &loader, &mut shaders)
+        .expect("bind Q1 textures");
+
+    let WorldSurfaceKind::Legacy {
+        lightmap: Some(def),
+        ..
+    } = &scene.surfaces()[0].kind
+    else {
+        panic!("expected Q1 legacy lightmap def");
+    };
+    assert_eq!(
+        def.face.offset, 12,
+        "DECOUPLED_LM sample offset 4 must become byte offset 12 for RGB8 lighting"
+    );
+    let built = build_q1_lightmap(&def.face, &[256.0], None, false, &[]);
+    // RGB (120, 10, 0) * 256 >> 7 = (240, 20, 0)
+    assert_eq!(built.image.pixels[0], 240);
+    assert_eq!(built.image.pixels[1], 20);
+    assert_eq!(built.image.pixels[2], 0);
+}
+
+/// Regression test: Q3 256×32 fog lookup texture (`R_CreateFogImage`), BSP `LUMP_FOGS`
+/// volume preparation, and volumetric `TR_FogPass` emission on `WorldScene`.
+#[test]
+fn q3_fog_texture_and_volume_pass_generation() {
+    use quake_contracts::math::{Axis, Plane, Vec3};
+    use quake_contracts::scene::{
+        BspPlane, DecodedWorld, IndexRange, Q3BspBrushFull, Q3BspBrushSideFull, Q3BspFog,
+        Q3BspLightmap, Q3BspShader, Q3BspSurfaceFull, Q3BspSurfaceKind, Q3BspVertexFull,
+        Q3WorldGeometryFull,
+    };
+    use quake_render::materials::fog::create_fog_texture;
+    use quake_render::scene_world::{WorldScene, WorldViewInput};
+    use quake_render::shader_registry::SceneShaderRegistry;
+    use quake_render::submissions::RenderOperation;
+    use quake_render::view::{perspective_projection, ClipKind, SceneCamera};
+    use quake_render::vmath::Vec3f64;
+
+    // 1. Validate 256x32 Q3 fog image generation.
+    let fog_img = create_fog_texture(None);
+    assert_eq!(fog_img.width, 256);
+    assert_eq!(fog_img.height, 32);
+    assert_eq!(fog_img.pixels.len(), 256 * 32 * 4);
+    // Row 31 (fully inside fog): RGB is pure white, alpha increases from 0 at s=0 to 255 at s=255.
+    let row = 31 * 256;
+    assert_eq!(&fog_img.pixels[row * 4..row * 4 + 3], &[255, 255, 255]);
+    let alpha_near = fog_img.pixels[row * 4 + 3];
+    let alpha_mid = fog_img.pixels[(row + 16) * 4 + 3];
+    let alpha_far = fog_img.pixels[(row + 255) * 4 + 3];
+    assert_eq!(alpha_near, 0);
+    assert!(alpha_mid > 0 && alpha_mid < 255, "mid alpha={alpha_mid}");
+    assert_eq!(alpha_far, 255);
+
+    // 2. Build a minimal Q3 world with one fog pit volume and one planar surface inside it.
+    let axial_plane = |nx: f32, ny: f32, nz: f32, dist: f32| BspPlane {
+        plane: Plane {
+            normal: Vec3 {
+                x: nx,
+                y: ny,
+                z: nz,
+            },
+            distance: dist,
+        },
+        plane_type: 0,
+        signbits: 0,
+    };
+    let planes = vec![
+        axial_plane(-1.0, 0.0, 0.0, 128.0), // -X -> min.x = -128
+        axial_plane(1.0, 0.0, 0.0, 128.0),  // +X -> max.x = +128
+        axial_plane(0.0, -1.0, 0.0, 128.0), // -Y -> min.y = -128
+        axial_plane(0.0, 1.0, 0.0, 128.0),  // +Y -> max.y = +128
+        axial_plane(0.0, 0.0, -1.0, 64.0),  // -Z -> min.z = -64
+        axial_plane(0.0, 0.0, 1.0, 64.0),   // +Z -> max.z = +64 (visible top side)
+    ];
+    let brush_sides: Vec<Q3BspBrushSideFull> = (0..6)
+        .map(|i| Q3BspBrushSideFull {
+            plane: i,
+            shader: 0,
+        })
+        .collect();
+    let vert = |x: f32, y: f32, z: f32| Q3BspVertexFull {
+        position: Vec3 { x, y, z },
+        tex_coord: Vec2 { x: 0.0, y: 0.0 },
+        lightmap_coord: Vec2 { x: 0.0, y: 0.0 },
+        normal: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+        color: Vec4 {
+            x: 255.0,
+            y: 255.0,
+            z: 255.0,
+            w: 255.0,
+        },
+    };
+    let geom = Q3WorldGeometryFull {
+        entities: String::new(),
+        shaders: vec![
+            Q3BspShader {
+                name: "textures/sfx/testfog".to_string(),
+                surface_flags: 0,
+                content_flags: 0,
+            },
+            Q3BspShader {
+                name: "textures/test/pit_floor".to_string(),
+                surface_flags: 0,
+                content_flags: 0,
+            },
+        ],
+        planes,
+        nodes: Vec::new(),
+        leaves: Vec::new(),
+        leaf_surfaces: Vec::new(),
+        leaf_brushes: Vec::new(),
+        models: Vec::new(),
+        brushes: vec![Q3BspBrushFull {
+            sides: IndexRange { first: 0, count: 6 },
+            shader: 0,
+        }],
+        brush_sides,
+        vertices: vec![
+            vert(64.0, -64.0, -32.0),
+            vert(64.0, 64.0, -32.0),
+            vert(120.0, 0.0, -32.0),
+        ],
+        indices: vec![0, 1, 2],
+        fogs: vec![Q3BspFog {
+            shader: "textures/sfx/testfog".to_string(),
+            brush: 0,
+            visible_side: 5,
+        }],
+        surfaces: vec![Q3BspSurfaceFull {
+            shader: 1,
+            fog: 0,
+            vertices: IndexRange { first: 0, count: 3 },
+            indices: IndexRange { first: 0, count: 3 },
+            lightmap: Q3BspLightmap {
+                image: -3,
+                origin: Vec3::default(),
+                vectors: [Vec3::default(); 3],
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            kind: Q3BspSurfaceKind::Planar,
+            width: 0,
+            height: 0,
+        }],
+        lightmaps: Vec::new(),
+        light_grid: Vec::new(),
+        visibility: None,
+    };
+
+    let loader = empty_texture_loader(test_owner());
+    let mut shaders = SceneShaderRegistry::new(loader.clone());
+    shaders.add_script(
+        r#"
+        textures/sfx/testfog
+        {
+            surfaceparm fog
+            fogparms ( 0.8 0.2 0.1 ) 256
+        }
+        textures/test/pit_floor
+        {
+            {
+                map $whiteimage
+            }
+        }
+        "#,
+    );
+    let decoded = DecodedWorld::Q3(geom);
+    let mut scene = WorldScene::from_decoded(&decoded);
+    scene
+        .bind_world_textures(&decoded, &loader, &mut shaders)
+        .expect("bind Q3 fog world");
+
+    assert_ne!(scene.fog_image().ordinal, 0);
+    assert_eq!(scene.fog_volumes().len(), 1);
+    let vol = scene.fog_volumes()[0].expect("prepared fog volume");
+    assert_eq!(
+        vol.bounds_min,
+        Vec3f64 {
+            x: -128.0,
+            y: -128.0,
+            z: -64.0
+        }
+    );
+    assert_eq!(
+        vol.bounds_max,
+        Vec3f64 {
+            x: 128.0,
+            y: 128.0,
+            z: 64.0
+        }
+    );
+    assert!(vol.surface.is_some());
+    assert_eq!(scene.model_fog_entries().len(), 1);
+
+    let camera = SceneCamera {
+        origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 120.0,
+        },
+        axis: Axis {
+            forward: Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            left: Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            up: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+        },
+        projection: perspective_projection(90.0, 74.0, 4096.0, Some(4.0)).expect("projection"),
+        clip: ClipKind::None,
+    };
+    let mut view_input = WorldViewInput::new(camera, vec![0]);
+    view_input.surface_masks.insert(0, 0);
+    let prepared = scene.prepare_view(&view_input, None).expect("prepare view");
+    let fog_ordinal = scene.fog_image().ordinal;
+    let has_fog_pass = prepared.operations.iter().any(|op| {
+        matches!(
+            op,
+            RenderOperation::Draw { batches }
+                if batches.iter().any(|b| matches!(
+                    b.texture.as_ref(),
+                    TextureBinding::BindImage { image } if image.ordinal == fog_ordinal
+                ))
+        )
+    });
+    assert!(
+        has_fog_pass,
+        "Q3 surface inside a fog volume must emit a volumetric TR_FogPass bound to *fog"
+    );
+}
+
+/// Regression test: Q2 worldspawn `"skyrotate"` and `"skyaxis"` are parsed into `WorldScene`.
+#[test]
+fn q2_worldspawn_parses_skyrotate_and_skyaxis() {
+    use quake_contracts::scene::{BspLighting, Q2WorldFormat, Q2WorldGeometryFull};
+    use quake_render::scene_world::WorldScene;
+    use quake_render::vmath::Vec3f64;
+
+    let geom = Q2WorldGeometryFull {
+        format: Q2WorldFormat::Ibsp38,
+        entities: r#"{
+"classname" "worldspawn"
+"sky" "unit1_"
+"skyrotate" "12.5"
+"skyaxis" "0.0 1.0 0.5"
+}"#
+        .to_string(),
+        planes: Vec::new(),
+        vertices: Vec::new(),
+        visibility: None,
+        nodes: Vec::new(),
+        texture_info: Vec::new(),
+        faces: Vec::new(),
+        lighting: BspLighting::Luminance8 {
+            samples: Vec::new(),
+        },
+        lightgrid: None,
+        decoupled_lightmaps: None,
+        extensions: Vec::new(),
+        leaves: Vec::new(),
+        leaf_faces: Vec::new(),
+        leaf_brushes: Vec::new(),
+        edges: Vec::new(),
+        surface_edges: Vec::new(),
+        models: Vec::new(),
+        brushes: Vec::new(),
+        brush_sides: Vec::new(),
+        areas: Vec::new(),
+        area_portals: Vec::new(),
+    };
+    let scene = WorldScene::from_decoded_q2(&geom);
+    assert_eq!(scene.q2_sky_rotation(), 12.5);
+    assert_eq!(
+        scene.q2_sky_axis(),
+        Vec3f64 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.5
+        }
+    );
+}
+
+/// Regression test: Q1 `*water` and Q2 `SURF_WARP` polygons larger than 64u are
+/// subdivided along 64-unit axial boundaries (`GL_SubdivideSurface`), while
+/// ordinary wall faces stay unsubdivided.
+#[test]
+fn q1_and_q2_water_surfaces_subdivide_at_64u() {
+    use quake_contracts::math::{Plane, Vec3};
+    use quake_contracts::scene::{
+        BspEdge, BspFace, BspLighting, BspPlane, IndexRange, Q1MipTexture, Q1TextureInfoFull,
+        Q1WorldFormat, Q1WorldGeometryFull, Q2TextureInfoFull, Q2WorldFormat, Q2WorldGeometryFull,
+        TextureProjection,
+    };
+    use quake_render::scene_world::WorldScene;
+
+    let verts = vec![
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 256.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 256.0,
+            y: 256.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 0.0,
+            y: 256.0,
+            z: 0.0,
+        },
+    ];
+    let edges = vec![
+        BspEdge { vertices: [0, 0] },
+        BspEdge { vertices: [0, 1] },
+        BspEdge { vertices: [1, 2] },
+        BspEdge { vertices: [2, 3] },
+        BspEdge { vertices: [3, 0] },
+    ];
+    let surf_edges = vec![1, 2, 3, 4];
+    let plane = BspPlane {
+        plane: Plane {
+            normal: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            distance: 0.0,
+        },
+        plane_type: 2,
+        signbits: 0,
+    };
+    let proj = TextureProjection {
+        s: Vec4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        t: Vec4 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+    };
+
+    // Q1: face 0 = *water1 (should subdivide), face 1 = brick (stays 4 verts).
+    let q1 = Q1WorldGeometryFull {
+        format: Q1WorldFormat::Bsp29,
+        entities: String::new(),
+        planes: vec![plane],
+        textures: vec![
+            Some(Q1MipTexture::External {
+                name: "*water1".to_string(),
+                width: 64,
+                height: 64,
+            }),
+            Some(Q1MipTexture::External {
+                name: "brick01".to_string(),
+                width: 64,
+                height: 64,
+            }),
+        ],
+        vertices: verts.clone(),
+        visibility: Vec::new(),
+        nodes: Vec::new(),
+        texture_info: vec![
+            Q1TextureInfoFull {
+                projection: proj,
+                texture: 0,
+                flags: 0,
+            },
+            Q1TextureInfoFull {
+                projection: proj,
+                texture: 1,
+                flags: 0,
+            },
+        ],
+        faces: vec![
+            BspFace {
+                plane: 0,
+                back: false,
+                edges: IndexRange { first: 0, count: 4 },
+                texture_info: 0,
+                styles: vec![255; 4],
+                lighting_offset: None,
+            },
+            BspFace {
+                plane: 0,
+                back: false,
+                edges: IndexRange { first: 0, count: 4 },
+                texture_info: 1,
+                styles: vec![0, 255, 255, 255],
+                lighting_offset: None,
+            },
+        ],
+        lighting: BspLighting::Luminance8 {
+            samples: Vec::new(),
+        },
+        decoupled_lightmaps: None,
+        extensions: Vec::new(),
+        clipnodes: Vec::new(),
+        leaves: Vec::new(),
+        leaf_faces: Vec::new(),
+        brush_list: None,
+        edges: edges.clone(),
+        surface_edges: surf_edges.clone(),
+        models: Vec::new(),
+    };
+    let q1_scene = WorldScene::from_decoded_q1(&q1);
+    assert!(
+        q1_scene.surfaces()[0].geometry.vertices.len() >= 16,
+        "256x256 Q1 *water face should subdivide at 64u intervals, got {} verts",
+        q1_scene.surfaces()[0].geometry.vertices.len()
+    );
+    assert_eq!(
+        q1_scene.surfaces()[1].geometry.vertices.len(),
+        4,
+        "ordinary Q1 wall face must remain unsubdivided (4 verts)"
+    );
+
+    // Q2: face 0 = SURF_WARP (flags=8), face 1 = ordinary wall (flags=0).
+    let q2 = Q2WorldGeometryFull {
+        format: Q2WorldFormat::Ibsp38,
+        entities: String::new(),
+        planes: vec![plane],
+        vertices: verts,
+        visibility: None,
+        nodes: Vec::new(),
+        texture_info: vec![
+            Q2TextureInfoFull {
+                projection: proj,
+                flags: 8,
+                value: 0,
+                name: "e1u1/water1".to_string(),
+                next: None,
+                material: String::new(),
+            },
+            Q2TextureInfoFull {
+                projection: proj,
+                flags: 0,
+                value: 0,
+                name: "e1u1/wall1".to_string(),
+                next: None,
+                material: String::new(),
+            },
+        ],
+        faces: vec![
+            BspFace {
+                plane: 0,
+                back: false,
+                edges: IndexRange { first: 0, count: 4 },
+                texture_info: 0,
+                styles: vec![255; 4],
+                lighting_offset: None,
+            },
+            BspFace {
+                plane: 0,
+                back: false,
+                edges: IndexRange { first: 0, count: 4 },
+                texture_info: 1,
+                styles: vec![0, 255, 255, 255],
+                lighting_offset: None,
+            },
+        ],
+        lighting: BspLighting::Luminance8 {
+            samples: Vec::new(),
+        },
+        lightgrid: None,
+        decoupled_lightmaps: None,
+        extensions: Vec::new(),
+        leaves: Vec::new(),
+        leaf_faces: Vec::new(),
+        leaf_brushes: Vec::new(),
+        edges,
+        surface_edges: surf_edges,
+        models: Vec::new(),
+        brushes: Vec::new(),
+        brush_sides: Vec::new(),
+        areas: Vec::new(),
+        area_portals: Vec::new(),
+    };
+    let q2_scene = WorldScene::from_decoded_q2(&q2);
+    assert!(
+        q2_scene.surfaces()[0].geometry.vertices.len() >= 16,
+        "256x256 Q2 SURF_WARP face should subdivide at 64u intervals, got {} verts",
+        q2_scene.surfaces()[0].geometry.vertices.len()
+    );
+    assert_eq!(
+        q2_scene.surfaces()[1].geometry.vertices.len(),
+        4,
+        "ordinary Q2 wall face must remain unsubdivided (4 verts)"
+    );
+}
+
+/// Regression test: Q3 `stitch_patch_lods` inserts matching subdivisions along
+/// shared edges between adjacent Bezier patches in the same LOD group.
+#[test]
+fn q3_stitch_patch_lods_eliminates_t_junctions() {
+    use quake_contracts::math::Vec3;
+    use quake_render::patch_lod::{
+        create_patch_grid, stitch_patch_lods, tessellate_patch, BspVertex,
+    };
+
+    let v = |x: f32, y: f32, z: f32| BspVertex {
+        position: Vec3 { x, y, z },
+        tex_coord: Vec2 {
+            x: x / 128.0,
+            y: y / 128.0,
+        },
+        lightmap_coord: Vec2 { x: 0.0, y: 0.0 },
+        normal: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+        color: Vec4 {
+            x: 255.0,
+            y: 255.0,
+            z: 255.0,
+            w: 255.0,
+        },
+    };
+
+    // Patch A: gently curved along X (y = 0..64) so it subdivides one level
+    // finer than the adjacent flat Patch B along the shared edge y = 64
+    // (a classic 2:1 Q3 Bezier T-junction crack).
+    let patch_a_pts = vec![
+        v(0.0, 0.0, 0.0),
+        v(64.0, 0.0, 6.0),
+        v(128.0, 0.0, 0.0),
+        v(0.0, 32.0, 0.0),
+        v(64.0, 32.0, 3.0),
+        v(128.0, 32.0, 0.0),
+        v(0.0, 64.0, 0.0),
+        v(64.0, 64.0, 0.0),
+        v(128.0, 64.0, 0.0),
+    ];
+    // Patch B: flat patch sharing edge y = 64 (x = 0..128, z = 0) with Patch A.
+    let patch_b_pts = vec![
+        v(0.0, 64.0, 0.0),
+        v(64.0, 64.0, 0.0),
+        v(128.0, 64.0, 0.0),
+        v(0.0, 96.0, 0.0),
+        v(64.0, 96.0, 0.0),
+        v(128.0, 96.0, 0.0),
+        v(0.0, 128.0, 0.0),
+        v(64.0, 128.0, 0.0),
+        v(128.0, 128.0, 0.0),
+    ];
+    let mesh_a = tessellate_patch(&patch_a_pts, 3, 3, 4.0).expect("patch A");
+    let mesh_b = tessellate_patch(&patch_b_pts, 3, 3, 4.0).expect("patch B");
+    assert_eq!(mesh_a.width, 3);
+    assert_eq!(mesh_b.width, 2);
+
+    let group_min = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let group_max = Vec3 {
+        x: 128.0,
+        y: 128.0,
+        z: 48.0,
+    };
+    let stitched = stitch_patch_lods(vec![
+        create_patch_grid(mesh_a, group_min, group_max),
+        create_patch_grid(mesh_b, group_min, group_max),
+    ]);
+    let seam_verts = |mesh: &quake_render::patch_lod::PatchMesh| -> Vec<i32> {
+        let mut xs: Vec<i32> = mesh
+            .vertices
+            .iter()
+            .filter(|pt| (pt.position.y - 64.0).abs() <= 0.1)
+            .map(|pt| (pt.position.x * 10.0).round() as i32)
+            .collect();
+        xs.sort();
+        xs.dedup();
+        xs
+    };
+    let seam_a = seam_verts(&stitched[0].mesh);
+    let seam_b = seam_verts(&stitched[1].mesh);
+    assert_eq!(
+        seam_a, seam_b,
+        "stitched adjacent Q3 patches must have identical vertices along shared edge"
+    );
+}
+
+/// Regression test: visible Q2 skybox faces are accumulated once per frame and
+/// emitted as ONE batched skybox group instead of per-face skybox draws.
+#[test]
+fn q2_skybox_batches_multiple_faces_into_single_pass() {
+    use quake_contracts::math::{Axis, Plane, Vec3};
+    use quake_render::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use quake_render::materials::legacy::{create_q2_material, LegacyMaterial, SurfaceLighting};
+    use quake_render::q2_sky::Q2SkyView;
+    use quake_render::scene_world::{WorldScene, WorldSurface, WorldViewInput};
+    use quake_render::submissions::{SceneGroupOrder, SceneOperation, SequencePhase};
+    use quake_render::view::{perspective_projection, ClipKind, SceneCamera};
+    use quake_render::vmath::{Vec2f64, Vec3f64, Vec4f64};
+
+    let make_sky_quad = |idx: usize, y0: f64, y1: f64| -> WorldSurface {
+        let n = Vec3f64 {
+            x: -1.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let white = Vec4f64 {
+            x: 255.0,
+            y: 255.0,
+            z: 255.0,
+            w: 255.0,
+        };
+        let geom = MaterialGeometry {
+            vertices: vec![
+                MaterialVertex {
+                    position: Vec3f64 {
+                        x: 256.0,
+                        y: y0,
+                        z: -64.0,
+                    },
+                    normal: n,
+                    tex_coord: Vec2f64::default(),
+                    lightmap_coord: Vec2f64::default(),
+                    color: white,
+                },
+                MaterialVertex {
+                    position: Vec3f64 {
+                        x: 256.0,
+                        y: y1,
+                        z: -64.0,
+                    },
+                    normal: n,
+                    tex_coord: Vec2f64::default(),
+                    lightmap_coord: Vec2f64::default(),
+                    color: white,
+                },
+                MaterialVertex {
+                    position: Vec3f64 {
+                        x: 256.0,
+                        y: y1,
+                        z: 64.0,
+                    },
+                    normal: n,
+                    tex_coord: Vec2f64::default(),
+                    lightmap_coord: Vec2f64::default(),
+                    color: white,
+                },
+                MaterialVertex {
+                    position: Vec3f64 {
+                        x: 256.0,
+                        y: y0,
+                        z: 64.0,
+                    },
+                    normal: n,
+                    tex_coord: Vec2f64::default(),
+                    lightmap_coord: Vec2f64::default(),
+                    color: white,
+                },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let mat = LegacyMaterial::Q2(create_q2_material(
+            "sky1",
+            vec![RendererImage { ordinal: 1 }],
+            SurfaceLighting::Unlit,
+            4.0, // SURF_SKY
+            "",
+        ));
+        WorldSurface::legacy(
+            idx,
+            "sky1".to_string(),
+            Some(Plane {
+                normal: Vec3 {
+                    x: -1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                distance: -256.0,
+            }),
+            geom,
+            mat,
+            None,
+            None,
+        )
+    };
+
+    let sky_images: Vec<RendererImage> =
+        (10..16).map(|ordinal| RendererImage { ordinal }).collect();
+    let scene = WorldScene::new(vec![
+        make_sky_quad(0, -128.0, -64.0),
+        make_sky_quad(1, -64.0, 0.0),
+        make_sky_quad(2, 0.0, 64.0),
+        make_sky_quad(3, 64.0, 128.0),
+    ])
+    .with_q2_sky_images(sky_images.clone());
+
+    let camera = SceneCamera {
+        origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        axis: Axis {
+            forward: Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            left: Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            up: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+        },
+        projection: perspective_projection(90.0, 74.0, 4096.0, Some(4.0)).expect("proj"),
+        clip: ClipKind::None,
+    };
+    let mut input = WorldViewInput::new(camera, vec![0, 1, 2, 3]);
+    input.q2_sky = Some(Q2SkyView {
+        images: sky_images,
+        rotation: 0.0,
+        auto_rotate: false,
+        axis: Vec3f64 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+    });
+    let ops = scene
+        .prepare_world_operations(&input, None)
+        .expect("prepare_world_operations");
+    let sky_groups = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                SceneOperation::Group(g)
+                    if matches!(
+                        g.order,
+                        SceneGroupOrder::Sequence {
+                            phase: SequencePhase::Sky
+                        }
+                    )
+            )
+        })
+        .count();
+    assert_eq!(
+        sky_groups, 1,
+        "4 visible Q2 sky faces must batch into 1 Sky group, got {sky_groups}"
+    );
+}
+
+/// Regression test: Q1 fullbright overlay uses additive blending `(One, One)`
+/// and `AlphaTest::None` so bilinear filtering never creates dark halos.
+#[test]
+fn q1_fullbright_overlay_uses_additive_blend() {
+    use quake_render::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use quake_render::materials::legacy::{
+        create_q1_material, prepare_legacy_material_batches, LegacyMaterial,
+        LegacyMaterialDrawContext, SurfaceLighting,
+    };
+    use quake_render::materials::lighting::BuiltLightmapEncoding;
+    use quake_render::vmath::{Vec2f64, Vec3f64, Vec4f64};
+
+    let mat = LegacyMaterial::Q1(create_q1_material(
+        "tech01",
+        RendererImage { ordinal: 1 },
+        SurfaceLighting::Unlit,
+        None,
+        Vec::new(),
+        Vec::new(),
+    ));
+    let geom = MaterialGeometry {
+        vertices: vec![
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                normal: Vec3f64 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
+                tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
+                lightmap_coord: Vec2f64::default(),
+                color: Vec4f64 {
+                    x: 255.0,
+                    y: 255.0,
+                    z: 255.0,
+                    w: 255.0,
+                },
+            };
+            3
+        ],
+        indices: vec![0, 1, 2],
+    };
+    let project = |p: Vec3f64| Vec4f64 {
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        w: 1.0,
+    };
+    let ctx = LegacyMaterialDrawContext {
+        entity_rgba: None,
+        time: 0.0,
+        animation_frame: 0.0,
+        alternate_animation: false,
+        fullbright: Some(RendererImage { ordinal: 2 }),
+        q1_fog_active: false,
+        q1_lightmap_encoding: BuiltLightmapEncoding::Rgb,
+        translucent_lightmap: None,
+        single_pass_lightmaps: false,
+        fragment_lighting: None,
+        cull: CullMode::Front,
+        depth_range: [0.0, 1.0],
+        project: &project,
+    };
+    let batches = prepare_legacy_material_batches(&mat, &geom, &ctx);
+    assert_eq!(batches.len(), 2);
+    let fb = &batches[1];
+    assert_eq!(fb.state.blend_source, BlendFactor::One);
+    assert_eq!(fb.state.blend_destination, BlendFactor::One);
+    assert_eq!(fb.state.alpha_test, AlphaTest::None);
+}
+
+/// Regression test: `clip_decal_polygon` clips overhanging impact quads cleanly
+/// against a wall face's boundary planes (both CW and CCW face windings).
+#[test]
+fn clip_decal_polygon_clips_overhang_to_face_bounds() {
+    use quake_contracts::math::Vec3;
+    use quake_render::{clip_decal_polygon, DecalVertex};
+
+    let decal = vec![
+        DecalVertex {
+            position: Vec3 {
+                x: 50.0,
+                y: 50.0,
+                z: 0.0,
+            },
+            tex_coord: [0.0, 0.0],
+        },
+        DecalVertex {
+            position: Vec3 {
+                x: 70.0,
+                y: 50.0,
+                z: 0.0,
+            },
+            tex_coord: [1.0, 0.0],
+        },
+        DecalVertex {
+            position: Vec3 {
+                x: 70.0,
+                y: 70.0,
+                z: 0.0,
+            },
+            tex_coord: [1.0, 1.0],
+        },
+        DecalVertex {
+            position: Vec3 {
+                x: 50.0,
+                y: 70.0,
+                z: 0.0,
+            },
+            tex_coord: [0.0, 1.0],
+        },
+    ];
+    let face_ccw = vec![
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 64.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 64.0,
+            y: 64.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+        },
+    ];
+    let mut face_cw = face_ccw.clone();
+    face_cw.reverse();
+    let normal = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+
+    for face in [&face_ccw, &face_cw] {
+        let clipped = clip_decal_polygon(&decal, face, normal);
+        assert_eq!(clipped.len(), 4, "clipped corner quad should have 4 verts");
+        for v in &clipped {
+            assert!(
+                v.position.x >= 49.99 && v.position.x <= 64.01,
+                "decal X overhang not clipped: {}",
+                v.position.x
+            );
+            assert!(
+                v.position.y >= 49.99 && v.position.y <= 64.01,
+                "decal Y overhang not clipped: {}",
+                v.position.y
+            );
+            assert!(
+                v.tex_coord[0] >= -0.01 && v.tex_coord[0] <= 0.71,
+                "clipped U should be <= 0.7, got {}",
+                v.tex_coord[0]
+            );
+            assert!(
+                v.tex_coord[1] >= -0.01 && v.tex_coord[1] <= 0.71,
+                "clipped V should be <= 0.7, got {}",
+                v.tex_coord[1]
+            );
+        }
+    }
+}
+
+/// Regression test: `apply_underwater_warp_rgba` warps pixels cleanly without
+/// NaN/OOB, is an exact no-op at strength 0.0, and integrates cleanly with
+/// `SoftwareRenderer::set_underwater_warp` and `GlRenderer::set_underwater_warp`.
+#[test]
+fn underwater_warp_postprocess_warps_cleanly_and_is_opt_in() {
+    use quake_render::apply_underwater_warp_rgba;
+
+    let (w, h) = (32usize, 24usize);
+    let mut src = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            let checker = ((x / 4) + (y / 4)) % 2 == 0;
+            src[off] = if checker { 240 } else { 20 };
+            src[off + 1] = ((x * 255) / w) as u8;
+            src[off + 2] = ((y * 255) / h) as u8;
+            src[off + 3] = 255;
+        }
+    }
+
+    // Strength 0.0 must be 100% pixel-identical.
+    let mut dst_off = vec![0u8; w * h * 4];
+    apply_underwater_warp_rgba(&src, &mut dst_off, w, h, 1.5, 0.0);
+    assert_eq!(src, dst_off);
+
+    // Positive strength warps pixels without panic/OOB and preserves full alpha.
+    let mut dst_on = vec![0u8; w * h * 4];
+    apply_underwater_warp_rgba(&src, &mut dst_on, w, h, 1.5, 2.0);
+    assert_ne!(src, dst_on, "underwater warp should displace pixels");
+    assert!(
+        dst_on.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+        "opaque alpha channel must be preserved cleanly"
+    );
+
+    // Edge cases: NaN strength, extreme strength, 1x1 framebuffer must never panic.
+    let mut tiny_dst = vec![0u8; 4];
+    apply_underwater_warp_rgba(&[10, 20, 30, 255], &mut tiny_dst, 1, 1, f64::NAN, f32::NAN);
+    assert_eq!(tiny_dst, [10, 20, 30, 255]);
+    apply_underwater_warp_rgba(&[10, 20, 30, 255], &mut tiny_dst, 1, 1, 100.0, 999.0);
+    assert_eq!(tiny_dst, [10, 20, 30, 255]);
+
+    // SoftwareRenderer opt-in underwater warp + f32 depth buffer verification.
+    let owner = test_owner();
+    let mut cpu = SoftwareRenderer::new(16, 16, owner.clone(), 8, 8, 8).expect("cpu");
+    assert_eq!(
+        std::mem::size_of_val(cpu.framebuffer().depth.as_slice()),
+        16 * 16 * std::mem::size_of::<f32>(),
+        "CPU framebuffer depth buffer must store compact f32 depths"
+    );
+    cpu.set_underwater_warp(1.5, 0.75).expect("cpu warp on");
+    cpu.finish().expect("finish warp");
+    assert_eq!(cpu.pixels().len(), 16 * 16 * 4);
+    cpu.set_underwater_warp(0.0, 0.0).expect("cpu warp off");
+
+    // GlRenderer opt-in underwater warp emits uniform4f cleanly.
+    let gl = GlRenderer::new(owner, 64, 64, GlCapabilities::recording()).expect("gl");
+    gl.set_underwater_warp(1.5, 0.5).expect("gl warp on");
+    gl.present();
+    gl.set_underwater_warp(0.0, 0.0).expect("gl warp off");
+}
+
+/// Regression test: Q3 depth-tested lens flare tracker smooth fade + sun flare
+/// and zero-reallocation `GeometryBuffer::pack_scratch` steady-state check.
+#[test]
+fn q3_flares_and_zero_alloc_gl_buffer_scratch() {
+    use quake_contracts::math::{Axis, Vec3};
+    use quake_render::flare::{prepare_q3_flare_billboard, prepare_q3_sun_flare, Q3FlareTracker};
+    use quake_render::gl_buffers::GeometryBuffer;
+    use quake_render::view::{perspective_projection, ClipKind, SceneCamera};
+
+    let mut tracker = Q3FlareTracker::new(7.0);
+    // Visible flare fades up smoothly over time.
+    let i0 = tracker.test_depth(1, 0.5, 0.8, 1.0);
+    let i1 = tracker.test_depth(1, 0.5, 0.8, 1.05);
+    let i2 = tracker.test_depth(1, 0.5, 0.8, 1.25);
+    assert!(
+        i1 > i0 && i2 >= 0.99,
+        "expected smooth fade-in: {i0}, {i1}, {i2}"
+    );
+    // Occluded flare fades back down smoothly to 0.
+    let i3 = tracker.test_depth(1, 0.9, 0.2, 1.35);
+    let i4 = tracker.test_depth(1, 0.9, 0.2, 1.60);
+    assert!(i3 < i2 && i4 == 0.0, "expected smooth fade-out: {i3}, {i4}");
+
+    let camera = SceneCamera {
+        origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        axis: Axis {
+            forward: Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            left: Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            up: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+        },
+        projection: perspective_projection(90.0, 74.0, 4096.0, Some(4.0)).expect("proj"),
+        clip: ClipKind::None,
+    };
+    let flare_batch = prepare_q3_flare_billboard(
+        Vec3 {
+            x: 128.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 1.0,
+            y: 0.9,
+            z: 0.7,
+        },
+        None,
+        0.8,
+        &camera,
+        RendererImage { ordinal: 5 },
+        [0.0, 1.0],
+        true,
+    )
+    .expect("flare")
+    .expect("visible flare");
+    assert_eq!(flare_batch.state.depth_test, DepthTest::Always);
+    assert_eq!(flare_batch.state.blend_source, BlendFactor::One);
+    assert_eq!(flare_batch.state.blend_destination, BlendFactor::One);
+
+    let sun_batch = prepare_q3_sun_flare(
+        Vec3 {
+            x: 1.0,
+            y: 0.2,
+            z: 0.5,
+        },
+        Vec3 {
+            x: 1.0,
+            y: 0.95,
+            z: 0.85,
+        },
+        0.4,
+        &camera,
+        RendererImage { ordinal: 6 },
+    )
+    .expect("sun")
+    .expect("visible sun");
+    assert_eq!(sun_batch.state.depth_range, [1.0, 1.0]);
+    assert_eq!(sun_batch.state.blend_source, BlendFactor::One);
+    assert_eq!(sun_batch.state.blend_destination, BlendFactor::One);
+
+    // GeometryBuffer::pack_scratch reuses backing allocation pointers with zero reallocations.
+    let mut pool = GeometryBuffer::new();
+    let batch = clip_quad_batch(
+        -0.5,
+        -0.5,
+        0.5,
+        0.5,
+        Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        RendererImage { ordinal: 1 },
+        (BlendFactor::One, BlendFactor::Zero),
+    );
+    let ptr_first = pool
+        .pack_scratch(&batch)
+        .expect("pack 1")
+        .positions
+        .as_ptr();
+    for _ in 0..8 {
+        let ptr_next = pool
+            .pack_scratch(&batch)
+            .expect("pack N")
+            .positions
+            .as_ptr();
+        assert_eq!(
+            ptr_first, ptr_next,
+            "GeometryBuffer::pack_scratch must reuse pre-allocated Vec storage across draws"
+        );
+    }
+}

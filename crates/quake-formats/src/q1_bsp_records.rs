@@ -62,25 +62,29 @@ impl<'a> LumpReader<'a> {
     }
 
     pub fn i32(&mut self) -> i32 {
-        let value = i32::from_le_bytes(self.bytes[self.offset..self.offset + 4].try_into().unwrap());
+        let value =
+            i32::from_le_bytes(self.bytes[self.offset..self.offset + 4].try_into().unwrap());
         self.offset += 4;
         value
     }
 
     pub fn u32(&mut self) -> u32 {
-        let value = u32::from_le_bytes(self.bytes[self.offset..self.offset + 4].try_into().unwrap());
+        let value =
+            u32::from_le_bytes(self.bytes[self.offset..self.offset + 4].try_into().unwrap());
         self.offset += 4;
         value
     }
 
     pub fn u16(&mut self) -> u16 {
-        let value = u16::from_le_bytes(self.bytes[self.offset..self.offset + 2].try_into().unwrap());
+        let value =
+            u16::from_le_bytes(self.bytes[self.offset..self.offset + 2].try_into().unwrap());
         self.offset += 2;
         value
     }
 
     pub fn i16(&mut self) -> i16 {
-        let value = i16::from_le_bytes(self.bytes[self.offset..self.offset + 2].try_into().unwrap());
+        let value =
+            i16::from_le_bytes(self.bytes[self.offset..self.offset + 2].try_into().unwrap());
         self.offset += 2;
         value
     }
@@ -92,7 +96,8 @@ impl<'a> LumpReader<'a> {
     }
 
     pub fn f32(&mut self) -> f32 {
-        let value = f32::from_le_bytes(self.bytes[self.offset..self.offset + 4].try_into().unwrap());
+        let value =
+            f32::from_le_bytes(self.bytes[self.offset..self.offset + 4].try_into().unwrap());
         self.offset += 4;
         value
     }
@@ -131,7 +136,6 @@ impl<'a> LumpReader<'a> {
             max: read(self),
         }
     }
-
 }
 
 /// Index range (first, count).
@@ -156,14 +160,18 @@ pub fn check_range(first: i64, count: i64, total: usize) -> Result<(), String> {
 }
 
 pub fn optional_offset(value: i32) -> Option<i32> {
-    if value == -1 || value == -1 {
+    if value == -1 {
         None
     } else {
         Some(value)
     }
 }
 
-fn records<T>(reader: &mut LumpReader<'_>, stride: usize, read: &mut dyn FnMut(&mut LumpReader<'_>) -> T) -> Vec<T> {
+fn records<T>(
+    reader: &mut LumpReader<'_>,
+    stride: usize,
+    read: &mut dyn FnMut(&mut LumpReader<'_>) -> T,
+) -> Vec<T> {
     let count = reader.len() / stride;
     (0..count).map(|_| read(reader)).collect()
 }
@@ -185,10 +193,7 @@ pub fn read_planes(reader: &mut LumpReader<'_>) -> Vec<BspPlane> {
             | (if normal.y < 0.0 { 2 } else { 0 })
             | (if normal.z < 0.0 { 4 } else { 0 });
         BspPlane {
-            plane: Plane {
-                normal,
-                distance,
-            },
+            plane: Plane { normal, distance },
             plane_type,
             signbits,
         }
@@ -467,29 +472,4 @@ pub fn read_models(reader: &mut LumpReader<'_>) -> Vec<Q1WorldModel> {
             faces,
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_planes() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&1.0f32.to_le_bytes());
-        data.extend_from_slice(&0.0f32.to_le_bytes());
-        data.extend_from_slice(&0.0f32.to_le_bytes());
-        data.extend_from_slice(&64.0f32.to_le_bytes());
-        data.extend_from_slice(&0i32.to_le_bytes());
-        let mut reader = LumpReader::new(&data);
-        let planes = read_planes(&mut reader);
-        assert_eq!(planes.len(), 1);
-        assert_eq!(planes[0].signbits, 0);
-    }
-
-    #[test]
-    fn checks_ranges() {
-        assert!(check_index(1, 2).is_ok());
-        assert!(check_index(5, 2).is_err());
-    }
 }

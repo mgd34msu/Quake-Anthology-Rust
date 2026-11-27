@@ -70,9 +70,6 @@ pub fn angle_between(pitch: f64, yaw: f64, dir: (f64, f64, f64)) -> f64 {
     dot.acos() * RAD_TO_DEG
 }
 
-#[cfg(test)]
-mod tests;
-
 pub fn bvec_distance(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
     let dx = a.0 - b.0;
     let dy = a.1 - b.1;

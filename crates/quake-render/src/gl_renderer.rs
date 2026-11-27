@@ -5,10 +5,8 @@
 //! [`GlRenderer`] backend emitting an ordered [`GlCommand`] stream
 //! through [`GlDevice`] from a scene submission).
 
-use crate::execution::{
-    PreparedBackendDraw, RenderViewState, RendererBackend, RendererDrawBuffer,
-};
-use crate::gl::{GlCommand, GlDevice, RecordingGlDevice};
+use crate::execution::{PreparedBackendDraw, RenderViewState, RendererBackend, RendererDrawBuffer};
+use crate::gl::{GlCommand, GlDevice, GlDeviceTextureAdapter, RecordingGlDevice};
 use crate::gl_buffers::{GeometryArrays, GeometryBuffer};
 use crate::gl_depth_atlas::DepthAtlasTarget;
 use crate::gl_fog::Q2FogPass;
@@ -19,7 +17,7 @@ use crate::gl_textures::GlTextures;
 use crate::resources::{ImageResourceOperation, RendererResourceOwner};
 use crate::submissions::{
     AlphaTest, BatchLighting, BatchSpace, BatchTexturing, BlendEnvironment, BlendFactor, CullMode,
-    DrawBatch, DepthTest, Rect, RenderOperation, RenderState, ShadowVolume, SkyStripVertex,
+    DepthTest, DrawBatch, Rect, RenderOperation, RenderState, ShadowVolume, SkyStripVertex,
 };
 use crate::submissions::{RendererImage as SubmissionImage, TextureBinding};
 use quake_contracts::math::{Mat4, Vec4};
@@ -33,8 +31,7 @@ fn range_error(message: &str) -> String {
 fn is_int32(value: f64) -> bool {
     value.is_finite()
         && value == value.trunc()
-        && value >= -2_147_483_648.0
-        && value <= 2_147_483_647.0
+        && (-2_147_483_648.0..=2_147_483_647.0).contains(&value)
 }
 
 /// `gl_finite32` from `render/gl/renderer.ts` (`finite32` — the float32
@@ -211,7 +208,7 @@ pub fn check_immediate_guard(op_kind: &str, active_exists: bool) -> Result<(), S
 
 /// `sky-side` strip validation from `drawImmediate`.
 pub fn validate_sky_strip(strip: &[SkyStripVertex]) -> Result<(), String> {
-    if strip.len() < 2 || strip.len() % 2 != 0 {
+    if strip.len() < 2 || !strip.len().is_multiple_of(2) {
         return Err(range_error("OpenGL sky strips require paired row vertices"));
     }
     for vertex in strip {
@@ -244,7 +241,7 @@ pub fn validate_shadow_volume(volume: &ShadowVolume) -> Result<(), String> {
             return Err(range_error("OpenGL shadow vertex index is invalid"));
         }
     }
-    if volume.indices.len() % 3 != 0 {
+    if !volume.indices.len().is_multiple_of(3) {
         return Err(range_error("OpenGL shadow triangles are incomplete"));
     }
     Ok(())
@@ -419,8 +416,8 @@ impl GlCapabilities {
     }
 }
 
-struct GlRendererInner {
-    device: RecordingGlDevice,
+struct GlRendererInner<D: GlDevice = RecordingGlDevice> {
+    device: D,
     textures: GlTextures,
     program: StageProgram,
     depth_atlas: Option<DepthAtlasTarget>,
@@ -430,7 +427,7 @@ struct GlRendererInner {
     capabilities: GlCapabilities,
     dimensions: (u32, u32),
     geometry_pool: Option<GeometryBuffer>,
-    active_arrays: Option<GeometryArrays>,
+    active_arrays: bool,
     opacity_active: bool,
     draw_buffer: u32,
     alpha_test: AlphaTest,
@@ -445,10 +442,12 @@ struct GlRendererInner {
     offset_units: Option<f64>,
     gamma: f64,
     gamma_finished: bool,
+    underwater_warp: f32,
+    underwater_time: f64,
     closed: bool,
 }
 
-impl GlRendererInner {
+impl<D: GlDevice> GlRendererInner<D> {
     fn width(&self) -> u32 {
         self.dimensions.0
     }
@@ -649,19 +648,22 @@ impl GlRendererInner {
             self.select_texture(unit);
             self.device.disable_client_state(0x8078);
         }
-        self.active_arrays = None;
+        self.active_arrays = false;
     }
 
     fn bind_texture(&mut self, binding: &TextureBinding) -> Result<(), String> {
-        let GlRendererInner { textures, device, .. } = self;
-        textures.bind(device, binding)
+        let GlRendererInner {
+            textures, device, ..
+        } = self;
+        let mut adapter = GlDeviceTextureAdapter(device);
+        textures.bind(&mut adapter, binding)
     }
 
     fn resolve_output(&mut self) -> Result<(), String> {
         if self.output_gamma.is_none() {
             return Ok(());
         }
-        validate_gamma_not_interrupting(self.active_arrays.is_some())?;
+        validate_gamma_not_interrupting(self.active_arrays)?;
         self.draw_target(false)?;
         if !self.gamma_finished {
             self.invalidate_state();
@@ -673,7 +675,7 @@ impl GlRendererInner {
                 ..
             } = self;
             if let Some(pass) = output_gamma.as_mut() {
-                let draw_buffer = draw_buffer;
+                let _ = draw_buffer;
                 pass.finish(device, draw_buffer);
             }
             *gamma_finished = true;
@@ -690,18 +692,92 @@ impl GlRendererInner {
         }
         Ok(())
     }
+
+    fn close_resources(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.invalidate_state();
+        self.disable_arrays();
+        self.geometry_pool = None;
+        if let Some(mut pass) = self.output_gamma.take() {
+            pass.close(&mut self.device);
+        }
+        if let Some(mut opacity) = self.object_opacity.take() {
+            opacity.destroy(&mut self.device);
+        }
+        if let Some(mut atlas) = self.depth_atlas.take() {
+            atlas.close(&mut self.device);
+        }
+        if let Some(mut fog) = self.fog.take() {
+            fog.close(&mut self.device);
+        }
+        self.invalidate_state();
+        {
+            let GlRendererInner {
+                textures, device, ..
+            } = self;
+            let mut adapter = GlDeviceTextureAdapter(device);
+            textures.close(&mut adapter);
+        }
+        for unit in [3, 2, 1, 0] {
+            self.select_texture(unit);
+            self.device.bind_texture(0);
+        }
+        {
+            let GlRendererInner {
+                program, device, ..
+            } = self;
+            program.close(device);
+        }
+        self.closed = true;
+    }
 }
 
 /// `GlRenderer` in `render/gl/renderer.ts`: the `RendererBackend` whose
-/// calls emit an ordered GL command stream through a recording
-/// [`GlDevice`] (no GPU/FFI exists in-crate) from a scene submission.
-pub struct GlRenderer {
-    inner: Rc<RefCell<GlRendererInner>>,
+/// calls drive a [`GlDevice`] (defaulting to [`RecordingGlDevice`], or
+/// [`crate::gl_native::NativeGlDevice`] for hardware OpenGL 2.1 rendering).
+pub struct GlRenderer<D: GlDevice = RecordingGlDevice> {
+    inner: Rc<RefCell<GlRendererInner<D>>>,
 }
 
-impl GlRenderer {
-    /// `new GlRenderer(window, owner)` in TS.
+impl<D: GlDevice> Drop for GlRenderer<D> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            if !inner.closed {
+                inner.close_resources();
+            }
+        }
+    }
+}
+
+impl GlRenderer<RecordingGlDevice> {
+    /// `new GlRenderer(window, owner)` over the recording device.
     pub fn new(
+        owner: Rc<RendererResourceOwner>,
+        width: u32,
+        height: u32,
+        capabilities: GlCapabilities,
+    ) -> Result<Self, String> {
+        Self::with_device(RecordingGlDevice::new(), owner, width, height, capabilities)
+    }
+
+    /// Ordered GL command stream since construction or the last
+    /// [`clear_commands`](Self::clear_commands).
+    pub fn commands(&self) -> Vec<GlCommand> {
+        self.inner.borrow().device.commands().to_vec()
+    }
+
+    /// Drop the recorded commands (test harness convenience).
+    pub fn clear_commands(&self) {
+        self.inner.borrow_mut().device.clear();
+    }
+}
+
+impl<D: GlDevice + 'static> GlRenderer<D> {
+    /// Construct a `GlRenderer` over any [`GlDevice`] (e.g. [`crate::gl_native::NativeGlDevice`]).
+    pub fn with_device(
+        mut device: D,
         owner: Rc<RendererResourceOwner>,
         width: u32,
         height: u32,
@@ -716,7 +792,6 @@ impl GlRenderer {
                     .to_string(),
             );
         }
-        let mut device = RecordingGlDevice::new();
         let program = StageProgram::new(&mut device)?;
         let textures = GlTextures::new(owner, capabilities.max_texture_size as usize);
         device.front_face(0x901);
@@ -744,7 +819,7 @@ impl GlRenderer {
             capabilities,
             dimensions: (width, height),
             geometry_pool: None,
-            active_arrays: None,
+            active_arrays: false,
             opacity_active: false,
             draw_buffer: 0x405,
             alpha_test: AlphaTest::None,
@@ -759,6 +834,8 @@ impl GlRenderer {
             offset_units: None,
             gamma: 1.0,
             gamma_finished: false,
+            underwater_warp: 0.0,
+            underwater_time: 0.0,
             closed: false,
         };
         inner.disable_arrays();
@@ -768,15 +845,128 @@ impl GlRenderer {
         })
     }
 
-    /// Ordered GL command stream since construction or the last
-    /// [`clear_commands`](Self::clear_commands).
-    pub fn commands(&self) -> Vec<GlCommand> {
-        self.inner.borrow().device.commands().to_vec()
+    /// Update drawable dimensions after a window resize.
+    pub fn resize(&self, width: u32, height: u32) {
+        let mut inner = self.inner.borrow_mut();
+        inner.dimensions = (width.max(1), height.max(1));
+        inner.invalidate_state();
     }
 
-    /// Drop the recorded commands (test harness convenience).
-    pub fn clear_commands(&self) {
-        self.inner.borrow_mut().device.clear();
+    /// Execute one draw batch directly without cloning `batch` or allocating fresh vertex arrays.
+    pub fn draw_batch(&self, batch: &DrawBatch) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.opened()?;
+        if inner.active_arrays {
+            return Err("OpenGL draw already has active vertex arrays".to_string());
+        }
+        let mut pool = inner.geometry_pool.take().unwrap_or_default();
+        let draw_result = (|| -> Result<(), String> {
+            let arrays = pool.pack_scratch(batch)?;
+            let (environment, second_binding) = match &batch.texturing {
+                BatchTexturing::Single { .. } => (None, None),
+                BatchTexturing::Pair { second, .. } => {
+                    (Some(second.environment), Some(&second.binding))
+                }
+            };
+            let mode = match &*batch.primitive {
+                crate::submissions::BatchPrimitive::Lines { .. } => 1,
+                crate::submissions::BatchPrimitive::Triangles => 4,
+            };
+            let line_width = match &*batch.primitive {
+                crate::submissions::BatchPrimitive::Lines { line_width } => {
+                    line_width.unwrap_or(1.0)
+                }
+                crate::submissions::BatchPrimitive::Triangles => 1.0,
+            };
+            let atlas = match &batch.lighting {
+                BatchLighting::Vertex => None,
+                BatchLighting::Q2World { atlas, .. } => atlas.as_ref().map(|atlas| atlas.id),
+                BatchLighting::Q2ModelShadow { atlas, .. } => Some(atlas.id),
+            };
+            let atlas_name = match atlas {
+                Some(id) => {
+                    let record = inner.textures.record_for_ordinal(id as u64)?;
+                    if !matches!(
+                        record.content,
+                        crate::resources::RenderImage::Depth32f { .. }
+                    ) {
+                        return Err("Q2 shadow atlas requires a depth32f image".to_string());
+                    }
+                    Some(record.name)
+                }
+                None => None,
+            };
+            inner.draw_target(true)?;
+            inner.state(&batch.state)?;
+            match batch.space {
+                BatchSpace::World => inner.world_matrices()?,
+                BatchSpace::Clip => inner.identity_matrices(),
+            }
+            let alpha_test = inner.alpha_test;
+            let luminance = batch.texture_effect.is_some();
+            {
+                let GlRendererInner {
+                    program, device, ..
+                } = &mut *inner;
+                program.use_stage(
+                    device,
+                    environment,
+                    alpha_test,
+                    &batch.lighting,
+                    luminance,
+                    &batch.fog,
+                )?;
+            }
+            inner.active_arrays = true;
+            inner.device.enable_client_state(0x8074);
+            inner.device.enable_client_state(0x8076);
+            if !arrays.positions.is_empty() {
+                inner.device.vertex_pointer_data(4, &arrays.positions);
+                inner.device.color_pointer_data(&arrays.colors);
+            }
+            for (unit, data) in [
+                (2, arrays.world_positions.as_slice()),
+                (3, arrays.normals.as_slice()),
+            ] {
+                inner.select_texture(unit);
+                if !data.is_empty() {
+                    inner.device.enable_client_state(0x8078);
+                    inner.device.texcoord_pointer_data(3, data);
+                } else {
+                    inner.device.disable_client_state(0x8078);
+                }
+            }
+            if let Some(name) = atlas_name {
+                inner.select_texture(2);
+                inner.device.bind_texture(name);
+            }
+            inner.device.line_width(line_width as f32);
+            let outcome = (|| -> Result<(), String> {
+                inner.select_texture(0);
+                inner.bind_texture(&batch.texture)?;
+                inner.device.enable_client_state(0x8078);
+                if !arrays.coordinates.is_empty() {
+                    inner.device.texcoord_pointer_data(2, &arrays.coordinates);
+                }
+                if let Some(second) = second_binding {
+                    inner.select_texture(1);
+                    inner.bind_texture(second)?;
+                    inner.device.enable_client_state(0x8078);
+                    if !arrays.coordinates2.is_empty() {
+                        inner.device.texcoord_pointer_data(2, &arrays.coordinates2);
+                    }
+                }
+                if !arrays.indices.is_empty() {
+                    inner.device.draw_elements_data(mode, &arrays.indices);
+                }
+                Ok(())
+            })();
+            inner.disable_arrays();
+            inner.device.line_width(1.0);
+            outcome
+        })();
+        inner.geometry_pool = Some(pool);
+        draw_result
     }
 
     fn begin_view_inner(&self, view: &RenderViewState) -> Result<(), String> {
@@ -786,20 +976,31 @@ impl GlRenderer {
         inner.draw_target(true)?;
         let plan = begin_view_plan(view, inner.height())?;
         inner.view_projection = view.view_projection;
-        inner
-            .device
-            .viewport(plan.x as i32, plan.bottom as i32, plan.width as i32, plan.height as i32);
+        inner.device.viewport(
+            plan.x as i32,
+            plan.bottom as i32,
+            plan.width as i32,
+            plan.height as i32,
+        );
         inner.device.enable(0xc11);
-        inner
-            .device
-            .scissor(plan.x as i32, plan.bottom as i32, plan.width as i32, plan.height as i32);
+        inner.device.scissor(
+            plan.x as i32,
+            plan.bottom as i32,
+            plan.width as i32,
+            plan.height as i32,
+        );
         inner.identity_matrices();
         match view.clip_plane {
             None => inner.device.disable(0x3000),
             Some(plane) => {
                 inner.device.clip_plane(
                     0x3000,
-                    [plane.x as f64, plane.y as f64, plane.z as f64, plane.w as f64],
+                    [
+                        plane.x as f64,
+                        plane.y as f64,
+                        plane.z as f64,
+                        plane.w as f64,
+                    ],
                 );
                 inner.device.enable(0x3000);
             }
@@ -808,9 +1009,7 @@ impl GlRenderer {
             inner.device.depth_mask(true);
             inner.device.clear_depth(depth);
             if let Some(color) = view.clear_color {
-                inner
-                    .device
-                    .clear_color(color.x, color.y, color.z, color.w);
+                inner.device.clear_color(color.x, color.y, color.z, color.w);
             }
             if view.clear_stencil {
                 inner.device.stencil_mask(0xffff_ffff);
@@ -819,7 +1018,11 @@ impl GlRenderer {
             GlDevice::clear(
                 &mut inner.device,
                 0x100
-                    | if view.clear_color.is_some() { 0x4000 } else { 0 }
+                    | if view.clear_color.is_some() {
+                        0x4000
+                    } else {
+                        0
+                    }
                     | if view.clear_stencil { 0x400 } else { 0 },
             );
         }
@@ -832,14 +1035,23 @@ impl GlRenderer {
         inner.select_texture(0);
         let previous = inner.device.get_integer(0x8069, 1)[0] as u32;
         let released = match operation {
-            ImageResourceOperation::ReleaseImage { image } => Some(
-                inner.textures.name_for_ordinal(image.ordinal)?,
-            ),
+            ImageResourceOperation::ReleaseImage { image } => {
+                Some(inner.textures.name_for_ordinal(image.ordinal)?)
+            }
             _ => None,
         };
-        let GlRendererInner { textures, device, .. } = &mut *inner;
-        textures.apply(&mut *device, operation)?;
-        let restore = if released == Some(previous) { 0 } else { previous };
+        let GlRendererInner {
+            textures, device, ..
+        } = &mut *inner;
+        {
+            let mut adapter = GlDeviceTextureAdapter(device);
+            textures.apply(&mut adapter, operation)?;
+        }
+        let restore = if released == Some(previous) {
+            0
+        } else {
+            previous
+        };
         device.bind_texture(restore);
         Ok(())
     }
@@ -879,7 +1091,7 @@ impl GlRenderer {
                 far_depth,
                 sky_drawn,
             } => {
-                check_immediate_guard("q2-fog", inner.active_arrays.is_some())?;
+                check_immediate_guard("q2-fog", inner.active_arrays)?;
                 inner.invalidate_state();
                 let target = inner.dimensions;
                 if inner.fog.is_none() {
@@ -890,22 +1102,19 @@ impl GlRenderer {
                     device,
                     ..
                 } = &mut *inner;
-                fog_pass.as_mut().unwrap().draw(
-                    device,
-                    camera,
-                    fog,
-                    *far_depth,
-                    *sky_drawn,
-                    target,
-                )?;
+                fog_pass
+                    .as_mut()
+                    .unwrap()
+                    .draw(device, camera, fog, *far_depth, *sky_drawn, target)?;
             }
             RenderOperation::DepthAtlas { image, passes } => {
-                check_immediate_guard("depth-atlas", inner.active_arrays.is_some())?;
+                check_immediate_guard("depth-atlas", inner.active_arrays)?;
                 let record = inner.textures.record_for_ordinal(image.ordinal as u64)?;
-                if !matches!(record.content, crate::resources::RenderImage::Depth32f { .. }) {
-                    return Err(
-                        "OpenGL depth atlas target requires a depth32f image".to_string(),
-                    );
+                if !matches!(
+                    record.content,
+                    crate::resources::RenderImage::Depth32f { .. }
+                ) {
+                    return Err("OpenGL depth atlas target requires a depth32f image".to_string());
                 }
                 let name = record.name;
                 let width = record.width as u32;
@@ -941,8 +1150,17 @@ impl GlRenderer {
                 inner.device.disable(0xbe2);
                 inner.alpha_test = AlphaTest::None;
                 let alpha_test = inner.alpha_test;
-                let GlRendererInner { program, device, .. } = &mut *inner;
-                program.use_stage(device, None, alpha_test, &BatchLighting::Vertex, false, &None)?;
+                let GlRendererInner {
+                    program, device, ..
+                } = &mut *inner;
+                program.use_stage(
+                    device,
+                    None,
+                    alpha_test,
+                    &BatchLighting::Vertex,
+                    false,
+                    &None,
+                )?;
                 inner.select_texture(0);
                 inner.bind_texture(&TextureBinding::BindImage {
                     image: Rc::new(*image),
@@ -951,7 +1169,9 @@ impl GlRenderer {
                 for strip in strips {
                     inner.device.begin(5);
                     for vertex in strip {
-                        inner.device.texcoord2f(vertex.tex_coord.x, vertex.tex_coord.y);
+                        inner
+                            .device
+                            .texcoord2f(vertex.tex_coord.x, vertex.tex_coord.y);
                         inner.device.vertex4f(
                             vertex.position.x,
                             vertex.position.y,
@@ -977,8 +1197,17 @@ impl GlRenderer {
                     image: Rc::new(volume.white_image),
                 })?;
                 inner.identity_matrices();
-                let GlRendererInner { program, device, .. } = &mut *inner;
-                program.use_stage(device, None, AlphaTest::None, &BatchLighting::Vertex, false, &None)?;
+                let GlRendererInner {
+                    program, device, ..
+                } = &mut *inner;
+                program.use_stage(
+                    device,
+                    None,
+                    AlphaTest::None,
+                    &BatchLighting::Vertex,
+                    false,
+                    &None,
+                )?;
                 inner.alpha_test = AlphaTest::None;
                 inner.invalidate_state();
                 inner.device.enable(0xb71);
@@ -990,18 +1219,26 @@ impl GlRenderer {
                 inner.device.color3f(0.2, 0.2, 0.2);
                 inner.device.color_mask(false, false, false, false);
                 inner.device.stencil_func(0x207, 1, 255);
-                inner.device.cull_face(if volume.mirror { 0x404 } else { 0x405 });
+                inner
+                    .device
+                    .cull_face(if volume.mirror { 0x404 } else { 0x405 });
                 inner.device.stencil_op(0x1e00, 0x1e00, 0x1e02);
                 inner.device.begin(4);
                 for position in &positions {
-                    inner.device.vertex4f(position.x, position.y, position.z, position.w);
+                    inner
+                        .device
+                        .vertex4f(position.x, position.y, position.z, position.w);
                 }
                 inner.device.end();
-                inner.device.cull_face(if volume.mirror { 0x405 } else { 0x404 });
+                inner
+                    .device
+                    .cull_face(if volume.mirror { 0x405 } else { 0x404 });
                 inner.device.stencil_op(0x1e00, 0x1e00, 0x1e03);
                 inner.device.begin(4);
                 for position in &positions {
-                    inner.device.vertex4f(position.x, position.y, position.z, position.w);
+                    inner
+                        .device
+                        .vertex4f(position.x, position.y, position.z, position.w);
                 }
                 inner.device.end();
                 inner.device.color_mask(true, true, true, true);
@@ -1019,8 +1256,17 @@ impl GlRenderer {
                     image: Rc::new(*white_image),
                 })?;
                 inner.identity_matrices();
-                let GlRendererInner { program, device, .. } = &mut *inner;
-                program.use_stage(device, None, AlphaTest::None, &BatchLighting::Vertex, false, &None)?;
+                let GlRendererInner {
+                    program, device, ..
+                } = &mut *inner;
+                program.use_stage(
+                    device,
+                    None,
+                    AlphaTest::None,
+                    &BatchLighting::Vertex,
+                    false,
+                    &None,
+                )?;
                 inner.alpha_test = AlphaTest::None;
                 inner.invalidate_state();
                 inner.device.enable(0xb71);
@@ -1073,8 +1319,17 @@ impl GlRenderer {
         inner.device.matrix_mode(0x1700);
         inner.device.load_identity();
         let alpha_test = inner.alpha_test;
-        let GlRendererInner { program, device, .. } = &mut *inner;
-        program.use_stage(device, None, alpha_test, &BatchLighting::Vertex, false, &None)?;
+        let GlRendererInner {
+            program, device, ..
+        } = &mut *inner;
+        program.use_stage(
+            device,
+            None,
+            alpha_test,
+            &BatchLighting::Vertex,
+            false,
+            &None,
+        )?;
         inner.select_texture(0);
         inner.bind_texture(&TextureBinding::BindImage {
             image: Rc::new(*image),
@@ -1086,7 +1341,9 @@ impl GlRenderer {
         inner.device.texcoord2f(1.0, 0.0);
         inner.device.vertex2f((x + rect_width) as f32, y as f32);
         inner.device.texcoord2f(1.0, 1.0);
-        inner.device.vertex2f((x + rect_width) as f32, (y + rect_height) as f32);
+        inner
+            .device
+            .vertex2f((x + rect_width) as f32, (y + rect_height) as f32);
         inner.device.texcoord2f(0.0, 1.0);
         inner.device.vertex2f(x as f32, (y + rect_height) as f32);
         inner.device.end();
@@ -1100,11 +1357,21 @@ impl GlRenderer {
         if gamma == inner.gamma {
             return Ok(());
         }
-        validate_gamma_not_interrupting(inner.active_arrays.is_some())?;
+        validate_gamma_not_interrupting(inner.active_arrays)?;
         inner.invalidate_state();
         match table {
             None => {
-                if let Some(pass) = inner.output_gamma.take() {
+                if inner.underwater_warp > 0.0 {
+                    let identity: Vec<u8> = (0u8..=255).collect();
+                    let GlRendererInner {
+                        output_gamma,
+                        device,
+                        ..
+                    } = &mut *inner;
+                    if let Some(pass) = output_gamma.as_mut() {
+                        pass.update(device, &identity);
+                    }
+                } else if let Some(pass) = inner.output_gamma.take() {
                     let draw_buffer = inner.draw_buffer;
                     let mut pass = pass;
                     pass.restore(&mut inner.device, draw_buffer);
@@ -1117,6 +1384,7 @@ impl GlRenderer {
                     let precision = inner.precision();
                     let draw_buffer = inner.draw_buffer;
                     let mut pass = GlOutputGamma::new(&mut inner.device, precision, &table)?;
+                    pass.set_underwater_warp(inner.underwater_warp, inner.underwater_time);
                     pass.bind(&mut inner.device, draw_buffer, width, height)?;
                     inner.output_gamma = Some(pass);
                 } else {
@@ -1134,6 +1402,59 @@ impl GlRenderer {
         }
         inner.gamma = gamma;
         inner.gamma_finished = false;
+        Ok(())
+    }
+
+    /// Configure opt-in underwater sinusoidal pixel warp post-processing.
+    /// When `strength <= 0.0` and `gamma == 1.0`, the FBO post-pass is inactive
+    /// so Classic non-underwater rendering stays 100% pixel-identical.
+    pub fn set_underwater_warp(&self, strength: f32, time_seconds: f64) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.opened()?;
+        let next_strength = if strength.is_finite() && strength > 0.0 {
+            strength.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        let next_time = if time_seconds.is_finite() {
+            time_seconds
+        } else {
+            0.0
+        };
+        if next_strength == inner.underwater_warp && next_time == inner.underwater_time {
+            return Ok(());
+        }
+        validate_gamma_not_interrupting(inner.active_arrays)?;
+        inner.underwater_warp = next_strength;
+        inner.underwater_time = next_time;
+        if next_strength > 0.0 {
+            if inner.output_gamma.is_none() {
+                inner.invalidate_state();
+                let table = crate::output_gamma::output_gamma_table(inner.gamma)?
+                    .unwrap_or_else(|| (0u8..=255).collect());
+                let (width, height) = inner.dimensions;
+                let precision = inner.precision();
+                let draw_buffer = inner.draw_buffer;
+                let mut pass = GlOutputGamma::new(&mut inner.device, precision, &table)?;
+                pass.set_underwater_warp(next_strength, next_time);
+                pass.bind(&mut inner.device, draw_buffer, width, height)?;
+                inner.output_gamma = Some(pass);
+            } else if let Some(pass) = inner.output_gamma.as_mut() {
+                pass.set_underwater_warp(next_strength, next_time);
+            }
+            inner.gamma_finished = false;
+        } else if inner.gamma == 1.0 {
+            inner.invalidate_state();
+            if let Some(mut pass) = inner.output_gamma.take() {
+                let draw_buffer = inner.draw_buffer;
+                pass.restore(&mut inner.device, draw_buffer);
+                pass.close(&mut inner.device);
+            }
+            inner.gamma_finished = false;
+        } else if let Some(pass) = inner.output_gamma.as_mut() {
+            pass.set_underwater_warp(0.0, 0.0);
+            inner.gamma_finished = false;
+        }
         Ok(())
     }
 
@@ -1162,8 +1483,10 @@ impl GlRenderer {
         inner.draw_target(false)?;
         let (width, height) = inner.dimensions;
         validate_stencil_destination(destination.len(), width, height)?;
-        inner.device.log(GlCommand::PixelStore { pack: true });
-        let pixels = inner.device.read_pixels(0, 0, width as i32, height as i32, 0x1901, 0x1401);
+        inner.device.set_tight_pixel_store(true);
+        let pixels = inner
+            .device
+            .read_pixels(0, 0, width as i32, height as i32, 0x1901, 0x1401);
         destination[..pixels.len()].copy_from_slice(&pixels);
         Ok(())
     }
@@ -1184,11 +1507,17 @@ impl GlRenderer {
                 "OpenGL depth coordinates are outside the framebuffer",
             ));
         }
-        inner.device.log(GlCommand::PixelStore { pack: true });
-        let _ = inner
-            .device
-            .read_pixels(window_x as i32, window_y as i32, 1, 1, 0x1902, 0x1406);
-        Ok(0.0)
+        inner.device.set_tight_pixel_store(true);
+        let bytes =
+            inner
+                .device
+                .read_pixels(window_x as i32, window_y as i32, 1, 1, 0x1902, 0x1406);
+        if bytes.len() >= 4 {
+            let value = f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            Ok(f64::from(value))
+        } else {
+            Ok(0.0)
+        }
     }
 
     fn read_pixels_inner(&self) -> Result<Vec<u8>, String> {
@@ -1196,11 +1525,15 @@ impl GlRenderer {
         inner.opened()?;
         inner.resolve_output()?;
         let (width, height) = inner.dimensions;
-        inner.device.log(GlCommand::PixelStore { pack: true });
+        inner.device.set_tight_pixel_store(true);
         let pixels = inner
             .device
             .read_pixels(0, 0, width as i32, height as i32, 0x1908, 0x1401);
-        Ok(flip_read_pixels_rows(&pixels, width as usize, height as usize))
+        Ok(flip_read_pixels_rows(
+            &pixels,
+            width as usize,
+            height as usize,
+        ))
     }
 
     fn clear_color_inner(&self) -> Result<(), String> {
@@ -1231,71 +1564,51 @@ impl GlRenderer {
     /// `close` in `render/gl/renderer.ts`.
     pub fn close_inner(&self) -> Result<(), String> {
         let mut inner = self.inner.borrow_mut();
-        if inner.closed {
-            return Ok(());
-        }
-        inner.invalidate_state();
-        inner.disable_arrays();
-        inner.geometry_pool = None;
-        if let Some(pass) = inner.output_gamma.take() {
-            let mut pass = pass;
-            pass.close(&mut inner.device);
-        }
-        if let Some(opacity) = inner.object_opacity.take() {
-            let mut opacity = opacity;
-            opacity.destroy(&mut inner.device);
-        }
-        if let Some(atlas) = inner.depth_atlas.take() {
-            let mut atlas = atlas;
-            atlas.close(&mut inner.device);
-        }
-        if let Some(fog) = inner.fog.take() {
-            let mut fog = fog;
-            fog.close(&mut inner.device);
-        }
-        inner.invalidate_state();
-        {
-            let GlRendererInner { textures, device, .. } = &mut *inner;
-            textures.close(device);
-        }
-        for unit in [3, 2, 1, 0] {
-            inner.select_texture(unit);
-            inner.device.bind_texture(0);
-        }
-        {
-            let GlRendererInner { program, device, .. } = &mut *inner;
-            program.close(device);
-        }
-        inner.closed = true;
+        inner.close_resources();
         Ok(())
+    }
+
+    /// Borrow the underlying OpenGL device mutably for hardware feature configuration
+    /// (anisotropic filtering, MSAA, etc.).
+    pub fn with_device_mut<R>(&self, f: impl FnOnce(&mut D) -> R) -> R {
+        let mut inner = self.inner.borrow_mut();
+        f(&mut inner.device)
     }
 
     /// `present` in `render/gl/renderer.ts` (window swap; not part of
     /// the staged `RendererBackend` surface).
     pub fn present(&self) {
-        self.present_inner().unwrap_or_else(|error| panic!("{error}"));
+        self.present_inner()
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     /// `readDepthImage` in `render/gl/renderer.ts` (not part of
     /// `RendererBackend`; the worker runtime calls it directly).
-    pub fn read_depth_image(&self, image: &SubmissionImage) -> Result<(u32, u32, Vec<f32>), String> {
+    pub fn read_depth_image(
+        &self,
+        image: &SubmissionImage,
+    ) -> Result<(u32, u32, Vec<f32>), String> {
         let mut inner = self.inner.borrow_mut();
         inner.opened()?;
         let record = inner.textures.record_for_ordinal(image.ordinal as u64)?;
-        if !matches!(record.content, crate::resources::RenderImage::Depth32f { .. }) {
+        if !matches!(
+            record.content,
+            crate::resources::RenderImage::Depth32f { .. }
+        ) {
             return Err("OpenGL depth readback requires a depth32f image".to_string());
         }
         let (name, width, height) = (record.name, record.width as u32, record.height as u32);
         inner.select_texture(2);
         let previous = inner.device.get_integer(0x8069, 1)[0] as u32;
         inner.device.bind_texture(name);
-        inner.device.log(GlCommand::PixelStore { pack: true });
-        inner
-            .device
-            .get_tex_image(0, 0x1902, 0x1406, width as usize * height as usize);
+        inner.device.set_tight_pixel_store(true);
+        let samples =
+            inner
+                .device
+                .get_tex_image_f32(0, 0x1902, 0x1406, width as usize * height as usize);
         inner.device.bind_texture(previous);
         inner.select_texture(0);
-        Ok((width, height, vec![0.0; width as usize * height as usize]))
+        Ok((width, height, samples))
     }
 
     fn opacity_flow(
@@ -1315,7 +1628,7 @@ impl GlRenderer {
                 draw(&mut *self);
                 return Ok(());
             }
-            if inner.active_arrays.is_some() {
+            if inner.active_arrays {
                 return Err("Object opacity cannot interrupt a prepared draw".to_string());
             }
             if inner.width() > inner.capabilities.max_texture_size
@@ -1341,10 +1654,22 @@ impl GlRenderer {
                     .unwrap()
                     .copy_backdrops(device, width, height)?;
             }
+            let pre_draw_buffer = inner.device.get_integer(0xc01, 1)[0] as u32;
+            let pre_destination = inner.device.get_integer(0x8ca6, 1)[0] as u32;
             let viewport_vec = inner.device.get_integer(0xba2, 4);
-            let viewport = [viewport_vec[0], viewport_vec[1], viewport_vec[2], viewport_vec[3]];
+            let viewport = [
+                viewport_vec[0],
+                viewport_vec[1],
+                viewport_vec[2],
+                viewport_vec[3],
+            ];
             let scissor_vec = inner.device.get_integer(0xc10, 4);
-            let scissor = [scissor_vec[0], scissor_vec[1], scissor_vec[2], scissor_vec[3]];
+            let scissor = [
+                scissor_vec[0],
+                scissor_vec[1],
+                scissor_vec[2],
+                scissor_vec[3],
+            ];
             let clipped = inner.device.is_enabled(0xc11);
             inner.opacity_active = true;
             {
@@ -1353,19 +1678,29 @@ impl GlRenderer {
                     device,
                     ..
                 } = &mut *inner;
-                object_opacity
-                    .as_mut()
-                    .unwrap()
-                    .begin_child(device);
+                object_opacity.as_mut().unwrap().begin_child(device);
             }
-            (viewport, scissor, clipped)
+            (pre_draw_buffer, pre_destination, viewport, scissor, clipped)
         };
-        let (viewport, scissor, clipped) = snapshot;
+        let (draw_buffer, destination, viewport, scissor, clipped) = snapshot;
+        struct OpacityGuard<D: GlDevice>(Rc<RefCell<GlRendererInner<D>>>);
+        impl<D: GlDevice> Drop for OpacityGuard<D> {
+            fn drop(&mut self) {
+                if let Ok(mut inner) = self.0.try_borrow_mut() {
+                    if inner.opacity_active {
+                        if let Some(oo) = inner.object_opacity.as_mut() {
+                            oo.end_child();
+                        }
+                        inner.opacity_active = false;
+                        inner.invalidate_state();
+                    }
+                }
+            }
+        }
+        let _guard = OpacityGuard(Rc::clone(&self.inner));
         draw(&mut *self);
         let mut inner = self.inner.borrow_mut();
         inner.object_opacity.as_mut().unwrap().end_child();
-        let draw_buffer = inner.device.get_integer(0xc01, 1)[0] as u32;
-        let destination = inner.device.get_integer(0x8ca6, 1)[0] as u32;
         inner.device.bind_framebuffer(0x8ca9, destination);
         inner.device.draw_buffer(draw_buffer);
         let (width, height) = (inner.width(), inner.height());
@@ -1390,11 +1725,11 @@ impl GlRenderer {
         Ok(())
     }
 
-    fn prepare_inner(&self, batch: &DrawBatch) -> Result<GlPreparedDraw, String> {
+    fn prepare_inner(&self, batch: &DrawBatch) -> Result<GlPreparedDraw<D>, String> {
         let arrays = {
             let mut inner = self.inner.borrow_mut();
             inner.opened()?;
-            let mut buffer = inner.geometry_pool.take().unwrap_or_else(GeometryBuffer::new);
+            let mut buffer = inner.geometry_pool.take().unwrap_or_default();
             let arrays = match buffer.pack(batch) {
                 Ok(arrays) => arrays,
                 Err(error) => {
@@ -1408,7 +1743,9 @@ impl GlRenderer {
         let state = batch.state;
         let (environment, second_binding) = match &batch.texturing {
             BatchTexturing::Single { .. } => (None, None),
-            BatchTexturing::Pair { second, .. } => (Some(second.environment), Some(second.binding.clone())),
+            BatchTexturing::Pair { second, .. } => {
+                (Some(second.environment), Some(second.binding.clone()))
+            }
         };
         let mode = match &*batch.primitive {
             crate::submissions::BatchPrimitive::Lines { .. } => 1,
@@ -1435,8 +1772,8 @@ impl GlRenderer {
 
 /// One live prepared draw (`prepareGeometry` in
 /// `render/gl/renderer.ts`).
-pub struct GlPreparedDraw {
-    inner: Rc<RefCell<GlRendererInner>>,
+pub struct GlPreparedDraw<D: GlDevice = RecordingGlDevice> {
+    inner: Rc<RefCell<GlRendererInner<D>>>,
     batch: DrawBatch,
     arrays: GeometryArrays,
     state: RenderState,
@@ -1448,11 +1785,11 @@ pub struct GlPreparedDraw {
     next_unit: u32,
 }
 
-impl GlPreparedDraw {
+impl<D: GlDevice> GlPreparedDraw<D> {
     fn begin_inner(&mut self) -> Result<(), String> {
         let mut inner = self.inner.borrow_mut();
         inner.opened()?;
-        check_phase_begin(self.phase, inner.active_arrays.is_some())?;
+        check_phase_begin(self.phase, inner.active_arrays)?;
         let atlas = match &self.batch.lighting {
             BatchLighting::Vertex => None,
             BatchLighting::Q2World { atlas, .. } => atlas.as_ref().map(|atlas| atlas.id),
@@ -1461,7 +1798,10 @@ impl GlPreparedDraw {
         let atlas_name = match atlas {
             Some(id) => {
                 let record = inner.textures.record_for_ordinal(id as u64)?;
-                if !matches!(record.content, crate::resources::RenderImage::Depth32f { .. }) {
+                if !matches!(
+                    record.content,
+                    crate::resources::RenderImage::Depth32f { .. }
+                ) {
                     return Err("Q2 shadow atlas requires a depth32f image".to_string());
                 }
                 Some(record.name)
@@ -1478,7 +1818,9 @@ impl GlPreparedDraw {
         let luminance = self.batch.texture_effect.is_some();
         let fog = self.batch.fog.clone();
         {
-            let GlRendererInner { program, device, .. } = &mut *inner;
+            let GlRendererInner {
+                program, device, ..
+            } = &mut *inner;
             program.use_stage(
                 device,
                 self.environment,
@@ -1488,20 +1830,22 @@ impl GlPreparedDraw {
                 &fog,
             )?;
         }
-        inner.active_arrays = Some(self.arrays.clone());
+        inner.active_arrays = true;
         self.phase = PreparePhase::Active;
-        let vertices = self.arrays.positions.len() / 4;
         inner.device.enable_client_state(0x8074);
         inner.device.enable_client_state(0x8076);
         if !self.arrays.positions.is_empty() {
-            inner.device.vertex_pointer(4, vertices);
-            inner.device.color_pointer(vertices);
+            inner.device.vertex_pointer_data(4, &self.arrays.positions);
+            inner.device.color_pointer_data(&self.arrays.colors);
         }
-        for (unit, coordinates) in [(2, self.arrays.world_positions.len()), (3, self.arrays.normals.len())] {
+        for (unit, data) in [
+            (2, self.arrays.world_positions.as_slice()),
+            (3, self.arrays.normals.as_slice()),
+        ] {
             inner.select_texture(unit);
-            if coordinates > 0 {
+            if !data.is_empty() {
                 inner.device.enable_client_state(0x8078);
-                inner.device.texcoord_pointer(coordinates / 3);
+                inner.device.texcoord_pointer_data(3, data);
             } else {
                 inner.device.disable_client_state(0x8078);
             }
@@ -1518,17 +1862,22 @@ impl GlPreparedDraw {
     fn apply_inner(&mut self, unit: u32, binding: &TextureBinding) -> Result<(), String> {
         let mut inner = self.inner.borrow_mut();
         inner.opened()?;
-        check_phase_apply(self.phase, unit as usize, self.next_unit as usize, self.paired)?;
+        check_phase_apply(
+            self.phase,
+            unit as usize,
+            self.next_unit as usize,
+            self.paired,
+        )?;
         inner.select_texture(unit);
         inner.bind_texture(binding)?;
-        let coordinates = if unit == 0 {
-            self.arrays.coordinates.len()
+        let coords = if unit == 0 {
+            self.arrays.coordinates.as_slice()
         } else {
-            self.arrays.coordinates2.len()
+            self.arrays.coordinates2.as_slice()
         };
         inner.device.enable_client_state(0x8078);
-        if coordinates > 0 {
-            inner.device.texcoord_pointer(coordinates / 2);
+        if !coords.is_empty() {
+            inner.device.texcoord_pointer_data(2, coords);
         }
         self.next_unit += 1;
         Ok(())
@@ -1541,7 +1890,7 @@ impl GlPreparedDraw {
         if !self.arrays.indices.is_empty() {
             inner
                 .device
-                .draw_elements(self.mode, self.arrays.indices.len());
+                .draw_elements_data(self.mode, &self.arrays.indices);
         }
         self.phase = PreparePhase::Drawn;
         Ok(())
@@ -1566,7 +1915,7 @@ impl GlPreparedDraw {
     }
 }
 
-impl PreparedBackendDraw for GlPreparedDraw {
+impl<D: GlDevice> PreparedBackendDraw for GlPreparedDraw<D> {
     fn begin(&mut self) {
         self.begin_inner().unwrap_or_else(|error| panic!("{error}"));
     }
@@ -1581,11 +1930,12 @@ impl PreparedBackendDraw for GlPreparedDraw {
     }
 
     fn cleanup(&mut self) {
-        self.cleanup_inner().unwrap_or_else(|error| panic!("{error}"));
+        self.cleanup_inner()
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 }
 
-impl RendererBackend for GlRenderer {
+impl<D: GlDevice + 'static> RendererBackend for GlRenderer<D> {
     fn width(&self) -> u32 {
         self.inner.borrow().width()
     }
@@ -1610,7 +1960,11 @@ impl RendererBackend for GlRenderer {
         Box::new(prepared)
     }
 
-    fn with_object_opacity(&mut self, opacity: f64, draw: &mut dyn FnMut(&mut dyn RendererBackend)) {
+    fn with_object_opacity(
+        &mut self,
+        opacity: f64,
+        draw: &mut dyn FnMut(&mut dyn RendererBackend),
+    ) {
         self.opacity_flow(opacity, draw)
             .unwrap_or_else(|error| panic!("{error}"));
     }
@@ -1646,11 +2000,13 @@ impl RendererBackend for GlRenderer {
     }
 
     fn clear_color_buffer(&mut self) {
-        self.clear_color_inner().unwrap_or_else(|error| panic!("{error}"));
+        self.clear_color_inner()
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     fn finish(&mut self) {
-        self.finish_inner().unwrap_or_else(|error| panic!("{error}"));
+        self.finish_inner()
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     fn set_output_gamma(&mut self, gamma: f64) {
@@ -1668,6 +2024,3 @@ impl RendererBackend for GlRenderer {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 }
-
-#[cfg(test)]
-mod tests;

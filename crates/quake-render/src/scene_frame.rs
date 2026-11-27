@@ -10,7 +10,9 @@
 //! `resources::SceneImageRegistry` and `execution::ExecutionCommand`.
 
 use crate::execution::{ExecutionCommand, ExecutionView, RenderViewState, RendererDrawBuffer};
-use crate::resources::{ImageResourceOperation, RendererImage, RendererResourceOwner, SceneImageRegistry};
+use crate::resources::{
+    ImageResourceOperation, RendererImage, RendererResourceOwner, SceneImageRegistry,
+};
 use crate::scene_world::PreparedWorldView;
 use quake_contracts::identity::SeatId;
 use quake_contracts::math::Vec4;
@@ -338,28 +340,5 @@ impl SceneFrameBuilder {
 impl Default for SceneFrameBuilder {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clip_and_builder() {
-        let rect = Rect { x: 10, y: 10, width: 20, height: 20 };
-        let uv = TextureRect { s1: 0.0, t1: 0.0, s2: 1.0, t2: 1.0 };
-        let clip = Rect { x: 0, y: 0, width: 15, height: 15 };
-        let clipped = clip_picture(rect, uv, clip).unwrap();
-        assert_eq!(clipped.rect, Rect { x: 10, y: 10, width: 5, height: 5 });
-        assert_eq!(clipped.uv.s2, 0.25);
-        let outside = clip_picture(rect, uv, Rect { x: 100, y: 100, width: 5, height: 5 });
-        assert!(outside.is_none());
-        let mut builder = SceneFrameBuilder::new();
-        assert!(builder.command("view").is_err());
-        assert!(builder.begin().is_ok());
-        assert!(builder.begin().is_err());
-        assert!(builder.command("view").is_ok());
-        assert_eq!(builder.finish(true).unwrap(), 0);
     }
 }

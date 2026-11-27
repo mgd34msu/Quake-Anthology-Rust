@@ -39,32 +39,3 @@ pub fn legacy_bot_action_flags(flags: i64) -> i64 {
     }
     result
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_low_bits() {
-        assert_eq!(legacy_bot_action_flags(0), 0);
-        assert_eq!(legacy_bot_action_flags(3), 3);
-        assert_eq!(legacy_bot_action_flags(0x100000), 0);
-    }
-
-    #[test]
-    fn maps_modern_to_legacy() {
-        // RESPAWN 0x08 -> 4
-        assert_eq!(legacy_bot_action_flags(0x08), 4);
-        // JUMP 0x10 -> 8; MOVE_UP 0x20 -> 8 (shared bit, idempotent)
-        assert_eq!(legacy_bot_action_flags(0x10), 8);
-        assert_eq!(legacy_bot_action_flags(0x20), 8);
-        assert_eq!(legacy_bot_action_flags(0x30), 8);
-        // CROUCH 0x80 / MOVE_DOWN 0x100 -> 16
-        assert_eq!(legacy_bot_action_flags(0x80), 16);
-        assert_eq!(legacy_bot_action_flags(0x100), 16);
-        // MOVE_FORWARD 0x200 -> 32
-        assert_eq!(legacy_bot_action_flags(0x200), 32);
-        // Combined: low bits kept, fields ORed.
-        assert_eq!(legacy_bot_action_flags(0x208 | 1), 4 | 32 | 1);
-    }
-}

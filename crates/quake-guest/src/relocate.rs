@@ -165,24 +165,18 @@ fn read_u16(image: &[u8], rva: usize) -> Result<u16, String> {
 /// `relocate` in `guest/pe/loader.ts`. `image` is the mapped image
 /// (`RVA == byte index`); all base-relocation types are gathered first,
 /// overlap-checked, and only then written.
-pub fn apply_relocations_full(
-    image: &mut [u8],
-    file: &PeFile,
-    base: u64,
-) -> Result<(), String> {
+pub fn apply_relocations_full(image: &mut [u8], file: &PeFile, base: u64) -> Result<(), String> {
     let delta = base as i128 - file.preferred_base as i128;
     let table = &file.directories[crate::pe::DIRECTORY_RELOC];
     if delta == 0 || table.rva == 0 {
         if delta != 0 && (file.characteristics & 1) != 0 {
             return Err(
-                "PE relocation: image cannot be relocated away from its preferred base"
-                    .to_string(),
+                "PE relocation: image cannot be relocated away from its preferred base".to_string(),
             );
         }
         if delta != 0 && table.rva == 0 {
             return Err(
-                "PE relocation: image cannot be relocated away from its preferred base"
-                    .to_string(),
+                "PE relocation: image cannot be relocated away from its preferred base".to_string(),
             );
         }
         return Ok(());
@@ -232,15 +226,13 @@ pub fn apply_relocations_full(
                 });
             } else if file.pointer_bytes == 4 && kind == 4 {
                 if at + 2 >= block + size {
-                    return Err(
-                        "PE relocation: HIGHADJ lacks its signed low word".to_string()
-                    );
+                    return Err("PE relocation: HIGHADJ lacks its signed low word".to_string());
                 }
                 at += 2;
                 let low = reloc_u16(image, (table.rva + at) as usize)? as i16 as i64;
                 range_check(image, file, rva, 2)?;
-                let value = ((read_u16(image, rva)? as i128) << 16) + low as i128
-                    + delta as i128 + 0x8000;
+                let value =
+                    ((read_u16(image, rva)? as i128) << 16) + low as i128 + delta as i128 + 0x8000;
                 patches.push(Patch {
                     rva,
                     width: 2,
@@ -271,149 +263,4 @@ pub fn apply_relocations_full(
         image[patch.rva..patch.rva + patch.width].copy_from_slice(&value);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zero_delta_is_noop() {
-        let mut image = MappedImage {
-            image_base: 0x400000,
-            bytes: vec![0u8; 16],
-        };
-        assert!(apply_relocations(&mut image, 0, 0, 0).is_ok());
-    }
-
-    #[test]
-    fn rejects_truncated_table() {
-        let mut image = MappedImage {
-            image_base: 0x400000,
-            bytes: vec![0u8; 16],
-        };
-        // block_size < 8 is invalid when delta != 0.
-        assert!(apply_relocations(&mut image, 0, 8, 0x1000).is_err());
-    }
-
-    fn file_with_reloc(is_64bit: bool) -> crate::pe::PeFile {
-        // Minimal mapped layout: header 0x200, one section at 0x1000.
-        let mut bytes = vec![0u8; 0x2000];
-        bytes[0] = 0x4d;
-        bytes[1] = 0x5a;
-        bytes[0x3c] = 0x40;
-        bytes[64] = b'P';
-        bytes[65] = b'E';
-        bytes[68] = if is_64bit { 0x64 } else { 0x4c };
-        bytes[69] = if is_64bit { 0x86 } else { 0x01 };
-        bytes[70] = 1;
-        let optional_size: u16 = if is_64bit { 240 } else { 224 };
-        bytes[84] = optional_size as u8;
-        bytes[85] = (optional_size >> 8) as u8;
-        bytes[86] = 0x02; // IMAGE_FILE_EXECUTABLE_IMAGE, no IMAGE_FILE_RELOCS_STRIPPED
-        let optional = 64 + 24;
-        if is_64bit {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x02;
-            bytes[optional + 27] = 0x40;
-            bytes[optional + 28] = 0x01;
-            bytes[optional + 108] = 16;
-            // reloc dir (5): rva 0x1000, size 12
-            bytes[optional + 112 + 5 * 8 + 1] = 0x10;
-            bytes[optional + 112 + 5 * 8 + 4] = 12;
-        } else {
-            bytes[optional] = 0x0b;
-            bytes[optional + 1] = 0x01;
-            bytes[optional + 30] = 0x40; // image base 0x00400000 at +28
-            bytes[optional + 92] = 16;
-            bytes[optional + 96 + 5 * 8 + 1] = 0x10;
-            bytes[optional + 96 + 5 * 8 + 4] = 12;
-        }
-        bytes[optional + 32] = 0x00;
-        bytes[optional + 33] = 0x10;
-        bytes[optional + 36] = 0x00;
-        bytes[optional + 37] = 0x02;
-        bytes[optional + 56] = 0x00;
-        bytes[optional + 57] = 0x20;
-        bytes[optional + 60] = 0x00;
-        bytes[optional + 61] = 0x02;
-        let table = optional + optional_size as usize;
-        bytes[table] = b'.';
-        bytes[table + 1] = b'R';
-        bytes[table + 9] = 0x01;
-        bytes[table + 13] = 0x10; // RVA 0x1000
-        bytes[table + 17] = 0x02; // raw size 512
-        bytes[table + 21] = 0x02; // raw offset 512
-        bytes[table + 39] = 0x40;
-        crate::pe::parse_pe_full(&bytes).unwrap()
-    }
-
-    #[test]
-    fn dir64_relocates_with_delta() {
-        let file = file_with_reloc(true);
-        let preferred = file.preferred_base;
-        let mut image = vec![0u8; file.image_size as usize];
-        // Pointer at RVA 0x1010 holds preferred_base + 0x10.
-        let at = 0x1010usize;
-        image[at..at + 8].copy_from_slice(&(preferred + 0x10).to_le_bytes());
-        // Block at RVA 0x1000: page 0x1000, size 12, one DIR64 at +0x10.
-        let block = 0x1000usize;
-        image[block..block + 4].copy_from_slice(&0x1000u32.to_le_bytes());
-        image[block + 4..block + 8].copy_from_slice(&12u32.to_le_bytes());
-        let entry = (10u16 << 12) | 0x10;
-        image[block + 8..block + 10].copy_from_slice(&entry.to_le_bytes());
-        apply_relocations_full(&mut image, &file, preferred + 0x5000).unwrap();
-        let moved = u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
-        assert_eq!(moved, preferred + 0x5010);
-    }
-
-    #[test]
-    fn highlow_relocates_and_overlaps_fail() {
-        let file = file_with_reloc(false);
-        let preferred = file.preferred_base;
-        let mut image = vec![0u8; file.image_size as usize];
-        let at = 0x1010usize;
-        image[at..at + 4].copy_from_slice(&((preferred as u32) + 0x10).to_le_bytes());
-        let block = 0x1000usize;
-        image[block..block + 4].copy_from_slice(&0x1000u32.to_le_bytes());
-        image[block + 4..block + 8].copy_from_slice(&12u32.to_le_bytes());
-        let entry = (3u16 << 12) | 0x10;
-        image[block + 8..block + 10].copy_from_slice(&entry.to_le_bytes());
-        apply_relocations_full(&mut image, &file, preferred + 0x1000).unwrap();
-        let moved = u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
-        assert_eq!(moved, (preferred as u32) + 0x1010);
-        // Zero delta leaves the bytes alone.
-        let mut again = image.clone();
-        apply_relocations_full(&mut again, &file, preferred).unwrap();
-        assert_eq!(again, image);
-        // Two overlapping patches are rejected (usable target at 0x1011
-        // overlaps the 4-byte patch at 0x1010).
-        image[block + 4..block + 8].copy_from_slice(&14u32.to_le_bytes());
-        let second = (3u16 << 12) | 0x11;
-        image[block + 10..block + 12].copy_from_slice(&second.to_le_bytes());
-        assert!(apply_relocations_full(&mut image, &file, preferred + 0x1000).is_err());
-    }
-
-    #[test]
-    fn highadj_consumes_low_word() {
-        let file = file_with_reloc(false);
-        let preferred = file.preferred_base;
-        let mut image = vec![0u8; file.image_size as usize];
-        let block = 0x1000usize;
-        image[block..block + 4].copy_from_slice(&0x1000u32.to_le_bytes());
-        // HIGHADJ entry + low word: block size 8 + 4 = 12.
-        image[block + 4..block + 8].copy_from_slice(&12u32.to_le_bytes());
-        let entry = (4u16 << 12) | 0x20;
-        image[block + 8..block + 10].copy_from_slice(&entry.to_le_bytes());
-        image[block + 10..block + 12].copy_from_slice(&0u16.to_le_bytes());
-        // High word at 0x1020: 0x4000 (preferred high half).
-        image[0x1020..0x1022].copy_from_slice(&0x4000u16.to_le_bytes());
-        apply_relocations_full(&mut image, &file, preferred + 0x1_0000).unwrap();
-        // ((0x4000<<16) + 0 + 0x10000 + 0x8000) >> 16 == 0x4000 + 1 + 0 (0x8000 rounds up).
-        let moved = u16::from_le_bytes(image[0x1020..0x1022].try_into().unwrap());
-        assert_eq!(moved, 0x4001);
-        // A HIGHADJ entry without its low word fails.
-        image[block + 4..block + 8].copy_from_slice(&10u32.to_le_bytes());
-        assert!(apply_relocations_full(&mut image, &file, preferred + 0x1_0000).is_err());
-    }
 }

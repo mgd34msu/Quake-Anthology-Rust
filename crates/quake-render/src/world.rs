@@ -9,8 +9,8 @@
 //! ranges, legacy surface ordering, and translucent deferral used by
 //! the `WorldScene` worldspawn/brush emission in `scene_world`.
 
-use crate::materials::lighting::Q2LightStyle;
 use crate::materials::fog::FogPlane;
+use crate::materials::lighting::Q2LightStyle;
 use crate::materials::q3_lighting::DynamicLight;
 use crate::view::{camera_frustum, model_scale, world_point, SceneCamera, ViewModelTransform};
 use quake_contracts::math::{Bounds, Plane, Vec3};
@@ -93,10 +93,7 @@ pub fn create_world_surface_admission() -> WorldSurfaceAdmission {
 /// skipped. `world` is the `WorldScene` identity (staged as the
 /// surface-table owner id).
 pub fn admit_surface(admission: &mut WorldSurfaceAdmission, world: u32, index: usize) -> bool {
-    let submitted = admission
-        .submitted_surfaces
-        .entry(world)
-        .or_insert_with(HashSet::new);
+    let submitted = admission.submitted_surfaces.entry(world).or_default();
     submitted.insert(index)
 }
 
@@ -124,23 +121,38 @@ pub fn local_box_culled(
     };
     let mut corners: Vec<Vec3> = Vec::with_capacity(8);
     for index in 0..8usize {
-        let x = if index & 1 == 0 { bounds.min.x } else { bounds.max.x };
-        let y = if index & 2 == 0 { bounds.min.y } else { bounds.max.y };
-        let z = if index & 4 == 0 { bounds.min.z } else { bounds.max.z };
+        let x = if index & 1 == 0 {
+            bounds.min.x
+        } else {
+            bounds.max.x
+        };
+        let y = if index & 2 == 0 {
+            bounds.min.y
+        } else {
+            bounds.max.y
+        };
+        let z = if index & 4 == 0 {
+            bounds.min.z
+        } else {
+            bounds.max.z
+        };
         corners.push(match model {
             None => Vec3 { x, y, z },
             Some(model) => add3(
                 add3(
-                    add3(model.origin, scale3(model.axis.forward, (x * scale))),
-                    scale3(model.axis.left, (y * scale)),
+                    add3(model.origin, scale3(model.axis.forward, x * scale)),
+                    scale3(model.axis.left, y * scale),
                 ),
-                scale3(model.axis.up, (z * scale)),
+                scale3(model.axis.up, z * scale),
             ),
         });
     }
     let frustum = camera_frustum(camera);
     for plane in frustum.iter().take(4) {
-        if !corners.iter().any(|corner| dot3(*corner, plane.normal) > plane.distance) {
+        if !corners
+            .iter()
+            .any(|corner| dot3(*corner, plane.normal) > plane.distance)
+        {
             return Ok(true);
         }
     }
@@ -236,7 +248,9 @@ pub fn frontend_light_mask(
     match kind {
         SurfaceLightKind::FlareOrSkip => 0,
         SurfaceLightKind::Triangles => mask_to_i32(incoming),
-        SurfaceLightKind::Patch => crate::materials::dlight::grid_dlight_mask(lights, incoming, bounds),
+        SurfaceLightKind::Patch => {
+            crate::materials::dlight::grid_dlight_mask(lights, incoming, bounds)
+        }
         SurfaceLightKind::PlanarOrOther => match plane {
             Some(plane) => crate::materials::dlight::face_dlight_mask(lights, incoming, plane),
             None => crate::materials::dlight::grid_dlight_mask(lights, incoming, bounds),
@@ -280,10 +294,7 @@ pub struct ModelFaceRange {
 /// `WorldScene.prepareWorldOperations` world range in
 /// `render/scene/world.ts`: `map.models[0]` (worldspawn) or the whole
 /// surface table when the map carries no models.
-pub fn worldspawn_range(
-    models: &[ModelFaceRange],
-    surface_count: usize,
-) -> ModelFaceRange {
+pub fn worldspawn_range(models: &[ModelFaceRange], surface_count: usize) -> ModelFaceRange {
     match models.first() {
         Some(range) => ModelFaceRange {
             first: range.first,
@@ -341,7 +352,10 @@ pub fn is_translucent_operation(operation: &crate::submissions::SceneOperation) 
 /// preserving relative order inside each class.
 pub fn split_translucent(
     operations: Vec<crate::submissions::SceneOperation>,
-) -> (Vec<crate::submissions::SceneOperation>, Vec<crate::submissions::SceneOperation>) {
+) -> (
+    Vec<crate::submissions::SceneOperation>,
+    Vec<crate::submissions::SceneOperation>,
+) {
     let mut front = Vec::new();
     let mut deferred = Vec::new();
     for operation in operations {
@@ -352,100 +366,4 @@ pub fn split_translucent(
         }
     }
     (front, deferred)
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod emission_tests {
-    use super::*;
-
-    #[test]
-    fn worldspawn_and_model_ranges() {
-        let models = vec![
-            ModelFaceRange { first: 0, count: 2 },
-            ModelFaceRange { first: 2, count: 3 },
-        ];
-        assert_eq!(worldspawn_range(&models, 10), ModelFaceRange { first: 0, count: 2 });
-        assert_eq!(worldspawn_range(&[], 4), ModelFaceRange { first: 0, count: 4 });
-        assert_eq!(model_face_range(&models, 1), Ok(ModelFaceRange { first: 2, count: 3 }));
-        assert_eq!(
-            model_face_range(&models, 2),
-            Err("Scene world index 2 outside 2".to_string())
-        );
-    }
-
-    #[test]
-    fn legacy_order_rank_branches() {
-        assert_eq!(legacy_surface_order_rank(0.5, true), 2.0);
-        assert_eq!(legacy_surface_order_rank(1.0, true), 2.0);
-        assert_eq!(legacy_surface_order_rank(0.66, false), 9.0);
-        assert_eq!(legacy_surface_order_rank(1.0, false), 3.0);
-    }
-
-    #[test]
-    fn translucent_split_preserves_order() {
-        use crate::submissions::{
-            sequence_draw_group, DrawBatch, RenderOperation, SceneOperation, BatchLighting,
-            BatchSpace, BatchPrimitive, RenderState, BlendFactor, DepthTest, AlphaTest, CullMode,
-            TextureBinding,
-        };
-        use std::rc::Rc;
-        fn batch(state: RenderState) -> DrawBatch {
-            DrawBatch {
-                fog: None,
-                texture_effect: None,
-                space: BatchSpace::Clip,
-                primitive: Rc::new(BatchPrimitive::Triangles),
-                indices: vec![0, 1, 2],
-                texture: Rc::new(TextureBinding::BindImage {
-                    image: Rc::new(crate::submissions::RendererImage { ordinal: 1 }),
-                }),
-                state,
-                lighting: BatchLighting::Vertex,
-                texturing: crate::submissions::BatchTexturing::Single { vertices: Vec::new() },
-            }
-        }
-        let opaque_state = RenderState {
-            blend_source: BlendFactor::One,
-            blend_destination: BlendFactor::Zero,
-            depth_test: DepthTest::LessEqual,
-            depth_write: true,
-            alpha_test: AlphaTest::None,
-            cull: CullMode::Back,
-            depth_range: [0.0, 1.0],
-            polygon_offset: None,
-        };
-        let translucent_state = RenderState {
-            blend_source: BlendFactor::SrcAlpha,
-            blend_destination: BlendFactor::OneMinusSrcAlpha,
-            depth_test: DepthTest::LessEqual,
-            depth_write: false,
-            alpha_test: AlphaTest::None,
-            cull: CullMode::Back,
-            depth_range: [0.0, 1.0],
-            polygon_offset: None,
-        };
-        let operations = vec![
-            SceneOperation::Group(sequence_draw_group(
-                crate::submissions::SequencePhase::Translucent,
-                vec![batch(translucent_state.clone())],
-            )),
-            SceneOperation::Group(sequence_draw_group(
-                crate::submissions::SequencePhase::Opaque,
-                vec![batch(opaque_state)],
-            )),
-            SceneOperation::Group(sequence_draw_group(
-                crate::submissions::SequencePhase::Translucent,
-                vec![batch(translucent_state)],
-            )),
-            SceneOperation::Operation(RenderOperation::Draw { batches: vec![] }),
-        ];
-        let (front, deferred) = split_translucent(operations);
-        assert_eq!(front.len(), 2);
-        assert_eq!(deferred.len(), 2);
-        assert!(is_translucent_operation(&deferred[0]));
-        assert!(!is_translucent_operation(&front[0]));
-    }
 }

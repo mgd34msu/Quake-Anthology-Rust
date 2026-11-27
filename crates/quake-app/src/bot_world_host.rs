@@ -26,20 +26,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use quake_contracts::math::{bounds, vec3, Bounds, Vec3};
-use quake_core::math::{
-    add3, length3, normalize3, scale3, sub3, vector_to_angles,
-};
+use quake_contracts::math::{bounds, vec3, Vec3};
+use quake_core::math::{add3, length3, normalize3, scale3, sub3, vector_to_angles};
 
-use quake_world::collision::{
-    hull_point_contents, trace_point, Q1ClipChild, Q1ClipNode, Q1Hull,
-};
-use quake_bots::navigation::aas::{
-    aas_bbox_areas, aas_point_area, aas_trace_areas, AasAsset,
-};
+use quake_bots::navigation::aas::{aas_bbox_areas, aas_point_area, aas_trace_areas, AasAsset};
+use quake_world::collision::{hull_point_contents, trace_point, Q1ClipChild, Q1ClipNode, Q1Hull};
 
-use quake_bots::behavior::library::goals::BotGoal;
 use quake_bots::behavior::library::character::Characteristic;
+use quake_bots::behavior::library::goals::BotGoal;
 use quake_bots::behavior::q3::ai_combat::{
     BotEventEntity, CombatHost, EventHost, PlayerStateHost, SnapshotHost,
 };
@@ -54,9 +48,7 @@ use quake_bots::behavior::q3::ai_navigation::{
 use quake_bots::behavior::q3::ai_state::{BotActivateGoal, BotState};
 use quake_bots::behavior::q3::game_host::ServerTraceResult;
 use quake_bots::behavior::q3::movement_state::{BotMoveResult, BotMoveResultFlag};
-use quake_bots::behavior::q3::navigation::{
-    AlternativeGoal, AlternativeRouteQuery,
-};
+use quake_bots::behavior::q3::navigation::{AlternativeGoal, AlternativeRouteQuery};
 use quake_bots::behavior::q3::observations::{AasEntityInfo, BotEntityUpdate};
 
 // ---------------------------------------------------------------------------
@@ -134,7 +126,7 @@ pub struct BotWorldHost {
     sent: Vec<(i32, InputUserCommand)>,
     console: Vec<String>,
     prints: std::cell::RefCell<Vec<String>>,
-    rng: u32,
+    rng: std::cell::Cell<u32>,
     navigation_ready_flag: bool,
     missionpack: bool,
     gametype: i32,
@@ -149,6 +141,12 @@ fn f(v: f64) -> f64 {
     v as f32 as f64
 }
 
+fn next_rng(state: &mut u32) -> f64 {
+    *state = (*state).wrapping_mul(1664525).wrapping_add(1013904223) | 1;
+    let hi = ((*state) >> 16) & 0x7fff;
+    (hi as f64) / (32767.0 + 1.0)
+}
+
 fn open_hull() -> Q1Hull {
     Q1Hull {
         planes: Vec::new(),
@@ -161,14 +159,11 @@ fn open_hull() -> Q1Hull {
         }],
         first_clipnode: 0,
         last_clipnode: 0,
-        clip_bounds: bounds(vec3(-8192.0, -8192.0, -8192.0), vec3(8192.0, 8192.0, 8192.0)),
+        clip_bounds: bounds(
+            vec3(-8192.0, -8192.0, -8192.0),
+            vec3(8192.0, 8192.0, 8192.0),
+        ),
     }
-}
-
-fn next_rng(state: &mut u32) -> f64 {
-    *state = (*state).wrapping_mul(1664525).wrapping_add(1013904223) | 1;
-    let hi = ((*state) >> 16) & 0x7fff;
-    (hi as f64) / (32767.0 + 1.0)
 }
 
 impl BotWorldHost {
@@ -185,7 +180,7 @@ impl BotWorldHost {
             sent: Vec::new(),
             console: Vec::new(),
             prints: std::cell::RefCell::new(Vec::new()),
-            rng: 0x12345678,
+            rng: std::cell::Cell::new(0x12345678),
             navigation_ready_flag: true,
             missionpack: false,
             gametype: 0,
@@ -279,35 +274,52 @@ impl BotWorldHost {
 
     /// Insert or replace an entity mirror for combat/observation reads.
     pub fn upsert_entity(&mut self, entity: i32, origin: Vec3) {
-        let entry = self.entities.entry(entity).or_insert_with(HostEntity::blank);
+        let entry = self
+            .entities
+            .entry(entity)
+            .or_insert_with(HostEntity::blank);
         entry.origin = origin;
         entry.valid = true;
     }
 
     pub fn set_entity_mins_maxs(&mut self, entity: i32, mins: Vec3, maxs: Vec3) {
-        let entry = self.entities.entry(entity).or_insert_with(HostEntity::blank);
+        let entry = self
+            .entities
+            .entry(entity)
+            .or_insert_with(HostEntity::blank);
         entry.mins = mins;
         entry.maxs = maxs;
     }
 
     pub fn set_entity_powerups(&mut self, entity: i32, value: i32) {
-        let entry = self.entities.entry(entity).or_insert_with(HostEntity::blank);
+        let entry = self
+            .entities
+            .entry(entity)
+            .or_insert_with(HostEntity::blank);
         entry.powerups = value;
     }
 
     pub fn set_entity_event_time(&mut self, entity: i32, value: i32) {
-        let entry = self.entities.entry(entity).or_insert_with(HostEntity::blank);
+        let entry = self
+            .entities
+            .entry(entity)
+            .or_insert_with(HostEntity::blank);
         entry.event_time = value;
     }
 
     pub fn set_entity_same_team(&mut self, entity: i32, value: bool) {
-        let entry = self.entities.entry(entity).or_insert_with(HostEntity::blank);
+        let entry = self
+            .entities
+            .entry(entity)
+            .or_insert_with(HostEntity::blank);
         entry.same_team = value;
     }
 
     pub fn connect(&mut self, client: i32, userinfo: &str) {
         self.connected.insert(client);
-        self.userinfos.borrow_mut().insert(client, userinfo.to_string());
+        self.userinfos
+            .borrow_mut()
+            .insert(client, userinfo.to_string());
         self.players.entry(client).or_insert_with(HostPlayer::blank);
     }
 
@@ -345,13 +357,7 @@ impl BotWorldHost {
         }
     }
 
-    fn bsp_trace(
-        &self,
-        start: Vec3,
-        end: Vec3,
-        pass_entity: i32,
-        _mask: i32,
-    ) -> ServerTraceResult {
+    fn bsp_trace(&self, start: Vec3, end: Vec3, pass_entity: i32, _mask: i32) -> ServerTraceResult {
         match &self.hull {
             Some(hull) if !hull.planes.is_empty() => {
                 let result = trace_point(hull, start, end);
@@ -359,8 +365,6 @@ impl BotWorldHost {
                     "all-solid"
                 } else if result.startsolid {
                     "start-solid"
-                } else if result.fraction < 1.0 {
-                    "clear"
                 } else {
                     "clear"
                 };
@@ -428,13 +432,20 @@ impl BotWorldHost {
 
     fn aas_reach_count(&self, area: i32) -> i32 {
         match &self.aas {
-            Some(a) => a.settings.get(area as usize).map(|s| s.reach_count).unwrap_or(0),
+            Some(a) => a
+                .settings
+                .get(area as usize)
+                .map(|s| s.reach_count)
+                .unwrap_or(0),
             None => 1,
         }
     }
 
-    fn random_f64(&mut self) -> f64 {
-        next_rng(&mut self.rng)
+    fn random_f64(&self) -> f64 {
+        let mut state = self.rng.get();
+        let value = next_rng(&mut state);
+        self.rng.set(state);
+        value
     }
 
     // --- Frame driver --------------------------------------------------
@@ -466,7 +477,11 @@ impl BotWorldHost {
     }
 
     /// Same as `frame_with_ai` but returns per-client pairs.
-    pub fn frame_with_clients(&mut self, ai: &mut GameAi, time_ms: i32) -> Vec<(i32, InputUserCommand)> {
+    pub fn frame_with_clients(
+        &mut self,
+        ai: &mut GameAi,
+        time_ms: i32,
+    ) -> Vec<(i32, InputUserCommand)> {
         self.set_time(time_ms as f64 / 1000.0);
         let _ = ai.start_frame(self, time_ms);
         let elapsed = if ai.clock.last_bot_think_time != 0 {
@@ -480,15 +495,30 @@ impl BotWorldHost {
 
     // --- Shared helpers for goal selection ----------------------------
 
-    fn pick_goal(&mut self, state: &BotState) -> BotGoal {
+    fn pick_goal(&self, state: &BotState) -> BotGoal {
         let origin = state.origin;
         let mut goal = BotGoal::blank();
         goal.origin = if let Some(asset) = self.aas.as_ref() {
-            // Pick a far AAS area by rotating pseudo-randomly per client.
-            let count = asset.areas.len().saturating_sub(1).max(1);
-            let seed = (state.client as u32).wrapping_mul(2654435761) ^ (self.time as u64 as u32);
-            let idx = 1 + (seed as usize) % count;
-            asset.areas[idx].center
+            // Pick a random eligible AAS area (water/lava areas are
+            // skipped unless the bot is already swimming).
+            let swimming = (self.bsp_contents(state.origin) & 32) != 0;
+            let eligible: Vec<usize> = (1..asset.areas.len())
+                .filter(|&idx| {
+                    swimming
+                        || asset
+                            .settings
+                            .get(idx)
+                            .map(|s| (s.contents & (8 | 16)) == 0)
+                            .unwrap_or(true)
+                })
+                .collect();
+            if eligible.is_empty() {
+                add3(origin, vec3(100.0, 0.0, 0.0))
+            } else {
+                let pick =
+                    ((self.random_f64() * eligible.len() as f64) as usize).min(eligible.len() - 1);
+                asset.areas[eligible[pick]].center
+            }
         } else {
             // Open-space roaming: offset from current origin.
             let r = self.random_f64();
@@ -540,15 +570,6 @@ impl BotWorldHost {
         }
     }
 
-    fn look_at_goal(&self, state: &BotState, goal: &BotGoal) -> Vec3 {
-        let dir = sub3(goal.origin, state.origin);
-        if length3(dir) < 1.0 {
-            zero()
-        } else {
-            vector_to_angles(dir)
-        }
-    }
-
     /// BSP-backed trace shared by `CombatHost` and `MovementHost`.
     fn trace_impl(&self, start: Vec3, end: Vec3, pass_entity: i32, mask: i32) -> ServerTraceResult {
         self.bsp_trace(start, end, pass_entity, mask)
@@ -569,7 +590,11 @@ impl AiHost for BotWorldHost {
             state.origin = player.origin;
             state.velocity = player.velocity;
             // eye = origin + viewheight (BotMoveFlag eye in TS)
-            state.eye = vec3(player.origin.x, player.origin.y, player.origin.z + player.viewheight);
+            state.eye = vec3(
+                player.origin.x,
+                player.origin.y,
+                player.origin.z + player.viewheight,
+            );
             state.area_num = self.aas_area(player.origin);
             let _ = player.ground_entity_num;
             let _ = player.pm_flags;
@@ -623,10 +648,8 @@ impl AiHost for BotWorldHost {
         let mut best = state.weapon_num;
         let weapons = self.player_weapons();
         for w in 1..=10i32 {
-            if (weapons & (1 << w)) != 0 && self.player_ammo(w) > 0 {
-                if best == 0 || w > best {
-                    best = w;
-                }
+            if (weapons & (1 << w)) != 0 && self.player_ammo(w) > 0 && (best == 0 || w > best) {
+                best = w;
             }
         }
         if best != 0 {
@@ -654,20 +677,73 @@ impl BotFrameHost for BotWorldHost {
         self.navigation_ready_flag
     }
 
-    fn entity_observation(&self, _index: i32) -> Option<BotEntityUpdate> {
+    fn entity_observation(&self, index: i32) -> Option<BotEntityUpdate> {
+        if let Some(e) = self.entities.get(&index) {
+            if e.valid {
+                return Some(BotEntityUpdate {
+                    generation: None,
+                    entity_type: 0,
+                    flags: 0,
+                    origin: e.origin,
+                    angles: zero(),
+                    old_origin: e.origin,
+                    mins: e.mins,
+                    maxs: e.maxs,
+                    ground_entity: 1023,
+                    solid: 0,
+                    model_index: 0,
+                    model_index2: 0,
+                    frame: 0,
+                    event: e.event_time,
+                    event_parameter: 0,
+                    powerups: e.powerups,
+                    weapon: 0,
+                    legs_animation: 0,
+                    torso_animation: 0,
+                    generic1: 0,
+                });
+            }
+        }
+        if let Some(p) = self.players.get(&index) {
+            return Some(BotEntityUpdate {
+                generation: None,
+                entity_type: 1,
+                flags: 0,
+                origin: p.origin,
+                angles: zero(),
+                old_origin: p.origin,
+                mins: vec3(-8.0, -8.0, -8.0),
+                maxs: vec3(8.0, 8.0, 8.0),
+                ground_entity: p.ground_entity_num,
+                solid: 0,
+                model_index: 0,
+                model_index2: 0,
+                frame: 0,
+                event: 0,
+                event_parameter: 0,
+                powerups: 0,
+                weapon: 0,
+                legs_animation: 0,
+                torso_animation: 0,
+                generic1: 0,
+            });
+        }
         None
     }
 
     fn send_user_command(&mut self, client: i32, command: &InputUserCommand) {
-        self.sent.push((client, InputUserCommand {
-            server_time: command.server_time,
-            buttons: command.buttons,
-            weapon: command.weapon,
-            angles: command.angles,
-            forward_move: command.forward_move,
-            right_move: command.right_move,
-            up_move: command.up_move,
-        }));
+        self.sent.push((
+            client,
+            InputUserCommand {
+                server_time: command.server_time,
+                buttons: command.buttons,
+                weapon: command.weapon,
+                angles: command.angles,
+                forward_move: command.forward_move,
+                right_move: command.right_move,
+                up_move: command.up_move,
+            },
+        ));
     }
 
     fn exit_level(&mut self) {}
@@ -683,11 +759,17 @@ impl BotFrameHost for BotWorldHost {
 
 impl DeathmatchHost for BotWorldHost {
     fn userinfo(&self, client: i32) -> String {
-        self.userinfos.borrow().get(&client).cloned().unwrap_or_default()
+        self.userinfos
+            .borrow()
+            .get(&client)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn set_userinfo(&self, client: i32, userinfo: &str) {
-        self.userinfos.borrow_mut().insert(client, userinfo.to_string());
+        self.userinfos
+            .borrow_mut()
+            .insert(client, userinfo.to_string());
     }
 
     fn persistant_hits(&self) -> i32 {
@@ -705,7 +787,10 @@ impl DeathmatchHost for BotWorldHost {
 
 impl EventHost for BotWorldHost {
     fn entity_event_time(&self, entity: i32) -> i32 {
-        self.entities.get(&entity).map(|e| e.event_time).unwrap_or(0)
+        self.entities
+            .get(&entity)
+            .map(|e| e.event_time)
+            .unwrap_or(0)
     }
 
     fn entity_powerups(&self, entity: i32) -> i32 {
@@ -713,7 +798,10 @@ impl EventHost for BotWorldHost {
     }
 
     fn entity_same_team(&self, entity: i32) -> bool {
-        self.entities.get(&entity).map(|e| e.same_team).unwrap_or(false)
+        self.entities
+            .get(&entity)
+            .map(|e| e.same_team)
+            .unwrap_or(false)
     }
 
     fn bot_team(&self, state: &BotState) -> i32 {
@@ -722,8 +810,7 @@ impl EventHost for BotWorldHost {
     }
 
     fn engine_print(&self, text: &str) {
-        // Store like deathmatch_print for inspection; real host prints to engine.
-        let _ = text;
+        self.prints.borrow_mut().push(text.to_string());
     }
 
     fn intermission_time(&self) -> f64 {
@@ -797,7 +884,11 @@ impl PlayerStateHost for BotWorldHost {
     }
 
     fn player_health(&self) -> i32 {
-        self.players.values().next().map(|p| p.health).unwrap_or(100)
+        self.players
+            .values()
+            .next()
+            .map(|p| p.health)
+            .unwrap_or(100)
     }
 
     fn holdable_model(&self) -> i32 {
@@ -920,12 +1011,12 @@ impl CombatHost for BotWorldHost {
     }
 
     fn random(&self) -> f64 {
-        // Deterministic default for combat (real movement randomness below).
-        0.5
+        let t = self.time;
+        (t * 911.0).sin() * 0.5 + 0.5
     }
 
     fn crandom(&self) -> f64 {
-        0.0
+        <Self as CombatHost>::random(self) * 2.0 - 1.0
     }
 }
 
@@ -961,13 +1052,17 @@ impl MovementHost for BotWorldHost {
         // BSP blocks the straight line, mark blocked so the brain can
         // sidestep (bot_ai_blocked handles strafe).
         let from = zero(); // will be overwritten by caller state via view; direction uses goal relative to world origin when unknown
-        // Use a BSP probe from the goal's perspective isn't available
-        // without the bot origin; the caller (`botSetupForMovement`)
-        // has already initialized the move-state, so we only steer
-        // directionally here.
+                           // Use a BSP probe from the goal's perspective isn't available
+                           // without the bot origin; the caller (`botSetupForMovement`)
+                           // has already initialized the move-state, so we only steer
+                           // directionally here.
         let _ = from;
         let dir = normalize3(sub3(goal.origin, zero()));
-        result.move_direction = if length3(dir) > 0.0 { dir } else { vec3(1.0, 0.0, 0.0) };
+        result.move_direction = if length3(dir) > 0.0 {
+            dir
+        } else {
+            vec3(1.0, 0.0, 0.0)
+        };
         result.ideal_view_angles = vector_to_angles(result.move_direction);
         result.flags = BotMoveResultFlag::MovementView as i32;
         result.blocked = false;
@@ -990,10 +1085,7 @@ impl MovementHost for BotWorldHost {
     }
 
     fn random(&self) -> f64 {
-        // Use interior rng state; cannot mutate &self, so return a stable
-        // pseudo-random derived from time.
-        let t = self.time;
-        ((t * 911.0).sin() * 0.5 + 0.5)
+        self.random_f64()
     }
 
     fn crandom(&self) -> f64 {
@@ -1056,7 +1148,11 @@ impl MovementHost for BotWorldHost {
 
     fn area_cluster(&self, area: i32) -> i32 {
         match &self.aas {
-            Some(a) => a.settings.get(area as usize).map(|s| if s.cluster <= 0 { 0 } else { s.cluster }).unwrap_or(0),
+            Some(a) => a
+                .settings
+                .get(area as usize)
+                .map(|s| if s.cluster <= 0 { 0 } else { s.cluster })
+                .unwrap_or(0),
             None => 0,
         }
     }
@@ -1073,7 +1169,11 @@ impl MovementHost for BotWorldHost {
 
     fn area_contents(&self, area: i32) -> i32 {
         match &self.aas {
-            Some(a) => a.settings.get(area as usize).map(|s| s.contents).unwrap_or(0),
+            Some(a) => a
+                .settings
+                .get(area as usize)
+                .map(|s| s.contents)
+                .unwrap_or(0),
             None => 0,
         }
     }
@@ -1089,10 +1189,7 @@ impl MovementHost for BotWorldHost {
 // ---------------------------------------------------------------------------
 
 impl AlternativeRouteHost for BotWorldHost {
-    fn alternative_route_goals(
-        &self,
-        query: &AlternativeRouteQuery,
-    ) -> Vec<AlternativeGoal> {
+    fn alternative_route_goals(&self, query: &AlternativeRouteQuery) -> Vec<AlternativeGoal> {
         // Straight-line alternate: single midpoint goal that validates the
         // AAS contains a route. Real CTF alternate sets are staged; this
         // keeps the deathmatch alternate-setup path exercised.
@@ -1141,7 +1238,7 @@ impl DecisionHost for BotWorldHost {
 
     fn random(&self) -> f64 {
         let t = self.time;
-        ((t * 777.0).cos() * 0.5 + 0.5)
+        (t * 777.0).cos() * 0.5 + 0.5
     }
 
     fn reset_state(&self, state: &mut BotState) {
@@ -1293,7 +1390,7 @@ impl SeekHost for BotWorldHost {
         false
     }
 
-    fn movement_view_target(&self, state: &BotState, goal: &BotGoal) -> Option<Vec3> {
+    fn movement_view_target(&self, _state: &BotState, goal: &BotGoal) -> Option<Vec3> {
         Some(goal.origin)
     }
 
@@ -1313,7 +1410,17 @@ impl SeekHost for BotWorldHost {
     }
 
     fn roam_goal(&self, state: &BotState) -> Vec3 {
-        add3(state.origin, vec3(100.0, 0.0, 0.0))
+        let r = self.random_f64();
+        let offset = if r < 0.25 {
+            vec3(100.0, 0.0, 0.0)
+        } else if r < 0.5 {
+            vec3(0.0, 100.0, 0.0)
+        } else if r < 0.75 {
+            vec3(-100.0, 0.0, 0.0)
+        } else {
+            vec3(0.0, -100.0, 0.0)
+        };
+        add3(state.origin, offset)
     }
 }
 
@@ -1377,39 +1484,7 @@ impl BattleHost for BotWorldHost {
             *goal = g;
             return true;
         }
-        if self.aas.is_none() {
-            // No nav: roam in front.
-            goal.origin = add3(state.origin, vec3(100.0, 0.0, 0.0));
-            goal.area = 1;
-            goal.mins = vec3(-16.0, -16.0, -16.0);
-            goal.maxs = vec3(16.0, 16.0, 16.0);
-            goal.number = 1;
-            return true;
-        }
-        let asset = self.aas.as_ref().expect("present");
-        let mut best_idx = 1usize;
-        let mut best_dist = -1.0f32;
-        // Choose the farthest area within a threshold; randomize ties via host rng.
-        for (idx, area) in asset.areas.iter().enumerate().skip(1) {
-            let d = length3(sub3(area.center, state.origin));
-            // Travel-flag filter: skip water/lava areas unless bot can swim.
-            let setting = asset.settings.get(idx).copied();
-            if let Some(s) = setting {
-                if (s.contents & (8 | 16)) != 0 && !self.swimming(state) {
-                    continue;
-                }
-            }
-            if d > best_dist {
-                best_dist = d;
-                best_idx = idx;
-            }
-        }
-        let center = asset.areas[best_idx].center;
-        goal.origin = center;
-        goal.area = best_idx as i32;
-        goal.mins = vec3(-16.0, -16.0, -16.0);
-        goal.maxs = vec3(16.0, 16.0, 16.0);
-        goal.number = best_idx as i32;
+        *goal = self.pick_goal(state);
         true
     }
 
@@ -1579,7 +1654,11 @@ impl BotWorldHost {
     }
 
     /// Trace helper exposed for `simulation_misc`-style NavWorld adapters.
-    pub fn nav_trace_for(&self, start: Vec3, end: Vec3) -> quake_bots::navigation::graph_build::TraceOutcome {
+    pub fn nav_trace_for(
+        &self,
+        start: Vec3,
+        end: Vec3,
+    ) -> quake_bots::navigation::graph_build::TraceOutcome {
         let r = self.bsp_trace(start, end, 0, -1);
         quake_bots::navigation::graph_build::TraceOutcome {
             start_solid: r.solidity == "start-solid",
@@ -1609,7 +1688,11 @@ impl quake_bots::navigation::graph_build::NavWorld for BotWorldHost {
         self.nav_trace_for(start, end)
     }
 
-    fn contents_for(&self, _profile: &quake_bots::navigation::NavigationProfile, point: Vec3) -> u32 {
+    fn contents_for(
+        &self,
+        _profile: &quake_bots::navigation::NavigationProfile,
+        point: Vec3,
+    ) -> u32 {
         self.nav_contents_for(point)
     }
 }

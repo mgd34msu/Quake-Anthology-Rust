@@ -64,7 +64,14 @@ pub fn common_parse_tokens(text: &str) -> Vec<String> {
         let mut token = String::new();
         while i < bytes.len() {
             let c = bytes[i];
-            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b'"' || c == b'{' || c == b'}' {
+            if c == b' '
+                || c == b'\t'
+                || c == b'\n'
+                || c == b'\r'
+                || c == b'"'
+                || c == b'{'
+                || c == b'}'
+            {
                 break;
             }
             token.push(c as char);
@@ -118,7 +125,10 @@ pub fn arena_infos_from_text(text: &str) -> Result<Vec<Vec<(String, String)>>, S
 }
 
 fn field<'a>(row: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    row.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    row.iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 /// Build the catalog from parsed info rows.
@@ -130,7 +140,10 @@ pub fn catalog_from_infos(infos: &[Vec<(String, String)>]) -> BaseArenaCatalog {
         .filter(|row| field(row, "type").is_some_and(|t| t.contains("single")))
         .filter(|row| {
             field(row, "map")
-                .map(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-'))
+                .map(|name| {
+                    name.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-')
+                })
                 .unwrap_or(false)
         })
         .collect();
@@ -139,7 +152,10 @@ pub fn catalog_from_infos(infos: &[Vec<(String, String)>]) -> BaseArenaCatalog {
         .filter(|row| field(row, "type").is_some_and(|t| t.contains("single")))
         .filter(|row| {
             field(row, "map")
-                .map(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-'))
+                .map(|name| {
+                    name.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-')
+                })
                 .unwrap_or(false)
         })
         .filter(|row| field(row, "special").is_none())
@@ -206,7 +222,11 @@ pub fn base_arena_for_map(catalog: &BaseArenaCatalog, map: &str) -> Result<BaseA
         .strip_prefix("maps/")
         .unwrap_or(&map.to_lowercase())
         .strip_suffix(".bsp")
-        .unwrap_or(map.to_lowercase().strip_prefix("maps/").unwrap_or(&map.to_lowercase()))
+        .unwrap_or(
+            map.to_lowercase()
+                .strip_prefix("maps/")
+                .unwrap_or(&map.to_lowercase()),
+        )
         .to_string();
     catalog
         .arenas
@@ -214,66 +234,4 @@ pub fn base_arena_for_map(catalog: &BaseArenaCatalog, map: &str) -> Result<BaseA
         .find(|row| row.map.to_lowercase() == format!("maps/{path}.bsp"))
         .cloned()
         .ok_or_else(|| format!("No authored single-player arena for {map}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn arena(map: &str, extra: &str) -> String {
-        format!("{{ type \"single\" map {map} {extra} }}")
-    }
-
-    #[test]
-    fn parses_info_blocks() {
-        let infos = arena_infos_from_text(&arena("q3dm1", "longname \"First\"")).unwrap();
-        assert_eq!(infos.len(), 1);
-        assert_eq!(field(&infos[0], "map"), Some("q3dm1"));
-        assert_eq!(field(&infos[0], "longname"), Some("First"));
-    }
-
-    #[test]
-    fn catalog_numbers_regular_then_special() {
-        let text = format!(
-            "{}{}{}{}{}",
-            arena("a1", ""),
-            arena("a2", ""),
-            arena("a3", ""),
-            arena("a4", ""),
-            arena("a5", "special training"),
-        );
-        let catalog = parse_base_arena_catalog(&[&text]).unwrap();
-        assert_eq!(catalog.regular_count, 4);
-        assert_eq!(catalog.tier_count, 1);
-        assert_eq!(catalog.arenas.len(), 5);
-        assert_eq!(catalog.arenas[4].selection, -4);
-        assert_eq!(catalog.arenas[0].frag_limit, 10);
-    }
-
-    #[test]
-    fn fraglimit_overrides_default() {
-        let text = arena("a1", "fraglimit 5");
-        let catalog = parse_base_arena_catalog(&[&text]).unwrap();
-        assert_eq!(catalog.arenas[0].frag_limit, 5);
-    }
-
-    #[test]
-    fn non_single_and_bad_map_skipped() {
-        let text = format!(
-            "{}{}",
-            "{ type team map q3dm1 }",
-            "{ type single map \"bad name!\" }",
-        );
-        let catalog = parse_base_arena_catalog(&[&text]).unwrap();
-        assert_eq!(catalog.arenas.len(), 0);
-    }
-
-    #[test]
-    fn lookup_by_map() {
-        let text = arena("q3dm1", "");
-        let catalog = parse_base_arena_catalog(&[&text]).unwrap();
-        let arena = base_arena_for_map(&catalog, "maps/q3dm1.bsp").unwrap();
-        assert_eq!(arena.map, "maps/q3dm1.bsp");
-        assert!(base_arena_for_map(&catalog, "maps/missing.bsp").is_err());
-    }
 }

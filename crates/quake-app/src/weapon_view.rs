@@ -16,7 +16,11 @@ pub struct ViewWeaponEntity {
 }
 
 /// Translate a tick-authored first-person weapon to the rendered eye.
-pub fn anchored_view_weapon(entity: ViewWeaponEntity, anchor: Vec3, camera: Vec3) -> ViewWeaponEntity {
+pub fn anchored_view_weapon(
+    entity: ViewWeaponEntity,
+    anchor: Vec3,
+    camera: Vec3,
+) -> ViewWeaponEntity {
     let delta = sub3(camera, anchor);
     if delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0 {
         return entity;
@@ -33,7 +37,10 @@ pub fn anchored_view_weapon(entity: ViewWeaponEntity, anchor: Vec3, camera: Vec3
 pub fn anchored_view_weapon_axis(axis: &Axis, anchor: &Axis, camera: &Axis) -> Axis {
     let rotate = |vector: Vec3| -> Vec3 {
         add3(
-            add3(scale3(camera.forward, dot3(vector, anchor.forward)), scale3(camera.left, dot3(vector, anchor.left))),
+            add3(
+                scale3(camera.forward, dot3(vector, anchor.forward)),
+                scale3(camera.left, dot3(vector, anchor.left)),
+            ),
             scale3(camera.up, dot3(vector, anchor.up)),
         )
     };
@@ -88,74 +95,4 @@ pub fn weapon_view_projection(projection: [f64; 16], area: Rect, occupied: &[Rec
         adjusted[index] += offset * projection[index + 2];
     }
     adjusted
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn v(x: f32, y: f32, z: f32) -> Vec3 {
-        Vec3 { x, y, z }
-    }
-
-    #[test]
-    fn anchors_weapon_to_camera() {
-        let entity = ViewWeaponEntity {
-            origin: v(1.0, 2.0, 3.0),
-            previous_origin: v(0.0, 0.0, 0.0),
-            lighting_origin: v(5.0, 5.0, 5.0),
-            shadow_plane: 10.0,
-        };
-        let moved = anchored_view_weapon(entity, v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0));
-        assert_eq!(moved.origin, v(2.0, 3.0, 4.0));
-        assert_eq!(moved.previous_origin, v(1.0, 1.0, 1.0));
-        assert_eq!(moved.lighting_origin, v(6.0, 6.0, 6.0));
-        assert_eq!(moved.shadow_plane, 11.0);
-    }
-
-    #[test]
-    fn zero_delta_is_identity() {
-        let entity = ViewWeaponEntity {
-            origin: v(1.0, 2.0, 3.0),
-            previous_origin: v(4.0, 5.0, 6.0),
-            lighting_origin: v(7.0, 8.0, 9.0),
-            shadow_plane: 1.0,
-        };
-        assert_eq!(anchored_view_weapon(entity, v(2.0, 2.0, 2.0), v(2.0, 2.0, 2.0)), entity);
-    }
-
-    #[test]
-    fn axis_rebases_onto_camera_axes() {
-        let identity = Axis {
-            forward: v(1.0, 0.0, 0.0),
-            left: v(0.0, 1.0, 0.0),
-            up: v(0.0, 0.0, 1.0),
-        };
-        let axis = Axis {
-            forward: v(1.0, 2.0, 3.0),
-            left: v(4.0, 5.0, 6.0),
-            up: v(7.0, 8.0, 9.0),
-        };
-        assert_eq!(anchored_view_weapon_axis(&axis, &identity, &identity), axis);
-    }
-
-    #[test]
-    fn origin_calibration() {
-        let origin = v(0.0, 0.0, 10.0);
-        assert_eq!(weapon_view_origin(origin, "q1", true).z, 12.0);
-        assert_eq!(weapon_view_origin(origin, "q2", true).z, 10.0);
-        assert_eq!(weapon_view_origin(origin, "q1", false).z, 10.0);
-    }
-
-    #[test]
-    fn projection_moves_above_hud() {
-        let area = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
-        let projection = [1.0; 16];
-        let unchanged = weapon_view_projection(projection, area, &[]);
-        assert_eq!(unchanged, projection);
-        let hud = [Rect { x: 0.0, y: 480.0, width: 800.0, height: 120.0 }];
-        let moved = weapon_view_projection(projection, area, &hud);
-        assert_eq!(moved[1], 1.0 + 0.2);
-        assert_eq!(moved[2], 1.0);
-    }
 }

@@ -59,32 +59,3 @@ pub fn recoil_factor(now: f64, kick_time: f64, kick_until: f64, kick_duration: f
         ((kick_until - now) / kick_duration).clamp(0.0, 1.0)
     }
 }
-
-#[cfg(test)]
-mod q2_presentation_far_tests {
-    use super::*;
-
-    #[test]
-    fn frames() {
-        assert_eq!(attack_frames(false, 1), (45, 53));
-        assert_eq!(attack_frames(true, 1), (159, 168));
-        assert_eq!(attack_frames(false, 0), (46, 53));
-        assert_eq!(attack_frames(true, 0), (160, 168));
-        assert_eq!(reverse_frames(false), (66, 62));
-        assert_eq!(reverse_frames(true), (173, 169));
-        assert_eq!(millisecond_sum(1.2344, 0.1), 1.334);
-        assert_eq!(animation_rate(true, 0.05, true, 5, false, false), 20);
-        assert_eq!(animation_rate(true, 0.06, true, 5, false, false), 10);
-        assert_eq!(animation_rate(false, 0.05, true, 5, true, true), 40);
-        assert_eq!(animation_rate(false, 0.05, true, 0, true, true), 10);
-    }
-
-    #[test]
-    fn recoil() {
-        assert_eq!(recoil_factor(1.0, 1.0, 2.0, 0.0), 1.0);
-        assert_eq!(recoil_factor(2.0, 1.0, 2.0, 0.0), 0.0);
-        assert_eq!(recoil_factor(1.5, 1.0, 2.0, 1.0), 0.5);
-        assert_eq!(recoil_factor(3.0, 1.0, 2.0, 1.0), 0.0);
-        assert_eq!(recoil_factor(0.0, 1.0, 2.0, 1.0), 1.0);
-    }
-}

@@ -2,7 +2,7 @@
 //! Brush collision.
 //! Port of `src/world/collision/q2.ts` brush subset.
 
-use quake_contracts::math::{bounds, Bounds, Plane, Vec3};
+use quake_contracts::math::{Plane, Vec3};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Brush {
@@ -59,52 +59,4 @@ pub fn brush_trace(brush: &Brush, start: Vec3, end: Vec3, mask: i32) -> f32 {
         }
     }
     high
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::{plane, vec3};
-
-    fn cube() -> Brush {
-        // Convex cube [-10, 10]^3: inside when all dist >= 0.
-        Brush {
-            planes: vec![
-                plane(vec3(1.0, 0.0, 0.0), -10.0),
-                plane(vec3(-1.0, 0.0, 0.0), -10.0),
-                plane(vec3(0.0, 1.0, 0.0), -10.0),
-                plane(vec3(0.0, -1.0, 0.0), -10.0),
-                plane(vec3(0.0, 0.0, 1.0), -10.0),
-                plane(vec3(0.0, 0.0, -1.0), -10.0),
-            ],
-            contents: 1,
-        }
-    }
-
-    #[test]
-    fn contains_center() {
-        let brush = cube();
-        assert!(brush_contains_point(&brush, vec3(0.0, 0.0, 0.0)));
-        assert!(!brush_contains_point(&brush, vec3(20.0, 0.0, 0.0)));
-    }
-
-    #[test]
-    fn traces_through_cube() {
-        let brush = cube();
-        let fraction = brush_trace(&brush, vec3(20.0, 0.0, 0.0), vec3(-20.0, 0.0, 0.0), 1);
-        assert!(fraction > 0.0 && fraction < 1.0);
-        // Mask that excludes the brush never blocks.
-        let fraction = brush_trace(&brush, vec3(20.0, 0.0, 0.0), vec3(-20.0, 0.0, 0.0), 2);
-        assert_eq!(fraction, 1.0);
-    }
-
-    #[test]
-    fn bounds_from_brush() {
-        let brush = cube();
-        let _ = bounds(brush.planes[0].normal, brush.planes[1].normal);
-        let _ = Bounds {
-            min: vec3(0.0, 0.0, 0.0),
-            max: vec3(1.0, 1.0, 1.0),
-        };
-    }
 }

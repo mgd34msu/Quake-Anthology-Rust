@@ -26,11 +26,19 @@ fn f(x: f64) -> f64 {
 }
 /// TS `minimum`: `b < a ? b : a` (NaN `b` yields `a`).
 fn minimum(a: f64, b: f64) -> f64 {
-    if b < a { b } else { a }
+    if b < a {
+        b
+    } else {
+        a
+    }
 }
 /// TS `maximum`: `a < b ? b : a`.
 fn maximum(a: f64, b: f64) -> f64 {
-    if a < b { b } else { a }
+    if a < b {
+        b
+    } else {
+        a
+    }
 }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     f(f(f(a[0] * b[0]) + f(a[1] * b[1])) + f(a[2] * b[2]))
@@ -214,7 +222,11 @@ pub fn visible_enemy_by_trace(
     let start = vadd(body_origin, [0.0, 0.0, view_height]);
     let end = vadd(
         enemy_origin,
-        [0.0, 0.0, enemy_view_height.unwrap_or(DEFAULT_ENEMY_VIEW_HEIGHT)],
+        [
+            0.0,
+            0.0,
+            enemy_view_height.unwrap_or(DEFAULT_ENEMY_VIEW_HEIGHT),
+        ],
     );
     host.trace(start, end, None, VISIBLE_TRACE_MASK).fraction == 1.0
 }
@@ -241,8 +253,7 @@ pub fn steer_q2_alternate_fly(
         input.state.fly_pinned = false;
         let offset_ms = host.time_milliseconds(3000, 10000);
         input.state.fly_position_time = crate::q2_fly::fly_deadline(input.now, offset_ms);
-        input.state.fly_ideal_position =
-            ideal_hover(input, host);
+        input.state.fly_ideal_position = ideal_hover(input, host);
     }
     let (direction, length) = crate::q2_alternate_fly::normal(input.body_velocity);
     if direction[0].is_nan() || direction[1].is_nan() || direction[2].is_nan() {
@@ -288,7 +299,11 @@ pub fn steer_q2_alternate_fly(
     };
     let wanted_position = if input.state.fly_pinned {
         input.state.fly_ideal_position
-    } else if input.state.pathing.is_some() || input.combat_point || input.has_sound_target || input.lost_sight {
+    } else if input.state.pathing.is_some()
+        || input.combat_point
+        || input.has_sound_target
+        || input.lost_sight
+    {
         target
     } else {
         vadd(
@@ -302,7 +317,11 @@ pub fn steer_q2_alternate_fly(
         Some(([-8.0, -8.0, -8.0], [8.0, 8.0, 8.0])),
         crate::q2_alternate_fly::SOLID_MASK,
     );
-    let wanted_position = if fit.all_solid { wanted_position } else { fit.end };
+    let wanted_position = if fit.all_solid {
+        wanted_position
+    } else {
+        fit.end
+    };
     let mut difference = vsub(wanted_position, input.body_origin);
     if difference[2] > input.body_bounds.0[2] && difference[2] < input.body_bounds.1[2] {
         difference[2] = 0.0;
@@ -311,8 +330,7 @@ pub fn steer_q2_alternate_fly(
     let mut wanted_direction = wanted_direction0;
     // ideal yaw tracking (director owns ideal_yaw when manual)
     if !input.manual_steering {
-        let (dir, _) =
-            crate::q2_alternate_fly::normal(vsub(target, input.body_origin));
+        let (dir, _) = crate::q2_alternate_fly::normal(vsub(target, input.body_origin));
         input.ideal_yaw = crate::q2_alternate_fly::yaw(dir);
     }
     // Obstruction trace; forward/right frame reused by dodge + speed.
@@ -354,12 +372,11 @@ pub fn steer_q2_alternate_fly(
             f(f(0.84) + f(f(0.08) * f(current_speed / input.state.fly_speed))),
         )
     };
-    let mut final_direction =
-        if direction[0] == 0.0 && direction[1] == 0.0 && direction[2] == 0.0 {
-            wanted_direction
-        } else {
-            direction
-        };
+    let mut final_direction = if direction[0] == 0.0 && direction[1] == 0.0 && direction[2] == 0.0 {
+        wanted_direction
+    } else {
+        direction
+    };
     if final_direction[0].is_nan() || final_direction[1].is_nan() || final_direction[2].is_nan() {
         return AlternateFlyResult::Fallback;
     }
@@ -418,15 +435,18 @@ pub fn steer_q2_alternate_fly(
     } else if current_speed < wanted_speed {
         current_speed = minimum(wanted_speed, f(current_speed + accel_step));
     }
-    if final_direction[0].is_nan() || final_direction[1].is_nan() || final_direction[2].is_nan() || current_speed.is_nan() {
+    if final_direction[0].is_nan()
+        || final_direction[1].is_nan()
+        || final_direction[2].is_nan()
+        || current_speed.is_nan()
+    {
         return AlternateFlyResult::Fallback;
     }
     // Pitch: TS `newPitch` defaults to 0 and the main path always
     // returns it (only the swimming / no-target holds return null).
     let mut new_pitch = 0.0;
     if input.enemy.is_some() && (input.state.fly_buzzard || input.medic) {
-        let (dir, _) =
-            crate::q2_alternate_fly::normal(vsub(input.body_origin, target));
+        let (dir, _) = crate::q2_alternate_fly::normal(vsub(input.body_origin, target));
         let mut desired = -crate::q2_alternate_fly::pitch(dir);
         if f(desired - input.body_angles[0]) > 180.0 {
             desired = f(desired - 360.0);
@@ -518,10 +538,7 @@ fn ideal_hover(input: &AlternateFlyInput, host: &dyn AlternateFlyHost) -> [f64; 
         f(host.random_float(-1.0, 1.0) * f(0.06))
     };
     let phi = f(gather.acos());
-    let distance = host.random_float(
-        input.state.fly_min_distance,
-        input.state.fly_max_distance,
-    );
+    let distance = host.random_float(input.state.fly_min_distance, input.state.fly_max_distance);
     crate::q2_alternate_fly::hover_offset(theta, phi, distance)
 }
 
@@ -558,10 +575,14 @@ fn dodge_direction(
     let dodged = if bottom_visible == top_visible {
         let front = vadd(origin, vscaled(forward, bounds.1));
         let side = vscaled(right, bounds.1);
-        let left_visible =
-            host.trace(vsub(front, side), wanted_position, None, mask).fraction == 1.0;
-        let right_visible =
-            host.trace(vadd(front, side), wanted_position, None, mask).fraction == 1.0;
+        let left_visible = host
+            .trace(vsub(front, side), wanted_position, None, mask)
+            .fraction
+            == 1.0;
+        let right_visible = host
+            .trace(vadd(front, side), wanted_position, None, mask)
+            .fraction
+            == 1.0;
         if left_visible != right_visible {
             if right_visible {
                 vadd(wanted_direction, right)

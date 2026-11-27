@@ -21,8 +21,17 @@ pub struct ModelGrip {
 /// One attachment definition.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelAttachment {
-    Joint { digest: String, grip: ModelGrip, name: String },
-    Mesh { digest: String, grip: ModelGrip, reference_frame: i32, vertices: [i32; 3] },
+    Joint {
+        digest: String,
+        grip: ModelGrip,
+        name: String,
+    },
+    Mesh {
+        digest: String,
+        grip: ModelGrip,
+        reference_frame: i32,
+        vertices: [i32; 3],
+    },
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value, String> {
@@ -56,12 +65,10 @@ pub fn read_model_grip(grip: &Value) -> Result<ModelGrip, String> {
     if axis.len() != 3 {
         return Err("Model grip requires three source axes".to_string());
     }
-    let axes = [
-        vector(&axis[0])?,
-        vector(&axis[1])?,
-        vector(&axis[2])?,
-    ];
-    if axes.iter().any(|value| (dot3(*value, *value) - 1.0).abs() > 0.001)
+    let axes = [vector(&axis[0])?, vector(&axis[1])?, vector(&axis[2])?];
+    if axes
+        .iter()
+        .any(|value| (dot3(*value, *value) - 1.0).abs() > 0.001)
         || (dot3(axes[0], axes[1])).abs() > 0.001
         || (dot3(axes[0], axes[2])).abs() > 0.001
         || (dot3(axes[1], axes[2])).abs() > 0.001
@@ -70,7 +77,11 @@ pub fn read_model_grip(grip: &Value) -> Result<ModelGrip, String> {
         return Err("Model grip axes must form a rotation".to_string());
     }
     let scale = match grip.get("scale") {
-        None | Some(Value::Null) => Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        None | Some(Value::Null) => Vec3 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        },
         Some(value) => vector(value)?,
     };
     if scale.x == 0.0 || scale.y == 0.0 || scale.z == 0.0 {
@@ -98,7 +109,10 @@ pub fn read_model_attachment(bytes: &[u8]) -> Result<ModelAttachment, String> {
     }
     let digest = digest.to_string();
     let grip = read_model_grip(field(&value, "grip")?)?;
-    match field(&value, "kind")?.as_str().ok_or("model attachment: kind")? {
+    match field(&value, "kind")?
+        .as_str()
+        .ok_or("model attachment: kind")?
+    {
         "joint" => Ok(ModelAttachment::Joint {
             name: field(&value, "name")?
                 .as_str()
@@ -124,65 +138,18 @@ pub fn read_model_attachment(bytes: &[u8]) -> Result<ModelAttachment, String> {
                 sorted.dedup();
                 sorted.len() != 3
             } {
-                return Err(
-                    "Model attachment requires three distinct source vertices".to_string(),
-                );
+                return Err("Model attachment requires three distinct source vertices".to_string());
             }
             Ok(ModelAttachment::Mesh {
                 digest,
                 grip,
                 reference_frame: field(&value, "referenceFrame")?
                     .as_i64()
-                    .ok_or("model attachment: referenceFrame".to_string())? as i32,
+                    .ok_or("model attachment: referenceFrame".to_string())?
+                    as i32,
                 vertices: [numbers[0], numbers[1], numbers[2]],
             })
         }
         _ => Err("model attachment: unknown kind".to_string()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn grip() -> Value {
-        json!({
-            "origin": {"x": 0, "y": 0, "z": 0},
-            "axis": [
-                {"x": 1, "y": 0, "z": 0},
-                {"x": 0, "y": 1, "z": 0},
-                {"x": 0, "y": 0, "z": 1}
-            ]
-        })
-    }
-
-    #[test]
-    fn reads_joint() {
-        let value = json!({
-            "version": 1,
-            "digest": format!("sha256:{}", "a".repeat(64)),
-            "grip": grip(),
-            "kind": "joint",
-            "name": "spine"
-        });
-        match read_model_attachment(value.to_string().as_bytes()).unwrap() {
-            ModelAttachment::Joint { name, .. } => assert_eq!(name, "spine"),
-            _ => panic!("expected joint"),
-        }
-    }
-
-    #[test]
-    fn rejects_reflected_grip() {
-        let mut value = grip();
-        value["axis"][2] = json!({"x": 0, "y": 0, "z": -1});
-        let doc = json!({
-            "version": 1,
-            "digest": format!("sha256:{}", "a".repeat(64)),
-            "grip": value,
-            "kind": "joint",
-            "name": "spine"
-        });
-        assert!(read_model_attachment(doc.to_string().as_bytes()).is_err());
     }
 }

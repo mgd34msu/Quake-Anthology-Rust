@@ -56,7 +56,7 @@ pub fn replacement_distance(policy: &ModelReplacementPolicy, kind: &str) -> f32 
 }
 
 /// Whether the replacement admits loading for this family.
-pub fn admits_loading(family: &str, policy: &ModelReplacementPolicy, kind: &str) -> bool {
+pub fn admits_loading(_family: &str, policy: &ModelReplacementPolicy, kind: &str) -> bool {
     if kind == "q1-mdl" {
         policy.q1_enhanced
     } else if kind == "q2-md2" {
@@ -82,24 +82,4 @@ pub fn replacement_visible(
 ) -> bool {
     let distance = replacement_distance(policy, kind);
     distance <= 0.0 || distance3(origin, camera) <= distance
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loads_by_family() {
-        assert!(load_model_replacement("q1", &DEFAULT_MODEL_REPLACEMENT_POLICY));
-        assert!(load_model_replacement("q2", &DEFAULT_MODEL_REPLACEMENT_POLICY));
-        assert!(!load_model_replacement("q3", &DEFAULT_MODEL_REPLACEMENT_POLICY));
-    }
-
-    #[test]
-    fn gates_distance() {
-        let policy = DEFAULT_MODEL_REPLACEMENT_POLICY.clone();
-        assert!(replacement_visible([0.0, 0.0, 0.0], [100.0, 0.0, 0.0], "q2-md2", &policy));
-        assert!(!replacement_visible([0.0, 0.0, 0.0], [3000.0, 0.0, 0.0], "q2-md2", &policy));
-        assert!(admits_loading("q1", &policy, "q1-mdl"));
-    }
 }

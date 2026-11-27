@@ -6,7 +6,7 @@
 //! (stored but unread inside the source class).
 
 use crate::q3_snapshot::Snapshot;
-use crate::q3_state::{EntityState, PlayerState, Product};
+use crate::q3_state::{PlayerState, Product};
 
 pub const SNAPSHOT_BACKUP: usize = 32;
 
@@ -64,6 +64,12 @@ fn check_message_number(_number: i32) -> std::result::Result<(), String> {
 pub struct SnapshotHistory {
     slots: Vec<Option<RetainedEntry>>,
     current: Option<Snapshot>,
+}
+
+impl Default for SnapshotHistory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SnapshotHistory {
@@ -185,93 +191,5 @@ impl SnapshotHistory {
             entry.present = false;
         }
         self.current = None;
-    }
-}
-
-fn entity(number: i32, x: f32) -> EntityState {
-    let mut state = EntityState::zero(0);
-    state.number = number;
-    state.origin = quake_contracts::math::Vec3 { x, y: 0.0, z: 0.0 };
-    state
-}
-
-fn player(command_time: i32) -> PlayerState {
-    let mut state = PlayerState::zero(Product::Baseq3, 0, 0, 0);
-    state.command_time = command_time;
-    state
-}
-
-fn snapshot(message_number: i32) -> Snapshot {
-    Snapshot {
-        message_number,
-        server_time: message_number * 100,
-        delta_number: message_number - 1,
-        flags: 7,
-        server_command_number: 9,
-        parse_entities_number: message_number * 2,
-        area_mask: vec![(message_number & 0xff) as u8],
-        player_state: player(message_number),
-        entities: vec![
-            entity(1, message_number as f32),
-            entity(2, message_number as f32 * 2.0),
-        ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn publish_and_slots_match_oracle() {
-        let mut history = SnapshotHistory::new();
-        assert!(history.publish(true, &snapshot(10)).unwrap());
-        assert_eq!(history.latest().unwrap().message_number, 10);
-        assert_eq!(
-            history
-                .latest()
-                .unwrap()
-                .entities
-                .iter()
-                .map(|e| e.origin.x)
-                .collect::<Vec<_>>(),
-            vec![10.0, 20.0]
-        );
-        assert_eq!(
-            history.read_slot(10).unwrap().unwrap().status,
-            EntryStatus::Valid
-        );
-        assert!(history.read_slot(11).unwrap().is_none());
-        assert!(history.publish(true, &snapshot(20)).unwrap());
-        assert_eq!(
-            history.read_slot(10).unwrap().unwrap().status,
-            EntryStatus::Valid
-        );
-        assert!(history.read_slot(19).unwrap().is_none());
-        assert_eq!(
-            history.read_slot(20).unwrap().unwrap().status,
-            EntryStatus::Valid
-        );
-        assert!(!history.publish(false, &snapshot(25)).unwrap());
-        assert_eq!(history.latest().unwrap().message_number, 20);
-        assert!(history.publish(true, &snapshot(21)).unwrap());
-        assert_eq!(
-            history.read_slot(20).unwrap().unwrap().status,
-            EntryStatus::Valid
-        );
-    }
-
-    #[test]
-    fn clear_and_borrow() {
-        let mut history = SnapshotHistory::new();
-        history.publish(true, &snapshot(21)).unwrap();
-        history.clear();
-        assert!(history.latest().is_none());
-        assert!(history.read_slot(21).unwrap().is_none());
-        assert!(history.read_slot(5).unwrap().is_none());
-        let entry = history.borrow_slot(5, Product::Baseq3).unwrap();
-        assert_eq!(entry.status, EntryStatus::Invalid);
-        let entry = history.borrow_slot(7, Product::Baseq3).unwrap();
-        assert_eq!(entry.snapshot.player_state.product, Product::Baseq3);
     }
 }

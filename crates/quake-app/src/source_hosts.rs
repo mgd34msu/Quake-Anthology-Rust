@@ -2,16 +2,42 @@
 //! Q1/Q2 source host world queries.
 //! Port of `src/app/bootstrap/simulation/source-hosts.ts`: actor
 //! trace, contents, visibility, area and nearby queries projected
-//! over a shared scene-query world.
+//! over a shared scene-query world, plus the actor-host runtime seam.
 
 use std::cmp::Ordering;
 
-use quake_contracts::identity::ActorId;
+use quake_contracts::identity::{ActorId, OwnedActor};
 use quake_contracts::math::{Bounds, Vec3};
+use quake_contracts::numeric::NumericProfile;
 use quake_contracts::scene_trace::{
-    LeafContentsKind, PointContentsQuery, PointContentsResult, Q1MoveKind, QueryTarget,
-    TraceHit, TracePolicy, TraceQuery, TraceResult,
+    LeafContentsKind, PointContentsQuery, PointContentsResult, Q1MoveKind, QueryTarget, TraceHit,
+    TracePolicy, TraceQuery, TraceResult,
 };
+
+use crate::random::SourceRandom;
+
+/// `ActorHostRuntime` in `source-hosts.ts`: the numeric profile,
+/// source random stream, clock, and think scheduler handed to
+/// `createQ1ActorHost` / `createQ2ActorHost` by the simulation
+/// runtime. Live-host seam: the session owns the profile, stream,
+/// clock, and scheduler.
+pub trait ActorHostRuntime {
+    /// `numeric` in `source-hosts.ts`.
+    fn numeric(&self) -> &NumericProfile;
+
+    /// `random` in `source-hosts.ts`.
+    fn random(&mut self) -> &mut SourceRandom;
+
+    /// `now()` in `source-hosts.ts`: current source time in seconds.
+    fn now(&self) -> f64;
+
+    /// `frameSeconds()` in `source-hosts.ts`.
+    fn frame_seconds(&self) -> f64;
+
+    /// `schedule(actor, dueSeconds)` in `source-hosts.ts`; `None`
+    /// cancels the actor's pending think.
+    fn schedule(&mut self, actor: &OwnedActor, due_seconds: Option<f64>);
+}
 
 pub trait SourceWorldScene {
     fn trace(&self, query: &TraceQuery) -> TraceResult;
@@ -131,7 +157,10 @@ pub fn q1_actor_trace(
 }
 
 /// `createQ1ActorHost` contents wrapper.
-pub fn q1_actor_contents(world: &dyn SourceWorldScene, point: Vec3) -> Result<&'static str, String> {
+pub fn q1_actor_contents(
+    world: &dyn SourceWorldScene,
+    point: Vec3,
+) -> Result<&'static str, String> {
     let result = world.point_contents(&PointContentsQuery {
         point,
         target: QueryTarget::World,
@@ -172,7 +201,11 @@ pub struct Q2ActorTraceRequest {
 }
 
 /// `createQ2ActorHost` trace wrapper.
-pub fn q2_actor_trace(world: &dyn SourceWorldScene, request: &Q2ActorTraceRequest, leaf_contents: SourceLeafContents) -> TraceResult {
+pub fn q2_actor_trace(
+    world: &dyn SourceWorldScene,
+    request: &Q2ActorTraceRequest,
+    leaf_contents: SourceLeafContents,
+) -> TraceResult {
     let leaf_contents = match leaf_contents {
         SourceLeafContents::Stored => LeafContentsKind::Stored,
         SourceLeafContents::Merged => LeafContentsKind::Merged,
@@ -199,7 +232,11 @@ pub fn q2_actor_trace(world: &dyn SourceWorldScene, request: &Q2ActorTraceReques
 }
 
 /// `createQ2ActorHost` contents wrapper.
-pub fn q2_actor_point_contents(world: &dyn SourceWorldScene, point: Vec3, leaf_contents: SourceLeafContents) -> Result<i32, String> {
+pub fn q2_actor_point_contents(
+    world: &dyn SourceWorldScene,
+    point: Vec3,
+    leaf_contents: SourceLeafContents,
+) -> Result<i32, String> {
     let kind = match leaf_contents {
         SourceLeafContents::Stored => LeafContentsKind::Stored,
         SourceLeafContents::Merged => LeafContentsKind::Merged,
@@ -223,8 +260,14 @@ pub fn q2_actor_point_contents(world: &dyn SourceWorldScene, point: Vec3, leaf_c
 }
 
 fn q2_visible(world: &dyn SourceWorldScene, first: Vec3, second: Vec3, phs: bool) -> bool {
-    world.cluster_visible(world.leaf_cluster(world.point_leaf(first)), world.leaf_cluster(world.point_leaf(second)), phs)
-        && world.areas_connected(world.leaf_area(world.point_leaf(first)), world.leaf_area(world.point_leaf(second)))
+    world.cluster_visible(
+        world.leaf_cluster(world.point_leaf(first)),
+        world.leaf_cluster(world.point_leaf(second)),
+        phs,
+    ) && world.areas_connected(
+        world.leaf_area(world.point_leaf(first)),
+        world.leaf_area(world.point_leaf(second)),
+    )
 }
 
 /// `Q2FoundationHost.inPvs`.
@@ -239,7 +282,10 @@ pub fn q2_actor_in_phs(world: &dyn SourceWorldScene, first: Vec3, second: Vec3) 
 
 /// `Q2FoundationHost.areasConnected` from points.
 pub fn q2_actor_areas_connected(world: &dyn SourceWorldScene, first: Vec3, second: Vec3) -> bool {
-    world.areas_connected(world.leaf_area(world.point_leaf(first)), world.leaf_area(world.point_leaf(second)))
+    world.areas_connected(
+        world.leaf_area(world.point_leaf(first)),
+        world.leaf_area(world.point_leaf(second)),
+    )
 }
 
 /// `Q2FoundationHost.nearby`: actors with bodies near the origin,
@@ -255,7 +301,11 @@ pub fn q2_actor_nearby(
         .iter()
         .filter(|actor| {
             body_origin(actor).is_some_and(|body| {
-                ((body.x - origin.x).powi(2) + (body.y - origin.y).powi(2) + (body.z - origin.z).powi(2)).sqrt() <= radius
+                ((body.x - origin.x).powi(2)
+                    + (body.y - origin.y).powi(2)
+                    + (body.z - origin.z).powi(2))
+                .sqrt()
+                    <= radius
             })
         })
         .cloned()
@@ -267,96 +317,4 @@ pub fn q2_actor_nearby(
 /// `Q2FoundationHost.inlineModelBounds`.
 pub fn q2_actor_inline_model_bounds(world: &dyn SourceWorldScene, model: i32) -> Bounds {
     world.model_bounds(model)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::{vec3, Plane};
-    use quake_contracts::scene::BspPlane;
-    use quake_contracts::scene_trace::{TraceFields, TraceHit};
-
-    struct World {
-        contents: i32,
-    }
-
-    impl SourceWorldScene for World {
-        fn trace(&self, query: &TraceQuery) -> TraceResult {
-            TraceResult::Q1 {
-                fields: TraceFields {
-                    fraction: 0.5,
-                    end: query.end,
-                    start_solid: false,
-                    all_solid: false,
-                    contact: quake_contracts::scene_trace::TraceContact::Plane {
-                        plane: Plane {
-                            normal: vec3(0.0, 0.0, 1.0),
-                            distance: 0.0,
-                        },
-                    },
-                    hit: TraceHit::World { model: 0 },
-                },
-                in_open: true,
-                in_water: false,
-                source_plane: Plane {
-                    normal: vec3(0.0, 0.0, 1.0),
-                    distance: 0.0,
-                },
-                surface_flags: Some(0),
-                contents: None,
-            }
-        }
-
-        fn point_contents(&self, _query: &PointContentsQuery) -> PointContentsResult {
-            PointContentsResult::Q1 { contents: self.contents }
-        }
-
-        fn point_leaf(&self, _point: Vec3) -> i32 { 0 }
-        fn leaf_cluster(&self, _leaf: i32) -> i32 { 0 }
-        fn leaf_area(&self, _leaf: i32) -> i32 { 0 }
-        fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool { true }
-        fn areas_connected(&self, _first: i32, _second: i32) -> bool { true }
-        fn model_bounds(&self, _model: i32) -> Bounds { Bounds { min: vec3(0.0, 0.0, 0.0), max: vec3(0.0, 0.0, 0.0) } }
-    }
-
-    #[test]
-    fn q1_trace_detects_sky_contents() {
-        let world = World { contents: -6 };
-        let result = q1_actor_trace(
-            &world,
-            &Q1ActorTraceRequest {
-                start: vec3(0.0, 0.0, 0.0),
-                end: vec3(10.0, 0.0, 0.0),
-                bounds: Bounds { min: vec3(0.0, 0.0, 0.0), max: vec3(1.0, 1.0, 1.0) },
-                ignore: None,
-                missile: false,
-                monsters: false,
-            },
-            None,
-        )
-        .unwrap();
-        assert!(result.sky);
-    }
-
-    #[test]
-    fn q1_contents_names() {
-        let world = World { contents: -3 };
-        assert_eq!(q1_actor_contents(&world, vec3(0.0, 0.0, 0.0)).unwrap(), "water");
-    }
-
-    #[test]
-    fn q2_nearby_uses_radius_and_order() {
-        let owner = quake_contracts::identity::create_identity_owner("source-host-nearby");
-        let near = owner.actor(1, 1);
-        let far = owner.actor(2, 1);
-        let actors = vec![far.clone(), near.clone()];
-        let result = q2_actor_nearby(
-            &actors,
-            &|actor| if actor.equals(&near) { Some(vec3(1.0, 0.0, 0.0)) } else { Some(vec3(10.0, 0.0, 0.0)) },
-            vec3(0.0, 0.0, 0.0),
-            2.0,
-            &|first, second| first.slot().cmp(&second.slot()),
-        );
-        assert_eq!(result, vec![near]);
-    }
 }

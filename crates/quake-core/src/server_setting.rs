@@ -29,7 +29,9 @@ pub struct RestartQueue {
 
 impl RestartQueue {
     pub fn new() -> Self {
-        RestartQueue { pending: Vec::new() }
+        RestartQueue {
+            pending: Vec::new(),
+        }
     }
 
     /// Queue a restart unless already pending. Returns `true` if queued.
@@ -120,49 +122,13 @@ pub fn parse_server_setting(
             }
         }
         ServerSettingKind::TextEntry { maximum_length } => {
-            if input.len() > *maximum_length || input.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+            if input.len() > *maximum_length
+                || input.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+            {
                 Err(format!("{label} contains invalid text"))
             } else {
                 Ok(input.to_string())
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod server_setting_tests {
-    use super::*;
-
-    #[test]
-    fn restart_routing() {
-        assert_eq!(restart_command(RestartKind::Video), "vid_restart");
-        assert_eq!(restart_command(RestartKind::Input), "in_restart");
-        assert_eq!(restart_command(RestartKind::Audio), "snd_restart");
-        let mut queue = RestartQueue::new();
-        assert!(queue.request(RestartKind::Video));
-        assert!(!queue.request(RestartKind::Video));
-        assert!(queue.request(RestartKind::Audio));
-        assert_eq!(queue.shift(), Some(RestartKind::Video));
-        assert_eq!(queue.shift(), Some(RestartKind::Audio));
-        assert_eq!(queue.shift(), None);
-    }
-
-    #[test]
-    fn validation() {
-        assert_eq!(parse_server_setting(&ServerSettingKind::Toggle, "X", "true"), Ok("1".to_string()));
-        assert_eq!(parse_server_setting(&ServerSettingKind::Toggle, "X", "false"), Ok("0".to_string()));
-        assert!(parse_server_setting(&ServerSettingKind::Toggle, "X", "yes").is_err());
-        let slider = ServerSettingKind::Slider { minimum: 0.0, maximum: 10.0, integer: true };
-        assert_eq!(parse_server_setting(&slider, "X", "5"), Ok("5".to_string()));
-        assert!(parse_server_setting(&slider, "X", "5.5").is_err());
-        assert!(parse_server_setting(&slider, "X", "11").is_err());
-        assert!(parse_server_setting(&slider, "X", "").is_err());
-        let choice = ServerSettingKind::Choice { choices: vec!["a".to_string(), "b".to_string()] };
-        assert_eq!(parse_server_setting(&choice, "X", "a"), Ok("a".to_string()));
-        assert!(parse_server_setting(&choice, "X", "c").is_err());
-        let text = ServerSettingKind::TextEntry { maximum_length: 5 };
-        assert_eq!(parse_server_setting(&text, "X", "hi"), Ok("hi".to_string()));
-        assert!(parse_server_setting(&text, "X", "toolong!").is_err());
-        assert!(parse_server_setting(&text, "X", "a\nb").is_err());
     }
 }

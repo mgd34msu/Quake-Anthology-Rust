@@ -22,8 +22,8 @@
 //! them through the per-codec parameter structs.
 
 use crate::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
-use crate::q2_wire::{q2_codec_support, q2_opcode, Q2CodecSupport, Q2WireCodec};
 use crate::q2_vanilla::{Q2FrameWriteParams, Q2PlayerState};
+use crate::q2_wire::{q2_codec_support, q2_opcode, Q2CodecSupport, Q2WireCodec};
 
 /// `ServerDataParamsT` (`codecs/codec.ts`): unified wire parameters.
 /// Optional fields are `None` when the selected codec does not
@@ -162,7 +162,9 @@ pub struct Q2CodecDispatch {
 impl Q2CodecDispatch {
     /// `new Q2WireCodec(offeredProtocol)`.
     pub fn new(protocol: Q2ChannelProtocol) -> Result<Self, String> {
-        Ok(Self { inner: Q2WireCodec::new(protocol)? })
+        Ok(Self {
+            inner: Q2WireCodec::new(protocol)?,
+        })
     }
 
     /// Selected protocol identity.
@@ -295,7 +297,9 @@ pub fn decode_with_q2_dispatch<T>(
 // Unified <-> per-codec conversions (`codecs/codec.ts` parameters).
 
 /// Vanilla `ServerDataParamsT` from the unified params.
-pub fn to_vanilla_server_params(params: &ServerDataParams) -> crate::q2_vanilla::Q2ServerDataParams {
+pub fn to_vanilla_server_params(
+    params: &ServerDataParams,
+) -> crate::q2_vanilla::Q2ServerDataParams {
     crate::q2_vanilla::Q2ServerDataParams {
         servercount: params.servercount,
         attractloop: params.attractloop,
@@ -319,7 +323,10 @@ pub fn to_r1_server_params(params: &ServerDataParams) -> crate::q2_r1_codec::R1Q
 }
 
 /// Q2Pro `ServerDataParamsT` from the unified params.
-pub fn to_q2pro_server_params(params: &ServerDataParams, minor_version: i64) -> crate::q2_pro_codec::Q2ProServerDataParams {
+pub fn to_q2pro_server_params(
+    params: &ServerDataParams,
+    minor_version: i64,
+) -> crate::q2_pro_codec::Q2ProServerDataParams {
     crate::q2_pro_codec::Q2ProServerDataParams {
         servercount: params.servercount,
         attractloop: params.attractloop,
@@ -336,7 +343,9 @@ pub fn to_q2pro_server_params(params: &ServerDataParams, minor_version: i64) -> 
 }
 
 /// Rerelease `ServerDataParamsT` from the unified params.
-pub fn to_rerelease_server_params(params: &ServerDataParams) -> crate::q2_rerelease_codec::RereleaseServerDataParams {
+pub fn to_rerelease_server_params(
+    params: &ServerDataParams,
+) -> crate::q2_rerelease_codec::RereleaseServerDataParams {
     crate::q2_rerelease_codec::RereleaseServerDataParams {
         servercount: params.servercount,
         attractloop: params.attractloop,
@@ -417,7 +426,9 @@ pub fn from_q2pro_read(read: &crate::q2_pro_codec::Q2ProServerData) -> ServerDat
 }
 
 /// Unified read result from the rerelease wire.
-pub fn from_rerelease_read(read: &crate::q2_rerelease_codec::RereleaseServerData) -> ServerDataReadResult {
+pub fn from_rerelease_read(
+    read: &crate::q2_rerelease_codec::RereleaseServerData,
+) -> ServerDataReadResult {
     ServerDataReadResult {
         server_fps: Some(read.server_fps),
         wire_flags: Some(read.wire_flags),
@@ -446,7 +457,11 @@ pub fn from_batch_move(batch: &crate::q2_client_messages::BatchMove) -> ClcBatch
         frames: batch
             .frames
             .iter()
-            .map(|frame| ClcBatchMoveFrame { cmds: vec![crate::q2_client_messages::BatchMoveFrame { cmds: frame.cmds.clone() }] })
+            .map(|frame| ClcBatchMoveFrame {
+                cmds: vec![crate::q2_client_messages::BatchMoveFrame {
+                    cmds: frame.cmds.clone(),
+                }],
+            })
             .collect(),
     }
 }

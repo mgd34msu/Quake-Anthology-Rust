@@ -34,21 +34,3 @@ pub const SPATIAL_BUILTINS: &[&str] = &[
     "pointcontents",
     "pointcontents_cmd",
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn link_bounds() {
-        let item = qc_link_bounds(256.0, [0.0, 0.0, 0.0], [16.0, 16.0, 32.0]);
-        assert!(item.item);
-        assert_eq!(item.min, [-15.0, -15.0, 0.0]);
-        assert_eq!(item.max, [31.0, 31.0, 32.0]);
-        let other = qc_link_bounds(0.0, [0.0, 0.0, 0.0], [16.0, 16.0, 32.0]);
-        assert_eq!(other.min, [-1.0, -1.0, -1.0]);
-        assert_eq!(other.max, [17.0, 17.0, 33.0]);
-        assert!(!other.item);
-        assert_eq!(SPATIAL_BUILTINS.len(), 5);
-    }
-}

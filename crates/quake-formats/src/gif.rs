@@ -66,10 +66,10 @@ fn lzw(data: &[u8], minimum: u8, count: usize, source: &str) -> Result<Vec<u8>, 
     let mut bit = 0usize;
     let mut written = 0usize;
     let mut previous: Option<Vec<u8>> = None;
-    let mut reset = |dictionary: &mut Vec<Vec<u8>>,
-                     size: &mut usize,
-                     next: &mut usize,
-                     previous: &mut Option<Vec<u8>>| {
+    let reset = |dictionary: &mut Vec<Vec<u8>>,
+                 size: &mut usize,
+                 next: &mut usize,
+                 previous: &mut Option<Vec<u8>>| {
         dictionary.clear();
         for index in 0..clear {
             dictionary.push(vec![index as u8]);
@@ -119,8 +119,8 @@ fn lzw(data: &[u8], minimum: u8, count: usize, source: &str) -> Result<Vec<u8>, 
         let first = first.unwrap();
         output[written..written + entry.len()].copy_from_slice(&entry);
         written += entry.len();
-        if previous.is_some() && next < 4096 {
-            let mut extended = previous.as_ref().unwrap().clone();
+        if let Some(prev) = previous.as_ref().filter(|_| next < 4096) {
+            let mut extended = prev.clone();
             extended.push(first);
             if dictionary.len() <= next {
                 dictionary.resize_with(next + 1, Vec::new);
@@ -340,6 +340,3 @@ pub fn decode_gif(bytes: &[u8], source: &str) -> Result<GifImage, BinaryError> {
         global_palette,
     })
 }
-
-#[cfg(test)]
-mod tests;

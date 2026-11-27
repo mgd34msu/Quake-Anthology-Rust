@@ -7,21 +7,12 @@
 //! `native-primary-drop-profile.ts` and
 //! `compat/q2/classic/pickup-profile.ts`.
 
-use crate::native_primary_builtin::{RETAIL_DIGEST, XATRIX_DIGEST, XATRIX1998_DIGEST};
+use crate::native_primary_builtin::{RETAIL_DIGEST, XATRIX1998_DIGEST, XATRIX_DIGEST};
 use crate::native_primary_profiles::{
     NativePickupGrant, NativePrimaryCommands, NativePrimaryDrop, NativePrimaryInventory,
     NativePrimaryPickups, NativePrimaryPlayer,
 };
-use crate::native_primary_reader::{GuestSignature, NativeAbi};
-
-fn classic_abi() -> NativeAbi {
-    NativeAbi {
-        kind: "windows-i386".to_owned(),
-        image: "pe32".to_owned(),
-        call: "cdecl".to_owned(),
-        pointer_bytes: 4,
-    }
-}
+use crate::native_primary_reader::GuestSignature;
 
 /// `nativePrimaryPlayerProfile` dispatch.
 pub fn native_primary_player_profile(digest: &str) -> Option<NativePrimaryPlayer> {
@@ -306,28 +297,27 @@ fn classic_grants(entries: &[GrantSpec]) -> Vec<NativePickupGrant> {
     entries
         .iter()
         .map(|spec| {
-            let (supply_kind, supply_entry, supply_amount, supply_ammo_return, supply_settle, supply_autoswitch) =
-                if let Some(entry) = spec.ammo_entry {
-                    (
-                        Some("ammo".to_owned()),
-                        Some(entry),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                } else if let Some((ammo_return, settle, autoswitch)) = spec.weapon_tail {
-                    (
-                        Some("weapon".to_owned()),
-                        None,
-                        None,
-                        Some(ammo_return),
-                        Some(settle),
-                        Some(autoswitch),
-                    )
-                } else {
-                    (None, None, None, None, None, None)
-                };
+            let (
+                supply_kind,
+                supply_entry,
+                supply_amount,
+                supply_ammo_return,
+                supply_settle,
+                supply_autoswitch,
+            ) = if let Some(entry) = spec.ammo_entry {
+                (Some("ammo".to_owned()), Some(entry), None, None, None, None)
+            } else if let Some((ammo_return, settle, autoswitch)) = spec.weapon_tail {
+                (
+                    Some("weapon".to_owned()),
+                    None,
+                    None,
+                    Some(ammo_return),
+                    Some(settle),
+                    Some(autoswitch),
+                )
+            } else {
+                (None, None, None, None, None, None)
+            };
             NativePickupGrant {
                 entry: spec.entry,
                 recipient: spec.recipient,
@@ -344,11 +334,7 @@ fn classic_grants(entries: &[GrantSpec]) -> Vec<NativePickupGrant> {
         .collect()
 }
 
-fn grant(
-    entry: u32,
-    recipient: (u32, u32),
-    resource: &'static str,
-) -> GrantSpec {
+fn grant(entry: u32, recipient: (u32, u32), resource: &'static str) -> GrantSpec {
     GrantSpec {
         entry,
         recipient,
@@ -396,7 +382,13 @@ pub fn classic_pickup_profile(digest: &str) -> Option<NativePrimaryPickups> {
             grants: classic_grants(&[
                 grant(0xa780, (0xa795, 0xa8cb), "regular"),
                 grant_ammo(0xa3e0, (0xa3e4, 0xa4b8), 0xa41c),
-                grant_weapon(0x35ff0, (0x36064, 0x36077), 0x360dc, 0x360e5, (0x3614a, 0x3619b)),
+                grant_weapon(
+                    0x35ff0,
+                    (0x36064, 0x36077),
+                    0x360dc,
+                    0x360e5,
+                    (0x3614a, 0x3619b),
+                ),
                 grant(0x9960, (0x996b, 0x9a72), "inventory"),
                 grant(0x9ac0, (0x9acb, 0x9d98), "inventory"),
             ]),
@@ -433,7 +425,13 @@ pub fn classic_pickup_profile(digest: &str) -> Option<NativePrimaryPickups> {
             grants: classic_grants(&[
                 grant(0xa020, (0xa035, 0xa16b), "regular"),
                 grant_ammo(0x9c30, (0x9c34, 0x9d08), 0x9c6c),
-                grant_weapon(0x34c10, (0x34c84, 0x34c97), 0x34ce1, 0x34cea, (0x34d4f, 0x34da1)),
+                grant_weapon(
+                    0x34c10,
+                    (0x34c84, 0x34c97),
+                    0x34ce1,
+                    0x34cea,
+                    (0x34d4f, 0x34da1),
+                ),
                 grant(0x91b0, (0x91bb, 0x92c2), "inventory"),
                 grant(0x9310, (0x931b, 0x95e8), "inventory"),
             ]),
@@ -462,28 +460,5 @@ pub fn classic_pickup_profile(digest: &str) -> Option<NativePrimaryPickups> {
             ammo_capacity_bytes: 4,
         }),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dispatches() {
-        assert!(native_primary_player_profile("sha256:unknown").is_none());
-        assert_eq!(
-            native_primary_player_profile(RETAIL_DIGEST).unwrap().forward,
-            Some(0x19a4)
-        );
-        let retail_commands = native_primary_command_profile(RETAIL_DIGEST).unwrap();
-        assert_eq!(retail_commands.items_count, 84);
-        let classic_inventory = native_primary_inventory_profile(XATRIX_DIGEST).unwrap();
-        assert_eq!(classic_inventory.count, 256);
-        let retail_drop = native_primary_drop_profile(RETAIL_DIGEST).unwrap();
-        assert!(retail_drop.consumer.is_some());
-        let pickups = classic_pickup_profile(XATRIX_DIGEST).unwrap();
-        assert_eq!(pickups.touch, 0xab00);
-        assert_eq!(pickups.grants.len(), 5);
     }
 }

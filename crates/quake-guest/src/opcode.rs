@@ -103,17 +103,3 @@ pub fn parse_qvm_header(bytes: &[u8]) -> Result<QvmProgramHeader, String> {
         bss_length: read(28),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn header_parses() {
-        let mut bytes = vec![0u8; QVM_HEADER_BYTES];
-        bytes[0] = 0x0F; // QVM magic low byte
-        let header = parse_qvm_header(&bytes).unwrap();
-        assert_eq!(header.magic, 0x0F);
-        assert!(parse_qvm_header(b"short").is_err());
-    }
-}

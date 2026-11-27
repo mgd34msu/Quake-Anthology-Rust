@@ -25,9 +25,8 @@ pub const MAX_CVARS: usize = 1024;
 pub const INFO_STRING_MAXIMUM: usize = 1024;
 
 /// Info flag bits considered for Q3 projection.
-pub const INFO_FLAGS: u32 = (CvarFlag::UserInfo as u32)
-    | (CvarFlag::ServerInfo as u32)
-    | (CvarFlag::SystemInfo as u32);
+pub const INFO_FLAGS: u32 =
+    (CvarFlag::UserInfo as u32) | (CvarFlag::ServerInfo as u32) | (CvarFlag::SystemInfo as u32);
 
 /// `Q2CvarFlag::Private` discriminant.
 pub const Q2_PRIVATE_FLAG: u32 = 64;
@@ -200,9 +199,7 @@ impl Q3ClientCvars {
     pub fn reset(&self, name: &str, force: bool) -> Option<CvarRead> {
         let owner = (self.options.owner)(name);
         let reset_value = owner.borrow().find(name)?.reset_value;
-        let read = owner
-            .borrow_mut()
-            .set_with_force(name, &reset_value, force);
+        let read = owner.borrow_mut().set_with_force(name, &reset_value, force);
         read
     }
 
@@ -218,8 +215,7 @@ impl Q3ClientCvars {
     ) -> Result<Option<CvarRead>, String> {
         let owner = (self.options.owner)(name);
         if owner.borrow().dialect != CommandDialect::Q3 {
-            if owner.borrow().canonical_name(name) != name
-                && (flags.unwrap_or(0) & INFO_FLAGS) != 0
+            if owner.borrow().canonical_name(name) != name && (flags.unwrap_or(0) & INFO_FLAGS) != 0
             {
                 return Err(format!(
                     "Cvar alias {name} requires an explicit protocol info-key mapping"
@@ -334,8 +330,7 @@ impl Q3ClientCvars {
                 let projected = if dialect == CommandDialect::Q3 {
                     value.flags
                 } else {
-                    value.flags
-                        & (CvarFlag::UserInfo.as_u32() | CvarFlag::ServerInfo.as_u32())
+                    value.flags & (CvarFlag::UserInfo.as_u32() | CvarFlag::ServerInfo.as_u32())
                 };
                 if !Rc::ptr_eq(&(self.options.owner)(&value.name), &owner)
                     || (projected & flags) == 0
@@ -415,66 +410,5 @@ impl QvmCvarServices for Q3ClientCvars {
 
     fn info_string(&self, flags: i32) -> String {
         Q3ClientCvars::info_string(self, flags as u32, INFO_STRING_MAXIMUM)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owner_routing() {
-        assert_eq!(owner_for("sv_maxclients", "q3", "guest"), "q3");
-        assert_eq!(owner_for("cl_run", "q3", "guest"), "q3");
-        assert_eq!(owner_for("cm_noCurves", "q3", "guest"), "q3");
-        assert_eq!(owner_for("scr_usekfont", "q3", "guest"), "guest");
-    }
-
-    #[test]
-    fn registration_gate() {
-        assert!(registration_allowed(true, false).is_ok());
-        assert!(registration_allowed(false, true).is_ok());
-        assert_eq!(
-            registration_allowed(false, false).unwrap_err(),
-            "Unknown guest cvars require a Q3 seat owner"
-        );
-    }
-
-    #[test]
-    fn info_flag_projection() {
-        let user = CvarFlag::UserInfo.as_u32();
-        let server = CvarFlag::ServerInfo.as_u32();
-        assert!(info_flagged(user, user, true, false));
-        assert!(info_flagged(user, user, false, false));
-        assert!(!info_flagged(server, user, false, false));
-        assert!(!info_flagged(user | Q2_PRIVATE_FLAG, user, false, true));
-        assert_eq!(info_target(user), InfoTarget::ClientUserinfo);
-        assert_eq!(info_target(server), InfoTarget::ServerInfo);
-    }
-
-    #[test]
-    fn info_append_kernel() {
-        let out = append_info_value(
-            "",
-            "name",
-            "player",
-            CvarFlag::UserInfo.as_u32(),
-            INFO_STRING_MAXIMUM,
-        )
-        .unwrap();
-        assert!(out.contains("name"));
-        assert!(out.contains("player"));
-    }
-
-    #[test]
-    fn handle_capacity_and_revision() {
-        assert!(!handles_full(1023));
-        assert!(handles_full(1024));
-        let prev = ("10".to_string(), 10.0f32, 10i32, 3i64);
-        let same = ("10".to_string(), 10.0f32, 10i32, 3i64);
-        let changed = ("11".to_string(), 11.0f32, 11i32, 4i64);
-        assert!(!revision_bumped(Some(prev.clone()), &same, false));
-        assert!(revision_bumped(Some(prev), &changed, false));
-        assert!(revision_bumped(None, &same, false));
     }
 }

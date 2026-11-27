@@ -9,7 +9,9 @@ use crate::q1_foundation::read_saved_actor;
 use crate::q2_foundation::{read_q2_attack_checkpoint, Q2AttackCheckpoint};
 use crate::save_image::SavedActorId;
 use crate::save_profiles::read_vector;
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader,
+};
 
 /// Alternate-fly monster state.
 #[derive(Clone, Debug, PartialEq)]
@@ -284,9 +286,7 @@ fn optional_number(reader: &SaveReader<'_>, name: &str) -> Result<f64, SaveForma
 fn read_state(reader: &SaveReader<'_>) -> Result<Q2MonsterState, SaveFormatError> {
     let n = |name: &str| reader.field(name).and_then(|f| f.number());
     let b = |name: &str| reader.field(name).and_then(|f| f.boolean());
-    let flag = |name: &str| {
-        Ok(reader.field(name)?.raw() == Some(&Value::Bool(true)))
-    };
+    let flag = |name: &str| Ok(reader.field(name)?.raw() == Some(&Value::Bool(true)));
     Ok(Q2MonsterState {
         initial_power_armor_type: reader
             .field("initialPowerArmorType")?
@@ -314,7 +314,9 @@ fn read_state(reader: &SaveReader<'_>) -> Result<Q2MonsterState, SaveFormatError
         spawned_by: reader
             .field("spawnedBy")?
             .choice(&["none", "carrier", "medic", "widow"])?,
-        commander: reader.field("commander")?.nullable(|v| read_saved_actor(&v))?,
+        commander: reader
+            .field("commander")?
+            .nullable(|v| read_saved_actor(&v))?,
         monster_slots: n("monsterSlots")?,
         monster_used: n("monsterUsed")?,
         brutal: b("brutal")?,
@@ -367,9 +369,7 @@ fn read_state(reader: &SaveReader<'_>) -> Result<Q2MonsterState, SaveFormatError
         trail_time: n("trailTime")?,
         show_hostile: n("showHostile")?,
         last_sighting: read_vector(&reader.field("lastSighting")?)?,
-        saved_goal: reader
-            .field("savedGoal")?
-            .nullable(|v| read_vector(&v))?,
+        saved_goal: reader.field("savedGoal")?.nullable(|v| read_vector(&v))?,
         lost_sight: b("lostSight")?,
         pursue_next: b("pursueNext")?,
         pursue_temporary: b("pursueTemporary")?,
@@ -384,8 +384,12 @@ fn read_state(reader: &SaveReader<'_>) -> Result<Q2MonsterState, SaveFormatError
                 value.field("time")?.number()?,
             ))
         })?,
-        old_enemy: reader.field("oldEnemy")?.nullable(|v| read_saved_actor(&v))?,
-        move_target: reader.field("moveTarget")?.nullable(|v| read_saved_actor(&v))?,
+        old_enemy: reader
+            .field("oldEnemy")?
+            .nullable(|v| read_saved_actor(&v))?,
+        move_target: reader
+            .field("moveTarget")?
+            .nullable(|v| read_saved_actor(&v))?,
         combat_target: reader.field("combatTarget")?.string()?,
         cocked: b("cocked")?,
         force_refire: b("forceRefire")?,
@@ -418,16 +422,16 @@ fn read_noise(reader: &SaveReader<'_>) -> Result<Q2Noise, SaveFormatError> {
 
 fn read_perception(reader: &SaveReader<'_>) -> Result<Q2MonsterPerception, SaveFormatError> {
     Ok(Q2MonsterPerception {
-        sight_client: reader.field("sightClient")?.nullable(|v| read_saved_actor(&v))?,
+        sight_client: reader
+            .field("sightClient")?
+            .nullable(|v| read_saved_actor(&v))?,
         sight: reader.field("sight")?.nullable(|v| read_sighting(&v))?,
-        alerted: reader
-            .field("alerted")?
-            .list(|value| {
-                Ok((
-                    read_saved_actor(&value.field("actor")?)?,
-                    read_sighting(&value.field("sighting")?)?,
-                ))
-            })?,
+        alerted: reader.field("alerted")?.list(|value| {
+            Ok((
+                read_saved_actor(&value.field("actor")?)?,
+                read_sighting(&value.field("sighting")?)?,
+            ))
+        })?,
         primary: reader.field("primary")?.nullable(|v| read_noise(&v))?,
         secondary: reader.field("secondary")?.nullable(|v| read_noise(&v))?,
         noises: reader.field("noises")?.list(|value| {
@@ -463,15 +467,15 @@ fn read_perception(reader: &SaveReader<'_>) -> Result<Q2MonsterPerception, SaveF
                 })?,
             })
         })?,
-        player_origins: reader
-            .field("playerOrigins")?
-            .list(|value| {
-                Ok((
-                    read_saved_actor(&value.field("actor")?)?,
-                    read_vector(&value.field("origin")?)?,
-                ))
-            })?,
-        hostile: reader.field("hostile")?.list(|value| read_sighting(&value))?,
+        player_origins: reader.field("playerOrigins")?.list(|value| {
+            Ok((
+                read_saved_actor(&value.field("actor")?)?,
+                read_vector(&value.field("origin")?)?,
+            ))
+        })?,
+        hostile: reader
+            .field("hostile")?
+            .list(|value| read_sighting(&value))?,
         last_frame: reader.field("lastFrame")?.nullable(|v| v.number())?,
     })
 }
@@ -520,7 +524,9 @@ pub fn encode_q2_monsters_checkpoint(
 }
 
 /// Decode a q2-monsters checkpoint.
-pub fn decode_q2_monsters_checkpoint(bytes: &[u8]) -> Result<Q2MonstersCheckpoint, SaveFormatError> {
+pub fn decode_q2_monsters_checkpoint(
+    bytes: &[u8],
+) -> Result<Q2MonstersCheckpoint, SaveFormatError> {
     let value = decode_checkpoint_value(bytes)?;
     read_q2_monsters_checkpoint(&SaveReader::with_path(&value, "q2-monsters"))
 }
@@ -608,7 +614,7 @@ fn state_value(state: &Q2MonsterState) -> Value {
         "dead": state.dead,
         "corpse": state.corpse,
     });
-    let mut mid = serde_json::json!({
+    let mid = serde_json::json!({
         "gibbed": state.gibbed,
         "standGround": state.stand_ground,
         "temporaryStandGround": state.temporary_stand_ground,
@@ -634,7 +640,7 @@ fn state_value(state: &Q2MonsterState) -> Value {
         .as_object_mut()
         .unwrap()
         .extend(rest.as_object().unwrap().clone());
-    let mut tail = serde_json::json!({
+    let tail = serde_json::json!({
         "duckWait": state.duck_wait,
         "nextDuckTime": state.next_duck_time,
         "dodgeTime": state.dodge_time,
@@ -785,68 +791,4 @@ fn q2_monsters_value(checkpoint: &Q2MonstersCheckpoint) -> Value {
         })).collect::<Vec<_>>(),
         "perception": perception_value(&checkpoint.perception),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn fly_state_starts_zeroed() {
-        let state = create_alternate_fly_state();
-        assert!(!state.alternate_fly);
-        assert_eq!(state.fly_speed, 0.0);
-        assert_eq!(state.fly_ideal_position, (0.0, 0.0, 0.0));
-        assert_eq!(state.fly_recovery_direction, (0.0, 0.0, 0.0));
-        assert!(!state.hint_path);
-        assert_eq!(state.pathing, None);
-    }
-
-    fn actor(slot: i64) -> SavedActorId {
-        SavedActorId {
-            slot,
-            generation: 0,
-        }
-    }
-
-    fn state_value_json() -> Value {
-        serde_json::from_str(r#"{"initialPowerArmorType": "none","maxPowerArmorPower": 0.0,"baseHealth": 20.0,"healthScaling": 1,"alternateFly": false,"flyMinDistance": 0.0,"flyMaxDistance": 0.0,"flyAcceleration": 0.0,"flySpeed": 0.0,"flyIdealPosition": {"x": 0.0, "y": 0.0, "z": 0.0},"flyPositionTime": 0.0,"flyBuzzard": false,"flyAbove": false,"flyPinned": false,"flyThrusters": false,"flyRecoveryTime": 0.0,"flyRecoveryDirection": {"x": 0.0, "y": 0.0, "z": 0.0},"hintPath": false,"pathing": null,"kind": "grunt","weapon": "shotgun","locomotion": "walk","hasMelee": false,"hasRangedAttack": true,"hasIdle": true,"hasSearch": true,"blindFire": false,"goodGuy": false,"targetAnger": false,"ignoreShots": false,"doNotCount": false,"spawnedBy": "none","commander": null,"monsterSlots": 0.0,"monsterUsed": 0.0,"brutal": false,"medic": false,"resurrecting": false,"move": "walk","nextMove": null,"nextFrame": 0.0,"nextMoveTime": 0.0,"scale": 1.0,"gibHealth": 30.0,"canTakeDamage": true,"dead": false,"corpse": false,"gibbed": false,"standGround": false,"temporaryStandGround": false,"holdFrame": false,"ducked": false,"dodging": false,"charging": false,"manualSteering": false,"combatPoint": false,"attackState": "straight","lefty": false,"idealYaw": 90.0,"yawSpeed": 0.0,"pauseTime": 0.0,"idleTime": 0.0,"painTime": 0.0,"fireWait": 0.0,"duckWait": 0.0,"nextDuckTime": 0.0,"dodgeTime": 0.0,"attackFinished": 0.0,"checkAttackTime": 0.0,"strafeTime": 0.0,"hadVisibility": false,"closeSightTripped": false,"meleeTime": 0.0,"searchTime": 0.0,"trailTime": 0.0,"showHostile": 0.0,"lastSighting": {"x": 0.0, "y": 0.0, "z": 0.0},"savedGoal": null,"lostSight": false,"pursueNext": false,"pursueTemporary": false,"pursuitLastSeen": false,"blindFireTarget": {"x": 0.0, "y": 0.0, "z": 0.0},"blindFireDelay": 0.0,"soundTarget": null,"oldEnemy": null,"moveTarget": null,"combatTarget": "b","cocked": false,"forceRefire": false,"normalHeight": 0.0,"airFinished": 0.0,"environmentalDamageTime": 0.0,"waterLevel": 0,"waterType": 0.0,"lastLinkCount": 0.0,"jumpTime": 0.0,"fliesTime": null}"#).unwrap()
-    }
-
-    fn perception_value_json() -> Value {
-        serde_json::from_str(r#"{"sightClient": null,"sight": null,"alerted": [],"primary": null,"secondary": null,"noises": [],"trails": [],"playerOrigins": [],"hostile": [],"lastFrame": null}"#).unwrap()
-    }
-
-    fn checkpoint_value_json() -> Value {
-        let mut value: serde_json::Value = serde_json::from_str(r#"{"version": 1,"actors": [{"actor": {"slot": 1, "generation": 0},"definition": "monster_grunt","state": {},"pendingDamage": null}],"perception": {}}"#).unwrap();
-        value["actors"][0]["state"] = state_value_json();
-        value["perception"] = perception_value_json();
-        value
-    }
-
-    #[test]
-    fn reads_and_round_trips() {
-        let value = checkpoint_value_json();
-        let parsed = read_q2_monsters_checkpoint(&SaveReader::with_path(&value, "q2-monsters")).unwrap();
-        assert_eq!(parsed.actors[0].definition, "monster_grunt");
-        assert_eq!(parsed.actors[0].state.bad_move_time, 0.0);
-        assert_eq!(parsed.actors[0].state.reached_hold_combat, false);
-        let bytes = encode_q2_monsters_checkpoint(&parsed).unwrap();
-        let decoded = decode_q2_monsters_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, parsed);
-    }
-
-    #[test]
-    fn optional_timers_and_flags() {
-        let mut value = checkpoint_value_json();
-        value["actors"][0]["state"]["badMoveTime"] = json!(2.5);
-        value["actors"][0]["state"]["reachedHoldCombat"] = json!(true);
-        let parsed = read_q2_monsters_checkpoint(&SaveReader::with_path(&value, "q2-monsters")).unwrap();
-        assert_eq!(parsed.actors[0].state.bad_move_time, 2.5);
-        assert_eq!(parsed.actors[0].state.reached_hold_combat, true);
-        let mut bad = checkpoint_value_json();
-        bad["version"] = json!(2);
-        assert!(read_q2_monsters_checkpoint(&SaveReader::with_path(&bad, "q2-monsters")).is_err());
-    }
 }

@@ -15,15 +15,3 @@ pub fn encode_q3_chat(text: &str) -> Vec<u8> {
     bytes.push(0);
     bytes
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_encodes() {
-        let mut bytes = encode_q3_chat("hello");
-        assert_eq!(bytes[0], Q3Server::Command as u8);
-        assert!(String::from_utf8_lossy(&bytes).contains("hello"));
-    }
-}

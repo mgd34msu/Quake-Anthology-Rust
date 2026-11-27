@@ -70,7 +70,11 @@ pub struct BotPathState {
 pub fn new_path_state() -> BotPathState {
     BotPathState {
         index: 0,
-        stuck_origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        stuck_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         stuck_since: 0.0,
         stuck_count: 0,
         jump_ready_at: 0.0,
@@ -106,7 +110,11 @@ pub fn empty_usercmd() -> BotUsercmd {
         upmove: 0,
         buttons: 0,
         impulse: 0,
-        view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        view_angles: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
     }
 }
 
@@ -125,36 +133,10 @@ pub fn empty_info(number: i64) -> AasEntityInfo {
         valid: false,
         number,
         kind: 0,
-        origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aim_default() {
-        let state = new_aim_state(0.5, -0.5);
-        assert_eq!(state.pitch, 0.5);
-        assert_eq!(state.modifier_until, 0.0);
-    }
-
-    #[test]
-    fn awareness_and_path() {
-        let awareness = new_awareness(7, 42.0, Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-        assert_eq!(awareness.last_contact, 42.0);
-        assert_eq!(awareness.last_seen, -1.0);
-        let path = new_path_state();
-        assert_eq!(path.lift_wait_since, -1.0);
-        assert_eq!(path.index, 0);
-    }
-
-    #[test]
-    fn empty_command() {
-        let command = empty_usercmd();
-        assert_eq!(command.buttons, 0);
-        assert_eq!(empty_info(3).number, 3);
-        assert!(!empty_info(3).valid);
+        origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
     }
 }

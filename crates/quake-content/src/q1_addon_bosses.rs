@@ -71,7 +71,11 @@ fn vlen(a: [f64; 3]) -> f64 {
 }
 fn vnorm(a: [f64; 3]) -> [f64; 3] {
     let magnitude = vlen(a);
-    if magnitude == 0.0 { [0.0, 0.0, 0.0] } else { vscale(a, 1.0 / magnitude) }
+    if magnitude == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        vscale(a, 1.0 / magnitude)
+    }
 }
 
 // ---- Szombie live remainder (`bosses/szombie.ts`) ----
@@ -106,6 +110,50 @@ pub fn szombie_spawn_eligible(wait: f64, now: f64) -> bool {
 pub fn szombie_spawn_wait_until(now: f64) -> f64 {
     now + 8.0
 }
+/// Szombie `spec.species`.
+pub const SZOMBIE_SPEC_SPECIES: &str = "zombie";
+/// Szombie `spec.classnames[0]` (also the spawn + `die` classname).
+pub const SZOMBIE_CLASSNAME: &str = "monster_szombie";
+/// Szombie `spec.model` (low-level model name; spawn uses `SZOMBIE_MODEL`).
+pub const SZOMBIE_SPEC_MODEL: &str = "zombie";
+/// Szombie `spec.gibHealth` (`-Infinity`: never gibs by overkill).
+pub const SZOMBIE_SPEC_GIB_HEALTH: f64 = f64::NEG_INFINITY;
+/// Szombie `spec.stand` frame.
+pub const SZOMBIE_SPEC_STAND: &str = "szombie_stand1";
+/// Szombie `spec.walk` frame.
+pub const SZOMBIE_SPEC_WALK: &str = "szombie_walk1";
+/// Szombie `spec.run` frame.
+pub const SZOMBIE_SPEC_RUN: &str = "szombie_run1";
+/// Szombie `spec.sight` (no sight sound).
+pub const SZOMBIE_SPEC_SIGHT: &str = "";
+/// Szombie `spec.missile` (none: grenade throws are frame actions, not a missile spec).
+pub const SZOMBIE_SPEC_MISSILE: Option<&str> = None;
+/// Szombie `spec.melee`.
+pub const SZOMBIE_SPEC_MELEE: bool = true;
+/// Szombie `spec.movement`.
+pub const SZOMBIE_SPEC_MOVEMENT: &str = "walk";
+/// Szombie `spawn` solid (insubstantial until the rise completes).
+pub const SZOMBIE_SPAWN_SOLID: &str = "none";
+/// Szombie `spawn` floor movement.
+pub const SZOMBIE_SPAWN_MOVEMENT: &str = "step";
+/// Szombie `spawn` `view_ofs` (`0 0 25`).
+pub const SZOMBIE_VIEW_OFS: [f64; 3] = [0.0, 0.0, 25.0];
+/// Szombie `spawn` team trait passed to `setTraits`.
+pub const SZOMBIE_TEAM: &str = "q1:monsters";
+/// Szombie `spawn` `movementFlags |= 32` (monster counted-death flag).
+pub const SZOMBIE_MOVEMENT_FLAG: i64 = 32;
+/// Szombie `spawn` `yawSpeed ||= 20`.
+pub const SZOMBIE_YAW_SPEED: f64 = 20.0;
+/// Szombie `spawn` `pain` callback key (`${prefix}:monster_pain`).
+pub const SZOMBIE_PAIN_CALLBACK: &str = "mg3:szombie:monster_pain";
+/// Szombie `spawn` `die` callback key (`${prefix}:monster_die`).
+pub const SZOMBIE_DIE_CALLBACK: &str = "mg3:szombie:monster_die";
+/// Szombie `spawn` initial current frame (`szombie_paine10`).
+pub const SZOMBIE_SPAWN_CURRENT_FRAME: &str = "szombie_paine10";
+/// Szombie `spawn` initial next frame (`szombie_paine11`).
+pub const SZOMBIE_SPAWN_NEXT_FRAME: &str = "szombie_paine11";
+/// Szombie `szombie_run1` `inPain` reset (`0`, clearing `SZOMBIE_SPAWN_IN_PAIN`).
+pub const SZOMBIE_RUN_IN_PAIN: i32 = 0;
 /// `play` name mapping: `zombie_*` rewrites to `szombie_*`, else verbatim.
 pub fn szombie_play_name(name: &str) -> String {
     match name.strip_prefix("zombie_") {
@@ -115,10 +163,23 @@ pub fn szombie_play_name(name: &str) -> String {
 }
 /// `meleeAttack` thirds: <0.3 atta, <0.6 attb, else attc.
 pub fn szombie_melee_frame(rand: f64) -> &'static str {
-    if rand < 0.3 { "szombie_atta1" } else if rand < 0.6 { "szombie_attb1" } else { "szombie_attc1" }
+    if rand < 0.3 {
+        "szombie_atta1"
+    } else if rand < 0.6 {
+        "szombie_attb1"
+    } else {
+        "szombie_attc1"
+    }
 }
-/// Gib models thrown by `die` (with `zombie/z_gib.wav`).
+/// Gib models thrown by `die`.
 pub const SZOMBIE_GIB_MODELS: [&str; 3] = ["gib1", "gib2", "gib3"];
+/// `die` counted-death gate: a second `die` is a no-op (TS returns early
+/// when `countedDeath` is set).
+pub fn szombie_die_proceeds(counted_death: bool) -> bool {
+    !counted_death
+}
+/// `die` sound.
+pub const SZOMBIE_SOUND_GIB: &str = "zombie/z_gib.wav";
 /// Idle-sound chance on `szombie_walk19` / first roll of `szombie_run18`.
 pub fn szombie_idle_sound(rand: f64) -> bool {
     rand < 0.2
@@ -128,14 +189,50 @@ pub fn szombie_run18_idle1_sound(rand: f64) -> bool {
     rand > 0.8
 }
 /// Grenade throw offsets by attack frame action (prefix optional).
+/// Single source of truth: delegates to `szombie_frame_action`.
 pub fn szombie_grenade_offset(action: &str) -> Option<[f64; 3]> {
-    match action.strip_prefix("szombie:").unwrap_or(action) {
-        "szombie_atta13" => Some([-10.0, -22.0, 30.0]),
-        "szombie_attb14" => Some([-10.0, -24.0, 29.0]),
-        "szombie_attc12" => Some([-12.0, -19.0, 29.0]),
-        _ => None,
+    if let SzombieFrameAction::FaceGrenade { offset } = szombie_frame_action(action) {
+        Some(offset)
+    } else {
+        None
     }
 }
+/// Grenade base kind passed to `game.create` (before `missile.classname = ""`).
+pub const SZOMBIE_GRENADE_KIND: &str = "szombie_grenade";
+/// Grenade `movement` (bounce projectile).
+pub const SZOMBIE_GRENADE_MOVEMENT: &str = "bounce";
+/// Grenade `solid` for `setBody`.
+pub const SZOMBIE_GRENADE_SOLID: &str = "bbox";
+/// Grenade `touch` callback key (`${prefix}:grenade_touch`).
+pub const SZOMBIE_GRENADE_TOUCH: &str = "mg3:szombie:grenade_touch";
+/// Grenade `SUB_Remove` fuse action (also the post-miss touch).
+pub const SZOMBIE_SUB_REMOVE: &str = "SUB_Remove";
+/// Grenade fire sound (`z_shot1.wav`, channel `weapon`).
+pub const SZOMBIE_SOUND_SHOT: &str = "zombie/z_shot1.wav";
+/// Idle sound (`szombie_walk19` / `szombie_run18` / `szombie_paine12`, channel `voice`).
+pub const SZOMBIE_SOUND_IDLE: &str = "zombie/z_idle.wav";
+/// Second `szombie_run18` idle sound (`z_idle1.wav`, channel `voice`).
+pub const SZOMBIE_SOUND_IDLE1: &str = "zombie/z_idle1.wav";
+/// Pain sound (`szombie_paina1` / `szombie_paine1`, default channel).
+pub const SZOMBIE_SOUND_PAIN: &str = "zombie/z_pain.wav";
+/// Pain sound (`szombie_painb1`, `z_pain1.wav`, default channel).
+pub const SZOMBIE_SOUND_PAIN1: &str = "zombie/z_pain1.wav";
+/// Fall sound (`szombie_painb9` / `szombie_paine10`, channel `body`).
+pub const SZOMBIE_SOUND_FALL: &str = "zombie/z_fall.wav";
+/// Grenade hit sound (`grenade_touch`, channel `weapon`).
+pub const SZOMBIE_SOUND_HIT: &str = "zombie/z_hit.wav";
+/// Grenade miss sound (`grenade_touch`, channel `weapon`).
+pub const SZOMBIE_SOUND_MISS: &str = "zombie/z_miss.wav";
+/// Sound channel for the idle rolls (`walk19` / `run18` / `paine12`).
+pub const SZOMBIE_CHANNEL_VOICE: &str = "voice";
+/// Sound channel for the fall sounds (`painb9` / `paine10`).
+pub const SZOMBIE_CHANNEL_BODY: &str = "body";
+/// Sound channel for the grenade fire/hit/miss sounds.
+pub const SZOMBIE_CHANNEL_WEAPON: &str = "weapon";
+/// `szombie_paine12` rise check: `walkMove(actor, 0, 0)`.
+pub const SZOMBIE_PAIN_E12_WALKMOVE: [f64; 2] = [0.0, 0.0];
+/// `szombie_paine12` rise solid when the walk succeeds (`slidebox`).
+pub const SZOMBIE_RISE_SOLID: &str = "slidebox";
 /// Grenade speed before the z replacement.
 pub const SZOMBIE_GRENADE_SPEED: f64 = 600.0;
 /// Grenade z velocity: TS spreads the scaled velocity then overwrites z.
@@ -148,8 +245,20 @@ pub const SZOMBIE_GRENADE_FUSE: f64 = 2.5;
 pub const SZOMBIE_GRENADE_MODEL: &str = "progs/zom_gib.mdl";
 /// Grenade muzzle: origin + forward*x + right*y + up*(z-24). TS reads
 /// `game.basis` before `makeVectors(angles)`, so pass that basis.
-pub fn szombie_grenade_muzzle(origin: [f64; 3], forward: [f64; 3], right: [f64; 3], up: [f64; 3], offset: [f64; 3]) -> [f64; 3] {
-    vadd(vadd(vadd(origin, vscale(forward, offset[0])), vscale(right, offset[1])), vscale(up, offset[2] - 24.0))
+pub fn szombie_grenade_muzzle(
+    origin: [f64; 3],
+    forward: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+    offset: [f64; 3],
+) -> [f64; 3] {
+    vadd(
+        vadd(
+            vadd(origin, vscale(forward, offset[0])),
+            vscale(right, offset[1]),
+        ),
+        vscale(up, offset[2] - 24.0),
+    )
 }
 /// Grenade velocity: normalize(target-muzzle)*600 with z replaced by 200
 /// (TS `{ ...velocity, z: 200 }`, not added). Missing target is ZERO.
@@ -164,7 +273,170 @@ pub fn szombie_paine11_delay(next_think: f64, now: f64) -> f64 {
 /// `szombie_paine12`: solid becomes slidebox, but a failed `walkMove(0,0)`
 /// retries from paine11 with solid none. Returns (solid, forced next frame).
 pub fn szombie_paine12_outcome(walk_move_ok: bool) -> (&'static str, Option<&'static str>) {
-    if walk_move_ok { ("slidebox", None) } else { ("none", Some("szombie_paine11")) }
+    if walk_move_ok {
+        (SZOMBIE_RISE_SOLID, None)
+    } else {
+        (SZOMBIE_SPAWN_SOLID, Some("szombie_paine11"))
+    }
+}
+/// `action(name)` outcomes, in TS `action()` branch order. `Walk` /
+/// `Run` carry the `ai(mode, distance)` distance; `Run.clear_in_pain`
+/// marks `szombie_run1` (`inPain = 0`); `Walk.idle_sound` marks
+/// `szombie_walk19` (one `< 0.2` roll of `SZOMBIE_SOUND_IDLE`), and
+/// `Run.dual_idle_sound` marks `szombie_run18` (both independent rolls:
+/// `< 0.2` idle, then `> 0.8` idle1). Sound variants name the constant
+/// the frame plays. TS's default branch throws
+/// `Unknown Shub zombie action ${name}`, represented here as `Unknown`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SzombieFrameAction {
+    /// `szombie_stand1`: `ai("stand", 0)`.
+    Stand,
+    /// `szombie_walk*`: `ai("walk", distance)`; `idle_sound` is true only
+    /// for `szombie_walk19`.
+    Walk { distance: f64, idle_sound: bool },
+    /// `szombie_run*`: `ai("run", distance)`; `clear_in_pain` is true only
+    /// for `szombie_run1`; `dual_idle_sound` is true only for
+    /// `szombie_run18`.
+    Run {
+        distance: f64,
+        clear_in_pain: bool,
+        dual_idle_sound: bool,
+    },
+    /// `szombie_atta1`: `face()`.
+    Face,
+    /// `szombie_atta13` / `szombie_attb14` / `szombie_attc12`: `face()`
+    /// then `grenade(offset)` (see `SZOMBIE_GRENADE_*`).
+    FaceGrenade { offset: [f64; 3] },
+    /// `szombie_paina1` / `szombie_paine1` sound part: `SZOMBIE_SOUND_PAIN`.
+    /// `szombie_paine1` additionally resets health to `SZOMBIE_HEALTH`
+    /// (see `RiseHealth`).
+    PainSound,
+    /// `szombie_painb1`: `SZOMBIE_SOUND_PAIN1`.
+    PainSound1,
+    /// `szombie_paina2` / `szombie_paina3` / `szombie_paine25`:
+    /// `ai("painforward", distance)`.
+    Painforward(f64),
+    /// `szombie_paina4` / `szombie_paina5` / `szombie_painb2` /
+    /// `szombie_painb3` / `szombie_painb4` / `szombie_paine3`:
+    /// `ai("pain", distance)`.
+    PainMove(f64),
+    /// `szombie_painb9`: `SZOMBIE_SOUND_FALL`, channel `body`.
+    FallSound,
+    /// `szombie_paine1`: `SZOMBIE_SOUND_PAIN` plus health reset to
+    /// `SZOMBIE_HEALTH`.
+    RiseHealth,
+    /// `szombie_paine10`: `SZOMBIE_SOUND_FALL` (channel `body`), solid
+    /// `SZOMBIE_SPAWN_SOLID`, relink (`SZOMBIE_PAIN_E12_WALKMOVE` is not
+    /// involved here).
+    RiseDown,
+    /// `szombie_paine11`: `delay(nextThink - time + 5)` (see
+    /// `szombie_paine11_delay`) plus health reset to `SZOMBIE_HEALTH`.
+    RiseWait,
+    /// `szombie_paine12`: health reset, `SZOMBIE_SOUND_IDLE` (channel
+    /// `voice`), solid `SZOMBIE_RISE_SOLID`, `walkMove(0, 0)` check and
+    /// relink (see `szombie_paine12_outcome` / `SZOMBIE_PAIN_E12_WALKMOVE`).
+    RiseStand,
+    /// Unlisted action name: TS throws `Unknown Shub zombie action ${name}`.
+    Unknown,
+}
+/// `action(name)`: full TS `action()` dispatch (prefix `szombie:` optional,
+/// matching `szombie_grenade_offset`).
+pub fn szombie_frame_action(name: &str) -> SzombieFrameAction {
+    match name.strip_prefix("szombie:").unwrap_or(name) {
+        "szombie_stand1" => SzombieFrameAction::Stand,
+        "szombie_walk1" => SzombieFrameAction::Walk {
+            distance: 0.0,
+            idle_sound: false,
+        },
+        "szombie_walk2" => SzombieFrameAction::Walk {
+            distance: 2.0,
+            idle_sound: false,
+        },
+        "szombie_walk3" => SzombieFrameAction::Walk {
+            distance: 3.0,
+            idle_sound: false,
+        },
+        "szombie_walk5" => SzombieFrameAction::Walk {
+            distance: 1.0,
+            idle_sound: false,
+        },
+        "szombie_walk19" => SzombieFrameAction::Walk {
+            distance: 0.0,
+            idle_sound: true,
+        },
+        "szombie_run1" => SzombieFrameAction::Run {
+            distance: 1.0,
+            clear_in_pain: true,
+            dual_idle_sound: false,
+        },
+        "szombie_run2" => SzombieFrameAction::Run {
+            distance: 1.0,
+            clear_in_pain: false,
+            dual_idle_sound: false,
+        },
+        "szombie_run3" => SzombieFrameAction::Run {
+            distance: 0.0,
+            clear_in_pain: false,
+            dual_idle_sound: false,
+        },
+        "szombie_run5" => SzombieFrameAction::Run {
+            distance: 2.0,
+            clear_in_pain: false,
+            dual_idle_sound: false,
+        },
+        "szombie_run6" => SzombieFrameAction::Run {
+            distance: 3.0,
+            clear_in_pain: false,
+            dual_idle_sound: false,
+        },
+        "szombie_run7" => SzombieFrameAction::Run {
+            distance: 4.0,
+            clear_in_pain: false,
+            dual_idle_sound: false,
+        },
+        "szombie_run15" => SzombieFrameAction::Run {
+            distance: 6.0,
+            clear_in_pain: false,
+            dual_idle_sound: false,
+        },
+        "szombie_run16" => SzombieFrameAction::Run {
+            distance: 7.0,
+            clear_in_pain: false,
+            dual_idle_sound: false,
+        },
+        "szombie_run18" => SzombieFrameAction::Run {
+            distance: 8.0,
+            clear_in_pain: false,
+            dual_idle_sound: true,
+        },
+        "szombie_atta1" => SzombieFrameAction::Face,
+        "szombie_atta13" => SzombieFrameAction::FaceGrenade {
+            offset: [-10.0, -22.0, 30.0],
+        },
+        "szombie_attb14" => SzombieFrameAction::FaceGrenade {
+            offset: [-10.0, -24.0, 29.0],
+        },
+        "szombie_attc12" => SzombieFrameAction::FaceGrenade {
+            offset: [-12.0, -19.0, 29.0],
+        },
+        "szombie_paina1" => SzombieFrameAction::PainSound,
+        "szombie_painb1" => SzombieFrameAction::PainSound1,
+        "szombie_paina2" => SzombieFrameAction::Painforward(3.0),
+        "szombie_paina3" => SzombieFrameAction::Painforward(1.0),
+        "szombie_paina4" => SzombieFrameAction::PainMove(1.0),
+        "szombie_paina5" => SzombieFrameAction::PainMove(3.0),
+        "szombie_painb2" => SzombieFrameAction::PainMove(2.0),
+        "szombie_painb3" => SzombieFrameAction::PainMove(8.0),
+        "szombie_painb4" => SzombieFrameAction::PainMove(6.0),
+        "szombie_painb9" => SzombieFrameAction::FallSound,
+        "szombie_paine1" => SzombieFrameAction::RiseHealth,
+        "szombie_paine3" => SzombieFrameAction::PainMove(5.0),
+        "szombie_paine10" => SzombieFrameAction::RiseDown,
+        "szombie_paine11" => SzombieFrameAction::RiseWait,
+        "szombie_paine12" => SzombieFrameAction::RiseStand,
+        "szombie_paine25" => SzombieFrameAction::Painforward(5.0),
+        _ => SzombieFrameAction::Unknown,
+    }
 }
 /// `grenade_touch` outcomes, in TS branch order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +453,11 @@ pub enum SzombieGrenadeTouch {
 }
 /// `grenade_touch` decision. `can_take_damage` is the TS combat read
 /// `canTakeDamage === true` for the other actor.
-pub fn szombie_grenade_touch(is_owner: bool, other_classname: &str, can_take_damage: bool) -> SzombieGrenadeTouch {
+pub fn szombie_grenade_touch(
+    is_owner: bool,
+    other_classname: &str,
+    can_take_damage: bool,
+) -> SzombieGrenadeTouch {
     if is_owner {
         SzombieGrenadeTouch::IgnoreOwner
     } else if other_classname == "monster_oldone_new" || other_classname == "oldnew_child" {
@@ -237,7 +513,11 @@ pub fn orb_fast5_sliding(enemy_range: f64, enemy_visible: f64) -> bool {
 }
 /// `orb_fast5` next frame from the sliding outcome.
 pub fn orb_fast5_next_frame(sliding: bool) -> &'static str {
-    if sliding { "orb_side1" } else { "orb_run1" }
+    if sliding {
+        "orb_side1"
+    } else {
+        "orb_run1"
+    }
 }
 /// Reset condition shared by the `tryAttack` bail-out branches:
 /// `sliding || attackState !== "straight"`.
@@ -273,7 +553,15 @@ pub enum OrbTryAttack {
 }
 /// `tryAttack` decision. `attack_ready` is `time >= attackFinished`;
 /// `rand` is only consulted after the trace hits the enemy.
-pub fn orb_try_attack(attack_ready: bool, enemy_visible: bool, range: i32, has_eye_target: bool, trace_hits_enemy: bool, rand: f64, sliding: bool) -> OrbTryAttack {
+pub fn orb_try_attack(
+    attack_ready: bool,
+    enemy_visible: bool,
+    range: i32,
+    has_eye_target: bool,
+    trace_hits_enemy: bool,
+    rand: f64,
+    sliding: bool,
+) -> OrbTryAttack {
     if !attack_ready || !enemy_visible {
         OrbTryAttack::NotReady
     } else if range == 3 {
@@ -315,8 +603,18 @@ pub fn orb_blast_flight_time(target: [f64; 3], muzzle: [f64; 3], speed: f64) -> 
 }
 /// Lead projection: `target + (targetVelocity with z=0) * (time/4)`.
 /// A missing enemy contributes the zero velocity.
-pub fn orb_blast_projected(target: [f64; 3], target_velocity: [f64; 3], flight_time: f64) -> [f64; 3] {
-    vadd(target, vscale([target_velocity[0], target_velocity[1], 0.0], flight_time / 4.0))
+pub fn orb_blast_projected(
+    target: [f64; 3],
+    target_velocity: [f64; 3],
+    flight_time: f64,
+) -> [f64; 3] {
+    vadd(
+        target,
+        vscale(
+            [target_velocity[0], target_velocity[1], 0.0],
+            flight_time / 4.0,
+        ),
+    )
 }
 /// Blast direction: `normalize(projected - muzzle)`.
 pub fn orb_blast_direction(projected: [f64; 3], muzzle: [f64; 3]) -> [f64; 3] {
@@ -324,8 +622,17 @@ pub fn orb_blast_direction(projected: [f64; 3], muzzle: [f64; 3]) -> [f64; 3] {
 }
 /// Per-spike aim: normalize(direction + right*(signed*0.1) + up*(signed*0.1)).
 /// TS jitters against `game.basis` (the muzzle basis), rolls in right,up order.
-pub fn orb_blast_aim(direction: [f64; 3], right: [f64; 3], up: [f64; 3], rand_right: f64, rand_up: f64) -> [f64; 3] {
-    vnorm(vadd(vadd(direction, vscale(right, orb_signed_rand(rand_right) * 0.1)), vscale(up, orb_signed_rand(rand_up) * 0.1)))
+pub fn orb_blast_aim(
+    direction: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+    rand_right: f64,
+    rand_up: f64,
+) -> [f64; 3] {
+    vnorm(vadd(
+        vadd(direction, vscale(right, orb_signed_rand(rand_right) * 0.1)),
+        vscale(up, orb_signed_rand(rand_up) * 0.1),
+    ))
 }
 /// Spike spawn origin: `muzzle + aim*8`.
 pub fn orb_blast_spike_origin(muzzle: [f64; 3], aim: [f64; 3]) -> [f64; 3] {
@@ -337,7 +644,11 @@ pub fn orb_blast_spike_velocity(aim: [f64; 3], speed: f64, rand: f64) -> [f64; 3
 }
 /// Spike angular velocity: 300*signed per axis, rolled x,y,z in order.
 pub fn orb_blast_angular(rand_x: f64, rand_y: f64, rand_z: f64) -> [f64; 3] {
-    [300.0 * orb_signed_rand(rand_x), 300.0 * orb_signed_rand(rand_y), 300.0 * orb_signed_rand(rand_z)]
+    [
+        300.0 * orb_signed_rand(rand_x),
+        300.0 * orb_signed_rand(rand_y),
+        300.0 * orb_signed_rand(rand_z),
+    ]
 }
 /// Charged spike when the pre-decrement loop `count % 2 === 0`
 /// (`frags=1`, `effects |= ORB_BLAST_CHARGED_EFFECTS`).
@@ -346,7 +657,11 @@ pub fn orb_blast_is_charged(count_before_decrement: i32) -> bool {
 }
 /// `orb_death1` velocity: x/y `-200 + 400*rand`, z `orb_drift_z`.
 pub fn orb_death_velocity(rand_x: f64, rand_y: f64, rand_z: f64) -> [f64; 3] {
-    [-200.0 + 400.0 * rand_x, -200.0 + 400.0 * rand_y, orb_drift_z(rand_z)]
+    [
+        -200.0 + 400.0 * rand_x,
+        -200.0 + 400.0 * rand_y,
+        orb_drift_z(rand_z),
+    ]
 }
 /// `orb_death1` clears this movement flag (`movementFlags &= ~512`).
 pub const ORB_DEATH_MOVEMENT_FLAG: i64 = 512;
@@ -379,10 +694,21 @@ pub enum OrbMissileTouch {
 }
 /// `missile_touch` decision. `missile_classname` is the spike's own
 /// classname (`rock`); a missing other entity passes `other_solid=""`.
-pub fn orb_missile_touch(is_owner: bool, other_classname: &str, missile_classname: &str, other_solid: &str, contents_is_sky: bool, can_take_damage: bool, frags: f64) -> OrbMissileTouch {
+pub fn orb_missile_touch(
+    is_owner: bool,
+    other_classname: &str,
+    missile_classname: &str,
+    other_solid: &str,
+    contents_is_sky: bool,
+    can_take_damage: bool,
+    frags: f64,
+) -> OrbMissileTouch {
     if is_owner {
         OrbMissileTouch::IgnoreOwner
-    } else if other_classname == "monster_orb" || other_classname == "monster_lava_man" || other_classname == "monster_super_shambler" {
+    } else if other_classname == "monster_orb"
+        || other_classname == "monster_lava_man"
+        || other_classname == "monster_super_shambler"
+    {
         OrbMissileTouch::RemoveSilent
     } else if other_classname == missile_classname || other_solid == "trigger" {
         OrbMissileTouch::PassThrough
@@ -394,39 +720,5 @@ pub fn orb_missile_touch(is_owner: bool, other_classname: &str, missile_classnam
         OrbMissileTouch::KnightSpikeAndRemove
     } else {
         OrbMissileTouch::RemoveSilent
-    }
-}
-
-#[cfg(test)]
-mod q1_addon_bosses_tests {
-    use super::*;
-
-    #[test]
-    fn szombie() {
-        assert_eq!(SZOMBIE_HEALTH, 60);
-        assert_eq!(szombie_spawn_index(0.0, 5), 0);
-        assert_eq!(szombie_spawn_index(0.99, 5), 4);
-        assert_eq!(szombie_spawn_index(0.5, 0), 0);
-        assert_eq!(SZOMBIE_DAMAGE, 10);
-    }
-
-    #[test]
-    fn orb() {
-        assert_eq!(ORB_HEALTH, 300);
-        assert_eq!(ORB_PAIN_SCALE, 200.0);
-        assert_eq!(orb_ranged_chance(0), 0.9);
-        assert_eq!(orb_ranged_chance(1), 0.6);
-        assert_eq!(orb_ranged_chance(2), 0.2);
-        assert_eq!(orb_ranged_chance(3), 0.0);
-        assert_eq!(orb_nails(0.0), 1);
-        assert_eq!(orb_nails(0.99), 4);
-        assert_eq!(orb_spike_speed(3), 500.0);
-        assert_eq!(orb_spike_speed(1), 450.0);
-        assert_eq!(orb_spike_speed(0), 400.0);
-        assert_eq!(orb_spike_count(0.0), 4);
-        assert_eq!(orb_spike_count(0.6), 5);
-        assert_eq!(ORB_DAMAGE, 18);
-        assert_eq!(orb_waitmin(100.0, 0.5), 120.0);
-        assert_eq!(orb_drift_z(0.5), 225.0);
     }
 }

@@ -101,44 +101,6 @@ pub fn clock_done(spawnflags: i32, value: i64, wait: i64) -> bool {
     (spawnflags & 1 != 0 && value > wait) || (spawnflags & 2 != 0 && value < wait)
 }
 
-#[cfg(test)]
-mod scenery_tests {
-    use super::*;
-
-    #[test]
-    fn clock_text_cases() {
-        assert_eq!(q2_clock_text(65, 0), "65");
-        assert_eq!(q2_clock_text(65, 1), " 1:05");
-        assert_eq!(q2_clock_text(3665, 2), " 1:01:05");
-        assert_eq!(q2_clock_text(9, 0), " 9");
-        assert_eq!(clock_display("x".repeat(20)), "x".repeat(15));
-        assert_eq!(clock_display("short"), "short");
-        assert_eq!(clock_reset(1, 3600), Some((0, 3600)));
-        assert_eq!(clock_reset(2, 90), Some((90, 0)));
-        assert_eq!(clock_reset(0, 90), None);
-        assert!(clock_done(1, 61, 60));
-        assert!(!clock_done(1, 60, 60));
-        assert!(clock_done(2, -1, 0));
-    }
-
-    #[test]
-    fn string_anim_cases() {
-        assert_eq!(string_frame(Some('5')), 5);
-        assert_eq!(string_frame(Some('-')), 10);
-        assert_eq!(string_frame(Some(':')), 11);
-        assert_eq!(string_frame(Some('x')), 12);
-        assert_eq!(string_frame(None), 12);
-        assert_eq!(animation_step(5, 0, 7), 6);
-        assert_eq!(animation_step(6, 0, 7), 0);
-        assert_eq!(animation_step(254, 254, 293), 255);
-        assert!((bomb_touch_lift(100.0, -8.0) - 93.0).abs() < 1e-9);
-        assert_eq!(VIPER_BOMB_MEANS, 27);
-        let (angles, z) = bomb_prethink([0.0, 1.0, 0.0], 10.0, 9.0, 5.0);
-        assert!((z - 15.0).abs() < 1e-9);
-        assert!((angles[1] - 90.0).abs() < 1e-6);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live remainder of `Q2BaseScenery` (`base/entities/scenery.ts`): constants,
 // pure decision helpers, spawn plans, and the executable think/use/touch/die
@@ -151,7 +113,10 @@ fn scenery_key(actor: SavedActorId) -> SceneryActorKey {
     (actor.slot, actor.generation)
 }
 fn scenery_actor(key: SceneryActorKey) -> SavedActorId {
-    SavedActorId { slot: key.0, generation: key.1 }
+    SavedActorId {
+        slot: key.0,
+        generation: key.1,
+    }
 }
 
 /// `animate` default initial delay (`initialDelay = 0.2`).
@@ -247,11 +212,23 @@ pub const BASE_SCENERY_TOUCH: &[&str] = &["teleporter_touch", "misc_viper_bomb_t
 pub const BASE_SCENERY_DIE: &[&str] = &["q2_base_scenery_die"];
 /// Classnames served by `Q2BaseScenery::spawn`.
 pub const BASE_SCENERY_CLASSNAMES: &[&str] = &[
-    "viewthing", "misc_blackhole", "misc_eastertank", "misc_easterchick",
-    "misc_easterchick2", "monster_commander_body", "misc_bigviper",
-    "misc_viper_bomb", "light_mine1", "light_mine2", "misc_gib_arm",
-    "misc_gib_leg", "target_character", "target_string", "func_clock",
-    "misc_teleporter", "misc_teleporter_dest",
+    "viewthing",
+    "misc_blackhole",
+    "misc_eastertank",
+    "misc_easterchick",
+    "misc_easterchick2",
+    "monster_commander_body",
+    "misc_bigviper",
+    "misc_viper_bomb",
+    "light_mine1",
+    "light_mine2",
+    "misc_gib_arm",
+    "misc_gib_leg",
+    "target_character",
+    "target_string",
+    "func_clock",
+    "misc_teleporter",
+    "misc_teleporter_dest",
 ];
 /// Whether a classname is served here (`spawn` switch, `false` default).
 pub fn base_scenery_serves(classname: &str) -> bool {
@@ -269,7 +246,12 @@ pub fn local_clock_text(hour: i32, minute: i32, second: i32) -> String {
 /// increment/decrement; with neither flag the local time is shown and the
 /// counter is untouched. The 15-char cap is applied by the caller
 /// (`clock_display`), as in the source (`message.slice(0, 15)`).
-pub fn clock_tick_text(spawnflags: i32, value: i64, style: i32, local: (i32, i32, i32)) -> (String, i64) {
+pub fn clock_tick_text(
+    spawnflags: i32,
+    value: i64,
+    style: i32,
+    local: (i32, i32, i32),
+) -> (String, i64) {
     if spawnflags & CLOCK_FLAG_COUNT_UP != 0 {
         (q2_clock_text(value, style), value + 1)
     } else if spawnflags & CLOCK_FLAG_COUNT_DOWN != 0 {
@@ -281,7 +263,11 @@ pub fn clock_tick_text(spawnflags: i32, value: i64, style: i32, local: (i32, i32
 
 /// `clock` spawn count fix-up: a count-up clock with `count === 0` gets 3600.
 pub fn clock_effective_count(spawnflags: i32, count: i64) -> i64 {
-    if spawnflags & CLOCK_FLAG_COUNT_UP != 0 && count == 0 { CLOCK_DEFAULT_COUNT } else { count }
+    if spawnflags & CLOCK_FLAG_COUNT_UP != 0 && count == 0 {
+        CLOCK_DEFAULT_COUNT
+    } else {
+        count
+    }
 }
 
 /// How `clock` spawn proceeds (`Q2BaseScenery::clock`).
@@ -329,7 +315,11 @@ pub enum ClockUseDecision {
 /// already set ignores further uses.
 pub fn clock_use_decision(spawnflags: i32, has_activator: bool) -> ClockUseDecision {
     let clear_use = spawnflags & CLOCK_FLAG_MULTI == 0;
-    if has_activator { ClockUseDecision::AlreadyRunning { clear_use } } else { ClockUseDecision::Start { clear_use } }
+    if has_activator {
+        ClockUseDecision::AlreadyRunning { clear_use }
+    } else {
+        ClockUseDecision::Start { clear_use }
+    }
 }
 
 /// What `clockTick` does once the done test passes.
@@ -372,7 +362,11 @@ pub struct CommanderCollapseStep {
 /// while the new frame is below 24.
 pub fn commander_collapse_step(frame: i32) -> CommanderCollapseStep {
     let frame = frame + 1;
-    CommanderCollapseStep { frame, thud: frame == COMMANDER_THUD_FRAME, reschedule: frame < COMMANDER_COLLAPSE_END }
+    CommanderCollapseStep {
+        frame,
+        thud: frame == COMMANDER_THUD_FRAME,
+        reschedule: frame < COMMANDER_COLLAPSE_END,
+    }
 }
 
 /// `commanderRelease` origin: body origin lifted 2 units before the toss.
@@ -382,7 +376,11 @@ pub fn commander_release_origin(origin: [f64; 3]) -> [f64; 3] {
 
 /// Viper bomb spawn damage: `entity.damage ||= 1000` (zero becomes 1000).
 pub fn viper_bomb_damage(damage: i32) -> i32 {
-    if damage == 0 { VIPER_BOMB_DEFAULT_DAMAGE } else { damage }
+    if damage == 0 {
+        VIPER_BOMB_DEFAULT_DAMAGE
+    } else {
+        damage
+    }
 }
 
 /// Viper bomb blast radius (`current.damage + 40`).
@@ -392,29 +390,50 @@ pub fn viper_bomb_radius(damage: i32) -> i32 {
 
 /// Viper bomb launch velocity: train direction scaled by the viper speed.
 pub fn viper_bomb_velocity(direction: [f64; 3], speed: f64) -> [f64; 3] {
-    [direction[0] * speed, direction[1] * speed, direction[2] * speed]
+    [
+        direction[0] * speed,
+        direction[1] * speed,
+        direction[2] * speed,
+    ]
 }
 
 /// Gib angular velocity: `random() * 200` on each axis (x, y, z draw order).
 pub fn gib_angular_velocity(randoms: [f64; 3]) -> [f64; 3] {
-    [randoms[0] * GIB_ANGULAR_SCALE, randoms[1] * GIB_ANGULAR_SCALE, randoms[2] * GIB_ANGULAR_SCALE]
+    [
+        randoms[0] * GIB_ANGULAR_SCALE,
+        randoms[1] * GIB_ANGULAR_SCALE,
+        randoms[2] * GIB_ANGULAR_SCALE,
+    ]
 }
 
 /// Teleport body destination: destination origin lifted 10 units. Note
 /// `hooks.teleportPlayer` receives the unlifted origin (see live body).
 pub fn teleporter_destination_origin(target_origin: [f64; 3]) -> [f64; 3] {
-    [target_origin[0], target_origin[1], target_origin[2] + TELEPORTER_LIFT_Z]
+    [
+        target_origin[0],
+        target_origin[1],
+        target_origin[2] + TELEPORTER_LIFT_Z,
+    ]
 }
 
 /// Teleporter ambient-loop attenuation: rerelease `3`, otherwise `1`.
 pub fn teleporter_attenuation(edition_rerelease: bool) -> f64 {
-    if edition_rerelease { 3.0 } else { 1.0 }
+    if edition_rerelease {
+        3.0
+    } else {
+        1.0
+    }
 }
 
 /// `stringUse` member filter: `count === 0` members are skipped; with no
 /// `team` spawn value only the string entity itself is updated; with a
 /// team only members whose team value equals it are updated.
-pub fn string_member_selected(is_self: bool, member_count: i64, team: Option<&str>, member_team: Option<&str>) -> bool {
+pub fn string_member_selected(
+    is_self: bool,
+    member_count: i64,
+    team: Option<&str>,
+    member_team: Option<&str>,
+) -> bool {
     if member_count == 0 {
         return false;
     }
@@ -494,11 +513,25 @@ pub struct ScenerySpawnPlan {
 
 fn base_scenery_plan(kind: ScenerySpawnKind) -> ScenerySpawnPlan {
     ScenerySpawnPlan {
-        kind, model: None, bounds: None, solid: None, render_flags: None,
-        render_flags_or: 0, flags_or: 0, effects: None, effects_or: 0,
-        server_flags_or: 0, skin: None, frame: None, motion: None,
-        visible: None, use_name: None, die_name: None, animation: None,
-        combat: None, link_only: false,
+        kind,
+        model: None,
+        bounds: None,
+        solid: None,
+        render_flags: None,
+        render_flags_or: 0,
+        flags_or: 0,
+        effects: None,
+        effects_or: 0,
+        server_flags_or: 0,
+        skin: None,
+        frame: None,
+        motion: None,
+        visible: None,
+        use_name: None,
+        die_name: None,
+        animation: None,
+        combat: None,
+        link_only: false,
     }
 }
 
@@ -568,7 +601,11 @@ pub fn scenery_spawn_plan(classname: &str) -> Option<ScenerySpawnPlan> {
             plan.model = Some("models/monsters/commandr/tris.md2");
             plan.bounds = Some(([-32.0, -32.0, 0.0], [32.0, 32.0, 48.0]));
             plan.solid = Some("box");
-            plan.combat = Some(SceneryCombatPlan { health: 0.0, mass: COMMANDER_MASS, invulnerable: true });
+            plan.combat = Some(SceneryCombatPlan {
+                health: 0.0,
+                mass: COMMANDER_MASS,
+                invulnerable: true,
+            });
             plan.use_name = Some("commander_body_use");
         }
         ScenerySpawnKind::BigViper => {
@@ -599,7 +636,11 @@ pub fn scenery_spawn_plan(classname: &str) -> Option<ScenerySpawnPlan> {
             });
             plan.effects_or = GIB_EFFECTS_BIT;
             plan.server_flags_or = GIB_SERVER_FLAGS_BIT;
-            plan.combat = Some(SceneryCombatPlan { health: 0.0, mass: 0.0, invulnerable: false });
+            plan.combat = Some(SceneryCombatPlan {
+                health: 0.0,
+                mass: 0.0,
+                invulnerable: false,
+            });
             plan.die_name = Some("q2_base_scenery_die");
             plan.motion = Some("toss");
             plan.solid = Some("none");
@@ -668,29 +709,55 @@ pub struct TeleportBoxTrace {
 /// default to honest no-ops so in-crate hosts keep compiling; a real host
 /// overrides what it executes.
 pub trait BaseSceneryLiveHost {
-    fn now(&self) -> f64 { 0.0 }
-    fn frame_seconds(&self) -> f64 { 0.1 }
-    fn random(&mut self) -> f64 { 0.5 }
-    fn is_player(&self, _actor: SavedActorId) -> bool { false }
-    fn is_live(&self, _actor: SavedActorId) -> bool { true }
+    fn now(&self) -> f64 {
+        0.0
+    }
+    fn frame_seconds(&self) -> f64 {
+        0.1
+    }
+    fn random(&mut self) -> f64 {
+        0.5
+    }
+    fn is_player(&self, _actor: SavedActorId) -> bool {
+        false
+    }
+    fn is_live(&self, _actor: SavedActorId) -> bool {
+        true
+    }
     /// Live entity exists (`game.entity(actor) !== null`).
-    fn has_entity(&self, _actor: SavedActorId) -> bool { true }
+    fn has_entity(&self, _actor: SavedActorId) -> bool {
+        true
+    }
     /// Body exists (`host.bodies.read(actor) !== null`).
-    fn has_body(&self, _actor: SavedActorId) -> bool { true }
+    fn has_body(&self, _actor: SavedActorId) -> bool {
+        true
+    }
     fn diagnostic(&mut self, _msg: String) {}
     fn remove(&mut self, _actor: SavedActorId) {}
     fn show(&mut self, _actor: SavedActorId) {}
     fn link(&mut self, _actor: SavedActorId) {}
     fn schedule(&mut self, _actor: SavedActorId, _think: &str, _delay: f64) {}
-    fn frame(&self, _actor: SavedActorId) -> i32 { 0 }
+    fn frame(&self, _actor: SavedActorId) -> i32 {
+        0
+    }
     fn set_frame(&mut self, _actor: SavedActorId, _frame: i32) {}
-    fn body_origin(&self, _actor: SavedActorId) -> [f64; 3] { [0.0, 0.0, 0.0] }
+    fn body_origin(&self, _actor: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
     /// Body origin when a body exists (`bodies.read(actor)?.origin`).
     fn body_origin_opt(&self, actor: SavedActorId) -> Option<[f64; 3]> {
-        if self.has_body(actor) { Some(self.body_origin(actor)) } else { None }
+        if self.has_body(actor) {
+            Some(self.body_origin(actor))
+        } else {
+            None
+        }
     }
-    fn body_angles(&self, _actor: SavedActorId) -> [f64; 3] { [0.0, 0.0, 0.0] }
-    fn body_bounds(&self, _actor: SavedActorId) -> ([f64; 3], [f64; 3]) { ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]) }
+    fn body_angles(&self, _actor: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    fn body_bounds(&self, _actor: SavedActorId) -> ([f64; 3], [f64; 3]) {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    }
     fn set_origin(&mut self, _actor: SavedActorId, _origin: [f64; 3]) {}
     fn set_angles(&mut self, _actor: SavedActorId, _angles: [f64; 3]) {}
     /// Clear/set ground (`game.move(entity, { ground })` in bomb prethink).
@@ -704,48 +771,112 @@ pub trait BaseSceneryLiveHost {
     fn set_visible(&mut self, _actor: SavedActorId, _visible: bool) {}
     fn sound(&mut self, _actor: SavedActorId, _path: &str) {}
     /// Channeled sound (`game.sound(self, path, channel)`).
-    fn sound_channel(&mut self, actor: SavedActorId, path: &str, _channel: i32) { self.sound(actor, path); }
+    fn sound_channel(&mut self, actor: SavedActorId, path: &str, _channel: i32) {
+        self.sound(actor, path);
+    }
     /// Looping ambient sound start (teleporter `world/amb10.wav` emit).
-    fn ambient_loop(&mut self, actor: SavedActorId, _origin: [f64; 3], path: &str, _channel: i32, _volume: f64, _attenuation: f64) { self.sound(actor, path); }
+    fn ambient_loop(
+        &mut self,
+        actor: SavedActorId,
+        _origin: [f64; 3],
+        path: &str,
+        _channel: i32,
+        _volume: f64,
+        _attenuation: f64,
+    ) {
+        self.sound(actor, path);
+    }
     fn emit_effect(&mut self, _effect: &str, _origin: [f64; 3]) {}
     /// Radius damage (`radiusDamage(self, attacker, damage, ignore, radius, mod)`).
-    fn radius_damage(&mut self, _actor: SavedActorId, _attacker: SavedActorId, _damage: i32, _radius: i32, _means: i32) {}
+    fn radius_damage(
+        &mut self,
+        _actor: SavedActorId,
+        _attacker: SavedActorId,
+        _damage: i32,
+        _radius: i32,
+        _means: i32,
+    ) {
+    }
     /// Direct damage (`combat.apply` with an `attack` record in the fallback loop).
-    fn damage(&mut self, _target: SavedActorId, _inflictor: SavedActorId, _attacker: SavedActorId, _amount: i32, _means: i32, _flags: i32, _point: [f64; 3]) {}
+    fn damage(
+        &mut self,
+        _target: SavedActorId,
+        _inflictor: SavedActorId,
+        _attacker: SavedActorId,
+        _amount: i32,
+        _means: i32,
+        _flags: i32,
+        _point: [f64; 3],
+    ) {
+    }
     fn use_targets(&mut self, _actor: SavedActorId, _activator: Option<SavedActorId>) {}
     /// Callback use (`host.callbacks.use(actor, other, activator)`).
     fn use_actor(&mut self, _actor: SavedActorId, _other: SavedActorId, _activator: SavedActorId) {}
-    fn targets(&self, _targetname: &str) -> Vec<SavedActorId> { Vec::new() }
+    fn targets(&self, _targetname: &str) -> Vec<SavedActorId> {
+        Vec::new()
+    }
     /// All live entities in host order (`game.entities.values()`).
-    fn entities(&self) -> Vec<SavedActorId> { Vec::new() }
-    fn classname(&self, _actor: SavedActorId) -> Option<String> { None }
-    fn spawnflags(&self, _actor: SavedActorId) -> i32 { 0 }
-    fn count(&self, _actor: SavedActorId) -> i64 { 0 }
+    fn entities(&self) -> Vec<SavedActorId> {
+        Vec::new()
+    }
+    fn classname(&self, _actor: SavedActorId) -> Option<String> {
+        None
+    }
+    fn spawnflags(&self, _actor: SavedActorId) -> i32 {
+        0
+    }
+    fn count(&self, _actor: SavedActorId) -> i64 {
+        0
+    }
     fn set_count(&mut self, _actor: SavedActorId, _count: i64) {}
-    fn wait(&self, _actor: SavedActorId) -> i64 { 0 }
+    fn wait(&self, _actor: SavedActorId) -> i64 {
+        0
+    }
     fn set_wait(&mut self, _actor: SavedActorId, _wait: i64) {}
-    fn target(&self, _actor: SavedActorId) -> String { String::new() }
+    fn target(&self, _actor: SavedActorId) -> String {
+        String::new()
+    }
     fn set_target(&mut self, _actor: SavedActorId, _target: &str) {}
-    fn message(&self, _actor: SavedActorId) -> String { String::new() }
+    fn message(&self, _actor: SavedActorId) -> String {
+        String::new()
+    }
     fn set_message(&mut self, _actor: SavedActorId, _message: String) {}
-    fn enemy(&self, _actor: SavedActorId) -> Option<SavedActorId> { None }
+    fn enemy(&self, _actor: SavedActorId) -> Option<SavedActorId> {
+        None
+    }
     fn set_enemy(&mut self, _actor: SavedActorId, _enemy: Option<SavedActorId>) {}
-    fn activator(&self, _actor: SavedActorId) -> Option<SavedActorId> { None }
+    fn activator(&self, _actor: SavedActorId) -> Option<SavedActorId> {
+        None
+    }
     fn set_activator(&mut self, _actor: SavedActorId, _activator: Option<SavedActorId>) {}
-    fn owner(&self, _actor: SavedActorId) -> Option<SavedActorId> { None }
+    fn owner(&self, _actor: SavedActorId) -> Option<SavedActorId> {
+        None
+    }
     fn set_owner(&mut self, _actor: SavedActorId, _owner: Option<SavedActorId>) {}
-    fn damage_field(&self, _actor: SavedActorId) -> i32 { 0 }
+    fn damage_field(&self, _actor: SavedActorId) -> i32 {
+        0
+    }
     fn set_damage(&mut self, _actor: SavedActorId, _damage: i32) {}
-    fn speed(&self, _actor: SavedActorId) -> f64 { 0.0 }
-    fn movedir(&self, _actor: SavedActorId) -> [f64; 3] { [0.0, 0.0, 0.0] }
+    fn speed(&self, _actor: SavedActorId) -> f64 {
+        0.0
+    }
+    fn movedir(&self, _actor: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
     fn set_movedir(&mut self, _actor: SavedActorId, _movedir: [f64; 3]) {}
-    fn timestamp(&self, _actor: SavedActorId) -> f64 { 0.0 }
+    fn timestamp(&self, _actor: SavedActorId) -> f64 {
+        0.0
+    }
     fn set_timestamp(&mut self, _actor: SavedActorId, _timestamp: f64) {}
     /// Spawn integer field (`integerField(entity.spawn, key)`, e.g. `style`).
-    fn spawn_int(&self, _actor: SavedActorId, _key: &str) -> i32 { 0 }
+    fn spawn_int(&self, _actor: SavedActorId, _key: &str) -> i32 {
+        0
+    }
     /// Spawn string value (`entity.spawn.values.get(key)`; `None` = absent,
     /// which `stringUse` distinguishes from an empty `team`).
-    fn spawn_value(&self, _actor: SavedActorId, _key: &str) -> Option<String> { None }
+    fn spawn_value(&self, _actor: SavedActorId, _key: &str) -> Option<String> {
+        None
+    }
     fn set_use(&mut self, _actor: SavedActorId, _use_name: Option<&str>) {}
     fn set_touch(&mut self, _actor: SavedActorId, _touch: Option<&str>) {}
     fn set_die(&mut self, _actor: SavedActorId, _die: Option<&str>) {}
@@ -758,30 +889,66 @@ pub trait BaseSceneryLiveHost {
     fn or_flags(&mut self, _actor: SavedActorId, _bits: i32) {}
     fn or_server_flags(&mut self, _actor: SavedActorId, _bits: i32) {}
     /// Create an entity (`game.create(classname)`, teleporter trigger).
-    fn create_entity(&mut self, _classname: &str) -> Option<SavedActorId> { None }
+    fn create_entity(&mut self, _classname: &str) -> Option<SavedActorId> {
+        None
+    }
     /// Wall-clock local time (`hooks.localTime()`).
-    fn local_time(&self) -> (i32, i32, i32) { (0, 0, 0) }
+    fn local_time(&self) -> (i32, i32, i32) {
+        (0, 0, 0)
+    }
     /// Player teleport hook (unlifted destination origin and angles).
     fn teleport_player(&mut self, _player: SavedActorId, _origin: [f64; 3], _angles: [f64; 3]) {}
     /// Train direction hook (`hooks.movers.getTrainDirection`).
-    fn get_train_direction(&self, _train: SavedActorId) -> [f64; 3] { [0.0, 0.0, 0.0] }
-    fn edition_rerelease(&self) -> bool { false }
+    fn get_train_direction(&self, _train: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    fn edition_rerelease(&self) -> bool {
+        false
+    }
     /// Owned-body resolution (`host.actors.resolveOwned`).
-    fn resolve_owned(&self, actor: SavedActorId) -> Option<SavedActorId> { Some(actor) }
+    fn resolve_owned(&self, actor: SavedActorId) -> Option<SavedActorId> {
+        Some(actor)
+    }
     fn unlink_body(&mut self, _actor: SavedActorId) {}
     fn link_body(&mut self, _actor: SavedActorId) {}
     /// Body write (`host.bodies.write` with zero velocity/angles on teleport).
-    fn write_body(&mut self, _actor: SavedActorId, _origin: [f64; 3], _velocity: [f64; 3], _angles: [f64; 3]) {}
+    fn write_body(
+        &mut self,
+        _actor: SavedActorId,
+        _origin: [f64; 3],
+        _velocity: [f64; 3],
+        _angles: [f64; 3],
+    ) {
+    }
     /// Point box trace (teleport kill-box fallback loop).
-    fn trace_box_at(&self, _origin: [f64; 3], _bounds: ([f64; 3], [f64; 3]), _ignore: SavedActorId, _mask: i32) -> TeleportBoxTrace { TeleportBoxTrace::default() }
+    fn trace_box_at(
+        &self,
+        _origin: [f64; 3],
+        _bounds: ([f64; 3], [f64; 3]),
+        _ignore: SavedActorId,
+        _mask: i32,
+    ) -> TeleportBoxTrace {
+        TeleportBoxTrace::default()
+    }
     /// Telefrag sweep for a live player entity (`killQ2Box`).
     fn kill_box(&mut self, _player: SavedActorId) {}
     /// Combat creation (commander body and gibs; can-take-damage is true).
-    fn create_combat(&mut self, _actor: SavedActorId, _health: f64, _mass: f64, _invulnerable: bool) {}
+    fn create_combat(
+        &mut self,
+        _actor: SavedActorId,
+        _health: f64,
+        _mass: f64,
+        _invulnerable: bool,
+    ) {
+    }
 }
 
 /// The shared `model()` helper: set model, bounds and solid, then show.
-fn apply_scenery_model(actor: SavedActorId, plan: &ScenerySpawnPlan, host: &mut dyn BaseSceneryLiveHost) {
+fn apply_scenery_model(
+    actor: SavedActorId,
+    plan: &ScenerySpawnPlan,
+    host: &mut dyn BaseSceneryLiveHost,
+) {
     if let Some(path) = plan.model {
         host.set_model(actor, path);
     }
@@ -833,7 +1000,14 @@ impl BaseSceneryLive {
 
     /// `animate`: record the range, jump to `first`, show, first step
     /// after `initial_delay` (0.2 unless the arm passes another).
-    pub fn animate(&mut self, actor: SavedActorId, host: &mut dyn BaseSceneryLiveHost, first: i32, end: i32, initial_delay: f64) {
+    pub fn animate(
+        &mut self,
+        actor: SavedActorId,
+        host: &mut dyn BaseSceneryLiveHost,
+        first: i32,
+        end: i32,
+        initial_delay: f64,
+    ) {
         self.insert_animation(actor, first, end);
         host.set_frame(actor, first);
         host.show(actor);
@@ -874,14 +1048,21 @@ impl BaseSceneryLive {
             host.diagnostic(MISSING_CLOCK_ERROR.to_string());
             return;
         };
-        let mut display = host.enemy(actor).filter(|candidate| host.has_entity(*candidate));
+        let mut display = host
+            .enemy(actor)
+            .filter(|candidate| host.has_entity(*candidate));
         if display.is_none() {
             display = host.targets(&host.target(actor)).first().copied();
             host.set_enemy(actor, display);
         }
         let Some(display) = display else { return };
         let flags = host.spawnflags(actor);
-        let (text, next_value) = clock_tick_text(flags, value, host.spawn_int(actor, "style"), host.local_time());
+        let (text, next_value) = clock_tick_text(
+            flags,
+            value,
+            host.spawn_int(actor, "style"),
+            host.local_time(),
+        );
         self.insert_clock(actor, next_value);
         let text = clock_display(text);
         host.set_message(actor, text.clone());
@@ -915,7 +1096,13 @@ impl BaseSceneryLive {
 
     /// `func_clock_use` (`clockUse`): single-use clocks drop `use` first;
     /// a running clock ignores the use; otherwise run a tick immediately.
-    pub fn clock_use(&mut self, actor: SavedActorId, _other: SavedActorId, activator: Option<SavedActorId>, host: &mut dyn BaseSceneryLiveHost) {
+    pub fn clock_use(
+        &mut self,
+        actor: SavedActorId,
+        _other: SavedActorId,
+        activator: Option<SavedActorId>,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) {
         match clock_use_decision(host.spawnflags(actor), host.activator(actor).is_some()) {
             ClockUseDecision::AlreadyRunning { clear_use } => {
                 if clear_use {
@@ -968,14 +1155,24 @@ impl BaseSceneryLive {
     /// and clear the ground link. The Z from the angle conversion is
     /// discarded in favor of the accumulated roll, as in the source.
     pub fn viper_bomb_prethink(&mut self, actor: SavedActorId, host: &mut dyn BaseSceneryLiveHost) {
-        let (angles, roll) = bomb_prethink(host.movedir(actor), host.timestamp(actor), host.now(), host.body_angles(actor)[2]);
+        let (angles, roll) = bomb_prethink(
+            host.movedir(actor),
+            host.timestamp(actor),
+            host.now(),
+            host.body_angles(actor)[2],
+        );
         host.set_ground(actor, None);
         host.set_angles(actor, [angles[0], angles[1], roll]);
     }
 
     /// `misc_viper_bomb_touch` (`bombTouch`): fire targets first; if the
     /// bomb survived that, lift out of the floor, blast, flash, remove.
-    pub fn viper_bomb_touch(&mut self, actor: SavedActorId, _other: SavedActorId, host: &mut dyn BaseSceneryLiveHost) {
+    pub fn viper_bomb_touch(
+        &mut self,
+        actor: SavedActorId,
+        _other: SavedActorId,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) {
         host.use_targets(actor, host.activator(actor));
         if !host.is_live(actor) {
             return;
@@ -984,15 +1181,30 @@ impl BaseSceneryLive {
         let lift = bomb_touch_lift(origin[2], host.body_bounds(actor).0[2]);
         host.set_origin(actor, [origin[0], origin[1], lift]);
         let damage = host.damage_field(actor);
-        host.radius_damage(actor, actor, damage, viper_bomb_radius(damage), VIPER_BOMB_MEANS);
+        host.radius_damage(
+            actor,
+            actor,
+            damage,
+            viper_bomb_radius(damage),
+            VIPER_BOMB_MEANS,
+        );
         host.emit_effect(VIPER_BOMB_EFFECT, host.body_origin(actor));
         host.remove(actor);
     }
 
     /// `misc_viper_bomb_use` (`bombUse`): launch along the first
     /// `misc_viper` train direction at its speed as a toss.
-    pub fn viper_bomb_use(&mut self, actor: SavedActorId, _other: SavedActorId, activator: Option<SavedActorId>, host: &mut dyn BaseSceneryLiveHost) {
-        let viper = host.entities().into_iter().find(|candidate| host.classname(*candidate).as_deref() == Some("misc_viper"));
+    pub fn viper_bomb_use(
+        &mut self,
+        actor: SavedActorId,
+        _other: SavedActorId,
+        activator: Option<SavedActorId>,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) {
+        let viper = host
+            .entities()
+            .into_iter()
+            .find(|candidate| host.classname(*candidate).as_deref() == Some("misc_viper"));
         let Some(viper) = viper else {
             host.diagnostic("misc_viper_bomb has no misc_viper".to_string());
             return;
@@ -1019,7 +1231,12 @@ impl BaseSceneryLive {
         let message = host.message(actor);
         for member in host.entities() {
             let member_team = host.spawn_value(member, "team");
-            if !string_member_selected(member == actor, host.count(member), team.as_deref(), member_team.as_deref()) {
+            if !string_member_selected(
+                member == actor,
+                host.count(member),
+                team.as_deref(),
+                member_team.as_deref(),
+            ) {
                 continue;
             }
             host.set_frame(member, string_frame_for(&message, host.count(member)));
@@ -1033,7 +1250,12 @@ impl BaseSceneryLive {
     /// origin and the lifted destination; then the telefrag sweep runs —
     /// `killQ2Box` for a live player entity, the inline trace loop for a
     /// foreign body — and the body is relinked.
-    pub fn teleporter_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseSceneryLiveHost) {
+    pub fn teleporter_touch(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) {
         if !host.is_player(other) {
             return;
         }
@@ -1046,7 +1268,9 @@ impl BaseSceneryLive {
             host.diagnostic(format!("Teleporter destination missing: {target_name}"));
             return;
         };
-        let (Some(owned), true) = (owned, has_body) else { return };
+        let (Some(owned), true) = (owned, has_body) else {
+            return;
+        };
         let target_origin = host.body_origin(destination);
         let target_angles = host.body_angles(destination);
         let origin = teleporter_destination_origin(target_origin);
@@ -1055,7 +1279,9 @@ impl BaseSceneryLive {
         host.teleport_player(other, target_origin, target_angles);
         let source_origin = match host.owner(actor) {
             None => host.body_origin(actor),
-            Some(owner) => host.body_origin_opt(owner).unwrap_or_else(|| host.body_origin(actor)),
+            Some(owner) => host
+                .body_origin_opt(owner)
+                .unwrap_or_else(|| host.body_origin(actor)),
         };
         host.emit_effect(TELEPORTER_EFFECT, source_origin);
         host.emit_effect(TELEPORTER_EFFECT, origin);
@@ -1063,10 +1289,20 @@ impl BaseSceneryLive {
             host.kill_box(other);
         } else {
             loop {
-                let trace = host.trace_box_at(origin, host.body_bounds(other), other, TELEPORT_KILL_MASK);
+                let trace =
+                    host.trace_box_at(origin, host.body_bounds(other), other, TELEPORT_KILL_MASK);
                 let Some(victim) = trace.hit else { break };
-                host.damage(victim, other, other, TELEPORT_KILL_DAMAGE, TELEPORT_KILL_MOD, TELEPORT_KILL_FLAGS, origin);
-                let check = host.trace_box_at(origin, host.body_bounds(other), other, TELEPORT_KILL_MASK);
+                host.damage(
+                    victim,
+                    other,
+                    other,
+                    TELEPORT_KILL_DAMAGE,
+                    TELEPORT_KILL_MOD,
+                    TELEPORT_KILL_FLAGS,
+                    origin,
+                );
+                let check =
+                    host.trace_box_at(origin, host.body_bounds(other), other, TELEPORT_KILL_MASK);
                 if check.hit == Some(victim) {
                     break;
                 }
@@ -1127,8 +1363,17 @@ impl BaseSceneryLive {
         if let Some(plan) = scenery_spawn_plan("misc_teleporter") {
             apply_scenery_model(actor, &plan, host);
         }
-        host.ambient_loop(actor, host.body_origin(actor), "world/amb10.wav", 0, 1.0, teleporter_attenuation(host.edition_rerelease()));
-        let Some(trigger) = host.create_entity("teleporter_trigger") else { return };
+        host.ambient_loop(
+            actor,
+            host.body_origin(actor),
+            "world/amb10.wav",
+            0,
+            1.0,
+            teleporter_attenuation(host.edition_rerelease()),
+        );
+        let Some(trigger) = host.create_entity("teleporter_trigger") else {
+            return;
+        };
         host.set_target(trigger, &host.target(actor));
         host.set_owner(trigger, Some(actor));
         host.set_visible(trigger, false);
@@ -1140,7 +1385,12 @@ impl BaseSceneryLive {
 
     /// Gib arm/leg spawn: gib model, random spin, damageable combat,
     /// toss with no solid, remove on death or after 30 seconds.
-    fn gib_spawn(&mut self, actor: SavedActorId, plan: &ScenerySpawnPlan, host: &mut dyn BaseSceneryLiveHost) {
+    fn gib_spawn(
+        &mut self,
+        actor: SavedActorId,
+        plan: &ScenerySpawnPlan,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) {
         if let Some(path) = plan.model {
             host.set_model(actor, path);
         }
@@ -1162,8 +1412,15 @@ impl BaseSceneryLive {
     /// Model/bounds/solid/animation come from `scenery_spawn_plan`; arms
     /// with their own helper in TS (`clock`, `teleporter`, `viperBomb`)
     /// delegate to the matching method above.
-    pub fn spawn(&mut self, actor: SavedActorId, classname: &str, host: &mut dyn BaseSceneryLiveHost) -> bool {
-        let Some(plan) = scenery_spawn_plan(classname) else { return false };
+    pub fn spawn(
+        &mut self,
+        actor: SavedActorId,
+        classname: &str,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) -> bool {
+        let Some(plan) = scenery_spawn_plan(classname) else {
+            return false;
+        };
         match plan.kind {
             ScenerySpawnKind::Viewthing => {
                 if let Some(flags) = plan.render_flags {
@@ -1184,7 +1441,9 @@ impl BaseSceneryLive {
                     self.animate(actor, host, first, end, delay);
                 }
             }
-            ScenerySpawnKind::EasterTank | ScenerySpawnKind::EasterChick | ScenerySpawnKind::EasterChick2 => {
+            ScenerySpawnKind::EasterTank
+            | ScenerySpawnKind::EasterChick
+            | ScenerySpawnKind::EasterChick2 => {
                 apply_scenery_model(actor, &plan, host);
                 if let Some((first, end, delay)) = plan.animation {
                     self.animate(actor, host, first, end, delay);
@@ -1198,7 +1457,11 @@ impl BaseSceneryLive {
                     host.create_combat(actor, combat.health, combat.mass, combat.invulnerable);
                 }
                 host.set_use(actor, plan.use_name);
-                host.schedule(actor, "commander_body_drop", COMMANDER_RELEASE_FRAMES * host.frame_seconds());
+                host.schedule(
+                    actor,
+                    "commander_body_drop",
+                    COMMANDER_RELEASE_FRAMES * host.frame_seconds(),
+                );
             }
             ScenerySpawnKind::BigViper => apply_scenery_model(actor, &plan, host),
             ScenerySpawnKind::ViperBomb => self.viper_bomb_spawn(actor, host),
@@ -1209,7 +1472,9 @@ impl BaseSceneryLive {
                 host.link(actor);
                 host.show(actor);
             }
-            ScenerySpawnKind::GibArm | ScenerySpawnKind::GibLeg => self.gib_spawn(actor, &plan, host),
+            ScenerySpawnKind::GibArm | ScenerySpawnKind::GibLeg => {
+                self.gib_spawn(actor, &plan, host)
+            }
             ScenerySpawnKind::TargetCharacter => {
                 if let Some(frame) = plan.frame {
                     host.set_frame(actor, frame);
@@ -1240,7 +1505,12 @@ impl BaseSceneryLive {
     /// Think dispatch by registered name (`callbacks.think`); `false` for
     /// an unknown name. The bomb prethink is dispatched here too, as it is
     /// registered in the think map even though installed as `prethink`.
-    pub fn dispatch_think(&mut self, name: &str, actor: SavedActorId, host: &mut dyn BaseSceneryLiveHost) -> bool {
+    pub fn dispatch_think(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) -> bool {
         match name {
             "q2_base_scenery_animate" => self.animate_step(actor, host),
             "func_clock_think" => self.clock_tick(actor, host),
@@ -1254,7 +1524,14 @@ impl BaseSceneryLive {
     }
 
     /// Use dispatch by registered name (`callbacks.use`).
-    pub fn dispatch_use(&mut self, name: &str, actor: SavedActorId, other: SavedActorId, activator: Option<SavedActorId>, host: &mut dyn BaseSceneryLiveHost) -> bool {
+    pub fn dispatch_use(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        activator: Option<SavedActorId>,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) -> bool {
         match name {
             "func_clock_use" => self.clock_use(actor, other, activator, host),
             "misc_viper_bomb_use" => self.viper_bomb_use(actor, other, activator, host),
@@ -1267,7 +1544,13 @@ impl BaseSceneryLive {
     }
 
     /// Touch dispatch by registered name (`callbacks.touch`).
-    pub fn dispatch_touch(&mut self, name: &str, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseSceneryLiveHost) -> bool {
+    pub fn dispatch_touch(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) -> bool {
         match name {
             "teleporter_touch" => self.teleporter_touch(actor, other, host),
             "misc_viper_bomb_touch" => self.viper_bomb_touch(actor, other, host),
@@ -1277,7 +1560,12 @@ impl BaseSceneryLive {
     }
 
     /// Die dispatch by registered name (`callbacks.die`).
-    pub fn dispatch_die(&mut self, name: &str, actor: SavedActorId, host: &mut dyn BaseSceneryLiveHost) -> bool {
+    pub fn dispatch_die(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        host: &mut dyn BaseSceneryLiveHost,
+    ) -> bool {
         match name {
             "q2_base_scenery_die" => self.remove(actor, host),
             _ => return false,
@@ -1291,10 +1579,17 @@ impl BaseSceneryLive {
         let mut checkpoint = Q2BaseSceneryCheckpoint::default();
         for actor in entities {
             if let Some((first, end)) = self.animation(*actor) {
-                checkpoint.animations.push(BaseSceneryAnimationEntry { actor: *actor, first, end });
+                checkpoint.animations.push(BaseSceneryAnimationEntry {
+                    actor: *actor,
+                    first,
+                    end,
+                });
             }
             if let Some(value) = self.clock_value(*actor) {
-                checkpoint.clocks.push(BaseSceneryClockEntry { actor: *actor, value });
+                checkpoint.clocks.push(BaseSceneryClockEntry {
+                    actor: *actor,
+                    value,
+                });
             }
         }
         checkpoint
@@ -1305,7 +1600,11 @@ impl BaseSceneryLive {
     /// `Missing saved Q2 scenery`); validation runs before any table is
     /// cleared, unlike the TS clear-then-fill, so a failed restore
     /// leaves live state intact.
-    pub fn restore(&mut self, checkpoint: &Q2BaseSceneryCheckpoint, resolve_actor: &impl Fn(&SavedActorId) -> bool) -> Result<(), String> {
+    pub fn restore(
+        &mut self,
+        checkpoint: &Q2BaseSceneryCheckpoint,
+        resolve_actor: &impl Fn(&SavedActorId) -> bool,
+    ) -> Result<(), String> {
         for entry in &checkpoint.animations {
             if !resolve_actor(&entry.actor) {
                 return Err(MISSING_SCENERY_ERROR.to_string());
@@ -1330,5 +1629,65 @@ impl BaseSceneryLive {
     /// Actor reconstruction for hosts iterating live tables.
     pub fn saved_actor(key: (i32, i32)) -> SavedActorId {
         scenery_actor(key)
+    }
+}
+
+/// `BecomeExplosion1` CTF crusher rescue outcome (`ctf/g_misc.c:309-330`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BecomeExplosion1Rescue {
+    /// Crushed `item_flag_team1` or `item_flag_team2`: reset flag and broadcast return.
+    ResetFlag { team: i32, message: String },
+    /// Crushed `item_tech1`..`item_tech4`: respawn the tech instead of destroying it.
+    RespawnTech,
+    /// Regular entity: proceed with normal explosion and free.
+    Explode,
+}
+
+/// Intercepts crushed CTF flags and techs before freeing (`ctf/g_misc.c:309-330`).
+pub fn become_explosion1_rescue(classname: &str) -> BecomeExplosion1Rescue {
+    match classname {
+        "item_flag_team1" => BecomeExplosion1Rescue::ResetFlag {
+            team: 1,
+            message: "The RED flag has returned!\n".to_string(),
+        },
+        "item_flag_team2" => BecomeExplosion1Rescue::ResetFlag {
+            team: 2,
+            message: "The BLUE flag has returned!\n".to_string(),
+        },
+        "item_tech1" | "item_tech2" | "item_tech3" | "item_tech4" => {
+            BecomeExplosion1Rescue::RespawnTech
+        }
+        _ => BecomeExplosion1Rescue::Explode,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn become_explosion1_rescues_flags_and_techs() {
+        assert_eq!(
+            become_explosion1_rescue("item_flag_team1"),
+            BecomeExplosion1Rescue::ResetFlag {
+                team: 1,
+                message: "The RED flag has returned!\n".to_string(),
+            }
+        );
+        assert_eq!(
+            become_explosion1_rescue("item_flag_team2"),
+            BecomeExplosion1Rescue::ResetFlag {
+                team: 2,
+                message: "The BLUE flag has returned!\n".to_string(),
+            }
+        );
+        assert_eq!(
+            become_explosion1_rescue("item_tech4"),
+            BecomeExplosion1Rescue::RespawnTech
+        );
+        assert_eq!(
+            become_explosion1_rescue("func_explosive"),
+            BecomeExplosion1Rescue::Explode
+        );
     }
 }

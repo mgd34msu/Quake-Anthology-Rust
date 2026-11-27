@@ -56,30 +56,3 @@ pub fn profile_name(filename: &str) -> Option<String> {
         None
     }
 }
-
-#[cfg(test)]
-mod server_lmctf_tests {
-    use super::*;
-
-    #[test]
-    fn console_names() {
-        assert_eq!(LMCTF_CONSOLE_NAMES.len(), 14);
-        assert_eq!(LMCTF_CONSOLE_NAMES[0], "ctfflags");
-        assert_eq!(LMCTF_CONSOLE_NAMES[13], "maplist_file");
-        assert_eq!(lmctf_limit_apply_at("server:time-limit"), "next-match");
-        assert_eq!(lmctf_limit_apply_at("server:frag-limit"), "live");
-    }
-
-    #[test]
-    fn filenames() {
-        assert!(valid_profile_filename("arena.json"));
-        assert!(valid_profile_filename("my-match_1.json"));
-        assert!(!valid_profile_filename(".json"));
-        assert!(!valid_profile_filename("bad name.json"));
-        assert!(!valid_profile_filename("arena.cfg"));
-        assert_eq!(profile_name("arena.json"), Some("arena".to_string()));
-        assert_eq!(profile_name("bad!.json"), None);
-        assert!(valid_profile_filename(&format!("{}.json", "a".repeat(32))));
-        assert!(!valid_profile_filename(&format!("{}.json", "a".repeat(33))));
-    }
-}

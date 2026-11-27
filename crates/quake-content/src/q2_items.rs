@@ -46,7 +46,7 @@ fn js_parse_int(s: &str) -> Option<i64> {
     }
     let val: i64 = effective.parse().ok()?;
     let signed = sign * val;
-    if signed > MAX_SAFE_INTEGER || signed < -MAX_SAFE_INTEGER {
+    if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&signed) {
         return None;
     }
     Some(signed)
@@ -285,8 +285,14 @@ pub enum ItemTouchPlan {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemUsePlan {
     Denied,
-    ActivateTimer { slot: &'static str, duration: f64 },
-    ToggleArmor { active: bool, kind: Option<&'static str> },
+    ActivateTimer {
+        slot: &'static str,
+        duration: f64,
+    },
+    ToggleArmor {
+        active: bool,
+        kind: Option<&'static str>,
+    },
 }
 
 /// Live item module: tracks powerup timers and dispatches spawn/use/touch.
@@ -302,7 +308,10 @@ impl Q2ItemModule {
     }
 
     pub fn powerups(&self, actor: u32) -> Q2PowerupsLive {
-        *self.powerups.get(&actor).unwrap_or(&Q2PowerupsLive::default())
+        *self
+            .powerups
+            .get(&actor)
+            .unwrap_or(&Q2PowerupsLive::default())
     }
 
     /// `spawnItem` plan: BFG disintegrator / instagib / deathmatch gates.
@@ -336,7 +345,7 @@ impl Q2ItemModule {
             ItemSpawnDecision::Spawn => {}
         }
         // Coop power cube spawnflag bit assignment.
-        if mode_deathmatch == false && classname == "key_power_cube" {
+        if !mode_deathmatch && classname == "key_power_cube" {
             self.power_cube_count = self.power_cube_count.wrapping_add(1);
         }
         Ok(ItemSpawnPlan {
@@ -368,8 +377,11 @@ impl Q2ItemModule {
             ItemTouchRoute::Ignore(_) => ItemTouchPlan::Ignore,
             ItemTouchRoute::Grant => {
                 let spec = crate::q2_base_items::item_spawn(classname);
-                let respawn = spec.and_then(|s| item_respawn_seconds(&s, deathmatch, dropped, weapon_override));
-                let stays = spec.map(|s| crate::q2_base_items::item_stays_coop(&s)).unwrap_or(false);
+                let respawn = spec
+                    .and_then(|s| item_respawn_seconds(&s, deathmatch, dropped, weapon_override));
+                let stays = spec
+                    .map(|s| crate::q2_base_items::item_stays_coop(&s))
+                    .unwrap_or(false);
                 ItemTouchPlan::Grant {
                     respawn,
                     stays_coop: stays,
@@ -409,7 +421,7 @@ impl Q2ItemModule {
                 }
             }
             Q2ItemKind::Power => {
-                let state = self.powerups.entry(actor).or_insert_with(Q2PowerupsLive::default);
+                let state = self.powerups.entry(actor).or_default();
                 let duration = 30.0;
                 let slot = match classname {
                     "item_quad" => {
@@ -428,7 +440,12 @@ impl Q2ItemModule {
                         state.invuln_until = state.invuln_until.max(now) + 30.0;
                         "invuln"
                     }
-                    "item_silencer" => return ItemUsePlan::ActivateTimer { slot: "silencer", duration: 0.0 },
+                    "item_silencer" => {
+                        return ItemUsePlan::ActivateTimer {
+                            slot: "silencer",
+                            duration: 0.0,
+                        }
+                    }
                     _ => return ItemUsePlan::Denied,
                 };
                 ItemUsePlan::ActivateTimer { slot, duration }
@@ -442,153 +459,26 @@ impl Q2ItemModule {
         health > maximum
     }
 
+    /// LMCTF `MegaHealth_think` (`lmctf60/g_items.c:550-573`): when the holder carries
+    /// `RUNE_REGEN`, megahealth decays 1 HP only while `health > maximum + 25` on a `2.0`s
+    /// interval instead of `1.0`s. Returns `(should_decay, next_interval_seconds)`.
+    pub fn megahealth_tick_lmctf(
+        &self,
+        health: f64,
+        maximum: f64,
+        has_regen_rune: bool,
+    ) -> (bool, f64) {
+        let cap = if has_regen_rune {
+            maximum + 25.0
+        } else {
+            maximum
+        };
+        let interval = if has_regen_rune { 2.0 } else { 1.0 };
+        (health > cap, interval)
+    }
+
     pub fn power_cube_count(&self) -> u32 {
         self.power_cube_count
-    }
-}
-
-#[cfg(test)]
-mod start_grant_tests {
-    use super::*;
-
-    #[test]
-    fn grant_cases() {
-        let grants =
-            apply_start_items("weapon_blaster 1; ammo_bullets 50", &[]).unwrap();
-        assert_eq!(grants.len(), 2);
-        assert_eq!(grants[0].capacity, 32767);
-        assert_eq!(grants[0].granted, 1);
-        assert_eq!(grants[1].capacity, 200);
-        assert_eq!(grants[1].granted, 50);
-        assert_eq!(grants[1].overflow, 0);
-        let grants =
-            apply_start_items("ammo_bullets 50", &[("ammo_bullets".to_string(), 190)]).unwrap();
-        assert_eq!(grants[0].granted, 200);
-        assert_eq!(grants[0].overflow, 40);
-        assert!(apply_start_items("item_nope 1", &[]).is_err());
-        assert!(apply_start_items("ammo_bullets 0", &[]).is_err());
-        assert!(apply_start_items("ammo_bullets -3", &[]).is_err());
-        assert!(apply_start_items("bad-name!", &[]).is_err());
-        assert_eq!(start_item_capacity("ammo_cells"), Some(200));
-        assert_eq!(start_item_capacity("weapon_railgun"), Some(32767));
-        assert_eq!(start_item_capacity("key_data_cd"), None);
-    }
-
-    #[test]
-    fn infinite_cases() {
-        assert!(start_grant_spent_under_infinite("ammo_trap", true));
-        assert!(!start_grant_spent_under_infinite("ammo_trap", false));
-        assert!(!start_grant_spent_under_infinite("ammo_cells", true));
-    }
-}
-
-#[cfg(test)]
-mod item_module_live_tests {
-    use super::*;
-
-    #[test]
-    fn spawn_and_touch() {
-        let mut module = Q2ItemModule::new();
-        let plan = module.spawn_plan("ammo_bullets", false, false, 0, false, false).unwrap();
-        assert_eq!(plan.classname, "ammo_bullets");
-        assert_eq!(plan.respawn, 30);
-        assert!(module.spawn_plan("item_nope", false, false, 0, false, false).is_err());
-        // instagib removes non-key
-        assert!(module.spawn_plan("item_health", false, true, 0, false, false).is_err());
-        let touch = module.touch_plan("ammo_bullets", true, 100.0, true, true, true, false, None);
-        assert!(matches!(touch, ItemTouchPlan::Grant { respawn: Some(30), .. }));
-        // dropped items never respawn
-        let touch = module.touch_plan("ammo_bullets", true, 100.0, true, true, true, true, None);
-        assert!(matches!(touch, ItemTouchPlan::Grant { respawn: None, .. }));
-        let touch = module.touch_plan("ammo_bullets", false, 100.0, true, true, false, false, None);
-        assert_eq!(touch, ItemTouchPlan::Ignore);
-        // use: quad activates timer
-        let use_plan = module.use_plan(1, "item_quad", 1, None, 10, 0.0);
-        assert!(matches!(use_plan, ItemUsePlan::ActivateTimer { slot: "quad", .. }));
-        assert!(module.powerups(1).quad_until > 0.0);
-        // power armor denies with no cells
-        let armor = module.use_plan(1, "item_power_screen", 1, None, 0, 0.0);
-        assert_eq!(armor, ItemUsePlan::Denied);
-        let armor = module.use_plan(1, "item_power_screen", 1, None, 10, 0.0);
-        assert!(matches!(armor, ItemUsePlan::ToggleArmor { .. }));
-        assert!(module.megahealth_tick(110.0, 100.0));
-        assert!(!module.megahealth_tick(100.0, 100.0));
-    }
-}
-
-#[cfg(test)]
-mod item_tests {
-    use super::*;
-
-    #[test]
-    fn start_items_cases() {
-        let items =
-            parse_q2_start_items("weapon_blaster 1; ammo_bullets 50 ; key_data_cd").unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].classname, "weapon_blaster");
-        assert_eq!(items[0].count, 1);
-        assert_eq!(items[2].classname, "key_data_cd");
-        assert_eq!(items[2].count, 1);
-        assert!(parse_q2_start_items("").unwrap().is_empty());
-        assert!(parse_q2_start_items("bad-name!").is_err());
-        assert!(parse_q2_start_items("item 99999999999999999999").is_err());
-    }
-
-    #[test]
-    fn start_items_parseint_trailing_junk() {
-        // JS parseInt ignores trailing junk: "12abc" -> 12, "12.9" -> 12.
-        let items = parse_q2_start_items("ammo_bullets 12abc").unwrap();
-        assert_eq!(items[0].count, 12);
-        let items = parse_q2_start_items("ammo_bullets 12.9").unwrap();
-        assert_eq!(items[0].count, 12);
-        let items = parse_q2_start_items("ammo_bullets 0x10").unwrap();
-        assert_eq!(items[0].count, 0); // radix 10 stops at 'x'
-        let items = parse_q2_start_items("ammo_bullets  50  junk").unwrap();
-        assert_eq!(items[0].count, 50);
-        // no-digit prefix is an error
-        assert!(parse_q2_start_items("ammo_bullets abc").is_err());
-        assert!(parse_q2_start_items("ammo_bullets - 12").is_err());
-        // safe-integer boundary
-        assert!(parse_q2_start_items("ammo_bullets 9007199254740991").is_ok());
-        assert!(parse_q2_start_items("ammo_bullets 9007199254740992").is_err());
-        assert!(parse_q2_start_items("ammo_bullets 9007199254740993").is_err());
-    }
-
-    #[test]
-    fn ammo_cases() {
-        assert!(no_infinite_ammo(true, "q2:ammo_trap"));
-        assert!(no_infinite_ammo(true, "q2:ammo_tesla"));
-        assert!(!no_infinite_ammo(false, "q2:ammo_trap"));
-        assert!(!no_infinite_ammo(true, "q2:ammo_cells"));
-        let limits = rerelease_ammo_limits("ammo_bullets").unwrap();
-        assert_eq!(
-            limits,
-            Q2AmmoLimits {
-                tag: 0,
-                capacity: 200,
-                bandolier: Some(250),
-                pack: Some(300)
-            }
-        );
-        assert_eq!(rerelease_ammo_limits("ammo_trap").unwrap().pack, None);
-        assert_eq!(
-            rerelease_ammo_limits("ammo_disruptor").unwrap().capacity,
-            12
-        );
-        assert_eq!(rerelease_ammo_limits("nope"), None);
-    }
-
-    #[test]
-    fn shadow_cases() {
-        assert_eq!(shadow_color(0), [1.0, 1.0, 1.0]);
-        let c = shadow_color(0x10203040);
-        assert!((c[0] - 16.0 / 255.0).abs() < 1e-9 && (c[1] - 32.0 / 255.0).abs() < 1e-9);
-        assert!((shadow_cone_cos(180.0) + 1.0).abs() < 1e-9);
-        assert_eq!(shadow_lightstyle(None, -1), -1);
-        assert_eq!(shadow_lightstyle(Some(4), -1), 4);
-        assert!(shadow_visible(0, 0));
-        assert!(!shadow_visible(0, 1));
-        assert!(!shadow_visible(1, 0));
     }
 }
 

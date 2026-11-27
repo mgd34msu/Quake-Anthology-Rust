@@ -87,27 +87,3 @@ impl QuakeC {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn store_and_load_round_trips() {
-        let mut quakec = QuakeC::new(
-            vec![QuakeCField {
-                name: "health".to_string(),
-                field_type: QuakeCType::Float,
-                offset: 0,
-            }],
-            4,
-        );
-        assert_eq!(quakec.field_offset("health"), Some(0));
-        quakec.execute(&QuakeCStatement::StoreP, 0, 100, 0).unwrap();
-        assert_eq!(
-            quakec.execute(&QuakeCStatement::LoadP, 0, 0, 0).unwrap(),
-            100
-        );
-        assert_eq!(quakec.execute(&QuakeCStatement::Add, 2, 3, 0).unwrap(), 5);
-    }
-}

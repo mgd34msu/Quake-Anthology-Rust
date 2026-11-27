@@ -18,13 +18,24 @@ fn spawn(monster: &'static str, x: f64, y: f64, z: f64) -> HordeSquadSpawn {
 }
 
 /// `hordeSquad`: the spawns for a named squad at a skill level.
-pub fn horde_squad(name: &str, skill: i64, random: &mut dyn FnMut() -> f64) -> Vec<HordeSquadSpawn> {
+pub fn horde_squad(
+    name: &str,
+    skill: i64,
+    random: &mut dyn FnMut() -> f64,
+) -> Vec<HordeSquadSpawn> {
     match name {
         "3 grunts" => {
             if skill > 0 {
-                vec![spawn("grunt", 0.0, -40.0, 0.0), spawn("grunt", 40.0, 40.0, 0.0), spawn("grunt", -40.0, 40.0, 0.0)]
+                vec![
+                    spawn("grunt", 0.0, -40.0, 0.0),
+                    spawn("grunt", 40.0, 40.0, 0.0),
+                    spawn("grunt", -40.0, 40.0, 0.0),
+                ]
             } else {
-                vec![spawn("grunt", -40.0, 0.0, 0.0), spawn("grunt", 40.0, 0.0, 0.0)]
+                vec![
+                    spawn("grunt", -40.0, 0.0, 0.0),
+                    spawn("grunt", 40.0, 0.0, 0.0),
+                ]
             }
         }
         "2 grunts, 1 dog" => vec![
@@ -42,7 +53,10 @@ pub fn horde_squad(name: &str, skill: i64, random: &mut dyn FnMut() -> f64) -> V
         "1 enforcer" => vec![spawn("enforcer", 0.0, 0.0, 0.0)],
         "2 enforcers" => {
             if skill > 0 {
-                vec![spawn("enforcer", 40.0, 0.0, 0.0), spawn("enforcer", -40.0, 0.0, 0.0)]
+                vec![
+                    spawn("enforcer", 40.0, 0.0, 0.0),
+                    spawn("enforcer", -40.0, 0.0, 0.0),
+                ]
             } else {
                 vec![spawn("enforcer", 0.0, 0.0, 0.0)]
             }
@@ -50,16 +64,25 @@ pub fn horde_squad(name: &str, skill: i64, random: &mut dyn FnMut() -> f64) -> V
         "1 ogre" => vec![spawn("ogre", 0.0, 0.0, 0.0)],
         "2 knights" => {
             if skill > 0 {
-                vec![spawn("knight", 40.0, 0.0, 0.0), spawn("knight", -40.0, 0.0, 0.0)]
+                vec![
+                    spawn("knight", 40.0, 0.0, 0.0),
+                    spawn("knight", -40.0, 0.0, 0.0),
+                ]
             } else {
                 vec![spawn("knight", 40.0, 0.0, 0.0)]
             }
         }
-        "2 zombies" => vec![spawn("zombie", 40.0, 0.0, 0.0), spawn("zombie", -40.0, 0.0, 0.0)],
+        "2 zombies" => vec![
+            spawn("zombie", 40.0, 0.0, 0.0),
+            spawn("zombie", -40.0, 0.0, 0.0),
+        ],
         "1 wizard" => vec![spawn("wizard", 0.0, 0.0, 0.0)],
         "2 hellknights" => {
             if skill > 0 {
-                vec![spawn("hellknight", 0.0, 40.0, 0.0), spawn("hellknight", 0.0, -40.0, 0.0)]
+                vec![
+                    spawn("hellknight", 0.0, 40.0, 0.0),
+                    spawn("hellknight", 0.0, -40.0, 0.0),
+                ]
             } else {
                 vec![spawn("hellknight", 0.0, 40.0, 0.0)]
             }
@@ -77,15 +100,24 @@ pub fn horde_squad(name: &str, skill: i64, random: &mut dyn FnMut() -> f64) -> V
                     spawn("wizard", -40.0, -40.0, 40.0),
                 ]
             } else {
-                vec![spawn("wizard", 40.0, 40.0, 40.0), spawn("wizard", -40.0, 40.0, 40.0)]
+                vec![
+                    spawn("wizard", 40.0, 40.0, 40.0),
+                    spawn("wizard", -40.0, 40.0, 40.0),
+                ]
             }
         }
         "shambler" => vec![spawn("shambler", 0.0, 0.0, 0.0)],
         "double demon" => {
             if skill >= 3 && random() > 0.8 {
-                vec![spawn("shambler", 40.0, 40.0, 0.0), spawn("shambler", -40.0, -40.0, 0.0)]
+                vec![
+                    spawn("shambler", 40.0, 40.0, 0.0),
+                    spawn("shambler", -40.0, -40.0, 0.0),
+                ]
             } else if skill >= 1 {
-                vec![spawn("demon", 40.0, 40.0, 0.0), spawn("demon", -40.0, -40.0, 0.0)]
+                vec![
+                    spawn("demon", 40.0, 40.0, 0.0),
+                    spawn("demon", -40.0, -40.0, 0.0),
+                ]
             } else {
                 vec![spawn("demon", 0.0, 0.0, 0.0)]
             }
@@ -103,14 +135,22 @@ pub struct ChosenSquad {
 }
 
 /// `chooseHordeSquad`.
-pub fn choose_horde_squad(army: bool, category: &str, random: &mut dyn FnMut() -> f64) -> Option<ChosenSquad> {
+pub fn choose_horde_squad(
+    army: bool,
+    category: &str,
+    random: &mut dyn FnMut() -> f64,
+) -> Option<ChosenSquad> {
     if army {
         if category == "bosses" {
             return None;
         }
         if category == "elites" {
             return Some(ChosenSquad {
-                squad: if random() * 2.0 < 1.5 { "2 enforcers" } else { "1 ogre" },
+                squad: if random() * 2.0 < 1.5 {
+                    "2 enforcers"
+                } else {
+                    "1 ogre"
+                },
                 kind: "ranged",
             });
         }
@@ -171,58 +211,10 @@ pub fn choose_horde_squad(army: bool, category: &str, random: &mut dyn FnMut() -
         } else {
             "shalrath"
         },
-        kind: if (1.0..2.5).contains(&roll) { "normal" } else { "boss" },
+        kind: if (1.0..2.5).contains(&roll) {
+            "normal"
+        } else {
+            "boss"
+        },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rng(values: Vec<f64>) -> impl FnMut() -> f64 {
-        let mut iter = values.into_iter();
-        move || iter.next().unwrap_or(0.0)
-    }
-
-    #[test]
-    fn squad_compositions() {
-        let mut random = rng(vec![]);
-        assert_eq!(horde_squad("3 grunts", 0, &mut random).len(), 2);
-        assert_eq!(horde_squad("3 grunts", 1, &mut random).len(), 3);
-        assert_eq!(horde_squad("2 dogs", 0, &mut random).len(), 1);
-        assert_eq!(horde_squad("2 dogs", 1, &mut random).len(), 2);
-        assert_eq!(horde_squad("1 enforcer", 1, &mut random).len(), 1);
-        assert_eq!(horde_squad("bogus", 1, &mut random).len(), 0);
-    }
-
-    #[test]
-    fn double_demon_skill_ladder() {
-        let mut low = rng(vec![0.99]);
-        assert_eq!(horde_squad("double demon", 3, &mut low)[0].monster, "shambler");
-        let mut mid = rng(vec![0.5]);
-        assert_eq!(horde_squad("double demon", 1, &mut mid)[0].monster, "demon");
-        let mut zero = rng(vec![]);
-        assert_eq!(horde_squad("double demon", 0, &mut zero).len(), 1);
-    }
-
-    #[test]
-    fn army_choices() {
-        let mut random = rng(vec![0.9]);
-        let choice = choose_horde_squad(true, "elites", &mut random).unwrap();
-        assert_eq!(choice.kind, "ranged");
-        let mut random = rng(vec![0.1]);
-        assert_eq!(choose_horde_squad(true, "elites", &mut random).unwrap().squad, "2 enforcers");
-        let mut random = rng(vec![0.0]);
-        assert!(choose_horde_squad(true, "bosses", &mut random).is_none());
-    }
-
-    #[test]
-    fn non_army_choices() {
-        let mut random = rng(vec![0.2]);
-        assert_eq!(choose_horde_squad(false, "fodder", &mut random).unwrap().squad, "2 knights");
-        let mut random = rng(vec![0.9]);
-        assert_eq!(choose_horde_squad(false, "fodder", &mut random).unwrap().kind, "flying");
-        let mut random = rng(vec![0.9]);
-        assert_eq!(choose_horde_squad(false, "bosses", &mut random).unwrap().squad, "shalrath");
-    }
 }

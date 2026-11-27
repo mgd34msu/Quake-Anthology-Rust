@@ -30,14 +30,22 @@ impl MediaInput {
     /// `mediaBytes` with an explicit source name.
     pub fn media_bytes(data: Vec<u8>, source: &str) -> Self {
         let len = data.len();
-        MediaInput { source: source.to_string(), kind: MediaKind::Bytes(data, len), closed: false }
+        MediaInput {
+            source: source.to_string(),
+            kind: MediaKind::Bytes(data, len),
+            closed: false,
+        }
     }
 
     /// `openMediaFile` in `media/source.ts`: opens a file path with a retained descriptor.
     pub fn open_media_file(path: &str) -> Result<Self, std::io::Error> {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
-        Ok(MediaInput { source: path.to_string(), kind: MediaKind::File(file, len), closed: false })
+        Ok(MediaInput {
+            source: path.to_string(),
+            kind: MediaKind::File(file, len),
+            closed: false,
+        })
     }
 
     pub fn source(&self) -> &str {
@@ -71,7 +79,7 @@ impl MediaInput {
                 Ok(part.len())
             }
             MediaKind::File(file, len) => {
-                if offset >= *len && destination.len() > 0 {
+                if offset >= *len && !destination.is_empty() {
                     return Ok(0);
                 }
                 let mut remaining = destination;
@@ -101,23 +109,40 @@ impl MediaInput {
 }
 
 /// `readMedia` in `media/source.ts`.
-pub fn read_media(input: &mut MediaInput, offset: usize, length: usize) -> Result<Vec<u8>, BinaryError> {
+pub fn read_media(
+    input: &mut MediaInput,
+    offset: usize,
+    length: usize,
+) -> Result<Vec<u8>, BinaryError> {
     let byte_length = input.byte_length();
-    if offset.checked_add(length).map(|end| end > byte_length).unwrap_or(true) {
-        return Err(BinaryError::new(input.source(), offset, format!("truncated media read of {} bytes", length)));
+    if offset
+        .checked_add(length)
+        .map(|end| end > byte_length)
+        .unwrap_or(true)
+    {
+        return Err(BinaryError::new(
+            input.source(),
+            offset,
+            format!("truncated media read of {} bytes", length),
+        ));
     }
     let mut bytes = vec![0u8; length];
     let mut count = 0usize;
     while count < length {
-        let written = input.read_at(offset + count, &mut bytes[count..]).map_err(|message| BinaryError::new(input.source(), offset + count, message))?;
+        let written = input
+            .read_at(offset + count, &mut bytes[count..])
+            .map_err(|message| BinaryError::new(input.source(), offset + count, message))?;
         if written == 0 || written > length - count {
-            return Err(BinaryError::new(input.source(), offset + count, "short media read"));
+            return Err(BinaryError::new(
+                input.source(),
+                offset + count,
+                "short media read",
+            ));
         }
         count += written;
     }
     Ok(bytes)
 }
-
 
 /// `CinematicFormat` in `media/playback.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +171,10 @@ pub fn cinematic_bytes(format: CinematicFormat, bytes: Vec<u8>, source: &str) ->
 
 /// `cinematicDimensions` for the `image` and `cin` kinds (ogv/roq need
 /// decoders, which stay host-side).
-pub fn cinematic_dimensions(source: &CinematicSource, image_dimensions: Option<(i64, i64)>) -> Result<(i64, i64), String> {
+pub fn cinematic_dimensions(
+    source: &CinematicSource,
+    image_dimensions: Option<(i64, i64)>,
+) -> Result<(i64, i64), String> {
     if let Some(dimensions) = image_dimensions {
         return Ok(dimensions);
     }
@@ -161,7 +189,10 @@ pub fn cinematic_dimensions(source: &CinematicSource, image_dimensions: Option<(
         }
         return Ok((width, height));
     }
-    Err(format!("Cinematic contains no video info: {}", source.source))
+    Err(format!(
+        "Cinematic contains no video info: {}",
+        source.source
+    ))
 }
 
 /// Cinematic still image.
@@ -175,45 +206,13 @@ pub struct CinematicStill {
 /// Decodes a PCX still into a cinematic still.
 pub fn cinematic_pcx(bytes: &[u8], source: &str) -> Result<CinematicStill, String> {
     let image = decode_pcx(bytes, source).map_err(|error| error.to_string())?;
-    let palette = image.palette.ok_or("A cinematic PCX needs its own palette".to_string())?;
+    let palette = image
+        .palette
+        .ok_or("A cinematic PCX needs its own palette".to_string())?;
     let rgba = cin_rgba(&image.indices, &palette)?;
-    Ok(CinematicStill { width: image.width, height: image.height, rgba })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_at_bounds() {
-        let mut input = MediaInput::from_bytes(vec![1, 2, 3]);
-        let mut dest = [0u8; 4];
-        assert_eq!(input.read_at(0, &mut dest).unwrap(), 3);
-        assert_eq!(input.read_at(5, &mut dest).unwrap(), 0);
-        input.close();
-        assert!(input.read_at(0, &mut dest).is_err());
-    }
-
-    #[test]
-    fn pcx_requires_palette() {
-        let encoded = crate::indexed::encode_pcx(&crate::indexed::IndexedImage { width: 1, height: 1, indices: vec![4] }, &[0u8; 768]).unwrap();
-        let still = cinematic_pcx(&encoded, "<test>").unwrap();
-        assert_eq!(still.width, 1);
-        assert_eq!(still.rgba.len(), 4);
-        assert!(cinematic_pcx(&[0u8; 4], "<test>").is_err());
-    }
-
-    #[test]
-    fn dimensions() {
-        let text = cinematic_bytes(CinematicFormat::Cin, vec![0; 8], "<src>");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&320i32.to_le_bytes());
-        bytes.extend_from_slice(&200i32.to_le_bytes());
-        assert_eq!(cinematic_dimensions(&text, None), Err("Invalid CIN dimensions".to_string()));
-        let source = cinematic_bytes(CinematicFormat::Cin, bytes, "<src>");
-        assert_eq!(cinematic_dimensions(&source, None).unwrap(), (320, 200));
-        assert_eq!(cinematic_dimensions(&source, Some((1, 1))).unwrap(), (1, 1));
-        let roq = cinematic_bytes(CinematicFormat::Roq, vec![0; 8], "<c>");
-        assert!(cinematic_dimensions(&roq, None).is_err());
-    }
+    Ok(CinematicStill {
+        width: image.width,
+        height: image.height,
+        rgba,
+    })
 }

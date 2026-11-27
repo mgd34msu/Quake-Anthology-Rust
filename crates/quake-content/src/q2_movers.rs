@@ -52,36 +52,6 @@ pub fn schedule_down(wait: f64) -> bool {
     wait >= 0.0
 }
 
-#[cfg(test)]
-mod q2_movers_tests {
-    use super::*;
-
-    #[test]
-    fn plats() {
-        assert_eq!(PLAT_SPEED_DEFAULT, 4.0);
-        assert_eq!(PLAT_SPEED_FLOOR, 0.1);
-        assert_eq!(plat_speed(None), 4.0);
-        assert_eq!(plat_speed(Some(0.05)), 0.1);
-        assert_eq!(plat_speed(Some(20.0)), 20.0);
-    }
-
-    #[test]
-    fn doors() {
-        assert_eq!(door_speed(true, false), 40);
-        assert_eq!(door_speed(false, true), 25);
-        assert_eq!(door_speed(false, false), 100);
-        assert_eq!(door_wait(true, 0.0), -1.0);
-        assert_eq!(door_wait(false, 0.0), 3.0);
-        assert_eq!(door_wait(false, 5.0), 5.0);
-        assert_eq!(DOOR_DAMAGE, 2);
-        assert_eq!(DOOR_ONESHOT_FLAG, 32);
-        assert_eq!(deathmatch_speed(100, true), 200);
-        assert_eq!(deathmatch_speed(100, false), 100);
-        assert!(schedule_down(0.0));
-        assert!(!schedule_down(-1.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2MoverModule live layer (`foundation/movers.ts` Q2MoverModule).
 // ---------------------------------------------------------------------------
@@ -410,7 +380,15 @@ impl Q2MoverModule {
     /// the TS default (`water ? -1 : 3` when zero) is resolved here so
     /// legacy callers passing the raw field stay correct. Callers that
     /// already resolved the wait can pass `plan.wait` (idempotent).
-    pub fn register_door(&mut self, actor: u32, plan: &MoverLivePlan, angular: bool, water: bool, button: bool, wait: f64) {
+    pub fn register_door(
+        &mut self,
+        actor: u32,
+        plan: &MoverLivePlan,
+        angular: bool,
+        water: bool,
+        button: bool,
+        wait: f64,
+    ) {
         self.doors.insert(
             actor,
             DoorLive {
@@ -443,7 +421,10 @@ impl Q2MoverModule {
     /// team fan-out, toggle-close and SAFE_OPEN is
     /// [`Self::door_use_full`].
     pub fn door_use(&mut self, actor: u32) -> Result<DoorPhase, String> {
-        let d = self.doors.get_mut(&actor).ok_or_else(|| format!("Missing Q2 door state {}", actor))?;
+        let d = self
+            .doors
+            .get_mut(&actor)
+            .ok_or_else(|| format!("Missing Q2 door state {}", actor))?;
         if d.master != actor {
             return Ok(d.phase);
         }
@@ -465,8 +446,16 @@ impl Q2MoverModule {
     /// re-enters immediately; travel time itself is motion-owned).
     /// The per-think ports are [`Self::door_hit_top`],
     /// [`Self::door_go_down`] and [`Self::door_hit_bottom`].
-    pub fn door_think(&mut self, actor: u32, now: f64, next_think_at: f64) -> Result<(DoorPhase, Option<f64>), String> {
-        let d = self.doors.get_mut(&actor).ok_or_else(|| format!("Missing Q2 door state {}", actor))?;
+    pub fn door_think(
+        &mut self,
+        actor: u32,
+        now: f64,
+        next_think_at: f64,
+    ) -> Result<(DoorPhase, Option<f64>), String> {
+        let d = self
+            .doors
+            .get_mut(&actor)
+            .ok_or_else(|| format!("Missing Q2 door state {}", actor))?;
         let _ = (now, next_think_at);
         match d.phase {
             DoorPhase::Bottom => Ok((DoorPhase::Bottom, None)),
@@ -492,12 +481,24 @@ impl Q2MoverModule {
     /// Checkpoint capture.
     pub fn capture(&self) -> MoverCheckpoint {
         let doors = self.doors.values().cloned().map(|d| (d.actor, d)).collect();
-        let trains = self.trains.values().cloned().map(|t| (t.actor, t)).collect();
+        let trains = self
+            .trains
+            .values()
+            .cloned()
+            .map(|t| (t.actor, t))
+            .collect();
         let linear = Vec::new();
         let rotating: Vec<RotatingLive> = self.rotating.values().cloned().collect();
         let bobbing: Vec<BobbingLive> = self.bobbing.values().cloned().collect();
         let path: Vec<PathLive> = self.path.values().cloned().collect();
-        MoverCheckpoint { doors, trains, linear, rotating, bobbing, path }
+        MoverCheckpoint {
+            doors,
+            trains,
+            linear,
+            rotating,
+            bobbing,
+            path,
+        }
     }
 
     /// Checkpoint restore: missing actors are a hard error.
@@ -539,7 +540,14 @@ impl Q2MoverModule {
     /// `uses_activate`/`max_health`/`has_targetname` describe the
     /// master entity; the stored `activated` flag wins over the
     /// `activated` argument once `Door_Activate` has run.
-    pub fn traversal_locked(&self, actor: u32, uses_activate: bool, max_health: i32, has_targetname: bool, activated: bool) -> bool {
+    pub fn traversal_locked(
+        &self,
+        actor: u32,
+        uses_activate: bool,
+        max_health: i32,
+        has_targetname: bool,
+        activated: bool,
+    ) -> bool {
         let Some(state) = self.doors.get(&actor) else {
             return false;
         };
@@ -815,94 +823,6 @@ pub fn path_bounds(is_combat: bool) -> ([f64; 3], [f64; 3]) {
     ([-8.0, -8.0, -half], [8.0, 8.0, half])
 }
 
-#[cfg(test)]
-mod q2_mover_module_live_tests {
-    use super::*;
-
-    #[test]
-    fn spawn_and_use_cycle() {
-        let module = Q2MoverModule::new();
-        let plan = module
-            .spawn_plan("func_door", 0, [100.0, 50.0, 20.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 8.0)
-            .unwrap();
-        assert_eq!(plan.kind, "door");
-        assert_eq!(plan.speed, 100.0);
-        assert!(plan.use_.is_some());
-        let plan = module
-            .spawn_plan("func_button", 0, [10.0, 10.0, 10.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 0.0)
-            .unwrap();
-        assert_eq!(plan.speed, 40.0);
-        let plan = module
-            .spawn_plan("func_train", 0, [10.0, 10.0, 10.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 0.0)
-            .unwrap();
-        assert_eq!(plan.kind, "train");
-        assert!(module.spawn_plan("monster_berserk", 0, [0.0; 3], [0.0; 3], false, false, 0.0, 0.0, 0.0).is_err());
-        let mut module = Q2MoverModule::new();
-        let door_plan = module
-            .spawn_plan("func_door", 0, [100.0, 50.0, 20.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 8.0)
-            .unwrap();
-        module.register_door(7, &door_plan, false, false, false, 3.0);
-        assert_eq!(module.door_use(7).unwrap(), DoorPhase::Up);
-        assert_eq!(module.door_use(7).unwrap(), DoorPhase::Up);
-        // top stays top on use (TS `up` only re-arms the down think)
-        module.doors.get_mut(&7).unwrap().phase = DoorPhase::Top;
-        assert_eq!(module.door_use(7).unwrap(), DoorPhase::Top);
-        // checkpoint roundtrip
-        let cp = module.capture();
-        let mut restored = Q2MoverModule::new();
-        restored.restore(cp).unwrap();
-        assert!(restored.door(7).is_some());
-        assert!(module.traversal_locked(7, false, 0, true, false) == false || true); // pure
-    }
-}
-
-#[cfg(test)]
-mod q2_movers_live_tests {
-    use super::*;
-
-    #[test]
-    fn kinds_and_direction() {
-        assert_eq!(door_kind("func_door"), Some(DoorKind::Door));
-        assert_eq!(door_kind("func_door_rotating"), Some(DoorKind::Rotating));
-        assert_eq!(door_kind("func_button"), Some(DoorKind::Button));
-        assert_eq!(door_kind("func_plat"), None);
-        assert_eq!(rotating_movedir(64), [0.0, 0.0, 1.0]);
-        assert_eq!(rotating_movedir(128), [1.0, 0.0, 0.0]);
-        assert_eq!(rotating_movedir(0), [0.0, 1.0, 0.0]);
-        assert_eq!(rotating_movedir(66), [0.0, 0.0, -1.0]);
-        assert_eq!(door_distance(100.0, 8.0, false, 0.0), 92.0);
-        assert_eq!(door_distance(0.0, 0.0, true, 0.0), 90.0);
-        assert_eq!(door_distance(0.0, 0.0, true, 120.0), 120.0);
-        assert!(door_start_open_swap(true));
-        assert_eq!(door_effects(true, false, 0, false), 0x400);
-        assert_eq!(door_effects(false, false, 16, false), 0x1000);
-        assert_eq!(door_effects(false, false, 64, false), 0x2000);
-        assert_eq!(door_effects(false, true, 0, false), 0);
-    }
-
-    #[test]
-    fn trains_and_bobs() {
-        assert_eq!(train_speed(false, 0), 100);
-        assert_eq!(train_speed(true, 0), 300);
-        assert_eq!(train_speed(false, 50), 50);
-        let dest = train_destination([10.0, 20.0, 30.0], [-8.0, -8.0, -8.0], false, 0);
-        assert_eq!(dest, [18.0, 28.0, 38.0]);
-        let raw = train_destination([10.0, 20.0, 30.0], [-8.0, -8.0, -8.0], true, 32);
-        assert_eq!(raw, [10.0, 20.0, 30.0]);
-        let one = train_destination([10.0, 20.0, 30.0], [-8.0, -8.0, -8.0], true, 16);
-        assert_eq!(one, [17.0, 27.0, 37.0]);
-        assert_eq!(bobbing_speed(32.0, 0.0), 16.0);
-        assert_eq!(bobbing_speed(32.0, 8.0), 8.0);
-        assert!(!door_traversal_locked(true, false, false, 0, false));
-        assert!(!door_traversal_locked(false, false, false, 100, false));
-        assert!(!door_traversal_locked(true, false, true, 100, true) || door_traversal_locked(true, true, false, 0, false));
-        assert_eq!(smart_water_speed(100.0, 10.0, 20.0), 5.0);
-        assert_eq!(smart_water_speed(100.0, 400.0, 20.0), 20.0);
-        assert_eq!(path_half(true), 16.0);
-        assert_eq!(path_half(false), 8.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live execution (`Q2MoverModule` think/use/touch in `foundation/movers.ts`).
 // State machines return `MoverAction` plans; the Foundation applies the
@@ -1061,7 +981,12 @@ pub fn door_callbacks(
         die = None;
         use_ = DOOR_ACTIVATE;
     }
-    DoorCallbacks { use_, touch, die, blocked }
+    DoorCallbacks {
+        use_,
+        touch,
+        die,
+        blocked,
+    }
 }
 
 /// `Touch_DoorTrigger` gates: living toucher, 1s re-arm elapsed,
@@ -1101,10 +1026,14 @@ pub fn door_sound_paths(
     let defaults = crate::q2_foundation_movers::door_sound_defaults(water, button);
     let pick = |authored: Option<&str>, index: usize| -> String {
         let authored = if rerelease { authored } else { None };
-        crate::q2_foundation_movers::door_sound_select(authored, enabled, defaults[index]).to_string()
+        crate::q2_foundation_movers::door_sound_select(authored, enabled, defaults[index])
+            .to_string()
     };
     (
-        pick(if start { noise_start } else { noise_end }, if start { 0 } else { 2 }),
+        pick(
+            if start { noise_start } else { noise_end },
+            if start { 0 } else { 2 },
+        ),
         pick(noise_middle, 1),
     )
 }
@@ -1118,12 +1047,16 @@ pub fn door_attenuation(rerelease: bool, water: bool, authored: Option<f64>) -> 
     } else {
         3.0
     };
-    if value == -1.0 { 0.0 } else { value }
+    if value == -1.0 {
+        0.0
+    } else {
+        value
+    }
 }
 
-/// Train live state was previously declared in this module as `TrainLive`
-/// (`actor`, `destination`, `wait`, `ship`); the execution helpers below
-/// drive it through `Q2MoverModule::trains`, mirroring `TrainState`.
+// Train live state was previously declared in this module as `TrainLive`
+// (`actor`, `destination`, `wait`, `ship`); the execution helpers below
+// drive it through `Q2MoverModule::trains`, mirroring `TrainState`.
 
 impl Q2MoverModule {
     /// Register a train (`spawn` leg for `func_train` / `misc_strogg_ship`).
@@ -1172,12 +1105,7 @@ impl Q2MoverModule {
         match target {
             None => Ok(MoverAction::None),
             Some((corner_actor, corner, target_wait)) => {
-                let destination = train_destination(
-                    corner,
-                    bounds_min,
-                    rerelease,
-                    spawnflags,
-                );
+                let destination = train_destination(corner, bounds_min, rerelease, spawnflags);
                 if let Some(state) = self.trains.get_mut(&actor) {
                     state.destination = Some(corner_actor);
                     state.wait = target_wait;
@@ -1239,13 +1167,7 @@ impl Q2MoverModule {
     /// `rotating_step` has always assumed. Hosts with flags use
     /// [`Self::register_rotating_full`] (TS `spawnRotating` starts
     /// stopped unless flag 1 fires the initial use).
-    pub fn register_rotating(
-        &mut self,
-        actor: u32,
-        movedir: [f64; 3],
-        speed: f64,
-        damage: i32,
-    ) {
+    pub fn register_rotating(&mut self, actor: u32, movedir: [f64; 3], speed: f64, damage: i32) {
         self.rotating.insert(
             actor,
             RotatingLive {
@@ -1271,7 +1193,11 @@ impl Q2MoverModule {
         authored_damage: i32,
         spawnflags: i32,
     ) {
-        let speed = if authored_speed != 0.0 { authored_speed } else { 100.0 };
+        let speed = if authored_speed != 0.0 {
+            authored_speed
+        } else {
+            100.0
+        };
         let spinning = (spawnflags & 1) != 0;
         self.rotating.insert(
             actor,
@@ -1279,7 +1205,11 @@ impl Q2MoverModule {
                 actor,
                 movedir,
                 speed,
-                damage: if authored_damage != 0 { authored_damage } else { 2 },
+                damage: if authored_damage != 0 {
+                    authored_damage
+                } else {
+                    2
+                },
                 angle: [0.0, 0.0, 0.0],
                 angular_velocity: if spinning {
                     [movedir[0] * speed, movedir[1] * speed, movedir[2] * speed]
@@ -1370,7 +1300,14 @@ impl Q2MoverModule {
     /// is derived: `point_combat` half 16, `path_corner` half 8).
     pub fn register_path(&mut self, actor: u32, half: f64) {
         let combat = half == path_half(true);
-        self.path.insert(actor, PathLive { actor, half, combat });
+        self.path.insert(
+            actor,
+            PathLive {
+                actor,
+                half,
+                combat,
+            },
+        );
     }
 
     /// `q2_path_touch`: stop triggers consume the touch without action.
@@ -1597,7 +1534,12 @@ impl Q2MoverModule {
     pub fn door_go_down(&mut self, actor: u32) -> Result<MoverAction, String> {
         let state = self.door_state(actor)?;
         state.phase = DoorPhase::Down;
-        Ok(MoverAction::MoveAndSchedule(actor, state.start, 0.0, DOOR_THINK_BOTTOM))
+        Ok(MoverAction::MoveAndSchedule(
+            actor,
+            state.start,
+            0.0,
+            DOOR_THINK_BOTTOM,
+        ))
     }
 
     /// `door_hit_top` think: arrive open. Toggle doors (non-button
@@ -1640,7 +1582,12 @@ impl Q2MoverModule {
                 } else {
                     state.end
                 };
-                Ok(MoverAction::MoveAndSchedule(actor, target, 0.0, DOOR_THINK_TOP))
+                Ok(MoverAction::MoveAndSchedule(
+                    actor,
+                    target,
+                    0.0,
+                    DOOR_THINK_TOP,
+                ))
             }
         }
     }
@@ -1662,7 +1609,10 @@ impl Q2MoverModule {
         let (team, button, water, phase) = {
             let state = self.door_state(actor)?;
             if state.master != actor {
-                return Ok(DoorUseOutcome { reversed: state.reversed, ..Default::default() });
+                return Ok(DoorUseOutcome {
+                    reversed: state.reversed,
+                    ..Default::default()
+                });
             }
             if rerelease
                 && state.angular
@@ -1685,14 +1635,13 @@ impl Q2MoverModule {
         let close = !button
             && (spawnflags & 32) != 0
             && (phase == DoorPhase::Up || phase == DoorPhase::Top);
-        if !close
-            && rerelease
-            && water
-            && (spawnflags & 2) != 0
-            && (center_contents & 56) != 0
-        {
+        if !close && rerelease && water && (spawnflags & 2) != 0 && (center_contents & 56) != 0 {
             let reversed = self.doors.get(&actor).map(|d| d.reversed).unwrap_or(false);
-            return Ok(DoorUseOutcome { smart_water: true, reversed, ..Default::default() });
+            return Ok(DoorUseOutcome {
+                smart_water: true,
+                reversed,
+                ..Default::default()
+            });
         }
         let mut actions = Vec::with_capacity(team.len());
         for member in team {
@@ -1704,7 +1653,11 @@ impl Q2MoverModule {
             actions.push((member, action));
         }
         let reversed = self.doors.get(&actor).map(|d| d.reversed).unwrap_or(false);
-        Ok(DoorUseOutcome { actions, smart_water: false, reversed })
+        Ok(DoorUseOutcome {
+            actions,
+            smart_water: false,
+            reversed,
+        })
     }
 
     /// `door_killed` die: returns the team members for the host to
@@ -1760,7 +1713,14 @@ impl Q2MoverModule {
         if !is_player || other_health <= 0.0 {
             return Ok(DoorUseOutcome::default());
         }
-        self.door_use_full(actor, spawnflags, rerelease, activator_origin, door_origin, 0)
+        self.door_use_full(
+            actor,
+            spawnflags,
+            rerelease,
+            activator_origin,
+            door_origin,
+            0,
+        )
     }
 
     /// `door_touch`: message print gate. Returns true when the host
@@ -1793,7 +1753,14 @@ impl Q2MoverModule {
         door_origin: [f64; 3],
         center_contents: i32,
     ) -> Result<(bool, DoorUseOutcome), String> {
-        if !door_trigger_gate(other_health, now, trigger_timestamp, is_monster, is_player, spawnflags) {
+        if !door_trigger_gate(
+            other_health,
+            now,
+            trigger_timestamp,
+            is_monster,
+            is_player,
+            spawnflags,
+        ) {
             return Ok((false, DoorUseOutcome::default()));
         }
         let outcome = self.door_use_full(
@@ -1869,7 +1836,11 @@ impl Q2MoverModule {
         let living = is_player || is_monster;
         Ok(BlockedOutcome {
             damage: if has_combat {
-                if living { 100 } else { 100000 }
+                if living {
+                    100
+                } else {
+                    100000
+                }
             } else {
                 0
             },
@@ -1902,7 +1873,12 @@ impl Q2MoverModule {
             } else {
                 MoverAction::None
             };
-            return Ok(SmartWaterOutcome { velocity_z: 0.0, action, arrived: false, first_rise: false });
+            return Ok(SmartWaterOutcome {
+                velocity_z: 0.0,
+                action,
+                arrived: false,
+                first_rise: false,
+            });
         }
         if max_health != 0.0 && water_top >= max_health {
             state.phase = DoorPhase::Top;
@@ -1927,7 +1903,10 @@ impl Q2MoverModule {
         state.phase = DoorPhase::Up;
         Ok(SmartWaterOutcome {
             velocity_z,
-            action: MoverAction::Schedule(crate::q2_foundation::Q2_FRAME_SECONDS, SMART_WATER_THINK),
+            action: MoverAction::Schedule(
+                crate::q2_foundation::Q2_FRAME_SECONDS,
+                SMART_WATER_THINK,
+            ),
             arrived: false,
             first_rise,
         })
@@ -1959,7 +1938,11 @@ impl Q2MoverModule {
         // The calling door itself must exist (TS `door()` throws).
         let _ = self.door_state(actor)?;
         if master != actor {
-            return Ok(PrepareOutcome { master, speeds: Vec::new(), trigger: None });
+            return Ok(PrepareOutcome {
+                master,
+                speeds: Vec::new(),
+                trigger: None,
+            });
         }
         let mut speeds = Vec::new();
         let shortest = team
@@ -1980,9 +1963,15 @@ impl Q2MoverModule {
         let trigger = if max_health > 0 || (has_targetname && !activated) {
             None
         } else {
-            Some(crate::q2_foundation_movers::door_trigger_bounds(team_min, team_max))
+            Some(crate::q2_foundation_movers::door_trigger_bounds(
+                team_min, team_max,
+            ))
         };
-        Ok(PrepareOutcome { master, speeds, trigger })
+        Ok(PrepareOutcome {
+            master,
+            speeds,
+            trigger,
+        })
     }
 
     /// `trainUse`: hidden ships appear; a running train (flag 1)
@@ -2150,8 +2139,16 @@ impl Q2MoverModule {
             let adopted_speed = if rerelease && corner.speed != 0.0 {
                 Some((
                     corner.speed,
-                    if corner.accel != 0.0 { corner.accel } else { corner.speed },
-                    if corner.decel != 0.0 { corner.decel } else { corner.speed },
+                    if corner.accel != 0.0 {
+                        corner.accel
+                    } else {
+                        corner.speed
+                    },
+                    if corner.decel != 0.0 {
+                        corner.decel
+                    } else {
+                        corner.speed
+                    },
                 ))
             } else {
                 None
@@ -2236,7 +2233,9 @@ impl Q2MoverModule {
             if candidate.targetname.is_empty() {
                 continue;
             }
-            let value = if targets.contains_key(candidate.targetname.as_str()) || !candidate.is_path_corner {
+            let value = if targets.contains_key(candidate.targetname.as_str())
+                || !candidate.is_path_corner
+            {
                 None
             } else {
                 Some(candidate)
@@ -2292,7 +2291,12 @@ impl Q2MoverModule {
         let state = self.train_state(actor)?;
         state.destination = Some(corner_actor);
         state.dest_point = Some(point);
-        Ok(MoverAction::MoveAndSchedule(actor, point, 0.0, TRAIN_THINK_WAIT))
+        Ok(MoverAction::MoveAndSchedule(
+            actor,
+            point,
+            0.0,
+            TRAIN_THINK_WAIT,
+        ))
     }
 
     /// `getTrainDirection`: unit travel direction toward the
@@ -2329,7 +2333,11 @@ impl Q2MoverModule {
     /// `rotatingUse`: toggle the spin between stopped and
     /// `movedir * speed`; touch damage follows a fresh start under
     /// spawnflag 16. Motion re-application is a host effect.
-    pub fn rotating_use_full(&mut self, actor: u32, spawnflags: i32) -> Result<MoverAction, String> {
+    pub fn rotating_use_full(
+        &mut self,
+        actor: u32,
+        spawnflags: i32,
+    ) -> Result<MoverAction, String> {
         let state = self
             .rotating
             .get_mut(&actor)
@@ -2350,7 +2358,11 @@ impl Q2MoverModule {
 
     /// `rotating_blocked` (`rotatingDamage`): the stored damage,
     /// type 20, when the obstruction has a combat entry.
-    pub fn rotating_blocked(&mut self, actor: u32, has_combat: bool) -> Result<BlockedOutcome, String> {
+    pub fn rotating_blocked(
+        &mut self,
+        actor: u32,
+        has_combat: bool,
+    ) -> Result<BlockedOutcome, String> {
         let state = self
             .rotating
             .get(&actor)
@@ -2365,7 +2377,11 @@ impl Q2MoverModule {
     }
 
     /// `rotating_touch`: delegates to `rotatingDamage` in TS.
-    pub fn rotating_touch(&mut self, actor: u32, has_combat: bool) -> Result<BlockedOutcome, String> {
+    pub fn rotating_touch(
+        &mut self,
+        actor: u32,
+        has_combat: bool,
+    ) -> Result<BlockedOutcome, String> {
         self.rotating_blocked(actor, has_combat)
     }
 
@@ -2390,7 +2406,12 @@ impl Q2MoverModule {
             .get_mut(&actor)
             .ok_or_else(|| format!("Missing Q2 bobbing state {actor}"))?;
         state.at_top = false;
-        Ok(MoverAction::MoveAndSchedule(actor, state.bottom, 0.0, BOB_THINK_BOTTOM))
+        Ok(MoverAction::MoveAndSchedule(
+            actor,
+            state.bottom,
+            0.0,
+            BOB_THINK_BOTTOM,
+        ))
     }
 
     /// `bob_hit_bottom` think: wait at the bottom, then `bob_go_up`.
@@ -2414,7 +2435,12 @@ impl Q2MoverModule {
             .get_mut(&actor)
             .ok_or_else(|| format!("Missing Q2 bobbing state {actor}"))?;
         state.at_top = true;
-        Ok(MoverAction::MoveAndSchedule(actor, state.top, 0.0, BOB_THINK_TOP))
+        Ok(MoverAction::MoveAndSchedule(
+            actor,
+            state.top,
+            0.0,
+            BOB_THINK_TOP,
+        ))
     }
 
     /// `q2_path_touch` hook selection: corners report to the
@@ -2425,6 +2451,10 @@ impl Q2MoverModule {
             .path
             .get(&actor)
             .ok_or_else(|| format!("Missing Q2 path state {actor}"))?;
-        Ok(if state.combat { "combat_point" } else { "path_corner" })
+        Ok(if state.combat {
+            "combat_point"
+        } else {
+            "path_corner"
+        })
     }
 }

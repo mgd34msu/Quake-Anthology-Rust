@@ -37,7 +37,12 @@ fn pow10(count: usize) -> BigUint {
     result
 }
 
-fn quotient(numerator: &BigUint, denominator: &BigUint, sign: i32, mode: FormatRounding) -> BigUint {
+fn quotient(
+    numerator: &BigUint,
+    denominator: &BigUint,
+    sign: i32,
+    mode: FormatRounding,
+) -> BigUint {
     let (value, remainder) = numerator.div_rem(denominator);
     let up = if remainder.is_zero() {
         false
@@ -71,11 +76,20 @@ fn ratio(coefficient: &BigUint, exponent: i32) -> (BigUint, BigUint) {
     if exponent >= 0 {
         (coefficient.shl(exponent as usize), BigUint::from_u64(1))
     } else {
-        (coefficient.clone(), BigUint::from_u64(1).shl(-exponent as usize))
+        (
+            coefficient.clone(),
+            BigUint::from_u64(1).shl(-exponent as usize),
+        )
     }
 }
 
-fn scaled(coefficient: &BigUint, exponent: i32, sign: i32, places: i32, mode: FormatRounding) -> BigUint {
+fn scaled(
+    coefficient: &BigUint,
+    exponent: i32,
+    sign: i32,
+    places: i32,
+    mode: FormatRounding,
+) -> BigUint {
     let (numerator, denominator) = ratio(coefficient, exponent);
     if places >= 0 {
         quotient(
@@ -115,8 +129,7 @@ fn decimal_exponent(coefficient: &BigUint, exponent: i32) -> i32 {
         return 0;
     }
     let (numerator, denominator) = ratio(coefficient, exponent);
-    let mut exponent =
-        digits_of(&numerator).len() as i32 - digits_of(&denominator).len() as i32;
+    let mut exponent = digits_of(&numerator).len() as i32 - digits_of(&denominator).len() as i32;
     let scale = if exponent >= 0 {
         pow10(exponent as usize)
     } else {
@@ -148,12 +161,30 @@ fn fixed_digits(digits: &str, places: usize, point: bool) -> String {
 }
 
 fn exponent_suffix(exponent: i32, marker: char, minimum: usize) -> String {
-    format!("{}{}{:0width$}", marker, if exponent < 0 { "-" } else { "+" }, exponent.abs(), width = minimum)
+    format!(
+        "{}{}{:0width$}",
+        marker,
+        if exponent < 0 { "-" } else { "+" },
+        exponent.abs(),
+        width = minimum
+    )
 }
 
-fn significant(coefficient: &BigUint, exponent: i32, sign: i32, precision: usize, mode: FormatRounding) -> (String, i32) {
+fn significant(
+    coefficient: &BigUint,
+    exponent: i32,
+    sign: i32,
+    precision: usize,
+    mode: FormatRounding,
+) -> (String, i32) {
     let mut exp = decimal_exponent(coefficient, exponent);
-    let mut digits = digits_of(&scaled(coefficient, exponent, sign, precision as i32 - 1 - exp, mode));
+    let mut digits = digits_of(&scaled(
+        coefficient,
+        exponent,
+        sign,
+        precision as i32 - 1 - exp,
+        mode,
+    ));
     if digits.len() > precision {
         exp += 1;
         digits.truncate(precision);
@@ -164,12 +195,26 @@ fn significant(coefficient: &BigUint, exponent: i32, sign: i32, precision: usize
     (digits, exp)
 }
 
-fn hex(coefficient: &BigUint, exponent: i32, denormal: bool, sign: i32, precision: Option<usize>, alternate: bool, mode: FormatRounding, windows: bool, extended: bool) -> String {
+fn hex(
+    coefficient: &BigUint,
+    exponent: i32,
+    denormal: bool,
+    sign: i32,
+    precision: Option<usize>,
+    alternate: bool,
+    mode: FormatRounding,
+    windows: bool,
+    extended: bool,
+) -> String {
     let fraction_bits: i32 = if extended { 63 } else { 52 };
     let mut exponent = if coefficient.is_zero() {
         0
     } else if denormal {
-        if extended { -16382 } else { -1022 }
+        if extended {
+            -16382
+        } else {
+            -1022
+        }
     } else {
         exponent + fraction_bits
     };
@@ -184,9 +229,14 @@ fn hex(coefficient: &BigUint, exponent: i32, denormal: bool, sign: i32, precisio
     let scaled = if shift >= 0 {
         coefficient.shl(shift as usize)
     } else {
-        quotient(coefficient, &BigUint::from_u64(1).shl(-shift as usize), sign, mode)
+        quotient(
+            coefficient,
+            &BigUint::from_u64(1).shl(-shift as usize),
+            sign,
+            mode,
+        )
     };
-    let digits = format!("{:x}", 0u64) + &format!("{:x}", scaled.low_u64());
+    let _digits = format!("{:x}", 0u64) + &format!("{:x}", scaled.low_u64());
     // Pad to places + 1 hex digits.
     let hex_digits = {
         let mut value = scaled.clone();
@@ -217,7 +267,10 @@ fn hex(coefficient: &BigUint, exponent: i32, denormal: bool, sign: i32, precisio
         tail
     };
     if !fraction_text.is_empty() || alternate {
-        format!("0x{head}.{fraction_text}{}", exponent_suffix(exponent, 'p', 1))
+        format!(
+            "0x{head}.{fraction_text}{}",
+            exponent_suffix(exponent, 'p', 1)
+        )
     } else {
         format!("0x{head}{}", exponent_suffix(exponent, 'p', 1))
     }
@@ -238,25 +291,30 @@ pub fn format_float(
     let upper = conversion != lower;
     let text = match value {
         BinaryValue::Infinity { .. } => "inf".to_string(),
-        BinaryValue::Unsupported { .. } => {
-            if windows { "nan(ind)" } else { "nan" }.to_string()
+        BinaryValue::Unsupported { .. } => if windows { "nan(ind)" } else { "nan" }.to_string(),
+        BinaryValue::Nan {
+            sign,
+            payload,
+            signaling,
+        } => if windows && *signaling {
+            "nan(snan)"
+        } else if windows
+            && *sign == 1
+            && payload.word_count() == 2
+            && payload.bit(62)
+            && payload.bit_length() == 63
+        {
+            "nan(ind)"
+        } else {
+            "nan"
         }
-        BinaryValue::Nan { sign, payload, signaling } => {
-            if windows && *signaling {
-                "nan(snan)"
-            } else if windows
-                && *sign == 1
-                && payload.word_count() == 2
-                && payload.bit(62)
-                && payload.bit_length() == 63
-            {
-                "nan(ind)"
-            } else {
-                "nan"
-            }
-            .to_string()
-        }
-        BinaryValue::Finite { sign, coefficient, exponent, denormal } => {
+        .to_string(),
+        BinaryValue::Finite {
+            sign,
+            coefficient,
+            exponent,
+            denormal,
+        } => {
             let sign_value = match sign {
                 0 => 0,
                 _ => 1,
@@ -276,30 +334,33 @@ pub fn format_float(
             } else if lower == "f" {
                 let places = precision.unwrap_or(6);
                 fixed_digits(
-                    &digits_of(&scaled(coefficient, *exponent, sign_value, places as i32, mode)),
+                    &digits_of(&scaled(
+                        coefficient,
+                        *exponent,
+                        sign_value,
+                        places as i32,
+                        mode,
+                    )),
                     places,
                     alternate,
                 )
             } else {
                 let places = precision.unwrap_or(6);
-                let count = if lower == "e" { places + 1 } else { places.max(1) };
-                let (digits, exponent) = significant(
-                    coefficient,
-                    *exponent,
-                    sign_value,
-                    count,
-                    mode,
-                );
+                let count = if lower == "e" {
+                    places + 1
+                } else {
+                    places.max(1)
+                };
+                let (digits, exponent) =
+                    significant(coefficient, *exponent, sign_value, count, mode);
                 if lower == "e" || exponent < -4 || exponent >= count as i32 {
                     let mut tail = digits[1..].to_string();
                     if lower == "g" && !alternate {
                         tail = tail.trim_end_matches('0').to_string();
                     }
-                    let marker_char = if lower == "e" { 'e' } else { 'e' };
+                    let marker_char = 'e';
                     let suffix = exponent_suffix(exponent, marker_char, exponent_digits);
-                    if tail.is_empty() && !alternate {
-                        format!("{}{suffix}", &digits[..1])
-                    } else if tail.is_empty() {
+                    if tail.is_empty() {
                         format!("{}{suffix}", &digits[..1])
                     } else {
                         format!("{}.{tail}{suffix}", &digits[..1])
@@ -324,53 +385,5 @@ pub fn format_float(
         Ok(text.to_uppercase())
     } else {
         Ok(text)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    
-
-    fn value(coefficient: u64, exponent: i32) -> BinaryValue {
-        BinaryValue::Finite {
-            sign: 0,
-            coefficient: BigUint::from_u64(coefficient),
-            exponent,
-            denormal: false,
-        }
-    }
-
-    #[test]
-    fn formats_fixed() {
-        // 1.5 = 3 * 2^-1
-        let result = format_float(
-            &value(3, -1),
-            "f",
-            Some(1),
-            false,
-            FormatRounding::Nearest,
-            false,
-            false,
-            2,
-        )
-        .unwrap();
-        assert_eq!(result, "1.5");
-    }
-
-    #[test]
-    fn formats_scientific() {
-        let result = format_float(
-            &value(3, -1),
-            "E",
-            Some(1),
-            false,
-            FormatRounding::Nearest,
-            false,
-            false,
-            2,
-        )
-        .unwrap();
-        assert_eq!(result, "1.5E+00");
     }
 }

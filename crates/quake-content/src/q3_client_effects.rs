@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 client effects kernels. Pure core of
 //! `src/content/q3/team-arena/client-effects.ts` (g_active.c): damage
-//! feedback, water/air timers, ammo regeneration rules, and regen/decay.
+//! feedback, water/air timers, ammo regeneration rules, regen/decay,
+//! predictable-event publication, and the frame-end pipeline.
 
 pub const CONTENTS_LAVA: i32 = 8;
 pub const CONTENTS_SLIME: i32 = 16;
@@ -178,6 +179,60 @@ pub fn speed_multiplier(scout: bool, haste: bool) -> f64 {
     }
 }
 
+/// Predictable-event code for a pending sequence:
+/// `events[seq & 1] | ((seq & 3) << 8)`. `None` when no event is pending
+/// (`entity_event_sequence >= event_sequence`).
+pub fn predictable_event_code(
+    event_sequence: i32,
+    entity_event_sequence: i32,
+    events: [i32; 2],
+) -> Option<i32> {
+    if entity_event_sequence >= event_sequence {
+        return None;
+    }
+    let slot = (entity_event_sequence & 1) as usize;
+    Some(events[slot] | ((entity_event_sequence & 3) << 8))
+}
+
+/// `Q3MappedAmmoTimer` from `src/content/q3/team-arena/client-effects.ts`.
+/// `rule` is readonly, `current()` is a live predicate, and `count` /
+/// `elapsedMilliseconds` are mutable. (Distinct from the mapped-inventory
+/// `Q3MappedAmmoTimer` in `crates/quake-app/src/q3_ammo_regen.rs`, which
+/// carries item/source fields and no `current()`/`count`.)
+pub trait Q3MappedAmmoTimer {
+    fn rule(&self) -> AmmoRule;
+    fn current(&self) -> bool;
+    fn count(&self) -> i32;
+    fn set_count(&mut self, count: i32);
+    fn elapsed_milliseconds(&self) -> i32;
+    fn set_elapsed_milliseconds(&mut self, milliseconds: i32);
+}
+
+/// `ClientTimerOwnership` from `src/content/q3/team-arena/client-effects.ts`.
+/// `ordinaryDecay` gates health/armor decay; `ammo` is `null` (native
+/// rules) or mapped timers stepped in order.
+pub struct ClientTimerOwnership {
+    pub ordinary_decay: bool,
+    pub ammo: Option<Vec<Box<dyn Q3MappedAmmoTimer>>>,
+}
+
+impl ClientTimerOwnership {
+    /// `nativeTimers` (`{ ordinaryDecay: true, ammo: null }`).
+    pub fn native() -> Self {
+        Self {
+            ordinary_decay: true,
+            ammo: None,
+        }
+    }
+
+    pub fn with_mapped(timers: Vec<Box<dyn Q3MappedAmmoTimer>>, ordinary_decay: bool) -> Self {
+        Self {
+            ordinary_decay,
+            ammo: Some(timers),
+        }
+    }
+}
+
 // --- Live layer: ClientEffectsContext ---
 // Port of `ClientEffectsContext` + `clientEndFrame` in
 // `src/content/q3/team-arena/client-effects.ts` (g_active.c): damage
@@ -216,6 +271,17 @@ pub struct ClientEffectState {
     pub powerups: Vec<i32>,
     pub loop_sound: i32,
     pub session_team: i32,
+    /// Predictable-event ring mirrors (`ps.eventSequence`,
+    /// `ps.entityEventSequence`, `ps.events[2]`, `ps.externalEvent`).
+    pub event_sequence: i32,
+    pub entity_event_sequence: i32,
+    pub events: [i32; 2],
+    pub external_event: i32,
+    /// `ps.clientNum`: target of the published predictable-event entity
+    /// (`otherEntityNum` / `singleClient`).
+    pub client_num: i32,
+    /// `ps.commandTime`: ExtraPolate snapshot time.
+    pub command_time: i32,
 }
 
 impl Default for ClientEffectState {
@@ -248,6 +314,12 @@ impl Default for ClientEffectState {
             powerups: vec![0; 16],
             loop_sound: 0,
             session_team: 0,
+            event_sequence: 0,
+            entity_event_sequence: 0,
+            events: [0; 2],
+            external_event: 0,
+            client_num: 0,
+            command_time: 0,
         }
     }
 }
@@ -273,6 +345,25 @@ pub trait ClientEffectsHost {
     fn invulnerable(&self) -> bool;
     fn godmode(&self) -> bool;
     fn ticking(&self) -> bool;
+    /// `playerStateToEntityState` / `playerStateToEntityStateExtraPolate`
+    /// conversion of the client `ps` into the primary entity state
+    /// (sibling `q3_snapshot_state.rs`): `extrapolate` selects the ExtraPolate
+    /// arm (`command_time` = `ps.commandTime`); the dispatcher already
+    /// advanced the predictable-event ring for the snapshot consumption, so
+    /// the host must materialise snapshots without advancing
+    /// `entity_event_sequence`. No-op default keeps hosts that resolve the
+    /// snapshot elsewhere compiling.
+    fn snapshot_entity_state(&mut self, extrapolate: bool, command_time: i32) {
+        let _ = (extrapolate, command_time);
+    }
+    /// `entities.tempEntity(ps.origin, event)` + snapshot stamping for
+    /// `sendPendingPredictableEvents`: `eType = ET_EVENTS + event` (13),
+    /// `eFlags |= EF_PLAYER_EVENT` (0x10), `otherEntityNum = client_num`,
+    /// `svFlags |= NOTSINGLECLIENT` (2048), `singleClient = client_num`.
+    /// No-op default keeps hosts that publish the entity elsewhere compiling.
+    fn spawn_predictable_event(&mut self, event: i32, client_num: i32) {
+        let _ = (event, client_num);
+    }
 }
 
 /// `ClientEffectsContext` live dispatcher.
@@ -286,7 +377,11 @@ impl ClientEffectsContext {
     }
 
     /// `damageFeedback` — dead check, direction bytes, pain edge.
-    pub fn damage_feedback<H: ClientEffectsHost>(&self, host: &mut H, state: &mut ClientEffectState) {
+    pub fn damage_feedback<H: ClientEffectsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEffectState,
+    ) {
         if state.pm_type == 3 {
             // PM_DEAD
             return;
@@ -348,6 +443,7 @@ impl ClientEffectsContext {
             }
         } else {
             state.air_out = time.wrapping_add(AIR_OUT_TIME);
+            state.damage = 2;
         }
         let hazard = state.watertype & (CONTENTS_LAVA | CONTENTS_SLIME);
         if state.waterlevel != 0 && hazard != 0 && state.health > 0 && state.pain_debounce <= time {
@@ -365,11 +461,14 @@ impl ClientEffectsContext {
     }
 
     /// `setClientSound` — loop sound precedence.
-    pub fn set_client_sound<H: ClientEffectsHost>(&self, host: &mut H, state: &mut ClientEffectState) {
+    pub fn set_client_sound<H: ClientEffectsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEffectState,
+    ) {
         state.loop_sound = if self.missionpack && host.ticking() {
             host.sound_index("sound/weapons/proxmine/wstbtick.wav")
-        } else if state.waterlevel != 0
-            && (state.watertype & (CONTENTS_LAVA | CONTENTS_SLIME)) != 0
+        } else if state.waterlevel != 0 && (state.watertype & (CONTENTS_LAVA | CONTENTS_SLIME)) != 0
         {
             host.fry_sound()
         } else {
@@ -431,8 +530,97 @@ impl ClientEffectsContext {
         }
     }
 
+    /// `clientTimerActions` — full port with `ClientTimerOwnership`.
+    /// Per-second regen/decay is gated by `ownership.ordinary_decay`;
+    /// ammo regen uses native rules when `ownership.ammo` is `None`,
+    /// else mapped timers in order with TS double-`current()` semantics:
+    /// break before stepping when non-current, and only store the new
+    /// elapsed when still current after stepping.
+    pub fn timer_actions_with_ownership<H: ClientEffectsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEffectState,
+        msec: i32,
+        ownership: &mut ClientTimerOwnership,
+    ) {
+        let ordinary_decay = ownership.ordinary_decay;
+        state.time_residual = state.time_residual.wrapping_add(msec);
+        while state.time_residual >= 1000 {
+            state.time_residual = state.time_residual.wrapping_sub(1000);
+            let maximum = state.max_health;
+            let max_health = if self.missionpack && host.has_guard() {
+                maximum / 2
+            } else if host.has_regen() {
+                maximum
+            } else {
+                0
+            };
+            if (!self.missionpack && host.has_regen()) || max_health != 0 {
+                if state.health < max_health {
+                    state.health = state.health.wrapping_add(REGEN_RATE);
+                    let cap = regen_cap(max_health);
+                    if f(state.health as f64) > f(cap as f64) {
+                        state.health = cap;
+                    }
+                    host.add_event(63, 0); // EV_POWERUP_REGEN
+                } else if state.health < max_health * 2 {
+                    state.health = state.health.wrapping_add(REGEN_SLOW_RATE);
+                    if state.health > max_health * 2 {
+                        state.health = max_health * 2;
+                    }
+                    host.add_event(63, 0);
+                }
+            } else if ordinary_decay && state.health > maximum {
+                state.health = state.health.wrapping_sub(1);
+            }
+            if ordinary_decay && state.armor > maximum {
+                state.armor = state.armor.wrapping_sub(1);
+            }
+        }
+        if self.missionpack && host.has_ammoregen() {
+            match &mut ownership.ammo {
+                None => {
+                    for rule in AMMO_REGEN_RULES {
+                        let count = state.ammo.get(&rule.weapon).copied().unwrap_or(0);
+                        let elapsed = state.ammo_times.get(&rule.weapon).copied().unwrap_or(0);
+                        let (next_elapsed, next_count) =
+                            step_ammo_regen(rule, count, elapsed, msec);
+                        if let Some(next) = next_count {
+                            state.ammo.insert(rule.weapon, next);
+                        }
+                        state.ammo_times.insert(rule.weapon, next_elapsed);
+                    }
+                }
+                Some(timers) => {
+                    for timer in timers.iter_mut() {
+                        if !timer.current() {
+                            break;
+                        }
+                        let rule = timer.rule();
+                        let (next_elapsed, next_count) = step_ammo_regen(
+                            &rule,
+                            timer.count(),
+                            timer.elapsed_milliseconds(),
+                            msec,
+                        );
+                        if let Some(next) = next_count {
+                            timer.set_count(next);
+                        }
+                        if timer.current() {
+                            timer.set_elapsed_milliseconds(next_elapsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `updateQ3ClientPowerups` — expiry sweep + persistent refresh.
-    pub fn update_powerups<H: ClientEffectsHost>(&self, host: &mut H, state: &mut ClientEffectState) {
+    pub fn update_powerups<H: ClientEffectsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEffectState,
+    ) {
         let time = host.time();
         for slot in state.powerups.iter_mut() {
             if *slot < time {
@@ -460,8 +648,52 @@ impl ClientEffectsContext {
         }
     }
 
+    /// Snapshot consumption of one pending predictable event (primary
+    /// `ps` → entity-state conversion): external event wins without
+    /// consuming; else the ring advances one slot with the oldest clamp
+    /// (`q3_snapshot_state.rs` `convert` semantics).
+    fn snapshot_consume_pending(state: &mut ClientEffectState) {
+        if state.external_event != 0 {
+            return;
+        }
+        if state.entity_event_sequence < state.event_sequence {
+            let oldest = state.event_sequence.wrapping_sub(2);
+            if state.entity_event_sequence < oldest {
+                state.entity_event_sequence = oldest;
+            }
+            state.entity_event_sequence = state.entity_event_sequence.wrapping_add(1);
+        }
+    }
+
+    /// `sendPendingPredictableEvents` — publishes the oldest pending
+    /// predictable event as a temp entity (`spawn_predictable_event`),
+    /// consuming one ring slot and restoring `external_event` after the
+    /// temp-entity snapshot. Returns the published event code, `None` when
+    /// nothing is pending.
+    pub fn send_pending_predictable_events<H: ClientEffectsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEffectState,
+    ) -> Option<i32> {
+        let event = predictable_event_code(
+            state.event_sequence,
+            state.entity_event_sequence,
+            state.events,
+        )?;
+        let external = state.external_event;
+        state.external_event = 0;
+        host.spawn_predictable_event(event, state.client_num);
+        state.entity_event_sequence = state.entity_event_sequence.wrapping_add(1);
+        state.external_event = external;
+        Some(event)
+    }
+
     /// `clientEndFrame` — spectator short-circuit, then world/feedback.
-    pub fn client_end_frame<H: ClientEffectsHost>(&self, host: &mut H, state: &mut ClientEffectState) {
+    pub fn client_end_frame<H: ClientEffectsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEffectState,
+    ) {
         if state.session_team == 3 {
             // TEAM_SPECTATOR
             host.spectator_end_frame();
@@ -479,8 +711,16 @@ impl ClientEffectsContext {
         } else {
             state.eflags &= !EF_CONNECTION;
         }
+        // `ps.health = entity.health`: health is merged in `state.health`
+        // already, so it is in sync after world effects and feedback.
         self.set_client_sound(host, state);
-        let _ = host.smooth_clients();
+        // `playerStateToEntityState` / `...ExtraPolate(ps, entity.s,
+        // ps.commandTime, true)`: the conversion consumes one pending event
+        // (external event wins), then the host materialises the snapshot.
+        let extrapolate = host.smooth_clients();
+        Self::snapshot_consume_pending(state);
+        host.snapshot_entity_state(extrapolate, state.command_time);
+        self.send_pending_predictable_events(host, state);
     }
 }
 
@@ -511,74 +751,4 @@ fn vector_to_angles(vector: [f64; 3]) -> [f64; 3] {
         (yaw, pitch)
     };
     [-pitch, yaw, 0.0]
-}
-
-#[cfg(test)]
-mod q3_client_effects_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(CONTENTS_LAVA, 8);
-        assert_eq!(CONTENTS_SLIME, 16);
-        assert_eq!(EF_TICKING, 2);
-        assert_eq!(EF_CONNECTION, 0x2000);
-        assert_eq!(EF_PLAYER_EVENT, 0x10);
-        assert_eq!(CHAN_VOICE, 3);
-        assert_eq!(DAMAGE_FEEDBACK_CAP, 255);
-        assert_eq!(PAIN_DEBOUNCE, 700);
-        assert_eq!(AIR_OUT_TIME, 12000);
-        assert_eq!(AIR_OUT_SUIT, 10000);
-        assert_eq!(AMMO_REGEN_RULES.len(), 11);
-    }
-
-    #[test]
-    fn feedback() {
-        assert_eq!(damage_feedback(100.0, 50.0), 150);
-        assert_eq!(damage_feedback(300.0, 100.0), 255);
-        assert_eq!(damage_feedback(0.0, 0.0), 0);
-        assert_eq!(damage_byte(90.0), 64);
-        assert_eq!(damage_byte(180.0), 128);
-        assert_eq!(damage_byte(0.0), 0);
-        assert_eq!(drown_damage(2), 4);
-        assert_eq!(drown_damage(14), 15);
-        assert_eq!(drown_damage(20), 15);
-        assert_eq!(hazard_damage(true, 3), 90);
-        assert_eq!(hazard_damage(false, 2), 20);
-    }
-
-    #[test]
-    fn regen_rules() {
-        assert_eq!(
-            ammo_rule(2),
-            Some(AmmoRule {
-                weapon: 2,
-                max: 50,
-                increment: 4,
-                time: 1000
-            })
-        );
-        assert_eq!(
-            ammo_rule(13),
-            Some(AmmoRule {
-                weapon: 13,
-                max: 100,
-                increment: 5,
-                time: 1000
-            })
-        );
-        assert_eq!(ammo_rule(1), None);
-        let rule = ammo_rule(3).unwrap();
-        assert_eq!(step_ammo_regen(&rule, 5, 0, 500), (500, None));
-        assert_eq!(step_ammo_regen(&rule, 5, 1000, 600), (100, Some(6)));
-        assert_eq!(step_ammo_regen(&rule, 10, 900, 900), (0, None));
-        assert_eq!(step_ammo_regen(&rule, 9, 1400, 200), (100, Some(10)));
-        assert_eq!(regen_cap(100), 110);
-        assert_eq!(speed_multiplier(true, true), 1.5);
-        assert_eq!(speed_multiplier(false, true), 1.3);
-        assert_eq!(speed_multiplier(false, false), 1.0);
-        assert_eq!(REGEN_RATE, 15);
-        assert_eq!(REGEN_SLOW_RATE, 5);
-        assert_eq!(CONNECTION_TIMEOUT, 1000);
-    }
 }

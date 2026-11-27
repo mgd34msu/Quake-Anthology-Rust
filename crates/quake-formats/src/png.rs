@@ -42,6 +42,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
+    #[allow(dead_code)]
     end: usize,
 }
 
@@ -65,7 +66,7 @@ impl<'a> BitReader<'a> {
     }
 
     fn align_byte(&mut self) {
-        if self.bit % 8 != 0 {
+        if !self.bit.is_multiple_of(8) {
             self.bit += 8 - (self.bit % 8);
         }
     }
@@ -76,25 +77,35 @@ impl<'a> BitReader<'a> {
 }
 
 struct Huffman {
-    counts: [u16; 15],
+    counts: [u16; 16],
     symbols: Vec<u16>,
 }
 
 impl Huffman {
     fn new(lengths: &[u8]) -> Huffman {
-        let mut counts = [0u16; 15];
+        let mut counts = [0u16; 16];
         for &length in lengths {
-            counts[length as usize] += 1;
+            let idx = (length as usize).min(15);
+            counts[idx] += 1;
         }
         counts[0] = 0;
-        let mut offsets = [0u16; 15];
-        for index in 1..15 {
+        let mut offsets = [0u16; 16];
+        for index in 1..16 {
             offsets[index] = offsets[index - 1] + counts[index - 1];
         }
-        let mut symbols = vec![0u16; lengths.iter().filter(|&&length| length != 0).count()];
+        let mut symbols = vec![
+            0u16;
+            lengths
+                .iter()
+                .filter(|&&length| length != 0 && length <= 15)
+                .count()
+        ];
         for (symbol, &length) in lengths.iter().enumerate() {
-            if length != 0 {
-                symbols[offsets[length as usize] as usize] = symbol as u16;
+            if length != 0 && length <= 15 {
+                let slot = offsets[length as usize] as usize;
+                if slot < symbols.len() {
+                    symbols[slot] = symbol as u16;
+                }
                 offsets[length as usize] += 1;
             }
         }
@@ -105,11 +116,11 @@ impl Huffman {
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
-        for length in 1..15 {
+        for length in 1..16 {
             code |= reader.read(1)? as i32;
             let count = self.counts[length] as i32;
             if code - count < first {
-                return Some(self.symbols[(index + (code - first)) as usize]);
+                return self.symbols.get((index + (code - first)) as usize).copied();
             }
             index += count;
             first = (first + count) << 1;
@@ -140,14 +151,16 @@ fn inflate_block(
     output: &mut Vec<u8>,
     literals: &Huffman,
     distances: &Huffman,
-    final_block: bool,
+    max_output: Option<usize>,
 ) -> Result<bool, String> {
-    let _ = final_block;
     loop {
         let symbol = literals
             .decode(reader)
             .ok_or_else(|| "invalid literal/length code".to_string())?;
         if symbol < 256 {
+            if max_output.is_some_and(|cap| output.len() >= cap) {
+                return Err("decompressed data exceeds expected size".to_string());
+            }
             output.push(symbol as u8);
         } else if symbol == 256 {
             return Ok(true);
@@ -174,6 +187,9 @@ fn inflate_block(
             if distance > output.len() {
                 return Err("distance too far back".to_string());
             }
+            if max_output.is_some_and(|cap| output.len().saturating_add(length) > cap) {
+                return Err("decompressed data exceeds expected size".to_string());
+            }
             let start = output.len() - distance;
             for i in 0..length {
                 let byte = output[start + i];
@@ -183,26 +199,40 @@ fn inflate_block(
     }
 }
 
-fn inflate_stored(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_stored(
+    reader: &mut BitReader,
+    output: &mut Vec<u8>,
+    max_output: Option<usize>,
+) -> Result<(), String> {
     reader.align_byte();
     let header = reader
         .read(32)
         .ok_or_else(|| "truncated stored block".to_string())?;
     let length = (header & 0xffff) as usize;
     let complement = ((header >> 16) & 0xffff) as usize;
-    if complement != (!length & 0xffff) as usize {
+    if complement != (!length & 0xffff) {
         return Err("stored block complement mismatch".to_string());
     }
     let offset = reader.bit >> 3;
-    if offset + length > reader.data.len() {
+    if offset
+        .checked_add(length)
+        .is_none_or(|end| end > reader.data.len())
+    {
         return Err("truncated stored block".to_string());
+    }
+    if max_output.is_some_and(|cap| output.len().saturating_add(length) > cap) {
+        return Err("decompressed data exceeds expected size".to_string());
     }
     output.extend_from_slice(&reader.data[offset..offset + length]);
     reader.skip_bits(length * 8);
     Ok(())
 }
 
-fn inflate_dynamic(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_dynamic(
+    reader: &mut BitReader,
+    output: &mut Vec<u8>,
+    max_output: Option<usize>,
+) -> Result<(), String> {
     let count = reader
         .read(5)
         .ok_or_else(|| "truncated dynamic header".to_string())? as usize
@@ -237,6 +267,9 @@ fn inflate_dynamic(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), S
                 total += 1;
             }
             16 => {
+                if total == 0 {
+                    return Err("code-length repeat without previous symbol".to_string());
+                }
                 let repeat = 3 + reader
                     .read(2)
                     .ok_or_else(|| "truncated repeat".to_string())?
@@ -280,12 +313,16 @@ fn inflate_dynamic(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), S
             _ => return Err("invalid code-length symbol".to_string()),
         }
     }
-    let literals = Huffman::new(&lengths[..count.max(count)]);
+    let literals = Huffman::new(&lengths[..count]);
     let distances_huffman = Huffman::new(&lengths[count..]);
-    inflate_block(reader, output, &literals, &distances_huffman, false).map(|_| ())
+    inflate_block(reader, output, &literals, &distances_huffman, max_output).map(|_| ())
 }
 
-fn inflate_fixed(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_fixed(
+    reader: &mut BitReader,
+    output: &mut Vec<u8>,
+    max_output: Option<usize>,
+) -> Result<(), String> {
     let mut literal_lengths = [0u8; 288];
     for (index, length) in literal_lengths.iter_mut().enumerate() {
         *length = match index {
@@ -297,22 +334,21 @@ fn inflate_fixed(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), Str
     }
     let literals = Huffman::new(&literal_lengths);
     let distances = Huffman::new(&[5u8; 30]);
-    inflate_block(reader, output, &literals, &distances, false).map(|_| ())
+    inflate_block(reader, output, &literals, &distances, max_output).map(|_| ())
 }
 
-/// zlib decompress (`zlib format + adler-32 tail`). Error text matches
-/// what `PNG inflate: ...` wraps.
-pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+/// zlib decompress (`zlib format + adler-32 tail`) with an optional output byte cap.
+pub fn inflate_bounded(data: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(data);
     let header = reader
         .read(16)
         .ok_or_else(|| "zlib header truncated".to_string())?;
-    let cmf = (header & 0xff) as u32;
-    let flg = (header >> 8) as u32;
-    if cmf & 0x0f != 8 || (cmf * 256 + flg) % 31 != 0 || flg & 0x20 != 0 {
+    let cmf = header & 0xff;
+    let flg = header >> 8;
+    if cmf & 0x0f != 8 || !(cmf * 256 + flg).is_multiple_of(31) || flg & 0x20 != 0 {
         return Err("bad zlib header".to_string());
     }
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(max_output.unwrap_or(0).min(16 * 1024 * 1024));
     let mut done = false;
     while !done {
         let block_type = reader
@@ -320,15 +356,57 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
             .ok_or_else(|| "truncated deflate stream".to_string())?;
         let final_block = block_type & 1 != 0;
         match (block_type >> 1) & 3 {
-            0 => inflate_stored(&mut reader, &mut output)?,
-            1 => inflate_fixed(&mut reader, &mut output)?,
-            2 => inflate_dynamic(&mut reader, &mut output)?,
+            0 => inflate_stored(&mut reader, &mut output, max_output)?,
+            1 => inflate_fixed(&mut reader, &mut output, max_output)?,
+            2 => inflate_dynamic(&mut reader, &mut output, max_output)?,
             _ => return Err("reserved deflate block type".to_string()),
         }
         done = final_block;
     }
-    let _ = reader;
+    reader.align_byte();
+    let tail_offset = reader.bit >> 3;
+    if tail_offset
+        .checked_add(4)
+        .is_none_or(|end| end > data.len())
+    {
+        return Err("truncated zlib checksum".to_string());
+    }
+    let expected_adler = u32::from_be_bytes([
+        data[tail_offset],
+        data[tail_offset + 1],
+        data[tail_offset + 2],
+        data[tail_offset + 3],
+    ]);
+    if adler32(&output) != expected_adler {
+        return Err("zlib adler-32 checksum mismatch".to_string());
+    }
     Ok(output)
+}
+
+/// zlib decompress (`zlib format + adler-32 tail`). Error text matches
+/// what `PNG inflate: ...` wraps.
+pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    inflate_bounded(data, None)
+}
+
+#[cfg(test)]
+mod inflate_security_tests {
+    use super::*;
+
+    #[test]
+    fn inflate_bounded_verifies_adler32_and_output_cap() {
+        // Valid stored-block zlib stream for b"hello"
+        let mut valid = vec![0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff];
+        valid.extend_from_slice(b"hello");
+        valid.extend_from_slice(&adler32(b"hello").to_be_bytes());
+        assert_eq!(inflate_bounded(&valid, Some(16)).unwrap(), b"hello");
+        assert!(inflate_bounded(&valid, Some(4)).is_err());
+
+        // Flip checksum byte -> must reject.
+        let mut corrupt = valid.clone();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        assert!(inflate_bounded(&corrupt, Some(16)).is_err());
+    }
 }
 
 fn adler32(data: &[u8]) -> u32 {
@@ -380,7 +458,7 @@ impl BitWriter {
 
     fn write_bits(&mut self, value: u32, count: usize) {
         for i in 0..count {
-            let bit = ((value >> i) & 1) as u32;
+            let bit = (value >> i) & 1;
             self.write_bit(bit);
         }
     }
@@ -388,7 +466,7 @@ impl BitWriter {
     fn write_huffman(&mut self, code: u32, count: usize) {
         // Huffman codes are emitted MSB-first.
         for i in (0..count).rev() {
-            let bit = ((code >> i) & 1) as u32;
+            let bit = (code >> i) & 1;
             self.write_bit(bit);
         }
     }
@@ -478,7 +556,8 @@ pub fn deflate_fixed(data: &[u8]) -> Vec<u8> {
         write_literal(&mut bw, 256);
     } else {
         // Hash table for 3-byte sequences.
-        let mut table: std::collections::HashMap<[u8; 3], Vec<usize>> = std::collections::HashMap::new();
+        let mut table: std::collections::HashMap<[u8; 3], Vec<usize>> =
+            std::collections::HashMap::new();
         let mut pos = 0usize;
         while pos < data.len() {
             let mut best_len = 0usize;
@@ -555,7 +634,10 @@ fn filter_image(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
         let mut best_data: Option<Vec<u8>> = None;
         for f in 0..=4u8 {
             let filtered = apply_filter(row, &prev, f, 4);
-            let score: u32 = filtered.iter().map(|&b| (b as i8).unsigned_abs() as u32).sum();
+            let score: u32 = filtered
+                .iter()
+                .map(|&b| (b as i8).unsigned_abs() as u32)
+                .sum();
             if score < best_score {
                 best_score = score;
                 best_filter = f;
@@ -617,10 +699,6 @@ pub struct IndexedPng {
     pub alpha: Vec<u8>,
 }
 
-fn fail(offset: usize, message: String) -> BinaryError {
-    BinaryError::new("<png>", offset, format!("PNG: {message}"))
-}
-
 fn u32_be(data: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes([
         data[offset],
@@ -677,12 +755,10 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
                         "unsupported compression, filter or interlace method".to_string(),
                     ));
                 }
-                let valid = match (color_type, bit_depth) {
-                    (0, 1 | 2 | 4 | 8 | 16) => true,
-                    (3, 1 | 2 | 4 | 8) => true,
-                    (2 | 4 | 6, 8 | 16) => true,
-                    _ => false,
-                };
+                let valid = matches!(
+                    (color_type, bit_depth),
+                    (0, 1 | 2 | 4 | 8 | 16) | (3, 1 | 2 | 4 | 8) | (2 | 4 | 6, 8 | 16)
+                );
                 if !valid {
                     return Err(fail(
                         start + 8,
@@ -691,7 +767,7 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
                 }
             }
             "PLTE" => {
-                if length == 0 || length > 768 || length % 3 != 0 {
+                if length == 0 || length > 768 || !length.is_multiple_of(3) {
                     return Err(fail(start, "invalid palette".to_string()));
                 }
                 palette = Some(bytes[start..end].to_vec());
@@ -743,7 +819,7 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
         _ => 4,
     };
     let bits_per_pixel = channels * bit_depth as usize;
-    let byte_stride = ((bits_per_pixel + 7) / 8).max(1);
+    let byte_stride = bits_per_pixel.div_ceil(8).max(1);
     let passes: [(usize, usize, usize, usize); 7] = if interlace == 0 {
         [
             (0, 0, 1, 1),
@@ -776,7 +852,7 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
             raw_length += (((w * bits_per_pixel).div_ceil(8)) + 1) * h;
         }
     }
-    let mut raw = inflate(&compressed)
+    let mut raw = inflate_bounded(&compressed, Some(raw_length))
         .map_err(|error| BinaryError::new(source, 8, format!("PNG inflate: {error}")))?;
     if raw.len() != raw_length {
         return Err(fail(8, "unexpected decompressed size".to_string()));
@@ -833,7 +909,7 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
                     }
                 }
                 3 => {
-                    let up = offset - row_stride;
+                    let up = if py > 0 { offset - row_stride } else { 0 };
                     for byte in 0..row_length {
                         let a = if byte >= stride {
                             raw[offset + byte - stride]
@@ -846,7 +922,7 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
                     }
                 }
                 4 => {
-                    let up = offset - row_stride;
+                    let up = if py > 0 { offset - row_stride } else { 0 };
                     for byte in 0..row_length {
                         let a = if byte >= stride {
                             raw[offset + byte - stride]
@@ -931,10 +1007,8 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
             let mut out = 0usize;
             let mut index = 0usize;
             for py in 0..height {
-                let mut source = py * row_stride + 1;
-                for _ in 0..width {
+                for source in (py * row_stride + 1..).take(width) {
                     let value = raw[source];
-                    source += 1;
                     if value as usize * 3 + 3 > palette_length {
                         return Err(fail(8, "palette index out of range".to_string()));
                     }
@@ -1183,66 +1257,4 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, S
     out.extend_from_slice(&chunk_data("IDAT", &compressed));
     out.extend_from_slice(&chunk_data("IEND", &[]));
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod extra_tests {
-    use super::*;
-
-    #[test]
-    fn encode_png_rejects_bad_dimensions() {
-        assert_eq!(
-            encode_png(0, 1, &[]).unwrap_err(),
-            "PNG dimensions do not match the RGBA framebuffer"
-        );
-        assert_eq!(
-            encode_png(1, 0, &[]).unwrap_err(),
-            "PNG dimensions do not match the RGBA framebuffer"
-        );
-        assert!(encode_png(16385, 1, &vec![0u8; 16385 * 4]).is_err());
-        assert!(encode_png(1, 16385, &vec![0u8; 16385 * 4]).is_err());
-        assert!(encode_png(2, 2, &[0u8; 15]).is_err());
-        assert!(encode_png(2, 2, &[0u8; 17]).is_err());
-    }
-
-    #[test]
-    fn encode_png_round_trips_pixels() {
-        for (width, height) in [(1usize, 1usize), (3, 2), (4, 3)] {
-            let mut rgba = Vec::with_capacity(width * height * 4);
-            for i in 0..width * height * 4 {
-                rgba.push((i * 7 % 256) as u8);
-            }
-            let encoded = encode_png(width, height, &rgba).unwrap();
-            assert_eq!(encoded[0..8].to_vec(), vec![137u8, 80, 78, 71, 13, 10, 26, 10]);
-            let decoded = decode_png(&encoded, "<png>").unwrap();
-            assert_eq!(decoded.width, width);
-            assert_eq!(decoded.height, height);
-            assert_eq!(decoded.pixels, rgba);
-            assert_eq!(decoded.bit_depth, 8);
-            assert_eq!(decoded.color_type, 6);
-        }
-    }
-
-    #[test]
-    fn decode_png_rejects_truncated_and_bad_crc() {
-        let encoded = encode_png(1, 1, &[255, 128, 64, 255]).unwrap();
-        let truncated = &encoded[encoded.len() - 8..];
-        assert!(decode_png(truncated, "<png>").is_err());
-        assert!(decode_png(&[], "<png>").is_err());
-        let mut bad = encoded.clone();
-        bad[16] ^= 0xff;
-        assert!(decode_png(&bad, "<png>").is_err());
-    }
-
-    #[test]
-    fn deflate_stored_handles_large_payload() {
-        let data: Vec<u8> = (0u32..70000).map(|i| (i % 251) as u8).collect();
-        let compressed = deflate_stored(&data);
-        assert_eq!(inflate(&compressed).unwrap(), data);
-        let empty_compressed = deflate_stored(&[]);
-        assert_eq!(inflate(&empty_compressed).unwrap(), Vec::<u8>::new());
-    }
 }

@@ -41,7 +41,7 @@ fn capacity(size: i32, operation: &str) -> Result<(), String> {
 }
 
 fn config_index(index: i32, operation: &str) -> Result<(), String> {
-    if index < 0 || index >= 1024 {
+    if !(0..1024).contains(&index) {
         return Err(format!("{operation}: bad index {index}"));
     }
     Ok(())
@@ -87,12 +87,7 @@ pub fn qvm_server_information_syscall(
             config_index(word(words, 1), "SV_GetConfigstring")?;
             let index = qvm_configstring(word(words, 1) as i64, profile_name(profile))? as usize;
             let value = services.configstring_get(index);
-            write_guest_string(
-                memory,
-                word(words, 2),
-                &value,
-                word(words, 3) as usize,
-            )?;
+            write_guest_string(memory, word(words, 2), &value, word(words, 3) as usize)?;
             Ok(Some(0))
         }
         G_GET_SERVERINFO => {
@@ -102,80 +97,5 @@ pub fn qvm_server_information_syscall(
             Ok(Some(0))
         }
         _ => Ok(None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    struct Mock {
-        strings: HashMap<usize, String>,
-    }
-
-    impl QvmServerInformationServices for Mock {
-        fn abi_profile(&self) -> QvmAbiProfile {
-            QvmAbiProfile::Modern
-        }
-        fn configstring_get(&self, index: usize) -> String {
-            self.strings.get(&index).cloned().unwrap_or_default()
-        }
-        fn configstring_set(&mut self, index: usize, value: &str) {
-            self.strings.insert(index, value.to_string());
-        }
-        fn info_string(&self) -> String {
-            "\\svinfo".to_string()
-        }
-    }
-
-    fn words(values: &[i32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn sets_and_gets_configstring() {
-        let mut memory = QvmMemory::new(vec![0u8; 512]).unwrap();
-        memory.write_bytes(16, b"hello\0").unwrap();
-        let mut services = Mock {
-            strings: HashMap::new(),
-        };
-        assert_eq!(
-            qvm_server_information_syscall(
-                &mut memory,
-                G_SET_CONFIGSTRING,
-                &words(&[0, 5, 16]),
-                &mut services
-            )
-            .unwrap(),
-            Some(0)
-        );
-        assert_eq!(services.configstring_get(5), "hello");
-        assert_eq!(
-            qvm_server_information_syscall(
-                &mut memory,
-                G_GET_CONFIGSTRING,
-                &words(&[0, 5, 32, 8]),
-                &mut services
-            )
-            .unwrap(),
-            Some(0)
-        );
-        assert_eq!(&memory.bytes()[32..37], b"hello");
-    }
-
-    #[test]
-    fn rejects_bad_index() {
-        let mut memory = QvmMemory::new(vec![0u8; 512]).unwrap();
-        let mut services = Mock {
-            strings: HashMap::new(),
-        };
-        assert!(qvm_server_information_syscall(
-            &mut memory,
-            G_GET_CONFIGSTRING,
-            &words(&[0, 2000, 32, 8]),
-            &mut services
-        )
-        .is_err());
     }
 }

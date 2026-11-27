@@ -7,8 +7,8 @@
 //! Full branch orchestration (tracing, ladder, currents) stays host-side.
 
 use crate::q2_masks::{
-    CONTENTS_SLIME, CONTENTS_SOLID, CONTENTS_WATER, MASK_WATER, PMF_DUCKED, PMF_JUMP_HELD,
-    PMF_ON_GROUND, PMF_TIME_LAND, PMF_TIME_WATERJUMP, PM_DEAD,
+    CONTENTS_SLIME, CONTENTS_SOLID, CONTENTS_WATER, MASK_WATER, PMF_JUMP_HELD, PMF_TIME_LAND,
+    PM_DEAD,
 };
 
 /// Classic max/duck speeds.
@@ -37,10 +37,7 @@ pub fn wish_direction(wish: [f64; 3]) -> ([f64; 3], f64) {
     if speed == 0.0 {
         (wish, 0.0)
     } else {
-        (
-            [wish[0] / speed, wish[1] / speed, wish[2] / speed],
-            speed,
-        )
+        ([wish[0] / speed, wish[1] / speed, wish[2] / speed], speed)
     }
 }
 
@@ -99,11 +96,7 @@ pub fn water_samples(view_height: f64, mins_z: f64) -> (i32, i32) {
 }
 
 /// Water level from three contents samples (feet/mid/top), 0..=3.
-pub fn water_level(
-    feet_contents: i32,
-    mid_contents: i32,
-    top_contents: i32,
-) -> (i32, i32) {
+pub fn water_level(feet_contents: i32, mid_contents: i32, top_contents: i32) -> (i32, i32) {
     if feet_contents & MASK_WATER == 0 {
         return (0, 0);
     }
@@ -180,14 +173,7 @@ pub fn ground_jump_velocity(velocity_z: f64) -> f64 {
 /// Water-jump exit velocity and timer from `PM_CheckSpecialMovement`.
 /// Returns (velocity, pm_time) when the ledge check passes.
 pub fn waterjump_exit(flat_forward: [f64; 3]) -> ([f64; 3], i32) {
-    (
-        [
-            flat_forward[0] * 50.0,
-            flat_forward[1] * 50.0,
-            350.0,
-        ],
-        255,
-    )
+    ([flat_forward[0] * 50.0, flat_forward[1] * 50.0, 350.0], 255)
 }
 
 /// Whether the water-jump spot check can pass: solid at the shore, open above.
@@ -198,101 +184,4 @@ pub fn waterjump_spot(solid_at_shore: bool, clear_above: bool) -> bool {
 /// `TOUCH` helper: whether contents indicate solid (PM_CheckSpecialMovement).
 pub fn is_solid(contents: i32) -> bool {
     contents & CONTENTS_SOLID != 0
-}
-
-#[cfg(test)]
-mod q2_air_categorize_tests {
-    use super::*;
-    use crate::q2_masks::PM_NORMAL;
-
-    #[test]
-    fn wish_composition() {
-        let wish = wish_velocity([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0, 50.0);
-        assert_eq!(wish, [100.0, 50.0, 0.0]);
-        let (dir, speed) = wish_direction(wish);
-        assert!((speed - 111.80339887498948).abs() < 1e-9);
-        assert!((dir[0] - 100.0 / speed).abs() < 1e-9);
-        assert_eq!(cap_wish_speed(500.0, false), PM_MAXSPEED);
-        assert_eq!(cap_wish_speed(500.0, true), PM_DUCKSPEED);
-        assert_eq!(cap_wish_speed(50.0, false), 50.0);
-        assert_eq!(ladder_vertical(100.0, 800.0, 0.016), 87.2);
-        assert_eq!(ladder_vertical(-100.0, 800.0, 0.016), -87.2);
-        assert_eq!(ladder_vertical(-5.0, 800.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn ground_and_water_sampling() {
-        assert_eq!(landing_time(-300.0, false), Some((LAND_TIME_SOFT, true)));
-        assert_eq!(landing_time(-500.0, false), Some((LAND_TIME_HARD, true)));
-        assert_eq!(landing_time(-100.0, false), None);
-        assert_eq!(landing_time(-500.0, true), None);
-        assert!(ground_accepts(true, 0.9, false));
-        assert!(ground_accepts(true, 0.5, true));
-        assert!(!ground_accepts(true, 0.5, false));
-        assert!(!ground_accepts(false, 0.9, true));
-        assert_eq!(water_samples(56.0, -24.0), (40, 80));
-        assert_eq!(water_level(CONTENTS_WATER, 5, CONTENTS_WATER), (1, CONTENTS_WATER));
-        assert_eq!(water_level(CONTENTS_WATER, CONTENTS_WATER, 5), (2, CONTENTS_WATER));
-        assert_eq!(water_level(CONTENTS_WATER, CONTENTS_WATER, CONTENTS_WATER), (3, CONTENTS_WATER));
-        assert_eq!(water_level(5, CONTENTS_WATER, CONTENTS_WATER), (0, 0));
-    }
-
-    #[test]
-    fn jump_gates() {
-        // Landed recently: blocked even with intent.
-        assert_eq!(
-            jump_gate(PMF_TIME_LAND, 100, PM_NORMAL, 0, 0, 0.0, true),
-            JumpGate::Blocked
-        );
-        // Weak upmove: blocked.
-        assert_eq!(
-            jump_gate(0, 5, PM_NORMAL, 0, 0, 0.0, true),
-            JumpGate::Blocked
-        );
-        // Held: blocked.
-        assert_eq!(
-            jump_gate(PMF_JUMP_HELD, 100, PM_NORMAL, 0, 0, 0.0, true),
-            JumpGate::Blocked
-        );
-        // Dead: blocked.
-        assert_eq!(
-            jump_gate(0, 100, PM_DEAD, 0, 0, 0.0, true),
-            JumpGate::Blocked
-        );
-        // Swimming: contents pick the speed.
-        assert_eq!(
-            jump_gate(0, 100, PM_NORMAL, 2, CONTENTS_WATER, 0.0, false),
-            JumpGate::WaterJump(100.0)
-        );
-        assert_eq!(
-            jump_gate(0, 100, PM_NORMAL, 2, CONTENTS_SLIME, 0.0, false),
-            JumpGate::WaterJump(80.0)
-        );
-        assert_eq!(water_jump_velocity(5, -400.0), None);
-        // Airborne: blocked. Grounded: jump with floor.
-        assert_eq!(
-            jump_gate(0, 100, PM_NORMAL, 0, 0, 0.0, false),
-            JumpGate::Blocked
-        );
-        assert_eq!(
-            jump_gate(0, 100, PM_NORMAL, 0, 0, 0.0, true),
-            JumpGate::GroundJump
-        );
-        assert_eq!(ground_jump_velocity(0.0), 270.0);
-        assert_eq!(ground_jump_velocity(-100.0), 270.0);
-    }
-
-    #[test]
-    fn waterjump() {
-        let (v, t) = waterjump_exit([0.6, 0.8, 0.0]);
-        assert_eq!(v, [30.0, 40.0, 350.0]);
-        assert_eq!(t, 255);
-        assert!(waterjump_spot(true, true));
-        assert!(!waterjump_spot(true, false));
-        assert!(!waterjump_spot(false, true));
-        assert!(is_solid(CONTENTS_SOLID));
-        assert!(!is_solid(0));
-        assert_eq!((PMF_DUCKED, PMF_ON_GROUND, PMF_TIME_WATERJUMP), (1, 4, 8));
-        assert_eq!(FALLING_CLEAR_SPEED, 180.0);
-    }
 }

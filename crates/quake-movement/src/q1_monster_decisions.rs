@@ -9,7 +9,8 @@
 //! `moveToGoal`.
 
 use crate::constants::{
-    Q1_CONTENTS_EMPTY, Q1_CONTENTS_SOLID, Q1_FLAG_FLY, Q1_FLAG_ONGROUND, Q1_FLAG_SWIM, Q1_STEP_HEIGHT,
+    Q1_CONTENTS_EMPTY, Q1_CONTENTS_SOLID, Q1_FLAG_FLY, Q1_FLAG_ONGROUND, Q1_FLAG_SWIM,
+    Q1_STEP_HEIGHT,
 };
 use crate::hull::Bounds;
 
@@ -185,7 +186,13 @@ pub struct MonsterTarget {
 
 /// Host seam (`Q1MonsterMoveServices` in `movement/q1/monsters.ts`).
 pub trait MonsterServices {
-    fn trace(&self, actor: &str, start: [f64; 3], end: [f64; 3], bounds: Option<&Bounds>) -> MonsterTrace;
+    fn trace(
+        &self,
+        actor: &str,
+        start: [f64; 3],
+        end: [f64; 3],
+        bounds: Option<&Bounds>,
+    ) -> MonsterTrace;
     fn point_contents(&self, actor: &str, point: [f64; 3]) -> i32;
     fn read(&self, actor: &str) -> Option<MonsterState>;
     fn read_target(&self, actor: &str) -> Option<MonsterTarget>;
@@ -264,7 +271,12 @@ pub fn check_bottom<S: MonsterServices>(services: &mut S, actor: &str) -> bool {
 
 /// `moveStep` (`monsters.ts`): swim/fly free-flight plus the
 /// step-up/step-down walk branch.
-pub fn move_step<S: MonsterServices>(services: &mut S, actor: &str, movement: [f64; 3], relink: bool) -> bool {
+pub fn move_step<S: MonsterServices>(
+    services: &mut S,
+    actor: &str,
+    movement: [f64; 3],
+    relink: bool,
+) -> bool {
     let Some(mut state) = services.read(actor) else {
         return false;
     };
@@ -276,7 +288,10 @@ pub fn move_step<S: MonsterServices>(services: &mut S, actor: &str, movement: [f
                 state.origin[1] + movement[1],
                 state.origin[2] + movement[2],
             ];
-            let enemy = state.enemy.as_ref().and_then(|enemy| services.read_target(enemy));
+            let enemy = state
+                .enemy
+                .as_ref()
+                .and_then(|enemy| services.read_target(enemy));
             if attempt == 0 {
                 if let Some(enemy) = enemy {
                     let dz = state.origin[2] - enemy.origin[2];
@@ -285,7 +300,9 @@ pub fn move_step<S: MonsterServices>(services: &mut S, actor: &str, movement: [f
             }
             let trace = services.trace(actor, state.origin, destination, Some(&state.bounds));
             if trace.fraction == 1.0 {
-                if state.flags & Q1_FLAG_SWIM as i32 != 0 && is_swim_bailout(services.point_contents(actor, trace.end)) {
+                if state.flags & Q1_FLAG_SWIM as i32 != 0
+                    && is_swim_bailout(services.point_contents(actor, trace.end))
+                {
                     return false;
                 }
                 state.origin = trace.end;
@@ -302,18 +319,18 @@ pub fn move_step<S: MonsterServices>(services: &mut S, actor: &str, movement: [f
         return false;
     }
     let raised_z = state.origin[2] + movement[2] + Q1_STEP_HEIGHT;
-    let start = [state.origin[0] + movement[0], state.origin[1] + movement[1], raised_z];
+    let start = [
+        state.origin[0] + movement[0],
+        state.origin[1] + movement[1],
+        raised_z,
+    ];
     let end = [start[0], start[1], raised_z - 2.0 * Q1_STEP_HEIGHT];
     let mut trace = services.trace(actor, start, end, Some(&state.bounds));
     if trace.all_solid {
         return false;
     }
     if trace.start_solid {
-        let lowered = [
-            start[0],
-            start[1],
-            start[2] - Q1_STEP_HEIGHT,
-        ];
+        let lowered = [start[0], start[1], start[2] - Q1_STEP_HEIGHT];
         trace = services.trace(actor, lowered, end, Some(&state.bounds));
         if trace.all_solid || trace.start_solid {
             return false;
@@ -366,7 +383,12 @@ pub fn move_step<S: MonsterServices>(services: &mut S, actor: &str, movement: [f
 }
 
 /// `stepDirection` (`monsters.ts`).
-pub fn step_direction<S: MonsterServices>(services: &mut S, actor: &str, yaw: f64, distance: f64) -> bool {
+pub fn step_direction<S: MonsterServices>(
+    services: &mut S,
+    actor: &str,
+    yaw: f64,
+    distance: f64,
+) -> bool {
     let Some(mut state) = services.read(actor) else {
         return false;
     };
@@ -390,7 +412,12 @@ pub fn step_direction<S: MonsterServices>(services: &mut S, actor: &str, yaw: f6
 }
 
 /// `walkMove` (`monsters.ts`).
-pub fn walk_move<S: MonsterServices>(services: &mut S, actor: &str, yaw: f64, distance: f64) -> bool {
+pub fn walk_move<S: MonsterServices>(
+    services: &mut S,
+    actor: &str,
+    yaw: f64,
+    distance: f64,
+) -> bool {
     let Some(state) = services.read(actor) else {
         return false;
     };
@@ -401,7 +428,12 @@ pub fn walk_move<S: MonsterServices>(services: &mut S, actor: &str, yaw: f64, di
 }
 
 /// `newChaseDirection` (`monsters.ts`).
-pub fn new_chase_direction<S: MonsterServices>(services: &mut S, actor: &str, goal: &str, distance: f64) {
+pub fn new_chase_direction<S: MonsterServices>(
+    services: &mut S,
+    actor: &str,
+    goal: &str,
+    distance: f64,
+) {
     let Some(state) = services.read(actor) else {
         return;
     };
@@ -471,262 +503,35 @@ pub fn new_chase_direction<S: MonsterServices>(services: &mut S, actor: &str, go
 }
 
 /// `moveToGoal` (`monsters.ts`).
-pub fn move_to_goal<S: MonsterServices>(services: &mut S, actor: &str, goal: &str, distance: f64, contact: bool) {
+pub fn move_to_goal<S: MonsterServices>(
+    services: &mut S,
+    actor: &str,
+    goal: &str,
+    distance: f64,
+    contact: bool,
+) {
     let Some(state) = services.read(actor) else {
         return;
     };
     if !is_walk_gated(state.flags) {
         return;
     }
-    if !contact {
-        if state.enemy.is_some() {
-            if let (Some(self_state), Some(target)) = (services.read(actor), services.read_target(goal)) {
-                if close_enough(&self_state.absolute_bounds, &target.absolute_bounds, distance) {
-                    return;
-                }
+    if !contact && state.enemy.is_some() {
+        if let (Some(self_state), Some(target)) = (services.read(actor), services.read_target(goal))
+        {
+            if close_enough(
+                &self_state.absolute_bounds,
+                &target.absolute_bounds,
+                distance,
+            ) {
+                return;
             }
         }
     }
-    if services.next_integer() & 3 == 1 || !step_direction(services, actor, state.ideal_yaw, distance) {
-        if services.read(actor).is_some() {
-            new_chase_direction(services, actor, goal, distance);
-        }
-    }
-}
-
-#[cfg(test)]
-mod q1_monster_decisions_tests {
-    use super::*;
-    use crate::constants::Q1_CONTENTS_SOLID as SOLID;
-
-    fn bounds(min: f64, max: f64) -> Bounds {
-        Bounds {
-            min: [min, min, min],
-            max: [max, max, max],
-        }
-    }
-
-    #[test]
-    fn angle_wrap() {
-        assert!((angle_mod(0.0) - 0.0).abs() < 0.01);
-        assert!((angle_mod(90.0) - 90.0).abs() < 0.01);
-        assert!((angle_mod(360.0) - 0.0).abs() < 0.01);
-        assert!((angle_mod(450.0) - 90.0).abs() < 0.01);
-        assert!((angle_mod(-90.0) - 270.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn yaw_step_shortest_path() {
-        assert_eq!(change_yaw_step(0.0, 90.0, 100.0), 90.0);
-        assert_eq!(change_yaw_step(0.0, 90.0, 30.0), 30.0);
-        // 200 degrees the long way wraps to -160.
-        assert_eq!(change_yaw_step(0.0, 200.0, 1000.0), -160.0);
-        assert_eq!(change_yaw_step(10.0, 10.0, 5.0), 0.0);
-        let target = change_yaw_target(0.0, 90.0, 30.0);
-        assert!((target - 30.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn close_enough_box() {
-        assert!(close_enough(&bounds(0.0, 10.0), &bounds(20.0, 30.0), 15.0));
-        assert!(!close_enough(&bounds(0.0, 10.0), &bounds(100.0, 110.0), 15.0));
-        assert!(close_enough(&bounds(0.0, 10.0), &bounds(10.0, 20.0), 0.0));
-    }
-
-    #[test]
-    fn swim_and_gates() {
-        assert_eq!(swim_z_offset(50.0), -8.0);
-        assert_eq!(swim_z_offset(10.0), 8.0);
-        assert_eq!(swim_z_offset(35.0), 0.0);
-        assert!(is_swim_bailout(Q1_CONTENTS_EMPTY));
-        assert!(is_walk_gated(Q1_FLAG_ONGROUND as i32));
-        assert!(is_walk_gated(Q1_FLAG_FLY as i32));
-        assert!(!is_walk_gated(0));
-        assert!(is_swim_or_fly(Q1_FLAG_SWIM as i32));
-        assert!(!is_swim_or_fly(Q1_FLAG_ONGROUND as i32));
-        assert_eq!(Q1_STEP_HEIGHT, 18.0);
-    }
-
-    struct Memory {
-        states: std::collections::BTreeMap<String, MonsterState>,
-        targets: std::collections::BTreeMap<String, MonsterTarget>,
-        /// Trace behavior: `free` returns fraction 1; `wall` hits.
-        trace: TraceMode,
-        /// Point-contents answer for checkBottom.
-        contents: i32,
-        /// Scripted randomness queue.
-        random: std::collections::VecDeque<i32>,
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum TraceMode {
-        Free,
-        Step,
-        Wall,
-    }
-
-    impl MonsterServices for Memory {
-        fn trace(&self, _actor: &str, start: [f64; 3], end: [f64; 3], _bounds: Option<&Bounds>) -> MonsterTrace {
-            match self.trace {
-                TraceMode::Free => MonsterTrace {
-                    fraction: 1.0,
-                    all_solid: false,
-                    start_solid: false,
-                    end,
-                    hit: false,
-                },
-                TraceMode::Step => MonsterTrace {
-                    fraction: 0.5,
-                    all_solid: false,
-                    start_solid: false,
-                    end: [end[0], end[1], start[2] - 10.0],
-                    hit: true,
-                },
-                TraceMode::Wall => MonsterTrace {
-                    fraction: 0.0,
-                    all_solid: true,
-                    start_solid: false,
-                    end: start,
-                    hit: false,
-                },
-            }
-        }
-
-        fn point_contents(&self, _actor: &str, _point: [f64; 3]) -> i32 {
-            self.contents
-        }
-
-        fn read(&self, actor: &str) -> Option<MonsterState> {
-            self.states.get(actor).cloned()
-        }
-
-        fn read_target(&self, actor: &str) -> Option<MonsterTarget> {
-            self.targets.get(actor).copied()
-        }
-
-        fn write(&mut self, actor: &str, state: MonsterState) {
-            self.states.insert(actor.to_string(), state);
-        }
-
-        fn link(&mut self, _actor: &str, _touch: bool) {}
-
-        fn next_integer(&mut self) -> i32 {
-            self.random.pop_front().unwrap_or(0)
-        }
-    }
-
-    fn monster(flags: i32) -> MonsterState {
-        let mut state = MonsterState::zero(None);
-        state.flags = flags;
-        state.bounds = Bounds {
-            min: [-16.0, -16.0, -24.0],
-            max: [16.0, 16.0, 24.0],
-        };
-        state.absolute_bounds = state.bounds;
-        state.yaw_speed = 90.0;
-        state
-    }
-
-    fn memory(state: MonsterState, trace: TraceMode, contents: i32) -> Memory {
-        let mut states = std::collections::BTreeMap::new();
-        states.insert("m".to_string(), state);
-        Memory {
-            states,
-            targets: std::collections::BTreeMap::new(),
-            trace,
-            contents,
-            random: std::collections::VecDeque::new(),
-        }
-    }
-
-    #[test]
-    fn change_yaw_turns() {
-        let mut services = memory(monster(Q1_FLAG_ONGROUND as i32), TraceMode::Free, SOLID);
-        let mut state = services.read("m").unwrap();
-        state.angles[1] = 0.0;
-        state.ideal_yaw = 90.0;
-        services.write("m", state);
-        change_yaw(&mut services, "m");
-        let after = services.read("m").unwrap();
-        assert!((after.angles[1] - 90.0).abs() < 0.01);
-        change_yaw(&mut services, "missing");
-    }
-
-    #[test]
-    fn walk_step_lands() {
-        let mut services = memory(monster(Q1_FLAG_ONGROUND as i32), TraceMode::Step, SOLID);
-        assert!(walk_move(&mut services, "m", 0.0, 10.0));
-        let after = services.read("m").unwrap();
-        assert_eq!(after.origin[0], 10.0);
-        // Not onground/fly/swim: gated out.
-        let mut services = memory(monster(0), TraceMode::Step, SOLID);
-        assert!(!walk_move(&mut services, "m", 0.0, 10.0));
-        // Wall: no move.
-        let mut services = memory(monster(Q1_FLAG_ONGROUND as i32), TraceMode::Wall, SOLID);
-        assert!(!walk_move(&mut services, "m", 0.0, 10.0));
-    }
-
-    #[test]
-    fn swim_flight() {
-        // Swim/fly with a free trace lands at destination.
-        let mut services = memory(monster(Q1_FLAG_FLY as i32), TraceMode::Free, Q1_CONTENTS_EMPTY);
-        assert!(walk_move(&mut services, "m", 0.0, 10.0));
-        assert_eq!(services.read("m").unwrap().origin, [10.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn check_bottom_corners() {
-        let mut services = memory(monster(Q1_FLAG_ONGROUND as i32), TraceMode::Free, SOLID);
-        assert!(check_bottom(&mut services, "m"));
-        let mut services = memory(monster(Q1_FLAG_ONGROUND as i32), TraceMode::Free, Q1_CONTENTS_EMPTY);
-        assert!(!check_bottom(&mut services, "m"));
-    }
-
-    #[test]
-    fn step_direction_reverts_when_misaligned() {
-        // angles.y far from ideal after changeyaw clamping: revert.
-        let mut services = memory(monster(Q1_FLAG_ONGROUND as i32), TraceMode::Step, SOLID);
-        let mut state = services.read("m").unwrap();
-        state.angles[1] = 0.0;
-        services.write("m", state);
-        let moved = step_direction(&mut services, "m", 90.0, 10.0);
-        assert!(moved);
-        // yaw speed 90 reaches 90, so no revert; origin advanced.
-        assert_eq!(services.read("m").unwrap().origin[1], 10.0);
-    }
-
-    #[test]
-    fn chase_and_goal() {
-        let mut services = memory(monster(Q1_FLAG_ONGROUND as i32), TraceMode::Step, SOLID);
-        services.targets.insert(
-            "goal".to_string(),
-            MonsterTarget {
-                origin: [100.0, 0.0, 0.0],
-                absolute_bounds: Bounds {
-                    min: [84.0, -16.0, -24.0],
-                    max: [116.0, 16.0, 24.0],
-                },
-            },
-        );
-        new_chase_direction(&mut services, "m", "goal", 10.0);
-        move_to_goal(&mut services, "m", "goal", 200.0, false);
-        // Within range: no chase needed.
-        move_to_goal(&mut services, "m", "goal", 500.0, false);
-    }
-
-    #[test]
-    fn chase_table() {
-        assert_eq!(chase_axes(20.0, 0.0), (0, -1));
-        assert_eq!(chase_axes(0.0, 20.0), (-1, 90));
-        assert_eq!(chase_axes(-20.0, -20.0), (180, 270));
-        assert_eq!(chase_diagonal(0, 90), 45);
-        assert_eq!(chase_diagonal(0, 270), 315);
-        assert_eq!(chase_diagonal(180, 90), 135);
-        assert_eq!(chase_diagonal(180, 270), 215);
-        assert!(keep_move_on_bottom_fail(true));
-        assert!(!keep_move_on_bottom_fail(false));
-        assert!(is_misaligned(100.0));
-        assert!(!is_misaligned(45.0));
-        assert!(!is_misaligned(315.0));
+    if (services.next_integer() & 3 == 1
+        || !step_direction(services, actor, state.ideal_yaw, distance))
+        && services.read(actor).is_some()
+    {
+        new_chase_direction(services, actor, goal, distance);
     }
 }

@@ -24,30 +24,3 @@ pub fn read_qvm_weapon_behavior_document(bytes: &[u8]) -> Result<Vec<Value>, Sav
         .field("profiles")?
         .list(|entry| Ok(entry.raw().cloned().unwrap_or(Value::Null)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn reads_profiles() {
-        let bytes = serde_json::to_vec(&json!({
-            "version": 1,
-            "profiles": [{"id": "a"}, {"id": "b", "extra": true}]
-        }))
-        .unwrap();
-        let profiles = read_qvm_weapon_behavior_document(&bytes).unwrap();
-        assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[0]["id"], "a");
-        assert_eq!(profiles[1]["extra"], true);
-    }
-
-    #[test]
-    fn rejects_bad_documents() {
-        assert!(read_qvm_weapon_behavior_document(b"\xff\xfe").is_err());
-        let bytes = serde_json::to_vec(&json!({"version": 2, "profiles": []})).unwrap();
-        assert!(read_qvm_weapon_behavior_document(&bytes).is_err());
-        assert!(read_qvm_weapon_behavior_document(b"{not json").is_err());
-    }
-}

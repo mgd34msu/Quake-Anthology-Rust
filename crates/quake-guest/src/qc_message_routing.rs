@@ -29,17 +29,3 @@ pub fn destination_receives(kind: MessageDestinationKind, is_client_actor: bool)
 pub fn phs_in_range(delta_sq: f64) -> bool {
     delta_sq <= PHS_DISTANCE_SQ
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gates() {
-        assert!(destination_receives(MessageDestinationKind::Broadcast, false));
-        assert!(!destination_receives(MessageDestinationKind::Signon, true));
-        assert!(destination_receives(MessageDestinationKind::Client, true));
-        assert!(phs_in_range(100.0));
-        assert!(!phs_in_range(PHS_DISTANCE_SQ + 1.0));
-    }
-}

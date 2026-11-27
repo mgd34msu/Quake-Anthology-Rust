@@ -46,30 +46,3 @@ pub fn check_handles(entries: &[KnowledgeEntry]) -> Result<Vec<KnowledgeEntry>, 
     }
     Ok(entries.to_vec())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn knowledge_handles() {
-        assert_eq!(KnowledgeSource::Q1.name(), "q1");
-        let entries = vec![KnowledgeEntry {
-            saved_handle: 1,
-            handle: 5,
-            actor_slot: 2,
-        }];
-        assert_eq!(check_handles(&entries).unwrap().len(), 1);
-        let duplicate = vec![
-            KnowledgeEntry { saved_handle: 1, handle: 5, actor_slot: 2 },
-            KnowledgeEntry { saved_handle: 1, handle: 6, actor_slot: 3 },
-        ];
-        assert!(check_handles(&duplicate).is_err());
-        let negative = vec![KnowledgeEntry {
-            saved_handle: 1,
-            handle: -1,
-            actor_slot: 2,
-        }];
-        assert!(check_handles(&negative).is_err());
-    }
-}

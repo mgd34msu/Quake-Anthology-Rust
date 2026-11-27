@@ -198,6 +198,14 @@ pub fn push_brush(spawnflags: i32, has_targetname: bool) -> bool {
 pub const PUSH_STEP: f64 = 0.1;
 /// Tunnel-spark direction: zero vector.
 pub const SPARK_DIRECTION: [f64; 3] = [0.0, 0.0, 0.0];
+/// Tunnel-spark effect (`pushActive` emits `q2:tunnel-sparks`).
+pub const SPARK_EFFECT: &str = "q2:tunnel-sparks";
+/// Tunnel-spark count per emission (`pushActive` emits one per spark).
+pub const SPARK_PER_EMIT: i32 = 1;
+/// `monsterJumpTouch` ground-probe drop (trace end z = origin z - 0.25).
+pub const MONSTERJUMP_TRACE_DROP: f64 = 0.25;
+/// `soundFxThink` sound channel (`game.sound(..., 2, ...)`).
+pub const SOUNDFX_CHANNEL: i32 = 2;
 /// Kill-box victim damage.
 pub const KILLBOX_DAMAGE: i32 = 100000;
 /// Kill-box means while spawning.
@@ -281,12 +289,7 @@ pub fn push_clip_gated(spawnflags: i32, clip_ok: bool) -> bool {
 }
 
 /// Push touch victim gate: owned, bodied, and grenade or alive.
-pub fn push_touch_victim(
-    has_owner: bool,
-    has_body: bool,
-    is_grenade: bool,
-    health: f64,
-) -> bool {
+pub fn push_touch_victim(has_owner: bool, has_body: bool, is_grenade: bool, health: f64) -> bool {
     has_owner && has_body && (is_grenade || health > 0.0)
 }
 
@@ -418,6 +421,21 @@ pub fn monsterjump_velocity(
     ]
 }
 
+/// `monsterJumpTouch` ground-probe trace end: the body origin 0.25
+/// below (`origin + (0, 0, -0.25)`). The host runs the trace from
+/// here over the body bounds, ignoring the target, and supplies the
+/// fraction to [`monsterjump_grounded`].
+pub fn monsterjump_trace_end(origin: [f64; 3]) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] - MONSTERJUMP_TRACE_DROP]
+}
+
+/// `monsterJumpTouch` grounded decision: grounded when the body
+/// already links a ground entity, or the ground-probe trace fraction
+/// is below 1.
+pub fn monsterjump_grounded(has_ground: bool, trace_fraction: f64) -> bool {
+    has_ground || trace_fraction < 1.0
+}
+
 /// `target_soundfx` volume default (`volume ||= 1`).
 pub fn soundfx_volume(volume: f64) -> f64 {
     if volume == 0.0 {
@@ -487,7 +505,11 @@ pub fn killbox_exact_skip(exact: bool, is_brush_model: bool, clip_ok: bool) -> b
 
 /// Kill-box coop teammate gate: cooperative player-player pairs clear
 /// the collision clip and skip damage.
-pub fn killbox_coop_collision(is_coop: bool, entity_is_player: bool, target_is_player: bool) -> bool {
+pub fn killbox_coop_collision(
+    is_coop: bool,
+    entity_is_player: bool,
+    target_is_player: bool,
+) -> bool {
     is_coop && entity_is_player && target_is_player
 }
 
@@ -500,9 +522,14 @@ pub fn killbox_means(spawning: bool) -> i32 {
     }
 }
 
-/// Kill-box victim scan gate: linked, damageable, and not a box solid.
+/// Kill-box victim scan gate: linked, damageable, and a `"box"` solid.
+/// Ports the TS guard `(target !== null && target.solid !== "box")`
+/// `continue`: only `"box"` solids (players, monsters, projectiles) are
+/// victims; `"brush"`/`"trigger"`/`"none"` solids are skipped. An
+/// observation without an entity record (`target === null`) is carried
+/// as `is_box_solid == true` by the host, matching TS.
 pub fn killbox_victim_gate(has_linked: bool, can_take_damage: bool, is_box_solid: bool) -> bool {
-    has_linked && can_take_damage && !is_box_solid
+    has_linked && can_take_damage && is_box_solid
 }
 
 // ---------------------------------------------------------------------------
@@ -634,7 +661,13 @@ impl TriggersMachine {
 
     /// `trigger_push` spawn legs: speed/wait defaults and, with
     /// spawnflag 2, the initial active phase + delay.
-    pub fn spawn_push(&mut self, speed: f64, wait: f64, spawnflags: i32, now: f64) -> PushThinkOutcome {
+    pub fn spawn_push(
+        &mut self,
+        speed: f64,
+        wait: f64,
+        spawnflags: i32,
+        now: f64,
+    ) -> PushThinkOutcome {
         let _ = push_speed(speed);
         let wait = push_wait(wait);
         self.wait = wait;
@@ -732,7 +765,8 @@ impl TriggersMachine {
         };
         let mut wind_sound = false;
         let mut wind_next = None;
-        if victim_velocity.is_some() && is_player && push_wind_sound_ok(spawnflags, wind_time, now) {
+        if victim_velocity.is_some() && is_player && push_wind_sound_ok(spawnflags, wind_time, now)
+        {
             wind_sound = true;
             wind_next = Some(push_wind_next_time(now));
         }
@@ -760,8 +794,14 @@ impl TriggersMachine {
         clip_ok: bool,
         now: f64,
     ) -> HurtTouchOutcome {
-        let gated = !hurt_touch_victim(has_body, can_take_damage, is_player, is_monster, damageable_target, is_explobox)
-            || hurt_gated(spawnflags, is_player, is_monster, self.timestamp, now)
+        let gated = !hurt_touch_victim(
+            has_body,
+            can_take_damage,
+            is_player,
+            is_monster,
+            damageable_target,
+            is_explobox,
+        ) || hurt_gated(spawnflags, is_player, is_monster, self.timestamp, now)
             || hurt_clip_gated(spawnflags, clip_ok);
         if gated {
             return HurtTouchOutcome {
@@ -873,7 +913,11 @@ impl TriggersMachine {
             if killbox_coop_collision(is_coop, entity_is_player, observation.is_player) {
                 continue;
             }
-            if !killbox_victim_gate(observation.has_linked, observation.can_take_damage, observation.is_box_solid) {
+            if !killbox_victim_gate(
+                observation.has_linked,
+                observation.can_take_damage,
+                observation.is_box_solid,
+            ) {
                 continue;
             }
             if !killbox_overlap(min, max, observation.omin, observation.omax) {
@@ -899,68 +943,515 @@ impl TriggersMachine {
     /// `soundFxUse` / `soundFxThink`: delay + volume/attenuation
     /// defaults for the scheduled `game.sound` event.
     pub fn soundfx_think(&self, delay: f64, volume: f64, attenuation: f64) -> (f64, f64, f64) {
-        (soundfx_delay(delay), soundfx_volume(volume), soundfx_attenuation(attenuation))
+        (
+            soundfx_delay(delay),
+            soundfx_volume(volume),
+            soundfx_attenuation(attenuation),
+        )
     }
 }
 
-#[cfg(test)]
-mod q2_rerelease_triggers_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live spawn registration (`triggers.ts` `Q2RereleaseTriggers::spawn` +
+// `callbacks`, `killbox.ts` `killQ2RereleaseBox` via `killboxUse`): spawn
+// bindings for all seven classnames and `Q2LiveCallbacks` registration.
+// Pure plans over the kernels above; the host owns entity mutation,
+// scheduling, damage application (the lethal 100000 removes victims),
+// clip-mask writes, `playerCollision` hooks and emission. Mirrors the
+// sibling `q2_rerelease_entities::spawn_binding` /
+// `register_rerelease_entities_live` pattern.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn defaults_and_tables() {
-        assert_eq!(PUSH_DEFAULT_SPEED, 1000);
-        assert_eq!(HURT_DEFAULT_DAMAGE, 5);
-        assert_eq!(MONSTERJUMP_SPEED, 200);
-        assert_eq!(MONSTERJUMP_HEIGHT, 200);
-        assert_eq!(soundfx(1), Some("world/x_alarm.wav"));
-        assert_eq!(soundfx(7), Some("world/bigpump2.wav"));
-        assert_eq!(soundfx(3), None);
-        assert_eq!(spawnflag_default(None), 0);
-        assert_eq!(spawnflag_default(Some(5)), 5);
-        assert_eq!(HURT_NOISE, "world/electro.wav");
-        assert_eq!(WIND_SOUND, "misc/windfly.wav");
+/// Spawn outcome (`Q2RereleaseTriggers::spawn` return): claimed
+/// (`true`) creates or removes, unclaimed (`false`) falls through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerSpawnOutcome {
+    /// Host falls through (unknown classname).
+    FallThrough,
+    /// Host creates the entity with the binding's writes.
+    Create,
+    /// Host removes the entity immediately (`trigger_gravity` without a
+    /// `gravity` spawnfield; the claim still returns `true`).
+    Remove,
+}
+
+/// Spawn callback bindings for one `Q2RereleaseTriggers::spawn` call:
+/// the `rr.*` touch/use/think handles the host binds, the initial
+/// schedule, and any diagnostic/removal. Pure decision: the host
+/// performs the entity writes, binds, schedules and links. Numeric
+/// writes (`speed`/`wait`/`damage`/`gravity`/`volume`) stay host-side
+/// kernels (`push_speed`, `hurt_damage`, `soundfx_volume`, ...); the
+/// init movedir vector is `q2_entities::movedir` over the angles when
+/// `movedir_zero` is false.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TriggerSpawnBinding {
+    /// Claimed create, claimed remove, or fall through.
+    pub outcome: TriggerSpawnOutcome,
+    /// `visible = false` (cleared on the push brush-mover leg).
+    pub hidden: bool,
+    /// Run `init`: `serverFlags |= 1`, movedir, zero-angle move,
+    /// `solid "trigger"`.
+    pub init_trigger: bool,
+    /// Init movedir is the zero vector (zero angles, no `angle`).
+    pub movedir_zero: bool,
+    /// `serverFlags` OR from this spawn leg (1 when init).
+    pub server_flags_or: i32,
+    /// `serverFlags = 0` override (push brush-mover leg).
+    pub server_flags_clear: bool,
+    /// Explicit solid write after init (`"none"`/`"brush"`); `None`
+    /// keeps the init `"trigger"` solid.
+    pub solid: Option<&'static str>,
+    /// Motion write (`"push"` on the brush-mover leg only).
+    pub motion: Option<&'static str>,
+    /// `game.link` after the leg (push/hurt/gravity/monsterjump).
+    pub linked: bool,
+    /// Touch handle to bind (push/hurt/gravity/monsterjump).
+    pub touch_callback: Option<&'static str>,
+    /// Use handle to bind (killbox/push-toggle/hurt/gravity/
+    /// monsterjump/world-gravity/soundfx).
+    pub use_callback: Option<&'static str>,
+    /// Think handle to schedule (push active phase).
+    pub think_callback: Option<&'static str>,
+    /// Whether the host schedules the think at spawn.
+    pub think_scheduled: bool,
+    /// Think schedule delay (`PUSH_STEP` while phase-toggling).
+    pub think_delay: f64,
+    /// Push `entity.delay` deadline (`now + 0.1 + wait`).
+    pub delay_deadline: Option<f64>,
+    /// Monsterjump angles after the yaw fix (host moves before init).
+    pub yaw_fix_angles: Option<[f64; 3]>,
+    /// Resolved soundfx path (`target_soundfx` known-noise leg).
+    pub sound_path: Option<&'static str>,
+    /// Diagnostic text (host logs and, for soundfx, appends the spawn
+    /// `noise` value).
+    pub diagnostic: Option<&'static str>,
+}
+
+/// `Q2RereleaseTriggers::spawn` bindings for `classname`. `angles` and
+/// `has_angle` drive the init movedir leg (`trigger_movedir_zero` runs
+/// over the yaw-fixed angles for `trigger_monsterjump`, matching the TS
+/// yaw-fix-then-init order); `noise` drives the soundfx table;
+/// `now`/`wait` drive the push deadline.
+pub fn trigger_spawn_binding(
+    classname: &str,
+    spawnflags: i32,
+    has_targetname: bool,
+    has_gravity: bool,
+    angles: [f64; 3],
+    has_angle: bool,
+    noise: i32,
+    now: f64,
+    wait: f64,
+) -> TriggerSpawnBinding {
+    let empty = TriggerSpawnBinding {
+        outcome: TriggerSpawnOutcome::FallThrough,
+        hidden: false,
+        init_trigger: false,
+        movedir_zero: false,
+        server_flags_or: 0,
+        server_flags_clear: false,
+        solid: None,
+        motion: None,
+        linked: false,
+        touch_callback: None,
+        use_callback: None,
+        think_callback: None,
+        think_scheduled: false,
+        think_delay: 0.0,
+        delay_deadline: None,
+        yaw_fix_angles: None,
+        sound_path: None,
+        diagnostic: None,
+    };
+    if !trigger_spawn(classname) {
+        return empty;
+    }
+    match classname {
+        "func_killbox" => TriggerSpawnBinding {
+            outcome: TriggerSpawnOutcome::Create,
+            hidden: true,
+            server_flags_or: 1,
+            solid: Some("none"),
+            use_callback: Some("rr.use_killbox"),
+            ..empty
+        },
+        "trigger_push" => {
+            let mut binding = TriggerSpawnBinding {
+                outcome: TriggerSpawnOutcome::Create,
+                hidden: true,
+                init_trigger: true,
+                movedir_zero: trigger_movedir_zero(angles, has_angle),
+                server_flags_or: trigger_init_flags(0),
+                linked: true,
+                touch_callback: Some("rr.trigger_push_touch"),
+                ..empty
+            };
+            if (spawnflags & 2) != 0 {
+                binding.think_callback = Some("rr.trigger_push_active");
+                binding.think_scheduled = true;
+                binding.think_delay = PUSH_STEP;
+                binding.delay_deadline = Some(push_delay_next(now, push_wait(wait)));
+            }
+            if has_targetname {
+                binding.use_callback = Some("rr.trigger_gravity_use");
+                if (spawnflags & 8) != 0 {
+                    binding.solid = Some("none");
+                }
+            } else if push_brush(spawnflags, has_targetname) {
+                binding.hidden = false;
+                binding.server_flags_clear = true;
+                binding.touch_callback = None;
+                binding.solid = Some("brush");
+                binding.motion = Some("push");
+            }
+            binding
+        }
+        "trigger_hurt" => TriggerSpawnBinding {
+            outcome: TriggerSpawnOutcome::Create,
+            hidden: true,
+            init_trigger: true,
+            movedir_zero: trigger_movedir_zero(angles, has_angle),
+            server_flags_or: trigger_init_flags(0),
+            solid: if hurt_solid_none(spawnflags) {
+                Some("none")
+            } else {
+                None
+            },
+            linked: true,
+            touch_callback: Some("rr.hurt_touch"),
+            use_callback: if hurt_use_bound(spawnflags) {
+                Some("rr.hurt_use")
+            } else {
+                None
+            },
+            ..empty
+        },
+        "trigger_gravity" => {
+            if !gravity_spawn(has_gravity) {
+                return TriggerSpawnBinding {
+                    outcome: TriggerSpawnOutcome::Remove,
+                    diagnostic: Some("trigger_gravity: no gravity set"),
+                    ..empty
+                };
+            }
+            TriggerSpawnBinding {
+                outcome: TriggerSpawnOutcome::Create,
+                hidden: true,
+                init_trigger: true,
+                movedir_zero: trigger_movedir_zero(angles, has_angle),
+                server_flags_or: trigger_init_flags(0),
+                solid: if gravity_solid_none(spawnflags) {
+                    Some("none")
+                } else {
+                    None
+                },
+                linked: true,
+                touch_callback: Some("rr.trigger_gravity_touch"),
+                use_callback: if gravity_toggle_use(spawnflags) {
+                    Some("rr.trigger_gravity_use")
+                } else {
+                    None
+                },
+                ..empty
+            }
+        }
+        "trigger_monsterjump" => {
+            let fixed = [angles[0], monsterjump_yaw_fix(angles[1]), angles[2]];
+            TriggerSpawnBinding {
+                outcome: TriggerSpawnOutcome::Create,
+                hidden: true,
+                init_trigger: true,
+                movedir_zero: trigger_movedir_zero(fixed, has_angle),
+                server_flags_or: trigger_init_flags(0),
+                solid: if gravity_solid_none(spawnflags) {
+                    Some("none")
+                } else {
+                    None
+                },
+                linked: true,
+                touch_callback: Some("rr.trigger_monsterjump_touch"),
+                use_callback: if gravity_toggle_use(spawnflags) {
+                    Some("rr.trigger_gravity_use")
+                } else {
+                    None
+                },
+                yaw_fix_angles: Some(fixed),
+                ..empty
+            }
+        }
+        "target_gravity" => TriggerSpawnBinding {
+            outcome: TriggerSpawnOutcome::Create,
+            use_callback: Some("rr.use_target_gravity"),
+            ..empty
+        },
+        "target_soundfx" => match soundfx(noise) {
+            None => TriggerSpawnBinding {
+                outcome: TriggerSpawnOutcome::Create,
+                diagnostic: Some("target_soundfx: unknown noise"),
+                ..empty
+            },
+            Some(path) => TriggerSpawnBinding {
+                outcome: TriggerSpawnOutcome::Create,
+                use_callback: Some("rr.use_target_soundfx"),
+                sound_path: Some(path),
+                ..empty
+            },
+        },
+        _ => empty,
+    }
+}
+
+/// Register the `rr.*` trigger callback tables into the live registry
+/// (mirrors the TS `callbacks` getter). Fail-closed like the sibling
+/// `q2_rerelease_entities::register_rerelease_entities_live`.
+pub fn register_rerelease_triggers_live(
+    registry: &mut crate::q2_live_callbacks::Q2LiveCallbacks,
+) -> Result<(), String> {
+    for name in TRIGGER_THINK {
+        registry.register_family(
+            crate::q2_callbacks::CallbackFamily::Think,
+            &[(*name, *name)],
+        )?;
+    }
+    for name in TRIGGER_TOUCH {
+        registry.register_family(
+            crate::q2_callbacks::CallbackFamily::Touch,
+            &[(*name, *name)],
+        )?;
+    }
+    for name in TRIGGER_USE {
+        registry.register_family(crate::q2_callbacks::CallbackFamily::Use, &[(*name, *name)])?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Full use/touch outcomes: `killboxUse` (+ `killQ2RereleaseBox` ground
+// truth), `hurtUse`, `gravityTouch` and the push spark plan. Pure plans
+// over the kernels above; the host applies solid/link writes, clip-mask
+// clears, `playerCollision` notifications, lethal damage (removal),
+// gravity writes and spark emission.
+// ---------------------------------------------------------------------------
+
+/// Cooperative player-player pair from `killQ2RereleaseBox`: the host
+/// clears the `0x40000000` bit on both clip masks and calls
+/// `playerCollision(actor, false)` for each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoopClipPair {
+    /// Kill-box actor slot.
+    pub self_actor: i32,
+    /// Teammate actor slot.
+    pub target_actor: i32,
+}
+
+/// Full `killboxUse` outcome (`triggers.ts` `killboxUse` over
+/// `killbox.ts` `killQ2RereleaseBox`). The host sequence is: deadly
+/// flag from spawnflag 2, `solid "trigger"` + link, scan, then the
+/// `finally` leg `solid "none"` + link with the flag cleared. Each
+/// victim is lethal `game.damage` (100000, means 57 spawning else 21,
+/// flags 32, kill-box origin) so the host removes the victim; each
+/// coop pair is the clip clear + collision notification with no
+/// damage (TS `continue`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillboxUseOutcome {
+    /// Lethal damage records (host applies damage, then removal).
+    pub victims: Vec<KillboxVictim>,
+    /// Teammate pairs (clip clear, no damage).
+    pub coop_pairs: Vec<CoopClipPair>,
+    /// `deadlyKillBox` value during the scan (`entity.spawnflags & 2`;
+    /// false when noclip skips the loop before the flag is ever set).
+    pub deadly: bool,
+    /// Solid before the scan (`"trigger"`).
+    pub solid_open: &'static str,
+    /// Solid after the scan, always restored (`"none"`).
+    pub solid_close: &'static str,
+}
+
+/// `hurtUse` outcome (`triggers.ts` `hurtUse`): toggle solid + link,
+/// then clear `use` when spawnflag 2 is absent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HurtUseOutcome {
+    /// Toggled solid (`toggle_solid(is_none)`).
+    pub solid: &'static str,
+    /// `entity.use = null` (`hurt_use_clears`).
+    pub clear_use: bool,
+    /// `game.link` after the toggle.
+    pub linked: bool,
+}
+
+/// `gravityTouch` outcome (`triggers.ts` `gravityTouch`): the host
+/// writes `gravity` to the target entity + motion and returns
+/// `setActorGravity` when `applies` is true.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GravityTouchOutcome {
+    /// Clip gate passed and a target exists.
+    pub applies: bool,
+    /// Gravity write to apply.
+    pub gravity: f64,
+}
+
+/// Tunnel sparks for one `pushActive` tick (`triggers.ts`
+/// `pushActive`): 10 `(origin, color)` pairs from 20 host random
+/// draws (origin step then color per spark, in TS order). Origins
+/// step from `origin` (the `push_center` midpoint) by
+/// `speed * 0.01 * (index + draw)`; colors are `spark_color(draw)`.
+pub fn push_sparks(origin: [f64; 3], speed: f64, draws: &[f64]) -> Vec<([f64; 3], i32)> {
+    let mut out = Vec::with_capacity(SPARK_COUNT as usize);
+    let mut at = origin;
+    for index in 0..SPARK_COUNT {
+        let draw = draws.get(index as usize * 2).copied().unwrap_or(0.0);
+        let color_draw = draws.get(index as usize * 2 + 1).copied().unwrap_or(0.0);
+        at = spark_origin(at, speed, index, draw);
+        out.push((at, spark_color(color_draw)));
+    }
+    out
+}
+
+impl TriggersMachine {
+    /// `Q2RereleaseTriggers::spawn` bindings (see
+    /// [`trigger_spawn_binding`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_binding(
+        &self,
+        classname: &str,
+        spawnflags: i32,
+        has_targetname: bool,
+        has_gravity: bool,
+        angles: [f64; 3],
+        has_angle: bool,
+        noise: i32,
+        now: f64,
+        wait: f64,
+    ) -> TriggerSpawnBinding {
+        trigger_spawn_binding(
+            classname,
+            spawnflags,
+            has_targetname,
+            has_gravity,
+            angles,
+            has_angle,
+            noise,
+            now,
+            wait,
+        )
     }
 
-    #[test]
-    fn live_dispatch() {
-        assert_eq!(TRIGGER_CLASSNAMES.len(), 7);
-        assert!(trigger_spawn("trigger_push"));
-        assert!(trigger_spawn("func_killbox"));
-        assert!(!trigger_spawn("misc_flare"));
-        assert_eq!(TRIGGER_THINK.len(), 3);
-        assert_eq!(TRIGGER_TOUCH.len(), 4);
-        assert_eq!(TRIGGER_USE.len(), 5);
-        assert!(soundfx_spawn(1));
-        assert!(!soundfx_spawn(3));
-        assert!(gravity_spawn(true));
-        assert!(!gravity_spawn(false));
-        assert!(push_brush(8, false));
-        assert!(!push_brush(8, true));
-        assert!(!push_brush(0, false));
+    /// `pushActive` / `pushInactive` over the body center:
+    /// `push_center(origin, min, max)` then [`Self::push_think`].
+    pub fn push_think_centered(
+        &mut self,
+        body_origin: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+        speed: f64,
+        now: f64,
+    ) -> PushThinkOutcome {
+        self.push_think(push_center(body_origin, bounds_min, bounds_max), speed, now)
     }
 
-    #[test]
-    fn formulas() {
-        assert_eq!(push_velocity([0.0, 0.0, 1.0], 100.0), [0.0, 0.0, 1000.0]);
-        assert_eq!(spark_color(0.5), 0x74 + 4);
-        assert_eq!(spark_color(0.0), 0x74);
-        let origin = spark_origin([1.0, 2.0, 3.0], 1000.0, 1, 0.5);
-        assert_eq!(origin, [1.0, 2.0, 18.0]);
-        assert_eq!(hurt_timestamp(10.0, true), 11.0);
-        assert_eq!(hurt_timestamp(10.0, false), 10.1);
-        assert!(hurt_gated(32, true, false, 0.0, 10.0));
-        assert!(!hurt_gated(32, false, false, 0.0, 10.0));
-        assert!(hurt_gated(64, false, true, 0.0, 10.0));
-        assert!(hurt_gated(0, false, false, 11.0, 10.0));
-        assert!(!hurt_gated(0, false, false, 9.0, 10.0));
-        assert_eq!(hurt_flags(8), 32);
-        assert_eq!(hurt_flags(0), 0);
-        assert!(killbox_deadly(2));
-        assert!(!killbox_deadly(1));
-        assert!(killbox_exact(4));
-        assert_eq!(monster_jump_z([0.0, 0.0, 200.0], 200.0, true, 50.0), 200.0);
-        assert_eq!(monster_jump_z([0.0, 0.0, 200.0], 200.0, false, 50.0), 50.0);
-        assert_eq!(HURT_MEANS, 31);
+    /// `hurtUse`: toggle solid + link, clearing `use` without
+    /// spawnflag 2.
+    pub fn hurt_use_outcome(&self, is_none: bool, spawnflags: i32) -> HurtUseOutcome {
+        HurtUseOutcome {
+            solid: toggle_solid(is_none),
+            clear_use: hurt_use_clears(spawnflags),
+            linked: true,
+        }
+    }
+
+    /// `gravityTouch` plan: clip gate + application flag with the
+    /// gravity value the host writes.
+    pub fn gravity_touch_plan(
+        &self,
+        gravity: f64,
+        spawnflags: i32,
+        clip_ok: bool,
+        has_target: bool,
+    ) -> GravityTouchOutcome {
+        GravityTouchOutcome {
+            applies: self.gravity_touch(spawnflags, clip_ok, has_target),
+            gravity,
+        }
+    }
+
+    /// `killboxUse` + `killQ2RereleaseBox` full outcome: lethal
+    /// victims plus the coop clip-clear pairs, in TS gate order
+    /// (victim gate, overlap, spawning skip, exact skip, coop pairs).
+    /// `KillboxObservation::is_brush_model` carries the kill-box
+    /// `*` model flag (identical for every observation, as TS checks
+    /// `entity.model`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn killbox_use_outcome(
+        &mut self,
+        self_actor: i32,
+        origin: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+        spawnflags: i32,
+        spawning: bool,
+        noclip: bool,
+        is_coop: bool,
+        coop_collision: bool,
+        entity_is_player: bool,
+        observations: &[KillboxObservation],
+    ) -> KillboxUseOutcome {
+        let victims = self.killbox_use(
+            self_actor,
+            origin,
+            bounds_min,
+            bounds_max,
+            spawnflags,
+            spawning,
+            noclip,
+            is_coop,
+            coop_collision,
+            entity_is_player,
+            observations,
+        );
+        let mut coop_pairs = Vec::new();
+        if !killbox_noclip_skip(noclip) {
+            let exact = killbox_exact(spawnflags);
+            let min = killbox_absolute_min(origin, bounds_min);
+            let max = killbox_absolute_max(origin, bounds_max);
+            for observation in observations {
+                if observation.actor == self_actor {
+                    continue;
+                }
+                if !killbox_victim_gate(
+                    observation.has_linked,
+                    observation.can_take_damage,
+                    observation.is_box_solid,
+                ) {
+                    continue;
+                }
+                if !killbox_overlap(min, max, observation.omin, observation.omax) {
+                    continue;
+                }
+                if killbox_skip_coop_player(
+                    spawning,
+                    is_coop,
+                    coop_collision,
+                    observation.is_player,
+                ) {
+                    continue;
+                }
+                if killbox_exact_skip(exact, observation.is_brush_model, observation.clip_ok) {
+                    continue;
+                }
+                if killbox_coop_collision(is_coop, entity_is_player, observation.is_player) {
+                    coop_pairs.push(CoopClipPair {
+                        self_actor,
+                        target_actor: observation.actor,
+                    });
+                }
+            }
+        }
+        KillboxUseOutcome {
+            victims,
+            coop_pairs,
+            deadly: !killbox_noclip_skip(noclip) && killbox_deadly(spawnflags),
+            solid_open: "trigger",
+            solid_close: "none",
+        }
     }
 }

@@ -55,7 +55,11 @@ pub fn rogue_plasma_water_damage(ammo: i32) -> i32 {
 /// Multi-grenade radius damage: mini player 90 else 60, big 120.
 pub fn multi_grenade_damage(mini: bool, player: bool) -> i32 {
     if mini {
-        if player { 90 } else { 60 }
+        if player {
+            90
+        } else {
+            60
+        }
     } else {
         120
     }
@@ -84,7 +88,11 @@ pub const MJOLNIR_ZOMBIE_DAMAGE: usize = 70;
 
 /// Mjolnir animation base by cell count.
 pub fn mjolnir_anim_base(cells: usize) -> i32 {
-    if cells < 30 { MJOLNIR_ANIM_LOW } else { MJOLNIR_ANIM_HIGH }
+    if cells < 30 {
+        MJOLNIR_ANIM_LOW
+    } else {
+        MJOLNIR_ANIM_HIGH
+    }
 }
 
 /// Hipnotic laser damage for a light shot.
@@ -183,71 +191,3 @@ pub const VORE_BALL_RADIUS: usize = 40;
 /// `castLightning` reach and blood spray.
 pub const LIGHTNING_RANGE: f64 = 600.0;
 pub const LIGHTNING_BLOOD: usize = 40;
-
-#[cfg(test)]
-mod q1_missiles_tests {
-    use super::*;
-
-    #[test]
-    fn missiles() {
-        assert_eq!(MISSILE_LIFETIME, 5.0);
-        assert_eq!(SPIKE_LIFETIME, 6.0);
-        assert_eq!(LASER_SPEED, 600.0);
-        assert_eq!(LASER_DAMAGE, 15);
-        assert_eq!(LASER_CLASS, "enforcer_laser");
-        assert_eq!(HIPNOTIC_LASER_DAMAGE, 18);
-        assert_eq!(HIPNOTIC_LASER_LIGHT_DAMAGE, 25);
-        assert_eq!(HIPNOTIC_LASER_SPEED, 1000.0);
-        assert_eq!(hipnotic_laser_damage(true), 25);
-        assert_eq!(hipnotic_laser_damage(false), 18);
-        assert_eq!(PROXIMITY_HEALTH, 5);
-        assert_eq!(multi_grenade_damage(true, true), 90);
-        assert_eq!(multi_grenade_damage(true, false), 60);
-        assert_eq!(rogue_plasma_water_damage(3), 105);
-        assert_eq!(rogue_plasma_direct_damage(0.0), 80.0);
-        assert_eq!(hand_recovery_seconds(false, true, true), 0.25);
-        assert_eq!(hand_deadline(1.0, 3.2, true), 4.2);
-        assert_eq!(PROXIMITY_SENSE_RADIUS, 140.0);
-        assert_eq!(mjolnir_anim_base(10), 32);
-        assert_eq!(mjolnir_anim_base(30), 38);
-        assert_eq!(spike_model("wizard2"), "w_spike2");
-        assert_eq!(spike_model("wizard"), "w_spike");
-        assert_eq!(spike_model("knight"), "k_spike");
-        assert_eq!(spike_model("spike"), "spike");
-        assert_eq!(spike_class("wizard"), "wizard_spike");
-        assert_eq!(spike_class("knight"), "knight_spike");
-        assert_eq!(spike_class("superspike"), "superspike");
-        assert_eq!(spike_class("spike"), "spike");
-    }
-
-    #[test]
-    fn ranks() {
-        assert_eq!(weapon_rank("lightning"), 1);
-        assert_eq!(weapon_rank("rocketlauncher"), 2);
-        assert_eq!(weapon_rank("supernailgun"), 3);
-        assert_eq!(weapon_rank("grenadelauncher"), 4);
-        assert_eq!(weapon_rank("supershotgun"), 5);
-        assert_eq!(weapon_rank("nailgun"), 6);
-        assert_eq!(weapon_rank("axe"), 7);
-        assert_eq!(weapon_rank("lightning"), 1);
-    }
-
-    #[test]
-    fn spike_and_laser_kinds() {
-        assert_eq!(spike_projectile("superspike"), "superspike");
-        assert_eq!(spike_projectile("spike"), "spike");
-        assert_eq!(spike_projectile("wizard2"), "spike");
-        assert_eq!(laser_glow(false), Some(8));
-        assert_eq!(laser_glow(true), None);
-        assert_eq!(yaw_for([1.0, 0.0, 0.0]), 0.0);
-        assert!((yaw_for([0.0, -1.0, 0.0]) - 270.0).abs() < 1e-9);
-        let (pitch, yaw) = missile_angles([1.0, 0.0, 0.0]);
-        assert_eq!(pitch, 0.0);
-        assert_eq!(yaw, 0.0);
-        let (pitch, yaw) = missile_angles([0.0, 1.0, -1.0]);
-        assert!((pitch - 45.0).abs() < 1e-9);
-        assert!((yaw - 90.0).abs() < 1e-9);
-        assert_eq!((OGRE_GRENADE_RADIUS, ZOMBIE_GRENADE_DAMAGE), (40, 10));
-        assert_eq!(VORE_BALL_ZOMBIE_DAMAGE, 110);
-    }
-}

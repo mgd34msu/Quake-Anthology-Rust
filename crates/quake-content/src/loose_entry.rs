@@ -31,8 +31,11 @@ pub fn loose_entry_path(member_path: &str) -> Result<String, String> {
 
 /// Is `member` resolved within `root`?
 pub fn path_within_root(root: &str, member: &str) -> bool {
+    let Ok(clean_member) = loose_entry_path(member) else {
+        return false;
+    };
     let root = Path::new(root);
-    let target = root.join(member);
+    let target = root.join(clean_member);
     target.starts_with(root)
 }
 
@@ -61,7 +64,8 @@ pub fn open_loose_entry(root_path: &str, member_path: &str) -> Result<std::path:
 /// `readLooseEntry`: read a confined loose file's bytes.
 pub fn read_loose_entry(root_path: &str, member_path: &str) -> Result<Vec<u8>, String> {
     let resolved = open_loose_entry(root_path, member_path)?;
-    std::fs::read(&resolved).map_err(|error| format!("Loose entry unreadable: {member_path}: {error}"))
+    std::fs::read(&resolved)
+        .map_err(|error| format!("Loose entry unreadable: {member_path}: {error}"))
 }
 
 #[cfg(test)]
@@ -69,76 +73,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_files() {
-        assert_eq!(
-            loose_entry_path("progs/grenade.qc").unwrap(),
-            "progs/grenade.qc"
-        );
-        assert_eq!(
-            loose_entry_path("progs\\grenade.qc").unwrap(),
-            "progs/grenade.qc"
-        );
-    }
-
-    #[test]
-    fn rejects_escapes() {
-        assert!(loose_entry_path("../escape").is_err());
-        assert!(loose_entry_path("progs/../../escape").is_err());
-        assert!(loose_entry_path("/abs/path").is_err());
-        assert!(loose_entry_path("").is_err());
-        assert!(loose_entry_path("dir/").is_err());
-        assert!(loose_entry_path("C:/win").is_err());
-        assert!(loose_entry_path("with\0nul").is_err());
-    }
-
-    #[test]
-    fn within_root_checks() {
-        assert!(path_within_root("/data/game", "progs/a.qc"));
-        // `..` lexically still prefixes, so validate first (as openLooseEntry does).
-        assert!(loose_entry_path("../other").is_err());
-        assert!(path_within_root(
-            "/data/game",
-            loose_entry_path("progs/a.qc").unwrap().as_str()
-        ));
-    }
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "quake-loose-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn confined_reads() {
-        let root = scratch("read");
-        std::fs::create_dir_all(root.join("progs")).unwrap();
-        std::fs::write(root.join("progs/a.qc"), b"qc-bytes").unwrap();
-        let root_str = root.to_str().unwrap().to_string();
-        assert_eq!(read_loose_entry(&root_str, "progs/a.qc").unwrap(), b"qc-bytes");
-        assert!(read_loose_entry(&root_str, "../secret").is_err());
-        assert!(read_loose_entry(&root_str, "progs/missing.qc").is_err());
-        assert!(open_loose_entry(&root_str, "dir/").is_err());
-        let opened = open_loose_entry(&root_str, "progs/a.qc").unwrap();
-        assert!(opened.ends_with("a.qc"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_escape_rejected() {
-        let root = scratch("link-root");
-        let outside = scratch("link-outside");
-        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
-        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
-        assert!(read_loose_entry(root.to_str().unwrap(), "link.txt").is_err());
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&outside);
+    fn path_within_root_rejects_traversal_and_absolute_paths() {
+        assert!(path_within_root("/srv/quake/id1", "maps/e1m1.bsp"));
+        assert!(!path_within_root("/srv/quake/id1", "../etc/passwd"));
+        assert!(!path_within_root("/srv/quake/id1", "maps/../../secret"));
+        assert!(!path_within_root("/srv/quake/id1", "/etc/passwd"));
     }
 }

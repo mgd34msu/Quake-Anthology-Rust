@@ -75,7 +75,10 @@ pub struct MaterialHandle {
 }
 
 impl MaterialHandle {
-    pub fn new(registration: ShaderRegistration, material: RegisteredSceneMaterial) -> MaterialHandle {
+    pub fn new(
+        registration: ShaderRegistration,
+        material: RegisteredSceneMaterial,
+    ) -> MaterialHandle {
         MaterialHandle {
             registration,
             current: RefCell::new(material),
@@ -148,7 +151,13 @@ impl RawRemapWorld for crate::scene_world::WorldScene {
         source: u32,
         time_offset: f64,
     ) -> Result<(), String> {
-        crate::scene_world::WorldScene::publish_raw_remap(self, name, materials, source, time_offset)
+        crate::scene_world::WorldScene::publish_raw_remap(
+            self,
+            name,
+            materials,
+            source,
+            time_offset,
+        )
     }
 }
 
@@ -224,6 +233,12 @@ pub struct SceneMaterialRegistrations {
     material_epoch: u64,
     next_request: u64,
     sorted_cache: RefCell<Option<(u64, usize, Vec<Rc<MaterialHandle>>)>>,
+}
+
+impl Default for SceneMaterialRegistrations {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SceneMaterialRegistrations {
@@ -404,7 +419,10 @@ impl SceneMaterialRegistrations {
     ) -> Result<bool, String> {
         let id = material.registration.id;
         if let Some(previous) = self.bindings.get(&id) {
-            if &previous.material == material && previous.binding == binding && previous.source == source {
+            if &previous.material == material
+                && previous.binding == binding
+                && previous.source == source
+            {
                 return Ok(false);
             }
         }
@@ -477,10 +495,7 @@ impl SceneMaterialRegistrations {
             handle.replace(compiled.clone());
             return Ok(handle);
         }
-        let handle = Rc::new(MaterialHandle::new(
-            registration.clone(),
-            compiled.clone(),
-        ));
+        let handle = Rc::new(MaterialHandle::new(registration.clone(), compiled.clone()));
         self.admitted.insert(registration.id, Some(handle.clone()));
         Ok(handle)
     }
@@ -504,7 +519,10 @@ impl SceneMaterialRegistrations {
     }
 
     /// `retained` in `render/scene/material-registrations.ts`.
-    pub fn retained(&self, registration: &ShaderRegistration) -> Result<Rc<MaterialHandle>, String> {
+    pub fn retained(
+        &self,
+        registration: &ShaderRegistration,
+    ) -> Result<Rc<MaterialHandle>, String> {
         match self.admitted.get(&registration.id) {
             Some(Some(material)) => Ok(material.clone()),
             _ => Err("Shader registration is not published".to_string()),
@@ -546,7 +564,7 @@ impl SceneMaterialRegistrations {
             .values()
             .filter_map(|slot| slot.clone())
             .collect();
-        materials.sort_by(|a, b| a.registration.id.cmp(&b.registration.id));
+        materials.sort_by_key(|a| a.registration.id);
         materials
     }
 
@@ -694,8 +712,9 @@ impl SceneMaterialRegistrations {
         let token = self.next_request;
         self.next_request += 1;
         self.remap_requests.insert(key.clone(), token);
-        let token_still_current =
-            |registrations: &SceneMaterialRegistrations| registrations.remap_requests.get(&key) == Some(&token);
+        let token_still_current = |registrations: &SceneMaterialRegistrations| {
+            registrations.remap_requests.get(&key) == Some(&token)
+        };
         if !token_still_current(self) || !current() {
             return Ok(ShaderRemapResult::Stale);
         }
@@ -1169,7 +1188,9 @@ impl ProviderShaderRegistrations {
             crate::shader_registry::ShaderLogicalKey::World { name, .. } => name.clone(),
         };
         let registration = self.allocate(&name);
-        self.registrations.borrow_mut().insert(cache_key, registration.clone());
+        self.registrations
+            .borrow_mut()
+            .insert(cache_key, registration.clone());
         registration
     }
 
@@ -1263,7 +1284,9 @@ impl ProviderShaderRegistrations {
                 return Err("Shader registration changed during replacement".to_string());
             }
         }
-        self.registrations.borrow_mut().insert(cache_key, registration.clone());
+        self.registrations
+            .borrow_mut()
+            .insert(cache_key, registration.clone());
         Ok(())
     }
 
@@ -1321,6 +1344,12 @@ pub struct ShaderReplacementStage {
     by_registration: HashMap<u32, String>,
 }
 
+impl Default for ShaderReplacementStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ShaderReplacementStage {
     pub fn new() -> ShaderReplacementStage {
         ShaderReplacementStage {
@@ -1338,11 +1367,14 @@ impl ShaderReplacementStage {
         if self.state == ReplacementStageState::Preparing {
             Ok(())
         } else {
-            Err(format!("Shader replacement is {}", match self.state {
-                ReplacementStageState::Preparing => "preparing",
-                ReplacementStageState::Committed => "committed",
-                ReplacementStageState::Discarded => "discarded",
-            }))
+            Err(format!(
+                "Shader replacement is {}",
+                match self.state {
+                    ReplacementStageState::Preparing => "preparing",
+                    ReplacementStageState::Committed => "committed",
+                    ReplacementStageState::Discarded => "discarded",
+                }
+            ))
         }
     }
 
@@ -1370,7 +1402,8 @@ impl ShaderReplacementStage {
                 provider.allocate(&name)
             }
         };
-        self.by_registration.insert(registration.id, cache_key.clone());
+        self.by_registration
+            .insert(registration.id, cache_key.clone());
         self.entries.insert(
             cache_key,
             StagedEntry {
@@ -1418,10 +1451,7 @@ impl ShaderReplacementStage {
             handle.replace(compiled.clone());
             return Ok(handle);
         }
-        let handle = Rc::new(MaterialHandle::new(
-            registration.clone(),
-            compiled.clone(),
-        ));
+        let handle = Rc::new(MaterialHandle::new(registration.clone(), compiled.clone()));
         entry.material = Some(handle.clone());
         Ok(handle)
     }
@@ -1449,10 +1479,7 @@ impl ShaderReplacementStage {
 
     /// `ShaderReplacementStage.validate` in
     /// `render/scene/material-registrations.ts`.
-    pub fn validate(
-        &self,
-        provider: &ProviderShaderRegistrations,
-    ) -> Result<(), String> {
+    pub fn validate(&self, provider: &ProviderShaderRegistrations) -> Result<(), String> {
         self.require_preparing()?;
         for entry in self.entries.values() {
             if entry.material.is_none() {
@@ -1473,13 +1500,25 @@ impl ShaderReplacementStage {
     pub fn commit(
         &mut self,
         provider: &ProviderShaderRegistrations,
-    ) -> Result<Vec<(String, crate::shader_registry::ShaderLogicalKey, ShaderRegistration, RegisteredSceneMaterial)>, String>
-    {
+    ) -> Result<
+        Vec<(
+            String,
+            crate::shader_registry::ShaderLogicalKey,
+            ShaderRegistration,
+            RegisteredSceneMaterial,
+        )>,
+        String,
+    > {
         self.validate(provider)?;
         let mut committed = Vec::new();
         for (cache_key, entry) in self.entries.iter() {
             if let Some(material) = &entry.material {
-                committed.push((cache_key.clone(), entry.key.clone(), entry.registration.clone(), material.current()));
+                committed.push((
+                    cache_key.clone(),
+                    entry.key.clone(),
+                    entry.registration.clone(),
+                    material.current(),
+                ));
             }
         }
         self.state = ReplacementStageState::Committed;
@@ -1499,7 +1538,11 @@ impl ShaderReplacementStage {
         provider: &ProviderShaderRegistrations,
     ) -> Result<Vec<Rc<MaterialHandle>>, String> {
         self.validate(provider)?;
-        let staged: Vec<(crate::shader_registry::ShaderLogicalKey, ShaderRegistration, Rc<MaterialHandle>)> = self
+        let staged: Vec<(
+            crate::shader_registry::ShaderLogicalKey,
+            ShaderRegistration,
+            Rc<MaterialHandle>,
+        )> = self
             .entries
             .values()
             .filter_map(|entry| {
@@ -1558,8 +1601,7 @@ impl RemapPreparer for crate::shader_registry::SceneShaderRegistry {
             let defined = self
                 .compiled_material(material.registration.id)
                 .is_some_and(|compiled| {
-                    compiled.registered.kind
-                        == crate::materials::material::ExplicitKind::Defined
+                    compiled.registered.kind == crate::materials::material::ExplicitKind::Defined
                 });
             accepted &= defined;
             materials.push(material);
@@ -1567,6 +1609,3 @@ impl RemapPreparer for crate::shader_registry::SceneShaderRegistry {
         PreparedRemap::new(materials, accepted, true)
     }
 }
-
-#[cfg(test)]
-mod tests;

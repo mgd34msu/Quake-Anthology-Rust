@@ -6,8 +6,9 @@
 //! `refreshRegistryOutput`, `currentContext`, the `allowCommand`
 //! admission gate with `noteWorldAction`, `configurationCanContinue`
 //! and `isConfigurationSource`, `prepareClientCommands` staged
-//! publication, the `writeconfig` console gate, and the per-seat
-//! `run` binding-baseline load) over the `scores`
+//! publication, the `writeconfig` console gate, the per-seat `run`
+//! binding-baseline load, and the `PreparedSeatConfiguration`
+//! carrier with the per-seat archive-stage legs) over the `scores`
 //! `PreparedStartup` kernel. Command buffer, cvar registries and
 //! script readers stay host-bound behind the kernel seams; this
 //! module owns output binding, context filtering, staged
@@ -16,8 +17,11 @@
 
 use std::collections::HashMap;
 
+use quake_core::cvars::CvarArchiveEntry;
+use quake_core::mouse::MouseTuning;
+
 use crate::app_startup_config::{StartupDialect, StartupStages};
-use crate::scores;
+use crate::scores::{self, SeatBindingInput};
 
 /// One seat origin for context filtering (TS unwraps `script` chains to
 /// the base origin before `currentContext`).
@@ -58,6 +62,43 @@ pub struct CommandAdmission {
     pub diagnostic: Option<AdmissionDiagnostic>,
 }
 
+/// One saved seat profile (`PreparedSeatConfiguration.profile`
+/// in TS, `SeatSettings | null`): the authored bindings, mouse
+/// tuning and always-run preference a seat's `config.cfg` load
+/// restores.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedSeatProfile {
+    pub bindings: Vec<scores::StartupBinding>,
+    pub mouse: MouseTuning,
+    pub always_run: Option<bool>,
+}
+
+/// One seat's prepared configuration (`PreparedSeatConfiguration`
+/// in TS): the data legs of the TS interface. Context and cvar /
+/// mouse registry handles stay host-bound kernel seams throughout
+/// this design (see module doc); the profile, archive and
+/// mouse-archive facts the `run` archive stage consumes live here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedSeatConfiguration {
+    pub seat_index: usize,
+    pub profile: Option<PreparedSeatProfile>,
+    pub archive: Vec<CvarArchiveEntry>,
+    pub mouse_archive: Vec<CvarArchiveEntry>,
+}
+
+/// Registry facts of one applied seat archive (TS `run`
+/// `applyArchive` seat legs): the caller applies `archive` /
+/// `mouse_archive` to the seat/mouse registries (native filtering
+/// and the registry writes stay with the host) and writes the mouse
+/// tuning and the always-run cvar when present.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppliedSeatArchive {
+    pub archive: Vec<CvarArchiveEntry>,
+    pub mouse_archive: Vec<CvarArchiveEntry>,
+    pub mouse_tuning: Option<MouseTuning>,
+    pub always_run: Option<bool>,
+}
+
 /// Prepared-startup live host over the `scores` kernel.
 pub struct PreparedStartupHost {
     /// The prepared kernel (seats, text queues, routing, bindings).
@@ -68,12 +109,17 @@ pub struct PreparedStartupHost {
     registry_outputs: Vec<String>,
     /// Staged binding publications (`prepareClientCommands`).
     staged: HashMap<usize, Vec<scores::StartupBinding>>,
+    /// Live bindings at staging time (TS staged `original` snapshot);
+    /// `validatePublication` compares live tables against these.
+    originals: HashMap<usize, Vec<scores::StartupBinding>>,
     staged_cleared: HashMap<usize, bool>,
     staged_console: Option<Vec<scores::StartupBinding>>,
     original_console: Option<Vec<scores::StartupBinding>>,
     released: bool,
     /// Default bindings for seat authoring (TS `defaultBindings(0, dialect)`).
     default_bindings: Vec<scores::StartupBinding>,
+    /// Saved per-seat configurations (TS `PreparedSeatConfiguration`).
+    configurations: HashMap<usize, PreparedSeatConfiguration>,
     /// Stage machines per seat (`StartupConfig` in TS).
     stages: HashMap<usize, StartupStages>,
     dialect: StartupDialect,
@@ -86,7 +132,11 @@ impl PreparedStartupHost {
         dialect: StartupDialect,
         default_bindings: Vec<scores::StartupBinding>,
     ) -> Self {
-        let seats = startup.seats.iter().map(|seat| seat.seat_index).collect::<Vec<_>>();
+        let seats = startup
+            .seats
+            .iter()
+            .map(|seat| seat.seat_index)
+            .collect::<Vec<_>>();
         let mut stages = HashMap::new();
         for (index, seat_index) in seats.iter().enumerate() {
             stages.insert(*seat_index, StartupStages::new(index != 0));
@@ -97,11 +147,13 @@ impl PreparedStartupHost {
             next_output: 1,
             registry_outputs: Vec::new(),
             staged: HashMap::new(),
+            originals: HashMap::new(),
             staged_cleared: HashMap::new(),
             staged_console: None,
             original_console: None,
             released: false,
             default_bindings,
+            configurations: HashMap::new(),
             stages,
             dialect,
         }
@@ -171,7 +223,11 @@ impl PreparedStartupHost {
             return true;
         };
         self.startup.active_seat_ids.contains(&index)
-            && self.startup.seats.iter().any(|seat| seat.seat_index == index)
+            && self
+                .startup
+                .seats
+                .iter()
+                .any(|seat| seat.seat_index == index)
     }
 
     /// Command admission (`allowCommand` in TS), in TS order: the Q3
@@ -272,9 +328,13 @@ impl PreparedStartupHost {
     ) -> Result<(), String> {
         scores::prepare_client_commands_isolated(candidate_overlaps_live)?;
         self.staged.clear();
+        self.originals.clear();
         self.staged_cleared.clear();
         for seat in &self.startup.seats {
-            self.staged.insert(seat.seat_index, seat.input_bindings.clone());
+            self.staged
+                .insert(seat.seat_index, seat.input_bindings.clone());
+            self.originals
+                .insert(seat.seat_index, seat.input_bindings.clone());
             self.staged_cleared.insert(seat.seat_index, false);
         }
         self.original_console = console_bindings.clone();
@@ -306,13 +366,25 @@ impl PreparedStartupHost {
         }
     }
 
+    /// Unbind every staged binding on one seat (TS `staged.unbindAll`).
+    pub fn stage_unbind_all(&mut self, seat_index: usize) {
+        if let Some(table) = self.staged.get_mut(&seat_index) {
+            table.clear();
+        }
+    }
+
     /// Mark a staged seat cleared (TS `staged.clearStates`).
     pub fn stage_clear_states(&mut self, seat_index: usize) {
         self.staged_cleared.insert(seat_index, true);
     }
 
-    /// `validatePublication`: console and client bindings must be
-    /// unchanged since staging.
+    /// `validatePublication` (TS): the live console and client
+    /// bindings must be unchanged since staging — the staged
+    /// candidate's own edits are the point of staging, so the
+    /// live tables are compared against the staging-time
+    /// snapshots, not against the staged tables. (The live
+    /// console store is host-bound; only its staged copies are
+    /// kept here.)
     pub fn validate_publication(&self) -> Result<(), String> {
         if let (Some(staged), Some(original)) = (&self.staged_console, &self.original_console) {
             if staged != original {
@@ -320,8 +392,8 @@ impl PreparedStartupHost {
             }
         }
         for seat in &self.startup.seats {
-            if let Some(staged) = self.staged.get(&seat.seat_index) {
-                if *staged != seat.input_bindings {
+            if let Some(original) = self.originals.get(&seat.seat_index) {
+                if seat.input_bindings != *original {
                     return Err("Client bindings changed during preparation".to_string());
                 }
             }
@@ -330,6 +402,10 @@ impl PreparedStartupHost {
     }
 
     /// Release staged inputs after validation (TS `releaseInputs`).
+    /// Per TS, the release reaches only staged seats whose
+    /// `clearStates` ran — see [`staged_released`][Self::staged_released];
+    /// the physical input release itself stays host-bound, and the
+    /// global flag mirrors the kernel's `PreparedClientCommands`.
     pub fn release_inputs(&mut self, _time: f64) -> Result<(), String> {
         self.validate_publication()?;
         self.released = true;
@@ -339,6 +415,18 @@ impl PreparedStartupHost {
     /// Whether inputs were released.
     pub fn is_released(&self) -> bool {
         self.released
+    }
+
+    /// Whether this staged seat's input was released (`releaseInputs`
+    /// per-seat leg: `if (cleared) seat.input.release(time, ...)` —
+    /// only entries whose `clearStates` ran are released).
+    pub fn staged_released(&self, seat_index: usize) -> bool {
+        self.released
+            && self
+                .staged_cleared
+                .get(&seat_index)
+                .copied()
+                .unwrap_or(false)
     }
 
     /// Publish staged bindings into the live seats (TS `publish`).
@@ -399,9 +487,108 @@ impl PreparedStartupHost {
         Ok(())
     }
 
+    /// Save one seat's prepared configuration (TS
+    /// `PreparedStartup` options `seats` entry): the data legs the
+    /// `run` archive stage consumes.
+    pub fn save_seat_configuration(&mut self, configuration: PreparedSeatConfiguration) {
+        self.configurations
+            .insert(configuration.seat_index, configuration);
+    }
+
+    /// Saved configuration for one seat, if any.
+    pub fn seat_configuration(&self, seat_index: usize) -> Option<&PreparedSeatConfiguration> {
+        self.configurations.get(&seat_index)
+    }
+
+    /// Apply one seat's archive stage (TS `run` `applyArchive` seat
+    /// legs). With a saved profile, the primary seat under native
+    /// suppression restores only the bindings the game's own files
+    /// do not carry (`native_suppresses` is
+    /// `native.suppressesProfileBindings()`, host-computed;
+    /// `native_carries` classifies one binding as stock-carried, as
+    /// `nativeConfigCarries` / `quake_core::bindings::
+    /// native_config_carries` does over the source `InputBinding` —
+    /// pass `None` when there is no native layer, in which case the
+    /// full leg always runs as in TS). Otherwise the profile
+    /// replaces the seat bindings and chooses the seat defaults.
+    /// The seat/mouse archive lists and the mouse/always-run facts
+    /// go back to the caller: registry writes and native filtering
+    /// stay host-bound. Without a saved configuration the stage is
+    /// a no-op besides the archive-stage flag, as in TS.
+    pub fn apply_seat_archive(
+        &mut self,
+        seat_index: usize,
+        native_suppresses: bool,
+        native_carries: Option<&dyn Fn(&scores::StartupBinding) -> bool>,
+    ) -> Result<AppliedSeatArchive, String> {
+        let position = self
+            .startup
+            .seats
+            .iter()
+            .position(|seat| seat.seat_index == seat_index)
+            .ok_or("Active seat is not retained by this client".to_string())?;
+        let Some(configuration) = self.configurations.get(&seat_index).cloned() else {
+            if let Some(stages) = self.stages.get_mut(&seat_index) {
+                if !stages.archive_applied {
+                    stages.archive_applied = true;
+                }
+            }
+            return Ok(AppliedSeatArchive {
+                archive: Vec::new(),
+                mouse_archive: Vec::new(),
+                mouse_tuning: None,
+                always_run: None,
+            });
+        };
+        let partial = seat_index == 0 && native_suppresses && configuration.profile.is_some();
+        if let Some(profile) = &configuration.profile {
+            if partial {
+                let carries = native_carries.unwrap_or(&|_: &scores::StartupBinding| false);
+                for binding in &profile.bindings {
+                    if !carries(binding) {
+                        self.startup.seats[position].seat_bind(binding.clone());
+                        self.startup.seats[position]
+                            .overridden_keys
+                            .insert(binding.physical.clone());
+                    }
+                }
+            } else {
+                self.startup.seats[position].input_bindings.clear();
+                for binding in &profile.bindings {
+                    self.startup.seats[position].seat_bind(binding.clone());
+                }
+                self.startup.seats[position].all_bindings_chosen = true;
+            }
+        }
+        self.startup.seats[position].collecting_bindings = true;
+        if let Some(stages) = self.stages.get_mut(&seat_index) {
+            if !stages.archive_applied {
+                stages.archive_applied = true;
+            }
+        }
+        let profile = configuration.profile.as_ref();
+        Ok(AppliedSeatArchive {
+            archive: configuration.archive.clone(),
+            mouse_archive: configuration.mouse_archive.clone(),
+            mouse_tuning: if partial {
+                None
+            } else {
+                profile.map(|profile| profile.mouse)
+            },
+            always_run: if partial {
+                None
+            } else {
+                profile.and_then(|profile| profile.always_run)
+            },
+        })
+    }
+
     /// Server-console `writeconfig` gate (TS `writeconfig` command):
     /// console origins only, no extra filename arguments.
-    pub fn writeconfig_gate(origin_is_local_console: bool, argv_len: usize) -> Result<String, String> {
+    pub fn writeconfig_gate(
+        origin_is_local_console: bool,
+        argv_len: usize,
+    ) -> Result<String, String> {
         if !origin_is_local_console {
             return Err("writeconfig requires a local console.\n".to_string());
         }

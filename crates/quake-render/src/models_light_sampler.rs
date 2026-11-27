@@ -177,7 +177,7 @@ pub struct LegacyBspMap {
 
 /// `Brush surface index ${index} outside ${values.length}` in
 /// `render/scene/geometry.ts`.
-fn brush_at<'a, T>(values: &'a [T], index: i64) -> Result<&'a T, String> {
+fn brush_at<T>(values: &[T], index: i64) -> Result<&T, String> {
     if index >= 0 && (index as usize) < values.len() {
         Ok(&values[index as usize])
     } else {
@@ -196,9 +196,7 @@ pub fn prepare_brush_face_lightmap(
     face_index: i64,
 ) -> Result<LightmapFace, String> {
     let face = brush_at(&map.faces, face_index)?;
-    let info = brush_at(&map.texture_info, face.texture_info)?
-        .projection()
-        .clone();
+    let info = *brush_at(&map.texture_info, face.texture_info)?.projection();
     let raw_plane = *brush_at(&map.planes, face.plane)?;
     let plane = if face.back {
         Plane {
@@ -257,7 +255,7 @@ pub fn prepare_brush_face_lightmap(
     let (projection, width, height, sample_offset) = match mapping {
         None => (
             LightmapProjection::Classic {
-                texture: info.clone(),
+                texture: info,
                 texture_mins: mins,
             },
             (max_s / 16.0).ceil() - (min_s / 16.0).floor() + 1.0,
@@ -653,6 +651,12 @@ impl ModelLightSampler {
                 continue;
             }
             let Some(lighting) = &face.lighting else {
+                // Authentic Quake 1 (`gl_rlight.c` `SURF_DRAWTILED`): sky, water, and lava
+                // faces carry no lightmaps and must NOT shadow entities hanging above them
+                // (e.g., crucified zombies over the lava pit in `start.bsp`).
+                if map.kind == 0 {
+                    continue;
+                }
                 return Ok(Some(ModelLightSample {
                     color: Vec3f64 {
                         x: 0.0,
@@ -795,7 +799,7 @@ impl ModelLightSampler {
         }
         let point = match entity.flags {
             EntityFlags::Q3 { bits } if bits & 128 != 0 => entity.lighting_origin,
-            _ => entity.transform.origin,
+            _ => entity.lighting_origin,
         };
         let color = self.sample(point, input, true)?.color;
         let ambient = Vec3f64 {
@@ -823,6 +827,3 @@ impl ModelLightSampler {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

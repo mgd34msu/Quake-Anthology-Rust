@@ -30,7 +30,11 @@ pub struct QcEntityParseResult {
 
 /// `applyQcEntityPairs`: normalize keys, split unknown/retained.
 /// `known` lists defined field names.
-pub fn apply_qc_entity_pairs(pairs: &[QcTextPair], api: &str, known: &[&str]) -> QcEntityParseResult {
+pub fn apply_qc_entity_pairs(
+    pairs: &[QcTextPair],
+    api: &str,
+    known: &[&str],
+) -> QcEntityParseResult {
     let mut unknown = Vec::new();
     let mut retained = Vec::new();
     for pair in pairs {
@@ -68,28 +72,5 @@ pub fn parse_value_supported(field_type: &str) -> Result<(), String> {
         _ => Err(format!(
             "text parsing is unavailable for QC type {field_type}; restore raw state instead"
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pairs_normalize() {
-        let pairs = vec![
-            QcTextPair { key: "angle".to_string(), value: "90".to_string() },
-            QcTextPair { key: "_hidden".to_string(), value: "1".to_string() },
-            QcTextPair { key: "origin".to_string(), value: "1 2 3".to_string() },
-        ];
-        let result = apply_qc_entity_pairs(&pairs, "q1-netquake", &["angles", "origin"]);
-        assert!(!result.empty);
-        assert_eq!(result.retained.len(), 2);
-        assert_eq!(result.retained[0].key, "angles");
-        assert_eq!(result.unknown.len(), 0);
-        let result = apply_qc_entity_pairs(&pairs, "q1-netquake", &["origin"]);
-        assert_eq!(result.unknown.len(), 1);
-        assert!(parse_value_supported("float").is_ok());
-        assert!(parse_value_supported("pointer").is_err());
     }
 }

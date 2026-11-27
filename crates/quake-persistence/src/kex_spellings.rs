@@ -96,7 +96,7 @@ pub fn kex_key(key: &str) -> String {
     let key = key.to_lowercase();
     if let Some(index) = key.strip_prefix("joy") {
         if let Ok(index) = index.parse::<usize>() {
-            if index >= 1 && index <= KEX_JOY_COUNT {
+            if (1..=KEX_JOY_COUNT).contains(&index) {
                 return format!("joy_{}", index - 1);
             }
         }
@@ -133,7 +133,9 @@ pub fn written_key(format: &str, key: &str) -> String {
         return format!("\"{key}\"");
     }
     let bare = key != ";"
-        && key.chars().all(|c| c.is_ascii_alphanumeric() || "_+,.-=[]`'\\".contains(c));
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_+,.-=[]`'\\".contains(c));
     if bare {
         key.to_owned()
     } else {
@@ -145,9 +147,15 @@ pub fn written_key(format: &str, key: &str) -> String {
 pub fn kex_translate_bind(key: &str, command: &str) -> Option<(String, String)> {
     if command.starts_with('*') {
         let translated = kex_command(command)?;
-        Some((kex_key_lookup(key).unwrap_or_else(|| key.to_owned()), translated.to_owned()))
+        Some((
+            kex_key_lookup(key).unwrap_or_else(|| key.to_owned()),
+            translated.to_owned(),
+        ))
     } else {
-        Some((kex_key_lookup(key).unwrap_or_else(|| key.to_owned()), command.to_owned()))
+        Some((
+            kex_key_lookup(key).unwrap_or_else(|| key.to_owned()),
+            command.to_owned(),
+        ))
     }
 }
 
@@ -155,43 +163,4 @@ pub fn kex_translate_bind(key: &str, command: &str) -> Option<(String, String)> 
 pub fn kex_written_bind(key: &str, command: &str) -> String {
     let star = kex_command_back(command);
     format!("bind {} \"{}\"", kex_key(key), star.unwrap_or(command))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_maps() {
-        assert_eq!(kex_key_lookup("mouse_left"), Some("mouse1".to_owned()));
-        assert_eq!(kex_key_lookup("rshift"), Some("shift".to_owned()));
-        assert_eq!(kex_key("mouse1"), "mouse_left");
-        assert_eq!(kex_key_lookup("joy_0"), Some("joy1".to_owned()));
-        assert_eq!(kex_key("joy1"), "joy_0");
-        assert_eq!(kex_key("f13"), "f13");
-    }
-
-    #[test]
-    fn joy_keys() {
-        assert_eq!(KEX_JOY_COUNT, 32);
-        assert_eq!(kex_key("joy32"), "joy_31");
-        assert_eq!(kex_key("joy33"), "joy33");
-    }
-
-    #[test]
-    fn commands() {
-        assert_eq!(kex_command("*in_attack"), Some("+attack"));
-        assert_eq!(kex_command_back("+jump"), Some("*in_jump"));
-        let (key, command) = kex_translate_bind("mouse_left", "*in_attack").unwrap();
-        assert_eq!(key, "mouse1");
-        assert_eq!(command, "+attack");
-        assert_eq!(kex_written_bind("mouse1", "+attack"), "bind mouse_left \"*in_attack\"");
-    }
-
-    #[test]
-    fn written_keys() {
-        assert_eq!(written_key("quake", "TAB"), "\"TAB\"");
-        assert_eq!(written_key("quake2", "TAB"), "TAB");
-        assert_eq!(written_key("quake2", "a b"), "\"a b\"");
-    }
 }

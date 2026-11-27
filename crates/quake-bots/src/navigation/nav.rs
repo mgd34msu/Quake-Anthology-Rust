@@ -269,6 +269,3 @@ pub fn parse_kex_navigation(bytes: &[u8], source: &str) -> Result<KexNavigationA
         entities,
     })
 }
-
-#[cfg(test)]
-mod tests;

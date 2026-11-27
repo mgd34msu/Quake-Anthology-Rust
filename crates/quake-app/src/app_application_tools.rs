@@ -53,15 +53,25 @@ pub const DEFAULT_STAMP_CAPACITY: usize = 4096;
 pub const DIAGNOSTIC_TOOL_COMMANDS: &[&str] = &["timers", "timerstamp"];
 
 /// Runtime group (`registerRuntimeDiagnostics` in TS).
-pub const RUNTIME_DIAGNOSTIC_COMMANDS: &[&str] =
-    &["meminfo", "path", "dir", "touchFile", "resourceinfo", "frameinfo"];
+pub const RUNTIME_DIAGNOSTIC_COMMANDS: &[&str] = &[
+    "meminfo",
+    "path",
+    "dir",
+    "touchFile",
+    "resourceinfo",
+    "frameinfo",
+];
 
 /// Renderer group documentation (`registerRendererDiagnostics`
 /// summaries/usages, in registration order). Rust
 /// `CommandBuffer::register_engine` has no documentation slot, so
 /// hosts surface help from this table.
 pub const RENDERER_DIAGNOSTIC_DOCS: &[(&str, &str, &str)] = &[
-    ("imagelist", "List actual resident renderer images.", "imagelist"),
+    (
+        "imagelist",
+        "List actual resident renderer images.",
+        "imagelist",
+    ),
     (
         "shaderlist",
         "List registered shaders, optionally in source sorted order.",
@@ -272,11 +282,7 @@ impl<C: Fn() -> f64 + 'static, K: ApplicationCameraHost> ApplicationTools<C, K> 
     /// `quake-render` dependency) and passes it in with the
     /// shared timer (`new OmniTimer()` in TS; see
     /// [`default_timer`]).
-    pub fn new(
-        camera: K,
-        services: Arc<dyn ApplicationToolServices>,
-        timer: OmniTimer<C>,
-    ) -> Self {
+    pub fn new(camera: K, services: Arc<dyn ApplicationToolServices>, timer: OmniTimer<C>) -> Self {
         Self {
             timer: Arc::new(Mutex::new(timer)),
             camera,
@@ -306,10 +312,7 @@ impl<C: Fn() -> f64 + 'static, K: ApplicationCameraHost> ApplicationTools<C, K> 
 
     /// Queue one diagnostic operation (TS `queue`): failures
     /// print `Diagnostic: <message>` when [`Self::drain`] runs it.
-    pub fn queue(
-        &mut self,
-        operation: impl FnOnce() -> Result<(), String> + Send + 'static,
-    ) {
+    pub fn queue(&mut self, operation: impl FnOnce() -> Result<(), String> + Send + 'static) {
         self.pending.push(Box::new(operation));
     }
 
@@ -378,7 +381,11 @@ impl<C: Fn() -> f64 + 'static, K: ApplicationCameraHost> ApplicationTools<C, K> 
         buffer: &mut CommandBuffer,
         names: &mut Vec<String>,
     ) -> Result<(), String> {
-        check_free(buffer, DIAGNOSTIC_TOOL_COMMANDS, "Diagnostic command already registered")?;
+        check_free(
+            buffer,
+            DIAGNOSTIC_TOOL_COMMANDS,
+            "Diagnostic command already registered",
+        )?;
         let print_services = Arc::clone(&self.services);
         let registration = crate::app_hosts_a::register_diagnostic_tools(
             buffer,
@@ -386,7 +393,11 @@ impl<C: Fn() -> f64 + 'static, K: ApplicationCameraHost> ApplicationTools<C, K> 
             move |text: String| print_services.print(&text, None),
         );
         names.extend(registration.names);
-        check_free(buffer, RUNTIME_DIAGNOSTIC_COMMANDS, "Diagnostic command already registered")?;
+        check_free(
+            buffer,
+            RUNTIME_DIAGNOSTIC_COMMANDS,
+            "Diagnostic command already registered",
+        )?;
         let print_services = Arc::clone(&self.services);
         let registration = crate::app_hosts_a::register_runtime_diagnostics(
             buffer,
@@ -396,8 +407,7 @@ impl<C: Fn() -> f64 + 'static, K: ApplicationCameraHost> ApplicationTools<C, K> 
             move |text: String| print_services.print(&text, None),
         );
         names.extend(registration.names);
-        let renderer_names =
-            register_renderer_diagnostics(buffer, Arc::clone(&self.services))?;
+        let renderer_names = register_renderer_diagnostics(buffer, Arc::clone(&self.services))?;
         names.extend(renderer_names);
         Ok(())
     }
@@ -512,7 +522,9 @@ fn register_renderer_diagnostics(
 ) -> Result<Vec<String>, String> {
     for name in crate::renderer_diagnostics::DIAGNOSTIC_COMMANDS {
         if buffer.exists(name) {
-            return Err(format!("Renderer diagnostic command already registered: {name}"));
+            return Err(format!(
+                "Renderer diagnostic command already registered: {name}"
+            ));
         }
     }
     let mut names: Vec<String> = Vec::new();
@@ -527,10 +539,7 @@ fn register_renderer_diagnostics(
     Ok(names)
 }
 
-fn renderer_handler(
-    name: &str,
-    services: Arc<dyn ApplicationToolServices>,
-) -> CommandHandler {
+fn renderer_handler(name: &str, services: Arc<dyn ApplicationToolServices>) -> CommandHandler {
     use crate::renderer_diagnostics as diagnostics;
     let unknown = name.to_string();
     match name {

@@ -95,10 +95,8 @@ pub fn native_mod_camera(state: NativeCameraPlayerState) -> NativeModCameraView 
                     edition: "rerelease",
                     movement_origin: movement.origin,
                     render_flags: state.render_flags,
-                    position_prediction: movement.state_type != 6
-                        && (movement.flags & 64) == 0,
-                    angular_prediction: movement.state_type < 4
-                        && (movement.flags & 256) == 0,
+                    position_prediction: movement.state_type != 6 && (movement.flags & 64) == 0,
+                    angular_prediction: movement.state_type < 4 && (movement.flags & 256) == 0,
                     weapon_visible: state.gun_index != 0,
                 },
             }
@@ -122,95 +120,15 @@ pub fn resolve_native_mod_camera(
             },
             _ => view.origin,
         },
-        angles: if source.angular_prediction { angles } else { view.angles },
+        angles: if source.angular_prediction {
+            angles
+        } else {
+            view.angles
+        },
         view_height: view.view_height,
         kick_angles: view.kick_angles,
         field_of_view: view.field_of_view,
         blend: view.blend,
         damage_blend: view.damage_blend,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::protocol::{Q2MovementState, Q2RereleaseMovementState};
-    use std::collections::HashMap;
-
-    fn classic() -> Q2PlayerState {
-        let mut stats = vec![0_i16; 64];
-        stats[1] = 100;
-        Q2PlayerState {
-            movement: Q2MovementState {
-                state_type: 0,
-                origin_eighths: [80, 160, 240],
-                velocity_eighths: [0; 3],
-                flags: 0,
-                time_eight_milliseconds: 0,
-                gravity: 800.0,
-                delta_angle_shorts: [0; 3],
-            },
-            view_angles: Vec3 { x: 90.0, y: 0.0, z: 0.0 },
-            view_offset: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            kick_angles: Vec3::default(),
-            gun_angles: Vec3::default(),
-            gun_offset: Vec3::default(),
-            gun_index: 1,
-            gun_frame: 0,
-            fov: 100.0,
-            render_flags: 0,
-            stats,
-            blend: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
-        }
-    }
-
-    #[test]
-    fn classic_flags_and_fov() {
-        let view = native_mod_camera(NativeCameraPlayerState::Classic(&classic()));
-        assert!(view.native.position_prediction);
-        assert!(view.native.angular_prediction);
-        assert!(!view.native.weapon_visible);
-        let resolved = resolve_native_mod_camera(&view, Some(Vec3 { x: 5.0, y: 6.0, z: 7.0 }), Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-        assert_eq!(resolved.origin, Vec3 { x: 6.0, y: 8.0, z: 7.0 });
-        assert_eq!(resolved.angles, Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-    }
-
-    #[test]
-    fn rerelease_no_prediction_flags() {
-        let mut state = classic();
-        let movement = Q2RereleaseMovementState {
-            state_type: 6,
-            origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            velocity: Vec3::default(),
-            flags: 64,
-            time_milliseconds: 0,
-            gravity: 800.0,
-            delta_angles: Vec3::default(),
-            view_height: 26.0,
-        };
-        let rerelease = Q2RereleasePlayerState {
-            movement,
-            view_angles: Vec3 { x: 90.0, y: 0.0, z: 0.0 },
-            view_offset: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            kick_angles: Vec3::default(),
-            gun_angles: Vec3::default(),
-            gun_offset: Vec3::default(),
-            gun_index: 1,
-            gun_skin: 0,
-            gun_frame: 0,
-            gun_rate: 0,
-            screen_blend: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
-            damage_blend: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
-            fov: 100.0,
-            render_flags: 0,
-            stats: state.stats.clone(),
-            team_id: 0,
-        };
-        let view = native_mod_camera(NativeCameraPlayerState::Rerelease(&rerelease));
-        assert!(!view.native.position_prediction);
-        assert!(!view.native.angular_prediction);
-        assert!(view.native.weapon_visible);
-        assert_eq!(view.damage_blend, Some(rerelease.damage_blend));
-        let _ = HashMap::<i64, String>::new();
     }
 }

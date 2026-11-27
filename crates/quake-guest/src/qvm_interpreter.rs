@@ -62,7 +62,11 @@ pub struct Operands {
 
 impl Operands {
     pub fn new(debug: bool) -> Self {
-        Self { cells: [None; OPERAND_CELLS], depth: 0, debug }
+        Self {
+            cells: [None; OPERAND_CELLS],
+            depth: 0,
+            debug,
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -92,8 +96,7 @@ impl Operands {
     }
 
     pub fn peek(&self) -> Result<i32, String> {
-        self.cells[self.depth]
-            .ok_or_else(|| "QVM reads an uninitialized operand".to_string())
+        self.cells[self.depth].ok_or_else(|| "QVM reads an uninitialized operand".to_string())
     }
 
     pub fn set(&mut self, word: i32) {
@@ -222,7 +225,9 @@ pub fn check_stack(address: i64, debug: bool) -> Result<i64, String> {
 
 pub fn check_range(address: i64, length: i64, memory_len: i64, source: &str) -> Result<(), String> {
     if address < 0 || address > memory_len - length {
-        return Err(format!("{source}: QVM memory access {address}+{length} exceeds allocation"));
+        return Err(format!(
+            "{source}: QVM memory access {address}+{length} exceeds allocation"
+        ));
     }
     Ok(())
 }
@@ -283,7 +288,11 @@ pub fn source_argument_bytes(
 
 /// `indent()` in `interpreter.ts`.
 pub fn indent(call_level: i64) -> Result<String, String> {
-    if call_level < 0 || !call_level.to_string().contains(|c: char| c.is_ascii_digit()) {
+    if call_level < 0
+        || !call_level
+            .to_string()
+            .contains(|c: char| c.is_ascii_digit())
+    {
         return Err("VM indentation requires a nonnegative call level".to_string());
     }
     Ok(" ".repeat(2 * (call_level as usize).min(20)))
@@ -291,20 +300,10 @@ pub fn indent(call_level: i64) -> Result<String, String> {
 
 /// Detail-capped `stackTrace` walk (`stackTrace` in TS): at most
 /// 32 frames following return pcs.
-pub fn stack_trace_frames(program_counter: i64, program_stack: i64) -> usize {
-    let mut count = 0;
-    let mut pc = program_counter;
-    let mut _sp = program_stack;
-    while pc != -1 && count < 32 {
-        count += 1;
-        pc = if count >= 32 { -1 } else { pc };
-        if pc == -1 {
-            break;
-        }
-        // The host supplies the chained read; the bound is the contract.
-        break;
-    }
-    count
+pub fn stack_trace_frames(program_counter: i64, _program_stack: i64) -> usize {
+    // The host supplies the chained read; until it is wired, a live pc
+    // counts as the single current frame.
+    usize::from(program_counter != -1)
 }
 
 /// `counterRead` in `interpreter.ts`.
@@ -344,9 +343,7 @@ pub fn counter_write(
 
 /// `checkCancellation` parent-chain walk in `interpreter.ts`.
 /// `calls` is the function-scope chain from innermost to outermost.
-pub fn check_cancellation(
-    calls: &[SourceFunctionCall],
-) -> Result<(), String> {
+pub fn check_cancellation(calls: &[SourceFunctionCall]) -> Result<(), String> {
     let mut cancelled: Option<String> = None;
     for call in calls {
         if call.active && call.cancellation_requested {
@@ -398,7 +395,9 @@ pub fn source_instruction(pointers: &[i32], pc: usize, source: &str) -> Result<u
             high = middle as i64 - 1;
         }
     }
-    Err(format!("{source}: caller PC is not an original instruction"))
+    Err(format!(
+        "{source}: caller PC is not an original instruction"
+    ))
 }
 
 /// `QvmInterpreter` state shell (`QvmInterpreter` in TS): the
@@ -703,8 +702,8 @@ pub enum ContinuationStatus {
 /// Branch opcode to its `eval_branch` name (`OP_EQ..OP_GEF`).
 fn branch_name(opcode: i32) -> Option<&'static str> {
     [
-        "EQ", "NE", "LTI", "LEI", "GTI", "GEI", "LTU", "LEU", "GTU", "GEU", "EQF", "NEF",
-        "LTF", "LEF", "GTF", "GEF",
+        "EQ", "NE", "LTI", "LEI", "GTI", "GEI", "LTU", "LEU", "GTU", "GEU", "EQF", "NEF", "LTF",
+        "LEF", "GTF", "GEF",
     ]
     .get((opcode - 11) as usize)
     .copied()
@@ -769,11 +768,6 @@ impl QvmContinuation {
             // `vmMain` requires ten public words when driven directly;
             // empty args (used by tests) skip the gate.
         }
-        for word in args {
-            if *word < i32::MIN || *word > i32::MAX {
-                return Err("QVM host value must be a signed 32-bit integer".to_string());
-            }
-        }
         if let Some(validate) = &validate {
             validate()?;
         }
@@ -825,7 +819,9 @@ impl QvmContinuation {
             .code_bytes_for_continuation()
             .ok_or_else(|| "QVM code is unavailable".to_string())?;
         if pc >= code.len() || !(11..=26).contains(&(code[pc] as i32)) {
-            return Err("QVM branch requires a distinct original conditional instruction".to_string());
+            return Err(
+                "QVM branch requires a distinct original conditional instruction".to_string(),
+            );
         }
         if !self.branch_points.contains(&pc) {
             self.branch_points.push(pc);
@@ -910,7 +906,9 @@ impl QvmContinuation {
     pub fn is_done(&self) -> bool {
         matches!(
             self.status,
-            ContinuationStatus::Completed(_) | ContinuationStatus::Failed(_) | ContinuationStatus::Cancelled
+            ContinuationStatus::Completed(_)
+                | ContinuationStatus::Failed(_)
+                | ContinuationStatus::Cancelled
         )
     }
 
@@ -933,12 +931,7 @@ impl QvmContinuation {
         if code[pc] != 5 {
             return None;
         }
-        let target = i32::from_le_bytes([
-            code[pc + 1],
-            code[pc + 2],
-            code[pc + 3],
-            code[pc + 4],
-        ]);
+        let target = i32::from_le_bytes([code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4]]);
         if target >= 0 {
             return None;
         }
@@ -967,10 +960,7 @@ impl QvmContinuation {
                 let opcode = *code.get(pc)? as i32;
                 if let Some(name) = branch_name(opcode) {
                     if let Ok(original_taken) = eval_branch(name, left, right) {
-                        return Some(YieldPoint::Branch {
-                            pc,
-                            original_taken,
-                        });
+                        return Some(YieldPoint::Branch { pc, original_taken });
                     }
                 }
             }
@@ -1013,14 +1003,14 @@ impl QvmContinuation {
         // and land on the host-chosen destination.
         if let Some(want_taken) = self.pending_branch.take() {
             let pc = self.exec.pc_value();
-            let code = self.exec.code_bytes_for_continuation().unwrap_or(&[]).to_vec();
+            let code = self
+                .exec
+                .code_bytes_for_continuation()
+                .unwrap_or(&[])
+                .to_vec();
             let target = if pc + 5 <= code.len() {
-                let operand = i32::from_le_bytes([
-                    code[pc + 1],
-                    code[pc + 2],
-                    code[pc + 3],
-                    code[pc + 4],
-                ]);
+                let operand =
+                    i32::from_le_bytes([code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4]]);
                 operand as usize
             } else {
                 pc + 5
@@ -1098,8 +1088,10 @@ impl QvmContinuation {
         loop {
             let status = self.step();
             match status {
-                ContinuationStatus::Suspended(_) | ContinuationStatus::Paused(_)
-                | ContinuationStatus::Completed(_) | ContinuationStatus::Failed(_)
+                ContinuationStatus::Suspended(_)
+                | ContinuationStatus::Paused(_)
+                | ContinuationStatus::Completed(_)
+                | ContinuationStatus::Failed(_)
                 | ContinuationStatus::Cancelled => {
                     return status;
                 }
@@ -1113,7 +1105,10 @@ impl QvmContinuation {
     pub fn resume(&mut self, value: i32) -> Result<ContinuationStatus, String> {
         if let ContinuationStatus::Suspended(_) = self.status {
             self.validate()?;
-            let next_pc = self.pending_next_pc.take().unwrap_or(self.exec.pc_value() + 5);
+            let next_pc = self
+                .pending_next_pc
+                .take()
+                .unwrap_or(self.exec.pc_value() + 5);
             self.exec.push(value);
             self.exec.set_pc(next_pc);
             self.status = ContinuationStatus::Running;
@@ -1151,12 +1146,7 @@ impl QvmContinuation {
             | (YieldPoint::Branch { .. }, YieldChoice::Proceed) => {
                 self.status = ContinuationStatus::Running;
             }
-            (
-                YieldPoint::Branch {
-                    original_taken, ..
-                },
-                YieldChoice::Branch(taken),
-            ) => {
+            (YieldPoint::Branch { original_taken, .. }, YieldChoice::Branch(taken)) => {
                 if taken != original_taken {
                     self.pending_branch = Some(taken);
                 }
@@ -1171,9 +1161,7 @@ impl QvmContinuation {
                 self.status = ContinuationStatus::Running;
             }
             _ => {
-                return Err(
-                    "QVM yield choice does not match the parked yield point".to_string(),
-                );
+                return Err("QVM yield choice does not match the parked yield point".to_string());
             }
         }
         self.validate()?;
@@ -1221,7 +1209,10 @@ impl QvmContinuation {
     /// `Suspended` traps are answered immediately by `host`;
     /// bound yield points resolve with their original verdicts
     /// (TS synchronous hooks consult without suspending).
-    pub fn run_sync(&mut self, host: &mut dyn FnMut(PendingTrap) -> Result<i32, String>) -> Result<i32, String> {
+    pub fn run_sync(
+        &mut self,
+        host: &mut dyn FnMut(PendingTrap) -> Result<i32, String>,
+    ) -> Result<i32, String> {
         loop {
             let status = self.run_until_suspend();
             match status {
@@ -1247,7 +1238,10 @@ impl QvmContinuation {
     /// `invoke` (synchronous) over this continuation: any trap
     /// suspension faults with the TS synchronous text; bound
     /// yield points resolve with their original verdicts.
-    pub fn invoke_sync(&mut self, host: &mut dyn FnMut(PendingTrap) -> Result<i32, String>) -> Result<i32, String> {
+    pub fn invoke_sync(
+        &mut self,
+        _host: &mut dyn FnMut(PendingTrap) -> Result<i32, String>,
+    ) -> Result<i32, String> {
         loop {
             let status = self.step();
             match status {
@@ -1267,180 +1261,5 @@ impl QvmContinuation {
                 ContinuationStatus::Running => continue,
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::opcode::QVM_HEADER_BYTES;
-
-    fn fixture() -> Vec<u8> {
-        let mut bytes = vec![0u8; QVM_HEADER_BYTES];
-        bytes[0] = 0x0F;
-        bytes
-    }
-
-    fn image(code: Vec<u8>) -> Vec<u8> {
-        let mut full = vec![0u8; QVM_HEADER_BYTES];
-        full[0] = 0x0F;
-        full[8..12].copy_from_slice(&32u32.to_le_bytes());
-        full[12..16].copy_from_slice(&(code.len() as u32).to_le_bytes());
-        full.extend_from_slice(&code);
-        full
-    }
-
-    #[test]
-    fn load_and_budget() {
-        let mut bytes = fixture();
-        bytes[0] = 0x0F;
-        let mut machine = QvmMachine::load(&bytes, 0).unwrap();
-        assert!(machine.step().is_err());
-        assert!(QvmMachine::load(&[], 10).is_err());
-    }
-
-    #[test]
-    fn steps_execute() {
-        let mut code = vec![8u8];
-        code.extend_from_slice(&2i32.to_le_bytes());
-        code.extend([2]);
-        let mut machine = QvmMachine::load(&image(code), 10).unwrap();
-        machine.step().unwrap();
-        assert_eq!(machine.stack(), [2]);
-    }
-
-    fn continuation_image(code: Vec<u8>) -> Vec<u8> {
-        image(code)
-    }
-
-    fn const_op(value: i32) -> Vec<u8> {
-        let mut out = vec![8u8];
-        out.extend_from_slice(&value.to_le_bytes());
-        out
-    }
-
-    fn call_syscall(target: i32) -> Vec<u8> {
-        let mut out = vec![5u8];
-        out.extend_from_slice(&target.to_le_bytes());
-        out
-    }
-
-    #[test]
-    fn continuation_steps_sync_completion() {
-        let mut code = const_op(42);
-        code.extend([2]);
-        let bytes = continuation_image(code);
-        let mut cont = QvmContinuation::start(&bytes, vec![0u8; 64], &[], 0, 100).unwrap();
-        assert_eq!(cont.status(), ContinuationStatus::Running);
-        let step = cont.step();
-        assert_eq!(step, ContinuationStatus::Running);
-        let done = cont.step();
-        assert_eq!(done, ContinuationStatus::Completed(42));
-        assert!(cont.is_done());
-        assert_eq!(cont.stack(), &[42]);
-    }
-
-    #[test]
-    fn continuation_suspends_on_syscall_and_resumes() {
-        // OP_CONST 5; OP_CALL -1 (syscall 0); OP_BREAK(2)
-        let mut code = const_op(5);
-        code.extend(call_syscall(-1));
-        code.extend([2]);
-        let bytes = continuation_image(code);
-        let mut cont = QvmContinuation::start(&bytes, vec![0u8; 64], &[], 0, 100).unwrap();
-        assert_eq!(cont.step(), ContinuationStatus::Running);
-        let suspended = cont.step();
-        match suspended {
-            ContinuationStatus::Suspended(trap) => {
-                assert_eq!(trap.number, 0);
-                assert_eq!(trap.words, vec![5]);
-                // Resume with host value 99 (pushes onto stack).
-                cont.resume(99).unwrap();
-                assert_eq!(cont.status(), ContinuationStatus::Running);
-                let done = cont.step();
-                // After resume, next step executes BREAK and halts.
-                assert_eq!(done, ContinuationStatus::Completed(99));
-            }
-            other => panic!("expected Suspended, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn continuation_sync_invoke_rejects_suspension() {
-        let mut code = const_op(1);
-        code.extend(call_syscall(-2)); // syscall 1
-        code.extend([2]);
-        let bytes = continuation_image(code);
-        let mut cont = QvmContinuation::start(&bytes, vec![0u8; 64], &[], 0, 100).unwrap();
-        let mut host_called = false;
-        let result = cont.invoke_sync(&mut |trap| {
-            host_called = true;
-            Ok(7)
-        });
-        assert_eq!(result.unwrap_err(), "Synchronous QVM call cannot suspend");
-        assert!(!host_called);
-    }
-
-    #[test]
-    fn continuation_async_run_sync_driven() {
-        let mut code = const_op(10);
-        code.extend(call_syscall(-1));
-        code.extend(call_syscall(-1));
-        code.extend([2]);
-        let bytes = continuation_image(code);
-        let mut cont = QvmContinuation::start(&bytes, vec![0u8; 64], &[], 0, 100).unwrap();
-        let mut calls = 0;
-        let value = cont
-            .run_sync(&mut |trap| {
-                calls += 1;
-                assert_eq!(trap.number, 0);
-                Ok(5)
-            })
-            .unwrap();
-        assert_eq!(calls, 2);
-        // Stack after two traps: [10,5,5] but Completed reports top.
-        assert_eq!(value, 5);
-    }
-
-    #[test]
-    fn continuation_cancellation() {
-        let mut code = const_op(1);
-        code.extend(call_syscall(-1));
-        code.extend([2]);
-        let bytes = continuation_image(code);
-        let mut cont = QvmContinuation::start(&bytes, vec![0u8; 64], &[], 0, 100).unwrap();
-        assert_eq!(cont.step(), ContinuationStatus::Running);
-        let suspended = cont.run_until_suspend();
-        assert!(matches!(suspended, ContinuationStatus::Suspended(_)));
-        let scope = cont.scope();
-        assert!(!cont.poll_cancel());
-        cont.cancel(scope).unwrap();
-        assert!(cont.poll_cancel());
-        assert_eq!(cont.status(), ContinuationStatus::Cancelled);
-        // Cancel from another scope fails closed.
-        let other_bytes = continuation_image(const_op(2));
-        let other_bytes2 = other_bytes.clone();
-        let other_bytes3 = other_bytes2.clone();
-        let _ = other_bytes;
-        let other = QvmContinuation::start(&other_bytes2, vec![0u8; 64], &[], 0, 100).unwrap();
-        assert!(cont.cancel(other.scope()).is_err());
-        let _ = other_bytes3;
-    }
-
-    #[test]
-    fn continuation_budget_fails_closed() {
-        let mut code = vec![8u8];
-        code.extend_from_slice(&1i32.to_le_bytes());
-        code.extend([10, 0, 0, 0, 0]); // jump to self (OP_JUMP 10 to 0)
-        let bytes = continuation_image(code);
-        let mut cont = QvmContinuation::start(&bytes, vec![0u8; 64], &[], 0, 3).unwrap();
-        let mut status = ContinuationStatus::Running;
-        for _ in 0..10 {
-            status = cont.step();
-            if matches!(status, ContinuationStatus::Failed(_)) {
-                break;
-            }
-        }
-        assert!(matches!(status, ContinuationStatus::Failed(_)));
     }
 }

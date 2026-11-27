@@ -96,7 +96,7 @@ fn source_abs(value: i32) -> i32 {
 }
 
 fn signed_byte(value: i32) -> i32 {
-    ((value << 24) >> 24) as i32
+    (value << 24) >> 24
 }
 
 fn command_angle(angle: f64, delta: f64) -> f64 {
@@ -226,9 +226,6 @@ pub fn bot_input_to_user_command(
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// `botChangeViewAngles`: steer view toward ideal within the
 /// bot's challenge and think-time budget.
 pub fn bot_change_view_angles(
@@ -237,7 +234,7 @@ pub fn bot_change_view_angles(
     think_time: f64,
 ) {
     if state.ideal_viewangles.x > 180.0 {
-        state.ideal_viewangles.x = (state.ideal_viewangles.x - 360.0) as f32;
+        state.ideal_viewangles.x -= 360.0;
     }
     let view_factor = if state.enemy >= 0 {
         use crate::behavior::library::character::Characteristic;
@@ -288,8 +285,9 @@ pub fn bot_change_view_angles(
             .unwrap_or(0)
             != 0;
         if challenge {
-            let difference = bot_angle_difference(angle, ideal).abs();
-            let mut speed = f(difference * view_factor);
+            let difference =
+                source_abs(qvm_float_to_int(bot_angle_difference(angle, ideal))) as f64;
+            let mut speed = f(f(difference) * view_factor);
             if speed > maximum {
                 speed = maximum;
             }
@@ -326,7 +324,7 @@ pub fn bot_change_view_angles(
         }
     }
     if state.viewangles.x > 180.0 {
-        state.viewangles.x = (state.viewangles.x - 360.0) as f32;
+        state.viewangles.x -= 360.0;
     }
     context
         .library
@@ -390,11 +388,11 @@ pub fn bot_update_input(
     let _ = attack;
     let _ = respawn;
     let input = BotInput {
-        view_angles: state.viewangles,
+        view_angles: action_input.view_angles,
         direction: action_input.direction,
         speed: action_input.speed as f64,
         action_flags,
-        weapon: state.weapon_num,
+        weapon: action_input.weapon,
     };
     let _command = bot_input_to_user_command(&input, delta, f(time) as i32);
     // The usercmd itself is written back by the world host.

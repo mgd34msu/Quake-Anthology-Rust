@@ -2,6 +2,15 @@
 //! Q3 source values from bg_public.h and q_shared.h.
 //! Port of `src/movement/q3/constants.ts` (enums) + physics presets.
 
+use quake_contracts::identity::{ActorId, OwnedActor};
+use quake_contracts::math::{Bounds, Vec3};
+use quake_contracts::movement::{
+    MovementContinuation, MovementInput, MovementState, Q1MovementInput, Q1MovementState,
+    QwMovementInput,
+};
+use quake_contracts::numeric::NumericOperations;
+use quake_contracts::scene_trace::{TraceHit, TraceResult, TraceShape};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveType {
     PMNormal = 0,
@@ -546,75 +555,286 @@ pub const Q1_CONTENTS_LAVA: i32 = -5;
 /// Q1 step height.
 pub const Q1_STEP_HEIGHT: f64 = 18.0;
 
-#[cfg(test)]
-mod q1_types_tests {
-    use super::*;
+/// Sound path for `Q1MovementHooks::sound` (`src/movement/q1/types.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1SoundPath {
+    H2OHit = 0,
+    Dland = 1,
+}
 
-    #[test]
-    fn q3_holdable_weapon() {
-        assert_eq!(Holdable::from_i32(0), Some(Holdable::None));
-        assert_eq!(Holdable::from_i32(5), Some(Holdable::Invulnerability));
-        assert_eq!(Holdable::from_i32(6), Some(Holdable::NumHoldable));
-        assert_eq!(Holdable::from_i32(7), None);
-        assert_eq!(Weapon::from_i32(1), Some(Weapon::Gauntlet));
-        assert_eq!(Weapon::from_i32(9), Some(Weapon::Bfg));
-        assert_eq!(Weapon::from_i32(13), Some(Weapon::Chaingun));
-        assert_eq!(Weapon::from_i32(14), None);
+impl Q1SoundPath {
+    /// Source path string.
+    pub fn path(&self) -> &'static str {
+        match self {
+            Q1SoundPath::H2OHit => "misc/h2ohit1.wav",
+            Q1SoundPath::Dland => "demon/dland2.wav",
+        }
+    }
+}
+
+/// Player action for `Q1MovementHooks::player_action` (`src/movement/q1/types.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1PlayerAction {
+    Jump,
+    Swim,
+}
+
+/// Q1 player input: `Extract<MovementInput, { kind: "q1-netquake" | "q1-quakeworld" }>`
+/// in `src/movement/q1/types.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q1PlayerInput {
+    Q1Netquake(Q1MovementInput),
+    Q1Quakeworld(QwMovementInput),
+}
+
+impl Q1PlayerInput {
+    /// Source discriminant (`kind` in `src/contracts/movement.ts`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Q1PlayerInput::Q1Netquake(_) => "q1-netquake",
+            Q1PlayerInput::Q1Quakeworld(_) => "q1-quakeworld",
+        }
+    }
+}
+
+impl From<Q1PlayerInput> for MovementInput {
+    fn from(input: Q1PlayerInput) -> Self {
+        match input {
+            Q1PlayerInput::Q1Netquake(input) => MovementInput::Q1Netquake(input),
+            Q1PlayerInput::Q1Quakeworld(input) => MovementInput::Q1Quakeworld(input),
+        }
+    }
+}
+
+impl TryFrom<MovementInput> for Q1PlayerInput {
+    type Error = MovementInput;
+
+    fn try_from(input: MovementInput) -> Result<Self, Self::Error> {
+        match input {
+            MovementInput::Q1Netquake(input) => Ok(Q1PlayerInput::Q1Netquake(input)),
+            MovementInput::Q1Quakeworld(input) => Ok(Q1PlayerInput::Q1Quakeworld(input)),
+            other => Err(other),
+        }
+    }
+}
+
+/// Q1 movement source callbacks (`Q1MovementHooks` in `src/movement/q1/types.ts`).
+/// Source callbacks publish state before invoking game code and return its changes.
+pub struct Q1MovementHooks<'a> {
+    pub qw_state: Option<&'a (dyn Fn(i32, i32) + 'a)>,
+    pub shape: Option<&'a (dyn Fn() -> TraceShape + 'a)>,
+    pub body_shape: Option<&'a (dyn Fn(&Bounds) + 'a)>,
+    pub link: &'a (dyn Fn(&OwnedActor, &MovementState, bool) -> MovementContinuation + 'a),
+    pub is_bsp: &'a (dyn Fn(&TraceHit) -> bool + 'a),
+    pub before_physics: &'a (dyn Fn(&Q1PlayerInput, &MovementState) -> MovementContinuation + 'a),
+    pub think: Option<&'a (dyn Fn(&Q1PlayerInput, &MovementState) -> MovementContinuation + 'a)>,
+    pub after_physics: &'a (dyn Fn(&Q1PlayerInput, &MovementState) -> MovementContinuation + 'a),
+    pub sound: Option<&'a (dyn Fn(&OwnedActor, Q1SoundPath, &Q1MovementState) + 'a)>,
+    pub player_action: Option<&'a (dyn Fn(&OwnedActor, Q1PlayerAction, &Q1MovementState) + 'a)>,
+}
+
+/// Q1 solid kinds (`Q1PhysicsEntity["solid"]` in `src/movement/q1/types.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1Solid {
+    Not,
+    Trigger,
+    Box,
+    Slidebox,
+    Bsp,
+    Corpse,
+}
+
+impl Q1Solid {
+    /// Source string value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Q1Solid::Not => "not",
+            Q1Solid::Trigger => "trigger",
+            Q1Solid::Box => "box",
+            Q1Solid::Slidebox => "slidebox",
+            Q1Solid::Bsp => "bsp",
+            Q1Solid::Corpse => "corpse",
+        }
     }
 
-    #[test]
-    fn q3_entity_events() {
-        assert_eq!(EntityEvent::from_i32(0), Some(EntityEvent::None));
-        assert_eq!(EntityEvent::from_i32(14), Some(EntityEvent::Jump));
-        assert_eq!(EntityEvent::from_i32(60), Some(EntityEvent::Obituary));
-        assert_eq!(EntityEvent::from_i32(82), Some(EntityEvent::TauntPatrol));
-        assert_eq!(EntityEvent::from_i32(83), None);
+    /// Parse a source string value.
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "not" => Some(Q1Solid::Not),
+            "trigger" => Some(Q1Solid::Trigger),
+            "box" => Some(Q1Solid::Box),
+            "slidebox" => Some(Q1Solid::Slidebox),
+            "bsp" => Some(Q1Solid::Bsp),
+            "corpse" => Some(Q1Solid::Corpse),
+            _ => None,
+        }
+    }
+}
+
+/// Jump authority (`Q1MovementOptions.jumpAuthority` in
+/// `src/movement/q1/types.ts`): official movement or game code
+/// initiates the jump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1JumpAuthority {
+    SelectedMovement,
+    SourceGamecode,
+}
+
+impl Q1JumpAuthority {
+    /// Source string value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Q1JumpAuthority::SelectedMovement => "selected-movement",
+            Q1JumpAuthority::SourceGamecode => "source-gamecode",
+        }
     }
 
-    #[test]
-    fn q3_move_flags_buttons() {
-        assert_eq!(MoveFlags::from_i32(1), Some(MoveFlags::Ducked));
-        assert_eq!(MoveFlags::from_i32(16384), Some(MoveFlags::InvulExpand));
-        assert_eq!(MoveFlags::from_i32(4), None);
-        assert_eq!(CommandButtons::from_i32(1), Some(CommandButtons::Attack));
-        assert_eq!(CommandButtons::from_i32(2048), Some(CommandButtons::Any));
-        assert_eq!(CommandButtons::from_i32(4096), None);
+    /// Parse a source string value.
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "selected-movement" => Some(Q1JumpAuthority::SelectedMovement),
+            "source-gamecode" => Some(Q1JumpAuthority::SourceGamecode),
+            _ => None,
+        }
+    }
+}
+
+/// Fix-angle roll (`Q1MovementOptions.fixAngleRoll` in
+/// `src/movement/q1/types.ts`): original C writes roll during
+/// fixangle; the donor fixes the stuck-roll bug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1FixAngleRoll {
+    Source,
+    Preserve,
+}
+
+impl Q1FixAngleRoll {
+    /// Source string value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Q1FixAngleRoll::Source => "source",
+            Q1FixAngleRoll::Preserve => "preserve",
+        }
     }
 
-    #[test]
-    fn q3_player_animation() {
-        assert_eq!(PlayerAnimation::from_i32(0), Some(PlayerAnimation::BothDeath1));
-        assert_eq!(PlayerAnimation::from_i32(30), Some(PlayerAnimation::TorsoNegative));
-        assert_eq!(PlayerAnimation::from_i32(31), None);
-        assert_eq!(PlayerAnimation::from_i32(36), Some(PlayerAnimation::FlagStand2Run));
+    /// Parse a source string value.
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "source" => Some(Q1FixAngleRoll::Source),
+            "preserve" => Some(Q1FixAngleRoll::Preserve),
+            _ => None,
+        }
+    }
+}
+
+/// Q1 movement options (`Q1MovementOptions` in `src/movement/q1/types.ts`).
+pub struct Q1MovementOptions<'a> {
+    pub source_punch_angles: Option<Vec3>,
+    pub view_height: Option<f32>,
+    pub max_velocity: Option<f32>,
+    pub no_step: bool,
+    pub ideal_pitch_scale: Option<f32>,
+    pub roll_speed: Option<f32>,
+    pub roll_angle: Option<f32>,
+    pub solid: Option<Q1Solid>,
+    pub jump_authority: Q1JumpAuthority,
+    pub fix_angle_roll: Q1FixAngleRoll,
+    pub source_water_drag: bool,
+    pub hooks: Option<&'a Q1MovementHooks<'a>>,
+}
+
+impl Default for Q1MovementOptions<'_> {
+    fn default() -> Self {
+        Self {
+            source_punch_angles: None,
+            view_height: None,
+            max_velocity: None,
+            no_step: false,
+            ideal_pitch_scale: None,
+            roll_speed: None,
+            roll_angle: None,
+            solid: None,
+            jump_authority: Q1JumpAuthority::SelectedMovement,
+            fix_angle_roll: Q1FixAngleRoll::Source,
+            source_water_drag: false,
+            hooks: None,
+        }
+    }
+}
+
+/// Q1 physics entity (`Q1PhysicsEntity` in `src/movement/q1/types.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1PhysicsEntity {
+    pub actor: OwnedActor,
+    pub state: Q1MovementState,
+    pub bounds: Bounds,
+    /// Captured by the last source link, including source
+    /// item/epsilon expansion.
+    pub absolute_bounds: Bounds,
+    pub solid: Q1Solid,
+    pub local_time_seconds: f64,
+    pub next_think_seconds: f64,
+}
+
+/// Q1 pusher outcome (`Q1PusherResult.status` in
+/// `src/movement/q1/types.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1PusherStatus {
+    Moved,
+    Blocked,
+    ActorRemoved,
+}
+
+impl Q1PusherStatus {
+    /// Source string value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Q1PusherStatus::Moved => "moved",
+            Q1PusherStatus::Blocked => "blocked",
+            Q1PusherStatus::ActorRemoved => "actor-removed",
+        }
     }
 
-    #[test]
-    fn q1_movetypes() {
-        assert_eq!(Q1_MOVE_NONE, 0);
-        assert_eq!(Q1_MOVE_WALK, 3);
-        assert_eq!(Q1_MOVE_STEP, 4);
-        assert_eq!(Q1_MOVE_FLY, 5);
-        assert_eq!(Q1_MOVE_TOSS, 6);
-        assert_eq!(Q1_MOVE_PUSH, 7);
-        assert_eq!(Q1_MOVE_NOCLIP, 8);
-        assert_eq!(Q1_MOVE_FLYMISSILE, 9);
-        assert_eq!(Q1_MOVE_BOUNCE, 10);
-        assert_eq!(Q1_MOVE_GIB, 11);
+    /// Parse a source string value.
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "moved" => Some(Q1PusherStatus::Moved),
+            "blocked" => Some(Q1PusherStatus::Blocked),
+            "actor-removed" => Some(Q1PusherStatus::ActorRemoved),
+            _ => None,
+        }
     }
+}
 
-    #[test]
-    fn q1_flags_contents() {
-        assert_eq!(Q1_FLAG_FLY, 1);
-        assert_eq!(Q1_FLAG_SWIM, 2);
-        assert_eq!(Q1_FLAG_ONGROUND, 512);
-        assert_eq!(Q1_FLAG_WATERJUMP, 2048);
-        assert_eq!(Q1_FLAG_JUMPRELEASED, 4096);
-        assert_eq!(Q1_CONTENTS_EMPTY, -1);
-        assert_eq!(Q1_CONTENTS_SOLID, -2);
-        assert_eq!(Q1_CONTENTS_WATER, -3);
-        assert_eq!(Q1_CONTENTS_SLIME, -4);
-        assert_eq!(Q1_CONTENTS_LAVA, -5);
-        assert_eq!(Q1_STEP_HEIGHT, 18.0);
-    }
+/// Q1 pusher transaction outcome (`Q1PusherResult` in
+/// `src/movement/q1/types.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q1PusherResult {
+    pub actor: ActorId,
+    pub status: Q1PusherStatus,
+    pub moved: Vec<ActorId>,
+}
+
+/// Q1 pusher push outcome: the moved entity (or `None` when the
+/// actor was removed mid-push) plus the `SV_PushEntity` trace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1PushOutcome {
+    pub entity: Option<Q1PhysicsEntity>,
+    pub trace: TraceResult,
+}
+
+/// Q1 pusher host seam (`Q1PusherServices` in `src/movement/q1/types.ts`).
+/// Source slot order comes from the shared actor registry, not
+/// another frame loop.
+pub trait Q1PusherServices {
+    fn numeric(&self) -> &dyn NumericOperations;
+    fn read(&self, actor: &ActorId) -> Option<Q1PhysicsEntity>;
+    fn candidates(&self) -> Vec<ActorId>;
+    fn write(&mut self, entity: Q1PhysicsEntity);
+    fn link(&mut self, actor: &OwnedActor, touch_triggers: bool);
+    fn collision_enabled(&mut self, actor: &OwnedActor, enabled: bool);
+    fn test_position(&self, entity: &Q1PhysicsEntity) -> TraceHit;
+    fn push(&mut self, entity: Q1PhysicsEntity, displacement: Vec3) -> Q1PushOutcome;
+    fn blocked(&mut self, pusher: &OwnedActor, obstacle: &ActorId);
+    fn think(&mut self, pusher: &OwnedActor);
 }

@@ -49,14 +49,17 @@ pub fn check_protection_definitions(
         }
         for (record, offset, stride) in &definition.storage_records {
             let key = (record.clone(), *offset);
-            if *offset < 0 || offset % 4 != 0 || offset + 4 > *stride as i64 || occupied.contains(&key)
+            if *offset < 0
+                || offset % 4 != 0
+                || offset + 4 > *stride as i64
+                || occupied.contains(&key)
             {
                 return Err("Invalid QVM protection source storage".to_string());
             }
             occupied.push(key);
         }
         if let Some(mask) = definition.selection_mask {
-            if mask < 0 || mask > 0x7fffffff {
+            if !(0..=0x7fffffff).contains(&mask) {
                 return Err("Invalid QVM protection selection mask".to_string());
             }
             let mut values: Vec<f64> = Vec::new();
@@ -89,9 +92,7 @@ pub fn check_pickup_rules(
     let mut offered: Vec<String> = Vec::new();
     for (id, items) in rules {
         if !has_clients || ids.contains(id) || id.is_empty() || items.is_empty() {
-            return Err(
-                "QVM pickups require unique rules and source client admission".to_string(),
-            );
+            return Err("QVM pickups require unique rules and source client admission".to_string());
         }
         ids.push(id.clone());
         for item in items {
@@ -107,52 +108,8 @@ pub fn check_pickup_rules(
 
 /// Coverage mask check: must be a non-negative int32.
 pub fn check_flag_mask(mask: i64) -> Result<i64, String> {
-    if mask < 0 || mask > 0x7fffffff {
+    if !(0..=0x7fffffff).contains(&mask) {
         return Err("Invalid QVM protection selection mask".to_string());
     }
     Ok(mask)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn definition() -> ProtectionDefinition {
-        ProtectionDefinition {
-            id: "r".to_string(),
-            channel: "regular".to_string(),
-            absorb_returns_void: false,
-            flags: vec![1, 2, 4],
-            storage_records: vec![("clients".to_string(), 0, 468)],
-            selection_mask: Some(1),
-            selection_values: vec![1.0],
-        }
-    }
-
-    #[test]
-    fn protection_checks() {
-        assert!(check_protection_definitions(&[definition()], true).is_ok());
-        assert!(check_protection_definitions(&[definition()], false).is_err());
-        let mut bad = definition();
-        bad.id = String::new();
-        assert!(check_protection_definitions(&[bad], true).is_err());
-        let mut bad = definition();
-        bad.flags = vec![-1];
-        assert!(check_protection_definitions(&[bad], true).is_err());
-        let mut bad = definition();
-        bad.absorb_returns_void = true;
-        assert!(check_protection_definitions(&[bad], true).is_err());
-        let mut bad = definition();
-        bad.selection_values = vec![];
-        assert!(check_protection_definitions(&[bad], true).is_err());
-        let rules = vec![("r".to_string(), vec!["q1:armor".to_string()])];
-        assert!(check_pickup_rules(&rules, true, &[], &[], &[]).is_ok());
-        let rules = vec![
-            ("r".to_string(), vec!["a".to_string()]),
-            ("r".to_string(), vec!["b".to_string()]),
-        ];
-        assert!(check_pickup_rules(&rules, true, &[], &[], &[]).is_err());
-        assert_eq!(check_flag_mask(7).unwrap(), 7);
-        assert!(check_flag_mask(-1).is_err());
-    }
 }

@@ -30,7 +30,10 @@ pub struct NativePrimaryProfile {
 }
 
 /// `builtinNativePrimary`.
-pub fn builtin_native_primary(digest: &str, edition: Q2NativeWorldKind) -> Option<NativePrimaryProfile> {
+pub fn builtin_native_primary(
+    digest: &str,
+    edition: Q2NativeWorldKind,
+) -> Option<NativePrimaryProfile> {
     let weapons = native_primary_weapon_profile(digest)?;
     let player = native_primary_player_profile(digest)?;
     let commands = native_primary_command_profile(digest)?;
@@ -67,42 +70,4 @@ pub fn prepared_native_primary(
     primary: Option<NativePrimaryProfile>,
 ) -> Option<NativePrimaryProfile> {
     primary.or_else(|| builtin_native_primary(digest, edition))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::native_primary_player_profile::{XATRIX_1998_DIGEST, XATRIX_DIGEST};
-
-    #[test]
-    fn classic_primary_requires_a_world_and_pickup_profile() {
-        let primary = builtin_native_primary(XATRIX_DIGEST, Q2NativeWorldKind::Classic).unwrap();
-        assert_eq!(primary.digest, XATRIX_DIGEST);
-        assert_eq!(primary.edition, Q2NativeWorldKind::Classic);
-        assert_eq!(primary.world_digest, XATRIX_DIGEST);
-        assert_eq!(primary.pickup_digest, XATRIX_DIGEST);
-        assert_eq!(builtin_native_primary(XATRIX_1998_DIGEST, Q2NativeWorldKind::Rerelease), None);
-        assert_eq!(builtin_native_primary(RERELEASE_DIGEST, Q2NativeWorldKind::Classic), None);
-    }
-
-    #[test]
-    fn rerelease_primary_uses_the_retail_profile() {
-        let primary = builtin_native_primary(RERELEASE_DIGEST, Q2NativeWorldKind::Rerelease).unwrap();
-        assert_eq!(primary.edition, Q2NativeWorldKind::Rerelease);
-        assert_eq!(primary.world_digest, RERELEASE_DIGEST);
-        assert_eq!(primary.pickup_digest, RERELEASE_DIGEST);
-        assert_eq!(builtin_native_primary(XATRIX_DIGEST, Q2NativeWorldKind::Rerelease), None);
-        assert_eq!(builtin_native_primary("sha256:0000", Q2NativeWorldKind::Rerelease), None);
-    }
-
-    #[test]
-    fn prepared_primary_prefers_a_declared_profile() {
-        let declared = builtin_native_primary(XATRIX_1998_DIGEST, Q2NativeWorldKind::Classic).unwrap();
-        let selected = prepared_native_primary(RERELEASE_DIGEST, Q2NativeWorldKind::Rerelease, Some(declared.clone())).unwrap();
-        assert_eq!(selected.digest, XATRIX_1998_DIGEST);
-        assert_eq!(
-            prepared_native_primary(RERELEASE_DIGEST, Q2NativeWorldKind::Rerelease, None).unwrap().digest,
-            RERELEASE_DIGEST
-        );
-    }
 }

@@ -14,7 +14,8 @@
 
 use crate::q2_missionpack_live_ai::is_live_ai;
 use crate::q2_monster_ai::{
-    charge_sidestep_distance, charge_slide_side, change_yaw_target, facing_ideal, monster_solid_mask,
+    change_yaw_target, charge_sidestep_distance, charge_slide_side, facing_ideal,
+    monster_solid_mask,
 };
 use crate::q2_monster_director::{AttackState, Q2MonsterDirector, Q2MonsterHost};
 
@@ -59,7 +60,12 @@ pub trait Q2CombatFollower {
         goal: Option<u32>,
         move_target: Option<u32>,
     );
-    fn hold(&mut self, director: &mut Q2MonsterDirector, host: &mut dyn Q2MonsterHost, rerelease: bool);
+    fn hold(
+        &mut self,
+        director: &mut Q2MonsterDirector,
+        host: &mut dyn Q2MonsterHost,
+        rerelease: bool,
+    );
     fn finish(&mut self, director: &mut Q2MonsterDirector);
 }
 
@@ -172,7 +178,12 @@ impl Q2CombatFollower for NativeCombatFollower {
         }
     }
 
-    fn hold(&mut self, director: &mut Q2MonsterDirector, host: &mut dyn Q2MonsterHost, rerelease: bool) {
+    fn hold(
+        &mut self,
+        director: &mut Q2MonsterDirector,
+        host: &mut dyn Q2MonsterHost,
+        rerelease: bool,
+    ) {
         // `pauseTime = now + 1e8; standGround = true;
         //  if rerelease { reachedHoldCombat; thirdEye } ; stand()`.
         if let Some(m) = director.get_mut(self.actor) {
@@ -319,7 +330,12 @@ impl Q2CombatFollower for ExternalCombatFollower<'_> {
         self.entry.combat_goal = move_target;
     }
 
-    fn hold(&mut self, _director: &mut Q2MonsterDirector, _host: &mut dyn Q2MonsterHost, _rerelease: bool) {
+    fn hold(
+        &mut self,
+        _director: &mut Q2MonsterDirector,
+        _host: &mut dyn Q2MonsterHost,
+        _rerelease: bool,
+    ) {
         self.entry.stand_ground = true;
     }
 
@@ -532,7 +548,12 @@ impl Q2CombatFollower for CombatFollowerRef<'_> {
         }
     }
 
-    fn hold(&mut self, director: &mut Q2MonsterDirector, host: &mut dyn Q2MonsterHost, rerelease: bool) {
+    fn hold(
+        &mut self,
+        director: &mut Q2MonsterDirector,
+        host: &mut dyn Q2MonsterHost,
+        rerelease: bool,
+    ) {
         match self {
             CombatFollowerRef::Native(f) => f.hold(director, host, rerelease),
             CombatFollowerRef::External(f) => f.hold(director, host, rerelease),
@@ -575,7 +596,9 @@ pub fn touch_path_corner_with_entry(
         PathFollowerRef::Native(NativePathFollower { actor })
     } else {
         match entry {
-            Some(e) if e.actor == actor => PathFollowerRef::External(ExternalPathFollower { entry: e }),
+            Some(e) if e.actor == actor => {
+                PathFollowerRef::External(ExternalPathFollower { entry: e })
+            }
             _ => return FollowerOutcome::Ignored,
         }
     };
@@ -609,7 +632,11 @@ pub fn touch_path_corner_with_entry(
             // host writes the body (native `game.move`, external
             // body write + link) and emits `entity-event` 7.
             let (_, follower_min) = host.bounds(actor);
-            let floor = [dest_origin[0], dest_origin[1], dest_origin[2] + dest_min[2] - follower_min[2]];
+            let floor = [
+                dest_origin[0],
+                dest_origin[1],
+                dest_origin[2] + dest_min[2] - follower_min[2],
+            ];
             host.teleport_follower(actor, floor);
             teleported = FollowerOutcome::PathTeleported;
             next = host.pick_target(&chained_target);
@@ -622,7 +649,10 @@ pub fn touch_path_corner_with_entry(
     } else {
         0.0
     };
-    let name = next.as_ref().map(|c| c.targetname.clone()).unwrap_or_default();
+    let name = next
+        .as_ref()
+        .map(|c| c.targetname.clone())
+        .unwrap_or_default();
     let goal = next.as_ref().map(|c| c.actor);
     follower.advance(director, host, &name, goal, pause_until);
     teleported
@@ -660,7 +690,9 @@ pub fn touch_combat_point_with_entry(
             m.locomotion == crate::q2_monster_director::Locomotion::Walk,
         )),
         None => match entry {
-            Some(e) if e.actor == actor => CombatFollowerRef::External(ExternalCombatFollower { entry: e }),
+            Some(e) if e.actor == actor => {
+                CombatFollowerRef::External(ExternalCombatFollower { entry: e })
+            }
             _ => return FollowerOutcome::Ignored,
         },
     };
@@ -680,7 +712,10 @@ pub fn touch_combat_point_with_entry(
             picked_actor.or(Some(corner.actor)),
         );
         if picked.is_none() {
-            host.diagnostic_follow(&format!("point_combat target {} does not exist", corner.target));
+            host.diagnostic_follow(&format!(
+                "point_combat target {} does not exist",
+                corner.target
+            ));
         }
         corner.target = String::new();
     } else if (corner.spawnflags & 1) != 0 && follower.walking(director) {
@@ -696,11 +731,15 @@ pub fn touch_combat_point_with_entry(
     if let Some(path_target) = corner.pathtarget.clone() {
         let saved = corner.target.clone();
         corner.target = path_target;
-        let activator = [follower.enemy(director), follower.old_enemy(director), follower.activator(director)]
-            .into_iter()
-            .flatten()
-            .find(|candidate| host.is_player(*candidate))
-            .unwrap_or(actor);
+        let activator = [
+            follower.enemy(director),
+            follower.old_enemy(director),
+            follower.activator(director),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|candidate| host.is_player(*candidate))
+        .unwrap_or(actor);
         host.use_targets(corner, activator);
         corner.target = saved;
     }
@@ -745,7 +784,13 @@ pub fn run_ai_kind(ai: &str) -> Option<RunAiKind> {
 
 /// `moveFrame` per-frame distance: `holdFrame ? 0 : distance * scale *
 /// (rerelease ? frameSeconds * 10 : 1)`.
-pub fn move_frame_distance(frame_distance: f64, scale: f64, hold: bool, rerelease: bool, frame_seconds: f64) -> f64 {
+pub fn move_frame_distance(
+    frame_distance: f64,
+    scale: f64,
+    hold: bool,
+    rerelease: bool,
+    frame_seconds: f64,
+) -> f64 {
     if hold {
         0.0
     } else {
@@ -762,13 +807,23 @@ pub fn yaw_to(from: [f64; 3], to: [f64; 3]) -> f64 {
 /// Enemy eye height check (`ai.ts` `visible`): eye-to-eye trace with
 /// `MASK_OPAQUE`; the actor hit passes only in rerelease/rogue. Cloak
 /// alpha has no host seam, so a cloaked live target reads visible here.
-pub fn visible(actor: u32, enemy: u32, rerelease: bool, rogue: bool, host: &dyn Q2MonsterHost) -> bool {
+pub fn visible(
+    actor: u32,
+    enemy: u32,
+    rerelease: bool,
+    rogue: bool,
+    host: &dyn Q2MonsterHost,
+) -> bool {
     let origin = host.origin(actor);
     let target_origin = host.origin(enemy);
     let start = [origin[0], origin[1], origin[2] + host.view_height(actor)];
-    let end = [target_origin[0], target_origin[1], target_origin[2] + host.view_height(enemy)];
+    let end = [
+        target_origin[0],
+        target_origin[1],
+        target_origin[2] + host.view_height(enemy),
+    ];
     let trace = host.trace_visible(start, end, actor, 1 | 8 | 16);
-    if trace.fraction == 1.0 || (trace.fraction > 1.0) {
+    if trace.fraction >= 1.0 {
         return true;
     }
     (rerelease || rogue) && trace.hit_actor == Some(enemy)
@@ -786,7 +841,9 @@ pub fn target_distance(actor: u32, enemy: u32, rerelease: bool, host: &dyn Q2Mon
     let (amin, amax) = host.bounds(actor);
     let (bmin, bmax) = host.bounds(enemy);
     let axis = |pa: f64, pa_min: f64, pa_max: f64, pb: f64, pb_min: f64, pb_max: f64| {
-        (pb + pb_min - pa - pa_max).max(pa + pa_min - pb - pb_max).max(0.0)
+        (pb + pb_min - pa - pa_max)
+            .max(pa + pa_min - pb - pb_max)
+            .max(0.0)
     };
     let dx = axis(a[0], amin[0], amax[0], b[0], bmin[0], bmax[0]);
     let dy = axis(a[1], amin[1], amax[1], b[1], bmin[1], bmax[1]);
@@ -829,21 +886,30 @@ pub fn run_ai_over_director(
         .map(|m| is_live_ai(&m.classname))
         .unwrap_or(false);
     let extended = rerelease || rogue;
-    let (alternate_fly, manual_steering, charging, attack_state, lefty, sidestep_scale, enemy, stand_ground, locomotion) =
-        match director.get(actor) {
-            Some(m) => (
-                m.alternate_fly,
-                m.manual_steering,
-                m.charging,
-                m.attack_state,
-                m.lefty,
-                m.sidestep_scale,
-                m.enemy,
-                m.stand_ground,
-                m.locomotion,
-            ),
-            None => return RunAiOutcome::default(),
-        };
+    let (
+        alternate_fly,
+        manual_steering,
+        charging,
+        attack_state,
+        lefty,
+        sidestep_scale,
+        enemy,
+        stand_ground,
+        locomotion,
+    ) = match director.get(actor) {
+        Some(m) => (
+            m.alternate_fly,
+            m.manual_steering,
+            m.charging,
+            m.attack_state,
+            m.lefty,
+            m.sidestep_scale,
+            m.enemy,
+            m.stand_ground,
+            m.locomotion,
+        ),
+        None => return RunAiOutcome::default(),
+    };
 
     match kind {
         RunAiKind::None_ => RunAiOutcome::default(),
@@ -856,7 +922,10 @@ pub fn run_ai_over_director(
                 return RunAiOutcome::default();
             }
             if let Some(found) = director.find_target(actor, host) {
-                return RunAiOutcome { found: Some(found), attacked: None };
+                return RunAiOutcome {
+                    found: Some(found),
+                    attacked: None,
+                };
             }
             if !rerelease || !manual_steering {
                 let ideal = director.get(actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
@@ -879,7 +948,9 @@ pub fn run_ai_over_director(
             }
             RunAiOutcome::default()
         }
-        RunAiKind::Charge => run_charge(director, actor, distance, rerelease, rogue, extended, host),
+        RunAiKind::Charge => {
+            run_charge(director, actor, distance, rerelease, rogue, extended, host)
+        }
         RunAiKind::Stand => run_stand(director, actor, distance, rerelease, rogue, host),
         RunAiKind::Walk => {
             // `moveToGoal`; `findTarget`; `hasSearch` search stamp (the
@@ -891,7 +962,10 @@ pub fn run_ai_over_director(
                 return RunAiOutcome::default();
             }
             if let Some(found) = director.find_target(actor, host) {
-                return RunAiOutcome { found: Some(found), attacked: None };
+                return RunAiOutcome {
+                    found: Some(found),
+                    attacked: None,
+                };
             }
             let now = host.now();
             let has_search = director
@@ -909,10 +983,22 @@ pub fn run_ai_over_director(
                     };
                 }
             }
-            let _ = (alternate_fly, manual_steering, charging, attack_state, lefty, sidestep_scale, enemy, stand_ground, locomotion);
+            let _ = (
+                alternate_fly,
+                manual_steering,
+                charging,
+                attack_state,
+                lefty,
+                sidestep_scale,
+                enemy,
+                stand_ground,
+                locomotion,
+            );
             RunAiOutcome::default()
         }
-        RunAiKind::Run => run_combat_tail(director, actor, distance, rerelease, rogue, extended, host),
+        RunAiKind::Run => {
+            run_combat_tail(director, actor, distance, rerelease, rogue, extended, host)
+        }
     }
 }
 
@@ -942,14 +1028,20 @@ fn run_charge(
         // steering face the blind-fire target (zero blind target falls
         // back to the enemy, as the director's `face_blind` does); the
         // host commits the turn toward `ideal_yaw`.
-        let manual = director.get(actor).map(|m| m.manual_steering).unwrap_or(false);
+        let manual = director
+            .get(actor)
+            .map(|m| m.manual_steering)
+            .unwrap_or(false);
         if !manual {
             let yaw = yaw_to(host.origin(actor), host.origin(e));
             if let Some(m) = director.get_mut(actor) {
                 m.ideal_yaw = yaw;
             }
         } else {
-            let blind = director.get(actor).map(|m| m.blind_target).unwrap_or([0.0, 0.0, 0.0]);
+            let blind = director
+                .get(actor)
+                .map(|m| m.blind_target)
+                .unwrap_or([0.0, 0.0, 0.0]);
             let yaw = if blind == [0.0, 0.0, 0.0] {
                 yaw_to(host.origin(actor), host.origin(e))
             } else {
@@ -970,14 +1062,20 @@ fn run_charge(
                 m.blind_target = lead;
             }
         }
-        let alt = director.get(actor).map(|m| m.alternate_fly).unwrap_or(false);
+        let alt = director
+            .get(actor)
+            .map(|m| m.alternate_fly)
+            .unwrap_or(false);
         if distance != 0.0 || alt {
             let charging = director.get(actor).map(|m| m.charging).unwrap_or(false);
             if extended && charging {
                 director.move_to_goal(actor, distance, host);
                 return RunAiOutcome::default();
             }
-            let attack_state = director.get(actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight);
+            let attack_state = director
+                .get(actor)
+                .map(|m| m.attack_state)
+                .unwrap_or(AttackState::Straight);
             if extended && attack_state == AttackState::Sliding {
                 let enemy_class = host.classname(e);
                 let lefty = director.get(actor).map(|m| m.lefty).unwrap_or(false);
@@ -1007,7 +1105,10 @@ fn run_charge(
     // Classic charge without an enemy still walks the frame distance
     // along the body heading (extended editions returned above).
     if enemy.is_none() {
-        let alt = director.get(actor).map(|m| m.alternate_fly).unwrap_or(false);
+        let alt = director
+            .get(actor)
+            .map(|m| m.alternate_fly)
+            .unwrap_or(false);
         if distance != 0.0 || alt {
             let yaw = host.body_yaw(actor);
             director.step_direction(actor, yaw, host);
@@ -1028,7 +1129,10 @@ fn run_stand(
     host: &mut dyn Q2MonsterHost,
 ) -> RunAiOutcome {
     // Frame-distance walk along the body heading before any decision.
-    let alternate_fly = director.get(actor).map(|m| m.alternate_fly).unwrap_or(false);
+    let alternate_fly = director
+        .get(actor)
+        .map(|m| m.alternate_fly)
+        .unwrap_or(false);
     if distance != 0.0 || alternate_fly {
         let yaw = host.body_yaw(actor);
         director.step_direction(actor, yaw, host);
@@ -1038,13 +1142,24 @@ fn run_stand(
     }
     let now = host.now();
     let (stand_ground, enemy, has_sound, reached_hold, move_target) = match director.get(actor) {
-        Some(m) => (m.stand_ground, m.enemy, m.sound_owner.is_some(), m.reached_hold, m.move_target),
+        Some(m) => (
+            m.stand_ground,
+            m.enemy,
+            m.sound_owner.is_some(),
+            m.reached_hold,
+            m.move_target,
+        ),
         None => return RunAiOutcome::default(),
     };
     if stand_ground {
         if rerelease && reached_hold {
             if let Some(goal) = move_target {
-                let overlaps = box_overlaps(host.origin(actor), host.bounds(actor), host.origin(goal), host.bounds(goal));
+                let overlaps = box_overlaps(
+                    host.origin(actor),
+                    host.bounds(actor),
+                    host.origin(goal),
+                    host.bounds(goal),
+                );
                 if !overlaps {
                     if let Some(m) = director.get_mut(actor) {
                         m.stand_ground = false;
@@ -1067,7 +1182,10 @@ fn run_stand(
                 // `temporaryStandGround` release has no director field
                 // yet (remainder); `changeYaw` toward the faced yaw is
                 // the ordering step, skipped for rogue manual steering.
-                let manual = director.get(actor).map(|m| m.manual_steering).unwrap_or(false);
+                let manual = director
+                    .get(actor)
+                    .map(|m| m.manual_steering)
+                    .unwrap_or(false);
                 if !rogue || !manual {
                     director.step_direction(actor, yaw, host);
                 }
@@ -1086,7 +1204,10 @@ fn run_stand(
                         }
                     } else if !attacking {
                         if let Some(found) = director.find_target(actor, host) {
-                            return RunAiOutcome { found: Some(found), attacked: None };
+                            return RunAiOutcome {
+                                found: Some(found),
+                                attacked: None,
+                            };
                         }
                     }
                 }
@@ -1101,25 +1222,32 @@ fn run_stand(
             }
         }
         if let Some(found) = director.find_target(actor, host) {
-            return RunAiOutcome { found: Some(found), attacked: None };
+            return RunAiOutcome {
+                found: Some(found),
+                attacked: None,
+            };
         }
         return RunAiOutcome::default();
     }
-    if rerelease && enemy.is_some() && !has_sound {
-        let e = enemy.expect("checked");
-        // `entity.goal = entity.enemy` (director conflates goal/moveTarget).
-        if let Some(m) = director.get_mut(actor) {
-            m.move_target = Some(e);
+    if rerelease && !has_sound {
+        if let Some(e) = enemy {
+            // `entity.goal = entity.enemy` (director conflates goal/moveTarget).
+            if let Some(m) = director.get_mut(actor) {
+                m.move_target = Some(e);
+            }
+            director.set_run(actor, host);
+            let yaw = yaw_to(host.origin(actor), host.origin(e));
+            if let Some(m) = director.get_mut(actor) {
+                m.ideal_yaw = yaw;
+            }
+            return RunAiOutcome::default();
         }
-        director.set_run(actor, host);
-        let yaw = yaw_to(host.origin(actor), host.origin(e));
-        if let Some(m) = director.get_mut(actor) {
-            m.ideal_yaw = yaw;
-        }
-        return RunAiOutcome::default();
     }
     if let Some(found) = director.find_target(actor, host) {
-        return RunAiOutcome { found: Some(found), attacked: None };
+        return RunAiOutcome {
+            found: Some(found),
+            attacked: None,
+        };
     }
     let pause = director.get(actor).map(|m| m.pause_time).unwrap_or(0.0);
     if now > pause {
@@ -1131,7 +1259,11 @@ fn run_stand(
     // has no director field, so the infantry/soldier kind stands in as
     // it does for `hasSearch` in the walk branch).
     let (has_idle, spawnflags, idle_time) = match director.get(actor) {
-        Some(m) => (m.kind == "infantry" || m.kind == "soldier", m.spawnflags, m.idle_time),
+        Some(m) => (
+            m.kind == "infantry" || m.kind == "soldier",
+            m.spawnflags,
+            m.idle_time,
+        ),
         None => (false, 0, 0.0),
     };
     if has_idle && (spawnflags & 1) == 0 && now > idle_time {
@@ -1186,9 +1318,21 @@ fn run_combat_tail(
                     None => true,
                     Some(goal) => {
                         let point = host.origin(goal);
-                        let d = [point[0] - self_origin[0], point[1] - self_origin[1], point[2] - self_origin[2]];
+                        let d = [
+                            point[0] - self_origin[0],
+                            point[1] - self_origin[1],
+                            point[2] - self_origin[2],
+                        ];
                         (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() > 160.0
-                            || host.trace_visible(self_origin, point, actor, monster_solid_mask(rerelease)).fraction < 1.0
+                            || host
+                                .trace_visible(
+                                    self_origin,
+                                    point,
+                                    actor,
+                                    monster_solid_mask(rerelease),
+                                )
+                                .fraction
+                                < 1.0
                     }
                 };
                 if away {
@@ -1219,7 +1363,9 @@ fn run_combat_tail(
             host.set_can_damage(actor, true);
         }
     }
-    if director.get(actor).map(|m| m.hint_path).unwrap_or(false) && host.run_hint_path(actor, distance) {
+    if director.get(actor).map(|m| m.hint_path).unwrap_or(false)
+        && host.run_hint_path(actor, distance)
+    {
         return RunAiOutcome::default();
     }
     let mut already_moved = false;
@@ -1230,21 +1376,33 @@ fn run_combat_tail(
         // monster (temporary stand ground has no director field yet);
         // otherwise pursue the noise and fall through only when
         // `findTarget` acquires.
-        let sound_origin = director.get(actor).map(|m| m.sound_origin).unwrap_or([0.0, 0.0, 0.0]);
-        let sound_owner = director.get(actor).and_then(|m| m.sound_owner).expect("checked");
+        let sound_origin = director
+            .get(actor)
+            .map(|m| m.sound_origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let sound_owner = director
+            .get(actor)
+            .and_then(|m| m.sound_owner)
+            .expect("checked");
         let noise = host.origin(sound_owner);
         let arrived = if rerelease {
             let (smin, smax) = host.bounds(actor);
             let (nmin, nmax) = host.bounds(sound_owner);
             let cur = host.origin(actor);
-            facing_ideal(host.body_yaw(actor), director.get(actor).map(|m| m.ideal_yaw).unwrap_or(0.0))
-                && (0..3).all(|i| {
-                    noise[i] + nmin[i] <= cur[i] + smax[i] + distance
-                        && noise[i] + nmax[i] >= cur[i] + smin[i] - distance
-                })
+            facing_ideal(
+                host.body_yaw(actor),
+                director.get(actor).map(|m| m.ideal_yaw).unwrap_or(0.0),
+            ) && (0..3).all(|i| {
+                noise[i] + nmin[i] <= cur[i] + smax[i] + distance
+                    && noise[i] + nmax[i] >= cur[i] + smin[i] - distance
+            })
         } else {
             let cur = host.origin(actor);
-            let d = [cur[0] - sound_origin[0], cur[1] - sound_origin[1], cur[2] - sound_origin[2]];
+            let d = [
+                cur[0] - sound_origin[0],
+                cur[1] - sound_origin[1],
+                cur[2] - sound_origin[2],
+            ];
             (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() < 64.0
         };
         if arrived {
@@ -1267,7 +1425,10 @@ fn run_combat_tail(
     let enemy = director.get(actor).and_then(|m| m.enemy);
     if enemy.is_none() {
         if let Some(found) = director.find_target(actor, host) {
-            return RunAiOutcome { found: Some(found), attacked: None };
+            return RunAiOutcome {
+                found: Some(found),
+                attacked: None,
+            };
         }
         let pause = director.get(actor).map(|m| m.pause_time).unwrap_or(0.0);
         if now > pause {
@@ -1282,7 +1443,13 @@ fn run_combat_tail(
     let attacked = director.check_attack(actor, dist, host);
     let visible_now = visible(actor, e, rerelease, rogue, host);
     if extended {
-        if !visible_now && director.get(actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight) == AttackState::Sliding {
+        if !visible_now
+            && director
+                .get(actor)
+                .map(|m| m.attack_state)
+                .unwrap_or(AttackState::Straight)
+                == AttackState::Sliding
+        {
             if let Some(m) = director.get_mut(actor) {
                 m.attack_state = AttackState::Straight;
             }
@@ -1296,20 +1463,37 @@ fn run_combat_tail(
     let fired = attacked != AttackState::Straight;
     if !extended && fired {
         let state = director.get(actor).map(|m| m.attack_state);
-        return RunAiOutcome { attacked: state.filter(|s| *s != AttackState::Straight), found: sound_found };
+        return RunAiOutcome {
+            attacked: state.filter(|s| *s != AttackState::Straight),
+            found: sound_found,
+        };
     }
-    if director.get(actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight) == AttackState::Sliding {
+    if director
+        .get(actor)
+        .map(|m| m.attack_state)
+        .unwrap_or(AttackState::Straight)
+        == AttackState::Sliding
+    {
         if !already_moved {
             director.slide(actor, distance, host);
         }
         // A slide that settled to straight (`finishDodge`) falls through.
-        let still_sliding =
-            director.get(actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight) == AttackState::Sliding;
+        let still_sliding = director
+            .get(actor)
+            .map(|m| m.attack_state)
+            .unwrap_or(AttackState::Straight)
+            == AttackState::Sliding;
         if !fired && still_sliding {
-            return RunAiOutcome { attacked: None, found: sound_found };
+            return RunAiOutcome {
+                attacked: None,
+                found: sound_found,
+            };
         }
     } else if director.get(actor).map(|m| m.charging).unwrap_or(false)
-        && !director.get(actor).map(|m| m.manual_steering).unwrap_or(false)
+        && !director
+            .get(actor)
+            .map(|m| m.manual_steering)
+            .unwrap_or(false)
     {
         let yaw = yaw_to(host.origin(actor), host.origin(e));
         if let Some(m) = director.get_mut(actor) {
@@ -1322,14 +1506,24 @@ fn run_combat_tail(
             Some(m) => (m.attack_state, m.stand_ground, m.alternate_fly),
             None => (AttackState::Straight, false, false),
         };
-        if (distance != 0.0 || alternate_fly) && !already_moved && attack_state == AttackState::Straight && !stand_ground_now {
+        if (distance != 0.0 || alternate_fly)
+            && !already_moved
+            && attack_state == AttackState::Straight
+            && !stand_ground_now
+        {
             director.move_to_goal(actor, distance, host);
         }
         let state = director.get(actor).map(|m| m.attack_state);
-        return RunAiOutcome { attacked: state.filter(|s| *s != AttackState::Straight), found: sound_found };
+        return RunAiOutcome {
+            attacked: state.filter(|s| *s != AttackState::Straight),
+            found: sound_found,
+        };
     }
     if director.get(actor).map(|m| m.stand_ground).unwrap_or(false) {
-        return RunAiOutcome { attacked: None, found: sound_found };
+        return RunAiOutcome {
+            attacked: None,
+            found: sound_found,
+        };
     }
     if rerelease && dist <= 50.0 {
         let ideal = director.get(actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
@@ -1341,7 +1535,10 @@ fn run_combat_tail(
         }
         if host.coop_mode() {
             if let Some(found) = director.find_target(actor, host) {
-                return RunAiOutcome { found: Some(found), attacked: None };
+                return RunAiOutcome {
+                    found: Some(found),
+                    attacked: None,
+                };
             }
         }
     } else {
@@ -1363,11 +1560,21 @@ fn run_combat_tail(
             m.search_time = 0.0;
         }
     }
-    RunAiOutcome { attacked: None, found: sound_found }
+    RunAiOutcome {
+        attacked: None,
+        found: sound_found,
+    }
 }
 
 /// Axis overlap test for the rerelease hold-combat re-entry check
 /// (`ai.ts` `stand` branch).
-fn box_overlaps(a: [f64; 3], a_bounds: ([f64; 3], [f64; 3]), b: [f64; 3], b_bounds: ([f64; 3], [f64; 3])) -> bool {
-    (0..3).all(|i| b[i] + b_bounds.0[i] <= a[i] + a_bounds.1[i] && b[i] + b_bounds.1[i] >= a[i] + a_bounds.0[i])
+fn box_overlaps(
+    a: [f64; 3],
+    a_bounds: ([f64; 3], [f64; 3]),
+    b: [f64; 3],
+    b_bounds: ([f64; 3], [f64; 3]),
+) -> bool {
+    (0..3).all(|i| {
+        b[i] + b_bounds.0[i] <= a[i] + a_bounds.1[i] && b[i] + b_bounds.1[i] >= a[i] + a_bounds.0[i]
+    })
 }

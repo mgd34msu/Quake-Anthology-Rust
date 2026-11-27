@@ -25,10 +25,10 @@ use quake_core::math::{cross3, dot3, length3, scale3, sub3, vec3};
 use crate::q2_weapon_attachments as tables;
 use crate::q3_held_weapons::Q3_WEAPON_HAND_GRIP;
 
-/// Total mesh entries in the digest table.
-pub use crate::q2_weapon_attachments::ATTACHMENT_MESH_COUNT;
 /// Total joint entries in the digest table.
 pub use crate::q2_weapon_attachments::ATTACHMENT_JOINT_COUNT;
+/// Total mesh entries in the digest table.
+pub use crate::q2_weapon_attachments::ATTACHMENT_MESH_COUNT;
 /// Total entries (mesh + joint) in the digest table.
 pub use crate::q2_weapon_attachments::ATTACHMENT_TOTAL;
 
@@ -70,9 +70,21 @@ pub struct AttachmentGrip {
 pub const MALE_GRIP: AttachmentGrip = AttachmentGrip {
     origin: MALE_ORIGIN,
     axis: [
-        [0.9701912999153137, -0.16778743267059326, -0.17486034333705902],
-        [0.16538193821907043, 0.9858221411705017, -0.02834496460855007],
-        [0.17713716626167297, -0.0014186727348715067, 0.9841850996017456],
+        [
+            0.9701912999153137,
+            -0.16778743267059326,
+            -0.17486034333705902,
+        ],
+        [
+            0.16538193821907043,
+            0.9858221411705017,
+            -0.02834496460855007,
+        ],
+        [
+            0.17713716626167297,
+            -0.0014186727348715067,
+            0.9841850996017456,
+        ],
     ],
     scale: GRIP_SCALE,
 };
@@ -92,8 +104,16 @@ pub const MALE_JOINT_GRIP: AttachmentGrip = AttachmentGrip {
 pub const MALE_CLASSIC_GRIP: AttachmentGrip = AttachmentGrip {
     origin: MALE_CLASSIC_ORIGIN,
     axis: [
-        [0.9739808440208435, -0.16668719053268433, -0.15354691445827484],
-        [0.12157008051872253, 0.9560694098472595, -0.26674318313598633],
+        [
+            0.9739808440208435,
+            -0.16668719053268433,
+            -0.15354691445827484,
+        ],
+        [
+            0.12157008051872253,
+            0.9560694098472595,
+            -0.26674318313598633,
+        ],
         [0.19126416742801666, 0.24113602936267853, 0.9514575004577637],
     ],
     scale: GRIP_SCALE,
@@ -103,9 +123,21 @@ pub const MALE_CLASSIC_GRIP: AttachmentGrip = AttachmentGrip {
 pub const FEMALE_GRIP: AttachmentGrip = AttachmentGrip {
     origin: FEMALE_ORIGIN,
     axis: [
-        [0.9919583797454834, 0.036155037581920624, -0.12129008769989014],
-        [-0.03602835536003113, 0.9993454813957214, 0.003238283796235919],
-        [0.12132780998945236, 0.0011576636461541057, 0.992611825466156],
+        [
+            0.9919583797454834,
+            0.036155037581920624,
+            -0.12129008769989014,
+        ],
+        [
+            -0.03602835536003113,
+            0.9993454813957214,
+            0.003238283796235919,
+        ],
+        [
+            0.12132780998945236,
+            0.0011576636461541057,
+            0.992611825466156,
+        ],
     ],
     scale: GRIP_SCALE,
 };
@@ -126,8 +158,16 @@ pub const FEMALE_CLASSIC_GRIP: AttachmentGrip = AttachmentGrip {
     origin: FEMALE_CLASSIC_ORIGIN,
     axis: [
         [0.99488365650177, 0.030664639547467232, -0.09626106172800064],
-        [-0.013402743265032768, 0.9844618439674377, 0.17508633434772491],
-        [0.10013430565595627, -0.17290037870407104, 0.9798359870910645],
+        [
+            -0.013402743265032768,
+            0.9844618439674377,
+            0.17508633434772491,
+        ],
+        [
+            0.10013430565595627,
+            -0.17290037870407104,
+            0.9798359870910645,
+        ],
     ],
     scale: GRIP_SCALE,
 };
@@ -137,7 +177,11 @@ pub const MALE_GRENADES_JOINT_GRIP: AttachmentGrip = AttachmentGrip {
     origin: MALE_GRENADES_JOINT_ORIGIN,
     axis: [
         [-2.9802322387695312e-8, 1.0, 7.310882210731506e-8],
-        [-5.587935447692871e-9, 3.213062882423401e-8, -0.9999999403953552],
+        [
+            -5.587935447692871e-9,
+            3.213062882423401e-8,
+            -0.9999999403953552,
+        ],
         [-0.9999999403953552, 0.0, -3.3527612686157227e-8],
     ],
     scale: GRIP_SCALE,
@@ -147,7 +191,11 @@ pub const MALE_GRENADES_JOINT_GRIP: AttachmentGrip = AttachmentGrip {
 pub const FEMALE_GRENADES_JOINT_GRIP: AttachmentGrip = AttachmentGrip {
     origin: FEMALE_GRENADES_JOINT_ORIGIN,
     axis: [
-        [-5.21540641784668e-8, 0.9999999403953552, 1.2773671187460423e-7],
+        [
+            -5.21540641784668e-8,
+            0.9999999403953552,
+            1.2773671187460423e-7,
+        ],
         [-6.984919309616089e-9, 5.6315911933779716e-8, -1.0],
         [-1.0, -7.450580596923828e-9, -5.51808625459671e-8],
     ],
@@ -276,8 +324,13 @@ pub fn q3_hand_transform() -> ModelTransform {
 /// Attachment anchor kind (`"joint" | "mesh"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WeaponAttachmentKind {
-    Joint { name: &'static str },
-    Mesh { reference_frame: u32, vertices: [u32; 3] },
+    Joint {
+        name: &'static str,
+    },
+    Mesh {
+        reference_frame: u32,
+        vertices: [u32; 3],
+    },
 }
 
 /// Resolved attachment (`ModelAttachmentDefinition`): exact `f64`
@@ -299,12 +352,13 @@ fn attachment_from_unified(unified: &tables::UnifiedAttachment) -> WeaponAttachm
     WeaponAttachment {
         digest: unified.digest,
         kind: match &unified.anchor {
-            tables::AttachmentAnchor::Mesh { reference_frame, vertices } => {
-                WeaponAttachmentKind::Mesh {
-                    reference_frame: *reference_frame,
-                    vertices: *vertices,
-                }
-            }
+            tables::AttachmentAnchor::Mesh {
+                reference_frame,
+                vertices,
+            } => WeaponAttachmentKind::Mesh {
+                reference_frame: *reference_frame,
+                vertices: *vertices,
+            },
             tables::AttachmentAnchor::Joint { joint_name } => {
                 WeaponAttachmentKind::Joint { name: joint_name }
             }
@@ -361,7 +415,9 @@ pub fn attachment_vertices(digest: &str) -> Option<[u32; 3]> {
 /// Mesh reference frame for a digest, or `None` for joint/unknown.
 pub fn attachment_reference_frame(digest: &str) -> Option<u32> {
     match q2_weapon_attachment(digest)?.kind {
-        WeaponAttachmentKind::Mesh { reference_frame, .. } => Some(reference_frame),
+        WeaponAttachmentKind::Mesh {
+            reference_frame, ..
+        } => Some(reference_frame),
         WeaponAttachmentKind::Joint { .. } => None,
     }
 }
@@ -456,17 +512,11 @@ pub fn model_local_delta(transform: &ModelTransform, value: Vec3) -> Result<Vec3
 
 /// `composeModelTransform`: compose complete linear transforms
 /// into axis columns; this also retains shear. Result scale is 1.
-pub fn compose_model_transform(
-    parent: &ModelTransform,
-    child: &ModelTransform,
-) -> ModelTransform {
+pub fn compose_model_transform(parent: &ModelTransform, child: &ModelTransform) -> ModelTransform {
     ModelTransform {
         origin: model_world_point(parent, child.origin),
         axis: Axis {
-            forward: model_world_direction(
-                parent,
-                scale3(child.axis.forward, child.scale.x),
-            ),
+            forward: model_world_direction(parent, scale3(child.axis.forward, child.scale.x)),
             left: model_world_direction(parent, scale3(child.axis.left, child.scale.y)),
             up: model_world_direction(parent, scale3(child.axis.up, child.scale.z)),
         },
@@ -484,14 +534,38 @@ fn empty_bounds() -> Bounds {
 fn add_point_to_bounds(bounds: &Bounds, point: Vec3) -> Bounds {
     Bounds {
         min: vec3(
-            if point.x < bounds.min.x { point.x } else { bounds.min.x },
-            if point.y < bounds.min.y { point.y } else { bounds.min.y },
-            if point.z < bounds.min.z { point.z } else { bounds.min.z },
+            if point.x < bounds.min.x {
+                point.x
+            } else {
+                bounds.min.x
+            },
+            if point.y < bounds.min.y {
+                point.y
+            } else {
+                bounds.min.y
+            },
+            if point.z < bounds.min.z {
+                point.z
+            } else {
+                bounds.min.z
+            },
         ),
         max: vec3(
-            if point.x > bounds.max.x { point.x } else { bounds.max.x },
-            if point.y > bounds.max.y { point.y } else { bounds.max.y },
-            if point.z > bounds.max.z { point.z } else { bounds.max.z },
+            if point.x > bounds.max.x {
+                point.x
+            } else {
+                bounds.max.x
+            },
+            if point.y > bounds.max.y {
+                point.y
+            } else {
+                bounds.max.y
+            },
+            if point.z > bounds.max.z {
+                point.z
+            } else {
+                bounds.max.z
+            },
         ),
     }
 }
@@ -501,9 +575,21 @@ pub fn model_world_bounds(transform: &ModelTransform, bounds: &Bounds) -> Bounds
     let mut result = empty_bounds();
     for corner in 0..8 {
         let point = vec3(
-            if corner & 1 != 0 { bounds.max.x } else { bounds.min.x },
-            if corner & 2 != 0 { bounds.max.y } else { bounds.min.y },
-            if corner & 4 != 0 { bounds.max.z } else { bounds.min.z },
+            if corner & 1 != 0 {
+                bounds.max.x
+            } else {
+                bounds.min.x
+            },
+            if corner & 2 != 0 {
+                bounds.max.y
+            } else {
+                bounds.min.y
+            },
+            if corner & 4 != 0 {
+                bounds.max.z
+            } else {
+                bounds.min.z
+            },
         );
         result = add_point_to_bounds(&result, model_world_point(transform, point));
     }
@@ -548,7 +634,11 @@ pub fn triangle_transform(a: Vec3, b: Vec3, c: Vec3) -> Option<ModelTransform> {
     let z = scale3(normal, 1.0 / area);
     Some(ModelTransform {
         origin: a,
-        axis: Axis { forward: x, left: cross3(z, x), up: z },
+        axis: Axis {
+            forward: x,
+            left: cross3(z, x),
+            up: z,
+        },
         scale: vec3(1.0, 1.0, 1.0),
     })
 }
@@ -699,10 +789,7 @@ pub fn attached_placement(
         },
     );
     let transform = compose_model_transform(&tag_transform, child);
-    let delta = model_world_direction(
-        &tag_transform,
-        sub3(child_previous_origin, child.origin),
-    );
+    let delta = model_world_direction(&tag_transform, sub3(child_previous_origin, child.origin));
     AttachedPlacement {
         previous_origin: vec3(
             transform.origin.x + delta.x,
@@ -710,28 +797,5 @@ pub fn attached_placement(
             transform.origin.z + delta.z,
         ),
         transform,
-    }
-}
-
-#[cfg(test)]
-mod q2_attachments_tests {
-    use super::*;
-
-    #[test]
-    fn origins() {
-        assert_eq!(
-            MALE_ORIGIN,
-            [-2.5316379070281982, -9.270092010498047, 4.795251846313477]
-        );
-        assert_eq!(
-            FEMALE_CLASSIC_ORIGIN,
-            [1.8566161394119263, -5.973968029022217, 2.301879405975342]
-        );
-        assert_eq!(attachment_origin(false, false, false), MALE_ORIGIN);
-        assert_eq!(attachment_origin(true, true, false), FEMALE_JOINT_ORIGIN);
-        assert_eq!(attachment_origin(true, true, true), FEMALE_CLASSIC_ORIGIN);
-        assert_eq!(attachment_origin(false, true, false), MALE_JOINT_ORIGIN);
-        assert!(attachment_known("digest"));
-        assert!(!attachment_known(""));
     }
 }

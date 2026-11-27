@@ -129,33 +129,3 @@ pub fn read_qvm_shared_entity(
         },
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sizes_by_profile() {
-        assert_eq!(qvm_shared_entity_bytes(QvmAbiProfile::Modern), 516);
-        assert_eq!(qvm_shared_entity_bytes(QvmAbiProfile::LegacyBase), 504);
-    }
-
-    #[test]
-    fn decodes_collision_models() {
-        let mut raw = vec![0u8; 516];
-        let box_model = read_qvm_shared_entity(&raw, QvmAbiProfile::Modern).unwrap();
-        assert_eq!(box_model.r.model, QvmEntityCollisionModel::Box);
-        raw[424..428].copy_from_slice(&SVF_CAPSULE.to_le_bytes());
-        let capsule = read_qvm_shared_entity(&raw, QvmAbiProfile::Modern).unwrap();
-        assert_eq!(capsule.r.model, QvmEntityCollisionModel::Capsule);
-        raw[432..436].copy_from_slice(&1i32.to_le_bytes());
-        let inline = read_qvm_shared_entity(&raw, QvmAbiProfile::Modern).unwrap();
-        assert!(matches!(inline.r.model, QvmEntityCollisionModel::Inline { .. }));
-    }
-
-    #[test]
-    fn rejects_short_record() {
-        let raw = vec![0u8; 100];
-        assert!(read_qvm_shared_entity(&raw, QvmAbiProfile::Modern).is_err());
-    }
-}

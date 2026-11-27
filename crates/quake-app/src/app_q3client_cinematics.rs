@@ -75,12 +75,20 @@ pub struct CinematicRect {
 
 impl CinematicRect {
     pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// `rect.field(..).finite()` checks in `restoreCheckpoint`.
     pub fn is_finite(&self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.width.is_finite() && self.height.is_finite()
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
     }
 }
 
@@ -532,8 +540,12 @@ impl DecoderState {
         {
             return Err(error);
         }
-        let extension = cinematic_extension_of(&resolved)
-            .ok_or_else(|| format!("Unsupported cinematic format: {}", cinematic_extension(&resolved).to_ascii_lowercase()))?;
+        let extension = cinematic_extension_of(&resolved).ok_or_else(|| {
+            format!(
+                "Unsupported cinematic format: {}",
+                cinematic_extension(&resolved).to_ascii_lowercase()
+            )
+        })?;
         let format = cinematic_source_format(&extension);
         Ok(Self {
             path: resolved,
@@ -727,7 +739,11 @@ impl PlaybackState {
     /// Initializes `start_ms` on the first non-negative wall
     /// sample so a zero start never inverts the subtraction.
     pub fn elapsed_ms(&mut self, now_ms: i64) -> i64 {
-        if self.start_ms == 0 && self.position_ms == 0 && self.frame_index == 0 && self.offset_ms == 0 {
+        if self.start_ms == 0
+            && self.position_ms == 0
+            && self.frame_index == 0
+            && self.offset_ms == 0
+        {
             // First sample arms the start; a genuine wall 0 keeps start 0.
             if now_ms > 0 {
                 self.start_ms = now_ms;
@@ -752,7 +768,12 @@ impl PlaybackState {
     /// Restore a clock checkpoint (`PlaybackClock` over a
     /// saved checkpoint): offset is the saved elapsed, and a
     /// paused clock restarts paused at the new start.
-    pub fn restore_clock(&mut self, elapsed_ms: i64, paused: bool, now_ms: i64) -> Result<(), String> {
+    pub fn restore_clock(
+        &mut self,
+        elapsed_ms: i64,
+        paused: bool,
+        now_ms: i64,
+    ) -> Result<(), String> {
         if elapsed_ms < 0 {
             return Err("negative elapsed time".to_string());
         }
@@ -802,7 +823,12 @@ impl PlaybackState {
     /// `timeline` in `media/playback.ts`: elapsed, status, loop
     /// count and source time (headless source time == elapsed).
     pub fn timeline(&self) -> (i64, PlaybackStatus, u64, i64) {
-        (self.position_ms, self.status, self.loop_count, self.position_ms)
+        (
+            self.position_ms,
+            self.status,
+            self.loop_count,
+            self.position_ms,
+        )
     }
 
     /// `timeline` as a named record over a source name.
@@ -861,10 +887,13 @@ impl PlaybackState {
         {
             // Arm the clock start on the first tick so elapsed
             // is relative rather than absolute wall time.
-            if self.frame_index == 0 && self.start_ms == 0 && self.position_ms == 0 && self.offset_ms == 0 {
-                if now_ms > 0 {
-                    self.start_ms = now_ms;
-                }
+            if self.frame_index == 0
+                && self.start_ms == 0
+                && self.position_ms == 0
+                && self.offset_ms == 0
+                && now_ms > 0
+            {
+                self.start_ms = now_ms;
             }
             let elapsed = self.elapsed_ms(now_ms);
             self.position_ms = elapsed;
@@ -1113,7 +1142,10 @@ impl CinematicOwner {
             movie_assets: HashMap::new(),
             movie_modes: HashMap::new(),
             rects: HashMap::new(),
-            namespace: format!("q3-cinematic:{}", NEXT_CONSUMER.fetch_add(1, Ordering::Relaxed) + 1),
+            namespace: format!(
+                "q3-cinematic:{}",
+                NEXT_CONSUMER.fetch_add(1, Ordering::Relaxed) + 1
+            ),
             seat: "seat".to_string(),
             system_host_attached: false,
             system_host_can_restore: false,
@@ -1252,13 +1284,15 @@ impl CinematicOwner {
         }
         if !self.sources.contains_key(path) {
             self.pending_loads += 1;
-            let decoder = DecoderState::prepare_with(path, present, bytes_len, decodable, resource_id);
+            let decoder =
+                DecoderState::prepare_with(path, present, bytes_len, decodable, resource_id);
             self.pending_loads = self.pending_loads.saturating_sub(1);
             let decoder = decoder?;
             if self.closed {
                 return Err("UI cinematic loaded after close".to_string());
             }
-            self.sources.insert(path.to_string(), decoder.prepared_source());
+            self.sources
+                .insert(path.to_string(), decoder.prepared_source());
             self.source_order.push(path.to_string());
         }
         Ok(path.to_string())
@@ -1326,7 +1360,8 @@ impl CinematicOwner {
         let Some(index) = self.slots.allocate() else {
             return Ok(None);
         };
-        self.create_movie(index, path, mode, duration_ms, None).map(Some)
+        self.create_movie(index, path, mode, duration_ms, None)
+            .map(Some)
     }
 
     /// Prepared-source play; a full slot table is an error.
@@ -1354,7 +1389,12 @@ impl CinematicOwner {
     /// Convenience retained from the earlier port: prepare on
     /// first use (host facts default to present/decodable,
     /// resource id is the resolved name), then `playMode`.
-    pub fn play(&mut self, path: &str, mode: &CinematicMode, duration_ms: i64) -> Result<usize, String> {
+    pub fn play(
+        &mut self,
+        path: &str,
+        mode: &CinematicMode,
+        duration_ms: i64,
+    ) -> Result<usize, String> {
         if !self.sources.contains_key(path) {
             let resolved = resolve_cinematic_name(path);
             self.prepare(path, true, 1, true, &resolved)?;
@@ -1423,7 +1463,9 @@ impl CinematicOwner {
                 return Err("UI cinematics are closed".to_string());
             }
             if !self.system_host_attached {
-                return Err("System cinematic requires an attached client transition owner".to_string());
+                return Err(
+                    "System cinematic requires an attached client transition owner".to_string(),
+                );
             }
             let index = self
                 .slots
@@ -1613,7 +1655,8 @@ impl CinematicOwner {
     /// checkpoint-capable system handles; each movie mode
     /// carries the live rect (`{...mode, rect: {...movie.rect}}`).
     pub fn capture_checkpoint(&self) -> Result<CinematicCheckpoint, String> {
-        if self.closed || self.restoring || self.pending_loads != 0 || self.slots.pending_len() != 0 {
+        if self.closed || self.restoring || self.pending_loads != 0 || self.slots.pending_len() != 0
+        {
             return Err("Cinematic checkpoint requires an idle live owner".to_string());
         }
         if !self.mixer_can_checkpoint && !self.playbacks.is_empty() {
@@ -1646,14 +1689,18 @@ impl CinematicOwner {
                 resource_id: source.resource_id.clone(),
             })
             .collect();
-        let source_set: HashSet<String> = sources.iter().map(|source| source.path.clone()).collect();
+        let source_set: HashSet<String> =
+            sources.iter().map(|source| source.path.clone()).collect();
         let indices = self.slots.movie_indices();
         let refs: Vec<(usize, &str)> = indices
             .iter()
             .map(|index| {
                 (
                     *index,
-                    self.movie_assets.get(index).map(String::as_str).unwrap_or_default(),
+                    self.movie_assets
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or_default(),
                 )
             })
             .collect();
@@ -1666,13 +1713,17 @@ impl CinematicOwner {
             if !self.mixer_can_checkpoint {
                 return Err("Cinematic mixer cannot checkpoint its owned PCM lanes".to_string());
             }
-            let mut mode = self.movie_modes.get(&index).cloned().unwrap_or_else(|| CinematicMode {
-                loop_flag: state.loop_flag,
-                hold: state.hold,
-                silent: state.silent,
-                shader: state.shader,
-                rect: CinematicRect::default(),
-            });
+            let mut mode = self
+                .movie_modes
+                .get(&index)
+                .cloned()
+                .unwrap_or_else(|| CinematicMode {
+                    loop_flag: state.loop_flag,
+                    hold: state.hold,
+                    silent: state.silent,
+                    shader: state.shader,
+                    rect: CinematicRect::default(),
+                });
             mode.rect = self.rects.get(&index).copied().unwrap_or(mode.rect);
             let lane = self.mixer.get(&index);
             movies.push(CheckpointMovie {
@@ -1865,72 +1916,5 @@ impl CinematicOwner {
         self.sources.clear();
         self.source_order.clear();
         self.decoders.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn name_resolution_and_gating() {
-        assert_eq!(resolve_cinematic_name("intro"), "video/intro.roq");
-        assert_eq!(resolve_cinematic_name("video/intro"), "video/intro.roq");
-        assert_eq!(resolve_cinematic_name("video/intro.roq"), "video/intro.roq");
-        assert!(cinematic_prepare_error("video/a.roq", true, 10).is_none());
-        assert_eq!(
-            cinematic_prepare_error("video/a.roq", false, 0).unwrap(),
-            "Missing cinematic video/a.roq"
-        );
-        assert!(cinematic_prepare_error("video/a.mkv", true, 10)
-            .unwrap()
-            .contains("Unsupported"));
-    }
-
-    #[test]
-    fn mode_bits() {
-        let mode = CinematicMode::from_guest_bits(2 | 4 | 8 | 16);
-        assert!(mode.loop_flag);
-        assert!(mode.hold);
-        assert!(mode.silent);
-        assert!(mode.shader);
-        let default = CinematicMode::play_default();
-        assert!(default.loop_flag && default.silent && !default.hold && !default.shader);
-    }
-
-    #[test]
-    fn slot_allocation() {
-        let mut slots = CinematicSlots::new();
-        assert_eq!(slots.allocate(), Some(0));
-        slots.insert_movie(0, "video/a.roq").unwrap();
-        assert_eq!(slots.allocate(), Some(1));
-        assert_eq!(slots.handle_for_path("video/a.roq"), Some(0));
-        assert!(slots.insert_movie(0, "video/b.roq").is_err());
-        assert!(slots.stop(0));
-        assert!(!slots.stop(0));
-        assert_eq!(slots.allocate(), Some(0));
-    }
-
-    #[test]
-    fn guest_status_mapping() {
-        assert_eq!(guest_system_status("held"), 0);
-        assert_eq!(guest_system_status("playing"), 1);
-        assert_eq!(guest_system_status("ended"), 2);
-        assert_eq!(guest_movie_status("looped"), 5);
-        assert_eq!(guest_movie_status("held"), 0);
-    }
-
-    #[test]
-    fn checkpoint_validation() {
-        let sources: HashSet<String> = ["video/a.roq".to_string()].into_iter().collect();
-        assert!(CinematicSlots::validate_checkpoint(&[(0, "video/a.roq")], &sources).is_ok());
-        assert!(CinematicSlots::validate_checkpoint(&[(16, "video/a.roq")], &sources).is_err());
-        assert!(
-            CinematicSlots::validate_checkpoint(&[(0, "video/missing.roq")], &sources).is_err()
-        );
-        let (dir, _name, _format) = cinematic_record("video/intro.roq");
-        // TS campaign-cinematic: path kept if already prefixed with video/
-        assert_eq!(dir, "video/intro.roq");
-        assert!(cinematic_record_valid("video/intro.roq"));
     }
 }

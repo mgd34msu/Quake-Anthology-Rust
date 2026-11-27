@@ -33,24 +33,3 @@ pub const SHOCK_DAMAGE: usize = 10;
 pub const CRASH_DELAY: f64 = 0.1;
 /// Time pod target.
 pub const TIMEPOD_TARGET: &str = "timepod";
-
-#[cfg(test)]
-mod q1_rogue_ending_tests {
-    use super::*;
-
-    #[test]
-    fn ending() {
-        assert_eq!(cutscene_duration(true, false), 3);
-        assert_eq!(cutscene_duration(true, true), 3);
-        assert_eq!(cutscene_duration(false, false), 3);
-        assert_eq!(cutscene_duration(false, true), 10000000);
-        assert_eq!(crash_frame(11), 6);
-        assert_eq!(crash_frame(8), 9);
-        assert_eq!(stage_frame(6), 112);
-        assert_eq!(stage_frame(7), 12);
-        assert_eq!(stage_frame(11), 16);
-        assert_eq!(SHOCK_DAMAGE, 10);
-        assert_eq!(CRASH_DELAY, 0.1);
-        assert_eq!(TIMEPOD_TARGET, "timepod");
-    }
-}

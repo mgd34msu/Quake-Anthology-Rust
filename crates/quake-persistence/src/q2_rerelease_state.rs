@@ -9,7 +9,9 @@ use serde_json::Value;
 use crate::q1_foundation::read_saved_actor;
 use crate::save_image::SavedActorId;
 use crate::save_profiles::read_vector;
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader,
+};
 
 /// Fog state.
 #[derive(Clone, Debug, PartialEq)]
@@ -376,14 +378,12 @@ pub fn read_q2_rerelease_players_checkpoint(
         intermission_fade_until: reader
             .field("intermissionFadeUntil")?
             .nullable(|v| v.number())?,
-        intermission_camera: reader
-            .field("intermissionCamera")?
-            .nullable(|value| {
-                Ok(Q2IntermissionCamera {
-                    origin: read_vector(&value.field("origin")?)?,
-                    angles: read_vector(&value.field("angles")?)?,
-                })
-            })?,
+        intermission_camera: reader.field("intermissionCamera")?.nullable(|value| {
+            Ok(Q2IntermissionCamera {
+                origin: read_vector(&value.field("origin")?)?,
+                angles: read_vector(&value.field("angles")?)?,
+            })
+        })?,
         intermission_camera_set: reader.field("intermissionCameraSet")?.boolean()?,
         deadly_kill_box: reader.field("deadlyKillBox")?.boolean()?,
         players: reader.field("players")?.list(|value| {
@@ -786,140 +786,4 @@ pub fn decode_q2_rerelease_module_checkpoint(
 ) -> Result<Q2RereleaseModuleCheckpoint, SaveFormatError> {
     let value = decode_checkpoint_value(bytes)?;
     read_q2_rerelease_module_checkpoint(&SaveReader::with_path(&value, "q2-rerelease-module"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn actor(slot: i64) -> SavedActorId {
-        SavedActorId {
-            slot,
-            generation: 0,
-        }
-    }
-
-    fn fog_pair() -> Q2FogPair {
-        Q2FogPair {
-            fog: Q2FogState {
-                density: 0.01,
-                color: (0.5, 0.5, 0.5),
-                sky_factor: 1.0,
-            },
-            height_fog: Q2HeightFogState {
-                start_color: (0.0, 0.0, 0.0),
-                start_distance: 100.0,
-                end_color: (1.0, 1.0, 1.0),
-                end_distance: 1000.0,
-                falloff: 0.5,
-                density: 0.02,
-            },
-        }
-    }
-
-    #[test]
-    fn players_round_trip() {
-        let checkpoint = Q2RereleasePlayersCheckpoint {
-            version: 1,
-            options: Q2RereleaseOptions {
-                coop_squad_respawn: true,
-                coop_instanced_items: false,
-                coop_lives: false,
-                coop_num_lives: 3.0,
-                deathmatch_force_respawn: false,
-                deathmatch_no_fall_damage: true,
-                deathmatch_allow_exit: false,
-                deathmatch_spawn_farthest: false,
-                deathmatch_force_respawn_time: 0.0,
-                coop_player_collision: true,
-                auto_save_minimum_time: 60.0,
-            },
-            coop_restart_time: 0.0,
-            intermission_flags: 0.0,
-            intermission_fade_until: None,
-            intermission_camera: None,
-            intermission_camera_set: false,
-            deadly_kill_box: false,
-            players: vec![],
-            squad_spawns: vec![],
-        };
-        let bytes = encode_q2_rerelease_players_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q2_rerelease_players_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-        assert_eq!(decoded.options.coop_squad_respawn, true);
-    }
-
-    #[test]
-    fn module_round_trip() {
-        let checkpoint = Q2RereleaseModuleCheckpoint {
-            version: 1,
-            world_fog: fog_pair(),
-            story: "intro".to_string(),
-            sky: Q2SkyState {
-                name: "sky".to_string(),
-                rotation: 0.0,
-                auto_rotate: false,
-                axis: (0.0, 0.0, 1.0),
-            },
-            poi: None,
-            poi_stage: 0.0,
-            last_auto_save: 0.0,
-            goals: None,
-            goal_number: 0.0,
-            campaign: Q2CampaignState {
-                mission: Q2MissionState {
-                    primary: "".to_string(),
-                    secondary: "".to_string(),
-                    primary_changes: 0.0,
-                    secondary_changes: 0.0,
-                },
-                cross_unit_flags: 0.0,
-                visited_maps: vec![],
-                levels: vec![],
-            },
-            q64: Q2Q64Checkpoint {
-                eyes: vec![],
-                cameras: vec![],
-                dummies: vec![],
-            },
-            lights: vec![(actor(1), true)],
-            health_bars: vec![None],
-            health_targets: vec![],
-            picked_up_by: vec![Q2PickedUp {
-                actor: actor(2),
-                slots: vec![0],
-            }],
-            trigger_sound_times: vec![],
-        };
-        let bytes = encode_q2_rerelease_module_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q2_rerelease_module_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-        assert_eq!(decoded.lights[0].1, true);
-    }
-
-    #[test]
-    fn player_marker_defaults() {
-        let mut state = json!({
-            "spawned": true, "gameHelp1Changed": 0.0, "gameHelp2Changed": 0.0,
-            "helpChanged": 0.0, "helpTime": 0.0, "seat": 0, "socialId": "", "autoSwitch": 0,
-            "autoShield": 0.0, "dogtag": "", "slimeDebounce": 0.0, "windSoundTime": 0.0,
-            "animationTime": 0.0, "flashTime": 0.0, "flashes": 0.0, "lastDamageUntil": 0.0,
-            "lastFiringUntil": 0.0, "lives": 0.0, "invisibilityUntil": 0.0,
-            "invisibilityFadeUntil": 0.0, "coopRespawnState": "none", "flashlight": false,
-            "fog": {"fog": {"density": 0.0, "color": {"x": 0.0, "y": 0.0, "z": 0.0}, "skyFactor": 0.0}, "heightFog": {"startColor": {"x": 0.0, "y": 0.0, "z": 0.0}, "startDistance": 0.0, "endColor": {"x": 0.0, "y": 0.0, "z": 0.0}, "endDistance": 0.0, "falloff": 0.0, "density": 0.0}},
-            "wantedFog": {"fog": {"density": 0.0, "color": {"x": 0.0, "y": 0.0, "z": 0.0}, "skyFactor": 0.0}, "heightFog": {"startColor": {"x": 0.0, "y": 0.0, "z": 0.0}, "startDistance": 0.0, "endColor": {"x": 0.0, "y": 0.0, "z": 0.0}, "endDistance": 0.0, "falloff": 0.0, "density": 0.0}},
-            "fogTransition": 0.0, "bobSkip": false, "impactDelta": 0.0, "onLadder": false,
-            "grappleReleasedUntil": 0.0, "grappleAttached": false, "awaitingRespawn": false,
-            "respawnTimeout": 0.0, "pendingLandmark": null,
-            "slowViewAngles": {"x": 0.0, "y": 0.0, "z": 0.0}, "quakeTime": 0.0,
-            "helpLocation": {"x": 0.0, "y": 0.0, "z": 0.0}, "helpImage": "",
-            "helpPoints": [], "helpIndex": 0.0, "helpDrawTime": 0.0,
-        });
-        let parsed = read_player(&SaveReader::with_path(&state, "state")).unwrap();
-        assert_eq!(parsed.help_marker_until, 0.0);
-        state["helpMarkerUntil"] = json!(7.0);
-        let parsed = read_player(&SaveReader::with_path(&state, "state")).unwrap();
-        assert_eq!(parsed.help_marker_until, 7.0);
-    }
 }

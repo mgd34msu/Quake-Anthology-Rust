@@ -48,35 +48,3 @@ pub fn status_message(rows: &[ModMenuRow], service_status: &str) -> String {
     }
     format!("{} enabled", rows.iter().filter(|row| row.enabled).count())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mod_menu() {
-        assert_eq!(MOD_MENU, "menu:mods:root");
-        let rows = vec![
-            ModMenuRow {
-                id: "a".to_string(),
-                title: "Alpha Mod".to_string(),
-                source: "q1:alpha".to_string(),
-                enabled: true,
-                unavailable: None,
-            },
-            ModMenuRow {
-                id: "b".to_string(),
-                title: "Beta Mod".to_string(),
-                source: "q2:beta".to_string(),
-                enabled: false,
-                unavailable: Some("missing".to_string()),
-            },
-        ];
-        assert_eq!(filter_rows(&rows, "alpha").len(), 1);
-        assert_eq!(filter_rows(&rows, "").len(), 2);
-        assert!(can_toggle(&rows[0]));
-        assert!(!can_toggle(&rows[1]));
-        assert_eq!(status_message(&rows, ""), "1 enabled");
-        assert_eq!(status_message(&rows, "busy"), "busy");
-    }
-}

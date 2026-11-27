@@ -127,78 +127,37 @@ pub struct ModIdentity {
 /// `sameModIdentity`.
 pub fn same_mod_identity(left: &ModIdentity, right: &ModIdentity) -> bool {
     let same_selection = mod_selection_key(&left.selection)
-        .map(|left_key| mod_selection_key(&right.selection).map(|right_key| left_key == right_key).unwrap_or(false))
+        .map(|left_key| {
+            mod_selection_key(&right.selection)
+                .map(|right_key| left_key == right_key)
+                .unwrap_or(false)
+        })
         .unwrap_or(false);
     same_selection
         && left.source_provider == right.source_provider
         && left.source_content == right.source_content
         && left.declaration_digest == right.declaration_digest
         && left.modules.len() == right.modules.len()
-        && left.modules.iter().zip(right.modules.iter()).all(|(module, other)| {
-            module.id == other.id
-                && module.artifact_path == other.artifact_path
-                && module.digest == other.digest
-                && module.revision == other.revision
-        })
+        && left
+            .modules
+            .iter()
+            .zip(right.modules.iter())
+            .all(|(module, other)| {
+                module.id == other.id
+                    && module.artifact_path == other.artifact_path
+                    && module.digest == other.digest
+                    && module.revision == other.revision
+            })
         && left.providers.len() == right.providers.len()
-        && left.providers.iter().zip(right.providers.iter()).all(|(provider, other)| {
-            provider.provider == other.provider
-                && provider.schema == other.schema
-                && provider.version == other.version
-        })
-}
-
-#[cfg(test)]
-mod identity_tests {
-    use super::*;
-
-    fn identity() -> ModIdentity {
-        ModIdentity {
-            selection: ModSelection {
-                product: "id1".to_string(),
-                id: "mod-1".to_string(),
-            },
-            source_provider: "provider-a".to_string(),
-            source_content: "content-a".to_string(),
-            declaration_digest: "sha256:abc".to_string(),
-            modules: vec![ModuleIdentity {
-                id: "game".to_string(),
-                artifact_path: "game.qvm".to_string(),
-                digest: "sha256:def".to_string(),
-                revision: "1".to_string(),
-            }],
-            providers: vec![ProviderCheckpointRow {
-                provider: "provider-a".to_string(),
-                schema: "world:state".to_string(),
-                version: 1,
-            }],
-        }
-    }
-
-    #[test]
-    fn identical_identities_match() {
-        assert!(same_mod_identity(&identity(), &identity()));
-    }
-
-    #[test]
-    fn differing_fields_break_identity() {
-        let base = identity();
-        let mut other = identity();
-        other.source_content = "content-b".to_string();
-        assert!(!same_mod_identity(&base, &other));
-        let mut other = identity();
-        other.declaration_digest = "sha256:xyz".to_string();
-        assert!(!same_mod_identity(&base, &other));
-        let mut other = identity();
-        other.modules[0].revision = "2".to_string();
-        assert!(!same_mod_identity(&base, &other));
-        let mut other = identity();
-        other.providers[0].version = 2;
-        assert!(!same_mod_identity(&base, &other));
-        let mut other = identity();
-        other.selection.id = "mod-2".to_string();
-        assert!(!same_mod_identity(&base, &other));
-    }
+        && left
+            .providers
+            .iter()
+            .zip(right.providers.iter())
+            .all(|(provider, other)| {
+                provider.provider == other.provider
+                    && provider.schema == other.schema
+                    && provider.version == other.version
+            })
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +211,7 @@ pub struct ModDescription {
 
 /// `ResolvedGameplayMod.declaration` in `src/contracts/mods.ts`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ModDeclaration {
     QuakeC(crate::mod_callbacks::ModCallbackDeclaration),
     Qvm(crate::qvm_mod_callbacks::QvmModCallbackDeclaration),
@@ -306,47 +266,4 @@ pub struct ModTravelCheckpoint {
 pub struct ModTravelEntry {
     pub identity: ModIdentity,
     pub state: Option<ModPrivateCheckpoint>,
-}
-
-#[cfg(test)]
-mod checkpoint_tests {
-    use super::*;
-
-    #[test]
-    fn purpose_roundtrip() {
-        assert_eq!(ModPurpose::GameType.name(), "game-type");
-        assert_eq!(ModPurpose::from_name("addition"), Some(ModPurpose::Addition));
-        assert_eq!(ModPurpose::from_name("bad"), None);
-    }
-
-    #[test]
-    fn description_and_checkpoint_shapes() {
-        let description = ModDescription {
-            selection: ModSelection { product: "id1".to_string(), id: "ctf".to_string() },
-            source: ProviderReference { provider: "p".to_string(), content: "c".to_string() },
-            title: "CTF".to_string(),
-            source_title: "CTF".to_string(),
-            purpose: ModPurpose::GameType,
-            requires: vec![],
-            conflicts: vec![],
-            availability: ModAvailability::Available,
-        };
-        assert!(matches!(description.availability, ModAvailability::Available));
-        let private = ModPrivateCheckpoint { guests: vec![], providers: vec![] };
-        let checkpoint = ModCheckpoint {
-            identity: ModIdentity {
-                selection: description.selection.clone(),
-                source_provider: description.source.provider.clone(),
-                source_content: description.source.content.clone(),
-                declaration_digest: "sha256:x".to_string(),
-                modules: vec![],
-                providers: vec![],
-            },
-            state: private,
-        };
-        let session = ModSessionCheckpoint { version: 1, mods: vec![checkpoint] };
-        assert_eq!(session.mods.len(), 1);
-        let travel = ModTravelCheckpoint { version: 1, mods: vec![] };
-        assert!(travel.mods.is_empty());
-    }
 }

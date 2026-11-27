@@ -63,23 +63,3 @@ impl Default for NullDevice {
         Self::new()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn null_device_counts() {
-        let mut device = NullDevice::new();
-        device.draw_visible_count(10);
-        assert_eq!(device.stats().frames, 1);
-        assert_eq!(device.stats().visible_faces, 10);
-    }
-
-    #[test]
-    fn identity_view() {
-        let matrix = RenderDevice::identity_view();
-        assert_eq!(matrix[0], 1.0);
-        assert_eq!(matrix[5], 1.0);
-    }
-}

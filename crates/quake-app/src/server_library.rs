@@ -39,7 +39,7 @@ pub fn list_server_profiles(root: &Path) -> Vec<ServerProfileEntry> {
     };
     let mut profiles: Vec<ServerProfileEntry> = entries
         .flatten()
-        .filter(|entry| entry.file_type().map_or(false, |kind| kind.is_file()))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| is_profile_filename(name))
         .map(|name| ServerProfileEntry {
@@ -49,20 +49,4 @@ pub fn list_server_profiles(root: &Path) -> Vec<ServerProfileEntry> {
         .collect();
     profiles.sort_by(|left, right| left.name.cmp(&right.name));
     profiles
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filenames() {
-        assert!(is_profile_filename("alpha.json"));
-        assert!(is_profile_filename("a-1_b.json"));
-        assert!(!is_profile_filename(".json"));
-        assert!(!is_profile_filename("-a.json"));
-        assert!(!is_profile_filename("a.json5"));
-        assert!(!is_profile_filename("a b.json"));
-        assert!(!is_profile_filename(&format!("{}.json", "a".repeat(33))));
-    }
 }

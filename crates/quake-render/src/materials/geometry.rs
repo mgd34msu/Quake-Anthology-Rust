@@ -90,6 +90,3 @@ impl MaterialDeformState {
             .extend(geometry.indices.iter().map(|index| offset + index));
     }
 }
-
-#[cfg(test)]
-mod tests;

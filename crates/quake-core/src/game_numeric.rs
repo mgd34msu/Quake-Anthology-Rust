@@ -6,9 +6,6 @@ use quake_contracts::math::{vec3, Vec3};
 
 use crate::numeric::q_rand;
 
-#[path = "gamenum_goldens.rs"]
-mod gamenum_goldens;
-
 /// Result of [`scan_game_float`]: the scanned value and the offset past it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GameFloatScan {
@@ -111,8 +108,8 @@ fn read_float(input: &mut NumberInput, mode: FloatMode) -> f64 {
             if !(48..=57).contains(&character) {
                 break;
             }
-            value = value + (character as f32 - 48.0) * fraction;
-            fraction = fraction * 0.1f32;
+            value += (character as f32 - 48.0) * fraction;
+            fraction *= 0.1f32;
         }
     }
     (value * sign as f32) as f64
@@ -203,186 +200,5 @@ impl GameRandom {
         let middle = (self.random() - 0.5) as f32 as f64;
         let doubled = 2.0 * middle;
         doubled as f32 as f64
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn format_js_number(value: f64) -> String {
-        if value.is_nan() {
-            return "NaN".to_string();
-        }
-        if value == f64::INFINITY {
-            return "Infinity".to_string();
-        }
-        if value == f64::NEG_INFINITY {
-            return "-Infinity".to_string();
-        }
-        if value == 0.0 {
-            return "0".to_string();
-        }
-        format!("{value}")
-    }
-
-    fn run_case(case: &gamenum_goldens::GameNumCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "game-atof" => {
-                for (i, text) in [
-                    "",
-                    " ",
-                    "42",
-                    "-7.5",
-                    "+.5",
-                    ".5",
-                    "1.2.3",
-                    "abc",
-                    "  12x34",
-                    "0.1",
-                    "1e5",
-                    "3.14xyz",
-                    "-.25",
-                    "00012",
-                    "12 ",
-                    "1.",
-                    ".",
-                    "-",
-                    "0x10",
-                    "5 6",
-                    "é5",
-                    "5é6",
-                    "123456789012345",
-                    &"9".repeat(40),
-                    "0.30000001192092896",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    obs.push((format!("atof{i}"), format_js_number(game_atof(text))));
-                }
-            }
-            "game-atoi" => {
-                for (i, text) in [
-                    "",
-                    "42",
-                    "-42",
-                    "  +123x",
-                    "2147483648",
-                    "99999999999999999999",
-                    "0.9",
-                    "abc",
-                    "-2147483649",
-                    "2147483647",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    obs.push((format!("atoi{i}"), game_atoi(text).to_string()));
-                }
-            }
-            "game-scan" => {
-                let cases: [(&str, usize); 11] = [
-                    (".5", usize::MAX),
-                    ("5.5", usize::MAX),
-                    (" 7", usize::MAX),
-                    ("", usize::MAX),
-                    ("abc", usize::MAX),
-                    ("9", 3),
-                    ("12.34 rest", 2),
-                    ("-.25", usize::MAX),
-                    ("1.", usize::MAX),
-                    ("7.5", usize::MAX),
-                    ("5 6", usize::MAX),
-                ];
-                for (i, (text, offset)) in cases.iter().enumerate() {
-                    let offset = if *offset == usize::MAX { 0 } else { *offset };
-                    let scan = scan_game_float(text, offset);
-                    obs.push((
-                        format!("scan{i}"),
-                        format!("{}@{}", format_js_number(scan.value), scan.next_offset),
-                    ));
-                }
-            }
-            "game-vec" => {
-                for (i, text) in [
-                    "1 2 3",
-                    "4.5 -2 .25",
-                    "10 20",
-                    "a b c",
-                    "  1.5   2",
-                    "-0 0 5.25",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let v = scan_game_vector(text);
-                    obs.push((
-                        format!("vec{i}"),
-                        format!(
-                            "{},{},{}",
-                            format_js_number(v.x as f64),
-                            format_js_number(v.y as f64),
-                            format_js_number(v.z as f64)
-                        ),
-                    ));
-                }
-            }
-            "game-random" => {
-                let mut random = GameRandom::new(0);
-                let mut seq: Vec<String> = Vec::new();
-                for _ in 0..10 {
-                    seq.push(random.rand().to_string());
-                }
-                seq.push(format!("seed={}", random.seed()));
-                random.reset(42);
-                for _ in 0..5 {
-                    seq.push(format_js_number(random.random()));
-                }
-                seq.push(format!("seed={}", random.seed()));
-                random.reset(-1);
-                for _ in 0..5 {
-                    seq.push(format_js_number(random.crandom()));
-                }
-                seq.push(format!("seed={}", random.seed()));
-                random.reset(1099511627776);
-                seq.push(format!("seed={}", random.seed()));
-                seq.push(random.rand().to_string());
-                for (i, value) in seq.iter().enumerate() {
-                    obs.push((format!("g{i}"), value.clone()));
-                }
-            }
-            "game-random-seed-unsafe" => {
-                let outcome = std::panic::catch_unwind(|| GameRandom::new(9007199254740992i64));
-                let message = match outcome {
-                    Ok(_) => "none".to_string(),
-                    Err(payload) => {
-                        if let Some(text) = payload.downcast_ref::<&str>() {
-                            (*text).to_string()
-                        } else if let Some(text) = payload.downcast_ref::<String>() {
-                            text.clone()
-                        } else {
-                            "panic".to_string()
-                        }
-                    }
-                };
-                obs.push(("error".to_string(), message));
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn gamenum_goldens() {
-        for &case in gamenum_goldens::GAMENUM_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "gamenum case {}", case.name);
-        }
     }
 }

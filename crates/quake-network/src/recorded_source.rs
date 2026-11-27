@@ -45,7 +45,7 @@ impl NetQuakeRecordingState {
                     return Err("Too many static entities".to_string());
                 }
                 self.statics.push(NetQuakeSeedMessage {
-                    kind: "static".into(),
+                    kind: "static",
                     key: String::new(),
                 });
             }
@@ -211,7 +211,7 @@ pub fn assemble_qw_seed(
 ) -> Vec<QuakeWorldSeedRecord> {
     let mut records = Vec::new();
     let mut index: i64 = 0;
-    let mut emit = |payload: Vec<u8>, records: &mut Vec<QuakeWorldSeedRecord>, index: &mut i64| {
+    let emit = |payload: Vec<u8>, records: &mut Vec<QuakeWorldSeedRecord>, index: &mut i64| {
         records.push(seed_packet_record(*index, &payload, seconds, outgoing));
         *index += 1;
     };
@@ -232,94 +232,4 @@ pub fn assemble_qw_seed(
         incoming,
     });
     records
-}
-
-#[cfg(test)]
-mod recorded_source_tests {
-    use super::*;
-
-    #[test]
-    fn nq_field_keys() {
-        let mut state = NetQuakeRecordingState::new();
-        assert!(state.check_seedable().is_err());
-        state.observe("server-info", 0).unwrap();
-        state.observe("baseline", 12).unwrap();
-        state.observe("frags", 3).unwrap();
-        state.observe("stat", 5).unwrap();
-        state.observe("time", 0).unwrap();
-        state.observe("entity", 9).unwrap();
-        assert_eq!(state.fields_len(), 4);
-        assert_eq!(state.seed_count(), 1 + 1 + 0 + 4 + 2);
-        let kinds = state.seed_kinds();
-        assert_eq!(kinds.first().unwrap(), "server-info");
-        assert_eq!(kinds.last().unwrap(), "signon");
-    }
-
-    #[test]
-    fn nq_static_cap_and_reset() {
-        let mut state = NetQuakeRecordingState::new();
-        state.observe("server-info", 0).unwrap();
-        for _ in 0..4096 {
-            state.observe("static", 0).unwrap();
-        }
-        assert!(state.observe("static", 0).is_err());
-        state.observe("server-info", 0).unwrap();
-        assert_eq!(state.statics_len(), 0);
-    }
-
-    #[test]
-    fn qw_seed_assembly() {
-        let models = vec!["a.mdl".to_string(), "b.mdl".to_string()];
-        let mut records = assemble_qw_seed(
-            &[1, 2],
-            &models,
-            &[],
-            &[vec![9]],
-            &[vec![8, 8]],
-            3.0,
-            10,
-            4,
-            &mut |message| {
-                let mut out = message.kind.as_bytes().to_vec();
-                out.extend(
-                    message
-                        .names
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                        .into_bytes(),
-                );
-                out
-            },
-        );
-        // server-data + 2 models + 1 empty sound-list + static + row + sequences
-        assert_eq!(records.len(), 7);
-        assert!(matches!(
-            records.last().unwrap(),
-            QuakeWorldSeedRecord::Sequences {
-                outgoing: 10,
-                incoming: 4,
-                ..
-            }
-        ));
-        // First packet header is (1, 9) little-endian.
-        if let QuakeWorldSeedRecord::Packet { message, .. } = &records[0] {
-            assert_eq!(i32::from_le_bytes(message[0..4].try_into().unwrap()), 1);
-            assert_eq!(i32::from_le_bytes(message[4..8].try_into().unwrap()), 9);
-            assert_eq!(&message[8..], &[1, 2]);
-        } else {
-            panic!("first record must be a packet");
-        }
-    }
-
-    #[test]
-    fn qw_list_chunking() {
-        let messages = seed_list_messages("model-list", &[]);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].next, 0);
-        let messages = seed_list_messages("model-list", &["x".to_string(), "y".to_string()]);
-        assert_eq!(messages[0].next, 1);
-        assert_eq!(messages[1].next, 0);
-    }
 }

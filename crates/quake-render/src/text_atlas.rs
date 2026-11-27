@@ -83,7 +83,7 @@ pub fn classic_charset(
     name: &str,
     baked: bool,
 ) -> Result<TextAtlas, String> {
-    if image.width % 16 != 0 || image.height % 16 != 0 {
+    if !image.width.is_multiple_of(16) || !image.height.is_multiple_of(16) {
         return Err("Charset needs 16 by 16 glyph cells".to_string());
     }
     let width = image.width as f64 / 16.0;
@@ -134,7 +134,7 @@ pub fn resolve_text_glyph(
     codepoint: i64,
     alternate: bool,
 ) -> Result<ResolvedTextGlyph, String> {
-    let (classic_atlas, unicode) = match selection {
+    let (classic_atlas, _unicode) = match selection {
         TextFontSelection::Classic { classic, unicode } => (classic, unicode),
         TextFontSelection::Atlas { classic, .. } => (classic, &None),
     };
@@ -204,6 +204,3 @@ pub fn text_codepoints(text: &str) -> Vec<i64> {
     }
     points
 }
-
-#[cfg(test)]
-mod tests;

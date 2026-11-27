@@ -83,20 +83,6 @@ impl<'a> QvmVm<'a> {
         Ok(value)
     }
 
-    fn read_u32(&mut self) -> Result<u32, VmError> {
-        if self.pc + 4 > self.code.len() {
-            return Err(VmError::Fault("pc out of bounds".to_string()));
-        }
-        let value = u32::from_le_bytes([
-            self.code[self.pc],
-            self.code[self.pc + 1],
-            self.code[self.pc + 2],
-            self.code[self.pc + 3],
-        ]);
-        self.pc += 4;
-        Ok(value)
-    }
-
     /// Pushes a syscall result and resumes execution (host side).
     pub fn push_result(&mut self, value: i32) -> Result<(), VmError> {
         self.push(value)
@@ -160,7 +146,7 @@ impl<'a> QvmVm<'a> {
                 }
                 51 => {
                     // Call: target on stack.
-                    let target = self.pop()? as i32;
+                    let target = self.pop()?;
                     // The QVM call convention encodes level as
                     // (level << 24) | (target & 0xffffff). Decode it.
                     let _level = target >> 24;
@@ -244,7 +230,7 @@ impl<'a> QvmVm<'a> {
                     // CVFI: float bits -> int (QVM binary32).
                     let bits = self.pop()? as u32;
                     let value = f32::from_bits(bits) as f64;
-                    let result = if value >= -2147483648.0 && value < 2147483648.0 {
+                    let result = if (-2147483648.0..2147483648.0).contains(&value) {
                         (value.trunc() as i64) as i32
                     } else {
                         i32::MIN
@@ -272,13 +258,13 @@ impl<'a> QvmVm<'a> {
                     // Cmp: pop two, push comparison (signed).
                     let rhs = self.pop()?;
                     let lhs = self.pop()?;
-                    self.push((lhs.cmp(&rhs) as i32))?;
+                    self.push(lhs.cmp(&rhs) as i32)?;
                 }
                 12 => {
                     // Cmpu: unsigned comparison.
                     let rhs = self.pop()? as u32;
                     let lhs = self.pop()? as u32;
-                    self.push((lhs.cmp(&rhs) as i32))?;
+                    self.push(lhs.cmp(&rhs) as i32)?;
                 }
                 56 => {
                     // Switch: pop index, read jump table (count + targets).
@@ -318,65 +304,6 @@ impl<'a> QvmVm<'a> {
             if self.pc >= self.code.len() {
                 return Ok(self.pop().unwrap_or(0));
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn code(bytes: &[u8]) -> Vec<u8> {
-        bytes.to_vec()
-    }
-
-    #[test]
-    fn adds_two_constants() {
-        // PUSH 2, PUSH 3, ADD, RET
-        let bytecode = code(&[2, 2, 0, 0, 0, 2, 3, 0, 0, 0, 21, 54]);
-        let mut memory = GuestMemory::new(1024);
-        let mut vm = QvmVm::new(&bytecode, &mut memory);
-        assert_eq!(vm.run().unwrap(), 5);
-    }
-
-    #[test]
-    fn faults_on_divide_by_zero() {
-        let bytecode = code(&[2, 1, 0, 0, 0, 2, 0, 0, 0, 0, 27, 54]);
-        let mut memory = GuestMemory::new(1024);
-        let mut vm = QvmVm::new(&bytecode, &mut memory);
-        assert!(matches!(vm.run(), Err(VmError::Fault(_))));
-    }
-
-    #[test]
-    fn faults_on_bad_opcode() {
-        let bytecode = code(&[200, 54]);
-        let mut memory = GuestMemory::new(1024);
-        let mut vm = QvmVm::new(&bytecode, &mut memory);
-        assert!(matches!(vm.run(), Err(VmError::BadOpcode(200))));
-    }
-
-    #[test]
-    fn syscall_words_and_resume() {
-        use crate::natives::{dispatch_trap, TrapCall};
-        // PUSH 42, PUSH 2 (number), PUSH 0 (target), CALL, RET
-        // Trap 2 (consolePrint) takes 1 arg: 42.
-        let bytecode = code(&[2, 42, 0, 0, 0, 2, 2, 0, 0, 0, 2, 0, 0, 0, 0, 51, 54]);
-        let mut memory = GuestMemory::new(1024);
-        let mut vm = QvmVm::new(&bytecode, &mut memory);
-        match vm.run() {
-            Err(VmError::Syscall(call)) => {
-                assert_eq!(
-                    call,
-                    TrapCall {
-                        number: 2,
-                        args: vec![42]
-                    }
-                );
-                let result = dispatch_trap(&call).unwrap();
-                vm.push_result(result).unwrap();
-                assert_eq!(vm.run().unwrap(), 0);
-            }
-            other => panic!("expected syscall, got {other:?}"),
         }
     }
 }

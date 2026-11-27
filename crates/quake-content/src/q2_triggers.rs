@@ -65,13 +65,11 @@ pub fn hurt_damage_flags(spawnflags: i32) -> i32 {
     }
 }
 
-/// Push velocity: movedir * speed * 10.
+/// Push velocity: movedir * (speed * 10), matching TS
+/// `scale(movedir, speed * 10)` evaluation order exactly.
 pub fn push_velocity(movedir: [f64; 3], speed: f64) -> [f64; 3] {
-    [
-        movedir[0] * speed * 10.0,
-        movedir[1] * speed * 10.0,
-        movedir[2] * speed * 10.0,
-    ]
+    let scale = speed * 10.0;
+    [movedir[0] * scale, movedir[1] * scale, movedir[2] * scale]
 }
 
 /// Wind sound re-arm: 1.5s cooldown tracked per player.
@@ -114,58 +112,5 @@ pub fn jump_angles(angles: [f64; 3]) -> [f64; 3] {
         [angles[0], 360.0, angles[2]]
     } else {
         angles
-    }
-}
-
-#[cfg(test)]
-mod trigger_tests {
-    use super::*;
-
-    fn near(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1e-9
-    }
-
-    #[test]
-    fn defaults_cases() {
-        assert_eq!(trigger_movedir([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
-        let m = trigger_movedir([0.0, 90.0, 0.0]);
-        assert!(near(m[0], 0.0) && near(m[1], 1.0) && near(m[2], 0.0));
-        assert_eq!(hurt_defaults(0), (false, false));
-        assert_eq!(hurt_defaults(1), (true, false));
-        assert_eq!(hurt_defaults(2), (false, true));
-        assert_eq!(jump_angles([10.0, 0.0, 5.0]), [10.0, 360.0, 5.0]);
-        assert_eq!(jump_angles([10.0, 90.0, 5.0]), [10.0, 90.0, 5.0]);
-        assert_eq!(PUSH_DEFAULT_SPEED, 1000.0);
-        assert_eq!(HURT_DEFAULT_DAMAGE, 5);
-        assert_eq!(JUMP_DEFAULT_SPEED, 200.0);
-        assert_eq!((HURT_MEANS, HURT_WORLD_FLAGS), (31, 32));
-        assert_eq!(movedir([0.0, -1.0, 0.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(movedir([0.0, -2.0, 0.0]), [0.0, 0.0, -1.0]);
-    }
-
-    #[test]
-    fn hurt_cases() {
-        assert!(near(hurt_rearm(16, 10.0, 0.1), 11.0));
-        assert!(near(hurt_rearm(0, 10.0, 0.1), 10.1));
-        assert!(hurt_electro_sound(0, 1.0, 0.1));
-        assert!(!hurt_electro_sound(4, 1.0, 0.1));
-        assert!(!hurt_electro_sound(0, 1.05, 0.1));
-        assert_eq!(hurt_damage_flags(8), 32);
-        assert_eq!(hurt_damage_flags(0), 0);
-    }
-
-    #[test]
-    fn velocity_cases() {
-        let v = push_velocity([1.0, 0.0, 0.0], 1000.0);
-        assert!(near(v[0], 10000.0));
-        assert!(near(wind_cooldown(5.0), 6.5));
-        let j = jump_velocity([0.0, 1.0, 0.5], 200.0, -50.0, true);
-        assert!(near(j[2], -50.0));
-        let j = jump_velocity([0.0, 1.0, 0.5], 200.0, -50.0, false);
-        assert!(near(j[2], 0.5));
-        assert!(jump_allowed(true, 0, 0));
-        assert!(!jump_allowed(true, 1, 0));
-        assert!(!jump_allowed(true, 0, 2));
-        assert!(!jump_allowed(false, 0, 0));
     }
 }

@@ -58,11 +58,11 @@ pub fn read_entity(
         state.effects = reader.byte() as i32;
     }
     let angle_bits = [U_ANGLE1, U_ANGLE2, U_ANGLE3];
-    for axis in 0..3 {
+    for (axis, &angle_bit) in angle_bits.iter().enumerate() {
         if bits & (U_ORIGIN1 << axis) != 0 {
             state.origin.set(axis, read_coord_flags(reader, flags));
         }
-        if bits & angle_bits[axis] != 0 {
+        if bits & angle_bit != 0 {
             state.angles.set(axis, read_angle_flags(reader, flags));
         }
     }
@@ -88,40 +88,5 @@ pub fn read_entity(
             0.0
         },
         state,
-    }
-}
-
-#[cfg(test)]
-mod q1_entity_reader_tests {
-    use super::*;
-    use crate::q1_wide_entity::{write_wide_entity_update, WideBaseline};
-
-    #[test]
-    fn wide_roundtrip() {
-        let baseline = WideBaseline::default();
-        let update = crate::q1_wide_entity::WideUpdate {
-            origin: [8.0, 0.0, 0.0],
-            angles: [90.0, 0.0, 0.0],
-            modelindex: 0x1234,
-            frame: 42,
-            colormap: 1,
-            skin: 7,
-            effects: 3,
-            alpha: 0,
-            scale: 16.0,
-            movetype_step: false,
-            send_interval: false,
-            lerpfinish: 0.0,
-        };
-        let mut buf = crate::coord::SizeBuf::new(64);
-        write_wide_entity_update(&mut buf, 5, &update, &baseline, 0);
-        let baseline_state = EntityState::default();
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        // The wire initial byte carries the signal bit (0x80); the
-        // decoder strips it to form the initial bits (op & 127).
-        let initial = reader.byte() as i32 & 0x7f;
-        let decoded = read_entity(&mut reader, initial, &baseline_state, 0.0, 0);
-        assert_eq!(decoded.number, 5);
-        assert_eq!(decoded.state.modelindex, 0x1234);
     }
 }

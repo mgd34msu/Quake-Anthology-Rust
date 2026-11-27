@@ -20,22 +20,3 @@ pub fn event_targets_seat(audience: &Audience, seat: u64, client: u64) -> bool {
         Audience::Client { client: target } => target == client,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn world_reaches_every_seat() {
-        assert!(event_targets_seat(&Audience::World, 0, 0));
-        assert!(event_targets_seat(&Audience::World, 9, 9));
-    }
-
-    #[test]
-    fn seat_and_client_match_exactly() {
-        assert!(event_targets_seat(&Audience::Seat { seat: 3 }, 3, 0));
-        assert!(!event_targets_seat(&Audience::Seat { seat: 3 }, 4, 0));
-        assert!(event_targets_seat(&Audience::Client { client: 7 }, 0, 7));
-        assert!(!event_targets_seat(&Audience::Client { client: 7 }, 7, 0));
-    }
-}

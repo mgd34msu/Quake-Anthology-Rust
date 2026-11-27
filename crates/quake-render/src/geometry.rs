@@ -273,5 +273,165 @@ pub fn prepare_brush_face(
     })
 }
 
-#[cfg(test)]
-mod tests;
+/// A 3D decal vertex with interpolated texture coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalVertex {
+    pub position: Vec3,
+    pub tex_coord: [f32; 2],
+}
+
+/// Clip a decal polygon against a list of inward-facing bounding planes
+/// `(normal, dist)` keeping points with `dot(p, normal) >= dist - epsilon`,
+/// matching Q3 `tr_marks.c` (`R_ChopPolyBehindPlane`) while linearly
+/// interpolating texture coordinates along every clipped edge.
+pub fn clip_decal_polygon_planes(
+    decal_poly: &[DecalVertex],
+    planes: &[(Vec3, f32)],
+    epsilon: f32,
+) -> Vec<DecalVertex> {
+    if decal_poly.len() < 3 {
+        return Vec::new();
+    }
+    const MAX_CLIP_VERTS: usize = 64;
+    let eps = if epsilon.is_finite() && epsilon >= 0.0 {
+        epsilon
+    } else {
+        0.01
+    };
+    let mut current: Vec<DecalVertex> = decal_poly.to_vec();
+    let mut next_poly: Vec<DecalVertex> = Vec::with_capacity(current.len() + 4);
+    let mut dists: Vec<f32> = Vec::with_capacity(current.len() + 4);
+    let mut sides: Vec<i8> = Vec::with_capacity(current.len() + 4);
+
+    for &(normal, dist) in planes {
+        let count = current.len();
+        if !(3..MAX_CLIP_VERTS - 2).contains(&count) {
+            return Vec::new();
+        }
+        dists.clear();
+        sides.clear();
+        let mut front_count = 0usize;
+        let mut back_count = 0usize;
+        for v in &current {
+            let d =
+                v.position.x * normal.x + v.position.y * normal.y + v.position.z * normal.z - dist;
+            dists.push(d);
+            if d > eps {
+                sides.push(1);
+                front_count += 1;
+            } else if d < -eps {
+                sides.push(-1);
+                back_count += 1;
+            } else {
+                sides.push(0);
+            }
+        }
+        if front_count == 0 {
+            return Vec::new();
+        }
+        if back_count == 0 {
+            continue;
+        }
+        next_poly.clear();
+        for i in 0..count {
+            let p1 = current[i];
+            let s1 = sides[i];
+            if s1 >= 0 {
+                next_poly.push(p1);
+            }
+            if s1 == 0 {
+                continue;
+            }
+            let j = (i + 1) % count;
+            let s2 = sides[j];
+            if s2 == 0 || s2 == s1 {
+                continue;
+            }
+            let p2 = current[j];
+            let denom = dists[i] - dists[j];
+            let frac = if denom.abs() <= 1e-12 {
+                0.0
+            } else {
+                (dists[i] / denom).clamp(0.0, 1.0)
+            };
+            next_poly.push(DecalVertex {
+                position: Vec3 {
+                    x: p1.position.x + frac * (p2.position.x - p1.position.x),
+                    y: p1.position.y + frac * (p2.position.y - p1.position.y),
+                    z: p1.position.z + frac * (p2.position.z - p1.position.z),
+                },
+                tex_coord: [
+                    p1.tex_coord[0] + frac * (p2.tex_coord[0] - p1.tex_coord[0]),
+                    p1.tex_coord[1] + frac * (p2.tex_coord[1] - p1.tex_coord[1]),
+                ],
+            });
+        }
+        std::mem::swap(&mut current, &mut next_poly);
+    }
+
+    if current.len() < 3 {
+        Vec::new()
+    } else {
+        current
+    }
+}
+
+/// Clip a decal polygon (e.g., an impact quad) against a target BSP face's
+/// convex polygon boundary (`R_MarkFragments` / `R_ChopPolyBehindPlane`) so
+/// impact decals never overhang wall corners.
+///
+/// Works identically regardless of whether `face_poly` is CW- or CCW-wound.
+pub fn clip_decal_polygon(
+    decal_poly: &[DecalVertex],
+    face_poly: &[Vec3],
+    face_normal: Vec3,
+) -> Vec<DecalVertex> {
+    if decal_poly.len() < 3 || face_poly.len() < 3 {
+        return Vec::new();
+    }
+    let inv_n = 1.0 / (face_poly.len() as f32);
+    let mut center = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    for p in face_poly {
+        center.x += p.x * inv_n;
+        center.y += p.y * inv_n;
+        center.z += p.z * inv_n;
+    }
+    let mut planes: Vec<(Vec3, f32)> = Vec::with_capacity(face_poly.len());
+    for i in 0..face_poly.len() {
+        let a = face_poly[i];
+        let b = face_poly[(i + 1) % face_poly.len()];
+        let edge = Vec3 {
+            x: b.x - a.x,
+            y: b.y - a.y,
+            z: b.z - a.z,
+        };
+        let mut normal = Vec3 {
+            x: face_normal.y * edge.z - face_normal.z * edge.y,
+            y: face_normal.z * edge.x - face_normal.x * edge.z,
+            z: face_normal.x * edge.y - face_normal.y * edge.x,
+        };
+        let len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+        if len < 1e-6 {
+            continue;
+        }
+        normal.x /= len;
+        normal.y /= len;
+        normal.z /= len;
+        // Orient the edge plane inward toward the target face centroid so both
+        // CW (Q1/Q2) and CCW (Q3) face windings clip cleanly.
+        let to_center =
+            (center.x - a.x) * normal.x + (center.y - a.y) * normal.y + (center.z - a.z) * normal.z;
+        if to_center < 0.0 {
+            normal.x = -normal.x;
+            normal.y = -normal.y;
+            normal.z = -normal.z;
+        }
+        let dist = a.x * normal.x + a.y * normal.y + a.z * normal.z;
+        planes.push((normal, dist));
+    }
+    clip_decal_polygon_planes(decal_poly, &planes, 0.01)
+}

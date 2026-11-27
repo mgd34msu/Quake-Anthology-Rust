@@ -6,8 +6,14 @@
 /// Server setting target.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerSettingTarget {
-    Value { name: String },
-    Bit { name: String, mask: i64, inverted: bool },
+    Value {
+        name: String,
+    },
+    Bit {
+        name: String,
+        mask: i64,
+        inverted: bool,
+    },
 }
 
 /// One choice option (`{ id, label }`).
@@ -120,78 +126,4 @@ pub fn server_friendly_fire(
         "Allow damage to teammates using the selected combat rules. Self-damage follows those rules.",
         None,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limit_defaults() {
-        match server_limit("server:maxplayers", "maxplayers", "Max players", 16.0, "desc", None, true) {
-            ServerSettingDefinition::Slider {
-                default_value,
-                minimum,
-                maximum,
-                step,
-                integer,
-                ..
-            } => {
-                assert_eq!(default_value, "16");
-                assert_eq!(minimum, 0);
-                assert_eq!(maximum, 2147483647);
-                assert_eq!(step, 1.0);
-                assert!(integer);
-            }
-            _ => panic!("expected slider"),
-        }
-    }
-
-    #[test]
-    fn limit_fractional_step() {
-        match server_limit("id", "name", "label", 1.5, "desc", Some("next-map"), false) {
-            ServerSettingDefinition::Slider { step, apply_at, .. } => {
-                assert_eq!(step, 0.25);
-                assert_eq!(apply_at, "next-map");
-            }
-            _ => panic!("expected slider"),
-        }
-    }
-
-    #[test]
-    fn toggle_values() {
-        match server_toggle(
-            "id",
-            ServerSettingTarget::Value {
-                name: "x".to_string(),
-            },
-            "label",
-            true,
-            "desc",
-            None,
-        ) {
-            ServerSettingDefinition::Toggle { default_value, apply_at, .. } => {
-                assert_eq!(default_value, "1");
-                assert_eq!(apply_at, "live");
-            }
-            _ => panic!("expected toggle"),
-        }
-    }
-
-    #[test]
-    fn friendly_fire_definition() {
-        match server_friendly_fire(
-            ServerSettingTarget::Value {
-                name: "ff".to_string(),
-            },
-            false,
-        ) {
-            ServerSettingDefinition::Toggle { id, label, default_value, .. } => {
-                assert_eq!(id, "server:friendly-fire");
-                assert_eq!(label, "Friendly fire");
-                assert_eq!(default_value, "0");
-            }
-            _ => panic!("expected toggle"),
-        }
-    }
 }

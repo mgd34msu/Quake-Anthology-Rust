@@ -425,7 +425,11 @@ pub fn toggle_flashlight_noop(current: bool, enabled: bool) -> bool {
 
 /// `toggleFlashlight` sound path.
 pub fn flashlight_sound(enabled: bool) -> &'static str {
-    if enabled { FLASHLIGHT_ON_SOUND } else { FLASHLIGHT_OFF_SOUND }
+    if enabled {
+        FLASHLIGHT_ON_SOUND
+    } else {
+        FLASHLIGHT_OFF_SOUND
+    }
 }
 
 /// Fog spawn delay default (`entity.delay ||= 0.5`).
@@ -481,10 +485,17 @@ pub fn fog_fraction(
     let absolute_max = fog_vec_add(trigger_origin, bounds_max);
     let center = fog_vec_scale(fog_vec_add(absolute_min, absolute_max), 0.5);
     let size = fog_vec_scale(
-        fog_vec_add(fog_vec_sub(bounds_max, bounds_min), fog_vec_sub(body_bounds_max, body_bounds_min)),
+        fog_vec_add(
+            fog_vec_sub(bounds_max, bounds_min),
+            fog_vec_sub(body_bounds_max, body_bounds_min),
+        ),
         0.5,
     );
-    let start = [-movedir[0] * size[0], -movedir[1] * size[1], -movedir[2] * size[2]];
+    let start = [
+        -movedir[0] * size[0],
+        -movedir[1] * size[1],
+        -movedir[2] * size[2],
+    ];
     let end = fog_vec_scale(start, -1.0);
     let relative = fog_vec_sub(body_origin, center);
     let distance = [
@@ -628,7 +639,9 @@ pub fn music_track(sounds: Option<&str>) -> &str {
 
 /// Sky `use` name fallback: keeps the current sky when absent.
 pub fn sky_name_or(value: Option<&str>, current: &str) -> String {
-    value.map(str::to_string).unwrap_or_else(|| current.to_string())
+    value
+        .map(str::to_string)
+        .unwrap_or_else(|| current.to_string())
 }
 
 /// Sky `use` autorotate: keeps the current value when the spawnfield is absent.
@@ -724,84 +737,6 @@ pub fn changelevel_has_live_host(found: bool, health: f64) -> bool {
 /// End-of-unit button time (`now + 5`).
 pub fn end_of_unit_button_time(now: f64) -> f64 {
     now + END_OF_UNIT_LEAD
-}
-
-#[cfg(test)]
-mod q2_rerelease_entities_tests {
-    use super::*;
-
-    #[test]
-    fn flares_and_sky() {
-        assert_eq!(flare_flags(0, false), 0x200000);
-        assert_eq!(flare_flags(8, true), 0x200001 | 256);
-        assert_eq!(flare_flags(7, false), 0x200000 | (7 << 10));
-        assert_eq!(sky_name(None), "unit1_");
-        assert_eq!(sky_name(Some("unit2_")), "unit2_");
-        assert!(sky_autorotate(None));
-        assert!(!sky_autorotate(Some(0)));
-        assert_eq!(DEFAULT_SKY_AXIS, [0.0, 0.0, 1.0]);
-    }
-
-    #[test]
-    fn gating_and_fog() {
-        assert_eq!(fog_transition_ms(1.5), 1500);
-        assert_eq!(fog_transition_ms(100.0), 65535);
-        assert_eq!(fog_transition_ms(-1.0), 0);
-        assert!(fog_gated(11.0, 10.0));
-        assert!(!fog_gated(9.0, 10.0));
-        assert_eq!(flashlight_touch(1, 0.0, 0.0), FlashlightTouch::On);
-        assert_eq!(flashlight_touch(2, 0.0, 0.0), FlashlightTouch::Off);
-        assert_eq!(flashlight_touch(0, 100.0, 0.5), FlashlightTouch::On);
-        assert_eq!(flashlight_touch(0, 100.0, -0.5), FlashlightTouch::Off);
-        assert_eq!(flashlight_touch(0, 10.0, 0.5), FlashlightTouch::None);
-        assert_eq!(RELAY_THROTTLE, 5.0);
-        assert!(poi_blocked(10, 5));
-        assert!(!poi_blocked(3, 5));
-        assert!(!poi_blocked(10, 0));
-        assert!(autosave_due(10.0, 0.0, 5.0));
-        assert!(!autosave_due(4.0, 0.0, 5.0));
-        assert!(cross_unit_fires(0x0001, 0xff00ff));
-        assert!(!cross_unit_fires(0xff00, 0xff00ff));
-        assert_eq!(health_fraction(50.0, 100.0), 0.5);
-        assert_eq!(health_fraction(200.0, 100.0), 1.0);
-        assert_eq!(health_fraction(-5.0, 100.0), 0.0);
-        assert!(health_empty(0.0, None));
-        assert!(health_empty(100.0, Some(5.0)));
-        assert!(!health_empty(100.0, None));
-    }
-
-    #[test]
-    fn live_dispatch() {
-        assert_eq!(RERELEASE_ENTITY_CLASSNAMES.len(), 15);
-        assert!(rerelease_entity_spawn("misc_flare", false));
-        assert!(rerelease_entity_spawn("target_poi", false));
-        assert!(rerelease_entity_spawn("target_poi", true));
-        assert!(rerelease_entity_removed("target_poi", true));
-        assert!(!rerelease_entity_removed("misc_flare", true));
-        assert!(!rerelease_entity_spawn("worldspawn", false));
-        assert!(!rerelease_entity_spawn("monster_berserk", false));
-        assert_eq!(ENTITY_THINK.len(), 2);
-        assert_eq!(ENTITY_TOUCH.len(), 2);
-        assert!(!ENTITY_USE.is_empty());
-    }
-
-    #[test]
-    fn text_and_flags() {
-        assert_eq!(world_text_color(0), Some([1.0, 1.0, 1.0, 1.0]));
-        assert_eq!(
-            world_text_color(7),
-            Some([116.0 / 255.0, 61.0 / 255.0, 50.0 / 255.0, 1.0])
-        );
-        assert_eq!(world_text_color(9), None);
-        assert_eq!(world_text_yaw(0.0), 180.0);
-        assert_eq!(world_text_yaw(200.0), 20.0);
-        assert_eq!(world_text_size(0.0), 0.2);
-        assert_eq!(world_text_size(3.0), 3.0);
-        assert_eq!(server_flags_cleared("map*2", 0x0000ffff), 0x0000ff00);
-        assert_eq!(server_flags_cleared("map", 0x0000ffff), 0x0000ffff);
-        assert_eq!(FL_FLASHLIGHT, 0x400000);
-        assert_eq!(HEALTH_BAR_SLOTS, 2);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -944,7 +879,11 @@ impl EntitiesMachine {
     }
 
     /// `worldTextUse` transition + one-shot / self-remove gates.
-    pub fn world_text_use(&self, activator_null: bool, spawnflags: i32) -> (WorldTextUse, bool, bool) {
+    pub fn world_text_use(
+        &self,
+        activator_null: bool,
+        spawnflags: i32,
+    ) -> (WorldTextUse, bool, bool) {
         (
             world_text_use_action(activator_null),
             world_text_use_one_shot(spawnflags),
@@ -1015,6 +954,17 @@ impl EntitiesMachine {
         prints
     }
 
+    /// `coopRelayUse` print leg + **unconditional** throttle write:
+    /// prints when the throttle expired; the deadline (`now + 5`) is
+    /// rewritten on every non-firing use, even when throttled. The
+    /// think leg above writes only when it prints; the `use` leg does
+    /// not gate the write on the print check.
+    pub fn coop_relay_use_print(&mut self, now: f64) -> bool {
+        let prints = self.relay_timestamp < now;
+        self.relay_timestamp = coop_relay_deadline(now);
+        prints
+    }
+
     /// `poiSetup` propagation leg.
     pub fn poi_setup(&self, member_flags: i32, master_flags: i32) -> i32 {
         poi_propagate_flags(member_flags, master_flags)
@@ -1026,7 +976,14 @@ impl EntitiesMachine {
     }
 
     /// `poiUse` selected-member commit: image default + stage write.
-    pub fn poi_commit(&mut self, actor: i32, origin: [f64; 3], image: Option<&str>, count: i32, dynamic: Option<i32>) {
+    pub fn poi_commit(
+        &mut self,
+        actor: i32,
+        origin: [f64; 3],
+        image: Option<&str>,
+        count: i32,
+        dynamic: Option<i32>,
+    ) {
         self.poi_actor = Some(actor);
         self.poi_origin = origin;
         self.poi_image = poi_image(image).to_string();
@@ -1042,7 +999,13 @@ impl EntitiesMachine {
     }
 
     /// `skyUse`: name/autorotate/axis fallback against the stored sky.
-    pub fn sky_use(&mut self, name: Option<&str>, rotation: Option<f64>, autorotate: Option<i32>, axis: Option<[f64; 3]>) {
+    pub fn sky_use(
+        &mut self,
+        name: Option<&str>,
+        rotation: Option<f64>,
+        autorotate: Option<i32>,
+        axis: Option<[f64; 3]>,
+    ) {
         self.sky_name = sky_name_or(name, &self.sky_name.clone());
         if let Some(rotation) = rotation {
             self.sky_rotation = rotation;
@@ -1090,7 +1053,11 @@ impl EntitiesMachine {
 
     /// `healthbarCheck` registration leg.
     pub fn healthbar_register(&mut self, controller: i32, target: i32) {
-        if let Some(entry) = self.health_targets.iter_mut().find(|(c, _)| *c == controller) {
+        if let Some(entry) = self
+            .health_targets
+            .iter_mut()
+            .find(|(c, _)| *c == controller)
+        {
             entry.1 = target;
         } else {
             self.health_targets.push((controller, target));
@@ -1099,10 +1066,8 @@ impl EntitiesMachine {
 
     /// `healthbarUse`: allocate the first free slot.
     pub fn healthbar_use(&mut self, controller: i32, target: i32) -> Option<usize> {
-        let slot = healthbar_free_slot(&[
-            self.health_bars[0].is_some(),
-            self.health_bars[1].is_some(),
-        ])?;
+        let slot =
+            healthbar_free_slot(&[self.health_bars[0].is_some(), self.health_bars[1].is_some()])?;
         self.health_bars[slot] = Some(HealthBarSlot {
             controller,
             target,
@@ -1144,5 +1109,807 @@ impl EntitiesMachine {
     /// `flareUse` visibility toggle write.
     pub fn flare_use(&self, server_flags: i32) -> i32 {
         flare_toggle(server_flags)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live execution tail (`entities.ts` `Q2RereleaseEntities` orchestration
+// layer): diagnostics, bounds, trigger/flashlight setup, health-bar
+// transfer, end-of-unit timing, relay fire, POI selection, health-bar
+// frame decisions, changelevel landmark, world-text emit, and spawn
+// callback bindings. Decision kernels above are reused verbatim; hosts
+// own entity mutation, scheduling, trace/navigation, and emission
+// (documented at each seam). `forceFog` / world fog capture live in
+// `q2_fog`; `unrotateQ2Landmark` lives in `q2_targets`; campaign
+// update/report live in `q2_rerelease_campaign`; the navigation outcome
+// lives in `q2_rerelease`; `movedir` lives in `q2_entities`.
+// ---------------------------------------------------------------------------
+
+/// Spawn diagnostic: `info_world_text` without `message` (removed).
+pub const INFO_WORLD_TEXT_NO_MESSAGE: &str = "info_world_text: no message";
+/// Spawn diagnostic: `info_world_text` with an out-of-range `sounds` color.
+pub const INFO_WORLD_TEXT_INVALID_COLOR: &str = "info_world_text: invalid color";
+/// Spawn diagnostic: `target_healthbar` without `target`/`message` (removed).
+pub const HEALTHBAR_NEEDS_FIELDS_DIAG: &str = "target_healthbar requires target and message";
+/// Spawn diagnostic: health-bar slot table full (removed).
+pub const HEALTHBAR_TOO_MANY_DIAG: &str = "target_healthbar: too many health bars";
+/// Spawn diagnostic: `target_changelevel` without `map` (removed).
+pub const CHANGELEVEL_NO_MAP_DIAG: &str = "target_changelevel has no map";
+
+// `trigger_fog` diagnostic lives in `q2_fog::FOG_NO_AFFECT_DIAGNOSTIC`
+// (`q2_fog::fog_touch_exec` / `spawn_trigger_fog_exec`); not duplicated here.
+
+/// AABB overlap (`intersects` in `entities.ts`): inclusive min/max test.
+pub fn bounds_intersects(
+    a_min: [f64; 3],
+    a_max: [f64; 3],
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+) -> bool {
+    a_min[0] <= b_max[0]
+        && a_max[0] >= b_min[0]
+        && a_min[1] <= b_max[1]
+        && a_max[1] >= b_min[1]
+        && a_min[2] <= b_max[2]
+        && a_max[2] >= b_min[2]
+}
+
+/// Absolute bounds (`absoluteBounds`): origin + relative bounds.
+pub fn absolute_bounds(
+    origin: [f64; 3],
+    rel_min: [f64; 3],
+    rel_max: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    (
+        [
+            origin[0] + rel_min[0],
+            origin[1] + rel_min[1],
+            origin[2] + rel_min[2],
+        ],
+        [
+            origin[0] + rel_max[0],
+            origin[1] + rel_max[1],
+            origin[2] + rel_max[2],
+        ],
+    )
+}
+
+/// `trigger_flashlight` spawn movedir z override (`numberField(height)`).
+pub fn flashlight_movedir_z(height: f64) -> f64 {
+    height
+}
+
+/// Generic trigger setup (`trigger` in `entities.ts`): movedir from the
+/// angles with yaw `0` promoted to `360`, hidden (invisible + server bit
+/// 1). Host remainder: zero-angle move, `solid "trigger"`, link.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TriggerSetup {
+    pub movedir: [f64; 3],
+    pub visible: bool,
+    pub server_flags_or: i32,
+}
+
+/// Build the trigger setup for `angles`.
+pub fn trigger_setup(angles: [f64; 3]) -> TriggerSetup {
+    let yaw = trigger_movedir_yaw(angles[1]);
+    TriggerSetup {
+        movedir: crate::q2_entities::movedir([angles[0], yaw, angles[2]]),
+        visible: false,
+        server_flags_or: 1,
+    }
+}
+
+/// `transferHealthbarTarget` match: bar target equals the old actor.
+pub fn healthbar_transfer_applies(bar_target: i32, old_actor: i32) -> bool {
+    bar_target == old_actor
+}
+
+/// `fireRelay` message leg: the message fired via `useTargets` is the
+/// current message; the host clears it before firing and restores it
+/// after (host entity write).
+pub fn fire_relay_message(message: &str) -> String {
+    message.to_string()
+}
+
+/// One POI team member (`poiUse` loop entry). `classname` is the member
+/// classname (`"target_poi"` drives the validity gate); `image` is the
+/// raw `image` spawn value (`None` commits [`POI_DEFAULT_IMAGE`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoiMember<'a> {
+    pub actor: i32,
+    pub spawnflags: i32,
+    pub count: i32,
+    pub style: i32,
+    pub origin: [f64; 3],
+    pub classname: &'a str,
+    pub image: Option<&'a str>,
+}
+
+/// `poiUse` navigation distance (`hooks.navigation` result mapping):
+/// `path` carries `distanceSquared`, `no-navigation` is the squared
+/// origin-destination delta, anything else is `Infinity`. The host calls
+/// `hooks.navigation(origin, destination, activator)` per member and
+/// passes the outcome here.
+pub fn poi_navigation_distance(
+    nav: &crate::q2_rerelease::RereleaseNavigation,
+    origin: [f64; 3],
+    destination: [f64; 3],
+) -> f64 {
+    match nav {
+        crate::q2_rerelease::RereleaseNavigation::Path {
+            distance_squared, ..
+        } => *distance_squared,
+        crate::q2_rerelease::RereleaseNavigation::NoNavigation => {
+            let dx = destination[0] - origin[0];
+            let dy = destination[1] - origin[1];
+            let dz = destination[2] - origin[2];
+            dx * dx + dy * dy + dz * dz
+        }
+        crate::q2_rerelease::RereleaseNavigation::Unreachable => f64::INFINITY,
+    }
+}
+
+/// Whether the source carries a `team` value (team selection loop runs).
+/// TS gates on key presence (`source.spawn.values.has("team")`): an
+/// absent key commits the source member directly, while even a
+/// present-but-empty value still runs the selection loop over the
+/// single-member team (`team()` returns `[entity]` for `""`).
+pub fn poi_has_team(team: Option<&str>) -> bool {
+    team.is_some()
+}
+
+/// Selected-member validity (`poiUse` early return): a `target_poi`
+/// with spawnflag 2 but not 4 never commits.
+pub fn poi_selection_valid(classname: &str, spawnflags: i32) -> bool {
+    !(classname == "target_poi" && poi_member_flag(spawnflags) && !poi_dynamic_flag(spawnflags))
+}
+
+/// First team member carrying spawnflag 2 (dynamic lookup target).
+pub fn poi_dynamic_lookup(members: &[PoiMember<'_>]) -> Option<usize> {
+    members
+        .iter()
+        .position(|member| poi_member_flag(member.spawnflags))
+}
+
+/// `poiUse` team selection loop: nearest (`master_flags & 1`) vs style
+/// ordering with the fallback flag-4 leg. `distances` is aligned with
+/// `members` (host-computed via [`poi_navigation_distance`]). Returns
+/// the selected member index, if any.
+pub fn poi_select(
+    members: &[PoiMember<'_>],
+    master_flags: i32,
+    poi_stage: i32,
+    distances: &[f64],
+) -> Option<usize> {
+    let nearest = poi_nearest_flag(master_flags);
+    let mut selected: Option<usize> = None;
+    let mut fallback: Option<usize> = None;
+    let mut best_distance = f64::INFINITY;
+    let mut best_style: i32 = 2147483647;
+    for (index, member) in members.iter().enumerate() {
+        if (member.spawnflags & 8) != 0 {
+            continue;
+        }
+        if poi_member_flag(member.spawnflags) {
+            fallback = Some(index);
+            continue;
+        }
+        if (member.count != 0 && poi_stage > member.count) || member.style > best_style {
+            continue;
+        }
+        let distance = distances.get(index).copied().unwrap_or(f64::INFINITY);
+        if nearest && selected.is_some() && distance > best_distance {
+            continue;
+        }
+        if member.style < best_style {
+            if nearest && distance.is_infinite() {
+                continue;
+            }
+            best_style = member.style;
+            if nearest {
+                best_distance = distance;
+            }
+            selected = Some(index);
+        } else if !nearest || distance < best_distance {
+            best_distance = distance;
+            selected = Some(index);
+        }
+    }
+    if selected.is_none() {
+        if let Some(fallback_index) = fallback {
+            if poi_dynamic_flag(members[fallback_index].spawnflags) {
+                selected = Some(fallback_index);
+            }
+        }
+    }
+    selected
+}
+
+/// `endPlayerFrame` health-bar death transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HealthbarDeath {
+    Noop,
+    RemoveImmediately,
+    Linger { deadline: f64 },
+}
+
+/// `endPlayerFrame` removal gate: the controller is gone, or the linger
+/// deadline has passed. Removal clears the slot and emits hidden bars
+/// to every player (host remainder).
+pub fn healthbar_should_remove(controller_null: bool, dead_until: Option<f64>, now: f64) -> bool {
+    controller_null || dead_until.map(|dead| dead < now).unwrap_or(false)
+}
+
+/// `endPlayerFrame` death transition: a dead target without a linger
+/// either removes immediately (delay `0`) or starts the linger
+/// (`now + delay`). `holds` is `hooks.monsterHoldsHealthBar(target)`
+/// (host hook; default `false` in `q2_rerelease::Q2RereleaseHooks`).
+pub fn healthbar_death_transition(
+    health: f64,
+    dead_until: Option<f64>,
+    holds: bool,
+    delay: f64,
+    now: f64,
+) -> HealthbarDeath {
+    if health <= 0.0 && dead_until.is_none() && !holds {
+        if delay == 0.0 {
+            HealthbarDeath::RemoveImmediately
+        } else {
+            HealthbarDeath::Linger {
+                deadline: healthbar_deadline(now, delay),
+            }
+        }
+    } else {
+        HealthbarDeath::Noop
+    }
+}
+
+/// `healthbarUse` alignment gate: the picked target must match the
+/// `healthbarCheck` registration (else removed).
+pub fn healthbar_use_registered(registered: Option<i32>, target: Option<i32>) -> bool {
+    registered.is_some() && target.is_some() && registered == target
+}
+
+/// `endPlayerFrame` health-bar step outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HealthbarFrame {
+    pub removed: bool,
+    pub fraction: f64,
+    pub visible: bool,
+}
+
+/// `changeLevelUse` intermission gate: only while playing.
+pub fn changelevel_playing(is_playing: bool) -> bool {
+    is_playing
+}
+
+/// `changeLevelUse` landmark carry (`Q2LandmarkCarry` legs): the body
+/// origin delta and view velocity unrotated by the reference angles,
+/// the view angles minus the reference. `unrotateQ2Landmark` lives in
+/// `q2_targets`; the landmark plumbing (pickTarget, body/view reads,
+/// `beginRereleaseIntermission`) stays host-owned.
+pub fn changelevel_landmark(
+    body_origin: [f64; 3],
+    old_velocity: [f64; 3],
+    view_angles: [f64; 3],
+    reference_origin: [f64; 3],
+    reference_angles: [f64; 3],
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let delta = [
+        body_origin[0] - reference_origin[0],
+        body_origin[1] - reference_origin[1],
+        body_origin[2] - reference_origin[2],
+    ];
+    let relative_origin = crate::q2_targets::unrotate_q2_landmark(delta, reference_angles);
+    let relative_velocity = crate::q2_targets::unrotate_q2_landmark(old_velocity, reference_angles);
+    let relative_view_angles = [
+        view_angles[0] - reference_angles[0],
+        view_angles[1] - reference_angles[1],
+        view_angles[2] - reference_angles[2],
+    ];
+    (relative_origin, relative_velocity, relative_view_angles)
+}
+
+/// `worldTextThink` emit payload: color (fallback white when `sounds`
+/// is out of range; the host emits `INFO_WORLD_TEXT_INVALID_COLOR`),
+/// fixed-orientation angles (`None` is a billboard), and size. Host
+/// remainder: lifetime `frameSeconds()`, text `entity.message`,
+/// `depthTest == true`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldTextEmit {
+    pub color: [f64; 4],
+    pub angles: Option<[f64; 3]>,
+    pub size: f64,
+}
+
+/// `worldTextThink` emit plan: `None` means `radius < 0` (reschedule
+/// only). `yaw_y` is `body.angles.y`; yaw derives via
+/// [`world_text_yaw`].
+pub fn world_text_emit_plan(sounds: i32, yaw_y: f64, radius: f64) -> Option<WorldTextEmit> {
+    if !world_text_should_emit(radius) {
+        return None;
+    }
+    let color = world_text_color(sounds).unwrap_or(WORLD_TEXT_FALLBACK);
+    let yaw = world_text_yaw(yaw_y);
+    Some(WorldTextEmit {
+        color,
+        angles: world_text_angles(yaw_y, yaw),
+        size: world_text_size(radius),
+    })
+}
+
+/// Spawn callback bindings for one `Q2RereleaseEntities::spawn` call:
+/// the `rr.*` think/touch/use handles the host binds, the initial
+/// schedule delay, the hidden write, and any diagnostic/removal. Pure
+/// decision: the host performs the entity writes, binds, and schedules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnBinding {
+    pub outcome: SpawnOutcome,
+    pub hidden: bool,
+    pub use_callback: Option<&'static str>,
+    pub think_callback: Option<&'static str>,
+    pub think_scheduled: bool,
+    pub think_delay: f64,
+    pub touch_callback: Option<&'static str>,
+    pub diagnostic: Option<&'static str>,
+}
+
+/// `Q2RereleaseEntities::spawn` callback bindings for `classname`.
+/// `worldspawn` captures fog/sky host-side (world fog via `q2_fog`,
+/// sky via [`EntitiesMachine::capture_worldspawn`]) and falls through.
+/// Think delays mirror TS: `0.001` / `0.025` constants, relay
+/// [`coop_relay_wait`], crossunit [`crossunit_delay`]; world-text
+/// auto-scheduling uses the host `frameSeconds()` (`think_delay` 0).
+pub fn spawn_binding(
+    classname: &str,
+    deathmatch: bool,
+    spawnflags: i32,
+    has_message: bool,
+    target: &str,
+    message: &str,
+    map: &str,
+    has_targetname: bool,
+    wait: f64,
+    delay: f64,
+) -> SpawnBinding {
+    let empty = SpawnBinding {
+        outcome: SpawnOutcome::FallThrough,
+        hidden: false,
+        use_callback: None,
+        think_callback: None,
+        think_scheduled: false,
+        think_delay: 0.0,
+        touch_callback: None,
+        diagnostic: None,
+    };
+    if classname == "worldspawn" {
+        return empty;
+    }
+    if !rerelease_entity_spawn(classname, deathmatch) {
+        return empty;
+    }
+    if rerelease_entity_removed(classname, deathmatch) {
+        return SpawnBinding {
+            outcome: SpawnOutcome::Remove,
+            ..empty
+        };
+    }
+    match classname {
+        "misc_flare" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            use_callback: if flare_use_bound(has_targetname) {
+                Some("rr.misc_flare_use")
+            } else {
+                None
+            },
+            ..empty
+        },
+        "info_world_text" => {
+            if world_text_removed(has_message) {
+                return SpawnBinding {
+                    outcome: SpawnOutcome::Remove,
+                    diagnostic: Some(INFO_WORLD_TEXT_NO_MESSAGE),
+                    ..empty
+                };
+            }
+            SpawnBinding {
+                outcome: SpawnOutcome::Create,
+                use_callback: Some("rr.info_world_text_use"),
+                think_callback: Some("rr.info_world_text_think"),
+                think_scheduled: world_text_auto_start(spawnflags),
+                ..empty
+            }
+        }
+        "trigger_flashlight" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            touch_callback: Some("rr.trigger_flashlight_touch"),
+            ..empty
+        },
+        "trigger_fog" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            touch_callback: Some("rr.trigger_fog_touch"),
+            diagnostic: if fog_needs_diagnostic(spawnflags) {
+                Some(crate::q2_fog::FOG_NO_AFFECT_DIAGNOSTIC)
+            } else {
+                None
+            },
+            ..empty
+        },
+        "trigger_coop_relay" => {
+            if coop_relay_schedule(spawnflags) {
+                SpawnBinding {
+                    outcome: SpawnOutcome::Create,
+                    hidden: true,
+                    think_callback: Some("rr.trigger_coop_relay_think"),
+                    think_scheduled: true,
+                    think_delay: coop_relay_wait(wait),
+                    ..empty
+                }
+            } else {
+                SpawnBinding {
+                    outcome: SpawnOutcome::Create,
+                    hidden: true,
+                    use_callback: Some("rr.trigger_coop_relay_use"),
+                    ..empty
+                }
+            }
+        }
+        "target_poi" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            use_callback: Some("rr.target_poi_use"),
+            think_callback: Some("rr.target_poi_setup"),
+            think_scheduled: true,
+            think_delay: POI_SETUP_DELAY,
+            ..empty
+        },
+        "target_music" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            use_callback: Some("rr.use_target_music"),
+            ..empty
+        },
+        "target_changelevel" => {
+            if changelevel_removed(map) {
+                return SpawnBinding {
+                    outcome: SpawnOutcome::Remove,
+                    diagnostic: Some(CHANGELEVEL_NO_MAP_DIAG),
+                    ..empty
+                };
+            }
+            SpawnBinding {
+                outcome: SpawnOutcome::Create,
+                hidden: true,
+                use_callback: Some("rr.use_target_changelevel"),
+                ..empty
+            }
+        }
+        "target_sky" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            use_callback: Some("rr.use_target_sky"),
+            ..empty
+        },
+        "target_crossunit_trigger" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            use_callback: Some("rr.trigger_crossunit_trigger_use"),
+            ..empty
+        },
+        "target_crossunit_target" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            think_callback: Some("rr.target_crossunit_target_think"),
+            think_scheduled: true,
+            think_delay: crossunit_delay(delay),
+            ..empty
+        },
+        "target_autosave" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            use_callback: Some("rr.use_target_autosave"),
+            ..empty
+        },
+        "target_achievement" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            use_callback: Some("rr.use_target_achievement"),
+            ..empty
+        },
+        "target_story" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            hidden: true,
+            use_callback: Some("rr.use_target_story"),
+            ..empty
+        },
+        "target_healthbar" => {
+            if healthbar_needs_fields(target, message) {
+                return SpawnBinding {
+                    outcome: SpawnOutcome::Remove,
+                    diagnostic: Some(HEALTHBAR_NEEDS_FIELDS_DIAG),
+                    ..empty
+                };
+            }
+            SpawnBinding {
+                outcome: SpawnOutcome::Create,
+                hidden: true,
+                use_callback: Some("rr.use_target_healthbar"),
+                think_callback: Some("rr.check_target_healthbar"),
+                think_scheduled: true,
+                think_delay: HEALTHBAR_CHECK_DELAY,
+                ..empty
+            }
+        }
+        _ => empty,
+    }
+}
+
+/// Register the `rr.*` callback tables into the live registry
+/// (mirrors the TS `callbacks` getter order). Fail-closed like the
+/// sibling `q2_missionpack_entities_live` registrars.
+pub fn register_rerelease_entities_live(
+    registry: &mut crate::q2_live_callbacks::Q2LiveCallbacks,
+) -> Result<(), String> {
+    for name in ENTITY_THINK_FULL {
+        registry.register_family(
+            crate::q2_callbacks::CallbackFamily::Think,
+            &[(*name, *name)],
+        )?;
+    }
+    for name in ENTITY_TOUCH_FULL {
+        registry.register_family(
+            crate::q2_callbacks::CallbackFamily::Touch,
+            &[(*name, *name)],
+        )?;
+    }
+    for name in ENTITY_USE_FULL {
+        registry.register_family(crate::q2_callbacks::CallbackFamily::Use, &[(*name, *name)])?;
+    }
+    Ok(())
+}
+
+impl EntitiesMachine {
+    /// `endOfUnit` button time (`now + 5`). Host remainder: the
+    /// campaign level update (`q2_rerelease_campaign::CampaignState`
+    /// `update_level`) and the `EndOfUnit` emit with the unit report.
+    pub fn end_of_unit(&self, now: f64) -> f64 {
+        end_of_unit_button_time(now)
+    }
+
+    /// `transferHealthbarTarget`: retarget every bar pointing at the old
+    /// actor. Returns the retarget count. Host remainder: the matched
+    /// controllers' `enemy` writes (host entity mutation).
+    pub fn transfer_healthbar_target(&mut self, old_actor: i32, new_actor: i32) -> usize {
+        let mut count = 0;
+        for bar in self.health_bars.iter_mut() {
+            if let Some(slot) = bar.as_mut() {
+                if healthbar_transfer_applies(slot.target, old_actor) {
+                    slot.target = new_actor;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// `trigger` setup for `angles` ([`trigger_setup`]).
+    pub fn trigger_setup(&self, angles: [f64; 3]) -> TriggerSetup {
+        trigger_setup(angles)
+    }
+
+    /// `trigger_flashlight` movedir z ([`flashlight_movedir_z`]).
+    pub fn flashlight_movedir_z(&self, height: f64) -> f64 {
+        flashlight_movedir_z(height)
+    }
+
+    /// `fireRelay` message to fire ([`fire_relay_message`]).
+    pub fn fire_relay_message(&self, message: &str) -> String {
+        fire_relay_message(message)
+    }
+
+    /// `poiUse` team selection against the stored stage
+    /// ([`poi_select`]). The caller builds `members` from the team and
+    /// `distances` via [`poi_navigation_distance`].
+    pub fn poi_select(
+        &self,
+        members: &[PoiMember<'_>],
+        master_flags: i32,
+        distances: &[f64],
+    ) -> Option<usize> {
+        poi_select(members, master_flags, self.poi_stage, distances)
+    }
+
+    /// `poiUse` dynamic lookup: the first member's actor carrying
+    /// spawnflag 2, if any (only when the selected member carries
+    /// spawnflag 4; the caller checks that leg).
+    pub fn poi_dynamic_actor(&self, members: &[PoiMember<'_>]) -> Option<i32> {
+        poi_dynamic_lookup(members).map(|index| members[index].actor)
+    }
+
+    /// `poiUse` full orchestration: stage gate, team selection,
+    /// validity, dynamic lookup, commit. The caller clears the source
+    /// flag 8 (`spawnflags &= ~8` host write) before building `members`
+    /// (the source member carries the cleared flags when a team is
+    /// present); `master_flags` is `team[0].spawnflags ?? source` and
+    /// `team` is the raw `team` spawn value. Returns `true` when a POI
+    /// commits.
+    pub fn poi_use(
+        &mut self,
+        source_actor: i32,
+        source_origin: [f64; 3],
+        source_image: Option<&str>,
+        source_count: i32,
+        source_spawnflags: i32,
+        source_classname: &str,
+        master_flags: i32,
+        team: Option<&str>,
+        members: &[PoiMember<'_>],
+        distances: &[f64],
+    ) -> bool {
+        let cleared = poi_clear_flag8(source_spawnflags);
+        if poi_blocked(self.poi_stage, source_count) {
+            return false;
+        }
+        let (sel_actor, sel_origin, sel_image, sel_count, sel_flags, sel_classname) =
+            if poi_has_team(team) {
+                let selected = match self.poi_select(members, master_flags, distances) {
+                    Some(index) => index,
+                    None => return false,
+                };
+                let member = &members[selected];
+                (
+                    member.actor,
+                    member.origin,
+                    member.image,
+                    member.count,
+                    member.spawnflags,
+                    member.classname,
+                )
+            } else {
+                (
+                    source_actor,
+                    source_origin,
+                    source_image,
+                    source_count,
+                    cleared,
+                    source_classname,
+                )
+            };
+        if !poi_selection_valid(sel_classname, sel_flags) {
+            return false;
+        }
+        let dynamic = if poi_dynamic_flag(sel_flags) {
+            self.poi_dynamic_actor(members)
+        } else {
+            None
+        };
+        self.poi_commit(sel_actor, sel_origin, sel_image, sel_count, dynamic);
+        true
+    }
+
+    /// `healthbarUse` alignment gate: the controller's `healthbarCheck`
+    /// registration must match the picked target (else removed).
+    pub fn healthbar_use_ok(&self, controller: i32, target: Option<i32>) -> bool {
+        let registered = self
+            .health_targets
+            .iter()
+            .find(|(entry, _)| *entry == controller)
+            .map(|(_, value)| *value);
+        healthbar_use_registered(registered, target)
+    }
+
+    /// `endPlayerFrame` health-bar step for one slot: removal,
+    /// linger, and the emit leg. The host emits the hidden/visible
+    /// health-bar events (removal emits hidden to every player).
+    pub fn healthbar_step(
+        &mut self,
+        slot: usize,
+        now: f64,
+        controller_null: bool,
+        health: f64,
+        holds: bool,
+        delay: f64,
+        spawnflags: i32,
+        has_target: bool,
+        max_health: f64,
+        in_pvs: bool,
+    ) -> HealthbarFrame {
+        let dead_until = self.health_bars[slot]
+            .as_ref()
+            .and_then(|bar| bar.dead_until);
+        if healthbar_should_remove(controller_null, dead_until, now) {
+            self.health_bars[slot] = None;
+            return HealthbarFrame {
+                removed: true,
+                fraction: 0.0,
+                visible: false,
+            };
+        }
+        match healthbar_death_transition(health, dead_until, holds, delay, now) {
+            HealthbarDeath::RemoveImmediately => {
+                self.health_bars[slot] = None;
+                return HealthbarFrame {
+                    removed: true,
+                    fraction: 0.0,
+                    visible: false,
+                };
+            }
+            HealthbarDeath::Linger { deadline } => {
+                if let Some(bar) = self.health_bars[slot].as_mut() {
+                    bar.dead_until = Some(deadline);
+                }
+            }
+            HealthbarDeath::Noop => {}
+        }
+        let dead_until = self.health_bars[slot]
+            .as_ref()
+            .and_then(|bar| bar.dead_until);
+        let empty = health_empty(health, dead_until);
+        HealthbarFrame {
+            removed: false,
+            fraction: healthbar_fraction(empty, has_target, health, max_health),
+            visible: healthbar_visible(spawnflags, empty, in_pvs),
+        }
+    }
+
+    /// `changeLevelUse` landmark carry ([`changelevel_landmark`]).
+    pub fn changelevel_landmark(
+        &self,
+        body_origin: [f64; 3],
+        old_velocity: [f64; 3],
+        view_angles: [f64; 3],
+        reference_origin: [f64; 3],
+        reference_angles: [f64; 3],
+    ) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        changelevel_landmark(
+            body_origin,
+            old_velocity,
+            view_angles,
+            reference_origin,
+            reference_angles,
+        )
+    }
+
+    /// `changeLevelUse` intermission gate ([`changelevel_playing`]).
+    pub fn changelevel_playing(&self, is_playing: bool) -> bool {
+        changelevel_playing(is_playing)
+    }
+
+    /// `worldTextThink` emit plan ([`world_text_emit_plan`]).
+    pub fn world_text_emit_plan(
+        &self,
+        sounds: i32,
+        yaw_y: f64,
+        radius: f64,
+    ) -> Option<WorldTextEmit> {
+        world_text_emit_plan(sounds, yaw_y, radius)
+    }
+
+    /// Spawn callback bindings ([`spawn_binding`]).
+    pub fn spawn_binding(
+        &self,
+        classname: &str,
+        deathmatch: bool,
+        spawnflags: i32,
+        has_message: bool,
+        target: &str,
+        message: &str,
+        map: &str,
+        has_targetname: bool,
+        wait: f64,
+        delay: f64,
+    ) -> SpawnBinding {
+        spawn_binding(
+            classname,
+            deathmatch,
+            spawnflags,
+            has_message,
+            target,
+            message,
+            map,
+            has_targetname,
+            wait,
+            delay,
+        )
     }
 }

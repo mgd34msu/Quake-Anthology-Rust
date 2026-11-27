@@ -71,13 +71,12 @@ impl SaveCatalog {
     }
 
     fn find_q2(&self, edition: &str, game_directory: &str) -> Option<&SaveCatalogProduct> {
-        self.products
-            .iter()
-            .find(|product| {
-                product.family == "q2"
-                    && product.edition == edition
-                    && basename(&product.content_directory).to_lowercase() == game_directory.to_lowercase()
-            })
+        self.products.iter().find(|product| {
+            product.family == "q2"
+                && product.edition == edition
+                && basename(&product.content_directory).to_lowercase()
+                    == game_directory.to_lowercase()
+        })
     }
 }
 
@@ -122,7 +121,9 @@ pub fn resolve_external_save_path(directories: &[String], name: &str) -> Option<
         if direct.is_file() {
             return Some(direct);
         }
-        let entries = std::fs::read_dir(directory).map(|read| read.filter_map(|entry| entry.ok()).collect::<Vec<_>>()).unwrap_or_default();
+        let entries = std::fs::read_dir(directory)
+            .map(|read| read.filter_map(|entry| entry.ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
         for entry in entries {
             if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                 let nested = entry.path().join(&filename);
@@ -143,7 +144,10 @@ fn basename(path: &str) -> String {
 }
 
 fn dirname(path: &str) -> String {
-    Path::new(path).parent().map(|parent| parent.to_string_lossy().into_owned()).unwrap_or_default()
+    Path::new(path)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// `InstalledCatalog.product` miss (`Unknown requested content or mod: ...`).
@@ -154,7 +158,10 @@ fn unknown_product(content: &str) -> String {
 /// Strip `maps/` + `.bsp` (`map.replace(/^maps\//, "").replace(/\.bsp$/, "")`).
 pub fn strip_map_prefix(map: &str) -> String {
     let stripped = map.strip_prefix("maps/").unwrap_or(map);
-    stripped.strip_suffix(".bsp").unwrap_or(stripped).to_string()
+    stripped
+        .strip_suffix(".bsp")
+        .unwrap_or(stripped)
+        .to_string()
 }
 
 /// Slot label (`autosave`/`quicksave`/underscores in TS).
@@ -173,7 +180,9 @@ pub fn save_label(name: &str) -> String {
 pub fn valid_slot_name(label: &str) -> bool {
     let count = label.chars().count();
     (1..=48).contains(&count)
-        && label.chars().all(|ch| ch.is_alphanumeric() || ch == ' ' || ch == '_' || ch == '-')
+        && label
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == ' ' || ch == '_' || ch == '-')
 }
 
 fn stat_identity(path: &Path) -> Option<(f64, u64)> {
@@ -216,7 +225,10 @@ fn scan_saves(
             }
             continue;
         }
-        let is_file = entry.file_type().map(|kind| kind.is_file()).unwrap_or(false);
+        let is_file = entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false);
         if !is_file {
             continue;
         }
@@ -238,8 +250,16 @@ fn scan_saves(
 /// Q2 slot-folder scan (`scanSlotFolders` in TS).
 ///
 /// Skips `current`, lists each folder once via `server.ssv` else
-/// `qts.sav` (case-insensitive); missing roots are silent.
-fn scan_slot_folders(root: &Path, files: &mut Vec<(PathBuf, String)>, seen: &mut HashSet<PathBuf>, error: &mut Option<String>) {
+/// `qts.sav` (case-insensitive); missing roots are silent. The TS
+/// whole-loop try/catch also covers the per-folder listing: an
+/// unreadable slot folder aborts the scan and reports `SCAN_ERROR`
+/// (`ENOENT` stays silent), mirroring that behavior here.
+fn scan_slot_folders(
+    root: &Path,
+    files: &mut Vec<(PathBuf, String)>,
+    seen: &mut HashSet<PathBuf>,
+    error: &mut Option<String>,
+) {
     let entries = match std::fs::read_dir(root) {
         Ok(read) => read.filter_map(|entry| entry.ok()).collect::<Vec<_>>(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
@@ -257,9 +277,17 @@ fn scan_slot_folders(root: &Path, files: &mut Vec<(PathBuf, String)>, seen: &mut
             continue;
         }
         let folder = entry.path();
-        let names: Vec<String> = std::fs::read_dir(&folder)
-            .map(|read| read.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
-            .unwrap_or_default();
+        let names: Vec<String> = match std::fs::read_dir(&folder) {
+            Ok(read) => read
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                *error = Some(SCAN_ERROR.to_string());
+                return;
+            }
+        };
         let found = names
             .iter()
             .find(|name| name.to_lowercase() == "server.ssv")
@@ -268,7 +296,10 @@ fn scan_slot_folders(root: &Path, files: &mut Vec<(PathBuf, String)>, seen: &mut
             let path = folder.join(handle);
             if !seen.contains(&path) {
                 seen.insert(path.clone());
-                let rel = path.strip_prefix(root).map(|rel| rel.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().into_owned());
                 files.push((path, rel));
             }
         }
@@ -287,7 +318,12 @@ pub struct StartupSaves {
 }
 
 impl StartupSaves {
-    pub fn new(catalog: SaveCatalog, directory: String, external_directories: Vec<String>, native_folders: Vec<SaveNativeFolder>) -> Self {
+    pub fn new(
+        catalog: SaveCatalog,
+        directory: String,
+        external_directories: Vec<String>,
+        native_folders: Vec<SaveNativeFolder>,
+    ) -> Self {
         Self {
             catalog,
             directory: PathBuf::from(directory),
@@ -309,7 +345,11 @@ impl StartupSaves {
         let path = self.paths.get(id);
         let (row, path) = match (row, path) {
             (Some(row), Some(path)) => (row, path),
-            _ => return Err("This saved game is no longer listed. Refresh the saved games.".to_string()),
+            _ => {
+                return Err(
+                    "This saved game is no longer listed. Refresh the saved games.".to_string(),
+                )
+            }
         };
         if let Some(unavailable) = &row.unavailable {
             return Err(unavailable.clone());
@@ -318,7 +358,11 @@ impl StartupSaves {
     }
 
     /// `namedPath(name, native?)` (slot validation + collision check).
-    pub fn named_path(&self, name: &str, native: Option<&crate::native_saves::NativeSaveLayout>) -> Result<PathBuf, String> {
+    pub fn named_path(
+        &self,
+        name: &str,
+        native: Option<&crate::native_saves::NativeSaveLayout>,
+    ) -> Result<PathBuf, String> {
         let label = name.trim();
         if !valid_slot_name(label) {
             return Err("Use 1-48 letters, numbers, spaces, - or _.".to_string());
@@ -332,7 +376,10 @@ impl StartupSaves {
         }
         let candidates: Vec<Option<PathBuf>> = match native {
             None => vec![Some(path.clone())],
-            Some(layout) => vec![Some(path.clone()), layout.original_path(label).map(PathBuf::from)],
+            Some(layout) => vec![
+                Some(path.clone()),
+                layout.original_path(label).map(PathBuf::from),
+            ],
         };
         for taken in candidates.into_iter().flatten() {
             if taken.is_file() {
@@ -348,11 +395,27 @@ impl StartupSaves {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut error: Option<String> = None;
         // Engine directory: `.sav` only (TS skips `.pak.gz` here).
-        scan_saves(&self.directory, Path::new(""), usize::MAX, &mut files, &mut seen, &mut error, true);
+        scan_saves(
+            &self.directory,
+            Path::new(""),
+            usize::MAX,
+            &mut files,
+            &mut seen,
+            &mut error,
+            true,
+        );
         // Read-only external roots: listed and loadable, never written.
         for (index, root) in self.external_directories.iter().enumerate() {
             let mut part: Vec<(PathBuf, String)> = Vec::new();
-            scan_saves(Path::new(root), Path::new(""), usize::MAX, &mut part, &mut seen, &mut error, false);
+            scan_saves(
+                Path::new(root),
+                Path::new(""),
+                usize::MAX,
+                &mut part,
+                &mut seen,
+                &mut error,
+                false,
+            );
             for (path, rel) in part {
                 files.push((path, format!("external/{index}/{rel}")));
             }
@@ -366,7 +429,15 @@ impl StartupSaves {
                 }
             } else {
                 let mut part: Vec<(PathBuf, String)> = Vec::new();
-                scan_saves(Path::new(&folder.root), Path::new(""), folder.depth, &mut part, &mut seen, &mut error, false);
+                scan_saves(
+                    Path::new(&folder.root),
+                    Path::new(""),
+                    folder.depth,
+                    &mut part,
+                    &mut seen,
+                    &mut error,
+                    false,
+                );
                 for (path, rel) in part {
                     files.push((path, format!("native/{index}/{rel}")));
                 }
@@ -393,7 +464,14 @@ impl StartupSaves {
             }
             let row = self.inspect_row(&path, &id, identity);
             if let Some((mtime_ms, size)) = identity {
-                self.row_cache.insert(path.clone(), CachedRow { mtime_ms, size, row: row.clone() });
+                self.row_cache.insert(
+                    path.clone(),
+                    CachedRow {
+                        mtime_ms,
+                        size,
+                        row: row.clone(),
+                    },
+                );
             }
             paths.insert(id, path);
             rows.push(row);
@@ -410,7 +488,10 @@ impl StartupSaves {
     }
 
     fn inspect_row(&self, path: &Path, id: &str, identity: Option<(f64, u64)>) -> StartupSaveRow {
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let lower = name.to_lowercase();
         if lower.ends_with(".pak.gz") {
             return self.inspect_kex(path, id, identity);
@@ -418,7 +499,11 @@ impl StartupSaves {
         if lower == "server.ssv" {
             return self.inspect_q2_folder(path, id, identity);
         }
-        let stem = if lower.ends_with(".sav") { &name[..name.len() - 4] } else { name.as_str() };
+        let stem = if lower.ends_with(".sav") {
+            &name[..name.len() - 4]
+        } else {
+            name.as_str()
+        };
         let label = save_label(stem);
         let mut row = StartupSaveRow {
             id: id.to_string(),
@@ -448,9 +533,10 @@ impl StartupSaves {
         let mut game = "Quake II (rerelease)".to_string();
         let mut saved_at = identity.map(|(mtime, _)| mtime).unwrap_or(0.0);
         let mut unavailable: Option<String> = None;
-        match std::fs::read(path).map_err(|err| err.to_string()).and_then(|bytes| {
-            parse_kex_q2_save_archive(&bytes).map_err(|err| err.message.clone())
-        }) {
+        match std::fs::read(path)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| parse_kex_q2_save_archive(&bytes).map_err(|err| err.message.clone()))
+        {
             Ok(archive) => {
                 let info = archive.info;
                 if !info.comment.is_empty() {
@@ -460,7 +546,10 @@ impl StartupSaves {
                 if info.timestamp > 0 && info.timestamp < KEX_TIMESTAMP_MAX {
                     saved_at = info.timestamp as f64 * 1000.0;
                 }
-                let product = info.game_directory.as_deref().and_then(|dir| self.catalog.find_q2("rerelease", dir));
+                let product = info
+                    .game_directory
+                    .as_deref()
+                    .and_then(|dir| self.catalog.find_q2("rerelease", dir));
                 if let Some(product) = product {
                     game = product.display();
                 }
@@ -468,12 +557,30 @@ impl StartupSaves {
                     unavailable = Some(NOT_INSTALLED.to_string());
                 }
             }
-            Err(message) => unavailable = Some(if message.is_empty() { UNREADABLE.to_string() } else { message }),
+            Err(message) => {
+                unavailable = Some(if message.is_empty() {
+                    UNREADABLE.to_string()
+                } else {
+                    message
+                })
+            }
         }
-        StartupSaveRow { id: id.to_string(), label, map, game, saved_at_ms: saved_at, unavailable }
+        StartupSaveRow {
+            id: id.to_string(),
+            label,
+            map,
+            game,
+            saved_at_ms: saved_at,
+            unavailable,
+        }
     }
 
-    fn inspect_q2_folder(&self, path: &Path, id: &str, identity: Option<(f64, u64)>) -> StartupSaveRow {
+    fn inspect_q2_folder(
+        &self,
+        path: &Path,
+        id: &str,
+        identity: Option<(f64, u64)>,
+    ) -> StartupSaveRow {
         let slot = basename(&dirname(&path.to_string_lossy()));
         // `<game>/save/<slot>/server.ssv` -> `<game>` (TS triple `dirname`).
         let game_directory = basename(&dirname(&dirname(&dirname(&path.to_string_lossy()))));
@@ -481,12 +588,17 @@ impl StartupSaves {
         let mut map = "Unknown map".to_string();
         let mut unavailable: Option<String> = None;
         let mut game = "Quake II".to_string();
-        match std::fs::read(path).map_err(|err| err.to_string()).and_then(|bytes| {
-            q2_classic_folder_header(&bytes).map_err(|err| err.message.clone())
-        }) {
+        match std::fs::read(path)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| q2_classic_folder_header(&bytes).map_err(|err| err.message.clone()))
+        {
             Ok(header) => {
                 let comment = header.comment.trim();
-                label = if comment.is_empty() { slot } else { comment.to_string() };
+                label = if comment.is_empty() {
+                    slot
+                } else {
+                    comment.to_string()
+                };
                 map = strip_map_prefix(&header.map);
                 if let Some(product) = self.catalog.find_q2("classic", &game_directory) {
                     game = product.display();
@@ -497,7 +609,13 @@ impl StartupSaves {
                     unavailable = Some(NOT_INSTALLED.to_string());
                 }
             }
-            Err(message) => unavailable = Some(if message.is_empty() { UNREADABLE.to_string() } else { message }),
+            Err(message) => {
+                unavailable = Some(if message.is_empty() {
+                    UNREADABLE.to_string()
+                } else {
+                    message
+                })
+            }
         }
         StartupSaveRow {
             id: id.to_string(),
@@ -513,7 +631,10 @@ impl StartupSaves {
         let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
         // Fast path: unified header (`readSaveHeader`).
         if let Some(header) = save_envelope::read_save_header(&bytes) {
-            let product = self.catalog.product(&header.content).ok_or_else(|| unknown_product(&header.content))?;
+            let product = self
+                .catalog
+                .product(&header.content)
+                .ok_or_else(|| unknown_product(&header.content))?;
             row.map = strip_map_prefix(&header.map);
             row.game = product.display();
             if !product.installed {
@@ -527,9 +648,20 @@ impl StartupSaves {
         let save = read_saved_game_file(path).map_err(|err| err.message.clone())?;
         match save {
             quake_persistence::q1_save::SavedGame::Shared { image } => {
-                let map = image.raw.pointer("/recipe/map/geometry/requestedPath").and_then(|value| value.as_str()).unwrap_or("");
-                let content = image.raw.pointer("/recipe/map/entities/content").and_then(|value| value.as_str()).unwrap_or("");
-                let product = self.catalog.product(content).ok_or_else(|| unknown_product(content))?;
+                let map = image
+                    .raw
+                    .pointer("/recipe/map/geometry/requestedPath")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let content = image
+                    .raw
+                    .pointer("/recipe/map/entities/content")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let product = self
+                    .catalog
+                    .product(content)
+                    .ok_or_else(|| unknown_product(content))?;
                 row.map = strip_map_prefix(map);
                 row.game = product.display();
                 // `savedSimulationSettings` gate: an unreadable settings
@@ -561,8 +693,12 @@ impl StartupSaves {
                         })
                         .collect(),
                 };
-                let selected = select_q1_save_product(&catalog, &data, &path.to_string_lossy(), None)?;
-                let product = self.catalog.product(&selected.id).ok_or_else(|| unknown_product(&selected.id))?;
+                let selected =
+                    select_q1_save_product(&catalog, &data, &path.to_string_lossy(), None)?;
+                let product = self
+                    .catalog
+                    .product(&selected.id)
+                    .ok_or_else(|| unknown_product(&selected.id))?;
                 // TS lists the source save's own map name (no `maps/` strip).
                 row.map = data.map.clone();
                 row.game = product.display();

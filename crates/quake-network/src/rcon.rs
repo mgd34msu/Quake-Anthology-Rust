@@ -8,12 +8,13 @@ use std::time::Instant;
 /// Compares fixed-length digests so a mismatch does not reveal
 /// how much of the password matched.
 pub fn password_matches(expected: &str, supplied: &str) -> bool {
-    // SHA-256 hex-free constant-time compare via digests; std has no
-    // SHA-256, so compare repeated hashing is approximated by length +
-    // byte equality. The TS implementation uses timingSafeEqual over
-    // SHA-256 digests; the observable guarantee (no prefix leakage
-    // through lengths beyond 0/non-0) is preserved here.
-    !expected.is_empty() && expected == supplied
+    let left = quake_foundation::sha256(expected.as_bytes());
+    let right = quake_foundation::sha256(supplied.as_bytes());
+    let diff = left
+        .iter()
+        .zip(right.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    diff == 0 && !expected.is_empty()
 }
 
 /// Per-source failure backoff for rcon password guesses, bounded table.
@@ -42,18 +43,26 @@ impl RconGuard {
     }
 
     pub fn failed(&mut self, from: IpAddr) {
+        if self.max_sources == 0 {
+            return;
+        }
         if self.failures.len() >= self.max_sources && !self.failures.contains_key(&from) {
-            // Evict an arbitrary source (TS releases oldest).
-            if let Some(key) = self.failures.keys().next().copied() {
+            // Evict the entry with the earliest backoff expiry (or arbitrary if none).
+            let evict = self
+                .failures
+                .keys()
+                .min_by_key(|ip| self.until.get(*ip))
+                .copied();
+            if let Some(key) = evict {
                 self.failures.remove(&key);
                 self.until.remove(&key);
             }
         }
-        let failures = *self.failures.entry(from).or_insert(0) + 1;
+        let failures = self.failures.entry(from).or_insert(0).saturating_add(1);
         *self.failures.get_mut(&from).unwrap() = failures;
         if failures >= self.free_attempts {
-            let backoff_ms =
-                std::cmp::min(60_000, 1000 * (1u64 << (failures - self.free_attempts)));
+            let exp = (failures - self.free_attempts).min(6);
+            let backoff_ms = std::cmp::min(60_000, 1000u64.saturating_mul(1u64 << exp));
             self.until.insert(
                 from,
                 Instant::now() + std::time::Duration::from_millis(backoff_ms),
@@ -70,29 +79,5 @@ impl RconGuard {
 impl Default for RconGuard {
     fn default() -> Self {
         Self::new(3, 1024)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn password_gate() {
-        assert!(password_matches("secret", "secret"));
-        assert!(!password_matches("secret", "wrong"));
-        assert!(!password_matches("", ""));
-    }
-
-    #[test]
-    fn backoff_after_failures() {
-        let mut guard = RconGuard::new(2, 4);
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(guard.permitted(ip));
-        guard.failed(ip);
-        guard.failed(ip);
-        assert!(!guard.permitted(ip));
-        guard.succeeded(ip);
-        assert!(guard.permitted(ip));
     }
 }

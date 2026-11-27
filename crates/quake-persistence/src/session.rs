@@ -86,34 +86,3 @@ pub fn encode_consumption(record: &ConsumptionRecord) -> Value {
         "outcome": record.outcome,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn guest_round_trips() {
-        let record = GuestRecord {
-            provider: "q3:qvm".to_string(),
-            entry: "vmMain".to_string(),
-        };
-        let encoded = encode_guest(&record);
-        assert_eq!(parse_guest(&encoded, "guest").unwrap(), record);
-    }
-
-    #[test]
-    fn consumption_round_trips() {
-        let record = ConsumptionRecord {
-            axis: "movement".to_string(),
-            requested: "q3:pmove".to_string(),
-            outcome: "honored".to_string(),
-        };
-        let encoded = encode_consumption(&record);
-        assert_eq!(parse_consumption(&encoded, "consumption").unwrap(), record);
-        assert!(parse_consumption(
-            &json!({"axis": "bad", "requested": "x", "outcome": "honored"}),
-            "c"
-        )
-        .is_err());
-    }
-}

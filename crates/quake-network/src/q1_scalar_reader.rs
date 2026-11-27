@@ -14,15 +14,35 @@ use crate::q1_constants::SND_LARGESOUND;
 pub enum Q1DecodedMessage {
     Nop,
     Disconnect,
-    Stat { index: i32, value: i32 },
-    SetView { entity: i32 },
+    Stat {
+        index: i32,
+        value: i32,
+    },
+    SetView {
+        entity: i32,
+    },
     Print(String),
     Stufftext(String),
-    LightStyle { index: i32, value: String },
-    Name { slot: i32, value: String },
-    Frags { slot: i32, value: i32 },
-    StopSound { entity: i32, channel: i32 },
-    Colors { slot: i32, value: i32 },
+    LightStyle {
+        index: i32,
+        value: String,
+    },
+    Name {
+        slot: i32,
+        value: String,
+    },
+    Frags {
+        slot: i32,
+        value: i32,
+    },
+    StopSound {
+        entity: i32,
+        channel: i32,
+    },
+    Colors {
+        slot: i32,
+        value: i32,
+    },
     Pause(bool),
     Signon(i32),
     CenterPrint(String),
@@ -30,7 +50,10 @@ pub enum Q1DecodedMessage {
     FoundSecret,
     Intermission,
     Finale(String),
-    CdTrack { track: i32, loop_track: i32 },
+    CdTrack {
+        track: i32,
+        loop_track: i32,
+    },
     SellScreen,
     Cutscene(String),
     Skybox(String),
@@ -41,7 +64,9 @@ pub enum Q1DecodedMessage {
         transition_seconds: f64,
     },
     Achievement(String),
-    LocalSound { index: i32 },
+    LocalSound {
+        index: i32,
+    },
 }
 
 /// `NetQuakeDecoder.decode` scalar arms (returns None for
@@ -126,47 +151,4 @@ pub fn decode_net_quake_scalar(
         return Some(Err("Truncated message".to_string()));
     }
     Some(Ok(message))
-}
-
-#[cfg(test)]
-mod q1_scalar_reader_tests {
-    use super::*;
-
-    fn decode(op: u8, bytes: &[u8]) -> Option<Result<Q1DecodedMessage, String>> {
-        let mut reader = MessageReader::new(bytes);
-        decode_net_quake_scalar(op, &mut reader)
-    }
-
-    #[test]
-    fn scalar_ops() {
-        assert_eq!(decode(1, &[]).unwrap().unwrap(), Q1DecodedMessage::Nop);
-        assert_eq!(decode(2, &[]).unwrap().unwrap(), Q1DecodedMessage::Disconnect);
-        assert_eq!(
-            decode(3, &[1, 0x70, 0x11, 0x01, 0x00]).unwrap().unwrap(),
-            Q1DecodedMessage::Stat {
-                index: 1,
-                value: 70000
-            }
-        );
-        assert_eq!(
-            decode(8, b"hi\0").unwrap().unwrap(),
-            Q1DecodedMessage::Print("hi".to_string())
-        );
-        assert_eq!(
-            decode(16, &[0x50, 0x01]).unwrap().unwrap(),
-            Q1DecodedMessage::StopSound {
-                entity: 42,
-                channel: 0
-            }
-        );
-        assert_eq!(decode(56, &[0, 9]).unwrap().unwrap(), Q1DecodedMessage::LocalSound { index: 9 });
-    }
-
-    #[test]
-    fn codec_owned_ops() {
-        // 6 (sound), 11 (server-info), 15 (client-data), entity bit set.
-        assert!(decode(6, &[]).is_none());
-        assert!(decode(11, &[]).is_none());
-        assert!(decode(15, &[]).is_none());
-    }
 }

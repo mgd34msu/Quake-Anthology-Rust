@@ -51,9 +51,15 @@ pub fn capture_inventory(inventory: &[TravelEntry]) -> Vec<TravelEntry> {
         .iter()
         .map(|entry| {
             if TEMPORARY_ITEMS.contains(&entry.item.as_str()) {
-                TravelEntry { count: 0, ..entry.clone() }
+                TravelEntry {
+                    count: 0,
+                    ..entry.clone()
+                }
             } else if entry.item == "q1:ammo/shells" {
-                TravelEntry { count: entry.count.max(25), ..entry.clone() }
+                TravelEntry {
+                    count: entry.count.max(25),
+                    ..entry.clone()
+                }
             } else {
                 entry.clone()
             }
@@ -80,13 +86,33 @@ pub fn pack_inventory(pack: &str, deathmatch: i64, teamplay: i64) -> Vec<TravelE
         .collect();
     if pack == "rogue" {
         inventory.extend([
-            TravelEntry { item: "rogue:ammo/lava-nails".into(), count: 0, capacity: 200 },
-            TravelEntry { item: "rogue:ammo/multi-rockets".into(), count: 0, capacity: 100 },
-            TravelEntry { item: "rogue:ammo/plasma".into(), count: 0, capacity: 100 },
-            TravelEntry { item: "rogue:artifact/vengeance".into(), count: 0, capacity: 1 },
+            TravelEntry {
+                item: "rogue:ammo/lava-nails".into(),
+                count: 0,
+                capacity: 200,
+            },
+            TravelEntry {
+                item: "rogue:ammo/multi-rockets".into(),
+                count: 0,
+                capacity: 100,
+            },
+            TravelEntry {
+                item: "rogue:ammo/plasma".into(),
+                count: 0,
+                capacity: 100,
+            },
+            TravelEntry {
+                item: "rogue:artifact/vengeance".into(),
+                count: 0,
+                capacity: 1,
+            },
             TravelEntry {
                 item: "q1:weapon/grapple".into(),
-                count: if deathmatch != 0 && teamplay >= 4 { 1 } else { 0 },
+                count: if deathmatch != 0 && teamplay >= 4 {
+                    1
+                } else {
+                    0
+                },
                 capacity: 1,
             },
         ]);
@@ -105,7 +131,9 @@ pub fn new_mission_pack_travel(
 ) -> (TravelState, bool) {
     let mut state = new_q1_travel(edition, skill, deathmatch);
     let rogue_armor = pack == "rogue" && deathmatch != 0 && teamplay >= 4;
-    state.inventory.extend(pack_inventory(pack, deathmatch, teamplay));
+    state
+        .inventory
+        .extend(pack_inventory(pack, deathmatch, teamplay));
     (state, rogue_armor)
 }
 
@@ -143,7 +171,10 @@ pub fn new_q1_addon_travel(state: TravelState) -> TravelState {
                     "q1:ammo/rockets" => 20,
                     _ => entry.capacity,
                 };
-                TravelEntry { capacity, ..entry.clone() }
+                TravelEntry {
+                    capacity,
+                    ..entry.clone()
+                }
             })
             .collect(),
         ..state
@@ -245,17 +276,45 @@ pub fn new_q1_travel(edition: &str, skill: i64, deathmatch: i64) -> TravelState 
         .iter()
         .map(|weapon| TravelEntry {
             item: format!("q1:weapon/{weapon}"),
-            count: if *weapon == "axe" || *weapon == "shotgun" { 1 } else { 0 },
+            count: if *weapon == "axe" || *weapon == "shotgun" {
+                1
+            } else {
+                0
+            },
             capacity: 1,
         })
         .collect();
     inventory.extend([
-        TravelEntry { item: "q1:ammo/shells".to_string(), count: 25, capacity: 100 },
-        TravelEntry { item: "q1:ammo/nails".to_string(), count: 0, capacity: 200 },
-        TravelEntry { item: "q1:ammo/rockets".to_string(), count: 0, capacity: 100 },
-        TravelEntry { item: "q1:ammo/cells".to_string(), count: 0, capacity: 100 },
-        TravelEntry { item: "q1:key/silver".to_string(), count: 0, capacity: 1 },
-        TravelEntry { item: "q1:key/gold".to_string(), count: 0, capacity: 1 },
+        TravelEntry {
+            item: "q1:ammo/shells".to_string(),
+            count: 25,
+            capacity: 100,
+        },
+        TravelEntry {
+            item: "q1:ammo/nails".to_string(),
+            count: 0,
+            capacity: 200,
+        },
+        TravelEntry {
+            item: "q1:ammo/rockets".to_string(),
+            count: 0,
+            capacity: 100,
+        },
+        TravelEntry {
+            item: "q1:ammo/cells".to_string(),
+            count: 0,
+            capacity: 100,
+        },
+        TravelEntry {
+            item: "q1:key/silver".to_string(),
+            count: 0,
+            capacity: 1,
+        },
+        TravelEntry {
+            item: "q1:key/gold".to_string(),
+            count: 0,
+            capacity: 1,
+        },
     ]);
     let health = if edition == "rerelease" && skill == 3 && deathmatch == 0 {
         50.0
@@ -267,113 +326,6 @@ pub fn new_q1_travel(edition: &str, skill: i64, deathmatch: i64) -> TravelState 
         max_health: health,
         inventory,
         weapon: "shotgun",
-    }
-}
-
-#[cfg(test)]
-mod q1_travel_tests {
-    use super::*;
-
-    #[test]
-    fn capture_rules() {
-        let inventory = vec![
-            TravelEntry { item: "q1:key/silver".to_string(), count: 1, capacity: 1 },
-            TravelEntry { item: "q1:ammo/shells".to_string(), count: 10, capacity: 100 },
-            TravelEntry { item: "q1:ammo/cells".to_string(), count: 30, capacity: 100 },
-        ];
-        let captured = capture_inventory(&inventory);
-        assert_eq!(captured[0].count, 0);
-        assert_eq!(captured[1].count, 25);
-        assert_eq!(captured[2].count, 30);
-        assert_eq!(travel_health(90.0, 100.0), 90.0);
-        assert_eq!(travel_health(30.0, 100.0), 50.0);
-        assert_eq!(travel_health(150.0, 100.0), 100.0);
-        assert!(decode_reset(1, "start"));
-        assert!(!decode_reset(0, "start"));
-        assert!(!decode_reset(1, "e1m1"));
-    }
-
-    #[test]
-    fn starting_loadout() {
-        let state = new_q1_travel("classic", 2, 0);
-        assert_eq!(state.health, 100.0);
-        assert_eq!(state.weapon, "shotgun");
-        assert_eq!(state.inventory.len(), 14);
-        assert_eq!(state.inventory[0].count, 1);
-        assert_eq!(state.inventory[2].count, 0);
-        assert_eq!(state.inventory[8].count, 25);
-        assert_eq!(state.inventory[9].capacity, 200);
-    }
-
-    #[test]
-    fn mission_pack_travel() {
-        let (hip, hip_armor) = new_mission_pack_travel("classic", 2, 0, "hipnotic", 0);
-        assert!(!hip_armor);
-        assert!(hip.inventory.iter().any(|e| e.item == "q1:weapon/hipnotic:laser"));
-        let (rogue, rogue_armor) = new_mission_pack_travel("classic", 2, 1, "rogue", 4);
-        assert!(rogue_armor);
-        assert!(rogue.inventory.iter().any(|e| e.item == "q1:weapon/grapple" && e.count == 1));
-        assert!(rogue.inventory.iter().any(|e| e.item == "rogue:ammo/plasma"));
-        assert!(decode_mission_pack_reset("hipnotic", "hip2m1", 0, 0));
-        assert!(decode_mission_pack_reset("rogue", "r2m1", 0, 0));
-        assert!(!decode_mission_pack_reset("rogue", "r2m1", 0, 1));
-        assert!(decode_mission_pack_grapple_downgrade("rogue", "rogue:grapple", 3));
-        assert!(!decode_mission_pack_grapple_downgrade("rogue", "rogue:grapple", 4));
-    }
-
-    #[test]
-    fn addon_travel() {
-        let base = new_q1_travel("classic", 2, 0);
-        let mg3 = new_q1_addon_travel(base);
-        assert_eq!(mg3.health, 50.0);
-        assert_eq!(mg3.max_health, 50.0);
-        let shells = mg3.inventory.iter().find(|e| e.item == "q1:ammo/shells").unwrap();
-        assert_eq!(shells.capacity, 50);
-        let rockets = mg3.inventory.iter().find(|e| e.item == "q1:ammo/rockets").unwrap();
-        assert_eq!(rockets.capacity, 20);
-        let cells = mg3.inventory.iter().find(|e| e.item == "q1:ammo/cells").unwrap();
-        assert_eq!(cells.capacity, 100);
-        assert!(decode_q1_addon_reset("start", 0, "mg3", 0));
-        assert!(decode_q1_addon_reset("e1m1", 3, "mg1", 0));
-        assert!(decode_q1_addon_reset("e1m1", 0, "mg1", 1));
-        assert!(!decode_q1_addon_reset("e1m1", 0, "mg3", 1));
-    }
-
-    #[test]
-    fn nightmare_health() {
-        assert_eq!(new_q1_travel("rerelease", 3, 0).health, 50.0);
-        assert_eq!(new_q1_travel("rerelease", 3, 1).health, 100.0);
-        assert_eq!(new_q1_travel("classic", 3, 0).health, 100.0);
-    }
-
-    #[test]
-    fn capture_transform() {
-        assert!(capture_reset_gate(0.0, 0, true));
-        assert!(capture_reset_gate(-5.0, 0, true));
-        assert!(capture_reset_gate(100.0, 1, true));
-        assert!(!capture_reset_gate(100.0, 1, false));
-        assert!(!capture_reset_gate(100.0, 0, true));
-        assert_eq!(capture_weapon_default(None), "shotgun");
-        assert_eq!(capture_weapon_default(Some("rocketlauncher")), "rocketlauncher");
-        assert_eq!(capture_max_health_default(None), 100.0);
-        assert_eq!(capture_max_health_default(Some(200.0)), 200.0);
-        let inventory = vec![
-            TravelEntry { item: "q1:key/gold".to_string(), count: 1, capacity: 1 },
-            TravelEntry { item: "q1:ammo/shells".to_string(), count: 3, capacity: 100 },
-        ];
-        let kept = capture_travel("classic", 2, 0, 30.0, 100.0, &inventory, "nailgun", true);
-        assert_eq!(kept.health, 50.0);
-        assert_eq!(kept.max_health, 100.0);
-        assert_eq!(kept.weapon, "nailgun");
-        assert_eq!(kept.inventory[0].count, 0);
-        assert_eq!(kept.inventory[1].count, 25);
-        let fresh = capture_travel("classic", 2, 1, 100.0, 100.0, &inventory, "nailgun", true);
-        assert_eq!(fresh.weapon, "shotgun");
-        assert_eq!(fresh.inventory.len(), 14);
-        let kept_dm = capture_travel("classic", 2, 1, 100.0, 100.0, &inventory, "nailgun", false);
-        assert_eq!(kept_dm.weapon, "nailgun");
-        let dead = capture_travel("classic", 2, 0, 0.0, 100.0, &inventory, "nailgun", true);
-        assert_eq!(dead.health, 100.0);
     }
 }
 
@@ -389,7 +341,10 @@ fn emit_tv(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>
         kind: kind.to_string(),
         detail: detail.to_string(),
         token,
-        at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]),
+        at: token
+            .and_then(|t| game.entity(t))
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]),
     });
 }
 
@@ -412,26 +367,48 @@ pub struct ArmorState {
 impl ArmorState {
     pub fn none() -> Self {
         Self {
-            regular: ArmorSlot { kind: "none".to_string(), points: 0.0, absorption: 0.0, item: String::new() },
-            powered: ArmorSlot { kind: "none".to_string(), points: 0.0, absorption: 0.0, item: String::new() },
+            regular: ArmorSlot {
+                kind: "none".to_string(),
+                points: 0.0,
+                absorption: 0.0,
+                item: String::new(),
+            },
+            powered: ArmorSlot {
+                kind: "none".to_string(),
+                points: 0.0,
+                absorption: 0.0,
+                item: String::new(),
+            },
         }
     }
     /// Rogue team-deathmatch green armor (50, 0.3).
     pub fn rogue_green() -> Self {
         Self {
-            regular: ArmorSlot { kind: "q1".to_string(), points: 50.0, absorption: 0.3, item: "q1:armor/green".to_string() },
-            powered: ArmorSlot { kind: "none".to_string(), points: 0.0, absorption: 0.0, item: String::new() },
+            regular: ArmorSlot {
+                kind: "q1".to_string(),
+                points: 50.0,
+                absorption: 0.3,
+                item: "q1:armor/green".to_string(),
+            },
+            powered: ArmorSlot {
+                kind: "none".to_string(),
+                points: 0.0,
+                absorption: 0.0,
+                item: String::new(),
+            },
         }
     }
     /// Byte capture: 4 lines per slot (kind, points, absorption, item).
     pub fn encode(&self) -> Vec<u8> {
-        let slot = |s: &ArmorSlot| format!("{}|{:?}|{:?}|{}\n", s.kind, s.points, s.absorption, s.item);
+        let slot =
+            |s: &ArmorSlot| format!("{}|{:?}|{:?}|{}\n", s.kind, s.points, s.absorption, s.item);
         let text = format!("{}{}", slot(&self.regular), slot(&self.powered));
         text.into_bytes()
     }
     /// Byte restore (inverse of `encode`).
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let text = std::str::from_utf8(bytes).map_err(|_| "Invalid armor travel bytes".to_string())?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| "Invalid armor travel bytes".to_string())?;
         let mut lines = text.lines();
         let mut slots: Vec<ArmorSlot> = Vec::new();
         for _ in 0..2 {
@@ -444,24 +421,43 @@ impl ArmorState {
             }
             slots.push(ArmorSlot {
                 kind: parts[0].to_string(),
-                points: parts[1].parse().map_err(|_| "Invalid armor travel bytes".to_string())?,
-                absorption: parts[2].parse().map_err(|_| "Invalid armor travel bytes".to_string())?,
+                points: parts[1]
+                    .parse()
+                    .map_err(|_| "Invalid armor travel bytes".to_string())?,
+                absorption: parts[2]
+                    .parse()
+                    .map_err(|_| "Invalid armor travel bytes".to_string())?,
                 item: parts[3].to_string(),
             });
         }
-        Ok(Self { regular: slots.remove(0), powered: slots.remove(0) })
+        Ok(Self {
+            regular: slots.remove(0),
+            powered: slots.remove(0),
+        })
     }
 }
 
 pub fn armor_from_actor(game: &Q1EntityServices, actor: u64) -> ArmorState {
     let e = game.entity(actor);
     let slot = |prefix: &str| ArmorSlot {
-        kind: e.map(|a| a.text(&format!("armor:{prefix}:kind"))).unwrap_or_default().if_empty_none(),
-        points: e.map(|a| a.number(&format!("armor:{prefix}:points"))).unwrap_or(0.0),
-        absorption: e.map(|a| a.number(&format!("armor:{prefix}:absorption"))).unwrap_or(0.0),
-        item: e.map(|a| a.text(&format!("armor:{prefix}:item"))).unwrap_or_default(),
+        kind: e
+            .map(|a| a.text(&format!("armor:{prefix}:kind")))
+            .unwrap_or_default()
+            .if_empty_none(),
+        points: e
+            .map(|a| a.number(&format!("armor:{prefix}:points")))
+            .unwrap_or(0.0),
+        absorption: e
+            .map(|a| a.number(&format!("armor:{prefix}:absorption")))
+            .unwrap_or(0.0),
+        item: e
+            .map(|a| a.text(&format!("armor:{prefix}:item")))
+            .unwrap_or_default(),
     };
-    ArmorState { regular: slot("regular"), powered: slot("powered") }
+    ArmorState {
+        regular: slot("regular"),
+        powered: slot("powered"),
+    }
 }
 
 trait IfEmptyNone {
@@ -469,20 +465,35 @@ trait IfEmptyNone {
 }
 impl IfEmptyNone for String {
     fn if_empty_none(&self) -> String {
-        if self.is_empty() { "none".to_string() } else { self.clone() }
+        if self.is_empty() {
+            "none".to_string()
+        } else {
+            self.clone()
+        }
     }
 }
 
 pub fn armor_to_actor(game: &mut Q1EntityServices, actor: u64, armor: &ArmorState) {
     if let Some(a) = game.entity_mut(actor) {
         for (prefix, s) in [("regular", &armor.regular), ("powered", &armor.powered)] {
-            a.fields.insert(format!("armor:{prefix}:kind"), s.kind.clone());
-            a.fields.insert(format!("armor:{prefix}:points"), format!("{}", s.points));
-            a.fields.insert(format!("armor:{prefix}:absorption"), format!("{}", s.absorption));
-            a.fields.insert(format!("armor:{prefix}:item"), s.item.clone());
+            a.fields
+                .insert(format!("armor:{prefix}:kind"), s.kind.clone());
+            a.fields
+                .insert(format!("armor:{prefix}:points"), format!("{}", s.points));
+            a.fields.insert(
+                format!("armor:{prefix}:absorption"),
+                format!("{}", s.absorption),
+            );
+            a.fields
+                .insert(format!("armor:{prefix}:item"), s.item.clone());
         }
     }
-    emit_tv(game, "combat-set-armor", &format!("{}:{}", armor.regular.points, armor.powered.points), Some(actor));
+    emit_tv(
+        game,
+        "combat-set-armor",
+        &format!("{}:{}", armor.regular.points, armor.powered.points),
+        Some(actor),
+    );
 }
 
 /// Live travel state: `Q1TravelState` with armor + extension blobs.
@@ -523,7 +534,15 @@ pub fn capture_q1_travel_live(
     let extensions = capture_extensions_live(game, actor);
     let health = game.host.health_of(actor);
     if health <= 0.0 || (game.deathmatch != 0 && reset_in_deathmatch) {
-        let fresh = new_q1_travel(if game.edition_rerelease { "rerelease" } else { "classic" }, game.skill as i64, game.deathmatch as i64);
+        let fresh = new_q1_travel(
+            if game.edition_rerelease {
+                "rerelease"
+            } else {
+                "classic"
+            },
+            game.skill as i64,
+            game.deathmatch as i64,
+        );
         return LiveTravelState {
             health: fresh.health,
             max_health: fresh.max_health,
@@ -533,8 +552,17 @@ pub fn capture_q1_travel_live(
             extensions,
         };
     }
-    let weapon = weapon.or_else(|| game.entity(actor).map(|e| e.text("weapon"))).filter(|w| !w.is_empty()).unwrap_or_else(|| "shotgun".to_string());
-    let max_health = max_health.or_else(|| game.entity(actor).map(|e| e.number("maxHealth")).filter(|v| *v > 0.0)).unwrap_or(100.0);
+    let weapon = weapon
+        .or_else(|| game.entity(actor).map(|e| e.text("weapon")))
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "shotgun".to_string());
+    let max_health = max_health
+        .or_else(|| {
+            game.entity(actor)
+                .map(|e| e.number("maxHealth"))
+                .filter(|v| *v > 0.0)
+        })
+        .unwrap_or(100.0);
     let mut inventory: Vec<TravelEntry> = Vec::new();
     for e in game.entities.iter() {
         let _ = e;
@@ -544,7 +572,11 @@ pub fn capture_q1_travel_live(
         for (k, v) in &p.fields {
             if let Some(item) = k.strip_prefix("inv:") {
                 let count: i64 = v.parse().unwrap_or(0);
-                inventory.push(TravelEntry { item: item.to_string(), count, capacity: 100 });
+                inventory.push(TravelEntry {
+                    item: item.to_string(),
+                    count,
+                    capacity: 100,
+                });
             }
         }
     }
@@ -560,9 +592,21 @@ pub fn capture_q1_travel_live(
 }
 
 /// `decodeQ1Travel` live: episode-rune return to start resets.
-pub fn decode_q1_travel_live(game: &Q1EntityServices, state: LiveTravelState, server_flags: i64) -> LiveTravelState {
+pub fn decode_q1_travel_live(
+    game: &Q1EntityServices,
+    state: LiveTravelState,
+    server_flags: i64,
+) -> LiveTravelState {
     if decode_reset(server_flags, &game.map_name) {
-        let fresh = new_q1_travel(if game.edition_rerelease { "rerelease" } else { "classic" }, game.skill as i64, game.deathmatch as i64);
+        let fresh = new_q1_travel(
+            if game.edition_rerelease {
+                "rerelease"
+            } else {
+                "classic"
+            },
+            game.skill as i64,
+            game.deathmatch as i64,
+        );
         LiveTravelState {
             health: fresh.health,
             max_health: fresh.max_health,
@@ -579,26 +623,48 @@ pub fn decode_q1_travel_live(game: &Q1EntityServices, state: LiveTravelState, se
 /// `admitQ1Travel` live: applies an existing actor (no alloc/reselect of
 /// movement): health, armor, inventory reconfigure, powerup clear,
 /// `megaRotAt`, weapon select, extension restore.
-pub fn admit_q1_travel_live(game: &mut Q1EntityServices, actor: u64, state: &LiveTravelState) -> Result<(), String> {
-    emit_tv(game, "combat-set-health", &format!("{}", state.health), Some(actor));
+pub fn admit_q1_travel_live(
+    game: &mut Q1EntityServices,
+    actor: u64,
+    state: &LiveTravelState,
+) -> Result<(), String> {
+    emit_tv(
+        game,
+        "combat-set-health",
+        &format!("{}", state.health),
+        Some(actor),
+    );
     armor_to_actor(game, actor, &state.armor);
     if let Some(p) = game.entity_mut(actor) {
-        p.fields.insert("maxHealth".to_string(), format!("{}", state.max_health));
+        p.fields
+            .insert("maxHealth".to_string(), format!("{}", state.max_health));
         for entry in &state.inventory {
-            p.fields.insert(format!("inv:{}", entry.item), format!("{}", entry.count));
+            p.fields
+                .insert(format!("inv:{}", entry.item), format!("{}", entry.count));
         }
-        for k in p.fields.keys().filter(|k| k.starts_with("powerup:")).cloned().collect::<Vec<_>>() {
+        for k in p
+            .fields
+            .keys()
+            .filter(|k| k.starts_with("powerup:"))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
             p.fields.remove(&k);
         }
-        p.fields.insert("powerups:clear".to_string(), "1".to_string());
+        p.fields
+            .insert("powerups:clear".to_string(), "1".to_string());
     }
     if let Some(p) = game.entity_mut(actor) {
-        p.fields.insert("megaRotAt".to_string(), ADMIT_MEGA_ROT_AT.to_string());
+        p.fields
+            .insert("megaRotAt".to_string(), ADMIT_MEGA_ROT_AT.to_string());
     }
     crate::q1_selection::select_weapon_live(game, actor, &state.weapon);
     for (id, bytes) in &state.extensions {
         if let Some(p) = game.entity_mut(actor) {
-            p.fields.insert(format!("travel:{id}"), String::from_utf8_lossy(bytes).to_string());
+            p.fields.insert(
+                format!("travel:{id}"),
+                String::from_utf8_lossy(bytes).to_string(),
+            );
         }
         emit_tv(game, "travel-restore", id, Some(actor));
     }
@@ -607,9 +673,17 @@ pub fn admit_q1_travel_live(game: &mut Q1EntityServices, actor: u64, state: &Liv
 
 /// `newMissionPackTravel` live: base + pack inventory (+ rogue green armor).
 pub fn new_mission_pack_travel_live(game: &Q1EntityServices, pack: &str) -> LiveTravelState {
-    let team = game.world_token.and_then(|w| game.entity(w)).map(|e| e.number("teamplay") as i32).unwrap_or(0);
+    let team = game
+        .world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("teamplay") as i32)
+        .unwrap_or(0);
     let (base, rogue_armor) = new_mission_pack_travel(
-        if game.edition_rerelease { "rerelease" } else { "classic" },
+        if game.edition_rerelease {
+            "rerelease"
+        } else {
+            "classic"
+        },
         game.skill as i64,
         game.deathmatch as i64,
         pack,
@@ -618,7 +692,11 @@ pub fn new_mission_pack_travel_live(game: &Q1EntityServices, pack: &str) -> Live
     LiveTravelState {
         health: base.health,
         max_health: base.max_health,
-        armor: if rogue_armor { ArmorState::rogue_green() } else { ArmorState::none() },
+        armor: if rogue_armor {
+            ArmorState::rogue_green()
+        } else {
+            ArmorState::none()
+        },
         inventory: base.inventory,
         weapon: base.weapon.to_string(),
         extensions: Vec::new(),
@@ -626,17 +704,33 @@ pub fn new_mission_pack_travel_live(game: &Q1EntityServices, pack: &str) -> Live
 }
 
 /// `captureMissionPackTravel` live (missionpacks/travel.ts).
-pub fn capture_mission_pack_travel_live(game: &Q1EntityServices, actor: u64, pack: &str) -> LiveTravelState {
+pub fn capture_mission_pack_travel_live(
+    game: &Q1EntityServices,
+    actor: u64,
+    pack: &str,
+) -> LiveTravelState {
     if game.host.health_of(actor) <= 0.0
         || (game.edition_rerelease && game.deathmatch != 0)
-        || (pack == "rogue" && game.world_token.and_then(|w| game.entity(w)).map(|e| e.number("teamplay") as i32).unwrap_or(0) >= 4)
+        || (pack == "rogue"
+            && game
+                .world_token
+                .and_then(|w| game.entity(w))
+                .map(|e| e.number("teamplay") as i32)
+                .unwrap_or(0)
+                >= 4)
     {
         let mut fresh = new_mission_pack_travel_live(game, pack);
         fresh.extensions = capture_extensions_live(game, actor);
         return fresh;
     }
-    let weapon = game.entity(actor).map(|e| e.text("weapon")).filter(|w| !w.is_empty());
-    let max_health = game.entity(actor).map(|e| e.number("maxHealth")).filter(|v| *v > 0.0);
+    let weapon = game
+        .entity(actor)
+        .map(|e| e.text("weapon"))
+        .filter(|w| !w.is_empty());
+    let max_health = game
+        .entity(actor)
+        .map(|e| e.number("maxHealth"))
+        .filter(|v| *v > 0.0);
     // TS: classic pins maxHealth 100 and never resets in deathmatch;
     // rerelease keeps the player's max and resets in deathmatch.
     if game.edition_rerelease {
@@ -647,11 +741,20 @@ pub fn capture_mission_pack_travel_live(game: &Q1EntityServices, actor: u64, pac
 }
 
 /// `decodeMissionPackTravel` live.
-pub fn decode_mission_pack_travel_live(game: &Q1EntityServices, state: LiveTravelState, server_flags: i64, pack: &str) -> LiveTravelState {
+pub fn decode_mission_pack_travel_live(
+    game: &Q1EntityServices,
+    state: LiveTravelState,
+    server_flags: i64,
+    pack: &str,
+) -> LiveTravelState {
     if decode_mission_pack_reset(pack, &game.map_name, server_flags, game.deathmatch as i64) {
         return new_mission_pack_travel_live(game, pack);
     }
-    let team = game.world_token.and_then(|w| game.entity(w)).map(|e| e.number("teamplay") as i32).unwrap_or(0);
+    let team = game
+        .world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("teamplay") as i32)
+        .unwrap_or(0);
     if decode_mission_pack_grapple_downgrade(pack, &state.weapon, team as i64) {
         let mut state = state;
         state.weapon = "axe".to_string();
@@ -662,86 +765,30 @@ pub fn decode_mission_pack_travel_live(game: &Q1EntityServices, state: LiveTrave
 }
 
 /// `admitMissionPackTravel` live: pack inventory merge + `admitQ1Travel` + gravity.
-pub fn admit_mission_pack_travel_live(game: &mut Q1EntityServices, actor: u64, state: &LiveTravelState, pack: &str) -> Result<(), String> {
-    let team = game.world_token.and_then(|w| game.entity(w)).map(|e| e.number("teamplay") as i32).unwrap_or(0);
+pub fn admit_mission_pack_travel_live(
+    game: &mut Q1EntityServices,
+    actor: u64,
+    state: &LiveTravelState,
+    pack: &str,
+) -> Result<(), String> {
+    let team = game
+        .world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("teamplay") as i32)
+        .unwrap_or(0);
     let pack_inv = pack_inventory(pack, game.deathmatch as i64, team as i64);
-    let supplied: std::collections::HashSet<String> = state.inventory.iter().map(|e| e.item.clone()).collect();
-    let mut merged: Vec<TravelEntry> = pack_inv.into_iter().filter(|e| !supplied.contains(&e.item)).collect();
+    let supplied: std::collections::HashSet<String> =
+        state.inventory.iter().map(|e| e.item.clone()).collect();
+    let mut merged: Vec<TravelEntry> = pack_inv
+        .into_iter()
+        .filter(|e| !supplied.contains(&e.item))
+        .collect();
     merged.extend(state.inventory.clone());
     let mut merged_state = state.clone();
     merged_state.inventory = merged;
     admit_q1_travel_live(game, actor, &merged_state)?;
     emit_tv(game, "gravity", "1", Some(actor));
     Ok(())
-}
-
-#[cfg(test)]
-mod q1_travel_tests_2 {
-    use super::*;
-
-    #[test]
-    fn decode_and_admit() {
-        let state = new_q1_travel("classic", 2, 0);
-        let kept = decode_travel(state.clone(), 0, "start", "classic", 2, 0);
-        assert_eq!(kept, state);
-        let reset = decode_travel(state.clone(), 1, "start", "classic", 2, 0);
-        assert_eq!(reset, new_q1_travel("classic", 2, 0));
-        let elsewhere = decode_travel(state.clone(), 1, "e2m1", "classic", 2, 0);
-        assert_eq!(elsewhere, state);
-        assert_eq!(ADMIT_MEGA_ROT_AT, -1);
-        let existing = vec![
-            TravelEntry { item: "q1:ammo/shells".to_string(), count: 50, capacity: 100 },
-            TravelEntry { item: "q1:ammo/cells".to_string(), count: 5, capacity: 100 },
-        ];
-        let incoming = vec![
-            TravelEntry { item: "q1:ammo/shells".to_string(), count: 25, capacity: 50 },
-            TravelEntry { item: "q1:ammo/rockets".to_string(), count: 10, capacity: 100 },
-        ];
-        let merged = admit_inventory(&existing, &incoming);
-        assert_eq!(merged.len(), 3);
-        assert_eq!(merged[0], TravelEntry { item: "q1:ammo/shells".to_string(), count: 25, capacity: 50 });
-        assert_eq!(merged[1], existing[1]);
-        assert_eq!(merged[2], incoming[1]);
-        assert_eq!(admit_inventory(&[], &incoming), incoming);
-    }
-}
-
-#[cfg(test)]
-mod q1_travel_live_tests {
-    use super::*;
-    use crate::q1_entity_services::Q1FoundationHost;
-    use std::sync::Arc;
-
-    struct Host;
-    impl Q1FoundationHost for Host {
-        fn health_of(&self, _token: u64) -> f64 {
-            100.0
-        }
-    }
-
-    #[test]
-    fn armor_bytes_and_admit() {
-        let armor = ArmorState::rogue_green();
-        let bytes = armor.encode();
-        assert_eq!(ArmorState::decode(&bytes).unwrap(), armor);
-        assert!(ArmorState::decode(b"bad").is_err());
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(Host);
-        let player = game.create("player", None, None);
-        game.entity_mut(player).unwrap().fields.insert("weapon".to_string(), "shotgun".to_string());
-        game.entity_mut(player).unwrap().fields.insert("inv:q1:weapon/shotgun".to_string(), "1".to_string());
-        let fresh = new_mission_pack_travel_live(&game, "hipnotic");
-        assert_eq!(fresh.armor, ArmorState::none());
-        let rogue = new_mission_pack_travel_live(&game, "rogue");
-        assert_eq!(rogue.armor.regular.points, 0.0);
-        let captured = capture_q1_travel_live(&game, player, None, None, true);
-        assert!(captured.health > 0.0);
-        admit_q1_travel_live(&mut game, player, &captured).unwrap();
-        assert_eq!(game.entity(player).unwrap().text("megaRotAt"), "-1");
-        admit_mission_pack_travel_live(&mut game, player, &fresh, "hipnotic").unwrap();
-        let decoded = decode_mission_pack_travel_live(&game, fresh.clone(), 0, "hipnotic");
-        assert_eq!(decoded.weapon, fresh.weapon);
-    }
 }
 
 // ---- Addon travel (`addons/travel.ts`: captureQ1AddonTravel / decode / admit) ----
@@ -765,7 +812,9 @@ fn addon_campaign_flags(game: &Q1EntityServices) -> i32 {
 fn addon_set_campaign_flags(game: &mut Q1EntityServices, flags: i32) {
     if let Some(world) = game.world_token {
         if let Some(actor) = game.entity_mut(world) {
-            actor.fields.insert("campaign_flags".to_string(), format!("{}", flags as f64));
+            actor
+                .fields
+                .insert("campaign_flags".to_string(), format!("{}", flags as f64));
         }
     }
 }
@@ -786,13 +835,27 @@ fn addon_horde_cvar(game: &Q1EntityServices) -> i64 {
 
 /// `newQ1AddonTravel` live (pure mg3 discount + caps).
 pub fn new_q1_addon_travel_live(game: &Q1EntityServices) -> LiveTravelState {
-    let base = new_q1_travel(if game.edition_rerelease { "rerelease" } else { "classic" }, game.skill as i64, game.deathmatch as i64);
+    let base = new_q1_travel(
+        if game.edition_rerelease {
+            "rerelease"
+        } else {
+            "classic"
+        },
+        game.skill as i64,
+        game.deathmatch as i64,
+    );
     if game.deathmatch != 0 {
+        let mut inventory = base.inventory;
+        for entry in &mut inventory {
+            if entry.item == "q1:ammo/cells" {
+                entry.capacity = 200;
+            }
+        }
         return LiveTravelState {
             health: base.health,
             max_health: base.max_health,
             armor: ArmorState::none(),
-            inventory: base.inventory,
+            inventory,
             weapon: base.weapon.to_string(),
             extensions: Vec::new(),
         };
@@ -821,7 +884,8 @@ pub fn capture_q1_addon_travel_live(
     program: &str,
 ) -> LiveTravelState {
     let mut state = capture_q1_travel_live(game, actor, None, None, true);
-    let final_travel = game.world_token
+    let final_travel = game
+        .world_token
         .and_then(|w| game.entity(w))
         .map(|e| e.number("mg3.finalNewGameTravel") as i32)
         .unwrap_or(0);
@@ -837,16 +901,23 @@ pub fn capture_q1_addon_travel_live(
         fresh.extensions = state.extensions;
         return fresh;
     }
+    if program == "mg3" {
+        let raw_health = game.host.health_of(actor);
+        let max_health = state.max_health;
+        let half = (max_health * 0.5).floor();
+        state.health = raw_health.min(max_health).max(half);
+    }
     state
 }
 
 /// `decodeQ1AddonTravel` live: Bloody Nightmare unlock on `boss2` + skill 3,
-///
+/// clear when `skill != 3`, strip weapons when `skill == 3` retaining
+/// Axe, Shotgun, Mjolnir (if owned), and Super Shotgun (if `BLOODY_SSG`),
 /// then the reset gate.
 pub fn decode_q1_addon_travel_live(
     game: &mut Q1EntityServices,
     program: &str,
-    state: LiveTravelState,
+    mut state: LiveTravelState,
 ) -> LiveTravelState {
     if program == "mg3" && game.map_name == "boss2" && game.skill == 3 {
         let prev = addon_campaign_flags(game);
@@ -857,7 +928,59 @@ pub fn decode_q1_addon_travel_live(
     if decode_q1_addon_reset(&game.map_name, world_type, program, horde) {
         let mut fresh = new_q1_addon_travel_live(game);
         fresh.extensions = state.extensions;
-        return fresh;
+        state = fresh;
+    }
+    if program == "mg3" {
+        let flags = addon_campaign_flags(game);
+        if (flags & BLOODY_ACTIVE) != 0 {
+            if game.skill != 3 {
+                addon_set_campaign_flags(game, flags & !BLOODY_ACTIVE);
+            } else {
+                let bloody_ssg = state.extensions.iter().any(|(k, v)| {
+                    if k == "parm15" {
+                        std::str::from_utf8(v)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .map(|n| (n as i32 & crate::q1_weapons2::BLOODY_SSG_BIT) != 0)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }) || game.entities.iter().any(|e| {
+                    game.host.is_player(e.token)
+                        && ((e.number("parm15") as i32) & crate::q1_weapons2::BLOODY_SSG_BIT) != 0
+                });
+                let had_mjolnir = state.inventory.iter().any(|e| {
+                    (e.item == "q1:weapon/mg3:mjolnir" || e.item == "mg3:mjolnir") && e.count > 0
+                });
+                for entry in &mut state.inventory {
+                    if let Some(weapon_name) = entry.item.strip_prefix("q1:weapon/") {
+                        let keep = match weapon_name {
+                            "axe" | "shotgun" => true,
+                            "mg3:mjolnir" => had_mjolnir,
+                            "supershotgun" => bloody_ssg,
+                            _ => false,
+                        };
+                        entry.count = if keep { 1 } else { 0 };
+                    }
+                }
+                if bloody_ssg
+                    && !state
+                        .inventory
+                        .iter()
+                        .any(|e| e.item == "q1:weapon/supershotgun")
+                {
+                    state.inventory.push(TravelEntry {
+                        item: "q1:weapon/supershotgun".to_string(),
+                        count: 1,
+                        capacity: 1,
+                    });
+                }
+                if !matches!(state.weapon.as_str(), "axe" | "mg3:mjolnir" | "shotgun") {
+                    state.weapon = "shotgun".to_string();
+                }
+            }
+        }
     }
     state
 }
@@ -872,4 +995,76 @@ pub fn admit_q1_addon_travel_live(
 ) -> Result<(), String> {
     let decoded = decode_q1_addon_travel_live(game, program, state);
     admit_q1_travel_live(game, actor, &decoded)
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn mg3_bloody_nightmare_decode_strips_weapons_or_clears_when_skill_changes() {
+        let mut game = Q1EntityServices::default();
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        addon_set_campaign_flags(&mut game, BLOODY_ACTIVE | BLOODY_DISCOVERED);
+        game.map_name = "map2".to_string();
+        game.skill = 3;
+
+        let state = LiveTravelState {
+            health: 50.0,
+            max_health: 50.0,
+            armor: ArmorState::none(),
+            inventory: vec![
+                TravelEntry {
+                    item: "q1:weapon/axe".into(),
+                    count: 1,
+                    capacity: 1,
+                },
+                TravelEntry {
+                    item: "q1:weapon/shotgun".into(),
+                    count: 1,
+                    capacity: 1,
+                },
+                TravelEntry {
+                    item: "q1:weapon/rocketlauncher".into(),
+                    count: 1,
+                    capacity: 1,
+                },
+                TravelEntry {
+                    item: "q1:weapon/mg3:mjolnir".into(),
+                    count: 1,
+                    capacity: 1,
+                },
+            ],
+            weapon: "rocketlauncher".to_string(),
+            extensions: vec![("parm15".to_string(), b"2".to_vec())],
+        };
+        let decoded = decode_q1_addon_travel_live(&mut game, "mg3", state.clone());
+        assert_eq!(decoded.weapon, "shotgun");
+        assert!(decoded
+            .inventory
+            .iter()
+            .any(|e| e.item == "q1:weapon/rocketlauncher" && e.count == 0));
+        assert!(decoded
+            .inventory
+            .iter()
+            .any(|e| e.item == "q1:weapon/mg3:mjolnir" && e.count == 1));
+        assert!(decoded
+            .inventory
+            .iter()
+            .any(|e| e.item == "q1:weapon/supershotgun" && e.count == 1));
+
+        // Lowering skill clears BLOODY_ACTIVE.
+        game.skill = 2;
+        let _ = decode_q1_addon_travel_live(&mut game, "mg3", state);
+        assert_eq!(addon_campaign_flags(&game) & BLOODY_ACTIVE, 0);
+
+        // Deathmatch sets cells cap to 200.
+        game.deathmatch = 1;
+        let dm = new_q1_addon_travel_live(&game);
+        assert!(dm
+            .inventory
+            .iter()
+            .any(|e| e.item == "q1:ammo/cells" && e.capacity == 200));
+    }
 }

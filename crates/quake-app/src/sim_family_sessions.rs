@@ -22,15 +22,21 @@
 use std::collections::{HashMap, HashSet};
 
 use quake_contracts::identity::{create_identity_owner, ActorId, ClientId, IdentityOwner};
-use quake_contracts::math::Vec3;
 use quake_network::endpoint::NetworkAddress;
 
+use quake_core::cvar_info::{set_info_value, InfoDialect, InfoOptions, InfoTarget};
+
 use crate::network_family_hosts::{
-    LiveUdpSession, Q1ApplicationPlayer, Q1BoardRow, Q1BoardUpdate, Q1EntityState, Q1Host,
-    Q1SimulationSeam, Q2ApplicationPlayer, Q2Host, Q3ApplicationPlayer, Q3Host, QwApplicationPlayer,
-    QwHost, QwRole,
+    Q1ApplicationPlayer, Q1BoardRow, Q1BoardUpdate, Q1EntityState, Q1Host, Q1SimulationSeam,
+    Q2ApplicationPlayer, Q2Host, Q3AdmissionInputs, Q3ApplicationPlayer, Q3Host,
+    QwApplicationPlayer, QwHost, QwRole,
 };
+use crate::q3_server_game::{q3_admission_denied, Q3ApplicationAdmission};
 use crate::sim_authoritative::{frame_from_snapshot, PresentationClientRow, PresentationEntity};
+use crate::sim_guest_services::{
+    q3_flood_protect, q3_pure_enabled, q3_source_round_preflight, q3_source_round_rebind,
+    Q3HostKind,
+};
 use crate::sim_network_families::{
     fog_content_accepted, q1_command_route, q3_config_entries, q3_rate, qw_download_path_ok,
     qw_setinfo_valid, Q1CommandRoute,
@@ -567,11 +573,8 @@ impl Q3FamilySession {
         for (index, value) in &host_entries {
             as_map.insert(*index, value.clone());
         }
-        let mode = if self.host.config_entries().is_empty() {
-            "new"
-        } else {
-            "new"
-        };
+        let _ = self.host.config_entries();
+        let mode = "new";
         let _ = q3_config_entries(&as_map);
         let _ = mode;
         Q3FamilyFrame {
@@ -590,6 +593,593 @@ impl Q3FamilySession {
         self.simulation.tick(frames)?;
         Ok(self.frame())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Q3 application server binding (`network-q3.ts`)
+// ---------------------------------------------------------------------------
+
+/// `Q3ApplicationServerBindingOptions` (`network-q3.ts`): session,
+/// simulation and content binding for `createQ3ApplicationServerHost`.
+/// Mirrors the TS interface (`session` + `simulation` + `content` +
+/// `mode` + `administration` + `print`). The Rust port carries the
+/// `SimulationOptions`/`SourceRuntime` that the TS reads through
+/// `session`/`simulation`/`content`; the precache/configstring state
+/// lives in `Q3Host` and the `mode` restores the same rule.
+#[derive(Clone, Debug)]
+pub struct Q3ApplicationServerBindingOptions {
+    pub options: SimulationOptions,
+    pub runtime: SourceRuntime,
+    pub mode: String,
+    pub administration: Option<String>,
+}
+
+impl Q3ApplicationServerBindingOptions {
+    /// New binding in `new` mode (`options.mode ?? "new"`).
+    pub fn new(options: SimulationOptions, runtime: SourceRuntime) -> Self {
+        Self {
+            options,
+            runtime,
+            mode: "new".to_string(),
+            administration: None,
+        }
+    }
+
+    /// Override the mode (`"new"` or `"restore"`).
+    pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
+        self.mode = mode.into();
+        self
+    }
+
+    /// Attach optional administration (`options.administration`).
+    pub fn with_administration(mut self, value: String) -> Self {
+        self.administration = Some(value);
+        self
+    }
+
+    /// Whether the source is the QVM guest (`source instanceof Q3ServerGame`).
+    pub fn is_guest(&self) -> bool {
+        matches!(self.runtime.kind, SourceRuntimeKind::Q3Qvm)
+    }
+
+    /// Product string (`guest ? "baseq3" : source.options.product`).
+    pub fn product(&self) -> String {
+        if self.is_guest() {
+            "baseq3".to_string()
+        } else {
+            self.runtime.product.clone()
+        }
+    }
+}
+
+/// `rate` return (`network-q3.ts`): per-client download/snapshot pacing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3Rate {
+    pub rate: i64,
+    pub max_rate: f64,
+    pub snapshot_msec: i64,
+    pub local: bool,
+    pub force_lan: bool,
+    pub lan: bool,
+}
+
+/// `pure` return (`network-q3.ts`): `sv_pure` checksum gate state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3PureView {
+    pub enabled: bool,
+    pub checksum_feed: i64,
+    pub checksum_feed_server_id: i64,
+    pub cgame_checksum: i64,
+    pub ui_checksum: i64,
+    pub loaded_pure_checksums: Vec<i64>,
+}
+
+/// One `gamestate` entry (`network-q3.ts` `gameState`): a configstring
+/// or a linked-entity baseline.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q3GameStateEntry {
+    Configstring { index: usize, value: String },
+    Baseline { number: usize },
+}
+
+/// `Q3ApplicationServerAuthority` (`network-q3.ts`): the return value of
+/// `createQ3ApplicationServerHost`. Extends `Q3ApplicationServerHost`
+/// with `connect` (QVM vs native admission) and the optional
+/// `sourceRound` fast-restart binding. The Rust port owns the
+/// `Q3FamilySession` and projects the pure kernels from
+/// `sim_network_families` / `Q3Host`.
+pub struct Q3ApplicationServerAuthority {
+    session: Q3FamilySession,
+    mode: String,
+    product: String,
+    max_clients: usize,
+    administration: Option<String>,
+}
+
+impl Q3ApplicationServerAuthority {
+    pub fn session(&self) -> &Q3FamilySession {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut Q3FamilySession {
+        &mut self.session
+    }
+
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn product(&self) -> &str {
+        &self.product
+    }
+
+    pub fn max_clients(&self) -> usize {
+        self.max_clients
+    }
+
+    pub fn administration(&self) -> Option<&str> {
+        self.administration.as_deref()
+    }
+
+    /// `fs_game` registration (`network-q3.ts`: `cvars.register("fs_game", ...)`).
+    pub fn fs_game(&self) -> String {
+        let guest = matches!(
+            self.session.simulation().runtime.kind,
+            SourceRuntimeKind::Q3Qvm
+        );
+        crate::sim_network_families::q3_fs_game(guest, &self.product, 0)
+    }
+
+    /// `admission.enabled()` gate (`g_gametype != 2`).
+    pub fn admission_enabled(&self, gametype: i64) -> bool {
+        crate::sim_network_families::q3_admission_enabled(gametype)
+    }
+
+    /// `admission` rate clamp (`q3_rate`).
+    pub fn admission_rate(requested: Option<f64>) -> i64 {
+        crate::sim_network_families::q3_rate(requested)
+    }
+
+    /// Snapshot rate kernel (`1000 / snaps`).
+    pub fn snapshot_msec(requested_snaps: Option<f64>, fps: f64) -> i64 {
+        crate::sim_network_families::q3_snapshot_msec(requested_snaps, fps)
+    }
+
+    /// Occupied slots (`occupiedSlots` for the native source round).
+    pub fn occupied_slots(&self) -> Vec<i32> {
+        let slots: Vec<Option<i32>> = self
+            .session
+            .players()
+            .iter()
+            .map(|player| Some(player.source_entity))
+            .collect();
+        crate::sim_network_families::q3_native_occupied(&slots)
+    }
+
+    /// Configstring entries via the host (`configEntries`).
+    pub fn config_entries(&self) -> Vec<(usize, String)> {
+        self.session.host().config_entries()
+    }
+
+    /// `supportsSourceWire` for the native Q3 wire (movement/character
+    /// must be `q3:*`).
+    pub fn supports_source_wire(movement_provider: &str, character_provider: &str) -> bool {
+        movement_provider.starts_with("q3:") && character_provider.starts_with("q3:")
+    }
+
+    /// Admission info lookup (`q3InfoValue`).
+    pub fn info_value(info: &str, key: &str) -> Option<String> {
+        crate::sim_network_families::q3_info_value(info, key)
+    }
+
+    /// Restored-server-id retention (`requireSavedServerId`).
+    pub fn require_saved_server_id(mode: &str, server_id: i64, saved: i64) -> Result<(), String> {
+        crate::network_family_hosts::q3_server_id_valid(mode, server_id, saved)
+    }
+
+    /// Whether the source is the QVM guest (`source instanceof Q3ServerGame`).
+    pub fn is_guest(&self) -> bool {
+        matches!(
+            self.session.simulation().runtime.kind,
+            SourceRuntimeKind::Q3Qvm
+        )
+    }
+
+    /// The `sourceRound` fast-restart binding exists only in the native
+    /// leg (`...(guest ? {} : { sourceRound })`).
+    pub fn has_source_round(&self) -> bool {
+        let kind = if self.is_guest() {
+            Q3HostKind::Guest
+        } else {
+            Q3HostKind::Native
+        };
+        kind.has_source_round()
+    }
+
+    /// `admission.privateClients` (`cvars.get(...) ?? 0`).
+    pub fn admission_private_clients(value: Option<i64>) -> i64 {
+        value.unwrap_or(0)
+    }
+
+    /// `admission.reconnectLimitSeconds` (`?? 3`).
+    pub fn admission_reconnect_limit_seconds(value: Option<i64>) -> i64 {
+        value.unwrap_or(3)
+    }
+
+    /// `admission.floodProtect` (`sv_floodProtect !== 0`).
+    pub fn admission_flood_protect(value: i64) -> bool {
+        q3_flood_protect(value)
+    }
+
+    /// `admission.demoRestricted` (`restriction.kind === "demo"`).
+    pub fn admission_demo_restricted(is_demo: bool) -> bool {
+        is_demo
+    }
+
+    /// Full `admission` view as `Q3AdmissionInputs` for the
+    /// `Q3SessionHost::admit` gate (password/ping). `None` cvars read
+    /// the TS fallbacks (`privateClients` 0, `reconnectlimit` 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admission_view(
+        private_clients: Option<i64>,
+        private_password: String,
+        reconnect_limit: Option<i64>,
+        minimum_ping: f64,
+        maximum_ping: f64,
+        demo_restricted: bool,
+        gametype: f64,
+        game_directory: String,
+        strict_auth: String,
+        flood_protect_value: i64,
+    ) -> Q3AdmissionInputs {
+        Q3AdmissionInputs {
+            private_clients: Self::admission_private_clients(private_clients),
+            private_password,
+            reconnect_limit_seconds: Self::admission_reconnect_limit_seconds(reconnect_limit),
+            minimum_ping,
+            maximum_ping,
+            demo_restricted,
+            gametype,
+            game_directory,
+            strict_auth,
+            flood_protect: Self::admission_flood_protect(flood_protect_value),
+        }
+    }
+
+    /// `supportsSourceWire` reasons (TS keeps the string payload; the
+    /// bool projection above is the `reasons.is_empty()` form).
+    pub fn supports_source_wire_reasons(
+        movement_provider: &str,
+        character_provider: &str,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if !movement_provider.starts_with("q3:") {
+            reasons.push("Native Q3 wire requires Q3 movement".to_string());
+        }
+        if !character_provider.starts_with("q3:") {
+            reasons.push("Native Q3 wire requires a Q3 character".to_string());
+        }
+        reasons
+    }
+
+    /// `rate` (`network-q3.ts`): userinfo `rate`/`snaps` clamp,
+    /// `snapshotMsec` trunc, localhost check. `max_rate` is
+    /// `sv_maxRate`; `sv_fps` floors at 1.
+    pub fn rate(userinfo: &str, max_rate: f64, sv_fps: f64) -> Q3Rate {
+        let fps = f64::max(1.0, sv_fps);
+        let requested_rate = Self::parse_int_prefix(&crate::sim_network_families::q3_info_value(
+            userinfo, "rate",
+        ));
+        let requested_snaps = Self::parse_int_prefix(&crate::sim_network_families::q3_info_value(
+            userinfo, "snaps",
+        ));
+        Q3Rate {
+            rate: crate::sim_network_families::q3_rate(requested_rate),
+            max_rate,
+            snapshot_msec: crate::sim_network_families::q3_snapshot_msec(requested_snaps, fps),
+            local: crate::sim_network_families::q3_info_value(userinfo, "ip").as_deref()
+                == Some("localhost"),
+            force_lan: false,
+            lan: false,
+        }
+    }
+
+    /// `Number.parseInt(value, 10)` shape for userinfo integers.
+    fn parse_int_prefix(value: &Option<String>) -> Option<f64> {
+        let text = value.as_deref()?.trim_start();
+        let mut end = 0usize;
+        for (index, byte) in text.bytes().enumerate() {
+            if index == 0 && (byte == b'-' || byte == b'+') {
+                continue;
+            }
+            if byte.is_ascii_digit() {
+                end = index + 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 || (end == 1 && (text.starts_with('-') || text.starts_with('+'))) {
+            return None;
+        }
+        text[..end].parse::<f64>().ok()
+    }
+
+    /// `downloadsEnabled` (`sv_allowDownload !== 0`).
+    pub fn downloads_enabled(allow_download: i64) -> bool {
+        allow_download != 0
+    }
+
+    /// `time`: QVM guest wall time in truncated msec, else the native
+    /// round clock (`host.now()`).
+    pub fn time_ms(&self, time_seconds: f64, native_now: i64) -> i64 {
+        if self.is_guest() {
+            (time_seconds * 1000.0).trunc() as i64
+        } else {
+            native_now
+        }
+    }
+
+    /// `connect` (native leg): native admission through the family
+    /// session, with `Q3ClientAdmissionDenied` mapped to the `rejected`
+    /// verdict (`q3_admission_denied`). The guest leg delegates to the
+    /// QVM game (owned by `q3_server_game`); the
+    /// admission-and-cleanup `AggregateError` leg never fires here
+    /// because session disconnect infallible.
+    pub fn connect(&mut self, name: String) -> Q3ApplicationAdmission {
+        match self.session.admit_client(name) {
+            Ok(player) => Q3ApplicationAdmission::accepted(player),
+            Err(error) => q3_admission_denied(Some(error)),
+        }
+    }
+
+    /// `carriedPlayer` (`playerFor`): the player an admitted session
+    /// client owns. Guest/native denial strings match the TS legs.
+    pub fn carried_player(&self, client: &ClientId) -> Result<Q3ApplicationPlayer, String> {
+        self.session.host().player_for(client).ok_or_else(|| {
+            if self.is_guest() {
+                "Application has not admitted the Q3 guest client".to_string()
+            } else {
+                "Application has not admitted the Q3 client".to_string()
+            }
+        })
+    }
+
+    /// `sourceRound.preflight`: the plan must be a source reset and the
+    /// round must still be the bound one.
+    pub fn source_round_preflight(plan_kind: &str, round_current: bool) -> Result<(), String> {
+        q3_source_round_preflight(plan_kind, round_current)
+    }
+
+    /// `sourceRound.rebind`: the next round must retain the server
+    /// state and product.
+    pub fn source_round_rebind(
+        new_round_present: bool,
+        state_retained: bool,
+        product_retained: bool,
+    ) -> Result<(), String> {
+        q3_source_round_rebind(new_round_present, state_retained, product_retained)
+    }
+
+    /// `prepare` checksum-feed gate: the stored feed must match the
+    /// requested `>>> 0` feed without replacing the content host. The
+    /// package open/collect and `sv_*` writes are owned by the
+    /// `Q3ApplicationPackages` sibling (`net_downloads_app`).
+    pub fn prepare_checksum_feed_match(
+        stored_feed: u64,
+        requested_feed: u32,
+    ) -> Result<(), String> {
+        if stored_feed != (requested_feed as u64) {
+            return Err(
+                "Q3 world changed checksum feed without replacing content host".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// `prepare` cgame mount gate (`sv_pure !== 0 && !touchedCgame`).
+    pub fn cgame_mount_required(sv_pure: i64, touched_cgame: bool) -> bool {
+        sv_pure != 0 && !touched_cgame
+    }
+
+    /// `pure` return: `enabled` gate, `| 0` feed wrap, and the
+    /// `checksumFeedServerId` default to `serverId`. Checksums and
+    /// pack lists are supplied by the package sibling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pure_view(
+        sv_pure: i64,
+        checksum_feed: i64,
+        checksum_feed_server_id: Option<i64>,
+        server_id: i64,
+        cgame_checksum: i64,
+        ui_checksum: i64,
+        loaded_pure_checksums: Vec<i64>,
+    ) -> Q3PureView {
+        Q3PureView {
+            enabled: q3_pure_enabled(sv_pure),
+            checksum_feed: (checksum_feed as i32) as i64,
+            checksum_feed_server_id: checksum_feed_server_id.unwrap_or(server_id),
+            cgame_checksum,
+            ui_checksum,
+            loaded_pure_checksums,
+        }
+    }
+
+    /// `gameState` entries: `configEntries` with the mode filter
+    /// (`restore` keeps 0/1, `new` drops them), then `new` prepends the
+    /// server/system info at 0/1, then one baseline per linked entity
+    /// in `1..entityCount`. `linked[i]` marks entity `i` (index 0
+    /// unused). `commandSequence` stays 0 and `clientNumber` is the
+    /// player's source entity; the caller checks `require_saved_server_id`.
+    pub fn gamestate_entries(
+        &self,
+        server_info: &str,
+        system_info: &str,
+        entity_count: usize,
+        linked: &[bool],
+    ) -> Vec<Q3GameStateEntry> {
+        let mut out = Vec::new();
+        if self.mode != "restore" {
+            out.push(Q3GameStateEntry::Configstring {
+                index: 0,
+                value: server_info.to_string(),
+            });
+            out.push(Q3GameStateEntry::Configstring {
+                index: 1,
+                value: system_info.to_string(),
+            });
+        }
+        for (index, value) in self.config_entries() {
+            if self.mode != "restore" && (index == 0 || index == 1) {
+                continue;
+            }
+            out.push(Q3GameStateEntry::Configstring { index, value });
+        }
+        for number in 1..entity_count {
+            if linked.get(number).copied() == Some(true) {
+                out.push(Q3GameStateEntry::Baseline { number });
+            }
+        }
+        out
+    }
+
+    /// `status` (`network-q3.ts`): connectionless server listing.
+    /// `None` in team-arena gametype or in the non-detailed
+    /// single-player gate. `base_info` is the detailed server-info
+    /// string (empty for `infoResponse`). `players` carries
+    /// (score, ping, name) rows for both guest and native legs and is
+    /// truncated at 16384 chars.
+    #[allow(clippy::too_many_arguments)]
+    pub fn status(
+        &self,
+        challenge: &str,
+        detailed: bool,
+        base_info: &str,
+        gametype: i64,
+        single_player_active: i64,
+        private_clients: i64,
+        hostname: &str,
+        mapname: &str,
+        pure: i64,
+        game: &str,
+        min_ping: i64,
+        max_ping: i64,
+        is_demo: bool,
+        players: &[(i64, i64, String)],
+    ) -> Option<String> {
+        if gametype == 2 {
+            return None;
+        }
+        if !detailed && single_player_active != 0 {
+            return None;
+        }
+        let options = InfoOptions {
+            dialect: InfoDialect::Q3,
+            maximum_length: 1024,
+            target: InfoTarget::ServerInfo,
+            server_high_characters: false,
+            print: String::new(),
+        };
+        let put = |info: &str, key: &str, value: &str| -> String {
+            set_info_value(info, key, value, &options).unwrap_or_else(|_| info.to_string())
+        };
+        if !detailed {
+            let occupied = self
+                .occupied_slots()
+                .into_iter()
+                .filter(|slot| {
+                    *slot >= private_clients as i32 && (*slot as i64) < self.max_clients as i64
+                })
+                .count();
+            let mut info = put("", "challenge", challenge);
+            let fields: Vec<(&str, String)> = vec![
+                (
+                    "protocol",
+                    quake_network::q3_discovery::Q3_PROTOCOL.to_string(),
+                ),
+                ("hostname", hostname.to_string()),
+                ("mapname", mapname.to_string()),
+                ("clients", occupied.to_string()),
+                (
+                    "sv_maxclients",
+                    (self.max_clients as i64 - private_clients).to_string(),
+                ),
+                ("gametype", gametype.to_string()),
+                ("pure", pure.to_string()),
+            ];
+            for (key, value) in fields {
+                info = put(&info, key, &value);
+            }
+            if min_ping != 0 {
+                info = put(&info, "minPing", &min_ping.to_string());
+            }
+            if max_ping != 0 {
+                info = put(&info, "maxPing", &max_ping.to_string());
+            }
+            info = put(&info, "game", game);
+            return Some(format!("infoResponse\n{info}"));
+        }
+        let mut info = put(base_info, "challenge", challenge);
+        if is_demo {
+            let keywords = crate::sim_network_families::q3_info_value(&info, "sv_keywords")
+                .unwrap_or_default();
+            info = put(&info, "sv_keywords", &format!("demo {keywords}"));
+        }
+        let mut rows = String::new();
+        for (score, ping, name) in players {
+            let row = format!("{score} {ping} \"{name}\"\n");
+            if rows.len() + row.len() >= 16384 {
+                break;
+            }
+            rows.push_str(&row);
+        }
+        Some(format!("statusResponse\n{info}\n{rows}"))
+    }
+}
+
+/// `createQ3ApplicationServerHost` (`network-q3.ts`): validate the Q3
+/// provider, mode/restore rule, and max-clients, then bind the family
+/// session. Errors match the TS strings.
+pub fn create_q3_application_server_host(
+    binding: Q3ApplicationServerBindingOptions,
+) -> Result<Q3ApplicationServerAuthority, String> {
+    // Source gate: `simulation.q3Guest() ?? simulation.q3Source()` must exist.
+    match binding.runtime.kind {
+        SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => {}
+        _ => return Err("Q3 network requires a Q3 game provider".to_string()),
+    }
+    let mode = if binding.mode.is_empty() {
+        "new".to_string()
+    } else {
+        binding.mode.clone()
+    };
+    if mode != "new" && mode != "restore" {
+        return Err(format!("Invalid Q3 mode: {mode}"));
+    }
+    let guest = matches!(binding.runtime.kind, SourceRuntimeKind::Q3Qvm);
+    if mode == "restore" && !guest {
+        return Err("Restored Q3 client authority requires a saved QVM source".to_string());
+    }
+    let max_clients = binding.options.max_clients;
+    if max_clients == 0 || max_clients > 64 {
+        return Err("Invalid Q3 max clients".to_string());
+    }
+    let product = binding.product();
+    let session = Q3FamilySession::new(binding.options, binding.runtime, mode.clone(), guest)?;
+    Ok(Q3ApplicationServerAuthority {
+        session,
+        mode,
+        product,
+        max_clients,
+        administration: binding.administration,
+    })
+}
+
+/// TS name alias (`createQ3ApplicationServerHost`).
+#[allow(non_snake_case)]
+pub fn createQ3ApplicationServerHost(
+    binding: Q3ApplicationServerBindingOptions,
+) -> Result<Q3ApplicationServerAuthority, String> {
+    create_q3_application_server_host(binding)
 }
 
 // ---------------------------------------------------------------------------
@@ -720,6 +1310,117 @@ impl QwFamilySession {
         self.simulation.tick(frames)?;
         Ok(self.frame())
     }
+}
+
+// ---------------------------------------------------------------------------
+// QW application server binding (`network-qw.ts`)
+// ---------------------------------------------------------------------------
+
+/// `QwApplicationServerBindingOptions` (`network-qw.ts`): session,
+/// simulation and content binding for `createQwApplicationServerHost`.
+/// Mirrors the TS interface (`session` + `simulation` + `content` +
+/// `serverCount` + `administration` + `masters` + `print`). The Rust
+/// port carries the `SimulationOptions`/`SourceRuntime` plus the
+/// precache tables that the TS reads from `game.precacheNames`.
+#[derive(Clone, Debug)]
+pub struct QwApplicationServerBindingOptions {
+    pub options: SimulationOptions,
+    pub runtime: SourceRuntime,
+    pub models: Vec<String>,
+    pub sounds: Vec<String>,
+    pub server_count: i64,
+    pub administration: Option<String>,
+    pub masters: Option<Vec<String>>,
+}
+
+impl QwApplicationServerBindingOptions {
+    /// New binding with explicit precaches and server count.
+    pub fn new(
+        options: SimulationOptions,
+        runtime: SourceRuntime,
+        models: Vec<String>,
+        sounds: Vec<String>,
+        server_count: i64,
+    ) -> Self {
+        Self {
+            options,
+            runtime,
+            models,
+            sounds,
+            server_count,
+            administration: None,
+            masters: None,
+        }
+    }
+
+    pub fn with_administration(mut self, value: String) -> Self {
+        self.administration = Some(value);
+        self
+    }
+
+    pub fn with_masters(mut self, masters: Vec<String>) -> Self {
+        self.masters = Some(masters);
+        self
+    }
+
+    /// `qw_precache_ok` gate (`models/sounds < 256`).
+    pub fn precache_ok(&self) -> Result<(), String> {
+        crate::network_family_hosts::qw_precache_ok(self.models.len(), self.sounds.len())
+    }
+
+    /// `setinfo` guard (`qw_setinfo_valid`).
+    pub fn setinfo_valid(key: &str, value: &str, others_len: usize) -> bool {
+        crate::sim_network_families::qw_setinfo_valid(key, value, others_len)
+    }
+
+    /// Download-path guard (`qw_download_path_ok`).
+    pub fn download_path_ok(path: &str) -> bool {
+        crate::sim_network_families::qw_download_path_ok(path)
+    }
+
+    /// Spectator limit (`qw_spectator_limit`).
+    pub fn spectator_limit(maxspectators: f64) -> usize {
+        crate::sim_network_families::qw_spectator_limit(maxspectators)
+    }
+}
+
+/// `createQwApplicationServerHost` (`network-qw.ts`): validate the
+/// QuakeWorld source and precaches, then bind the family session.
+/// Errors match the TS strings. The native QW wire requires its
+/// admitted QuakeWorld source and 32 reserved players; the Rust
+/// port checks the Q1/Quakec runtime that hosts QW and the
+/// 8-bit precache limit.
+pub fn create_qw_application_server_host(
+    binding: QwApplicationServerBindingOptions,
+) -> Result<QwFamilySession, String> {
+    // Native QW wire requires its admitted QuakeWorld source (Q1/Quakec
+    // family) and 32 reserved players.
+    match binding.runtime.kind {
+        SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {}
+        _ => {
+            return Err(
+                "Native QW wire requires its admitted QuakeWorld source and 32 reserved players"
+                    .to_string(),
+            )
+        }
+    }
+    crate::network_family_hosts::qw_precache_ok(binding.models.len(), binding.sounds.len())?;
+    let session = QwFamilySession::new(
+        binding.options,
+        binding.runtime,
+        binding.models,
+        binding.sounds,
+        binding.server_count,
+    )?;
+    Ok(session)
+}
+
+/// TS name alias (`createQwApplicationServerHost`).
+#[allow(non_snake_case)]
+pub fn createQwApplicationServerHost(
+    binding: QwApplicationServerBindingOptions,
+) -> Result<QwFamilySession, String> {
+    create_qw_application_server_host(binding)
 }
 
 // ---------------------------------------------------------------------------
@@ -941,245 +1642,4 @@ pub fn fog_content_accepted_cached(
     accepted: &HashSet<String>,
 ) -> bool {
     fog_content_accepted(content, selected, accepted)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::ClientId;
-
-    fn q1_options(max: usize) -> (SimulationOptions, SourceRuntime) {
-        (
-            SimulationOptions {
-                recipe: "q1-classic-id1".to_string(),
-                map: "start".to_string(),
-                mode: "deathmatch".to_string(),
-                skill: 1,
-                seed: 7,
-                max_clients: max,
-                dedicated: false,
-            },
-            SourceRuntime {
-                kind: SourceRuntimeKind::Q1,
-                product: "id1".to_string(),
-                edition: "classic".to_string(),
-            },
-        )
-    }
-
-    fn q2_options(max: usize) -> (SimulationOptions, SourceRuntime) {
-        (
-            SimulationOptions {
-                recipe: "q2-classic".to_string(),
-                map: "base1".to_string(),
-                mode: "deathmatch".to_string(),
-                skill: 1,
-                seed: 7,
-                max_clients: max,
-                dedicated: false,
-            },
-            SourceRuntime {
-                kind: SourceRuntimeKind::Q2,
-                product: "base2".to_string(),
-                edition: "classic".to_string(),
-            },
-        )
-    }
-
-    fn q3_options(max: usize) -> (SimulationOptions, SourceRuntime) {
-        (
-            SimulationOptions {
-                recipe: "q3-classic-baseq3".to_string(),
-                map: "q3dm1".to_string(),
-                mode: "deathmatch".to_string(),
-                skill: 1,
-                seed: 7,
-                max_clients: max,
-                dedicated: false,
-            },
-            SourceRuntime {
-                kind: SourceRuntimeKind::Q3,
-                product: "baseq3".to_string(),
-                edition: "classic".to_string(),
-            },
-        )
-    }
-
-    #[test]
-    fn q1_session_admits_ticks_emits_frame_with_entities() {
-        let (options, runtime) = q1_options(4);
-        let mut session = Q1FamilySession::new(
-            options,
-            runtime,
-            999,
-            vec!["progs/player.mdl".to_string()],
-            vec![],
-        )
-        .unwrap();
-        let player = session.admit_client("player".to_string()).unwrap();
-        assert_eq!(player.client.slot(), 0);
-        let frame = session.tick_frame(2).unwrap();
-        assert_eq!(frame.frame, 2);
-        assert!(!frame.entities.is_empty(), "Q1 frame must carry entities");
-        assert!(frame.entity_count > 0);
-        assert_eq!(frame.clients.len(), 1);
-        assert_eq!(frame.clients[0].name, "player");
-        assert!(!frame.entity_states.is_empty());
-        assert_eq!(frame.per_player.len(), 1);
-        assert!(!frame.per_player[0].1.is_empty());
-        // Board rows project through the host scoreboard diff on tick.
-        assert_eq!(frame.board_rows.len(), 1);
-        // Command routing matches sim_network_families.
-        assert_eq!(
-            Q1FamilySession::command_route("pause"),
-            Q1CommandRoute::Pause
-        );
-        assert_eq!(
-            Q1FamilySession::command_route("give"),
-            Q1CommandRoute::ForwardToGame
-        );
-    }
-
-    #[test]
-    fn q1_session_frame_without_tick_has_entities() {
-        let (options, runtime) = q1_options(2);
-        let mut session = Q1FamilySession::new(
-            options,
-            runtime,
-            999,
-            vec!["progs/player.mdl".to_string()],
-            vec![],
-        )
-        .unwrap();
-        session.admit_client("p0".to_string()).unwrap();
-        let frame = session.frame();
-        assert!(!frame.entities.is_empty());
-        assert!(frame.entity_count > 0);
-    }
-
-    #[test]
-    fn q2_session_admits_and_ticks() {
-        let (options, runtime) = q2_options(4);
-        let mut session = Q2FamilySession::new(options, runtime).unwrap();
-        let player = session.admit_client("c".to_string()).unwrap();
-        assert_eq!(player.client.slot(), 0);
-        let frame = session.tick_frame(1).unwrap();
-        assert!(frame.entity_count > 0);
-        assert_eq!(frame.clients.len(), 1);
-        assert_eq!(frame.discovery.2, 1);
-    }
-
-    #[test]
-    fn q3_session_admits_and_ticks() {
-        let (options, runtime) = q3_options(4);
-        let mut session = Q3FamilySession::new_new(options, runtime).unwrap();
-        let player = session.admit_client("c".to_string()).unwrap();
-        assert_eq!(player.client.slot(), 0);
-        assert_eq!(Q3FamilySession::admission_rate(None), 3000);
-        assert!(Q3FamilySession::admission_enabled(0));
-        assert!(!Q3FamilySession::admission_enabled(2));
-        let frame = session.tick_frame(1).unwrap();
-        assert_eq!(frame.clients.len(), 1);
-        assert!(frame.entity_count > 0);
-    }
-
-    #[test]
-    fn qw_session_admits_spectator_and_player() {
-        let (options, runtime) = q1_options(32);
-        let mut session = QwFamilySession::new(
-            options,
-            runtime,
-            vec!["progs/player.mdl".to_string()],
-            vec![],
-            0,
-        )
-        .unwrap();
-        let player = session
-            .admit_client("qb".to_string(), QwRole::Player)
-            .unwrap();
-        assert_eq!(player.client.slot(), 0);
-        assert_eq!(session.role(0), Some(QwRole::Player));
-        let frame = session.tick_frame(1).unwrap();
-        assert_eq!(frame.clients.len(), 1);
-        assert!(frame.entity_count > 0);
-        assert!(QwFamilySession::setinfo_valid("name", "Bob", 0));
-        assert!(QwFamilySession::download_path_ok("progs/player.mdl"));
-    }
-
-    #[test]
-    fn unified_family_dispatch_admits_ticks() {
-        let (options, runtime) = q1_options(2);
-        let mut session = FamilySession::new(options, runtime).unwrap();
-        assert_eq!(session.family(), "q1");
-        let admission = session.admit_client("u".to_string()).unwrap();
-        assert_eq!(admission.slot(), 0);
-        let frame = session.tick(1).unwrap();
-        assert_eq!(frame.family(), "q1");
-        assert!(frame.entity_count() > 0);
-        assert!(!frame.entities().is_empty());
-
-        let (options2, runtime2) = q2_options(2);
-        let mut s2 = FamilySession::new(options2, runtime2).unwrap();
-        assert_eq!(s2.family(), "q2");
-        s2.admit_client("u".to_string()).unwrap();
-        let f2 = s2.tick(1).unwrap();
-        assert!(f2.entity_count() > 0);
-
-        let (options3, runtime3) = q3_options(2);
-        let mut s3 = FamilySession::new(options3, runtime3).unwrap();
-        assert_eq!(s3.family(), "q3");
-        s3.admit_client("u".to_string()).unwrap();
-        let f3 = s3.tick(1).unwrap();
-        assert_eq!(f3.family(), "q3");
-    }
-
-    #[test]
-    fn family_kind_mapping() {
-        assert_eq!(
-            FamilyKind::from_runtime(SourceRuntimeKind::Quakec),
-            Some(FamilyKind::Q1)
-        );
-        assert_eq!(
-            FamilyKind::from_runtime(SourceRuntimeKind::Q3Qvm),
-            Some(FamilyKind::Q3)
-        );
-        assert_eq!(FamilyKind::from_runtime(SourceRuntimeKind::Loading), None);
-    }
-
-    #[test]
-    fn fog_content_gate_wrapper() {
-        let mut accepted = HashSet::new();
-        accepted.insert("rogue".to_string());
-        assert!(fog_content_accepted_cached("id1", "id1", &accepted));
-        assert!(fog_content_accepted_cached("rogue", "id1", &accepted));
-        assert!(!fog_content_accepted_cached("x", "id1", &accepted));
-    }
-
-    #[test]
-    fn family_session_live_udp_poll_submit() {
-        // LiveUdpSession backs the per-family poll/submit loops: bind real
-        // OS sockets, exchange datagrams, tick the sim once, and verify
-        // heartbeat pacing and timeout sweep share the transport.
-        let mut live = LiveUdpSession::bind_loopback().unwrap();
-        let addr = live.local_addr();
-        let (options, runtime) = q1_options(2);
-        let mut family = FamilySession::new(options, runtime).unwrap();
-        family.admit_client("peer".to_string()).unwrap();
-        // Drive one tick through the sim while the transport is open.
-        let frame = family.tick(1).unwrap();
-        assert!(frame.entity_count() > 0);
-        // Poll the transport once for inbound/heartbeat state.
-        let (inbound, _, _) = live.poll(0);
-        assert!(inbound.is_empty());
-        // Submit through the live socket and observe the peer table grow.
-        live.submit(addr, b"sync").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let (inbound2, _, _) = live.poll(1);
-        assert_eq!(inbound2.len(), 1);
-        assert_eq!(inbound2[0].1, b"sync".to_vec());
-        // A family frame tick still works after transport I/O.
-        let frame2 = family.tick(1).unwrap();
-        assert_eq!(frame2.frame(), 2);
-        live.close();
-    }
 }

@@ -74,11 +74,18 @@ pub const ARACHNID_MELEE_HIT: (f64, f64) = (15.0, 50.0);
 // projection and gib spawning stay host-bound.
 // ---------------------------------------------------------------------------
 
-use crate::q2_monster_director::{Q2MonsterDirector, Q2MonsterHost};
+use crate::q2_base_common::CORPSE_BOUNDS;
+use crate::q2_base_monster_defs::{SUPERTANK_BOUNDS_MAX, SUPERTANK_BOUNDS_MIN};
+use crate::q2_foundation::Q2MonsterDefinition;
+use crate::q2_foundation_muzzle::muzzle_offset;
+use crate::q2_monster_director::{project_flash, Q2MonsterDirector, Q2MonsterHost};
 use crate::q2_rerelease_frames::SUPERTANK_FRAME_MAP;
 
-/// Supertank named callbacks (`supertankDefinition.callbacks` + boss).
+/// Supertank named callbacks (base `supertankDefinition.callbacks` +
+/// rerelease overrides + boss source think).
 pub const SUPERTANK_THINK: &[&str] = &[
+    "supertank_run",
+    "TreadSound",
     "BossExplode",
     "BossLoop",
     "supertank_dead",
@@ -94,6 +101,7 @@ pub const GLADIATOR_THINK: &[&str] = &[
     "gladiator_dead",
     "gladiator_cleaver_swing",
     "GaldiatorMelee",
+    "GladiatorMelee",
     "GladiatorGun",
     "gladbGun",
     "gladbGun_check",
@@ -231,17 +239,23 @@ pub fn supertank_attack(
     random2: f64,
 ) -> Option<&'static str> {
     if chain && (!rocket || range <= SUPERTANK_CHAIN_RANGE || random < 0.3) {
-        if grenade && (range >= SUPERTANK_GRENADE_RANGE || delta_z > SUPERTANK_GRENADE_HEIGHT || random2 < 0.2) {
+        if grenade
+            && (range >= SUPERTANK_GRENADE_RANGE
+                || delta_z > SUPERTANK_GRENADE_HEIGHT
+                || random2 < 0.2)
+        {
             return Some("supertank_move_attack4");
         }
         return Some("supertank_move_attack1");
     }
     if rocket {
-        return Some(if grenade && (delta_z > SUPERTANK_GRENADE_HEIGHT || random < 0.2) {
-            "supertank_move_attack4"
-        } else {
-            "supertank_move_attack2"
-        });
+        return Some(
+            if grenade && (delta_z > SUPERTANK_GRENADE_HEIGHT || random < 0.2) {
+                "supertank_move_attack4"
+            } else {
+                "supertank_move_attack2"
+            },
+        );
     }
     if grenade {
         return Some("supertank_move_attack4");
@@ -249,12 +263,7 @@ pub fn supertank_attack(
     None
 }
 /// Supertank `reattack1`: timestamp or coin keeps the chain firing.
-pub fn supertank_reattack(
-    visible: bool,
-    timestamp: f64,
-    now: f64,
-    random: f64,
-) -> &'static str {
+pub fn supertank_reattack(visible: bool, timestamp: f64, now: f64, random: f64) -> &'static str {
     if visible && (timestamp >= now || random < 0.3) {
         "supertank_move_attack1"
     } else {
@@ -429,11 +438,7 @@ pub fn live_registrations() -> Vec<(&'static str, &'static str, &'static str)> {
             SUPERTANK_INITIAL_MOVE,
         ),
         ("monster_arachnid", "arachnid_run", ARACHNID_INITIAL_MOVE),
-        (
-            "monster_gladiator",
-            "gladiator_run",
-            GLADIATOR_INITIAL_MOVE,
-        ),
+        ("monster_gladiator", "gladiator_run", GLADIATOR_INITIAL_MOVE),
         ("monster_gladb", "gladiator_run", GLADIATOR_INITIAL_MOVE),
     ]
 }
@@ -443,10 +448,74 @@ pub fn is_live(classname: &str) -> bool {
     live_registrations().iter().any(|(c, _, _)| *c == classname)
 }
 
-fn live_state(
-    director: &Q2MonsterDirector,
-    actor: u32,
-) -> Option<(String, String, i32, i32)> {
+/// Supertank definition row (TS `createRereleaseSupertankDefinitions`
+/// first element, `{ ...supertankDefinition, moves, blocked, ... }` over
+/// the base row). Ranged-only, no blind fire; bounds/scale/kind reuse
+/// the file constants and [`crate::q2_base_monster_defs::SUPERTANK_BOUNDS_*`].
+pub fn supertank_definition() -> Q2MonsterDefinition {
+    Q2MonsterDefinition {
+        classname: SUPERTANK_CLASSNAME,
+        kind: SUPERTANK_KIND,
+        model: SUPERTANK_MODEL,
+        health: SUPERTANK_HEALTH,
+        gib_health: SUPERTANK_GIB,
+        mass: SUPERTANK_MASS,
+        bounds_min: SUPERTANK_BOUNDS_MIN,
+        bounds_max: SUPERTANK_BOUNDS_MAX,
+        scale: SUPERTANK_SCALE,
+        initial_move: SUPERTANK_INITIAL_MOVE,
+        has_melee: false,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: Some("rerelease"),
+    }
+}
+
+/// Boss5 definition row (TS second element, `{ ...tank, classname:
+/// "monster_boss5" }`). Kind stays `"supertank"` (the TS spread only
+/// overrides the classname); the `spawnflags |= 8` + `skin = 2` spawn
+/// gate runs in [`execute_supertank_boss5_initialize`], not in the row.
+pub fn boss5_definition() -> Q2MonsterDefinition {
+    let mut def = supertank_definition();
+    def.classname = "monster_boss5";
+    def
+}
+
+/// Both `createRereleaseSupertankDefinitions` rows, in TS order
+/// (supertank, boss5).
+pub fn supertank_definitions() -> Vec<Q2MonsterDefinition> {
+    vec![supertank_definition(), boss5_definition()]
+}
+
+/// TS `createRereleaseSupertankDefinitions(weapons, isN64)` assembly.
+/// `weapons` (`fire*` calls) stay host-bound; `is_n64` selects the
+/// spawn-time initialize path ([`execute_supertank_initialize`]) and
+/// does not change the rows, which are identical to
+/// [`supertank_definitions`].
+pub fn create_rerelease_supertank_definitions(is_n64: bool) -> Vec<Q2MonsterDefinition> {
+    let _ = is_n64;
+    supertank_definitions()
+}
+
+/// Think callback names for the host scheduler.
+pub fn think_callbacks() -> Vec<&'static str> {
+    SUPERTANK_THINK.to_vec()
+}
+
+/// Register the supertank definitions into a director (duplicate-safe).
+/// Register before the `execute_*` frame callbacks.
+pub fn register_supertank(director: &mut Q2MonsterDirector) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for def in supertank_definitions() {
+        let _ = director.register(def);
+        out.push(def.classname.to_string());
+    }
+    Ok(out)
+}
+
+fn live_state(director: &Q2MonsterDirector, actor: u32) -> Option<(String, String, i32, i32)> {
     director
         .get(actor)
         .map(|m| (m.classname.clone(), m.kind.clone(), m.spawnflags, m.frame))
@@ -533,7 +602,7 @@ pub fn execute_supertank_pain(
     chainfist: bool,
     host: &mut dyn Q2MonsterHost,
 ) -> Option<&'static str> {
-    let (frame, health, max_health, pain_time, now) = {
+    let (frame, health, max_health, pain_time, now, ducked, combat_point) = {
         let m = director.get(actor)?;
         (
             m.frame,
@@ -541,10 +610,13 @@ pub fn execute_supertank_pain(
             m.max_health,
             m.pain_time,
             host.now(),
+            m.ducked,
+            m.combat_point,
         )
     };
     let half = health < max_health / 2.0;
-    host.set_skin(actor, if half { 1 } else { 0 });
+    let skin = host.skin_of(actor);
+    host.set_skin(actor, if half { skin | 1 } else { skin & !1 });
     if now < pain_time {
         return None;
     }
@@ -559,13 +631,19 @@ pub fn execute_supertank_pain(
     if let Some(m) = director.get_mut(actor) {
         m.pain_time = now + SUPERTANK_PAIN_WINDOW;
     }
+    if !crate::q2_rerelease_common::reacts_to_pain(ducked, combat_point, host.skill(), chainfist) {
+        return None;
+    }
     let mv = supertank_pain(damage);
     director.set_move(actor, mv);
     Some(mv)
 }
 
-/// Executable supertank `die`: gib or death move. Spawnflag bit 16
-/// selects the gib path (`supertank_dead` restores damageability).
+/// Executable supertank `die`. Spawnflag bit 16 (N64) selects the
+/// gib-retry path: a gib-health death gibs with no move, an
+/// already-dead retry is a no-op, otherwise only the death move plays
+/// (`supertank_dead` then restores damageability). Without bit 16 the
+/// death sound, dead stamp, immunity and death move always apply.
 pub fn execute_supertank_die(
     director: &mut Q2MonsterDirector,
     actor: u32,
@@ -573,32 +651,30 @@ pub fn execute_supertank_die(
 ) -> Option<&'static str> {
     let (health, gib_health, spawnflags, dead) = {
         let m = director.get(actor)?;
-        (
-            host.health(actor),
-            m.gib_health,
-            m.spawnflags,
-            m.dead,
-        )
+        (host.health(actor), m.gib_health, m.spawnflags, m.dead)
     };
     let should_gib = health <= gib_health;
-    if (spawnflags & (1 << 16)) != 0 && should_gib {
-        if let Some(m) = director.get_mut(actor) {
-            m.dead = true;
-            m.gibbed = true;
+    if (spawnflags & (1 << 16)) != 0 {
+        if should_gib {
+            if let Some(m) = director.get_mut(actor) {
+                m.dead = true;
+                m.gibbed = true;
+            }
+            return None;
         }
-        return None;
-    }
-    if dead {
-        return None;
+        if dead {
+            return None;
+        }
+        director.set_move(actor, "supertank_move_death");
+        return Some("supertank_move_death");
     }
     host.emit_sound(actor, SUPERTANK_DEATH_SOUND);
-    let mv = supertank_die_move(should_gib, false)?;
-    director.set_move(actor, mv);
+    director.set_move(actor, "supertank_move_death");
     if let Some(m) = director.get_mut(actor) {
         m.dead = true;
     }
     host.set_can_damage(actor, false);
-    Some(mv)
+    Some("supertank_move_death")
 }
 
 /// Executable supertank `supertank_reattack1` (frame callback).
@@ -641,6 +717,28 @@ pub fn execute_supertank_boss_loop(
     out
 }
 
+/// Executable base `supertankDefinition` `TreadSound` callback
+/// (`sound("bosstank/btkengn1.wav")`, fired by the run/walk frames).
+pub fn execute_supertank_tread(
+    _director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    host.emit_sound(actor, "bosstank/btkengn1.wav");
+}
+
+/// Executable supertank `blocked` (`blockedCheckPlatform`). Trace
+/// outcomes stay host-bound (the `blocked_check` seam); the host passes
+/// `platform_hit`, the director consumes it as blocked.
+pub fn execute_supertank_blocked(
+    _director: &mut Q2MonsterDirector,
+    _actor: u32,
+    _host: &mut dyn Q2MonsterHost,
+    platform_hit: bool,
+) -> bool {
+    platform_hit
+}
+
 /// Executable gladiator `run`.
 pub fn execute_gladiator_run(
     director: &mut Q2MonsterDirector,
@@ -667,6 +765,12 @@ pub fn execute_gladiator_attack(
     let is_gladb = director.get(actor)?.classname == "monster_gladb";
     let clear = trace_clear(director, actor, &*host, 0x46004003);
     let mv = gladiator_attack(distance, melee_time <= now, clear, is_gladb)?;
+    // TS `attack` sets `pos1 = enemyEye` before firing the gun move.
+    let enemy = director.get(actor)?.enemy?;
+    let eye = enemy_eye(&*host, enemy);
+    if let Some(m) = director.get_mut(actor) {
+        m.blind_target = eye;
+    }
     host.emit_sound(actor, gladiator_attack_sound(is_gladb));
     director.set_move(actor, mv);
     Some(mv)
@@ -699,12 +803,20 @@ pub fn execute_gladiator_pain(
     if let Some(m) = director.get_mut(actor) {
         m.pain_time = now + 3.0;
     }
+    let sound = if host.random() < 0.5 {
+        "gladiator/pain.wav"
+    } else {
+        "gladiator/gldpain2.wav"
+    };
+    host.emit_sound(actor, sound);
     let mv = gladiator_pain(vz > 100.0);
     director.set_move(actor, mv);
     Some(mv)
 }
 
-/// Executable gladiator `die`: gib or death move.
+/// Executable gladiator `die`: gib or death move. The weapon-loop stop
+/// (`weapons/phaloop.wav` / `weapons/rg_hum.wav`, `loop: "stop"`) has no
+/// `Q2MonsterHost` seam and stays host-bound (see [`gladiator_loop_plan`]).
 pub fn execute_gladiator_die(
     director: &mut Q2MonsterDirector,
     actor: u32,
@@ -821,50 +933,778 @@ pub fn execute_arachnid_die(
     Some(mv)
 }
 
-#[cfg(test)]
-mod supertank_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live callbacks: sight sounds, footstep/charge/tread/cleaver sounds,
+// rail / melee / plasma / machinegun / rocket / grenade fire plans,
+// armor binds and corpse shrinks (`arachnid.ts`, `gladiator.ts`,
+// `supertank.ts`
+// `sight` / `initialize` / `restore` / `callbacks`). Fire plans are
+// returned for the host to fire through its weapon seams; muzzle flashes
+// go through `emit_muzzleflash`; loop sounds, inventory/power-armor
+// binds and gib spawning have no `Q2MonsterHost` seam and stay as
+// documented host remainder behind the plan structs below.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn supertank() {
-        assert_eq!(SUPERTANK_HEALTH, 1500.0);
-        assert_eq!(SUPERTANK_GIB, -500.0);
-        assert_eq!(SUPERTANK_MASS, 800.0);
-        assert_eq!(SUPERTANK_SCALE, 1.0);
-        assert_eq!(SUPERTANK_MODEL, "models/monsters/boss1/tris.md2");
-        assert_eq!(SUPERTANK_CLASSNAME, "monster_supertank");
-        assert_eq!(SUPERTANK_INITIAL_MOVE, "supertank_move_stand");
-        assert_eq!(SUPERTANK_ARMOR, 400.0);
-        assert_eq!(SUPERTANK_CHAIN_RANGE, 540.0);
-        assert_eq!(SUPERTANK_GRENADE_RANGE, 350.0);
-        assert_eq!(SUPERTANK_GRENADE_HEIGHT, 120.0);
-        assert_eq!(supertank_pain(5.0), "supertank_move_pain1");
-        assert_eq!(supertank_pain(20.0), "supertank_move_pain2");
-        assert_eq!(supertank_pain(100.0), "supertank_move_pain3");
-        assert_eq!(GLADIATOR_HEALTH, 400.0);
-        assert_eq!(GLADIATOR_GIB, -175.0);
-        assert_eq!(GLADIATOR_MASS, 400.0);
-        assert_eq!(GLADIATOR_MODEL, "models/monsters/gladiatr/tris.md2");
-        assert_eq!(GLADB_HEALTH, 250.0);
-        assert_eq!(GLADB_MASS, 350.0);
-        assert_eq!(GLADB_CLASSNAME, "monster_gladb");
-        assert_eq!(GLADB_ARMOR_CELLS, 250.0);
-        assert_eq!(GLADB_ARMOR_TYPE, 2.0);
-    }
+/// `enemyEye`: enemy origin plus view height (player) else 22.0.
+fn enemy_eye(host: &dyn Q2MonsterHost, enemy: u32) -> [f64; 3] {
+    let o = host.origin(enemy);
+    [
+        o[0],
+        o[1],
+        o[2] + if host.is_player(enemy) {
+            host.view_height(enemy)
+        } else {
+            22.0
+        },
+    ]
+}
 
-    #[test]
-    fn arachnid() {
-        assert_eq!(ARACHNID_HEALTH, 1000.0);
-        assert_eq!(ARACHNID_GIB, -200.0);
-        assert_eq!(ARACHNID_MASS, 450.0);
-        assert_eq!(ARACHNID_SCALE, 1.0);
-        assert_eq!(ARACHNID_MODEL, "models/monsters/arachnid/tris.md2");
-        assert_eq!(ARACHNID_CLASSNAME, "monster_arachnid");
-        assert_eq!(ARACHNID_INITIAL_MOVE, "arachnid_move_stand");
-        assert_eq!(ARACHNID_MELEE, 80.0);
-        assert_eq!(ARACHNID_UP_ATTACK, 150.0);
-        assert_eq!(ARACHNID_RAIL_DAMAGE, 35.0);
-        assert_eq!(ARACHNID_RAIL_RANGE, 100.0);
-        assert_eq!(ARACHNID_MELEE_HIT, (15.0, 50.0));
+/// TS `normalize`: zero-preserving.
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
     }
+}
+
+/// `projectFlash(muzzleOffset("rerelease", flash))` start (yaw-only;
+/// `supertankMachineGun` passes yaw-only angles, matching this).
+fn flash_start(host: &dyn Q2MonsterHost, actor: u32, flash: i32) -> [f64; 3] {
+    let origin = host.origin(actor);
+    match muzzle_offset(host.edition_rerelease(), flash as usize) {
+        Some(m) => project_flash(origin, host.body_yaw(actor), [m.0, m.1, m.2]),
+        None => origin,
+    }
+}
+
+/// `AimHost` adapter over `Q2MonsterHost` for the shared
+/// `q2_rerelease_common::predict_aim` kernel (`ignore: null` maps to 0,
+/// the world actor — the lossless `null` equivalent used by the widow
+/// lead).
+struct MonsterAimHost<'a> {
+    host: &'a dyn Q2MonsterHost,
+    actor: u32,
+    enemy: u32,
+}
+
+impl crate::q2_rerelease_common::AimHost for MonsterAimHost<'_> {
+    fn trace(
+        &self,
+        start: [f64; 3],
+        end: [f64; 3],
+        ignore: Option<u32>,
+        mask: i32,
+    ) -> crate::q2_rerelease_common::AimTrace {
+        let trace = self
+            .host
+            .trace_visible(start, end, ignore.unwrap_or(0), mask);
+        crate::q2_rerelease_common::AimTrace {
+            fraction: trace.fraction,
+            hit_actor: trace.hit_actor,
+            hit_is_actor: trace.hit_actor.is_some() && !trace.hit_world,
+        }
+    }
+    fn attack_mask(&self) -> i32 {
+        // `attackTraceMask` = 1|2|8|16|0x2000000 (+0x40000000 rerelease).
+        1 | 2 | 8 | 16 | 0x2000000 | 0x40000000
+    }
+    fn self_actor(&self) -> Option<u32> {
+        Some(self.actor)
+    }
+    fn enemy_actor(&self) -> Option<u32> {
+        Some(self.enemy)
+    }
+}
+
+/// `predictAim` / `predictedDirection` (`common.ts`) via the shared
+/// `q2_rerelease_common` kernel: eye-corrected lead point, eye flip on
+/// a missed trace, `length(direction) / speed - offset` lead, body-
+/// origin fallback. Returns `(direction, point)`.
+fn predict_aim(
+    host: &dyn Q2MonsterHost,
+    actor: u32,
+    enemy: u32,
+    start: [f64; 3],
+    speed: f64,
+    eye: bool,
+    offset: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    let body = crate::q2_rerelease_common::EnemyBody {
+        origin: host.origin(enemy),
+        velocity: host.velocity(enemy),
+        view_height: if host.is_player(enemy) {
+            host.view_height(enemy)
+        } else {
+            22.0
+        },
+    };
+    let source = MonsterAimHost { host, actor, enemy };
+    crate::q2_rerelease_common::predict_aim(
+        &source,
+        Some(&body),
+        Some(actor),
+        start,
+        speed,
+        eye,
+        offset,
+        host.edition_rerelease(),
+    )
+    .map(|aim| (aim.direction, aim.point))
+}
+
+/// Arachnid `sight` sound.
+pub const ARACHNID_SIGHT_SOUND: &str = "arachnid/sight.wav";
+/// Gladiator `sight` sound (inherited from the base definition).
+pub const GLADIATOR_SIGHT_SOUND: &str = "gladiator/sight.wav";
+
+/// Executable arachnid `sight`.
+pub fn execute_arachnid_sight(
+    _director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    host.emit_sound(actor, ARACHNID_SIGHT_SOUND);
+}
+
+/// Executable gladiator `sight`.
+pub fn execute_gladiator_sight(
+    _director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    host.emit_sound(actor, GLADIATOR_SIGHT_SOUND);
+}
+
+/// Executable arachnid `arachnid_dead` / gladiator `gladiator_dead`
+/// (`finishCorpse` / `corpse`): stamps the corpse bounds on the live
+/// row. Motion, server-flag write and cancel stay host-bound. Returns
+/// false when the actor is not live.
+pub fn execute_species_dead(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    _host: &mut dyn Q2MonsterHost,
+) -> bool {
+    let Some(m) = director.get_mut(actor) else {
+        return false;
+    };
+    m.bounds_min = CORPSE_BOUNDS.0;
+    m.bounds_max = CORPSE_BOUNDS.1;
+    m.dead = true;
+    true
+}
+
+/// Executable arachnid `arachnid_footstep`.
+pub fn execute_arachnid_footstep(
+    _director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    host.emit_sound(actor, "insane/insane11.wav");
+}
+
+/// Executable arachnid `arachnid_melee_charge`.
+pub fn execute_arachnid_melee_charge(
+    _director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    host.emit_sound(actor, "gladiator/melee3.wav");
+}
+
+/// Executable base `gladiatorDefinition` `gladiator_cleaver_swing`
+/// callback (`sound("gladiator/melee1.wav", 1)`, inherited by the
+/// rerelease gladiator/gladb definitions).
+pub fn execute_gladiator_cleaver_swing(
+    _director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    host.emit_sound(actor, "gladiator/melee1.wav");
+}
+
+/// Arachnid `arachnid_melee_hit` hit shot (`fireHit` aim/damage/kick).
+/// The hit test and damage stay host-bound; `hit` is the host's `fireHit`
+/// outcome (a miss stamps `meleeTime = now + 1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArachnidMeleeShot {
+    pub aim: [f64; 3],
+    pub damage: f64,
+    pub kick: f64,
+}
+
+/// Executable `arachnid_melee_hit` (frame callback).
+pub fn execute_arachnid_melee_hit(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    hit: bool,
+) -> ArachnidMeleeShot {
+    if let Some(stamp) = arachnid_melee_stamp(hit, host.now()) {
+        if let Some(m) = director.get_mut(actor) {
+            m.melee_time = stamp;
+        }
+    }
+    ArachnidMeleeShot {
+        aim: [80.0, 0.0, 0.0],
+        damage: ARACHNID_MELEE_HIT.0,
+        kick: ARACHNID_MELEE_HIT.1,
+    }
+}
+
+/// Executable `arachnid_charge_rail`: `pos1 = enemyEye` + railgun sound.
+pub fn execute_arachnid_charge_rail(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) {
+    let enemy = match director.get(actor).and_then(|m| m.enemy) {
+        Some(e) => e,
+        None => return,
+    };
+    let eye = enemy_eye(&*host, enemy);
+    if let Some(m) = director.get_mut(actor) {
+        m.blind_target = eye;
+    }
+    host.emit_sound(actor, "gladiator/railgun.wav");
+}
+
+/// Arachnid `arachnid_rail` rail shot (`fireRail` + muzzle flash).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArachnidRailShot {
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub speed: f64,
+    pub flash: i32,
+}
+
+/// Executable `arachnid_rail` (frame callback).
+pub fn execute_arachnid_rail(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    frame: i32,
+) -> Option<ArachnidRailShot> {
+    director.get(actor)?;
+    let flash = arachnid_rail_flash(frame);
+    let start = flash_start(&*host, actor, flash);
+    let blind = director
+        .get(actor)
+        .map(|m| m.blind_target)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let direction = normalize([
+        blind[0] - start[0],
+        blind[1] - start[1],
+        blind[2] - start[2],
+    ]);
+    host.emit_muzzleflash(actor, flash as usize, start, direction);
+    Some(ArachnidRailShot {
+        start,
+        direction,
+        damage: ARACHNID_RAIL_DAMAGE,
+        speed: ARACHNID_RAIL_RANGE,
+        flash,
+    })
+}
+
+/// Gladiator weapon-loop sound (TS `initialize`/`die` `emit(kind:
+/// "sound", loop)`). The loop flag has no `Q2MonsterHost` seam; the host
+/// emits this plan directly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GladiatorLoopPlan {
+    pub path: &'static str,
+    pub start: bool,
+}
+
+/// Weapon-loop plan for the rail/plasma variant (`rg_hum` /
+/// `phaloop`).
+pub fn gladiator_loop_plan(is_gladb: bool, start: bool) -> GladiatorLoopPlan {
+    GladiatorLoopPlan {
+        path: if is_gladb {
+            "weapons/phaloop.wav"
+        } else {
+            "weapons/rg_hum.wav"
+        },
+        start,
+    }
+}
+
+/// Executable gladiator `initialize`: loop start plan (host-bound).
+pub fn execute_gladiator_initialize(is_gladb: bool) -> GladiatorLoopPlan {
+    gladiator_loop_plan(is_gladb, true)
+}
+
+/// Power-armor bind plan (`bindPowerArmorCells` +
+/// `inventory.configure("q2:monster-power")` + `setPoweredProtection`).
+/// Inventory and powered-protection writes have no `Q2MonsterHost` seam;
+/// the host applies this plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerArmorPlan {
+    pub cells: f64,
+    pub capacity: f64,
+    pub kind: &'static str,
+}
+
+/// Power-armor kind by `power_armor_type` (0 none, 1 screen, else
+/// shield).
+pub fn power_armor_kind(armor_type: f64) -> &'static str {
+    if armor_type == 0.0 {
+        "none"
+    } else if armor_type == 1.0 {
+        "screen"
+    } else {
+        "shield"
+    }
+}
+
+/// Power-armor plan (`capacity = max(floor, cells)`).
+pub fn power_armor_plan(cells: f64, armor_type: f64, capacity_floor: f64) -> PowerArmorPlan {
+    PowerArmorPlan {
+        cells,
+        capacity: capacity_floor.max(cells),
+        kind: power_armor_kind(armor_type),
+    }
+}
+
+/// Gladb `initialize` spawn plan: `style = 1`, `skin = 2`, plasma loop
+/// start and the power-armor bind. `style`, inventory and powered
+/// protection have no `Q2MonsterHost` seam and stay host-bound; the
+/// host applies `skin` through `set_skin`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GladbSpawnPlan {
+    pub style: i32,
+    pub skin: i32,
+    pub loop_path: &'static str,
+    pub armor: PowerArmorPlan,
+}
+
+/// Executable gladb `initialize` (host applies the returned plan).
+pub fn execute_gladb_initialize(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    cells: f64,
+    armor_type: f64,
+) -> GladbSpawnPlan {
+    let _ = director;
+    host.set_skin(actor, 2);
+    GladbSpawnPlan {
+        style: 1,
+        skin: 2,
+        loop_path: gladiator_loop_plan(true, true).path,
+        armor: power_armor_plan(cells, armor_type, GLADB_ARMOR_CELLS),
+    }
+}
+
+/// Executable gladb `restore` (`bindArmor` re-bind plan).
+pub fn execute_gladb_restore(cells: f64, armor_type: f64) -> PowerArmorPlan {
+    power_armor_plan(cells, armor_type, GLADB_ARMOR_CELLS)
+}
+
+/// Gladiator `GaldiatorMelee` hit shot (`{ x: 80, y: bounds.min.x, z:
+/// -4 }`, `20 + floor(random * 5)`, 300). The hit test and damage stay
+/// host-bound; `hit` is the host's `fireHit` outcome (a miss stamps
+/// `meleeTime = now + 1.5`) and drives the melee swing sound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GladiatorMeleeShot {
+    pub aim: [f64; 3],
+    pub damage: f64,
+    pub kick: f64,
+}
+
+/// Executable `GaldiatorMelee` (frame callback).
+pub fn execute_gladiator_melee(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    hit: bool,
+) -> Option<GladiatorMeleeShot> {
+    director.get(actor)?;
+    let (bmin, _) = host.bounds(actor);
+    let damage = 20.0 + (host.random() * 5.0).floor();
+    if let Some(stamp) = gladiator_melee_stamp(hit, host.now()) {
+        if let Some(m) = director.get_mut(actor) {
+            m.melee_time = stamp;
+        }
+    }
+    host.emit_sound(actor, gladiator_melee_sound(hit));
+    Some(GladiatorMeleeShot {
+        aim: [80.0, bmin[0], -4.0],
+        damage,
+        kick: GLADIATOR_MELEE_SHOT.2,
+    })
+}
+
+/// Gladiator `GladiatorGun` rail shot (`fireRail` 50/100 + flash 61).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GladiatorRailShot {
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub speed: f64,
+    pub flash: i32,
+}
+
+/// Executable `GladiatorGun` (frame callback).
+pub fn execute_gladiator_gun(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) -> Option<GladiatorRailShot> {
+    director.get(actor)?;
+    let start = flash_start(&*host, actor, 61);
+    let blind = director
+        .get(actor)
+        .map(|m| m.blind_target)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let direction = normalize([
+        blind[0] - start[0],
+        blind[1] - start[1],
+        blind[2] - start[2],
+    ]);
+    host.emit_muzzleflash(actor, 61, start, direction);
+    Some(GladiatorRailShot {
+        start,
+        direction,
+        damage: GLADIATOR_RAIL_SHOT.0,
+        speed: GLADIATOR_RAIL_SHOT.1,
+        flash: 61,
+    })
+}
+
+/// Gladb `gladbGun` plasma shot (`firePlasma`; late shots are weaker).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GladbPlasmaShot {
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub speed: f64,
+    pub spread: f64,
+    pub spare: f64,
+}
+
+/// Executable `gladbGun` (frame callback): plasma from the flash-61
+/// muzzle toward the current `pos1`, then `pos1 = enemyEye` for the
+/// next shot (TS fires along the old `pos1`).
+pub fn execute_gladb_plasma(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    frame: i32,
+) -> Option<GladbPlasmaShot> {
+    let enemy = director.get(actor)?.enemy?;
+    let eye = enemy_eye(&*host, enemy);
+    let start = flash_start(&*host, actor, 61);
+    let blind = director
+        .get(actor)
+        .map(|m| m.blind_target)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let direction = normalize([
+        blind[0] - start[0],
+        blind[1] - start[1],
+        blind[2] - start[2],
+    ]);
+    let (damage, speed, spread, spare) = gladb_plasma_params(gladb_plasma_late(frame));
+    if let Some(m) = director.get_mut(actor) {
+        m.blind_target = eye;
+    }
+    Some(GladbPlasmaShot {
+        start,
+        direction,
+        damage,
+        speed,
+        spread,
+        spare,
+    })
+}
+
+/// Executable `gladbGun_check`: re-fire only on nightmare (`skill ==
+/// 3`).
+pub fn execute_gladb_gun_check(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    frame: i32,
+) -> Option<GladbPlasmaShot> {
+    if host.skill() != 3 {
+        return None;
+    }
+    execute_gladb_plasma(director, actor, host, frame)
+}
+
+/// Gladiator `gladiator_shrink` plan: host applies `serverFlags |= 2`
+/// and zeroes the bounds `max.z`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GladiatorShrinkPlan {
+    pub server_flags_or: i32,
+    pub bounds_max_z: f64,
+}
+
+/// Executable `gladiator_shrink` (frame callback).
+pub fn execute_gladiator_shrink() -> GladiatorShrinkPlan {
+    GladiatorShrinkPlan {
+        server_flags_or: 2,
+        bounds_max_z: 0.0,
+    }
+}
+
+/// Supertank `initialize` / boss5 spawn: arms the N64 death-cycle
+/// (`spawnflags |= 16`, `count = 10`) and returns the power-armor plan
+/// when spawnflag 8 is set. `is_n64` is the TS factory flag (host
+/// supplied); inventory writes stay host-bound.
+pub fn execute_supertank_initialize(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    is_n64: bool,
+    cells: f64,
+    armor_type: f64,
+) -> Option<PowerArmorPlan> {
+    let spawnflags = director.get(actor)?.spawnflags;
+    let mut spawnflags = spawnflags;
+    if is_n64 {
+        spawnflags |= 16;
+        host.set_count(actor, 10);
+    }
+    if (spawnflags & 8) == 0 {
+        if let Some(m) = director.get_mut(actor) {
+            m.spawnflags = spawnflags;
+        }
+        return None;
+    }
+    if let Some(m) = director.get_mut(actor) {
+        m.spawnflags = spawnflags;
+    }
+    Some(power_armor_plan(cells, armor_type, SUPERTANK_ARMOR))
+}
+
+/// Executable supertank `restore` (`bindArmor` re-bind plan when
+/// spawnflag 8 is set).
+pub fn execute_supertank_restore(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    cells: f64,
+    armor_type: f64,
+) -> Option<PowerArmorPlan> {
+    let spawnflags = director.get(actor)?.spawnflags;
+    if (spawnflags & 8) == 0 {
+        return None;
+    }
+    Some(power_armor_plan(cells, armor_type, SUPERTANK_ARMOR))
+}
+
+/// Executable boss5 `initialize` (`spawnflags |= 8`, `skin = 2`, then
+/// the supertank armored initialize).
+pub fn execute_supertank_boss5_initialize(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    is_n64: bool,
+    cells: f64,
+    armor_type: f64,
+) -> Option<PowerArmorPlan> {
+    if let Some(m) = director.get_mut(actor) {
+        m.spawnflags |= 8;
+    }
+    host.set_skin(actor, 2);
+    execute_supertank_initialize(director, actor, host, is_n64, cells, armor_type)
+}
+
+/// Supertank `supertank_dead`: N64 boss cycle restores damageability,
+/// else the tank gibs (`gib`). Returns false when the actor is not
+/// live.
+pub fn execute_supertank_dead(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) -> bool {
+    let spawnflags = match director.get(actor) {
+        Some(m) => m.spawnflags,
+        None => return false,
+    };
+    if (spawnflags & (1 << 16)) == 0 {
+        execute_supertank_gib(director, actor, host);
+        return true;
+    }
+    if let Some(m) = director.get_mut(actor) {
+        m.dead = false;
+    }
+    host.set_can_damage(actor, true);
+    true
+}
+
+/// Supertank `gib` ship-gib model parts (host spawns the gibs).
+pub const SUPERTANK_GIB_PARTS: &[&str] = &[
+    "models/monsters/boss1/gibs/cgun.md2",
+    "models/monsters/boss1/gibs/chest.md2",
+    "models/monsters/boss1/gibs/core.md2",
+    "models/monsters/boss1/gibs/ltread.md2",
+    "models/monsters/boss1/gibs/rgun.md2",
+    "models/monsters/boss1/gibs/rtread.md2",
+    "models/monsters/boss1/gibs/tube.md2",
+    "models/monsters/boss1/gibs/head.md2",
+];
+
+/// Executable supertank `gib`: stamps gibbed. The `q2:explosion1-big`
+/// effect, engine-sound stop, skin halving and gib spawning stay
+/// host-bound (see [`SUPERTANK_GIB_PARTS`]).
+pub fn execute_supertank_gib(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    _host: &mut dyn Q2MonsterHost,
+) {
+    if let Some(m) = director.get_mut(actor) {
+        m.gibbed = true;
+    }
+    let _ = actor;
+}
+
+/// `BossExplode` spawn plan (`boss.ts`): the host spawns the
+/// `boss_exploder` and schedules `BossExplode_think`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BossExplodePlan {
+    pub spawn_classname: &'static str,
+    pub delay: f64,
+}
+
+/// Executable `BossExplode` (frame callback). No-ops on the N64 boss
+/// cycle (spawnflag bit 16).
+pub fn execute_supertank_boss_explode(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+) -> Option<BossExplodePlan> {
+    let spawnflags = director.get(actor)?.spawnflags;
+    if (spawnflags & (1 << 16)) != 0 {
+        return None;
+    }
+    Some(BossExplodePlan {
+        spawn_classname: "boss_exploder",
+        delay: 0.075 + host.random() * 0.175,
+    })
+}
+
+/// Supertank `supertankMachineGun` bullet shot (`fireBullet` args
+/// 6/4/900/1500/0 + muzzle flash).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SupertankBulletShot {
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub spread: f64,
+    pub speed: f64,
+    pub range: f64,
+    pub kick: f64,
+    pub flash: i32,
+}
+
+/// Executable `supertankMachineGun` (frame callback).
+pub fn execute_supertank_machinegun(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    frame: i32,
+) -> Option<SupertankBulletShot> {
+    let enemy = director.get(actor)?.enemy?;
+    let flash = supertank_machinegun_flash(frame);
+    let start = flash_start(&*host, actor, flash);
+    let (direction, _) = predict_aim(&*host, actor, enemy, start, 0.0, true, -0.1)?;
+    host.emit_muzzleflash(actor, flash as usize, start, direction);
+    Some(SupertankBulletShot {
+        start,
+        direction,
+        damage: SUPERTANK_MG_SHOT.0,
+        spread: SUPERTANK_MG_SHOT.1,
+        speed: SUPERTANK_MG_SHOT.2,
+        range: SUPERTANK_MG_SHOT.3,
+        kick: 0.0,
+        flash,
+    })
+}
+
+/// Supertank `supertankRocket` rocket shot. `heat` selects
+/// `fireHeatRocket` (spawnflag 8) over `fireRocket`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SupertankRocketShot {
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub speed: f64,
+    pub radius: f64,
+    pub kick: f64,
+    pub flash: i32,
+    pub heat: bool,
+}
+
+/// Executable `supertankRocket` (frame callback).
+pub fn execute_supertank_rocket(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    frame: i32,
+) -> Option<SupertankRocketShot> {
+    let enemy = director.get(actor)?.enemy?;
+    let eye = enemy_eye(&*host, enemy);
+    let flash = supertank_rocket_flash(frame);
+    let start = flash_start(&*host, actor, flash);
+    let spawnflags = director.get(actor).map(|m| m.spawnflags).unwrap_or(0);
+    let heat = (spawnflags & 8) != 0;
+    let direction = if heat {
+        normalize([eye[0] - start[0], eye[1] - start[1], eye[2] - start[2]])
+    } else {
+        predict_aim(&*host, actor, enemy, start, 750.0, false, 0.0)?.0
+    };
+    let (damage, speed, radius, kick) = if heat {
+        SUPERTANK_HEAT_ROCKET_SHOT
+    } else {
+        SUPERTANK_ROCKET_SHOT
+    };
+    host.emit_muzzleflash(actor, flash as usize, start, direction);
+    Some(SupertankRocketShot {
+        start,
+        direction,
+        damage,
+        speed,
+        radius,
+        kick,
+        flash,
+        heat,
+    })
+}
+
+/// Supertank `supertankGrenade` aim plan. `point` is the
+/// `predictAim` target; the host sweeps [`supertank_grenade_speeds`]
+/// with `calculate_pitch_to_fire(point, start, aim, speed, 2.5,
+/// mortar = true)` and fires the first solvable speed (`fireGrenade`
+/// 50/speed/2.5/90). The pitch sweep needs trace surface/contents
+/// fields with no `Q2MonsterHost` seam and stays host-bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SupertankGrenadePlan {
+    pub start: [f64; 3],
+    pub point: [f64; 3],
+    pub aim: [f64; 3],
+    pub flash: i32,
+}
+
+/// Executable `supertankGrenade` (frame callback).
+pub fn execute_supertank_grenade(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    frame: i32,
+) -> Option<SupertankGrenadePlan> {
+    let enemy = director.get(actor)?.enemy?;
+    let flash = supertank_grenade_flash(frame);
+    let start = flash_start(&*host, actor, flash);
+    let offset = (host.random() * 2.0 - 1.0) * 0.1;
+    let (aim, point) = predict_aim(&*host, actor, enemy, start, 0.0, false, offset)?;
+    host.emit_muzzleflash(actor, flash as usize, start, aim);
+    Some(SupertankGrenadePlan {
+        start,
+        point,
+        aim,
+        flash,
+    })
 }

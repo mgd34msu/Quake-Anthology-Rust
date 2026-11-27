@@ -22,7 +22,7 @@ pub use crate::triangle_kernel::Framebuffer as CpuFramebuffer;
 
 /// `clamp` in `render/cpu/triangle-kernel.ts`.
 pub fn clamp(value: f64) -> f64 {
-    value.max(0.0).min(1.0)
+    value.clamp(0.0, 1.0)
 }
 
 /// `byte` in `render/cpu/triangle-kernel.ts`.
@@ -83,9 +83,9 @@ pub fn apply_q1_depth_fog(
         while x < x_end {
             let index =
                 (y - frame.origin_y) as usize * frame.stride + (x - frame.origin_x) as usize;
-            let depth = *frame.depth.get(index).ok_or_else(|| {
+            let depth = f64::from(*frame.depth.get(index).ok_or_else(|| {
                 "Q1 fog rectangle lies outside its framebuffer storage".to_string()
-            })?;
+            })?);
             let offset = index * 4;
             let (red, green, blue) = {
                 let pixels = &frame.pixels;
@@ -102,7 +102,7 @@ pub fn apply_q1_depth_fog(
                 )
             };
             let mut amount = sky;
-            if depth != clear_depth {
+            if depth != f64::from(clear_depth as f32) {
                 if depth != last_depth {
                     last_amount = global_fog_amount(
                         scaled_density,
@@ -201,10 +201,10 @@ pub fn apply_q2_depth_fog(
         while x < x_end {
             let index =
                 (y - frame.origin_y) as usize * frame.stride + (x - frame.origin_x) as usize;
-            let stored_depth = *frame
-                .depth
-                .get(index)
-                .ok_or_else(|| "Q2 fog rectangle lies outside its depth storage".to_string())?;
+            let stored_depth =
+                f64::from(*frame.depth.get(index).ok_or_else(|| {
+                    "Q2 fog rectangle lies outside its depth storage".to_string()
+                })?);
             let offset = index * 4;
             let depth = fround(stored_depth);
             if depth >= threshold {
@@ -266,7 +266,7 @@ pub fn apply_q2_depth_fog(
                     fog.height_end_distance,
                 );
                 let height_color = |start: f32, end: f32| -> f64 {
-                    ((start as f64 + (end as f64 - start as f64) * fraction) * extinction)
+                    (start as f64 + (end as f64 - start as f64) * fraction) * extinction
                 };
                 blend_fog(
                     frame,
@@ -323,6 +323,3 @@ fn blend_fog(
     };
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

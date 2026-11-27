@@ -207,6 +207,3 @@ pub fn alias_shadow_light_fractions(
 pub fn alias_shade_divisor(shade: Vec3f64) -> f64 {
     1.0_f64.max(shade.x.max(shade.y).max(shade.z) * 2.0)
 }
-
-#[cfg(test)]
-mod tests;

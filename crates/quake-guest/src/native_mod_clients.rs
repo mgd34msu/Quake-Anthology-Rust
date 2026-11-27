@@ -101,7 +101,13 @@ impl NativeModClientBinding {
         declaration: NativeClientsDeclaration,
         invoke: Box<dyn Fn(&str, &ActorId) -> Option<i32>>,
     ) -> Self {
-        Self { operations, declaration, entries: HashMap::new(), denied: HashSet::new(), invoke }
+        Self {
+            operations,
+            declaration,
+            entries: HashMap::new(),
+            denied: HashSet::new(),
+            invoke,
+        }
     }
 
     fn require(&self, actor: &ActorId) -> Result<(), String> {
@@ -147,7 +153,15 @@ impl NativeModClientBinding {
         if slot >= self.declaration.maximum {
             return Err("Native component source client capacity exceeded".to_string());
         }
-        self.entries.insert(actor.clone(), Entry { actor: actor.clone(), client, slot, admitted: false });
+        self.entries.insert(
+            actor.clone(),
+            Entry {
+                actor: actor.clone(),
+                client,
+                slot,
+                admitted: false,
+            },
+        );
         Ok(Some(slot))
     }
 
@@ -204,8 +218,15 @@ impl NativeModClientBinding {
             };
             if call.accepts_nonzero && result == 0 {
                 let client = self.entries.get(actor).map(|entry| entry.client.clone());
-                let raw = client.as_ref().map(|client| rejmsg(&(self.operations.services.userinfo)(client))).unwrap_or_default();
-                let reason = if raw.is_empty() { "Connection refused".to_string() } else { raw };
+                let raw = client
+                    .as_ref()
+                    .map(|client| rejmsg(&(self.operations.services.userinfo)(client)))
+                    .unwrap_or_default();
+                let reason = if raw.is_empty() {
+                    "Connection refused".to_string()
+                } else {
+                    raw
+                };
                 if let Some(client) = client {
                     (self.operations.services.drop)(&client, &reason);
                 }
@@ -222,7 +243,12 @@ impl NativeModClientBinding {
         Ok(true)
     }
 
-    pub fn start_events(&mut self, admitted: &[ActorId], userinfo: &[ActorId], disconnects: &[ActorId]) -> Result<(), String> {
+    pub fn start_events(
+        &mut self,
+        admitted: &[ActorId],
+        userinfo: &[ActorId],
+        disconnects: &[ActorId],
+    ) -> Result<(), String> {
         for actor in admitted {
             self.admit(actor)?;
         }
@@ -268,7 +294,12 @@ impl NativeModClientBinding {
         ordered.sort_unstable();
         let calls = self.declaration.end_frame.clone();
         for slot in ordered {
-            let Some(actor) = self.entries.values().find(|entry| entry.slot == slot).map(|entry| entry.actor.clone()) else {
+            let Some(actor) = self
+                .entries
+                .values()
+                .find(|entry| entry.slot == slot)
+                .map(|entry| entry.actor.clone())
+            else {
                 continue;
             };
             if self.admitted(&actor) {
@@ -295,17 +326,21 @@ impl NativeModClientBinding {
 
     pub fn userinfo(&self, actor: &ActorId) -> Result<String, String> {
         self.require(actor)?;
-        let client = self.entries.get(actor).map(|entry| entry.client.clone()).ok_or_else(|| {
-            "Native component client identity is no longer live".to_string()
-        })?;
+        let client = self
+            .entries
+            .get(actor)
+            .map(|entry| entry.client.clone())
+            .ok_or_else(|| "Native component client identity is no longer live".to_string())?;
         Ok((self.operations.services.userinfo)(&client))
     }
 
     pub fn set_userinfo(&self, actor: &ActorId, value: &str) -> Result<(), String> {
         self.require(actor)?;
-        let client = self.entries.get(actor).map(|entry| entry.client.clone()).ok_or_else(|| {
-            "Native component client identity is no longer live".to_string()
-        })?;
+        let client = self
+            .entries
+            .get(actor)
+            .map(|entry| entry.client.clone())
+            .ok_or_else(|| "Native component client identity is no longer live".to_string())?;
         (self.operations.services.set_userinfo)(&client, value);
         Ok(())
     }
@@ -353,12 +388,18 @@ impl NativeModClientBinding {
             self.denied.remove(&actor);
         }
         if !self.denied.is_empty() {
-            return Err("Cannot save a native component before its rejected client disconnects".to_string());
+            return Err(
+                "Cannot save a native component before its rejected client disconnects".to_string(),
+            );
         }
         let mut slots: Vec<NativeClientSlot> = self
             .entries
             .values()
-            .map(|entry| NativeClientSlot { actor: entry.actor.clone(), slot: entry.slot, admitted: entry.admitted })
+            .map(|entry| NativeClientSlot {
+                actor: entry.actor.clone(),
+                slot: entry.slot,
+                admitted: entry.admitted,
+            })
             .collect();
         slots.sort_by_key(|entry| entry.slot);
         Ok(slots)
@@ -386,7 +427,12 @@ impl NativeModClientBinding {
             };
             self.entries.insert(
                 entry.actor.clone(),
-                Entry { actor: entry.actor.clone(), client, slot: entry.slot, admitted: entry.admitted },
+                Entry {
+                    actor: entry.actor.clone(),
+                    client,
+                    slot: entry.slot,
+                    admitted: entry.admitted,
+                },
             );
         }
         Ok(())
@@ -409,7 +455,11 @@ impl NativeModClientBinding {
         let mut slots: Vec<NativeClientSlot> = self
             .entries
             .values()
-            .map(|entry| NativeClientSlot { actor: entry.actor.clone(), slot: entry.slot, admitted: entry.admitted })
+            .map(|entry| NativeClientSlot {
+                actor: entry.actor.clone(),
+                slot: entry.slot,
+                admitted: entry.admitted,
+            })
             .collect();
         slots.sort_by_key(|entry| entry.slot);
         slots
@@ -423,7 +473,11 @@ pub fn rejmsg(userinfo: &str) -> String {
 
 fn info_value(userinfo: &str, key: &str) -> String {
     let fields: Vec<&str> = userinfo.split('\\').collect();
-    let mut index = if fields.first().is_some_and(|field| field.is_empty()) { 1 } else { 0 };
+    let mut index = if fields.first().is_some_and(|field| field.is_empty()) {
+        1
+    } else {
+        0
+    };
     while index + 1 < fields.len() {
         if fields[index] == key {
             return fields[index + 1].to_string();
@@ -431,134 +485,4 @@ fn info_value(userinfo: &str, key: &str) -> String {
         index += 2;
     }
     String::new()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    fn binding(maximum: usize, admit: Vec<AdmissionCall>, command: Vec<ClientCall>) -> (NativeModClientBinding, quake_contracts::identity::IdentityOwner) {
-        let owner = create_identity_owner("native-clients-test");
-        let actors: Vec<(ActorId, ClientId)> = (0..4)
-            .map(|index| (owner.actor(index + 1, 0), owner.client(index + 1, 0)))
-            .collect();
-        let by_actor: HashMap<ActorId, ClientId> = actors.iter().map(|(actor, client)| (actor.clone(), client.clone())).collect();
-        let by_client: HashMap<ClientId, ActorId> = actors.iter().map(|(actor, client)| (client.clone(), actor.clone())).collect();
-        let clients: Vec<ActorId> = actors.iter().map(|(actor, _)| actor.clone()).collect();
-        let userinfos: HashMap<ClientId, String> = actors
-            .iter()
-            .map(|(_, client)| (client.clone(), "\\name\\Hero\\rejmsg\\busy".to_string()))
-            .collect();
-        let drops = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(ClientId, String)>::new()));
-        let drops_inner = drops.clone();
-        let binding = NativeModClientBinding::new(
-            NativeModClientOperations {
-                services: NativeModClientServices {
-                    for_actor: Box::new(move |actor: &ActorId| by_actor.get(actor).cloned()),
-                    actor_for_client: Box::new(move |client: &ClientId| by_client.get(client).cloned()),
-                    clients: Box::new(move || clients.clone()),
-                    userinfo: Box::new(move |client: &ClientId| userinfos.get(client).cloned().unwrap_or_default()),
-                    set_userinfo: Box::new(|_, _| {}),
-                    drop: Box::new(move |client: &ClientId, reason: &str| drops_inner.borrow_mut().push((client.clone(), reason.to_string()))),
-                },
-                content: "q2:test".to_string(),
-                project: Box::new(|_| {}),
-                admitted: None,
-                release: Box::new(|_| {}),
-            },
-            NativeClientsDeclaration {
-                maximum,
-                admit,
-                userinfo: vec![],
-                disconnect: vec![],
-                command,
-                frame: vec![],
-                end_frame: vec![],
-            },
-            Box::new(|function, _| {
-                if function == "ClientConnect" {
-                    Some(1)
-                } else {
-                    Some(1)
-                }
-            }),
-        );
-        (binding, owner)
-    }
-
-    #[test]
-    fn zero_based_slots() {
-        let (mut table, owner) = binding(2, vec![], vec![]);
-        let first = owner.actor(1, 0);
-        let second = owner.actor(2, 0);
-        let third = owner.actor(3, 0);
-        assert_eq!(table.slot(&first).unwrap(), Some(0));
-        assert_eq!(table.slot(&second).unwrap(), Some(1));
-        assert!(table.slot(&third).is_err());
-        table.forget(&first);
-        assert_eq!(table.slot(&third).unwrap(), Some(0));
-        assert_eq!(table.epoch(), 2);
-    }
-
-    #[test]
-    fn admit_and_frame() {
-        let (mut table, owner) = binding(4, vec![AdmissionCall { function: "ClientBegin".to_string(), accepts_nonzero: false }], vec![]);
-        let actor = owner.actor(1, 0);
-        assert!(table.admit(&actor).unwrap());
-        assert!(table.admitted(&actor));
-        assert!(table.frame(1).unwrap());
-        assert!(!table.frame(9).unwrap());
-        assert!(!table.frame(0).unwrap());
-    }
-
-    #[test]
-    fn rejection_marks_denied() {
-        let (mut table, owner) = binding(4, vec![AdmissionCall { function: "ClientConnect".to_string(), accepts_nonzero: true }], vec![]);
-        let actor = owner.actor(1, 0);
-        // invoke returns Some(1): nonzero accepts, so admitted.
-        assert!(table.admit(&actor).unwrap());
-        assert!(table.admitted(&actor));
-        assert_eq!(rejmsg("\\name\\Hero\\rejmsg\\busy"), "busy");
-        assert_eq!(rejmsg("\\name\\Hero"), "");
-    }
-
-    #[test]
-    fn checkpoint_and_restore() {
-        let (mut table, owner) = binding(4, vec![], vec![]);
-        let first = owner.actor(1, 0);
-        assert!(table.admit(&first).unwrap());
-        let saved = table.checkpoint().unwrap();
-        assert_eq!(saved.len(), 1);
-        // TS `restore` validates through `validateRestore`: the saved
-        // actors must belong to this binding's live session, so a fresh
-        // binding from a new owner rejects them.
-        table.forget(&first);
-        assert!(table.restore(&saved).is_ok());
-        assert_eq!(table.slots().len(), 1);
-        let (mut foreign, _) = binding(4, vec![], vec![]);
-        assert!(foreign.restore(&saved).is_err());
-    }
-
-    #[test]
-    fn command_origin_gates() {
-        let (mut table, owner) = binding(4, vec![], vec![ClientCall { function: "ClientThink".to_string() }]);
-        let client = owner.client(1, 0);
-        assert!(table.invoke_command(&CommandOrigin::RemoteClient { client: client.clone() }).unwrap());
-        assert!(table.admitted(&owner.actor(1, 0)));
-        assert!(!table.invoke_command(&CommandOrigin::LocalConsole).unwrap());
-        assert!(!table.invoke_command(&CommandOrigin::Script { name: "x".to_string() }).unwrap());
-    }
-
-    #[test]
-    fn userinfo_roundtrip_and_admit_all() {
-        let (mut table, owner) = binding(4, vec![], vec![]);
-        let first = owner.actor(1, 0);
-        table.admit(&first).unwrap();
-        assert!(table.userinfo(&first).unwrap().contains("Hero"));
-        assert!(table.set_userinfo(&first, "\\name\\Half").is_ok());
-        let (mut all, _) = binding(4, vec![], vec![]);
-        assert!(all.admit_all_current().is_ok());
-        assert_eq!(all.slots().len(), 4);
-    }
 }

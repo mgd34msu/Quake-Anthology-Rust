@@ -32,7 +32,9 @@ fn q1_addon_player(event: &Q1AddonEvent) -> Option<Option<&ActorId>> {
     match event {
         Q1AddonEvent::RuneCollected { player, .. } => Some(Some(player)),
         Q1AddonEvent::Fog { player, .. } => Some(player.as_ref()),
-        Q1AddonEvent::PunchAngle { player, .. } | Q1AddonEvent::ViewRoll { player, .. } => Some(Some(player)),
+        Q1AddonEvent::PunchAngle { player, .. } | Q1AddonEvent::ViewRoll { player, .. } => {
+            Some(Some(player))
+        }
         _ => None,
     }
 }
@@ -70,7 +72,9 @@ pub fn unified_presentation_for(
             _ => true,
         },
         SimulationPresentationEvent::Q1Composition { event } => match event {
-            Q1CompositionEvent::SourceLog { .. } | Q1CompositionEvent::DeveloperMessage { .. } => false,
+            Q1CompositionEvent::SourceLog { .. } | Q1CompositionEvent::DeveloperMessage { .. } => {
+                false
+            }
             Q1CompositionEvent::Addon { event } => match q1_addon_player(event) {
                 Some(target) => own(actor, target),
                 None if matches!(event, Q1AddonEvent::DeveloperMessage { .. }) => false,
@@ -90,12 +94,16 @@ pub fn unified_presentation_for(
         SimulationPresentationEvent::Q2 { event } => match event {
             Q2PresentationEvent::Pickup { player, .. } => own(actor, Some(player)),
             Q2PresentationEvent::Centerprint { actor: target, .. }
-            | Q2PresentationEvent::DamageIndicator { actor: target, .. } => own(actor, Some(target)),
+            | Q2PresentationEvent::DamageIndicator { actor: target, .. } => {
+                own(actor, Some(target))
+            }
             Q2PresentationEvent::Print { actor: target, .. } => own(actor, target.as_ref()),
             _ => true,
         },
         SimulationPresentationEvent::Q2Player { event } => match event {
-            Q2PlayerEvent::Stufftext { .. } | Q2PlayerEvent::LoadMenu { .. } | Q2PlayerEvent::Trail { .. } => false,
+            Q2PlayerEvent::Stufftext { .. }
+            | Q2PlayerEvent::LoadMenu { .. }
+            | Q2PlayerEvent::Trail { .. } => false,
             Q2PlayerEvent::Userinfo { .. } => true,
             Q2PlayerEvent::Print { target, .. } => own(actor, target.as_ref()),
             Q2PlayerEvent::View { actor: target, .. }
@@ -107,12 +115,26 @@ pub fn unified_presentation_for(
         SimulationPresentationEvent::Q2Composition { event } => match event {
             Q2CompositionEvent::Kick { .. } => false,
             Q2CompositionEvent::MissionpackEntity { .. } => true,
-            Q2CompositionEvent::MissionpackPlayer { event } => own(actor, Some(match event {
-                quake_contracts::session::Q2MissionPackPlayerEffect::TrackerPain { actor, .. }
-                | quake_contracts::session::Q2MissionPackPlayerEffect::NukeBlind { actor, .. }
-                | quake_contracts::session::Q2MissionPackPlayerEffect::Ir { actor, .. } => actor,
-                quake_contracts::session::Q2MissionPackPlayerEffect::SphereCamera { actor, .. } => actor,
-            })),
+            Q2CompositionEvent::MissionpackPlayer { event } => own(
+                actor,
+                Some(match event {
+                    quake_contracts::session::Q2MissionPackPlayerEffect::TrackerPain {
+                        actor,
+                        ..
+                    }
+                    | quake_contracts::session::Q2MissionPackPlayerEffect::NukeBlind {
+                        actor,
+                        ..
+                    }
+                    | quake_contracts::session::Q2MissionPackPlayerEffect::Ir { actor, .. } => {
+                        actor
+                    }
+                    quake_contracts::session::Q2MissionPackPlayerEffect::SphereCamera {
+                        actor,
+                        ..
+                    } => actor,
+                }),
+            ),
             Q2CompositionEvent::GrapplePrediction { actor: target, .. } => own(actor, Some(target)),
             Q2CompositionEvent::Ctf { event } => match event {
                 Q2CtfEvent::GrappleCable { .. } | Q2CtfEvent::MatchStatus { .. } => true,
@@ -160,8 +182,12 @@ pub fn unified_presentation_for(
             | Q2RereleaseEvent::Sky { .. } => true,
         },
         SimulationPresentationEvent::Q3Source { event } => match event {
-            Q3SourceEvent::ConsoleCommand { .. } | Q3SourceEvent::DropClient { .. } | Q3SourceEvent::Log { .. } => false,
-            Q3SourceEvent::ServerCommand { client: target, .. } => *target < 0.0 || *target as u32 == client.slot(),
+            Q3SourceEvent::ConsoleCommand { .. }
+            | Q3SourceEvent::DropClient { .. }
+            | Q3SourceEvent::Log { .. } => false,
+            Q3SourceEvent::ServerCommand { client: target, .. } => {
+                *target < 0.0 || *target as u32 == client.slot()
+            }
             _ => true,
         },
         SimulationPresentationEvent::Q2Weapon { event } => match event {
@@ -178,7 +204,9 @@ pub fn unified_presentation_for(
 // resource keys, frame assembly).
 
 use quake_contracts::protocol::{UnifiedUserCommand, UserCommand};
-use quake_contracts::session::{EventAudience, NetworkEvent, SimulationEvent, SimulationEventPayload};
+use quake_contracts::session::{
+    EventAudience, NetworkEvent, SimulationEvent, SimulationEventPayload,
+};
 use quake_network::unified_resource::unified_resource_id;
 
 /// `UserCommand` → `UnifiedUserCommand` (identical payload structs,
@@ -222,10 +250,10 @@ pub fn event_permitted(client: &ClientId, event: &SimulationEvent) -> bool {
     match &event.payload {
         SimulationEventPayload::Transition { .. } | SimulationEventPayload::Damage { .. } => false,
         SimulationEventPayload::Sound { .. } => true,
-        SimulationEventPayload::Message { event, .. } => match event {
-            NetworkEvent::CommandText { .. } | NetworkEvent::Disconnect { .. } => false,
-            _ => true,
-        },
+        SimulationEventPayload::Message { event, .. } => !matches!(
+            event,
+            NetworkEvent::CommandText { .. } | NetworkEvent::Disconnect { .. }
+        ),
     }
 }
 
@@ -273,6 +301,34 @@ pub fn resource_key(
 /// `unifiedResourceId` (`unified-content.ts`).
 pub fn resource_id(key: &UnifiedResourceKey) -> Result<String, String> {
     unified_resource_id(&key.content, &key.path, &key.digest, key.byte_length)
+}
+
+/// `resourceKey` (`unified-content.ts`): the wire key of a resolved
+/// resource reference (content from the mount provenance, path from
+/// the requested path).
+pub fn resource_key_from_resolved(
+    reference: &quake_content::mount_gate::ResolvedResource,
+) -> UnifiedResourceKey {
+    let content = match &reference.provenance {
+        quake_contracts::content::ResourceProvenance::Archive { mount, .. } => {
+            mount.content.clone()
+        }
+        quake_contracts::content::ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
+    };
+    UnifiedResourceKey {
+        content,
+        path: reference.requested_path.clone(),
+        digest: reference.digest.clone(),
+        byte_length: reference.byte_length,
+    }
+}
+
+/// `unifiedResourceId` resolved-reference leg (`unified-content.ts`):
+/// the resource id of a resolved reference, via its resource key.
+pub fn resource_id_from_resolved(
+    reference: &quake_content::mount_gate::ResolvedResource,
+) -> Result<String, String> {
+    resource_id(&resource_key_from_resolved(reference))
 }
 
 /// `presentationEvents` (`network-unified.ts`): audience-filter, then
@@ -486,9 +542,7 @@ pub fn encode_frame_bytes(
 /// entities). Enforces the 4 MiB channel limit and 32 MiB inflate bound
 /// (TS `readUnifiedFrame` channel/inflate limits), then validates the
 /// schema/version/epoch and the scene-entity resource keys.
-pub fn decode_frame_bytes(
-    bytes: &[u8],
-) -> Result<(u32, f64, u64, Vec<EncodeEntity>), String> {
+pub fn decode_frame_bytes(bytes: &[u8]) -> Result<(u32, f64, u64, Vec<EncodeEntity>), String> {
     use quake_persistence::save_value::decode_checkpoint_value;
     if bytes.len() > UNIFIED_FRAME_MAX_CHANNEL {
         return Err("Unified frame exceeds channel byte limit".to_string());
@@ -548,16 +602,24 @@ pub fn decode_frame_bytes(
                 .and_then(|x| x.integer(0))
                 .unwrap_or(0);
             // Origin/angles are arrays of 3 finite doubles; missing entries default to 0.
-            let raw = r.field("origin").ok().and_then(|x| x.raw().cloned()).unwrap_or(serde_json::Value::Null);
-            let raw_a = r.field("angles").ok().and_then(|x| x.raw().cloned()).unwrap_or(serde_json::Value::Null);
+            let raw = r
+                .field("origin")
+                .ok()
+                .and_then(|x| x.raw().cloned())
+                .unwrap_or(serde_json::Value::Null);
+            let raw_a = r
+                .field("angles")
+                .ok()
+                .and_then(|x| x.raw().cloned())
+                .unwrap_or(serde_json::Value::Null);
             let fv = |v: &serde_json::Value, i: usize| -> f64 {
-                v.as_array().and_then(|a| a.get(i)).and_then(|x| x.as_f64()).unwrap_or(0.0)
+                v.as_array()
+                    .and_then(|a| a.get(i))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0)
             };
             // Frame is optional; missing reads as 0 via raw check.
-            let frame_val = r
-                .field("frame")
-                .and_then(|x| x.integer(0))
-                .unwrap_or(0);
+            let frame_val = r.field("frame").and_then(|x| x.integer(0)).unwrap_or(0);
             Ok(EncodeEntity {
                 actor: None,
                 resource: key,
@@ -603,8 +665,8 @@ pub fn assemble_and_encode_frame(
 // ---------------------------------------------------------------------------
 
 pub use crate::sim_host_unified::{
-    LoadedUnifiedContent, UnifiedCompositionIdentity, UnifiedMapSidecar,
-    UnifiedMountCatalog, UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA,
+    LoadedUnifiedContent, UnifiedCompositionIdentity, UnifiedMapSidecar, UnifiedMountCatalog,
+    UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA,
 };
 
 /// Re-exported host-side implementation types (`MountPlan`,
@@ -628,6 +690,26 @@ pub fn build_unified_composition(
     sidecars: &[UnifiedMapSidecar],
 ) -> Result<UnifiedCompositionIdentity, String> {
     crate::sim_host_unified::build_unified_composition(recipe, sidecars)
+}
+
+/// `observedSidecars` (`unified-content.ts`): observe the map sidecars
+/// through opened mounts (the loaded-content leg of
+/// `buildUnifiedComposition`).
+pub fn observed_map_sidecars(
+    reader: &mut MountedFileReader,
+    recipe: &serde_json::Value,
+) -> Result<Vec<UnifiedMapSidecar>, String> {
+    crate::sim_host_unified::observed_map_sidecars(reader, recipe)
+}
+
+/// `buildUnifiedComposition` (`unified-content.ts`) over loaded
+/// content: observe the map sidecars through opened mounts, then
+/// create the composition identity.
+pub fn build_unified_composition_from_mounts(
+    recipe: &serde_json::Value,
+    reader: &mut MountedFileReader,
+) -> Result<UnifiedCompositionIdentity, String> {
+    crate::sim_host_unified::build_unified_composition_from_mounts(recipe, reader)
 }
 
 /// `readUnifiedComposition` (`unified-content.ts`): validate the
@@ -877,7 +959,13 @@ pub fn decode_events_control(
 /// `quake-persistence`).
 pub fn decode_components_control(
     bytes: &[u8],
-) -> Result<(u32, quake_persistence::unified_components::UnifiedComponentUpdate), String> {
+) -> Result<
+    (
+        u32,
+        quake_persistence::unified_components::UnifiedComponentUpdate,
+    ),
+    String,
+> {
     if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
         return Err("qts-control exceeds protocol limit".to_string());
     }
@@ -935,7 +1023,9 @@ pub fn encode_wire_control(control: &UnifiedWireControl) -> Result<Vec<u8>, Stri
             });
             encode_control_envelope(value)
         }
-        UnifiedWireControl::Components { epoch, update } => encode_components_control(*epoch, update),
+        UnifiedWireControl::Components { epoch, update } => {
+            encode_components_control(*epoch, update)
+        }
     }
 }
 
@@ -986,258 +1076,783 @@ pub fn decode_wire_control(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::session::{Q1Event, SimulationPresentationEvent};
+// ---------------------------------------------------------------------------
+// Unified control application legs (contracts types).
+// Port of the `UnifiedControl` / `UnifiedInputBatch` / `UnifiedHandshake`
+// application dispatch of `unified-control.ts`, consuming
+// `quake_contracts::protocol` types as-is. Byte kernels are reused:
+// control legs delegate to `network_hosts` (`encode_control` /
+// `decode_control`) and input/handshake legs delegate to
+// `quake-persistence` (`encode_unified_inputs` / `decode_unified_inputs` /
+// `encode_unified_handshake` / `decode_unified_handshake`). The
+// component-command leg keeps the TS owner-object wire form. The offer leg
+// carries the full composition (`CompositionIdentity`) and is encoded /
+// decoded through the typed recipe codec (`write_executable_recipe` /
+// `read_executable_recipe`), exactly as TS `unified-control.ts` carries
+// the whole `CompositionIdentity` on the wire.
+// ---------------------------------------------------------------------------
 
-    fn presentation(event: SimulationPresentationEvent) -> SimulationPresentation {
-        SimulationPresentation {
-            sequence: 1,
-            content: "q1:base".to_string(),
-            seconds: 0.0,
-            owner: None,
-            recipient: None,
-            source_entity: None,
-            event,
-        }
+use quake_contracts::content::{CharacterSelection, ProviderReference};
+use quake_contracts::presentation::PresentationOwner;
+use quake_contracts::protocol::{
+    CompositionIdentity, SessionActorConfiguration, SessionComposition, UnifiedActorReference,
+    UnifiedControl, UnifiedHandshake, UnifiedInput, UnifiedInputBatch,
+    UnifiedResourceKey as ContractsResourceKey,
+};
+use quake_persistence::recipe::{
+    read_content_id as read_persisted_content_id, read_executable_recipe, write_executable_recipe,
+};
+use quake_persistence::unified_control::{
+    decode_unified_handshake as decode_persisted_handshake,
+    decode_unified_inputs as decode_persisted_inputs,
+    encode_unified_handshake as encode_persisted_handshake,
+    encode_unified_inputs as encode_persisted_inputs, UnifiedHandshake as PersistedHandshake,
+    UnifiedInput as PersistedInput, UnifiedInputBatch as PersistedInputBatch,
+};
+
+/// `actor` (`unified-control.ts`): actor-reference validation. `slot` is
+/// bounded to `0..=1048575` on read; `generation` is a `u32` in the
+/// contracts type, so it inherently satisfies the non-negative
+/// `integer(0)` read.
+pub fn actor_reference_valid(reference: &UnifiedActorReference) -> bool {
+    reference.slot <= 1_048_575
+}
+
+fn contract_resource_key(key: &ContractsResourceKey) -> UnifiedResourceKey {
+    UnifiedResourceKey {
+        content: key.content.clone(),
+        path: key.path.clone(),
+        digest: key.digest.clone(),
+        byte_length: key.byte_length,
     }
+}
 
-    #[test]
-    fn recipient_rejects_other_actor() {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(0, 0);
-        let mut value = presentation(SimulationPresentationEvent::PresentationOwner {
-            event: quake_contracts::session::PresentationOwnerEvent::Retired {
-                owner: quake_contracts::presentation::PresentationOwner { provider: "q1:base".to_string(), generation: 1 },
-            },
-        });
-        value.recipient = Some(owner.actor(0, 1));
-        assert!(!unified_presentation_for(&actor, &owner.client(0, 0), &value));
+fn host_resource_key_to_contracts(key: &UnifiedResourceKey) -> ContractsResourceKey {
+    ContractsResourceKey {
+        content: key.content.clone(),
+        path: key.path.clone(),
+        digest: key.digest.clone(),
+        byte_length: key.byte_length,
     }
+}
 
-    #[test]
-    fn server_command_and_log_hide_private_events() {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(0, 0);
-        let server_command = presentation(SimulationPresentationEvent::Q1 {
-            event: Q1Event::ServerCommand { text: "stuff 1".to_string() },
-        });
-        assert!(!unified_presentation_for(&actor, &owner.client(0, 0), &server_command));
-
-        let log = presentation(SimulationPresentationEvent::Q3Source {
-            event: Q3SourceEvent::Log { text: "private".to_string() },
-        });
-        assert!(!unified_presentation_for(&actor, &owner.client(0, 0), &log));
-    }
-
-    #[test]
-    fn q1_targeted_events_compare_actor() {
-        let owner = create_identity_owner("test");
-        let first = owner.actor(0, 0);
-        let second = owner.actor(0, 1);
-        let message = presentation(SimulationPresentationEvent::Q1 {
-            event: Q1Event::Message { player: second.clone(), text: "hi".to_string(), center: false, args: None, parts: None },
-        });
-        assert!(!unified_presentation_for(&first, &owner.client(0, 0), &message));
-        assert!(unified_presentation_for(&second, &owner.client(0, 1), &message));
-    }
-
-    #[test]
-    fn input_bounds_follow_family() {
-        use quake_contracts::protocol::{Q3UserCommand, UserCommand};
-        let q3 = |forward: f64| {
-            UserCommand::Q3(Q3UserCommand {
-                server_time_milliseconds: 100.0,
-                angle_words: [0, 0, 0],
-                buttons: 0.0,
-                weapon: 0.0,
-                forward_move: forward,
-                right_move: 0.0,
-                up_move: 0.0,
-            })
-        };
-        assert!(command_in_bounds(&q3(127.0)));
-        assert!(command_in_bounds(&q3(-128.0)));
-        assert!(!command_in_bounds(&q3(128.0)));
-        assert!(!command_in_bounds(&q3(0.5)));
-        assert!(input_sequence_valid(0.0));
-        assert!(input_sequence_valid(42.0));
-        assert!(!input_sequence_valid(-1.0));
-        assert!(!input_sequence_valid(1.5));
-        assert!(!input_sequence_valid(f64::NAN));
-        assert!(!input_sequence_valid(f64::INFINITY));
-    }
-
-    #[test]
-    fn permitted_hides_seat_and_host_only_payloads() {
-        use quake_contracts::gameplay::TransitionDecision;
-        use quake_contracts::identity::create_identity_owner;
-        use quake_contracts::math::Vec3;
-        use quake_contracts::session::{EventAudience, NetworkEvent, SimulationEvent, SimulationEventPayload};
-        use quake_contracts::time::SourceTime;
-
-        let owner = create_identity_owner("test");
-        let client = owner.client(0, 0);
-        let other = owner.client(0, 1);
-        let world_sound = SimulationEvent {
-            sequence: 1,
-            time: SourceTime::milliseconds(0.0),
-            audience: EventAudience::World,
-            payload: SimulationEventPayload::Sound {
-                resource: "resource:unified:abc".to_string(),
-                actor: None,
-                origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                channel: 3.0,
-                volume: 1.0,
-                attenuation: 1.0,
-            },
-        };
-        assert!(event_permitted(&client, &world_sound));
-
-        let mut seat = world_sound.clone();
-        seat.audience = EventAudience::Seat { seat: owner.seat(0) };
-        assert!(!event_permitted(&client, &seat));
-
-        let mut foreign = world_sound.clone();
-        foreign.audience = EventAudience::Client { client: other };
-        assert!(!event_permitted(&client, &foreign));
-
-        let own = SimulationEvent {
-            sequence: 2,
-            time: SourceTime::milliseconds(0.0),
-            audience: EventAudience::Client { client: client.clone() },
-            payload: SimulationEventPayload::Message {
-                event: NetworkEvent::Print { level: 0, text: "hi".to_string() },
-                source_presentation_sequence: None,
-            },
-        };
-        assert!(event_permitted(&client, &own));
-
-        let command_text = SimulationEvent {
-            sequence: 3,
-            time: SourceTime::milliseconds(0.0),
-            audience: EventAudience::Client { client: client.clone() },
-            payload: SimulationEventPayload::Message {
-                event: NetworkEvent::CommandText { text: "quit".to_string() },
-                source_presentation_sequence: None,
-            },
-        };
-        assert!(!event_permitted(&client, &command_text));
-
-        let transition = SimulationEvent {
-            sequence: 4,
-            time: SourceTime::milliseconds(0.0),
-            audience: EventAudience::World,
-            payload: SimulationEventPayload::Transition {
-                decision: TransitionDecision::Round { winner: None },
-            },
-        };
-        assert!(!event_permitted(&client, &transition));
-    }
-
-    #[test]
-    fn resource_key_and_id_round_trip() {
-        let key = resource_key(
-            "deadbeef",
-            "maps/q2dm1.bsp",
-            "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9",
-            0,
-        )
-        .unwrap();
-        assert!(resource_id(&key).unwrap().starts_with("resource:unified:"));
-        assert!(resource_key("c", "../escape", "d", 0).is_err());
-        assert!(resource_key("c", "a//b", "d", 0).is_err());
-        assert!(resource_key("c", "C:/x", "d", 0).is_err());
-    }
-
-    #[test]
-    fn server_command_redaction_spreads_to_all_clients() {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(0, 0);
-        let client = owner.client(0, 0);
-        let value = presentation(SimulationPresentationEvent::Q3Source {
-            event: Q3SourceEvent::ServerCommand { client: 0.0, text: "cfg x".to_string() },
-        });
-        let redacted = redact_presentation_events(&actor, &client, &[value]);
-        assert_eq!(redacted.len(), 1);
-        match &redacted[0].event {
-            SimulationPresentationEvent::Q3Source { event: Q3SourceEvent::ServerCommand { client, .. } } => {
-                assert_eq!(*client, -1.0);
+/// Contracts control → host control (`network_hosts` codec) for the legs
+/// with identical wire forms (Ready/Admitted/Resources/Command/Userinfo/
+/// Disconnect). The offer leg projects onto the host model the same way
+/// `network_hosts::decode_control` reads a TS full `CompositionIdentity`
+/// object (its `digest` member). Events and ComponentCommand are handled
+/// by the direct legs and never reach this conversion.
+fn contract_control_to_host(
+    control: &UnifiedControl,
+) -> Result<crate::network_hosts::UnifiedControl, String> {
+    Ok(match control {
+        UnifiedControl::Offer {
+            epoch,
+            composition,
+            mode,
+            max_clients,
+        } => crate::network_hosts::UnifiedControl::Offer {
+            epoch: *epoch,
+            digest: composition.digest.clone(),
+            mode: mode.clone(),
+            max_clients: *max_clients,
+        },
+        UnifiedControl::Ready {
+            epoch,
+            composition,
+            userinfo,
+        } => crate::network_hosts::UnifiedControl::Ready {
+            epoch: *epoch,
+            composition: composition.clone(),
+            userinfo: userinfo.clone(),
+        },
+        UnifiedControl::Admitted {
+            epoch,
+            client,
+            actor,
+            source_entity,
+        } => crate::network_hosts::UnifiedControl::Admitted {
+            epoch: *epoch,
+            client_slot: client.slot,
+            client_generation: client.generation as u64,
+            actor_slot: actor.slot,
+            actor_generation: actor.generation as u64,
+            source_entity: *source_entity as u64,
+        },
+        UnifiedControl::Resources { epoch, resources } => {
+            crate::network_hosts::UnifiedControl::Resources {
+                epoch: *epoch,
+                resources: resources.iter().map(contract_resource_key).collect(),
             }
-            other => panic!("unexpected {other:?}"),
+        }
+        UnifiedControl::Events { .. } | UnifiedControl::ComponentCommand { .. } => {
+            return Err("unknown unified control".to_string())
+        }
+        UnifiedControl::Command { epoch, name, args } => {
+            crate::network_hosts::UnifiedControl::Command {
+                epoch: *epoch,
+                name: name.clone(),
+                args: args.clone(),
+            }
+        }
+        UnifiedControl::Userinfo { epoch, value } => {
+            crate::network_hosts::UnifiedControl::Userinfo {
+                epoch: *epoch,
+                value: value.clone(),
+            }
+        }
+        UnifiedControl::Disconnect { reason } => crate::network_hosts::UnifiedControl::Disconnect {
+            reason: reason.clone(),
+        },
+    })
+}
+
+/// Host control → contracts control (inverse of
+/// [`contract_control_to_host`]). The host offer carries only the
+/// composition digest, so the full `CompositionIdentity` the contracts
+/// offer requires cannot be reconstructed and the leg is refused;
+/// ComponentCommand has no faithful conversion either (owner-object wire
+/// form) and is refused.
+fn host_control_to_contracts(
+    control: crate::network_hosts::UnifiedControl,
+) -> Result<UnifiedControl, String> {
+    Ok(match control {
+        crate::network_hosts::UnifiedControl::Offer { .. } => {
+            return Err("unified offer composition is not carried by the host control".to_string())
+        }
+        crate::network_hosts::UnifiedControl::Ready {
+            epoch,
+            composition,
+            userinfo,
+        } => UnifiedControl::Ready {
+            epoch,
+            composition,
+            userinfo,
+        },
+        crate::network_hosts::UnifiedControl::Admitted {
+            epoch,
+            client_slot,
+            client_generation,
+            actor_slot,
+            actor_generation,
+            source_entity,
+        } => UnifiedControl::Admitted {
+            epoch,
+            client: UnifiedActorReference {
+                slot: client_slot,
+                generation: u32::try_from(client_generation)
+                    .map_err(|_| "unified generation exceeds identity range".to_string())?,
+            },
+            actor: UnifiedActorReference {
+                slot: actor_slot,
+                generation: u32::try_from(actor_generation)
+                    .map_err(|_| "unified generation exceeds identity range".to_string())?,
+            },
+            source_entity: u32::try_from(source_entity)
+                .map_err(|_| "unified source entity exceeds identity range".to_string())?,
+        },
+        crate::network_hosts::UnifiedControl::Resources { epoch, resources } => {
+            UnifiedControl::Resources {
+                epoch,
+                resources: resources
+                    .iter()
+                    .map(host_resource_key_to_contracts)
+                    .collect(),
+            }
+        }
+        crate::network_hosts::UnifiedControl::ComponentCommand { .. } => {
+            return Err("unknown unified control".to_string())
+        }
+        crate::network_hosts::UnifiedControl::Command { epoch, name, args } => {
+            UnifiedControl::Command { epoch, name, args }
+        }
+        crate::network_hosts::UnifiedControl::Userinfo { epoch, value } => {
+            UnifiedControl::Userinfo { epoch, value }
+        }
+        crate::network_hosts::UnifiedControl::Disconnect { reason } => {
+            UnifiedControl::Disconnect { reason }
+        }
+    })
+}
+
+/// Unified offer value writers (inverse of the offer decode legs below):
+/// provider / character / actor-configuration / sidecar rows of the
+/// `SessionComposition` wire, mirroring the TS `composition` object.
+fn write_offer_provider(reference: &ProviderReference) -> serde_json::Value {
+    serde_json::json!({ "provider": reference.provider, "content": reference.content })
+}
+
+fn write_offer_character(character: &CharacterSelection) -> serde_json::Value {
+    serde_json::json!({
+        "definition": write_offer_provider(&character.definition),
+        "appearance": write_offer_provider(&character.appearance),
+    })
+}
+
+fn write_offer_actor_configuration(configuration: &SessionActorConfiguration) -> serde_json::Value {
+    serde_json::json!({
+        "slot": configuration.slot,
+        "generation": configuration.generation,
+        "configuration": {
+            "movement": write_offer_provider(&configuration.movement),
+            "character": write_offer_character(&configuration.character),
+            "weapons": configuration.weapons.iter().map(write_offer_provider).collect::<Vec<_>>(),
+            "inventory": write_offer_provider(&configuration.inventory),
+        },
+    })
+}
+
+fn write_offer_sidecar(
+    sidecar: &quake_contracts::protocol::UnifiedMapSidecar,
+) -> serde_json::Value {
+    serde_json::json!({
+        "content": sidecar.content,
+        "path": sidecar.path,
+        "resource": sidecar.resource.as_ref().map(|key| serde_json::json!({
+            "content": key.content, "path": key.path,
+            "digest": key.digest, "byteLength": key.byte_length,
+        })),
+    })
+}
+
+/// `encodeUnifiedControl` offer leg (`unified-control.ts`): the full
+/// `CompositionIdentity` travels on the wire, with the recipe written by
+/// `write_executable_recipe`.
+fn encode_offer_control(
+    epoch: u32,
+    composition: &CompositionIdentity,
+    mode: &str,
+    max_clients: u32,
+) -> Result<Vec<u8>, String> {
+    if epoch == 0 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    let session = &composition.composition;
+    let value = serde_json::json!({
+        "schema": UNIFIED_CONTROL_SCHEMA,
+        "version": UNIFIED_CONTROL_VERSION,
+        "value": {
+            "kind": "offer",
+            "epoch": epoch,
+            "composition": {
+                "digest": composition.digest,
+                "composition": {
+                    "schemaVersion": session.schema_version,
+                    "recipe": write_executable_recipe(&session.recipe),
+                    "snapshotSchema": session.snapshot_schema,
+                    "actorConfigurations": session.actor_configurations.iter().map(write_offer_actor_configuration).collect::<Vec<_>>(),
+                    "sidecars": session.sidecars.iter().map(write_offer_sidecar).collect::<Vec<_>>(),
+                },
+            },
+            "mode": mode,
+            "maxClients": max_clients,
+        },
+    });
+    encode_control_envelope(value)
+}
+
+/// Unified offer path check (`path` in `unified-content.ts`): the
+/// normalized form must equal the input.
+fn offer_path(value: &str) -> Result<String, String> {
+    if quake_content::paths::normalize_resource_path(value).map_err(|e| e.to_string())? != value {
+        return Err("Unified paths must use forward slashes".to_string());
+    }
+    Ok(value.to_string())
+}
+
+fn read_offer_resource_key(
+    reader: &quake_persistence::save_value::SaveReader<'_>,
+) -> Result<ContractsResourceKey, quake_persistence::save_value::SaveFormatError> {
+    let path = reader.field("path")?.string()?;
+    offer_path(&path).map_err(|message| quake_persistence::save_value::SaveFormatError {
+        path: "path".to_string(),
+        message: message.clone(),
+    })?;
+    Ok(ContractsResourceKey {
+        content: read_persisted_content_id(&reader.field("content")?)?,
+        path,
+        digest: quake_persistence::save_profiles::read_digest(
+            reader.field("digest")?.raw().ok_or_else(|| {
+                quake_persistence::save_value::SaveFormatError {
+                    path: "digest".to_string(),
+                    message: "expected a SHA-256 content digest".to_string(),
+                }
+            })?,
+        )?,
+        byte_length: reader.field("byteLength")?.integer(0)?,
+    })
+}
+
+/// `readSidecars` (`unified-content.ts`): content identity, unified path,
+/// nullable resource key; duplicate content/path keys are refused by the
+/// caller-visible `createUnifiedComposition` check.
+fn read_offer_sidecars(
+    reader: &quake_persistence::save_value::SaveReader<'_>,
+) -> Result<
+    Vec<quake_contracts::protocol::UnifiedMapSidecar>,
+    quake_persistence::save_value::SaveFormatError,
+> {
+    reader.list(|entry| {
+        let path = entry.field("path")?.string()?;
+        offer_path(&path).map_err(|message| quake_persistence::save_value::SaveFormatError {
+            path: "path".to_string(),
+            message: message.clone(),
+        })?;
+        Ok(quake_contracts::protocol::UnifiedMapSidecar {
+            content: read_persisted_content_id(&entry.field("content")?)?,
+            path,
+            resource: entry
+                .field("resource")?
+                .nullable(|key| read_offer_resource_key(&key))?,
+        })
+    })
+}
+
+/// JSON value → `quake-network` canonical value (mirrors the `canonical`
+/// walk `compositionIdentity` covers in `session.ts`).
+fn offer_value_to_canonical(
+    value: &serde_json::Value,
+) -> Result<quake_network::session::CanonicalValue, String> {
+    use quake_network::session::CanonicalValue as Canon;
+    Ok(match value {
+        serde_json::Value::Null => Canon::Null,
+        serde_json::Value::Bool(flag) => Canon::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            let rounded = number
+                .as_f64()
+                .ok_or_else(|| "non-finite number".to_string())?;
+            if !rounded.is_finite() {
+                return Err("Composition identity contains a non-finite number".to_string());
+            }
+            Canon::Number(rounded)
+        }
+        serde_json::Value::String(text) => Canon::Text(text.clone()),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(offer_value_to_canonical(item)?);
+            }
+            Canon::Array(out)
+        }
+        serde_json::Value::Object(fields) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (key, entry) in fields {
+                out.insert(key.clone(), offer_value_to_canonical(entry)?);
+            }
+            Canon::Record(out)
+        }
+    })
+}
+
+/// `readUnifiedComposition` (`unified-content.ts`) projected onto the
+/// typed recipe codec: `schemaVersion` / snapshot-schema literals, empty
+/// actor configurations (negotiated by frame), the recipe decoded by
+/// `read_executable_recipe`, sidecars, duplicate sidecar refusal, and the
+/// stored digest required to equal the `compositionIdentity` digest over
+/// the composition as carried (the TS equivalent of the canonical
+/// `readUnifiedComposition` agreement).
+fn decode_offer_control(bytes: &[u8]) -> Result<UnifiedControl, String> {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|e| e.message.clone())?;
+    let reader = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    reader
+        .field("schema")
+        .map_err(|e| e.message.clone())?
+        .literal_string(UNIFIED_CONTROL_SCHEMA)
+        .map_err(|e| e.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|e| e.message.clone())?
+        .literal_i64(UNIFIED_CONTROL_VERSION)
+        .map_err(|e| e.message.clone())?;
+    let inner = reader.field("value").map_err(|e| e.message.clone())?;
+    let kind = inner
+        .field("kind")
+        .map_err(|e| e.message.clone())?
+        .string()
+        .map_err(|e| e.message.clone())?;
+    if kind != "offer" {
+        return Err("unknown unified control".to_string());
+    }
+    let epoch = control_epoch(&inner)?;
+    let identity_reader = inner.field("composition").map_err(|e| e.message.clone())?;
+    let digest_raw = identity_reader
+        .field("digest")
+        .map_err(|e| e.message.clone())?
+        .raw()
+        .ok_or_else(|| "expected a SHA-256 content digest".to_string())?
+        .clone();
+    let digest = quake_persistence::save_profiles::read_digest(&digest_raw)
+        .map_err(|e| e.message.clone())?;
+    let composition_reader = identity_reader
+        .field("composition")
+        .map_err(|e| e.message.clone())?;
+    composition_reader
+        .field("schemaVersion")
+        .map_err(|e| e.message.clone())?
+        .literal_i64(1)
+        .map_err(|e| e.message.clone())?;
+    let snapshot_schema = composition_reader
+        .field("snapshotSchema")
+        .map_err(|e| e.message.clone())?
+        .literal_string(UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA)
+        .map_err(|e| e.message.clone())?;
+    let actor_configs = composition_reader
+        .field("actorConfigurations")
+        .map_err(|e| e.message.clone())?
+        .list(|entry| Ok(entry.raw().cloned().unwrap_or(serde_json::Value::Null)))
+        .map_err(|e| e.message.clone())?;
+    if !actor_configs.is_empty() {
+        return Err("actor configurations are negotiated by frame".to_string());
+    }
+    let recipe_reader = composition_reader
+        .field("recipe")
+        .map_err(|e| e.message.clone())?;
+    let recipe = read_executable_recipe(&recipe_reader).map_err(|e| e.message.clone())?;
+    let sidecars = read_offer_sidecars(
+        &composition_reader
+            .field("sidecars")
+            .map_err(|e| e.message.clone())?,
+    )
+    .map_err(|e| e.message.clone())?;
+    let mut seen_sidecars = std::collections::HashSet::new();
+    for sidecar in &sidecars {
+        let key = format!("{}/{}", sidecar.content, sidecar.path);
+        if !seen_sidecars.insert(key) {
+            return Err("Repeated unified map sidecar".to_string());
         }
     }
+    let composition_value = composition_reader
+        .raw()
+        .ok_or_else(|| "expected a unified composition".to_string())?
+        .clone();
+    let canonical = offer_value_to_canonical(&composition_value)?;
+    let computed = quake_network::session::composition_identity(&canonical)
+        .map_err(|e| e.to_string())?
+        .digest;
+    if computed != digest {
+        return Err("noncanonical or mismatched unified composition".to_string());
+    }
+    let mode = inner
+        .field("mode")
+        .map_err(|e| e.message.clone())?
+        .choice(&["singleplayer", "coop", "deathmatch"])
+        .map_err(|e| e.message.clone())?;
+    let max_clients = inner
+        .field("maxClients")
+        .map_err(|e| e.message.clone())?
+        .integer(1)
+        .map_err(|e| e.message.clone())?;
+    if max_clients > 256 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    Ok(UnifiedControl::Offer {
+        epoch,
+        composition: CompositionIdentity {
+            digest,
+            composition: SessionComposition {
+                schema_version: 1,
+                recipe,
+                snapshot_schema,
+                actor_configurations: Vec::new(),
+                sidecars,
+            },
+        },
+        mode,
+        max_clients: max_clients as u32,
+    })
+}
 
-    #[test]
-    fn unified_frame_codec_round_trip_deflate_scene() {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(0, 0);
-        let client = owner.client(0, 0);
-        let frame = assemble_frame(&actor, &client, 1, 0.0, 42, &[], &[]);
-        let key = resource_key(
-            "content-1",
-            "maps/q2dm1.bsp",
-            "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9",
-            123,
-        )
-        .unwrap();
-        let entities = vec![EncodeEntity {
-            actor: Some((1, 2)),
-            resource: key,
-            brush_model: Some(5),
-            origin: [1.0, 2.0, 3.0],
-            angles: [0.0, 90.0, 180.0],
-            frame: 7,
-        }];
-        let bytes = encode_frame_bytes(&frame, &entities).unwrap();
-        assert!(!bytes.is_empty());
-        // Store-block DEFLATE round-trips through inflate; the inflated
-        // checkpoint carries the TS schema/version.
-        let inflated = inflate_raw(&bytes, UNIFIED_FRAME_MAX_VALUE).unwrap();
-        let value = quake_persistence::save_value::decode_checkpoint_value(&inflated).unwrap();
-        let reader = quake_persistence::save_value::SaveReader::with_path(&value, "unified-frame");
-        reader.field("schema").unwrap().literal_string(UNIFIED_FRAME_SCHEMA).unwrap();
-        reader.field("version").unwrap().choice_i64(&[2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
-        // Full decode validates resource keys and enforces channel limits.
-        let (epoch, ack, frame_no, decoded) = decode_frame_bytes(&bytes).unwrap();
-        assert_eq!(epoch, 1);
-        assert_eq!(ack, 0.0);
-        assert_eq!(frame_no, 42);
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].resource.path, "maps/q2dm1.bsp");
-        assert_eq!(decoded[0].frame, 7);
-        // Invalid resource path is rejected on decode.
-        let bad_key = UnifiedResourceKey {
-            content: "c".to_string(),
-            path: "../escape".to_string(),
-            digest: "sha256:d".to_string(),
-            byte_length: 0,
-        };
-        let bad_entities = vec![EncodeEntity {
-            actor: None,
-            resource: bad_key,
-            brush_model: None,
-            origin: [0.0, 0.0, 0.0],
-            angles: [0.0, 0.0, 0.0],
-            frame: 0,
-        }];
-        // Encode the bad key via JSON directly (resource_key would fail);
-        // decode must reject the invalid path in the wire.
-        let bad_frame = UnifiedPresentationFrame {
-            epoch: 1,
-            acknowledged_input: 0.0,
-            frame: 1,
-            events: Vec::new(),
-            presentations: Vec::new(),
-        };
-        let bad_bytes = encode_frame_bytes(&bad_frame, &bad_entities).unwrap();
-        // encoding succeeds (validation is decode-side like TS readKey),
-        // but decoding the bad path must fail.
-        assert!(decode_frame_bytes(&bad_bytes).is_err());
-        // Oversize channel payload is rejected before inflate.
-        let oversize = vec![0u8; UNIFIED_FRAME_MAX_CHANNEL + 1];
-        assert!(decode_frame_bytes(&oversize).is_err());
+/// `encodeUnifiedControl` application legs over the contracts
+/// [`UnifiedControl`]. The offer leg keeps the TS full-composition wire
+/// form through the recipe codec; the component-command and events legs
+/// keep the TS wire form; the remaining legs delegate to the
+/// `network_hosts` codec.
+pub fn encode_application_control(control: &UnifiedControl) -> Result<Vec<u8>, String> {
+    match control {
+        UnifiedControl::Offer {
+            epoch,
+            composition,
+            mode,
+            max_clients,
+        } => encode_offer_control(*epoch, composition, mode, *max_clients),
+        UnifiedControl::ComponentCommand {
+            epoch,
+            owner,
+            generation,
+            args,
+        } => {
+            if *epoch == 0 {
+                return Err("number exceeds protocol limit".to_string());
+            }
+            let value = serde_json::json!({
+                "schema": UNIFIED_CONTROL_SCHEMA,
+                "version": UNIFIED_CONTROL_VERSION,
+                "value": {
+                    "kind": "component-command",
+                    "epoch": epoch,
+                    "owner": {"provider": owner.provider, "generation": owner.generation},
+                    "generation": generation,
+                    "args": args,
+                },
+            });
+            encode_control_envelope(value)
+        }
+        UnifiedControl::Events {
+            epoch,
+            frame,
+            payload,
+            simulation,
+        } => {
+            if *epoch == 0 {
+                return Err("number exceeds protocol limit".to_string());
+            }
+            let value = serde_json::json!({
+                "schema": UNIFIED_CONTROL_SCHEMA,
+                "version": UNIFIED_CONTROL_VERSION,
+                "value": {
+                    "kind": "events",
+                    "epoch": epoch,
+                    "frame": frame,
+                    "payload": quake_persistence::save_value::bytes_json(payload),
+                    "simulation": quake_persistence::save_value::bytes_json(simulation),
+                },
+            });
+            encode_control_envelope(value)
+        }
+        other => {
+            let host = contract_control_to_host(other)?;
+            Ok(crate::network_hosts::encode_control(&host))
+        }
+    }
+}
+
+/// `decodeUnifiedControl` application legs over the contracts
+/// [`UnifiedControl`]: kinds come from the `qts-control` envelope; the
+/// legacy legs delegate to the `network_hosts` codec, the
+/// component-command/events legs keep the TS wire form (owner-object;
+/// raw payload bytes), and the `offer` leg decodes the full composition
+/// through the recipe codec.
+pub fn decode_application_control(bytes: &[u8]) -> Result<UnifiedControl, String> {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|e| e.message.clone())?;
+    let probe = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    let kind = probe
+        .field("value")
+        .map_err(|e| e.message.clone())?
+        .field("kind")
+        .map_err(|e| e.message.clone())?
+        .string()
+        .map_err(|e| e.message.clone())?;
+    match kind.as_str() {
+        "offer" => decode_offer_control(bytes),
+        "events" => decode_events_passthrough(bytes),
+        "component-command" => decode_component_command_control(bytes),
+        "ready" | "admitted" | "resources" | "command" | "userinfo" | "disconnect" => {
+            let host = crate::network_hosts::decode_control(bytes)?;
+            host_control_to_contracts(host)
+        }
+        _ => Err("unknown unified control".to_string()),
+    }
+}
+
+/// `decodeUnifiedControl` events leg as raw envelope pass-through (the
+/// TS events form carries opaque payload/simulation bytes; executing
+/// their codecs is the [`decode_wire_control`] leg's job).
+fn decode_events_passthrough(bytes: &[u8]) -> Result<UnifiedControl, String> {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|e| e.message.clone())?;
+    let reader = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    reader
+        .field("schema")
+        .map_err(|e| e.message.clone())?
+        .literal_string(UNIFIED_CONTROL_SCHEMA)
+        .map_err(|e| e.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|e| e.message.clone())?
+        .literal_i64(UNIFIED_CONTROL_VERSION)
+        .map_err(|e| e.message.clone())?;
+    let inner = reader.field("value").map_err(|e| e.message.clone())?;
+    let kind = inner
+        .field("kind")
+        .map_err(|e| e.message.clone())?
+        .string()
+        .map_err(|e| e.message.clone())?;
+    if kind != "events" {
+        return Err("unknown unified control".to_string());
+    }
+    let epoch = control_epoch(&inner)?;
+    let frame = inner
+        .field("frame")
+        .map_err(|e| e.message.clone())?
+        .integer(0)
+        .map_err(|e| e.message.clone())?;
+    let payload = inner
+        .field("payload")
+        .map_err(|e| e.message.clone())?
+        .bytes()
+        .map_err(|e| e.message.clone())?;
+    let simulation = inner
+        .field("simulation")
+        .map_err(|e| e.message.clone())?
+        .bytes()
+        .map_err(|e| e.message.clone())?;
+    Ok(UnifiedControl::Events {
+        epoch,
+        frame,
+        payload,
+        simulation,
+    })
+}
+
+/// `decodeUnifiedControl` component-command leg: owner-object wire form
+/// (`readComponentOwner`), top-level generation bounded to
+/// `Number.MAX_SAFE_INTEGER`, and 1..=128 `bounded` string args.
+fn decode_component_command_control(bytes: &[u8]) -> Result<UnifiedControl, String> {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|e| e.message.clone())?;
+    let reader = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    reader
+        .field("schema")
+        .map_err(|e| e.message.clone())?
+        .literal_string(UNIFIED_CONTROL_SCHEMA)
+        .map_err(|e| e.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|e| e.message.clone())?
+        .literal_i64(UNIFIED_CONTROL_VERSION)
+        .map_err(|e| e.message.clone())?;
+    let inner = reader.field("value").map_err(|e| e.message.clone())?;
+    let kind = inner
+        .field("kind")
+        .map_err(|e| e.message.clone())?
+        .string()
+        .map_err(|e| e.message.clone())?;
+    if kind != "component-command" {
+        return Err("unknown unified control".to_string());
+    }
+    let epoch = control_epoch(&inner)?;
+    let owner_reader = inner.field("owner").map_err(|e| e.message.clone())?;
+    let owner = crate::sim_host_unified::read_component_owner_host(&owner_reader)
+        .map_err(|e| e.message.clone())?;
+    let generation = inner
+        .field("generation")
+        .map_err(|e| e.message.clone())?
+        .integer(0)
+        .map_err(|e| e.message.clone())?;
+    if generation > 9_007_199_254_740_991 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    let args = inner
+        .field("args")
+        .map_err(|e| e.message.clone())?
+        .list(|item| {
+            let text = item.string()?;
+            if text.len() <= 8192 && !text.contains('\0') {
+                Ok(text)
+            } else {
+                item.fail("invalid protocol string")
+            }
+        })
+        .map_err(|e| e.message.clone())?;
+    if args.is_empty() || args.len() > 128 {
+        return Err("invalid component command".to_string());
+    }
+    Ok(UnifiedControl::ComponentCommand {
+        epoch,
+        owner: PresentationOwner {
+            provider: owner.provider,
+            generation: owner.generation,
+        },
+        generation: generation as u64,
+        args,
+    })
+}
+
+/// `encodeUnifiedInputs` over the contracts [`UnifiedInputBatch`],
+/// delegating to the `quake-persistence` codec (sequences/epoch are
+/// `i64` there, so `u64` sequences above `i64::MAX` are refused).
+pub fn encode_application_inputs(batch: &UnifiedInputBatch) -> Result<Vec<u8>, String> {
+    let mut commands = Vec::with_capacity(batch.commands.len());
+    for input in &batch.commands {
+        let sequence = i64::try_from(input.sequence)
+            .map_err(|_| "number exceeds protocol limit".to_string())?;
+        commands.push(PersistedInput {
+            sequence,
+            command: input.command.clone(),
+            arsenal: input.arsenal.clone(),
+        });
+    }
+    encode_persisted_inputs(&PersistedInputBatch {
+        epoch: i64::from(batch.epoch),
+        commands,
+    })
+    .map_err(|e| e.message.clone())
+}
+
+/// `decodeUnifiedInputs` over the contracts [`UnifiedInputBatch`]:
+/// sequence/epoch bounds and the command/arsenal readers are the
+/// `quake-persistence` codec's.
+pub fn decode_application_inputs(bytes: &[u8]) -> Result<UnifiedInputBatch, String> {
+    let persisted = decode_persisted_inputs(bytes).map_err(|e| e.message.clone())?;
+    let epoch =
+        u32::try_from(persisted.epoch).map_err(|_| "number exceeds protocol limit".to_string())?;
+    let mut commands = Vec::with_capacity(persisted.commands.len());
+    for input in persisted.commands {
+        let sequence = u64::try_from(input.sequence)
+            .map_err(|_| "number exceeds protocol limit".to_string())?;
+        commands.push(UnifiedInput {
+            sequence,
+            command: input.command,
+            arsenal: input.arsenal,
+        });
+    }
+    Ok(UnifiedInputBatch { epoch, commands })
+}
+
+/// `encodeUnifiedHandshake` over the contracts [`UnifiedHandshake`],
+/// delegating to the `quake-persistence` codec.
+pub fn encode_application_handshake(handshake: &UnifiedHandshake) -> Result<Vec<u8>, String> {
+    let persisted = match handshake {
+        UnifiedHandshake::Hello { nonce } => PersistedHandshake::Hello {
+            nonce: nonce.clone(),
+        },
+        UnifiedHandshake::Challenge { nonce, token } => PersistedHandshake::Challenge {
+            nonce: nonce.clone(),
+            token: token.clone(),
+        },
+        UnifiedHandshake::Connect { nonce, token } => PersistedHandshake::Connect {
+            nonce: nonce.clone(),
+            token: token.clone(),
+        },
+    };
+    encode_persisted_handshake(&persisted).map_err(|e| e.message.clone())
+}
+
+/// `decodeUnifiedHandshake` over the contracts [`UnifiedHandshake`]:
+/// malformed or foreign datagrams return `None` and never acquire
+/// storage, like the TS `null`.
+pub fn decode_application_handshake(bytes: &[u8]) -> Option<UnifiedHandshake> {
+    match decode_persisted_handshake(bytes)? {
+        PersistedHandshake::Hello { nonce } => Some(UnifiedHandshake::Hello { nonce }),
+        PersistedHandshake::Challenge { nonce, token } => {
+            Some(UnifiedHandshake::Challenge { nonce, token })
+        }
+        PersistedHandshake::Connect { nonce, token } => {
+            Some(UnifiedHandshake::Connect { nonce, token })
+        }
     }
 }

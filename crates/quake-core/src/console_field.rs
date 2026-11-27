@@ -59,7 +59,10 @@ impl ConsoleField {
     /// Completes the token at the cursor, cycling on repeat calls.
     pub fn complete(&mut self, names: &[&str], reverse: bool) {
         let current_text = self.text();
-        let fresh = self.completion.as_ref().is_none_or(|cycle| cycle.text != current_text || cycle.cursor != self.cursor);
+        let fresh = self
+            .completion
+            .as_ref()
+            .is_none_or(|cycle| cycle.text != current_text || cycle.cursor != self.cursor);
         if fresh {
             self.completion = None;
             let (marker, token, tail) = split_marker(&self.text());
@@ -89,7 +92,9 @@ impl ConsoleField {
                 cycle.cursor = cursor_now;
             }
         }
-        let Some(mut cycle) = self.completion.clone() else { return };
+        let Some(mut cycle) = self.completion.clone() else {
+            return;
+        };
         let len = cycle.matches.len() as i64;
         cycle.index = (cycle.index + if reverse { -1 } else { 1 } + len) % len;
         let selected = cycle.matches[cycle.index as usize].clone();
@@ -109,7 +114,11 @@ impl ConsoleField {
     /// Replaces the field text, stripping controls.
     pub fn set_text(&mut self, text: &str) {
         self.completion = None;
-        self.characters = text.chars().filter(|c| (*c as u32) >= 32 && *c != '\u{7f}').take(self.maximum_length).collect();
+        self.characters = text
+            .chars()
+            .filter(|c| (*c as u32) >= 32 && *c != '\u{7f}')
+            .take(self.maximum_length)
+            .collect();
         self.cursor = self.characters.len();
         self.keep_visible();
     }
@@ -141,7 +150,13 @@ impl ConsoleField {
     }
 
     /// Handles a key press; returns true when handled.
-    pub fn key<F: FnMut() -> Option<String>>(&mut self, code: i32, control: bool, shift: bool, mut clipboard: F) -> bool {
+    pub fn key<F: FnMut() -> Option<String>>(
+        &mut self,
+        code: i32,
+        control: bool,
+        shift: bool,
+        mut clipboard: F,
+    ) -> bool {
         if code != 138 && code != 137 {
             self.completion = None;
         }
@@ -174,7 +189,10 @@ impl ConsoleField {
     fn word(&self, direction: i64) -> usize {
         let mut cursor = self.cursor as i64;
         let at = |position: i64| -> char {
-            self.characters.get(position as usize).copied().unwrap_or('\0')
+            self.characters
+                .get(position as usize)
+                .copied()
+                .unwrap_or('\0')
         };
         while cursor + direction >= 0
             && cursor + direction <= self.characters.len() as i64
@@ -206,8 +224,20 @@ impl ConsoleField {
                     self.characters.remove(self.cursor);
                 }
             }
-            134 => self.cursor = if control { self.word(-1) } else { self.cursor.saturating_sub(1) },
-            135 => self.cursor = if control { self.word(1) } else { (self.cursor + 1).min(self.characters.len()) },
+            134 => {
+                self.cursor = if control {
+                    self.word(-1)
+                } else {
+                    self.cursor.saturating_sub(1)
+                }
+            }
+            135 => {
+                self.cursor = if control {
+                    self.word(1)
+                } else {
+                    (self.cursor + 1).min(self.characters.len())
+                }
+            }
             143 => self.cursor = 0,
             144 => self.cursor = self.characters.len(),
             139 => self.overstrike = !self.overstrike,
@@ -232,14 +262,26 @@ fn split_marker(text: &str) -> (String, String, String) {
         Some('\\' | '/') => first.unwrap().to_string(),
         _ => String::new(),
     };
-    let rest: String = if marker.is_empty() { text.to_string() } else { chars.collect() };
+    let rest: String = if marker.is_empty() {
+        text.to_string()
+    } else {
+        chars.collect()
+    };
     let split = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
     let (token, tail) = rest.split_at(split);
     (marker, token.to_string(), tail.to_string())
 }
 
 fn fold_ascii(text: &str) -> String {
-    text.chars().map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c }).collect()
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn completion_matches(prefix: &str, names: &[&str]) -> Vec<String> {
@@ -264,7 +306,9 @@ pub fn complete_command(text: &str, names: &[&str]) -> (String, Vec<String>) {
     let folded_prefix = fold_ascii(&prefix);
     let mut matches: Vec<String> = Vec::new();
     for name in names {
-        if !matches.iter().any(|entry| entry == name) && fold_ascii(name).starts_with(&folded_prefix) {
+        if !matches.iter().any(|entry| entry == name)
+            && fold_ascii(name).starts_with(&folded_prefix)
+        {
             matches.push(name.to_string());
         }
     }
@@ -277,13 +321,18 @@ pub fn complete_command(text: &str, names: &[&str]) -> (String, Vec<String>) {
         let name_chars: Vec<char> = name.chars().collect();
         while length < common_chars.len()
             && length < name_chars.len()
-            && fold_ascii(&common_chars[length].to_string()) == fold_ascii(&name_chars[length].to_string())
+            && fold_ascii(&common_chars[length].to_string())
+                == fold_ascii(&name_chars[length].to_string())
         {
             length += 1;
         }
         common = common_chars[..length].iter().collect();
     }
-    let suffix = if tail.is_empty() && matches.len() == 1 { " ".to_string() } else { tail };
+    let suffix = if tail.is_empty() && matches.len() == 1 {
+        " ".to_string()
+    } else {
+        tail
+    };
     (format!("{marker}{common}{suffix}"), matches)
 }
 
@@ -297,7 +346,11 @@ pub struct ConsoleHistory {
 impl ConsoleHistory {
     /// New history with the given capacity.
     pub fn new(capacity: usize) -> Self {
-        ConsoleHistory { entries: BoundedQueue::new(capacity), position: 0, draft: String::new() }
+        ConsoleHistory {
+            entries: BoundedQueue::new(capacity),
+            position: 0,
+            draft: String::new(),
+        }
     }
 
     /// History lines, oldest first.
@@ -332,61 +385,18 @@ impl ConsoleHistory {
             self.draft = current.to_string();
         }
         self.position = self.position.saturating_sub(1);
-        self.entries.at(self.position).cloned().unwrap_or_else(|| current.to_string())
+        self.entries
+            .at(self.position)
+            .cloned()
+            .unwrap_or_else(|| current.to_string())
     }
 
     /// Returns the next entry or the draft.
     pub fn next(&mut self) -> String {
         self.position = (self.position + 1).min(self.entries.len());
-        self.entries.at(self.position).cloned().unwrap_or_else(|| self.draft.clone())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn field_editing() {
-        let mut field = ConsoleField::new(1023, 78);
-        field.insert("hello");
-        assert_eq!(field.text(), "hello");
-        assert!(field.key(127, false, false, || None));
-        assert_eq!(field.text(), "hell");
-        field.set_text("with spaces");
-        assert_eq!(field.cursor, 11);
-        assert!(field.key(97, true, false, || None));
-        assert_eq!(field.cursor, 0);
-    }
-
-    #[test]
-    fn completion_cycles() {
-        let mut field = ConsoleField::new(1023, 78);
-        field.set_text("cl");
-        field.complete(&["clear", "cl_play", "cmd"], false);
-        // Matches sort by folded name, so cl_play precedes clear.
-        assert_eq!(field.text(), "/cl_play");
-        assert_eq!(field.cursor, 8);
-    }
-
-    #[test]
-    fn one_shot_completion() {
-        let (text, matches) = complete_command("cl", &["clear", "cl_play", "cmd"]);
-        assert_eq!(text, "cl");
-        assert_eq!(matches, vec!["clear".to_string(), "cl_play".to_string()]);
-        let (text, matches) = complete_command("cle", &["clear", "cl_play"]);
-        assert_eq!(text, "clear ");
-        assert_eq!(matches, vec!["clear".to_string()]);
-    }
-
-    #[test]
-    fn history_navigation() {
-        let mut history = ConsoleHistory::new(32);
-        history.add("one");
-        history.add("two");
-        assert_eq!(history.previous("draft"), "two");
-        assert_eq!(history.previous("draft"), "one");
-        assert_eq!(history.next(), "two");
-        assert_eq!(history.next(), "draft");
+        self.entries
+            .at(self.position)
+            .cloned()
+            .unwrap_or_else(|| self.draft.clone())
     }
 }

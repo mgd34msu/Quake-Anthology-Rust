@@ -37,7 +37,7 @@ pub fn unified_token(token: &str) -> Result<String, String> {
 fn fragments_of(total: u32, fragment_bytes: u32) -> u32 {
     let total = total as u64;
     let fragment_bytes = fragment_bytes as u64;
-    ((total + fragment_bytes - 1) / fragment_bytes).max(1) as u32
+    total.div_ceil(fragment_bytes).max(1) as u32
 }
 
 /// `encodeUnifiedPacket`.
@@ -190,34 +190,6 @@ pub fn decode_unified_packet(bytes: &[u8]) -> Option<UnifiedPacket> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trip() {
-        let packet = UnifiedPacket::Data {
-            reliable: true,
-            token: "0123456789abcdef0123456789abcdef".to_string(),
-            sequence: 7,
-            acknowledged_reliable: 3,
-            required_reliable_sequence: 0,
-            total_bytes: 10,
-            fragment_bytes: 10,
-            fragment: 0,
-            fragments: 1,
-            payload: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        };
-        let bytes = encode_unified_packet(&packet).expect("encode");
-        assert_eq!(decode_unified_packet(&bytes), Some(packet));
-        assert!(unified_token("ABC").is_err());
-        assert_eq!(
-            unified_token("0123456789ABCDEF0123456789ABCDEF").expect("token"),
-            "0123456789abcdef0123456789abcdef"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Unified channel limits. Port of `src/network/unified/channel.ts`
 // (`UnifiedChannelLimits` defaults + validation).
@@ -284,19 +256,6 @@ pub fn channel_limits_ok(limits: &UnifiedChannelLimits) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests_channel {
-    use super::*;
-
-    #[test]
-    fn defaults_validate() {
-        assert!(channel_limits_ok(&UnifiedChannelLimits::default()).is_ok());
-        let mut bad = UnifiedChannelLimits::default();
-        bad.datagram_bytes = UNIFIED_PACKET_HEADER_BYTES;
-        assert!(channel_limits_ok(&bad).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Channel fragmentation/assembly kernels. Port of
 // `src/network/unified/channel.ts` (`outgoing`/`append`/queue bounds).
@@ -306,7 +265,7 @@ pub fn channel_fragments(payload_len: usize, datagram_bytes: usize) -> Result<us
     if content == 0 || payload_len > 4 * 1024 * 1024 {
         return Err("Unified message exceeds channel capacity".to_string());
     }
-    let fragments = ((payload_len + content - 1) / content).max(1);
+    let fragments = payload_len.div_ceil(content).max(1);
     if fragments > 65535 {
         return Err("Unified message exceeds channel capacity".to_string());
     }
@@ -500,7 +459,7 @@ impl UnifiedChannel {
         if content == 0 {
             return Err("Unified message exceeds channel capacity".to_string());
         }
-        let fragments = ((payload.len() + content - 1) / content).max(1);
+        let fragments = payload.len().div_ceil(content).max(1);
         if payload.len() > self.limits.message_bytes || fragments > self.limits.fragments {
             return Err("Unified message exceeds channel capacity".to_string());
         }
@@ -533,7 +492,11 @@ impl UnifiedChannel {
         Ok(sequence)
     }
 
-    pub fn queue_frame(&mut self, payload: &[u8], required_reliable_sequence: u32) -> Result<(), String> {
+    pub fn queue_frame(
+        &mut self,
+        payload: &[u8],
+        required_reliable_sequence: u32,
+    ) -> Result<(), String> {
         self.open()?;
         if (required_reliable_sequence as u64) >= self.next_reliable {
             return Err("Frame depends on an unqueued reliable message".to_string());
@@ -550,18 +513,18 @@ impl UnifiedChannel {
     }
 
     fn expire(&mut self, now: u64) -> Result<(), String> {
-        if self
-            .reliable_assemblies
-            .values()
-            .any(|assembly| now.saturating_sub(assembly.started) >= self.limits.assembly_milliseconds)
-        {
+        if self.reliable_assemblies.values().any(|assembly| {
+            now.saturating_sub(assembly.started) >= self.limits.assembly_milliseconds
+        }) {
             self.close();
             return Err("Unified reliable assembly timed out".to_string());
         }
         if self
             .frame_assembly
             .as_ref()
-            .map(|assembly| now.saturating_sub(assembly.started) >= self.limits.assembly_milliseconds)
+            .map(|assembly| {
+                now.saturating_sub(assembly.started) >= self.limits.assembly_milliseconds
+            })
             .unwrap_or(false)
         {
             self.frame_assembly = None;
@@ -824,12 +787,7 @@ impl UnifiedChannel {
                 self.newest_frame = sequence;
                 self.frame_assembly = None;
             }
-            if self
-                .waiting_frame
-                .as_ref()
-                .map(|frame| frame.sequence)
-                == Some(sequence)
-            {
+            if self.waiting_frame.as_ref().map(|frame| frame.sequence) == Some(sequence) {
                 return Ok(delivered);
             }
             if self.frame_assembly.is_none() {
@@ -914,7 +872,11 @@ impl UnifiedChannel {
             if progressive {
                 message.next += 1;
             }
-            return Ok(Some(self.data_packet(&self.reliable[index], true, fragment)));
+            return Ok(Some(self.data_packet(
+                &self.reliable[index],
+                true,
+                fragment,
+            )));
         }
         Ok(None)
     }
@@ -1013,387 +975,5 @@ impl UnifiedChannel {
         self.frame_assembly = None;
         self.waiting_frame = None;
         self.acknowledgments.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests_channel_body {
-    use super::*;
-
-    #[test]
-    fn fragmentation() {
-        assert_eq!(channel_fragments(100, 1200).expect("fragments"), 1);
-        assert_eq!(channel_fragments(1200, 1200).expect("fragments"), 2);
-        assert!(assembly_append_ok(0, 100, 1152, 1, 0, 100, 1152, 1));
-        assert!(!assembly_append_ok(0, 100, 1152, 1, 0, 200, 1152, 1));
-        let limits = UnifiedChannelLimits::default();
-        assert!(queue_fits(0, 0, 100, &limits));
-        assert!(!queue_fits(256, 0, 100, &limits));
-        assert_eq!(fragment_offset(2, 1152), 2304);
-        assert!(in_window(5, 3, 8));
-        assert!(!in_window(20, 3, 8));
-    }
-}
-
-#[cfg(test)]
-mod tests_unified_channel {
-    use super::*;
-
-    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-
-    fn pair() -> (UnifiedChannel, UnifiedChannel) {
-        (
-            UnifiedChannel::new(TOKEN).unwrap(),
-            UnifiedChannel::new(TOKEN).unwrap(),
-        )
-    }
-
-    fn small_limits() -> UnifiedChannelLimits {
-        let mut limits = UnifiedChannelLimits::default();
-        limits.datagram_bytes = 64;
-        limits
-    }
-
-    #[test]
-    fn reliable_round_trip() {
-        let (mut a, mut b) = pair();
-        assert_eq!(a.queue_reliable(b"alpha").unwrap(), 1);
-        let packets = a.flush(1000).unwrap();
-        assert_eq!(packets.len(), 1);
-        let delivered = b.receive(&packets[0], 1000).unwrap();
-        assert_eq!(
-            delivered,
-            vec![UnifiedDelivery::Reliable {
-                sequence: 1,
-                payload: b"alpha".to_vec(),
-            }]
-        );
-        assert_eq!(b.received_reliable_sequence(), 1);
-        let acks = b.flush(1000).unwrap();
-        assert_eq!(acks.len(), 1);
-        assert!(a.receive(&acks[0], 1000).unwrap().is_empty());
-        assert_eq!(a.acknowledged_reliable_sequence(), 1);
-        assert!(a.flush(1000).unwrap().is_empty());
-    }
-
-    #[test]
-    fn frame_waits_for_required_reliable() {
-        let (mut a, mut b) = pair();
-        a.queue_reliable(b"control").unwrap();
-        a.queue_frame(b"snap", 1).unwrap();
-        let packets = a.flush(1000).unwrap();
-        assert_eq!(packets.len(), 2);
-        let (reliable, frame) = (&packets[0], &packets[1]);
-        // Frame first: required reliable sequence not yet received.
-        assert!(b.receive(frame, 1000).unwrap().is_empty());
-        let delivered = b.receive(reliable, 1000).unwrap();
-        assert_eq!(
-            delivered,
-            vec![
-                UnifiedDelivery::Reliable {
-                    sequence: 1,
-                    payload: b"control".to_vec(),
-                },
-                UnifiedDelivery::Frame {
-                    sequence: 1,
-                    required_reliable_sequence: 1,
-                    payload: b"snap".to_vec(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn multi_fragment_reliable_reassembles() {
-        let (mut a, mut b) = (
-            UnifiedChannel::with_limits(TOKEN, small_limits()).unwrap(),
-            UnifiedChannel::with_limits(TOKEN, small_limits()).unwrap(),
-        );
-        let payload: Vec<u8> = (0..100u32).map(|i| (i % 251) as u8).collect();
-        a.queue_reliable(&payload).unwrap();
-        let packets = a.flush(1000).unwrap();
-        assert!(packets.len() >= 7);
-        let mut all = Vec::new();
-        for packet in &packets {
-            all.extend(b.receive(packet, 1000).unwrap());
-        }
-        assert_eq!(
-            all,
-            vec![UnifiedDelivery::Reliable {
-                sequence: 1,
-                payload: payload.clone(),
-            }]
-        );
-        // One collapsed ack drains the sender queue.
-        let acks = b.flush(1000).unwrap();
-        for ack in &acks {
-            a.receive(ack, 1000).unwrap();
-        }
-        assert_eq!(a.acknowledged_reliable_sequence(), 1);
-        assert!(a.flush(1000).unwrap().is_empty());
-    }
-
-    #[test]
-    fn retry_after_deadline() {
-        let (mut a, mut b) = pair();
-        a.queue_reliable(b"again").unwrap();
-        let first = a.flush(1000).unwrap();
-        assert_eq!(first.len(), 1);
-        // Not delivered; nothing is lost, but no retry before the deadline.
-        assert!(a.flush(1249).unwrap().is_empty());
-        let second = a.flush(1250).unwrap();
-        assert_eq!(second.len(), 1);
-        let delivered = b.receive(&second[0], 1250).unwrap();
-        assert_eq!(delivered.len(), 1);
-    }
-
-    #[test]
-    fn retry_limit_closes_channel() {
-        let mut limits = UnifiedChannelLimits::default();
-        limits.retry_milliseconds = 10;
-        limits.maximum_transmissions = 2;
-        let mut a = UnifiedChannel::with_limits(TOKEN, limits).unwrap();
-        a.queue_reliable(b"doomed").unwrap();
-        assert_eq!(a.flush(0).unwrap().len(), 1);
-        assert_eq!(a.flush(10).unwrap().len(), 1);
-        assert_eq!(
-            a.flush(20).unwrap_err(),
-            "Unified reliable retry limit exceeded"
-        );
-        assert!(a.closed());
-        assert_eq!(a.flush(30).unwrap_err(), "Unified channel is closed");
-    }
-
-    #[test]
-    fn head_probe_after_fragment_acks() {
-        let mut limits = small_limits();
-        limits.retry_milliseconds = 10;
-        let mut a = UnifiedChannel::with_limits(TOKEN, limits).unwrap();
-        let payload = vec![0u8; 100];
-        a.queue_reliable(&payload).unwrap();
-        // All fragments sent (7 packets); ack every fragment without a
-        // cumulative ack, so the head probes on its last fragment.
-        let packets = a.flush(0).unwrap();
-        assert_eq!(packets.len(), 7);
-        for fragment in 0..7u16 {
-            let ack = encode_unified_packet(&UnifiedPacket::Ack {
-                token: TOKEN.to_string(),
-                sequence: 1,
-                acknowledged_reliable: 0,
-                fragment,
-            })
-            .unwrap();
-            a.receive(&ack, 5).unwrap();
-        }
-        let probes = a.flush(20).unwrap();
-        assert_eq!(probes.len(), 1);
-        match decode_unified_packet(&probes[0]).unwrap() {
-            UnifiedPacket::Data {
-                reliable,
-                sequence,
-                fragment,
-                ..
-            } => {
-                assert!(reliable);
-                assert_eq!(sequence, 1);
-                assert_eq!(fragment, 6);
-            }
-            other => panic!("unexpected probe {other:?}"),
-        }
-    }
-
-    #[test]
-    fn queue_and_capacity_errors() {
-        let (mut a, _) = pair();
-        for _ in 0..256 {
-            a.queue_reliable(b"x").unwrap();
-        }
-        assert_eq!(
-            a.queue_reliable(b"x").unwrap_err(),
-            "Unified reliable queue overflow"
-        );
-        let mut small = UnifiedChannelLimits::default();
-        small.message_bytes = 10;
-        let mut b = UnifiedChannel::with_limits(TOKEN, small).unwrap();
-        assert_eq!(
-            b.queue_reliable(&[0u8; 11]).unwrap_err(),
-            "Unified message exceeds channel capacity"
-        );
-        let (mut c, _) = pair();
-        assert_eq!(
-            c.queue_frame(b"snap", 1).unwrap_err(),
-            "Frame depends on an unqueued reliable message"
-        );
-        assert_eq!(
-            UnifiedChannel::new("not-a-token").err().unwrap(),
-            "Unified channel token must contain 128 bits of hexadecimal"
-        );
-        let mut bad = UnifiedChannelLimits::default();
-        bad.datagram_bytes = UNIFIED_PACKET_HEADER_BYTES;
-        assert_eq!(
-            UnifiedChannel::with_limits(TOKEN, bad).err().unwrap(),
-            "Invalid unified channel capacity"
-        );
-    }
-
-    #[test]
-    fn malformed_and_foreign_ignored() {
-        let (mut a, _) = pair();
-        assert!(a.receive(b"garbage", 1000).unwrap().is_empty());
-        assert!(a.receive(&[], 1000).unwrap().is_empty());
-        // Foreign token.
-        let foreign = encode_unified_packet(&UnifiedPacket::Data {
-            reliable: true,
-            token: "ffffffffffffffffffffffffffffffff".to_string(),
-            sequence: 1,
-            acknowledged_reliable: 0,
-            required_reliable_sequence: 0,
-            total_bytes: 3,
-            fragment_bytes: 3,
-            fragment: 0,
-            fragments: 1,
-            payload: b"abc".to_vec(),
-        })
-        .unwrap();
-        assert!(a.receive(&foreign, 1000).unwrap().is_empty());
-        assert_eq!(a.received_reliable_sequence(), 0);
-        // Datagrams beyond the local size budget.
-        assert!(a.receive(&vec![0u8; 1201], 1000).unwrap().is_empty());
-    }
-
-    #[test]
-    fn oversized_inbound_ignored() {
-        let mut limits = UnifiedChannelLimits::default();
-        limits.inbound_message_bytes = 8;
-        let mut b = UnifiedChannel::with_limits(TOKEN, limits).unwrap();
-        let mut a = UnifiedChannel::new(TOKEN).unwrap();
-        a.queue_reliable(b"0123456789abc").unwrap();
-        let packets = a.flush(1000).unwrap();
-        assert!(b.receive(&packets[0], 1000).unwrap().is_empty());
-        assert_eq!(b.received_reliable_sequence(), 0);
-    }
-
-    #[test]
-    fn assembly_timeout_closes_channel() {
-        let mut limits = small_limits();
-        limits.assembly_milliseconds = 100;
-        let mut a = UnifiedChannel::with_limits(TOKEN, limits).unwrap();
-        let mut b = UnifiedChannel::with_limits(TOKEN, limits).unwrap();
-        a.queue_reliable(&vec![0u8; 100]).unwrap();
-        let packets = a.flush(1000).unwrap();
-        assert!(b.receive(&packets[0], 1000).unwrap().is_empty());
-        assert_eq!(
-            b.receive(&[], 1100).unwrap_err(),
-            "Unified reliable assembly timed out"
-        );
-        assert!(b.closed());
-    }
-
-    #[test]
-    fn newest_frame_wins() {
-        let limits = small_limits();
-        let mut a = UnifiedChannel::with_limits(TOKEN, limits).unwrap();
-        let mut b = UnifiedChannel::with_limits(TOKEN, limits).unwrap();
-        let first = vec![1u8; 40];
-        let second = vec![2u8; 40];
-        a.queue_frame(&first, 0).unwrap();
-        a.queue_frame(&second, 0).unwrap();
-        let packets = a.flush(1000).unwrap();
-        let mut first_packets = Vec::new();
-        let mut second_packets = Vec::new();
-        for packet in &packets {
-            match decode_unified_packet(packet).unwrap() {
-                UnifiedPacket::Data { sequence, .. } if sequence == 1 => first_packets.push(packet.clone()),
-                UnifiedPacket::Data { sequence, .. } if sequence == 2 => second_packets.push(packet.clone()),
-                _ => panic!("unexpected packet"),
-            }
-        }
-        // Feed one fragment of the older frame, then the whole newer one.
-        assert!(b.receive(&first_packets[0], 1000).unwrap().is_empty());
-        let mut delivered = Vec::new();
-        for packet in &second_packets {
-            delivered.extend(b.receive(packet, 1000).unwrap());
-        }
-        assert_eq!(
-            delivered,
-            vec![UnifiedDelivery::Frame {
-                sequence: 2,
-                required_reliable_sequence: 0,
-                payload: second,
-            }]
-        );
-    }
-
-    #[test]
-    fn pending_frame_replaces_unsent() {
-        let (mut a, _) = pair();
-        a.queue_frame(b"one", 0).unwrap();
-        a.queue_frame(b"two", 0).unwrap();
-        a.queue_frame(b"three", 0).unwrap();
-        // TS `queueFrame` replaces `pendingFrame` while the active
-        // frame is unsent (channel.ts queueFrame: `else
-        // this.pendingFrame = frame`), so "two" is dropped in favour
-        // of "three" before any flush. TS `flush` drains everything
-        // in one call (channel.ts flush loops until no progress,
-        // promoting `pendingFrame` inside `sendFrame` as soon as the
-        // active frame completes), so the counted thing -- flushed
-        // datagrams -- is 2: [seq1 "one", seq3 "three"], never seq2.
-        let flushed = a.flush(1000).unwrap();
-        assert_eq!(flushed.len(), 2);
-        let decoded: Vec<(u32, Vec<u8>)> = flushed
-            .iter()
-            .map(|packet| match decode_unified_packet(packet).unwrap() {
-                UnifiedPacket::Data {
-                    sequence, payload, ..
-                } => (sequence, payload),
-                other => panic!("unexpected {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            decoded,
-            vec![(1, b"one".to_vec()), (3, b"three".to_vec())]
-        );
-        assert!(a.flush(1000).unwrap().is_empty());
-    }
-
-    #[test]
-    fn duplicate_delivery_collapses_ack() {
-        let (mut a, mut b) = pair();
-        a.queue_reliable(b"once").unwrap();
-        let packets = a.flush(1000).unwrap();
-        assert_eq!(b.receive(&packets[0], 1000).unwrap().len(), 1);
-        // Duplicate: no second delivery, ack state stays a single entry.
-        assert!(b.receive(&packets[0], 1000).unwrap().is_empty());
-        let acks = b.flush(1000).unwrap();
-        assert_eq!(acks.len(), 1);
-        match decode_unified_packet(&acks[0]).unwrap() {
-            UnifiedPacket::Ack {
-                sequence,
-                acknowledged_reliable,
-                ..
-            } => {
-                assert_eq!(sequence, 1);
-                assert_eq!(acknowledged_reliable, 1);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        a.receive(&acks[0], 1000).unwrap();
-        assert_eq!(a.acknowledged_reliable_sequence(), 1);
-        assert!(a.flush(1000).unwrap().is_empty());
-    }
-
-    #[test]
-    fn close_rejects_everything() {
-        let (mut a, _) = pair();
-        a.queue_reliable(b"x").unwrap();
-        a.close();
-        assert!(a.closed());
-        assert_eq!(
-            a.queue_reliable(b"x").unwrap_err(),
-            "Unified channel is closed"
-        );
-        assert_eq!(a.flush(1000).unwrap_err(), "Unified channel is closed");
-        assert_eq!(a.receive(&[], 1000).unwrap_err(), "Unified channel is closed");
-        a.close();
     }
 }

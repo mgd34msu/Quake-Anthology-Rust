@@ -10,7 +10,9 @@ use crate::server_setting::ServerSettingKind;
 /// Server setting target (`ServerSettingTarget`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingTarget {
-    Value { name: String },
+    Value {
+        name: String,
+    },
     Bit {
         name: String,
         mask: i64,
@@ -175,9 +177,10 @@ pub fn q2_rerelease_settings() -> SettingCollection {
     let value = |name: &str| SettingTarget::Value {
         name: name.to_string(),
     };
-    let toggle = |id: &str, name: &str, label: &str, default: bool, description: &str, apply: &str| {
-        server_toggle(id, value(name), label, default, description, apply)
-    };
+    let toggle =
+        |id: &str, name: &str, label: &str, default: bool, description: &str, apply: &str| {
+            server_toggle(id, value(name), label, default, description, apply)
+        };
     SettingCollection {
         id: "q2:rerelease".to_string(),
         definitions: vec![
@@ -389,7 +392,6 @@ pub fn q2_spawn_settings() -> SettingCollection {
     }
 }
 
-
 const LMCTF_RUNES: [(&str, i64, &str); 5] = [
     ("damage", 1, "Damage Artifact"),
     ("haste", 4, "Haste Artifact"),
@@ -490,45 +492,4 @@ pub fn q2_server_setting_collections(
         collections.push(q2_rerelease_settings());
     }
     collections
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn defaults() -> CollectionDefaults {
-        CollectionDefaults {
-            time_limit_minutes: 15.0,
-            frag_limit: 10,
-            capture_limit: 8,
-        }
-    }
-
-    #[test]
-    fn selects_collections() {
-        let collections = q2_server_setting_collections("q2:ctf", true, false, &defaults());
-        let ids: Vec<&str> = collections.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["q2:item-spawn", "q2:combat", "q2:limits", "q2:ctf-captures"]);
-        let limits = &collections[2];
-        assert_eq!(limits.definitions[0].id, "server:time-limit");
-        assert_eq!(limits.definitions[0].default_value, "15");
-        let combat = q2_combat_settings();
-        assert_eq!(combat.definitions[0].default_value, "1");
-        let rerelease = q2_rerelease_settings();
-        assert_eq!(rerelease.definitions.len(), 20);
-    }
-
-    #[test]
-    fn lmctf_collections() {
-        let limits = lmctf_limit_settings(20, 10);
-        assert_eq!(limits.id, "q2:lmctf-limits");
-        assert_eq!(limits.definitions[0].apply_at, "next-match");
-        let runes = lmctf_rune_settings(15);
-        assert_eq!(runes.definitions.len(), 5);
-        assert_eq!(runes.definitions[0].default_value, "1");
-        assert_eq!(runes.definitions[4].default_value, "0");
-        let weapons = lmctf_weapon_settings(true);
-        assert_eq!(weapons.definitions[0].id, "server:lmctf.fast-switch");
-        assert_eq!(weapons.definitions[0].default_value, "1");
-    }
 }

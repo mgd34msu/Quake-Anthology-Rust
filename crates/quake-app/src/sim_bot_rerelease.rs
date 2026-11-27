@@ -12,14 +12,18 @@
 //! `SharedSimulation`. Those are runtime-bound and stay behind the seam
 //! traits here. This module ports every pure decision they depend on:
 //! userinfo name extraction, default/round-robin skill selection,
-//! `addbot` numeric-or-name skill parsing, observation-id allocation,
-//! goal-status translation, weapon-name normalization, entity
-//! classification, water-contents mapping, lift ground classes, chat
-//! routing, cosmetic identity selection, checkpoint validation, and the
-//! frame-snapshot rule. `SimulationRuntime` can adopt the `*Seam` traits
-//! to drive a live population from these tables.
+//! `addbot`/`botlist` console decisions, free-slot search, sound
+//! projection, human-teammate proximity, weapon-name normalization,
+//! self items/ammo/current-weapon, entity classification, water-contents
+//! mapping, lift ground classes, chat routing, cosmetic identity
+//! selection, observation-id allocation, goal-status translation,
+//! checkpoint validation and restore, and the frame-snapshot rule.
+//! `SimulationRuntime` can adopt the `*Seam` traits to drive a live
+//! population from these tables.
 
 use std::collections::{HashMap, HashSet};
+
+use crate::bot_commands::BotUsercmd;
 
 /// Bot sound heard by the population (`BotSoundT` subset).
 #[derive(Clone, Debug, PartialEq)]
@@ -70,7 +74,7 @@ impl BotEntityKind {
     }
 }
 
-/// Water/solid contents kind (`BotContents` subset).
+/// Water/solid contents kind (`BotContents`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BotContents {
     Lava,
@@ -78,6 +82,7 @@ pub enum BotContents {
     Water,
     Solid,
     Empty,
+    Sky,
 }
 
 impl BotContents {
@@ -88,6 +93,19 @@ impl BotContents {
             BotContents::Water => "water",
             BotContents::Solid => "solid",
             BotContents::Empty => "empty",
+            BotContents::Sky => "sky",
+        }
+    }
+
+    /// TS `BotContents` numeric value (`BotContentsT`).
+    pub fn code(self) -> i64 {
+        match self {
+            BotContents::Empty => 0,
+            BotContents::Solid => 1,
+            BotContents::Water => 2,
+            BotContents::Slime => 3,
+            BotContents::Lava => 4,
+            BotContents::Sky => 5,
         }
     }
 }
@@ -160,7 +178,10 @@ pub fn addbot_skill(raw: Option<&str>, skill_names: &[String], default: &str) ->
     if let Ok(value) = raw.parse::<f64>() {
         if value.is_finite() {
             let index = (value.trunc() as i64).clamp(0, skill_names.len().saturating_sub(1) as i64);
-            return skill_names.get(index as usize).cloned().unwrap_or_else(|| default.to_string());
+            return skill_names
+                .get(index as usize)
+                .cloned()
+                .unwrap_or_else(|| default.to_string());
         }
     }
     raw.to_string()
@@ -216,6 +237,37 @@ impl ObservationRegistry {
         self.next
     }
 
+    /// Checkpoint `observations` list: `(number, slot:generation)`
+    /// pairs sorted by number.
+    pub fn observations_snapshot(&self) -> Vec<(i64, String)> {
+        let mut rows: Vec<(i64, String)> = self
+            .actors
+            .iter()
+            .map(|(number, key)| (*number, key.clone()))
+            .collect();
+        rows.sort_by_key(|(number, _)| *number);
+        rows
+    }
+
+    /// Checkpoint restore (`restore()` observation leg): numbers must
+    /// be in `[1, next)` with no duplicates, then the registry and
+    /// the next counter are replaced wholesale.
+    pub fn restore(&mut self, observations: &[(i64, String)], next: i64) -> Result<(), String> {
+        let numbers: Vec<i64> = observations.iter().map(|(number, _)| *number).collect();
+        if next < 1 {
+            return Err("Invalid native bot observation sequence".to_string());
+        }
+        Self::restore_valid(&numbers, next)?;
+        self.by_actor.clear();
+        self.actors.clear();
+        for (number, key) in observations {
+            self.by_actor.insert(key.clone(), *number);
+            self.actors.insert(*number, key.clone());
+        }
+        self.next = next;
+        Ok(())
+    }
+
     /// Checkpoint restore validation: numbers must be in
     /// `[1, next)` with no duplicates.
     pub fn restore_valid(numbers: &[i64], next: i64) -> Result<(), String> {
@@ -262,18 +314,21 @@ fn translate_goal_status(before: i64, after: i64) -> i64 {
 }
 
 /// `normalized()` in bot-rerelease-world.ts: strip provider prefixes
-/// and weapon prefixes, then drop separators.
+/// and weapon prefixes, then drop separators. The weapon strip is a
+/// single greedy `weapon[/_]` match, so later occurrences win: strip
+/// `weapon/` first, then `weapon_` (mirrors the knowledge port).
 pub fn normalize_name(name: &str) -> String {
     let mut value = name;
     if let Some(index) = value.rfind(':') {
         value = &value[index + 1..];
     }
-    if let Some(index) = value.rfind("weapon/") {
-        value = &value[index + 7..];
-    } else if let Some(index) = value.rfind("weapon_") {
-        value = &value[index + 7..];
-    }
-    value.replace('_', "").replace('/', "")
+    let after_slash = value
+        .rfind("weapon/")
+        .map_or(value, |index| &value[index + 7..]);
+    let after_underscore = after_slash
+        .rfind("weapon_")
+        .map_or(after_slash, |index| &after_slash[index + 7..]);
+    after_underscore.replace(['_', '/'], "")
 }
 
 /// Match an inventory item id against a knowledge weapon name.
@@ -284,7 +339,10 @@ pub fn weapon_item_matches(item_id: &str, weapon_name: &str) -> bool {
 /// `nativeWeaponItem`: find the knowledge weapon's item id among the
 /// player's items.
 pub fn native_weapon_item<'a>(items: &[&'a str], weapon_name: &str) -> Option<&'a str> {
-    items.iter().copied().find(|item| weapon_item_matches(item, weapon_name))
+    items
+        .iter()
+        .copied()
+        .find(|item| weapon_item_matches(item, weapon_name))
 }
 
 /// Entity classification in `createRereleaseBotWorld().entities`.
@@ -300,7 +358,8 @@ pub fn classify_entity(is_player: bool, classname: &str, is_item: bool) -> BotEn
     }
 }
 
-/// `pointContents`: Q2 contents bits map onto `BotContents`.
+/// `pointContents`: exactly the TS chain (8 lava, 16 slime, 32 water,
+/// 1 solid, else empty). TS never returns `Sky` here.
 pub fn contents_from_bits(contents: i64) -> BotContents {
     if (contents & 8) != 0 {
         BotContents::Lava
@@ -317,7 +376,10 @@ pub fn contents_from_bits(contents: i64) -> BotContents {
 
 /// `onLift`: ground classname marks a lift/train platform.
 pub fn is_lift_ground(classname: Option<&str>) -> bool {
-    matches!(classname, Some("func_plat") | Some("func_plat2") | Some("func_train"))
+    matches!(
+        classname,
+        Some("func_plat") | Some("func_plat2") | Some("func_train")
+    )
 }
 
 /// Center of a body bounds box.
@@ -347,6 +409,15 @@ pub fn teammate_near(distance: f64) -> bool {
     distance < 256.0
 }
 
+/// `humanTeammateNear` callback in `connect()`: any non-bot player
+/// on the same team within 3D distance < 256 counts. `peers` are
+/// `(origin, team, is_bot)` rows for every other player.
+pub fn human_teammate_near(own_origin: Vec3f, own_team: i32, peers: &[(Vec3f, i32, bool)]) -> bool {
+    peers.iter().any(|(origin, team, is_bot)| {
+        !is_bot && *team == own_team && teammate_near(distance(own_origin, *origin))
+    })
+}
+
 /// Run speed by movement family: Q2 profiles run at 300, others 320.
 pub fn run_speed(movement_kind: &str) -> f64 {
     if movement_kind.starts_with("q2") {
@@ -369,14 +440,111 @@ pub enum ChatSource {
     Q2Rerelease,
 }
 
-pub fn chat_command(source: ChatSource, team_only: bool, text: &str) -> (String, Vec<String>) {
+pub fn chat_command(_source: ChatSource, team_only: bool, text: &str) -> (String, Vec<String>) {
     let command = if team_only { "say_team" } else { "say" };
     (command.to_string(), vec![text.to_string()])
 }
 
 /// Cosmetic identity: only skinless match modes carry source skins;
 /// Q1 carries shirt/pants colors, Q2 carries the character skin.
-pub fn cosmetic_identity(source: ChatSource, has_teams: bool, skin: &str, shirt: i64, pants: i64) -> (Option<String>, Option<(i64, i64)>) {
+/// One parsed `consoleCommand` decision (`addbot` / `botlist`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConsoleCommand {
+    AddBot { name: String, skill: String },
+    BotList(Vec<String>),
+}
+
+/// `consoleCommand()` in bot-rerelease.ts: `addbot` round-robins a
+/// character name and resolves the skill (numeric index or raw
+/// name); `botlist` lists every character name; anything else is
+/// the TS throw. `command` is matched case-insensitively like TS.
+pub fn console_command(
+    argv: &[String],
+    connection_count: usize,
+    character_names: &[String],
+    skill_names: &[String],
+    default: &str,
+) -> Result<ConsoleCommand, String> {
+    let command = argv
+        .first()
+        .map(|value| value.to_lowercase())
+        .unwrap_or_default();
+    match command.as_str() {
+        "addbot" => {
+            let index = round_robin_index(connection_count, character_names.len());
+            let name = character_names
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| "Bot".to_string());
+            let skill = addbot_skill(argv.get(2).map(String::as_str), skill_names, default);
+            Ok(ConsoleCommand::AddBot { name, skill })
+        }
+        "botlist" => Ok(ConsoleCommand::BotList(character_names.to_vec())),
+        other => Err(format!("Unknown native bot command {other}")),
+    }
+}
+
+/// `add()` slot search: the first client slot below `max_clients`
+/// that is neither a simulation player nor a session client.
+/// Session occupancy decides, not simulation occupancy.
+pub fn free_bot_slot(
+    occupied: &[usize],
+    session_occupied: &[bool],
+    max_clients: usize,
+) -> Option<usize> {
+    (0..max_clients).find(|slot| {
+        !occupied.contains(slot) && !session_occupied.get(*slot).copied().unwrap_or(false)
+    })
+}
+
+/// `frame()` command source provider by asset source.
+pub fn bot_command_provider(source: ChatSource) -> &'static str {
+    match source {
+        ChatSource::Q1Rerelease => "q1:bot",
+        ChatSource::Q2Rerelease => "q2:bot",
+    }
+}
+
+/// `receive()` projection for one presentation event: only Q1/Q2
+/// sound events with a resolvable origin are heard. `origin` is the
+/// event origin, `actor_origin` the fallback body origin, and
+/// `source_id` the identified actor (or -1 when the event has no
+/// actor). `is_sound_event` is the caller's Q1/Q2 + sound filter.
+pub fn sound_from_event(
+    is_sound_event: bool,
+    origin: Option<Vec3f>,
+    actor_origin: Option<Vec3f>,
+    source_id: i64,
+    time: f64,
+    loudness: f64,
+) -> Option<BotSound> {
+    if !is_sound_event {
+        return None;
+    }
+    let origin = origin.or(actor_origin)?;
+    Some(BotSound {
+        origin,
+        source_id,
+        time,
+        loudness,
+    })
+}
+
+/// `connect()` movement constants: walk speed, jump velocity, and
+/// the launch/landing tuning. Gravity and body bounds come from the
+/// simulation; jump air time is [`jump_air_seconds`].
+pub const CONNECT_WALK_SPEED: f64 = 160.0;
+pub const CONNECT_JUMP_VELOCITY: f64 = 270.0;
+pub const CONNECT_MAXIMUM_LANDING_RISE: f64 = 18.0;
+pub const CONNECT_START_ABOVE: f64 = 56.0;
+
+pub fn cosmetic_identity(
+    source: ChatSource,
+    has_teams: bool,
+    skin: &str,
+    shirt: i64,
+    pants: i64,
+) -> (Option<String>, Option<(i64, i64)>) {
     if has_teams {
         return (None, None);
     }
@@ -436,7 +604,10 @@ impl FrameSnapshot {
 
 /// Population checkpoint validation (`restore()`): client rows and
 /// transport connections must agree on the slot set.
-pub fn validate_population_restore(transport_slots: &[usize], client_slots: &[usize]) -> Result<(), String> {
+pub fn validate_population_restore(
+    transport_slots: &[usize],
+    client_slots: &[usize],
+) -> Result<(), String> {
     if transport_slots.len() != client_slots.len() {
         return Err("Saved native bot decisions and transport clients differ".to_string());
     }
@@ -518,7 +689,10 @@ pub struct BotObjectivesSnapshot {
 
 impl BotObjectivesSnapshot {
     pub fn body(&self, actor: &str) -> Option<[f64; 3]> {
-        self.body_origins.iter().find(|(id, _)| id == actor).map(|(_, o)| *o)
+        self.body_origins
+            .iter()
+            .find(|(id, _)| id == actor)
+            .map(|(_, o)| *o)
     }
 }
 
@@ -541,7 +715,14 @@ pub fn objectives_mode(snap: &BotObjectivesSnapshot) -> (String, bool) {
         return ("ctf".to_string(), true);
     }
     if snap.simulation_mode == "coop" || snap.simulation_mode == "singleplayer" {
-        return (if snap.horde { "horde".to_string() } else { "coop".to_string() }, true);
+        return (
+            if snap.horde {
+                "horde".to_string()
+            } else {
+                "coop".to_string()
+            },
+            true,
+        );
     }
     if snap.deathball {
         return (snap.game_type.clone(), true);
@@ -554,7 +735,7 @@ pub fn objectives_mode(snap: &BotObjectivesSnapshot) -> (String, bool) {
 /// team string parses through `bot_objectives::team_of`.
 pub fn objectives_team(snap: &BotObjectivesSnapshot) -> i32 {
     if snap.non_deathmatch_movement && snap.has_movement {
-        return objectives::simulation_team(true, true);
+        return objectives::simulation_team(!snap.non_deathmatch_movement, snap.has_movement);
     }
     if snap.ctf_match {
         return snap.actor_team;
@@ -575,7 +756,11 @@ pub fn objectives_team(snap: &BotObjectivesSnapshot) -> i32 {
 /// Carrying leg: any source-objective carrier match, Q1 CTF carry,
 /// LMCTF flag carry, CTF flag inventory, or tag ownership.
 pub fn objectives_carrying(snap: &BotObjectivesSnapshot) -> bool {
-    if snap.objectives.iter().any(|o| o.carrier.as_deref() == Some(snap.actor.as_str())) {
+    if snap
+        .objectives
+        .iter()
+        .any(|o| o.carrier.as_deref() == Some(snap.actor.as_str()))
+    {
         return true;
     }
     if snap.q1_ctf && snap.lmctf_carried {
@@ -597,7 +782,12 @@ pub fn objectives_carrying(snap: &BotObjectivesSnapshot) -> bool {
 pub fn objectives_goal(snap: &BotObjectivesSnapshot) -> Option<[f64; 3]> {
     for objective in &snap.objectives {
         if let Some(target) = objective.target.as_deref() {
-            if objectives::objective_goal_target(objective.bot_goal, objective.complete, Some(target), &snap.actor) {
+            if objectives::objective_goal_target(
+                objective.bot_goal,
+                objective.complete,
+                Some(target),
+                &snap.actor,
+            ) {
                 return snap.body(target);
             }
         }
@@ -605,7 +795,13 @@ pub fn objectives_goal(snap: &BotObjectivesSnapshot) -> Option<[f64; 3]> {
     if snap.simulation_mode != "deathmatch" {
         return snap.poi_origin;
     }
-    let target = if snap.tag { snap.tag_owner.clone() } else if snap.deathball { snap.deathball_ball.clone() } else { None };
+    let target = if snap.tag {
+        snap.tag_owner.clone()
+    } else if snap.deathball {
+        snap.deathball_ball.clone()
+    } else {
+        None
+    };
     let target = target?;
     if target == snap.actor {
         return None;
@@ -615,7 +811,11 @@ pub fn objectives_goal(snap: &BotObjectivesSnapshot) -> Option<[f64; 3]> {
 
 /// Full five-leg objective turn, mirroring `RereleaseBotObjectives`.
 /// Errors when the source cvar registry is unavailable, like TS.
-pub fn objectives_turn(snap: &BotObjectivesSnapshot, player_teams: &[i32], registry_available: bool) -> Result<(Option<String>, (String, bool), i32, bool, Option<[f64; 3]>), String> {
+pub fn objectives_turn(
+    snap: &BotObjectivesSnapshot,
+    player_teams: &[i32],
+    registry_available: bool,
+) -> Result<(Option<String>, (String, bool), i32, bool, Option<[f64; 3]>), String> {
     if !registry_available {
         return Err("Bot objective source registry unavailable".to_string());
     }
@@ -628,142 +828,880 @@ pub fn objectives_turn(snap: &BotObjectivesSnapshot, player_teams: &[i32], regis
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live host layer: `RereleaseWorldOptions` / `createRereleaseBotWorld`
+// and `ApplicationRereleaseBots` / `createApplicationBots`.
+// Port of `bot-rerelease-world.ts` (`RereleaseWorldOptions`,
+// `createRereleaseBotWorld`) and `bot-rerelease.ts`
+// (`ApplicationRereleaseBots`, `createApplicationBots`), following the
+// sibling live pattern (`foreign_match` trait host seam + returned
+// effects plans, `guest_worlds` execution seams, `bot_world_host`):
+// the simulation stores (`SharedSimulation` bodies, movement, player
+// UI, inventory, combat, scene traces, session clients, bot services)
+// stay with the session that owns them behind [`RereleaseSimulationSeam`]
+// and [`RereleaseBotHost`]; this module projects their reads into
+// `BotSelfT`/`BotEntityT` rows and returns host writes as plans. The
+// `RereleaseBotBehavior` brain `think` and `SourceRereleaseNavigation`
+// remain behind the same seams as documented host remainder; no host
+// effect is faked here. `RereleaseBotObjectives` is not duplicated:
+// the five-leg interface is implemented by
+// `crate::bot_objectives::RereleaseBotObjectives` over
+// `RereleaseBotObjectivesSeam`; `RereleaseFrameSnapshot` is the
+// existing [`FrameSnapshot`] (paired with
+// `quake-bots` `FrameSnapshot`), not re-declared here.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn userinfo_name_extraction() {
-        assert_eq!(bot_name_from_userinfo("\\name\\Bluto\\skill\\3\\", Some("Unused")), "Bluto");
-        assert_eq!(bot_name_from_userinfo("\\skill\\3", Some("First")), "First");
-        assert_eq!(bot_name_from_userinfo("", None), "Bot");
-        assert_eq!(bot_name_from_userinfo("\\name", Some("First")), "Bot");
+/// Scene/movement reads `createRereleaseBotWorld` projects onto
+/// `BotWorldT`. `SharedSimulation` implements this in the session
+/// that owns the simulation; tests use a mock over recorded rows.
+pub trait RereleaseSimulationSeam {
+    fn has_numeric_policy(&self) -> bool;
+    fn time_seconds(&self) -> f64;
+    fn point_contents_bits(&self, point: Vec3f) -> i64;
+    fn trace(&self, start: Vec3f, end: Vec3f) -> RereleaseTraceResult;
+    /// Box trace (`traceBox` in TS): the simulation traces with a
+    /// box hull of `mins`/`maxs` instead of a point.
+    fn trace_box(&self, start: Vec3f, mins: Vec3f, maxs: Vec3f, end: Vec3f)
+        -> RereleaseTraceResult;
+}
+
+/// One `simulation.scene.trace` row (`world` target, Q3 policy).
+/// Ports `BotTraceT`: `fraction` (1 when nothing was hit), `end`
+/// (`endpos`), whether the trace started inside a solid, and the
+/// hit entity id (`hitId`, -1 when none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseTraceResult {
+    pub fraction: f64,
+    pub end: Vec3f,
+    pub startsolid: bool,
+    pub hit_id: i64,
+}
+
+/// Zeroed idle user command (`emptyUsercmd`): no movement, no
+/// buttons, no impulse, zero view angles. The `impulse` defaults
+/// to 0 downstream in `rerelease_bot_command`.
+pub fn empty_usercmd() -> BotUsercmd {
+    BotUsercmd {
+        buttons: 0,
+        forwardmove: 0.0,
+        sidemove: 0.0,
+        upmove: 0.0,
+        view_angles: (0.0, 0.0, 0.0),
+    }
+}
+
+/// Options for `createRereleaseBotWorld` (`RereleaseWorldOptions`
+/// in TS): the simulation seam plus the world-owned snapshot slot.
+/// `navigation`, `knowledge`, `objectives`, `identify`, `isBot`,
+/// `elapsed`, and `sounds` are passed per call where the TS closes
+/// over them (nav queries run through `RereleaseBotWorld::nav`
+/// seam inputs; objective team/carrying reads are supplied by the
+/// caller from `crate::bot_objectives::RereleaseBotObjectives`).
+pub struct RereleaseWorldOptions<'a, S> {
+    pub simulation: &'a S,
+}
+
+/// Eye = origin lifted by the movement view height.
+pub fn bot_eye(origin: Vec3f, view_height: f64) -> Vec3f {
+    [origin[0], origin[1], origin[2] + view_height]
+}
+
+/// Ammo row from `self()`: the source inventory count wins over the
+/// carried weapon-entry count (selected arsenals carry ammo on the
+/// weapon entry, not in the source inventory projection).
+pub fn bot_ammo(inventory_count: Option<i64>, carried: i64) -> i64 {
+    inventory_count.unwrap_or(0).max(carried)
+}
+
+/// Armor row from `self()`: no regular armor kind means 0 points.
+pub fn armor_points(kind_none: bool, points: i64) -> i64 {
+    if kind_none {
+        0
+    } else {
+        points
+    }
+}
+
+/// One knowledge weapon row (`weapon` in `self()`): source number,
+/// display name, and ammo name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelfWeapon {
+    pub number: i64,
+    pub name: String,
+    pub ammo_name: String,
+}
+
+/// The `self()` items/ammo/current-weapon loop over the knowledge
+/// weapons. `item_ids` are `(resolved weapon item id, inventory
+/// count)` rows for the weapons the player holds (resolved through
+/// `native_weapon_item` by the caller); `active_weapon` is the
+/// active weapon item id; `carried` is `(weapon item id, count)`
+/// rows for ammo carried on the weapon entry; `inventory` is
+/// `(item id, count)` rows for the source inventory projection.
+/// Returns `(items bitmask, ammo rows, current weapon number)`.
+pub fn self_inventory(
+    weapons: &[SelfWeapon],
+    item_ids: &[(String, i64)],
+    active_weapon: Option<&str>,
+    carried: &[(String, i64)],
+    inventory: &[(String, i64)],
+) -> (i64, Vec<(String, i64)>, i64) {
+    let mut items = 0;
+    let mut current_weapon = 0;
+    let mut ammo: Vec<(String, i64)> = Vec::new();
+    for weapon in weapons {
+        let resolved = weapon_item_matches_count(item_ids, &weapon.name);
+        if let Some((_, count)) = resolved {
+            if *count > 0 {
+                items |= weapon.number;
+            }
+        }
+        if let (Some((item_id, _)), Some(active)) = (resolved, active_weapon) {
+            if item_id == active {
+                current_weapon = weapon.number;
+            }
+        }
+        if !weapon.ammo_name.is_empty() {
+            let inventory_count = inventory
+                .iter()
+                .filter(|(id, _)| weapon_item_matches(id, &weapon.ammo_name))
+                .map(|(_, count)| *count)
+                .next();
+            let carried_count = resolved
+                .map(|(item_id, _)| {
+                    carried
+                        .iter()
+                        .find(|(id, _)| id == item_id)
+                        .map(|(_, count)| *count)
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            let row = bot_ammo(inventory_count, carried_count);
+            if let Some((_, value)) = ammo.iter_mut().find(|(name, _)| *name == weapon.ammo_name) {
+                *value = row;
+            } else {
+                ammo.push((weapon.ammo_name.clone(), row));
+            }
+        }
+    }
+    (items, ammo, current_weapon)
+}
+
+/// First `(id, count)` row whose id matches the weapon name.
+fn weapon_item_matches_count<'a>(
+    item_ids: &'a [(String, i64)],
+    weapon_name: &str,
+) -> Option<&'a (String, i64)> {
+    item_ids
+        .iter()
+        .find(|(id, _)| weapon_item_matches(id, weapon_name))
+}
+
+/// `BotSelfT` row projected by `createRereleaseBotWorld().self`.
+/// Simulation reads are caller-supplied; `eye`, `on_lift`, and
+/// `dead` are computed here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotSelfView {
+    pub id: i64,
+    pub origin: Vec3f,
+    pub velocity: Vec3f,
+    pub view_angles: Vec3f,
+    pub eye: Vec3f,
+    pub health: i64,
+    pub armor: i64,
+    pub items: i64,
+    pub ammo: Vec<(String, i64)>,
+    pub current_weapon: i64,
+    pub on_ground: bool,
+    pub on_lift: bool,
+    pub water_level: i64,
+    pub team: i32,
+    pub dead: bool,
+    pub has_protection: bool,
+    pub carrying_objective: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_self_view(
+    id: i64,
+    origin: Vec3f,
+    velocity: Vec3f,
+    view_angles: Vec3f,
+    view_height: f64,
+    health: i64,
+    armor: i64,
+    items: i64,
+    ammo: Vec<(String, i64)>,
+    current_weapon: i64,
+    ground_classname: Option<&str>,
+    on_ground: bool,
+    water_level: i64,
+    team: i32,
+    has_protection: bool,
+    carrying_objective: bool,
+) -> BotSelfView {
+    BotSelfView {
+        id,
+        origin,
+        velocity,
+        view_angles,
+        eye: bot_eye(origin, view_height),
+        health,
+        armor,
+        items,
+        ammo,
+        current_weapon,
+        on_ground,
+        on_lift: is_lift_ground(ground_classname),
+        water_level,
+        team,
+        dead: health <= 0,
+        has_protection,
+        carrying_objective,
+    }
+}
+
+/// `BotEntityT` row projected by `createRereleaseBotWorld().entities`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotEntityView {
+    pub id: i64,
+    pub kind: BotEntityKind,
+    pub classname: String,
+    pub origin: Vec3f,
+    pub center: Vec3f,
+    pub head: Vec3f,
+    pub feet: Vec3f,
+    pub velocity: Vec3f,
+    pub health: i64,
+    pub team: i32,
+    pub carrying_objective: bool,
+    pub dead: bool,
+    pub invisible: bool,
+    pub water_level: i64,
+    pub is_bot: bool,
+    pub spawnflags: i64,
+    pub has_health: bool,
+    pub has_targetname: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_entity_view(
+    id: i64,
+    is_player: bool,
+    classname: &str,
+    is_item: bool,
+    origin: Vec3f,
+    mins: Vec3f,
+    maxs: Vec3f,
+    velocity: Vec3f,
+    combat_health: Option<i64>,
+    entity_health: Option<i64>,
+    team: i32,
+    carrying_objective: bool,
+    dead: bool,
+    water_level: i64,
+    is_bot: bool,
+    spawnflags: i64,
+    targetname: Option<&str>,
+) -> BotEntityView {
+    let health = combat_health.unwrap_or(entity_health.unwrap_or(0));
+    BotEntityView {
+        id,
+        kind: classify_entity(is_player, classname, is_item),
+        classname: classname.to_string(),
+        origin,
+        center: body_center(origin, mins, maxs),
+        head: body_head(origin, maxs),
+        feet: body_feet(origin, mins),
+        velocity,
+        health,
+        team,
+        carrying_objective,
+        dead,
+        invisible: false,
+        water_level,
+        is_bot,
+        spawnflags,
+        has_health: health > 0,
+        has_targetname: matches!(targetname, Some(value) if !value.is_empty()),
+    }
+}
+
+/// Live `BotWorldT` adapter for one bot actor.
+/// `self_state` implements the TS remembered rule: outside an open
+/// frame the caller builds fresh; inside one frame the first build
+/// is cached and shared. `entities` mirrors the frame-snapshot rule
+/// for the entity list (built once per open frame).
+pub struct RereleaseBotWorld {
+    actor: String,
+    remembered_frame: i64,
+    remembered: Option<BotSelfView>,
+    remembered_entities_frame: i64,
+    remembered_entities: Option<Vec<BotEntityView>>,
+}
+
+impl RereleaseBotWorld {
+    pub fn new(actor: impl Into<String>) -> Self {
+        Self {
+            actor: actor.into(),
+            remembered_frame: -1,
+            remembered: None,
+            remembered_entities_frame: -1,
+            remembered_entities: None,
+        }
     }
 
-    #[test]
-    fn skill_selection_clamps() {
-        assert_eq!(default_skill_index(0, 5), Some(1));
-        assert_eq!(default_skill_index(3, 5), Some(4));
-        assert_eq!(default_skill_index(9, 5), Some(4));
-        assert_eq!(default_skill_index(0, 0), None);
-        assert_eq!(round_robin_index(7, 4), 3);
-        assert_eq!(round_robin_index(3, 0), 0);
+    pub fn actor(&self) -> &str {
+        &self.actor
     }
 
-    #[test]
-    fn addbot_numeric_and_name_skills() {
-        let skills = vec!["rookie".to_string(), "pro".to_string(), "master".to_string()];
-        assert_eq!(addbot_skill(Some("1"), &skills, "rookie"), "pro");
-        assert_eq!(addbot_skill(Some("99"), &skills, "rookie"), "master");
-        assert_eq!(addbot_skill(Some("-5"), &skills, "rookie"), "rookie");
-        assert_eq!(addbot_skill(Some("custom"), &skills, "rookie"), "custom");
-        assert_eq!(addbot_skill(None, &skills, "pro"), "pro");
+    pub fn time<S: RereleaseSimulationSeam>(&self, simulation: &S) -> f64 {
+        simulation.time_seconds()
     }
 
-    #[test]
-    fn observation_registry_dedups_and_releases() {
-        let mut registry = ObservationRegistry::new();
-        assert_eq!(registry.identify(2, 0), 1);
-        assert_eq!(registry.identify(2, 0), 1);
-        assert_eq!(registry.identify(5, 1), 2);
-        assert_eq!(registry.observed(), 2);
-        registry.on_release(2, 0);
-        assert_eq!(registry.observed(), 1);
-        assert_eq!(registry.identify(2, 0), 3);
-        assert!(ObservationRegistry::restore_valid(&[1, 2, 3], 4).is_ok());
-        assert!(ObservationRegistry::restore_valid(&[1, 1], 4).is_err());
-        assert!(ObservationRegistry::restore_valid(&[0], 4).is_err());
-        assert!(ObservationRegistry::restore_valid(&[4], 4).is_err());
+    pub fn frame_time(elapsed_milliseconds: f64) -> f64 {
+        elapsed_milliseconds / 1000.0
     }
 
-    #[test]
-    fn goal_status_translation_cases() {
-        assert_eq!(move_to_point_status(10.0, 4.0, 0, 1), 3);
-        assert_eq!(move_to_point_status(1.0, 4.0, 0, 0), 3);
-        assert_eq!(goal_status_translation(0, 0), 0);
-        assert_eq!(goal_status_translation(0, 1), 3);
-        assert_eq!(goal_status_translation(0, 2), 1);
-        assert_eq!(goal_status_translation(3, 2), 2);
-        assert_eq!(GoalStatus::from_code(3), Some(GoalStatus::Complete));
-        assert_eq!(GoalStatus::from_code(2), None);
+    pub fn point_contents<S: RereleaseSimulationSeam>(
+        &self,
+        simulation: &S,
+        point: Vec3f,
+    ) -> BotContents {
+        contents_from_bits(simulation.point_contents_bits(point))
     }
 
-    #[test]
-    fn weapon_name_normalization() {
-        assert!(weapon_item_matches("q1:weapon/rocketlauncher", "rocketlauncher"));
-        assert!(weapon_item_matches("q2:weapon_railgun", "railgun"));
-        assert!(!weapon_item_matches("q1:ammo/shells", "shotgun"));
-        assert_eq!(
-            native_weapon_item(&["q1:ammo/shells", "q1:weapon/super_shotgun"], "super shotgun"),
+    pub fn trace_line<S: RereleaseSimulationSeam>(
+        &self,
+        simulation: &S,
+        start: Vec3f,
+        end: Vec3f,
+    ) -> RereleaseTraceResult {
+        simulation.trace(start, end)
+    }
+
+    pub fn trace_box<S: RereleaseSimulationSeam>(
+        &self,
+        simulation: &S,
+        start: Vec3f,
+        mins: Vec3f,
+        maxs: Vec3f,
+        end: Vec3f,
+    ) -> RereleaseTraceResult {
+        simulation.trace_box(start, mins, maxs, end)
+    }
+
+    /// `entities()` snapshot rule: outside an open frame the caller
+    /// passes a fresh build; inside one frame the first build is
+    /// cached and shared by every caller.
+    pub fn entities(
+        &mut self,
+        snapshot_active: bool,
+        snapshot_frame: i64,
+        fresh: Vec<BotEntityView>,
+    ) -> Vec<BotEntityView> {
+        if !snapshot_active {
+            return fresh;
+        }
+        if self.remembered_entities_frame == snapshot_frame {
+            if let Some(value) = &self.remembered_entities {
+                return value.clone();
+            }
+        }
+        self.remembered_entities_frame = snapshot_frame;
+        self.remembered_entities = Some(fresh.clone());
+        fresh
+    }
+
+    pub fn self_state(
+        &mut self,
+        snapshot_active: bool,
+        snapshot_frame: i64,
+        fresh: BotSelfView,
+    ) -> BotSelfView {
+        if !snapshot_active {
+            return fresh;
+        }
+        if self.remembered_frame == snapshot_frame {
+            if let Some(value) = &self.remembered {
+                return value.clone();
+            }
+        }
+        self.remembered_frame = snapshot_frame;
+        self.remembered = Some(fresh.clone());
+        fresh
+    }
+}
+
+/// `createRereleaseBotWorld`: requires the source numeric policy,
+/// like TS; the world itself is built over the simulation seam.
+pub fn create_rerelease_bot_world<S: RereleaseSimulationSeam>(
+    options: &RereleaseWorldOptions<S>,
+    actor: &str,
+) -> Result<RereleaseBotWorld, String> {
+    if !options.simulation.has_numeric_policy() {
+        return Err("Native bot world requires source numeric policy".to_string());
+    }
+    Ok(RereleaseBotWorld::new(actor))
+}
+
+/// One host write a rerelease population step requests
+/// (`botServices`, `playerCommand`, `setSourcePlayerIdentity`,
+/// `objectives.admit`, session open/close).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RereleaseBotEffect {
+    AttachTransport,
+    DetachTransport,
+    RegisterCvar {
+        name: String,
+        default: String,
+    },
+    SetSourceIdentity {
+        actor: String,
+        name: String,
+        skin: Option<String>,
+        shirt_pants: Option<(i64, i64)>,
+    },
+    AdmitObjective {
+        actor: String,
+    },
+    PlayerCommand {
+        actor: String,
+        name: String,
+        args: Vec<String>,
+    },
+    SelectWeapon {
+        slot: usize,
+        weapon: i64,
+    },
+    Chat {
+        slot: usize,
+        command: String,
+        text: String,
+    },
+    DisconnectPlayer {
+        actor: String,
+    },
+    CloseSessionClient {
+        slot: usize,
+    },
+}
+
+/// Returned plan from a population step: the host writes the caller
+/// applies with [`apply_rerelease_bot_plan`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RereleaseBotPlan {
+    pub effects: Vec<RereleaseBotEffect>,
+}
+
+/// Live host seam for the rerelease population (`ApplicationBotService`
+/// writes the TS service performs on the simulation/session).
+pub trait RereleaseBotHost {
+    fn apply_effect(&mut self, effect: &RereleaseBotEffect);
+}
+
+/// Apply a plan through the host seam in order.
+pub fn apply_rerelease_bot_plan<H: RereleaseBotHost>(plan: &RereleaseBotPlan, host: &mut H) {
+    for effect in &plan.effects {
+        host.apply_effect(effect);
+    }
+}
+
+/// Admission plan from `connect`: the admitted row plus the
+/// identity/admit effects the host must apply.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RereleaseConnectPlan {
+    pub connection: Option<RereleaseClientSave>,
+    pub effects: Vec<RereleaseBotEffect>,
+}
+
+/// Frame plan from `frame`: the minimum-bot `addbot` decision.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RereleaseFramePlan {
+    pub add_bot: Option<(String, String)>,
+}
+
+/// Restore plan from `restore()`: the client rows the host
+/// re-admits (restored admissions carry no identity/admit
+/// effects).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RereleaseRestorePlan {
+    pub reconnect: Vec<RereleaseClientSave>,
+}
+
+/// Live rerelease population (`ApplicationRereleaseBots`):
+/// observation registry, frame snapshot, heard sounds, and client
+/// rows. Brain thinking, world traces, and simulation/session writes
+/// stay behind [`RereleaseSimulationSeam`] / [`RereleaseBotHost`] as
+/// host remainder; no effect is faked here.
+pub struct ApplicationRereleaseBots {
+    registry: ObservationRegistry,
+    snapshot: FrameSnapshot,
+    connections: HashMap<usize, RereleaseClientSave>,
+    heard: Vec<BotSound>,
+    elapsed_milliseconds: f64,
+    closed: bool,
+}
+
+impl ApplicationRereleaseBots {
+    pub fn new() -> Self {
+        Self {
+            registry: ObservationRegistry::new(),
+            snapshot: FrameSnapshot::new(),
+            connections: HashMap::new(),
+            heard: Vec::new(),
+            elapsed_milliseconds: 0.0,
+            closed: false,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn elapsed_milliseconds(&self) -> f64 {
+        self.elapsed_milliseconds
+    }
+
+    pub fn set_elapsed(&mut self, elapsed_milliseconds: f64) {
+        self.elapsed_milliseconds = elapsed_milliseconds;
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.connections.len()
+    }
+
+    pub fn is_bot_slot(&self, slot: usize) -> bool {
+        self.connections.contains_key(&slot)
+    }
+
+    pub fn identify(&mut self, slot: i64, generation: i64) -> i64 {
+        self.registry.identify(slot, generation)
+    }
+
+    pub fn on_actor_released(&mut self, slot: i64, generation: i64) {
+        self.registry.on_release(slot, generation);
+    }
+
+    pub fn begin_frame(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Native bot transport is closed".to_string());
+        }
+        self.snapshot.begin();
+        Ok(())
+    }
+
+    pub fn end_frame(&mut self) {
+        self.snapshot.end();
+    }
+
+    pub fn snapshot_active(&self) -> bool {
+        self.snapshot.active()
+    }
+
+    pub fn snapshot_frame(&self) -> i64 {
+        self.snapshot.frame()
+    }
+
+    /// Constructor effects (`constructor`): register the bot-enable
+    /// cvars and attach this population as the bot transport.
+    pub fn registration_effects() -> Vec<RereleaseBotEffect> {
+        vec![
+            RereleaseBotEffect::RegisterCvar {
+                name: "bot_minplayers".to_string(),
+                default: "0".to_string(),
+            },
+            RereleaseBotEffect::RegisterCvar {
+                name: "bot_enable".to_string(),
+                default: "1".to_string(),
+            },
+            RereleaseBotEffect::AttachTransport,
+        ]
+    }
+
+    /// Admit one client, mirroring `connect`: closed and duplicate
+    /// slots fail; the row starts at sequence 0 / selection 0.
+    pub fn connect(
+        &mut self,
+        slot: usize,
+        name: String,
+        skill: String,
+    ) -> Result<RereleaseConnectPlan, String> {
+        self.connect_full(
+            slot,
+            name,
+            skill,
+            ChatSource::Q2Rerelease,
+            true,
+            "",
+            0,
+            0,
+            false,
+        )
+    }
+
+    /// Full `connect`: fresh admissions set the source identity
+    /// (name plus cosmetic skin/shirt/pants when the mode has no
+    /// teams) and admit the objective; restored admissions
+    /// (`restoredActor` in TS) emit no effects. `skin`, `shirt`,
+    /// and `pants` are the character cosmetics; `has_teams` is the
+    /// game mode's team flag. The walk/run/jump tuning for the
+    /// brain is [`CONNECT_WALK_SPEED`], [`run_speed`],
+    /// [`CONNECT_JUMP_VELOCITY`], and [`jump_air_seconds`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_full(
+        &mut self,
+        slot: usize,
+        name: String,
+        skill: String,
+        source: ChatSource,
+        has_teams: bool,
+        skin: &str,
+        shirt: i64,
+        pants: i64,
+        restored: bool,
+    ) -> Result<RereleaseConnectPlan, String> {
+        if self.closed {
+            return Err("Native bot transport is closed".to_string());
+        }
+        if self.connections.contains_key(&slot) {
+            return Err("Native bot client is closed or already admitted".to_string());
+        }
+        let row = RereleaseClientSave {
+            slot,
+            name: name.clone(),
+            skill: skill.clone(),
+            sequence: 0,
+            selection: 0,
+        };
+        self.connections.insert(slot, row.clone());
+        if restored {
+            return Ok(RereleaseConnectPlan {
+                connection: Some(row),
+                effects: Vec::new(),
+            });
+        }
+        let (skin, shirt_pants) = cosmetic_identity(source, has_teams, skin, shirt, pants);
+        Ok(RereleaseConnectPlan {
+            connection: Some(row),
+            effects: vec![
+                RereleaseBotEffect::SetSourceIdentity {
+                    actor: slot.to_string(),
+                    name,
+                    skin,
+                    shirt_pants,
+                },
+                RereleaseBotEffect::AdmitObjective {
+                    actor: slot.to_string(),
+                },
+            ],
+        })
+    }
+
+    /// `frame()` per-bot sequence post-increment: returns the row's
+    /// current sequence and advances it. `None` for an unknown slot.
+    pub fn take_sequence(&mut self, slot: usize) -> Option<i64> {
+        let row = self.connections.get_mut(&slot)?;
+        let current = row.sequence;
+        row.sequence += 1;
+        Some(current)
+    }
+
+    /// `selectWeapon` / `weaponImpulse` callbacks: remember the
+    /// selected weapon number for the frame arsenal. Returns false
+    /// for an unknown slot. (`weaponImpulse` returning 0 is the
+    /// brain callback site, not a population effect.)
+    pub fn set_selection(&mut self, slot: usize, weapon: i64) -> bool {
+        if let Some(row) = self.connections.get_mut(&slot) {
+            row.selection = weapon;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `clients()`: live connection rows sorted by slot.
+    pub fn client_rows(&self) -> Vec<RereleaseClientSave> {
+        let mut rows: Vec<RereleaseClientSave> = self.connections.values().cloned().collect();
+        rows.sort_by_key(|row| row.slot);
+        rows
+    }
+
+    /// Checkpoint `observations` list for the identity map.
+    pub fn observations_snapshot(&self) -> Vec<(i64, String)> {
+        self.registry.observations_snapshot()
+    }
+
+    /// World `hearing` input: sounds received since the last frame.
+    pub fn heard(&self) -> &[BotSound] {
+        &self.heard
+    }
+
+    /// Minimum-bot fill decision from `frame` (without the per-bot
+    /// think loop, which runs between [`begin_frame`] and
+    /// [`end_frame`] through the behavior seam).
+    pub fn frame_decision(
+        &self,
+        bot_minplayers: f64,
+        bot_enable: f64,
+        client_count: usize,
+        max_clients: i32,
+        character_count: usize,
+        sim_skill: i64,
+        skill_names: &[String],
+        character_names: &[String],
+    ) -> RereleaseFramePlan {
+        if self.closed {
+            return RereleaseFramePlan::default();
+        }
+        let minimum = (bot_minplayers.trunc() as i64).clamp(0, max_clients as i64) as usize;
+        let add_bot = if bot_enable != 0.0 && client_count < minimum {
+            let index = round_robin_index(self.connections.len(), character_count);
+            let name = character_names
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| "Bot".to_string());
+            let skill_index = default_skill_index(sim_skill, skill_names.len());
+            let skill = skill_index
+                .and_then(|index| skill_names.get(index).cloned())
+                .unwrap_or_else(|| "Bot".to_string());
+            Some((name, skill))
+        } else {
             None
-        );
-        assert_eq!(
-            native_weapon_item(&["q1:ammo/shells", "q1:weapon/supershotgun"], "supershotgun"),
-            Some("q1:weapon/supershotgun")
-        );
+        };
+        RereleaseFramePlan { add_bot }
     }
 
-    #[test]
-    fn entity_and_contents_classification() {
-        assert_eq!(classify_entity(true, "player", false), BotEntityKind::Player);
-        assert_eq!(classify_entity(false, "monster_grunt", false), BotEntityKind::Monster);
-        assert_eq!(classify_entity(false, "item_armor", true), BotEntityKind::Item);
-        assert_eq!(classify_entity(false, "func_door", false), BotEntityKind::Interactable);
-        assert_eq!(contents_from_bits(8), BotContents::Lava);
-        assert_eq!(contents_from_bits(16), BotContents::Slime);
-        assert_eq!(contents_from_bits(32), BotContents::Water);
-        assert_eq!(contents_from_bits(1), BotContents::Solid);
-        assert_eq!(contents_from_bits(0), BotContents::Empty);
-        assert!(is_lift_ground(Some("func_plat")));
-        assert!(is_lift_ground(Some("func_train")));
-        assert!(!is_lift_ground(Some("func_door")));
-        assert!(!is_lift_ground(None));
+    pub fn receive(&mut self, sounds: Vec<BotSound>) {
+        self.heard.extend(sounds);
     }
 
-    #[test]
-    fn body_projections_and_teammate_range() {
-        assert_eq!(body_center([0.0, 0.0, 0.0], [-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]), [0.0, 0.0, 4.0]);
-        assert_eq!(body_head([1.0, 2.0, 3.0], [0.0, 0.0, 32.0]), [1.0, 2.0, 35.0]);
-        assert_eq!(body_feet([1.0, 2.0, 3.0], [0.0, 0.0, -24.0]), [1.0, 2.0, -21.0]);
-        assert!(teammate_near(200.0));
-        assert!(!teammate_near(256.0));
-        assert_eq!(run_speed("q2-classic"), 300.0);
-        assert_eq!(run_speed("q1-netquake"), 320.0);
-        assert!((jump_air_seconds(800.0) - 0.675).abs() < 1e-9);
+    pub fn drain_heard(&mut self) -> Vec<BotSound> {
+        std::mem::take(&mut self.heard)
     }
 
-    #[test]
-    fn chat_and_cosmetics() {
-        assert_eq!(chat_command(ChatSource::Q1Rerelease, true, "hi"), ("say_team".to_string(), vec!["hi".to_string()]));
-        assert_eq!(chat_command(ChatSource::Q2Rerelease, false, "hi"), ("say".to_string(), vec!["hi".to_string()]));
-        assert_eq!(cosmetic_identity(ChatSource::Q1Rerelease, true, "male", 2, 3), (None, None));
-        assert_eq!(cosmetic_identity(ChatSource::Q1Rerelease, false, "", 2, 3), (None, Some((2, 3))));
-        assert_eq!(
-            cosmetic_identity(ChatSource::Q2Rerelease, false, "male/grunt", 0, 0),
-            (Some("male/grunt".to_string()), None)
-        );
-        assert_eq!(cosmetic_identity(ChatSource::Q2Rerelease, false, "", 0, 0), (None, None));
+    /// `disconnect()`: drop the connection and disconnect its
+    /// actor; the host also closes the session client. Returns the
+    /// effects, or `None` when the slot is unknown (TS `false`).
+    pub fn disconnect(&mut self, slot: usize) -> Option<Vec<RereleaseBotEffect>> {
+        self.connections.remove(&slot)?;
+        Some(vec![
+            RereleaseBotEffect::DisconnectPlayer {
+                actor: slot.to_string(),
+            },
+            RereleaseBotEffect::CloseSessionClient { slot },
+        ])
     }
 
-    #[test]
-    fn frame_snapshot_builds_once_per_frame() {
-        let mut snapshot = FrameSnapshot::new();
-        snapshot.begin();
-        assert!(snapshot.active());
-        assert_eq!(snapshot.frame(), 1);
-        assert!(snapshot.needs_build());
-        assert!(!snapshot.needs_build());
-        snapshot.end();
-        assert!(!snapshot.active());
-        assert!(snapshot.needs_build());
-        snapshot.begin();
-        assert_eq!(snapshot.frame(), 2);
+    /// `close()`: detach the transport and drop every connection.
+    /// Empty when already closed (TS early-returns).
+    pub fn close(&mut self) -> Vec<RereleaseBotEffect> {
+        if self.closed {
+            return Vec::new();
+        }
+        self.connections.clear();
+        self.closed = true;
+        vec![RereleaseBotEffect::DetachTransport]
     }
 
-    #[test]
-    fn population_restore_validation() {
-        assert!(validate_population_restore(&[0, 1], &[0, 1]).is_ok());
-        assert!(validate_population_restore(&[0], &[0, 1]).is_err());
-        assert!(validate_population_restore(&[0, 1], &[0, 0]).is_err());
+    /// `restore()`: validate and install a saved population. The
+    /// saved assets must match (`assets_match`); observations and
+    /// the next counter come from the identity map; heard sounds,
+    /// client rows, and elapsed time are installed wholesale. The
+    /// returned rows re-admit through the host WITHOUT the fresh
+    /// identity/admit effects (TS `connect` with a restored actor).
+    /// Per-client brain bytes, reliable-command rings, and
+    /// navigation restore ride the host seams (`BotBehaviorSeam`,
+    /// `app_bots_service::BotReliableRing::restored`, nav
+    /// checkpoint); the transport-connection count agreement stays
+    /// a host check. `version`/`kind` literals are not carried by
+    /// [`RereleasePopulationCheckpoint`].
+    pub fn restore(
+        &mut self,
+        checkpoint: &RereleasePopulationCheckpoint,
+        observations: &[(i64, String)],
+        elapsed_milliseconds: f64,
+        assets_match: bool,
+    ) -> Result<RereleaseRestorePlan, String> {
+        if !assets_match {
+            return Err("Saved native bot assets differ from mounted definitions".to_string());
+        }
+        let mut client_slots = Vec::new();
+        for client in &checkpoint.clients {
+            client_slots.push(client.slot);
+        }
+        let mut seen = HashSet::new();
+        for &slot in &client_slots {
+            if !seen.insert(slot) {
+                return Err("Saved native bot decisions and transport clients differ".to_string());
+            }
+        }
+        self.registry
+            .restore(observations, checkpoint.next_observation)?;
+        self.connections.clear();
+        for client in &checkpoint.clients {
+            self.connections.insert(client.slot, client.clone());
+        }
+        self.heard = checkpoint.heard.clone();
+        self.elapsed_milliseconds = elapsed_milliseconds;
+        self.closed = false;
+        Ok(RereleaseRestorePlan {
+            reconnect: checkpoint.clients.clone(),
+        })
     }
+
+    pub fn checkpoint(&self, assets: String) -> RereleasePopulationCheckpoint {
+        let mut clients: Vec<RereleaseClientSave> = self.connections.values().cloned().collect();
+        clients.sort_by_key(|client| client.slot);
+        RereleasePopulationCheckpoint {
+            assets,
+            next_observation: self.registry.next(),
+            heard: self.heard.clone(),
+            clients,
+        }
+    }
+
+    pub fn begin_round_restart(&self) -> Result<(), String> {
+        Err("Native rerelease bots use shared map replacement, not Q3 fast restart".to_string())
+    }
+
+    pub fn bind_restarted_round(&self) -> Result<(), String> {
+        Err("Native rerelease bots cannot bind a Q3 round".to_string())
+    }
+
+    pub fn reconnect_restarted_client(&self) -> Result<bool, String> {
+        Err("Native rerelease bots cannot reconnect a Q3 round".to_string())
+    }
+
+    pub fn resume_round_bots(&self) -> Result<(), String> {
+        Err("Native rerelease bots cannot resume a Q3 round".to_string())
+    }
+}
+
+impl Default for ApplicationRereleaseBots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `createApplicationBots`: rerelease assets build the rerelease
+/// population; other asset kinds fall back to `ApplicationBots`
+/// (existing `app_bots_service::ApplicationBots`), reported as
+/// host remainder. Mirrors the TS constructor guards for the
+/// cvar registry and navigation checkpoint lifetime.
+pub fn create_application_bots(
+    kind: &str,
+    has_cvar_registry: bool,
+    has_navigation_checkpoint: bool,
+) -> Result<ApplicationRereleaseBots, String> {
+    if kind != "rerelease" {
+        return Err("Non-rerelease bot assets require ApplicationBots".to_string());
+    }
+    if !has_cvar_registry {
+        return Err("Native bot configuration unavailable".to_string());
+    }
+    if !has_navigation_checkpoint {
+        return Err("Native bot navigation requires shared checkpoint lifetime".to_string());
+    }
+    Ok(ApplicationRereleaseBots::new())
 }

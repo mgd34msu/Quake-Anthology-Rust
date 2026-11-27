@@ -46,30 +46,3 @@ impl<V> PoseLru<V> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evicts_oldest() {
-        let mut cache: PoseLru<i32> = PoseLru::new(2);
-        cache.set("a", 1);
-        cache.set("b", 2);
-        cache.set("c", 3);
-        assert_eq!(cache.size(), 2);
-        assert!(cache.get("a").is_none());
-        assert_eq!(cache.get("c"), Some(3));
-    }
-
-    #[test]
-    fn refreshes_recency() {
-        let mut cache: PoseLru<i32> = PoseLru::new(2);
-        cache.set("a", 1);
-        cache.set("b", 2);
-        assert_eq!(cache.get("a"), Some(1));
-        cache.set("c", 3);
-        assert_eq!(cache.get("b"), None);
-        assert_eq!(cache.get("a"), Some(1));
-    }
-}

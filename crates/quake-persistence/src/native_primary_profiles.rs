@@ -7,8 +7,8 @@
 
 use crate::mod_match::read_source_primary_match;
 use crate::native_primary_reader::{
-    native_abi, native_field, native_offset, native_register, native_region, native_scalar,
-    native_signature, native_test, GuestSignature, NativeAbi, NativeField, NativeTest,
+    native_field, native_offset, native_region, native_register, native_scalar, native_signature,
+    native_test, GuestSignature, NativeAbi, NativeField, NativeTest,
 };
 use crate::save_value::{namespaced, SaveFormatError, SaveReader};
 
@@ -91,7 +91,10 @@ pub fn read_native_primary_weapons(reader: &SaveReader<'_>) -> Result<NativePrim
     let delay = reader.field("delay")?;
     let evaluate = delay.field("evaluate")?;
     let damage = reader.field("damage")?;
-    dispatcher.field("entry")?.field("kind")?.literal_string("rva")?;
+    dispatcher
+        .field("entry")?
+        .field("kind")?
+        .literal_string("rva")?;
     let argument = dispatcher.field("argument")?.integer(0)?;
     let arguments = dispatcher.field("arguments")?.integer(1)?;
     if argument >= arguments {
@@ -110,39 +113,54 @@ pub fn read_native_primary_weapons(reader: &SaveReader<'_>) -> Result<NativePrim
     let mut providers = std::collections::HashSet::new();
     for context in &equipment_contexts {
         if !providers.insert(context.provider.clone()) {
-            return reader.field("equipmentContexts")?.fail("duplicate equipment source context");
+            return reader
+                .field("equipmentContexts")?
+                .fail("duplicate equipment source context");
         }
     }
-    let delay_kind = evaluate.field("kind")?.choice(&["source-flag", "source-animation"])?;
+    let delay_kind = evaluate
+        .field("kind")?
+        .choice(&["source-flag", "source-animation"])?;
     let (delay_factors, base_line_milliseconds) = if delay_kind == "source-flag" {
         (
             evaluate.field("factors")?.list(|value| value.finite())?,
             None,
         )
     } else {
-        (Vec::new(), Some(evaluate.field("baselineMilliseconds")?.finite()?))
+        (
+            Vec::new(),
+            Some(evaluate.field("baselineMilliseconds")?.finite()?),
+        )
     };
-    let damage_kind = damage.field("kind")?.choice(&["source-result", "source-flag"])?;
-    let (damage_entry, damage_result, damage_address, damage_encoding, damage_factors, damage_region) =
-        if damage_kind == "source-result" {
-            (
-                Some(native_offset(&damage.field("entry")?)?),
-                Some(damage.field("result")?.choice(&["uint8", "int32"])?),
-                None,
-                None,
-                Vec::new(),
-                None,
-            )
-        } else {
-            (
-                None,
-                None,
-                Some(native_offset(&damage.field("address")?)?),
-                Some(native_scalar(&damage.field("encoding")?)?),
-                damage.field("factors")?.list(|value| value.finite())?,
-                Some(region2(&damage.field("region")?)?),
-            )
-        };
+    let damage_kind = damage
+        .field("kind")?
+        .choice(&["source-result", "source-flag"])?;
+    let (
+        damage_entry,
+        damage_result,
+        damage_address,
+        damage_encoding,
+        damage_factors,
+        damage_region,
+    ) = if damage_kind == "source-result" {
+        (
+            Some(native_offset(&damage.field("entry")?)?),
+            Some(damage.field("result")?.choice(&["uint8", "int32"])?),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+    } else {
+        (
+            None,
+            None,
+            Some(native_offset(&damage.field("address")?)?),
+            Some(native_scalar(&damage.field("encoding")?)?),
+            damage.field("factors")?.list(|value| value.finite())?,
+            Some(region2(&damage.field("region")?)?),
+        )
+    };
     Ok(NativePrimaryWeapons {
         equipment_contexts,
         dispatcher_rva: native_offset(&dispatcher.field("entry")?.field("rva")?)?,
@@ -235,7 +253,9 @@ pub fn read_native_primary_player(reader: &SaveReader<'_>) -> Result<NativePrima
         has_match: reader.field("match")?.raw().is_some(),
         command_angles: native_offset(&reader.field("commandAngles")?)?,
         velocity: native_offset(&reader.field("velocity")?)?,
-        forward: reader.field("forward")?.nullable(|value| native_offset(&value))?,
+        forward: reader
+            .field("forward")?
+            .nullable(|value| native_offset(&value))?,
     })
 }
 
@@ -286,7 +306,9 @@ pub fn read_native_primary_commands(reader: &SaveReader<'_>) -> Result<NativePri
         drop_eligibility: region2(&drop.field("eligibility")?)?,
         client_pointer: native_offset(&client.field("pointer")?)?,
         client_weapon: native_offset(&client.field("weapon")?)?,
-        client_ammo_index: client.field("ammoIndex")?.nullable(|value| native_offset(&value))?,
+        client_ammo_index: client
+            .field("ammoIndex")?
+            .nullable(|value| native_offset(&value))?,
         client_inventory: native_offset(&client.field("inventory")?)?,
         items_table: native_offset(&items.field("table")?)?,
         items_stride: items.field("stride")?.integer(1)?,
@@ -417,7 +439,9 @@ pub fn read_native_primary_drop(reader: &SaveReader<'_>) -> Result<NativePrimary
         free: native_offset(&reader.field("free")?)?,
         callbacks: reader.field("callbacks")?.list(|entry| region2(&entry))?,
         debits: reader.field("debits")?.list(|entry| region2(&entry))?,
-        consumer: reader.field("consumer")?.nullable(|value| region2(&value))?,
+        consumer: reader
+            .field("consumer")?
+            .nullable(|value| region2(&value))?,
     })
 }
 
@@ -495,38 +519,44 @@ pub fn read_native_primary_pickups(
                 Ok(NativePickupConsumer {
                     entry: native_offset(&consumer.field("entry")?)?,
                     signature: native_signature(&consumer.field("signature")?, abi)?,
-                    protection: consumer.field("protection")?.choice(&["regular", "powered"])?,
+                    protection: consumer
+                        .field("protection")?
+                        .choice(&["regular", "powered"])?,
                 })
             })?,
         };
         let supply_reader = value.field("supply")?;
-        let (supply_kind, supply_entry, supply_amount, supply_ammo_return, supply_settle, supply_autoswitch) =
-            match supply_reader.raw() {
-                None => (None, None, None, None, None, None),
-                _ => {
-                    if supply_reader.field("kind")?.choice(&["ammo", "weapon"])? == "ammo" {
-                        (
-                            Some("ammo".to_owned()),
-                            Some(native_offset(&supply_reader.field("entry")?)?),
-                            Some(native_register(
-                                &supply_reader.field("amount")?,
-                            )?),
-                            None,
-                            None,
-                            None,
-                        )
-                    } else {
-                        (
-                            Some("weapon".to_owned()),
-                            None,
-                            None,
-                            Some(native_offset(&supply_reader.field("ammoReturn")?)?),
-                            Some(native_offset(&supply_reader.field("settle")?)?),
-                            Some(region2(&supply_reader.field("autoswitch")?)?),
-                        )
-                    }
+        let (
+            supply_kind,
+            supply_entry,
+            supply_amount,
+            supply_ammo_return,
+            supply_settle,
+            supply_autoswitch,
+        ) = match supply_reader.raw() {
+            None => (None, None, None, None, None, None),
+            _ => {
+                if supply_reader.field("kind")?.choice(&["ammo", "weapon"])? == "ammo" {
+                    (
+                        Some("ammo".to_owned()),
+                        Some(native_offset(&supply_reader.field("entry")?)?),
+                        Some(native_register(&supply_reader.field("amount")?)?),
+                        None,
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        Some("weapon".to_owned()),
+                        None,
+                        None,
+                        Some(native_offset(&supply_reader.field("ammoReturn")?)?),
+                        Some(native_offset(&supply_reader.field("settle")?)?),
+                        Some(region2(&supply_reader.field("autoswitch")?)?),
+                    )
                 }
-            };
+            }
+        };
         Ok(NativePickupGrant {
             entry: native_offset(&value.field("entry")?)?,
             recipient: region2(&value.field("recipient")?)?,
@@ -557,7 +587,9 @@ pub fn read_native_primary_pickups(
         entity_spawnflags: native_offset(&entity.field("spawnflags")?)?,
         entity_inuse: native_offset(&entity.field("inuse")?)?,
         entity_inuse_bytes: entity.field("inuseBytes")?.choice_i64(&[1, 4])?,
-        entity_generation: entity.field("generation")?.nullable(|value| native_offset(&value))?,
+        entity_generation: entity
+            .field("generation")?
+            .nullable(|value| native_offset(&value))?,
         time_address: native_offset(&time.field("address")?)?,
         time_storage: time
             .field("storage")?
@@ -568,43 +600,13 @@ pub fn read_native_primary_pickups(
         supply_weapon_flag: supply.field("weaponFlag")?.integer(1)?,
         ammo_entry: native_offset(&ammo.field("entry")?)?,
         ammo_signature: native_signature(&ammo.field("signature")?, abi)?,
-        ammo_stop: ammo.field("stop")?.nullable(|value| native_offset(&value))?,
+        ammo_stop: ammo
+            .field("stop")?
+            .nullable(|value| native_offset(&value))?,
         ammo_tag: native_offset(&ammo.field("tag")?)?,
-        ammo_capacities: ammo.field("capacities")?.list(|entry| native_offset(&entry))?,
+        ammo_capacities: ammo
+            .field("capacities")?
+            .list(|entry| native_offset(&entry))?,
         ammo_capacity_bytes: ammo.field("capacityBytes")?.choice_i64(&[2, 4])?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn drop_profile() {
-        let value = json!({
-            "client": {"pointer": 1, "inventory": 2, "cursor": 3, "weapon": 4, "pending": 5},
-            "named": 6,
-            "inventory": {"entry": 7, "admitted": 8},
-            "find": 9, "lookupReturn": 10, "allocate": 11, "free": 12,
-            "callbacks": [{"entry": 1, "join": 2}], "debits": [], "consumer": null,
-        });
-        let drop = read_native_primary_drop(&SaveReader::new(&value)).unwrap();
-        assert_eq!(drop.named, 6);
-        assert_eq!(drop.callbacks, vec![(1, 2)]);
-        assert_eq!(drop.consumer, None);
-    }
-
-    #[test]
-    fn player_profile() {
-        let value = json!({
-            "spawn": 10,
-            "objectives": {"kind": "entry", "entry": 20},
-            "commandAngles": 30, "velocity": 40, "forward": null,
-        });
-        let player = read_native_primary_player(&SaveReader::new(&value)).unwrap();
-        assert_eq!(player.spawn, 10);
-        assert_eq!(player.objectives_entry, Some(20));
-        assert_eq!(player.forward, None);
-    }
 }

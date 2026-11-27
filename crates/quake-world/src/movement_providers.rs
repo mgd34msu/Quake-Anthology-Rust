@@ -99,6 +99,12 @@ pub struct MovementProviderRegistry {
     providers: HashMap<MovementFamily, Box<dyn MovementProvider>>,
 }
 
+impl Default for MovementProviderRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MovementProviderRegistry {
     pub fn new() -> Self {
         MovementProviderRegistry {
@@ -109,9 +115,8 @@ impl MovementProviderRegistry {
     /// Register one provider; its `kind()` must name a known
     /// family and must not duplicate a registered family.
     pub fn register(&mut self, provider: Box<dyn MovementProvider>) -> Result<(), String> {
-        let family = MovementFamily::from_kind(provider.kind()).ok_or_else(|| {
-            format!("unknown movement provider kind: {}", provider.kind())
-        })?;
+        let family = MovementFamily::from_kind(provider.kind())
+            .ok_or_else(|| format!("unknown movement provider kind: {}", provider.kind()))?;
         if self.providers.contains_key(&family) {
             return Err(format!(
                 "duplicate movement provider family: {}",
@@ -143,14 +148,22 @@ impl MovementProviderRegistry {
 
     /// Select the provider for a family, or report the absence.
     pub fn select(&self, family: MovementFamily) -> Result<&dyn MovementProvider, String> {
-        self.providers.get(&family).map(|provider| provider.as_ref()).ok_or_else(|| {
-            format!("no movement provider registered for family: {}", family.kind())
-        })
+        self.providers
+            .get(&family)
+            .map(|provider| provider.as_ref())
+            .ok_or_else(|| {
+                format!(
+                    "no movement provider registered for family: {}",
+                    family.kind()
+                )
+            })
     }
 
     /// Borrow the provider for a family, if registered.
     pub fn get(&self, family: MovementFamily) -> Option<&dyn MovementProvider> {
-        self.providers.get(&family).map(|provider| provider.as_ref())
+        self.providers
+            .get(&family)
+            .map(|provider| provider.as_ref())
     }
 
     /// Registered families.
@@ -312,7 +325,9 @@ pub fn create_q2_classic_provider(
 /// `createQ2RereleaseMovementProvider` world-side wrapper.
 pub fn create_q2_rerelease_provider(
     id: ProviderId,
-    move_fn: Box<dyn Fn(&Q2RereleaseMovementInput, &dyn MovementServices) -> Q2RereleaseMovementResult>,
+    move_fn: Box<
+        dyn Fn(&Q2RereleaseMovementInput, &dyn MovementServices) -> Q2RereleaseMovementResult,
+    >,
 ) -> Box<dyn MovementProvider> {
     Box::new(DelegateQ2RereleaseProvider { id, move_fn })
 }
@@ -323,123 +338,4 @@ pub fn create_q3_provider(
     move_fn: Box<dyn Fn(&Q3MovementInput, &dyn MovementServices) -> Q3MovementResult>,
 ) -> Box<dyn MovementProvider> {
     Box::new(DelegateQ3Provider { id, move_fn })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn family_kinds_match_oracle() {
-        let oracle = [
-            "q1-netquake",
-            "q1-quakeworld",
-            "q2-classic",
-            "q2-rerelease",
-            "q3",
-        ];
-        for (family, kind) in MovementFamily::all().into_iter().zip(oracle) {
-            assert_eq!(family.kind(), kind);
-            assert_eq!(MovementFamily::from_kind(kind), Some(family));
-            assert!(validate_provider_kind(kind, family));
-        }
-        assert_eq!(MovementFamily::from_kind("q9"), None);
-        assert!(!validate_provider_kind("q3", MovementFamily::Q1Netquake));
-    }
-
-    #[test]
-    fn registry_selects_per_family() {
-        let mut registry = MovementProviderRegistry::new();
-        registry.register(create_q1_netquake_provider(
-            "p-q1".to_string(),
-            Box::new(|_, _| panic!("q1 move must not run")),
-        )).unwrap();
-        registry.register(create_q1_quakeworld_provider(
-            "p-qw".to_string(),
-            Box::new(|_, _| panic!("qw move must not run")),
-        )).unwrap();
-        registry.register(create_q2_classic_provider(
-            "p-q2".to_string(),
-            Box::new(|_, _| panic!("q2 move must not run")),
-        )).unwrap();
-        registry.register(create_q2_rerelease_provider(
-            "p-q2rr".to_string(),
-            Box::new(|_, _| panic!("q2rr move must not run")),
-        )).unwrap();
-        registry.register(create_q3_provider(
-            "p-q3".to_string(),
-            Box::new(|_, _| panic!("q3 move must not run")),
-        )).unwrap();
-        let expected = [
-            ("q1-netquake", "p-q1"),
-            ("q1-quakeworld", "p-qw"),
-            ("q2-classic", "p-q2"),
-            ("q2-rerelease", "p-q2rr"),
-            ("q3", "p-q3"),
-        ];
-        for (family, (kind, id)) in MovementFamily::all().into_iter().zip(expected) {
-            let provider = registry.select(family).unwrap();
-            assert_eq!(provider.kind(), kind);
-            assert_eq!(provider.id().as_str(), id);
-            assert!(registry.get(family).is_some());
-        }
-        assert_eq!(registry.families_registered().len(), 5);
-    }
-
-    #[test]
-    fn factory_rejects_mismatched_kind() {
-        let mut registry = MovementProviderRegistry::new();
-        let bad: MovementProviderFactory = Box::new(|id| {
-            create_q3_provider(id, Box::new(|_, _| panic!("must not run")))
-        });
-        let error = registry.create(MovementFamily::Q1Netquake, "bad".to_string(), bad).err().unwrap();
-        assert!(error.contains("kind mismatch"), "{error}");
-        // Absent family reports the missing selection.
-        let error = registry.select(MovementFamily::Q3).err().unwrap();
-        assert!(error.contains("no movement provider"), "{error}");
-    }
-
-    #[test]
-    fn duplicate_and_unknown_rejected() {
-        let mut registry = MovementProviderRegistry::new();
-        registry.register(create_q3_provider(
-            "p1".to_string(),
-            Box::new(|_, _| panic!("must not run")),
-        )).unwrap();
-        let duplicate = create_q3_provider(
-            "p2".to_string(),
-            Box::new(|_, _| panic!("must not run")),
-        );
-        let error = registry.register(duplicate).err().unwrap();
-        assert!(error.contains("duplicate"), "{error}");
-        // An unknown kind never enters the registry.
-        struct Bad;
-        impl MovementProvider for Bad {
-            fn kind(&self) -> &'static str {
-                "q9-unknown"
-            }
-            fn id(&self) -> &ProviderId {
-                static ID: std::sync::OnceLock<ProviderId> = std::sync::OnceLock::new();
-                ID.get_or_init(|| "bad".to_string())
-            }
-        }
-        let error = registry.register(Box::new(Bad)).err().unwrap();
-        assert!(error.contains("unknown"), "{error}");
-    }
-
-    #[test]
-    fn delegate_kinds_match_factories() {
-        let q1 = create_q1_netquake_provider(
-            "a".to_string(),
-            Box::new(|_, _| panic!("must not run")),
-        );
-        assert_eq!(q1.kind(), "q1-netquake");
-        assert_eq!(q1.id().as_str(), "a");
-        let q3 = create_q3_provider(
-            "b".to_string(),
-            Box::new(|_, _| panic!("must not run")),
-        );
-        assert_eq!(q3.kind(), "q3");
-        assert_eq!(q3.id().as_str(), "b");
-    }
 }

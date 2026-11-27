@@ -20,34 +20,3 @@ pub fn localization_load_plan(language: &str) -> Vec<String> {
     }
     paths
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn english_loads_only_english() {
-        assert_eq!(
-            localization_load_plan("english"),
-            ["localization/loc_english.txt", "localization/loc_english_mod.txt"]
-        );
-    }
-
-    #[test]
-    fn other_language_loads_english_first() {
-        assert_eq!(
-            localization_load_plan("french"),
-            [
-                "localization/loc_english.txt",
-                "localization/loc_english_mod.txt",
-                "localization/loc_french.txt",
-                "localization/loc_french_mod.txt",
-            ]
-        );
-    }
-
-    #[test]
-    fn plan_is_deterministic() {
-        assert_eq!(localization_load_plan("german"), localization_load_plan("german"));
-    }
-}

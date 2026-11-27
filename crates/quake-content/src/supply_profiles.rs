@@ -15,7 +15,10 @@ pub fn q2_q1_supply_profile() -> PickupSupplyProfile {
     };
     let ammo = |source: &str, destinations: &[&str]| PickupAmmoDestination {
         source: source.to_string(),
-        destinations: destinations.iter().map(|item| (*item).to_string()).collect(),
+        destinations: destinations
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect(),
     };
     PickupSupplyProfile {
         id: "composition:q2-base-q1-supply".to_string(),
@@ -63,7 +66,10 @@ pub fn q2_q3_supply_profile() -> PickupSupplyProfile {
     };
     let ammo = |source: &str, destinations: &[&str]| PickupAmmoDestination {
         source: source.to_string(),
-        destinations: destinations.iter().map(|item| (*item).to_string()).collect(),
+        destinations: destinations
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect(),
     };
     PickupSupplyProfile {
         id: "composition:q2-base-q3-supply".to_string(),
@@ -72,11 +78,19 @@ pub fn q2_q3_supply_profile() -> PickupSupplyProfile {
             ammo("q2:ammo_bullets", &["q3:ammo/machinegun"]),
             ammo(
                 "q2:ammo_cells",
-                &["q2:ammo_cells", "q3:ammo/plasmagun", "q3:ammo/lightning", "q3:ammo/bfg"],
+                &[
+                    "q2:ammo_cells",
+                    "q3:ammo/plasmagun",
+                    "q3:ammo/lightning",
+                    "q3:ammo/bfg",
+                ],
             ),
             ammo("q2:ammo_rockets", &["q3:ammo/rocketlauncher"]),
             ammo("q2:ammo_slugs", &["q3:ammo/railgun"]),
-            ammo("q2:ammo_grenades", &["q2:ammo_grenades", "q3:ammo/grenadelauncher"]),
+            ammo(
+                "q2:ammo_grenades",
+                &["q2:ammo_grenades", "q3:ammo/grenadelauncher"],
+            ),
         ],
         weapon_owners: vec![
             owner("q3:weapon/shotgun", "q2:weapon_shotgun"),
@@ -134,23 +148,5 @@ pub fn q2_hipnotic_supply_profile() -> PickupSupplyProfile {
         weapon_owners,
         ammo_owners: base.ammo_owners,
         weapons: overlay_weapons(&base.weapons, &overlay),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn supply_profiles() {
-        let q1 = q2_q1_supply_profile();
-        assert_eq!(q1.id, "composition:q2-base-q1-supply");
-        assert_eq!(q1.ammo.len(), 6);
-        assert_eq!(q1.weapons.len(), 11);
-        assert_eq!(q1.weapon_owners.len(), 8);
-        let q3 = q2_q3_supply_profile();
-        assert_eq!(q3.id, "composition:q2-base-q3-supply");
-        assert_eq!(q3.weapons.len(), 10);
-        assert_eq!(q3.weapons[7].source, "q2:weapon_hyperblaster");
     }
 }

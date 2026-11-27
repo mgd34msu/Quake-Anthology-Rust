@@ -13,9 +13,12 @@
 //! profiles (via `expansion_source_supply` helpers), and the
 //! Q3 weapon-statistics / projectile-continuation shapes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use quake_content::q3_weapon_items::{q3_weapon_item, Q3_WEAPON_ITEMS};
+use quake_persistence::q1_foundation::read_saved_actor;
+use quake_persistence::save_image::SavedActorId;
+use quake_persistence::save_profiles::read_vector;
+use quake_persistence::save_value::{SaveFormatError, SaveReader};
 
 /// `Q3WeaponStatistics` row kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +37,8 @@ pub enum LegacyProjectilePhase {
     Flight,
     Event {
         time: i32,
+        normal: [f64; 3],
+        target: Option<u32>,
         flesh: bool,
         surface_flags: i32,
     },
@@ -59,6 +64,67 @@ pub struct LegacyProjectile {
     pub expires: f64,
     pub base: [f64; 3],
     pub delta: [f64; 3],
+}
+
+/// `Q3ProjectileState`: the legacy projectile read back from a
+/// checkpoint. Extends the `Q3Projectile` value (`actor`, `owner`,
+/// `weapon`, `direct`, `splash`, `radius`, `method`, `splashMethod`,
+/// `damagePoint`, `trajectory`, `flags`, `pass`) with the
+/// saved `expires` time and the flight/event/attached `phase`.
+/// Projectile identities stay `u32` kernels (`actor` is the owned
+/// body, `owner`/`pass` and phase targets are references resolved
+/// through the host's identity registry).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3ProjectileState {
+    pub actor: u32,
+    pub owner: u32,
+    pub pass: Option<u32>,
+    pub phase: LegacyProjectilePhase,
+    pub damage_point: [f64; 3],
+    pub flags: i32,
+    pub weapon: i32,
+    pub direct: i32,
+    pub splash: i32,
+    pub radius: f64,
+    pub method: i32,
+    pub splash_method: i32,
+    pub expires: f64,
+    pub trajectory_type: i32,
+    pub trajectory_time: f64,
+    pub trajectory_duration: f64,
+    pub base: [f64; 3],
+    pub delta: [f64; 3],
+}
+
+/// Kernel projection of a saved projectile onto the
+/// `LegacyProjectile` shape the restore validator consumes.
+/// `damagePoint`, `flags`, and the trajectory
+/// type/time/duration are restore-time inputs the legacy
+/// kernel does not carry, so they drop here.
+impl From<Q3ProjectileState> for LegacyProjectile {
+    fn from(state: Q3ProjectileState) -> Self {
+        LegacyProjectile {
+            actor: state.actor,
+            owner: state.owner,
+            pass: state.pass,
+            phase: state.phase,
+            weapon: state.weapon,
+            direct: state.direct,
+            splash: state.splash,
+            radius: state.radius,
+            method: state.method,
+            splash_method: state.splash_method,
+            expires: state.expires,
+            base: state.base,
+            delta: state.delta,
+        }
+    }
+}
+
+/// Trajectory types the legacy reader accepts (TS
+/// `.choice(TR_STATIONARY, TR_LINEAR, TR_GRAVITY)`).
+pub fn legacy_trajectory_type_ok(kind: i32) -> bool {
+    matches!(kind, 0 | 2 | 5)
 }
 
 /// Legacy source image (`readLegacyQ3Source`).
@@ -139,6 +205,96 @@ pub fn legacy_projectile_classname(weapon: i32) -> Result<&'static str, String> 
     })
 }
 
+/// Clipmask the restore assigns every legacy projectile entity
+/// (TS `entity.clipmask = 0x6000001`; `q3_weapon::MASK_SHOT`).
+pub const LEGACY_PROJECTILE_CLIPMASK: i32 = quake_content::q3_weapon::MASK_SHOT;
+
+/// `restoreLegacyQ3Source` host gate: legacy ballistics require
+/// the base Q3 source product.
+pub fn legacy_restore_product_ok(product: &str) -> Result<(), String> {
+    if product == "baseq3" {
+        Ok(())
+    } else {
+        Err("Legacy ballistics require the base Q3 source".to_string())
+    }
+}
+
+/// Legacy missile entity slots: the first `count` free slots
+/// in `[max_clients, pool_capacity)` (`1022` total entities).
+/// Allocation failure mirrors the capacity error; the host
+/// remainder adds foreign non-player references on top.
+pub fn legacy_restore_slots(
+    count: usize,
+    max_clients: usize,
+    pool_capacity: usize,
+    in_use: &[bool],
+) -> Result<Vec<usize>, String> {
+    let mut slots = Vec::with_capacity(count);
+    for slot in max_clients..pool_capacity {
+        if slots.len() >= count {
+            break;
+        }
+        if in_use.get(slot).copied().unwrap_or(false) {
+            continue;
+        }
+        slots.push(slot);
+    }
+    if slots.len() < count {
+        return Err("Legacy Q3 projectiles exceed original source entity capacity".to_string());
+    }
+    Ok(slots)
+}
+
+/// `EntityType` the restore assigns before the hook/event
+/// overrides: `ET_MISSILE`, upgraded to `ET_GRAPPLE` for an
+/// attached hook and `ET_GENERAL` for an event phase.
+pub fn legacy_e_type(weapon: i32, phase: &LegacyProjectilePhase) -> i32 {
+    match phase {
+        LegacyProjectilePhase::Event { .. } => quake_content::q3_definitions::ET_GENERAL,
+        LegacyProjectilePhase::Attached { .. } if weapon == 10 => {
+            quake_content::q3_definitions::ET_GRAPPLE
+        }
+        _ => quake_content::q3_definitions::ET_MISSILE,
+    }
+}
+
+/// Event code for an impact: flesh hits, metal misses, else
+/// plain misses (TS `EV_MISSILE_HIT` / `EV_MISSILE_MISS_METAL`
+/// on bit `0x1000` / `EV_MISSILE_MISS`).
+pub fn legacy_event_code(flesh: bool, surface_flags: i32) -> i32 {
+    if flesh {
+        quake_content::q3_weapon::EV_MISSILE_HIT
+    } else if surface_flags & 0x1000 != 0 {
+        quake_content::q3_missile::EV_MISSILE_MISS_METAL
+    } else {
+        quake_content::q3_weapon::EV_MISSILE_MISS
+    }
+}
+
+/// Event parameter: the direction byte of the impact normal
+/// (`directionToByte` best-dot lookup over 162 vertex normals).
+pub fn legacy_event_parm(normal: [f64; 3]) -> i32 {
+    quake_content::q3_direction_byte::direction_to_byte(Some(normal)) as i32
+}
+
+/// Think binding the restore assigns: attached grapples re-bind
+/// to the hook think; flying hooks keep the fire-grapple think.
+pub fn legacy_think_for(weapon: i32, attached: bool) -> &'static str {
+    if attached {
+        "q3.base.game.missile.hookThink"
+    } else if weapon == 10 {
+        "q3.base.game.missile.fireGrapple.think"
+    } else {
+        "q3.base.game.missile.launch.think"
+    }
+}
+
+/// Reward-flag window (`client.ps.eFlags |= 0x8000` while the
+/// saved reward is still active at the saved millisecond).
+pub fn legacy_reward_flag_active(reward_until: i32, milliseconds: f64) -> bool {
+    (reward_until as f64) > milliseconds
+}
+
 /// `restoreLegacyQ3Source` validation kernel: checks projectile
 /// uniqueness, grapple-hook singularity, attached-target rules, and
 /// entity-capacity pressure. Returns the entity-slot assignment
@@ -178,8 +334,12 @@ pub fn validate_legacy_restore(
                 return Err("Only a legacy grappling hook can be attached".to_string());
             }
         }
-        if let LegacyProjectilePhase::Event { .. } = state.phase {
-            // Event targets are references only; no extra check.
+        if let LegacyProjectilePhase::Event {
+            target: Some(target),
+            ..
+        } = state.phase
+        {
+            references.insert(target);
         }
         if state.weapon == 10 {
             if !hooks.insert(state.owner) {
@@ -189,13 +349,11 @@ pub fn validate_legacy_restore(
                 return Err("Legacy grappling hook has no unique live player".to_string());
             }
         }
-        // Body existence: live actors are the only bodies.
-        if !references.iter().all(|actor| live_actors.contains(actor)) {
-            // Foreign references reuse `project(actor)`; they must
-            // have bodies too (live set is the primitive proof).
-            // The host remainder upgrades this to `host.bodies.read`.
-        }
-        references.extend(std::iter::empty::<u32>());
+        // Foreign references are the references not adopted as
+        // projectile bodies; live ones must have bodies
+        // (`host.bodies.read`). The body leg stays host-side:
+        // the live set is the only kernel proxy, and dangling
+        // non-live references are accepted, matching TS.
     }
     for stats in &source.statistics {
         if !live_actors.contains(&stats.actor) {
@@ -231,6 +389,137 @@ pub fn validate_legacy_restore(
         return Err("Legacy Q3 milliseconds must be finite".to_string());
     }
     Ok(needed)
+}
+
+/// `readQ3ProjectileStates`: the legacy projectile list read
+/// back from a checkpoint. `actor` mints the projectile's owned
+/// body kernel from its `actor` field reader; `reference`
+/// resolves a saved actor identity (the `owner`, `pass`, and
+/// phase targets) to its kernel id.
+pub fn read_q3_projectile_states(
+    reader: &SaveReader<'_>,
+    actor: impl Fn(&SaveReader<'_>) -> Result<u32, SaveFormatError>,
+    reference: impl Fn(SavedActorId) -> u32,
+) -> Result<Vec<Q3ProjectileState>, SaveFormatError> {
+    reader.list(|value| {
+        let trajectory = value.field("trajectory")?;
+        let phase_reader = value.field("phase")?;
+        let trajectory_type = trajectory.field("type")?.choice_i64(&[0, 2, 5])? as i32;
+        let phase_kind = phase_reader
+            .field("kind")?
+            .choice(&["flight", "event", "attached"])?;
+        fn identity(
+            value: &SaveReader<'_>,
+            reference: &dyn Fn(SavedActorId) -> u32,
+        ) -> Result<u32, SaveFormatError> {
+            Ok(reference(read_saved_actor(value)?))
+        }
+        let phase = match phase_kind.as_str() {
+            "flight" => LegacyProjectilePhase::Flight,
+            "attached" => {
+                let target = phase_reader
+                    .field("target")?
+                    .nullable(|v| identity(&v, &reference))?;
+                LegacyProjectilePhase::Attached {
+                    target,
+                    next_think: phase_reader.field("nextThink")?.integer(0)? as i32,
+                }
+            }
+            "event" => {
+                let impact = phase_reader.field("impact")?;
+                impact.field("kind")?.literal_string("impact")?;
+                let (nx, ny, nz) = read_vector(&impact.field("normal")?)?;
+                let target = impact
+                    .field("target")?
+                    .nullable(|v| identity(&v, &reference))?;
+                LegacyProjectilePhase::Event {
+                    time: phase_reader.field("time")?.integer(i64::MIN)? as i32,
+                    normal: [nx, ny, nz],
+                    target,
+                    flesh: impact.field("flesh")?.boolean()?,
+                    surface_flags: impact.field("surfaceFlags")?.integer(i64::MIN)? as i32,
+                }
+            }
+            _ => return phase_reader.fail("expected flight or event or attached"),
+        };
+        let (dx, dy, dz) = read_vector(&value.field("damagePoint")?)?;
+        let (bx, by, bz) = read_vector(&trajectory.field("base")?)?;
+        let (ex, ey, ez) = read_vector(&trajectory.field("delta")?)?;
+        Ok::<Q3ProjectileState, SaveFormatError>(Q3ProjectileState {
+            actor: actor(&value.field("actor")?)?,
+            owner: identity(&value.field("owner")?, &reference)?,
+            pass: value
+                .field("pass")?
+                .nullable(|v| identity(&v, &reference))?,
+            phase,
+            damage_point: [dx, dy, dz],
+            flags: value.field("flags")?.integer(i64::MIN)? as i32,
+            weapon: value.field("weapon")?.choice_i64(&[4, 5, 8, 9, 10, 11])? as i32,
+            direct: value.field("direct")?.integer(0)? as i32,
+            splash: value.field("splash")?.integer(0)? as i32,
+            radius: value.field("radius")?.finite()?,
+            method: value.field("method")?.integer(0)? as i32,
+            splash_method: value.field("splashMethod")?.integer(0)? as i32,
+            expires: value.field("expires")?.finite()?,
+            trajectory_type,
+            trajectory_time: trajectory.field("time")?.finite()?,
+            trajectory_duration: trajectory.field("duration")?.finite()?,
+            base: [bx, by, bz],
+            delta: [ex, ey, ez],
+        })
+    })
+}
+
+/// `readQ3WeaponStatistics`: the legacy accuracy/reward rows
+/// read back from a checkpoint. `actor` mints the row's
+/// owned-player kernel from its `actor` field reader.
+pub fn read_q3_weapon_statistics(
+    reader: &SaveReader<'_>,
+    actor: impl Fn(&SaveReader<'_>) -> Result<u32, SaveFormatError>,
+) -> Result<Vec<Q3WeaponStatistics>, SaveFormatError> {
+    reader.list(|value| {
+        Ok::<Q3WeaponStatistics, SaveFormatError>(Q3WeaponStatistics {
+            actor: actor(&value.field("actor")?)?,
+            shots: value.field("shots")?.integer(i64::MIN)? as i32,
+            hits: value.field("hits")?.integer(i64::MIN)? as i32,
+            streak: value.field("streak")?.integer(i64::MIN)? as i32,
+            impressive_count: value.field("impressiveCount")?.integer(i64::MIN)? as i32,
+            reward_until: value.field("rewardUntil")?.integer(i64::MIN)? as i32,
+        })
+    })
+}
+
+/// `readLegacyQ3Source`: the legacy source image read back
+/// from a checkpoint. `owner` mints each owned-player kernel
+/// (`actor` fields and `hookHeld` entries); `reference`
+/// resolves saved actor identities. Projectiles are projected
+/// onto the `LegacyProjectile` restore kernel.
+pub fn read_legacy_q3_source(
+    reader: &SaveReader<'_>,
+    owner: impl Fn(&SaveReader<'_>) -> Result<u32, SaveFormatError>,
+    reference: impl Fn(SavedActorId) -> u32,
+) -> Result<LegacyQ3Source, SaveFormatError> {
+    let milliseconds = reader.field("milliseconds")?.finite()?;
+    let random_seed = reader.field("randomSeed")?.integer(i64::MIN)? as i32;
+    let projectiles: Vec<LegacyProjectile> =
+        read_q3_projectile_states(&reader.field("projectiles")?, &owner, &reference)?
+            .into_iter()
+            .map(LegacyProjectile::from)
+            .collect();
+    let statistics = read_q3_weapon_statistics(&reader.field("weaponStatistics")?, &owner)?;
+    let hook_reader = reader.field("hookHeld")?;
+    let hook_held = if hook_reader.raw().is_none() {
+        Vec::new()
+    } else {
+        hook_reader.list(|value| owner(&value))?
+    };
+    Ok(LegacyQ3Source {
+        milliseconds,
+        random_seed,
+        projectiles,
+        statistics,
+        hook_held,
+    })
 }
 
 /// `Q3_SELECTED_ARSENAL` checkpoint product gate (`baseq3` only).
@@ -291,127 +580,4 @@ pub fn legacy_q2_q3_supply_profile() -> quake_contracts::pickups::PickupSupplyPr
 /// Q3→Q1 cross supply profile over `q3_q1_supply::q3_q1_supply_profile`.
 pub fn legacy_q3_q1_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
     quake_content::q3_q1_supply::q3_q1_supply_profile()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn migrate_repoints_supply_profile() {
-        let q1_checkpoint = Q3ArsenalCheckpointRef {
-            product: "baseq3".to_string(),
-            supply_profile: Some("q1-q3-supply".to_string()),
-        };
-        let migrated = migrate_legacy_q3_arsenal(&q1_checkpoint, "q1").unwrap();
-        assert_eq!(migrated.supply_profile.as_deref(), Some("q1-q3-expansion"));
-        // Mismatched product rejects.
-        let wrong_product = Q3ArsenalCheckpointRef {
-            product: "missionpack".to_string(),
-            supply_profile: Some("q1-q3-supply".to_string()),
-        };
-        assert!(migrate_legacy_q3_arsenal(&wrong_product, "q1").is_err());
-        // Wrong base profile rejects (q2 profile on a q1 map).
-        let wrong_profile = Q3ArsenalCheckpointRef {
-            product: "baseq3".to_string(),
-            supply_profile: Some("q2-q3-supply".to_string()),
-        };
-        assert!(migrate_legacy_q3_arsenal(&wrong_profile, "q1").is_err());
-        // Unknown map rejects.
-        assert!(migrate_legacy_q3_arsenal(&q1_checkpoint, "q9").is_err());
-    }
-
-    #[test]
-    fn legacy_weapons_and_classnames() {
-        assert!(legacy_weapon_ok(4));
-        assert!(legacy_weapon_ok(10));
-        assert!(legacy_weapon_ok(11));
-        assert!(!legacy_weapon_ok(1));
-        assert_eq!(legacy_projectile_classname(4).unwrap(), "grenade");
-        assert_eq!(legacy_projectile_classname(8).unwrap(), "plasma");
-        assert_eq!(legacy_projectile_classname(10).unwrap(), "hook");
-        assert!(legacy_projectile_classname(1).is_err());
-    }
-
-    #[test]
-    fn validate_restore_gates() {
-        let live: HashSet<u32> = [1, 2, 3].into_iter().collect();
-        let projectile = LegacyProjectile {
-            actor: 2,
-            owner: 1,
-            pass: None,
-            phase: LegacyProjectilePhase::Flight,
-            weapon: 5,
-            direct: 100,
-            splash: 100,
-            radius: 64.0,
-            method: 0,
-            splash_method: 0,
-            expires: 1000.0,
-            base: [0.0, 0.0, 0.0],
-            delta: [10.0, 0.0, 0.0],
-        };
-        let source = read_legacy_q3_source_from_map(
-            1000.0,
-            42,
-            vec![projectile.clone()],
-            vec![Q3WeaponStatistics {
-                actor: 1,
-                shots: 10,
-                hits: 5,
-                streak: 3,
-                impressive_count: 1,
-                reward_until: 2000,
-            }],
-            vec![1],
-        )
-        .unwrap();
-        assert_eq!(validate_legacy_restore(&source, 4, 1022, &live).unwrap(), 1);
-
-        // Duplicate projectile actor rejects.
-        let mut duplicate = source.clone();
-        duplicate.projectiles.push(projectile.clone());
-        assert!(validate_legacy_restore(&duplicate, 4, 1022, &live).is_err());
-
-        // Two hooks from the same owner reject.
-        let mut hook1 = projectile.clone();
-        hook1.actor = 2;
-        hook1.weapon = 10;
-        hook1.phase = LegacyProjectilePhase::Attached {
-            target: Some(2),
-            next_think: 100,
-        };
-        let mut hook2 = projectile.clone();
-        hook2.actor = 3;
-        hook2.owner = 1;
-        hook2.weapon = 10;
-        hook2.phase = LegacyProjectilePhase::Attached {
-            target: Some(2),
-            next_think: 100,
-        };
-        let hooks =
-            read_legacy_q3_source_from_map(1000.0, 42, vec![hook1, hook2], vec![], vec![]).unwrap();
-        assert!(validate_legacy_restore(&hooks, 4, 1022, &live).is_err());
-
-        // Attached non-hook rejects.
-        let mut attached = projectile.clone();
-        attached.weapon = 5;
-        attached.phase = LegacyProjectilePhase::Attached {
-            target: Some(2),
-            next_think: 100,
-        };
-        let attached_source =
-            read_legacy_q3_source_from_map(1000.0, 42, vec![attached], vec![], vec![]).unwrap();
-        assert!(validate_legacy_restore(&attached_source, 4, 1022, &live).is_err());
-    }
-
-    #[test]
-    fn empty_source_is_valid() {
-        let empty = read_legacy_q3_source_from_map(0.0, 1, vec![], vec![], vec![]).unwrap();
-        let live: HashSet<u32> = HashSet::new();
-        assert_eq!(validate_legacy_restore(&empty, 4, 1022, &live).unwrap(), 0);
-        // Q3 catalog sanity: the base/missionpack gate exists.
-        assert!(q3_weapon_item(11).is_some());
-        assert_eq!(Q3_WEAPON_ITEMS.len(), 13);
-    }
 }

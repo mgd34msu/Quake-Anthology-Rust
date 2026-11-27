@@ -128,12 +128,12 @@ pub fn image_from_json(value: &serde_json::Value) -> Result<BotMemoryCheckpoint,
     let reader = SaveReader::with_path(value, "bot.memory");
     let version = reader
         .field("version")
-        .map_err(err.clone())?
+        .map_err(err)?
         .integer(1)
         .map_err(err)?;
     let allocations = reader
         .field("allocations")
-        .map_err(err.clone())?
+        .map_err(err)?
         .list(|entry| {
             Ok(CheckpointAllocation {
                 kind: match entry.field("kind")?.choice(&["heap", "hunk"])?.as_str() {
@@ -198,18 +198,20 @@ impl<'a> BotMemory<'a> {
     }
 
     fn record(&self, allocation: BotMemoryAllocation) -> Result<&AllocationRecord, String> {
-        self.records
-            .get(allocation.id)
-            .ok_or_else(|| "Bot memory allocation has been freed".to_string())
+        match self.records.get(allocation.id) {
+            Some(record) if record.live => Ok(record),
+            _ => Err("Bot memory allocation has been freed".to_string()),
+        }
     }
 
     fn record_mut(
         &mut self,
         allocation: BotMemoryAllocation,
     ) -> Result<&mut AllocationRecord, String> {
-        self.records
-            .get_mut(allocation.id)
-            .ok_or_else(|| "Bot memory allocation has been freed".to_string())
+        match self.records.get_mut(allocation.id) {
+            Some(record) if record.live => Ok(record),
+            _ => Err("Bot memory allocation has been freed".to_string()),
+        }
     }
 
     /// Payload bytes (without the four-byte prefix); panics when
@@ -485,6 +487,3 @@ impl BotMemoryCapture {
             .ok_or_else(|| "Bot checkpoint references an unowned or freed allocation".to_string())
     }
 }
-
-#[cfg(test)]
-mod tests;

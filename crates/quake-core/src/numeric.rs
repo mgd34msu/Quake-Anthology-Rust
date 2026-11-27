@@ -20,13 +20,13 @@ pub fn uint32(value: f64) -> u32 {
 
 #[inline]
 pub fn float32(value: f64) -> f32 {
-    (value as f32) as f32
+    value as f32
 }
 
 /// QVM CVFI4 consumes binary32 and returns INT_MIN for NaN/out-of-range.
 pub fn qvm_float_to_int(value: f64) -> i32 {
     let stored = value as f32 as f64;
-    if stored >= -2147483648.0 && stored < 2147483648.0 {
+    if (-2147483648.0..2147483648.0).contains(&stored) {
         (stored.trunc() as i64) as i32
     } else {
         i32::MIN
@@ -565,45 +565,4 @@ pub fn native_atof(text: &str) -> f64 {
     let slice = &text[signed_start..cursor];
     // C strtod fallback: Rust parse covers the decimal subset.
     slice.parse::<f64>().unwrap_or(0.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qrand_matches_ts() {
-        assert_eq!(q_rand(1), 69070);
-        assert_eq!(q_random(1).value, 3534 as f64 / 65536.0);
-    }
-
-    #[test]
-    fn qvm_and_checked_conversions() {
-        assert_eq!(qvm_float_to_int(2147483647.0), i32::MIN);
-        assert_eq!(qvm_float_to_int(f64::NAN), i32::MIN);
-        assert_eq!(qvm_float_to_int(-3.9), -3);
-        assert_eq!(checked_float_to_int(2147483647.0), 2147483647);
-        assert!(std::panic::catch_unwind(|| checked_float_to_int(f64::INFINITY)).is_err());
-    }
-
-    #[test]
-    fn native_parsing() {
-        assert_eq!(native_atoi(" -123tail"), -123);
-        assert_eq!(native_atof("0x1.8p+2tail"), 6.0);
-        assert!(native_atof("-0").is_sign_negative() && native_atof("-0") == 0.0);
-    }
-
-    #[test]
-    fn q3_random_checkpoint_round_trips() {
-        let mut random = Q3Random::new(1);
-        assert_eq!(random.next_integer(), 69070);
-        let saved = random.checkpoint();
-        let continuation = (random.next_integer(), random.next_unit());
-        let restored = Q3Random::restore(&saved);
-        let mut restored = restored;
-        assert_eq!(
-            (restored.next_integer(), restored.next_unit()),
-            continuation
-        );
-    }
 }

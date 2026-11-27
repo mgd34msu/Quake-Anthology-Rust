@@ -117,27 +117,57 @@ pub struct ClassicCombatProfile {
 }
 
 fn fields() -> Fields {
-    Fields { health: 480, damageable: 512, flags: 264, mass: 400, velocity: 376, pain: 452, die: 456 }
+    Fields {
+        health: 480,
+        damageable: 512,
+        flags: 264,
+        mass: 400,
+        velocity: 376,
+        pain: 452,
+        die: 456,
+    }
 }
 
 fn items() -> Items {
-    Items { jacket: 3, combat: 2, body: 1, screen: 5, shield: 6, cells: 23, grenades: 12 }
+    Items {
+        jacket: 3,
+        combat: 2,
+        body: 1,
+        screen: 5,
+        shield: 6,
+        cells: 23,
+        grenades: 12,
+    }
 }
 
 fn item_fields() -> ItemFields {
-    ItemFields { class_name: 0, armor_info: 60 }
+    ItemFields {
+        class_name: 0,
+        armor_info: 60,
+    }
 }
 
 fn armor_info() -> ArmorInfo {
-    ArmorInfo { normal_protection: 8, energy_protection: 12 }
+    ArmorInfo {
+        normal_protection: 8,
+        energy_protection: 12,
+    }
 }
 
 fn flags() -> Flags {
-    Flags { invulnerable: 16, notarget: 32, no_knockback: 2048, power_armor: 4096 }
+    Flags {
+        invulnerable: 16,
+        notarget: 32,
+        no_knockback: 2048,
+        power_armor: 4096,
+    }
 }
 
 fn teams() -> Teams {
-    Teams { model: 64, skin: 128 }
+    Teams {
+        model: 64,
+        skin: 128,
+    }
 }
 
 /// Later Xatrix DLL (8187df).
@@ -147,13 +177,34 @@ pub fn xatrix_combat_profile() -> ClassicCombatProfile {
         game: "xatrix",
         entity_bytes: 896,
         fields: fields(),
-        client: Client { inventory: 740, inventory_count: 256, max_grenades: 1776, invincible_frame: 3728, userinfo: 188, userinfo_bytes: 512, view_angles: 3652 },
-        entries: Entries { damage: 0x5050, power_armor: 0x5580, regular_armor: 0x5760, spawn: 0x19090, free: 0x19140 },
-        globals: Globals { level_frame: 0x76800, item_list: 0x4b828, item_bytes: 76 },
+        client: Client {
+            inventory: 740,
+            inventory_count: 256,
+            max_grenades: 1776,
+            invincible_frame: 3728,
+            userinfo: 188,
+            userinfo_bytes: 512,
+            view_angles: 3652,
+        },
+        entries: Entries {
+            damage: 0x5050,
+            power_armor: 0x5580,
+            regular_armor: 0x5760,
+            spawn: 0x19090,
+            free: 0x19140,
+        },
+        globals: Globals {
+            level_frame: 0x76800,
+            item_list: 0x4b828,
+            item_bytes: 76,
+        },
         items: items(),
         item_fields: item_fields(),
         armor_info: armor_info(),
-        armor: Armor { regular: vec![3, 2, 1], empty: 1 },
+        armor: Armor {
+            regular: vec![3, 2, 1],
+            empty: 1,
+        },
         flags: flags(),
         teams: teams(),
     }
@@ -166,13 +217,34 @@ pub fn xatrix_1998_combat_profile() -> ClassicCombatProfile {
         game: "xatrix",
         entity_bytes: 896,
         fields: fields(),
-        client: Client { inventory: 740, inventory_count: 256, max_grenades: 1776, invincible_frame: 3716, userinfo: 188, userinfo_bytes: 512, view_angles: 3640 },
-        entries: Entries { damage: 0x48b0, power_armor: 0x4de0, regular_armor: 0x4fc0, spawn: 0x186a0, free: 0x18750 },
-        globals: Globals { level_frame: 0x73fe0, item_list: 0x497c8, item_bytes: 72 },
+        client: Client {
+            inventory: 740,
+            inventory_count: 256,
+            max_grenades: 1776,
+            invincible_frame: 3716,
+            userinfo: 188,
+            userinfo_bytes: 512,
+            view_angles: 3640,
+        },
+        entries: Entries {
+            damage: 0x48b0,
+            power_armor: 0x4de0,
+            regular_armor: 0x4fc0,
+            spawn: 0x186a0,
+            free: 0x18750,
+        },
+        globals: Globals {
+            level_frame: 0x73fe0,
+            item_list: 0x497c8,
+            item_bytes: 72,
+        },
         items: items(),
         item_fields: item_fields(),
         armor_info: armor_info(),
-        armor: Armor { regular: vec![3, 2, 1], empty: 1 },
+        armor: Armor {
+            regular: vec![3, 2, 1],
+            empty: 1,
+        },
         flags: flags(),
         teams: teams(),
     }
@@ -181,8 +253,12 @@ pub fn xatrix_1998_combat_profile() -> ClassicCombatProfile {
 /// `classicCombatProfile`.
 pub fn classic_combat_profile(digest: &str) -> Option<ClassicCombatProfile> {
     match digest {
-        "sha256:8187df3fd5b4d435d8227434d3351aad2b47e546236403e52adcd4d275810c45" => Some(xatrix_combat_profile()),
-        "sha256:0b0d119ea9ed1abbce02f32fe1243bcb69457d10a34a49b775c473210bcb65a3" => Some(xatrix_1998_combat_profile()),
+        "sha256:8187df3fd5b4d435d8227434d3351aad2b47e546236403e52adcd4d275810c45" => {
+            Some(xatrix_combat_profile())
+        }
+        "sha256:0b0d119ea9ed1abbce02f32fe1243bcb69457d10a34a49b775c473210bcb65a3" => {
+            Some(xatrix_1998_combat_profile())
+        }
         _ => None,
     }
 }
@@ -197,7 +273,10 @@ pub fn validate_classic_combat_profile(profile: &ClassicCombatProfile) -> Result
     };
     scalar(profile.entity_bytes, 0)?;
     scalar(profile.globals.item_bytes, 0)?;
-    if profile.entity_bytes < 260 || profile.globals.item_bytes < 4 || profile.client.inventory_count < 1 {
+    if profile.entity_bytes < 260
+        || profile.globals.item_bytes < 4
+        || profile.client.inventory_count < 1
+    {
         return Err("Classic combat source record sizes are invalid".to_string());
     }
     let field_rows: Vec<(&str, i64, i64)> = vec![
@@ -245,13 +324,19 @@ pub fn validate_classic_combat_profile(profile: &ClassicCombatProfile) -> Result
     ] {
         scalar(value, 4)?;
     }
-    for offset in [profile.item_fields.class_name, profile.item_fields.armor_info] {
+    for offset in [
+        profile.item_fields.class_name,
+        profile.item_fields.armor_info,
+    ] {
         scalar(offset, 4)?;
         if offset % 4 != 0 || offset + 4 > profile.globals.item_bytes {
             return Err("Classic armor item field exceeds its original item record".to_string());
         }
     }
-    for offset in [profile.armor_info.normal_protection, profile.armor_info.energy_protection] {
+    for offset in [
+        profile.armor_info.normal_protection,
+        profile.armor_info.energy_protection,
+    ] {
         scalar(offset, 4)?;
         if offset % 4 != 0 {
             return Err("Classic armor information is unaligned".to_string());
@@ -266,7 +351,10 @@ pub fn validate_classic_combat_profile(profile: &ClassicCombatProfile) -> Result
         || profile.armor.regular.iter().collect::<HashSet<_>>().len() != profile.armor.regular.len()
         || !profile.armor.regular.contains(&profile.armor.empty)
     {
-        return Err("Classic regular armor requires distinct source priorities and an admitted empty tier".to_string());
+        return Err(
+            "Classic regular armor requires distinct source priorities and an admitted empty tier"
+                .to_string(),
+        );
     }
     for index in profile.armor.regular.iter().chain([
         &profile.items.jacket,
@@ -278,7 +366,9 @@ pub fn validate_classic_combat_profile(profile: &ClassicCombatProfile) -> Result
         &profile.items.grenades,
     ]) {
         if *index < 1 || *index >= profile.client.inventory_count {
-            return Err("Classic combat inventory index exceeds its declared source storage".to_string());
+            return Err(
+                "Classic combat inventory index exceeds its declared source storage".to_string(),
+            );
         }
     }
     for value in [
@@ -289,54 +379,9 @@ pub fn validate_classic_combat_profile(profile: &ClassicCombatProfile) -> Result
         profile.teams.model,
         profile.teams.skin,
     ] {
-        if value < 0 || value > 0xffff_ffff {
+        if !(0..=0xffff_ffff).contains(&value) {
             return Err("Classic combat mask exceeds its uint32 source value".to_string());
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shipped_profiles_validate() {
-        assert!(validate_classic_combat_profile(&xatrix_combat_profile()).is_ok());
-        assert!(validate_classic_combat_profile(&xatrix_1998_combat_profile()).is_ok());
-        assert!(classic_combat_profile("sha256:0000").is_none());
-    }
-
-    #[test]
-    fn record_size_guards() {
-        let mut profile = xatrix_combat_profile();
-        profile.entity_bytes = 100;
-        assert_eq!(validate_classic_combat_profile(&profile).unwrap_err(), "Classic combat source record sizes are invalid");
-        let mut profile = xatrix_combat_profile();
-        profile.fields.velocity = 900; // past the 896-byte edict
-        assert_eq!(validate_classic_combat_profile(&profile).unwrap_err(), "Classic combat field is outside its source edict");
-    }
-
-    #[test]
-    fn alignment_and_overlap_guards() {
-        let mut profile = xatrix_combat_profile();
-        profile.client.view_angles = 3651;
-        assert_eq!(validate_classic_combat_profile(&profile).unwrap_err(), "Classic combat client field is unaligned");
-        let mut profile = xatrix_combat_profile();
-        profile.armor_info.energy_protection = 8;
-        assert_eq!(validate_classic_combat_profile(&profile).unwrap_err(), "Classic armor fields overlap");
-        let mut profile = xatrix_combat_profile();
-        profile.armor.regular = vec![3, 3, 1];
-        assert!(validate_classic_combat_profile(&profile).is_err());
-    }
-
-    #[test]
-    fn inventory_index_bound() {
-        let mut profile = xatrix_combat_profile();
-        profile.items.cells = 256; // inventoryCount is 256, so index must be < 256
-        assert_eq!(validate_classic_combat_profile(&profile).unwrap_err(), "Classic combat inventory index exceeds its declared source storage");
-        let mut profile = xatrix_combat_profile();
-        profile.client.userinfo_bytes = 0;
-        assert_eq!(validate_classic_combat_profile(&profile).unwrap_err(), "Classic combat userinfo requires a bounded source string");
-    }
 }

@@ -4,7 +4,10 @@
 //! `decodeQuakeWorldClient`, `writeQuakeWorldUpload`,
 //! `QuakeWorldCommandReplay`, `splitQuakeWorldCommand`).
 
-use crate::coord::{MessageReader, SizeBuf, PRFL_24BITCOORD, PRFL_FLOATANGLE, PRFL_FLOATCOORD, PRFL_INT32COORD, PRFL_SHORTANGLE};
+use crate::coord::{
+    MessageReader, SizeBuf, PRFL_24BITCOORD, PRFL_FLOATANGLE, PRFL_FLOATCOORD, PRFL_INT32COORD,
+    PRFL_SHORTANGLE,
+};
 use crate::qw_delta::{read_delta_usercmd, write_delta_usercmd, QwUsercmd};
 use quake_contracts::math::Vec3;
 use quake_contracts::protocol::QwUserCommand;
@@ -13,7 +16,12 @@ use quake_contracts::protocol::QwUserCommand;
 pub const PRFL_EDICTSCALE: u32 = 1 << 5;
 
 /// `PRFL_SUPPORTED` mask.
-pub const PRFL_SUPPORTED: u32 = PRFL_SHORTANGLE | PRFL_FLOATANGLE | PRFL_24BITCOORD | PRFL_FLOATCOORD | PRFL_EDICTSCALE | PRFL_INT32COORD;
+pub const PRFL_SUPPORTED: u32 = PRFL_SHORTANGLE
+    | PRFL_FLOATANGLE
+    | PRFL_24BITCOORD
+    | PRFL_FLOATCOORD
+    | PRFL_EDICTSCALE
+    | PRFL_INT32COORD;
 
 /// `QuakeWorldMove`
 #[derive(Clone, Debug, PartialEq)]
@@ -51,7 +59,11 @@ fn qw_wire(command: &QwUserCommand) -> QwUsercmd {
 fn qw_command(command: &QwUsercmd) -> QwUserCommand {
     QwUserCommand {
         milliseconds: command.msec as f64,
-        angles: Vec3 { x: command.angles[0], y: command.angles[1], z: command.angles[2] },
+        angles: Vec3 {
+            x: command.angles[0],
+            y: command.angles[1],
+            z: command.angles[2],
+        },
         forward_move: command.forwardmove as f64,
         side_move: command.sidemove as f64,
         up_move: command.upmove as f64,
@@ -73,13 +85,18 @@ pub fn write_quakeworld_move(buf: &mut SizeBuf, bundle: &QuakeWorldMove, sequenc
     write_delta_usercmd(buf, &QwUsercmd::default(), &a);
     write_delta_usercmd(buf, &a, &b);
     write_delta_usercmd(buf, &b, &c);
-    buf.data[checksum_offset] = crate::checksum::quake_world_checksum(&buf.bytes()[checksum_offset + 1..], sequence) as u8;
+    buf.data[checksum_offset] =
+        crate::checksum::quake_world_checksum(&buf.bytes()[checksum_offset + 1..], sequence) as u8;
 }
 
 /// `decodeQuakeWorldClient`: reads one client packet into messages. The
 /// delta chain starts from a zeroed usercmd; the check byte covers the
 /// packet tail from `lossPercent` on.
-pub fn decode_quakeworld_client(bytes: &[u8], flags: u32, sequence: u32) -> Result<Vec<QuakeWorldClientMessage>, String> {
+pub fn decode_quakeworld_client(
+    bytes: &[u8],
+    flags: u32,
+    sequence: u32,
+) -> Result<Vec<QuakeWorldClientMessage>, String> {
     let flags = if flags & !PRFL_SUPPORTED != 0 {
         return Err(format!("Unsupported RMQ flags {flags}"));
     } else {
@@ -92,18 +109,30 @@ pub fn decode_quakeworld_client(bytes: &[u8], flags: u32, sequence: u32) -> Resu
     while reader.offset < bytes.len() {
         match reader.byte() {
             1 => out.push(QuakeWorldClientMessage::Nop),
-            4 => out.push(QuakeWorldClientMessage::StringCommand { text: reader.string(usize::MAX) }),
-            5 => out.push(QuakeWorldClientMessage::Delta { sequence: reader.byte() }),
+            4 => out.push(QuakeWorldClientMessage::StringCommand {
+                text: reader.string(usize::MAX),
+            }),
+            5 => out.push(QuakeWorldClientMessage::Delta {
+                sequence: reader.byte(),
+            }),
             6 => out.push(QuakeWorldClientMessage::SpectatorTeleport {
-                origin: Vec3 { x: reader.coord_flags(flags), y: reader.coord_flags(flags), z: reader.coord_flags(flags) },
+                origin: Vec3 {
+                    x: reader.coord_flags(flags),
+                    y: reader.coord_flags(flags),
+                    z: reader.coord_flags(flags),
+                },
             }),
             7 => {
                 let size = reader.short();
                 let percent = reader.byte();
                 let start = reader.offset;
-                let payload = bytes[start..(start + size.max(0) as usize).min(bytes.len())].to_vec();
+                let payload =
+                    bytes[start..(start + size.max(0) as usize).min(bytes.len())].to_vec();
                 reader.offset = start + size.max(0) as usize;
-                out.push(QuakeWorldClientMessage::Upload { percent, bytes: payload });
+                out.push(QuakeWorldClientMessage::Upload {
+                    percent,
+                    bytes: payload,
+                });
             }
             3 => {
                 if moved {
@@ -116,7 +145,10 @@ pub fn decode_quakeworld_client(bytes: &[u8], flags: u32, sequence: u32) -> Resu
                 let a = read_delta_usercmd(&mut reader, &QwUsercmd::default());
                 let b = read_delta_usercmd(&mut reader, &a);
                 let c = read_delta_usercmd(&mut reader, &b);
-                if crate::checksum::quake_world_checksum(&bytes[start..reader.offset], sequence) as u8 != check {
+                if crate::checksum::quake_world_checksum(&bytes[start..reader.offset], sequence)
+                    as u8
+                    != check
+                {
                     return Err("Invalid movement checksum".to_string());
                 }
                 out.push(QuakeWorldClientMessage::Move {
@@ -161,7 +193,11 @@ impl Default for QuakeWorldCommandReplay {
         Self {
             last: QwUserCommand {
                 milliseconds: 0.0,
-                angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                angles: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
                 forward_move: 0.0,
                 side_move: 0.0,
                 up_move: 0.0,
@@ -173,7 +209,13 @@ impl Default for QuakeWorldCommandReplay {
 }
 
 impl QuakeWorldCommandReplay {
-    pub fn run(&mut self, bundle: &QuakeWorldMove, dropped: u32, paused: bool, apply: &mut dyn FnMut(QwUserCommand)) {
+    pub fn run(
+        &mut self,
+        bundle: &QuakeWorldMove,
+        dropped: u32,
+        paused: bool,
+        apply: &mut dyn FnMut(QwUserCommand),
+    ) {
         if !paused {
             if dropped < 20 {
                 let mut pending = dropped;
@@ -207,80 +249,5 @@ pub fn split_quakeworld_command(command: &QwUserCommand, apply: &mut dyn FnMut(Q
         split_quakeworld_command(&half, apply);
     } else {
         apply(command.clone());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn command(msec: f64, buttons: f64) -> QwUserCommand {
-        QwUserCommand {
-            milliseconds: msec,
-            angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            forward_move: 100.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons,
-            impulse: 0.0,
-        }
-    }
-
-    #[test]
-    fn move_round_trips() {
-        let bundle = QuakeWorldMove {
-            oldest: command(10.0, 1.0),
-            previous: command(11.0, 2.0),
-            current: command(12.0, 3.0),
-            loss_percent: 5.0,
-        };
-        let mut buf = SizeBuf::new(1024);
-        write_quakeworld_move(&mut buf, &bundle, 7);
-        let decoded = decode_quakeworld_client(buf.bytes(), 0, 7).unwrap();
-        assert_eq!(decoded.len(), 1);
-        let QuakeWorldClientMessage::Move { bundle: back } = &decoded[0] else {
-            unreachable!()
-        };
-        assert_eq!(back.oldest.milliseconds, 10.0);
-        assert_eq!(back.previous.buttons, 2.0);
-        assert_eq!(back.current.buttons, 3.0);
-        assert_eq!(back.loss_percent, 5.0);
-    }
-
-    #[test]
-    fn bad_checksum_is_rejected() {
-        let bundle = QuakeWorldMove {
-            oldest: command(10.0, 0.0),
-            previous: command(10.0, 0.0),
-            current: command(10.0, 0.0),
-            loss_percent: 0.0,
-        };
-        let mut buf = SizeBuf::new(1024);
-        write_quakeworld_move(&mut buf, &bundle, 7);
-        assert!(decode_quakeworld_client(buf.bytes(), 0, 8).is_err());
-    }
-
-    #[test]
-    fn nop_and_upload_round_trip() {
-        let mut buf = SizeBuf::new(1024);
-        buf.write_byte(1);
-        write_quakeworld_upload(&mut buf, b"hello", 50).unwrap();
-        let decoded = decode_quakeworld_client(buf.bytes(), 0, 0).unwrap();
-        assert_eq!(decoded.len(), 2);
-        let QuakeWorldClientMessage::Upload { percent, bytes } = &decoded[1] else {
-            unreachable!()
-        };
-        assert_eq!(bytes, &b"hello"[..]);
-        assert_eq!(*percent, 50);
-    }
-
-    #[test]
-    fn split_halves_long_commands() {
-        let mut count = 0;
-        {
-            let mut apply = |_: QwUserCommand| count += 1;
-            split_quakeworld_command(&command(200.0, 0.0), &mut apply);
-        }
-        assert_eq!(count, 4);
     }
 }

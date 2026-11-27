@@ -9,7 +9,7 @@
 //! `throwGibVector`, `registerOldnewProjectiles` (public),
 //! `registerMg3LavaSuit`, `Mg3MonsterNavigationHost` +
 //! `registerMg3MonsterNavigation`, `setTargetOrigin`, `wrathCallbacks`,
-//! `rogueSpeciesVariants` / `speciesDefinition`,
+//! `rogueSpeciesVariants` / `speciesDefinition` / `hipnoticSpeciesVariants`,
 //! `Q1SavedPlayer` / `saveQ1Actor`, the `Q1StateExtension` mechanism,
 //! `launchLaserAlt` / `BackpackContents`,
 //! `q1ClientNotice` / `Q1SourceFinale` / `Q1Intermission`,
@@ -67,7 +67,9 @@ fn num(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
 
 fn set_num(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
     if let Some(actor) = game.entity_mut(token) {
-        actor.fields.insert(key.to_string(), format!("{}", f(value)));
+        actor
+            .fields
+            .insert(key.to_string(), format!("{}", f(value)));
     }
 }
 
@@ -82,11 +84,15 @@ fn set_text(game: &mut Q1EntityServices, token: u64, key: &str, value: &str) {
 }
 
 fn origin(game: &Q1EntityServices, token: u64) -> [f64; 3] {
-    game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0])
+    game.entity(token)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0])
 }
 
 fn vec_field(game: &Q1EntityServices, token: u64, key: &str) -> [f64; 3] {
-    game.entity(token).map(|e| e.vector(key)).unwrap_or([0.0, 0.0, 0.0])
+    game.entity(token)
+        .map(|e| e.vector(key))
+        .unwrap_or([0.0, 0.0, 0.0])
 }
 
 fn register_named(
@@ -166,17 +172,39 @@ fn ctf_start_map(game: &Q1EntityServices) -> bool {
 }
 
 fn ctf_colors(game: &Q1EntityServices, actor: u64, shirt: i32, pants: i32) {
-    emit(game, "team-color", &format!("{shirt}:{pants}"), Some(actor), [0.0, 0.0, 0.0]);
+    emit(
+        game,
+        "team-color",
+        &format!("{shirt}:{pants}"),
+        Some(actor),
+        [0.0, 0.0, 0.0],
+    );
 }
 
 fn ctf_set_observer(game: &mut Q1EntityServices, actor: u64, observer: bool) {
-    set_num(game, actor, "ctf.observer", if observer { 1.0 } else { 0.0 });
-    emit(game, "observer", if observer { "1" } else { "0" }, Some(actor), [0.0, 0.0, 0.0]);
+    set_num(
+        game,
+        actor,
+        "ctf.observer",
+        if observer { 1.0 } else { 0.0 },
+    );
+    emit(
+        game,
+        "observer",
+        if observer { "1" } else { "0" },
+        Some(actor),
+        [0.0, 0.0, 0.0],
+    );
 }
 
 /// `setTeam`: team trait, `lastteam` word, then matching shirt/pants
 /// colors (null team is color 0, a team is `teamNumber - 1`).
-pub fn set_team(game: &mut Q1EntityServices, ctx: &mut Q1AddonContext, actor: u64, team: Option<&str>) {
+pub fn set_team(
+    game: &mut Q1EntityServices,
+    ctx: &mut Q1AddonContext,
+    actor: u64,
+    team: Option<&str>,
+) {
     set_text(game, actor, "ctf.team", team.unwrap_or(""));
     let number = crate::q1_addon_ctf::ctf_team_number(team);
     set_ctf_word(ctx, actor, "lastteam", number as f64);
@@ -190,7 +218,12 @@ pub fn check_team(game: &mut Q1EntityServices, ctx: &mut Q1AddonContext, actor: 
     let current = ctf_team_of(game, actor);
     if ctf_word(ctx, actor, "lastteam") >= 0.0 {
         if let Some(team) = current {
-            set_ctf_word(ctx, actor, "lastteam", crate::q1_addon_ctf::ctf_team_number(Some(team)) as f64);
+            set_ctf_word(
+                ctx,
+                actor,
+                "lastteam",
+                crate::q1_addon_ctf::ctf_team_number(Some(team)) as f64,
+            );
             return;
         }
     }
@@ -208,7 +241,11 @@ pub fn check_team(game: &mut Q1EntityServices, ctx: &mut Q1AddonContext, actor: 
             _ => {}
         }
     }
-    let team = if blue < red || (blue == red && game.host.random() < 0.5) { "blue" } else { "red" };
+    let team = if blue < red || (blue == red && game.host.random() < 0.5) {
+        "blue"
+    } else {
+        "red"
+    };
     set_team(game, ctx, actor, Some(team));
 }
 
@@ -249,7 +286,9 @@ pub fn check_team_lock(
     if crate::q1_addon_ctf::ctf_team_number(current) as f64 == ctf_word(ctx, actor, "lastteam") {
         return;
     }
-    if (teamplay & crate::q1_addon_ctf::CTF_STATIC_TEAMS) != 0 && ctf_word(ctx, actor, "lastteam") >= 0.0 {
+    if (teamplay & crate::q1_addon_ctf::CTF_STATIC_TEAMS) != 0
+        && ctf_word(ctx, actor, "lastteam") >= 0.0
+    {
         if let Some(team) = previous {
             if ctf_word(ctx, actor, "suicideCount") > 3.0 {
                 emit(game, "disconnect", "", Some(actor), [0.0, 0.0, 0.0]);
@@ -271,12 +310,23 @@ pub fn check_team_lock(
         set_ctf_word(ctx, actor, "killed", if killed == 1.0 { 1.0 } else { 2.0 });
         let _ = game.damage(actor, actor, Some(actor), 1000.0, "ctf:teamchange");
     }
-    emit(game, "add-score", &format!("{}", -score), Some(actor), [0.0, 0.0, 0.0]);
+    emit(
+        game,
+        "add-score",
+        &format!("{}", -score),
+        Some(actor),
+        [0.0, 0.0, 0.0],
+    );
     check_team(game, ctx, actor);
 }
 
 fn ctf_rotate_spawn(game: &mut Q1EntityServices, classname: &str) -> Option<u64> {
-    let spots: Vec<u64> = game.entities.iter().filter(|e| e.classname == classname).map(|e| e.token).collect();
+    let spots: Vec<u64> = game
+        .entities
+        .iter()
+        .filter(|e| e.classname == classname)
+        .map(|e| e.token)
+        .collect();
     if spots.is_empty() {
         return None;
     }
@@ -306,7 +356,12 @@ pub fn spawn_point(
     selector: &mut crate::q1_rules::Q1SpawnSelectorState,
     actor: u64,
 ) -> Result<Option<u64>, String> {
-    if let Some(test) = game.entities.iter().find(|e| e.classname == "testplayerstart").map(|e| e.token) {
+    if let Some(test) = game
+        .entities
+        .iter()
+        .find(|e| e.classname == "testplayerstart")
+        .map(|e| e.token)
+    {
         return Ok(Some(test));
     }
     if game.coop || game.deathmatch == 0 {
@@ -317,7 +372,11 @@ pub fn spawn_point(
     let classname = if ctf_start_map(game) && killed != 0.0 {
         "info_vote_destination"
     } else if killed == 0.0 && team.is_some() {
-        if team == Some("red") { "info_player_team1" } else { "info_player_team2" }
+        if team == Some("red") {
+            "info_player_team1"
+        } else {
+            "info_player_team2"
+        }
     } else {
         "info_player_deathmatch"
     };
@@ -329,7 +388,11 @@ pub fn spawn_point(
             return Ok(Some(spot));
         }
     }
-    Ok(game.entities.iter().find(|e| e.classname == "info_player_start").map(|e| e.token))
+    Ok(game
+        .entities
+        .iter()
+        .find(|e| e.classname == "info_player_start")
+        .map(|e| e.token))
 }
 
 /// `observerImpulse`: team-selection impulses 100..=104, plus legacy
@@ -354,7 +417,13 @@ pub fn observer_impulse(
         return Ok(false);
     }
     if impulse == 100 && (teamplay & crate::q1_addon_ctf::CTF_STATIC_TEAMS) != 0 {
-        emit(game, "message", "$qc_ctf_teams_locked", Some(actor), [0.0, 0.0, 0.0]);
+        emit(
+            game,
+            "message",
+            "$qc_ctf_teams_locked",
+            Some(actor),
+            [0.0, 0.0, 0.0],
+        );
         emit(game, "consume-impulse", "", Some(actor), [0.0, 0.0, 0.0]);
         return Ok(true);
     }
@@ -379,7 +448,11 @@ pub fn observer_impulse(
         emit(
             game,
             "announce",
-            if team == "red" { "$qc_ks_joined_red" } else { "$qc_ks_joined_blue" },
+            if team == "red" {
+                "$qc_ks_joined_red"
+            } else {
+                "$qc_ks_joined_blue"
+            },
             Some(actor),
             [0.0, 0.0, 0.0],
         );
@@ -388,7 +461,9 @@ pub fn observer_impulse(
     set_ctf_word(ctx, actor, "stuffColor", 1.0);
     let spot = spawn_point(game, ctx, selector, actor)?;
     let detail = spot.map(|token| token.to_string()).unwrap_or_default();
-    let at = spot.map(|token| origin(game, token)).unwrap_or([0.0, 0.0, 0.0]);
+    let at = spot
+        .map(|token| origin(game, token))
+        .unwrap_or([0.0, 0.0, 0.0]);
     emit(game, "respawn", &detail, Some(actor), at);
     if impulse == 100 {
         show_team_prompt(game, prompt_supported, actor);
@@ -403,11 +478,16 @@ pub fn observer_impulse(
 /// cooldown must have elapsed.
 pub fn dump_mission_pack_coordinates_gate(game: &Q1EntityServices, player: u64) -> bool {
     let world = game.world_token;
-    let flag = world.map(|w| num(game, w, "hipnotic:dump-coordinates")).unwrap_or(0.0);
+    let flag = world
+        .map(|w| num(game, w, "hipnotic:dump-coordinates"))
+        .unwrap_or(0.0);
     if flag != 1.0 {
         return false;
     }
-    let attack_finished = game.entity(player).map(|e| e.attack_finished).unwrap_or(0.0);
+    let attack_finished = game
+        .entity(player)
+        .map(|e| e.attack_finished)
+        .unwrap_or(0.0);
     game.time >= attack_finished
 }
 
@@ -443,10 +523,38 @@ pub struct HordeAmmoDefinition {
 /// amounts and capacities 100/200/100/100.
 pub fn horde_ammo_definition(ammo_type: i64, big: bool) -> HordeAmmoDefinition {
     match ammo_type {
-        1 => HordeAmmoDefinition { item: "q1:ammo/shells", classname: "item_shells", model: "shell", label: "$qc_shells", amount: if big { 40.0 } else { 20.0 }, capacity: 100.0 },
-        2 => HordeAmmoDefinition { item: "q1:ammo/nails", classname: "item_spikes", model: "nail", label: "$qc_nails", amount: if big { 50.0 } else { 25.0 }, capacity: 200.0 },
-        3 => HordeAmmoDefinition { item: "q1:ammo/rockets", classname: "item_rockets", model: "rock", label: "$qc_rockets", amount: if big { 10.0 } else { 5.0 }, capacity: 100.0 },
-        _ => HordeAmmoDefinition { item: "q1:ammo/cells", classname: "item_cells", model: "batt", label: "$qc_cells", amount: if big { 12.0 } else { 6.0 }, capacity: 100.0 },
+        1 => HordeAmmoDefinition {
+            item: "q1:ammo/shells",
+            classname: "item_shells",
+            model: "shell",
+            label: "$qc_shells",
+            amount: if big { 40.0 } else { 20.0 },
+            capacity: 100.0,
+        },
+        2 => HordeAmmoDefinition {
+            item: "q1:ammo/nails",
+            classname: "item_spikes",
+            model: "nail",
+            label: "$qc_nails",
+            amount: if big { 50.0 } else { 25.0 },
+            capacity: 200.0,
+        },
+        3 => HordeAmmoDefinition {
+            item: "q1:ammo/rockets",
+            classname: "item_rockets",
+            model: "rock",
+            label: "$qc_rockets",
+            amount: if big { 10.0 } else { 5.0 },
+            capacity: 100.0,
+        },
+        _ => HordeAmmoDefinition {
+            item: "q1:ammo/cells",
+            classname: "item_cells",
+            model: "batt",
+            label: "$qc_cells",
+            amount: if big { 12.0 } else { 6.0 },
+            capacity: 100.0,
+        },
     }
 }
 
@@ -476,9 +584,28 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
                 return Ok(());
             }
             let definition = horde_ammo_definition(num(game, entity, "weapon") as i64, false);
-            emit(game, "horde-ammo", &format!("{} {}", definition.item, num(game, entity, "aflag")), Some(other), origin(game, entity));
-            emit(game, "message", &format!("$qc_got_item:{}", definition.label), Some(other), [0.0, 0.0, 0.0]);
+            if crate::q1_spawns2::inv_count(game, other, definition.item)
+                >= definition.capacity as i32
+            {
+                return Ok(());
+            }
+            let best = crate::q1_selection::choose_best_live(game, other);
+            if player_weapon(game, other) == best {
+                crate::q1_selection::select_weapon_live(game, other, &best);
+            }
+            emit(
+                game,
+                "message",
+                &format!("$qc_got_item:{}", definition.label),
+                Some(other),
+                [0.0, 0.0, 0.0],
+            );
             horde_taken(game, entity, other, "weapons/lock4.wav");
+            let amount = num(game, entity, "aflag") as i32;
+            let players = crate::q1_addon_horde_runtime::Q1Horde::living_players(game);
+            for player in players {
+                crate::q1_spawns2::inv_give(game, player, definition.item, amount);
+            }
             let owner = game.entity(entity).and_then(|e| e.owner);
             if let Some(owner) = owner {
                 game.schedule(owner, 20.0, "mg1:horde:ammo");
@@ -494,10 +621,41 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
             if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 {
                 return Ok(());
             }
+            let max_health = game.entity(other).map(|e| e.max_health).unwrap_or(0.0);
+            if game.host.health_of(other) >= max_health {
+                return Ok(());
+            }
+            // The TS `hunger_time` leg (`cvar("horde")` + campaign flags)
+            // has no context home in this entry point: no `hunger_time`
+            // write here (host/campaign seam).
             let amount = num(game, entity, "healamount");
-            emit(game, "message", &format!("$qc_item_health:{}", f(amount)), Some(other), [0.0, 0.0, 0.0]);
+            let healed = f(game.host.health_of(other) + amount).min(max_health);
+            set_num(game, other, "health", healed);
+            emit(
+                game,
+                "heal",
+                &format!("{}", f(healed)),
+                Some(other),
+                [0.0, 0.0, 0.0],
+            );
+            emit(
+                game,
+                "message",
+                &format!("$qc_item_health:{}", f(amount)),
+                Some(other),
+                [0.0, 0.0, 0.0],
+            );
             let noise = text(game, entity, "noise");
-            horde_taken(game, entity, other, if noise.is_empty() { "items/health1.wav" } else { &noise });
+            horde_taken(
+                game,
+                entity,
+                other,
+                if noise.is_empty() {
+                    "items/health1.wav"
+                } else {
+                    &noise
+                },
+            );
             let owner = game.entity(entity).and_then(|e| e.owner);
             if let Some(owner) = owner {
                 set_num(game, owner, "wait", 0.0);
@@ -514,9 +672,34 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
                 return Ok(());
             }
             let classname = game.classname(entity);
-            let points = if classname == "item_armor1" { 100.0 } else if classname == "item_armor2" { 150.0 } else { 200.0 };
-            emit(game, "horde-armor", &format!("{} {}", classname, f(points)), Some(other), origin(game, entity));
-            emit(game, "message", "$qc_item_armor", Some(other), [0.0, 0.0, 0.0]);
+            let (absorption, points) = if classname == "item_armor1" {
+                (0.3, 100.0)
+            } else if classname == "item_armor2" {
+                (0.6, 150.0)
+            } else {
+                (0.8, 200.0)
+            };
+            // The TS `touchQ1Pickup` original: reject a pickup no better
+            // than the worn protection (`protection >= absorption * points`).
+            // The `source`-kind rejection has no ledger kind to read, so
+            // only the points/absorption comparison applies here.
+            let (worn_points, worn_absorption) = game.armor(other);
+            let protection = if worn_absorption <= 0.0 {
+                0.0
+            } else {
+                worn_points * worn_absorption
+            };
+            if protection >= absorption * points {
+                return Ok(());
+            }
+            game.set_armor(other, points, absorption);
+            emit(
+                game,
+                "message",
+                "$qc_item_armor",
+                Some(other),
+                origin(game, entity),
+            );
             horde_taken(game, entity, other, "items/armor1.wav");
             let owner = game.entity(entity).and_then(|e| e.owner);
             if let Some(owner) = owner {
@@ -534,11 +717,38 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
                 return Ok(());
             }
             let netname = text(game, entity, "netname");
-            emit(game, "message", &format!("$qc_got_item:{}", netname), Some(other), [0.0, 0.0, 0.0]);
+            emit(
+                game,
+                "message",
+                &format!("$qc_got_item:{}", netname),
+                Some(other),
+                [0.0, 0.0, 0.0],
+            );
             let noise = text(game, entity, "noise");
-            horde_taken(game, entity, other, if noise.is_empty() { "misc/medkey.wav" } else { &noise });
+            horde_taken(
+                game,
+                entity,
+                other,
+                if noise.is_empty() {
+                    "misc/medkey.wav"
+                } else {
+                    &noise
+                },
+            );
+            // The TS `horde.services.isBot` leg has no session-services
+            // home in this entry point, so bots are not filtered here.
             let gold = text(game, entity, "horde.key") == "gold";
-            emit(game, "horde-keys", if gold { "gold:1" } else { "silver:1" }, Some(other), [0.0, 0.0, 0.0]);
+            crate::q1_addon_horde_runtime::Q1Horde::change_keys(
+                game,
+                if gold { "gold" } else { "silver" },
+                1,
+            )?;
+            if let Some(manager) = crate::q1_addon_horde_runtime::Q1Horde::manager(game) {
+                if num(game, manager, "key_spawned") != 0.0 {
+                    set_num(game, manager, "wait", 1.0);
+                    game.schedule(manager, 0.0, "mg1:horde:countdown");
+                }
+            }
             game.remove(entity)?;
             Ok(())
         }));
@@ -549,7 +759,15 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
         h.action = Some(Arc::new(|game, entity| {
             let big = game.host.random() * 4.0 <= 1.0;
             let roll = game.host.random() * 20.0;
-            let ammo_type: i64 = if roll <= 7.0 { 1 } else if roll <= 14.0 { 2 } else if roll <= 17.0 { 3 } else { 4 };
+            let ammo_type: i64 = if roll <= 7.0 {
+                1
+            } else if roll <= 14.0 {
+                2
+            } else if roll <= 17.0 {
+                3
+            } else {
+                4
+            };
             let definition = horde_ammo_definition(ammo_type, big);
             let item = game.create(definition.classname, None, None);
             let offset = if big { 16.0 } else { 12.0 };
@@ -578,18 +796,45 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
         let mut h = Q1CallbackHandlers::none();
         h.action = Some(Arc::new(|game, entity| {
             let health = game.host.random() * 6.0 < 5.0;
-            let item = game.create(if health { "item_health" } else { "item_armor1" }, None, None);
-            let position = if health { vsub(origin(game, entity), [16.0, 16.0, 0.0]) } else { origin(game, entity) };
+            let item = game.create(
+                if health { "item_health" } else { "item_armor1" },
+                None,
+                None,
+            );
+            let position = if health {
+                vsub(origin(game, entity), [16.0, 16.0, 0.0])
+            } else {
+                origin(game, entity)
+            };
             if let Some(actor) = game.entity_mut(item) {
-                actor.model = if health { "maps/b_bh25.bsp".to_string() } else { "progs/armor.mdl".to_string() };
-                actor.touch = Some(format!("mg1:horde:{}", if health { "health_touch" } else { "armor_touch" }));
+                actor.model = if health {
+                    "maps/b_bh25.bsp".to_string()
+                } else {
+                    "progs/armor.mdl".to_string()
+                };
+                actor.touch = Some(format!(
+                    "mg1:horde:{}",
+                    if health {
+                        "health_touch"
+                    } else {
+                        "armor_touch"
+                    }
+                ));
                 actor.owner = Some(entity);
                 actor.movement = "toss".to_string();
                 actor.solid = "trigger".to_string();
                 actor.movement_flags = 256;
                 actor.origin = vadd(position, [0.0, 0.0, 1.0]);
-                actor.bounds_min = if health { [0.0, 0.0, 0.0] } else { [-16.0, -16.0, 0.0] };
-                actor.bounds_max = if health { [32.0, 32.0, 56.0] } else { [16.0, 16.0, 56.0] };
+                actor.bounds_min = if health {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    [-16.0, -16.0, 0.0]
+                };
+                actor.bounds_max = if health {
+                    [32.0, 32.0, 56.0]
+                } else {
+                    [16.0, 16.0, 56.0]
+                };
             }
             set_text(game, item, "noise", "items/health1.wav");
             set_num(game, item, "healamount", 25.0);
@@ -625,7 +870,13 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
             }
             let next = f(alpha - f(0.25 * game.frame_seconds));
             set_num(game, entity, "alpha", next);
-            emit(game, "alpha", &format!("{}", f(next)), Some(entity), [0.0, 0.0, 0.0]);
+            emit(
+                game,
+                "alpha",
+                &format!("{}", f(next)),
+                Some(entity),
+                [0.0, 0.0, 0.0],
+            );
             game.schedule(entity, 0.0, "mg1:horde:powerup_fade");
             Ok(())
         }));
@@ -646,32 +897,76 @@ pub fn register_horde_loot(game: &mut Q1EntityServices) -> Result<(), String> {
         }));
         h
     })?;
-    set_spawn(game, "info_horde_ammo", Arc::new(|game, entity| {
-        game.schedule(entity, f(10.0 + game.host.random() * 3.0), "mg1:horde:ammo");
-        Ok(())
-    }))?;
-    set_spawn(game, "info_horde_item", Arc::new(|game, entity| {
-        set_num(game, entity, "wait", 0.0);
-        Ok(())
-    }))?;
-    set_spawn(game, "info_horde_key", Arc::new(|game, entity| {
-        set_num(game, entity, "wait", 0.0);
-        Ok(())
-    }))?;
+    set_spawn(
+        game,
+        "info_horde_ammo",
+        Arc::new(|game, entity| {
+            game.schedule(entity, f(10.0 + game.host.random() * 3.0), "mg1:horde:ammo");
+            Ok(())
+        }),
+    )?;
+    set_spawn(
+        game,
+        "info_horde_item",
+        Arc::new(|game, entity| {
+            set_num(game, entity, "wait", 0.0);
+            Ok(())
+        }),
+    )?;
+    set_spawn(
+        game,
+        "info_horde_key",
+        Arc::new(|game, entity| {
+            set_num(game, entity, "wait", 0.0);
+            Ok(())
+        }),
+    )?;
     Ok(())
 }
 
+/// `loot.ts` `key(entity, gold)`: the world-type key flavour (0 medieval
+/// `key`, 1 metal `runekey`, 2 base `keycard`), the glow `effects` for
+/// non-metal keys, the `horde_manager` target, and the `key_spawned`
+/// manager flag.
 fn spawn_horde_key(game: &mut Q1EntityServices, entity: u64, gold: bool) {
     let name = if gold { "gold" } else { "silver" };
+    let world_type = game
+        .world_token
+        .map(|world| num(game, world, "worldtype") as i32)
+        .unwrap_or(0);
+    let metal = world_type == 1;
+    let base = world_type == 2;
+    let label = format!(
+        "{name}_{}",
+        if metal {
+            "runekey"
+        } else if base {
+            "keycard"
+        } else {
+            "key"
+        }
+    );
     let item = game.create(if gold { "item_key2" } else { "item_key1" }, None, None);
-    let metal = game.foreign_world;
     let key_origin = vadd(origin(game, entity), [0.0, 0.0, 32.0]);
     if let Some(actor) = game.entity_mut(item) {
-        actor.model = format!("progs/{}_key.mdl", if metal { "m" } else { "w" });
+        actor.model = format!(
+            "progs/{}_{}_key.mdl",
+            if metal {
+                "m"
+            } else if base {
+                "b"
+            } else {
+                "w"
+            },
+            if gold { "g" } else { "s" }
+        );
         actor.target = "horde_manager".to_string();
         actor.movement = "toss".to_string();
         actor.solid = "trigger".to_string();
         actor.movement_flags = 256;
+        if !metal {
+            actor.effects = 4;
+        }
         actor.touch = Some("mg1:horde:key_touch".to_string());
         actor.origin = key_origin;
         actor.velocity = [0.0, 0.0, 255.0];
@@ -679,10 +974,30 @@ fn spawn_horde_key(game: &mut Q1EntityServices, entity: u64, gold: bool) {
         actor.bounds_max = [16.0, 16.0, 32.0];
     }
     set_text(game, item, "horde.key", name);
-    set_text(game, item, "netname", &format!("$qc_{}_key", name));
-    set_text(game, item, "noise", if metal { "misc/runekey.wav" } else { "misc/medkey.wav" });
-    emit(game, "message", &format!("$qc_horde_{}_key_appears", name), None, [0.0, 0.0, 0.0]);
+    set_text(game, item, "netname", &format!("$qc_{label}"));
+    set_text(
+        game,
+        item,
+        "noise",
+        if metal {
+            "misc/runekey.wav"
+        } else if base {
+            "misc/basekey.wav"
+        } else {
+            "misc/medkey.wav"
+        },
+    );
+    emit(
+        game,
+        "message",
+        &format!("$qc_horde_{label}_appears"),
+        None,
+        [0.0, 0.0, 0.0],
+    );
     emit(game, "teleport", "", None, origin(game, item));
+    if let Some(manager) = crate::q1_addon_horde_runtime::Q1Horde::manager(game) {
+        set_num(game, manager, "key_spawned", 1.0);
+    }
 }
 // ---- Pickup selection + `touchQ1Pickup` (`foundation/pickups.ts`) ----
 
@@ -693,7 +1008,12 @@ fn player_weapon(game: &Q1EntityServices, player: u64) -> String {
 
 /// `q1AmmoPickupSelection`: with `autoSwitch`, re-select the best owned
 /// weapon when the current weapon is unchanged.
-pub fn q1_ammo_pickup_selection(game: &mut Q1EntityServices, player: u64, before: &str, auto_switch: bool) {
+pub fn q1_ammo_pickup_selection(
+    game: &mut Q1EntityServices,
+    player: u64,
+    before: &str,
+    auto_switch: bool,
+) {
     if !auto_switch {
         return;
     }
@@ -707,7 +1027,12 @@ pub fn q1_ammo_pickup_selection(game: &mut Q1EntityServices, player: u64, before
 /// `q1WeaponPickupSelection`: `"always"` always selects; `"better"` selects
 /// only when the new weapon outranks the current one (rank order from
 /// `q1_pickups::weapon_rank`).
-pub fn q1_weapon_pickup_selection(game: &mut Q1EntityServices, player: u64, weapon: &str, selection: &str) {
+pub fn q1_weapon_pickup_selection(
+    game: &mut Q1EntityServices,
+    player: u64,
+    weapon: &str,
+    selection: &str,
+) {
     let current = player_weapon(game, player);
     let select = selection == "always"
         || (selection == "better"
@@ -719,7 +1044,12 @@ pub fn q1_weapon_pickup_selection(game: &mut Q1EntityServices, player: u64, weap
 
 /// `touchQ1Pickup` gate: both pickup and taker must be live; the original
 /// continuation runs only when eligible. Returns whether the original ran.
-pub fn touch_q1_pickup_gate(game: &Q1EntityServices, entity: u64, other: u64, eligible: bool) -> bool {
+pub fn touch_q1_pickup_gate(
+    game: &Q1EntityServices,
+    entity: u64,
+    other: u64,
+    eligible: bool,
+) -> bool {
     game.is_live(entity) && game.is_live(other) && eligible
 }
 
@@ -776,7 +1106,11 @@ pub fn throw_gib_vector(game: &mut Q1EntityServices, origin: [f64; 3], direction
         actor.angular_velocity = spin;
     }
     set_num(game, gib, "ltime", game.time);
-    game.schedule(gib, crate::q1_addon_oldnew::gib_lifetime(game.host.random()), "SUB_Remove");
+    game.schedule(
+        gib,
+        crate::q1_addon_oldnew::gib_lifetime(game.host.random()),
+        "SUB_Remove",
+    );
     gib
 }
 
@@ -833,7 +1167,22 @@ pub fn mg3_navigation_already_registered_error() -> &'static str {
     "MG3 monster navigation is already registered"
 }
 
-/// `walkMg3PathToGoal` over a registered navigation cache.
+/// `walkMg3PathToGoal` without a registered navigation host (exact TS error).
+pub fn mg3_walk_requires_registration_error() -> &'static str {
+    "MG3 walkpathtogoal requires the selected shared navigation host"
+}
+
+/// `Mg3MonsterNavigation::runtime` profile guard (exact TS error).
+pub fn mg3_navigation_runtime_error() -> &'static str {
+    "MG3 pathfinding requires the canonical monster profile and self collision exclusion"
+}
+
+/// `walkMg3PathToGoal` over a registered navigation cache. Mirrors the TS
+/// `walk` order: a goal within 1 is `REACHED_GOAL`, an exhausted route is
+/// `REACHED_PATH_END`, and a zero step (`min(|fround(distance)|, horizontal)`
+/// is 0) is `MOVE_BLOCKED`; `blocked` carries the `walkMove` result into
+/// the cached step. The zero-step leg is enforced here because the cached
+/// step ignores `distance`.
 pub fn walk_mg3_path_to_goal(
     nav: &mut Mg3MonsterNavigation,
     game: &Q1EntityServices,
@@ -842,7 +1191,46 @@ pub fn walk_mg3_path_to_goal(
     goal: [f64; 3],
     blocked: bool,
 ) -> i32 {
-    crate::q1_monster_runtime::walk_mg3_path_to_goal(&mut nav.nav, game, token, distance, goal, blocked)
+    let distance = f(distance);
+    let origin = game
+        .entity(token)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    if !crate::q1_monster_runtime::Mg3Navigation::is_close(goal, origin) {
+        let next = match nav.nav.paths.get(&token) {
+            Some(path) => {
+                let mut cursor = path.cursor;
+                while cursor < path.points.len()
+                    && crate::q1_monster_runtime::Mg3Navigation::is_close(
+                        path.points[cursor],
+                        origin,
+                    )
+                {
+                    cursor += 1;
+                }
+                path.points.get(cursor).copied()
+            }
+            None => Some(goal),
+        };
+        if let Some(next) = next {
+            let dx = f(next[0] - origin[0]);
+            let dy = f(next[1] - origin[1]);
+            let horizontal = f((dx * dx + dy * dy).sqrt());
+            let step = f(distance.abs().min(horizontal));
+            if step == 0.0 {
+                nav.nav.paths.remove(&token);
+                return mg3_path_result::MOVE_BLOCKED;
+            }
+        }
+    }
+    crate::q1_monster_runtime::walk_mg3_path_to_goal(
+        &mut nav.nav,
+        game,
+        token,
+        distance,
+        goal,
+        blocked,
+    )
 }
 
 /// Navigation checkpoint capture rows (`entity token, goal, cursor,
@@ -856,7 +1244,11 @@ pub fn mg3_navigation_capture(nav: &Mg3MonsterNavigation) -> Vec<(u64, [f64; 3],
 /// `normalizeAngles`: wrap each axis into `[0, 360)` with binary32 rounding.
 pub fn normalize_angles(angles: [f64; 3]) -> [f64; 3] {
     let normalize = |angle: f64| f(f(angle - f(f(angle / 360.0).floor() * 360.0)));
-    [normalize(angles[0]), normalize(angles[1]), normalize(angles[2])]
+    [
+        normalize(angles[0]),
+        normalize(angles[1]),
+        normalize(angles[2]),
+    ]
 }
 
 /// `setTargetOrigin`: snap every `targetname`-linked target to the entity
@@ -872,7 +1264,10 @@ pub fn set_target_origin(game: &mut Q1EntityServices, entity: u64) {
         let neworigin = vec_field(game, target_token, "neworigin");
         let target_oldorigin = vec_field(game, target_token, "oldorigin");
         let next = if rotate_type == 1 {
-            vadd(vsub(body_origin, oldorigin), vsub(neworigin, target_oldorigin))
+            vadd(
+                vsub(body_origin, oldorigin),
+                vsub(neworigin, target_oldorigin),
+            )
         } else {
             vadd(neworigin, body_origin)
         };
@@ -883,7 +1278,11 @@ pub fn set_target_origin(game: &mut Q1EntityServices, entity: u64) {
 
 /// Wrath callback names (`WrathHome`, `WrathMissileTouch`, `wrath_explode`).
 pub fn wrath_callback_names() -> [&'static str; 3] {
-    ["rogue:WrathHome", "rogue:WrathMissileTouch", "rogue:wrath_explode"]
+    [
+        "rogue:WrathHome",
+        "rogue:WrathMissileTouch",
+        "rogue:wrath_explode",
+    ]
 }
 
 /// `wrathCallbacks`: registers the wrath homing think, the missile touch
@@ -920,7 +1319,10 @@ pub fn register_wrath_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
         h.touch = Some(Arc::new(|game, entity, other, _n| {
             let owner = game.entity(entity).and_then(|e| e.owner);
             let classname = game.classname(other);
-            if Some(other) == owner || classname == "monster_wrath" || classname == "monster_super_wrath" {
+            if Some(other) == owner
+                || classname == "monster_wrath"
+                || classname == "monster_super_wrath"
+            {
                 game.remove(entity)?;
                 return Ok(());
             }
@@ -929,7 +1331,13 @@ pub fn register_wrath_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
             }
             let world = game.world_token;
             let _ = game.radius_damage(entity, owner, 20.0, world, "direct");
-            emit(game, "sound", "weapons/r_exp3.wav", Some(entity), origin(game, entity));
+            emit(
+                game,
+                "sound",
+                "weapons/r_exp3.wav",
+                Some(entity),
+                origin(game, entity),
+            );
             emit(game, "explosion", "", Some(entity), origin(game, entity));
             if let Some(actor) = game.entity_mut(entity) {
                 actor.velocity = [0.0, 0.0, 0.0];
@@ -962,7 +1370,7 @@ pub fn register_wrath_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
     Ok(())
 }
 
-// ---- `speciesDefinition` + `rogueSpeciesVariants` (`missionpacks/monsters/species-variants.ts`) ----
+// ---- `speciesDefinition` + `rogueSpeciesVariants` + `hipnoticSpeciesVariants` (`missionpacks/monsters/species-variants.ts`) ----
 
 use crate::q1_monster_runtime::PackMonsterDefinition;
 
@@ -1032,9 +1440,10 @@ pub fn ogre_boss(spawnflags: i32) -> bool {
     (spawnflags & 2) != 0
 }
 
-/// Lying ogre randomization gate: skill > 0 and roll <= 0.25 promotes.
-pub fn ogre_promote(skill: i32, roll: f64) -> bool {
-    skill > 0 && roll <= 0.25
+/// Lying ogre randomization gate: spawnflags <= 1 (no boss bit yet),
+/// skill > 0 and roll <= 0.25 promotes.
+pub fn ogre_promote(spawnflags: i32, skill: i32, roll: f64) -> bool {
+    spawnflags <= 1 && skill > 0 && roll <= 0.25
 }
 
 /// Tarbaby health tiers by skin (80/60/100).
@@ -1048,14 +1457,93 @@ pub fn tarbaby_health(skin: i32) -> i32 {
 }
 
 /// `rogueSpeciesVariants`: the five Rogue id1-species variants (statue
-/// knight/hell-knight, zombie, ogre, tarbaby) as pack definitions.
+/// knight/hell-knight, zombie, ogre, tarbaby) as pack definitions. The
+/// ogre spec shares the marksman classname (`base/species.ts`).
 pub fn rogue_species_variants() -> Vec<PackMonsterDefinition> {
+    let mut ogre = species_definition(
+        "ogre",
+        "monster_ogre",
+        200,
+        "ogre_stand1",
+        "ogre_walk1",
+        "ogre_run1",
+    );
+    ogre.spec_classnames
+        .push("monster_ogre_marksman".to_string());
     vec![
-        species_definition("knight", "monster_knight", 100, "knight_stand1", "knight_walk1", "knight_walk5"),
-        species_definition("hellknight", "monster_hell_knight", 300, "hknight_stand1", "hknight_stand1", "hknight_walk1"),
-        species_definition("zombie", "monster_zombie", 60, "zombie_stand", "zombie_walk1", "zombie_run1"),
-        species_definition("ogre", "monster_ogre", 200, "ogre_stand1", "ogre_stand1", "ogre_walk1"),
-        species_definition("tarbaby", "monster_tarbaby", 80, "tarbaby_stand1", "tarbaby_stand1", "tarbaby_run1"),
+        species_definition(
+            "knight",
+            "monster_knight",
+            75,
+            "knight_stand1",
+            "knight_walk1",
+            "knight_run1",
+        ),
+        species_definition(
+            "hellknight",
+            "monster_hell_knight",
+            250,
+            "hknight_stand1",
+            "hknight_walk1",
+            "hknight_run1",
+        ),
+        species_definition(
+            "zombie",
+            "monster_zombie",
+            60,
+            "zombie_stand1",
+            "zombie_walk1",
+            "zombie_run1",
+        ),
+        ogre,
+        species_definition(
+            "tarbaby",
+            "monster_tarbaby",
+            80,
+            "tbaby_stand1",
+            "tbaby_walk1",
+            "tbaby_run1",
+        ),
+    ]
+}
+
+/// Hipnotic lying-zombie frames: `zombie_lay` 172 (self-loop, action
+/// `hip_zombie_lay`) rising through `zombie_lay12` 173 into `zombie_paine13`.
+pub fn hip_zombie_lay_frame(name: &str) -> Option<i32> {
+    match name {
+        "zombie_lay" => Some(172),
+        "zombie_lay12" => Some(173),
+        _ => None,
+    }
+}
+
+/// Hipnotic lying-zombie spawn gate: spawnflag 4 without spawnflag 1
+/// (`(spawnflags & 5) == 4`) starts the zombie lying (`hip_lay`).
+pub fn hip_zombie_laying(spawnflags: i32) -> bool {
+    (spawnflags & 5) == 4
+}
+
+/// Hipnotic zombie health reset on waking (`zombieStand`): 60 HP.
+pub const HIP_ZOMBIE_LAY_HEALTH: i32 = 60;
+
+/// Rotfish gib gate (`rotfish.qc`): gib below -20 health.
+pub fn rotfish_gibs(health: f64) -> bool {
+    health < -20.0
+}
+
+/// `hipnoticSpeciesVariants`: the two Hipnotic id1-species variants
+/// (lying zombie, rotfish gib) as pack definitions.
+pub fn hipnotic_species_variants() -> Vec<PackMonsterDefinition> {
+    vec![
+        species_definition(
+            "zombie",
+            "monster_zombie",
+            60,
+            "zombie_stand1",
+            "zombie_walk1",
+            "zombie_run1",
+        ),
+        species_definition("fish", "monster_fish", 25, "f_stand1", "f_walk1", "f_run1"),
     ]
 }
 
@@ -1083,12 +1571,21 @@ pub fn capture_q1_player(game: &Q1EntityServices, token: u64) -> Q1SavedPlayer {
     let weapon = actor.map(|e| e.text("weapon")).unwrap_or_default();
     let state = actor
         .map(|e| {
-            let mut fields: Vec<(String, String)> = e.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut fields: Vec<(String, String)> = e
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             fields.sort();
             fields
         })
         .unwrap_or_default();
-    Q1SavedPlayer { actor: token, weapon, state, powerups: Vec::new() }
+    Q1SavedPlayer {
+        actor: token,
+        weapon,
+        state,
+        powerups: Vec::new(),
+    }
 }
 
 // ---- `Q1StateExtension` (`foundation/callbacks.ts`) ----
@@ -1116,20 +1613,26 @@ pub struct Q1StateExtensionRegistry {
 
 impl Q1StateExtensionRegistry {
     pub fn new() -> Self {
-        Self { extensions: HashMap::new() }
+        Self {
+            extensions: HashMap::new(),
+        }
     }
 
     pub fn register(&mut self, extension: Box<dyn Q1StateExtension + Send>) -> Result<(), String> {
         if self.extensions.contains_key(extension.id()) {
             return Err(format!("Duplicate Q1 saved extension: {}", extension.id()));
         }
-        self.extensions.insert(extension.id().to_string(), extension);
+        self.extensions
+            .insert(extension.id().to_string(), extension);
         Ok(())
     }
 
     pub fn capture_all(&self) -> Vec<(String, Vec<u8>)> {
-        let mut rows: Vec<(String, Vec<u8>)> =
-            self.extensions.values().map(|e| (e.id().to_string(), e.capture())).collect();
+        let mut rows: Vec<(String, Vec<u8>)> = self
+            .extensions
+            .values()
+            .map(|e| (e.id().to_string(), e.capture()))
+            .collect();
         rows.sort();
         rows
     }
@@ -1200,8 +1703,12 @@ impl BackpackContents {
 
     /// Empty check (`dropBackpack` early-out): all counters zero.
     pub fn is_empty(&self) -> bool {
-        self.shells + self.nails + self.rockets + self.cells
-            + self.extra.iter().map(|(_, count)| *count).sum::<i64>() == 0
+        self.shells
+            + self.nails
+            + self.rockets
+            + self.cells
+            + self.extra.iter().map(|(_, count)| *count).sum::<i64>()
+            == 0
     }
 }
 
@@ -1250,15 +1757,26 @@ pub fn q1_client_notice(classic: bool, event: &str, name: &str, frags: i64) -> Q
             "suicide" => format!("{} suicides\n", name),
             _ => format!("{} exited the level\n", name),
         };
-        return Q1ClientNotice { text, arguments: Vec::new(), score_delta };
+        return Q1ClientNotice {
+            text,
+            arguments: Vec::new(),
+            score_delta,
+        };
     }
     let (text, arguments) = match event {
         "connect" => ("$qc_entered".to_string(), vec![name.to_string()]),
-        "disconnect" => ("$qc_left_game".to_string(), vec![name.to_string(), frags.to_string()]),
+        "disconnect" => (
+            "$qc_left_game".to_string(),
+            vec![name.to_string(), frags.to_string()],
+        ),
         "suicide" => ("$qc_suicides".to_string(), vec![name.to_string()]),
         _ => ("$qc_exited".to_string(), vec![name.to_string()]),
     };
-    Q1ClientNotice { text, arguments, score_delta }
+    Q1ClientNotice {
+        text,
+        arguments,
+        score_delta,
+    }
 }
 
 /// `Q1SourceFinale` (`rules.ts`): `{ kind: "finale", text, track }` or
@@ -1324,21 +1842,28 @@ pub fn gremlin_has_ammo(game: &mut Q1EntityServices, token: u64) -> bool {
 
 /// Gremlin weapon list (`weapons` in `gremlin-weapons.ts`).
 pub const GREMLIN_WEAPONS: [&str; 11] = [
-    "axe", "shotgun", "supershotgun", "nailgun", "supernailgun",
-    "grenadelauncher", "rocketlauncher", "lightning",
-    "hipnotic:laser", "hipnotic:proximity", "hipnotic:mjolnir",
+    "axe",
+    "shotgun",
+    "supershotgun",
+    "nailgun",
+    "supernailgun",
+    "grenadelauncher",
+    "rocketlauncher",
+    "lightning",
+    "hipnotic:laser",
+    "hipnotic:proximity",
+    "hipnotic:mjolnir",
 ];
 
 /// `gremlinDropBackpack`: drops a pack carrying the gremlin's current
 /// inventory (first owned weapon in list order + shells/nails/rockets/cells).
 pub fn gremlin_drop_backpack(game: &mut Q1EntityServices, token: u64) -> u64 {
-    let selected = GREMLIN_WEAPONS.iter().find(|weapon| {
-        crate::q1_spawns2::inv_count(
-            game,
-            token,
-            &crate::q1_types::weapon_item(weapon),
-        ) > 0
-    }).copied();
+    let selected = GREMLIN_WEAPONS
+        .iter()
+        .find(|weapon| {
+            crate::q1_spawns2::inv_count(game, token, &crate::q1_types::weapon_item(weapon)) > 0
+        })
+        .copied();
     let pack = game.create("item_backpack", None, None);
     let origin = origin(game, token);
     let velocity = [
@@ -1358,10 +1883,30 @@ pub fn gremlin_drop_backpack(game: &mut Q1EntityServices, token: u64) -> u64 {
         actor.touch = Some("base:backpack_touch".to_string());
     }
     set_text(game, pack, "weapon", selected.unwrap_or(""));
-    set_num(game, pack, "shells", f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/shells") as f64));
-    set_num(game, pack, "nails", f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/nails") as f64));
-    set_num(game, pack, "rockets", f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/rockets") as f64));
-    set_num(game, pack, "cells", f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/cells") as f64));
+    set_num(
+        game,
+        pack,
+        "shells",
+        f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/shells") as f64),
+    );
+    set_num(
+        game,
+        pack,
+        "nails",
+        f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/nails") as f64),
+    );
+    set_num(
+        game,
+        pack,
+        "rockets",
+        f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/rockets") as f64),
+    );
+    set_num(
+        game,
+        pack,
+        "cells",
+        f(crate::q1_spawns2::inv_count(game, token, "q1:ammo/cells") as f64),
+    );
     game.schedule(pack, 120.0, "SUB_Remove");
     pack
 }

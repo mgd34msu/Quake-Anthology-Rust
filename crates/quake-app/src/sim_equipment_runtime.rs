@@ -79,16 +79,13 @@ pub struct HandGrenadeStepInput {
 /// Independent source entities (`independent.game`).
 pub trait IndependentGameHost {
     fn capture_entities(&self) -> Q2FoundationCheckpoint;
-    fn restore_entities(
-        &mut self,
-        checkpoint: &Q2FoundationCheckpoint,
-    ) -> Result<(), String>;
+    fn restore_entities(&mut self, checkpoint: &Q2FoundationCheckpoint) -> Result<(), String>;
 }
 
 /// Shift action timers by `delta` (`rebase`).
 pub fn rebase_action(action: &HandAction, delta: f64) -> HandAction {
     match *action {
-        HandAction::Idle | HandAction::Disarmed => action.clone(),
+        HandAction::Idle | HandAction::Disarmed => *action,
         HandAction::Preparing {
             frame,
             next_at,
@@ -127,16 +124,16 @@ fn content_to_persistence_checkpoint(
         actors: checkpoint
             .actors
             .iter()
-            .map(|(saved, state)| {
-                quake_persistence::q2_hand_grenades::HandGrenadeActor {
+            .map(
+                |(saved, state)| quake_persistence::q2_hand_grenades::HandGrenadeActor {
                     actor: SavedActorId {
                         slot: saved.slot as i64,
                         generation: saved.generation as i64,
                     },
                     config: state.config,
                     action: state.action,
-                }
-            })
+                },
+            )
             .collect(),
     }
 }
@@ -271,6 +268,7 @@ impl HandGrenadeRuntime {
             let delta = host.now() - carry.seconds;
             for (saved, state) in checkpoint.actors.iter_mut() {
                 if (saved.slot, saved.generation) == actor {
+                    state.config = carry.state.config;
                     state.action = rebase_action(&carry.state.action, delta);
                 }
             }
@@ -298,11 +296,7 @@ impl HandGrenadeRuntime {
     }
 
     /// `input(actor, held)`: accumulate edge flags.
-    pub fn input(
-        &mut self,
-        actor: HandGrenadeActor,
-        held: bool,
-    ) -> Result<(), String> {
+    pub fn input(&mut self, actor: HandGrenadeActor, held: bool) -> Result<(), String> {
         let previous = *self
             .controls
             .get(&actor)
@@ -438,7 +432,7 @@ impl HandGrenadeRuntime {
         independent.restore_entities(&checkpoint.entities)?;
         let controller = persistence_to_content_checkpoint(&checkpoint.controller)?;
         self.controller.restore(host, &controller)?;
-        let mut controls: HashMap<HandGrenadeActor, HandControl> = HashMap::new();
+        self.controls.clear();
         for entry in &checkpoint.controls {
             let actor = (
                 i32::try_from(entry.actor.slot)
@@ -446,10 +440,10 @@ impl HandGrenadeRuntime {
                 i32::try_from(entry.actor.generation)
                     .map_err(|_| "Invalid equipment input owner".to_string())?,
             );
-            if self.controller.state(actor).is_none() || controls.contains_key(&actor) {
+            if self.controller.state(actor).is_none() || self.controls.contains_key(&actor) {
                 return Err("Invalid equipment input owner".to_string());
             }
-            controls.insert(
+            self.controls.insert(
                 actor,
                 HandControl {
                     held: entry.held,
@@ -458,12 +452,9 @@ impl HandGrenadeRuntime {
                 },
             );
         }
-        if controls.len() != controller.actors.len() {
-            return Err(
-                "Equipment checkpoint is missing an action's input state".to_string(),
-            );
+        if self.controls.len() != controller.actors.len() {
+            return Err("Equipment checkpoint is missing an action's input state".to_string());
         }
-        self.controls = controls;
         Ok(())
     }
 }

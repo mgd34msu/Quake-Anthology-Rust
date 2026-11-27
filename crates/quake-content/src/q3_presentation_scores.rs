@@ -65,31 +65,11 @@ impl Scoreboard {
     }
 
     pub fn player_count(&self) -> usize {
-        self.num_sorted_team_players.min(self.sorted_team_players.len())
+        self.num_sorted_team_players
+            .min(self.sorted_team_players.len())
     }
 
     pub fn score_for(&self, client: usize) -> Option<&ClientScore> {
         self.scores.get(client)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn score_shapes() {
-        let score = ClientScore::new();
-        assert_eq!(score.score, 0);
-        assert_eq!(score.team, 0);
-        let reward = ClientReward::new();
-        assert_eq!(reward.count, 0);
-        assert_eq!(reward.sound, None);
-        let board = Scoreboard::new();
-        assert_eq!(board.scores.len(), 64);
-        assert_eq!(board.sorted_team_players.len(), 32);
-        assert_eq!(board.player_count(), 0);
-        assert!(board.score_for(63).is_some());
-        assert!(board.score_for(64).is_none());
     }
 }

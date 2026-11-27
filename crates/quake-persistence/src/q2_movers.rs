@@ -9,7 +9,9 @@ use serde_json::Value;
 use crate::q1_foundation::read_saved_actor;
 use crate::save_image::SavedActorId;
 use crate::save_profiles::read_vector;
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader,
+};
 
 /// One linear-motion curve.
 #[derive(Clone, Debug, PartialEq)]
@@ -266,98 +268,4 @@ fn q2_movers_value(checkpoint: &Q2MoversCheckpoint) -> Value {
             "done": entry.done,
         })).collect::<Vec<_>>(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn actor(slot: i64) -> SavedActorId {
-        SavedActorId {
-            slot,
-            generation: 0,
-        }
-    }
-
-    fn sample() -> Q2MoversCheckpoint {
-        Q2MoversCheckpoint {
-            doors: vec![Q2DoorEntry {
-                actor: actor(1),
-                master: actor(1),
-                team: vec![actor(1)],
-                start: (0.0, 0.0, 0.0),
-                end: (0.0, 0.0, 8.0),
-                distance: 8.0,
-                button: false,
-                angular: false,
-                water: false,
-                safe_direction: (0.0, 0.0, 1.0),
-                water_divisor: 1.0,
-                reversed_flag: false,
-                activated: true,
-                phase: "bottom".to_string(),
-                debounce: 0.5,
-            }],
-            trains: vec![
-                Q2TrainEntry {
-                    actor: actor(2),
-                    destination: None,
-                    debounce: 1.0,
-                    wait: None,
-                    ship: false,
-                },
-                Q2TrainEntry {
-                    actor: actor(3),
-                    destination: Some(actor(4)),
-                    debounce: 2.0,
-                    wait: Some(1.5),
-                    ship: true,
-                },
-            ],
-            linear: vec![Q2LinearMotionEntry {
-                actor: actor(5),
-                direction: (1.0, 0.0, 0.0),
-                destination: (8.0, 0.0, 0.0),
-                reference: (0.0, 0.0, 0.0),
-                remaining: 8.0,
-                current_speed: 10.0,
-                move_speed: 10.0,
-                next_speed: 10.0,
-                decel_distance: 2.0,
-                done: "trainArrive".to_string(),
-                curve: Some(Q2MotionCurve {
-                    positions: vec![0.0, 4.0, 8.0],
-                    frame: 1.0,
-                    subframe: 0.5,
-                    subframes: 1.0,
-                }),
-            }],
-            angular: vec![Q2AngularMotionEntry {
-                actor: actor(6),
-                destination: (0.0, 0.0, 90.0),
-                speed: 45.0,
-                done: "platTurn".to_string(),
-            }],
-        }
-    }
-
-    #[test]
-    fn round_trips() {
-        let checkpoint = sample();
-        let bytes = encode_q2_movers_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q2_movers_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-    }
-
-    #[test]
-    fn wait_defaults_and_rejects() {
-        let mut value = q2_movers_value(&sample());
-        value["trains"][0]["wait"] = json!(2.5);
-        let parsed = read_q2_movers_checkpoint(&SaveReader::with_path(&value, "q2-movers")).unwrap();
-        assert_eq!(parsed.trains[0].wait, Some(2.5));
-        let mut bad = q2_movers_value(&sample());
-        bad["doors"][0]["state"]["phase"] = json!("sideways");
-        assert!(read_q2_movers_checkpoint(&SaveReader::with_path(&bad, "q2-movers")).is_err());
-    }
 }

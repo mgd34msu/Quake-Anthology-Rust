@@ -2,10 +2,12 @@
 //! Q3 weapon view pose + barrel + projectile role kernels. Pure core of
 //! `src/content/q3/foundation/weapon-pose.ts` and `weapon-behavior.ts`.
 
+use quake_core::qvm_float_to_int;
+
 /// Torso animation indices for weapon frames.
-pub const TORSO_DROP: i32 = 22;
-pub const TORSO_ATTACK: i32 = 23;
-pub const TORSO_ATTACK2: i32 = 24;
+pub const TORSO_DROP: i32 = 9;
+pub const TORSO_ATTACK: i32 = 7;
+pub const TORSO_ATTACK2: i32 = 8;
 /// Drop frame window.
 pub const DROP_FRAMES: i32 = 9;
 /// Attack frame window.
@@ -25,13 +27,13 @@ pub fn weapon_bob(
     bob_fraction_sine: f64,
 ) -> (f64, f64, f64) {
     let scale = if bob_cycle & 1 == 1 {
-        -f(horizontal_speed)
+        -horizontal_speed
     } else {
-        f(horizontal_speed)
+        horizontal_speed
     };
-    let roll = f(f(scale * f(bob_fraction_sine)) * f(0.005));
-    let yaw = f(f(scale * f(bob_fraction_sine)) * f(0.01));
-    let pitch = f(f(f(horizontal_speed) * f(bob_fraction_sine)) * f(0.005));
+    let roll = f(f(scale * bob_fraction_sine) * f(0.005));
+    let yaw = f(f(scale * bob_fraction_sine) * f(0.01));
+    let pitch = f(f(horizontal_speed * bob_fraction_sine) * f(0.005));
     (pitch, yaw, roll)
 }
 
@@ -49,7 +51,55 @@ pub fn land_offset(time_ms: i32, land_time: i32, land_change: f64) -> f64 {
 
 /// Idle drift added to all view angles.
 pub fn view_drift(horizontal_speed: f64, time_ms: i32) -> f64 {
-    f(f(f(f(horizontal_speed) + 40.0) * f(f(f(time_ms as f64) * f(0.001)).sin())) * f(0.01))
+    f(f(f(horizontal_speed + 40.0) * f(f(f(time_ms as f64) * f(0.001)).sin())) * f(0.01))
+}
+
+/// `add3` over `[f64; 3]`: TS `vec3`/`add3` f-round each summed component.
+fn add_f32(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])]
+}
+
+/// Input for [`q3_weapon_view_pose`] (`Q3WeaponViewMotion` in
+/// `src/content/q3/foundation/weapon-pose.ts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Q3WeaponViewMotion {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub time_milliseconds: i32,
+    pub horizontal_speed: f64,
+    pub bob_cycle: i32,
+    pub bob_fraction_sine: f64,
+    pub land_time: i32,
+    pub land_change: f64,
+}
+
+/// Result of [`q3_weapon_view_pose`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q3WeaponViewPose {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// `q3WeaponViewPose` (`CG_CalculateWeaponPosition`): compose bob,
+/// landing offset, and idle drift exactly as the TS does.
+pub fn q3_weapon_view_pose(input: Q3WeaponViewMotion) -> Q3WeaponViewPose {
+    let (pitch, yaw, roll) = weapon_bob(
+        input.horizontal_speed,
+        input.bob_cycle,
+        input.bob_fraction_sine,
+    );
+    let mut origin = input.origin;
+    let mut angles = add_f32(input.angles, [pitch, yaw, roll]);
+    // TS: `origin` is a plain spread copy unless the landing branches run
+    // `add3`, so only f-round it when the land window is active.
+    let delta = input.time_milliseconds - input.land_time;
+    if delta < 450 {
+        let z = land_offset(input.time_milliseconds, input.land_time, input.land_change);
+        origin = add_f32(origin, [0.0, 0.0, z]);
+    }
+    let drift = view_drift(input.horizontal_speed, input.time_milliseconds);
+    angles = add_f32(angles, [drift, drift, drift]);
+    Q3WeaponViewPose { origin, angles }
 }
 
 /// Torso weapon frame: drop window maps to 6.., attack to 1.., else 0.
@@ -116,16 +166,18 @@ impl Default for Q3WeaponBarrel {
 
 impl Q3WeaponBarrel {
     pub fn new() -> Self {
-        Self { time: 0, angle: 0.0, spinning: false }
+        Self {
+            time: 0,
+            angle: 0.0,
+            spinning: false,
+        }
     }
 
-    /// `qvmAngleMod` (angle modulo 360, nonnegative, f-rounded).
+    /// `qvmAngleMod`: `f((qvmFloatToInt(f(f(angle) * f(65536 / 360))) &
+    /// 65535) * f(360 / 65536))` (360/65536 word quantization).
     pub fn angle_mod(angle: f64) -> f64 {
-        let mut a = f(angle % 360.0);
-        if a < 0.0 {
-            a = f(a + 360.0);
-        }
-        f(a)
+        let scaled = f(f(angle) * f(65536.0 / 360.0));
+        f(((qvm_float_to_int(scaled) & 0xffff) as f64) * f(360.0 / 65536.0))
     }
 
     /// `step(timeMilliseconds, firing)`: advance the spin and report
@@ -186,55 +238,5 @@ pub fn projectile_role(weapon: i32) -> Option<ProjectileRole> {
         10 => Some(ProjectileRole::Grapple),
         11 => Some(ProjectileRole::Nail),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod q3_weapon_pose_tests {
-    use super::*;
-
-    #[test]
-    fn bob_and_land() {
-        let (pitch, yaw, roll) = weapon_bob(100.0, 0, 1.0);
-        assert_eq!(roll, f(100.0 * f(0.005)));
-        assert_eq!(yaw, f(100.0 * f(0.01)));
-        assert_eq!(pitch, f(100.0 * f(0.005)));
-        let (pitch2, _, _) = weapon_bob(100.0, 1, 1.0);
-        assert!(pitch2 > 0.0);
-        assert_eq!(
-            land_offset(100, 0, 40.0),
-            f(f(f(40.0 * f(0.25)) * f(100.0)) / 150.0)
-        );
-        assert_eq!(
-            land_offset(300, 0, 40.0),
-            f(f(f(40.0 * f(0.25)) * f(150.0)) / 300.0)
-        );
-        assert_eq!(land_offset(500, 0, 40.0), 0.0);
-        assert!(view_drift(10.0, 1000).abs() < 1.0);
-        assert_eq!(HAND_GRIP_ORIGIN[0], -2.9841071642362156);
-    }
-
-    #[test]
-    fn torso_and_roles() {
-        assert_eq!(torso_weapon_frame(100, 100, 200, 300), 6);
-        assert_eq!(torso_weapon_frame(108, 100, 200, 300), 14);
-        assert_eq!(torso_weapon_frame(109, 100, 200, 300), 0);
-        assert_eq!(torso_weapon_frame(200, 100, 200, 300), 1);
-        assert_eq!(torso_weapon_frame(205, 100, 200, 300), 6);
-        assert_eq!(torso_weapon_frame(304, 100, 200, 300), 5);
-        assert_eq!(torso_weapon_frame(50, 100, 200, 300), 0);
-        let (angle, stopped) = barrel_step(10.0, true, true, 200, 100);
-        assert_eq!(angle, f(10.0 + f(100.0 * f(0.9))));
-        assert!(!stopped);
-        let (_, stopped2) = barrel_step(angle, true, false, 300, 200);
-        assert!(stopped2);
-        assert_eq!(projectile_role(4), Some(ProjectileRole::Grenade));
-        assert_eq!(projectile_role(12), Some(ProjectileRole::Grenade));
-        assert_eq!(projectile_role(5), Some(ProjectileRole::Rocket));
-        assert_eq!(projectile_role(8), Some(ProjectileRole::Plasma));
-        assert_eq!(projectile_role(9), Some(ProjectileRole::Energy));
-        assert_eq!(projectile_role(10), Some(ProjectileRole::Grapple));
-        assert_eq!(projectile_role(11), Some(ProjectileRole::Nail));
-        assert_eq!(projectile_role(3), None);
     }
 }

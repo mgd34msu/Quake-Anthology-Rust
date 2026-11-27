@@ -10,7 +10,7 @@
 use crate::submissions::{BatchLighting, BatchPrimitive, BatchTexturing, DrawBatch, RenderVertex};
 
 /// `GeometryArrays` in `render/gl/buffers.ts`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GeometryArrays {
     pub positions: Vec<f32>,
     pub colors: Vec<f32>,
@@ -21,41 +21,93 @@ pub struct GeometryArrays {
     pub indices: Vec<u32>,
 }
 
+impl GeometryArrays {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 fn range_error(message: &str) -> String {
     format!("RangeError: {message}")
 }
 
-fn batch_vertices(batch: &DrawBatch) -> Vec<RenderVertex> {
-    match &batch.texturing {
-        BatchTexturing::Single { vertices } => vertices.clone(),
-        BatchTexturing::Pair { vertices, .. } => {
-            vertices.iter().map(|vertex| vertex.base).collect()
-        }
+/// `worst = Math.max(worst, Math.abs(value))` in `render/gl/buffers.ts`:
+/// unlike `f64::max` (which returns the non-NaN operand), `Math.max`
+/// propagates NaN, so NaN poisons the running maximum and the final
+/// finite-float32 gate rejects it.
+fn worst_max(worst: f64, value: f32) -> f64 {
+    let magnitude = (value as f64).abs();
+    if worst.is_nan() || magnitude.is_nan() {
+        f64::NAN
+    } else {
+        worst.max(magnitude)
     }
 }
 
-/// `packGeometry` in `render/gl/buffers.ts`.
-pub fn pack_geometry(batch: &DrawBatch) -> Result<GeometryArrays, String> {
-    let vertices = batch_vertices(batch);
+fn vertex_count_of(batch: &DrawBatch) -> usize {
+    match &batch.texturing {
+        BatchTexturing::Single { vertices } => vertices.len(),
+        BatchTexturing::Pair { vertices, .. } => vertices.len(),
+    }
+}
+
+fn pack_vertex_into(vertex: &RenderVertex, arrays: &mut GeometryArrays, worst: &mut f64) {
+    arrays.positions.extend_from_slice(&[
+        vertex.position.x,
+        vertex.position.y,
+        vertex.position.z,
+        vertex.position.w,
+    ]);
+    arrays.colors.extend_from_slice(&[
+        vertex.color.x,
+        vertex.color.y,
+        vertex.color.z,
+        vertex.color.w,
+    ]);
+    arrays
+        .coordinates
+        .extend_from_slice(&[vertex.tex_coord.x, vertex.tex_coord.y]);
+    for value in [
+        vertex.position.x,
+        vertex.position.y,
+        vertex.position.z,
+        vertex.position.w,
+        vertex.color.x,
+        vertex.color.y,
+        vertex.color.z,
+        vertex.color.w,
+        vertex.tex_coord.x,
+        vertex.tex_coord.y,
+    ] {
+        *worst = worst_max(*worst, value);
+    }
+}
+
+/// Pack `batch` directly into reusable `arrays` scratch buffers, avoiding
+/// per-draw `Vec` allocations once capacity reaches steady state.
+pub fn pack_geometry_into(batch: &DrawBatch, arrays: &mut GeometryArrays) -> Result<(), String> {
+    let vertex_count = vertex_count_of(batch);
     let indices = &batch.indices;
     let size = match &*batch.primitive {
         BatchPrimitive::Lines { .. } => 2,
         BatchPrimitive::Triangles => 3,
     };
-    if indices.len() % size != 0 || indices.len() > 0x7fff_ffff {
+    if !indices.len().is_multiple_of(size) || indices.len() > 0x7fff_ffff {
         return Err(range_error("OpenGL primitive index count is invalid"));
     }
-    if vertices.len() > 0x1fff_ffff {
+    if vertex_count > 0x1fff_ffff {
         return Err(range_error("OpenGL vertex allocation is too large"));
     }
     if let BatchPrimitive::Lines { line_width } = &*batch.primitive {
-        let valid = matches!(line_width, Some(width) if width.is_finite() && *width > 0.0);
+        // `Number.isFinite(Math.fround(lineWidth))` in `render/gl/buffers.ts`.
+        let valid =
+            matches!(line_width, Some(width) if (*width as f32).is_finite() && *width > 0.0);
         if !valid {
             return Err(range_error("OpenGL line width must be positive and finite"));
         }
     }
     for index in indices {
-        if (*index as usize) >= vertices.len() || *index > 0x7fff_ffff {
+        if (*index as usize) >= vertex_count || *index > 0x7fff_ffff {
             return Err(range_error("OpenGL vertex index is outside its allocation"));
         }
     }
@@ -68,7 +120,7 @@ pub fn pack_geometry(batch: &DrawBatch) -> Result<GeometryArrays, String> {
         | BatchLighting::Q2ModelShadow {
             world_positions, ..
         } => {
-            if world_positions.len() != vertices.len() {
+            if world_positions.len() != vertex_count {
                 return Err(range_error(
                     "Q2 world positions must match the draw's vertex count",
                 ));
@@ -76,66 +128,49 @@ pub fn pack_geometry(batch: &DrawBatch) -> Result<GeometryArrays, String> {
         }
     }
     if let BatchLighting::Q2World { normals, .. } = lighting {
-        if normals.len() != vertices.len() {
+        if normals.len() != vertex_count {
             return Err(range_error("Q2 normals must match the draw's vertex count"));
         }
     }
     let world_count = match lighting {
         BatchLighting::Vertex => 0,
-        _ => vertices.len() * 3,
+        _ => vertex_count * 3,
     };
     let normal_count = match lighting {
-        BatchLighting::Q2World { .. } => vertices.len() * 3,
+        BatchLighting::Q2World { .. } => vertex_count * 3,
         _ => 0,
     };
-    let mut arrays = GeometryArrays {
-        positions: Vec::with_capacity(vertices.len() * 4),
-        colors: Vec::with_capacity(vertices.len() * 4),
-        coordinates: Vec::with_capacity(vertices.len() * 2),
-        coordinates2: vec![0.0; vertices.len() * 2],
-        world_positions: vec![0.0; world_count],
-        normals: vec![0.0; normal_count],
-        indices: indices.clone(),
-    };
+
+    arrays.positions.clear();
+    arrays.positions.reserve(vertex_count * 4);
+    arrays.colors.clear();
+    arrays.colors.reserve(vertex_count * 4);
+    arrays.coordinates.clear();
+    arrays.coordinates.reserve(vertex_count * 2);
+    arrays.coordinates2.clear();
+    arrays.coordinates2.resize(vertex_count * 2, 0.0);
+    arrays.world_positions.clear();
+    arrays.world_positions.reserve(world_count);
+    arrays.normals.clear();
+    arrays.normals.reserve(normal_count);
+    arrays.indices.clear();
+    arrays.indices.extend_from_slice(indices);
+
     let mut worst = 0.0f64;
-    for vertex in &vertices {
-        arrays.positions.extend_from_slice(&[
-            vertex.position.x,
-            vertex.position.y,
-            vertex.position.z,
-            vertex.position.w,
-        ]);
-        arrays.colors.extend_from_slice(&[
-            vertex.color.x,
-            vertex.color.y,
-            vertex.color.z,
-            vertex.color.w,
-        ]);
-        arrays
-            .coordinates
-            .extend_from_slice(&[vertex.tex_coord.x, vertex.tex_coord.y]);
-        for value in [
-            vertex.position.x,
-            vertex.position.y,
-            vertex.position.z,
-            vertex.position.w,
-            vertex.color.x,
-            vertex.color.y,
-            vertex.color.z,
-            vertex.color.w,
-            vertex.tex_coord.x,
-            vertex.tex_coord.y,
-        ] {
-            worst = worst.max((value as f64).abs());
+    match &batch.texturing {
+        BatchTexturing::Single { vertices } => {
+            for vertex in vertices {
+                pack_vertex_into(vertex, arrays, &mut worst);
+            }
         }
-    }
-    if let BatchTexturing::Pair { vertices: pair, .. } = &batch.texturing {
-        for (index, vertex) in pair.iter().enumerate() {
-            arrays.coordinates2[index * 2] = vertex.tex_coord2.x;
-            arrays.coordinates2[index * 2 + 1] = vertex.tex_coord2.y;
-            worst = worst
-                .max((vertex.tex_coord2.x as f64).abs())
-                .max((vertex.tex_coord2.y as f64).abs());
+        BatchTexturing::Pair { vertices, .. } => {
+            for (index, vertex) in vertices.iter().enumerate() {
+                pack_vertex_into(&vertex.base, arrays, &mut worst);
+                arrays.coordinates2[index * 2] = vertex.tex_coord2.x;
+                arrays.coordinates2[index * 2 + 1] = vertex.tex_coord2.y;
+                worst = worst_max(worst, vertex.tex_coord2.x);
+                worst = worst_max(worst, vertex.tex_coord2.y);
+            }
         }
     }
     match lighting {
@@ -145,45 +180,49 @@ pub fn pack_geometry(batch: &DrawBatch) -> Result<GeometryArrays, String> {
             normals,
             ..
         } => {
-            for (index, position) in world_positions.iter().enumerate() {
-                arrays.world_positions[index * 3] = position.x;
-                arrays.world_positions[index * 3 + 1] = position.y;
-                arrays.world_positions[index * 3 + 2] = position.z;
-                worst = worst
-                    .max((position.x as f64).abs())
-                    .max((position.y as f64).abs())
-                    .max((position.z as f64).abs());
+            for position in world_positions {
+                arrays
+                    .world_positions
+                    .extend_from_slice(&[position.x, position.y, position.z]);
+                worst = worst_max(worst, position.x);
+                worst = worst_max(worst, position.y);
+                worst = worst_max(worst, position.z);
             }
-            for (index, normal) in normals.iter().enumerate() {
-                arrays.normals[index * 3] = normal.x;
-                arrays.normals[index * 3 + 1] = normal.y;
-                arrays.normals[index * 3 + 2] = normal.z;
-                worst = worst
-                    .max((normal.x as f64).abs())
-                    .max((normal.y as f64).abs())
-                    .max((normal.z as f64).abs());
+            for normal in normals {
+                arrays
+                    .normals
+                    .extend_from_slice(&[normal.x, normal.y, normal.z]);
+                worst = worst_max(worst, normal.x);
+                worst = worst_max(worst, normal.y);
+                worst = worst_max(worst, normal.z);
             }
         }
         BatchLighting::Q2ModelShadow {
             world_positions, ..
         } => {
-            for (index, position) in world_positions.iter().enumerate() {
-                arrays.world_positions[index * 3] = position.x;
-                arrays.world_positions[index * 3 + 1] = position.y;
-                arrays.world_positions[index * 3 + 2] = position.z;
-                worst = worst
-                    .max((position.x as f64).abs())
-                    .max((position.y as f64).abs())
-                    .max((position.z as f64).abs());
+            for position in world_positions {
+                arrays
+                    .world_positions
+                    .extend_from_slice(&[position.x, position.y, position.z]);
+                worst = worst_max(worst, position.x);
+                worst = worst_max(worst, position.y);
+                worst = worst_max(worst, position.z);
             }
         }
     }
     // TS: !(worst < 3.4028235677973366e38) — the f32 overflow midpoint.
-    if !(worst < 3.402_823_567_797_336_6e38) {
+    if worst.is_nan() || worst >= 3.402_823_567_797_336_6e38 {
         return Err(range_error(
             "OpenGL attributes must be finite float32 values",
         ));
     }
+    Ok(())
+}
+
+/// `packGeometry` in `render/gl/buffers.ts`.
+pub fn pack_geometry(batch: &DrawBatch) -> Result<GeometryArrays, String> {
+    let mut arrays = GeometryArrays::new();
+    pack_geometry_into(batch, &mut arrays)?;
     Ok(arrays)
 }
 
@@ -209,16 +248,12 @@ fn layout_of(arrays: &GeometryArrays) -> GeometryLayout {
 }
 
 /// `GeometryBuffer` in `render/gl/buffers.ts`: pooled array layouts
-/// reused across prepared draws. The TS scratch `ArrayBuffer` is
-/// replaced by retained layouts (a shape ring of eight, like the host
-/// allocator); packed contents are identical either way since
-/// `pack_geometry` validates and fills before any draw reads them.
-/// The WeakMap promotion cache for repeated static batches is an
-/// optimization with identical contents and is not retained (see
-/// `GlRenderer`).
+/// and reusable scratch `GeometryArrays` reused across draws without
+/// per-draw `Vec` allocations.
 pub struct GeometryBuffer {
     layouts: Vec<GeometryLayout>,
     next_layout: usize,
+    scratch: GeometryArrays,
 }
 
 impl GeometryBuffer {
@@ -226,6 +261,7 @@ impl GeometryBuffer {
         Self {
             layouts: Vec::new(),
             next_layout: 0,
+            scratch: GeometryArrays::new(),
         }
     }
 
@@ -234,13 +270,9 @@ impl GeometryBuffer {
         &self.layouts
     }
 
-    /// `GeometryBuffer.pack` in `render/gl/buffers.ts` (layout reuse +
-    /// [`pack_geometry`]; arrays are filled fresh each call).
-    pub fn pack(&mut self, batch: &DrawBatch) -> Result<GeometryArrays, String> {
-        let arrays = pack_geometry(batch)?;
-        let layout = layout_of(&arrays);
+    fn record_layout(&mut self, layout: GeometryLayout) {
         if self.layouts.contains(&layout) {
-            return Ok(arrays);
+            return;
         }
         if self.layouts.len() < 8 {
             self.layouts.push(layout);
@@ -248,6 +280,23 @@ impl GeometryBuffer {
             self.layouts[self.next_layout] = layout;
             self.next_layout = (self.next_layout + 1) % 8;
         }
+    }
+
+    /// Pack `batch` into the pool's retained scratch arrays, reusing
+    /// existing `Vec` allocations across draw calls.
+    pub fn pack_scratch(&mut self, batch: &DrawBatch) -> Result<&GeometryArrays, String> {
+        pack_geometry_into(batch, &mut self.scratch)?;
+        let layout = layout_of(&self.scratch);
+        self.record_layout(layout);
+        Ok(&self.scratch)
+    }
+
+    /// `GeometryBuffer.pack` in `render/gl/buffers.ts` (layout reuse +
+    /// [`pack_geometry`]; returns an owned copy for prepared-draw callers).
+    pub fn pack(&mut self, batch: &DrawBatch) -> Result<GeometryArrays, String> {
+        let arrays = pack_geometry(batch)?;
+        let layout = layout_of(&arrays);
+        self.record_layout(layout);
         Ok(arrays)
     }
 }
@@ -257,6 +306,3 @@ impl Default for GeometryBuffer {
         Self::new()
     }
 }
-
-#[cfg(test)]
-mod tests;

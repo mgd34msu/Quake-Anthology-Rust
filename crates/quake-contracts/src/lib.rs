@@ -6,8 +6,8 @@
 //! (see `docs/architecture.md`) and defines ownership and data
 //! shapes, not behavior. Implementations live elsewhere.
 
-pub mod common;
 pub mod abi_values;
+pub mod common;
 pub mod content;
 pub mod equipment;
 pub mod execution;
@@ -17,28 +17,28 @@ pub mod materials;
 pub mod math;
 pub mod mod_callbacks;
 pub mod mod_client_outputs;
-pub mod mods;
-pub mod native_weapon;
-pub mod weapon_behaviors;
-pub mod movement;
-pub mod numeric;
-pub mod native_mod_callbacks;
-pub mod qvm_mod_callbacks;
-pub mod qc_weapon_stage;
 pub mod mod_client_presentation;
+pub mod mods;
+pub mod movement;
+pub mod native_mod_callbacks;
+pub mod native_weapon;
+pub mod numeric;
 pub mod original_pickups;
 pub mod pickups;
 pub mod player;
 pub mod presentation;
 pub mod protocol;
+pub mod provider_frame;
+pub mod qc_weapon_stage;
+pub mod qvm_mod_callbacks;
 pub mod scene;
 pub mod scene_trace;
 pub mod session;
 pub mod source_items;
 pub mod source_match;
-pub mod provider_frame;
 pub mod time;
 pub mod ui;
+pub mod weapon_behaviors;
 pub mod world;
 
 pub use common::{CommandContext, CommandDialect, CommandOrigin, CvarInfoTarget, ModuleIdentity};
@@ -94,7 +94,7 @@ pub use source_match::{
     SourceObjectiveState, SourcePrimaryMatch, SourceTeamAlias, SourceTeamCommand, SourceTeamValue,
 };
 pub use world::{TouchContact, TouchSurface};
-pub mod held_weapon;
-pub mod render;
 pub mod flare;
+pub mod held_weapon;
 pub mod model_attachment;
+pub mod render;

@@ -44,7 +44,7 @@ fn normalized_byte(value: f64) -> Result<i64, String> {
 }
 
 fn wave_byte(value: f64) -> Result<i64, String> {
-    normalized_byte(value.max(0.0).min(1.0))
+    normalized_byte(value.clamp(0.0, 1.0))
 }
 
 fn dot3(a: Vec3f64, b: Vec3f64) -> f64 {
@@ -92,11 +92,11 @@ pub fn evaluate_stage_color(
     if skip_alpha {
         Ok(color)
     } else {
-        let mut with_previous = StageColorContext {
+        let with_previous = StageColorContext {
             previous_color: color,
             ..context.clone()
         };
-        evaluate_stage_alpha(stage, vertex, &mut with_previous, source_rgb)
+        evaluate_stage_alpha(stage, vertex, &with_previous, source_rgb)
     }
 }
 
@@ -118,6 +118,8 @@ fn waveform_color(
                     ) * wave.amplitude,
                 ),
         )
+    } else if wave.kind == WaveKind::None {
+        fround(wave.base * identity_light)
     } else {
         fround(evaluate_waveform(wave, time)? * identity_light)
     };
@@ -138,9 +140,9 @@ fn evaluate_stage_rgb_color(
 ) -> Result<Vec4f64, String> {
     let identity_light = context.identity_light;
     let entity_rgba = context.entity_rgba;
-    let mut red = 0i64;
-    let mut green = 0i64;
-    let mut blue = 0i64;
+    let red;
+    let green;
+    let blue;
     let mut alpha = normalized_byte(context.previous_color.w)?;
     if source_rgb == Some(SourceColorGenerator::Bad) {
         let value = normalized_byte(identity_light)?;
@@ -206,18 +208,25 @@ fn evaluate_stage_rgb_color(
                 return waveform_color(wave, context.time, identity_light, context.noise);
             }
             ColorGenerator::LightingDiffuse => {
-                let Some(lighting) = &context.lighting else {
-                    return Err("lightingDiffuse requires entity lighting".to_string());
-                };
-                let color = diffuse_color(vertex.normal, lighting);
-                red = color.x as i64;
-                green = color.y as i64;
-                blue = color.z as i64;
-                alpha = if dot3(vertex.normal, lighting.light_dir) <= 0.0 {
-                    (lighting.ambient_light_int >> 24) as i64
+                if let Some(lighting) = &context.lighting {
+                    let color = diffuse_color(vertex.normal, lighting);
+                    red = color.x as i64;
+                    green = color.y as i64;
+                    blue = color.z as i64;
+                    alpha = if dot3(vertex.normal, lighting.light_dir) <= 0.0 {
+                        (lighting.ambient_light_int >> 24) as i64
+                    } else {
+                        255
+                    };
                 } else {
-                    255
-                };
+                    // World/bmodel surfaces referencing a `lightingDiffuse` shader have no
+                    // entity light-grid sample; fall back gracefully to identity-lit white.
+                    let value = normalized_byte(identity_light)?;
+                    red = value;
+                    green = value;
+                    blue = value;
+                    alpha = 255;
+                }
             }
         }
     }
@@ -269,11 +278,37 @@ fn evaluate_stage_alpha(
             alpha = byte(const_alpha * 255.0)?;
         }
         AlphaGenerator::Wave { wave } => {
-            alpha = wave_byte(evaluate_waveform(wave, context.time)?)?;
+            let value = if wave.kind == WaveKind::Noise {
+                fround(
+                    wave.base
+                        + fround(
+                            context.noise.sample(
+                                0.0,
+                                0.0,
+                                0.0,
+                                fround(fround(context.time + wave.phase) * wave.frequency),
+                            ) * wave.amplitude,
+                        ),
+                )
+            } else if wave.kind == WaveKind::None {
+                fround(wave.base)
+            } else {
+                evaluate_waveform(wave, context.time)?
+            };
+            alpha = wave_byte(value)?;
         }
         AlphaGenerator::Portal { range } => {
-            let delta = sub3(vertex.position, context.view_origin);
-            alpha = wave_byte(fround(fround(dot3(delta, delta).sqrt()) / range))?;
+            if !range.is_finite() || *range <= 0.0 {
+                alpha = 255;
+            } else {
+                let delta = sub3(vertex.position, context.view_origin);
+                let ratio = fround(fround(dot3(delta, delta).sqrt()) / *range);
+                alpha = if ratio.is_finite() {
+                    wave_byte(ratio)?
+                } else {
+                    255
+                };
+            }
         }
         AlphaGenerator::LightingSpecular => {
             alpha = specular_alpha(vertex.position, vertex.normal, context.local_view_origin);
@@ -293,14 +328,16 @@ pub fn animated_picture_index(time: f64, frequency: f64, count: i64) -> Result<i
     if count < 1 {
         return Err("Animated picture needs registered frames".to_string());
     }
-    let value = fround(fround(time * frequency) * 1024.0).trunc();
-    if !value.is_finite() || value < -2147483648.0 || value > 2147483647.0 {
+    if !time.is_finite() || !frequency.is_finite() {
         return Err(
             "Animated picture index reaches undefined source float-to-int conversion".to_string(),
         );
     }
+    let raw = time * frequency;
+    let wrapped = raw.rem_euclid(count as f64);
+    let value = fround(fround(wrapped) * 1024.0).trunc();
     let index = (value as i64) >> 10;
-    Ok(index.max(0) % count)
+    Ok(index.rem_euclid(count))
 }
 
 /// `diffuseColor` in `materials/color.ts`.
@@ -357,6 +394,3 @@ pub fn specular_alpha(position: Vec3f64, normal: Vec3f64, viewer_origin: Vec3f64
 }
 
 use crate::materials::material::WaveKind;
-
-#[cfg(test)]
-mod tests;

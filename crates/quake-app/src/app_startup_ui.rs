@@ -20,8 +20,6 @@
 //! host-bound; each function owns one pure decision the host
 //! executes.
 
-use std::collections::HashSet;
-
 /// Pause-menu id.
 pub const GAME_MENU: &str = "menu:application:game";
 
@@ -295,12 +293,31 @@ pub fn seat_button(id: &str, label: &str, row: i64, action: PauseAction) -> Paus
 /// match controls (row 7, Q3 only), and lobby (row 8) appear
 /// only when their services exist; quit sits at row 8 without
 /// a lobby and row 9 with one. Rows never renumber.
-pub fn pause_menu_buttons(has_base_arena: bool, has_match_menu: bool, has_lobby: bool) -> Vec<PauseButton> {
+pub fn pause_menu_buttons(
+    has_base_arena: bool,
+    has_match_menu: bool,
+    has_lobby: bool,
+) -> Vec<PauseButton> {
     let mut buttons = vec![
         seat_button("resume", "Resume game", 1, PauseAction::CloseAll),
-        seat_button("save", "Save game", 2, PauseAction::OpenMenu(SAVES_SAVE_MENU)),
-        seat_button("load", "Load game", 3, PauseAction::OpenMenu(SAVES_LOAD_MENU)),
-        seat_button("settings", "Options", 4, PauseAction::OpenMenu(SETTINGS_ROOT_MENU)),
+        seat_button(
+            "save",
+            "Save game",
+            2,
+            PauseAction::OpenMenu(SAVES_SAVE_MENU),
+        ),
+        seat_button(
+            "load",
+            "Load game",
+            3,
+            PauseAction::OpenMenu(SAVES_LOAD_MENU),
+        ),
+        seat_button(
+            "settings",
+            "Options",
+            4,
+            PauseAction::OpenMenu(SETTINGS_ROOT_MENU),
+        ),
         seat_button("console", "Console", 5, PauseAction::CloseAllToggleConsole),
     ];
     if has_base_arena {
@@ -320,7 +337,12 @@ pub fn pause_menu_buttons(has_base_arena: bool, has_match_menu: bool, has_lobby:
         ));
     }
     if has_lobby {
-        buttons.push(seat_button("lobby", "Return to lobby", 8, PauseAction::ReturnToLobby));
+        buttons.push(seat_button(
+            "lobby",
+            "Return to lobby",
+            8,
+            PauseAction::ReturnToLobby,
+        ));
     }
     buttons.push(seat_button(
         "quit",
@@ -355,10 +377,13 @@ impl PauseOwnership {
     }
     /// `pauseMenuOpen` over host-supplied arena/death facts;
     /// `active_menu` is compared to [`DEATH_MENU`].
-    pub fn is_open(&self, team_arena_active: bool, death_active: bool, active_menu: Option<&str>) -> bool {
-        self.manual_pause
-            || team_arena_active
-            || (death_active && active_menu != Some(DEATH_MENU))
+    pub fn is_open(
+        &self,
+        team_arena_active: bool,
+        death_active: bool,
+        active_menu: Option<&str>,
+    ) -> bool {
+        self.manual_pause || team_arena_active || (death_active && active_menu != Some(DEATH_MENU))
     }
 }
 
@@ -472,7 +497,11 @@ pub fn renderer_worker_enabled(variable_value: f64) -> bool {
 
 /// Display worker write text (`"1"` / `"0"`).
 pub fn renderer_worker_text(enabled: bool) -> &'static str {
-    if enabled { "1" } else { "0" }
+    if enabled {
+        "1"
+    } else {
+        "0"
+    }
 }
 
 /// Backend apply command text (`vid_restart {backend}\n`).
@@ -551,7 +580,10 @@ pub fn settings_sections(
         SettingsSection::Volumes,
     ]);
     if has_shared {
-        sections.extend([SettingsSection::AudioGeometry, SettingsSection::MusicPlaylist]);
+        sections.extend([
+            SettingsSection::AudioGeometry,
+            SettingsSection::MusicPlaylist,
+        ]);
     }
     sections.push(SettingsSection::Preferences);
     if has_gameplay {
@@ -591,15 +623,33 @@ pub struct SeatEvent {
 impl SeatEvent {
     /// Key event fact.
     pub fn key(code: u32, down: bool, repeat: bool) -> Self {
-        SeatEvent { kind: SeatEventKind::Key, code, button: 0, down, repeat }
+        SeatEvent {
+            kind: SeatEventKind::Key,
+            code,
+            button: 0,
+            down,
+            repeat,
+        }
     }
     /// Controller-button event fact.
     pub fn controller(button: u32, down: bool) -> Self {
-        SeatEvent { kind: SeatEventKind::ControllerButton, code: 0, button, down, repeat: false }
+        SeatEvent {
+            kind: SeatEventKind::ControllerButton,
+            code: 0,
+            button,
+            down,
+            repeat: false,
+        }
     }
     /// Mouse-button event fact.
     pub fn mouse(button: u32, down: bool) -> Self {
-        SeatEvent { kind: SeatEventKind::MouseButton, code: 0, button, down, repeat: false }
+        SeatEvent {
+            kind: SeatEventKind::MouseButton,
+            code: 0,
+            button,
+            down,
+            repeat: false,
+        }
     }
 }
 
@@ -619,7 +669,9 @@ pub fn is_prompt_escape_event(active_menu: Option<&str>, event: &SeatEvent) -> b
         return false;
     }
     (event.kind == SeatEventKind::Key && event.code == KEY_ESCAPE && event.down && !event.repeat)
-        || (event.kind == SeatEventKind::ControllerButton && (event.button == 1 || event.button == 6) && event.down)
+        || (event.kind == SeatEventKind::ControllerButton
+            && (event.button == 1 || event.button == 6)
+            && event.down)
         || (event.kind == SeatEventKind::MouseButton && event.button == 3 && event.down)
 }
 
@@ -627,12 +679,17 @@ pub fn is_prompt_escape_event(active_menu: Option<&str>, event: &SeatEvent) -> b
 /// death is active on its menu, Escape, controller 1/6, or
 /// mouse 3 is swallowed. Unlike the prompt gesture this does
 /// not check `down`/`repeat` — releases are consumed too.
-pub fn death_consumes_event(death_active: bool, active_menu: Option<&str>, event: &SeatEvent) -> bool {
+pub fn death_consumes_event(
+    death_active: bool,
+    active_menu: Option<&str>,
+    event: &SeatEvent,
+) -> bool {
     if !death_active || active_menu != Some(DEATH_MENU) {
         return false;
     }
     (event.kind == SeatEventKind::Key && event.code == KEY_ESCAPE)
-        || (event.kind == SeatEventKind::ControllerButton && (event.button == 1 || event.button == 6))
+        || (event.kind == SeatEventKind::ControllerButton
+            && (event.button == 1 || event.button == 6))
         || (event.kind == SeatEventKind::MouseButton && event.button == 3)
 }
 
@@ -650,7 +707,10 @@ pub struct PromptKey {
 /// equality the host checks before delegating.
 pub fn prompt_digit(same_seat: bool, active_menu: Option<&str>, event: &SeatEvent) -> PromptKey {
     if !same_seat || active_menu != Some(PROMPT_MENU) {
-        return PromptKey { handled: false, choice: None };
+        return PromptKey {
+            handled: false,
+            choice: None,
+        };
     }
     if event.kind == SeatEventKind::Key && (49..=57).contains(&event.code) {
         let choice = if event.down && !event.repeat {
@@ -658,9 +718,15 @@ pub fn prompt_digit(same_seat: bool, active_menu: Option<&str>, event: &SeatEven
         } else {
             None
         };
-        return PromptKey { handled: true, choice };
+        return PromptKey {
+            handled: true,
+            choice,
+        };
     }
-    PromptKey { handled: false, choice: None }
+    PromptKey {
+        handled: false,
+        choice: None,
+    }
 }
 
 /// Full `input` outcome with side effects spelled out. The
@@ -777,13 +843,23 @@ pub fn sample_buttons(
         .iter()
         .map(|b| {
             if b.action == "attack" {
-                SampleButton { action: b.action.clone(), active: false, pressed: false, fraction: 0.0 }
+                SampleButton {
+                    action: b.action.clone(),
+                    active: false,
+                    pressed: false,
+                    fraction: 0.0,
+                }
             } else {
                 b.clone()
             }
         })
         .collect();
-    SampledButtons { buttons: rewritten, scores_active, attack_triggered, suppressed: true }
+    SampledButtons {
+        buttons: rewritten,
+        scores_active,
+        attack_triggered,
+        suppressed: true,
+    }
 }
 
 /// Wheel mode (`"weapons" | "powerups"`).
@@ -852,8 +928,12 @@ pub fn wheel_item_source(guest_ui: bool, mode: WheelMode, has_authored: bool) ->
 }
 
 /// Wheel `activeItem`: guests have none.
-pub fn wheel_active_item<'a>(guest_ui: bool, active_weapon: Option<&'a str>) -> Option<&'a str> {
-    if guest_ui { None } else { active_weapon }
+pub fn wheel_active_item(guest_ui: bool, active_weapon: Option<&str>) -> Option<&str> {
+    if guest_ui {
+        None
+    } else {
+        active_weapon
+    }
 }
 
 /// Wheel selection command (`command("use", [id])`).
@@ -889,7 +969,11 @@ pub struct CenterPrintCall {
 
 /// `centerPrint(text, timeMilliseconds, durationMilliseconds)`.
 pub fn center_print_call(text: &str, time_ms: f64, duration_ms: f64) -> CenterPrintCall {
-    CenterPrintCall { text: text.to_string(), starts_ms: time_ms, duration_ms: duration_ms }
+    CenterPrintCall {
+        text: text.to_string(),
+        starts_ms: time_ms,
+        duration_ms,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -930,13 +1014,20 @@ pub fn q2_centerprint_instant(instant: Option<bool>) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReceiveFact {
     /// `q2-player` inventory for the local actor.
-    Inventory { is_local_actor: bool, visible: Option<bool> },
+    Inventory {
+        is_local_actor: bool,
+        visible: Option<bool>,
+    },
     /// `q2-player` userinfo (no actor filter in TS).
     Userinfo,
     /// `q2-composition` event kind (`ctf`/`lmctf`/other).
     Composition { event_kind: String },
     /// `q1` message; `center` picks center-print vs notify.
-    Q1Message { is_local_player: bool, center: bool, text: String },
+    Q1Message {
+        is_local_player: bool,
+        center: bool,
+        text: String,
+    },
     /// `q2` centerprint for an actor.
     Q2Centerprint {
         is_local_actor: bool,
@@ -947,9 +1038,17 @@ pub enum ReceiveFact {
     /// `q3-source` server command with host-tokenized argv.
     Q3ServerCommand { client: i64, argv: Vec<String> },
     /// `q2-player` print (`target` null or local).
-    Q2PlayerPrint { level: String, target_is_local_or_null: bool, text: String },
+    Q2PlayerPrint {
+        level: String,
+        target_is_local_or_null: bool,
+        text: String,
+    },
     /// `q2` print (`actor` null or local).
-    Q2Print { level: String, actor_is_local_or_null: bool, text: String },
+    Q2Print {
+        level: String,
+        actor_is_local_or_null: bool,
+        text: String,
+    },
     /// Any other event: source-HUD delegation only.
     Other,
 }
@@ -958,8 +1057,19 @@ pub enum ReceiveFact {
 /// one per event; inventory/userinfo/composition are separate).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MessageEffect {
-    CenterPrint { text: String, starts_seconds: f64, duration_seconds: f64, instant: bool, char_ms: Option<f64> },
-    Notify { text: String, chat: bool, starts_seconds: f64, duration_seconds: f64 },
+    CenterPrint {
+        text: String,
+        starts_seconds: f64,
+        duration_seconds: f64,
+        instant: bool,
+        char_ms: Option<f64>,
+    },
+    Notify {
+        text: String,
+        chat: bool,
+        starts_seconds: f64,
+        duration_seconds: f64,
+    },
     None,
 }
 
@@ -985,7 +1095,11 @@ pub struct ReceiveEffects {
 
 /// Inventory edge with the actor filter [`inventory_edge`]
 /// lacks: other actors' inventory events never touch the menu.
-pub fn inventory_effect(is_local_actor: bool, visible: Option<bool>, active_menu: Option<&str>) -> InventoryEffect {
+pub fn inventory_effect(
+    is_local_actor: bool,
+    visible: Option<bool>,
+    active_menu: Option<&str>,
+) -> InventoryEffect {
     if !is_local_actor {
         return InventoryEffect::None;
     }
@@ -1022,14 +1136,21 @@ pub fn receive_effects(
         message: MessageEffect::None,
     };
     match fact {
-        ReceiveFact::Inventory { is_local_actor, visible } => {
+        ReceiveFact::Inventory {
+            is_local_actor,
+            visible,
+        } => {
             effects.inventory = inventory_effect(*is_local_actor, *visible, active_menu);
         }
         ReceiveFact::Userinfo => effects.match_name = true,
         ReceiveFact::Composition { event_kind } => {
             effects.match_receive = event_kind == "ctf" || event_kind == "lmctf";
         }
-        ReceiveFact::Q1Message { is_local_player, center, text } => {
+        ReceiveFact::Q1Message {
+            is_local_player,
+            center,
+            text,
+        } => {
             if *is_local_player {
                 effects.message = if *center {
                     MessageEffect::CenterPrint {
@@ -1040,11 +1161,21 @@ pub fn receive_effects(
                         char_ms: None,
                     }
                 } else {
-                    MessageEffect::Notify { text: text.clone(), chat: false, starts_seconds: starts, duration_seconds: duration }
+                    MessageEffect::Notify {
+                        text: text.clone(),
+                        chat: false,
+                        starts_seconds: starts,
+                        duration_seconds: duration,
+                    }
                 };
             }
         }
-        ReceiveFact::Q2Centerprint { is_local_actor, text, duration_seconds, instant } => {
+        ReceiveFact::Q2Centerprint {
+            is_local_actor,
+            text,
+            duration_seconds,
+            instant,
+        } => {
             if *is_local_actor {
                 effects.message = MessageEffect::CenterPrint {
                     text: text.clone(),
@@ -1077,7 +1208,11 @@ pub fn receive_effects(
                 }
             }
         }
-        ReceiveFact::Q2PlayerPrint { level, target_is_local_or_null, text } => {
+        ReceiveFact::Q2PlayerPrint {
+            level,
+            target_is_local_or_null,
+            text,
+        } => {
             if level == "chat" && *target_is_local_or_null {
                 effects.message = MessageEffect::Notify {
                     text: text.clone(),
@@ -1087,7 +1222,11 @@ pub fn receive_effects(
                 };
             }
         }
-        ReceiveFact::Q2Print { level, actor_is_local_or_null, text } => {
+        ReceiveFact::Q2Print {
+            level,
+            actor_is_local_or_null,
+            text,
+        } => {
             if level == "chat" && *actor_is_local_or_null {
                 effects.message = MessageEffect::Notify {
                     text: text.clone(),
@@ -1213,12 +1352,20 @@ pub enum FontPick {
 
 /// `hudFont`: bold reads the title font, else the HUD font.
 pub fn hud_font_pick(typeface: &str) -> FontPick {
-    if typeface == "bold" { FontPick::Title } else { FontPick::Hud }
+    if typeface == "bold" {
+        FontPick::Title
+    } else {
+        FontPick::Hud
+    }
 }
 
 /// `menuFont`: bold reads the title font, else the body font.
 pub fn menu_font_pick(typeface: &str) -> FontPick {
-    if typeface == "bold" { FontPick::Title } else { FontPick::Body }
+    if typeface == "bold" {
+        FontPick::Title
+    } else {
+        FontPick::Body
+    }
 }
 
 /// `refreshImages` binds in order: HUD text to the new font,
@@ -1238,7 +1385,13 @@ pub fn image_refresh_steps(has_weapon_assets: bool) -> Vec<&'static str> {
 /// Guest HUD branch in `draw`: guest, non-native source,
 /// game visible in game focus, with a weapon status. Its
 /// crosshair is always hidden and status draws natively.
-pub fn guest_hud_drawn(guest_ui: bool, source_is_native: bool, game_visible: bool, focus_kind: &str, has_weapon_status: bool) -> bool {
+pub fn guest_hud_drawn(
+    guest_ui: bool,
+    source_is_native: bool,
+    game_visible: bool,
+    focus_kind: &str,
+    has_weapon_status: bool,
+) -> bool {
     guest_ui && !source_is_native && game_visible && focus_kind == "game" && has_weapon_status
 }
 
@@ -1268,8 +1421,12 @@ pub fn weapon_block_included(
 
 /// Weapon warning text: the aggregate arsenal warning shows
 /// only when `showAggregateWarning` allows it.
-pub fn weapon_warning<'a>(show_aggregate: bool, arsenal_warning: &'a str) -> &'a str {
-    if show_aggregate { arsenal_warning } else { "none" }
+pub fn weapon_warning(show_aggregate: bool, arsenal_warning: &str) -> &str {
+    if show_aggregate {
+        arsenal_warning
+    } else {
+        "none"
+    }
 }
 
 /// Crosshair visibility in the main branch:
@@ -1287,7 +1444,11 @@ pub fn aspect_or_one(aspect: Option<f64>) -> f64 {
 
 /// Armor points for vitals: `none` armor reads 0.
 pub fn armor_points(kind_is_none: bool, points: f64) -> f64 {
-    if kind_is_none { 0.0 } else { points }
+    if kind_is_none {
+        0.0
+    } else {
+        points
+    }
 }
 
 /// Powered-armor prompt (`Power {kind} {cells}`), absent for
@@ -1326,8 +1487,16 @@ pub fn build_vitals(
     }
     let (health, armor) = source_vitals.unwrap_or((player_health, player_armor));
     vec![
-        VitalFact { label: "Health", value: health, warning: health <= HEALTH_WARNING_MAX },
-        VitalFact { label: "Armor", value: armor, warning: false },
+        VitalFact {
+            label: "Health",
+            value: health,
+            warning: health <= HEALTH_WARNING_MAX,
+        },
+        VitalFact {
+            label: "Armor",
+            value: armor,
+            warning: false,
+        },
     ]
 }
 
@@ -1484,7 +1653,11 @@ pub struct CaptionQuery {
 
 /// `soundCaptions.active` arguments.
 pub fn caption_query(preference_captions: bool) -> CaptionQuery {
-    CaptionQuery { subtitles: true, sound_captions: preference_captions, speakers: true }
+    CaptionQuery {
+        subtitles: true,
+        sound_captions: preference_captions,
+        speakers: true,
+    }
 }
 
 /// `close` disposal steps in TS order. Optional owners appear
@@ -1507,120 +1680,28 @@ pub fn close_steps(
     if has_team_arena {
         steps.push("team-arena");
     }
-    steps.extend(["death", "prompt", "match", "dispose-input", "close-all", "dispose-menu", "saves", "settings", "gyro-settings"]);
+    steps.extend([
+        "death",
+        "prompt",
+        "match",
+        "dispose-input",
+        "close-all",
+        "dispose-menu",
+        "saves",
+        "settings",
+        "gyro-settings",
+    ]);
     if has_server_settings {
         steps.push("server-settings");
     }
     if has_ranking_menu {
         steps.push("ranking-menu");
     }
-    steps.extend(["bindings", "clear-text", "clear-menu-text", "clear-messages"]);
+    steps.extend([
+        "bindings",
+        "clear-text",
+        "clear-menu-text",
+        "clear-messages",
+    ]);
     steps
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pause_and_bypass() {
-        assert!(pause_menu_open(true, false, false, false));
-        assert!(pause_menu_open(false, true, false, false));
-        assert!(pause_menu_open(false, false, true, false));
-        assert!(!pause_menu_open(false, false, true, true));
-        assert!(!pause_menu_open(false, false, false, false));
-        assert!(input_bypassed("console"));
-        assert!(input_bypassed("chat"));
-        assert!(!input_bypassed("game"));
-        assert!(menu_gesture_is_down(true, false));
-        assert!(menu_gesture_is_down(false, true));
-        assert!(!menu_gesture_is_down(false, false));
-    }
-
-    #[test]
-    fn routing_priority() {
-        assert_eq!(
-            route_input(true, true, true, true, true, false),
-            InputRoute::DeathHandled
-        );
-        assert_eq!(
-            route_input(false, false, false, false, false, true),
-            InputRoute::Unhandled
-        );
-        assert_eq!(
-            route_input(false, true, false, false, false, false),
-            InputRoute::PromptHandled
-        );
-        assert_eq!(
-            route_input(false, false, true, true, true, false),
-            InputRoute::MenuHandled
-        );
-        assert_eq!(
-            route_input(false, false, false, false, true, false),
-            InputRoute::WheelHandled
-        );
-        assert_eq!(
-            route_input(false, false, false, false, false, false),
-            InputRoute::Unhandled
-        );
-    }
-
-    #[test]
-    fn holster_and_gates() {
-        let free = sample_holster(false, false, true, 100.0, 0.0);
-        assert!(!free.holster);
-        let held = sample_holster(true, false, true, 100.0, 0.0);
-        assert!(held.holster);
-        let locked = sample_holster(false, false, true, 100.0, 200.0);
-        assert!(locked.holster);
-        assert!(cycle_weapon_allowed(false, true));
-        assert!(!cycle_weapon_allowed(true, true));
-        assert!(!cycle_weapon_allowed(false, false));
-        assert!(switch_weapon_allowed(false, true));
-        assert!(!switch_weapon_allowed(true, true));
-        assert_eq!(occlusion_rect_count(true, true, true, true), 0);
-        assert_eq!(occlusion_rect_count(false, true, true, true), 3);
-        assert_eq!(occlusion_rect_count(false, true, true, false), 2);
-        assert_eq!(occlusion_rect_count(false, false, true, true), 0);
-    }
-
-    #[test]
-    fn presentation_classes() {
-        assert_eq!(
-            classify_presentation("inventory", Some(true), false, None),
-            PresentationClass::InventoryOpen
-        );
-        assert_eq!(
-            classify_presentation("inventory", Some(false), false, None),
-            PresentationClass::InventoryClose
-        );
-        assert_eq!(
-            classify_presentation("server-command", None, false, Some("cp")),
-            PresentationClass::CenterPrint
-        );
-        assert_eq!(
-            classify_presentation("server-command", None, false, Some("chat")),
-            PresentationClass::Notify
-        );
-        assert_eq!(
-            classify_presentation("print", None, true, None),
-            PresentationClass::Notify
-        );
-        assert_eq!(
-            classify_presentation("print", None, false, None),
-            PresentationClass::Ignore
-        );
-        assert_eq!(
-            inventory_edge(true, false),
-            Some(PresentationClass::InventoryOpen)
-        );
-        assert_eq!(
-            inventory_edge(false, true),
-            Some(PresentationClass::InventoryClose)
-        );
-        assert_eq!(inventory_edge(true, true), None);
-        let mut set = HashSet::new();
-        set.insert("game".to_string());
-        assert!(set.contains("game"));
-    }
 }

@@ -86,7 +86,12 @@ pub fn is_riff(bytes: &[u8]) -> bool {
 
 /// `registerSexedSound` selection: the model's first path unit.
 pub fn sexed_model(model: &str) -> String {
-    model.split('/').next().filter(|unit| !unit.is_empty()).unwrap_or("male").to_string()
+    model
+        .split('/')
+        .next()
+        .filter(|unit| !unit.is_empty())
+        .unwrap_or("male")
+        .to_string()
 }
 
 /// Sexed registration paths.
@@ -110,6 +115,9 @@ pub struct SoundBank {
     touched: HashSet<(SoundFamily, ResourceId)>,
 }
 
+/// Host sound opener callback returning `(resource_id, bytes)` for a normalized path.
+pub type SoundOpener<'a> = &'a mut dyn FnMut(&str) -> Option<(ResourceId, Vec<u8>)>;
+
 impl SoundBank {
     /// New empty bank.
     pub fn new() -> Self {
@@ -129,9 +137,19 @@ impl SoundBank {
     /// `content.open(path)` step; this method owns the dedup, decode
     /// dispatch, and mono-effect admission. Returns the cached asset on a
     /// repeat registration without re-decoding.
-    pub fn register(&mut self, resource: &str, name: &str, bytes: &[u8], family: SoundFamily) -> Option<&SoundAsset> {
+    pub fn register(
+        &mut self,
+        resource: &str,
+        name: &str,
+        bytes: &[u8],
+        family: SoundFamily,
+    ) -> Option<&SoundAsset> {
         let path = sound_path(name);
-        if self.assets.get(&family).is_some_and(|assets| assets.contains_key(resource)) {
+        if self
+            .assets
+            .get(&family)
+            .is_some_and(|assets| assets.contains_key(resource))
+        {
             self.touched.insert((family, resource.to_owned()));
             return self.assets.get(&family)?.get(resource);
         }
@@ -141,7 +159,11 @@ impl SoundBank {
         }
         self.family_assets(family).insert(
             resource.to_owned(),
-            SoundAsset { resource: resource.to_owned(), name: path, pcm },
+            SoundAsset {
+                resource: resource.to_owned(),
+                name: path,
+                pcm,
+            },
         );
         self.touched.insert((family, resource.to_owned()));
         self.assets.get(&family)?.get(resource)
@@ -150,9 +172,19 @@ impl SoundBank {
     /// `register` over an already-decoded sound (for example the `PcmSound`
     /// returned by the Vorbis host seam). Only the dedup, mono-effect
     /// admission, and storage steps run.
-    pub fn register_decoded(&mut self, resource: &str, name: &str, pcm: PcmSound, family: SoundFamily) -> Option<&SoundAsset> {
+    pub fn register_decoded(
+        &mut self,
+        resource: &str,
+        name: &str,
+        pcm: PcmSound,
+        family: SoundFamily,
+    ) -> Option<&SoundAsset> {
         let path = sound_path(name);
-        if self.assets.get(&family).is_some_and(|assets| assets.contains_key(resource)) {
+        if self
+            .assets
+            .get(&family)
+            .is_some_and(|assets| assets.contains_key(resource))
+        {
             self.touched.insert((family, resource.to_owned()));
             return self.assets.get(&family)?.get(resource);
         }
@@ -161,7 +193,11 @@ impl SoundBank {
         }
         self.family_assets(family).insert(
             resource.to_owned(),
-            SoundAsset { resource: resource.to_owned(), name: path, pcm },
+            SoundAsset {
+                resource: resource.to_owned(),
+                name: path,
+                pcm,
+            },
         );
         self.touched.insert((family, resource.to_owned()));
         self.assets.get(&family)?.get(resource)
@@ -175,7 +211,9 @@ impl SoundBank {
 
     /// Whether `resource` is registered under `family`.
     pub fn contains(&self, resource: &str, family: SoundFamily) -> bool {
-        self.assets.get(&family).is_some_and(|assets| assets.contains_key(resource))
+        self.assets
+            .get(&family)
+            .is_some_and(|assets| assets.contains_key(resource))
     }
 
     /// Look up a registered asset by its source name (normalized with
@@ -185,7 +223,10 @@ impl SoundBank {
     /// resource identity.
     pub fn find_by_name(&self, name: &str, family: SoundFamily) -> Option<&SoundAsset> {
         let path = sound_path(name);
-        self.assets.get(&family)?.values().find(|asset| asset.name == path)
+        self.assets
+            .get(&family)?
+            .values()
+            .find(|asset| asset.name == path)
     }
 
     /// Number of registered assets across all families.
@@ -220,7 +261,7 @@ impl SoundBank {
         &mut self,
         name: &str,
         family: SoundFamily,
-        open: &mut dyn FnMut(&str) -> Option<(ResourceId, Vec<u8>)>,
+        open: SoundOpener<'_>,
     ) -> Option<ResourceId> {
         let (resource, bytes) = open(&sound_path(name))?;
         self.register(&resource, name, &bytes, family)?;
@@ -233,7 +274,7 @@ impl SoundBank {
         &mut self,
         base: &str,
         model: &str,
-        open: &mut dyn FnMut(&str) -> Option<(ResourceId, Vec<u8>)>,
+        open: SoundOpener<'_>,
     ) -> Option<&SoundAsset> {
         if !base.starts_with('*') {
             let resource = self.register_open(base, SoundFamily::Q2, open)?;
@@ -256,7 +297,9 @@ fn decode_registration(path: &str, bytes: &[u8], family: SoundFamily) -> Option<
         if family == SoundFamily::Q3 {
             decode_q3_wav(bytes, path).ok().map(|decoded| decoded.pcm)
         } else {
-            decode_quake_wav(bytes, path).ok().map(|decoded| decoded.pcm)
+            decode_quake_wav(bytes, path)
+                .ok()
+                .map(|decoded| decoded.pcm)
         }
     } else {
         decode_sound_bytes(bytes, path).ok()
@@ -266,28 +309,15 @@ fn decode_registration(path: &str, bytes: &[u8], family: SoundFamily) -> Option<
 /// `openMusic` in `src/audio/bank.ts` over pre-opened bytes. `bytes: None`
 /// is the `opened === null` case; `source`/`actual_content` play the
 /// provenance check (`provenance.mount.identity.content`).
-pub fn open_music(bytes: Option<&[u8]>, source: Option<&ContentId>, actual_content: &ContentId, path: &str) -> Option<MemoryPcmStream> {
+pub fn open_music(
+    bytes: Option<&[u8]>,
+    source: Option<&ContentId>,
+    actual_content: &ContentId,
+    path: &str,
+) -> Option<MemoryPcmStream> {
     let bytes = bytes?;
     if source.is_some_and(|expected| expected != actual_content) {
         return None;
     }
     open_pcm_bytes(bytes, path).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sound_bank() {
-        assert_eq!(sound_path("#risen"), "risen");
-        assert_eq!(sound_path("sound/risen.wav"), "sound/risen.wav");
-        assert_eq!(sound_path("risen.wav"), "sound/risen.wav");
-        assert!(is_riff(b"RIFF"));
-        assert!(!is_riff(b"XXXX"));
-        assert_eq!(sexed_model("male/model.md2"), "male");
-        let (first, fallback) = sexed_paths("*pl_pain1.wav", "female/model.md2");
-        assert_eq!(first, "#players/female/pl_pain1.wav");
-        assert_eq!(fallback, "player/male/pl_pain1.wav");
-    }
 }

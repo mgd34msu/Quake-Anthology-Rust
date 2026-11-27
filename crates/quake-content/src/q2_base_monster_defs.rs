@@ -11,7 +11,7 @@
 
 use crate::q2_base_frames::{
     ACTOR_MOVES, BERSERK_MOVES, BOSS2_MOVES, BOSS31_MOVES, BOSS32_MOVES, BRAIN_MOVES, CHICK_MOVES,
-    FLOAT_MOVES, FLIPPER_MOVES, FLYER_MOVES, GLADIATOR_MOVES, GUNNER_MOVES, HOVER_MOVES,
+    FLIPPER_MOVES, FLOAT_MOVES, FLYER_MOVES, GLADIATOR_MOVES, GUNNER_MOVES, HOVER_MOVES,
     INSANE_MOVES, MEDIC_MOVES, MUTANT_MOVES, PARASITE_MOVES, SUPERTANK_MOVES, TANK_MOVES,
 };
 use crate::q2_rerelease_frames::Q2Move;
@@ -113,7 +113,7 @@ pub struct Q2BaseMonsterDefinition {
 // ---------------------------------------------------------------------------
 //
 // Handler descriptors use the same convention as the plan layer:
-// - "move:<move_name>" encodes `move(name)` 
+// - "move:<move_name>" encodes `move(name)`
 // - "sound:<path>"   encodes `sound(path)`
 // - otherwise the source callback name (host dispatches via plan helpers)
 
@@ -343,7 +343,7 @@ pub const ACTOR_CALLBACKS: &[(&str, &str)] = &[
 
 // ---------------------------------------------------------------------------
 // Per-species constructors (20). Each consumes the plan layer: the returned
-// descriptor's handler names are the exact `Definition.stand/walk/...` 
+// descriptor's handler names are the exact `Definition.stand/walk/...`
 // targets from TS, and `moves` is the exact table slice. Host execution is
 // interpreted through `plan::*` helpers below.
 // ---------------------------------------------------------------------------
@@ -624,7 +624,7 @@ pub fn gunner_definition() -> Q2BaseMonsterDefinition {
         mass: 200.0,
         bounds_min: HUMANOID_MIN,
         bounds_max: HUMANOID_MAX,
-        scale: 1.0,
+        scale: 1.15,
         locomotion: None,
         initial_move: "gunner_move_stand",
         moves: GUNNER_MOVES,
@@ -1193,6 +1193,74 @@ pub fn definition_sight_plan(def: &Q2BaseMonsterDefinition) -> plan::SightPlan {
     plan::sight_plan(def.classname, def.kind)
 }
 
+/// `checkAttack` dispatch via `plan::check_attack_plan`
+/// (`Definition.checkAttack`). Boss2 (`boss2.ts`) runs `bossCheckAttack`
+/// with `hover = true`; jorg/makron run the same kernel without hover,
+/// the cable-mode medic attacks at once, and every other species
+/// defers to the default check (`use_default`).
+#[allow(clippy::too_many_arguments)]
+pub fn definition_check_attack_plan(
+    def: &Q2BaseMonsterDefinition,
+    medic: bool,
+    enemy_alive: bool,
+    has_enemy: bool,
+    trace_hits_enemy: bool,
+    trace_fraction: f64,
+    distance: f64,
+    has_melee: bool,
+    has_ranged: bool,
+    now: f64,
+    attack_finished: f64,
+    stand_ground: bool,
+    fly: bool,
+    rand: f64,
+    rand_delay: f64,
+    rand_fly: f64,
+    body_min_z: f64,
+    body_max_z: f64,
+    enemy_min_z: f64,
+    enemy_size_z: f64,
+    horizontal: f64,
+) -> plan::CheckAttackPlan {
+    plan::check_attack_plan(
+        def.classname,
+        def.kind,
+        medic,
+        enemy_alive,
+        has_enemy,
+        trace_hits_enemy,
+        trace_fraction,
+        distance,
+        has_melee,
+        has_ranged,
+        now,
+        attack_finished,
+        stand_ground,
+        fly,
+        rand,
+        rand_delay,
+        rand_fly,
+        body_min_z,
+        body_max_z,
+        enemy_min_z,
+        enemy_size_z,
+        horizontal,
+    )
+}
+
+/// `search` dispatch via `plan::search_plan` (`Definition.search`). Boss2
+/// (`boss2.ts`) plays `bosshovr/bhvunqv1.wav` (channel 2, attenuation 0)
+/// when `rand < 0.5`, else nothing; species without a `search` closure
+/// plan nothing. The host emits the sound and runs the medic patient
+/// acquire when `medic_acquire_preserve` is set.
+pub fn definition_search_plan(
+    def: &Q2BaseMonsterDefinition,
+    rand: f64,
+    has_old_enemy: bool,
+) -> plan::SearchPlan {
+    plan::search_plan(def.classname, def.kind, rand, has_old_enemy)
+}
+
 // ---------------------------------------------------------------------------
 // Live `idle` / `restore` / `afterSpawn` handlers (TS `Definition.idle`,
 // `Definition.restore`, `Definition.afterSpawn`). Pure outcome plans; the
@@ -1343,6 +1411,38 @@ pub fn definition_restore_plan(
     }
 }
 
+/// `initialize` dispatch via `plan::initialize_plan`
+/// (`Definition.initialize`). Boss2 (`boss2.ts`) stamps
+/// `laserImmune = true` and starts the engine loop sound
+/// `bosshovr/bhvengn1.wav`; floater/flyer/hover start their own loop
+/// sounds and the brain configures its power armor cells. The
+/// `laserImmune` and loop-sound effects have no `Q2MonsterHost` seam
+/// (the host reads them off the returned `InitializePlan`), so the
+/// host applies `laser_immune` / `loop_sound` from the plan.
+#[allow(clippy::too_many_arguments)]
+pub fn definition_initialize_plan(
+    def: &Q2BaseMonsterDefinition,
+    spawnflags: i32,
+    rand: f64,
+    map_name: &str,
+    origin_z: f64,
+    has_target: bool,
+    has_targetname: bool,
+    spawn_health: f64,
+) -> plan::InitializePlan {
+    plan::initialize_plan(
+        def.classname,
+        def.kind,
+        spawnflags,
+        rand,
+        map_name,
+        origin_z,
+        has_target,
+        has_targetname,
+        spawn_health,
+    )
+}
+
 /// `pain` dispatch via `plan::pain_plan`.
 #[allow(clippy::too_many_arguments)]
 pub fn definition_pain_plan(
@@ -1455,16 +1555,19 @@ pub fn makron_spawn_velocity(dir: [f64; 3]) -> ([f64; 3], f64) {
     }
     let nx = dir[0] / len;
     let ny = dir[1] / len;
-    ([nx * 400.0, ny * 400.0, 200.0], (ny.atan2(nx) * 180.0 / std::f64::consts::PI))
+    (
+        [nx * 400.0, ny * 400.0, 200.0],
+        (ny.atan2(nx) * 180.0 / std::f64::consts::PI),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Boss3 stand module (`boss3-stand.ts` `q2Boss3StandModule`)
 // ---------------------------------------------------------------------------
 
-/// Boss3 stand think next frame (`Think_Boss3Stand`): 260 wraps to 201.
+/// Boss3 stand think next frame (`Think_Boss3Stand`): `FRAME_stand201..=FRAME_stand260` (414..=473).
 pub fn boss3_stand_think_next(frame: i32) -> i32 {
-    plan::boss3_stand_next_frame(frame, 201, 260)
+    plan::boss3_stand_next_frame(frame, 414, 473)
 }
 
 /// Boss3 stand spawn plan. Returns `Some` when `classname == "monster_boss3_stand"`.
@@ -1501,7 +1604,7 @@ pub fn boss3_stand_spawn(classname: &str, deathmatch: bool) -> Option<Boss3Stand
     }
     Some(Boss3StandSpawn {
         model: "models/monsters/boss3/rider/tris.md2",
-        frame: 201,
+        frame: 414,
         bounds_min: plan::BOSS3_STAND_BOUNDS.0,
         bounds_max: plan::BOSS3_STAND_BOUNDS.1,
         motion: "step",
@@ -1876,6 +1979,63 @@ impl<'a> ExecutableDefinition<'a> {
         plan::sight_plan(self.def.classname, self.def.kind)
     }
 
+    /// Runnable `checkAttack` via [`definition_check_attack_plan`]; for
+    /// boss2 the kernel is `bossCheckAttack` with `hover = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_attack_plan(
+        &self,
+        medic: bool,
+        enemy_alive: bool,
+        has_enemy: bool,
+        trace_hits_enemy: bool,
+        trace_fraction: f64,
+        distance: f64,
+        has_melee: bool,
+        has_ranged: bool,
+        now: f64,
+        attack_finished: f64,
+        stand_ground: bool,
+        fly: bool,
+        rand: f64,
+        rand_delay: f64,
+        rand_fly: f64,
+        body_min_z: f64,
+        body_max_z: f64,
+        enemy_min_z: f64,
+        enemy_size_z: f64,
+        horizontal: f64,
+    ) -> plan::CheckAttackPlan {
+        definition_check_attack_plan(
+            self.def,
+            medic,
+            enemy_alive,
+            has_enemy,
+            trace_hits_enemy,
+            trace_fraction,
+            distance,
+            has_melee,
+            has_ranged,
+            now,
+            attack_finished,
+            stand_ground,
+            fly,
+            rand,
+            rand_delay,
+            rand_fly,
+            body_min_z,
+            body_max_z,
+            enemy_min_z,
+            enemy_size_z,
+            horizontal,
+        )
+    }
+
+    /// Runnable `search` via [`definition_search_plan`]; for boss2 the
+    /// sound is `bosshovr/bhvunqv1.wav` when `rand < 0.5`.
+    pub fn search_plan(&self, rand: f64, has_old_enemy: bool) -> plan::SearchPlan {
+        definition_search_plan(self.def, rand, has_old_enemy)
+    }
+
     /// Runnable `idle` via [`definition_idle_plan`]; `None` when the
     /// definition has no `idle` handler.
     pub fn idle_plan(&self) -> Option<IdlePlan> {
@@ -1890,6 +2050,32 @@ impl<'a> ExecutableDefinition<'a> {
     /// Runnable `restore` via [`definition_restore_plan`].
     pub fn restore_plan(&self, already_bound: bool) -> Option<BrainPowerArmorPlan> {
         definition_restore_plan(self.def, already_bound)
+    }
+
+    /// Runnable `initialize` via [`definition_initialize_plan`]; for boss2
+    /// `laser_immune` is true and `loop_sound` is
+    /// `bosshovr/bhvengn1.wav` (host-applied; no host seam).
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_plan(
+        &self,
+        spawnflags: i32,
+        rand: f64,
+        map_name: &str,
+        origin_z: f64,
+        has_target: bool,
+        has_targetname: bool,
+        spawn_health: f64,
+    ) -> plan::InitializePlan {
+        definition_initialize_plan(
+            self.def,
+            spawnflags,
+            rand,
+            map_name,
+            origin_z,
+            has_target,
+            has_targetname,
+            spawn_health,
+        )
     }
 
     /// Foundation definition for director registration (health/bounds/mass).
@@ -1924,9 +2110,7 @@ impl<'a> ExecutableDefinition<'a> {
 }
 
 /// Convenience builder: the executable live tables for one definition.
-pub fn executable_definition<'a>(
-    def: &'a Q2BaseMonsterDefinition,
-) -> ExecutableDefinition<'a> {
+pub fn executable_definition<'a>(def: &'a Q2BaseMonsterDefinition) -> ExecutableDefinition<'a> {
     ExecutableDefinition::new(def)
 }
 
@@ -1950,4 +2134,18 @@ pub fn executable_definitions() -> Vec<OwnedExecutableDefinition> {
         .into_iter()
         .map(|def| OwnedExecutableDefinition { def })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gunner_scale_and_boss3_stand_frames() {
+        assert_eq!(gunner_definition().scale, 1.15);
+        let sp = boss3_stand_spawn("monster_boss3_stand", false).unwrap();
+        assert_eq!(sp.frame, 414);
+        assert_eq!(boss3_stand_think_next(414), 415);
+        assert_eq!(boss3_stand_think_next(473), 414);
+    }
 }

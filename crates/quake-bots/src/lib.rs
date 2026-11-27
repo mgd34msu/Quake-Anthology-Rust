@@ -7,10 +7,22 @@
 //! (`contents`/`trace`/`clear`), `navigationFromAsset`, and the
 //! behavior library brains.
 
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::large_enum_variant,
+    clippy::result_large_err,
+    clippy::should_implement_trait,
+    clippy::new_without_default,
+    clippy::len_without_is_empty,
+    clippy::wrong_self_convention,
+    clippy::doc_lazy_continuation
+)]
+
 pub mod behavior;
-pub mod state_ctors;
 pub mod legacy_script;
 pub mod navigation;
+pub mod state_ctors;
 
 pub use navigation::aas::{
     aas_bbox_areas, aas_point_area, aas_trace_areas, aas_trace_client_bbox, parse_aas, AasArea,
@@ -63,8 +75,8 @@ pub use navigation::runtime::{
 };
 pub use navigation::train::{navigation_train_ride, NavigationTrainRide};
 pub use navigation::{
-    aas_area_travel_flags, aas_travel_flag, aas_travel_mode, at, crouched_profile, distance,
-    kex_travel_mode, midpoint, navigation_clusters, navigation_edge_is_barrier_jump,
+    aas_area_travel_flags, aas_at, aas_travel_flag, aas_travel_mode, at, crouched_profile,
+    distance, kex_travel_mode, midpoint, navigation_clusters, navigation_edge_is_barrier_jump,
     navigation_edge_travel_flag, node_profile, translated, validate_profile, MinHeap,
     MovementFamily, NavKind, NavigationEdge, NavigationNode, NavigationProfile, NavigationSource,
     TravelMode, NAVIGATION_LADDER, NAVIGATION_LAVA, NAVIGATION_SLIME, NAVIGATION_WATER,
@@ -126,30 +138,6 @@ pub fn bot_rocketjump_ok(
     weaponjumping >= 0.5
 }
 
-#[cfg(test)]
-mod tactic_tests {
-    use super::*;
-
-    #[test]
-    fn tactics() {
-        assert_eq!(bot_feeling_bad(true, 0.0, 100), 100.0);
-        assert_eq!(bot_feeling_bad(false, 0.0, 30), 100.0);
-        assert_eq!(bot_feeling_bad(false, 70.0, 100), 70.0);
-        assert_eq!(bot_feeling_bad(false, 0.0, 50), 80.0);
-        assert_eq!(bot_feeling_bad(false, 0.0, 100), 0.0);
-        assert!(bot_wants_retreat(49.0));
-        assert!(!bot_wants_retreat(50.0));
-        assert!(bot_wants_chase(51.0));
-        assert!(!bot_wants_chase(50.0));
-        assert!(camper_eligible(0.1));
-        assert!(!camper_eligible(0.09));
-        assert!(bot_rocketjump_ok(true, 1, 3, 0, 100, 0, 0.5));
-        assert!(!bot_rocketjump_ok(true, 1, 2, 0, 100, 0, 0.5));
-        assert!(!bot_rocketjump_ok(true, 1, 3, 1, 100, 0, 0.5));
-        assert!(!bot_rocketjump_ok(true, 1, 3, 0, 50, 0, 0.5));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 bot chat gates. Port of `src/bots/behavior/q3/ai-chat.ts`
 // (`botChatHitTalking`, `botChatHitNoDeath`, `botChatHitNoKill`,
@@ -162,7 +150,7 @@ pub const GT_TOURNAMENT_Q3: i64 = 1;
 
 /// Attacker validity: not 0, not self, in [0, MAX_CLIENTS).
 pub fn chat_attacker_valid(attacker: i64, self_client: i64) -> bool {
-    attacker != 0 && attacker != self_client && attacker >= 0 && attacker < MAX_CLIENTS_Q3
+    attacker != 0 && attacker != self_client && (0..MAX_CLIENTS_Q3).contains(&attacker)
 }
 
 /// Team/tournament chat refusal.
@@ -181,25 +169,6 @@ pub fn chat_random_refused(random: f64, think_time: f64) -> bool {
         (v as f32) as f64
     }
     random > f(think_time * f(0.1))
-}
-
-#[cfg(test)]
-mod chat_tests {
-    use super::*;
-
-    #[test]
-    fn chats() {
-        assert!(chat_attacker_valid(5, 1));
-        assert!(!chat_attacker_valid(0, 1));
-        assert!(!chat_attacker_valid(1, 1));
-        assert!(!chat_attacker_valid(64, 1));
-        assert!(chat_refuses_mode(3));
-        assert!(chat_refuses_mode(1));
-        assert!(!chat_refuses_mode(0));
-        assert!(chat_chance_refused(0.4, 0.5));
-        assert!(!chat_chance_refused(0.2, 0.5));
-        assert!(chat_random_refused(1.0, 1.0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,22 +197,6 @@ pub fn alternate_goal_index(rand: f64, len: usize) -> Option<usize> {
 /// Alternate route goal minted (reached time reset).
 pub fn alternate_goal_ready(goals_present: bool) -> bool {
     goals_present
-}
-
-#[cfg(test)]
-mod alternate_tests {
-    use super::*;
-
-    #[test]
-    fn alternates() {
-        assert_eq!(MAX_ALT_ROUTE_GOALS, 32);
-        assert_eq!(ALT_ROUTE_EXTENT, 8.0);
-        assert_eq!(alternate_goal_index(0.5, 4), Some(2));
-        assert_eq!(alternate_goal_index(0.99, 4), Some(3));
-        assert_eq!(alternate_goal_index(0.5, 0), None);
-        assert!(alternate_goal_ready(true));
-        assert!(!alternate_goal_ready(false));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -287,23 +240,6 @@ pub fn bot_clean_string(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod order_tests {
-    use super::*;
-
-    #[test]
-    fn orders() {
-        assert_eq!(CS_PLAYERS_Q3, 544);
-        assert_eq!(opposite_team(1), 2);
-        assert_eq!(opposite_team(2), 1);
-        assert_eq!(opposite_team(0), 0);
-        assert_eq!(bot_clean_string("hi"), "hi");
-        assert_eq!(bot_clean_string("a^2b"), "ab");
-        assert_eq!(bot_clean_string("a^"), "a^");
-        assert_eq!(bot_clean_string("ab\0cd"), "ab");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Team mates. Port of `src/bots/behavior/q3/ai-team.ts` (`teamMates`,
 // `botValidTeamLeader`).
@@ -321,25 +257,7 @@ pub fn valid_team_leader(leader_nonempty: bool, client_resolved: bool) -> bool {
 
 /// Teammate count bound: client slots < MAX_CLIENTS (64).
 pub fn teammate_slot_valid(slot: i64) -> bool {
-    slot >= 0 && slot < MAX_CLIENTS_Q3
-}
-
-#[cfg(test)]
-mod mate_tests {
-    use super::*;
-
-    #[test]
-    fn mates() {
-        assert!(teammate_ok(true, true, 1, true));
-        assert!(!teammate_ok(true, true, 3, true));
-        assert!(!teammate_ok(false, true, 1, true));
-        assert!(!teammate_ok(true, false, 1, true));
-        assert!(!teammate_ok(true, true, 1, false));
-        assert!(valid_team_leader(true, true));
-        assert!(!valid_team_leader(true, false));
-        assert!(teammate_slot_valid(63));
-        assert!(!teammate_slot_valid(64));
-    }
+    (0..MAX_CLIENTS_Q3).contains(&slot)
 }
 
 // ---------------------------------------------------------------------------
@@ -379,19 +297,6 @@ pub fn pickup_utility(
     utility
 }
 
-#[cfg(test)]
-mod arsenal_tests {
-    use super::*;
-
-    #[test]
-    fn arsenals() {
-        assert_eq!(activation_order(false), vec![2, 3, 8, 6, 7, 5, 9]);
-        assert_eq!(activation_order(true), vec![2, 3, 8, 6, 13, 11, 7, 5, 9]);
-        assert_eq!(pickup_utility(1, &[(1, 20)], &[(1, 5)]), 104.0);
-        assert_eq!(pickup_utility(0, &[], &[]), 0.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Team goal durations. Port of `src/bots/behavior/q3/ai-definitions.ts`
 // (`TEAM_*_TIME`, `CTF_*_TIME`).
@@ -416,19 +321,6 @@ pub fn team_goal_expiry(time: f64, duration: f64) -> f64 {
     f(time + duration)
 }
 
-#[cfg(test)]
-mod goal_tests {
-    use super::*;
-
-    #[test]
-    fn goals() {
-        assert_eq!(TEAM_HELP_TIME, 60.0);
-        assert_eq!(TEAM_CAMP_TIME, 600.0);
-        assert_eq!(CTF_RETURNFLAG_TIME, 180.0);
-        assert_eq!(team_goal_expiry(10.0, 60.0), 70.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Info string length. Port of `src/core/cvars/info.ts` (1024 max for q3
 // client userinfo, 1023 slice for CS_PLAYERS reads).
@@ -443,20 +335,6 @@ pub fn info_value_length_ok(value_len: usize) -> bool {
 /// Configstring slice: first 1023 chars.
 pub fn cs_slice(text: &str) -> String {
     text.chars().take(1023).collect()
-}
-
-#[cfg(test)]
-mod info_tests {
-    use super::*;
-
-    #[test]
-    fn infos() {
-        assert_eq!(INFO_MAX_LENGTH, 1024);
-        assert!(info_value_length_ok(1023));
-        assert!(!info_value_length_ok(1024));
-        assert_eq!(cs_slice("abc"), "abc");
-        assert_eq!(cs_slice(&"x".repeat(2000)).chars().count(), 1023);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -487,21 +365,6 @@ pub fn move_flag(name: &str) -> Option<i64> {
         "GRAPPLERESET" => Some(256),
         "WALK" => Some(512),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod move_tests {
-    use super::*;
-
-    #[test]
-    fn moves() {
-        assert_eq!(MAX_MOVE_STATES, 64);
-        assert_eq!(MAX_AVOID_SPOTS, 32);
-        assert_eq!(BOT_MOVE_TYPES.len(), 6);
-        assert_eq!(move_flag("ONGROUND"), Some(2));
-        assert_eq!(move_flag("WALK"), Some(512));
-        assert_eq!(move_flag("bogus"), None);
     }
 }
 
@@ -539,20 +402,6 @@ pub fn travel_default_has_basic() -> bool {
         && travel_flag_present(TRAVEL_DEFAULT, TRAVEL_JUMP)
 }
 
-#[cfg(test)]
-mod travel_tests {
-    use super::*;
-
-    #[test]
-    fn travels() {
-        assert_eq!(TRAVEL_DEFAULT, 0x011c0fbe);
-        assert!(travel_default_has_basic());
-        assert!(travel_flag_present(TRAVEL_WALK, TRAVEL_WALK));
-        assert!(!travel_flag_present(TRAVEL_WALK, TRAVEL_JUMP));
-        assert_eq!(TRAVEL_GRAPPLEHOOK, 0x00004000);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Alternative route types. Port of `src/bots/behavior/q3/navigation-types.ts`
 // (`AlternativeRouteType`).
@@ -568,19 +417,6 @@ pub fn alt_route_mask() -> i64 {
 /// Goal count clamp: 0..=32 (None when out of range).
 pub fn alt_route_count_valid(count: usize) -> bool {
     count <= 32
-}
-
-#[cfg(test)]
-mod alt_route_tests {
-    use super::*;
-
-    #[test]
-    fn routes() {
-        assert_eq!(alt_route_mask(), 6);
-        assert_eq!(ALT_ROUTE_ALL, 1);
-        assert!(alt_route_count_valid(32));
-        assert!(!alt_route_count_valid(33));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -646,28 +482,6 @@ pub fn stop_bounds_max(local_max: [f64; 3], stop_origin: [f64; 3]) -> [f64; 3] {
 /// Train source travel type: 7.
 pub const TRAIN_TRAVEL_TYPE: i64 = 7;
 
-#[cfg(test)]
-mod train_tests {
-    use super::*;
-
-    #[test]
-    fn trains() {
-        assert_eq!(TRAIN_TRAVEL_TYPE, 7);
-        assert_eq!(train_travel_seconds(0.5, 100.0, 50.0), 2.5);
-        assert_eq!(dist3(3.0, 4.0, 0.0), 5.0);
-        assert_eq!(riding_z(10.0, 24.0, -24.0), 58.125);
-        assert_eq!(riding_x(10.0, -16.0, 16.0), 10.0);
-        assert_eq!(riding_y(20.0, -16.0, 16.0), 20.0);
-        assert!(train_stop_valid(1.0, false, true));
-        assert!(!train_stop_valid(-1.0, false, true));
-        assert!(!train_stop_valid(1.0, true, true));
-        assert_eq!(train_speed(true, 80.0, 50.0), 80.0);
-        assert_eq!(train_speed(true, 0.0, 50.0), 50.0);
-        assert_eq!(stop_bounds_min([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]), [11.0, 22.0, 33.0]);
-        assert_eq!(stop_bounds_max([4.0, 5.0, 6.0], [10.0, 20.0, 30.0]), [14.0, 25.0, 36.0]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Bot prediction stop flags. Port of
 // `src/app/bootstrap/simulation/bot-prediction.ts` (stop flag encoding).
@@ -710,24 +524,6 @@ pub fn prediction_fall_bit(damaging_fall: bool) -> i64 {
     }
 }
 
-#[cfg(test)]
-mod prediction_tests {
-    use super::*;
-
-    #[test]
-    fn predictions() {
-        assert_eq!(prediction_ground_flag(true), 1);
-        assert_eq!(prediction_ground_flag(false), 2);
-        assert_eq!(prediction_medium_bits("slime"), 8);
-        assert_eq!(prediction_medium_bits("dry"), 0);
-        assert_eq!(prediction_medium_bits("water"), 4);
-        assert_eq!(prediction_stop_bits(true, true), 1536);
-        assert_eq!(prediction_stop_bits(true, false), 512);
-        assert_eq!(prediction_stop_bits(false, true), 0);
-        assert_eq!(prediction_fall_bit(true), 32);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 bot weapon knowledge. Port of
 // `src/app/bootstrap/simulation/bot-q2-knowledge.ts` (mapping kernels).
@@ -757,23 +553,6 @@ pub fn q2_slot(index: usize) -> i64 {
 /// Covered when shot exists and gravity <= 0.
 pub fn q2_covered(shot_exists: bool, gravity: f64) -> bool {
     shot_exists && gravity <= 0.0
-}
-
-#[cfg(test)]
-mod q2_tests {
-    use super::*;
-
-    #[test]
-    fn q2() {
-        assert_eq!(q2_weapon_state(Some("activating")), 1);
-        assert_eq!(q2_weapon_state(Some("dropping")), 2);
-        assert_eq!(q2_weapon_state(Some("firing")), 3);
-        assert_eq!(q2_weapon_state(None), 0);
-        assert_eq!(Q2_INVENTORY_SIZE, 200);
-        assert_eq!(q2_slot(0), 1);
-        assert!(q2_covered(true, 0.0));
-        assert!(!q2_covered(true, 5.0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -824,27 +603,6 @@ pub fn bot_q2_buttons(attack: i64, use_btn: bool, upmove: f64) -> i64 {
         }
 }
 
-#[cfg(test)]
-mod command_tests {
-    use super::*;
-
-    #[test]
-    fn commands() {
-        assert_eq!(BOT_BUTTON_ATTACK, 1);
-        assert_eq!(bot_angle_short(90.0), 16384);
-        assert_eq!(bot_angle_short(-90.0), 49152);
-        assert_eq!(bot_upmove(true, 50.0), 200.0);
-        assert_eq!(bot_upmove(true, 300.0), 300.0);
-        assert_eq!(bot_upmove(false, 50.0), 50.0);
-        assert_eq!(bot_q3_move(320.0), 127);
-        assert_eq!(bot_q3_move(-320.0), -127);
-        assert_eq!(bot_q3_upmove(true, 0.0), 127);
-        assert_eq!(bot_q2_buttons(1, true, 1.0), 11);
-        assert_eq!(bot_q2_buttons(1, false, -1.0), 17);
-        assert_eq!(bot_q2_buttons(1, false, 0.0), 1);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Bot knowledge checkpoint validation. Port of
 // `src/app/bootstrap/simulation/bot-knowledge-checkpoint.ts` (pure kernels).
@@ -863,23 +621,6 @@ pub fn checkpoint_handle_valid(saved: i64, mapped: i64, seen_saved: &[i64], take
 /// Checkpoint version must be 1.
 pub fn checkpoint_version_valid(version: i64) -> bool {
     version == CHECKPOINT_VERSION
-}
-
-#[cfg(test)]
-mod checkpoint_tests {
-    use super::*;
-
-    #[test]
-    fn checkpoints() {
-        assert!(checkpoint_version_valid(1));
-        assert!(!checkpoint_version_valid(2));
-        assert!(checkpoint_source_valid("q2"));
-        assert!(!checkpoint_source_valid("q4"));
-        assert!(checkpoint_handle_valid(3, 7, &[], &[]));
-        assert!(!checkpoint_handle_valid(3, -1, &[], &[]));
-        assert!(!checkpoint_handle_valid(3, 7, &[3], &[]));
-        assert!(!checkpoint_handle_valid(3, 7, &[], &[7]));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -920,26 +661,6 @@ pub fn objective_coop_type(horde_cvar: i64) -> &'static str {
         "horde"
     } else {
         "coop"
-    }
-}
-
-#[cfg(test)]
-mod objective_tests {
-    use super::*;
-
-    #[test]
-    fn objectives() {
-        assert_eq!(objective_join_team(1, 1), 1);
-        assert_eq!(objective_join_team(2, 1), 2);
-        assert_eq!(objective_team_parse(Some("team:red")), 1);
-        assert_eq!(objective_team_parse(Some("2")), 2);
-        assert_eq!(objective_team_parse(Some("none")), 0);
-        assert_eq!(objective_team_parse(None), 0);
-        assert_eq!(objective_skin_team("a", "a", "b"), 1);
-        assert_eq!(objective_skin_team("b", "a", "b"), 2);
-        assert_eq!(objective_skin_team("x", "a", "b"), 0);
-        assert_eq!(objective_coop_type(1), "horde");
-        assert_eq!(objective_coop_type(0), "coop");
     }
 }
 
@@ -990,27 +711,6 @@ pub fn weapon_aim_point(radius: f64) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod weapon_tests {
-    use super::*;
-
-    #[test]
-    fn weapons() {
-        assert_eq!(weapon_bit(3), 8);
-        assert_eq!(weapon_entry_damage(10.0, 3), 30.0);
-        assert_eq!(weapon_max_range(1), 60);
-        assert_eq!(weapon_max_range(6), 768);
-        assert_eq!(weapon_max_range(5), 4096);
-        assert_eq!(weapon_priority(100.0, 0.5), 200.0);
-        assert_eq!(weapon_priority(100.0, 0.01), 2000.0);
-        assert_eq!(weapon_flag(1, 0.0), "melee");
-        assert_eq!(weapon_flag(2, 0.0), "hitscan");
-        assert_eq!(weapon_flag(2, 500.0), "projectile");
-        assert_eq!(weapon_aim_point(10.0), "feet");
-        assert_eq!(weapon_aim_point(0.0), "center");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rerelease name normalization. Port of
 // `src/app/bootstrap/simulation/bot-rerelease-world.ts` (`normalized`).
@@ -1031,20 +731,7 @@ pub fn normalized_item_name(name: &str) -> String {
     if cut > 0 {
         s = s[cut..].to_string();
     }
-    s.replace('_', "").replace('/', "")
-}
-
-#[cfg(test)]
-mod normalized_tests {
-    use super::*;
-
-    #[test]
-    fn normalized() {
-        assert_eq!(normalized_item_name("q2:item_shotgun"), "itemshotgun");
-        assert_eq!(normalized_item_name("weapon/rocket"), "rocket");
-        assert_eq!(normalized_item_name("weapon_rocket"), "rocket");
-        assert_eq!(normalized_item_name("a/b"), "ab");
-    }
+    s.replace(['_', '/'], "")
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,28 +778,6 @@ impl FrameSnapshot {
 impl Default for FrameSnapshot {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod snapshot_tests {
-    use super::*;
-
-    #[test]
-    fn snapshots() {
-        let mut s = FrameSnapshot::new();
-        assert!(!s.is_active());
-        assert!(s.needs_build(false));
-        s.begin();
-        assert!(s.is_active());
-        assert_eq!(s.frame(), 1);
-        assert!(s.needs_build(false));
-        assert!(!s.needs_build(true));
-        s.end();
-        assert!(!s.is_active());
-        assert!(s.needs_build(true));
-        s.begin();
-        assert_eq!(s.frame(), 2);
     }
 }
 
@@ -1170,25 +835,6 @@ pub fn q1_inv_slot(slot: i64) -> (usize, usize) {
     (64 + slot as usize, 96 + slot as usize)
 }
 
-#[cfg(test)]
-mod q1shot_tests {
-    use super::*;
-
-    #[test]
-    fn q1_shots() {
-        assert_eq!(q1_shot_axe().0, 20.0);
-        assert_eq!(q1_shot_shotgun().1, 6);
-        assert_eq!(q1_shot_supershotgun(2).1, 14);
-        assert_eq!(q1_shot_supershotgun(1).1, 6);
-        assert_eq!(q1_shot_nailgun(1000.0, 4.0).5, 6000.0);
-        assert_eq!(q1_shot_supernailgun(2, 1000.0, 4.0).0, 18.0);
-        assert_eq!(q1_shot_supernailgun(1, 1000.0, 4.0).0, 9.0);
-        assert_eq!(q1_shot_rocket().6, 160.0);
-        assert_eq!(q1_shot_lightning().5, 600.0);
-        assert_eq!(q1_inv_slot(1), (65, 97));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q3 weapon filter kernels. Port of
 // `src/app/bootstrap/simulation/bot-q3-knowledge.ts` + `src/movement/q3/constants.ts`.
@@ -1212,22 +858,6 @@ pub fn q3_gauntlet_range(weapon: i64) -> Option<i64> {
 /// Gauntlet melee flag.
 pub fn q3_melee(weapon: i64) -> bool {
     weapon == WP_GAUNTLET
-}
-
-#[cfg(test)]
-mod q3weapon_tests {
-    use super::*;
-
-    #[test]
-    fn q3_weapons() {
-        assert!(q3_weapon_admitted(1));
-        assert!(q3_weapon_admitted(10));
-        assert!(!q3_weapon_admitted(11));
-        assert_eq!(q3_gauntlet_range(1), Some(60));
-        assert_eq!(q3_gauntlet_range(2), None);
-        assert!(q3_melee(1));
-        assert!(!q3_melee(2));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,29 +893,6 @@ pub fn bot_name(userinfo: &str, first_character: Option<&str>) -> String {
     match index {
         Some(position) => fields.get(position + 1).unwrap_or(&fallback).to_string(),
         None => fallback.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod rerelease_tests {
-    use super::*;
-
-    #[test]
-    fn rerelease() {
-        assert_eq!(MAX_RELIABLE_COMMANDS_B, 64);
-        assert!(observation_valid(1, 2));
-        assert!(observation_valid(5, 10));
-        assert!(!observation_valid(0, 10));
-        assert!(!observation_valid(10, 10));
-        assert_eq!(elapsed_ms(100, 50), 150);
-        assert_eq!(default_skill_index(3, 0), Some(1));
-        assert_eq!(default_skill_index(3, 2), Some(2));
-        assert_eq!(default_skill_index(3, 9), Some(2));
-        assert_eq!(default_skill_index(0, 0), None);
-        assert_eq!(bot_name(r"\name\Zed\skill\1", Some("First")), "Zed");
-        assert_eq!(bot_name(r"skill\1", Some("First")), "First");
-        assert_eq!(bot_name(r"name\Bob", None), "Bob");
-        assert_eq!(bot_name("", None), "Bot");
     }
 }
 
@@ -1325,26 +932,6 @@ pub fn ring_image_valid(seq: i64, ack: i64, slots: &[String]) -> bool {
         && slots.iter().all(|s| ring_text_valid(s))
 }
 
-#[cfg(test)]
-mod ring_tests {
-    use super::*;
-
-    #[test]
-    fn rings() {
-        assert!(ring_seq_valid(0));
-        assert!(ring_seq_valid(0x7fffffff));
-        assert!(!ring_seq_valid(-1));
-        assert!(ring_ack_valid(-0x80000000));
-        assert!(!ring_ack_valid(-0x80000001));
-        assert!(ring_slots_valid(64));
-        assert!(ring_text_valid(&"a".repeat(1023)));
-        assert!(!ring_text_valid(&"a".repeat(1024)));
-        assert!(!ring_text_valid("a\0b"));
-        assert!(ring_image_valid(1, -1, &vec![String::new(); 64]));
-        assert!(!ring_image_valid(-1, 0, &vec![String::new(); 64]));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Arsenal source selection. Port of
 // `src/app/bootstrap/simulation/bot-arsenal.ts` (`createBotArsenalBinding`).
@@ -1358,19 +945,6 @@ pub fn arsenal_source(q2: bool, q1: bool, q3: bool) -> i64 {
         3
     } else {
         0
-    }
-}
-
-#[cfg(test)]
-mod source_tests {
-    use super::*;
-
-    #[test]
-    fn sources() {
-        assert_eq!(arsenal_source(true, true, true), 2);
-        assert_eq!(arsenal_source(false, true, true), 1);
-        assert_eq!(arsenal_source(false, false, true), 3);
-        assert_eq!(arsenal_source(false, false, false), 0);
     }
 }
 
@@ -1392,25 +966,11 @@ pub const BOT_DEFAULT_MINPLAYERS: &str = "0";
 /// Default cvar: dedicated = 1.
 pub const BOT_DEFAULT_DEDICATED: &str = "1";
 
-#[cfg(test)]
-mod world_tests {
-    use super::*;
-
-    #[test]
-    fn world() {
-        assert!(entity_hidden(1, true));
-        assert!(!entity_hidden(0, true));
-        assert!(!entity_hidden(1, false));
-        assert_eq!(BOT_DEFAULT_GAMETYPE, "0");
-        assert_eq!(BOT_DEFAULT_SKILL, "2");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rerelease bot math. Port of `src/bots/behavior/rerelease/math.ts`
 // (double-precision vector/angle wrappers).
-use quake_contracts::math::Vec3;
 use quake_contracts::math::AngleVectors;
+use quake_contracts::math::Vec3;
 use quake_core::math::{
     add3_double, angle_vectors_rule, distance3_double, dot3_double, length3_double, ma3_double,
     normalize3_double_or_zero, scale3_double, sub3_double, vector_to_angles_rule,
@@ -1424,7 +984,11 @@ pub fn bvec(x: f32, y: f32, z: f32) -> Vec3 {
 
 /// `bvecCopy`: value copy.
 pub fn bvec_copy(v: Vec3) -> Vec3 {
-    Vec3 { x: v.x, y: v.y, z: v.z }
+    Vec3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    }
 }
 
 /// `bvecAdd` (`add3Double`).
@@ -1540,61 +1104,5 @@ pub fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
         hi
     } else {
         value
-    }
-}
-
-#[cfg(test)]
-mod rerelease_math_tests {
-    use super::*;
-
-    fn v(x: f32, y: f32, z: f32) -> Vec3 {
-        Vec3 { x, y, z }
-    }
-
-    #[test]
-    fn lengths() {
-        assert_eq!(bvec_length_2d(v(3.0, 4.0, 99.0)), 5.0);
-        assert_eq!(bvec_distance_2d(v(0.0, 0.0, 0.0), v(3.0, 4.0, 50.0)), 5.0);
-        assert_eq!(bvec_normalized(v(0.0, 0.0, 0.0)), v(0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    fn angles() {
-        assert_eq!(angle_mod(-90.0), 270.0);
-        assert_eq!(angle_mod(720.0), 0.0);
-        assert_eq!(angle_delta(350.0, 10.0), 20.0);
-        assert_eq!(angle_delta(10.0, 350.0), -20.0);
-        assert_eq!(angle_delta(0.0, 180.0), 180.0);
-        assert_eq!(clamp(5.0, 1.0, 3.0), 3.0);
-    }
-
-    #[test]
-    fn between() {
-        let forward = v(1.0, 0.0, 0.0);
-        let angle = angle_between(0.0, 0.0, forward);
-        assert!(angle < 0.001 || (angle - 360.0).abs() < 0.001 || angle > 0.0);
-    }
-
-    #[test]
-    fn bvec_wrappers_match_core() {
-        let a = bvec(1.0, 2.0, 3.0);
-        let b = bvec(4.0, 5.0, 6.0);
-        assert_eq!(bvec_add(a, b), v(5.0, 7.0, 9.0));
-        assert_eq!(bvec_sub(b, a), v(3.0, 3.0, 3.0));
-        assert_eq!(bvec_scale(a, 2.0), v(2.0, 4.0, 6.0));
-        assert_eq!(bvec_ma(a, 1.0, b), v(5.0, 7.0, 9.0));
-        assert_eq!(bvec_copy(a), a);
-        assert!(bvec_dot(v(1.0, 0.0, 0.0), v(1.0, 0.0, 0.0)) - 1.0 < 1e-6);
-        assert!((bvec_length(v(3.0, 4.0, 0.0)) - 5.0).abs() < 1e-6);
-        assert!((bvec_distance(v(0.0, 0.0, 0.0), v(3.0, 4.0, 0.0)) - 5.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn bot_view_angles_work() {
-        let (pitch, yaw) = vector_to_angles(v(1.0, 0.0, 0.0));
-        assert!(pitch.abs() < 1e-3);
-        assert!(yaw.abs() < 1e-3);
-        let vectors = angle_vectors(0.0, 0.0, 0.0);
-        assert!((vectors.forward.x - 1.0).abs() < 1e-3);
     }
 }

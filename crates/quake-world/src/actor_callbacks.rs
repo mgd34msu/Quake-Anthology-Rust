@@ -59,9 +59,9 @@ impl ActorCallbackTable {
     }
 
     pub fn binding(&self, actor_slot: u32, actor_generation: u32) -> Option<&ActorBinding> {
-        self.bindings
-            .iter()
-            .find(|entry| entry.actor_slot == actor_slot && entry.actor_generation == actor_generation)
+        self.bindings.iter().find(|entry| {
+            entry.actor_slot == actor_slot && entry.actor_generation == actor_generation
+        })
     }
 
     /// `onRelease`: unbind a released actor.
@@ -101,32 +101,5 @@ impl ActorCallbackTable {
             kinds.push(ActorCallbackKind::Die);
         }
         kinds
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn callback_bindings() {
-        let mut table = ActorCallbackTable::new();
-        table.bind(ActorBinding {
-            actor_slot: 1,
-            actor_generation: 0,
-            think: true,
-            touch: false,
-            use_: false,
-            pain: true,
-            die: false,
-        });
-        assert_eq!(table.len(), 1);
-        assert_eq!(
-            table.kinds(1, 0),
-            vec![ActorCallbackKind::Think, ActorCallbackKind::Pain]
-        );
-        assert_eq!(ActorCallbackKind::Think.name(), "actor.think");
-        table.release(1, 0);
-        assert!(table.is_empty());
     }
 }

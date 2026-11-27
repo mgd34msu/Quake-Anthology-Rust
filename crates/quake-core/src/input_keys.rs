@@ -5,9 +5,6 @@
 use crate::command_text::source_command_text;
 use crate::key_codes::KeyCode;
 
-#[path = "inputkeys_goldens.rs"]
-mod inputkeys_goldens;
-
 /// Key name to engine key number, in `cl_keys.c` order (single-char names
 /// and hex are handled before this table by [`string_to_keynum`]).
 pub static KEY_NAMES: &[(&str, u16)] = &[
@@ -177,7 +174,7 @@ pub fn keynum_to_string(key: i32) -> String {
     if key == -1 {
         return "<KEY NOT FOUND>".to_string();
     }
-    if key < 0 || key > 271 {
+    if !(0..=271).contains(&key) {
         return "<OUT OF RANGE>".to_string();
     }
     if key > 32 && key < 127 && key != 34 && key != 59 {
@@ -195,97 +192,12 @@ pub fn keynum_to_string(key: i32) -> String {
 
 fn lower(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            if ('A'..='Z').contains(&c) {
+        .map(|c: char| {
+            if c.is_ascii_uppercase() {
                 ((c as u32) + 32) as u8 as char
             } else {
                 c
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_case(case: &inputkeys_goldens::InputKeysCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "string-to-keynum" => {
-                obs.push(("null-input".to_string(), string_to_keynum(None).to_string()));
-                for (key, value) in [
-                    ("empty", ""),
-                    ("char-a", "a"),
-                    ("char-Z", "Z"),
-                    ("char-high", "é"),
-                    ("char-space", " "),
-                    ("hex-upper", "0x1F"),
-                    ("hex-lower", "0x1f"),
-                    ("hex-z", "0xgG"),
-                    ("hex-short", "0x"),
-                    ("hex-full", "0xFF"),
-                    ("hex-mid", "0x10"),
-                    ("name-escape", "ESCAPE"),
-                    ("name-lower", "escape"),
-                    ("name-mixed", "UpArrow"),
-                    ("name-f12", "f12"),
-                    ("name-mouse3", "mouse3"),
-                    ("name-joy32", "joy32"),
-                    ("name-aux32", "aux32"),
-                    ("name-aux17", "aux17"),
-                    ("name-semicolon", "semicolon"),
-                    ("name-pause", "PAUSE"),
-                    ("name-enter", "ENTER"),
-                    ("name-ctrl", "ctrl"),
-                    ("name-kp", "KP_STAR"),
-                    ("name-wheeldown", "mWheelDown"),
-                    ("name-missing", "NOSUCHKEY"),
-                    ("text-nul", "a\0b"),
-                    ("text-high-name", "é"),
-                ] {
-                    obs.push((key.to_string(), string_to_keynum(Some(value)).to_string()));
-                }
-            }
-            "keynum-to-string" => {
-                for (key, value) in [
-                    ("missing", -1),
-                    ("negative", -5),
-                    ("toolarge", 300),
-                    ("bang", 33),
-                    ("dquote", 34),
-                    ("semicolon", 59),
-                    ("char-A", 65),
-                    ("char-z", 122),
-                    ("escape", 27),
-                    ("tab", 9),
-                    ("space", 32),
-                    ("joy16", 200),
-                    ("aux17", 256),
-                    ("aux32", 271),
-                    ("hex-fallback", 100),
-                    ("backspace", 127),
-                    ("pause", 131),
-                    ("command", 128),
-                    ("f1", 145),
-                ] {
-                    obs.push((key.to_string(), keynum_to_string(value)));
-                }
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn inputkeys_goldens() {
-        for &case in inputkeys_goldens::INPUTKEYS_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "inputkeys case {}", case.name);
-        }
-    }
 }

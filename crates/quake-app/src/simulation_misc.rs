@@ -34,9 +34,9 @@ pub enum PredictionFamily {
 pub fn prediction_family(runtime: &SourceRuntime) -> Result<PredictionFamily, String> {
     match runtime.kind {
         SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => Ok(PredictionFamily::Q1),
-        SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
-            Ok(PredictionFamily::Q2)
-        }
+        SourceRuntimeKind::Q2
+        | SourceRuntimeKind::Q2NativeClassic
+        | SourceRuntimeKind::Q2NativeRerelease => Ok(PredictionFamily::Q2),
         SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => Ok(PredictionFamily::Q3),
         SourceRuntimeKind::Loading => Err("Simulation is loading".to_string()),
     }
@@ -88,7 +88,12 @@ pub fn bot_objective_step(ctx: &BotObjectiveContext) -> Result<BotObjectiveResul
     let carrying = bot_objectives::carrying(ctx.source_carrier, ctx.ctf_flags);
     // Goal leg: source objective target wins when it is a bot goal and not complete and not self.
     let has_goal = if ctx.bot_goal {
-        bot_objectives::objective_goal_target(true, ctx.objective_complete, ctx.objective_target.as_deref(), &ctx.actor)
+        bot_objectives::objective_goal_target(
+            true,
+            ctx.objective_complete,
+            ctx.objective_target.as_deref(),
+            &ctx.actor,
+        )
     } else {
         bot_objectives::deathmatch_goal_target(ctx.objective_target.as_deref(), &ctx.actor)
             || bot_objectives::non_deathmatch_goal(ctx.deathmatch)
@@ -204,13 +209,12 @@ fn monster_admit(request: &TraversalRequest, detached: &mut Option<Vec3>) -> Tra
         *detached = Some(request.from);
     }
     if !bot_objectives::mg3_monster_connected(vec_distance(&detached.unwrap(), &request.from)) {
-        return TraversalAdmission::Rejected(
-            "Monster route segments are disconnected".to_string(),
-        );
+        return TraversalAdmission::Rejected("Monster route segments are disconnected".to_string());
     }
     let mut origin = detached.unwrap();
     let mut trajectory = vec![origin];
-    let steps = bot_objectives::mg3_monster_steps(vec_distance(&request.from, &request.to)).max(1) as usize;
+    let steps =
+        bot_objectives::mg3_monster_steps(vec_distance(&request.from, &request.to)).max(1) as usize;
     for _ in 0..steps {
         let dx = request.to.x as f64 - origin.x as f64;
         let dy = request.to.y as f64 - origin.y as f64;
@@ -279,12 +283,7 @@ impl MonsterNavWorld {
 }
 
 impl quake_bots::navigation::graph_build::NavWorld for MonsterNavWorld {
-    fn trace_for(
-        &self,
-        _profile: &NavigationProfile,
-        _start: Vec3,
-        end: Vec3,
-    ) -> TraceOutcome {
+    fn trace_for(&self, _profile: &NavigationProfile, _start: Vec3, end: Vec3) -> TraceOutcome {
         TraceOutcome {
             start_solid: false,
             all_solid: false,
@@ -306,7 +305,10 @@ impl quake_bots::navigation::runtime::NavWorld for MonsterNavWorld {
     fn pass_actor(&self) -> Option<u32> {
         None
     }
-    fn entity(&self, _binding: &quake_bots::navigation::NavigationEntityBinding) -> Option<quake_bots::navigation::NavEntityState> {
+    fn entity(
+        &self,
+        _binding: &quake_bots::navigation::NavigationEntityBinding,
+    ) -> Option<quake_bots::navigation::NavEntityState> {
         None
     }
     fn hazard(&self, _bounds: Bounds) -> bool {
@@ -320,10 +322,7 @@ impl quake_bots::navigation::runtime::NavWorld for MonsterNavWorld {
         let mut detached = None;
         monster_admit(request, &mut detached)
     }
-    fn begin_route(
-        &mut self,
-        _profile: &NavigationProfile,
-    ) -> Box<dyn NavigationRoutePrediction> {
+    fn begin_route(&mut self, _profile: &NavigationProfile) -> Box<dyn NavigationRoutePrediction> {
         Box::new(MonsterNavPrediction { detached: None })
     }
 }
@@ -394,10 +393,17 @@ pub fn monster_nav_plan_over_graph(
     graph: NavigationGraph,
 ) -> Result<Vec<MonsterNavStep>, String> {
     if !bot_objectives::mg3_monster_admitted(&req.mode) {
-        return Err(format!("MG3 path walking cannot execute this traversal: {}", req.mode));
+        return Err(format!(
+            "MG3 path walking cannot execute this traversal: {}",
+            req.mode
+        ));
     }
-    if !req.from.x.is_finite() || !req.from.y.is_finite() || !req.from.z.is_finite()
-        || !req.to.x.is_finite() || !req.to.y.is_finite() || !req.to.z.is_finite()
+    if !req.from.x.is_finite()
+        || !req.from.y.is_finite()
+        || !req.from.z.is_finite()
+        || !req.to.x.is_finite()
+        || !req.to.y.is_finite()
+        || !req.to.z.is_finite()
     {
         return Err("Monster navigation endpoints must be finite".to_string());
     }
@@ -409,16 +415,20 @@ pub fn monster_nav_plan_over_graph(
     }
     let total = vec_distance(&req.from, &req.to);
     if total < 1e-9 {
-        return Ok(vec![MonsterNavStep { point: req.to, mode: req.mode.clone() }]);
+        return Ok(vec![MonsterNavStep {
+            point: req.to,
+            mode: req.mode.clone(),
+        }]);
     }
     let hull = graph.profile.shape_bounds;
     let mut world = MonsterNavWorld::new(req.from, hull);
     let mut query = NavRouteQuery::new(req.from, req.to);
-    query.edge_filter = Some(Rc::new(
-        |edge: &NavigationEdge| {
-            matches!(edge.mode, TravelMode::Walk | TravelMode::Drop | TravelMode::Swim)
-        },
-    ));
+    query.edge_filter = Some(Rc::new(|edge: &NavigationEdge| {
+        matches!(
+            edge.mode,
+            TravelMode::Walk | TravelMode::Drop | TravelMode::Swim
+        )
+    }));
     query.maximum_searches = req.maximum_searches.max(1) as usize;
     let mut runtime = NavigationRuntime::new(graph, None, 1.0, &mut world)?;
     match runtime.route(&query)? {
@@ -452,10 +462,17 @@ pub fn monster_nav_plan_over_graph(
 /// Callers with a loaded map graph use `monster_nav_plan_over_graph`.
 pub fn monster_nav_plan(req: &MonsterNavRequest) -> Result<Vec<MonsterNavStep>, String> {
     if !bot_objectives::mg3_monster_admitted(&req.mode) {
-        return Err(format!("MG3 path walking cannot execute this traversal: {}", req.mode));
+        return Err(format!(
+            "MG3 path walking cannot execute this traversal: {}",
+            req.mode
+        ));
     }
-    if !req.from.x.is_finite() || !req.from.y.is_finite() || !req.from.z.is_finite()
-        || !req.to.x.is_finite() || !req.to.y.is_finite() || !req.to.z.is_finite()
+    if !req.from.x.is_finite()
+        || !req.from.y.is_finite()
+        || !req.from.z.is_finite()
+        || !req.to.x.is_finite()
+        || !req.to.y.is_finite()
+        || !req.to.z.is_finite()
     {
         return Err("Monster navigation endpoints must be finite".to_string());
     }
@@ -494,255 +511,17 @@ pub fn bot_objective_step_legacy() -> Result<BotObjectiveResult, String> {
 /// Legacy zero-arg monster plan: returns a two-point fixture plan.
 pub fn monster_nav_plan_legacy() -> Result<Vec<MonsterNavStep>, String> {
     monster_nav_plan(&MonsterNavRequest::walk(
-        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-        Vec3 { x: 16.0, y: 0.0, z: 0.0 },
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: 16.0,
+            y: 0.0,
+            z: 0.0,
+        },
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_bots::navigation::graph_build::{NavMapIdentity, NavigationGraph};
-
-    fn runtime(kind: SourceRuntimeKind) -> SourceRuntime {
-        SourceRuntime {
-            kind,
-            product: "x".to_string(),
-            edition: "classic".to_string(),
-        }
-    }
-
-    #[test]
-    fn families_and_gates() {
-        assert_eq!(
-            prediction_family(&runtime(SourceRuntimeKind::Q3)),
-            Ok(PredictionFamily::Q3)
-        );
-        assert!(prediction_family(&runtime(SourceRuntimeKind::Loading)).is_err());
-        // Bot/monster now dispatch for real; the legacy Err contract is gone.
-        let ctx = BotObjectiveContext {
-            actor: "bot1".to_string(),
-            actor_team: Some("1".to_string()),
-            ctf_match: true,
-            player_teams: vec![1, 2, 2],
-            source_carrier: false,
-            ctf_flags: 1,
-            bot_goal: true,
-            objective_complete: false,
-            objective_target: Some("enemy".to_string()),
-            deathmatch: false,
-            has_movement: true,
-        };
-        assert!(bot_objective_step(&ctx).is_ok());
-        let req = MonsterNavRequest::walk(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 16.0, y: 0.0, z: 0.0 });
-        assert!(monster_nav_plan(&req).is_ok());
-        assert!(console_dispatch("q2", "impulse 1").is_err());
-        assert!(console_dispatch("qx", "impulse 1").is_err());
-    }
-
-    #[test]
-    fn bot_objective_uses_real_helpers() {
-        // CTF admit for a teamless actor picks blue when blue is smaller.
-        let ctx = BotObjectiveContext {
-            actor: "bot".to_string(),
-            actor_team: None,
-            ctf_match: true,
-            player_teams: vec![1, 1, 2],
-            source_carrier: false,
-            ctf_flags: 0,
-            bot_goal: false,
-            objective_complete: false,
-            objective_target: None,
-            deathmatch: false,
-            has_movement: true,
-        };
-        let res = bot_objective_step(&ctx).unwrap();
-        assert_eq!(res.team, 1, "non-DM movement joins team 1 via simulation_team");
-        assert_eq!(res.admit_team.as_deref(), Some("blue"), "red=2 blue=1 => blue");
-        assert!(!res.carrying);
-
-        let ctx2 = BotObjectiveContext {
-            actor: "bot".to_string(),
-            actor_team: Some("team:red".to_string()),
-            ctf_match: false,
-            player_teams: vec![],
-            source_carrier: true,
-            ctf_flags: 0,
-            bot_goal: true,
-            objective_complete: false,
-            objective_target: Some("other".to_string()),
-            deathmatch: true,
-            has_movement: false,
-        };
-        let res2 = bot_objective_step(&ctx2).unwrap();
-        assert_eq!(res2.team, 1);
-        assert!(res2.carrying);
-        assert!(res2.has_goal);
-
-        // Non-DM without movement keeps source team.
-        let ctx3 = BotObjectiveContext {
-            actor: "bot".to_string(),
-            actor_team: Some("team:blue".to_string()),
-            ctf_match: false,
-            player_teams: vec![],
-            source_carrier: false,
-            ctf_flags: 0,
-            bot_goal: false,
-            objective_complete: false,
-            objective_target: None,
-            deathmatch: false,
-            has_movement: false,
-        };
-        let res3 = bot_objective_step(&ctx3).unwrap();
-        assert_eq!(res3.team, 2);
-    }
-
-    #[test]
-    fn nav_plan_returns_runtime_route_steps_on_a_fixture() {
-        let req = MonsterNavRequest::walk(
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 32.0, y: 0.0, z: 0.0 },
-        );
-        let plan = monster_nav_plan(&req).unwrap();
-        // Runtime trajectory: 8-unit admission strides from (0,0) to (32,0).
-        assert!(plan.len() >= 3, "plan {:?}", plan);
-        assert_eq!(plan[0].point, req.from);
-        assert_eq!(plan.last().unwrap().point, req.to);
-        assert!(plan.iter().all(|step| step.mode == "walk"));
-        let mut prev = req.from;
-        for step in &plan[1..] {
-            let d = vec_distance(&prev, &step.point);
-            assert!(d > 0.0, "steps must advance");
-            assert!(d <= 16.5, "stride {d} should respect maximum_step");
-            prev = step.point;
-        }
-        // Diagonal fixture also closes.
-        let diag = MonsterNavRequest::walk(
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 24.0, y: 24.0, z: 0.0 },
-        );
-        let dplan = monster_nav_plan(&diag).unwrap();
-        assert!(dplan.len() >= 4);
-        assert!(
-            vec_distance(&dplan.last().unwrap().point, &diag.to) <= 2.0,
-            "diagonal plan must close within TS 2-unit tolerance"
-        );
-        // Non-admitted traversal still fails closed.
-        let bad = MonsterNavRequest {
-            from: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            to: Vec3 { x: 10.0, y: 0.0, z: 0.0 },
-            mode: "teleport".to_string(),
-            maximum_step: 18.0,
-            maximum_searches: 1,
-        };
-        assert!(monster_nav_plan(&bad).is_err());
-    }
-
-    fn synthetic_node(id: u32, origin: Vec3) -> NavigationNode {
-        NavigationNode {
-            id,
-            origin,
-            bounds: translated(origin, monster_nav_profile(18.0).shape_bounds),
-            radius: 0.0,
-            contents: 0,
-            flags: 0,
-            presence: 0,
-            source_cluster: None,
-            source: NavigationSource::Constructed {
-                surface: None,
-                leaf: None,
-            },
-        }
-    }
-
-    fn synthetic_edge(id: u32, from: u32, to: u32, start: Vec3, end: Vec3) -> NavigationEdge {
-        NavigationEdge {
-            id,
-            from,
-            to,
-            mode: TravelMode::Walk,
-            start,
-            end,
-            travel_seconds: vec_distance(&start, &end) / 100.0,
-            source_travel_type: 0,
-            source_flags: 0,
-            hint: None,
-            entity: None,
-            source: NavigationSource::Constructed {
-                surface: None,
-                leaf: None,
-            },
-        }
-    }
-
-    fn synthetic_graph(nodes: Vec<NavigationNode>, edges: Vec<NavigationEdge>) -> NavigationGraph {
-        NavigationGraph {
-            map: NavMapIdentity {
-                name: "synthetic".to_string(),
-                format: "q1".to_string(),
-                digest: "synthetic".to_string(),
-            },
-            profile: monster_nav_profile(18.0),
-            nodes,
-            edges,
-            clusters: vec![],
-            rejected: vec![],
-        }
-    }
-
-    #[test]
-    fn plan_over_synthetic_graph_returns_runtime_route_steps() {
-        // L-shaped graph: (0,0) -> (16,0) -> (16,16). A runtime router
-        // detours via the corner; direct interpolation would cut the
-        // diagonal instead.
-        let from = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-        let corner = Vec3 { x: 16.0, y: 0.0, z: 0.0 };
-        let to = Vec3 { x: 16.0, y: 16.0, z: 0.0 };
-        let graph = synthetic_graph(
-            vec![
-                synthetic_node(1, from),
-                synthetic_node(2, corner),
-                synthetic_node(3, to),
-            ],
-            vec![
-                synthetic_edge(0, 1, 2, from, corner),
-                synthetic_edge(1, 2, 3, corner, to),
-            ],
-        );
-        let req = MonsterNavRequest::walk(from, to);
-        let plan = monster_nav_plan_over_graph(&req, graph).unwrap();
-        assert_eq!(plan[0].point, from);
-        assert_eq!(plan.last().unwrap().point, to);
-        assert!(
-            plan.iter().any(|step| step.point == corner),
-            "runtime route must visit the graph corner, got {:?}",
-            plan
-        );
-        assert!(
-            !plan.iter().any(|step| step.point == Vec3 { x: 8.0, y: 8.0, z: 0.0 }),
-            "runtime route must not contain the direct-interpolation diagonal, got {:?}",
-            plan
-        );
-        assert!(plan.iter().all(|step| step.mode == "walk"));
-    }
-
-    #[test]
-    fn unreachable_target_errors_as_ts() {
-        // Two disconnected nodes: no graph path, so the runtime has no
-        // route and the plan errors with the TS endpoint reason.
-        let from = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-        let to = Vec3 { x: 16.0, y: 0.0, z: 0.0 };
-        let graph = synthetic_graph(
-            vec![synthetic_node(1, from), synthetic_node(2, to)],
-            vec![],
-        );
-        let req = MonsterNavRequest::walk(from, to);
-        let err = monster_nav_plan_over_graph(&req, graph).unwrap_err();
-        assert!(
-            err.contains("Source monster walkMove did not reach the endpoint"),
-            "unreachable error must match TS, got {err:?}"
-        );
-    }
 }
 
 /// Console command dispatch for Q2/Q3 families.

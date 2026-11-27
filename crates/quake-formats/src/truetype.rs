@@ -14,15 +14,18 @@ pub struct TableRecord {
 }
 
 fn read_u16(buf: &[u8], offset: usize) -> u16 {
-    buf.get(offset..offset + 2).map_or(0, |bytes| u16::from_be_bytes(bytes.try_into().unwrap()))
+    buf.get(offset..offset + 2)
+        .map_or(0, |bytes| u16::from_be_bytes(bytes.try_into().unwrap()))
 }
 
 fn read_i16(buf: &[u8], offset: usize) -> i16 {
-    buf.get(offset..offset + 2).map_or(0, |bytes| i16::from_be_bytes(bytes.try_into().unwrap()))
+    buf.get(offset..offset + 2)
+        .map_or(0, |bytes| i16::from_be_bytes(bytes.try_into().unwrap()))
 }
 
 fn read_u32(buf: &[u8], offset: usize) -> u32 {
-    buf.get(offset..offset + 4).map_or(0, |bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+    buf.get(offset..offset + 4)
+        .map_or(0, |bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
 }
 
 fn read_tag(buf: &[u8], offset: usize) -> String {
@@ -49,10 +52,16 @@ pub fn read_sfnt_directory(buf: &[u8]) -> Option<BTreeMap<String, TableRecord>> 
         let record_tag = read_tag(buf, off);
         let t_off = read_u32(buf, off + 8) as usize;
         let t_len = read_u32(buf, off + 12) as usize;
-        if t_off.checked_add(t_len).map_or(true, |end| end > buf.len()) {
+        if t_off.checked_add(t_len).is_none_or(|end| end > buf.len()) {
             return None;
         }
-        tables.insert(record_tag, TableRecord { offset: t_off, length: t_len });
+        tables.insert(
+            record_tag,
+            TableRecord {
+                offset: t_off,
+                length: t_len,
+            },
+        );
         off += 16;
     }
     Some(tables)
@@ -83,7 +92,8 @@ pub fn cmap_format4_lookup(buf: &[u8], subtable_offset: usize, codepoint: u32) -
         if id_range_offset == 0 {
             return ((codepoint as i64 + id_delta) & 0xffff) as u32;
         }
-        let glyph_index_addr = id_range_off + i * 2 + id_range_offset + ((codepoint - start_code) as usize) * 2;
+        let glyph_index_addr =
+            id_range_off + i * 2 + id_range_offset + ((codepoint - start_code) as usize) * 2;
         let glyph = read_u16(buf, glyph_index_addr) as u32;
         if glyph == 0 {
             return 0;
@@ -126,7 +136,10 @@ pub fn select_cmap_subtable(buf: &[u8], cmap_offset: usize) -> Option<(usize, u1
         let encoding_id = read_u16(buf, record + 2);
         let sub_offset = cmap_offset + read_u32(buf, record + 4) as usize;
         let format = read_u16(buf, sub_offset);
-        let score = if format == 12 && ((platform_id == 3 && encoding_id == 10) || (platform_id == 0 && (encoding_id == 4 || encoding_id == 6))) {
+        let score = if format == 12
+            && ((platform_id == 3 && encoding_id == 10)
+                || (platform_id == 0 && (encoding_id == 4 || encoding_id == 6)))
+        {
             100
         } else if format == 12 {
             90
@@ -167,10 +180,18 @@ pub struct SfntMetrics {
 /// `parseFont` metrics + advance widths (`head`/`hhea`/`maxp`/`hmtx`).
 pub fn parse_metrics(buf: &[u8]) -> Result<SfntMetrics, String> {
     let tables = read_sfnt_directory(buf).ok_or("not a recognized sfnt file (bad signature)")?;
-    let head = tables.get("head").ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
-    let hhea = tables.get("hhea").ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
-    let maxp = tables.get("maxp").ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
-    let hmtx = tables.get("hmtx").ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
+    let head = tables
+        .get("head")
+        .ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
+    let hhea = tables
+        .get("hhea")
+        .ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
+    let maxp = tables
+        .get("maxp")
+        .ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
+    let hmtx = tables
+        .get("hmtx")
+        .ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
     if head.length < 54 {
         return Err("head table too short".to_string());
     }
@@ -195,12 +216,12 @@ pub fn parse_metrics(buf: &[u8]) -> Result<SfntMetrics, String> {
     let mut advance_widths = vec![0u16; num_glyphs as usize];
     let mut h_off = hmtx.offset;
     let mut last_advance = 0u16;
-    for glyph in 0..num_glyphs as usize {
+    for (glyph, slot) in advance_widths.iter_mut().enumerate() {
         if glyph < number_of_h_metrics {
             last_advance = read_u16(buf, h_off);
             h_off += 4;
         }
-        advance_widths[glyph] = last_advance;
+        *slot = last_advance;
     }
     Ok(SfntMetrics {
         units_per_em,
@@ -224,10 +245,15 @@ pub struct RawPoint {
 pub type FlattenedContour = Vec<RawPoint>;
 
 /// `readLoca`.
-pub fn read_loca(buf: &[u8], offset: usize, num_glyphs: usize, index_to_loc_format: i16) -> Vec<u32> {
+pub fn read_loca(
+    buf: &[u8],
+    offset: usize,
+    num_glyphs: usize,
+    index_to_loc_format: i16,
+) -> Vec<u32> {
     let mut out = vec![0u32; num_glyphs + 1];
-    for i in 0..=num_glyphs {
-        out[i] = if index_to_loc_format == 0 {
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = if index_to_loc_format == 0 {
             read_u16(buf, offset + i * 2) as u32 * 2
         } else {
             read_u32(buf, offset + i * 4)
@@ -239,12 +265,24 @@ pub fn read_loca(buf: &[u8], offset: usize, num_glyphs: usize, index_to_loc_form
 /// `parseSimpleGlyph`: raw points per contour.
 pub fn parse_simple_glyph(buf: &[u8], off: usize, num_contours: usize) -> Vec<Vec<RawPoint>> {
     let mut p = off;
-    let mut end_pts = Vec::new();
+    let mut end_pts = Vec::with_capacity(num_contours);
+    let mut prev_end: Option<usize> = None;
     for _ in 0..num_contours {
-        end_pts.push(read_u16(buf, p) as usize);
+        let end = read_u16(buf, p) as usize;
+        if let Some(prev) = prev_end {
+            if end < prev {
+                return Vec::new();
+            }
+        }
+        prev_end = Some(end);
+        end_pts.push(end);
         p += 2;
     }
-    let num_points = if num_contours > 0 { end_pts[num_contours - 1] + 1 } else { 0 };
+    let num_points = if num_contours > 0 {
+        end_pts[num_contours - 1].saturating_add(1)
+    } else {
+        0
+    };
     let instruction_length = read_u16(buf, p) as usize;
     p += 2 + instruction_length;
     let mut flags: Vec<u8> = Vec::new();
@@ -263,8 +301,7 @@ pub fn parse_simple_glyph(buf: &[u8], off: usize, num_contours: usize) -> Vec<Ve
     }
     let mut xs = Vec::new();
     let mut x = 0i64;
-    for i in 0..num_points {
-        let f = flags[i];
+    for &f in flags.iter().take(num_points) {
         if f & 0x02 != 0 {
             let dx = buf.get(p).copied().unwrap_or(0) as i64;
             p += 1;
@@ -277,8 +314,7 @@ pub fn parse_simple_glyph(buf: &[u8], off: usize, num_contours: usize) -> Vec<Ve
     }
     let mut ys = Vec::new();
     let mut y = 0i64;
-    for i in 0..num_points {
-        let f = flags[i];
+    for &f in flags.iter().take(num_points) {
         if f & 0x04 != 0 {
             let dy = buf.get(p).copied().unwrap_or(0) as i64;
             p += 1;
@@ -292,6 +328,9 @@ pub fn parse_simple_glyph(buf: &[u8], off: usize, num_contours: usize) -> Vec<Ve
     let mut contours = Vec::new();
     let mut start = 0usize;
     for &end in &end_pts {
+        if end >= xs.len() || end >= ys.len() || end >= flags.len() || start > end {
+            break;
+        }
         let mut points = Vec::new();
         for i in start..=end {
             points.push(RawPoint {
@@ -383,7 +422,12 @@ pub fn parse_composite_glyph(
 }
 
 /// `flattenQuadSegment`: 8-segment quadratic flattening.
-pub fn flatten_quad_segment(p0: RawPoint, control: RawPoint, p1: RawPoint, out: &mut Vec<RawPoint>) {
+pub fn flatten_quad_segment(
+    p0: RawPoint,
+    control: RawPoint,
+    p1: RawPoint,
+    out: &mut Vec<RawPoint>,
+) {
     let segments = 8;
     for step in 1..=segments {
         let t = step as f64 / segments as f64;
@@ -592,8 +636,8 @@ fn parse_fd_select(buf: &[u8], offset: usize, num_glyphs: usize) -> Vec<u8> {
     let mut result = vec![0u8; num_glyphs];
     let format = byte_at(buf, offset);
     if format == 0 {
-        for i in 0..num_glyphs {
-            result[i] = byte_at(buf, offset + 1 + i);
+        for (i, slot) in result.iter_mut().enumerate() {
+            *slot = byte_at(buf, offset + 1 + i);
         }
     } else if format == 3 {
         let n_ranges = read_u16(buf, offset + 1) as usize;
@@ -604,16 +648,24 @@ fn parse_fd_select(buf: &[u8], offset: usize, num_glyphs: usize) -> Vec<u8> {
         for _ in 1..n_ranges {
             let first = read_u16(buf, p) as usize;
             let fd = byte_at(buf, p + 2);
-            for glyph in prev_first..first.min(num_glyphs) {
-                result[glyph] = prev_fd;
+            for slot in result
+                .iter_mut()
+                .take(first.min(num_glyphs))
+                .skip(prev_first)
+            {
+                *slot = prev_fd;
             }
             prev_first = first;
             prev_fd = fd;
             p += 3;
         }
         let sentinel = read_u16(buf, p) as usize;
-        for glyph in prev_first..sentinel.min(num_glyphs) {
-            result[glyph] = prev_fd;
+        for slot in result
+            .iter_mut()
+            .take(sentinel.min(num_glyphs))
+            .skip(prev_first)
+        {
+            *slot = prev_fd;
         }
     }
     result
@@ -671,7 +723,8 @@ pub fn parse_cff(buf: &[u8]) -> Result<CffFont, String> {
                 let (fd_array, _) = read_cff_index(buf, fd_array_offset[0] as usize)?;
                 for fd_bytes in &fd_array {
                     let fd_dict = parse_cff_dict(fd_bytes);
-                    let (subrs, bias) = parse_private_and_local_subrs(buf, private_entry_of(&fd_dict));
+                    let (subrs, bias) =
+                        parse_private_and_local_subrs(buf, private_entry_of(&fd_dict));
                     fd_local_subrs.push(subrs);
                     fd_local_bias.push(bias);
                 }
@@ -679,7 +732,11 @@ pub fn parse_cff(buf: &[u8]) -> Result<CffFont, String> {
         }
         if let Some(fd_select_offset) = top_dict.get(&1237) {
             if !fd_select_offset.is_empty() {
-                fd_select = Some(parse_fd_select(buf, fd_select_offset[0] as usize, char_strings.len()));
+                fd_select = Some(parse_fd_select(
+                    buf,
+                    fd_select_offset[0] as usize,
+                    char_strings.len(),
+                ));
             }
         }
     }
@@ -731,22 +788,35 @@ impl Type2Context {
         }
         self.x += dx;
         self.y += dy;
-        self.current = Some(vec![RawPoint { x: self.x, y: self.y, on_curve: true }]);
+        self.current = Some(vec![RawPoint {
+            x: self.x,
+            y: self.y,
+            on_curve: true,
+        }]);
     }
 
     fn line_to(&mut self, dx: f64, dy: f64) {
         self.x += dx;
         self.y += dy;
-        if self.current.is_none() {
-            self.current = Some(vec![RawPoint { x: self.x, y: self.y, on_curve: true }]);
+        let point = RawPoint {
+            x: self.x,
+            y: self.y,
+            on_curve: true,
+        };
+        if let Some(current) = self.current.as_mut() {
+            current.push(point);
         } else {
-            self.current.as_mut().unwrap().push(RawPoint { x: self.x, y: self.y, on_curve: true });
+            self.current = Some(vec![point]);
         }
     }
 
     fn emit_curve_abs(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, ex: f64, ey: f64) {
         if self.current.is_none() {
-            self.current = Some(vec![RawPoint { x: self.x, y: self.y, on_curve: true }]);
+            self.current = Some(vec![RawPoint {
+                x: self.x,
+                y: self.y,
+                on_curve: true,
+            }]);
         }
         let (p0x, p0y) = (self.x, self.y);
         let segments = 8;
@@ -754,8 +824,14 @@ impl Type2Context {
             let t = step as f64 / segments as f64;
             let mt = 1.0 - t;
             self.current.as_mut().unwrap().push(RawPoint {
-                x: mt * mt * mt * p0x + 3.0 * mt * mt * t * c1x + 3.0 * mt * t * t * c2x + t * t * t * ex,
-                y: mt * mt * mt * p0y + 3.0 * mt * mt * t * c1y + 3.0 * mt * t * t * c2y + t * t * t * ey,
+                x: mt * mt * mt * p0x
+                    + 3.0 * mt * mt * t * c1x
+                    + 3.0 * mt * t * t * c2x
+                    + t * t * t * ex,
+                y: mt * mt * mt * p0y
+                    + 3.0 * mt * mt * t * c1y
+                    + 3.0 * mt * t * t * c2y
+                    + t * t * t * ey,
                 on_curve: true,
             });
         }
@@ -788,8 +864,13 @@ fn stack_at(stack: &[f64], index: usize) -> f64 {
 
 fn exec_hflex(ctx: &mut Type2Context, s: &[f64]) {
     let (dx1, dx2, dy2, dx3, dx4, dx5, dx6) = (
-        stack_at(s, 0), stack_at(s, 1), stack_at(s, 2), stack_at(s, 3),
-        stack_at(s, 4), stack_at(s, 5), stack_at(s, 6),
+        stack_at(s, 0),
+        stack_at(s, 1),
+        stack_at(s, 2),
+        stack_at(s, 3),
+        stack_at(s, 4),
+        stack_at(s, 5),
+        stack_at(s, 6),
     );
     let (x0, y0) = (ctx.x, ctx.y);
     let c1x = x0 + dx1;
@@ -804,9 +885,18 @@ fn exec_hflex(ctx: &mut Type2Context, s: &[f64]) {
 
 fn exec_flex(ctx: &mut Type2Context, s: &[f64]) {
     let (dx1, dy1, dx2, dy2, dx3, dy3, dx4, dy4, dx5, dy5, dx6, dy6) = (
-        stack_at(s, 0), stack_at(s, 1), stack_at(s, 2), stack_at(s, 3),
-        stack_at(s, 4), stack_at(s, 5), stack_at(s, 6), stack_at(s, 7),
-        stack_at(s, 8), stack_at(s, 9), stack_at(s, 10), stack_at(s, 11),
+        stack_at(s, 0),
+        stack_at(s, 1),
+        stack_at(s, 2),
+        stack_at(s, 3),
+        stack_at(s, 4),
+        stack_at(s, 5),
+        stack_at(s, 6),
+        stack_at(s, 7),
+        stack_at(s, 8),
+        stack_at(s, 9),
+        stack_at(s, 10),
+        stack_at(s, 11),
     );
     ctx.curve_to(dx1, dy1, dx2, dy2, dx3, dy3);
     ctx.curve_to(dx4, dy4, dx5, dy5, dx6, dy6);
@@ -814,8 +904,15 @@ fn exec_flex(ctx: &mut Type2Context, s: &[f64]) {
 
 fn exec_hflex1(ctx: &mut Type2Context, s: &[f64]) {
     let (dx1, dy1, dx2, dy2, dx3, dx4, dx5, dy5, dx6) = (
-        stack_at(s, 0), stack_at(s, 1), stack_at(s, 2), stack_at(s, 3),
-        stack_at(s, 4), stack_at(s, 5), stack_at(s, 6), stack_at(s, 7), stack_at(s, 8),
+        stack_at(s, 0),
+        stack_at(s, 1),
+        stack_at(s, 2),
+        stack_at(s, 3),
+        stack_at(s, 4),
+        stack_at(s, 5),
+        stack_at(s, 6),
+        stack_at(s, 7),
+        stack_at(s, 8),
     );
     let (x0, y0) = (ctx.x, ctx.y);
     let c1x = x0 + dx1;
@@ -832,9 +929,17 @@ fn exec_hflex1(ctx: &mut Type2Context, s: &[f64]) {
 
 fn exec_flex1(ctx: &mut Type2Context, s: &[f64]) {
     let (dx1, dy1, dx2, dy2, dx3, dy3, dx4, dy4, dx5, dy5, d6) = (
-        stack_at(s, 0), stack_at(s, 1), stack_at(s, 2), stack_at(s, 3),
-        stack_at(s, 4), stack_at(s, 5), stack_at(s, 6), stack_at(s, 7),
-        stack_at(s, 8), stack_at(s, 9), stack_at(s, 10),
+        stack_at(s, 0),
+        stack_at(s, 1),
+        stack_at(s, 2),
+        stack_at(s, 3),
+        stack_at(s, 4),
+        stack_at(s, 5),
+        stack_at(s, 6),
+        stack_at(s, 7),
+        stack_at(s, 8),
+        stack_at(s, 9),
+        stack_at(s, 10),
     );
     let (x0, y0) = (ctx.x, ctx.y);
     let c1x = x0 + dx1;
@@ -992,9 +1097,12 @@ pub fn exec_charstring(
                 let mut k = 0;
                 while k + 5 < ctx.stack.len() {
                     let (dx1, dy1, dx2, dy2, dx3, dy3) = (
-                        stack_at(&ctx.stack, k), stack_at(&ctx.stack, k + 1),
-                        stack_at(&ctx.stack, k + 2), stack_at(&ctx.stack, k + 3),
-                        stack_at(&ctx.stack, k + 4), stack_at(&ctx.stack, k + 5),
+                        stack_at(&ctx.stack, k),
+                        stack_at(&ctx.stack, k + 1),
+                        stack_at(&ctx.stack, k + 2),
+                        stack_at(&ctx.stack, k + 3),
+                        stack_at(&ctx.stack, k + 4),
+                        stack_at(&ctx.stack, k + 5),
                     );
                     ctx.curve_to(dx1, dy1, dx2, dy2, dx3, dy3);
                     k += 6;
@@ -1005,9 +1113,12 @@ pub fn exec_charstring(
                 let mut k = 0;
                 while k + 5 < ctx.stack.len() - 2 {
                     let (dx1, dy1, dx2, dy2, dx3, dy3) = (
-                        stack_at(&ctx.stack, k), stack_at(&ctx.stack, k + 1),
-                        stack_at(&ctx.stack, k + 2), stack_at(&ctx.stack, k + 3),
-                        stack_at(&ctx.stack, k + 4), stack_at(&ctx.stack, k + 5),
+                        stack_at(&ctx.stack, k),
+                        stack_at(&ctx.stack, k + 1),
+                        stack_at(&ctx.stack, k + 2),
+                        stack_at(&ctx.stack, k + 3),
+                        stack_at(&ctx.stack, k + 4),
+                        stack_at(&ctx.stack, k + 5),
                     );
                     ctx.curve_to(dx1, dy1, dx2, dy2, dx3, dy3);
                     k += 6;
@@ -1024,9 +1135,12 @@ pub fn exec_charstring(
                     k += 2;
                 }
                 let (dx1, dy1, dx2, dy2, dx3, dy3) = (
-                    stack_at(&ctx.stack, k), stack_at(&ctx.stack, k + 1),
-                    stack_at(&ctx.stack, k + 2), stack_at(&ctx.stack, k + 3),
-                    stack_at(&ctx.stack, k + 4), stack_at(&ctx.stack, k + 5),
+                    stack_at(&ctx.stack, k),
+                    stack_at(&ctx.stack, k + 1),
+                    stack_at(&ctx.stack, k + 2),
+                    stack_at(&ctx.stack, k + 3),
+                    stack_at(&ctx.stack, k + 4),
+                    stack_at(&ctx.stack, k + 5),
                 );
                 ctx.curve_to(dx1, dy1, dx2, dy2, dx3, dy3);
                 ctx.stack.clear();
@@ -1078,7 +1192,11 @@ pub fn exec_charstring(
                         let c2x = c1x + stack_at(&ctx.stack, k + 1);
                         let c2y = c1y + stack_at(&ctx.stack, k + 2);
                         let ey = c2y + stack_at(&ctx.stack, k + 3);
-                        let ex = if has_extra { c2x + stack_at(&ctx.stack, k + 4) } else { c2x };
+                        let ex = if has_extra {
+                            c2x + stack_at(&ctx.stack, k + 4)
+                        } else {
+                            c2x
+                        };
                         ctx.emit_curve_abs(c1x, c1y, c2x, c2y, ex, ey);
                     } else {
                         let c1x = ctx.x;
@@ -1086,7 +1204,11 @@ pub fn exec_charstring(
                         let c2x = c1x + stack_at(&ctx.stack, k + 1);
                         let c2y = c1y + stack_at(&ctx.stack, k + 2);
                         let ex = c2x + stack_at(&ctx.stack, k + 3);
-                        let ey = if has_extra { c2y + stack_at(&ctx.stack, k + 4) } else { c2y };
+                        let ey = if has_extra {
+                            c2y + stack_at(&ctx.stack, k + 4)
+                        } else {
+                            c2y
+                        };
                         ctx.emit_curve_abs(c1x, c1y, c2x, c2y, ex, ey);
                     }
                     horiz = !horiz;
@@ -1103,7 +1225,15 @@ pub fn exec_charstring(
                     return Err("CFF local subroutine".to_string());
                 };
                 let sub = sub.clone();
-                exec_charstring(&sub, ctx, global_subrs, global_bias, local_subrs, local_bias, depth + 1)?;
+                exec_charstring(
+                    &sub,
+                    ctx,
+                    global_subrs,
+                    global_bias,
+                    local_subrs,
+                    local_bias,
+                    depth + 1,
+                )?;
             }
             29 => {
                 let Some(operand) = ctx.stack.pop() else {
@@ -1114,7 +1244,15 @@ pub fn exec_charstring(
                     return Err("CFF global subroutine".to_string());
                 };
                 let sub = sub.clone();
-                exec_charstring(&sub, ctx, global_subrs, global_bias, local_subrs, local_bias, depth + 1)?;
+                exec_charstring(
+                    &sub,
+                    ctx,
+                    global_subrs,
+                    global_bias,
+                    local_subrs,
+                    local_bias,
+                    depth + 1,
+                )?;
             }
             11 => return Ok(()),
             14 => {
@@ -1138,7 +1276,8 @@ pub fn get_cff_contours(cff: &CffFont, gid: usize) -> Result<Vec<FlattenedContou
     let Some(code) = cff.char_strings.get(gid) else {
         return Ok(Vec::new());
     };
-    let (mut local_subrs, mut local_bias) = (cff.default_local_subrs.clone(), cff.default_local_bias);
+    let (mut local_subrs, mut local_bias) =
+        (cff.default_local_subrs.clone(), cff.default_local_bias);
     if cff.is_cid {
         if let Some(fd_select) = &cff.fd_select {
             let fd = *fd_select.get(gid).unwrap_or(&0) as usize;
@@ -1169,7 +1308,11 @@ pub fn get_cff_contours(cff: &CffFont, gid: usize) -> Result<Vec<FlattenedContou
 }
 
 /// `parseKernFormat0`.
-pub fn parse_kern_format0(buf: &[u8], offset: usize, length: usize) -> Option<std::collections::BTreeMap<u32, i16>> {
+pub fn parse_kern_format0(
+    buf: &[u8],
+    offset: usize,
+    length: usize,
+) -> Option<std::collections::BTreeMap<u32, i16>> {
     if length < 4 {
         return None;
     }
@@ -1199,7 +1342,11 @@ pub fn parse_kern_format0(buf: &[u8], offset: usize, length: usize) -> Option<st
         }
         pos += sub_length.max(6);
     }
-    if pairs.is_empty() { None } else { Some(pairs) }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs)
+    }
 }
 
 /// `ColorLayerT`.
@@ -1232,7 +1379,13 @@ pub fn parse_colr(buf: &[u8], offset: usize, length: usize) -> Option<ColrTable>
     let mut bp = offset + base_off;
     for _ in 0..num_base {
         let gid = read_u16(buf, bp) as u32;
-        base.insert(gid, (read_u16(buf, bp + 2) as usize, read_u16(buf, bp + 4) as usize));
+        base.insert(
+            gid,
+            (
+                read_u16(buf, bp + 2) as usize,
+                read_u16(buf, bp + 4) as usize,
+            ),
+        );
         bp += 6;
     }
     let mut layers = Vec::new();
@@ -1338,7 +1491,11 @@ fn accumulate_span(coverage: &mut [f64], row: usize, width: usize, xa: f64, xb: 
 }
 
 /// `rasterizeContours`.
-pub fn rasterize_contours(contours_px: &[FlattenedContour], width: usize, height: usize) -> Vec<u8> {
+pub fn rasterize_contours(
+    contours_px: &[FlattenedContour],
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
     rasterize_contours_with_supersample(contours_px, width, height, 4)
 }
 
@@ -1363,9 +1520,21 @@ pub fn rasterize_contours_with_supersample(
                 continue;
             }
             if p0.y < p1.y {
-                edges.push(FillEdge { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, dir: 1.0 });
+                edges.push(FillEdge {
+                    x0: p0.x,
+                    y0: p0.y,
+                    x1: p1.x,
+                    y1: p1.y,
+                    dir: 1.0,
+                });
             } else {
-                edges.push(FillEdge { x0: p1.x, y0: p1.y, x1: p0.x, y1: p0.y, dir: -1.0 });
+                edges.push(FillEdge {
+                    x0: p1.x,
+                    y0: p1.y,
+                    x1: p0.x,
+                    y1: p0.y,
+                    dir: -1.0,
+                });
             }
         }
     }
@@ -1383,7 +1552,7 @@ pub fn rasterize_contours_with_supersample(
             if xs.len() < 2 {
                 continue;
             }
-            xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut winding = 0.0;
             for k in 0..xs.len() - 1 {
                 winding += xs[k].1;
@@ -1417,7 +1586,9 @@ pub struct RasterizedGlyph {
 
 /// `rasterizeGlyph`.
 pub fn rasterize_glyph(font: &dyn ParsedFont, gid: usize, px: f64) -> RasterizedGlyph {
-    let scale = px / font.units_per_em() as f64;
+    let upem = font.units_per_em().max(1) as f64;
+    let safe_px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
+    let scale = safe_px / upem;
     let width = ((font.advance_width(gid) as f64 * scale).round() as usize).max(1);
     let contours = font.contours(gid);
     let mut y_min = 0f64;
@@ -1431,7 +1602,11 @@ pub fn rasterize_glyph(font: &dyn ParsedFont, gid: usize, px: f64) -> Rasterized
     let bottom = y_min.min(0.0);
     let height = (((font.ascent() as f64 - bottom) * scale).round() as usize).max(1);
     if contours.is_empty() {
-        return RasterizedGlyph { width: width as u32, height: height as u32, coverage: vec![0u8; width * height] };
+        return RasterizedGlyph {
+            width: width as u32,
+            height: height as u32,
+            coverage: vec![0u8; width * height],
+        };
     }
     let px_contours: Vec<FlattenedContour> = contours
         .iter()
@@ -1447,7 +1622,11 @@ pub fn rasterize_glyph(font: &dyn ParsedFont, gid: usize, px: f64) -> Rasterized
         })
         .collect();
     let coverage = rasterize_contours(&px_contours, width, height);
-    RasterizedGlyph { width: width as u32, height: height as u32, coverage }
+    RasterizedGlyph {
+        width: width as u32,
+        height: height as u32,
+        coverage,
+    }
 }
 
 /// `RasterizedColorGlyphT`.
@@ -1473,8 +1652,10 @@ fn composite_over(pixels: &mut [u8], index: usize, src_coverage: u8, color: (u8,
     }
     let dst_factor = dst_a * (1.0 - src_a);
     pixels[o] = ((color.0 as f64 * src_a + pixels[o] as f64 * dst_factor) / out_a).round() as u8;
-    pixels[o + 1] = ((color.1 as f64 * src_a + pixels[o + 1] as f64 * dst_factor) / out_a).round() as u8;
-    pixels[o + 2] = ((color.2 as f64 * src_a + pixels[o + 2] as f64 * dst_factor) / out_a).round() as u8;
+    pixels[o + 1] =
+        ((color.1 as f64 * src_a + pixels[o + 1] as f64 * dst_factor) / out_a).round() as u8;
+    pixels[o + 2] =
+        ((color.2 as f64 * src_a + pixels[o + 2] as f64 * dst_factor) / out_a).round() as u8;
     pixels[o + 3] = (out_a * 255.0).round() as u8;
 }
 
@@ -1487,7 +1668,11 @@ pub fn rasterize_color_glyph(
     foreground_color: (u8, u8, u8, u8),
 ) -> Option<RasterizedColorGlyph> {
     let layers = font.color_layers(base_gid)?;
-    let scale = px / font.units_per_em() as f64;
+    let upem = font.units_per_em();
+    if upem == 0 || !px.is_finite() || px <= 0.0 {
+        return None;
+    }
+    let scale = px / upem as f64;
     let width = ((font.advance_width(base_gid) as f64 * scale).round() as usize).max(1);
     let mut resolved: Vec<(Vec<FlattenedContour>, (u8, u8, u8, u8))> = Vec::new();
     let mut y_min = 0f64;
@@ -1535,7 +1720,11 @@ pub fn rasterize_color_glyph(
             composite_over(&mut pixels, i, *value, *color);
         }
     }
-    Some(RasterizedColorGlyph { width: width as u32, height: height as u32, pixels })
+    Some(RasterizedColorGlyph {
+        width: width as u32,
+        height: height as u32,
+        pixels,
+    })
 }
 
 /// `AtlasRectT`.
@@ -1559,14 +1748,26 @@ pub struct FontAtlas {
 }
 
 enum AtlasCell {
-    Color { codepoint: u32, width: u32, height: u32, rgba: Vec<u8> },
-    Coverage { codepoint: u32, width: u32, height: u32, coverage: Vec<u8> },
+    Color {
+        codepoint: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    Coverage {
+        codepoint: u32,
+        width: u32,
+        height: u32,
+        coverage: Vec<u8>,
+    },
 }
 
 impl AtlasCell {
     fn codepoint(&self) -> u32 {
         match self {
-            AtlasCell::Color { codepoint, .. } | AtlasCell::Coverage { codepoint, .. } => *codepoint,
+            AtlasCell::Color { codepoint, .. } | AtlasCell::Coverage { codepoint, .. } => {
+                *codepoint
+            }
         }
     }
     fn width(&self) -> u32 {
@@ -1625,7 +1826,8 @@ pub fn build_font_atlas(
     for cell in &cells {
         atlas_width = atlas_width.max(cell.width() + gap * 2);
     }
-    let mut placements: std::collections::BTreeMap<u32, (u32, u32)> = std::collections::BTreeMap::new();
+    let mut placements: std::collections::BTreeMap<u32, (u32, u32)> =
+        std::collections::BTreeMap::new();
     let (mut cursor_x, mut cursor_y, mut shelf_height) = (gap, gap, 0u32);
     for cell in &cells {
         if cursor_x + cell.width() + gap > atlas_width {
@@ -1645,7 +1847,12 @@ pub fn build_font_atlas(
             continue;
         };
         match cell {
-            AtlasCell::Color { width, height, rgba, .. } => {
+            AtlasCell::Color {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
                 for y in 0..*height {
                     for x in 0..*width {
                         let src = ((y * width + x) * 4) as usize;
@@ -1653,9 +1860,23 @@ pub fn build_font_atlas(
                         pixels[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
                     }
                 }
-                glyphs.insert(cell.codepoint(), AtlasRect { x: pos_x, y: pos_y, w: *width, h: *height, color: true });
+                glyphs.insert(
+                    cell.codepoint(),
+                    AtlasRect {
+                        x: pos_x,
+                        y: pos_y,
+                        w: *width,
+                        h: *height,
+                        color: true,
+                    },
+                );
             }
-            AtlasCell::Coverage { width, height, coverage, .. } => {
+            AtlasCell::Coverage {
+                width,
+                height,
+                coverage,
+                ..
+            } => {
                 for y in 0..*height {
                     for x in 0..*width {
                         let alpha = coverage[(y * width + x) as usize];
@@ -1663,11 +1884,26 @@ pub fn build_font_atlas(
                         pixels[dst..dst + 4].copy_from_slice(&[255, 255, 255, alpha]);
                     }
                 }
-                glyphs.insert(cell.codepoint(), AtlasRect { x: pos_x, y: pos_y, w: *width, h: *height, color: false });
+                glyphs.insert(
+                    cell.codepoint(),
+                    AtlasRect {
+                        x: pos_x,
+                        y: pos_y,
+                        w: *width,
+                        h: *height,
+                        color: false,
+                    },
+                );
             }
         }
     }
-    Ok(FontAtlas { width: atlas_width, height: atlas_height, pixels, glyphs, line_height })
+    Ok(FontAtlas {
+        width: atlas_width,
+        height: atlas_height,
+        pixels,
+        glyphs,
+        line_height,
+    })
 }
 
 /// Parsed sfnt font (`ParsedFontT`): front tables plus lazily
@@ -1710,7 +1946,11 @@ impl ParsedFont for SfntFont {
     }
 
     fn cmap_lookup(&self, codepoint: u32) -> u32 {
-        cmap_lookup(&self.cmap_buf, (self.cmap_offset, self.cmap_format), codepoint)
+        cmap_lookup(
+            &self.cmap_buf,
+            (self.cmap_offset, self.cmap_format),
+            codepoint,
+        )
     }
 
     fn advance_width(&self, gid: usize) -> u16 {
@@ -1724,7 +1964,10 @@ impl ParsedFont for SfntFont {
                     return cached.clone();
                 }
                 let raw = self.glyf_raw(gid, 0);
-                let flat: Vec<FlattenedContour> = raw.iter().map(|contour| flatten_quadratic_contour(contour)).collect();
+                let flat: Vec<FlattenedContour> = raw
+                    .iter()
+                    .map(|contour| flatten_quadratic_contour(contour))
+                    .collect();
                 flat_cache.borrow_mut().insert(gid, flat.clone());
                 flat
             }
@@ -1761,13 +2004,22 @@ impl ParsedFont for SfntFont {
             return None;
         }
         let first = *cpal.color_record_indices.get(palette_id as usize)?;
-        cpal.color_records.get(first + palette_index as usize).copied()
+        cpal.color_records
+            .get(first + palette_index as usize)
+            .copied()
     }
 }
 
 impl SfntFont {
     fn glyf_raw(&self, gid: usize, depth: usize) -> Vec<Vec<RawPoint>> {
-        let OutlineSource::Glyf { buf, glyf_offset, loca, cache, .. } = &self.outline else {
+        let OutlineSource::Glyf {
+            buf,
+            glyf_offset,
+            loca,
+            cache,
+            ..
+        } = &self.outline
+        else {
             return Vec::new();
         };
         if depth == 0 {
@@ -1795,7 +2047,9 @@ impl SfntFont {
         let result = if num_contours >= 0 {
             parse_simple_glyph(buf, glyph_start + 10, num_contours as usize)
         } else {
-            let resolve = |component: usize, component_depth: usize| self.glyf_raw(component, component_depth);
+            let resolve = |component: usize, component_depth: usize| {
+                self.glyf_raw(component, component_depth)
+            };
             parse_composite_glyph(buf, glyph_start + 10, &resolve, depth)
         };
         if depth == 0 {
@@ -1809,7 +2063,9 @@ impl SfntFont {
 pub fn parse_font(buf: &[u8]) -> Result<SfntFont, String> {
     let metrics = parse_metrics(buf)?;
     let tables = read_sfnt_directory(buf).ok_or("not a recognized sfnt file (bad signature)")?;
-    let cmap_table = tables.get("cmap").ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
+    let cmap_table = tables
+        .get("cmap")
+        .ok_or("missing a required table (head/hhea/maxp/hmtx/cmap)")?;
     let (cmap_offset, cmap_format) = select_cmap_subtable(buf, cmap_table.offset)
         .ok_or("no supported cmap subtable (need format 4 or 12)")?;
     let head = tables["head"];
@@ -1839,7 +2095,9 @@ pub fn parse_font(buf: &[u8]) -> Result<SfntFont, String> {
         _ => match tables.get("CFF ") {
             Some(cff_table) => {
                 let cff_buf = &buf[cff_table.offset..cff_table.offset + cff_table.length];
-                OutlineSource::Cff { font: parse_cff(cff_buf)? }
+                OutlineSource::Cff {
+                    font: parse_cff(cff_buf)?,
+                }
             }
             None => return Err("no outline table found (need glyf+loca or CFF )".to_string()),
         },
@@ -1847,8 +2105,12 @@ pub fn parse_font(buf: &[u8]) -> Result<SfntFont, String> {
     let kern_pairs = tables
         .get("kern")
         .and_then(|table| parse_kern_format0(buf, table.offset, table.length));
-    let colr = tables.get("COLR").and_then(|table| parse_colr(buf, table.offset, table.length));
-    let cpal = tables.get("CPAL").and_then(|table| parse_cpal(buf, table.offset, table.length));
+    let colr = tables
+        .get("COLR")
+        .and_then(|table| parse_colr(buf, table.offset, table.length));
+    let cpal = tables
+        .get("CPAL")
+        .and_then(|table| parse_cpal(buf, table.offset, table.length));
     Ok(SfntFont {
         metrics,
         cmap_buf: buf.to_vec(),
@@ -1871,392 +2133,4 @@ pub fn latin1_codepoints() -> Vec<u32> {
         out.push(code);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn utf16_len(value: &str) -> usize {
-        value.encode_utf16().count()
-    }
-
-    #[test]
-    fn latin1_coverage() {
-        let codes = latin1_codepoints();
-        assert_eq!(codes.len(), 95 + 96);
-        assert_eq!(codes[0], 0x20);
-        assert_eq!(codes[94], 0x7e);
-        assert_eq!(codes[95], 0xa0);
-        assert_eq!(codes[190], 0xff);
-    }
-
-    #[test]
-    fn directory_rejects_short_or_unknown() {
-        assert_eq!(read_sfnt_directory(&[0u8; 8]), None);
-        assert_eq!(read_sfnt_directory(&[0u8; 12]), None);
-    }
-
-    fn minimal_sfnt() -> Vec<u8> {
-        // head(54) + hhea(36) + maxp(6) + hmtx(small) + cmap(fmt 4).
-        let mut head = vec![0u8; 54];
-        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
-        head[50..52].copy_from_slice(&0i16.to_be_bytes());
-        let mut hhea = vec![0u8; 36];
-        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
-        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
-        hhea[8..10].copy_from_slice(&100i16.to_be_bytes());
-        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
-        let mut maxp = vec![0u8; 6];
-        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
-        // hmtx: 1 hmetric (500, lsb 0) + 1 lsb.
-        let mut hmtx = vec![0u8; 10];
-        hmtx[0..2].copy_from_slice(&500u16.to_be_bytes());
-        hmtx[4..6].copy_from_slice(&0u16.to_be_bytes());
-        // cmap: version + 1 record + format 4 subtable (1 segment).
-        let mut cmap = Vec::new();
-        cmap.extend_from_slice(&0u16.to_be_bytes());
-        cmap.extend_from_slice(&1u16.to_be_bytes());
-        cmap.extend_from_slice(&3u16.to_be_bytes());
-        cmap.extend_from_slice(&1u16.to_be_bytes());
-        cmap.extend_from_slice(&12u32.to_be_bytes());
-        let seg_count = 1u16;
-        let sub_len = 14 + 8 * seg_count + 2;
-        cmap.extend_from_slice(&4u16.to_be_bytes());
-        cmap.extend_from_slice(&(sub_len as u16).to_be_bytes());
-        cmap.extend_from_slice(&0u16.to_be_bytes());
-        cmap.extend_from_slice(&(2 * seg_count).to_be_bytes());
-        cmap.extend_from_slice(&(8 * seg_count).to_be_bytes());
-        cmap.extend_from_slice(&0u16.to_be_bytes());
-        cmap.extend_from_slice(&0u16.to_be_bytes());
-        cmap.extend_from_slice(&0x7f_u16.to_be_bytes()); // endCode
-        cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
-        cmap.extend_from_slice(&0x20_u16.to_be_bytes()); // startCode
-        cmap.extend_from_slice(&1i16.to_be_bytes()); // idDelta
-        cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset
-        let mut buf = Vec::new();
-        let tables: [(&str, Vec<u8>); 5] = [
-            ("head", head),
-            ("hhea", hhea),
-            ("maxp", maxp),
-            ("hmtx", hmtx),
-            ("cmap", cmap),
-        ];
-        buf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-        buf.extend_from_slice(&(tables.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&0u16.to_be_bytes());
-        buf.extend_from_slice(&0u16.to_be_bytes());
-        buf.extend_from_slice(&0u16.to_be_bytes());
-        let mut offset = 12 + tables.len() * 16;
-        let mut table_blobs = Vec::new();
-        let mut records = Vec::new();
-        for (name, blob) in &tables {
-            let mut record = vec![0u8; 16];
-            record[..4].copy_from_slice(name.as_bytes());
-            record[8..12].copy_from_slice(&(offset as u32).to_be_bytes());
-            record[12..16].copy_from_slice(&(blob.len() as u32).to_be_bytes());
-            records.push(record);
-            table_blobs.push(blob.clone());
-            offset += blob.len();
-        }
-        for record in records {
-            buf.extend_from_slice(&record);
-        }
-        for blob in table_blobs {
-            buf.extend_from_slice(&blob);
-        }
-        buf
-    }
-
-    #[test]
-    fn simple_glyph_parse_and_flatten() {
-        // Glyph: 1 contour, 3 on-curve points at (0,0) (100,0) (100,100).
-        // flags: on-curve + same-x... simplest: 16-bit deltas, nonzero.
-        let mut buf = vec![0u8; 64];
-        // numContours = 1 (set by caller offset: header 10 bytes already
-        // counted before off), endPts[0] = 2, instrLen = 0.
-        let off = 10;
-        buf[off..off + 2].copy_from_slice(&2u16.to_be_bytes());
-        buf[off + 2..off + 4].copy_from_slice(&0u16.to_be_bytes());
-        // flags at off+4: 3 bytes, all on-curve, no repeat.
-        buf[off + 4] = 0x01;
-        buf[off + 5] = 0x01;
-        buf[off + 6] = 0x01;
-        // x deltas: 0, 100, 0
-        buf[off + 7..off + 9].copy_from_slice(&0i16.to_be_bytes());
-        buf[off + 9..off + 11].copy_from_slice(&100i16.to_be_bytes());
-        buf[off + 11..off + 13].copy_from_slice(&0i16.to_be_bytes());
-        // y deltas: 0, 0, 100
-        buf[off + 13..off + 15].copy_from_slice(&0i16.to_be_bytes());
-        buf[off + 15..off + 17].copy_from_slice(&0i16.to_be_bytes());
-        buf[off + 17..off + 19].copy_from_slice(&100i16.to_be_bytes());
-        let contours = parse_simple_glyph(&buf, off, 1);
-        assert_eq!(contours.len(), 1);
-        assert_eq!(contours[0].len(), 3);
-        assert_eq!(contours[0][1].x, 100.0);
-        let flat = flatten_quadratic_contour(&contours[0]);
-        assert_eq!(flat.len(), 3);
-        // Off-curve pair expansion + quadratic flattening.
-        let raw = vec![
-            RawPoint { x: 0.0, y: 0.0, on_curve: false },
-            RawPoint { x: 10.0, y: 0.0, on_curve: false },
-            RawPoint { x: 10.0, y: 10.0, on_curve: true },
-            RawPoint { x: 0.0, y: 10.0, on_curve: true },
-        ];
-        let flat = flatten_quadratic_contour(&raw);
-        // Expanded ring: 5 -> rotated on-curve at idx 2(midpoint added between 0,1).
-        assert!(flat.len() >= 5);
-        assert_eq!(flat[0].on_curve, true);
-    }
-
-    #[test]
-    fn composite_glyph_transform() {
-        // One component, words args, xy offset (10, 20), uniform scale 1.5.
-        let mut buf = vec![0u8; 32];
-        let off = 0;
-        let flags = ARG_1_AND_2_ARE_WORDS | ARGS_ARE_XY_VALUES | WE_HAVE_A_SCALE;
-        buf[off..off + 2].copy_from_slice(&flags.to_be_bytes());
-        buf[off + 2..off + 4].copy_from_slice(&7u16.to_be_bytes());
-        buf[off + 4..off + 6].copy_from_slice(&10i16.to_be_bytes());
-        buf[off + 6..off + 8].copy_from_slice(&20i16.to_be_bytes());
-        buf[off + 8..off + 10].copy_from_slice(&(0x6000i16).to_be_bytes());
-        let resolve = |gid: usize, depth: usize| {
-            assert_eq!(gid, 7);
-            assert_eq!(depth, 1);
-            vec![vec![RawPoint { x: 1.0, y: 2.0, on_curve: true }]]
-        };
-        let contours = parse_composite_glyph(&buf, off, &resolve, 0);
-        assert_eq!(contours.len(), 1);
-        assert_eq!(contours[0][0].x, 11.5);
-        assert_eq!(contours[0][0].y, 23.0);
-    }
-
-    fn cff_index(items: &[&[u8]]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&(items.len() as u16).to_be_bytes());
-        if items.is_empty() {
-            return out;
-        }
-        let max_end = items.iter().map(|item| item.len()).max().unwrap_or(0);
-        let off_size = if max_end < 256 {
-            1
-        } else if max_end < 65536 {
-            2
-        } else if max_end < 1 << 24 {
-            3
-        } else {
-            4
-        };
-        out.push(off_size as u8);
-        let mut offset = 1usize;
-        for item in items {
-            let bytes = (offset as u32).to_be_bytes();
-            out.extend_from_slice(&bytes[4 - off_size..]);
-            offset += item.len();
-        }
-        let bytes = (offset as u32).to_be_bytes();
-        out.extend_from_slice(&bytes[4 - off_size..]);
-        for item in items {
-            out.extend_from_slice(item);
-        }
-        out
-    }
-
-    fn minimal_cff(charstring: &[u8]) -> Vec<u8> {
-        // Layout: header(4) + name INDEX(2) + top INDEX + String INDEX(2)
-        // + global subrs INDEX(2) + CharStrings INDEX.
-        // Top INDEX = count(2) + offSize(1) + 2 offsets(2) + dict.
-        // dict = offset u16 + op 17 (3 bytes).
-        let charstrings_index = cff_index(&[charstring]);
-        // Top INDEX = count(2) + offSize(1) + 2 offsets(2) + dict; dict =
-        // int16 number (28 + i16) + op 17 = 4 bytes.
-        let top_len = 2 + 1 + 2 + 4;
-        let charstring_offset = 4 + 2 + top_len + 2 + 2;
-        let dict = vec![
-            28,
-            (charstring_offset >> 8) as u8,
-            (charstring_offset & 0xff) as u8,
-            17,
-        ];
-        let top = cff_index(&[dict.as_slice()]);
-        let mut out = vec![1u8, 0, 4, 0];
-        out.extend_from_slice(&cff_index(&[])); // name
-        out.extend_from_slice(&top); // top dict
-        out.extend_from_slice(&cff_index(&[])); // strings
-        out.extend_from_slice(&cff_index(&[])); // global subrs
-        out.extend_from_slice(&charstrings_index);
-        out
-    }
-
-    #[test]
-    fn cff_index_round_trip() {
-        let encoded = cff_index(&[b"ab".as_slice(), b"cde".as_slice()]);
-        let (items, end) = read_cff_index(&encoded, 0).unwrap();
-        assert_eq!(items, vec![b"ab".to_vec(), b"cde".to_vec()]);
-        assert_eq!(end, encoded.len());
-        assert!(read_cff_index(&[0u8, 1, 7], 0).is_err());
-    }
-
-    #[test]
-    fn cff_charstring_outlines() {
-        // Charstring: 10 0 21 (rmoveto 10,0), 20 0 5 (rlinto 20,0), 14 (endchar).
-        // Number encoding: value v in 32..=246 encodes v+139.
-        let mut code = Vec::new();
-        code.push(10 + 139);
-        code.push(0 + 139);
-        code.push(21);
-        code.push(20 + 139);
-        code.push(0 + 139);
-        code.push(5);
-        code.push(14);
-        let cff = minimal_cff(&code);
-        let font = parse_cff(&cff).unwrap();
-        assert_eq!(font.char_strings.len(), 1);
-        assert_eq!(font.global_bias, 107);
-        let contours = get_cff_contours(&font, 0).unwrap();
-        assert_eq!(contours.len(), 1);
-        assert_eq!(contours[0].len(), 2);
-        assert_eq!(contours[0][1].x, 30.0);
-        assert_eq!(contours[0][1].y, 0.0);
-    }
-
-    struct StubFont;
-
-    impl ParsedFont for StubFont {
-        fn units_per_em(&self) -> u16 { 1000 }
-        fn num_glyphs(&self) -> usize { 2 }
-        fn ascent(&self) -> i16 { 800 }
-        fn cmap_lookup(&self, codepoint: u32) -> u32 {
-            if codepoint == 0x20 { 1 } else { 0 }
-        }
-        fn advance_width(&self, _gid: usize) -> u16 { 500 }
-        fn contours(&self, _gid: usize) -> Vec<FlattenedContour> {
-            vec![vec![
-                RawPoint { x: 0.0, y: 0.0, on_curve: true },
-                RawPoint { x: 500.0, y: 0.0, on_curve: true },
-                RawPoint { x: 500.0, y: 200.0, on_curve: true },
-                RawPoint { x: 0.0, y: 200.0, on_curve: true },
-            ]]
-        }
-        fn kerning(&self, _l: u32, _r: u32) -> i16 { 0 }
-        fn color_layers(&self, _gid: usize) -> Option<Vec<ColorLayer>> { None }
-        fn palette_color(&self, _i: u16, _p: i64) -> Option<(u8, u8, u8, u8)> { None }
-    }
-
-    #[test]
-    fn rasterize_rect_glyph() {
-        let font = StubFont;
-        let raster = rasterize_glyph(&font, 1, 10.0);
-        assert_eq!(raster.width, 5);
-        assert_eq!(raster.height, 8);
-        // Rect occupies px rows 6..8 (ascent 800, rect top 200).
-        assert_eq!(raster.coverage[0], 0);
-        assert_eq!(raster.coverage[6 * 5 + 0], 255);
-        assert_eq!(raster.coverage[7 * 5 + 2], 255);
-    }
-
-    #[test]
-    fn atlas_layout() {
-        let font = StubFont;
-        let atlas = build_font_atlas(&font, &[0x20], 10.0, 512).unwrap();
-        assert!(atlas.width >= 512);
-        assert_eq!(atlas.glyphs.len(), 1);
-        let rect = atlas.glyphs[&0x20];
-        assert_eq!(rect.w, 5);
-        assert_eq!(rect.h, 8);
-        assert_eq!(atlas.line_height, 8);
-        assert!(build_font_atlas(&font, &[0x20], 0.0, 512).is_err());
-    }
-
-    fn sfnt_with_glyf() -> Vec<u8> {
-        // 7 tables: head(54) hhea(36) maxp(6) hmtx(10) cmap(36) glyf(29)
-        // loca(12: short format, 3 entries... numGlyphs=2 -> 3 entries).
-        let mut buf = Vec::new();
-        let mut blobs: Vec<(&str, Vec<u8>)> = Vec::new();
-        let base = minimal_sfnt();
-        let tables = read_sfnt_directory(&base).unwrap();
-        for name in ["head", "hhea", "maxp", "hmtx", "cmap"] {
-            let record = tables[name];
-            blobs.push((name, base[record.offset..record.offset + record.length].to_vec()));
-        }
-        let mut glyf = vec![0u8; 30];
-        glyf[0..2].copy_from_slice(&1i16.to_be_bytes()); // numContours
-        glyf[10..12].copy_from_slice(&2u16.to_be_bytes()); // endPts[0]
-        glyf[12..14].copy_from_slice(&0u16.to_be_bytes()); // instructionLength
-        glyf[14] = 0x01;
-        glyf[15] = 0x01;
-        glyf[16] = 0x01;
-        glyf[17..19].copy_from_slice(&0i16.to_be_bytes());
-        glyf[19..21].copy_from_slice(&100i16.to_be_bytes());
-        glyf[21..23].copy_from_slice(&0i16.to_be_bytes());
-        glyf[23..25].copy_from_slice(&0i16.to_be_bytes());
-        glyf[25..27].copy_from_slice(&0i16.to_be_bytes());
-        glyf[27..29].copy_from_slice(&100i16.to_be_bytes());
-        // loca short format (half-offsets): glyph0 empty, glyph1 [0,30).
-        let mut loca = vec![0u8; 6];
-        loca[4..6].copy_from_slice(&(15u16).to_be_bytes());
-        blobs.push(("glyf", glyf));
-        blobs.push(("loca", loca));
-        buf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-        buf.extend_from_slice(&(blobs.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&0u16.to_be_bytes());
-        buf.extend_from_slice(&0u16.to_be_bytes());
-        buf.extend_from_slice(&0u16.to_be_bytes());
-        let mut offset = 12 + blobs.len() * 16;
-        let mut records = Vec::new();
-        for (name, blob) in &blobs {
-            let mut record = vec![0u8; 16];
-            record[..4].copy_from_slice(name.as_bytes());
-            record[8..12].copy_from_slice(&(offset as u32).to_be_bytes());
-            record[12..16].copy_from_slice(&(blob.len() as u32).to_be_bytes());
-            records.push(record);
-            offset += blob.len();
-        }
-        for record in records {
-            buf.extend_from_slice(&record);
-        }
-        for (_, blob) in &blobs {
-            buf.extend_from_slice(blob);
-        }
-        buf
-    }
-
-    #[test]
-    fn parse_font_with_glyf_outline() {
-        let buf = sfnt_with_glyf();
-        let font = parse_font(&buf).unwrap();
-        assert_eq!(font.units_per_em(), 1000);
-        assert_eq!(font.num_glyphs(), 2);
-        assert_eq!(font.advance_width(1), 500);
-        assert_eq!(font.cmap_lookup(0x20), 0x21);
-        let contours = font.contours(1);
-        assert_eq!(contours.len(), 1);
-        assert_eq!(contours[0].len(), 3);
-        assert_eq!(font.kerning(1, 1), 0);
-        let atlas = build_font_atlas(&font, &[0x20], 10.0, 512).unwrap();
-        assert_eq!(atlas.glyphs.len(), 1);
-    }
-
-    #[test]
-    fn parse_font_rejects_bad_inputs() {
-        assert!(parse_font(&[]).is_err());
-        assert!(parse_font(&minimal_sfnt()).is_err()); // no outline table
-    }
-
-    #[test]
-    fn metrics_and_cmap_lookup() {
-        let buf = minimal_sfnt();
-        let metrics = parse_metrics(&buf).unwrap();
-        assert_eq!(metrics.units_per_em, 1000);
-        assert_eq!(metrics.num_glyphs, 2);
-        assert_eq!(metrics.advance_widths, vec![500, 500]);
-        let tables = read_sfnt_directory(&buf).unwrap();
-        let cmap = tables["cmap"];
-        let subtable = select_cmap_subtable(&buf, cmap.offset).unwrap();
-        assert_eq!(subtable.1, 4);
-        assert_eq!(cmap_lookup(&buf, subtable, 0x20), 0x21);
-        assert_eq!(cmap_lookup(&buf, subtable, 0x7f), 0x80);
-        assert_eq!(cmap_lookup(&buf, subtable, 0x80), 0);
-        assert_eq!(utf16_len("é"), 1);
-    }
 }

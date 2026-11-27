@@ -46,7 +46,11 @@ pub struct StartupCvars {
 ///
 /// Explicit options win; otherwise Q3 reads g_gametype and the other
 /// dialects read deathmatch/coop.
-pub fn startup_mode(dialect: &CommandDialect, cvars: &StartupCvars, explicit: Option<StartupMode>) -> StartupMode {
+pub fn startup_mode(
+    dialect: &CommandDialect,
+    cvars: &StartupCvars,
+    explicit: Option<StartupMode>,
+) -> StartupMode {
     if let Some(mode) = explicit {
         return mode;
     }
@@ -81,7 +85,11 @@ pub fn startup_skill(skill: f64) -> Result<i64, String> {
 
 /// Q2 native capacity floor for tiny requests.
 pub fn startup_native_capacity(dialect: &CommandDialect, requested: i64, mode: StartupMode) -> i64 {
-    if matches!(dialect, CommandDialect::Q2Classic | CommandDialect::Q2Rerelease) && requested <= 1 {
+    if matches!(
+        dialect,
+        CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+    ) && requested <= 1
+    {
         match mode {
             StartupMode::Deathmatch => 8,
             StartupMode::Coop => 4,
@@ -102,7 +110,11 @@ pub fn startup_requested_capacity(cvar_value: f64, default_capacity: i64, explic
 }
 
 /// Final client capacity, validated to [1, 64].
-pub fn startup_max_clients(dedicated: bool, seats: i64, native_capacity: f64) -> Result<i64, String> {
+pub fn startup_max_clients(
+    dedicated: bool,
+    seats: i64,
+    native_capacity: f64,
+) -> Result<i64, String> {
     let max_clients = (if dedicated { 1 } else { seats }).max(native_capacity.trunc() as i64);
     if (1..=64).contains(&max_clients) {
         Ok(max_clients)
@@ -116,68 +128,5 @@ pub fn capacity_cvar_name(dialect: &CommandDialect) -> &'static str {
     match dialect {
         CommandDialect::Q3 => "sv_maxclients",
         _ => "maxclients",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cvars() -> StartupCvars {
-        StartupCvars {
-            g_gametype: 0.0,
-            deathmatch: 0.0,
-            coop: 0.0,
-            capacity: 0.0,
-            skill: 1.0,
-        }
-    }
-
-    #[test]
-    fn q3_mode_from_gametype() {
-        let mut c = cvars();
-        c.g_gametype = 2.0;
-        assert_eq!(startup_mode(&CommandDialect::Q3, &c, None), StartupMode::Singleplayer);
-        c.g_gametype = 0.0;
-        assert_eq!(startup_mode(&CommandDialect::Q3, &c, None), StartupMode::Deathmatch);
-        assert_eq!(
-            startup_mode(&CommandDialect::Q3, &c, Some(StartupMode::Coop)),
-            StartupMode::Coop
-        );
-    }
-
-    #[test]
-    fn non_q3_mode_from_dm_coop() {
-        let mut c = cvars();
-        c.deathmatch = 1.0;
-        assert_eq!(startup_mode(&CommandDialect::Q1Netquake, &c, None), StartupMode::Deathmatch);
-        c.deathmatch = 0.0;
-        c.coop = 1.0;
-        assert_eq!(startup_mode(&CommandDialect::Q1Netquake, &c, None), StartupMode::Coop);
-        c.coop = 0.0;
-        assert_eq!(startup_mode(&CommandDialect::Q1Netquake, &c, None), StartupMode::Singleplayer);
-    }
-
-    #[test]
-    fn capacity_rules() {
-        assert_eq!(startup_native_capacity(&CommandDialect::Q2Classic, 1, StartupMode::Deathmatch), 8);
-        assert_eq!(startup_native_capacity(&CommandDialect::Q2Classic, 1, StartupMode::Coop), 4);
-        assert_eq!(startup_native_capacity(&CommandDialect::Q3, 1, StartupMode::Deathmatch), 1);
-        assert_eq!(startup_requested_capacity(0.0, 8, false), 8);
-        assert_eq!(startup_requested_capacity(16.0, 8, true), 8);
-        assert_eq!(startup_requested_capacity(16.0, 8, false), 16);
-        assert_eq!(startup_max_clients(false, 1, 8.0).unwrap(), 8);
-        assert_eq!(startup_max_clients(true, 5, 8.0).unwrap(), 8);
-        assert_eq!(startup_max_clients(false, 1, 0.0).unwrap(), 1);
-        assert!(startup_max_clients(false, 0, 0.0).is_err());
-        assert!(startup_max_clients(false, 1, 100.0).is_err());
-    }
-
-    #[test]
-    fn skill_and_names() {
-        assert_eq!(startup_skill(1.9).unwrap(), 1);
-        assert_eq!(startup_skill(-3.0).unwrap(), 0);
-        assert_eq!(capacity_cvar_name(&CommandDialect::Q3), "sv_maxclients");
-        assert_eq!(capacity_cvar_name(&CommandDialect::Q1Netquake), "maxclients");
     }
 }

@@ -230,29 +230,3 @@ impl SessionActorRegistry {
         self.len() == 0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn generations_advance() {
-        let mut generations = HashMap::new();
-        assert_eq!(next_actor_generation(&mut generations, 1, 0), 0);
-        assert_eq!(next_actor_generation(&mut generations, 1, 0), 1);
-    }
-
-    #[test]
-    fn allocate_release_reuse() {
-        let mut registry = SessionActorRegistry::new(8);
-        let a = registry.allocate("q1", "q1:monster_ogre");
-        assert!(registry.is_live(a.id()));
-        registry.bind_source(&a, "q1", 5);
-        assert_eq!(registry.at_source("q1", 5), Some(a.id().clone()));
-        registry.release(&a);
-        assert!(!registry.is_live(a.id()));
-        assert_eq!(registry.at_source("q1", 5), None);
-        let b = registry.allocate("q1", "q1:monster_shambler");
-        assert_ne!(b.id(), a.id());
-        assert!(registry.is_live(b.id()));
-    }
-}

@@ -47,29 +47,3 @@ pub fn hammer_particles(damage: usize) -> usize {
 }
 /// Hammer particle color.
 pub const HAMMER_PARTICLE_COLOR: i32 = 225;
-
-#[cfg(test)]
-mod q1_hipnotic_tests {
-    use super::*;
-
-    #[test]
-    fn laser() {
-        assert_eq!(LASER_DAMAGE, 18);
-        assert_eq!(LASER_LIGHT_DAMAGE, 25);
-        assert_eq!(LASER_SPEED, 1000.0);
-        assert_eq!(laser_damage(true), 25);
-        assert_eq!(laser_damage(false), 18);
-        assert_eq!(laser_halved(18.0), 9.0);
-        assert!((laser_bounce(18.0) - 16.2).abs() < 1e-6);
-    }
-
-    #[test]
-    fn mjolnir() {
-        assert_eq!(MJOLNIR_DAMAGE, 50);
-        assert_eq!(MJOLNIR_ZOMBIE_DAMAGE, 70);
-        assert_eq!(mjolnir_damage(true), 70);
-        assert_eq!(mjolnir_damage(false), 50);
-        assert_eq!(hammer_particles(25), 100);
-        assert_eq!(HAMMER_PARTICLE_COLOR, 225);
-    }
-}

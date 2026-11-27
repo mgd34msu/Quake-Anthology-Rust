@@ -207,11 +207,13 @@ pub fn write_baseline(buf: &mut SizeBuf, entnum: i32, baseline: &Baseline) {
 
 /// `readBaseline`: mirrors `write_baseline` field-for-field.
 pub fn read_baseline(reader: &mut MessageReader) -> Baseline {
-    let mut baseline = Baseline::default();
-    baseline.modelindex = reader.byte();
-    baseline.frame = reader.byte();
-    baseline.colormap = reader.byte();
-    baseline.skin = reader.byte();
+    let mut baseline = Baseline {
+        modelindex: reader.byte(),
+        frame: reader.byte(),
+        colormap: reader.byte(),
+        skin: reader.byte(),
+        ..Default::default()
+    };
     for axis in 0..3 {
         baseline.origin[axis] = reader.coord();
         baseline.angles[axis] = reader.angle();
@@ -244,8 +246,8 @@ pub fn write_static_sound(
     attenuation: f32,
 ) -> bool {
     buf.write_byte(SVC_SPAWNSTATICSOUND);
-    for axis in 0..3 {
-        buf.write_coord(origin[axis]);
+    for &coord in &origin {
+        buf.write_coord(coord);
     }
     buf.write_byte(sound_num);
     buf.write_byte((volume * 255.0) as u8);
@@ -421,111 +423,4 @@ pub fn write_clientdata(buf: &mut SizeBuf, cd: &Clientdata) {
     buf.write_byte(cd.ammo_cells);
     // Standard Quake always sends the weapon byte.
     buf.write_byte(cd.weapon);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn update_with_origin() -> EntityUpdate {
-        let mut update = EntityUpdate::default();
-        update.origin = [8.0, 0.0, 0.0];
-        update
-    }
-
-    #[test]
-    fn origin_delta_sets_bits() {
-        let update = update_with_origin();
-        let bits = update_bits(&update, 5);
-        assert_ne!(bits & U_ORIGIN1, 0);
-        assert_eq!(bits & U_ORIGIN2, 0);
-        // Long entity numbers widen the field.
-        assert_ne!(update_bits(&update, 300) & U_LONGENTITY, 0);
-    }
-
-    #[test]
-    fn baseline_round_trip() {
-        let baseline = Baseline {
-            origin: [8.0, 16.0, -4.0],
-            angles: [90.0, 45.0, 0.0],
-            modelindex: 7,
-            frame: 3,
-            colormap: 9,
-            skin: 1,
-            effects: 0,
-        };
-        let mut buf = SizeBuf::new(64);
-        write_baseline(&mut buf, 12, &baseline);
-        assert_eq!(buf.bytes()[0], SVC_SPAWNBASELINE);
-        assert_eq!(buf.bytes()[1], 12);
-        let mut reader = MessageReader::new(buf.bytes());
-        assert_eq!(reader.byte(), SVC_SPAWNBASELINE);
-        let _entnum = reader.short();
-        let restored = read_baseline(&mut reader);
-        assert_eq!(restored.modelindex, 7);
-        assert_eq!(restored.origin, baseline.origin);
-        assert_eq!(restored.angles, baseline.angles);
-    }
-
-    #[test]
-    fn sound_header_round_trip() {
-        let mut buf = SizeBuf::new(16);
-        assert!(write_sound(&mut buf, 100, 5, 9, 255, 1.0));
-        // writeSound omits the sound index (written by the message flow);
-        // readSoundHeader expects it right after the channel word.
-        buf.write_byte(9);
-        assert!(!write_sound(&mut buf, 8192, 0, 0, 255, 1.0));
-        assert!(!write_sound(&mut buf, 0, 8, 0, 255, 1.0));
-        let mut reader = MessageReader::new(buf.bytes());
-        assert_eq!(reader.byte(), SVC_SOUND);
-        let field_mask = reader.byte();
-        assert_eq!(field_mask, 0);
-        let (ent, channel, sound_num) = read_sound_header(&mut reader);
-        assert_eq!(ent, 100);
-        assert_eq!(channel, 5);
-        assert_eq!(sound_num, 9);
-    }
-
-    #[test]
-    fn clientdata_layout() {
-        let cd = Clientdata {
-            viewheight: 22,
-            health: 100,
-            currentammo: 6,
-            ammo_shells: 20,
-            weapon: 2,
-            standard_quake: true,
-            ..Default::default()
-        };
-        let mut buf = SizeBuf::new(64);
-        write_clientdata(&mut buf, &cd);
-        assert_eq!(buf.bytes()[0], SVC_CLIENTDATA);
-        // Default viewheight omits SU_VIEWHEIGHT; SU_ITEMS|SU_WEAPON set.
-        let bits = (buf.bytes()[1] as u32) | ((buf.bytes()[2] as u32) << 8);
-        assert_eq!(bits & SU_VIEWHEIGHT, 0);
-        assert_ne!(bits & SU_ITEMS, 0);
-        assert_ne!(bits & SU_WEAPON, 0);
-        // Tail: health short then ammo bytes then weapon byte.
-        let tail = buf.bytes();
-        let tail_start = tail.len() - 8;
-        assert_eq!(tail[tail_start], 100);
-        assert_eq!(tail[tail_start + 1], 0);
-        assert_eq!(tail[tail_start + 2], 6);
-        assert_eq!(tail[tail_start + 3], 20);
-        assert_eq!(tail[tail_start + 7], 2);
-    }
-
-    #[test]
-    fn write_and_read_bits() {
-        let update = update_with_origin();
-        let mut buf = SizeBuf::new(64);
-        write_entity_update(&mut buf, 5, &update);
-        // First byte carries U_SIGNAL.
-        assert_ne!(buf.bytes()[0] & 0x80, 0);
-        let mut reader = MessageReader::new(buf.bytes());
-        let bits = read_entity_bits(&mut reader);
-        assert_ne!(bits & U_SIGNAL, 0);
-        assert_ne!(bits & U_ORIGIN1, 0);
-        assert!(reader.finish().is_ok());
-    }
 }

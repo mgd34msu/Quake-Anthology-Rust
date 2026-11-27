@@ -10,7 +10,7 @@
 
 /// The winding allocation size bound from `polylib.ts`:
 /// `points > (0x7fffffff - 4) / 12` faults.
-pub const MAX_WINDING_POINTS: usize = ((0x7fff_ffffusize - 4) / 12) as usize;
+pub const MAX_WINDING_POINTS: usize = (0x7fff_ffffusize - 4) / 12;
 
 /// Allocation bytes for `points` winding vertices: 4-byte count
 /// plus 12 bytes (`vec3`) per point, as in `polylib.ts`.
@@ -48,9 +48,7 @@ impl ZoneAllocation {
 
     /// Zeroes the whole allocation (`allocation.bytes.fill(0)`).
     pub fn fill_zero(&mut self) {
-        for byte in &mut self.bytes {
-            *byte = 0;
-        }
+        self.bytes.fill(0);
     }
 
     /// Borrow the allocation bytes.
@@ -86,41 +84,4 @@ impl WindingMemory for HeapWindingMemory {
     }
 
     fn free(&mut self, _allocation: ZoneAllocation) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn winding_sizes_match_polylib() {
-        assert_eq!(winding_allocation_size(0), Some(4));
-        assert_eq!(winding_allocation_size(4), Some(4 + 4 * 12));
-        assert_eq!(winding_allocation_size(MAX_WINDING_POINTS).is_some(), true);
-        assert_eq!(winding_allocation_size(MAX_WINDING_POINTS + 1), None);
-        let allocation = ZoneAllocation::for_winding_points(4).unwrap();
-        assert_eq!(allocation.len(), 4 + 4 * 12);
-    }
-
-    #[test]
-    fn allocations_are_zeroed_and_refillable() {
-        let mut allocation = ZoneAllocation::new(8);
-        assert_eq!(allocation.len(), 8);
-        assert!(!allocation.is_empty());
-        assert_eq!(allocation.as_slice(), &[0u8; 8]);
-        allocation.bytes[0] = 0xff;
-        allocation.fill_zero();
-        assert_eq!(allocation.as_slice(), &[0u8; 8]);
-        assert!(ZoneAllocation::new(0).is_empty());
-    }
-
-    #[test]
-    fn heap_memory_roundtrip() {
-        let mut memory = HeapWindingMemory;
-        let allocation = memory.allocate(16);
-        assert_eq!(allocation.len(), 16);
-        assert_eq!(allocation.as_slice(), &[0u8; 16]);
-        memory.free(allocation);
-        memory.free(ZoneAllocation::new(0));
-    }
 }

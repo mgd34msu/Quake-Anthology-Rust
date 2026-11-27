@@ -2,17 +2,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Weapon HUD asset live layer.
 //! Port of `src/app/bootstrap/weapon-hud.ts` (`ApplicationWeaponHudAssets`):
-//! pending-load dedupe keys, picture/aspect caches, and the
-//! `prepare` icon selection. Decoding (`decodeQpic` / `decodeWad` /
-//! texture upload) and provider mounts stay host-bound behind
-//! [`WeaponHudHost`]; icon keys, aspect defaults, and cached
-//! refresh semantics live here and reuse the [`crate::scores`]
-//! aspect kernels.
+//! pending-load dedupe keys, picture/aspect caches, retained texture
+//! icons with staged image refresh, and the `prepare` icon selection.
+//! Decoding (`decodeQpic` / `decodeWad` / texture upload) and provider
+//! mounts stay host-bound behind [`WeaponHudHost`]; icon keys,
+//! aspect defaults, and cached refresh semantics live here and reuse
+//! the [`crate::scores`] aspect kernels. The host reports the loaded
+//! picture's image aspect (`width / height`) for every branch; the
+//! shader / Q1 / texture branch itself is classified here from the
+//! provider family, matching TS `loadIcon`, so retained texture icons
+//! (and image refresh) cover only the texture branch while aspects
+//! are recorded for every loaded icon (TS `aspect` reads logical
+//! aspects first, then picture dimensions).
 
 use std::collections::HashMap;
 
-use quake_contracts::content::GameFamily;
-use quake_contracts::ui::WeaponHudIcon;
+use quake_content::catalog_products::InstalledCatalog;
+use quake_contracts::content::{GameFamily, ResourceRequest};
+use quake_contracts::ui::{WeaponHudIcon, WeaponHudStatus};
 
 use crate::scores;
 
@@ -51,9 +58,27 @@ pub fn image_aspect(width: f64, height: f64) -> f64 {
 /// `Err` and evict the pending key (TS `cacheEvictingRejection`).
 pub trait WeaponHudHost {
     fn provider_family(&self, content: &str) -> Result<GameFamily, String>;
-    /// Load one icon picture, returning its logical aspect when the
-    /// texture path records one (`width / height`).
+    /// Load one icon picture, returning the picture's image aspect
+    /// (`width / height`) when known. For shader and Q1 pictures this
+    /// feeds the picture-dimension leg of TS `aspect`; for texture
+    /// loads it is the logical aspect. `None` leaves the aspect at
+    /// the default, matching a loaded picture with no usable stage.
     fn load_picture(&mut self, icon: &WeaponHudIcon, key: &str) -> Result<Option<f64>, String>;
+}
+
+/// Whether an icon takes the texture branch of TS `loadIcon`
+/// (not a shader, and not the Q1 family). Only this branch retains
+/// the icon for image refresh (`textureIcons.set`).
+fn is_texture_branch(icon: &WeaponHudIcon, host: &impl WeaponHudHost) -> Result<bool, String> {
+    match icon {
+        WeaponHudIcon::Shader { .. } => Ok(false),
+        WeaponHudIcon::WadPicture { resource, .. } => {
+            Ok(host.provider_family(&resource.content)? != GameFamily::Q1)
+        }
+        WeaponHudIcon::Image { resource } => {
+            Ok(host.provider_family(&resource.content)? != GameFamily::Q1)
+        }
+    }
 }
 
 /// `ApplicationWeaponHudAssets` cache state.
@@ -61,6 +86,7 @@ pub trait WeaponHudHost {
 pub struct ApplicationWeaponHudAssets {
     pending: HashMap<String, String>,
     aspects: HashMap<String, f64>,
+    texture_icons: HashMap<String, WeaponHudIcon>,
 }
 
 impl ApplicationWeaponHudAssets {
@@ -70,6 +96,15 @@ impl ApplicationWeaponHudAssets {
 
     pub fn pending_keys(&self) -> Vec<String> {
         self.pending.keys().cloned().collect()
+    }
+
+    /// Keys of icons retained for image refresh (`textureIcons` in
+    /// TS: only texture loads record an icon), sorted for
+    /// deterministic refresh order.
+    pub fn texture_icon_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.texture_icons.keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
     pub fn aspect_of(&self, resource: &str) -> Option<f64> {
@@ -82,7 +117,11 @@ impl ApplicationWeaponHudAssets {
             .unwrap_or(scores::ASPECT_DEFAULT)
     }
 
-    /// `load` in TS: dedupe by key, then load and cache the aspect.
+    /// `load` in TS: dedupe by key, resolve the provider, then run
+    /// the branch (`loadIcon`): shader, Q1, or texture. Every branch
+    /// caches the picture aspect when the host reports one (TS
+    /// `aspect` reads logical aspects, then picture dimensions);
+    /// only the texture branch retains the icon for refresh.
     pub fn load(
         &mut self,
         icon: &WeaponHudIcon,
@@ -93,11 +132,15 @@ impl ApplicationWeaponHudAssets {
             return Ok(existing.clone());
         }
         let resource = icon_resource(&key);
+        let texture_branch = is_texture_branch(icon, host)?;
         match host.load_picture(icon, &key) {
             Ok(aspect) => {
-                self.pending.insert(key, resource.clone());
+                self.pending.insert(key.clone(), resource.clone());
                 if let Some(aspect) = aspect {
                     self.aspects.insert(resource.clone(), aspect);
+                }
+                if texture_branch {
+                    self.texture_icons.insert(key, icon.clone());
                 }
                 Ok(resource)
             }
@@ -127,6 +170,82 @@ impl ApplicationWeaponHudAssets {
             None => None,
         };
         Ok((weapon_id, ammo_id))
+    }
+
+    /// `prepare` in TS: resolve the status icons through the
+    /// installed catalog (`weaponHudIcons` with the product
+    /// expectation for `status.source.content`) and load the
+    /// selected weapon (or weapon) plus ammo. A missing status, or
+    /// a status with no icons for its item, loads nothing. The
+    /// catalog arms live in `quake-content` (`weapon_hud` /
+    /// `catalog_products`); this entry only wires them to `load`.
+    pub fn prepare_status(
+        &mut self,
+        status: Option<&WeaponHudStatus>,
+        catalog: &InstalledCatalog,
+        host: &mut impl WeaponHudHost,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let status = match status {
+            Some(status) => status,
+            None => return Ok((None, None)),
+        };
+        let product = catalog.require(&status.source.content)?;
+        let expectation = quake_content::weapon_hud::ProductExpectation {
+            family: product.family.clone(),
+            campaign: product.campaign.clone(),
+            edition: product.edition.clone(),
+        };
+        let icons = match quake_content::weapon_hud::weapon_hud_icons(&expectation, &status.item) {
+            Some(icons) => icons,
+            None => return Ok((None, None)),
+        };
+        let content = status.source.content.clone();
+        let convert = |icon: &quake_content::weapon_hud::WeaponHudIcon| -> WeaponHudIcon {
+            let resource = ResourceRequest {
+                content: content.clone(),
+                path: icon.path.clone(),
+            };
+            match icon.kind.as_str() {
+                "shader" => WeaponHudIcon::Shader {
+                    content: content.clone(),
+                    name: icon.name.clone().unwrap_or_default(),
+                },
+                "wad-picture" => WeaponHudIcon::WadPicture {
+                    resource,
+                    lump: icon.lump.clone().unwrap_or_default(),
+                },
+                _ => WeaponHudIcon::Image { resource },
+            }
+        };
+        let weapon = icons.weapon.as_ref().map(&convert);
+        let selected_weapon = icons.selected_weapon.as_ref().map(&convert);
+        let ammo = icons.ammo.as_ref().map(&convert);
+        self.prepare_icons(
+            weapon.as_ref(),
+            selected_weapon.as_ref(),
+            ammo.as_ref(),
+            host,
+        )
+    }
+
+    /// `prepareImageRefresh` staging in TS: reload every retained
+    /// texture icon into a staged map without touching the live
+    /// caches. A failed reload aborts staging, so nothing is
+    /// committed partially (TS `prepareImageRefresh` likewise throws
+    /// before returning its commit closure). The caller commits the
+    /// staged map with [`Self::commit_refresh`].
+    pub fn prepare_image_refresh(
+        &self,
+        host: &mut impl WeaponHudHost,
+    ) -> Result<HashMap<String, f64>, String> {
+        let mut staged = HashMap::new();
+        for key in self.texture_icon_keys() {
+            let icon = &self.texture_icons[&key];
+            if let Some(aspect) = host.load_picture(icon, &key)? {
+                staged.insert(icon_resource(&key), aspect);
+            }
+        }
+        Ok(staged)
     }
 
     /// `prepareImageRefresh` commit in TS: fold staged aspects into

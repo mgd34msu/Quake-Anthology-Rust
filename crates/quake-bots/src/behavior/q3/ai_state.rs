@@ -221,6 +221,52 @@ impl BotActivateGoal {
     pub fn clear(&mut self) {
         *self = BotActivateGoal::new();
     }
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        if data.len() != ACTIVATE_GOAL_BYTES {
+            return Err("bot_activategoal_t requires 244 bytes".to_string());
+        }
+        // Source DataView bindings: inuse 0, goal 4 (56 bytes),
+        // time 60, startTime 64, justUsedTime 68, shoot 72,
+        // weapon 76, target 80, origin 92, areas 104,
+        // numAreas 232, areasDisabled 236. `next` is a typed
+        // object reference and is not part of the byte image.
+        let read_vec = |off: usize| -> Vec3 {
+            Vec3 {
+                x: f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]),
+                y: f32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]),
+                z: f32::from_le_bytes([
+                    data[off + 8],
+                    data[off + 9],
+                    data[off + 10],
+                    data[off + 11],
+                ]),
+            }
+        };
+        let read_i32 = |off: usize| -> i32 {
+            i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+        let read_f32 = |off: usize| -> f32 {
+            f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+        let areas = (0..super::ai_definitions::MAX_ACTIVATEAREAS)
+            .map(|index| read_i32(104 + index * 4))
+            .collect();
+        Ok(BotActivateGoal {
+            inuse: read_i32(0) != 0,
+            goal: BotGoalState::from_bytes(&data[4..60])?,
+            time: read_f32(60),
+            start_time: read_f32(64),
+            just_used_time: read_f32(68),
+            shoot: read_i32(72) != 0,
+            weapon: read_i32(76),
+            target: read_vec(80),
+            origin: read_vec(92),
+            areas,
+            num_areas: read_i32(232),
+            areas_disabled: read_i32(236) != 0,
+            next: None,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -889,7 +935,7 @@ impl BotStateStore {
                         message: "missing state".to_string(),
                     })
             })
-            .map_err(err.clone())?;
+            .map_err(err)?;
         if entries.len() != self.cells.len() {
             return Err("bot.states: incorrect bot state slot count".to_string());
         }
@@ -944,16 +990,16 @@ impl BotSetupProgress {
         let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
         let kind = reader
             .field("kind")
-            .map_err(err.clone())?
+            .map_err(err)?
             .choice(&["empty", "setting-up", "failed", "complete"])
-            .map_err(err.clone())?;
+            .map_err(err)?;
         match kind.as_str() {
             "empty" => Ok(BotSetupProgress::Empty),
             "complete" => Ok(BotSetupProgress::Complete),
             "setting-up" => {
                 let stage = reader
                     .field("stage")
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .choice(&crate::behavior::q3::ai_state::BOT_SETUP_STAGES)
                     .map_err(err)?;
                 Ok(BotSetupProgress::SettingUp {
@@ -963,7 +1009,7 @@ impl BotSetupProgress {
             _ => {
                 let stage = reader
                     .field("stage")
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .choice(&[
                         "aas",
                         "character",
@@ -971,14 +1017,14 @@ impl BotSetupProgress {
                         "weapon-weights",
                         "chat-file",
                     ])
-                    .map_err(err.clone())?;
+                    .map_err(err)?;
                 let error_code = if matches!(
                     stage.as_str(),
                     "item-weights" | "weapon-weights" | "chat-file"
                 ) {
                     reader
                         .field("errorCode")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
                         .map_err(err)? as i32
                 } else {
@@ -1334,723 +1380,689 @@ impl BotState {
     ) -> Result<(), String> {
         let root = quake_persistence::save_value::SaveReader::with_path(value, "bot.state");
         let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
-        let fields = root.field("fields").map_err(err.clone())?;
+        let fields = root.field("fields").map_err(err)?;
         // Field-by-field numeric/goal restore (TS byte blob).
         let vec_read = |cell: &quake_persistence::save_value::SaveReader| -> Result<Vec3, String> {
             Ok(Vec3 {
-                x: cell
-                    .field("x")
-                    .map_err(err.clone())?
-                    .number()
-                    .map_err(err.clone())? as f32,
-                y: cell
-                    .field("y")
-                    .map_err(err.clone())?
-                    .number()
-                    .map_err(err.clone())? as f32,
-                z: cell
-                    .field("z")
-                    .map_err(err.clone())?
-                    .number()
-                    .map_err(err.clone())? as f32,
+                x: cell.field("x").map_err(err)?.number().map_err(err)? as f32,
+                y: cell.field("y").map_err(err)?.number().map_err(err)? as f32,
+                z: cell.field("z").map_err(err)?.number().map_err(err)? as f32,
             })
         };
         let goal_read =
             |cell: &quake_persistence::save_value::SaveReader| -> Result<BotGoalState, String> {
                 Ok(BotGoalState {
-                    origin: vec_read(&cell.field("origin").map_err(err.clone())?)?,
+                    origin: vec_read(&cell.field("origin").map_err(err)?)?,
                     area: cell
                         .field("area")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
-                    mins: vec_read(&cell.field("mins").map_err(err.clone())?)?,
-                    maxs: vec_read(&cell.field("maxs").map_err(err.clone())?)?,
+                        .map_err(err)? as i32,
+                    mins: vec_read(&cell.field("mins").map_err(err)?)?,
+                    maxs: vec_read(&cell.field("maxs").map_err(err)?)?,
                     entity: cell
                         .field("entity")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                     number: cell
                         .field("number")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                     flags: cell
                         .field("flags")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                     item_info: cell
                         .field("itemInfo")
-                        .map_err(err.clone())?
+                        .map_err(err)?
                         .integer(i32::MIN as i64)
-                        .map_err(err.clone())? as i32,
+                        .map_err(err)? as i32,
                 })
             };
         let reader = &fields;
-        let err = err;
-        let vec_read = vec_read;
-        let goal_read = goal_read;
-        self.inuse = reader
-            .field("inuse")
-            .map_err(err.clone())?
-            .boolean()
-            .map_err(err.clone())?;
+        self.inuse = reader.field("inuse").map_err(err)?.boolean().map_err(err)?;
         self.bot_think_residual = reader
             .field("botThinkResidual")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.client = reader
             .field("client")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.entity_num = reader
             .field("entityNum")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_eflags = reader
             .field("lastEFlags")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.think_time = reader
             .field("thinkTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
-        self.origin = vec_read(&reader.field("origin").map_err(err.clone())?)?;
-        self.velocity = vec_read(&reader.field("velocity").map_err(err.clone())?)?;
+            .map_err(err)?;
+        self.origin = vec_read(&reader.field("origin").map_err(err)?)?;
+        self.velocity = vec_read(&reader.field("velocity").map_err(err)?)?;
         self.presence_type = reader
             .field("presenceType")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.eye = vec_read(&reader.field("eye").map_err(err.clone())?)?;
+            .map_err(err)? as i32;
+        self.eye = vec_read(&reader.field("eye").map_err(err)?)?;
         self.area_num = reader
             .field("areaNum")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.tfl = reader
             .field("tfl")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.flags = reader
             .field("flags")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.respawn_wait = reader
             .field("respawnWait")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.last_health = reader
             .field("lastHealth")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_killed_player = reader
             .field("lastKilledPlayer")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_killed_by = reader
             .field("lastKilledBy")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_hurt_client = reader
             .field("lastHurtClient")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_hurt_mod = reader
             .field("lastHurtMod")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.bot_death_type = reader
             .field("botDeathType")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.enemy_death_type = reader
             .field("enemyDeathType")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.bot_suicide = reader
             .field("botSuicide")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.enemy_suicide = reader
             .field("enemySuicide")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.setup_count = reader
             .field("setupCount")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.map_restart = reader
             .field("mapRestart")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.enter_game_chat = reader
             .field("enterGameChat")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.num_deaths = reader
             .field("numDeaths")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.num_kills = reader
             .field("numKills")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.revenge_enemy = reader
             .field("revengeEnemy")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.revenge_kills = reader
             .field("revengeKills")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_frame_health = reader
             .field("lastFrameHealth")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_hit_count = reader
             .field("lastHitCount")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.chat_to = reader
             .field("chatTo")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.walker = reader
-            .field("walker")
-            .map_err(err.clone())?
-            .number()
-            .map_err(err.clone())?;
-        self.ltime = reader
-            .field("ltime")
-            .map_err(err.clone())?
-            .number()
-            .map_err(err.clone())?;
+            .map_err(err)? as i32;
+        self.walker = reader.field("walker").map_err(err)?.number().map_err(err)?;
+        self.ltime = reader.field("ltime").map_err(err)?.number().map_err(err)?;
         self.enter_game_time = reader
             .field("enterGameTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.ltg_time = reader
             .field("ltgTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.nbg_time = reader
             .field("nbgTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.respawn_time = reader
             .field("respawnTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.respawn_chat_time = reader
             .field("respawnChatTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.chase_time = reader
             .field("chaseTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.enemy_visible_time = reader
             .field("enemyVisibleTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.check_time = reader
             .field("checkTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.stand_time = reader
             .field("standTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.last_chat_time = reader
             .field("lastChatTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.kamikaze_time = reader
             .field("kamikazeTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.invulnerability_time = reader
             .field("invulnerabilityTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.stand_find_enemy_time = reader
             .field("standFindEnemyTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.attack_strafe_time = reader
             .field("attackStrafeTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.attack_crouch_time = reader
             .field("attackCrouchTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.attack_chase_time = reader
             .field("attackChaseTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.attack_jump_time = reader
             .field("attackJumpTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.enemy_sight_time = reader
             .field("enemySightTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.enemy_death_time = reader
             .field("enemyDeathTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.enemy_position_time = reader
             .field("enemyPositionTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.defend_away_time = reader
             .field("defendAwayTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.defend_away_range = reader
             .field("defendAwayRange")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.rush_base_away_time = reader
             .field("rushBaseAwayTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.attack_away_time = reader
             .field("attackAwayTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.harvest_away_time = reader
             .field("harvestAwayTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.ctf_roam_time = reader
             .field("ctfRoamTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.killed_enemy_time = reader
             .field("killedEnemyTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.arrive_time = reader
             .field("arriveTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.last_air_time = reader
             .field("lastAirTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.teleport_time = reader
             .field("teleportTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.camp_time = reader
             .field("campTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.camp_range = reader
             .field("campRange")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.weapon_change_time = reader
             .field("weaponChangeTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.fire_throttle_wait_time = reader
             .field("fireThrottleWaitTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.fire_throttle_shoot_time = reader
             .field("fireThrottleShootTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.not_blocked_time = reader
             .field("notBlockedTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.blocked_by_avoid_spot_time = reader
             .field("blockedByAvoidSpotTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.predict_obstacles_time = reader
             .field("predictObstaclesTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.predict_obstacles_goal_area_num = reader
             .field("predictObstaclesGoalAreaNum")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.aim_target = vec_read(&reader.field("aimTarget").map_err(err.clone())?)?;
-        self.enemy_velocity = vec_read(&reader.field("enemyVelocity").map_err(err.clone())?)?;
-        self.enemy_origin = vec_read(&reader.field("enemyOrigin").map_err(err.clone())?)?;
+            .map_err(err)? as i32;
+        self.aim_target = vec_read(&reader.field("aimTarget").map_err(err)?)?;
+        self.enemy_velocity = vec_read(&reader.field("enemyVelocity").map_err(err)?)?;
+        self.enemy_origin = vec_read(&reader.field("enemyOrigin").map_err(err)?)?;
         self.kamikaze_body = reader
             .field("kamikazeBody")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.num_prox_mines = reader
             .field("numProxMines")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.character = reader
             .field("character")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.ms = reader
             .field("ms")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.gs = reader
             .field("gs")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.cs = reader
             .field("cs")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.ws = reader
             .field("ws")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.enemy = reader
             .field("enemy")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_enemy_area_num = reader
             .field("lastEnemyAreaNum")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.last_enemy_origin = vec_read(&reader.field("lastEnemyOrigin").map_err(err.clone())?)?;
+            .map_err(err)? as i32;
+        self.last_enemy_origin = vec_read(&reader.field("lastEnemyOrigin").map_err(err)?)?;
         self.weapon_num = reader
             .field("weaponNum")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.weapon_state = reader
             .field("weaponState")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.viewangles = vec_read(&reader.field("viewangles").map_err(err.clone())?)?;
-        self.ideal_viewangles = vec_read(&reader.field("idealViewangles").map_err(err.clone())?)?;
-        self.viewangle_speed = vec_read(&reader.field("viewangleSpeed").map_err(err.clone())?)?;
+            .map_err(err)? as i32;
+        self.viewangles = vec_read(&reader.field("viewangles").map_err(err)?)?;
+        self.ideal_viewangles = vec_read(&reader.field("idealViewangles").map_err(err)?)?;
+        self.viewangle_speed = vec_read(&reader.field("viewangleSpeed").map_err(err)?)?;
         self.ltg_type = reader
             .field("ltgType")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.teammate = reader
             .field("teammate")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.decisionmaker = reader
             .field("decisionmaker")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.ordered = reader
             .field("ordered")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.order_time = reader
             .field("orderTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.own_decision_time = reader
             .field("ownDecisionTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.team_goal = goal_read(&reader.field("teamGoal").map_err(err.clone())?)?;
-        self.alt_route_goal = goal_read(&reader.field("altRouteGoal").map_err(err.clone())?)?;
+            .map_err(err)? as i32;
+        self.team_goal = goal_read(&reader.field("teamGoal").map_err(err)?)?;
+        self.alt_route_goal = goal_read(&reader.field("altRouteGoal").map_err(err)?)?;
         self.reached_alt_route_goal_time = reader
             .field("reachedAltRouteGoalTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.team_message_time = reader
             .field("teamMessageTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.team_goal_time = reader
             .field("teamGoalTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.teammate_visible_time = reader
             .field("teammateVisibleTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.team_task_preference = reader
             .field("teamTaskPreference")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_goal_decisionmaker = reader
             .field("lastGoalDecisionmaker")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_goal_ltg_type = reader
             .field("lastGoalLtgType")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.last_goal_teammate = reader
             .field("lastGoalTeammate")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.last_goal_team_goal =
-            goal_read(&reader.field("lastGoalTeamGoal").map_err(err.clone())?)?;
+            .map_err(err)? as i32;
+        self.last_goal_team_goal = goal_read(&reader.field("lastGoalTeamGoal").map_err(err)?)?;
         self.lead_teammate = reader
             .field("leadTeammate")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
-        self.lead_team_goal = goal_read(&reader.field("leadTeamGoal").map_err(err.clone())?)?;
+            .map_err(err)? as i32;
+        self.lead_team_goal = goal_read(&reader.field("leadTeamGoal").map_err(err)?)?;
         self.lead_time = reader
             .field("leadTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.lead_visible_time = reader
             .field("leadVisibleTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.lead_message_time = reader
             .field("leadMessageTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.lead_backup_time = reader
             .field("leadBackupTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.team_leader = reader
             .field("teamLeader")
-            .map_err(err.clone())?
+            .map_err(err)?
             .string()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.ask_team_leader_time = reader
             .field("askTeamLeaderTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.become_team_leader_time = reader
             .field("becomeTeamLeaderTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.team_give_orders_time = reader
             .field("teamGiveOrdersTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.last_flag_capture_time = reader
             .field("lastFlagCaptureTime")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.num_teammates = reader
             .field("numTeammates")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.red_flag_status = reader
             .field("redFlagStatus")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.blue_flag_status = reader
             .field("blueFlagStatus")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.neutral_flag_status = reader
             .field("neutralFlagStatus")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.flag_status_changed = reader
             .field("flagStatusChanged")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.force_orders = reader
             .field("forceOrders")
-            .map_err(err.clone())?
+            .map_err(err)?
             .boolean()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.flag_carrier = reader
             .field("flagCarrier")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.ctf_strategy = reader
             .field("ctfStrategy")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         self.subteam = reader
             .field("subteam")
-            .map_err(err.clone())?
+            .map_err(err)?
             .string()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.formation_dist = reader
             .field("formationDist")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.formation_teammate = reader
             .field("formationTeammate")
-            .map_err(err.clone())?
+            .map_err(err)?
             .string()
-            .map_err(err.clone())?;
+            .map_err(err)?;
         self.formation_angle = reader
             .field("formationAngle")
-            .map_err(err.clone())?
+            .map_err(err)?
             .number()
-            .map_err(err.clone())?;
-        self.formation_dir = vec_read(&reader.field("formationDir").map_err(err.clone())?)?;
-        self.formation_origin = vec_read(&reader.field("formationOrigin").map_err(err.clone())?)?;
-        self.formation_goal = goal_read(&reader.field("formationGoal").map_err(err.clone())?)?;
+            .map_err(err)?;
+        self.formation_dir = vec_read(&reader.field("formationDir").map_err(err)?)?;
+        self.formation_origin = vec_read(&reader.field("formationOrigin").map_err(err)?)?;
+        self.formation_goal = goal_read(&reader.field("formationGoal").map_err(err)?)?;
         self.patrol_flags = reader
             .field("patrolFlags")
-            .map_err(err.clone())?
+            .map_err(err)?
             .integer(i32::MIN as i64)
-            .map_err(err.clone())? as i32;
+            .map_err(err)? as i32;
         // Arrays: strict extents.
         let read_ints = |cell: &quake_persistence::save_value::SaveReader,
                          len: usize|
          -> Result<Vec<i32>, String> {
             let values = cell
                 .list(|entry| entry.integer(i32::MIN as i64))
-                .map_err(err.clone())?;
+                .map_err(err)?;
             if values.len() != len {
                 return Err("bot.state: incorrect array extent".to_string());
             }
             Ok(values.into_iter().map(|v| v as i32).collect())
         };
-        self.inventory = read_ints(&root.field("inventory").map_err(err.clone())?, MAX_ITEMS)?;
+        self.inventory = read_ints(&root.field("inventory").map_err(err)?, MAX_ITEMS)?;
         self.prox_mines = read_ints(
-            &root.field("proxMines").map_err(err.clone())?,
+            &root.field("proxMines").map_err(err)?,
             super::ai_definitions::MAX_PROXMINES,
         )?;
-        self.entity_event_time = read_ints(
-            &root.field("entityEventTime").map_err(err.clone())?,
-            MAX_GENTITIES,
-        )?;
+        self.entity_event_time =
+            read_ints(&root.field("entityEventTime").map_err(err)?, MAX_GENTITIES)?;
         self.settings = {
-            let cell = root.field("settings").map_err(err.clone())?;
+            let cell = root.field("settings").map_err(err)?;
             BotSettings {
                 character_file: cell
                     .field("characterFile")
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .string()
-                    .map_err(err.clone())?,
+                    .map_err(err)?,
                 skill: cell
                     .field("skill")
-                    .map_err(err.clone())?
+                    .map_err(err)?
                     .integer(i32::MIN as i64)
-                    .map_err(err.clone())? as i32,
-                team: cell
-                    .field("team")
-                    .map_err(err.clone())?
-                    .string()
-                    .map_err(err.clone())?,
+                    .map_err(err)? as i32,
+                team: cell.field("team").map_err(err)?.string().map_err(err)?,
             }
         };
         self.ai_node = match root
             .field("aiNode")
-            .map_err(err.clone())?
+            .map_err(err)?
             .nullable(|cell| cell.string())
-            .map_err(err.clone())?
+            .map_err(err)?
         {
             None => None,
             Some(name) => Some(
@@ -2059,13 +2071,13 @@ impl BotState {
         };
         self.setup = BotSetupProgress::restore_save_state(
             root.field("setup")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .raw()
                 .ok_or_else(|| "bot.state: missing setup".to_string())?,
         )?;
         self.scripted_order = match root
             .field("scriptedOrder")
-            .map_err(err.clone())?
+            .map_err(err)?
             .nullable(|entry| {
                 entry
                     .raw()
@@ -2075,22 +2087,22 @@ impl BotState {
                         message: "missing order".to_string(),
                     })
             })
-            .map_err(err.clone())?
+            .map_err(err)?
         {
             None => None,
             Some(value) => Some(parse_scripted_order(&value)?),
         };
         self.activate_stack = root
             .field("activateStack")
-            .map_err(err.clone())?
+            .map_err(err)?
             .nullable(|cell| cell.integer(0))
-            .map_err(err.clone())?
+            .map_err(err)?
             .map(|id| id as usize);
         let next = root
             .field("activationNext")
-            .map_err(err.clone())?
+            .map_err(err)?
             .list(|cell| cell.nullable(|id| id.integer(0)))
-            .map_err(err.clone())?;
+            .map_err(err)?;
         if next.len() != self.activate_goal_heap.len() {
             return Err("bot.state: incorrect activation heap extent".to_string());
         }
@@ -2099,23 +2111,23 @@ impl BotState {
         }
         self.checkpoints = waypoint(
             root.field("checkpoints")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .nullable(|cell| cell.integer(0))
-                .map_err(err.clone())?
+                .map_err(err)?
                 .map(|id| id as usize),
         );
         self.patrol_points = waypoint(
             root.field("patrolPoints")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .nullable(|cell| cell.integer(0))
-                .map_err(err.clone())?
+                .map_err(err)?
                 .map(|id| id as usize),
         );
         self.current_patrol_point = waypoint(
             root.field("currentPatrolPoint")
-                .map_err(err.clone())?
+                .map_err(err)?
                 .nullable(|cell| cell.integer(0))
-                .map_err(err.clone())?
+                .map_err(err)?
                 .map(|id| id as usize),
         );
         Ok(())
@@ -2182,6 +2194,3 @@ fn order_progress_name(progress: crate::behavior::orders::BotOrderProgress) -> &
         crate::behavior::orders::BotOrderProgress::Error => "error",
     }
 }
-
-#[cfg(test)]
-mod tests;

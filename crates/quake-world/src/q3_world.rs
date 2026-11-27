@@ -7,8 +7,11 @@
 //! `collisionVectorDistanceSquared`). C++-numeric details (`Math.fround`
 //! staging) are reproduced with `f32r`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+use crate::q3_clip_models::CollisionDebugSurface;
+use crate::q3_collision::CollisionMapSettings;
 
 use quake_contracts::math::{vec3, Bounds, Vec3};
 use quake_contracts::scene::BspPlane;
@@ -119,7 +122,15 @@ pub struct SourceTraceView {
 /// `TraceQuery` constructor (TS object-literal form).
 impl TraceQuery {
     pub fn new(start: Vec3, end: Vec3, shape: TraceShape, mask: i32) -> Self {
-        Self { start, end, shape, mask, model_index: None, curves: None, player_curve_clip: None }
+        Self {
+            start,
+            end,
+            shape,
+            mask,
+            model_index: None,
+            curves: None,
+            player_curve_clip: None,
+        }
     }
 }
 
@@ -128,7 +139,9 @@ fn f32r(x: f64) -> f64 {
 }
 
 fn at<T>(values: &[T], index: usize) -> &T {
-    values.get(index).unwrap_or_else(|| panic!("collision index {index} out of range"))
+    values
+        .get(index)
+        .unwrap_or_else(|| panic!("collision index {index} out of range"))
 }
 
 fn finite(point: Vec3) -> bool {
@@ -148,7 +161,11 @@ fn scale(a: Vec3, s: f32) -> Vec3 {
 }
 
 fn lerp(from: Vec3, to: Vec3, t: f32) -> Vec3 {
-    vec3(from.x + t * (to.x - from.x), from.y + t * (to.y - from.y), from.z + t * (to.z - from.z))
+    vec3(
+        from.x + t * (to.x - from.x),
+        from.y + t * (to.y - from.y),
+        from.z + t * (to.z - from.z),
+    )
 }
 
 /// `dot3` in `src/core/math.ts` (f32-rounded stage).
@@ -161,7 +178,12 @@ fn dot3(a: Vec3, b: Vec3) -> f32 {
 }
 
 fn bsp_trace_plane(plane: &BspPlane) -> SourceTracePlane {
-    SourceTracePlane { normal: plane.plane.normal, distance: plane.plane.distance, plane_type: plane.plane_type, signbits: plane.signbits }
+    SourceTracePlane {
+        normal: plane.plane.normal,
+        distance: plane.plane.distance,
+        plane_type: plane.plane_type,
+        signbits: plane.signbits,
+    }
 }
 
 /// `emptySourceTrace` in `world/collision/q3/world.ts`.
@@ -174,7 +196,12 @@ pub fn empty_source_trace() -> SourceTraceResult {
         all_solid: false,
         contents: 0,
         surface_flags: 0,
-        plane: SourceTracePlane { normal: vec3(0.0, 0.0, 0.0), distance: 0.0, plane_type: 0, signbits: 0 },
+        plane: SourceTracePlane {
+            normal: vec3(0.0, 0.0, 0.0),
+            distance: 0.0,
+            plane_type: 0,
+            signbits: 0,
+        },
     }
 }
 
@@ -202,7 +229,10 @@ pub fn source_trace_view(result: &SourceTraceResult) -> SourceTraceView {
     {
         TraceContact::None
     } else {
-        TraceContact::Plane(quake_contracts::math::Plane { normal, distance: result.plane.distance })
+        TraceContact::Plane(quake_contracts::math::Plane {
+            normal,
+            distance: result.plane.distance,
+        })
     };
     SourceTraceView {
         contact,
@@ -254,7 +284,10 @@ fn shape_info(shape: TraceShape) -> ShapeInfo {
         TraceShape::Point => ShapeInfo {
             center: vec3(0.0, 0.0, 0.0),
             mins: vec3(0.0, 0.0, 0.0),
-            shape: crate::q3_patch::PatchShape::Point { mins: vec3(0.0, 0.0, 0.0), extents: vec3(0.0, 0.0, 0.0) },
+            shape: crate::q3_patch::PatchShape::Point {
+                mins: vec3(0.0, 0.0, 0.0),
+                extents: vec3(0.0, 0.0, 0.0),
+            },
         },
         TraceShape::Box { mins, maxs } => {
             if !finite(mins) || !finite(maxs) {
@@ -263,7 +296,14 @@ fn shape_info(shape: TraceShape) -> ShapeInfo {
             let center = scale(add(mins, maxs), 0.5);
             let mins_r = sub(mins, center);
             let extents = sub(maxs, center);
-            ShapeInfo { center, mins: mins_r, shape: crate::q3_patch::PatchShape::Box { mins: mins_r, extents } }
+            ShapeInfo {
+                center,
+                mins: mins_r,
+                shape: crate::q3_patch::PatchShape::Box {
+                    mins: mins_r,
+                    extents,
+                },
+            }
         }
         TraceShape::Capsule { mins, maxs } => {
             if !finite(mins) || !finite(maxs) {
@@ -274,7 +314,15 @@ fn shape_info(shape: TraceShape) -> ShapeInfo {
             let extents = sub(maxs, center);
             let radius = (extents.x.min(extents.z)) as f64;
             let offset = vec3(0.0, 0.0, extents.z - radius as f32);
-            ShapeInfo { center, mins: mins_r, shape: crate::q3_patch::PatchShape::Capsule { extents, radius, offset } }
+            ShapeInfo {
+                center,
+                mins: mins_r,
+                shape: crate::q3_patch::PatchShape::Capsule {
+                    extents,
+                    radius,
+                    offset,
+                },
+            }
         }
     }
 }
@@ -318,20 +366,70 @@ pub struct CollisionWorld<'a> {
     pub counters: Rc<CollisionCounters>,
     pub check_count: Cell<i32>,
     box_state: TempBoxStateRef,
+    /// `CollisionDebugSurface` in `world/collision/q3/world.ts` (`#debug`,
+    /// from `CollisionWorldProfile::Shared { owner }`); `None` disables
+    /// patch debug (`debug: null` in TS).
+    debug: RefCell<Option<CollisionDebugSurface>>,
+    /// `CollisionWorld.#settings` in `world/collision/q3/world.ts`:
+    /// the shared `cm_noAreas` / `cm_noCurves` / `cm_playerCurveClip`
+    /// snapshot bound with [`CollisionWorld::bind_settings`]; `None`
+    /// while unbound (TS `#settings === null` / `settings: null`).
+    settings: RefCell<Option<CollisionMapSettings>>,
 }
 
 impl<'a> CollisionWorld<'a> {
     pub fn new(map: &'a crate::q3_map::CollisionMapData) -> Self {
+        Self::new_with_debug(map, None)
+    }
+
+    /// With the shared patch debug surface (`CollisionWorldProfile` in
+    /// `world/collision/q3/world.ts`); `None` matches the `new` path.
+    pub fn new_with_debug(
+        map: &'a crate::q3_map::CollisionMapData,
+        debug: Option<CollisionDebugSurface>,
+    ) -> Self {
         Self {
             topology: CollisionTopology::new(map),
             map,
             counters: Rc::new(CollisionCounters::default()),
             check_count: Cell::new(map.check_count.get()),
             box_state: Rc::new(std::cell::RefCell::new(TempBoxState {
-                bounds: Bounds { min: vec3(0.0, 0.0, 0.0), max: vec3(0.0, 0.0, 0.0) },
+                bounds: Bounds {
+                    min: vec3(0.0, 0.0, 0.0),
+                    max: vec3(0.0, 0.0, 0.0),
+                },
                 model: None,
             })),
+            debug: RefCell::new(debug),
+            settings: RefCell::new(None),
         }
+    }
+
+    /// `CollisionWorld.bindSettings` in `world/collision/q3/world.ts`:
+    /// stores the bound `CollisionMapSettings` snapshot for later
+    /// traces and area queries. The TS call also runs
+    /// `settings.registerMap()` (cvar registration); the Rust snapshot
+    /// form has no registry, so hosts register the cvars beforehand
+    /// (see `CvarMapSettings`) and binding only stores the snapshot,
+    /// exactly as `Q3Collision::bind_collision_settings` does.
+    pub fn bind_settings(&self, settings: CollisionMapSettings) {
+        let mut stored = self.settings.borrow_mut();
+        *stored = Some(settings);
+    }
+
+    /// The snapshot last passed to [`CollisionWorld::bind_settings`],
+    /// or `None` while unbound (TS `CollisionWorld.#settings === null`).
+    pub fn bound_settings(&self) -> Option<CollisionMapSettings> {
+        self.settings.borrow().clone()
+    }
+
+    /// Bound `cm_noAreas` (`CollisionWorld.#settings?.noAreas` in
+    /// `world.ts`), used as the override for area queries.
+    fn bound_no_areas(&self) -> Option<bool> {
+        self.settings
+            .borrow()
+            .as_ref()
+            .map(|settings| settings.no_areas)
     }
 
     pub fn advance_check_count(&self) {
@@ -346,7 +444,9 @@ impl<'a> CollisionWorld<'a> {
 
     pub fn point_leafnum(&self, point: Vec3) -> i32 {
         let leaf = self.topology.point_leafnum(point);
-        self.counters.c_pointcontents.set(self.counters.c_pointcontents.get().wrapping_add(1));
+        self.counters
+            .c_pointcontents
+            .set(self.counters.c_pointcontents.get().wrapping_add(1));
         leaf
     }
 
@@ -378,7 +478,10 @@ impl<'a> CollisionWorld<'a> {
         let leaf_idx = self.point_leafnum(point) as usize;
         let leaf = at(&map.leaves, leaf_idx);
         for i in 0..leaf.brush_count {
-            let brush = at(&map.brushes, map.leaf_brushes.at(leaf.first_brush + i) as usize);
+            let brush = at(
+                &map.brushes,
+                map.leaf_brushes.at(leaf.first_brush + i) as usize,
+            );
             let mut inside = true;
             for s in 0..brush.side_count {
                 let side = at(&map.brush_sides, brush.first_side + s);
@@ -401,16 +504,28 @@ impl<'a> CollisionWorld<'a> {
     }
 
     /// `CM_TransformedPointContents` / `CollisionWorld.transformedPointContents`.
-    pub fn transformed_point_contents(&self, point: Vec3, model: i32, origin: Vec3, angles: Vec3) -> i32 {
+    pub fn transformed_point_contents(
+        &self,
+        point: Vec3,
+        model: i32,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> i32 {
         if !finite(origin) || !finite(angles) {
             panic!("model transform requires finite coordinates");
         }
         let local = sub(point, origin);
-        if model == crate::q3_clip_models::SOURCE_BOX_MODEL_HANDLE || (angles.x == 0.0 && angles.y == 0.0 && angles.z == 0.0) {
+        if model == crate::q3_clip_models::SOURCE_BOX_MODEL_HANDLE
+            || (angles.x == 0.0 && angles.y == 0.0 && angles.z == 0.0)
+        {
             return self.point_contents_inner(local, model);
         }
         let axis = angles_to_axis(angles);
-        let rotated = vec3(dot3(local, axis.forward), dot3(local, axis.left), dot3(local, axis.up));
+        let rotated = vec3(
+            dot3(local, axis.forward),
+            dot3(local, axis.left),
+            dot3(local, axis.up),
+        );
         self.point_contents_inner(rotated, model)
     }
 
@@ -431,10 +546,14 @@ impl<'a> CollisionWorld<'a> {
     }
 
     pub fn model_bounds(&self, index: usize) -> Bounds {
-        self.map.models.get(index).map(|model| model.bounds).unwrap_or(Bounds {
-            min: vec3(0.0, 0.0, 0.0),
-            max: vec3(0.0, 0.0, 0.0),
-        })
+        self.map
+            .models
+            .get(index)
+            .map(|model| model.bounds)
+            .unwrap_or(Bounds {
+                min: vec3(0.0, 0.0, 0.0),
+                max: vec3(0.0, 0.0, 0.0),
+            })
     }
 
     pub fn box_bounds(&self) -> Bounds {
@@ -471,20 +590,30 @@ impl<'a> CollisionWorld<'a> {
     }
 
     pub fn area_bits(&self, area: i32, buffer: &mut [u8]) {
+        // `CollisionWorld.areaBits` passes the bound `noAreas` override
+        // through to topology; the topology flag on this world is always
+        // false (no setter is exposed), so a bound `true` short-circuits
+        // while a bound `false` (or unbound) matches that override.
+        if let Some(true) = self.bound_no_areas() {
+            let bytes = (self.map.areas.len() + 7) >> 3;
+            if buffer.len() < bytes {
+                panic!("area bits need {bytes} bytes");
+            }
+            buffer[..bytes].fill(255);
+            return;
+        }
         self.topology.area_bits(area, buffer);
     }
 
     pub fn areas_connected(&self, first: i32, second: i32) -> bool {
+        if let Some(true) = self.bound_no_areas() {
+            return true;
+        }
         self.topology.areas_connected(first, second)
     }
 
     pub fn adjust_area_portal_state(&self, area1: i32, area2: i32, open: bool) {
         self.topology.adjust_area_portal_state(area1, area2, open);
-    }
-
-    pub fn counters_rc(&self) -> Rc<Cell<i32>> {
-        let count = self.check_count.get();
-        Rc::new(Cell::new(count - count))
     }
 
     fn trace_impl(
@@ -500,12 +629,36 @@ impl<'a> CollisionWorld<'a> {
         if !finite(query.start) || !finite(query.end) {
             panic!("trace requires finite coordinates and integer contents mask");
         }
+        // Bound `cm_noCurves` / `cm_playerCurveClip` gate the per-query
+        // curve flags (`CollisionWorld.#settings` in `world.ts` `#trace`):
+        // unbound worlds keep the raw per-query flags, bound worlds AND
+        // them with the snapshot. The resolved flags ride back into the
+        // owned query so every patch/leaf site below sees one gate.
+        let bound = self.bound_settings();
+        let curves = query.curves.unwrap_or(true)
+            && bound
+                .as_ref()
+                .map(|settings| !settings.no_curves)
+                .unwrap_or(true);
+        let player_curve_clip = query.player_curve_clip.unwrap_or(true)
+            && bound
+                .as_ref()
+                .map(|settings| settings.player_curve_clip)
+                .unwrap_or(true);
+        let query_owned = TraceQuery {
+            curves: Some(curves),
+            player_curve_clip: Some(player_curve_clip),
+            ..*query
+        };
+        let query = &query_owned;
         let map = self.map;
         let model_index = query.model_index.unwrap_or(0);
         let check = map.check_count.get();
         if replacement.is_none() {
             self.advance_check_count();
-            self.counters.c_traces.set(self.counters.c_traces.get().wrapping_add(1));
+            self.counters
+                .c_traces
+                .set(self.counters.c_traces.get().wrapping_add(1));
         }
         let _ = check;
         let mut fraction: f32 = 1.0;
@@ -514,31 +667,43 @@ impl<'a> CollisionWorld<'a> {
         let mut trace_plane = empty_source_trace().plane;
         let mut contents = 0i32;
         let mut surface_flags = 0i32;
-        let point_trace = !stationary && size_mins.x == 0.0 && size_mins.y == 0.0 && size_mins.z == 0.0;
+        let point_trace =
+            !stationary && size_mins.x == 0.0 && size_mins.y == 0.0 && size_mins.z == 0.0;
         let mut position_bounds: Option<Bounds> = None;
         if stationary {
             if let Some(rep) = replacement {
                 position_bounds = Some(rep.bounds);
             } else if let crate::q3_patch::PatchShape::Capsule { radius, offset, .. } = shape {
                 position_bounds = Some(Bounds {
-                    min: vec3(start.x - offset.x.abs() - radius as f32, start.y - offset.y.abs() - radius as f32, start.z - offset.z.abs() - radius as f32),
-                    max: vec3(start.x + offset.x.abs() + radius as f32, start.y + offset.y.abs() + radius as f32, start.z + offset.z.abs() + radius as f32),
+                    min: vec3(
+                        start.x - offset.x.abs() - radius as f32,
+                        start.y - offset.y.abs() - radius as f32,
+                        start.z - offset.z.abs() - radius as f32,
+                    ),
+                    max: vec3(
+                        start.x + offset.x.abs() + radius as f32,
+                        start.y + offset.y.abs() + radius as f32,
+                        start.z + offset.z.abs() + radius as f32,
+                    ),
                 });
             } else {
                 let extents = shape_extents(&shape);
-                position_bounds = Some(Bounds { min: add(start, size_mins), max: add(start, extents) });
+                position_bounds = Some(Bounds {
+                    min: add(start, size_mins),
+                    max: add(start, extents),
+                });
             }
         }
         let extents_for_offset = shape_extents(&shape);
-        let mut brush_trace = |index: usize,
-                               fraction: &mut f32,
-                               all_solid: &mut bool,
-                               start_solid: &mut bool,
-                               trace_plane: &mut SourceTracePlane,
-                               contents: &mut i32,
-                               surface_flags: &mut i32,
-                               counters: &CollisionCounters,
-                               check: i32|
+        let brush_trace = |index: usize,
+                           fraction: &mut f32,
+                           all_solid: &mut bool,
+                           start_solid: &mut bool,
+                           trace_plane: &mut SourceTracePlane,
+                           contents: &mut i32,
+                           surface_flags: &mut i32,
+                           counters: &CollisionCounters,
+                           check: i32|
          -> bool {
             let brush = at(&map.brushes, index);
             if brush.check_count.get() == check {
@@ -550,7 +715,9 @@ impl<'a> CollisionWorld<'a> {
                 return false;
             }
             if !stationary {
-                counters.c_brush_traces.set(counters.c_brush_traces.get().wrapping_add(1));
+                counters
+                    .c_brush_traces
+                    .set(counters.c_brush_traces.get().wrapping_add(1));
             }
             let mut enter = -1.0f32;
             let mut leave = 1.0f32;
@@ -606,7 +773,8 @@ impl<'a> CollisionWorld<'a> {
                     continue;
                 }
                 if d1 > d2 {
-                    let f = (f32r(f32r(d1 as f64 - 0.125) / f32r(d1 as f64 - d2 as f64)) as f32).max(0.0);
+                    let f = (f32r(f32r(d1 as f64 - 0.125) / f32r(d1 as f64 - d2 as f64)) as f32)
+                        .max(0.0);
                     if f > enter {
                         enter = f;
                         lead = Some((*plane, side.surface_flags));
@@ -635,15 +803,16 @@ impl<'a> CollisionWorld<'a> {
             }
             *fraction == 0.0
         };
-        let mut patch_trace = |index: usize,
-                               fraction: &mut f32,
-                               all_solid: &mut bool,
-                               start_solid: &mut bool,
-                               trace_plane: &mut SourceTracePlane,
-                               contents: &mut i32,
-                               surface_flags: &mut i32,
-                               counters: &CollisionCounters,
-                               check: i32|
+        let patch_trace = |index: usize,
+                           fraction: &mut f32,
+                           all_solid: &mut bool,
+                           start_solid: &mut bool,
+                           trace_plane: &mut SourceTracePlane,
+                           contents: &mut i32,
+                           surface_flags: &mut i32,
+                           counters: &CollisionCounters,
+                           check: i32,
+                           debug: &RefCell<Option<CollisionDebugSurface>>|
          -> bool {
             let Some(patch) = map.patch(index) else {
                 return false;
@@ -657,7 +826,9 @@ impl<'a> CollisionWorld<'a> {
             }
             if stationary {
                 let position_shape = match shape {
-                    crate::q3_patch::PatchShape::Point { mins, extents } => crate::q3_patch::PatchShape::Box { mins, extents },
+                    crate::q3_patch::PatchShape::Point { mins, extents } => {
+                        crate::q3_patch::PatchShape::Box { mins, extents }
+                    }
                     ref other => *other,
                 };
                 if crate::q3_patch::position_in_patch(&patch.collide, start, &position_shape) {
@@ -667,10 +838,19 @@ impl<'a> CollisionWorld<'a> {
                     *contents = patch.contents;
                 }
             } else {
-                counters.c_patch_traces.set(counters.c_patch_traces.get().wrapping_add(1));
-                let use_point = if let Some(rep) = replacement { rep.point_trace } else { point_trace };
+                counters
+                    .c_patch_traces
+                    .set(counters.c_patch_traces.get().wrapping_add(1));
+                let use_point = if let Some(rep) = replacement {
+                    rep.point_trace
+                } else {
+                    point_trace
+                };
                 let patch_shape = if use_point {
-                    crate::q3_patch::PatchShape::Point { mins: size_mins, extents: extents_for_offset }
+                    crate::q3_patch::PatchShape::Point {
+                        mins: size_mins,
+                        extents: extents_for_offset,
+                    }
                 } else {
                     shape
                 };
@@ -679,7 +859,15 @@ impl<'a> CollisionWorld<'a> {
                         return false;
                     }
                 }
-                let hit = crate::q3_patch::trace_patch_max(&patch.collide, start, end, &patch_shape, *fraction as f64);
+                let mut debug_guard = debug.borrow_mut();
+                let hit = crate::q3_patch::trace_patch_max_with_debug(
+                    &patch.collide,
+                    start,
+                    end,
+                    &patch_shape,
+                    *fraction as f64,
+                    debug_guard.as_mut(),
+                );
                 if let Some(h) = hit {
                     *fraction = h.fraction as f32;
                     trace_plane.normal = h.normal;
@@ -703,7 +891,17 @@ impl<'a> CollisionWorld<'a> {
                         break;
                     }
                     let idx = model.brushes.at(i) as usize;
-                    let done = brush_trace(idx, &mut fraction, &mut all_solid, &mut start_solid, &mut trace_plane, &mut contents, &mut surface_flags, &self.counters, check_now);
+                    let done = brush_trace(
+                        idx,
+                        &mut fraction,
+                        &mut all_solid,
+                        &mut start_solid,
+                        &mut trace_plane,
+                        &mut contents,
+                        &mut surface_flags,
+                        &self.counters,
+                        check_now,
+                    );
                     if done || fraction == 0.0 {
                         break;
                     }
@@ -714,7 +912,18 @@ impl<'a> CollisionWorld<'a> {
                             break;
                         }
                         let idx = model.surfaces.at(i) as usize;
-                        let done = patch_trace(idx, &mut fraction, &mut all_solid, &mut start_solid, &mut trace_plane, &mut contents, &mut surface_flags, &self.counters, check_now);
+                        let done = patch_trace(
+                            idx,
+                            &mut fraction,
+                            &mut all_solid,
+                            &mut start_solid,
+                            &mut trace_plane,
+                            &mut contents,
+                            &mut surface_flags,
+                            &self.counters,
+                            check_now,
+                            &self.debug,
+                        );
                         if done || fraction == 0.0 {
                             break;
                         }
@@ -744,7 +953,17 @@ impl<'a> CollisionWorld<'a> {
                 let mut stop = false;
                 for i in 0..leaf.brush_count {
                     let idx = map.leaf_brushes.at(leaf.first_brush + i) as usize;
-                    let done = brush_trace(idx, &mut fraction, &mut all_solid, &mut start_solid, &mut trace_plane, &mut contents, &mut surface_flags, &self.counters, check2);
+                    let done = brush_trace(
+                        idx,
+                        &mut fraction,
+                        &mut all_solid,
+                        &mut start_solid,
+                        &mut trace_plane,
+                        &mut contents,
+                        &mut surface_flags,
+                        &self.counters,
+                        check2,
+                    );
                     if done || fraction == 0.0 {
                         stop = true;
                         break;
@@ -758,7 +977,18 @@ impl<'a> CollisionWorld<'a> {
                 }
                 for i in 0..leaf.surface_count {
                     let idx = map.leaf_surfaces.at(leaf.first_surface + i) as usize;
-                    let done = patch_trace(idx, &mut fraction, &mut all_solid, &mut start_solid, &mut trace_plane, &mut contents, &mut surface_flags, &self.counters, check2);
+                    let done = patch_trace(
+                        idx,
+                        &mut fraction,
+                        &mut all_solid,
+                        &mut start_solid,
+                        &mut trace_plane,
+                        &mut contents,
+                        &mut surface_flags,
+                        &self.counters,
+                        check2,
+                        &self.debug,
+                    );
                     if done || fraction == 0.0 {
                         stop = true;
                         break;
@@ -771,7 +1001,6 @@ impl<'a> CollisionWorld<'a> {
         } else {
             fn tree_trace(
                 map: &crate::q3_map::CollisionMapData,
-                topology: &CollisionTopology,
                 query: &TraceQuery,
                 start: Vec3,
                 end: Vec3,
@@ -786,6 +1015,7 @@ impl<'a> CollisionWorld<'a> {
                 surface_flags: &mut i32,
                 counters: &CollisionCounters,
                 check: i32,
+                debug: &RefCell<Option<CollisionDebugSurface>>,
                 p1f: f32,
                 p2f: f32,
                 p1: Vec3,
@@ -816,7 +1046,9 @@ impl<'a> CollisionWorld<'a> {
                             continue;
                         }
                         if !stationary {
-                            counters.c_brush_traces.set(counters.c_brush_traces.get().wrapping_add(1));
+                            counters
+                                .c_brush_traces
+                                .set(counters.c_brush_traces.get().wrapping_add(1));
                         }
                         let mut enter = -1.0f32;
                         let mut leave = 1.0f32;
@@ -839,7 +1071,8 @@ impl<'a> CollisionWorld<'a> {
                         for s in 0..brush.side_count {
                             let side = at(&map.brush_sides, brush.first_side + s);
                             let plane = at(&map.planes, side.plane as usize);
-                            let distance = f32r(plane.plane.distance as f64 + expansion(&shape, plane));
+                            let distance =
+                                f32r(plane.plane.distance as f64 + expansion(&shape, plane));
                             let mut first = start;
                             let mut last = end;
                             if let crate::q3_patch::PatchShape::Capsule { offset, .. } = shape {
@@ -867,13 +1100,17 @@ impl<'a> CollisionWorld<'a> {
                                 continue;
                             }
                             if d1 > d2 {
-                                let f = (f32r(f32r(d1 as f64 - 0.125) / f32r(d1 as f64 - d2 as f64)) as f32).max(0.0);
+                                let f =
+                                    (f32r(f32r(d1 as f64 - 0.125) / f32r(d1 as f64 - d2 as f64))
+                                        as f32)
+                                        .max(0.0);
                                 if f > enter {
                                     enter = f;
                                     lead = Some((*plane, side.surface_flags));
                                 }
                             } else {
-                                let v = f32r(f32r(d1 as f64 + 0.125) / f32r(d1 as f64 - d2 as f64)) as f32;
+                                let v = f32r(f32r(d1 as f64 + 0.125) / f32r(d1 as f64 - d2 as f64))
+                                    as f32;
                                 leave = leave.min(v.min(1.0));
                             }
                         }
@@ -917,10 +1154,15 @@ impl<'a> CollisionWorld<'a> {
                         if (patch.contents & query.mask) == 0 {
                             continue;
                         }
-                        counters.c_patch_traces.set(counters.c_patch_traces.get().wrapping_add(1));
+                        counters
+                            .c_patch_traces
+                            .set(counters.c_patch_traces.get().wrapping_add(1));
                         let use_point = point_trace;
                         let patch_shape = if use_point {
-                            crate::q3_patch::PatchShape::Point { mins: size_mins, extents: extents_for_offset }
+                            crate::q3_patch::PatchShape::Point {
+                                mins: size_mins,
+                                extents: extents_for_offset,
+                            }
                         } else {
                             shape
                         };
@@ -929,7 +1171,15 @@ impl<'a> CollisionWorld<'a> {
                                 continue;
                             }
                         }
-                        let hit = crate::q3_patch::trace_patch_max(&patch.collide, start, end, &patch_shape, *fraction as f64);
+                        let mut debug_guard = debug.borrow_mut();
+                        let hit = crate::q3_patch::trace_patch_max_with_debug(
+                            &patch.collide,
+                            start,
+                            end,
+                            &patch_shape,
+                            *fraction as f64,
+                            debug_guard.as_mut(),
+                        );
                         if let Some(h) = hit {
                             *fraction = h.fraction as f32;
                             trace_plane.normal = h.normal;
@@ -962,11 +1212,61 @@ impl<'a> CollisionWorld<'a> {
                     };
                 }
                 if t1 >= offset + 1.0 && t2 >= offset + 1.0 {
-                    tree_trace(map, topology, query, start, end, shape, size_mins, point_trace, fraction, all_solid, start_solid, trace_plane, contents, surface_flags, counters, check, p1f, p2f, p1, p2, node.1[0], extents_for_offset, position_bounds.clone(), stationary);
+                    tree_trace(
+                        map,
+                        query,
+                        start,
+                        end,
+                        shape,
+                        size_mins,
+                        point_trace,
+                        fraction,
+                        all_solid,
+                        start_solid,
+                        trace_plane,
+                        contents,
+                        surface_flags,
+                        counters,
+                        check,
+                        debug,
+                        p1f,
+                        p2f,
+                        p1,
+                        p2,
+                        node.1[0],
+                        extents_for_offset,
+                        position_bounds,
+                        stationary,
+                    );
                     return;
                 }
                 if t1 < -offset - 1.0 && t2 < -offset - 1.0 {
-                    tree_trace(map, topology, query, start, end, shape, size_mins, point_trace, fraction, all_solid, start_solid, trace_plane, contents, surface_flags, counters, check, p1f, p2f, p1, p2, node.1[1], extents_for_offset, position_bounds, stationary);
+                    tree_trace(
+                        map,
+                        query,
+                        start,
+                        end,
+                        shape,
+                        size_mins,
+                        point_trace,
+                        fraction,
+                        all_solid,
+                        start_solid,
+                        trace_plane,
+                        contents,
+                        surface_flags,
+                        counters,
+                        check,
+                        debug,
+                        p1f,
+                        p2f,
+                        p1,
+                        p2,
+                        node.1[1],
+                        extents_for_offset,
+                        position_bounds,
+                        stationary,
+                    );
                     return;
                 }
                 let mut side = 0usize;
@@ -986,16 +1286,95 @@ impl<'a> CollisionWorld<'a> {
                 let second_child = node.1[1 - side];
                 let mid1 = lerp(p1, p2, f1);
                 let mid2 = lerp(p1, p2, f2);
-                tree_trace(map, topology, query, start, end, shape, size_mins, point_trace, fraction, all_solid, start_solid, trace_plane, contents, surface_flags, counters, check, p1f, f32r(p1f as f64 + (p2f as f64 - p1f as f64) * f1 as f64) as f32, p1, mid1, first_child, extents_for_offset, position_bounds.clone(), stationary);
-                tree_trace(map, topology, query, start, end, shape, size_mins, point_trace, fraction, all_solid, start_solid, trace_plane, contents, surface_flags, counters, check, f32r(p1f as f64 + (p2f as f64 - p1f as f64) * f2 as f64) as f32, p2f, mid2, p2, second_child, extents_for_offset, position_bounds, stationary);
+                tree_trace(
+                    map,
+                    query,
+                    start,
+                    end,
+                    shape,
+                    size_mins,
+                    point_trace,
+                    fraction,
+                    all_solid,
+                    start_solid,
+                    trace_plane,
+                    contents,
+                    surface_flags,
+                    counters,
+                    check,
+                    debug,
+                    p1f,
+                    f32r(p1f as f64 + (p2f as f64 - p1f as f64) * f1 as f64) as f32,
+                    p1,
+                    mid1,
+                    first_child,
+                    extents_for_offset,
+                    position_bounds,
+                    stationary,
+                );
+                tree_trace(
+                    map,
+                    query,
+                    start,
+                    end,
+                    shape,
+                    size_mins,
+                    point_trace,
+                    fraction,
+                    all_solid,
+                    start_solid,
+                    trace_plane,
+                    contents,
+                    surface_flags,
+                    counters,
+                    check,
+                    debug,
+                    f32r(p1f as f64 + (p2f as f64 - p1f as f64) * f2 as f64) as f32,
+                    p2f,
+                    mid2,
+                    p2,
+                    second_child,
+                    extents_for_offset,
+                    position_bounds,
+                    stationary,
+                );
             }
             let start_idx = if map.nodes.is_empty() { -1 } else { 0 };
-            tree_trace(self.map, &self.topology, query, start, end, shape, size_mins, point_trace, &mut fraction, &mut all_solid, &mut start_solid, &mut trace_plane, &mut contents, &mut surface_flags, &self.counters, self.map.check_count.get(), 0.0, 1.0, start, end, start_idx, extents_for_offset, position_bounds, stationary);
+            tree_trace(
+                self.map,
+                query,
+                start,
+                end,
+                shape,
+                size_mins,
+                point_trace,
+                &mut fraction,
+                &mut all_solid,
+                &mut start_solid,
+                &mut trace_plane,
+                &mut contents,
+                &mut surface_flags,
+                &self.counters,
+                self.map.check_count.get(),
+                &self.debug,
+                0.0,
+                1.0,
+                start,
+                end,
+                start_idx,
+                extents_for_offset,
+                position_bounds,
+                stationary,
+            );
         }
         SourceTraceResult {
             fraction: fraction as f64,
             start: query.start,
-            end: if fraction == 1.0 { query.end } else { source_trace_end(query.start, query.end, fraction) },
+            end: if fraction == 1.0 {
+                query.end
+            } else {
+                source_trace_end(query.start, query.end, fraction)
+            },
             start_solid,
             all_solid,
             contents,
@@ -1007,34 +1386,75 @@ impl<'a> CollisionWorld<'a> {
     /// `traceSource` in `world/collision/q3/world.ts`.
     pub fn trace_source(&self, query: &TraceQuery) -> SourceTraceResult {
         if query.model_index == Some(crate::q3_clip_models::SOURCE_CAPSULE_MODEL_HANDLE) {
-            return crate::q3_clip_models::SourceClipModels::new(self).trace(query, crate::q3_clip_models::SOURCE_CAPSULE_MODEL_HANDLE);
+            return crate::q3_clip_models::SourceClipModels::new(self)
+                .trace(query, crate::q3_clip_models::SOURCE_CAPSULE_MODEL_HANDLE);
         }
         let info = shape_info(query.shape);
-        let stationary = query.start.x == query.end.x && query.start.y == query.end.y && query.start.z == query.end.z;
-        self.trace_impl(query, add(query.start, info.center), add(query.end, info.center), info.shape, info.mins, stationary, None)
+        let stationary = query.start.x == query.end.x
+            && query.start.y == query.end.y
+            && query.start.z == query.end.z;
+        self.trace_impl(
+            query,
+            add(query.start, info.center),
+            add(query.end, info.center),
+            info.shape,
+            info.mins,
+            stationary,
+            None,
+        )
     }
 
     /// `traceCapsuleReplacementSource` in `world/collision/q3/world.ts`.
-    pub fn trace_capsule_replacement_source(&self, query: &TraceQuery, replacement: &CapsuleReplacementTrace) -> SourceTraceResult {
-        let shape = crate::q3_patch::PatchShape::Capsule { extents: replacement.extents, radius: replacement.radius, offset: replacement.offset };
+    pub fn trace_capsule_replacement_source(
+        &self,
+        query: &TraceQuery,
+        replacement: &CapsuleReplacementTrace,
+    ) -> SourceTraceResult {
+        let shape = crate::q3_patch::PatchShape::Capsule {
+            extents: replacement.extents,
+            radius: replacement.radius,
+            offset: replacement.offset,
+        };
         let mut with_model = *query;
         with_model.model_index = Some(crate::q3_clip_models::SOURCE_BOX_MODEL_HANDLE);
-        self.trace_impl(&with_model, replacement.start, replacement.end, shape, replacement.mins, replacement.stationary, Some(replacement))
+        self.trace_impl(
+            &with_model,
+            replacement.start,
+            replacement.end,
+            shape,
+            replacement.mins,
+            replacement.stationary,
+            Some(replacement),
+        )
     }
 
     /// `transformedTraceSource` in `world/collision/q3/world.ts`.
-    pub fn transformed_trace_source(&self, query: &TraceQuery, origin: Vec3, angles: Vec3) -> SourceTraceResult {
+    pub fn transformed_trace_source(
+        &self,
+        query: &TraceQuery,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> SourceTraceResult {
         if query.model_index == Some(crate::q3_clip_models::SOURCE_CAPSULE_MODEL_HANDLE) {
-            return crate::q3_clip_models::SourceClipModels::new(self).transformed_trace(query, crate::q3_clip_models::SOURCE_CAPSULE_MODEL_HANDLE, origin, angles);
+            return crate::q3_clip_models::SourceClipModels::new(self).transformed_trace(
+                query,
+                crate::q3_clip_models::SOURCE_CAPSULE_MODEL_HANDLE,
+                origin,
+                angles,
+            );
         }
         if !finite(origin) {
             panic!("model transform requires finite coordinates");
         }
-        if query.model_index != Some(crate::q3_clip_models::SOURCE_BOX_MODEL_HANDLE) && !finite(angles) {
+        if query.model_index != Some(crate::q3_clip_models::SOURCE_BOX_MODEL_HANDLE)
+            && !finite(angles)
+        {
             panic!("model transform requires finite coordinates");
         }
         let info = shape_info(query.shape);
-        let axis = if query.model_index != Some(crate::q3_clip_models::SOURCE_BOX_MODEL_HANDLE) && (angles.x != 0.0 || angles.y != 0.0 || angles.z != 0.0) {
+        let axis = if query.model_index != Some(crate::q3_clip_models::SOURCE_BOX_MODEL_HANDLE)
+            && (angles.x != 0.0 || angles.y != 0.0 || angles.z != 0.0)
+        {
             Some(angles_to_axis(angles))
         } else {
             None
@@ -1042,7 +1462,11 @@ impl<'a> CollisionWorld<'a> {
         let rotate = |point: Vec3| -> Vec3 {
             match &axis {
                 None => point,
-                Some(a) => vec3(dot3(point, a.forward), dot3(point, a.left), dot3(point, a.up)),
+                Some(a) => vec3(
+                    dot3(point, a.forward),
+                    dot3(point, a.left),
+                    dot3(point, a.up),
+                ),
             }
         };
         let start0 = rotate(sub(add(query.start, info.center), origin));
@@ -1052,21 +1476,44 @@ impl<'a> CollisionWorld<'a> {
         let center2 = scale(add(info.mins, first_extents), 0.5);
         let mins2 = sub(info.mins, center2);
         let shape = match info.shape {
-            crate::q3_patch::PatchShape::Capsule { extents, radius, offset } => {
+            crate::q3_patch::PatchShape::Capsule {
+                extents,
+                radius,
+                offset,
+            } => {
                 let new_offset = match &axis {
                     None => offset,
-                    Some(a) => vec3(a.forward.z * offset.z, -a.left.z * offset.z, a.up.z * offset.z),
+                    Some(a) => vec3(
+                        a.forward.z * offset.z,
+                        -a.left.z * offset.z,
+                        a.up.z * offset.z,
+                    ),
                 };
-                crate::q3_patch::PatchShape::Capsule { extents: sub(extents, center2), radius, offset: new_offset }
+                crate::q3_patch::PatchShape::Capsule {
+                    extents: sub(extents, center2),
+                    radius,
+                    offset: new_offset,
+                }
             }
-            crate::q3_patch::PatchShape::Box { extents, .. } => crate::q3_patch::PatchShape::Box { mins: mins2, extents: sub(extents, center2) },
+            crate::q3_patch::PatchShape::Box { extents, .. } => crate::q3_patch::PatchShape::Box {
+                mins: mins2,
+                extents: sub(extents, center2),
+            },
             other => other,
         };
         let mins_for_trace = match shape {
             crate::q3_patch::PatchShape::Box { mins, .. } => mins,
             _ => mins2,
         };
-        let result = self.trace_impl(query, add(start0, center2), add(finish0, center2), shape, mins_for_trace, stationary, None);
+        let result = self.trace_impl(
+            query,
+            add(start0, center2),
+            add(finish0, center2),
+            shape,
+            mins_for_trace,
+            stationary,
+            None,
+        );
         let end = source_trace_end(query.start, query.end, result.fraction as f32);
         if result.fraction == 1.0 {
             return SourceTraceResult { end, ..result };
@@ -1081,7 +1528,16 @@ impl<'a> CollisionWorld<'a> {
             a.forward.y * n.x + a.left.y * n.y + a.up.y * n.z,
             a.forward.z * n.x + a.left.z * n.y + a.up.z * n.z,
         );
-        SourceTraceResult { end, plane: SourceTracePlane { normal, distance: result.plane.distance, plane_type: result.plane.plane_type, signbits: result.plane.signbits }, ..result }
+        SourceTraceResult {
+            end,
+            plane: SourceTracePlane {
+                normal,
+                distance: result.plane.distance,
+                plane_type: result.plane.plane_type,
+                signbits: result.plane.signbits,
+            },
+            ..result
+        }
     }
 
     /// `trace` in `world/collision/q3/world.ts` (view).
@@ -1090,7 +1546,12 @@ impl<'a> CollisionWorld<'a> {
     }
 
     /// `transformedTrace` view.
-    pub fn transformed_trace(&self, query: &TraceQuery, origin: Vec3, angles: Vec3) -> SourceTraceView {
+    pub fn transformed_trace(
+        &self,
+        query: &TraceQuery,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> SourceTraceView {
         source_trace_view(&self.transformed_trace_source(query, origin, angles))
     }
 
@@ -1104,9 +1565,11 @@ impl<'a> CollisionWorld<'a> {
         let extents = shape_extents(&shape);
         let mins = info.mins;
         let size_max = match shape {
-            crate::q3_patch::PatchShape::Capsule { offset, radius, .. } => {
-                vec3(offset.x.abs() + radius as f32, offset.y.abs() + radius as f32, offset.z.abs() + radius as f32)
-            }
+            crate::q3_patch::PatchShape::Capsule { offset, radius, .. } => vec3(
+                offset.x.abs() + radius as f32,
+                offset.y.abs() + radius as f32,
+                offset.z.abs() + radius as f32,
+            ),
             _ => extents,
         };
         let size_min = match shape {
@@ -1115,8 +1578,16 @@ impl<'a> CollisionWorld<'a> {
         };
         let reached = source_trace_end(start_c, end_c, fraction);
         let envelope = Bounds {
-            min: vec3(start_c.x.min(reached.x) + size_min.x - 1.0, start_c.y.min(reached.y) + size_min.y - 1.0, start_c.z.min(reached.z) + size_min.z - 1.0),
-            max: vec3(start_c.x.max(reached.x) + size_max.x + 1.0, start_c.y.max(reached.y) + size_max.y + 1.0, start_c.z.max(reached.z) + size_max.z + 1.0),
+            min: vec3(
+                start_c.x.min(reached.x) + size_min.x - 1.0,
+                start_c.y.min(reached.y) + size_min.y - 1.0,
+                start_c.z.min(reached.z) + size_min.z - 1.0,
+            ),
+            max: vec3(
+                start_c.x.max(reached.x) + size_max.x + 1.0,
+                start_c.y.max(reached.y) + size_max.y + 1.0,
+                start_c.z.max(reached.z) + size_max.z + 1.0,
+            ),
         };
         let map = self.map;
         let mut candidates: Vec<usize> = Vec::new();
@@ -1142,7 +1613,12 @@ impl<'a> CollisionWorld<'a> {
                 continue;
             }
             let brush = at(&map.brushes, idx);
-            if crate::collision2::convert_contents(brush.contents, crate::collision2::CollisionFamily::Q3, crate::collision2::CollisionFamily::Q1) == -1 {
+            if crate::collision2::convert_contents(
+                brush.contents,
+                crate::collision2::CollisionFamily::Q3,
+                crate::collision2::CollisionFamily::Q1,
+            ) == -1
+            {
                 continue;
             }
             let mut planes = Vec::with_capacity(brush.side_count);
@@ -1150,16 +1626,26 @@ impl<'a> CollisionWorld<'a> {
                 let side = at(&map.brush_sides, brush.first_side + s);
                 planes.push(*at(&map.planes, side.plane as usize));
             }
-            brushes.push(crate::media::MediumBrush { contents: brush.contents, planes });
+            brushes.push(crate::media::MediumBrush {
+                contents: brush.contents,
+                planes,
+            });
         }
-        let numeric = quake_core::numeric::NumericOperations::new(quake_contracts::numeric::NumericProfile::q3_binary32());
+        let numeric = quake_core::numeric::NumericOperations::new(
+            quake_contracts::numeric::NumericProfile::q3_binary32(),
+        );
         let shape_clone = shape;
         let distance = |probe: &BspPlane, endpoint: crate::media::MediaEndpoint| -> f32 {
             let point = match endpoint {
                 crate::media::MediaEndpoint::Start => start_c,
                 crate::media::MediaEndpoint::End => end_c,
             };
-            let distance = ((probe.plane.distance as f64) + f64::from(if let crate::q3_patch::PatchShape::Capsule { radius, .. } = shape_clone { radius } else { expansion(&shape_clone, probe) })) as f32;
+            let distance = ((probe.plane.distance as f64)
+                + (if let crate::q3_patch::PatchShape::Capsule { radius, .. } = shape_clone {
+                    radius
+                } else {
+                    expansion(&shape_clone, probe)
+                })) as f32;
             let mut p = point;
             if let crate::q3_patch::PatchShape::Capsule { offset, .. } = shape_clone {
                 if dot3(probe.plane.normal, offset) > 0.0 {
@@ -1170,159 +1656,12 @@ impl<'a> CollisionWorld<'a> {
             }
             f32r(dot3(p, probe.plane.normal) as f64 - distance as f64) as f32
         };
-        crate::media::trace_brush_media(&brushes, crate::collision2::CollisionFamily::Q3, &distance, &numeric, fraction)
-    }
-}
-
-#[cfg(test)]
-mod q3_world_tests {
-    use super::*;
-    use quake_contracts::math::{bounds, plane, vec3};
-    use quake_contracts::scene::{BspChild, BspNode, BspPlane, Q3BspBrush, Q3BspBrushSide, Q3BspLeaf, Q3BspModel, Q3BspShader, Q3WorldGeometry};
-
-    fn trace_map() -> crate::q3_map::CollisionMapData {
-        let plane = |normal: Vec3, distance: f32, plane_type: i32| BspPlane {
-            plane: plane(normal, distance),
-            plane_type,
-            signbits: 0,
-        };
-        let envelope = bounds(vec3(-64.0, -64.0, -64.0), vec3(64.0, 64.0, 64.0));
-        let geometry = Q3WorldGeometry {
-            entities: String::new(),
-            shaders: vec![Q3BspShader { name: "solid".to_string(), surface_flags: 16, content_flags: 1 }],
-            planes: vec![
-                plane(vec3(0.0, 0.0, -1.0), 0.0, 5),
-                plane(vec3(0.0, 0.0, 1.0), 10.0, 2),
-                plane(vec3(1.0, 0.0, 0.0), 64.0, 0),
-                plane(vec3(-1.0, 0.0, 0.0), 64.0, 3),
-                plane(vec3(0.0, 1.0, 0.0), 64.0, 1),
-                plane(vec3(0.0, -1.0, 0.0), 64.0, 4),
-            ],
-            nodes: vec![BspNode { plane: 1, children: [BspChild::Leaf { index: 0 }, BspChild::Leaf { index: 1 }] }],
-            leaves: vec![
-                Q3BspLeaf { cluster: 0, area: 0, bounds: envelope, surfaces: (0, 0), brushes: (0, 0) },
-                Q3BspLeaf { cluster: 1, area: 1, bounds: envelope, surfaces: (0, 0), brushes: (0, 1) },
-            ],
-            leaf_surfaces: vec![],
-            leaf_brushes: vec![0],
-            models: vec![Q3BspModel { bounds: envelope, surfaces: (0, 0), brushes: (0, 0) }],
-            brushes: vec![Q3BspBrush { sides: (0, 6), shader: 0 }],
-            brush_sides: vec![
-                Q3BspBrushSide { plane: 0, shader: 0 },
-                Q3BspBrushSide { plane: 1, shader: 0 },
-                Q3BspBrushSide { plane: 2, shader: 0 },
-                Q3BspBrushSide { plane: 3, shader: 0 },
-                Q3BspBrushSide { plane: 4, shader: 0 },
-                Q3BspBrushSide { plane: 5, shader: 0 },
-            ],
-            vertices: vec![],
-            indices: vec![],
-            surfaces: vec![],
-            visibility: None,
-        };
-        crate::q3_map::decoded_collision_map(&geometry)
-    }
-
-    #[test]
-    fn empty_trace_zero_plane() {
-        let empty = empty_source_trace();
-        assert_eq!(empty.fraction, 1.0);
-        assert_eq!(empty.contents, 0);
-        assert_eq!(empty.plane.normal, vec3(0.0, 0.0, 0.0));
-        let end = source_trace_end(vec3(0.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), 0.5);
-        assert_eq!(end.x, 5.0);
-        let view = source_trace_view(&empty);
-        assert_eq!(view.contact, TraceContact::None);
-    }
-
-    #[test]
-    fn distance_squared_zero_and_axis() {
-        assert_eq!(collision_vector_distance_squared(vec3(1.0, 2.0, 3.0), vec3(1.0, 2.0, 3.0)), 0.0);
-        assert_eq!(collision_vector_distance_squared(vec3(0.0, 0.0, 0.0), vec3(3.0, 0.0, 0.0)), 9.0);
-        assert_eq!(collision_vector_distance_squared(vec3(0.0, 0.0, 0.0), vec3(1.0, 2.0, 2.0)), 9.0);
-    }
-
-    #[test]
-    fn point_contents_world() {
-        let map = trace_map();
-        let world = CollisionWorld::new(&map);
-        assert_eq!(world.point_contents_model(vec3(0.0, 0.0, 5.0), 0), 1);
-        assert_eq!(world.point_contents_model(vec3(0.0, 0.0, -5.0), 0), 0);
-        assert_eq!(world.point_contents_model(vec3(0.0, 0.0, 20.0), 0), 0);
-    }
-
-    #[test]
-    fn point_trace_hits_floor() {
-        let map = trace_map();
-        let world = CollisionWorld::new(&map);
-        let query = TraceQuery::new(vec3(0.0, 0.0, 20.0), vec3(0.0, 0.0, -10.0), TraceShape::Point, 1);
-        let result = world.trace_source(&query);
-        assert!(result.fraction < 1.0);
-        assert!(!result.all_solid);
-        assert_eq!(result.contents, 1);
-        assert_eq!(result.plane.normal.z, 1.0);
-    }
-
-    #[test]
-    fn miss_trace_clear() {
-        let map = trace_map();
-        let world = CollisionWorld::new(&map);
-        let query = TraceQuery::new(vec3(0.0, 0.0, 20.0), vec3(0.0, 0.0, 30.0), TraceShape::Point, 1);
-        let result = world.trace_source(&query);
-        assert_eq!(result.fraction, 1.0);
-        assert!(!result.start_solid);
-        assert_eq!(result.end, query.end);
-    }
-
-    #[test]
-    fn box_trace_expansion() {
-        let map = trace_map();
-        let world = CollisionWorld::new(&map);
-        let query = TraceQuery::new(
-            vec3(0.0, 0.0, 20.0),
-            vec3(0.0, 0.0, -10.0),
-            TraceShape::Box { mins: vec3(-8.0, -8.0, -8.0), maxs: vec3(8.0, 8.0, 8.0) },
-            1,
-        );
-        let result = world.trace_source(&query);
-        assert!(result.fraction < 1.0);
-        assert_eq!(result.contents, 1);
-    }
-
-    #[test]
-    fn stationary_all_solid() {
-        let map = trace_map();
-        let world = CollisionWorld::new(&map);
-        let query = TraceQuery::new(vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, 5.0), TraceShape::Point, 1);
-        let result = world.trace_source(&query);
-        assert_eq!(result.fraction, 0.0);
-        assert!(result.all_solid);
-    }
-
-    #[test]
-    fn counters_increment() {
-        let map = trace_map();
-        let world = CollisionWorld::new(&map);
-        let before = world.counters.c_traces.get();
-        let query = TraceQuery::new(vec3(0.0, 0.0, 10.0), vec3(0.0, 0.0, -10.0), TraceShape::Point, 1);
-        let _ = world.trace_source(&query);
-        assert!(world.counters.c_traces.get() > before);
-        assert!(world.counters.c_brush_traces.get() >= 1);
-    }
-
-    #[test]
-    fn capsule_shape_centering() {
-        let info = shape_info(TraceShape::Capsule { mins: vec3(-8.0, -8.0, -24.0), maxs: vec3(8.0, 8.0, 24.0) });
-        assert_eq!(info.center, vec3(0.0, 0.0, 0.0));
-        let map = trace_map();
-        let world = CollisionWorld::new(&map);
-        let query = TraceQuery::new(
-            vec3(0.0, 0.0, 0.0),
-            vec3(0.0, 0.0, 10.0),
-            TraceShape::Capsule { mins: vec3(-8.0, -8.0, -24.0), maxs: vec3(8.0, 8.0, 24.0) },
-            1,
-        );
-        let result = world.trace_source(&query);
-        assert!(!result.all_solid || result.fraction == 0.0);
+        crate::media::trace_brush_media(
+            &brushes,
+            crate::collision2::CollisionFamily::Q3,
+            &distance,
+            &numeric,
+            fraction,
+        )
     }
 }

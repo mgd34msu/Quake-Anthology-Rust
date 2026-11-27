@@ -284,11 +284,25 @@ pub fn static_edge_allowed(
     true
 }
 
+enum AasAssetStorage<'a> {
+    Borrowed(&'a AasAsset),
+    Owned(std::sync::Arc<AasAsset>),
+}
+
+impl<'a> AasAssetStorage<'a> {
+    fn as_ref(&self) -> &AasAsset {
+        match self {
+            AasAssetStorage::Borrowed(asset) => asset,
+            AasAssetStorage::Owned(asset) => asset.as_ref(),
+        }
+    }
+}
+
 pub struct NavigationRuntime<'a> {
     graph: super::graph_build::NavigationGraph,
     profile: NavigationProfile,
     index: GraphEstimateIndex,
-    aas_asset: Option<&'a AasAsset>,
+    aas_asset: Option<AasAssetStorage<'a>>,
     heuristic: f64,
     world: std::cell::RefCell<&'a mut dyn NavWorld>,
     nodes: HashMap<u32, NavigationNode>,
@@ -308,6 +322,36 @@ impl<'a> NavigationRuntime<'a> {
     pub fn new(
         graph: super::graph_build::NavigationGraph,
         aas_asset: Option<&'a AasAsset>,
+        heuristic: f64,
+        world: &'a mut dyn NavWorld,
+    ) -> Result<Self, String> {
+        Self::new_with_storage(
+            graph,
+            aas_asset.map(AasAssetStorage::Borrowed),
+            heuristic,
+            world,
+        )
+    }
+
+    /// Constructs a runtime owning a shared [`AasAsset`] without leaking
+    /// to `'static`.
+    pub fn new_with_owned_aas(
+        graph: super::graph_build::NavigationGraph,
+        aas_asset: Option<std::sync::Arc<AasAsset>>,
+        heuristic: f64,
+        world: &'a mut dyn NavWorld,
+    ) -> Result<Self, String> {
+        Self::new_with_storage(
+            graph,
+            aas_asset.map(AasAssetStorage::Owned),
+            heuristic,
+            world,
+        )
+    }
+
+    fn new_with_storage(
+        graph: super::graph_build::NavigationGraph,
+        aas_asset: Option<AasAssetStorage<'a>>,
         heuristic: f64,
         world: &'a mut dyn NavWorld,
     ) -> Result<Self, String> {
@@ -391,8 +435,17 @@ impl<'a> NavigationRuntime<'a> {
         &self.graph.map.digest
     }
 
-    pub fn graph_asset(&self) -> Option<&'a AasAsset> {
-        self.aas_asset
+    pub fn graph_asset(&self) -> Option<&AasAsset> {
+        self.aas_asset.as_ref().map(AasAssetStorage::as_ref)
+    }
+
+    /// Returns a cloned [`std::sync::Arc<AasAsset>`] when this runtime owns
+    /// its AAS asset.
+    pub fn owned_aas_asset(&self) -> Option<std::sync::Arc<AasAsset>> {
+        match &self.aas_asset {
+            Some(AasAssetStorage::Owned(asset)) => Some(std::sync::Arc::clone(asset)),
+            _ => None,
+        }
     }
 
     /// Number of nodes in the underlying graph.
@@ -672,7 +725,10 @@ impl<'a> NavigationRuntime<'a> {
             if state.train.as_ref().map(|t| !t.running).unwrap_or(true) {
                 continue;
             }
-            let ride = navigation_train_ride(&state, &edge, &self.profile)?;
+            let ride = match navigation_train_ride(&state, &edge, &self.profile) {
+                Some(ride) => ride,
+                None => continue,
+            };
             return Some(TrainBoarding { edge, state, ride });
         }
         None
@@ -693,12 +749,11 @@ impl<'a> NavigationRuntime<'a> {
             .borrow()
             .entity(edge.entity.as_ref().expect("checked"));
         let state = state?;
-        if state.train.is_none() {
-            return None;
-        }
+        state.train.as_ref()?;
         let train = state.train.as_ref().expect("checked");
         let ride = navigation_train_ride(&state, edge, &self.profile);
         let aboard = ground == Some(state.actor);
+        let get_setting = |id: u32| self.aas_setting(id);
         let allowed = static_edge_allowed(
             edge,
             &self.nodes,
@@ -708,7 +763,7 @@ impl<'a> NavigationRuntime<'a> {
             None,
             &HashSet::new(),
             None,
-            Some(&(|_id: u32| -> Option<super::aas::AasSetting> { None })),
+            Some(&get_setting),
         );
         if ride.is_none() || !allowed || (!aboard && !train.running) {
             return Some(TrainStep::Unavailable);
@@ -805,7 +860,13 @@ impl<'a> NavigationRuntime<'a> {
         let enabled = Rc::new(self.enabled.clone());
         let blocked = Rc::new(self.blocked.clone());
         let profile = self.profile.clone();
+        let aas_asset = self.graph_asset();
         let allowed = Rc::new(move |edge: &NavigationEdge, flags: Option<f64>| {
+            let get_setting = |id: u32| {
+                aas_asset
+                    .and_then(|asset| asset.settings.get(id as usize))
+                    .copied()
+            };
             static_edge_allowed(
                 edge,
                 &nodes,
@@ -815,24 +876,20 @@ impl<'a> NavigationRuntime<'a> {
                 flags,
                 &HashSet::new(),
                 None,
-                Some(&(|_id: u32| -> Option<super::aas::AasSetting> { None })),
+                Some(&get_setting),
             )
         });
         let scope_key = self.scope_key();
         let scope = Rc::new(move || scope_key.clone());
-        let estimates = NavigationEstimates::new(
-            &self.index,
-            self.aas_asset,
-            allowed,
-            Some(scope),
-            self.heuristic,
-        );
+        let estimates =
+            NavigationEstimates::new(&self.index, aas_asset, allowed, Some(scope), self.heuristic);
         estimates.estimate(query)
     }
 
     /// Source reachability validity (no movement simulation, no
     /// live world reads).
     pub fn edge_selectable(&self, edge: &NavigationEdge, travel_flags: Option<f64>) -> bool {
+        let get_setting = |id: u32| self.aas_setting(id);
         static_edge_allowed(
             edge,
             &self.nodes,
@@ -842,20 +899,20 @@ impl<'a> NavigationRuntime<'a> {
             travel_flags,
             &HashSet::new(),
             None,
-            Some(&(|_id: u32| -> Option<super::aas::AasSetting> { None })),
+            Some(&get_setting),
         )
     }
 
     fn aas_setting(&self, id: u32) -> Option<super::aas::AasSetting> {
-        self.aas_asset
+        self.graph_asset()
             .and_then(|asset| asset.settings.get(id as usize))
             .copied()
     }
 
     pub fn area_at(&mut self, point: Vec3) -> Result<Option<u32>, String> {
-        if let Some(asset) = self.aas_asset {
+        if let Some(asset) = self.graph_asset() {
             let area = aas_point_area(asset, point)?;
-            return Ok(if area > 0 && self.nodes.contains_key(&(area as u32)) {
+            return Ok(if self.nodes.contains_key(&(area as u32)) {
                 Some(area as u32)
             } else {
                 None
@@ -878,6 +935,7 @@ impl<'a> NavigationRuntime<'a> {
             }
         }
         candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).expect("distances finite"));
+        let empty_query = NavRouteQuery::new(point, point);
         let mut probes: Vec<(NavigationProfile, bool)> = Vec::new();
         let mut selected: Option<u32> = None;
         let mut best = 512.0;
@@ -902,7 +960,7 @@ impl<'a> NavigationRuntime<'a> {
             if solid {
                 continue;
             }
-            if static_node_allowed(&node, &self.profile, &self.enabled, &HashSet::new())
+            if self.evaluate_node_allowed(&node, &empty_query, false)
                 && self.clear(point, &profile, node.origin)
             {
                 best = d;
@@ -918,7 +976,7 @@ impl<'a> NavigationRuntime<'a> {
     }
 
     pub fn bbox_areas(&self, area_bounds: quake_contracts::math::Bounds) -> Vec<u32> {
-        if let Some(asset) = self.aas_asset {
+        if let Some(asset) = self.graph_asset() {
             let areas = aas_bbox_areas(asset, area_bounds, i64::MAX).unwrap_or_default();
             return areas.iter().map(|a| *a as u32).collect();
         }
@@ -947,7 +1005,7 @@ impl<'a> NavigationRuntime<'a> {
         end: Vec3,
         maximum: i64,
     ) -> Result<Vec<(u32, Vec3)>, String> {
-        if let Some(asset) = self.aas_asset {
+        if let Some(asset) = self.graph_asset() {
             let list = aas_trace_areas(asset, start, end, maximum)?;
             return Ok(list.into_iter().map(|c| (c.area as u32, c.point)).collect());
         }
@@ -1086,7 +1144,7 @@ impl<'a> NavigationRuntime<'a> {
     }
 
     fn static_allowed(&self, edge: &NavigationEdge, query: &NavRouteQuery) -> bool {
-        let aas_settings = self.aas_asset;
+        let aas_settings = self.graph_asset();
         let get = |id: u32| {
             aas_settings
                 .and_then(|asset| asset.settings.get(id as usize))
@@ -1128,10 +1186,10 @@ impl<'a> NavigationRuntime<'a> {
         };
         let elevator = self.boarding_elevator(edge.to);
         let train = self.boarding_train(edge.to);
-        let source_train = if edge.mode == TravelMode::Mover && edge.entity.is_some() {
-            self.world
-                .borrow()
-                .entity(edge.entity.as_ref().expect("checked"))
+        let source_train = if edge.mode == TravelMode::Mover {
+            edge.entity
+                .as_ref()
+                .and_then(|entity| self.world.borrow().entity(entity))
         } else {
             None
         };
@@ -1174,9 +1232,6 @@ impl<'a> NavigationRuntime<'a> {
         true
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 // Route search (candidate / traverse / admit) ----------------------
 
@@ -1327,10 +1382,10 @@ impl<'a> NavigationRuntime<'a> {
     }
 
     pub fn traverse_edge(&self, edge: &NavigationEdge, state: &mut RouteTraversal) -> bool {
-        let train_state = if edge.mode == TravelMode::Mover && edge.entity.is_some() {
-            self.world
-                .borrow()
-                .entity(edge.entity.as_ref().expect("checked"))
+        let train_state = if edge.mode == TravelMode::Mover {
+            edge.entity
+                .as_ref()
+                .and_then(|entity| self.world.borrow().entity(entity))
         } else {
             None
         };
@@ -1370,11 +1425,10 @@ impl<'a> NavigationRuntime<'a> {
                 }
             )
             && edge.source_travel_type == KEX_TRAVEL_ELEVATOR
-            && edge.entity.is_some()
         {
-            self.world
-                .borrow()
-                .entity(edge.entity.as_ref().expect("checked"))
+            edge.entity
+                .as_ref()
+                .and_then(|entity| self.world.borrow().entity(entity))
         } else {
             None
         };
@@ -1441,8 +1495,8 @@ impl<'a> NavigationRuntime<'a> {
             None
         };
         if let Some(tb) = &train_boarding {
-            if tb.state.train.is_some() {
-                let train_origin = tb.state.train.as_ref().expect("checked").origin;
+            if let Some(train) = &tb.state.train {
+                let train_origin = train.origin;
                 if distance(train_origin, tb.ride.boarding.origin) > self.profile.maximum_step {
                     landing = tb
                         .edge

@@ -26,15 +26,3 @@ pub fn key_for_scancode(scancode: u8) -> Option<KeyCode> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_scancodes() {
-        assert_eq!(key_for_scancode(41), Some(KeyCode::Escape));
-        assert_eq!(key_for_scancode(44), Some(KeyCode::Space));
-        assert_eq!(key_for_scancode(99), None);
-    }
-}

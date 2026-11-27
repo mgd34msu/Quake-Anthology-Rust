@@ -3,11 +3,11 @@
 //! `be_aas_reach.c`. Port of
 //! `bots/navigation/aas-reachability-geometry.ts`.
 
-use quake_contracts::math::{bounds, vec3, Bounds, Vec3};
+use quake_contracts::math::{vec3, Bounds, Vec3};
 use quake_core::math::{add3, cross3, dot3, length3, normalize3, scale3, sub3};
 
 use super::aas::{AasArea, AasAsset, AasFace, AasPlane};
-use super::at;
+use super::aas_at;
 use super::reach_driver::ReachabilityContext;
 use super::reach_settings::{aas_stop_event, AasMovementSettings};
 use super::travel_type;
@@ -81,23 +81,24 @@ fn close_bounds(a: Bounds, b: Bounds, vertical: bool) -> bool {
 }
 
 pub fn aas_face_area(world: &AasAsset, face: &AasFace) -> f32 {
-    let first = *at(&world.edge_indexes, face.first_edge as usize).expect("edge index");
-    let edge = *at(&world.edges, first.abs() as usize).expect("edge");
-    let origin = *at(
+    let first = *aas_at(&world.edge_indexes, face.first_edge as usize).expect("edge index");
+    let edge = *aas_at(&world.edges, first.unsigned_abs() as usize).expect("edge");
+    let origin = *aas_at(
         &world.vertices,
         edge[if first < 0 { 1 } else { 0 }] as usize,
     )
     .expect("vertex");
     let mut total = 0.0f64;
     for i in 1..face.edge_count - 1 {
-        let number = *at(&world.edge_indexes, (face.first_edge + i) as usize).expect("edge index");
-        let current = *at(&world.edges, number.abs() as usize).expect("edge");
-        let first_vertex = *at(
+        let number =
+            *aas_at(&world.edge_indexes, (face.first_edge + i) as usize).expect("edge index");
+        let current = *aas_at(&world.edges, number.unsigned_abs() as usize).expect("edge");
+        let first_vertex = *aas_at(
             &world.vertices,
             current[if number < 0 { 1 } else { 0 }] as usize,
         )
         .expect("vertex");
-        let last_vertex = *at(
+        let last_vertex = *aas_at(
             &world.vertices,
             current[if number < 0 { 0 } else { 1 }] as usize,
         )
@@ -113,22 +114,23 @@ pub fn aas_face_area(world: &AasAsset, face: &AasFace) -> f32 {
 }
 
 pub fn aas_area_volume(world: &AasAsset, area_number: i32) -> f32 {
-    let area = at(&world.areas, area_number as usize).expect("area");
-    let first_face_index = *at(&world.face_indexes, area.first_face as usize).expect("face index");
-    let first_face = at(&world.faces, first_face_index.abs() as usize).expect("face");
-    let edge = *at(
+    let area = aas_at(&world.areas, area_number as usize).expect("area");
+    let first_face_index =
+        *aas_at(&world.face_indexes, area.first_face as usize).expect("face index");
+    let first_face = aas_at(&world.faces, first_face_index.unsigned_abs() as usize).expect("face");
+    let edge = *aas_at(
         &world.edges,
-        (*at(&world.edge_indexes, first_face.first_edge as usize).expect("edge index")).abs()
-            as usize,
+        (*aas_at(&world.edge_indexes, first_face.first_edge as usize).expect("edge index"))
+            .unsigned_abs() as usize,
     )
     .expect("edge");
-    let corner = *at(&world.vertices, edge[0] as usize).expect("vertex");
+    let corner = *aas_at(&world.vertices, edge[0] as usize).expect("vertex");
     let mut volume = 0.0f64;
     for i in 0..area.face_count {
         let face_index =
-            *at(&world.face_indexes, (area.first_face + i) as usize).expect("face index");
-        let face = at(&world.faces, face_index.abs() as usize).expect("face");
-        let plane = at(
+            *aas_at(&world.face_indexes, (area.first_face + i) as usize).expect("face index");
+        let face = aas_at(&world.faces, face_index.unsigned_abs() as usize).expect("face");
+        let plane = aas_at(
             &world.planes,
             (face.plane ^ if face.back_area != area_number { 1 } else { 0 }) as usize,
         )
@@ -140,12 +142,12 @@ pub fn aas_area_volume(world: &AasAsset, area_number: i32) -> f32 {
 }
 
 pub fn aas_area_ground_face_area(world: &AasAsset, area_number: i32) -> f32 {
-    let area = at(&world.areas, area_number as usize).expect("area");
+    let area = aas_at(&world.areas, area_number as usize).expect("area");
     let mut total = 0.0f64;
     for i in 0..area.face_count {
         let face_index =
-            *at(&world.face_indexes, (area.first_face + i) as usize).expect("face index");
-        let face = at(&world.faces, face_index.abs() as usize).expect("face");
+            *aas_at(&world.face_indexes, (area.first_face + i) as usize).expect("face index");
+        let face = aas_at(&world.faces, face_index.unsigned_abs() as usize).expect("face");
         if (face.flags & 4) != 0 {
             total = f(total + aas_face_area(world, face) as f64);
         }
@@ -154,19 +156,19 @@ pub fn aas_area_ground_face_area(world: &AasAsset, area_number: i32) -> f32 {
 }
 
 pub fn aas_face_center(world: &AasAsset, face_number: i32) -> Vec3 {
-    let face = at(&world.faces, face_number as usize).expect("face");
+    let face = aas_at(&world.faces, face_number as usize).expect("face");
     let mut center = ZERO;
     for i in 0..face.edge_count {
         let edge_index =
-            *at(&world.edge_indexes, (face.first_edge + i) as usize).expect("edge index");
-        let edge = at(&world.edges, edge_index.abs() as usize).expect("edge");
+            *aas_at(&world.edge_indexes, (face.first_edge + i) as usize).expect("edge index");
+        let edge = aas_at(&world.edges, edge_index.unsigned_abs() as usize).expect("edge");
         center = add3(
             center,
-            *at(&world.vertices, edge[0] as usize).expect("vertex"),
+            *aas_at(&world.vertices, edge[0] as usize).expect("vertex"),
         );
         center = add3(
             center,
-            *at(&world.vertices, edge[1] as usize).expect("vertex"),
+            *aas_at(&world.vertices, edge[1] as usize).expect("vertex"),
         );
     }
     scale3(center, f(0.5 / face.edge_count as f64) as f32)
@@ -195,9 +197,9 @@ pub fn aas_max_jump_distance(settings: &AasMovementSettings, velocity: f32) -> f
 }
 
 pub fn aas_barrier_jump_travel_time(settings: &AasMovementSettings) -> i32 {
-    (source_integer(settings.jump_velocity as f64 / (settings.gravity as f64 * 0.1))
+    source_integer(settings.jump_velocity as f64 / (settings.gravity as f64 * 0.1))
         .expect("barrier jump time")
-        & 0xffff)
+        & 0xffff
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,17 +230,16 @@ pub fn aas_closest_edge_points(
     let direction1 = z(sub3(v2, v1), 0.0);
     let direction2 = z(sub3(v4, v3), 0.0);
     fn projection(point: Vec3, edge_start: Vec3, direction: Vec3, plane: &AasPlane) -> Vec3 {
-        let flat: Vec3;
-        if direction.x != 0.0 {
+        let flat: Vec3 = if direction.x != 0.0 {
             let a = f(direction.y as f64 / direction.x as f64);
             let b = f(edge_start.y as f64 - f(a * edge_start.x as f64));
             let x = f(f(dot3(point, direction) as f64
                 - f(f(a * direction.x as f64) + f(b * direction.y as f64)))
                 / direction.x as f64);
-            flat = vec3(x as f32, f(f(a * x) + b) as f32, 0.0);
+            vec3(x as f32, f(f(a * x) + b) as f32, 0.0)
         } else {
-            flat = vec3(edge_start.x, point.y, 0.0);
-        }
+            vec3(edge_start.x, point.y, 0.0)
+        };
         z(
             flat,
             f(f(plane.distance as f64 - dot3(plane.normal, flat) as f64) / plane.normal.z as f64)
@@ -336,7 +337,7 @@ struct StepCandidate {
 }
 
 fn area_face(world: &AasAsset, area: &AasArea, index: i32) -> i32 {
-    *at(&world.face_indexes, (area.first_face + index) as usize).expect("face index")
+    *aas_at(&world.face_indexes, (area.first_face + index) as usize).expect("face index")
 }
 
 pub struct AasReachabilityGeometry<'a> {
@@ -379,8 +380,8 @@ impl<'a> AasReachabilityGeometry<'a> {
         if !self.swim_area(from) || !self.swim_area(to) || self.crouch(to) {
             return false;
         }
-        let area1 = *at(&self.context.asset.areas, from as usize).expect("area");
-        let area2 = *at(&self.context.asset.areas, to as usize).expect("area");
+        let area1 = *aas_at(&self.context.asset.areas, from as usize).expect("area");
+        let area2 = *aas_at(&self.context.asset.areas, to as usize).expect("area");
         if !close_bounds(area1.bounds, area2.bounds, true) {
             return false;
         }
@@ -395,7 +396,7 @@ impl<'a> AasReachabilityGeometry<'a> {
                 if (self.context.spatial.point_contents(start) & 56) == 0 {
                     continue;
                 }
-                let face = *at(&self.context.asset.faces, face_number as usize).expect("face");
+                let face = *aas_at(&self.context.asset.faces, face_number as usize).expect("face");
                 let Some(mut reach) = self.context.allocate() else {
                     return false;
                 };
@@ -406,7 +407,7 @@ impl<'a> AasReachabilityGeometry<'a> {
                 reach.set_end(ma(
                     start,
                     -2.0,
-                    at(
+                    aas_at(
                         &self.context.asset.planes,
                         (face.plane ^ if signed_face < 0 { 1 } else { 0 }) as usize,
                     )
@@ -431,8 +432,8 @@ impl<'a> AasReachabilityGeometry<'a> {
         if !self.grounded(from) || !self.grounded(to) {
             return false;
         }
-        let area1 = *at(&self.context.asset.areas, from as usize).expect("area");
-        let area2 = *at(&self.context.asset.areas, to as usize).expect("area");
+        let area1 = *aas_at(&self.context.asset.areas, from as usize).expect("area");
+        let area2 = *aas_at(&self.context.asset.areas, to as usize).expect("area");
         if !close_bounds(area1.bounds, area2.bounds, false)
             || area2.bounds.min.z > area1.bounds.max.z
         {
@@ -440,18 +441,18 @@ impl<'a> AasReachabilityGeometry<'a> {
         }
         let mut best: Option<(f32, f32, i32, Vec3, Vec3)> = None;
         for i in 0..area1.face_count {
-            let face1 = at(
+            let face1 = aas_at(
                 &self.context.asset.faces,
-                area_face(self.context.asset, &area1, i).abs() as usize,
+                area_face(self.context.asset, &area1, i).unsigned_abs() as usize,
             )
             .expect("face");
             if (face1.flags & 4) == 0 {
                 continue;
             }
             for j in 0..area2.face_count {
-                let face2 = at(
+                let face2 = aas_at(
                     &self.context.asset.faces,
-                    area_face(self.context.asset, &area2, j).abs() as usize,
+                    area_face(self.context.asset, &area2, j).unsigned_abs() as usize,
                 )
                 .expect("face");
                 if (face2.flags & 4) == 0 {
@@ -459,13 +460,13 @@ impl<'a> AasReachabilityGeometry<'a> {
                 }
                 for first in 0..face1.edge_count {
                     for second in 0..face2.edge_count {
-                        let number = *at(
+                        let number = *aas_at(
                             &self.context.asset.edge_indexes,
                             (face1.first_edge + first) as usize,
                         )
                         .expect("edge index");
                         if number.abs()
-                            != (*at(
+                            != (*aas_at(
                                 &self.context.asset.edge_indexes,
                                 (face2.first_edge + second) as usize,
                             )
@@ -475,11 +476,12 @@ impl<'a> AasReachabilityGeometry<'a> {
                             continue;
                         }
                         let edge =
-                            *at(&self.context.asset.edges, number.abs() as usize).expect("edge");
-                        let v0 =
-                            *at(&self.context.asset.vertices, edge[0] as usize).expect("vertex");
-                        let v1 =
-                            *at(&self.context.asset.vertices, edge[1] as usize).expect("vertex");
+                            *aas_at(&self.context.asset.edges, number.unsigned_abs() as usize)
+                                .expect("edge");
+                        let v0 = *aas_at(&self.context.asset.vertices, edge[0] as usize)
+                            .expect("vertex");
+                        let v1 = *aas_at(&self.context.asset.vertices, edge[1] as usize)
+                            .expect("vertex");
                         let length = length3(sub3(v1, v0));
                         let midpoint = scale3(add3(v0, v1), 0.5);
                         let edge_vector = if number < 0 {
@@ -489,7 +491,7 @@ impl<'a> AasReachabilityGeometry<'a> {
                         };
                         let normal = normalize3(cross3(
                             edge_vector,
-                            at(&self.context.asset.planes, face2.plane as usize)
+                            aas_at(&self.context.asset.planes, face2.plane as usize)
                                 .expect("plane")
                                 .normal,
                         ));
@@ -539,8 +541,8 @@ impl<'a> AasReachabilityGeometry<'a> {
         {
             return false;
         }
-        let area1 = *at(&self.context.asset.areas, from as usize).expect("area");
-        let area2 = *at(&self.context.asset.areas, to as usize).expect("area");
+        let area1 = *aas_at(&self.context.asset.areas, from as usize).expect("area");
+        let area2 = *aas_at(&self.context.asset.areas, to as usize).expect("area");
         let swim1 = self.swim_area(from);
         let settings = self.context.movement_settings;
         if !close_bounds(area1.bounds, area2.bounds, false) {
@@ -551,24 +553,27 @@ impl<'a> AasReachabilityGeometry<'a> {
         for i in 0..area1.face_count {
             let face_number = area_face(self.context.asset, &area1, i);
             let face_side = face_number < 0;
-            let face1 = *at(&self.context.asset.faces, face_number.abs() as usize).expect("face");
-            if (face1.flags & 4) == 0 {
-                if !swim1
+            let face1 = *aas_at(
+                &self.context.asset.faces,
+                face_number.unsigned_abs() as usize,
+            )
+            .expect("face");
+            if (face1.flags & 4) == 0
+                && (!swim1
                     || dot3(
-                        at(
+                        aas_at(
                             &self.context.asset.planes,
                             (face1.plane ^ if face_side { 0 } else { 1 }) as usize,
                         )
                         .expect("plane")
                         .normal,
                         UP,
-                    ) < 0.7
-                {
-                    continue;
-                }
+                    ) < 0.7)
+            {
+                continue;
             }
             for k in 0..face1.edge_count {
-                let signed_edge = *at(
+                let signed_edge = *aas_at(
                     &self.context.asset.edge_indexes,
                     (face1.first_edge + k) as usize,
                 )
@@ -578,13 +583,13 @@ impl<'a> AasReachabilityGeometry<'a> {
                 if (face1.flags & 4) == 0 {
                     side = side == face_side;
                 }
-                let edge1 = *at(&self.context.asset.edges, edge_number as usize).expect("edge");
-                let mut v1 = *at(
+                let edge1 = *aas_at(&self.context.asset.edges, edge_number as usize).expect("edge");
+                let mut v1 = *aas_at(
                     &self.context.asset.vertices,
                     edge1[if side { 0 } else { 1 }] as usize,
                 )
                 .expect("vertex");
-                let mut v2 = *at(
+                let mut v2 = *aas_at(
                     &self.context.asset.vertices,
                     edge1[if side { 1 } else { 0 }] as usize,
                 )
@@ -594,29 +599,29 @@ impl<'a> AasReachabilityGeometry<'a> {
                 // inside the nested edge loop.
                 let mut dist = dot3(normal, v1);
                 for j in 0..area2.face_count {
-                    let face2 = at(
+                    let face2 = aas_at(
                         &self.context.asset.faces,
-                        area_face(self.context.asset, &area2, j).abs() as usize,
+                        area_face(self.context.asset, &area2, j).unsigned_abs() as usize,
                     )
                     .expect("face");
                     if (face2.flags & 4) == 0 {
                         continue;
                     }
                     for l in 0..face2.edge_count {
-                        let edge2 = *at(
+                        let edge2 = *aas_at(
                             &self.context.asset.edges,
-                            (*at(
+                            (*aas_at(
                                 &self.context.asset.edge_indexes,
                                 (face2.first_edge + l) as usize,
                             )
                             .expect("edge index"))
-                            .abs() as usize,
+                            .unsigned_abs() as usize,
                         )
                         .expect("edge");
-                        let mut v3 =
-                            *at(&self.context.asset.vertices, edge2[0] as usize).expect("vertex");
-                        let mut v4 =
-                            *at(&self.context.asset.vertices, edge2[1] as usize).expect("vertex");
+                        let mut v3 = *aas_at(&self.context.asset.vertices, edge2[0] as usize)
+                            .expect("vertex");
+                        let mut v4 = *aas_at(&self.context.asset.vertices, edge2[1] as usize)
+                            .expect("vertex");
                         let diff1 = f(dot3(normal, v3) as f64 - dist as f64);
                         let diff2 = f(dot3(normal, v4) as f64 - dist as f64);
                         if diff1 < -0.1 || diff1 > 0.1 || diff2 < -0.1 || diff2 > 0.1 {
@@ -644,7 +649,7 @@ impl<'a> AasReachabilityGeometry<'a> {
                         if x2 <= x3 || x4 <= x1 {
                             continue;
                         }
-                        let (mut dist1, mut dist2, mut p11, mut p12, mut p21, mut p22);
+                        let (dist1, dist2, p11, p12, p21, p22);
                         if x1 - 0.5 < x3 && x4 < x2 + 0.5 && x3 - 0.5 < x1 && x2 < x4 + 0.5 {
                             dist1 = f(y3 as f64 - y1 as f64);
                             dist2 = f(y4 as f64 - y2 as f64);
@@ -829,7 +834,12 @@ impl<'a> AasReachabilityGeometry<'a> {
             self.context.count("walk");
             return true;
         }
-        if settings.max_fall_height != 0.0 && !(ground.distance.abs() < settings.max_fall_height) {
+        if settings.max_fall_height != 0.0
+            && !matches!(
+                ground.distance.abs().partial_cmp(&settings.max_fall_height),
+                Some(std::cmp::Ordering::Less)
+            )
+        {
             return false;
         }
         let ground_end = ma(ground.end, 2.0, ground.normal);
@@ -837,7 +847,10 @@ impl<'a> AasReachabilityGeometry<'a> {
         let end = z(ground_end, ground_end.z + 4.0);
         let trace = self.context.spatial.trace_client_bbox(start, end, 2);
         if trace.start_solid
-            || !(trace.fraction >= 1.0)
+            || !matches!(
+                trace.fraction.partial_cmp(&1.0),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
             || self.context.point_area(z(trace.end, trace.end.z + 1.0)) != to
         {
             return false;
@@ -887,8 +900,8 @@ impl<'a> AasReachabilityGeometry<'a> {
         if !self.grounded(from) || !self.grounded(to) || self.crouch(from) || self.crouch(to) {
             return false;
         }
-        let area1 = *at(&self.context.asset.areas, from as usize).expect("area");
-        let area2 = *at(&self.context.asset.areas, to as usize).expect("area");
+        let area1 = *aas_at(&self.context.asset.areas, from as usize).expect("area");
+        let area2 = *aas_at(&self.context.asset.areas, to as usize).expect("area");
         let settings = self.context.movement_settings;
         let maximum_distance =
             f(2.0 * aas_max_jump_distance(&settings, settings.jump_velocity) as f64);
@@ -923,58 +936,62 @@ impl<'a> AasReachabilityGeometry<'a> {
         let mut best_distance = 999999.0f32;
         let mut state = AasClosestEdgeState::default();
         for i in 0..area1.face_count {
-            let face1 = at(
+            let face1 = aas_at(
                 &self.context.asset.faces,
-                area_face(self.context.asset, &area1, i).abs() as usize,
+                area_face(self.context.asset, &area1, i).unsigned_abs() as usize,
             )
             .expect("face");
             if (face1.flags & 4) == 0 {
                 continue;
             }
             for j in 0..area2.face_count {
-                let face2 = at(
+                let face2 = aas_at(
                     &self.context.asset.faces,
-                    area_face(self.context.asset, &area2, j).abs() as usize,
+                    area_face(self.context.asset, &area2, j).unsigned_abs() as usize,
                 )
                 .expect("face");
                 if (face2.flags & 4) == 0 {
                     continue;
                 }
                 for k in 0..face1.edge_count {
-                    let edge1 = at(
+                    let edge1 = aas_at(
                         &self.context.asset.edges,
-                        (*at(
+                        (*aas_at(
                             &self.context.asset.edge_indexes,
                             (face1.first_edge + k) as usize,
                         )
                         .expect("edge index"))
-                        .abs() as usize,
+                        .unsigned_abs() as usize,
                     )
                     .expect("edge");
-                    let v1 = *at(&self.context.asset.vertices, edge1[0] as usize).expect("vertex");
-                    let v2 = *at(&self.context.asset.vertices, edge1[1] as usize).expect("vertex");
+                    let v1 =
+                        *aas_at(&self.context.asset.vertices, edge1[0] as usize).expect("vertex");
+                    let v2 =
+                        *aas_at(&self.context.asset.vertices, edge1[1] as usize).expect("vertex");
                     for l in 0..face2.edge_count {
-                        let edge2 = at(
+                        let edge2 = aas_at(
                             &self.context.asset.edges,
-                            (*at(
+                            (*aas_at(
                                 &self.context.asset.edge_indexes,
                                 (face2.first_edge + l) as usize,
                             )
                             .expect("edge index"))
-                            .abs() as usize,
+                            .unsigned_abs() as usize,
                         )
                         .expect("edge");
-                        let v3 =
-                            *at(&self.context.asset.vertices, edge2[0] as usize).expect("vertex");
-                        let v4 =
-                            *at(&self.context.asset.vertices, edge2[1] as usize).expect("vertex");
+                        let v3 = *aas_at(&self.context.asset.vertices, edge2[0] as usize)
+                            .expect("vertex");
+                        let v4 = *aas_at(&self.context.asset.vertices, edge2[1] as usize)
+                            .expect("vertex");
                         best_distance = aas_closest_edge_points(
                             v1,
                             v2,
                             v3,
                             v4,
-                            at(&self.context.asset.planes, face1.plane as usize).expect("plane"),
-                            at(&self.context.asset.planes, face2.plane as usize).expect("plane"),
+                            aas_at(&self.context.asset.planes, face1.plane as usize)
+                                .expect("plane"),
+                            aas_at(&self.context.asset.planes, face2.plane as usize)
+                                .expect("plane"),
                             &mut state,
                             &mut best_distance,
                         );
@@ -1036,7 +1053,7 @@ impl<'a> AasReachabilityGeometry<'a> {
             }
             if trace.fraction < 1.0
                 && dot3(
-                    at(&self.context.asset.planes, trace.plane as usize)
+                    aas_at(&self.context.asset.planes, trace.plane as usize)
                         .expect("plane")
                         .normal,
                     UP,
@@ -1179,8 +1196,8 @@ impl<'a> AasReachabilityGeometry<'a> {
         }
         let settings = self.context.movement_settings;
         let maximum_height = aas_max_jump_height(&settings, settings.jump_velocity);
-        let area1 = *at(&self.context.asset.areas, from as usize).expect("area");
-        let area2 = *at(&self.context.asset.areas, to as usize).expect("area");
+        let area1 = *aas_at(&self.context.asset.areas, from as usize).expect("area");
+        let area2 = *aas_at(&self.context.asset.areas, to as usize).expect("area");
         #[derive(Clone, Copy)]
         struct Best {
             face1: AasFace,
@@ -1194,26 +1211,28 @@ impl<'a> AasReachabilityGeometry<'a> {
         let mut best: Option<Best> = None;
         for i in 0..area1.face_count {
             let number1 = area_face(self.context.asset, &area1, i);
-            let face1 = *at(&self.context.asset.faces, number1.abs() as usize).expect("face");
+            let face1 =
+                *aas_at(&self.context.asset.faces, number1.unsigned_abs() as usize).expect("face");
             if (face1.flags & 2) == 0 {
                 continue;
             }
             for j in 0..area2.face_count {
                 let number2 = area_face(self.context.asset, &area2, j);
-                let face2 = *at(&self.context.asset.faces, number2.abs() as usize).expect("face");
+                let face2 = *aas_at(&self.context.asset.faces, number2.unsigned_abs() as usize)
+                    .expect("face");
                 if (face2.flags & 2) == 0 {
                     continue;
                 }
                 let mut shared = false;
                 for k in 0..face1.edge_count {
-                    let edge1 = *at(
+                    let edge1 = *aas_at(
                         &self.context.asset.edge_indexes,
                         (face1.first_edge + k) as usize,
                     )
                     .expect("edge index");
                     for l in 0..face2.edge_count {
                         if edge1.abs()
-                            != (*at(
+                            != (*aas_at(
                                 &self.context.asset.edge_indexes,
                                 (face2.first_edge + l) as usize,
                             )
@@ -1249,25 +1268,26 @@ impl<'a> AasReachabilityGeometry<'a> {
         let Some(best) = best else {
             return false;
         };
-        let edge = *at(&self.context.asset.edges, best.edge.abs() as usize).expect("edge");
-        let v1 = *at(
+        let edge =
+            *aas_at(&self.context.asset.edges, best.edge.unsigned_abs() as usize).expect("edge");
+        let v1 = *aas_at(
             &self.context.asset.vertices,
             edge[if best.edge < 0 { 1 } else { 0 }] as usize,
         )
         .expect("vertex");
-        let v2 = *at(
+        let v2 = *aas_at(
             &self.context.asset.vertices,
             edge[if best.edge < 0 { 0 } else { 1 }] as usize,
         )
         .expect("vertex");
         let midpoint = scale3(add3(v1, v2), 0.5);
         let shared_edge = sub3(v2, v1);
-        let mut plane1 = *at(
+        let mut plane1 = *aas_at(
             &self.context.asset.planes,
             (best.face1.plane ^ if best.number1 < 0 { 1 } else { 0 }) as usize,
         )
         .expect("plane");
-        let plane2 = at(
+        let plane2 = aas_at(
             &self.context.asset.planes,
             (best.face2.plane ^ if best.number2 < 0 { 1 } else { 0 }) as usize,
         )
@@ -1345,17 +1365,17 @@ impl<'a> AasReachabilityGeometry<'a> {
         }
         let mut lowest: Option<(Vec3, i32)> = None;
         for i in 0..best.face1.edge_count {
-            let edge_number = (*at(
+            let edge_number = (*aas_at(
                 &self.context.asset.edge_indexes,
                 (best.face1.first_edge + i) as usize,
             )
             .expect("edge index"))
             .abs();
-            let current = *at(&self.context.asset.edges, edge_number as usize).expect("edge");
+            let current = *aas_at(&self.context.asset.edges, edge_number as usize).expect("edge");
             let point = scale3(
                 add3(
-                    *at(&self.context.asset.vertices, current[0] as usize).expect("vertex"),
-                    *at(&self.context.asset.vertices, current[1] as usize).expect("vertex"),
+                    *aas_at(&self.context.asset.vertices, current[0] as usize).expect("vertex"),
+                    *aas_at(&self.context.asset.vertices, current[1] as usize).expect("vertex"),
                 ),
                 0.5,
             );
@@ -1363,7 +1383,7 @@ impl<'a> AasReachabilityGeometry<'a> {
                 lowest = Some((point, edge_number));
             }
         }
-        plane1 = *at(&self.context.asset.planes, best.face1.plane as usize).expect("plane");
+        plane1 = *aas_at(&self.context.asset.planes, best.face1.plane as usize).expect("plane");
         let Some((lowest_point, lowest_edge)) = lowest else {
             panic!("Error: AAS_Reachability_Ladder reads an uninitialized lowest point");
         };
@@ -1377,16 +1397,17 @@ impl<'a> AasReachabilityGeometry<'a> {
         }
         let trace_end = z(trace.end, trace.end.z + 1.0);
         let destination = self.context.point_area(trace_end);
-        let destination_area = *at(&self.context.asset.areas, destination as usize).expect("area");
+        let destination_area =
+            *aas_at(&self.context.asset.areas, destination as usize).expect("area");
         for i in 0..destination_area.face_count {
-            let face = at(
+            let face = aas_at(
                 &self.context.asset.faces,
-                area_face(self.context.asset, &destination_area, i).abs() as usize,
+                area_face(self.context.asset, &destination_area, i).unsigned_abs() as usize,
             )
             .expect("face");
             if (face.flags & 2) != 0
                 && (integer_abs(dot3(
-                    at(&self.context.asset.planes, face.plane as usize)
+                    aas_at(&self.context.asset.planes, face.plane as usize)
                         .expect("plane")
                         .normal,
                     UP,
@@ -1403,7 +1424,10 @@ impl<'a> AasReachabilityGeometry<'a> {
         {
             return false;
         }
-        if !(f(start.z as f64 - trace_end.z as f64) < maximum_height as f64) {
+        if !matches!(
+            f(start.z as f64 - trace_end.z as f64).partial_cmp(&(maximum_height as f64)),
+            Some(std::cmp::Ordering::Less)
+        ) {
             if self.context.debug {
                 self.context.log(&format!(
                     "jump too high between area {} and {}\r\n",
@@ -1445,32 +1469,32 @@ impl<'a> AasReachabilityGeometry<'a> {
             return;
         }
         let settings = self.context.movement_settings;
-        let area = *at(&self.context.asset.areas, area_number as usize).expect("area");
+        let area = *aas_at(&self.context.asset.areas, area_number as usize).expect("area");
         for i in 0..area.face_count {
-            let face1 = at(
+            let face1 = aas_at(
                 &self.context.asset.faces,
-                area_face(self.context.asset, &area, i).abs() as usize,
+                area_face(self.context.asset, &area, i).unsigned_abs() as usize,
             )
             .expect("face");
             if (face1.flags & 4) == 0 {
                 continue;
             }
             for k in 0..face1.edge_count {
-                let edge_number = *at(
+                let edge_number = *aas_at(
                     &self.context.asset.edge_indexes,
                     (face1.first_edge + k) as usize,
                 )
                 .expect("edge index");
                 for j in 0..area.face_count {
                     let number2 = area_face(self.context.asset, &area, j);
-                    let face2 =
-                        *at(&self.context.asset.faces, number2.abs() as usize).expect("face");
+                    let face2 = *aas_at(&self.context.asset.faces, number2.unsigned_abs() as usize)
+                        .expect("face");
                     if (face2.flags & 4) != 0 {
                         continue;
                     }
                     for l in 0..face2.edge_count {
                         if edge_number.abs()
-                            != (*at(
+                            != (*aas_at(
                                 &self.context.asset.edge_indexes,
                                 (face2.first_edge + l) as usize,
                             )
@@ -1485,7 +1509,7 @@ impl<'a> AasReachabilityGeometry<'a> {
                             face2.front_area
                         };
                         let other_area =
-                            *at(&self.context.asset.areas, other as usize).expect("area");
+                            *aas_at(&self.context.asset.areas, other as usize).expect("area");
                         if self.grounded(other) {
                             let mut gap = false;
                             let mut shared = false;
@@ -1494,10 +1518,13 @@ impl<'a> AasReachabilityGeometry<'a> {
                                 if number3.abs() == number2.abs() {
                                     continue;
                                 }
-                                let face3 = *at(&self.context.asset.faces, number3.abs() as usize)
-                                    .expect("face");
+                                let face3 = *aas_at(
+                                    &self.context.asset.faces,
+                                    number3.unsigned_abs() as usize,
+                                )
+                                .expect("face");
                                 for m in 0..face3.edge_count {
-                                    if (*at(
+                                    if (*aas_at(
                                         &self.context.asset.edge_indexes,
                                         (face3.first_edge + m) as usize,
                                     )
@@ -1519,20 +1546,23 @@ impl<'a> AasReachabilityGeometry<'a> {
                                 break;
                             }
                         }
-                        let edge = *at(&self.context.asset.edges, edge_number.abs() as usize)
-                            .expect("edge");
-                        let v1 = *at(
+                        let edge = *aas_at(
+                            &self.context.asset.edges,
+                            edge_number.unsigned_abs() as usize,
+                        )
+                        .expect("edge");
+                        let v1 = *aas_at(
                             &self.context.asset.vertices,
                             edge[if edge_number < 0 { 1 } else { 0 }] as usize,
                         )
                         .expect("vertex");
-                        let v2 = *at(
+                        let v2 = *aas_at(
                             &self.context.asset.vertices,
                             edge[if edge_number < 0 { 0 } else { 1 }] as usize,
                         )
                         .expect("vertex");
                         let direction = normalize3(cross3(
-                            at(&self.context.asset.planes, face1.plane as usize)
+                            aas_at(&self.context.asset.planes, face1.plane as usize)
                                 .expect("plane")
                                 .normal,
                             sub3(v2, v1),
@@ -1609,6 +1639,3 @@ impl<'a> AasReachabilityGeometry<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

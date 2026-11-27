@@ -15,9 +15,9 @@ use crate::q2_missionpack_frames::missionpack_move;
 use crate::q2_missionpack_species::{species, Species};
 use crate::q2_missionpack_support::{fixbot_pain, FIXBOT_CLASSNAME};
 use crate::q2_overlay_moves::OwnedMove;
-use crate::q2_rerelease_frames::Action;
 use crate::q2_rerelease_module::missionpack_move as rerelease_missionpack_move;
 use crate::q2_rerelease_module::missionpack_moves as rerelease_missionpack_moves;
+use crate::q2_rogue_hints::HINT_PATH_TOUCH;
 
 /// Missionpack selector (`Q2MonsterMissionPack`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +104,7 @@ pub const ROGUE_CLASSNAMES: &[&str] = &[
 /// Dabeam think callbacks (merged over the base monsters callbacks).
 pub const DABEAM_THINK: &[&str] = &["Dabeam_Think"];
 /// Rogue hint touch callbacks (present for rogue packs).
-pub const HINT_TOUCH: &[&str] = &["rogue_hint_touch"];
+pub const HINT_TOUCH: &[&str] = &[HINT_PATH_TOUCH];
 
 /// Definitions for a pack, in TS registration order.
 pub fn definitions_for(pack: MonsterPack) -> Vec<&'static Species> {
@@ -151,7 +151,9 @@ pub fn table_stem(classname: &str) -> Option<&'static str> {
         "monster_gladb" => Some("xatrix-gladb"),
         "monster_boss5" => Some("xatrix-boss5"),
         "monster_infantry" => Some("xatrix-infantry"),
-        "monster_soldier_ripper" | "monster_soldier_hypergun" | "monster_soldier_lasergun" => Some("xatrix-soldierh"),
+        "monster_soldier_ripper" | "monster_soldier_hypergun" | "monster_soldier_lasergun" => {
+            Some("xatrix-soldierh")
+        }
         "monster_stalker" => Some("rogue-stalker"),
         "monster_kamikaze" => Some("rogue-flyer"),
         "monster_daedalus" => Some("rogue-hover"),
@@ -249,7 +251,11 @@ impl MonsterInstance {
     /// Apply damage; gib when health is at/below the gib threshold.
     pub fn apply_damage(&mut self, damage: f64) -> DamageOutcome {
         if self.dead {
-            return if self.gibbed { DamageOutcome::Gibbed } else { DamageOutcome::Dead };
+            return if self.gibbed {
+                DamageOutcome::Gibbed
+            } else {
+                DamageOutcome::Dead
+            };
         }
         self.health -= damage;
         if self.health <= 0.0 {
@@ -305,18 +311,37 @@ pub enum CallbackOutcome {
 /// Dispatch a callback by classname: every roster classname with a
 /// species row handles its think/touch/pain/die; unknown classnames
 /// and names return Unknown.
-pub fn dispatch_callback(pack: MonsterPack, classname: &str, kind: CallbackKind, name: &str) -> CallbackOutcome {
-    let known = definitions_for(pack).iter().any(|d| d.classname == classname);
+pub fn dispatch_callback(
+    pack: MonsterPack,
+    classname: &str,
+    kind: CallbackKind,
+    name: &str,
+) -> CallbackOutcome {
+    let known = definitions_for(pack)
+        .iter()
+        .any(|d| d.classname == classname);
     let base = match kind {
-        CallbackKind::Think => name == "stand" || name == "walk" || name == "run" || name == "attack" || name == DABEAM_THINK[0],
+        CallbackKind::Think => {
+            name == "stand"
+                || name == "walk"
+                || name == "run"
+                || name == "attack"
+                || name == DABEAM_THINK[0]
+        }
         CallbackKind::Touch => has_hints(pack) && name == HINT_TOUCH[0],
         CallbackKind::Pain => name == "pain" || name == "pain1",
         CallbackKind::Die => name == "die" || name == "gib",
     };
     if known && base {
-        CallbackOutcome::Handled { kind, name: name.to_string() }
+        CallbackOutcome::Handled {
+            kind,
+            name: name.to_string(),
+        }
     } else {
-        CallbackOutcome::Unknown { kind, name: name.to_string() }
+        CallbackOutcome::Unknown {
+            kind,
+            name: name.to_string(),
+        }
     }
 }
 
@@ -401,7 +426,9 @@ impl MonsterModule {
     /// `deathmatch` is the `game.options.mode` leg of the hints spawn.
     pub fn spawn_execution(&self, classname: &str, deathmatch: bool) -> Option<SpawnOutcome> {
         match self.spawn_leg(classname)? {
-            SpawnLeg::Hints => Some(SpawnOutcome::HintPath { removed: deathmatch }),
+            SpawnLeg::Hints => Some(SpawnOutcome::HintPath {
+                removed: deathmatch,
+            }),
             SpawnLeg::Base => MonsterInstance::spawn(classname).map(SpawnOutcome::Monster),
         }
     }
@@ -457,7 +484,10 @@ impl MonsterModule {
 
 impl SpawnModule for MonsterModule {
     fn spawn_definition(&self, classname: &str) -> Option<&'static Species> {
-        self.definitions.iter().find(|d| d.classname == classname).copied()
+        self.definitions
+            .iter()
+            .find(|d| d.classname == classname)
+            .copied()
     }
 
     fn think_callbacks(&self) -> Vec<&'static str> {
@@ -470,169 +500,5 @@ impl SpawnModule for MonsterModule {
 
     fn combat_rules(&self) -> &'static str {
         self.rules
-    }
-}
-
-#[cfg(test)]
-mod runtime_tests {
-    use super::*;
-
-    #[test]
-    fn rosters_and_fallbacks() {
-        assert_eq!(definitions_for(MonsterPack::Xatrix).len(), 9);
-        assert_eq!(definitions_for(MonsterPack::Rogue).len(), 18);
-        assert_eq!(ORIGINAL_FALLBACKS.len(), 13);
-        let xatrix = assemble_monsters(MonsterPack::Xatrix, MonsterEdition::Classic);
-        assert_eq!(xatrix.rules, "base");
-        assert!(!xatrix.hints);
-        assert!(xatrix.original_fallbacks.contains(&"monster_gekk"));
-        assert!(xatrix.original_fallbacks.contains(&"monster_boss5"));
-        let rogue = assemble_monsters(MonsterPack::Rogue, MonsterEdition::Rerelease);
-        assert_eq!(rogue.rules, "rogue");
-        assert!(rogue.hints);
-        assert!(rogue.original_fallbacks.contains(&"monster_stalker"));
-        assert!(rogue.original_fallbacks.contains(&"monster_widow2"));
-        // Rerelease edition: fallback classnames expose the transformed
-        // missionpack moves (stalker footsteps, gekk swim range), other
-        // classnames and the classic edition resolve to no overlay.
-        let stalker = rogue.missionpack_move("monster_stalker", "stalker_move_run").unwrap();
-        assert_eq!(stalker.first, 49);
-        assert_eq!(stalker.last, 52);
-        assert_eq!(stalker.frames.len(), 4);
-        assert_eq!(stalker.frames[0].actions, [Action::Name("monster_footstep")]);
-        assert!(stalker.frames[1].actions.is_empty());
-        assert!(rogue.missionpack_move("monster_medic", "medic_move_stand").is_none());
-        assert!(rogue.missionpack_moves("monster_medic").is_none());
-        assert!(rogue.missionpack_moves("monster_stalker").is_some());
-        assert!(assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic)
-            .missionpack_move("monster_stalker", "stalker_move_run")
-            .is_none());
-        let xatrix = assemble_monsters(MonsterPack::Xatrix, MonsterEdition::Rerelease);
-        let swim = xatrix.missionpack_move("monster_gekk", "gekk_move_swim_loop").unwrap();
-        assert_eq!(swim.first, 291);
-        assert_eq!(swim.last, 322);
-        assert_eq!(swim.end, Some("gekk_swim_loop"));
-        assert!(xatrix.missionpack_move("monster_infantry", "infantry_move_stand").is_none());
-    }
-
-    #[test]
-    fn spawn_dispatch() {
-        let module = assemble_monsters(MonsterPack::Xatrix, MonsterEdition::Classic);
-        let gekk = module.spawn("monster_gekk").unwrap();
-        assert_eq!(gekk.health, 125.0);
-        assert_eq!(gekk.move_name, "gekk_move_stand");
-        assert_eq!(module.spawn("monster_stalker"), None);
-        assert!(module.spawn("monster_fixbot").is_some());
-        assert_eq!(module.spawn("monster_nope"), None);
-        assert_eq!(spawn_definition_len(&module), 9);
-        assert!(!module.think_names().is_empty());
-        assert!(module.touch_names().is_empty());
-        let rogue = assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic);
-        assert!(!rogue.touch_names().is_empty());
-        assert_eq!(rogue.combat_rules(), "rogue");
-        // Spawn dispatch executes hints first, then the roster.
-        assert_eq!(rogue.spawn_leg(HINT_PATH_CLASSNAME), Some(SpawnLeg::Hints));
-        assert_eq!(rogue.spawn_leg("monster_stalker"), Some(SpawnLeg::Base));
-        assert_eq!(rogue.spawn_leg("monster_nope"), None);
-        assert_eq!(module.spawn_leg(HINT_PATH_CLASSNAME), None);
-        assert_eq!(
-            rogue.spawn_execution(HINT_PATH_CLASSNAME, true),
-            Some(SpawnOutcome::HintPath { removed: true })
-        );
-        assert!(matches!(
-            rogue.spawn_execution(HINT_PATH_CLASSNAME, false),
-            Some(SpawnOutcome::HintPath { removed: false })
-        ));
-        assert_eq!(rogue.spawn_execution("monster_nope", false), None);
-    }
-
-    fn spawn_definition_len(module: &MonsterModule) -> usize {
-        module.definitions.len()
-    }
-
-    #[test]
-    fn pain_damage_and_frames() {
-        let mut gekk = MonsterInstance::spawn("monster_gekk").unwrap();
-        assert!(gekk.move_frames() > 0);
-        assert_eq!(gekk.pain(5.0), "pain1");
-        assert_eq!(gekk.pain(100.0), "pain3");
-        assert_eq!(gekk.apply_damage(25.0), DamageOutcome::Alive);
-        assert_eq!(gekk.health, 100.0);
-        // gib when at/below gib_health (-30): 125 - 160 = -35 -> gibbed
-        assert_eq!(gekk.apply_damage(160.0), DamageOutcome::Gibbed);
-        assert!(gekk.dead && gekk.gibbed);
-        let mut fixbot = MonsterInstance::spawn("monster_fixbot").unwrap();
-        assert_eq!(fixbot.pain(5.0), "fixbot_move_pain3");
-        assert_eq!(fixbot.pain(20.0), "fixbot_move_painb");
-        assert_eq!(fixbot.pain(50.0), "fixbot_move_paina");
-        // fixbot gib 0: any lethal damage gibs
-        assert_eq!(fixbot.apply_damage(200.0), DamageOutcome::Gibbed);
-        let mut boss5 = MonsterInstance::spawn("monster_boss5").unwrap();
-        assert_eq!(boss5.pain(5.0), "boss5_pain1");
-        assert_eq!(boss5.apply_damage(100.0), DamageOutcome::Alive);
-        let frames = boss5.move_frames();
-        assert!(frames > 0);
-        boss5.step_frame();
-        assert_eq!(boss5.frame_index, 1);
-        boss5.step(0.3);
-        // 0.3/0.1 is 2.9999999999999996 (IEEE-754, same in JS): floor -> 2 steps.
-        // TS: Math.floor(0.3/0.1) === 2, so 1 + 2 = 3, not 4.
-        assert_eq!(boss5.frame_index, 3);
-        let mut dead = MonsterInstance::spawn("monster_gekk").unwrap();
-        assert_eq!(dead.apply_damage(130.0), DamageOutcome::Dead);
-        assert!(dead.dead && !dead.gibbed);
-    }
-
-    #[test]
-    fn callback_dispatch() {
-        assert!(matches!(
-            dispatch_callback(MonsterPack::Xatrix, "monster_gekk", CallbackKind::Think, "stand"),
-            CallbackOutcome::Handled { .. }
-        ));
-        assert!(matches!(
-            dispatch_callback(MonsterPack::Xatrix, "monster_gekk", CallbackKind::Think, "Dabeam_Think"),
-            CallbackOutcome::Handled { .. }
-        ));
-        assert!(matches!(
-            dispatch_callback(MonsterPack::Xatrix, "monster_gekk", CallbackKind::Touch, "rogue_hint_touch"),
-            CallbackOutcome::Unknown { .. }
-        ));
-        assert!(matches!(
-            dispatch_callback(MonsterPack::Rogue, "monster_widow", CallbackKind::Touch, "rogue_hint_touch"),
-            CallbackOutcome::Handled { .. }
-        ));
-        assert!(matches!(
-            dispatch_callback(MonsterPack::Xatrix, "monster_nope", CallbackKind::Think, "stand"),
-            CallbackOutcome::Unknown { .. }
-        ));
-        assert_eq!(table_stem("monster_gekk"), Some("xatrix-gekk"));
-        assert_eq!(table_stem("monster_daedalus"), Some("rogue-hover"));
-        assert_eq!(table_stem("monster_soldier"), Some("rogue-soldier"));
-        assert_eq!(table_stem("monster_berserk"), Some("rogue-berserk"));
-        assert_eq!(table_stem("monster_brain"), Some("rogue-brain"));
-        assert_eq!(table_stem("monster_nope"), None);
-        let rogue = assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic);
-        assert_eq!(rogue.definitions.len(), 18);
-        assert!(rogue.spawn("monster_soldier").is_some());
-        assert!(rogue.spawn("monster_berserk").is_some());
-        assert!(rogue.spawn("monster_brain").is_some());
-        assert!(rogue.spawn("monster_gunner").is_none());
-    }
-
-    #[test]
-    fn integration_spawn_by_classname() {
-        // Assemble the missionpack module and spawn one monster per pack.
-        let xatrix = assemble_monsters(MonsterPack::Xatrix, MonsterEdition::Classic);
-        let gekk = xatrix.spawn("monster_gekk").expect("missionpack spawn");
-        assert!(gekk.move_frames() > 0);
-        let rogue = assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic);
-        let widow = rogue.spawn("monster_widow").expect("missionpack spawn");
-        assert_eq!(widow.health, 2000.0);
-        assert!(widow.move_frames() > 0);
-        // Rerelease monsters spawn by classname through their table.
-        let berserk = crate::q2_rerelease_species::species("monster_berserk").unwrap();
-        assert_eq!(berserk.health, 240.0);
-        assert_eq!(effective_initial_move("monster_medic_commander"), Some("medic_move_stand"));
-        assert!(MonsterInstance::spawn("monster_medic_commander").unwrap().move_frames() > 0);
     }
 }

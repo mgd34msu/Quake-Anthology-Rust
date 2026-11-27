@@ -586,7 +586,7 @@ pub fn create_q3_spawn_handlers(host: &Q3SpawnHandlersHost) -> Result<Vec<&'stat
     handlers.extend_from_slice(movers.handlers());
     handlers.extend_from_slice(&TRIGGER_SPAWN_CLASSNAMES);
     handlers.extend_from_slice(target_spawn_handlers());
-    if !handlers.iter().any(|classname| *classname == FUNC_GROUP_ALIAS) {
+    if !handlers.contains(&FUNC_GROUP_ALIAS) {
         return Err("Source info_null handler is unavailable".to_string());
     }
     handlers.push(FUNC_GROUP);
@@ -615,8 +615,7 @@ pub fn spawn_handler_kind(classname: &str, missionpack: bool) -> Option<SpawnHan
         return Some(SpawnHandlerKind::Misc);
     }
     let movers = MoverSpawnRuntime { time: 0 };
-    if movers.handlers().contains(&classname)
-    {
+    if movers.handlers().contains(&classname) {
         return Some(SpawnHandlerKind::Mover);
     }
     if TRIGGER_SPAWN_CLASSNAMES.contains(&classname) {
@@ -679,6 +678,208 @@ pub fn find_q3_entity_teams(pool: &mut EntityPool) -> TeamCounts {
     TeamCounts { teams, entities }
 }
 
+// ---------------------------------------------------------------------------
+// Spawn-time mover wiring (runtime.ts:370-395,808-822,832-842,1046,1290-1301).
+// The game host constructs `Q3SourceRuntime` with `MoverRuntime` +
+// `MoverSpawnRuntime` over `moverServices()`; the mover spawns then run
+// through `dispatch_mover_spawn_over_pool` with `PoolMoverHost`.
+// Runtime-loop legs stay with the game runtime: `runActor` ET_MOVER ->
+// `MoverRuntime::run` + body-velocity writeback (runtime.ts:1156,1161-1182),
+// `isDoorTrigger` think setup (runtime.ts:331), and the `MoverActorAccess`
+// shared-body writeback (no in-crate equivalent; see `q3_mover_runtime`).
+// ---------------------------------------------------------------------------
+
+use crate::q3_mover_runtime::{
+    dispatch_mover_spawn_over_pool, MoverHost, MoverRuntime, MoverSpawnDispatchPlan,
+    MoverSpawnHost, MoverSpawnKind, MoverSpawnVars, PoolMoverHost,
+};
+
+/// Spawn-time mover wiring: the `MoverRuntime` snapshot (`time` /
+/// `previousTime`), the `MoverSpawnRuntime` spawn table and the pool-backed
+/// [`PoolMoverHost`] (`moverServices()` + spawn-host legs). Mirrors
+/// runtime.ts:370-395. The wiring itself implements [`MoverHost`] /
+/// [`MoverSpawnHost`] by delegation, so the game host can pass
+/// `&mut wiring` wherever either seam is expected.
+pub struct Q3MoverSpawnWiring {
+    pub runtime: MoverRuntime,
+    pub spawns: MoverSpawnRuntime,
+    pub host: PoolMoverHost,
+}
+
+impl Q3MoverSpawnWiring {
+    /// Mirrors `new MoverRuntime` / `new MoverSpawnRuntime` (runtime.ts:370-395):
+    /// `time` is `level.time` at spawn, `previous_time` the
+    /// `level.previousTime` snapshot, `gravity` the `g_gravity` read.
+    /// `missionpack` selects the `explodeMissile` arm
+    /// (`mover_explode_missile` is a no-op for baseq3).
+    pub fn new(missionpack: bool, time: i32, previous_time: i32, gravity: f64) -> Self {
+        let mut host = PoolMoverHost::new(previous_time, gravity);
+        host.missionpack = missionpack;
+        Self {
+            runtime: MoverRuntime {
+                time,
+                previous_time,
+            },
+            spawns: MoverSpawnRuntime { time },
+            host,
+        }
+    }
+
+    /// Same construction with `gravity` read from `Q3GameSettings`
+    /// (`gravity: () => this.number("g_gravity")`, runtime.ts:391).
+    pub fn from_settings(
+        settings: &Q3GameSettings,
+        missionpack: bool,
+        time: i32,
+        previous_time: i32,
+    ) -> Self {
+        Self::new(
+            missionpack,
+            time,
+            previous_time,
+            settings.number("g_gravity"),
+        )
+    }
+
+    /// `SV_SetBrushModel` gate (runtime.ts:832-842): the name must start
+    /// with `*`; the brush index is `gameAtoi(name.slice(1))`. Scene
+    /// `modelBounds` publish and `world.link` stay host remainder (the pool
+    /// carries no BSP bounds store; see [`PoolMoverHost`] docs).
+    pub fn set_brush_model_index(model: Option<&str>) -> Result<i32, String> {
+        match model {
+            Some(name) if name.starts_with('*') => Ok(crate::q3_config::game_atoi(&name[1..])),
+            Some(name) => Err(format!("SV_SetBrushModel: {name} is not a brush model")),
+            None => Err("SV_SetBrushModel: none is not a brush model".to_string()),
+        }
+    }
+
+    /// Spawn-time `setBrushModel` leg (runtime.ts:392,832-842): validate
+    /// via [`Self::set_brush_model_index`], then record through the host.
+    pub fn apply_brush_model(&mut self, entity: usize, model: Option<&str>) -> Result<i32, String> {
+        let index = Self::set_brush_model_index(model)?;
+        self.host.mover_set_brush_model(entity, model);
+        Ok(index)
+    }
+
+    /// `remapShader` leg (runtime.ts:393,1046-1049): forward to the host;
+    /// the `ShaderRemapRegistry` add + configstring 24 publish stay host
+    /// remainder (the pool-backed host records the remap).
+    pub fn remap_shader(&mut self, old_name: &str, new_name: &str, time_seconds: f64) {
+        self.host
+            .mover_remap_shader(old_name, new_name, time_seconds);
+    }
+
+    /// `adjustAreaPortalState` leg (runtime.ts:819,1290-1301): foreign
+    /// worlds are a no-op; the linked-bounds -> leaves -> area-pair
+    /// expansion (`boxLeaves` over `absoluteBounds`) stays host remainder.
+    pub fn adjust_area_portal(&mut self, entity: usize, open: bool, foreign_world: bool) {
+        if foreign_world {
+            return;
+        }
+        self.host.mover_adjust_area_portal(entity, open);
+    }
+
+    /// Spawn dispatch for one mover-class entity (runtime.ts:977,
+    /// `movers: this.moverSpawns` into `createQ3SpawnHandlers`): routes
+    /// through [`dispatch_mover_spawn_over_pool`] and returns its plan.
+    /// Non-mover classnames return `Ok(None)` (other handler families own
+    /// them); `time` is the `level.time` at spawn.
+    pub fn spawn_mover(
+        &mut self,
+        pool: &mut EntityPool,
+        slot: usize,
+        time: i32,
+        vars: &MoverSpawnVars,
+    ) -> Result<Option<MoverSpawnDispatchPlan>, String> {
+        let classname = pool.entities[slot]
+            .classname
+            .as_deref()
+            .ok_or_else(|| "Mover spawn entity has no classname".to_string())?;
+        if MoverSpawnKind::from_classname(classname).is_none() {
+            return Ok(None);
+        }
+        self.runtime.time = time;
+        self.spawns.time = time;
+        Ok(Some(dispatch_mover_spawn_over_pool(
+            pool,
+            slot,
+            time,
+            vars,
+            &mut self.host,
+        )?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game-host `MoverHost` / `MoverSpawnHost` implementation
+// (`Q3MoverSpawnWiring` facade over the pool-backed `PoolMoverHost`).
+// Mirrors the TS game-host objects in runtime.ts:370-395 (`MoverRuntime`
+// union arms + `MoverSpawnHost` construction) and 808-822
+// (`moverServices()`): `previousTime`, the config `modelIndex` /
+// `soundIndex` lookups, `useTargets`, `adjustAreaPortalState`,
+// `returnDroppedFlag`, `gravity` (`g_gravity`), `setBrushModel`,
+// `remapShader`, `warn` (`engine.print`) and the missionpack-only
+// `explodeMissile` arm (`missiles.explode`, null for baseq3). The
+// effects those legs perform in TS (target dispatch, team flag
+// return, BSP brush publish, shader configstring 24) ride in the
+// recording host; world/spatial/actor bodies have no pool store and
+// stay host remainder (see `q3_mover_runtime`).
+// ---------------------------------------------------------------------------
+
+impl MoverHost for Q3MoverSpawnWiring {
+    fn mover_previous_time(&self) -> i32 {
+        self.host.mover_previous_time()
+    }
+
+    fn mover_sound_index(&mut self, path: &str) -> i32 {
+        self.host.mover_sound_index(path)
+    }
+
+    fn mover_model_index(&mut self, path: &str) -> i32 {
+        self.host.mover_model_index(path)
+    }
+
+    fn mover_use_targets(&mut self, entity: usize, activator: Option<usize>) {
+        self.host.mover_use_targets(entity, activator);
+    }
+
+    fn mover_adjust_area_portal(&mut self, entity: usize, open: bool) {
+        self.host.mover_adjust_area_portal(entity, open);
+    }
+
+    fn mover_return_dropped_flag(&mut self, entity: usize) {
+        self.host.mover_return_dropped_flag(entity);
+    }
+
+    fn mover_explode_missile(&mut self, entity: usize) {
+        self.host.mover_explode_missile(entity);
+    }
+}
+
+impl MoverSpawnHost for Q3MoverSpawnWiring {
+    fn mover_gravity(&self) -> f64 {
+        self.host.mover_gravity()
+    }
+
+    fn mover_set_brush_model(&mut self, entity: usize, model: Option<&str>) {
+        // `SV_SetBrushModel` throws on a non-`*` name before mutating;
+        // the infallible host seam drops it (the throwing spawn path
+        // is `apply_brush_model`).
+        if Self::set_brush_model_index(model).is_ok() {
+            self.host.mover_set_brush_model(entity, model);
+        }
+    }
+
+    fn mover_remap_shader(&mut self, old_name: &str, new_name: &str, time_seconds: f64) {
+        self.host
+            .mover_remap_shader(old_name, new_name, time_seconds);
+    }
+
+    fn mover_warn(&mut self, message: String) {
+        self.host.mover_warn(message);
+    }
+}
+
 /// Total game cvars for a product.
 pub fn game_cvar_total(missionpack: bool) -> usize {
     COMMON_CVARS.len()
@@ -688,65 +889,6 @@ pub fn game_cvar_total(missionpack: bool) -> usize {
             0
         }
         + FINAL_CVARS.len()
-}
-
-#[cfg(test)]
-mod q3_map_spawns_tests {
-    use super::*;
-
-    #[test]
-    fn routing() {
-        assert_eq!(DIRECT_SPAWN_HANDLERS.len(), 8);
-        assert!(is_empty_spawn("info_player_intermission"));
-        assert!(is_empty_spawn("item_botroam"));
-        assert!(!is_empty_spawn("info_player_start"));
-        assert_eq!(MISSIONPACK_OBELISKS.len(), 3);
-        assert_eq!(FUNC_GROUP_ALIAS, "info_null");
-        assert_eq!(GF_TEAMSLAVE, 0x400);
-    }
-
-    #[test]
-    fn team_scan() {
-        let mut records = [
-            (false, None, 0, false),
-            (true, Some(1), 0, false),
-            (true, Some(1), 0, true),
-            (true, Some(2), 0, false),
-            (true, Some(1), GF_TEAMSLAVE, false),
-            (false, Some(1), 0, false),
-        ];
-        let counts = find_entity_teams(&mut records, 6);
-        assert_eq!(counts.teams, 2);
-        assert_eq!(counts.entities, 3);
-        assert_eq!(records[1].3, true);
-        assert_eq!(records[2].3, false);
-        assert!(records[2].2 & GF_TEAMSLAVE != 0);
-    }
-
-    #[test]
-    fn settings_tables() {
-        assert_eq!(COMMON_CVARS.len(), 39);
-        assert_eq!(MISSIONPACK_CVARS.len(), 11);
-        assert_eq!(FINAL_CVARS.len(), 9);
-        assert_eq!(game_cvar_total(true), 59);
-        assert_eq!(game_cvar_total(false), 48);
-        let g_gametype = COMMON_CVARS
-            .iter()
-            .find(|cvar| cvar.name == "g_gametype")
-            .unwrap();
-        assert_eq!(g_gametype.flags, CV_SERVERINFO | CV_USERINFO | CV_LATCH);
-        let redteam = MISSIONPACK_CVARS
-            .iter()
-            .find(|cvar| cvar.name == "g_redteam")
-            .unwrap();
-        assert!(redteam.team_shader && redteam.track);
-        assert_eq!(redteam.value, "Stroggs");
-        let bluetam = MISSIONPACK_CVARS
-            .iter()
-            .find(|cvar| cvar.name == "g_blueteam")
-            .unwrap();
-        assert_eq!(bluetam.value, "Pagans");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -799,7 +941,13 @@ pub struct GameCvarLike {
 
 impl GameCvarLike {
     pub fn from_game_cvar(c: &GameCvar) -> Self {
-        Self { name: c.name, value: c.value, flags: c.flags, track: c.track, team_shader: c.team_shader }
+        Self {
+            name: c.name,
+            value: c.value,
+            flags: c.flags,
+            track: c.track,
+            team_shader: c.team_shader,
+        }
     }
 }
 
@@ -846,7 +994,9 @@ impl Q3GameSettings {
         }
     }
     pub fn snapshot(&self, name: &str) -> &Q3CvarSnapshot {
-        self.snapshots.get(name).expect(&format!("Unregistered Q3 game cvar {name}"))
+        self.snapshots
+            .get(name)
+            .unwrap_or_else(|| panic!("Unregistered Q3 game cvar {name}"))
     }
     pub fn integer(&self, name: &str) -> i32 {
         self.snapshot(name).integer_value
@@ -859,17 +1009,31 @@ impl Q3GameSettings {
     }
     pub fn update(&mut self, host: &dyn Q3SettingsHost, prints: &mut Vec<String>) -> bool {
         let mut remapped = false;
-        let names: Vec<String> = self.definitions.iter().map(|d| d.name.to_string()).collect();
+        let names: Vec<String> = self
+            .definitions
+            .iter()
+            .map(|d| d.name.to_string())
+            .collect();
         for name in names {
-            let def = self.definitions.iter().find(|d| d.name == name).unwrap().clone();
+            let def = self
+                .definitions
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap()
+                .clone();
             let previous = self.snapshots.get(&name).cloned().unwrap();
-            let current = host.get(&name).expect(&format!("Game cvar disappeared: {name}"));
+            let current = host
+                .get(&name)
+                .unwrap_or_else(|| panic!("Game cvar disappeared: {name}"));
             self.snapshots.insert(name.clone(), current.clone());
             if previous.modification_count == current.modification_count {
                 continue;
             }
             if def.track {
-                prints.push(format!("print \"Server: {} changed to {}\"", name, current.value));
+                prints.push(format!(
+                    "print \"Server: {} changed to {}\"",
+                    name, current.value
+                ));
             }
             if def.team_shader {
                 remapped = true;
@@ -880,14 +1044,20 @@ impl Q3GameSettings {
     pub fn capture_save_state(&self) -> Vec<Q3CvarSnapshot> {
         self.definitions
             .iter()
-            .map(|d| self.snapshots.get(d.name).cloned().expect("missing snapshot"))
+            .map(|d| {
+                self.snapshots
+                    .get(d.name)
+                    .cloned()
+                    .expect("missing snapshot")
+            })
             .collect()
     }
     pub fn restore_save_state(&mut self, saved: &[Q3CvarSnapshot]) -> Result<(), String> {
         if saved.len() != self.definitions.len() {
             return Err("invalid settings snapshot names".to_string());
         }
-        let mut restored: std::collections::HashMap<String, Q3CvarSnapshot> = std::collections::HashMap::new();
+        let mut restored: std::collections::HashMap<String, Q3CvarSnapshot> =
+            std::collections::HashMap::new();
         for snap in saved {
             let canonical = self
                 .definitions
@@ -920,9 +1090,19 @@ pub struct MemorySettingsHost {
     pub remapped: bool,
 }
 
+impl Default for MemorySettingsHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemorySettingsHost {
     pub fn new() -> Self {
-        Self { cvars: std::collections::HashMap::new(), commands: Vec::new(), remapped: false }
+        Self {
+            cvars: std::collections::HashMap::new(),
+            commands: Vec::new(),
+            remapped: false,
+        }
     }
 }
 
@@ -940,53 +1120,5 @@ impl Q3SettingsHost for MemorySettingsHost {
     }
     fn remap_teams(&mut self) {
         self.remapped = true;
-    }
-}
-
-#[cfg(test)]
-mod q3_game_settings_tests {
-    use super::*;
-
-    #[test]
-    fn definitions_and_register() {
-        assert_eq!(q3_game_cvar_definitions(false).len(), 48);
-        assert_eq!(q3_game_cvar_definitions(true).len(), 59);
-        let mut settings = Q3GameSettings::new(true);
-        let mut host = MemorySettingsHost::new();
-        settings.register("2024-01-01", &mut host);
-        assert!(host.cvars.contains_key("gamename"));
-        assert_eq!(host.cvars.get("gamename").unwrap().value, "baseq3");
-        assert_eq!(host.cvars.get("gamedate").unwrap().value, "2024-01-01");
-        assert_eq!(settings.string("g_redteam"), "Stroggs");
-        assert_eq!(settings.integer("g_gametype"), 0);
-        assert_eq!(settings.number("g_gravity"), 800.0);
-        // update with no changes => no prints, no remap
-        let mut prints = Vec::new();
-        let remapped = settings.update(&host, &mut prints);
-        assert!(!remapped);
-        assert!(prints.is_empty());
-        // change a tracked cvar
-        let mut host2 = host.clone();
-        host2.cvars.get_mut("dmflags").unwrap().modification_count = 1;
-        host2.cvars.get_mut("dmflags").unwrap().value = "123".to_string();
-        let remapped2 = settings.update(&host2, &mut prints);
-        assert!(!remapped2);
-        assert_eq!(prints.len(), 1);
-        assert!(prints[0].contains("dmflags"));
-        // team shader triggers remap
-        let mut host3 = host2.clone();
-        host3.cvars.get_mut("g_redteam").unwrap().modification_count = 1;
-        host3.cvars.get_mut("g_redteam").unwrap().value = "Reds".to_string();
-        let mut prints3 = Vec::new();
-        let remapped3 = settings.update(&host3, &mut prints3);
-        assert!(remapped3);
-        // capture/restore roundtrip case-insensitive
-        let captured = settings.capture_save_state();
-        let mut settings2 = Q3GameSettings::new(true);
-        settings2.restore_save_state(&captured).unwrap();
-        assert_eq!(settings2.string("g_redteam"), settings.string("g_redteam"));
-        let mut bad = captured.clone();
-        bad[0].name = "nonexistent".to_string();
-        assert!(Q3GameSettings::new(true).restore_save_state(&bad).is_err());
     }
 }

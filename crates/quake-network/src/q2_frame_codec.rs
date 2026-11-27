@@ -19,40 +19,37 @@
 
 use crate::coord::{MessageReader, SizeBuf};
 use crate::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
-use crate::q2_message::{Q2SzBuf, sz_write};
+use crate::q2_message::{sz_write, Q2SzBuf};
+use crate::q2_pro_codec::{
+    encode_q2pro_player_delta, write_q2pro_player_body, Q2ProCodec, Q2ProPlayerState,
+};
 use crate::q2_r1_codec::{
     read_r1q2_delta_entity, read_r1q2_entity_bits, read_r1q2_player_state_delta,
-    write_r1q2_delta_entity, write_r1q2_entity_remove, write_r1q2_frame,
-    write_r1q2_packet_begin, write_r1q2_player_state_delta, write_r1q2_spawn_baseline,
+    write_r1q2_delta_entity, write_r1q2_entity_remove, write_r1q2_frame, write_r1q2_packet_begin,
+    write_r1q2_player_state_delta, write_r1q2_spawn_baseline,
+};
+use crate::q2_rerelease_codec::{
+    read_delta_entity as read_rerelease_delta_entity, read_entity_bits_wide,
+    write_delta_entity as write_rerelease_delta_entity, RereleaseFrameCodec,
 };
 use crate::q2_vanilla::{
-    read_delta_entity as read_vanilla_delta_entity,
-    read_entity_bits as read_vanilla_entity_bits,
+    read_delta_entity as read_vanilla_delta_entity, read_entity_bits as read_vanilla_entity_bits,
     read_frame_header as read_vanilla_frame_header,
     read_frame_playerstate as read_vanilla_frame_playerstate,
     read_packet_entities_begin as read_vanilla_packet_begin,
     read_player_state_delta as read_vanilla_player_delta,
     write_delta_entity as write_vanilla_delta_entity,
-    write_frame as write_vanilla_frame,
+    write_entity_remove as write_vanilla_entity_remove, write_frame as write_vanilla_frame,
     write_packet_entities_begin as write_vanilla_packet_begin,
     write_packet_entities_end as write_packet_end,
-    write_entity_remove as write_vanilla_entity_remove,
     write_player_state_delta as write_vanilla_player_delta,
-    write_spawn_baseline as write_vanilla_spawn_baseline,
-    Q2EntityState, Q2FrameHeader, Q2FrameWriteParams, Q2PlayerState, U_REMOVE,
+    write_spawn_baseline as write_vanilla_spawn_baseline, Q2EntityState, Q2FrameHeader,
+    Q2FrameWriteParams, Q2PlayerState, U_REMOVE,
 };
 use crate::q2pro_entity::EntityState as WideEntityState;
 use crate::q2pro_scalars::{
     q2pro_extensions, q2pro_extensions_v2, read_q2pro_entity_bits, read_q2pro_fog,
     read_q2pro_int23, read_q2pro_var64,
-};
-use crate::q2_pro_codec::{
-    encode_q2pro_player_delta, write_q2pro_player_body, Q2ProCodec, Q2ProPlayerState,
-};
-use crate::q2_rerelease_codec::{
-    read_delta_entity as read_rerelease_delta_entity,
-    read_entity_bits_wide, write_delta_entity as write_rerelease_delta_entity,
-    RereleaseFrameCodec,
 };
 
 /// Widen a vanilla entity to the Q2Pro / rerelease wide shape.
@@ -90,6 +87,9 @@ pub fn widen_entity_state(narrow: &Q2EntityState) -> WideEntityState {
         scale: 0.0,
         loop_volume: 0.0,
         loop_attenuation: 0.0,
+        instance_bits: 0,
+        owner: 0,
+        old_frame: 0,
         morefx: 0,
     }
 }
@@ -127,7 +127,7 @@ pub fn narrow_entity_state(wide: &WideEntityState) -> Q2EntityState {
         skinnum: wide.skinnum,
         effects: wide.effects,
         renderfx: wide.renderfx,
-        solid: wide.solid as i16,
+        solid: wide.solid as u32,
         sound: wide.sound as u8,
         event: wide.event as u8,
     }
@@ -312,9 +312,7 @@ impl Q2FrameCodec {
     /// are validated (divergence from TS, see module doc).
     pub fn accept_q2pro_features(&mut self, revision: i64, flags: i64) -> Result<(), String> {
         if self.protocol.kind != Q2ChannelProtocolKind::Q2pro || !(0..=65535).contains(&flags) {
-            return Err(
-                "Recorded Q2PRO features disagree with protocol identity".to_string(),
-            );
+            return Err("Recorded Q2PRO features disagree with protocol identity".to_string());
         }
         self.q2pro.features.revision = revision;
         self.q2pro.features.flags = flags;
@@ -430,9 +428,7 @@ impl Q2FrameCodec {
                     area_bytes: header.areabytes as u8,
                 })
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -456,8 +452,9 @@ impl Q2FrameCodec {
         reader: &mut MessageReader<'_>,
     ) -> Result<usize, String> {
         match self.protocol.kind {
-            Q2ChannelProtocolKind::Classic => read_vanilla_frame_playerstate(from, to, reader)
-                .map_err(|error| error.to_string()),
+            Q2ChannelProtocolKind::Classic => {
+                read_vanilla_frame_playerstate(from, to, reader).map_err(|error| error.to_string())
+            }
             Q2ChannelProtocolKind::R1q2 => {
                 let start = reader.offset;
                 *to = from.clone();
@@ -473,29 +470,21 @@ impl Q2FrameCodec {
             }
             Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
                 let mut buf = q2szbuf_from_message_reader(reader);
-                self.rerelease
-                    .read_frame_playerstate(&mut buf, from, to);
+                self.rerelease.read_frame_playerstate(&mut buf, from, to);
                 advance_message_reader(reader, &buf);
                 Ok(buf.readcount)
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
     /// `readPacketEntitiesBegin` (no-op except vanilla).
-    pub fn read_packet_entities_begin(
-        &self,
-        reader: &mut MessageReader<'_>,
-    ) -> Result<(), String> {
+    pub fn read_packet_entities_begin(&self, reader: &mut MessageReader<'_>) -> Result<(), String> {
         match self.protocol.kind {
             Q2ChannelProtocolKind::Classic => {
                 read_vanilla_packet_begin(reader).map_err(|error| error.to_string())
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
             _ => Ok(()),
         }
     }
@@ -512,12 +501,10 @@ impl Q2FrameCodec {
             )),
             Q2ChannelProtocolKind::R1q2 => Ok(read_r1q2_entity_bits(reader)),
             Q2ChannelProtocolKind::Q2pro => Ok(read_q2pro_entity_bits(reader)),
-            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => Err(
-                "Rerelease entity bits use read_entity_bits_wide".to_string(),
-            ),
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
+            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
+                Err("Rerelease entity bits use read_entity_bits_wide".to_string())
             }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -533,9 +520,7 @@ impl Q2FrameCodec {
                 advance_message_reader(reader, &buf);
                 Ok(result)
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
             _ => Err("read_entity_bits_wide needs the rerelease wire".to_string()),
         }
     }
@@ -555,14 +540,7 @@ impl Q2FrameCodec {
                 Ok(())
             }
             Q2ChannelProtocolKind::R1q2 => {
-                read_r1q2_delta_entity(
-                    reader,
-                    from,
-                    to,
-                    number,
-                    bits,
-                    self.r1_minor_version(),
-                );
+                read_r1q2_delta_entity(reader, from, to, number, bits, self.r1_minor_version());
                 Ok(())
             }
             Q2ChannelProtocolKind::Q2pro => {
@@ -580,12 +558,10 @@ impl Q2FrameCodec {
                 *to = narrow_entity_state(&to_wide);
                 Ok(())
             }
-            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => Err(
-                "Rerelease entity deltas use read_delta_entity_wide".to_string(),
-            ),
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
+            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
+                Err("Rerelease entity deltas use read_delta_entity_wide".to_string())
             }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -605,9 +581,7 @@ impl Q2FrameCodec {
                 advance_message_reader(reader, &buf);
                 Ok(())
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
             _ => Err("read_delta_entity_wide needs the rerelease wire".to_string()),
         }
     }
@@ -763,14 +737,8 @@ impl Q2FrameCodec {
         let extraflags = self.pending_extraflags as i64;
         let from_wide = widen_player_state(from);
         let mut to_wide = from_wide.clone();
-        let v2 = q2pro_extensions_v2(
-            self.q2pro.features.revision,
-            self.q2pro.features.flags,
-        );
-        let extended = q2pro_extensions(
-            self.q2pro.features.revision,
-            self.q2pro.features.flags,
-        );
+        let v2 = q2pro_extensions_v2(self.q2pro.features.revision, self.q2pro.features.flags);
+        let extended = q2pro_extensions(self.q2pro.features.revision, self.q2pro.features.flags);
         let previous = from_wide.base.pmove.origin;
         let previous_vel = from_wide.base.pmove.velocity;
         if flags & PS_M_TYPE != 0 {
@@ -954,11 +922,7 @@ impl Q2FrameCodec {
                 };
                 let from_wide = widen_player_state(from_narrow);
                 let to_wide = widen_player_state(params.ps_to);
-                let delta = encode_q2pro_player_delta(
-                    &self.q2pro.features,
-                    &from_wide,
-                    &to_wide,
-                );
+                let delta = encode_q2pro_player_delta(&self.q2pro.features, &from_wide, &to_wide);
                 self.q2pro.write_frame_header(
                     writer,
                     params.framenum,
@@ -968,13 +932,7 @@ impl Q2FrameCodec {
                     delta.flags,
                     delta.extraflags,
                 );
-                write_q2pro_player_body(
-                    &self.q2pro.features,
-                    writer,
-                    &from_wide,
-                    &to_wide,
-                    &delta,
-                );
+                write_q2pro_player_body(&self.q2pro.features, writer, &from_wide, &to_wide, &delta);
                 write_entities(writer);
                 Ok(writer.offset - start)
             }
@@ -1002,9 +960,7 @@ impl Q2FrameCodec {
                 append_q2szbuf_to_sizebuf(&buf, writer);
                 Ok(writer.offset - start)
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -1018,11 +974,11 @@ impl Q2FrameCodec {
         writer: &mut SizeBuf,
     ) -> Result<bool, String> {
         match self.protocol.kind {
-            Q2ChannelProtocolKind::Classic => write_vanilla_delta_entity(
-                from, to, writer, force, new_entity,
-            )
-            .map(|written| written != 0)
-            .map_err(|error| error.to_string()),
+            Q2ChannelProtocolKind::Classic => {
+                write_vanilla_delta_entity(from, to, writer, force, new_entity)
+                    .map(|written| written != 0)
+                    .map_err(|error| error.to_string())
+            }
             Q2ChannelProtocolKind::R1q2 => write_r1q2_delta_entity(
                 writer,
                 from,
@@ -1034,14 +990,13 @@ impl Q2FrameCodec {
             Q2ChannelProtocolKind::Q2pro => {
                 let from_wide = widen_entity_state(from);
                 let to_wide = widen_entity_state(to);
-                self.q2pro.write_delta_entity(writer, &from_wide, &to_wide, force, new_entity)
+                self.q2pro
+                    .write_delta_entity(writer, &from_wide, &to_wide, force, new_entity)
             }
-            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => Err(
-                "Rerelease entity deltas use write_delta_entity_wide".to_string(),
-            ),
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
+            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
+                Err("Rerelease entity deltas use write_delta_entity_wide".to_string())
             }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -1059,9 +1014,7 @@ impl Q2FrameCodec {
                 write_rerelease_delta_entity(buf, from, to, force, new_entity)
                     .map_err(|error| error.to_string())
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
             _ => Err("write_delta_entity_wide needs the rerelease wire".to_string()),
         }
     }
@@ -1071,15 +1024,10 @@ impl Q2FrameCodec {
         match self.protocol.kind {
             Q2ChannelProtocolKind::Classic => write_vanilla_entity_remove(oldnum, writer),
             Q2ChannelProtocolKind::R1q2 => write_r1q2_entity_remove(writer, oldnum),
-            Q2ChannelProtocolKind::Q2pro => {
-                self.q2pro.write_entity_remove(writer, oldnum as i32)
-            }
+            Q2ChannelProtocolKind::Q2pro => self.q2pro.write_entity_remove(writer, oldnum as i32),
             Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
                 let mut buf = sizebuf_to_q2szbuf(writer);
-                let _ = crate::q2_rerelease_codec::write_entity_remove(
-                    &mut buf,
-                    oldnum as i32,
-                );
+                let _ = crate::q2_rerelease_codec::write_entity_remove(&mut buf, oldnum as i32);
                 append_q2szbuf_to_sizebuf(&buf, writer);
             }
             Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {}
@@ -1116,8 +1064,9 @@ impl Q2FrameCodec {
     ) -> Result<usize, String> {
         let start = writer.offset;
         match self.protocol.kind {
-            Q2ChannelProtocolKind::Classic => write_vanilla_spawn_baseline(base, writer)
-                .map_err(|error| error.to_string()),
+            Q2ChannelProtocolKind::Classic => {
+                write_vanilla_spawn_baseline(base, writer).map_err(|error| error.to_string())
+            }
             Q2ChannelProtocolKind::R1q2 => {
                 write_r1q2_spawn_baseline(writer, base, self.r1_minor_version());
                 Ok(writer.offset - start)
@@ -1126,7 +1075,8 @@ impl Q2FrameCodec {
                 writer.write_byte(crate::q2_vanilla::Q2_SVC_SPAWNBASELINE);
                 let base_wide = widen_entity_state(base);
                 let empty = crate::q2pro_entity::EntityState::default();
-                self.q2pro.write_delta_entity(writer, &empty, &base_wide, true, true)?;
+                self.q2pro
+                    .write_delta_entity(writer, &empty, &base_wide, true, true)?;
                 Ok(writer.offset - start)
             }
             Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
@@ -1137,9 +1087,7 @@ impl Q2FrameCodec {
                 append_q2szbuf_to_sizebuf(&buf, writer);
                 Ok(writer.offset - start)
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -1151,9 +1099,7 @@ impl Q2FrameCodec {
         writer: &mut SizeBuf,
     ) -> Result<usize, String> {
         match self.protocol.kind {
-            Q2ChannelProtocolKind::Classic => {
-                Ok(write_vanilla_player_delta(from, to, writer))
-            }
+            Q2ChannelProtocolKind::Classic => Ok(write_vanilla_player_delta(from, to, writer)),
             Q2ChannelProtocolKind::R1q2 => {
                 let start = writer.offset;
                 write_r1q2_player_state_delta(writer, from, to);
@@ -1163,7 +1109,8 @@ impl Q2FrameCodec {
                 let start = writer.offset;
                 let from_wide = widen_player_state(from);
                 let to_wide = widen_player_state(to);
-                self.q2pro.write_player_state_delta(writer, &from_wide, &to_wide);
+                self.q2pro
+                    .write_player_state_delta(writer, &from_wide, &to_wide);
                 Ok(writer.offset - start)
             }
             Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
@@ -1174,9 +1121,7 @@ impl Q2FrameCodec {
                 append_q2szbuf_to_sizebuf(&buf, writer);
                 Ok(writer.offset - start)
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -1188,9 +1133,7 @@ impl Q2FrameCodec {
         reader: &mut MessageReader<'_>,
     ) -> Result<usize, String> {
         match self.protocol.kind {
-            Q2ChannelProtocolKind::Classic => {
-                Ok(read_vanilla_player_delta(from, to, reader))
-            }
+            Q2ChannelProtocolKind::Classic => Ok(read_vanilla_player_delta(from, to, reader)),
             Q2ChannelProtocolKind::R1q2 => {
                 let start = reader.offset;
                 read_r1q2_player_state_delta(reader, from, to);
@@ -1200,7 +1143,8 @@ impl Q2FrameCodec {
                 let start = reader.offset;
                 let from_wide = widen_player_state(from);
                 let mut to_wide = widen_player_state(to);
-                self.q2pro.read_player_state_delta(reader, &from_wide, &mut to_wide);
+                self.q2pro
+                    .read_player_state_delta(reader, &from_wide, &mut to_wide);
                 *to = narrow_player_state(&to_wide);
                 Ok(reader.offset - start)
             }
@@ -1210,9 +1154,7 @@ impl Q2FrameCodec {
                 advance_message_reader(reader, &buf);
                 Ok(buf.readcount)
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -1228,18 +1170,17 @@ impl Q2FrameCodec {
         ordered_check(old)?;
         ordered_check(current)?;
         match self.protocol.kind {
-            Q2ChannelProtocolKind::Classic => self.write_packet_narrow(
-                old, current, baseline, max_clients, writer,
-            ),
-            Q2ChannelProtocolKind::R1q2 => self.write_packet_narrow(
-                old, current, baseline, max_clients, writer,
-            ),
+            Q2ChannelProtocolKind::Classic => {
+                self.write_packet_narrow(old, current, baseline, max_clients, writer)
+            }
+            Q2ChannelProtocolKind::R1q2 => {
+                self.write_packet_narrow(old, current, baseline, max_clients, writer)
+            }
             Q2ChannelProtocolKind::Q2pro => {
                 let old_wide = widen_entities(old);
                 let current_wide = widen_entities(current);
-                let baseline_wide = |number: usize| {
-                    baseline(number).map(|state| widen_entity_state(&state))
-                };
+                let baseline_wide =
+                    |number: usize| baseline(number).map(|state| widen_entity_state(&state));
                 self.write_packet_wide(
                     &old_wide,
                     &current_wide,
@@ -1251,9 +1192,8 @@ impl Q2FrameCodec {
             Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
                 let old_wide = widen_entities(old);
                 let current_wide = widen_entities(current);
-                let baseline_wide = |number: usize| {
-                    baseline(number).map(|state| widen_entity_state(&state))
-                };
+                let baseline_wide =
+                    |number: usize| baseline(number).map(|state| widen_entity_state(&state));
                 let mut buf = sizebuf_to_q2szbuf(writer);
                 self.write_packet_wide_szbuf(
                     &mut buf,
@@ -1265,9 +1205,7 @@ impl Q2FrameCodec {
                 append_q2szbuf_to_sizebuf(&buf, writer);
                 Ok(())
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
-                Err(Self::kex_error())
-            }
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(Self::kex_error()),
         }
     }
 
@@ -1329,9 +1267,7 @@ impl Q2FrameCodec {
             let mut previous = 0i32;
             for entity in entities {
                 if entity.number <= previous || entity.number > 65535 {
-                    return Err(
-                        "Q2 frame entity numbers must be unique and sorted".to_string(),
-                    );
+                    return Err("Q2 frame entity numbers must be unique and sorted".to_string());
                 }
                 previous = entity.number;
             }
@@ -1364,7 +1300,7 @@ impl Q2FrameCodec {
             }
             if let Some(to) = to {
                 let new_usize = to.number as usize;
-                if new_number.map_or(false, |n| n < old_number.unwrap_or(usize::MAX)) {
+                if new_number.is_some_and(|n| n < old_number.unwrap_or(usize::MAX)) {
                     let from = baseline(new_usize).unwrap_or_default();
                     let from_narrow = narrow_entity_state(&from);
                     let to_narrow = narrow_entity_state(to);
@@ -1415,7 +1351,7 @@ impl Q2FrameCodec {
                 }
             }
             if let Some(to) = to {
-                if new_number.map_or(false, |n| n < old_number.unwrap_or(usize::MAX)) {
+                if new_number.is_some_and(|n| n < old_number.unwrap_or(usize::MAX)) {
                     let from = baseline(to.number as usize).unwrap_or_default();
                     write_rerelease_delta_entity(buf, &from, to, true, true)
                         .map_err(|error| error.to_string())?;
@@ -1442,9 +1378,7 @@ fn ordered_check(entities: &[Q2EntityState]) -> Result<(), String> {
     let mut previous = 0usize;
     for entity in entities {
         if entity.number <= previous || entity.number > 65535 {
-            return Err(
-                "Q2 frame entity numbers must be unique and sorted".to_string(),
-            );
+            return Err("Q2 frame entity numbers must be unique and sorted".to_string());
         }
         previous = entity.number;
     }

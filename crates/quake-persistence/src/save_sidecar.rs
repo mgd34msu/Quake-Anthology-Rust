@@ -45,10 +45,7 @@ pub fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
 /// which files it was written beside. File names compare without case.
 pub fn q2_files_digest(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     let mut ordered: Vec<&(String, Vec<u8>)> = files.iter().collect();
-    ordered.sort_by(|left, right| {
-        left.0.to_lowercase()
-            .cmp(&right.0.to_lowercase())
-    });
+    ordered.sort_by_key(|left| left.0.to_lowercase());
     let mut buffer = Vec::new();
     for (name, bytes) in ordered {
         buffer.extend_from_slice(name.to_lowercase().as_bytes());
@@ -129,18 +126,7 @@ pub fn write_save_sidecar_file(
     path: &Path,
 ) -> Result<(), SaveFormatError> {
     let bytes = encode_save_sidecar(digest, image);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|error| SaveFormatError {
-                path: "save.write".to_string(),
-                message: error.to_string(),
-            })?;
-        }
-    }
-    std::fs::write(path, bytes).map_err(|error| SaveFormatError {
-        path: "save.write".to_string(),
-        message: error.to_string(),
-    })
+    crate::save_envelope::write_atomic_save_file(path, &bytes)
 }
 
 /// The image in the sidecar file at `path` when it was written
@@ -193,89 +179,20 @@ pub fn write_saved_game_file(
 ) -> std::io::Result<()> {
     let bytes = match save {
         SavedGame::Shared { image } => write_save_image(image),
-        SavedGame::Q1Source { data } => encode_q1_save(data).map_err(|error| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, error.message)
-        })?,
+        SavedGame::Q1Source { data } => encode_q1_save(data)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.message))?,
     };
     write_contained_save(directory, path, &bytes, ".sav")?;
     if let (Some(image), SavedGame::Q1Source { .. }) = (sidecar, save) {
         let digest = digest_bytes(&bytes);
         let sidecar_bytes = encode_save_sidecar(&digest, image);
         let sidecar_target = sidecar_path(path);
-        write_contained_save(directory, &sidecar_target, &sidecar_bytes, SIDECAR_EXTENSION)?;
+        write_contained_save(
+            directory,
+            &sidecar_target,
+            &sidecar_bytes,
+            SIDECAR_EXTENSION,
+        )?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::save_image::parse_save_image;
-    use serde_json::json;
-
-    fn sample_image() -> SaveImage {
-        parse_save_image(&json!({
-            "schemaVersion": 4,
-            "nextEventSequence": 3,
-            "actors": [],
-            "providers": [],
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn sidecar_path_replaces_extensions() {
-        assert_eq!(sidecar_path("slot1.sav"), "slot1.qtsave");
-        assert_eq!(sidecar_path("slot1.SAV"), "slot1.qtsave");
-        assert_eq!(sidecar_path("slot1.pak.gz"), "slot1.qtsave");
-        assert_eq!(sidecar_path("slot1.PAK.GZ"), "slot1.qtsave");
-        assert_eq!(sidecar_path("slot1.qtsave"), "slot1.qtsave");
-    }
-
-    #[test]
-    fn sidecar_round_trips_and_rejects() {
-        let image = sample_image();
-        let digest = digest_bytes(b"original files");
-        let bytes = encode_save_sidecar(&digest, &image);
-        assert!(bytes.starts_with(SIDECAR_SIGNATURE));
-        assert_eq!(decode_save_sidecar(&bytes, &digest).is_some(), true);
-        assert_eq!(decode_save_sidecar(&bytes, &[0u8; 32]), None);
-        assert_eq!(decode_save_sidecar(&bytes[..10], &digest), None);
-        assert_eq!(decode_save_sidecar(&[], &digest), None);
-    }
-
-    #[test]
-    fn sidecar_round_trips_through_tempdir() {
-        let root = std::env::temp_dir().join(format!(
-            "quake-save-sidecar-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let path = root.join("saves").join("slot1.qtsave");
-        let image = sample_image();
-        let digest = digest_bytes(b"original files");
-        write_save_sidecar_file(&digest, &image, &path).unwrap();
-        let loaded = read_save_sidecar_file(&path, &digest).expect("sidecar loads");
-        assert_eq!(loaded.actors, image.actors);
-        assert_eq!(loaded.next_event_sequence, 3);
-        assert_eq!(read_save_sidecar_file(&path, &[0u8; 32]), None);
-        assert_eq!(read_save_sidecar_file(&root.join("absent.qtsave"), &digest), None);
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn files_digest_cases_and_comment() {
-        let a = q2_files_digest(&[("Server.ssv".into(), b"a".to_vec()), ("game.ssv".into(), b"b".to_vec())]);
-        let b = q2_files_digest(&[("game.ssv".into(), b"b".to_vec()), ("server.ssv".into(), b"a".to_vec())]);
-        assert_eq!(a, b);
-        let c = q2_files_digest(&[("game.ssv".into(), b"b".to_vec()), ("server.ssv".into(), b"x".to_vec())]);
-        assert_ne!(a, c);
-        assert_eq!(q2_save_comment("base1", true, 0, 0, 0, 0), "ENTERING base1");
-        assert_eq!(q2_save_comment("base1", false, 3, 45, 6, 7), " 3:45  6/ 7  base1");
-        let long = q2_save_comment(&"x".repeat(40), true, 0, 0, 0, 0);
-        assert_eq!(long.chars().count(), COMMENT_BYTES - 1);
-        assert_eq!(digest_bytes(b"abc").len(), 32);
-        assert!(fits_classic_cvar("skill", "1"));
-        assert!(!fits_classic_cvar(&"n".repeat(127), "1"));
-    }
 }

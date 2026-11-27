@@ -32,9 +32,7 @@
 //!   complete GL face and no GL calls are added here.
 
 use crate::cpu_rasterizer::SoftwareRenderer;
-use crate::execution::{
-    PreparedBackendDraw, RenderViewState, RendererBackend, RendererDrawBuffer,
-};
+use crate::execution::{PreparedBackendDraw, RenderViewState, RendererBackend, RendererDrawBuffer};
 use crate::resources::ImageResourceOperation;
 use crate::submissions::{
     BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing, DrawBatch, Rect, RenderOperation,
@@ -90,9 +88,7 @@ impl CpuPreparedDraw {
     }
 
     fn draw_inner(&mut self) {
-        if self.phase != PreparedPhase::Begun
-            || self.next_unit != expected_units(&self.batch)
-        {
+        if self.phase != PreparedPhase::Begun || self.next_unit != expected_units(&self.batch) {
             panic!("CPU prepared draw has unapplied texture slots");
         }
         self.inner
@@ -183,7 +179,10 @@ fn draw_show_image(
             z: -1.0,
             w: 1.0,
         },
-        tex_coord: Vec2 { x: s as f32, y: t as f32 },
+        tex_coord: Vec2 {
+            x: s as f32,
+            y: t as f32,
+        },
         color: Vec4 {
             x: 1.0,
             y: 1.0,
@@ -282,10 +281,19 @@ impl RendererBackend for CpuExecutionBackend {
         if opacity == 0.0 {
             return;
         }
+        struct OpacityFlagGuard(*const std::cell::Cell<bool>);
+        impl Drop for OpacityFlagGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.opacity_active` outlives `_guard` within `with_object_opacity`.
+                unsafe {
+                    (*self.0).set(false);
+                }
+            }
+        }
         if opacity == 1.0 {
             self.opacity_active.set(true);
+            let _guard = OpacityFlagGuard(&self.opacity_active as *const _);
             draw(self);
-            self.opacity_active.set(false);
             return;
         }
         let (backdrop, viewport, width, height, alpha_zero) = {
@@ -298,9 +306,11 @@ impl RendererBackend for CpuExecutionBackend {
                 renderer.alpha_bits == 0,
             )
         };
-        self.opacity_active.set(true);
-        draw(self);
-        self.opacity_active.set(false);
+        {
+            self.opacity_active.set(true);
+            let _guard = OpacityFlagGuard(&self.opacity_active as *const _);
+            draw(self);
+        }
         let mut renderer = self.inner.borrow_mut();
         let framebuffer = renderer.framebuffer_mut();
         let left = viewport.x.max(0.0) as usize;
@@ -308,13 +318,20 @@ impl RendererBackend for CpuExecutionBackend {
         let top = viewport.y.max(0.0) as usize;
         let bottom = (viewport.y + viewport.height).min(height as f64) as usize;
         for y in top..bottom {
-            for offset in (y * width + left) * 4..(y * width + right) * 4 {
-                let backdrop_byte = backdrop[offset] as f64;
-                let result_byte = framebuffer.pixels[offset] as f64;
-                framebuffer.pixels[offset] = if alpha_zero && offset % 4 == 3 {
+            let start = (y * width + left) * 4;
+            let end = (y * width + right) * 4;
+            for (rel, (&backdrop_byte, pixel_slot)) in backdrop[start..end]
+                .iter()
+                .zip(framebuffer.pixels[start..end].iter_mut())
+                .enumerate()
+            {
+                let offset = start + rel;
+                let backdrop_f = backdrop_byte as f64;
+                let result_f = *pixel_slot as f64;
+                *pixel_slot = if alpha_zero && offset % 4 == 3 {
                     255
                 } else {
-                    (backdrop_byte * (1.0 - opacity) + result_byte * opacity).round() as u8
+                    (backdrop_f * (1.0 - opacity) + result_f * opacity).round() as u8
                 };
             }
         }
@@ -385,9 +402,7 @@ impl RendererBackend for CpuExecutionBackend {
 
     fn read_rgba_pixels(&mut self) -> Vec<u8> {
         let mut renderer = self.inner.borrow_mut();
-        renderer
-            .finish()
-            .unwrap_or_else(|error| panic!("{error}"));
+        renderer.finish().unwrap_or_else(|error| panic!("{error}"));
         renderer.pixels().to_vec()
     }
 }

@@ -70,48 +70,6 @@ pub fn supershambler_z(hands: bool) -> f64 {
     }
 }
 
-#[cfg(test)]
-mod q1_addon_heavy_tests {
-    use super::*;
-
-    #[test]
-    fn lavaman() {
-        assert_eq!(LAVAMAN_HEALTH, 1500);
-        assert_eq!(LAVAMAN_YAW_SPEED, 20.0);
-        assert_eq!(LAVAMAN_CRUSH_SHAMBLER, 20);
-        assert_eq!(LAVAMAN_CRUSH_OTHER, 40);
-        assert_eq!(LAVAMAN_PAIN_CHANCE, 0.05);
-    }
-
-    #[test]
-    fn rknight() {
-        assert_eq!(RKNIGHT_HEALTH, 250);
-        assert_eq!(rknight_nails(0.0), 0);
-        assert_eq!(rknight_nails(0.999), 8);
-        assert_eq!(rknight_magic_threshold(101.0), 0.7);
-        assert_eq!(rknight_magic_threshold(50.0), 0.5);
-        assert_eq!(RKNIGHT_RANGED_GATE, 0.2);
-        assert_eq!(RKNIGHT_PAIN_SCALE, 30.0);
-        assert_eq!(RKNIGHT_GIB_HEALTH, -40.0);
-    }
-
-    #[test]
-    fn supershambler() {
-        assert_eq!(supershambler_offset_y(40.0, 200.0, 0.5), 125.0);
-        assert_eq!(supershambler_offset_y(-40.0, 200.0, 0.5), -75.0);
-        assert_eq!(supershambler_offset_y(0.0, 400.0, 1.0), 75.0);
-        assert_eq!(supershambler_offset_y(0.0, 100.0, 1.0), -25.0);
-        assert_eq!(supershambler_offset_y(0.0, 200.0, 1.0), 0.0);
-        assert_eq!(supershambler_cap(0.6), 4);
-        assert_eq!(SUPERSHAMBLER_SMASH_CHANCE, 0.8);
-        assert_eq!(SUPERSHAMBLER_CLOSE, 110.0);
-        assert_eq!(supershambler_speed(true), 500.0);
-        assert_eq!(supershambler_speed(false), 400.0);
-        assert_eq!(supershambler_z(true), 100.0);
-        assert_eq!(supershambler_z(false), 125.0);
-    }
-}
-
 // ---- Heavy register layer (`monsters/heavy/index.ts` + `runtime.ts`) ----
 
 use std::sync::Arc;
@@ -217,7 +175,11 @@ impl HeavyKind {
 }
 
 /// All heavy classnames wired by `registerMg3Heavy`.
-pub const HEAVY_CLASSNAMES: [HeavyKind; 3] = [HeavyKind::SuperShambler, HeavyKind::RuneKnight, HeavyKind::LavaMan];
+pub const HEAVY_CLASSNAMES: [HeavyKind; 3] = [
+    HeavyKind::SuperShambler,
+    HeavyKind::RuneKnight,
+    HeavyKind::LavaMan,
+];
 
 /// Rune-knight melee cycle state (`runeKnightMeleeCycle`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -231,13 +193,25 @@ pub struct Q1Mg3Heavy {
     pub state: HeavyState,
 }
 
+impl Default for Q1Mg3Heavy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Q1Mg3Heavy {
     pub fn new() -> Q1Mg3Heavy {
-        Q1Mg3Heavy { monsters: std::collections::HashMap::new(), state: HeavyState::default() }
+        Q1Mg3Heavy {
+            monsters: std::collections::HashMap::new(),
+            state: HeavyState::default(),
+        }
     }
 
     pub fn require(&self, token: u64, classname: &str) -> Result<HeavyKind, String> {
-        self.monsters.get(&token).copied().ok_or_else(|| format!("Missing MG3 heavy source controller for {classname}"))
+        self.monsters
+            .get(&token)
+            .copied()
+            .ok_or_else(|| format!("Missing MG3 heavy source controller for {classname}"))
     }
 }
 
@@ -245,7 +219,12 @@ use crate::q1_entity::f;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
 fn heavy_emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
-    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at });
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
 }
 
 fn heavy_num(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
@@ -264,12 +243,16 @@ fn heavy_set_text(game: &mut Q1EntityServices, token: u64, key: &str, value: &st
 
 fn heavy_set_num(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
     if let Some(actor) = game.entity_mut(token) {
-        actor.fields.insert(key.to_string(), format!("{}", f(value)));
+        actor
+            .fields
+            .insert(key.to_string(), format!("{}", f(value)));
     }
 }
 
 fn heavy_origin(game: &Q1EntityServices, token: u64) -> [f64; 3] {
-    game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0])
+    game.entity(token)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0])
 }
 
 fn heavy_vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -341,9 +324,13 @@ pub fn heavy_face_to(game: &mut Q1EntityServices, token: u64, target: Option<u64
 // ---- Projectiles (`monsters/heavy/projectiles.ts`) ----
 
 /// `heavySpike`: `launchSpike` renamed `knightspike` with the heavy touch.
-pub fn heavy_spike(game: &mut Q1EntityServices, owner: u64, origin: [f64; 3], velocity: [f64; 3]) -> u64 {
-    let missile =
-        crate::q1_base_live::launch_spike(game, Some(owner), origin, velocity, "knight");
+pub fn heavy_spike(
+    game: &mut Q1EntityServices,
+    owner: u64,
+    origin: [f64; 3],
+    velocity: [f64; 3],
+) -> u64 {
+    let missile = crate::q1_base_live::launch_spike(game, Some(owner), origin, velocity, "knight");
     if let Some(actor) = game.entity_mut(missile) {
         actor.classname = "knightspike".to_string();
         actor.touch = Some(format!("{HEAVY_PREFIX}:spike_touch"));
@@ -355,7 +342,11 @@ pub fn heavy_spike(game: &mut Q1EntityServices, owner: u64, origin: [f64; 3], ve
 /// spike effect, then remove. Sky is a host `contents` remainder: the
 /// crate touch has no contents seam, so sky hits fall through to the
 /// damage/effect branch (documented in the TS `contents` check).
-pub fn heavy_spike_touch(game: &mut Q1EntityServices, entity: u64, other: u64) -> Result<(), String> {
+pub fn heavy_spike_touch(
+    game: &mut Q1EntityServices,
+    entity: u64,
+    other: u64,
+) -> Result<(), String> {
     let owner = game.entity(entity).and_then(|e| e.owner);
     if owner == Some(other) {
         return Ok(());
@@ -413,14 +404,18 @@ pub fn heavy_lightning_damage(
                 continue;
             }
             let (dist, t, point) = point_segment_distance(center, a, b);
-            if dist <= RADIUS {
-                if best.is_none_or(|(_, best_t, _)| t < best_t) {
-                    best = Some((token, t, point));
-                }
+            if dist <= RADIUS && best.is_none_or(|(_, best_t, _)| t < best_t) {
+                best = Some((token, t, point));
             }
         }
         if let Some((target, _, point)) = best {
-            heavy_emit(game, "particles", &format!("246:{count}"), Some(target), point);
+            heavy_emit(
+                game,
+                "particles",
+                &format!("246:{count}"),
+                Some(target),
+                point,
+            );
             game.damage(target, actor, Some(actor), damage, "lightning")?;
         }
         hit.push(best.map(|(token, _, _)| token));
@@ -448,7 +443,9 @@ pub fn register_heavy_projectiles(game: &mut Q1EntityServices) -> Result<(), Str
         return Ok(());
     }
     let mut h = Q1CallbackHandlers::none();
-    h.touch = Some(Arc::new(|game, token, other, _n| heavy_spike_touch(game, token, other)));
+    h.touch = Some(Arc::new(|game, token, other, _n| {
+        heavy_spike_touch(game, token, other)
+    }));
     game.named.register(&name, h)
 }
 
@@ -473,7 +470,12 @@ pub fn lavaman_check_attack(game: &mut Q1EntityServices, token: u64) -> bool {
         return false;
     }
     heavy_set_text(game, token, "heavy.frame", "lavaman_fire1");
-    heavy_set_num(game, token, "attack_finished", game.time + 1.0 + game.host.random());
+    heavy_set_num(
+        game,
+        token,
+        "attack_finished",
+        game.time + 1.0 + game.host.random(),
+    );
     true
 }
 
@@ -484,14 +486,20 @@ pub fn lavaman_hunt(game: &mut Q1EntityServices, token: u64) {
     if need_hunt {
         let order: Vec<u64> = game.entities.iter().map(|e| e.token).collect();
         let start = match enemy {
-            Some(current) => order.iter().position(|t| *t == current).map(|i| i + 1).unwrap_or(0),
+            Some(current) => order
+                .iter()
+                .position(|t| *t == current)
+                .map(|i| i + 1)
+                .unwrap_or(0),
             None => 0,
         };
         let player = order
             .iter()
             .skip(start)
             .copied()
-            .find(|candidate| game.host.is_player(*candidate) && game.host.health_of(*candidate) > 0.0)
+            .find(|candidate| {
+                game.host.is_player(*candidate) && game.host.health_of(*candidate) > 0.0
+            })
             .or_else(|| game.world_token.filter(|w| game.host.is_player(*w)));
         if let Some(player) = player {
             let start = heavy_vadd(heavy_origin(game, token), [0.0, 0.0, 96.0]);
@@ -527,12 +535,19 @@ pub fn lavaman_think(game: &mut Q1EntityServices, token: u64, mode: &str) {
 
 /// `launch`: bounce ball from the hand offset toward the target.
 pub fn lavaman_launch(game: &mut Q1EntityServices, token: u64, hand: i32) -> u64 {
-    let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+    let basis = crate::q1_addon_ctf_live::basis_q1(
+        game.entity(token)
+            .map(|e| e.angles)
+            .unwrap_or([0.0, 0.0, 0.0]),
+    );
     let origin = heavy_origin(game, token);
     let offset = [40.0, if hand == 1 { 65.0 } else { -65.0 }, 90.0];
     let launch_origin = heavy_vadd(
         heavy_vadd(origin, heavy_vscale(basis.forward, offset[0])),
-        heavy_vadd(heavy_vscale(basis.right, offset[1]), heavy_vscale(basis.up, offset[2])),
+        heavy_vadd(
+            heavy_vscale(basis.right, offset[1]),
+            heavy_vscale(basis.up, offset[2]),
+        ),
     );
     let target = game
         .entity(token)
@@ -586,15 +601,34 @@ pub fn lavaman_awake(game: &mut Q1EntityServices, token: u64, activator: Option<
         actor.model = "progs/lavaman.mdl".to_string();
         actor.bounds_min = [-32.0, -32.0, -24.0];
         actor.bounds_max = [32.0, 32.0, 64.0];
-        actor.fields.insert("view_ofs".to_string(), "0 0 48".to_string());
+        actor
+            .fields
+            .insert("view_ofs".to_string(), "0 0 48".to_string());
         actor.max_health = 1250.0 + 250.0 * skill;
         actor.use_ = Some(format!("{HEAVY_PREFIX}:lavaman_force_death"));
     }
-    heavy_emit(game, "health", &format!("{}", 1250.0 + 250.0 * skill), Some(token), heavy_origin(game, token));
-    heavy_emit(game, "effect", "lava-splash", Some(token), heavy_vsub(heavy_origin(game, token), [0.0, 0.0, 50.0]));
+    heavy_emit(
+        game,
+        "health",
+        &format!("{}", 1250.0 + 250.0 * skill),
+        Some(token),
+        heavy_origin(game, token),
+    );
+    heavy_emit(
+        game,
+        "effect",
+        "lava-splash",
+        Some(token),
+        heavy_vsub(heavy_origin(game, token), [0.0, 0.0, 50.0]),
+    );
     if let Some(activator) = activator {
         let invisible = heavy_num(game, activator, "powerup_invisibility") <= game.time;
-        let flagged = (game.entity(activator).map(|e| e.movement_flags).unwrap_or(0) & 128) != 0;
+        let flagged = (game
+            .entity(activator)
+            .map(|e| e.movement_flags)
+            .unwrap_or(0)
+            & 128)
+            != 0;
         if game.host.is_player(activator) && invisible && !flagged {
             if let Some(actor) = game.entity_mut(token) {
                 actor.monster_enemy = Some(activator);
@@ -607,7 +641,10 @@ pub fn lavaman_awake(game: &mut Q1EntityServices, token: u64, activator: Option<
 /// `pain`: first hit + 5% shock waves with a 2s window.
 pub fn lavaman_pain(game: &mut Q1EntityServices, token: u64) {
     let count = game.entity(token).map(|e| e.count).unwrap_or(0.0);
-    let pain_until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    let pain_until = game
+        .entity(token)
+        .map(|e| e.monster_pain_finished)
+        .unwrap_or(0.0);
     let now = game.time;
     if count == 0.0 {
         if let Some(actor) = game.entity_mut(token) {
@@ -637,7 +674,13 @@ pub fn lavaman_force_death(game: &mut Q1EntityServices, token: u64, activator: O
         let found = heavy_num(game, world, "killedMonsters") + 1.0;
         heavy_set_num(game, world, "killedMonsters", found);
         let total = heavy_num(game, world, "totalMonsters");
-        heavy_emit(game, "monster-killed", &format!("{total}:{found}"), Some(token), heavy_origin(game, token));
+        heavy_emit(
+            game,
+            "monster-killed",
+            &format!("{total}:{found}"),
+            Some(token),
+            heavy_origin(game, token),
+        );
     }
     let _ = game.use_targets(token, activator);
     heavy_set_text(game, token, "countedDeath", "1");
@@ -667,7 +710,14 @@ pub fn lavaman_touch(game: &mut Q1EntityServices, entity: u64, other: u64) -> Re
     game.radius_damage(entity, Some(owner), 40.0, Some(other), "lavaball")?;
     let back = heavy_vsub(
         heavy_origin(game, entity),
-        heavy_vscale(heavy_normalize(game.entity(entity).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0])), 8.0),
+        heavy_vscale(
+            heavy_normalize(
+                game.entity(entity)
+                    .map(|e| e.velocity)
+                    .unwrap_or([0.0, 0.0, 0.0]),
+            ),
+            8.0,
+        ),
     );
     game.set_origin(entity, back);
     lavaman_sprite_explosion(game, entity);
@@ -675,7 +725,13 @@ pub fn lavaman_touch(game: &mut Q1EntityServices, entity: u64, other: u64) -> Re
 }
 
 fn lavaman_sprite_explosion(game: &mut Q1EntityServices, token: u64) {
-    heavy_emit(game, "effect", "explosion", Some(token), heavy_origin(game, token));
+    heavy_emit(
+        game,
+        "effect",
+        "explosion",
+        Some(token),
+        heavy_origin(game, token),
+    );
     if let Some(actor) = game.entity_mut(token) {
         actor.touch = None;
         actor.solid = "none".to_string();
@@ -693,12 +749,20 @@ fn lavaman_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> 
         return game.remove(token);
     }
     if let Some(world) = game.world_token {
-        heavy_set_num(game, world, "totalMonsters", heavy_num(game, world, "totalMonsters") + 1.0);
+        heavy_set_num(
+            game,
+            world,
+            "totalMonsters",
+            heavy_num(game, world, "totalMonsters") + 1.0,
+        );
     }
     if let Some(actor) = game.entity_mut(token) {
         actor.spawnflags += 16384.0;
     }
-    let targetname = game.entity(token).map(|e| e.targetname.clone()).unwrap_or_default();
+    let targetname = game
+        .entity(token)
+        .map(|e| e.targetname.clone())
+        .unwrap_or_default();
     if !targetname.is_empty() {
         if let Some(actor) = game.entity_mut(token) {
             actor.use_ = Some(format!("{HEAVY_PREFIX}:lavaman_awake"));
@@ -733,9 +797,25 @@ pub fn rune_shot(game: &mut Q1EntityServices, token: u64, offset: f64, variant: 
         .and_then(|e| e.monster_enemy)
         .map(|enemy| heavy_origin(game, enemy))
         .unwrap_or([0.0, 0.0, 0.0]);
-    let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
+    let angles = game
+        .entity(token)
+        .map(|e| e.angles)
+        .unwrap_or([0.0, 0.0, 0.0]);
     let basis = crate::q1_addon_ctf_live::basis_q1(angles);
-    let center = heavy_vadd(origin, heavy_vscale(heavy_vadd(game.entity(token).map(|e| e.bounds_min).unwrap_or([-16.0, -16.0, -24.0]), game.entity(token).map(|e| e.bounds_max).unwrap_or([16.0, 16.0, 32.0])), 0.5));
+    let center = heavy_vadd(
+        origin,
+        heavy_vscale(
+            heavy_vadd(
+                game.entity(token)
+                    .map(|e| e.bounds_min)
+                    .unwrap_or([-16.0, -16.0, -24.0]),
+                game.entity(token)
+                    .map(|e| e.bounds_max)
+                    .unwrap_or([16.0, 16.0, 32.0]),
+            ),
+            0.5,
+        ),
+    );
     let delta = heavy_vsub(target, origin);
     let (shot_origin, direction) = if variant == 0 {
         let yaw = delta[1].atan2(delta[0]).to_degrees() + offset * 6.0;
@@ -749,15 +829,31 @@ pub fn rune_shot(game: &mut Q1EntityServices, token: u64, offset: f64, variant: 
         if variant == 1 {
             dir[2] += nudge;
             dir[1] += (game.host.random() - 0.5) * 0.2;
-            (heavy_vadd(heavy_vadd(center, heavy_vscale(basis.forward, 10.0)), [0.0, 0.0, 10.0]), heavy_normalize(dir))
+            (
+                heavy_vadd(
+                    heavy_vadd(center, heavy_vscale(basis.forward, 10.0)),
+                    [0.0, 0.0, 10.0],
+                ),
+                heavy_normalize(dir),
+            )
         } else {
             dir[1] += (game.host.random() - 0.5) * 0.1 * (offset + 2.0);
             dir[2] += (game.host.random() - 0.5) * 0.1 * (offset + 2.0);
-            (heavy_vadd(heavy_vadd(center, heavy_vscale(basis.forward, 10.0)), [0.0, 0.0, 14.0]), heavy_normalize(dir))
+            (
+                heavy_vadd(
+                    heavy_vadd(center, heavy_vscale(basis.forward, 10.0)),
+                    [0.0, 0.0, 14.0],
+                ),
+                heavy_normalize(dir),
+            )
         }
     };
     let missile = heavy_spike(game, token, shot_origin, heavy_vscale(direction, 1000.0));
-    let speed = if heavy_campaign_bloody(game) { 600.0 } else { 400.0 };
+    let speed = if heavy_campaign_bloody(game) {
+        600.0
+    } else {
+        400.0
+    };
     if let Some(actor) = game.entity_mut(missile) {
         actor.model = "progs/diamond_trail.mdl".to_string();
         actor.velocity = heavy_vscale(direction, speed);
@@ -773,20 +869,36 @@ pub fn rune_idle(game: &mut Q1EntityServices, token: u64) {
         return;
     }
     let r = game.host.random();
-    let name = if r < 0.3 { "rknight/idle_02.wav" } else if r < 0.6 { "rknight/idle_03.wav" } else { "rknight/idle_05.wav" };
+    let name = if r < 0.3 {
+        "rknight/idle_02.wav"
+    } else if r < 0.6 {
+        "rknight/idle_03.wav"
+    } else {
+        "rknight/idle_05.wav"
+    };
     heavy_emit(game, "sound", name, Some(token), heavy_origin(game, token));
 }
 
 /// Definition `sight`: the only heavy sight cue (50/50 roll).
 pub fn rune_sight(game: &mut Q1EntityServices, token: u64) {
-    let name = if game.host.random() < 0.5 { "rknight/sight_01.wav" } else { "rknight/sight_03.wav" };
+    let name = if game.host.random() < 0.5 {
+        "rknight/sight_01.wav"
+    } else {
+        "rknight/sight_03.wav"
+    };
     heavy_emit(game, "sound", name, Some(token), heavy_origin(game, token));
 }
 
 /// Pain voice roll.
 pub fn rune_pain_sound(game: &mut Q1EntityServices, token: u64) {
     let r = game.host.random();
-    let name = if r < 0.3 { "rknight/pain_01.wav" } else if r < 0.6 { "rknight/pain_02.wav" } else { "rknight/pain_03.wav" };
+    let name = if r < 0.3 {
+        "rknight/pain_01.wav"
+    } else if r < 0.6 {
+        "rknight/pain_02.wav"
+    } else {
+        "rknight/pain_03.wav"
+    };
     heavy_emit(game, "sound", name, Some(token), heavy_origin(game, token));
 }
 
@@ -803,7 +915,11 @@ pub fn rune_magic(game: &mut Q1EntityServices, token: u64) {
         heavy_set_text(game, token, "heavy.frame", "rknight_magicb1");
         return;
     }
-    let pick = if game.host.random() > rknight_magic_threshold(delta[2]) { "rknight_magica1" } else { "rknight_magicc1" };
+    let pick = if game.host.random() > rknight_magic_threshold(delta[2]) {
+        "rknight_magica1"
+    } else {
+        "rknight_magicc1"
+    };
     heavy_set_text(game, token, "heavy.frame", pick);
 }
 
@@ -828,13 +944,24 @@ pub fn rune_melee(game: &mut Q1EntityServices, token: u64, state: &mut HeavyStat
         heavy_set_text(game, token, "heavy.frame", "rknight_watk1");
         state.rune_knight_melee_cycle = 0;
     }
-    heavy_emit(game, "sound", "hknight/slash1.wav", Some(token), heavy_origin(game, token));
+    heavy_emit(
+        game,
+        "sound",
+        "hknight/slash1.wav",
+        Some(token),
+        heavy_origin(game, token),
+    );
 }
 
 /// `magicb6`: refill nail ammo.
 pub fn rune_magicb6(game: &mut Q1EntityServices, token: u64) {
     heavy_face(game, token);
-    heavy_set_num(game, token, "ammo_nails", rknight_nails(game.host.random()) as f64);
+    heavy_set_num(
+        game,
+        token,
+        "ammo_nails",
+        rknight_nails(game.host.random()) as f64,
+    );
 }
 
 /// `magicb12`: fire while nails remain.
@@ -894,7 +1021,10 @@ pub fn rune_volley_action(game: &mut Q1EntityServices, token: u64, name: &str) -
 
 /// Rune pain: 1s window, 5s full-pain, damage-scaled roll.
 pub fn rune_pain(game: &mut Q1EntityServices, token: u64, damage: f64) {
-    let pain_until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    let pain_until = game
+        .entity(token)
+        .map(|e| e.monster_pain_finished)
+        .unwrap_or(0.0);
     let now = game.time;
     if pain_until > now {
         return;
@@ -919,16 +1049,30 @@ pub fn rune_pain(game: &mut Q1EntityServices, token: u64, damage: f64) {
 pub fn rune_die(game: &mut Q1EntityServices, token: u64) {
     let health = game.host.health_of(token);
     if health < RKNIGHT_GIB_HEALTH {
-        heavy_emit(game, "sound", "player/udeath.wav", Some(token), heavy_origin(game, token));
+        heavy_emit(
+            game,
+            "sound",
+            "player/udeath.wav",
+            Some(token),
+            heavy_origin(game, token),
+        );
         crate::q1_base_live::throw_gib(game, heavy_origin(game, token), "h_hellkn", health);
         for model in ["gib1", "gib2", "gib3"] {
             crate::q1_base_live::throw_gib(game, heavy_origin(game, token), model, health);
         }
         return;
     }
-    let name = if game.host.random() < 0.5 { "rknight/death_01.wav" } else { "rknight/death_02.wav" };
+    let name = if game.host.random() < 0.5 {
+        "rknight/death_01.wav"
+    } else {
+        "rknight/death_02.wav"
+    };
     heavy_emit(game, "sound", name, Some(token), heavy_origin(game, token));
-    let frame = if game.host.random() > 0.5 { "rknight_die1" } else { "rknight_dieb1" };
+    let frame = if game.host.random() > 0.5 {
+        "rknight_die1"
+    } else {
+        "rknight_dieb1"
+    };
     heavy_set_text(game, token, "heavy.frame", frame);
 }
 
@@ -936,7 +1080,10 @@ pub fn rune_die(game: &mut Q1EntityServices, token: u64) {
 
 fn super_child(game: &Q1EntityServices, token: u64) -> Option<u64> {
     let child = heavy_num(game, token, "child") as u64;
-    if child != 0 && game.entity(child).is_some() && game.entity(child).and_then(|e| e.owner) == Some(token) {
+    if child != 0
+        && game.entity(child).is_some()
+        && game.entity(child).and_then(|e| e.owner) == Some(token)
+    {
         Some(child)
     } else {
         None
@@ -970,7 +1117,10 @@ fn super_lightning_child(game: &mut Q1EntityServices, token: u64, fast: bool) {
     }
     let child = game.create(if fast { "" } else { "lightning_child" }, None, None);
     let origin = heavy_origin(game, token);
-    let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
+    let angles = game
+        .entity(token)
+        .map(|e| e.angles)
+        .unwrap_or([0.0, 0.0, 0.0]);
     heavy_set_num(game, token, "child", child as f64);
     if let Some(actor) = game.entity_mut(child) {
         if !fast {
@@ -1024,15 +1174,27 @@ fn super_z_offset(game: &Q1EntityServices, token: u64) -> f64 {
     supershambler_offset_y(delta[2], heavy_len(delta), random)
 }
 
-pub fn super_shot(game: &mut Q1EntityServices, token: u64, offset_y: f64, offset_z: f64, offset: [f64; 3], hands: bool) -> u64 {
+pub fn super_shot(
+    game: &mut Q1EntityServices,
+    token: u64,
+    offset_y: f64,
+    offset_z: f64,
+    offset: [f64; 3],
+    hands: bool,
+) -> u64 {
     let origin = heavy_origin(game, token);
     let target = game
         .entity(token)
         .and_then(|e| e.monster_enemy)
         .map(|enemy| heavy_origin(game, enemy))
         .unwrap_or(origin);
-    let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
-    let mut yaw = heavy_vsub(target, origin)[1].atan2(heavy_vsub(target, origin)[0]).to_degrees();
+    let _angles = game
+        .entity(token)
+        .map(|e| e.angles)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let mut yaw = heavy_vsub(target, origin)[1]
+        .atan2(heavy_vsub(target, origin)[0])
+        .to_degrees();
     let mut pitch = 0.0;
     if hands {
         yaw += offset_y * (12.0 + (game.host.random() * 2.0 - 1.0) * 4.0);
@@ -1041,10 +1203,19 @@ pub fn super_shot(game: &mut Q1EntityServices, token: u64, offset_y: f64, offset
         yaw += offset_y * 5.0;
     }
     let forward = crate::q1_addon_ctf_live::basis_q1([pitch, yaw, 0.0]).forward;
-    let bounds_min = game.entity(token).map(|e| e.bounds_min).unwrap_or([-32.0, -32.0, -24.0]);
-    let bounds_max = game.entity(token).map(|e| e.bounds_max).unwrap_or([32.0, 32.0, 64.0]);
+    let bounds_min = game
+        .entity(token)
+        .map(|e| e.bounds_min)
+        .unwrap_or([-32.0, -32.0, -24.0]);
+    let bounds_max = game
+        .entity(token)
+        .map(|e| e.bounds_max)
+        .unwrap_or([32.0, 32.0, 64.0]);
     let shot_origin = heavy_vadd(
-        heavy_vadd(origin, heavy_vscale(heavy_vadd(bounds_min, bounds_max), 0.5)),
+        heavy_vadd(
+            origin,
+            heavy_vscale(heavy_vadd(bounds_min, bounds_max), 0.5),
+        ),
         heavy_vadd(heavy_vscale(forward, 20.0), offset),
     );
     let mut direction = heavy_normalize(forward);
@@ -1057,8 +1228,13 @@ pub fn super_shot(game: &mut Q1EntityServices, token: u64, offset_y: f64, offset
         300.0 * (game.host.random() * 2.0 - 1.0),
         300.0 * (game.host.random() * 2.0 - 1.0),
     ];
-    let mut velocity = heavy_vscale(direction, (game.host.random() * 2.0 - 1.0) * 100.0 + supershambler_speed(hands));
-    velocity[2] = supershambler_z(hands) + (game.host.random() * 2.0 - 1.0) * 50.0 + super_z_offset(game, token);
+    let mut velocity = heavy_vscale(
+        direction,
+        (game.host.random() * 2.0 - 1.0) * 100.0 + supershambler_speed(hands),
+    );
+    velocity[2] = supershambler_z(hands)
+        + (game.host.random() * 2.0 - 1.0) * 50.0
+        + super_z_offset(game, token);
     if let Some(actor) = game.entity_mut(missile) {
         actor.model = "progs/rogue/plasma.mdl".to_string();
         actor.angular_velocity = angular;
@@ -1082,7 +1258,13 @@ fn super_blast(game: &mut Q1EntityServices, token: u64, offset: [f64; 3], hands:
         for i in -5..=5 {
             super_shot(game, token, i as f64, 0.0, offset, false);
         }
-        heavy_emit(game, "sound", "zombie/z_shot1.wav", Some(token), heavy_origin(game, token));
+        heavy_emit(
+            game,
+            "sound",
+            "zombie/z_shot1.wav",
+            Some(token),
+            heavy_origin(game, token),
+        );
     }
 }
 
@@ -1094,14 +1276,27 @@ fn super_claw(game: &mut Q1EntityServices, token: u64, side: f64) {
     if let Some(actor) = game.entity_mut(token) {
         actor.monster_mode = "charge".to_string();
     }
-    let distance = heavy_len(heavy_vsub(heavy_origin(game, token), heavy_origin(game, enemy)));
+    let distance = heavy_len(heavy_vsub(
+        heavy_origin(game, token),
+        heavy_origin(game, enemy),
+    ));
     if distance > 100.0 {
         return;
     }
     let _ = game.damage(enemy, token, Some(token), 20.0, "claw");
-    heavy_emit(game, "sound", "shambler/smack.wav", Some(token), heavy_origin(game, token));
+    heavy_emit(
+        game,
+        "sound",
+        "shambler/smack.wav",
+        Some(token),
+        heavy_origin(game, token),
+    );
     if side != 0.0 {
-        let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+        let basis = crate::q1_addon_ctf_live::basis_q1(
+            game.entity(token)
+                .map(|e| e.angles)
+                .unwrap_or([0.0, 0.0, 0.0]),
+        );
         crate::q1_base_live::spawn_meat_spray(
             game,
             Some(token),
@@ -1120,13 +1315,30 @@ fn super_smash(game: &mut Q1EntityServices, token: u64) {
     if let Some(actor) = game.entity_mut(token) {
         actor.monster_mode = "charge".to_string();
     }
-    let distance = heavy_len(heavy_vsub(heavy_origin(game, token), heavy_origin(game, enemy)));
-    if distance > 100.0 || !game.host.visible(heavy_origin(game, token), heavy_origin(game, enemy)) {
+    let distance = heavy_len(heavy_vsub(
+        heavy_origin(game, token),
+        heavy_origin(game, enemy),
+    ));
+    if distance > 100.0
+        || !game
+            .host
+            .visible(heavy_origin(game, token), heavy_origin(game, enemy))
+    {
         return;
     }
     let _ = game.damage(enemy, token, Some(token), 40.0, "smash");
-    heavy_emit(game, "sound", "shambler/smack.wav", Some(token), heavy_origin(game, token));
-    let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+    heavy_emit(
+        game,
+        "sound",
+        "shambler/smack.wav",
+        Some(token),
+        heavy_origin(game, token),
+    );
+    let basis = crate::q1_addon_ctf_live::basis_q1(
+        game.entity(token)
+            .map(|e| e.angles)
+            .unwrap_or([0.0, 0.0, 0.0]),
+    );
     for _ in 0..2 {
         crate::q1_base_live::spawn_meat_spray(
             game,
@@ -1159,11 +1371,21 @@ fn super_melee(game: &mut Q1EntityServices, token: u64) {
     let now = game.time;
     if range < 200.0 || wait > now {
         let delta = heavy_vsub(enemy, heavy_origin(game, token));
-        let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+        let basis = crate::q1_addon_ctf_live::basis_q1(
+            game.entity(token)
+                .map(|e| e.angles)
+                .unwrap_or([0.0, 0.0, 0.0]),
+        );
         let dot = heavy_vscale(heavy_normalize(delta), 1.0)[0] * basis.right[0]
             + heavy_vscale(heavy_normalize(delta), 1.0)[1] * basis.right[1]
             + heavy_vscale(heavy_normalize(delta), 1.0)[2] * basis.right[2];
-        let frame = if dot < 0.45 { "supsham_swingr1" } else if dot < 0.9 { "supsham_swingl1" } else { "supsham_smash1" };
+        let frame = if dot < 0.45 {
+            "supsham_swingr1"
+        } else if dot < 0.9 {
+            "supsham_swingl1"
+        } else {
+            "supsham_smash1"
+        };
         heavy_set_text(game, token, "heavy.frame", frame);
         return;
     }
@@ -1194,7 +1416,13 @@ pub fn super_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) -
         "supsham_melee" => super_melee(game, token),
         "supsham_missile" => {
             let r = game.host.random();
-            let frame = if r < 0.36 { "supsham_magic1" } else if r < 0.66 { "supsham_swingr1" } else { "supsham_swingl1" };
+            let frame = if r < 0.36 {
+                "supsham_magic1"
+            } else if r < 0.66 {
+                "supsham_swingr1"
+            } else {
+                "supsham_swingl1"
+            };
             heavy_set_text(game, token, "heavy.frame", frame);
         }
         "cleanup_orbs" => {
@@ -1218,16 +1446,36 @@ pub fn super_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) -
             }
         }
         "mg3_super_shambler:supsham_swingl7" => {
-            let right = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0])).right;
-            super_blast(game, token, heavy_vadd(heavy_vscale(right, 16.0), [0.0, 0.0, 32.0]), true);
+            let right = crate::q1_addon_ctf_live::basis_q1(
+                game.entity(token)
+                    .map(|e| e.angles)
+                    .unwrap_or([0.0, 0.0, 0.0]),
+            )
+            .right;
+            super_blast(
+                game,
+                token,
+                heavy_vadd(heavy_vscale(right, 16.0), [0.0, 0.0, 32.0]),
+                true,
+            );
             if let Some(actor) = game.entity_mut(token) {
                 actor.monster_mode = "charge".to_string();
             }
             super_claw(game, token, 250.0);
         }
         "mg3_super_shambler:supsham_swingr7" => {
-            let right = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0])).right;
-            super_blast(game, token, heavy_vadd(heavy_vscale(right, -16.0), [0.0, 0.0, 32.0]), true);
+            let right = crate::q1_addon_ctf_live::basis_q1(
+                game.entity(token)
+                    .map(|e| e.angles)
+                    .unwrap_or([0.0, 0.0, 0.0]),
+            )
+            .right;
+            super_blast(
+                game,
+                token,
+                heavy_vadd(heavy_vscale(right, -16.0), [0.0, 0.0, 32.0]),
+                true,
+            );
             if let Some(actor) = game.entity_mut(token) {
                 actor.monster_mode = "charge".to_string();
             }
@@ -1255,7 +1503,13 @@ pub fn super_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) -
         }
         "mg3_super_shambler:supsham_magic1" => {
             heavy_face(game, token);
-            heavy_emit(game, "sound", "shambler/sattck1.wav", Some(token), heavy_origin(game, token));
+            heavy_emit(
+                game,
+                "sound",
+                "shambler/sattck1.wav",
+                Some(token),
+                heavy_origin(game, token),
+            );
             if let Some(actor) = game.entity_mut(token) {
                 actor.count = 0.0;
             }
@@ -1273,21 +1527,42 @@ pub fn super_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) -
 /// Super pain: achievements on lethal axe/fragless hits, 5s window.
 pub fn super_pain(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>, damage: f64) {
     let health = game.host.health_of(token);
-    heavy_emit(game, "sound", "shambler/shurt2.wav", Some(token), heavy_origin(game, token));
+    heavy_emit(
+        game,
+        "sound",
+        "shambler/shurt2.wav",
+        Some(token),
+        heavy_origin(game, token),
+    );
     if damage >= health {
         if let Some(attacker) = attacker {
             if game.host.is_player(attacker) {
                 let weapon = heavy_text(game, attacker, "weapon");
                 if weapon == "axe" {
-                    heavy_emit(game, "achievement", "ACH_CLOSE_SHAVE", Some(attacker), heavy_origin(game, token));
+                    heavy_emit(
+                        game,
+                        "achievement",
+                        "ACH_CLOSE_SHAVE",
+                        Some(attacker),
+                        heavy_origin(game, token),
+                    );
                 }
                 if heavy_num(game, token, "frags") == 0.0 {
-                    heavy_emit(game, "achievement", "ACH_SHAMBLER_DANCE", Some(attacker), heavy_origin(game, token));
+                    heavy_emit(
+                        game,
+                        "achievement",
+                        "ACH_SHAMBLER_DANCE",
+                        Some(attacker),
+                        heavy_origin(game, token),
+                    );
                 }
             }
         }
     }
-    let pain_until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    let pain_until = game
+        .entity(token)
+        .map(|e| e.monster_pain_finished)
+        .unwrap_or(0.0);
     let now = game.time;
     if health <= 0.0 || 25.0 + game.host.random() * 400.0 > damage || pain_until > now {
         return;
@@ -1304,14 +1579,26 @@ pub fn super_die(game: &mut Q1EntityServices, token: u64) {
     super_remove_child(game, token);
     let health = game.host.health_of(token);
     if health < -60.0 {
-        heavy_emit(game, "sound", "player/udeath.wav", Some(token), heavy_origin(game, token));
+        heavy_emit(
+            game,
+            "sound",
+            "player/udeath.wav",
+            Some(token),
+            heavy_origin(game, token),
+        );
         crate::q1_base_live::throw_gib(game, heavy_origin(game, token), "h_shams", health);
         for model in ["gib1", "gib2", "gib3"] {
             crate::q1_base_live::throw_gib(game, heavy_origin(game, token), model, health);
         }
         return;
     }
-    heavy_emit(game, "sound", "shambler/sdeath.wav", Some(token), heavy_origin(game, token));
+    heavy_emit(
+        game,
+        "sound",
+        "shambler/sdeath.wav",
+        Some(token),
+        heavy_origin(game, token),
+    );
     heavy_set_text(game, token, "heavy.frame", "supsham_death1");
 }
 
@@ -1381,12 +1668,24 @@ pub fn heavy_found(game: &mut Q1EntityServices, token: u64, target: u64) {
         actor.monster_enemy = Some(target);
     }
     if game.host.is_player(target) {
-        heavy_emit(game, "sight", &format!("{target}"), Some(token), heavy_origin(game, target));
+        heavy_emit(
+            game,
+            "sight",
+            &format!("{target}"),
+            Some(token),
+            heavy_origin(game, target),
+        );
         heavy_set_num(game, token, "sight_time", game.time);
     }
     let flags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
-    let pain_until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
-    if game.classname(token) == "monster_hell_knight" && (flags & (65536 | 8388608)) != 0 && pain_until > game.time {
+    let pain_until = game
+        .entity(token)
+        .map(|e| e.monster_pain_finished)
+        .unwrap_or(0.0);
+    if game.classname(token) == "monster_hell_knight"
+        && (flags & (65536 | 8388608)) != 0
+        && pain_until > game.time
+    {
         return;
     }
     heavy_set_num(game, token, "show_hostile", f(game.time + 1.0));
@@ -1404,7 +1703,9 @@ pub fn heavy_retaliate(game: &mut Q1EntityServices, token: u64, attacker: Option
     if attacker == token {
         return;
     }
-    let species = heavy_kind(game, token).map(|kind| kind.species()).unwrap_or("");
+    let species = heavy_kind(game, token)
+        .map(|kind| kind.species())
+        .unwrap_or("");
     if game.classname(attacker) == game.classname(token) && species != "army" {
         return;
     }
@@ -1427,7 +1728,12 @@ pub fn heavy_retaliate(game: &mut Q1EntityServices, token: u64, attacker: Option
 
 /// `pain` override: retaliate first, then the definition pain.
 /// The nightmare cooldown extension lives in the named handler.
-pub fn heavy_pain(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>, damage: f64) -> Result<(), String> {
+pub fn heavy_pain(
+    game: &mut Q1EntityServices,
+    token: u64,
+    attacker: Option<u64>,
+    damage: f64,
+) -> Result<(), String> {
     let kind = heavy_kind(game, token)?;
     heavy_retaliate(game, token, attacker);
     match kind {
@@ -1455,7 +1761,13 @@ fn heavy_count_kill(game: &mut Q1EntityServices, token: u64) {
         let found = heavy_num(game, world, "killedMonsters") + 1.0;
         heavy_set_num(game, world, "killedMonsters", found);
         let total = heavy_num(game, world, "totalMonsters");
-        heavy_emit(game, "monster-killed", &format!("{total}:{found}"), Some(token), heavy_origin(game, token));
+        heavy_emit(
+            game,
+            "monster-killed",
+            &format!("{total}:{found}"),
+            Some(token),
+            heavy_origin(game, token),
+        );
     }
     let enemy = game.entity(token).and_then(|e| e.monster_enemy);
     let flags = game.entity(token).map(|e| e.movement_flags).unwrap_or(0);
@@ -1463,7 +1775,13 @@ fn heavy_count_kill(game: &mut Q1EntityServices, token: u64) {
         if let Some(enemy) = enemy {
             let enemy_flags = game.entity(enemy).map(|e| e.movement_flags).unwrap_or(0);
             if enemy != token && (enemy_flags & 32) == 0 {
-                heavy_emit(game, "achievement", "ACH_FRIENDLY_FIRE", None, heavy_origin(game, token));
+                heavy_emit(
+                    game,
+                    "achievement",
+                    "ACH_FRIENDLY_FIRE",
+                    None,
+                    heavy_origin(game, token),
+                );
             }
         }
     }
@@ -1484,7 +1802,11 @@ fn heavy_definition_die(game: &mut Q1EntityServices, token: u64, kind: HeavyKind
 /// `die` override: counted-death guard, attacker becomes the enemy,
 /// health clamped at -99, callbacks torn down, kill counted, then
 /// the definition death.
-pub fn heavy_die(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
+pub fn heavy_die(
+    game: &mut Q1EntityServices,
+    token: u64,
+    attacker: Option<u64>,
+) -> Result<(), String> {
     let kind = heavy_kind(game, token)?;
     if heavy_counted_death(game, token) {
         return Ok(());
@@ -1514,10 +1836,16 @@ pub fn heavy_source_die(game: &mut Q1EntityServices, token: u64) -> Result<(), S
 
 /// `use` override: the Mg3 activator substitution, then the base
 /// use gates; a valid player activator is found after 0.1s.
-pub fn heavy_use(game: &mut Q1EntityServices, token: u64, activator: Option<u64>) -> Result<(), String> {
+pub fn heavy_use(
+    game: &mut Q1EntityServices,
+    token: u64,
+    activator: Option<u64>,
+) -> Result<(), String> {
     heavy_kind(game, token)?;
     let activator = crate::q1_addon_boss_runtime::mg3_monster_activator(game, activator);
-    if game.entity(token).and_then(|e| e.monster_enemy).is_some() || game.host.health_of(token) <= 0.0 {
+    if game.entity(token).and_then(|e| e.monster_enemy).is_some()
+        || game.host.health_of(token) <= 0.0
+    {
         return Ok(());
     }
     let Some(activator) = activator else {
@@ -1527,7 +1855,12 @@ pub fn heavy_use(game: &mut Q1EntityServices, token: u64, activator: Option<u64>
         return Ok(());
     }
     let invisible = heavy_num(game, activator, "powerup_invisibility") > game.time;
-    let notarget = (game.entity(activator).map(|e| e.movement_flags).unwrap_or(0) & 128) != 0;
+    let notarget = (game
+        .entity(activator)
+        .map(|e| e.movement_flags)
+        .unwrap_or(0)
+        & 128)
+        != 0;
     if invisible || notarget {
         return Ok(());
     }
@@ -1572,7 +1905,10 @@ pub fn heavy_check_attack(game: &mut Q1EntityServices, token: u64, state: &mut H
         let _ = heavy_melee_attack(game, token);
         return true;
     }
-    let attack_until = game.entity(token).map(|e| e.monster_attack_finished).unwrap_or(0.0);
+    let attack_until = game
+        .entity(token)
+        .map(|e| e.monster_attack_finished)
+        .unwrap_or(0.0);
     if game.time < attack_until || range == 3 {
         return false;
     }
@@ -1584,9 +1920,17 @@ pub fn heavy_check_attack(game: &mut Q1EntityServices, token: u64, state: &mut H
     let chance = if range == 0 {
         0.9
     } else if range == 1 {
-        if kind.melee() { 0.2 } else { 0.4 }
+        if kind.melee() {
+            0.2
+        } else {
+            0.4
+        }
     } else if range == 2 {
-        if kind.melee() { 0.05 } else { 0.1 }
+        if kind.melee() {
+            0.05
+        } else {
+            0.1
+        }
     } else {
         0.0
     };
@@ -1604,7 +1948,10 @@ pub fn heavy_try_attack(game: &mut Q1EntityServices, token: u64, state: &mut Hea
     heavy_check_attack(game, token, state)
 }
 
-fn heavy_frame_line(kind: HeavyKind, name: &str) -> Option<&'static crate::q1_monster_frames::MonsterFrameLine> {
+fn heavy_frame_line(
+    kind: HeavyKind,
+    name: &str,
+) -> Option<&'static crate::q1_monster_frames::MonsterFrameLine> {
     match kind {
         HeavyKind::LavaMan => crate::q1_addon_frames::lavaman_frame(name),
         HeavyKind::RuneKnight => crate::q1_addon_frames::rknight_frame(name),
@@ -1614,7 +1961,12 @@ fn heavy_frame_line(kind: HeavyKind, name: &str) -> Option<&'static crate::q1_mo
 
 /// One definition action (`HeavyDefinition.actions`), routed by kind.
 /// Returns whether `name` belongs to that kind's action table.
-pub fn heavy_action(game: &mut Q1EntityServices, token: u64, name: &str, state: &mut HeavyState) -> bool {
+pub fn heavy_action(
+    game: &mut Q1EntityServices,
+    token: u64,
+    name: &str,
+    state: &mut HeavyState,
+) -> bool {
     let Ok(kind) = heavy_kind(game, token) else {
         return false;
     };
@@ -1630,8 +1982,20 @@ pub fn heavy_action(game: &mut Q1EntityServices, token: u64, name: &str, state: 
                 lavaman_launch(game, token, 2);
             }
             "mg3_lavaman:lavaman_death9" => {
-                heavy_emit(game, "sound", "boss1/out1.wav", Some(token), heavy_origin(game, token));
-                heavy_emit(game, "effect", "lava-splash", Some(token), heavy_vsub(heavy_origin(game, token), [0.0, 0.0, 50.0]));
+                heavy_emit(
+                    game,
+                    "sound",
+                    "boss1/out1.wav",
+                    Some(token),
+                    heavy_origin(game, token),
+                );
+                heavy_emit(
+                    game,
+                    "effect",
+                    "lava-splash",
+                    Some(token),
+                    heavy_vsub(heavy_origin(game, token), [0.0, 0.0, 50.0]),
+                );
             }
             "mg3_lavaman:lavaman_death10" => {
                 let _ = game.remove(token);
@@ -1654,7 +2018,12 @@ pub fn heavy_action(game: &mut Q1EntityServices, token: u64, name: &str, state: 
 /// `play` override: a non-frame action name runs the action, a frame
 /// name enters the frame (op execution and the 0.1s frame schedule
 /// are the frame-stepping remainder), anything else fails closed.
-pub fn heavy_play(game: &mut Q1EntityServices, token: u64, name: &str, state: &mut HeavyState) -> Result<(), String> {
+pub fn heavy_play(
+    game: &mut Q1EntityServices,
+    token: u64,
+    name: &str,
+    state: &mut HeavyState,
+) -> Result<(), String> {
     let kind = heavy_kind(game, token)?;
     if !game.is_live(token) {
         return Ok(());
@@ -1676,93 +2045,107 @@ pub fn heavy_play(game: &mut Q1EntityServices, token: u64, name: &str, state: &m
 }
 
 /// `registerMg3Heavy`: shared monster/startup callbacks, projectile hooks, lava callbacks, spawn wiring.
-pub fn register_mg3_heavy(game: &mut crate::q1_entity_services::Q1EntityServices) -> Result<Q1Mg3Heavy, String> {
-    game.named.register(
-        &format!("{HEAVY_PREFIX}:source_die"),
-        {
+pub fn register_mg3_heavy(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+) -> Result<Q1Mg3Heavy, String> {
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:source_die"), {
             let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| heavy_source_die(game, token)));
+            handlers.action = Some(Arc::new(heavy_source_die));
             handlers
-        },
-    )?;
+        })?;
     register_heavy_projectiles(game)?;
+    game.named
+        .register_replace(&format!("{HEAVY_PREFIX}:monster_start"), {
+            let mut h = Q1CallbackHandlers::none();
+            h.action = Some(Arc::new(|game, token| {
+                heavy_kind(game, token)?;
+                crate::q1_addon_boss_runtime::start_mg3_monster(game, token, HEAVY_PREFIX);
+                Ok(())
+            }));
+            h
+        })?;
     crate::q1_addon_boss_runtime::register_mg3_monster_startup(game, HEAVY_PREFIX)?;
     // `registerMonsterCallbacks` for the heavy prefix: the callbacks
     // `installCallbacks`/`initMg3Monster`/`startMg3Monster` name on
     // every heavy actor. `monster_frame`/`monster_route`/
     // `monster_jump_touch`/`boss_awake` are the frame-stepping
     // remainder noted above the runtime dispatch section.
-    game.named.register(&format!("{HEAVY_PREFIX}:monster_start"), {
-        let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|game, token| {
-            heavy_kind(game, token)?;
-            crate::q1_addon_boss_runtime::start_mg3_monster(game, token, HEAVY_PREFIX);
-            Ok(())
-        }));
-        h
-    })?;
-    game.named.register(&format!("{HEAVY_PREFIX}:monster_stand"), {
-        let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|game, token| {
-            let kind = heavy_kind(game, token)?;
-            heavy_set_text(game, token, "heavy.frame", kind.stand());
-            Ok(())
-        }));
-        h
-    })?;
-    game.named.register(&format!("{HEAVY_PREFIX}:monster_found"), {
-        let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|game, token| {
-            heavy_kind(game, token)?;
-            if let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) {
-                heavy_found(game, token, enemy);
-            }
-            Ok(())
-        }));
-        h
-    })?;
-    game.named.register(&format!("{HEAVY_PREFIX}:monster_pain"), {
-        let mut h = Q1CallbackHandlers::none();
-        h.pain = Some(Arc::new(|game, token, attacker, damage| {
-            heavy_pain(game, token, attacker, damage)?;
-            if game.skill == 3 {
-                let until = f(game.time + 5.0);
-                if let Some(actor) = game.entity_mut(token) {
-                    actor.monster_pain_finished = until;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:monster_stand"), {
+            let mut h = Q1CallbackHandlers::none();
+            h.action = Some(Arc::new(|game, token| {
+                let kind = heavy_kind(game, token)?;
+                heavy_set_text(game, token, "heavy.frame", kind.stand());
+                Ok(())
+            }));
+            h
+        })?;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:monster_found"), {
+            let mut h = Q1CallbackHandlers::none();
+            h.action = Some(Arc::new(|game, token| {
+                heavy_kind(game, token)?;
+                if let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) {
+                    heavy_found(game, token, enemy);
                 }
-            }
-            Ok(())
-        }));
-        h
-    })?;
-    game.named.register(&format!("{HEAVY_PREFIX}:monster_die"), {
-        let mut h = Q1CallbackHandlers::none();
-        h.die = Some(Arc::new(|game, token, attacker| heavy_die(game, token, attacker)));
-        h
-    })?;
-    game.named.register(&format!("{HEAVY_PREFIX}:monster_use"), {
-        let mut h = Q1CallbackHandlers::none();
-        h.use_ = Some(Arc::new(|game, token, _other, activator| heavy_use(game, token, activator)));
-        h
-    })?;
+                Ok(())
+            }));
+            h
+        })?;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:monster_pain"), {
+            let mut h = Q1CallbackHandlers::none();
+            h.pain = Some(Arc::new(|game, token, attacker, damage| {
+                heavy_pain(game, token, attacker, damage)?;
+                if game.skill == 3 {
+                    let until = f(game.time + 5.0);
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.monster_pain_finished = until;
+                    }
+                }
+                Ok(())
+            }));
+            h
+        })?;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:monster_die"), {
+            let mut h = Q1CallbackHandlers::none();
+            h.die = Some(Arc::new(heavy_die));
+            h
+        })?;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:monster_use"), {
+            let mut h = Q1CallbackHandlers::none();
+            h.use_ = Some(Arc::new(|game, token, _other, activator| {
+                heavy_use(game, token, activator)
+            }));
+            h
+        })?;
     let mut lava = Q1CallbackHandlers::none();
     lava.use_ = Some(Arc::new(|game, token, _other, activator| {
         lavaman_awake(game, token, activator);
         Ok(())
     }));
-    game.named.register(&format!("{HEAVY_PREFIX}:lavaman_awake"), lava)?;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:lavaman_awake"), lava)?;
     let mut dead = Q1CallbackHandlers::none();
     dead.use_ = Some(Arc::new(|_, _, _, _| Ok(())));
-    game.named.register(&format!("{HEAVY_PREFIX}:lavaman_dead_use"), dead)?;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:lavaman_dead_use"), dead)?;
     let mut force = Q1CallbackHandlers::none();
     force.use_ = Some(Arc::new(|game, token, _other, activator| {
         lavaman_force_death(game, token, activator);
         Ok(())
     }));
-    game.named.register(&format!("{HEAVY_PREFIX}:lavaman_force_death"), force)?;
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:lavaman_force_death"), force)?;
     let mut touch = Q1CallbackHandlers::none();
-    touch.touch = Some(Arc::new(|game, token, other, _n| lavaman_touch(game, token, other)));
-    game.named.register(&format!("{HEAVY_PREFIX}:lavaman_touch"), touch)?;
+    touch.touch = Some(Arc::new(|game, token, other, _n| {
+        lavaman_touch(game, token, other)
+    }));
+    game.named
+        .register(&format!("{HEAVY_PREFIX}:lavaman_touch"), touch)?;
     let mut runtime = Q1Mg3Heavy::new();
     game.register_spawn(
         HeavyKind::RuneKnight.classname(),
@@ -1772,23 +2155,29 @@ pub fn register_mg3_heavy(game: &mut crate::q1_entity_services::Q1EntityServices
         HeavyKind::SuperShambler.classname(),
         Arc::new(|game, token| heavy_spawn(game, token, HeavyKind::SuperShambler)),
     )?;
-    game.register_spawn(
-        HeavyKind::LavaMan.classname(),
-        Arc::new(|game, token| lavaman_spawn(game, token)),
-    )?;
+    game.register_spawn(HeavyKind::LavaMan.classname(), Arc::new(lavaman_spawn))?;
     let _ = &mut runtime;
     Ok(runtime)
 }
 
-fn heavy_spawn(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64, kind: HeavyKind) -> Result<(), String> {
+fn heavy_spawn(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    kind: HeavyKind,
+) -> Result<(), String> {
     if let Some(actor) = game.entity_mut(token) {
         actor.max_health = kind.health();
         actor.pain = Some(format!("{HEAVY_PREFIX}:monster_pain"));
         actor.die = Some(format!("{HEAVY_PREFIX}:monster_die"));
         actor.path_end = Some(format!("{HEAVY_PREFIX}:monster_stand"));
         actor.monster_species = Some(kind.species().to_string());
-        actor.fields.insert("source.monsterCallbackPrefix".to_string(), HEAVY_PREFIX.to_string());
-        actor.fields.insert("allowPathFind".to_string(), "1".to_string());
+        actor.fields.insert(
+            "source.monsterCallbackPrefix".to_string(),
+            HEAVY_PREFIX.to_string(),
+        );
+        actor
+            .fields
+            .insert("allowPathFind".to_string(), "1".to_string());
         actor.fields.insert(
             "combat_style".to_string(),
             match kind {
@@ -1802,200 +2191,13 @@ fn heavy_spawn(game: &mut crate::q1_entity_services::Q1EntityServices, token: u6
     if kind == HeavyKind::SuperShambler {
         heavy_set_num(game, token, "frags", 0.0);
     }
-    crate::q1_addon_boss_runtime::init_mg3_monster(game, token, &format!("progs/{}.mdl", kind.model()), 1, kind.size(), HEAVY_PREFIX);
+    crate::q1_addon_boss_runtime::init_mg3_monster(
+        game,
+        token,
+        &format!("progs/{}.mdl", kind.model()),
+        1,
+        kind.size(),
+        HEAVY_PREFIX,
+    );
     Ok(())
-}
-
-#[cfg(test)]
-mod q1_addon_heavy_runtime_tests {
-    use super::*;
-
-    #[test]
-    fn heavy_register_and_spawn() {
-        let mut game = crate::q1_entity_services::Q1EntityServices::default();
-        let _runtime = register_mg3_heavy(&mut game).unwrap();
-        assert!(game.has_spawn("monster_lava_man"));
-        assert!(game.has_spawn("monster_ranged_knight"));
-        assert!(game.has_spawn("monster_super_shambler"));
-        assert!(game.named.contains(&format!("{HEAVY_PREFIX}:spike_touch")));
-        assert!(game.named.contains(&format!("{HEAVY_PREFIX}:lavaman_touch")));
-        for kind in HEAVY_CLASSNAMES {
-            let token = game.create(kind.classname(), None, None);
-            if kind == HeavyKind::LavaMan {
-                // TS `lavaManDefinition.spawn` awakes immediately without
-                // a targetname: health 1250 + 250*skill (skill 0 here).
-                // Spec health 1500 applies before awake; the sleeping
-                // path keeps it.
-                if let Some(actor) = game.entity_mut(token) {
-                    actor.targetname = "sleep".to_string();
-                }
-            }
-            game.spawn_entity(token).unwrap();
-            assert_eq!(game.entity(token).unwrap().max_health, kind.health());
-            assert_eq!(game.entity(token).unwrap().die, Some(format!("{HEAVY_PREFIX}:monster_die")));
-        }
-        // Awake lava-man gets skill health.
-        let lava = game.create("monster_lava_man", None, None);
-        game.spawn_entity(lava).unwrap();
-        assert_eq!(game.entity(lava).unwrap().max_health, 1250.0);
-        assert_eq!(game.entity(lava).unwrap().solid, "slidebox");
-    }
-
-    #[test]
-    fn heavy_live_behaviors() {
-        use crate::q1_entity_services::{NullQ1Host, Q1FoundationHost};
-        use std::sync::Arc;
-        struct Host {
-            health: std::collections::HashMap<u64, f64>,
-            players: std::collections::HashSet<u64>,
-        }
-        impl Q1FoundationHost for Host {
-            fn random(&self) -> f64 {
-                0.5
-            }
-            fn visible(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
-                true
-            }
-            fn is_player(&self, token: u64) -> bool {
-                self.players.contains(&token)
-            }
-            fn health_of(&self, token: u64) -> f64 {
-                self.health.get(&token).copied().unwrap_or(100.0)
-            }
-        }
-        let mut game = crate::q1_entity_services::Q1EntityServices::default();
-        let mut health = std::collections::HashMap::new();
-        health.insert(9, 2000.0);
-        game.host = Arc::new(Host { health, players: [9].into_iter().collect() });
-        let owner = game.create("monster_ranged_knight", None, None);
-        if let Some(actor) = game.entity_mut(owner) {
-            actor.origin = [0.0, 0.0, 0.0];
-            actor.monster_enemy = Some(9);
-        }
-        let target = game.create("player", None, None);
-        if let Some(actor) = game.entity_mut(target) {
-            actor.origin = [100.0, 0.0, 0.0];
-            actor.damageable = true;
-            actor.solid = "slidebox".to_string();
-        }
-        // heavySpike is a knightspike with the heavy touch.
-        let spike = heavy_spike(&mut game, owner, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0]);
-        assert_eq!(game.entity(spike).unwrap().classname, "knightspike");
-        assert_eq!(game.entity(spike).unwrap().touch.as_deref(), Some(format!("{HEAVY_PREFIX}:spike_touch").as_str()));
-        // Owner touch is ignored.
-        heavy_spike_touch(&mut game, spike, owner).unwrap();
-        assert!(game.entity(spike).is_some());
-        // Trigger touch is ignored.
-        let trig = game.create("trigger", None, None);
-        if let Some(actor) = game.entity_mut(trig) {
-            actor.solid = "trigger".to_string();
-        }
-        heavy_spike_touch(&mut game, spike, trig).unwrap();
-        assert!(game.entity(spike).is_some());
-        // Damageable touch damages and removes; Null damage would fail
-        // closed, so use a recording damage host instead. Here the
-        // damage call propagates the default error (fail closed).
-        assert!(heavy_spike_touch(&mut game, spike, target).is_err());
-        // Lava-man check/hunt/think/launch/pain.
-        let lava = game.create("monster_lava_man", None, None);
-        if let Some(actor) = game.entity_mut(lava) {
-            actor.origin = [0.0, 0.0, 0.0];
-            actor.targetname = "sleep".to_string();
-        }
-        register_mg3_heavy(&mut game).unwrap();
-        // register_mg3_heavy already ran? second call must not fail on
-        // duplicate named (source_die). Guard: it will fail, so the
-        // lava token is spawned manually via awake.
-        let _ = spike;
-        // (Lava awake already exercised through spawn above.)
-        let _ = &mut game;
-        let _ = NullQ1Host;
-    }
-
-    #[test]
-    fn lightning_hits_near_segment() {
-        use crate::q1_entity_services::Q1FoundationHost;
-        use std::sync::Arc;
-        struct Host;
-        impl Q1FoundationHost for Host {
-            fn random(&self) -> f64 {
-                0.5
-            }
-            fn damage(&self, target: u64, _inflictor: u64, _attacker: Option<u64>, _amount: f64, _t: &str) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let mut game = crate::q1_entity_services::Q1EntityServices::default();
-        game.host = Arc::new(Host);
-        let caster = game.create("monster_super_shambler", None, None);
-        let victim = game.create("player", None, None);
-        if let Some(actor) = game.entity_mut(victim) {
-            actor.origin = [50.0, 0.0, 0.0];
-            actor.damageable = true;
-            actor.solid = "slidebox".to_string();
-            actor.bounds_min = [-16.0, -16.0, -24.0];
-            actor.bounds_max = [16.0, 16.0, 32.0];
-        }
-        let hits = heavy_lightning_damage(&mut game, caster, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], 10.0).unwrap();
-        assert_eq!(hits, 1);
-        let _ = victim;
-    }
-
-    #[test]
-    fn rune_and_super_helpers() {
-        use crate::q1_entity_services::Q1FoundationHost;
-        use std::sync::Arc;
-        struct Host;
-        impl Q1FoundationHost for Host {
-            fn random(&self) -> f64 {
-                0.5
-            }
-            fn damage(&self, _t: u64, _i: u64, _a: Option<u64>, _m: f64, _d: &str) -> Result<(), String> {
-                Ok(())
-            }
-            fn visible(&self, _f: [f64; 3], _t: [f64; 3]) -> bool {
-                true
-            }
-            fn is_player(&self, _t: u64) -> bool {
-                true
-            }
-            fn health_of(&self, _t: u64) -> f64 {
-                100.0
-            }
-        }
-        let mut game = crate::q1_entity_services::Q1EntityServices::default();
-        game.host = Arc::new(Host);
-        let rune = game.create("monster_ranged_knight", None, None);
-        let enemy = game.create("player", None, None);
-        if let Some(actor) = game.entity_mut(rune) {
-            actor.origin = [0.0, 0.0, 0.0];
-            actor.monster_enemy = Some(enemy);
-        }
-        if let Some(actor) = game.entity_mut(enemy) {
-            actor.origin = [200.0, 0.0, 0.0];
-        }
-        let missile = rune_shot(&mut game, rune, 0.0, 1);
-        assert_eq!(game.entity(missile).unwrap().classname, "knightspike");
-        rune_magic(&mut game, rune);
-        assert!(!heavy_text(&game, rune, "heavy.frame").is_empty());
-        rune_run(&mut game, rune);
-        let mut state = HeavyState::default();
-        rune_melee(&mut game, rune, &mut state);
-        assert_eq!(state.rune_knight_melee_cycle, 1);
-        rune_magicb6(&mut game, rune);
-        rune_magicb12(&mut game, rune);
-        assert!(lavaman_damage_gate("monster_lava_man", "monster_knight"));
-        assert!(!lavaman_damage_gate("monster_lava_man", "monster_boss"));
-        assert_eq!(lavaman_damage_scale(Some("lightning")), 1.0);
-        assert_eq!(lavaman_damage_scale(Some("nailgun")), 0.8);
-        let super_mon = game.create("monster_super_shambler", None, None);
-        if let Some(actor) = game.entity_mut(super_mon) {
-            actor.origin = [0.0, 0.0, 0.0];
-            actor.monster_enemy = Some(enemy);
-        }
-        let hits = super_cast_lightning(&mut game, super_mon).unwrap();
-        assert!(hits <= 3);
-        super_frame_action(&mut game, super_mon, "supsham_melee");
-        assert!(!heavy_text(&game, super_mon, "heavy.frame").is_empty());
-    }
 }

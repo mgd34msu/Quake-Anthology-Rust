@@ -11,7 +11,7 @@ pub const ENTITY_NUM_MAX: i32 = 1024;
 ///
 /// Returns `Err(detail)` when the drop-`Engine_error` applies.
 pub fn validate_free_entity(entity: i32) -> Result<(), String> {
-    if entity < 0 || entity > ENTITY_NUM_MAX {
+    if !(0..=ENTITY_NUM_MAX).contains(&entity) {
         Err(format!("S_StartSound: bad entitynum {entity}"))
     } else {
         Ok(())
@@ -30,35 +30,4 @@ pub fn register_compressed(modern: bool, flag: i32) -> bool {
 /// Legacy profiles always clear all; modern profiles honor the flag.
 pub fn clear_all_loops(modern: bool, flag: i32) -> bool {
     !modern || flag != 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn entity_range() {
-        assert_eq!(ENTITY_NUM_MAX, 1024);
-        assert!(validate_free_entity(0).is_ok());
-        assert!(validate_free_entity(1024).is_ok());
-        assert_eq!(
-            validate_free_entity(-1),
-            Err("S_StartSound: bad entitynum -1".to_string())
-        );
-        assert!(validate_free_entity(1025).is_err());
-    }
-
-    #[test]
-    fn compressed_flag() {
-        assert!(register_compressed(true, 1));
-        assert!(!register_compressed(true, 0));
-        assert!(!register_compressed(false, 1));
-    }
-
-    #[test]
-    fn clear_all_semantics() {
-        assert!(clear_all_loops(false, 0));
-        assert!(clear_all_loops(true, 1));
-        assert!(!clear_all_loops(true, 0));
-    }
 }

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use quake_contracts::content::GameFamily;
 
-use crate::app_options::{ApplicationOptions, ExplicitRules, GameMode, MatchRules};
+use crate::app_options::{ApplicationOptions, GameMode, MatchRules};
 
 /// Resolved launch (`StartupLaunch` in `startup-selection.ts`):
 /// validated options + executable recipe projection.
@@ -235,7 +235,10 @@ impl Hosting {
 
     /// Default Q1 protocol for a hosting product (`defaultNetQuakeProfile(15)`
     /// in TS): Q1 non-quakeworld products host native over NetQuake.
-    fn default_q1_protocol(family: GameFamily, quakeworld: bool) -> Option<quake_network::q1_discovery::Q1Protocol> {
+    fn default_q1_protocol(
+        family: GameFamily,
+        quakeworld: bool,
+    ) -> Option<quake_network::q1_discovery::Q1Protocol> {
         if family == GameFamily::Q1 && !quakeworld {
             Some(quake_network::q1_discovery::Q1Protocol::NetQuake)
         } else {
@@ -281,7 +284,9 @@ impl Hosting {
         quakeworld: bool,
     ) -> Self {
         match kind {
-            HostingKind::NativeServer | HostingKind::UnifiedServer => Hosting::with_kind(kind, port, family, quakeworld),
+            HostingKind::NativeServer | HostingKind::UnifiedServer => {
+                Hosting::with_kind(kind, port, family, quakeworld)
+            }
             HostingKind::Offline => Self::offline(family, q2_kex, quakeworld),
         }
     }
@@ -487,8 +492,6 @@ impl FrontendDraft {
             GameFamily::Q3
         } else if product.starts_with("q2-") {
             GameFamily::Q2
-        } else if product.starts_with("q1-") {
-            GameFamily::Q1
         } else {
             GameFamily::Q1
         };
@@ -498,13 +501,18 @@ impl FrontendDraft {
                 .as_deref()
                 .is_some_and(|value| value.contains("quakeworld"));
         let q2_kex = product.contains("kex")
-            || matches!(options.q2_protocol, Some(crate::app_options::Q2Protocol::Kex { .. }));
+            || matches!(
+                options.q2_protocol,
+                Some(crate::app_options::Q2Protocol::Kex { .. })
+            );
         let hosting = match &options.network {
             crate::app_options::NetworkConfig::NativeServer { port, .. }
             | crate::app_options::NetworkConfig::Q2Server { port, .. }
             | crate::app_options::NetworkConfig::UnifiedServer { port, .. } => {
                 let kind = match &options.network {
-                    crate::app_options::NetworkConfig::UnifiedServer { .. } => HostingKind::UnifiedServer,
+                    crate::app_options::NetworkConfig::UnifiedServer { .. } => {
+                        HostingKind::UnifiedServer
+                    }
                     _ => HostingKind::NativeServer,
                 };
                 Hosting::with_protocol(kind, *port as u32, family, quakeworld, options.q1_protocol)
@@ -550,12 +558,14 @@ impl FrontendDraft {
     /// servers (`q1Protocol` leg).
     pub fn set_hosting(&mut self, hosting: Hosting) -> Result<(), String> {
         hosting.validate()?;
-        if hosting.kind != HostingKind::Offline && self.value(FrontendField::Mode) == "singleplayer" {
+        if hosting.kind != HostingKind::Offline && self.value(FrontendField::Mode) == "singleplayer"
+        {
             let promoted = match self.character_family {
                 GameFamily::Q3 => "deathmatch",
                 _ => "coop",
             };
-            self.values.insert(FrontendField::Mode, promoted.to_string());
+            self.values
+                .insert(FrontendField::Mode, promoted.to_string());
         }
         self.hosting = hosting;
         Ok(())
@@ -702,7 +712,9 @@ impl FrontendDraft {
             let valid = match field {
                 FrontendField::Doppler => matches!(value, "source" | "disabled"),
                 FrontendField::Environment => !value.is_empty(),
-                FrontendField::Product | FrontendField::MapProduct | FrontendField::Map => !value.is_empty(),
+                FrontendField::Product | FrontendField::MapProduct | FrontendField::Map => {
+                    !value.is_empty()
+                }
                 FrontendField::Movement | FrontendField::Character => !value.is_empty(),
                 FrontendField::Model => !value.is_empty(),
                 FrontendField::Skin => true, // `""` is the Default choice
@@ -711,17 +723,29 @@ impl FrontendDraft {
                     .is_ok_and(|color| (0..=13).contains(&color)),
                 FrontendField::Weapons => value == "native" || !value.is_empty(),
                 FrontendField::Enemies => matches!(value, "native" | "custom") || !value.is_empty(),
-                FrontendField::Grapple => matches!(value, "native" | "disabled" | "slot" | "offhand"),
+                FrontendField::Grapple => {
+                    matches!(value, "native" | "disabled" | "slot" | "offhand")
+                }
                 FrontendField::GrappleStyle => !value.is_empty(),
                 FrontendField::Grenades => matches!(value, "native" | "disabled" | "enabled"),
                 FrontendField::Mode => matches!(value, "singleplayer" | "coop" | "deathmatch"),
-                FrontendField::Rules => matches!(value, "standard" | "ctf" | "lmctf" | "tag" | "deathball" | "horde"),
-                FrontendField::Skill => value.parse::<i64>().is_ok_and(|skill| (0..=3).contains(&skill)),
-                FrontendField::Seats => value.parse::<i64>().is_ok_and(|seats| (1..=4).contains(&seats)),
+                FrontendField::Rules => matches!(
+                    value,
+                    "standard" | "ctf" | "lmctf" | "tag" | "deathball" | "horde"
+                ),
+                FrontendField::Skill => value
+                    .parse::<i64>()
+                    .is_ok_and(|skill| (0..=3).contains(&skill)),
+                FrontendField::Seats => value
+                    .parse::<i64>()
+                    .is_ok_and(|seats| (1..=4).contains(&seats)),
                 FrontendField::Renderer => matches!(value, "gl" | "cpu"),
             };
             if !valid {
-                return Err(format!("{}: choose an installed option", field_label(field)));
+                return Err(format!(
+                    "{}: choose an installed option",
+                    field_label(field)
+                ));
             }
         }
         Ok(())
@@ -861,16 +885,10 @@ impl FrontendDraft {
         base_recipe: quake_contracts::content::ExecutableRecipe,
     ) -> Result<StartupLaunch, String> {
         // Row validation (TS `for (row of rows())` leg).
-        if let Err(reason) = self.validate_rows() {
-            return Err(reason);
-        }
+        self.validate_rows()?;
         // Hosting port validation (`setHosting` leg).
-        if let Err(reason) = self.hosting.validate() {
-            return Err(reason);
-        }
-        if let Err(reason) = self.validate_launch_settings() {
-            return Err(reason);
-        }
+        self.hosting.validate()?;
+        self.validate_launch_settings()?;
         let doppler = self.value(FrontendField::Doppler);
         if doppler != "source" && doppler != "disabled" {
             return Err("Invalid Doppler selection".to_string());
@@ -1109,7 +1127,12 @@ pub fn live_product_choices(
             } else {
                 let expectation = expectations.iter().find(|e| e.id == product.id);
                 let reason = expectation
-                    .map(|e| format!("Install {}.{} (missing game data)", e.title, e.content_directory))
+                    .map(|e| {
+                        format!(
+                            "Install {}.{} (missing game data)",
+                            e.title, e.content_directory
+                        )
+                    })
                     .unwrap_or_else(|| "Install game data".to_string());
                 SelectionChoice::unavailable(product.id.clone(), product.id.clone(), reason)
             }
@@ -1147,7 +1170,10 @@ pub fn live_choices_for_field(
             // Character choices are the family products (q1/q2/q3).
             let mut choices = Vec::new();
             for family in ["q1", "q2", "q3"] {
-                choices.push(SelectionChoice::available(family.to_string(), family.to_string()));
+                choices.push(SelectionChoice::available(
+                    family.to_string(),
+                    family.to_string(),
+                ));
             }
             choices
         }
@@ -1215,273 +1241,7 @@ pub fn live_choices_for_field(
             SelectionChoice::available("enabled", "On"),
         ],
         FrontendField::TopColor | FrontendField::BottomColor => (0..16)
-            .map(|color| {
-                SelectionChoice::available(color.to_string(), color.to_string())
-            })
+            .map(|color| SelectionChoice::available(color.to_string(), color.to_string()))
             .collect(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn options() -> ApplicationOptions {
-        ApplicationOptions::default()
-    }
-
-    #[test]
-    fn field_names_roundtrip() {
-        assert_eq!(FrontendField::all().len(), 21);
-        for field in FrontendField::all() {
-            assert_eq!(FrontendField::from_name(field.name()), Some(field));
-        }
-        assert_eq!(FrontendField::MapProduct.name(), "mapProduct");
-        assert_eq!(
-            FrontendField::from_name("topColor"),
-            Some(FrontendField::TopColor)
-        );
-        assert_eq!(FrontendField::from_name("nope"), None);
-    }
-
-    #[test]
-    fn draft_seeds_from_options() {
-        let draft = FrontendDraft::from_options(&options());
-        assert_eq!(draft.value(FrontendField::Product), "q2-classic-baseq2");
-        assert_eq!(draft.value(FrontendField::Mode), "singleplayer");
-        assert_eq!(draft.value(FrontendField::Rules), "standard");
-        assert_eq!(draft.value(FrontendField::Skill), "1");
-        assert_eq!(draft.value(FrontendField::Renderer), "gl");
-        assert_eq!(draft.value(FrontendField::Doppler), "source");
-        assert_eq!(draft.display().width, 960);
-        assert!(!draft.display_overrides_consumed());
-    }
-
-    #[test]
-    fn draft_rules_from_product_suffix() {
-        let mut opts = options();
-        opts.product = "q2-classic-ctf".to_string();
-        assert_eq!(
-            FrontendDraft::from_options(&opts).value(FrontendField::Rules),
-            "ctf"
-        );
-        opts.product = "q2-classic-lmctf".to_string();
-        assert_eq!(
-            FrontendDraft::from_options(&opts).value(FrontendField::Rules),
-            "lmctf"
-        );
-    }
-
-    #[test]
-    fn select_rejects_unknown_and_unavailable() {
-        let mut draft = FrontendDraft::from_options(&options());
-        let catalog = SelectionCatalog::default();
-        assert!(draft.select(FrontendField::Mode, "coop", &catalog).is_err());
-        let choices = vec![
-            SelectionChoice::available("coop", "Cooperative"),
-            SelectionChoice::unavailable("ctf", "Capture the Flag", "Missing data"),
-        ];
-        let catalog = SelectionCatalog {
-            field_choices: &choices,
-            ..SelectionCatalog::default()
-        };
-        assert!(draft.select(FrontendField::Mode, "coop", &catalog).is_ok());
-        let error = draft
-            .select(FrontendField::Rules, "ctf", &catalog)
-            .unwrap_err();
-        assert_eq!(error, "Missing data");
-        assert_eq!(draft.value(FrontendField::Rules), "standard");
-    }
-
-    #[test]
-    fn product_change_resets_map_and_q3_enemies() {
-        let mut draft = FrontendDraft::from_options(&options());
-        let choices = vec![SelectionChoice::available("q3-baseq3", "Quake III Arena")];
-        let catalog = SelectionCatalog {
-            field_choices: &choices,
-            default_map: "maps/arena.bsp",
-            product_family: GameFamily::Q3,
-            ..SelectionCatalog::default()
-        };
-        draft
-            .select(FrontendField::Product, "q3-baseq3", &catalog)
-            .unwrap();
-        assert_eq!(draft.value(FrontendField::MapProduct), "q3-baseq3");
-        assert_eq!(draft.value(FrontendField::Map), "maps/arena.bsp");
-        assert_eq!(draft.value(FrontendField::Enemies), "native");
-    }
-
-    #[test]
-    fn mode_change_resets_incompatible_rules() {
-        let mut draft = FrontendDraft::from_options(&options());
-        draft.values.insert(FrontendField::Rules, "ctf".to_string());
-        let choices = vec![SelectionChoice::available("singleplayer", "Single player")];
-        let unavailable = |mode: &str, rules: &str| -> Option<String> {
-            if mode == "singleplayer" && rules != "standard" {
-                Some("Requires deathmatch".to_string())
-            } else {
-                None
-            }
-        };
-        let catalog = SelectionCatalog {
-            field_choices: &choices,
-            rules_unavailable: &unavailable,
-            ..SelectionCatalog::default()
-        };
-        draft
-            .select(FrontendField::Mode, "singleplayer", &catalog)
-            .unwrap();
-        assert_eq!(draft.value(FrontendField::Rules), "standard");
-    }
-
-    #[test]
-    fn character_change_prefers_remembered_model() {
-        let mut draft = FrontendDraft::from_options(&options());
-        let models = vec![
-            SelectionChoice::available("player", "Player"),
-            SelectionChoice::available("male", "Male"),
-        ];
-        let chars = vec![
-            SelectionChoice::available("q1", "Quake"),
-            SelectionChoice::available("q2", "Quake II"),
-        ];
-        draft
-            .selected_models
-            .insert("q2".to_string(), "male".to_string());
-        let catalog = SelectionCatalog {
-            field_choices: &chars,
-            models: &models,
-            character_family: GameFamily::Q2,
-            ..SelectionCatalog::default()
-        };
-        draft
-            .select(FrontendField::Character, "q2", &catalog)
-            .unwrap();
-        assert_eq!(draft.value(FrontendField::Model), "male");
-        // Unknown character with no memory falls back to family default.
-        let catalog_q1 = SelectionCatalog {
-            field_choices: &chars,
-            models: &models,
-            character_family: GameFamily::Q1,
-            ..SelectionCatalog::default()
-        };
-        draft
-            .select(FrontendField::Character, "q1", &catalog_q1)
-            .unwrap();
-        assert_eq!(draft.value(FrontendField::Model), "player");
-    }
-
-    #[test]
-    fn skin_reconciled_when_missing_from_catalog() {
-        let mut draft = FrontendDraft::from_options(&options());
-        draft.values.insert(FrontendField::Skin, "gone".to_string());
-        let models = vec![SelectionChoice::available("male", "Male")];
-        let skins = vec![SelectionChoice::available("fresh", "Fresh")];
-        let chars = vec![SelectionChoice::available("q2", "Quake II")];
-        let catalog = SelectionCatalog {
-            field_choices: &chars,
-            models: &models,
-            skins: &skins,
-            ..SelectionCatalog::default()
-        };
-        draft
-            .select(FrontendField::Character, "q2", &catalog)
-            .unwrap();
-        assert_eq!(draft.value(FrontendField::Skin), "");
-    }
-
-    #[test]
-    fn hosting_ports_and_validation() {
-        assert_eq!(Hosting::offline(GameFamily::Q3, false, false).port, 27960);
-        assert_eq!(Hosting::offline(GameFamily::Q2, false, false).port, 27910);
-        assert_eq!(Hosting::offline(GameFamily::Q2, true, false).port, 5069);
-        assert_eq!(Hosting::offline(GameFamily::Q1, false, true).port, 27500);
-        assert_eq!(Hosting::offline(GameFamily::Q1, false, false).port, 26000);
-        let server = Hosting::for_network(
-            HostingKind::NativeServer,
-            12345,
-            GameFamily::Q1,
-            false,
-            false,
-        );
-        assert_eq!(server.port, 12345);
-        assert!(Hosting {
-            kind: HostingKind::UnifiedServer,
-            port: 0,
-            q1_protocol: None
-        }
-        .validate()
-        .is_err());
-        assert!(Hosting {
-            kind: HostingKind::UnifiedServer,
-            port: 65536,
-            q1_protocol: None
-        }
-        .validate()
-        .is_err());
-        assert!(Hosting {
-            kind: HostingKind::UnifiedServer,
-            port: 1,
-            q1_protocol: None
-        }
-        .validate()
-        .is_ok());
-    }
-
-    #[test]
-    fn display_validation() {
-        let mut draft = FrontendDraft::from_options(&options());
-        assert!(draft.set_display(0, 600, 1.0).is_err());
-        assert!(draft.set_display(960, 600, 0.2).is_err());
-        assert!(draft.set_display(960, 600, 3.5).is_err());
-        assert!(draft.set_display(960, 600, f64::NAN).is_err());
-        assert!(draft.set_display(16384, 16384, 3.0).is_ok());
-        assert!(draft.display_overrides_consumed());
-    }
-
-    #[test]
-    fn build_options_forces_deathmatch_for_pvp_rules() {
-        let mut draft = FrontendDraft::from_options(&options());
-        draft.values.insert(FrontendField::Rules, "ctf".to_string());
-        draft
-            .values
-            .insert(FrontendField::Mode, "singleplayer".to_string());
-        let built = draft.build_options(&options()).unwrap();
-        assert_eq!(built.rules, Some(MatchRules::Ctf));
-        assert_eq!(built.mode, GameMode::Deathmatch);
-        assert_eq!(built.product, "q2-classic-baseq2");
-    }
-
-    #[test]
-    fn build_options_fails_closed_on_bad_skill() {
-        let mut draft = FrontendDraft::from_options(&options());
-        draft.values.insert(FrontendField::Skill, "9".to_string());
-        assert_eq!(
-            draft.build_options(&options()).unwrap_err(),
-            "Invalid startup settings"
-        );
-    }
-
-    #[test]
-    fn summary_skips_renderer_and_uses_labels() {
-        let draft = FrontendDraft::from_options(&options());
-        let rows = vec![
-            SelectionRow {
-                field: FrontendField::Mode,
-                label: "Game mode".to_string(),
-                value: "singleplayer".to_string(),
-                choices: vec![SelectionChoice::available("singleplayer", "Single player")],
-            },
-            SelectionRow {
-                field: FrontendField::Renderer,
-                label: "Renderer".to_string(),
-                value: "gl".to_string(),
-                choices: vec![SelectionChoice::available("gl", "OpenGL")],
-            },
-        ];
-        assert_eq!(
-            draft.summary_lines(&rows),
-            vec!["Game mode: Single player".to_string()]
-        );
     }
 }

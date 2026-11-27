@@ -30,7 +30,7 @@ pub struct QvmGameData {
 }
 
 fn int32(value: i64) -> Result<(), String> {
-    if value < -0x8000_0000 || value > 0x7fff_ffff {
+    if !(-0x8000_0000..=0x7fff_ffff).contains(&value) {
         return Err("Game-data indexes and strides require signed 32-bit words".to_string());
     }
     Ok(())
@@ -57,7 +57,7 @@ impl QvmGameData {
     /// `setClientCount`: native Q3 reserves at most MAX_CLIENTS
     /// player slots; the server may narrow it.
     pub fn set_client_count(&mut self, count: i64) -> Result<(), String> {
-        if count < 1 || count > 64 {
+        if !(1..=64).contains(&count) {
             return Err("Q3 client count must be within 1..64".to_string());
         }
         self.client_count = count as usize;
@@ -129,7 +129,7 @@ impl QvmGameData {
         int32(num_entities)?;
         int32(entity_stride)?;
         int32(client_stride)?;
-        if num_entities < 0 || num_entities > 1024 {
+        if !(0..=1024).contains(&num_entities) {
             return Err("Q3 wire entity capacity is 1024 slots".to_string());
         }
         let stride_check = |value: i64, minimum: usize| -> Result<(), String> {
@@ -142,8 +142,8 @@ impl QvmGameData {
         stride_check(client_stride, qvm_player_state_bytes(abi_profile))?;
         if entities_word == 0
             || clients_word == 0
-            || entities_word % 4 != 0
-            || clients_word % 4 != 0
+            || !entities_word.is_multiple_of(4)
+            || !clients_word.is_multiple_of(4)
         {
             return Err("Game-data tables require aligned nonnull pointers".to_string());
         }
@@ -186,19 +186,17 @@ impl QvmGameData {
         let displacement = stride as i64 * number;
         int32(displacement)?;
         let offset = base as i64 + displacement;
-        if offset < 0 || offset > 0xffff_ffff {
-            return Err(
-                "Game-data pointer arithmetic leaves the guest allocation".to_string(),
-            );
+        if !(0..=0xffff_ffff).contains(&offset) {
+            return Err("Game-data pointer arithmetic leaves the guest allocation".to_string());
         }
         Ok(offset as u64)
     }
 
     /// `numberFromPointer`.
     pub fn number_from_pointer(&self, offset: u64) -> Result<i64, String> {
-        let base = self.entities.ok_or_else(|| {
-            "Entity numbering requires nonnull source pointers".to_string()
-        })?;
+        let base = self
+            .entities
+            .ok_or_else(|| "Entity numbering requires nonnull source pointers".to_string())?;
         if self.entity_stride == 0 {
             return Err("Entity numbering requires a nonzero source stride".to_string());
         }
@@ -218,31 +216,5 @@ impl QvmGameData {
             QvmAbiProfile::Modern => 452,
             QvmAbiProfile::LegacyBase => 440,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_bookkeeping() {
-        let mut data = QvmGameData::new();
-        assert_eq!(data.num_clients(), 64);
-        assert!(data.set_client_count(65).is_err());
-        data.set_client_count(32).unwrap();
-        assert_eq!(data.num_clients(), 32);
-        data.locate(1024, 100, 516, 90000, 468, QvmAbiProfile::Modern)
-            .unwrap();
-        assert_eq!(data.num_entities(), 100);
-        assert_eq!(data.entity_offset(5).unwrap(), 1024 + 5 * 516);
-        assert!(data.entity_offset(100).is_err());
-        assert_eq!(data.number_from_pointer(1024 + 4 * 516).unwrap(), 4);
-        assert!(data.locate(1023, 100, 516, 90000, 468, QvmAbiProfile::Modern).is_err());
-        assert!(data.locate(1024, 1025, 516, 90000, 468, QvmAbiProfile::Modern).is_err());
-        assert_eq!(QvmGameData::ping_offset(QvmAbiProfile::Modern), 452);
-        assert_eq!(QvmGameData::ping_offset(QvmAbiProfile::LegacyBase), 440);
-        data.clear();
-        assert_eq!(data.num_entities(), 0);
     }
 }

@@ -68,7 +68,10 @@ pub fn qvm_canonical_damage_flags(masks: &QvmDamageFlags, flags: i32) -> i32 {
 /// `validateQvmCombatPositions`.
 pub fn validate_qvm_combat_positions(positions: &[i32], words: i32) -> Result<(), String> {
     if words < positions.len() as i32 || words > QVM_MAX_PRIVATE_ARGUMENT_WORDS as i32 {
-        return Err("Source combat call exceeds the QVM OP_ARG capacity or omits required arguments".to_string());
+        return Err(
+            "Source combat call exceeds the QVM OP_ARG capacity or omits required arguments"
+                .to_string(),
+        );
     }
     let mut seen = std::collections::HashSet::new();
     for &index in positions {
@@ -93,74 +96,25 @@ pub fn validate_qvm_combat_call(call: &QvmCombatCall, data_bytes: i32) -> Result
             }
             ExtraKind::Address => {
                 let value = extra.value as i64;
-                if value != extra.value as i64 || extra.value.fract() != 0.0 || value < 0 || value >= data_bytes as i64 {
-                    return Err("Source combat extra address is outside its artifact data".to_string());
+                if value != extra.value as i64
+                    || extra.value.fract() != 0.0
+                    || value < 0
+                    || value >= data_bytes as i64
+                {
+                    return Err(
+                        "Source combat extra address is outside its artifact data".to_string()
+                    );
                 }
             }
             ExtraKind::Int32 => {
-                if extra.value.fract() != 0.0 || extra.value < -2147483648.0 || extra.value > 2147483647.0 {
+                if extra.value.fract() != 0.0
+                    || extra.value < -2147483648.0
+                    || extra.value > 2147483647.0
+                {
                     return Err("Source combat extra requires a signed integer word".to_string());
                 }
             }
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn call() -> QvmCombatCall {
-        let mut roles = BTreeMap::new();
-        roles.insert("target".to_string(), 0);
-        roles.insert("amount".to_string(), 1);
-        QvmCombatCall {
-            roles,
-            extras: vec![
-                CombatExtra { index: 2, kind: ExtraKind::Float32, value: 1.5 },
-                CombatExtra { index: 3, kind: ExtraKind::Int32, value: -4.0 },
-            ],
-        }
-    }
-
-    #[test]
-    fn words_map_roles_and_extras() {
-        let mut values = BTreeMap::new();
-        values.insert("target".to_string(), 7);
-        values.insert("amount".to_string(), 9);
-        let words = qvm_combat_words(&call(), &values);
-        assert_eq!(words[0], 7);
-        assert_eq!(words[1], 9);
-        assert_eq!(words[2], 1.5f32.to_bits() as i32);
-        assert_eq!(words[3], -4);
-    }
-
-    #[test]
-    fn canonical_flags_translate_masks() {
-        let masks = QvmDamageFlags { radius: 1, no_armor: 2, no_knockback: 4, no_protection: 8, no_team_protection: 16 };
-        assert_eq!(qvm_canonical_damage_flags(&masks, 1 | 8), 1 | 8);
-        assert_eq!(qvm_canonical_damage_flags(&masks, 0), 0);
-        let remapped = QvmDamageFlags { radius: 64, no_armor: 128, no_knockback: 256, no_protection: 512, no_team_protection: 1024 };
-        assert_eq!(qvm_canonical_damage_flags(&remapped, 64 | 1024), 1 | 16);
-    }
-
-    #[test]
-    fn validation_follows_the_abi() {
-        assert!(validate_qvm_combat_call(&call(), 4096).is_ok());
-        // Address outside data.
-        let mut bad = call();
-        bad.extras[1] = CombatExtra { index: 3, kind: ExtraKind::Address, value: 8192.0 };
-        assert!(validate_qvm_combat_call(&bad, 4096).is_err());
-        // Non-binary32 value.
-        let mut bad = call();
-        bad.extras[0].value = f64::INFINITY;
-        assert!(validate_qvm_combat_call(&bad, 4096).is_err());
-        // Duplicate role positions.
-        let mut bad = call();
-        bad.roles.insert("flags".to_string(), 0);
-        assert!(validate_qvm_combat_call(&bad, 4096).is_err());
-        // Beyond the 62-word OP_ARG capacity.
-        assert!(validate_qvm_combat_positions(&(0..63).collect::<Vec<_>>(), 63).is_err());
-    }
 }

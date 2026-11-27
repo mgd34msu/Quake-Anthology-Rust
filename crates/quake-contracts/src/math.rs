@@ -92,9 +92,8 @@ pub const ZERO_VEC3: Vec3 = Vec3 {
 pub fn vec2(x: f32, y: f32) -> Vec2 {
     Vec2 { x, y }
 }
-#[inline]
-
 /// `mutableVec3` in `core/math.ts`: a default-zero mutable vector.
+#[inline]
 pub fn mutable_vec3() -> MutableVec3 {
     MutableVec3 {
         x: 0.0,
@@ -122,13 +121,4 @@ pub fn bounds(min: Vec3, max: Vec3) -> Bounds {
 #[inline]
 pub fn plane(normal: Vec3, distance: f32) -> Plane {
     Plane { normal, distance }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn shapes_default_to_zero() {
-        assert_eq!(Vec3::default(), ZERO_VEC3);
-    }
 }

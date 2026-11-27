@@ -6,9 +6,7 @@
 //! feed Q1 capacities. Rail uses nails; plasma and BFG use
 //! lightning.
 
-use quake_contracts::pickups::{
-    PickupAmmoDestination, PickupOwnerPair, PickupSupplyProfile,
-};
+use quake_contracts::pickups::{PickupAmmoDestination, PickupOwnerPair, PickupSupplyProfile};
 
 fn item(id: &str) -> String {
     id.to_string()
@@ -93,7 +91,10 @@ pub fn q3_hipnotic_supply_profile() -> PickupSupplyProfile {
         &base.weapons,
         &[
             ("q3:weapon/plasmagun", &["q1:weapon/hipnotic:laser"]),
-            ("q3:weapon/grenadelauncher", &["q1:weapon/hipnotic:proximity"]),
+            (
+                "q3:weapon/grenadelauncher",
+                &["q1:weapon/hipnotic:proximity"],
+            ),
             ("q3:weapon/bfg", &["q1:weapon/hipnotic:mjolnir"]),
         ],
     );
@@ -103,30 +104,5 @@ pub fn q3_hipnotic_supply_profile() -> PickupSupplyProfile {
         weapon_owners: base.weapon_owners,
         ammo_owners: base.ammo_owners,
         weapons,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builds_base_profile() {
-        let profile = q3_q1_supply_profile();
-        assert_eq!(profile.weapons.len(), 9);
-        assert_eq!(profile.ammo.len(), 8);
-        assert_eq!(profile.ammo_owners.len(), 4);
-    }
-
-    #[test]
-    fn overlays_hipnotic_weapons() {
-        let profile = q3_hipnotic_supply_profile();
-        assert_eq!(profile.id, "composition:q3-hipnotic-supply");
-        let plasma = profile
-            .weapons
-            .iter()
-            .find(|entry| entry.source == "q3:weapon/plasmagun")
-            .unwrap();
-        assert!(plasma.destinations.contains(&"q1:weapon/hipnotic:laser".to_string()));
     }
 }

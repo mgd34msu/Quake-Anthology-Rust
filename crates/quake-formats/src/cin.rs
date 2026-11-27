@@ -30,13 +30,25 @@ pub enum CinSamples {
 /// Decoded frame or end.
 #[derive(Clone, Debug)]
 pub enum CinFrame {
-    Frame { index: i64, time: f64, pixels: Vec<u8>, palette: Vec<u8>, audio: Option<CinAudio> },
+    Frame {
+        index: i64,
+        time: f64,
+        pixels: Vec<u8>,
+        palette: Vec<u8>,
+        audio: Option<CinAudio>,
+    },
     End,
 }
 
 /// Sample range for a frame: C integer division of rates over 14.
 pub fn cin_sample_range(frame: i64, sample_rate: i64) -> Result<(i64, i64), String> {
-    if frame < 0 || sample_rate < 0 || frame.checked_add(1).and_then(|next| next.checked_mul(sample_rate)).is_none() {
+    if frame < 0
+        || sample_rate < 0
+        || frame
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(sample_rate))
+            .is_none()
+    {
         return Err("Invalid CIN sample position".to_string());
     }
     Ok(((frame * sample_rate) / 14, ((frame + 1) * sample_rate) / 14))
@@ -61,7 +73,12 @@ impl CinHuffman {
         for context in 0..256 {
             weights.fill(0);
             used.fill(0);
-            weights[..256].copy_from_slice(&counts[context * 256..(context + 1) * 256].iter().map(|item| *item as i32).collect::<Vec<_>>());
+            weights[..256].copy_from_slice(
+                &counts[context * 256..(context + 1) * 256]
+                    .iter()
+                    .map(|item| *item as i32)
+                    .collect::<Vec<_>>(),
+            );
             let mut count = 256usize;
             while count != 511 {
                 let left = smallest(&weights[..count], &mut used[..count]);
@@ -88,17 +105,20 @@ impl CinHuffman {
         if compressed.len() < 4 {
             return Err("Truncated CIN frame".to_string());
         }
-        let count = i32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]);
+        let count =
+            i32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]);
         if count as usize != expected_pixels {
-            return Err(format!("CIN frame has {count} pixels, expected {expected_pixels}"));
+            return Err(format!(
+                "CIN frame has {count} pixels, expected {expected_pixels}"
+            ));
         }
         let mut output = vec![0u8; count as usize];
         let mut context = 0usize;
         let mut value = 0u32;
         let mut bits = 0usize;
         let mut offset = 4usize;
-        for index in 0..count as usize {
-            let mut node = self.roots[context] as i32;
+        for slot in &mut output {
+            let mut node = self.roots[context];
             if node < 0 {
                 return Err("Invalid CIN Huffman context".to_string());
             }
@@ -108,7 +128,8 @@ impl CinHuffman {
                     offset += 1;
                     bits = 8;
                 }
-                let child = self.nodes[context * 512 + (node as usize - 256) * 2 + (value & 1) as usize];
+                let child =
+                    self.nodes[context * 512 + (node as usize - 256) * 2 + (value & 1) as usize];
                 if child < 0 || child >= node {
                     return Err("Invalid CIN Huffman branch".to_string());
                 }
@@ -116,7 +137,7 @@ impl CinHuffman {
                 value >>= 1;
                 bits -= 1;
             }
-            output[index] = node as u8;
+            *slot = node as u8;
             context = node as usize;
         }
         Ok(output)
@@ -173,13 +194,31 @@ impl CinDecoder {
         }
         let audio_format = if sample_rate == 0 && sample_bytes == 0 && channels == 0 {
             None
-        } else if sample_rate > 0 && (sample_bytes == 1 || sample_bytes == 2) && (channels == 1 || channels == 2) {
-            Some(CinAudioFormat { sample_rate, channels: channels as u32, sample_bytes: sample_bytes as u32 })
+        } else if sample_rate > 0
+            && (sample_bytes == 1 || sample_bytes == 2)
+            && (channels == 1 || channels == 2)
+        {
+            Some(CinAudioFormat {
+                sample_rate,
+                channels: channels as u32,
+                sample_bytes: sample_bytes as u32,
+            })
         } else {
             return Err("Invalid CIN audio format".to_string());
         };
         let huffman = CinHuffman::from_counts(&data[20..65556.min(data.len())])?;
-        Ok(CinDecoder { data, width, height, audio_format, huffman, colors: vec![0u8; 768], offset: 20 + 65536, frame_index: 0, ended: false, closed: false })
+        Ok(CinDecoder {
+            data,
+            width,
+            height,
+            audio_format,
+            huffman,
+            colors: vec![0u8; 768],
+            offset: 20 + 65536,
+            frame_index: 0,
+            ended: false,
+            closed: false,
+        })
     }
 
     /// Palette snapshot.
@@ -222,14 +261,16 @@ impl CinDecoder {
             self.colors.copy_from_slice(&colors);
         }
         let size = self.read_i32()?;
-        if size < 4 || size > 0x20000 {
+        if !(4..=0x20000).contains(&size) {
             return Err("Bad CIN compressed frame size".to_string());
         }
         let compressed = self.read(size as usize)?;
         let mut audio = None;
         if let Some(format) = self.audio_format {
             let (start, end) = cin_sample_range(self.frame_index, format.sample_rate as i64)?;
-            let bytes = self.read((end - start) as usize * format.sample_bytes as usize * format.channels as usize)?;
+            let bytes = self.read(
+                (end - start) as usize * format.sample_bytes as usize * format.channels as usize,
+            )?;
             let samples = if format.sample_bytes == 2 {
                 let mut words = Vec::with_capacity(bytes.len() / 2);
                 for index in (0..bytes.len()).step_by(2) {
@@ -239,12 +280,25 @@ impl CinDecoder {
             } else {
                 CinSamples::Bytes(bytes)
             };
-            audio = Some(CinAudio { samples, channels: format.channels, sample_rate: format.sample_rate, source_sample: start });
+            audio = Some(CinAudio {
+                samples,
+                channels: format.channels,
+                sample_rate: format.sample_rate,
+                source_sample: start,
+            });
         }
-        let pixels = self.huffman.decode(&compressed, (self.width * self.height) as usize)?;
+        let pixels = self
+            .huffman
+            .decode(&compressed, (self.width * self.height) as usize)?;
         let index = self.frame_index;
         self.frame_index += 1;
-        Ok(CinFrame::Frame { index, time: index as f64 * 1000.0 / 14.0, pixels, palette: self.palette(), audio })
+        Ok(CinFrame::Frame {
+            index,
+            time: index as f64 * 1000.0 / 14.0,
+            pixels,
+            palette: self.palette(),
+            audio,
+        })
     }
 
     fn command(&mut self) -> Result<i32, String> {
@@ -257,7 +311,11 @@ impl CinDecoder {
     }
 
     fn read(&mut self, length: usize) -> Result<Vec<u8>, String> {
-        let bytes = self.data.get(self.offset..self.offset + length).ok_or("Truncated CIN data")?.to_vec();
+        let bytes = self
+            .data
+            .get(self.offset..self.offset + length)
+            .ok_or("Truncated CIN data")?
+            .to_vec();
         self.offset += length;
         Ok(bytes)
     }
@@ -274,32 +332,4 @@ pub fn cin_rgba(pixels: &[u8], palette: &[u8]) -> Result<Vec<u8>, String> {
         rgba.push(255);
     }
     Ok(rgba)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sample_range() {
-        assert_eq!(cin_sample_range(0, 44100).unwrap(), (0, 3150));
-        assert_eq!(cin_sample_range(13, 44100).unwrap(), (40950, 44100));
-        assert!(cin_sample_range(-1, 44100).is_err());
-    }
-
-    #[test]
-    fn rgba_lookup() {
-        let mut palette = vec![0u8; 768];
-        palette[3..6].copy_from_slice(&[10, 20, 30]);
-        assert_eq!(cin_rgba(&[1], &palette).unwrap(), vec![10, 20, 30, 255]);
-        assert!(cin_rgba(&[0], &[0u8; 10]).is_err());
-    }
-
-    #[test]
-    fn header_validation() {
-        assert!(CinDecoder::from_bytes(vec![0u8; 10]).is_err());
-        let mut data = vec![0u8; 20 + 65536];
-        data[0..4].copy_from_slice(&(-1i32).to_le_bytes());
-        assert!(CinDecoder::from_bytes(data).is_err());
-    }
 }

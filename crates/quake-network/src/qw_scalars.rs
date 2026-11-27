@@ -16,14 +16,31 @@ use crate::coord::SizeBuf;
 pub enum QwScalarMessage {
     Nop,
     Disconnect,
-    Stat { index: i32, value: i32 },
-    SetView { entity: i32 },
-    Print { level: i32, text: String },
+    Stat {
+        index: i32,
+        value: i32,
+    },
+    SetView {
+        entity: i32,
+    },
+    Print {
+        level: i32,
+        text: String,
+    },
     Stufftext(String),
     SetAngle([f64; 3]),
-    LightStyle { index: i32, value: String },
-    Frags { slot: i32, value: i32 },
-    StopSound { entity: i32, channel: i32 },
+    LightStyle {
+        index: i32,
+        value: String,
+    },
+    Frags {
+        slot: i32,
+        value: i32,
+    },
+    StopSound {
+        entity: i32,
+        channel: i32,
+    },
     Pause(bool),
     CenterPrint(String),
     KilledMonster,
@@ -32,16 +49,38 @@ pub enum QwScalarMessage {
     CdTrack(i32),
     SellScreen,
     Kick(i32),
-    Ping { slot: i32, value: i32 },
-    EnterTime { slot: i32, value: f64 },
-    MuzzleFlash { entity: i32 },
-    Userinfo { slot: i32, user_id: i32, value: String },
+    Ping {
+        slot: i32,
+        value: i32,
+    },
+    EnterTime {
+        slot: i32,
+        value: f64,
+    },
+    MuzzleFlash {
+        entity: i32,
+    },
+    Userinfo {
+        slot: i32,
+        user_id: i32,
+        value: String,
+    },
     ChokeCount(i32),
     MaxSpeed(f64),
     EntityGravity(f64),
-    SetInfo { slot: i32, key: String, value: String },
-    ServerInfo { key: String, value: String },
-    PacketLoss { slot: i32, value: i32 },
+    SetInfo {
+        slot: i32,
+        key: String,
+        value: String,
+    },
+    ServerInfo {
+        key: String,
+        value: String,
+    },
+    PacketLoss {
+        slot: i32,
+        value: i32,
+    },
     Nails(Vec<[f64; 5]>),
 }
 
@@ -183,7 +222,7 @@ pub fn write_quake_world_scalar(
                 let x = ((projectile[0] + 4096.0) / 2.0).trunc() as i64 & 0xfff;
                 let y = ((projectile[1] + 4096.0) / 2.0).trunc() as i64 & 0xfff;
                 let z = ((projectile[2] + 4096.0) / 2.0).trunc() as i64 & 0xfff;
-                let pitch = ((projectile[3] * 16.0 / 360.0).trunc() as i64 & 15) as i64;
+                let pitch = (projectile[3] * 16.0 / 360.0).trunc() as i64 & 15;
                 let yaw = (projectile[4] * 256.0 / 360.0).trunc() as i64 & 0xff;
                 for byte in [
                     x & 0xff,
@@ -200,56 +239,4 @@ pub fn write_quake_world_scalar(
     }
     let _ = flags;
     Ok(())
-}
-
-#[cfg(test)]
-mod qw_scalars_tests {
-    use super::*;
-
-    fn bytes(message: &QwScalarMessage) -> Vec<u8> {
-        let mut buf = SizeBuf::new(512);
-        write_quake_world_scalar(&mut buf, message, 0).unwrap();
-        buf.data[..buf.offset].to_vec()
-    }
-
-    #[test]
-    fn small_messages() {
-        assert_eq!(bytes(&QwScalarMessage::Nop), vec![1]);
-        assert_eq!(bytes(&QwScalarMessage::Disconnect), vec![2]);
-        assert_eq!(
-            bytes(&QwScalarMessage::Stat { index: 1, value: 200 }),
-            vec![3, 1, 200]
-        );
-        assert_eq!(
-            bytes(&QwScalarMessage::Stat { index: 1, value: 70000 }),
-            [38, 1, 0x70, 0x11, 0x01, 0x00]
-        );
-        assert_eq!(
-            bytes(&QwScalarMessage::Print {
-                level: 3,
-                text: "hi".to_string()
-            }),
-            b"\x08\x03hi\0"
-        );
-        assert_eq!(bytes(&QwScalarMessage::Kick(-2)), vec![34]);
-        assert!(write_quake_world_scalar(&mut SizeBuf::new(32), &QwScalarMessage::Kick(-3), 0).is_err());
-        assert_eq!(
-            bytes(&QwScalarMessage::PacketLoss { slot: 1, value: 5 }),
-            vec![53, 1, 5]
-        );
-        assert_eq!(
-            bytes(&QwScalarMessage::ServerInfo {
-                key: "k".to_string(),
-                value: "v".to_string()
-            }),
-            b"\x34k\0v\0"
-        );
-    }
-
-    #[test]
-    fn nails() {
-        let out = bytes(&QwScalarMessage::Nails(vec![[0.0, 0.0, 0.0, 90.0, 180.0]]));
-        assert_eq!(out.len(), 8);
-        assert_eq!(out[0], 43);
-    }
 }

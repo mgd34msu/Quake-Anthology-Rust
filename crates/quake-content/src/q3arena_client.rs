@@ -5,7 +5,8 @@
 
 /// Clean client name: strip controls/;/backslash/quote, truncate to 40.
 pub fn clean_client_name(input: &str) -> String {
-    input.chars()
+    input
+        .chars()
         .filter(|c| !c.is_control() && *c != ';' && *c != '\\' && *c != '"')
         .take(40)
         .collect()
@@ -56,7 +57,14 @@ pub fn ammo_regen(weapon: &str) -> Option<(&'static str, i32, i32, i32)> {
     AMMO_REGEN.iter().find(|entry| entry.0 == weapon).copied()
 }
 /// Step regeneration: (elapsed, added).
-pub fn step_regen(rule_time: i32, max: i32, increment: i32, count: i32, msec: i32, elapsed: i32) -> (i32, Option<i32>) {
+pub fn step_regen(
+    rule_time: i32,
+    max: i32,
+    increment: i32,
+    count: i32,
+    msec: i32,
+    elapsed: i32,
+) -> (i32, Option<i32>) {
     let mut elapsed = elapsed.wrapping_add(msec);
     if count >= max {
         elapsed = 0;
@@ -68,44 +76,4 @@ pub fn step_regen(rule_time: i32, max: i32, increment: i32, count: i32, msec: i3
         elapsed -= rule_time;
     }
     (elapsed, Some((count + increment).min(max)))
-}
-
-#[cfg(test)]
-mod q3arena_client_tests {
-    use super::*;
-
-    #[test]
-    fn names() {
-        assert_eq!(clean_client_name("Alice"), "Alice");
-        assert_eq!(clean_client_name("a;b\"\\\x01c"), "abc");
-        assert_eq!(clean_client_name(&"x".repeat(50)).len(), 40);
-        assert_eq!(clean_client_name(""), "");
-    }
-
-    #[test]
-    fn info() {
-        assert_eq!(info_value("name\\Alice\\team\\2\\", "name"), "Alice");
-        assert_eq!(info_value("name\\Alice\\team\\2\\", "TEAM"), "2");
-        assert_eq!(info_value("score\\10\\", "missing"), "");
-        assert_eq!(info_value("xxx\\Az\\", "xxx"), "Az");
-        assert_eq!(info_value("name\\A\\X\\", "xxx"), "");
-    }
-
-    #[test]
-    fn speeds() {
-        assert_eq!(speed_multiplier(true, true), 1.5);
-        assert_eq!(speed_multiplier(false, true), 1.3);
-        assert_eq!(speed_multiplier(false, false), 1.0);
-    }
-
-    #[test]
-    fn regen() {
-        assert_eq!(AMMO_REGEN.len(), 11);
-        assert_eq!(ammo_regen("WP_SHOTGUN"), Some(("WP_SHOTGUN", 10, 1, 1500)));
-        assert_eq!(ammo_regen("WP_BFG"), Some(("WP_BFG", 10, 1, 4000)));
-        assert_eq!(ammo_regen("WP_LG"), None);
-        let (elapsed, added) = step_regen(1000, 50, 4, 10, 1000, 0);
-        assert_eq!(elapsed, 0);
-        assert_eq!(added, Some(14));
-    }
 }

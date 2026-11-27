@@ -162,7 +162,11 @@ pub fn read_q3_actor(reader: SaveReader<'_>) -> Result<Q3SavedActorId, SaveForma
 }
 
 fn read_vector(reader: SaveReader<'_>) -> Result<Vec3, SaveFormatError> {
-    Ok(Vec3 { x: reader.field("x")?.number()? as f32, y: reader.field("y")?.number()? as f32, z: reader.field("z")?.number()? as f32 })
+    Ok(Vec3 {
+        x: reader.field("x")?.number()? as f32,
+        y: reader.field("y")?.number()? as f32,
+        z: reader.field("z")?.number()? as f32,
+    })
 }
 
 fn read_trajectory(reader: SaveReader<'_>) -> Result<Q3SavedTrajectory, SaveFormatError> {
@@ -208,7 +212,9 @@ fn read_q3_entity(reader: SaveReader<'_>) -> Result<Q3SavedEntity, SaveFormatErr
     let model = shared.field("model")?;
     let kind = model.field("kind")?.choice(&["inline", "box", "capsule"])?;
     let saved_model = if kind == "inline" {
-        Q3SavedSharedModel::Inline { index: model.field("index")?.integer(0)? as i32 }
+        Q3SavedSharedModel::Inline {
+            index: model.field("index")?.integer(0)? as i32,
+        }
     } else if kind == "box" {
         Q3SavedSharedModel::Box
     } else {
@@ -217,9 +223,13 @@ fn read_q3_entity(reader: SaveReader<'_>) -> Result<Q3SavedEntity, SaveFormatErr
     let classname = reader.field("classname")?;
     let name_kind = classname.field("kind")?.choice(&["value", "client-name"])?;
     let saved_classname = if name_kind == "value" {
-        Q3SavedClassname::Value { value: classname.field("value")?.nullable(|v| v.string())? }
+        Q3SavedClassname::Value {
+            value: classname.field("value")?.nullable(|v| v.string())?,
+        }
     } else {
-        Q3SavedClassname::ClientName { client: read_client_slot(classname.field("client")?)? }
+        Q3SavedClassname::ClientName {
+            client: read_client_slot(classname.field("client")?)?,
+        }
     };
     let sp = reader.field("sharedPrivate")?;
     let previous_link = sp.field("previousLink")?.nullable(|link| {
@@ -229,7 +239,10 @@ fn read_q3_entity(reader: SaveReader<'_>) -> Result<Q3SavedEntity, SaveFormatErr
         Ok(Q3SavedPreviousLink {
             actor: read_q3_actor(link.field("actor")?)?,
             link_count: link.field("linkCount")?.integer(0)? as i32,
-            absolute_bounds: Bounds { min: read_vector(abs.field("min")?)?, max: read_vector(abs.field("max")?)? },
+            absolute_bounds: Bounds {
+                min: read_vector(abs.field("min")?)?,
+                max: read_vector(abs.field("max")?)?,
+            },
             origin: read_vector(state.field("origin")?)?,
             angles: read_vector(state.field("angles")?)?,
             velocity: read_vector(state.field("velocity")?)?,
@@ -243,9 +256,13 @@ fn read_q3_entity(reader: SaveReader<'_>) -> Result<Q3SavedEntity, SaveFormatErr
     let activation = reader.field("activation")?.nullable(|value| {
         let kind = value.field("kind")?.choice(&["entity", "actor"])?;
         if kind == "entity" {
-            Ok(Q3SavedActivation::Entity { slot: read_entity_slot(value.field("slot")?)? })
+            Ok(Q3SavedActivation::Entity {
+                slot: read_entity_slot(value.field("slot")?)?,
+            })
         } else {
-            Ok(Q3SavedActivation::Actor { actor: read_q3_actor(value.field("actor")?)? })
+            Ok(Q3SavedActivation::Actor {
+                actor: read_q3_actor(value.field("actor")?)?,
+            })
         }
     })?;
     Ok(Q3SavedEntity {
@@ -277,7 +294,9 @@ fn read_q3_entity(reader: SaveReader<'_>) -> Result<Q3SavedEntity, SaveFormatErr
         teamchain: read_nullable_entity_slot(reader.field("teamchain")?)?,
         teammaster: read_nullable_entity_slot(reader.field("teammaster")?)?,
         activation,
-        item: reader.field("item")?.nullable(|v| Ok(v.integer(0)? as i32))?,
+        item: reader
+            .field("item")?
+            .nullable(|v| Ok(v.integer(0)? as i32))?,
         nextthink: reader.field("nextthink")?.number()? as i32,
         think: reader.field("think")?.nullable(|v| v.string())?,
         reached: reader.field("reached")?.nullable(|v| v.string())?,

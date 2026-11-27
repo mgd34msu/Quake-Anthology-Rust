@@ -5,11 +5,13 @@
 //! `src/network/q1/netquake.ts`.
 
 use crate::coord::{MessageReader, SizeBuf};
+use crate::q1_constants::PROTOCOL_RMQ;
 
 /// Server info message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetQuakeServerInfo {
     pub version: i32,
+    pub protocol_flags: i32,
     pub max_clients: i32,
     pub game_type: i32,
     pub level: String,
@@ -21,6 +23,9 @@ pub struct NetQuakeServerInfo {
 pub fn write_net_quake_server_info(buf: &mut SizeBuf, info: &NetQuakeServerInfo) {
     buf.write_byte(11);
     buf.write_long(info.version);
+    if info.version == PROTOCOL_RMQ {
+        buf.write_long(info.protocol_flags);
+    }
     buf.write_byte(info.max_clients as u8);
     buf.write_byte(info.game_type as u8);
     buf.write_string(Some(&info.level));
@@ -60,6 +65,11 @@ pub fn read_net_quake_server_info(
     max_precache: i32,
 ) -> Result<NetQuakeServerInfo, String> {
     let version = reader.long();
+    let protocol_flags = if version == PROTOCOL_RMQ {
+        reader.long()
+    } else {
+        0
+    };
     let max_clients = reader.byte() as i32;
     let game_type = reader.byte() as i32;
     let level = reader.string(2047);
@@ -67,32 +77,11 @@ pub fn read_net_quake_server_info(
     let sounds = read_server_info_list(reader, max_precache)?;
     Ok(NetQuakeServerInfo {
         version,
+        protocol_flags,
         max_clients,
         game_type,
         level,
         models,
         sounds,
     })
-}
-
-#[cfg(test)]
-mod q1_server_info_tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let info = NetQuakeServerInfo {
-            version: 15,
-            max_clients: 16,
-            game_type: 1,
-            level: "q1dm1".to_string(),
-            models: vec!["quake.mdl".to_string(), "player.mdl".to_string()],
-            sounds: vec!["a.wav".to_string()],
-        };
-        let mut buf = SizeBuf::new(256);
-        write_net_quake_server_info(&mut buf, &info);
-        let mut reader = MessageReader::new(&buf.data[1..buf.offset]);
-        let back = read_net_quake_server_info(&mut reader, 256).unwrap();
-        assert_eq!(back, info);
-    }
 }

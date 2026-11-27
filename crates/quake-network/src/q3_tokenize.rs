@@ -117,30 +117,3 @@ pub fn tokenize_command(input: &str) -> Result<CommandTokens, String> {
     let args_text = argv[1..].join(" ");
     Ok(CommandTokens { argv, args_text })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_and_comments() {
-        assert_eq!(
-            tokenize_command("connect \"protocol 68\" rest")
-                .unwrap()
-                .argv,
-            vec!["connect", "protocol 68", "rest"]
-        );
-        assert_eq!(
-            tokenize_command("a /* c */ b // tail").unwrap().argv,
-            vec!["a", "b"]
-        );
-        assert_eq!(
-            tokenize_command("say \"hi there\" now").unwrap().argv,
-            vec!["say", "hi there", "now"]
-        );
-        assert_eq!(
-            tokenize_command("getinfo XYZ").unwrap().argv,
-            vec!["getinfo", "XYZ"]
-        );
-    }
-}

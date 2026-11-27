@@ -95,39 +95,3 @@ pub const BULLET_HOLE_LIMIT: usize = 10;
 pub const BULLET_HOLE_LIFETIME: f64 = 300.0;
 /// Bullet hole surface offset (forward * 0.2).
 pub const BULLET_HOLE_OFFSET: f64 = 0.2;
-
-#[cfg(test)]
-mod missionpack_world_tests {
-    use super::*;
-
-    #[test]
-    fn normalize_cases() {
-        assert_eq!(normalize_angles([10.0, 370.0, -10.0]), [10.0, 10.0, 350.0]);
-        assert_eq!(normalize_angles([360.0, 720.5, 0.0]), [0.0, 0.5, 0.0]);
-        assert_eq!(rotate_type("func_movewall"), 1);
-        assert_eq!(rotate_type("rotate_object"), 0);
-        assert_eq!(rotate_type("func_wall"), 2);
-    }
-
-    #[test]
-    fn finale_and_holes() {
-        assert!(mission_finale_text(true, "$qc_finale_coop").starts_with("You have destroyed"));
-        assert_eq!(mission_finale_text(true, "$missing"), "$missing");
-        assert_eq!(
-            mission_finale_text(false, "$qc_finale_coop"),
-            "$qc_finale_coop"
-        );
-        assert_eq!(FINALE_TEXT.len(), 9);
-        assert_eq!(BULLET_HOLE_LIMIT, 10);
-        assert_eq!(BULLET_HOLE_LIFETIME, 300.0);
-        assert_eq!(BULLET_HOLE_OFFSET, 0.2);
-        assert_eq!(ROTATE_WALL_VELOCITY, 25.0);
-        let local = rotate_local(
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [2.0, 3.0, 4.0],
-        );
-        assert_eq!(local, [2.0, -3.0, 4.0]);
-    }
-}

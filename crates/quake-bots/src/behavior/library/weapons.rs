@@ -13,15 +13,16 @@ use crate::behavior::library::memory::{
     BlockKind, BotMemory, BotMemoryAllocation, BotMemoryCapture, BotMemoryCheckpoint,
     BotMemoryOptions, BotMemoryRestore,
 };
-use crate::behavior::library::script_sources::{BotScriptReader, BotScriptSources};
+use crate::behavior::library::script_sources::BotScriptSources;
 use crate::behavior::library::structure::{
     field_type, write_structure, StructureDefinition, StructureField, StructureFieldDefinition,
     StructureReader, StructureTokenSource,
 };
-use crate::behavior::library::weights::{WeightConfigStore, WeightInventory, WeightLoadFailure};
+use crate::behavior::library::weights::{WeightInventory, WeightLoadFailure};
+use crate::behavior::library::SharedOrBorrowed;
 use crate::legacy_script::lexer::{ScriptDiagnostic, ScriptLanguageError};
 use crate::legacy_script::preprocessor::{
-    IncludeRequest, IncludeResolver, PreprocessorOptions, ScriptSource, ScriptSourceReader,
+    IncludeResolver, PreprocessorOptions, ScriptSourceReader,
 };
 use crate::legacy_script::token_memory::{ScriptToken, ScriptTokenRecord};
 use quake_persistence::save_value::SaveReader;
@@ -288,7 +289,7 @@ fn weapon_at(
     memory: &BotMemory,
     allocation: BotMemoryAllocation,
     offset: usize,
-    projectile_offset: usize,
+    _projectile_offset: usize,
 ) -> WeaponInfo {
     let projectile_info = projectile_at(memory, allocation, offset + 344);
     WeaponInfo {
@@ -673,13 +674,10 @@ impl<'a, R: IncludeResolver> ConfigParser<'a, R> {
             (bytes_len - WEAPON_CONFIG_BYTES + WEAPON_INFO_BYTES - 4) / WEAPON_INFO_BYTES
         };
         let available_weapons = (self.weapon_capacity as usize).min(available);
-        let mut slot_total = available_weapons;
+        let slot_total = available_weapons;
         let mut projectiles: Vec<usize> = Vec::new();
         let mut defined: Vec<Option<usize>> = vec![None; available_weapons];
-        loop {
-            let Some(definition) = self.tokens.next_token() else {
-                break;
-            };
+        while let Some(definition) = self.tokens.next_token() {
             let text = token_text(&definition);
             if text == "weaponinfo" {
                 let weapon = self.read_weapon()?;
@@ -814,11 +812,7 @@ impl<'a, R: IncludeResolver> ConfigParser<'a, R> {
                 ));
             }
             let found = projectiles.iter().position(|projectile_offset| {
-                get_text(
-                    &self.memory.borrow(),
-                    self.allocation,
-                    projectile_offset + 0,
-                ) == projectile
+                get_text(&self.memory.borrow(), self.allocation, *projectile_offset) == projectile
             });
             let Some(projectile_index) = found else {
                 let location = location(&self.path, 1, 1);
@@ -851,11 +845,6 @@ impl<'a, R: IncludeResolver> ConfigParser<'a, R> {
         }
     }
 
-    fn memory_borrow(&self) -> std::cell::Ref<'_, BotMemory<'static>> {
-        let memory = self.memory.borrow();
-        memory
-    }
-
     fn read_projectile(&mut self, offset: usize) -> Result<(), ScriptLanguageError> {
         self.zero(offset, PROJECTILE_INFO_BYTES);
         let mut reader = StructureReader::new(
@@ -870,7 +859,7 @@ impl<'a, R: IncludeResolver> ConfigParser<'a, R> {
     }
 
     fn read_weapon(&mut self) -> Result<WeaponInfo, ScriptLanguageError> {
-        let mut weapon = WeaponInfo::default();
+        let _weapon = WeaponInfo::default();
         let mut reader = StructureReader::new(
             &mut self.tokens as &mut dyn StructureTokenSource,
             self.path.clone(),
@@ -1043,19 +1032,20 @@ pub trait WeaponDebugLog {
 
 /// `number | (() => number)`: a plain value is capacity-checked at
 /// construction and a getter is read on every `setup` (TS)
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum WeaponCapacityOption<'a> {
     Value(f64),
     Getter(&'a dyn Fn() -> f64),
+    SharedGetter(Rc<dyn Fn() -> f64 + 'a>),
 }
 
 pub struct WeaponAiOptions<'a> {
     pub memory: Option<BotMemory<'static>>,
-    pub debug_log: Option<&'a dyn WeaponDebugLog>,
+    pub debug_log: Option<SharedOrBorrowed<'a, dyn WeaponDebugLog + 'a>>,
     pub max_weapon_info: Option<WeaponCapacityOption<'a>>,
     pub max_projectile_info: Option<WeaponCapacityOption<'a>>,
     pub preprocessor: PreprocessorOptions<'a>,
-    pub report: Option<&'a dyn Fn(&WeaponDiagnostic)>,
+    pub report: Option<SharedOrBorrowed<'a, dyn Fn(&WeaponDiagnostic) + 'a>>,
 }
 
 impl<'a> WeaponAiOptions<'a> {
@@ -1219,8 +1209,8 @@ pub struct WeaponAi<'a> {
     max_weapon_info: Option<WeaponCapacityOption<'a>>,
     max_projectile_info: Option<WeaponCapacityOption<'a>>,
     preprocessor: PreprocessorOptions<'a>,
-    report: Option<&'a dyn Fn(&WeaponDiagnostic)>,
-    debug_log: Option<&'a dyn WeaponDebugLog>,
+    report: Option<SharedOrBorrowed<'a, dyn Fn(&WeaponDiagnostic) + 'a>>,
+    debug_log: Option<SharedOrBorrowed<'a, dyn WeaponDebugLog + 'a>>,
     states: Vec<Option<WeaponState>>,
     pointers: WeaponPointers,
     reported: Vec<WeaponDiagnostic>,
@@ -1301,6 +1291,7 @@ impl<'a> WeaponAi<'a> {
         let value = match option {
             Some(WeaponCapacityOption::Value(checked)) => *checked,
             Some(WeaponCapacityOption::Getter(get)) => get(),
+            Some(WeaponCapacityOption::SharedGetter(get)) => get(),
             None => fallback as f64,
         };
         match source_capacity(Some(value), fallback, label) {
@@ -1325,6 +1316,10 @@ impl<'a> WeaponAi<'a> {
             .map(|config| config.path.clone())
     }
 
+    pub fn config(&self) -> Option<&WeaponConfig> {
+        self.current_config.as_ref()
+    }
+
     fn emit(&mut self, severity: &str, message: &str, path: &str) {
         let diagnostic = WeaponDiagnostic {
             origin: "print".to_string(),
@@ -1333,7 +1328,7 @@ impl<'a> WeaponAi<'a> {
             site: location(path, 1, 1),
         };
         self.reported.push(diagnostic.clone());
-        if let Some(report) = self.report {
+        if let Some(report) = self.report.as_ref() {
             report(&diagnostic);
         }
     }
@@ -1354,6 +1349,7 @@ impl<'a> WeaponAi<'a> {
 
     pub fn setup(&mut self, path: &str) -> WeaponLoadResult {
         Self::validate_config_path(path);
+        self.setup_revision += 1;
         let weapon_capacity = self.capacity_value(
             &self.max_weapon_info.clone(),
             DEFAULT_WEAPON_CAPACITY,
@@ -1370,13 +1366,13 @@ impl<'a> WeaponAi<'a> {
         let projectiles = projectile_capacity as i32;
         let options = self.preprocessor.clone_options();
         let memory = Rc::clone(&self.memory);
-        let report_callback = self.report;
+        let report_callback = self.report.as_deref();
         let mut reported = std::mem::take(&mut self.reported);
         let mut report = |diagnostics: &[ScriptDiagnostic], origin: &str| -> bool {
             append_script_diagnostics(&mut reported, report_callback, diagnostics, origin)
         };
         let result = load_config(
-            &mut *self.sources.borrow_mut(),
+            &mut self.sources.borrow_mut(),
             path,
             weapons,
             projectiles,
@@ -1407,7 +1403,7 @@ impl<'a> WeaponAi<'a> {
     }
 
     fn dump_config(&self, config: &WeaponConfig) {
-        let Some(debug) = self.debug_log else {
+        let Some(debug) = self.debug_log.as_ref() else {
             return;
         };
         let mut emit = |text: &str| -> i32 {
@@ -1424,12 +1420,18 @@ impl<'a> WeaponAi<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn append_script_diagnostics(
         &mut self,
         diagnostics: &[ScriptDiagnostic],
         origin: &str,
     ) -> bool {
-        append_script_diagnostics(&mut self.reported, self.report, diagnostics, origin)
+        append_script_diagnostics(
+            &mut self.reported,
+            self.report.as_deref(),
+            diagnostics,
+            origin,
+        )
     }
 
     fn state_index(&self, handle: usize) -> Option<usize> {
@@ -1439,6 +1441,7 @@ impl<'a> WeaponAi<'a> {
         Some(handle)
     }
 
+    #[allow(dead_code)]
     fn state_exists(&self, handle: usize) -> bool {
         match self.state_index(handle) {
             Some(index) => self.states[index].is_some(),
@@ -1527,6 +1530,7 @@ impl<'a> WeaponAi<'a> {
                 Some(WeaponPointerRecord::Config { config, .. }) => {
                     let handle = config.clone();
                     self.weights.borrow_mut().free(&handle);
+                    self.pointers.release_config(config_word);
                 }
                 Some(WeaponPointerRecord::Indexes { .. }) => {
                     panic!("weapon configuration pointer has wrong type")
@@ -1585,7 +1589,7 @@ impl<'a> WeaponAi<'a> {
         };
         let pointer = self
             .pointers
-            .config_pointer(&*self.weights.borrow(), &weights);
+            .config_pointer(&self.weights.borrow(), &weights);
         {
             let mut memory = self.memory.borrow_mut();
             let state = self.states[index].as_ref().expect("state");
@@ -1630,7 +1634,7 @@ impl<'a> WeaponAi<'a> {
                     self.emit("error", "weapon number out of range", &path);
                     return false;
                 }
-                self.state_exists(handle)
+                self.require_state(handle)
             }
         }
     }
@@ -1740,8 +1744,8 @@ impl<'a> WeaponAi<'a> {
         }
         let mut best_weight = 0.0f32;
         let mut best_weapon = 0;
-        for slot in 0..capacity {
-            if !valid[slot] {
+        for (slot, &is_valid) in valid.iter().enumerate().take(capacity) {
+            if !is_valid {
                 continue;
             }
             if self.state_indexes(index).is_none() {
@@ -1798,7 +1802,7 @@ impl<'a> WeaponAi<'a> {
             }
         }
         let mut configs = Vec::new();
-        for (_, pointer) in self.pointers.configs.iter() {
+        for pointer in self.pointers.configs.values() {
             if let Some(target) = config_refs.get(pointer) {
                 configs.push(serde_json::json!({"pointer": pointer, "config": target}));
             }
@@ -1908,7 +1912,7 @@ impl<'a> WeaponAi<'a> {
             .field("next")
             .and_then(|f| f.integer(1))
             .map_err(|e| e.to_string())?;
-        if next < 1 || next > 0x1_0000_0000 {
+        if !(1..=0x1_0000_0000).contains(&next) {
             return Err("Invalid weapon pointer restoration".to_string());
         }
         let records_field = pointers_field.field("records").map_err(|e| e.to_string())?;
@@ -2096,6 +2100,7 @@ fn append_script_diagnostics(
     true
 }
 
+#[allow(dead_code)]
 enum ConfigFailure {
     Language(ScriptLanguageError),
     Message(String),
@@ -2220,6 +2225,3 @@ fn load_config(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

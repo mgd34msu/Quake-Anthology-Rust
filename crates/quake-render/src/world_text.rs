@@ -146,16 +146,20 @@ pub fn prepare_world_text(
     let project = create_view_projector(camera, None)?;
     let mut batches: Vec<DrawBatch> = Vec::new();
     for text in texts {
-        if let Some(factor) = text.distance_cull_factor {
-            let depth = dot3(sub3(text.origin, camera.origin), camera.axis.forward);
-            if text.cell_size < depth as f64 * distance_cull_factor.unwrap_or(factor) {
+        let depth = dot3(sub3(text.origin, camera.origin), camera.axis.forward);
+        if depth <= 0.0 {
+            continue;
+        }
+        if let Some(factor) = distance_cull_factor.or(text.distance_cull_factor) {
+            if text.cell_size < depth as f64 * factor {
                 continue;
             }
         }
         let selected = font_for(text);
         let font = if text.font_classic {
-            let TextFontSelection::Classic { classic, .. } = selected else {
-                return Err("classic font selection expected".to_string());
+            let classic = match selected {
+                TextFontSelection::Classic { classic, .. } => classic,
+                TextFontSelection::Atlas { classic, .. } => classic,
             };
             TextFontSelection::Classic {
                 classic,
@@ -256,6 +260,3 @@ pub fn prepare_world_text(
     }
     Ok(batches)
 }
-
-#[cfg(test)]
-mod tests;

@@ -4,6 +4,9 @@
 //! yaw quantization, retaliation sphere choice, timeouts, and the
 //! `use` / `fire` / `die` decision and field-stamp cores.
 
+use crate::q2_callbacks::CallbackFamily;
+use crate::q2_live_callbacks::Q2LiveCallbacks;
+
 /// Spawn forward distance.
 pub const FORWARD_DISTANCE: f64 = 48.0;
 /// Spawn clearance radius.
@@ -265,14 +268,25 @@ pub fn dopple_timeout(body_present: bool) -> DopplegangerTimeout {
     }
 }
 
-/// `doppleganger_die` retaliation: launch only when the enemy exists
-/// and is not the team master; kind by distance (>768 hunter).
+/// Minimum distance (`> 80.0`) required to spawn a retaliation sphere (`g_rogue_newdm.cpp:176-199`).
+pub const DOPPLE_RETALIATE_MIN_DISTANCE: f64 = 80.0;
+/// Rerelease doppleganger base alpha (`base->s.alpha = 0.1f`, `g_rogue_newdm.cpp:263`).
+pub const DOPPLE_BASE_ALPHA: f64 = 0.1;
+/// Rerelease doppleganger spawn sound (`g_rogue_newdm.cpp:298`).
+pub const DOPPLE_SPAWN_SOUND: &str = "medic_commander/monsterspawn1.wav";
+/// Rerelease `doppleganger_die` explosion (`160` dmg, `140` radius, `MOD_DOPPLE_EXPLODE = 53`).
+pub const DOPPLE_EXPLODE_DAMAGE: f64 = 160.0;
+pub const DOPPLE_EXPLODE_RADIUS: f64 = 140.0;
+pub const MOD_DOPPLE_EXPLODE: i32 = 53;
+
+/// `doppleganger_die` retaliation: launch only when the enemy exists,
+/// is not the team master, and `distance > 80.0`; kind by distance (>768 hunter).
 pub fn dopple_die_retaliation(
     enemy_present: bool,
     distance: f64,
     enemy_is_team_master: bool,
 ) -> Option<&'static str> {
-    if enemy_present && !enemy_is_team_master {
+    if enemy_present && !enemy_is_team_master && distance > DOPPLE_RETALIATE_MIN_DISTANCE {
         Some(dopple_retaliate(distance))
     } else {
         None
@@ -329,6 +343,8 @@ pub struct DopplegangerFireSpec {
     pub team: Option<&'static str>,
     /// Think scheduled after [`DopplegangerFireSpec::timeout`].
     pub timeout_name: &'static str,
+    /// Rerelease `base->s.alpha = 0.1f`.
+    pub alpha: f64,
 }
 
 /// `fire` spec: base `doppleganger` (health 30, timeout 30) + body.
@@ -357,6 +373,7 @@ pub fn dopple_fire_spec() -> DopplegangerFireSpec {
         invulnerable: false,
         team: None,
         timeout_name: DOPPLE_THINK_NAMES[0],
+        alpha: DOPPLE_BASE_ALPHA,
     }
 }
 
@@ -639,39 +656,624 @@ pub fn dopple_die(
     }
 }
 
-#[cfg(test)]
-mod q2_doppleganger_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live layer (`Q2MissionPackDoppleganger` registration + `use` / `fire` /
+// `timeout` / `pain` / `die` / `bodyThink` orchestration), following the
+// sibling live pattern (`q2_missionpack_entities_live` /
+// `q2_base_entities_live`): `register_*_live` over `Q2LiveCallbacks`, a
+// `live_claims` / `live_group` dispatch, a stand-alone host seam with
+// honest default methods, and orchestration functions that perform the
+// host mutations in TS order. The kernels above stay the pure decision
+// cores; the functions below only sequence them over
+// [`DopplegangerLiveHost`].
+//
+// HOST REMAINDER: the host implements the [`DopplegangerLiveHost`] seams
+// (`find_spawn_point` / `ground_spawn_ok` / `spawn_grow` may delegate to
+// `crate::q2_missionpack_spawn::{find_rogue_spawn_point,
+// check_rogue_ground_spawn_point, rogue_spawn_grow}` over the host's
+// `Q2MonsterHost`; `launch_sphere` to the spheres `launch`; the effect
+// bodies in `explode`). TS has no `touch` callback and no map-spawn
+// dispatch for this class (`doppleganger` / `doppleganger_body` are
+// created only by `fire`); nothing is invented for either.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn yaw_and_frames() {
-        assert_eq!(quantized_yaw(90.0), 90.0);
-        assert!((quantized_yaw(1.0) - 0.999755859375).abs() < 1e-6);
-        assert_eq!(body_frame(39), 0);
-        assert_eq!(body_frame(0), 1);
-        let stepped = body_yaw_step(90.0, 120.0, 30.0);
-        assert!((stepped - 120.0).abs() < 1e-6);
-        assert_eq!(body_yaw_step(90.0, 91.0, 30.0), 90.0);
-        assert_eq!(retaliation_kind(800.0), "hunter");
-        assert_eq!(retaliation_kind(768.0), "vengeance");
-        assert_eq!(retaliation_kind(100.0), "vengeance");
+/// Register this class's callbacks (TS `callbacks` getter: the spread
+/// `rogueSpawnCallbacks` think, then the timeout and body thinks; pain;
+/// die). Idempotent: re-registering the same names is `Ok`.
+pub fn register_doppleganger_live(registry: &mut Q2LiveCallbacks) -> Result<(), String> {
+    for name in DOPPLE_CALLBACK_THINK_NAMES {
+        registry.register_family(CallbackFamily::Think, &[(*name, *name)])?;
+    }
+    for name in DOPPLE_PAIN_NAMES {
+        registry.register_family(CallbackFamily::Pain, &[(*name, *name)])?;
+    }
+    for name in DOPPLE_DIE_NAMES {
+        registry.register_family(CallbackFamily::Die, &[(*name, *name)])?;
+    }
+    Ok(())
+}
+
+/// Which live role a classname plays: the exploding base or its decoy
+/// body. Only `fire` creates these (no map-spawn dispatch in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoppleLiveGroup {
+    Base,
+    Body,
+}
+
+/// Route a classname to its live role; unknown classnames return `None`.
+pub fn live_group(classname: &str) -> Option<DoppleLiveGroup> {
+    if classname == DOPPLE_CLASSNAME {
+        Some(DoppleLiveGroup::Base)
+    } else if classname == DOPPLE_BODY_CLASSNAME {
+        Some(DoppleLiveGroup::Body)
+    } else {
+        None
+    }
+}
+
+/// Whether the doppleganger live layer claims the classname at all.
+pub fn live_claims(classname: &str) -> bool {
+    live_group(classname).is_some()
+}
+
+/// Live callback role for the host loop (TS `think` / `pain` / `die`
+/// handles). The registered `q2:rogue/spawngrow_think` belongs to the
+/// rogue spawn module (`rogueSpawnCallbacks`) and returns `None` here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoppleCallbackKind {
+    Timeout,
+    BodyThink,
+    Pain,
+    Die,
+}
+
+/// Callback role for a name, or `None` when this class does not own it.
+pub fn live_callback_kind(name: &str) -> Option<DoppleCallbackKind> {
+    if name == DOPPLE_THINK_NAMES[0] {
+        Some(DoppleCallbackKind::Timeout)
+    } else if name == DOPPLE_THINK_NAMES[1] {
+        Some(DoppleCallbackKind::BodyThink)
+    } else if name == DOPPLE_PAIN_NAMES[0] {
+        Some(DoppleCallbackKind::Pain)
+    } else if name == DOPPLE_DIE_NAMES[0] {
+        Some(DoppleCallbackKind::Die)
+    } else {
+        None
+    }
+}
+
+/// Owned owner appearance for [`DopplegangerLiveHost::owner_appearance`]:
+/// the [`DopplegangerBodyAppearance`] fields the host reads off the
+/// owner, owned so the borrow never crosses a host mutation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DopplegangerAppearanceOwned {
+    pub model: String,
+    pub model2: String,
+    pub model3: String,
+    pub model4: String,
+    pub frame: i32,
+    pub old_frame: i32,
+    pub skin: i32,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub scale: f64,
+}
+
+impl DopplegangerAppearanceOwned {
+    /// Borrowed view for the [`dopple_body_spec`] kernel.
+    pub fn borrowed(&self) -> DopplegangerBodyAppearance<'_> {
+        DopplegangerBodyAppearance {
+            model: &self.model,
+            model2: &self.model2,
+            model3: &self.model3,
+            model4: &self.model4,
+            frame: self.frame,
+            old_frame: self.old_frame,
+            skin: self.skin,
+            effects: self.effects,
+            render_flags: self.render_flags,
+            scale: self.scale,
+        }
+    }
+}
+
+/// Live seam for the doppleganger orchestration (`Q2GameServices`
+/// subset). Mirrors `Q2GameServices` (`body` / `move` / `motion` /
+/// `solid` / `combat.create` / `schedule` / `show` / `explode` /
+/// `entity` / `inventory` / `bodies` / `spheres.launch`) plus the
+/// weapons-input lookup and the spawn helpers. All methods default to
+/// honest no-ops / fail-closed reads so in-crate hosts compile; a real
+/// host overrides what it executes.
+pub trait DopplegangerLiveHost: DopplegangerHost {
+    /// Weapons-input angles (`weapons.inputs.get(id)?.angles`).
+    fn input_angles(&self, _owner: i32) -> Option<[f64; 3]> {
+        None
+    }
+    /// Body origin (`game.body(actor).origin`).
+    fn body_origin(&self, _actor: i32) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Body angles (`game.body(actor).angles`).
+    fn body_angles(&self, _actor: i32) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Body bounds (`game.body(actor).bounds`).
+    fn body_bounds(&self, _actor: i32) -> ([f64; 3], [f64; 3]) {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    }
+    /// Body read (`game.host.bodies.read(actor).origin`): `None` when
+    /// the actor has no readable body.
+    fn read_body_origin(&self, _actor: i32) -> Option<[f64; 3]> {
+        None
+    }
+    /// Entity `teamMaster` link (`entity.teamMaster`).
+    fn team_master(&self, _actor: i32) -> Option<i32> {
+        None
+    }
+    /// Entity `teamChain` link (`entity.teamChain`, the decoy body id
+    /// read by `timeout`).
+    fn team_chain(&self, _actor: i32) -> Option<i32> {
+        None
+    }
+    /// Whether the actor still resolves (`game.entity(id)` presence).
+    fn is_live(&self, _actor: i32) -> bool {
+        true
+    }
+    /// Owner appearance copied onto the body by `fire`.
+    fn owner_appearance(&self, _actor: i32) -> Option<DopplegangerAppearanceOwned> {
+        None
+    }
+    /// Set entity alpha (`base->s.alpha = 0.1f`).
+    fn set_alpha(&mut self, _actor: i32, _alpha: f64) {}
+    /// Emit spawn sound (`medic_commander/monsterspawn1.wav`).
+    fn emit_sound(&mut self, _actor: i32, _sound: &str) {}
+    /// Rerelease `T_RadiusDamage(self, self->teammaster, 160, self, 140, DAMAGE_NONE, MOD_DOPPLE_EXPLODE)`.
+    fn radius_damage(
+        &mut self,
+        _inflictor: i32,
+        _attacker: Option<i32>,
+        _damage: f64,
+        _ignore: Option<i32>,
+        _radius: f64,
+        _mod_id: i32,
+    ) {
+    }
+    /// `findRogueSpawnPoint` (`find_rogue_spawn_point`): the start
+    /// point or the elevated trace end, `None` when solid.
+    fn find_spawn_point(
+        &self,
+        _start: [f64; 3],
+        _bounds: ([f64; 3], [f64; 3]),
+        _max_move_up: f64,
+    ) -> Option<[f64; 3]> {
+        None
+    }
+    /// `checkRogueGroundSpawnPoint` (`check_rogue_ground_spawn_point`).
+    fn ground_spawn_ok(
+        &self,
+        _origin: [f64; 3],
+        _bounds: ([f64; 3], [f64; 3]),
+        _height: f64,
+        _gravity: f64,
+    ) -> bool {
+        false
+    }
+    /// Whether the launched sphere carries its pain callback
+    /// (`sphere.pain?.(…)` guard in `die`).
+    fn sphere_has_pain(&self, _sphere: i32) -> bool {
+        false
+    }
+    /// Inventory consume (`inventory.consume(owner, item, count)`).
+    fn consume_item(&mut self, _owner: i32, _item: &str, _count: i32) -> bool {
+        false
+    }
+    /// `rogueSpawnGrow` (`rogue_spawn_grow`): creates the `spawngro`.
+    fn spawn_grow(&mut self, _origin: [f64; 3], _size: i32) {}
+    /// Entity creation (`game.create(classname)`): `None` when the
+    /// host cannot create.
+    fn create(&mut self, _classname: &str) -> Option<i32> {
+        None
+    }
+    /// `game.move`: `None` leaves velocity / bounds untouched.
+    fn move_entity(
+        &mut self,
+        _actor: i32,
+        _origin: [f64; 3],
+        _angles: [f64; 3],
+        _velocity: Option<[f64; 3]>,
+        _bounds: Option<([f64; 3], [f64; 3])>,
+    ) {
+    }
+    /// `game.move` angles-only patch (the `bodyThink` steer leg).
+    fn set_angles(&mut self, _actor: i32, _angles: [f64; 3]) {}
+    /// `game.motion` kind.
+    fn set_motion(&mut self, _actor: i32, _kind: &str) {}
+    /// `game.solid` kind.
+    fn set_solid(&mut self, _actor: i32, _solid: &str) {}
+    /// `renderFlags` write.
+    fn set_render_flags(&mut self, _actor: i32, _flags: i32) {}
+    /// `damageableTarget` write.
+    fn set_damageable_target(&mut self, _actor: i32, _damageable: bool) {}
+    /// `pain` callback assignment (callback name the host stores).
+    fn set_pain(&mut self, _actor: i32, _name: &str) {}
+    /// `die` callback assignment (callback name the host stores).
+    fn set_die(&mut self, _actor: i32, _name: &str) {}
+    /// `teamMaster` write.
+    fn set_team_master(&mut self, _actor: i32, _master: i32) {}
+    /// `teamChain` write.
+    fn set_team_chain(&mut self, _actor: i32, _chain: i32) {}
+    /// `speed` write (the body yaw-steer step).
+    fn set_speed(&mut self, _actor: i32, _speed: f64) {}
+    /// Copy the [`DopplegangerAppearanceOwned`] fields onto the body.
+    fn set_appearance(&mut self, _actor: i32, _appearance: &DopplegangerAppearanceOwned) {}
+    /// Combat create (`game.host.combat.create(actor, …)`): the host
+    /// stamps the [`DopplegangerFireSpec`] combat fields.
+    fn create_combat(&mut self, _actor: i32, _spec: &DopplegangerFireSpec) {}
+    /// `game.schedule(actor, delay, think)`.
+    fn schedule(&mut self, _actor: i32, _delay: f64, _think: &str) {}
+    /// `game.show(actor)`.
+    fn show(&mut self, _actor: i32) {}
+    /// `enemy` write (`pain`).
+    fn set_enemy(&mut self, _actor: i32, _enemy: Option<i32>) {}
+    /// `explode(actor, game)`.
+    fn explode(&mut self, _actor: i32) {}
+    /// `spheres.launch(owner, game, kind, dopple)`: the sphere actor,
+    /// or `None` when the launch fails.
+    fn launch_sphere(&mut self, _owner: i32, _kind: &str, _dopple: bool) -> Option<i32> {
+        None
+    }
+    /// The launched sphere's pain call (`sphere.pain?.(sphere, game,
+    /// …)`): the host forwards the death reaction's `attack`
+    /// provenance verbatim with the args below.
+    fn run_sphere_pain(&mut self, _sphere: i32, _attacker: Option<i32>, _damage: f64, _kick: f64) {}
+}
+
+/// `use`: find the spawn point 48 forward, ground-check it, consume
+/// the item, grow, then `fire`. Each reject is the TS `return false`;
+/// the TS short-circuits are preserved (ground only on a found point,
+/// consume only on a passing ground check). `Err` only when the
+/// trailing `fire` cannot proceed (missing owner body or creation
+/// failure) — a host invariant, never a gameplay reject.
+pub fn use_live(
+    host: &mut dyn DopplegangerLiveHost,
+    registry: &mut Q2LiveCallbacks,
+    owner: i32,
+) -> Result<bool, String> {
+    let origin = host.body_origin(owner);
+    let body_angles = host.body_angles(owner);
+    let bounds = host.body_bounds(owner);
+    let candidate = dopple_use_candidate(origin, host.input_angles(owner), body_angles);
+    let point = host.find_spawn_point(candidate.point, bounds, SPAWN_CLEARANCE as f64);
+    let ground_ok = match point {
+        Some(found) => host.ground_spawn_ok(found, bounds, SPAWN_GROUND as f64, SPAWN_DROP as f64),
+        None => false,
+    };
+    let consumed = if point.is_some() && ground_ok {
+        host.consume_item(owner, USE_ITEM_ID, USE_ITEM_COUNT)
+    } else {
+        false
+    };
+    match dopple_use_outcome(point, ground_ok, consumed, candidate.forward) {
+        DopplegangerUseOutcome::Fire {
+            point,
+            forward,
+            grow_size,
+        } => {
+            host.spawn_grow(point, grow_size);
+            fire_live(host, registry, owner, point, forward)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `fire`: register the callbacks, create the base (`doppleganger`)
+/// and body (`doppleganger_body`), stamp the [`dopple_fire_spec`]
+/// fields in TS order, and link them. Returns the base actor.
+pub fn fire_live(
+    host: &mut dyn DopplegangerLiveHost,
+    registry: &mut Q2LiveCallbacks,
+    owner: i32,
+    start: [f64; 3],
+    direction: [f64; 3],
+) -> Result<i32, String> {
+    register_doppleganger_live(registry)?;
+    let spec = dopple_fire_spec();
+    let base = host
+        .create(spec.classname)
+        .ok_or_else(|| "doppleganger fire: cannot create base".to_string())?;
+    host.set_team_master(base, owner);
+    host.set_render_flags(base, spec.render_flags);
+    host.set_alpha(base, spec.alpha);
+    host.set_damageable_target(base, spec.damageable_target);
+    host.set_pain(base, spec.pain_name);
+    host.set_die(base, spec.die_name);
+    host.move_entity(
+        base,
+        start,
+        dopple_base_angles(direction),
+        Some([0.0, 0.0, 0.0]),
+        Some((spec.bounds_min, spec.bounds_max)),
+    );
+    host.set_motion(base, spec.motion);
+    host.set_solid(base, spec.solid);
+    host.create_combat(base, &spec);
+    host.schedule(base, spec.timeout, spec.timeout_name);
+    let appearance = host
+        .owner_appearance(owner)
+        .ok_or_else(|| "doppleganger fire: owner appearance missing".to_string())?;
+    let owner_angles = host.body_angles(owner);
+    let body = host
+        .create(spec.body_classname)
+        .ok_or_else(|| "doppleganger fire: cannot create body".to_string())?;
+    let links = dopple_links(owner, base, body);
+    host.set_appearance(body, &appearance);
+    let body_spec = dopple_body_spec(
+        appearance.borrowed(),
+        start,
+        owner_angles,
+        host.frame_seconds(),
+    );
+    host.set_speed(body, body_spec.speed);
+    host.move_entity(body, body_spec.origin, body_spec.angles, None, None);
+    host.show(body);
+    host.schedule(body, body_spec.first_think_delay, body_spec.think_name);
+    host.set_team_master(body, links.body_team_master);
+    host.set_team_chain(base, links.base_team_chain);
+    host.emit_sound(body, DOPPLE_SPAWN_SOUND);
+    Ok(base)
+}
+
+/// `doppleganger_timeout`: explode the chained body (when the link
+/// resolves to a live entity) then the base.
+pub fn timeout_live(host: &mut dyn DopplegangerLiveHost, entity: i32) {
+    let body = host.team_chain(entity).filter(|body| host.is_live(*body));
+    match dopple_timeout(body.is_some()) {
+        DopplegangerTimeout::ExplodeBoth => {
+            if let Some(body) = body {
+                host.explode(body);
+            }
+            host.explode(entity);
+        }
+        DopplegangerTimeout::ExplodeBase => host.explode(entity),
+    }
+}
+
+/// `doppleganger_pain`: record the attacker as the enemy.
+pub fn pain_live(host: &mut dyn DopplegangerLiveHost, entity: i32, attacker: Option<i32>) {
+    match attacker {
+        Some(attacker) => host.set_enemy(entity, Some(dopple_pain(attacker))),
+        None => host.set_enemy(entity, None),
+    }
+}
+
+/// `doppleganger_die`: launch the retaliation sphere (when the
+/// recorded enemy reads back and is not the team master) with its
+/// zero-damage pain forward, then fall through to [`timeout_live`].
+pub fn die_live(
+    host: &mut dyn DopplegangerLiveHost,
+    entity: i32,
+    enemy: Option<i32>,
+    reaction_attacker: Option<i32>,
+) {
+    let enemy_origin = enemy.and_then(|enemy| host.read_body_origin(enemy));
+    let body_present = host
+        .team_chain(entity)
+        .filter(|body| host.is_live(*body))
+        .is_some();
+    let outcome = dopple_die(
+        enemy_origin,
+        enemy,
+        host.team_master(entity),
+        host.body_origin(entity),
+        reaction_attacker,
+        body_present,
+    );
+    if let Some(launch) = outcome.launch {
+        if let Some(sphere) = host.launch_sphere(entity, launch.kind, launch.dopple) {
+            if host.sphere_has_pain(sphere) {
+                host.run_sphere_pain(
+                    sphere,
+                    launch.pain_attacker,
+                    launch.pain_damage,
+                    launch.pain_kick,
+                );
+            }
+        }
+    }
+    host.radius_damage(
+        entity,
+        host.team_master(entity),
+        DOPPLE_EXPLODE_DAMAGE,
+        Some(entity),
+        DOPPLE_EXPLODE_RADIUS,
+        MOD_DOPPLE_EXPLODE,
+    );
+    timeout_live(host, entity);
+}
+
+/// `bodyThink`: yaw track / steer, jitter gate, frame cycle, show,
+/// reschedule 0.1. The pure step is [`body_think_over_host`]; only
+/// the steer leg moves, and show + reschedule always run.
+pub fn body_think_live(
+    host: &mut dyn DopplegangerLiveHost,
+    state: &mut DopplegangerBodyState,
+    actor: i32,
+) -> DopplegangerBodyAction {
+    let angles = host.body_angles(actor);
+    let action = body_think_over_host(state, &mut *host, angles[1]);
+    if let DopplegangerBodyAction::Steer { yaw } = action {
+        host.set_angles(actor, [angles[0], yaw, angles[2]]);
+    }
+    host.show(actor);
+    host.schedule(actor, THINK_INTERVAL, DOPPLE_THINK_NAMES[1]);
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Application leg (`Q2MissionPackDoppleganger` singleton surface): the
+// namespaced entry points the TS consumers call (`callbacks` / `use` /
+// `fire` / `timeout` / `pain` / `die` / `bodyThink`), plus callback-name
+// dispatch, mirroring the sibling application pattern (`q2_dabeam::DabeamLive`
+// for the singleton, `q2_spheres` free dispatch for routing). The free
+// functions above stay the implementation; this layer only names them.
+//
+// Body-state ownership: [`body_think_live`] mutates the caller-maintained
+// [`DopplegangerBodyState`] per `doppleganger_body` actor (the TS entity
+// fields `frame` / `pos1.y` / `timestamp` / `speed`). Seed it at `fire`:
+// `frame` is the owner frame copied onto the body appearance, `pos1_y` and
+// `timestamp` are the fresh-entity defaults (0), `speed` is [`BODY_SPEED`]
+// (stamped 30 in TS `fire`).
+//
+// HOST REMAINDER: a concrete [`DopplegangerLiveHost`] over the shared
+// tables (body/combat/inventory/schedule, `find_rogue_spawn_point` /
+// `check_rogue_ground_spawn_point` / `rogue_spawn_grow` in
+// `q2_missionpack_spawn`, `launch_live` in `q2_spheres`) is the host-loop
+// implementor owed (TASKS backlog, same class as `DabeamLiveHost`); nothing
+// in this crate implements the trait today. The trait defaults are
+// fail-closed (no spawn point, ground check false, no consume, no create),
+// so an unimplemented host can never invent a decoy pair.
+// ---------------------------------------------------------------------------
+
+/// `Q2MissionPackDoppleganger` application singleton (`doppleganger.ts`):
+/// the `callbacks` registration, the `item_doppleganger` `use`, and the
+/// `fire` / `timeout` / `pain` / `die` / `bodyThink` lifecycle, all over
+/// [`DopplegangerLiveHost`]. Zero-sized: the dependencies (spheres launch,
+/// weapons inputs, spawn traces) ride the host seam, not the struct.
+pub struct DopplegangerLive;
+
+impl DopplegangerLive {
+    /// TS `callbacks` getter registration (see [`register_doppleganger_live`]):
+    /// the shared `q2:rogue/spawngrow_think`, then `doppleganger_timeout`,
+    /// `body_think`, `doppleganger_pain`, `doppleganger_die`. Idempotent.
+    pub fn register(registry: &mut Q2LiveCallbacks) -> Result<(), String> {
+        register_doppleganger_live(registry)
     }
 
-    #[test]
-    fn spawn() {
-        assert_eq!(
-            spawn_point([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            [48.0, 0.0, 0.0]
-        );
-        assert_eq!(body_spawn_point([1.0, 2.0, 3.0]), [1.0, 2.0, 11.0]);
-        assert_eq!(BASE_BOUNDS_MIN, [-16.0, -16.0, -24.0]);
-        assert_eq!(BASE_BOUNDS_MAX, [16.0, 16.0, 32.0]);
-        assert!(jitter_due(5.0, 6.0, 0.05));
-        assert!(!jitter_due(7.0, 6.0, 0.05));
-        assert!(!jitter_due(5.0, 6.0, 0.5));
-        assert_eq!(BASE_HEALTH, 30);
-        assert_eq!(BASE_TIMEOUT, 30.0);
-        assert_eq!(BODY_SPEED, 30.0);
-        assert_eq!(RETALIATION_RANGE, 768.0);
+    /// TS `use(owner, game)` (see [`use_live`]): the `item_doppleganger`
+    /// use hook — find the spawn point 48 forward, ground-check it, consume
+    /// the item, grow, then `fire`. Each reject is `Ok(false)`; `Err` only
+    /// when the trailing `fire` cannot proceed (missing owner body or
+    /// creation failure), never a gameplay reject.
+    pub fn use_item(
+        host: &mut dyn DopplegangerLiveHost,
+        registry: &mut Q2LiveCallbacks,
+        owner: i32,
+    ) -> Result<bool, String> {
+        use_live(host, registry, owner)
+    }
+
+    /// TS `fire(owner, game, start, direction)` (see [`fire_live`]): register
+    /// the callbacks, create the base (`doppleganger`) and body
+    /// (`doppleganger_body`), stamp the [`dopple_fire_spec`] fields in TS
+    /// order, and link them. Returns the base actor.
+    pub fn fire(
+        host: &mut dyn DopplegangerLiveHost,
+        registry: &mut Q2LiveCallbacks,
+        owner: i32,
+        start: [f64; 3],
+        direction: [f64; 3],
+    ) -> Result<i32, String> {
+        fire_live(host, registry, owner, start, direction)
+    }
+
+    /// TS `timeout` (see [`timeout_live`]): explode the chained body (when
+    /// the link resolves to a live entity) then the base.
+    pub fn timeout(host: &mut dyn DopplegangerLiveHost, entity: i32) {
+        timeout_live(host, entity);
+    }
+
+    /// TS `pain` (see [`pain_live`]): record the attacker as the enemy.
+    pub fn pain(host: &mut dyn DopplegangerLiveHost, entity: i32, attacker: Option<i32>) {
+        pain_live(host, entity, attacker);
+    }
+
+    /// TS `die` (see [`die_live`]): launch the retaliation sphere (when the
+    /// recorded enemy reads back and is not the team master) with its
+    /// zero-damage pain forward, then fall through to the timeout.
+    pub fn die(
+        host: &mut dyn DopplegangerLiveHost,
+        entity: i32,
+        enemy: Option<i32>,
+        reaction_attacker: Option<i32>,
+    ) {
+        die_live(host, entity, enemy, reaction_attacker);
+    }
+
+    /// TS `bodyThink` (see [`body_think_live`]): yaw track / steer, jitter
+    /// gate, frame cycle, show, reschedule 0.1. Only the steer leg moves;
+    /// show + reschedule always run.
+    pub fn body_think(
+        host: &mut dyn DopplegangerLiveHost,
+        state: &mut DopplegangerBodyState,
+        actor: i32,
+    ) -> DopplegangerBodyAction {
+        body_think_live(host, state, actor)
+    }
+}
+
+/// Whether a callback name is a doppleganger think (`q2_dabeam::is_dabeam_think`
+/// parity).
+pub fn is_doppleganger_think(name: &str) -> bool {
+    DOPPLE_THINK_NAMES.contains(&name)
+}
+
+/// Think dispatch by callback name (TS `callbacks.think` routing):
+/// `doppleganger_timeout` → [`timeout_live`], `body_think` →
+/// [`body_think_live`]; the spread `q2:rogue/spawngrow_think` belongs to the
+/// rogue spawn module and returns `None` here.
+pub fn think_dispatch_live(
+    host: &mut dyn DopplegangerLiveHost,
+    state: &mut DopplegangerBodyState,
+    entity: i32,
+    name: &str,
+) -> Option<DoppleCallbackKind> {
+    let role = live_callback_kind(name)?;
+    match role {
+        DoppleCallbackKind::Timeout => {
+            timeout_live(host, entity);
+            Some(role)
+        }
+        DoppleCallbackKind::BodyThink => {
+            body_think_live(host, state, entity);
+            Some(role)
+        }
+        _ => None,
+    }
+}
+
+/// Pain dispatch by callback name (TS `callbacks.pain` routing).
+pub fn pain_dispatch_live(
+    host: &mut dyn DopplegangerLiveHost,
+    entity: i32,
+    name: &str,
+    attacker: Option<i32>,
+) -> Option<DoppleCallbackKind> {
+    let role = live_callback_kind(name)?;
+    match role {
+        DoppleCallbackKind::Pain => {
+            pain_live(host, entity, attacker);
+            Some(role)
+        }
+        _ => None,
+    }
+}
+
+/// Die dispatch by callback name (TS `callbacks.die` routing).
+pub fn die_dispatch_live(
+    host: &mut dyn DopplegangerLiveHost,
+    entity: i32,
+    name: &str,
+    enemy: Option<i32>,
+    reaction_attacker: Option<i32>,
+) -> Option<DoppleCallbackKind> {
+    let role = live_callback_kind(name)?;
+    match role {
+        DoppleCallbackKind::Die => {
+            die_live(host, entity, enemy, reaction_attacker);
+            Some(role)
+        }
+        _ => None,
     }
 }

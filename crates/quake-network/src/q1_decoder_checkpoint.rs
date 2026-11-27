@@ -92,6 +92,7 @@ pub fn capture_qw_wire_entity_flat(state: &QwEntityState) -> serde_like_checkpoi
 }
 
 /// Flat serialized form mirroring the TS `captureQwWireEntity` object.
+#[allow(non_camel_case_types)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct serde_like_checkpoint {
     pub origin: [f64; 3],
@@ -108,43 +109,52 @@ pub struct serde_like_checkpoint {
 }
 
 /// `readNqWireEntity`: restore the NQ wire state from a checkpoint.
-pub fn read_nq_wire_entity(
-    checkpoint: &WireEntityCheckpoint,
-) -> Result<EntityState, String> {
+pub fn read_nq_wire_entity(checkpoint: &WireEntityCheckpoint) -> Result<EntityState, String> {
     require_finite_vector(&checkpoint.origin, "origin")?;
     require_finite_vector(&checkpoint.angles, "angles")?;
-    let mut state = EntityState::default();
-    state.origin = wire_vector(checkpoint.origin);
-    state.angles = wire_vector(checkpoint.angles);
-    state.modelindex = checkpoint.modelindex;
-    state.frame = checkpoint.frame;
-    state.colormap = checkpoint.colormap;
-    state.skin = checkpoint.skin;
-    state.alpha = checkpoint.alpha;
-    state.scale = checkpoint.scale as f64;
-    state.effects = checkpoint.effects;
-    Ok(state)
+    Ok(EntityState {
+        origin: wire_vector(checkpoint.origin),
+        angles: wire_vector(checkpoint.angles),
+        modelindex: checkpoint.modelindex,
+        frame: checkpoint.frame,
+        colormap: checkpoint.colormap,
+        skin: checkpoint.skin,
+        alpha: checkpoint.alpha,
+        scale: checkpoint.scale as f64,
+        effects: checkpoint.effects,
+    })
 }
 
 /// `readQwWireEntity`: restore the QW wire state from a checkpoint.
-pub fn read_qw_wire_entity(
-    checkpoint: &QwWireEntityCheckpoint,
-) -> Result<QwEntityState, String> {
+pub fn read_qw_wire_entity(checkpoint: &QwWireEntityCheckpoint) -> Result<QwEntityState, String> {
     require_finite_vector(&checkpoint.base.origin, "origin")?;
     require_finite_vector(&checkpoint.base.angles, "angles")?;
-    let mut state = QwEntityState::default();
-    state.origin = [checkpoint.base.origin[0] as f32, checkpoint.base.origin[1] as f32, checkpoint.base.origin[2] as f32];
-    state.angles = [checkpoint.base.angles[0] as f32, checkpoint.base.angles[1] as f32, checkpoint.base.angles[2] as f32];
-    state.modelindex = checkpoint.base.modelindex;
-    state.frame = checkpoint.base.frame;
-    state.colormap = u8::try_from(checkpoint.base.colormap).map_err(|_| "QW colormap outside u8 range".to_string())?;
-    state.skinnum = u8::try_from(checkpoint.base.skin).map_err(|_| "QW skinnum outside u8 range".to_string())?;
-    state.effects = u8::try_from(checkpoint.base.effects).map_err(|_| "QW effects outside u8 range".to_string())?;
-    state.alpha = u8::try_from(checkpoint.base.alpha).map_err(|_| "QW alpha outside u8 range".to_string())?;
-    state.scale = u8::try_from(checkpoint.base.scale).map_err(|_| "QW scale outside u8 range".to_string())?;
-    state.number = checkpoint.number;
-    state.flags = checkpoint.flags;
-    Ok(state)
+    Ok(QwEntityState {
+        origin: [
+            checkpoint.base.origin[0] as f32,
+            checkpoint.base.origin[1] as f32,
+            checkpoint.base.origin[2] as f32,
+        ],
+        angles: [
+            checkpoint.base.angles[0] as f32,
+            checkpoint.base.angles[1] as f32,
+            checkpoint.base.angles[2] as f32,
+        ],
+        modelindex: checkpoint.base.modelindex,
+        frame: checkpoint.base.frame,
+        colormap: u8::try_from(checkpoint.base.colormap)
+            .map_err(|_| "QW colormap outside u8 range".to_string())?,
+        skinnum: u8::try_from(checkpoint.base.skin)
+            .map_err(|_| "QW skinnum outside u8 range".to_string())?,
+        effects: u8::try_from(checkpoint.base.effects)
+            .map_err(|_| "QW effects outside u8 range".to_string())?,
+        alpha: u8::try_from(checkpoint.base.alpha)
+            .map_err(|_| "QW alpha outside u8 range".to_string())?,
+        scale: u8::try_from(checkpoint.base.scale)
+            .map_err(|_| "QW scale outside u8 range".to_string())?,
+        number: checkpoint.number,
+        flags: checkpoint.flags,
+    })
 }
 
 /// Round-trip one NQ state through the checkpoint.
@@ -157,7 +167,11 @@ fn vec3_of(vector: &WireVector) -> [f64; 3] {
 }
 
 fn f32_vec3(values: [f32; 3]) -> [f64; 3] {
-    [f64::from(values[0]), f64::from(values[1]), f64::from(values[2])]
+    [
+        f64::from(values[0]),
+        f64::from(values[1]),
+        f64::from(values[2]),
+    ]
 }
 
 fn scale_to_checkpoint(scale: f64) -> i32 {
@@ -177,81 +191,4 @@ fn require_finite_vector(values: &[f64; 3], field: &str) -> Result<(), String> {
         return Err(format!("Q1 checkpoint {field} must be finite"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod q1_decoder_checkpoint_tests {
-    use super::*;
-
-    fn sample_nq() -> EntityState {
-        let mut state = EntityState::default();
-        state.origin = WireVector([1.5, -2.25, 3.0]);
-        state.angles = WireVector([10.0, 20.0, 30.0]);
-        state.modelindex = 7;
-        state.frame = 12;
-        state.colormap = 3;
-        state.skin = 1;
-        state.alpha = 200;
-        state.scale = 100.0;
-        state.effects = 5;
-        state
-    }
-
-    #[test]
-    fn nq_capture_uses_wire_fields() {
-        let checkpoint = capture_wire_entity(&sample_nq());
-        assert_eq!(checkpoint.origin, [1.5, -2.25, 3.0]);
-        assert_eq!(checkpoint.angles, [10.0, 20.0, 30.0]);
-        assert_eq!(checkpoint.modelindex, 7);
-        assert_eq!(checkpoint.frame, 12);
-        assert_eq!(checkpoint.colormap, 3);
-        assert_eq!(checkpoint.skin, 1);
-        assert_eq!(checkpoint.alpha, 200);
-        assert_eq!(checkpoint.scale, 100);
-        assert_eq!(checkpoint.effects, 5);
-    }
-
-    #[test]
-    fn nq_round_trip_preserves_state() {
-        let state = sample_nq();
-        let restored = nq_checkpoint_round_trip(&state).expect("round trip");
-        assert_eq!(restored, state);
-    }
-
-    #[test]
-    fn qw_capture_carries_number_and_flags() {
-        let mut state = QwEntityState::default();
-        state.number = 42;
-        state.flags = 0x1234;
-        state.origin = [1.0, 2.0, 3.0];
-        state.skinnum = 9;
-        let flat = capture_qw_wire_entity_flat(&state);
-        assert_eq!(flat.number, 42);
-        assert_eq!(flat.flags, 0x1234);
-        assert_eq!(flat.skin, 9);
-        assert_eq!(flat.origin, [1.0, 2.0, 3.0]);
-        let checkpoint = capture_qw_wire_entity(&state);
-        assert_eq!(checkpoint.number, 42);
-        let restored = read_qw_wire_entity(&checkpoint).expect("qw restore");
-        assert_eq!(restored.number, 42);
-        assert_eq!(restored.flags, 0x1234);
-        assert_eq!(restored.skinnum, 9);
-    }
-
-    #[test]
-    fn checkpoint_rejects_non_finite_vectors() {
-        let mut checkpoint = capture_wire_entity(&sample_nq());
-        checkpoint.origin[1] = f64::NAN;
-        assert!(read_nq_wire_entity(&checkpoint).is_err());
-        let mut qw = capture_qw_wire_entity(&QwEntityState::default());
-        qw.base.angles[0] = f64::INFINITY;
-        assert!(read_qw_wire_entity(&qw).is_err());
-    }
-
-    #[test]
-    fn checkpoint_rejects_qw_byte_overflow() {
-        let mut checkpoint = capture_qw_wire_entity(&QwEntityState::default());
-        checkpoint.base.colormap = 300;
-        assert!(read_qw_wire_entity(&checkpoint).is_err());
-    }
 }

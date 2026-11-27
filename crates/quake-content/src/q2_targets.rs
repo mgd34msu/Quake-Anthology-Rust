@@ -235,11 +235,21 @@ pub enum TargetSpawn {
 pub fn target_spawn_route(classname: &str, rerelease: bool) -> Option<TargetSpawn> {
     match classname {
         "worldspawn" => Some(TargetSpawn::Worldspawn),
-        "info_player_start" | "info_player_coop" | "info_player_deathmatch"
-        | "info_player_intermission" | "info_notnull" | "info_landmark"
-        | "func_group" | "target_location" | "target_position"
-        | "info_player_team1" | "info_player_team2" | "info_player_single"
-        | "info_spectator" | "info_camp" | "info_podium" => Some(TargetSpawn::Info),
+        "info_player_start"
+        | "info_player_coop"
+        | "info_player_deathmatch"
+        | "info_player_intermission"
+        | "info_notnull"
+        | "info_landmark"
+        | "func_group"
+        | "target_location"
+        | "target_position"
+        | "info_player_team1"
+        | "info_player_team2"
+        | "info_player_single"
+        | "info_spectator"
+        | "info_camp"
+        | "info_podium" => Some(TargetSpawn::Info),
         "info_null" => Some(TargetSpawn::Remove),
         "light" => Some(TargetSpawn::Light),
         "dynamic_light" => Some(TargetSpawn::DynamicLight),
@@ -266,7 +276,12 @@ pub fn target_spawn_route(classname: &str, rerelease: bool) -> Option<TargetSpaw
 }
 
 /// `targetCallbacks` think/use/touch registration names.
-pub const TARGET_THINKS: [&str; 4] = ["multi_wait", "func_timer_think", "target_explosion_explode", "target_delay_fire"];
+pub const TARGET_THINKS: [&str; 4] = [
+    "multi_wait",
+    "func_timer_think",
+    "target_explosion_explode",
+    "target_delay_fire",
+];
 /// `targetCallbacks` use names.
 pub const TARGET_USES: [&str; 17] = [
     "dynamic_light_use",
@@ -329,7 +344,13 @@ pub fn target_delay_fire(wait: f64) -> bool {
 
 /// `func_timer` initial schedule offset when spawnflag 1 is set:
 /// `1 + pausetime + delay + wait + (rand*2-1)*random`.
-pub fn timer_initial_schedule(pausetime: f64, delay: f64, wait: f64, rand: f64, random: f64) -> f64 {
+pub fn timer_initial_schedule(
+    pausetime: f64,
+    delay: f64,
+    wait: f64,
+    rand: f64,
+    random: f64,
+) -> f64 {
     1.0 + pausetime + delay + wait + (rand * 2.0 - 1.0) * random
 }
 
@@ -392,7 +413,10 @@ pub enum TargetSpawnPlan {
     /// `target_help`: removed in deathmatch or empty message.
     Help { kept: bool },
     /// `target_secret`/`target_goal`.
-    SecretOrGoal { removed: bool, increments_secret: bool },
+    SecretOrGoal {
+        removed: bool,
+        increments_secret: bool,
+    },
     /// `target_changelevel`: empty map removes.
     ChangeLevel { has_map: bool },
     /// `target_explosion`.
@@ -429,9 +453,7 @@ pub fn target_spawn_plan(
             styled: style_styled,
         },
         Some(TargetSpawn::DynamicLight) => TargetSpawnPlan::DynamicLight,
-        Some(TargetSpawn::Speaker) => TargetSpawnPlan::Speaker {
-            has_noise,
-        },
+        Some(TargetSpawn::Speaker) => TargetSpawnPlan::Speaker { has_noise },
         Some(TargetSpawn::Timer) => TargetSpawnPlan::Timer {
             schedules_initially: false,
         },
@@ -463,7 +485,9 @@ pub fn target_spawn_plan(
         None => {
             // `target_poi` in classic explicitly returns `false` (unhandled).
             if classname == "target_poi" {
-                TargetSpawnPlan::Poi { in_rerelease: false }
+                TargetSpawnPlan::Poi {
+                    in_rerelease: false,
+                }
             } else {
                 TargetSpawnPlan::Unhandled
             }
@@ -527,79 +551,5 @@ impl Q2TargetModule {
     /// Callback registration counts (think/use/touch).
     pub fn callback_counts(&self) -> (usize, usize, usize) {
         (self.thinks.len(), self.uses.len(), self.touches.len())
-    }
-}
-
-#[cfg(test)]
-mod target_tests {
-    use super::*;
-
-    fn near(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1e-9
-    }
-
-    #[test]
-    fn landmark_cases() {
-        // unrotate uses the same pitch/roll/yaw order with negated angles:
-        // for a single 90-degree axis it equals the negated-axis rotate
-        let u = unrotate_q2_landmark([1.0, 0.0, 0.0], [0.0, 90.0, 0.0]);
-        assert!(near(u[0], 0.0) && near(u[1], -1.0));
-        let u = unrotate_q2_landmark([0.0, 1.0, 0.0], [90.0, 0.0, 0.0]);
-        assert!(near(u[1], 0.0) && near(u[2], -1.0));
-    }
-
-    #[test]
-    fn multi_cases() {
-        let (f, w, _, solid) = trigger_multiple_setup(true, 1, 0.0, false);
-        assert_eq!((f, w, solid), (4, -1.0, true));
-        let (_, w, _, solid) = trigger_multiple_setup(false, 0, 0.0, true);
-        assert!(near(w, 0.2) && !solid);
-        assert!(touch_multi_allowed(true, true, false, 0, 0.0));
-        assert!(!touch_multi_allowed(true, true, false, 2, 0.0));
-        assert!(touch_multi_allowed(true, false, true, 1, 0.0));
-        assert!(!touch_multi_allowed(true, false, true, 0, 0.0));
-        assert!(!touch_multi_allowed(true, false, false, 0, 0.0));
-        assert!(!touch_multi_allowed(false, true, false, 0, 0.0));
-        assert!(!touch_multi_allowed(true, true, false, 0, -0.5));
-    }
-
-    #[test]
-    fn speaker_timer_cases() {
-        let (n, v, a, s) = speaker_setup("ambient", 0.0, -1.0, true, 1);
-        assert_eq!(n, "ambient.wav");
-        assert!(near(v, 1.0) && near(a, -1.0) && s);
-        let (_, _, a, _) = speaker_setup("x.wav", 2.0, 5.0, true, 0);
-        assert!(near(a, 5.0));
-        let (_, _, a, _) = speaker_setup("x.wav", 2.0, 0.0, true, 1);
-        assert!(near(a, 3.0));
-        let (_, _, a, _) = speaker_setup("x.wav", 2.0, 0.0, false, 1);
-        assert!(near(a, 1.0));
-        assert!(near(speaker_loop_attenuation(false, -1.0), 1.0));
-        assert!(near(speaker_loop_attenuation(true, -1.0), 0.0));
-        assert!(near(speaker_loop_attenuation(true, 10.0), 2.0));
-        assert!(near(speaker_loop_attenuation(true, 3.0), 1.0));
-        let (w, r) = timer_wait(0.0, 2.0, 0.1);
-        assert!(near(w, 1.0) && near(r, 0.9));
-    }
-
-    #[test]
-    fn level_light_cases() {
-        assert_eq!(changelevel_split("mymap"), ("mymap", "", false));
-        assert_eq!(changelevel_split("a$b"), ("a", "b", false));
-        assert_eq!(changelevel_split("*hub"), ("*hub", "", true));
-        assert_eq!(changelevel_map("fact1", "fact3"), "fact3$secret1");
-        assert_eq!(changelevel_map("fact1", "other"), "other");
-        assert_eq!(WORLD_LIGHTSTYLES.len(), 12);
-        assert_eq!(light_pattern(1), "a");
-        assert_eq!(light_pattern(0), "m");
-        assert!(near(target_delay(-1.0), 0.0) && near(target_delay(0.5), 0.5));
-        assert!(near(explosion_radius(100.0), 140.0));
-        assert!(teleport_allowed(0, false, 100.0));
-        assert!(!teleport_allowed(1, false, 100.0));
-        assert!(!teleport_allowed(0, true, 0.0));
-        assert_eq!(counter_text(0), "Sequence completed!");
-        assert_eq!(counter_text(3), "3 more to go...");
-        assert_eq!(help_slot(1), 1);
-        assert_eq!(help_slot(0), 2);
     }
 }

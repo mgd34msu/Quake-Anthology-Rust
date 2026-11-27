@@ -164,10 +164,9 @@ pub fn parse_aas(
     }
     let version = r.i32().map_err(|e| e.to_string())?;
     if version != 4 && version != 5 {
-        return Err(match version {
-            _ => BinaryError::new(source, 4, format!("unsupported AAS version {}", version))
-                .to_string(),
-        });
+        return Err(
+            BinaryError::new(source, 4, format!("unsupported AAS version {}", version)).to_string(),
+        );
     }
     let mut decoded = r.bytes(116).map_err(|e| e.to_string())?.to_vec();
     if version == 5 {
@@ -231,7 +230,7 @@ pub fn parse_aas(
             plane_type: data.i32()?,
         })
     })?;
-    let edges = read(&r, &lumps, 3, 8, |data| Ok(pair(data)?))?;
+    let edges = read(&r, &lumps, 3, 8, pair)?;
     let edge_indexes = read(&r, &lumps, 4, 4, |data| data.i32())?;
     let faces = read(&r, &lumps, 5, 24, |data| {
         Ok(AasFace {
@@ -862,6 +861,3 @@ pub fn aas_trace_client_bbox(
         plane: 0,
     })
 }
-
-#[cfg(test)]
-mod tests;

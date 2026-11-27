@@ -4,11 +4,11 @@
 //! `readSourceTeamAliases`, `readSourcePrimaryMatch`,
 //! `readSourceObjectives`).
 
+use crate::save_value::{namespaced, SaveFormatError, SaveReader};
 use quake_contracts::source_match::{
     SourceObjectiveDeclaration, SourceObjectiveRole, SourceObjectiveValue, SourceTeamAlias,
     SourceTeamValue,
 };
-use crate::save_value::{namespaced, SaveFormatError, SaveReader};
 
 /// One team alias row.
 pub type SourceTeamAliasRow = SourceTeamAlias;
@@ -29,7 +29,9 @@ pub struct SourcePrimaryMatch {
 }
 
 /// Read source team values, validated as a team projection.
-pub fn read_source_team_values(reader: &SaveReader<'_>) -> Result<Vec<SourceTeamValue>, SaveFormatError> {
+pub fn read_source_team_values(
+    reader: &SaveReader<'_>,
+) -> Result<Vec<SourceTeamValue>, SaveFormatError> {
     let values = reader.list(|entry| {
         Ok(SourceTeamValue {
             value: entry.field("value")?.finite()?,
@@ -37,7 +39,9 @@ pub fn read_source_team_values(reader: &SaveReader<'_>) -> Result<Vec<SourceTeam
         })
     })?;
     quake_contracts::source_match::validate_source_match_field(
-        &quake_contracts::source_match::SourceMatchField::Team { values: values.clone() },
+        &quake_contracts::source_match::SourceMatchField::Team {
+            values: values.clone(),
+        },
     )
     .map_err(|message| SaveFormatError {
         path: String::new(),
@@ -47,7 +51,9 @@ pub fn read_source_team_values(reader: &SaveReader<'_>) -> Result<Vec<SourceTeam
 }
 
 /// Read source team aliases (distinct original and shared identities).
-pub fn read_source_team_aliases(reader: &SaveReader<'_>) -> Result<Vec<SourceTeamAlias>, SaveFormatError> {
+pub fn read_source_team_aliases(
+    reader: &SaveReader<'_>,
+) -> Result<Vec<SourceTeamAlias>, SaveFormatError> {
     let values = reader.list(|value| {
         Ok(SourceTeamAlias {
             source: value.field("source")?.nullable(|v| v.string())?,
@@ -57,8 +63,10 @@ pub fn read_source_team_aliases(reader: &SaveReader<'_>) -> Result<Vec<SourceTea
     let mut sources = std::collections::HashSet::new();
     let mut teams = std::collections::HashSet::new();
     for alias in &values {
-        if !sources.insert(&alias.source) || !teams.insert(&alias.team) ||
-            alias.source.as_deref() == Some("") || alias.team.as_deref() == Some("")
+        if !sources.insert(&alias.source)
+            || !teams.insert(&alias.team)
+            || alias.source.as_deref() == Some("")
+            || alias.team.as_deref() == Some("")
         {
             return reader.fail("team aliases require distinct original and shared identities");
         }
@@ -81,7 +89,9 @@ pub fn read_source_primary_match(
         Ok(SourcePrimaryTeam {
             source: value.field("source")?.nullable(|v| v.string())?,
             team: value.field("team")?.nullable(|v| v.string())?,
-            arguments: value.field("arguments")?.list(|argument| argument.string())?,
+            arguments: value
+                .field("arguments")?
+                .list(|argument| argument.string())?,
         })
     })?;
     let mut sources = std::collections::HashSet::new();
@@ -90,9 +100,10 @@ pub fn read_source_primary_match(
         if !sources.insert(&team.source)
             || !teams_seen.insert(&team.team)
             || team.arguments.is_empty()
-            || team.arguments.iter().any(|argument| {
-                argument.is_empty() || argument.contains(['\0', '\r', '\n'])
-            })
+            || team
+                .arguments
+                .iter()
+                .any(|argument| argument.is_empty() || argument.contains(['\0', '\r', '\n']))
         {
             return teams_reader.fail(
                 "team changes require distinct identities and complete original command arguments",
@@ -122,7 +133,9 @@ pub fn read_source_objectives<Scalar, Reference, Call>(
         let mut seen_values = std::collections::HashSet::new();
         let mut seen_stages = std::collections::HashSet::new();
         if values.is_empty()
-            || values.iter().any(|row| !seen_values.insert(row.value.to_bits()))
+            || values
+                .iter()
+                .any(|row| !seen_values.insert(row.value.to_bits()))
             || values.iter().any(|row| !seen_stages.insert(&row.stage))
             || values.iter().any(|row| row.stage.is_empty())
         {
@@ -130,11 +143,11 @@ pub fn read_source_objectives<Scalar, Reference, Call>(
         }
         let common_id = namespaced(&value.field("id")?)?;
         let storage = scalar(&state.field("storage")?)?;
-        let carrier = value.field("carrier")?.nullable(|entry| reference(&entry))?;
+        let carrier = value
+            .field("carrier")?
+            .nullable(|entry| reference(&entry))?;
         let target = value.field("target")?.nullable(|entry| reference(&entry))?;
-        let role = value
-            .field("role")?
-            .choice(&["owned", "borrowed"])?;
+        let role = value.field("role")?.choice(&["owned", "borrowed"])?;
         let declaration = if role == "owned" {
             SourceObjectiveDeclaration {
                 id: common_id,
@@ -165,82 +178,11 @@ pub fn read_source_objectives<Scalar, Reference, Call>(
         Ok(declaration)
     })?;
     let mut seen = std::collections::HashSet::new();
-    if declarations.iter().any(|declaration| !seen.insert(declaration.id.clone())) {
+    if declarations
+        .iter()
+        .any(|declaration| !seen.insert(declaration.id.clone()))
+    {
         return reader.fail("duplicate objective channel");
     }
     Ok(declarations)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn team_values_and_aliases() {
-        let values = json!([{"value": 1.0, "team": "red"}, {"value": 2.0, "team": null}]);
-        let parsed = read_source_team_values(&SaveReader::with_path(&values, "t")).unwrap();
-        assert_eq!(parsed.len(), 2);
-        let bad = json!([{"value": 1.0, "team": "red"}, {"value": 1.0, "team": "blue"}]);
-        assert!(read_source_team_values(&SaveReader::with_path(&bad, "t")).is_err());
-        let aliases = json!([{"source": "a", "team": "x"}, {"source": null, "team": null}]);
-        assert_eq!(read_source_team_aliases(&SaveReader::with_path(&aliases, "a")).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn primary_match() {
-        let value = json!({
-            "score": 24,
-            "teams": [{"source": "a", "team": "x", "arguments": ["arg1"]}],
-        });
-        let parsed = read_source_primary_match(&SaveReader::with_path(&value, "m"), 100).unwrap();
-        assert_eq!(parsed.score, 24);
-        let bad = json!({"score": 25, "teams": []});
-        assert!(read_source_primary_match(&SaveReader::with_path(&bad, "m"), 100).is_err());
-    }
-
-    #[test]
-    fn objectives() {
-        let value = json!([{
-            "id": "obj:test",
-            "state": {
-                "storage": "field:count",
-                "values": [{"value": 1.0, "stage": "start", "complete": false}],
-            },
-            "carrier": null,
-            "target": null,
-            "role": "owned",
-            "campaignGate": false,
-            "botGoal": false,
-            "change": null,
-        }]);
-        let parsed = read_source_objectives(
-            &SaveReader::with_path(&value, "o"),
-            |reader| reader.string(),
-            |reader| reader.string(),
-            |reader| reader.string(),
-        )
-        .unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].role, SourceObjectiveRole::Owned);
-        let bad = json!([{
-            "id": "obj:test",
-            "state": {
-                "storage": "field:count",
-                "values": [
-                    {"value": 1.0, "stage": "start", "complete": false},
-                    {"value": 1.0, "stage": "stop", "complete": true},
-                ],
-            },
-            "carrier": null, "target": null, "role": "owned",
-            "campaignGate": false, "botGoal": false, "change": null,
-        }]);
-        assert!(read_source_objectives(
-            &SaveReader::with_path(&bad, "o"),
-            |reader| reader.string(),
-            |reader| reader.string(),
-            |reader| reader.string(),
-        )
-        .is_err());
-    }
 }

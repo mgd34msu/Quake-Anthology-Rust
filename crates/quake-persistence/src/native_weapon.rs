@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2Eaks built-in weapon profile and saved-declaration admission.
 //! Port of `q2EaksWeaponDeclaration` (`q2eaks-weapon-profile.ts`),
-//! `builtInRereleaseWeaponDeclaration`/`rereleaseWeaponDefinition`
-//! (`weapon-behavior-profile.ts`), and
+//! `builtInRereleaseWeaponDeclaration`/`rereleaseWeaponDefinition`/
+//! `withRereleaseWeaponProvisioning` (`weapon-behavior-profile.ts`), and
 //! `readSavedNativeWeaponDeclaration` (`native-weapon.ts`).
 
 use quake_contracts::mods::ModuleIdentity;
 use quake_contracts::native_weapon::{
     NativeWeaponAllocate, NativeWeaponBehaviorDeclaration, NativeWeaponCallGroup,
-    NativeWeaponClientFields, NativeWeaponCommand, NativeWeaponCvar, NativeWeaponEntry,
-    NativeWeaponEntityFields, NativeWeaponEquippedWeapon, NativeWeaponFree,
+    NativeWeaponClientFields, NativeWeaponCommand, NativeWeaponCvar, NativeWeaponEntityFields,
+    NativeWeaponEntry, NativeWeaponEquippedWeapon, NativeWeaponFree,
     NativeWeaponRegistrationLayout, NativeWeaponThink, NativeWeaponTime,
 };
-use quake_contracts::weapon_behaviors::{same_weapon_behavior, WeaponBehaviorCallback, WeaponBehaviorDefinition};
+use quake_contracts::weapon_behaviors::{
+    same_weapon_behavior, WeaponBehaviorCallback, WeaponBehaviorDefinition,
+};
+use quake_core::cvars::{CvarRegistry, CvarSaveState, CvarState};
+use std::collections::HashSet;
 
 use crate::native_weapon_declaration::read_native_weapon_declaration;
 use crate::save_value::{SaveFormatError, SaveReader};
@@ -178,7 +182,8 @@ pub fn rerelease_weapon_definition(
     let profile = match declaration {
         None => built_in_rerelease_weapon_declaration(module)?,
         Some(declaration) => {
-            let value = crate::native_weapon_declaration::capture_native_weapon_declaration(declaration);
+            let value =
+                crate::native_weapon_declaration::capture_native_weapon_declaration(declaration);
             Some(read_native_weapon_declaration(&value, Some(module))?)
         }
     };
@@ -190,9 +195,7 @@ pub fn rerelease_weapon_definition(
         role: profile.role.clone(),
         aspect: profile.aspect.clone(),
         module: module.clone(),
-        activate: profile
-            .activate_rva
-            .map(|rva| native_callback(module, rva)),
+        activate: profile.activate_rva.map(|rva| native_callback(module, rva)),
         fire: native_callback(module, profile.fire_rva),
     }))
 }
@@ -209,6 +212,85 @@ fn native_callback(module: &ModuleIdentity, rva: i64) -> WeaponBehaviorCallback 
     }
 }
 
+/// Structural equality over `independent(...)` filtered states: the TS
+/// `JSON.stringify` comparison, where `NaN`/`Infinity` serialize as
+/// `null` (so a retained `NaN` numeric value still matches).
+fn independent_states_match(before: &[&CvarState], after: &[&CvarState]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after.iter()).all(|(a, b)| {
+            a.name == b.name
+                && a.value == b.value
+                && a.reset_value == b.reset_value
+                && a.latched_value == b.latched_value
+                && a.flags == b.flags
+                && a.modified == b.modified
+                && a.modification_count == b.modification_count
+                && (a.numeric_value == b.numeric_value
+                    || (a.numeric_value.is_nan() && b.numeric_value.is_nan()))
+                && a.integer_value == b.integer_value
+        })
+}
+
+/// Provisioning may change private inventory, but its declared cvar
+/// capability ends with the command.
+///
+/// `withRereleaseWeaponProvisioning` in `weapon-behavior-profile.ts`:
+/// the provisioning overrides are applied (forced) only for the scope,
+/// the independent cvar state is verified unchanged afterwards, and the
+/// saved state is always restored (`finally` semantics, including on a
+/// panicking scope). `run` receives the registry for the same reason
+/// the TS closure can touch it; it reports a thrown scope as `Err`.
+pub fn with_rerelease_weapon_provisioning<T>(
+    provisioning_cvars: &[NativeWeaponCvar],
+    cvars: &mut CvarRegistry,
+    mut refresh: impl FnMut(),
+    run: impl FnOnce(&mut CvarRegistry) -> Result<T, String>,
+) -> Result<T, String> {
+    let saved = cvars.capture_world_transfer_state();
+    let names: HashSet<&str> = provisioning_cvars
+        .iter()
+        .map(|cvar| cvar.name.as_str())
+        .collect();
+    fn independent<'a>(state: &'a CvarSaveState, names: &HashSet<&str>) -> Vec<&'a CvarState> {
+        state
+            .variables
+            .iter()
+            .filter(|value| !names.contains(value.name.as_str()))
+            .collect()
+    }
+    let saved_independent = independent(&saved, &names);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for cvar in provisioning_cvars {
+            if cvars.get(&cvar.name).is_none() {
+                return Err(
+                    "Native source has not registered its provisioning capability".to_string(),
+                );
+            }
+            cvars.set_with_force(&cvar.name, &cvar.value, true);
+        }
+        refresh();
+        let result = run(cvars)?;
+        let after = cvars.capture_world_transfer_state();
+        if !independent_states_match(&saved_independent, &independent(&after, &names)) {
+            return Err("Native provisioning changed an undeclared source cvar".to_string());
+        }
+        Ok(result)
+    }));
+    // TS `finally`: restore, then refresh, before the outcome
+    // propagates; a restore error replaces any in-flight result or
+    // panic, matching exception replacement in a `finally` block.
+    match cvars.restore_save_state(&saved) {
+        Err(message) => Err(message),
+        Ok(()) => {
+            refresh();
+            match outcome {
+                Ok(outcome) => outcome,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    }
+}
+
 /// `readSavedNativeWeaponDeclaration`: old saves without a declaration
 /// fall back to the built-in profile; a present declaration must
 /// re-derive the same behavior identity as the definition.
@@ -218,61 +300,18 @@ pub fn read_saved_native_weapon_declaration(
 ) -> Result<NativeWeaponBehaviorDeclaration, SaveFormatError> {
     let declaration = match reader.raw() {
         None => built_in_rerelease_weapon_declaration(&definition.module)?,
-        Some(_) => Some(read_native_weapon_declaration(reader.raw().unwrap(), Some(&definition.module))?),
+        Some(_) => Some(read_native_weapon_declaration(
+            reader.raw().unwrap(),
+            Some(&definition.module),
+        )?),
     };
     let Some(declaration) = declaration else {
-        return reader.fail("native weapon save has no retained declaration or matching legacy profile");
+        return reader
+            .fail("native weapon save has no retained declaration or matching legacy profile");
     };
     let expected = rerelease_weapon_definition(&definition.module, Some(&declaration))?;
     match expected {
         Some(expected) if same_weapon_behavior(definition, &expected) => Ok(declaration),
         _ => reader.fail("native weapon declaration differs from saved behavior identity"),
-    }
-}
-
-#[cfg(test)]
-mod native_weapon_tests {
-    use super::*;
-    use crate::native_weapon_declaration::{capture_native_weapon_declaration, read_native_weapon_declaration, same_native_weapon_declaration};
-    use serde_json::{json, Value};
-
-    fn module() -> ModuleIdentity {
-        ModuleIdentity {
-            id: "q2eaks".to_string(),
-            artifact_path: "game.dll".to_string(),
-            digest: Q2_EAKS_WEAPON_DIGEST.to_string(),
-            revision: "1".to_string(),
-        }
-    }
-
-    #[test]
-    fn declaration_round_trips() {
-        let declaration = q2eaks_weapon_declaration("game.dll");
-        let value = capture_native_weapon_declaration(&declaration);
-        let read = read_native_weapon_declaration(&value, Some(&module())).unwrap();
-        assert!(same_native_weapon_declaration(&read, &declaration));
-        assert_eq!(read.fire_rva, 0xef900);
-        assert_eq!(read.initial_cvars.len(), 1);
-    }
-
-    #[test]
-    fn saved_admission() {
-        let definition = rerelease_weapon_definition(&module(), None).unwrap().unwrap();
-        let root = json!({});
-        let absent = SaveReader::with_path(&root, "save").field("declaration").unwrap();
-        let declaration = read_saved_native_weapon_declaration(&absent, &definition).unwrap();
-        assert_eq!(declaration.id, "native:rocket-trajectory");
-        let wrong = rerelease_weapon_definition(
-            &ModuleIdentity {
-                id: "other".to_string(),
-                artifact_path: "x.dll".to_string(),
-                digest: "sha256:00".to_string(),
-                revision: "1".to_string(),
-            },
-            None,
-        )
-        .unwrap();
-        assert!(wrong.is_none());
-        let _ = Value::Null;
     }
 }

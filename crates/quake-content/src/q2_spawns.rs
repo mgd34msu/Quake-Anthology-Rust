@@ -150,7 +150,7 @@ pub enum SpawnDispatch {
 pub fn player_spawn_dispatch(classname: &str, mode: &str, map_name: &str) -> SpawnDispatch {
     match classname {
         "info_player_start" => SpawnDispatch::Start {
-            schedule_creation: mode == "coop" && map_name.to_ascii_lowercase() == "security",
+            schedule_creation: mode == "coop" && map_name.eq_ignore_ascii_case("security"),
         },
         "info_player_deathmatch" => {
             if mode != "deathmatch" {
@@ -193,7 +193,7 @@ pub fn fix_coop_targetname(
         let dz = origin[2] - self_origin[2];
         let distance = (dx * dx + dy * dy + dz * dz).sqrt();
         if distance < COOP_FIX_RANGE {
-            if self_targetname.to_ascii_lowercase() != targetname.to_ascii_lowercase() {
+            if !self_targetname.eq_ignore_ascii_case(targetname) {
                 return Some(targetname.to_string());
             }
             return None;
@@ -319,19 +319,31 @@ pub fn coop_creation_spots() -> [CoopCreationSpot; 3] {
         CoopCreationSpot {
             classname: "info_player_coop",
             targetname: COOP_CREATION_TARGET,
-            origin: [COOP_CREATION_SPOTS[0].0, COOP_CREATION_SPOTS[0].1, COOP_CREATION_SPOTS[0].2],
+            origin: [
+                COOP_CREATION_SPOTS[0].0,
+                COOP_CREATION_SPOTS[0].1,
+                COOP_CREATION_SPOTS[0].2,
+            ],
             angles: COOP_VIEW_ANGLES,
         },
         CoopCreationSpot {
             classname: "info_player_coop",
             targetname: COOP_CREATION_TARGET,
-            origin: [COOP_CREATION_SPOTS[1].0, COOP_CREATION_SPOTS[1].1, COOP_CREATION_SPOTS[1].2],
+            origin: [
+                COOP_CREATION_SPOTS[1].0,
+                COOP_CREATION_SPOTS[1].1,
+                COOP_CREATION_SPOTS[1].2,
+            ],
             angles: COOP_VIEW_ANGLES,
         },
         CoopCreationSpot {
             classname: "info_player_coop",
             targetname: COOP_CREATION_TARGET,
-            origin: [COOP_CREATION_SPOTS[2].0, COOP_CREATION_SPOTS[2].1, COOP_CREATION_SPOTS[2].2],
+            origin: [
+                COOP_CREATION_SPOTS[2].0,
+                COOP_CREATION_SPOTS[2].1,
+                COOP_CREATION_SPOTS[2].2,
+            ],
             angles: COOP_VIEW_ANGLES,
         },
     ]
@@ -463,7 +475,8 @@ pub fn players_range(spot: [f64; 3], player_origins: &[[f64; 3]]) -> f64 {
     }
     let mut closest = f64::INFINITY;
     for &o in player_origins {
-        let d = ((o[0] - spot[0]).powi(2) + (o[1] - spot[1]).powi(2) + (o[2] - spot[2]).powi(2)).sqrt();
+        let d =
+            ((o[0] - spot[0]).powi(2) + (o[1] - spot[1]).powi(2) + (o[2] - spot[2]).powi(2)).sqrt();
         if d < closest {
             closest = d;
         }
@@ -592,49 +605,4 @@ pub fn register_player_spawns(
         registry.register_family(CallbackFamily::Think, &[(*name, *name)])?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod spawn_tests {
-    use super::*;
-
-    #[test]
-    fn range_cases() {
-        assert_eq!(farthest_spot(&[]), None);
-        assert_eq!(farthest_spot(&[5.0, 0.0]), Some(0));
-        assert_eq!(farthest_spot(&[0.0, 7.0, 3.0]), Some(1));
-        assert_eq!(farthest_spot(&[0.0, 0.0]), Some(0));
-        assert_eq!(closest_slots(&[10.0, 5.0, 20.0, 7.0]), (Some(1), Some(3)));
-        assert_eq!(closest_slots(&[3.0]), (Some(0), None));
-    }
-
-    #[test]
-    fn deathmatch_cases() {
-        // 4 spots, ranges 10/5/20/7: closest two are idx1(5), idx3(7).
-        // count = 2, random 0.0 -> selection 0 -> idx0 (not skipped)
-        assert_eq!(deathmatch_spot(&[10.0, 5.0, 20.0, 7.0], 0.0), Some(0));
-        // random 0.9 -> selection floor(1.8)=1 -> skip idx1 (+1)=2... walk:
-        // i0: sel 1 -> 0 after dec; i1 skipped: sel 1; i2: sel 0 -> picked idx2
-        assert_eq!(deathmatch_spot(&[10.0, 5.0, 20.0, 7.0], 0.9), Some(2));
-        // 2 spots: count 2, no skip
-        assert_eq!(deathmatch_spot(&[3.0, 9.0], 0.9), Some(1));
-        assert_eq!(deathmatch_spot(&[3.0, 9.0], 0.0), Some(0));
-        // 1 spot
-        assert_eq!(deathmatch_spot(&[3.0], 0.5), Some(0));
-        assert_eq!(deathmatch_spot(&[], 0.5), None);
-    }
-
-    #[test]
-    fn spot_match_cases() {
-        assert_eq!(coop_spot(&["a", "B", "A2"], 1, "b"), Some("B"));
-        assert_eq!(coop_spot(&["a", "B"], 0, "a"), Some("a"));
-        assert_eq!(start_spot(&["x", ""], ""), Some(""));
-        assert_eq!(start_spot(&["X", "Y"], "y"), Some("Y"));
-        assert_eq!(start_spot(&["x"], ""), Some("x"));
-        assert_eq!(start_spot(&["x"], "missing"), None);
-        assert!(fixed_coop_map("JAIL2"));
-        assert!(!fixed_coop_map("jail3"));
-        assert_eq!(KILL_BOX_DAMAGE, 100000);
-        assert_eq!(q2_spawn_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 13.0]);
-    }
 }

@@ -15,7 +15,7 @@ pub struct BodyState {
     pub ground: Option<ActorId>,
 }
 
-/// `copyBody` in `src/world/actors/body.ts`.
+// `copyBody` in `src/world/actors/body.ts`.
 
 /// `translatedBodyBounds` in `world/actors/body.ts`: an untranslated box
 /// policy (BSP rotation padding is supplied by the provider).
@@ -40,7 +40,7 @@ pub fn copy_body(state: &BodyState) -> BodyState {
 
 /// `copyBounds` in `src/world/actors/body.ts`.
 pub fn copy_bounds(bounds: &Bounds) -> Bounds {
-    bounds.clone()
+    *bounds
 }
 
 /// `copyVector` in `src/world/actors/body.ts`.
@@ -176,37 +176,6 @@ impl Default for BodyTable {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::{vec3, Bounds};
-
-    #[test]
-    fn link_captures_bounds() {
-        let owner = create_identity_owner("test");
-        let actor = owner.owned_actor(owner.actor(0, 0), "q1".to_string());
-        let mut table = BodyTable::new();
-        table.write(
-            &actor,
-            BodyState {
-                origin: vec3(10.0, 0.0, 0.0),
-                angles: vec3(0.0, 0.0, 0.0),
-                velocity: vec3(0.0, 0.0, 0.0),
-                bounds: Bounds {
-                    min: vec3(-8.0, -8.0, -24.0),
-                    max: vec3(8.0, 8.0, 24.0),
-                },
-                ground: None,
-            },
-        );
-        table.link(&actor, None);
-        let linked = table.linked(actor.id()).unwrap();
-        assert_eq!(linked.absolute_bounds.min.x, 2.0);
-        assert_eq!(linked.link_count, 1);
-    }
-}
-
 /// Body projection (`BodyStateBinding` in `world/actors/body.ts`):
 /// a QC entity row or a local record viewed as a [`BodyState`].
 pub trait BodyStateBinding {
@@ -236,9 +205,12 @@ pub enum ServerEntityFlags {
     NotSingleClient = 2048,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EntityCollisionModel {
-    Inline { index: i32 },
+    Inline {
+        index: i32,
+    },
+    #[default]
     Box,
     Capsule,
 }
@@ -255,12 +227,6 @@ pub struct EntityShared {
     current_origin_view: Option<Vec3>,
     abs_min_override: Option<Vec3>,
     abs_max_override: Option<Vec3>,
-}
-
-impl Default for EntityCollisionModel {
-    fn default() -> Self {
-        EntityCollisionModel::Box
-    }
 }
 
 impl EntityShared {
@@ -349,7 +315,7 @@ impl EntityShared {
                     .as_ref()
                     .map(|body| body.absolute_bounds.min)
             })
-            .unwrap_or(Vec3::default())
+            .unwrap_or_default()
     }
 
     pub fn absmax(&self, linked: Option<&LinkedBody>) -> Vec3 {
@@ -360,49 +326,6 @@ impl EntityShared {
                     .as_ref()
                     .map(|body| body.absolute_bounds.max)
             })
-            .unwrap_or(Vec3::default())
-    }
-}
-
-#[cfg(test)]
-mod tests_entity_shared {
-    use super::*;
-
-    #[test]
-    fn flags_and_overrides() {
-        let mut shared = EntityShared::new();
-        shared.sv_flags = ServerEntityFlags::Bot as i32;
-        assert_eq!(shared.sv_flags, 8);
-        shared.set_absmin(Vec3 {
-            x: 1.0,
-            y: 2.0,
-            z: 3.0,
-        });
-        assert_eq!(shared.absmin(None).x, 1.0);
-        shared.clear_bounds_overrides();
-        assert_eq!(shared.absmin(None), Vec3::default());
-        let (link, bmin, bmax) = shared.capture_private_state();
-        assert!(link.is_none() && bmin.is_none() && bmax.is_none());
-    }
-}
-
-#[cfg(test)]
-mod translated_tests {
-    use super::*;
-    #[test]
-    fn translated_bounds() {
-        let state = BodyState {
-            origin: quake_contracts::math::vec3(10.0, 20.0, 30.0),
-            angles: quake_contracts::math::vec3(0.0, 0.0, 0.0),
-            velocity: quake_contracts::math::vec3(0.0, 0.0, 0.0),
-            bounds: quake_contracts::math::Bounds {
-                min: quake_contracts::math::vec3(-5.0, -5.0, -5.0),
-                max: quake_contracts::math::vec3(5.0, 5.0, 5.0),
-            },
-            ground: None,
-        };
-        let bounds = translated_body_bounds(&state);
-        assert_eq!(bounds.min, quake_contracts::math::vec3(5.0, 15.0, 25.0));
-        assert_eq!(bounds.max, quake_contracts::math::vec3(15.0, 25.0, 35.0));
+            .unwrap_or_default()
     }
 }

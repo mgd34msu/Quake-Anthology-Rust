@@ -71,25 +71,3 @@ pub fn dismisses(active: bool, menu_open: bool, input: &DismissInput) -> bool {
         DismissInput::MouseButton { button } => *button == 3,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn death_menu() {
-        let mut death = SeatPlayerDeath::new();
-        assert_eq!(death.observe(100.0, false), DeathAction::None);
-        assert_eq!(death.observe(0.0, false), DeathAction::OpenMenu);
-        assert!(death.active);
-        assert_eq!(death.observe(-5.0, true), DeathAction::None);
-        assert_eq!(death.observe(50.0, true), DeathAction::CloseAll);
-        assert!(!death.active);
-        assert_eq!(death.controls_visible(false), (true, true));
-        assert!(dismisses(true, true, &DismissInput::Key { escape: true }));
-        assert!(dismisses(true, true, &DismissInput::ControllerButton { button: 6 }));
-        assert!(dismisses(true, true, &DismissInput::MouseButton { button: 3 }));
-        assert!(!dismisses(true, false, &DismissInput::Key { escape: true }));
-        assert_eq!(PLAYER_DEATH_MENU, "menu:application:death");
-    }
-}

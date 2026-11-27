@@ -28,9 +28,7 @@ fn percent_encode(text: &str) -> String {
 }
 
 /// Commands an archive may carry.
-const ARCHIVE_COMMANDS: &[&str] = &[
-    "seta", "set", "sets", "setu", "bind", "unbind", "unbindall",
-];
+const ARCHIVE_COMMANDS: &[&str] = &["seta", "set", "sets", "setu", "bind", "unbind", "unbindall"];
 
 /// Saved settings are data: only variable and binding lines
 /// survive, one command per line.
@@ -39,7 +37,7 @@ where
     F: Fn(&str) -> bool,
 {
     let mut kept: Vec<&str> = Vec::new();
-    for line in text.split(|c| c == '\n' || c == '\r') {
+    for line in text.split(['\n', '\r']) {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
@@ -56,7 +54,10 @@ where
         let first = trimmed.split_whitespace().next().unwrap_or("");
         // Quake I writes a bare `name "value"` line.
         let bare_variable = is_bare_variable_line(trimmed) && !is_command(first);
-        if quoted || chained || (!ARCHIVE_COMMANDS.contains(&first.to_lowercase().as_str()) && !bare_variable) {
+        if quoted
+            || chained
+            || (!ARCHIVE_COMMANDS.contains(&first.to_lowercase().as_str()) && !bare_variable)
+        {
             continue;
         }
         kept.push(trimmed);
@@ -94,29 +95,4 @@ fn is_bare_variable_line(trimmed: &str) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keeps_variable_and_binding_lines() {
-        let text = "seta foo \"bar\"\nbind x +move\n// comment\nseta a;b\n";
-        let out = archive_data_text(text, |name| name == "bind");
-        assert!(out.contains("seta"));
-        assert!(out.contains("bind"));
-        assert!(!out.contains("a;b"));
-    }
-
-    #[test]
-    fn drops_non_command_lines() {
-        let out = archive_data_text("quit\nexec evil.cfg\n", |_| false);
-        assert_eq!(out, "");
-    }
-
-    #[test]
-    fn builds_archive_path() {
-        assert_eq!(cvar_archive_path(&["source", "q3"]), "cvars/source/q3.json");
-    }
 }

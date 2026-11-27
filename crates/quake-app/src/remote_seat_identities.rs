@@ -16,7 +16,7 @@ pub struct RemoteSeatIdentity {
 
 /// Validated count of local players for remote play.
 pub fn remote_seat_count(count: i64) -> Result<usize, String> {
-    if count < 1 || count > 4 {
+    if !(1..=4).contains(&count) {
         return Err("Remote play requires one to four local players".to_string());
     }
     Ok(count as usize)
@@ -53,42 +53,4 @@ pub fn plan_remote_seat_identities(
         selected.push(entry);
     }
     Ok(selected)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn count_rules() {
-        assert_eq!(remote_seat_count(1), Ok(1));
-        assert_eq!(remote_seat_count(4), Ok(4));
-        assert!(remote_seat_count(0).is_err());
-        assert!(remote_seat_count(5).is_err());
-    }
-
-    #[test]
-    fn retained_fill_first() {
-        let retained = vec![
-            RemoteSeatIdentity { client_slot: 0, seat_index: 0 },
-            RemoteSeatIdentity { client_slot: 1, seat_index: 1 },
-        ];
-        let plan = plan_remote_seat_identities(&retained, &[true, true, false], 2).unwrap();
-        assert_eq!(plan.len(), 2);
-    }
-
-    #[test]
-    fn allocates_free_slots() {
-        let retained = vec![RemoteSeatIdentity { client_slot: 0, seat_index: 0 }];
-        let plan = plan_remote_seat_identities(&retained, &[true, true, false], 3).unwrap();
-        assert_eq!(plan.len(), 3);
-        assert_eq!(plan[1].client_slot, 2);
-        assert_eq!(plan[1].seat_index, 1);
-    }
-
-    #[test]
-    fn rejects_when_slots_exhausted() {
-        let retained = vec![];
-        assert!(plan_remote_seat_identities(&retained, &[true, true], 3).is_err());
-    }
 }

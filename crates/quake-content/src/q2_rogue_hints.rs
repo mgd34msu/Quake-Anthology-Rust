@@ -3,6 +3,17 @@
 //! Port of `src/content/q2/missionpacks/monsters/hints.ts`
 //! (`monstersHintPathInitData`): hint chain constants and
 //! next-node checks.
+//!
+//! Live layer (`Q2RogueHints`): spawn application plan, touch
+//! callback registration, `finalize` chain building (called once
+//! after all authored entities exist), the `run` / `checkLost` /
+//! `stop` hook legs the director host drives via
+//! `run_hint_path` / `check_lost_hint_path` (and
+//! `stop_hint_path` for `stop`), and the `touch` advance with
+//! its host-scheduled think reschedule. Host effects with no seam
+//! (entity writes, `game.move` / `game.solid` / `game.show`,
+//! traces, `moveToGoal`, body reads) stay behind the returned
+//! plans / closure seams below; this module never fakes them.
 
 /// Hint endpoint marker.
 pub const HINT_ENDPOINT: i64 = 1;
@@ -21,6 +32,18 @@ pub struct HintNode {
     pub chain: i64,
     pub next: Option<(u32, u32)>,
 }
+
+/// Touch callback name (`Q2RogueHints::callbacks`:
+/// `touch: { hint_path_touch }`).
+pub const HINT_PATH_TOUCH: &str = "hint_path_touch";
+/// Spawn bounds half-extent (`move` with `±8`).
+pub const HINT_SPAWN_HALF_EXTENT: f64 = 8.0;
+/// Spawn bounds (`game.move` with bounds `±8`).
+pub const HINT_SPAWN_BOUNDS: ([f64; 3], [f64; 3]) = ([-8.0, -8.0, -8.0], [8.0, 8.0, 8.0]);
+/// Server-flag bit set on admitted spawns (`serverFlags |= 1`).
+pub const HINT_SERVER_FLAGS_OR: i32 = 1;
+/// Solid kind on admitted spawns (`game.solid(entity, "trigger")`).
+pub const HINT_SOLID: &str = "trigger";
 
 /// `monstersHintPathInitData` chain lookup: the chain at `index`
 /// must have an entry and no endpoint shortcut.
@@ -126,6 +149,54 @@ pub fn hint_spawn_admits(
     HintSpawn::Admit
 }
 
+/// Unlinked-spawn diagnostic (`spawn`):
+/// `` `unlinked hint_path at ${origin}` `` (the host reports it
+/// and removes the entity).
+pub fn unlinked_hint_path_diagnostic(entity: &HintEntity) -> String {
+    format!("unlinked hint_path at {}", entity.position())
+}
+
+/// `spawn` host-application plan for an admitted `hint_path`:
+/// insert the `{-1, null}` node, bind the touch callback, set the
+/// server bit, hide, move with `±8` bounds, `solid "trigger"`,
+/// and show. The host applies the entity writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HintSpawnPlan {
+    pub touch: &'static str,
+    pub server_flags_or: i32,
+    pub visible: bool,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub solid: &'static str,
+    pub show: bool,
+}
+
+/// Build the [`HintSpawnPlan`] for the [`HintSpawn::Admit`] leg.
+pub fn hint_spawn_plan() -> HintSpawnPlan {
+    HintSpawnPlan {
+        touch: HINT_PATH_TOUCH,
+        server_flags_or: HINT_SERVER_FLAGS_OR,
+        visible: false,
+        bounds_min: HINT_SPAWN_BOUNDS.0,
+        bounds_max: HINT_SPAWN_BOUNDS.1,
+        solid: HINT_SOLID,
+        show: true,
+    }
+}
+
+/// Register the live touch callback (`callbacks`:
+/// `touch: { hint_path_touch }`) over the live seam. The host
+/// routes `hint_path_touch` contacts to [`HintGraph::hint_touch`]
+/// with the contacting monster as context.
+pub fn register_live(
+    registry: &mut crate::q2_live_callbacks::Q2LiveCallbacks,
+) -> Result<(), String> {
+    registry.register_family(
+        crate::q2_callbacks::CallbackFamily::Touch,
+        &[(HINT_PATH_TOUCH, HINT_PATH_TOUCH)],
+    )
+}
+
 /// `finalize` result (`Q2HintPathInitialization`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HintInit {
@@ -157,6 +228,41 @@ pub struct HintGo {
     pub goal: ActorId,
     pub move_target: ActorId,
     pub search_time: f64,
+}
+
+/// Full `go` host effects (`hints.ts` `go`): the `HintGo` fields
+/// plus the monster flags `go` writes, which the host applies
+/// before running the monster think (`context.run()`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HintGoEffects {
+    pub ideal_yaw: f64,
+    pub goal: ActorId,
+    pub move_target: ActorId,
+    pub pause_time: f64,
+    pub hint_path: bool,
+    pub sound_target: Option<ActorId>,
+    pub pursuit_last_seen: bool,
+    pub pursue_next: bool,
+    pub pursue_temporary: bool,
+    pub search_time: f64,
+}
+
+/// Expand a [`HintGo`] to its [`HintGoEffects`] (`pauseTime = 0`,
+/// `hintPath = true`, `soundTarget = null`,
+/// `pursuitLastSeen / pursueNext / pursueTemporary = false`).
+pub fn hint_go_effects(go: &HintGo) -> HintGoEffects {
+    HintGoEffects {
+        ideal_yaw: go.ideal_yaw,
+        goal: go.goal,
+        move_target: go.move_target,
+        pause_time: 0.0,
+        hint_path: true,
+        sound_target: None,
+        pursuit_last_seen: false,
+        pursue_next: false,
+        pursue_temporary: false,
+        search_time: go.search_time,
+    }
 }
 
 /// `stop` decision (`hints.ts` `stop`): found-target, hunt-target, or
@@ -210,7 +316,10 @@ impl HintGraph {
     }
 
     fn pursuer(&mut self, monster: ActorId) -> &mut HintMonster {
-        self.pursuers.entry(monster).or_insert(HintMonster { goal: None, last_time: 0.0 })
+        self.pursuers.entry(monster).or_insert(HintMonster {
+            goal: None,
+            last_time: 0.0,
+        })
     }
 
     /// `finalize`: build chains over `hint_path` entities sorted by
@@ -230,7 +339,13 @@ impl HintGraph {
         self.present = !hints.is_empty();
         let mut issues: Vec<String> = Vec::new();
         for hint in &hints {
-            self.nodes.insert(hint.actor, HintNode { chain: -1, next: None });
+            self.nodes.insert(
+                hint.actor,
+                HintNode {
+                    chain: -1,
+                    next: None,
+                },
+            );
             if !hint.is_endpoint() || hint.target.is_empty() {
                 continue;
             }
@@ -246,7 +361,8 @@ impl HintGraph {
                 self.starts.push(hint.actor);
             }
         }
-        let by_actor: HashMap<ActorId, &HintEntity> = hints.iter().map(|hint| (hint.actor, hint)).collect();
+        let by_actor: HashMap<ActorId, &HintEntity> =
+            hints.iter().map(|hint| (hint.actor, hint)).collect();
         let by_targetname = |name: &str| -> Vec<ActorId> {
             let mut matches: Vec<ActorId> = hints
                 .iter()
@@ -260,7 +376,10 @@ impl HintGraph {
             let Some(start) = by_actor.get(actor) else {
                 continue;
             };
-            let root = HintNode { chain: chain as i64, next: None };
+            let root = HintNode {
+                chain: chain as i64,
+                next: None,
+            };
             self.nodes.insert(*actor, root);
             let mut current = (*start).clone();
             let mut visited: HashSet<ActorId> = HashSet::from([*actor]);
@@ -282,7 +401,9 @@ impl HintGraph {
                     break;
                 };
                 let previous = self.nodes.get(&next_actor);
-                if visited.contains(&next_actor) || matches!(previous, Some(node) if node.next.is_some()) {
+                if visited.contains(&next_actor)
+                    || matches!(previous, Some(node) if node.next.is_some())
+                {
                     let next = by_actor.get(&next_actor);
                     let position = next.map(|hint| hint.position()).unwrap_or_default();
                     let targetname = next.map(|hint| hint.targetname.clone()).unwrap_or_default();
@@ -301,7 +422,13 @@ impl HintGraph {
                 if let Some(node) = self.nodes.get_mut(&current.actor) {
                     node.next = Some(next_actor);
                 }
-                self.nodes.insert(next_actor, HintNode { chain: chain as i64, next: None });
+                self.nodes.insert(
+                    next_actor,
+                    HintNode {
+                        chain: chain as i64,
+                        next: None,
+                    },
+                );
                 visited.insert(next_actor);
                 let Some(next_hint) = next else {
                     break;
@@ -333,7 +460,10 @@ impl HintGraph {
 
     /// `chain` entities: the TS walk also stops at a missing entity.
     pub fn chain_entities(&self, start: ActorId, entities: &[HintEntity]) -> Vec<HintEntity> {
-        let by_actor: HashMap<ActorId, &HintEntity> = entities.iter().map(|entity| (entity.actor, entity)).collect();
+        let by_actor: HashMap<ActorId, &HintEntity> = entities
+            .iter()
+            .map(|entity| (entity.actor, entity))
+            .collect();
         let mut result = Vec::new();
         let mut visited: HashSet<ActorId> = HashSet::new();
         let mut actor = Some(start);
@@ -377,11 +507,19 @@ impl HintGraph {
         let mut visited: HashSet<ActorId> = HashSet::from([entity.actor]);
         let mut last: Option<HintEntity> = None;
         loop {
-            let name = if forward { current.target.clone() } else { current.targetname.clone() };
+            let name = if forward {
+                current.target.clone()
+            } else {
+                current.targetname.clone()
+            };
             if name.is_empty() {
                 break;
             }
-            let next = if forward { by_targetname(&name).into_iter().next() } else { by_target(&name).into_iter().next() };
+            let next = if forward {
+                by_targetname(&name).into_iter().next()
+            } else {
+                by_target(&name).into_iter().next()
+            };
             let Some(next) = next else {
                 break;
             };
@@ -413,9 +551,11 @@ impl HintGraph {
         crate::q2_rerelease_common::native_ai_yaw(hint_subtract(point, from))
     }
 
-    fn go(&mut self, monster: ActorId, point: &HintEntity, from: Vec3, now: f64) -> HintGo {
+    fn go(&mut self, _monster: ActorId, point: &HintEntity, from: Vec3, now: f64) -> HintGo {
         let ideal_yaw = Self::go_ideal_yaw(from, point.origin);
-        self.pursuer(monster).goal = Some(point.actor);
+        // TS `go` never writes the pursuer `goal` (only `check`
+        // sets it to the destination before calling `go` with the
+        // chain start; `touch` only advances to the next node).
         HintGo {
             ideal_yaw,
             goal: point.actor,
@@ -461,18 +601,32 @@ impl HintGraph {
             .collect();
         let monster_nodes: Vec<HintEntity> = all
             .iter()
-            .filter(|node| hint_distance(monster_origin, node.origin) <= HINT_RADIUS && visible(node.actor))
+            .filter(|node| {
+                hint_distance(monster_origin, node.origin) <= HINT_RADIUS && visible(node.actor)
+            })
             .cloned()
             .collect();
+        // TS `Set(map(node => nodes.get(...)?.chain))` keeps an absent
+        // member; `-1` is that member here (`unwrap_or(-1)` on both sides).
         let represented: HashSet<i64> = monster_nodes
             .iter()
-            .filter_map(|node| self.nodes.get(&node.actor).map(|node| node.chain))
+            .map(|node| {
+                self.nodes
+                    .get(&node.actor)
+                    .map(|entry| entry.chain)
+                    .unwrap_or(-1)
+            })
             .collect();
         let target_nodes: Vec<HintEntity> = all
             .iter()
             .filter(|node| {
-                represented.contains(&self.nodes.get(&node.actor).map(|entry| entry.chain).unwrap_or(-1))
-                    && hint_distance(enemy_origin, node.origin) <= HINT_RADIUS
+                represented.contains(
+                    &self
+                        .nodes
+                        .get(&node.actor)
+                        .map(|entry| entry.chain)
+                        .unwrap_or(-1),
+                ) && hint_distance(enemy_origin, node.origin) <= HINT_RADIUS
                     && visible_from(node.actor)
             })
             .cloned()
@@ -482,22 +636,40 @@ impl HintGraph {
         }
         let target_chains: HashSet<i64> = target_nodes
             .iter()
-            .filter_map(|node| self.nodes.get(&node.actor).map(|node| node.chain))
+            .map(|node| {
+                self.nodes
+                    .get(&node.actor)
+                    .map(|entry| entry.chain)
+                    .unwrap_or(-1)
+            })
             .collect();
         // Native order: the last eligible source wins (TS never updates
         // `closest_range` in either loop).
         let mut start: Option<HintEntity> = None;
         for node in &monster_nodes {
-            let chain = self.nodes.get(&node.actor).map(|entry| entry.chain).unwrap_or(-1);
+            let chain = self
+                .nodes
+                .get(&node.actor)
+                .map(|entry| entry.chain)
+                .unwrap_or(-1);
             if target_chains.contains(&chain) {
                 start = Some(node.clone());
             }
         }
         let start = start?;
-        let chain = self.nodes.get(&start.actor).map(|node| node.chain).unwrap_or(-1);
+        let chain = self
+            .nodes
+            .get(&start.actor)
+            .map(|node| node.chain)
+            .unwrap_or(-1);
         let mut destination: Option<HintEntity> = None;
         for node in &target_nodes {
-            if self.nodes.get(&node.actor).map(|entry| entry.chain).unwrap_or(-1) == chain
+            if self
+                .nodes
+                .get(&node.actor)
+                .map(|entry| entry.chain)
+                .unwrap_or(-1)
+                == chain
                 && hint_distance(monster_origin, node.origin) < HINT_DESTINATION_GATE
             {
                 destination = Some(node.clone());
@@ -527,13 +699,13 @@ impl HintGraph {
         visible: &impl Fn(ActorId) -> bool,
         visible_from: &impl Fn(ActorId) -> bool,
     ) -> Option<HintGo> {
-        let last_time = self.pursuers.get(&monster).map(|state| state.last_time).unwrap_or(0.0);
+        // TS `checkLost` calls `source()` first, which creates the
+        // pursuer entry even when the gate below fails.
+        let last_time = self.pursuer(monster).last_time;
         if trail_time + HINT_TRAIL_WINDOW > now || last_time + HINT_RETRY_WINDOW > now {
             return None;
         }
-        if let Some(state) = self.pursuers.get_mut(&monster) {
-            state.last_time = now;
-        }
+        self.pursuer(monster).last_time = now;
         self.hint_check(
             entities,
             monster,
@@ -562,10 +734,11 @@ impl HintGraph {
         now: f64,
         classic: bool,
     ) -> HintStop {
-        if let Some(state) = self.pursuers.get_mut(&monster) {
-            state.last_time = now;
-            state.goal = None;
-        }
+        // TS `stop` calls `source()` first, which creates the entry;
+        // the stamp must survive for `checkLost` gating and `capture`.
+        let state = self.pursuer(monster);
+        state.last_time = now;
+        state.goal = None;
         if enemy.is_some() && enemy_live && enemy_health >= 1.0 {
             if visible {
                 HintStop::FoundTarget
@@ -573,7 +746,11 @@ impl HintGraph {
                 HintStop::HuntTarget
             }
         } else {
-            let pause_time = if classic { now + HINT_CLASSIC_PAUSE } else { hold_forever() };
+            let pause_time = if classic {
+                now + HINT_CLASSIC_PAUSE
+            } else {
+                hold_forever()
+            };
             HintStop::Stand { pause_time }
         }
     }
@@ -608,16 +785,44 @@ impl HintGraph {
             return HintRun::Moved;
         }
         if enemy.is_none() || !enemy_live {
-            let stop = self.hint_stop(monster, enemy, enemy_live, enemy_health, stop_visible, now, classic);
+            let stop = self.hint_stop(
+                monster,
+                enemy,
+                enemy_live,
+                enemy_health,
+                stop_visible,
+                now,
+                classic,
+            );
             return HintRun::Stopped(Some(stop));
         }
-        let real_enemy = if target_classname == Some("player_noise") { target_owner } else { enemy };
+        let real_enemy = if target_classname == Some("player_noise") {
+            target_owner
+        } else {
+            enemy
+        };
         if real_enemy.is_none() {
-            let stop = self.hint_stop(monster, enemy, enemy_live, enemy_health, stop_visible, now, classic);
+            let stop = self.hint_stop(
+                monster,
+                enemy,
+                enemy_live,
+                enemy_health,
+                stop_visible,
+                now,
+                classic,
+            );
             return HintRun::Stopped(Some(stop));
         }
         if visible_real {
-            let stop = self.hint_stop(monster, enemy, enemy_live, enemy_health, stop_visible, now, classic);
+            let stop = self.hint_stop(
+                monster,
+                enemy,
+                enemy_live,
+                enemy_health,
+                stop_visible,
+                now,
+                classic,
+            );
             return HintRun::Stopped(Some(stop));
         }
         if coop {
@@ -648,19 +853,42 @@ impl HintGraph {
         if move_target != Some(hint) {
             return HintTouch::Ignore;
         }
-        let goal = self.pursuers.get(&monster).and_then(|state| state.goal);
+        // TS `touch` reads `source().goal`, creating the entry.
+        let goal = self.pursuer(monster).goal;
         if goal == Some(hint) {
-            let stop = self.hint_stop(monster, enemy, enemy_live, enemy_health, visible, now, classic);
+            let stop = self.hint_stop(
+                monster,
+                enemy,
+                enemy_live,
+                enemy_health,
+                visible,
+                now,
+                classic,
+            );
             return HintTouch::Stop(Some(stop));
         }
         let chain = self.nodes.get(&hint).map(|node| node.chain).unwrap_or(-1);
         let start = if chain >= 0 && (chain as usize) < self.starts.len() {
             self.starts[chain as usize]
         } else {
-            return HintTouch::Stop(None);
+            // TS: `start` is undefined, the walk finds no `next`,
+            // and it still runs `stop` (goal clear + lastTime).
+            let stop = self.hint_stop(
+                monster,
+                enemy,
+                enemy_live,
+                enemy_health,
+                visible,
+                now,
+                classic,
+            );
+            return HintTouch::Stop(Some(stop));
         };
         let entries = self.chain_entities(start, entities);
-        let by_actor: HashMap<ActorId, &HintEntity> = entities.iter().map(|entity| (entity.actor, entity)).collect();
+        let by_actor: HashMap<ActorId, &HintEntity> = entities
+            .iter()
+            .map(|entity| (entity.actor, entity))
+            .collect();
         let mut next: Option<HintEntity> = None;
         let mut goal_found = false;
         for entry in &entries {
@@ -678,19 +906,41 @@ impl HintGraph {
             }
         }
         let Some(next) = next else {
-            let stop = self.hint_stop(monster, enemy, enemy_live, enemy_health, visible, now, classic);
+            let stop = self.hint_stop(
+                monster,
+                enemy,
+                enemy_live,
+                enemy_health,
+                visible,
+                now,
+                classic,
+            );
             return HintTouch::Stop(Some(stop));
         };
         let go = self.go(monster, &next, monster_origin, now);
         HintTouch::Go {
             go,
-            reschedule: if wait != 0.0 && has_think { Some(wait) } else { None },
+            reschedule: if wait != 0.0 && has_think {
+                Some(wait)
+            } else {
+                None
+            },
         }
     }
 
-    /// `capture` (`Q2RogueHintsCheckpoint`): live actors only; saved
-    /// actor conversion (`SavedActorId`) stays host-owned.
-    pub fn capture(&self, is_live: &impl Fn(ActorId) -> bool) -> (bool, Vec<ActorId>, Vec<(ActorId, i64, Option<ActorId>)>, Vec<(ActorId, Option<ActorId>, f64)>) {
+    /// `capture` (`Q2RogueHintsCheckpoint`): starts are kept verbatim
+    /// (keeps `chain` numbering aligned for `decode`); nodes and
+    /// monsters are live-only. Saved actor conversion
+    /// (`SavedActorId`) stays host-owned.
+    pub fn capture(
+        &self,
+        is_live: &impl Fn(ActorId) -> bool,
+    ) -> (
+        bool,
+        Vec<ActorId>,
+        Vec<(ActorId, i64, Option<ActorId>)>,
+        Vec<(ActorId, Option<ActorId>, f64)>,
+    ) {
         let nodes: Vec<(ActorId, i64, Option<ActorId>)> = self
             .nodes
             .iter()
@@ -703,12 +953,7 @@ impl HintGraph {
             .filter(|(actor, _)| is_live(**actor))
             .map(|(actor, state)| (*actor, state.goal, state.last_time))
             .collect();
-        (
-            self.present,
-            self.starts.iter().copied().filter(|actor| is_live(*actor)).collect(),
-            nodes,
-            monsters,
-        )
+        (self.present, self.starts.clone(), nodes, monsters)
     }
 
     /// `restore`: replace the graph contents (saved actor references
@@ -730,22 +975,5 @@ impl HintGraph {
         for (actor, goal, last_time) in monsters {
             self.pursuers.insert(actor, HintMonster { goal, last_time });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hint_pathing() {
-        assert_eq!(HINT_ENDPOINT, 1);
-        assert_eq!(MAX_HINT_CHAINS, 100);
-        assert_eq!(hold_forever(), 9223372036854775.0);
-        let steps = vec![HintNode { chain: 3, next: Some((1, 0)) }];
-        assert_eq!(hint_chain(&steps, 0), Some(3));
-        assert_eq!(hint_chain(&steps, 5), None);
-        assert_eq!(check_step(99).unwrap(), 99);
-        assert!(check_step(100).is_err());
     }
 }

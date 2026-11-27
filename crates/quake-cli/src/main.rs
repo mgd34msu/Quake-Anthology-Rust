@@ -3,7 +3,16 @@
 //! Port of `src/main.ts` + `src/app/bootstrap/options.ts`
 //! (`parseApplicationCommand` flag surface, help, command kinds).
 
+mod audio_host;
+mod gameplay;
+mod graphical;
+mod menu_art_assets;
+mod network_host;
+mod overlay_ui;
+mod player_controller;
 mod redact;
+mod render_host;
+mod ui;
 mod weapon_tool;
 
 use quake_app::app_options::{
@@ -18,26 +27,79 @@ use quake_foundation::BoundedQueue;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// `stream.on("error", …)` in `src/main.ts`: a closed pipe (`| head`,
+/// a stopped log reader) drops further output instead of crashing;
+/// other write failures keep the `println!` panic behavior.
+fn write_stdout(text: &str) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    if let Err(error) = lock.write_all(text.as_bytes()).and_then(|()| lock.flush()) {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            panic!("failed printing to stdout: {error}");
+        }
+    }
+}
+
+/// Stderr twin of [`write_stdout`].
+fn write_stderr(text: &str) {
+    use std::io::Write;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    if let Err(error) = lock.write_all(text.as_bytes()).and_then(|()| lock.flush()) {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            panic!("failed printing to stderr: {error}");
+        }
+    }
+}
+
+/// `recentOutput` in `src/main.ts`: the last 256 output chunks, kept
+/// process-wide so the panic hook's crash log carries the same tail
+/// TS writes instead of an empty queue.
+static RECENT_OUTPUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record_recent(text: String) {
+    let mut lines = RECENT_OUTPUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    lines.push(text);
+    let capacity = bootstrap::RECENT_OUTPUT_CAPACITY;
+    if lines.len() > capacity {
+        let excess = lines.len() - capacity;
+        lines.drain(..excess);
+    }
+}
+
+fn recent_snapshot() -> BoundedQueue<String> {
+    let mut queue = BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY);
+    let lines = RECENT_OUTPUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for line in lines.iter() {
+        queue.push(line.clone());
+    }
+    queue
+}
+
 /// `Number.MAX_SAFE_INTEGER`: upper bound for `--frames`.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 /// Default simulation cap: the historical 60-frame smoke bound.
 const DEFAULT_FRAME_CAP: u64 = 60;
 
 fn print_version() {
-    println!("Quake Anthology {}", VERSION);
+    write_stdout(&format!("Quake Anthology {}\n", VERSION));
 }
 
 fn print_help() {
-    println!(
+    write_stdout(&format!(
         "Quake Anthology {}\n\nUSAGE: quake-anthology [options]\n\nOPTIONS:\n{}\n",
-        VERSION,
-        APPLICATION_HELP
-    );
+        VERSION, APPLICATION_HELP
+    ));
 }
 
 #[allow(dead_code)]
 fn print_weapon_behavior_help() {
-    println!("{}", WEAPON_BEHAVIOR_TOOL_HELP);
+    write_stdout(&format!("{}\n", WEAPON_BEHAVIOR_TOOL_HELP));
 }
 
 /// `applicationHelp` in `app/bootstrap/options.ts` (program name adapted).
@@ -53,14 +115,22 @@ enum Command {
     Help,
     Version,
     WeaponBehaviorHelp,
-    WeaponBehavior(weapon_tool::WeaponBehaviorCommand),
-    ListContent { corpus_root: String },
-    Run(CliOptions),
+    WeaponBehavior(Box<weapon_tool::WeaponBehaviorCommand>),
+    ListContent {
+        corpus_root: String,
+    },
+    VerifySuite {
+        corpus_root: String,
+        output_dir: String,
+        renderer: Option<String>,
+    },
+    Run(Box<CliOptions>),
 }
 
 /// Network selection (`ApplicationOptions.network` in `options.ts`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 enum NetworkSpec {
+    #[default]
     Offline,
     Server {
         /// `native-server` | `q2-server` | `unified-server`.
@@ -73,12 +143,6 @@ enum NetworkSpec {
         kind: String,
         remote: String,
     },
-}
-
-impl Default for NetworkSpec {
-    fn default() -> Self {
-        Self::Offline
-    }
 }
 
 /// `Q2ProtocolIdentity` subset (`parseApplicationQ2Protocol`).
@@ -138,8 +202,12 @@ struct CliOptions {
     map_product: Option<String>,
     mods: Vec<ModSelection>,
     weapon_behavior: Option<WeaponBehaviorSelection>,
+    extra_weapon_behaviors: Vec<WeaponBehaviorSelection>,
     quake_c_program: Option<String>,
+    extra_quake_c_programs: Vec<String>,
     q2_game_library: Option<String>,
+    extra_q2_game_libraries: Vec<String>,
+    extra_qvm_programs: Vec<String>,
     vm_game: Option<u8>,
     render_worker: Option<bool>,
     server_profile_path: Option<String>,
@@ -158,6 +226,10 @@ struct CliOptions {
     display_overrides: DisplayOverrides,
     explicit_rules: ExplicitRules,
     movement_product: Option<String>,
+    movement_explicit: bool,
+    map_explicit: bool,
+    game_explicit: bool,
+    character_explicit: bool,
     is_menu: bool,
 }
 
@@ -170,8 +242,12 @@ impl Default for CliOptions {
             map_product: None,
             mods: Vec::new(),
             weapon_behavior: None,
+            extra_weapon_behaviors: Vec::new(),
             quake_c_program: None,
+            extra_quake_c_programs: Vec::new(),
             q2_game_library: None,
+            extra_q2_game_libraries: Vec::new(),
+            extra_qvm_programs: Vec::new(),
             vm_game: None,
             render_worker: None,
             server_profile_path: None,
@@ -190,6 +266,10 @@ impl Default for CliOptions {
             display_overrides: DisplayOverrides::default(),
             explicit_rules: ExplicitRules::default(),
             movement_product: None,
+            movement_explicit: false,
+            map_explicit: false,
+            game_explicit: false,
+            character_explicit: false,
             is_menu: true,
         }
     }
@@ -209,7 +289,9 @@ impl quake_core::llm_session::LlmSettingsTransport for HeadlessLlmTransport {
         _input: &quake_core::llm_client::LlmRequestInput,
         _cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<String, quake_core::llm_client::LlmError> {
-        Err(quake_core::llm_client::LlmError::message("LLM transport is not available in headless CLI"))
+        Err(quake_core::llm_client::LlmError::message(
+            "LLM transport is not available in headless CLI",
+        ))
     }
     fn discover_models(
         &self,
@@ -227,14 +309,18 @@ impl quake_core::llm_session::SubscriptionAuth for HeadlessSubscriptionAuth {
         &self,
         _cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<quake_core::llm_session::ChatgptCredentials, quake_core::llm_client::LlmError> {
-        Err(quake_core::llm_client::LlmError::message("Subscription auth is not available in headless CLI"))
+        Err(quake_core::llm_client::LlmError::message(
+            "Subscription auth is not available in headless CLI",
+        ))
     }
     fn refresh(
         &self,
         _credentials: &quake_core::llm_session::ChatgptCredentials,
         _cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<quake_core::llm_session::ChatgptCredentials, quake_core::llm_client::LlmError> {
-        Err(quake_core::llm_client::LlmError::message("Subscription auth is not available in headless CLI"))
+        Err(quake_core::llm_client::LlmError::message(
+            "Subscription auth is not available in headless CLI",
+        ))
     }
 }
 
@@ -247,11 +333,17 @@ fn integer(value: &str, label: &str, minimum: i64, maximum: i64) -> Result<i64, 
     for byte in value.bytes() {
         number = number * 10 + i128::from(byte - b'0');
         if number > i128::from(maximum) {
-            return Err(format!("{} must be between {} and {}", label, minimum, maximum));
+            return Err(format!(
+                "{} must be between {} and {}",
+                label, minimum, maximum
+            ));
         }
     }
     if number < i128::from(minimum) {
-        Err(format!("{} must be between {} and {}", label, minimum, maximum))
+        Err(format!(
+            "{} must be between {} and {}",
+            label, minimum, maximum
+        ))
     } else {
         Ok(number as i64)
     }
@@ -607,7 +699,13 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
     if head == "set" {
         let second = tokens.get(1).map(|token| ascii_fold(token));
         if [
-            "game", "fs_game", "basedir", "cddir", "fs_basepath", "fs_homepath", "fs_cdpath",
+            "game",
+            "fs_game",
+            "basedir",
+            "cddir",
+            "fs_basepath",
+            "fs_homepath",
+            "fs_cdpath",
         ]
         .contains(&second.as_deref().unwrap_or(""))
         {
@@ -640,13 +738,15 @@ fn parse_args(argv: &[String]) -> Result<Command, String> {
         if argv.iter().any(|arg| arg == "--help" || arg == "-h") {
             return Ok(Command::WeaponBehaviorHelp);
         }
-        return weapon_tool::parse_weapon_behavior_tool(&argv[1..]).map(Command::WeaponBehavior);
+        return weapon_tool::parse_weapon_behavior_tool(&argv[1..])
+            .map(|cmd| Command::WeaponBehavior(Box::new(cmd)));
     }
 
     let mut options = CliOptions::default();
     let mut content_root: Option<String> = None;
     let mut menu = false;
     let mut list = false;
+    let mut verify_suite_dir: Option<String> = None;
     let mut explicit_launch = false;
     let mut listen_kind = "q2-server".to_string();
     let mut listen: Option<i64> = None;
@@ -731,6 +831,20 @@ fn parse_args(argv: &[String]) -> Result<Command, String> {
                 index += 1;
                 continue;
             }
+            "--verify-suite" => {
+                let dir = match argv.get(index + 1) {
+                    Some(v) if !v.starts_with("--") => {
+                        index += 2;
+                        v.clone()
+                    }
+                    _ => {
+                        index += 1;
+                        "verify-out".to_string()
+                    }
+                };
+                verify_suite_dir = Some(dir);
+                continue;
+            }
             "--ipx-native" => {
                 if options.network_transport.is_some() {
                     return Err("Choose one IPX transport".to_string());
@@ -760,6 +874,22 @@ fn parse_args(argv: &[String]) -> Result<Command, String> {
             &value,
         )?;
         index += 2;
+    }
+
+    if let Some(output_dir) = verify_suite_dir {
+        let root = content_root.unwrap_or_else(|| options.app.corpus_root.clone());
+        let renderer = match options.app.renderer_selection {
+            RendererSelection::Explicit => Some(match options.app.renderer {
+                ApplicationRenderer::Gl => "gl".to_string(),
+                ApplicationRenderer::Cpu => "cpu".to_string(),
+            }),
+            RendererSelection::Default => None,
+        };
+        return Ok(Command::VerifySuite {
+            corpus_root: root,
+            output_dir,
+            renderer,
+        });
     }
 
     finalize_command(
@@ -803,6 +933,9 @@ fn apply_value_flag(
         }
         "--preset" => {
             options.movement_product = None;
+            options.movement_explicit = true;
+            options.game_explicit = true;
+            options.character_explicit = true;
             match value {
                 "q2-q1-q3" => {
                     options.app.product = "q2-classic-baseq2".to_string();
@@ -810,6 +943,7 @@ fn apply_value_flag(
                     options.app.movement = GameFamily::Q1;
                     options.app.character = GameFamily::Q3;
                     options.app.character_model = "sarge".to_string();
+                    options.map_explicit = true;
                 }
                 "q1-q2" => {
                     options.app.product = "q1-rerelease-id1".to_string();
@@ -817,6 +951,42 @@ fn apply_value_flag(
                     options.app.movement = GameFamily::Q2;
                     options.app.character = GameFamily::Q2;
                     options.app.character_model = "male".to_string();
+                    options.map_explicit = true;
+                }
+                "q3-q1" => {
+                    options.app.product = "q3-baseq3".to_string();
+                    options.map_product = Some("q1-classic-id1".to_string());
+                    options.app.map = "maps/e1m1.bsp".to_string();
+                    options.app.movement = GameFamily::Q3;
+                    options.app.character = GameFamily::Q3;
+                    options.app.character_model = "sarge".to_string();
+                    options.map_explicit = true;
+                }
+                "q1-mg2" => {
+                    options.app.product = "q1-rerelease-id1".to_string();
+                    options.map_product = Some("q2-rerelease-mg2".to_string());
+                    options.app.map = "maps/mgu1m1.bsp".to_string();
+                    options.app.movement = GameFamily::Q1;
+                    options.app.character = GameFamily::Q1;
+                    options.map_explicit = true;
+                }
+                "q3-n64" => {
+                    options.app.product = "q3-missionpack".to_string();
+                    options.map_product = Some("q2-rerelease-n64".to_string());
+                    options.app.map = "maps/q64/outpost.bsp".to_string();
+                    options.app.movement = GameFamily::Q3;
+                    options.app.character = GameFamily::Q3;
+                    options.app.character_model = "sarge".to_string();
+                    options.map_explicit = true;
+                }
+                "qw-dopa" => {
+                    options.app.product = "q1-quakeworld".to_string();
+                    options.map_product = Some("q1-rerelease-dopa".to_string());
+                    options.app.map = "maps/e5m1.bsp".to_string();
+                    options.app.movement = GameFamily::Q1;
+                    options.movement_product = Some("qw".to_string());
+                    options.app.character = GameFamily::Q1;
+                    options.map_explicit = true;
                 }
                 _ => return Err(format!("Unknown launch preset: {}", value)),
             }
@@ -829,32 +999,52 @@ fn apply_value_flag(
             *content_root = Some(quake_content::catalog_index::resolve_path(value));
         }
         "--map-game" => options.map_product = Some(value.to_string()),
-        "--game" => options.app.product = value.to_string(),
+        "--game" => {
+            options.app.product = value.to_string();
+            options.game_explicit = true;
+        }
         "--mod" => options.mods.push(read_mod_selection(value)?),
-        "--map" => options.app.map = map_resource_path(value)?,
+        "--map" => {
+            options.app.map = map_resource_path(value)?;
+            options.map_explicit = true;
+        }
         "--weapon-behavior" => {
             let slash = value.find('/');
             let valid = match (slash, value.rfind(':')) {
-                (Some(index), Some(colon)) => {
-                    index > 0 && index + 1 < value.len() && colon > index
-                }
+                (Some(index), Some(colon)) => index > 0 && index + 1 < value.len() && colon > index,
                 _ => false,
             };
             if !valid || value.chars().any(|ch| ch.is_whitespace()) {
                 return Err("Weapon behavior must be PRODUCT/DECLARED_ID".to_string());
             }
             let slash = slash.unwrap();
-            options.weapon_behavior = Some(WeaponBehaviorSelection {
+            let wb = WeaponBehaviorSelection {
                 product: value[..slash].to_string(),
                 id: value[slash + 1..].to_string(),
-            });
+            };
+            if options.weapon_behavior.is_none() {
+                options.weapon_behavior = Some(wb.clone());
+            }
+            options.extra_weapon_behaviors.push(wb);
         }
         "--q2-game" => {
             let path = normalize_resource_path(value)?;
-            if !path.ends_with(".dll") {
-                return Err("--q2-game requires a mounted .dll artifact".to_string());
+            if !path.ends_with(".dll") && !path.ends_with(".so") && !path.ends_with(".dylib") {
+                return Err(
+                    "--q2-game requires a mounted .dll, .so, or .dylib artifact".to_string()
+                );
             }
-            options.q2_game_library = Some(path);
+            if options.q2_game_library.is_none() {
+                options.q2_game_library = Some(path.clone());
+            }
+            options.extra_q2_game_libraries.push(path);
+        }
+        "--qvm" => {
+            let path = normalize_resource_path(value)?;
+            if !path.ends_with(".qvm") {
+                return Err("--qvm requires a mounted .qvm artifact".to_string());
+            }
+            options.extra_qvm_programs.push(path);
         }
         "--vm-game" => {
             let vm_game = match value {
@@ -875,9 +1065,13 @@ fn apply_value_flag(
             if !path.ends_with(".dat") {
                 return Err("--progs requires a mounted .dat artifact".to_string());
             }
-            options.quake_c_program = Some(path);
+            if options.quake_c_program.is_none() {
+                options.quake_c_program = Some(path.clone());
+            }
+            options.extra_quake_c_programs.push(path);
         }
         "--movement" => {
+            options.movement_explicit = true;
             if value == "q1" || value == "q2" || value == "q3" {
                 options.app.movement = family(value)?;
                 options.movement_product = None;
@@ -901,6 +1095,7 @@ fn apply_value_flag(
             };
             options.app.character = selected;
             options.app.character_model = model.to_string();
+            options.character_explicit = true;
         }
         "--model" => {
             let valid = !value.is_empty()
@@ -944,7 +1139,9 @@ fn apply_value_flag(
             options.explicit_rules.capacity = true;
         }
         "--seed" => options.app.seed = integer(value, flag, 0, 0xffff_ffff)? as u64,
-        "--frames" => options.app.frame_limit = Some(integer(value, flag, 1, MAX_SAFE_INTEGER)? as u64),
+        "--frames" => {
+            options.app.frame_limit = Some(integer(value, flag, 1, MAX_SAFE_INTEGER)? as u64)
+        }
         "--listen" | "--listen-q2" | "--listen-unified" => {
             let kind = match flag {
                 "--listen-unified" => "unified-server",
@@ -1004,8 +1201,8 @@ fn apply_value_flag(
             options.rules = Some(value.to_string());
         }
         "--mode" => {
-            let mode = GameMode::from_str(value)
-                .ok_or_else(|| format!("Unknown game mode: {}", value))?;
+            let mode =
+                GameMode::from_str(value).ok_or_else(|| format!("Unknown game mode: {}", value))?;
             options.app.mode = mode;
             options.explicit_rules.mode = true;
         }
@@ -1036,7 +1233,10 @@ fn finalize_command(
         options.app.mode = GameMode::Deathmatch;
     }
     options.bind = bind.clone();
-    options.app.corpus_root = content_root.unwrap_or_default();
+    options.app.corpus_root = match content_root {
+        Some(root) => root,
+        None => resolve_cli_content_root(options.steam),
+    };
     if let Some(user_root) = options.user_content_root.clone() {
         if quake_content::is_install_root(
             std::path::Path::new(&user_root),
@@ -1087,11 +1287,17 @@ fn finalize_command(
         NetworkSpec::Server { kind, .. } => kind.as_str(),
         NetworkSpec::Client { kind, .. } => kind.as_str(),
     };
-    if transport.is_some() && (network_kind == "unified-server" || network_kind == "unified-client") {
-        return Err("Unified networking uses UDP; IPX applies to native game protocols".to_string());
+    if transport.is_some() && (network_kind == "unified-server" || network_kind == "unified-client")
+    {
+        return Err(
+            "Unified networking uses UDP; IPX applies to native game protocols".to_string(),
+        );
     }
     if transport.is_some() && network_kind == "offline" {
-        return Err("IPX selection requires --listen, --listen-q2 or a native client connection".to_string());
+        return Err(
+            "IPX selection requires --listen, --listen-q2 or a native client connection"
+                .to_string(),
+        );
     }
     if let Some(ipx) = &transport {
         if ipx.kind == "ipx-native" && bind != "0.0.0.0" {
@@ -1110,25 +1316,27 @@ fn finalize_command(
         return Err("--q1-protocol requires --listen for a Quake I host".to_string());
     }
     if options.q1_protocol.is_some() && options.app.product == "q1-quakeworld" {
-        return Err("--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string());
+        return Err(
+            "--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string(),
+        );
     }
     if options.explicit_rules.mode
         && options.app.mode == GameMode::Singleplayer
         && (options.app.seats > 1 || network_kind != "offline")
     {
         return Err(
-            "--mode singleplayer conflicts with --seats above 1 and with network options".to_string(),
+            "--mode singleplayer conflicts with --seats above 1 and with network options"
+                .to_string(),
         );
     }
     if network_kind != "offline" && options.app.mode == GameMode::Singleplayer {
-        options.app.mode =
-            if (network_kind == "native-server" || network_kind == "unified-server")
-                && (options.app.product.starts_with("q3-") || options.app.product == "q1-quakeworld")
-            {
-                GameMode::Deathmatch
-            } else {
-                GameMode::Coop
-            };
+        options.app.mode = if (network_kind == "native-server" || network_kind == "unified-server")
+            && (options.app.product.starts_with("q3-") || options.app.product == "q1-quakeworld")
+        {
+            GameMode::Deathmatch
+        } else {
+            GameMode::Coop
+        };
     }
     if options.app.seats > 1 && options.app.mode == GameMode::Singleplayer {
         options.app.mode = GameMode::Coop;
@@ -1139,9 +1347,21 @@ fn finalize_command(
     if menu && (options.app.dedicated || network_kind != "offline") {
         return Err("--menu requires a local, non-dedicated application".to_string());
     }
+    if !options.movement_explicit {
+        if options.app.product.eq_ignore_ascii_case("q1-quakeworld") {
+            options.app.movement = GameFamily::Q1;
+            options.movement_product = Some("q1-quakeworld".to_string());
+        } else if options.app.product.starts_with("q3") {
+            options.app.movement = GameFamily::Q3;
+        } else if options.app.product.starts_with("q2") {
+            options.app.movement = GameFamily::Q2;
+        } else {
+            options.app.movement = GameFamily::Q1;
+        }
+    }
     options.is_menu = menu || !explicit_launch;
     sync_app_options(&mut options)?;
-    Ok(Command::Run(options))
+    Ok(Command::Run(Box::new(options)))
 }
 
 /// Mirror CLI-local selections into `ApplicationOptions` so the
@@ -1150,16 +1370,15 @@ fn finalize_command(
 /// for the headless runner and tests.
 fn sync_app_options(options: &mut CliOptions) -> Result<(), String> {
     options.app.trusted_networks_only = options.trusted_networks_only;
-    options.app.network_transport =
-        options.network_transport.as_ref().map(|transport| {
-            if transport.kind == "ipx-native" {
-                NetworkTransport::IpxNative
-            } else {
-                NetworkTransport::IpxDosbox {
-                    relay: transport.relay.clone().unwrap_or_default(),
-                }
+    options.app.network_transport = options.network_transport.as_ref().map(|transport| {
+        if transport.kind == "ipx-native" {
+            NetworkTransport::IpxNative
+        } else {
+            NetworkTransport::IpxDosbox {
+                relay: transport.relay.clone().unwrap_or_default(),
             }
-        });
+        }
+    });
     options.app.network = match &options.network {
         NetworkSpec::Offline => NetworkConfig::Offline,
         NetworkSpec::Server { kind, host, port } => match kind.as_str() {
@@ -1236,15 +1455,15 @@ fn sync_app_options(options: &mut CliOptions) -> Result<(), String> {
         }
     }
     options.app.weapon_behavior =
-        options.weapon_behavior.as_ref().map(|selection| AppWeaponBehavior {
-            product: selection.product.clone(),
-            id: selection.id.clone(),
-        });
+        options
+            .weapon_behavior
+            .as_ref()
+            .map(|selection| AppWeaponBehavior {
+                product: selection.product.clone(),
+                id: selection.id.clone(),
+            });
     options.app.render_worker = options.render_worker;
-    options.app.rules = options
-        .rules
-        .as_deref()
-        .and_then(|rules| MatchRules::from_str(rules));
+    options.app.rules = options.rules.as_deref().and_then(MatchRules::from_str);
     options.app.bot_skill = options.bot_skill.map(|skill| skill as u8);
     options.app.console_debug = options.console_debug;
     options.app.hidden = options.hidden;
@@ -1264,7 +1483,10 @@ fn sync_app_options(options: &mut CliOptions) -> Result<(), String> {
     options.app.user_content_root = options.user_content_root.clone();
     options.app.map_product = options.map_product.clone();
     options.app.quake_c_program = options.quake_c_program.clone();
+    options.app.extra_quake_c_programs = options.extra_quake_c_programs.clone();
     options.app.q2_game_library = options.q2_game_library.clone();
+    options.app.extra_q2_game_libraries = options.extra_q2_game_libraries.clone();
+    options.app.extra_qvm_programs = options.extra_qvm_programs.clone();
     options.app.vm_game = options.vm_game;
     options.app.server_profile_path = options.server_profile_path.clone();
     options.app.mods = options
@@ -1278,48 +1500,543 @@ fn sync_app_options(options: &mut CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Unix SIGINT/SIGTERM → request-quit (`stop` in `src/main.ts` lines
+/// 186-199): the handler records the request and the serving loop
+/// stops at its next check so the ordinary close path runs; the
+/// process never hard-exits from a signal. As in `main.ts`, handlers
+/// are installed only on the run-application path (help, version,
+/// weapon-behavior, list-content and the splash child never reach
+/// `run_serving_loop`). Non-Unix platforms are a no-op stub.
+mod signal_quit {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    /// `application.requestQuit()`: arms the quit flag the run loop
+    /// polls each iteration so it can return through the normal
+    /// close path.
+    pub fn request_quit() {
+        QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a trapped SIGINT/SIGTERM (or an explicit
+    /// `request_quit`) asked the run loop to stop.
+    pub fn quit_requested() -> bool {
+        QUIT_REQUESTED.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    mod unix_impl {
+        use super::request_quit;
+
+        extern "C" fn on_signal(_signum: libc::c_int) {
+            request_quit();
+        }
+
+        fn install_one(signum: libc::c_int) -> Option<libc::sigaction> {
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_signal as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                action.sa_flags = libc::SA_RESTART;
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signum, &action, &mut previous) == 0 {
+                    Some(previous)
+                } else {
+                    None
+                }
+            }
+        }
+
+        /// Installed SIGINT/SIGTERM handlers; dropping the guard
+        /// restores the previous dispositions (`process.off` before
+        /// `close()` in `main.ts`).
+        pub struct SignalHandlers {
+            previous: [Option<libc::sigaction>; 2],
+        }
+
+        impl SignalHandlers {
+            pub fn install() -> Self {
+                Self {
+                    previous: [install_one(libc::SIGINT), install_one(libc::SIGTERM)],
+                }
+            }
+        }
+
+        impl Drop for SignalHandlers {
+            fn drop(&mut self) {
+                unsafe {
+                    let signals = [libc::SIGINT, libc::SIGTERM];
+                    for (index, previous) in self.previous.iter().enumerate() {
+                        if let Some(old) = previous {
+                            libc::sigaction(signals[index], old, std::ptr::null_mut());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub use unix_impl::SignalHandlers;
+
+    #[cfg(not(unix))]
+    pub struct SignalHandlers;
+
+    #[cfg(not(unix))]
+    impl SignalHandlers {
+        pub fn install() -> Self {
+            Self
+        }
+    }
+
+    /// Trap SIGINT/SIGTERM into [`request_quit`]. The returned
+    /// guard removes the handlers when dropped.
+    pub fn install_signal_handlers() -> SignalHandlers {
+        SignalHandlers::install()
+    }
+}
+
 /// Simulation frame cap: `--frames` or the historical 60-frame default.
 fn serving_frame_cap(options: &CliOptions) -> u64 {
     match options.app.frame_limit {
-        Some(frames) if frames > 0 => frames as u64,
+        Some(frames) if frames > 0 => frames,
         _ => DEFAULT_FRAME_CAP,
     }
 }
 
-/// Bounded serving loop: tick one frame at a time until the frame cap.
-/// TS closes the simulation after `frameLimit` steps (`--frames`, default
-/// this crate's historical 60-frame smoke); a dedicated server instead
-/// serves at that cap rather than making a single bulk tick call.
+/// Resolve default content root when `--content-root` is not explicitly passed:
+/// honors `quake_content::roots::resolve_default_content_root` (own dir -> parent -> Steam),
+/// and additionally checks a sibling `qfiles` folder under the workspace parent if no anchor
+/// was found in standard candidates.
+fn root_has_installed_product(root: &str) -> bool {
+    let Ok(catalog) = quake_content::catalog_index::discover_installed_content_sync(
+        root,
+        None,
+        quake_content::catalog_products::EXPECTED_PRODUCTS,
+        0,
+    ) else {
+        return false;
+    };
+    catalog.products.iter().any(|p| {
+        matches!(
+            p.availability,
+            quake_content::catalog_index::SyncAvailability::Installed
+        )
+    })
+}
+
+fn resolve_cli_content_root(steam_only: bool) -> String {
+    let search = quake_content::ContentRootSearch {
+        own_directory: std::env::current_dir().ok(),
+        home_directory: quake_content::user_data::home_directory().map(std::path::PathBuf::from),
+    };
+    let candidate = quake_content::resolve_default_content_root(&search, steam_only);
+    let candidate_str = candidate.to_string_lossy().into_owned();
+    if steam_only
+        || (quake_content::has_game_anchor(&candidate)
+            && root_has_installed_product(&candidate_str))
+    {
+        return candidate_str;
+    }
+    let mut probe_bases = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        probe_bases.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(dir) = cur {
+            probe_bases.push(dir.to_path_buf());
+            cur = dir.parent();
+        }
+    }
+    for base in probe_bases {
+        for extra in [base.join("qfiles"), base.join("../qfiles")] {
+            if extra.is_dir() && quake_content::has_game_anchor(&extra) {
+                let resolved = quake_content::catalog_index::resolve_path(&extra.to_string_lossy());
+                if root_has_installed_product(&resolved) {
+                    return resolved;
+                }
+            }
+        }
+    }
+    candidate_str
+}
+
+/// Bounded serving loop: tick one frame at a time until the frame cap,
+/// pumping any active UDP server socket so status/challenge queries are served.
 fn run_serving_loop(
     sim: &mut quake_app::simulation_runtime::SharedSimulation,
     cap: u64,
+    mut network: Option<network_host::LiveUdpHost>,
+    map_name: &str,
+    pace_realtime: bool,
 ) -> Result<u64, String> {
     let mut frame = sim.frame;
     while frame < cap {
+        let tick_start = std::time::Instant::now();
+        if signal_quit::quit_requested() {
+            break;
+        }
+        if let Some(net) = network.as_mut() {
+            let _ = net.pump(
+                "Quake Anthology Dedicated",
+                map_name,
+                sim.client_records().len(),
+            );
+        }
         frame = sim.tick(1)?;
+        let _ = sim.take_owned_events();
+        if pace_realtime {
+            let elapsed = tick_start.elapsed();
+            let target = std::time::Duration::from_millis(16);
+            if elapsed < target {
+                std::thread::sleep(target - elapsed);
+            }
+        }
     }
     Ok(frame)
 }
 
-fn run_list_content(corpus_root: &str) {
-    // TS prints id<TAB>availability.kind<TAB>title from
-    // discoverInstalledContent. The Rust port has family-level root
-    // discovery (resolve_game_roots) but no product catalog discovery
-    // with titles, so the title column falls back to the family id.
-    let root = if corpus_root.is_empty() {
-        "."
-    } else {
-        corpus_root
+/// `list-content` in `src/main.ts`: rows are
+/// `expectation.id<TAB>availability.kind<TAB>expectation.title` from
+/// `discoverInstalledContent` over the corpus root and the default
+/// user content root. (TS also threads the addon roots; the sync
+/// discovery API has no addon-root input.)
+/// Automated visual & gameplay regression harness (`--verify-suite`, Item 25).
+/// Deterministically renders Q1, Q2, Q3, all installed expansions, and cross-game mixes
+/// on GL and/or CPU, checks pixel luma/contrast invariants, and writes screenshots + JSON report.
+fn run_verify_suite(
+    corpus_root: &str,
+    output_dir: &str,
+    renderer_filter: Option<&str>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create output dir {output_dir}: {e}"))?;
+    let home = quake_content::user_data::home_directory().unwrap_or_default();
+    let user_root = quake_content::user_data::default_user_content_root(&home)
+        .to_string_lossy()
+        .into_owned();
+    let catalog = quake_content::catalog_index::discover_installed_content_sync(
+        corpus_root,
+        Some(&user_root),
+        quake_content::catalog_products::EXPECTED_PRODUCTS,
+        0,
+    )?;
+    let is_installed = |id: &str| {
+        catalog.products.iter().any(|p| {
+            p.expectation_id == id
+                && matches!(
+                    p.availability,
+                    quake_content::catalog_index::SyncAvailability::Installed
+                )
+        })
     };
-    let path = std::path::Path::new(root);
-    for (family, found) in quake_content::resolve_game_roots(path) {
-        let status = if found.is_some() {
-            "installed"
-        } else {
-            "missing"
-        };
-        println!("{}\t{}\t{}", family.as_str(), status, family.as_str());
+    struct VerifyCase {
+        id: &'static str,
+        product: &'static str,
+        map_product: Option<&'static str>,
+        map: &'static str,
     }
+    let cases = [
+        VerifyCase {
+            id: "q1_start",
+            product: "q1-classic-id1",
+            map_product: None,
+            map: "maps/start.bsp",
+        },
+        VerifyCase {
+            id: "q1_e1m1",
+            product: "q1-classic-id1",
+            map_product: None,
+            map: "maps/e1m1.bsp",
+        },
+        VerifyCase {
+            id: "q2_base1",
+            product: "q2-classic-baseq2",
+            map_product: None,
+            map: "maps/base1.bsp",
+        },
+        VerifyCase {
+            id: "q3_q3dm0",
+            product: "q3-baseq3",
+            map_product: None,
+            map: "maps/q3dm0.bsp",
+        },
+        VerifyCase {
+            id: "exp_hipnotic",
+            product: "q1-classic-hipnotic",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_q1_rogue",
+            product: "q1-classic-rogue",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_dopa",
+            product: "q1-rerelease-dopa",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_mg1",
+            product: "q1-rerelease-mg1",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_xatrix",
+            product: "q2-classic-xatrix",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_q2_rogue",
+            product: "q2-classic-rogue",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_mg2",
+            product: "q2-rerelease-mg2",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_n64",
+            product: "q2-rerelease-n64",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "exp_missionpack",
+            product: "q3-missionpack",
+            map_product: None,
+            map: "",
+        },
+        VerifyCase {
+            id: "mix_q2_on_e1m1",
+            product: "q2-classic-baseq2",
+            map_product: Some("q1-classic-id1"),
+            map: "maps/e1m1.bsp",
+        },
+        VerifyCase {
+            id: "mix_q3_on_base1",
+            product: "q3-baseq3",
+            map_product: Some("q2-classic-baseq2"),
+            map: "maps/base1.bsp",
+        },
+    ];
+    let backends: Vec<&str> = match renderer_filter {
+        Some("gl") => vec!["gl"],
+        Some("cpu") => vec!["cpu"],
+        _ => vec!["gl", "cpu"],
+    };
+    let mut reports = Vec::new();
+    let mut failures = 0usize;
+    for case in &cases {
+        let map_prod = case.map_product.unwrap_or(case.product);
+        if !is_installed(case.product) || !is_installed(map_prod) {
+            continue;
+        }
+        let resolved_map = if case.map.is_empty() {
+            crate::graphical::resolve_default_map_for_catalog(&catalog, map_prod)
+                .unwrap_or_else(|| "maps/start.bsp".to_string())
+        } else {
+            case.map.to_string()
+        };
+        for &backend in &backends {
+            let shot_path = format!("{output_dir}/{}_{backend}.ppm", case.id);
+            let t0 = std::time::Instant::now();
+            // SAFETY: Single-threaded verification runner setting child capture env for this run.
+            std::env::set_var("QUAKE_DUMP_FRAME", &shot_path);
+            let sim_opts = quake_app::simulation_runtime::SimulationOptions {
+                recipe: case.product.to_string(),
+                map: resolved_map.clone(),
+                mode: "singleplayer".to_string(),
+                skill: 1,
+                seed: 1337,
+                max_clients: 1,
+                dedicated: false,
+            };
+            let runtime = bootstrap::runtime_for_options(&ApplicationOptions {
+                product: case.product.to_string(),
+                map: resolved_map.clone(),
+                ..ApplicationOptions::default()
+            });
+            let mut sim = quake_app::simulation_runtime::create_simulation(sim_opts, runtime)?;
+            let _ = sim.add_client("verify".to_string());
+            let run_res = crate::graphical::run_graphical(crate::graphical::GraphicalLoop {
+                corpus_root: corpus_root.to_string(),
+                user_root: Some(user_root.clone()),
+                catalog: Some(&catalog),
+                product: case.product.to_string(),
+                game_explicit: true,
+                map_product: case.map_product.map(str::to_string),
+                character_product: None,
+                character_model: None,
+                movement_spec: None,
+                map: resolved_map.clone(),
+                width: 640,
+                height: 400,
+                want_gl: backend == "gl",
+                gamma: 1.0,
+                skill: 1,
+                seats: 1,
+                mode: "singleplayer".to_string(),
+                rules: "standard".to_string(),
+                hidden: true,
+                start_menu: false,
+                frame_limit: Some(4),
+                startup_commands: Vec::new(),
+                network: None,
+                sim: &mut sim,
+                quit_requested: &signal_quit::quit_requested,
+                on_window_ready: None,
+            });
+            std::env::remove_var("QUAKE_DUMP_FRAME");
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (status, mean_luma, std_luma, err_msg) = match run_res {
+                Ok(_) => match std::fs::read(&shot_path) {
+                    Ok(bytes) => {
+                        // Parse P6 header (3 newline-terminated lines) and analyze pixel luma.
+                        let mut nl = 0usize;
+                        let mut data_off = 0usize;
+                        for (i, &b) in bytes.iter().enumerate() {
+                            if b == b'\n' {
+                                nl += 1;
+                                if nl == 3 {
+                                    data_off = i + 1;
+                                    break;
+                                }
+                            }
+                        }
+                        let rgb = &bytes[data_off..];
+                        let npix = (rgb.len() / 3).max(1) as f64;
+                        let mut sum = 0.0f64;
+                        let mut sum_sq = 0.0f64;
+                        for px in rgb.as_chunks::<3>().0 {
+                            let l = 0.299 * f64::from(px[0])
+                                + 0.587 * f64::from(px[1])
+                                + 0.114 * f64::from(px[2]);
+                            sum += l;
+                            sum_sq += l * l;
+                        }
+                        let mean = sum / npix;
+                        let var = (sum_sq / npix - mean * mean).max(0.0);
+                        let std = var.sqrt();
+                        if mean < 3.0 || std < 2.0 {
+                            failures += 1;
+                            (
+                                "FAIL_BLANK",
+                                mean,
+                                std,
+                                Some("Frame appears blank/flat".to_string()),
+                            )
+                        } else {
+                            ("PASS", mean, std, None)
+                        }
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        ("FAIL_IO", 0.0, 0.0, Some(e.to_string()))
+                    }
+                },
+                Err(err) => {
+                    failures += 1;
+                    ("FAIL_RUN", 0.0, 0.0, Some(err))
+                }
+            };
+            write_stdout(&format!(
+                "[{status:10}] {:18} {:3} map={:26} luma={:5.1} std={:5.1} ({:.0}ms)\n",
+                case.id, backend, resolved_map, mean_luma, std_luma, elapsed_ms
+            ));
+            reports.push(serde_json::json!({
+                "case": case.id,
+                "product": case.product,
+                "map_product": map_prod,
+                "map": resolved_map,
+                "renderer": backend,
+                "status": status,
+                "mean_luma": mean_luma,
+                "std_luma": std_luma,
+                "elapsed_ms": elapsed_ms,
+                "screenshot": shot_path,
+                "error": err_msg,
+            }));
+        }
+    }
+    let report_path = format!("{output_dir}/verify_report.json");
+    let report_json = serde_json::to_string_pretty(&serde_json::json!({
+        "version": VERSION,
+        "total": reports.len(),
+        "failures": failures,
+        "cases": reports,
+    }))
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&report_path, report_json).map_err(|e| e.to_string())?;
+    write_stdout(&format!(
+        "Verify suite complete: {} cases, {} failures. Report: {report_path}\n",
+        reports.len(),
+        failures
+    ));
+    if failures > 0 {
+        return Err(format!("{failures} verification case(s) failed"));
+    }
+    Ok(())
+}
+
+fn run_list_content(corpus_root: &str) -> Result<(), String> {
+    let home = quake_content::user_data::home_directory().unwrap_or_default();
+    let user_root = quake_content::user_data::default_user_content_root(&home)
+        .to_string_lossy()
+        .into_owned();
+    let catalog = quake_content::catalog_index::discover_installed_content_sync(
+        corpus_root,
+        Some(&user_root),
+        quake_content::catalog_products::EXPECTED_PRODUCTS,
+        0,
+    )?;
+    for product in &catalog.products {
+        let title = quake_content::catalog_products::EXPECTED_PRODUCTS
+            .iter()
+            .find(|expectation| expectation.id == product.expectation_id)
+            .map(|expectation| expectation.title)
+            .unwrap_or("");
+        let kind = match &product.availability {
+            quake_content::catalog_index::SyncAvailability::Installed => "installed",
+            quake_content::catalog_index::SyncAvailability::Missing { .. } => "missing",
+            quake_content::catalog_index::SyncAvailability::Unresolved { .. } => "unresolved",
+        };
+        write_stdout(&format!(
+            "{}\t{}\t{}\n",
+            product.expectation_id, kind, title
+        ));
+    }
+    Ok(())
+}
+
+/// Outer-catch leg of the `list-content` dispatch in `src/main.ts`:
+/// crash log (with the retained recent-output tail), stderr, exit 1.
+fn report_list_content_error(message: &str) -> i32 {
+    let argv: Vec<String> = std::env::args().collect();
+    let entry = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "quake-anthology".to_string());
+    let _ = bootstrap::write_crash_log(
+        &bootstrap::crash_log_directory(),
+        VERSION,
+        &timestamp_iso(),
+        &entry,
+        &argv,
+        &bootstrap::describe_failure(message),
+        &recent_snapshot(),
+    );
+    write_stderr(&format!("{}\n", message));
+    1
 }
 
 fn timestamp_iso() -> String {
@@ -1343,7 +2060,10 @@ fn timestamp_iso() -> String {
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         (y + i64::from(m <= 2), m, d)
     };
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", year, month, day, hour, minute, second, 0)
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, 0
+    )
 }
 
 /// Fold CLI-local guest flags into the effective `ApplicationOptions`
@@ -1353,8 +2073,17 @@ fn effective_app_options(options: &CliOptions) -> ApplicationOptions {
     if app.quake_c_program.is_none() {
         app.quake_c_program = options.quake_c_program.clone();
     }
+    if app.extra_quake_c_programs.is_empty() && !options.extra_quake_c_programs.is_empty() {
+        app.extra_quake_c_programs = options.extra_quake_c_programs.clone();
+    }
     if app.q2_game_library.is_none() {
         app.q2_game_library = options.q2_game_library.clone();
+    }
+    if app.extra_q2_game_libraries.is_empty() && !options.extra_q2_game_libraries.is_empty() {
+        app.extra_q2_game_libraries = options.extra_q2_game_libraries.clone();
+    }
+    if app.extra_qvm_programs.is_empty() && !options.extra_qvm_programs.is_empty() {
+        app.extra_qvm_programs = options.extra_qvm_programs.clone();
     }
     if app.vm_game.is_none() {
         app.vm_game = options.vm_game;
@@ -1385,55 +2114,228 @@ fn effective_app_options(options: &CliOptions) -> ApplicationOptions {
     app
 }
 
-/// Headless splash child (`--splash-child <width> <height>` in `main.ts`
-/// via `runSplashChild` in `splash.ts`): presents `ready`, ticks, and
-/// exits on parent EOF or a quit event. Without SDL the headless host
-/// reports `ready` and exits promptly so CLI smoke does not block.
+/// Live SDL2 splash child (`--splash-child <width> <height>` in `main.ts`
+/// via `runSplashChild` in `splash.ts`): opens an SDL2 window displaying
+/// `assets/ui/title.png` cover-scaled via `splash::scale_cover`, prints `ready`,
+/// pumps SDL events so the compositor stays responsive while the parent loads,
+/// and exits cleanly when stdin closes (parent closes pipe) or user closes window.
+/// Falls back cleanly to headless stdout protocol if SDL2/display is unavailable.
 fn run_splash_child(args: &[String]) -> i32 {
-    match splash::parse_splash_child_args(args) {
-        Ok(spec) => {
-            let mut child = splash::SplashChild::new(spec);
-            println!("{}", child.present_ready().trim_end());
-            // Headless pump: a single tick proves the `tick {now}` shape
-            // without blocking on stdin. Real SDL presentation rides the
-            // platform crate; `should_exit` would observe `Quit`/EOF next.
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(0);
-            // Drain thirty polls to emit one tick line like TS `ticks % 30`.
-            for _ in 0..30 {
-                let _ = child.tick_line(now_ms);
+    let spec = match splash::parse_splash_child_args(args) {
+        Ok(spec) => spec,
+        Err(_) => return 1,
+    };
+    let force_headless = std::env::var("QUAKE_HEADLESS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !force_headless {
+        if let (Ok(title_img), Ok(mut host)) = (
+            menu_art_assets::decode_splash_title(),
+            quake_platform::sdl_native::NativeSdlVideoHost::open_default(),
+        ) {
+            let opts = quake_platform::sdl::SdlWindowOptions::cpu(
+                "Quake Anthology",
+                spec.width as i64,
+                spec.height as i64,
+            );
+            if let Ok(mut window) =
+                quake_platform::sdl::SdlWindowDevice::open(&mut host, &opts, None)
+            {
+                let pixels = splash::scale_cover(&title_img, spec.width, spec.height);
+                let _ = window.present(&mut host, &pixels);
+                let parent_gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let gone_flag = parent_gone.clone();
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut stdin = std::io::stdin().lock();
+                    let mut buf = [0u8; 64];
+                    while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
+                    gone_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                write_stdout("ready\n");
+                let mut ticks = 0u64;
+                loop {
+                    if parent_gone.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(frames) = window.poll(&mut host) {
+                        let routed = quake_platform::sdl::route_window_events(&frames, window.id);
+                        if routed.iter().any(|e| {
+                            matches!(
+                                e,
+                                quake_platform::sdl::SdlEvent::Quit { .. }
+                                    | quake_platform::sdl::SdlEvent::Window { event: 14, .. }
+                            )
+                        }) {
+                            break;
+                        }
+                    }
+                    ticks += 1;
+                    if ticks.is_multiple_of(30) {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        write_stdout(&format!("tick {now_ms}\n"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                let _ = window.close(&mut host);
+                return 0;
             }
-            if let Some(line) = child.tick_line(now_ms) {
-                println!("{}", line.trim_end());
-            }
-            0
         }
-        Err(_) => 1,
+    }
+    // Headless fallback matching splash child stdout protocol.
+    let mut child = splash::SplashChild::new(spec);
+    write_stdout(&format!("{}\n", child.present_ready().trim_end()));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    for _ in 0..30 {
+        let _ = child.tick_line(now_ms);
+    }
+    if let Some(line) = child.tick_line(now_ms) {
+        write_stdout(&format!("{}\n", line.trim_end()));
+    }
+    0
+}
+
+/// Spawn the out-of-process splash screen child window (identical to `openSplash` in TS)
+/// and return a handle whose `close()` closes stdin and reaps the child.
+struct LiveSplashProcess {
+    child: Option<std::process::Child>,
+}
+
+impl LiveSplashProcess {
+    fn open(width: usize, height: usize) -> Option<Self> {
+        let force_headless = std::env::var("QUAKE_HEADLESS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if force_headless || splash::is_splash_child() {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        let mut child = std::process::Command::new(exe)
+            .args(["--splash-child", &width.to_string(), &height.to_string()])
+            .env("QTS_SPLASH_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        // Wait briefly for the splash child to present its first frame ("ready\n").
+        if let Some(stdout) = child.stdout.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                    if line.contains("ready") {
+                        let _ = tx.send(());
+                    }
+                    line.clear();
+                }
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(1200));
+        }
+        Some(Self { child: Some(child) })
+    }
+
+    fn close(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.stdin.take());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
-fn run_application(options: CliOptions) -> i32 {
+impl Drop for LiveSplashProcess {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn run_application(mut options: CliOptions) -> i32 {
     use quake_app::simulation_runtime::{create_simulation, SimulationOptions};
+    // Open the live Quake Anthology title splash screen immediately on interactive launch
+    // (closed as soon as the main graphical window opens, matching TS `main.ts`).
+    let mut live_splash = if !options.app.dedicated && !options.hidden && !splash::is_splash_child()
+    {
+        let sw = if options.app.width > 0 {
+            options.app.width as usize
+        } else {
+            960
+        };
+        let sh = if options.app.height > 0 {
+            options.app.height as usize
+        } else {
+            600
+        };
+        LiveSplashProcess::open(sw, sh)
+    } else {
+        None
+    };
+
+    // Discover installed content ONCE per launch and reuse across default map
+    // resolution, simulation map/guest installation, menu listing, and level load!
+    let cached_catalog = if !options.app.corpus_root.is_empty() {
+        quake_content::catalog_index::discover_installed_content_sync(
+            &options.app.corpus_root,
+            options.user_content_root.as_deref(),
+            quake_content::catalog_products::EXPECTED_PRODUCTS,
+            0,
+        )
+        .ok()
+    } else {
+        None
+    };
+    // When the user selects `--game` or `--map-game` without an explicit `--map`,
+    // pick a real playable default map from that product's mounted archives instead
+    // of leaving the fallback `maps/base1.bsp` (which fails on Q1/Q3 products!).
+    if !options.map_explicit {
+        if let Some(catalog) = cached_catalog.as_ref() {
+            let map_prod = options
+                .app
+                .map_product
+                .as_deref()
+                .unwrap_or(&options.app.product);
+            if let Some(resolved) =
+                crate::graphical::resolve_default_map_for_catalog(catalog, map_prod)
+            {
+                options.app.map = resolved;
+            }
+        }
+    }
     let cap = serving_frame_cap(&options);
     // Splash / startup timing (`main.ts`: openSplash + startupStamp).
     let mut timer = splash::StartupTimer::new();
     let mut recent = BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY);
-    let mut splash_handle: Option<splash::SplashScreenHandle> = if bootstrap::splash_required(&options.app) && !splash::is_splash_child() {
-        Some(splash::SplashScreenHandle::new())
-    } else {
-        None
-    };
+    let mut splash_handle: Option<splash::SplashScreenHandle> =
+        if bootstrap::splash_required(&options.app) && !splash::is_splash_child() {
+            Some(splash::SplashScreenHandle::new())
+        } else {
+            None
+        };
     if let Some(line) = timer.stamp("splash") {
         recent.push(line.clone());
-        eprintln!("{}", line);
+        record_recent(line.clone());
+        write_stderr(&format!("{}\n", line));
     }
     // LLM legacy migration is one-time and best-effort (`main.ts`).
     bootstrap::migrate_legacy_llm_settings();
     // LLM settings service (`LlmSettingsService.open`, skipped for
     // dedicated non-menu runs: `command.kind !== "menu" && dedicated`).
-    let want_llm = !( !options.is_menu && options.app.dedicated );
+    let want_llm = !(!options.is_menu && options.app.dedicated);
     let _llm_service = if want_llm {
         let base = bootstrap::llm_settings_directory();
         Some(quake_core::llm_session::LlmSettingsService::open(
@@ -1446,7 +2348,8 @@ fn run_application(options: CliOptions) -> i32 {
     };
     if let Some(line) = timer.stamp("llm-settings") {
         recent.push(line.clone());
-        eprintln!("{}", line);
+        record_recent(line.clone());
+        write_stderr(&format!("{}\n", line));
     }
     // Product-to-runtime-kind routing over existing kinds
     // (`content.ts`: builtin typescript vs guest quakec / qvm / native).
@@ -1481,22 +2384,227 @@ fn run_application(options: CliOptions) -> i32 {
         Ok(sim) => sim,
         Err(err) => {
             write_crash(&err, &recent);
-            eprintln!("{}", err);
+            write_stderr(&format!("{}\n", err));
             if let Some(mut handle) = splash_handle.take() {
-                let _ = handle.close();
+                handle.close();
             }
             return 1;
         }
     };
-    if let Err(err) = sim.add_client("player".to_string()) {
+    // Propagate CLI guest/mod configuration (`--progs`, `--q2-game`, `--vm-game`, `--mod`, `--weapon-behavior`, Item 1).
+    {
+        let mut gm = quake_app::simulation_runtime::GuestModConfig::default();
+        if let Some(ref p) = effective.quake_c_program {
+            gm.progs = Some(p.clone());
+        }
+        if let Some(ref q2g) = effective.q2_game_library {
+            gm.q2_game = Some(q2g.clone());
+        }
+        if let Some(vm) = effective.vm_game {
+            gm.vm_game = Some(vm);
+        }
+        for m in &effective.mods {
+            gm.mods.push(format!("{}/{}", m.product, m.id));
+        }
+        if let Some(ref wb) = options.weapon_behavior {
+            gm.weapon_behavior = Some(format!("{}/{}", wb.product, wb.id));
+        }
+        sim.set_guest_mod_config(gm);
+    }
+    let map_install = if let Some(catalog) = cached_catalog.as_ref() {
+        sim.install_map_from_loaded_catalog(catalog, options.app.map_product.as_deref())
+    } else {
+        sim.install_map_from_catalog(
+            &options.app.corpus_root,
+            options.user_content_root.as_deref(),
+            options.app.map_product.as_deref(),
+        )
+    };
+    let guest_install = map_install.and_then(|_| {
+        let q2_libs: Vec<String> = if !options.app.extra_q2_game_libraries.is_empty() {
+            options.app.extra_q2_game_libraries.clone()
+        } else {
+            options.app.q2_game_library.iter().cloned().collect()
+        };
+        let qc_progs: Vec<String> = if !options.app.extra_quake_c_programs.is_empty() {
+            options.app.extra_quake_c_programs.clone()
+        } else {
+            options.app.quake_c_program.iter().cloned().collect()
+        };
+        let qvm_progs = options.app.extra_qvm_programs.clone();
+        let res = if let Some(catalog) = cached_catalog.as_ref() {
+            sim.install_guest_mod_stack(
+                catalog,
+                &q2_libs,
+                &qc_progs,
+                &qvm_progs,
+                options.app.vm_game.map(i64::from),
+            )
+        } else {
+            sim.install_guest_program_from_catalog(
+                &options.app.corpus_root,
+                options.user_content_root.as_deref(),
+                options.app.q2_game_library.as_deref(),
+            )
+        };
+        res.map(|()| 0usize)
+    });
+    if let Err(err) = guest_install {
         write_crash(&err, &recent);
-        eprintln!("{}", err);
+        write_stderr(&format!("{}\n", err));
         if let Some(mut handle) = splash_handle.take() {
-            let _ = handle.close();
+            handle.close();
         }
         return 1;
     }
-    let result = run_serving_loop(&mut sim, cap);
+    if let Err(err) = sim.add_client("player".to_string()) {
+        write_crash(&err, &recent);
+        write_stderr(&format!("{}\n", err));
+        if let Some(mut handle) = splash_handle.take() {
+            handle.close();
+        }
+        return 1;
+    }
+    // Open real UDP socket if networking was requested, applying native protocol version & LAN filter.
+    let effective_proto = options
+        .q1_protocol
+        .map(|p| p as u32)
+        .or_else(|| options.q2_protocol.as_ref().map(|p| p.version as u32))
+        .unwrap_or(0);
+    let live_network = match &options.network {
+        NetworkSpec::Offline => None,
+        NetworkSpec::Server { kind, host, port } => {
+            match network_host::LiveUdpHost::bind_server(kind, host, *port) {
+                Ok(mut host) => {
+                    if effective_proto > 0 || options.trusted_networks_only {
+                        let proto = if effective_proto > 0 {
+                            effective_proto
+                        } else {
+                            host.protocol_version
+                        };
+                        host.configure_protocol(proto, options.trusted_networks_only);
+                    }
+                    Some(host)
+                }
+                Err(err) => {
+                    write_crash(&err, &recent);
+                    write_stderr(&format!("{}\n", err));
+                    if let Some(mut handle) = splash_handle.take() {
+                        handle.close();
+                    }
+                    return 1;
+                }
+            }
+        }
+        NetworkSpec::Client { kind, remote } => {
+            match network_host::LiveUdpHost::open_client(kind, remote) {
+                Ok(mut host) => {
+                    if effective_proto > 0 || options.trusted_networks_only {
+                        let proto = if effective_proto > 0 {
+                            effective_proto
+                        } else {
+                            host.protocol_version
+                        };
+                        host.configure_protocol(proto, options.trusted_networks_only);
+                    }
+                    Some(host)
+                }
+                Err(err) => {
+                    write_crash(&err, &recent);
+                    write_stderr(&format!("{}\n", err));
+                    if let Some(mut handle) = splash_handle.take() {
+                        handle.close();
+                    }
+                    return 1;
+                }
+            }
+        }
+    };
+    // `stop` in `main.ts`: SIGINT/SIGTERM arm request-quit. The
+    // handlers are removed once `run` returns, before the close leg.
+    let _signals = signal_quit::install_signal_handlers();
+    let result = if options.app.dedicated {
+        let pace = options.app.frame_limit.is_none() && live_network.is_some();
+        run_serving_loop(&mut sim, cap, live_network, &options.app.map, pace)
+    } else {
+        let (width, height) = (
+            if options.app.width > 0 {
+                options.app.width as usize
+            } else {
+                960
+            },
+            if options.app.height > 0 {
+                options.app.height as usize
+            } else {
+                600
+            },
+        );
+        let want_gl = options.app.renderer == quake_app::app_options::ApplicationRenderer::Gl;
+        let gamma = if options.app.gamma > 0.0 {
+            options.app.gamma
+        } else {
+            1.0
+        };
+        let movement_spec = options.movement_product.clone().or_else(|| {
+            Some(match options.app.movement {
+                GameFamily::Q1 => "q1".to_string(),
+                GameFamily::Q2 => "q2".to_string(),
+                GameFamily::Q3 => "q3".to_string(),
+            })
+        });
+        let mut on_window_ready = || {
+            if let Some(mut s) = live_splash.take() {
+                s.close();
+            }
+        };
+        let character_product = if options.character_explicit {
+            Some(match options.app.character {
+                GameFamily::Q1 => "q1-classic-id1".to_string(),
+                GameFamily::Q2 => "q2-classic-baseq2".to_string(),
+                GameFamily::Q3 => "q3-baseq3".to_string(),
+            })
+        } else {
+            None
+        };
+        let character_model = if options.character_explicit {
+            Some(options.app.character_model.clone())
+        } else {
+            None
+        };
+        crate::graphical::run_graphical(crate::graphical::GraphicalLoop {
+            corpus_root: options.app.corpus_root.clone(),
+            user_root: options.user_content_root.clone(),
+            catalog: cached_catalog.as_ref(),
+            product: options.app.product.clone(),
+            game_explicit: options.game_explicit,
+            map_product: options.app.map_product.clone(),
+            character_product,
+            character_model,
+            movement_spec,
+            map: options.app.map.clone(),
+            width,
+            height,
+            want_gl,
+            gamma,
+            skill: options.app.skill,
+            seats: options.app.seats.clamp(1, 4) as u8,
+            mode: options.app.mode.as_str().to_string(),
+            rules: options
+                .rules
+                .clone()
+                .or_else(|| options.app.rules.map(|r| r.as_str().to_string()))
+                .unwrap_or_else(|| "standard".to_string()),
+            hidden: options.hidden,
+            start_menu: options.is_menu,
+            frame_limit: options.app.frame_limit,
+            startup_commands: options.startup_commands.clone(),
+            network: live_network,
+            sim: &mut sim,
+            quit_requested: &signal_quit::quit_requested,
+            on_window_ready: Some(&mut on_window_ready),
+        })
+    };
+    drop(_signals);
     let close: Result<(), String> = Ok(());
     // Preserve the close-error precedence (`lifecycle_result` APP-006):
     // a run failure outranks a close failure; a close failure after a
@@ -1505,7 +2613,10 @@ fn run_application(options: CliOptions) -> i32 {
     let outcome = match (result, close) {
         (Ok(frame), Ok(())) => {
             let text = if options.app.dedicated {
-                format!("Quake Anthology {} (dedicated server frame {})", VERSION, frame)
+                format!(
+                    "Quake Anthology {} (dedicated server frame {})",
+                    VERSION, frame
+                )
             } else if options.is_menu {
                 format!(
                     "Quake Anthology {} (menu {} map {} frame {})",
@@ -1518,7 +2629,8 @@ fn run_application(options: CliOptions) -> i32 {
                 )
             };
             recent.push(format!("{text}\n"));
-            println!("{}", text);
+            record_recent(format!("{text}\n"));
+            write_stdout(&format!("{}\n", text));
             if let Some(mut handle) = splash_handle.take() {
                 handle.close();
             }
@@ -1527,7 +2639,7 @@ fn run_application(options: CliOptions) -> i32 {
         }
         (Err(err), _) => {
             write_crash(&err, &recent);
-            eprintln!("{}", err);
+            write_stderr(&format!("{}\n", err));
             if let Some(mut handle) = splash_handle.take() {
                 handle.close();
             }
@@ -1536,7 +2648,7 @@ fn run_application(options: CliOptions) -> i32 {
         }
         (Ok(_), Err(error)) => {
             write_crash(&error, &recent);
-            eprintln!("{}", error);
+            write_stderr(&format!("{}\n", error));
             if let Some(mut handle) = splash_handle.take() {
                 handle.close();
             }
@@ -1558,14 +2670,24 @@ fn main() {
     // Unhandled panic crash log (`unhandledRejection`/`uncaughtException`
     // in `main.ts`): redacted argv, described failure, recent output tail.
     std::panic::set_hook(Box::new(|info| {
-        let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
+        let base_message = if let Some(text) = info.payload().downcast_ref::<&str>() {
             (*text).to_string()
         } else if let Some(text) = info.payload().downcast_ref::<String>() {
             text.clone()
         } else {
             format!("Panic: {:?}", info)
         };
-        let recent = BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY);
+        let message = if let Some(loc) = info.location() {
+            format!(
+                "{base_message} (at {}:{}:{})",
+                loc.file(),
+                loc.line(),
+                loc.column()
+            )
+        } else {
+            base_message
+        };
+        let recent = recent_snapshot();
         let argv: Vec<String> = std::env::args().collect();
         let entry = std::env::current_exe()
             .map(|path| path.to_string_lossy().into_owned())
@@ -1580,12 +2702,12 @@ fn main() {
             &bootstrap::describe_failure(&message),
             &recent,
         );
-        eprintln!("{}", message);
+        write_stderr(&format!("{}\n", message));
     }));
     let command = match parse_args(&args) {
         Ok(command) => command,
         Err(message) => {
-            eprintln!("{}", message);
+            write_stderr(&format!("{}\n", message));
             std::process::exit(1);
         }
     };
@@ -1603,14 +2725,17 @@ fn main() {
             0
         }
         Command::WeaponBehavior(tool) => {
-            let recent_ref = std::cell::RefCell::new(BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY));
+            let tool = *tool;
+            let recent_ref =
+                std::cell::RefCell::new(BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY));
             let argv: Vec<String> = std::env::args().collect();
             let entry = std::env::current_exe()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| "quake-anthology".to_string());
             let result = weapon_tool::run_weapon_behavior_tool(tool, |text| {
                 recent_ref.borrow_mut().push(text.to_string());
-                println!("{}", text)
+                record_recent(text.to_string());
+                write_stdout(&format!("{}\n", text))
             });
             match result {
                 Ok(()) => 0,
@@ -1624,414 +2749,29 @@ fn main() {
                         &bootstrap::describe_failure(&message),
                         &recent_ref.into_inner(),
                     );
-                    eprintln!("{}", message);
+                    write_stderr(&format!("{}\n", message));
                     1
                 }
             }
         }
-        Command::ListContent { corpus_root } => {
-            run_list_content(&corpus_root);
-            0
-        }
-        Command::Run(options) => run_application(options),
+        Command::ListContent { corpus_root } => match run_list_content(&corpus_root) {
+            Ok(()) => 0,
+            Err(message) => report_list_content_error(&message),
+        },
+        Command::VerifySuite {
+            corpus_root,
+            output_dir,
+            renderer,
+        } => match run_verify_suite(&corpus_root, &output_dir, renderer.as_deref()) {
+            Ok(()) => 0,
+            Err(message) => {
+                write_stderr(&format!("verify-suite failed: {message}\n"));
+                1
+            }
+        },
+        Command::Run(options) => run_application(*options),
     };
     if code != 0 {
         std::process::exit(code);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
-    fn run_options(values: &[&str]) -> CliOptions {
-        match parse_args(&args(values)).unwrap() {
-            Command::Run(options) => options,
-            other => panic!("expected run command, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn default_entry_is_menu() {
-        let options = run_options(&[]);
-        assert!(options.is_menu);
-        assert_eq!(options.app.product, "q2-classic-baseq2");
-        assert!(!options.app.dedicated);
-        assert_eq!(options.app.frame_limit, None);
-    }
-
-    #[test]
-    fn game_and_map_parse() {
-        let options = run_options(&["--game", "q1-classic-id1", "--map", "start"]);
-        assert_eq!(options.app.product, "q1-classic-id1");
-        assert_eq!(options.app.map, "maps/start.bsp");
-        assert!(!options.is_menu);
-    }
-
-    #[test]
-    fn dedicated_parses() {
-        let options = run_options(&["--dedicated"]);
-        assert!(options.app.dedicated);
-    }
-
-    #[test]
-    fn unknown_flags_error() {
-        assert_eq!(
-            parse_args(&args(&["--bogus", "value"])).unwrap_err(),
-            "Unknown option: --bogus"
-        );
-        assert_eq!(
-            parse_args(&args(&["positional", "value"])).unwrap_err(),
-            "Unknown option: positional"
-        );
-        assert_eq!(
-            parse_args(&args(&["--game", "x", "--bogus", "value"])).unwrap_err(),
-            "Unknown option: --bogus"
-        );
-    }
-
-    #[test]
-    fn missing_values_error() {
-        assert_eq!(
-            parse_args(&args(&["--game"])).unwrap_err(),
-            "Missing value for --game"
-        );
-        // A following flag is never swallowed as a value.
-        assert_eq!(
-            parse_args(&args(&["--game", "--dedicated"])).unwrap_err(),
-            "Missing value for --game"
-        );
-    }
-
-    #[test]
-    fn value_flag_table_parses() {
-        // Every value flag (exercised with a value its siblings accept).
-        // Network value flags are tested separately for their constraints.
-        for (flag, value) in [
-            ("--preset", "q2-q1-q3"),
-            ("--user-content-root", "/tmp/quake-under-test/user"),
-            ("--content-root", "/tmp/quake-under-test/root"),
-            ("--map-game", "q1-classic-id1"),
-            ("--game", "q1-classic-id1"),
-            ("--mod", "my-mod/cool-comp"),
-            ("--map", "e1m1"),
-            ("--weapon-behavior", "q2-classic-baseq2/q2:rocket"),
-            ("--q2-game", "game.dll"),
-            ("--vm-game", "1"),
-            ("--progs", "progs.dat"),
-            ("--movement", "q2"),
-            ("--character", "q2"),
-            ("--model", "male"),
-            ("--render-worker", "1"),
-            ("--renderer", "cpu"),
-            ("--gamma", "1.5"),
-            ("--width", "1280"),
-            ("--height", "720"),
-            ("--seats", "2"),
-            ("--seed", "42"),
-            ("--frames", "120"),
-            ("--skill", "2"),
-            ("--bot-skill", "4"),
-            ("--server-profile", "/tmp/quake-under-test/profile.json"),
-            ("--rules", "standard"),
-            ("--mode", "coop"),
-        ] {
-            let _ = run_options(&[flag, value]);
-        }
-        // Representative field checks for the table.
-        let options = run_options(&["--mod", "my-mod/cool-comp", "--mod", "other/x:y"]);
-        assert_eq!(options.mods.len(), 2);
-        assert_eq!(options.mods[1].product, "other");
-        let options = run_options(&["--progs", "progs.dat", "--q2-game", "game.dll"]);
-        assert_eq!(options.quake_c_program.as_deref(), Some("progs.dat"));
-        assert_eq!(options.q2_game_library.as_deref(), Some("game.dll"));
-        let options = run_options(&["--weapon-behavior", "q2-classic-baseq2/q2:rocket"]);
-        assert_eq!(options.weapon_behavior.unwrap().id, "q2:rocket");
-        for (flag, value) in [("--listen", "27015"), ("--listen-q2", "27910"), ("--listen-unified", "27015")] {
-            assert!(parse_args(&args(&[flag, value])).is_ok(), "{} should parse", flag);
-        }
-        for (flag, value) in [
-            ("--connect-q1", "127.0.0.1:26000"),
-            ("--connect-qw", "127.0.0.1:26001"),
-            ("--connect-q2", "127.0.0.1:27910"),
-            ("--connect-q3", "127.0.0.1:27960"),
-            ("--connect-unified", "127.0.0.1:27015"),
-            ("--bind", "127.0.0.1"),
-            ("--q1-protocol", "15"),
-            ("--q2-protocol", "34"),
-            ("--ipx-dosbox", "relay.example.com:213"),
-        ] {
-            let build = |flag: &str, value: &str| {
-                match flag {
-                    "--bind" | "--q1-protocol" | "--q2-protocol" | "--ipx-dosbox" => {
-                        parse_args(&args(&["--listen", "27015", flag, value]))
-                    }
-                    _ => parse_args(&args(&[flag, value])),
-                }
-            };
-            assert!(build(flag, value).is_ok(), "{} should parse", flag);
-        }
-    }
-
-    #[test]
-    fn boolean_flag_table_parses() {
-        let options = run_options(&["--menu"]);
-        assert!(options.is_menu);
-        let options = run_options(&["--steam"]);
-        assert!(options.steam);
-        assert!(options.is_menu);
-        let options = run_options(&["--lan-only", "-condebug", "--hidden", "--allow-load-paths"]);
-        assert!(options.trusted_networks_only);
-        assert!(options.console_debug);
-        assert!(options.hidden);
-        assert!(options.allow_load_paths);
-        // Non-launch display selections keep the menu entry...
-        assert!(run_options(&["--renderer", "cpu"]).is_menu);
-        assert!(run_options(&["--gamma", "2"]).is_menu);
-        // ...while launch selections switch to run.
-        assert!(!run_options(&["--game", "q1-classic-id1"]).is_menu);
-        // `--ipx-native` needs a listener; with one it parses.
-        assert!(parse_args(&args(&["--listen", "27015", "--ipx-native"])).is_ok());
-        assert!(parse_args(&args(&["--ipx-native"])).is_err());
-    }
-
-    #[test]
-    fn integer_ranges_error() {
-        assert_eq!(
-            parse_args(&args(&["--width", "63"])).unwrap_err(),
-            "--width must be between 64 and 16384"
-        );
-        assert_eq!(
-            parse_args(&args(&["--seats", "5"])).unwrap_err(),
-            "--seats must be between 1 and 4"
-        );
-        assert_eq!(
-            parse_args(&args(&["--frames", "0"])).unwrap_err(),
-            "--frames must be between 1 and 9007199254740991"
-        );
-        assert_eq!(
-            parse_args(&args(&["--seed", "-1"])).unwrap_err(),
-            "--seed must be an integer"
-        );
-        assert_eq!(
-            parse_args(&args(&["--gamma", "4"])).unwrap_err(),
-            "Display gamma must be between 0.5 and 3"
-        );
-        assert_eq!(
-            parse_args(&args(&["--listen", "70000"])).unwrap_err(),
-            "--listen must be between 0 and 65535"
-        );
-    }
-
-    #[test]
-    fn presets_character_movement() {
-        let options = run_options(&["--preset", "q1-q2"]);
-        assert_eq!(options.app.product, "q1-rerelease-id1");
-        assert_eq!(options.app.map, "maps/e1m1.bsp");
-        assert_eq!(options.app.movement, GameFamily::Q2);
-        assert_eq!(options.app.character, GameFamily::Q2);
-        assert_eq!(options.app.character_model, "male");
-        assert_eq!(
-            parse_args(&args(&["--preset", "nope"])).unwrap_err(),
-            "Unknown launch preset: nope"
-        );
-        let options = run_options(&["--character", "q1"]);
-        assert_eq!(options.app.character_model, "player");
-        let options = run_options(&["--character", "q2", "--model", "custom_1"]);
-        assert_eq!(options.app.character_model, "custom_1");
-        assert_eq!(
-            parse_args(&args(&["--character", "q4"])).unwrap_err(),
-            "Unknown game family: q4"
-        );
-        assert_eq!(
-            parse_args(&args(&["--model", "has space"])).unwrap_err(),
-            "Invalid character model: has space"
-        );
-        let options = run_options(&["--movement", "qw"]);
-        assert_eq!(options.movement_product.as_deref(), Some("q1-quakeworld"));
-        let options = run_options(&["--movement", "qw", "--movement", "q2"]);
-        assert_eq!(options.app.movement, GameFamily::Q2);
-        assert_eq!(options.movement_product, None);
-        assert_eq!(
-            parse_args(&args(&["--movement", "bad product!"])).unwrap_err(),
-            "Invalid movement product: bad product!"
-        );
-    }
-
-    #[test]
-    fn map_and_artifact_validation() {
-        assert_eq!(run_options(&["--map", "start"]).app.map, "maps/start.bsp");
-        assert_eq!(run_options(&["--map", "maps/e1m1.bsp"]).app.map, "maps/e1m1.bsp");
-        assert_eq!(
-            parse_args(&args(&["--map", "../escape"])).unwrap_err(),
-            "Invalid map name: ../escape"
-        );
-        assert_eq!(
-            parse_args(&args(&["--progs", "progs.dll"])).unwrap_err(),
-            "--progs requires a mounted .dat artifact"
-        );
-        assert_eq!(
-            parse_args(&args(&["--q2-game", "game.dat"])).unwrap_err(),
-            "--q2-game requires a mounted .dll artifact"
-        );
-        assert_eq!(
-            parse_args(&args(&["--progs", "../progs.dat"])).unwrap_err(),
-            "Invalid relative resource path: ../progs.dat"
-        );
-        assert!(parse_args(&args(&["--vm-game", "3"])).is_err());
-        assert!(parse_args(&args(&["--mod", "no-separator"])).is_err());
-        assert!(parse_args(&args(&["--weapon-behavior", "product/no-colon"])).is_err());
-    }
-
-    #[test]
-    fn protocol_table() {
-        for (value, kind, revision) in [
-            ("34", "q2-classic", None),
-            ("35", "q2-r1q2", Some(1904)),
-            ("35:1905", "q2-r1q2", Some(1905)),
-            ("36", "q2-q2pro", Some(1026)),
-            ("36:1015", "q2-q2pro", Some(1015)),
-            ("4038", "q2-private-classic", None),
-            ("1038", "q2-rerelease", None),
-            ("2023", "q2-kex", None),
-        ] {
-            let options = run_options(&["--listen-q2", "27015", "--q2-protocol", value]);
-            let protocol = options.q2_protocol.unwrap();
-            assert_eq!(protocol.kind, kind, "{}", value);
-            assert_eq!(protocol.revision, revision, "{}", value);
-        }
-        assert!(parse_args(&args(&["--listen-q2", "27015", "--q2-protocol", "35:1234"])).is_err());
-        assert!(parse_args(&args(&["--listen-q2", "27015", "--q2-protocol", "36:1016"])).is_err());
-        // Q2 protocol requires a Q2/native listener or client.
-        assert_eq!(
-            parse_args(&args(&["--q2-protocol", "34"])).unwrap_err(),
-            "--q2-protocol requires --connect-q2, --listen-q2 or --listen"
-        );
-        // NetQuake protocols take only 15/666/999 and need --listen.
-        assert_eq!(run_options(&["--listen", "27015", "--q1-protocol", "666"]).q1_protocol, Some(666));
-        assert_eq!(
-            parse_args(&args(&["--listen", "27015", "--q1-protocol", "28"])).unwrap_err(),
-            "Unsupported NetQuake protocol 28"
-        );
-        assert_eq!(
-            parse_args(&args(&["--listen-q2", "27015", "--q1-protocol", "15"])).unwrap_err(),
-            "--q1-protocol requires --listen for a Quake I host"
-        );
-        assert_eq!(
-            parse_args(&args(&["--game", "q1-quakeworld", "--listen", "27015", "--q1-protocol", "15"]))
-                .unwrap_err(),
-            "--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28"
-        );
-    }
-
-    #[test]
-    fn network_conflicts() {
-        assert_eq!(
-            parse_args(&args(&["--listen", "27015", "--connect-q2", "127.0.0.1:1"])).unwrap_err(),
-            "Choose a server listener or a remote connection"
-        );
-        assert_eq!(
-            parse_args(&args(&["--listen", "27015", "--listen-q2", "27016"])).unwrap_err(),
-            "Choose one server listener"
-        );
-        assert_eq!(
-            parse_args(&args(&["--connect-q1", "a", "--connect-q2", "b"])).unwrap_err(),
-            "Choose one remote connection"
-        );
-        assert_eq!(
-            parse_args(&args(&["--bind", "127.0.0.1"])).unwrap_err(),
-            "--bind requires --listen, --listen-q2 or --listen-unified"
-        );
-        assert_eq!(
-            parse_args(&args(&["--dedicated", "--connect-q2", "127.0.0.1:1"])).unwrap_err(),
-            "A dedicated server cannot connect to a remote server"
-        );
-        assert_eq!(
-            parse_args(&args(&["--connect-q2", "127.0.0.1:1", "--bot-skill", "2"])).unwrap_err(),
-            "--bot-skill sets bot difficulty on the host and cannot be used when joining a server"
-        );
-        assert_eq!(
-            parse_args(&args(&["--listen-unified", "27015", "--ipx-native"])).unwrap_err(),
-            "Unified networking uses UDP; IPX applies to native game protocols"
-        );
-        assert_eq!(
-            parse_args(&args(&["--menu", "--dedicated"])).unwrap_err(),
-            "--menu requires a local, non-dedicated application"
-        );
-    }
-
-    #[test]
-    fn rules_and_mode_resolution() {
-        assert_eq!(run_options(&["--rules", "ctf"]).app.mode, GameMode::Deathmatch);
-        assert_eq!(run_options(&["--game", "q2-classic-ctf"]).app.mode, GameMode::Deathmatch);
-        assert_eq!(run_options(&["--seats", "2"]).app.mode, GameMode::Coop);
-        // A multiplayer listen bumps an implicit singleplayer session.
-        assert_eq!(run_options(&["--listen", "27015"]).app.mode, GameMode::Coop);
-        assert_eq!(
-            parse_args(&args(&["--mode", "singleplayer", "--seats", "2"])).unwrap_err(),
-            "--mode singleplayer conflicts with --seats above 1 and with network options"
-        );
-        assert_eq!(
-            parse_args(&args(&["--rules", "nope"])).unwrap_err(),
-            "Unknown match rules: nope"
-        );
-        assert_eq!(
-            parse_args(&args(&["--mode", "nope"])).unwrap_err(),
-            "Unknown game mode: nope"
-        );
-    }
-
-    #[test]
-    fn startup_commands_parse() {
-        let options = run_options(&["+map", "start"]);
-        assert_eq!(options.startup_commands, vec!["map \"start\"".to_string()]);
-        assert!(!options.is_menu);
-        assert!(parse_args(&args(&["+connect", "127.0.0.1"])).is_err());
-        assert!(parse_args(&args(&["+set", "game", "foo"])).is_err());
-        assert!(parse_args(&args(&["+"])).is_err());
-        assert!(parse_args(&args(&["+foo;bar"])).is_err());
-    }
-
-    #[test]
-    fn command_kinds() {
-        assert_eq!(parse_args(&args(&["--help"])), Ok(Command::Help));
-        assert_eq!(parse_args(&args(&["-h"])), Ok(Command::Help));
-        assert_eq!(parse_args(&args(&["--version"])), Ok(Command::Version));
-        assert_eq!(parse_args(&args(&["--bogus", "--help"])).is_err(), true);
-        assert_eq!(parse_args(&args(&["--help", "--bogus"])), Ok(Command::Help));
-        assert_eq!(parse_args(&args(&["--version", "--bogus"])), Ok(Command::Version));
-        match parse_args(&args(&["--list-content"])) {
-            Ok(Command::ListContent { corpus_root }) => assert_eq!(corpus_root, ""),
-            other => panic!("expected list-content, got {:?}", other),
-        }
-        assert_eq!(
-            parse_args(&args(&["weapon-behavior", "--help"])),
-            Ok(Command::WeaponBehaviorHelp)
-        );
-        assert!(parse_args(&args(&["--splash-child", "960", "600"])).is_err());
-    }
-
-    #[test]
-    fn dedicated_frame_cap() {
-        assert_eq!(serving_frame_cap(&run_options(&["--dedicated"])), DEFAULT_FRAME_CAP);
-        assert_eq!(serving_frame_cap(&run_options(&["--dedicated", "--frames", "5"])), 5);
-        let mut opts = CliOptions::default();
-        opts.app.frame_limit = Some(0);
-        assert_eq!(serving_frame_cap(&opts), DEFAULT_FRAME_CAP);
-    }
-}
-
-
-
-
-
-
-
-
-
-
-

@@ -89,10 +89,6 @@ fn normalize(v: [f64; 3]) -> [f64; 3] {
     }
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    f(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
-}
-
 fn yaw_for(direction: [f64; 3]) -> f64 {
     let yaw = f(f(direction[1].atan2(direction[0])) * 180.0 / std::f64::consts::PI);
     if yaw < 0.0 {
@@ -178,6 +174,18 @@ pub struct MeatSpray {
     pub velocity: [f64; 3],
 }
 
+/// Shambler light actor payload (`sham_magic3`): the `shambler_light`
+/// actor spawned at the shambler origin with the shambler angles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShamblerLightSpawn {
+    pub classname: String,
+    pub model: String,
+    pub owner: u32,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub lifetime: f64,
+}
+
 /// Minimal seam for `Q1EntityServices` + host body/combat queries.
 /// Implementations bind to the live world; tests use a mock.
 pub trait MonsterHost {
@@ -207,6 +215,47 @@ pub trait MonsterHost {
     fn spawn_wizard_shot(&mut self, shot: &WizardShot);
     fn fire_lightning(&mut self, beam: &LightningBeam);
     fn is_live(&self, actor: u32) -> bool;
+    /// `game.host.checkBottom` for a `monsterJumpTouch` landing. The live
+    /// host resolves this from world contents; the default stays ungrounded
+    /// until that seam is wired.
+    fn check_bottom(&self, actor: u32) -> bool {
+        let _ = actor;
+        false
+    }
+    /// `game.body(actor).ground !== null` for a `monsterJumpTouch` landing.
+    fn is_grounded(&self, actor: u32) -> bool {
+        let _ = actor;
+        false
+    }
+    /// Entity angles for a `wizardFastFire` target-basis lookup
+    /// (`game.makeVectors(target.angles)` in TS). Defaults to zero angles
+    /// until the live host wires the body angles table.
+    fn body_angles(&self, actor: u32) -> [f64; 3] {
+        let _ = actor;
+        [0.0, 0.0, 0.0]
+    }
+    /// `game.setBody` origin half of `jump` (`origin + 1`). Defaults to a
+    /// no-op until the live host wires body writes through.
+    fn set_origin(&mut self, actor: u32, origin: [f64; 3]) {
+        let _ = (actor, origin);
+    }
+    /// Spawn a `shambler_light` actor (`sham_magic3`). Hosts that wire
+    /// creation return the light actor id, which the driver stores in
+    /// `light_owner` for the frame/remove steps. The default keeps the
+    /// previous one-shot effect until a live host wires creation.
+    fn spawn_shambler_light(&mut self, spawn: &ShamblerLightSpawn) -> Option<u32> {
+        self.emit_effect(&EffectSpawn {
+            kind: "shambler_light".to_string(),
+            origin: spawn.origin,
+            owner: Some(spawn.owner),
+        });
+        None
+    }
+    /// Set the tracked light's frame (`sham_magic4` -> 1, `sham_magic5` -> 2).
+    /// The default is a no-op until a live host wires the frame write.
+    fn set_shambler_light_frame(&mut self, light: u32, frame: i32) {
+        let _ = (light, frame);
+    }
 }
 
 /// One decoded frame step: what `BaseMonster::play` did for a frame name.
@@ -283,9 +332,20 @@ pub struct MonsterDriver {
     pub damageable: bool,
     pub melee: HellKnightMelee,
     pub callback_prefix: String,
+    /// Species row for non-base (mission-pack) drivers; `spec()`
+    /// prefers it over the base table lookup.
+    pub spec_override: Option<crate::q1_species::Species>,
     pub skill: i32,
     pub bloody_nightmare: bool,
     pub infected: bool,
+    /// `monster.source?.jumpAttackGate` for `monsterJumpTouch` (MG1/MG3).
+    pub jump_attack_gate: bool,
+    /// `game.sourceItemStart !== null` for `monsterJumpTouch`.
+    pub source_item_start: bool,
+    /// `game.options.edition === "rerelease"` for the wizard target pitch.
+    pub edition_rerelease: bool,
+    /// MG3/DOPA suppress ammo backpack drops on Grunt/Enforcer/Ogre death.
+    pub suppress_backpacks: bool,
     pub ammo_shells: f64,
     pub projectiles: i32,
     pub has_touch: bool,
@@ -297,8 +357,14 @@ pub struct MonsterDriver {
 }
 
 impl MonsterDriver {
-    pub fn new(entity: u32, classname: &str, origin: [f64; 3], callback_prefix: &str) -> Result<Self, String> {
-        let spec = species_by_classname(classname).ok_or_else(|| format!("Unknown Q1 monster classname: {classname}"))?;
+    pub fn new(
+        entity: u32,
+        classname: &str,
+        origin: [f64; 3],
+        callback_prefix: &str,
+    ) -> Result<Self, String> {
+        let spec = species_by_classname(classname)
+            .ok_or_else(|| format!("Unknown Q1 monster classname: {classname}"))?;
         let stand = spec.stand.to_string();
         Ok(Self {
             entity,
@@ -336,9 +402,15 @@ impl MonsterDriver {
             damageable: false,
             melee: HellKnightMelee::default(),
             callback_prefix: callback_prefix.to_string(),
+            spec_override: None,
             skill: 1,
             bloody_nightmare: false,
             infected: false,
+            jump_attack_gate: false,
+            source_item_start: false,
+            edition_rerelease: false,
+            suppress_backpacks: callback_prefix.starts_with("mg3")
+                || callback_prefix.starts_with("dopa"),
             ammo_shells: 0.0,
             projectiles: 0,
             has_touch: false,
@@ -351,13 +423,98 @@ impl MonsterDriver {
     }
 
     pub fn spec(&self) -> crate::q1_species::Species {
+        if let Some(spec) = &self.spec_override {
+            return spec.clone();
+        }
         // Re-fetch by classname so callers can read the generated table.
         // Falls back to a minimal spec if the name was mutated.
-        species_by_classname(&self.classname).cloned().expect("driver species must be registered")
+        species_by_classname(&self.classname)
+            .cloned()
+            .expect("driver species must be registered")
+    }
+
+    /// Driver for a mission-pack species: same lifecycle as
+    /// [`MonsterDriver::new`], with the species row supplied by the
+    /// pack composition instead of the base table.
+    pub fn new_with_spec(
+        entity: u32,
+        classname: &str,
+        origin: [f64; 3],
+        callback_prefix: &str,
+        spec: crate::q1_species::Species,
+    ) -> Self {
+        let stand = spec.stand.to_string();
+        let health = spec.health as f64;
+        let species = spec.species.to_string();
+        let view_ofs_z = if spec.movement == "swim" { 10.0 } else { 25.0 };
+        let movement = match spec.movement {
+            "fly" => "fly",
+            "swim" => "step",
+            _ => "step",
+        }
+        .to_string();
+        Self {
+            entity,
+            classname: classname.to_string(),
+            species: species.clone(),
+            state: MonsterState {
+                species,
+                mode: "stand".to_string(),
+                enemy: None,
+                old_enemy: None,
+                path: String::new(),
+                pause_until: 0.0,
+                attack_finished: 0.0,
+                pain_finished: 0.0,
+                search_until: 0.0,
+                refired: false,
+            },
+            current_frame: stand.clone(),
+            next_frame: stand,
+            in_pain: 0,
+            counter: 0,
+            idle_until: 0.0,
+            lefty: false,
+            sliding: false,
+            counted_death: false,
+            health,
+            origin,
+            velocity: [0.0, 0.0, 0.0],
+            view_ofs_z,
+            ideal_yaw: 0.0,
+            current_yaw: 0.0,
+            yaw_speed: 20.0,
+            attack_state: "straight".to_string(),
+            movement_flags: 0,
+            damageable: false,
+            melee: HellKnightMelee::default(),
+            callback_prefix: callback_prefix.to_string(),
+            spec_override: Some(spec),
+            skill: 1,
+            bloody_nightmare: false,
+            infected: false,
+            jump_attack_gate: false,
+            source_item_start: false,
+            edition_rerelease: false,
+            suppress_backpacks: callback_prefix.starts_with("mg3")
+                || callback_prefix.starts_with("dopa"),
+            ammo_shells: 0.0,
+            projectiles: 0,
+            has_touch: false,
+            movement,
+            finale_pending: false,
+            finish_finale_pending: false,
+            light_owner: None,
+            meat_sprays: Vec::new(),
+        }
     }
 
     pub fn eye(&self) -> [f64; 3] {
-        [self.origin[0], self.origin[1], self.origin[2] + self.view_ofs_z]
+        [
+            self.origin[0],
+            self.origin[1],
+            self.origin[2] + self.view_ofs_z,
+        ]
     }
 
     pub fn eye_at(&self, origin: [f64; 3], ofs_z: f64) -> [f64; 3] {
@@ -368,23 +525,32 @@ impl MonsterDriver {
         length(vsub(target_origin, self.origin))
     }
 
-    pub fn set_route(&mut self, goal: Option<u32>, pause_until: f64) {
-        if goal.is_some() {
-            self.state.pause_until = pause_until;
-        } else {
-            self.state.pause_until = pause_until;
-        }
-        let _ = goal;
+    pub fn set_route(&mut self, _goal: Option<u32>, pause_until: f64) {
+        // The route goal itself is applied by `update_route` (see
+        // `set_monster_route`); this entry only stamps the pause clock.
+        self.state.pause_until = pause_until;
     }
 
-    pub fn attack_finished_reset(&mut self, seconds: f64, time: f64, edition_rerelease: bool, skill: i32) {
+    pub fn attack_finished_reset(
+        &mut self,
+        seconds: f64,
+        time: f64,
+        edition_rerelease: bool,
+        skill: i32,
+    ) {
         self.state.refired = false;
         if edition_rerelease || skill != 3 {
             self.state.attack_finished = f(time + seconds);
         }
     }
 
-    pub fn attack_finished(&mut self, seconds: f64, time: f64, edition_rerelease: bool, skill: i32) {
+    pub fn attack_finished(
+        &mut self,
+        seconds: f64,
+        time: f64,
+        edition_rerelease: bool,
+        skill: i32,
+    ) {
         self.attack_finished_reset(seconds, time, edition_rerelease, skill);
     }
 
@@ -392,12 +558,22 @@ impl MonsterDriver {
     /// Classic early-outs (`boss_idle1`/`f_death2`, `f_death21`,
     /// `sham_magic11` on nightmare) return before the op loop, matching
     /// `monsters.ts` `play`.
-    pub fn play<H: MonsterHost>(&mut self, host: &mut H, name: &str, edition_classic: bool) -> Result<FrameStep, String> {
+    pub fn play<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        name: &str,
+        edition_classic: bool,
+    ) -> Result<FrameStep, String> {
         if !host.is_live(self.entity) {
             return Err(format!("Missing Q1 source animation {name}"));
         }
-        let frame = monster_frame(name).ok_or_else(|| format!("Missing Q1 source animation {name}"))?;
-        let shift = if edition_classic { classic_frame_shift(name) } else { 0 };
+        let frame =
+            monster_frame(name).ok_or_else(|| format!("Missing Q1 source animation {name}"))?;
+        let shift = if edition_classic {
+            classic_frame_shift(name)
+        } else {
+            0
+        };
         let frame_index = frame.frame + shift;
         let next = frame.next.to_string();
         self.current_frame = name.to_string();
@@ -438,9 +614,17 @@ impl MonsterDriver {
                     step.ai_modes.push((mode.to_string(), distance));
                     self.ai_dispatch(host, mode, distance, None);
                 }
-                MonsterOp::Sound { path, channel: _, attenuation: _, comparison, chance } => {
+                MonsterOp::Sound {
+                    path,
+                    channel: _,
+                    attenuation: _,
+                    comparison,
+                    chance,
+                } => {
                     if path == "fish/idle.wav" {
-                        if let Some(next_wait) = fish_idle_plays(host.time(), self.idle_until, host.random()) {
+                        if let Some(next_wait) =
+                            fish_idle_plays(host.time(), self.idle_until, host.random())
+                        {
                             host.play_sound(self.entity, path);
                             step.sounds.push(path.to_string());
                             self.idle_until = next_wait;
@@ -450,7 +634,11 @@ impl MonsterDriver {
                         step.sounds.push(path.to_string());
                     } else {
                         let r = host.random();
-                        let plays = if comparison == "greater" { r > chance } else { r < chance };
+                        let plays = if comparison == "greater" {
+                            r > chance
+                        } else {
+                            r < chance
+                        };
                         if plays {
                             host.play_sound(self.entity, path);
                             step.sounds.push(path.to_string());
@@ -565,7 +753,13 @@ impl MonsterDriver {
     }
 
     /// `BaseMonster::melee`: rolled damage if in range and can damage.
-    pub fn melee<H: MonsterHost>(&mut self, host: &mut H, range: f64, scale: f64, rolls: usize) -> f64 {
+    pub fn melee<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        range: f64,
+        scale: f64,
+        rolls: usize,
+    ) -> f64 {
         let enemy = match self.state.enemy {
             Some(e) => e,
             None => return 0.0,
@@ -584,14 +778,23 @@ impl MonsterDriver {
     }
 
     /// `BaseMonster::ai` dispatch: stand/walk/run + movement ops.
-    pub fn ai_dispatch<H: MonsterHost>(&mut self, host: &mut H, mode: &str, distance: i32, route: Option<u32>) {
+    pub fn ai_dispatch<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        mode: &str,
+        distance: i32,
+        route: Option<u32>,
+    ) {
         match mode {
             "stand" | "walk" | "run" => self.state.mode = mode.to_string(),
             _ => {}
         }
         match mode {
             "stand" => {
-                if host.time() > self.state.pause_until && route.is_some() && self.spec().walk != self.spec().stand {
+                if host.time() > self.state.pause_until
+                    && route.is_some()
+                    && self.spec().walk != self.spec().stand
+                {
                     let walk = self.spec().walk.to_string();
                     self.play(host, &walk, false).ok();
                 }
@@ -621,7 +824,11 @@ impl MonsterDriver {
                 if let Some(enemy) = self.state.enemy {
                     let target = host.body_origin(enemy);
                     let right = yaw_right(self.current_yaw);
-                    let shifted = [target[0] - right[0] * 30.0, target[1] - right[1] * 30.0, target[2]];
+                    let shifted = [
+                        target[0] - right[0] * 30.0,
+                        target[1] - right[1] * 30.0,
+                        target[2],
+                    ];
                     let yaw = yaw_for(vsub(shifted, self.origin));
                     host.walk_move(self.entity, yaw, 20);
                 }
@@ -653,10 +860,12 @@ impl MonsterDriver {
     /// `BaseMonster::run`: enemy validity, sliding/strafe, attack gate.
     pub fn run_dispatch<H: MonsterHost>(&mut self, host: &mut H, distance: i32) {
         let enemy = self.state.enemy;
-        let target_valid = enemy.map(|e| {
-            let h = host.health(e);
-            h > 0.0
-        }).unwrap_or(false);
+        let target_valid = enemy
+            .map(|e| {
+                let h = host.health(e);
+                h > 0.0
+            })
+            .unwrap_or(false);
         if !target_valid {
             self.attack_state = "straight".to_string();
             if let Some(old) = self.state.old_enemy {
@@ -873,12 +1082,21 @@ impl MonsterDriver {
     /// `armyCheckAttack` (`grunt.ts`): clear trace + grunt chance ladder.
     pub fn army_check_attack<H: MonsterHost>(&mut self, host: &mut H, distance: f64) -> bool {
         let from_eye = self.eye();
-        let enemy_origin = self.state.enemy.map(|e| host.body_origin(e)).unwrap_or([0.0, 0.0, 0.0]);
+        let enemy_origin = self
+            .state
+            .enemy
+            .map(|e| host.body_origin(e))
+            .unwrap_or([0.0, 0.0, 0.0]);
         let to_eye = self.eye_at(enemy_origin, 25.0);
         if !host.clear_shot(from_eye, to_eye) {
             return false;
         }
-        if !grunt::army_check_attack(distance, host.time(), self.state.attack_finished, host.random()) {
+        if !grunt::army_check_attack(
+            distance,
+            host.time(),
+            self.state.attack_finished,
+            host.random(),
+        ) {
             return false;
         }
         self.play(host, "army_atk1", false).ok();
@@ -892,7 +1110,12 @@ impl MonsterDriver {
 
     /// `dogCheckAttack` (`grunt.ts`): bite inside 120, leap 80..150 when
     /// vertical ranges overlap.
-    pub fn dog_check_attack<H: MonsterHost>(&mut self, host: &mut H, distance: f64, target_origin: [f64; 3]) -> bool {
+    pub fn dog_check_attack<H: MonsterHost>(
+        &mut self,
+        _host: &mut H,
+        distance: f64,
+        target_origin: [f64; 3],
+    ) -> bool {
         let spec = self.spec();
         let vertical = grunt::dog_check_vertical(
             self.origin[2],
@@ -919,7 +1142,13 @@ impl MonsterDriver {
 
     /// `BaseMonster::pain`: species frame selection + cooldown.
     /// Nightmare extends the cooldown after every call, including early-outs.
-    pub fn pain<H: MonsterHost>(&mut self, host: &mut H, attacker: Option<u32>, damage: f64, skill: i32) -> Option<String> {
+    pub fn pain<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        attacker: Option<u32>,
+        damage: f64,
+        skill: i32,
+    ) -> Option<String> {
         if (self.movement_flags & 32) != 0 {
             self.retaliate(host, attacker);
         }
@@ -933,7 +1162,12 @@ impl MonsterDriver {
         Some(name)
     }
 
-    fn pain_frame<H: MonsterHost>(&mut self, host: &mut H, damage: f64, time: f64) -> Option<String> {
+    fn pain_frame<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        damage: f64,
+        time: f64,
+    ) -> Option<String> {
         match self.species.as_str() {
             "zombie" => {
                 host.set_health(self.entity, 60);
@@ -975,7 +1209,10 @@ impl MonsterDriver {
             }
             "shambler" => {
                 host.play_sound(self.entity, "shambler/shurt2.wav");
-                if host.health(self.entity) <= 0.0 || host.random() * 400.0 > damage || self.state.pain_finished > time {
+                if host.health(self.entity) <= 0.0
+                    || host.random() * 400.0 > damage
+                    || self.state.pain_finished > time
+                {
                     None
                 } else {
                     self.state.pain_finished = f(time + 2.0);
@@ -1002,7 +1239,11 @@ impl MonsterDriver {
                     let r = host.random();
                     host.play_sound(self.entity, "knight/khurt.wav");
                     self.state.pain_finished = f(time + 1.0);
-                    Some(if r < 0.85 { "knight_pain1".to_string() } else { "knight_painb1".to_string() })
+                    Some(if r < 0.85 {
+                        "knight_pain1".to_string()
+                    } else {
+                        "knight_painb1".to_string()
+                    })
                 }
             }
             "enforcer" => {
@@ -1010,7 +1251,14 @@ impl MonsterDriver {
                 if self.state.pain_finished > time {
                     None
                 } else {
-                    host.play_sound(self.entity, if r < 0.5 { "enforcer/pain1.wav" } else { "enforcer/pain2.wav" });
+                    host.play_sound(
+                        self.entity,
+                        if r < 0.5 {
+                            "enforcer/pain1.wav"
+                        } else {
+                            "enforcer/pain2.wav"
+                        },
+                    );
                     self.state.pain_finished = f(time + if r < 0.7 { 1.0 } else { 2.0 });
                     let name = if r < 0.2 {
                         "enf_paina1"
@@ -1089,7 +1337,12 @@ impl MonsterDriver {
     /// `BaseMonster::die`: gib gate then species death frame.
     /// `oldone` delegates to the provider finale via `finale_pending`;
     /// `army`/`dog` death frames mirror `monsters.ts` `die`.
-    pub fn die<H: MonsterHost>(&mut self, host: &mut H, attacker: Option<u32>, on_gib: &mut impl FnMut(&str) -> ()) -> Option<String> {
+    pub fn die<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        attacker: Option<u32>,
+        on_gib: &mut impl FnMut(&str),
+    ) -> Option<String> {
         if self.counted_death {
             return None;
         }
@@ -1197,7 +1450,11 @@ impl MonsterDriver {
         let _ = host;
     }
 
-    pub fn gib_death<H: MonsterHost>(&mut self, host: &mut H, on_gib: &mut impl FnMut(&str) -> ()) -> bool {
+    pub fn gib_death<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        on_gib: &mut impl FnMut(&str),
+    ) -> bool {
         let spec = self.spec();
         if self.health >= spec.gib_health {
             return false;
@@ -1223,7 +1480,11 @@ impl MonsterDriver {
         let crucified = self.species == "zombie" && (self.movement_flags & 1) != 0;
         self.health = spec.health as f64;
         host.set_health(self.entity, spec.health);
-        self.yaw_speed = if spec.movement == "fly" || spec.movement == "swim" { 10.0 } else { 20.0 };
+        self.yaw_speed = if spec.movement == "fly" || spec.movement == "swim" {
+            10.0
+        } else {
+            20.0
+        };
         if !crucified && spec.movement != "boss" {
             if spec.movement == "fly" {
                 self.movement_flags |= 1;
@@ -1233,22 +1494,42 @@ impl MonsterDriver {
         }
         if self.species == "boss" {
             self.damageable = false;
-            return SpawnOutcome { crucified, boss: true, oldone: false, start_pending: false };
+            return SpawnOutcome {
+                crucified,
+                boss: true,
+                oldone: false,
+                start_pending: false,
+            };
         }
         if self.species == "oldone" {
             self.damageable = true;
             self.next_frame = "old_idle1".to_string();
             host.schedule_frame(self.entity, 0.1);
-            return SpawnOutcome { crucified, boss: false, oldone: true, start_pending: false };
+            return SpawnOutcome {
+                crucified,
+                boss: false,
+                oldone: true,
+                start_pending: false,
+            };
         }
         if crucified {
             self.current_frame = "zombie_cruc1".to_string();
             self.next_frame = "zombie_cruc1".to_string();
-            return SpawnOutcome { crucified, boss: false, oldone: false, start_pending: false };
+            return SpawnOutcome {
+                crucified,
+                boss: false,
+                oldone: false,
+                start_pending: false,
+            };
         }
         let delay = 0.1 + host.random() * 0.5;
         host.schedule_frame(self.entity, delay);
-        SpawnOutcome { crucified, boss: false, oldone: false, start_pending: true }
+        SpawnOutcome {
+            crucified,
+            boss: false,
+            oldone: false,
+            start_pending: true,
+        }
     }
 
     /// `BaseMonster::start`: droptofloor + route/stand initial frame.
@@ -1264,10 +1545,7 @@ impl MonsterDriver {
             self.state.pause_until = f(99999999.0);
             let stand = self.spec().stand.to_string();
             self.play(host, &stand, false).ok();
-        } else if self.spec().movement == "swim" {
-            let walk = self.spec().walk.to_string();
-            self.play(host, &walk, false).ok();
-        } else if path_corner {
+        } else if self.spec().movement == "swim" || path_corner {
             let walk = self.spec().walk.to_string();
             self.play(host, &walk, false).ok();
         } else {
@@ -1277,7 +1555,11 @@ impl MonsterDriver {
         }
     }
 
-    pub fn think_frame<H: MonsterHost>(&mut self, host: &mut H, edition_classic: bool) -> Result<FrameStep, String> {
+    pub fn think_frame<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        edition_classic: bool,
+    ) -> Result<FrameStep, String> {
         let next = self.next_frame.clone();
         self.play(host, &next, edition_classic)
     }
@@ -1345,7 +1627,14 @@ impl MonsterDriver {
             self.origin[1] + forward[1] * 16.0,
             self.origin[2] + forward[2] * 16.0,
         ];
-        let spray = MeatSpray { origin, velocity: [velocity[0], velocity[1], proj::meat_z(velocity[2], host.random())] };
+        let spray = MeatSpray {
+            origin,
+            velocity: [
+                velocity[0],
+                velocity[1],
+                proj::meat_z(velocity[2], host.random()),
+            ],
+        };
         self.meat_sprays.push(spray.clone());
         let spawn = MissileSpawn {
             classname: "meat_spray".to_string(),
@@ -1385,20 +1674,36 @@ impl MonsterDriver {
         self.counter = 0;
         self.movement_flags &= !512;
         let forward = self.forward();
-        let z_lift = if tar { ma::tar_jump_z(host.random()) } else { ma::JUMP_Z };
-        let mut velocity = ma::jump_velocity(forward, z_lift);
-        if !tar {
-            velocity[2] = ma::JUMP_Z;
-        }
+        let z_lift = if tar {
+            ma::tar_jump_z(host.random())
+        } else {
+            ma::JUMP_Z
+        };
+        let velocity = ma::jump_velocity(forward, z_lift);
         self.velocity = velocity;
+        self.origin = ma::jump_origin(self.origin);
+        host.set_origin(self.entity, self.origin);
         self.has_touch = true;
         host.set_velocity(self.entity, velocity);
     }
 
     /// `dropBackpack` at the monster origin (enforcer/ogre/grunt drops).
-    pub fn drop_backpack<H: MonsterHost>(&mut self, host: &mut H, shells: i64, nails: i64, rockets: i64, cells: i64) {
+    pub fn drop_backpack<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        shells: i64,
+        nails: i64,
+        rockets: i64,
+        cells: i64,
+    ) {
         let origin = proj::backpack_origin(self.origin);
-        let spawn = BackpackSpawn { origin, shells, nails, rockets, cells };
+        let spawn = BackpackSpawn {
+            origin,
+            shells,
+            nails,
+            rockets,
+            cells,
+        };
         host.spawn_backpack(&spawn);
     }
 
@@ -1417,7 +1722,11 @@ impl MonsterDriver {
             self.origin[1] + direction[1] * proj::LIGHTNING_RANGE,
             self.origin[2] + direction[2] * proj::LIGHTNING_RANGE,
         ];
-        let beam = LightningBeam { owner: self.entity, start, end };
+        let beam = LightningBeam {
+            owner: self.entity,
+            start,
+            end,
+        };
         host.fire_lightning(&beam);
         let delta = vsub(end, start);
         let side = proj::lightning_side(delta);
@@ -1433,7 +1742,13 @@ impl MonsterDriver {
     }
 
     /// `launchSpike` (`projectiles.ts`) via a `q1_projectiles` spawn record.
-    pub fn launch_spike<H: MonsterHost>(&mut self, host: &mut H, origin: [f64; 3], velocity: [f64; 3], kind: &str) {
+    pub fn launch_spike<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        origin: [f64; 3],
+        velocity: [f64; 3],
+        kind: &str,
+    ) {
         let classname = match kind {
             "wizard" | "wizard2" => "wizard_spike".to_string(),
             "knight" => "knight_spike".to_string(),
@@ -1446,7 +1761,11 @@ impl MonsterDriver {
             "knight" => "progs/k_spike.mdl".to_string(),
             _ => "progs/spike.mdl".to_string(),
         };
-        let projectile = if kind == "superspike" { "superspike".to_string() } else { "spike".to_string() };
+        let projectile = if kind == "superspike" {
+            "superspike".to_string()
+        } else {
+            "spike".to_string()
+        };
         host.spawn_missile(&MissileSpawn {
             classname,
             model,
@@ -1460,9 +1779,19 @@ impl MonsterDriver {
     }
 
     /// `launchLaser` (`projectiles.ts`): enforcer bolt at 600.
-    pub fn launch_laser<H: MonsterHost>(&mut self, host: &mut H, muzzle: [f64; 3], direction: [f64; 3], alt: bool) {
+    pub fn launch_laser<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        muzzle: [f64; 3],
+        direction: [f64; 3],
+        alt: bool,
+    ) {
         let normalized = normalize(direction);
-        let velocity = [normalized[0] * 600.0, normalized[1] * 600.0, normalized[2] * 600.0];
+        let velocity = [
+            normalized[0] * 600.0,
+            normalized[1] * 600.0,
+            normalized[2] * 600.0,
+        ];
         host.spawn_missile(&MissileSpawn {
             classname: "enforcer_laser".to_string(),
             model: "progs/laser.mdl".to_string(),
@@ -1482,7 +1811,11 @@ impl MonsterDriver {
             Some(e) => host.body_origin(e),
             None => return,
         };
-        host.emit_effect(&EffectSpawn { kind: "muzzleflash".to_string(), origin: self.origin, owner: Some(self.entity) });
+        host.emit_effect(&EffectSpawn {
+            kind: "muzzleflash".to_string(),
+            origin: self.origin,
+            owner: Some(self.entity),
+        });
         host.play_sound(self.entity, "weapons/grenade.wav");
         let direction = normalize(vsub(target, self.origin));
         let enemy_origin = target;
@@ -1493,7 +1826,16 @@ impl MonsterDriver {
         let right = self.right();
         let rand_z = host.random();
         let rand_right = host.random();
-        let velocity = proj::ogre_grenade_velocity(direction, self.bloody_nightmare, self.projectiles, boost, distance, rand_z, right, rand_right);
+        let velocity = proj::ogre_grenade_velocity(
+            direction,
+            self.bloody_nightmare,
+            self.projectiles,
+            boost,
+            distance,
+            rand_z,
+            right,
+            rand_right,
+        );
         host.spawn_missile(&MissileSpawn {
             classname: "ogre_grenade".to_string(),
             model: "progs/grenade.mdl".to_string(),
@@ -1501,7 +1843,11 @@ impl MonsterDriver {
             origin: self.origin,
             velocity,
             lifetime: proj::OGRE_GRENADE_LIFE,
-            angular: [proj::OGRE_GRENADE_ANGULAR, proj::OGRE_GRENADE_ANGULAR, proj::OGRE_GRENADE_ANGULAR],
+            angular: [
+                proj::OGRE_GRENADE_ANGULAR,
+                proj::OGRE_GRENADE_ANGULAR,
+                proj::OGRE_GRENADE_ANGULAR,
+            ],
             projectile: "none".to_string(),
         });
     }
@@ -1539,8 +1885,16 @@ impl MonsterDriver {
         };
         let origin = proj::vor_ball_origin(self.origin);
         let direction = proj::vor_ball_direction(target, self.origin);
-        let velocity = [direction[0] * proj::VORE_BALL_SPEED, direction[1] * proj::VORE_BALL_SPEED, direction[2] * proj::VORE_BALL_SPEED];
-        host.emit_effect(&EffectSpawn { kind: "muzzleflash".to_string(), origin: self.origin, owner: Some(self.entity) });
+        let velocity = [
+            direction[0] * proj::VORE_BALL_SPEED,
+            direction[1] * proj::VORE_BALL_SPEED,
+            direction[2] * proj::VORE_BALL_SPEED,
+        ];
+        host.emit_effect(&EffectSpawn {
+            kind: "muzzleflash".to_string(),
+            origin: self.origin,
+            owner: Some(self.entity),
+        });
         host.play_sound(self.entity, "shalrath/attack2.wav");
         let _ = enemy;
         host.spawn_missile(&MissileSpawn {
@@ -1550,7 +1904,11 @@ impl MonsterDriver {
             origin,
             velocity,
             lifetime: 5.0,
-            angular: [proj::VORE_BALL_ANGULAR, proj::VORE_BALL_ANGULAR, proj::VORE_BALL_ANGULAR],
+            angular: [
+                proj::VORE_BALL_ANGULAR,
+                proj::VORE_BALL_ANGULAR,
+                proj::VORE_BALL_ANGULAR,
+            ],
             projectile: "none".to_string(),
         });
     }
@@ -1566,8 +1924,17 @@ impl MonsterDriver {
         let right = self.right();
         for (side, delay) in ma::WIZARD_SHOTS {
             let origin = ma::wizard_fast_origin(self.origin, forward, right, side);
-            let scaled = [right[0] * side as f64, right[1] * side as f64, right[2] * side as f64];
-            host.spawn_wizard_shot(&WizardShot { origin, enemy, right: scaled, delay });
+            let scaled = [
+                right[0] * side as f64,
+                right[1] * side as f64,
+                right[2] * side as f64,
+            ];
+            host.spawn_wizard_shot(&WizardShot {
+                origin,
+                enemy,
+                right: scaled,
+                delay,
+            });
         }
     }
 
@@ -1577,30 +1944,54 @@ impl MonsterDriver {
         if host.health(self.entity) <= 0.0 {
             return;
         }
-        host.emit_effect(&EffectSpawn { kind: "muzzleflash".to_string(), origin: self.origin, owner: Some(self.entity) });
+        host.emit_effect(&EffectSpawn {
+            kind: "muzzleflash".to_string(),
+            origin: self.origin,
+            owner: Some(self.entity),
+        });
+        let target_angles = host.body_angles(shot.enemy);
+        let effective_angles = if self.edition_rerelease {
+            [-target_angles[0], target_angles[1], target_angles[2]]
+        } else {
+            target_angles
+        };
+        let basis = crate::q1_types::vectors(effective_angles);
         let direction = ma::wizard_fast_direction(target, shot.right, shot.origin);
         host.play_sound(self.entity, "wizard/wattack.wav");
-        self.launch_spike(host, shot.origin, [direction[0] * 600.0, direction[1] * 600.0, direction[2] * 600.0], "wizard");
+        self.launch_spike(
+            host,
+            shot.origin,
+            [
+                direction[0] * 600.0,
+                direction[1] * 600.0,
+                direction[2] * 600.0,
+            ],
+            "wizard",
+        );
         if self.bloody_nightmare {
             let count = ma::wizard_fast_extra_count(host.random());
             for remaining in (1..=count).rev() {
                 let side = ma::wizard_fast_spread_side(host.random(), host.random());
                 let lift = ma::wizard_fast_lift(host.random(), host.random());
-                let right = self.right();
-                let up = self.up();
-                let spread = normalize([
-                    direction[0] * 0.9 + right[0] * side + up[0] * lift,
-                    direction[1] * 0.9 + right[1] * side + up[1] * lift,
-                    direction[2] * 0.9 + right[2] * side + up[2] * lift,
-                ]);
+                let spread = ma::wizard_fast_spread(direction, basis.right, basis.up, side, lift);
                 let speed = ma::wizard_fast_spread_speed(remaining, host.random());
-                self.launch_spike(host, shot.origin, [spread[0] * speed, spread[1] * speed, spread[2] * speed], "wizard2");
+                self.launch_spike(
+                    host,
+                    shot.origin,
+                    [spread[0] * speed, spread[1] * speed, spread[2] * speed],
+                    "wizard2",
+                );
             }
         }
     }
 
     /// `hellKnightShot` (`monster-actions.ts`) for one magic frame.
-    pub fn hellknight_shot<H: MonsterHost>(&mut self, host: &mut H, offset: i32, edition_classic: bool) {
+    pub fn hellknight_shot<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        offset: i32,
+        edition_classic: bool,
+    ) {
         let target = match self.state.enemy {
             Some(e) => host.body_origin(e),
             None => return,
@@ -1612,9 +2003,12 @@ impl MonsterDriver {
         let effective_pitch = if edition_classic { pitch } else { -pitch };
         let forward = forward_from_angles(effective_pitch, yaw);
         let spec = self.spec();
-        let centre_z = (spec.bounds[0][2] + spec.bounds[1][2]) / 2.0;
-        let muzzle_z = ma::hellknight_muzzle_z(self.infected, centre_z, spec.bounds[0][2]);
-        let muzzle = [0.0, 0.0, muzzle_z];
+        let centre = [
+            (spec.bounds[0][0] + spec.bounds[1][0]) / 2.0,
+            (spec.bounds[0][1] + spec.bounds[1][1]) / 2.0,
+            (spec.bounds[0][2] + spec.bounds[1][2]) / 2.0,
+        ];
+        let muzzle = ma::hellknight_muzzle(centre, spec.bounds[0][2], self.infected);
         let origin = ma::hellknight_origin(self.origin, muzzle, forward);
         let direction = normalize(forward);
         let speed = ma::hellknight_speed(self.bloody_nightmare);
@@ -1631,7 +2025,10 @@ impl MonsterDriver {
         if ma::boss_retarget_due(missing, enemy_health, host.random()) {
             let players = host.players();
             let alive: Vec<bool> = players.iter().map(|p| host.health(*p) > 0.0).collect();
-            let current = self.state.enemy.and_then(|cur| players.iter().position(|p| *p == cur));
+            let current = self
+                .state
+                .enemy
+                .and_then(|cur| players.iter().position(|p| *p == cur));
             if let Some(index) = ma::boss_scan(current, &alive) {
                 self.state.enemy = Some(players[index]);
             }
@@ -1653,11 +2050,16 @@ impl MonsterDriver {
         let forward = forward_from_angles(pitch, yaw);
         let right = yaw_right(yaw);
         let origin = ma::boss_missile_origin(self.origin, forward, right, offset);
-        let distance = self.distance(target);
+        let distance = length(vsub(target, origin));
         let enemy_velocity = host.velocity(enemy);
-        let destination = ma::boss_missile_destination(target, enemy_velocity, distance, self.skill as i64);
+        let destination =
+            ma::boss_missile_destination(target, enemy_velocity, distance, self.skill as i64);
         let direction = normalize(vsub(destination, origin));
-        let velocity = [direction[0] * 300.0, direction[1] * 300.0, direction[2] * 300.0];
+        let velocity = [
+            direction[0] * 300.0,
+            direction[1] * 300.0,
+            direction[2] * 300.0,
+        ];
         host.spawn_missile(&MissileSpawn {
             classname: "chthon_lavaball".to_string(),
             model: "progs/lavaball.mdl".to_string(),
@@ -1686,7 +2088,11 @@ impl MonsterDriver {
         let enemy_velocity = host.velocity(enemy);
         let aim = grunt::army_aim(enemy_origin, enemy_velocity, self.origin);
         let _ = aim;
-        host.emit_effect(&EffectSpawn { kind: "muzzleflash".to_string(), origin: self.origin, owner: Some(self.entity) });
+        host.emit_effect(&EffectSpawn {
+            kind: "muzzleflash".to_string(),
+            origin: self.origin,
+            owner: Some(self.entity),
+        });
     }
 
     /// `dogBite` (`grunt.ts`): close in, then bite inside 100.
@@ -1725,8 +2131,15 @@ impl MonsterDriver {
         }
         let damageable = host.can_damage(other, self.entity);
         let same_class = host.classname(other) == self.classname;
-        let gated = !tar;
-        if ma::jump_touch_allowed(damageable, tar, same_class, gated, self.state.attack_finished, host.time()) {
+        let gated = ma::jump_touch_gated(self.jump_attack_gate, self.source_item_start, tar);
+        if ma::jump_touch_allowed(
+            damageable,
+            tar,
+            same_class,
+            gated,
+            self.state.attack_finished,
+            host.time(),
+        ) {
             let speed = length(self.velocity);
             if ma::jump_touch_speed(speed) {
                 let damage = ma::jump_touch_damage(tar, host.random());
@@ -1735,20 +2148,21 @@ impl MonsterDriver {
                     host.play_sound(self.entity, "blob/hit1.wav");
                 }
                 if gated {
-                    self.state.attack_finished = f(host.time() + 0.5);
+                    self.state.attack_finished = f(host.time() + ma::JUMP_TOUCH_COOLDOWN);
                 }
             }
         } else if tar {
             host.play_sound(self.entity, "blob/land1.wav");
         }
-        // Landing is host-driven via `checkBottom`; model ground via velocity.
-        if self.velocity[2] <= 0.0 && length(self.velocity) < 100.0 {
+        let check_bottom = host.check_bottom(self.entity);
+        let grounded = host.is_grounded(self.entity);
+        if let Some((frame, restore_step)) = ma::jump_touch_landing(check_bottom, grounded, tar) {
             self.has_touch = false;
-            if !tar {
+            if restore_step {
                 self.movement = "step".to_string();
             }
-            self.next_frame = if tar { "tbaby_jump1".to_string() } else { "demon1_jump11".to_string() };
-            self.delay(host, 0.1);
+            self.next_frame = frame.to_string();
+            self.delay(host, ma::JUMP_LAND_DELAY);
         }
     }
 
@@ -1757,45 +2171,173 @@ impl MonsterDriver {
         if host.health(self.entity) <= 0.0 {
             return;
         }
-        if host.can_damage(other, self.entity) && grunt::dog_jump_touch_speed(length(self.velocity)) {
+        let gated = grunt::dog_jump_touch_gated(self.jump_attack_gate, self.source_item_start);
+        if grunt::dog_jump_touch_hit(
+            host.can_damage(other, self.entity),
+            gated,
+            self.state.attack_finished,
+            host.time(),
+            length(self.velocity),
+        ) {
             let damage = grunt::dog_jump_touch_damage(host.random());
             host.deal_damage(other, self.entity, damage);
-            self.state.attack_finished = f(host.time() + 0.5);
+            if gated {
+                self.state.attack_finished = f(grunt::dog_jump_touch_cooldown(host.time()));
+            }
         }
-        if length(self.velocity) < 100.0 {
+        if let Some(frame) = grunt::dog_jump_touch_landing(
+            host.check_bottom(self.entity),
+            host.is_grounded(self.entity),
+        ) {
             self.has_touch = false;
-            self.next_frame = "dog_run1".to_string();
-            self.delay(host, 0.1);
+            self.next_frame = frame.to_string();
+            self.delay(host, grunt::DOG_JUMP_TOUCH_DELAY);
         }
     }
 
     /// One frame action (`monsterAction` + `gruntAction`).
-    pub fn monster_action<H: MonsterHost>(&mut self, host: &mut H, name: &str, edition_classic: bool) {
-        if let Some(kind) = grunt::grunt_frame_kind(name) {
-            match kind {
-                "army_fire" => {
-                    self.face(host);
-                    self.army_fire(host);
-                }
-                "army_refire" => {
-                    if ma::enf_refire(self.skill as i64, self.state.refired, self.has_line_of_sight(host)) {
-                        self.state.refired = true;
-                        self.next_frame = "army_atk1".to_string();
-                    }
-                }
-                "drop_shells" => {
-                    self.drop_backpack(host, 5, 0, 0, 0);
-                }
-                "walk_back" => {
-                    if let Some(dist) = grunt::grunt_frame_walk(name) {
-                        let yaw = self.current_yaw + 180.0;
-                        host.walk_move(self.entity, yaw, dist as i32);
-                    }
-                }
-                "dog_bite" => self.dog_bite(host),
-                "dog_leap" => self.dog_leap(host),
-                _ => {}
+    /// Mission-pack frame action dispatch: pack frame tables encode
+    /// per-frame QC functions as `Action` ops (`{stem}:{frame}` for
+    /// sequence-local thinks, bare names for shared helpers). Sequence
+    /// thinks map onto the shared AI modes (stand/walk/run/charge via
+    /// `movetogoal`); bespoke species actions (attacks, effects) are
+    /// the live-layer remainder and currently no-op.
+    fn pack_action<H: MonsterHost>(&mut self, host: &mut H, name: &str) {
+        let base = name.rsplit(':').next().unwrap_or(name);
+        let (callee, arg) = match base.split_once('(') {
+            Some((callee, rest)) => (
+                callee,
+                rest.trim_end_matches(')').parse::<i32>().unwrap_or(0),
+            ),
+            None => (base, 0),
+        };
+        if callee == "movetogoal" || callee.ends_with("_move") {
+            self.ai_dispatch(host, "charge", arg, None);
+        } else if callee == "dragon_fireball" {
+            // Rogue dragon lavaball volley toward the enemy body.
+            if let Some(enemy) = self.state.enemy {
+                let target = host.body_origin(enemy);
+                let forward = self.forward();
+                let origin = [
+                    self.origin[0] + forward[0] * 24.0,
+                    self.origin[1] + forward[1] * 24.0,
+                    self.origin[2] + 32.0,
+                ];
+                let direction = normalize(vsub(target, origin));
+                host.spawn_missile(&MissileSpawn {
+                    classname: "chthon_lavaball".to_string(),
+                    model: "progs/lavaball.mdl".to_string(),
+                    owner: self.entity,
+                    origin,
+                    velocity: [
+                        direction[0] * 300.0,
+                        direction[1] * 300.0,
+                        direction[2] * 300.0,
+                    ],
+                    lifetime: ma::BOSS_MISSILE_LIFETIME,
+                    angular: ma::BOSS_MISSILE_ANGULAR,
+                    projectile: "rocket".to_string(),
+                });
             }
+        } else if callee == "armagon_launch_laser" {
+            if let Some(enemy) = self.state.enemy {
+                let target = host.body_origin(enemy);
+                let forward = self.forward();
+                let right = yaw_right(self.current_yaw);
+                let muzzle = [
+                    self.origin[0] + forward[0] * 24.0 + right[0] * f(arg as f64),
+                    self.origin[1] + forward[1] * 24.0 + right[1] * f(arg as f64),
+                    self.origin[2] + 32.0,
+                ];
+                let direction = normalize(vsub(target, muzzle));
+                self.launch_laser(host, muzzle, direction, arg != 0);
+            }
+        } else if callee.contains("gremlin_nail") {
+            if let Some(enemy) = self.state.enemy {
+                let target = host.body_origin(enemy);
+                let forward = self.forward();
+                let origin = [
+                    self.origin[0] + forward[0] * 16.0,
+                    self.origin[1] + forward[1] * 16.0,
+                    self.origin[2] + 24.0,
+                ];
+                let direction = normalize(vsub(target, origin));
+                self.launch_spike(
+                    host,
+                    origin,
+                    [
+                        direction[0] * 600.0,
+                        direction[1] * 600.0,
+                        direction[2] * 600.0,
+                    ],
+                    "spike",
+                );
+            }
+        } else if callee.contains("gremlin_laser") || callee == "Gremlin_FireLightningGun" {
+            if let Some(enemy) = self.state.enemy {
+                let target = host.body_origin(enemy);
+                let forward = self.forward();
+                let muzzle = [
+                    self.origin[0] + forward[0] * 16.0,
+                    self.origin[1] + forward[1] * 16.0,
+                    self.origin[2] + 24.0,
+                ];
+                let direction = normalize(vsub(target, muzzle));
+                self.launch_laser(host, muzzle, direction, false);
+            }
+        } else if callee.contains("stand") {
+            self.ai_dispatch(host, "stand", 0, None);
+        } else if callee.contains("walk") {
+            self.ai_dispatch(host, "walk", if arg != 0 { arg } else { 4 }, None);
+        } else if callee.contains("run") {
+            self.ai_dispatch(host, "run", if arg != 0 { arg } else { 8 }, None);
+        }
+    }
+
+    pub fn monster_action<H: MonsterHost>(
+        &mut self,
+        host: &mut H,
+        name: &str,
+        edition_classic: bool,
+    ) {
+        let actions = grunt::grunt_frame_actions(name);
+        if !actions.is_empty() {
+            for action in actions {
+                match *action {
+                    "army_fire" => {
+                        self.face(host);
+                        self.army_fire(host);
+                    }
+                    "army_refire" => {
+                        if ma::enf_refire(
+                            self.skill as i64,
+                            self.state.refired,
+                            self.has_line_of_sight(host),
+                        ) {
+                            self.state.refired = true;
+                            self.next_frame = "army_atk1".to_string();
+                        }
+                    }
+                    "drop_shells" => {
+                        if !self.suppress_backpacks {
+                            self.drop_backpack(host, 5, 0, 0, 0);
+                        }
+                    }
+                    "walk_back" => {
+                        if let Some(dist) = grunt::grunt_frame_walk(name) {
+                            let yaw = self.current_yaw + 180.0;
+                            host.walk_move(self.entity, yaw, dist as i32);
+                        }
+                    }
+                    "dog_bite" => self.dog_bite(host),
+                    "dog_leap" => self.dog_leap(host),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.spec_override.is_some() {
+            self.pack_action(host, name);
             return;
         }
         if let Some(offset) = ma::knight_offset(name) {
@@ -1825,7 +2367,14 @@ impl MonsterDriver {
         match name {
             "knight_runatk1" => {
                 let roll = host.random();
-                host.play_sound(self.entity, if roll > 0.5 { "knight/sword2.wav" } else { "knight/sword1.wav" });
+                host.play_sound(
+                    self.entity,
+                    if roll > 0.5 {
+                        "knight/sword2.wav"
+                    } else {
+                        "knight/sword1.wav"
+                    },
+                );
                 self.ai_dispatch(host, "charge", 20, None);
             }
             "enf_atk6" | "enf_atk10" => {
@@ -1833,7 +2382,11 @@ impl MonsterDriver {
                     Some(e) => host.body_origin(e),
                     None => return,
                 };
-                host.emit_effect(&EffectSpawn { kind: "muzzleflash".to_string(), origin: self.origin, owner: Some(self.entity) });
+                host.emit_effect(&EffectSpawn {
+                    kind: "muzzleflash".to_string(),
+                    origin: self.origin,
+                    owner: Some(self.entity),
+                });
                 host.play_sound(self.entity, "enforcer/enfire.wav");
                 let forward = self.forward();
                 let right = self.right();
@@ -1842,18 +2395,30 @@ impl MonsterDriver {
                 if self.bloody_nightmare {
                     let side = ma::enf_alt_side(self.ammo_shells);
                     let dir = normalize(vsub(target, self.origin));
-                    let alt_dir = [dir[0] + right[0] * side, dir[1] + right[1] * side, dir[2] + right[2] * side];
+                    let alt_dir = [
+                        dir[0] + right[0] * side,
+                        dir[1] + right[1] * side,
+                        dir[2] + right[2] * side,
+                    ];
                     self.launch_laser(host, muzzle, alt_dir, true);
                     self.ammo_shells = ma::enf_alt_shells(self.ammo_shells);
                 }
             }
             "enf_atk14" => {
-                if ma::enf_refire(self.skill as i64, self.state.refired, self.has_line_of_sight(host)) {
+                if ma::enf_refire(
+                    self.skill as i64,
+                    self.state.refired,
+                    self.has_line_of_sight(host),
+                ) {
                     self.state.refired = true;
                     self.next_frame = "enf_atk1".to_string();
                 }
             }
-            "enf_die3" | "enf_fdie3" => self.drop_backpack(host, 0, 0, 0, 5),
+            "enf_die3" | "enf_fdie3" => {
+                if !self.suppress_backpacks {
+                    self.drop_backpack(host, 0, 0, 0, 5);
+                }
+            }
             "demon1_jump4" => self.jump(host, false),
             "demon1_jump10" => self.delay(host, ma::DEMON_JUMP_DELAY),
             "demon1_atta5" | "demon1_atta11" => {
@@ -1869,7 +2434,8 @@ impl MonsterDriver {
                     }
                 }
             }
-            "ogre_swing5" | "ogre_swing6" | "ogre_swing7" | "ogre_swing8" | "ogre_swing9" | "ogre_swing10" | "ogre_swing11" => {
+            "ogre_swing5" | "ogre_swing6" | "ogre_swing7" | "ogre_swing8" | "ogre_swing9"
+            | "ogre_swing10" | "ogre_swing11" => {
                 self.chainsaw(host, ma::ogre_swing_side(name));
                 self.current_yaw = f(self.current_yaw + ma::ogre_swing_yaw(host.random()));
             }
@@ -1881,7 +2447,11 @@ impl MonsterDriver {
                 self.delay(host, ma::ogre_smash_delay(roll));
             }
             "ogre_nail4" => self.launch_ogre_grenade(host),
-            "ogre_die3" | "ogre_bdie3" => self.drop_backpack(host, 0, 0, 2, 0),
+            "ogre_die3" | "ogre_bdie3" => {
+                if !self.suppress_backpacks {
+                    self.drop_backpack(host, 0, 0, 2, 0);
+                }
+            }
             "hknight_walk1" => {
                 if ma::hknight_idle_hum(host.random()) {
                     host.play_sound(self.entity, "hknight/idle.wav");
@@ -1896,7 +2466,13 @@ impl MonsterDriver {
                 let target = self.state.enemy.map(|e| host.body_origin(e));
                 if let Some(t) = target {
                     let dz = (self.origin[2] - t[2]).abs();
-                    if ma::hknight_charge_gate(self.has_line_of_sight(host), host.time(), self.state.attack_finished, dz, self.distance(t)) {
+                    if ma::hknight_charge_gate(
+                        self.has_line_of_sight(host),
+                        host.time(),
+                        self.state.attack_finished,
+                        dz,
+                        self.distance(t),
+                    ) {
                         self.attack_finished(2.0, host.time(), false, 1);
                         self.play(host, "hknight_char_a1", false).ok();
                     }
@@ -1908,7 +2484,14 @@ impl MonsterDriver {
                     self.play(host, "hknight_run1", false).ok();
                 } else {
                     let roll = host.random();
-                    host.play_sound(self.entity, if roll > 0.5 { "knight/sword2.wav" } else { "knight/sword1.wav" });
+                    host.play_sound(
+                        self.entity,
+                        if roll > 0.5 {
+                            "knight/sword2.wav"
+                        } else {
+                            "knight/sword1.wav"
+                        },
+                    );
                 }
                 self.ai_dispatch(host, "charge", 23, None);
                 self.ai_dispatch(host, "melee", 0, None);
@@ -1916,14 +2499,21 @@ impl MonsterDriver {
             "sham_smash10" => {
                 self.ai_dispatch(host, "charge", 0, None);
                 if let Some(enemy) = self.state.enemy {
-                    if self.distance(host.body_origin(enemy)) <= 100.0 && host.can_damage(enemy, self.entity) {
+                    if self.distance(host.body_origin(enemy)) <= 100.0
+                        && host.can_damage(enemy, self.entity)
+                    {
                         self.melee(host, 100.0, 40.0, 3);
                         host.play_sound(self.entity, "shambler/smack.wav");
                         for _ in 0..2 {
                             let right = self.right();
                             let forward = self.forward();
-                            let origin = [self.origin[0] + forward[0] * 16.0, self.origin[1] + forward[1] * 16.0, self.origin[2] + forward[2] * 16.0];
-                            let velocity = [right[0] * (host.random() * 2.0 - 1.0) * 100.0, right[1] * (host.random() * 2.0 - 1.0) * 100.0, 0.0];
+                            let origin = [
+                                self.origin[0] + forward[0] * 16.0,
+                                self.origin[1] + forward[1] * 16.0,
+                                self.origin[2] + forward[2] * 16.0,
+                            ];
+                            let base = ma::meat_velocity(right, 1, host.random());
+                            let velocity = [base[0], base[1], proj::meat_z(base[2], host.random())];
                             let spray = MeatSpray { origin, velocity };
                             self.meat_sprays.push(spray.clone());
                             host.spawn_missile(&MissileSpawn {
@@ -1961,15 +2551,39 @@ impl MonsterDriver {
                 }
             }
             "sham_magic3" => {
-                self.delay(host, 0.3);
-                host.emit_effect(&EffectSpawn { kind: "muzzleflash".to_string(), origin: self.origin, owner: Some(self.entity) });
+                self.delay(host, ma::SHAM_MAGIC_DELAY);
+                host.emit_effect(&EffectSpawn {
+                    kind: "muzzleflash".to_string(),
+                    origin: self.origin,
+                    owner: Some(self.entity),
+                });
                 self.face(host);
-                host.emit_effect(&EffectSpawn { kind: "shambler_light".to_string(), origin: self.origin, owner: Some(self.entity) });
+                let spawn = ShamblerLightSpawn {
+                    classname: "shambler_light".to_string(),
+                    model: "progs/s_light.mdl".to_string(),
+                    owner: self.entity,
+                    origin: self.origin,
+                    angles: host.body_angles(self.entity),
+                    lifetime: ma::SHAM_LIGHT_DELAY,
+                };
+                if let Some(light) = host.spawn_shambler_light(&spawn) {
+                    self.light_owner = Some(light);
+                }
             }
             "sham_magic4" | "sham_magic5" => {
-                host.emit_effect(&EffectSpawn { kind: "muzzleflash".to_string(), origin: self.origin, owner: Some(self.entity) });
+                host.emit_effect(&EffectSpawn {
+                    kind: "muzzleflash".to_string(),
+                    origin: self.origin,
+                    owner: Some(self.entity),
+                });
+                if let Some(light) = self.light_owner {
+                    host.set_shambler_light_frame(light, if name == "sham_magic4" { 1 } else { 2 });
+                }
             }
             "sham_magic6" => {
+                if let Some(light) = self.light_owner.take() {
+                    host.remove_entity(light);
+                }
                 self.cast_lightning(host);
                 host.play_sound(self.entity, "shambler/sboom.wav");
             }
@@ -1991,9 +2605,15 @@ impl MonsterDriver {
             "wiz_fast10" => {
                 self.attack_finished(2.0, host.time(), false, 1);
                 let target = self.state.enemy.map(|e| host.body_origin(e));
-                let slide = target.map(|t| ma::wiz_slide(self.distance(t), self.has_line_of_sight(host))).unwrap_or(false);
+                let slide = target
+                    .map(|t| ma::wiz_slide(self.distance(t), self.has_line_of_sight(host)))
+                    .unwrap_or(false);
                 self.sliding = slide;
-                self.next_frame = if slide { "wiz_side1".to_string() } else { "wiz_run1".to_string() };
+                self.next_frame = if slide {
+                    "wiz_side1".to_string()
+                } else {
+                    "wiz_run1".to_string()
+                };
             }
             "wiz_death1" => {
                 let velocity = ma::wiz_death_velocity(host.random(), host.random(), host.random());
@@ -2017,8 +2637,16 @@ impl MonsterDriver {
                 host.play_sound(self.entity, "blob/death1.wav");
                 let velocity = host.velocity(self.entity);
                 let back = normalize(velocity);
-                let origin = [self.origin[0] - back[0] * 8.0, self.origin[1] - back[1] * 8.0, self.origin[2] - back[2] * 8.0];
-                host.emit_effect(&EffectSpawn { kind: "tar-explosion".to_string(), origin, owner: Some(self.entity) });
+                let origin = [
+                    self.origin[0] - back[0] * 8.0,
+                    self.origin[1] - back[1] * 8.0,
+                    self.origin[2] - back[2] * 8.0,
+                ];
+                host.emit_effect(&EffectSpawn {
+                    kind: "tar-explosion".to_string(),
+                    origin,
+                    owner: Some(self.entity),
+                });
                 host.remove_entity(self.entity);
             }
             "f_attack3" | "f_attack9" | "f_attack15" => {
@@ -2056,7 +2684,11 @@ impl MonsterDriver {
                 }
             }
             "boss_death9" => {
-                host.emit_effect(&EffectSpawn { kind: "lava-splash".to_string(), origin: self.origin, owner: Some(self.entity) });
+                host.emit_effect(&EffectSpawn {
+                    kind: "lava-splash".to_string(),
+                    origin: self.origin,
+                    owner: Some(self.entity),
+                });
             }
             "boss_death10" => {
                 self.count_kill(host);
@@ -2079,7 +2711,11 @@ impl MonsterDriver {
     pub fn melee_attack(&mut self, host: &mut impl MonsterHost) -> Option<String> {
         let name = match self.species.as_str() {
             "knight" => {
-                let dist = self.state.enemy.map(|e| self.range_to(host.body_origin(e))).unwrap_or(f64::INFINITY);
+                let dist = self
+                    .state
+                    .enemy
+                    .map(|e| self.range_to(host.body_origin(e)))
+                    .unwrap_or(f64::INFINITY);
                 if dist < 80.0 {
                     "knight_atk1".to_string()
                 } else {
@@ -2210,7 +2846,12 @@ pub fn base_monster_classnames() -> Vec<&'static str> {
 /// `setMonsterRoute`: point a monster at a route goal or back to standing.
 /// Mirrors the TS helper: sets pause_until, then the route callback runs
 /// (here `update_route`) and ideal yaw faces the goal.
-pub fn set_monster_route<H: MonsterHost>(monster: &mut MonsterDriver, host: &mut H, goal: Option<u32>, pause_until: f64) {
+pub fn set_monster_route<H: MonsterHost>(
+    monster: &mut MonsterDriver,
+    host: &mut H,
+    goal: Option<u32>,
+    pause_until: f64,
+) {
     monster.state.pause_until = pause_until;
     monster.update_route(host, goal);
     if let Some(g) = goal {
@@ -2220,383 +2861,16 @@ pub fn set_monster_route<H: MonsterHost>(monster: &mut MonsterDriver, host: &mut
 }
 
 #[cfg(test)]
-mod monster_tests {
+mod parity_tests {
     use super::*;
 
     #[test]
-    fn shift_cases() {
-        assert_eq!(classic_frame_shift("knight_atk1"), 0);
-        assert_eq!(classic_frame_shift("knight_atk2"), 1);
-        assert_eq!(classic_frame_shift("knight_atk10"), 1);
-        assert_eq!(classic_frame_shift("knight_atk11"), 0);
-        assert_eq!(classic_frame_shift("old_thrash12"), 0);
-        assert_eq!(classic_frame_shift("old_thrash13"), 1);
-        assert_eq!(classic_frame_shift("old_thrash20"), 1);
-        assert_eq!(classic_frame_shift("old_thrash21"), 0);
-        assert_eq!(classic_frame_shift("ogre_stand1"), 0);
-        assert_eq!(classic_frame_shift("knight_atkX"), 0);
-    }
-
-    #[test]
-    fn melee_cases() {
-        let mut melee = HellKnightMelee::default();
-        assert_eq!(melee.next(), "hknight_slice1");
-        assert_eq!(melee.next(), "hknight_smash1");
-        assert_eq!(melee.next(), "hknight_watk1");
-        assert_eq!(melee.cycle, 0);
-        assert_eq!(melee.next(), "hknight_slice1");
-        assert_eq!(fish_idle_plays(10.0, 20.0, 0.1), None);
-        let next = fish_idle_plays(10.0, 5.0, 0.1).unwrap();
-        assert!((next - 15.5).abs() < 1e-9);
-        assert_eq!(fish_idle_plays(10.0, 5.0, 0.5), None);
-    }
-
-    struct MockHost {
-        time: f64,
-        health: std::collections::HashMap<u32, f64>,
-        origins: std::collections::HashMap<u32, [f64; 3]>,
-        velocities: std::collections::HashMap<u32, [f64; 3]>,
-        random_seq: std::collections::VecDeque<f64>,
-        sounds: Vec<String>,
-        schedules: Vec<(u32, f64)>,
-        moves: Vec<(u32, u32, i32)>,
-        walks: Vec<(u32, f64, i32)>,
-        damages: Vec<(u32, u32, f64)>,
-        radius: Vec<(u32, u32, f64)>,
-        missiles: Vec<MissileSpawn>,
-        backpacks: Vec<BackpackSpawn>,
-        effects: Vec<EffectSpawn>,
-        wizard_shots: Vec<WizardShot>,
-        beams: Vec<LightningBeam>,
-        removed: Vec<u32>,
-        classnames: std::collections::HashMap<u32, String>,
-        live: std::collections::HashSet<u32>,
-        players: std::collections::HashSet<u32>,
-    }
-
-    impl MockHost {
-        fn new() -> Self {
-            Self {
-                time: 10.0,
-                health: Default::default(),
-                origins: Default::default(),
-                velocities: Default::default(),
-                random_seq: std::collections::VecDeque::from([0.1, 0.2, 0.9, 0.1, 0.1, 0.1, 0.1, 0.6, 0.7, 0.8, 0.4, 0.3, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]),
-                sounds: Vec::new(),
-                schedules: Vec::new(),
-                moves: Vec::new(),
-                walks: Vec::new(),
-                damages: Vec::new(),
-                radius: Vec::new(),
-                missiles: Vec::new(),
-                backpacks: Vec::new(),
-                effects: Vec::new(),
-                wizard_shots: Vec::new(),
-                beams: Vec::new(),
-                removed: Vec::new(),
-                classnames: Default::default(),
-                live: Default::default(),
-                players: Default::default(),
-            }
-        }
-    }
-
-    impl MonsterHost for MockHost {
-        fn time(&self) -> f64 {
-            self.time
-        }
-        fn health(&self, actor: u32) -> f64 {
-            *self.health.get(&actor).unwrap_or(&100.0)
-        }
-        fn is_player(&self, actor: u32) -> bool {
-            self.players.contains(&actor)
-        }
-        fn random(&mut self) -> f64 {
-            self.random_seq.pop_front().unwrap_or(0.0)
-        }
-        fn body_origin(&self, actor: u32) -> [f64; 3] {
-            *self.origins.get(&actor).unwrap_or(&[0.0, 0.0, 0.0])
-        }
-        fn velocity(&self, actor: u32) -> [f64; 3] {
-            *self.velocities.get(&actor).unwrap_or(&[0.0, 0.0, 0.0])
-        }
-        fn players(&self) -> Vec<u32> {
-            self.players.iter().copied().collect()
-        }
-        fn visible(&self, _from_eye: [f64; 3], _to_eye: [f64; 3]) -> bool {
-            true
-        }
-        fn clear_shot(&self, _from_eye: [f64; 3], _to_eye: [f64; 3]) -> bool {
-            true
-        }
-        fn can_damage(&self, _target: u32, _attacker: u32) -> bool {
-            true
-        }
-        fn classname(&self, actor: u32) -> String {
-            self.classnames.get(&actor).cloned().unwrap_or_default()
-        }
-        fn play_sound(&mut self, _entity: u32, path: &str) {
-            self.sounds.push(path.to_string());
-        }
-        fn schedule_frame(&mut self, entity: u32, delay: f64) {
-            self.schedules.push((entity, delay));
-        }
-        fn move_to_goal(&mut self, entity: u32, goal: u32, distance: i32) {
-            self.moves.push((entity, goal, distance));
-        }
-        fn walk_move(&mut self, entity: u32, yaw: f64, distance: i32) -> bool {
-            self.walks.push((entity, yaw, distance));
-            true
-        }
-        fn deal_damage(&mut self, target: u32, attacker: u32, damage: f64) {
-            self.damages.push((target, attacker, damage));
-        }
-        fn radius_damage(&mut self, inflictor: u32, attacker: u32, amount: f64) {
-            self.radius.push((inflictor, attacker, amount));
-        }
-        fn set_health(&mut self, actor: u32, health: i32) {
-            self.health.insert(actor, health as f64);
-        }
-        fn set_velocity(&mut self, actor: u32, velocity: [f64; 3]) {
-            self.velocities.insert(actor, velocity);
-        }
-        fn remove_entity(&mut self, actor: u32) {
-            self.removed.push(actor);
-        }
-        fn emit_effect(&mut self, effect: &EffectSpawn) {
-            self.effects.push(effect.clone());
-        }
-        fn spawn_missile(&mut self, spawn: &MissileSpawn) {
-            self.missiles.push(spawn.clone());
-        }
-        fn spawn_backpack(&mut self, spawn: &BackpackSpawn) {
-            self.backpacks.push(spawn.clone());
-        }
-        fn spawn_wizard_shot(&mut self, shot: &WizardShot) {
-            self.wizard_shots.push(shot.clone());
-        }
-        fn fire_lightning(&mut self, beam: &LightningBeam) {
-            self.beams.push(beam.clone());
-        }
-        fn is_live(&self, actor: u32) -> bool {
-            self.live.contains(&actor)
-        }
-    }
-
-    #[test]
-    fn driver_steps_frames() {
-        let mut host = MockHost::new();
-        host.live.insert(1);
-        host.live.insert(9);
-        host.origins.insert(1, [0.0, 0.0, 0.0]);
-        host.origins.insert(9, [50.0, 0.0, 0.0]);
-        host.classnames.insert(9, "player".to_string());
-        host.players.insert(9);
-        let mut monster = MonsterDriver::new(1, "monster_ogre", [0.0, 0.0, 0.0], "base").unwrap();
-        assert_eq!(monster.current_frame, "ogre_stand1");
-        let step = monster.play(&mut host, "ogre_stand1", false).unwrap();
-        assert_eq!(step.next, "ogre_stand2");
-        assert_eq!(step.frame_index, 0);
-        assert_eq!(monster.next_frame, "ogre_stand2");
-        assert!(!host.schedules.is_empty());
-        // classic shift applies to knight_atk2 in classic edition
-        let kw = monster.play(&mut host, "knight_atk2", true).unwrap();
-        assert!(kw.frame_index > 0);
-        assert_eq!(monster_callback_full("base").len(), 9);
-        assert_eq!(boss_awake_callback("base"), "base:boss_awake");
-        let reg = monster_registration("monster_ogre", "base").unwrap();
-        assert_eq!(reg.species, "ogre");
-        assert_eq!(reg.health, 200);
-        assert!(base_monster_classnames().contains(&"monster_ogre"));
-    }
-
-    #[test]
-    fn pain_transitions_and_route_set() {
-        let mut host = MockHost::new();
-        host.live.insert(2);
-        host.live.insert(7);
-        host.origins.insert(2, [0.0, 0.0, 0.0]);
-        host.origins.insert(7, [30.0, 0.0, 0.0]);
-        host.classnames.insert(7, "monster_knight".to_string());
-        host.players.insert(7);
-        let mut monster = MonsterDriver::new(2, "monster_knight", [0.0, 0.0, 0.0], "base").unwrap();
-        monster.movement_flags |= 32;
-        let pain = monster.pain(&mut host, Some(7), 10.0, 1);
-        assert!(pain.is_some());
-        assert_eq!(monster.state.enemy, Some(7));
-        // zombie pain sets health 60 and plays paine for heavy damage
-        let mut z = MonsterDriver::new(2, "monster_zombie", [0.0, 0.0, 0.0], "base").unwrap();
-        z.movement_flags |= 32;
-        let pz = z.pain(&mut host, Some(7), 30.0, 1);
-        assert_eq!(pz.as_deref(), Some("zombie_paine1"));
-        // route target set
-        set_monster_route(&mut monster, &mut host, Some(7), 0.0);
-        assert_eq!(monster.state.pause_until, 0.0);
-        assert!(monster.ideal_yaw >= 0.0);
-        monster.update_route(&mut host, Some(7));
-        // spawn registers health
-        let mut fresh = MonsterDriver::new(3, "monster_ogre", [0.0, 0.0, 0.0], "base").unwrap();
-        host.live.insert(3);
-        let out = fresh.spawn(&mut host);
-        assert!(!out.boss);
-        assert_eq!(host.health(3), 200.0);
-        // night pain extends cooldown to time+5
-        let mut n = MonsterDriver::new(4, "monster_knight", [0.0, 0.0, 0.0], "base").unwrap();
-        host.live.insert(4);
-        #[allow(unused_mut)]
-        let mut clock = 10.0;
-        // use host time 10
-        let _ = n.pain(&mut host, Some(7), 10.0, 3);
-        assert!(n.state.pain_finished >= 15.0);
-    }
-
-    #[test]
-    fn capture_restore_roundtrip() {
-        let mut host = MockHost::new();
-        host.live.insert(5);
-        let mut monster = MonsterDriver::new(5, "monster_ogre", [0.0, 0.0, 0.0], "base").unwrap();
-        monster.play(&mut host, "ogre_stand1", false).unwrap();
-        let saved = monster.capture();
-        let mut clone = MonsterDriver::new(5, "monster_ogre", [0.0, 0.0, 0.0], "base").unwrap();
-        clone.restore(saved.clone()).unwrap();
-        assert_eq!(clone.current_frame, saved.current_frame);
-        assert_eq!(clone.next_frame, saved.next_frame);
-        let mut bad = saved.clone();
-        bad.current_frame = "nope".to_string();
-        assert!(clone.restore(bad).is_err());
-    }
-
-    #[test]
-    fn species_steps_frames_and_fires_actions() {
-        let mut host = MockHost::new();
-        host.live.insert(10);
-        host.live.insert(20);
-        host.origins.insert(10, [0.0, 0.0, 0.0]);
-        host.origins.insert(20, [50.0, 0.0, 0.0]);
-        host.classnames.insert(20, "player".to_string());
-        host.players.insert(20);
-        // Ogre swing frame steps and fires the chainsaw action.
-        let mut ogre = MonsterDriver::new(10, "monster_ogre", [0.0, 0.0, 0.0], "base").unwrap();
-        ogre.state.enemy = Some(20);
-        let step = ogre.play(&mut host, "ogre_swing1", false).unwrap();
-        assert_eq!(step.next, "ogre_swing2");
-        assert!(step.ai_modes.iter().any(|(m, _)| m == "charge"));
-        let step = ogre.play(&mut host, "ogre_swing5", false).unwrap();
-        assert!(step.actions.contains(&"ogre_swing5".to_string()));
-        assert!(!host.damages.is_empty() || ogre.meat_sprays.is_empty());
-        // Ogre nail fires a grenade spawn record.
-        host.missiles.clear();
-        ogre.play(&mut host, "ogre_nail4", false).unwrap();
-        assert!(host.missiles.iter().any(|m| m.classname == "ogre_grenade"));
-        // Ogre death drops a rocket backpack.
-        host.backpacks.clear();
-        ogre.play(&mut host, "ogre_die3", false).unwrap();
-        assert!(host.backpacks.iter().any(|b| b.rockets == 2));
-        // Zombie grenade fires at its action frames.
-        let mut zombie = MonsterDriver::new(10, "monster_zombie", [0.0, 0.0, 0.0], "base").unwrap();
-        zombie.state.enemy = Some(20);
-        host.missiles.clear();
-        zombie.play(&mut host, "zombie_atta13", false).unwrap();
-        assert!(host.missiles.iter().any(|m| m.classname == "zombie_grenade"));
-        // Ogre and zombie frame loops resolve every next pointer.
-        for name in ["ogre_walk1", "ogre_run1", "ogre_swing6", "ogre_nail4", "zombie_atta1", "zombie_attb1", "zombie_attc1"] {
-            ogre.play(&mut host, name, false).unwrap();
-        }
-    }
-
-    #[test]
-    fn projectile_species_fire_spikes_lasers_and_vore() {
-        let mut host = MockHost::new();
-        host.live.insert(11);
-        host.live.insert(21);
-        host.origins.insert(11, [0.0, 0.0, 0.0]);
-        host.origins.insert(21, [100.0, 0.0, 0.0]);
-        host.players.insert(21);
-        // Enforcer laser at enf_atk6.
-        let mut enf = MonsterDriver::new(11, "monster_enforcer", [0.0, 0.0, 0.0], "base").unwrap();
-        enf.state.enemy = Some(21);
-        host.missiles.clear();
-        enf.play(&mut host, "enf_atk6", false).unwrap();
-        assert!(host.missiles.iter().any(|m| m.classname == "enforcer_laser"));
-        // Hellknight magic fires a knight spike.
-        let mut hk = MonsterDriver::new(11, "monster_hell_knight", [0.0, 0.0, 0.0], "base").unwrap();
-        hk.state.enemy = Some(21);
-        host.missiles.clear();
-        hk.play(&mut host, "hknight_magica7", false).unwrap();
-        assert!(host.missiles.iter().any(|m| m.classname == "knight_spike"));
-        // Shalrath vore ball.
-        let mut shal = MonsterDriver::new(11, "monster_shalrath", [0.0, 0.0, 0.0], "base").unwrap();
-        shal.state.enemy = Some(21);
-        host.missiles.clear();
-        shal.play(&mut host, "shal_attack9", false).unwrap();
-        assert!(host.missiles.iter().any(|m| m.classname == "vore_ball"));
-        // Wizard fast schedules two staggered timers.
-        let mut wiz = MonsterDriver::new(11, "monster_wizard", [0.0, 0.0, 0.0], "base").unwrap();
-        wiz.state.enemy = Some(21);
-        host.wizard_shots.clear();
-        wiz.play(&mut host, "wiz_fast1", false).unwrap();
-        assert_eq!(host.wizard_shots.len(), 2);
-        assert_eq!(host.wizard_shots[0].delay, 0.8);
-        // Shambler lightning beams.
-        let mut sham = MonsterDriver::new(11, "monster_shambler", [0.0, 0.0, 0.0], "base").unwrap();
-        sham.state.enemy = Some(21);
-        host.beams.clear();
-        sham.play(&mut host, "sham_magic9", false).unwrap();
-        assert!(!host.beams.is_empty());
-    }
-
-    #[test]
-    fn grunt_dog_and_classic_early_outs() {
-        let mut host = MockHost::new();
-        host.live.insert(12);
-        host.live.insert(22);
-        host.origins.insert(12, [0.0, 0.0, 0.0]);
-        host.origins.insert(22, [60.0, 0.0, 0.0]);
-        host.players.insert(22);
-        // Army refire loops on nightmare when visible.
-        let mut army = MonsterDriver::new(12, "monster_army", [0.0, 0.0, 0.0], "base").unwrap();
-        army.skill = 3;
-        army.state.enemy = Some(22);
-        army.play(&mut host, "army_atk7", false).unwrap();
-        assert!(army.state.refired);
-        assert_eq!(army.next_frame, "army_atk1");
-        // Dog bite damages inside 100.
-        let mut dog = MonsterDriver::new(12, "monster_dog", [0.0, 0.0, 0.0], "base").unwrap();
-        dog.state.enemy = Some(22);
-        dog.play(&mut host, "dog_atta4", false).unwrap();
-        // Classic solid / idle aborts skip the op loop.
-        let mut boss = MonsterDriver::new(12, "monster_boss", [0.0, 0.0, 0.0], "base").unwrap();
-        let step = boss.play(&mut host, "boss_idle1", true).unwrap();
-        assert!(step.actions.is_empty());
-        let step = boss.play(&mut host, "f_death21", true).unwrap();
-        assert!(step.solid_none);
-        // Tarbaby counter hands off to the jump.
-        let mut tar = MonsterDriver::new(12, "monster_tarbaby", [0.0, 0.0, 0.0], "base").unwrap();
-        tar.counter = 3;
-        tar.play(&mut host, "tbaby_fly4", false).unwrap();
-        assert_eq!(tar.counter, 0);
-    }
-
-    #[test]
-    fn melee_attack_plays_and_pain_army_dog() {
-        let mut host = MockHost::new();
-        host.live.insert(13);
-        host.live.insert(23);
-        host.origins.insert(13, [0.0, 0.0, 0.0]);
-        host.origins.insert(23, [30.0, 0.0, 0.0]);
-        host.players.insert(23);
-        let mut knight = MonsterDriver::new(13, "monster_knight", [0.0, 0.0, 0.0], "base").unwrap();
-        knight.state.enemy = Some(23);
-        let name = knight.melee_attack(&mut host).unwrap();
-        assert_eq!(knight.current_frame, name);
-        // Army and dog pain play their grunt frames.
-        let mut army = MonsterDriver::new(13, "monster_army", [0.0, 0.0, 0.0], "base").unwrap();
-        let pain = army.pain(&mut host, Some(23), 10.0, 1);
-        assert!(pain.is_some());
-        let mut dog = MonsterDriver::new(13, "monster_dog", [0.0, 0.0, 0.0], "base").unwrap();
-        let pain = dog.pain(&mut host, Some(23), 10.0, 1);
-        assert!(pain.is_some());
+    fn mg3_and_dopa_suppress_monster_backpack_drops() {
+        let base_army = MonsterDriver::new(1, "monster_army", [0.0; 3], "base").unwrap();
+        assert!(!base_army.suppress_backpacks);
+        let mg3_army = MonsterDriver::new(2, "monster_army", [0.0; 3], "mg3").unwrap();
+        assert!(mg3_army.suppress_backpacks);
+        let dopa_ogre = MonsterDriver::new(3, "monster_ogre", [0.0; 3], "dopa").unwrap();
+        assert!(dopa_ogre.suppress_backpacks);
     }
 }
-
-

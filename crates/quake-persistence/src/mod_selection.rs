@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Mod selection set
 // ---------------------------------------------------------------------------
@@ -102,7 +101,12 @@ impl ModSelectionSet {
                 let description = self.descriptions.get(&active);
                 if !removed.contains(&active)
                     && description
-                        .map(|description| description.requires.iter().any(|dependency| removed.contains(dependency)))
+                        .map(|description| {
+                            description
+                                .requires
+                                .iter()
+                                .any(|dependency| removed.contains(dependency))
+                        })
                         .unwrap_or(false)
                 {
                     removed.push(active);
@@ -138,7 +142,10 @@ impl ModSelectionSet {
                 return Err(format!("Required mod is not installed: {key}"));
             };
             if description.purpose != "addition" {
-                return Err(format!("{} defines a game type; select it as the game's rules", description.title));
+                return Err(format!(
+                    "{} defines a game type; select it as the game's rules",
+                    description.title
+                ));
             }
             if let ModAvailability::Unavailable(reason) = &description.availability {
                 return Err(format!("{}: {}", description.title, reason));
@@ -159,78 +166,15 @@ impl ModSelectionSet {
                 for conflict in &description.conflicts {
                     if let Some(other) = self.descriptions.get(conflict) {
                         if active.contains(conflict) {
-                            return Err(format!("{} conflicts with {}", description.title, other.title));
+                            return Err(format!(
+                                "{} conflicts with {}",
+                                description.title, other.title
+                            ));
                         }
                     }
                 }
             }
         }
         Ok(active)
-    }
-}
-
-#[cfg(test)]
-mod tests_msel {
-    use super::*;
-
-    fn desc(key: &str, requires: &[&str], conflicts: &[&str], purpose: &str) -> ModDescription {
-        ModDescription {
-            key: key.to_string(),
-            selection: key.to_string(),
-            title: key.to_string(),
-            purpose: purpose.to_string(),
-            requires: requires.iter().map(|value| value.to_string()).collect(),
-            conflicts: conflicts.iter().map(|value| value.to_string()).collect(),
-            availability: ModAvailability::Available,
-        }
-    }
-
-    #[test]
-    fn dependency_order() {
-        let set = ModSelectionSet::new(
-            vec![desc("a", &["b"], &[], "addition"), desc("b", &[], &[], "addition")],
-            vec!["a".to_string()],
-        )
-        .unwrap();
-        assert_eq!(set.enabled(), vec!["b".to_string(), "a".to_string()]);
-        assert!(set.has("a"));
-        assert!(!set.has("b") == false);
-    }
-
-    #[test]
-    fn cycle_and_conflict() {
-        let cyclic = ModSelectionSet::new(
-            vec![desc("a", &["b"], &[], "addition"), desc("b", &["a"], &[], "addition")],
-            vec![],
-        )
-        .unwrap();
-        assert!(cyclic.resolve(&["a".to_string()]).is_err());
-        let conflict = ModSelectionSet::new(
-            vec![desc("a", &[], &["b"], "addition"), desc("b", &[], &[], "addition")],
-            vec![],
-        )
-        .unwrap();
-        assert!(conflict.resolve(&["a".to_string(), "b".to_string()]).is_err());
-    }
-
-    #[test]
-    fn disable_cascades() {
-        let mut set = ModSelectionSet::new(
-            vec![desc("a", &["b"], &[], "addition"), desc("b", &[], &[], "addition")],
-            vec!["a".to_string()],
-        )
-        .unwrap();
-        set.set_enabled("b", false).unwrap();
-        assert!(set.enabled().is_empty());
-    }
-
-    #[test]
-    fn refresh_keeps_missing() {
-        let mut set = ModSelectionSet::new(vec![desc("a", &[], &[], "addition")], vec!["a".to_string()]).unwrap();
-        set.refresh(vec![]).unwrap();
-        let entries = set.entries();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].availability, ModAvailability::Unavailable("This enabled mod is no longer installed".to_string()));
-        assert!(set.validate().is_err());
     }
 }

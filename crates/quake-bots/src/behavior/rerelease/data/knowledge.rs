@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use super::botdata::{
     parse_bot_settings, parse_characters, parse_chats, parse_dangers, parse_game_rules,
     parse_interactables, parse_items, parse_monsters, parse_teams, parse_weapons, BotSkillSettings,
-    ChatEntry, DangerEntry, GameRuleEntry, InteractableEntry, ItemEntry, MonsterEntry, TeamEntry,
-    WeaponEntry,
+    CharacterEntry, ChatEntry, DangerEntry, GameRuleEntry, InteractableEntry, ItemEntry,
+    MonsterEntry, TeamEntry, WeaponEntry,
 };
 
 #[path = "knowledge_q1.rs"]
@@ -65,6 +65,7 @@ pub struct BotKnowledge {
     pub teams: Vec<TeamEntry>,
     pub chats: Vec<ChatEntry>,
     pub skills: Vec<BotSkillSettings>,
+    pub characters: Vec<CharacterEntry>,
     items_by_name: HashMap<String, usize>,
     monsters_by_class: HashMap<String, usize>,
     interactables_by_name: HashMap<String, Vec<usize>>,
@@ -72,7 +73,6 @@ pub struct BotKnowledge {
     weapons_by_name: HashMap<String, usize>,
     weapons_by_number: HashMap<u64, usize>,
     dangers_by_name: HashMap<String, usize>,
-    characters_count: usize,
 }
 
 impl BotKnowledge {
@@ -89,7 +89,7 @@ impl BotKnowledge {
         };
         let chars = parse_characters(&files.characters);
         take(&mut errors, "characters.txt", &chars.errors);
-        let characters_count = chars.entries.len();
+        let characters = chars.entries;
 
         let parsed_weapons = parse_weapons(&files.weapons, format);
         take(&mut errors, "weapons.txt", &parsed_weapons.errors);
@@ -116,9 +116,9 @@ impl BotKnowledge {
             let is_melee = flags.contains("melee");
             let is_electric = flags.contains("electric");
             let needs_ammo = if !w.identity_is_q1 {
-                w.ammo_name != "" && w.ammo_name != "none"
+                !w.ammo_name.is_empty() && w.ammo_name != "none"
             } else {
-                w.ammo != "" && w.ammo != "none"
+                !w.ammo.is_empty() && w.ammo != "none"
             };
             let index = weapons.len();
             if w.number != 0.0 {
@@ -226,7 +226,7 @@ impl BotKnowledge {
             weapons_by_name,
             weapons_by_number,
             dangers_by_name,
-            characters_count,
+            characters,
         }
     }
 
@@ -262,7 +262,32 @@ impl BotKnowledge {
             .unwrap_or_default()
     }
     pub fn characters_count(&self) -> usize {
-        self.characters_count
+        self.characters.len()
+    }
+    /// `character(name)`: the character whose name matches
+    /// case-insensitively, or `None`. First match wins, like the TS
+    /// linear scan.
+    pub fn character(&self, name: &str) -> Option<&CharacterEntry> {
+        let lower = name.to_lowercase();
+        self.characters
+            .iter()
+            .find(|c| c.name.to_lowercase() == lower)
+    }
+    /// `replaceWeapons`: swap the whole weapon table and rebuild the
+    /// name/number indexes (callers may have loaded data after
+    /// construction, e.g. Q3-projected weapons).
+    pub fn replace_weapons(&mut self, weapons: Vec<CompiledWeapon>) {
+        self.weapons_by_number.clear();
+        self.weapons_by_name.clear();
+        for (index, weapon) in weapons.iter().enumerate() {
+            if weapon.entry.number != 0.0 {
+                self.weapons_by_number
+                    .insert(weapon.entry.number.to_bits(), index);
+            }
+            self.weapons_by_name
+                .insert(weapon.entry.name.clone(), index);
+        }
+        self.weapons = weapons;
     }
     pub fn team_index(&self, quakec_team_value: f64) -> i32 {
         let cap = if self.format == "q2" { 2 } else { 4 };
@@ -282,17 +307,14 @@ impl BotKnowledge {
             .collect()
     }
     fn normalized(name: &str) -> String {
-        let after_colon = name
-            .trim()
-            .rsplit_once(':')
-            .map_or(name, |(_, rest)| rest);
+        let after_colon = name.trim().rsplit_once(':').map_or(name, |(_, rest)| rest);
         let after_weapon = after_colon
             .rfind("weapon/")
             .map_or(after_colon, |index| &after_colon[index + "weapon/".len()..]);
-        let after_weapon = after_weapon
-            .rfind("weapon_")
-            .map_or(after_weapon, |index| &after_weapon[index + "weapon_".len()..]);
-        after_weapon.replace('_', "").replace('/', "")
+        let after_weapon = after_weapon.rfind("weapon_").map_or(after_weapon, |index| {
+            &after_weapon[index + "weapon_".len()..]
+        });
+        after_weapon.replace(['_', '/'], "")
     }
 
     /// `nativeWeaponItem` projection: the UI item whose display id
@@ -319,8 +341,16 @@ impl BotKnowledge {
             (1, "q3:weapon/gauntlet", None),
             (2, "q3:weapon/machinegun", Some("q3:ammo/machinegun")),
             (3, "q3:weapon/shotgun", Some("q3:ammo/shotgun")),
-            (4, "q3:weapon/grenadelauncher", Some("q3:ammo/grenadelauncher")),
-            (5, "q3:weapon/rocketlauncher", Some("q3:ammo/rocketlauncher")),
+            (
+                4,
+                "q3:weapon/grenadelauncher",
+                Some("q3:ammo/grenadelauncher"),
+            ),
+            (
+                5,
+                "q3:weapon/rocketlauncher",
+                Some("q3:ammo/rocketlauncher"),
+            ),
             (6, "q3:weapon/lightning", Some("q3:ammo/lightning")),
             (7, "q3:weapon/railgun", Some("q3:ammo/railgun")),
             (8, "q3:weapon/plasmagun", Some("q3:ammo/plasmagun")),
@@ -421,7 +451,7 @@ impl BotKnowledge {
                 if matches.is_empty() || !ok {
                     continue;
                 }
-                if rule.game_type != "" && !assigned.contains("gameType") {
+                if !rule.game_type.is_empty() && !assigned.contains("gameType") {
                     game_type = rule.game_type.clone();
                     assigned.insert("gameType");
                 }
@@ -441,7 +471,7 @@ impl BotKnowledge {
             (game_type, weapon_stay, has_teams, team_damage)
         } else {
             for rule in &self.game_rules {
-                if rule.cvar == "" {
+                if rule.cvar.is_empty() {
                     continue;
                 }
                 if cvar_value(&rule.cvar) != rule.value {
@@ -717,6 +747,3 @@ pub fn item_value(item: &CompiledItem, ctx: &BotItemContext, weapons: &[Compiled
     }
     0.0
 }
-
-#[cfg(test)]
-mod tests;

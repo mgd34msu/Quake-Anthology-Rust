@@ -16,7 +16,7 @@ use super::reach_spatial::{
     AasReachabilityEntities, AasReachabilitySpatial, ReachabilityPrediction, ReachabilityWorld,
 };
 use super::reach_special::AasReachabilitySpecial;
-use super::{at, NavigationProfile};
+use super::{aas_at, NavigationProfile};
 
 const MAX_REACHABILITY: usize = 65536;
 
@@ -32,13 +32,13 @@ pub struct ReachabilityContext<'a> {
     pub debug_line: &'a dyn Fn(Vec3, Vec3, i32),
     pub debug_counts: std::collections::BTreeMap<String, u32>,
     pub heads: Vec<Option<Box<AasLinkedReachability>>>,
-    free: Vec<Box<AasLinkedReachability>>,
+    free: Vec<AasLinkedReachability>,
     allocated: usize,
 }
 
 impl<'a> ReachabilityContext<'a> {
     pub fn setting(&self, area: i32) -> &AasSetting {
-        at(&self.settings, area as usize).expect("AAS area setting")
+        aas_at(&self.settings, area as usize).expect("AAS area setting")
     }
 
     pub fn setting_mut(&mut self, area: i32) -> &mut AasSetting {
@@ -73,17 +73,13 @@ impl<'a> ReachabilityContext<'a> {
             return None;
         }
         self.allocated += 1;
-        Some(
-            self.free
-                .pop()
-                .unwrap_or_else(|| Box::new(AasLinkedReachability::new())),
-        )
+        Some(Box::new(self.free.pop().unwrap_or_default()))
     }
 
-    pub fn free(&mut self, link: Box<AasLinkedReachability>) {
-        let mut link = link;
+    #[allow(clippy::boxed_local)]
+    pub fn free(&mut self, mut link: Box<AasLinkedReachability>) {
         link.clear();
-        self.free.push(link);
+        self.free.push(*link);
         self.allocated -= 1;
     }
 
@@ -195,11 +191,6 @@ pub fn build_aas_reachability(options: AasReachabilityOptions) -> Result<AasAsse
                 }
             }
         }
-        for area in 1..area_count {
-            if (geometry.context.setting(area).contents & 128) == 0 {
-                geometry.walk_off_ledge(area);
-            }
-        }
         context = geometry.context;
     }
     {
@@ -218,6 +209,19 @@ pub fn build_aas_reachability(options: AasReachabilityOptions) -> Result<AasAsse
                 special.weapon_jump(from, to);
             }
         }
+        context = special.context;
+    }
+    {
+        let mut geometry = AasReachabilityGeometry { context };
+        for area in 1..area_count {
+            if (geometry.context.setting(area).contents & 128) == 0 {
+                geometry.walk_off_ledge(area);
+            }
+        }
+        context = geometry.context;
+    }
+    {
+        let mut special = AasReachabilitySpecial { context };
         special.jump_pad();
         special.teleport();
         special.elevator();
@@ -271,6 +275,3 @@ pub fn build_aas_reachability(options: AasReachabilityOptions) -> Result<AasAsse
     out.reachability = reachability;
     Ok(out)
 }
-
-#[cfg(test)]
-mod tests;

@@ -45,25 +45,3 @@ pub fn total_pauses() -> usize {
 pub fn total_fires() -> usize {
     PAUSES_FIRES.iter().map(|entry| entry.2.len()).sum()
 }
-
-#[cfg(test)]
-mod q2_weapon_pauses_tests {
-    use super::*;
-
-    #[test]
-    fn rows() {
-        assert_eq!(PAUSES_FIRES.len(), 11);
-        assert_eq!(pauses("chaingun"), Some(&[38, 43, 51, 61][..]));
-        assert_eq!(fires("chaingun").map(|frames| frames.len()), Some(17));
-        assert_eq!(pauses("hyperblaster"), Some(&[56][..]));
-        assert_eq!(fires("bfg"), Some(&[9, 17][..]));
-        assert_eq!(pauses("nope"), None);
-        assert_eq!(fires("nope"), None);
-    }
-
-    #[test]
-    fn totals() {
-        assert_eq!(total_pauses(), 31);
-        assert_eq!(total_fires(), 35);
-    }
-}

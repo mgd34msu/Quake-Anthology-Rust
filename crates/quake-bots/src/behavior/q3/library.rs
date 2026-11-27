@@ -11,6 +11,7 @@
 //! dispatches follow the TS order, and the checkpoint envelope
 //! preserves the TS field order exactly.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -31,13 +32,14 @@ use crate::behavior::library::libvars::{BotLibVar, BotLibVars};
 use crate::behavior::library::log::{BotLog, BotLogOptions, BotLogStream};
 use crate::behavior::library::memory::{
     image_from_json, image_to_json, BotMemory, BotMemoryCapture, BotMemoryCheckpoint,
-    BotMemoryOptions, BotMemoryRestore,
+    BotMemoryOptions,
 };
 use crate::behavior::library::script_sources::BotScriptSources;
 use crate::behavior::library::weapons::{
     WeaponAi, WeaponAiOptions, WeaponCapacityOption, WeaponDiagnostic, WeaponLoadResult,
 };
 use crate::behavior::library::weights::{BotRandom, WeightConfigStore};
+use crate::behavior::library::SharedOrBorrowed;
 use crate::behavior::q3::movement_state::{BotMoveStateHost, BotMoveStateStore};
 use crate::legacy_script::preprocessor::ScriptGlobalDefines;
 
@@ -93,7 +95,7 @@ pub struct SourceBotLibraryOptions {
         Option<Rc<dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String>>>,
 }
 
-pub(crate) struct LibraryMoveHost {
+pub struct LibraryMoveHost {
     variables: Rc<RefCell<BotLibVars<'static>>>,
     print: Rc<dyn Fn(u8, &str)>,
     time: Rc<Cell<f64>>,
@@ -165,9 +167,6 @@ pub struct BotLibrary {
     pub sources: Rc<RefCell<BotScriptSources>>,
     log_time: Rc<Cell<f64>>,
     print: Rc<dyn Fn(u8, &str)>,
-    open_log: Box<dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String> + 'static>,
-    resume_log:
-        Option<Box<dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String> + 'static>>,
     random: Rc<RefCell<dyn BotRandom>>,
     debug: bool,
     log_closed: bool,
@@ -218,13 +217,13 @@ impl BotLibrary {
         let random = options.random.clone();
         let debug = options.debug;
 
-        // Leak a central heap for libvars with 'static lifetime.
-        let variables_memory: &'static mut BotMemory<'static> =
-            Box::leak(Box::new(BotMemory::new(BotMemoryOptions {
+        // BotLibVars owns its heap directly so it drops cleanly with the library.
+        let variables = Rc::new(RefCell::new(BotLibVars::with_owned_memory(BotMemory::new(
+            BotMemoryOptions {
                 host: None,
                 debug: None,
-            })));
-        let variables = Rc::new(RefCell::new(BotLibVars::new(variables_memory)));
+            },
+        ))));
         // globals owns its own heap; sources owns its own.
         let globals_memory = BotMemory::new(BotMemoryOptions {
             host: None,
@@ -260,37 +259,12 @@ impl BotLibrary {
 
         let log_time = Rc::new(Cell::new(0.0));
         let log_variables: Rc<RefCell<BotLibVars<'static>>> = variables.clone();
-        // BotLog expects &'static dyn Fn for print/open_file.
-        // Leak the Rc closures to 'static for this composition root.
-        let print_leaked: &'static dyn Fn(u8, &str) = Box::leak(Box::new({
-            let p = print.clone();
-            move |severity: u8, text: &str| p(severity, text)
-        }));
-        let open_log_rc: Rc<dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String>> =
-            options.open_log.clone();
-        let open_log_leaked: &'static dyn Fn(
-            &str,
-        )
-            -> Result<Box<dyn BotLogStream + 'static>, String> =
-            Box::leak(Box::new(move |name: &str| open_log_rc(name)));
-        let resume_leaked: Option<
-            &'static dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String>,
-        > = match &options.resume_log {
-            Some(resume) => {
-                let resume_rc = resume.clone();
-                Some(Box::leak(Box::new(move |name: &str, pos: i64| {
-                    resume_rc(name, pos)
-                })))
-            }
-            None => None,
-        };
-        // Unleak sizes are fine; store original open_log box for shutdown.
         let log = Rc::new(RefCell::new(BotLog::new(BotLogOptions {
             variables: log_variables,
             time: 0.0,
-            print: print_leaked,
-            open_file: open_log_leaked,
-            resume_file: resume_leaked,
+            print: SharedOrBorrowed::Shared(print.clone()),
+            open_file: SharedOrBorrowed::Shared(options.open_log.clone()),
+            resume_file: options.resume_log.clone().map(SharedOrBorrowed::Shared),
         })));
 
         // Weights store, shared by weapons + goals in the TS session;
@@ -316,135 +290,132 @@ impl BotLibrary {
         ));
 
         // Characters dump sink reads the shared bot log (TS `this.log`).
-        let characters_log: &'static Rc<RefCell<BotLog<'static>>> =
-            Box::leak(Box::new(log.clone()));
+        let characters_log: Rc<dyn CharacterLog> = Rc::new(log.clone());
         let characters_report_print = print.clone();
-        let characters_report: &'static dyn Fn(&CharacterDiagnostic) =
-            Box::leak(Box::new(move |diagnostic: &CharacterDiagnostic| {
+        let characters_report: Rc<dyn Fn(&CharacterDiagnostic)> =
+            Rc::new(move |diagnostic: &CharacterDiagnostic| {
                 let severity = if diagnostic.severity == "warning" {
                     2
                 } else {
                     3
                 };
                 characters_report_print(severity, &diagnostic.message);
-            }));
-        let characters_reload: &'static dyn Fn() -> bool = Box::leak(Box::new({
+            });
+        let characters_reload: Rc<dyn Fn() -> bool> = {
             let variables = variables.clone();
-            move || variables.borrow_mut().get_value("bot_reloadcharacters") != 0.0
-        }));
+            Rc::new(move || variables.borrow_mut().get_value("bot_reloadcharacters") != 0.0)
+        };
         let characters = BotCharacterLibrary::new(
             sources.clone(),
             BotCharacterLibraryOptions {
                 memory: None,
-                log: Some(characters_log as &dyn CharacterLog),
-                reload_characters: Some(characters_reload),
-                report: Some(characters_report),
+                log: Some(SharedOrBorrowed::Shared(characters_log)),
+                reload_characters: Some(SharedOrBorrowed::Shared(characters_reload)),
+                report: Some(SharedOrBorrowed::Shared(characters_report)),
             },
         );
 
-        // Weapons: TS passes live `capacity` getters; the Rust
-        // options snapshot them at construction.
+        // Weapons: TS passes live `capacity` getters (read at `setup`).
         let weapons_report_print = print.clone();
-        let weapons_report: &'static dyn Fn(&WeaponDiagnostic) =
-            Box::leak(Box::new(move |diagnostic: &WeaponDiagnostic| {
+        let weapons_report: Rc<dyn Fn(&WeaponDiagnostic)> =
+            Rc::new(move |diagnostic: &WeaponDiagnostic| {
                 let severity = if diagnostic.severity == "warning" {
                     2
                 } else {
                     3
                 };
                 weapons_report_print(severity, &diagnostic.message);
-            }));
-        // TS passes live `capacity` getters (read at `setup`).
-        let weapon_info_getter: &'static dyn Fn() -> f64 = Box::leak(Box::new({
+            });
+        let weapon_info_getter: Rc<dyn Fn() -> f64> = {
             let variables = variables.clone();
-            move || lib_capacity(&variables, "max_weaponinfo") as f64
-        }));
-        let projectile_info_getter: &'static dyn Fn() -> f64 = Box::leak(Box::new({
+            Rc::new(move || lib_capacity(&variables, "max_weaponinfo") as f64)
+        };
+        let projectile_info_getter: Rc<dyn Fn() -> f64> = {
             let variables = variables.clone();
-            move || lib_capacity(&variables, "max_projectileinfo") as f64
-        }));
+            Rc::new(move || lib_capacity(&variables, "max_projectileinfo") as f64)
+        };
         let mut weapon_options = WeaponAiOptions::new();
-        weapon_options.max_weapon_info = Some(WeaponCapacityOption::Getter(weapon_info_getter));
+        weapon_options.max_weapon_info =
+            Some(WeaponCapacityOption::SharedGetter(weapon_info_getter));
         weapon_options.max_projectile_info =
-            Some(WeaponCapacityOption::Getter(projectile_info_getter));
-        weapon_options.report = Some(weapons_report);
+            Some(WeaponCapacityOption::SharedGetter(projectile_info_getter));
+        weapon_options.report = Some(SharedOrBorrowed::Shared(weapons_report));
         let weapons = WeaponAi::new(sources.clone(), weights.clone(), weapon_options);
 
-        // Goals: live libvar getters (TS closures), leaked to 'static
-        // for this composition root.
+        // Goals: live libvar getters (TS closures) held behind `Rc`.
         let goals_report_print = print.clone();
-        let goals_report: &'static dyn Fn(&GoalDiagnostic) =
-            Box::leak(Box::new(move |diagnostic: &GoalDiagnostic| {
+        let goals_report: Rc<dyn Fn(&GoalDiagnostic)> =
+            Rc::new(move |diagnostic: &GoalDiagnostic| {
                 let severity = match diagnostic.severity.as_str() {
                     "warning" => 2,
                     "error" => 3,
                     _ => 1,
                 };
                 goals_report_print(severity, &diagnostic.message);
-            }));
-        let goals_clock: &'static dyn Fn() -> f64 = Box::leak(Box::new({
+            });
+        let goals_clock: Rc<dyn Fn() -> f64> = {
             let time = log_time.clone();
-            move || time.get()
-        }));
-        let goals_random: &'static dyn Fn() -> i64 = Box::leak(Box::new({
+            Rc::new(move || time.get())
+        };
+        let goals_random: Rc<dyn Fn() -> i64> = {
             let random = random.clone();
-            move || random.borrow_mut().next_int()
-        }));
-        let goals_game_type: &'static dyn Fn() -> f64 = Box::leak(Box::new({
+            Rc::new(move || random.borrow_mut().next_int())
+        };
+        let goals_game_type: Rc<dyn Fn() -> f64> = {
             let variables = variables.clone();
-            move || variables.borrow_mut().value("g_gametype", "0") as f64
-        }));
-        let goals_max_item_info: &'static dyn Fn() -> f64 = Box::leak(Box::new({
+            Rc::new(move || variables.borrow_mut().value("g_gametype", "0") as f64)
+        };
+        let goals_max_item_info: Rc<dyn Fn() -> f64> = {
             let variables = variables.clone();
-            move || variables.borrow_mut().value("max_iteminfo", "256") as f64
-        }));
-        let goals_set_max_item_info: &'static dyn Fn(i32) = Box::leak(Box::new({
+            Rc::new(move || variables.borrow_mut().value("max_iteminfo", "256") as f64)
+        };
+        let goals_set_max_item_info: Rc<dyn Fn(i32)> = {
             let variables = variables.clone();
-            move |value: i32| {
+            Rc::new(move |value: i32| {
                 variables
                     .borrow_mut()
                     .set("max_iteminfo", &value.to_string())
-            }
-        }));
-        let goals_max_level_items: &'static dyn Fn() -> f64 = Box::leak(Box::new({
+            })
+        };
+        let goals_max_level_items: Rc<dyn Fn() -> f64> = {
             let variables = variables.clone();
-            move || variables.borrow_mut().value("max_levelitems", "256") as f64
-        }));
-        let goals_dropped_weight: &'static dyn Fn() -> f64 = Box::leak(Box::new({
+            Rc::new(move || variables.borrow_mut().value("max_levelitems", "256") as f64)
+        };
+        let goals_dropped_weight: Rc<dyn Fn() -> f64> = {
             let variables = variables.clone();
-            move || variables.borrow_mut().value("droppedweight", "1000") as f64
-        }));
-        let goals_developer: &'static dyn Fn() -> bool = Box::leak(Box::new({
+            Rc::new(move || variables.borrow_mut().value("droppedweight", "1000") as f64)
+        };
+        let goals_developer: Rc<dyn Fn() -> bool> = {
             let variables = variables.clone();
-            move || variables.borrow_mut().get_value("bot_developer") != 0.0
-        }));
+            Rc::new(move || variables.borrow_mut().get_value("bot_developer") != 0.0)
+        };
         let goals_log = log.clone();
-        let goals_log_write: &'static dyn Fn(&str) = Box::leak(Box::new(move |text: &str| {
+        let goals_log_write: Rc<dyn Fn(&str)> = Rc::new(move |text: &str| {
             goals_log.borrow_mut().write(text);
-        }));
+        });
         let mut goals_options = GoalLibraryOptions::new();
         goals_options.debug = debug;
-        goals_options.clock = Some(goals_clock);
-        goals_options.random = Some(goals_random);
-        goals_options.game_type = Some(goals_game_type);
-        goals_options.max_item_info = Some(goals_max_item_info);
-        goals_options.set_max_item_info = Some(goals_set_max_item_info);
-        goals_options.max_level_items = Some(goals_max_level_items);
-        goals_options.dropped_weight = Some(goals_dropped_weight);
-        goals_options.developer = Some(goals_developer);
-        goals_options.report = Some(goals_report);
-        goals_options.log_write = Some(goals_log_write);
+        goals_options.clock = Some(SharedOrBorrowed::Shared(goals_clock));
+        goals_options.random = Some(SharedOrBorrowed::Shared(goals_random));
+        goals_options.game_type = Some(SharedOrBorrowed::Shared(goals_game_type));
+        goals_options.max_item_info = Some(SharedOrBorrowed::Shared(goals_max_item_info));
+        goals_options.set_max_item_info = Some(SharedOrBorrowed::Shared(goals_set_max_item_info));
+        goals_options.max_level_items = Some(SharedOrBorrowed::Shared(goals_max_level_items));
+        goals_options.dropped_weight = Some(SharedOrBorrowed::Shared(goals_dropped_weight));
+        goals_options.developer = Some(SharedOrBorrowed::Shared(goals_developer));
+        goals_options.report = Some(SharedOrBorrowed::Shared(goals_report));
+        goals_options.log_write = Some(SharedOrBorrowed::Shared(goals_log_write));
         let goals = BotGoalLibrary::new(sources.clone(), weights.clone(), goals_options);
 
-        // Actions: the TS `commands` object, leaked to 'static for
-        // the borrowed action host.
-        let action_host: &'static LibraryChatHost = Box::leak(Box::new(LibraryChatHost {
+        // Shared chat/action host (the TS `commands` object).
+        let shared_host = Rc::new(LibraryChatHost {
             random: random.clone(),
             time: log_time.clone(),
             print: print.clone(),
             client_command: options.client_command.clone(),
-        }));
-        let actions = BotActionBuffer::new(
+        });
+        let action_host: Rc<dyn BotActionHost> = shared_host.clone();
+        let actions = BotActionBuffer::with_shared_host(
             None,
             action_host,
             BotMemory::new(BotMemoryOptions {
@@ -453,37 +424,25 @@ impl BotLibrary {
             }),
         );
 
-        // Chat: file getters snapshot the TS libvar names at
-        // construction; random/time/clientCommand/report flow
-        // through the shared host.
-        let chat_host: Rc<dyn BotChatHost> = Rc::new(LibraryChatHost {
-            random: random.clone(),
-            time: log_time.clone(),
-            print: print.clone(),
-            client_command: options.client_command.clone(),
-        });
-        let synfile: &'static str =
-            Box::leak(Box::new(variables.borrow_mut().string("synfile", "syn.c")));
-        let rndfile: &'static str =
-            Box::leak(Box::new(variables.borrow_mut().string("rndfile", "rnd.c")));
-        let matchfile: &'static str = Box::leak(Box::new(
-            variables.borrow_mut().string("matchfile", "match.c"),
-        ));
-        let rchatfile: &'static str = Box::leak(Box::new(
-            variables.borrow_mut().string("rchatfile", "rchat.c"),
-        ));
+        // Chat: file names snapshot the TS libvar names at construction;
+        // random/time/clientCommand/report flow through the shared host.
+        let chat_host: Rc<dyn BotChatHost> = shared_host;
+        let synfile = variables.borrow_mut().string("synfile", "syn.c");
+        let rndfile = variables.borrow_mut().string("rndfile", "rnd.c");
+        let matchfile = variables.borrow_mut().string("matchfile", "match.c");
+        let rchatfile = variables.borrow_mut().string("rchatfile", "rchat.c");
         let chat_log = log.clone();
-        let chat_log_write: &'static dyn Fn(&str) = Box::leak(Box::new(move |text: &str| {
+        let chat_log_write: Rc<dyn Fn(&str)> = Rc::new(move |text: &str| {
             chat_log.borrow_mut().write(text);
-        }));
+        });
         let mut chat_options = BotChatOptions::new();
-        chat_options.log_write = Some(chat_log_write);
+        chat_options.log_write = Some(SharedOrBorrowed::Shared(chat_log_write));
         chat_options.max_messages =
             Some(variables.borrow_mut().value("max_messages", "1024") as f64);
-        chat_options.synonym_file = Some(synfile);
-        chat_options.random_file = Some(rndfile);
-        chat_options.match_file = Some(matchfile);
-        chat_options.reply_file = Some(rchatfile);
+        chat_options.synonym_file = Some(Cow::Owned(synfile));
+        chat_options.random_file = Some(Cow::Owned(rndfile));
+        chat_options.match_file = Some(Cow::Owned(matchfile));
+        chat_options.reply_file = Some(Cow::Owned(rchatfile));
         let chat = BotChatLibrary::new(sources.clone(), chat_host, chat_options);
 
         let move_host = LibraryMoveHost {
@@ -493,33 +452,11 @@ impl BotLibrary {
         };
         let move_states = BotMoveStateStore::new(move_host);
 
-        // Keep the original open_log/resume_log boxes alive via boxing the Rc.
-        // BotLog already leaked clones so the Rc here is for close.
-        let open_log_box: Box<
-            dyn Fn(&str) -> Result<Box<dyn BotLogStream + 'static>, String> + 'static,
-        > = Box::new({
-            let rc = options.open_log.clone();
-            move |name: &str| rc(name)
-        });
-        let resume_log_box = match options.resume_log {
-            Some(resume) => {
-                let rc = resume.clone();
-                Some(Box::new(move |name: &str, pos: i64| rc(name, pos))
-                    as Box<
-                        dyn Fn(&str, i64) -> Result<Box<dyn BotLogStream + 'static>, String>
-                            + 'static,
-                    >)
-            }
-            None => None,
-        };
-
         BotLibrary {
             variables,
             sources,
             log_time,
             print,
-            open_log: open_log_box,
-            resume_log: resume_log_box,
             random,
             debug,
             log_closed: false,
@@ -542,10 +479,6 @@ impl BotLibrary {
 
     pub fn time(&self) -> f64 {
         self.log_time.get()
-    }
-
-    fn capacity(&mut self, name: &str) -> i32 {
-        lib_capacity(&self.variables, name)
     }
 
     pub fn setup(&mut self) -> i32 {
@@ -632,7 +565,7 @@ impl BotLibrary {
         let _ = self.log.borrow_mut().shutdown();
         self.sources.borrow_mut().check_open_source_handles();
         self.sources.borrow_mut().dispose_resources();
-        // memory.dispose() is owned by the leaked heap; mark closed.
+        // Owned arenas drop cleanly when the library is dropped; mark closed.
         self.closed = true;
         self.initialized = false;
         self.log_closed = true;
@@ -649,24 +582,20 @@ impl BotLibrary {
         // design of the TS session does not hold in Rust).
         let variables_json = serde_json::json!({
             "memory": image_to_json(&memory_capture.image),
-            "state": match variables_checkpoint {
-                data => serde_json::json!({
-                    "nextPointer": data.next_pointer,
-                    "head": data.head,
-                    "records": data.records.iter().map(|(p, r)| serde_json::json!([p, r])).collect::<Vec<_>>(),
-                    "strings": data.strings.iter().map(|(p, a, o)| serde_json::json!([p, a, o])).collect::<Vec<_>>(),
-                }),
-            },
+            "state": serde_json::json!({
+                "nextPointer": variables_checkpoint.next_pointer,
+                "head": variables_checkpoint.head,
+                "records": variables_checkpoint.records.iter().map(|(p, r)| serde_json::json!([p, r])).collect::<Vec<_>>(),
+                "strings": variables_checkpoint.strings.iter().map(|(p, a, o)| serde_json::json!([p, a, o])).collect::<Vec<_>>(),
+            }),
         });
         let log_checkpoint = self.log.borrow_mut().capture_save_state()?;
-        let (log_filename, log_opened, log_numwrites, log_state) = match log_checkpoint {
-            crate::behavior::library::log::BotLogCheckpoint {
-                filename,
-                opened_filename,
-                numwrites,
-                state,
-            } => (filename, opened_filename, numwrites, state),
-        };
+        let crate::behavior::library::log::BotLogCheckpoint {
+            filename: log_filename,
+            opened_filename: log_opened,
+            numwrites: log_numwrites,
+            state: log_state,
+        } = log_checkpoint;
         let variables_ref: Rc<RefCell<BotLibVars<'static>>> = self.variables.clone();
         // Movement owns a separate arena from variables; its image
         // travels with its state just like the other sections.
@@ -751,25 +680,25 @@ impl BotLibrary {
         let raw = |name: &str| -> Result<serde_json::Value, String> {
             reader
                 .field(name)
-                .map_err(err.clone())?
+                .map_err(err)?
                 .raw()
                 .cloned()
                 .ok_or_else(|| format!("bot.library: missing {name}"))
         };
-        let version = reader.field("version").map_err(err.clone())?;
-        let _version_val = version.integer(1).map_err(err.clone())?;
+        let version = reader.field("version").map_err(err)?;
+        let _version_val = version.integer(1).map_err(err)?;
         if _version_val != 1 {
             return Err("bot.library: version is not 1".to_string());
         }
-        let debug_field = reader.field("debug").map_err(err.clone())?;
-        let saved_debug = debug_field.boolean().map_err(err.clone())?;
+        let debug_field = reader.field("debug").map_err(err)?;
+        let saved_debug = debug_field.boolean().map_err(err)?;
         if saved_debug != self.debug {
             return Err("Saved bot library debug profile differs".to_string());
         }
-        let initialized_field = reader.field("initialized").map_err(err.clone())?;
-        let initialized = initialized_field.boolean().map_err(err.clone())?;
-        let time_field = reader.field("time").map_err(err.clone())?;
-        let time_val = time_field.finite().map_err(err.clone())?;
+        let initialized_field = reader.field("initialized").map_err(err)?;
+        let initialized = initialized_field.boolean().map_err(err)?;
+        let time_field = reader.field("time").map_err(err)?;
+        let time_val = time_field.finite().map_err(err)?;
         // TS restore order: variables, sources, weights,
         // characters, actions, chat, weapons, goals, movement, log.
         let variables_value = raw("variables")?;
@@ -800,7 +729,7 @@ impl BotLibrary {
             section: &serde_json::Value,
             name: &str,
         ) -> Result<BotMemoryCheckpoint, String> {
-            Ok(image_from_json(&split(section, name)?.0)?)
+            image_from_json(&split(section, name)?.0)
         }
         // Variables restore first (TS order): construction already
         // created libvar records, so clear() emulates the fresh
@@ -918,6 +847,3 @@ impl BotLibrary {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

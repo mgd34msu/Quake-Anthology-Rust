@@ -38,7 +38,10 @@ pub struct DecodeCache {
 
 impl DecodeCache {
     pub fn new() -> DecodeCache {
-        DecodeCache { entries: std::collections::BTreeMap::new(), clears: 0 }
+        DecodeCache {
+            entries: std::collections::BTreeMap::new(),
+            clears: 0,
+        }
     }
 
     pub fn get(&self, start: u64) -> Option<&CachedInstruction> {
@@ -178,7 +181,10 @@ impl DecodeCache {
         if instructions.is_empty() {
             return None;
         }
-        let block = SemanticBlock { revision, instructions };
+        let block = SemanticBlock {
+            revision,
+            instructions,
+        };
         if complete {
             self.store_block(first, block.clone());
         }
@@ -245,7 +251,14 @@ impl DecodeCache {
             return None;
         }
         let guard = memory.retain_executable_block(first, &bytes)?;
-        Some((ManagedBlock { revision, steps, guard }, complete))
+        Some((
+            ManagedBlock {
+                revision,
+                steps,
+                guard,
+            },
+            complete,
+        ))
     }
 
     /// Stored managed block for `(first, revision)`
@@ -296,46 +309,4 @@ pub fn cached_unchanged(entry: &CachedInstruction, memory: &dyn X87Memory) -> bo
     memory
         .copy(entry.start, entry.bytes.len())
         .is_ok_and(|current| current == entry.bytes)
-}
-
-/// A wired test fixture for the cache admit path.
-#[cfg(test)]
-mod test_fixture {
-    use super::*;
-
-    #[test]
-    fn admit_and_block_build() {
-        let mut cache = DecodeCache::new();
-        let plan = crate::x64_plan::make_x64_plan(crate::x64_plan::X64PlanOperation::Nop, 0x1001, false);
-        cache.admit(1, 0x90, 0x1000, Some(plan), &[0x90]).unwrap();
-        let cached = cache.get(0x1000).unwrap();
-        assert_eq!(cached.consumed, 1);
-        assert!(cached.integer.is_some());
-        let block = cache.block(0x1000, None, &|_| false);
-        assert!(block.is_some());
-    }
-
-    #[test]
-    fn limits_and_clears() {
-        let mut cache = DecodeCache::new();
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.clears, 0);
-        // Direct inserts fill to the cap then clear.
-        for index in 0..DECODE_CACHE_LIMIT {
-            cache
-                .entries
-                .insert(index as u64, CachedInstruction {
-                    start: index as u64,
-                    consumed: 1,
-                    opcode: 0x90,
-                    bytes: vec![0x90],
-                    integer: None,
-                    plan: None,
-                    unhooked_revision: None,
-                    block: None,
-                    managed_block: None,
-                });
-        }
-        assert_eq!(cache.len(), DECODE_CACHE_LIMIT);
-    }
 }

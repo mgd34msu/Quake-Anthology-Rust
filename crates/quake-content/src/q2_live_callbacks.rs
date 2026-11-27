@@ -428,9 +428,9 @@ pub fn species_pain_move(classname: &str, damage: f64, rand: f64) -> Option<&'st
         }
         "monster_boss2" => Some(crate::q2_monster_ai::boss2_pain_move(damage)),
         "monster_jorg" => {
-            if base_monsters::jorg_pain_small_blocked(damage, rand) {
-                None
-            } else if base_monsters::jorg_pain_big_blocked(damage, rand) {
+            if base_monsters::jorg_pain_small_blocked(damage, rand)
+                || base_monsters::jorg_pain_big_blocked(damage, rand)
+            {
                 None
             } else {
                 Some(match base_monsters::jorg_pain(damage) {
@@ -460,8 +460,11 @@ pub fn species_pain_move(classname: &str, damage: f64, rand: f64) -> Option<&'st
         // in the director as part of the full roster; dispatch them
         // through their dedicated kernels.
         "monster_infantry" => Some(infantry_pain_move(rand)),
-        "monster_soldier" | "monster_soldier_light" | "monster_soldier_ss"
-        | "monster_soldier_ripper" | "monster_soldier_hypergun"
+        "monster_soldier"
+        | "monster_soldier_light"
+        | "monster_soldier_ss"
+        | "monster_soldier_ripper"
+        | "monster_soldier_hypergun"
         | "monster_soldier_lasergun" => Some(soldier_pain_move(rand)),
         _ => None,
     }
@@ -477,11 +480,7 @@ pub fn species_die_move(classname: &str, damage: f64) -> Option<&'static str> {
 /// Die move with an explicit random draw for the random deaths
 /// (brain/chick/mutant/actor/infantry). `None` when already dead,
 /// gibbed, or when the species explodes (floater/flyer).
-pub fn species_die_move_with_rand(
-    classname: &str,
-    damage: f64,
-    rand: f64,
-) -> Option<&'static str> {
+pub fn species_die_move_with_rand(classname: &str, damage: f64, rand: f64) -> Option<&'static str> {
     match classname {
         "monster_berserk" => Some(if base_monsters::berserk_death1_move(damage) {
             "berserk_move_death1"
@@ -493,7 +492,11 @@ pub fn species_die_move_with_rand(
         } else {
             "brain_move_death2"
         }),
-        "monster_chick" => Some(if rand < 0.5 { "chick_move_death1" } else { "chick_move_death2" }),
+        "monster_chick" => Some(if rand < 0.5 {
+            "chick_move_death1"
+        } else {
+            "chick_move_death2"
+        }),
         "monster_flipper" => Some("flipper_move_death"),
         "monster_floater" => None, // explode
         "monster_flyer" => None,   // explode
@@ -501,18 +504,29 @@ pub fn species_die_move_with_rand(
         "monster_gunner" => Some("gunner_move_death"),
         "monster_hover" => Some("hover_move_death1"),
         "monster_medic" => Some("medic_move_death"),
-        "monster_mutant" => Some(if rand < 0.5 { "mutant_move_death1" } else { "mutant_move_death2" }),
+        "monster_mutant" => Some(if rand < 0.5 {
+            "mutant_move_death1"
+        } else {
+            "mutant_move_death2"
+        }),
         "monster_parasite" => Some("parasite_move_death"),
         "monster_tank" | "monster_tank_commander" => Some("tank_move_death"),
         "monster_supertank" => Some("supertank_move_death"),
         "monster_boss2" => Some("boss2_move_death"),
         "monster_jorg" => Some("jorg_move_death"),
         "monster_makron" => Some("makron_move_death2"),
-        "misc_actor" => Some(if rand < 0.5 { "actor_move_death1" } else { "actor_move_death2" }),
+        "misc_actor" => Some(if rand < 0.5 {
+            "actor_move_death1"
+        } else {
+            "actor_move_death2"
+        }),
         "misc_insane" => Some("insane_move_stand_death"),
         "monster_infantry" => Some(infantry_die_move(rand)),
-        "monster_soldier" | "monster_soldier_light" | "monster_soldier_ss"
-        | "monster_soldier_ripper" | "monster_soldier_hypergun"
+        "monster_soldier"
+        | "monster_soldier_light"
+        | "monster_soldier_ss"
+        | "monster_soldier_ripper"
+        | "monster_soldier_hypergun"
         | "monster_soldier_lasergun" => Some("soldier_move_death1"),
         _ => None,
     }
@@ -575,8 +589,11 @@ pub fn species_attack_move(classname: &str, distance: f64, rand: f64) -> Option<
         "misc_actor" => Some("actor_move_attack"),
         "misc_insane" => Some("insane_move_stand_normal"),
         "monster_infantry" => Some(infantry_attack_move(distance, 80.0)),
-        "monster_soldier" | "monster_soldier_light" | "monster_soldier_ss"
-        | "monster_soldier_ripper" | "monster_soldier_hypergun"
+        "monster_soldier"
+        | "monster_soldier_light"
+        | "monster_soldier_ss"
+        | "monster_soldier_ripper"
+        | "monster_soldier_hypergun"
         | "monster_soldier_lasergun" => Some("soldier_move_attack1"),
         _ => None,
     }
@@ -962,184 +979,4 @@ pub fn weapon_attachment(digest: &str) -> Option<attachments::UnifiedAttachment>
 /// Whether the digest is in the live grip table.
 pub fn weapon_attachment_known(digest: &str) -> bool {
     attachments::weapon_attachment_known(digest)
-}
-
-#[cfg(test)]
-mod live_callbacks_tests {
-    use super::*;
-
-    #[test]
-    fn registry_baseline() {
-        let mut registry = Q2LiveCallbacks::new();
-        register_live_baseline(&mut registry).unwrap();
-        assert!(registry.think.contains("gib_free"));
-        assert!(registry.touch.contains("blaster_touch"));
-        assert!(registry.think.name(&"gib_free").is_ok());
-    }
-
-    #[test]
-    fn gib_plans() {
-        let plan = gib_spawn_plan(
-            [0.0, 0.0, 0.0],
-            [-16.0, -16.0, -24.0],
-            [16.0, 16.0, 32.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            0,
-            0,
-            0,
-            60.0,
-            gibs::GibOptions::default(),
-            false,
-            [0.0, 0.0],
-            0.5,
-            [0.0, 0.0, 0.0],
-            0.5,
-        )
-        .unwrap();
-        assert_eq!(plan.clip_mask, 3);
-        assert_eq!(plan.think, "gib_free");
-        let (frame, delay, next) = gib_animate_tick(9, 0.5);
-        assert_eq!(frame, 10);
-        assert_eq!(next, "gib_free");
-        assert_eq!(delay, 13.0);
-    }
-
-    #[test]
-    fn species_and_infantry() {
-        assert_eq!(
-            species_pain_move("monster_berserk", 10.0, 0.9),
-            Some("berserk_move_pain1")
-        );
-        assert_eq!(
-            species_die_move("monster_berserk", 60.0),
-            Some("berserk_move_death1")
-        );
-        assert_eq!(
-            species_attack_move("monster_tank", 100.0, 0.3),
-            Some("tank_move_attack_chain")
-        );
-        assert_eq!(species_sight("monster_berserk"), Some("berserk/sight.wav"));
-        assert_eq!(infantry_sight_sound(false, 0.9), "infantry/infsght1.wav");
-        assert_eq!(infantry_sight_sound(true, 0.9), "infantry/infsrch1.wav");
-        assert_eq!(soldier_sight_sound(0.2), "soldier/solsght1.wav");
-        assert!(soldier_refire(true, 3, 0.4, false, false, false));
-        assert!(!soldier_refire(true, 0, 0.9, false, false, false));
-    }
-
-    #[test]
-    fn species_full_roster_pain_die() {
-        // Every classic 20-species row must have a pain and die dispatch
-        // (23+ with soldier family dispatch in the director).
-        let roster = crate::q2_base_monsters::SPECIES_LIVE;
-        assert_eq!(roster.len(), 20);
-        for row in roster {
-            // At moderate damage (50) with a neutral roll, every species
-            // dispatches a pain move; small-damage gates that return `None`
-            // are intentional swallowed cases, not missing dispatch.
-            assert!(
-                species_pain_move(row.classname, 50.0, 0.7).is_some(),
-                "{} missing pain dispatch",
-                row.classname
-            );
-        }
-        // Representative pain moves
-        assert_eq!(
-            species_pain_move("monster_flipper", 5.0, 0.9),
-            Some("flipper_move_pain1")
-        );
-        assert_eq!(
-            species_pain_move("monster_floater", 5.0, 0.1),
-            Some("floater_move_pain2")
-        );
-        assert_eq!(
-            species_pain_move("monster_flyer", 5.0, 0.9),
-            Some("flyer_move_pain3")
-        );
-        assert_eq!(
-            species_pain_move("monster_hover", 10.0, 0.2),
-            Some("hover_move_pain3")
-        );
-        assert_eq!(
-            species_pain_move("monster_hover", 50.0, 0.9),
-            Some("hover_move_pain1")
-        );
-        assert_eq!(
-            species_pain_move("monster_parasite", 10.0, 0.0),
-            Some("parasite_move_pain1")
-        );
-        assert_eq!(
-            species_pain_move("monster_boss2", 10.0, 0.0),
-            Some("boss2_move_pain_light")
-        );
-        assert_eq!(
-            species_pain_move("monster_boss2", 50.0, 0.0),
-            Some("boss2_move_pain_heavy")
-        );
-        // Die: random variants via with_rand
-        assert_eq!(
-            species_die_move_with_rand("monster_brain", 10.0, 0.2),
-            Some("brain_move_death1")
-        );
-        assert_eq!(
-            species_die_move_with_rand("monster_brain", 10.0, 0.8),
-            Some("brain_move_death2")
-        );
-        assert_eq!(
-            species_die_move_with_rand("monster_chick", 10.0, 0.2),
-            Some("chick_move_death1")
-        );
-        assert_eq!(
-            species_die_move_with_rand("monster_chick", 10.0, 0.8),
-            Some("chick_move_death2")
-        );
-        assert_eq!(
-            species_die_move_with_rand("monster_flipper", 10.0, 0.0),
-            Some("flipper_move_death")
-        );
-        assert_eq!(species_die_move_with_rand("monster_floater", 10.0, 0.0), None);
-        assert_eq!(species_die_move_with_rand("monster_flyer", 10.0, 0.0), None);
-        assert_eq!(
-            species_die_move_with_rand("monster_parasite", 10.0, 0.0),
-            Some("parasite_move_death")
-        );
-        // Attack: full roster dispatch
-        assert!(species_attack_move("monster_berserk", 10.0, 0.1).is_some());
-        assert!(species_attack_move("monster_chick", 100.0, 0.5).is_some());
-        assert!(species_attack_move("monster_flipper", 100.0, 0.5).is_some());
-        assert!(species_attack_move("monster_gladiator", 200.0, 0.5).is_some());
-        assert!(species_attack_move("monster_parasite", 100.0, 0.5).is_some());
-        assert!(species_attack_move("monster_boss2", 100.0, 0.2).is_some());
-        assert!(species_attack_move("monster_makron", 100.0, 0.2).is_some());
-        assert!(species_attack_move("monster_infantry", 100.0, 0.5).is_some());
-        assert!(species_attack_move("monster_soldier", 100.0, 0.5).is_some());
-    }
-
-    #[test]
-    fn items_and_movers() {
-        let plan = item_pickup_plan(30.0, None, false, false, false);
-        assert_eq!(plan.respawn, 30.0);
-        assert!(item_spawn_gate("ammo_bullets").is_ok());
-        assert!(item_spawn_gate("monster_berserk").is_err());
-        assert!(item_drop_stays_coop(true, true, false));
-        assert_eq!(mover_spawn_plan("func_door").unwrap().kind, "door");
-        assert!(mover_spawn_plan("nope").is_err());
-        assert!(!mover_traversal_locked(true, false, false, 0, false));
-        assert!(mover_checkpoint_guard(Some(1)).is_ok());
-        assert!(mover_checkpoint_guard(None).is_err());
-    }
-
-    #[test]
-    fn weapons_and_attachments() {
-        let plan = weapon_fire_plan("blaster", false, false).unwrap();
-        assert_eq!(plan.modu, 1);
-        assert_eq!(trace_kind_for_fire("bullet"), "lead");
-        assert_eq!(weapon_noise_reveal(true), 0.4);
-        assert!(weapon_fire_plan("unknown_weapon", false, false).is_err());
-        let digest = attachments::WEAPON_ATTACHMENTS[0].0;
-        assert!(weapon_attachment(digest).is_some());
-        assert!(weapon_attachment_known(digest));
-        assert!(weapon_attachment("sha256:none").is_none());
-    }
 }

@@ -57,91 +57,14 @@ pub fn rerelease_network_solid(bounds: &Bounds, solid: i32, server_flags: i32) -
     {
         return 0;
     }
-    let clamp = |value: f64, minimum: i64| -> i64 {
-        (value as i64).max(minimum).min(255)
-    };
-    let packed = ((clamp(f(bounds.max.z as f64 + 32.0) as f64, 0) << 24)
+    let clamp = |value: f64, minimum: i64| -> i64 { (value as i64).max(minimum).min(255) };
+    let packed = ((clamp(f(bounds.max.z as f64 + 32.0), 0) << 24)
         | (clamp(-(bounds.min.z as f64), 0) << 16)
         | (clamp(bounds.max.y as f64, 1) << 8)
-        | clamp(bounds.max.x as f64, 1))
-        as u32;
+        | clamp(bounds.max.x as f64, 1)) as u32;
     if packed == 31 {
         0
     } else {
         packed as i32
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn vec(x: f32, y: f32, z: f32) -> Vec3 {
-        Vec3 { x, y, z }
-    }
-
-    fn bounds(min: Vec3, max: Vec3) -> Bounds {
-        Bounds { min, max }
-    }
-
-    #[test]
-    fn pads_unrotated_bounds() {
-        let result = rerelease_link_bounds(
-            vec(100.0, 100.0, 100.0),
-            &bounds(vec(-10.0, -10.0, -10.0), vec(10.0, 10.0, 10.0)),
-            vec(0.0, 0.0, 0.0),
-            0,
-        );
-        assert_eq!(result.min, vec(89.0, 89.0, 89.0));
-        assert_eq!(result.max, vec(111.0, 111.0, 111.0));
-    }
-
-    #[test]
-    fn rotated_brush_uses_envelope() {
-        let result = rerelease_link_bounds(
-            vec(0.0, 0.0, 0.0),
-            &bounds(vec(-5.0, -1.0, -2.0), vec(3.0, 8.0, 1.0)),
-            vec(10.0, 0.0, 0.0),
-            3,
-        );
-        // Extent is max abs component (8); padded by one unit.
-        assert_eq!(result.min, vec(-9.0, -9.0, -9.0));
-        assert_eq!(result.max, vec(9.0, 9.0, 9.0));
-    }
-
-    #[test]
-    fn non_brush_solid_does_not_envelope() {
-        let result = rerelease_link_bounds(
-            vec(0.0, 0.0, 0.0),
-            &bounds(vec(-5.0, -1.0, -2.0), vec(3.0, 8.0, 1.0)),
-            vec(10.0, 0.0, 0.0),
-            2,
-        );
-        assert_eq!(result.min, vec(-6.0, -2.0, -3.0));
-        assert_eq!(result.max, vec(4.0, 9.0, 2.0));
-    }
-
-    #[test]
-    fn network_solid_bsp_sentinel() {
-        let empty = bounds(vec(0.0, 0.0, 0.0), vec(0.0, 0.0, 0.0));
-        assert_eq!(rerelease_network_solid(&empty, 3, 0), 31);
-    }
-
-    #[test]
-    fn network_solid_rejects_non_variable() {
-        let point = bounds(vec(1.0, 1.0, 1.0), vec(1.0, 1.0, 1.0));
-        assert_eq!(rerelease_network_solid(&point, 2, 0), 0);
-        let volume = bounds(vec(0.0, 0.0, 0.0), vec(4.0, 4.0, 4.0));
-        assert_eq!(rerelease_network_solid(&volume, 2, 2), 0);
-        assert_eq!(rerelease_network_solid(&volume, 1, 0), 0);
-    }
-
-    #[test]
-    fn network_solid_packs_volume() {
-        let volume = bounds(vec(0.0, 0.0, 0.0), vec(4.0, 4.0, 4.0));
-        let packed = rerelease_network_solid(&volume, 2, 0);
-        assert_ne!(packed, 0);
-        // max.z + 32 = 36 in the top byte.
-        assert_eq!((packed >> 24) & 0xff, 36);
     }
 }

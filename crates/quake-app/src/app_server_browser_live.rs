@@ -186,8 +186,16 @@ pub struct BrowserConnection {
 /// bracketed; non-IP endpoints are rejected.
 pub fn browser_address(address: &NetworkAddress) -> Result<String, String> {
     match address {
-        NetworkAddress::Ipv4 { .. } => Ok(format!("{}:{}", address_host(address), address_port(address))),
-        NetworkAddress::Ipv6 { .. } => Ok(format!("[{}]:{}", address_host(address), address_port(address))),
+        NetworkAddress::Ipv4 { .. } => Ok(format!(
+            "{}:{}",
+            address_host(address),
+            address_port(address)
+        )),
+        NetworkAddress::Ipv6 { .. } => Ok(format!(
+            "[{}]:{}",
+            address_host(address),
+            address_port(address)
+        )),
         _ => Err("Server requires an IP address".to_string()),
     }
 }
@@ -225,7 +233,10 @@ impl UdpBrowserTransport {
 
 impl PacketSender for UdpBrowserTransport {
     fn send(&self, to: &NetworkAddress, bytes: &[u8]) -> bool {
-        if !matches!(to, NetworkAddress::Ipv4 { .. } | NetworkAddress::Ipv6 { .. }) {
+        if !matches!(
+            to,
+            NetworkAddress::Ipv4 { .. } | NetworkAddress::Ipv6 { .. }
+        ) {
             return false;
         }
         match network_to_socket(to) {
@@ -260,7 +271,10 @@ pub enum ProtocolWire {
     NetQuake,
     QuakeWorld,
     Q2Classic,
-    Q3 { keywords: Vec<String>, protocol: i64 },
+    Q3 {
+        keywords: Vec<String>,
+        protocol: i64,
+    },
 }
 
 impl DiscoveryWire for ProtocolWire {
@@ -291,9 +305,11 @@ impl DiscoveryWire for ProtocolWire {
             ProtocolWire::NetQuake | ProtocolWire::QuakeWorld => Vec::new(),
             // Bare `query` bytes outside OOB framing (donor master).
             ProtocolWire::Q2Classic => q2_master_query(),
-            ProtocolWire::Q3 { keywords, protocol } => q3_discovery_wire(Some(keywords), Some(*protocol))
-                .and_then(|wire| wire.master_query())
-                .unwrap_or_default(),
+            ProtocolWire::Q3 { keywords, protocol } => {
+                q3_discovery_wire(Some(keywords), Some(*protocol))
+                    .and_then(|wire| wire.master_query())
+                    .unwrap_or_default()
+            }
         }
     }
 
@@ -307,9 +323,11 @@ impl DiscoveryWire for ProtocolWire {
                     q2_out_of_band("shutdown")
                 }
             }
-            ProtocolWire::Q3 { keywords, protocol } => q3_discovery_wire(Some(keywords), Some(*protocol))
-                .and_then(|wire| wire.heartbeat())
-                .unwrap_or_default(),
+            ProtocolWire::Q3 { keywords, protocol } => {
+                q3_discovery_wire(Some(keywords), Some(*protocol))
+                    .and_then(|wire| wire.heartbeat())
+                    .unwrap_or_default()
+            }
         }
     }
 }
@@ -335,7 +353,21 @@ fn wire_for(protocol: BrowserProtocol) -> ProtocolWire {
 // KEX mDNS seam (`KexMdns` in `network/q2/kex/discovery.ts`): the
 // query/close handle; found endpoints are reported back through
 // `note_kex_endpoint` by the host's receive pump.
+// The wire codec below (domain/record/DnsReader + query/announce
+// builders + `KexMdnsState::receive`) is the pure protocol half of
+// that class; the host owns the UDP socket at 224.0.0.251:5353.
 // ---------------------------------------------------------------------------
+
+/// DNS-SD service (`service` in TS).
+pub const KEX_MDNS_SERVICE: &str = "_game._udp.local";
+/// DNS-SD instance (`instance` in TS).
+pub const KEX_MDNS_INSTANCE: &str = "Quake II._game._udp.local";
+/// mDNS multicast group (`multicast` in TS).
+pub const KEX_MDNS_MULTICAST: [u8; 4] = [224, 0, 0, 251];
+/// mDNS port (`5353` in `KexMdns.open`/`query`/`announce`).
+pub const KEX_MDNS_PORT: u16 = 5353;
+/// Announce TTL for live records (`120` in TS).
+pub const KEX_MDNS_ANNOUNCE_TTL: u32 = 120;
 
 /// One open KEX mDNS discovery (`KexMdns` in TS).
 pub trait KexMdns {
@@ -346,6 +378,331 @@ pub trait KexMdns {
 /// KEX mDNS factory (host-owned mDNS socket).
 pub trait KexMdnsFactory: Send + Sync {
     fn open(&self) -> Result<Box<dyn KexMdns>, String>;
+}
+
+/// `domain` in TS: length-prefixed labels plus root zero.
+pub fn kex_mdns_domain(value: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for label in value.split('.') {
+        let encoded = label.as_bytes();
+        if encoded.is_empty() || encoded.len() > 63 {
+            return Err("Invalid mDNS label".to_string());
+        }
+        bytes.push(encoded.len() as u8);
+        bytes.extend_from_slice(encoded);
+    }
+    bytes.push(0);
+    Ok(bytes)
+}
+
+/// `short` in TS: big-endian u16 pair.
+pub fn kex_mdns_short(value: u32) -> [u8; 2] {
+    [((value >> 8) & 0xff) as u8, (value & 0xff) as u8]
+}
+
+/// `record` in TS: one resource record (PTR uses class 1, others 0x8001).
+pub fn kex_mdns_record(
+    name: &str,
+    record_type: u16,
+    data: &[u8],
+    ttl: u32,
+) -> Result<Vec<u8>, String> {
+    let mut out = kex_mdns_domain(name)?;
+    out.extend_from_slice(&kex_mdns_short(record_type as u32));
+    let class = if record_type == 12 { 1u32 } else { 0x8001u32 };
+    out.extend_from_slice(&kex_mdns_short(class));
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&kex_mdns_short(ttl));
+    out.extend_from_slice(&kex_mdns_short(data.len() as u32));
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// `announce` target: `hostname().replace(/[^A-Za-z0-9-]/g, "-").slice(0,63)` + `.local`.
+pub fn kex_mdns_target(hostname: &str) -> String {
+    let sanitized: String = hostname
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(63)
+        .collect();
+    format!("{sanitized}.local")
+}
+
+/// `KexMdns.query` packet for the `_game._udp.local` PTR question.
+pub fn kex_mdns_query_packet() -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    bytes.extend_from_slice(&kex_mdns_domain(KEX_MDNS_SERVICE)?);
+    bytes.extend_from_slice(&[0, 12, 0, 1]);
+    Ok(bytes)
+}
+
+/// `KexMdns.announce` payload: PTR + SRV + TXT (+ A for each IPv4).
+pub fn kex_mdns_announce_packet(
+    advertised_port: u16,
+    target: &str,
+    ipv4: &[[u8; 4]],
+    ttl: u32,
+) -> Result<Vec<u8>, String> {
+    let instance_data = kex_mdns_domain(KEX_MDNS_INSTANCE)?;
+    let mut srv = vec![0, 0, 0, 0];
+    srv.extend_from_slice(&kex_mdns_short(advertised_port as u32));
+    srv.extend_from_slice(&kex_mdns_domain(target)?);
+    let mut records: Vec<Vec<u8>> = vec![
+        kex_mdns_record(KEX_MDNS_SERVICE, 12, &instance_data, ttl)?,
+        kex_mdns_record(KEX_MDNS_INSTANCE, 33, &srv, ttl)?,
+        kex_mdns_record(KEX_MDNS_INSTANCE, 16, &[0], ttl)?,
+    ];
+    for host in ipv4 {
+        records.push(kex_mdns_record(target, 1, host, ttl)?);
+    }
+    let mut bytes = vec![0, 0, 0x84, 0, 0, 0];
+    bytes.extend_from_slice(&kex_mdns_short(records.len() as u32));
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    for record in records {
+        bytes.extend_from_slice(&record);
+    }
+    Ok(bytes)
+}
+
+/// One parsed resource record (`DnsRecord` in TS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KexDnsRecord {
+    pub name: String,
+    pub record_type: u16,
+    pub start: usize,
+    pub length: usize,
+}
+
+/// Parsed mDNS message (`DnsReader.read` in TS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KexDnsMessage {
+    pub question: bool,
+    pub records: Vec<KexDnsRecord>,
+}
+
+/// `DnsReader` in TS: DNS name decoder with compression-pointer support.
+#[derive(Clone, Debug)]
+pub struct KexDnsReader<'a> {
+    /// Datagram bytes (`bytes` in TS).
+    pub bytes: &'a [u8],
+    /// Read cursor (`position` in TS, starts at 12).
+    pub position: usize,
+}
+
+impl<'a> KexDnsReader<'a> {
+    /// `DnsReader` constructor: rejects packets outside 12..=9000 bytes.
+    pub fn new(bytes: &'a [u8]) -> Result<Self, String> {
+        if bytes.len() < 12 || bytes.len() > 9000 {
+            return Err("Invalid mDNS packet".to_string());
+        }
+        Ok(KexDnsReader {
+            bytes,
+            position: 12,
+        })
+    }
+
+    fn u16_at(&self, offset: usize) -> Result<u16, String> {
+        let high = *self
+            .bytes
+            .get(offset)
+            .ok_or_else(|| "Invalid mDNS packet".to_string())? as u16;
+        let low = *self
+            .bytes
+            .get(offset + 1)
+            .ok_or_else(|| "Invalid mDNS packet".to_string())? as u16;
+        Ok((high << 8) | low)
+    }
+
+    /// `word` in TS: next big-endian u16.
+    pub fn word(&mut self) -> Result<u16, String> {
+        let value = self.u16_at(self.position)?;
+        self.position += 2;
+        Ok(value)
+    }
+
+    /// `name` in TS: decode a (possibly compressed) DNS name.
+    /// `offset` defaults to the current position; `advance` moves
+    /// the cursor past the on-wire name (not past a pointer target).
+    pub fn name(&mut self, offset: Option<usize>, advance: bool) -> Result<String, String> {
+        let mut offset = offset.unwrap_or(self.position);
+        let mut labels: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut end: Option<usize> = None;
+        loop {
+            if seen.contains(&offset) || seen.len() >= 128 {
+                return Err("Invalid mDNS compression".to_string());
+            }
+            seen.insert(offset);
+            let size = *self
+                .bytes
+                .get(offset)
+                .ok_or_else(|| "Truncated mDNS name".to_string())? as usize;
+            offset += 1;
+            if size == 0 {
+                if advance {
+                    self.position = end.unwrap_or(offset);
+                }
+                return Ok(labels.join("."));
+            }
+            if (size & 192) == 192 {
+                let low = *self
+                    .bytes
+                    .get(offset)
+                    .ok_or_else(|| "Truncated mDNS pointer".to_string())?
+                    as usize;
+                offset += 1;
+                if end.is_none() {
+                    end = Some(offset);
+                }
+                offset = ((size & 63) << 8) | low;
+                continue;
+            }
+            if size > 63 || offset + size > self.bytes.len() {
+                return Err("Invalid mDNS label".to_string());
+            }
+            let label = std::str::from_utf8(&self.bytes[offset..offset + size])
+                .map_err(|_| "Invalid mDNS label".to_string())?
+                .to_string();
+            labels.push(label);
+            offset += size;
+        }
+    }
+
+    /// `read` in TS: questions + answer/additional records.
+    pub fn read(&mut self) -> Result<KexDnsMessage, String> {
+        let questions = self.u16_at(4)? as usize;
+        let count =
+            (self.u16_at(6)? as usize) + (self.u16_at(8)? as usize) + (self.u16_at(10)? as usize);
+        if questions + count > 256 {
+            return Err("Too many mDNS records".to_string());
+        }
+        let mut question = false;
+        for _ in 0..questions {
+            let name = self.name(None, true)?;
+            let record_type = self.word()?;
+            self.word()?;
+            if name.to_ascii_lowercase() == KEX_MDNS_SERVICE
+                && (record_type == 12 || record_type == 255)
+            {
+                question = true;
+            }
+        }
+        let mut records = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = self.name(None, true)?;
+            let record_type = self.word()?;
+            self.word()?;
+            self.position += 4;
+            let length = self.word()? as usize;
+            let start = self.position;
+            self.position += length;
+            if self.position > self.bytes.len() {
+                return Err("Truncated mDNS record".to_string());
+            }
+            records.push(KexDnsRecord {
+                name,
+                record_type,
+                start,
+                length,
+            });
+        }
+        Ok(KexDnsMessage { question, records })
+    }
+}
+
+/// Stateful mDNS discovery (`KexMdns.endpoints`/`addresses` + `receive` in TS).
+#[derive(Clone, Debug, Default)]
+pub struct KexMdnsState {
+    endpoints: HashMap<String, (String, u16)>,
+    addresses: HashMap<String, NetworkAddress>,
+}
+
+impl KexMdnsState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `receive` in TS: fold one datagram into the endpoint/address
+    /// tables and return `(needs_announce, found)`. Malformed
+    /// datagrams error (the host `message` handler swallows them).
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(bool, Vec<NetworkAddress>), String> {
+        let mut reader = KexDnsReader::new(bytes)?;
+        let message = reader.read()?;
+        let needs_announce = message.question;
+        for entry in &message.records {
+            if entry.record_type == 33
+                && entry
+                    .name
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{KEX_MDNS_SERVICE}"))
+                && entry.length >= 7
+            {
+                let port = reader.u16_at(entry.start + 4)?;
+                let target = reader
+                    .name(Some(entry.start + 6), false)?
+                    .to_ascii_lowercase();
+                if port != 0 && self.endpoints.len() < 256 {
+                    self.endpoints.insert(entry.name.clone(), (target, port));
+                }
+            } else if entry.record_type == 1 && entry.length == 4 && self.addresses.len() < 256 {
+                let octets = reader
+                    .bytes
+                    .get(entry.start..entry.start + 4)
+                    .ok_or_else(|| "Truncated mDNS record".to_string())?;
+                let dotted = octets
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if let Ok(address) = quake_network::endpoint::ip_address(&dotted, 5069, true) {
+                    self.addresses
+                        .insert(entry.name.to_ascii_lowercase(), address);
+                }
+            } else if entry.record_type == 28 && entry.length == 16 && self.addresses.len() < 256 {
+                let raw = reader
+                    .bytes
+                    .get(entry.start..entry.start + 16)
+                    .ok_or_else(|| "Truncated mDNS record".to_string())?;
+                let parts: Vec<String> = (0..8)
+                    .map(|index| {
+                        let hi = raw[index * 2] as u16;
+                        let lo = raw[index * 2 + 1] as u16;
+                        format!("{:x}", (hi << 8) | lo)
+                    })
+                    .collect();
+                if let Ok(address) =
+                    quake_network::endpoint::ip_address(&parts.join(":"), 5069, true)
+                {
+                    self.addresses
+                        .insert(entry.name.to_ascii_lowercase(), address);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for (target, port) in self.endpoints.values() {
+            if let Some(address) = self.addresses.get(target) {
+                let resolved = match address {
+                    NetworkAddress::Ipv4 { host, .. } => NetworkAddress::Ipv4 {
+                        host: *host,
+                        port: *port,
+                    },
+                    NetworkAddress::Ipv6 { host, .. } => NetworkAddress::Ipv6 {
+                        host: host.clone(),
+                        port: *port,
+                    },
+                    other => other.clone(),
+                };
+                found.push(resolved);
+            }
+        }
+        Ok((needs_announce, found))
+    }
 }
 
 /// Monotonic browser clock in milliseconds (`performance.now()`).
@@ -402,7 +759,11 @@ fn cache_status(status: &ServerStatus) -> CacheStatus {
         map: status.map.clone(),
         players: status.players,
         max_players: status.max_players,
-        rules: status.rules.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+        rules: status
+            .rules
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
         player_details: status
             .player_details
             .iter()
@@ -435,7 +796,11 @@ fn core_entry(entry: &CacheEntry) -> BrowserEntry {
 fn cache_entry(entry: &BrowserEntry) -> CacheEntry {
     CacheEntry {
         address: entry.address.clone(),
-        sources: entry.sources.iter().map(|source| source.as_str().to_string()).collect(),
+        sources: entry
+            .sources
+            .iter()
+            .map(|source| source.as_str().to_string())
+            .collect(),
         status: entry.status.as_ref().map(cache_status),
         ping_milliseconds: entry.ping_ms.map(|ping| ping as f64),
         updated_at: entry.updated_at as f64,
@@ -470,10 +835,7 @@ fn direct_list_json(servers: &[DirectServerAddress]) -> String {
             })
         })
         .collect();
-    format!(
-        "{}\n",
-        serde_json::json!({ "version": 1, "servers": rows })
-    )
+    format!("{}\n", serde_json::json!({ "version": 1, "servers": rows }))
 }
 
 /// Q3 master query state (`master` in `server-browser.ts`).
@@ -632,9 +994,13 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             BrowserProtocol::Q2,
             BrowserProtocol::Q3,
         ] {
-            if let Some(master) = self.config.load_text(&format!("servers-master-{}", protocol.name())) {
+            if let Some(master) = self
+                .config
+                .load_text(&format!("servers-master-{}", protocol.name()))
+            {
                 if master.trim().len() <= 2048 {
-                    self.master_addresses.insert(protocol, master.trim().to_string());
+                    self.master_addresses
+                        .insert(protocol, master.trim().to_string());
                 }
             }
             let name = format!("servers-direct-{}", protocol.name());
@@ -657,11 +1023,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
 
     /// Favorite restoration for one protocol, with the
     /// half-valid-list rollback (`open` in `server-browser.ts`).
-    fn restore_favorites(
-        &mut self,
-        protocol: BrowserProtocol,
-        saved: &str,
-    ) -> Result<(), String> {
+    fn restore_favorites(&mut self, protocol: BrowserProtocol, saved: &str) -> Result<(), String> {
         let core = self.browser_mut(protocol);
         core.restore_favorites(saved)?;
         let favorites = core.favorite_addresses();
@@ -680,7 +1042,8 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
     fn restore_direct(&mut self, protocol: BrowserProtocol, saved: &str) -> Result<(), String> {
         let servers = read_direct_servers(saved)?;
         for server in &servers {
-            self.browser_mut(protocol).add(server.address.clone(), DiscoverySource::Direct, 0);
+            self.browser_mut(protocol)
+                .add(server.address.clone(), DiscoverySource::Direct, 0);
         }
         if let Some(last) = servers.first() {
             self.addresses.insert(protocol, last.remote.clone());
@@ -694,7 +1057,9 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
     }
 
     fn browser_mut(&mut self, protocol: BrowserProtocol) -> &mut ServerBrowser {
-        self.browsers.get_mut(&protocol).expect("browser core present")
+        self.browsers
+            .get_mut(&protocol)
+            .expect("browser core present")
     }
 
     fn core(&self) -> &ServerBrowser {
@@ -789,7 +1154,13 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         };
         let clean = |text: &str| {
             text.chars()
-                .map(|c| if (c as u32) < 0x20 || (c as u32) == 0x7f { ' ' } else { c })
+                .map(|c| {
+                    if (c as u32) < 0x20 || (c as u32) == 0x7f {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
                 .collect::<String>()
         };
         let mut lines = vec![
@@ -900,7 +1271,11 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                     haystack.push(' ');
                     haystack.push_str(&status.map);
                     haystack.push(' ');
-                    if let Some(game) = status.rules.get("gamedir").or_else(|| status.rules.get("game")) {
+                    if let Some(game) = status
+                        .rules
+                        .get("gamedir")
+                        .or_else(|| status.rules.get("game"))
+                    {
                         haystack.push_str(game);
                     }
                     haystack.push(' ');
@@ -935,16 +1310,30 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             BrowserSortOrder::NameAz | BrowserSortOrder::NameZa => {
                 let descending = self.sort_order == BrowserSortOrder::NameZa;
                 compare_text(
-                    left.status.as_ref().map(|status| status.name.as_str()).unwrap_or(""),
-                    right.status.as_ref().map(|status| status.name.as_str()).unwrap_or(""),
+                    left.status
+                        .as_ref()
+                        .map(|status| status.name.as_str())
+                        .unwrap_or(""),
+                    right
+                        .status
+                        .as_ref()
+                        .map(|status| status.name.as_str())
+                        .unwrap_or(""),
                     descending,
                 )
             }
             BrowserSortOrder::MapAz | BrowserSortOrder::MapZa => {
                 let descending = self.sort_order == BrowserSortOrder::MapZa;
                 compare_text(
-                    left.status.as_ref().map(|status| status.map.as_str()).unwrap_or(""),
-                    right.status.as_ref().map(|status| status.map.as_str()).unwrap_or(""),
+                    left.status
+                        .as_ref()
+                        .map(|status| status.map.as_str())
+                        .unwrap_or(""),
+                    right
+                        .status
+                        .as_ref()
+                        .map(|status| status.map.as_str())
+                        .unwrap_or(""),
                     descending,
                 )
             }
@@ -953,8 +1342,15 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                 // is the descending direction.
                 let descending = self.sort_order == BrowserSortOrder::PlayersMost;
                 compare_players(
-                    left.status.as_ref().map(|status| status.players).unwrap_or(0),
-                    right.status.as_ref().map(|status| status.players).unwrap_or(0),
+                    left.status
+                        .as_ref()
+                        .map(|status| status.players)
+                        .unwrap_or(0),
+                    right
+                        .status
+                        .as_ref()
+                        .map(|status| status.players)
+                        .unwrap_or(0),
                     descending,
                 )
             }
@@ -1013,17 +1409,17 @@ fn strip_color(name: &str) -> String {
     out
 }
 
-fn compare_ping(
-    left: Option<i64>,
-    right: Option<i64>,
-    descending: bool,
-) -> std::cmp::Ordering {
+fn compare_ping(left: Option<i64>, right: Option<i64>, descending: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (left, right) {
         (None, Some(_)) => Ordering::Greater,
         (Some(_), None) => Ordering::Less,
         (Some(a), Some(b)) => {
-            if descending { b.cmp(&a) } else { a.cmp(&b) }
+            if descending {
+                b.cmp(&a)
+            } else {
+                a.cmp(&b)
+            }
         }
         (None, None) => Ordering::Equal,
     }
@@ -1031,11 +1427,19 @@ fn compare_ping(
 
 fn compare_text(left: &str, right: &str, descending: bool) -> std::cmp::Ordering {
     let order = left.to_lowercase().cmp(&right.to_lowercase());
-    if descending { order.reverse() } else { order }
+    if descending {
+        order.reverse()
+    } else {
+        order
+    }
 }
 
 fn compare_players(left: i64, right: i64, descending: bool) -> std::cmp::Ordering {
-    if descending { right.cmp(&left) } else { left.cmp(&right) }
+    if descending {
+        right.cmp(&left)
+    } else {
+        left.cmp(&right)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,7 +1464,11 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         let key = format!("{}:{}", protocol.name(), browser_key(&address));
         // `Map.set` on an existing key replaces the value but
         // keeps the original insertion position.
-        if let Some(slot) = self.pending_status.iter_mut().find(|(queued, _)| *queued == key) {
+        if let Some(slot) = self
+            .pending_status
+            .iter_mut()
+            .find(|(queued, _)| *queued == key)
+        {
             slot.1 = (protocol, address);
         } else {
             self.pending_status.push((key, (protocol, address)));
@@ -1118,8 +1526,17 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         self.assert_generation(generation, true)?;
         let wire = wire_for(protocol);
         let transport = &self.transport;
-        let core = self.browsers.get_mut(&protocol).expect("browser core present");
-        let sent = core.query(&wire, transport, address, now_millis(), DiscoveryRequestKind::Status);
+        let core = self
+            .browsers
+            .get_mut(&protocol)
+            .expect("browser core present");
+        let sent = core.query(
+            &wire,
+            transport,
+            address,
+            now_millis(),
+            DiscoveryRequestKind::Status,
+        );
         if !sent {
             return Err("Could not send server query".to_string());
         }
@@ -1138,9 +1555,11 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             self.status = "Searching local network...".to_string();
             return;
         }
-        if self.protocol == BrowserProtocol::Q2 {
-            self.scan_kex();
-        }
+        let kex_error = if self.protocol == BrowserProtocol::Q2 {
+            self.scan_kex()
+        } else {
+            None
+        };
         let wire = wire_for(self.protocol);
         let address = NetworkAddress::Ipv4 {
             host: [255, 255, 255, 255],
@@ -1148,26 +1567,38 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         };
         let transport = &self.transport;
         let protocol = self.protocol;
-        let core = self.browsers.get_mut(&protocol).expect("browser core present");
+        let core = self
+            .browsers
+            .get_mut(&protocol)
+            .expect("browser core present");
         core.broadcast(&wire, transport, &[address], now_millis());
-        self.status = "Searching local network...".to_string();
+        // TS sets `Searching...` synchronously, then the async
+        // `KexMdns.open` rejection lands afterwards as the final
+        // status (`failed` callback).
+        if let Some(error) = kex_error {
+            self.status = error;
+        } else {
+            self.status = "Searching local network...".to_string();
+        }
     }
 
     /// KEX mDNS leg of `scan` for Q2 (lazy open, then query).
-    fn scan_kex(&mut self) {
+    /// Returns the factory-open error, if any (the caller sends
+    /// it after the broadcast, matching the TS async order).
+    fn scan_kex(&mut self) -> Option<String> {
         if self.kex.is_none() {
             match self.kex_factory.as_ref().map(|factory| factory.open()) {
                 Some(Ok(handle)) => self.kex = Some(handle),
                 Some(Err(error)) => {
-                    self.status = error;
-                    return;
+                    return Some(error);
                 }
-                None => return,
+                None => return None,
             }
         }
         if let Some(kex) = self.kex.as_mut() {
             kex.query();
         }
+        None
     }
 
     /// `note_kex_endpoint`: host-delivered KEX mDNS endpoint
@@ -1180,7 +1611,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         }
         let key = browser_key(&address);
         let now = now_millis();
-        if now - self.kex_queries.get(&key).copied().unwrap_or(i64::MIN) < 1000
+        if now.saturating_sub(self.kex_queries.get(&key).copied().unwrap_or(i64::MIN)) < 1000
             || self.kex_queries.len() >= 256
         {
             return;
@@ -1301,9 +1732,12 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             .into_iter()
             .find(|entry| browser_key(&entry.address) == target);
         let q2_kex = protocol == BrowserProtocol::Q2
-            && entry
-                .as_ref()
-                .is_some_and(|entry| entry.status.as_ref().is_some_and(|status| status.wire == "q2-kex"));
+            && entry.as_ref().is_some_and(|entry| {
+                entry
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.wire == "q2-kex")
+            });
         let _ = port;
         Ok(BrowserConnection {
             protocol,
@@ -1341,7 +1775,10 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         let core = self.browser(BrowserProtocol::Q3);
         let mut output = Vec::new();
         for list in lists {
-            let source = list.get("source").and_then(|value| value.as_u64()).unwrap_or(0) as u8;
+            let source = list
+                .get("source")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as u8;
             let Some(want) = q3_source(source) else {
                 continue;
             };
@@ -1353,11 +1790,6 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             let mut rows: Vec<serde_json::Value> = Vec::new();
             if let Some(existing) = list.get("rows").and_then(|value| value.as_array()) {
                 for row in existing {
-                    let key = row
-                        .get("address")
-                        .and_then(|value| value.get("port"))
-                        .and_then(|_| None::<String>);
-                    let _ = key;
                     rows.push(row.clone());
                 }
             }
@@ -1369,7 +1801,9 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                 .collect();
             rows.retain(|row| {
                 row.get("address").is_some_and(|address| {
-                    known.iter().any(|key| address_row_key(address) == Some(key.clone()))
+                    known
+                        .iter()
+                        .any(|key| address_row_key(address) == Some(key.clone()))
                 })
             });
             let capacity = if source == 2 { 4096 } else { 128 };
@@ -1378,10 +1812,10 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                     break;
                 }
                 let key = browser_key(&entry.address);
-                if rows
-                    .iter()
-                    .any(|row| row.get("address").is_some_and(|address| address_row_key(address) == Some(key.clone())))
-                {
+                if rows.iter().any(|row| {
+                    row.get("address")
+                        .is_some_and(|address| address_row_key(address) == Some(key.clone()))
+                }) {
                     continue;
                 }
                 rows.push(serde_json::json!({
@@ -1400,6 +1834,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
     /// caches mean "no cache"; parsed caches face full
     /// validation. Live statuses merge into restored entries.
     pub fn load_q3_cache(&mut self) -> Result<Option<serde_json::Value>, String> {
+        self.assert_open()?;
         let generation = self.generation;
         let Some(saved) = self.config.load_text("servers-cache-q3") else {
             return Ok(None);
@@ -1428,7 +1863,8 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                 restored.ping_ms = current.ping_ms;
                 restored.updated_at = current.updated_at;
             }
-            self.browser_mut(BrowserProtocol::Q3).restore_entry(restored);
+            self.browser_mut(BrowserProtocol::Q3)
+                .restore_entry(restored);
         }
         self.cached_view = cache.view.clone();
         Ok(cache.view)
@@ -1436,6 +1872,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
 
     /// `saveQ3Cache` in `server-browser.ts`.
     pub fn save_q3_cache(&mut self, view: serde_json::Value) -> Result<(), String> {
+        self.assert_open()?;
         let generation = self.generation;
         let entries = self
             .browser(BrowserProtocol::Q3)
@@ -1469,7 +1906,8 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
     pub fn q3_list(&mut self, source: u8) -> Result<Q3List, String> {
         self.assert_open()?;
         let want = q3_source(source).ok_or_else(|| "Invalid Q3 browser source".to_string())?;
-        let generation = self.list_generations
+        let generation = self
+            .list_generations
             .get(source as usize)
             .copied()
             .unwrap_or(0);
@@ -1485,7 +1923,8 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                     .filter(|entry| entry.sources.contains(&want))
                     .map(|entry| entry.address)
                     .collect::<Vec<_>>();
-                self.list_snapshots.insert(source, (generation, addresses.clone()));
+                self.list_snapshots
+                    .insert(source, (generation, addresses.clone()));
                 addresses
             }
         };
@@ -1521,8 +1960,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
     pub fn resolve_q3(&self, text: &str) -> Result<Option<NetworkAddress>, String> {
         self.assert_open()?;
         let generation = self.generation;
-        let resolved = direct_server_text(text)
-            .and_then(|remote| self.resolve(&remote, 27960));
+        let resolved = direct_server_text(text).and_then(|remote| self.resolve(&remote, 27960));
         let address = match resolved {
             Ok(address) => address,
             Err(_) => {
@@ -1569,11 +2007,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
 
     /// `addQ3Many` in `server-browser.ts` (single pass up to the
     /// source capacity; returns the newly added addresses).
-    fn add_q3_many(
-        &mut self,
-        source: u8,
-        addresses: Vec<NetworkAddress>,
-    ) -> Vec<NetworkAddress> {
+    fn add_q3_many(&mut self, source: u8, addresses: Vec<NetworkAddress>) -> Vec<NetworkAddress> {
         let Some(want) = q3_source(source) else {
             return Vec::new();
         };
@@ -1632,7 +2066,10 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             })
             .collect();
         let transport = &self.transport;
-        let core = self.browsers.get_mut(&BrowserProtocol::Q3).expect("browser core present");
+        let core = self
+            .browsers
+            .get_mut(&BrowserProtocol::Q3)
+            .expect("browser core present");
         core.broadcast(&wire, transport, &addresses, now_millis());
     }
 
@@ -1781,9 +2218,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             let count = addresses.len();
             for address in addresses {
                 let core_size = self.browser(protocol).size();
-                if core_size >= 4096
-                    && self.browser(protocol).entry(&address).is_none()
-                {
+                if core_size >= 4096 && self.browser(protocol).entry(&address).is_none() {
                     break;
                 }
                 if protocol == BrowserProtocol::Q3 {
@@ -1843,7 +2278,11 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                     self.status = message;
                 }
                 ReceiveEvent::Dropped { .. } => {}
-                ReceiveEvent::Packet { from, payload, received_at } => {
+                ReceiveEvent::Packet {
+                    from,
+                    payload,
+                    received_at,
+                } => {
                     let received_at = received_at as i64;
                     self.poll_packet(&from, &payload, received_at);
                 }
@@ -1877,7 +2316,10 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             self.pending_status.remove(index);
             let wire = wire_for(protocol);
             let transport = &self.transport;
-            let core = self.browsers.get_mut(&protocol).expect("browser core present");
+            let core = self
+                .browsers
+                .get_mut(&protocol)
+                .expect("browser core present");
             core.query(
                 &wire,
                 transport,
@@ -1976,7 +2418,11 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         if let Some(kex_sent) = self.kex_queries.get(&browser_key(from)).copied() {
             if let Ok(status) = read_kex_discovery(payload) {
                 let now = received_at;
-                let entry = self.browser_mut(BrowserProtocol::Q2).add(from.clone(), DiscoverySource::Lan, now);
+                let entry = self.browser_mut(BrowserProtocol::Q2).add(
+                    from.clone(),
+                    DiscoverySource::Lan,
+                    now,
+                );
                 let mut restored = entry.clone();
                 restored.status = Some(ServerStatus {
                     name: status.name,
@@ -1989,7 +2435,8 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                 });
                 restored.ping_ms = Some((now - kex_sent).max(0));
                 restored.updated_at = now;
-                self.browser_mut(BrowserProtocol::Q2).restore_entry(restored);
+                self.browser_mut(BrowserProtocol::Q2)
+                    .restore_entry(restored);
                 self.kex_queries.remove(&browser_key(from));
                 self.status = "Server updated".to_string();
                 return;
@@ -2051,38 +2498,34 @@ fn decode_status(
     payload: &[u8],
 ) -> Option<(ServerStatus, Option<String>)> {
     match protocol {
-        BrowserProtocol::Q1 => read_net_quake_discovery(payload)
-            .ok()
-            .map(|status| {
-                (
-                    ServerStatus {
-                        name: status.name,
-                        map: status.map,
-                        players: status.players as i64,
-                        max_players: status.max_players,
-                        rules: status.rules,
-                        player_details: Vec::new(),
-                        wire: "netquake".to_string(),
-                    },
-                    None,
-                )
-            }),
-        BrowserProtocol::Qw => read_quake_world_discovery(payload)
-            .ok()
-            .map(|status| {
-                (
-                    ServerStatus {
-                        name: status.name,
-                        map: status.map,
-                        players: status.players as i64,
-                        max_players: status.max_players,
-                        rules: status.rules,
-                        player_details: Vec::new(),
-                        wire: "quakeworld".to_string(),
-                    },
-                    None,
-                )
-            }),
+        BrowserProtocol::Q1 => read_net_quake_discovery(payload).ok().map(|status| {
+            (
+                ServerStatus {
+                    name: status.name,
+                    map: status.map,
+                    players: status.players as i64,
+                    max_players: status.max_players,
+                    rules: status.rules,
+                    player_details: Vec::new(),
+                    wire: "netquake".to_string(),
+                },
+                None,
+            )
+        }),
+        BrowserProtocol::Qw => read_quake_world_discovery(payload).ok().map(|status| {
+            (
+                ServerStatus {
+                    name: status.name,
+                    map: status.map,
+                    players: status.players as i64,
+                    max_players: status.max_players,
+                    rules: status.rules,
+                    player_details: Vec::new(),
+                    wire: "quakeworld".to_string(),
+                },
+                None,
+            )
+        }),
         BrowserProtocol::Q2 => {
             let message = read_q2_out_of_band(payload)?;
             let status = read_q2_status(&message.body)?;
@@ -2147,7 +2590,13 @@ fn valid_status(status: &ServerStatus) -> bool {
 fn sanitize_status(mut status: ServerStatus) -> ServerStatus {
     let clean = |text: &str| {
         text.chars()
-            .map(|c| if (c as u32) < 0x20 || (c as u32) == 0x7f { ' ' } else { c })
+            .map(|c| {
+                if (c as u32) < 0x20 || (c as u32) == 0x7f {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect::<String>()
     };
     let mut rules = std::collections::BTreeMap::new();

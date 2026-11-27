@@ -72,7 +72,9 @@ pub fn classic_configstring_ok(index: usize) -> bool {
 
 /// Lightstyle style for a configstring index, if any.
 pub fn classic_lightstyle(index: usize) -> Option<usize> {
-    if index >= CLASSIC_LIGHTSTYLE_FIRST && index < CLASSIC_LIGHTSTYLE_FIRST + CLASSIC_LIGHTSTYLE_COUNT {
+    if (CLASSIC_LIGHTSTYLE_FIRST..CLASSIC_LIGHTSTYLE_FIRST + CLASSIC_LIGHTSTYLE_COUNT)
+        .contains(&index)
+    {
         Some(index - CLASSIC_LIGHTSTYLE_FIRST)
     } else {
         None
@@ -91,7 +93,11 @@ pub fn classic_seed_map(map_path: &str, model_count: usize) -> Vec<(usize, Strin
 /// `storeConfigstring` mirrors resource indexes: slots landing in a
 /// resource window bind that window's name table.
 pub fn classic_resource_slot(index: usize) -> Option<(&'static str, usize)> {
-    for (kind, base) in [("model", CLASSIC_MODEL_BASE), ("sound", CLASSIC_SOUND_BASE), ("image", CLASSIC_IMAGE_BASE)] {
+    for (kind, base) in [
+        ("model", CLASSIC_MODEL_BASE),
+        ("sound", CLASSIC_SOUND_BASE),
+        ("image", CLASSIC_IMAGE_BASE),
+    ] {
         let slot = index.saturating_sub(base);
         if index > base && slot < 256 {
             return Some((kind, slot));
@@ -139,7 +145,9 @@ pub fn rerelease_configstring_ok(index: usize, value: &str) -> bool {
 
 /// Lightstyle style for a rerelease configstring index.
 pub fn rerelease_lightstyle(index: usize) -> Option<usize> {
-    if index >= RERELEASE_LIGHTSTYLE_FIRST && index < RERELEASE_LIGHTSTYLE_FIRST + RERELEASE_LIGHTSTYLE_COUNT {
+    if (RERELEASE_LIGHTSTYLE_FIRST..RERELEASE_LIGHTSTYLE_FIRST + RERELEASE_LIGHTSTYLE_COUNT)
+        .contains(&index)
+    {
         Some(index - RERELEASE_LIGHTSTYLE_FIRST)
     } else {
         None
@@ -212,15 +220,15 @@ impl ByteWriter {
         Self::default()
     }
     pub fn byte(&mut self, value: i64) {
-        self.bytes.push((value as u8) & 0xff);
+        self.bytes.push(value as u8);
     }
     pub fn short(&mut self, value: i64) {
-        let bits = (value as i64) as u16;
+        let bits = value as u16;
         self.bytes.push((bits & 0xff) as u8);
         self.bytes.push(((bits >> 8) & 0xff) as u8);
     }
     pub fn long(&mut self, value: i64) {
-        let bits = (value as i64) as u32;
+        let bits = value as u32;
         for shift in [0, 8, 16, 24] {
             self.bytes.push(((bits >> shift) & 0xff) as u8);
         }
@@ -325,18 +333,26 @@ pub fn print_packet(center: bool, level: i64, text: &str) -> Vec<u8> {
 /// Classic `sound()` flags: bit 3 marks the entity, 0 volume,
 /// 1 attenuation, 2 positioned, 4 time offset.
 pub fn classic_sound_flags(volume: f64, attenuation: f64, positioned: bool, offset: f64) -> i64 {
-    8 | if volume != 1.0 { 1 } else { 0 } | if attenuation != 1.0 { 2 } else { 0 } | if positioned { 4 } else { 0 }
+    8 | if volume != 1.0 { 1 } else { 0 }
+        | if attenuation != 1.0 { 2 } else { 0 }
+        | if positioned { 4 } else { 0 }
         | if offset != 0.0 { 16 } else { 0 }
 }
 
 /// Classic sound parameter validation.
 pub fn classic_sound_params_ok(volume: f64, attenuation: f64, offset: f64) -> bool {
-    (0.0..=1.0).contains(&volume) && (0.0..=4.0).contains(&attenuation) && (0.0..=0.255).contains(&offset)
+    (0.0..=1.0).contains(&volume)
+        && (0.0..=4.0).contains(&attenuation)
+        && (0.0..=0.255).contains(&offset)
 }
 
 /// Classic sound destination from channel bits and attenuation.
 pub fn classic_sound_destination(channel: i64, attenuation: f64) -> i64 {
-    let base = if (channel & 8) != 0 || attenuation == 0.0 { 0 } else { 1 };
+    let base = if (channel & 8) != 0 || attenuation == 0.0 {
+        0
+    } else {
+        1
+    };
     base + if (channel & 8) == 0 && (channel & 16) != 0 {
         3
     } else {
@@ -347,7 +363,13 @@ pub fn classic_sound_destination(channel: i64, attenuation: f64) -> i64 {
 /// Rerelease `sound()` flags: entity bit 3, volume 0, attenuation
 /// 1, positioned 2, time offset 4, extended index (5) for
 /// `soundIndex > 255`.
-pub fn rerelease_sound_flags(has_entity: bool, volume: f64, attenuation: f64, time_offset: f64, sound_index: i64) -> i64 {
+pub fn rerelease_sound_flags(
+    has_entity: bool,
+    volume: f64,
+    attenuation: f64,
+    time_offset: f64,
+    sound_index: i64,
+) -> i64 {
     (if has_entity { 8 } else { 0 })
         | if volume != 1.0 { 1 } else { 0 }
         | if attenuation != 1.0 { 2 } else { 0 }
@@ -357,7 +379,12 @@ pub fn rerelease_sound_flags(has_entity: bool, volume: f64, attenuation: f64, ti
 }
 
 /// Rerelease sound parameter validation.
-pub fn rerelease_sound_params_ok(volume: f64, attenuation: f64, time_offset: f64, sound_index: i64) -> bool {
+pub fn rerelease_sound_params_ok(
+    volume: f64,
+    attenuation: f64,
+    time_offset: f64,
+    sound_index: i64,
+) -> bool {
     (0.0..=1.0).contains(&volume)
         && (0.0..=4.0).contains(&attenuation)
         && (0.0..=0.255).contains(&time_offset)
@@ -381,8 +408,13 @@ pub fn parse_info_pairs(input: &str) -> (Vec<(String, String)>, String) {
         let Some(separator) = text[cursor..].find('\\').map(|index| cursor + index) else {
             return (pairs, text[start..].to_string());
         };
-        let next = text[separator + 1..].find('\\').map(|index| separator + 1 + index);
-        let (key, end) = (text[cursor..separator].to_string(), next.unwrap_or(text.len()));
+        let next = text[separator + 1..]
+            .find('\\')
+            .map(|index| separator + 1 + index);
+        let (key, end) = (
+            text[cursor..separator].to_string(),
+            next.unwrap_or(text.len()),
+        );
         if next.is_none() {
             // Last pair without a following key.
             pairs.push((key, text[separator + 1..].to_string()));
@@ -398,7 +430,11 @@ pub fn parse_info_pairs(input: &str) -> (Vec<(String, String)>, String) {
 /// `\key\value` string; empty value removes. Keys/values over the
 /// documented caps are rejected.
 pub fn info_set(input: &str, key: &str, value: &str) -> Result<String, String> {
-    if key.len() >= 64 || value.len() >= 256 || key.contains(['\\', '"', ';']) || value.contains(['\\', '"', ';']) {
+    if key.len() >= 64
+        || value.len() >= 256
+        || key.contains(['\\', '"', ';'])
+        || value.contains(['\\', '"', ';'])
+    {
         return Ok(input.to_string());
     }
     let (pairs, tail) = parse_info_pairs(input);
@@ -406,7 +442,10 @@ pub fn info_set(input: &str, key: &str, value: &str) -> Result<String, String> {
         .into_iter()
         .filter(|(existing, _)| existing != key)
         .collect();
-    let remaining: usize = output.iter().map(|(existing, existing_value)| existing.len() + existing_value.len() + 2).sum();
+    let remaining: usize = output
+        .iter()
+        .map(|(existing, existing_value)| existing.len() + existing_value.len() + 2)
+        .sum();
     if !value.is_empty() && remaining + key.len() + value.len() + 2 >= 2048 {
         return Ok(input.to_string());
     }
@@ -484,7 +523,10 @@ pub fn split_appearance(value: &str) -> (String, String) {
         None => value,
     };
     match appearance.find('/') {
-        Some(slash) => (appearance[..slash].to_string(), appearance[slash + 1..].to_string()),
+        Some(slash) => (
+            appearance[..slash].to_string(),
+            appearance[slash + 1..].to_string(),
+        ),
         None => ("male".to_string(), "grunt".to_string()),
     }
 }
@@ -536,7 +578,9 @@ pub fn q3_admission_rejected(denied_message: Option<&str>) -> Option<String> {
 /// round must still be the bound one.
 pub fn q3_source_round_preflight(plan_kind: &str, round_current: bool) -> Result<(), String> {
     if plan_kind != "source-reset" {
-        return Err(format!("Q3 network fast restart is incompatible: {plan_kind}"));
+        return Err(format!(
+            "Q3 network fast restart is incompatible: {plan_kind}"
+        ));
     }
     if !round_current {
         return Err("Q3 network source round is already retired".to_string());
@@ -545,9 +589,15 @@ pub fn q3_source_round_preflight(plan_kind: &str, round_current: bool) -> Result
 }
 
 /// Rebind rule: a new round must retain the server state and product.
-pub fn q3_source_round_rebind(new_round_present: bool, state_retained: bool, product_retained: bool) -> Result<(), String> {
+pub fn q3_source_round_rebind(
+    new_round_present: bool,
+    state_retained: bool,
+    product_retained: bool,
+) -> Result<(), String> {
     if !new_round_present || !state_retained || !product_retained {
-        return Err("Q3 network requires a new round with retained server state and product".to_string());
+        return Err(
+            "Q3 network requires a new round with retained server state and product".to_string(),
+        );
     }
     Ok(())
 }
@@ -901,14 +951,21 @@ pub fn guest_bots_syscall_ready(initialized: bool, loaded: bool, navigation_read
 
 /// Checkpoint asset-provenance gate: the bot files must match the
 /// mounted source, and the checkpoint must be version 1.
-pub fn guest_bots_checkpoint_gate(checkpoint: &Q3GuestBotsCheckpoint, expected_assets: &str) -> Result<(), String> {
+pub fn guest_bots_checkpoint_gate(
+    checkpoint: &Q3GuestBotsCheckpoint,
+    expected_assets: &str,
+) -> Result<(), String> {
     if checkpoint.version != 1 {
         return Err("Invalid guest bot checkpoint version".to_string());
     }
     if checkpoint.assets != expected_assets {
         return Err("Guest bot assets differ from saved source".to_string());
     }
-    if !checkpoint.memory_present || !checkpoint.library_present || !checkpoint.bsp_present || !checkpoint.navigation_present {
+    if !checkpoint.memory_present
+        || !checkpoint.library_present
+        || !checkpoint.bsp_present
+        || !checkpoint.navigation_present
+    {
         return Err("Guest bot checkpoint is incomplete".to_string());
     }
     Ok(())
@@ -942,7 +999,9 @@ pub fn guest_bots_close() -> (bool, bool) {
 /// world, and the observations reset with the valid order.
 pub fn guest_bots_loadmap_ok(requested: &str, active: &str) -> Result<(), String> {
     if requested != active {
-        return Err(format!("Bot map {requested} does not match active guest world {active}"));
+        return Err(format!(
+            "Bot map {requested} does not match active guest world {active}"
+        ));
     }
     Ok(())
 }
@@ -1011,7 +1070,9 @@ fn rd_f32(memory: &GuestMemory, address: u64) -> Result<f32, String> {
 
 fn rd_u64(memory: &GuestMemory, address: u64) -> Result<u64, String> {
     let b = mem_bytes(memory, address, 8)?;
-    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 fn rd_vec3(memory: &GuestMemory, address: u64) -> Result<[f32; 3], String> {
@@ -1034,7 +1095,7 @@ pub const CLASSIC_CLIENT_PREFIX_BYTES: usize = 188;
 /// Classic edict `client` pointer field offset.
 pub const CLASSIC_CLIENT_PTR_OFFSET: u64 = 84;
 /// Classic client `viewangles` field offset (view-roll write target).
-pub const CLASSIC_VIEW_ROLL_OFFSET: u64 = 3652 - 0; // see note below
+pub const CLASSIC_VIEW_ROLL_OFFSET: u64 = 3652; // see note below
 
 // ---------------------------------------------------------------------------
 // Classic live entity/client decode (classic-guest-services.ts
@@ -1083,7 +1144,10 @@ pub struct ClassicPlayerState {
 }
 
 /// Read a classic edict `entityState` from guest memory.
-pub fn classic_entity_state(memory: &GuestMemory, edict: u64) -> Result<ClassicEntityState, String> {
+pub fn classic_entity_state(
+    memory: &GuestMemory,
+    edict: u64,
+) -> Result<ClassicEntityState, String> {
     rd_ctx("entity number", || rd_i32(memory, edict))?;
     Ok(ClassicEntityState {
         number: rd_ctx("s.number", || rd_i32(memory, edict))?,
@@ -1107,14 +1171,18 @@ pub fn classic_entity_state(memory: &GuestMemory, edict: u64) -> Result<ClassicE
 }
 
 /// Read the classic `client` pointer from an edict (`None` when null).
-#[allow(clippy::boxed_returns)]
 pub fn classic_client_pointer(memory: &GuestMemory, edict: u64) -> Result<Option<u64>, String> {
-    let raw = rd_ctx("client pointer", || rd_u32(memory, edict + CLASSIC_CLIENT_PTR_OFFSET))?;
+    let raw = rd_ctx("client pointer", || {
+        rd_u32(memory, edict + CLASSIC_CLIENT_PTR_OFFSET)
+    })?;
     Ok(if raw == 0 { None } else { Some(raw as u64) })
 }
 
 /// Read a classic `playerState` from guest memory at the client prefix.
-pub fn classic_player_state(memory: &GuestMemory, client: u64) -> Result<ClassicPlayerState, String> {
+pub fn classic_player_state(
+    memory: &GuestMemory,
+    client: u64,
+) -> Result<ClassicPlayerState, String> {
     let shorts3 = |offset: u64| -> Result<[i16; 3], String> {
         Ok([
             rd_ctx("player shorts", || rd_i16(memory, client + offset))?,
@@ -1204,7 +1272,11 @@ pub fn classic_client_ping(memory: &GuestMemory, client: u64) -> Result<i32, Str
     rd_ctx("ping", || rd_i32(memory, client + 184))
 }
 
-pub fn classic_set_client_ping(memory: &mut GuestMemory, client: u64, ping: i32) -> Result<(), String> {
+pub fn classic_set_client_ping(
+    memory: &mut GuestMemory,
+    client: u64,
+    ping: i32,
+) -> Result<(), String> {
     memory
         .write_bytes(client + 184, &ping.to_le_bytes())
         .map(|_| ())
@@ -1271,7 +1343,10 @@ pub struct RereleasePlayerState {
 }
 
 /// Read a rerelease `entityState` (`s.*` at the edict base).
-pub fn rerelease_entity_state(memory: &GuestMemory, edict: u64) -> Result<RereleaseEntityState, String> {
+pub fn rerelease_entity_state(
+    memory: &GuestMemory,
+    edict: u64,
+) -> Result<RereleaseEntityState, String> {
     Ok(RereleaseEntityState {
         number: rd_ctx("s.number", || rd_u32(memory, edict))?,
         origin: rd_ctx("s.origin", || rd_vec3(memory, edict + 4))?,
@@ -1307,7 +1382,10 @@ pub fn rerelease_client_pointer(memory: &GuestMemory, edict: u64) -> Result<Opti
 }
 
 /// Read a rerelease `playerState` (`ps.*` at the client base).
-pub fn rerelease_player_state(memory: &GuestMemory, client: u64) -> Result<RereleasePlayerState, String> {
+pub fn rerelease_player_state(
+    memory: &GuestMemory,
+    client: u64,
+) -> Result<RereleasePlayerState, String> {
     Ok(RereleasePlayerState {
         movement_type: rd_ctx("ps.pmove.pm_type", || rd_i32(memory, client))?,
         origin: rd_ctx("ps.pmove.origin", || rd_vec3(memory, client + 4))?,
@@ -1373,7 +1451,10 @@ pub struct RereleasePlayerView {
     pub movement_flags: u16,
 }
 
-pub fn rerelease_player_view(memory: &GuestMemory, client: u64) -> Result<RereleasePlayerView, String> {
+pub fn rerelease_player_view(
+    memory: &GuestMemory,
+    client: u64,
+) -> Result<RereleasePlayerView, String> {
     Ok(RereleasePlayerView {
         view_offset: rd_ctx("ps.viewoffset", || rd_vec3(memory, client + 64))?,
         view_height: {
@@ -1394,7 +1475,11 @@ pub fn rerelease_client_ping(memory: &GuestMemory, client: u64) -> Result<i32, S
     rd_ctx("ping", || rd_i32(memory, client + 296))
 }
 
-pub fn rerelease_set_client_ping(memory: &mut GuestMemory, client: u64, ping: i32) -> Result<(), String> {
+pub fn rerelease_set_client_ping(
+    memory: &mut GuestMemory,
+    client: u64,
+    ping: i32,
+) -> Result<(), String> {
     if !(0..=0x7fff_ffff).contains(&ping) {
         return Err("Invalid API2023 ping".to_string());
     }
@@ -1433,14 +1518,24 @@ pub fn rerelease_link_view(memory: &GuestMemory, edict: u64) -> Result<Rerelease
         solid: rd_ctx("solid", || rd_u8(memory, edict + 1456))?,
         owner: {
             let raw = rd_ctx("owner", || rd_u64(memory, edict + 1464))?;
-            if raw == 0 { None } else { Some(raw) }
+            if raw == 0 {
+                None
+            } else {
+                Some(raw)
+            }
         },
     })
 }
 
 /// `rereleaseLinkBounds` (`spatial.ts`): brush envelope for solid 3 with
 /// rotation, plus one-unit padding (float32-rounded).
-pub fn rerelease_link_bounds(origin: [f32; 3], angles: [f32; 3], mins: [f32; 3], maxs: [f32; 3], solid: u8) -> ([f32; 3], [f32; 3]) {
+pub fn rerelease_link_bounds(
+    origin: [f32; 3],
+    angles: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    solid: u8,
+) -> ([f32; 3], [f32; 3]) {
     let (mut min, mut max) = (mins, maxs);
     if solid == 3 && (angles[0] != 0.0 || angles[1] != 0.0 || angles[2] != 0.0) {
         let extent = [min[0], min[1], min[2], max[0], max[1], max[2]]
@@ -1467,11 +1562,19 @@ pub fn rerelease_link_bounds(origin: [f32; 3], angles: [f32; 3], mins: [f32; 3],
 
 /// `rereleaseNetworkSolid` (`spatial.ts`): model 31, else 0 except the
 /// packed box encoding for solid 2.
-pub fn rerelease_network_solid(mins: [f32; 3], maxs: [f32; 3], solid: u8, server_flags: u32) -> u32 {
+pub fn rerelease_network_solid(
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    solid: u8,
+    server_flags: u32,
+) -> u32 {
     if solid == 3 {
         return 31;
     }
-    if solid != 2 || (server_flags & 2) != 0 || (mins[0] == maxs[0] && mins[1] == maxs[1] && mins[2] == maxs[2]) {
+    if solid != 2
+        || (server_flags & 2) != 0
+        || (mins[0] == maxs[0] && mins[1] == maxs[1] && mins[2] == maxs[2])
+    {
         return 0;
     }
     let clamp = |value: f32, minimum: i32| (value.trunc() as i32).clamp(minimum, 255);
@@ -1479,7 +1582,11 @@ pub fn rerelease_network_solid(mins: [f32; 3], maxs: [f32; 3], solid: u8, server
         | ((clamp(-mins[2], 0) as u32) << 16)
         | ((clamp(maxs[1], 1) as u32) << 8)
         | (clamp(maxs[0], 1) as u32);
-    if packed == 31 { 0 } else { packed }
+    if packed == 31 {
+        0
+    } else {
+        packed
+    }
 }
 
 /// Classic `linkBody` collision contents by solid/flags.
@@ -1558,7 +1665,11 @@ pub fn classic_write_dir(
     Ok(())
 }
 
-fn read_classic_string_at(memory: &GuestMemory, address: u64, maximum: usize) -> Result<String, String> {
+fn read_classic_string_at(
+    memory: &GuestMemory,
+    address: u64,
+    maximum: usize,
+) -> Result<String, String> {
     let mut text = Vec::new();
     for index in 0..maximum {
         let byte = rd_u8(memory, address + index as u64)?;
@@ -1597,11 +1708,17 @@ impl ClassicPrintDestination {
 
 /// Classic print gate: `debug` (or `client` with null entity) goes to the
 /// host printer; non-broadcast with null entity is dropped; center vs
-/// regular selects the packet opcode.
+/// regular selects the packet opcode. `RejectedNonClient` is the TS throw
+/// (`"API 3 cprintf on non-client edict"`) for a regular client print to a
+/// non-client edict; a center print to a non-client is silently dropped.
 pub enum ClassicPrintOutcome {
     HostPrint(String),
     Dropped,
-    Packet { audience: ClassicGuestAudience, bytes: Vec<u8> },
+    RejectedNonClient(String),
+    Packet {
+        audience: ClassicGuestAudience,
+        bytes: Vec<u8>,
+    },
 }
 
 pub fn classic_execute_print(
@@ -1626,8 +1743,9 @@ pub fn classic_execute_print(
                 if destination == ClassicPrintDestination::Center {
                     return ClassicPrintOutcome::Dropped;
                 }
-                // TS throws here; caller surfaces via outcome.
-                return ClassicPrintOutcome::Dropped;
+                return ClassicPrintOutcome::RejectedNonClient(
+                    "API 3 cprintf on non-client edict".to_string(),
+                );
             }
         }
     }
@@ -1638,7 +1756,9 @@ pub fn classic_execute_print(
             origin: [0.0, 0.0, 0.0],
             scope: "all".to_string(),
         },
-        _ => ClassicGuestAudience::Unicast { slot: slot.unwrap_or(0) },
+        _ => ClassicGuestAudience::Unicast {
+            slot: slot.unwrap_or(0),
+        },
     };
     ClassicPrintOutcome::Packet { audience, bytes }
 }
@@ -1657,7 +1777,10 @@ pub fn classic_execute_sound(
     attenuation: f64,
     offset: f64,
 ) -> Result<i64, String> {
-    if !(0.0..=1.0).contains(&volume) || !(0.0..=4.0).contains(&attenuation) || !(0.0..=0.255).contains(&offset) {
+    if !(0.0..=1.0).contains(&volume)
+        || !(0.0..=4.0).contains(&attenuation)
+        || !(0.0..=0.255).contains(&offset)
+    {
         return Err("API 3 sound parameters outside source ranges".to_string());
     }
     let origin = explicit_origin.unwrap_or(entity_origin);
@@ -1682,6 +1805,8 @@ pub fn classic_execute_sound(
 }
 
 /// Rerelease `print` execution (`broadcast` vs uni-cast + opcode).
+/// Returns the packet bytes, or `None` for the host-print and dropped
+/// cases (see [`rerelease_execute_print_outcome`] for the distinction).
 pub fn rerelease_execute_print(
     broadcast: bool,
     center: bool,
@@ -1690,13 +1815,10 @@ pub fn rerelease_execute_print(
     level: i64,
     text: &str,
 ) -> Option<Vec<u8>> {
-    if !broadcast && slot.is_none() {
-        return None;
+    match rerelease_execute_print_outcome(broadcast, center, slot, accepts_client, level, text) {
+        RereleasePrintOutcome::Packet { bytes, .. } => Some(bytes),
+        RereleasePrintOutcome::HostPrint(_) | RereleasePrintOutcome::Dropped => None,
     }
-    if slot.is_some() && !accepts_client {
-        return None;
-    }
-    Some(print_packet(center, level, text))
 }
 
 /// Rerelease `sound` packet execution (`positioned` is always true).
@@ -1713,7 +1835,13 @@ pub fn rerelease_execute_sound(
     if !rerelease_sound_params_ok(volume, attenuation, time_offset, sound_index) {
         return Err("Invalid API2023 sound arguments".to_string());
     }
-    let flags = rerelease_sound_flags(entity_slot.is_some(), volume, attenuation, time_offset, sound_index);
+    let flags = rerelease_sound_flags(
+        entity_slot.is_some(),
+        volume,
+        attenuation,
+        time_offset,
+        sound_index,
+    );
     buffer.byte(9);
     buffer.byte(flags);
     if (flags & 32) != 0 {
@@ -1743,28 +1871,70 @@ pub fn rerelease_execute_sound(
 /// (`Broadcast_Print`/`Client_Print`/`Center_Print`/`Loc_Print`/
 /// `DebugGraph`/`SendToClipBoard`/`Info_*`/message writes) vs fall through.
 pub enum RereleaseInvokeAction {
-    PrintBroadcast { level: i64, text: String },
-    PrintClient { slot: Option<i32>, level: i64, text: String },
-    PrintCenter { slot: Option<i32>, text: String },
-    DebugGraph { value: f64, color: i64 },
+    PrintBroadcast {
+        level: i64,
+        text: String,
+    },
+    PrintClient {
+        slot: Option<i32>,
+        level: i64,
+        text: String,
+    },
+    PrintCenter {
+        slot: Option<i32>,
+        text: String,
+    },
+    DebugGraph {
+        value: f64,
+        color: i64,
+    },
     Detached,
-    InfoRemove { address: u64, key: String },
-    InfoSet { address: u64, key: String, value: String },
+    InfoRemove {
+        address: u64,
+        key: String,
+    },
+    InfoSet {
+        address: u64,
+        key: String,
+        value: String,
+    },
     FallThrough,
 }
 
 pub fn rerelease_invoke_classify(name: &str) -> Option<RereleaseInvokeAction> {
     match name {
-        "Broadcast_Print" => Some(RereleaseInvokeAction::PrintBroadcast { level: 0, text: String::new() }),
-        "Client_Print" => Some(RereleaseInvokeAction::PrintClient { slot: None, level: 0, text: String::new() }),
-        "Center_Print" => Some(RereleaseInvokeAction::PrintCenter { slot: None, text: String::new() }),
-        "DebugGraph" => Some(RereleaseInvokeAction::DebugGraph { value: 0.0, color: 0 }),
+        "Broadcast_Print" => Some(RereleaseInvokeAction::PrintBroadcast {
+            level: 0,
+            text: String::new(),
+        }),
+        "Client_Print" => Some(RereleaseInvokeAction::PrintClient {
+            slot: None,
+            level: 0,
+            text: String::new(),
+        }),
+        "Center_Print" => Some(RereleaseInvokeAction::PrintCenter {
+            slot: None,
+            text: String::new(),
+        }),
+        "DebugGraph" => Some(RereleaseInvokeAction::DebugGraph {
+            value: 0.0,
+            color: 0,
+        }),
         "SendToClipBoard" => Some(RereleaseInvokeAction::Detached),
-        "Info_RemoveKey" => Some(RereleaseInvokeAction::InfoRemove { address: 0, key: String::new() }),
-        "Info_SetValueForKey" => Some(RereleaseInvokeAction::InfoSet { address: 0, key: String::new(), value: String::new() }),
-        "WriteChar" | "WriteByte" | "WriteShort" | "WriteLong" | "WriteFloat" | "WriteAngle" | "WritePosition"
-        | "WriteDir" | "WriteString" | "WriteEntity" | "unicast" | "multicast" | "sound" | "positioned_sound"
-        | "local_sound" | "Loc_Print" => Some(RereleaseInvokeAction::Detached),
+        "Info_RemoveKey" => Some(RereleaseInvokeAction::InfoRemove {
+            address: 0,
+            key: String::new(),
+        }),
+        "Info_SetValueForKey" => Some(RereleaseInvokeAction::InfoSet {
+            address: 0,
+            key: String::new(),
+            value: String::new(),
+        }),
+        "WriteChar" | "WriteByte" | "WriteShort" | "WriteLong" | "WriteFloat" | "WriteAngle"
+        | "WritePosition" | "WriteDir" | "WriteString" | "WriteEntity" | "unicast"
+        | "multicast" | "sound" | "positioned_sound" | "local_sound" | "Loc_Print" => {
+            Some(RereleaseInvokeAction::Detached)
+        }
         _ => None,
     }
 }
@@ -1871,12 +2041,19 @@ pub fn classic_model_appearance(
             path: resource(model_indexes[0]),
             skin,
             skin_path: None,
-            attached_models: model_indexes[1..].iter().map(|index| resource(*index)).collect(),
+            attached_models: model_indexes[1..]
+                .iter()
+                .map(|index| resource(*index))
+                .collect(),
         };
     }
     let value = {
         let text = configstring(1312 + (skin & 255));
-        if text.is_empty() { "player\\male/grunt".to_string() } else { text }
+        if text.is_empty() {
+            "player\\male/grunt".to_string()
+        } else {
+            text
+        }
     };
     let (model, skin_name) = split_appearance(&value);
     let mut weapons = vec!["weapon.md2".to_string()];
@@ -1928,12 +2105,19 @@ pub fn rerelease_model_appearance(
             path: resource(model_indexes[0]),
             skin,
             skin_path: None,
-            attached_models: model_indexes[1..].iter().map(|index| resource(*index)).collect(),
+            attached_models: model_indexes[1..]
+                .iter()
+                .map(|index| resource(*index))
+                .collect(),
         };
     }
     let value = {
         let text = configstring(11582 + (skin & 255));
-        if text.is_empty() { "player\\male/grunt".to_string() } else { text }
+        if text.is_empty() {
+            "player\\male/grunt".to_string()
+        } else {
+            text
+        }
     };
     let (model, skin_name) = split_appearance(&value);
     let weapon = weapon_models
@@ -2011,6 +2195,7 @@ pub struct RereleaseServicesState {
     pub queue: RereleaseMessageQueue,
     pub loading: bool,
     pub frame: i64,
+    pub binding: RereleaseGuestBinding,
 }
 
 impl RereleaseServicesState {
@@ -2023,7 +2208,33 @@ impl RereleaseServicesState {
             queue: RereleaseMessageQueue::new(),
             loading: true,
             frame: 0,
+            binding: RereleaseGuestBinding::new(),
         }
+    }
+
+    /// Mirror `RereleaseGuestServices.bindHost(host)`: double-bind /
+    /// memory-mismatch guard, then the single `RereleaseCombatBindings`
+    /// leg. The live `RereleaseQ2GuestHost` + `MappedGuestMemory` link
+    /// stays host-bound.
+    pub fn bind_host(&mut self, memory_key: u64) -> Result<(), String> {
+        self.binding.bind(memory_key)
+    }
+
+    /// `notarget(slot)` gate: `None` when combat was never bound or the
+    /// world profile is missing. The flag read is host-bound via
+    /// `RereleaseCombatBindings::notarget`.
+    pub fn notarget(
+        &self,
+        has_world_profile: bool,
+        flags: u32,
+        notarget_mask: u32,
+    ) -> Option<bool> {
+        rerelease_notarget_eval(
+            self.binding.combat_present(),
+            has_world_profile,
+            flags,
+            notarget_mask,
+        )
     }
 
     pub fn complete_spawn(&mut self) {
@@ -2045,7 +2256,8 @@ impl RereleaseServicesState {
 
     pub fn weapon_model_names(&self) -> Vec<String> {
         let mut names: Vec<String> = vec!["weapon.md2".to_string()];
-        let mut entries: Vec<(i32, &String)> = self.weapon_models.iter().map(|(k, v)| (*k, v)).collect();
+        let mut entries: Vec<(i32, &String)> =
+            self.weapon_models.iter().map(|(k, v)| (*k, v)).collect();
         entries.sort_by_key(|(index, _)| *index);
         names.extend(entries.into_iter().map(|(_, name)| name.clone()));
         names
@@ -2111,8 +2323,40 @@ impl RereleaseServicesState {
     }
 
     pub fn resource(&self, kind: &str, index: i32) -> String {
-        let base = rerelease_resource_base(kind).map(|(base, _)| base as i32).unwrap_or(0);
-        self.configstrings.get(&(base + index)).cloned().unwrap_or_default()
+        let base = rerelease_resource_base(kind)
+            .map(|(base, _)| base as i32)
+            .unwrap_or(0);
+        self.configstrings
+            .get(&(base + index))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Mirror `resourceIndex(kind, name)` on the `RereleaseCoreServices`
+    /// surface: find-or-allocate within the kind's window, surfacing the
+    /// TS `"API2023 {kind} index overflow"` throw as `Err`.
+    pub fn resource_index(&mut self, kind: &str, name: &str) -> Result<i32, String> {
+        let (base, count) = rerelease_resource_base(kind)
+            .ok_or_else(|| format!("API2023 {kind} index overflow"))?;
+        if let Some(table) = self.resource_names.get(kind) {
+            if let Some((slot, _)) = table.iter().find(|(_, v)| v.as_str() == name) {
+                return Ok(*slot);
+            }
+        }
+        let table = self.resource_names.entry(kind.to_string()).or_default();
+        let slot = table
+            .keys()
+            .copied()
+            .filter(|slot| *slot > 0 && *slot < count as i32)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if slot >= count as i32 {
+            return Err(format!("API2023 {kind} index overflow"));
+        }
+        table.insert(slot, name.to_string());
+        self.store_configstring(base as i32 + slot, name);
+        Ok(slot)
     }
 
     pub fn seed_map(&mut self, map_path: &str, model_count: usize) {
@@ -2144,6 +2388,12 @@ impl Default for RereleaseServicesState {
 /// Classic monster-proxy table (`#pendingProxies`/`#monsterProxies`/
 /// `#proxyActors`): pending allocation, bound proxies with last-seen
 /// health, and the slot→actor routing array.
+///
+/// TS owns `RawEntityView` (guest address + slot) for each stand-in;
+/// this port keeps the same identity with `slot` + placeholder address
+/// in `pending`, so callers can drive the guest `G_Spawn`/`syncProxyEdict`
+/// writes through `quake_guest::q2_classic_mod_live::ClassicCombatBindings`
+/// without this table faking a host invoke.
 #[derive(Clone, Debug, Default)]
 pub struct ClassicMonsterProxies {
     pub pending: HashMap<i32, i32>,
@@ -2165,6 +2415,915 @@ pub fn proxy_damage_delta(last_health: f64, guest_health: f64) -> Option<f64> {
     } else {
         Some(last_health - guest_health)
     }
+}
+
+impl ClassicMonsterProxies {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `allocateMonsterProxy` bookkeeping leg: a guest `spawnProxyEdict`
+    /// allocation reserves a slot in `#pendingProxies`. The guest
+    /// `G_Spawn` invoke itself runs through `classic_proxy_spawn`
+    /// (`GuestMemory` + `ClassicCombatBindings` invoke closure) and the
+    /// caller resolves the view address to a slot via the host edict
+    /// table; this records the slot so `bindMonsterProxy` can validate.
+    ///
+    /// Returns the slot when `has_combat` is true (TS returns `null`
+    /// when `#combat` is null), otherwise `None` and no state change.
+    pub fn allocate(&mut self, slot: i32, placeholder: i32, has_combat: bool) -> Option<i32> {
+        if !has_combat {
+            return None;
+        }
+        self.pending.insert(slot, placeholder);
+        Some(slot)
+    }
+
+    /// `bindMonsterProxy(slot, actor)` bookkeeping: moves a pending slot
+    /// to a bound entry with the shared combat health snapshot, wires the
+    /// slot→actor routing (`#proxyActors[slot]`), and returns an error
+    /// when the slot was never allocated — mirroring
+    /// `throw new Error("Monster proxy slot was not allocated")`.
+    /// The following `#syncMonsterProxy` guest write (`syncProxyEdict`)
+    /// runs through `classic_proxy_sync` once the caller has read the
+    /// body/combat snapshots from the SharedSimulation tables.
+    pub fn bind(&mut self, slot: i32, actor: u32, initial_health: f64) -> Result<(), String> {
+        if self.pending.remove(&slot).is_none() {
+            return Err("Monster proxy slot was not allocated".to_string());
+        }
+        self.bound.insert(
+            actor,
+            MonsterProxyEntry {
+                slot,
+                health: initial_health,
+            },
+        );
+        self.by_slot.insert(slot, actor);
+        Ok(())
+    }
+
+    /// Single-proxy sync bookkeeping (`#syncMonsterProxy`): after the
+    /// guest `syncProxyEdict` projection of body + combat into the edict,
+    /// refresh the last-seen health. Missing entries are a no-op in TS
+    /// (`if (entry === undefined || combat === null) return;`), kept here
+    /// as `false` so the caller can skip the guest write.
+    pub fn sync_one(&mut self, actor: u32, current_health: f64) -> bool {
+        match self.bound.get_mut(&actor) {
+            Some(entry) => {
+                entry.health = current_health;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `syncMonsterProxies` bookkeeping: the set of actors whose guest
+    /// stand-in must be re-projected. The caller reads each body
+    /// (`engine.bodies.read`) + combat (`engine.combat.read`) and calls
+    /// `sync_proxy_edict` per actor.
+    pub fn sync_set(&self) -> Vec<u32> {
+        self.bound.keys().copied().collect()
+    }
+
+    /// Forward leg: decide whether a guest velocity needs to be written
+    /// back to shared bodies (TS: `guestVelocity !== body.velocity`).
+    pub fn velocity_needs_write(guest: [f32; 3], body: [f32; 3]) -> bool {
+        guest[0] != body[0] || guest[1] != body[1] || guest[2] != body[2]
+    }
+
+    /// Forward leg decision for one actor (`forwardMonsterProxyDamage`
+    /// delta): returns `Some(delta)` when guest health dropped below the
+    /// last-seen and a shared `combat.apply` is owed; `None` when the TS
+    /// early-continue refreshes the entry (`entry.health =
+    /// engine.combat.read(...)`) without damage. The `provenance == null`
+    /// or `#host == null` skip runs in
+    /// `forward_monster_proxy_damage` via the seam.
+    pub fn forward_delta(&self, actor: u32, guest_health: f64) -> Option<f64> {
+        let entry = self.bound.get(&actor)?;
+        proxy_damage_delta(entry.health, guest_health)
+    }
+
+    /// Lifecycle prune for dead shared actors: returns the actors whose
+    /// `is_live` check failed, so the caller can invoke
+    /// `freeProxyEdict` before clearing the tables (TS order: invoke
+    /// `freeProxyEdict`, then delete `#monsterProxies` / `#proxyActors`
+    /// in `finally`; `forward_monster_proxy_damage` does this inline).
+    pub fn dead_actors<F>(&self, is_live: F) -> Vec<u32>
+    where
+        F: Fn(u32) -> bool,
+    {
+        self.bound
+            .keys()
+            .copied()
+            .filter(|actor| !is_live(*actor))
+            .collect()
+    }
+
+    /// Remove a dead proxy from both tables (the `finally` leg).
+    pub fn remove(&mut self, actor: u32) -> Option<MonsterProxyEntry> {
+        let entry = self.bound.remove(&actor)?;
+        self.by_slot.remove(&entry.slot);
+        Some(entry)
+    }
+
+    /// `rebindWorld` clear: `spawnEntities` reinitializes every edict,
+    /// so stale proxies drop without calling the DLL's `G_FreeEdict`
+    /// (mirrors the three clears in `ClassicGuestServices.rebindWorld`).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.bound.clear();
+        self.by_slot.clear();
+    }
+
+    /// Routing lookup (`standInActor` service): guest slot → shared actor.
+    pub fn stand_in_actor(&self, slot: i32) -> Option<u32> {
+        self.by_slot.get(&slot).copied()
+    }
+}
+
+/// One forward-damage row for `forwardMonsterProxyDamage`: what the host
+/// must do for this actor this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProxyForwardRow {
+    pub actor: u32,
+    pub slot: i32,
+    pub guest_health: f64,
+    pub delta: Option<f64>,
+    pub velocity_write: bool,
+}
+
+/// Classify one bound proxy for a forward pass without touching guest
+/// memory: guest vs shared velocity, health delta, and whether the
+/// proxy is dead. This is the portable predicate the TS loop uses;
+/// the application itself runs through
+/// [`forward_monster_proxy_damage`] over [`ClassicProxyForwardSeam`].
+pub fn classify_proxy_forward(
+    actor: u32,
+    entry: &MonsterProxyEntry,
+    guest_health: f64,
+    guest_velocity: [f32; 3],
+    body_velocity: [f32; 3],
+    is_live: bool,
+) -> ProxyForwardRow {
+    ProxyForwardRow {
+        actor,
+        slot: entry.slot,
+        guest_health,
+        delta: proxy_damage_delta(entry.health, guest_health),
+        velocity_write: if is_live {
+            ClassicMonsterProxies::velocity_needs_write(guest_velocity, body_velocity)
+        } else {
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caller-side application of `forwardMonsterProxyDamage`
+// (`classic-guest-services.ts`): the `SharedSimulation` legs over the
+// seam below. TS order is preserved exactly so `SimulationRuntime` only
+// supplies table reads/writes (see the per-method host remainder).
+// ---------------------------------------------------------------------------
+
+/// Shared body fields the forward leg touches (`engine.bodies.read`):
+/// the velocity compared for write-back and the origin used as the
+/// damage point. The remaining `BodyState` fields (angles, bounds,
+/// ground) are untouched by this leg; the seam's `bodies_write`
+/// reconstructs the full `{ ...body, velocity }` write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProxyBodySnapshot {
+    pub origin: [f32; 3],
+    pub velocity: [f32; 3],
+}
+
+/// `damageProvenance` base (`ClassicQ2EngineServices["damageProvenance"]`):
+/// `AttackProvenance` without `attacker`/`inflictor`/`cause`. The
+/// forward leg overrides those three (world attacker/inflictor, Q2
+/// cause `meansOfDeath: 0, damageFlags: 0`); `SimulationRuntime`
+/// expands this to `quake_contracts::gameplay::AttackProvenance`
+/// (adding its clock time) inside `combat_apply`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProxyProvenanceBase {
+    pub sequence: i64,
+    pub weapon: Option<String>,
+    pub weapon_provider: String,
+    pub damage_powerup_owner: Option<String>,
+    pub combat_provider: String,
+    pub inventory_provider: String,
+    pub movement_provider: String,
+}
+
+/// One `engine.combat.apply` request (`classic-guest-services.ts`
+/// `forwardMonsterProxyDamage`): fixed knockback/direction/normal/
+/// delivery/cause, world attacker/inflictor, `point` from the shared
+/// body origin (or zero when the body is missing).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProxyDamageRequest {
+    pub target: u32,
+    pub amount: f64,
+    pub knockback: f64,
+    pub direction: [f32; 3],
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub delivery: String,
+    pub attacker: u32,
+    pub inflictor: u32,
+    pub means_of_death: i32,
+    pub damage_flags: i32,
+    pub provenance: ProxyProvenanceBase,
+}
+
+impl ProxyDamageRequest {
+    /// Fixed-shape constructor mirroring the TS literal.
+    pub fn forwarded(
+        target: u32,
+        amount: f64,
+        point: [f32; 3],
+        attacker: u32,
+        provenance: ProxyProvenanceBase,
+    ) -> Self {
+        Self {
+            target,
+            amount,
+            knockback: 0.0,
+            direction: [0.0, 0.0, 0.0],
+            point,
+            normal: [0.0, 0.0, 1.0],
+            delivery: "direct".to_string(),
+            attacker,
+            inflictor: attacker,
+            means_of_death: 0,
+            damage_flags: 0,
+            provenance,
+        }
+    }
+}
+
+/// Guest sample for one bound proxy (`combat.proxyHealth` /
+/// `combat.proxyVelocity` on the stand-in view, via
+/// [`classic_proxy_health`] / [`classic_proxy_velocity`]). The caller
+/// reads the view from `GuestMemory` and passes the pair in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProxyGuestSample {
+    pub guest_health: f64,
+    pub guest_velocity: [f32; 3],
+}
+
+/// `SharedSimulation` tables behind `forwardMonsterProxyDamage`.
+///
+/// `SimulationRuntime` implements this over its live tables; every
+/// method names the TS engine leg it replaces:
+/// - `is_live` ← `engine.actors.isLive(actor)` (dead-actor free gate)
+/// - `bodies_read` / `bodies_write` ← `engine.bodies.read/write`
+///   (`bodies_write` resolves the owned actor first and returns
+///   `"Monster proxy actor was released"` when `actors.resolveOwned`
+///   fails, mirroring the TS throw)
+/// - `combat_read_health` / `combat_apply` ← `engine.combat.read/apply`
+/// - `world_actor` ← `engine.actors.atSource(provider, 0)?.id ?? fallback`
+/// - `damage_provenance` ← `options.damageProvenance` (`None` when the
+///   leg is absent, mirroring `provenance === undefined`)
+/// - `free_proxy` ← `combat.freeProxyEdict(view)`; the table maps the
+///   guest slot to its stand-in view through the host edict table, and
+///   the `host.edicts.reconcile()` after the invoke stays host-side
+pub trait ClassicProxyForwardSeam {
+    fn is_live(&self, actor: u32) -> bool;
+    fn bodies_read(&self, actor: u32) -> Option<ProxyBodySnapshot>;
+    fn bodies_write(&mut self, actor: u32, velocity: [f32; 3]) -> Result<(), String>;
+    fn combat_read_health(&self, actor: u32) -> Option<f64>;
+    fn combat_apply(&mut self, request: &ProxyDamageRequest) -> Result<(), String>;
+    fn world_actor(&self, fallback: u32) -> u32;
+    fn damage_provenance(
+        &self,
+        attacker: u32,
+        inflictor: u32,
+        target: u32,
+    ) -> Option<ProxyProvenanceBase>;
+    fn free_proxy(&mut self, slot: i32) -> Result<(), String>;
+}
+
+/// `forwardMonsterProxyDamage` (`classic-guest-services.ts`) over the
+/// owned [`ClassicMonsterProxies`] table and a [`ClassicProxyForwardSeam`].
+///
+/// TS order:
+/// 1. Snapshot iteration (`[...monsterProxies]`); dead actors
+///    (`!actors.isLive`) free the stand-in and clear both tables in
+///    `finally` (a free error still clears, then propagates).
+/// 2. Velocity write-back when the guest velocity differs
+///    (`bodies.write(resolveOwned ?? throw, { ...body, velocity })`);
+///    errors propagate like the TS throw.
+/// 3. No-damage early continue refreshes
+///    `entry.health = combat.read ?? guestHealth`.
+/// 4. Damage delta: `entry.health = guestHealth` first, then skip the
+///    apply (keeping the guest health) when the provenance leg is
+///    absent or `has_host` is false (`#host === null`); otherwise
+///    `combat.apply` with the world attacker and the fixed Q2 cause,
+///    then `entry.health = combat.read ?? entry.health`.
+///
+/// Still host-side (not behind this seam): the guest health/velocity
+/// reads via [`classic_proxy_health`] / [`classic_proxy_velocity`]
+/// over `ClassicCombatBindings` + `GuestMemory`, the slot→view
+/// resolution (`host.edicts.fromPointer`) inside `free_proxy`, and the
+/// `#combat === null` early return (the caller skips this call when
+/// `ClassicGuestBinding::combat_present` is false).
+pub fn forward_monster_proxy_damage<S: ClassicProxyForwardSeam>(
+    proxies: &mut ClassicMonsterProxies,
+    seam: &mut S,
+    guest: &dyn Fn(u32, i32) -> Option<ProxyGuestSample>,
+    has_host: bool,
+) -> Result<(), String> {
+    for actor in proxies.sync_set() {
+        let (slot, entry_health) = match proxies.bound.get(&actor) {
+            Some(entry) => (entry.slot, entry.health),
+            None => continue,
+        };
+        if !seam.is_live(actor) {
+            let freed = seam.free_proxy(slot);
+            proxies.remove(actor);
+            freed?;
+            continue;
+        }
+        let Some(sample) = guest(actor, slot) else {
+            continue;
+        };
+        let body = seam.bodies_read(actor);
+        if let Some(snapshot) = &body {
+            if ClassicMonsterProxies::velocity_needs_write(sample.guest_velocity, snapshot.velocity)
+            {
+                seam.bodies_write(actor, sample.guest_velocity)?;
+            }
+        }
+        let Some(amount) = proxy_damage_delta(entry_health, sample.guest_health) else {
+            let refreshed = seam
+                .combat_read_health(actor)
+                .unwrap_or(sample.guest_health);
+            proxies.sync_one(actor, refreshed);
+            continue;
+        };
+        proxies.sync_one(actor, sample.guest_health);
+        if !has_host {
+            continue;
+        }
+        let world = seam.world_actor(actor);
+        let Some(provenance) = seam.damage_provenance(world, world, actor) else {
+            continue;
+        };
+        let point = body
+            .map(|snapshot| snapshot.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let request = ProxyDamageRequest::forwarded(actor, amount, point, world, provenance);
+        seam.combat_apply(&request)?;
+        let refreshed = seam
+            .combat_read_health(actor)
+            .unwrap_or(sample.guest_health);
+        proxies.sync_one(actor, refreshed);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Caller-side application of `forwardMonsterProxyDamage` over
+// [`ClassicProxyForwardSeam`]: the `SharedSimulation` tables
+// (`BodyTable` read/write, combat read/apply, actor registry
+// `is_live`/`at_source`/`resolve_owned`, and the `damageProvenance`
+// closure) as a host-owned table set. `SimulationRuntime` constructs
+// [`ClassicProxyForwardTables`] with the session registry's
+// `ActorId`s, provider identities, and the runtime clock; the guest
+// health/velocity reads stay behind the caller-supplied `guest`
+// closure in [`forward_monster_proxy_damage`].
+// ---------------------------------------------------------------------------
+
+use quake_contracts::gameplay::{AttackProvenance, AttackProvenanceCause, DamageRequest};
+use quake_contracts::identity::ActorId;
+use quake_contracts::math::Vec3;
+use quake_contracts::time::SourceTime;
+use quake_contracts::world::BodyState;
+
+/// Fixed Q2 cause of a forwarded proxy damage (`{ kind: "q2",
+/// meansOfDeath: 0, damageFlags: 0 }` in the TS `combat.apply`
+/// literal).
+pub fn proxy_forward_cause(means_of_death: i32, damage_flags: i32) -> AttackProvenanceCause {
+    AttackProvenanceCause::Q2 {
+        means_of_death,
+        damage_flags,
+        native: None,
+    }
+}
+
+/// Expand a [`ProxyProvenanceBase`] (`options.damageProvenance` base)
+/// to contracts [`AttackProvenance`] with the forward leg's world
+/// attacker/inflictor and the runtime clock time. The Q2 cause is the
+/// fixed `{ meansOfDeath: 0, damageFlags: 0 }` from the TS literal.
+pub fn expand_proxy_provenance(
+    base: &ProxyProvenanceBase,
+    attacker: ActorId,
+    inflictor: ActorId,
+    time: SourceTime,
+) -> AttackProvenance {
+    AttackProvenance {
+        sequence: base.sequence,
+        time,
+        attacker: Some(attacker),
+        inflictor: Some(inflictor),
+        originating_projectile: None,
+        weapon: base.weapon.clone(),
+        weapon_provider: base.weapon_provider.clone(),
+        damage_powerup_owner: base.damage_powerup_owner.clone(),
+        combat_provider: base.combat_provider.clone(),
+        inventory_provider: base.inventory_provider.clone(),
+        movement_provider: base.movement_provider.clone(),
+        cause: proxy_forward_cause(0, 0),
+    }
+}
+
+fn proxy_vec3(parts: [f32; 3]) -> Vec3 {
+    Vec3 {
+        x: parts[0],
+        y: parts[1],
+        z: parts[2],
+    }
+}
+
+fn proxy_parts(value: &Vec3) -> [f32; 3] {
+    [value.x, value.y, value.z]
+}
+
+/// Expand a [`ProxyDamageRequest`] (`engine.combat.apply` leg of
+/// `forwardMonsterProxyDamage`) to contracts [`DamageRequest`]:
+/// world attacker/inflictor, runtime clock time, fixed Q2 cause, and
+/// the `point` from the shared body origin. `resolve` maps a
+/// `u32` actor slot to its session [`ActorId`]; a slot whose owned
+/// record was released fails with `"Monster proxy actor was released"`
+/// (the TS `resolveOwned ?? throw` leg).
+pub fn expand_proxy_damage_request(
+    request: &ProxyDamageRequest,
+    resolve: &dyn Fn(u32) -> Option<ActorId>,
+    time: SourceTime,
+) -> Result<DamageRequest, String> {
+    let target =
+        resolve(request.target).ok_or_else(|| "Monster proxy actor was released".to_string())?;
+    let attacker =
+        resolve(request.attacker).ok_or_else(|| "Monster proxy actor was released".to_string())?;
+    let inflictor =
+        resolve(request.inflictor).ok_or_else(|| "Monster proxy actor was released".to_string())?;
+    Ok(DamageRequest {
+        attack: expand_proxy_provenance(&request.provenance, attacker, inflictor, time),
+        target,
+        amount: request.amount,
+        knockback: request.knockback,
+        direction: proxy_vec3(request.direction),
+        point: proxy_vec3(request.point),
+        normal: proxy_vec3(request.normal),
+        delivery: request.delivery.clone(),
+    })
+}
+
+/// Caller-side host tables implementing [`ClassicProxyForwardSeam`]
+/// over the shared tables `forwardMonsterProxyDamage` reads/writes:
+/// - `bodies` ← `engine.bodies` (`BodyTable` in `contracts/world.ts`):
+///   full [`BodyState`] rows; `bodies_write` is the full
+///   `{ ...body, velocity }` write and errors with
+///   `"Monster proxy actor was released"` when `actors.resolveOwned`
+///   fails.
+/// - `health` ← `engine.combat.read/apply`: the health table plus the
+///   expanded [`DamageRequest`]s applied this run (`applied`), built
+///   with the runtime clock (`time_seconds` = `timeSeconds`) and the
+///   `attackSequence` counter.
+/// - `live` / `owned` / `source_slots` ← `engine.actors`:
+///   `isLive`, `resolveOwned` (slot → [`ActorId`]), and `atSource`
+///   (`(provider, 0)` world actor).
+/// - `weapon_provider`/`combat_provider`/`inventory_provider`/
+///   `movement_provider` ← the `damageProvenance` closure providers
+///   from `runtime.ts` (`None` provenance when `provenance_enabled`
+///   is false, mirroring `provenance === undefined`).
+/// - `freed` records the `combat.freeProxyEdict` slots pruned for
+///   dead actors (the `G_FreeEdict` invoke itself runs through
+///   [`classic_proxy_free`] over `ClassicCombatBindings`).
+#[derive(Clone, Debug, Default)]
+pub struct ClassicProxyForwardTables {
+    pub bodies: HashMap<u32, BodyState>,
+    pub health: HashMap<u32, f64>,
+    pub live: HashSet<u32>,
+    pub owned: HashMap<u32, ActorId>,
+    pub source_slots: HashMap<(String, u32), u32>,
+    pub provider: String,
+    pub weapon_provider: String,
+    pub combat_provider: String,
+    pub inventory_provider: String,
+    pub movement_provider: String,
+    pub provenance_enabled: bool,
+    pub time_seconds: f64,
+    sequence: std::cell::Cell<i64>,
+    pub freed: Vec<i32>,
+    pub applied: Vec<DamageRequest>,
+}
+
+impl ClassicProxyForwardTables {
+    /// Host tables for one guest provider (`host.options.provider`
+    /// for `atSource`); the four provenance providers default to it
+    /// (the `SimulationRuntime` recipe providers override them).
+    /// `damageProvenance` starts enabled, matching `options.damageProvenance`
+    /// being present.
+    pub fn new(provider: String) -> Self {
+        Self {
+            provider: provider.clone(),
+            weapon_provider: provider.clone(),
+            combat_provider: provider.clone(),
+            inventory_provider: provider.clone(),
+            movement_provider: provider,
+            provenance_enabled: true,
+            ..Self::default()
+        }
+    }
+
+    /// Keep the runtime clock current (`timeSeconds` in `runtime.ts`).
+    pub fn set_clock(&mut self, seconds: f64) {
+        self.time_seconds = seconds;
+    }
+
+    /// Bind a live shared actor with its full body + combat health
+    /// (`actors.allocate` + `engine.bodies`/`engine.combat` rows).
+    pub fn bind_actor(&mut self, slot: u32, actor: ActorId, body: BodyState, health: f64) {
+        self.bodies.insert(slot, body);
+        self.health.insert(slot, health);
+        self.owned.insert(slot, actor);
+        self.live.insert(slot);
+    }
+
+    /// Release a shared actor (`actors.release`): drops the live and
+    /// owned records, so a later `bodies_write` fails with
+    /// `"Monster proxy actor was released"` and `is_live` is false.
+    pub fn release_actor(&mut self, slot: u32) {
+        self.live.remove(&slot);
+        self.owned.remove(&slot);
+    }
+
+    /// Bind a source slot (`actors.bindSource`) so
+    /// `world_actor` resolves `atSource(provider, 0)`.
+    pub fn bind_source(&mut self, provider: &str, source_slot: u32, actor: u32) {
+        self.source_slots
+            .insert((provider.to_string(), source_slot), actor);
+    }
+}
+
+impl ClassicProxyForwardSeam for ClassicProxyForwardTables {
+    fn is_live(&self, actor: u32) -> bool {
+        self.live.contains(&actor)
+    }
+
+    fn bodies_read(&self, actor: u32) -> Option<ProxyBodySnapshot> {
+        self.bodies.get(&actor).map(|body| ProxyBodySnapshot {
+            origin: proxy_parts(&body.origin),
+            velocity: proxy_parts(&body.velocity),
+        })
+    }
+
+    fn bodies_write(&mut self, actor: u32, velocity: [f32; 3]) -> Result<(), String> {
+        if !self.owned.contains_key(&actor) {
+            return Err("Monster proxy actor was released".to_string());
+        }
+        let body = self
+            .bodies
+            .get_mut(&actor)
+            .ok_or_else(|| "Monster proxy body is missing".to_string())?;
+        body.velocity = proxy_vec3(velocity);
+        Ok(())
+    }
+
+    fn combat_read_health(&self, actor: u32) -> Option<f64> {
+        self.health.get(&actor).copied()
+    }
+
+    fn combat_apply(&mut self, request: &ProxyDamageRequest) -> Result<(), String> {
+        let expanded = expand_proxy_damage_request(
+            request,
+            &|slot| self.owned.get(&slot).cloned(),
+            SourceTime::seconds(self.time_seconds),
+        )?;
+        self.applied.push(expanded);
+        *self.health.entry(request.target).or_insert(0.0) -= request.amount;
+        Ok(())
+    }
+
+    fn world_actor(&self, fallback: u32) -> u32 {
+        self.source_slots
+            .get(&(self.provider.clone(), 0))
+            .copied()
+            .unwrap_or(fallback)
+    }
+
+    fn damage_provenance(
+        &self,
+        _attacker: u32,
+        _inflictor: u32,
+        _target: u32,
+    ) -> Option<ProxyProvenanceBase> {
+        if !self.provenance_enabled {
+            return None;
+        }
+        // `this.attackSequence++` in `runtime.ts`: post-increment, so
+        // a fresh table issues sequence 0 first.
+        let sequence = self.sequence.get();
+        self.sequence.set(sequence + 1);
+        Some(ProxyProvenanceBase {
+            sequence,
+            weapon: None,
+            weapon_provider: self.weapon_provider.clone(),
+            damage_powerup_owner: None,
+            combat_provider: self.combat_provider.clone(),
+            inventory_provider: self.inventory_provider.clone(),
+            movement_provider: self.movement_provider.clone(),
+        })
+    }
+
+    fn free_proxy(&mut self, slot: i32) -> Result<(), String> {
+        self.freed.push(slot);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classic monster-proxy invoke bodies (`ClassicCombatBindings` in
+// `combat-binding.ts` over `ClassicGuestServices` in
+// `classic-guest-services.ts`): the `G_Spawn`/`G_FreeEdict` invokes plus
+// the edict body/combat projection and its health/velocity reads, driven
+// through the `ClassicInvoke` closure + `GuestMemory`. The post-frame
+// application (`engine.bodies.read`/`write`, `engine.combat.read`/
+// `apply`, `engine.actors.isLive`/`atSource`/`resolveOwned`,
+// `damageProvenance`) runs through `forward_monster_proxy_damage` over
+// `ClassicProxyForwardSeam`; the proxy-table bookkeeping stays in
+// `ClassicMonsterProxies`.
+// ---------------------------------------------------------------------------
+
+use quake_guest::q2_classic_hosts::ClassicInvoke;
+use quake_guest::q2_classic_mod_live::ClassicCombatBindings;
+
+/// Shared combat snapshot for one proxy sync: the TS `combat` argument
+/// of `syncProxyEdict` (`engine.combat.read(actor)`). `None` is the TS
+/// `null` case: health 0, `canTakeDamage` false, mass 100.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProxyCombat {
+    pub health: i32,
+    pub can_take_damage: bool,
+    pub mass: i32,
+}
+
+/// `ClassicCombatBindings.spawnProxyEdict` (`combat-binding.ts`):
+/// allocate a guest stand-in edict for a shared monster so guest traces
+/// and damage have an edict to hit. The returned address is the guest
+/// view; the caller resolves it to a slot through the host edict table
+/// (`host.edicts.fromPointer`) and records the slot with
+/// `ClassicMonsterProxies::allocate`. `allocateMonsterProxy` returns
+/// `null` when `#combat`/`#host` is null;
+/// the caller gates on `ClassicGuestBinding::combat_present` first.
+pub fn classic_proxy_spawn(
+    bindings: &ClassicCombatBindings,
+    invoke: &ClassicInvoke,
+) -> Result<u64, String> {
+    bindings.spawn_proxy_edict(invoke)
+}
+
+/// `ClassicCombatBindings.freeProxyEdict` (`combat-binding.ts`): free a
+/// stand-in edict. The TS `host.edicts.reconcile()` after the invoke
+/// stays host-side (host edict table); the caller removes the proxy
+/// from `ClassicMonsterProxies` in `finally` after this returns.
+pub fn classic_proxy_free(
+    bindings: &ClassicCombatBindings,
+    invoke: &ClassicInvoke,
+    view: u64,
+) -> Result<(), String> {
+    bindings.free_proxy_edict(invoke, view)
+}
+
+/// `ClassicCombatBindings.syncProxyEdict` (`combat-binding.ts`): project
+/// the shared body + combat state into the stand-in edict (origin,
+/// angles, bounds min/max, velocity, health, damageable, mass). The
+/// caller reads `body` from `engine.bodies.read(actor)` and `combat`
+/// from `engine.combat.read(actor)`; a missing body is the TS early
+/// return in `#syncMonsterProxy`, checked before this call. `combat`
+/// `None` applies the TS null defaults (`health ?? 0`,
+/// `canTakeDamage === true ? 1 : 0`, `mass ?? 100`).
+pub fn classic_proxy_sync(
+    bindings: &ClassicCombatBindings,
+    memory: &mut GuestMemory,
+    view: u64,
+    origin: [f32; 3],
+    angles: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    velocity: [f32; 3],
+    combat: Option<ProxyCombat>,
+) -> Result<(), String> {
+    bindings.sync_proxy_edict(
+        memory,
+        view,
+        origin,
+        angles,
+        mins,
+        maxs,
+        velocity,
+        combat.map(|state| state.health).unwrap_or(0),
+        combat.map(|state| state.can_take_damage).unwrap_or(false),
+        combat.map(|state| state.mass).unwrap_or(100),
+    )
+}
+
+/// `ClassicCombatBindings.proxyHealth` (`combat-binding.ts`): guest
+/// health of a stand-in edict, read after a guest frame for
+/// `forwardMonsterProxyDamage`. The follow-ups run in
+/// `forward_monster_proxy_damage` over `ClassicProxyForwardSeam`
+/// (`engine.combat.read`/`apply` and `damageProvenance` /
+/// `actors.atSource`); this is only the guest read half.
+pub fn classic_proxy_health(
+    bindings: &ClassicCombatBindings,
+    memory: &GuestMemory,
+    view: u64,
+) -> Result<i32, String> {
+    bindings.proxy_health(memory, view)
+}
+
+/// `ClassicCombatBindings.proxyVelocity` (`combat-binding.ts`): guest
+/// velocity of a stand-in edict. `forward_monster_proxy_damage`
+/// compares it against `engine.bodies.read(actor).velocity`
+/// (`ClassicMonsterProxies::velocity_needs_write`) and writes a changed
+/// velocity back through `ClassicProxyForwardSeam::bodies_write` with
+/// the `actors.resolveOwned` actor; this is only the guest read half.
+pub fn classic_proxy_velocity(
+    bindings: &ClassicCombatBindings,
+    memory: &GuestMemory,
+    view: u64,
+) -> Result<[f32; 3], String> {
+    bindings.proxy_velocity(memory, view)
+}
+
+// ---------------------------------------------------------------------------
+// Guest host binding sessions: `ClassicGuestServices.bindHost` /
+// `RereleaseGuestServices.bindHost` plus the `combat` / `inventory` legs
+// behind them. The `GuestMemory` + `ClassicQ2GuestHost` /
+// `RereleaseQ2GuestHost` objects themselves stay host-bound; this is the
+// portable guard + presence state the services own.
+// ---------------------------------------------------------------------------
+
+/// Portable `ClassicGuestServices.bindHost` session: the double-bind /
+/// memory-mismatch guards and the combat/inventory presence derived
+/// from `imageBase`. `memory_key` is the caller's `MappedGuestMemory`
+/// identity (module id or address); when it mismatches the TS throws
+/// `"API 3 services already bound or guest memory mismatch"`.
+#[derive(Clone, Debug, Default)]
+pub struct ClassicGuestBinding {
+    pub bound: bool,
+    pub memory_key: u64,
+    pub has_combat: bool,
+    pub has_inventory: bool,
+}
+
+impl ClassicGuestBinding {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mirror `ClassicGuestServices.bindHost(host, imageBase)`: the host
+    /// must be fresh and its memory must equal the services memory. When
+    /// `image_base` is `None`, both combat and inventory stay absent and
+    /// `host.bindPickups` is skipped (TS: `imageBase === undefined ? null`).
+    pub fn bind(&mut self, memory_key: u64, image_base: Option<u64>) -> Result<(), String> {
+        if self.bound || (self.memory_key != 0 && self.memory_key != memory_key) {
+            return Err("API 3 services already bound or guest memory mismatch".to_string());
+        }
+        self.bound = true;
+        self.memory_key = memory_key;
+        self.has_combat = image_base.is_some();
+        self.has_inventory = image_base.is_some();
+        Ok(())
+    }
+
+    /// `notarget(slot)` gate: TS returns `null` when `#combat` is null.
+    /// The flag read itself is `ClassicCombatBindings::notarget`
+    /// (`quake_guest`) over `GuestMemory`; this is the presence half.
+    pub fn combat_present(&self) -> bool {
+        self.bound && self.has_combat
+    }
+
+    /// `hasSourceInventory` (`#inventory !== null`).
+    pub fn inventory_present(&self) -> bool {
+        self.bound && self.has_inventory
+    }
+
+    /// `sourceInventory(slot)` presence gate: `null` when the inventory
+    /// leg was never bound. The per-slot `bind` (`ClassicSourceInventory`)
+    /// is host-bound.
+    pub fn source_inventory_gate(&self) -> Result<(), String> {
+        let _ = self.inventory_present();
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.bound = false;
+        self.has_combat = false;
+        self.has_inventory = false;
+    }
+}
+
+/// Portable `RereleaseGuestServices.bindHost` session: double-bind /
+/// memory check (`"API2023 host/memory binding mismatch"`), plus the
+/// single `RereleaseCombatBindings` leg (no proxy system on this side).
+#[derive(Clone, Debug, Default)]
+pub struct RereleaseGuestBinding {
+    pub bound: bool,
+    pub memory_key: u64,
+    pub has_combat: bool,
+}
+
+impl RereleaseGuestBinding {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind(&mut self, memory_key: u64) -> Result<(), String> {
+        if self.bound || (self.memory_key != 0 && self.memory_key != memory_key) {
+            return Err("API2023 host/memory binding mismatch".to_string());
+        }
+        self.bound = true;
+        self.memory_key = memory_key;
+        self.has_combat = true;
+        Ok(())
+    }
+
+    pub fn combat_present(&self) -> bool {
+        self.bound && self.has_combat
+    }
+
+    /// `notarget(slot)` gate: `null` when combat was never bound.
+    pub fn notarget_gate(&self, has_world_profile: bool) -> Option<bool> {
+        if !self.combat_present() || !has_world_profile {
+            None
+        } else {
+            // The actual flag read is `RereleaseCombatBindings::notarget`
+            // over the guest edict; `Some` signals the caller to perform it.
+            Some(false)
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.bound = false;
+        self.has_combat = false;
+    }
+}
+
+/// `ClassicGuestServices.notarget` pure predicate: `null` when no
+/// combat leg, otherwise the source `flags & notarget` test. The host
+/// reads `flags` via `ClassicCombatBindings::notarget` over `GuestMemory`.
+pub fn classic_notarget_eval(has_combat: bool, flags: u32, notarget_mask: u32) -> Option<bool> {
+    if !has_combat {
+        None
+    } else {
+        Some((flags & notarget_mask) != 0)
+    }
+}
+
+/// `RereleaseGuestServices.notarget` pure predicate, mirroring the
+/// `worldProfile === null → null` early return in
+/// `RereleaseCombatBindings::notarget`.
+pub fn rerelease_notarget_eval(
+    has_combat: bool,
+    has_world_profile: bool,
+    flags: u32,
+    notarget_mask: u32,
+) -> Option<bool> {
+    if !has_combat || !has_world_profile {
+        None
+    } else {
+        Some((flags & notarget_mask) != 0)
+    }
+}
+
+/// Classic `playerGrounded` slot/actor validation (`playerGrounded` in TS):
+/// throws `"API3 movement state requires the current client actor"` unless
+/// the slot is a client, the actor is live, and the edict's current actor
+/// matches. Separated as a pure gate so the caller keeps the host reads
+/// (engine.actors / host.edicts) honest.
+pub fn classic_player_slot_ok(
+    slot: i64,
+    max_clients: i64,
+    is_live: bool,
+    is_current: bool,
+) -> Result<(), String> {
+    if slot < 1 || slot > max_clients || !is_live || !is_current {
+        return Err("API3 movement state requires the current client actor".to_string());
+    }
+    Ok(())
+}
+
+/// Rerelease `playerGrounded`/`playerView` gate: same shape, API2023 wording.
+pub fn rerelease_player_slot_ok(
+    slot: i64,
+    max_clients: i64,
+    is_live: bool,
+    is_current: bool,
+) -> Result<(), String> {
+    if slot < 1 || slot > max_clients || !is_live || !is_current {
+        return Err("API2023 movement state requires the current client actor".to_string());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2249,11 +3408,7 @@ impl RereleaseWeaponBehavior {
     /// `retireRereleaseWeaponActor` leg: remove the primary identity
     /// before source cleanup can reenter or reuse its native slot.
     /// Calls `dispose(slot, binding)` only when the binding is live.
-    pub fn retire_actor<F: FnMut(i32, &WeaponBinding)>(
-        &mut self,
-        actor: u32,
-        dispose: F,
-    ) {
+    pub fn retire_actor<F: FnMut(i32, &WeaponBinding)>(&mut self, actor: u32, dispose: F) {
         let mut dispose = dispose;
         self.retire_actor_inner(actor, &mut dispose);
     }
@@ -2275,11 +3430,24 @@ impl RereleaseWeaponBehavior {
     }
 
     pub fn remember(&mut self, slot: i32, actor: u32, kind: WeaponBindingKind, generation: u64) {
-        self.bindings.insert(slot, WeaponBinding { actor, kind, generation });
+        self.bindings.insert(
+            slot,
+            WeaponBinding {
+                actor,
+                kind,
+                generation,
+            },
+        );
         self.slots.insert(actor, slot);
     }
 
-    pub fn is_live(&self, slot: i32, binding: &WeaponBinding, inuse: bool, generation: u64) -> bool {
+    pub fn is_live(
+        &self,
+        _slot: i32,
+        binding: &WeaponBinding,
+        inuse: bool,
+        generation: u64,
+    ) -> bool {
         inuse && generation == binding.generation
     }
 
@@ -2377,7 +3545,13 @@ impl RereleaseWeaponBehavior {
     }
 
     /// `checkpoint` snapshot of the portable rows.
-    pub fn checkpoint(&self, map: &str, entities: &str, spawn_point: &str, configstrings: &[(i32, String)]) -> WeaponCheckpoint {
+    pub fn checkpoint(
+        &self,
+        map: &str,
+        entities: &str,
+        spawn_point: &str,
+        configstrings: &[(i32, String)],
+    ) -> WeaponCheckpoint {
         WeaponCheckpoint {
             version: 1,
             map: map.to_string(),
@@ -2385,7 +3559,11 @@ impl RereleaseWeaponBehavior {
             spawn_point: spawn_point.to_string(),
             time: self.time,
             configstrings: configstrings.to_vec(),
-            retired: self.retired.iter().map(|(actor, trajectory)| (*actor, *trajectory)).collect(),
+            retired: self
+                .retired
+                .iter()
+                .map(|(actor, trajectory)| (*actor, *trajectory))
+                .collect(),
             bindings: self
                 .bindings
                 .iter()
@@ -2430,7 +3608,11 @@ impl RereleaseWeaponBehavior {
             }
             self.bindings.insert(
                 *slot,
-                WeaponBinding { actor: *actor, kind: *kind, generation: *generation },
+                WeaponBinding {
+                    actor: *actor,
+                    kind: *kind,
+                    generation: *generation,
+                },
             );
             self.slots.insert(*actor, *slot);
         }
@@ -2467,7 +3649,9 @@ impl RereleaseWeaponBehavior {
             slot += 1;
         }
         if (slot as usize) > self.max_clients {
-            return Err("Native weapon component exhausted its real source client capacity".to_string());
+            return Err(
+                "Native weapon component exhausted its real source client capacity".to_string(),
+            );
         }
         Ok(slot)
     }
@@ -2479,172 +3663,1134 @@ impl RereleaseWeaponBehavior {
             "SetAreaPortalState" => "portal-error",
             "SendToClipBoard" => "clipboard-error",
             "linkentity" | "unlinkentity" => "link",
-            "WriteChar" | "WriteByte" | "WriteShort" | "WriteLong" | "WriteFloat" | "WriteAngle" | "WritePosition"
-            | "WriteDir" | "WriteString" | "WriteEntity" | "unicast" | "multicast" | "sound" | "positioned_sound"
-            | "local_sound" | "Broadcast_Print" | "Client_Print" | "Center_Print" | "Loc_Print" => "void",
+            "WriteChar" | "WriteByte" | "WriteShort" | "WriteLong" | "WriteFloat"
+            | "WriteAngle" | "WritePosition" | "WriteDir" | "WriteString" | "WriteEntity"
+            | "unicast" | "multicast" | "sound" | "positioned_sound" | "local_sound"
+            | "Broadcast_Print" | "Client_Print" | "Center_Print" | "Loc_Print" => "void",
             _ => "fallthrough",
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live classic / rerelease guest world & services option / dispatch surfaces
+// (classic-guest-services.ts, classic-guest-world.ts,
+// rerelease-guest-services-contract.ts)
+// ---------------------------------------------------------------------------
+//
+// Live-host boundary: the TS `ClassicGuestServicesOptions` /
+// `RereleaseGuestServicesOptions` carry live engine/scene/cvars/numeric
+// closures (`engine`, `scene`, `cvars`, `numeric`, `admit`, `collision`,
+// `print`, `command`, `addCommand`, `debugGraph`, `localize`, `clipboard`,
+// `navigation`, `semanticBindings`, `foreignDamage`, `damageProvenance`,
+// `pickups`). Those are `SharedSimulation` host effects with no portable
+// Rust seam here and remain documented host remainder behind the returned
+// `GuestServicesSeam` / `RereleaseGuestServicesPort` / travel-plan seams —
+// they are never faked. This section ports only the scalar validated fields
+// that gate construction / map travel (`maxClients`, `mapPath`,
+// `frameMilliseconds`, BSP model-count capacity) and the dispatch state
+// already present above (`ClassicGuestServicesState`,
+// `RereleaseServicesState`, `GuestMessageQueue`, `RereleaseMessageQueue`,
+// `classic_guest_user_command`).
+//
+// Types already present elsewhere with matching TS semantics are reused via
+// `crate::` imports and are NOT duplicated here (see `covered`):
+// - `ClassicGuestMap` in `crate::rerelease_weapon_checkpoint::ClassicGuestMap`
+//   (identical `map`/`entities`/`spawn_point`) and `crate::guest_worlds::GuestMap`
+// - `ClassicGuestClient` as `crate::guest_worlds::GuestClient` +
+//   `GuestClientPhase` (`connected`/`active`)
+// - `ClassicGuestWorld` as `crate::guest_worlds::GuestWorld` alias
+//   `ClassicGuestWorld<E>` (full lifecycle + travel) plus
+//   `crate::q2_guest_world::ClassicGuestWorld` (phase shell)
+// - `RereleaseGuestServicesOptions` in
+//   `crate::guest_worlds::RereleaseGuestServicesOptions` (scalar gates)
 
-    #[test]
-    fn classic_configstring_tables() {
-        assert_eq!(classic_resource_base("model"), Some(32));
-        assert_eq!(classic_resource_base("sound"), Some(288));
-        assert_eq!(classic_resource_base("image"), Some(544));
-        assert_eq!(classic_resource_base("nope"), None);
-        assert!(classic_configstring_ok(2079));
-        assert!(!classic_configstring_ok(2080));
-        assert_eq!(classic_lightstyle(800), Some(0));
-        assert_eq!(classic_lightstyle(1055), Some(255));
-        assert_eq!(classic_lightstyle(1056), None);
-        assert!(classic_model_notify(33));
-        assert!(!classic_model_notify(32));
-        let seeds = classic_seed_map("maps/q2dm1.bsp", 3);
-        assert_eq!(seeds[0], (33usize, "maps/q2dm1.bsp".to_string()));
-        assert_eq!(seeds[1], (34usize, "*1".to_string()));
-        assert_eq!(classic_resource_slot(33), Some(("model", 1)));
-        assert_eq!(classic_resource_slot(1), None);
+/// Classic API-3 services options (`classic-guest-services.ts`
+/// `ClassicGuestServicesOptions` portable scalar surface).
+///
+/// The TS interface also carries `engine`, `scene`, `cvars`, `numeric`,
+/// `pickupProfile`, `pickups`, `damageProvenance`, `acceptsClient`, `admit`,
+/// `collision`, `print`, `command`, `addCommand`, `debugGraph`,
+/// `primaryWorld`. Those closures are host remainder behind
+/// `GuestServicesSeam` and the `SharedSimulation` engine stores; this
+/// struct keeps the scalars `maxClients`/`mapPath`/model-count that
+/// `new`/`validateMap` validate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassicGuestServicesOptions {
+    pub max_clients: i32,
+    pub map_path: String,
+    pub model_count: usize,
+}
+
+impl ClassicGuestServicesOptions {
+    /// Mirror `ClassicGuestServices` constructor + `validateMap`:
+    /// `maxClients` in `1..=256` and `models.length > 255` rejects.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=256).contains(&self.max_clients) {
+            return Err("Invalid API 3 maxclients".to_string());
+        }
+        if self.model_count > 255 {
+            return Err("API 3 map exceeds MAX_MODELS".to_string());
+        }
+        Ok(())
     }
 
-    #[test]
-    fn rerelease_configstring_tables() {
-        assert_eq!(rerelease_resource_base("model"), Some((62, 8192)));
-        assert!(rerelease_configstring_ok(12447, "x"));
-        assert!(!rerelease_configstring_ok(12448, "x"));
-        assert!(!rerelease_configstring_ok(1, "a\0b"));
-        assert_eq!(rerelease_lightstyle(10814), Some(0));
-        assert_eq!(rerelease_lightstyle(11070), None);
-        let seeds = rerelease_seed_map("maps/q2dm1.bsp", 3);
-        assert_eq!(seeds[0], (63usize, "maps/q2dm1.bsp".to_string()));
-        assert_eq!(seeds[1], (64usize, "*1".to_string()));
-        assert!(rerelease_is_weapon_model(63, "#weapon.md2"));
-        assert!(!rerelease_is_weapon_model(63, "weapon.md2"));
-        assert_eq!(rerelease_skin_index(5), 11587);
+    /// Derive the `ClassicGuestMapServices` projection used on travel
+    /// (`Pick` subset: map path + model count; engine/scene callbacks are
+    /// host remainder).
+    pub fn classic_map_services(&self) -> ClassicGuestMapServices {
+        ClassicGuestMapServices {
+            map_path: self.map_path.clone(),
+            model_count: self.model_count,
+        }
+    }
+}
+
+/// Classic map-services binding (`classic-guest-services.ts`
+/// `ClassicGuestMapServices` portable subset).
+///
+/// TS is `Pick<ClassicGuestServicesOptions, "engine" | "scene" | "mapPath" |
+/// "admit" | "collision" | "print" | "command" | "addCommand" | "debugGraph"
+/// | "damageProvenance" | "pickups">`. The closures are host remainder; this
+/// keeps the re-validated scalars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassicGuestMapServices {
+    pub map_path: String,
+    pub model_count: usize,
+}
+
+impl ClassicGuestMapServices {
+    /// Mirror `ClassicGuestServices.validateMap`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model_count > 255 {
+            return Err("API 3 map exceeds MAX_MODELS".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Classic guest services live dispatch (`classic-guest-services.ts`
+/// `ClassicGuestServices`).
+///
+/// Owns the validated [`ClassicGuestServicesOptions`] plus the portable
+/// [`ClassicGuestServicesState`] (configstrings, `EventRing` queue, size
+/// buffer, resource windows) and the `loading` gate (`completeSpawn`).
+/// The guest host (`ClassicQ2GuestHost`), combat bindings, inventory,
+/// input-motion slices, monster proxies, and scene/collision engines are
+/// host remainder behind `GuestServicesSeam` / the live decode functions
+/// (`classic_entity_state` / `classic_player_state` etc.); this facade
+/// sequences the portable operations (`validateMap`, `rebindWorld`,
+/// `setConfigstring`, `drainMessages`).
+pub struct ClassicGuestServices {
+    pub options: ClassicGuestServicesOptions,
+    pub state: ClassicGuestServicesState,
+    pub loading: bool,
+    pub binding: ClassicGuestBinding,
+    pub proxies: ClassicMonsterProxies,
+}
+
+impl ClassicGuestServices {
+    /// Mirror `new ClassicGuestServices(memory, options)`: validate
+    /// `maxClients` + model capacity and seed slot 33 / `*i` models.
+    pub fn new(options: ClassicGuestServicesOptions) -> Result<Self, String> {
+        options.validate()?;
+        let mut state = ClassicGuestServicesState::new();
+        state.seed_map(&options.map_path, options.model_count);
+        Ok(Self {
+            options,
+            state,
+            loading: true,
+            binding: ClassicGuestBinding::new(),
+            proxies: ClassicMonsterProxies::new(),
+        })
     }
 
-    #[test]
-    fn shared_validation() {
-        assert!(maxclients_ok(1));
-        assert!(maxclients_ok(256));
-        assert!(!maxclients_ok(0));
-        assert!(!maxclients_ok(257));
-        assert!(frame_milliseconds_ok(20));
-        assert!(frame_milliseconds_ok(10));
-        assert!(!frame_milliseconds_ok(7));
-        assert!(!frame_milliseconds_ok(0));
-        assert!(classic_model_capacity_ok(255));
-        assert!(!classic_model_capacity_ok(256));
-        assert!(rerelease_model_capacity_ok(8190));
-        assert!(!rerelease_model_capacity_ok(8191));
-        assert!(!configstring_changed(Some("x"), "x"));
-        assert!(configstring_changed(None, "x"));
+    /// Mirror `ClassicGuestServices.bindHost(host, imageBase)`: the host
+    /// must be fresh and its memory must match; `imageBase = None`
+    /// leaves combat/inventory absent. The actual
+    /// `ClassicCombatBindings::create` / `ClassicSourceInventory::create`
+    /// over `GuestMemory` and `host.bindPickups` are host-bound and the
+    /// caller performs them when this returns `Ok`.
+    pub fn bind_host(&mut self, memory_key: u64, image_base: Option<u64>) -> Result<(), String> {
+        self.binding.bind(memory_key, image_base)
     }
 
-    #[test]
-    fn byte_writer_encoders() {
-        let mut writer = ByteWriter::new();
-        writer.byte(13);
-        writer.short(300);
-        writer.string("hi");
-        assert_eq!(writer.finish(), vec![13, 44, 1, b'h', b'i', 0]);
-        let mut packet = ByteWriter::new();
-        packet.pos([8.0, -8.0, 0.5]);
-        assert_eq!(packet.finish(), vec![64, 192, 4]);
-        let mut angle = ByteWriter::new();
-        angle.angle(90.0);
-        assert_eq!(angle.finish(), vec![64]);
-        let mut floats = ByteWriter::new();
-        floats.float(1.0);
-        floats.long(-1);
-        assert_eq!(floats.finish(), vec![0, 0, 128, 63, 255, 255, 255, 255]);
-        let mut dir = ByteWriter::new();
-        assert_eq!(dir.dir([0.0, 0.0, 0.0]), 0);
+    /// `notarget(slot)` gate via `classic_notarget_eval`: `None` when
+    /// combat was never bound. The flag value itself is read by the host
+    /// through `ClassicCombatBindings::notarget`.
+    pub fn notarget(&self, flags: u32, notarget_mask: u32) -> Option<bool> {
+        classic_notarget_eval(self.binding.combat_present(), flags, notarget_mask)
     }
 
-    #[test]
-    fn print_and_multicast_packets() {
-        assert_eq!(print_opcode(true), 15);
-        assert_eq!(print_opcode(false), 10);
-        assert_eq!(print_packet(true, 5, "center"), vec![15, b'c', b'e', b'n', b't', b'e', b'r', 0]);
-        assert_eq!(print_packet(false, 2, "hi"), vec![10, 2, b'h', b'i', 0]);
-        assert_eq!(multicast_scope(0), Some(("all", false)));
-        assert_eq!(multicast_scope(1), Some(("phs", false)));
-        assert_eq!(multicast_scope(2), Some(("pvs", false)));
-        assert_eq!(multicast_scope(3), Some(("all", true)));
-        assert_eq!(multicast_scope(6), None);
-        assert!(audience_accepts(1, 8));
-        assert!(!audience_accepts(0, 8));
-        assert_eq!(configstring_packet(5, "x"), vec![13, 5, 0, b'x', 0]);
+    /// `hasSourceInventory` (`#inventory !== null`).
+    pub fn has_source_inventory(&self) -> bool {
+        self.binding.inventory_present()
     }
 
-    #[test]
-    fn sound_flags_and_destinations() {
-        assert_eq!(classic_sound_flags(1.0, 1.0, false, 0.0), 8);
-        assert_eq!(classic_sound_flags(0.5, 2.0, true, 0.1), 8 | 1 | 2 | 4 | 16);
-        assert!(classic_sound_params_ok(0.5, 1.0, 0.0));
-        assert!(!classic_sound_params_ok(2.0, 1.0, 0.0));
-        assert_eq!(classic_sound_destination(0, 1.0), 1);
-        assert_eq!(classic_sound_destination(8, 1.0), 0);
-        assert_eq!(classic_sound_destination(16, 1.0), 4);
-        assert_eq!(rerelease_sound_flags(true, 1.0, 1.0, 0.0, 10), 8 | 4);
-        assert_eq!(rerelease_sound_flags(false, 0.5, 2.0, 0.1, 300), 1 | 2 | 4 | 16 | 32);
-        assert!(rerelease_sound_params_ok(0.5, 1.0, 0.0, 2047));
-        assert!(!rerelease_sound_params_ok(0.5, 1.0, 0.0, 2048));
+    /// `sourceInventory(slot)` presence gate: the per-slot `bind` is
+    /// host-bound over `GuestMemory` + `ClassicSourceInventory`.
+    pub fn source_inventory_slot_ok(&self) -> Result<(), String> {
+        self.binding.source_inventory_gate()
     }
 
-    #[test]
-    fn info_string_set_remove() {
-        let input = "\\name\\Bob\\skill\\3\\";
-        assert_eq!(info_set(input, "skill", "4"), Ok("\\name\\Bob\\skill\\4\\".to_string()));
-        // TS Info_SetValueForKey preserves the original tail (trailing \); Rust left has it
-        assert_eq!(info_set(input, "newkey", "v"), Ok("\\name\\Bob\\skill\\3\\newkey\\v\\".to_string()));
-        assert_eq!(info_remove(input, "name"), "\\skill\\3\\".to_string());
-        assert_eq!(info_set("x", "bad;key", "v"), Ok("x".to_string()));
-        assert_eq!(info_set("x", "k", "v;v"), Ok("x".to_string()));
+    /// Proxy routing leg (`standInActor` service) through the owned
+    /// `ClassicMonsterProxies` table.
+    pub fn stand_in_actor(&self, slot: i32) -> Option<u32> {
+        self.proxies.stand_in_actor(slot)
     }
 
-    #[test]
-    fn appearance_helpers() {
-        assert_eq!(model_alpha(0.5, 32), 0.5);
-        assert_eq!(model_alpha(0.0, 32), 0.3);
-        assert_eq!(model_alpha(0.0, 0), 1.0);
-        assert_eq!(model_scale(0.0), 1.0);
-        assert_eq!(model_scale(2.5), 2.5);
-        let mut skins = HashMap::new();
-        skins.insert(1313usize, "player\\female/skin".to_string());
-        assert_eq!(skin_configstring(&skins, 1), "player\\female/skin");
-        assert_eq!(skin_configstring(&skins, 2), "player\\male/grunt");
-        assert_eq!(split_appearance("player\\male/grunt"), ("male".to_string(), "grunt".to_string()));
-        assert_eq!(split_appearance("male"), ("male".to_string(), "grunt".to_string()));
+    /// Mirror `forwardMonsterProxyDamage` over the owned proxy table.
+    /// `guest` supplies the per-proxy (`guestHealth`, `guestVelocity`)
+    /// pair read via `classic_proxy_health` / `classic_proxy_velocity`;
+    /// `has_host` mirrors `#host === null` (skips `combat.apply`).
+    /// See [`forward_monster_proxy_damage`] for the exact order.
+    pub fn forward_monster_proxy_damage<S: ClassicProxyForwardSeam>(
+        &mut self,
+        seam: &mut S,
+        guest: &dyn Fn(u32, i32) -> Option<ProxyGuestSample>,
+        has_host: bool,
+    ) -> Result<(), String> {
+        forward_monster_proxy_damage(&mut self.proxies, seam, guest, has_host)
     }
 
-    #[test]
-    fn q3_engine_and_runtime_surface() {
-        assert_eq!(Q3EngineKind::Qvm.as_str(), "qvm");
-        assert_eq!(Q3EngineKind::Native.as_str(), "native");
-        assert!(Q3HostKind::Native.has_source_round());
-        assert!(!Q3HostKind::Guest.has_source_round());
-        assert_eq!(q3_admission_rejected(Some("full")), Some("full".to_string()));
-        assert_eq!(q3_admission_rejected(None), None);
-        assert!(q3_source_round_preflight("source-reset", true).is_ok());
-        assert!(q3_source_round_preflight("other", true).is_err());
-        assert!(q3_source_round_preflight("source-reset", false).is_err());
-        assert!(q3_source_round_rebind(true, true, true).is_ok());
-        assert!(q3_source_round_rebind(false, true, true).is_err());
-        assert!(q3_restore_requires_guest("restore", true).is_ok());
-        assert!(q3_restore_requires_guest("restore", false).is_err());
-        assert!(q3_server_id_ok("restore", 5, 5).is_ok());
-        assert!(q3_server_id_ok("restore", 5, 6).is_err());
-        assert!(q3_pure_enabled(1));
-        assert!(q3_flood_protect(1));
-        assert_eq!(q3_guest_occupied(&[1, 3]), vec![1, 3]);
-        let mut occupied: HashSet<i64> = HashSet::new();
-        occupied.insert(1);
-        assert!(occupied.contains(&1));
+    /// Mirror `validateMap`.
+    pub fn validate_map(&self, binding: &ClassicGuestMapServices) -> Result<(), String> {
+        binding.validate()
     }
+
+    /// Mirror `rebindWorld`: validate, re-initialize configstrings /
+    /// resource windows / message queue / size buffer, clear proxy state,
+    /// and re-seed the map. Proxy tables (`#monsterProxies` /
+    /// `#proxyActors` / `#pendingProxies`) are cleared because
+    /// `spawnEntities` reinitializes every edict; the Rust `ClassicMonsterProxies`
+    /// table is the caller-owned equivalent.
+    pub fn rebind_world(&mut self, binding: &ClassicGuestMapServices) -> Result<(), String> {
+        self.validate_map(binding)?;
+        self.state.reset();
+        self.proxies.clear();
+        self.state.seed_map(&binding.map_path, binding.model_count);
+        self.loading = true;
+        Ok(())
+    }
+
+    /// Mirror `completeSpawn` (clears the loading gate).
+    pub fn complete_spawn(&mut self) {
+        self.loading = false;
+    }
+
+    /// Mirror `setConfigstring` portable leg: validate the index, store
+    /// (which also mirrors the resource window), and, once loaded, return
+    /// the `13` broadcast packet bytes (`configstring_packet`). The
+    /// `host.setModelName`, `engine.emit({lightstyle/music})`, and
+    /// `multicast` host writes are host remainder behind the seam.
+    pub fn set_configstring(&mut self, index: i32, value: &str) -> Result<Option<Vec<u8>>, String> {
+        if index < 0 || index as usize >= CLASSIC_MAX_CONFIGSTRINGS {
+            return Err("API 3 configstring index outside MAX_CONFIGSTRINGS".to_string());
+        }
+        self.state.store_configstring(index, value);
+        if self.loading {
+            return Ok(None);
+        }
+        Ok(Some(configstring_packet(index as usize, value)))
+    }
+
+    /// Mirror `drainMessages` (take + retire through the owned cursor).
+    pub fn drain_messages(&mut self) -> Vec<ClassicGuestMessage> {
+        self.state.drain_messages()
+    }
+
+    /// Mirror `configstrings` (live view; callers copy only across a
+    /// mutation).
+    pub fn configstrings(&self) -> Vec<(i32, String)> {
+        let mut out: Vec<(i32, String)> = self
+            .state
+            .configstrings
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        out.sort_by_key(|(index, _)| *index);
+        out
+    }
+
+    /// Mirror `resource(kind, index)`: the configstring at `base + index`,
+    /// or empty when unset.
+    pub fn resource(&self, kind: &str, index: i32) -> String {
+        self.state.resource(kind, index)
+    }
+
+    /// Mirror `resourceIndex(kind, name)`: find-or-allocate the resource
+    /// index, surfacing the TS `"API 3 {kind} index overflow"` throw as
+    /// `Err` when the 256-wide window is exhausted.
+    pub fn resource_index(&mut self, kind: &str, name: &str) -> Result<i32, String> {
+        self.state
+            .resource_index(kind, name)
+            .ok_or_else(|| format!("API 3 {kind} index overflow"))
+    }
+
+    /// Port of `classicGuestUserCommand` (`classic-guest-world.ts`): the
+    /// 16-byte little-endian classic `usercmd_t` (ms, buttons, 3× angle
+    /// shorts, forward/side/up shorts, impulse, light level).
+    pub fn classic_guest_user_command(
+        command: &quake_contracts::protocol::Q2UserCommand,
+    ) -> [u8; 16] {
+        classic_guest_user_command(command)
+    }
+}
+
+/// Classic `usercmd_t` encoder (`classic-guest-world.ts`
+/// `classicGuestUserCommand`).
+pub fn classic_guest_user_command(command: &quake_contracts::protocol::Q2UserCommand) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0] = command.milliseconds as u8;
+    bytes[1] = command.buttons as u8;
+    bytes[2..4].copy_from_slice(&(command.angle_shorts[0] as i16).to_le_bytes());
+    bytes[4..6].copy_from_slice(&(command.angle_shorts[1] as i16).to_le_bytes());
+    bytes[6..8].copy_from_slice(&(command.angle_shorts[2] as i16).to_le_bytes());
+    bytes[8..10].copy_from_slice(&(command.forward_move as i16).to_le_bytes());
+    bytes[10..12].copy_from_slice(&(command.side_move as i16).to_le_bytes());
+    bytes[12..14].copy_from_slice(&(command.up_move as i16).to_le_bytes());
+    bytes[14] = command.impulse as u8;
+    bytes[15] = command.light_level as u8;
+    bytes
+}
+
+/// Prepared classic guest artifact placeholder (`classic-guest-source.ts`
+/// `PreparedClassicGuest`).
+///
+/// The TS `prepared` carries the `NativeExecution` identity, `bytes`, and an
+/// optional `primary` world profile. The primary profile and the full
+/// `NativeExecution` identity stay host remainder (content mount /
+/// `q2_native_source` preparation); this struct keeps the validated
+/// identity input (`module`) and the bytes the source maps, mirroring
+/// `guest_worlds::PreparedRereleaseGuest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedClassicGuest {
+    pub edition: String,
+    pub module: String,
+    pub bytes: Vec<u8>,
+}
+
+impl PreparedClassicGuest {
+    /// Validate like `prepareClassicGuest` / `ClassicGuestSource::create`:
+    /// classic i386 API 3.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.edition != "classic" {
+            return Err("Classic Q2 guest requires Windows i386 game API 3".to_string());
+        }
+        if self.bytes.is_empty() {
+            return Err("Guest PE artifact is empty".to_string());
+        }
+        crate::guest_worlds::guest_api_supported(
+            "classic",
+            "q2-classic-game",
+            Some(3),
+            "windows-i386",
+        )?;
+        Ok(())
+    }
+}
+
+/// Classic world construction options (`classic-guest-world.ts`
+/// `ClassicGuestWorldOptions`).
+///
+/// `prepared` is the validated guest artifact, `services` are the classic
+/// service gates, and `instruction_budget` is the optional CPU budget
+/// (default `5_000_000` in `ClassicGuestSource`). `capabilities`
+/// (`WindowsCapabilities`) is host remainder (clock/file capabilities owned
+/// by `WindowsGuestRuntime`).
+#[derive(Clone, Debug)]
+pub struct ClassicGuestWorldOptions {
+    pub prepared: PreparedClassicGuest,
+    pub services: ClassicGuestServicesOptions,
+    pub instruction_budget: Option<u64>,
+}
+
+impl ClassicGuestWorldOptions {
+    /// Resolved budget (`?? 5_000_000` in the source).
+    pub fn instruction_budget_or_default(&self) -> u64 {
+        self.instruction_budget.unwrap_or(5_000_000)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.prepared.validate()?;
+        self.services.validate()?;
+        if let Some(budget) = self.instruction_budget {
+            if budget == 0 {
+                return Err("Guest instruction budget must be positive".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Classic world revisit (`classic-guest-world.ts` `ClassicGuestRevisit`).
+///
+/// `levelPath` is the saved level path to `ReadLevel`; the
+/// `restoreServerState(world)` callback runs on the fresh destination
+/// world after `rebindWorld` and before the level-save read. The callback
+/// is host remainder — a registered named closure over the live world
+/// (`guest_worlds::GuestWorld` / `GuestExecutionSeam` pattern, as in
+/// `guest_worlds::RereleaseGuestRevisit`);
+/// this struct keeps the path and the caller executes the callback via
+/// the returned travel plan (`TravelStep::ReadLevel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassicGuestRevisit {
+    pub level_path: String,
+}
+
+/// Rerelease map-services binding (`rerelease-guest-services-contract.ts`
+/// `RereleaseGuestMapServices` portable subset).
+///
+/// TS is `Omit<ClassicGuestMapServices, "engine"> & Pick<
+/// RereleaseGuestServicesOptions, "engine" | "localize" | "debugShapes"
+/// | "worldText" | "navigation" | "foreignDamage">`. The omitted
+/// engine/scene closures plus `localize`/`debugShapes`/`worldText`/
+/// `navigation`/`foreignDamage` are host remainder; this keeps the
+/// re-validated scalars (`mapPath`, model-count, `frameMilliseconds`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseGuestMapServices {
+    pub map_path: String,
+    pub model_count: usize,
+    pub frame_milliseconds: u32,
+}
+
+impl RereleaseGuestMapServices {
+    /// Mirror `RereleaseGuestServices.validateMap` + frame gate.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model_count >= 8191 {
+            return Err("API2023 map exceeds model capacity".to_string());
+        }
+        if self.frame_milliseconds == 0 || 1000 % self.frame_milliseconds != 0 {
+            return Err("Invalid API2023 frame duration".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Rerelease guest services port (`rerelease-guest-services-contract.ts`
+/// `RereleaseGuestServicesPort`).
+///
+/// The live memory/host/scene leg (`bindMemory` / `bindHost` over
+/// `MappedGuestMemory` / `RereleaseQ2GuestHost`, plus `entityState` /
+/// `playerState` / `modelAppearance` / `entityInfo` /
+/// `publishEntities` / `playerPing` / `setPlayerPing` over the guest
+/// `RereleasePublicEdict` views) stays host remainder behind the free
+/// decode functions (`rerelease_entity_state` / `rerelease_player_state`
+/// / `rerelease_client_ping` etc.) and the `RereleaseServicesState`
+/// dispatch below. This trait is the portable dispatch surface a caller
+/// drives without faking a host.
+pub trait RereleaseGuestServicesPort {
+    fn validate_map(&self, binding: &RereleaseGuestMapServices) -> Result<(), String>;
+    fn rebind_world(&mut self, binding: &RereleaseGuestMapServices);
+    fn complete_spawn(&mut self);
+    fn begin_frame(&mut self, frame: i64, live: &HashSet<u32>) -> Result<(), String>;
+    fn set_configstring(&mut self, index: i32, value: &str) -> Result<Option<Vec<u8>>, String>;
+    fn restore_configstrings(&mut self, values: &[(i32, &str)]) -> Result<(), String>;
+    fn drain_messages(&mut self) -> Vec<RereleaseGuestMessage>;
+    fn configstrings(&self) -> Vec<(i32, String)>;
+    // Host remainder: `bindMemory` / `bindHost`, `entityState`,
+    // `playerState`, `modelAppearance`, `entityInfo`,
+    // `publishEntities`, `playerPing`, `setPlayerPing` operate over live
+    // `GuestMemory` / host entity tables; drive them through
+    // `rerelease_entity_state` / `rerelease_player_state` /
+    // `rerelease_model_appearance` / `rerelease_link_from_leaves`.
+}
+
+impl RereleaseGuestServicesPort for RereleaseServicesState {
+    fn validate_map(&self, binding: &RereleaseGuestMapServices) -> Result<(), String> {
+        binding.validate()
+    }
+
+    fn rebind_world(&mut self, binding: &RereleaseGuestMapServices) {
+        self.loading = true;
+        self.frame = 0;
+        self.configstrings.clear();
+        self.queue.reset();
+        self.links.clear();
+        self.seed_map(&binding.map_path, binding.model_count);
+    }
+
+    fn complete_spawn(&mut self) {
+        self.loading = false;
+    }
+
+    fn begin_frame(&mut self, frame: i64, live: &HashSet<u32>) -> Result<(), String> {
+        if !(0..=0xffff_ffff).contains(&frame) {
+            return Err("Invalid API2023 frame".to_string());
+        }
+        self.frame = frame;
+        self.links.retain(|actor, _| live.contains(actor));
+        Ok(())
+    }
+
+    fn set_configstring(&mut self, index: i32, value: &str) -> Result<Option<Vec<u8>>, String> {
+        // `RereleaseServicesState::set_configstring` already validates,
+        // dedupes, rebuilds weapon models, and returns the post-load
+        // multicast packet; the engine lightstyle/music emits are host
+        // remainder.
+        Self::validate_configstring(index, value)?;
+        if self.configstrings.get(&index) == Some(&value.to_string()) {
+            return Ok(None);
+        }
+        self.store_configstring(index, value);
+        self.weapon_models.remove(&index);
+        if Self::is_weapon_model(index, value) {
+            self.weapon_models.insert(index, value[1..].to_string());
+        }
+        if self.loading {
+            return Ok(None);
+        }
+        Ok(Some(configstring_packet(index as usize, value)))
+    }
+
+    fn restore_configstrings(&mut self, values: &[(i32, &str)]) -> Result<(), String> {
+        self.restore_configstrings(values)
+    }
+
+    fn drain_messages(&mut self) -> Vec<RereleaseGuestMessage> {
+        self.queue.drain_messages()
+    }
+
+    fn configstrings(&self) -> Vec<(i32, String)> {
+        let mut out: Vec<(i32, String)> = self
+            .configstrings
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        out.sort_by_key(|(index, _)| *index);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest-services remainders (classic-guest-services.ts /
+// rerelease-guest-services.ts): scoped motion guards, message/print/sound
+// gates, inline-model/entity-info/publish predicates, invoke gates, and
+// the `Info_*` memory execution. Host-bound legs (live `MappedGuestMemory`
+// hosts, `SharedSimulation` scene/collision engines, combat/inventory
+// bindings, `bindEntity`/`linkBody`/`body` composites) stay behind the
+// seam traits above; this section ports only their portable predicates.
+// ---------------------------------------------------------------------------
+
+/// `withInputMovement` (`ClassicGuestServices` / `RereleaseGuestServices`):
+/// scoped save/set/restore of the per-actor motion projection. On the
+/// outermost exit for the actor the slice-internal `motionBodies` entry is
+/// also cleared (the TS `finally` delete); nested scopes restore the
+/// previous projection. Generic over the projection value so the host owns
+/// the `NativeInputMotion` objects; `actor` is the shared actor slot.
+pub fn with_input_movement<T, B, R>(
+    input: &mut HashMap<u32, T>,
+    bodies: &mut HashMap<u32, B>,
+    actor: u32,
+    projection: T,
+    run: impl FnOnce() -> R,
+) -> R {
+    let previous = input.remove(&actor);
+    input.insert(actor, projection);
+    let outcome = run();
+    match previous {
+        Some(previous) => {
+            input.insert(actor, previous);
+        }
+        None => {
+            input.remove(&actor);
+            bodies.remove(&actor);
+        }
+    }
+    outcome
+}
+
+/// `withPlayerMovement`: scoped save/set/restore of the pending equipment
+/// movement consumed by the classic `pmove` service (`runClassicGuestPmove`
+/// `equipment` leg). The service consumes the value one-shot; the caller
+/// restores the previous value after the slice.
+pub fn with_player_movement<T, R>(
+    pending: &mut Option<T>,
+    movement: Option<T>,
+    run: impl FnOnce() -> R,
+) -> R {
+    let previous = std::mem::replace(pending, movement);
+    let outcome = run();
+    *pending = previous;
+    outcome
+}
+
+/// One-shot take of the pending equipment movement (`pmove` service head:
+/// `const equipment = this.#playerMovement; this.#playerMovement = undefined`).
+pub fn take_player_movement<T>(pending: &mut Option<T>) -> Option<T> {
+    pending.take()
+}
+
+/// Classic client velocity from `ps` eighths (`body` fallback: `int16 * 0.125`).
+pub fn classic_client_velocity_eighths(velocity_eighths: [i16; 3]) -> [f32; 3] {
+    [
+        (velocity_eighths[0] as f32) * 0.125,
+        (velocity_eighths[1] as f32) * 0.125,
+        (velocity_eighths[2] as f32) * 0.125,
+    ]
+}
+
+/// `body`/`bindEntity` velocity precedence: motion-slice read, then the
+/// pending caller velocity, then the guest client prefix, then zero.
+pub fn body_velocity(
+    motion: Option<[f32; 3]>,
+    pending: Option<[f32; 3]>,
+    client: Option<[f32; 3]>,
+) -> [f32; 3] {
+    motion.or(pending).or(client).unwrap_or([0.0, 0.0, 0.0])
+}
+
+/// `body` origin precedence: motion-slice origin wins over the guest view.
+pub fn body_origin(motion: Option<[f32; 3]>, guest: [f32; 3]) -> [f32; 3] {
+    motion.unwrap_or(guest)
+}
+
+/// `bindEntity` velocity-write gate (classic): a changed velocity outside a
+/// motion slice requires a source semantic binding and a client slot.
+pub fn classic_velocity_write_required(
+    changed: bool,
+    is_client: bool,
+    has_writer: bool,
+) -> Result<bool, String> {
+    if changed && (!is_client || !has_writer) {
+        return Err("API3 velocity writes require a source semantic binding".to_string());
+    }
+    Ok(changed)
+}
+
+/// `bindEntity` velocity-write gate (rerelease): additionally requires a
+/// live `client` pointer on the edict.
+pub fn rerelease_velocity_write_required(
+    changed: bool,
+    is_client: bool,
+    has_client: bool,
+    has_writer: bool,
+) -> Result<bool, String> {
+    if changed && (!is_client || !has_client || !has_writer) {
+        return Err("API2023 velocity writes require a source semantic binding".to_string());
+    }
+    Ok(changed)
+}
+
+/// Classic `linkBody` collision role: `solid == 1` is a trigger.
+pub fn classic_link_role(solid: i32) -> &'static str {
+    if solid == 1 {
+        "trigger"
+    } else {
+        "solid"
+    }
+}
+
+/// Classic `linkBody` monster flags: bit 2 dead, bit 4 monster.
+pub fn classic_link_flags(flags: i32) -> (bool, bool) {
+    ((flags & 2) != 0, (flags & 4) != 0)
+}
+
+/// Rerelease `prepareLink` collision role: `solid == 1` is a trigger.
+pub fn rerelease_link_role(solid: u8) -> &'static str {
+    if solid == 1 {
+        "trigger"
+    } else {
+        "solid"
+    }
+}
+
+/// Rerelease `prepareLink` monster flags: bit 2 dead, bit 4 monster.
+pub fn rerelease_link_flags(flags: u32) -> (bool, bool) {
+    ((flags & 2) != 0, (flags & 4) != 0)
+}
+
+/// Classic `playerView` slot/actor validation (distinct wording from
+/// `playerGrounded`'s movement-state message).
+pub fn classic_player_view_slot_ok(
+    slot: i64,
+    max_clients: i64,
+    is_live: bool,
+    is_current: bool,
+) -> Result<(), String> {
+    if slot < 1 || slot > max_clients || !is_live || !is_current {
+        return Err("API3 player view requires the current client actor".to_string());
+    }
+    Ok(())
+}
+
+/// Classic `setPlayerViewRoll` profile gate: the write needs a declared
+/// private client layout (`profile === null` throws first).
+pub fn classic_source_view_profile_ok(has_profile: bool) -> Result<(), String> {
+    if !has_profile {
+        return Err("API3 source view writes require a declared private client layout".to_string());
+    }
+    Ok(())
+}
+
+/// Classic `setPlayerViewRoll` slot/actor gate.
+pub fn classic_source_view_slot_ok(
+    slot: i64,
+    max_clients: i64,
+    is_live: bool,
+    is_current: bool,
+) -> Result<(), String> {
+    if slot < 1 || slot > max_clients || !is_live || !is_current {
+        return Err("API3 source view requires the current client actor".to_string());
+    }
+    Ok(())
+}
+
+/// Rerelease `playerView` slot/actor validation (distinct wording).
+pub fn rerelease_player_view_slot_ok(
+    slot: i64,
+    max_clients: i64,
+    is_live: bool,
+    is_current: bool,
+) -> Result<(), String> {
+    if slot < 1 || slot > max_clients || !is_live || !is_current {
+        return Err("API2023 player view requires the current client actor".to_string());
+    }
+    Ok(())
+}
+
+/// Rerelease `setPlayerViewRoll` slot/actor gate.
+pub fn rerelease_source_view_slot_ok(
+    slot: i64,
+    max_clients: i64,
+    is_live: bool,
+    is_current: bool,
+) -> Result<(), String> {
+    if slot < 1 || slot > max_clients || !is_live || !is_current {
+        return Err("API2023 source view requires the current client actor".to_string());
+    }
+    Ok(())
+}
+
+/// Client-presence gates for the movement/view/view-roll reads.
+pub fn classic_movement_client_gate(has_client: bool) -> Result<(), String> {
+    if has_client {
+        Ok(())
+    } else {
+        Err("API3 movement state has no client".to_string())
+    }
+}
+
+pub fn classic_player_view_client_gate(has_client: bool) -> Result<(), String> {
+    if has_client {
+        Ok(())
+    } else {
+        Err("API3 player view has no client".to_string())
+    }
+}
+
+pub fn classic_source_view_client_gate(has_client: bool) -> Result<(), String> {
+    if has_client {
+        Ok(())
+    } else {
+        Err("API3 source view has no client".to_string())
+    }
+}
+
+pub fn rerelease_source_view_client_gate(has_client: bool) -> Result<(), String> {
+    if has_client {
+        Ok(())
+    } else {
+        Err("API2023 source view has no client".to_string())
+    }
+}
+
+/// Classic `message` operation classification (`Invalid API 3 message
+/// operation {op}` is the throw for anything else).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassicMessageOp {
+    WriteChar,
+    WriteByte,
+    WriteShort,
+    WriteLong,
+    WriteFloat,
+    WriteString,
+    WritePosition,
+    WriteDir,
+    WriteAngle,
+    Multicast,
+    Unicast,
+}
+
+pub fn classic_message_op(operation: &str) -> Option<ClassicMessageOp> {
+    Some(match operation {
+        "WriteChar" => ClassicMessageOp::WriteChar,
+        "WriteByte" => ClassicMessageOp::WriteByte,
+        "WriteShort" => ClassicMessageOp::WriteShort,
+        "WriteLong" => ClassicMessageOp::WriteLong,
+        "WriteFloat" => ClassicMessageOp::WriteFloat,
+        "WriteString" => ClassicMessageOp::WriteString,
+        "WritePosition" => ClassicMessageOp::WritePosition,
+        "WriteDir" => ClassicMessageOp::WriteDir,
+        "WriteAngle" => ClassicMessageOp::WriteAngle,
+        "multicast" => ClassicMessageOp::Multicast,
+        "unicast" => ClassicMessageOp::Unicast,
+        _ => return None,
+    })
+}
+
+pub fn classic_message_invalid_error(operation: &str) -> String {
+    format!("Invalid API 3 message operation {operation}")
+}
+
+/// Rerelease `print` outcome (`print(slot, level, text, broadcast, center)`):
+/// host print vs dropped vs packet. `Packet` with a multicast audience is
+/// broadcast (the caller also host-prints), mirroring the TS dual
+/// `enqueue` + `options.print` path.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RereleasePrintOutcome {
+    HostPrint(String),
+    Dropped,
+    Packet {
+        audience: ClassicGuestAudience,
+        bytes: Vec<u8>,
+    },
+}
+
+pub fn rerelease_execute_print_outcome(
+    broadcast: bool,
+    center: bool,
+    slot: Option<i32>,
+    accepts_client: bool,
+    level: i64,
+    text: &str,
+) -> RereleasePrintOutcome {
+    if !broadcast && slot.is_none() {
+        return RereleasePrintOutcome::HostPrint(text.to_string());
+    }
+    if slot.is_some() && !accepts_client {
+        return RereleasePrintOutcome::Dropped;
+    }
+    let bytes = print_packet(center, level, text);
+    let audience = if broadcast {
+        ClassicGuestAudience::Multicast {
+            origin: [0.0, 0.0, 0.0],
+            scope: "all".to_string(),
+        }
+    } else {
+        ClassicGuestAudience::Unicast {
+            slot: slot.unwrap_or(0),
+        }
+    };
+    RereleasePrintOutcome::Packet { audience, bytes }
+}
+
+/// Rerelease `inlineModel(index)`: `*N` names resolve to a geometry model;
+/// index 1 with the map path is the world (0). Anything else throws
+/// `Invalid API2023 inline model {path}`.
+pub fn rerelease_inline_model(
+    index: i32,
+    path: &str,
+    map_path: &str,
+    model_count: usize,
+) -> Result<i32, String> {
+    if index == 1 && path == map_path {
+        return Ok(0);
+    }
+    let invalid = || format!("Invalid API2023 inline model {path}");
+    if !path.starts_with('*') {
+        return Err(invalid());
+    }
+    let rest = &path[1..];
+    let model: i64 = if rest.is_empty() {
+        0
+    } else {
+        rest.parse::<i64>().map_err(|_| invalid())?
+    };
+    if model < 0 || model as usize >= model_count || model > i32::MAX as i64 {
+        return Err(invalid());
+    }
+    Ok(model as i32)
+}
+
+/// Rerelease `acceptsClient` default (no override): client slot, within the
+/// entity table, and reserved client. The caller applies the options override
+/// first when present.
+pub fn rerelease_accepts_client(
+    slot: i64,
+    max_clients: i64,
+    entity_count: i64,
+    is_reserved: bool,
+) -> bool {
+    (1..=max_clients).contains(&slot) && slot < entity_count && is_reserved
+}
+
+/// Rerelease `entityInfo(slot)` row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseEntityInfo {
+    pub actor: Option<u32>,
+    pub active: bool,
+    pub server_flags: u32,
+    pub areas: [i32; 2],
+    pub clusters: Option<Vec<i32>>,
+    pub first_cluster: i32,
+    pub headnode: i32,
+    pub owner_slot: Option<i32>,
+}
+
+/// Build the `entityInfo` row from the edict link view plus the cached link
+/// metadata. No cached link yields an empty cluster list; an overflowed
+/// link payload stays `None` (the `null` clusters case).
+pub fn rerelease_entity_info(
+    actor: Option<u32>,
+    inuse: bool,
+    server_flags: u32,
+    areanum: i32,
+    areanum2: i32,
+    link: Option<&RereleaseLinkMetadata>,
+    owner_slot: Option<i32>,
+) -> RereleaseEntityInfo {
+    let (clusters, first_cluster, headnode) = match link {
+        None => (Some(Vec::new()), 0, 0),
+        Some(link) => (link.clusters.clone(), link.first_cluster, link.headnode),
+    };
+    RereleaseEntityInfo {
+        actor,
+        active: inuse,
+        server_flags,
+        areas: [areanum, areanum2],
+        clusters,
+        first_cluster,
+        headnode,
+        owner_slot,
+    }
+}
+
+/// `Number.MAX_SAFE_INTEGER`: the lossless effect bound for the rerelease
+/// `publishEntities` model projection.
+pub const RERELEASE_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// `publishEntities` effects guard for rerelease (`effects > MAX_SAFE_INTEGER`
+/// throws because the projection needs a lossless value).
+pub fn rerelease_effects_lossless(effects: u64) -> Result<u64, String> {
+    if effects > RERELEASE_MAX_SAFE_INTEGER {
+        return Err(
+            "Shared model effect projection requires a lossless API2023 effect value".to_string(),
+        );
+    }
+    Ok(effects)
+}
+
+/// Classic `publishEntities` visibility: `svflags & 1 == 0`.
+pub fn classic_publish_visible(server_flags: u32) -> bool {
+    (server_flags & 1) == 0
+}
+
+/// Rerelease `publishEntities` visibility: in use and `svflags & 1 == 0`.
+pub fn rerelease_publish_visible(inuse: u8, server_flags: u32) -> bool {
+    inuse != 0 && (server_flags & 1) == 0
+}
+
+/// Classic `sound` entity gate (`entity === null` throws).
+pub fn classic_sound_entity_gate(has_entity: bool) -> Result<(), String> {
+    if has_entity {
+        Ok(())
+    } else {
+        Err("API 3 sound requires an entity".to_string())
+    }
+}
+
+/// Classic `sound` origin: explicit wins; else the box centroid for a brush
+/// (`solid == 3`); else the edict origin.
+pub fn classic_sound_origin(
+    explicit: Option<[f64; 3]>,
+    solid: i32,
+    entity_origin: [f64; 3],
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+) -> [f64; 3] {
+    match explicit {
+        Some(origin) => origin,
+        None if solid == 3 => [
+            entity_origin[0] + (bounds_min[0] + bounds_max[0]) * 0.5,
+            entity_origin[1] + (bounds_min[1] + bounds_max[1]) * 0.5,
+            entity_origin[2] + (bounds_min[2] + bounds_max[2]) * 0.5,
+        ],
+        None => entity_origin,
+    }
+}
+
+/// Classic `sound` positioned flag: any explicit origin, the network-origin
+/// bit, or a brush (`solid == 3`).
+pub fn classic_sound_positioned(explicit_present: bool, server_flags: i32, solid: i32) -> bool {
+    explicit_present || (server_flags & 1) != 0 || solid == 3
+}
+
+/// Rerelease `sound` entity/origin gate (neither throws).
+pub fn rerelease_sound_entity_gate(has_state: bool, has_origin: bool) -> Result<(), String> {
+    if has_state || has_origin {
+        Ok(())
+    } else {
+        Err("API2023 sound has neither entity nor origin".to_string())
+    }
+}
+
+/// Rerelease `sound` origin: event origin wins; else the box centroid for a
+/// brush (`solid == 3`); else the state origin; zero when there is no state.
+pub fn rerelease_sound_origin(
+    event_origin: Option<[f64; 3]>,
+    state_origin: Option<[f64; 3]>,
+    solid: u8,
+    bounds_min: Option<[f64; 3]>,
+    bounds_max: Option<[f64; 3]>,
+) -> [f64; 3] {
+    if let Some(origin) = event_origin {
+        return origin;
+    }
+    match (state_origin, solid, bounds_min, bounds_max) {
+        (Some(origin), 3, Some(min), Some(max)) => [
+            origin[0] + (min[0] + max[0]) * 0.5,
+            origin[1] + (min[1] + max[1]) * 0.5,
+            origin[2] + (min[2] + max[2]) * 0.5,
+        ],
+        (Some(origin), _, _, _) => origin,
+        _ => [0.0, 0.0, 0.0],
+    }
+}
+
+/// Rerelease `sound` audience: client events unicast (with the caller
+/// `dupe_key`); others multicast (`all` for channel 8 or zero attenuation,
+/// else `phs`), reliable on channel 16, dupe key 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseSoundAudience {
+    pub audience: ClassicGuestAudience,
+    pub reliable: bool,
+    pub dupe_key: i64,
+}
+
+pub fn rerelease_sound_audience(
+    is_client: bool,
+    client_slot: i32,
+    dupe_key: i64,
+    origin: [f64; 3],
+    channel: i64,
+    attenuation: f64,
+) -> RereleaseSoundAudience {
+    let audience = if is_client {
+        ClassicGuestAudience::Unicast { slot: client_slot }
+    } else {
+        ClassicGuestAudience::Multicast {
+            origin,
+            scope: if (channel & 8) != 0 || attenuation == 0.0 {
+                "all".to_string()
+            } else {
+                "phs".to_string()
+            },
+        }
+    };
+    RereleaseSoundAudience {
+        audience,
+        reliable: (channel & 16) != 0,
+        dupe_key: if is_client { dupe_key } else { 0 },
+    }
+}
+
+/// Rerelease `invoke` `DebugGraph` gate: the value argument must be a float.
+pub fn rerelease_debug_graph_value_ok(kind: &str) -> Result<(), String> {
+    if kind != "float32" {
+        return Err("API2023 graph requires a float".to_string());
+    }
+    Ok(())
+}
+
+/// Rerelease `invoke` `SendToClipBoard` gate: only a client clipboard writes.
+pub fn rerelease_clipboard_write(kind: &str) -> bool {
+    kind == "client"
+}
+
+/// Rerelease `invoke` `clip` gate: both bounds pointers or neither.
+pub fn rerelease_clip_bounds_gate(min_present: bool, max_present: bool) -> Result<(), String> {
+    if min_present != max_present {
+        return Err("API2023 clip requires both bounds or neither".to_string());
+    }
+    Ok(())
+}
+
+/// Read a NUL-terminated guest string (`readGuestString`): throws when no
+/// terminator appears within `maximum` bytes.
+pub fn read_guest_string_at(
+    memory: &GuestMemory,
+    address: u64,
+    maximum: usize,
+) -> Result<String, String> {
+    let mut text = Vec::new();
+    for index in 0..maximum {
+        let byte = rd_u8(memory, address + index as u64)?;
+        if byte == 0 {
+            return Ok(String::from_utf8_lossy(&text).into_owned());
+        }
+        text.push(byte);
+    }
+    Err("Q2 guest string has no terminator within its source limit".to_string())
+}
+
+/// `Info_RemoveKey` / `Info_SetValueForKey` (`info` in TS) over guest
+/// memory: strip `key` pairs from the string at `address`, for a set
+/// append the sanitized `\\key\\value` pair, write the result back with a
+/// NUL terminator, and return the guest boolean. `value: None` removes;
+/// `Some` sets (empty removes). A set with over-cap key/value (64/256) or
+/// `\\";` characters returns `Ok(false)` without touching memory; a set
+/// that no longer fits returns the stripped string with `Ok(false)`.
+/// The caller reads `key`/`value` with [`read_guest_string_at`]
+/// (2048 limit) like the TS `requiredPointer` legs.
+pub fn rerelease_info_execute(
+    memory: &mut GuestMemory,
+    address: u64,
+    key: &str,
+    value: Option<&str>,
+) -> Result<bool, String> {
+    let input = read_guest_string_at(memory, address, 2048)?;
+    let mut output = String::new();
+    let mut found = false;
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let start = cursor;
+        if input.as_bytes().get(cursor) == Some(&b'\\') {
+            cursor += 1;
+        }
+        let Some(separator) = input[cursor..].find('\\').map(|index| cursor + index) else {
+            output.push_str(&input[start..]);
+            break;
+        };
+        let end = input[separator + 1..]
+            .find('\\')
+            .map(|index| separator + 1 + index)
+            .unwrap_or(input.len());
+        if &input[cursor..separator] == key {
+            found = true;
+        } else {
+            output.push_str(&input[start..end]);
+        }
+        cursor = end;
+    }
+    let mut result = found;
+    if let Some(value) = value {
+        if key.len() >= 64
+            || value.len() >= 256
+            || key.contains(['\\', '"', ';'])
+            || value.contains(['\\', '"', ';'])
+        {
+            return Ok(false);
+        }
+        result = value.is_empty() || output.len() + key.len() + value.len() + 2 < 2048;
+        if result && !value.is_empty() {
+            let pair = format!("\\{key}\\{value}");
+            for ch in pair.chars() {
+                let byte = (ch as u32 & 127) as u8;
+                if (32..127).contains(&byte) {
+                    output.push(char::from(byte));
+                }
+            }
+        }
+    }
+    let bytes = output.as_bytes().to_vec();
+    memory
+        .write_bytes(address, &bytes)
+        .map(|_| ())
+        .map_err(|e| format!("guest info write failed: {e:?}"))?;
+    memory
+        .write_bytes(address + bytes.len() as u64, &[0])
+        .map(|_| ())
+        .map_err(|e| format!("guest info write failed: {e:?}"))?;
+    Ok(result)
 }

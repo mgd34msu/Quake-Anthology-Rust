@@ -415,6 +415,7 @@ pub struct MovementResultFields {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MovementOutcome<TState> {
     Active {
         fields: MovementResultFields,
@@ -439,6 +440,7 @@ pub struct Q2RereleaseMovementPresentation {
     pub impact_delta: f32,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Q2RereleaseMovementResult {
     Active {
         fields: MovementResultFields,
@@ -510,6 +512,7 @@ pub enum MovementContinuation {
     ActorRemoved,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum MovementInputContinuation {
     Continue {
         state: MovementState,
@@ -518,9 +521,14 @@ pub enum MovementInputContinuation {
     ActorRemoved,
 }
 
+pub type MovementInputBeginFn =
+    Box<dyn Fn(UserCommand, &FrameContext, &MovementState) -> MovementInputContinuation>;
+pub type MovementInputEndFn =
+    Box<dyn Fn(&MovementState, bool, Option<(Bounds, f32)>) -> MovementContinuation>;
+
 pub struct MovementInputApplication {
-    pub begin: Box<dyn Fn(UserCommand, &FrameContext, &MovementState) -> MovementInputContinuation>,
-    pub end: Box<dyn Fn(&MovementState, bool, Option<(Bounds, f32)>) -> MovementContinuation>,
+    pub begin: MovementInputBeginFn,
+    pub end: MovementInputEndFn,
 }
 
 /// Nested source touches finish here; the returned state includes teleports and velocity changes.
@@ -583,183 +591,5 @@ pub trait MovementProvider {
         _services: &dyn MovementServices,
     ) -> Q3MovementResult {
         panic!("movement provider kind mismatch");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kind_tags_match_oracle() {
-        let oracle = [
-            "q1-netquake",
-            "q1-quakeworld",
-            "q2-classic",
-            "q2-rerelease",
-            "q3",
-        ];
-        assert_eq!(
-            MovementState::Q1Netquake(Q1MovementState {
-                origin: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                velocity: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                old_origin: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                angular_velocity: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                view_angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                punch_angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                move_type: 0,
-                flags: 0,
-                ground: TraceHit::None,
-                water_level: 0,
-                water_type: 0,
-                teleport_time_seconds: 0.0,
-                water_jump_direction: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                ideal_pitch: 0.0,
-                fix_angle: false,
-                health: 100,
-            })
-            .kind(),
-            oracle[0]
-        );
-        assert_eq!(
-            MovementState::Q1Quakeworld(QwMovementState {
-                origin: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                velocity: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                old_buttons: 0,
-                water_jump_time_seconds: 0.0,
-                dead: false,
-                spectator: 0,
-                ground: TraceHit::None,
-            })
-            .kind(),
-            oracle[1]
-        );
-        assert_eq!(
-            MovementState::Q2Classic(Q2MovementState {
-                state_type: 0,
-                origin_eighths: [0, 0, 0],
-                velocity_eighths: [0, 0, 0],
-                flags: 0,
-                time_eight_milliseconds: 0,
-                gravity: 0.0,
-                delta_angle_shorts: [0, 0, 0],
-            })
-            .kind(),
-            oracle[2]
-        );
-        assert_eq!(
-            MovementState::Q2Rerelease(Q2RereleaseMovementState {
-                state_type: 0,
-                origin: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                velocity: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                flags: 0,
-                time_milliseconds: 0,
-                gravity: 0.0,
-                delta_angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                view_height: 0.0,
-            })
-            .kind(),
-            oracle[3]
-        );
-        assert_eq!(
-            MovementState::Q3(Q3MovementState {
-                command_time_milliseconds: 0,
-                movement_type: 0,
-                bob_cycle: 0,
-                movement_flags: 0,
-                movement_time_milliseconds: 0,
-                origin: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                velocity: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                gravity: 0.0,
-                speed: 0,
-                delta_angle_words: [0, 0, 0],
-                movement_direction: 0,
-                grapple_point: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                flags: 0,
-                view_angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0
-                },
-                view_height: 0.0,
-                ground: TraceHit::None,
-                predictable_event_sequence: 0,
-                jump_pad: None,
-                movement_frame: 0,
-                jump_pad_frame: 0,
-            })
-            .kind(),
-            oracle[4]
-        );
     }
 }

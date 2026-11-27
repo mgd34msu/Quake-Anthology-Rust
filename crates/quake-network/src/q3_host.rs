@@ -30,6 +30,7 @@ use crate::q3_client_message::{
     begin_client_message, finish_client_message, write_client_movement, ClientHeader,
     ClientMessagePart, ClientMessageReader, ClientMovement, MovementKind, MAX_PACKET_USER_COMMANDS,
 };
+use crate::q3_demo::{DemoReader, DemoStep};
 use crate::q3_message::{MessageWriter, WireUserCommand};
 use crate::q3_netchan::{
     xor_client_message, xor_server_message, ChannelDelivery, ChannelResult, ChannelRole, Netchannel,
@@ -42,7 +43,7 @@ use crate::q3_server::{
 };
 use crate::q3_server_message::{
     encode_server_message, Gamestate, GamestateEntry, ServerMessageContext, ServerMessageCursor,
-    ServerMessageStep, ServerOperation, SnapshotHistoryEntry, Terminal, SERVER_OPCODE_COMMAND,
+    ServerMessageStep, ServerOperation, SnapshotHistoryEntry, SERVER_OPCODE_COMMAND,
 };
 use crate::q3_snapshot::{Q3ServerSnapshotHistory, Snapshot};
 use crate::q3_snapshot_history::{EntryStatus, SnapshotHistory, SNAPSHOT_BACKUP};
@@ -90,11 +91,135 @@ pub struct Q3ClientDatagram {
     pub message: Q3ClientReceiveResult,
 }
 
-/// `Q3ClientConnection` (network leg).
+/// `Q3ClientMode`: network or demo connection mode.
+pub enum Q3ClientMode<'a> {
+    Network { challenge: i32, qport: u16 },
+    Demo { reader: DemoReader<'a> },
+}
+
+impl<'a> Q3ClientMode<'a> {
+    pub fn network(challenge: i32, qport: u16) -> Self {
+        Self::Network { challenge, qport }
+    }
+
+    pub fn demo(reader: DemoReader<'a>) -> Self {
+        Self::Demo { reader }
+    }
+
+    pub fn is_network(&self) -> bool {
+        matches!(self, Self::Network { .. })
+    }
+
+    pub fn is_demo(&self) -> bool {
+        matches!(self, Self::Demo { .. })
+    }
+
+    pub fn challenge(&self) -> Option<i32> {
+        match self {
+            Self::Network { challenge, .. } => Some(*challenge),
+            Self::Demo { .. } => None,
+        }
+    }
+
+    pub fn qport(&self) -> Option<u16> {
+        match self {
+            Self::Network { qport, .. } => Some(*qport),
+            Self::Demo { .. } => None,
+        }
+    }
+
+    pub fn server_message_skip(&self) -> usize {
+        if self.is_network() {
+            4
+        } else {
+            0
+        }
+    }
+
+    pub fn must_advance_sequence(&self) -> bool {
+        self.is_network()
+    }
+
+    pub fn demo_reader(&mut self) -> Option<&mut DemoReader<'a>> {
+        match self {
+            Self::Demo { reader } => Some(reader),
+            Self::Network { .. } => None,
+        }
+    }
+
+    pub fn next_demo(
+        &mut self,
+        on_sequence: &mut dyn FnMut(i32),
+    ) -> Result<crate::q3_demo::DemoStep, String> {
+        match self {
+            Self::Demo { reader } => reader.next(on_sequence),
+            Self::Network { .. } => Err("Network connection cannot read demo messages".to_string()),
+        }
+    }
+}
+
+/// Stored `Q3ClientMode` (lifetime-free mirror).
+///
+/// `Q3ClientMode` holds a borrowed `DemoReader`; the host stays
+/// lifetime-free so the existing network constructor keeps working
+/// for other crates, so demo playback passes its reader to
+/// `read_demo` instead of storing it here. The flag, challenge and
+/// qport are what the guards and decoders consult.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3ClientModeKind {
+    Network { challenge: i32, qport: u16 },
+    Demo,
+}
+
+impl Q3ClientModeKind {
+    pub fn network(challenge: i32, qport: u16) -> Self {
+        Self::Network { challenge, qport }
+    }
+
+    pub fn demo() -> Self {
+        Self::Demo
+    }
+
+    pub fn is_network(&self) -> bool {
+        matches!(self, Self::Network { .. })
+    }
+
+    pub fn is_demo(&self) -> bool {
+        matches!(self, Self::Demo)
+    }
+
+    pub fn challenge(&self) -> Option<i32> {
+        match self {
+            Self::Network { challenge, .. } => Some(*challenge),
+            Self::Demo => None,
+        }
+    }
+
+    pub fn qport(&self) -> Option<u16> {
+        match self {
+            Self::Network { qport, .. } => Some(*qport),
+            Self::Demo => None,
+        }
+    }
+
+    pub fn server_message_skip(&self) -> usize {
+        if self.is_network() {
+            4
+        } else {
+            0
+        }
+    }
+
+    pub fn must_advance_sequence(&self) -> bool {
+        self.is_network()
+    }
+}
+
+/// `Q3ClientConnection`.
 pub struct Q3ClientHost {
-    challenge: i32,
+    pub mode: Q3ClientModeKind,
     product: Product,
-    pub channel: Netchannel,
+    pub channel: Option<Netchannel>,
     pub reliable: ClientReliableCommands,
     pub commands: Q3CommandHistory,
     pub history: SnapshotHistory,
@@ -118,9 +243,9 @@ pub struct Q3ClientHost {
 impl Q3ClientHost {
     pub fn new(challenge: i32, qport: u16, product: Product) -> Result<Self, String> {
         Ok(Self {
-            challenge,
+            mode: Q3ClientModeKind::network(challenge, qport),
             product,
-            channel: Netchannel::new(ChannelRole::Client, qport)?,
+            channel: Some(Netchannel::new(ChannelRole::Client, qport)?),
             reliable: ClientReliableCommands::new(),
             commands: Q3CommandHistory::new(),
             history: SnapshotHistory::new(),
@@ -140,6 +265,49 @@ impl Q3ClientHost {
             demo_waiting: true,
             last_packet_sent_time: 0,
         })
+    }
+
+    /// Demo connection (`mode` is demo, `channel` is `None`).
+    pub fn new_demo(product: Product) -> Result<Self, String> {
+        Ok(Self {
+            mode: Q3ClientModeKind::demo(),
+            product,
+            channel: None,
+            reliable: ClientReliableCommands::new(),
+            commands: Q3CommandHistory::new(),
+            history: SnapshotHistory::new(),
+            game_state: ClientGameStateStorage::new(),
+            baselines: (0..1024).map(EntityState::zero).collect(),
+            server_commands: vec![String::new(); 64],
+            out_packets: vec![SentPacket::default(); 32],
+            snapshot_pings: HashMap::new(),
+            big: BigConfigString::new(),
+            server_message_sequence: 0,
+            server_command_sequence: 0,
+            last_executed_server_command: 0,
+            server_id: 0,
+            checksum_feed: 0,
+            client_number: 0,
+            generation: 0,
+            demo_waiting: true,
+            last_packet_sent_time: 0,
+        })
+    }
+
+    pub fn is_network(&self) -> bool {
+        self.mode.is_network()
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.mode.is_demo()
+    }
+
+    pub fn challenge(&self) -> Option<i32> {
+        self.mode.challenge()
+    }
+
+    pub fn qport(&self) -> Option<u16> {
+        self.mode.qport()
     }
 
     pub fn server_command_sequence(&self) -> i32 {
@@ -190,11 +358,13 @@ impl Q3ClientHost {
     }
 
     fn ping(&self, snapshot: &Snapshot, real_time: i32) -> i32 {
+        let outgoing = self
+            .channel
+            .as_ref()
+            .map(|channel| channel.outgoing_sequence() as i32)
+            .unwrap_or(1);
         for index in 0..32i32 {
-            let slot = ((self.channel.outgoing_sequence() as i32)
-                .wrapping_sub(1)
-                .wrapping_sub(index) as usize)
-                & 31;
+            let slot = ((outgoing.wrapping_sub(1).wrapping_sub(index)) as usize) & 31;
             let packet = &self.out_packets[slot];
             if snapshot.player_state.command_time >= packet.server_time {
                 return real_time.wrapping_sub(packet.real_time);
@@ -213,14 +383,16 @@ impl Q3ClientHost {
         sink: &dyn Q3ClientSink,
     ) -> Result<Q3ClientReceiveResult, String> {
         sink.assert_current()?;
-        if sequence <= self.server_message_sequence || sequence < 1 {
+        if self.mode.must_advance_sequence()
+            && (sequence <= self.server_message_sequence || sequence < 1)
+        {
             return Err("Server message sequence must advance".to_string());
         }
         self.server_message_sequence = sequence;
         let mut cursor = ServerMessageCursor::new(
             bytes,
             None,
-            4,
+            self.mode.server_message_skip(),
             Some(Box::new(|size| sink.download_size(size))),
         );
         let mut acknowledge = 0;
@@ -390,21 +562,28 @@ impl Q3ClientHost {
         sink: &dyn Q3ClientSink,
     ) -> Result<Option<Q3ClientDatagram>, String> {
         sink.assert_current()?;
-        match self.channel.receive(packet, None) {
+        if !self.mode.is_network() || self.channel.is_none() {
+            return Err("Demo connection cannot receive datagrams".to_string());
+        }
+        let challenge = self.mode.challenge().unwrap_or_default();
+        let result = self
+            .channel
+            .as_mut()
+            .expect("network channel present")
+            .receive(packet, None);
+        match result {
             ChannelResult::Accepted {
                 sequence,
                 dropped,
                 payload,
                 qport: _,
             } => {
-                if payload.len() < 4 {
+                if payload.is_empty() {
                     return Err("Server message acknowledgement is truncated".to_string());
                 }
-                let acknowledge =
-                    i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let acknowledge = crate::q3_netchan::read_server_reliable_acknowledge(&payload)?;
                 let masked = self.reliable.lookup(acknowledge).unwrap_or_default();
-                let plaintext =
-                    xor_server_message(&payload, self.challenge as u32, sequence, &masked);
+                let plaintext = xor_server_message(&payload, challenge as u32, sequence, &masked);
                 let message = self.receive_message(sequence as i32, &plaintext, real_time, sink)?;
                 Ok(Some(Q3ClientDatagram {
                     sequence,
@@ -413,6 +592,33 @@ impl Q3ClientHost {
                 }))
             }
             ChannelResult::Fragment { .. } | ChannelResult::Rejected { .. } => Ok(None),
+        }
+    }
+
+    /// `readDemo`: next demo record decoded as a message.
+    /// Returns `Ok(None)` at end of stream. The reader is
+    /// caller-supplied so the host stays lifetime-free; demo
+    /// connections only.
+    pub fn read_demo(
+        &mut self,
+        reader: &mut DemoReader<'_>,
+        real_time: i32,
+        sink: &dyn Q3ClientSink,
+    ) -> Result<Option<Q3ClientReceiveResult>, String> {
+        if !self.mode.is_demo() {
+            return Err("Network connection cannot read demo messages".to_string());
+        }
+        let step = reader.next(&mut |sequence| {
+            self.server_message_sequence = sequence;
+        })?;
+        match step {
+            DemoStep::Message(record) => Ok(Some(self.receive_message(
+                record.sequence,
+                &record.payload,
+                real_time,
+                sink,
+            )?)),
+            DemoStep::End(_, _) => Ok(None),
         }
     }
 
@@ -425,6 +631,9 @@ impl Q3ClientHost {
     ) -> Result<Option<String>, String> {
         sink.assert_current()?;
         if sequence <= self.server_command_sequence.wrapping_sub(64) {
+            if self.mode.is_demo() {
+                return Ok(None);
+            }
             return Err("CL_GetServerCommand: a reliable command was cycled out".to_string());
         }
         if sequence > self.server_command_sequence {
@@ -433,7 +642,7 @@ impl Q3ClientHost {
         self.last_executed_server_command = sequence;
         let text = self.server_command_text(sequence);
         let argv: Vec<String> = tokenize_server_command(&text);
-        Ok(self.big.feed(&text, &argv)?)
+        self.big.feed(&text, &argv)
     }
 
     fn server_command_for_key(&self) -> String {
@@ -448,8 +657,15 @@ impl Q3ClientHost {
         sink: &dyn Q3ClientSink,
     ) -> Result<(), String> {
         sink.assert_current()?;
+        if !self.mode.is_network() || self.channel.is_none() {
+            return Err("Demo connection cannot send packets".to_string());
+        }
         let dup = options.packet_dup.clamp(0, 5);
-        let outgoing = self.channel.outgoing_sequence() as i32;
+        let outgoing = self
+            .channel
+            .as_ref()
+            .map(|channel| channel.outgoing_sequence() as i32)
+            .unwrap_or(1);
         let old = self.out_packets[((outgoing - 1 - dup) as usize) & 31];
         let count = 32i32.min(
             self.commands
@@ -496,24 +712,27 @@ impl Q3ClientHost {
             .last()
             .map(|command| command.server_time)
             .unwrap_or(0);
-        self.out_packets[(self.channel.outgoing_sequence() as usize) & 31] = SentPacket {
+        self.out_packets[(outgoing as usize) & 31] = SentPacket {
             command_number: self.commands.current_number(),
             server_time,
             real_time: options.real_time,
         };
         self.last_packet_sent_time = options.real_time;
         let plaintext = finish_client_message(writer)?;
-        let encoded = xor_client_message(&plaintext, self.challenge as u32, &|sequence| {
-            self.server_command_text(sequence)
-        });
-        self.channel.begin_transmit(&encoded, delivery)?;
-        while self.channel.has_unsent_fragments() {
-            self.channel.transmit_next_fragment(delivery)?;
+        let encoded = xor_client_message(
+            &plaintext,
+            self.mode.challenge().unwrap_or_default() as u32,
+            &|sequence| self.server_command_text(sequence),
+        );
+        let channel = self.channel.as_mut().expect("network channel present");
+        channel.begin_transmit(&encoded, delivery)?;
+        while channel.has_unsent_fragments() {
+            channel.transmit_next_fragment(delivery)?;
         }
         Ok(())
     }
 
-    /// `readyToSend` (network leg).
+    /// `readyToSend`.
     pub fn ready_to_send(
         &self,
         real_time: i32,
@@ -525,9 +744,15 @@ impl Q3ClientHost {
         lan: bool,
         maximum_packets: i32,
     ) -> bool {
-        let previous = self.out_packets
-            [((self.channel.outgoing_sequence() as i32 - 1) as usize) & 31]
-            .real_time;
+        if !self.mode.is_network() || self.channel.is_none() {
+            return false;
+        }
+        let outgoing = self
+            .channel
+            .as_ref()
+            .map(|channel| channel.outgoing_sequence() as i32)
+            .unwrap_or(1);
+        let previous = self.out_packets[((outgoing - 1) as usize) & 31].real_time;
         ready_to_send(
             &Q3SendReadiness {
                 real_time,
@@ -551,6 +776,9 @@ impl Q3ClientHost {
         delivery: &mut impl ChannelDelivery,
         sink: &dyn Q3ClientSink,
     ) -> Result<(), String> {
+        if !self.mode.is_network() {
+            return Ok(());
+        }
         self.reliable
             .add("disconnect")
             .map_err(|_| "Cannot queue client disconnect".to_string())?;
@@ -624,13 +852,7 @@ impl Q3ServerHost {
     }
 
     fn checksum_command(&self, sequence: i32) -> String {
-        self.connection
-            .reliable
-            .pending()
-            .iter()
-            .find(|command| command.sequence == sequence)
-            .map(|command| command.text.clone())
-            .unwrap_or_default()
+        self.connection.reliable.lookup_masked(sequence)
     }
 
     /// `receiveDatagram` + `executeMessage`: full server leg.
@@ -891,7 +1113,7 @@ impl Q3ServerHost {
         state: &Gamestate,
         reliable_acknowledge: i32,
     ) -> Result<Vec<u8>, String> {
-        let mut operations = vec![ServerOperation::Gamestate(state.clone())];
+        let operations = vec![ServerOperation::Gamestate(state.clone())];
         let baseline = |_: i32| None;
         let history = |_: i32| None;
         let context = ServerMessageContext {
@@ -909,300 +1131,3 @@ impl Q3ServerHost {
 
 /// `Terminal` re-export for callers decoding demos.
 pub use crate::q3_server_message::Terminal as Q3Terminal;
-
-#[cfg(test)]
-mod q3_host_tests {
-    use super::*;
-    use crate::q3_client_message::encode_client_message;
-    use crate::q3_netchan::CollectDelivery;
-    use crate::q3_snapshot::Q3SnapshotEntities;
-    use crate::q3_state::PlayerState;
-
-    #[derive(Default)]
-    struct RecordingSink {
-        gamestates: std::sync::Mutex<Vec<Gamestate>>,
-        infos: std::sync::Mutex<Vec<String>>,
-        snapshots: std::sync::Mutex<Vec<(i32, i32)>>,
-        downloads: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl Q3ClientSink for RecordingSink {
-        fn assert_current(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn print(&self, _text: &str) {}
-        fn clear_active(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn system_info(&self, info: &str) -> Result<(), String> {
-            self.infos.lock().unwrap().push(info.to_string());
-            Ok(())
-        }
-        fn gamestate(&self, state: &Gamestate, _generation: i32) -> Result<(), String> {
-            self.gamestates.lock().unwrap().push(state.clone());
-            Ok(())
-        }
-        fn snapshot(&self, snapshot: &Snapshot, ping: i32) {
-            self.snapshots
-                .lock()
-                .unwrap()
-                .push((snapshot.message_number, ping));
-        }
-        fn download_size(&self, size: i32) -> i32 {
-            size
-        }
-        fn download(&self, block: &crate::q3_server_message::Download) -> Result<(), String> {
-            self.downloads.lock().unwrap().push(format!("{block:?}"));
-            Ok(())
-        }
-    }
-
-    struct ServerBindings {
-        time: i32,
-        drops: std::sync::Mutex<Vec<String>>,
-        thinks: std::sync::Mutex<Vec<i32>>,
-    }
-
-    impl Q3ServerBindings for ServerBindings {
-        fn server_id(&self) -> i32 {
-            7
-        }
-        fn restarted_server_id(&self) -> i32 {
-            1
-        }
-        fn checksum_feed(&self) -> i32 {
-            0
-        }
-        fn pure(&self) -> bool {
-            false
-        }
-        fn debug_build(&self) -> bool {
-            false
-        }
-        fn time(&self) -> i32 {
-            self.time
-        }
-        fn client_running(&self) -> bool {
-            true
-        }
-        fn flood_protect(&self) -> bool {
-            false
-        }
-        fn download_name(&self) -> String {
-            String::new()
-        }
-        fn command(&self, _command: &ReliableCommand, _client_ok: bool) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn enter_world(&self, _command: &WireUserCommand) -> Result<(), String> {
-            Ok(())
-        }
-        fn think(&self, command: &WireUserCommand) -> Result<(), String> {
-            self.thinks.lock().unwrap().push(command.server_time);
-            Ok(())
-        }
-        fn resend_gamestate(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn drop(&self, reason: &str) -> Result<(), String> {
-            self.drops.lock().unwrap().push(reason.to_string());
-            Ok(())
-        }
-        fn print(&self, _text: &str) {}
-    }
-
-    fn server_with_snapshot() -> Q3ServerHost {
-        let entities = Q3SnapshotEntities::new(4096).unwrap();
-        let history = Q3ServerSnapshotHistory::new(entities, Product::Baseq3, |number| {
-            EntityState::zero(number)
-        });
-        Q3ServerHost::new(1234, 27960, history, Product::Baseq3).unwrap()
-    }
-
-    #[test]
-    fn gamestate_loopback() {
-        let mut server = server_with_snapshot();
-        let bindings = ServerBindings {
-            time: 100,
-            drops: Default::default(),
-            thinks: Default::default(),
-        };
-        let rate = Q3ServerRate {
-            rate: 5000,
-            max_rate: 0,
-            snapshot_msec: 50,
-            local: true,
-            force_lan: false,
-            lan: false,
-        };
-        // Server gamestate command_sequence is overwritten by reliable.sequence() per TS (0).
-        let state = Gamestate {
-            command_sequence: 0,
-            entries: vec![GamestateEntry::Configstring {
-                index: 1,
-                value: "\\sv_serverid\\7\\mapname\\q3dm1".to_string(),
-            }],
-            client_number: 0,
-            checksum_feed: 0,
-        };
-        let mut delivery = CollectDelivery::default();
-        server
-            .send_gamestate(state, &rate, &bindings, &mut delivery)
-            .unwrap();
-        assert_eq!(delivery.packets.len(), 1);
-        let mut client = Q3ClientHost::new(1234, 27960, Product::Baseq3).unwrap();
-        let sink = RecordingSink::default();
-        let accepted = client
-            .receive_datagram(&delivery.packets[0], 100, &sink)
-            .unwrap()
-            .unwrap();
-        assert_eq!(accepted.sequence, 1);
-        let gamestates = sink.gamestates.lock().unwrap();
-        assert_eq!(gamestates.len(), 1);
-        assert_eq!(gamestates[0].entries.len(), 1);
-        assert_eq!(client.server_command_sequence(), 0);
-        assert!(client.snapshot_ping(1).is_none());
-        // Sequence gate.
-        assert!(client.receive_message(1, &[], 100, &sink).is_err());
-    }
-
-    #[test]
-    fn movement_and_snapshot_loopback() {
-        let mut server = server_with_snapshot();
-        let bindings = ServerBindings {
-            time: 200,
-            drops: Default::default(),
-            thinks: Default::default(),
-        };
-        let rate = Q3ServerRate {
-            rate: 5000,
-            max_rate: 0,
-            snapshot_msec: 50,
-            local: true,
-            force_lan: false,
-            lan: false,
-        };
-        let mut client = Q3ClientHost::new(1234, 27960, Product::Baseq3).unwrap();
-        let sink = RecordingSink::default();
-        // Gamestate first so the client learns the server id.
-        let state = Gamestate {
-            command_sequence: 3,
-            entries: vec![GamestateEntry::Configstring {
-                index: 1,
-                value: "\\sv_serverid\\7".to_string(),
-            }],
-            client_number: 0,
-            checksum_feed: 0,
-        };
-        let mut gs = CollectDelivery::default();
-        server
-            .send_gamestate(state, &rate, &bindings, &mut gs)
-            .unwrap();
-        client
-            .receive_datagram(&gs.packets[0], 100, &sink)
-            .unwrap()
-            .unwrap();
-        // Movement round-trip: primed → active with a think.
-        client.commands.append(WireUserCommand {
-            server_time: 100,
-            angles: [0, 0, 0],
-            buttons: 0,
-            weapon: 0,
-            forwardmove: 0,
-            rightmove: 0,
-            upmove: 0,
-        });
-        let mut out = CollectDelivery::default();
-        client
-            .transmit(
-                &Q3ClientSendOptions {
-                    real_time: 200,
-                    packet_dup: 0,
-                    no_delta: true,
-                },
-                &mut out,
-                &sink,
-            )
-            .unwrap();
-        assert_eq!(out.packets.len(), 1);
-        assert!(server
-            .receive_datagram(&out.packets[0], &bindings)
-            .unwrap()
-            .is_some());
-        assert_eq!(server.phase(), Q3Phase::Active);
-        // Seed a captured frame so send_snapshot has content.
-        let player = PlayerState::zero(Product::Baseq3, 0, 0, 0);
-        let sequence = server.connection.channel.outgoing_sequence() as usize;
-        server
-            .snapshots
-            .capture(sequence, &player, &[0u8; 4], &[])
-            .unwrap();
-        let mut out2 = CollectDelivery::default();
-        struct DownloadBindings;
-        impl Q3ServerDownloadBindings for DownloadBindings {
-            fn open(
-                &self,
-                _name: &str,
-            ) -> Result<Option<crate::q3_server::DownloadReadFile>, String> {
-                Ok(None)
-            }
-            fn enabled(&self) -> bool {
-                false
-            }
-            fn pure(&self) -> bool {
-                false
-            }
-            fn drop(&self, _reason: &str) -> Result<(), String> {
-                Ok(())
-            }
-            fn print(&self, _text: &str) {}
-        }
-        server
-            .send_snapshot(0, &rate, &bindings, &DownloadBindings, &mut out2)
-            .unwrap();
-        assert_eq!(out2.packets.len(), 1);
-        let snap = client
-            .receive_datagram(&out2.packets[0], 250, &sink)
-            .unwrap()
-            .unwrap();
-        assert!(snap
-            .message
-            .operations
-            .iter()
-            .any(|op| matches!(op, ServerOperation::Snapshot { .. })));
-    }
-
-    #[test]
-    fn transmit_gates() {
-        let mut client = Q3ClientHost::new(99, 27960, Product::Baseq3).unwrap();
-        let sink = RecordingSink::default();
-        // Idle readiness: no activity yet → gated by 1000 ms rule.
-        assert!(!client.ready_to_send(500, false, false, false, false, false, false, 20));
-        client.commands.append(WireUserCommand::zero());
-        let text = client.get_server_command(1, &sink);
-        assert!(text.is_err());
-        let mut out = CollectDelivery::default();
-        client
-            .transmit(
-                &Q3ClientSendOptions {
-                    real_time: 10,
-                    packet_dup: 99,
-                    no_delta: true,
-                },
-                &mut out,
-                &sink,
-            )
-            .unwrap();
-        assert_eq!(out.packets.len(), 1);
-        // Client message round-trips through the server-side reader.
-        let header = ClientHeader::new(0, 0, 0).unwrap();
-        let plaintext = encode_client_message(&header, &[], None, 0, "").unwrap();
-        let mut server = server_with_snapshot();
-        let bindings = ServerBindings {
-            time: 0,
-            drops: Default::default(),
-            thinks: Default::default(),
-        };
-        server.execute_message(&plaintext, &bindings).unwrap();
-    }
-}

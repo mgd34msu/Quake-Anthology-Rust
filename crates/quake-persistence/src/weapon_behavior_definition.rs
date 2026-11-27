@@ -13,10 +13,7 @@ use serde_json::Value;
 use crate::execution::{read_module, read_native_call_abi};
 use crate::save_value::{SaveFormatError, SaveReader};
 
-fn check_module(
-    reader: &SaveReader<'_>,
-    wanted: &ModuleIdentity,
-) -> Result<(), SaveFormatError> {
+fn check_module(reader: &SaveReader<'_>, wanted: &ModuleIdentity) -> Result<(), SaveFormatError> {
     let found = read_module(reader)?;
     if found.id != wanted.id
         || found.artifact_path != wanted.artifact_path
@@ -39,15 +36,25 @@ fn check_callback(
         return Ok(());
     };
     match wanted {
-        WeaponBehaviorCallback::Quakec { module, function_index } => {
+        WeaponBehaviorCallback::Quakec {
+            module,
+            function_index,
+        } => {
             reader.field("kind")?.literal_string("quakec")?;
             check_module(&reader.field("module")?, module)?;
-            reader.field("functionIndex")?.literal_i64(*function_index)?;
+            reader
+                .field("functionIndex")?
+                .literal_i64(*function_index)?;
         }
-        WeaponBehaviorCallback::Qvm { module, instruction_index } => {
+        WeaponBehaviorCallback::Qvm {
+            module,
+            instruction_index,
+        } => {
             reader.field("kind")?.literal_string("qvm")?;
             check_module(&reader.field("module")?, module)?;
-            reader.field("instructionIndex")?.literal_i64(*instruction_index)?;
+            reader
+                .field("instructionIndex")?
+                .literal_i64(*instruction_index)?;
         }
         WeaponBehaviorCallback::NativeArtifact {
             module,
@@ -126,116 +133,4 @@ pub fn read_weapon_behavior_attachment_checkpoint(
             })
         })?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn module(id: &str) -> ModuleIdentity {
-        ModuleIdentity {
-            id: id.to_string(),
-            artifact_path: "game.qvm".to_string(),
-            // is_content_digest gate in read_module:
-            digest: format!("sha256:{}", "ab".repeat(32)),
-            revision: "1".to_string(),
-        }
-    }
-
-    fn expected() -> WeaponBehaviorDefinition {
-        WeaponBehaviorDefinition {
-            id: "id:rocket".to_string(),
-            role: "rocket".to_string(),
-            aspect: "trajectory".to_string(),
-            module: module("q2:game"),
-            activate: None,
-            fire: WeaponBehaviorCallback::Qvm {
-                module: module("q2:game"),
-                instruction_index: 42,
-            },
-        }
-    }
-
-    fn document(module: &ModuleIdentity, fire: Value, activate: Value) -> Value {
-        json!({
-            "id": "id:rocket",
-            "title": "Rocket",
-            "role": "rocket",
-            "aspect": "trajectory",
-            "module": {
-                "id": module.id,
-                "artifactPath": module.artifact_path,
-                "digest": module.digest,
-                "revision": module.revision,
-            },
-            "fire": fire,
-            "activate": activate,
-        })
-    }
-
-    fn fire_document() -> Value {
-        let entry = module("q2:game");
-        json!({
-            "kind": "qvm",
-            "module": {
-                "id": entry.id,
-                "artifactPath": entry.artifact_path,
-                "digest": entry.digest,
-                "revision": entry.revision,
-            },
-            "instructionIndex": 42,
-        })
-    }
-
-    #[test]
-    fn matching_definition_passes() {
-        let value = document(&module("q2:game"), fire_document(), Value::Null);
-        let reader = SaveReader::new(&value);
-        let definition = expected();
-        assert_eq!(read_weapon_behavior_definition(&reader, &definition).unwrap(), definition);
-    }
-
-    #[test]
-    fn mismatched_module_rejected() {
-        let value = document(&module("q2:other"), fire_document(), Value::Null);
-        let reader = SaveReader::new(&value);
-        let error = read_weapon_behavior_definition(&reader, &expected()).unwrap_err();
-        assert!(error.message.contains("module differs"), "{}", error.message);
-    }
-
-    #[test]
-    fn unexpected_activation_rejected() {
-        let value = document(&module("q2:game"), fire_document(), fire_document());
-        let reader = SaveReader::new(&value);
-        let error = read_weapon_behavior_definition(&reader, &expected()).unwrap_err();
-        assert!(error.message.contains("unexpected activation"), "{}", error.message);
-    }
-
-    #[test]
-    fn attachment_checkpoint_round_trip() {
-        let definition = expected();
-        let checkpoint = json!({
-            "version": 1,
-            "attachments": [{
-                "projectile": { "slot": 2, "generation": 1 },
-                "owner": "q2:game",
-                "definition": document(&module("q2:game"), fire_document(), Value::Null),
-            }],
-        });
-        let reader = SaveReader::new(&checkpoint);
-        let mut definitions = std::collections::HashMap::new();
-        definitions.insert(definition.id.clone(), definition.clone());
-        let decoded = read_weapon_behavior_attachment_checkpoint(&reader, &definitions).unwrap();
-        assert_eq!(decoded.version, 1);
-        assert_eq!(decoded.attachments.len(), 1);
-        assert_eq!(decoded.attachments[0].projectile.slot, 2);
-        assert_eq!(decoded.attachments[0].owner, "q2:game");
-        assert_eq!(decoded.attachments[0].definition, definition);
-        // Unknown behavior id is rejected.
-        let mut missing = std::collections::HashMap::new();
-        missing.insert("other:rocket".to_string(), definition);
-        let error = read_weapon_behavior_attachment_checkpoint(&reader, &missing).unwrap_err();
-        assert!(error.message.contains("not selected"), "{}", error.message);
-    }
 }

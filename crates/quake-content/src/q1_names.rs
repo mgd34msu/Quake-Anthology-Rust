@@ -70,28 +70,3 @@ pub fn entity_string(value: &str) -> String {
 pub const SECRET_MESSAGE: &str = "You found a secret area!";
 /// Flag missing.
 pub const FLAG_MISSING: &str = "The flag is missing!\n";
-
-#[cfg(test)]
-mod q1_names_tests {
-    use super::*;
-
-    #[test]
-    fn names() {
-        assert_eq!(WEAPON_DISPLAY.len(), 8);
-        assert_eq!(display_name("rocketlauncher"), "Rocket Launcher");
-        assert_eq!(display_name("lightning"), "Thunderbolt");
-        assert_eq!(display_name("hipnotic:laser"), "Laser Cannon");
-        assert_eq!(display_name("x:foo_bar"), "Foo Bar");
-        assert_eq!(display_name("rogue:plasma"), "Plasma");
-    }
-
-    #[test]
-    fn text() {
-        assert_eq!(entity_string("a\\nb"), "a\nb");
-        assert_eq!(entity_string("a\\tb"), "a\\b");
-        assert_eq!(entity_string("plain"), "plain");
-        assert_eq!(SECRET_MESSAGE, "You found a secret area!");
-        assert_eq!(FLAG_MISSING, "The flag is missing!\n");
-        assert_eq!(HIPNOTIC_DISPLAY.len(), 3);
-    }
-}

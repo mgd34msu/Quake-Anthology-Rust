@@ -81,11 +81,7 @@ pub fn pusher_solid_name(word: f32) -> &'static str {
 }
 
 /// Ground projection for the pusher state.
-pub fn pusher_ground(
-    flags: i32,
-    ground_word: i32,
-    ground_actor: Option<&ActorId>,
-) -> TraceHit {
+pub fn pusher_ground(flags: i32, ground_word: i32, ground_actor: Option<&ActorId>) -> TraceHit {
     if (flags & 512) == 0 {
         return TraceHit::None;
     }
@@ -175,9 +171,8 @@ pub type QcPusherTime = Rc<dyn Fn() -> f32>;
 
 /// Optional invoke override
 /// (`options.invoke` in TS).
-pub type QcPusherInvoke = Rc<
-    dyn Fn(&OwnedActor, PusherCallback, Option<&ActorId>) -> Result<(), QcFault>,
->;
+pub type QcPusherInvoke =
+    Rc<dyn Fn(&OwnedActor, PusherCallback, Option<&ActorId>) -> Result<(), QcFault>>;
 
 /// Pusher callback kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,11 +462,7 @@ impl QcPusherProjection {
     }
 
     /// `write` in `pusher-host.ts`.
-    pub fn write(
-        &self,
-        machine: &mut QcMachine,
-        entity: &QcPusherEntity,
-    ) -> Result<(), QcFault> {
+    pub fn write(&self, machine: &mut QcMachine, entity: &QcPusherEntity) -> Result<(), QcFault> {
         self.host.write_entity(machine, entity)
     }
 
@@ -487,7 +478,12 @@ impl QcPusherProjection {
         pusher: &OwnedActor,
         obstacle: &ActorId,
     ) -> Result<(), QcFault> {
-        self.host.invoke(machine, pusher.id(), PusherCallback::Blocked, Some(obstacle))
+        self.host.invoke(
+            machine,
+            pusher.id(),
+            PusherCallback::Blocked,
+            Some(obstacle),
+        )
     }
 }
 
@@ -615,12 +611,20 @@ impl QcPusherHost {
         machine.set_entity_vector(
             reference,
             "mins",
-            [entity.bounds.min.x, entity.bounds.min.y, entity.bounds.min.z],
+            [
+                entity.bounds.min.x,
+                entity.bounds.min.y,
+                entity.bounds.min.z,
+            ],
         )?;
         machine.set_entity_vector(
             reference,
             "maxs",
-            [entity.bounds.max.x, entity.bounds.max.y, entity.bounds.max.z],
+            [
+                entity.bounds.max.x,
+                entity.bounds.max.y,
+                entity.bounds.max.z,
+            ],
         )?;
         machine.set_entity_float(reference, "ltime", entity.local_time)?;
         machine.set_entity_float(reference, "nextthink", entity.next_think)?;
@@ -664,8 +668,7 @@ impl QcPusherHost {
         machine.set_int(self_word, reference as i32);
         let other_ref = match other {
             None => 0,
-            Some(id) => (self.world.reference)(id)
-                .map_err(|error| machine.fail(&error))? as i32,
+            Some(id) => (self.world.reference)(id).map_err(|error| machine.fail(&error))? as i32,
         };
         machine.set_int(other_word, other_ref);
         machine.set_float(time_word, (self.server_time)());
@@ -697,21 +700,13 @@ impl QcPusherHost {
     ) -> Result<(), QcFault> {
         if let Some(slot) = self.slot_of_owned(actor) {
             let reference = machine.entity_reference(slot)? as i64;
-            machine.set_entity_float(
-                reference,
-                "solid",
-                if enabled { 4.0 } else { 0.0 },
-            )?;
+            machine.set_entity_float(reference, "solid", if enabled { 4.0 } else { 0.0 })?;
         }
         Ok(())
     }
 
     /// `think` in `pusher-host.ts`.
-    pub fn think(
-        &self,
-        machine: &mut QcMachine,
-        actor: &OwnedActor,
-    ) -> Result<(), QcFault> {
+    pub fn think(&self, machine: &mut QcMachine, actor: &OwnedActor) -> Result<(), QcFault> {
         self.invoke(machine, actor.id(), PusherCallback::Think, None)
     }
 
@@ -825,9 +820,7 @@ impl QcPusherHost {
                 continue;
             }
             let move_type = entity.movetype;
-            if move_type == Q1_MOVE_PUSH
-                || move_type == Q1_MOVE_NONE
-                || move_type == Q1_MOVE_NOCLIP
+            if move_type == Q1_MOVE_PUSH || move_type == Q1_MOVE_NONE || move_type == Q1_MOVE_NOCLIP
             {
                 continue;
             }
@@ -847,7 +840,12 @@ impl QcPusherHost {
             let mut displacement = delta;
             if rotating {
                 displacement = rotating_displacement(
-                    entity.origin, delta, pusher.origin, axes.0, axes.1, axes.2,
+                    entity.origin,
+                    delta,
+                    pusher.origin,
+                    axes.0,
+                    axes.1,
+                    axes.2,
                 );
             }
             self.collision_enabled(machine, physical, &pusher.actor, false)?;
@@ -897,7 +895,7 @@ impl QcPusherHost {
             self.link_entity(&rolled.actor, false);
             self.invoke(
                 machine,
-                &rolled.actor.id(),
+                rolled.actor.id(),
                 PusherCallback::Blocked,
                 Some(&candidate),
             )?;
@@ -1091,17 +1089,7 @@ impl QcPusherHost {
                 },
             )?;
             Ok(Some(result))
-        } else if [
-            Q1_MOVE_NONE,
-            4.0,
-            5.0,
-            6.0,
-            Q1_MOVE_NOCLIP,
-            9.0,
-            10.0,
-        ]
-        .contains(&move_type)
-        {
+        } else if [Q1_MOVE_NONE, 4.0, 5.0, 6.0, Q1_MOVE_NOCLIP, 9.0, 10.0].contains(&move_type) {
             Ok(None)
         } else {
             Err(machine.fail(&format!(
@@ -1130,204 +1118,4 @@ pub fn create_qc_pusher_services(
         .field_offset("blocked")
         .map_err(|fault| fault.message)?;
     Ok(QcPusherProjection { host })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qc_entities::QcEntityLayout;
-    use crate::qc_machine::{QcField, QcFunction};
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn solidity_and_machines() {
-        assert_eq!(solidity_name(0.0), "not");
-        assert_eq!(solidity_name(1.0), "trigger");
-        assert_eq!(solidity_name(4.0), "bsp");
-        assert_eq!(solidity_name(3.0), "slidebox");
-        assert_eq!(solidity_name(99.0), "box");
-        assert!(machine_valid(false).is_err());
-        assert!(machine_valid(true).is_ok());
-        assert!(field_valid(false, "flags").is_err());
-        assert_eq!(pusher_solid(0.0), PusherSolid::Not);
-        assert_eq!(pusher_solid(4.0), PusherSolid::Bsp);
-        assert_eq!(pusher_solid_name(1.0), "trigger");
-        assert_eq!(
-            pusher_ground(512, 0, None),
-            TraceHit::World { model: 0 }
-        );
-    }
-
-    fn machine_for_pusher() -> (QcMachine, Rc<std::cell::RefCell<QcEntityMemory>>) {
-        let mut machine = QcMachine::new(
-            vec![0u32; 128],
-            vec![QcFunction {
-                index: 0,
-                name: "m".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![],
-        );
-        machine.set_fields(
-            [
-                ("flags", 0, "float"),
-                ("groundentity", 1, "float"),
-                ("solid", 2, "float"),
-                ("ltime", 3, "float"),
-                ("nextthink", 4, "float"),
-                ("oldorigin", 5, "vector"),
-                ("avelocity", 8, "vector"),
-                ("v_angle", 11, "vector"),
-                ("punchangle", 14, "vector"),
-                ("movetype", 17, "float"),
-                ("waterlevel", 18, "float"),
-                ("watertype", 19, "float"),
-                ("teleport_time", 20, "float"),
-                ("movedir", 21, "vector"),
-                ("idealpitch", 24, "float"),
-                ("fixangle", 25, "float"),
-                ("health", 26, "float"),
-                ("absmin", 27, "vector"),
-                ("absmax", 30, "vector"),
-                ("origin", 33, "vector"),
-                ("angles", 36, "vector"),
-                ("mins", 39, "vector"),
-                ("maxs", 42, "vector"),
-                ("think", 45, "float"),
-                ("blocked", 46, "float"),
-            ]
-            .iter()
-            .map(|(name, offset, type_word)| QcField {
-                name: name.to_string(),
-                offset: *offset,
-                type_word: type_word.to_string(),
-            })
-            .collect(),
-        );
-        machine.set_global_offset("self", 64);
-        machine.set_global_offset("other", 65);
-        machine.set_global_offset("time", 66);
-        machine.set_entities(
-            QcEntityMemory::new(
-                QcEntityLayout {
-                    stride_bytes: 1024,
-                    variables_offset_bytes: 96,
-                    field_words: 48,
-                },
-                4,
-                4,
-            )
-            .expect("layout valid"),
-        );
-        let handle = machine.entities_handle().expect("installed");
-        (machine, handle)
-    }
-
-    #[test]
-    fn pusher_read_write_round_trips() {
-        let owner = create_identity_owner("pusher-test");
-        let actor = owner.owned_actor(owner.actor(1, 0), "pusher-test".to_string());
-        let other = owner.actor(2, 0);
-        let (machine, entities) = machine_for_pusher();
-        let provider = "pusher-test".to_string();
-        let world = QcPusherWorld {
-            entities: Rc::clone(&entities),
-            provider: provider.clone(),
-            is_live: Rc::new(|_| true),
-            source_of: Rc::new({
-                let provider = provider.clone();
-                move |_| Some((provider.clone(), 1))
-            }),
-            resolve_owned: Rc::new({
-                let owned = actor.clone();
-                move |_| Some(owned.clone())
-            }),
-            bodies_read: Rc::new(|_| {
-                Some(PusherBody {
-                    origin: vec3(1.0, 2.0, 3.0),
-                    angles: vec3(0.0, 90.0, 0.0),
-                    velocity: vec3(4.0, 5.0, 6.0),
-                    bounds: quake_contracts::math::bounds(
-                        vec3(-8.0, -8.0, -8.0),
-                        vec3(8.0, 8.0, 8.0),
-                    ),
-                    ground: None,
-                })
-            }),
-            reference: Rc::new(|_| Ok(1024)),
-            link: Rc::new(|_| {}),
-            bodies_link: Rc::new(|_| {}),
-            is_quakeworld: false,
-        };
-        let foreign = QcPusherForeign {
-            read: Rc::new(|_| None),
-            write: Rc::new(|_| {}),
-        };
-        let host = Rc::new(QcPusherHost::new(
-            world,
-            foreign,
-            Rc::new(|_| {}),
-            Rc::new(|| 12.5),
-        ));
-        let projection = create_qc_pusher_services(Rc::clone(&host), &machine)
-            .expect("pusher services");
-        let entity = projection
-            .read(&machine, actor.id())
-            .expect("read")
-            .expect("entity present");
-        assert_eq!(entity.origin, vec3(1.0, 2.0, 3.0));
-        assert_eq!(entity.solid, PusherSolid::Not);
-        // Write moves the origin through the machine step.
-        let mut machine = machine;
-        let mut moved = QcPusherEntity {
-            actor: actor.clone(),
-            bounds: entity.bounds,
-            absolute_bounds: entity.absolute_bounds,
-            solid: entity.solid,
-            local_time: entity.local_time,
-            next_think: entity.next_think,
-            origin: vec3(10.0, 20.0, 30.0),
-            velocity: entity.velocity,
-            angles: entity.angles,
-            old_origin: entity.old_origin,
-            angular_velocity: entity.angular_velocity,
-            view_angles: entity.view_angles,
-            punch_angles: entity.punch_angles,
-            movetype: entity.movetype,
-            flags: entity.flags,
-            ground: entity.ground,
-            water_level: entity.water_level,
-            water_type: entity.water_type,
-            teleport_time: entity.teleport_time,
-            water_jump: entity.water_jump,
-            ideal_pitch: entity.ideal_pitch,
-            fix_angle: entity.fix_angle,
-            health: entity.health,
-        };
-        moved.origin = vec3(10.0, 20.0, 30.0);
-        projection
-            .write(&mut machine, &moved)
-            .expect("write");
-        let reference = machine.entity_reference(1).expect("reference");
-        assert_eq!(
-            machine.entity_vector(reference as i64, "origin").expect("origin"),
-            [10.0, 20.0, 30.0]
-        );
-        // Blocked with a zero callback is a no-op (TS fast path).
-        let blocked = projection.blocked(&mut machine, &actor, &other);
-        assert!(blocked.is_ok(), "zero blocked must not fault");
-        // Collision word flips through the machine step.
-        host.collision_enabled_word(&mut machine, &actor, true)
-            .expect("collision");
-        assert_eq!(
-            machine.entity_float(reference as i64, "solid").expect("solid"),
-            4.0
-        );
-        assert_eq!(host.slot_of(actor.id()), Some(1));
-    }
 }

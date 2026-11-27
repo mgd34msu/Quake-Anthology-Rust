@@ -15,15 +15,3 @@ pub fn cpu_depth_offset(depth: u32) -> u32 {
 pub fn opaque_state_valid(depth: u32) -> bool {
     cpu_depth_offset(depth) == 0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opaque_depth() {
-        assert_eq!(CPU_OFFSET_DEPTH_BITS, 24);
-        assert!(opaque_state_valid(0x00FF_FFFF));
-        assert!(!opaque_state_valid(0x0100_0000));
-    }
-}

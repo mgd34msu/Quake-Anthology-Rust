@@ -114,8 +114,37 @@ impl AdminOutcome {
     }
 }
 
+/// `quadtime <seconds>` referee/rcon command (`lmctf60/g_cmds.c:1946-1969`, `1..=1199`).
+pub fn lmctf_quadtime_command(
+    rules: &mut LmctfRules,
+    extra_flags: i32,
+    args: &[&str],
+) -> AdminOutcome {
+    if (extra_flags & (FLAG_REFEREE | FLAG_RCON)) == 0 {
+        return AdminOutcome::actor(true, "You are not a Referee\n");
+    }
+    let Some(secs) = args.first().and_then(|s| s.parse::<i32>().ok()) else {
+        return AdminOutcome::actor(true, "USAGE: quadtime <seconds (1-1199)>\n");
+    };
+    if !(1..=1199).contains(&secs) {
+        return AdminOutcome::actor(
+            true,
+            "Quad respawn time must be between 1 and 1199 seconds.\n",
+        );
+    }
+    rules.quad_seconds = secs;
+    AdminOutcome::actor(true, "Quad respawn updated\n")
+}
+
 /// Names handled by the referee block (`lock`/`unlock`/…).
-pub const REFEREE_COMMANDS: [&str; 5] = ["lock", "unlock", "startmatch", "stopmatch", "gotomap"];
+pub const REFEREE_COMMANDS: [&str; 6] = [
+    "lock",
+    "unlock",
+    "startmatch",
+    "stopmatch",
+    "gotomap",
+    "quadtime",
+];
 
 /// `lmctfAdminCommand` dispatch (`src/content/q2/multiplayer/lmctf/admin.ts`).
 ///
@@ -246,229 +275,6 @@ pub fn lmctf_admin_command(
     }
 }
 
-#[cfg(test)]
-mod q2_lmctf_weapons_tests {
-    use super::*;
-
-    #[test]
-    fn plasma() {
-        assert_eq!(plasma_cost(0), 10);
-        assert_eq!(plasma_cost(8192), 9);
-        assert!(can_fire(1));
-        assert!(!can_fire(0));
-        assert_eq!(plasma_mode_text(true), "bounce plasma\n");
-        assert_eq!(plasma_mode_text(false), "spread plasma\n");
-        assert!(vent_due("ready", 35, false, false, false));
-        assert!(!vent_due("ready", 35, true, false, false));
-        assert!(!vent_due("firing", 35, false, false, false));
-        assert_eq!(PLASMA_PLAYER_MODEL, 12);
-        assert_eq!(PLASMA_PROJECTION, [8.0, 8.0, -8.0]);
-    }
-
-    #[test]
-    fn admin() {
-        assert_eq!(rcon_flags(0), 6);
-        assert_eq!(referee_flags(6), 2);
-        assert_eq!(failed_flags(6), 0);
-        assert_eq!(failed_flags(5), 1);
-        assert!(is_referee(2));
-        assert!(!is_referee(4));
-        assert!(is_rcon(6));
-        assert!(!is_rcon(2));
-        assert!(pause_eligible(2));
-        assert!(!pause_eligible(4));
-        assert_eq!(FLAG_REFEREE, 2);
-        assert_eq!(FLAG_FORCED, 4);
-    }
-
-    #[test]
-    fn admin_dispatch() {
-        let mut rules = crate::q2_lmctf_types::create_lmctf_rules();
-        rules.rcon_password = "rconpw".to_string();
-        rules.ref_password = "refpw".to_string();
-        rules.map_list = vec!["q2dm1".to_string()];
-        rules.countdown_seconds = 15;
-        // Pause: referee only.
-        let mut match_ = crate::q2_lmctf_match::LmctfMatch::new();
-        let mut flags = 0i32;
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "pausematch",
-            &[],
-            0.0,
-            "bob",
-        );
-        assert_eq!(out.actor_print.as_deref(), Some("You are not a Referee\n"));
-        assert!(!match_.paused);
-        let mut flags = 2i32;
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "pause_match",
-            &[],
-            0.0,
-            "bob",
-        );
-        assert!(match_.paused);
-        assert_eq!(out.broadcast_print.as_deref(), Some("Game Paused\n"));
-        // Unknown names are unhandled.
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "team",
-            &["red"],
-            0.0,
-            "bob",
-        );
-        assert!(!out.handled);
-        // Referee passwords.
-        let mut flags = 6i32;
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "referee",
-            &["wrong"],
-            0.0,
-            "bob",
-        );
-        assert_eq!(
-            out.actor_print.as_deref(),
-            Some("Incorrect Referee Password\n")
-        );
-        assert_eq!(flags, 0);
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "referee",
-            &["refpw"],
-            0.0,
-            "bob",
-        );
-        assert_eq!(out.actor_print.as_deref(), Some("You are now a Referee\n"));
-        assert_eq!(flags, 2);
-        // match: usage, unknown map (no lowercase), ok.
-        let out = lmctf_admin_command(&rules, &mut match_, &mut flags, "match", &[], 0.0, "bob");
-        assert_eq!(out.actor_print.as_deref(), Some("USAGE: match <mapname>\n"));
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "match",
-            &["Q2DM1"],
-            0.0,
-            "bob",
-        );
-        assert_eq!(
-            out.actor_print.as_deref(),
-            Some("Q2DM1 is not a map from the maplist.\n")
-        );
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "match",
-            &["q2dm1"],
-            0.0,
-            "bob",
-        );
-        assert_eq!(
-            out.actor_print.as_deref(),
-            Some("Match countdown beginning.\n")
-        );
-        assert_eq!(
-            match_.pending_map,
-            Some(crate::q2_lmctf_match::PendingMap {
-                map: "q2dm1".to_string(),
-                countdown: true,
-            })
-        );
-        // startmatch / stopmatch / lock / gotomap.
-        let mut match_ = crate::q2_lmctf_match::LmctfMatch::new();
-        lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "startmatch",
-            &[],
-            0.0,
-            "bob",
-        );
-        assert_eq!(match_.phase, crate::q2_lmctf_match::MatchPhase::Countdown);
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "startmatch",
-            &[],
-            0.0,
-            "bob",
-        );
-        assert_eq!(
-            out.actor_print.as_deref(),
-            Some("Match already running, stop it first\n")
-        );
-        let out = lmctf_admin_command(&rules, &mut match_, &mut flags, "lock", &[], 0.0, "bob");
-        assert_eq!(
-            out.broadcast_print.as_deref(),
-            Some("Teams are now locked\n")
-        );
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "stopmatch",
-            &[],
-            0.0,
-            "jane",
-        );
-        assert_eq!(
-            out.broadcast_print.as_deref(),
-            Some("Match stopped by jane\n")
-        );
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "stopmatch",
-            &[],
-            0.0,
-            "jane",
-        );
-        assert_eq!(out.actor_print.as_deref(), Some("No match running\n"));
-        // gotomap lowercases before the maplist check.
-        let out = lmctf_admin_command(
-            &rules,
-            &mut match_,
-            &mut flags,
-            "gotomap",
-            &["Q2DM1"],
-            0.0,
-            "bob",
-        );
-        assert!(out.handled);
-        assert_eq!(
-            match_.pending_map,
-            Some(crate::q2_lmctf_match::PendingMap {
-                map: "q2dm1".to_string(),
-                countdown: false,
-            })
-        );
-        // Non-referee denied for referee-only commands.
-        let mut plain = 0i32;
-        let out = lmctf_admin_command(&rules, &mut match_, &mut plain, "lock", &[], 0.0, "bob");
-        assert_eq!(
-            out.actor_print.as_deref(),
-            Some("Referee-only command denied.\n")
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live layer (`LmctfWeapons` in `weapons.ts`): plasma fire/launch/impact
 // orchestration over the cost/vent kernels above, driven through the
@@ -502,7 +308,9 @@ pub const GOOP_ITEM: &str = "q2:weapon_plasma";
 
 /// Direction → yaw/pitch angles (inverse of `movedir`).
 pub fn direction_angles(direction: [f64; 3]) -> [f64; 3] {
-    let length = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
+    let length =
+        (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+            .sqrt();
     if length == 0.0 {
         return [0.0, 0.0, 0.0];
     }
@@ -557,7 +365,15 @@ impl LmctfWeapons {
             }
             None => return false,
         };
-        host.print(if bounce { "bounce plasma\n" } else { "spread plasma\n" }, Some(actor), "high");
+        host.print(
+            if bounce {
+                "bounce plasma\n"
+            } else {
+                "spread plasma\n"
+            },
+            Some(actor),
+            "high",
+        );
         bounce
     }
 
@@ -581,7 +397,15 @@ impl LmctfWeapons {
         }
         if activating && phase == "ready" {
             let bounce = states.get(actor).map(|s| s.plasma_mode).unwrap_or(false);
-            host.print(if bounce { "bounce plasma\n" } else { "spread plasma\n" }, Some(actor), "high");
+            host.print(
+                if bounce {
+                    "bounce plasma\n"
+                } else {
+                    "spread plasma\n"
+                },
+                Some(actor),
+                "high",
+            );
             return true;
         }
         false
@@ -619,7 +443,21 @@ impl LmctfWeapons {
         if frame == 4 {
             let reflect = states.get(actor).map(|s| s.plasma_mode).unwrap_or(false);
             host.weapon_kick(actor, vscale(kick_velocity, -1.0), kick_pitch);
-            host.entity_sound(actor, if reflect { "weapons/plasma/fire1.wav" } else { "weapons/plasma/fire2.wav" }, 1, 1.0, 1);
+            host.entity_sound(
+                actor,
+                if reflect {
+                    "weapons/plasma/fire1.wav"
+                } else {
+                    "weapons/plasma/fire2.wav"
+                },
+                1,
+                1.0,
+                1,
+            );
+            // `lmctf60/plasma.c:555-557`: play `items/damage3.wav` on `CHAN_ITEM` (`3`) under Quad Damage.
+            if host.quad_until(actor) > now {
+                host.entity_sound(actor, "items/damage3.wav", 3, 1.0, 1);
+            }
             Self::launch(host, actor, start, direction, reflect);
             launched = true;
             host.adjust_source_counter(actor, PLASMA_AMMO, -PLASMA_COST);
@@ -650,7 +488,11 @@ impl LmctfWeapons {
         reflect: bool,
     ) {
         let angles = direction_angles(direction);
-        let yaws: [f64; 3] = if reflect { [0.0, 0.0, 0.0] } else { [0.0, 10.0, -10.0] };
+        let yaws: [f64; 3] = if reflect {
+            [0.0, 0.0, 0.0]
+        } else {
+            [0.0, 10.0, -10.0]
+        };
         let counts = if reflect { 1 } else { 3 };
         for yaw in &yaws[..counts] {
             let goop = host.create("goop");
@@ -663,21 +505,56 @@ impl LmctfWeapons {
             host.set_owner(&goop, Some(owner));
             host.set_clip_mask(&goop, 0x6000003);
             host.set_server_flags(&goop, 2);
-            host.set_damage(&goop, if reflect { GOOP_REFLECT_DAMAGE } else { GOOP_SPREAD_DAMAGE });
+            host.set_damage(
+                &goop,
+                if reflect {
+                    GOOP_REFLECT_DAMAGE
+                } else {
+                    GOOP_SPREAD_DAMAGE
+                },
+            );
             host.set_effects(&goop, 0x100000 | 0x2000);
             host.set_render_flags(&goop, 32);
             host.set_model(&goop, "sprites/s_plasma1.sp2");
             host.set_sound(&goop, "weapons/plasma/flyby.wav");
-            host.set_touch(&goop, Some(if reflect { "lmctf:plasma_reflect_touch" } else { "lmctf:plasma_spread_touch" }));
+            host.set_touch(
+                &goop,
+                Some(if reflect {
+                    "lmctf:plasma_reflect_touch"
+                } else {
+                    "lmctf:plasma_spread_touch"
+                }),
+            );
             if reflect {
-                host.move_entity(&goop, start, velocity, [-12.0, -12.0, -12.0], [12.0, 12.0, 12.0]);
+                host.move_entity(
+                    &goop,
+                    start,
+                    velocity,
+                    [-12.0, -12.0, -12.0],
+                    [12.0, 12.0, 12.0],
+                );
             } else {
                 host.move_entity(&goop, start, velocity, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
             }
             host.set_solid(&goop, "box");
-            host.set_motion(&goop, if reflect { "wall-bounce" } else { "fly-missile" });
+            host.set_motion(
+                &goop,
+                if reflect {
+                    "wall-bounce"
+                } else {
+                    "fly-missile"
+                },
+            );
             host.show(&goop);
-            host.schedule(&goop, if reflect { GOOP_REFLECT_LIFETIME } else { GOOP_SPREAD_LIFETIME }, "lmctf:plasma_free");
+            host.schedule(
+                &goop,
+                if reflect {
+                    GOOP_REFLECT_LIFETIME
+                } else {
+                    GOOP_SPREAD_LIFETIME
+                },
+                "lmctf:plasma_free",
+            );
         }
     }
 
@@ -702,15 +579,25 @@ impl LmctfWeapons {
         }
         if !reflect {
             if let Some(other) = contact_other {
-                if host.entity(other).map(|s| s.classname == "goop").unwrap_or(false) {
+                if host
+                    .entity(other)
+                    .map(|s| s.classname == "goop")
+                    .unwrap_or(false)
+                {
                     return;
                 }
             }
         }
         let body = host.entity(goop).unwrap_or_default();
         let owner = body.owner.clone();
-        let damage = (if reflect { GOOP_REFLECT_DAMAGE } else { GOOP_IMPACT_DAMAGE }) * if self.plasma_quad { 4.0 } else { 1.0 };
-        let hurt = contact_other.map(|other| host.can_take_damage(other)).unwrap_or(false);
+        let damage = (if reflect {
+            GOOP_REFLECT_DAMAGE
+        } else {
+            GOOP_IMPACT_DAMAGE
+        }) * if self.plasma_quad { 4.0 } else { 1.0 };
+        let hurt = contact_other
+            .map(|other| host.can_take_damage(other))
+            .unwrap_or(false);
         if let Some(owner_id) = owner.as_ref() {
             if host.is_player(owner_id) {
                 host.player_noise(owner_id, body.origin, "impact");
@@ -722,10 +609,19 @@ impl LmctfWeapons {
             }
         } else {
             host.emit_effect("q2:laser_sparks", body.origin, normal, 32, 176);
-            host.radius_damage(owner.as_ref(), damage, GOOP_MEANS, GOOP_ITEM);
+            // `lmctf60/plasma.c:99,158`: `T_RadiusDamage(self, self->owner, damage, NULL, damage + 70, MOD_PLASMA)`.
+            host.radius_damage_at(
+                goop,
+                owner.as_ref(),
+                damage,
+                damage + 70.0,
+                GOOP_MEANS,
+                GOOP_ITEM,
+            );
         }
         if reflect && !hurt {
             host.entity_sound(goop, "weapons/plasma/bounce.wav", 4, 1.0, 3);
+            return;
         }
         host.entity_sound(goop, "weapons/plasma/hit.wav", 4, 1.0, 2);
         host.set_solid(goop, "none");

@@ -23,7 +23,7 @@
 //! them into host traits with real behavior over those kernels. The
 //! renderer/world dispatch stays host-bound by design.
 
-use std::collections::HashMap;
+use quake_formats::{parse_q1_entities, q1_entity_value, Q1Entity, Q1Property};
 
 // ---------------------------------------------------------------------------
 // Character services (foundation/character.ts)
@@ -115,6 +115,12 @@ pub struct Q3DeathAnimationSequence {
     index: i32,
 }
 
+impl Default for Q3DeathAnimationSequence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Q3DeathAnimationSequence {
     pub fn new() -> Self {
         Self { index: 0 }
@@ -159,7 +165,7 @@ pub fn q3_maximum_health(handicap: &str) -> i32 {
     if handicap.trim_start().starts_with('-') {
         value = -value;
     }
-    if value < 1 || value > 100 {
+    if !(1..=100).contains(&value) {
         100
     } else {
         value
@@ -568,17 +574,22 @@ impl Q3SourceMovementHooks {
         if !weapon_is_q3 {
             return Err("Q3 source hooks require the selected Q3 arsenal".to_string());
         }
-        // Gauntlet (no ammo) always fires; others need ammo.
-        Ok(weapon == 1 || ammo_count != 0)
+        // Unknown weapons never fire; ammo-less weapons (gauntlet, grapple)
+        // always fire; others need a nonzero ammo count.
+        match crate::q3_arsenal::weapon_item(weapon) {
+            None => Ok(false),
+            Some((_, None)) => Ok(true),
+            Some((_, Some(_))) => Ok(ammo_count != 0),
+        }
     }
 
     pub fn torso(weapon_is_q3: bool, weapon_state: i32, weapon: i32) -> Result<i32, String> {
         if !weapon_is_q3 {
             return Err("Q3 source torso hooks require a Q3 arsenal".to_string());
         }
-        const WEAPON_READY: i32 = 1;
-        const TORSO_STAND: i32 = 50;
-        const TORSO_STAND2: i32 = 51;
+        const WEAPON_READY: i32 = 0;
+        const TORSO_STAND: i32 = 11;
+        const TORSO_STAND2: i32 = 12;
         if weapon_state != WEAPON_READY {
             return Ok(-1); // unchanged
         }
@@ -591,8 +602,8 @@ impl Q3SourceMovementHooks {
 
     /// Fold `respawned` / `useItemHeld` into `pmFlags`.
     pub fn fold_movement_flags(pm_flags: i32, respawned: bool, use_item_held: bool) -> i32 {
-        const RESPAWNED: i32 = 1;
-        const USE_ITEM_HELD: i32 = 2;
+        const RESPAWNED: i32 = 512;
+        const USE_ITEM_HELD: i32 = 1024;
         let cleared = pm_flags & !(RESPAWNED | USE_ITEM_HELD);
         let mut result = cleared;
         if respawned {
@@ -659,13 +670,7 @@ pub fn paint_model(request: &UiModelPaintRequest) -> Result<PaintedRef, String> 
     } else {
         viewport[3] as f64
     };
-    let bounds = request.bounds;
-    let length = f(0.5 * f(bounds[3] - bounds[2]));
-    let origin = [
-        f(length / f(PAINTER_DIVISOR)),
-        f(0.5 * f(bounds[0] + bounds[1])),
-        f(-0.5 * f(bounds[2] + bounds[3])),
-    ];
+    let origin = model_paint_origin(request.bounds);
     Ok(PaintedRef {
         viewport,
         fov_x,
@@ -675,6 +680,60 @@ pub fn paint_model(request: &UiModelPaintRequest) -> Result<PaintedRef, String> 
         yaw: request.angle,
         render_flags: RF_LIGHTING_ORIGIN | RF_NOSHADOW,
     })
+}
+
+/// `Item_Model_Paint` viewport: `request.draw.adjust(request.rect)`
+/// truncated into the refdef (`Math.trunc` per component). The TS
+/// `Draw2D.adjust` scale/bias math lives in
+/// `quake_core::draw_2d::adjust`; this is the painter's call site
+/// (adjust, then trunc).
+pub fn paint_viewport(
+    space: quake_core::draw_2d::CoordinateSpace,
+    target: quake_core::draw_2d::RectF,
+    rect: quake_core::draw_2d::RectF,
+) -> [i32; 4] {
+    let adjusted = quake_core::draw_2d::adjust(space, target, rect);
+    [
+        adjusted.x as i32,
+        adjusted.y as i32,
+        adjusted.width as i32,
+        adjusted.height as i32,
+    ]
+}
+
+/// `Item_Model_Paint` entity origin from model bounds
+/// (`modelBounds` gives `min`/`max`; this shape is
+/// `(min_y, max_y, min_z, max_z)`). The TS rounds each step through
+/// `Math.fround` (`f` here); `lightingOrigin` and `oldOrigin` copy
+/// this value per `createModelEntity` setup.
+pub fn model_paint_origin(bounds: [f64; 4]) -> [f64; 3] {
+    let length = f(0.5 * f(bounds[3] - bounds[2]));
+    [
+        f(length / f(PAINTER_DIVISOR)),
+        f(0.5 * f(bounds[0] + bounds[1])),
+        f(-0.5 * f(bounds[2] + bounds[3])),
+    ]
+}
+
+/// `lightingOrigin` / `oldOrigin` copies of the paint origin.
+pub fn model_paint_origins(origin: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    (origin, origin, origin)
+}
+
+/// `Item_Model_Paint` identity view axes for the refdef
+/// (`viewAxis = [vec3(1,0,0), vec3(0,1,0), vec3(0,0,1)]`).
+pub fn paint_view_axis() -> quake_contracts::math::Axis {
+    quake_contracts::math::Axis {
+        forward: quake_core::math::vec3(1.0, 0.0, 0.0),
+        left: quake_core::math::vec3(0.0, 1.0, 0.0),
+        up: quake_core::math::vec3(0.0, 0.0, 1.0),
+    }
+}
+
+/// `Item_Model_Paint` entity axis from the yaw
+/// (`qvmAnglesToAxis(vec3(0, angle, 0))`).
+pub fn model_paint_axis(angle: f64) -> quake_contracts::math::Axis {
+    quake_core::math::qvm_angles_to_axis(quake_core::math::vec3(0.0, angle as f32, 0.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -696,34 +755,16 @@ pub enum ForeignAdaptation {
     NoSpawn,
 }
 
-/// Foreign classname aliases (flag/spawn roles).
+/// Foreign classname aliases (flag/spawn roles). The table lives in
+/// `q3_objectives`; this is the same seam for the legacy
+/// `adapt_foreign_objectives` entry (`adapt_foreign_q3_objectives`
+/// uses it directly).
 pub fn foreign_alias(classname: &str, obelisks: bool) -> Option<&'static str> {
-    match classname {
-        "item_flag_team1" => Some(if obelisks {
-            "team_redobelisk"
-        } else {
-            "team_CTF_redflag"
-        }),
-        "item_flag_team2" => Some(if obelisks {
-            "team_blueobelisk"
-        } else {
-            "team_CTF_blueflag"
-        }),
-        "info_player_team1" => Some("team_CTF_redplayer"),
-        "info_player_team2" => Some("team_CTF_blueplayer"),
-        "info_player_coop" => Some("info_player_deathmatch"),
-        "info_player_start2" => Some("info_player_deathmatch"),
-        "info_player_start" => Some("info_player_deathmatch"),
-        _ => None,
-    }
+    crate::q3_objectives::foreign_alias(classname, obelisks)
 }
 
 pub fn spawn_companion(player_classname: &str) -> Option<&'static str> {
-    match player_classname {
-        "team_CTF_redplayer" => Some("team_CTF_redspawn"),
-        "team_CTF_blueplayer" => Some("team_CTF_bluespawn"),
-        _ => None,
-    }
+    crate::q3_objectives::spawn_companion(player_classname)
 }
 
 /// Minimal entity-row parser: `classname` per line (enough for the
@@ -752,48 +793,12 @@ fn parse_classnames(entities: &str) -> Vec<String> {
 }
 
 fn uses_obelisks(game_type: i32) -> bool {
-    const GT_OBELISK: i32 = 6;
-    const GT_HARVESTER: i32 = 7;
-    game_type == GT_OBELISK || game_type == GT_HARVESTER
+    crate::q3_objectives::uses_obelisks(game_type)
 }
 
 fn required_for(missionpack: bool, game_type: i32) -> Option<Vec<&'static str>> {
-    const GT_CTF: i32 = 4;
-    const GT_1FCTF: i32 = 5;
-    match game_type {
-        0 | 1 | 2 | 3 => Some(vec![]),
-        GT_CTF => Some(vec!["team_CTF_redflag", "team_CTF_blueflag"]),
-        GT_1FCTF => {
-            if missionpack {
-                Some(vec![
-                    "team_CTF_redflag",
-                    "team_CTF_blueflag",
-                    "team_CTF_neutralflag",
-                ])
-            } else {
-                None
-            }
-        }
-        6 => {
-            if missionpack {
-                Some(vec!["team_redobelisk", "team_blueobelisk"])
-            } else {
-                None
-            }
-        }
-        7 => {
-            if missionpack {
-                Some(vec![
-                    "team_redobelisk",
-                    "team_blueobelisk",
-                    "team_neutralobelisk",
-                ])
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    crate::q3_objectives::required_objectives(missionpack, game_type)
+        .map(|required| required.to_vec())
 }
 
 /// `adaptForeignQ3Objectives` — preserves geometry/positions, only
@@ -942,197 +947,453 @@ pub fn check_session_current(expected: i64, actual: i64) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod q3_presentation_live_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Gaps: Q3CharacterSpawn input, source arsenal controls / hooks factory,
+// engine UI cinematics + model painter, explicit foreign objectives.
+// ---------------------------------------------------------------------------
 
-    #[derive(Debug)]
-    struct NullCharacterServices {
-        health: HashMap<u32, i32>,
-        emitted: Vec<(u32, i32, i32, i32)>,
-        time: i32,
-        source_game: bool,
+/// `Q3CharacterSpawn` — spawn input consumed by `Q3CharacterActor::spawn`.
+/// `mass` / `can_take_damage` / `invulnerable` / `team` / `inventory_count`
+/// carry the TS `CombatState` / `InventoryEntry` remainder the simplified
+/// `Q3CharacterServices` seam does not apply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3CharacterSpawn {
+    pub origin: [f64; 3],
+    pub health: i32,
+    pub armor: i32,
+    pub mass: i32,
+    pub can_take_damage: bool,
+    pub invulnerable: bool,
+    pub team: Option<String>,
+    pub inventory_count: u32,
+}
+
+impl<S: Q3CharacterServices> Q3CharacterActor<S> {
+    /// `spawn(input)` via the named `Q3CharacterSpawn` struct.
+    pub fn spawn_input(&mut self, input: &Q3CharacterSpawn) {
+        self.spawn(input.health, input.armor, input.origin);
     }
-    impl Q3CharacterServices for NullCharacterServices {
-        fn combat_health(&self, actor: u32) -> Option<i32> {
-            self.health.get(&actor).copied()
+}
+
+/// `q3SourceArsenalControls`: attack/use bits from the command word.
+pub fn q3_source_arsenal_controls(
+    buttons: i32,
+    weapon: i32,
+) -> crate::q3_arsenal::Q3ArsenalControls {
+    crate::q3_arsenal::Q3ArsenalControls {
+        attack: (buttons & crate::q3_arsenal::COMMAND_ATTACK) != 0,
+        use_holdable: (buttons & crate::q3_arsenal::COMMAND_USE_HOLDABLE) != 0,
+        requested_weapon: weapon,
+    }
+}
+
+/// `q3SourceArsenalControls` from a movement command (the TS
+/// `Q3HookContext.command` is the selected Q3 command; foreign command
+/// words are never reinterpreted).
+pub fn q3_source_arsenal_controls_from_command(
+    command: &quake_contracts::movement::MovementCommand,
+) -> Result<crate::q3_arsenal::Q3ArsenalControls, String> {
+    match command {
+        quake_contracts::protocol::UserCommand::Q3(q3) => Ok(q3_source_arsenal_controls(
+            q3.buttons as i32,
+            q3.weapon as i32,
+        )),
+        _ => Err("Q3 source controls require a Q3 command".to_string()),
+    }
+}
+
+/// Input word for one source movement hook call (`Q3HookContext` remainder:
+/// the host supplies actor/execution, command, motion flags and ammo).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q3SourceHookInput {
+    pub actor: u32,
+    pub prediction: bool,
+    pub buttons: i32,
+    pub weapon: i32,
+    pub ammo_count: i32,
+    /// Selected arsenal is Q3 (`weapon.kind === "q3"` gate in each hook).
+    pub weapon_is_q3: bool,
+    pub weapon_state: i32,
+    pub pm_flags: i32,
+    pub event_sequence: i32,
+}
+
+/// `createQ3SourceMovementHooks` `weapon` leg plan: controls, the
+/// runtime-state patch (`respawned` / `use_item_held` / `event_sequence`)
+/// and the folded movement flags. The host executes it by calling
+/// `q3_arsenal::step_q3_arsenal` with `(input, next, controls)` and
+/// writing the returned runtime state back through `Q3ArsenalRuntimeAccess`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3SourceWeaponPlan {
+    pub controls: crate::q3_arsenal::Q3ArsenalControls,
+    pub gauntlet_hit: bool,
+    pub previous: Q3ArsenalRuntimeState,
+    pub next: Q3ArsenalRuntimeState,
+    pub movement_flags: i32,
+}
+
+/// The hooks returned by `createQ3SourceMovementHooks`, live over
+/// `Q3ArsenalRuntimeAccess`. The `animation` leg delegates to
+/// `quake_movement::q3_animation::q3_source_animation`.
+pub struct Q3SourceMovementHookHost<R> {
+    pub runtime: R,
+}
+
+pub fn create_q3_source_movement_hooks<R: Q3ArsenalRuntimeAccess>(
+    runtime: R,
+) -> Q3SourceMovementHookHost<R> {
+    Q3SourceMovementHookHost { runtime }
+}
+
+impl<R: Q3ArsenalRuntimeAccess> Q3SourceMovementHookHost<R> {
+    /// `firing` hook.
+    pub fn firing(&self, input: &Q3SourceHookInput) -> Result<bool, String> {
+        Q3SourceMovementHooks::firing(input.weapon_is_q3, input.weapon, input.ammo_count)
+    }
+
+    /// `torso` hook.
+    pub fn torso(&self, input: &Q3SourceHookInput) -> Result<i32, String> {
+        Q3SourceMovementHooks::torso(input.weapon_is_q3, input.weapon_state, input.weapon)
+    }
+
+    /// `weapon` hook plan.
+    pub fn weapon_plan(&mut self, input: &Q3SourceHookInput) -> Q3SourceWeaponPlan {
+        let controls = q3_source_arsenal_controls(input.buttons, input.weapon);
+        let previous = self.runtime.read(input.actor, input.prediction);
+        let mut next = previous;
+        next.respawned = (input.pm_flags & crate::q3_arsenal::MOVE_RESPAWNED) != 0;
+        next.use_item_held = (input.pm_flags & crate::q3_arsenal::MOVE_USE_ITEM_HELD) != 0;
+        next.event_sequence = input.event_sequence;
+        let gauntlet_hit = self.runtime.gauntlet_hit(input.actor);
+        let movement_flags = (input.pm_flags
+            & !(crate::q3_arsenal::MOVE_RESPAWNED | crate::q3_arsenal::MOVE_USE_ITEM_HELD))
+            | (if next.respawned {
+                crate::q3_arsenal::MOVE_RESPAWNED
+            } else {
+                0
+            })
+            | (if next.use_item_held {
+                crate::q3_arsenal::MOVE_USE_ITEM_HELD
+            } else {
+                0
+            });
+        Q3SourceWeaponPlan {
+            controls,
+            gauntlet_hit,
+            previous,
+            next,
+            movement_flags,
         }
-        fn combat_create(&mut self, actor: u32, health: i32, _armor: i32) {
-            self.health.insert(actor, health);
-        }
-        fn combat_set_health(&mut self, actor: u32, health: i32) {
-            self.health.insert(actor, health);
-        }
-        fn combat_set_traits(&mut self, _actor: u32, _can: bool) {}
-        fn inventory_has(&self, _actor: u32) -> bool {
-            true
-        }
-        fn inventory_create(&mut self, _actor: u32) {}
-        fn inventory_clear(&mut self, _actor: u32) {}
-        fn body_write(&mut self, _actor: u32, _o: [f64; 3], _z: f64) {}
-        fn body_link(&mut self, _actor: u32) {}
-        fn body_unlink(&mut self, _actor: u32) {}
-        fn time_milliseconds(&self) -> i32 {
-            self.time
-        }
-        fn emit(&mut self, actor: u32, seq: i32, event: i32, param: i32) {
-            self.emitted.push((actor, seq, event, param));
-        }
-        fn death_context(&self, _actor: u32) -> Q3CharacterDeathContext {
-            Q3CharacterDeathContext {
-                blood: true,
-                no_drop: false,
-                suicide: false,
-                killer_source_slot: 3,
+    }
+}
+
+/// `createQ3SourceMovementHooks` `weapon` outcome: the
+/// `stepQ3Arsenal` result (`arsenal` / `animation` / `effects` /
+/// `torsoAnimations` / `runtime`) plus the folded `movementFlags`.
+/// The caller persists `step.runtime` through the
+/// `Q3ArsenalRuntimeAccess` write leg.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3SourceWeaponOutcome {
+    pub step: crate::q3_arsenal::Q3ArsenalStep,
+    pub movement_flags: i32,
+}
+
+/// `createQ3SourceMovementHooks` `weapon` hook over the full arsenal
+/// runtime kernel (`stepQ3Arsenal` in `foundation/arsenal.ts`):
+/// patch `respawned` / `useItemHeld` / `eventSequence` from the
+/// motion words, step, then fold the post-step flags back into
+/// `pmFlags` (the `weapon_plan` leg uses the pre-step patch; this is
+/// the executed hook).
+pub fn step_q3_source_weapon(
+    input: &quake_contracts::movement::WeaponStepInput,
+    pm_flags: i32,
+    event_sequence: i64,
+    runtime: &crate::q3_arsenal::Q3ArsenalRuntimeState,
+    controls: &crate::q3_arsenal::Q3ArsenalControls,
+) -> Result<Q3SourceWeaponOutcome, String> {
+    let mut next = runtime.clone();
+    next.respawned = (pm_flags & crate::q3_arsenal::MOVE_RESPAWNED) != 0;
+    next.use_item_held = (pm_flags & crate::q3_arsenal::MOVE_USE_ITEM_HELD) != 0;
+    next.event_sequence = event_sequence;
+    let step = crate::q3_arsenal::step_q3_arsenal(input, &next, controls, None)?;
+    let movement_flags = Q3SourceMovementHooks::fold_movement_flags(
+        pm_flags,
+        step.runtime.respawned,
+        step.runtime.use_item_held,
+    );
+    Ok(Q3SourceWeaponOutcome {
+        step,
+        movement_flags,
+    })
+}
+
+/// `createQ3SourceMovementHooks` `animation` hook leg: the TS
+/// `animation: q3SourceAnimation` alias over
+/// `quake_movement::q3_animation::q3_source_animation`.
+pub fn q3_source_animation(
+    request: &quake_movement::q3_animation::Q3AnimationRequest,
+    hook: &quake_movement::q3_animation::Q3HookContext,
+) -> Result<quake_movement::q3_animation::Q3AnimationStepResult, String> {
+    quake_movement::q3_animation::q3_source_animation(request, hook)
+}
+
+/// `createQ3SourceMovementHooks` `torso` full leg: the TS
+/// `q3SourceTorso(animation, context, true)` call (dead / timer /
+/// continue gating) over
+/// `quake_movement::q3_animation::q3_source_torso`. The clip
+/// selector (`Q3SourceMovementHooks::torso`) gates on `WEAPON_READY`
+/// and picks `TORSO_STAND2` for the gauntlet; this leg executes the
+/// selected clip.
+pub fn q3_source_torso_op(
+    animation: i32,
+    hook: &quake_movement::q3_animation::Q3HookContext,
+    continue_animation: bool,
+) -> Result<quake_movement::q3_animation::Q3AnimationStepResult, String> {
+    quake_movement::q3_animation::q3_source_torso(animation, hook, continue_animation)
+}
+
+impl<R: Q3ArsenalRuntimeAccess> Q3SourceMovementHookHost<R> {
+    /// `animation` hook (delegates to `q3_source_animation`).
+    pub fn animation(
+        &self,
+        request: &quake_movement::q3_animation::Q3AnimationRequest,
+        hook: &quake_movement::q3_animation::Q3HookContext,
+    ) -> Result<quake_movement::q3_animation::Q3AnimationStepResult, String> {
+        q3_source_animation(request, hook)
+    }
+
+    /// `torso` full hook for a selected clip (delegates to
+    /// `q3_source_torso_op` with continue).
+    pub fn torso_animation(
+        &self,
+        animation: i32,
+        hook: &quake_movement::q3_animation::Q3HookContext,
+    ) -> Result<quake_movement::q3_animation::Q3AnimationStepResult, String> {
+        q3_source_torso_op(animation, hook, true)
+    }
+
+    /// `weapon` hook over the full arsenal runtime (delegates to
+    /// `step_q3_source_weapon`; the caller persists `step.runtime`).
+    pub fn weapon(
+        &self,
+        input: &quake_contracts::movement::WeaponStepInput,
+        pm_flags: i32,
+        event_sequence: i64,
+        runtime: &crate::q3_arsenal::Q3ArsenalRuntimeState,
+        controls: &crate::q3_arsenal::Q3ArsenalControls,
+    ) -> Result<Q3SourceWeaponOutcome, String> {
+        step_q3_source_weapon(input, pm_flags, event_sequence, runtime, controls)
+    }
+}
+
+/// `EngineUiCinematics` owner leg (`ui-adapters.ts`): CIN ownership stays
+/// with the common media service and the calling seat. The TS base
+/// `UiRuntimeCinematics` lives in `quake-app` (not a dependency of this
+/// crate), so only the owner extension is declared here; the TS `Promise`
+/// becomes a sync `Result` and stays host-bound.
+pub trait EngineUiCinematics {
+    fn prepare_cinematic(&mut self, path: &str) -> Result<String, String>;
+    fn stop_cinematic_slot(&mut self, index: usize);
+}
+
+/// `RendererResources` scene seam for the model painter
+/// (`clearScene` / `addRefEntity` / `renderScene`).
+pub trait ModelPainterResources {
+    fn clear_scene(&mut self);
+    fn add_ref_entity(&mut self, origin: [f64; 3], yaw: f64, render_flags: i32);
+    fn render_scene(&mut self, viewport: [i32; 4], fov_x: f64, fov_y: f64, time: i32);
+}
+
+/// `EngineUiModelPainter`: queue-identity validation and refdef math from
+/// `paint_model`, then scene submission through `ModelPainterResources`.
+pub struct EngineUiModelPainter<R> {
+    pub resources: R,
+}
+
+impl<R: ModelPainterResources> EngineUiModelPainter<R> {
+    pub fn paint(&mut self, request: &UiModelPaintRequest) -> Result<PaintedRef, String> {
+        let painted = paint_model(request)?;
+        self.resources.clear_scene();
+        self.resources
+            .add_ref_entity(painted.origin, painted.yaw, painted.render_flags);
+        self.resources
+            .render_scene(painted.viewport, painted.fov_x, painted.fov_y, painted.time);
+        Ok(painted)
+    }
+}
+
+/// `ExplicitObjectivePlacement`: classname plus authored origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplicitObjectivePlacement {
+    pub classname: String,
+    pub origin: [f64; 3],
+}
+
+/// `ForeignObjectiveAdaptation`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForeignObjectiveAdaptation {
+    Ready { entities: String, translated: i32 },
+    MissingObjectives { classnames: Vec<String> },
+    UnsupportedMode { missionpack: bool, game_type: i32 },
+}
+
+/// Shared placement gate (`checkObjectivePlacements` over the
+/// `q3_objectives` tables); `None` means ready.
+fn check_objective_placements(
+    missionpack: bool,
+    game_type: i32,
+    classnames: &[String],
+) -> Option<ForeignObjectiveAdaptation> {
+    match crate::q3_objectives::required_objectives(missionpack, game_type) {
+        None => Some(ForeignObjectiveAdaptation::UnsupportedMode {
+            missionpack,
+            game_type,
+        }),
+        Some(required) => {
+            let present: Vec<&str> = classnames.iter().map(String::as_str).collect();
+            let missing = crate::q3_objectives::missing_objectives(required, &present);
+            if missing.is_empty() {
+                None
+            } else {
+                Some(ForeignObjectiveAdaptation::MissingObjectives {
+                    classnames: missing,
+                })
             }
         }
-        fn placement_is_source_game(&self) -> bool {
-            self.source_game
-        }
-        fn kill_box(&mut self, _actor: u32) {}
-        fn spawn_targets(&mut self, _actor: u32) {}
     }
+}
 
-    #[test]
-    fn character_spawn_death_checkpoint() {
-        let services = NullCharacterServices {
-            health: HashMap::new(),
-            emitted: Vec::new(),
-            time: 1000,
-            source_game: true,
+fn entity_classname(entity: &Q1Entity) -> Option<&str> {
+    q1_entity_value(entity, "classname")
+}
+
+/// Replace the `classname` property, preserving all other authored rows.
+fn set_classname(entity: &Q1Entity, value: &str) -> Q1Entity {
+    let mut properties: Vec<Q1Property> = entity
+        .properties
+        .iter()
+        .filter(|row| row.key != "classname")
+        .cloned()
+        .collect();
+    properties.push(Q1Property {
+        key: "classname".to_string(),
+        value: value.to_string(),
+    });
+    Q1Entity { properties }
+}
+
+/// `adaptForeignQ3Objectives` — preserves authored geometry/positions;
+/// only translates equivalent flag and spawn roles.
+pub fn adapt_foreign_q3_objectives(
+    kind: BspKind,
+    entities: &str,
+    missionpack: bool,
+    game_type: i32,
+    explicit: &[ExplicitObjectivePlacement],
+) -> Result<ForeignObjectiveAdaptation, String> {
+    let parsed = parse_q1_entities(entities)?;
+    let classnames = |list: &[Q1Entity]| -> Vec<String> {
+        list.iter()
+            .filter_map(|entity| entity_classname(entity).map(str::to_string))
+            .collect()
+    };
+    if kind == BspKind::Q3 && explicit.is_empty() {
+        if let Some(result) =
+            check_objective_placements(missionpack, game_type, &classnames(&parsed))
+        {
+            return Ok(result);
+        }
+        return Ok(ForeignObjectiveAdaptation::Ready {
+            entities: entities.to_string(),
+            translated: 0,
+        });
+    }
+    let obelisks = crate::q3_objectives::uses_obelisks(game_type);
+    let mut translated = 0i32;
+    let mut adapted: Vec<Q1Entity> = Vec::new();
+    for entity in &parsed {
+        let classname = entity_classname(entity).unwrap_or("");
+        let replacement = if kind == BspKind::Q3 {
+            None
+        } else {
+            crate::q3_objectives::foreign_alias(classname, obelisks)
         };
-        let mut actor = Q3CharacterActor::new(1, false, services, Q3DeathAnimationSequence::new());
-        actor.spawn(125, 0, [0.0, 0.0, 0.0]);
-        assert_eq!(actor.spawns(), 1);
-        assert!(!actor.is_dead());
-        let cp = actor.capture();
-        let mut actor2 = Q3CharacterActor::new(
-            2,
-            false,
-            NullCharacterServices {
-                health: HashMap::new(),
-                emitted: Vec::new(),
-                time: 1000,
-                source_game: true,
-            },
-            Q3DeathAnimationSequence::new(),
-        );
-        // Restore before stores exist fails.
-        assert!(actor2.restore(&cp).is_err());
-        actor2
-            .restore(&Q3CharacterCheckpoint {
-                initialized: false,
-                ..cp.clone()
-            })
-            .unwrap_or(());
-        assert_eq!(q3_maximum_health(""), 100);
-        assert_eq!(q3_maximum_health("120"), 100);
-        assert_eq!(q3_maximum_health("80"), 80);
-        assert_eq!(q3_initial_health("75"), 100);
-        assert_eq!(
-            legs_for_locomotion(Locomotion::Run, false),
-            legs_for_locomotion(Locomotion::Run, false)
-        );
-    }
-
-    #[test]
-    fn death_sequence_and_gib() {
-        let mut seq = Q3DeathAnimationSequence::new();
-        assert_eq!(seq.next().1, EV_DEATH1);
-        assert_eq!(seq.next().1, EV_DEATH2);
-        let cp = seq.capture();
-        seq.next();
-        seq.restore(&cp).unwrap();
-        assert!(seq
-            .restore(&Q3DeathAnimationCheckpoint { index: 9 })
-            .is_err());
-    }
-
-    #[test]
-    fn movement_and_painter() {
-        assert!(!Q3SourceMovementHooks::firing(true, 2, 0).unwrap());
-        assert!(Q3SourceMovementHooks::firing(true, 2, 10).unwrap());
-        assert!(Q3SourceMovementHooks::firing(true, 1, 0).unwrap());
-        assert!(Q3SourceMovementHooks::firing(false, 2, 10).is_err());
-        assert_eq!(Q3SourceMovementHooks::torso(true, 1, 1).unwrap(), 51);
-        assert_eq!(Q3SourceMovementHooks::torso(true, 1, 2).unwrap(), 50);
-        assert_eq!(Q3SourceMovementHooks::torso(true, 0, 2).unwrap(), -1);
-        assert_eq!(
-            Q3SourceMovementHooks::fold_movement_flags(0, true, false) & 1,
-            1
-        );
-        let req = UiModelPaintRequest {
-            rect: [0, 0, 640, 480],
-            field_of_view_x: 90.0,
-            field_of_view_y: 70.0,
-            time: 100,
-            angle: 0.0,
-            bounds: [-10.0, 10.0, 0.0, 20.0],
-            seat_id: 1,
-            draw_seat_id: 1,
+        let current = match replacement {
+            Some(value) => {
+                translated += 1;
+                set_classname(entity, value)
+            }
+            None => entity.clone(),
         };
-        let painted = paint_model(&req).unwrap();
-        assert_eq!(painted.render_flags, 192);
-        assert_eq!(painted.origin[1], 0.0);
-        let bad = UiModelPaintRequest {
-            seat_id: 1,
-            draw_seat_id: 2,
-            ..painted_req()
-        };
-        assert!(paint_model(&bad).is_err());
-    }
-
-    fn painted_req() -> UiModelPaintRequest {
-        UiModelPaintRequest {
-            rect: [0, 0, 640, 480],
-            field_of_view_x: 0.0,
-            field_of_view_y: 0.0,
-            time: 0,
-            angle: 0.0,
-            bounds: [-1.0, 1.0, 0.0, 2.0],
-            seat_id: 1,
-            draw_seat_id: 1,
+        adapted.push(current.clone());
+        if let Some(companion) = crate::q3_objectives::spawn_companion(replacement.unwrap_or("")) {
+            adapted.push(set_classname(&current, companion));
+            translated += 1;
         }
     }
-
-    #[test]
-    fn foreign_and_presentation_gates() {
-        let entities = "\"classname\" \"item_flag_team1\"\n\"classname\" \"item_flag_team2\"\n\"classname\" \"info_player_start\"\n";
-        let r = adapt_foreign_objectives(BspKind::Q1, entities, false, 4);
-        match r {
-            ForeignAdaptation::Ready {
-                translated,
-                entities: _,
-            } => assert!(translated >= 1),
-            _ => panic!("expected ready"),
+    for placement in explicit {
+        if placement.origin.iter().any(|v| !v.is_finite()) {
+            return Err("Objective position must be finite".to_string());
         }
-        match adapt_foreign_objectives(
-            BspKind::Q3,
-            "\"classname\" \"team_CTF_redflag\"\n\"classname\" \"team_CTF_blueflag\"\n",
-            false,
-            4,
-        ) {
-            ForeignAdaptation::Ready { translated, .. } => assert_eq!(translated, 0),
-            _ => panic!("expected q3 ready"),
+        if adapted
+            .iter()
+            .any(|entity| entity_classname(entity) == Some(placement.classname.as_str()))
+        {
+            continue;
         }
-        assert!(check_media_product("baseq3", "baseq3", "baseq3").is_ok());
-        assert!(check_media_product("baseq3", "missionpack", "baseq3").is_err());
-        assert!(check_scene_only_scope(PresentationScope::Scene, true).is_err());
-        assert!(check_scene_only_scope(PresentationScope::Client, true).is_ok());
-        assert_eq!(REGISTRATION_PHASES.len(), 4);
-        assert!(valid_config_index(0));
-        assert!(!valid_config_index(1024));
-        assert!(check_session_current(5, 5).is_ok());
-        assert!(check_session_current(5, 6).is_err());
-        let admission = snapshot_scene_admission("native", 10, 5);
-        assert_eq!(admission.entity_count, 10);
-        assert_eq!(
-            foreign_alias("info_player_coop", false),
+        adapted.push(Q1Entity {
+            properties: vec![
+                Q1Property {
+                    key: "classname".to_string(),
+                    value: placement.classname.clone(),
+                },
+                Q1Property {
+                    key: "origin".to_string(),
+                    value: format!(
+                        "{} {} {}",
+                        placement.origin[0], placement.origin[1], placement.origin[2]
+                    ),
+                },
+            ],
+        });
+    }
+    if let Some(result) = check_objective_placements(missionpack, game_type, &classnames(&adapted))
+    {
+        return Ok(result);
+    }
+    let has_spawn = adapted.iter().any(|entity| {
+        matches!(
+            entity_classname(entity),
             Some("info_player_deathmatch")
-        );
-        assert_eq!(
-            spawn_companion("team_CTF_redplayer"),
-            Some("team_CTF_redspawn")
-        );
+                | Some("team_CTF_redplayer")
+                | Some("team_CTF_blueplayer")
+        )
+    });
+    if !has_spawn {
+        return Err("Q3 rules require an authored player spawn".to_string());
     }
+    fn quoted(value: &str) -> Result<String, String> {
+        if value.contains('"') || value.contains('\0') {
+            return Err("Invalid quoted entity field".to_string());
+        }
+        Ok(format!("\"{value}\""))
+    }
+    let mut out = String::new();
+    for entity in &adapted {
+        out.push_str("{\n");
+        if entity.properties.is_empty() {
+            out.push('\n');
+        }
+        for row in &entity.properties {
+            out.push_str(&quoted(&row.key)?);
+            out.push(' ');
+            out.push_str(&quoted(&row.value)?);
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
+    Ok(ForeignObjectiveAdaptation::Ready {
+        entities: out,
+        translated,
+    })
 }

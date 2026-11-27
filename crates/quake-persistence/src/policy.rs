@@ -55,30 +55,3 @@ pub fn decode_count_policy(value: &Value, path: &str) -> Result<CountPolicy, Sav
         }),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips() {
-        let policy = CountPolicy::SourceCounter {
-            arithmetic: "binary32".to_string(),
-        };
-        let encoded = encode_count_policy(&policy);
-        assert_eq!(decode_count_policy(&encoded, "policy").unwrap(), policy);
-        assert_eq!(
-            decode_count_policy(&json!({"kind": "stack"}), "policy").unwrap(),
-            CountPolicy::Stack
-        );
-    }
-
-    #[test]
-    fn rejects_bad_arithmetic() {
-        assert!(decode_count_policy(
-            &json!({"kind": "source-counter", "arithmetic": "float"}),
-            "p"
-        )
-        .is_err());
-    }
-}

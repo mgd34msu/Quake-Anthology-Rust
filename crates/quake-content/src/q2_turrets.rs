@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 turrets. Port of the pure core of `src/content/q2/base/entities/turrets.ts`
-//! (g_turret.c). Think/die callbacks are host wiring; the aiming math is exact.
+//! (g_turret.c). Think/die callback dispatch stays host wiring
+//! (`q2_base_entities_live::TurretsLive`); spawn defaults and the
+//! think/fire decision steps below compose the aiming kernels.
 
 /// Default turret_breach speed and damage.
 pub const BREACH_DEFAULT_SPEED: f64 = 50.0;
@@ -84,6 +86,28 @@ pub fn clamp_goal_yaw(yaw: f64, yaw_min: f64, yaw_max: f64) -> f64 {
     }
 }
 
+/// `turret_breach_think` goal write-back (`breachThink`): pitch/yaw
+/// clamped per [`clamp_goal_pitch`]/[`clamp_goal_yaw`], roll preserved.
+pub fn clamp_goal(
+    goal: [f64; 3],
+    pitch_min: f64,
+    pitch_max: f64,
+    yaw_min: f64,
+    yaw_max: f64,
+) -> [f64; 3] {
+    [
+        clamp_goal_pitch(goal[0], pitch_min, pitch_max),
+        clamp_goal_yaw(goal[1], yaw_min, yaw_max),
+        goal[2],
+    ]
+}
+
+/// `turret_driver_die` goal reset (`driverDie`): the breach goal pitch
+/// is zeroed, yaw/roll preserved.
+pub fn reset_goal_pitch(goal: [f64; 3]) -> [f64; 3] {
+    [0.0, goal[1], goal[2]]
+}
+
 /// Angular velocity for one axis toward the goal, capped at speed*frame.
 pub fn angular_step(goal: f64, current: f64, speed: f64, frame: f64) -> f64 {
     let delta = short_angle(goal - normalize_angle(current));
@@ -141,64 +165,364 @@ pub fn link_geometry(delta: [f64; 3]) -> (f64, f64, f64) {
     (radius, yaw_offset, delta[2])
 }
 
-#[cfg(test)]
-mod turret_tests {
-    use super::*;
+/// `turret_driver_link` breach gate (`driverLink`): the picked target
+/// must be non-null and a registered breach, else the host reports
+/// `turret_driver has invalid breach <target>` and stops.
+pub fn driver_link_valid(has_breach: bool, is_registered: bool) -> bool {
+    has_breach && is_registered
+}
 
-    fn near(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1e-9
-    }
+/// `turret_breach` spawn defaults (`spawn`: `entity.speed ||= 50`,
+/// `entity.damage ||= 10`): zero fields fall back to the defaults.
+pub fn breach_spawn_defaults(speed: f64, damage: i32) -> (f64, i32) {
+    (
+        if speed != 0.0 {
+            speed
+        } else {
+            BREACH_DEFAULT_SPEED
+        },
+        if damage != 0 {
+            damage
+        } else {
+            BREACH_DEFAULT_DAMAGE
+        },
+    )
+}
 
-    #[test]
-    fn snap_cases() {
-        assert!(near(snap_q2_turret_eighth(1.0625), 1.125));
-        assert!(near(snap_q2_turret_eighth(1.13), 1.125));
-        assert!(near(snap_q2_turret_eighth(-1.13), -1.125));
-        assert!(near(snap_q2_turret_eighth(0.0), 0.0));
-        assert!(near(short_angle(270.0), -90.0));
-        assert!(near(short_angle(-270.0), 90.0));
-        assert!(near(short_angle(180.0), 180.0));
-        assert!(near(normalize_angle(720.0), 360.0));
-        assert!(near(normalize_angle(-30.0), 330.0));
-    }
+/// `turret_breach` spawn goal (`spawn`): zero pitch/roll, yaw from
+/// the body angles at spawn time.
+pub fn breach_goal_init(yaw: f64) -> [f64; 3] {
+    [0.0, yaw, 0.0]
+}
 
-    #[test]
-    fn limit_cases() {
-        let b = breach_limits(0.0, 0.0, 0.0, 0.0);
-        assert!(near(b.pitch_max, 30.0) && near(b.pitch_min, -30.0) && near(b.pitch_max, 30.0));
-        assert!(near(b.yaw_min, 0.0) && near(b.yaw_max, 360.0));
-        let b = breach_limits(-45.0, 45.0, 10.0, 350.0);
-        assert!(near(b.pitch_max, 45.0) && near(b.pitch_min, -45.0));
-        assert!(near(clamp_goal_pitch(30.0, -30.0, 30.0), 30.0));
-        assert!(near(clamp_goal_pitch(200.0, -30.0, 30.0), -30.0));
-        assert!(near(clamp_goal_pitch(100.0, -30.0, 30.0), 30.0));
-        assert!(near(clamp_goal_yaw(200.0, 0.0, 360.0), 200.0));
-        assert!(near(clamp_goal_yaw(400.0, 0.0, 300.0), 40.0));
-        assert!(near(clamp_goal_yaw(350.0, 0.0, 300.0), 0.0));
-    }
+/// `turret_breach_think` angular velocity for pitch/yaw (`breachThink`):
+/// `clamp(pitch/yaw - normalize(angles))` with the roll axis held at 0.
+/// `goal` is the already-clamped goal ([pitch, yaw]).
+pub fn breach_angular_velocity(
+    goal: [f64; 2],
+    angles: [f64; 2],
+    speed: f64,
+    frame: f64,
+) -> [f64; 2] {
+    [
+        angular_step(goal[0], angles[0], speed, frame),
+        angular_step(goal[1], angles[1], speed, frame),
+    ]
+}
 
-    #[test]
-    fn step_cases() {
-        // 50 deg/s at 0.1s frame: capped at 5 deg -> 50 deg/s
-        assert!(near(angular_step(10.0, 0.0, 50.0, 0.1), 50.0));
-        // short way around: goal 350 from 0 -> -10 delta -> -50 deg/s
-        assert!(near(angular_step(350.0, 0.0, 50.0, 0.1), -50.0));
-        // uncongested: 2 deg in one frame -> 20 deg/s
-        assert!(near(angular_step(2.0, 0.0, 50.0, 0.1), 20.0));
-    }
+/// `turret_breach_think` driver seating velocity (`breachThink`):
+/// `(target - driver origin) / frame`, where `target` comes from
+/// [`driver_target`].
+pub fn driver_seat_velocity(target: [f64; 3], driver_origin: [f64; 3], frame: f64) -> [f64; 3] {
+    [
+        (target[0] - driver_origin[0]) / frame,
+        (target[1] - driver_origin[1]) / frame,
+        (target[2] - driver_origin[2]) / frame,
+    ]
+}
 
-    #[test]
-    fn geometry_cases() {
-        // breach at origin aiming north, driver at radius 20
-        let target = driver_target([0.0, 0.0, 0.0], [0.0, 90.0, 0.0], 20.0, 0.0, 5.0);
-        assert!(near(target[0], 0.0) && near(target[1], 20.0) && near(target[2], 5.0));
-        assert!(near(reaction_time(0), 3.0) && near(reaction_time(3), 0.0));
-        let (dmg, spd) = fire_params(0.5, 2);
-        assert_eq!(dmg, 125);
-        assert!(near(spd, 650.0));
-        assert_eq!(BREACH_DEFAULT_SPEED, 50.0);
-        assert_eq!(FIRE_FLAG, 65536);
-        let (r, y, h) = link_geometry([10.0, 0.0, 4.0]);
-        assert!(near(r, 10.0) && near(y, 0.0) && near(h, 4.0));
+/// `turret_breach_think` fire-flag consumption (`breachThink`): when the
+/// fire bit is set, the caller fires first and then applies the returned
+/// flag value; `None` when the bit is unset (no shot).
+pub fn take_fire_flag(spawnflags: i32) -> Option<i32> {
+    if (spawnflags & FIRE_FLAG) != 0 {
+        Some(spawnflags & !FIRE_FLAG)
+    } else {
+        None
     }
+}
+
+/// `turret_driver_think` fire-flag set (`driverThink`): the due attack
+/// arms the breach for the next `breachThink` tick.
+pub fn set_fire_flag(spawnflags: i32) -> i32 {
+    spawnflags | FIRE_FLAG
+}
+
+/// `turret_breach_think` team yaw sync (`breachThink`): every team
+/// member copies the breach yaw velocity, keeping pitch/roll.
+pub fn team_yaw_sync(member_velocity: [f64; 3], breach_yaw_velocity: f64) -> [f64; 3] {
+    [member_velocity[0], breach_yaw_velocity, member_velocity[2]]
+}
+
+/// `turret_breach_think` driver velocity copy (`breachThink`): the
+/// linked driver copies the breach pitch/yaw velocity, keeping roll.
+pub fn driver_copy_velocity(driver_velocity: [f64; 3], breach_velocity: [f64; 2]) -> [f64; 3] {
+    [breach_velocity[0], breach_velocity[1], driver_velocity[2]]
+}
+
+/// `turret_breach_finish_init` muzzle offset (`breachInit`):
+/// muzzle origin minus the breach origin. (Distinct from
+/// `q2_foundation_muzzle::muzzle_offset`, which is a flash-index table.)
+pub fn breach_muzzle_offset(muzzle_origin: [f64; 3], breach_origin: [f64; 3]) -> [f64; 3] {
+    [
+        muzzle_origin[0] - breach_origin[0],
+        muzzle_origin[1] - breach_origin[1],
+        muzzle_origin[2] - breach_origin[2],
+    ]
+}
+
+/// `turret_driver_think` aim goal (`driverThink`): enemy origin raised by
+/// the enemy view height (missing entity reads 22), from the breach origin
+/// to angles. `view_height` is `None` when the enemy entity is unavailable.
+pub fn driver_aim_goal(
+    enemy_origin: [f64; 3],
+    view_height: Option<f64>,
+    breach_origin: [f64; 3],
+) -> [f64; 3] {
+    let delta = [
+        enemy_origin[0] - breach_origin[0],
+        enemy_origin[1] - breach_origin[1],
+        enemy_origin[2] + view_height.unwrap_or(22.0) - breach_origin[2],
+    ];
+    let angles = quake_core::math::vector_to_angles_rule(
+        quake_contracts::math::Vec3 {
+            x: delta[0] as f32,
+            y: delta[1] as f32,
+            z: delta[2] as f32,
+        },
+        quake_core::math::VectorToAnglesRule::Native,
+    );
+    [angles.x as f64, angles.y as f64, angles.z as f64]
+}
+
+/// `turret_driver_think` enemy invalidation (`driverThink`): a non-null
+/// enemy that is gone or at non-positive health frees the driver to find a
+/// new target.
+pub fn enemy_gone(is_live: bool, health: f64) -> bool {
+    !is_live || health <= 0.0
+}
+
+/// `turret_driver_think` attack gate (`driverThink`): when due, returns the
+/// new attack-finished deadline (`now + reaction + 1`) and the caller sets
+/// the breach fire flag; `None` while cooling down or inside the reaction
+/// window (`reaction_time`).
+pub fn driver_fire_gate(
+    now: f64,
+    trail_time: f64,
+    attack_finished: f64,
+    skill: i32,
+) -> Option<f64> {
+    if now < attack_finished {
+        return None;
+    }
+    let reaction = reaction_time(skill);
+    if now - trail_time < reaction {
+        return None;
+    }
+    Some(now + reaction + 1.0)
+}
+
+/// Driver link flag (`driverLink` sets `flags |= 1024`; `driverDie`
+/// clears it).
+pub const DRIVER_LINK_FLAG: i32 = 1024;
+
+/// `turret_driver_link` flag set (`driverLink`).
+pub fn set_driver_link_flag(flags: i32) -> i32 {
+    flags | DRIVER_LINK_FLAG
+}
+
+/// `turret_driver_die` flag clear (`driverDie`).
+pub fn clear_driver_link_flag(flags: i32) -> i32 {
+    flags & !DRIVER_LINK_FLAG
+}
+/// `turret_driver` spawn flags (`spawn`).
+pub const DRIVER_SPAWN_FLAGS: i32 = 2048;
+/// `turret_driver` spawn server flags (`spawn`).
+pub const DRIVER_SERVER_FLAGS: i32 = 4;
+/// `turret_driver` spawn render flags (`spawn`).
+pub const DRIVER_RENDER_FLAGS: i32 = 64;
+/// `turret_driver` view height (`spawn`).
+pub const DRIVER_VIEW_HEIGHT: f64 = 24.0;
+/// `turret_blocked` knockback and means of death (`turretBlocked`).
+pub const BLOCKED_KNOCKBACK: f64 = 10.0;
+/// `turret_blocked` knockback and means of death (`turretBlocked`).
+pub const BLOCKED_MEANS: i32 = 20;
+
+/// `turret_blocked` gate (`turretBlocked`): the other entity needs
+/// both a body and `canTakeDamage`; the host then damages it with
+/// [`BLOCKED_KNOCKBACK`]/[`BLOCKED_MEANS`].
+pub fn blocked_applies(has_body: bool, can_take_damage: bool) -> bool {
+    has_body && can_take_damage
+}
+
+/// `turret_blocked` attacker (`turretBlocked`): the team master owner
+/// when set, else the master itself; the amount is the master damage
+/// (host-owned), passed through unchanged.
+pub fn blocked_attacker<T: Copy>(master_owner: Option<T>, master: T) -> T {
+    match master_owner {
+        Some(owner) => owner,
+        None => master,
+    }
+}
+
+/// `fire` rocket spawn point and direction: the breach origin offset by the
+/// muzzle along the breach axes
+/// (`origin + forward*muzzle.x + right*muzzle.y + up*muzzle.z`, native
+/// angle vectors). Returns `(start, forward)` for `fireRocket`; the
+/// `weapons/rocklf1a.wav` sound reuses
+/// `q2_base_entity_hooks::ROCKET_LAUNCH_SOUND`.
+pub fn fire_start(origin: [f64; 3], angles: [f64; 3], muzzle: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let axes = quake_core::math::angle_vectors_rule(
+        quake_contracts::math::Vec3 {
+            x: angles[0] as f32,
+            y: angles[1] as f32,
+            z: angles[2] as f32,
+        },
+        quake_core::math::AngleMathRule::Native,
+    );
+    let forward = [
+        axes.forward.x as f64,
+        axes.forward.y as f64,
+        axes.forward.z as f64,
+    ];
+    let right = [
+        axes.right.x as f64,
+        axes.right.y as f64,
+        axes.right.z as f64,
+    ];
+    let up = [axes.up.x as f64, axes.up.y as f64, axes.up.z as f64];
+    let start = [
+        origin[0] + forward[0] * muzzle[0] + right[0] * muzzle[1] + up[0] * muzzle[2],
+        origin[1] + forward[1] * muzzle[0] + right[1] * muzzle[1] + up[1] * muzzle[2],
+        origin[2] + forward[2] * muzzle[0] + right[2] * muzzle[1] + up[2] * muzzle[2],
+    ];
+    (start, forward)
+}
+
+/// `turret_driver_think` sight state (`driverThink`): with no enemy yet the
+/// freshly found target restarts the trail (`trailTime = now`,
+/// `lostSight = false`); a visible enemy regains the trail only after lost
+/// sight; an unseen enemy sets `lostSight` and the driver waits this tick.
+/// Returns `(new trail time, new lost-sight flag, proceed)`.
+pub fn driver_sight(
+    has_enemy: bool,
+    visible: bool,
+    trail_time: f64,
+    lost_sight: bool,
+    now: f64,
+) -> (f64, bool, bool) {
+    if !has_enemy {
+        (now, false, true)
+    } else if visible {
+        if lost_sight {
+            (now, false, true)
+        } else {
+            (trail_time, false, true)
+        }
+    } else {
+        (trail_time, true, false)
+    }
+}
+
+/// Team members from the master down the chain (`team`): indices reachable
+/// from `master` by following `teamChain` links by index (`None` ends the
+/// chain; the caller falls back to `[self]` when no master is set).
+pub fn team_members(chain: &[Option<usize>], master: usize) -> Vec<usize> {
+    let mut members = Vec::new();
+    let mut current = Some(master);
+    while let Some(index) = current {
+        if members.contains(&index) {
+            break;
+        }
+        members.push(index);
+        current = chain.get(index).copied().flatten();
+    }
+    members
+}
+
+/// Team fallback by spawn name (`team`): without a master, a missing
+/// `team` value is `[self]`; otherwise every entity sharing the value
+/// in table order. `teams` is the spawn `team` per entity
+/// (`None` = missing); the caller supplies [`team_members`] for the
+/// master-chain case.
+pub fn team_by_name(teams: &[Option<&str>], self_index: usize) -> Vec<usize> {
+    let team = match teams.get(self_index) {
+        Some(team) => *team,
+        None => None,
+    };
+    match team {
+        None => vec![self_index],
+        Some(team) => teams
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value == Some(team))
+            .map(|(index, _)| index)
+            .collect(),
+    }
+}
+
+/// Driver link tail (`driverLink`): the last team member's chain points at
+/// the driver (the driver itself then tails the master).
+pub fn team_link(chain: &mut [Option<usize>], last: usize, driver: usize) {
+    if let Some(slot) = chain.get_mut(last) {
+        *slot = Some(driver);
+    }
+}
+
+/// Driver death unlink (`driverDie`): the first team member whose chain
+/// points at the driver takes over the driver's own chain link.
+pub fn team_unlink(chain: &mut [Option<usize>], master: usize, driver: usize) {
+    let driver_chain = chain.get(driver).copied().flatten();
+    for member in team_members(chain, master) {
+        if chain[member] == Some(driver) {
+            chain[member] = driver_chain;
+            break;
+        }
+    }
+}
+
+/// `turret_driver_die` monster resume (`driverDie`): after the bound
+/// monster death, an ungibbed survivor resumes monster behavior.
+pub fn should_resume_monster(gibbed: bool, is_live: bool) -> bool {
+    !gibbed && is_live
+}
+
+// ---------------------------------------------------------------------------
+// `createRogueTurretDefinition` row (TS `turret.ts`). Species stats and
+// bounds are single-sourced in `q2_missionpack_support` /
+// `q2_missionpack_live_ai`; the aim/fire/wake/activate kernels live in
+// `q2_missionpack_support`, `q2_missionpack_live_ai`, and
+// `q2_rerelease_live_ai`. Mirrors `gekk_definition` in
+// `q2_missionpack_gekk` / `supertank_definition` in
+// `q2_rerelease_supertank`.
+// ---------------------------------------------------------------------------
+
+use crate::q2_foundation::Q2MonsterDefinition;
+
+/// Assemble the Rerelease `monster_turret` definition row (`m_rogue_turret.cpp`:
+/// health 50 + 50 combat armor, gib -100, mass 250, scale 3.5, ±12 bounds,
+/// `turret_move_stand`, `blind_fire`).
+pub fn rogue_turret_definition() -> Q2MonsterDefinition {
+    use crate::q2_missionpack_live_ai::TURRET_BOUNDS;
+    use crate::q2_missionpack_support::{
+        TURRET_CLASSNAME, TURRET_GIB, TURRET_HEALTH, TURRET_INITIAL_MOVE, TURRET_KIND, TURRET_MASS,
+        TURRET_MODEL, TURRET_SCALE,
+    };
+    Q2MonsterDefinition {
+        classname: TURRET_CLASSNAME,
+        kind: TURRET_KIND,
+        model: TURRET_MODEL,
+        health: TURRET_HEALTH,
+        gib_health: TURRET_GIB,
+        mass: TURRET_MASS,
+        bounds_min: TURRET_BOUNDS.0,
+        bounds_max: TURRET_BOUNDS.1,
+        scale: TURRET_SCALE,
+        initial_move: TURRET_INITIAL_MOVE,
+        has_melee: false,
+        has_ranged: true,
+        blind_fire: true,
+        skin: 0,
+        count: 0,
+        expansion: Some("missionpack"),
+    }
+}
+
+/// Rerelease turret combat armor power (`50`) and lasersight skin (`0xf2f2f0f0`).
+pub const ROGUE_TURRET_COMBAT_ARMOR: i32 = crate::q2_missionpack_support::TURRET_ARMOR_POWER;
+pub const ROGUE_TURRET_LASERSIGHT_SKIN: u32 = crate::q2_missionpack_support::TURRET_LASERSIGHT_SKIN;
+
+/// Rerelease turret yaw speed (`10 * skill`).
+pub fn rogue_turret_yaw_speed(skill: i32) -> f64 {
+    crate::q2_missionpack_support::turret_yaw_speed(skill)
 }

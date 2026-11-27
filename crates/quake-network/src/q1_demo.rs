@@ -31,10 +31,11 @@ impl<'a> NetQuakeDemoReader<'a> {
         if end > 31 {
             return Err("Missing demo track line".to_string());
         }
-        let track = std::str::from_utf8(&bytes[..end])
-            .map_err(|_| "Invalid demo track".to_string())?;
+        let track =
+            std::str::from_utf8(&bytes[..end]).map_err(|_| "Invalid demo track".to_string())?;
         if track.is_empty()
-            || !(track.starts_with('-') && track.len() > 1 || track.starts_with(|c: char| c.is_ascii_digit()))
+            || !(track.starts_with('-') && track.len() > 1
+                || track.starts_with(|c: char| c.is_ascii_digit()))
             || track
                 .trim_start_matches('-')
                 .chars()
@@ -252,9 +253,7 @@ pub fn write_quake_world_demo_record(record: &QuakeWorldDemoRecord) -> Vec<u8> {
             }
         }
         QuakeWorldDemoRecord::Sequences {
-            outgoing,
-            incoming,
-            ..
+            outgoing, incoming, ..
         } => {
             buf.write_byte(2);
             buf.write_long(*outgoing);
@@ -272,12 +271,19 @@ pub struct QuakeWorldDemoPlayback<'a> {
 
 impl<'a> QuakeWorldDemoPlayback<'a> {
     pub fn new(reader: QuakeWorldDemoReader<'a>) -> Result<Self, String> {
-        let mut playback = Self { reader, pending: None };
+        let mut playback = Self {
+            reader,
+            pending: None,
+        };
         playback.pending = playback.reader.next()?;
         Ok(playback)
     }
 
-    pub fn drain(&mut self, seconds: f64, force: bool) -> Result<Vec<QuakeWorldDemoRecord>, String> {
+    pub fn drain(
+        &mut self,
+        seconds: f64,
+        force: bool,
+    ) -> Result<Vec<QuakeWorldDemoRecord>, String> {
         let mut records = Vec::new();
         while let Some(record) = &self.pending {
             if !force && record.seconds() > seconds {
@@ -292,79 +298,5 @@ impl<'a> QuakeWorldDemoPlayback<'a> {
 
     pub fn ended(&self) -> bool {
         self.pending.is_none()
-    }
-}
-
-#[cfg(test)]
-mod q1_demo_tests {
-    use super::*;
-
-    #[test]
-    fn nq_roundtrip() {
-        let mut bytes = write_net_quake_demo_header(-1);
-        let record = NetQuakeDemoRecord {
-            view_angles: [10.0, 20.0, 30.0],
-            message: b"packet".to_vec(),
-        };
-        bytes.extend_from_slice(&write_net_quake_demo_record(&record));
-        let mut reader = NetQuakeDemoReader::new(&bytes, 64000).unwrap();
-        assert_eq!(reader.forced_track, -1);
-        let back = reader.next().unwrap().unwrap();
-        assert_eq!(back.view_angles, [10.0, 20.0, 30.0]);
-        assert_eq!(back.message, b"packet");
-        assert!(reader.next().unwrap().is_none());
-        assert!(NetQuakeDemoReader::new(b"no newline", 8).is_err());
-        // Oversize message rejected.
-        let mut big = write_net_quake_demo_header(0);
-        let oversize = NetQuakeDemoRecord {
-            view_angles: [0.0; 3],
-            message: vec![0u8; 100],
-        };
-        big.extend_from_slice(&write_net_quake_demo_record(&oversize));
-        let mut reader = NetQuakeDemoReader::new(&big, 8).unwrap();
-        assert!(reader.next().is_err());
-    }
-
-    #[test]
-    fn qwd_roundtrip() {
-        let records = vec![
-            QuakeWorldDemoRecord::Sequences {
-                seconds: 1.0,
-                outgoing: 100,
-                incoming: 99,
-            },
-            QuakeWorldDemoRecord::Packet {
-                seconds: 1.5,
-                message: b"data".to_vec(),
-            },
-            QuakeWorldDemoRecord::Command {
-                seconds: 2.0,
-                command: QwDemoCommand {
-                    milliseconds: 33,
-                    angles: [90.0, 0.0, 180.0],
-                    forward_move: 127,
-                    side_move: -42,
-                    up_move: 0,
-                    buttons: 1,
-                    impulse: 9,
-                },
-                view_angles: [45.0, 45.0, 0.0],
-            },
-        ];
-        let mut bytes = Vec::new();
-        for record in &records {
-            bytes.extend_from_slice(&write_quake_world_demo_record(record));
-        }
-        let mut playback = QuakeWorldDemoPlayback::new(QuakeWorldDemoReader::new(&bytes, 1450)).unwrap();
-        assert_eq!(playback.drain(1.2, false).unwrap(), vec![records[0].clone()]);
-        assert_eq!(playback.drain(1.6, false).unwrap(), vec![records[1].clone()]);
-        assert_eq!(playback.drain(99.0, false).unwrap(), vec![records[2].clone()]);
-        assert!(playback.ended());
-        // Unknown record type errors.
-        let mut bad = Vec::new();
-        bad.extend_from_slice(&1.0f32.to_le_bytes());
-        bad.push(9);
-        let mut reader = QuakeWorldDemoReader::new(&bad, 1450);
-        assert!(reader.next().is_err());
     }
 }

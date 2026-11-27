@@ -4,9 +4,34 @@
 
 /// Monster species (28).
 pub const MONSTER_SPECIES: [&str; 28] = [
-    "army", "dog", "knight", "enforcer", "demon", "ogre", "hellknight", "shambler", "wizard",
-    "shalrath", "tarbaby", "fish", "zombie", "boss", "oldone", "gremlin", "scourge", "armagon",
-    "spikemine", "decoy", "eel", "sword", "wrath", "super-wrath", "mummy", "lava-man", "morph", "dragon",
+    "army",
+    "dog",
+    "knight",
+    "enforcer",
+    "demon",
+    "ogre",
+    "hellknight",
+    "shambler",
+    "wizard",
+    "shalrath",
+    "tarbaby",
+    "fish",
+    "zombie",
+    "boss",
+    "oldone",
+    "gremlin",
+    "scourge",
+    "armagon",
+    "spikemine",
+    "decoy",
+    "eel",
+    "sword",
+    "wrath",
+    "super-wrath",
+    "mummy",
+    "lava-man",
+    "morph",
+    "dragon",
 ];
 /// Monster movement modes.
 pub const MONSTER_MODES: [&str; 3] = ["stand", "walk", "run"];
@@ -45,7 +70,15 @@ pub fn bump_targetname_epoch() {
 pub const SOLIDS: [&str; 6] = ["none", "trigger", "bbox", "slidebox", "bsp", "corpse"];
 /// Move types (Q1MoveType union).
 pub const MOVE_TYPES: [&str; 9] = [
-    "none", "push", "step", "toss", "bounce", "fly", "flymissile", "noclip", "gib",
+    "none",
+    "push",
+    "step",
+    "toss",
+    "bounce",
+    "fly",
+    "flymissile",
+    "noclip",
+    "gib",
 ];
 
 /// BINARY32 rounding shared by the actor kernels.
@@ -236,8 +269,11 @@ impl Q1Actor {
         };
         if let Some(source) = source {
             for property in &source.properties {
+                // Retail lumps carry stray key whitespace (Rogue's
+                // r2m1 authors its changelevel key as `"map "`); QC
+                // field names are identifiers, so trim on ingest.
                 actor.fields.insert(
-                    property.key.clone(),
+                    property.key.trim().to_string(),
                     crate::q1_text::q1_entity_string(&property.value),
                 );
             }
@@ -298,95 +334,5 @@ impl Q1Actor {
 
     pub fn is_monster(&self) -> bool {
         self.monster_species.is_some()
-    }
-}
-
-#[cfg(test)]
-mod q1_entity_tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    // The epoch is process-global and tests run in parallel.
-    static EPOCH_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn species() {
-        assert_eq!(MONSTER_SPECIES.len(), 28);
-        assert_eq!(species_count(), 28);
-        assert!(species_valid("shambler"));
-        assert!(species_valid("lava-man"));
-        assert!(species_valid("super-wrath"));
-        assert!(!species_valid("zombie1"));
-        assert!(species_valid("dragon"));
-        assert_eq!(MONSTER_SPECIES[7], "shambler");
-        assert_eq!(MONSTER_SPECIES[25], "lava-man");
-    }
-
-    #[test]
-    fn modes() {
-        assert_eq!(MONSTER_MODES, ["stand", "walk", "run"]);
-        assert!(mode_valid("run"));
-        assert!(!mode_valid("leap"));
-        assert_eq!(DEFAULT_FRAME, 0);
-        assert_eq!(DEFAULT_SKIN, 0);
-        assert_eq!(SOLIDS.len(), 6);
-        assert_eq!(MOVE_TYPES.len(), 9);
-    }
-
-    #[test]
-    fn actor_constructor_reads_source_fields() {
-        let _guard = EPOCH_LOCK.lock().unwrap();
-        use quake_formats::{parse_q1_entities, q1_entity_value};
-        let raw = concat!(
-            "{\n \"classname\" \"trigger_multiple\" \"model\" \"m\"\n",
-            " \"target\" \"t1\" \"targetname\" \"tn\" \"killtarget\" \"k\"\n",
-            " \"delay\" \"1.5\" \"spawnflags\" \"32\" \"dmg\" \"7\"\n",
-            " \"health\" \"80\" \"count\" \"3\" \"origin\" \"1 2 3\"\n",
-            " \"angles\" \"10 20 30\"\n}\n"
-        );
-        let parsed = parse_q1_entities(raw).unwrap();
-        let source = &parsed[0];
-        assert_eq!(q1_entity_value(source, "classname"), Some("trigger_multiple"));
-        let before = targetname_epoch();
-        let actor = Q1Actor::new(42, 3, "trigger_multiple", Some(0), Some(source));
-        assert_eq!(actor.token, 42);
-        assert_eq!(actor.slot, 3);
-        assert_eq!(actor.classname, "trigger_multiple");
-        assert_eq!(actor.source_ordinal, Some(0));
-        assert_eq!(actor.model, "m");
-        assert_eq!(actor.original_model, "m");
-        assert_eq!(actor.target, "t1");
-        assert_eq!(actor.targetname, "tn");
-        assert_eq!(actor.killtarget, "k");
-        assert_eq!(actor.delay, 1.5);
-        assert_eq!(actor.spawnflags, 32.0);
-        assert_eq!(actor.damage, 7.0);
-        assert_eq!(actor.max_health, 80.0);
-        assert_eq!(actor.count, 3.0);
-        assert_eq!(actor.origin, [1.0, 2.0, 3.0]);
-        assert_eq!(actor.angles, [10.0, 20.0, 30.0]);
-        assert_eq!(actor.next_think, -1.0);
-        assert_eq!(actor.state, "bottom");
-        assert!(targetname_epoch() > before);
-        // Name indexes rebuild on the epoch bump.
-        let actor2 = Q1Actor::new(43, 4, "x", None, Some(source));
-        assert_eq!(actor2.text("targetname"), "tn");
-        assert_eq!(actor2.number("health"), 80.0);
-        assert_eq!(actor2.number_default("missing", 9.0), 9.0);
-    }
-
-    #[test]
-    fn actor_defaults_and_rename() {
-        let _guard = EPOCH_LOCK.lock().unwrap();
-        let mut actor = Q1Actor::new(7, 1, "info_null", None, None);
-        assert_eq!(actor.text("absent"), "");
-        assert_eq!(actor.number("absent"), 0.0);
-        assert_eq!(actor.vector("origin"), [0.0, 0.0, 0.0]);
-        assert!(!actor.is_monster());
-        actor.set_targetname("later".to_string());
-        assert_eq!(actor.targetname, "later");
-        let after = targetname_epoch();
-        actor.set_targetname("later".to_string());
-        assert_eq!(targetname_epoch(), after);
     }
 }

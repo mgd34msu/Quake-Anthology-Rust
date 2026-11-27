@@ -349,7 +349,7 @@ pub fn ai_node_intermission(
 ) -> bool {
     if !host.is_intermission(state) {
         if host.chat_start_level(state) {
-            state.stand_time = host.time() + bot_chat_time(state);
+            state.stand_time = host.time() + host.chat_time(state);
         } else {
             state.stand_time = host.time() + 2.0;
         }
@@ -385,8 +385,9 @@ pub fn ai_node_stand<H: DecisionRuleHost + crate::behavior::q3::ai_combat::Comba
         )
         && host.chat_hit_talking(state)
     {
-        state.stand_find_enemy_time = (DecisionHost::time(host) + bot_chat_time(state)) + 0.1;
-        state.stand_time = (DecisionHost::time(host) + bot_chat_time(state)) + 0.1;
+        state.stand_find_enemy_time =
+            (DecisionHost::time(host) + DecisionHost::chat_time(host, state)) + 0.1;
+        state.stand_time = (DecisionHost::time(host) + DecisionHost::chat_time(host, state)) + 0.1;
     }
     if state.stand_find_enemy_time < DecisionHost::time(host) {
         if crate::behavior::q3::ai_combat::bot_find_enemy(host, state, -1) {
@@ -875,7 +876,7 @@ pub fn remember_enemy_position(
         target.z += 16.0;
     }
     let area = bot_point_area_num(host, target);
-    if area != 0 {
+    if area != 0 && host.area_reachability(area) != 0 {
         state.last_enemy_origin = target;
         state.last_enemy_area_num = area;
     }
@@ -1020,7 +1021,7 @@ pub fn ai_node_battle_fight(
                 host.chat_enemy_suicide(state);
             }
             if state.last_killed_player == state.enemy && host.chat_kill(state) {
-                state.stand_time = DecisionHost::time(host) + bot_chat_time(state);
+                state.stand_time = DecisionHost::time(host) + DecisionHost::chat_time(host, state);
                 ai_enter_stand(switches, host, state, "battle fight: enemy dead");
             } else {
                 state.ltg_time = 0.0;
@@ -1053,12 +1054,12 @@ pub fn ai_node_battle_fight(
         )
         && host.chat_hit_no_death(state)
     {
-        state.stand_time = DecisionHost::time(host) + bot_chat_time(state);
+        state.stand_time = DecisionHost::time(host) + DecisionHost::chat_time(host, state);
         ai_enter_stand(switches, host, state, "battle fight: chat health decreased");
         return false;
     }
     if host.enemy_hits(state) > state.last_hit_count && host.chat_hit_no_kill(state) {
-        state.stand_time = DecisionHost::time(host) + bot_chat_time(state);
+        state.stand_time = DecisionHost::time(host) + DecisionHost::chat_time(host, state);
         ai_enter_stand(switches, host, state, "battle fight: chat hit someone");
         return false;
     }
@@ -1483,8 +1484,7 @@ pub fn ai_node_seek_activate_entity(
                 &mut state.activate_stack,
                 DecisionHost::time(host) as f32,
             );
-            if state.activate_stack.is_some() {
-                let next = state.activate_stack.expect("next");
+            if let Some(next) = state.activate_stack {
                 state.activate_goal_heap[next].time = (DecisionHost::time(host) + 10.0) as f32;
                 return false;
             }
@@ -1521,8 +1521,7 @@ pub fn ai_node_seek_activate_entity(
                 &mut state.activate_stack,
                 DecisionHost::time(host) as f32,
             );
-            if state.activate_stack.is_some() {
-                let next = state.activate_stack.expect("next");
+            if let Some(next) = state.activate_stack {
                 state.activate_goal_heap[next].time = (DecisionHost::time(host) + 10.0) as f32;
                 return false;
             }
@@ -1649,7 +1648,7 @@ pub fn run_ai_node(
         Some(AiNode::BattleFight) => ai_node_battle_fight(switches, &*host, state),
         Some(AiNode::BattleChase) => ai_node_battle_chase(switches, &mut *host, state),
         Some(AiNode::BattleRetreat) => ai_node_battle_retreat(switches, &mut *host, state),
-        Some(AiNode::BattleNbg) => ai_node_battle_nbg(switches, &mut *host, state),
+        Some(AiNode::BattleNbg) => ai_node_battle_nbg(switches, &*host, state),
         Some(AiNode::Respawn) => ai_node_respawn(switches, &*host, state),
         None => false,
     }
@@ -1785,9 +1784,6 @@ pub fn ai_node_seek_ltg(
     }
     true
 }
-
-#[cfg(test)]
-mod tests;
 
 /// `botResetNodeSwitches`: clear the node-switch log.
 pub fn bot_reset_node_switches(context: &mut GameAiContext) {
@@ -1984,7 +1980,7 @@ pub fn bot_go_for_air<H: super::ai_navigation::MovementHost>(
 }
 
 /// `botNearbyGoal`: nearby item, narrowing the range for a
-/// flag carrier (the nav travel-time probe is staged).
+/// flag carrier when the team goal is within travel time.
 pub fn bot_nearby_goal<H: super::ai_navigation::MovementHost>(
     host: &H,
     context: &mut super::ai_context::GameAiContext,
@@ -1998,6 +1994,7 @@ pub fn bot_nearby_goal<H: super::ai_navigation::MovementHost>(
     }
     let range = if crate::behavior::q3::ai_orders::bot_ctf_carrying_flag_context(context, state)
         != crate::behavior::q3::ai_definitions::BotCtfFlag::NONE
+        && host.travel_time(state, state.team_goal.area, 0) < 300
     {
         50.0
     } else {
@@ -2094,18 +2091,15 @@ fn bot_alternate_route(
     state: &mut super::ai_state::BotState,
     goal: &mut super::ai_state::BotGoalState,
 ) {
-    fn f(v: f64) -> f64 {
-        v as f32 as f64
-    }
     if state.alt_route_goal.area != 0 {
         if state.reached_alt_route_goal_time == 0.0 {
-            let alt = state.alt_route_goal.clone();
+            let alt = state.alt_route_goal;
             let time = host.travel_time(state, alt.area, state.tfl);
             if time != 0 && time < 20 {
                 state.reached_alt_route_goal_time = context.time;
             }
         }
-        let alt = state.alt_route_goal.clone();
+        let alt = state.alt_route_goal;
         goal.copy_from(&alt);
     }
 }
@@ -2121,9 +2115,7 @@ pub fn bot_get_long_term_goal<H: SeekHost>(
     retreat: bool,
     goal: &mut super::ai_state::BotGoalState,
 ) -> bool {
-    use crate::behavior::q3::ai_definitions::{
-        BotCtfFlag, BotLongTermGoal, BotPatrolFlag, CTF_RETURNFLAG_TIME,
-    };
+    use crate::behavior::q3::ai_definitions::{BotCtfFlag, BotLongTermGoal, BotPatrolFlag};
     use crate::behavior::q3::ai_orders::{
         bot_ctf_carrying_flag_context, bot_harvester_carrying_cubes_context, GT_CTF,
     };
@@ -2283,7 +2275,7 @@ pub fn bot_get_long_term_goal<H: SeekHost>(
                     context,
                     state,
                     state.tfl,
-                    Some(bot_goal_of(state.team_goal.clone())),
+                    Some(bot_goal_of(state.team_goal)),
                     400.0,
                 ) {
                     context.library.move_states.reset_last_avoid_reach(state.ms);
@@ -2608,11 +2600,9 @@ pub fn bot_get_long_term_goal<H: SeekHost>(
             return false;
         }
         let current = state.current_patrol_point.unwrap();
-        let current_goal = context.deathmatch.waypoints[current].goal.clone();
-        if crate::behavior::library::goals::touching_goal(
-            state.origin,
-            &bot_goal_of(current_goal.clone()),
-        ) {
+        let current_goal = context.deathmatch.waypoints[current].goal;
+        if crate::behavior::library::goals::touching_goal(state.origin, &bot_goal_of(current_goal))
+        {
             if (state.patrol_flags & BotPatrolFlag::BACK as i32) != 0 {
                 let prev = context.deathmatch.waypoints[current].prev;
                 if let Some(prev) = prev {
@@ -2646,9 +2636,7 @@ pub fn bot_get_long_term_goal<H: SeekHost>(
             state.ltg_type = BotLongTermGoal::NONE as i32;
             return false;
         }
-        let current_goal = context.deathmatch.waypoints[state.current_patrol_point.unwrap()]
-            .goal
-            .clone();
+        let current_goal = context.deathmatch.waypoints[state.current_patrol_point.unwrap()].goal;
         goal.copy_from(&current_goal);
         return true;
     }

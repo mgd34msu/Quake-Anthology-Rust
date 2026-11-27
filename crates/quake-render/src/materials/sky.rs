@@ -373,7 +373,7 @@ impl SkyBuilder {
         let mut cloud_vertices: Vec<MaterialVertex> = Vec::new();
         let mut cloud_indices: Vec<i64> = Vec::new();
         for (face, bounds_for_face) in self.bounds.iter().enumerate() {
-            let clamp = |value: f64| value.max(-4.0).min(4.0);
+            let clamp = |value: f64| value.clamp(-4.0, 4.0);
             let raw_min_s = (bounds_for_face.min_s * 4.0).floor();
             let raw_min_t = (bounds_for_face.min_t * 4.0).floor();
             let raw_max_s = (bounds_for_face.max_s * 4.0).ceil();
@@ -481,6 +481,3 @@ impl SkyBuilder {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

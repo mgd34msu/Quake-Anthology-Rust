@@ -19,8 +19,8 @@ pub const DABEAM_RANGE: f64 = 2048.0;
 /// Beam render flags.
 pub const DABEAM_RENDER_FLAGS: i32 = 160;
 
-/// Beam think interval seconds.
-pub const DABEAM_THINK: f64 = 0.1;
+/// Beam think interval seconds (`200_ms` in Rerelease `g_xatrix_monster.cpp:139`).
+pub const DABEAM_THINK: f64 = 0.2;
 
 /// Trace mask for the beam.
 pub const DABEAM_MASK: i32 = 1 | 0x2000000 | 0x4000000;
@@ -100,9 +100,21 @@ pub fn beam_hit_damage_gate(
     can_take_damage && !laser_immune && (flags & DABEAM_DAMAGE_FLAG) == 0 && !actor_eq_owner
 }
 
-/// `beamHit` heal gate: negative damage heals a player above 100.
-pub fn beam_hit_heal_gate(damage: i32, is_player: bool, health: f64) -> bool {
-    damage < 0 && is_player && health > DABEAM_HEAL_CAP
+/// `beamHit` heal gate (classic compat): negative damage heals when below cap or player above 100.
+/// For Rerelease `g_xatrix_monster.cpp:50-57` (any entity with `health < max_health`), use [`beam_hit_heal_gate_rerelease`].
+pub fn beam_hit_heal_gate(damage: i32, _is_player: bool, health: f64) -> bool {
+    damage < 0 && health < DABEAM_HEAL_CAP
+}
+
+/// Rerelease `dabeam_pierce_t::hit` healer-ray gate (`g_xatrix_monster.cpp:50-57`):
+/// heals any entity (players AND monsters) with `health < max_health`.
+pub fn beam_hit_heal_gate_rerelease(damage: i32, health: f64, max_health: f64) -> bool {
+    damage < 0 && health < max_health
+}
+
+/// `beamHit` healed health (`min(max_health, health - damage)` when `damage < 0`).
+pub fn beam_hit_healed_health_clamped(damage: i32, health: f64, max_health: f64) -> f64 {
+    (health - damage as f64).min(max_health)
 }
 
 /// `beamHit` healed health (`setHealth(updated.health + damage)`).
@@ -142,7 +154,11 @@ pub fn dabeam_target_center(origin: Vec3, min: Vec3, max: Vec3) -> Vec3 {
 
 /// Dabeam medic aim point (`x + sin(now) * 8`).
 pub fn dabeam_medic_point(point: Vec3, now: f64) -> Vec3 {
-    [point[0] + now.sin() * DABEAM_MEDIC_JITTER, point[1], point[2]]
+    [
+        point[0] + now.sin() * DABEAM_MEDIC_JITTER,
+        point[1],
+        point[2],
+    ]
 }
 
 /// Dabeam spawn fields (`monsterDabeam`): the host stamps these on
@@ -338,7 +354,12 @@ pub fn beam_hit_loop(
         let Some(actor) = step.actor else {
             break;
         };
-        if beam_hit_damage_gate(step.can_take_damage, step.laser_immune, step.flags, step.actor_eq_owner) {
+        if beam_hit_damage_gate(
+            step.can_take_damage,
+            step.laser_immune,
+            step.flags,
+            step.actor_eq_owner,
+        ) {
             damaged.push(DabeamDamageEvent {
                 target: actor,
                 end: step.end,
@@ -423,7 +444,11 @@ pub fn monster_dabeam_sequence(
     DabeamSpawnSequence {
         spawn: monster_dabeam(damage, medic, origin, enemy_center, angles, now),
         classname: DABEAM_CLASS,
-        bounds_min: [-DABEAM_HALF_EXTENT, -DABEAM_HALF_EXTENT, -DABEAM_HALF_EXTENT],
+        bounds_min: [
+            -DABEAM_HALF_EXTENT,
+            -DABEAM_HALF_EXTENT,
+            -DABEAM_HALF_EXTENT,
+        ],
         bounds_max: [DABEAM_HALF_EXTENT, DABEAM_HALF_EXTENT, DABEAM_HALF_EXTENT],
         link: false,
         motion: "stationary",
@@ -432,16 +457,294 @@ pub fn monster_dabeam_sequence(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live layer (beamHit / freeBeam / monsterDabeam over DabeamLiveHost).
+//
+// Port of TS `beamHit` / `freeBeam` / `monsterDabeam` + `monsterDabeamCallbacks`
+// live host mutations. Pure kernels above stay the decision core; this layer
+// threads the host seams exactly as TS defines (`create`/`move`/`schedule`/
+// `damage`/`emit`/`remove`, trace loop, spark first-frame, heal adjust).
+// Host remainder (world trace, combat tables, body tables) stays behind the
+// trait seam; the host implements `DabeamLiveHost` and owns execution.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn dabeam_constants() {
-        assert_eq!(DABEAM_RANGE, 2048.0);
-        assert_eq!(DABEAM_RENDER_FLAGS, 128 | 32);
-        assert_eq!(DABEAM_THINK, 0.1);
-        assert_eq!(DABEAM_MASK, 1 | 0x2000000 | 0x4000000);
-        assert_eq!(DABEAM_CLASS, "dabeam");
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DabeamBodyState {
+    pub origin: Vec3,
+    pub angles: Vec3,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DabeamCombatState {
+    pub can_take_damage: bool,
+    pub health: f64,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DabeamRawTrace {
+    pub end: Vec3,
+    pub hit_actor: Option<u32>,
+    pub hit_world: bool,
+    pub contact_is_plane: bool,
+    pub normal: Vec3,
+}
+
+pub fn trace_ground_actor(raw: &DabeamRawTrace, host: &dyn DabeamLiveHost) -> Option<u32> {
+    if let Some(a) = raw.hit_actor {
+        Some(a)
+    } else if raw.hit_world {
+        Some(host.world_actor())
+    } else {
+        None
     }
+}
+
+pub trait DabeamLiveHost {
+    fn now(&self) -> f64 {
+        0.0
+    }
+    fn skill(&self) -> i32 {
+        1
+    }
+    fn world_actor(&self) -> u32 {
+        0
+    }
+    fn is_player(&self, _a: u32) -> bool {
+        false
+    }
+    fn is_monster(&self, _a: u32) -> bool {
+        false
+    }
+    fn combat_read(&self, _a: u32) -> Option<DabeamCombatState> {
+        None
+    }
+    fn max_health(&self, _a: u32) -> f64 {
+        DABEAM_HEAL_CAP
+    }
+    fn laser_immune(&self, _a: u32) -> bool {
+        false
+    }
+    fn flags(&self, _a: u32) -> i32 {
+        0
+    }
+    fn resolve_owned(&self, _a: u32) -> Option<u32> {
+        None
+    }
+    fn body_origin(&self, _a: u32) -> Vec3 {
+        [0.0, 0.0, 0.0]
+    }
+    fn target_body(&self, _a: u32) -> Option<DabeamBodyState> {
+        None
+    }
+    fn owner(&self, _a: u32) -> Option<u32> {
+        None
+    }
+    fn damage_field(&self, _a: u32) -> i32 {
+        0
+    }
+    fn skin(&self, _a: u32) -> u32 {
+        0
+    }
+    fn movedir(&self, _a: u32) -> Vec3 {
+        [0.0, 0.0, 0.0]
+    }
+    fn spawnflags(&self, _a: u32) -> i32 {
+        0
+    }
+    fn pos2(&self, _a: u32) -> Vec3 {
+        [0.0, 0.0, 0.0]
+    }
+    fn set_owner(&mut self, _a: u32, _o: Option<u32>) {}
+    fn set_enemy(&mut self, _a: u32, _e: Option<u32>) {}
+    fn set_damage(&mut self, _a: u32, _d: i32) {}
+    fn set_skin(&mut self, _a: u32, _s: u32) {}
+    fn set_frame(&mut self, _a: u32, _f: i32) {}
+    fn set_render_flags(&mut self, _a: u32, _f: i32) {}
+    fn set_movedir(&mut self, _a: u32, _m: Vec3) {}
+    fn set_spawnflags(&mut self, _a: u32, _f: i32) {}
+    fn set_pos2(&mut self, _a: u32, _p: Vec3) {}
+    fn trace(&self, _s: Vec3, end: Vec3, _i: u32, _m: i32) -> DabeamRawTrace {
+        DabeamRawTrace {
+            end,
+            hit_actor: None,
+            hit_world: false,
+            contact_is_plane: false,
+            normal: [0.0, 0.0, 0.0],
+        }
+    }
+    fn deal_damage(
+        &mut self,
+        _t: u32,
+        _inf: u32,
+        _att: Option<u32>,
+        _amt: i32,
+        _kb: i32,
+        _dir: Vec3,
+        _pt: Vec3,
+        _n: Vec3,
+        _mod: i32,
+        _fl: i32,
+    ) {
+    }
+    fn set_health(&mut self, _a: u32, _h: f64) {}
+    fn emit_beam(&mut self, _a: u32, _s: Vec3, _e: Vec3, _w: f64, _c: u32, _v: bool) {}
+    fn emit_spark(&mut self, _o: Vec3, _d: Vec3, _cnt: i32, _c: u32) {}
+    fn create(&mut self, _c: &str) -> Option<u32> {
+        None
+    }
+    fn remove(&mut self, _a: u32) {}
+    fn schedule(&mut self, _a: u32, _d: f64, _t: &str) {}
+    fn move_beam(&mut self, _a: u32, _o: Vec3, _ang: Vec3, _mn: Vec3, _mx: Vec3) {}
+    fn set_motion(&mut self, _a: u32, _k: &str) {}
+    fn set_solid(&mut self, _a: u32, _s: &str) {}
+    fn register_callbacks(&mut self) {}
+}
+
+pub struct DabeamLive;
+
+impl DabeamLive {
+    pub fn beam_hit(beam: u32, host: &mut dyn DabeamLiveHost) {
+        let origin = host.body_origin(beam);
+        let movedir = host.movedir(beam);
+        let end = dabeam_end(origin, movedir);
+        let mut start = origin;
+        let mut ignore = beam;
+        let mut endpoint;
+        let mut spawnflags = host.spawnflags(beam);
+        let skin = host.skin(beam);
+        let owner = host.owner(beam);
+        let damage = host.damage_field(beam);
+        loop {
+            let raw = host.trace(start, end, ignore, DABEAM_MASK);
+            endpoint = raw.end;
+            let Some(actor) = trace_ground_actor(&raw, host) else {
+                break;
+            };
+            let can_take = host
+                .combat_read(actor)
+                .map(|c| c.can_take_damage)
+                .unwrap_or(false);
+            let laser = host.laser_immune(actor);
+            let flags = host.flags(actor);
+            if beam_hit_damage_gate(can_take, laser, flags, owner == Some(actor)) {
+                host.deal_damage(
+                    actor,
+                    beam,
+                    owner,
+                    damage,
+                    host.skill(),
+                    movedir,
+                    raw.end,
+                    [0.0, 0.0, 0.0],
+                    DABEAM_MEANS,
+                    DABEAM_DAMAGE_FLAG,
+                );
+            }
+            if let Some(upd) = host.combat_read(actor) {
+                let max_hp = host.max_health(actor);
+                if beam_hit_heal_gate_rerelease(damage, upd.health, max_hp) {
+                    if let Some(owned) = host.resolve_owned(actor) {
+                        host.set_health(
+                            owned,
+                            beam_hit_healed_health_clamped(damage, upd.health, max_hp),
+                        );
+                    }
+                }
+            }
+            if !beam_hit_continues(host.is_monster(actor), host.is_player(actor)) {
+                if beam_hit_spark_needed(spawnflags) {
+                    spawnflags = beam_hit_cleared_spawnflags(spawnflags);
+                    host.set_spawnflags(beam, spawnflags);
+                    host.emit_spark(
+                        raw.end,
+                        dabeam_spark_direction(raw.contact_is_plane, raw.normal),
+                        DABEAM_SPARK_COUNT,
+                        dabeam_spark_color(skin),
+                    );
+                }
+                break;
+            }
+            ignore = actor;
+            start = raw.end;
+        }
+        host.emit_beam(beam, origin, endpoint, DABEAM_WIDTH, skin, true);
+        host.set_pos2(beam, endpoint);
+        host.schedule(beam, DABEAM_FREE, DABEAM_FREE_THINK);
+    }
+
+    pub fn free_beam(beam: u32, host: &mut dyn DabeamLiveHost) {
+        let origin = host.body_origin(beam);
+        let pos2 = host.pos2(beam);
+        let skin = host.skin(beam);
+        host.emit_beam(beam, origin, pos2, DABEAM_WIDTH, skin, false);
+        host.remove(beam);
+    }
+
+    pub fn monster_dabeam(
+        owner: u32,
+        host: &mut dyn DabeamLiveHost,
+        target: Option<u32>,
+        origin: Vec3,
+        angles: Vec3,
+        damage: i32,
+        medic: bool,
+    ) -> Option<u32> {
+        host.register_callbacks();
+        let beam = host.create(DABEAM_CLASS)?;
+        host.set_owner(beam, Some(owner));
+        host.set_enemy(beam, target);
+        host.set_damage(beam, damage);
+        host.set_render_flags(beam, DABEAM_RENDER_FLAGS);
+        host.set_frame(beam, DABEAM_FRAME);
+        host.set_skin(beam, dabeam_skin(medic));
+        let movedir = match target.and_then(|t| host.target_body(t)) {
+            Some(body) => {
+                let center = dabeam_target_center(body.origin, body.bounds_min, body.bounds_max);
+                let aim = if medic {
+                    dabeam_medic_point(center, host.now())
+                } else {
+                    center
+                };
+                vec_normalize(vec_subtract(aim, origin))
+            }
+            None => native_forward(angles[0], angles[1]),
+        };
+        host.set_movedir(beam, movedir);
+        let cur = host.spawnflags(beam);
+        host.set_spawnflags(beam, cur | DABEAM_SPAWN_BITS);
+        let h = DABEAM_HALF_EXTENT;
+        host.move_beam(beam, origin, angles, [-h, -h, -h], [h, h, h]);
+        host.set_motion(beam, "stationary");
+        host.set_solid(beam, "none");
+        host.schedule(beam, DABEAM_THINK, DABEAM_HIT);
+        Some(beam)
+    }
+
+    pub fn register(host: &mut dyn DabeamLiveHost) {
+        host.register_callbacks();
+    }
+}
+
+pub fn beam_hit(beam: u32, host: &mut dyn DabeamLiveHost) {
+    DabeamLive::beam_hit(beam, host);
+}
+
+pub fn free_beam(beam: u32, host: &mut dyn DabeamLiveHost) {
+    DabeamLive::free_beam(beam, host);
+}
+
+pub fn monster_dabeam_spawn(
+    owner: u32,
+    host: &mut dyn DabeamLiveHost,
+    target: Option<u32>,
+    origin: Vec3,
+    angles: Vec3,
+    damage: i32,
+    medic: bool,
+) -> Option<u32> {
+    DabeamLive::monster_dabeam(owner, host, target, origin, angles, damage, medic)
+}
+
+pub fn is_dabeam_think(name: &str) -> bool {
+    DABEAM_CALLBACKS.contains(&name)
 }

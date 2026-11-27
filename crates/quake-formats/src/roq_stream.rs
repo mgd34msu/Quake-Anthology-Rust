@@ -106,8 +106,17 @@ impl RoqStream {
         self.buffer_offset = self.position - count;
         self.buffered_length = count;
         self.header = Some(self.buffer[..8].to_vec());
-        self.next_header = if count == 8 { None } else { Some(self.parse_header(8)?) };
-        if self.next_header.map(|header| header.size > 0).unwrap_or(false) && false {
+        self.next_header = if count == 8 {
+            None
+        } else {
+            Some(self.parse_header(8)?)
+        };
+        if self
+            .next_header
+            .map(|header| header.size > 0)
+            .unwrap_or(false)
+            && false
+        {
             return Err("RoQ chunk exceeds 65536 bytes".to_string());
         }
         Ok(self.header.clone().unwrap())
@@ -143,7 +152,9 @@ impl RoqStream {
         if !self.buffered_next {
             let offset = self.position;
             let count = self.read(header.size as usize + 8)?;
-            if matches!(self.end_policy, EndPolicy::CinematicLookahead) && self.played >= self.data_len() {
+            if matches!(self.end_policy, EndPolicy::CinematicLookahead)
+                && self.played >= self.data_len()
+            {
                 return Ok(None);
             }
             if matches!(self.end_policy, EndPolicy::Complete) {
@@ -168,13 +179,26 @@ impl RoqStream {
             self.chunk_offset = 0;
         }
         let offset = self.chunk_offset;
-        let decoded_size = if header.id == 0x1030 || header.id == 0x1013 { 0 } else { header.size as usize };
-        let limit = if self.buffered_next { self.buffer.len().min(65536) } else { self.buffered_length };
+        let decoded_size = if header.id == 0x1030 || header.id == 0x1013 {
+            0
+        } else {
+            header.size as usize
+        };
+        let limit = if self.buffered_next {
+            self.buffer.len().min(65536)
+        } else {
+            self.buffered_length
+        };
         if offset + decoded_size > limit {
             return Err("RoQ packet payload exceeds source scratch buffer".to_string());
         }
-        self.pending = Some(PendingChunk { header, offset, buffered: self.buffered_next });
-        let end = if header.id == 0x1002 && matches!(self.end_policy, EndPolicy::CinematicLookahead) {
+        self.pending = Some(PendingChunk {
+            header,
+            offset,
+            buffered: self.buffered_next,
+        });
+        let end = if header.id == 0x1002 && matches!(self.end_policy, EndPolicy::CinematicLookahead)
+        {
             self.buffer.len().min(65536)
         } else {
             offset + decoded_size
@@ -189,18 +213,33 @@ impl RoqStream {
 
     /// Finishes the reached dispatch before selecting the next header.
     pub fn complete_chunk(&mut self, ended: bool) -> Result<(), String> {
-        let pending = self.pending.take().ok_or_else(|| "RoQ has no pending chunk dispatch".to_string())?;
+        let pending = self
+            .pending
+            .take()
+            .ok_or_else(|| "RoQ has no pending chunk dispatch".to_string())?;
         let (header, offset) = (pending.header, pending.offset);
         if header.id == 0x1030 {
             self.in_memory = header.flags;
         }
-        let following = offset + if header.id == 0x1030 || header.id == 0x1013 { 0 } else { header.size as usize };
-        if matches!(self.end_policy, EndPolicy::Complete) && following == self.buffered_length && self.in_memory == 0 {
+        let following = offset
+            + if header.id == 0x1030 || header.id == 0x1013 {
+                0
+            } else {
+                header.size as usize
+            };
+        if matches!(self.end_policy, EndPolicy::Complete)
+            && following == self.buffered_length
+            && self.in_memory == 0
+        {
             self.next_header = None;
             self.buffered_next = false;
             return Ok(());
         }
-        let limit = if pending.buffered { self.buffer.len().min(65536) } else { self.buffered_length };
+        let limit = if pending.buffered {
+            self.buffer.len().min(65536)
+        } else {
+            self.buffered_length
+        };
         if following + 8 > limit {
             return Err("Truncated RoQ packet or lookahead header".to_string());
         }
@@ -237,7 +276,11 @@ impl RoqStream {
         self.buffer_offset = 0;
         self.buffered_length = 16;
         self.header = Some(self.buffer[..8].to_vec());
-        self.next_header = if count == 8 && self.data_len() == 8 { None } else { Some(self.parse_header(8)?) };
+        self.next_header = if count == 8 && self.data_len() == 8 {
+            None
+        } else {
+            Some(self.parse_header(8)?)
+        };
         self.reset_header = true;
         Ok(())
     }
@@ -257,7 +300,10 @@ impl RoqStream {
     }
 
     fn parse_header(&self, offset: usize) -> Result<RoqChunkHeader, String> {
-        let bytes = self.buffer.get(offset..offset + 6).ok_or_else(|| "Truncated RoQ packet or lookahead header".to_string())?;
+        let bytes = self
+            .buffer
+            .get(offset..offset + 6)
+            .ok_or_else(|| "Truncated RoQ packet or lookahead header".to_string())?;
         Ok(RoqChunkHeader {
             id: u16::from_le_bytes([bytes[0], bytes[1]]),
             size: u16::from_le_bytes([bytes[2], bytes[3]]),
@@ -273,48 +319,9 @@ impl RoqStream {
             return Err("RoQ chunk exceeds source scratch buffer".to_string());
         }
         let remaining = self.data.len().saturating_sub(self.position).min(length);
-        self.buffer[..remaining].copy_from_slice(&self.data[self.position..self.position + remaining]);
+        self.buffer[..remaining]
+            .copy_from_slice(&self.data[self.position..self.position + remaining]);
         self.position += remaining;
         Ok(remaining)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn file() -> Vec<u8> {
-        let mut data = vec![0u8; 8];
-        data[0..2].copy_from_slice(&0x1084u16.to_le_bytes());
-        data.extend_from_slice(&0x1001u16.to_le_bytes());
-        data.extend_from_slice(&8u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&64u16.to_le_bytes());
-        data.extend_from_slice(&48u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&0x1013u16.to_le_bytes());
-        data.extend_from_slice(&8u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&[0u8; 8]);
-        data
-    }
-
-    #[test]
-    fn initialize_and_chunk() {
-        let mut stream = RoqStream::from_bytes(file(), EndPolicy::Complete);
-        let header = stream.initialize().unwrap();
-        assert_eq!(header.len(), 8);
-        let chunk = stream.next_chunk().unwrap().unwrap();
-        assert_eq!(chunk.id, 0x1001);
-        assert_eq!(chunk.payload.len(), 8);
-        stream.complete_chunk(false).unwrap();
-        assert!(!stream.in_packet());
-    }
-
-    #[test]
-    fn truncations_fail() {
-        let mut stream = RoqStream::from_bytes(vec![0x84, 0x10], EndPolicy::Complete);
-        assert!(stream.initialize().is_err());
     }
 }

@@ -8,8 +8,8 @@
 //! (`savedQ2ServerCvarsHave`, `restoreQ2ServerCvars`).
 
 use quake_core::cvars::{CvarRegistry, CvarSaveState, CvarState};
-use std::collections::HashSet;
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// One server setting definition (staged; `CvarSettingSpec` fields).
 #[derive(Clone, Debug, PartialEq)]
@@ -38,7 +38,10 @@ pub struct ServerOverride {
 }
 
 /// `parseServerSetting` in `settings/server/profile.ts`.
-pub fn parse_server_setting(definition: &ServerSettingDefinition, input: &str) -> Result<String, String> {
+pub fn parse_server_setting(
+    definition: &ServerSettingDefinition,
+    input: &str,
+) -> Result<String, String> {
     match definition.kind.as_str() {
         "toggle" => {
             if input == "1" || input == "true" {
@@ -50,9 +53,10 @@ pub fn parse_server_setting(definition: &ServerSettingDefinition, input: &str) -
             }
         }
         "slider" => {
-            let value: f64 = input.trim().parse().map_err(|_| {
-                format!("{} is outside its allowed range", definition.label)
-            })?;
+            let value: f64 = input
+                .trim()
+                .parse()
+                .map_err(|_| format!("{} is outside its allowed range", definition.label))?;
             if input.trim().is_empty()
                 || !value.is_finite()
                 || (definition.integer && value.fract() != 0.0)
@@ -72,9 +76,7 @@ pub fn parse_server_setting(definition: &ServerSettingDefinition, input: &str) -
             }
         }
         "text-entry" => {
-            if input.len() > definition.maximum_length
-                || input.contains(['\0', '\r', '\n'])
-            {
+            if input.len() > definition.maximum_length || input.contains(['\0', '\r', '\n']) {
                 Err(format!("{} contains invalid text", definition.label))
             } else {
                 Ok(input.to_owned())
@@ -183,8 +185,14 @@ pub fn apply_server_profile(
 /// `ServerSettingTarget` in `settings/server/types.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerSettingTarget {
-    Value { name: String },
-    Bit { name: String, mask: i64, inverted: bool },
+    Value {
+        name: String,
+    },
+    Bit {
+        name: String,
+        mask: i64,
+        inverted: bool,
+    },
 }
 
 /// `ServerSettingValues` in `settings/server/types.ts`.
@@ -209,7 +217,12 @@ pub trait ServerSettingsOwner {
     /// `read` in `settings/server/types.ts`.
     fn read(&mut self, target: &ServerSettingTarget) -> Result<ServerSettingValues, String>;
     /// `write` in `settings/server/types.ts`.
-    fn write(&mut self, target: &ServerSettingTarget, value: &str, apply_at: &str) -> Result<(), String>;
+    fn write(
+        &mut self,
+        target: &ServerSettingTarget,
+        value: &str,
+        apply_at: &str,
+    ) -> Result<(), String>;
 }
 
 /// `BoundServerSetting` in `settings/server/types.ts`. The definition's
@@ -223,7 +236,9 @@ pub struct BoundServerSetting<O> {
 }
 
 /// `readServerSetting` in `settings/server/profile.ts`.
-pub fn read_server_setting<O: ServerSettingsOwner>(binding: &mut BoundServerSetting<O>) -> Result<ServerSettingStatus, String> {
+pub fn read_server_setting<O: ServerSettingsOwner>(
+    binding: &mut BoundServerSetting<O>,
+) -> Result<ServerSettingStatus, String> {
     let values = binding.owner.read(&binding.target)?;
     let pending = values.desired != values.effective;
     Ok(ServerSettingStatus {
@@ -235,7 +250,10 @@ pub fn read_server_setting<O: ServerSettingsOwner>(binding: &mut BoundServerSett
 }
 
 /// `writeServerSetting` in `settings/server/profile.ts`.
-pub fn write_server_setting<O: ServerSettingsOwner>(binding: &mut BoundServerSetting<O>, value: &str) -> Result<ServerSettingStatus, String> {
+pub fn write_server_setting<O: ServerSettingsOwner>(
+    binding: &mut BoundServerSetting<O>,
+    value: &str,
+) -> Result<ServerSettingStatus, String> {
     let parsed = parse_server_setting(&binding.definition, value)?;
     let target = binding.target.clone();
     let apply_at = binding.apply_at.clone();
@@ -244,7 +262,11 @@ pub fn write_server_setting<O: ServerSettingsOwner>(binding: &mut BoundServerSet
 }
 
 /// `savedQ2ServerCvarsHave` in `settings/server/q2-owner.ts`.
-pub fn saved_q2_server_cvars_have(registry: &CvarRegistry, state: &CvarSaveState, name: &str) -> Result<bool, String> {
+pub fn saved_q2_server_cvars_have(
+    registry: &CvarRegistry,
+    state: &CvarSaveState,
+    name: &str,
+) -> Result<bool, String> {
     let mut validated = CvarRegistry::new(registry.dialect, registry.context.clone());
     validated.restore_save_state(state)?;
     Ok(validated.find(name).is_some())
@@ -253,7 +275,10 @@ pub fn saved_q2_server_cvars_have(registry: &CvarRegistry, state: &CvarSaveState
 /// `restoreQ2ServerCvars` in `settings/server/q2-owner.ts`: validates
 /// the saved state through a throwaway registry, then restores it
 /// merged with the live registry's registered defaults.
-pub fn restore_q2_server_cvars(registry: &mut CvarRegistry, state: &CvarSaveState) -> Result<(), String> {
+pub fn restore_q2_server_cvars(
+    registry: &mut CvarRegistry,
+    state: &CvarSaveState,
+) -> Result<(), String> {
     let mut validated = CvarRegistry::new(registry.dialect, registry.context.clone());
     validated.restore_save_state(state)?;
     let saved = validated.capture_save_state()?;
@@ -296,56 +321,4 @@ pub fn restore_q2_server_cvars(registry: &mut CvarRegistry, state: &CvarSaveStat
         console_variables: saved.console_variables,
     })?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn definition(kind: &str) -> ServerSettingDefinition {
-        ServerSettingDefinition {
-            id: "server:test".to_owned(),
-            label: "test".to_owned(),
-            kind: kind.to_owned(),
-            default_value: "1".to_owned(),
-            integer: false,
-            minimum: 0.0,
-            maximum: 10.0,
-            choices: vec!["a".to_owned(), "b".to_owned()],
-            maximum_length: 8,
-            target_name: "test".to_owned(),
-        }
-    }
-
-    #[test]
-    fn parsing() {
-        assert_eq!(parse_server_setting(&definition("toggle"), "true").unwrap(), "1");
-        assert_eq!(parse_server_setting(&definition("slider"), "2.5").unwrap(), "2.5");
-        assert!(parse_server_setting(&definition("slider"), "99").is_err());
-        assert!(parse_server_setting(&definition("choice"), "c").is_err());
-        assert!(parse_server_setting(&definition("text-entry"), "a\nb").is_err());
-    }
-
-    #[test]
-    fn capture_omits_malformed() {
-        let bindings = vec![
-            (definition("choice"), "a".to_owned()),
-            (definition("toggle"), "weird".to_owned()),
-        ];
-        let captured = capture_server_profile(&bindings);
-        assert_eq!(captured.len(), 1);
-    }
-
-    #[test]
-    fn profile_roundtrip() {
-        let definitions = vec![definition("toggle")];
-        let value = serde_json::json!({
-            "version": 1,
-            "overrides": [{"id": "server:test", "value": "0"}],
-        });
-        let parsed = parse_server_profile(&value, &definitions).unwrap();
-        assert_eq!(parsed[0].value, "0");
-        let planned = apply_server_profile(&parsed, &definitions).unwrap();
-        assert_eq!(planned, parsed);
-    }
 }

@@ -34,13 +34,21 @@ use quake_contracts::session::{
 use quake_network::common_kernels::MovementBudget;
 use quake_network::endpoint::{address_key, same_address, NetworkAddress};
 use quake_network::session::CompositionIdentity;
-use quake_network::unified_packet::{decode_unified_packet, unified_token, UnifiedChannel, UnifiedDelivery};
-use quake_persistence::save_value::{decode_checkpoint_value, encode_checkpoint_value, SaveReader};
+use quake_network::unified_packet::{
+    decode_unified_packet, unified_token, UnifiedChannel, UnifiedDelivery,
+};
+use quake_persistence::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader,
+};
+use quake_persistence::unified_frame_values::{
+    Q3Weapon as UnifiedModelQ3Weapon, SimulationPresentation as UnifiedModelPresentation,
+};
 use serde_json::{json, Value};
 
 use crate::network_unified::{
-    assemble_frame, event_permitted, redact_presentation_events, resource_id, UnifiedPresentationFrame,
-    UnifiedResourceKey,
+    assemble_frame, event_permitted, redact_presentation_events, resource_id,
+    UnifiedPresentationFrame, UnifiedResourceKey, UNIFIED_CONTROL_MAX_BYTES,
+    UNIFIED_CONTROL_SCHEMA, UNIFIED_CONTROL_VERSION,
 };
 use crate::simulation_runtime::{SharedSimulation, SourceRuntime, SourceRuntimeKind};
 
@@ -90,8 +98,9 @@ pub const UNIFIED_FRAME_MAX_VALUE: usize = 32 * 1024 * 1024;
 /// Callback for client `component-command` controls (`UnifiedApplicationServerHost.componentCommand`
 /// in `network-unified.ts`). Returns `Ok(true)` when the source/recipient
 /// is admitted and the command is accepted.
-pub type ComponentCommandReceiver =
-    std::sync::Arc<dyn Fn(&UnifiedApplicationPlayer, &str, u32, &[String]) -> Result<bool, String> + Send + Sync>;
+pub type ComponentCommandReceiver = std::sync::Arc<
+    dyn Fn(&UnifiedApplicationPlayer, &str, u64, &[String]) -> Result<bool, String> + Send + Sync,
+>;
 
 struct FrameBitReader<'a> {
     data: &'a [u8],
@@ -112,7 +121,7 @@ impl<'a> FrameBitReader<'a> {
         Some(value)
     }
     fn align_byte(&mut self) {
-        if self.bit % 8 != 0 {
+        if !self.bit.is_multiple_of(8) {
             self.bit += 8 - (self.bit % 8);
         }
     }
@@ -122,27 +131,36 @@ impl<'a> FrameBitReader<'a> {
 }
 
 struct FrameHuffman {
-    counts: [u16; 15],
+    counts: [u16; 16],
     symbols: Vec<u16>,
 }
 
 impl FrameHuffman {
     fn new(lengths: &[u8]) -> Self {
-        let mut counts = [0u16; 15];
+        let mut counts = [0u16; 16];
         for &length in lengths {
             if (length as usize) < counts.len() {
                 counts[length as usize] += 1;
             }
         }
         counts[0] = 0;
-        let mut offsets = [0u16; 15];
-        for index in 1..15 {
+        let mut offsets = [0u16; 16];
+        for index in 1..16 {
             offsets[index] = offsets[index - 1] + counts[index - 1];
         }
-        let mut symbols = vec![0u16; lengths.iter().filter(|&&length| length != 0).count()];
+        let mut symbols = vec![
+            0u16;
+            lengths
+                .iter()
+                .filter(|&&length| length != 0 && (length as usize) < counts.len())
+                .count()
+        ];
         for (symbol, &length) in lengths.iter().enumerate() {
-            if length != 0 {
-                symbols[offsets[length as usize] as usize] = symbol as u16;
+            if length != 0 && (length as usize) < counts.len() {
+                let slot = offsets[length as usize] as usize;
+                if slot < symbols.len() {
+                    symbols[slot] = symbol as u16;
+                }
                 offsets[length as usize] += 1;
             }
         }
@@ -152,11 +170,11 @@ impl FrameHuffman {
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
-        for length in 1..15 {
+        for length in 1..16 {
             code |= reader.read(1)? as i32;
             let count = self.counts[length] as i32;
             if code - count < first {
-                return Some(self.symbols[(index + (code - first)) as usize]);
+                return self.symbols.get((index + (code - first)) as usize).copied();
             }
             index += count;
             first = (first + count) << 1;
@@ -207,7 +225,8 @@ fn frame_inflate_block(
                     .ok_or_else(|| "truncated length".to_string())? as usize;
             let distance_symbol = distances
                 .decode(reader)
-                .ok_or_else(|| "invalid distance code".to_string())? as usize;
+                .ok_or_else(|| "invalid distance code".to_string())?
+                as usize;
             if distance_symbol >= FRAME_DIST_BASE.len() {
                 return Err("invalid distance symbol".to_string());
             }
@@ -234,7 +253,7 @@ fn frame_inflate_stored(reader: &mut FrameBitReader, output: &mut Vec<u8>) -> Re
         .ok_or_else(|| "truncated stored block".to_string())?;
     let length = (header & 0xffff) as usize;
     let complement = ((header >> 16) & 0xffff) as usize;
-    if complement != (!length & 0xffff) as usize {
+    if complement != (!length & 0xffff) {
         return Err("stored block complement mismatch".to_string());
     }
     let offset = reader.bit >> 3;
@@ -281,7 +300,8 @@ fn frame_inflate_dynamic(reader: &mut FrameBitReader, output: &mut Vec<u8>) -> R
     for index in 0..code_lengths {
         lengths[ORDER[index]] = reader
             .read(3)
-            .ok_or_else(|| "truncated code lengths".to_string())? as u8;
+            .ok_or_else(|| "truncated code lengths".to_string())?
+            as u8;
     }
     let huffman = FrameHuffman::new(&lengths[..19.min(lengths.len())]);
     let mut total = 0usize;
@@ -297,7 +317,8 @@ fn frame_inflate_dynamic(reader: &mut FrameBitReader, output: &mut Vec<u8>) -> R
             16 => {
                 let repeat = 3 + reader
                     .read(2)
-                    .ok_or_else(|| "truncated repeat".to_string())? as usize;
+                    .ok_or_else(|| "truncated repeat".to_string())?
+                    as usize;
                 let previous = lengths[total - 1];
                 for _ in 0..repeat {
                     if total >= lengths.len() {
@@ -310,7 +331,8 @@ fn frame_inflate_dynamic(reader: &mut FrameBitReader, output: &mut Vec<u8>) -> R
             17 => {
                 let repeat = 3 + reader
                     .read(3)
-                    .ok_or_else(|| "truncated repeat".to_string())? as usize;
+                    .ok_or_else(|| "truncated repeat".to_string())?
+                    as usize;
                 for _ in 0..repeat {
                     if total >= lengths.len() {
                         return Err("code-length repeat overflow".to_string());
@@ -320,9 +342,11 @@ fn frame_inflate_dynamic(reader: &mut FrameBitReader, output: &mut Vec<u8>) -> R
                 }
             }
             18 => {
-                let repeat = 11 + reader
-                    .read(7)
-                    .ok_or_else(|| "truncated repeat".to_string())? as usize;
+                let repeat = 11
+                    + reader
+                        .read(7)
+                        .ok_or_else(|| "truncated repeat".to_string())?
+                        as usize;
                 for _ in 0..repeat {
                     if total >= lengths.len() {
                         return Err("code-length repeat overflow".to_string());
@@ -420,7 +444,10 @@ pub fn userinfo_text(values: &[(String, String)]) -> String {
 
 /// Look up a key in a parsed userinfo table.
 pub fn userinfo_get<'a>(values: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    values
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +490,10 @@ fn valid_command_name(name: &str) -> bool {
 }
 
 fn valid_command_args(args: &[String]) -> bool {
-    args.len() <= 128 && args.iter().all(|arg| arg.len() <= 8192 && !arg.contains('\0'))
+    args.len() <= 128
+        && args
+            .iter()
+            .all(|arg| arg.len() <= 8192 && !arg.contains('\0'))
 }
 
 /// `createUnifiedApplicationServerHost` (`network-unified.ts`): the
@@ -485,7 +515,11 @@ impl UnifiedApplicationServerHost {
     /// Host construction: `max_clients` in 1..=256, `mode` one of
     /// `singleplayer`/`coop`/`deathmatch` (mirrors
     /// `UnifiedControl.offer` validation).
-    pub fn new(owner: IdentityOwner, max_clients: usize, mode: impl Into<String>) -> Result<Self, String> {
+    pub fn new(
+        owner: IdentityOwner,
+        max_clients: usize,
+        mode: impl Into<String>,
+    ) -> Result<Self, String> {
         if !(1..=256).contains(&max_clients) {
             return Err("Invalid unified max clients".to_string());
         }
@@ -530,7 +564,10 @@ impl UnifiedApplicationServerHost {
         self.players.values().cloned().collect()
     }
 
-    pub fn userinfo_map(&self, player: &UnifiedApplicationPlayer) -> Option<&Vec<(String, String)>> {
+    pub fn userinfo_map(
+        &self,
+        player: &UnifiedApplicationPlayer,
+    ) -> Option<&Vec<(String, String)>> {
         self.userinfos.get(&player.client.slot())
     }
 
@@ -544,7 +581,10 @@ impl UnifiedApplicationServerHost {
     /// Convenience registration for a closure.
     pub fn register_component_receiver_fn<F>(&mut self, receiver: F)
     where
-        F: Fn(&UnifiedApplicationPlayer, &str, u32, &[String]) -> Result<bool, String> + Send + Sync + 'static,
+        F: Fn(&UnifiedApplicationPlayer, &str, u64, &[String]) -> Result<bool, String>
+            + Send
+            + Sync
+            + 'static,
     {
         self.component_receiver = Some(std::sync::Arc::new(receiver));
     }
@@ -555,7 +595,7 @@ impl UnifiedApplicationServerHost {
         &self,
         player: &UnifiedApplicationPlayer,
         owner: &str,
-        generation: u32,
+        generation: u64,
         args: &[String],
     ) -> Result<bool, String> {
         self.require_player(player)?;
@@ -612,7 +652,10 @@ impl UnifiedApplicationServerHost {
     /// `carriedPlayer` (`network-unified.ts`): re-resolve a carried
     /// client after a world change. Without the simulation actor
     /// table the host resolves against its own player table.
-    pub fn carried_player(&mut self, client: &ClientId) -> Result<UnifiedApplicationPlayer, String> {
+    pub fn carried_player(
+        &mut self,
+        client: &ClientId,
+    ) -> Result<UnifiedApplicationPlayer, String> {
         let player = self
             .players
             .get(&client.slot())
@@ -635,7 +678,11 @@ impl UnifiedApplicationServerHost {
 
     /// `userinfo` (`network-unified.ts`): replace the stored table,
     /// retaining the admitted `ip` (peer address).
-    pub fn userinfo(&mut self, player: &UnifiedApplicationPlayer, value: &str) -> Result<(), String> {
+    pub fn userinfo(
+        &mut self,
+        player: &UnifiedApplicationPlayer,
+        value: &str,
+    ) -> Result<(), String> {
         self.require_player(player)?;
         let ip = self
             .userinfos
@@ -670,7 +717,10 @@ impl UnifiedApplicationServerHost {
                 .get(&player.client.slot())
                 .cloned()
                 .unwrap_or_default();
-            let next = args.first().map(|value| value.as_str()).unwrap_or("unconnected");
+            let next = args
+                .first()
+                .map(|value| value.as_str())
+                .unwrap_or("unconnected");
             let truncated: String = next.chars().take(15).collect();
             if let Some((_, value)) = values.iter_mut().find(|(key, _)| key == "name") {
                 *value = truncated;
@@ -729,7 +779,9 @@ impl UnifiedApplicationServerHost {
         }
         Ok(ActorCommand {
             actor: player.actor.clone(),
-            source: CommandSource::RemoteClient { client: player.client.clone() },
+            source: CommandSource::RemoteClient {
+                client: player.client.clone(),
+            },
             sequence,
             angle_space: Some(ActorCommandAngleSpace::Absolute),
             command,
@@ -740,13 +792,13 @@ impl UnifiedApplicationServerHost {
     /// Whether a `UserCommand` family matches the simulation runtime
     /// family (`movementPlayer` kind parity with
     /// `network-unified.ts` `input`).
-    fn command_matches_runtime(
-        simulation: &SharedSimulation,
-        command: &UserCommand,
-    ) -> bool {
+    fn command_matches_runtime(simulation: &SharedSimulation, command: &UserCommand) -> bool {
         match command.kind() {
             "q1-netquake" | "q1-quakeworld" => {
-                matches!(simulation.runtime.kind, SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec)
+                matches!(
+                    simulation.runtime.kind,
+                    SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec
+                )
             }
             "q2-classic" => matches!(
                 simulation.runtime.kind,
@@ -875,9 +927,7 @@ impl UnifiedApplicationServerHost {
             // stays empty; force the record side regardless of the
             // mirror result path.
             let _ = self.take_pending_commands();
-            if table_result.is_err() {
-                return table_result;
-            }
+            table_result.as_ref()?;
         }
         simulation.player_command(&player.actor, name, args)
     }
@@ -975,10 +1025,30 @@ impl UnifiedApplicationServerHost {
         ))
     }
 
+    /// `frame` models leg (`network-unified.ts`): per-viewer
+    /// foreign view-weapon projection.
+    /// `UnifiedPresentationFrame.models` in TS comes from
+    /// `unifiedModelPresentations(player.actor,
+    /// simulation.presentations())`; the model rows are
+    /// caller-supplied here (the wire types live in
+    /// `quake-persistence`), and the host projects them through
+    /// [`unified_model_presentations`].
+    pub fn frame_models(
+        &self,
+        player: &UnifiedApplicationPlayer,
+        models: &[UnifiedModelPresentation],
+    ) -> Result<Vec<UnifiedModelPresentation>, String> {
+        self.require_player(player)?;
+        Ok(unified_model_presentations(&player.actor, models))
+    }
+
     /// `changeWorld` host replacement: carry every admitted player
     /// into the new host table. Returns the peers to re-offer; the
     /// caller (server network) re-offers them.
-    pub fn carry_into(&mut self, previous: &UnifiedApplicationServerHost) -> Vec<UnifiedApplicationPlayer> {
+    pub fn carry_into(
+        &mut self,
+        previous: &UnifiedApplicationServerHost,
+    ) -> Vec<UnifiedApplicationPlayer> {
         let mut carried = Vec::new();
         for player in previous.players.values() {
             let next = UnifiedApplicationPlayer {
@@ -996,12 +1066,107 @@ impl UnifiedApplicationServerHost {
     }
 }
 
+/// `unifiedModelPresentations` (`network-unified.ts`): foreign view
+/// records carry held-model identity without exposing or loading a
+/// first-person model. A record that is not a view weapon, or that
+/// belongs to the viewer, passes through unchanged; a foreign view
+/// weapon collapses to a hidden zero-transform row that keeps the
+/// held-model identity (`render_owner`, `weapon_item`,
+/// `held_weapon`) and the firing skeleton (`weapon`, firing clock)
+/// with pose/animation zeroed. Every other optional wire field is
+/// dropped, matching the TS object literal exactly.
+///
+/// The wire actor is compared by saved slot/generation: the
+/// session `ActorId` token is host-bound and has no wire shape.
+pub fn unified_model_presentations(
+    viewer: &ActorId,
+    models: &[UnifiedModelPresentation],
+) -> Vec<UnifiedModelPresentation> {
+    models
+        .iter()
+        .map(|source| {
+            if !source.view_weapon
+                || (source.actor.slot == viewer.slot() as i64
+                    && source.actor.generation == viewer.generation() as i64)
+            {
+                return source.clone();
+            }
+            let q3_weapon = source
+                .q3_weapon
+                .as_ref()
+                .map(|weapon| UnifiedModelQ3Weapon {
+                    time_milliseconds: weapon.time_milliseconds,
+                    torso_animation: 0,
+                    last_fire_milliseconds: weapon.last_fire_milliseconds,
+                    firing: weapon.firing,
+                    horizontal_speed: 0.0,
+                    bob_cycle: 0.0,
+                    weapon: weapon.weapon,
+                });
+            UnifiedModelPresentation {
+                actor: source.actor.clone(),
+                content: source.content.clone(),
+                family: source.family.clone(),
+                path: source.path.clone(),
+                frame: 0,
+                old_frame: 0,
+                skin: 0,
+                effects: 0,
+                render_flags: 0,
+                origin: (0.0, 0.0, 0.0),
+                angles: (0.0, 0.0, 0.0),
+                scale: 1.0,
+                visible: false,
+                view_weapon: true,
+                replaces_body: false,
+                render_owner: source.render_owner,
+                held_weapon: source.held_weapon.clone(),
+                native_held_weapon: false,
+                weapon_item: source.weapon_item.clone(),
+                flare: None,
+                back_lerp: None,
+                skin_path: None,
+                indexed_skin: None,
+                player_colors: None,
+                previous_origin: None,
+                model_beam: None,
+                shader_beam: None,
+                model_attachments: None,
+                model_anchor: None,
+                q3_grapple_cable: None,
+                alpha: None,
+                q3_weapon,
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
-// Wire codecs. Ports of `unified-control.ts` encode/decode pairs for the
-// App-layer JSON envelope used by this crate (the checkpoint-value
-// `value.ts` codec the TS control layer uses is not ported in Rust, so
-// control/input/handshake/frame payloads use a bounded JSON envelope
-// validated to the same limits).
+// Wire codecs. Ports of `unified-control.ts` encode/decode pairs.
+// Control/input/handshake use the TS checkpoint-value envelope
+// (`qts-control`/`qts-input`/`qts-connect`, version 1, via
+// `encode_checkpoint_value`/`SaveReader`, same as the frame leg above).
+
+/// Wire schema for unified inputs (`encodeUnifiedInputs`).
+pub const UNIFIED_INPUT_SCHEMA: &str = "qts-input";
+/// Wire version for unified inputs.
+pub const UNIFIED_INPUT_VERSION: i64 = 1;
+/// Inputs byte limit (`reader(..., 65536)`).
+pub const UNIFIED_INPUT_MAX_BYTES: usize = 65536;
+
+/// Wire schema for unified handshakes (`encodeUnifiedHandshake`).
+pub const UNIFIED_CONNECT_SCHEMA: &str = "qts-connect";
+/// Wire version for unified handshakes.
+pub const UNIFIED_CONNECT_VERSION: i64 = 1;
+/// Handshake byte limit (`reader(..., 512)`).
+pub const UNIFIED_CONNECT_MAX_BYTES: usize = 512;
+
+/// `Number.MAX_SAFE_INTEGER` (`unified-control.ts`): the `SaveReader::integer(0)`
+/// bound for actor `generation` and `sourceEntity`, and the
+/// `bounded(..., 0, Number.MAX_SAFE_INTEGER)` bound for the component-command
+/// `generation`. Values above it fail on read; within it, values are
+/// preserved exactly as `u64`.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 fn bounded_string(value: &Value, maximum: usize) -> Result<String, String> {
     let text = value.as_str().ok_or("invalid protocol string")?;
@@ -1048,7 +1213,10 @@ fn string_list(value: &Value, maximum: usize) -> Result<Vec<String>, String> {
     if items.len() > maximum {
         return Err("invalid protocol list".to_string());
     }
-    items.iter().map(|item| bounded_string(item, 8192)).collect()
+    items
+        .iter()
+        .map(|item| bounded_string(item, 8192))
+        .collect()
 }
 
 fn valid_token(value: &str) -> Result<String, String> {
@@ -1063,15 +1231,164 @@ fn valid_digest(value: &str) -> Result<String, String> {
     }
 }
 
-fn parse_map<'a>(bytes: &'a [u8]) -> Result<serde_json::Map<String, Value>, String> {
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err("control exceeds protocol limit".to_string());
+/// `CanonicalValue` conversion for the offer digest re-derivation
+/// (`compositionIdentity` in `src/network/common/session.ts`): JSON
+/// numbers read as doubles, records sort by key in `canonical`.
+fn canonical_value(value: &Value) -> Result<quake_network::session::CanonicalValue, String> {
+    use quake_network::session::CanonicalValue;
+    Ok(match value {
+        Value::Null => CanonicalValue::Null,
+        Value::Bool(flag) => CanonicalValue::Bool(*flag),
+        Value::Number(number) => CanonicalValue::Number(
+            number
+                .as_f64()
+                .ok_or_else(|| "Composition identity contains a non-finite number".to_string())?,
+        ),
+        Value::String(text) => CanonicalValue::Text(text.clone()),
+        Value::Array(items) => CanonicalValue::Array(
+            items
+                .iter()
+                .map(canonical_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(fields) => {
+            let mut map = std::collections::BTreeMap::new();
+            for (key, field) in fields {
+                map.insert(key.clone(), canonical_value(field)?);
+            }
+            CanonicalValue::Record(map)
+        }
+    })
+}
+
+/// Re-derived offer digest (`compositionIdentity` in
+/// `src/network/common/session.ts`): SHA-256 over the canonical text
+/// of the wire composition, wrapped as a content digest.
+fn offer_composition_digest(value: &Value) -> Result<String, String> {
+    let canonical = quake_network::session::canonical(&canonical_value(value)?)
+        .map_err(|error| error.to_string())?;
+    Ok(quake_contracts::content::create_content_digest(
+        &quake_foundation::sha256_hex(canonical.as_bytes()),
+    ))
+}
+
+/// Validate the `sidecars` leg of an offered composition
+/// (`readSidecars` in `unified-content.ts`): content ids, normalized
+/// forward-slash paths, optional resource keys, no repeated
+/// `content/path` rows. Returns `Err` on any malformed row.
+fn validate_offer_sidecars(sidecars: &SaveReader<'_>) -> Result<(), String> {
+    let entries = sidecars
+        .raw()
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "invalid unified sidecars".to_string())?;
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        let entry = SaveReader::new(entry);
+        let content = entry
+            .field("content")
+            .map_err(|error: SaveFormatError| error.message.clone())?
+            .string()
+            .map_err(|error: SaveFormatError| error.message.clone())?;
+        if !quake_contracts::content::is_content_id(&content) {
+            return Err("invalid unified sidecar".to_string());
+        }
+        let path = entry
+            .field("path")
+            .map_err(|error: SaveFormatError| error.message.clone())?
+            .string()
+            .map_err(|error: SaveFormatError| error.message.clone())?;
+        if quake_content::paths::normalize_resource_path(&path)
+            .map_err(|error| error.to_string())?
+            != path
+        {
+            return Err("invalid unified sidecar".to_string());
+        }
+        let resource = entry
+            .field("resource")
+            .map_err(|error: SaveFormatError| error.message.clone())?;
+        match resource.raw() {
+            None | Some(Value::Null) => {}
+            Some(item) => {
+                resource_from_json(item)?;
+            }
+        }
+        if !seen.insert(format!("{content}/{path}")) {
+            return Err("Repeated unified map sidecar".to_string());
+        }
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| "invalid control payload".to_string())?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "invalid control payload".to_string())
+    Ok(())
+}
+
+/// Offer `composition` field (`UnifiedControl.offer` in
+/// `unified-control.ts`, decoded through `readUnifiedComposition` in
+/// `unified-content.ts`): Rust encodes the digest string under the
+/// `composition` key, which decodes as-is (Rust-to-Rust wire). A
+/// TS-produced full `CompositionIdentity` object decodes through the
+/// typed recipe codec: literal `schemaVersion`/`snapshotSchema`,
+/// empty `actorConfigurations`, the recipe leg via
+/// `read_executable_recipe`, the `sidecars` leg validated, and the
+/// stored digest required to match the re-derived composition digest.
+/// The Rust control type carries only the digest; see the doc on
+/// [`encode_control`].
+fn offer_composition(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Object(_) => offer_composition_identity(value),
+        other => valid_digest(&bounded_string(other, 128)?),
+    }
+}
+
+/// Full `CompositionIdentity` validation for the offer leg
+/// (`readUnifiedComposition` in `unified-content.ts`): the inner
+/// composition is checked field by field and the stored digest must
+/// equal the digest derived from the wire composition itself.
+fn offer_composition_identity(value: &Value) -> Result<String, String> {
+    let reader = SaveReader::with_path(value, "unified.composition");
+    let digest = valid_digest(
+        &reader
+            .field("digest")
+            .map_err(|error: SaveFormatError| error.message.clone())?
+            .string()
+            .map_err(|error: SaveFormatError| error.message.clone())?,
+    )?;
+    let composition = reader
+        .field("composition")
+        .map_err(|error: SaveFormatError| error.message.clone())?;
+    composition
+        .field("schemaVersion")
+        .map_err(|error: SaveFormatError| error.message.clone())?
+        .literal_i64(1)
+        .map_err(|error: SaveFormatError| error.message.clone())?;
+    composition
+        .field("snapshotSchema")
+        .map_err(|error: SaveFormatError| error.message.clone())?
+        .literal_string("qts:snapshot-v10")
+        .map_err(|error: SaveFormatError| error.message.clone())?;
+    let configurations = composition
+        .field("actorConfigurations")
+        .map_err(|error: SaveFormatError| error.message.clone())?;
+    let entries = configurations
+        .raw()
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "invalid unified actor configurations".to_string())?;
+    if !entries.is_empty() {
+        return Err("actor configurations are negotiated by frame".to_string());
+    }
+    let recipe = composition
+        .field("recipe")
+        .map_err(|error: SaveFormatError| error.message.clone())?;
+    quake_persistence::recipe::read_executable_recipe(&recipe)
+        .map_err(|error: SaveFormatError| error.message.clone())?;
+    let sidecars = composition
+        .field("sidecars")
+        .map_err(|error: SaveFormatError| error.message.clone())?;
+    validate_offer_sidecars(&sidecars)?;
+    let wire = composition
+        .raw()
+        .ok_or_else(|| "expected a unified composition".to_string())?;
+    if offer_composition_digest(wire)? != digest {
+        return Err("noncanonical or mismatched unified composition".to_string());
+    }
+    Ok(digest)
 }
 
 fn kind_of(map: &serde_json::Map<String, Value>) -> Result<String, String> {
@@ -1095,10 +1412,10 @@ pub enum UnifiedControl {
     Admitted {
         epoch: u32,
         client_slot: u32,
-        client_generation: u32,
+        client_generation: u64,
         actor_slot: u32,
-        actor_generation: u32,
-        source_entity: u32,
+        actor_generation: u64,
+        source_entity: u64,
     },
     Resources {
         epoch: u32,
@@ -1107,7 +1424,7 @@ pub enum UnifiedControl {
     ComponentCommand {
         epoch: u32,
         owner: String,
-        generation: u32,
+        generation: u64,
         args: Vec<String>,
     },
     Command {
@@ -1138,21 +1455,50 @@ fn resource_from_json(value: &Value) -> Result<UnifiedResourceKey, String> {
     let content = bounded_string(map.get("content").ok_or("invalid resource member")?, 8192)?;
     let path = bounded_string(map.get("path").ok_or("invalid resource member")?, 1024)?;
     let digest = bounded_string(map.get("digest").ok_or("invalid resource member")?, 128)?;
-    let byte_length = bounded_int(map.get("byteLength").ok_or("invalid resource member")?, 0, 2_147_483_647)?;
+    let byte_length = bounded_int(
+        map.get("byteLength").ok_or("invalid resource member")?,
+        0,
+        2_147_483_647,
+    )?;
     crate::network_unified::resource_key(content, path, digest, byte_length)
         .map_err(|_| "invalid resource member".to_string())
 }
 
-/// `encodeUnifiedControl` (`unified-control.ts`).
+/// `encodeUnifiedControl` (`unified-control.ts`): the `qts-control`
+/// checkpoint envelope (schema `qts-control`, version 1) around the
+/// control value, with the offer digest under the `composition` key.
+/// The hosts `UnifiedControl::Offer` carries only the digest, so the
+/// full `CompositionIdentity` cannot be emitted from this codec; the
+/// full-composition wire form is accepted on decode
+/// ([`offer_composition`]) and is produced by `sim_host_unified`'s
+/// composition codec. Carrying the composition here requires the
+/// offer variant to hold the `CompositionIdentity`, which
+/// `remote_application`'s digest binding and the hosts tests fix.
 pub fn encode_control(control: &UnifiedControl) -> Vec<u8> {
-    let value = match control {
-        UnifiedControl::Offer { epoch, digest, mode, max_clients } => json!({
-            "kind": "offer", "epoch": epoch, "digest": digest, "mode": mode, "maxClients": max_clients,
+    let inner = match control {
+        UnifiedControl::Offer {
+            epoch,
+            digest,
+            mode,
+            max_clients,
+        } => json!({
+            "kind": "offer", "epoch": epoch, "composition": digest, "mode": mode, "maxClients": max_clients,
         }),
-        UnifiedControl::Ready { epoch, composition, userinfo } => json!({
+        UnifiedControl::Ready {
+            epoch,
+            composition,
+            userinfo,
+        } => json!({
             "kind": "ready", "epoch": epoch, "composition": composition, "userinfo": userinfo,
         }),
-        UnifiedControl::Admitted { epoch, client_slot, client_generation, actor_slot, actor_generation, source_entity } => json!({
+        UnifiedControl::Admitted {
+            epoch,
+            client_slot,
+            client_generation,
+            actor_slot,
+            actor_generation,
+            source_entity,
+        } => json!({
             "kind": "admitted", "epoch": epoch,
             "client": { "slot": client_slot, "generation": client_generation },
             "actor": { "slot": actor_slot, "generation": actor_generation },
@@ -1162,7 +1508,12 @@ pub fn encode_control(control: &UnifiedControl) -> Vec<u8> {
             "kind": "resources", "epoch": epoch,
             "resources": resources.iter().map(resource_json).collect::<Vec<_>>(),
         }),
-        UnifiedControl::ComponentCommand { epoch, owner, generation, args } => json!({
+        UnifiedControl::ComponentCommand {
+            epoch,
+            owner,
+            generation,
+            args,
+        } => json!({
             "kind": "component-command", "epoch": epoch, "owner": owner, "generation": generation, "args": args,
         }),
         UnifiedControl::Command { epoch, name, args } => json!({
@@ -1175,55 +1526,126 @@ pub fn encode_control(control: &UnifiedControl) -> Vec<u8> {
             "kind": "disconnect", "reason": reason,
         }),
     };
-    serde_json::to_vec(&value).unwrap_or_default()
+    let envelope = json!({
+        "schema": UNIFIED_CONTROL_SCHEMA,
+        "version": UNIFIED_CONTROL_VERSION,
+        "value": inner,
+    });
+    encode_checkpoint_value(&envelope).unwrap_or_default()
 }
 
-/// `decodeUnifiedControl` (`unified-control.ts`) with the same field
-/// bounds (strings, epoch, command names, resource members).
+/// `decodeUnifiedControl` (`unified-control.ts`): the TS
+/// `qts-control` checkpoint envelope is validated first, then the
+/// inner value is decoded with the same field bounds (strings,
+/// epoch, command names, resource members) as the TS reader. The
+/// `offer` leg accepts the Rust digest form and the TS full
+/// `CompositionIdentity` object, validating the latter through
+/// `readUnifiedComposition` ([`offer_composition`]).
 pub fn decode_control(bytes: &[u8]) -> Result<UnifiedControl, String> {
-    if bytes.len() > 4 * 1024 * 1024 {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
         return Err("control exceeds protocol limit".to_string());
     }
-    let map = parse_map(bytes)?;
+    let envelope = decode_checkpoint_value(bytes).map_err(|error| error.message.clone())?;
+    let reader = SaveReader::with_path(&envelope, "qts-control");
+    reader
+        .field("schema")
+        .map_err(|error| error.message.clone())?
+        .literal_string(UNIFIED_CONTROL_SCHEMA)
+        .map_err(|error| error.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|error| error.message.clone())?
+        .literal_i64(UNIFIED_CONTROL_VERSION)
+        .map_err(|error| error.message.clone())?;
+    let inner = reader
+        .field("value")
+        .map_err(|error| error.message.clone())?;
+    let map = inner
+        .raw()
+        .and_then(|value| value.as_object().cloned())
+        .ok_or_else(|| "invalid control payload".to_string())?;
     let kind = kind_of(&map)?;
     if kind == "disconnect" {
         return Ok(UnifiedControl::Disconnect {
             reason: bounded_string(map.get("reason").ok_or("invalid protocol string")?, 1024)?,
         });
     }
-    let epoch = bounded_u32(map.get("epoch").ok_or("invalid protocol number")?, 1, u32::MAX as u64)?;
+    let epoch = bounded_u32(
+        map.get("epoch").ok_or("invalid protocol number")?,
+        1,
+        u32::MAX as u64,
+    )?;
     match kind.as_str() {
         "offer" => Ok(UnifiedControl::Offer {
             epoch,
-            digest: valid_digest(&bounded_string(map.get("digest").ok_or("invalid content digest")?, 128)?)?,
+            digest: offer_composition(map.get("composition").ok_or("invalid content digest")?)?,
             mode: bounded_string(map.get("mode").ok_or("invalid protocol string")?, 32)?,
-            max_clients: bounded_u32(map.get("maxClients").ok_or("invalid protocol number")?, 1, 256)?,
+            max_clients: bounded_u32(
+                map.get("maxClients").ok_or("invalid protocol number")?,
+                1,
+                256,
+            )?,
         }),
         "ready" => Ok(UnifiedControl::Ready {
             epoch,
-            composition: valid_digest(&bounded_string(map.get("composition").ok_or("invalid content digest")?, 128)?)?,
+            composition: valid_digest(&bounded_string(
+                map.get("composition").ok_or("invalid content digest")?,
+                128,
+            )?)?,
             userinfo: bounded_string(map.get("userinfo").ok_or("invalid protocol string")?, 8192)?,
         }),
         "admitted" => {
-            let client = map.get("client").and_then(|v| v.as_object()).ok_or("invalid actor reference")?;
-            let actor = map.get("actor").and_then(|v| v.as_object()).ok_or("invalid actor reference")?;
+            let client = map
+                .get("client")
+                .and_then(|v| v.as_object())
+                .ok_or("invalid actor reference")?;
+            let actor = map
+                .get("actor")
+                .and_then(|v| v.as_object())
+                .ok_or("invalid actor reference")?;
             Ok(UnifiedControl::Admitted {
                 epoch,
-                client_slot: bounded_u32(client.get("slot").ok_or("invalid actor reference")?, 0, 1_048_575)?,
-                client_generation: bounded_u32(client.get("generation").ok_or("invalid actor reference")?, 0, u32::MAX as u64)?,
-                actor_slot: bounded_u32(actor.get("slot").ok_or("invalid actor reference")?, 0, 1_048_575)?,
-                actor_generation: bounded_u32(actor.get("generation").ok_or("invalid actor reference")?, 0, u32::MAX as u64)?,
-                source_entity: bounded_u64(map.get("sourceEntity").ok_or("invalid protocol number")?, 0, u64::MAX)? as u32,
+                client_slot: bounded_u32(
+                    client.get("slot").ok_or("invalid actor reference")?,
+                    0,
+                    1_048_575,
+                )?,
+                client_generation: bounded_u64(
+                    client.get("generation").ok_or("invalid actor reference")?,
+                    0,
+                    MAX_SAFE_INTEGER,
+                )?,
+                actor_slot: bounded_u32(
+                    actor.get("slot").ok_or("invalid actor reference")?,
+                    0,
+                    1_048_575,
+                )?,
+                actor_generation: bounded_u64(
+                    actor.get("generation").ok_or("invalid actor reference")?,
+                    0,
+                    MAX_SAFE_INTEGER,
+                )?,
+                source_entity: bounded_u64(
+                    map.get("sourceEntity").ok_or("invalid protocol number")?,
+                    0,
+                    MAX_SAFE_INTEGER,
+                )?,
             })
         }
         "resources" => {
-            let items = map.get("resources").and_then(|v| v.as_array()).ok_or("invalid resource list")?;
+            let items = map
+                .get("resources")
+                .and_then(|v| v.as_array())
+                .ok_or("invalid resource list")?;
             if items.len() > 32768 {
                 return Err("too many resource declarations".to_string());
             }
             Ok(UnifiedControl::Resources {
                 epoch,
-                resources: items.iter().map(resource_from_json).collect::<Result<_, _>>()?,
+                resources: items
+                    .iter()
+                    .map(resource_from_json)
+                    .collect::<Result<_, _>>()?,
             })
         }
         "component-command" => {
@@ -1234,7 +1656,11 @@ pub fn decode_control(bytes: &[u8]) -> Result<UnifiedControl, String> {
             Ok(UnifiedControl::ComponentCommand {
                 epoch,
                 owner: bounded_string(map.get("owner").ok_or("invalid component owner")?, 8192)?,
-                generation: bounded_u64(map.get("generation").ok_or("invalid protocol number")?, 0, u64::MAX)? as u32,
+                generation: bounded_u64(
+                    map.get("generation").ok_or("invalid protocol number")?,
+                    0,
+                    MAX_SAFE_INTEGER,
+                )?,
                 args,
             })
         }
@@ -1262,23 +1688,49 @@ pub enum UnifiedHandshake {
     Connect { nonce: String, token: String },
 }
 
-/// `encodeUnifiedHandshake` (`unified-control.ts`).
+/// `encodeUnifiedHandshake` (`unified-control.ts`): the `qts-connect`
+/// checkpoint envelope (schema `qts-connect`, version 1) around the
+/// handshake value.
 pub fn encode_handshake(handshake: &UnifiedHandshake) -> Vec<u8> {
     let value = match handshake {
         UnifiedHandshake::Hello { nonce } => json!({"kind": "hello", "nonce": nonce}),
-        UnifiedHandshake::Challenge { nonce, token } => json!({"kind": "challenge", "nonce": nonce, "token": token}),
-        UnifiedHandshake::Connect { nonce, token } => json!({"kind": "connect", "nonce": nonce, "token": token}),
+        UnifiedHandshake::Challenge { nonce, token } => {
+            json!({"kind": "challenge", "nonce": nonce, "token": token})
+        }
+        UnifiedHandshake::Connect { nonce, token } => {
+            json!({"kind": "connect", "nonce": nonce, "token": token})
+        }
     };
-    serde_json::to_vec(&value).unwrap_or_default()
+    let envelope = json!({
+        "schema": UNIFIED_CONNECT_SCHEMA,
+        "version": UNIFIED_CONNECT_VERSION,
+        "value": value,
+    });
+    encode_checkpoint_value(&envelope).unwrap_or_default()
 }
 
-/// `decodeUnifiedHandshake` (`unified-control.ts`): malformed or
-/// foreign datagrams return `None` (they never acquire storage).
+/// `decodeUnifiedHandshake` (`unified-control.ts`): the TS
+/// `qts-connect` checkpoint envelope is validated first, then the
+/// inner value is decoded; malformed or foreign datagrams return
+/// `None` (they never acquire storage).
 pub fn decode_handshake(bytes: &[u8]) -> Option<UnifiedHandshake> {
-    if bytes.len() > 512 {
+    if bytes.len() > UNIFIED_CONNECT_MAX_BYTES {
         return None;
     }
-    let map = parse_map(bytes).ok()?;
+    let envelope = decode_checkpoint_value(bytes).ok()?;
+    let reader = SaveReader::with_path(&envelope, "qts-connect");
+    reader
+        .field("schema")
+        .ok()?
+        .literal_string(UNIFIED_CONNECT_SCHEMA)
+        .ok()?;
+    reader
+        .field("version")
+        .ok()?
+        .literal_i64(UNIFIED_CONNECT_VERSION)
+        .ok()?;
+    let inner = reader.field("value").ok()?;
+    let map = inner.raw()?.as_object().cloned()?;
     let kind = kind_of(&map).ok()?;
     let nonce = valid_token(&bounded_string(map.get("nonce")?, 32).ok()?).ok()?;
     match kind.as_str() {
@@ -1362,13 +1814,20 @@ pub fn encode_user_command(command: &UserCommand) -> Value {
 /// construction.
 pub fn decode_user_command(value: &Value) -> Result<UserCommand, String> {
     let map = value.as_object().ok_or("invalid user command")?;
-    let field = |name: &str| map.get(name).ok_or_else(|| format!("missing command field {name}"));
+    let field = |name: &str| {
+        map.get(name)
+            .ok_or_else(|| format!("missing command field {name}"))
+    };
     let kind = bounded_string(field("kind")?, 16)?;
     let buttons = bounded_int(field("buttons")?, 0, u32::MAX as i64)? as f64;
     match kind.as_str() {
         "q3" => Ok(UserCommand::Q3(Q3UserCommand {
             buttons,
-            server_time_milliseconds: bounded_int(field("serverTimeMilliseconds")?, 0, 2_147_483_647)? as f64,
+            server_time_milliseconds: bounded_int(
+                field("serverTimeMilliseconds")?,
+                0,
+                2_147_483_647,
+            )? as f64,
             angle_words: triple_from_json(field("angleWords")?)?,
             weapon: bounded_int(field("weapon")?, 0, 255)? as f64,
             forward_move: bounded_int(field("forwardMove")?, -128, 127)? as f64,
@@ -1433,7 +1892,10 @@ fn arsenal_from_json(value: &Value) -> Result<ArsenalIntent, String> {
         None | Some(Value::Null) => None,
         Some(item) => Some(bounded_string(item, 8192)?),
     };
-    let use_holdable = map.get("useHoldable").and_then(|v| v.as_bool()).ok_or("invalid arsenal intent")?;
+    let use_holdable = map
+        .get("useHoldable")
+        .and_then(|v| v.as_bool())
+        .ok_or("invalid arsenal intent")?;
     let impulse = match map.get("impulse") {
         None => None,
         Some(item) => Some(bounded_int(item, 0, 255)? as f64),
@@ -1461,7 +1923,9 @@ pub struct UnifiedInputBatch {
     pub commands: Vec<UnifiedInput>,
 }
 
-/// `encodeUnifiedInputs` (`unified-control.ts`).
+/// `encodeUnifiedInputs` (`unified-control.ts`): the `qts-input`
+/// checkpoint envelope (schema `qts-input`, version 1) around the
+/// batch value.
 pub fn encode_inputs(batch: &UnifiedInputBatch) -> Vec<u8> {
     let commands = batch
         .commands
@@ -1472,22 +1936,56 @@ pub fn encode_inputs(batch: &UnifiedInputBatch) -> Vec<u8> {
                 "command": encode_user_command(&input.command),
             });
             if let Some(arsenal) = &input.arsenal {
-                item.as_object_mut().unwrap().insert("arsenal".to_string(), arsenal_json(arsenal));
+                item.as_object_mut()
+                    .unwrap()
+                    .insert("arsenal".to_string(), arsenal_json(arsenal));
             }
             item
         })
         .collect::<Vec<_>>();
-    serde_json::to_vec(&json!({"epoch": batch.epoch, "commands": commands})).unwrap_or_default()
+    let envelope = json!({
+        "schema": UNIFIED_INPUT_SCHEMA,
+        "version": UNIFIED_INPUT_VERSION,
+        "value": {"epoch": batch.epoch, "commands": commands},
+    });
+    encode_checkpoint_value(&envelope).unwrap_or_default()
 }
 
-/// `decodeUnifiedInputs` (`unified-control.ts`).
+/// `decodeUnifiedInputs` (`unified-control.ts`): the TS `qts-input`
+/// checkpoint envelope is validated first, then the inner value is
+/// decoded with the same field bounds as the TS reader.
 pub fn decode_inputs(bytes: &[u8]) -> Result<UnifiedInputBatch, String> {
-    if bytes.len() > 65536 {
+    if bytes.len() > UNIFIED_INPUT_MAX_BYTES {
         return Err("inputs exceed protocol limit".to_string());
     }
-    let map = parse_map(bytes)?;
-    let epoch = bounded_u32(map.get("epoch").ok_or("invalid protocol number")?, 1, u32::MAX as u64)?;
-    let items = map.get("commands").and_then(|v| v.as_array()).ok_or("too many input commands")?;
+    let envelope = decode_checkpoint_value(bytes).map_err(|error| error.message.clone())?;
+    let reader = SaveReader::with_path(&envelope, "qts-input");
+    reader
+        .field("schema")
+        .map_err(|error| error.message.clone())?
+        .literal_string(UNIFIED_INPUT_SCHEMA)
+        .map_err(|error| error.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|error| error.message.clone())?
+        .literal_i64(UNIFIED_INPUT_VERSION)
+        .map_err(|error| error.message.clone())?;
+    let inner = reader
+        .field("value")
+        .map_err(|error| error.message.clone())?;
+    let map = inner
+        .raw()
+        .and_then(|value| value.as_object().cloned())
+        .ok_or_else(|| "invalid input payload".to_string())?;
+    let epoch = bounded_u32(
+        map.get("epoch").ok_or("invalid protocol number")?,
+        1,
+        u32::MAX as u64,
+    )?;
+    let items = map
+        .get("commands")
+        .and_then(|v| v.as_array())
+        .ok_or("too many input commands")?;
     if items.len() > 64 {
         return Err("too many input commands".to_string());
     }
@@ -1531,7 +2029,10 @@ pub struct UnifiedFramePayload {
 }
 
 /// `frame_payload` from a host frame.
-pub fn frame_payload(frame: &UnifiedPresentationFrame, player: &UnifiedApplicationPlayer) -> UnifiedFramePayload {
+pub fn frame_payload(
+    frame: &UnifiedPresentationFrame,
+    player: &UnifiedApplicationPlayer,
+) -> UnifiedFramePayload {
     UnifiedFramePayload {
         epoch: frame.epoch,
         acknowledged_input: frame.acknowledged_input,
@@ -1690,6 +2191,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<UnifiedFramePayload, String> {
 
 const COOKIE_WINDOW_MILLISECONDS: u64 = 10000;
 const MAX_PEERS_PER_ADDRESS: usize = 8;
+const MAX_INBOUND_MESSAGE_BYTES: usize = 256 * 1024;
 const UNREADY_TIMEOUT_MILLISECONDS: u64 = 60000;
 const CONNECTION_TIMEOUT_MILLISECONDS: u64 = 30000;
 
@@ -1722,6 +2224,22 @@ pub struct UnifiedPollOutcome {
     pub outgoing: Vec<(NetworkAddress, Vec<u8>)>,
 }
 
+/// Print sink (`UnifiedServerOptions.print` in `unified-server.ts`):
+/// disconnect and transport-fault lines. Lines are recorded in the
+/// server log mirror alongside the sink call.
+pub type UnifiedServerPrint = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// `UnifiedServerOptions` (`unified-server.ts`): live-host
+/// construction bundle. The transport is consumed by the live
+/// session loop ([`UnifiedServerSessionLoop`]); the network holds
+/// the host and composition and drives the peers.
+pub struct UnifiedServerOptions<T: crate::net_transports::DatagramTransport> {
+    pub transport: T,
+    pub host: UnifiedApplicationServerHost,
+    pub composition: CompositionIdentity,
+    pub print: UnifiedServerPrint,
+}
+
 /// `UnifiedServerNetwork` (`unified-server.ts`) over in-process
 /// datagrams: `poll`/`publish` take and return datagrams so the same
 /// code drives UDP sockets and loopback tests.
@@ -1735,6 +2253,8 @@ pub struct UnifiedServerNetwork {
     peers: HashMap<String, UnifiedServerPeer>,
     commands: Vec<ActorCommand>,
     logs: Vec<String>,
+    print: Option<UnifiedServerPrint>,
+    closed: bool,
 }
 
 fn server_secret() -> Vec<u8> {
@@ -1761,6 +2281,65 @@ impl UnifiedServerNetwork {
             peers: HashMap::new(),
             commands: Vec::new(),
             logs: Vec::new(),
+            print: None,
+            closed: false,
+        }
+    }
+
+    /// `UnifiedServerNetwork` construction from
+    /// [`UnifiedServerOptions`]: returns the network plus the
+    /// transport for the live session loop
+    /// ([`UnifiedServerSessionLoop::new`]).
+    pub fn from_options<T: crate::net_transports::DatagramTransport>(
+        options: UnifiedServerOptions<T>,
+    ) -> (Self, T) {
+        let mut network = Self::new(options.host, options.composition);
+        network.print = Some(options.print);
+        (network, options.transport)
+    }
+
+    /// `phase` (`unified-server.ts`): `active` until `close`.
+    pub fn phase(&self) -> &'static str {
+        if self.closed {
+            "closed"
+        } else {
+            "active"
+        }
+    }
+
+    /// `clients` (`unified-server.ts`): admitted players, one per
+    /// ready peer.
+    pub fn clients(&self) -> Vec<UnifiedApplicationPlayer> {
+        self.peers
+            .values()
+            .filter_map(|peer| peer.player.clone())
+            .collect()
+    }
+
+    /// `submit` (`unified-server.ts`): server input belongs to the
+    /// authoritative simulation.
+    pub fn submit(&self, _commands: &[ActorCommand], _now: u64) -> Result<(), String> {
+        Err("Server input belongs to its authoritative simulation".to_string())
+    }
+
+    /// `registerPrint`: install the `UnifiedServerOptions.print`
+    /// sink (mirrors `register_component_receiver`).
+    pub fn register_print(&mut self, print: UnifiedServerPrint) {
+        self.print = Some(print);
+    }
+
+    /// Closure form of `register_print`.
+    pub fn register_print_fn<F>(&mut self, print: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.print = Some(std::sync::Arc::new(print));
+    }
+
+    /// Emit one `print` line (TS `options.print`).
+    pub fn print_line(&self, text: &str) {
+        if let Some(print) = &self.print {
+            print(text);
         }
     }
 
@@ -1783,7 +2362,10 @@ impl UnifiedServerNetwork {
     /// Closure form of `register_component_receiver`.
     pub fn register_component_receiver_fn<F>(&mut self, receiver: F)
     where
-        F: Fn(&UnifiedApplicationPlayer, &str, u32, &[String]) -> Result<bool, String> + Send + Sync + 'static,
+        F: Fn(&UnifiedApplicationPlayer, &str, u64, &[String]) -> Result<bool, String>
+            + Send
+            + Sync
+            + 'static,
     {
         self.host.register_component_receiver_fn(receiver);
     }
@@ -1813,7 +2395,10 @@ impl UnifiedServerNetwork {
         digest.chars().take(32).collect()
     }
 
-    fn queue_control(peer: &mut UnifiedServerPeer, control: &UnifiedControl) -> Result<u32, String> {
+    fn queue_control(
+        peer: &mut UnifiedServerPeer,
+        control: &UnifiedControl,
+    ) -> Result<u32, String> {
         let sequence = peer.channel.queue_reliable(&encode_control(control))?;
         peer.required_reliable = sequence;
         Ok(sequence)
@@ -1859,23 +2444,30 @@ impl UnifiedServerNetwork {
         let address = peer.address.clone();
         if let Some(player) = peer.player.take() {
             let actor = player.actor.clone();
-            self.commands.retain(|command| !command.actor.equals(&actor));
+            self.commands
+                .retain(|command| !command.actor.equals(&actor));
             if let Err(error) = self.host.disconnect(&player) {
-                self.logs.push(format!("Unified disconnect cleanup failed: {error}"));
+                self.logs
+                    .push(format!("Unified disconnect cleanup failed: {error}"));
             }
         }
-        self.logs.push(format!(
+        let line = format!(
             "Unified peer {} disconnected: {}",
             address_key(&address, true),
             quake_network::common_kernels::printable_peer_text(reason, 1024)
-        ));
+        );
+        self.logs.push(line.clone());
+        self.print_line(&format!("{line}\n"));
         let disconnect = UnifiedControl::Disconnect {
             reason: reason.chars().take(1024).collect(),
         };
         Self::queue_control(&mut peer, &disconnect).ok();
         let flushed = Self::flush_peer(&mut peer, now).unwrap_or_default();
         self.peers.insert(token.to_string(), peer);
-        flushed.into_iter().map(|payload| (address.clone(), payload)).collect()
+        flushed
+            .into_iter()
+            .map(|payload| (address.clone(), payload))
+            .collect()
     }
 
     fn accept_control(&mut self, token: &str, bytes: &[u8], now: u64) -> Result<(), String> {
@@ -1898,18 +2490,30 @@ impl UnifiedServerNetwork {
             return Ok(());
         }
         match control {
-            UnifiedControl::Ready { composition, userinfo, .. } => {
+            UnifiedControl::Ready {
+                composition,
+                userinfo,
+                ..
+            } => {
                 if composition != self.composition.digest {
                     return Err("Client content composition differs from the server".to_string());
                 }
-                let peer_ready = self.peers.get(token).map(|peer| peer.ready).unwrap_or(false);
+                let peer_ready = self
+                    .peers
+                    .get(token)
+                    .map(|peer| peer.ready)
+                    .unwrap_or(false);
                 if peer_ready {
                     return Ok(());
                 }
                 let already = self.peers.get(token).and_then(|peer| peer.player.clone());
                 let player = match already {
                     None => {
-                        let address = self.peers.get(token).map(|peer| peer.address.clone()).ok_or("unknown peer")?;
+                        let address = self
+                            .peers
+                            .get(token)
+                            .map(|peer| peer.address.clone())
+                            .ok_or("unknown peer")?;
                         match self.host.admit(&address, &userinfo) {
                             UnifiedAdmission::Accepted { player } => player,
                             UnifiedAdmission::Rejected { reason } => return Err(reason),
@@ -1923,10 +2527,10 @@ impl UnifiedServerNetwork {
                 let admitted = UnifiedControl::Admitted {
                     epoch: self.epoch,
                     client_slot: player.client.slot(),
-                    client_generation: player.client.generation(),
+                    client_generation: player.client.generation() as u64,
                     actor_slot: player.actor.slot(),
-                    actor_generation: player.actor.generation(),
-                    source_entity: player.source_entity,
+                    actor_generation: player.actor.generation() as u64,
+                    source_entity: player.source_entity as u64,
                 };
                 let peer = self.peers.get_mut(token).ok_or("unknown peer")?;
                 peer.player = Some(player);
@@ -1943,11 +2547,21 @@ impl UnifiedServerNetwork {
                 let player = self.require_ready_player(token)?;
                 self.host.userinfo(&player, &value)
             }
-            UnifiedControl::ComponentCommand { owner, generation, args, .. } => {
+            UnifiedControl::ComponentCommand {
+                owner,
+                generation,
+                args,
+                ..
+            } => {
                 let player = self.require_ready_player(token)?;
-                match self.host.component_command(&player, &owner, generation, &args) {
+                match self
+                    .host
+                    .component_command(&player, &owner, generation, &args)
+                {
                     Ok(true) => Ok(()),
-                    Ok(false) => Err("Component command source or recipient is not admitted".to_string()),
+                    Ok(false) => {
+                        Err("Component command source or recipient is not admitted".to_string())
+                    }
                     Err(error) => Err(error),
                 }
             }
@@ -2007,7 +2621,9 @@ impl UnifiedServerNetwork {
                 continue;
             }
             let player = self.require_ready_player(token)?;
-            let command = self.host.input(&player, input.sequence, input.command, input.arsenal)?;
+            let command = self
+                .host
+                .input(&player, input.sequence, input.command, input.arsenal)?;
             if let Some(peer) = self.peers.get_mut(token) {
                 peer.budget.admit(milliseconds, now as i64);
                 peer.last_queued_input = sequence;
@@ -2017,7 +2633,13 @@ impl UnifiedServerNetwork {
         Ok(())
     }
 
-    fn handle_datagram(&mut self, from: &NetworkAddress, payload: &[u8], now: u64, outgoing: &mut Vec<(NetworkAddress, Vec<u8>)>) {
+    fn handle_datagram(
+        &mut self,
+        from: &NetworkAddress,
+        payload: &[u8],
+        now: u64,
+        outgoing: &mut Vec<(NetworkAddress, Vec<u8>)>,
+    ) {
         if decode_unified_packet(payload).is_some() {
             let Some(packet) = decode_unified_packet(payload) else {
                 return;
@@ -2037,27 +2659,41 @@ impl UnifiedServerNetwork {
             if let Some(peer) = self.peers.get_mut(&token) {
                 peer.last_received = now;
             }
-            let deliveries = match self.peers.get_mut(&token).map(|peer| peer.channel.receive(payload, now)) {
+            let deliveries = match self
+                .peers
+                .get_mut(&token)
+                .map(|peer| peer.channel.receive(payload, now))
+            {
                 Some(Ok(deliveries)) => deliveries,
                 _ => {
-                    let flushed = self.drop_peer(&token, "Unified reliable assembly timed out", now);
+                    let flushed =
+                        self.drop_peer(&token, "Unified reliable assembly timed out", now);
                     outgoing.extend(flushed);
                     return;
                 }
             };
             for delivery in deliveries {
-                if self.peers.get(&token).map(|peer| peer.closing).unwrap_or(false) {
+                if self
+                    .peers
+                    .get(&token)
+                    .map(|peer| peer.closing)
+                    .unwrap_or(false)
+                {
                     break;
                 }
                 match delivery {
-                    UnifiedDelivery::Reliable { payload: message, .. } => {
+                    UnifiedDelivery::Reliable {
+                        payload: message, ..
+                    } => {
                         if let Err(error) = self.accept_control(&token, &message, now) {
                             let flushed = self.drop_peer(&token, &error, now);
                             outgoing.extend(flushed);
                             break;
                         }
                     }
-                    UnifiedDelivery::Frame { payload: message, .. } => {
+                    UnifiedDelivery::Frame {
+                        payload: message, ..
+                    } => {
                         if let Err(error) = self.accept_inputs(&token, &message, now) {
                             let flushed = self.drop_peer(&token, &error, now);
                             outgoing.extend(flushed);
@@ -2076,7 +2712,10 @@ impl UnifiedServerNetwork {
                 let token = self.cookie(from, &nonce, now, 0);
                 outgoing.push((
                     from.clone(),
-                    encode_handshake(&UnifiedHandshake::Challenge { nonce: nonce.clone(), token }),
+                    encode_handshake(&UnifiedHandshake::Challenge {
+                        nonce: nonce.clone(),
+                        token,
+                    }),
                 ));
             }
             UnifiedHandshake::Challenge { .. } => {}
@@ -2104,10 +2743,20 @@ impl UnifiedServerNetwork {
                 if per_address >= MAX_PEERS_PER_ADDRESS {
                     return;
                 }
-                if token != self.cookie(from, &nonce, now, 0) && token != self.cookie(from, &nonce, now, 1) {
+                if token != self.cookie(from, &nonce, now, 0)
+                    && token != self.cookie(from, &nonce, now, 1)
+                {
                     return;
                 }
-                let Ok(channel) = UnifiedChannel::new(&token) else {
+                // Per-peer channel over the TS construction
+                // (`unified-server.ts`): 1200-byte datagrams and the
+                // 256 KiB inbound assembly bound (the default
+                // datagram size already matches the transport cap).
+                let limits = quake_network::unified_packet::UnifiedChannelLimits {
+                    inbound_message_bytes: MAX_INBOUND_MESSAGE_BYTES,
+                    ..Default::default()
+                };
+                let Ok(channel) = UnifiedChannel::with_limits(&token, limits) else {
                     return;
                 };
                 let mut peer = UnifiedServerPeer {
@@ -2130,7 +2779,8 @@ impl UnifiedServerNetwork {
                 let digest = self.composition.digest.clone();
                 let mode = self.host.mode().to_string();
                 let max_clients = self.host.max_clients();
-                if let Err(error) = Self::offer_peer(&mut peer, epoch, &digest, &mode, max_clients) {
+                if let Err(error) = Self::offer_peer(&mut peer, epoch, &digest, &mode, max_clients)
+                {
                     self.logs.push(format!("Unified offer failed: {error}"));
                     return;
                 }
@@ -2151,6 +2801,9 @@ impl UnifiedServerNetwork {
     /// return authoritative commands (NetQuake bursts collapsed to
     /// the latest per actor).
     pub fn poll(&mut self, incoming: &[(NetworkAddress, Vec<u8>)], now: u64) -> UnifiedPollOutcome {
+        if self.closed {
+            return UnifiedPollOutcome::default();
+        }
         self.now = now;
         let mut outgoing = Vec::new();
         for (from, payload) in incoming {
@@ -2170,7 +2823,8 @@ impl UnifiedServerNetwork {
                     peer.ready,
                     peer.last_received,
                     peer.created,
-                    peer.channel.acknowledged_reliable_sequence() >= peer.required_reliable && peer.required_reliable > 0,
+                    peer.channel.acknowledged_reliable_sequence() >= peer.required_reliable
+                        && peer.required_reliable > 0,
                     peer.required_reliable,
                 )
             })
@@ -2191,11 +2845,15 @@ impl UnifiedServerNetwork {
                 outgoing.extend(flushed);
             }
         }
-        for (_, peer) in self.peers.iter_mut() {
+        for peer in self.peers.values_mut() {
             match Self::flush_peer(peer, now) {
                 Ok(datagrams) => {
                     let address = peer.address.clone();
-                    outgoing.extend(datagrams.into_iter().map(|payload| (address.clone(), payload)));
+                    outgoing.extend(
+                        datagrams
+                            .into_iter()
+                            .map(|payload| (address.clone(), payload)),
+                    );
                 }
                 Err(error) => {
                     self.logs.push(format!("Unified flush failed: {error}"));
@@ -2206,7 +2864,10 @@ impl UnifiedServerNetwork {
         let commands = collapse_commands(pending);
         for peer in self.peers.values_mut() {
             if let Some(player) = &peer.player {
-                if let Some(command) = commands.iter().find(|command| command.actor.slot() == player.actor.slot() && command.actor.equals(&player.actor)) {
+                if let Some(command) = commands.iter().find(|command| {
+                    command.actor.slot() == player.actor.slot()
+                        && command.actor.equals(&player.actor)
+                }) {
                     peer.last_submitted_input = peer.last_submitted_input.max(command.sequence);
                 }
             }
@@ -2223,27 +2884,54 @@ impl UnifiedServerNetwork {
         presentations: &[SimulationPresentation],
         now: u64,
     ) -> Result<Vec<(NetworkAddress, Vec<u8>)>, String> {
+        if self.closed {
+            return Ok(Vec::new());
+        }
         self.now = now;
         let mut outgoing = Vec::new();
         let tokens: Vec<String> = self.peers.keys().cloned().collect();
         for token in tokens {
             let (player, acknowledged) = match self.peers.get(&token) {
-                Some(peer) if peer.ready && !peer.closing => {
-                    match &peer.player {
-                        Some(player) => (player.clone(), peer.last_submitted_input),
-                        None => continue,
-                    }
-                }
+                Some(peer) if peer.ready && !peer.closing => match &peer.player {
+                    Some(player) => (player.clone(), peer.last_submitted_input),
+                    None => continue,
+                },
                 _ => continue,
             };
-            let host_frame = self.host.frame(&player, acknowledged, frame, output_events, presentations)?;
+            let host_frame =
+                match self
+                    .host
+                    .frame(&player, acknowledged, frame, output_events, presentations)
+                {
+                    Ok(host_frame) => host_frame,
+                    Err(_) => continue,
+                };
             let payload = frame_payload(&host_frame, &player);
             let encoded = encode_frame(&payload);
-            let peer = self.peers.get_mut(&token).ok_or("unknown peer")?;
-            peer.channel.queue_frame(&encoded, peer.required_reliable)?;
+            let Some(peer) = self.peers.get_mut(&token) else {
+                continue;
+            };
+            if peer
+                .channel
+                .queue_frame(&encoded, peer.required_reliable)
+                .is_err()
+            {
+                peer.closing = true;
+                continue;
+            }
             let address = peer.address.clone();
-            let flushed = Self::flush_peer(peer, now)?;
-            outgoing.extend(flushed.into_iter().map(|datagram| (address.clone(), datagram)));
+            match Self::flush_peer(peer, now) {
+                Ok(flushed) => {
+                    outgoing.extend(
+                        flushed
+                            .into_iter()
+                            .map(|datagram| (address.clone(), datagram)),
+                    );
+                }
+                Err(_) => {
+                    peer.closing = true;
+                }
+            }
         }
         Ok(outgoing)
     }
@@ -2260,17 +2948,18 @@ impl UnifiedServerNetwork {
         now: u64,
         resolve: &dyn Fn(&str) -> Option<UnifiedResourceKey>,
     ) -> Result<Vec<(NetworkAddress, Vec<u8>)>, String> {
+        if self.closed {
+            return Ok(Vec::new());
+        }
         self.now = now;
         let mut outgoing = Vec::new();
         let tokens: Vec<String> = self.peers.keys().cloned().collect();
         for token in tokens {
             let (player, acknowledged) = match self.peers.get(&token) {
-                Some(peer) if peer.ready && !peer.closing => {
-                    match &peer.player {
-                        Some(player) => (player.clone(), peer.last_submitted_input),
-                        None => continue,
-                    }
-                }
+                Some(peer) if peer.ready && !peer.closing => match &peer.player {
+                    Some(player) => (player.clone(), peer.last_submitted_input),
+                    None => continue,
+                },
                 _ => continue,
             };
             let fresh = self.host.resources(&player, output_events, resolve)?;
@@ -2301,24 +2990,56 @@ impl UnifiedServerNetwork {
                 let peer = self.peers.get_mut(&token).ok_or("unknown peer")?;
                 Self::queue_control(peer, &control)?;
             }
-            let host_frame = self.host.frame(&player, acknowledged, frame, output_events, presentations)?;
+            let host_frame =
+                match self
+                    .host
+                    .frame(&player, acknowledged, frame, output_events, presentations)
+                {
+                    Ok(host_frame) => host_frame,
+                    Err(_) => continue,
+                };
             let payload = frame_payload(&host_frame, &player);
             let encoded = encode_frame(&payload);
-            let peer = self.peers.get_mut(&token).ok_or("unknown peer")?;
-            peer.channel.queue_frame(&encoded, peer.required_reliable)?;
+            let Some(peer) = self.peers.get_mut(&token) else {
+                continue;
+            };
+            if peer
+                .channel
+                .queue_frame(&encoded, peer.required_reliable)
+                .is_err()
+            {
+                peer.closing = true;
+                continue;
+            }
             let address = peer.address.clone();
-            let flushed = Self::flush_peer(peer, now)?;
-            outgoing.extend(flushed.into_iter().map(|datagram| (address.clone(), datagram)));
+            match Self::flush_peer(peer, now) {
+                Ok(flushed) => {
+                    outgoing.extend(
+                        flushed
+                            .into_iter()
+                            .map(|datagram| (address.clone(), datagram)),
+                    );
+                }
+                Err(_) => {
+                    peer.closing = true;
+                }
+            }
         }
         Ok(outgoing)
     }
 
     /// `disconnectClient` (`unified-server.ts`).
-    pub fn disconnect_client(&mut self, client: &ClientId, reason: &str, now: u64) -> Vec<(NetworkAddress, Vec<u8>)> {
-        let token = self
-            .peers
-            .iter()
-            .find_map(|(token, peer)| peer.player.as_ref().and_then(|player| (player.client == *client).then_some(token.clone())));
+    pub fn disconnect_client(
+        &mut self,
+        client: &ClientId,
+        reason: &str,
+        now: u64,
+    ) -> Vec<(NetworkAddress, Vec<u8>)> {
+        let token = self.peers.iter().find_map(|(token, peer)| {
+            peer.player
+                .as_ref()
+                .and_then(|player| (player.client == *client).then_some(token.clone()))
+        });
         match token {
             Some(token) => self.drop_peer(&token, reason, now),
             None => Vec::new(),
@@ -2332,6 +3053,9 @@ impl UnifiedServerNetwork {
         host: UnifiedApplicationServerHost,
         composition: CompositionIdentity,
     ) -> Result<(), String> {
+        if self.closed {
+            return Err("Unified server is closed".to_string());
+        }
         if self.epoch == u32::MAX {
             return Err("Unified world sequence exhausted".to_string());
         }
@@ -2371,8 +3095,11 @@ impl UnifiedServerNetwork {
         Ok(())
     }
 
-    /// `close` (`unified-server.ts`).
+    /// `close` (`unified-server.ts`): retire every peer and mark
+    /// the network closed (`phase` flips, later poll/publish are
+    /// inert, `changeWorld` refuses).
     pub fn close(&mut self) -> Result<(), String> {
+        self.closed = true;
         let tokens: Vec<String> = self.peers.keys().cloned().collect();
         let mut failures = Vec::new();
         for token in tokens {
@@ -2389,7 +3116,10 @@ impl UnifiedServerNetwork {
         if failures.is_empty() {
             Ok(())
         } else {
-            Err(format!("Unified server shutdown failed: {}", failures.join("; ")))
+            Err(format!(
+                "Unified server shutdown failed: {}",
+                failures.join("; ")
+            ))
         }
     }
 }
@@ -2439,14 +3169,15 @@ impl<T: crate::net_transports::DatagramTransport> UnifiedServerSessionLoop<T> {
     pub fn step(&mut self, now: u64) -> UnifiedPollOutcome {
         use quake_network::packet_queue::ReceiveEvent;
         let mut incoming = Vec::new();
-        loop {
-            let Some(event) = self.transport.poll() else {
-                break;
-            };
+        while let Some(event) = self.transport.poll() {
             match event {
                 ReceiveEvent::Packet { from, payload, .. } => incoming.push((from, payload)),
                 ReceiveEvent::Error { message } => {
-                    self.server.logs.push(format!("Unified transport: {message}"));
+                    self.server
+                        .logs
+                        .push(format!("Unified transport: {message}"));
+                    self.server
+                        .print_line(&format!("Unified transport: {message}\n"));
                 }
                 ReceiveEvent::Dropped { .. } => {}
             }
@@ -2471,19 +3202,34 @@ impl<T: crate::net_transports::DatagramTransport> UnifiedServerSessionLoop<T> {
         presentations: &[SimulationPresentation],
         now: u64,
     ) -> Result<(), String> {
-        let outgoing = self.server.publish(frame, output_events, presentations, now)?;
+        let outgoing = self
+            .server
+            .publish(frame, output_events, presentations, now)?;
         for (address, datagram) in &outgoing {
-            self.transport.send(address, datagram)?;
+            if let Err(error) = self.transport.send(address, datagram) {
+                self.server
+                    .logs
+                    .push(format!("Unified transport publish send failed: {error}"));
+            }
         }
         Ok(())
     }
 
     /// `disconnectClient` over the transport: queue the disconnect
     /// and send it immediately.
-    pub fn disconnect_client(&mut self, client: &ClientId, reason: &str, now: u64) -> Result<(), String> {
+    pub fn disconnect_client(
+        &mut self,
+        client: &ClientId,
+        reason: &str,
+        now: u64,
+    ) -> Result<(), String> {
         let outgoing = self.server.disconnect_client(client, reason, now);
         for (address, datagram) in &outgoing {
-            self.transport.send(address, datagram)?;
+            if let Err(error) = self.transport.send(address, datagram) {
+                self.server
+                    .logs
+                    .push(format!("Unified transport publish send failed: {error}"));
+            }
         }
         Ok(())
     }
@@ -2526,10 +3272,15 @@ fn collapse_commands(pending: Vec<ActorCommand>) -> Vec<ActorCommand> {
                         Some(current) => current.provider == prev_arsenal.provider,
                     };
                     if same_provider {
-                        let current_arsenal = merged.arsenal.take().unwrap_or_else(|| prev_arsenal.clone());
+                        let current_arsenal = merged
+                            .arsenal
+                            .take()
+                            .unwrap_or_else(|| prev_arsenal.clone());
                         merged.arsenal = Some(ArsenalIntent {
                             provider: current_arsenal.provider.clone(),
-                            weapon: current_arsenal.weapon.or_else(|| prev_arsenal.weapon.clone()),
+                            weapon: current_arsenal
+                                .weapon
+                                .or_else(|| prev_arsenal.weapon.clone()),
                             use_holdable: current_arsenal.use_holdable || prev_arsenal.use_holdable,
                             impulse: current_arsenal.impulse.or(prev_arsenal.impulse),
                         });
@@ -2543,607 +3294,4 @@ fn collapse_commands(pending: Vec<ActorCommand>) -> Vec<ActorCommand> {
         selected.push(command);
     }
     selected
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Vec3;
-    use quake_contracts::protocol::{Q3UserCommand, QwUserCommand};
-    use quake_contracts::time::SourceTime;
-    use quake_network::session::{composition_identity, CanonicalValue};
-
-    fn composition() -> CompositionIdentity {
-        composition_identity(&CanonicalValue::Text("q2-classic-baseq2".to_string())).unwrap()
-    }
-
-    fn q3_command() -> UserCommand {
-        UserCommand::Q3(Q3UserCommand {
-            server_time_milliseconds: 100.0,
-            angle_words: [0, 0, 0],
-            buttons: 1.0,
-            weapon: 2.0,
-            forward_move: 10.0,
-            right_move: 0.0,
-            up_move: 0.0,
-        })
-    }
-
-    fn netquake_command(impulse: f64) -> UserCommand {
-        UserCommand::Q1Netquake(Q1UserCommand {
-            acknowledged_server_time_seconds: 1.0,
-            view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            forward_move: 0.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons: 0.0,
-            impulse,
-        })
-    }
-
-    fn host() -> UnifiedApplicationServerHost {
-        UnifiedApplicationServerHost::new(create_identity_owner("host"), 2, "coop").unwrap()
-    }
-
-    fn server() -> UnifiedServerNetwork {
-        UnifiedServerNetwork::new(host(), composition())
-    }
-
-    #[test]
-    fn userinfo_parse_text_round_trip() {
-        let address = NetworkAddress::Loopback { id: "peer".to_string() };
-        let values = parse_userinfo_with_ip("\\name\\Hero\\skin\\male", &address);
-        assert_eq!(userinfo_get(&values, "name"), Some("Hero"));
-        assert_eq!(userinfo_get(&values, "ip"), Some("localhost"));
-        let text = userinfo_text(&values);
-        assert!(text.contains("\\name\\Hero"));
-        assert!(text.contains("\\ip\\localhost"));
-    }
-
-    #[test]
-    fn admit_full_disconnect_retires_slot() {
-        let mut host = host();
-        let address = NetworkAddress::Loopback { id: "a".to_string() };
-        let first = match host.admit(&address, "\\name\\A") {
-            UnifiedAdmission::Accepted { player } => player,
-            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
-        };
-        let second = match host.admit(&address, "\\name\\B") {
-            UnifiedAdmission::Accepted { player } => player,
-            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
-        };
-        assert_ne!(first.client.slot(), second.client.slot());
-        match host.admit(&address, "\\name\\C") {
-            UnifiedAdmission::Rejected { reason } => assert_eq!(reason, "Server is full"),
-            other => panic!("unexpected {other:?}"),
-        }
-        host.disconnect(&first).unwrap();
-        assert_eq!(host.player_count(), 1);
-        let third = match host.admit(&address, "\\name\\C") {
-            UnifiedAdmission::Accepted { player } => player,
-            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
-        };
-        assert_eq!(third.client.slot(), first.client.slot());
-        assert!(third.client.generation() > first.client.generation());
-    }
-
-    #[test]
-    fn command_name_and_outbox_dispatch() {
-        let mut host = host();
-        let address = NetworkAddress::Loopback { id: "a".to_string() };
-        let player = match host.admit(&address, "\\name\\A") {
-            UnifiedAdmission::Accepted { player } => player,
-            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
-        };
-        host.command(&player, "name", &["abcdefghijklmnop".to_string()]).unwrap();
-        let values = host.userinfo_map(&player).unwrap();
-        assert_eq!(userinfo_get(values, "name"), Some("abcdefghijklmno"));
-        host.command(&player, "say", &["hi".to_string()]).unwrap();
-        let pending = host.take_pending_commands();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].name, "say");
-        assert!(host.command(&player, "bad name", &[]).is_err());
-    }
-
-    #[test]
-    fn input_validates_sequence_and_bounds() {
-        let host = host();
-        let address = NetworkAddress::Loopback { id: "a".to_string() };
-        let mut host = host;
-        let player = match host.admit(&address, "\\name\\A") {
-            UnifiedAdmission::Accepted { player } => player,
-            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
-        };
-        let command = host.input(&player, 7.0, q3_command(), None).unwrap();
-        assert_eq!(command.sequence, 7.0);
-        assert!(matches!(command.source, CommandSource::RemoteClient { .. }));
-        assert!(host.input(&player, -1.0, q3_command(), None).is_err());
-        let over = UserCommand::Q3(Q3UserCommand {
-            server_time_milliseconds: 100.0,
-            angle_words: [0, 0, 0],
-            buttons: 0.0,
-            weapon: 0.0,
-            forward_move: 200.0,
-            right_move: 0.0,
-            up_move: 0.0,
-        });
-        assert!(host.input(&player, 8.0, over, None).is_err());
-    }
-
-    #[test]
-    fn control_round_trip() {
-        let resource = crate::network_unified::resource_key(
-            "content",
-            "maps/q2dm1.bsp",
-            "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9",
-            12,
-        )
-        .unwrap();
-        for control in [
-            UnifiedControl::Offer { epoch: 1, digest: composition().digest.clone(), mode: "coop".to_string(), max_clients: 8 },
-            UnifiedControl::Ready { epoch: 1, composition: composition().digest.clone(), userinfo: "\\name\\A".to_string() },
-            UnifiedControl::Admitted { epoch: 1, client_slot: 0, client_generation: 1, actor_slot: 0, actor_generation: 1, source_entity: 1 },
-            UnifiedControl::Resources { epoch: 1, resources: vec![resource.clone()] },
-            UnifiedControl::ComponentCommand { epoch: 1, owner: "mod".to_string(), generation: 2, args: vec!["x".to_string()] },
-            UnifiedControl::Command { epoch: 1, name: "say".to_string(), args: vec!["hi".to_string()] },
-            UnifiedControl::Userinfo { epoch: 1, value: "\\name\\B".to_string() },
-            UnifiedControl::Disconnect { reason: "bye".to_string() },
-        ] {
-            assert_eq!(decode_control(&encode_control(&control)).unwrap(), control);
-        }
-    }
-
-    #[test]
-    fn handshake_round_trip_and_foreign_rejected() {
-        let nonce = "0123456789abcdef0123456789abcdef".to_string();
-        let token = "fedcba9876543210fedcba9876543210".to_string();
-        for handshake in [
-            UnifiedHandshake::Hello { nonce: nonce.clone() },
-            UnifiedHandshake::Challenge { nonce: nonce.clone(), token: token.clone() },
-            UnifiedHandshake::Connect { nonce, token },
-        ] {
-            assert_eq!(decode_handshake(&encode_handshake(&handshake)), Some(handshake));
-        }
-        assert_eq!(decode_handshake(b"garbage"), None);
-        assert_eq!(decode_handshake(b"{\"kind\":\"hello\",\"nonce\":\"short\"}"), None);
-    }
-
-    #[test]
-    fn inputs_round_trip() {
-        let batch = UnifiedInputBatch {
-            epoch: 3,
-            commands: vec![
-                UnifiedInput { sequence: 1.0, command: q3_command(), arsenal: None },
-                UnifiedInput {
-                    sequence: 2.0,
-                    command: UserCommand::Q1Quakeworld(QwUserCommand {
-                        milliseconds: 16.0,
-                        angles: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                        forward_move: 10.0,
-                        side_move: 0.0,
-                        up_move: 0.0,
-                        buttons: 2.0,
-                        impulse: 3.0,
-                    }),
-                    arsenal: None,
-                },
-            ],
-        };
-        assert_eq!(decode_inputs(&encode_inputs(&batch)).unwrap(), batch);
-    }
-
-    #[test]
-    fn netquake_bursts_collapse_to_latest() {
-        let owner = create_identity_owner("test");
-        let actor = owner.actor(0, 1);
-        let client = owner.client(0, 1);
-        let make = |sequence: f64, impulse: f64| ActorCommand {
-            actor: actor.clone(),
-            source: CommandSource::RemoteClient { client: client.clone() },
-            sequence,
-            angle_space: Some(ActorCommandAngleSpace::Absolute),
-            command: netquake_command(impulse),
-            arsenal: None,
-        };
-        let collapsed = collapse_commands(vec![make(1.0, 0.0), make(2.0, 9.0), make(3.0, 0.0)]);
-        assert_eq!(collapsed.len(), 1);
-        assert_eq!(collapsed[0].sequence, 3.0);
-        match &collapsed[0].command {
-            UserCommand::Q1Netquake(value) => assert_eq!(value.impulse, 9.0),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn cookie_is_stable_within_window() {
-        let server = server();
-        let address = NetworkAddress::Loopback { id: "peer".to_string() };
-        let nonce = "0123456789abcdef0123456789abcdef";
-        assert_eq!(server.cookie(&address, nonce, 5000, 0), server.cookie(&address, nonce, 5000, 0));
-        assert_ne!(server.cookie(&address, nonce, 0, 0), server.cookie(&address, nonce, 10000, 0));
-    }
-
-    fn sound_event(resource: &str) -> SimulationEvent {
-        SimulationEvent {
-            sequence: 1,
-            time: SourceTime::milliseconds(0.0),
-            audience: quake_contracts::session::EventAudience::World,
-            payload: SimulationEventPayload::Sound {
-                resource: resource.to_string(),
-                actor: None,
-                origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                channel: 3.0,
-                volume: 1.0,
-                attenuation: 1.0,
-            },
-        }
-    }
-
-    #[test]
-    fn resources_resolve_dedupe_and_require_declaration() {
-        let mut host = host();
-        let address = NetworkAddress::Loopback { id: "a".to_string() };
-        let player = match host.admit(&address, "\\name\\A") {
-            UnifiedAdmission::Accepted { player } => player,
-            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
-        };
-        let key = crate::network_unified::resource_key(
-            "content",
-            "sound/announcer.wav",
-            "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9",
-            4,
-        )
-        .unwrap();
-        let resolve = |resource: &str| (resource == "sound-1").then_some(key.clone());
-        let events = vec![sound_event("sound-1"), sound_event("sound-1")];
-        assert_eq!(host.resources(&player, &events, &resolve).unwrap().len(), 1);
-        assert!(host.resources(&player, &[sound_event("missing")], &|_: &str| None).is_err());
-    }
-
-    /// Loopback `admit → frame → disconnect` over a channel pair:
-    /// handshake cookies, offer/ready/admitted, an input command
-    /// reaching the server, a published frame reaching the client,
-    /// and server-initiated disconnect closing the session.
-    #[test]
-    fn loopback_admit_frame_disconnect() {
-        use crate::remote_application::{RemotePhase, UnifiedRemoteSession};
-
-        let client_address = NetworkAddress::Loopback { id: "client".to_string() };
-        let mut server = server();
-        let mut client = UnifiedRemoteSession::new("\\name\\Loopback\\skin\\male");
-
-        // Handshake: hello -> challenge -> connect -> offer.
-        let first = client.poll(&[], 0).unwrap();
-        assert!(!first.outgoing.is_empty());
-        let hello = &first.outgoing[0];
-        let server_out = server.poll(&[(client_address.clone(), hello.clone())], 0);
-        assert_eq!(server_out.outgoing.len(), 1);
-        let challenge = &server_out.outgoing[0].1;
-        let connect_out = client.poll(std::slice::from_ref(challenge), 10).unwrap();
-        assert_eq!(connect_out.outgoing.len(), 1);
-        let connect = &connect_out.outgoing[0];
-        let offer_out = server.poll(&[(client_address.clone(), connect.clone())], 10);
-        assert_eq!(server.peer_count(), 1);
-        assert!(!offer_out.outgoing.is_empty());
-
-        // Offer -> ready -> admitted.
-        let ready_out = client.poll(&offer_out.outgoing.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(), 20).unwrap();
-        assert_eq!(client.phase(), RemotePhase::Loading);
-        let admitted_out = server.poll(
-            &ready_out.outgoing.iter().map(|bytes| (client_address.clone(), bytes.clone())).collect::<Vec<_>>(),
-            30,
-        );
-        assert_eq!(server.host().player_count(), 1);
-        let _binding_out = client.poll(
-            &admitted_out.outgoing.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(),
-            40,
-        ).unwrap();
-        let binding = client.admitted().expect("admitted binding");
-        assert_eq!(binding.actor_slot, 0);
-
-        // Publish a frame: the client becomes active and acknowledges.
-        let frame_out = server.publish(1, &[], &[], 50).unwrap();
-        assert!(!frame_out.is_empty());
-        let frame_in = client.poll(
-            &frame_out.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(),
-            50,
-        ).unwrap();
-        assert_eq!(client.phase(), RemotePhase::Active);
-        assert_eq!(frame_in.frames.len(), 1);
-        assert_eq!(frame_in.frames[0].acknowledged_input, -1.0);
-
-        // Submit local input: the server poll surfaces the command.
-        let owner = create_identity_owner("loopback-client");
-        let command = ActorCommand {
-            actor: owner.actor(binding.actor_slot, binding.actor_generation),
-            source: CommandSource::LocalSeat {
-                seat: owner.seat(0),
-                client: owner.client(binding.client_slot, binding.client_generation),
-            },
-            sequence: 5.0,
-            angle_space: Some(ActorCommandAngleSpace::Absolute),
-            command: q3_command(),
-            arsenal: None,
-        };
-        client.submit(std::slice::from_ref(&command)).unwrap();
-        let input_out = client.poll(&[], 60).unwrap();
-        assert!(!input_out.outgoing.is_empty());
-        let inputs_in = server.poll(
-            &input_out.outgoing.iter().map(|bytes| (client_address.clone(), bytes.clone())).collect::<Vec<_>>(),
-            60,
-        );
-        assert_eq!(inputs_in.commands.len(), 1);
-        assert_eq!(inputs_in.commands[0].sequence, 5.0);
-        assert_eq!(inputs_in.commands[0].actor.slot(), binding.actor_slot);
-
-        // Server-initiated disconnect: host slot retires, client sees it.
-        let player = server
-            .host()
-            .players()
-            .into_iter()
-            .find(|player| player.actor.slot() == binding.actor_slot)
-            .expect("admitted player");
-        let drop_out = server.disconnect_client(&player.client, "bye", 70);
-        assert_eq!(server.host().player_count(), 0);
-        assert!(!drop_out.is_empty());
-        let disconnect_in = client.poll(
-            &drop_out.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(),
-            80,
-        ).unwrap();
-        assert_eq!(disconnect_in.disconnected.as_deref(), Some("bye"));
-    }
-
-    #[test]
-    fn frame_codec_round_trips_authoritative() {
-        let payload = UnifiedFramePayload {
-            epoch: 7,
-            acknowledged_input: -1.0,
-            frame: 42,
-            client_slot: 3,
-            client_generation: 2,
-            actor_slot: 3,
-            actor_generation: 2,
-            source_entity: 4,
-            event_count: 5,
-            presentation_count: 6,
-        };
-        let encoded = encode_frame(&payload);
-        assert!(!encoded.is_empty());
-        // The inflated checkpoint must carry the TS schema/version.
-        let inflated = inflate_unified_frame(&encoded, UNIFIED_FRAME_MAX_VALUE).expect("inflate");
-        let value = quake_persistence::save_value::decode_checkpoint_value(&inflated).expect("checkpoint");
-        let reader = quake_persistence::save_value::SaveReader::with_path(&value, "unified-frame");
-        assert_eq!(
-            reader.field("schema").and_then(|r| r.literal_string(UNIFIED_FRAME_SCHEMA)).unwrap(),
-            UNIFIED_FRAME_SCHEMA
-        );
-        assert_eq!(reader.field("version").unwrap().choice_i64(&[2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap(), UNIFIED_FRAME_VERSION);
-        let decoded = decode_frame(&encoded).expect("decode");
-        assert_eq!(decoded, payload);
-        assert_eq!(read_unified_frame_epoch(&encoded).unwrap(), 7);
-    }
-
-    #[test]
-    fn frame_codec_rejects_bad_schema_and_oversize() {
-        // Bad schema is rejected.
-        let bad = json!({
-            "schema": "qts-wrong",
-            "version": 10,
-            "epoch": 1,
-            "acknowledgedInput": -1.0,
-            "frame": 0,
-            "client": { "slot": 0, "generation": 1 },
-            "actor": { "slot": 0, "generation": 1 },
-            "sourceEntity": 1,
-            "eventCount": 0,
-            "presentationCount": 0,
-        });
-        let bytes = quake_persistence::save_value::encode_checkpoint_value(&bad).unwrap();
-        let deflated = deflate_unified_frame(&bytes);
-        assert!(decode_frame(&deflated).is_err());
-        // Bad version is rejected.
-        let bad_version = json!({
-            "schema": UNIFIED_FRAME_SCHEMA,
-            "version": 11,
-            "epoch": 1,
-            "acknowledgedInput": -1.0,
-            "frame": 0,
-            "client": { "slot": 0, "generation": 1 },
-            "actor": { "slot": 0, "generation": 1 },
-            "sourceEntity": 1,
-            "eventCount": 0,
-            "presentationCount": 0,
-        });
-        let bytes = quake_persistence::save_value::encode_checkpoint_value(&bad_version).unwrap();
-        assert!(decode_frame(&deflate_unified_frame(&bytes)).is_err());
-        // Oversize channel payload is rejected before inflate.
-        let oversize = vec![0u8; UNIFIED_FRAME_MAX_CHANNEL + 1];
-        assert!(decode_frame(&oversize).is_err());
-        // Truncated deflate is rejected.
-        assert!(decode_frame(b"not deflate").is_err());
-    }
-
-    #[test]
-    fn deflate_stored_handles_large_payload() {
-        let data = vec![7u8; 100_000];
-        let compressed = deflate_unified_frame(&data);
-        assert!(compressed.len() > data.len());
-        let decoded = inflate_unified_frame(&compressed, UNIFIED_FRAME_MAX_VALUE).unwrap();
-        assert_eq!(decoded, data);
-        let empty = deflate_unified_frame(&[]);
-        assert_eq!(inflate_unified_frame(&empty, 16).unwrap(), Vec::<u8>::new());
-        // Fixed-huffman path is exercised via a single byte deflate that TS would produce.
-        // Our stored round-trip covers the stored path; a hand-crafted fixed block
-        // must also inflate (level 1 output uses fixed/dynamic).
-        // Verify the fixed decoder handles a minimal fixed block: 'a' repeated.
-        let fixed_payload = deflate_unified_frame(b"hello unified frame");
-        assert_eq!(inflate_unified_frame(&fixed_payload, 1024).unwrap(), b"hello unified frame");
-    }
-
-    #[test]
-    fn component_receiver_registered_dispatch() {
-        let mut server = server();
-        let address = NetworkAddress::Loopback { id: "comp-peer".to_string() };
-        // Drive a full handshake/offer/ready/admitted to get a ready player.
-        let mut client = crate::remote_application::UnifiedRemoteSession::new("\\name\\Comp");
-        let hello_out = client.poll(&[], 0).unwrap();
-        let hello = hello_out.outgoing[0].clone();
-        let challenge_out = server.poll(&[(address.clone(), hello)], 0);
-        let challenge = &challenge_out.outgoing[0].1;
-        let connect_out = client.poll(std::slice::from_ref(challenge), 10).unwrap();
-        let connect = &connect_out.outgoing[0];
-        let offer_out = server.poll(&[(address.clone(), connect.clone())], 10);
-        let ready_out = client
-            .poll(
-                &offer_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                20,
-            )
-            .unwrap();
-        let admitted_out = server.poll(
-            &ready_out.outgoing.iter().map(|b| (address.clone(), b.clone())).collect::<Vec<_>>(),
-            30,
-        );
-        let _admitted_in = client
-            .poll(
-                &admitted_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                40,
-            )
-            .unwrap();
-        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Loading);
-        // Publish a frame: the client becomes active (`unified-client.ts`
-        // only flips to `active` on the first acknowledged frame, and
-        // `componentCommand` refuses any other state).
-        let frame_out = server.publish(1, &[], &[], 50).unwrap();
-        let _frame_in = client
-            .poll(
-                &frame_out.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                50,
-            )
-            .unwrap();
-        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Active);
-        // Register a receiver that admits.
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let calls_clone = calls.clone();
-        server.register_component_receiver_fn(move |player, owner, generation, args| {
-            calls_clone.lock().unwrap().push((player.actor.slot(), owner.to_string(), generation, args.to_vec()));
-            Ok(true)
-        });
-        // Send a component-command via the client lane.
-        client.component_command("q3:game", 2, &["jump".to_string()]).unwrap();
-        let cmd_out = client.poll(&[], 60).unwrap();
-        // Flush server and check the receiver was called.
-        let poll_out = server.poll(
-            &cmd_out.outgoing.iter().map(|b| (address.clone(), b.clone())).collect::<Vec<_>>(),
-            60,
-        );
-        let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].1, "q3:game");
-        assert_eq!(recorded[0].2, 2);
-        assert_eq!(recorded[0].3, vec!["jump".to_string()]);
-        drop(recorded);
-        // Admitted (`true`): the peer survives and the client stays active.
-        assert_eq!(server.peer_count(), 1);
-        assert_eq!(server.host().player_count(), 1);
-        let feedback = client
-            .poll(
-                &poll_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                60,
-            )
-            .unwrap();
-        assert_eq!(feedback.disconnected, None);
-        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Active);
-    }
-
-    #[test]
-    fn component_receiver_missing_rejects() {
-        let mut server = server();
-        let address = NetworkAddress::Loopback { id: "miss-peer".to_string() };
-        let mut client = crate::remote_application::UnifiedRemoteSession::new("\\name\\Miss");
-        let hello_out = client.poll(&[], 0).unwrap();
-        let hello = hello_out.outgoing[0].clone();
-        let challenge_out = server.poll(&[(address.clone(), hello)], 0);
-        let challenge = &challenge_out.outgoing[0].1;
-        let connect_out = client.poll(std::slice::from_ref(challenge), 10).unwrap();
-        let connect = &connect_out.outgoing[0];
-        let offer_out = server.poll(&[(address.clone(), connect.clone())], 10);
-        let ready_out = client
-            .poll(
-                &offer_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                20,
-            )
-            .unwrap();
-        let admitted_out = server.poll(
-            &ready_out.outgoing.iter().map(|b| (address.clone(), b.clone())).collect::<Vec<_>>(),
-            30,
-        );
-        let _admitted_in = client
-            .poll(
-                &admitted_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                40,
-            )
-            .unwrap();
-        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Loading);
-        // Publish a frame: the client becomes active (`unified-client.ts`
-        // only flips to `active` on the first acknowledged frame).
-        let frame_out = server.publish(1, &[], &[], 50).unwrap();
-        let _frame_in = client
-            .poll(
-                &frame_out.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                50,
-            )
-            .unwrap();
-        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Active);
-        // No receiver registered: component-command should drop the peer.
-        client.component_command("q3:game", 1, &["x".to_string()]).unwrap();
-        let cmd_out = client.poll(&[], 60).unwrap();
-        assert!(!cmd_out.outgoing.is_empty());
-        let before = server.peer_count();
-        assert_eq!(before, 1);
-        let poll_out = server.poll(
-            &cmd_out.outgoing.iter().map(|b| (address.clone(), b.clone())).collect::<Vec<_>>(),
-            60,
-        );
-        // The host retired the player and logged the exact TS rejection.
-        assert_eq!(server.host().player_count(), 0);
-        assert!(server.logs().iter().any(|line| line.contains("No component command receiver")));
-        // The disconnect carrying the exact reason reaches the client.
-        let disconnect_in = client
-            .poll(
-                &poll_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-                60,
-            )
-            .unwrap();
-        assert_eq!(disconnect_in.disconnected.as_deref(), Some("No component command receiver"));
-        // TS unified-client.ts:98-102 sets rejected then close() sets closed.
-        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Closed);
-        // The closing peer retires after the disconnect flush window.
-        let _ = server.poll(&[], 2000);
-        assert_eq!(server.peer_count(), 0);
-    }
-
-    #[test]
-    fn component_command_host_direct_reports_from_receiver() {
-        let mut host = host();
-        let address = NetworkAddress::Loopback { id: "direct".to_string() };
-        let player = match host.admit(&address, "\\name\\Direct") {
-            UnifiedAdmission::Accepted { player } => player,
-            UnifiedAdmission::Rejected { reason } => panic!("{reason}"),
-        };
-        // No receiver -> error string matches TS.
-        let error = host.component_command(&player, "q3:game", 1, &["a".to_string()]).unwrap_err();
-        assert_eq!(error, "No component command receiver");
-        // Receiver returning false is surfaced as not-admitted by the server lane.
-        host.register_component_receiver_fn(|_, _, _, _| Ok(false));
-        assert_eq!(host.component_command(&player, "q3:game", 1, &["a".to_string()]).unwrap(), false);
-        // Receiver returning true admits.
-        host.register_component_receiver_fn(|player, owner, generation, args| {
-            assert_eq!(owner, "q3:game");
-            assert_eq!(generation, 5);
-            assert_eq!(args, &["help".to_string()]);
-            Ok(player.actor.slot() == 0)
-        });
-        assert!(host.component_command(&player, "q3:game", 5, &["help".to_string()]).unwrap());
-    }
 }

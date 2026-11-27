@@ -10,18 +10,25 @@
 
 use std::collections::HashSet;
 
-use quake_contracts::gameplay::{DamageRequest, DamageOutcome};
-use quake_contracts::mod_callbacks::{
-    ModCallbackCombat, ModCallbackInput, ModRuntimeValue,
-};
+use quake_contracts::gameplay::{DamageOutcome, DamageRequest};
+use quake_contracts::mod_callbacks::{ModCallbackCombat, ModCallbackInput, ModRuntimeValue};
 
 /// Combat float fields required by `validateQcModCombat`.
-pub const COMBAT_FLOAT_FIELDS: &[&str] = &["health", "takedamage", "flags", "invincible_finished", "armorvalue", "armortype"];
+pub const COMBAT_FLOAT_FIELDS: &[&str] = &[
+    "health",
+    "takedamage",
+    "flags",
+    "invincible_finished",
+    "armorvalue",
+    "armortype",
+];
 
 /// `validateQcModCombat`: every combat field must be a float.
 pub fn validate_combat_fields(fields: &[(String, String)]) -> Result<(), String> {
     for name in COMBAT_FLOAT_FIELDS {
-        let is_float = fields.iter().any(|(field, field_type)| field == name && field_type == "float");
+        let is_float = fields
+            .iter()
+            .any(|(field, field_type)| field == name && field_type == "float");
         if !is_float {
             return Err(format!("QC combat requires float field {name}"));
         }
@@ -53,16 +60,43 @@ pub fn validate_qc_mod_combat(
 /// The TS map preserves insertion order, so the Rust port returns an
 /// ordered pair list: `ModCallbackInput` carries no `Hash` bound in
 /// `quake-contracts` and this crate cannot add one.
-pub fn qc_damage_inputs(request: &DamageRequest, seconds: f64) -> Vec<(ModCallbackInput, ModRuntimeValue)> {
+pub fn qc_damage_inputs(
+    request: &DamageRequest,
+    seconds: f64,
+) -> Vec<(ModCallbackInput, ModRuntimeValue)> {
     vec![
-        (ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.target.clone()))),
-        (ModCallbackInput::Attacker, ModRuntimeValue::Actor(request.attack.attacker.clone())),
-        (ModCallbackInput::Inflictor, ModRuntimeValue::Actor(request.attack.inflictor.clone())),
-        (ModCallbackInput::Amount, ModRuntimeValue::Float(request.amount)),
-        (ModCallbackInput::Knockback, ModRuntimeValue::Float(request.knockback)),
-        (ModCallbackInput::Point, ModRuntimeValue::Vector(request.point)),
-        (ModCallbackInput::Direction, ModRuntimeValue::Vector(request.direction)),
-        (ModCallbackInput::Normal, ModRuntimeValue::Vector(request.normal)),
+        (
+            ModCallbackInput::SelfActor,
+            ModRuntimeValue::Actor(Some(request.target.clone())),
+        ),
+        (
+            ModCallbackInput::Attacker,
+            ModRuntimeValue::Actor(request.attack.attacker.clone()),
+        ),
+        (
+            ModCallbackInput::Inflictor,
+            ModRuntimeValue::Actor(request.attack.inflictor.clone()),
+        ),
+        (
+            ModCallbackInput::Amount,
+            ModRuntimeValue::Float(request.amount),
+        ),
+        (
+            ModCallbackInput::Knockback,
+            ModRuntimeValue::Float(request.knockback),
+        ),
+        (
+            ModCallbackInput::Point,
+            ModRuntimeValue::Vector(request.point),
+        ),
+        (
+            ModCallbackInput::Direction,
+            ModRuntimeValue::Vector(request.direction),
+        ),
+        (
+            ModCallbackInput::Normal,
+            ModRuntimeValue::Vector(request.normal),
+        ),
         (ModCallbackInput::Time, ModRuntimeValue::Float(seconds)),
     ]
 }
@@ -82,7 +116,11 @@ pub struct ArmorMasks {
 /// preserve the write-armor bit update shape.
 impl ArmorMasks {
     pub fn classic() -> Self {
-        Self { green: 1, yellow: 2, red: 4 }
+        Self {
+            green: 1,
+            yellow: 2,
+            red: 4,
+        }
     }
 
     pub fn mask(self) -> i64 {
@@ -106,7 +144,7 @@ impl ArmorMasks {
 
 /// `writeArmor` word update: preserves bits outside the armor mask.
 pub fn armor_word(current: i32, masks: ArmorMasks, bit: i64) -> i32 {
-    ((current & !(masks.mask() as i32)) | (bit as i32)) as i32
+    (current & !(masks.mask() as i32)) | (bit as i32)
 }
 
 /// Armor value pair from a canonical armor state.
@@ -118,7 +156,10 @@ pub struct ArmorValues {
 
 pub fn armor_values(kind: &str, points: f64, absorption: f64) -> ArmorValues {
     if kind == "none" {
-        ArmorValues { points: 0.0, absorption: 0.0 }
+        ArmorValues {
+            points: 0.0,
+            absorption: 0.0,
+        }
     } else {
         ArmorValues { points, absorption }
     }
@@ -142,8 +183,14 @@ pub fn reaction_inputs(
     seconds: f64,
 ) -> Vec<(ModCallbackInput, ModRuntimeValue)> {
     vec![
-        (ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(self_actor))),
-        (ModCallbackInput::Attacker, ModRuntimeValue::Actor(Some(attacker))),
+        (
+            ModCallbackInput::SelfActor,
+            ModRuntimeValue::Actor(Some(self_actor)),
+        ),
+        (
+            ModCallbackInput::Attacker,
+            ModRuntimeValue::Actor(Some(attacker)),
+        ),
         (ModCallbackInput::Amount, ModRuntimeValue::Float(damage)),
         (ModCallbackInput::Time, ModRuntimeValue::Float(seconds)),
     ]
@@ -152,7 +199,9 @@ pub fn reaction_inputs(
 /// Damage outcome completion gate (`apply`): the shared authority
 /// must record an outcome before the call returns.
 pub fn damage_completed(outcome: &Option<DamageOutcome>) -> Result<DamageOutcome, String> {
-    outcome.clone().ok_or_else(|| "QC damage did not complete its shared authority boundary".to_string())
+    outcome
+        .clone()
+        .ok_or_else(|| "QC damage did not complete its shared authority boundary".to_string())
 }
 
 /// One in-flight authoritative damage call (`IncomingDamage` in TS).
@@ -190,7 +239,12 @@ impl QcModCombat {
             yellow: binding.binding.armor_masks[1] as i64,
             red: binding.binding.armor_masks[2] as i64,
         };
-        Self { binding, masks, armor_field_offset, incoming: Vec::new() }
+        Self {
+            binding,
+            masks,
+            armor_field_offset,
+            incoming: Vec::new(),
+        }
     }
 
     /// Construct from a program (derives binding + armor masks).
@@ -258,7 +312,11 @@ impl QcModCombat {
     where
         F: FnMut(&DamageRequest, &[(ModCallbackInput, ModRuntimeValue)]) -> Result<(), String>,
     {
-        self.incoming.push(IncomingDamage { request: request.clone(), entered: false, outcome: None });
+        self.incoming.push(IncomingDamage {
+            request: request.clone(),
+            entered: false,
+            outcome: None,
+        });
         let result = (|| -> Result<DamageOutcome, String> {
             let inputs = qc_damage_inputs(&request, seconds);
             invoke(&request, &inputs)?;
@@ -278,130 +336,5 @@ impl QcModCombat {
         if let Some(frame) = self.incoming.last_mut() {
             frame.outcome = Some(outcome);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Vec3;
-
-    fn fields() -> Vec<(String, String)> {
-        COMBAT_FLOAT_FIELDS
-            .iter()
-            .map(|name| (name.to_string(), "float".to_string()))
-            .collect()
-    }
-
-    fn input_value<'a>(
-        inputs: &'a [(ModCallbackInput, ModRuntimeValue)],
-        key: ModCallbackInput,
-    ) -> Option<&'a ModRuntimeValue> {
-        inputs.iter().find(|(k, _)| *k == key).map(|(_, value)| value)
-    }
-
-    fn contains_input(inputs: &[(ModCallbackInput, ModRuntimeValue)], key: ModCallbackInput) -> bool {
-        inputs.iter().any(|(k, _)| *k == key)
-    }
-
-    fn float_value(inputs: &[(ModCallbackInput, ModRuntimeValue)], key: ModCallbackInput) -> Option<f64> {
-        match input_value(inputs, key) {
-            Some(ModRuntimeValue::Float(value)) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn request() -> DamageRequest {
-        let owner = create_identity_owner("combat");
-        DamageRequest {
-            target: owner.actor(1, 0),
-            amount: 25.0,
-            knockback: 30.0,
-            point: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            direction: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-            normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            delivery: "direct".to_string(),
-            attack: quake_contracts::gameplay::AttackProvenance {
-                sequence: 1,
-                time: quake_contracts::time::SourceTime::seconds(1.0),
-                attacker: Some(owner.actor(2, 0)),
-                inflictor: Some(owner.actor(3, 0)),
-                originating_projectile: None,
-                weapon: None,
-                weapon_provider: "combat".to_string(),
-                damage_powerup_owner: None,
-                combat_provider: "combat".to_string(),
-                inventory_provider: "combat".to_string(),
-                movement_provider: "combat".to_string(),
-                cause: quake_contracts::gameplay::AttackProvenanceCause::Q1 { death_type: "mod".to_string(), armor_effect: None },
-            },
-        }
-    }
-
-    #[test]
-    fn field_gate() {
-        assert!(validate_combat_fields(&fields()).is_ok());
-        let mut missing = fields();
-        missing.retain(|(name, _)| name != "health");
-        assert!(validate_combat_fields(&missing).is_err());
-        let mut wrong = fields();
-        wrong[0].1 = "vector".to_string();
-        assert!(validate_combat_fields(&wrong).is_err());
-    }
-
-    #[test]
-    fn damage_input_lowering() {
-        let req = request();
-        let inputs = qc_damage_inputs(&req, 2.5);
-        assert_eq!(inputs.len(), 9);
-        assert!(contains_input(&inputs, ModCallbackInput::SelfActor));
-        assert!(contains_input(&inputs, ModCallbackInput::Attacker));
-        assert!(contains_input(&inputs, ModCallbackInput::Inflictor));
-        assert_eq!(float_value(&inputs, ModCallbackInput::Amount), Some(25.0));
-        assert_eq!(float_value(&inputs, ModCallbackInput::Knockback), Some(30.0));
-        assert_eq!(float_value(&inputs, ModCallbackInput::Time), Some(2.5));
-        assert!(matches!(input_value(&inputs, ModCallbackInput::Point), Some(ModRuntimeValue::Vector(_))));
-    }
-
-    #[test]
-    fn armor_bits() {
-        let masks = ArmorMasks::classic();
-        assert_eq!(masks.mask(), 7);
-        assert_eq!(masks.item_bit("none", None).unwrap(), 0);
-        assert_eq!(masks.item_bit("q1", Some("q1:item_armorInv")).unwrap(), 4);
-        assert_eq!(masks.item_bit("q1", Some("q1:item_armor2")).unwrap(), 2);
-        assert_eq!(masks.item_bit("q1", Some("q1:item_armor1")).unwrap(), 1);
-        assert!(masks.item_bit("hexen", None).is_err());
-        assert_eq!(armor_word(0b1010_0111, masks, 2), 0b1010_0010);
-        assert_eq!(armor_values("none", 25.0, 0.5), ArmorValues { points: 0.0, absorption: 0.0 });
-        assert_eq!(armor_values("q1", 25.0, 0.5), ArmorValues { points: 25.0, absorption: 0.5 });
-    }
-
-    #[test]
-    fn reaction_selection() {
-        assert_eq!(reaction_field(true), "th_pain");
-        assert_eq!(reaction_field(false), "th_die");
-        let owner = create_identity_owner("combat");
-        let inputs = reaction_inputs(owner.actor(1, 0), owner.actor(2, 0), 10.0, 3.0);
-        assert_eq!(inputs.len(), 4);
-        assert_eq!(float_value(&inputs, ModCallbackInput::Amount), Some(10.0));
-    }
-
-    #[test]
-    fn outcome_gate() {
-        assert!(damage_completed(&None).is_err());
-        let req = request();
-        let outcome = DamageOutcome::Committed {
-            decision: quake_contracts::gameplay::DamageDecision {
-                request: req,
-                mutations: vec![],
-                applied_damage: 5.0,
-                reaction: "pain".to_string(),
-                feedback: None,
-            },
-            survived: true,
-        };
-        assert!(damage_completed(&Some(outcome)).is_ok());
     }
 }

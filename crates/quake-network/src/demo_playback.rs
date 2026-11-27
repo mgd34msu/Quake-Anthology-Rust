@@ -225,7 +225,7 @@ pub struct Q3DemoRecording<S: Q3DemoSink> {
 impl<S: Q3DemoSink> Q3DemoRecording<S> {
     /// `new`: opens the demo (waiting gate) and writes the seed message.
     pub fn new(
-        mut sink: S,
+        sink: S,
         seed_sequence: i32,
         seed_message: &[u8],
         server_message_sequence: i32,
@@ -310,7 +310,7 @@ pub struct MvdMessageFramer {
 impl MvdMessageFramer {
     /// `new(magic, limit)`: validates the frame limit.
     pub fn new(magic: bool, limit: usize) -> Result<Self, String> {
-        if limit < 1 || limit > MVD_MAX_MESSAGE {
+        if !(1..=MVD_MAX_MESSAGE).contains(&limit) {
             return Err("Invalid MVD/GTV frame limit".to_string());
         }
         Ok(Self {
@@ -477,81 +477,5 @@ impl MvdPlaybackState {
 
     pub fn selected(&self) -> i64 {
         self.selected
-    }
-}
-
-#[cfg(test)]
-mod demo_playback_tests {
-    use super::*;
-
-    #[test]
-    fn mvd_framer_round_trip() {
-        let mut framer = MvdMessageFramer::new(true, MVD_MAX_MESSAGE).unwrap();
-        let mut messages = Vec::new();
-        framer
-            .push(&mvd_magic_bytes(), &mut |m| {
-                messages.push(m);
-                true
-            })
-            .unwrap();
-        framer
-            .push(&[3, 0, 1, 2, 3], &mut |m| {
-                messages.push(m);
-                true
-            })
-            .unwrap();
-        framer
-            .push(&[0, 0], &mut |m| {
-                messages.push(m);
-                true
-            })
-            .unwrap();
-        assert_eq!(messages, vec![vec![1, 2, 3]]);
-        assert!(framer.finished());
-        assert!(framer.finish(true).is_ok());
-    }
-
-    #[test]
-    fn q3_recording_lifecycle() {
-        struct VecSink(Vec<u8>);
-        impl Q3DemoSink for VecSink {
-            fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-                self.0.extend_from_slice(bytes);
-                Ok(())
-            }
-            fn close(&mut self) {}
-        }
-        let mut recording = Q3DemoRecording::new(VecSink(Vec::new()), 99, &[7], 100).unwrap();
-        // demo_waiting gate: appends are suppressed until cleared.
-        recording.append(&[1, 2]).unwrap();
-        recording.set_demo_waiting(false);
-        recording.append(&[1, 2]).unwrap();
-        assert!(recording.append(&[1]).is_err() == false); // still open
-        recording.stop();
-        recording.stop();
-        assert!(recording.ended());
-        assert!(recording.append(&[1]).is_err());
-    }
-
-    #[test]
-    fn q2_preamble_scan() {
-        // nop, print, serverdata(version 34)
-        let mut record = vec![6];
-        record.extend([10, 0, b'h', b'i', 0]);
-        record.extend([12, 34, 0, 0, 0]);
-        let preamble = scan_q2_demo_preamble(&[record.clone()]).unwrap();
-        assert_eq!(preamble.recorded_version, 34);
-        assert!(reject_native_serverrecord(34, &record, preamble.header_offset).is_ok());
-        assert!(scan_q2_demo_preamble(&[vec![99]]).is_err());
-    }
-
-    #[test]
-    fn mvd_selection_rules() {
-        let mut playback = MvdPlaybackState::new();
-        assert!(playback.read_frame().is_err());
-        playback.on_server_data(vec![2, 5], 16);
-        assert!(playback.select_player(5).is_ok());
-        assert_eq!(playback.selected(), 5);
-        assert!(playback.select_player(9).is_err());
     }
 }

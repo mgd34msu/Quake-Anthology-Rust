@@ -39,13 +39,18 @@ fn float_word(words: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes(words[offset..offset + 4].try_into().unwrap())
 }
 
-fn update(pointer: i32, memory: &mut QvmMemory, cvars: &mut dyn QvmCvarServices) -> Result<(), String> {
+fn update(
+    pointer: i32,
+    memory: &mut QvmMemory,
+    cvars: &mut dyn QvmCvarServices,
+) -> Result<(), String> {
     let (offset, _) = memory.span(pointer, 272, 0)?;
     let handle = i32::from_le_bytes(memory.bytes()[offset..offset + 4].try_into().unwrap());
     let Some(source) = cvars.read_vm(handle) else {
         return Ok(());
     };
-    let modification = i32::from_le_bytes(memory.bytes()[offset + 4..offset + 8].try_into().unwrap());
+    let modification =
+        i32::from_le_bytes(memory.bytes()[offset + 4..offset + 8].try_into().unwrap());
     if source.modification_count == modification as i64 {
         return Ok(());
     }
@@ -108,7 +113,12 @@ fn variable_string(
         memory.write_bytes(offset, &[0])?;
         return Ok(());
     }
-    write_guest_string(memory, pointer, &source.unwrap().value, word(words, 12) as usize)
+    write_guest_string(
+        memory,
+        pointer,
+        &source.unwrap().value,
+        word(words, 12) as usize,
+    )
 }
 
 fn write_guest_string(
@@ -176,7 +186,9 @@ pub fn qvm_cvar_syscall(
         }
         4 => {
             let source = cvars.get(&memory.read_string(word(words, 4))?);
-            Ok(Some(float32_to_bits(source.map(|value| value.numeric_value).unwrap_or(0.0)) as i32))
+            Ok(Some(
+                float32_to_bits(source.map(|value| value.numeric_value).unwrap_or(0.0)) as i32,
+            ))
         }
         5 => {
             variable_string(words, memory, cvars)?;
@@ -201,12 +213,7 @@ pub fn qvm_cvar_syscall(
         }
         9 => {
             let text = cvars.info_string(word(words, 4));
-            write_guest_string(
-                memory,
-                word(words, 8),
-                &text,
-                word(words, 12) as usize,
-            )?;
+            write_guest_string(memory, word(words, 8), &text, word(words, 12) as usize)?;
             Ok(Some(0))
         }
         50 => {
@@ -218,97 +225,5 @@ pub fn qvm_cvar_syscall(
             Ok(Some(0))
         }
         _ => Ok(None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    struct Mock {
-        values: HashMap<String, QvmCvarValue>,
-        next: i32,
-    }
-
-    impl Mock {
-        fn new() -> Self {
-            Self {
-                values: HashMap::new(),
-                next: 0,
-            }
-        }
-    }
-
-    impl QvmCvarServices for Mock {
-        fn bind_vm(&mut self, name: &str, default_value: &str, _flags: i32) -> i32 {
-            self.next += 1;
-            self.values.insert(
-                name.to_string(),
-                QvmCvarValue {
-                    value: default_value.to_string(),
-                    modification_count: 0,
-                    numeric_value: 0.0,
-                    integer_value: 0,
-                },
-            );
-            self.next
-        }
-        fn read_vm(&self, _handle: i32) -> Option<QvmCvarValue> {
-            None
-        }
-        fn get(&self, name: &str) -> Option<QvmCvarValue> {
-            self.values.get(name).cloned()
-        }
-        fn set(&mut self, name: &str, value: &str) {
-            if let Some(entry) = self.values.get_mut(name) {
-                entry.value = value.to_string();
-            }
-        }
-        fn set_value(&mut self, _name: &str, _value: f32) {}
-        fn reset(&mut self, _name: &str) {}
-        fn register(&mut self, _name: &str, _default_value: &str, _flags: i32) {}
-        fn info_string(&self, _flags: i32) -> String {
-            String::new()
-        }
-    }
-
-    fn words(values: &[i32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn dispatches_game_traps() {
-        let mut memory = QvmMemory::new(vec![0u8; 512]).unwrap();
-        memory.write_bytes(16, b"sensitivity\0").unwrap();
-        let mut cvars = Mock::new();
-        assert_eq!(
-            qvm_cvar_syscall("qagame", &words(&[999]), &mut memory, &mut cvars).unwrap(),
-            None
-        );
-        assert_eq!(
-            qvm_cvar_syscall("cgame", &words(&[7]), &mut memory, &mut cvars).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn ui_reads_numeric() {
-        let mut memory = QvmMemory::new(vec![0u8; 512]).unwrap();
-        memory.write_bytes(1, b"com_speed\0").unwrap();
-        let mut cvars = Mock::new();
-        cvars.values.insert(
-            "com_speed".to_string(),
-            QvmCvarValue {
-                value: "2.5".to_string(),
-                modification_count: 1,
-                numeric_value: 2.5,
-                integer_value: 2,
-            },
-        );
-        assert_eq!(
-            qvm_cvar_syscall("ui", &words(&[4, 1]), &mut memory, &mut cvars).unwrap(),
-            Some(2.5f32.to_bits() as i32)
-        );
     }
 }

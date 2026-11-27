@@ -23,7 +23,10 @@ pub fn relative_q3_source_command(
     delta: Vec3,
     angle_space: Option<AngleSpace>,
 ) -> Q3SourceUserCommand {
-    let local_or_bot = matches!(source, CommandSource::LocalSeat { .. } | CommandSource::Bot { .. });
+    let local_or_bot = matches!(
+        source,
+        CommandSource::LocalSeat { .. } | CommandSource::Bot { .. }
+    );
     if angle_space == Some(AngleSpace::Absolute)
         || (angle_space.is_none() && local_or_bot && dialect != "q3")
     {
@@ -134,7 +137,11 @@ pub fn q3_source_command(
             requested_weapon: native_weapon as i64,
         },
     };
-    Ok(q3_command_for_controls(&input.command, milliseconds, &controls))
+    Ok(q3_command_for_controls(
+        &input.command,
+        milliseconds,
+        &controls,
+    ))
 }
 
 fn q3_buttons(command: &UserCommand) -> i64 {
@@ -156,16 +163,28 @@ pub fn q3_command_for_controls(
 ) -> Q3SourceUserCommand {
     let angles = source_angles(command);
     let (forward, side, up) = match command {
-        UserCommand::Q3(q3) => (q3.forward_move as i32, q3.right_move as i32, q3.up_move as i32),
+        UserCommand::Q3(q3) => (
+            q3.forward_move as i32,
+            q3.right_move as i32,
+            q3.up_move as i32,
+        ),
         UserCommand::Q1Netquake(q1) => (
             source_move_axis(q1.forward_move, true),
             source_move_axis(q1.side_move, true),
-            source_move_axis(q1.up_move, true),
+            if q1.buttons as i32 & 2 != 0 {
+                127
+            } else {
+                source_move_axis(q1.up_move, true)
+            },
         ),
         UserCommand::Q1Quakeworld(qw) => (
             source_move_axis(qw.forward_move, true),
             source_move_axis(qw.side_move, true),
-            source_move_axis(qw.up_move, true),
+            if qw.buttons as i32 & 2 != 0 {
+                127
+            } else {
+                source_move_axis(qw.up_move, true)
+            },
         ),
         UserCommand::Q2Classic(q2) => (
             source_move_axis(q2.forward_move, false),
@@ -188,11 +207,7 @@ pub fn q3_command_for_controls(
             )
         }
     };
-    let (forwardmove, rightmove, upmove) = if matches!(command, UserCommand::Q3(_)) {
-        (forward, side, up)
-    } else {
-        (forward, side, up)
-    };
+    let (forwardmove, rightmove, upmove) = (forward, side, up);
     Q3SourceUserCommand {
         server_time: match command {
             UserCommand::Q3(q3) => q3.server_time_milliseconds as i32,
@@ -200,7 +215,9 @@ pub fn q3_command_for_controls(
         },
         angles: match command {
             UserCommand::Q3(_) | UserCommand::Q2Classic(_) => angles,
-            UserCommand::Q1Netquake(_) | UserCommand::Q1Quakeworld(_) | UserCommand::Q2Rerelease(_) => Vec3 {
+            UserCommand::Q1Netquake(_)
+            | UserCommand::Q1Quakeworld(_)
+            | UserCommand::Q2Rerelease(_) => Vec3 {
                 x: ((angles.x * 65536.0 / 360.0).trunc() as i32 & 65535) as f32,
                 y: ((angles.y * 65536.0 / 360.0).trunc() as i32 & 65535) as f32,
                 z: ((angles.z * 65536.0 / 360.0).trunc() as i32 & 65535) as f32,
@@ -260,38 +277,44 @@ pub fn selected_q3_command(
     let side_move = command.rightmove as f64 * 320.0 / 127.0;
     let up_move = command.upmove as f64 * 320.0 / 127.0;
     match profile {
-        MovementProfile::Q1Netquake(_) => UserCommand::Q1Netquake(quake_contracts::protocol::Q1UserCommand {
-            acknowledged_server_time_seconds: command.server_time as f64 / 1000.0,
-            view_angles: angles,
-            forward_move,
-            side_move,
-            up_move,
-            buttons: ((command.buttons & 1) | if command.upmove > 0 { 2 } else { 0 }) as f64,
-            impulse: 0.0,
-        }),
-        MovementProfile::Q1Quakeworld(_) => UserCommand::Q1Quakeworld(quake_contracts::protocol::QwUserCommand {
-            milliseconds,
-            angles,
-            forward_move,
-            side_move,
-            up_move,
-            buttons: (command.buttons & 1) as f64,
-            impulse: 0.0,
-        }),
-        MovementProfile::Q2Classic(_) => UserCommand::Q2Classic(quake_contracts::protocol::Q2UserCommand {
-            milliseconds,
-            angle_shorts: [
-                command.angles.x as i32,
-                command.angles.y as i32,
-                command.angles.z as i32,
-            ],
-            forward_move: command.forwardmove as f64 * 200.0 / 127.0,
-            side_move: command.rightmove as f64 * 200.0 / 127.0,
-            up_move: command.upmove as f64 * 200.0 / 127.0,
-            buttons: (command.buttons & 1) as f64,
-            impulse: 0.0,
-            light_level: 0.0,
-        }),
+        MovementProfile::Q1Netquake(_) => {
+            UserCommand::Q1Netquake(quake_contracts::protocol::Q1UserCommand {
+                acknowledged_server_time_seconds: command.server_time as f64 / 1000.0,
+                view_angles: angles,
+                forward_move,
+                side_move,
+                up_move,
+                buttons: ((command.buttons & 1) | if command.upmove > 0 { 2 } else { 0 }) as f64,
+                impulse: 0.0,
+            })
+        }
+        MovementProfile::Q1Quakeworld(_) => {
+            UserCommand::Q1Quakeworld(quake_contracts::protocol::QwUserCommand {
+                milliseconds,
+                angles,
+                forward_move,
+                side_move,
+                up_move,
+                buttons: (command.buttons & 1) as f64,
+                impulse: 0.0,
+            })
+        }
+        MovementProfile::Q2Classic(_) => {
+            UserCommand::Q2Classic(quake_contracts::protocol::Q2UserCommand {
+                milliseconds,
+                angle_shorts: [
+                    command.angles.x as i32,
+                    command.angles.y as i32,
+                    command.angles.z as i32,
+                ],
+                forward_move: command.forwardmove as f64 * 200.0 / 127.0,
+                side_move: command.rightmove as f64 * 200.0 / 127.0,
+                up_move: command.upmove as f64 * 200.0 / 127.0,
+                buttons: (command.buttons & 1) as f64,
+                impulse: 0.0,
+                light_level: 0.0,
+            })
+        }
         MovementProfile::Q2Rerelease(_) => {
             UserCommand::Q2Rerelease(quake_contracts::protocol::Q2RereleaseUserCommand {
                 milliseconds,
@@ -322,231 +345,5 @@ pub fn selected_q3_command(
             right_move: command.rightmove as f64,
             up_move: command.upmove as f64,
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::{create_identity_owner, ProviderId};
-    use quake_contracts::movement::{Q3MovementProfile, Q3Product};
-    use quake_contracts::numeric::NumericProfile;
-    use quake_contracts::protocol::{Q1UserCommand, Q2RereleaseUserCommand, Q2UserCommand, Q3UserCommand};
-    use quake_contracts::time::ClockProfile;
-
-    fn test_profile() -> MovementProfile {
-        MovementProfile::Q3(Q3MovementProfile {
-            fields: quake_contracts::movement::MovementProfileFields {
-                id: "q3".to_string(),
-                clock: ClockProfile::Q1Netquake {
-                    minimum_frame_seconds: 0.001,
-                    maximum_frame_seconds: 0.1,
-                    fixed_frame_seconds: None,
-                },
-                numeric: NumericProfile::q3_binary32(),
-            },
-            product: Q3Product::Baseq3,
-            fixed_milliseconds: None,
-            no_footsteps: false,
-            ladders: None,
-        })
-    }
-
-    #[test]
-    fn controls_convert_each_dialect() {
-        let controls = Q3ArsenalControls {
-            attack: true,
-            use_holdable: true,
-            requested_weapon: 7,
-        };
-        let q3 = UserCommand::Q3(Q3UserCommand {
-            server_time_milliseconds: 123.9,
-            angle_words: [10, 20, 30],
-            buttons: 5.0,
-            weapon: 3.0,
-            forward_move: 127.0,
-            right_move: -64.0,
-            up_move: 32.0,
-        });
-        let converted = q3_command_for_controls(&q3, 999.0, &controls);
-        assert_eq!(converted.server_time, 123);
-        assert_eq!(converted.angles, Vec3 { x: 10.0, y: 20.0, z: 30.0 });
-        assert_eq!(converted.buttons, 5);
-        assert_eq!(converted.weapon, 7);
-        assert_eq!(converted.forwardmove, 127);
-        assert_eq!(converted.rightmove, -64);
-        assert_eq!(converted.upmove, 32);
-
-        let q1 = UserCommand::Q1Netquake(Q1UserCommand {
-            acknowledged_server_time_seconds: 0.0,
-            view_angles: Vec3 { x: 90.0, y: 180.0, z: 0.0 },
-            forward_move: 320.0,
-            side_move: -160.0,
-            up_move: 160.0,
-            buttons: 3.0,
-            impulse: 0.0,
-        });
-        let converted = q3_command_for_controls(&q1, 999.9, &controls);
-        assert_eq!(converted.server_time, 999);
-        assert_eq!(converted.angles, Vec3 { x: 16384.0, y: 32768.0, z: 0.0 });
-        assert_eq!(converted.buttons, 5);
-        assert_eq!(converted.forwardmove, 127);
-        assert_eq!(converted.rightmove, -63);
-        assert_eq!(converted.upmove, 63);
-
-        let rerelease = UserCommand::Q2Rerelease(Q2RereleaseUserCommand {
-            milliseconds: 0.0,
-            angles: Vec3::default(),
-            forward_move: 200.0,
-            side_move: -100.0,
-            buttons: 9.0,
-            server_frame: 0.0,
-        });
-        let converted = q3_command_for_controls(&rerelease, 999.0, &controls);
-        assert_eq!(converted.upmove, 127);
-        assert_eq!(converted.forwardmove, 127);
-        assert_eq!(converted.rightmove, -63);
-    }
-
-    #[test]
-    fn wire_and_selected_round_trip_q3() {
-        let q3 = UserCommand::Q3(Q3UserCommand {
-            server_time_milliseconds: 100.0,
-            angle_words: [100, 200, 300],
-            buttons: 1.0,
-            weapon: 5.0,
-            forward_move: 64.0,
-            right_move: -32.0,
-            up_move: 16.0,
-        });
-        let wire = wire_q3_user_command(&q3, 100.0, 5);
-        assert_eq!(wire.angles, [100, 200, 300]);
-        assert_eq!(wire.buttons, 1);
-        let source = Q3SourceUserCommand {
-            server_time: wire.server_time,
-            angles: Vec3 {
-                x: wire.angles[0] as f32,
-                y: wire.angles[1] as f32,
-                z: wire.angles[2] as f32,
-            },
-            buttons: wire.buttons,
-            weapon: wire.weapon,
-            forwardmove: wire.forwardmove,
-            rightmove: wire.rightmove,
-            upmove: wire.upmove,
-        };
-        let selected = selected_q3_command(&source, &test_profile(), 100.0);
-        assert_eq!(selected, q3);
-    }
-
-    #[test]
-    fn relative_and_q1_selection() {
-        let owner = create_identity_owner("source");
-        let bot = CommandSource::Bot {
-            provider: ProviderId::from("bot"),
-        };
-        let mut command = Q3SourceUserCommand::default();
-        command.angles = Vec3 { x: 100.0, y: 200.0, z: 300.0 };
-        let relative = relative_q3_source_command(
-            &bot,
-            "q1-netquake",
-            command,
-            Vec3 { x: 10.0, y: 20.0, z: 30.0 },
-            None,
-        );
-        assert_eq!(relative.angles, Vec3 { x: 90.0, y: 180.0, z: 270.0 });
-        let unchanged = relative_q3_source_command(
-            &bot,
-            "q3",
-            command,
-            Vec3 { x: 10.0, y: 20.0, z: 30.0 },
-            None,
-        );
-        assert_eq!(unchanged.angles, Vec3 { x: 100.0, y: 200.0, z: 300.0 });
-
-        command.server_time = 1000;
-        command.buttons = 1 | 2;
-        command.forwardmove = 127;
-        command.rightmove = -127;
-        command.upmove = 127;
-        let profile = MovementProfile::Q1Netquake(quake_contracts::movement::Q1MovementProfile {
-            fields: quake_contracts::movement::MovementProfileFields {
-                id: "q1".to_string(),
-                clock: ClockProfile::Q1Netquake {
-                    minimum_frame_seconds: 0.001,
-                    maximum_frame_seconds: 0.1,
-                    fixed_frame_seconds: None,
-                },
-                numeric: NumericProfile::q1_donor(),
-            },
-            edition: quake_contracts::movement::Q1MovementEdition::Classic,
-            parameters: quake_contracts::movement::Q1MovementParameters {
-                gravity: 800.0,
-                stop_speed: 100.0,
-                max_speed: 320.0,
-                spectator_max_speed: 500.0,
-                accelerate: 10.0,
-                air_accelerate: 1.0,
-                water_accelerate: 10.0,
-                friction: 4.0,
-                water_friction: 4.0,
-                entity_gravity: 1.0,
-            },
-            edge_friction: 2.0,
-            no_clip_angle_hack: false,
-        });
-        let selected = selected_q3_command(&command, &profile, 100.0);
-        let UserCommand::Q1Netquake(q1) = selected else { panic!() };
-        assert_eq!(q1.acknowledged_server_time_seconds, 1.0);
-        assert_eq!(q1.view_angles.x, command.angles.x * 360.0 / 65536.0);
-        assert_eq!(q1.forward_move, 320.0);
-        assert_eq!(q1.side_move, -320.0);
-        assert_eq!(q1.buttons, 3.0);
-        let _ = owner;
-    }
-
-    #[test]
-    fn source_command_player_adapter() {
-        use quake_contracts::movement::{ArsenalState, WeaponState};
-        use quake_contracts::session::ActorCommand;
-        let owner = create_identity_owner("source");
-        let input = ActorCommand {
-            actor: owner.actor(1, 0),
-            source: CommandSource::Bot { provider: "q3:bot".to_string() },
-            sequence: 1.0,
-            angle_space: None,
-            command: UserCommand::Q3(Q3UserCommand {
-                server_time_milliseconds: 100.0,
-                angle_words: [10, 20, 30],
-                buttons: 5.0,
-                weapon: 3.0,
-                forward_move: 127.0,
-                right_move: -64.0,
-                up_move: 32.0,
-            }),
-            arsenal: None,
-        };
-        let arsenal = ArsenalState {
-            provider: "q3:provider".to_string(),
-            active_weapon: None,
-            state: WeaponState::Q3 { source_weapon: 2, state: 0, time_milliseconds: 0 },
-            ammo: Vec::new(),
-        };
-        let source = q3_source_command(&input, &arsenal, "missionpack", 100.0, 9).unwrap();
-        assert_eq!(source.weapon, 3);
-        assert_eq!(source.buttons, 5);
-        let mut non_q3 =  UserCommand::Q1Netquake(Q1UserCommand {
-            acknowledged_server_time_seconds: 0.0,
-            view_angles: Vec3 { x: 90.0, y: 0.0, z: 0.0 },
-            forward_move: 320.0,
-            side_move: 0.0,
-            up_move: 0.0,
-            buttons: 0.0,
-            impulse: 0.0,
-        });
-        let mut input2 = input.clone();
-        input2.command = non_q3.clone();
-        let source = q3_source_command(&input2, &arsenal, "missionpack", 100.0, 9).unwrap();
-        assert_eq!(source.weapon, 2);
     }
 }

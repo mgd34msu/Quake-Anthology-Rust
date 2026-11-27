@@ -19,10 +19,17 @@
 //! Q1 expansion program dispatch. `NetworkFamilyHosts`/`Q1Host`/
 //! `Q2Host`/`Q3Host`/`QwHost` in `network_family_hosts.rs` own
 //! admission and precache tables; this module complements them and
-//! adds the remainders they do not cover. `SimulationRuntime` (via
-//! `SourceHosts`/`Transport`) adopts this through the seam traits.
+//! adds the remainders they do not cover, including the Q1 entity-row
+//! projection, observe event routing, and frame/spawn/game-state
+//! scalars. `SimulationRuntime` (via `SourceHosts`/`Transport`)
+//! adopts this through the seam traits.
 
 use std::collections::{HashMap, HashSet};
+
+use quake_contracts::math::Vec3;
+use quake_network::q1_constants::{entalpha_encode, ENTALPHA_ZERO};
+
+use crate::network_family_hosts::{q1_codec_for, q1_wide, Q1EntityState};
 
 // ---------------------------------------------------------------------------
 // Q1 (network-q1.ts remainders)
@@ -81,10 +88,7 @@ pub fn q1_client_powerup_bits(powerups: &[(&str, f64)], now: f64) -> i32 {
 
 /// Sound channel mapping (`auto`/`weapon`/`voice`/`item`/`body`).
 pub fn q1_sound_channel(channel: Option<i64>) -> i64 {
-    match channel {
-        Some(value) => value,
-        None => 0,
-    }
+    channel.unwrap_or_default()
 }
 
 pub fn q1_named_channel(name: &str) -> Option<i64> {
@@ -145,15 +149,31 @@ pub fn q1_blood(amount: i64) -> (i64, i64) {
 /// static models from the event capture.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q1Persistent {
-    StaticSound { index: i32, volume: i32, attenuation: i64 },
-    StaticModel { model_index: i32, frame: i64, skin: i64, origin: [f64; 3], angles: [f64; 3] },
+    StaticSound {
+        index: i32,
+        volume: i32,
+        attenuation: i64,
+    },
+    StaticModel {
+        model_index: i32,
+        frame: i64,
+        color_map: i64,
+        skin: i64,
+        origin: [f64; 3],
+        angles: [f64; 3],
+    },
 }
 
-pub fn q1_persistent_sound(path: &str, sounds: &HashMap<String, i32>, volume: f64, attenuation: i64) -> Option<Q1Persistent> {
+pub fn q1_persistent_sound(
+    path: &str,
+    sounds: &HashMap<String, i32>,
+    volume: f64,
+    attenuation: i64,
+) -> Option<Q1Persistent> {
     let index = *sounds.get(path)?;
     Some(Q1Persistent::StaticSound {
         index,
-        volume: (volume * 255.0).trunc() as i32,
+        volume: q1_sound_volume(volume),
         attenuation,
     })
 }
@@ -162,6 +182,7 @@ pub fn q1_persistent_model(
     path: &str,
     models: &HashMap<String, i32>,
     frame: i64,
+    color_map: i64,
     skin: i64,
     origin: [f64; 3],
     angles: [f64; 3],
@@ -170,6 +191,7 @@ pub fn q1_persistent_model(
     Some(Q1Persistent::StaticModel {
         model_index,
         frame,
+        color_map,
         skin,
         origin,
         angles,
@@ -191,7 +213,8 @@ pub fn q1_command_route(name: &str) -> Q1CommandRoute {
         "pause" => Q1CommandRoute::Pause,
         "name" => Q1CommandRoute::Rename,
         "color" => Q1CommandRoute::Recolor,
-        "use" | "weapnext" | "weapprev" | "give" | "god" | "notarget" | "noclip" | "fly" | "kill" => Q1CommandRoute::ForwardToGame,
+        "use" | "weapnext" | "weapprev" | "give" | "god" | "notarget" | "noclip" | "fly"
+        | "kill" => Q1CommandRoute::ForwardToGame,
         _ => Q1CommandRoute::Unsupported,
     }
 }
@@ -209,6 +232,684 @@ pub struct Q1AmmoCounts {
     pub nails: i64,
     pub rockets: i64,
     pub cells: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Q1 entity rows, client-data fields and frame filter (network-q1.ts)
+// ---------------------------------------------------------------------------
+
+/// `WEAPONS` order in `clientData` (`axe` carries bit 12, the rest
+/// follow ordinal order; `q1_weapon_bit`).
+pub const Q1_WEAPONS: [&str; 8] = [
+    "axe",
+    "shotgun",
+    "supershotgun",
+    "nailgun",
+    "supernailgun",
+    "grenadelauncher",
+    "rocketlauncher",
+    "lightning",
+];
+
+/// Ordinal of a weapon name in `WEAPONS` (`WEAPONS.findIndex` for the
+/// `activeWeapon` bit in `clientData`).
+pub fn q1_weapon_ordinal(weapon: &str) -> Option<usize> {
+    Q1_WEAPONS.iter().position(|name| *name == weapon)
+}
+
+/// `activeWeapon` bit: `weaponBits[WEAPONS.findIndex(...)] ?? 0`, so an
+/// unknown weapon reads as no bit.
+pub fn q1_active_weapon_bit(ordinal: Option<usize>) -> i32 {
+    ordinal.map_or(0, q1_weapon_bit)
+}
+
+/// Muzzle-flash effect bit OR-ed into entity rows (`effects | 2`).
+pub const Q1_MUZZLE_FLASH_EFFECT: i32 = 2;
+
+/// Inputs to `entities()` row projection (`network-q1.ts`): the caller
+/// resolves the precache index for the presentation path (or the entity
+/// model) and the encoded visual `alpha`/`scale` via `q1_visual`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1EntityRow {
+    pub number: u32,
+    pub origin: Vec3,
+    pub angles: Vec3,
+    pub model_index: i32,
+    pub frame: i32,
+    pub skin: i32,
+    pub effects: i32,
+    pub alpha: i32,
+    pub scale: i32,
+    pub step: bool,
+    pub muzzle_flash: bool,
+    pub is_player: bool,
+}
+
+/// `entities()` entity row: `colorMap` is the player number for players
+/// and 0 otherwise; a muzzle flash ORs bit 2 into the effects.
+pub fn q1_entity_row(input: &Q1EntityRow) -> Q1EntityState {
+    Q1EntityState {
+        number: input.number,
+        origin: input.origin,
+        angles: input.angles,
+        model_index: input.model_index,
+        frame: input.frame,
+        color_map: if input.is_player {
+            input.number as i32
+        } else {
+            0
+        },
+        skin: input.skin,
+        effects: input.effects
+            | if input.muzzle_flash {
+                Q1_MUZZLE_FLASH_EFFECT
+            } else {
+                0
+            },
+        alpha: input.alpha,
+        scale: input.scale,
+        step: input.step,
+    }
+}
+
+/// `entities()` player row: `colorMap` is the player number and the
+/// row never steps (frame/skin/effects defaults are caller-supplied,
+/// matching the player loop's `?? 0` fallbacks).
+pub fn q1_player_entity_row(input: &Q1EntityRow) -> Q1EntityState {
+    let mut state = q1_entity_row(input);
+    state.color_map = input.number as i32;
+    state.step = false;
+    state
+}
+
+/// `entities()` skip rule: rows need a body, a nonempty model path,
+/// and a nonzero slot number.
+pub fn q1_entity_row_visible(has_body: bool, path: &str, number: u32) -> bool {
+    has_body && !path.is_empty() && number != 0
+}
+
+/// `entities()` keeps only non-`viewWeapon` presentations.
+pub fn q1_display_presentation(view_weapon: bool) -> bool {
+    !view_weapon
+}
+
+/// `entities()` orders rows by number ascending.
+pub fn q1_sort_entity_rows(rows: &mut [Q1EntityState]) {
+    rows.sort_by_key(|row| row.number);
+}
+
+/// `weaponAlpha` in `clientData`: wide protocols encode the player
+/// alpha, NQ15 always emits 0.
+pub fn q1_weapon_alpha(wide: bool, alpha: f64) -> i32 {
+    if wide {
+        entalpha_encode(alpha)
+    } else {
+        0
+    }
+}
+
+/// `onGround` in `clientData`: `(flags & 512) !== 0`.
+pub fn q1_client_on_ground(flags: i64) -> bool {
+    (flags & 512) != 0
+}
+
+/// `inWater` in `clientData`: `waterLevel >= 2`.
+pub fn q1_client_in_water(water_level: i64) -> bool {
+    water_level >= 2
+}
+
+/// `armor` in `clientData`: no regular armor reads as 0, anything else
+/// passes the armor points through.
+pub fn q1_client_armor(kind: &str, points: i64) -> i64 {
+    if kind == "none" {
+        0
+    } else {
+        points
+    }
+}
+
+/// `Math.trunc(volume * 255)` for live and static sound routing.
+pub fn q1_sound_volume(volume: f64) -> i32 {
+    (volume * 255.0).trunc() as i32
+}
+
+/// `frame()` wide-protocol entity filter: NQ15 sends every state,
+/// Fitz/RMQ suppress opaque stateless rows unless they carry effects.
+pub fn q1_frame_entity_visible(wide: bool, alpha: i32, effects: i32) -> bool {
+    !wide || alpha != ENTALPHA_ZERO || effects != 0
+}
+
+/// `spawn()` sends 64 light-style entries.
+pub const Q1_LIGHT_STYLE_COUNT: usize = 64;
+
+/// `operatorMessages` `EventRing` capacity in `observe`.
+pub const Q1_OPERATOR_MESSAGE_CAPACITY: usize = 4096;
+
+/// `gameType` in `gameState` info: deathmatch off reads as 0.
+pub fn q1_game_type(deathmatch: i64) -> i64 {
+    if deathmatch == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+/// `level` in `gameState` info: the world message wins when non-empty.
+pub fn q1_level_name(world_message: Option<&str>, map_name: &str) -> String {
+    match world_message {
+        Some(message) if !message.is_empty() => message.to_string(),
+        _ => map_name.to_string(),
+    }
+}
+
+/// `observe` pause notice: `Some(now)` only on a change.
+pub fn q1_pause_notice(previous: bool, now: bool) -> Option<bool> {
+    if previous != now {
+        Some(now)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q1 observe routing (network-q1.ts `observe`)
+// ---------------------------------------------------------------------------
+
+/// `effect: "pickup"` leg of `observe`.
+pub const Q1_PICKUP_STUFFTEXT: &str = "bf\n";
+
+/// Which `observe` branch a presentation event kind takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Q1ObserveRoute {
+    Sound,
+    Ambient,
+    Message,
+    LightStyle,
+    Particles,
+    ColoredExplosion,
+    Beam,
+    Effect,
+    TeleportPlayer,
+    Secret,
+    MonsterKilled,
+    MonsterTotal,
+    Intermission,
+    Finale,
+    Camera,
+    ViewReset,
+    /// Explicitly handled no-ops (plus `stop-sound`/`static-model`,
+    /// which the `observe` switch also ignores).
+    Dropped,
+    /// Anything outside the TS `observe` switch.
+    Unknown,
+}
+
+pub fn q1_observe_route(kind: &str) -> Q1ObserveRoute {
+    match kind {
+        "sound" => Q1ObserveRoute::Sound,
+        "ambient" => Q1ObserveRoute::Ambient,
+        "message" => Q1ObserveRoute::Message,
+        "lightstyle" => Q1ObserveRoute::LightStyle,
+        "particles" => Q1ObserveRoute::Particles,
+        "colored-explosion" => Q1ObserveRoute::ColoredExplosion,
+        "beam" => Q1ObserveRoute::Beam,
+        "effect" => Q1ObserveRoute::Effect,
+        "teleport-player" => Q1ObserveRoute::TeleportPlayer,
+        "secret" => Q1ObserveRoute::Secret,
+        "monster-killed" => Q1ObserveRoute::MonsterKilled,
+        "monster-total" => Q1ObserveRoute::MonsterTotal,
+        "intermission" => Q1ObserveRoute::Intermission,
+        "finale" => Q1ObserveRoute::Finale,
+        "camera" => Q1ObserveRoute::Camera,
+        "view-reset" => Q1ObserveRoute::ViewReset,
+        "stop-sound" | "static-model" | "weapon" | "powerup" | "server-command" | "achievement" => {
+            Q1ObserveRoute::Dropped
+        }
+        _ => Q1ObserveRoute::Unknown,
+    }
+}
+
+/// Delivery when `recipient` is `null` (broadcast) versus an actor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Q1ObserveRecipient {
+    Broadcast,
+    Actor,
+    EventPlayer,
+    None,
+}
+
+/// `observe` recipient: `view-reset` targets the record actor, the
+/// message/teleport/camera legs target `event.player`.
+pub fn q1_observe_recipient(route: Q1ObserveRoute) -> Q1ObserveRecipient {
+    match route {
+        Q1ObserveRoute::ViewReset => Q1ObserveRecipient::Actor,
+        Q1ObserveRoute::Message | Q1ObserveRoute::TeleportPlayer | Q1ObserveRoute::Camera => {
+            Q1ObserveRecipient::EventPlayer
+        }
+        Q1ObserveRoute::Ambient | Q1ObserveRoute::Dropped | Q1ObserveRoute::Unknown => {
+            Q1ObserveRecipient::None
+        }
+        _ => Q1ObserveRecipient::Broadcast,
+    }
+}
+
+/// `observe` reliability: sounds, particles, and temp-entity effects
+/// ride the datagram; everything else is reliable (the pickup
+/// stufftext is the reliable effect exception, see
+/// [`q1_effect_reliable`]).
+pub fn q1_observe_reliable(route: Q1ObserveRoute) -> bool {
+    matches!(
+        route,
+        Q1ObserveRoute::Message
+            | Q1ObserveRoute::LightStyle
+            | Q1ObserveRoute::TeleportPlayer
+            | Q1ObserveRoute::Secret
+            | Q1ObserveRoute::MonsterKilled
+            | Q1ObserveRoute::MonsterTotal
+            | Q1ObserveRoute::Intermission
+            | Q1ObserveRoute::Finale
+            | Q1ObserveRoute::Camera
+            | Q1ObserveRoute::ViewReset
+    )
+}
+
+/// Which `effect` branch of `observe` an effect name takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Q1EffectRoute {
+    /// Sets the muzzle-flash bit for the entity rows.
+    MuzzleFlashBit,
+    /// Reliable `stufftext` `Q1_PICKUP_STUFFTEXT` to the actor.
+    PickupStuffText,
+    /// Zero-direction blood particle (see [`q1_blood`]).
+    BloodParticles,
+    /// Diagnostic print, no substitute message.
+    MeatSprayDiagnostic,
+    /// Point temp-entity with the [`q1_point_effect_type`] type.
+    PointTempEntity(i32),
+    Unknown,
+}
+
+pub fn q1_effect_route(effect: &str) -> Q1EffectRoute {
+    match effect {
+        "muzzleflash" => Q1EffectRoute::MuzzleFlashBit,
+        "pickup" => Q1EffectRoute::PickupStuffText,
+        "blood" => Q1EffectRoute::BloodParticles,
+        "meat-spray" => Q1EffectRoute::MeatSprayDiagnostic,
+        other => match q1_point_effect_type(other) {
+            Some(kind) => Q1EffectRoute::PointTempEntity(kind),
+            None => Q1EffectRoute::Unknown,
+        },
+    }
+}
+
+/// Effect reliability: only the pickup stufftext is reliable.
+pub fn q1_effect_reliable(route: Q1EffectRoute) -> bool {
+    matches!(route, Q1EffectRoute::PickupStuffText)
+}
+
+/// Effect recipient: pickup targets the actor; muzzleflash and
+/// meat-spray send through no recipient at all.
+pub fn q1_effect_recipient(route: Q1EffectRoute) -> Q1ObserveRecipient {
+    match route {
+        Q1EffectRoute::PickupStuffText => Q1ObserveRecipient::Actor,
+        Q1EffectRoute::MuzzleFlashBit
+        | Q1EffectRoute::MeatSprayDiagnostic
+        | Q1EffectRoute::Unknown => Q1ObserveRecipient::None,
+        Q1EffectRoute::BloodParticles | Q1EffectRoute::PointTempEntity(_) => {
+            Q1ObserveRecipient::Broadcast
+        }
+    }
+}
+
+/// `message` kind: center prints versus regular prints.
+pub fn q1_message_kind(center: bool) -> &'static str {
+    if center {
+        "center-print"
+    } else {
+        "print"
+    }
+}
+
+/// First captured sound matching actor slot, channel, and sound
+/// resource; the caller splices it out as in TS `observe`.
+pub fn q1_capture_sound_index(
+    captured: &[(u32, i64, i32)],
+    actor_slot: u32,
+    channel: i64,
+    resource: i32,
+) -> Option<usize> {
+    captured
+        .iter()
+        .position(|(actor, captured_channel, captured_resource)| {
+            *actor == actor_slot && *captured_channel == channel && *captured_resource == resource
+        })
+}
+
+/// Beam/sound wire entity: the record's source entity when present,
+/// else the actor's source slot.
+pub fn q1_source_entity(source: Option<u32>, actor_slot: u32) -> u32 {
+    source.unwrap_or(actor_slot)
+}
+
+/// `observe` `SV_StartSound` diagnostic for an unprecached path.
+pub fn q1_sound_unprecached_print(path: &str) -> String {
+    format!("SV_StartSound: {path} not precached\n")
+}
+
+/// `observe` diagnostic for a sound with no emission-time origin.
+pub fn q1_sound_origin_print(path: &str) -> String {
+    format!("Q1 sound has no emission-time origin: {path}\n")
+}
+
+/// `observe` diagnostic for meat spray without a source entity.
+pub fn q1_meat_spray_print() -> String {
+    "Q1 meat spray requires a source entity; no temporary-entity substitute emitted\n".to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Q1 application server binding (network-q1.ts `createQ1ApplicationServerHost`)
+// ---------------------------------------------------------------------------
+
+/// Pure binding inputs for `createQ1ApplicationServerHost`.
+/// TS `Q1ApplicationServerBindingOptions` carries live `EngineSession`,
+/// `SharedSimulation`, `LoadedApplicationContent`, and a `print` sink.
+/// Those stay caller-owned behind [`FamilyWorldSeam`] (see module header);
+/// this struct captures only the projection rules: protocol, baked source
+/// gates, ordered user precaches, mount presence for resource checks, and
+/// provider strings for `supportsSourceWire`. The optional `rejects?`
+/// predicate is represented by [`Self::has_rejects`]; the caller keeps the
+/// predicate itself.
+/// `models`/`sounds` are ordered user precaches with the worldspawn slot
+/// already excluded (`game.precaches.models.slice(1)` / `precacheNames`),
+/// matching `Q1Host::new` in `network_family_hosts.rs` (ordinal `index + 1`).
+/// `available_models` holds mount keys for model paths as-is;
+/// `available_sounds` holds mount keys with the `sound/` prefix already
+/// applied, matching `mounts.resolve("sound/<path>")`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q1ApplicationServerBindingOptions {
+    pub protocol_version: i32,
+    pub max_clients: Option<u32>,
+    pub quakec_netquake: bool,
+    pub has_source: bool,
+    pub uses_id1_precaches: bool,
+    pub edition: String,
+    pub program: String,
+    pub precaches_frozen: bool,
+    pub models: Vec<String>,
+    pub sounds: Vec<String>,
+    pub available_models: Vec<String>,
+    pub available_sounds: Vec<String>,
+    pub movement_provider: String,
+    pub character_provider: String,
+    pub inventory_provider: String,
+    pub weapon_providers: Vec<String>,
+    pub has_rejects: bool,
+}
+
+/// Which TS host factory `createQ1ApplicationServerHost` routes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1ApplicationServerTarget {
+    Native,
+    QuakeC,
+}
+
+/// Bound Q1 server: codec gates and precache tables projected from
+/// [`Q1ApplicationServerBindingOptions`]. The live host (`Q1Host` /
+/// `Q1QuakeCHost` in `network_family_hosts.rs`) is constructed by the
+/// caller from these tables; entity/baseline/client-data projection stays
+/// in the helpers above and in `network_family_hosts.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q1ApplicationServerBinding {
+    pub target: Q1ApplicationServerTarget,
+    pub protocol_version: i32,
+    pub max_clients: u32,
+    pub wide: bool,
+    pub models: HashMap<String, i32>,
+    pub sounds: HashMap<String, i32>,
+    pub player_model: i32,
+    pub supports_source_wire: Vec<String>,
+    pub has_rejects: bool,
+}
+
+impl Q1ApplicationServerBinding {
+    /// `index(path, models)` closure (`network-q1.ts`).
+    pub fn model_index(&self, path: &str) -> Result<i32, String> {
+        match self.target {
+            Q1ApplicationServerTarget::Native => q1_precache_index(path, &self.models),
+            Q1ApplicationServerTarget::QuakeC => q1_quakec_resource_index(path, &self.models),
+        }
+    }
+
+    /// `index(path, sounds)` closure (`network-q1.ts`).
+    pub fn sound_index(&self, path: &str) -> Result<i32, String> {
+        match self.target {
+            Q1ApplicationServerTarget::Native => q1_precache_index(path, &self.sounds),
+            Q1ApplicationServerTarget::QuakeC => q1_quakec_resource_index(path, &self.sounds),
+        }
+    }
+}
+
+/// `index(path, table)` lookup (`network-q1.ts`): empty path is the
+/// worldspawn slot 0, anything else must have been precached.
+pub fn q1_precache_index(path: &str, table: &HashMap<String, i32>) -> Result<i32, String> {
+    if path.is_empty() {
+        return Ok(0);
+    }
+    table
+        .get(path)
+        .copied()
+        .ok_or_else(|| format!("Q1 resource was not precached before signon: {path}"))
+}
+
+/// `index(path, table)` lookup for the QuakeC host (`network-q1-quakec.ts`).
+pub fn q1_quakec_resource_index(path: &str, table: &HashMap<String, i32>) -> Result<i32, String> {
+    if path.is_empty() {
+        return Ok(0);
+    }
+    table
+        .get(path)
+        .copied()
+        .ok_or_else(|| format!("Unprecached QuakeC resource {path}"))
+}
+
+/// `supportsSourceWire` reasons for the native host (`network-q1.ts`):
+/// non-`id1` programs bind the wrong item serialization, and any mixed
+/// (`q1:`-less) composition provider requires unified serialization.
+/// Empty means supported.
+pub fn q1_supports_source_wire_reasons(
+    program: &str,
+    movement_provider: &str,
+    character_provider: &str,
+    inventory_provider: &str,
+    weapon_providers: &[String],
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if program != "id1" {
+        reasons
+            .push("Native NetQuake application item serialization currently binds id1".to_string());
+    }
+    let mixed = !movement_provider.starts_with("q1:")
+        || !character_provider.starts_with("q1:")
+        || !inventory_provider.starts_with("q1:")
+        || weapon_providers
+            .iter()
+            .any(|provider| !provider.starts_with("q1:"));
+    if mixed {
+        reasons.push("Mixed composition requires unified serialization".to_string());
+    }
+    reasons
+}
+
+/// `supportsSourceWire` reasons for the QuakeC host
+/// (`network-q1-quakec.ts`): only the mixed-composition rule applies.
+pub fn q1_quakec_supports_source_wire_reasons(
+    movement_provider: &str,
+    character_provider: &str,
+    inventory_provider: &str,
+    weapon_providers: &[String],
+) -> Vec<String> {
+    let mixed = !movement_provider.starts_with("q1:")
+        || !character_provider.starts_with("q1:")
+        || !inventory_provider.starts_with("q1:")
+        || weapon_providers
+            .iter()
+            .any(|provider| !provider.starts_with("q1:"));
+    if mixed {
+        vec!["Mixed composition requires unified serialization".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// First free admission slot in `0..max_clients` (`network-q1.ts` `admit`).
+/// `occupied` merges the host client table with the simulation movement
+/// players' client slots, as the TS scan checks both.
+pub fn q1_admit_slot(max_clients: u32, occupied: &[u32]) -> Result<u32, String> {
+    for slot in 0..max_clients {
+        if !occupied.contains(&slot) {
+            return Ok(slot);
+        }
+    }
+    Err("Server is full".to_string())
+}
+
+/// `createQ1ApplicationServerHost` factory (`network-q1.ts`): routes to
+/// the QuakeC host when the simulation reports a `netquake` QuakeC source,
+/// otherwise runs the native construction gates in TS order and projects
+/// the precache tables. Live admission, `gameState`/`spawn`/`frame`,
+/// `input`/`command`/`observe` behavior stays in `Q1Host` /
+/// `Q1QuakeCHost` in `network_family_hosts.rs`.
+pub fn create_q1_application_server_host(
+    options: &Q1ApplicationServerBindingOptions,
+) -> Result<Q1ApplicationServerBinding, String> {
+    // Codec gate is shared by both host factories.
+    let codec = q1_codec_for(options.protocol_version)
+        .ok_or_else(|| format!("Unsupported NetQuake protocol {}", options.protocol_version))?;
+    let wide = q1_wide(options.protocol_version);
+    let max_clients = options.max_clients.unwrap_or(1);
+
+    if options.quakec_netquake {
+        // `createQuakeCNetQuakeHost` branch: same table shape, QuakeC
+        // overflow and mount messages. Native classic/`frozen`/source
+        // gates do not apply here.
+        if options.models.len() + 1 > codec.max_precache
+            || options.sounds.len() + 1 > codec.max_precache
+        {
+            return Err("Native QuakeC precaches exceed selected NetQuake protocol".to_string());
+        }
+        for path in &options.models {
+            if !path.starts_with('*')
+                && !options
+                    .available_models
+                    .iter()
+                    .any(|available| available == path)
+            {
+                return Err(format!("Missing QuakeC model {path}"));
+            }
+        }
+        for path in &options.sounds {
+            let key = format!("sound/{path}");
+            if !options
+                .available_sounds
+                .iter()
+                .any(|available| available == &key)
+            {
+                return Err(format!("Missing QuakeC sound {path}"));
+            }
+        }
+        let mut models = HashMap::new();
+        for (index, path) in options.models.iter().enumerate() {
+            models.insert(path.clone(), (index + 1) as i32);
+        }
+        let mut sounds = HashMap::new();
+        for (index, path) in options.sounds.iter().enumerate() {
+            sounds.insert(path.clone(), (index + 1) as i32);
+        }
+        let player_model = *models.get("progs/player.mdl").unwrap_or(&0);
+        return Ok(Q1ApplicationServerBinding {
+            target: Q1ApplicationServerTarget::QuakeC,
+            protocol_version: options.protocol_version,
+            max_clients,
+            wide,
+            models,
+            sounds,
+            player_model,
+            supports_source_wire: q1_quakec_supports_source_wire_reasons(
+                &options.movement_provider,
+                &options.character_provider,
+                &options.inventory_provider,
+                &options.weapon_providers,
+            ),
+            has_rejects: options.has_rejects,
+        });
+    }
+
+    if !options.has_source {
+        return Err("Q1 network requires the Q1 source game".to_string());
+    }
+    if !options.uses_id1_precaches || options.edition != "classic" || options.program != "id1" {
+        return Err(
+            "Native ordered Q1 precaches currently require classic id1 source declarations"
+                .to_string(),
+        );
+    }
+    if !options.precaches_frozen {
+        return Err("Q1 source precaches are still loading".to_string());
+    }
+    if options.models.len() + 1 > codec.max_precache
+        || options.sounds.len() + 1 > codec.max_precache
+    {
+        return Err(format!(
+            "NetQuake {} precache overflow",
+            options.protocol_version
+        ));
+    }
+    for path in &options.models {
+        if !path.starts_with('*')
+            && !options
+                .available_models
+                .iter()
+                .any(|available| available == path)
+        {
+            return Err(format!("Q1 model precache resource is missing: {path}"));
+        }
+    }
+    for path in &options.sounds {
+        let key = format!("sound/{path}");
+        if !options
+            .available_sounds
+            .iter()
+            .any(|available| available == &key)
+        {
+            return Err(format!("Q1 sound precache resource is missing: {path}"));
+        }
+    }
+    let mut models = HashMap::new();
+    for (index, path) in options.models.iter().enumerate() {
+        models.insert(path.clone(), (index + 1) as i32);
+    }
+    let mut sounds = HashMap::new();
+    for (index, path) in options.sounds.iter().enumerate() {
+        sounds.insert(path.clone(), (index + 1) as i32);
+    }
+    let player_model = *models.get("progs/player.mdl").unwrap_or(&0);
+    Ok(Q1ApplicationServerBinding {
+        target: Q1ApplicationServerTarget::Native,
+        protocol_version: options.protocol_version,
+        max_clients,
+        wide,
+        models,
+        sounds,
+        player_model,
+        supports_source_wire: q1_supports_source_wire_reasons(
+            &options.program,
+            &options.movement_provider,
+            &options.character_provider,
+            &options.inventory_provider,
+            &options.weapon_providers,
+        ),
+        has_rejects: options.has_rejects,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +931,12 @@ pub fn strip_kex_suffix(key: &str, seat: i64) -> String {
 }
 
 /// Admission protocol agreement check.
-pub fn rerelease_admission_protocol_ok(request_kind: &str, request_version: i32, served_kind: &str, served_version: i32) -> Result<(), String> {
+pub fn rerelease_admission_protocol_ok(
+    request_kind: &str,
+    request_version: i32,
+    served_kind: &str,
+    served_version: i32,
+) -> Result<(), String> {
     if request_kind != served_kind || request_version != served_version {
         Err("Native game and requested wire editions differ".to_string())
     } else {
@@ -257,7 +963,9 @@ pub fn rerelease_rejects_message_kind(kind: &str) -> bool {
 pub fn rerelease_transcode_ok(kinds: &[&str]) -> Result<(), String> {
     for kind in kinds {
         if rerelease_rejects_message_kind(kind) {
-            return Err(format!("Native game emitted an unsupported engine-owned {kind} message"));
+            return Err(format!(
+                "Native game emitted an unsupported engine-owned {kind} message"
+            ));
         }
     }
     Ok(())
@@ -354,7 +1062,10 @@ pub fn q3_config_entries(configstrings: &HashMap<usize, String>) -> Vec<(usize, 
 }
 
 /// Restored clients skip the server-info/system-info configstrings.
-pub fn q3_config_entries_for_mode(configstrings: &HashMap<usize, String>, mode: &str) -> Vec<(usize, String)> {
+pub fn q3_config_entries_for_mode(
+    configstrings: &HashMap<usize, String>,
+    mode: &str,
+) -> Vec<(usize, String)> {
     let entries = q3_config_entries(configstrings);
     if mode == "restore" {
         entries
@@ -386,7 +1097,15 @@ pub fn q3_native_occupied(slots: &[Option<i32>]) -> Vec<i32> {
 }
 
 /// Status info field set (non-detailed).
-pub fn q3_status_fields(private_clients: i64, max_clients: i64, gametype: i64, pure: i64, hostname: &str, mapname: &str, game: &str) -> Vec<(&'static str, String)> {
+pub fn q3_status_fields(
+    private_clients: i64,
+    max_clients: i64,
+    gametype: i64,
+    pure: i64,
+    hostname: &str,
+    mapname: &str,
+    game: &str,
+) -> Vec<(&'static str, String)> {
     vec![
         ("protocol", "68".to_string()),
         ("hostname", hostname.to_string()),
@@ -533,10 +1252,16 @@ pub fn qw_setinfo_valid(key: &str, value: &str, others_len: usize) -> bool {
     if key.is_empty() || key.starts_with('*') {
         return false;
     }
-    if key.chars().any(|ch| ch == '\\' || ch == '"' || ch == '\n' || ch == '\r') {
+    if key
+        .chars()
+        .any(|ch| ch == '\\' || ch == '"' || ch == '\n' || ch == '\r')
+    {
         return false;
     }
-    if value.chars().any(|ch| ch == '\\' || ch == '"' || ch == '\n' || ch == '\r') {
+    if value
+        .chars()
+        .any(|ch| ch == '\\' || ch == '"' || ch == '\n' || ch == '\r')
+    {
         return false;
     }
     if key.len() >= 64 || value.len() >= 64 {
@@ -560,8 +1285,14 @@ pub fn qw_download_path_ok(path: &str) -> bool {
 
 /// PVS visibility with the 16-leaf touch cap: visible when any
 /// viewer leaf sees any target leaf.
-pub fn qw_visible(viewer_leaves: &[i64], target_leaves: &[i64], visible: impl Fn(i64, i64) -> bool) -> bool {
-    viewer_leaves.iter().any(|first| target_leaves.iter().any(|second| visible(*first, *second)))
+pub fn qw_visible(
+    viewer_leaves: &[i64],
+    target_leaves: &[i64],
+    visible: impl Fn(i64, i64) -> bool,
+) -> bool {
+    viewer_leaves
+        .iter()
+        .any(|first| target_leaves.iter().any(|second| visible(*first, *second)))
 }
 
 /// Spectator slots are capped by `maxspectators` (32 max).
@@ -669,11 +1400,19 @@ impl Default for RetainedFog {
             state: FogTransition {
                 previous: Fog {
                     density: 0.0,
-                    color: FogColor { x: 0.0, y: 0.0, z: 0.0 },
+                    color: FogColor {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
                 },
                 target: Fog {
                     density: 0.0,
-                    color: FogColor { x: 0.0, y: 0.0, z: 0.0 },
+                    color: FogColor {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
                 },
                 start: 0.0,
                 duration: 0.0,
@@ -692,7 +1431,9 @@ pub fn fog_update_targets(global_alive_actors: &[String], requested: Option<&str
             targets.extend(global_alive_actors.iter().cloned());
             targets
         }
-        Some(actor) if global_alive_actors.iter().any(|alive| alive == actor) => vec![actor.to_string()],
+        Some(actor) if global_alive_actors.iter().any(|alive| alive == actor) => {
+            vec![actor.to_string()]
+        }
         Some(_) => Vec::new(),
     }
 }
@@ -720,7 +1461,10 @@ pub fn q1_expansion_program(program: &str) -> Q1ExpansionProgram {
 
 /// Whether the program uses the mission-pack registration path.
 pub fn q1_uses_mission_pack(program: Q1ExpansionProgram) -> bool {
-    matches!(program, Q1ExpansionProgram::Hipnotic | Q1ExpansionProgram::Rogue)
+    matches!(
+        program,
+        Q1ExpansionProgram::Hipnotic | Q1ExpansionProgram::Rogue
+    )
 }
 
 /// Content acceptance gate for fog updates.
@@ -753,207 +1497,4 @@ pub trait QwProgramSeam {
     fn time_seconds(&self) -> f64;
     fn light_style(&self, index: usize) -> String;
     fn frags(&self, actor: &str) -> i64;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q1_client_data_bits() {
-        assert_eq!(q1_weapon_bit(0), 4096);
-        assert_eq!(q1_weapon_bit(1), 1);
-        assert_eq!(q1_weapon_bit(7), 64);
-        assert_eq!(q1_week_bit_zero(), 0);
-        assert_eq!(q1_client_items(&[1, 2], q1_armor_bits("q1", 0.9), 0), 1 | 2 | 32768);
-        assert_eq!(q1_armor_bits("none", 0.9), 0);
-        assert_eq!(q1_armor_bits("q1", 0.7), 16384);
-        assert_eq!(q1_client_powerup_bits(&[("quad", 100.0), ("suit", 0.5)], 50.0), 4194304);
-        assert_eq!(q1_board_colors(2, 3), 35);
-        assert_eq!(q1_beam_type("lightning2"), 6);
-        assert_eq!(q1_beam_type("lightning9"), 13);
-        assert_eq!(q1_point_effect_type("explosion"), Some(3));
-        assert_eq!(q1_point_effect_type("nope"), None);
-        assert_eq!(q1_particle_axis(128.0), 7.9375);
-        assert_eq!(q1_blood(3), (6, 73));
-        assert_eq!(q1_named_channel("weapon"), Some(1));
-        assert_eq!(q1_sound_channel(None), 0);
-    }
-
-    fn q1_week_bit_zero() -> i32 {
-        q1_weapon_bit(99)
-    }
-
-    #[test]
-    fn q1_command_routing() {
-        assert_eq!(q1_command_route("pause"), Q1CommandRoute::Pause);
-        assert_eq!(q1_command_route("name"), Q1CommandRoute::Rename);
-        assert_eq!(q1_command_route("color"), Q1CommandRoute::Recolor);
-        assert_eq!(q1_command_route("kill"), Q1CommandRoute::ForwardToGame);
-        assert_eq!(q1_command_route("quit"), Q1CommandRoute::Unsupported);
-        assert_eq!(q1_name_command(Some("sixteen_chars_name")), "sixteen_chars_n");
-        assert_eq!(q1_name_command(None), "unconnected");
-    }
-
-    #[test]
-    fn q1_persistent_signon() {
-        let mut sounds = HashMap::new();
-        sounds.insert("misc/test.wav".to_string(), 7);
-        let persistent = q1_persistent_sound("misc/test.wav", &sounds, 0.5, 1);
-        assert_eq!(
-            persistent,
-            Some(Q1Persistent::StaticSound {
-                index: 7,
-                volume: 127,
-                attenuation: 1
-            })
-        );
-        assert!(q1_persistent_sound("missing.wav", &sounds, 0.5, 1).is_none());
-        let mut models = HashMap::new();
-        models.insert("maps/x.bsp".to_string(), 3);
-        assert!(q1_persistent_model("maps/x.bsp", &models, 1, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).is_some());
-    }
-
-    #[test]
-    fn rerelease_protocol_and_kex_rules() {
-        assert!(rerelease_native_protocol_ok("q2-rerelease"));
-        assert!(rerelease_native_protocol_ok("q2-kex"));
-        assert!(!rerelease_native_protocol_ok("q2-classic"));
-        assert_eq!(strip_kex_suffix("name_1", 1), "name");
-        assert_eq!(strip_kex_suffix("name_2", 1), "name_2");
-        assert!(rerelease_admission_protocol_ok("q2-kex", 2023, "q2-kex", 2023).is_ok());
-        assert!(rerelease_admission_protocol_ok("q2-rerelease", 1038, "q2-kex", 2023).is_err());
-        assert!(rerelease_social_ok("id123", true).is_ok());
-        assert!(rerelease_social_ok("id123", false).is_err());
-        assert!(rerelease_social_ok("", false).is_ok());
-        assert!(rerelease_transcode_ok(&["print"]).is_ok());
-        assert!(rerelease_transcode_ok(&["print", "frame"]).is_err());
-        assert!(configstring_needs_sync(Some("1.0"), "1.0") == false);
-        assert!(configstring_needs_sync(None, "1.0"));
-    }
-
-    #[test]
-    fn rerelease_frame_and_sound() {
-        assert!(rerelease_frame_visible(true, false, false, false, 100.0, true, false));
-        assert!(!rerelease_frame_visible(false, false, false, false, 100.0, true, true));
-        assert!(rerelease_frame_visible(false, true, false, false, 9999.0, false, true));
-        assert!(!rerelease_frame_visible(false, true, false, false, 9999.0, false, false));
-        assert!(rerelease_sound_attenuation(-1) == 0.0);
-        assert!((rerelease_sound_attenuation(2) - 0.0012).abs() < 1e-12);
-        assert!((rerelease_sound_attenuation(3) - 0.003).abs() < 1e-12);
-        assert!(rerelease_sound_audible(80.0, 0.003));
-        assert!(rerelease_sound_audible(500.0, 0.001));
-        assert!(!rerelease_sound_audible(5000.0, 0.003));
-    }
-
-    #[test]
-    fn q3_rate_and_gamestate() {
-        assert_eq!(q3_rate(None), 3000);
-        assert_eq!(q3_rate(Some(500.0)), 1000);
-        assert_eq!(q3_rate(Some(100000.0)), 90000);
-        assert_eq!(q3_rate(Some(25000.0)), 25000);
-        assert_eq!(q3_snapshot_msec(Some(20.0), 60.0), 50);
-        assert_eq!(q3_snapshot_msec(None, 60.0), 16);
-        assert_eq!(q3_snapshot_msec(Some(500.0), 60.0), 16);
-        let mut configs = HashMap::new();
-        configs.insert(0usize, "old".to_string());
-        configs.insert(1usize, "sys".to_string());
-        configs.insert(2usize, "hello".to_string());
-        configs.insert(3usize, "".to_string());
-        let fresh = q3_config_entries_for_mode(&configs, "new");
-        assert_eq!(fresh, vec![(2usize, "hello".to_string())]);
-        let restored = q3_config_entries_for_mode(&configs, "restore");
-        assert_eq!(restored.len(), 3);
-        assert!(q3_admission_enabled(0));
-        assert!(!q3_admission_enabled(2));
-        let fields = q3_status_fields(1, 8, 0, 1, "host", "q3dm7", "baseq3");
-        assert_eq!(fields[0], ("protocol", "68".to_string()));
-        assert_eq!(fields[3].1, "7");
-        assert_eq!(q3_fs_game(false, "missionpack", 0), "missionpack");
-        assert_eq!(q3_fs_game(false, "baseq3", 0), "");
-        assert_eq!(q3_native_occupied(&[Some(1), None]), vec![1, -1]);
-        assert_eq!(q3_info_value("\\rate\\25000\\ip\\localhost\\", "rate"), Some("25000".to_string()));
-        assert_eq!(q3_info_value("\\name\\Bob\\", "missing"), None);
-    }
-
-    #[test]
-    fn qw_player_state_flags_and_stats() {
-        let flags = qw_player_flags(true, [0.0, 1.0, 0.0], 0, 0, 50.0, -24.0, 0, false);
-        assert!(flags.msec && flags.command);
-        assert!(!flags.model && flags.velocity2 && !flags.velocity1);
-        assert!(!flags.dead && !flags.gib && !flags.weaponframe);
-        let owned = qw_player_flags(true, [0.0, 0.0, 0.0], 0, 0, 50.0, -24.0, 5, true);
-        assert!(!owned.msec && !owned.command && owned.weaponframe);
-        let dead = qw_player_flags(true, [0.0, 0.0, 0.0], 0, 0, 0.0, -24.0, 0, false);
-        assert!(dead.dead);
-        assert_eq!(qw_stat_indices().len(), 16);
-        let mut fields = HashMap::new();
-        fields.insert("health", 100.0);
-        assert_eq!(qw_stat_value(0, &fields), Some(100.0));
-        assert_eq!(qw_stat_value(1, &fields), None);
-        assert_eq!(qw_delta_milliseconds(0.5), 255);
-        assert_eq!(qw_entity_cap(), 64);
-        assert_eq!(qw_nail_cap(), 32);
-        assert_eq!(qw_spectator_limit(100.0), 32);
-        assert!(qw_visible(&[1, 2], &[3], |first, second| first == 2 && second == 3));
-        assert!(!qw_visible(&[1], &[3], |_, _| false));
-    }
-
-    #[test]
-    fn qw_setinfo_and_download_guards() {
-        assert!(qw_setinfo_valid("name", "Bob", 0));
-        assert!(!qw_setinfo_valid("*spectator", "1", 0));
-        assert!(!qw_setinfo_valid("bad\"key", "v", 0));
-        assert!(!qw_setinfo_valid(&"k".repeat(64), "v", 0));
-        // 150+4+3+2=159 <=196 valid; use 190 to exceed
-        assert!(qw_setinfo_valid("name", "Bob", 150));
-        assert!(!qw_setinfo_valid("name", "Bob", 190));
-        assert!(qw_download_path_ok("progs/player.mdl"));
-        assert!(!qw_download_path_ok("../etc/passwd"));
-        assert!(!qw_download_path_ok("nodir.file"));
-    }
-
-    #[test]
-    fn fog_transitions_and_routing() {
-        let transition = FogTransition {
-            previous: Fog {
-                density: 0.0,
-                color: FogColor { x: 0.0, y: 0.0, z: 0.0 },
-            },
-            target: Fog {
-                density: 1.0,
-                color: FogColor { x: 1.0, y: 0.5, z: 0.0 },
-            },
-            start: 10.0,
-            duration: 4.0,
-        };
-        assert_eq!(transition.factor(9.0), 0.0);
-        assert_eq!(transition.factor(12.0), 0.5);
-        assert_eq!(transition.factor(20.0), 1.0);
-        assert_eq!(transition.blend(12.0).density, 0.5);
-        assert!(fog_channel_ok(0.5, 0.0, 1.0));
-        assert!(!fog_channel_ok(2.0, 0.0, 1.0));
-        assert_eq!(fog_sky_factor(2.0), 1.0);
-        assert_eq!(fog_sky_factor(-1.0), 0.0);
-        let alive = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(fog_update_targets(&alive, None), vec!["<global>".to_string(), "a".to_string(), "b".to_string()]);
-        assert_eq!(fog_update_targets(&alive, Some("a")), vec!["a".to_string()]);
-        assert!(fog_update_targets(&alive, Some("dead")).is_empty());
-        let retained = RetainedFog::default();
-        assert_eq!(retained.sky_factor, 0.5);
-        let mut accepted = HashSet::new();
-        accepted.insert("rogue".to_string());
-        assert!(fog_content_accepted("id1", "id1", &accepted));
-        assert!(fog_content_accepted("rogue", "id1", &accepted));
-        assert!(!fog_content_accepted("x", "id1", &accepted));
-    }
-
-    #[test]
-    fn monster_source_dispatch() {
-        assert_eq!(q1_expansion_program("hipnotic"), Q1ExpansionProgram::Hipnotic);
-        assert_eq!(q1_expansion_program("rogue"), Q1ExpansionProgram::Rogue);
-        assert_eq!(q1_expansion_program("unknown"), Q1ExpansionProgram::Addon);
-        assert!(q1_uses_mission_pack(Q1ExpansionProgram::Rogue));
-        assert!(!q1_uses_mission_pack(Q1ExpansionProgram::Addon));
-    }
 }

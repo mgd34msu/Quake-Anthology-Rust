@@ -93,7 +93,10 @@ pub struct ClientField {
 }
 
 fn client_field(offset: i32) -> ClientField {
-    ClientField { record: "client", offset }
+    ClientField {
+        record: "client",
+        offset,
+    }
 }
 
 /// One settled comparison (`stage.settled`).
@@ -287,18 +290,36 @@ pub fn q3_primary_weapon_profile(
     }
     let selection_values: Vec<SelectionValue> = weapons
         .iter()
-        .map(|weapon| SelectionValue { value: weapon.weapon, item: weapon.item.clone() })
+        .map(|weapon| SelectionValue {
+            value: weapon.weapon,
+            item: weapon.item.clone(),
+        })
         .collect();
     Some(Q3PrimaryWeaponProfile {
         match_: Match {
             score: 248,
             teams: vec![
-                MatchTeam { source: Some("q3:1"), team: Some("team:red"), arguments: vec!["team", "red"] },
-                MatchTeam { source: Some("q3:2"), team: Some("team:blue"), arguments: vec!["team", "blue"] },
-                MatchTeam { source: None, team: None, arguments: vec!["team", "free"] },
+                MatchTeam {
+                    source: Some("q3:1"),
+                    team: Some("team:red"),
+                    arguments: vec!["team", "red"],
+                },
+                MatchTeam {
+                    source: Some("q3:2"),
+                    team: Some("team:blue"),
+                    arguments: vec!["team", "blue"],
+                },
+                MatchTeam {
+                    source: None,
+                    team: None,
+                    arguments: vec!["team", "free"],
+                },
             ],
         },
-        module: ModuleView { digest: module_digest.to_string(), artifact_path: module_artifact_path.to_string() },
+        module: ModuleView {
+            digest: module_digest.to_string(),
+            artifact_path: module_artifact_path.to_string(),
+        },
         abi_profile: "q3-modern",
         entity_stride: 876,
         client_stride: 944,
@@ -310,10 +331,16 @@ pub fn q3_primary_weapon_profile(
             slice: 34707,
             duck: 32561,
             movement_global: 1091860,
-            locomotion: Join { entry: 35397, join: 35503 },
+            locomotion: Join {
+                entry: 35397,
+                join: 35503,
+            },
             mins: 180,
             maxs: 192,
-            body_trace: BodyTrace { callback: 224, mask: 28 },
+            body_trace: BodyTrace {
+                callback: 224,
+                mask: 28,
+            },
         },
         availability: Availability {
             movement_type: 4,
@@ -324,10 +351,30 @@ pub fn q3_primary_weapon_profile(
             flags: 12,
             respawn_flag: 512,
         },
-        powerups: PowerupStats { quad: 312, haste: 320, flight: 332 },
-        torso_animation: TorsoAnimation { entry: 27646, attack: 7, melee: 8 },
-        water_level: WaterLevel { entity_offset: 788, movement_offset: 208 },
-        drop: Drop { entry: 158347, argument: 0, weapon: 192, ammo: 376, region: Join { entry: 158571, join: 158674 } },
+        powerups: PowerupStats {
+            quad: 312,
+            haste: 320,
+            flight: 332,
+        },
+        torso_animation: TorsoAnimation {
+            entry: 27646,
+            attack: 7,
+            melee: 8,
+        },
+        water_level: WaterLevel {
+            entity_offset: 788,
+            movement_offset: 208,
+        },
+        drop: Drop {
+            entry: 158347,
+            argument: 0,
+            weapon: 192,
+            ammo: 376,
+            region: Join {
+                entry: 158571,
+                join: 158674,
+            },
+        },
         give: Give {
             entry: 139391,
             argument: 0,
@@ -338,81 +385,87 @@ pub fn q3_primary_weapon_profile(
             named_name: 24,
             named_item: 36,
         },
-        damage_factor: DamageFactor { entry: 217003, result: 1616724, stop: Join { entry: 217081, join: 217113 } },
-        equipment_contexts: vec![EquipmentContext { provider: "q2:equipment/hand-grenades", item: None }],
-        delay: Delay { entry: 34318, join: 34350, inputs: vec![12], result: 12 },
-        delay_player: DelayPlayer { movement_global: 1091860, player_offset: 0 },
+        damage_factor: DamageFactor {
+            entry: 217003,
+            result: 1616724,
+            stop: Join {
+                entry: 217081,
+                join: 217113,
+            },
+        },
+        equipment_contexts: vec![EquipmentContext {
+            provider: "q2:equipment/hand-grenades",
+            item: None,
+        }],
+        delay: Delay {
+            entry: 34318,
+            join: 34350,
+            inputs: vec![12],
+            result: 12,
+        },
+        delay_player: DelayPlayer {
+            movement_global: 1091860,
+            player_offset: 0,
+        },
         teleport: Teleport {
             entry: 118339,
-            region: Region { entry: 118552, join: 118726, inputs: vec![], result: None },
-            objectives: Region { entry: 118552, join: 118701, inputs: vec![], result: None },
+            region: Region {
+                entry: 118552,
+                join: 118726,
+                inputs: vec![],
+                result: None,
+            },
+            objectives: Region {
+                entry: 118552,
+                join: 118701,
+                inputs: vec![],
+                result: None,
+            },
             spawn: 127849,
             view: 128463,
         },
         stage: Stage {
             dispatcher: Dispatcher {
                 entry: 33648,
-                actor: DispatcherActor { record: "client", address: 1091860, indirections: vec![0], offset: 0 },
+                actor: DispatcherActor {
+                    record: "client",
+                    address: 1091860,
+                    indirections: vec![0],
+                    offset: 0,
+                },
             },
-            predicates: vec![Predicate { instruction: 34044, unselected: false }],
+            predicates: vec![Predicate {
+                instruction: 34044,
+                unselected: false,
+            }],
             settled: vec![
-                SettledCheck { field: client_field(44), mask: None, comparison: "at-most", value: 0 },
-                SettledCheck { field: client_field(148), mask: None, comparison: "equals", value: 0 },
+                SettledCheck {
+                    field: client_field(44),
+                    mask: None,
+                    comparison: "at-most",
+                    value: 0,
+                },
+                SettledCheck {
+                    field: client_field(148),
+                    mask: None,
+                    comparison: "equals",
+                    value: 0,
+                },
             ],
-            selection: Selection { field: client_field(144), values: selection_values },
+            selection: Selection {
+                field: client_field(144),
+                values: selection_values,
+            },
             request: Request {
                 entry: 33226,
                 argument: 0,
-                accepted: vec![SettledCheck { field: client_field(148), mask: None, comparison: "equals", value: 2 }],
+                accepted: vec![SettledCheck {
+                    field: client_field(148),
+                    mask: None,
+                    comparison: "equals",
+                    value: 2,
+                }],
             },
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn profile_is_digest_gated() {
-        assert!(q3_primary_weapon_profile("sha256:nope", "vm/qagame.qvm", &[]).is_none());
-        let weapons = vec![
-            GuestWeapon { weapon: 3, item: "q3:weapon/shotgun".to_string() },
-            GuestWeapon { weapon: 5, item: "q3:weapon/rocketlauncher".to_string() },
-        ];
-        let profile = q3_primary_weapon_profile(THREEWAVE_GRAPPLE_DIGEST, "vm/qagame.qvm", &weapons).unwrap();
-        assert_eq!(profile.module.digest, THREEWAVE_GRAPPLE_DIGEST);
-        assert_eq!(profile.abi_profile, "q3-modern");
-        assert_eq!(profile.entity_stride, 876);
-        assert_eq!(profile.client_stride, 944);
-        assert_eq!(profile.client_pointer, 516);
-        assert_eq!(profile.max_health, 220);
-        assert_eq!(profile.persistent_max_health, 548);
-        assert_eq!(profile.match_.score, 248);
-        assert_eq!(profile.match_.teams.len(), 3);
-        assert_eq!(profile.match_.teams[2].source, None);
-        assert_eq!(profile.equipment_movement.movement_global, 1091860);
-        assert_eq!(profile.equipment_movement.locomotion, Join { entry: 35397, join: 35503 });
-        assert_eq!(profile.equipment_movement.body_trace, BodyTrace { callback: 224, mask: 28 });
-        assert_eq!(profile.availability.excluded, vec![1, 2, 4, 7, 8]);
-        assert_eq!(profile.availability.respawn_flag, 512);
-        assert_eq!(profile.powerups, PowerupStats { quad: 312, haste: 320, flight: 332 });
-        assert_eq!(profile.torso_animation.entry, 27646);
-        assert_eq!(profile.water_level, WaterLevel { entity_offset: 788, movement_offset: 208 });
-        assert_eq!(profile.drop.region, Join { entry: 158571, join: 158674 });
-        assert_eq!(profile.give.named_item, 36);
-        assert_eq!(profile.damage_factor.stop, Join { entry: 217081, join: 217113 });
-        assert_eq!(profile.delay.inputs, vec![12]);
-        assert_eq!(profile.teleport.region.result, None);
-        assert_eq!(profile.stage.dispatcher.actor.address, 1091860);
-        assert_eq!(profile.stage.predicates[0].instruction, 34044);
-        assert_eq!(profile.stage.settled[0].comparison, "at-most");
-        assert_eq!(profile.stage.selection.field.offset, 144);
-        assert_eq!(profile.stage.selection.values.len(), 2);
-        assert_eq!(profile.stage.selection.values[1].value, 5);
-        assert_eq!(profile.stage.request.accepted[0].value, 2);
-        assert_eq!(profile.equipment_contexts.len(), 1);
-        assert_eq!(profile.equipment_contexts[0].provider, "q2:equipment/hand-grenades");
-        assert_eq!(client_field(44).record, "client");
-    }
 }

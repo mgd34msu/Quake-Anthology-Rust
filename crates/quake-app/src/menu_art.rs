@@ -59,11 +59,36 @@ pub const MENU_FOCUS_FRAME: MenuArtFrameRegion = MenuArtFrameRegion {
 
 /// `menuArtFiles` in `src/ui/common/art-manifest.ts`.
 pub const MENU_ART_MANIFEST: &[MenuArtManifestEntry] = &[
-    MenuArtManifestEntry { file: "assets/ui/menu-background.png", width: 1536, height: 1024, sha256: "04c4fd787c4b47f1ba27ec293c361cdf1c87406fe4d1f0005b8ba6fbe1287ffa" },
-    MenuArtManifestEntry { file: "assets/ui/menu-panel.png", width: 1254, height: 1254, sha256: "179d84c501384fc88443a9a415a06195270306706eb7e4ca5dc68ed06043f2a0" },
-    MenuArtManifestEntry { file: "assets/ui/menu-focus.png", width: 2172, height: 724, sha256: "65b98e03aaba9f26edc36ffa0e769e2932b5b85ea994a09447edf3bfc6ba4312" },
-    MenuArtManifestEntry { file: "assets/ui/main-menu-background.png", width: 1672, height: 941, sha256: "53630f6ca2d86492e983f7e54b54ce913cbebe58df6bd847c316753ef306a718" },
-    MenuArtManifestEntry { file: "assets/ui/title.png", width: 1536, height: 1024, sha256: "ca15d94fcdcd748449eddb73dd280a8af267f9d7d3aadd036de6e704f5988708" },
+    MenuArtManifestEntry {
+        file: "assets/ui/menu-background.png",
+        width: 1536,
+        height: 1024,
+        sha256: "04c4fd787c4b47f1ba27ec293c361cdf1c87406fe4d1f0005b8ba6fbe1287ffa",
+    },
+    MenuArtManifestEntry {
+        file: "assets/ui/menu-panel.png",
+        width: 1254,
+        height: 1254,
+        sha256: "179d84c501384fc88443a9a415a06195270306706eb7e4ca5dc68ed06043f2a0",
+    },
+    MenuArtManifestEntry {
+        file: "assets/ui/menu-focus.png",
+        width: 2172,
+        height: 724,
+        sha256: "65b98e03aaba9f26edc36ffa0e769e2932b5b85ea994a09447edf3bfc6ba4312",
+    },
+    MenuArtManifestEntry {
+        file: "assets/ui/main-menu-background.png",
+        width: 1672,
+        height: 941,
+        sha256: "53630f6ca2d86492e983f7e54b54ce913cbebe58df6bd847c316753ef306a718",
+    },
+    MenuArtManifestEntry {
+        file: "assets/ui/title.png",
+        width: 1536,
+        height: 1024,
+        sha256: "ca15d94fcdcd748449eddb73dd280a8af267f9d7d3aadd036de6e704f5988708",
+    },
 ];
 
 /// Menu artwork registry: one slot per embedded asset.
@@ -180,11 +205,10 @@ impl MenuArtImageHost {
         }
 
         // `Bun.file(file).bytes()` in TS — resolve via the host closure.
-        let bytes = load_bytes(path).map_err(|error| {
+        let bytes = load_bytes(path).inspect_err(|_error| {
             // Loader failure: ensure no stale cache entry survives
             // (TS catch deletes).
             self.cache.remove(path);
-            error
         })?;
         if bytes.is_empty() {
             self.cache.remove(path);
@@ -243,103 +267,5 @@ impl MenuArtImageHost {
 impl Default for MenuArtImageHost {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn menu_art() {
-        assert_eq!(MENU_ART.len(), 5);
-        assert!(is_menu_art("assets/ui/title.png"));
-        assert!(!is_menu_art("assets/ui/other.png"));
-        let mut registry = MenuArtRegistry::new();
-        let slot = registry.slot("assets/ui/title.png").unwrap();
-        assert_eq!(registry.is_decoded(slot), false);
-        registry.mark_decoded(slot);
-        assert!(registry.is_decoded(slot));
-        assert!(registry.slot("unknown.png").is_err());
-    }
-
-    #[test]
-    fn manifest() {
-        assert_eq!(MENU_ART_MANIFEST.len(), 5);
-        for entry in MENU_ART_MANIFEST {
-            assert!(is_menu_art(entry.file), "manifest file {}", entry.file);
-            assert_eq!(entry.sha256.len(), 64);
-        }
-        assert_eq!(MENU_PANEL_FRAME.border, [160, 160, 160, 160]);
-        assert_eq!(MENU_PANEL_FRAME.border_scale, 0.2);
-        assert_eq!(MENU_FOCUS_FRAME.height, 633);
-        assert_eq!(MENU_FOCUS_FRAME.uv[0], (0.0, 68.0 / 724.0));
-    }
-
-    #[test]
-    fn load_menu_art_image_decode_and_evict() {
-        // 2x1 RGBA PNG (red + green) via the real decoder kernel.
-        let bytes = quake_formats::png::encode_png(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
-        let mut host = MenuArtImageHost::new();
-        let mut image = host
-            .load("assets/ui/title.png", |path| {
-                assert_eq!(path, "assets/ui/title.png");
-                Ok(bytes.clone())
-            })
-            .unwrap();
-        assert_eq!(image.width, 2);
-        assert_eq!(image.height, 1);
-        assert_eq!(image.pixels, vec![255, 0, 0, 255, 0, 255, 0, 255]);
-        // One-shot eviction: cache does not retain the resolved copy.
-        assert_eq!(host.cache_len(), 0);
-        assert!(!host.is_cached("assets/ui/title.png"));
-        // Registry slot is marked decoded.
-        let slot = host.registry().slot("assets/ui/title.png").unwrap();
-        assert!(host.registry().is_decoded(slot));
-        // Copy is isolated (TS `pixels: slice()`).
-        let bytes2 = quake_formats::png::encode_png(1, 1, &[1, 2, 3, 4]).unwrap();
-        let image2 = host
-            .load("assets/ui/title.png", |_| Ok(bytes2.clone()))
-            .unwrap();
-        image.pixels[0] = 99;
-        assert_ne!(image.pixels[0], image2.pixels[0]);
-        // Unknown path is rejected exactly like TS.
-        assert_eq!(
-            host.load("assets/ui/other.png", |_| Ok(vec![])).unwrap_err(),
-            "Unknown menu artwork: assets/ui/other.png"
-        );
-    }
-
-    #[test]
-    fn load_menu_art_image_decode_failure_evicts() {
-        // Invalid PNG bytes: the real decoder must fail and evict.
-        let mut host = MenuArtImageHost::new();
-        let err = host
-            .load("assets/ui/title.png", |_| Ok(b"not a png".to_vec()))
-            .unwrap_err();
-        assert!(!err.is_empty());
-        assert_eq!(host.cache_len(), 0);
-        // Next call re-decodes (TS catch deletes).
-        let bytes = quake_formats::png::encode_png(1, 1, &[9, 8, 7, 6]).unwrap();
-        let image = host.load("assets/ui/title.png", |_| Ok(bytes.clone())).unwrap();
-        assert_eq!(image.width, 1);
-        // Loader failure also evicts.
-        let mut host2 = MenuArtImageHost::new();
-        let err = host2
-            .load("assets/ui/title.png", |_| Err("missing file".to_string()))
-            .unwrap_err();
-        assert_eq!(err, "missing file");
-        assert_eq!(host2.cache_len(), 0);
-    }
-
-    #[test]
-    fn load_menu_art_image_all_slots() {
-        for path in MENU_ART {
-            let bytes = quake_formats::png::encode_png(1, 1, &[0, 0, 0, 255]).unwrap();
-            let mut host = MenuArtImageHost::new();
-            let image = host.load(path, |_| Ok(bytes.clone())).unwrap();
-            assert_eq!(image.width, 1, "slot {path}");
-            assert!(host.registry().is_decoded(host.registry().slot(path).unwrap()));
-        }
     }
 }

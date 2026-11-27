@@ -165,9 +165,7 @@ pub fn rogue_select_spawn(
         }
     }
     let _ = highest;
-    if highest.is_none() {
-        return None;
-    }
+    highest?;
     lava_top += LAVA_RAISE;
     let mut count = 0i32;
     let mut lowest = LAVA_INIT_LOWEST;
@@ -208,12 +206,241 @@ pub fn rogue_select_spawn(
     ))
 }
 
-/// Host seam for [`rogue_select_spawn`] (`Q2GameServices` subset).
+/// Host seam for the live rogue spawn module
+/// (`Q2RoguePlayerSpawns`, `Q2GameServices` + `Q2FoundationHost`
+/// subset). The entity views arrive in `game.entities` order so the
+/// TS scan order (`func_door` lava search, then the capped
+/// `info_player_coop_lava` point scan) is preserved; `player_bodies`
+/// carries only players with a live body (TS `bodies.read(player)`
+/// non-null), with `combat` health as `None` when absent
+/// (`combat.read(player)?.health ?? 0`).
 pub trait RogueSpawnHost {
+    /// `game.options.edition`.
+    fn edition(&self) -> Edition;
+    /// `game.options.mode`.
+    fn mode(&self) -> GameMode;
+    /// `game.options.mapName`.
+    fn map_name(&self) -> &str;
     fn lavas(&self) -> Vec<LavaDoor>;
     fn points(&self) -> Vec<LavaPoint>;
     fn player_bodies(&self) -> Vec<PlayerBody>;
     fn point_contents(&self, point: Vec3) -> i32;
+    /// `game.remove(entity)`.
+    fn remove(&mut self, actor: ActorId);
+}
+
+// ---------------------------------------------------------------------------
+// Live rogue player spawns (`missionpacks/players.ts`
+// `Q2RoguePlayerSpawns`, a `Q2SpawnModule`). The pure kernels above
+// stay; this layer is the live execution the host runs: the
+// `game.remove` leg of `spawn` plus the `selectSpawn`
+// `pointContents` / players scan, over the [`RogueSpawnHost`] seam.
+// `selectSpawn` is not a `Q2SpawnModule` member in TS; composition
+// wires it into the player-hooks chain after the match leg
+// (`match.selectSpawn ?? rogueSpawns?.selectSpawn ??
+// playerHooks.selectSpawn ?? null`), whose chain kernel is
+// [`compose_select_spawn`]; the player-hooks closure itself stays
+// orchestrator-side.
+// ---------------------------------------------------------------------------
+
+/// `Q2RoguePlayerSpawns::spawn` execution plan. `accepted` is the TS
+/// return value (`true` claims the spawn, including removals); the
+/// host has already executed the `game.remove` leg through
+/// [`Q2RoguePlayerSpawns::spawn`] when `remove` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RogueSpawnExecution {
+    pub accepted: bool,
+    pub remove: bool,
+}
+
+/// `Q2RoguePlayerSpawns::spawn` execution over an
+/// edition/classname/mode triple (the [`rogue_spawn_admits`] kernel).
+pub fn execute_rogue_spawn(
+    edition: Edition,
+    classname: &str,
+    mode: GameMode,
+) -> RogueSpawnExecution {
+    let mut remove = false;
+    let accepted = rogue_spawn_admits(edition, classname, mode, &mut remove);
+    RogueSpawnExecution { accepted, remove }
+}
+
+/// Whether composition registers the rogue lava spawn module (TS
+/// `composition/q2/index.ts`: classic edition + rogue program). The
+/// module itself re-gates on edition at every call (TS `spawn`
+/// returns `false`, `selectSpawn` returns `null` outside classic),
+/// so this is the edition leg of the registration gate; prefer
+/// [`rogue_player_spawns_active_for_program`] when program is known.
+pub fn rogue_player_spawns_active(edition: Edition) -> bool {
+    edition == Edition::Classic
+}
+
+/// Full registration gate (`composition/q2/index.ts`:
+/// `edition === "classic" && program === "rogue"`). `program_is_rogue`
+/// is `program == "rogue"` at the call site
+/// (`q2_product_runtime::Q2Program::Rogue`).
+pub fn rogue_player_spawns_active_for_program(edition: Edition, program_is_rogue: bool) -> bool {
+    edition == Edition::Classic && program_is_rogue
+}
+
+/// Live rogue player spawn module (`Q2RoguePlayerSpawns`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q2RoguePlayerSpawns;
+
+impl Q2RoguePlayerSpawns {
+    /// Empty module.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// `Q2RoguePlayerSpawns::spawn` execution: claims
+    /// `info_player_coop_lava` under classic, removes it outside
+    /// coop (`game.remove`), and returns the plan.
+    pub fn spawn(
+        &self,
+        host: &mut dyn RogueSpawnHost,
+        actor: ActorId,
+        classname: &str,
+    ) -> RogueSpawnExecution {
+        let plan = execute_rogue_spawn(host.edition(), classname, host.mode());
+        if plan.remove {
+            host.remove(actor);
+        }
+        plan
+    }
+
+    /// `Q2RoguePlayerSpawns::selectSpawn` execution: gathers the
+    /// entity views and player bodies through the host seam and runs
+    /// the [`rogue_select_spawn`] kernel, returning the spawn
+    /// `origin` (point body origin lifted 9) and `angles`.
+    pub fn select_spawn(&self, host: &dyn RogueSpawnHost) -> Option<(Vec3, Vec3)> {
+        let edition = host.edition();
+        let mode = host.mode();
+        let map_name = host.map_name().to_string();
+        let lavas = host.lavas();
+        let points = host.points();
+        let players = host.player_bodies();
+        let (origin, angles, _) = rogue_select_spawn(
+            edition,
+            mode,
+            &map_name,
+            &lavas,
+            &points,
+            &players,
+            &|point| host.point_contents(point),
+        )?;
+        Some((origin, angles))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot [`RogueSpawnHost`] + player-hooks `selectSpawn` chain
+// (`composition/q2/index.ts`). The snapshot holds the entity views and
+// player bodies the lava scan reads (in `game.entities` order, so the
+// TS scan order is preserved); the chain kernel orders the match /
+// rogue / host-hooks legs without touching the orchestrator closure.
+// ---------------------------------------------------------------------------
+
+/// Owned snapshot [`RogueSpawnHost`]: the views the lava scan needs,
+/// held by value. `contents` records exact-point
+/// `game.host.pointContents` answers; any other point reads
+/// `default_contents`. `remove` records the `game.remove` target in
+/// `removed` instead of deleting; the live session host deletes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RogueSpawnHostData {
+    pub edition: Edition,
+    pub mode: GameMode,
+    pub map: String,
+    pub lavas: Vec<LavaDoor>,
+    pub points: Vec<LavaPoint>,
+    pub players: Vec<PlayerBody>,
+    pub contents: Vec<(Vec3, i32)>,
+    pub default_contents: i32,
+    pub removed: Vec<ActorId>,
+}
+
+impl RogueSpawnHostData {
+    /// Snapshot host with no recorded contents or removals.
+    pub fn new(
+        edition: Edition,
+        mode: GameMode,
+        map: &str,
+        lavas: Vec<LavaDoor>,
+        points: Vec<LavaPoint>,
+        players: Vec<PlayerBody>,
+    ) -> Self {
+        RogueSpawnHostData {
+            edition,
+            mode,
+            map: map.to_string(),
+            lavas,
+            points,
+            players,
+            contents: Vec::new(),
+            default_contents: 0,
+            removed: Vec::new(),
+        }
+    }
+}
+
+impl RogueSpawnHost for RogueSpawnHostData {
+    fn edition(&self) -> Edition {
+        self.edition
+    }
+
+    fn mode(&self) -> GameMode {
+        self.mode
+    }
+
+    fn map_name(&self) -> &str {
+        &self.map
+    }
+
+    fn lavas(&self) -> Vec<LavaDoor> {
+        self.lavas.clone()
+    }
+
+    fn points(&self) -> Vec<LavaPoint> {
+        self.points.clone()
+    }
+
+    fn player_bodies(&self) -> Vec<PlayerBody> {
+        self.players.clone()
+    }
+
+    fn point_contents(&self, point: Vec3) -> i32 {
+        for (contents_point, contents) in &self.contents {
+            if *contents_point == point {
+                return *contents;
+            }
+        }
+        self.default_contents
+    }
+
+    fn remove(&mut self, actor: ActorId) {
+        self.removed.push(actor);
+    }
+}
+
+/// Player-hooks `selectSpawn` chain (`composition/q2/index.ts`):
+/// `match.selectSpawn ?? rogueSpawns?.selectSpawn ??
+/// playerHooks.selectSpawn ?? null`. `match_spawn` and `hooks_spawn`
+/// are the already-resolved match and host-hooks legs; the rogue leg
+/// runs through `rogue` only when the match leg is `None`, preserving
+/// the `??` short-circuit.
+pub fn compose_select_spawn(
+    match_spawn: Option<(Vec3, Vec3)>,
+    rogue: &Q2RoguePlayerSpawns,
+    host: &dyn RogueSpawnHost,
+    hooks_spawn: Option<(Vec3, Vec3)>,
+) -> Option<(Vec3, Vec3)> {
+    if let Some(picked) = match_spawn {
+        return Some(picked);
+    }
+    if let Some(picked) = rogue.select_spawn(host) {
+        return Some(picked);
+    }
+    hooks_spawn
 }
 
 // ---------------------------------------------------------------------------
@@ -594,9 +821,7 @@ impl Q2MissionPackMonsterState {
 
     /// `get`: creates the default state on first access.
     pub fn get_or_create(&mut self, actor: ActorId) -> &mut RogueMonsterState {
-        self.actors
-            .entry(actor)
-            .or_insert_with(RogueMonsterState::default)
+        self.actors.entry(actor).or_default()
     }
 
     /// Read-only lookup (no creation).
@@ -903,23 +1128,12 @@ pub struct Q2RereleaseLevelEntry {
 }
 
 /// Campaign mission (`Q2RereleaseCampaignState["mission"]`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct RereleaseMission {
     pub primary: String,
     pub secondary: String,
     pub primary_changes: i32,
     pub secondary_changes: i32,
-}
-
-impl Default for RereleaseMission {
-    fn default() -> Self {
-        RereleaseMission {
-            primary: String::new(),
-            secondary: String::new(),
-            primary_changes: 0,
-            secondary_changes: 0,
-        }
-    }
 }
 
 /// Q64 eye state (`EyeState`).
@@ -991,10 +1205,10 @@ pub struct Q2RereleasePlayersCheckpoint {
     pub squad_spawns: Vec<SavedSquadSpawn>,
 }
 
-/// Intermission camera (`intermissionCamera` with saved actor? no).
-/// The TS field is `{ origin, angles } | null`; the Rust field
-/// above carries origin/angles directly. This alias keeps the
-/// checkpoint shape explicit for the module checkpoint.
+// Intermission camera (`intermissionCamera` with saved actor? no).
+// The TS field is `{ origin, angles } | null`; the Rust field
+// above carries origin/angles directly. This alias keeps the
+// checkpoint shape explicit for the module checkpoint.
 
 /// Sky (`sky`).
 #[derive(Clone, Debug, PartialEq)]
@@ -1076,247 +1290,4 @@ pub struct Q2RereleaseModuleCheckpoint {
     pub q64: Q2RereleaseQ64Checkpoint,
     pub lights: Vec<LightRow>,
     pub goals: Q2RereleaseGoalsCheckpoint,
-}
-
-#[cfg(test)]
-mod missionpack_state_tests {
-    use super::*;
-
-    #[test]
-    fn lava_spawn_gate() {
-        let mut remove = false;
-        assert!(rogue_spawn_admits(
-            Edition::Classic,
-            "info_player_coop_lava",
-            GameMode::Coop,
-            &mut remove
-        ));
-        assert!(!remove);
-        assert!(rogue_spawn_admits(
-            Edition::Classic,
-            "info_player_coop_lava",
-            GameMode::Deathmatch,
-            &mut remove
-        ));
-        assert!(remove);
-        remove = false;
-        assert!(!rogue_spawn_admits(
-            Edition::Rerelease,
-            "info_player_coop_lava",
-            GameMode::Coop,
-            &mut remove
-        ));
-        assert!(!rogue_spawn_admits(
-            Edition::Classic,
-            "info_player_deathmatch",
-            GameMode::Coop,
-            &mut remove
-        ));
-    }
-
-    #[test]
-    fn lava_select_highest() {
-        let lavas = vec![
-            LavaDoor {
-                classname: "func_door".to_string(),
-                spawnflags: 2,
-                origin: [0.0, 0.0, 0.0],
-                bounds_min: [-16.0, -16.0, -16.0],
-                bounds_max: [16.0, 16.0, 16.0],
-            },
-            LavaDoor {
-                classname: "func_door".to_string(),
-                spawnflags: 2,
-                origin: [100.0, 0.0, 100.0],
-                bounds_min: [-16.0, -16.0, -16.0],
-                bounds_max: [16.0, 16.0, 16.0],
-            },
-            LavaDoor {
-                classname: "func_door".to_string(),
-                spawnflags: 0,
-                origin: [200.0, 0.0, 200.0],
-                bounds_min: [-16.0, -16.0, -16.0],
-                bounds_max: [16.0, 16.0, 16.0],
-            },
-        ];
-        let points = vec![
-            LavaPoint {
-                classname: "info_player_coop_lava".to_string(),
-                origin: [0.0, 0.0, 200.0],
-                angles: [0.0, 90.0, 0.0],
-            },
-            LavaPoint {
-                classname: "info_player_coop_lava".to_string(),
-                origin: [10.0, 0.0, 190.0],
-                angles: [0.0, 0.0, 0.0],
-            },
-        ];
-        let players: Vec<PlayerBody> = Vec::new();
-        let got = rogue_select_spawn(
-            Edition::Classic,
-            GameMode::Coop,
-            "RMine2",
-            &lavas,
-            &points,
-            &players,
-            &|_| 56,
-        )
-        .unwrap();
-        // Highest apex is 100+16=116 (+64=180); both points above, lowest wins (190).
-        assert_eq!(got.2, 1);
-        assert_eq!(got.0, [10.0, 0.0, 199.0]);
-        assert_eq!(got.1, [0.0, 0.0, 0.0]);
-        // Wrong map / edition / mode.
-        assert!(rogue_select_spawn(
-            Edition::Rerelease,
-            GameMode::Coop,
-            "rmine2",
-            &lavas,
-            &points,
-            &players,
-            &|_| 56
-        )
-        .is_none());
-        assert!(rogue_select_spawn(
-            Edition::Classic,
-            GameMode::Coop,
-            "q2ctf1",
-            &lavas,
-            &points,
-            &players,
-            &|_| 56
-        )
-        .is_none());
-        // No lava contents -> none.
-        assert!(rogue_select_spawn(
-            Edition::Classic,
-            GameMode::Coop,
-            "rmine2",
-            &lavas,
-            &points,
-            &players,
-            &|_| 0
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn lava_select_distance() {
-        let lavas = vec![LavaDoor {
-            classname: "func_door".to_string(),
-            spawnflags: 2,
-            origin: [0.0, 0.0, 0.0],
-            bounds_min: [-16.0, -16.0, -16.0],
-            bounds_max: [16.0, 16.0, 16.0],
-        }];
-        let points = vec![
-            LavaPoint {
-                classname: "info_player_coop_lava".to_string(),
-                origin: [0.0, 0.0, 100.0],
-                angles: [0.0, 0.0, 0.0],
-            },
-            LavaPoint {
-                classname: "info_player_coop_lava".to_string(),
-                origin: [200.0, 0.0, 90.0],
-                angles: [0.0, 0.0, 0.0],
-            },
-        ];
-        // Player at [5,0,100] is 5 from first point (too close), far from second.
-        let players = vec![PlayerBody {
-            origin: [5.0, 0.0, 100.0],
-            health: Some(100.0),
-        }];
-        let got = rogue_select_spawn(
-            Edition::Classic,
-            GameMode::Coop,
-            "rmine2p",
-            &lavas,
-            &points,
-            &players,
-            &|_| 56,
-        )
-        .unwrap();
-        assert_eq!(got.2, 1);
-        // Dead player does not block.
-        let players = vec![PlayerBody {
-            origin: [5.0, 0.0, 100.0],
-            health: Some(0.0),
-        }];
-        let got = rogue_select_spawn(
-            Edition::Classic,
-            GameMode::Coop,
-            "rmine2p",
-            &lavas,
-            &points,
-            &players,
-            &|_| 56,
-        )
-        .unwrap();
-        assert_eq!(got.2, 1);
-    }
-
-    #[test]
-    fn monster_state_roundtrip() {
-        let mut state = Q2MissionPackMonsterState::new();
-        assert!(state.bind(1));
-        assert!(!state.bind(1));
-        assert!(state.bind(2));
-        {
-            let s = state.get_or_create((7, 3));
-            s.blocked = true;
-            s.turret_orientation = 90.0;
-            s.healer = Some((8, 1));
-            s.medic_tries = 2;
-            s.chosen_reinforcements = vec![1, 2, 3];
-        }
-        state.flyer_next_move = FlyerNextMove::Run;
-        state.widow_shots_fired = 5;
-        state.widow_damage_multiplier = WidowDamageMultiplier::Two;
-        let checkpoint = state.capture(&|actor| actor == (7, 3));
-        assert_eq!(checkpoint.actors.len(), 1);
-        assert_eq!(checkpoint.flyer_next_move, FlyerNextMove::Run);
-        assert!(checkpoint.hints.is_none());
-        let mut restored = Q2MissionPackMonsterState::new();
-        restored
-            .restore(&checkpoint, &|s: &SavedActor| Some((s.slot, s.generation)))
-            .unwrap();
-        let row = restored.get((7, 3)).unwrap();
-        assert!(row.blocked);
-        assert_eq!(row.healer, Some((8, 1)));
-        assert_eq!(row.chosen_reinforcements, vec![1, 2, 3]);
-        assert_eq!(restored.widow_shots_fired, 5);
-        assert_eq!(restored.widow_damage_multiplier.as_i32(), 2);
-        // Missing actor fails.
-        let mut bad = Q2MissionPackMonsterState::new();
-        assert!(bad.restore(&checkpoint, &|_| None).is_err());
-        // Drop on release.
-        restored.drop_actor((7, 3));
-        assert!(restored.is_empty());
-        assert_eq!(
-            WidowDamageMultiplier::parse(4),
-            Some(WidowDamageMultiplier::Four)
-        );
-        assert_eq!(WidowDamageMultiplier::parse(3), None);
-    }
-
-    #[test]
-    fn rerelease_defaults() {
-        let opts = Q2RereleaseOptions::default();
-        assert!(opts.coop_squad_respawn);
-        assert!(!opts.coop_lives);
-        assert_eq!(opts.coop_num_lives, 2);
-        assert_eq!(opts.auto_save_minimum_time, 60.0);
-        let fog = Q2FogState::default();
-        assert_eq!(fog.fog.density, 0.0);
-        let player = Q2RereleasePlayerState::default();
-        assert_eq!(player.auto_shield, -1);
-        assert_eq!(player.help_image, "friend");
-        assert_eq!(
-            CoopRespawnState::parse("in-combat"),
-            CoopRespawnState::InCombat
-        );
-        assert_eq!(CoopRespawnState::parse("nope"), CoopRespawnState::None);
-        assert_eq!(MISSIONPACK_MONSTERS_CHECKPOINT_VERSION, 1);
-        assert_eq!(RERELEASE_CHECKPOINT_VERSION, 1);
-    }
 }

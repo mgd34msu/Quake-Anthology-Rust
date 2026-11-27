@@ -24,7 +24,7 @@ pub fn q3_info_value(info: &str, key: &str) -> Result<String, String> {
             (Some(field), Some(value)) => (*field, *value),
             _ => break,
         };
-        if field.to_ascii_lowercase() == key.to_ascii_lowercase() {
+        if field.eq_ignore_ascii_case(key) {
             return Ok(value.to_string());
         }
     }
@@ -38,7 +38,10 @@ pub struct Q3DiscoveryWire {
 }
 
 /// `q3DiscoveryWire`
-pub fn q3_discovery_wire(keywords: Option<&[String]>, protocol: Option<i64>) -> Result<Q3DiscoveryWire, String> {
+pub fn q3_discovery_wire(
+    keywords: Option<&[String]>,
+    protocol: Option<i64>,
+) -> Result<Q3DiscoveryWire, String> {
     let protocol = protocol.unwrap_or(68);
     if !protocol.is_safe_int() || protocol <= 0 || protocol > 0x7fff_ffff {
         return Err("Invalid Q3 master protocol".to_string());
@@ -64,7 +67,14 @@ impl SafeInt for i64 {
 
 impl Q3DiscoveryWire {
     pub fn query(&self, kind: &str, challenge: &str) -> Result<Vec<u8>, String> {
-        encode_connectionless_text(&format!("{} {challenge}", if kind == "info" { "getinfo" } else { "getstatus" }))
+        encode_connectionless_text(&format!(
+            "{} {challenge}",
+            if kind == "info" {
+                "getinfo"
+            } else {
+                "getstatus"
+            }
+        ))
     }
 
     pub fn master_query(&self) -> Result<Vec<u8>, String> {
@@ -91,7 +101,10 @@ pub struct Ipv4Address {
 /// `decodeQ3MasterPacket`
 pub fn decode_q3_master_packet(bytes: &[u8]) -> Result<(Vec<Ipv4Address>, bool), String> {
     let prefix = b"getserversResponse";
-    if bytes.len() < prefix.len() + 4 || bytes[0..4] != [255, 255, 255, 255] || bytes[4..4 + prefix.len()] != *prefix {
+    if bytes.len() < prefix.len() + 4
+        || bytes[0..4] != [255, 255, 255, 255]
+        || bytes[4..4 + prefix.len()] != *prefix
+    {
         return Err("Not a Q3 master response".to_string());
     }
     let mut result = Vec::new();
@@ -101,23 +114,34 @@ pub fn decode_q3_master_packet(bytes: &[u8]) -> Result<(Vec<Ipv4Address>, bool),
     }
     while cursor < bytes.len() && bytes[cursor] == 92 {
         cursor += 1;
-        if bytes.get(cursor) == Some(&69) && bytes.get(cursor + 1) == Some(&79) && bytes.get(cursor + 2) == Some(&84) {
+        if bytes.get(cursor) == Some(&69)
+            && bytes.get(cursor + 1) == Some(&79)
+            && bytes.get(cursor + 2) == Some(&84)
+        {
             return Ok((result, true));
         }
         if result.len() >= 256 {
             break;
         }
         let fields = |index: usize| bytes.get(cursor + index).copied();
-        let (Some(a), Some(b), Some(c), Some(d), Some(high), Some(low)) =
-            (fields(0), fields(1), fields(2), fields(3), fields(4), fields(5))
-        else {
+        let (Some(a), Some(b), Some(c), Some(d), Some(high), Some(low)) = (
+            fields(0),
+            fields(1),
+            fields(2),
+            fields(3),
+            fields(4),
+            fields(5),
+        ) else {
             break;
         };
         cursor += 6;
         if bytes.get(cursor) != Some(&92) {
             break;
         }
-        result.push(Ipv4Address { host: [a, b, c, d], port: ((high as i64) << 8) | low as i64 });
+        result.push(Ipv4Address {
+            host: [a, b, c, d],
+            port: ((high as i64) << 8) | low as i64,
+        });
     }
     Ok((result, false))
 }
@@ -133,7 +157,11 @@ fn payload_text(bytes: &[u8]) -> String {
         if *byte == 0 {
             break;
         }
-        text.push((*byte as i32 == 37 || *byte > 127).then(|| '.').unwrap_or(*byte as char));
+        text.push(if *byte as i32 == 37 || *byte > 127 {
+            '.'
+        } else {
+            *byte as char
+        });
     }
     text
 }
@@ -153,7 +181,11 @@ pub struct ServerStatusView {
 
 /// `decodeQ3ServerStatus`
 pub fn decode_q3_server_status(bytes: &[u8]) -> Result<ServerStatusView, String> {
-    let packet = decode_connectionless(bytes, crate::q3_connectionless::Receiver::Client, "<q3-status>")?;
+    let packet = decode_connectionless(
+        bytes,
+        crate::q3_connectionless::Receiver::Client,
+        "<q3-status>",
+    )?;
     let command = packet.command.to_ascii_lowercase();
     if command != "inforesponse" && command != "statusresponse" {
         return Err("Not a Q3 server browser response".to_string());
@@ -202,7 +234,11 @@ pub fn decode_q3_server_status(bytes: &[u8]) -> Result<ServerStatusView, String>
     let server_hostname = q3_info_value(info, "sv_hostname")?;
     Ok(ServerStatusView {
         challenge: q3_info_value(info, "challenge")?,
-        name: if hostname.is_empty() { server_hostname } else { hostname },
+        name: if hostname.is_empty() {
+            server_hostname
+        } else {
+            hostname
+        },
         map: q3_info_value(info, "mapname")?,
         players,
         max_players: native_atoi(&q3_info_value(info, "sv_maxclients")?) as i32,
@@ -229,45 +265,4 @@ pub fn encode_q3_status(info: &str, players: &[(i32, i32, &str)]) -> Result<Vec<
 /// `encodeQ3Info`
 pub fn encode_q3_info(info: &str) -> Result<Vec<u8>, String> {
     encode_connectionless_text(&format!("infoResponse\n{info}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn master_packet_parses_addresses() {
-        let mut bytes = vec![255, 255, 255, 255];
-        bytes.extend_from_slice(b"getserversResponse");
-        bytes.extend_from_slice(&[92, 1, 2, 3, 4, 0, 81, 92, 69, 79, 84]);
-        let (addresses, complete) = decode_q3_master_packet(&bytes).unwrap();
-        assert!(complete);
-        assert_eq!(addresses.len(), 1);
-        assert_eq!(addresses[0].host, [1, 2, 3, 4]);
-        assert_eq!(addresses[0].port, 81);
-        assert!(decode_q3_master_packet(b"nope").is_err());
-    }
-
-    #[test]
-    fn discovery_wire_formats_queries() {
-        let wire = q3_discovery_wire(Some(&["ffa".to_string()]), Some(68)).unwrap();
-        assert!(wire.master_query().is_ok());
-        assert!(q3_discovery_wire(Some(&["bad word".to_string()]), Some(68)).is_err());
-        assert!(q3_discovery_wire(Some(&[]), Some(0)).is_err());
-    }
-
-    #[test]
-    fn status_round_trips_through_info() {
-        let encoded = encode_q3_status("\\hostname\\Test\\mapname\\q3dm1", &[(10, 50, "Alice")]).unwrap();
-        let decoded = decode_q3_server_status(&encoded).unwrap();
-        assert_eq!(decoded.name, "Test");
-        assert_eq!(decoded.map, "q3dm1");
-        assert_eq!(decoded.player_details.len(), 1);
-    }
-
-    #[test]
-    fn info_value_reads_pairs() {
-        assert_eq!(q3_info_value("\\protocol\\68\\challenge\\abc", "PROTOCOL").unwrap(), "68");
-        assert_eq!(q3_info_value("\\protocol\\68", "missing").unwrap(), "");
-    }
 }

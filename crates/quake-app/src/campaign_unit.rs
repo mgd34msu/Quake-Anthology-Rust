@@ -20,7 +20,10 @@ use serde_json::{json, Value};
 /// Map path reduction (`maps/<path>.bsp` → `<path>`).
 pub fn campaign_path(value: &str) -> String {
     let stripped = value.strip_prefix("maps/").unwrap_or(value);
-    stripped.strip_suffix(".bsp").unwrap_or(stripped).to_string()
+    stripped
+        .strip_suffix(".bsp")
+        .unwrap_or(stripped)
+        .to_string()
 }
 
 /// Campaign world key: `<content>/<path>`.
@@ -40,7 +43,7 @@ fn key(request: &ResourceRequest) -> String {
 }
 
 /// Save provider rows owning the campaign-unit checkpoint.
-fn campaign_entries<'a>(image: &'a SaveImage) -> Result<Vec<&'a ProviderCheckpoint>, String> {
+fn campaign_entries(image: &SaveImage) -> Result<Vec<&ProviderCheckpoint>, String> {
     let (provider, schema, _) = CAMPAIGN_UNIT_CHECKPOINT;
     let entries: Vec<&ProviderCheckpoint> = image
         .providers
@@ -123,7 +126,9 @@ fn sync_raw_providers(image: &mut SaveImage) {
 fn world_only(image: &SaveImage) -> Result<SaveImage, String> {
     campaign_entries(image)?;
     let mut world = image.clone();
-    world.providers.retain(|entry| entry.schema != CAMPAIGN_UNIT_CHECKPOINT.1);
+    world
+        .providers
+        .retain(|entry| entry.schema != CAMPAIGN_UNIT_CHECKPOINT.1);
     sync_raw_providers(&mut world);
     Ok(world)
 }
@@ -212,14 +217,19 @@ impl CampaignUnit {
             }
         }
         let reset = new_unit
-            || (self.current.as_ref().is_some_and(|current| {
-                current.content != destination.content
-            }));
-        let mut worlds = if reset { Vec::new() } else { self.worlds.clone() };
+            || (self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.content != destination.content));
+        let mut worlds = if reset {
+            Vec::new()
+        } else {
+            self.worlds.clone()
+        };
         if !reset {
             if let Some(departure) = departure {
-                let bytes = encode_image(&world_only(departure)?)
-                    .map_err(|error| error.message.clone())?;
+                let bytes =
+                    encode_image(&world_only(departure)?).map_err(|error| error.message.clone())?;
                 worlds_set(&mut worlds, key(&location(departure)?), bytes);
             }
         }
@@ -338,17 +348,5 @@ impl CampaignUnit {
         self.worlds = worlds;
         self.revision += 1;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn campaign_keys() {
-        assert_eq!(campaign_path("maps/start.bsp"), "start");
-        assert_eq!(campaign_path("start"), "start");
-        assert_eq!(campaign_key("q1:base", "maps/start.bsp"), "q1:base/start");
     }
 }

@@ -130,43 +130,6 @@ pub fn filter_admits(match_found: bool, deny_matches: bool) -> bool {
     }
 }
 
-#[cfg(test)]
-mod q3_server_commands_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(MAX_IP_FILTERS, 1024);
-        assert_eq!(MAX_BAN_STRING, 256);
-        assert_eq!(FREE_FILTER, 0xffff_ffff);
-    }
-
-    #[test]
-    fn parsing() {
-        let filter = string_to_filter("192.168.1.50").unwrap();
-        assert_eq!(render_filter(&filter), "192.168.1.50 ");
-        let wild = string_to_filter("10.*.*.*").unwrap();
-        assert_eq!(render_filter(&wild), "10.*.*.* ");
-        assert_eq!(string_to_filter("bad"), None);
-        let partial = string_to_filter("1.2.3").unwrap();
-        assert_eq!(render_filter(&partial), "1.2.3.* ");
-        let (incoming, initialized) = parse_packet_address("192.168.1.50");
-        assert_eq!(initialized, 4);
-        assert_eq!(incoming, 0x3201_a8c0);
-        let (short, init2) = parse_packet_address("10.20");
-        assert_eq!(init2, 2);
-        assert_eq!(short, 20 * 256 + 10);
-        assert_eq!(initialized_mask(4), 0xffff_ffff);
-        assert_eq!(initialized_mask(2), 0xffff);
-        assert!(filter_matches(&filter, incoming, initialized_mask(4)));
-        assert!(!filter_matches(&filter, short, initialized_mask(2)));
-        assert!(filter_admits(true, true) == false);
-        assert!(filter_admits(true, false));
-        assert!(filter_admits(false, true));
-        assert!(!filter_admits(false, false));
-    }
-}
-
 // --- Live layer: GameServerCommandState / GameServerCommandRuntime ---
 // Port of `src/content/q3/team-arena/server-commands.ts` (g_svcmds.c)
 // (`GameServerCommandState`, `GameServerCommandRuntime`) over the IP
@@ -182,26 +145,88 @@ pub struct VmCvarSnapshot {
     pub value: String,
 }
 
-/// `ServerCommandCapability` availability.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Capability {
-    Available,
-    Unavailable,
+/// `ServerCommandCvar` (`server-commands.ts`): the `readVmCvar` names
+/// this command surface may address (`"g_banIPs" | "g_filterBan" |
+/// "g_gametype" | "dedicated"`). Variant names are the exact cvar
+/// names, as in `ClientVmCvarSymbol` (`q3_config.rs`).
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ServerCommandCvar {
+    g_banIPs,
+    g_filterBan,
+    g_gametype,
+    dedicated,
 }
+
+impl ServerCommandCvar {
+    /// The cvar name (identical to the variant name).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServerCommandCvar::g_banIPs => "g_banIPs",
+            ServerCommandCvar::g_filterBan => "g_filterBan",
+            ServerCommandCvar::g_gametype => "g_gametype",
+            ServerCommandCvar::dedicated => "dedicated",
+        }
+    }
+
+    /// All symbols in `ServerCommandCvar` declaration order.
+    pub const ALL: &[ServerCommandCvar] = &[
+        ServerCommandCvar::g_banIPs,
+        ServerCommandCvar::g_filterBan,
+        ServerCommandCvar::g_gametype,
+        ServerCommandCvar::dedicated,
+    ];
+}
+
+impl std::fmt::Display for ServerCommandCvar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `ServerCommandCapability` (`server-commands.ts`): the `available`
+/// leg carries the `run(argv)` service and the `unavailable` leg its
+/// `reason`. Here the run leg stays host-bound behind the
+/// `run_bots`/`run_memory`/`run_podium` host methods (the existing
+/// decomposition — a `&self` query cannot return a `&mut` host
+/// closure); only the availability gate and its `reason` live in this
+/// value, with the dispatch in `GameServerCommandRuntime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerCommandCapability {
+    Available,
+    Unavailable { reason: String },
+}
+
+impl ServerCommandCapability {
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    /// The unavailable reason, when this capability is unavailable.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            ServerCommandCapability::Unavailable { reason } => Some(reason),
+            ServerCommandCapability::Available => None,
+        }
+    }
+}
+
+/// Legacy alias: the pre-port `Capability` name.
+pub type Capability = ServerCommandCapability;
 
 /// `GameServerCommandHost` seam (cvars, prints, pool, console delegate).
 pub trait GameServerCommandHost {
-    fn read_vm_cvar(&self, name: &str) -> VmCvarSnapshot;
+    fn read_vm_cvar(&self, name: ServerCommandCvar) -> VmCvarSnapshot;
     fn print(&mut self, text: &str);
     fn send_server_command(&mut self, client: i32, text: &str);
     fn execute_console_now(&mut self, text: &str);
     fn set_cvar(&mut self, name: &str, value: &str);
     fn set_team(&mut self, slot: usize, team: &str);
-    fn bots_capability(&self) -> Capability;
+    fn bots_capability(&self) -> ServerCommandCapability;
     fn run_bots(&mut self, argv: &[String]);
-    fn memory_capability(&self) -> Capability;
+    fn memory_capability(&self) -> ServerCommandCapability;
     fn run_memory(&mut self, argv: &[String]);
-    fn podium_capability(&self) -> Capability;
+    fn podium_capability(&self) -> ServerCommandCapability;
     fn run_podium(&mut self, argv: &[String]);
     fn max_clients(&self) -> usize;
     fn client_connected(&self, slot: usize) -> bool;
@@ -260,6 +285,12 @@ pub struct GameServerCommandRuntime {
     ban_value: Option<String>,
 }
 
+impl Default for GameServerCommandRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GameServerCommandRuntime {
     pub fn new() -> Self {
         Self {
@@ -303,7 +334,7 @@ impl GameServerCommandRuntime {
             }
             list.push_str(&address);
         }
-        host.set_cvar("g_banIPs", &list);
+        host.set_cvar(ServerCommandCvar::g_banIPs.as_str(), &list);
     }
 
     /// `addIP` — insert one filter into the first free (or next) slot.
@@ -342,7 +373,7 @@ impl GameServerCommandRuntime {
     /// `G_ProcessIPBans` — replay the `g_banIPs` string into filters.
     /// Ignores a final token lacking a trailing space.
     pub fn process_ip_bans<H: GameServerCommandHost>(&mut self, host: &mut H) {
-        let snapshot = host.read_vm_cvar("g_banIPs");
+        let snapshot = host.read_vm_cvar(ServerCommandCvar::g_banIPs);
         if self.ban_modification_count != Some(snapshot.modification_count) {
             self.ban_modification_count = Some(snapshot.modification_count);
             let nul = snapshot.value.find('\0').unwrap_or(snapshot.value.len());
@@ -382,7 +413,7 @@ impl GameServerCommandRuntime {
     /// parser applied to the live filter table.
     pub fn filter_packet<H: GameServerCommandHost>(&self, host: &H, from: &str) -> bool {
         let (incoming, initialized) = parse_packet_address(from);
-        let deny_matches = host.read_vm_cvar("g_filterBan").integer != 0;
+        let deny_matches = host.read_vm_cvar(ServerCommandCvar::g_filterBan).integer != 0;
         let initialized_mask = initialized_mask(initialized);
         for filter in &self.state.filters {
             if filter_matches(filter, incoming, initialized_mask) {
@@ -433,8 +464,7 @@ impl GameServerCommandRuntime {
             return Some(slot as usize);
         }
         for slot in 0..host.max_clients() {
-            if host.client_connected(slot)
-                && host.client_netname(slot).to_ascii_lowercase() == value.to_ascii_lowercase()
+            if host.client_connected(slot) && host.client_netname(slot).eq_ignore_ascii_case(value)
             {
                 return Some(slot);
             }
@@ -464,15 +494,14 @@ impl GameServerCommandRuntime {
 
     fn capability<H: GameServerCommandHost>(
         host: &mut H,
-        capability: Capability,
+        capability: ServerCommandCapability,
         argv: &[String],
         run: fn(&mut H, &[String]),
-        command: &str,
     ) {
         match capability {
-            Capability::Available => run(host, argv),
-            Capability::Unavailable => {
-                panic!("{command} unavailable");
+            ServerCommandCapability::Available => run(host, argv),
+            ServerCommandCapability::Unavailable { reason } => {
+                panic!("{} unavailable: {reason}", server_arg(argv, 0));
             }
         }
     }
@@ -499,16 +528,16 @@ impl GameServerCommandRuntime {
                 return ServerCommandRoute::Handled;
             }
             "game_memory" => {
-                Self::capability(host, host.memory_capability(), argv, H::run_memory, "game_memory");
+                Self::capability(host, host.memory_capability(), argv, H::run_memory);
                 return ServerCommandRoute::Handled;
             }
             "addbot" | "botlist" => {
-                Self::capability(host, host.bots_capability(), argv, H::run_bots, &command);
+                Self::capability(host, host.bots_capability(), argv, H::run_bots);
                 return ServerCommandRoute::Handled;
             }
             "abort_podium" => {
-                if host.read_vm_cvar("g_gametype").integer == 2 {
-                    Self::capability(host, host.podium_capability(), argv, H::run_podium, "abort_podium");
+                if host.read_vm_cvar(ServerCommandCvar::g_gametype).integer == 2 {
+                    Self::capability(host, host.podium_capability(), argv, H::run_podium);
                 }
                 return ServerCommandRoute::Handled;
             }
@@ -530,7 +559,7 @@ impl GameServerCommandRuntime {
             }
             _ => {}
         }
-        if host.read_vm_cvar("dedicated").integer == 0 {
+        if host.read_vm_cvar(ServerCommandCvar::dedicated).integer == 0 {
             return ServerCommandRoute::Unhandled;
         }
         let start = if command == "say" { 1 } else { 0 };

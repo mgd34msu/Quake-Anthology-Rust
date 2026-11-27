@@ -353,7 +353,12 @@ impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
         actor: ActorId,
         content: String,
     ) -> Result<Self, String> {
-        if world.actor(source_slot).as_ref().map(|found| found.equals(&actor)) != Some(true) {
+        if world
+            .actor(source_slot)
+            .as_ref()
+            .map(|found| found.equals(&actor))
+            != Some(true)
+        {
             return Err(NATIVE_Q2_ADMISSION_MESSAGE.to_string());
         }
         let configs: BTreeMap<i32, String> = world.configstrings().into_iter().collect();
@@ -457,7 +462,10 @@ impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
         messages: &[ClassicGuestMessage],
         seconds: f64,
     ) -> Result<Vec<Q2ServerRecord>, String> {
-        let slices: Vec<&[u8]> = messages.iter().map(|message| message.bytes.as_slice()).collect();
+        let slices: Vec<&[u8]> = messages
+            .iter()
+            .map(|message| message.bytes.as_slice())
+            .collect();
         self.receive_bytes(&slices, seconds)
     }
 
@@ -560,7 +568,10 @@ impl<W: NativeQ2ClientWorld> Q2ServicePresentationHost for NativeQ2PresentationH
     }
 
     fn actor(&self, source_entity: i32) -> Option<i32> {
-        self.world.actor(source_entity).as_ref().map(native_q2_actor_handle)
+        self.world
+            .actor(source_entity)
+            .as_ref()
+            .map(native_q2_actor_handle)
     }
 
     fn entity(&self, source_entity: i32) -> Option<([f64; 3], [f64; 3])> {
@@ -783,7 +794,11 @@ impl<W: NativeQ2ClientWorld, E, C: NativeQ2UserinfoCvars> NativeQ2SeatClient<W, 
 /// top collapses the TS `AggregateError` into one message.
 /// `client_slot` is the seat's zero-based client slot — the
 /// presentation's source slot is `client_slot + 1`, as in TS.
-pub fn prepare_native_q2_seat<W: NativeQ2ClientWorld, E: NativeQ2SeatEffects, C: NativeQ2UserinfoCvars>(
+pub fn prepare_native_q2_seat<
+    W: NativeQ2ClientWorld,
+    E: NativeQ2SeatEffects,
+    C: NativeQ2UserinfoCvars,
+>(
     world: Option<W>,
     client_slot: i32,
     actor: ActorId,
@@ -866,6 +881,7 @@ pub fn native_q2_server_event_kind(event: &Q2ServerEvent) -> &'static str {
         Q2ServerEvent::Achievement { .. } => "achievement",
         Q2ServerEvent::Private { .. } => "private",
         Q2ServerEvent::Raw { .. } => "raw",
+        Q2ServerEvent::ServerData { .. } => "server-data",
     }
 }
 
@@ -915,8 +931,7 @@ impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
                     host.request_quit();
                 }
                 Q2ServerEvent::LocalizedPrint { value } => {
-                    let text =
-                        host.localize_message(self.content(), &value.base, &value.args);
+                    let text = host.localize_message(self.content(), &value.base, &value.args);
                     self.print(value.flags, &text, seconds);
                 }
                 Q2ServerEvent::CommandText { text } => host.enqueue_client_command(text),

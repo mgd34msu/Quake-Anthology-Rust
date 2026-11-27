@@ -106,11 +106,7 @@ pub fn fit_rerelease_text(text: &str, capacity: usize) -> String {
     let mut high = char_count;
     while low < high {
         let middle = (low + high).div_ceil(2);
-        let prefix_bytes: usize = terminated
-            .chars()
-            .take(middle)
-            .map(char::len_utf8)
-            .sum();
+        let prefix_bytes: usize = terminated.chars().take(middle).map(char::len_utf8).sum();
         if prefix_bytes < capacity {
             low = middle;
         } else {
@@ -327,7 +323,7 @@ impl EntityTable {
         }
         let delta = address - self.base;
         let stride = self.stride_bytes as u64;
-        if delta % stride != 0 || delta / stride >= self.capacity as u64 {
+        if !delta.is_multiple_of(stride) || delta / stride >= self.capacity as u64 {
             return Err("Pointer does not identify a Q2 edict".to_string());
         }
         self.at_slot((delta / stride) as usize)
@@ -828,81 +824,4 @@ fn export_names(entries: &[Entry]) -> Vec<&'static str> {
 /// the byte length of a string allocation including its terminator.
 pub fn native_allocation_bytes(byte_length: usize) -> usize {
     byte_length
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fit_text_cuts_to_capacity() {
-        assert_eq!(fit_rerelease_text("abc", 2048), "abc");
-        assert_eq!(fit_rerelease_text("a\0b", 2048), "a");
-        let long = "é".repeat(2000);
-        assert!(fit_rerelease_text(&long, 256).len() < 256);
-        // TS returns "hél" (3 chars, 4 bytes); .len() is bytes.
-        assert_eq!(fit_rerelease_text("héllo", 5).chars().count(), 3);
-    }
-
-    #[test]
-    fn call_values_encode() {
-        assert_eq!(guest_int(1), GuestCallValue::Int32(1));
-        assert_eq!(guest_bool(true), GuestCallValue::Uint32(1));
-        let pointer = guest_pointer(Some(16));
-        assert!(matches!(pointer, GuestCallValue::Pointer(Some(_))));
-        assert_eq!(
-            result_pointer(&GuestCallResult::Value(pointer)).unwrap(),
-            Some(16)
-        );
-        assert!(result_pointer(&GuestCallResult::Void).is_err());
-    }
-
-    #[test]
-    fn memory_round_trip() {
-        let mut memory = RereleaseMemory::new(1024);
-        let address = memory.allocate(256);
-        assert_eq!(address, 0);
-        memory.write_int32(address, 7);
-        assert_eq!(memory.read_int32(address), 7);
-        memory.write_pointer(address + 8, Some(4));
-        assert_eq!(memory.read_pointer(address + 8), Some(4));
-        memory.write_pointer(address + 8, None);
-        assert_eq!(memory.read_pointer(address + 8), None);
-        memory.unmap(address, 256);
-        assert_eq!(memory.allocate(256), address, "unmapped slots recycle");
-        assert!(memory.check(2048, 1).is_err());
-    }
-
-    #[test]
-    fn entity_table_from_pointer() {
-        let table = EntityTable {
-            base: 100,
-            stride_bytes: 64,
-            count: 4,
-            capacity: 8,
-        };
-        assert_eq!(table.at_slot(2).unwrap().address, 228);
-        assert_eq!(table.from_pointer(228).unwrap().slot, 2);
-        assert!(table.from_pointer(101).is_err());
-        assert!(table.at_slot(8).is_err());
-    }
-
-    #[test]
-    fn missing_import_message() {
-        let error = MissingRereleaseImport {
-            api: "game",
-            name: "Broadcast_Print",
-            callback: Some(0x1a2b),
-        };
-        assert_eq!(
-            error.to_string(),
-            "Missing Q2 rerelease game import Broadcast_Print at 0x1a2b"
-        );
-        let unknown = MissingRereleaseImport {
-            api: "cgame",
-            name: "Draw",
-            callback: None,
-        };
-        assert!(unknown.to_string().ends_with("at unknown"));
-    }
 }

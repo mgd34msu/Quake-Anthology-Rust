@@ -110,10 +110,12 @@ pub fn solid_bytes(model_inline: bool, contents: i32, mins: Vec3, maxs: Vec3) ->
 /// Host closures stand in for `SharedSceneQueries` (trace/contents/
 /// area/contact) and `BodyTable::linked` (link state). The session
 /// host binds them to the live world; `trace`/`link_state`/
- /// `area_entities`/`point_contents` below mirror `Q3WorldAdapter`.
+/// `area_entities`/`point_contents` below mirror `Q3WorldAdapter`.
 pub struct Q3ServerWorld {
     pub records: Vec<Q3RecordEntry>,
-    pub trace_fn: Box<dyn Fn(&Q3ServerTraceQuery, Option<u32>) -> (f32, Vec3, Option<u32>, bool, bool, i32, i32)>,
+    pub trace_fn: Box<
+        dyn Fn(&Q3ServerTraceQuery, Option<u32>) -> (f32, Vec3, Option<u32>, bool, bool, i32, i32),
+    >,
     pub point_contents_fn: Box<dyn Fn(Vec3, Option<u32>) -> i32>,
     pub query_actors_fn: Box<dyn Fn(&Bounds, usize) -> Vec<u32>>,
     pub linked_fn: Box<dyn Fn(Option<u32>) -> Option<Q3LinkState>>,
@@ -130,7 +132,8 @@ impl Q3ServerWorld {
     /// `trace` in `world-adapter.ts`.
     pub fn trace(&self, query: &Q3ServerTraceQuery) -> Q3ServerTraceResult {
         let pass = actor_at(&self.records, query.pass_entity_num);
-        let (fraction, end, hit_actor, start_solid, all_solid, contents, surface_flags) = (self.trace_fn)(query, pass);
+        let (fraction, end, hit_actor, start_solid, all_solid, contents, surface_flags) =
+            (self.trace_fn)(query, pass);
         let entity_num = hit_entity_number(&self.records, hit_actor);
         let solidity = if all_solid {
             Q3Solidity::AllSolid
@@ -139,7 +142,14 @@ impl Q3ServerWorld {
         } else {
             Q3Solidity::Clear
         };
-        Q3ServerTraceResult { fraction, end, entity_num, solidity, contents, surface_flags }
+        Q3ServerTraceResult {
+            fraction,
+            end,
+            entity_num,
+            solidity,
+            contents,
+            surface_flags,
+        }
     }
 
     /// `areaEntities` in `world-adapter.ts`.
@@ -167,14 +177,23 @@ impl Q3ServerWorld {
     pub fn entity_contact(&self, bounds: &Bounds, number: i32, capsule: bool) -> bool {
         let entity = self.records.get(number as usize);
         match entity {
-            Some(entry) if entry.in_use => (self.contact_fn)(bounds, Some(entry.actor_slot), capsule),
+            Some(entry) if entry.in_use => {
+                (self.contact_fn)(bounds, Some(entry.actor_slot), capsule)
+            }
             _ => false,
         }
     }
 
     /// `link` solid-pack helper (the `entity.s.solid` computation in
     /// `Q3WorldAdapter.link`); the host performs the body publish.
-    pub fn link_solid(&self, slot: usize, model_inline: bool, contents: i32, mins: Vec3, maxs: Vec3) -> Option<i32> {
+    pub fn link_solid(
+        &self,
+        slot: usize,
+        model_inline: bool,
+        contents: i32,
+        mins: Vec3,
+        maxs: Vec3,
+    ) -> Option<i32> {
         let _ = slot;
         Some(solid_bytes(model_inline, contents, mins, maxs))
     }
@@ -183,5 +202,9 @@ impl Q3ServerWorld {
 /// Kernel: `link_state` from an absolute-bounds + count triple (the
 /// `host.bodies.linked` projection in `world-adapter.ts`).
 pub fn link_state_from_linked(absbounds: Bounds, link_count: u32) -> Q3LinkState {
-    Q3LinkState { absbounds, linked: true, link_count }
+    Q3LinkState {
+        absbounds,
+        linked: true,
+        link_count,
+    }
 }

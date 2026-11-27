@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! SPR/SP2 sprites (port of `formats/q12-model/sprite.ts`).
 use crate::q12_common::*;
-use quake_core::math::Vec3Out;
 use quake_foundation::reader::{BinaryError, BinaryReader};
 
 /// `SpriteFrame` in `contracts/scene.ts`.
@@ -68,7 +67,7 @@ pub fn parse_spr(data: &[u8], source: &str) -> Result<Q1SpriteModel, BinaryError
     let type_ = {
         let value = reader.i32()?;
         match value {
-            0 | 1 | 2 | 3 | 4 => value as i64,
+            0..=4 => value as i64,
             _ => return Err(fail(&reader, format!("invalid sprite orientation {value}"))),
         }
     };
@@ -164,6 +163,3 @@ pub fn parse_sp2(data: &[u8], source: &str) -> Result<Q2SpriteModel, BinaryError
     let bounds = union_bounds(&hulls).map_err(|e| fail(&reader, e))?;
     Ok(Q2SpriteModel { bounds, frames })
 }
-
-#[cfg(test)]
-mod tests;

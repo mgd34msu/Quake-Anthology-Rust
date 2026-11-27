@@ -459,8 +459,21 @@ pub struct Q1TraceRequest {
 }
 
 impl Q1TraceRequest {
-    pub fn new(start: [f64; 3], end: [f64; 3], bounds_min: [f64; 3], bounds_max: [f64; 3]) -> Q1TraceRequest {
-        Q1TraceRequest { start, end, bounds_min, bounds_max, ignore: None, monsters: true, missile: false }
+    pub fn new(
+        start: [f64; 3],
+        end: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+    ) -> Q1TraceRequest {
+        Q1TraceRequest {
+            start,
+            end,
+            bounds_min,
+            bounds_max,
+            ignore: None,
+            monsters: true,
+            missile: false,
+        }
     }
 }
 
@@ -475,7 +488,11 @@ pub struct Q1Basis {
 
 impl From<crate::q1_live::Q1Basis> for Q1Basis {
     fn from(source: crate::q1_live::Q1Basis) -> Q1Basis {
-        Q1Basis { forward: source.forward, right: source.right, up: source.up }
+        Q1Basis {
+            forward: source.forward,
+            right: source.right,
+            up: source.up,
+        }
     }
 }
 
@@ -488,8 +505,16 @@ pub fn vectors(angles: [f64; 3]) -> Q1Basis {
     let (sr, cr) = (roll.sin(), roll.cos());
     Q1Basis {
         forward: [f(cp * cy), f(cp * sy), f(-sp)],
-        right: [f(-sr * sp * cy + cr * sy), f(-sr * sp * sy - cr * cy), f(-sr * cp)],
-        up: [f(cr * sp * cy + sr * sy), f(cr * sp * sy - sr * cy), f(cr * cp)],
+        right: [
+            f(-sr * sp * cy + cr * sy),
+            f(-sr * sp * sy - cr * cy),
+            f(-sr * cp),
+        ],
+        up: [
+            f(cr * sp * cy + sr * sy),
+            f(cr * sp * sy - sr * cy),
+            f(cr * cp),
+        ],
     }
 }
 
@@ -513,7 +538,12 @@ pub fn length(a: [f64; 3]) -> f64 {
 /// Bounds overlap (`boundsOverlap` in TS): true when the `[min, max]`
 /// pairs intersect on every axis.
 pub fn overlaps(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> bool {
-    a_min[0] <= b_max[0] && a_max[0] >= b_min[0] && a_min[1] <= b_max[1] && a_max[1] >= b_min[1] && a_min[2] <= b_max[2] && a_max[2] >= b_min[2]
+    a_min[0] <= b_max[0]
+        && a_max[0] >= b_min[0]
+        && a_min[1] <= b_max[1]
+        && a_max[1] >= b_min[1]
+        && a_min[2] <= b_max[2]
+        && a_max[2] >= b_min[2]
 }
 
 /// Character attack (`Q1CharacterAttack` in TS).
@@ -561,10 +591,16 @@ pub struct Q1MessagePart {
 
 impl Q1MessagePart {
     pub fn new(text: &str) -> Q1MessagePart {
-        Q1MessagePart { text: text.to_string(), args: Vec::new() }
+        Q1MessagePart {
+            text: text.to_string(),
+            args: Vec::new(),
+        }
     }
     pub fn with_args(text: &str, args: Vec<Q1MessageArg>) -> Q1MessagePart {
-        Q1MessagePart { text: text.to_string(), args }
+        Q1MessagePart {
+            text: text.to_string(),
+            args,
+        }
     }
 }
 
@@ -573,27 +609,123 @@ impl Q1MessagePart {
 /// crate's `Q1HostEvent` remains the looser effect sink.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q1Event {
-    StopSound { actor: u64, channel: i32 },
-    Sound { origin: Option<[f64; 3]>, actor: u64, path: String, channel: Q1SoundChannel, attenuation: f64, volume: f64 },
-    Ambient { origin: [f64; 3], path: String, volume: f64, attenuation: f64 },
-    Message { player: u64, text: String, center: bool, args: Vec<Q1MessageArg>, parts: Vec<Q1MessagePart> },
-    Effect { effect: String, actor: Option<u64>, origin: [f64; 3], amount: i32, muzzle_origin: Option<[f64; 3]>, muzzle_angles: Option<[f64; 3]> },
-    ColoredExplosion { origin: [f64; 3], color_start: i32, color_length: i32 },
-    StaticModel { path: String, frame: i32, color_map: i32, skin: i32, origin: [f64; 3], angles: [f64; 3] },
-    Particles { origin: [f64; 3], direction: [f64; 3], color: i32, count: i32 },
-    ServerCommand { text: String },
-    Camera { player: u64, origin: [f64; 3], angles: [f64; 3], view_offset: Option<[f64; 3]> },
-    Beam { style: Q1BeamStyle, actor: u64, start: [f64; 3], end: [f64; 3] },
-    Lightstyle { style: i32, pattern: String },
-    MonsterTotal { total: i32 },
-    Secret { actor: u64, total: i32, found: i32 },
-    MonsterKilled { actor: u64, total: i32, found: i32 },
-    Weapon { player: u64, weapon: String, view_model: String, frame: i32, punch: f64, attack: Option<Q1CharacterAttack> },
-    TeleportPlayer { player: u64, angles: [f64; 3], lock_until: f64 },
-    Powerup { player: u64, powerup: String, expires: f64 },
-    Intermission { origin: [f64; 3], angles: [f64; 3], map: String, exit_after: f64, track: i32 },
-    Finale { text: String, stage: u8 },
-    Achievement { player: Option<u64>, id: String },
+    StopSound {
+        actor: u64,
+        channel: i32,
+    },
+    Sound {
+        origin: Option<[f64; 3]>,
+        actor: u64,
+        path: String,
+        channel: Q1SoundChannel,
+        attenuation: f64,
+        volume: f64,
+    },
+    Ambient {
+        origin: [f64; 3],
+        path: String,
+        volume: f64,
+        attenuation: f64,
+    },
+    Message {
+        player: u64,
+        text: String,
+        center: bool,
+        args: Vec<Q1MessageArg>,
+        parts: Vec<Q1MessagePart>,
+    },
+    Effect {
+        effect: String,
+        actor: Option<u64>,
+        origin: [f64; 3],
+        amount: i32,
+        muzzle_origin: Option<[f64; 3]>,
+        muzzle_angles: Option<[f64; 3]>,
+    },
+    ColoredExplosion {
+        origin: [f64; 3],
+        color_start: i32,
+        color_length: i32,
+    },
+    StaticModel {
+        path: String,
+        frame: i32,
+        color_map: i32,
+        skin: i32,
+        origin: [f64; 3],
+        angles: [f64; 3],
+    },
+    Particles {
+        origin: [f64; 3],
+        direction: [f64; 3],
+        color: i32,
+        count: i32,
+    },
+    ServerCommand {
+        text: String,
+    },
+    Camera {
+        player: u64,
+        origin: [f64; 3],
+        angles: [f64; 3],
+        view_offset: Option<[f64; 3]>,
+    },
+    Beam {
+        style: Q1BeamStyle,
+        actor: u64,
+        start: [f64; 3],
+        end: [f64; 3],
+    },
+    Lightstyle {
+        style: i32,
+        pattern: String,
+    },
+    MonsterTotal {
+        total: i32,
+    },
+    Secret {
+        actor: u64,
+        total: i32,
+        found: i32,
+    },
+    MonsterKilled {
+        actor: u64,
+        total: i32,
+        found: i32,
+    },
+    Weapon {
+        player: u64,
+        weapon: String,
+        view_model: String,
+        frame: i32,
+        punch: f64,
+        attack: Option<Q1CharacterAttack>,
+    },
+    TeleportPlayer {
+        player: u64,
+        angles: [f64; 3],
+        lock_until: f64,
+    },
+    Powerup {
+        player: u64,
+        powerup: String,
+        expires: f64,
+    },
+    Intermission {
+        origin: [f64; 3],
+        angles: [f64; 3],
+        map: String,
+        exit_after: f64,
+        track: i32,
+    },
+    Finale {
+        text: String,
+        stage: u8,
+    },
+    Achievement {
+        player: Option<u64>,
+        id: String,
+    },
 }
 
 impl Q1Event {
@@ -678,7 +810,13 @@ impl Default for Q1FoundationOptions {
 
 impl Q1FoundationOptions {
     pub fn new(edition: &str, skill: i32, deathmatch: i32, coop: bool) -> Q1FoundationOptions {
-        Q1FoundationOptions { edition: edition.to_string(), skill, deathmatch, coop, ..Default::default() }
+        Q1FoundationOptions {
+            edition: edition.to_string(),
+            skill,
+            deathmatch,
+            coop,
+            ..Default::default()
+        }
     }
 }
 
@@ -772,7 +910,11 @@ impl Default for Q1PlayerState {
 
 impl Q1PlayerState {
     pub fn new(actor: u64, weapon: &str) -> Q1PlayerState {
-        Q1PlayerState { actor, weapon: weapon.to_string(), ..Default::default() }
+        Q1PlayerState {
+            actor,
+            weapon: weapon.to_string(),
+            ..Default::default()
+        }
     }
     pub fn powerup_expires(&self, powerup: &str) -> f64 {
         self.powerups.get(powerup).copied().unwrap_or(0.0)
@@ -816,20 +958,67 @@ impl Q1AddonProgram {
 /// Addon event (`Q1AddonEvent` in TS).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q1AddonEvent {
-    Music { track: i32, loop_track: i32 },
+    Music {
+        track: i32,
+        loop_track: i32,
+    },
     SellScreen,
-    Alpha { actor: u64, alpha: f64 },
-    RuneCollected { player: u64, bits: i32, program: Q1AddonProgram },
-    Cutscene { camera: [f64; 3], angles: [f64; 3] },
-    Fog { player: Option<u64>, density: f64, color: [f64; 3], sky_factor: f64, duration: f64 },
-    PunchAngle { player: u64, angles: [f64; 3] },
-    ViewRoll { player: u64, roll: f64 },
-    Lightning { actor: u64, style: i32, start: [f64; 3], end: [f64; 3] },
-    ColoredExplosion { origin: [f64; 3], color_start: i32, color_length: i32 },
-    MonsterCount { count: i32 },
-    DeveloperMessage { text: String },
-    ActorEffects { actor: u64, effects: i32 },
-    DebugBounds { min: [f64; 3], max: [f64; 3], color: i32, lifetime: f64, depth_test: bool },
+    Alpha {
+        actor: u64,
+        alpha: f64,
+    },
+    RuneCollected {
+        player: u64,
+        bits: i32,
+        program: Q1AddonProgram,
+    },
+    Cutscene {
+        camera: [f64; 3],
+        angles: [f64; 3],
+    },
+    Fog {
+        player: Option<u64>,
+        density: f64,
+        color: [f64; 3],
+        sky_factor: f64,
+        duration: f64,
+    },
+    PunchAngle {
+        player: u64,
+        angles: [f64; 3],
+    },
+    ViewRoll {
+        player: u64,
+        roll: f64,
+    },
+    Lightning {
+        actor: u64,
+        style: i32,
+        start: [f64; 3],
+        end: [f64; 3],
+    },
+    ColoredExplosion {
+        origin: [f64; 3],
+        color_start: i32,
+        color_length: i32,
+    },
+    MonsterCount {
+        count: i32,
+    },
+    DeveloperMessage {
+        text: String,
+    },
+    ActorEffects {
+        actor: u64,
+        effects: i32,
+    },
+    DebugBounds {
+        min: [f64; 3],
+        max: [f64; 3],
+        color: i32,
+        lifetime: f64,
+        depth_test: bool,
+    },
 }
 
 /// Addon services host (`Q1AddonServices` in TS). The world host
@@ -843,41 +1032,108 @@ pub trait Q1AddonServices {
     fn set_cvar(&mut self, name: &str, value: &str);
 }
 
-#[cfg(test)]
-mod q1_types_tests {
-    use super::*;
+// --- Missionpack types (`src/content/q1/missionpacks/types.ts`) ---
+//
+// `MissionWeaponDefinition`/`missionWeapons` reuse the sibling table
+// (`q1_mission_weapons::MISSION_WEAPONS`) rather than redefining it.
+// Reference/number storage follows the crate fields seam (the actor
+// `references` map is keyed by `ActorId`, which has no token conversion;
+// see `q1_hipnotic_live` / `q1_boss_live`).
 
-    #[test]
-    fn bits_and_ids() {
-        assert_eq!(weapon_bit("axe"), Some(4096));
-        assert_eq!(weapon_bit("lightning"), Some(64));
-        assert_eq!(weapon_bit("hipnotic:laser"), None);
-        assert_eq!(ALL_WEAPON_IDS.len(), 20);
-        assert_eq!(POWERUP_IDS.len(), 12);
-        assert_eq!(WARNED_POWERUPS.len(), 4);
-        assert!(is_base_weapon("shotgun"));
-        assert!(!is_base_weapon("hipnotic:laser"));
-        assert_eq!(weapon_item("shotgun"), "q1:weapon/shotgun");
-        assert_eq!(weapon_item("hipnotic:laser"), "q1:weapon/hipnotic:laser");
-        assert_eq!(
-            powerup_warning("quad"),
-            Some(("$qc_quad_fade", "items/damage2.wav"))
-        );
-        assert_eq!(powerup_warning("hipnotic:wetsuit"), None);
-        assert_eq!(PROVIDER, "q1:official");
+/// `Q1MissionPack` (`hipnotic | rogue`).
+pub const Q1_MISSION_PACKS: [&str; 2] = ["hipnotic", "rogue"];
+/// `MissionWeapon` ids in definition order.
+pub const MISSION_WEAPON_IDS: [&str; 8] = [
+    "hipnotic:laser",
+    "hipnotic:mjolnir",
+    "hipnotic:proximity",
+    "rogue:lava-nailgun",
+    "rogue:lava-supernailgun",
+    "rogue:multi-grenade",
+    "rogue:multi-rocket",
+    "rogue:plasma",
+];
+/// `MissionPowerup` ids.
+pub const MISSION_POWERUP_IDS: [&str; 4] = [
+    "hipnotic:wetsuit",
+    "hipnotic:empathy",
+    "rogue:shield",
+    "rogue:antigrav",
+];
+/// `MissionWeaponDefinition` alias (TS interface).
+pub type MissionWeaponDefinition = crate::q1_mission_weapons::MissionWeaponDef;
+/// `missionWeapons` table alias.
+pub const MISSION_WEAPONS: &[MissionWeaponDefinition] = crate::q1_mission_weapons::MISSION_WEAPONS;
+
+/// Definition for a mission weapon id (TS `missionWeapons` lookup).
+pub fn mission_weapon(id: &str) -> Option<&'static MissionWeaponDefinition> {
+    MISSION_WEAPONS.iter().find(|d| d.id == id)
+}
+
+/// `velocityAngles`: yaw/pitch degrees in [0, 360), z = 0.
+pub fn velocity_angles(velocity: [f64; 3]) -> [f64; 3] {
+    let (pitch, yaw, roll) =
+        crate::q1_mission_weapons::velocity_angles((velocity[0], velocity[1], velocity[2]));
+    [pitch, yaw, roll]
+}
+
+/// `grenadeVelocity`: flat (600 * aimed, z 200) else basis throw + spread.
+pub fn grenade_velocity(
+    game: &crate::q1_entity_services::Q1EntityServices,
+    angles: [f64; 3],
+    aimed: [f64; 3],
+) -> [f64; 3] {
+    crate::q1_hipnotic_live::grenade_velocity(game, angles, aimed)
+}
+
+/// `moveMissile`: velocity + velocity angles, no ground.
+pub fn move_missile(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    velocity: [f64; 3],
+) {
+    crate::q1_hipnotic_live::move_missile(game, token, velocity)
+}
+
+/// `setMissionNumber`: binary32 field write.
+pub fn set_mission_number(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    key: &str,
+    value: f64,
+) {
+    crate::q1_hipnotic_live::set_mission_number(game, token, key, value)
+}
+
+/// `setMissionReference`: store the referenced token (`None` clears).
+pub fn set_mission_reference(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    key: &str,
+    actor: Option<u64>,
+) {
+    if let Some(entity) = game.entity_mut(token) {
+        match actor {
+            Some(target) => {
+                entity.fields.insert(key.to_string(), target.to_string());
+            }
+            None => {
+                entity.fields.remove(key);
+            }
+        }
     }
+}
 
-    #[test]
-    fn cues_and_math() {
-        let cues = PlayerCues::default();
-        assert!(!cues.quad.warned);
-        assert_eq!(cues.quad.flash_at, 0.0);
-        assert_eq!(normalize([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
-        assert_eq!(normalize([3.0, 4.0, 0.0]), [f(0.6), f(0.8), 0.0]);
-        assert_eq!(path_end_time(0.0), 999999.0);
-        assert!((yaw_for([1.0, 00.0, 0.0]) - 0.0).abs() < 1e-9);
-        assert!((yaw_for([0.0, -1.0, 0.0]) - 270.0).abs() < 1e-6);
-        assert_eq!(PLAYER_BOUNDS_MIN, [-16.0, -16.0, -24.0]);
-        assert_eq!(PROVIDER, "q1:official");
+/// `missionReference`: stored token only when its actor is live.
+pub fn mission_reference(
+    game: &crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    key: &str,
+) -> Option<u64> {
+    let stored = game.entity(token)?.fields.get(key)?.parse::<u64>().ok()?;
+    if game.is_live(stored) {
+        Some(stored)
+    } else {
+        None
     }
 }

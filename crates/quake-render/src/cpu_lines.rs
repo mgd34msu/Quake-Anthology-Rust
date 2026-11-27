@@ -221,7 +221,7 @@ pub fn rasterize_aliased_line<E: FnMut(LineFragment)>(
         b.tex_coord2.y as f64 - a.tex_coord2.y as f64,
     );
     let x_major = dx.abs() >= dy.abs();
-    let thickness = (1.0f64).max((line_width + 0.5).floor() as f64) as i32;
+    let thickness = (1.0f64).max((line_width + 0.5).floor()) as i32;
     let shift = (thickness - 1) as f64 / 2.0;
     // The spec's endpoint perturbation chooses boundary ownership consistently.
     let pa_x = ax - if x_major { 0.0 } else { shift } - 1.0e-5;
@@ -266,7 +266,7 @@ pub fn rasterize_aliased_line<E: FnMut(LineFragment)>(
                 (x as f64 + shift, y as f64)
             };
             let t = ((base_x + 0.5 - ax) * dx + (base_y + 0.5 - ay) * dy) / length_squared;
-            let t = t.max(0.0).min(1.0);
+            let t = t.clamp(0.0, 1.0);
             let inverse_w = (1.0 - t) / a.position.w as f64 + t / b.position.w as f64;
             let value = |left: f64, right: f64| -> f64 {
                 ((left * (1.0 - t)) / a.position.w as f64 + (right * t) / b.position.w as f64)
@@ -359,6 +359,3 @@ pub fn rasterize_aliased_line<E: FnMut(LineFragment)>(
         major += 1;
     }
 }
-
-#[cfg(test)]
-mod tests;

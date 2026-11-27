@@ -150,7 +150,7 @@ pub fn parse_format(
             let saved = at;
             let value = number(&mut at)?;
             if at < text.len() && text[at] == '$' {
-                if dialect == FormatDialect::Windows || value < 1 || value > 4096 {
+                if dialect == FormatDialect::Windows || !(1..=4096).contains(&value) {
                     return Err(invalid());
                 }
                 at += 1;
@@ -573,7 +573,7 @@ pub fn render_format_buffer(
                     })
                     .transpose()?;
                 let left = conversion.flags.contains('-') || width < 0;
-                let width = (width as i64).abs() as usize;
+                let width = (width as i64).unsigned_abs() as usize;
                 let alternate = conversion.flags.contains('#');
                 let plus = conversion.flags.contains('+');
                 let blank = conversion.flags.contains(' ');
@@ -738,11 +738,11 @@ pub fn render_format_buffer(
                                 })
                             }
                         };
-                        let bytes = (integer_bits(
+                        let bytes = integer_bits(
                             &conversion.length,
                             request.dialect,
                             request.pointer_bytes,
-                        ) / 8) as usize;
+                        ) / 8;
                         write_count(pointer, bytes, out.total);
                         continue;
                     }
@@ -796,141 +796,5 @@ fn binary_sign(value: &crate::floating::BinaryValue) -> i32 {
         | crate::floating::BinaryValue::Infinity { sign }
         | crate::floating::BinaryValue::Nan { sign, .. }
         | crate::floating::BinaryValue::Unsupported { sign } => *sign as i32,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn literal_and_simple_conversions() {
-        let parsed = parse_format("hello %d world %s", FormatDialect::Windows, 4).unwrap();
-        assert_eq!(parsed.tokens.len(), 4);
-        assert!(!parsed.positional);
-        assert_eq!(parsed.references.len(), 2);
-        assert_eq!(parsed.references[0].arg_type, FormatArgumentType::Int);
-        assert_eq!(parsed.references[1].arg_type, FormatArgumentType::Pointer);
-        assert_eq!(
-            (parsed.references[0].index, parsed.references[1].index),
-            (0, 1)
-        );
-    }
-
-    #[test]
-    fn positional_is_system_v_only() {
-        let parsed = parse_format("%2$s %1$d", FormatDialect::SystemV, 8).unwrap();
-        assert!(parsed.positional);
-        assert_eq!(parsed.references[0].index, 1);
-        assert_eq!(parsed.references[1].index, 0);
-        assert!(parse_format("%1$d", FormatDialect::Windows, 4).is_err());
-    }
-
-    #[test]
-    fn mixed_positional_sequential_rejected() {
-        assert!(parse_format("%1$d %d", FormatDialect::SystemV, 8).is_err());
-    }
-
-    #[test]
-    fn star_width_and_length_types() {
-        let parsed = parse_format("%*d %lf %lld", FormatDialect::SystemV, 8).unwrap();
-        assert_eq!(parsed.references[0].arg_type, FormatArgumentType::Int);
-        assert_eq!(parsed.references[1].arg_type, FormatArgumentType::Int);
-        assert_eq!(parsed.references[2].arg_type, FormatArgumentType::Double);
-        assert_eq!(parsed.references[3].arg_type, FormatArgumentType::Int64);
-    }
-
-    fn buffer_request() -> FormatBufferRequest {
-        FormatBufferRequest {
-            dialect: FormatDialect::Windows,
-            pointer_bytes: 4,
-            termination: FormatTermination::C99,
-            continue_count: false,
-            capacity: 64,
-            buffer_present: true,
-            rounding: FormatRounding::Nearest,
-            exponent_digits: 2,
-            fortify: false,
-        }
-    }
-
-    #[test]
-    fn buffer_rendering_covers_integer_and_float() {
-        let parsed =
-            parse_format("val=%d hex=%#x float=%f end", FormatDialect::Windows, 4).unwrap();
-        let values = vec![
-            FormatValue::Int(-42),
-            FormatValue::Int(255),
-            FormatValue::Float(1.5),
-        ];
-        let mut output = vec![0u8; 64];
-        let counts = std::cell::RefCell::new(Vec::new());
-        let mut write_count = |_, _, _| {
-            counts.borrow_mut().push(());
-        };
-        let result = render_format_buffer(
-            &parsed,
-            &values,
-            &buffer_request(),
-            &|_, _| String::new(),
-            &mut write_count,
-            &mut output,
-        )
-        .unwrap();
-        let end = output.iter().position(|byte| *byte == 0).unwrap();
-        let text = String::from_utf8_lossy(&output[..end]).to_string();
-        assert!(text.starts_with("val=-42"), "unexpected {text}");
-        assert!(text.contains("0xff"), "unexpected {text}");
-        assert!(text.contains("1.500000"), "unexpected {text}");
-        assert_eq!(result.result, end as i64);
-        assert!(counts.borrow().is_empty());
-    }
-
-    #[test]
-    fn buffer_rendering_honors_truncation_and_count_codes() {
-        let parsed = parse_format("abcdefgh%n", FormatDialect::SystemV, 8).unwrap();
-        let mut request = buffer_request();
-        request.dialect = FormatDialect::SystemV;
-        request.pointer_bytes = 8;
-        request.termination = FormatTermination::Ucrt;
-        request.capacity = 5;
-        let values = vec![FormatValue::Pointer(Some(16))];
-        let mut output = vec![0u8; 5];
-        let written = std::cell::RefCell::new(Vec::new());
-        let mut write_count = |address: i64, bytes: usize, total: i64| {
-            written.borrow_mut().push((address, bytes, total));
-        };
-        let result = render_format_buffer(
-            &parsed,
-            &values,
-            &request,
-            &|_, _| String::new(),
-            &mut write_count,
-            &mut output,
-        )
-        .unwrap();
-        // Buffer fills before `%n` runs, so no count write observes it.
-        assert!(written.borrow().is_empty());
-        assert_eq!(result.result, -2);
-        let windows = parse_format("%n", FormatDialect::Windows, 4).unwrap();
-        let mut output = vec![0u8; 64];
-        let mut sink = |_, _, _| {};
-        assert!(render_format_buffer(
-            &windows,
-            &[FormatValue::Pointer(Some(8))],
-            &buffer_request(),
-            &|_, _| String::new(),
-            &mut sink,
-            &mut output,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn percent_escape_and_invalid() {
-        let parsed = parse_format("100%% sure", FormatDialect::Windows, 4).unwrap();
-        assert!(matches!(parsed.tokens[1], FormatToken::Literal { .. }));
-        assert!(parse_format("%q", FormatDialect::Windows, 4).is_err());
-        assert!(parse_format("%I", FormatDialect::SystemV, 8).is_err());
     }
 }

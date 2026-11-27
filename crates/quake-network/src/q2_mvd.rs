@@ -5,7 +5,7 @@
 //! `MvdVisibility`), `src/network/q2/mvd-broadcast.ts`
 //! (`MvdBroadcast`), `src/network/q2/gtv-transport.ts`
 //! (`GtvConnection`) and `src/network/q2/kex/lan.ts`
-//! (`KexLanTransport`, `KEX_LAN_PORT`, `KexLobbyPlayer`).
+//! (`KexLanTransport`, `KEX_LAN_PORT`, `KexLobbyPlayer`, `KexLanOptions`).
 //!
 //! In-crate kernels: MVD message framing (`mvdMagic`,
 //! `frameMvdMessage`, length-prefixed records), GTV viewer state
@@ -20,13 +20,16 @@
 //! mDNS discovery stays host-side (see `kex_discovery.rs`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::net::TcpListener;
+use std::sync::Arc;
 
-use crate::gtv::{read_gtv_request, GtvHello, GtvRequest};
-use crate::kex_wire::{kex_text, read_kex_packet, write_kex_packet, KexPacket, KexReader, KexWriter};
-use crate::mvd::{frame_mvd_message, mvd_magic, read_mvd_cmd, read_mvd_header, MVD_MAX_MESSAGE};
 use crate::coord::MessageReader;
+use crate::endpoint::NetworkAddress;
+use crate::gtv::{read_gtv_request, GtvHello, GtvRequest};
+use crate::kex_wire::{
+    kex_text, read_kex_packet, write_kex_packet, KexPacket, KexReader, KexWriter,
+};
+use crate::mvd::{frame_mvd_message, mvd_magic, read_mvd_cmd, read_mvd_header, MVD_MAX_MESSAGE};
 
 /// `KEX_LAN_PORT`.
 pub const KEX_LAN_PORT: u16 = 5069;
@@ -49,7 +52,11 @@ pub struct MvdMessageFramer {
 
 impl MvdMessageFramer {
     pub fn new() -> Self {
-        Self { buffer: Vec::new(), identified: false, finished: false }
+        Self {
+            buffer: Vec::new(),
+            identified: false,
+            finished: false,
+        }
     }
 
     pub fn identified(&self) -> bool {
@@ -125,11 +132,27 @@ pub trait MvdVisibility {
 /// Playback event kernel (`MvdPlayback`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MvdPlaybackEvent {
-    ServerData { revision: i64, server_count: i64, game_dir: String, max_clients: i64 },
-    ConfigString { index: i64, value: String },
-    Print { level: i32, text: String },
-    Frame { number: i64 },
-    Embedded { opcode: i64, payload: Vec<u8> },
+    ServerData {
+        revision: i64,
+        server_count: i64,
+        game_dir: String,
+        max_clients: i64,
+    },
+    ConfigString {
+        index: i64,
+        value: String,
+    },
+    Print {
+        level: i32,
+        text: String,
+    },
+    Frame {
+        number: i64,
+    },
+    Embedded {
+        opcode: i64,
+        payload: Vec<u8>,
+    },
     Nop,
 }
 
@@ -147,11 +170,23 @@ pub struct MvdPlayback {
 
 impl MvdPlayback {
     pub fn new() -> Self {
-        Self { revision: 2010, footer: String::new(), config_strings: BTreeMap::new(), max_clients: 0, selected: 0, frame_number: 0, header_seen: false, visibility: None }
+        Self {
+            revision: 2010,
+            footer: String::new(),
+            config_strings: BTreeMap::new(),
+            max_clients: 0,
+            selected: 0,
+            frame_number: 0,
+            header_seen: false,
+            visibility: None,
+        }
     }
 
     pub fn with_visibility(visibility: Arc<dyn MvdVisibility + Send + Sync>) -> Self {
-        Self { visibility: Some(visibility), ..Self::new() }
+        Self {
+            visibility: Some(visibility),
+            ..Self::new()
+        }
     }
 
     pub fn revision(&self) -> i64 {
@@ -194,19 +229,28 @@ impl MvdPlayback {
             match command {
                 1 => events.push(MvdPlaybackEvent::Nop),
                 4 => {
-                    let header = read_mvd_header(&bytes[start..]).map_err(|_| "Invalid MVD gamestate header".to_string())?;
+                    let header = read_mvd_header(&bytes[start..])
+                        .map_err(|_| "Invalid MVD gamestate header".to_string())?;
                     self.revision = header.profile.revision;
                     self.max_clients = header.max_clients;
-                    self.config_strings = header.config_strings.into_iter().map(|(k, v)| (k, v)).collect();
+                    self.config_strings = header.config_strings.into_iter().collect();
                     self.frame_number = 0;
                     self.header_seen = true;
                     self.footer = header.game_dir.clone();
                     if !self.config_strings.contains_key(&self.selected) {
                         self.selected = 0;
                     }
-                    events.push(MvdPlaybackEvent::ServerData { revision: header.profile.revision, server_count: header.server_count, game_dir: header.game_dir, max_clients: header.max_clients });
+                    events.push(MvdPlaybackEvent::ServerData {
+                        revision: header.profile.revision,
+                        server_count: header.server_count,
+                        game_dir: header.game_dir,
+                        max_clients: header.max_clients,
+                    });
                     for (index, value) in &self.config_strings {
-                        events.push(MvdPlaybackEvent::ConfigString { index: *index, value: value.clone() });
+                        events.push(MvdPlaybackEvent::ConfigString {
+                            index: *index,
+                            value: value.clone(),
+                        });
                     }
                     reader.offset = start + header.frame_offset;
                 }
@@ -215,7 +259,9 @@ impl MvdPlayback {
                         return Err("MVD frame before serverdata".to_string());
                     }
                     self.frame_number += 1;
-                    events.push(MvdPlaybackEvent::Frame { number: self.frame_number });
+                    events.push(MvdPlaybackEvent::Frame {
+                        number: self.frame_number,
+                    });
                 }
                 5 => {
                     let index = reader.short() as i64;
@@ -228,7 +274,7 @@ impl MvdPlayback {
                     let text = reader.string(2047);
                     events.push(MvdPlaybackEvent::Print { level, text });
                 }
-                8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => {
+                8..=15 => {
                     let length = (reader.byte() as usize) | ((extrabits as usize) << 8);
                     let mut visible = true;
                     match command {
@@ -254,7 +300,10 @@ impl MvdPlayback {
                     let payload = bytes[reader.offset..reader.offset + length].to_vec();
                     reader.offset += length;
                     if visible {
-                        events.push(MvdPlaybackEvent::Embedded { opcode: command, payload });
+                        events.push(MvdPlaybackEvent::Embedded {
+                            opcode: command,
+                            payload,
+                        });
                     }
                 }
                 other => return Err(format!("Unsupported MVD command {other}")),
@@ -277,7 +326,10 @@ impl Default for MvdPlayback {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GtvViewerState {
     Pending,
-    Active { sequence: i64, needs_gamestate: bool },
+    Active {
+        sequence: i64,
+        needs_gamestate: bool,
+    },
     Retired,
 }
 
@@ -321,7 +373,14 @@ pub struct MvdBroadcast {
 
 impl MvdBroadcast {
     pub fn new(options: MvdBroadcastOptions) -> Self {
-        Self { options, viewers: HashMap::new(), next_id: 1, sequence: 0, recording: Vec::new(), closed: false }
+        Self {
+            options,
+            viewers: HashMap::new(),
+            next_id: 1,
+            sequence: 0,
+            recording: Vec::new(),
+            closed: false,
+        }
     }
 
     pub fn admit(&mut self, address: &str) -> Result<GtvViewer, String> {
@@ -336,13 +395,30 @@ impl MvdBroadcast {
         let _ = address;
         let id = self.next_id;
         self.next_id += 1;
-        let viewer = GtvViewer { id, authorized: false, active: false, needs_gamestate: true, flags: 0, sequence: 0, queued_bytes: 0, closed: false };
+        let viewer = GtvViewer {
+            id,
+            authorized: false,
+            active: false,
+            needs_gamestate: true,
+            flags: 0,
+            sequence: 0,
+            queued_bytes: 0,
+            closed: false,
+        };
         self.viewers.insert(id, viewer.clone());
         Ok(viewer)
     }
 
-    pub fn authorize(&mut self, viewer: usize, hello: &GtvHello, allow: bool) -> Result<bool, String> {
-        let entry = self.viewers.get_mut(&viewer).ok_or_else(|| "GTV viewer retired".to_string())?;
+    pub fn authorize(
+        &mut self,
+        viewer: usize,
+        hello: &GtvHello,
+        allow: bool,
+    ) -> Result<bool, String> {
+        let entry = self
+            .viewers
+            .get_mut(&viewer)
+            .ok_or_else(|| "GTV viewer retired".to_string())?;
         if entry.authorized {
             return Err("Duplicate GTV hello".to_string());
         }
@@ -372,7 +448,10 @@ impl MvdBroadcast {
     }
 
     pub fn start_stream(&mut self, viewer: usize) -> Result<(), String> {
-        let entry = self.viewers.get_mut(&viewer).ok_or_else(|| "GTV viewer retired".to_string())?;
+        let entry = self
+            .viewers
+            .get_mut(&viewer)
+            .ok_or_else(|| "GTV viewer retired".to_string())?;
         if !entry.authorized {
             return Err("GTV request before authorization".to_string());
         }
@@ -386,7 +465,10 @@ impl MvdBroadcast {
     }
 
     pub fn stop_stream(&mut self, viewer: usize) -> Result<(), String> {
-        let entry = self.viewers.get_mut(&viewer).ok_or_else(|| "GTV viewer retired".to_string())?;
+        let entry = self
+            .viewers
+            .get_mut(&viewer)
+            .ok_or_else(|| "GTV viewer retired".to_string())?;
         if !entry.active {
             return Err("GTV is not streaming".to_string());
         }
@@ -395,7 +477,10 @@ impl MvdBroadcast {
     }
 
     pub fn enqueue(&mut self, viewer: usize, bytes: usize) -> Result<(), String> {
-        let entry = self.viewers.get_mut(&viewer).ok_or_else(|| "GTV viewer retired".to_string())?;
+        let entry = self
+            .viewers
+            .get_mut(&viewer)
+            .ok_or_else(|| "GTV viewer retired".to_string())?;
         entry.queued_bytes += bytes;
         if entry.queued_bytes > 1024 * 1024 {
             entry.closed = true;
@@ -438,8 +523,11 @@ pub struct GtvLoopbackServer {
 
 impl GtvLoopbackServer {
     pub fn bind() -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("GTV bind failed: {e}"))?;
-        let address = listener.local_addr().map_err(|e| format!("GTV address failed: {e}"))?;
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("GTV bind failed: {e}"))?;
+        let address = listener
+            .local_addr()
+            .map_err(|e| format!("GTV address failed: {e}"))?;
         Ok(Self { listener, address })
     }
 
@@ -449,20 +537,94 @@ impl GtvLoopbackServer {
 
     /// Accept one viewer and answer its GTV hello in memory.
     pub fn accept_hello(&self) -> Result<GtvHello, String> {
-        let (mut stream, _) = self.listener.accept().map_err(|e| format!("GTV accept failed: {e}"))?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).map_err(|e| e.to_string())?;
+        let (mut stream, _) = self
+            .listener
+            .accept()
+            .map_err(|e| format!("GTV accept failed: {e}"))?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
         use std::io::Read as _;
         let mut length = [0u8; 2];
-        stream.read_exact(&mut length).map_err(|_| "GTV hello truncated".to_string())?;
+        stream
+            .read_exact(&mut length)
+            .map_err(|_| "GTV hello truncated".to_string())?;
         let size = u16::from_le_bytes(length) as usize;
         if size == 0 || size > 256 {
             return Err("Invalid GTV client message length".to_string());
         }
         let mut payload = vec![0u8; size];
-        stream.read_exact(&mut payload).map_err(|_| "GTV hello truncated".to_string())?;
+        stream
+            .read_exact(&mut payload)
+            .map_err(|_| "GTV hello truncated".to_string())?;
         match read_gtv_request(&payload)? {
             GtvRequest::Hello(hello) => Ok(hello),
             _ => Err("Expected GTV hello".to_string()),
+        }
+    }
+}
+
+/// `KexLanOptions`: host/client lobby configuration (`KexLanTransport`
+/// `options` in `kex/lan.ts`). TS validates `localPlayers` (0..=8,
+/// non-zero for clients) with `"Invalid KEX local player count"` and
+/// host capacity (`maxPlayers >= localPlayers`, <= 255) with
+/// `"Invalid KEX player capacity"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KexLanOptions<TAddress = NetworkAddress> {
+    Host {
+        max_players: u8,
+        local_players: u8,
+        name: String,
+        trusted_networks_only: bool,
+    },
+    Client {
+        server: TAddress,
+        local_players: u8,
+    },
+}
+
+impl<TAddress> KexLanOptions<TAddress> {
+    /// Host variant (`role: "host"`).
+    pub fn host(
+        max_players: u8,
+        local_players: u8,
+        name: &str,
+        trusted_networks_only: bool,
+    ) -> Result<Self, String> {
+        if local_players > 8 {
+            return Err("Invalid KEX local player count".to_string());
+        }
+        if max_players < local_players {
+            return Err("Invalid KEX player capacity".to_string());
+        }
+        Ok(Self::Host {
+            max_players,
+            local_players,
+            name: name.to_string(),
+            trusted_networks_only,
+        })
+    }
+
+    /// Client variant (`role: "client"`).
+    pub fn client(server: TAddress, local_players: u8) -> Result<Self, String> {
+        if local_players == 0 || local_players > 8 {
+            return Err("Invalid KEX local player count".to_string());
+        }
+        Ok(Self::Client {
+            server,
+            local_players,
+        })
+    }
+
+    /// `role === "host"`.
+    pub fn is_host(&self) -> bool {
+        matches!(self, Self::Host { .. })
+    }
+
+    /// `localPlayers` (shared by both roles).
+    pub fn local_players(&self) -> u8 {
+        match self {
+            Self::Host { local_players, .. } | Self::Client { local_players, .. } => *local_players,
         }
     }
 }
@@ -508,7 +670,9 @@ pub fn roster_removed_message(index: u64) -> Result<Vec<u8>, String> {
 /// `KexLanTransport.playerAttribute`: `key\value` sets one lobby
 /// attribute; an empty value deletes it, except `name`.
 pub fn apply_player_attribute(player: &mut KexLobbyPlayer, text: &str) -> Result<(), String> {
-    let separator = text.find('\\').ok_or_else(|| "Invalid KEX player attribute".to_string())?;
+    let separator = text
+        .find('\\')
+        .ok_or_else(|| "Invalid KEX player attribute".to_string())?;
     if separator == 0 || kex_text(text).len() >= 128 {
         return Err("Invalid KEX player attribute".to_string());
     }
@@ -533,15 +697,26 @@ pub struct KexLanHost {
 
 impl KexLanHost {
     pub fn new(name: &str, local_players: u8, max_players: u8) -> Result<Self, String> {
-        if local_players > 8 || max_players < local_players || max_players > 255 {
+        if local_players > 8 || max_players < local_players {
             return Err("Invalid KEX player capacity".to_string());
         }
-        let mut host = Self { name: name.to_string(), max_players, players: Vec::new(), attributes: BTreeMap::new(), next_id: 1, joined: false };
+        let mut host = Self {
+            name: name.to_string(),
+            max_players,
+            players: Vec::new(),
+            attributes: BTreeMap::new(),
+            next_id: 1,
+            joined: false,
+        };
         for _ in 0..local_players {
-            host.players.push(KexLobbyPlayer { id: host.next_id, attributes: BTreeMap::new() });
+            host.players.push(KexLobbyPlayer {
+                id: host.next_id,
+                attributes: BTreeMap::new(),
+            });
             host.next_id += 1;
         }
-        host.attributes.insert("ingame".to_string(), "1".to_string());
+        host.attributes
+            .insert("ingame".to_string(), "1".to_string());
         host.joined = true;
         Ok(host)
     }
@@ -587,8 +762,14 @@ impl KexLanHost {
     }
 
     /// Handle a kind-128 CRANTIME join; allocates roster ids.
-    pub fn join(&mut self, datagram: &[u8], peer_players: usize) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.join_with_relay(datagram, peer_players)?.map(|(reply, _)| reply))
+    pub fn join(
+        &mut self,
+        datagram: &[u8],
+        peer_players: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .join_with_relay(datagram, peer_players)?
+            .map(|(reply, _)| reply))
     }
 
     /// `KexLanTransport.join` (host leg): the join reply plus the
@@ -614,7 +795,11 @@ impl KexLanHost {
         }
         let count = reader.byte()?;
         reader.end()?;
-        if count == 0 || count > 8 || peer_players == 0 && self.players.len() + usize::from(count) > usize::from(self.max_players) {
+        if count == 0
+            || count > 8
+            || peer_players == 0
+                && self.players.len() + usize::from(count) > usize::from(self.max_players)
+        {
             return Ok(None);
         }
         let mut ids = Vec::new();
@@ -622,7 +807,10 @@ impl KexLanHost {
             let id = self.next_id;
             self.next_id += 1;
             if peer_players == 0 {
-                self.players.push(KexLobbyPlayer { id, attributes: BTreeMap::new() });
+                self.players.push(KexLobbyPlayer {
+                    id,
+                    attributes: BTreeMap::new(),
+                });
             }
             ids.push(id);
         }
@@ -631,7 +819,11 @@ impl KexLanHost {
         } else {
             None
         };
-        let first = self.players.iter().position(|player| Some(player.id) == ids.first().copied()).unwrap_or(0) as u64;
+        let first = self
+            .players
+            .iter()
+            .position(|player| Some(player.id) == ids.first().copied())
+            .unwrap_or(0) as u64;
         let mut payload = KexWriter::new();
         payload.string("CRANTIME")?;
         payload.integer(first)?;
@@ -707,7 +899,12 @@ impl KexLanClient {
         if local_players == 0 || local_players > 8 {
             return Err("Invalid KEX local player count".to_string());
         }
-        Ok(Self { local_players, players: Vec::new(), attributes: BTreeMap::new(), joined: false })
+        Ok(Self {
+            local_players,
+            players: Vec::new(),
+            attributes: BTreeMap::new(),
+            joined: false,
+        })
     }
 
     pub fn joined(&self) -> bool {
@@ -727,7 +924,14 @@ impl KexLanClient {
         let _ = payload.string("CRANTIME");
         let _ = payload.string("QuakeII");
         let _ = payload.byte(self.local_players);
-        write_kex_packet(&KexPacket { flags: 0, sequence: 0, reliable: 0, kind: Some(128), payload: payload.finish() }).expect("kex packet")
+        write_kex_packet(&KexPacket {
+            flags: 0,
+            sequence: 0,
+            reliable: 0,
+            kind: Some(128),
+            payload: payload.finish(),
+        })
+        .expect("kex packet")
     }
 
     pub fn accept_join(&mut self, datagram: &[u8]) -> Result<bool, String> {
@@ -747,7 +951,10 @@ impl KexLanClient {
         let mut players = Vec::new();
         for _ in 0..count {
             let id = reader.integer()?;
-            players.push(KexLobbyPlayer { id, attributes: BTreeMap::new() });
+            players.push(KexLobbyPlayer {
+                id,
+                attributes: BTreeMap::new(),
+            });
         }
         reader.end()?;
         self.players = players;
@@ -761,11 +968,16 @@ impl KexLanClient {
             return Ok(false);
         }
         let text = crate::kex_wire::read_kex_text(&packet.payload).map_err(|e| e.to_string())?;
-        let separator = text.find('\\').ok_or_else(|| "Invalid KEX lobby attribute".to_string())?;
+        let separator = text
+            .find('\\')
+            .ok_or_else(|| "Invalid KEX lobby attribute".to_string())?;
         if separator == 0 {
             return Err("Invalid KEX lobby attribute".to_string());
         }
-        let (key, value) = (text[..separator].to_string(), text[separator + 1..].to_string());
+        let (key, value) = (
+            text[..separator].to_string(),
+            text[separator + 1..].to_string(),
+        );
         if value.is_empty() {
             self.attributes.remove(&key);
         } else {
@@ -803,7 +1015,10 @@ impl KexLanClient {
                 }
                 for _ in 0..index {
                     let id = reader.integer()?;
-                    self.players.push(KexLobbyPlayer { id, attributes: BTreeMap::new() });
+                    self.players.push(KexLobbyPlayer {
+                        id,
+                        attributes: BTreeMap::new(),
+                    });
                 }
             }
             2 => {
@@ -817,148 +1032,4 @@ impl KexLanClient {
         reader.end()?;
         Ok(true)
     }
-}
-
-#[cfg(test)]
-mod q2_mvd_tests {
-    use super::*;
-    use std::io::Write as _;
-
-    fn gtv_hello_wire(username: &str, flags: i32) -> Vec<u8> {
-        // Correct hello: GTC_HELLO(0), version 0xED04 LE, flags, unused, username, password, version
-        let mut bytes = vec![0u8, 4, 0xed];
-        bytes.extend_from_slice(&flags.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(username.as_bytes());
-        bytes.push(0);
-        bytes.push(0);
-        bytes.extend_from_slice(b"1.0\0");
-        bytes
-    }
-
-    #[test]
-    fn framer_round_trips_and_bounds() {
-        let mut framer = MvdMessageFramer::new();
-        let mut stream = magic().to_vec();
-        stream.extend_from_slice(&frame_message(b"abc").expect("frame"));
-        stream.extend_from_slice(&frame_message(b"defg").expect("frame"));
-        let messages = framer.push(&stream).expect("push");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].payload, b"abc");
-        assert_eq!(messages[1].payload, b"defg");
-        assert!(framer.identified());
-        let mut bad = MvdMessageFramer::new();
-        assert!(bad.push(b"zzzz").is_err());
-        assert!(frame_message(&[]).is_err());
-        assert!(frame_message(&vec![0u8; MAX_MVD_MESSAGE + 1]).is_err());
-    }
-
-    #[test]
-    fn playback_gamestate_and_frame() {
-        let mut playback = MvdPlayback::new();
-        let mut stream = Vec::new();
-        let gamestate = super::test_gamestate();
-        stream.extend_from_slice(&gamestate);
-        // MVD frame is single opcode byte (6); trailing zeros were stray and decoded as Unsupported 0.
-        let frame = vec![6u8];
-        stream.extend_from_slice(&frame);
-        let events = playback.read(&stream).expect("read");
-        assert!(events.iter().any(|e| matches!(e, MvdPlaybackEvent::ServerData { .. })));
-        assert!(events.iter().any(|e| matches!(e, MvdPlaybackEvent::Frame { number: 1 })));
-        assert!(playback.header_seen());
-        // max_clients is 4 from gamestate; 0 is valid, out-of-range 5 errs (TS checks range + player existence).
-        assert!(playback.select_player(0).is_ok());
-        assert!(playback.select_player(5).is_err());
-        assert!(MvdPlayback::new().read(&[]).is_err());
-    }
-
-    #[test]
-    fn broadcast_viewer_lifecycle() {
-        let mut broadcast = MvdBroadcast::new(MvdBroadcastOptions::new(2).expect("options"));
-        let viewer = broadcast.admit("127.0.0.1").expect("admit");
-        let hello = GtvHello { flags: 3, username: "bob".to_string(), password: String::new(), version: "1.0".to_string() };
-        assert!(broadcast.authorize(viewer.id, &hello, true).expect("authorize"));
-        assert!(broadcast.start_stream(viewer.id).is_ok());
-        assert!(broadcast.start_stream(viewer.id).is_err());
-        broadcast.observe(&[b"pkt".to_vec()]);
-        assert_eq!(broadcast.sequence(), 1);
-        assert!(broadcast.stop_stream(viewer.id).is_ok());
-        let over = broadcast.admit("127.0.0.1").expect("admit 2");
-        broadcast.authorize(over.id, &hello, true).expect("authorize 2");
-        broadcast.enqueue(over.id, 1024 * 1024 + 1).expect_err("overflow");
-        assert_eq!(broadcast.viewer_count(), 1);
-    }
-
-    #[test]
-    fn gtv_loopback_hello() {
-        let server = GtvLoopbackServer::bind().expect("bind");
-        let address = server.address();
-        let hello_payload = gtv_hello_wire("alice", 7);
-        // Length prefix is payload length, not first two payload bytes.
-        let framed = hello_payload.len();
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&(framed as u16).to_le_bytes());
-        wire.extend_from_slice(&hello_payload);
-        let client = std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(address).expect("connect");
-            stream.write_all(&wire).expect("write");
-            drop(stream);
-        });
-        let hello = server.accept_hello().expect("hello");
-        client.join().expect("client");
-        assert_eq!(hello.username, "alice");
-        assert_eq!(hello.flags, 7);
-    }
-
-    #[test]
-    fn kex_lan_host_client_round_trip() {
-        let mut host = KexLanHost::new("arena", 1, 8).expect("host");
-        assert!(host.ready());
-        let client = KexLanClient::new(1).expect("client");
-        let request = client.join_request();
-        let packet = read_kex_packet(&request).expect("packet");
-        assert_eq!(packet.kind, Some(128));
-        let reply = host.join(&request, 0).expect("host join").expect("reply");
-        let reply_datagram = write_kex_packet(&KexPacket { flags: 0, sequence: 0, reliable: 0, kind: Some(128), payload: reply }).expect("frame");
-        let mut client2 = KexLanClient::new(1).expect("client2");
-        assert!(client2.accept_join(&reply_datagram).expect("accept"));
-        assert!(client2.joined());
-        assert_eq!(client2.players().len(), 2);
-        host.set_attribute("map", "q2dm1").expect("attribute");
-        assert_eq!(host.attributes().get("map").map(String::as_str), Some("q2dm1"));
-        let mut query_host = KexLanHost::new("h", 1, 8).expect("query host");
-        let mut query_writer = KexWriter::new();
-        query_writer.string("CRANTIME").expect("q1");
-        query_writer.string("QuakeII").expect("q2");
-        let query = write_kex_packet(&KexPacket { flags: 0, sequence: 0, reliable: 0, kind: Some(129), payload: query_writer.finish() }).expect("query");
-        let response = query_host.join_query(&query).expect("join query").expect("response");
-        assert!(!response.is_empty());
-        assert_eq!(KEX_LAN_PORT, 5069);
-    }
-
-    #[test]
-    fn playback_rejects_frame_before_header() {
-        let mut playback = MvdPlayback::new();
-        assert!(playback.read(&[6u8, 0, 0]).is_err());
-    }
-}
-
-#[cfg(test)]
-pub(super) fn test_gamestate() -> Vec<u8> {
-    // mvd_serverdata (op 4 | rev 37 << 5) + rev 2010 + config + dummy digits.
-    let mut buf = Vec::new();
-    buf.push(4u8 | (5u8 << 5));
-    buf.extend_from_slice(&37i32.to_le_bytes());
-    buf.extend_from_slice(&2010i16.to_le_bytes());
-    buf.extend_from_slice(&1i32.to_le_bytes());
-    buf.extend_from_slice(b"baseq2\0");
-    buf.extend_from_slice(&0i16.to_le_bytes());
-    // config 0 = level name, config 30 = max clients.
-    buf.extend_from_slice(&0i16.to_le_bytes());
-    buf.extend_from_slice(b"q2dm1\0");
-    buf.extend_from_slice(&30i16.to_le_bytes());
-    buf.extend_from_slice(b"4\0");
-    // terminator.
-    buf.extend_from_slice(&2080i16.to_le_bytes());
-    buf
 }

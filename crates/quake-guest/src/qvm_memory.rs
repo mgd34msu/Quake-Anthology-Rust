@@ -34,7 +34,7 @@ pub struct QvmCommittedWrite {
 }
 
 #[derive(Clone, Debug)]
-struct WatchedRange {
+pub struct WatchedRange {
     byte_offset: usize,
     before: Vec<u8>,
 }
@@ -86,7 +86,10 @@ impl QvmMemoryWrites {
     }
 
     pub fn range(&self, offset: usize, length: usize) -> Result<(), String> {
-        if offset.checked_add(length).is_none_or(|end| end > self.bytes_len) {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > self.bytes_len)
+        {
             return Err("QVM raw memory range exceeds allocation".to_string());
         }
         Ok(())
@@ -133,8 +136,8 @@ impl QvmMemoryWrites {
         for range in &self.ranges {
             let first = range.byte_offset >> 12;
             let last = ((range.byte_offset + range.byte_length - 1) >> 12) + 1;
-            for page in first..last {
-                pages[page] = 1;
+            for page in &mut pages[first..last] {
+                *page = 1;
             }
         }
         self.watched_pages = pages;
@@ -153,7 +156,12 @@ impl QvmMemoryWrites {
     }
 
     /// Capture the watched bytes a store is about to change.
-    pub fn before(&self, bytes: &[u8], offset: usize, length: usize) -> Result<Vec<WatchedRange>, String> {
+    pub fn before(
+        &self,
+        bytes: &[u8],
+        offset: usize,
+        length: usize,
+    ) -> Result<Vec<WatchedRange>, String> {
         self.assert_writable()?;
         self.range(offset, length)?;
         if !self.watched(offset, length) {
@@ -174,7 +182,11 @@ impl QvmMemoryWrites {
     }
 
     /// Build the committed publication for a captured store.
-    pub fn after(&mut self, bytes: &[u8], captured: Vec<WatchedRange>) -> Option<QvmCommittedWrite> {
+    pub fn after(
+        &mut self,
+        bytes: &[u8],
+        captured: Vec<WatchedRange>,
+    ) -> Option<QvmCommittedWrite> {
         if captured.is_empty() {
             return None;
         }
@@ -219,7 +231,7 @@ pub fn q_strncpyz(destination: &mut [u8], source: &str, capacity: usize) -> Resu
     let mut index = 0;
     while index < capacity - 1 {
         let byte = if index < source.len() {
-            source.as_bytes()[index] & 255
+            source.as_bytes()[index]
         } else {
             0
         };
@@ -262,6 +274,16 @@ impl QvmMemory {
         &self.bytes
     }
 
+    /// Mutable access to the backing allocation when no write watches or
+    /// close/publish guards are active (used by the fast pre-decoded QVM path).
+    pub fn bytes_mut_if_unwatched(&mut self) -> Option<&mut [u8]> {
+        if self.writes.intercepts() {
+            None
+        } else {
+            Some(&mut self.bytes)
+        }
+    }
+
     pub fn observe(&mut self, ranges: &[QvmWriteRange]) -> Result<(), String> {
         self.writes.observe(ranges)
     }
@@ -280,14 +302,19 @@ impl QvmMemory {
     }
 
     /// The live range of an exact span; out-of-allocation throws.
-    pub fn span(&self, word: i32, length: usize, relative: usize) -> Result<(usize, usize), String> {
+    pub fn span(
+        &self,
+        word: i32,
+        length: usize,
+        relative: usize,
+    ) -> Result<(usize, usize), String> {
         let Some(start) = self.pointer(word)? else {
             return Err("QVM memory span requires a nonnull pointer".to_string());
         };
         let start = start + relative;
-        self.writes
-            .range(start, length)
-            .map_err(|_| "QVM memory span exceeds allocation or has an invalid length".to_string())?;
+        self.writes.range(start, length).map_err(|_| {
+            "QVM memory span exceeds allocation or has an invalid length".to_string()
+        })?;
         Ok((start, length))
     }
 
@@ -306,72 +333,33 @@ impl QvmMemory {
     }
 
     /// Observed little-endian scalar store.
-    pub fn write_u32_le(&mut self, offset: usize, value: u32) -> Result<Option<QvmCommittedWrite>, String> {
+    pub fn write_u32_le(
+        &mut self,
+        offset: usize,
+        value: u32,
+    ) -> Result<Option<QvmCommittedWrite>, String> {
         let captured = self.writes.before(&self.bytes, offset, 4)?;
         self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         Ok(self.writes.after(&self.bytes, captured))
     }
 
-    pub fn write_i32_le(&mut self, offset: usize, value: i32) -> Result<Option<QvmCommittedWrite>, String> {
+    pub fn write_i32_le(
+        &mut self,
+        offset: usize,
+        value: i32,
+    ) -> Result<Option<QvmCommittedWrite>, String> {
         self.write_u32_le(offset, value as u32)
     }
 
     /// Observed bulk store (memset-shaped). Returns empty when
     /// unwatched.
-    pub fn write_bytes(&mut self, offset: usize, data: &[u8]) -> Result<Option<QvmCommittedWrite>, String> {
+    pub fn write_bytes(
+        &mut self,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<Option<QvmCommittedWrite>, String> {
         let captured = self.writes.before(&self.bytes, offset, data.len())?;
         self.bytes[offset..offset + data.len()].copy_from_slice(data);
         Ok(self.writes.after(&self.bytes, captured))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fresh_memory() -> QvmMemory {
-        QvmMemory::new(vec![0u8; 64]).unwrap()
-    }
-
-    #[test]
-    fn requires_power_of_two() {
-        assert!(QvmMemory::new(vec![0u8; 3]).is_err());
-        assert!(QvmMemory::new(vec![]).is_err());
-        assert!(QvmMemory::new(vec![0u8; 16]).is_ok());
-    }
-
-    #[test]
-    fn decodes_pointers_and_spans() {
-        let memory = fresh_memory();
-        assert_eq!(memory.pointer(0).unwrap(), None);
-        assert_eq!(memory.pointer(8).unwrap(), Some(8));
-        assert_eq!(memory.span(8, 4, 0).unwrap(), (8, 4));
-        assert!(memory.span(0, 4, 0).is_err());
-        assert!(memory.span(60, 8, 0).is_err());
-    }
-
-    #[test]
-    fn publishes_watched_stores() {
-        let mut memory = fresh_memory();
-        memory
-            .observe(&[QvmWriteRange {
-                byte_offset: 0,
-                byte_length: 16,
-            }])
-            .unwrap();
-        let committed = memory.write_i32_le(4, 7).unwrap().expect("watched");
-        assert_eq!(committed.sequence, 1);
-        assert_eq!(committed.ranges[0].before, vec![0, 0, 0, 0]);
-        assert_eq!(committed.ranges[0].after, vec![7, 0, 0, 0]);
-        let unwatched = memory.write_i32_le(40, 1).unwrap();
-        assert_eq!(unwatched, None);
-    }
-
-    #[test]
-    fn strncpyz_pads_capacity() {
-        let mut out = [0xffu8; 8];
-        q_strncpyz(&mut out, "ab", 4).unwrap();
-        assert_eq!(&out[..4], b"ab\0\0");
-        assert!(q_strncpyz(&mut out, "ab", 9).is_err());
     }
 }

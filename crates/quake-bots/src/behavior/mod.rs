@@ -5,8 +5,9 @@
 //! Staged out (needs world providers / asset decoders): the brains
 //! proper, movement/routing, and chat sinks.
 
-pub mod assets;
 pub mod asset_files;
+pub mod assets;
+pub use asset_files::load_mounted_bot_asset_files;
 pub mod director;
 pub mod library;
 pub mod orders;

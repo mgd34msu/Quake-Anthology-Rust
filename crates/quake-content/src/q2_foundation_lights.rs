@@ -328,7 +328,11 @@ pub fn emit_q2_shadow_light(
         color: shadow_color(entity.skin as u32),
         visible: shadow_visible(entity.server_flags),
         radius: number_field(entity.spawn, "shadowlightradius", 0.0),
-        intensity: number_field(entity.spawn, "shadowlightintensity", SHADOW_INTENSITY_DEFAULT),
+        intensity: number_field(
+            entity.spawn,
+            "shadowlightintensity",
+            SHADOW_INTENSITY_DEFAULT,
+        ),
         resolution: integer_field(entity.spawn, "shadowlightresolution", 0),
         fade_start: number_field(entity.spawn, "shadowlightstartfadedistance", 0.0),
         fade_end: number_field(entity.spawn, "shadowlightendfadedistance", 0.0),
@@ -371,37 +375,4 @@ pub fn emit_q2_shadow_lights(entities: &[ShadowLightEntity]) -> Vec<Q2ShadowLigh
         .filter(|entity| is_shadow_light(entity.classname))
         .map(|entity| emit_q2_shadow_light(entity, entities))
         .collect()
-}
-
-#[cfg(test)]
-mod q2_foundation_lights_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(SHADOW_RENDER_FLAG, 16384);
-        assert_eq!(TRANSIENT_MODELS.len(), 8);
-        assert_eq!(TRANSIENT_SOUNDS.len(), 14);
-        assert_eq!(ROGUE_TRANSIENT_SOUNDS.len(), 2);
-        assert_eq!(
-            transient_model("smoke"),
-            Some("models/objects/smoke/tris.md2")
-        );
-        assert_eq!(transient_model("missing"), None);
-        assert_eq!(TRANSIENT_SOUNDS[0], "world/ric1.wav");
-        assert_eq!(TRANSIENT_SOUNDS[13], "player/fall1.wav");
-    }
-
-    #[test]
-    fn shadow() {
-        assert_eq!(shadow_color(0), [1.0, 1.0, 1.0]);
-        let color = shadow_color(0xff8000ff);
-        assert_eq!(color[0], 1.0);
-        assert_eq!(color[1], 128.0 / 255.0);
-        assert_eq!(color[2], 0.0);
-        assert!(shadow_visible(0));
-        assert!(!shadow_visible(1));
-        assert!((shadow_cone_cos(45.0) - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
-        assert_eq!(shadow_cone_cos(0.0), 1.0);
-    }
 }

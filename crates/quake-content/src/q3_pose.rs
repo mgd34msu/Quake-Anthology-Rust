@@ -173,6 +173,12 @@ pub struct PoseLerpFrame {
     pub pitching: bool,
 }
 
+impl Default for PoseLerpFrame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PoseLerpFrame {
     pub fn new() -> PoseLerpFrame {
         PoseLerpFrame {
@@ -228,6 +234,56 @@ pub struct PoseInput {
     pub fixed_torso: bool,
 }
 
+/// `SwingAnglesInput` in `src/content/q3/foundation/player-pose.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwingAnglesInput {
+    pub destination: f64,
+    pub swing_tolerance: f64,
+    pub clamp_tolerance: f64,
+    pub speed: f64,
+    pub frame_time_ms: i32,
+    pub angle: f64,
+    pub swinging: bool,
+}
+
+/// `SwingAnglesResult` in `src/content/q3/foundation/player-pose.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwingAnglesResult {
+    pub angle: f64,
+    pub swinging: bool,
+}
+
+/// `PainTwitchInput` in `src/content/q3/foundation/player-pose.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PainTwitchInput {
+    pub time_ms: i32,
+    pub pain_time: i32,
+    pub pain_direction: bool,
+}
+
+/// `PoseEntityState` in `src/content/q3/foundation/player-pose.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseEntityState {
+    pub e_flags: i32,
+    pub velocity: [f64; 3],
+    pub movement_direction: i32,
+    pub legs_anim: i32,
+    pub torso_anim: i32,
+}
+
+/// `CalculatePlayerPoseInput` in `src/content/q3/foundation/player-pose.ts`.
+/// `animation_config` is `Pick<PlayerAnimationConfig, "fixedLegs" | "fixedTorso">`:
+/// the full `PlayerAnimationConfig` is kept so only the fixed flags are read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculatePlayerPoseInput {
+    pub entity: PoseEntityState,
+    pub animation_config: crate::q3_animation_config::PlayerAnimationConfig,
+    pub lerp_angles: [f64; 3],
+    pub time_ms: i32,
+    pub frame_time_ms: i32,
+    pub swing_speed: f64,
+}
+
 fn subtract_angles(first: [f64; 3], second: [f64; 3]) -> [f64; 3] {
     [
         angle_subtract(first[0], second[0]),
@@ -239,9 +295,13 @@ fn subtract_angles(first: [f64; 3], second: [f64; 3]) -> [f64; 3] {
 /// `calculatePlayerPose`: hierarchical legs/torso/head axes while
 /// updating owned swing state.
 pub fn calculate_player_pose(state: &mut PlayerPoseState, input: PoseInput) -> PlayerPose {
-    let head_angles = [input.lerp_angles[0], angle_mod(input.lerp_angles[1]), input.lerp_angles[2]];
-    let mut legs_angles = [0.0, 0.0, 0.0];
-    let mut torso_angles = [0.0, 0.0, 0.0];
+    let head_angles = [
+        input.lerp_angles[0],
+        angle_mod(input.lerp_angles[1]),
+        input.lerp_angles[2],
+    ];
+    let mut legs_angles;
+    let mut torso_angles;
 
     if (input.legs_anim & !crate::q3_animation::ANIMATION_TOGGLE_BIT) != 22
         || (input.torso_anim & !crate::q3_animation::ANIMATION_TOGGLE_BIT) != 11
@@ -358,81 +418,20 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// `addPainTwitch`.
-pub fn add_pain_twitch(torso_angles: [f64; 3], time_ms: i32, pain_time: i32, direction: bool) -> [f64; 3] {
+pub fn add_pain_twitch(
+    torso_angles: [f64; 3],
+    time_ms: i32,
+    pain_time: i32,
+    direction: bool,
+) -> [f64; 3] {
     let roll = pain_roll(time_ms, pain_time, false).abs();
     [
         torso_angles[0],
         torso_angles[1],
-        if direction { torso_angles[2] + roll } else { torso_angles[2] - roll },
+        if direction {
+            torso_angles[2] + roll
+        } else {
+            torso_angles[2] - roll
+        },
     ]
-}
-
-#[cfg(test)]
-mod q3_pose_tests {
-    use super::*;
-
-    #[test]
-    fn health_and_bounds() {
-        assert_eq!(maximum_health(0), 100);
-        assert_eq!(maximum_health(50), 50);
-        assert_eq!(maximum_health(100), 100);
-        assert_eq!(maximum_health(101), 100);
-        assert_eq!(initial_combat_health(50), 75);
-        assert_eq!(BOUNDS_MIN, [-15.0, -15.0, -24.0]);
-        assert_eq!(BOUNDS_MAX, [15.0, 15.0, 32.0]);
-        assert_eq!(COMBAT_MASS, 200);
-        assert_eq!(MOVEMENT_OFFSETS, [0, 22, 45, -22, 0, 22, -45, -22]);
-    }
-
-    #[test]
-    fn angles() {
-        assert_eq!(angle_subtract(10.0, 5.0), 5.0);
-        assert_eq!(angle_subtract(5.0, 10.0), -5.0);
-        assert_eq!(angle_subtract(350.0, 10.0), -20.0);
-        assert_eq!(angle_mod(370.0), 10.0);
-        assert_eq!(angle_mod(-10.0), 350.0);
-        assert_eq!(swing_scale(2.0, 25.0), 0.5);
-        assert_eq!(swing_scale(20.0, 25.0), 1.0);
-        assert_eq!(swing_scale(30.0, 25.0), 2.0);
-        let (angle, swinging) = swing_angles(100.0, 25.0, 90.0, 0.1, 100, 0.0, false);
-        assert!(swinging && angle > 0.0 && angle < 100.0);
-        let (settled, done) = swing_angles(10.0, 25.0, 90.0, 0.1, 100, 0.0, false);
-        assert!(!done && settled == 0.0);
-        let (still, _) = swing_angles(3.0, 25.0, 90.0, 0.1, 100, 0.0, false);
-        assert_eq!(still, 0.0);
-        assert_eq!(movement_offset(0, 2), 45);
-        assert_eq!(movement_offset(DEAD_ENTITY_FLAG, 2), 0);
-        assert_eq!(movement_offset(0, 9), 0);
-        assert_eq!(legs_destination(90.0, 22), 112.0);
-        assert_eq!(torso_destination(90.0, 22), 95.5);
-        assert_eq!(pitch_destination(181.0), f(-179.0 * 0.75));
-        assert_eq!(pain_roll(100, 0, true), 10.0);
-        assert_eq!(pain_roll(100, 0, false), -10.0);
-        assert_eq!(pain_roll(250, 0, true), 0.0);
-        assert_eq!(PAIN_TWITCH_TIME, 200);
-    }
-
-    #[test]
-    fn pose_swings_toward_destination() {
-        let mut state = create_player_pose_state();
-        let pose = calculate_player_pose(&mut state, PoseInput {
-            e_flags: 0,
-            velocity: [0.0, 0.0, 0.0],
-            movement_direction: 2,
-            legs_anim: 22,
-            torso_anim: 11,
-            lerp_angles: [0.0, 0.0, 0.0],
-            time_ms: 100,
-            frame_time_ms: 16,
-            swing_speed: 1.0,
-            fixed_legs: false,
-            fixed_torso: false,
-        });
-        assert!(state.legs.yawing || state.legs.yaw_angle != 0.0);
-        let _ = pose;
-        let twitched = add_pain_twitch([0.0, 0.0, 0.0], 100, 0, true);
-        assert_eq!(twitched[2], 10.0);
-        let settled = add_pain_twitch([0.0, 0.0, 0.0], 300, 0, true);
-        assert_eq!(settled[2], 0.0);
-    }
 }

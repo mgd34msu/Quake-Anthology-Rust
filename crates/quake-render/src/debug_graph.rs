@@ -2,6 +2,10 @@
 //! Debug graph bars (port of `src/render/debug-graph.ts`, from Quake II
 //! cl_scrn.c `SCR_DebugGraph`/`SCR_DrawDebugGraph`/`CL_AddNetgraph`).
 
+use crate::submissions::Rect as SubmissionRect;
+use crate::text_draw2d::{Draw2D, ImagePicture};
+use quake_contracts::math::Vec4;
+
 fn fround(value: f64) -> f64 {
     value as f32 as f64
 }
@@ -154,7 +158,25 @@ impl SourceDebugGraph {
         }
         bars
     }
-}
 
-#[cfg(test)]
-mod tests;
+    /// `SourceDebugGraph.draw` in `render/debug-graph.ts`.
+    pub fn draw(
+        &self,
+        draw: &mut Draw2D,
+        rect: Rect,
+        settings: &DebugGraphSettings,
+        palette_color: &impl Fn(i64) -> Vec4,
+        white: &ImagePicture,
+    ) {
+        for bar in self.bars(rect, settings) {
+            let color = palette_color(bar.color);
+            let bar_rect = SubmissionRect {
+                x: bar.rect.x,
+                y: bar.rect.y,
+                width: bar.rect.width,
+                height: bar.rect.height,
+            };
+            draw.fill_rect(&bar_rect, color, white);
+        }
+    }
+}

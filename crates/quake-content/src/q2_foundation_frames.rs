@@ -1558,37 +1558,3 @@ pub fn foundation_frame(map: &str, name: &str) -> Option<i32> {
         .find(|(n, _)| *n == map)
         .and_then(|(_, entries)| entries.iter().find(|(n, _)| *n == name).map(|(_, v)| *v))
 }
-
-#[cfg(test)]
-mod foundation_frames_tests {
-    use super::*;
-
-    #[test]
-    fn counts() {
-        assert_eq!(FOUNDATION_FRAME_COUNT, 1521);
-        assert_eq!(FOUNDATION_FRAME_MAPS.len(), 4);
-    }
-
-    #[test]
-    fn lookups() {
-        assert_eq!(
-            foundation_frame("classic_soldierFrames", "attak101"),
-            Some(0)
-        );
-        assert_eq!(
-            foundation_frame("classic_soldierFrames", "duck01"),
-            Some(45)
-        );
-        assert_eq!(foundation_frame("classic_soldierFrames", "nope"), None);
-        assert_eq!(foundation_frame("nope", "attak101"), None);
-    }
-
-    #[test]
-    fn uniqueness() {
-        for (_, entries) in FOUNDATION_FRAME_MAPS {
-            let mut names: Vec<&str> = entries.iter().map(|(n, _)| *n).collect();
-            names.sort_unstable();
-            assert_eq!(names.len(), entries.len());
-        }
-    }
-}

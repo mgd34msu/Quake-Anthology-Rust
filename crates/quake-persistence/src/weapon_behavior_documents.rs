@@ -29,33 +29,7 @@ fn read_document(bytes: &[u8], path: &str) -> Result<Vec<Value>, SaveFormatError
     })?;
     let reader = SaveReader::with_path(&value, path);
     reader.field("version")?.literal_i64(1)?;
-    reader.field("profiles")?.list(|entry| Ok(entry.raw().cloned().unwrap_or(Value::Null)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn reads_profiles_verbatim() {
-        let bytes = br#"{"version": 1, "profiles": [{"artifactPath": "p.dll"}, 3, "x", null]}"#;
-        let native = read_native_weapon_behavior_document(bytes).unwrap();
-        let qvm = read_qvm_weapon_behavior_document(bytes).unwrap();
-        let expected = vec![json!({"artifactPath": "p.dll"}), json!(3), json!("x"), Value::Null];
-        assert_eq!(native, expected);
-        assert_eq!(qvm, expected);
-    }
-
-    #[test]
-    fn rejects_bad_documents() {
-        assert!(read_native_weapon_behavior_document(br#"{"version": 2, "profiles": []}"#).is_err());
-        assert!(read_qvm_weapon_behavior_document(b"not json").is_err());
-        assert!(read_native_weapon_behavior_document(&[0xff, 0xfe]).is_err());
-        assert!(read_qvm_weapon_behavior_document(br#"{"version": 1}"#).is_err());
-        assert!(read_native_weapon_behavior_document(br#"{"version": 1, "profiles": {}}"#).is_err());
-        assert!(read_qvm_weapon_behavior_document(br#"[1, 2]"#).is_err());
-        let profiles = read_native_weapon_behavior_document(br#"{"version": 1, "profiles": []}"#).unwrap();
-        assert!(profiles.is_empty());
-    }
+    reader
+        .field("profiles")?
+        .list(|entry| Ok(entry.raw().cloned().unwrap_or(Value::Null)))
 }

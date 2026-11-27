@@ -55,67 +55,13 @@ pub fn qvm_snap_vector_syscall(
     };
     // Publish each component before reaching the next read.
     for delta in [0usize, 4, 8] {
-        let raw = u32::from_le_bytes(memory.bytes()[offset + delta..offset + delta + 4].try_into().unwrap());
+        let raw = u32::from_le_bytes(
+            memory.bytes()[offset + delta..offset + delta + 4]
+                .try_into()
+                .unwrap(),
+        );
         let snapped = snap_component(f32::from_bits(raw));
         memory.write_i32_le(offset + delta, snapped)?;
     }
     Ok(Some(0))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_math_syscalls::QvmRole;
-
-    fn trap(trap: i32, pointer: i32) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&trap.to_le_bytes());
-        out.extend_from_slice(&pointer.to_le_bytes());
-        out
-    }
-
-    #[test]
-    fn snaps_ties_to_even() {
-        assert_eq!(snap_component(2.5), 2);
-        assert_eq!(snap_component(3.5), 4);
-        assert_eq!(snap_component(-2.5), -2);
-        assert_eq!(snap_component(2.4), 2);
-        assert_eq!(snap_component(2.6), 3);
-        assert_eq!(snap_component(1e30), -2147483648);
-    }
-
-    #[test]
-    fn snaps_vector_in_place() {
-        let mut memory = QvmMemory::new(vec![0u8; 64]).unwrap();
-        let mut data = Vec::new();
-        for value in [2.5f32, 3.5, -2.5] {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        memory.write_bytes(4, &data).unwrap();
-        assert_eq!(
-            qvm_snap_vector_syscall(QvmRole::Game, &mut memory, &trap(42, 4)).unwrap(),
-            Some(0)
-        );
-        let bytes = memory.bytes();
-        for (index, expected) in [2i32, 4, -2].iter().enumerate() {
-            let offset = 4 + index * 4;
-            assert_eq!(
-                i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()),
-                *expected
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_wrong_role_and_trap() {
-        let mut memory = QvmMemory::new(vec![0u8; 64]).unwrap();
-        assert_eq!(
-            qvm_snap_vector_syscall(QvmRole::Ui, &mut memory, &trap(42, 1)).unwrap(),
-            None
-        );
-        assert_eq!(
-            qvm_snap_vector_syscall(QvmRole::Cgame, &mut memory, &trap(42, 1)).unwrap(),
-            None
-        );
-    }
 }

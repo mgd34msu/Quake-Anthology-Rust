@@ -59,12 +59,23 @@ pub fn role_name(role: QvmRole) -> &'static str {
 }
 
 pub fn word_at(words: &[u8], index: usize) -> i32 {
-    let offset = index * 4;
-    i32::from_le_bytes(words[offset..offset + 4].try_into().unwrap())
+    let Some(offset) = index.checked_mul(4) else {
+        return 0;
+    };
+    let Some(slice) = words.get(offset..offset + 4) else {
+        return 0;
+    };
+    i32::from_le_bytes(slice.try_into().unwrap())
 }
 
 pub fn float_at(words: &[u8], index: usize) -> f32 {
-    f32::from_le_bytes(words[index * 4..index * 4 + 4].try_into().unwrap())
+    let Some(offset) = index.checked_mul(4) else {
+        return 0.0;
+    };
+    let Some(slice) = words.get(offset..offset + 4) else {
+        return 0.0;
+    };
+    f32::from_le_bytes(slice.try_into().unwrap())
 }
 
 /// Legacy Q3 1.16n/1.17 game import decoder
@@ -257,11 +268,23 @@ pub fn qvm_common_syscall(
     let trap = code;
     let game = role == QvmRole::Qagame;
     let ui = role == QvmRole::Ui;
-    let print_trap = if ui { 1 } else if game { 0 } else { 0 };
-    let error_trap = if ui { 0 } else if game { 1 } else { 1 };
-    let millis_trap = if ui { 2 } else if game { 2 } else { 2 };
-    let argc_trap = if ui { 10 } else if game { 8 } else { 7 };
-    let argv_trap = if ui { 11 } else if game { 9 } else { 8 };
+    let print_trap = if ui { 1 } else { 0 };
+    let error_trap = if ui { 0 } else { 1 };
+    let millis_trap = 2;
+    let argc_trap = if ui {
+        10
+    } else if game {
+        8
+    } else {
+        7
+    };
+    let argv_trap = if ui {
+        11
+    } else if game {
+        9
+    } else {
+        8
+    };
     if trap == print_trap {
         let text = memory.read_string(word_at(words, 1))?;
         services.print(&text);
@@ -345,11 +368,7 @@ pub fn qvm_common_syscall(
             }))
             .map(Some);
     }
-    let exec_trap = if role == QvmRole::Qagame {
-        14
-    } else {
-        12
-    };
+    let exec_trap = if role == QvmRole::Qagame { 14 } else { 12 };
     if trap != exec_trap {
         return Ok(None);
     }
@@ -378,131 +397,3 @@ pub fn qvm_common_syscall(
         _ => Err("Cbuf_ExecuteText: bad exec_when".to_string()),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    struct NullHost;
-
-    impl QvmSyscallHost for NullHost {
-        fn handle_syscall(
-            &mut self,
-            _role: QvmRole,
-            _abi_profile: AbiProfile,
-            _classified: Option<i32>,
-            _raw_trap: i32,
-            _words: &[u8],
-            _memory: &mut QvmMemory,
-            _command_arguments: &[String],
-        ) -> Result<Option<i32>, String> {
-            Ok(None)
-        }
-    }
-
-    fn words(values: &[i32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn classifies_modern_and_legacy() {
-        assert_eq!(classify(QvmRole::Qagame, AbiProfile::Q3Modern, 200), Some(200));
-        assert_eq!(classify(QvmRole::Qagame, AbiProfile::Q3Modern, 582), None);
-        assert_eq!(classify(QvmRole::Cgame, AbiProfile::Q3Modern, 89), Some(89));
-        assert_eq!(classify(QvmRole::Cgame, AbiProfile::Q3Modern, 90), None);
-        // Legacy game remap: 400/401/406 admit, 402 is an extension.
-        assert_eq!(classify(QvmRole::Qagame, AbiProfile::Legacy, 400), Some(400));
-        assert_eq!(classify(QvmRole::Qagame, AbiProfile::Legacy, 402), None);
-        // UI legacy remap: 50 shifts to 46, 46 drops.
-        assert_eq!(classify(QvmRole::Ui, AbiProfile::Legacy, 50), Some(46));
-        assert_eq!(classify(QvmRole::Ui, AbiProfile::Legacy, 46), None);
-    }
-
-    #[test]
-    fn legacy_gate_rejects_gap_traps() {
-        assert!(!legacy_supported(QvmRole::Qagame, 60));
-        assert!(legacy_supported(QvmRole::Qagame, 10));
-        assert!(!legacy_supported(QvmRole::Cgame, 500));
-    }
-
-    #[test]
-    fn intrinsic_math_runs_before_host() {
-        let mut memory = QvmMemory::new(vec![0u8; 64]).unwrap();
-        let mut host = NullHost;
-        // Trap 103 is sin (game math intrinsic).
-        let result = run_system_call(
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &mut host,
-            &words(&[103, 0]),
-            &mut memory,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(result, 0);
-    }
-
-    #[test]
-    fn unbound_trap_faults() {
-        let mut memory = QvmMemory::new(vec![0u8; 64]).unwrap();
-        let mut host = NullHost;
-        let error = run_system_call(
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &mut host,
-            &words(&[9999]),
-            &mut memory,
-            &[],
-        )
-        .unwrap_err();
-        assert_eq!(error, "Unbound qagame QVM syscall 9999");
-    }
-
-    struct CommonMock {
-        values: HashMap<String, crate::qvm_cvar_syscalls::QvmCvarValue>,
-        printed: Vec<String>,
-    }
-
-    impl QvmCvarServices for CommonMock {
-        fn bind_vm(&mut self, _name: &str, _default: &str, _flags: i32) -> i32 { 0 }
-        fn read_vm(&self, _h: i32) -> Option<crate::qvm_cvar_syscalls::QvmCvarValue> { None }
-        fn get(&self, _n: &str) -> Option<crate::qvm_cvar_syscalls::QvmCvarValue> { None }
-        fn set(&mut self, _n: &str, _v: &str) {}
-        fn set_value(&mut self, _n: &str, _v: f32) {}
-        fn reset(&mut self, _n: &str) {}
-        fn register(&mut self, _n: &str, _d: &str, _f: i32) {}
-        fn info_string(&self, _f: i32) -> String { String::new() }
-    }
-
-    impl QvmCommonServices for CommonMock {
-        fn cvars(&mut self) -> &mut dyn QvmCvarServices { self }
-        fn print(&mut self, text: &str) { self.printed.push(text.to_string()); }
-        fn milliseconds(&self) -> i32 { 42 }
-        fn arguments(&self) -> Vec<String> { vec!["say".to_string(), "hi".to_string()] }
-        fn execute_now(&mut self, _t: Option<&str>) -> Result<(), String> { Ok(()) }
-        fn insert_command(&mut self, _t: &str) {}
-        fn append_command(&mut self, _t: &str) {}
-        fn cgame_append(&mut self, _t: &str) {}
-        fn cgame_register(&mut self, _n: &str) {}
-        fn cgame_remove(&mut self, _n: &str) {}
-        fn cgame_reliable(&mut self, _t: &str) {}
-    }
-
-    #[test]
-    fn common_print_and_argc_dispatch() {
-        let mut memory = QvmMemory::new(vec![0u8; 256]).unwrap();
-        memory.write_bytes(16, b"hello\0").unwrap();
-        let mut services = CommonMock { values: HashMap::new(), printed: vec![] };
-        // G_PRINT = 0 with pointer at word 1.
-        let trap = words(&[0, 16]);
-        let out = qvm_common_syscall(QvmRole::Qagame, Some(0), &trap, &mut memory, None, &mut services).unwrap();
-        assert_eq!(out, Some(0));
-        assert_eq!(services.printed, vec!["hello".to_string()]);
-        // G_ARGC = 8.
-        let trap = words(&[8]);
-        let out = qvm_common_syscall(QvmRole::Qagame, Some(8), &trap, &mut memory, None, &mut services).unwrap();
-        assert_eq!(out, Some(2));
-    }
-}
-

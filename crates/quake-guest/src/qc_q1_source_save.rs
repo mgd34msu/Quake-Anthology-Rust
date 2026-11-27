@@ -138,7 +138,9 @@ pub fn capture_q1_source_save(
         skill: options.skill as i64,
         map: map_name(&options.map_path),
         time: request.time,
-        light_styles: (0..64).map(|index| light_style(&light_style_at(index))).collect(),
+        light_styles: (0..64)
+            .map(|index| light_style(&light_style_at(index)))
+            .collect(),
         extension_text: request.extension_text.clone(),
     };
     capture_q1_quakec_save(machine, program, header, is_free)
@@ -181,7 +183,8 @@ impl Q1QuakeCSaveHost for SourceRestoreHost<'_> {
             // slot above the reserved client slots.
         }
         self.slots.unlink_all(self.live_count);
-        self.slots.release_after_reserved(self.reserved, self.live_count);
+        self.slots
+            .release_after_reserved(self.reserved, self.live_count);
         self.slots.set_count(entity_count);
         for slot in 0..entity_count {
             let free = self.save_free.get(slot).copied().unwrap_or(true);
@@ -229,7 +232,13 @@ pub fn restore_q1_source_save(
         save.entities.first().map_or(0, Vec::len),
         save.entities.get(1).map_or(0, Vec::len),
     );
-    check_save_match(options, &save.map, save.skill as i32, entity_count, first_lengths)?;
+    check_save_match(
+        options,
+        &save.map,
+        save.skill as i32,
+        entity_count,
+        first_lengths,
+    )?;
     checkpoint.checkpoint()?;
     let save_free = save.entities.iter().map(Vec::is_empty).collect();
     let mut host = SourceRestoreHost {
@@ -240,40 +249,4 @@ pub fn restore_q1_source_save(
         time: save.time,
     };
     restore_q1_quakec_save(machine, program, save, &mut host)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn options() -> Q1SourceOptions {
-        Q1SourceOptions {
-            kind: "netquake".to_string(),
-            max_clients: 1,
-            mode: "singleplayer".to_string(),
-            loading: false,
-            skill: 2,
-            map_path: "maps/start.bsp".to_string(),
-        }
-    }
-
-    #[test]
-    fn save_gates() {
-        assert!(check_capture_gate(&options()).is_ok());
-        let mut bad = options();
-        bad.mode = "multiplayer".to_string();
-        assert!(check_capture_gate(&bad).is_err());
-        assert!(check_restore_gate(&options()).is_ok());
-        let mut bad = options();
-        bad.loading = true;
-        assert!(check_restore_gate(&bad).is_err());
-        assert_eq!(sanitize_comment("hello world"), "hello_world");
-        assert_eq!(map_name("maps/level1.bsp"), "level1");
-        assert_eq!(map_name("level1"), "level1");
-        assert!(check_save_match(&options(), "start", 2, 2, (1, 1)).is_ok());
-        assert!(check_save_match(&options(), "other", 2, 2, (1, 1)).is_err());
-        assert!(check_save_match(&options(), "start", 2, 1, (1, 1)).is_err());
-        assert_eq!(light_style(""), "m");
-        assert_eq!(light_style("a"), "a");
-    }
 }

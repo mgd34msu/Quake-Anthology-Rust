@@ -111,6 +111,3 @@ fn error_text(error: &quake_formats::palette::PaletteError) -> String {
         quake_formats::palette::PaletteError::Range { message } => format!("RangeError:{message}"),
     }
 }
-
-#[cfg(test)]
-mod tests;

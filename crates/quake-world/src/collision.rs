@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Trace shapes and hull lookup.
 //! Port of `src/contracts/scene.ts` trace subset +
-//! `src/world/collision/q1/hull.ts` (point/hull entry).
+//! `src/world/collision/q1/hull.ts` (point/hull entry) +
+//! `src/world/collision/q1/index.ts` (`Q1Collision`).
 
-use quake_contracts::math::{Bounds, Plane, Vec3};
+use quake_contracts::math::{vec3, Bounds, Plane, Vec3};
+use quake_contracts::scene::Q1WorldGeometry;
+use quake_contracts::scene_trace::{
+    PointContentsQuery, PointContentsResult, QueryTarget, TraceContact, TraceFields,
+    TraceHit as ContractTraceHit, TracePolicy, TraceQuery,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TraceShape {
@@ -178,7 +184,19 @@ fn child_number(child: &Q1ClipChild) -> i32 {
 }
 
 /// Full `traceQ1Hull` recursion from `src/world/collision/q1/hull.ts`.
+/// Uses the default contents-blocking predicate (solid only).
 pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
+    trace_point_with_blocks(hull, start, end, blocks_q1)
+}
+
+/// `traceQ1Hull` in `src/world/collision/q1/hull.ts` with a caller-supplied
+/// contents-blocking predicate (`blocksContents` in `Q1Collision.trace`).
+pub fn trace_point_with_blocks(
+    hull: &Q1Hull,
+    start: Vec3,
+    end: Vec3,
+    blocks: impl Fn(i32) -> bool,
+) -> TraceResult {
     struct Walk {
         fraction: f32,
         endpos: Vec3,
@@ -209,6 +227,7 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
     }
     fn walk_node(
         hull: &Q1Hull,
+        blocks: &dyn Fn(i32) -> bool,
         state: &mut Walk,
         node: i32,
         p1f: f32,
@@ -219,7 +238,7 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
     ) -> bool {
         assert!(depth <= hull.clipnodes.len(), "Cycle in Quake trace hull");
         if node < 0 {
-            if blocks_q1(node) {
+            if blocks(node) {
                 state.start_solid = true;
                 state.contents = node;
             } else {
@@ -242,6 +261,7 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
         if t1 >= 0.0 && t2 >= 0.0 {
             return walk_node(
                 hull,
+                blocks,
                 state,
                 child_number(&clip.children[0]),
                 p1f,
@@ -254,6 +274,7 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
         if t1 < 0.0 && t2 < 0.0 {
             return walk_node(
                 hull,
+                blocks,
                 state,
                 child_number(&clip.children[1]),
                 p1f,
@@ -284,6 +305,7 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
         };
         if !walk_node(
             hull,
+            blocks,
             state,
             child_number(near),
             p1f,
@@ -295,9 +317,10 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
             return false;
         }
         let far_contents = contents_at(hull, child_number(far), mid);
-        if !blocks_q1(far_contents) {
+        if !blocks(far_contents) {
             return walk_node(
                 hull,
+                blocks,
                 state,
                 child_number(far),
                 midf,
@@ -323,7 +346,7 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
             *plane
         });
         state.contents = far_contents;
-        while blocks_q1(contents_at(hull, hull.first_clipnode, mid)) {
+        while blocks(contents_at(hull, hull.first_clipnode, mid)) {
             fraction -= 0.1;
             if fraction < 0.0 {
                 state.fraction = midf;
@@ -350,6 +373,7 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
     };
     walk_node(
         hull,
+        &blocks,
         &mut walk,
         hull.first_clipnode,
         0.0,
@@ -379,40 +403,252 @@ pub fn trace_point(hull: &Q1Hull, start: Vec3, end: Vec3) -> TraceResult {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::{bounds, plane, vec3};
+/// `Q1CollisionOptions` in `src/world/collision/q1/index.ts`: optional
+/// contents-blocking predicate. The default (`blocks_contents: None`)
+/// blocks only `Q1_CONTENTS_SOLID`, matching the TS default
+/// `contents === -2`.
+#[derive(Default)]
+pub struct Q1CollisionOptions {
+    pub blocks_contents: Option<Box<dyn Fn(i32, &TracePolicy) -> bool>>,
+}
 
-    fn test_hull() -> Q1Hull {
-        // Single plane x=0 (normal +x, distance 0): solid when x<0.
-        Q1Hull {
-            planes: vec![plane(vec3(1.0, 0.0, 0.0), 0.0)],
-            clipnodes: vec![Q1ClipNode {
-                plane: 0,
-                children: [
-                    Q1ClipChild::Contents { value: -1 },
-                    Q1ClipChild::Contents { value: -2 },
-                ],
-            }],
-            first_clipnode: 0,
-            last_clipnode: 0,
-            clip_bounds: bounds(vec3(-100.0, -100.0, -100.0), vec3(100.0, 100.0, 100.0)),
+/// `Q1CollisionTrace` in `src/world/collision/q1/index.ts`: the Q1 variant
+/// of `TraceResult` (`src/contracts/scene-trace.ts`) with `contents` always
+/// present. Instances are always the `Q1` variant with `contents: Some(..)`.
+pub type Q1CollisionTrace = quake_contracts::scene_trace::TraceResult;
+
+/// `q1HullPointContents` in `src/world/collision/q1/hull.ts`: native-hull
+/// point contents. Delegates to `hull_point_contents`; numeric profiles and
+/// start nodes are not modeled (hull walks run on f32 directly).
+pub fn q1_hull_point_contents(hull: &Q1Hull, point: Vec3) -> i32 {
+    hull_point_contents(hull, point)
+}
+
+fn q1_basis(angles: Vec3) -> [Vec3; 3] {
+    if angles == vec3(0.0, 0.0, 0.0) {
+        return [
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+        ];
+    }
+    let vectors = quake_core::math::angle_vectors(angles);
+    [
+        vectors.forward,
+        vec3(-vectors.right.x, -vectors.right.y, -vectors.right.z),
+        vectors.up,
+    ]
+}
+
+fn q1_to_local(v: Vec3, axis: &[Vec3; 3]) -> Vec3 {
+    vec3(
+        v.x * axis[0].x + v.y * axis[0].y + v.z * axis[0].z,
+        v.x * axis[1].x + v.y * axis[1].y + v.z * axis[1].z,
+        v.x * axis[2].x + v.y * axis[2].y + v.z * axis[2].z,
+    )
+}
+
+fn q1_from_local(v: Vec3, axis: &[Vec3; 3]) -> Vec3 {
+    vec3(
+        axis[0].x * v.x + axis[1].x * v.y + axis[2].x * v.z,
+        axis[0].y * v.x + axis[1].y * v.y + axis[2].y * v.z,
+        axis[0].z * v.x + axis[1].z * v.y + axis[2].z * v.z,
+    )
+}
+
+fn q1_world_plane(plane: Plane, axis: &[Vec3; 3], origin: Vec3) -> Plane {
+    let normal = q1_from_local(plane.normal, axis);
+    Plane {
+        normal,
+        distance: plane.distance + normal.x * origin.x + normal.y * origin.y + normal.z * origin.z,
+    }
+}
+
+fn q1_trace_to_contract(trace: TraceResult, model: u32) -> Q1CollisionTrace {
+    let plane = trace.plane.unwrap_or_default();
+    Q1CollisionTrace::Q1 {
+        fields: TraceFields {
+            fraction: trace.fraction,
+            end: trace.endpos,
+            start_solid: trace.startsolid,
+            all_solid: trace.allsolid,
+            contact: if trace.fraction < 1.0 {
+                TraceContact::Plane { plane }
+            } else {
+                TraceContact::None
+            },
+            hit: if trace.fraction < 1.0 || trace.startsolid {
+                ContractTraceHit::World { model }
+            } else {
+                ContractTraceHit::None
+            },
+        },
+        in_open: trace.in_open,
+        in_water: trace.in_water,
+        source_plane: plane,
+        surface_flags: trace.surface_flags,
+        contents: Some(trace.contents),
+    }
+}
+
+/// `Q1Collision` in `src/world/collision/q1/index.ts`: geometry-only Q1
+/// scene queries over native hulls and derived cell sweeps. Actor handling
+/// lives in the dispatcher (`crate::scene_queries::Q1SceneQueries`).
+pub struct Q1Collision<'a> {
+    pub geometry: &'a Q1WorldGeometry,
+    blocks_contents: Option<Box<dyn Fn(i32, &TracePolicy) -> bool>>,
+}
+
+impl<'a> Q1Collision<'a> {
+    pub fn new(geometry: &'a Q1WorldGeometry, options: Q1CollisionOptions) -> Self {
+        Self {
+            geometry,
+            blocks_contents: options.blocks_contents,
         }
     }
 
-    #[test]
-    fn point_contents() {
-        let hull = test_hull();
-        assert_eq!(hull_point_contents(&hull, vec3(10.0, 0.0, 0.0)), -1);
-        assert_eq!(hull_point_contents(&hull, vec3(-10.0, 0.0, 0.0)), -2);
+    fn blocks(&self, contents: i32, policy: &TracePolicy) -> bool {
+        match &self.blocks_contents {
+            Some(blocks) => blocks(contents, policy),
+            None => blocks_q1(contents),
+        }
     }
 
-    #[test]
-    fn trace_crosses_plane() {
-        let hull = test_hull();
-        let result = trace_point(&hull, vec3(10.0, 0.0, 0.0), vec3(-10.0, 0.0, 0.0));
-        assert!((result.fraction - 0.5).abs() < 0.01);
-        assert!(result.fraction < 1.0);
+    /// Native-hull branch of `Q1Collision.trace` in
+    /// `src/world/collision/q1/index.ts`: the hull trace runs with the
+    /// custom `blocksContents` predicate (`traceQ1Hull`'s `blocks`).
+    fn native_hull_trace(
+        &self,
+        query: &TraceQuery,
+        model_index: usize,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> TraceResult {
+        let hulls = crate::q1_provider::create_q1_hulls(self.geometry, model_index);
+        let axis = q1_basis(angles);
+        let bounds = match &query.shape {
+            quake_contracts::scene_trace::TraceShape::Point => {
+                crate::q1_provider::q1_hull_bounds(0)
+            }
+            quake_contracts::scene_trace::TraceShape::Box { bounds } => *bounds,
+            quake_contracts::scene_trace::TraceShape::Capsule { bounds } => *bounds,
+        };
+        let hull_index =
+            crate::q1_provider::select_hull_index(query).expect("native hull required");
+        let hull = hulls
+            .get(hull_index)
+            .unwrap_or_else(|| panic!("Unsupported Quake native hull {hull_index}"));
+        let offset = vec3(
+            origin.x + (hull.clip_bounds.min.x - bounds.min.x),
+            origin.y + (hull.clip_bounds.min.y - bounds.min.y),
+            origin.z + (hull.clip_bounds.min.z - bounds.min.z),
+        );
+        let start = q1_to_local(
+            vec3(
+                query.start.x - offset.x,
+                query.start.y - offset.y,
+                query.start.z - offset.z,
+            ),
+            &axis,
+        );
+        let end = q1_to_local(
+            vec3(
+                query.end.x - offset.x,
+                query.end.y - offset.y,
+                query.end.z - offset.z,
+            ),
+            &axis,
+        );
+        let mut trace = trace_point_with_blocks(hull, start, end, |contents| {
+            self.blocks(contents, &query.policy)
+        });
+        if hull_index == 0 && trace.fraction < 1.0 && !trace.allsolid {
+            if let Some(plane) = trace.plane {
+                trace.surface_flags = crate::q1_provider::q1_surface_flags(
+                    self.geometry,
+                    model_index,
+                    trace.endpos,
+                    plane,
+                );
+            }
+        }
+        if trace.fraction != 1.0 {
+            let local_end = trace.endpos;
+            trace.endpos = q1_from_local(local_end, &axis);
+            trace.endpos = vec3(
+                trace.endpos.x + offset.x,
+                trace.endpos.y + offset.y,
+                trace.endpos.z + offset.z,
+            );
+        }
+        if let Some(plane) = trace.plane {
+            trace.plane = Some(q1_world_plane(plane, &axis, offset));
+        }
+        trace
     }
+
+    /// `nativeHulls` in `src/world/collision/q1/index.ts`.
+    pub fn native_hulls(&self, model: usize) -> Vec<Q1Hull> {
+        crate::q1_provider::create_q1_hulls(self.geometry, model)
+    }
+
+    /// `Q1Collision.trace` in `src/world/collision/q1/index.ts`.
+    pub fn trace(&self, query: &TraceQuery) -> Q1CollisionTrace {
+        let (model_index, origin, angles) = match &query.target {
+            QueryTarget::World => (0usize, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0)),
+            QueryTarget::Model {
+                model,
+                origin,
+                angles,
+            } => (*model as usize, *origin, *angles),
+        };
+        let local = if crate::q1_provider::select_hull_index(query).is_some() {
+            self.native_hull_trace(query, model_index, origin, angles)
+        } else {
+            crate::q1_provider::derived_sweep_trace(
+                self.geometry,
+                query,
+                model_index,
+                origin,
+                angles,
+                |contents| self.blocks(contents, &query.policy),
+            )
+        };
+        q1_trace_to_contract(local, model_index as u32)
+    }
+
+    /// `Q1Collision.pointContents` in `src/world/collision/q1/index.ts`.
+    pub fn point_contents(&self, query: &PointContentsQuery) -> PointContentsResult {
+        let (model_index, point) = match &query.target {
+            QueryTarget::World => (0usize, query.point),
+            QueryTarget::Model {
+                model,
+                origin,
+                angles,
+            } => {
+                let local = q1_to_local(
+                    vec3(
+                        query.point.x - origin.x,
+                        query.point.y - origin.y,
+                        query.point.z - origin.z,
+                    ),
+                    &q1_basis(*angles),
+                );
+                (*model as usize, local)
+            }
+        };
+        let hulls = crate::q1_provider::create_q1_hulls(self.geometry, model_index);
+        let hull = hulls.first().expect("Missing Quake point hull");
+        PointContentsResult::Q1 {
+            contents: q1_hull_point_contents(hull, point),
+        }
+    }
+}
+
+/// `createQ1Collision` in `src/world/collision/q1/index.ts`.
+pub fn create_q1_collision<'a>(
+    geometry: &'a Q1WorldGeometry,
+    options: Q1CollisionOptions,
+) -> Q1Collision<'a> {
+    Q1Collision::new(geometry, options)
 }

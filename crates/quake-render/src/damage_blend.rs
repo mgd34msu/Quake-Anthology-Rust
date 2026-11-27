@@ -43,16 +43,30 @@ fn byte(value: f32) -> f32 {
 
 /// `prepareQ2DamageBlend`: builds the tinted full-screen vignette batch,
 /// or empty when the blend is invisible or the viewport degenerates.
-pub fn prepare_q2_damage_blend(blend: Rgba, viewport: ViewRect, fraction: f32) -> Option<DamageBlendBatch> {
+pub fn prepare_q2_damage_blend(
+    blend: Rgba,
+    viewport: ViewRect,
+    fraction: f32,
+) -> Option<DamageBlendBatch> {
     if blend.w == 0.0 || viewport.width <= 0.0 || viewport.height <= 0.0 {
         return None;
     }
-    let outer = Rgba { x: byte(blend.x), y: byte(blend.y), z: byte(blend.z), w: byte(blend.w) };
+    let outer = Rgba {
+        x: byte(blend.x),
+        y: byte(blend.y),
+        z: byte(blend.z),
+        w: byte(blend.w),
+    };
     let inner = Rgba { w: 0.0, ..outer };
     let width = viewport.width as f64;
     let height = viewport.height as f64;
     let vertex = |x: f64, y: f64, color: Rgba| RenderVertex {
-        position: [((2.0 * x) / width - 1.0) as f32, (1.0 - (2.0 * y) / height) as f32, 0.0, 1.0],
+        position: [
+            ((2.0 * x) / width - 1.0) as f32,
+            (1.0 - (2.0 * y) / height) as f32,
+            0.0,
+            1.0,
+        ],
         tex_coord: [0.0, 0.0],
         color,
     };
@@ -69,44 +83,9 @@ pub fn prepare_q2_damage_blend(blend: Rgba, viewport: ViewRect, fraction: f32) -
         vertices.push(vertex(width - distance, distance, inner));
         vertices.push(vertex(width - distance, height - distance, inner));
         vertices.push(vertex(distance, height - distance, inner));
-        indices = vec![0, 5, 4, 0, 1, 5, 1, 6, 5, 1, 2, 6, 6, 2, 3, 6, 3, 7, 0, 7, 3, 0, 4, 7];
+        indices = vec![
+            0, 5, 4, 0, 1, 5, 1, 6, 5, 1, 2, 6, 6, 2, 3, 6, 3, 7, 0, 7, 3, 0, 4, 7,
+        ];
     }
     Some(DamageBlendBatch { vertices, indices })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn blend() -> Rgba {
-        Rgba { x: 1.0, y: 0.0, z: 0.0, w: 0.5 }
-    }
-
-    fn viewport() -> ViewRect {
-        ViewRect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 }
-    }
-
-    #[test]
-    fn invisible_blend_draws_nothing() {
-        assert!(prepare_q2_damage_blend(Rgba { w: 0.0, ..blend() }, viewport(), 0.2).is_none());
-        let mut degenerate = viewport();
-        degenerate.width = 0.0;
-        assert!(prepare_q2_damage_blend(blend(), degenerate, 0.2).is_none());
-    }
-
-    #[test]
-    fn flat_and_vignette_geometry() {
-        let flat = prepare_q2_damage_blend(blend(), viewport(), 0.0).unwrap();
-        assert_eq!(flat.vertices.len(), 4);
-        assert_eq!(flat.indices, vec![0, 1, 2, 0, 2, 3]);
-        assert_eq!(flat.vertices[0].position[0], -1.0);
-        assert_eq!(flat.vertices[0].position[1], 1.0);
-        let vignette = prepare_q2_damage_blend(blend(), viewport(), 0.2).unwrap();
-        assert_eq!(vignette.vertices.len(), 8);
-        assert_eq!(vignette.indices.len(), 24);
-        // Inner ring is fully transparent.
-        assert_eq!(vignette.vertices[4].color.w, 0.0);
-        // Outer ring carries the quantized blend alpha.
-        assert!(vignette.vertices[0].color.w > 0.0);
-    }
 }

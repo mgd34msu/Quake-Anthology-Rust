@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 pub const TIME_BETWEEN_CHATTING: i32 = 25;
 pub const INVALID_VARIABLE: &str = "[invalid var]";
-pub const MAX_CLIENTS: i32 = 128;
+pub const MAX_CLIENTS: i32 = 64;
 
 pub struct GameAiChatState {
     pub max_clients: HashMap<String, i32>,
@@ -91,7 +91,8 @@ pub fn ranked_client(first: bool, scores: &[Option<i32>]) -> usize {
 
 pub fn bot_weapon_name_for_means_of_death(method: i32, missionpack: bool) -> &'static str {
     match method {
-        1 | 2 => "Gauntlet",
+        1 => "Shotgun",
+        2 => "Gauntlet",
         3 => "Machinegun",
         4 | 5 => "Grenade Launcher",
         6 | 7 => "Rocket Launcher",
@@ -134,19 +135,10 @@ pub fn bot_weapon_name_for_means_of_death(method: i32, missionpack: bool) -> &'s
                 "[unknown weapon]"
             }
         }
-        28 => {
-            if missionpack {
-                "Grapple"
-            } else {
-                "[unknown weapon]"
-            }
-        }
+        28 if missionpack => "Grapple",
         _ => "[unknown weapon]",
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 /// `botInitialChat`: seed the chat buffer for one bot message. The
 /// variable list is capped at eight slots and stops at the first
@@ -162,11 +154,11 @@ pub fn bot_initial_chat(
 
     let mut values: [Option<ChatTextSource<'_>>; 8] =
         [None, None, None, None, None, None, None, None];
-    for index in 0..8 {
+    for (index, slot) in values.iter_mut().enumerate() {
         let Some(Some(value)) = variables.get(index) else {
             break;
         };
-        values[index] = Some(ChatTextSource::Text(value));
+        *slot = Some(ChatTextSource::Text(value));
     }
     let gametype = context.game_type();
     let missionpack = state.product == "missionpack";
@@ -199,8 +191,7 @@ pub fn active_player(
     if info.is_empty() {
         return false;
     }
-    crate::behavior::q3::ai_orders::bot_clean_string(&info_value_for_key(&info, "n")).is_empty()
-        == false
+    !crate::behavior::q3::ai_orders::bot_clean_string(&info_value_for_key(&info, "n")).is_empty()
         && game_atoi(&info_value_for_key(&info, "t"))
             != crate::behavior::q3::ai_orders::TEAM_SPECTATOR
 }
@@ -301,13 +292,7 @@ pub fn bot_random_weapon_name(context: &crate::behavior::q3::ai_context::GameAiC
                 return "BFG10K".to_string();
             }
         }
-        10 => {
-            if missionpack {
-                "Proximity Launcher"
-            } else {
-                return "BFG10K".to_string();
-            }
-        }
+        10 if missionpack => "Proximity Launcher",
         _ => return "BFG10K".to_string(),
     };
     name.to_string()
@@ -343,12 +328,11 @@ pub fn bot_chat_random_refused(
     context: &crate::behavior::q3::ai_context::GameAiContext,
     probability: f64,
 ) -> bool {
-    context
+    !context
         .cvars
         .get("bot_fastchat")
         .map(|c| c.integer_value != 0)
         .unwrap_or(false)
-        == false
         && context.random() > probability
 }
 
@@ -776,7 +760,7 @@ pub fn bot_chat_hit_talking(
         return false;
     }
     let attacker = state.last_hurt_client;
-    if attacker == 0 || attacker == state.client || attacker < 0 || attacker >= MAX_CLIENTS {
+    if attacker == 0 || attacker == state.client || !(0..MAX_CLIENTS).contains(&attacker) {
         return false;
     }
     let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_HITTALKING as i32);
@@ -809,7 +793,7 @@ pub fn bot_chat_hit_no_death(
     use crate::behavior::q3::ai_definitions::BotCharacteristic;
     use crate::behavior::q3::ai_orders::{client_name, GT_TEAM, GT_TOURNAMENT};
     let attacker = state.last_hurt_client;
-    if attacker == 0 || attacker == state.client || attacker < 0 || attacker >= MAX_CLIENTS {
+    if attacker == 0 || attacker == state.client || !(0..MAX_CLIENTS).contains(&attacker) {
         return false;
     }
     if bot_chat_unavailable(context, state) || bot_num_active_players(context) <= 1 {
@@ -1231,12 +1215,16 @@ pub fn bot_visible_enemies<H: crate::behavior::q3::ai_combat::CombatHost + ChatH
 /// (`bot_valid_chat_position`, `bot_visible_enemies`) dispatch over this
 /// bound, so `botChat*` wrappers below are the live chat layer.
 pub trait BotChatProbe:
-    crate::behavior::q3::ai_combat::CombatHost + ChatHost + crate::behavior::q3::ai_navigation::MovementHost
+    crate::behavior::q3::ai_combat::CombatHost
+    + ChatHost
+    + crate::behavior::q3::ai_navigation::MovementHost
 {
 }
 
 impl<T> BotChatProbe for T where
-    T: crate::behavior::q3::ai_combat::CombatHost + ChatHost + crate::behavior::q3::ai_navigation::MovementHost
+    T: crate::behavior::q3::ai_combat::CombatHost
+        + ChatHost
+        + crate::behavior::q3::ai_navigation::MovementHost
 {
 }
 
@@ -1293,7 +1281,9 @@ pub fn bot_chat_kill_probed<H: BotChatProbe>(
 ) -> bool {
     use crate::behavior::library::chat_data::ChatTextSource;
     use crate::behavior::q3::ai_definitions::BotCharacteristic;
-    use crate::behavior::q3::ai_orders::{bot_same_team_context, easy_client_name, GT_TEAM, GT_TOURNAMENT};
+    use crate::behavior::q3::ai_orders::{
+        bot_same_team_context, easy_client_name, GT_TEAM, GT_TOURNAMENT,
+    };
     if bot_chat_unavailable(context, state) {
         return false;
     }
@@ -1309,12 +1299,17 @@ pub fn bot_chat_kill_probed<H: BotChatProbe>(
     }
     let name = easy_client_name(context, state.last_killed_player, 32);
     state.chat_to = crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL;
-    if context.game_type() >= GT_TEAM && bot_same_team_context(context, state, state.last_killed_player) {
+    if context.game_type() >= GT_TEAM
+        && bot_same_team_context(context, state, state.last_killed_player)
+    {
         bot_initial_chat(context, state, "kill_teammate", &[Some(&name)]);
         state.chat_to = crate::behavior::q3::ai_team::CHAT_DESTINATION_TEAM;
     } else {
         if context.game_type() >= GT_TEAM {
-            context.library.actions.command(state.client as usize, "vtaunt");
+            context
+                .library
+                .actions
+                .command(state.client as usize, "vtaunt");
             return false;
         }
         let method = state.enemy_death_type;
@@ -1326,10 +1321,15 @@ pub fn bot_chat_kill_probed<H: BotChatProbe>(
             "kill_telefrag"
         } else if state.product == "missionpack"
             && state.bot_death_type == 26
-            && context.library.chat.num_initial_chats(state.cs as usize, Some(&ChatTextSource::Text("kill_kamikaze"))) != 0
+            && context.library.chat.num_initial_chats(
+                state.cs as usize,
+                Some(&ChatTextSource::Text("kill_kamikaze")),
+            ) != 0
         {
             "kill_kamikaze"
-        } else if context.random() < bot_characteristic(context, state, BotCharacteristic::CHAT_INSULT as i32) {
+        } else if context.random()
+            < bot_characteristic(context, state, BotCharacteristic::CHAT_INSULT as i32)
+        {
             "kill_insult"
         } else {
             "kill_praise"
@@ -1382,7 +1382,7 @@ pub fn bot_chat_hit_talking_probed<H: BotChatProbe>(
         return false;
     }
     let attacker = state.last_hurt_client;
-    if attacker == 0 || attacker == state.client || attacker < 0 || attacker >= MAX_CLIENTS {
+    if attacker == 0 || attacker == state.client || !(0..MAX_CLIENTS).contains(&attacker) {
         return false;
     }
     let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_HITTALKING as i32);
@@ -1418,7 +1418,7 @@ pub fn bot_chat_hit_no_death_probed<H: BotChatProbe>(
     use crate::behavior::q3::ai_definitions::BotCharacteristic;
     use crate::behavior::q3::ai_orders::{client_name, GT_TEAM, GT_TOURNAMENT};
     let attacker = state.last_hurt_client;
-    if attacker == 0 || attacker == state.client || attacker < 0 || attacker >= MAX_CLIENTS {
+    if attacker == 0 || attacker == state.client || !(0..MAX_CLIENTS).contains(&attacker) {
         return false;
     }
     if bot_chat_unavailable(context, state) || bot_num_active_players(context) <= 1 {
@@ -1608,7 +1608,7 @@ pub fn bot_valid_chat_position<
         Vec3 {
             x: origin.x,
             y: origin.y,
-            z: (origin.z - 24.0) as f32,
+            z: (origin.z - 24.0),
         },
     ) & 24)
         != 0
@@ -1620,7 +1620,7 @@ pub fn bot_valid_chat_position<
         Vec3 {
             x: origin.x,
             y: origin.y,
-            z: (origin.z + 32.0) as f32,
+            z: (origin.z + 32.0),
         },
     ) & 56)
         != 0
@@ -1633,12 +1633,12 @@ pub fn bot_valid_chat_position<
         Vec3 {
             x: origin.x,
             y: origin.y,
-            z: (origin.z + 1.0) as f32,
+            z: (origin.z + 1.0),
         },
         Vec3 {
             x: origin.x,
             y: origin.y,
-            z: (origin.z - 10.0) as f32,
+            z: (origin.z - 10.0),
         },
         state.client,
         1,

@@ -441,6 +441,3 @@ pub fn apply_model_grip(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

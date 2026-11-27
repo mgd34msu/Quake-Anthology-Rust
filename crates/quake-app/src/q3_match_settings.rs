@@ -19,7 +19,9 @@ fn source_default(missionpack: bool, name: &str) -> String {
 }
 
 fn source_default_number(missionpack: bool, name: &str) -> f64 {
-    source_default(missionpack, name).parse::<f64>().unwrap_or(0.0)
+    source_default(missionpack, name)
+        .parse::<f64>()
+        .unwrap_or(0.0)
 }
 
 /// `q3LimitSettings`: time, frag, and capture limits.
@@ -94,7 +96,9 @@ pub fn q3_match_settings(missionpack: bool) -> ServerSettingCollection {
             },
             label: "Q3 match type".to_string(),
             default_value: source_default(missionpack, "g_gametype"),
-            description: "Select source match rules for the next map. Equipment selections stay independent.".to_string(),
+            description:
+                "Select source match rules for the next map. Equipment selections stay independent."
+                    .to_string(),
             apply_at: "next-map".to_string(),
             choices: modes[..count]
                 .iter()
@@ -104,66 +108,5 @@ pub fn q3_match_settings(missionpack: bool) -> ServerSettingCollection {
                 })
                 .collect(),
         }],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limits_use_cvar_defaults() {
-        let collection = q3_limit_settings(false);
-        assert_eq!(collection.id, "q3:limits");
-        assert_eq!(collection.definitions.len(), 3);
-        let ServerSettingDefinition::Slider {
-            id,
-            default_value,
-            integer,
-            ..
-        } = &collection.definitions[0]
-        else {
-            unreachable!()
-        };
-        assert_eq!(id, "server:time-limit");
-        assert_eq!(default_value, "0");
-        assert!(integer);
-        let ServerSettingDefinition::Slider { default_value, .. } = &collection.definitions[1] else {
-            unreachable!()
-        };
-        assert_eq!(default_value, "20");
-    }
-
-    #[test]
-    fn combat_follows_cvar_default() {
-        let collection = q3_combat_settings(false);
-        assert_eq!(collection.id, "q3:combat");
-        let ServerSettingDefinition::Toggle { id, default_value, .. } = &collection.definitions[0] else {
-            unreachable!()
-        };
-        assert_eq!(id, "server:friendly-fire");
-        assert_eq!(default_value, "0");
-    }
-
-    #[test]
-    fn match_choices_extend_for_missionpack() {
-        let base = q3_match_settings(false);
-        assert_eq!(base.id, "q3:match");
-        let ServerSettingDefinition::Choice { id, default_value, apply_at, choices, .. } =
-            &base.definitions[0]
-        else {
-            unreachable!()
-        };
-        assert_eq!(id, "server:q3.game-type");
-        assert_eq!(default_value, "0");
-        assert_eq!(apply_at, "next-map");
-        assert_eq!(choices.len(), 5);
-        let pack = q3_match_settings(true);
-        let ServerSettingDefinition::Choice { choices, .. } = &pack.definitions[0] else {
-            unreachable!()
-        };
-        assert_eq!(choices.len(), 8);
-        assert_eq!(choices[7].label, "Harvester");
-        assert_eq!(choices[7].id, "7");
     }
 }

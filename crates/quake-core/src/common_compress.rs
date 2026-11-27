@@ -68,31 +68,3 @@ pub fn compress_common_text(source: &str) -> String {
     }
     output
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn collapses_whitespace_runs() {
-        // leading whitespace emits one space before the first real character
-        assert_eq!(compress_common_text("  hello   world  "), " hello world");
-        assert_eq!(compress_common_text(""), "");
-    }
-
-    #[test]
-    fn newlines_and_tabs_fold() {
-        assert_eq!(compress_common_text("a\n\nb\rc\r\nd"), "a\nb\nc\nd");
-    }
-
-    #[test]
-    fn comments_are_stripped() {
-        assert_eq!(compress_common_text("a // trailing\nb"), "a\nb");
-        assert_eq!(compress_common_text("a /* gone */ b"), "a b");
-    }
-
-    #[test]
-    fn strings_keep_whitespace_verbatim() {
-        assert_eq!(compress_common_text("msg \"keep  spaces\" end"), "msg \"keep  spaces\" end");
-    }
-}

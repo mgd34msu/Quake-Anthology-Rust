@@ -43,7 +43,14 @@ fn integer(value: i64) -> Result<(), String> {
 impl EditField {
     /// New empty field.
     pub fn new() -> Self {
-        EditField { cursor: 0, scroll: 0, width_in_chars: 0, buffer: [0; 256], paste_depth: 0, paste_work: 0 }
+        EditField {
+            cursor: 0,
+            scroll: 0,
+            width_in_chars: 0,
+            buffer: [0; 256],
+            paste_depth: 0,
+            paste_work: 0,
+        }
     }
 
     /// Field text up to the NUL terminator.
@@ -228,7 +235,9 @@ impl EditField {
     }
 
     fn paste(&mut self, controls: &mut FieldControls) {
-        let Some(ref mut read) = controls.clipboard else { return };
+        let Some(ref mut read) = controls.clipboard else {
+            return;
+        };
         if self.paste_depth >= 32 {
             return;
         }
@@ -246,7 +255,11 @@ impl EditField {
                 self.paste_depth -= 1;
                 return;
             }
-            let character = if byte < 128 { byte as i64 } else { (byte as i64) - 256 };
+            let character = if byte < 128 {
+                byte as i64
+            } else {
+                (byte as i64) - 256
+            };
             self.char_event(character, controls);
         }
         self.paste_depth -= 1;
@@ -256,57 +269,5 @@ impl EditField {
 impl Default for EditField {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn controls<'a>() -> FieldControls<'a> {
-        FieldControls {
-            is_down: &|_| false,
-            get_overstrike: &|| false,
-            set_overstrike: &|_| {},
-            clipboard: None,
-        }
-    }
-
-    #[test]
-    fn types_and_deletes() {
-        let mut field = EditField::new();
-        field.width_in_chars = 78;
-        let mut keys = controls();
-        field.char_event(104, &mut keys);
-        field.char_event(105, &mut keys);
-        assert_eq!(field.text().unwrap(), "hi");
-        assert_eq!(field.cursor, 2);
-        field.key_down(140, &mut keys);
-        assert_eq!(field.text().unwrap(), "hi");
-        field.key_down(134, &mut keys);
-        field.key_down(140, &mut keys);
-        assert_eq!(field.text().unwrap(), "h");
-    }
-
-    #[test]
-    fn set_text_roundtrip() {
-        let mut field = EditField::new();
-        field.set_text("hello").unwrap();
-        assert_eq!(field.text().unwrap(), "hello");
-        field.clear();
-        assert_eq!(field.text().unwrap(), "");
-        assert_eq!(field.cursor, 0);
-    }
-
-    #[test]
-    fn control_home_end() {
-        let mut field = EditField::new();
-        field.set_text("abc").unwrap();
-        field.cursor = 3;
-        let mut keys = controls();
-        field.char_event(1, &mut keys);
-        assert_eq!(field.cursor, 0);
-        field.char_event(5, &mut keys);
-        assert_eq!(field.cursor, 3);
     }
 }

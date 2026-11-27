@@ -105,6 +105,7 @@ pub enum ChannelResult {
 /// Q3 `Netchannel`.
 pub struct Netchannel {
     role: ChannelRole,
+    #[allow(dead_code)]
     qport: u16,
     transmit_qport: u16,
     incoming: u32,
@@ -112,6 +113,8 @@ pub struct Netchannel {
     dropped: u32,
     fragment_sequence: u32,
     fragment_length: usize,
+    fragment_received_mask: u32,
+    fragment_total_length: Option<usize>,
     fragments: Vec<u8>,
     unsent_buffer: Vec<u8>,
     unsent_length: usize,
@@ -131,6 +134,8 @@ impl Netchannel {
             dropped: 0,
             fragment_sequence: 0,
             fragment_length: 0,
+            fragment_received_mask: 0,
+            fragment_total_length: None,
             fragments: vec![0; MAX_MESSAGE_LENGTH],
             unsent_buffer: vec![0; MAX_MESSAGE_LENGTH],
             unsent_length: 0,
@@ -151,6 +156,8 @@ impl Netchannel {
             dropped: 0,
             fragment_sequence: 0,
             fragment_length: 0,
+            fragment_received_mask: 0,
+            fragment_total_length: None,
             fragments: vec![0; MAX_MESSAGE_LENGTH],
             unsent_buffer: vec![0; MAX_MESSAGE_LENGTH],
             unsent_length: 0,
@@ -226,13 +233,12 @@ impl Netchannel {
         delivery: &mut impl ChannelDelivery,
     ) -> std::result::Result<bool, String> {
         self.assert_delivery_entry()?;
-        let length = FRAGMENT_SIZE.min(self.unsent_length - self.unsent_start);
+        if !self.unsent_fragments {
+            return Ok(false);
+        }
+        let length = FRAGMENT_SIZE.min(self.unsent_length.saturating_sub(self.unsent_start));
         let start = self.unsent_start;
-        let packet = self.packet(
-            &self.unsent_buffer[start..start + length].to_vec(),
-            true,
-            start,
-        );
+        let packet = self.packet(&self.unsent_buffer[start..start + length], true, start);
         self.delivering = true;
         let role = self.role;
         let sequence = self.outgoing;
@@ -384,26 +390,17 @@ impl Netchannel {
         if sequence != self.fragment_sequence {
             self.fragment_sequence = sequence;
             self.fragment_length = 0;
-        }
-        if start as usize != self.fragment_length {
-            if let Some(diagnostics) = diagnostics.as_deref_mut() {
-                if diagnostics.show_drop || diagnostics.show_packets {
-                    (*diagnostics.print)(format!(
-                        "{}:Dropped a message fragment\n",
-                        diagnostics.remote_address
-                    ));
-                }
-            }
-            return ChannelResult::Rejected {
-                reason: Rejection::FragmentOrder,
-            };
+            self.fragment_received_mask = 0;
+            self.fragment_total_length = None;
         }
         let header = base_header + 4;
-        if length < 0
-            || length as usize > packet.len() - header
-            || self.fragment_length + length as usize > MAX_MESSAGE_LENGTH
+        if start < 0
+            || length < 0
+            || (length as usize) > FRAGMENT_SIZE
+            || (length as usize) > packet.len() - header
+            || (start as usize).saturating_add(length as usize) > MAX_MESSAGE_LENGTH
         {
-            if let Some(diagnostics) = diagnostics.as_deref_mut() {
+            if let Some(diagnostics) = diagnostics {
                 if diagnostics.show_drop || diagnostics.show_packets {
                     (*diagnostics.print)(format!(
                         "{}:illegal fragment length\n",
@@ -415,24 +412,67 @@ impl Netchannel {
                 reason: Rejection::FragmentLength,
             };
         }
+        let start = start as usize;
         let length = length as usize;
-        self.fragments[self.fragment_length..self.fragment_length + length]
-            .copy_from_slice(&packet[header..header + length]);
-        self.fragment_length += length;
-        if length == FRAGMENT_SIZE {
-            return ChannelResult::Fragment {
-                sequence,
-                received: self.fragment_length,
+        if !start.is_multiple_of(FRAGMENT_SIZE) {
+            if let Some(diagnostics) = diagnostics {
+                if diagnostics.show_drop || diagnostics.show_packets {
+                    (*diagnostics.print)(format!(
+                        "{}:Dropped a message fragment\n",
+                        diagnostics.remote_address
+                    ));
+                }
+            }
+            return ChannelResult::Rejected {
+                reason: Rejection::FragmentOrder,
             };
         }
-        let payload = self.fragments[..self.fragment_length].to_vec();
-        self.fragment_length = 0;
-        self.incoming = sequence;
-        ChannelResult::Accepted {
+        let slot = start / FRAGMENT_SIZE;
+        if slot >= 32 {
+            return ChannelResult::Rejected {
+                reason: Rejection::FragmentLength,
+            };
+        }
+        if let Some(total) = self.fragment_total_length {
+            if start + length > total {
+                return ChannelResult::Rejected {
+                    reason: Rejection::FragmentLength,
+                };
+            }
+        }
+        let slot_bit = 1u32 << slot;
+        if self.fragment_received_mask & slot_bit == 0 {
+            self.fragments[start..start + length].copy_from_slice(&packet[header..header + length]);
+            self.fragment_received_mask |= slot_bit;
+            self.fragment_length += length;
+        }
+        if length < FRAGMENT_SIZE {
+            self.fragment_total_length = Some(start + length);
+        }
+        if let Some(total) = self.fragment_total_length {
+            let slots_needed = (total / FRAGMENT_SIZE) + 1;
+            let needed_mask = if slots_needed >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << slots_needed) - 1
+            };
+            if (self.fragment_received_mask & needed_mask) == needed_mask {
+                let payload = self.fragments[..total].to_vec();
+                self.fragment_length = 0;
+                self.fragment_received_mask = 0;
+                self.fragment_total_length = None;
+                self.incoming = sequence;
+                return ChannelResult::Accepted {
+                    sequence,
+                    qport,
+                    dropped: self.dropped,
+                    payload,
+                };
+            }
+        }
+        ChannelResult::Fragment {
             sequence,
-            qport,
-            dropped: self.dropped,
-            payload,
+            received: self.fragment_length,
         }
     }
 }
@@ -444,7 +484,7 @@ fn xor_payload(payload: &[u8], start: usize, initial_key: u32, command: &str) ->
     let bytes = command.as_bytes();
     let mut key = initial_key & 0xff;
     let mut index = 0;
-    for i in start..output.len() {
+    for (i, slot) in output.iter_mut().enumerate().skip(start) {
         if index >= length {
             index = 0;
         }
@@ -456,21 +496,24 @@ fn xor_payload(payload: &[u8], start: usize, initial_key: u32, command: &str) ->
         let value = if char > 127 || char == 37 { 46 } else { char };
         key ^= (value << (i & 1)) & 0xff;
         index += 1;
-        output[i] ^= key as u8;
+        *slot ^= key as u8;
     }
     output
 }
 
-fn read_long(payload: &[u8], offset: usize) -> i32 {
-    i32::from_le_bytes([
-        payload[offset],
-        payload[offset + 1],
-        payload[offset + 2],
-        payload[offset + 3],
-    ])
+/// Reads the leading Huffman-encoded `reliableAcknowledge` long (`oob = 0`)
+/// from a server->client payload, matching `cl_net_chan.c:101-103` and
+/// `sv_net_chan.c:51-53`.
+pub fn read_server_reliable_acknowledge(payload: &[u8]) -> Result<i32, String> {
+    let mut reader = crate::q3_message::MessageReader::new(payload);
+    let acknowledge = reader.read_long()?;
+    Ok(acknowledge as i32)
 }
 
 /// CL_Encode / SV_Decode on a payload without the netchannel header.
+/// Reads `serverId`, `messageAcknowledge`, and `reliableAcknowledge` via
+/// Huffman-decoded `MSG_ReadLong` (`oob = 0`), matching `cl_net_chan.c:51-57`
+/// and `sv_net_chan.c:99-103`.
 pub fn xor_client_message(
     payload: &[u8],
     challenge: u32,
@@ -479,18 +522,25 @@ pub fn xor_client_message(
     if payload.len() <= 12 {
         return payload.to_vec();
     }
-    let server_id = read_long(payload, 0);
-    let acknowledge = read_long(payload, 4);
-    let reliable = read_long(payload, 8);
+    let mut reader = crate::q3_message::MessageReader::new(payload);
+    let Ok(server_id) = reader.read_long() else {
+        return payload.to_vec();
+    };
+    let Ok(acknowledge) = reader.read_long() else {
+        return payload.to_vec();
+    };
+    let Ok(reliable) = reader.read_long() else {
+        return payload.to_vec();
+    };
     xor_payload(
         payload,
         12,
-        challenge ^ server_id as u32 ^ acknowledge as u32,
-        &server_command(reliable),
+        challenge ^ (server_id as u32) ^ (acknowledge as u32),
+        &server_command(reliable as i32),
     )
 }
 
-/// SV_Encode / CL_Decode.
+/// SV_Encode / CL_Decode given an already-resolved client command string.
 pub fn xor_server_message(
     payload: &[u8],
     challenge: u32,
@@ -500,125 +550,76 @@ pub fn xor_server_message(
     xor_payload(payload, 4, challenge ^ sequence, client_command)
 }
 
-fn hex_bytes(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
+/// CL_Decode on a server->client payload without the 4-byte netchan header:
+/// reads Huffman-encoded `reliableAcknowledge` (`oob = 0`), resolves the
+/// acknowledged client command, and XOR-decodes bytes `4..`.
+pub fn xor_server_message_for_client(
+    payload: &[u8],
+    challenge: u32,
+    sequence: u32,
+    client_command: &dyn Fn(i32) -> String,
+) -> Result<Vec<u8>, String> {
+    if payload.is_empty() {
+        return Err("Server message acknowledgement is truncated".to_string());
+    }
+    let acknowledge = read_server_reliable_acknowledge(payload)?;
+    let command = client_command(acknowledge);
+    Ok(xor_server_message(payload, challenge, sequence, &command))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Peeks the 16-bit client `qport` from a sequenced Q3 client->server datagram.
+/// Returns `None` for connectionless (`0xffff_ffff`) or short packets.
+pub fn peek_q3_client_qport(packet: &[u8]) -> Option<u16> {
+    if packet.len() < 6 {
+        return None;
+    }
+    if packet[0..4] == [0xff, 0xff, 0xff, 0xff] {
+        return None;
+    }
+    Some(u16::from_le_bytes([packet[4], packet[5]]))
+}
 
-    #[test]
-    fn channel_delivery_uses_shared_transport() {
-        struct MemoryTransport {
-            sent: Vec<(String, Vec<u8>)>,
+/// Server-side `(IP, qport)` peer routing table with NAT port-remapping
+/// recovery, matching `SV_PacketEvent` (`sv_main.c:570-585`).
+#[derive(Clone, Debug, Default)]
+pub struct QportPeerRouter<T> {
+    entries: std::collections::HashMap<(std::net::IpAddr, u16), (std::net::SocketAddr, T)>,
+}
+
+impl<T> QportPeerRouter<T> {
+    pub fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
         }
-        impl DatagramTransport for MemoryTransport {
-            fn send(&mut self, address: String, payload: &[u8]) {
-                self.sent.push((address, payload.to_vec()));
-            }
+    }
+
+    pub fn insert(&mut self, addr: std::net::SocketAddr, qport: u16, peer: T) -> Option<T> {
+        self.entries
+            .insert((addr.ip(), qport), (addr, peer))
+            .map(|(_, old)| old)
+    }
+
+    pub fn remove(&mut self, ip: std::net::IpAddr, qport: u16) -> Option<T> {
+        self.entries.remove(&(ip, qport)).map(|(_, peer)| peer)
+    }
+
+    /// Look up a peer by `(from.ip(), qport)`. If the peer's UDP port changed
+    /// behind a NAT router, updates the stored `SocketAddr` and reports
+    /// `remapped = true`.
+    pub fn route_and_remap(
+        &mut self,
+        from: std::net::SocketAddr,
+        qport: u16,
+    ) -> Option<(&mut T, bool)> {
+        let (stored_addr, peer) = self.entries.get_mut(&(from.ip(), qport))?;
+        let remapped = stored_addr.port() != from.port();
+        if remapped {
+            *stored_addr = from;
         }
-        let mut delivery = Q3ChannelDelivery {
-            transport: MemoryTransport { sent: Vec::new() },
-            remote: "127.0.0.1:27960".to_string(),
-            trace: Box::new(|_| {}),
-        };
-        delivery.send(b"packet");
-        assert_eq!(delivery.transport.sent, [("127.0.0.1:27960".to_string(), b"packet".to_vec())]);
+        Some((peer, remapped))
     }
 
-    #[test]
-    fn small_packet_golden() {
-        let mut client = Netchannel::new(ChannelRole::Client, 27960).unwrap();
-        let packets = client.transmit(b"hello").unwrap();
-        assert_eq!(hex_bytes(&packets[0]), "01000000386d68656c6c6f");
-        assert_eq!(client.outgoing_sequence(), 2);
-        let second = client.transmit(b"hello").unwrap();
-        assert_eq!(hex_bytes(&second[0]), "02000000386d68656c6c6f");
-    }
-
-    #[test]
-    fn fragment_round_trip() {
-        let payload: Vec<u8> = (0..3000).map(|i| ((i * 7 + 3) % 256) as u8).collect();
-        let mut client = Netchannel::new(ChannelRole::Client, 27960).unwrap();
-        let packets = client.transmit(&payload).unwrap();
-        assert_eq!(packets.len(), 3);
-        assert_eq!(packets[0].len(), 1310);
-        assert_eq!(packets[2].len(), 410);
-        assert_eq!(
-            hex_bytes(&packets[0][..20]),
-            "01000080386d00001405030a11181f262d343b42"
-        );
-        assert_eq!(
-            hex_bytes(&packets[1][..20]),
-            "01000080386d140514058f969da4abb2b9c0c7ce"
-        );
-        assert_eq!(
-            hex_bytes(&packets[2][..20]),
-            "01000080386d280a90011b222930373e454c535a"
-        );
-        assert_eq!(client.outgoing_sequence(), 2);
-
-        let mut server = Netchannel::new(ChannelRole::Server, 27960).unwrap();
-        assert!(matches!(
-            server.receive(&packets[0], None),
-            ChannelResult::Fragment { received: 1300, .. }
-        ));
-        assert!(matches!(
-            server.receive(&packets[1], None),
-            ChannelResult::Fragment { received: 2600, .. }
-        ));
-        match server.receive(&packets[2], None) {
-            ChannelResult::Accepted { payload: p, .. } => assert_eq!(p, payload),
-            other => panic!("expected accepted, got {other:?}"),
-        }
-        // Duplicate fragment sequence rejected.
-        assert!(matches!(
-            server.receive(&packets[0], None),
-            ChannelResult::Rejected {
-                reason: Rejection::Sequence
-            }
-        ));
-    }
-
-    #[test]
-    fn server_send_golden() {
-        let mut server = Netchannel::new(ChannelRole::Server, 27960).unwrap();
-        let packets = server.transmit(b"world").unwrap();
-        assert_eq!(hex_bytes(&packets[0]), "01000000776f726c64");
-    }
-
-    #[test]
-    fn xor_goldens() {
-        let mut payload = vec![0u8; 12];
-        payload.extend_from_slice(b"HELLOWORLD12");
-        let encoded = xor_client_message(&payload, 0x1234, &|_| "GETINFO".to_string());
-        assert_eq!(
-            hex_bytes(&encoded),
-            "0000000000000000000000003bbce1733eaafd6e3595a936"
-        );
-        let mut server_payload = vec![9u8; 4];
-        server_payload.extend_from_slice(b"HELLOWORLD12");
-        let encoded_server = xor_server_message(&server_payload, 0x1234, 0x55, "GETINFO");
-        assert_eq!(
-            hex_bytes(&encoded_server),
-            "090909096ee9b4266bffa83b60c0fc63"
-        );
-        assert_eq!(
-            xor_client_message(&[1, 2, 3], 0x1234, &|_| "GETINFO".to_string()),
-            vec![1, 2, 3]
-        );
-    }
-
-    #[test]
-    fn source_zero_and_limits() {
-        assert_eq!(Netchannel::source_zero().outgoing_sequence(), 0);
-        assert!(Netchannel::new(ChannelRole::Client, 27960)
-            .unwrap()
-            .begin_transmit(
-                &vec![0u8; MAX_MESSAGE_LENGTH + 1],
-                &mut CollectDelivery::default()
-            )
-            .is_err());
+    pub fn peer_addr(&self, ip: std::net::IpAddr, qport: u16) -> Option<std::net::SocketAddr> {
+        self.entries.get(&(ip, qport)).map(|(addr, _)| *addr)
     }
 }

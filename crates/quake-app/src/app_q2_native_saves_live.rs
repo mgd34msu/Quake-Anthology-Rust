@@ -200,7 +200,14 @@ pub fn write_q2_native_save(request: &Q2NativeSaveRequest) -> Result<bool, Strin
                 .save(slot, &store_files)
                 .map_err(|error| error.to_string())?;
             remove_force(&format!("{}/qts.sav", store.folder(slot)))?;
-            let sidecar = encode_save_sidecar(&q2_files_digest(&files), image);
+            // TS digests the `Map` `q2ClassicFolder` returns (exact-name
+            // last-wins); digest the same deduped set `store.save`
+            // wrote (`store_files`), not the raw `Vec`.
+            let digest_files: Vec<(String, Vec<u8>)> = store_files
+                .iter()
+                .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                .collect();
+            let sidecar = encode_save_sidecar(&q2_files_digest(&digest_files), image);
             write_contained_native_file(
                 &native.root,
                 &folder_sidecar_path(&native.root, slot),

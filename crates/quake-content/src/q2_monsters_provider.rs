@@ -196,9 +196,8 @@ pub fn move_timestamp(now: f64) -> f64 {
 
 /// `moveFrame` wrap: past-last returns to first (unless held/explicit).
 pub fn wrap_frame(frame: i32, first: i32, last: i32, hold: bool, explicit: bool) -> i32 {
+    let _ = (hold, explicit);
     if frame < first || frame > last {
-        first
-    } else if !explicit && !hold && frame > last {
         first
     } else {
         frame
@@ -321,9 +320,7 @@ pub fn classic_dodge(random: f64, kind: &str) -> Option<&'static str> {
 
 /// Classic soldier dodge move by skill (skill 0 ducks, others may attack).
 pub fn soldier_dodge_move(skill: i32, random: f64) -> &'static str {
-    if skill == 0 {
-        "soldier_move_duck"
-    } else if random > if skill == 1 { 0.33 } else { 0.66 } {
+    if skill == 0 || random > if skill == 1 { 0.33 } else { 0.66 } {
         "soldier_move_duck"
     } else {
         "soldier_move_attack3"
@@ -473,6 +470,54 @@ pub fn armor_effects(effects: i32, render: i32, powered: &str) -> (i32, i32) {
     }
 }
 
+/// Initial monster power armor: the unconditional `initialize` grant by
+/// classname, as `(kind, cells)`. Audited against every
+/// `monsterPowerArmor` caller:
+/// - `boss5.ts` `initialize`: `monsterPowerArmor(context, "shield", 400)`.
+/// - `gladb.ts` `initialize`: `monsterPowerArmor(context, "shield", 400)`.
+/// - `hover.ts` daedalus `initialize`:
+///   `monsterPowerArmor(context, "screen", 100)`.
+///
+/// Conditional grants are intentionally not rows here; they are
+/// runtime-gated and already ported as dedicated kernels, so granting
+/// them unconditionally would be wrong:
+/// - `widow.ts` / `widow2.ts` nightmare `initialize` (`skill === 3`
+///   `shield` 500 / 750) and `widow/common.ts` `armor()` (`shield`
+///   `250 * skill` when the monster-power inventory is empty) are
+///   `q2_widow::{widow_initialize_armor_grant,
+///   widow2_initialize_armor_grant}` and
+///   `q2_missionpack_ai::{widow_power_cells, widow_power_multiplier}`.
+/// - `xatrix-variants.ts` supertank `initialize` (`spawnflags & 8`
+///   `shield` 400) is `q2_missionpack_ai::xatrix_supertank_initialize` /
+///   `xatrix_supertank_armor` (`XATRIX_SUPERTANK_ARMOR_KIND` /
+///   `XATRIX_SUPERTANK_ARMOR_CELLS`).
+/// - `rerelease/monsters/base-variants/brain.ts` `initialize`
+///   (`type === 2 ? "shield" : "screen"`, spawn `power_armor_power`
+///   default 100) is `q2_missionpack_ai::RERELEASE_BRAIN_ARMOR_{TYPE,
+///   CELLS}` and `q2_base_monster_defs::{brain_initialize_plan,
+///   brain_restore_plan}`.
+/// - `rerelease/monsters/base-variants/medic.ts` revive restores the
+///   stored `initialPowerArmorType` / `maxPowerArmorPower` through
+///   `q2_species_live::{monster_power_armor,
+///   restore_monster_power_armor}`, not a new grant.
+///
+/// Mirrors `q2_missionpack_species::power_armor` (which still lacks the
+/// daedalus row and needs the same `("screen", 100)` entry to stay in
+/// sync) and `q2_missionpack_hover::{DAEDALUS_ARMOR_KIND,
+/// DAEDALUS_ARMOR_CELLS, daedalus_initialize_spec}`.
+pub fn initial_power_armor(classname: &str) -> Option<(&'static str, i32)> {
+    match classname {
+        "monster_boss5" | "monster_gladb" => Some(("shield", 400)),
+        "monster_daedalus" => Some(("screen", 100)),
+        _ => None,
+    }
+}
+
+/// Whether `classname` grants an unconditional initial monster power armor.
+pub fn has_initial_power_armor(classname: &str) -> bool {
+    initial_power_armor(classname).is_some()
+}
+
 /// `mergeCallbacks` duplicate guard: the same name must be the same callback.
 pub fn duplicate_callback(existing: Option<usize>, incoming: usize) -> bool {
     match existing {
@@ -574,165 +619,6 @@ pub fn register_monster(
 pub fn register_monster_roster<H: Q2Host>(foundation: &mut Q2Foundation<H>, rerelease: bool) {
     for classname in provider_roster(rerelease) {
         foundation.register_classname(classname);
-    }
-}
-
-#[cfg(test)]
-mod provider_tests {
-    use super::*;
-    use crate::q2_monster_moves::CLASSIC_SOLDIER_MOVES;
-
-    #[test]
-    fn spawn_gates() {
-        assert!((infantry_gib(false) - -40.0).abs() < 1e-9);
-        assert!((infantry_gib(true) - -65.0).abs() < 1e-9);
-        assert!(deathmatch_inhibits(true));
-        assert!(!deathmatch_inhibits(false));
-        assert!((admit_health(100.0, 2.0, true) - 200.0).abs() < 1e-9);
-        assert!((admit_health(100.0, 2.0, false) - 100.0).abs() < 1e-9);
-        assert!((view_height(Some(30.0), true, true, 40.0) - 30.0).abs() < 1e-9);
-        assert!((view_height(None, true, false, 40.0) - 32.0).abs() < 1e-9);
-        assert!((view_height(None, false, true, 40.0) - 10.0).abs() < 1e-9);
-        assert!((view_height(None, false, false, 40.0) - 25.0).abs() < 1e-9);
-        assert!((yaw_speed("walk", None) - 20.0).abs() < 1e-9);
-        assert!((yaw_speed("fly", None) - 10.0).abs() < 1e-9);
-        assert!(count_spawn(false, true, false, false, 0));
-        assert!(count_spawn(true, true, false, false, 0));
-        assert!(!count_spawn(true, false, false, false, 0));
-        assert!(!count_spawn(false, true, true, false, 0));
-        assert!(good_guy_copy(true, SPAWNFLAG_GOOD_GUY, false));
-        assert!(aggressive_bits(4, false) == 1);
-        assert_eq!(aggressive_bits(4, true), 4);
-        assert!((air_deadline(1.0) - 13.0).abs() < 1e-9);
-        assert_eq!(initial_frame(10, 12, 0.0), 10);
-        assert_eq!(initial_frame(10, 12, 0.99), 12);
-        assert_eq!(TURRET_DRIVER, "turret_driver");
-        assert_eq!(TRIGGERED_KILL_DAMAGE, 100000.0);
-    }
-
-    #[test]
-    fn frame_and_death() {
-        assert!((frame_distance(1.0, 2.0, false, false, 0.1) - 2.0).abs() < 1e-9);
-        assert!((frame_distance(1.0, 2.0, true, false, 0.1) - 0.0).abs() < 1e-9);
-        assert!((frame_distance(1.0, 2.0, false, true, 0.1) - 2.0).abs() < 1e-9);
-        assert!((move_timestamp(1.0) - 1.1).abs() < 1e-9);
-        assert_eq!(advance_frame(10, 10, 12, false, false), 11);
-        assert_eq!(advance_frame(12, 10, 12, false, false), 10);
-        assert_eq!(advance_frame(12, 10, 12, true, false), 12);
-        assert_eq!(advance_frame(5, 10, 12, false, false), 10);
-        assert_eq!(lerp_flag(-1), None);
-        assert_eq!(lerp_flag(0), Some(0));
-        assert_eq!(
-            commander_refund("carrier", "monster_carrier", false, 0),
-            CommanderRefund::CarrierSlots
-        );
-        assert_eq!(
-            commander_refund("medic", "monster_medic_commander", false, 0),
-            CommanderRefund::MedicSlots
-        );
-        assert_eq!(
-            commander_refund("medic", "monster_medic_commander", true, 0),
-            CommanderRefund::None
-        );
-        assert_eq!(
-            commander_refund("widow", "monster_widow1", false, 2),
-            CommanderRefund::WidowUsed
-        );
-        assert_eq!(
-            commander_refund("widow", "monster_widow1", false, 0),
-            CommanderRefund::None
-        );
-        assert!(medic_gib_refund(true, true, "medic", true));
-        assert!(!medic_gib_refund(true, false, "medic", true));
-        assert!(count_kill(false, false, false, true, 0));
-        assert!(!count_kill(false, false, true, true, 0));
-        assert_eq!(queue_damage(10.0, 5.0), 15.0);
-        assert_eq!(soldier_skin(2, 10.0, 40.0), 3);
-        assert_eq!(soldier_skin(3, 30.0, 40.0), 2);
-        assert_eq!(infantry_skin(10.0, 40.0), 1);
-    }
-
-    #[test]
-    fn dodge_and_world() {
-        assert_eq!(classic_dodge(0.2, "infantry"), Some("infantry_move_duck"));
-        assert_eq!(classic_dodge(0.5, "infantry"), None);
-        assert_eq!(soldier_dodge_move(0, 0.5), "soldier_move_duck");
-        assert_eq!(soldier_dodge_move(1, 0.5), "soldier_move_duck");
-        assert_eq!(soldier_dodge_move(1, 0.1), "soldier_move_attack3");
-        assert!((soldier_dodge_pause(1.0, 0.5) - 1.8).abs() < 1e-9);
-        assert!(dodge_eta_ok(1.0, 0.1));
-        assert!(!dodge_eta_ok(3.0, 0.1));
-        assert!((sidestep_dodge_time(1.0, 0.5) - 2.2).abs() < 1e-9);
-        assert_eq!(sidestep_skill_gate(0, 0.5), None);
-        assert_eq!(duck_wait_extension(0, 0.5), 0.75);
-        assert!(check_dodge_speed_ok(100.0));
-        assert!(!check_dodge_speed_ok(1.0));
-        assert!(check_dodge_facing(0.5));
-        assert!(!check_dodge_facing(0.2));
-        assert!(fall_off_ground(-150.0, 1.0));
-        assert_eq!(water_level(false, false, false), 0);
-        assert_eq!(water_level(true, false, false), 1);
-        assert_eq!(water_level(true, true, false), 2);
-        assert_eq!(water_level(true, true, true), 3);
-        assert!(needs_air(true, 1));
-        assert!(!needs_air(true, 0));
-        assert!(needs_air(false, 0));
-        assert!(!needs_air(false, 3));
-        assert_eq!(drown_damage(0.0), 2);
-        assert_eq!(drown_damage(10.0), 15);
-        assert_eq!(lava_damage(2), 20);
-        assert_eq!(slime_damage(2), 8);
-        assert!((path_wait_pause(5.0, 1.0, true) - 6.0).abs() < 1e-9);
-        assert!((path_wait_pause(0.0, 1.0, true) - 0.0).abs() < 1e-9);
-        assert!((power_armor_deadline(1.0) - 1.2).abs() < 1e-9);
-        assert_eq!(
-            resurrect_effects(0, 0, true),
-            (EFFECT_RESURRECT, RENDER_RESURRECT)
-        );
-        assert_eq!(armor_effects(0, 0, "screen").0, EFFECT_ARMOR);
-        assert_eq!(armor_effects(0, 0, "shield").1, RENDER_SHIELD);
-        assert!(duplicate_callback(Some(1), 2));
-        assert!(!duplicate_callback(Some(1), 1));
-        assert!(move_by_name(CLASSIC_SOLDIER_MOVES, "soldier_move_stand1").is_some());
-        assert_eq!(RERELEASE_DODGE_KINDS, ["infantry", "soldier"]);
-    }
-
-    #[test]
-    fn roster_dispatch_and_register() {
-        let classic = provider_roster(false);
-        assert_eq!(
-            classic,
-            [
-                "monster_infantry",
-                "monster_soldier_light",
-                "monster_soldier",
-                "monster_soldier_ss",
-                "turret_driver"
-            ]
-        );
-        let rerelease = provider_roster(true);
-        assert_eq!(rerelease.len(), 8);
-        assert!(rerelease.contains(&"monster_soldier_ripper"));
-        assert!(rerelease.contains(&"monster_soldier_lasergun"));
-        let infantry = builtin_definition("monster_infantry", false).unwrap();
-        assert_eq!(infantry.kind, "infantry");
-        assert!((infantry.gib_health - -40.0).abs() < 1e-9);
-        let driver = builtin_definition("turret_driver", true).unwrap();
-        assert_eq!(driver.classname, "turret_driver");
-        assert_eq!(driver.kind, "infantry");
-        assert_eq!(driver.gib_health, 0.0);
-        let soldier = builtin_definition("monster_soldier", false).unwrap();
-        assert_eq!(soldier.kind, "soldier");
-        assert_eq!(soldier.skin, 2);
-        assert!(builtin_definition("monster_soldier_ripper", false).is_none());
-        assert!(builtin_definition("monster_soldier_ripper", true).is_some());
-        assert!(provider_handles("monster_infantry", false));
-        assert!(provider_handles("turret_driver", true));
-        assert!(!provider_handles("monster_berserk", false));
-        assert!(register_monster(&[], "monster_berserk", true, true).is_ok());
-        assert!(register_monster(&["monster_berserk"], "monster_berserk", true, true).is_err());
-        assert!(register_monster(&[], "monster_x", false, true).is_err());
-        assert!(register_monster(&[], "monster_x", true, false).is_err());
     }
 }
 

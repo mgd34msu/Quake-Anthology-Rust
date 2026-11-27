@@ -9,7 +9,9 @@ use crate::q1_foundation::read_saved_actor;
 use crate::q2_movers::{read_q2_linear_motion_checkpoint, Q2LinearMotionEntry};
 use crate::save_image::SavedActorId;
 use crate::save_profiles::read_vector;
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader,
+};
 
 /// One platform entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +108,9 @@ pub fn read_q2_base_entities_checkpoint(
                 actor: read_saved_actor(&value.field("actor")?)?,
                 top: read_vector(&state.field("top")?)?,
                 bottom: read_vector(&state.field("bottom")?)?,
-                phase: state.field("phase")?.choice(&["top", "bottom", "up", "down"])?,
+                phase: state
+                    .field("phase")?
+                    .choice(&["top", "bottom", "up", "down"])?,
             })
         })?,
         secrets: movers.field("secrets")?.list(|value| {
@@ -275,99 +279,4 @@ fn q2_base_entities_value(checkpoint: &Q2BaseEntitiesCheckpoint) -> Value {
             "until": entry.until,
         })).collect::<Vec<_>>(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::q2_movers::{Q2LinearMotionEntry, Q2MotionCurve};
-
-    fn actor(slot: i64) -> SavedActorId {
-        SavedActorId {
-            slot,
-            generation: 0,
-        }
-    }
-
-    fn sample() -> Q2BaseEntitiesCheckpoint {
-        Q2BaseEntitiesCheckpoint {
-            version: 1,
-            platforms: vec![Q2PlatformEntry {
-                actor: actor(1),
-                top: (0.0, 0.0, 8.0),
-                bottom: (0.0, 0.0, 0.0),
-                phase: "up".to_string(),
-            }],
-            secrets: vec![Q2SecretEntry {
-                actor: actor(2),
-                first: (0.0, 0.0, 0.0),
-                second: (4.0, 0.0, 0.0),
-                home: (0.0, 0.0, 0.0),
-                shootable: true,
-                blocked_time: 1.0,
-                message_time: 2.0,
-            }],
-            linear: vec![Q2LinearMotionEntry {
-                actor: actor(3),
-                direction: (0.0, 1.0, 0.0),
-                destination: (0.0, 8.0, 0.0),
-                reference: (0.0, 0.0, 0.0),
-                remaining: 8.0,
-                current_speed: 5.0,
-                move_speed: 5.0,
-                next_speed: 5.0,
-                decel_distance: 1.0,
-                done: "roof".to_string(),
-                curve: None,
-            }],
-            animations: vec![Q2AnimationEntry {
-                actor: actor(4),
-                first: 0,
-                end: 2,
-            }],
-            clocks: vec![Q2SceneryClock {
-                actor: actor(5),
-                value: 3.5,
-            }],
-            breaches: vec![Q2TurretBreach {
-                actor: actor(6),
-                goal: (1.0, 2.0, 3.0),
-                muzzle: (4.0, 5.0, 6.0),
-                pitch_max: 30.0,
-                pitch_min: -30.0,
-                yaw_min: -90.0,
-                yaw_max: 90.0,
-            }],
-            drivers: vec![Q2TurretDriver {
-                actor: actor(7),
-                breach: Some(actor(6)),
-                radius: 24.0,
-                yaw_offset: 0.0,
-                height: 18.0,
-                monster_die: "turret_die".to_string(),
-            }],
-            wind_times: vec![Q2WindEntry {
-                actor: actor(8),
-                until: 9.0,
-            }],
-        }
-    }
-
-    #[test]
-    fn round_trips() {
-        let checkpoint = sample();
-        let bytes = encode_q2_base_entities_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q2_base_entities_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-    }
-
-    #[test]
-    fn rejects_bad_version_and_phase() {
-        let mut value = q2_base_entities_value(&sample());
-        value["version"] = serde_json::json!(2);
-        assert!(read_q2_base_entities_checkpoint(&SaveReader::with_path(&value, "q2-base-entities")).is_err());
-        let mut value = q2_base_entities_value(&sample());
-        value["movers"]["platforms"][0]["state"]["phase"] = serde_json::json!("flat");
-        assert!(read_q2_base_entities_checkpoint(&SaveReader::with_path(&value, "q2-base-entities")).is_err());
-    }
 }

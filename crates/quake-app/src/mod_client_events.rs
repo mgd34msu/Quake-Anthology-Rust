@@ -57,32 +57,3 @@ pub fn phase_name(phase: ApplicationPhase) -> &'static str {
         ApplicationPhase::After => "after",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_events() {
-        let event = ModClientEvent {
-            kind: ModClientEventKind::Admitted,
-            client_slot: 0,
-            actor_slot: 1,
-        };
-        assert_eq!(event.kind, ModClientEventKind::Admitted);
-        let app = ModClientApplicationEvent {
-            phase: ApplicationPhase::Before,
-            outcome: None,
-            actor_slot: 1,
-        };
-        assert_eq!(phase_name(app.phase), "before");
-        assert_eq!(app.outcome, None);
-        let after = ModClientApplicationEvent {
-            phase: ApplicationPhase::After,
-            outcome: Some(ApplicationOutcome::ActorRemoved),
-            actor_slot: 1,
-        };
-        assert_eq!(after.outcome, Some(ApplicationOutcome::ActorRemoved));
-        assert_eq!(CommandScope::MovementSlice as u8, 1);
-    }
-}

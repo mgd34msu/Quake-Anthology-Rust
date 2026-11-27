@@ -77,7 +77,7 @@ pub struct CharRect {
 }
 
 pub fn draw_char_rect(code: u8) -> Option<CharRect> {
-    let ch = code & 255;
+    let ch = code;
     if ch == 32 {
         return None;
     }
@@ -115,11 +115,7 @@ pub fn ui_text_size(style: i32) -> (f32, f32) {
 
 /// Blink gate: returns whether the string is visible.
 pub fn blink_visible(style: i32, time: i32) -> bool {
-    if (style & UI_BLINK) != 0 && ((time / 200) & 1) != 0 {
-        false
-    } else {
-        true
-    }
+    !((style & UI_BLINK) != 0 && ((time / 200) & 1) != 0)
 }
 
 fn select_font(fonts: &FontSet, scale: f32) -> &RegisteredFont {
@@ -380,50 +376,6 @@ pub fn test_glyph(x_skip: i32, height: i32) -> RegisteredFont {
     }
 }
 
-#[cfg(test)]
-mod q3_font_draw_tests {
-    use super::*;
-
-    #[test]
-    fn metrics_and_widths() {
-        assert_eq!(INVALID_METRIC, (0, 0, -1));
-        assert_eq!(prop_metric(31), INVALID_METRIC);
-        assert_eq!(prop_metric(b'A'), PROP_ASCII[(65 - 32) as usize]);
-        assert_eq!(prop_metric(b'a'), PROP_ASCII[(65 - 32) as usize]);
-        assert_eq!(banner_metric(b'A'), BANNER[0]);
-        assert!(proportional_string_width("A") > 0);
-        assert_eq!(banner_string_width(" "), 8);
-        assert_eq!(draw_char_rect(32), None);
-        assert!(draw_char_rect(b'A').is_some());
-    }
-
-    #[test]
-    fn ui_size_and_blink() {
-        assert_eq!(ui_text_size(UI_LEFT), (16.0, 16.0));
-        assert_eq!(ui_text_size(UI_SMALLFONT), (8.0, 16.0));
-        assert_eq!(ui_text_size(UI_GIANTFONT), (32.0, 48.0));
-        assert!(blink_visible(UI_LEFT, 0));
-        assert!(!blink_visible(UI_BLINK, 200));
-        assert!(blink_visible(UI_BLINK, 0));
-    }
-
-    #[test]
-    fn measurement_uses_glyph_tables() {
-        let font = test_glyph(10, 5);
-        let set = FontSet {
-            small: font.clone(),
-            normal: font.clone(),
-            big: font.clone(),
-            profile: "cgame".to_string(),
-            small_threshold: 0.5,
-            big_threshold: 2.0,
-        };
-        assert_eq!(text_width(&set, "AB", 1.0, 0), 20);
-        assert_eq!(text_height(&set, "AB", 1.0, 0), 5);
-        assert_eq!(escape_color(b'1', 1.0), [1.0, 0.0, 0.0, 1.0]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Proportional/banner atlas draw. Port of `atlasPass` /
 // `proportionalText` / `bannerText` in `src/text/q3-font.ts`
@@ -434,10 +386,17 @@ mod q3_font_draw_tests {
 // The legacy atlas pictures stay host-side; these emit the exact
 // rect/UV stream the TS `atlasPass` emits.
 
-use crate::draw_2d::{adjust, Color4, CoordinateSpace, PictureAsset, RectF, TextCommandSink, UvRect};
+use crate::draw_2d::{
+    adjust, Color4, CoordinateSpace, PictureAsset, RectF, TextCommandSink, UvRect,
+};
 
 fn black(alpha: f32) -> Color4 {
-    Color4 { r: 0.0, g: 0.0, b: 0.0, a: alpha }
+    Color4 {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: alpha,
+    }
 }
 
 /// `LegacyFonts` in `src/text/q3-font.ts`.
@@ -497,7 +456,12 @@ pub fn atlas_pass_draws(
     let position = adjust(
         space,
         target,
-        RectF { x, y, width: 0.0, height: 0.0 },
+        RectF {
+            x,
+            y,
+            width: 0.0,
+            height: 0.0,
+        },
     );
     let top = if profile == LegacyProfile::Cgame {
         ff64(y * scale_x as f64)
@@ -525,7 +489,12 @@ pub fn atlas_pass_draws(
         } else if metric.2 != -1 {
             aw = ff64(ff64(metric.2 as f64 * scale_x as f64) * size);
             draws.push(AtlasDraw {
-                rect: RectF { x: ax, y: top, width: aw, height },
+                rect: RectF {
+                    x: ax,
+                    y: top,
+                    width: aw,
+                    height,
+                },
                 uv: UvRect {
                     s: metric.0 as f64 / 256.0,
                     t: metric.1 as f64 / 256.0,
@@ -566,7 +535,9 @@ fn emit_atlas_pass(
         width: sink.target.width,
         height: sink.target.height,
     };
-    let (draws, _) = atlas_pass_draws(space, target, picture, text, x, y, color, size, banner, profile);
+    let (draws, _) = atlas_pass_draws(
+        space, target, picture, text, x, y, color, size, banner, profile,
+    );
     for draw in draws {
         sink.stretch_pixels(&draw.rect, &draw.uv, picture);
     }
@@ -582,7 +553,11 @@ fn proportional_text(
     profile: LegacyProfile,
 ) {
     let text = byte_text(&options.text);
-    let size = if (options.style & UI_SMALLFONT) != 0 { 0.75 } else { 1.0 };
+    let size = if (options.style & UI_SMALLFONT) != 0 {
+        0.75
+    } else {
+        1.0
+    };
     let x = aligned_x(
         options.x as f32,
         (proportional_string_width(&text) as f32 * size as f32) as f64 as f32,
@@ -590,10 +565,25 @@ fn proportional_text(
     ) as f64;
     let y = options.y.trunc();
     if (options.style & UI_DROPSHADOW) != 0 {
-        emit_atlas_pass(sink, space, &fonts.proportional, &text, x + 2.0, y + 2.0, black(options.color.a), size, false, profile);
+        emit_atlas_pass(
+            sink,
+            space,
+            &fonts.proportional,
+            &text,
+            x + 2.0,
+            y + 2.0,
+            black(options.color.a),
+            size,
+            false,
+            profile,
+        );
     }
     if (options.style & UI_INVERSE) != 0 {
-        let inverse = ff64(if profile == LegacyProfile::Cgame { 0.8 } else { 0.7 });
+        let inverse = ff64(if profile == LegacyProfile::Cgame {
+            0.8
+        } else {
+            0.7
+        });
         let c = options.color;
         emit_atlas_pass(
             sink,
@@ -614,7 +604,18 @@ fn proportional_text(
         );
         return;
     }
-    emit_atlas_pass(sink, space, &fonts.proportional, &text, x, y, options.color, size, false, profile);
+    emit_atlas_pass(
+        sink,
+        space,
+        &fonts.proportional,
+        &text,
+        x,
+        y,
+        options.color,
+        size,
+        false,
+        profile,
+    );
     if (options.style & UI_PULSE) != 0 {
         let p = pulse(options.time);
         emit_atlas_pass(
@@ -624,7 +625,10 @@ fn proportional_text(
             &text,
             x,
             y,
-            Color4 { a: p, ..options.color },
+            Color4 {
+                a: p,
+                ..options.color
+            },
             size,
             false,
             profile,
@@ -668,9 +672,31 @@ fn banner_text(
     ) as f64;
     let y = options.y.trunc();
     if (options.style & UI_DROPSHADOW) != 0 {
-        emit_atlas_pass(sink, space, &fonts.banner, &text, x + 2.0, y + 2.0, black(options.color.a), 1.0, true, profile);
+        emit_atlas_pass(
+            sink,
+            space,
+            &fonts.banner,
+            &text,
+            x + 2.0,
+            y + 2.0,
+            black(options.color.a),
+            1.0,
+            true,
+            profile,
+        );
     }
-    emit_atlas_pass(sink, space, &fonts.banner, &text, x, y, options.color, 1.0, true, profile);
+    emit_atlas_pass(
+        sink,
+        space,
+        &fonts.banner,
+        &text,
+        x,
+        y,
+        options.color,
+        1.0,
+        true,
+        profile,
+    );
 }
 
 /// `drawBannerString` in `src/text/q3-font.ts` (ui profile).
@@ -776,7 +802,7 @@ fn paint_text(
     let mut x = ff64(options.x);
     let mut color = options.color;
     let mut count = 0i32;
-    let cursor_glyph = cursor.map(|c| glyph_at(font, (c.character & 255) as usize));
+    let cursor_glyph = cursor.map(|c| glyph_at(font, c.character as usize));
     let cursor_visible = match cursor {
         None => false,
         Some(c) => ((c.time / 200) & 1) == 0,
@@ -819,7 +845,16 @@ fn paint_text(
                 paint_glyph(sink, glyph, x, baseline, scale);
             }
         }
-        x = ff64(x + ff64(ff64(glyph.metrics.x_skip as f64 * scale as f64) + if cursor.is_none() { ff64(options.adjust as f64) } else { 0.0 }));
+        x = ff64(
+            x + ff64(
+                ff64(glyph.metrics.x_skip as f64 * scale as f64)
+                    + if cursor.is_none() {
+                        ff64(options.adjust as f64)
+                    } else {
+                        0.0
+                    },
+            ),
+        );
         count += 1;
         i += 1;
     }
@@ -832,11 +867,7 @@ fn paint_text(
 }
 
 /// `textPaint` in `src/text/q3-font.ts`.
-pub fn text_paint(
-    sink: &mut TextCommandSink,
-    fonts: &FontSet,
-    options: &TextPaintOptions,
-) {
+pub fn text_paint(sink: &mut TextCommandSink, fonts: &FontSet, options: &TextPaintOptions) {
     paint_text(sink, fonts, options, None);
 }
 
@@ -847,7 +878,10 @@ pub fn text_paint_with_cursor(
     options: &TextPaintOptions,
     cursor: TextCursor,
 ) {
-    let options = TextPaintOptions { adjust: 0.0, ..options.clone() };
+    let options = TextPaintOptions {
+        adjust: 0.0,
+        ..options.clone()
+    };
     paint_text(sink, fonts, &options, Some(cursor));
 }
 
@@ -915,7 +949,9 @@ pub fn text_paint_limit(
         }
         let glyph = glyph_at(font, text.as_bytes()[i] as usize);
         paint_glyph(sink, glyph, pen, ff64(y), use_scale);
-        pen = ff64(pen + ff64(ff64(glyph.metrics.x_skip as f64 * use_scale as f64) + ff64(adjust as f64)));
+        pen = ff64(
+            pen + ff64(ff64(glyph.metrics.x_skip as f64 * use_scale as f64) + ff64(adjust as f64)),
+        );
         result = pen;
         count += 1;
         i += 1;

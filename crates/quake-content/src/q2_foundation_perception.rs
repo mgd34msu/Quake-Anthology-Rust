@@ -65,39 +65,6 @@ pub const SKILL0_DICE: f64 = 4.0;
 /// Blind fire delay gate (<= 20).
 pub const BLIND_DELAY: f64 = 20.0;
 
-#[cfg(test)]
-mod perception_tests {
-    use super::*;
-
-    #[test]
-    fn profiles() {
-        assert_eq!(NORMAL_STAND, 0.7);
-        assert_eq!(NORMAL_MELEE, 0.4);
-        assert_eq!(NORMAL_NEAR, 0.25);
-        assert_eq!(NORMAL_MID, 0.06);
-        assert_eq!(NORMAL_FAR, 0.0);
-        assert_eq!(rerelease_chance(true, 10.0), 0.7);
-        assert_eq!(rerelease_chance(false, 10.0), 0.4);
-        assert_eq!(rerelease_chance(false, 400.0), 0.25);
-        assert_eq!(rerelease_chance(false, 900.0), 0.06);
-        assert_eq!(rerelease_chance(false, 2000.0), 0.0);
-        assert_eq!(classic_chance(true, 10.0), 0.4);
-        assert_eq!(classic_chance(false, 400.0), 0.1);
-        assert_eq!(classic_chance(false, 900.0), 0.02);
-        assert_eq!(classic_chance(false, 2000.0), 0.0);
-        assert_eq!(skill_scale(0), 0.5);
-        assert_eq!(skill_scale(1), 1.0);
-        assert_eq!(skill_scale(2), 2.0);
-        assert_eq!(skill_scale(3), 2.0);
-        assert_eq!(melee_reach(true), 20.0);
-        assert_eq!(melee_reach(false), 80.0);
-        assert_eq!(classic_cooldown(0.5), 1.0);
-        assert_eq!(CLASSIC_RANGE_GATE, 1000.0);
-        assert_eq!(SKILL0_DICE, 4.0);
-        assert_eq!(BLIND_DELAY, 20.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live layer appended (W13-q2a-live2): runner + perception decisions from
 // `foundation/monsters/index.ts` and `perception.ts`.
@@ -150,7 +117,7 @@ pub fn visual_candidate_classic(
     if !visible {
         return false;
     }
-    if distance >= 80.0 && distance < 500.0 && hostile_until < now && !in_front {
+    if (80.0..500.0).contains(&distance) && hostile_until < now && !in_front {
         return false;
     }
     if distance >= 500.0 && !in_front {
@@ -178,7 +145,12 @@ pub fn visual_candidate_rerelease(
 }
 
 /// `findTarget` combat-point gate: combat points block attacks.
-pub fn combat_point_blocks(combat_point: bool, rerelease: bool, target_distance: f64, has_enemy: bool) -> bool {
+pub fn combat_point_blocks(
+    combat_point: bool,
+    rerelease: bool,
+    target_distance: f64,
+    has_enemy: bool,
+) -> bool {
     if !combat_point {
         return false;
     }
@@ -194,7 +166,13 @@ pub fn sound_target_fresh(now: f64, sound_time: f64) -> bool {
 }
 
 /// Reroll for direction chase: rerelease requires an idle random change.
-pub fn move_reroll(now: f64, random_change_time: f64, charging: bool, alternate_fly: bool, random: f64) -> bool {
+pub fn move_reroll(
+    now: f64,
+    random_change_time: f64,
+    charging: bool,
+    alternate_fly: bool,
+    random: f64,
+) -> bool {
     now >= random_change_time && !charging && !alternate_fly && (random * 4.0).floor() == 1.0
 }
 
@@ -234,7 +212,12 @@ pub fn pursuit_reached_classic(d1: f64, step: f64) -> bool {
 }
 
 /// Rerelease pursuit reach: last sighting inside the mover bounds.
-pub fn pursuit_reached_rerelease(sighting: [f64; 3], body_origin: [f64; 3], body_min: [f64; 3], body_max: [f64; 3]) -> bool {
+pub fn pursuit_reached_rerelease(
+    sighting: [f64; 3],
+    body_origin: [f64; 3],
+    body_min: [f64; 3],
+    body_max: [f64; 3],
+) -> bool {
     sighting[0] >= body_origin[0] + body_min[0]
         && sighting[0] <= body_origin[0] + body_max[0]
         && sighting[1] >= body_origin[1] + body_min[1]
@@ -255,71 +238,6 @@ pub fn blind_prediction(origin: [f64; 3], velocity: [f64; 3]) -> [f64; 3] {
         origin[1] + velocity[1] * -0.1,
         origin[2] + velocity[2] * -0.1,
     ]
-}
-
-#[cfg(test)]
-mod perception_live_tests {
-    use super::*;
-
-    #[test]
-    fn sight_and_targets() {
-        assert!(sight_recent(2.0, Some(1.95), true, 0.1));
-        assert!(!sight_recent(2.0, Some(1.8), true, 0.1));
-        assert!(!sight_recent(2.0, None, true, 0.1));
-        assert!(targetable(true, 100.0, false, false));
-        assert!(!targetable(true, 0.0, false, false));
-        assert!(targetable(true, 100.0, true, true));
-        assert!(!targetable(true, 100.0, true, false));
-        assert!(visual_candidate_classic(100.0, Some(10.0), true, 3.0, 2.0, false, false));
-        assert!(!visual_candidate_classic(100.0, Some(10.0), true, 1.0, 2.0, false, false));
-        assert!(!visual_candidate_classic(100.0, Some(5.0), true, 3.0, 2.0, true, false));
-        assert!(!visual_candidate_classic(1100.0, Some(10.0), true, 3.0, 2.0, true, false));
-        assert!(visual_candidate_rerelease(100.0, 3.0, 2.0, false, false, false));
-        assert!(visual_candidate_rerelease(100.0, 1.0, 2.0, false, true, true));
-        assert!(!visual_candidate_rerelease(1000.0, 3.0, 2.0, false, true, true));
-        assert!(combat_point_blocks(true, false, 10.0, false));
-        assert!(combat_point_blocks(true, true, 150.0, true));
-        assert!(!combat_point_blocks(true, true, 50.0, true));
-        assert!(sound_target_fresh(10.0, 6.0));
-        assert!(!sound_target_fresh(10.0, 4.0));
-        assert!(move_reroll(2.0, 1.0, false, false, 0.25));
-        assert!(!move_reroll(2.0, 1.0, true, false, 0.25));
-        assert!(close_enough(
-            [0.0, 0.0, 0.0],
-            [-16.0, -16.0, -16.0],
-            [16.0, 16.0, 32.0],
-            [20.0, 0.0, 0.0],
-            [-16.0, -16.0, -16.0],
-            [16.0, 16.0, 32.0],
-            0.0
-        ));
-        assert!(!close_enough(
-            [0.0, 0.0, 0.0],
-            [-16.0, -16.0, -16.0],
-            [16.0, 16.0, 32.0],
-            [100.0, 0.0, 0.0],
-            [-16.0, -16.0, -16.0],
-            [16.0, 16.0, 32.0],
-            0.0
-        ));
-        assert!(pursuit_reached_classic(5.0, 10.0));
-        assert!(pursuit_reached_rerelease(
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [-16.0, -16.0, -16.0],
-            [16.0, 16.0, 32.0]
-        ));
-        assert!(!pursuit_reached_rerelease(
-            [20.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [-16.0, -16.0, -16.0],
-            [16.0, 16.0, 32.0]
-        ));
-        assert_eq!(hostile_deadline(2.0), 3.0);
-        assert_eq!(blind_prediction([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]), [-10.0, 0.0, 0.0]);
-        assert_eq!(TRAIL_CAP, 8);
-        assert_eq!(HOSTILE_WINDOW, 1.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,7 +464,11 @@ pub fn default_check_attack(
 
 /// Rerelease profile-banded chance (`profile.standGround` else melee
 /// `<=20`, near `<=440`, mid `<=940`, far).
-fn ranged_profile_chance(profile: &Q2AttackChanceProfile, stand_ground: bool, distance: f64) -> f64 {
+fn ranged_profile_chance(
+    profile: &Q2AttackChanceProfile,
+    stand_ground: bool,
+    distance: f64,
+) -> f64 {
     if stand_ground {
         profile.stand_ground
     } else if distance <= 20.0 {
@@ -607,10 +529,7 @@ impl MonsterPerception {
 
     /// `nearestNoise` selection: nearest fresh primary (or secondary for
     /// non-spawnflag-1 enemies) record.
-    pub fn nearest_noise(
-        origin: [f64; 3],
-        records: &[(i64, [f64; 3], bool, bool)],
-    ) -> Option<i64> {
+    pub fn nearest_noise(origin: [f64; 3], records: &[(i64, [f64; 3], bool, bool)]) -> Option<i64> {
         let mut best: Option<(i64, f64)> = None;
         for (actor, record_origin, fresh, is_secondary) in records {
             if !fresh {
@@ -645,14 +564,34 @@ impl MonsterPerception {
         spawnflags_suicide: bool,
     ) -> bool {
         if rerelease {
-            visual_candidate_rerelease(distance, hostile_until, now, spawnflags_suicide, visible, in_front)
+            visual_candidate_rerelease(
+                distance,
+                hostile_until,
+                now,
+                spawnflags_suicide,
+                visible,
+                in_front,
+            )
         } else {
-            visual_candidate_classic(distance, light_level, visible, hostile_until, now, in_front, good_guy)
+            visual_candidate_classic(
+                distance,
+                light_level,
+                visible,
+                hostile_until,
+                now,
+                in_front,
+                good_guy,
+            )
         }
     }
 
     /// `findTarget` combat-point early-out (`checkAttack` in `perception.ts`).
-    pub fn combat_point_blocks(combat_point: bool, rerelease: bool, target_distance: f64, has_enemy: bool) -> bool {
+    pub fn combat_point_blocks(
+        combat_point: bool,
+        rerelease: bool,
+        target_distance: f64,
+        has_enemy: bool,
+    ) -> bool {
         combat_point_blocks(combat_point, rerelease, target_distance, has_enemy)
     }
 

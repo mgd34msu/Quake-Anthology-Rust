@@ -101,46 +101,27 @@ pub const SOLDIER_MASS: f64 = 100.0;
 pub const SOLDIER_MODEL: &str = "models/monsters/soldier/tris.md2";
 pub const SOLDIER_KIND: &str = "soldier";
 pub const SOLDIER_INITIAL_MOVE: &str = "soldier_move_stand1";
-/// Soldier blind fire enabled except machinegun variants.
-pub fn soldier_blind_fire(weapon: &str) -> bool {
-    weapon != "machinegun"
+/// Soldier blind fire (`m_soldier.cpp`): enabled ONLY for `monster_soldier_light`,
+/// `monster_soldier_ripper`, and `monster_soldier_hypergun` (false for vanilla
+/// shotgun `monster_soldier`, `monster_soldier_ss`, and `monster_soldier_lasergun`).
+pub fn soldier_blind_fire(classname: &str) -> bool {
+    matches!(
+        classname,
+        "monster_soldier_light" | "monster_soldier_ripper" | "monster_soldier_hypergun"
+    )
 }
 
 #[cfg(test)]
-mod variant_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn roster() {
-        assert_eq!(SOLDIER_VARIANTS.len(), 6);
-        assert_eq!(soldier_variant("monster_soldier").unwrap().health, 30.0);
-        assert_eq!(
-            soldier_variant("monster_soldier").unwrap().weapon,
-            "shotgun"
-        );
-        assert_eq!(
-            soldier_variant("monster_soldier_lasergun").unwrap().skin,
-            10
-        );
-        assert!(soldier_variant("monster_nope").is_none());
-        let ripper = soldier_variant("monster_soldier_ripper").unwrap();
-        assert!(!variant_available(ripper, "classic"));
-        assert!(variant_available(ripper, "rerelease"));
-        let classic = soldier_variant("monster_soldier_light").unwrap();
-        assert!(variant_available(classic, "classic"));
-        assert!(variant_available(classic, "rerelease"));
-        assert_eq!(infantry_gib(false), -40.0);
-        assert_eq!(infantry_gib(true), -65.0);
-        assert_eq!(INFANTRY_HEALTH, 100.0);
-        assert_eq!(INFANTRY_MASS, 200.0);
-        assert_eq!(INFANTRY_MODEL, "models/monsters/infantry/tris.md2");
-        assert_eq!(INFANTRY_CLASSNAME, "monster_infantry");
-        assert_eq!(INFANTRY_INITIAL_MOVE, "infantry_move_stand");
-        assert_eq!(SOLDIER_GIB, -30.0);
-        assert_eq!(SOLDIER_MASS, 100.0);
-        assert_eq!(SOLDIER_MODEL, "models/monsters/soldier/tris.md2");
-        assert_eq!(SOLDIER_INITIAL_MOVE, "soldier_move_stand1");
-        assert!(soldier_blind_fire("shotgun"));
-        assert!(!soldier_blind_fire("machinegun"));
+    fn soldier_blind_fire_rerelease_parity() {
+        assert!(soldier_blind_fire("monster_soldier_light"));
+        assert!(soldier_blind_fire("monster_soldier_ripper"));
+        assert!(soldier_blind_fire("monster_soldier_hypergun"));
+        assert!(!soldier_blind_fire("monster_soldier"));
+        assert!(!soldier_blind_fire("monster_soldier_ss"));
+        assert!(!soldier_blind_fire("monster_soldier_lasergun"));
     }
 }

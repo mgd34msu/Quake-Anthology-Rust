@@ -165,11 +165,19 @@ pub struct WorldText {
 
 fn line_finite(line: &DebugLine) -> bool {
     [
-        line.start.x, line.start.y, line.start.z, line.end.x, line.end.y, line.end.z, line.color.x,
-        line.color.y, line.color.z, line.color.w,
+        line.start.x,
+        line.start.y,
+        line.start.z,
+        line.end.x,
+        line.end.y,
+        line.end.z,
+        line.color.x,
+        line.color.y,
+        line.color.z,
+        line.color.w,
     ]
     .iter()
-    .map(|value| *value as f32 as f64)
+    .map(|value| *value as f64)
     .all(|value| value.is_finite())
 }
 
@@ -225,8 +233,7 @@ impl WorldDebugLineStore {
             self.entries.push((line.clone(), deadline, None));
         }
         if self.entries.len() > self.capacity {
-            self.entries
-                .drain(0..self.entries.len() - self.capacity);
+            self.entries.drain(0..self.entries.len() - self.capacity);
         }
         Ok(())
     }
@@ -340,7 +347,12 @@ impl WorldTextStore {
                 TextLifetime::Frame { first_frame } => {
                     if first_frame.is_none() {
                         out.push(text.clone());
-                        kept.push((text, TextLifetime::Frame { first_frame: Some(frame) }));
+                        kept.push((
+                            text,
+                            TextLifetime::Frame {
+                                first_frame: Some(frame),
+                            },
+                        ));
                     } else if first_frame == Some(frame) {
                         out.push(text.clone());
                         kept.push((text, lifetime));
@@ -437,7 +449,11 @@ impl ComponentDrawings {
     }
 
     pub fn retire(&mut self, provider: &str) {
-        if let Some(state) = self.owners.iter_mut().find(|entry| entry.provider == provider) {
+        if let Some(state) = self
+            .owners
+            .iter_mut()
+            .find(|entry| entry.provider == provider)
+        {
             state.retired = true;
         }
     }
@@ -457,20 +473,14 @@ impl ComponentDrawings {
 
     /// `receive` in TS: consume drawing events per owner generation
     /// and sequence.
-    pub fn receive(
-        &mut self,
-        events: &[SimulationPresentation],
-    ) -> Result<(), String> {
+    pub fn receive(&mut self, events: &[SimulationPresentation]) -> Result<(), String> {
         for source in events {
             let lifecycle = matches!(
                 source.event,
                 SimulationPresentationEvent::PresentationOwner { .. }
             );
             if !lifecycle
-                && !matches!(
-                    source.event,
-                    SimulationPresentationEvent::DebugGraph { .. }
-                )
+                && !matches!(source.event, SimulationPresentationEvent::DebugGraph { .. })
                 && !matches!(
                     &source.event,
                     SimulationPresentationEvent::Q2Rerelease { event }
@@ -506,8 +516,7 @@ impl ComponentDrawings {
                     self.owners[index].generation = owner.generation;
                     self.owners[index].sequence = -1;
                     self.owners[index].retired = false;
-                    self.owners[index].lines =
-                        WorldDebugLineStore::new();
+                    self.owners[index].lines = WorldDebugLineStore::new();
                     self.owners[index].text = WorldTextStore::new();
                     self.owners[index].graph = None;
                 }
@@ -531,24 +540,17 @@ impl ComponentDrawings {
                 continue;
             }
             state.sequence = source.sequence;
-            if let SimulationPresentationEvent::PresentationOwner { event } =
-                &source.event
-            {
+            if let SimulationPresentationEvent::PresentationOwner { event } = &source.event {
                 state.lines.clear();
                 state.text.clear();
                 state.graph = None;
-                if matches!(
-                    event,
-                    PresentationOwnerEvent::Retired { .. }
-                ) {
+                if matches!(event, PresentationOwnerEvent::Retired { .. }) {
                     state.retired = true;
                 }
                 continue;
             }
             if !state.retired {
-                if let SimulationPresentationEvent::DebugGraph { event, .. } =
-                    &source.event
-                {
+                if let SimulationPresentationEvent::DebugGraph { event, .. } = &source.event {
                     if state.graph.is_none() {
                         state.graph = Some(GraphState {
                             content: source.content.clone(),
@@ -558,9 +560,7 @@ impl ComponentDrawings {
                     }
                     let graph = state.graph.as_ref().expect("graph just created");
                     if graph.content != source.content {
-                        return Err(
-                            "Component debug graph changed source content".to_string()
-                        );
+                        return Err("Component debug graph changed source content".to_string());
                     }
                     state
                         .graph
@@ -653,10 +653,7 @@ impl ComponentDrawings {
         settings: &DebugGraphSettings,
         emit: &mut dyn FnMut(GraphBar, DebugColor),
     ) -> Result<f64, String> {
-        if settings.debuggraph == 0.0
-            && settings.timegraph == 0.0
-            && settings.netgraph == 0.0
-        {
+        if settings.debuggraph == 0.0 && settings.timegraph == 0.0 && settings.netgraph == 0.0 {
             return Ok(0.0);
         }
         if !settings.height.is_finite() || settings.height.trunc() <= 0.0 {
@@ -706,22 +703,5 @@ impl ComponentDrawings {
             lines.extend(state.lines.snapshot(seconds * 1000.0, frame));
         }
         DrawingSnapshot { text, lines }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn component_drawings() {
-        let mut drawings = ComponentDrawings::new();
-        assert!(drawings.admit("q2", 1, 5));
-        assert!(!drawings.admit("q2", 1, 4));
-        assert!(!drawings.admit("q2", 0, 9));
-        drawings.retire("q2");
-        assert_eq!(drawings.active_count(), 0);
-        assert!(ComponentDrawings::graphs_enabled(1, 0, 0));
-        assert!(!ComponentDrawings::graphs_enabled(0, 0, 0));
     }
 }

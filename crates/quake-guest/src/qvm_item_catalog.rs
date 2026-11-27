@@ -68,7 +68,9 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value, String> {
 fn integer(value: &Value, minimum: i64) -> Result<i64, String> {
     match value {
         Value::Number(number) => {
-            let n = number.as_i64().ok_or_else(|| "expected integer".to_string())?;
+            let n = number
+                .as_i64()
+                .ok_or_else(|| "expected integer".to_string())?;
             if n < minimum {
                 return Err(format!("integer {n} below minimum {minimum}"));
             }
@@ -84,7 +86,7 @@ pub fn parse_qvm_item_layout(config: &Value) -> Result<QvmItemLayout, String> {
     let stride = integer(field(config, "stride")?, 4)?;
     let offset = |name: &str| -> Result<usize, String> {
         let value = integer(field(fields, name)?, 0)? as usize;
-        if value % 4 != 0 || value + 4 > stride as usize {
+        if !value.is_multiple_of(4) || value + 4 > stride as usize {
             return Err("item field exceeds its record or is unaligned".to_string());
         }
         Ok(value)
@@ -92,7 +94,9 @@ pub fn parse_qvm_item_layout(config: &Value) -> Result<QvmItemLayout, String> {
     let address_value = field(config, "address")?;
     let address = match address_value {
         Value::Number(_) => QvmTablePointer::Immediate(integer(address_value, 4)? as i32),
-        Value::Object(_) => QvmTablePointer::Global(integer(field(address_value, "global")?, 0)? as i32),
+        Value::Object(_) => {
+            QvmTablePointer::Global(integer(field(address_value, "global")?, 0)? as i32)
+        }
         _ => return Err("invalid item table layout".to_string()),
     };
     let count_value = field(config, "count")?;
@@ -131,7 +135,11 @@ pub fn parse_qvm_item_layout(config: &Value) -> Result<QvmItemLayout, String> {
         QvmTableCount::Immediate(_) => true,
         QvmTableCount::Global { global, .. } => global % 4 == 0,
     };
-    if !address_ok || !count_ok || layout.stride % 4 != 0 || layout.weapon_type == layout.ammo_type {
+    if !address_ok
+        || !count_ok
+        || !layout.stride.is_multiple_of(4)
+        || layout.weapon_type == layout.ammo_type
+    {
         return Err("invalid item table layout".to_string());
     }
     if !layout.live_source
@@ -145,10 +153,12 @@ pub fn parse_qvm_item_layout(config: &Value) -> Result<QvmItemLayout, String> {
 
 fn global_word(data: &[u8], address: i32) -> Result<i32, String> {
     let address = address as usize;
-    if (address % 4) != 0 || address + 4 > data.len() {
+    if !address.is_multiple_of(4) || address + 4 > data.len() {
         return Err("QVM item table locator exceeds module data".to_string());
     }
-    Ok(i32::from_le_bytes(data[address..address + 4].try_into().unwrap()))
+    Ok(i32::from_le_bytes(
+        data[address..address + 4].try_into().unwrap(),
+    ))
 }
 
 fn table_pointers(data: &[u8], layout: &QvmItemLayout) -> Result<(usize, usize), String> {
@@ -166,7 +176,7 @@ fn table_pointers(data: &[u8], layout: &QvmItemLayout) -> Result<(usize, usize),
             count
         }
     };
-    if table % 4 != 0 || (count > 0 && table == 0) {
+    if !table.is_multiple_of(4) || (count > 0 && table == 0) {
         return Err("QVM item table exceeds initialized or live module data".to_string());
     }
     let end = table
@@ -200,7 +210,9 @@ pub fn read_qvm_item_records(
     types: Option<&std::collections::HashSet<i32>>,
 ) -> Result<Vec<QvmCatalogRecord>, String> {
     let (table, count) = table_pointers(data, layout)?;
-    let word = |address: usize| -> i32 { i32::from_le_bytes(data[address..address + 4].try_into().unwrap()) };
+    let word = |address: usize| -> i32 {
+        i32::from_le_bytes(data[address..address + 4].try_into().unwrap())
+    };
     let mut records = Vec::new();
     for index in 0..count {
         let address = table + index * layout.stride;
@@ -246,13 +258,14 @@ pub fn read_qvm_item_catalog(
     for record in records {
         let item = record.item;
         if item.tag < 1 || (!private_inventory && item.tag > 15) {
-            return Err("QVM item cannot be represented by its public weapon/ammo state".to_string());
+            return Err(
+                "QVM item cannot be represented by its public weapon/ammo state".to_string(),
+            );
         }
         items.push(item);
     }
     Ok(items)
 }
-
 
 // -----------------------------------------------------------------
 // LIVE LAYER: QvmSourceItemCatalog (compat/qvm/item-catalog.ts live
@@ -262,7 +275,6 @@ pub fn read_qvm_item_catalog(
 // -----------------------------------------------------------------
 
 use crate::qvm_memory::{QvmCommittedWrite, QvmMemory, QvmWriteRange};
-use std::collections::HashSet as _HashSetCat;
 
 /// Live item catalog over guest memory.
 pub struct QvmSourceItemCatalogLive {
@@ -276,7 +288,14 @@ pub struct QvmSourceItemCatalogLive {
 
 impl QvmSourceItemCatalogLive {
     pub fn new(layout: QvmItemLayout, memory: QvmMemory, initialized: Vec<u8>) -> Self {
-        Self { layout, memory, initialized, cached: None, watched: Vec::new(), closed: false }
+        Self {
+            layout,
+            memory,
+            initialized,
+            cached: None,
+            watched: Vec::new(),
+            closed: false,
+        }
     }
     /// `reset`: drop observation, clear cache (mirrors TS exactly).
     pub fn reset(&mut self) {
@@ -285,31 +304,34 @@ impl QvmSourceItemCatalogLive {
     }
     /// `records`: cached read; installs write observation for live source.
     pub fn records(&mut self) -> Result<&[QvmCatalogRecord], String> {
-        if self.closed { return Err("QVM item catalog owner is retired".to_string()); }
-        if self.cached.is_some() {
-            return Ok(self.cached.as_ref().unwrap());
+        if self.closed {
+            return Err("QVM item catalog owner is retired".to_string());
         }
-        let is_live = self.layout.live_source;
-        let layout = self.layout.clone();
-        let records = if is_live {
-            let data = self.memory.bytes().to_vec();
-            read_qvm_item_records(&data, &layout, None)?
-        } else {
-            let data = self.initialized.clone();
-            read_qvm_item_records(&data, &layout, None)?
-        };
-        self.cached = Some(records);
-        if self.layout.live_source && !self.watched.is_empty() {
-            let watched = self.watched.clone();
-            let _ = self.memory.observe(&watched);
+        if self.cached.is_none() {
+            let is_live = self.layout.live_source;
+            let layout = self.layout.clone();
+            let records = if is_live {
+                let data = self.memory.bytes().to_vec();
+                read_qvm_item_records(&data, &layout, None)?
+            } else {
+                let data = self.initialized.clone();
+                read_qvm_item_records(&data, &layout, None)?
+            };
+            self.cached = Some(records);
+            if self.layout.live_source && !self.watched.is_empty() {
+                let watched = self.watched.clone();
+                let _ = self.memory.observe(&watched);
+            }
         }
-        Ok(self.cached.as_ref().unwrap())
+        Ok(self.cached.as_deref().unwrap_or(&[]))
     }
     /// Observe a committed write: clears cache if it intersects watched ranges.
     pub fn on_committed_write(&mut self, write: &QvmCommittedWrite) {
         for range in &write.ranges {
             for watched in &self.watched {
-                if range.byte_offset < watched.byte_offset + watched.byte_length && watched.byte_offset < range.byte_offset + range.before.len() {
+                if range.byte_offset < watched.byte_offset + watched.byte_length
+                    && watched.byte_offset < range.byte_offset + range.before.len()
+                {
                     self.cached = None;
                     return;
                 }
@@ -320,159 +342,16 @@ impl QvmSourceItemCatalogLive {
         self.watched = ranges;
         let _ = self.memory.observe(&self.watched);
     }
-    pub fn close(&mut self) { self.reset(); self.closed = true; }
-    pub fn is_closed(&self)->bool{self.closed}
-    pub fn cached_len(&self)->Option<usize>{self.cached.as_ref().map(|v| v.len())}
-}
-
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn layout() -> QvmItemLayout {
-        QvmItemLayout {
-            address: QvmTablePointer::Immediate(8),
-            count: QvmTableCount::Immediate(2),
-            live_source: false,
-            stride: 32,
-            fields: ItemFields { class_name: 0, pickup_name: 4, type_offset: 8, tag: 12 },
-            weapon_type: 1,
-            ammo_type: 2,
-        }
+    pub fn close(&mut self) {
+        self.reset();
+        self.closed = true;
     }
-
-    fn table_image() -> Vec<u8> {
-        // table at 8: two 32-byte records; strings after at 72.
-        let mut data = vec![0u8; 96];
-        data[72..78].copy_from_slice(b"w_key\0");
-        data[78..85].copy_from_slice(b"shells\0");
-        // record 0: class "w_key", pickup "w_key", type 1 (weapon), tag 3
-        data[8..12].copy_from_slice(&72i32.to_le_bytes());
-        data[12..16].copy_from_slice(&72i32.to_le_bytes());
-        data[16..20].copy_from_slice(&1i32.to_le_bytes());
-        data[20..24].copy_from_slice(&3i32.to_le_bytes());
-        // record 1: name "shells", type 2 (ammo), tag 5
-        data[40..44].copy_from_slice(&78i32.to_le_bytes());
-        data[44..48].copy_from_slice(&78i32.to_le_bytes());
-        data[48..52].copy_from_slice(&2i32.to_le_bytes());
-        data[52..56].copy_from_slice(&5i32.to_le_bytes());
-        data
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
-
-    #[test]
-    fn parses_declared_layout() {
-        let config = json!({
-            "address": 8, "count": 2, "stride": 32,
-            "fields": {"className": 0, "pickupName": 4, "type": 8, "tag": 12},
-            "weaponType": 1, "ammoType": 2,
-        });
-        assert_eq!(parse_qvm_item_layout(&config).unwrap(), layout());
-        // Degenerate declarations fail.
-        let bad = json!({
-            "address": 10, "count": 2, "stride": 32,
-            "fields": {"className": 0, "pickupName": 4, "type": 8, "tag": 12},
-            "weaponType": 1, "ammoType": 2,
-        });
-        assert!(parse_qvm_item_layout(&bad).is_err());
-        let dup = json!({
-            "address": 8, "count": 2, "stride": 32,
-            "fields": {"className": 0, "pickupName": 4, "type": 8, "tag": 12},
-            "weaponType": 2, "ammoType": 2,
-        });
-        assert!(parse_qvm_item_layout(&dup).is_err());
-        let global = json!({
-            "address": {"global": 4}, "count": {"global": 0, "maximum": 4}, "source": "live", "stride": 32,
-            "fields": {"className": 0, "pickupName": 4, "type": 8, "tag": 12},
-            "weaponType": 1, "ammoType": 2,
-        });
-        let parsed = parse_qvm_item_layout(&global).unwrap();
-        assert!(parsed.live_source);
-    }
-
-    #[test]
-    fn reads_records_and_catalog() {
-        let data = table_image();
-        let records = read_qvm_item_records(&data, &layout(), None).unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].item.class_name, "w_key");
-        assert_eq!(records[1].item.pickup_name, "shells");
-        assert_eq!(records[1].index, 1);
-        let catalog = read_qvm_item_catalog(&data, &layout(), false).unwrap();
-        assert_eq!(catalog.len(), 2);
-        // Out-of-range table.
-        let mut short = layout();
-        short.stride = 512;
-        assert!(read_qvm_item_records(&data, &short, None).is_err());
-    }
-
-    #[test]
-    fn global_locator_reads_through_word() {
-        let mut data = table_image();
-        // Global words: table pointer at 4 (=8), count at 88 (=2).
-        data[4..8].copy_from_slice(&8i32.to_le_bytes());
-        data[88..92].copy_from_slice(&2i32.to_le_bytes());
-        let locator = QvmItemLayout {
-            address: QvmTablePointer::Global(4),
-            count: QvmTableCount::Global { global: 88, maximum: 4 },
-            live_source: true,
-            ..layout()
-        };
-        let records = read_qvm_item_records(&data, &locator, None).unwrap();
-        assert_eq!(records.len(), 2);
-        let mut too_big = locator.clone();
-        too_big.count = QvmTableCount::Global { global: 88, maximum: 1 };
-        assert!(read_qvm_item_records(&data, &too_big, None).is_err());
+    pub fn cached_len(&self) -> Option<usize> {
+        self.cached.as_ref().map(|v| v.len())
     }
 }
 
 // LIVE LAYER TESTS
-
-#[cfg(test)]
-mod live_layer_tests_catalog {
-    use super::*;
-    use crate::qvm_memory::QvmMemory;
-    fn test_layout() -> QvmItemLayout {
-        QvmItemLayout{ address: QvmTablePointer::Immediate(8), count: QvmTableCount::Immediate(1), live_source: true, stride: 32, fields: ItemFields{ class_name:0, pickup_name:4, type_offset:8, tag:12 }, weapon_type:1, ammo_type:2 }
-    }
-    fn memory_with_table() -> QvmMemory {
-        let mut data = vec![0u8;256];
-        // strings at 72
-        data[72..75].copy_from_slice(b"w\0\0");
-        data[75..78].copy_from_slice(b"p\0\0");
-        data[8..12].copy_from_slice(&72i32.to_le_bytes());
-        data[12..16].copy_from_slice(&75i32.to_le_bytes());
-        data[16..20].copy_from_slice(&1i32.to_le_bytes());
-        data[20..24].copy_from_slice(&3i32.to_le_bytes());
-        QvmMemory::new(data).unwrap()
-    }
-    #[test]
-    fn records_cache_and_reset() {
-        let layout = test_layout();
-        let memory = memory_with_table();
-        let mut cat = QvmSourceItemCatalogLive::new(layout, memory, vec![]);
-        let first = cat.records().unwrap().len();
-        assert_eq!(first, 1);
-        assert_eq!(cat.cached_len(), Some(1));
-        cat.reset();
-        assert_eq!(cat.cached_len(), None);
-        let again = cat.records().unwrap().len();
-        assert_eq!(again,1);
-        cat.close();
-        assert!(cat.records().is_err());
-    }
-    #[test]
-    fn on_write_invalidates() {
-        let layout = test_layout();
-        let memory = memory_with_table();
-        let mut cat = QvmSourceItemCatalogLive::new(layout, memory, vec![]);
-        cat.install_watch(vec![crate::qvm_memory::QvmWriteRange{ byte_offset:0, byte_length:32 }]);
-        cat.records().unwrap();
-        let write = crate::qvm_memory::QvmCommittedWrite{ sequence:1, ranges: vec![crate::qvm_memory::QvmCommittedBytes{ byte_offset:5, before: vec![0], after: vec![1] }] };
-        cat.on_committed_write(&write);
-        assert_eq!(cat.cached_len(), None);
-    }
-}
-

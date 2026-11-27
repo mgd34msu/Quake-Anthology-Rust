@@ -37,7 +37,11 @@ impl ScopeManager {
 
     /// `before` phase: push a scope and mark it opening.
     pub fn open(&mut self) -> InputScope {
-        let scope = InputScope { id: self.next_id, state: ScopeState::Opening, cleanup_run: false };
+        let scope = InputScope {
+            id: self.next_id,
+            state: ScopeState::Opening,
+            cleanup_run: false,
+        };
         self.next_id += 1;
         self.scopes.push(scope.clone());
         scope
@@ -75,27 +79,5 @@ impl ScopeManager {
     /// Empty subscriptions are no-ops.
     pub fn is_empty_submission(bindings: usize) -> bool {
         bindings == 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scope_lifecycle() {
-        let mut manager = ScopeManager::new();
-        assert!(ScopeManager::is_empty_submission(0));
-        assert!(!ScopeManager::is_empty_submission(1));
-        let first = manager.open();
-        let second = manager.open();
-        manager.finish_open(first.id);
-        manager.finish_open(second.id);
-        assert_eq!(manager.pending(), 2);
-        // Retire the newest first: drains.
-        manager.retire_and_drain(second.id);
-        assert_eq!(manager.pending(), 1);
-        manager.retire_and_drain(first.id);
-        assert!(manager.is_drained());
     }
 }

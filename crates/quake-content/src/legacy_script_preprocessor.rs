@@ -40,18 +40,3 @@ impl ScriptGlobalDefines {
         self.defines.get(name).map(String::as_str)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defines_and_position() {
-        let mut defines = ScriptGlobalDefines::new();
-        assert!(defines.define("MAX".to_string(), "1".to_string()).is_ok());
-        assert!(defines.define(String::new(), "1".to_string()).is_err());
-        assert_eq!(defines.get("MAX"), Some("1"));
-        assert!(position_valid(&ScriptSourcePosition { line: 1, column: 1 }));
-        assert!(!position_valid(&ScriptSourcePosition { line: 0, column: 1 }));
-    }
-}

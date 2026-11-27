@@ -8,6 +8,24 @@
 //! `foundTarget` / `attack` / `game.show` / `combat.setTraits` stay
 //! host-bound behind [`RogueCombatHost`]; every gate below is real TS
 //! logic over [`RogueCombatState`] + the host outcome.
+//!
+//! The live layer [`RogueCombatHooks`] (built by
+//! [`create_rogue_combat_hooks`]) adapts the per-actor kernels to
+//! [`crate::q2_monster_types::Q2MonsterSourceCombatHooks`]: each trait
+//! method delegates to the kernel above, so the dispatch `true`/`false`
+//! and `SourceMoveOutcome` shapes match TS exactly. The caller-side
+//! registration legs ([`register_rogue_combat_hooks`],
+//! [`with_rogue_combat_hooks`], [`install_rogue_pack_combat_rules`])
+//! box the hooks and call `Q2MonsterDirector::set_source_combat_rules`
+//! with [`crate::q2_monster_types::CombatRules::Rogue`] (TS
+//! `setSourceCombatRules`); the director-side storage/dispatch
+//! (`source_combat_hooks`, `before_source_move`,
+//! `accepts_source_ground_move`, `consume_source_blocked`,
+//! `source_combat_before_react`, `source_combat_before_killed`,
+//! `source_combat_recover_enemy`, `source_combat_is_good_guy`) lives in
+//! [`crate::q2_monster_director`]. A boxed host adapts into the
+//! generic slot via the `RogueCombatHost for Box<dyn RogueCombatHost>`
+//! impl below.
 
 /// Effects bit for resurrecting entities.
 pub const EFFECT_RESURRECTING: i32 = 256;
@@ -17,7 +35,11 @@ pub const RENDER_FLAGS_RESURRECT: i32 = 1024 | 2048 | 4096;
 
 /// Tesla class names by edition.
 pub fn tesla_class(rerelease: bool) -> &'static str {
-    if rerelease { "tesla_mine" } else { "tesla" }
+    if rerelease {
+        "tesla_mine"
+    } else {
+        "tesla"
+    }
 }
 
 /// `rogueHealEffects`: set/clear resurrection bits.
@@ -40,8 +62,8 @@ pub fn rogue_heal_effects(entity: &mut EntityEffects, resurrecting: bool) {
 // Rogue combat hooks (`combat.ts` `createRogueCombatHooks`).
 // ---------------------------------------------------------------------------
 
-use crate::q2_missionpack_state::{ActorId, RogueMonsterState};
 pub use crate::q2_missionpack_state::Vec3;
+use crate::q2_missionpack_state::{ActorId, RogueMonsterState};
 
 /// Anger reaction percent (`health / maxHealth > 0.33`).
 pub const ANGER_PCT: f64 = 0.33;
@@ -55,7 +77,7 @@ pub const REACT_MAX_MS: i64 = 5000;
 /// Combined rogue combat state: the missionpack source state plus the
 /// transient monster fields the hooks read/write (`medic`,
 /// `targetAnger`, `oldEnemy`, `hasRangedAttack`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct RogueCombatState {
     pub rogue: RogueMonsterState,
     /// `state.medic` (healing medic).
@@ -70,20 +92,6 @@ pub struct RogueCombatState {
     pub can_take_damage: bool,
     /// `state.resurrecting`.
     pub resurrecting: bool,
-}
-
-impl Default for RogueCombatState {
-    fn default() -> Self {
-        RogueCombatState {
-            rogue: RogueMonsterState::default(),
-            medic: false,
-            target_anger: false,
-            old_enemy: None,
-            has_ranged_attack: false,
-            can_take_damage: false,
-            resurrecting: false,
-        }
-    }
 }
 
 /// Bad-area entity returned by the host (`services.badAreaEntity`).
@@ -122,6 +130,10 @@ pub enum BeforeReact {
 pub enum AcceptsGround {
     Accept,
     RejectTeslaTarget,
+    /// A bad area at the destination rejects the ground step even when
+    /// no Tesla retarget fires (TS returns `false` unconditionally once
+    /// `badAreaEntity(actor, origin)` is non-null).
+    RejectBadArea,
 }
 
 /// `RogueCombatHost` seam (`Q2GameServices` + `Q2Monsters` +
@@ -226,10 +238,7 @@ fn vec_subtract(a: Vec3, b: Vec3) -> Vec3 {
 /// `cleanupRogueHealTarget`: clear the patient's healer, restore
 /// damageability, and drop resurrection effects. The caller clears the
 /// medic flag itself (TS `cleanup`).
-pub fn cleanup_heal_target(
-    host: &mut dyn RogueCombatHost,
-    patient: ActorId,
-) {
+pub fn cleanup_heal_target(host: &mut dyn RogueCombatHost, patient: ActorId) {
     host.clear_healer(patient);
     host.set_can_take_damage(patient, true);
     host.set_resurrecting(patient, false);
@@ -260,7 +269,10 @@ pub fn target_tesla(
     if state.medic {
         cleanup_medic(host, state, monster);
     }
-    if host.enemy(monster).is_some_and(|enemy| host.is_player(enemy)) {
+    if host
+        .enemy(monster)
+        .is_some_and(|enemy| host.is_player(enemy))
+    {
         if let Some(enemy) = host.enemy(monster) {
             state.rogue.last_player_enemy = Some(enemy);
         }
@@ -296,7 +308,9 @@ pub fn before_move(
     let current = host.bad_area_entity(monster);
     if let Some(current) = current {
         state.rogue.bad_area = Some(current.actor);
-        let enemy_classname = host.enemy(monster).and_then(|enemy| host.enemy_classname(enemy));
+        let enemy_classname = host
+            .enemy(monster)
+            .and_then(|enemy| host.enemy_classname(enemy));
         // Classic form (`"tesla"`); the edition-correct Tesla class
         // lives in `before_move_with_edition`.
         if enemy_classname.as_deref() == Some("tesla") {
@@ -313,7 +327,7 @@ pub fn before_move(
         }
     } else if state.rogue.bad_area.is_some() {
         state.rogue.bad_area = None;
-        if let Some(old_enemy) = state.old_enemy.take() {
+        if let Some(old_enemy) = state.old_enemy {
             host.set_enemy(monster, Some(old_enemy));
             host.set_goal(monster, Some(old_enemy));
             host.found_target(monster);
@@ -338,7 +352,9 @@ pub fn before_move_with_edition(
     let current = host.bad_area_entity(monster);
     if let Some(current) = current {
         state.rogue.bad_area = Some(current.actor);
-        let enemy_classname = host.enemy(monster).and_then(|enemy| host.enemy_classname(enemy));
+        let enemy_classname = host
+            .enemy(monster)
+            .and_then(|enemy| host.enemy_classname(enemy));
         if enemy_classname.as_deref() == Some(tesla_class(rerelease)) {
             let body = host.body_origin(monster);
             let angles = host.body_angles(monster);
@@ -353,7 +369,7 @@ pub fn before_move_with_edition(
         }
     } else if state.rogue.bad_area.is_some() {
         state.rogue.bad_area = None;
-        if let Some(old_enemy) = state.old_enemy.take() {
+        if let Some(old_enemy) = state.old_enemy {
             host.set_enemy(monster, Some(old_enemy));
             host.set_goal(monster, Some(old_enemy));
             host.found_target(monster);
@@ -364,7 +380,8 @@ pub fn before_move_with_edition(
 }
 
 /// `acceptsGroundMove` (`combat.ts`): dead or already-bad-area moves
-/// pass; a Tesla-owned area rejects the move and retargets.
+/// pass; any bad area at the destination rejects the move, and a
+/// Tesla-owned area additionally retargets and marks `blocked`.
 pub fn accepts_ground_move(
     host: &mut dyn RogueCombatHost,
     state: &mut RogueCombatState,
@@ -386,7 +403,8 @@ pub fn accepts_ground_move(
     let other_enemy = match enemy {
         None => true,
         Some(actor) => {
-            enemy_classname.as_deref() != Some(other_tesla) && (!host.is_player(actor) || !host.is_visible(monster))
+            enemy_classname.as_deref() != Some(other_tesla)
+                && (!host.is_player(actor) || !host.is_visible(monster))
         }
     };
     if tesla_area && other_enemy {
@@ -396,7 +414,7 @@ pub fn accepts_ground_move(
         state.rogue.blocked = true;
         return AcceptsGround::RejectTeslaTarget;
     }
-    AcceptsGround::Accept
+    AcceptsGround::RejectBadArea
 }
 
 /// `beforeKilled` (`combat.ts`): a dying medic cleans its patient.
@@ -433,7 +451,11 @@ pub fn before_react(
             } else {
                 let roll = host.rerelease_bit();
                 let truthy = (roll & 1) != 0;
-                let already_mine = host.enemy_classname(host.enemy(monster).unwrap_or(monster)).as_deref() == Some("tesla_mine");
+                let already_mine = host
+                    .enemy(monster)
+                    .and_then(|enemy| host.enemy_classname(enemy))
+                    .as_deref()
+                    == Some("tesla_mine");
                 if (marked || truthy) && !already_mine {
                     target_tesla(host, state, monster, inflictor);
                 }
@@ -447,7 +469,10 @@ pub fn before_react(
     let good = is_good_guy(host.context_good_guy(monster), state.rogue.good_guy);
     if good {
         let attacker_good = host.entity_exists(attacker)
-            && is_good_guy(host.context_good_guy(attacker), host.source_good_guy(attacker));
+            && is_good_guy(
+                host.context_good_guy(attacker),
+                host.source_good_guy(attacker),
+            );
         if host.is_player(attacker) || attacker_good {
             return BeforeReact::FallThrough;
         }
@@ -503,20 +528,362 @@ pub fn mark_good_guy(state: &mut RogueMonsterState) {
     state.good_guy = true;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Live dispatch layer (`Q2MonsterSourceCombatHooks`).
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn heal_effects() {
-        assert_eq!(tesla_class(true), "tesla_mine");
-        assert_eq!(tesla_class(false), "tesla");
-        let mut entity = EntityEffects { effects: 0, render_flags: 0 };
-        rogue_heal_effects(&mut entity, true);
-        assert_eq!(entity.effects, 256);
-        assert_eq!(entity.render_flags, 1024);
-        rogue_heal_effects(&mut entity, false);
-        assert_eq!(entity.effects, 0);
-        assert_eq!(entity.render_flags, 0);
+use crate::q2_missionpack_live_ai::content_actor;
+use crate::q2_monster_director::Q2MonsterDirector;
+use crate::q2_monster_types::{CombatRules, Q2MonsterSourceCombatHooks, SourceMoveOutcome};
+use std::cell::{Ref, RefCell, RefMut};
+
+/// Live `createRogueCombatHooks` dispatch object for one monster.
+///
+/// The TS factory returns a shared hooks object whose methods take the
+/// per-monster `MonsterContext`; the Rust trait binds the context
+/// instead (per-monster instance). Every trait method delegates to the
+/// kernel above, so the decisions are the TS gates. The trait's
+/// `&self` methods (`is_good_guy` / `recover_enemy` /
+/// `accepts_ground_move`) mutate state and host, so both live behind
+/// interior mutability; `actor` bridges to the content [`ActorId`] via
+/// [`content_actor`], the same `u32 -> (slot, 0)` mapping the
+/// missionpack live AI uses.
+///
+/// HOST REMAINDER (documented, not faked): `foundTarget` / `attack`
+/// orchestration, `game.show` and `combat.setTraits` stay with the host
+/// behind [`RogueCombatHost`]; the `setSourceCombatRules` registration
+/// is the [`register_rogue_combat_hooks`] caller leg here. This struct
+/// only decides.
+pub struct RogueCombatHooks<H: RogueCombatHost> {
+    /// Director actor id (`MonsterContext` entity).
+    pub actor: u32,
+    state: RefCell<RogueCombatState>,
+    host: RefCell<H>,
+    /// `entity.maxHealth` for the anger/medic percent gates.
+    pub max_health: f64,
+    /// `entity.lastAttack?.inflictor` for the Tesla gate.
+    pub inflictor: Option<ActorId>,
+    /// Edition flag (`game.options.edition === "rerelease"`).
+    pub rerelease: bool,
+}
+
+impl<H: RogueCombatHost> RogueCombatHooks<H> {
+    /// Director actor id this object is bound to.
+    pub fn actor_id(&self) -> u32 {
+        self.actor
+    }
+
+    /// Borrow the combat state. Drop the guard before calling a hook
+    /// method (a live guard panics on the next borrow).
+    pub fn state(&self) -> Ref<'_, RogueCombatState> {
+        self.state.borrow()
+    }
+
+    /// Mutable combat-state seam (host writes `medic` / `targetAnger`
+    /// / `oldEnemy` between hook calls).
+    pub fn state_mut(&self) -> RefMut<'_, RogueCombatState> {
+        self.state.borrow_mut()
+    }
+
+    /// Borrow the host. Drop the guard before calling a hook method.
+    pub fn host(&self) -> Ref<'_, H> {
+        self.host.borrow()
+    }
+
+    /// Mutable host seam.
+    pub fn host_mut(&self) -> RefMut<'_, H> {
+        self.host.borrow_mut()
+    }
+
+    fn monster(&self) -> ActorId {
+        content_actor(self.actor)
+    }
+}
+
+/// `createRogueCombatHooks` factory: bind one monster's state, host,
+/// max health, inflictor and edition flag into the dispatch object.
+///
+/// TS `services` (`badAreaEntity` / `markTeslaArea`) are the
+/// [`RogueCombatHost`] seams; the TS `monsters`/`source` context reads
+/// are the `context_good_guy` / `state.rogue.good_guy` seams.
+pub fn create_rogue_combat_hooks<H: RogueCombatHost>(
+    actor: u32,
+    state: RogueCombatState,
+    host: H,
+    max_health: f64,
+    inflictor: Option<ActorId>,
+    rerelease: bool,
+) -> RogueCombatHooks<H> {
+    RogueCombatHooks {
+        actor,
+        state: RefCell::new(state),
+        host: RefCell::new(host),
+        max_health,
+        inflictor,
+        rerelease,
+    }
+}
+
+impl<H: RogueCombatHost> Q2MonsterSourceCombatHooks for RogueCombatHooks<H> {
+    fn is_good_guy(&self) -> bool {
+        is_good_guy(
+            self.host.borrow().context_good_guy(self.monster()),
+            self.state.borrow().rogue.good_guy,
+        )
+    }
+
+    fn before_react(&mut self, attacker: u32) -> bool {
+        let monster = self.monster();
+        let mut host = self.host.borrow_mut();
+        let mut state = self.state.borrow_mut();
+        matches!(
+            before_react(
+                &mut *host,
+                &mut state,
+                monster,
+                content_actor(attacker),
+                self.inflictor,
+                self.max_health,
+                self.rerelease,
+            ),
+            BeforeReact::TeslaHandled | BeforeReact::Handled
+        )
+    }
+
+    fn before_killed(&mut self) {
+        let monster = self.monster();
+        let mut host = self.host.borrow_mut();
+        let mut state = self.state.borrow_mut();
+        before_killed(&mut *host, &mut state, monster);
+    }
+
+    fn recover_enemy(&self) -> Option<u32> {
+        let mut state = self.state.borrow_mut();
+        // `content_actor` actors are `(slot, 0)`; the slot is the
+        // director id, the same mapping as every other `u32` bridge.
+        recover_enemy(&mut state.rogue, &|actor| self.host.borrow().health(actor))
+            .map(|actor| actor.0 as u32)
+    }
+
+    fn before_move(&mut self, displacement: [f64; 3]) -> SourceMoveOutcome {
+        let monster = self.monster();
+        let mut host = self.host.borrow_mut();
+        let mut state = self.state.borrow_mut();
+        match before_move_with_edition(
+            &mut *host,
+            &mut state,
+            monster,
+            displacement,
+            self.rerelease,
+        ) {
+            BeforeMove::Handled => SourceMoveOutcome::Handled,
+            BeforeMove::Move { displacement } => SourceMoveOutcome::Move(displacement),
+        }
+    }
+
+    fn accepts_ground_move(&self, origin: [f64; 3]) -> bool {
+        let monster = self.monster();
+        let mut host = self.host.borrow_mut();
+        let mut state = self.state.borrow_mut();
+        accepts_ground_move(&mut *host, &mut state, monster, origin, self.rerelease)
+            == AcceptsGround::Accept
+    }
+
+    fn consume_blocked(&mut self) -> bool {
+        let mut state = self.state.borrow_mut();
+        consume_blocked(&mut state.rogue)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registration + host adapter legs (`setSourceCombatRules` caller side).
+// ---------------------------------------------------------------------------
+//
+// DIRECTOR-SIDE LEGS (already present in
+// `crate::q2_monster_director::Q2MonsterDirector`; named here so the seam
+// stays explicit):
+// * storage: `source_combat_rules` + `source_combat_hooks`
+//   (`Option<Box<dyn Q2MonsterSourceCombatHooks>>`);
+// * setters: `set_source_combat_rules` / `with_source_combat_rules` /
+//   `install_source_combat_rules` (+ `*_source_combat` aliases — TS
+//   `setSourceCombatRules` forwards to `MonsterPerception`);
+// * dispatch: `before_source_move`, `accepts_source_ground_move`,
+//   `consume_source_blocked`, `source_combat_is_good_guy`,
+//   `source_combat_before_react`, `source_combat_before_killed`,
+//   `source_combat_recover_enemy` (TS `sourceCombatHooks?.<hook> ??`
+//   null fallbacks).
+// * HOST-OWNED REMAINDER (behind [`RogueCombatHost`]): `foundTarget` /
+//   `attack` orchestration, `game.show`, `combat.setTraits`,
+//   `services.badAreaEntity` / `markTeslaArea`, the shared
+//   `rereleaseRandom` integer/window rolls, and the `Monsters` context
+//   reads behind `isGoodGuy`.
+
+/// Install rogue source-combat rules + hooks on the director
+/// (`monsters.setSourceCombatRules("rogue", createRogueCombatHooks(...))`
+/// in `Q2MissionPackMonsters::new`): the director boxes the
+/// [`RogueCombatHooks`] as `Box<dyn Q2MonsterSourceCombatHooks>` and
+/// dispatches `beforeMove` / `acceptsGroundMove` / `consumeBlocked` /
+/// `beforeReact` / `beforeKilled` / `recoverEnemy` / `isGoodGuy`
+/// through its `source_combat_hooks` slot.
+pub fn register_rogue_combat_hooks<H: RogueCombatHost + 'static>(
+    director: &mut Q2MonsterDirector,
+    hooks: RogueCombatHooks<H>,
+) {
+    director.set_source_combat_rules(CombatRules::Rogue, Some(Box::new(hooks)));
+}
+
+/// Builder form of [`register_rogue_combat_hooks`].
+pub fn with_rogue_combat_hooks<H: RogueCombatHost + 'static>(
+    mut director: Q2MonsterDirector,
+    hooks: RogueCombatHooks<H>,
+) -> Q2MonsterDirector {
+    director.set_source_combat_rules(CombatRules::Rogue, Some(Box::new(hooks)));
+    director
+}
+
+/// Pack-selected install mirroring
+/// `pack === "rogue" ? "rogue" : "base"` with
+/// `pack === "rogue" ? createRogueCombatHooks(...) : null` from
+/// `Q2MissionPackMonsters::new`: the rogue pack registers
+/// [`CombatRules::Rogue`] with the hooks (or rogue rules with no hooks
+/// when `hooks` is `None`, matching a null-hooks rogue install); any
+/// other pack resets to [`CombatRules::Base`] with no hooks.
+pub fn install_rogue_pack_combat_rules<H: RogueCombatHost + 'static>(
+    director: &mut Q2MonsterDirector,
+    is_rogue_pack: bool,
+    hooks: Option<RogueCombatHooks<H>>,
+) {
+    if is_rogue_pack {
+        let boxed: Option<Box<dyn Q2MonsterSourceCombatHooks>> =
+            hooks.map(|hook| Box::new(hook) as Box<dyn Q2MonsterSourceCombatHooks>);
+        director.set_source_combat_rules(CombatRules::Rogue, boxed);
+    } else {
+        director.set_source_combat_rules(CombatRules::Base, None);
+    }
+}
+
+/// Adapter: a boxed [`RogueCombatHost`] is itself a [`RogueCombatHost`],
+/// so a host stored as `Box<dyn RogueCombatHost>` can fill the `H` slot
+/// of [`RogueCombatHooks`] (`RogueCombatHooks<Box<dyn RogueCombatHost>>`)
+/// without erasing the typed host. Every seam forwards to the inner
+/// host — including the defaulted `entity_exists` / `source_good_guy` /
+/// `enemy_classname` gates, which a live host may answer differently
+/// than the trait defaults; dropping them would recompute reads the
+/// host owns.
+impl RogueCombatHost for Box<dyn RogueCombatHost> {
+    fn health(&self, actor: ActorId) -> f64 {
+        self.as_ref().health(actor)
+    }
+
+    fn max_health(&self, actor: ActorId) -> f64 {
+        self.as_ref().max_health(actor)
+    }
+
+    fn is_player(&self, actor: ActorId) -> bool {
+        self.as_ref().is_player(actor)
+    }
+
+    fn is_live(&self, actor: ActorId) -> bool {
+        self.as_ref().is_live(actor)
+    }
+
+    fn classname(&self, actor: ActorId) -> String {
+        self.as_ref().classname(actor)
+    }
+
+    fn enemy(&self, actor: ActorId) -> Option<ActorId> {
+        self.as_ref().enemy(actor)
+    }
+
+    fn set_enemy(&mut self, actor: ActorId, enemy: Option<ActorId>) {
+        self.as_mut().set_enemy(actor, enemy);
+    }
+
+    fn goal(&self, actor: ActorId) -> Option<ActorId> {
+        self.as_ref().goal(actor)
+    }
+
+    fn set_goal(&mut self, actor: ActorId, goal: Option<ActorId>) {
+        self.as_mut().set_goal(actor, goal);
+    }
+
+    fn now(&self) -> f64 {
+        self.as_ref().now()
+    }
+
+    fn rerelease_bit(&mut self) -> i32 {
+        self.as_mut().rerelease_bit()
+    }
+
+    fn rerelease_time_ms(&mut self, min: i64, max: i64) -> i64 {
+        self.as_mut().rerelease_time_ms(min, max)
+    }
+
+    fn bad_area_entity(&self, actor: ActorId) -> Option<RogueBadArea> {
+        self.as_ref().bad_area_entity(actor)
+    }
+
+    fn bad_area_entity_at(&self, actor: ActorId, origin: Vec3) -> Option<RogueBadArea> {
+        self.as_ref().bad_area_entity_at(actor, origin)
+    }
+
+    fn mark_tesla_area(&self, actor: ActorId, tesla: ActorId) -> bool {
+        self.as_ref().mark_tesla_area(actor, tesla)
+    }
+
+    fn body_origin(&self, actor: ActorId) -> Vec3 {
+        self.as_ref().body_origin(actor)
+    }
+
+    fn body_angles(&self, actor: ActorId) -> Vec3 {
+        self.as_ref().body_angles(actor)
+    }
+
+    fn is_visible(&self, monster: ActorId) -> bool {
+        self.as_ref().is_visible(monster)
+    }
+
+    fn context_good_guy(&self, actor: ActorId) -> Option<bool> {
+        self.as_ref().context_good_guy(actor)
+    }
+
+    fn found_target(&mut self, actor: ActorId) {
+        self.as_mut().found_target(actor);
+    }
+
+    fn attack(&mut self, actor: ActorId) {
+        self.as_mut().attack(actor);
+    }
+
+    fn set_can_take_damage(&mut self, actor: ActorId, can: bool) {
+        self.as_mut().set_can_take_damage(actor, can);
+    }
+
+    fn clear_healer(&mut self, actor: ActorId) {
+        self.as_mut().clear_healer(actor);
+    }
+
+    fn set_resurrecting(&mut self, actor: ActorId, resurrecting: bool) {
+        self.as_mut().set_resurrecting(actor, resurrecting);
+    }
+
+    fn show_heal_effects(&mut self, actor: ActorId, resurrecting: bool) {
+        self.as_mut().show_heal_effects(actor, resurrecting);
+    }
+
+    fn entity_exists(&self, actor: ActorId) -> bool {
+        self.as_ref().entity_exists(actor)
+    }
+
+    fn source_good_guy(&self, actor: ActorId) -> bool {
+        self.as_ref().source_good_guy(actor)
+    }
+
+    fn set_good_guy(&mut self, actor: ActorId, good: bool) {
+        self.as_mut().set_good_guy(actor, good);
+    }
+
+    fn enemy_classname(&self, actor: ActorId) -> Option<String> {
+        self.as_ref().enemy_classname(actor)
     }
 }

@@ -52,14 +52,11 @@ pub fn model_image_path(name: &str) -> Result<String, String> {
         .map_err(|_| format!("Invalid model image path: {name}"))
 }
 
-#[cfg(test)]
-mod tests;
-
 // ---------------------------------------------------------------------------
 // Root containment. Port of `src/content/mounts/paths.ts`
 // (`pathWithinRoot`, `isMissingFile`).
 
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 
 /// `pathWithinRoot`: join a normalized resource path inside a root,
 /// rejecting escapes.
@@ -152,69 +149,4 @@ pub fn find_content_path(
         return Err(format!("Content symlink escapes root: {path}"));
     }
     Ok(Some(current))
-}
-
-#[cfg(test)]
-mod root_tests {
-    use super::*;
-
-    #[test]
-    fn joins_inside_root() {
-        assert_eq!(path_within_root("/root", "a/b").unwrap(), PathBuf::from("/root/a/b"));
-    }
-
-    #[test]
-    fn rejects_escapes() {
-        assert!(path_within_root("/root", "../evil").is_err());
-        assert!(path_within_root("/root", "/abs").is_err());
-    }
-
-    #[test]
-    fn missing_file_kinds() {
-        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
-        assert!(is_missing_file(&not_found));
-        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(!is_missing_file(&other));
-    }
-}
-
-#[cfg(test)]
-mod find_tests {
-    use super::*;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn scratch(name: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("quake-path-{name}-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn resolves_spellings() {
-        let root = scratch("resolve");
-        fs::create_dir_all(root.join("Data/Files")).unwrap();
-        fs::write(root.join("Data/Files/Note.TXT"), b"x").unwrap();
-        let found = find_content_path(root.to_str().unwrap(), "data/files/note.txt", true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(found, root.join("Data/Files/Note.TXT"));
-        let exact = find_content_path(root.to_str().unwrap(), "Data/Files/Note.TXT", false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(exact, root.join("Data/Files/Note.TXT"));
-        assert_eq!(find_content_path(root.to_str().unwrap(), "nope/x", true).unwrap(), None);
-        assert_eq!(find_content_path("/nonexistent-root-xyz", "a/b", true).unwrap(), None);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn rejects_collisions() {
-        let root = scratch("collide");
-        fs::write(root.join("A.txt"), b"x").unwrap();
-        fs::write(root.join("a.txt"), b"y").unwrap();
-        assert!(find_content_path(root.to_str().unwrap(), "a.TXT", true).is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
 }

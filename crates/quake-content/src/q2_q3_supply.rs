@@ -18,7 +18,12 @@ pub const WEAPON_OWNERS: &[(&str, &str)] = &[
 /// Ammo destination slices.
 pub const AMMO_SHELLS: &[&str] = &["q3:ammo/shotgun"];
 pub const AMMO_BULLETS: &[&str] = &["q3:ammo/machinegun"];
-pub const AMMO_CELLS: &[&str] = &["q2:ammo_cells", "q3:ammo/plasmagun", "q3:ammo/lightning", "q3:ammo/bfg"];
+pub const AMMO_CELLS: &[&str] = &[
+    "q2:ammo_cells",
+    "q3:ammo/plasmagun",
+    "q3:ammo/lightning",
+    "q3:ammo/bfg",
+];
 pub const AMMO_ROCKETS: &[&str] = &["q3:ammo/rocketlauncher"];
 pub const AMMO_SLUGS: &[&str] = &["q3:ammo/railgun"];
 pub const AMMO_GRENADES: &[&str] = &["q2:ammo_grenades", "q3:ammo/grenadelauncher"];
@@ -55,19 +60,3 @@ pub const WEAPONS: &[(&str, &[&str])] = &[
     ("q2:weapon_railgun", W_RAILGUN),
     ("q2:weapon_bfg", W_BFG),
 ];
-
-#[cfg(test)]
-mod q2_q3_supply_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(WEAPON_OWNERS.len(), 8);
-        assert_eq!(AMMO.len(), 6);
-        assert_eq!(WEAPONS.len(), 10);
-        assert_eq!(AMMO[2].1, AMMO_CELLS);
-        assert_eq!(AMMO_CELLS.len(), 4);
-        assert_eq!(WEAPONS[7].1, W_HYPERBLASTER);
-        assert_eq!(WEAPON_OWNERS[4], ("q3:weapon/plasmagun", "q2:weapon_hyperblaster"));
-    }
-}

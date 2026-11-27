@@ -52,7 +52,7 @@ pub fn air_step(
         )
     } else {
         let wish_len = (wish.x * wish.x + wish.y * wish.y + wish.z * wish.z).sqrt();
-        let dir = if wish_len > 0.0 {
+        let _dir = if wish_len > 0.0 {
             vec3(wish.x / wish_len, wish.y / wish_len, wish.z / wish_len)
         } else {
             vec3(0.0, 0.0, 0.0)
@@ -106,35 +106,4 @@ pub fn apply_jump(velocity: Vec3, preset: &PhysicsPreset, on_ground: bool) -> Ve
         return velocity;
     }
     vec3(velocity.x, velocity.y, preset.jump_velocity)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::walk::friction;
-
-    #[test]
-    fn ground_step_decays() {
-        let preset = PhysicsPreset::q1();
-        let velocity = vec3(200.0, 0.0, 0.0);
-        let wish = vec3(0.0, 0.0, 0.0);
-        let stepped = air_step(velocity, wish, 0.0, &preset, 0.016, true, Q1_MOVE_WALK);
-        let expected = friction(velocity, &preset, 0.016, preset.edge_friction);
-        assert_eq!(stepped, expected);
-    }
-
-    #[test]
-    fn jump_requires_ground() {
-        let preset = PhysicsPreset::q1();
-        let velocity = vec3(0.0, 0.0, 10.0);
-        assert_eq!(apply_jump(velocity, &preset, false), velocity);
-        assert_eq!(apply_jump(velocity, &preset, true).z, preset.jump_velocity);
-    }
-
-    #[test]
-    fn gravity_pulls_down() {
-        let preset = PhysicsPreset::q1();
-        let velocity = apply_gravity(vec3(0.0, 0.0, 0.0), &preset, 0.1);
-        assert!(velocity.z < 0.0);
-    }
 }

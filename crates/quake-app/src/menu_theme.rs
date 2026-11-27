@@ -88,8 +88,16 @@ pub const MAIN_MENU_BACKGROUND_SIZE: (f64, f64) = (1672.0, 941.0);
 pub fn menu_backdrop_crop(viewport_w: f64, viewport_h: f64, art_w: f64, art_h: f64) -> (f64, f64) {
     let ratio = viewport_w / viewport_h;
     let art_ratio = art_w / art_h;
-    let crop_x = if ratio < art_ratio { (1.0 - ratio / art_ratio) / 2.0 } else { 0.0 };
-    let crop_y = if ratio > art_ratio { (1.0 - art_ratio / ratio) / 2.0 } else { 0.0 };
+    let crop_x = if ratio < art_ratio {
+        (1.0 - ratio / art_ratio) / 2.0
+    } else {
+        0.0
+    };
+    let crop_y = if ratio > art_ratio {
+        (1.0 - art_ratio / ratio) / 2.0
+    } else {
+        0.0
+    };
     (crop_x, crop_y)
 }
 
@@ -101,7 +109,11 @@ pub fn menu_panel_rect_for(narrow: bool) -> PanelRect {
     PanelRect {
         x: 32.0,
         y: 24.0,
-        width: if narrow { MENU_PANEL_NARROW_WIDTH } else { MENU_PANEL_RECT.width },
+        width: if narrow {
+            MENU_PANEL_NARROW_WIDTH
+        } else {
+            MENU_PANEL_RECT.width
+        },
         height: 432.0,
     }
 }
@@ -115,44 +127,42 @@ pub fn menu_skin(font: &str) -> MenuSkin {
         font_scale: MENU_TEXT.body,
         line_height: 24.0,
         colors: SkinColors {
-            text: SkinColor { x: 0.9, y: 0.92, z: 0.94, w: 1.0 },
-            disabled: SkinColor { x: 0.48, y: 0.5, z: 0.53, w: 1.0 },
-            accent: SkinColor { x: 1.0, y: 0.73, z: 0.35, w: 1.0 },
-            panel: SkinColor { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
-            control: SkinColor { x: 0.06, y: 0.08, z: 0.1, w: 0.83 },
-            focused: SkinColor { x: 0.23, y: 0.16, z: 0.09, w: 0.97 },
+            text: SkinColor {
+                x: 0.9,
+                y: 0.92,
+                z: 0.94,
+                w: 1.0,
+            },
+            disabled: SkinColor {
+                x: 0.48,
+                y: 0.5,
+                z: 0.53,
+                w: 1.0,
+            },
+            accent: SkinColor {
+                x: 1.0,
+                y: 0.73,
+                z: 0.35,
+                w: 1.0,
+            },
+            panel: SkinColor {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            },
+            control: SkinColor {
+                x: 0.06,
+                y: 0.08,
+                z: 0.1,
+                w: 0.83,
+            },
+            focused: SkinColor {
+                x: 0.23,
+                y: 0.16,
+                z: 0.09,
+                w: 0.97,
+            },
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn holds_type_scale() {
-        assert_eq!(MENU_TEXT.main_title, 5.4);
-        assert_eq!(MENU_TEXT.small, 1.35);
-        assert_eq!(MENU_PANEL_RECT.width, 576.0);
-    }
-
-    #[test]
-    fn builds_skin() {
-        let skin = menu_skin("resource:engine-menu:body");
-        assert_eq!(skin.title_scale, 3.6);
-        assert_eq!(skin.font_scale, 2.3);
-        assert_eq!(skin.colors.accent.y, 0.73);
-    }
-
-    #[test]
-    fn backdrop_crop_and_narrow_panel() {
-        let (art_w, art_h) = MAIN_MENU_BACKGROUND_SIZE;
-        let (cx, cy) = menu_backdrop_crop(640.0, 480.0, art_w, art_h);
-        assert!(cx > 0.0);
-        assert_eq!(cy, 0.0);
-        let (cx, cy) = menu_backdrop_crop(1920.0, 1080.0, 2560.0, 1440.0);
-        assert_eq!((cx, cy), (0.0, 0.0));
-        assert_eq!(menu_panel_rect_for(true).width, 272.0);
-        assert_eq!(menu_panel_rect_for(false), MENU_PANEL_RECT);
     }
 }

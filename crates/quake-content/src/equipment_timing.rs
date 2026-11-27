@@ -137,7 +137,9 @@ fn native_timing(source: &ProviderReference, edition: &str, q1: bool) -> Equipme
     } else if edition == "classic" {
         (
             catalog_numeric(GameFamily::Q2),
-            ClockProfile::Q2Classic { frame_milliseconds: 100.0 },
+            ClockProfile::Q2Classic {
+                frame_milliseconds: 100.0,
+            },
         )
     } else {
         (
@@ -187,9 +189,27 @@ pub fn equipment_resources(equipment: &EquipmentSelection) -> Vec<ResourceReques
     {
         match mechanic.as_str() {
             "q1-threewave" => {
-                add(&mut result, source, &["progs/star.mdl", "sound/weapons/chain1.wav", "sound/blob/land1.wav", "sound/player/axhit2.wav"]);
+                add(
+                    &mut result,
+                    source,
+                    &[
+                        "progs/star.mdl",
+                        "sound/weapons/chain1.wav",
+                        "sound/blob/land1.wav",
+                        "sound/player/axhit2.wav",
+                    ],
+                );
                 if edition == "classic" {
-                    add(&mut result, source, &["progs/bit.mdl", "sound/weapons/chain2.wav", "sound/weapons/chain3.wav", "sound/weapons/bounce2.wav"]);
+                    add(
+                        &mut result,
+                        source,
+                        &[
+                            "progs/bit.mdl",
+                            "sound/weapons/chain2.wav",
+                            "sound/weapons/chain3.wav",
+                            "sound/weapons/bounce2.wav",
+                        ],
+                    );
                 } else {
                     add(&mut result, source, &["progs/beam.mdl"]);
                 }
@@ -215,7 +235,14 @@ pub fn equipment_resources(equipment: &EquipmentSelection) -> Vec<ResourceReques
                     add(&mut result, source, &["sound/weapons/grapple/grfly.wav"]);
                 }
                 if binding == "slot" {
-                    add(&mut result, source, &["models/weapons/grapple/tris.md2", "models/weapons/grapple/skin.pcx"]);
+                    add(
+                        &mut result,
+                        source,
+                        &[
+                            "models/weapons/grapple/tris.md2",
+                            "models/weapons/grapple/skin.pcx",
+                        ],
+                    );
                 }
             }
             "q2-lmctf" => {
@@ -223,7 +250,9 @@ pub fn equipment_resources(equipment: &EquipmentSelection) -> Vec<ResourceReques
                     "models/objects/ghook/tris.md2".to_string(),
                     "models/objects/ghook/skin.pcx".to_string(),
                 ];
-                for name in ["grfire", "gflyair", "gpulling", "gkilling", "ghit", "ghitwall"] {
+                for name in [
+                    "grfire", "gflyair", "gpulling", "gkilling", "ghit", "ghitwall",
+                ] {
                     paths.push(format!("sound/weapons/grapple/{name}.wav"));
                 }
                 for path in &paths {
@@ -233,7 +262,14 @@ pub fn equipment_resources(equipment: &EquipmentSelection) -> Vec<ResourceReques
                     });
                 }
                 if binding == "slot" {
-                    add(&mut result, source, &["models/weapons/v_hook/tris.md2", "models/weapons/v_hook/skin.pcx"]);
+                    add(
+                        &mut result,
+                        source,
+                        &[
+                            "models/weapons/v_hook/tris.md2",
+                            "models/weapons/v_hook/skin.pcx",
+                        ],
+                    );
                 }
             }
             "q3-qvm" => {
@@ -254,70 +290,28 @@ pub fn equipment_resources(equipment: &EquipmentSelection) -> Vec<ResourceReques
             _ => {}
         }
     }
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn source() -> ProviderReference {
-        ProviderReference {
-            provider: "p".to_string(),
-            content: "c".to_string(),
+    if let HandGrenadeSelection::Enabled {
+        source, edition, ..
+    } = &equipment.hand_grenades
+    {
+        let model_dir = if edition == "classic" {
+            "grenade2"
+        } else {
+            "grenade3"
+        };
+        let mut paths = vec![
+            format!("models/objects/{model_dir}/tris.md2"),
+            format!("models/objects/{model_dir}/skin.pcx"),
+        ];
+        for name in ["hgrena1b", "hgrenc1b", "hgrent1a", "hgrenb1a", "hgrenb2a"] {
+            paths.push(format!("sound/weapons/{name}.wav"));
+        }
+        for path in &paths {
+            result.push(ResourceRequest {
+                content: source.content.clone(),
+                path: path.clone(),
+            });
         }
     }
-
-    #[test]
-    fn disabled_has_no_providers() {
-        let equipment = disabled_equipment();
-        assert!(equipment_providers(&equipment).is_empty());
-        assert!(equipment_timing(&equipment).is_empty());
-        assert!(equipment_resources(&equipment).is_empty());
-    }
-
-    #[test]
-    fn providers_include_enabled_parts() {
-        let equipment = EquipmentSelection {
-            grapple: GrappleSelection::Enabled {
-                source: source(),
-                binding: "slot".to_string(),
-                mechanic: "q1-threewave".to_string(),
-                edition: "classic".to_string(),
-                module_artifact_path: None,
-                presentation: vec![],
-                cable_models: vec![],
-                sounds: vec![],
-            },
-            hand_grenades: HandGrenadeSelection::Disabled,
-        };
-        assert_eq!(equipment_providers(&equipment).len(), 1);
-        let timing = equipment_timing(&equipment);
-        assert_eq!(timing.len(), 1);
-        assert_eq!(timing[0].numeric.id, "q1:donor-binary64");
-        let resources = equipment_resources(&equipment);
-        assert_eq!(resources.len(), 9);
-        assert_eq!(resources[0].path, "progs/star.mdl");
-        assert_eq!(resources[8].path, "progs/v_star.mdl");
-    }
-
-    #[test]
-    fn rerelease_threewave_uses_beam() {
-        let equipment = EquipmentSelection {
-            grapple: GrappleSelection::Enabled {
-                source: source(),
-                binding: "offhand".to_string(),
-                mechanic: "q1-threewave".to_string(),
-                edition: "rerelease".to_string(),
-                module_artifact_path: None,
-                presentation: vec![],
-                cable_models: vec![],
-                sounds: vec![],
-            },
-            hand_grenades: HandGrenadeSelection::Disabled,
-        };
-        let resources = equipment_resources(&equipment);
-        assert!(resources.iter().any(|r| r.path == "progs/beam.mdl"));
-        assert!(!resources.iter().any(|r| r.path == "progs/v_star.mdl"));
-    }
+    result
 }

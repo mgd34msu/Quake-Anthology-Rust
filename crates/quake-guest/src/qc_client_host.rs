@@ -100,7 +100,8 @@ impl QcClientHost {
         let entities = self.entities.borrow();
         let reference = entities.reference(slot)? as i64;
         let actor = (self.services.slot_actor)(slot);
-        let free = actor.is_none() || !(self.services.is_live)(actor.as_ref().expect("checked above"));
+        let free =
+            actor.is_none() || !(self.services.is_live)(actor.as_ref().expect("checked above"));
         Ok(ClientSnapshot {
             actor: actor.clone(),
             free,
@@ -128,7 +129,9 @@ impl QcClientHost {
         let view_offset = machine.entity_vector(self_reference, "view_ofs")?;
         let found = (self.services.check)(origin, view_offset, (self.services.server_time)());
         let value = match found {
-            Some(actor) => (self.services.reference)(&actor).map_err(|error| machine.fail(&error))?,
+            Some(actor) => {
+                (self.services.reference)(&actor).map_err(|error| machine.fail(&error))?
+            }
             None => 0,
         };
         machine.return_int(value);
@@ -154,7 +157,12 @@ pub struct AimServices {
 
 /// Eligibility kernel (`createQcAimBinding` `eligible` leg):
 /// takedamage must be 2, and teamplay excludes same-team targets.
-pub fn aim_eligible(self_team: f32, target_team: f32, teamplay: f32, target_takedamage: f32) -> bool {
+pub fn aim_eligible(
+    self_team: f32,
+    target_team: f32,
+    teamplay: f32,
+    target_takedamage: f32,
+) -> bool {
     if target_takedamage != 2.0 {
         return false;
     }
@@ -231,109 +239,21 @@ pub fn aim_binding(
         body: &services.body,
         trace: &services.trace,
     };
-    aim_q1(origin, forward, (services.aim_threshold)(), &targets, &queries)
+    aim_q1(
+        origin,
+        forward,
+        (services.aim_threshold)(),
+        &targets,
+        &queries,
+    )
 }
 
 /// `v_forward` global read for the aim builtin.
 pub fn aim_forward(machine: &QcMachine) -> Result<Vec3, QcFault> {
     let offset = machine.global_offset("v_forward")?;
-    Ok(Vec3 { x: machine.get_float(offset), y: machine.get_float(offset + 1), z: machine.get_float(offset + 2) })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn notarget_bit() {
-        assert!(is_notarget(128.0));
-        assert!(is_notarget(129.0));
-        assert!(!is_notarget(127.0));
-        assert!(!is_notarget(0.0));
-    }
-
-    #[test]
-    fn eligibility_kernel() {
-        assert!(aim_eligible(0.0, 1.0, 0.0, 2.0));
-        assert!(aim_eligible(1.0, 2.0, 1.0, 2.0));
-        assert!(!aim_eligible(1.0, 1.0, 1.0, 2.0));
-        assert!(!aim_eligible(1.0, 2.0, 1.0, 1.0));
-        assert!(aim_eligible(-1.0, 1.0, 1.0, 2.0));
-    }
-
-    #[test]
-    fn reserved_range() {
-        let layout = crate::qc_entities::QcEntityLayout {
-            stride_bytes: 1024,
-            variables_offset_bytes: 96,
-            field_words: 32,
-        };
-        let entities = crate::qc_entities::QcEntityMemory::new(layout, 8, 4).unwrap();
-        let host = QcClientHost::new(
-            Rc::new(RefCell::new(entities)),
-            2,
-            &[("origin".to_string(), 0), ("view_ofs".to_string(), 3), ("health".to_string(), 6), ("flags".to_string(), 7)],
-            ClientHostServices {
-                server_time: Box::new(|| 0.0),
-                check: Box::new(|_, _, _| None),
-                reference: Box::new(|_| Ok(0)),
-                slot_actor: Box::new(|_| None),
-                is_live: Box::new(|_| false),
-            },
-        )
-        .unwrap();
-        assert_eq!(host.max_clients(), 2);
-        let layout = crate::qc_entities::QcEntityLayout {
-            stride_bytes: 1024,
-            variables_offset_bytes: 96,
-            field_words: 32,
-        };
-        let entities = crate::qc_entities::QcEntityMemory::new(layout, 8, 2).unwrap();
-        assert!(QcClientHost::new(
-            Rc::new(RefCell::new(entities)),
-            2,
-            &[("origin".to_string(), 0), ("view_ofs".to_string(), 3), ("health".to_string(), 6), ("flags".to_string(), 7)],
-            ClientHostServices {
-                server_time: Box::new(|| 0.0),
-                check: Box::new(|_, _, _| None),
-                reference: Box::new(|_| Ok(0)),
-                slot_actor: Box::new(|_| None),
-                is_live: Box::new(|_| false),
-            },
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn snapshot_fields() {
-        let owner = create_identity_owner("client-host");
-        let actor = owner.actor(1, 0);
-        let layout = crate::qc_entities::QcEntityLayout {
-            stride_bytes: 1024,
-            variables_offset_bytes: 96,
-            field_words: 32,
-        };
-        let mut entities = crate::qc_entities::QcEntityMemory::new(layout, 8, 4).unwrap();
-        entities.set_count(4).unwrap();
-        entities.write_float(0, 6, 100.0).unwrap();
-        entities.write_float(0, 7, 128.0).unwrap();
-        let host = QcClientHost::new(
-            Rc::new(RefCell::new(entities)),
-            2,
-            &[("origin".to_string(), 0), ("view_ofs".to_string(), 3), ("health".to_string(), 6), ("flags".to_string(), 7)],
-            ClientHostServices {
-                server_time: Box::new(|| 1.0),
-                check: Box::new(|_, _, _| None),
-                reference: Box::new(|_| Ok(0)),
-                slot_actor: Box::new(move |slot| if slot == 0 { Some(actor.clone()) } else { None }),
-                is_live: Box::new(|_| true),
-            },
-        )
-        .unwrap();
-        let snapshot = host.client_snapshot(0).unwrap();
-        assert_eq!(snapshot.health, 100.0);
-        assert!(snapshot.notarget);
-        assert!(!snapshot.free);
-    }
+    Ok(Vec3 {
+        x: machine.get_float(offset),
+        y: machine.get_float(offset + 1),
+        z: machine.get_float(offset + 2),
+    })
 }

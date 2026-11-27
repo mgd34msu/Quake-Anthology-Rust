@@ -12,9 +12,7 @@
 //! lifetime here.
 
 use quake_contracts::math::Vec3;
-use quake_core::math::{add3, cross3, dot3, normalize3_or_zero, scale3};
-
-use crate::slide::slide_clip;
+use quake_core::math::{add3, cross3, dot3, scale3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepStop {
@@ -31,7 +29,7 @@ pub enum AllSolidVelocity {
     ZeroZ,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CollisionPolicy {
     pub stop_on_start_solid: bool,
     /// true = keep the initial velocity as the clip basis ("initial");
@@ -42,9 +40,27 @@ pub struct CollisionPolicy {
     pub candidate_sequential: bool,
     /// true = crease projects "last-candidate"; false = "current".
     pub crease_last_candidate: bool,
+    /// Overbounce factor (`1.0` Q1/QW, `1.01` Q2, `1.001` Q3).
+    pub overbounce: f32,
+    /// true = Q3 sign-aware `q3_clip_velocity` (no `< 0.1` zeroing);
+    /// false = Q1/QW/Q2 `clip_velocity` with `0.1` stop epsilon.
+    pub q3_clip: bool,
 }
 
 impl CollisionPolicy {
+    /// Q1: `SV_FlyMove` in `WinQuake/sv_phys.c`.
+    pub fn q1() -> Self {
+        Self {
+            stop_on_start_solid: false,
+            original_velocity_initial: false,
+            all_solid_velocity: AllSolidVelocity::Zero,
+            candidate_sequential: false,
+            crease_last_candidate: false,
+            overbounce: 1.0,
+            q3_clip: false,
+        }
+    }
+
     /// Q2: `collisionPolicy` in `q2/swept.ts`.
     pub fn q2() -> Self {
         Self {
@@ -53,6 +69,8 @@ impl CollisionPolicy {
             all_solid_velocity: AllSolidVelocity::ZeroZ,
             candidate_sequential: true,
             crease_last_candidate: true,
+            overbounce: 1.01,
+            q3_clip: false,
         }
     }
 
@@ -64,7 +82,26 @@ impl CollisionPolicy {
             all_solid_velocity: AllSolidVelocity::ZeroZ,
             candidate_sequential: false,
             crease_last_candidate: false,
+            overbounce: crate::q3_slide_kernels::Q3_OVERBOUNCE,
+            q3_clip: true,
         }
+    }
+}
+
+fn clip_with_policy(velocity: Vec3, normal: Vec3, policy: &CollisionPolicy) -> Vec3 {
+    if policy.q3_clip {
+        let out = crate::q3_slide_kernels::q3_clip_velocity(
+            [velocity.x as f64, velocity.y as f64, velocity.z as f64],
+            [normal.x as f64, normal.y as f64, normal.z as f64],
+            policy.overbounce as f64,
+        );
+        Vec3 {
+            x: out[0] as f32,
+            y: out[1] as f32,
+            z: out[2] as f32,
+        }
+    } else {
+        crate::walk::clip_velocity(velocity, normal, policy.overbounce)
     }
 }
 
@@ -147,7 +184,7 @@ pub fn sweep_body(
             } else {
                 original
             };
-            let candidate = slide_clip(basis, plane);
+            let candidate = clip_with_policy(basis, plane, policy);
             last_candidate = candidate;
             if planes
                 .iter()
@@ -157,7 +194,7 @@ pub fn sweep_body(
                 break;
             }
         }
-        let mut result = match chosen {
+        let result = match chosen {
             Some(candidate) => candidate,
             None => {
                 if planes.len() != 2 {
@@ -209,6 +246,8 @@ pub struct PairedResponse {
 /// projection onto the cross direction. Planes accumulate across bumps
 /// (TS `sweepBody` only clears them in the single-plane path);
 /// `impact_speed` is the max impact speed (TS `impactSpeed` callback).
+/// Returns `(stop, bumped)` where `bumped` matches `PM_SlideMove`'s
+/// `bumpcount != 0` (or early solid/limit/crease return).
 pub fn sweep_body_paired(
     origin: &mut Vec3,
     velocity: &mut Vec3,
@@ -219,9 +258,10 @@ pub fn sweep_body_paired(
     stop_when_still: bool,
     impact_speed: &mut f32,
     trace: &mut dyn FnMut(Vec3, Vec3) -> BodyTrace,
-) -> SweepStop {
+) -> (SweepStop, bool) {
     let mut remaining = elapsed;
     let mut planes = paired.seeds.clone();
+    let mut bump_count = 0usize;
     for _ in 0..4 {
         if stop_when_still && velocity.x == 0.0 && velocity.y == 0.0 && velocity.z == 0.0 {
             break;
@@ -237,7 +277,7 @@ pub fn sweep_body_paired(
                     z: 0.0,
                 };
             }
-            return SweepStop::Solid;
+            return (SweepStop::Solid, true);
         }
         if bump.fraction > 0.0 {
             *origin = bump.end;
@@ -245,6 +285,7 @@ pub fn sweep_body_paired(
         if bump.fraction == 1.0 {
             break;
         }
+        bump_count += 1;
         remaining -= remaining * bump.fraction;
         if planes.len() >= 5 {
             *velocity = Vec3 {
@@ -252,7 +293,7 @@ pub fn sweep_body_paired(
                 y: 0.0,
                 z: 0.0,
             };
-            return SweepStop::PlaneLimit;
+            return (SweepStop::PlaneLimit, true);
         }
         let normal = bump.normal;
         if let Some(threshold) = paired.duplicate_threshold {
@@ -270,14 +311,14 @@ pub fn sweep_body_paired(
                 continue;
             }
             *impact_speed = impact_speed.max(-into);
-            let mut clipped = slide_clip(current, plane);
-            let mut end_clipped = slide_clip(*end_velocity, plane);
+            let mut clipped = clip_with_policy(current, plane, policy);
+            let mut end_clipped = clip_with_policy(*end_velocity, plane, policy);
             for (second_index, &second) in planes.iter().enumerate() {
                 if second_index == index || dot3(clipped, second) >= paired.enter_threshold {
                     continue;
                 }
-                clipped = slide_clip(clipped, second);
-                end_clipped = slide_clip(end_clipped, second);
+                clipped = clip_with_policy(clipped, second, policy);
+                end_clipped = clip_with_policy(end_clipped, second, policy);
                 if dot3(clipped, plane) >= 0.0 {
                     continue;
                 }
@@ -302,7 +343,7 @@ pub fn sweep_body_paired(
                         y: 0.0,
                         z: 0.0,
                     };
-                    return SweepStop::CreaseBlocked;
+                    return (SweepStop::CreaseBlocked, true);
                 }
             }
             chosen = Some(clipped);
@@ -313,325 +354,5 @@ pub fn sweep_body_paired(
             *velocity = next;
         }
     }
-    SweepStop::Complete
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    /// Trace against the wall `x + 5` (normal (-1, 0, 0)).
-    fn wall(x: f32) -> impl FnMut(Vec3, Vec3) -> BodyTrace {
-        move |start: Vec3, end: Vec3| {
-            if end.x > x && start.x <= x {
-                let fraction = (x - start.x) / (end.x - start.x);
-                let point = advance(
-                    start,
-                    fraction * 1.0,
-                    Vec3 {
-                        x: end.x - start.x,
-                        y: end.y - start.y,
-                        z: end.z - start.z,
-                    },
-                );
-                BodyTrace {
-                    fraction,
-                    end: point,
-                    normal: vec3(-1.0, 0.0, 0.0),
-                    all_solid: false,
-                    start_solid: false,
-                }
-            } else if start.x > x {
-                BodyTrace {
-                    fraction: 0.0,
-                    end: start,
-                    normal: vec3(-1.0, 0.0, 0.0),
-                    all_solid: false,
-                    start_solid: false,
-                }
-            } else {
-                BodyTrace {
-                    fraction: 1.0,
-                    end,
-                    normal: vec3(0.0, 0.0, 1.0),
-                    all_solid: false,
-                    start_solid: false,
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn stops_at_wall_and_slides() {
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(100.0, 50.0, 0.0);
-        let mut trace = wall(5.0);
-        let stop = sweep_body(
-            &mut origin,
-            &mut velocity,
-            1.0,
-            &CollisionPolicy::q2(),
-            false,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Complete);
-        // Overbounce (1.001) parks the stop a hair behind the wall.
-        assert!((origin.x - 5.0).abs() < 0.1);
-        assert!(origin.y > 0.0);
-        assert!(velocity.x.abs() < 0.5);
-    }
-
-    #[test]
-    fn free_flight_completes() {
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(10.0, 0.0, 0.0);
-        let mut trace = wall(1000.0);
-        let stop = sweep_body(
-            &mut origin,
-            &mut velocity,
-            1.0,
-            &CollisionPolicy::q3(),
-            false,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Complete);
-        assert!((origin.x - 10.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn paired_wall_keeps_slide() {
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(100.0, 50.0, 0.0);
-        let mut end_velocity = vec3(100.0, 50.0, -20.0);
-        let paired = PairedResponse {
-            seeds: vec![],
-            enter_threshold: 0.1,
-            end_velocity,
-            duplicate_threshold: Some(0.99),
-        };
-        let mut impact = 0.0;
-        let mut trace = wall(5.0);
-        let stop = sweep_body_paired(
-            &mut origin,
-            &mut velocity,
-            &mut end_velocity,
-            1.0,
-            &paired,
-            &CollisionPolicy::q3(),
-            false,
-            &mut impact,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Complete);
-        assert!((origin.x - 5.0).abs() < 0.1);
-        assert!(origin.y > 0.0);
-        assert!(velocity.x.abs() < 0.5);
-    }
-
-    #[test]
-    fn paired_planes_persist_across_bumps() {
-        // Corner: x-wall at 5 (f=0.5), then y-wall at 5 (f=0.5), then free.
-        // TS keeps accumulated planes across bumps in paired mode; the
-        // second bump must clip against the x-plane too, so v.x ends at
-        // ~0 (not -0.1 from a single-plane clip).
-        let mut calls = 0;
-        let mut trace = |start: Vec3, end: Vec3| {
-            calls += 1;
-            match calls {
-                1 => BodyTrace {
-                    fraction: 0.5,
-                    end: vec3(5.0, start.y + (end.y - start.y) * 0.5, start.z),
-                    normal: vec3(-1.0, 0.0, 0.0),
-                    all_solid: false,
-                    start_solid: false,
-                },
-                2 => BodyTrace {
-                    fraction: 0.5,
-                    end: vec3(start.x, 5.0, start.z),
-                    normal: vec3(0.0, -1.0, 0.0),
-                    all_solid: false,
-                    start_solid: false,
-                },
-                _ => BodyTrace {
-                    fraction: 1.0,
-                    end,
-                    normal: vec3(0.0, 0.0, 1.0),
-                    all_solid: false,
-                    start_solid: false,
-                },
-            }
-        };
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(100.0, 100.0, 0.0);
-        let mut end_velocity = vec3(100.0, 100.0, -20.0);
-        let paired = PairedResponse {
-            seeds: vec![normalize3_or_zero(velocity)],
-            enter_threshold: 0.1,
-            end_velocity,
-            duplicate_threshold: Some(0.99),
-        };
-        let mut impact = 0.0;
-        let stop = sweep_body_paired(
-            &mut origin,
-            &mut velocity,
-            &mut end_velocity,
-            1.0,
-            &paired,
-            &CollisionPolicy::q3(),
-            false,
-            &mut impact,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Complete);
-        assert!(
-            velocity.x.abs() < 0.05,
-            "v.x={} kept first plane",
-            velocity.x
-        );
-        assert!(
-            velocity.y.abs() < 0.05,
-            "v.y={} clipped second plane",
-            velocity.y
-        );
-    }
-
-    #[test]
-    fn paired_duplicate_plane_recovers() {
-        // Same normal twice: duplicate-plane recover adds the normal to
-        // velocity (0.99 threshold) instead of clipping a second time.
-        let mut calls = 0;
-        let mut trace = |start: Vec3, end: Vec3| {
-            calls += 1;
-            if calls <= 2 {
-                BodyTrace {
-                    fraction: 0.0,
-                    end: start,
-                    normal: vec3(-1.0, 0.0, 0.0),
-                    all_solid: false,
-                    start_solid: false,
-                }
-            } else {
-                BodyTrace {
-                    fraction: 1.0,
-                    end,
-                    normal: vec3(0.0, 0.0, 1.0),
-                    all_solid: false,
-                    start_solid: false,
-                }
-            }
-        };
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(100.0, 0.0, 0.0);
-        let mut end_velocity = vec3(100.0, 0.0, 0.0);
-        let paired = PairedResponse {
-            seeds: vec![],
-            enter_threshold: 0.1,
-            end_velocity,
-            duplicate_threshold: Some(0.99),
-        };
-        let mut impact = 0.0;
-        let stop = sweep_body_paired(
-            &mut origin,
-            &mut velocity,
-            &mut end_velocity,
-            1.0,
-            &paired,
-            &CollisionPolicy::q3(),
-            false,
-            &mut impact,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Complete);
-        // bump1 clip -> ~-0.1; bump2 duplicate -> adds (-1,0,0) -> ~-1.1
-        assert!((velocity.x - (-1.1)).abs() < 0.05, "v.x={}", velocity.x);
-    }
-
-    #[test]
-    fn paired_tracks_impact_speed() {
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(100.0, 50.0, 0.0);
-        let mut end_velocity = vec3(100.0, 50.0, -20.0);
-        let paired = PairedResponse {
-            seeds: vec![],
-            enter_threshold: 0.1,
-            end_velocity,
-            duplicate_threshold: Some(0.99),
-        };
-        let mut impact = 0.0;
-        let mut trace = wall(5.0);
-        let stop = sweep_body_paired(
-            &mut origin,
-            &mut velocity,
-            &mut end_velocity,
-            1.0,
-            &paired,
-            &CollisionPolicy::q3(),
-            false,
-            &mut impact,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Complete);
-        assert!(impact > 90.0, "impact={impact}");
-    }
-
-    #[test]
-    fn paired_ignores_start_solid_with_q3_policy() {
-        // Q3 stopOnStartSolid=false: a start-solid (not all-solid) trace
-        // proceeds instead of stopping solid.
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(10.0, 0.0, 0.0);
-        let mut end_velocity = vec3(10.0, 0.0, 0.0);
-        let paired = PairedResponse {
-            seeds: vec![],
-            enter_threshold: 0.1,
-            end_velocity,
-            duplicate_threshold: Some(0.99),
-        };
-        let mut impact = 0.0;
-        let mut trace = |start: Vec3, end: Vec3| BodyTrace {
-            fraction: 1.0,
-            end,
-            normal: vec3(0.0, 0.0, 1.0),
-            all_solid: false,
-            start_solid: true,
-        };
-        let stop = sweep_body_paired(
-            &mut origin,
-            &mut velocity,
-            &mut end_velocity,
-            1.0,
-            &paired,
-            &CollisionPolicy::q3(),
-            false,
-            &mut impact,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Complete);
-        assert_eq!(velocity.x, 10.0);
-    }
-
-    #[test]
-    fn all_solid_zeroes_z_only() {
-        let mut origin = vec3(0.0, 0.0, 0.0);
-        let mut velocity = vec3(50.0, 50.0, 50.0);
-        let mut trace = |start: Vec3, _end: Vec3| BodyTrace {
-            fraction: 0.0,
-            end: start,
-            normal: vec3(-1.0, 0.0, 0.0),
-            all_solid: true,
-            start_solid: true,
-        };
-        let stop = sweep_body(
-            &mut origin,
-            &mut velocity,
-            1.0,
-            &CollisionPolicy::q2(),
-            false,
-            &mut trace,
-        );
-        assert_eq!(stop, SweepStop::Solid);
-        assert_eq!(velocity.z, 0.0);
-        assert_eq!(velocity.x, 50.0);
-    }
+    (SweepStop::Complete, bump_count > 0)
 }

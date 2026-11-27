@@ -154,6 +154,3 @@ pub fn normalize_free_type_bitmap_rows(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

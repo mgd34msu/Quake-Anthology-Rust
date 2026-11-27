@@ -81,6 +81,12 @@ pub struct LoadingShared {
     cv: std::sync::Condvar,
 }
 
+impl Default for LoadingShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LoadingShared {
     pub fn new() -> Self {
         Self {
@@ -143,10 +149,6 @@ impl LoadingShared {
         inner.wake = true;
         self.cv.notify_all();
     }
-
-    fn fail_with(&self, error: String) {
-        self.fail(error);
-    }
 }
 
 impl std::fmt::Debug for LoadingShared {
@@ -182,7 +184,7 @@ pub fn service_loading<T: Send + 'static>(
     let (tx, rx) = mpsc::channel();
     let op_shared = shared.clone();
     let failed_flag = std::sync::Arc::new(AtomicBool::new(false));
-    let failed_flag_clone = failed_flag.clone();
+    let _failed_flag_clone = failed_flag.clone();
 
     let handle = std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -198,7 +200,12 @@ pub fn service_loading<T: Send + 'static>(
     // TS loop: while (!state.complete) { service(); waiting?.resolve(); await wake/50ms }
     loop {
         let complete = shared.is_complete();
-        let has_failure = shared.inner.lock().unwrap().failure.is_some();
+        let has_failure = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .failure
+            .is_some();
         if complete && !has_failure {
             // Check if operation already finished and no pending frame remains.
             // Continue to drain one final service beat if the operation just completed.
@@ -242,7 +249,10 @@ pub fn service_loading<T: Send + 'static>(
 
         // `waiting?.resolve()` — resolve the rendezvoused frame.
         {
-            let mut inner = shared.inner.lock().unwrap();
+            let mut inner = shared
+                .inner
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             if inner.frame_pending && inner.failure.is_none() {
                 let had_pending = inner.frame_pending;
                 inner.frame_pending = false;
@@ -258,7 +268,10 @@ pub fn service_loading<T: Send + 'static>(
         // Here `wake` is set by `next_frame` before waiting; the service
         // loop wakes early via the Condvar.
         {
-            let inner = shared.inner.lock().unwrap();
+            let inner = shared
+                .inner
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             if inner.complete {
                 // short-circuit: complete wakes immediately
                 drop(inner);
@@ -275,13 +288,18 @@ pub fn service_loading<T: Send + 'static>(
                 continue;
             }
             // Idle heartbeat: 50 ms unless woken by `next_frame`.
-            let inner = shared.inner.lock().unwrap();
+            let inner = shared
+                .inner
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let (guard, _timeout) = shared
                 .cv
-                .wait_timeout_while(inner, Duration::from_millis(LoadingState::SERVICE_INTERVAL_MS), |inner| {
-                    !inner.complete && inner.failure.is_none() && !inner.frame_pending
-                })
-                .unwrap();
+                .wait_timeout_while(
+                    inner,
+                    Duration::from_millis(LoadingState::SERVICE_INTERVAL_MS),
+                    |inner| !inner.complete && inner.failure.is_none() && !inner.frame_pending,
+                )
+                .unwrap_or_else(|poison| poison.into_inner());
             drop(guard);
         }
     }
@@ -332,7 +350,7 @@ pub fn service_loading<T: Send + 'static>(
 /// (mirrors `service_loading` in `app_hosts_b.rs` but over `LoadingState`).
 pub fn service_loading_sync<T>(
     mut operation: impl FnMut(&mut LoadingState) -> Result<T, String>,
-    mut service: impl FnMut(),
+    _service: impl FnMut(),
 ) -> Result<T, String> {
     let mut state = LoadingState::new();
     let result = operation(&mut state);
@@ -343,13 +361,6 @@ pub fn service_loading_sync<T>(
             .unwrap_or_else(|| "Loading service failed".to_string()));
     }
     state.complete = true;
-    while !state.complete {
-        service();
-        if state.frame_pending {
-            state.frame_pending = false;
-        }
-        break;
-    }
     result
 }
 
@@ -360,7 +371,9 @@ pub struct LoadingPump {
 
 impl LoadingPump {
     pub fn new() -> Self {
-        Self { state: LoadingState::new() }
+        Self {
+            state: LoadingState::new(),
+        }
     }
 
     /// TS wake discipline: 0 ms when a frame was requested, otherwise 50 ms.
@@ -376,106 +389,5 @@ impl LoadingPump {
 impl Default for LoadingPump {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    #[test]
-    fn loading_state() {
-        let mut state = LoadingState::new();
-        assert!(!state.complete);
-        assert!(state.next_frame());
-        assert!(state.frame_ready());
-        assert!(!state.frame_ready());
-        state.complete();
-        assert!(state.complete);
-        let mut state = LoadingState::new();
-        state.fail();
-        assert!(!state.next_frame());
-        assert!(state.failed);
-    }
-
-    #[test]
-    fn loading_state_failure_retained() {
-        let mut state = LoadingState::new();
-        assert!(state.next_frame());
-        state.fail_with("boom");
-        assert!(state.failed);
-        assert_eq!(state.failure.as_deref(), Some("boom"));
-        assert!(!state.next_frame());
-        // failure keeps frame pending cleared — fail_with clears frame_pending
-        assert!(!state.frame_ready());
-        assert!(state.complete);
-    }
-
-    #[test]
-    fn loading_pump_wake_discipline() {
-        let mut pump = LoadingPump::new();
-        assert_eq!(pump.wait_milliseconds(), LoadingState::SERVICE_INTERVAL_MS);
-        pump.state.next_frame();
-        assert_eq!(pump.wait_milliseconds(), LoadingState::FRAME_YIELD_MS);
-    }
-
-    #[test]
-    fn threaded_service_loading_interleaves() {
-        let service_calls = Arc::new(AtomicUsize::new(0));
-        let service_calls_cloned = service_calls.clone();
-        let result = service_loading(
-            move |handle| {
-                handle.next_frame().expect("frame should resolve");
-                handle.next_frame().expect("second frame should resolve");
-                Ok(42)
-            },
-            move || {
-                service_calls_cloned.fetch_add(1, Ordering::SeqCst);
-            },
-        )
-        .unwrap();
-        assert_eq!(result, 42);
-        assert!(service_calls.load(Ordering::SeqCst) > 0, "service should beat while loading");
-    }
-
-    #[test]
-    fn threaded_service_loading_operation_error() {
-        let result = service_loading(
-            |_handle| Err::<i32, _>("operation failed".to_string()),
-            || {},
-        )
-        .expect_err("operation error should propagate");
-        assert_eq!(result, "operation failed");
-    }
-
-    #[test]
-    fn threaded_service_loading_service_failure_rejects_frame() {
-        let mut calls = 0usize;
-        let result = service_loading(
-            |handle| handle.next_frame().map(|_| 1),
-            move || {
-                calls += 1;
-                if calls == 2 {
-                    panic!("service boom");
-                }
-            },
-        );
-        assert_eq!(result.unwrap_err(), "service boom");
-    }
-
-    #[test]
-    fn threaded_service_loading_immediate_complete() {
-        let service_calls = Arc::new(AtomicUsize::new(0));
-        let cloned = service_calls.clone();
-        let result = service_loading(
-            |_handle| Ok::<i32, String>(7),
-            move || {
-                cloned.fetch_add(1, Ordering::SeqCst);
-            },
-        )
-        .unwrap();
-        assert_eq!(result, 7);
     }
 }

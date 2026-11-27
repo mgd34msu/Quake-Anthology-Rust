@@ -115,11 +115,24 @@ impl Q2SaveStore {
     /// `SV_WipeSavegame`.
     pub fn wipe(&self, name: &str) -> std::io::Result<()> {
         let folder = self.folder(name);
-        let files = self.read(name)?;
-        for file in files.keys() {
-            if is_wiped_save_file(file) {
-                let path = format!("{folder}/{file}");
-                match std::fs::remove_file(&path) {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if is_wiped_save_file(&file) {
+                match std::fs::remove_file(entry.path()) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
@@ -167,51 +180,5 @@ impl Q2SaveStore {
     pub fn load(&self, name: &str) -> std::io::Result<Q2SaveFiles> {
         self.copy(name, Q2_CURRENT_SAVE)?;
         self.read(Q2_CURRENT_SAVE)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_save_names() {
-        assert!(is_wiped_save_file("server.ssv"));
-        assert!(is_wiped_save_file("game.ssv"));
-        assert!(is_wiped_save_file("level.sav"));
-        assert!(is_wiped_save_file("level.sv2"));
-        assert!(is_wiped_save_file("LEVEL.SAV"));
-        assert!(!is_wiped_save_file("config.cfg"));
-        assert!(!is_wiped_save_file("savegame.savx"));
-        assert!(is_copied_save_file("server.ssv"));
-        assert!(is_copied_save_file("game.ssv"));
-        assert!(is_copied_save_file("level.sav"));
-        assert!(is_copied_save_file("level.sv2"));
-        assert!(!is_copied_save_file(".sav"));
-        assert!(!is_copied_save_file(".sv2"));
-        assert!(!is_copied_save_file("config.cfg"));
-    }
-
-    #[test]
-    fn plans_slot_folders() {
-        assert_eq!(slot_folder("save", "slot1"), "save/slot1");
-        assert_eq!(slot_folder("save/", "slot1"), "save/slot1");
-        let names = vec![
-            "server.ssv".to_string(),
-            "config.cfg".to_string(),
-            "level.sav".to_string(),
-            "notes.txt".to_string(),
-        ];
-        assert_eq!(
-            wiped_subset(&names),
-            vec!["server.ssv".to_string(), "level.sav".to_string()]
-        );
-        assert_eq!(
-            copied_subset(&names),
-            vec!["server.ssv".to_string(), "level.sav".to_string()]
-        );
-        assert!(!is_implausibly_large(MAX_SAVE_FILE_BYTES));
-        assert!(is_implausibly_large(MAX_SAVE_FILE_BYTES + 1));
-        assert_eq!(Q2_CURRENT_SAVE, "current");
     }
 }

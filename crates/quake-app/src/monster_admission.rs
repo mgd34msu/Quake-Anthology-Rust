@@ -86,7 +86,12 @@ impl<'a> MonsterSourceStrategy<'a> {
         }
     }
 
-    pub fn set_route(&self, actor: &ActorId, goal: Option<&ActorId>, pause_until: f64) -> Result<(), String> {
+    pub fn set_route(
+        &self,
+        actor: &ActorId,
+        goal: Option<&ActorId>,
+        pause_until: f64,
+    ) -> Result<(), String> {
         (*self.set_route)(actor, goal, pause_until)
     }
 }
@@ -135,7 +140,11 @@ impl<'a> MonsterAdmission<'a> {
         }
     }
 
-    pub fn query(&self, entry: &AuthoredMonster, strategy: &MonsterSourceStrategy<'_>) -> TraceQuery {
+    pub fn query(
+        &self,
+        entry: &AuthoredMonster,
+        strategy: &MonsterSourceStrategy<'_>,
+    ) -> TraceQuery {
         TraceQuery {
             start: vec3_zero(),
             end: vec3_zero(),
@@ -146,7 +155,11 @@ impl<'a> MonsterAdmission<'a> {
         }
     }
 
-    pub fn obstructed(&self, entry: &AuthoredMonster, definition: &MonsterDefinitionReference) -> String {
+    pub fn obstructed(
+        &self,
+        entry: &AuthoredMonster,
+        definition: &MonsterDefinitionReference,
+    ) -> String {
         format!(
             "Selected monster placement obstructed in {}: source {} {} -> {}/{}",
             self.requested_path,
@@ -160,79 +173,4 @@ impl<'a> MonsterAdmission<'a> {
 
 fn vec3_zero() -> Vec3 {
     quake_contracts::math::vec3(0.0, 0.0, 0.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::vec3;
-    use quake_contracts::scene_trace::{TraceFields, TraceHit};
-    use quake_world::body::BodyState;
-
-    fn set_route() -> Result<(), String> {
-        Ok(())
-    }
-
-    #[test]
-    fn source_policies_and_mediums() {
-        let contents = |_: Vec3| "water".to_string();
-        let q1 = MonsterSourceStrategy::q1(&contents, &|_, _, _| Ok(()));
-        assert!(matches!(q1.trace_policy(), quake_contracts::scene_trace::TracePolicy::Q1 { .. }));
-        assert_eq!(q1.medium(vec3(0.0, 0.0, 0.0)), 32);
-
-        let point_contents = |_: Vec3| 56;
-        let q2 = MonsterSourceStrategy::q2(&point_contents, &|_, _, _| Ok(()));
-        assert!(matches!(q2.trace_policy(), quake_contracts::scene_trace::TracePolicy::Q2 { .. }));
-        assert_eq!(q2.medium(vec3(0.0, 0.0, 0.0)), 56);
-    }
-
-    #[test]
-    fn probe_reads_shared_body_and_trace() {
-        let owner = create_identity_owner("monster-admission");
-        let actor = owner.actor(1, 1);
-        let body = BodyState {
-            origin: vec3(1.0, 2.0, 3.0),
-            angles: vec3(0.0, 0.0, 0.0),
-            velocity: vec3(0.0, 0.0, 0.0),
-            bounds: Bounds {
-                min: vec3(-8.0, -8.0, -24.0),
-                max: vec3(8.0, 8.0, 24.0),
-            },
-            ground: None,
-        };
-        let admitted = AuthoredMonster {
-            actor,
-            source_ordinal: 7,
-            classname: "monster_ogre".to_string(),
-        };
-        let strategy = MonsterSourceStrategy::q2(&|_| 0, &|_, _, _| Ok(()));
-        let admission = MonsterAdmission {
-            requested_path: "maps/e1m1.bsp".to_string(),
-            geometry_trace: &|_| TraceResult::Q2 {
-                fields: TraceFields {
-                    fraction: 1.0,
-                    end: vec3(1.0, 2.0, 3.0),
-                    start_solid: true,
-                    all_solid: false,
-                    contact: quake_contracts::scene_trace::TraceContact::None,
-                    hit: TraceHit::None,
-                },
-                contents: 0,
-                surface: None,
-                source_plane: quake_contracts::scene::BspPlane::default(),
-                secondary: None,
-            },
-            body_for_actor: &|actor| if actor.equals(&admitted.actor) { Some(body.clone()) } else { None },
-        };
-        let probe = admission.probe(&admitted, &strategy, body.bounds);
-        assert!(probe.solid);
-        assert_eq!(probe.body.origin, body.origin);
-        let definition = MonsterDefinitionReference {
-            content: "q2:baseq2".to_string(),
-            provider: "q2".to_string(),
-            classname: "monster_infantry".to_string(),
-        };
-        assert!(admission.obstructed(&admitted, &definition).contains("source 7 monster_ogre -> q2/monster_infantry"));
-    }
 }

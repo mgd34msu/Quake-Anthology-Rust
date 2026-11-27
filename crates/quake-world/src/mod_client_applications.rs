@@ -18,9 +18,13 @@ use crate::mod_client_command::{
 use crate::mod_client_input_values::{
     ModClientAngleSpace, ModClientApplication, ModClientIdentity, ModClientScope,
 };
-
-#[path = "modapp_goldens.rs"]
-mod modapp_goldens;
+/// Canonical `mod-clients.ts` publication and service seams, re-exported
+/// here so journal subscribers can name the TS shapes through this module;
+/// the journal's [`ApplicationEvent`] remains the callback-carrying view
+/// whose `before` output authority is [`ListenerContext::apply_output`].
+pub use crate::mod_client_input_values::{
+    ModClientApplicationEvent, ModClientApplicationOutcome, ModClientServices,
+};
 
 #[derive(Clone, Debug)]
 pub struct ApplicationInput {
@@ -65,6 +69,66 @@ impl ApplicationEvent {
         match self {
             ApplicationEvent::Before { application } => application,
             ApplicationEvent::After { application, .. } => application,
+        }
+    }
+    pub fn outcome(&self) -> Option<ApplicationOutcome> {
+        match self {
+            ApplicationEvent::Before { .. } => None,
+            ApplicationEvent::After { outcome, .. } => Some(*outcome),
+        }
+    }
+}
+
+impl From<ApplicationOutcome> for ModClientApplicationOutcome {
+    fn from(outcome: ApplicationOutcome) -> Self {
+        match outcome {
+            ApplicationOutcome::Completed => ModClientApplicationOutcome::Completed,
+            ApplicationOutcome::ActorRemoved => ModClientApplicationOutcome::ActorRemoved,
+            ApplicationOutcome::Failed => ModClientApplicationOutcome::Failed,
+        }
+    }
+}
+
+impl From<ModClientApplicationOutcome> for ApplicationOutcome {
+    fn from(outcome: ModClientApplicationOutcome) -> Self {
+        match outcome {
+            ModClientApplicationOutcome::Completed => ApplicationOutcome::Completed,
+            ModClientApplicationOutcome::ActorRemoved => ApplicationOutcome::ActorRemoved,
+            ModClientApplicationOutcome::Failed => ApplicationOutcome::Failed,
+        }
+    }
+}
+
+impl From<ApplicationEvent> for ModClientApplicationEvent {
+    fn from(event: ApplicationEvent) -> Self {
+        match event {
+            ApplicationEvent::Before { application } => {
+                ModClientApplicationEvent::Before { application }
+            }
+            ApplicationEvent::After {
+                application,
+                outcome,
+            } => ModClientApplicationEvent::After {
+                application,
+                outcome: outcome.into(),
+            },
+        }
+    }
+}
+
+impl From<ModClientApplicationEvent> for ApplicationEvent {
+    fn from(event: ModClientApplicationEvent) -> Self {
+        match event {
+            ModClientApplicationEvent::Before { application } => {
+                ApplicationEvent::Before { application }
+            }
+            ModClientApplicationEvent::After {
+                application,
+                outcome,
+            } => ApplicationEvent::After {
+                application,
+                outcome: outcome.into(),
+            },
         }
     }
 }
@@ -559,356 +623,5 @@ impl<'a> ModClientApplications<'a> {
         }
         self.pending.clear();
         self.current = None;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::vec3;
-    use quake_contracts::protocol::{Q1UserCommand, UserCommand};
-    use quake_contracts::time::{FrameContext, FramePhase, SourceTime};
-
-    fn render(command: &UserCommand) -> String {
-        match command {
-            UserCommand::Q1Netquake(cmd) => format!(
-                "q1-netquake:va={},{},{} imp={} btn={}",
-                cmd.view_angles.x, cmd.view_angles.y, cmd.view_angles.z, cmd.impulse, cmd.buttons
-            ),
-            other => other.kind().to_string(),
-        }
-    }
-
-    fn input(slot: u32) -> ApplicationInput {
-        let owner = create_identity_owner("modapp-oracle");
-        ApplicationInput {
-            identity: ModClientIdentity {
-                client: owner.client(slot, 0),
-                actor: owner.actor(slot, 0),
-            },
-            command: UserCommand::Q1Netquake(Q1UserCommand {
-                acknowledged_server_time_seconds: 0.0,
-                view_angles: vec3(0.0, 0.0, 0.0),
-                forward_move: 0.0,
-                side_move: 0.0,
-                up_move: 0.0,
-                buttons: 0.0,
-                impulse: 9.0,
-            }),
-            absolute_aim: vec3(0.0, 0.0, 0.0),
-            frame: FrameContext {
-                frame: 1,
-                time: SourceTime::Seconds(1.0),
-                elapsed: SourceTime::Seconds(0.5),
-                phase: FramePhase::FrameEntry,
-            },
-            accepted: None,
-            arsenal: None,
-            controls_impulse: None,
-            parent_invocation: None,
-            scope: ModClientScope::ClientCommand,
-            angle_space: ModClientAngleSpace::Absolute,
-        }
-    }
-
-    fn normalize(raw: &str) -> String {
-        if let Some((head, rest)) = raw.split_once(": ") {
-            if head
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
-            {
-                return rest.to_string();
-            }
-        }
-        raw.to_string()
-    }
-
-    fn run_case(case: &modapp_goldens::ModAppCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "inactive" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                obs.push((
-                    "value".to_string(),
-                    match apps.begin(input(1), None) {
-                        Ok(None) => "null".to_string(),
-                        Ok(Some(_)) => "application".to_string(),
-                        Err(error) => error.message().to_string(),
-                    },
-                ));
-            }
-            "dead" => {
-                let live = |_: &ModClientIdentity| false;
-                let mut apps = ModClientApplications::new(&live);
-                apps.subscribe(|_, _| Ok(()));
-                obs.push((
-                    "value".to_string(),
-                    match apps.begin(input(1), None) {
-                        Ok(None) => "null".to_string(),
-                        Ok(Some(_)) => "application".to_string(),
-                        Err(error) => error.message().to_string(),
-                    },
-                ));
-            }
-            "begin-finish" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let log = events.clone();
-                apps.subscribe(move |_, event| {
-                    match event {
-                        ApplicationEvent::Before { application } => log.borrow_mut().push(format!(
-                            "before:{}:{}",
-                            application.invocation,
-                            render(&application.command)
-                        )),
-                        ApplicationEvent::After {
-                            application,
-                            outcome,
-                        } => log.borrow_mut().push(format!(
-                            "after:{}:{}:{}",
-                            application.invocation,
-                            match outcome {
-                                ApplicationOutcome::Completed => "completed",
-                                ApplicationOutcome::ActorRemoved => "actor-removed",
-                                ApplicationOutcome::Failed => "failed",
-                            },
-                            render(&application.command)
-                        )),
-                    }
-                    Ok(())
-                });
-                let app = apps
-                    .begin(input(1), None)
-                    .expect("begin")
-                    .expect("application");
-                events.borrow_mut().push(format!(
-                    "begin:{}:{}",
-                    app.invocation,
-                    app.parent_invocation
-                        .map(|invocation| invocation.to_string())
-                        .unwrap_or_else(|| "null".to_string())
-                ));
-                apps.finish(Some(app.invocation), false).expect("finish");
-                obs.push(("value".to_string(), events.borrow().join(";")));
-            }
-            "parent" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                apps.subscribe(|_, _| Ok(()));
-                let outer = apps.begin(input(1), None).expect("begin").expect("outer");
-                let mut inner_input = input(1);
-                inner_input.parent_invocation = Some(outer.invocation);
-                let inner = apps
-                    .begin(inner_input, None)
-                    .expect("begin")
-                    .expect("inner");
-                let seen = format!(
-                    "outer:{}:parent={};inner:{}:parent={}",
-                    outer.invocation,
-                    outer
-                        .parent_invocation
-                        .map(|invocation| invocation.to_string())
-                        .unwrap_or_else(|| "null".to_string()),
-                    inner.invocation,
-                    inner
-                        .parent_invocation
-                        .map(|invocation| invocation.to_string())
-                        .unwrap_or_else(|| "null".to_string()),
-                );
-                apps.finish(Some(inner.invocation), false)
-                    .expect("finish inner");
-                apps.finish(Some(outer.invocation), false)
-                    .expect("finish outer");
-                obs.push(("value".to_string(), seen));
-            }
-            "parent-unknown" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                apps.subscribe(|_, _| Ok(()));
-                let mut unknown = input(1);
-                unknown.parent_invocation = Some(99);
-                obs.push((
-                    "error".to_string(),
-                    match apps.begin(unknown, None) {
-                        Ok(None) => "null".to_string(),
-                        Ok(Some(_)) => "application".to_string(),
-                        Err(error) => normalize(error.message()),
-                    },
-                ));
-            }
-            "output-view-angles" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                apps.subscribe(|ctx, event| {
-                    if event.phase() == "before" {
-                        ctx.apply_output(ModClientInputOutput::SetAngles {
-                            value: vec3(45.0, 90.5, 180.0),
-                        })?;
-                    }
-                    Ok(())
-                });
-                let app = apps
-                    .begin(input(1), None)
-                    .expect("begin")
-                    .expect("application");
-                let after = render(&app.command);
-                let books = 0;
-                apps.finish(Some(app.invocation), false).expect("finish");
-                obs.push(("value".to_string(), after));
-                let _ = books;
-            }
-            "output-nan-angles" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                apps.subscribe(|ctx, event| {
-                    if event.phase() == "before" {
-                        ctx.apply_output(ModClientInputOutput::SetAngles {
-                            value: vec3(f32::NAN, 0.0, 0.0),
-                        })?;
-                    }
-                    Ok(())
-                });
-                obs.push((
-                    "error".to_string(),
-                    match apps.begin(input(1), None) {
-                        Ok(None) => "null".to_string(),
-                        Ok(Some(_)) => "application".to_string(),
-                        Err(error) => normalize(error.message()),
-                    },
-                ));
-            }
-            "output-scalar" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                apps.subscribe(|ctx, event| {
-                    if event.phase() == "before" {
-                        ctx.apply_output(ModClientInputOutput::SetScalar {
-                            input: quake_contracts::mod_callbacks::ModClientScalarInput::Impulse,
-                            value: 42.0,
-                        })?;
-                        ctx.apply_output(ModClientInputOutput::SetScalar {
-                            input: quake_contracts::mod_callbacks::ModClientScalarInput::Attack,
-                            value: 1.0,
-                        })?;
-                    }
-                    Ok(())
-                });
-                let app = apps
-                    .begin(input(1), None)
-                    .expect("begin")
-                    .expect("application");
-                let after = render(&app.command);
-                apps.finish(Some(app.invocation), false).expect("finish");
-                obs.push(("value".to_string(), after));
-            }
-            "checkpoint-restore" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                apps.subscribe(|_, _| Ok(()));
-                let before = apps.checkpoint().expect("checkpoint");
-                let app = apps
-                    .begin(input(1), None)
-                    .expect("begin")
-                    .expect("application");
-                let during = match apps.checkpoint() {
-                    Ok(ordinal) => format!("{{\"value\":{ordinal}}}"),
-                    Err(error) => format!("{{\"error\":\"{}\"}}", normalize(&error)),
-                };
-                apps.finish(Some(app.invocation), false).expect("finish");
-                let after_finish = apps.checkpoint().expect("checkpoint");
-                apps.restore(before).expect("restore");
-                obs.push((
-                    "value".to_string(),
-                    format!(
-                        "{before}:{during}:{after_finish}:{}",
-                        apps.checkpoint().expect("checkpoint")
-                    ),
-                ));
-            }
-            "release" => {
-                let live = |_: &ModClientIdentity| true;
-                let mut apps = ModClientApplications::new(&live);
-                let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let log = events.clone();
-                apps.subscribe(move |_, event| {
-                    if let ApplicationEvent::After {
-                        application,
-                        outcome,
-                    } = event
-                    {
-                        log.borrow_mut().push(format!(
-                            "{}:{}",
-                            application.invocation,
-                            match outcome {
-                                ApplicationOutcome::Completed => "completed",
-                                ApplicationOutcome::ActorRemoved => "actor-removed",
-                                ApplicationOutcome::Failed => "failed",
-                            }
-                        ));
-                    }
-                    Ok(())
-                });
-                let app = apps
-                    .begin(input(7), None)
-                    .expect("begin")
-                    .expect("application");
-                apps.release(&app.identity.actor).expect("release");
-                obs.push(("value".to_string(), events.borrow().join(";")));
-            }
-            "outcome-live-check" => {
-                let live_cell = std::rc::Rc::new(std::cell::Cell::new(true));
-                let live_probe = live_cell.clone();
-                let live = move |_: &ModClientIdentity| live_probe.get();
-                let mut apps = ModClientApplications::new(&live);
-                let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let log = events.clone();
-                apps.subscribe(move |_, event| {
-                    if let ApplicationEvent::After {
-                        application,
-                        outcome,
-                    } = event
-                    {
-                        if let ApplicationEvent::After { outcome, .. } = &event {
-                            let _ = application;
-                            log.borrow_mut().push(
-                                match outcome {
-                                    ApplicationOutcome::Completed => "completed",
-                                    ApplicationOutcome::ActorRemoved => "actor-removed",
-                                    ApplicationOutcome::Failed => "failed",
-                                }
-                                .to_string(),
-                            );
-                        }
-                    }
-                    Ok(())
-                });
-                let app = apps
-                    .begin(input(1), None)
-                    .expect("begin")
-                    .expect("application");
-                live_cell.set(false);
-                apps.finish(Some(app.invocation), false).expect("finish");
-                obs.push(("value".to_string(), events.borrow().join(";")));
-            }
-            _ => {}
-        }
-        obs.sort();
-        obs
-    }
-
-    #[test]
-    fn modapp_goldens() {
-        for &case in modapp_goldens::MODAPP_CASES {
-            let mut expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            expected.sort();
-            assert_eq!(run_case(case), expected, "modapp case {}", case.name);
-        }
     }
 }

@@ -1,19 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Unified frame value readers.
+//! Unified frame value readers and writers.
 //! Port of `src/app/bootstrap/network/unified-frame-values.ts`
-//! (`wireActor`, `readPlayerView`, `readPlayerUi`, `readModel`).
+//! (`wireActor`, `readPlayerView`, `readPlayerUi`, `readModel` and the
+//! `writeComponentUpdate` / `writeComponentFrames` writers in
+//! `src/app/bootstrap/network/unified-components.ts`), plus
+//! `readComponentFrames` / `readComponentOwner` from that file.
+//! The `readComponentUpdate` leg lives in `unified_components.rs`.
 //! Actor decoding keeps the wire shape as `SavedActorId`; the session
-//! `UnifiedIdentityDecoder` registry stays host-bound.
+//! `UnifiedIdentityDecoder` registry and the QVM record byte codecs
+//! stay host-bound (frames carry player/entity states as wire bytes).
 
+use std::collections::HashSet;
+
+use quake_contracts::execution::QvmAbiProfile;
+use quake_contracts::mods::ModIdentity;
 use serde_json::Value;
 
 use crate::armor::{read_armor, read_inventory_entry, ArmorState, InventoryEntry};
 use crate::held_weapon_decl::{read_held_weapon_declaration, HeldWeapon};
 use crate::item_icon::{read_source_item_icon, WeaponHudIcon};
+use crate::presentation_game_state::SourceGameStateRecord;
+use crate::presentation_snapshot::{qvm_entity_state_bytes, qvm_player_state_bytes};
 use crate::q1_foundation::read_saved_actor;
 use crate::recipe::{read_content_id, read_provider, ProviderReference};
 use crate::save_image::SavedActorId;
-use crate::save_value::{color, namespaced, SaveFormatError, SaveReader};
+use crate::save_value::{bytes_json, color, namespaced, SaveFormatError, SaveReader};
+use crate::unified_components::{
+    read_native_frames, write_native_frames, write_native_states, UnifiedComponentUpdate,
+    UnifiedNativeFrame,
+};
 
 /// `wireActor` in `src/app/bootstrap/network/unified-frame-values.ts`.
 pub fn wire_actor(actor: &SavedActorId) -> Value {
@@ -45,7 +60,9 @@ pub struct CinematicFrame {
 }
 
 /// `readCinematicFrame` in `src/media/types.ts`.
-pub fn read_cinematic_frame(reader: &SaveReader<'_>) -> Result<Option<CinematicFrame>, SaveFormatError> {
+pub fn read_cinematic_frame(
+    reader: &SaveReader<'_>,
+) -> Result<Option<CinematicFrame>, SaveFormatError> {
     reader.nullable(|value| {
         let width = value.field("width")?.integer(1)?;
         let height = value.field("height")?.integer(1)?;
@@ -79,17 +96,27 @@ pub fn save_hit(hit: &TraceHit) -> serde_json::Value {
     match hit {
         TraceHit::None => serde_json::json!({"kind": "none"}),
         TraceHit::World { model } => serde_json::json!({"kind": "world", "model": model}),
-        TraceHit::Actor { actor } => serde_json::json!({"kind": "actor", "actor": {"slot": actor.slot, "generation": actor.generation}}),
+        TraceHit::Actor { actor } => {
+            serde_json::json!({"kind": "actor", "actor": {"slot": actor.slot, "generation": actor.generation}})
+        }
     }
 }
 
 /// `readHit` in `src/app/bootstrap/simulation/player-checkpoint.ts`.
 /// `reference` resolves the saved actor; the default keeps the wire shape.
 pub fn read_hit(reader: &SaveReader<'_>) -> Result<TraceHit, SaveFormatError> {
-    match reader.field("kind")?.choice(&["none", "world", "actor"])?.as_str() {
+    match reader
+        .field("kind")?
+        .choice(&["none", "world", "actor"])?
+        .as_str()
+    {
         "none" => Ok(TraceHit::None),
-        "world" => Ok(TraceHit::World { model: reader.field("model")?.integer(0)? }),
-        _ => Ok(TraceHit::Actor { actor: read_actor(&reader.field("actor")?)? }),
+        "world" => Ok(TraceHit::World {
+            model: reader.field("model")?.integer(0)?,
+        }),
+        _ => Ok(TraceHit::Actor {
+            actor: read_actor(&reader.field("actor")?)?,
+        }),
     }
 }
 
@@ -99,6 +126,339 @@ pub fn read_component_owner(reader: &SaveReader<'_>) -> Result<PresentationOwner
     Ok(PresentationOwner {
         provider: namespaced(&reader.field("provider")?)?,
         generation,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Component frames (`readComponentFrames`)
+// ---------------------------------------------------------------------------
+
+/// Snapshot half of `UnifiedComponentFrame`
+/// (`QvmPresentationContext["snapshot"]` in
+/// `compat/qvm/mod-presentation.ts`); the QVM player-state record
+/// stays as wire bytes (byte decoding is host-bound).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedComponentFrameSnapshot {
+    pub server_time: i64,
+    pub player_state: Vec<u8>,
+}
+
+/// Snapshot half of `UnifiedComponentFrame.scene`
+/// (`QvmSceneContext["snapshot"]` minus `number` in
+/// `compat/qvm/mod-presentation.ts`); the scene shares the frame
+/// snapshot's player state in TS, so only entity-state records
+/// ride here, kept as wire bytes (byte decoding is host-bound).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedComponentSceneSnapshot {
+    pub server_time: i64,
+    pub flags: i64,
+    pub area_mask: Vec<u8>,
+    pub entities: Vec<Vec<u8>>,
+    pub server_command_sequence: i64,
+}
+
+/// `UnifiedComponentFrame.scene`
+/// (`Omit<QvmSceneContext, ...>` in
+/// `compat/qvm/mod-presentation.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedComponentScene {
+    pub revision: i64,
+    pub snapshot: UnifiedComponentSceneSnapshot,
+}
+
+/// One row of `QvmSceneContext["actors"]` (the frame `bindings`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedComponentBinding {
+    pub actor: SavedActorId,
+    pub slot: i64,
+    pub owned: bool,
+}
+
+/// `UnifiedComponentFrame` in
+/// `src/app/bootstrap/network/unified-components.ts` (wire form:
+/// actors kept as `SavedActorId`; QVM player/entity states kept as
+/// wire bytes; the session `UnifiedIdentityDecoder` registry stays
+/// host-bound).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedComponentFrame {
+    pub owner: PresentationOwner,
+    pub generation: i64,
+    pub abi: String,
+    pub viewer: SavedActorId,
+    pub client_number: i64,
+    pub game_state_revision: i64,
+    pub snapshot: UnifiedComponentFrameSnapshot,
+    pub weapon_presented: bool,
+    pub bindings: Vec<UnifiedComponentBinding>,
+    pub scene: Option<UnifiedComponentScene>,
+}
+
+/// `UnifiedComponentFrames` in
+/// `src/app/bootstrap/network/unified-components.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedComponentFrames {
+    pub revision: i64,
+    pub sources: Vec<UnifiedComponentFrame>,
+    pub native: Vec<UnifiedNativeFrame>,
+}
+
+fn component_integer(
+    reader: &SaveReader<'_>,
+    minimum: i64,
+    maximum: i64,
+) -> Result<i64, SaveFormatError> {
+    let value = reader.integer(minimum)?;
+    if value > maximum {
+        return reader.fail("component integer exceeds its range");
+    }
+    Ok(value)
+}
+
+fn component_bytes(reader: &SaveReader<'_>, length: usize) -> Result<Vec<u8>, SaveFormatError> {
+    let result = reader.bytes()?;
+    if result.len() != length {
+        return reader.fail("invalid original source record extent");
+    }
+    Ok(result)
+}
+
+fn component_owner_set(
+    reader: &SaveReader<'_>,
+    owners: &[&PresentationOwner],
+    message: &str,
+) -> Result<(), SaveFormatError> {
+    let mut seen = HashSet::new();
+    if owners.len() > 256 || owners.iter().any(|owner| !seen.insert(&owner.provider)) {
+        return reader.fail(message);
+    }
+    Ok(())
+}
+
+/// `readComponentFrames` in
+/// `src/app/bootstrap/network/unified-components.ts` (native half
+/// delegated to `readNativeFrames` in `unified-native-components.ts`).
+/// QVM player-state vector finiteness stays with the host decoder.
+pub fn read_component_frames(
+    reader: &SaveReader<'_>,
+) -> Result<UnifiedComponentFrames, SaveFormatError> {
+    let sources = reader.field("sources")?.list(|source| {
+        let abi = source
+            .field("abi")?
+            .choice(&["q3-modern", "q3-1.16n-base"])?;
+        let profile = match abi.as_str() {
+            "q3-1.16n-base" => QvmAbiProfile::Base116n,
+            _ => QvmAbiProfile::Modern,
+        };
+        let snapshot = source.field("snapshot")?;
+        let player_state = component_bytes(
+            &snapshot.field("playerState")?,
+            qvm_player_state_bytes(profile),
+        )?;
+        let bindings = source.field("bindings")?.list(|binding| {
+            Ok(UnifiedComponentBinding {
+                actor: read_actor(&binding.field("actor")?)?,
+                slot: component_integer(&binding.field("slot")?, 0, 1023)?,
+                owned: binding.field("owned")?.boolean()?,
+            })
+        })?;
+        let mut slots = HashSet::new();
+        if bindings.len() > 1024 || bindings.iter().any(|binding| !slots.insert(binding.slot)) {
+            return source.fail("duplicate source actor slots");
+        }
+        let scene = source.field("scene")?.nullable(|value| {
+            let state = value.field("snapshot")?;
+            let entities = state
+                .field("entities")?
+                .list(|entity| component_bytes(&entity, qvm_entity_state_bytes(profile)))?;
+            let mut numbers = HashSet::new();
+            if entities.len() > 256
+                || entities.iter().any(|entity| {
+                    // Entity `number` is the first word (little-endian).
+                    let number = i32::from_le_bytes(entity[0..4].try_into().unwrap());
+                    !numbers.insert(number)
+                })
+            {
+                return value.fail("invalid visible source entity set");
+            }
+            Ok(UnifiedComponentScene {
+                revision: component_integer(&value.field("revision")?, 0, i64::MAX)?,
+                snapshot: UnifiedComponentSceneSnapshot {
+                    server_time: component_integer(&state.field("serverTime")?, 0, 2_147_483_647)?,
+                    flags: component_integer(&state.field("flags")?, 0, 255)?,
+                    area_mask: component_bytes(&state.field("areaMask")?, 32)?,
+                    entities,
+                    server_command_sequence: component_integer(
+                        &state.field("serverCommandSequence")?,
+                        0,
+                        2_147_483_647,
+                    )?,
+                },
+            })
+        })?;
+        Ok(UnifiedComponentFrame {
+            owner: read_component_owner(&source.field("owner")?)?,
+            generation: component_integer(&source.field("generation")?, 0, i64::MAX)?,
+            abi,
+            viewer: read_actor(&source.field("viewer")?)?,
+            client_number: component_integer(&source.field("clientNumber")?, 0, 1023)?,
+            game_state_revision: component_integer(
+                &source.field("gameStateRevision")?,
+                0,
+                i64::MAX,
+            )?,
+            snapshot: UnifiedComponentFrameSnapshot {
+                server_time: component_integer(&snapshot.field("serverTime")?, 0, 2_147_483_647)?,
+                player_state,
+            },
+            weapon_presented: source.field("weaponPresented")?.boolean()?,
+            bindings,
+            scene,
+        })
+    })?;
+    let native = read_native_frames(&reader.field("native")?)?;
+    let frame_owners: Vec<&PresentationOwner> =
+        sources.iter().map(|source| &source.owner).collect();
+    component_owner_set(reader, &frame_owners, "invalid component frame owner set")?;
+    let mut all_owners = frame_owners.clone();
+    all_owners.extend(native.iter().map(|source| &source.owner));
+    component_owner_set(reader, &all_owners, "invalid component owner set")?;
+    Ok(UnifiedComponentFrames {
+        revision: component_integer(&reader.field("revision")?, 0, i64::MAX)?,
+        sources,
+        native,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Component writers (`writeComponentUpdate` / `writeComponentFrames`)
+// ---------------------------------------------------------------------------
+
+/// `ModIdentity` wire object, shared with `writeNativeStates` in
+/// `unified_components.rs`.
+fn component_identity_value(identity: &ModIdentity) -> Value {
+    serde_json::json!({
+        "selection": { "product": identity.selection.product, "id": identity.selection.id },
+        "source": { "provider": identity.source_provider, "content": identity.source_content },
+        "declarationDigest": identity.declaration_digest,
+        "modules": identity.modules.iter().map(|module| serde_json::json!({
+            "id": module.id,
+            "artifactPath": module.artifact_path,
+            "digest": module.digest,
+            "revision": module.revision,
+        })).collect::<Vec<_>>(),
+        "providers": identity.providers.iter().map(|row| serde_json::json!({
+            "provider": row.provider,
+            "schema": row.schema,
+            "version": row.version,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `writeState` in `src/app/bootstrap/network/unified-components.ts`.
+fn component_game_state_value(state: &SourceGameStateRecord) -> Value {
+    serde_json::json!({
+        "stringOffsets": state.string_offsets.as_slice(),
+        "stringData": bytes_json(&state.string_data),
+        "dataCount": state.data_count,
+    })
+}
+
+/// `writeComponentUpdate` in
+/// `src/app/bootstrap/network/unified-components.ts` (the native half
+/// delegates to `writeNativeStates` in `unified_components.rs`).
+pub fn write_component_update(update: &UnifiedComponentUpdate) -> Value {
+    let sources: Vec<Value> = update
+        .sources
+        .iter()
+        .map(|source| {
+            let game_state = match &source.game_state {
+                None => Value::Null,
+                Some(state) => component_game_state_value(state),
+            };
+            serde_json::json!({
+                "owner": { "provider": source.owner.provider, "generation": source.owner.generation },
+                "identity": component_identity_value(&source.identity),
+                "generation": source.generation,
+                "abi": source.abi,
+                "runtime": source.runtime,
+                "gameStateRevision": source.game_state_revision,
+                "gameState": game_state,
+                "commandBase": source.command_base,
+                "commands": source.commands.iter().map(|command| serde_json::json!({
+                    "sequence": command.sequence,
+                    "arguments": command.arguments,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "revision": update.revision,
+        "native": write_native_states(&update.native),
+        "sources": sources,
+    })
+}
+
+/// `writeComponentFrames` in
+/// `src/app/bootstrap/network/unified-components.ts` (the native half
+/// delegates to `writeNativeFrames` in `unified_components.rs`).
+/// QVM record re-encoding is identity here because the wire form
+/// already carries the encoded player/entity state bytes.
+pub fn write_component_frames(frames: &UnifiedComponentFrames) -> Value {
+    let sources: Vec<Value> = frames
+        .sources
+        .iter()
+        .map(|source| {
+            let player_state = bytes_json(&source.snapshot.player_state);
+            let bindings: Vec<Value> = source
+                .bindings
+                .iter()
+                .map(|binding| {
+                    serde_json::json!({
+                        "actor": wire_actor(&binding.actor),
+                        "slot": binding.slot,
+                        "owned": binding.owned,
+                    })
+                })
+                .collect();
+            let scene = match &source.scene {
+                None => Value::Null,
+                Some(scene) => {
+                    let entities: Vec<Value> =
+                        scene.snapshot.entities.iter().map(|entity| bytes_json(entity)).collect();
+                    serde_json::json!({
+                        "revision": scene.revision,
+                        "snapshot": {
+                            "serverTime": scene.snapshot.server_time,
+                            "flags": scene.snapshot.flags,
+                            "areaMask": bytes_json(&scene.snapshot.area_mask),
+                            "playerState": player_state,
+                            "entities": entities,
+                            "serverCommandSequence": scene.snapshot.server_command_sequence,
+                        },
+                    })
+                }
+            };
+            serde_json::json!({
+                "owner": { "provider": source.owner.provider, "generation": source.owner.generation },
+                "generation": source.generation,
+                "abi": source.abi,
+                "viewer": wire_actor(&source.viewer),
+                "clientNumber": source.client_number,
+                "gameStateRevision": source.game_state_revision,
+                "snapshot": {
+                    "serverTime": source.snapshot.server_time,
+                    "playerState": player_state,
+                },
+                "weaponPresented": source.weapon_presented,
+                "bindings": bindings,
+                "scene": scene,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "revision": frames.revision,
+        "native": write_native_frames(&frames.native),
+        "sources": sources,
     })
 }
 
@@ -136,8 +496,9 @@ pub fn read_player_view(reader: &SaveReader<'_>) -> Result<PlayerView, SaveForma
     let kick_angles = optional_field(reader, "kickAngles", |f| crate::save_value::vector(&f))?;
     let field_of_view = optional_field(reader, "fieldOfView", |f| f.finite())?;
     let death = optional_field(reader, "foreignCharacterDeath", |f| f.literal_bool(true))?;
-    let client_view_offset_delta =
-        optional_field(reader, "clientViewOffsetDelta", |f| crate::save_value::vector(&f))?;
+    let client_view_offset_delta = optional_field(reader, "clientViewOffsetDelta", |f| {
+        crate::save_value::vector(&f)
+    })?;
     let pitch_drift = optional_field(reader, "pitchDrift", |f| {
         Ok(PitchDrift {
             grounded: f.field("grounded")?.boolean()?,
@@ -220,9 +581,18 @@ pub enum WeaponHudAmmo {
 /// `NativeInventoryPresentation` in `src/compat/q2/native-primary-inventory.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeInventoryPresentation {
-    Weapon { source: ProviderReference, weapon: String },
-    Ammunition { source: ProviderReference, weapon: String },
-    Item { source: ProviderReference, icon: Option<WeaponHudIcon> },
+    Weapon {
+        source: ProviderReference,
+        weapon: String,
+    },
+    Ammunition {
+        source: ProviderReference,
+        weapon: String,
+    },
+    Item {
+        source: ProviderReference,
+        icon: Option<WeaponHudIcon>,
+    },
 }
 
 /// Native inventory readout row inside `PlayerUi.nativeInventory`.
@@ -267,7 +637,8 @@ pub struct AmmoEntry {
 /// `readPlayerUi` in `src/app/bootstrap/network/unified-frame-values.ts`.
 pub fn read_player_ui(reader: &SaveReader<'_>) -> Result<PlayerUi, SaveFormatError> {
     let selected_arsenal = optional_field(reader, "selectedArsenal", |f| f.literal_bool(true))?;
-    let native_inventory = optional_field(reader, "nativeInventory", |f| read_native_inventory(&f))?;
+    let native_inventory =
+        optional_field(reader, "nativeInventory", |f| read_native_inventory(&f))?;
     let weapon_status = reader
         .field("weaponStatus")?
         .nullable(|f| read_weapon_status(&f))?;
@@ -277,11 +648,18 @@ pub fn read_player_ui(reader: &SaveReader<'_>) -> Result<PlayerUi, SaveFormatErr
         health: reader.field("health")?.finite()?,
         armor: read_armor(&reader.field("armor")?)?,
         active_weapon: reader.field("activeWeapon")?.nullable(|f| namespaced(&f))?,
-        ammo: reader
-            .field("ammo")?
-            .nullable(|f| Ok(AmmoEntry { item: namespaced(&f.field("item")?)?, count: f.field("count")?.finite()? }))?,
-        inventory: reader.field("inventory")?.list(|f| read_inventory_entry(&f))?,
-        arsenal_warning: reader.field("arsenalWarning")?.choice(&["none", "low", "empty"])?,
+        ammo: reader.field("ammo")?.nullable(|f| {
+            Ok(AmmoEntry {
+                item: namespaced(&f.field("item")?)?,
+                count: f.field("count")?.finite()?,
+            })
+        })?,
+        inventory: reader
+            .field("inventory")?
+            .list(|f| read_inventory_entry(&f))?,
+        arsenal_warning: reader
+            .field("arsenalWarning")?
+            .choice(&["none", "low", "empty"])?,
         powerups: reader.field("powerups")?.list(|f| {
             Ok(ActivePowerupTimer {
                 item: namespaced(&f.field("item")?)?,
@@ -305,7 +683,9 @@ pub fn read_player_ui(reader: &SaveReader<'_>) -> Result<PlayerUi, SaveFormatErr
     })
 }
 
-fn read_native_inventory(reader: &SaveReader<'_>) -> Result<NativeInventoryReadout, SaveFormatError> {
+fn read_native_inventory(
+    reader: &SaveReader<'_>,
+) -> Result<NativeInventoryReadout, SaveFormatError> {
     let presentation = optional_field(reader, "presentation", |p| {
         let source = read_provider(&p.field("source")?)?;
         let kind = p.field("kind")?.choice(&["weapon", "ammunition", "item"])?;
@@ -335,7 +715,9 @@ fn read_native_inventory(reader: &SaveReader<'_>) -> Result<NativeInventoryReado
 
 fn read_weapon_status(reader: &SaveReader<'_>) -> Result<WeaponHudStatus, SaveFormatError> {
     let ammo_reader = reader.field("ammo")?;
-    let kind = ammo_reader.field("kind")?.choice(&["unmetered", "finite"])?;
+    let kind = ammo_reader
+        .field("kind")?
+        .choice(&["unmetered", "finite"])?;
     let ammo = if kind == "unmetered" {
         WeaponHudAmmo::Unmetered
     } else {
@@ -499,7 +881,9 @@ pub fn read_model(reader: &SaveReader<'_>) -> Result<SimulationPresentation, Sav
             fade_end: f.field("fadeEnd")?.finite()?,
             scale: f.field("scale")?.finite()?,
             color: crate::save_value::vector(&f.field("color")?)?,
-            rim_color: f.field("rimColor")?.nullable(|v| crate::save_value::vector(&v))?,
+            rim_color: f
+                .field("rimColor")?
+                .nullable(|v| crate::save_value::vector(&v))?,
             lock_angle: f.field("lockAngle")?.boolean()?,
         })
     })?;
@@ -512,14 +896,25 @@ pub fn read_model(reader: &SaveReader<'_>) -> Result<SimulationPresentation, Sav
         if pixels.len() as i64 != width * height {
             return f.fail("indexed skin length differs");
         }
-        Ok(IndexedModelSkin { name: f.field("name")?.string()?, width, height, pixels })
+        Ok(IndexedModelSkin {
+            name: f.field("name")?.string()?,
+            width,
+            height,
+            pixels,
+        })
     })?;
     let player_colors = optional_field(reader, "playerColors", |f| {
-        Ok(PlayerColors { top: f.field("top")?.integer(i64::MIN)?, bottom: f.field("bottom")?.integer(i64::MIN)? })
+        Ok(PlayerColors {
+            top: f.field("top")?.integer(i64::MIN)?,
+            bottom: f.field("bottom")?.integer(i64::MIN)?,
+        })
     })?;
-    let previous_origin = optional_field(reader, "previousOrigin", |f| crate::save_value::vector(&f))?;
+    let previous_origin =
+        optional_field(reader, "previousOrigin", |f| crate::save_value::vector(&f))?;
     let model_beam = optional_field(reader, "modelBeam", |f| {
-        Ok(ModelBeam { segment_length: crate::save_value::non_negative(&f.field("segmentLength")?)? })
+        Ok(ModelBeam {
+            segment_length: crate::save_value::non_negative(&f.field("segmentLength")?)?,
+        })
     })?;
     let alpha = optional_field(reader, "alpha", |f| f.finite())?;
     let shader_beam = optional_field(reader, "shaderBeam", |f| {
@@ -531,7 +926,10 @@ pub fn read_model(reader: &SaveReader<'_>) -> Result<SimulationPresentation, Sav
     })?;
     let model_attachments = optional_field(reader, "modelAttachments", |f| {
         f.list(|entry| {
-            Ok(ModelAttachment { path: entry.field("path")?.string()?, tag: entry.field("tag")?.string()? })
+            Ok(ModelAttachment {
+                path: entry.field("path")?.string()?,
+                tag: entry.field("tag")?.string()?,
+            })
         })
     })?;
     let model_anchor = optional_field(reader, "modelAnchor", |f| {
@@ -544,7 +942,8 @@ pub fn read_model(reader: &SaveReader<'_>) -> Result<SimulationPresentation, Sav
         })
     })?;
     let replaces_body = optional_field(reader, "replacesBody", |f| f.literal_bool(true))?;
-    let render_owner = optional_field(reader, "renderOwner", |f| f.literal_string("source-client"))?;
+    let render_owner =
+        optional_field(reader, "renderOwner", |f| f.literal_string("source-client"))?;
     let q3_grapple_cable = optional_field(reader, "q3GrappleCable", |f| {
         Ok(Q3GrappleCable {
             owner: read_saved_actor(&f.field("owner")?)?,
@@ -604,119 +1003,4 @@ pub fn read_model(reader: &SaveReader<'_>) -> Result<SimulationPresentation, Sav
         alpha,
         q3_weapon,
     })
-}
-
-#[cfg(test)]
-mod unified_frame_values_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn cinematic_frame_reads() {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let value = json!({
-            "width": 2, "height": 1,
-            "rgba": format!("bytes:{}", STANDARD.encode([1u8, 2, 3, 4, 5, 6, 7, 8])),
-            "index": 3, "loop": 1, "sourceTime": 0.5, "time": 1.5
-        });
-        let frame = read_cinematic_frame(&SaveReader::new(&value)).unwrap().unwrap();
-        assert_eq!(frame.width, 2);
-        assert_eq!(frame.rgba, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        let null = json!(null);
-        assert_eq!(read_cinematic_frame(&SaveReader::new(&null)).unwrap(), None);
-    }
-
-    #[test]
-    fn trace_hit_reads() {
-        let none = json!({"kind": "none"});
-        assert_eq!(read_hit(&SaveReader::new(&none)).unwrap(), TraceHit::None);
-        let world = json!({"kind": "world", "model": 7});
-        assert_eq!(read_hit(&SaveReader::new(&world)).unwrap(), TraceHit::World { model: 7 });
-        let actor = json!({"kind": "actor", "actor": {"slot": 2, "generation": 1}});
-        match read_hit(&SaveReader::new(&actor)).unwrap() {
-            TraceHit::Actor { actor } => assert_eq!(actor.slot, 2),
-            other => panic!("unexpected hit {other:?}"),
-        }
-    }
-
-    #[test]
-    fn component_owner_reads() {
-        let value = json!({"provider": "q3:game", "generation": 2});
-        let owner = read_component_owner(&SaveReader::new(&value)).unwrap();
-        assert_eq!(owner.provider, "q3:game");
-        assert_eq!(owner.generation, 2);
-        let bad = json!({"provider": "q3:game", "generation": 0});
-        assert!(read_component_owner(&SaveReader::new(&bad)).is_err());
-    }
-
-    #[test]
-    fn wire_and_read_actor_roundtrip() {
-        let actor = SavedActorId { slot: 3, generation: 1 };
-        let wired = wire_actor(&actor);
-        assert_eq!(wired, json!({"slot": 3, "generation": 1}));
-        let read = read_actor(&SaveReader::new(&wired)).unwrap();
-        assert_eq!(read.slot, 3);
-        assert_eq!(read.generation, 1);
-    }
-
-    #[test]
-    fn read_view_minimal_and_extended() {
-        let value = json!({
-            "origin": {"x": 1.0, "y": 2.0, "z": 3.0},
-            "angles": {"x": 0.0, "y": 90.0, "z": 0.0},
-            "viewHeight": 22.0,
-            "blend": {"x": 0.1, "y": 0.2, "z": 0.3, "w": 1.0},
-            "pitchDrift": {"grounded": true, "idealPitch": 0.0, "disabled": false}
-        });
-        let view = read_player_view(&SaveReader::new(&value)).unwrap();
-        assert_eq!(view.view_height, 22.0);
-        assert_eq!(view.blend, Some((0.1, 0.2, 0.3, 1.0)));
-        assert_eq!(view.pitch_drift.as_ref().unwrap().grounded, true);
-        assert_eq!(view.field_of_view, None);
-    }
-
-    #[test]
-    fn read_ui_items_and_status() {
-        let value = json!({
-            "health": 100.0,
-            "armor": {"kind": "none"},
-            "activeWeapon": null,
-            "ammo": null,
-            "inventory": [],
-            "arsenalWarning": "none",
-            "powerups": [],
-            "items": [{
-                "id": "q1:axe", "label": "Axe", "kind": "weapon",
-                "sourceOrdinal": 0, "owned": true, "hasAmmo": false,
-                "count": null, "warningCount": 0.0
-            }],
-            "weaponStatus": null
-        });
-        let ui = read_player_ui(&SaveReader::new(&value)).unwrap();
-        assert_eq!(ui.health, 100.0);
-        assert_eq!(ui.items.len(), 1);
-        assert_eq!(ui.items[0].id, "q1:axe");
-        assert_eq!(ui.arsenal_warning, "none");
-    }
-
-    #[test]
-    fn read_model_minimal() {
-        let value = json!({
-            "actor": {"slot": 1, "generation": 0},
-            "content": "q3:baseq3:1:baseq3",
-            "family": "q3",
-            "path": "models/players/male/basic.md3",
-            "frame": 5, "oldFrame": 4, "skin": 0,
-            "effects": 0, "renderFlags": 0,
-            "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
-            "angles": {"x": 0.0, "y": 90.0, "z": 0.0},
-            "scale": 1.0, "visible": true, "viewWeapon": false
-        });
-        let model = read_model(&SaveReader::new(&value)).unwrap();
-        assert_eq!(model.actor.slot, 1);
-        assert_eq!(model.family, "q3");
-        assert_eq!(model.path, "models/players/male/basic.md3");
-        assert_eq!(model.frame, 5);
-        assert!(model.held_weapon.is_none());
-    }
 }

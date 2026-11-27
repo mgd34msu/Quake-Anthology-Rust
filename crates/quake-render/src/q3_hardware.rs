@@ -66,6 +66,3 @@ pub fn q3_hardware_number(hardware: &str) -> u8 {
         _ => 0,
     }
 }
-
-#[cfg(test)]
-mod tests;

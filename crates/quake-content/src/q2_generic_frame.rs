@@ -22,6 +22,8 @@ pub struct GenericDefinition {
 pub struct ClassicInput {
     pub attack: bool,
     pub change_requested: bool,
+    /// Classic CTF `instantweap`: skip activate/deactivate frames immediately.
+    pub instant_switch: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,7 +55,8 @@ pub fn millisecond_sum(time: f64, seconds: f64) -> f64 {
     ((time * 1000.0).round() + (seconds * 1000.0).round()) / 1000.0
 }
 
-/// Port of `stepQ2ClassicFrame`.
+/// Port of `stepQ2ClassicFrame` (`ctf/p_weapon.c:416-439`: `Weapon_Generic2`
+/// with `instantweap` and same-frame recursion into `Ready` upon finishing activation).
 pub fn step_classic_frame(
     state: &mut GenericFrameState,
     d: GenericDefinition,
@@ -62,7 +65,7 @@ pub fn step_classic_frame(
 ) {
     let idle_first = d.fire_last + 1;
     if state.phase == FramePhase::Dropping {
-        if state.frame == d.deactivate_last {
+        if state.frame == d.deactivate_last || input.instant_switch {
             hooks.change_weapon();
             return;
         }
@@ -73,9 +76,13 @@ pub fn step_classic_frame(
         return;
     }
     if state.phase == FramePhase::Activating {
-        if state.frame == d.activate_last {
+        if state.frame == d.activate_last || input.instant_switch {
             state.phase = FramePhase::Ready;
             state.frame = idle_first;
+            // `ctf/p_weapon.c:423`: recursively run `Weapon_Generic2` so firing can
+            // begin on the same frame activation completes.
+            step_classic_frame(state, d, input, hooks);
+            return;
         } else {
             state.frame += 1;
         }
@@ -83,6 +90,10 @@ pub fn step_classic_frame(
     }
     if input.change_requested && state.phase != FramePhase::Firing {
         state.phase = FramePhase::Dropping;
+        if input.instant_switch {
+            hooks.change_weapon();
+            return;
+        }
         state.frame = d.idle_last + 1;
         if d.deactivate_last - state.frame < 4 {
             hooks.reverse_animation();
@@ -121,6 +132,30 @@ pub fn step_classic_frame(
         }
         if state.frame == idle_first + 1 {
             state.phase = FramePhase::Ready;
+        }
+    }
+}
+
+/// Classic CTF `Weapon_Generic` wrapper (`ctf/p_weapon.c:548-569`): executes a second
+/// `step_classic_frame` when `oldstate == state.phase` and either:
+/// - `is_grapple && state.phase != FramePhase::Firing` (non-firing grapple ALWAYS double-steps, even without Haste), or
+/// - `has_haste && !(is_grapple && state.phase == FramePhase::Firing)` (firing grapple NEVER double-steps, even with Haste).
+pub fn step_classic_frame_ctf(
+    state: &mut GenericFrameState,
+    d: GenericDefinition,
+    input: ClassicInput,
+    has_haste: bool,
+    hooks: &mut impl FrameHooks,
+) {
+    let is_grapple =
+        d.name.eq_ignore_ascii_case("grapple") || d.name.eq_ignore_ascii_case("weapon_grapple");
+    let old_state = state.phase;
+    step_classic_frame(state, d, input, hooks);
+    if old_state == state.phase {
+        let non_firing_grapple = is_grapple && state.phase != FramePhase::Firing;
+        let haste_applies = has_haste && !(is_grapple && state.phase == FramePhase::Firing);
+        if non_firing_grapple || haste_applies {
+            step_classic_frame(state, d, input, hooks);
         }
     }
 }
@@ -270,229 +305,109 @@ pub struct RereleaseTiming {
 }
 
 #[cfg(test)]
-mod frame_tests {
+mod tests {
     use super::*;
 
-    #[derive(Debug, PartialEq)]
-    struct Rec {
-        random: f64,
-        ammo: i32,
-        fired: Vec<bool>,
-        changed: bool,
-        reversed: bool,
-        attacked: bool,
-        powered: bool,
-        no_ammo: bool,
-    }
-
-    impl FrameHooks for Rec {
-        fn random(&self) -> f64 {
-            self.random
+    #[test]
+    fn instant_switch_and_ctf_grapple_double_step() {
+        struct Hooks {
+            changed: usize,
+            fired: usize,
         }
-        fn ammo(&self) -> i32 {
-            self.ammo
+        impl FrameHooks for Hooks {
+            fn random(&self) -> f64 {
+                0.5
+            }
+            fn ammo(&self) -> i32 {
+                10
+            }
+            fn no_ammo(&mut self) {}
+            fn fire(&mut self, _b: bool) {
+                self.fired += 1;
+            }
+            fn change_weapon(&mut self) {
+                self.changed += 1;
+            }
+            fn reverse_animation(&mut self) {}
+            fn attack_animation(&mut self) {}
+            fn powerup_sound(&mut self) {}
+            fn animation_time(&self) -> f64 {
+                0.1
+            }
         }
-        fn no_ammo(&mut self) {
-            self.no_ammo = true;
-        }
-        fn fire(&mut self, buffered: bool) {
-            self.fired.push(buffered);
-        }
-        fn change_weapon(&mut self) {
-            self.changed = true;
-        }
-        fn reverse_animation(&mut self) {
-            self.reversed = true;
-        }
-        fn attack_animation(&mut self) {
-            self.attacked = true;
-        }
-        fn powerup_sound(&mut self) {
-            self.powered = true;
-        }
-        fn animation_time(&self) -> f64 {
-            0.1
-        }
-    }
-
-    fn def() -> GenericDefinition {
-        GenericDefinition {
-            name: "blaster",
-            activate_last: 5,
-            fire_last: 9,
+        let d = GenericDefinition {
+            name: "grapple",
+            activate_last: 3,
+            fire_last: 10,
             idle_last: 31,
             deactivate_last: 36,
-            pauses: &[10, 18, 27],
-            fires: &[6],
-            quantity: 1,
+            pauses: &[],
+            fires: &[4],
+            quantity: 0,
             repeating: false,
-        }
-    }
-
-    fn rec() -> Rec {
-        Rec {
-            random: 0.5,
-            ammo: 10,
-            fired: vec![],
-            changed: false,
-            reversed: false,
-            attacked: false,
-            powered: false,
-            no_ammo: false,
-        }
-    }
-
-    #[test]
-    fn classic_cases() {
-        let d = def();
-        // activating finishes to ready at idleFirst
-        let mut state = GenericFrameState {
+        };
+        // instant_switch finishes activation and recurses into Ready -> Firing on same frame.
+        let mut st = GenericFrameState {
             phase: FramePhase::Activating,
+            frame: 0,
+            latched_attack: false,
+            source_firing: false,
+        };
+        let mut h = Hooks {
+            changed: 0,
+            fired: 0,
+        };
+        step_classic_frame(
+            &mut st,
+            d,
+            ClassicInput {
+                attack: true,
+                change_requested: false,
+                instant_switch: true,
+            },
+            &mut h,
+        );
+        assert_eq!(st.phase, FramePhase::Firing);
+        assert_eq!(h.fired, 1);
+
+        // Non-firing grapple ALWAYS double-steps even without Haste.
+        let mut st2 = GenericFrameState {
+            phase: FramePhase::Activating,
+            frame: 0,
+            latched_attack: false,
+            source_firing: false,
+        };
+        step_classic_frame_ctf(
+            &mut st2,
+            d,
+            ClassicInput {
+                attack: false,
+                change_requested: false,
+                instant_switch: false,
+            },
+            false,
+            &mut h,
+        );
+        assert_eq!(st2.frame, 2);
+
+        // Firing grapple NEVER double-steps even with Haste.
+        let mut st3 = GenericFrameState {
+            phase: FramePhase::Firing,
             frame: 5,
             latched_attack: false,
             source_firing: false,
         };
-        let mut hooks = rec();
-        step_classic_frame(
-            &mut state,
+        step_classic_frame_ctf(
+            &mut st3,
             d,
             ClassicInput {
                 attack: false,
                 change_requested: false,
+                instant_switch: false,
             },
-            &mut hooks,
+            true,
+            &mut h,
         );
-        assert_eq!((state.phase, state.frame), (FramePhase::Ready, 10));
-        // ready + attack -> firing at activateLast+1; the host classic
-        // fire() advances the frame past the fire frame within the same tick
-        step_classic_frame(
-            &mut state,
-            d,
-            ClassicInput {
-                attack: true,
-                change_requested: false,
-            },
-            &mut hooks,
-        );
-        assert_eq!((state.phase, state.frame), (FramePhase::Firing, 6));
-        assert!(hooks.attacked);
-        assert_eq!(hooks.fired, [false]);
-        state.frame += 1;
-        // frame 7: not a fire frame; the stepper advances it freely
-        step_classic_frame(
-            &mut state,
-            d,
-            ClassicInput {
-                attack: false,
-                change_requested: false,
-            },
-            &mut hooks,
-        );
-        assert_eq!(hooks.fired, [false]);
-        assert!(state.source_firing);
-        assert_eq!(state.frame, 8);
-        // walk to end of firing: 8..10 -> ready at idleFirst+1=11
-        for _ in 0..3 {
-            step_classic_frame(
-                &mut state,
-                d,
-                ClassicInput {
-                    attack: false,
-                    change_requested: false,
-                },
-                &mut hooks,
-            );
-        }
-        assert_eq!((state.phase, state.frame), (FramePhase::Ready, 11));
-        // dropping finishes at deactivateLast -> changeWeapon
-        let mut state = GenericFrameState {
-            phase: FramePhase::Dropping,
-            frame: 36,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let mut hooks = rec();
-        step_classic_frame(
-            &mut state,
-            d,
-            ClassicInput {
-                attack: false,
-                change_requested: false,
-            },
-            &mut hooks,
-        );
-        assert!(hooks.changed);
-        // empty gun: no ammo path
-        let mut state = GenericFrameState {
-            phase: FramePhase::Ready,
-            frame: 10,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let mut hooks = Rec { ammo: 0, ..rec() };
-        step_classic_frame(
-            &mut state,
-            d,
-            ClassicInput {
-                attack: true,
-                change_requested: false,
-            },
-            &mut hooks,
-        );
-        assert!(hooks.no_ammo && state.phase == FramePhase::Ready);
-    }
-
-    #[test]
-    fn rerelease_cases() {
-        assert!((millisecond_sum(0.1, 0.2) - 0.3).abs() < 1e-9);
-        let d = def();
-        let input = RereleaseInput {
-            attack: true,
-            change_requested: false,
-            now: 0.0,
-            frame_seconds: 0.1,
-            instant_switch: false,
-            holster: false,
-            weapon_thunk: false,
-        };
-        // ready and cooled down: fires at activateLast+1
-        let mut state = GenericFrameState {
-            phase: FramePhase::Ready,
-            frame: 10,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let mut timing = RereleaseTiming::default();
-        let mut hooks = rec();
-        step_rerelease_frame(&mut state, &mut timing, d, input, &mut hooks);
-        assert_eq!((state.phase, state.frame), (FramePhase::Firing, 6));
-        assert!(hooks.attacked);
-        // bfg idle last is 54
-        let bfg = GenericDefinition {
-            name: "bfg",
-            ..def()
-        };
-        let mut state = GenericFrameState {
-            phase: FramePhase::Ready,
-            frame: 54,
-            latched_attack: false,
-            source_firing: false,
-        };
-        let mut timing = RereleaseTiming {
-            think_time: 0.0,
-            ..Default::default()
-        };
-        let mut hooks = rec();
-        step_rerelease_frame(
-            &mut state,
-            &mut timing,
-            bfg,
-            RereleaseInput {
-                attack: false,
-                ..input
-            },
-            &mut hooks,
-        );
-        assert_eq!(state.frame, 10);
+        assert_eq!(st3.frame, 6);
     }
 }

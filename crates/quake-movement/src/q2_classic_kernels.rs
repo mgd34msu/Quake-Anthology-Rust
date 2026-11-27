@@ -24,7 +24,7 @@ pub const PM_WATERFRICTION: f64 = 1.0;
 
 /// `toShort`: 16-bit signed truncation (`(x << 16) >> 16`).
 pub fn to_short(value: i32) -> i32 {
-    ((value << 16) >> 16) as i32
+    (value << 16) >> 16
 }
 
 /// `equipmentSpeed`: apply the speed multiplier unless it is 1.
@@ -46,13 +46,18 @@ pub fn classic_friction(
     ladder: bool,
     water_level: i32,
 ) -> [f64; 3] {
-    let speed = (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]).sqrt();
+    let speed =
+        (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]).sqrt();
     if speed < 1.0 {
         return [0.0, 0.0, velocity[2]];
     }
     let mut drop = 0.0;
     if (has_ground && !ground_slick) || ladder {
-        let control = if speed < PM_STOPSPEED { PM_STOPSPEED } else { speed };
+        let control = if speed < PM_STOPSPEED {
+            PM_STOPSPEED
+        } else {
+            speed
+        };
         drop += control * PM_FRICTION * frametime;
     }
     if water_level != 0 && !ladder {
@@ -132,95 +137,4 @@ pub fn step_prefers_stepped(
     let down_dist = horizontal_distance_squared(down_origin, start_origin);
     let up_dist = horizontal_distance_squared(up_origin, start_origin);
     !(down_dist > up_dist || plane_normal_z < MIN_STEP_NORMAL)
-}
-
-#[cfg(test)]
-mod q2_classic_kernels_tests {
-    use super::*;
-
-    #[test]
-    fn short_and_speed() {
-        assert_eq!(to_short(65541), 5);
-        assert_eq!(to_short(-1), -1);
-        assert_eq!(to_short(70000), 4464);
-        assert_eq!(equipment_speed(200.0, 1.0), 200.0);
-        assert_eq!(equipment_speed(200.0, 1.5), 300.0);
-        assert_eq!((SURF_SLICK, STEP_SIZE, MIN_STEP_NORMAL, AIR_WISH_CAP), (2, 18.0, 0.7, 30.0));
-    }
-
-    #[test]
-    fn friction_zeroes_xy_below_one() {
-        // Slow (speed < 1): x/y zeroed, z preserved even with no ground friction.
-        assert_eq!(
-            classic_friction([0.4, 0.3, 0.5], 0.016, false, false, false, 0),
-            [0.0, 0.0, 0.5]
-        );
-        // Fully stopped by drop: all zero.
-        assert_eq!(
-            classic_friction([10.0, 0.0, 0.0], 10.0, true, false, false, 0),
-            [0.0, 0.0, 0.0]
-        );
-    }
-
-    #[test]
-    fn friction_slick_exempts() {
-        let at_speed = [100.0, 0.0, 0.0];
-        // Slick ground: no ground drop, so velocity survives a normal frame.
-        let slick = classic_friction(at_speed, 0.016, true, true, false, 0);
-        assert!(slick[0] > 90.0);
-        // Gritty ground: control = max(speed, 100) = 100, drop = 100*6*0.016 = 9.6.
-        let gritty = classic_friction(at_speed, 0.016, true, false, false, 0);
-        assert!((gritty[0] - 90.4).abs() < 0.01);
-        // Water adds on top.
-        let wet = classic_friction(at_speed, 0.016, true, false, false, 2);
-        assert!(wet[0] < gritty[0]);
-    }
-
-    #[test]
-    fn accelerate_gates() {
-        // Already at/above wish speed: unchanged.
-        assert_eq!(
-            classic_accelerate([200.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, 10.0, 0.016),
-            [200.0, 0.0, 0.0]
-        );
-        let next = classic_accelerate([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, 10.0, 0.016);
-        assert!((next[0] - 16.0).abs() < 0.01);
-        // Air caps wish at 30 before checking.
-        let air = classic_air_accelerate([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 300.0, 10.0, 0.016);
-        assert!((air[1] - 30.0).abs() < 0.01);
-        // Air gate: already above 30 along wish dir: unchanged.
-        assert_eq!(
-            classic_air_accelerate([0.0, 50.0, 0.0], [0.0, 1.0, 0.0], 300.0, 10.0, 0.016),
-            [0.0, 50.0, 0.0]
-        );
-    }
-
-    #[test]
-    fn step_decision() {
-        assert_eq!(
-            horizontal_distance_squared([3.0, 4.0, 0.0], [0.0, 0.0, 0.0]),
-            25.0
-        );
-        // Stepped path traveled farther: prefer stepped.
-        assert!(step_prefers_stepped(
-            [1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [5.0, 0.0, 0.0],
-            1.0
-        ));
-        // Flat path traveled farther and stepped plane is steep: revert to flat.
-        assert!(!step_prefers_stepped(
-            [10.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            0.5
-        ));
-        // Flat farther and safe plane: revert to flat.
-        assert!(!step_prefers_stepped(
-            [10.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            1.0
-        ));
-    }
 }

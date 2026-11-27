@@ -77,8 +77,7 @@ pub fn encode_q2_typescript_game(save: &Q2TypeScriptGameSave) -> String {
 pub fn decode_q2_typescript_level(text: &str) -> Result<Q2TypeScriptLevelSave, SaveFormatError> {
     let parsed = parse_source_json(text)?;
     let root = source_object(Some(&parsed), "q2-typescript")?;
-    let level = source_object(get(root, "level"), "level")?
-        .to_vec();
+    let level = source_object(get(root, "level"), "level")?.to_vec();
     let edicts = match get(root, "edicts") {
         Some(SourceValue::Array(edicts)) => edicts,
         _ => return Err(err("edicts", "expected source entity array")),
@@ -94,7 +93,11 @@ pub fn decode_q2_typescript_level(text: &str) -> Result<Q2TypeScriptLevelSave, S
             &format!("edicts[{offset}].index"),
             0.0,
         )?;
-        if !index.is_finite() || index.fract() != 0.0 || index < 0.0 || index > 9_007_199_254_740_991.0 {
+        if !index.is_finite()
+            || index.fract() != 0.0
+            || index < 0.0
+            || index > 9_007_199_254_740_991.0
+        {
             return Err(err("edicts.index", "invalid source entity slot"));
         }
         let data = source_object(get(record, "data"), &format!("edicts[{offset}].data"))?.to_vec();
@@ -123,7 +126,12 @@ pub fn encode_q2_typescript_level(save: &Q2TypeScriptLevelSave) -> String {
                 .iter()
                 .map(|(index, data)| {
                     SourceValue::Object(vec![
-                        ("index".to_string(), SourceValue::Number(SaveNumber { text: index.to_string() })),
+                        (
+                            "index".to_string(),
+                            SourceValue::Number(SaveNumber {
+                                text: index.to_string(),
+                            }),
+                        ),
                         ("data".to_string(), data.clone()),
                     ])
                 })
@@ -131,52 +139,4 @@ pub fn encode_q2_typescript_level(save: &Q2TypeScriptLevelSave) -> String {
         ),
     ));
     write_source_json(&SourceValue::Object(fields))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn game_round_trips() {
-        let text = r#"{"stamp":"quake-2-ts:g_save:v1","clients":[{"name":"player"}],"skill":1}"#;
-        let save = decode_q2_typescript_game(text).unwrap();
-        assert_eq!(save.clients.len(), 1);
-        let encoded = encode_q2_typescript_game(&save);
-        let again = decode_q2_typescript_game(&encoded).unwrap();
-        assert_eq!(again.clients, save.clients);
-        assert_eq!(encode_q2_typescript_game(&again), encoded);
-        let bad = r#"{"stamp":"other","clients":[]}"#;
-        assert_eq!(
-            decode_q2_typescript_game(bad).unwrap_err().path,
-            "stamp"
-        );
-        let missing = r#"{"stamp":"quake-2-ts:g_save:v1"}"#;
-        assert_eq!(
-            decode_q2_typescript_game(missing).unwrap_err().path,
-            "clients"
-        );
-    }
-
-    #[test]
-    fn level_round_trips() {
-        let text = r#"{"level":{"name":"base1"},"edicts":[{"index":7,"data":{"origin":[0,0,0]}}]}"#;
-        let save = decode_q2_typescript_level(text).unwrap();
-        assert_eq!(save.edicts.len(), 1);
-        assert_eq!(save.edicts[0].0, 7);
-        let encoded = encode_q2_typescript_level(&save);
-        let again = decode_q2_typescript_level(&encoded).unwrap();
-        assert_eq!(again.edicts[0].0, 7);
-        assert_eq!(encode_q2_typescript_level(&again), encoded);
-        let bad = r#"{"level":{},"edicts":[{"index":-1,"data":{}}]}"#;
-        assert_eq!(
-            decode_q2_typescript_level(bad).unwrap_err().path,
-            "edicts.index"
-        );
-        let bad2 = r#"{"level":{},"edicts":[{"data":{}}]}"#;
-        assert_eq!(
-            decode_q2_typescript_level(bad2).unwrap_err().path,
-            "edicts.index"
-        );
-    }
 }

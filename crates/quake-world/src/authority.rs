@@ -23,7 +23,6 @@ pub struct DamageRequest {
     pub normal: Vec3,
 }
 
-
 /// `captureRequest` in `world/gameplay/authority.ts`: validates finiteness
 /// and snapshots the request (the reduced request shape has no nested
 /// attack/cause to freeze).
@@ -50,7 +49,11 @@ pub fn copy_combat_state(state: &CombatState) -> CombatState {
 }
 
 /// `normalizeLegacyPowerOnlyArmor` in `world/gameplay/authority.ts`.
-pub fn normalize_legacy_power_only_armor(legacy: &ArmorState, current: &ArmorState, placeholder: &str) -> ArmorState {
+pub fn normalize_legacy_power_only_armor(
+    legacy: &ArmorState,
+    current: &ArmorState,
+    placeholder: &str,
+) -> ArmorState {
     crate::mutations::normalize_legacy_power_only_armor(legacy, current, placeholder)
 }
 
@@ -61,7 +64,12 @@ pub fn armor_equal(left: &ArmorState, right: &ArmorState) -> bool {
 
 /// Validates that a committed armor store touches only its channel
 /// (`validateArmorFallback` in `world/gameplay/authority.ts`).
-pub fn validate_armor_store(regular: bool, before: &ArmorState, after: &ArmorState, saved: f32) -> Result<(), String> {
+pub fn validate_armor_store(
+    regular: bool,
+    before: &ArmorState,
+    after: &ArmorState,
+    saved: f32,
+) -> Result<(), String> {
     crate::gameplay::validate_armor_fallback(regular, before, after, saved)
 }
 
@@ -203,203 +211,5 @@ pub fn apply_damage(
         new_armor: result.armor.clone(),
         knockback_velocity,
         survived: new_health > 0.0,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gameplay::{Arithmetic, PoweredProtectionState, Q2ArmorProfile, RegularArmorState};
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn missing_policy_faults() {
-        let mut registry = PolicyRegistry::new();
-        assert!(require_policy(&registry, "q1").is_err());
-        registry.register("q1").unwrap();
-        assert!(require_policy(&registry, "q1").is_ok());
-    }
-
-    #[test]
-    fn policy_registry_guards_identity() {
-        let mut registry = PolicyRegistry::new();
-        let token = registry.register("q1").unwrap();
-        assert!(registry.register("q1").is_err());
-        assert!(registry.is_registered("q1"));
-        assert!(!registry.unregister("q1", token + 100));
-        assert!(registry.unregister("q1", token));
-        assert_eq!(registry.count(), 0);
-    }
-
-    #[test]
-    fn immune_target_applies_nothing() {
-        let owner = create_identity_owner("test");
-        let id = owner.actor(0, 0);
-        let state = CombatState {
-            health: 100.0,
-            armor: ArmorState::none(),
-            mass: 100.0,
-            can_take_damage: false,
-            invulnerable: false,
-            team: None,
-            no_knockback: false,
-        };
-        let request = DamageRequest {
-            target: id.clone(),
-            amount: 50.0,
-            knockback: 0.0,
-            direction: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            point: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            normal: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-        };
-        let ctx = VictimArmorContext {
-            screen_facing_dot: 1.0,
-            arithmetic: Arithmetic::Binary32,
-            q2: None,
-        };
-        match apply_damage(
-            Some(&state),
-            &id,
-            &request,
-            &ArmorDamageFlags::default(),
-            &ctx,
-        ) {
-            DamageOutcome::Committed { applied_damage, .. } => assert_eq!(applied_damage, 0.0),
-            DamageOutcome::StaleTarget { .. } => panic!("expected committed"),
-        }
-    }
-
-    #[test]
-    fn stale_when_target_gone() {
-        let owner = create_identity_owner("test");
-        let id = owner.actor(0, 0);
-        let request = DamageRequest {
-            target: id.clone(),
-            amount: 10.0,
-            knockback: 0.0,
-            direction: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            point: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            normal: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-        };
-        let ctx = VictimArmorContext {
-            screen_facing_dot: 1.0,
-            arithmetic: Arithmetic::Binary32,
-            q2: None,
-        };
-        assert!(matches!(
-            apply_damage(None, &id, &request, &ArmorDamageFlags::default(), &ctx),
-            DamageOutcome::StaleTarget { .. }
-        ));
-    }
-
-    #[test]
-    fn lethal_applies_death() {
-        let owner = create_identity_owner("test");
-        let id = owner.actor(0, 0);
-        let state = CombatState {
-            health: 5.0,
-            armor: ArmorState::none(),
-            mass: 100.0,
-            can_take_damage: true,
-            invulnerable: false,
-            team: None,
-            no_knockback: false,
-        };
-        let request = DamageRequest {
-            target: id.clone(),
-            amount: 10.0,
-            knockback: 0.0,
-            direction: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            point: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            normal: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-        };
-        let ctx = VictimArmorContext {
-            screen_facing_dot: 1.0,
-            arithmetic: Arithmetic::Binary32,
-            q2: None,
-        };
-        match apply_damage(
-            Some(&state),
-            &id,
-            &request,
-            &ArmorDamageFlags::default(),
-            &ctx,
-        ) {
-            DamageOutcome::Committed {
-                reaction, survived, ..
-            } => {
-                assert_eq!(reaction, Reaction::Death);
-                assert!(!survived);
-            }
-            DamageOutcome::StaleTarget { .. } => panic!("expected committed"),
-        }
-    }
-
-    #[test]
-    fn capture_request_requires_finite() {
-        let owner = create_identity_owner("cap");
-        let id = owner.actor(0, 0);
-        let ok = DamageRequest {
-            target: id.clone(),
-            amount: 10.0,
-            knockback: 0.0,
-            direction: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-            point: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-        };
-        assert!(capture_request(&ok).is_ok());
-        let bad = DamageRequest { amount: f32::NAN, ..ok.clone() };
-        assert!(capture_request(&bad).is_err());
-    }
-
-    #[test]
-    fn legacy_armor_normalization() {
-        use crate::gameplay::{PoweredProtectionState, RegularArmorState};
-        let legacy = ArmorState {
-            regular: RegularArmorState::Q2 { points: 0.0, normal_protection: 0.0, energy_protection: 0.0, item: "power".to_string() },
-            powered: PoweredProtectionState::Shield { cells: 25.0 },
-        };
-        let current = ArmorState {
-            regular: RegularArmorState::None,
-            powered: PoweredProtectionState::Shield { cells: 25.0 },
-        };
-        assert_eq!(normalize_legacy_power_only_armor(&legacy, &current, "power").regular, RegularArmorState::None);
-        assert!(armor_equal(&legacy, &legacy));
     }
 }

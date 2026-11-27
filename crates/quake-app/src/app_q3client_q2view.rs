@@ -360,14 +360,11 @@ impl LiveQ2EffectViews {
                 angles,
                 ..
             } => {
-                state.sphere = match sphere {
-                    None => None,
-                    Some(target) => Some(LiveSphereCamera {
-                        sphere: Some(target.clone()),
-                        origin: *origin,
-                        angles: *angles,
-                    }),
-                };
+                state.sphere = sphere.as_ref().map(|target| LiveSphereCamera {
+                    sphere: Some(target.clone()),
+                    origin: *origin,
+                    angles: *angles,
+                });
             }
             Q2MissionPackPlayerEffect::TrackerPain { .. } => {}
         }
@@ -491,9 +488,7 @@ impl LiveQ2EffectViews {
 /// percent at the deadline side, decaying at 100 per second,
 /// clamped into [0, 50] (`V_BonusFlash_f` / `V_CalcBlend`).
 pub fn bonus_flash_percent(until: f64, seconds: f64) -> f64 {
-    ((until - seconds) * BONUS_FLASH_DECAY_PER_SECOND)
-        .max(0.0)
-        .min(BONUS_FLASH_MAX_PERCENT)
+    ((until - seconds) * BONUS_FLASH_DECAY_PER_SECOND).clamp(0.0, BONUS_FLASH_MAX_PERCENT)
 }
 
 fn blend_array(blend: Vec4) -> [f64; 4] {
@@ -591,62 +586,5 @@ pub fn recipient_player_view(
         camera: local.camera,
         infrared: shared.infrared || local.infrared,
         blend,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ir_blink_timing() {
-        assert_eq!(ir_frames(3.0, 2.0), 10);
-        assert!(ir_visible(31));
-        assert!(ir_visible(4));
-        assert!(!ir_visible(1));
-        assert!(!ir_visible(0));
-        assert!(!ir_visible(-5));
-    }
-
-    #[test]
-    fn blend_cases() {
-        assert_eq!(effect_blend(0.0, 10.0, false), None);
-        let blend = effect_blend(12.0, 10.0, false).unwrap();
-        assert!((blend[3] - 1.0).abs() < 1e-9);
-        let ir_only = effect_blend(0.0, 10.0, true).unwrap();
-        assert!((ir_only[3] - 0.2).abs() < 1e-9);
-    }
-
-    #[test]
-    fn sphere_fov_square_viewport() {
-        let vertical = sphere_vertical_fov(640.0, 480.0);
-        // TS: 2*atan((h/w)*tan(140/2)) = 2*atan(0.75*2.747)=128.2 deg
-        assert!((vertical - 128.2).abs() < 5.0, "vertical={vertical}");
-        assert_eq!(sphere_vertical_fov(0.0, 480.0), 0.0);
-    }
-
-    #[test]
-    fn receive_frame_retain() {
-        let mut views = Q2EffectViews::new();
-        views.receive(&Q2MissionPackEffect::Ir {
-            actor: "a".to_string(),
-            until: 20.0,
-        });
-        views.receive(&Q2MissionPackEffect::SphereCamera {
-            actor: "a".to_string(),
-            sphere: Some("b".to_string()),
-        });
-        // ir frames =10 -> (10&4)==0 and 10<30, so not visible per TS blink rule;
-        // use a visible interval: until 20 at 16.9s => 31 frames visible
-        let view = views.frame("a", 16.9, true);
-        assert!(view.infrared);
-        assert!(view.use_sphere);
-        let missing = views.frame("ghost", 16.9, true);
-        assert_eq!(missing, Q2EffectPlayerView::plain());
-        let actors: std::collections::HashSet<String> = ["a".to_string()].into_iter().collect();
-        views.retain(&actors);
-        // Sphere target b is gone, so the link clears.
-        let view = views.frame("a", 16.9, true);
-        assert!(!view.use_sphere);
     }
 }

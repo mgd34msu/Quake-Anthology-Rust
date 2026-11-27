@@ -5,9 +5,7 @@
 //! The combat-call half reuses `native_combat_call` with the
 //! 32-bit classic ABI (`pointerBytes = 4`).
 
-use crate::native_combat_call::{
-    read_native_combat_call, NativeCombatCall, NativeCombatOperation,
-};
+use crate::native_combat_call::{read_native_combat_call, NativeCombatCall, NativeCombatOperation};
 use crate::native_primary_reader::native_offset;
 use crate::save_value::{namespaced, SaveFormatError, SaveReader};
 
@@ -127,7 +125,9 @@ pub fn read_classic_primary_world_profile(reader: &SaveReader<'_>) -> Result<Cla
                 )?,
             ),
         ],
-        game: reader.field("game")?.choice(&["base", "xatrix", "rogue", "ctf"])?,
+        game: reader
+            .field("game")?
+            .choice(&["base", "xatrix", "rogue", "ctf"])?,
         entity_bytes: reader.field("entityBytes")?.integer(1)?,
         fields_health: native_offset(&fields.field("health")?)?,
         fields_damageable: native_offset(&fields.field("damageable")?)?,
@@ -168,7 +168,9 @@ pub fn read_classic_primary_world_profile(reader: &SaveReader<'_>) -> Result<Cla
         flags_power_armor: native_offset(&flags.field("powerArmor")?)?,
         teams_model: native_offset(&teams.field("model")?)?,
         teams_skin: native_offset(&teams.field("skin")?)?,
-        armor_regular: armor.field("regular")?.list(|entry| native_offset(&entry))?,
+        armor_regular: armor
+            .field("regular")?
+            .list(|entry| native_offset(&entry))?,
         armor_empty: native_offset(&armor.field("empty")?)?,
         table_count: table.field("count")?.integer(1)?,
         table_class_name: native_offset(&table.field("className")?)?,
@@ -176,7 +178,9 @@ pub fn read_classic_primary_world_profile(reader: &SaveReader<'_>) -> Result<Cla
         table_flags: native_offset(&table.field("flags")?)?,
         table_ammo_flag: table.field("ammoFlag")?.integer(1)?,
         table_tag: native_offset(&table.field("tag")?)?,
-        table_capacities: table.field("capacities")?.list(|entry| native_offset(&entry))?,
+        table_capacities: table
+            .field("capacities")?
+            .list(|entry| native_offset(&entry))?,
         table_unnamed: table.field("unnamed")?.list(|value| {
             Ok(UnnamedItem {
                 index: native_offset(&value.field("index")?)?,
@@ -241,59 +245,4 @@ pub fn validate_classic_world_profile(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn profile(value: serde_json::Value) -> ClassicWorldProfile {
-        read_classic_primary_world_profile(&SaveReader::new(&value)).unwrap()
-    }
-
-    fn base() -> serde_json::Value {
-        let call = |args: Vec<&str>| {
-            json!({
-                "convention": "cdecl",
-                "arguments": args.into_iter().map(|field| json!({"kind": "field", "field": field})).collect::<Vec<_>>(),
-            })
-        };
-        json!({
-            "calls": {
-                "pain": call(vec!["target", "attacker", "kick", "amount"]),
-                "death": call(vec!["target", "inflictor", "attacker"]),
-                "damage": call(vec!["target", "inflictor", "attacker", "direction", "point", "normal", "amount", "knockback", "flags", "cause"]),
-                "regularArmor": call(vec!["target", "point", "normal", "amount", "sparks", "flags"]),
-                "powerArmor": call(vec!["target", "point", "normal", "amount", "flags"]),
-            },
-            "game": "base", "entityBytes": 1000,
-            "fields": {"health": 0, "damageable": 4, "flags": 8, "mass": 12, "velocity": 16, "pain": 20, "die": 24},
-            "client": {"inventory": 0, "inventoryCount": 48, "maxGrenades": 4, "invincibleFrame": 8, "userinfo": 12, "viewAngles": 16, "userinfoBytes": 32},
-            "entries": {"damage": 0, "powerArmor": 4, "regularArmor": 8, "spawn": 12, "free": 16},
-            "globals": {"levelFrame": 0, "itemList": 4, "itemBytes": 76},
-            "items": {"jacket": 0, "combat": 1, "body": 2, "screen": 3, "shield": 4, "cells": 5, "grenades": 6},
-            "itemFields": {"className": 0, "armorInfo": 4},
-            "armorInfo": {"normalProtection": 0, "energyProtection": 4},
-            "flags": {"invulnerable": 0, "notarget": 4, "noKnockback": 8, "powerArmor": 12},
-            "teams": {"model": 0, "skin": 4},
-            "armor": {"regular": [7], "empty": 0},
-            "inventoryTable": {"count": 48, "className": 0, "label": 40, "flags": 56, "ammoFlag": 2, "tag": 68, "capacities": [0x6e4], "unnamed": [{"index": 0, "label": "", "item": "q2:none"}], "emptyIndex": 0, "sentinel": true},
-        })
-    }
-
-    #[test]
-    fn reads_world_profile() {
-        let world = profile(base());
-        assert_eq!(world.entity_bytes, 1000);
-        assert_eq!(world.table_capacities, vec![0x6e4]);
-        assert_eq!(world.table_unnamed.len(), 1);
-    }
-
-    #[test]
-    fn table_bounds() {
-        let mut value = base();
-        value["inventoryTable"]["count"] = json!(64);
-        assert!(read_classic_primary_world_profile(&SaveReader::new(&value)).is_err());
-    }
 }

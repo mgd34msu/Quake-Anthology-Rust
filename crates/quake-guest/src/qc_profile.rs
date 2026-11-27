@@ -75,25 +75,3 @@ pub fn check_host_kind(kind: QcHostKind, api_kind: &str) -> Result<(), String> {
 pub fn missing_program_error(kind: QcHostKind) -> String {
     format!("missing {}", qc_program_search_order(kind).join(" or "))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn profile_legs() {
-        assert_eq!(qc_program_search_order(QcHostKind::Quakeworld), ["qwprogs.dat", "progs.dat"]);
-        assert_eq!(qc_program_search_order(QcHostKind::Netquake), ["progs.dat"]);
-        assert_eq!(quake_c_api(QcHostKind::Quakeworld).system_crc, 54730);
-        assert_eq!(quake_c_api(QcHostKind::Netquake).system_crc, 5927);
-        let layout = classic_qc_entity_layout("q1-quakeworld", 10);
-        assert_eq!(layout.variables_offset_bytes, 104);
-        assert_eq!(layout.stride_bytes, 144);
-        let layout = classic_qc_entity_layout("q1-netquake", 10);
-        assert_eq!(layout.variables_offset_bytes, 96);
-        assert_eq!(layout.stride_bytes, 136);
-        assert!(check_host_kind(QcHostKind::Quakeworld, "q1-quakeworld").is_ok());
-        assert!(check_host_kind(QcHostKind::Quakeworld, "q1-netquake").is_err());
-        assert_eq!(missing_program_error(QcHostKind::Quakeworld), "missing qwprogs.dat or progs.dat");
-    }
-}

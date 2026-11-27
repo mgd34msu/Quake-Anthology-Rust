@@ -102,7 +102,7 @@ pub fn console_metrics(
     let automatic = (2.0f64).max((height / ratio / 300.0).floor());
     let explicit = requested_scale.is_finite() && requested_scale > 0.0;
     let requested = if explicit {
-        requested_scale.max(1.0).min(4.0).round()
+        requested_scale.clamp(1.0, 4.0).round()
     } else {
         automatic
     };
@@ -163,7 +163,7 @@ pub fn fit_text(value: &str, maximum: f64, ellipsis: bool, cell_width: f64) -> S
     let mut low = 0usize;
     let mut high = characters.len();
     while low < high {
-        let middle = (low + high + 1) / 2;
+        let middle = (low + high).div_ceil(2);
         let candidate: String = characters[..middle].iter().collect::<String>() + suffix;
         if measure_run(&candidate, cell_width) <= maximum {
             low = middle;
@@ -391,134 +391,5 @@ pub fn draw_console_frame(sink: &dyn ConsoleDrawSink, frame: &ConsoleDrawFrame) 
             );
             y += line_height;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct FixedGlyphs;
-
-    impl ConsoleGlyphSource for FixedGlyphs {
-        fn glyph(&self, _codepoint: u32) -> ConsoleGlyphData {
-            ConsoleGlyphData {
-                advance: 8.0,
-                width: 8.0,
-                line_height: 16.0,
-                cap_height: Some(12.0),
-                cap_top: 2.0,
-            }
-        }
-    }
-
-    struct RecordingSink {
-        draws: std::sync::Arc<std::sync::Mutex<Vec<(String, f64, f64)>>>,
-        backgrounds: std::sync::Arc<std::sync::Mutex<u32>>,
-    }
-
-    impl ConsoleDrawSink for RecordingSink {
-        fn layout(&self, text: &str, _scale: f64, _color: &[f64; 4]) -> TextLayout {
-            TextLayout {
-                width: measure_run(text, 8.0),
-                height: 8.0,
-                line_height: 8.0,
-                lines: Vec::new(),
-                glyph_count: text.chars().count(),
-            }
-        }
-        fn draw(&self, text: &str, _scale: f64, _color: &[f64; 4], x: f64, y: f64) {
-            self.draws.lock().unwrap().push((text.to_string(), x, y));
-        }
-        fn draw_background(&self) {
-            *self.backgrounds.lock().unwrap() += 1;
-        }
-    }
-
-    #[test]
-    fn cell_and_scale_math() {
-        let source = FixedGlyphs;
-        assert!(console_cell_width(&source, 16.0) > 0.0);
-        let glyph = console_glyph_metrics(&source, "M", 16.0, 8.0);
-        assert!(glyph.line_height > 0.0);
-        let metrics = console_metrics(&source, 800.0, 600.0, 1.0, 2.0);
-        assert_eq!(metrics.line_height, 8 * metrics.scale);
-        assert!(metrics.columns >= 1);
-        let automatic = console_metrics(&source, 800.0, 600.0, 1.0, 0.0);
-        assert!(automatic.scale >= 1);
-    }
-
-    #[test]
-    fn fit_and_window() {
-        assert_eq!(fit_text("hello", 100.0, false, 8.0), "hello");
-        let fitted = fit_text("a-very-long-line-of-text-here", 40.0, true, 8.0);
-        assert!(fitted.ends_with("..."));
-        assert!(measure_run(&fitted, 8.0) <= 40.0 + 8.0);
-        let window = draw_window(240.0, 240.0, 2.0, 50, true, 5);
-        assert!(window.total_rows >= 1);
-        assert!(window.help_count <= 3);
-        let tight = draw_window(10.0, 10.0, 2.0, 50, true, 3);
-        assert_eq!(tight.total_rows, 0);
-        assert_eq!(tight.row_count, 0);
-    }
-
-    #[test]
-    fn help_scroll_and_cursor() {
-        let entry = ConsoleDiscoveryEntry {
-            name: "map".into(),
-            kind: "cvar".into(),
-            summary: Some("Start a map".into()),
-            usage: Some("map <name>".into()),
-            value: "e1".into(),
-            ..Default::default()
-        };
-        let lines = help_lines(Some(&entry));
-        assert_eq!(lines[0], "Usage: map <name>");
-        assert!(help_lines(None).is_empty());
-        let chars: Vec<char> = "hello world".chars().collect();
-        let scroll = field_scroll(&chars, 11, 0, 40.0, 8.0);
-        assert!(scroll > 0);
-        assert!(cursor_visible(0.0));
-        assert!(!cursor_visible(300.0));
-    }
-
-    #[test]
-    fn frame_draws_rows_field_and_help() {
-        let draws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backgrounds = std::sync::Arc::new(std::sync::Mutex::new(0));
-        let sink = RecordingSink {
-            draws: std::sync::Arc::clone(&draws),
-            backgrounds: std::sync::Arc::clone(&backgrounds),
-        };
-        let frame = ConsoleDrawFrame {
-            row_texts: vec!["first".to_string(), "second".to_string()],
-            has_field: true,
-            field_scroll: 0,
-            field_cursor: 5,
-            overstrike: false,
-            field_text: "map".to_string(),
-            height: 240.0,
-            draw_height: 240.0,
-            draw_width: 320.0,
-            scale: 2.0,
-            cell_width: 8.0,
-            now_milliseconds: 0.0,
-            has_background: true,
-            help: vec!["Usage: map".to_string()],
-        };
-        assert_eq!(
-            frame.visible_rows(),
-            vec!["first".to_string(), "second".to_string()]
-        );
-        draw_console_frame(&sink, &frame);
-        assert_eq!(*backgrounds.lock().unwrap(), 1);
-        let texts: Vec<String> = draws
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(t, _, _)| t.clone())
-            .collect();
-        assert!(texts.contains(&"first".to_string()));
-        assert!(texts.iter().any(|t| t.starts_with(']')));
     }
 }

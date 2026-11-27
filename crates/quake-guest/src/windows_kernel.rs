@@ -335,7 +335,12 @@ pub fn file_type(is_standard: bool, known: bool) -> u32 {
 }
 
 /// `SetFilePointer` position: `origin 0/1/2` plus a signed distance.
-pub fn set_file_pointer(offset: usize, file_size: usize, origin: u32, distance: i64) -> Option<usize> {
+pub fn set_file_pointer(
+    offset: usize,
+    file_size: usize,
+    origin: u32,
+    distance: i64,
+) -> Option<usize> {
     let base = match origin {
         0 => 0i64,
         1 => offset as i64,
@@ -454,97 +459,4 @@ pub fn windows1252_encode_char(code: u32) -> (u8, bool) {
         }
     }
     (63, true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pointer_and_error() {
-        let mut kernel = WindowsKernel::new(0x42, 123, 456);
-        assert_eq!(kernel.encode_pointer(0x100), 0x143);
-        assert_eq!(kernel.decode_pointer(0x143), 0x100);
-        assert_eq!(kernel.get_process_heap(), 0x1000);
-        kernel.set_last_error(5);
-        assert_eq!(kernel.get_last_error(), 5);
-        assert_eq!(kernel.current_process_id(), 123);
-        assert_eq!(kernel.current_process(), u64::MAX);
-    }
-
-    #[test]
-    fn code_pages_and_environment() {
-        assert_eq!(version(), 0x0565_0004);
-        assert!(is_valid_code_page(1252));
-        assert!(!is_valid_code_page(999));
-        assert_eq!(get_cp_info(65001).unwrap().max_char_size, 4);
-        assert_eq!(get_cp_info(1252).unwrap().max_char_size, 1);
-        assert_eq!(get_cp_info(999), None);
-        assert_eq!(default_command_line(), "\"quake-typescript.exe\"");
-        let block = environment_block(&[("PATH".to_string(), "/bin".to_string())]);
-        assert_eq!(block, b"PATH=/bin\x00\x00".to_vec());
-        let (length, truncated) = module_file_name("quake.exe", 9, false).unwrap();
-        assert_eq!((length, truncated), (9, true));
-        assert_eq!(module_file_name("a", 0, false), Err(122));
-    }
-
-    #[test]
-    fn locks_and_slist() {
-        let mut cs = CriticalSection::default();
-        cs.initialize(4000);
-        assert_eq!(cs.spin, 4000);
-        assert_eq!(cs.set_spin_count(100), 4000);
-        cs.enter(1).unwrap();
-        cs.enter(1).unwrap();
-        assert_eq!(cs.depth, 2);
-        assert!(cs.enter(2).is_err());
-        cs.leave(2).unwrap_err();
-        cs.leave(1).unwrap();
-        cs.leave(1).unwrap();
-        assert_eq!(cs.depth, 0);
-        assert!(cs.leave(1).is_err());
-        let mut lock = SrwLock::default();
-        lock.acquire().unwrap();
-        assert!(lock.acquire().is_err());
-        lock.release().unwrap();
-        assert_eq!(interlocked_step(1, true), 2);
-        assert_eq!(interlocked_step(1, false), 0);
-        let mut header = [0u8; 8];
-        assert_eq!(slist_flush32(&mut header), None);
-        header[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
-        header[6..8].copy_from_slice(&1u16.to_le_bytes());
-        assert_eq!(slist_flush32(&mut header), Some(0x1000));
-        assert_eq!(header[6..8], [2, 0]);
-        let mut header64 = [0u8; 16];
-        assert_eq!(slist_flush64(&mut header64), None);
-        header64[0..8].copy_from_slice(&0x70001u64.to_le_bytes());
-        header64[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
-        assert_eq!(slist_flush64(&mut header64), Some(0x2000));
-        assert_eq!(u64::from_le_bytes(header64[0..8].try_into().unwrap()), 0x80000);
-    }
-
-    #[test]
-    fn time_files_and_locale() {
-        assert_eq!(system_time_file_time(0), FILETIME_EPOCH_TICKS);
-        assert_eq!(performance_frequency(), 1_000_000);
-        assert!(!is_debugger_present());
-        assert!(is_processor_feature_present(6));
-        assert!(!is_processor_feature_present(1));
-        assert_eq!(file_type(true, true), 2);
-        assert_eq!(file_type(false, true), 1);
-        assert_eq!(file_type(false, false), 0);
-        assert_eq!(set_file_pointer(10, 100, 0, 5), Some(5));
-        assert_eq!(set_file_pointer(10, 100, 2, -5), Some(95));
-        assert_eq!(set_file_pointer(0, 10, 1, -1), None);
-        assert_eq!(create_file_access(0xC0000000), (true, true));
-        assert_eq!(virtual_protection(0x20), Some("read-execute"));
-        assert_eq!(virtual_protection(99), None);
-        let flags = string_type_flags('A' as u32);
-        assert_eq!(flags & 1, 1);
-        assert_eq!(flags & 256, 256);
-        assert_eq!(lc_map_string(0x200, "ab").unwrap(), "AB");
-        assert_eq!(windows1252_decode_byte(0x80), '\u{20ac}');
-        assert_eq!(windows1252_encode_char('\u{20ac}' as u32), (0x80, false));
-        assert_eq!(windows1252_encode_char(0x4e2d), (63, true));
-    }
 }

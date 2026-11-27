@@ -22,21 +22,25 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use quake_contracts::identity::{create_identity_owner, ActorId, IdentityOwner, OwnedActor, ProviderId};
+use quake_contracts::identity::{
+    create_identity_owner, ActorId, IdentityOwner, OwnedActor, ProviderId,
+};
 use quake_contracts::math::Vec3;
 
-use quake_content::game_state::{EntityPool, GameFlags};
+use quake_content::game_state::EntityPool;
 use quake_content::q3_combat as combat;
 use quake_content::q3_combat_bridge::{
-    derive_combat_context, CombatBridgeHost, CombatContext, CombatContextInputs, Q3Product,
+    CombatBridgeHost, CombatContext, CombatContextInputs, Q3Product,
 };
 
-use quake_world::authority::{DamageRequest as WorldDamageRequest, DamageOutcome as WorldDamageOutcome};
-use quake_world::gameplay::{
-    ArmorDamageFlags, ArmorState, Arithmetic, CombatState, PoweredProtectionState, RegularArmorState,
-    VictimArmorContext,
+use quake_world::authority::{
+    DamageOutcome as WorldDamageOutcome, DamageRequest as WorldDamageRequest,
 };
-use quake_world::gameplay_authority::{GameplayAuthority, GameplayHooks, OwnedCombatBinding};
+use quake_world::gameplay::{
+    Arithmetic, ArmorDamageFlags, ArmorState, CombatState, PoweredProtectionState,
+    RegularArmorState, VictimArmorContext,
+};
+use quake_world::gameplay_authority::{GameplayAuthority, GameplayHooks};
 
 // ---------------------------------------------------------------------------
 // Config + scalar host
@@ -80,7 +84,10 @@ impl Default for Q3CombatBridgeLiveConfig {
 
 impl Q3CombatBridgeLiveConfig {
     pub fn with_product(product: Q3Product) -> Self {
-        Self { product, ..Self::default() }
+        Self {
+            product,
+            ..Self::default()
+        }
     }
 }
 
@@ -155,9 +162,6 @@ impl SharedCallStack {
     fn current(&self) -> Option<(usize, usize)> {
         self.0.borrow().last().copied()
     }
-    fn depth(&self) -> usize {
-        self.0.borrow().len()
-    }
 }
 
 /// Authority hooks forwarding `beforeReaction` to the live bridge.
@@ -168,6 +172,7 @@ impl SharedCallStack {
 /// `apply` returns, which is synchronous in Rust.
 #[derive(Clone)]
 struct LiveHooks {
+    #[allow(dead_code)]
     stack: SharedCallStack,
     /// Last decision seen; the bridge drains it after `apply`.
     last: Rc<RefCell<Option<WorldDamageOutcome>>>,
@@ -245,7 +250,11 @@ impl Q3CombatBridgeLive {
     }
 
     /// Build over an existing pool (records already seeded).
-    pub fn with_pool(pool: EntityPool, config: Q3CombatBridgeLiveConfig, provider: ProviderId) -> Self {
+    pub fn with_pool(
+        pool: EntityPool,
+        config: Q3CombatBridgeLiveConfig,
+        provider: ProviderId,
+    ) -> Self {
         Self::new(pool, config, provider)
     }
 
@@ -313,7 +322,10 @@ impl Q3CombatBridgeLive {
         CombatState::new(
             health,
             ArmorState {
-                regular: RegularArmorState::Q3 { points: 0.0, protection: 0.66 },
+                regular: RegularArmorState::Q3 {
+                    points: 0.0,
+                    protection: 0.66,
+                },
                 powered: PoweredProtectionState::None,
             },
             200.0,
@@ -354,7 +366,11 @@ impl Q3CombatBridgeLive {
 
     /// `attack` provenance sequence (`this.sequence++` in
     /// `combat-bridge.ts`).
-    pub fn attack(&mut self, means_of_death: i32, damage_flags: i32) -> quake_content::q3_combat_bridge::CombatAttack {
+    pub fn attack(
+        &mut self,
+        means_of_death: i32,
+        damage_flags: i32,
+    ) -> quake_content::q3_combat_bridge::CombatAttack {
         let host = self.host.clone();
         self.bridge.attack(&host, means_of_death, damage_flags)
     }
@@ -364,7 +380,10 @@ impl Q3CombatBridgeLive {
         self.bridge.capture_save_state()
     }
 
-    pub fn restore_save_state(&mut self, state: quake_content::q3_combat_bridge::SaveState) -> Result<(), String> {
+    pub fn restore_save_state(
+        &mut self,
+        state: quake_content::q3_combat_bridge::SaveState,
+    ) -> Result<(), String> {
         self.bridge.restore_save_state(state)
     }
 
@@ -420,7 +439,11 @@ impl Q3CombatBridgeLive {
             knockback,
             direction,
             point,
-            normal: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            normal: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
         }
     }
 
@@ -467,13 +490,16 @@ impl Q3CombatBridgeLive {
         // dispatch already popped the pure stack; pop the shared one now.
         self.stack.pop();
         // Sync committed health/armor back to the pool view.
-        if let Some(outcome) = &result {
-            if let WorldDamageOutcome::Committed { new_health, new_armor, .. } = outcome {
-                self.sync_health_to_pool(target_slot, *new_health);
-                // Team trait mirrors `sourceState` team augmentation;
-                // write-through keeps future policy reads consistent.
-                let _armor = new_armor;
-            }
+        if let Some(WorldDamageOutcome::Committed {
+            new_health,
+            new_armor,
+            ..
+        }) = &result
+        {
+            self.sync_health_to_pool(target_slot, *new_health);
+            // Team trait mirrors `sourceState` team augmentation;
+            // write-through keeps future policy reads consistent.
+            let _armor = new_armor;
         }
         result.unwrap_or(WorldDamageOutcome::StaleTarget {
             target: self.slot_actor_id(target_slot),
@@ -493,7 +519,7 @@ impl Q3CombatBridgeLive {
         point: Option<Vec3>,
         amount: i32,
         mut flags: i32,
-        method: i32,
+        _method: i32,
     ) -> WorldDamageOutcome {
         let intermission = self.host.intermission_queued();
         let world = quake_content::game_state::ENTITYNUM_NONE as usize;
@@ -506,7 +532,12 @@ impl Q3CombatBridgeLive {
                 amount: amount as f32,
             };
         }
-        let takedamage = self.pool.entities.get(target_slot).map(|e| e.takedamage).unwrap_or(false);
+        let takedamage = self
+            .pool
+            .entities
+            .get(target_slot)
+            .map(|e| e.takedamage)
+            .unwrap_or(false);
         if !takedamage {
             return WorldDamageOutcome::StaleTarget {
                 target: self.slot_actor_id(target_slot),
@@ -514,7 +545,12 @@ impl Q3CombatBridgeLive {
             };
         }
         // Noclip gate (`target.client?.noclip`).
-        let noclip = self.pool.clients.get(target_slot).map(|c| c.noclip).unwrap_or(false);
+        let noclip = self
+            .pool
+            .clients
+            .get(target_slot)
+            .map(|c| c.noclip)
+            .unwrap_or(false);
         if noclip {
             return WorldDamageOutcome::StaleTarget {
                 target: self.slot_actor_id(target_slot),
@@ -533,12 +569,20 @@ impl Q3CombatBridgeLive {
         let impulse = match direction {
             None => {
                 flags |= combat::DFLAG_NO_KNOCKBACK;
-                Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                }
             }
             Some(d) => normalize(d),
         };
         let origin = point.unwrap_or_else(|| {
-            self.pool.entities.get(target_slot).map(|e| e.origin).unwrap_or_default()
+            self.pool
+                .entities
+                .get(target_slot)
+                .map(|e| e.origin)
+                .unwrap_or_default()
         });
         let effective_knockback = if (flags & combat::DFLAG_NO_KNOCKBACK) != 0 {
             0.0
@@ -549,7 +593,15 @@ impl Q3CombatBridgeLive {
         // but the shared authority request carries only target/amount;
         // provenance lives on the bridge stack.
         let _ = (inflictor_slot, attacker_slot);
-        self.apply_slot(target_slot, attacker_slot, amount as f32, effective_knockback, impulse, origin, flags)
+        self.apply_slot(
+            target_slot,
+            attacker_slot,
+            amount as f32,
+            effective_knockback,
+            impulse,
+            origin,
+            flags,
+        )
     }
 
     /// `radiusDamage()` in `game/combat.ts`: iterate linked pool
@@ -593,7 +645,16 @@ impl Q3CombatBridgeLive {
                 continue;
             }
             let dir = direction(origin, entity_origin);
-            self.damage(slot, attacker_slot, attacker_slot, Some(dir), Some(entity_origin), points, combat::DFLAG_RADIUS, method);
+            self.damage(
+                slot,
+                attacker_slot,
+                attacker_slot,
+                Some(dir),
+                Some(entity_origin),
+                points,
+                combat::DFLAG_RADIUS,
+                method,
+            );
             any = true;
         }
         any
@@ -602,7 +663,9 @@ impl Q3CombatBridgeLive {
     /// `beforeReaction` routing: report whether the current call
     /// exactly matches the decision target (Q3 feedback path vs foreign).
     pub fn reacts_to_current(&self, decision_target_slot: usize) -> bool {
-        self.stack.current().is_some_and(|(t, _)| t == decision_target_slot)
+        self.stack
+            .current()
+            .is_some_and(|(t, _)| t == decision_target_slot)
     }
 
     /// Last authority outcome drained by the hooks (for pain/death
@@ -635,7 +698,11 @@ fn normalize(v: Vec3) -> Vec3 {
     if len == 0.0 {
         return v;
     }
-    Vec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+    Vec3 {
+        x: v.x / len,
+        y: v.y / len,
+        z: v.z / len,
+    }
 }
 
 fn distance(a: Vec3, b: Vec3) -> f32 {
@@ -646,7 +713,11 @@ fn distance(a: Vec3, b: Vec3) -> f32 {
 }
 
 fn direction(origin: Vec3, target: Vec3) -> Vec3 {
-    let d = Vec3 { x: target.x - origin.x, y: target.y - origin.y, z: target.z - origin.z };
+    let d = Vec3 {
+        x: target.x - origin.x,
+        y: target.y - origin.y,
+        z: target.z - origin.z,
+    };
     normalize(d)
 }
 
@@ -660,15 +731,21 @@ pub fn q3_method(cause_is_q3: bool, means_of_death: i32) -> i32 {
 }
 
 /// `sameTeam` over live pool+config (both client flags + game-type gate).
-pub fn same_team(
-    live: &Q3CombatBridgeLive,
-    first_slot: usize,
-    second_slot: usize,
-) -> bool {
+pub fn same_team(live: &Q3CombatBridgeLive, first_slot: usize, second_slot: usize) -> bool {
     let a = live.pool().clients.get(first_slot).is_some();
     let b = live.pool().clients.get(second_slot).is_some();
-    let team_a = live.pool().clients.get(first_slot).map(|c| c.sess.session_team).unwrap_or(0);
-    let team_b = live.pool().clients.get(second_slot).map(|c| c.sess.session_team).unwrap_or(0);
+    let team_a = live
+        .pool()
+        .clients
+        .get(first_slot)
+        .map(|c| c.sess.session_team)
+        .unwrap_or(0);
+    let team_b = live
+        .pool()
+        .clients
+        .get(second_slot)
+        .map(|c| c.sess.session_team)
+        .unwrap_or(0);
     combat::same_team(live.host().game_type(), a, b, team_a, team_b)
 }
 

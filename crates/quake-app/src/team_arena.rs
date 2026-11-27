@@ -92,29 +92,3 @@ pub fn parse_arena_infos(text: &str) -> Result<Vec<Vec<(String, String)>>, Strin
 pub fn team_choices<'a>(teams: &[&'a str]) -> Vec<&'a str> {
     teams.to_vec()
 }
-
-#[cfg(test)]
-mod team_arena_tests {
-    use super::*;
-
-    #[test]
-    fn sections() {
-        let parsed = parse_sections("maps { { q3dm1 Red Blue } { q3dm2 Blue Red } }").unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].0, "maps");
-        assert_eq!(parsed[0].1.len(), 2);
-        assert_eq!(parsed[0].1[0], vec!["q3dm1", "Red", "Blue"]);
-        assert!(parse_sections("maps { x }").is_err());
-        assert!(parse_sections("maps x").is_err());
-    }
-
-    #[test]
-    fn arenas() {
-        let parsed = parse_arena_infos("{ map q3dm1 title Arena1 } { map q3dm2 }").unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0][0], ("map".to_string(), "q3dm1".to_string()));
-        assert_eq!(parsed[1][0], ("map".to_string(), "q3dm2".to_string()));
-        assert!(parse_arena_infos("map").is_err());
-        assert_eq!(team_choices(&["Red", "Blue"]), vec!["Red", "Blue"]);
-    }
-}

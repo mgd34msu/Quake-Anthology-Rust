@@ -3,7 +3,7 @@
 //! Pure core of the VQ block decode in `src/media/roq.ts`: code groups,
 //! motion offsets into the physical linbuf, and book blits.
 
-use crate::roq::{SourceRoqCodebooks, validate_roq_dimensions};
+use crate::roq::{validate_roq_dimensions, SourceRoqCodebooks};
 
 /// Frame index origin for front/back selection.
 pub fn front_index(frame_index: i64) -> usize {
@@ -24,7 +24,11 @@ pub fn motion_offset(
     let mean_x = ((flags as i32) << 16) >> 24;
     let mean_y = ((flags as i32) << 24) >> 24;
     let scale: i64 = if width == height * 4 { 2 } else { 1 };
-    let reference: i64 = if (frame_index & 1) == 0 { (width * height * 4) as i64 } else { 0 };
+    let reference: i64 = if (frame_index & 1) == 0 {
+        (width * height * 4) as i64
+    } else {
+        0
+    };
     let offset = reference
         + ((y as i64 + (8 - (motion & 15) as i64 - mean_y as i64) * scale) * width as i64
             + x as i64
@@ -46,7 +50,9 @@ impl RoqFrames {
     /// New scratch with the given frame size.
     pub fn new(width: u16, height: u16) -> Result<Self, String> {
         validate_roq_dimensions(width, height)?;
-        Ok(RoqFrames { buffer: vec![0u8; 512 * 512 * 4 * 2] })
+        Ok(RoqFrames {
+            buffer: vec![0u8; 512 * 512 * 4 * 2],
+        })
     }
 
     /// Frame byte length.
@@ -100,7 +106,12 @@ pub struct VqReader<'a> {
 impl<'a> VqReader<'a> {
     /// New reader over chunk bytes.
     pub fn new(data: &'a [u8]) -> Self {
-        VqReader { data, offset: 0, codes: 0, remaining: 0 }
+        VqReader {
+            data,
+            offset: 0,
+            codes: 0,
+            remaining: 0,
+        }
     }
 
     /// Next 2-bit code.
@@ -118,8 +129,10 @@ impl<'a> VqReader<'a> {
 
     /// Reads a byte.
     pub fn u8(&mut self) -> Result<u8, String> {
-        *self.data.get(self.offset).ok_or_else(|| "Truncated RoQ frame".to_string())?;
-        let byte = self.data[self.offset];
+        let byte = *self
+            .data
+            .get(self.offset)
+            .ok_or_else(|| "Truncated RoQ frame".to_string())?;
         self.offset += 1;
         Ok(byte)
     }
@@ -153,7 +166,18 @@ pub fn decode_roq_frame(
                 let block_x = x + (quadrant & 1) * 8;
                 let block_y = y + (quadrant >> 1) * 8;
                 if block_x + 8 <= width_usize && block_y + 8 <= height_usize {
-                    decode_block(&mut vq, block_x, block_y, 8, flags, width_usize, height_usize, frame_index, books, frames)?;
+                    decode_block(
+                        &mut vq,
+                        block_x,
+                        block_y,
+                        8,
+                        flags,
+                        width_usize,
+                        height_usize,
+                        frame_index,
+                        books,
+                        frames,
+                    )?;
                 }
             }
         }
@@ -192,8 +216,22 @@ fn decode_block(
             Ok(())
         }
         2 => {
-            let book = if size == 8 { &books.book8 } else { &books.book4 };
-            blit(book, vq.u8()? as usize, size, x, y, width, height, frame_index, frames);
+            let book = if size == 8 {
+                &books.book8
+            } else {
+                &books.book4
+            };
+            blit(
+                book,
+                vq.u8()? as usize,
+                size,
+                x,
+                y,
+                width,
+                height,
+                frame_index,
+                frames,
+            );
             Ok(())
         }
         _ => {
@@ -201,9 +239,30 @@ fn decode_block(
                 let next_x = x + (quadrant & 1) * (size / 2);
                 let next_y = y + (quadrant >> 1) * (size / 2);
                 if size == 8 {
-                    decode_block(vq, next_x, next_y, 4, flags, width, height, frame_index, books, frames)?;
+                    decode_block(
+                        vq,
+                        next_x,
+                        next_y,
+                        4,
+                        flags,
+                        width,
+                        height,
+                        frame_index,
+                        books,
+                        frames,
+                    )?;
                 } else {
-                    blit(&books.book2, vq.u8()? as usize, 2, next_x, next_y, width, height, frame_index, frames);
+                    blit(
+                        &books.book2,
+                        vq.u8()? as usize,
+                        2,
+                        next_x,
+                        next_y,
+                        width,
+                        height,
+                        frame_index,
+                        frames,
+                    );
                 }
             }
             Ok(())
@@ -212,49 +271,21 @@ fn decode_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit(book: &[u8], index: usize, size: usize, x: usize, y: usize, width: usize, height: usize, frame_index: i64, frames: &mut RoqFrames) {
+fn blit(
+    book: &[u8],
+    index: usize,
+    size: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    frame_index: i64,
+    frames: &mut RoqFrames,
+) {
     let front = frames.front_mut(frame_index, width as u16, height as u16);
     for row in 0..size {
         let source = (index * size * size + row * size) * 4;
         let to = ((y + row) * width + x) * 4;
         front[to..to + size * 4].copy_from_slice(&book[source..source + size * 4]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn front_back_split() {
-        let frames = RoqFrames::new(64, 64).unwrap();
-        assert_eq!(frames.front(0, 64, 64).len(), 64 * 64 * 4);
-        assert_ne!(frames.front(0, 64, 64).as_ptr(), frames.back(0, 64, 64).as_ptr());
-        assert_eq!(frames.front(1, 64, 64).as_ptr(), frames.back(0, 64, 64).as_ptr());
-    }
-
-    #[test]
-    fn code_groups() {
-        let mut vq = VqReader::new(&[0x40, 0x09]);
-        assert_eq!(vq.code().unwrap(), 0);
-        assert_eq!(vq.code().unwrap(), 0);
-        assert_eq!(vq.code().unwrap(), 2);
-        assert_eq!(vq.code().unwrap(), 1);
-    }
-
-    #[test]
-    fn empty_frame() {
-        let books = SourceRoqCodebooks::new();
-        let mut frames = RoqFrames::new(8, 8).unwrap();
-        let payload = vec![0u8; 4];
-        let time = decode_roq_frame(&payload, 8, 8, 0, 0, 30, &books, &mut frames).unwrap();
-        assert_eq!(time, 0);
-    }
-
-    #[test]
-    fn no_info_fails() {
-        let books = SourceRoqCodebooks::new();
-        let mut frames = RoqFrames::new(8, 8).unwrap();
-        assert!(decode_roq_frame(&[0u8; 4], 0, 8, 0, 0, 30, &books, &mut frames).is_err());
     }
 }

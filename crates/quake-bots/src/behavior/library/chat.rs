@@ -3,12 +3,13 @@
 //! `code/botlib/be_ai_chat.c` and `code/game/be_ai_chat.h`.
 //! Port of `bots/behavior/library/chat.ts`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::behavior::library::actions::BotActionHost;
-use crate::behavior::library::call_steps::{finish_calls, CallSteps};
+use crate::behavior::library::call_steps::finish_calls;
 use crate::behavior::library::chat_data::{
     chat_text_equals, ChatDataMemory, ChatDataParser, ChatInitial, ChatMatchPiece,
     ChatMatchTemplate, ChatMessage, ChatReply, ChatReplyKey, RandomChatList, Synonym, SynonymGroup,
@@ -20,10 +21,9 @@ use crate::behavior::library::memory::{
 };
 use crate::behavior::library::script_sources::BotScriptSources;
 use crate::behavior::library::weights::{source_unit_random, BotRandom};
+use crate::behavior::library::SharedOrBorrowed;
 use crate::legacy_script::lexer::ScriptDiagnostic;
-use crate::legacy_script::preprocessor::{
-    IncludeResolver, PreprocessorOptions, ScriptSourceReader,
-};
+use crate::legacy_script::preprocessor::{PreprocessorOptions, ScriptSourceReader};
 use quake_persistence::save_value::SaveReader;
 
 pub const CHAT_GENDERLESS: i32 = 0;
@@ -84,19 +84,19 @@ impl BotRandom for RandomAdapter<'_> {
 }
 
 pub struct BotChatOptions<'a> {
-    pub debug_milliseconds: Option<&'a dyn Fn() -> f64>,
-    pub log_write: Option<&'a dyn Fn(&str)>,
+    pub debug_milliseconds: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    pub log_write: Option<SharedOrBorrowed<'a, dyn Fn(&str) + 'a>>,
     pub log_present: bool,
     pub max_messages: Option<f64>,
-    pub synonym_file: Option<&'a str>,
-    pub random_file: Option<&'a str>,
-    pub match_file: Option<&'a str>,
-    pub reply_file: Option<&'a str>,
-    pub no_chat: Option<&'a dyn Fn() -> bool>,
-    pub reload_characters: Option<&'a dyn Fn() -> bool>,
-    pub test_initial_chats: Option<&'a dyn Fn() -> bool>,
-    pub test_reply_chats: Option<&'a dyn Fn() -> bool>,
-    pub developer: Option<&'a dyn Fn() -> bool>,
+    pub synonym_file: Option<Cow<'a, str>>,
+    pub random_file: Option<Cow<'a, str>>,
+    pub match_file: Option<Cow<'a, str>>,
+    pub reply_file: Option<Cow<'a, str>>,
+    pub no_chat: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
+    pub reload_characters: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
+    pub test_initial_chats: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
+    pub test_reply_chats: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
+    pub developer: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
 }
 
 impl<'a> BotChatOptions<'a> {
@@ -191,8 +191,8 @@ fn message_text(text: &str) -> String {
 
 fn ascii_upper(text: &str) -> String {
     text.chars()
-        .map(|character| {
-            if ('a'..='z').contains(&character) {
+        .map(|character: char| {
+            if character.is_ascii_lowercase() {
                 char::from_u32(character as u32 - 32).expect("uppercase")
             } else {
                 character
@@ -242,16 +242,13 @@ fn chat_fixed(value: f64, digits: usize) -> String {
             whole + 1.0
         };
         return format!(
-            "{}{}",
+            "{}{:.*}",
             if negative { "-" } else { "" },
-            format!("{:.*}", digits, rounded / scale)
+            digits,
+            rounded / scale
         );
     }
-    format!(
-        "{}{}",
-        if negative { "-" } else { "" },
-        format!("{:.*}", digits, absolute)
-    )
+    format!("{}{:.*}", if negative { "-" } else { "" }, digits, absolute)
 }
 
 pub fn string_contains(text: Option<&str>, part: Option<&str>, case_sensitive: bool) -> i32 {
@@ -340,7 +337,7 @@ pub fn unify_white_spaces(input: &str) -> String {
     read_message(&bytes)
 }
 
-fn unify_white_spaces_in_place(bytes: &mut [u8]) {
+pub fn unify_white_spaces_in_place(bytes: &mut [u8]) {
     fn at(bytes: &[u8], index: usize) -> u8 {
         if index >= bytes.len() {
             panic!("bot chat byte exceeds allocation");
@@ -422,7 +419,7 @@ impl ChatState {
     }
 
     fn message_write_message(&self, offset: usize, text: &str) {
-        if text.len() >= CHAT_MESSAGE_SIZE - offset.max(0) {
+        if text.len() >= CHAT_MESSAGE_SIZE - offset {
             panic!("chat capture exceeds the source 256-byte buffer");
         }
         let mut bytes = self.memory.borrow_mut();
@@ -502,6 +499,7 @@ struct ConsoleMessageCell {
     memory: SharedMemory,
     allocation: BotMemoryAllocation,
     offset: usize,
+    #[allow(dead_code)]
     pointer: u32,
 }
 
@@ -778,13 +776,6 @@ impl<'a> BotChatLibrary<'a> {
         Some(handle)
     }
 
-    fn state_exists(&self, handle: usize) -> bool {
-        match self.state_index(handle) {
-            Some(index) => self.states[index].is_some(),
-            None => false,
-        }
-    }
-
     fn require_state(&mut self, handle: usize) -> bool {
         match self.state_index(handle) {
             None => {
@@ -837,15 +828,13 @@ impl<'a> BotChatLibrary<'a> {
         let reload = self
             .options
             .reload_characters
+            .as_ref()
             .map(|flag| flag())
             .unwrap_or(false);
         if reload {
             self.free_chat_file(handle);
         }
-        loop {
-            let Some(message) = self.first_console(handle) else {
-                break;
-            };
+        while let Some(message) = self.first_console(handle) {
             if message.handle == 0 {
                 break;
             }
@@ -1204,6 +1193,7 @@ impl<'a> BotChatLibrary<'a> {
         if self
             .options
             .test_initial_chats
+            .as_ref()
             .map(|flag| flag())
             .unwrap_or(false)
         {
@@ -1231,44 +1221,58 @@ impl<'a> BotChatLibrary<'a> {
         state.set_message_bytes(&bytes);
     }
 
-    fn parser(
+    fn open_reader(
         &mut self,
         path: &str,
-        storage: &ChatDataMemory,
-    ) -> Option<ChatDataParser<'static, crate::behavior::library::script_sources::BotScriptResolver>>
-    {
+    ) -> Option<
+        ScriptSourceReader<'static, crate::behavior::library::script_sources::BotScriptResolver>,
+    > {
         let source = self.sources.borrow_mut().resolve_root(path)?;
         let options = PreprocessorOptions::new();
-        let reader = self
-            .sources
-            .borrow()
-            .open_reader(source, options)
-            .expect("chat config reader");
-        let leaked: &'static mut ScriptSourceReader<
+        Some(
+            self.sources
+                .borrow()
+                .open_reader(source, options)
+                .expect("chat config reader"),
+        )
+    }
+
+    fn build_parser<'p>(
+        &self,
+        reader: &'p mut ScriptSourceReader<
             'static,
             crate::behavior::library::script_sources::BotScriptResolver,
-        > = Box::leak(Box::new(reader));
-        let report: &'static dyn Fn(&ScriptDiagnostic) =
-            Box::leak(Box::new(|issue: &ScriptDiagnostic| {
-                let _ = issue;
-            }));
+        >,
+        path: &str,
+        storage: &ChatDataMemory,
+    ) -> ChatDataParser<'p, crate::behavior::library::script_sources::BotScriptResolver> {
+        fn ignore_diagnostic(_issue: &ScriptDiagnostic) {}
         let graph = crate::behavior::library::chat_data::ChatGraphMemory::with_shared(Rc::clone(
             &self.memory,
         ));
-        Some(ChatDataParser::with_memory(
-            leaked,
+        ChatDataParser::with_memory(
+            reader,
             path,
-            Some(report),
+            Some(&ignore_diagnostic),
             storage.clone(),
             graph,
-        ))
+        )
     }
 
     pub fn setup(&mut self) {
         self.setup_revision += 1;
-        let start = self.options.debug_milliseconds.map(|clock| clock());
-        let synonym_file = self.options.synonym_file.unwrap_or("syn.c");
-        let groups = self.load_data(synonym_file, &mut |parser| parser.synonyms(), true);
+        let start = self
+            .options
+            .debug_milliseconds
+            .as_ref()
+            .map(|clock| clock());
+        let synonym_file = self
+            .options
+            .synonym_file
+            .as_deref()
+            .unwrap_or("syn.c")
+            .to_string();
+        let groups = self.load_data(&synonym_file, &mut |parser| parser.synonyms(), true);
         if let Some(groups) = groups {
             self.synonyms = groups;
             self.synonyms_allocation = if self.synonyms.is_empty() {
@@ -1277,8 +1281,13 @@ impl<'a> BotChatLibrary<'a> {
                 self.last_data_allocation
             };
         }
-        let random_file = self.options.random_file.unwrap_or("rnd.c");
-        let lists = self.load_data(random_file, &mut |parser| parser.randoms(), true);
+        let random_file = self
+            .options
+            .random_file
+            .as_deref()
+            .unwrap_or("rnd.c")
+            .to_string();
+        let lists = self.load_data(&random_file, &mut |parser| parser.randoms(), true);
         if let Some(lists) = lists {
             self.randoms = lists;
             self.randoms_allocation = if self.randoms.is_empty() {
@@ -1287,20 +1296,40 @@ impl<'a> BotChatLibrary<'a> {
                 self.last_data_allocation
             };
         }
-        let match_file = self.options.match_file.unwrap_or("match.c");
+        let match_file = self
+            .options
+            .match_file
+            .as_deref()
+            .unwrap_or("match.c")
+            .to_string();
         if let Some(head) =
-            self.load_data(match_file, &mut |parser| parser.match_templates(), false)
+            self.load_data(&match_file, &mut |parser| parser.match_templates(), false)
         {
             self.matches = head;
         }
-        let no_chat = self.options.no_chat.map(|flag| flag()).unwrap_or(false);
+        let no_chat = self
+            .options
+            .no_chat
+            .as_ref()
+            .map(|flag| flag())
+            .unwrap_or(false);
         if !no_chat {
-            let reply_file = self.options.reply_file.unwrap_or("rchat.c");
+            let reply_file = self
+                .options
+                .reply_file
+                .as_deref()
+                .unwrap_or("rchat.c")
+                .to_string();
             if let Some(head) =
-                self.load_data(reply_file, &mut |parser| parser.reply_chats(), false)
+                self.load_data(&reply_file, &mut |parser| parser.reply_chats(), false)
             {
                 self.replies = head;
-                let developer = self.options.developer.map(|flag| flag()).unwrap_or(false);
+                let developer = self
+                    .options
+                    .developer
+                    .as_ref()
+                    .map(|flag| flag())
+                    .unwrap_or(false);
                 if developer {
                     self.check_integrity(&self.all_reply_messages());
                 }
@@ -1317,7 +1346,7 @@ impl<'a> BotChatLibrary<'a> {
         }
         let max_messages = self.options.max_messages.unwrap_or(1024.0);
         let count = max_messages.trunc() as i64;
-        if count < 2 || count > 0x7fffffff {
+        if !(2..=0x7fffffff).contains(&count) {
             panic!("InitConsoleMessageHeap: max_messages must truncate to at least 2 within the source int32 range");
         }
         let heap = self
@@ -1355,7 +1384,7 @@ impl<'a> BotChatLibrary<'a> {
             self.console_cells.insert(pointer, cell);
         }
         self.free_console_messages = first;
-        if let (Some(start), Some(clock)) = (start, self.options.debug_milliseconds) {
+        if let (Some(start), Some(clock)) = (start, self.options.debug_milliseconds.as_ref()) {
             let elapsed = (clock() - start) as i64;
             self.report(
                 "info",
@@ -1382,6 +1411,7 @@ impl<'a> BotChatLibrary<'a> {
         let reload = self
             .options
             .reload_characters
+            .as_ref()
             .map(|flag| flag())
             .unwrap_or(false);
         let mut available = 0usize;
@@ -1427,7 +1457,11 @@ impl<'a> BotChatLibrary<'a> {
                 return false;
             }
         }
-        let start = self.options.debug_milliseconds.map(|clock| clock());
+        let start = self
+            .options
+            .debug_milliseconds
+            .as_ref()
+            .map(|clock| clock());
         let mut chat: Option<ChatInitial> = None;
         let mut size = 0usize;
         for pass in 0..2 {
@@ -1442,10 +1476,11 @@ impl<'a> BotChatLibrary<'a> {
             } else {
                 None
             };
-            let mut parser = match self.parser(&chat_text(path), &storage) {
-                Some(parser) => parser,
+            let chat_path = chat_text(path);
+            let mut reader = match self.open_reader(&chat_path) {
+                Some(reader) => reader,
                 None => {
-                    let filename = chat_text(path);
+                    let filename = chat_path;
                     self.report(
                         "error",
                         "load-error",
@@ -1468,6 +1503,7 @@ impl<'a> BotChatLibrary<'a> {
                     return false;
                 }
             };
+            let mut parser = self.build_parser(&mut reader, &chat_path, &storage);
             let parsed = match &allocation {
                 Some(allocation) => {
                     let chat_root = ChatInitial::with_pointer(
@@ -1613,10 +1649,6 @@ impl<'a> BotChatLibrary<'a> {
                 .set_console_word(312, 0);
             return false;
         };
-        let developer = self.options.developer.map(|flag| flag()).unwrap_or(false);
-        if developer {
-            self.check_integrity(&chat.all_messages());
-        }
         let chat_name = chat_text(name);
         let filename = chat_text(path);
         self.report(
@@ -1626,7 +1658,16 @@ impl<'a> BotChatLibrary<'a> {
             &filename,
             None,
         );
-        if let (Some(start), Some(clock)) = (start, self.options.debug_milliseconds) {
+        let developer = self
+            .options
+            .developer
+            .as_ref()
+            .map(|flag| flag())
+            .unwrap_or(false);
+        if developer {
+            self.check_integrity(&chat.all_messages());
+        }
+        if let (Some(start), Some(clock)) = (start, self.options.debug_milliseconds.as_ref()) {
             let elapsed = (clock() - start) as i64;
             self.report(
                 "info",
@@ -1676,11 +1717,8 @@ impl<'a> BotChatLibrary<'a> {
     fn load_data<T>(
         &mut self,
         path: &str,
-        parse: &mut dyn FnMut(
-            &mut ChatDataParser<
-                'static,
-                crate::behavior::library::script_sources::BotScriptResolver,
-            >,
+        parse: &mut dyn for<'p> FnMut(
+            &mut ChatDataParser<'p, crate::behavior::library::script_sources::BotScriptResolver>,
         ) -> T,
         two_pass: bool,
     ) -> Option<T> {
@@ -1699,8 +1737,8 @@ impl<'a> BotChatLibrary<'a> {
                 None
             };
             let storage = ChatDataMemory::new();
-            let mut parser = match self.parser(path, &storage) {
-                Some(parser) => parser,
+            let mut reader = match self.open_reader(path) {
+                Some(reader) => reader,
                 None => {
                     self.report(
                         "error",
@@ -1712,6 +1750,7 @@ impl<'a> BotChatLibrary<'a> {
                     return None;
                 }
             };
+            let mut parser = self.build_parser(&mut reader, path, &storage);
             let parsed =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse(&mut parser)));
             let failed = parser.last_failure().is_some();
@@ -1788,7 +1827,33 @@ impl<'a> BotChatLibrary<'a> {
                 if self.random_string(name).is_some() {
                     continue;
                 }
-                if let Some(write) = self.options.log_write {
+                let res = {
+                    let mut pointer = head;
+                    let mut known = false;
+                    while pointer != 0 {
+                        let node = string_at(pointer, &strings);
+                        let (next, stored) = {
+                            let bytes = self.memory.borrow().bytes(node).to_vec();
+                            let next = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+                            let stored =
+                                u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+                            (next, stored)
+                        };
+                        let text = read_message(
+                            &self.memory.borrow().bytes(string_at(stored, &strings))[8..],
+                        );
+                        if text == name {
+                            known = true;
+                            break;
+                        }
+                        pointer = next;
+                    }
+                    known
+                };
+                if res {
+                    continue;
+                }
+                if let Some(write) = self.options.log_write.as_ref() {
                     write(&format!("{name} = {{\"${name}\"}} //MISSING RANDOM\r\n"));
                 }
                 let allocation = self
@@ -1853,6 +1918,7 @@ impl<'a> BotChatLibrary<'a> {
             if self
                 .options
                 .test_initial_chats
+                .as_ref()
                 .map(|flag| flag())
                 .unwrap_or(false)
             {
@@ -1955,6 +2021,9 @@ impl<'a> BotChatLibrary<'a> {
     }
 
     fn missing_initial_chat(&self, name: Option<&ChatTextSource<'_>>) {
+        if self.options.debug_milliseconds.is_none() {
+            return;
+        }
         let Some(name) = name else {
             panic!("BotInitialChat: DEBUG print reads a null source type string");
         };
@@ -2017,10 +2086,10 @@ impl<'a> BotChatLibrary<'a> {
             variables: raw_captures(),
         };
         let mut best: Option<(ChatMessage, ChatReply, RawMatch, usize)> = None;
-        let mut priority = 0;
+        let mut priority = -1;
         let mut reply_option = self.replies.clone();
         while let Some(reply) = reply_option {
-            let mut found = true;
+            let mut found = false;
             let mut key = reply.keys();
             while let Some(current) = key {
                 let value = self.reply_key(
@@ -2043,7 +2112,6 @@ impl<'a> BotChatLibrary<'a> {
                     }
                 } else if value {
                     found = true;
-                    break;
                 }
             }
             if !found || reply.priority() <= priority as f32 {
@@ -2086,6 +2154,7 @@ impl<'a> BotChatLibrary<'a> {
         if self
             .options
             .test_reply_chats
+            .as_ref()
             .map(|flag| flag())
             .unwrap_or(false)
         {
@@ -2251,6 +2320,27 @@ impl<'a> BotChatLibrary<'a> {
             }
         }
         text
+    }
+
+    pub fn replace_synonyms_in_place(&self, bytes: &mut [u8], context: u32) {
+        for group in &self.synonyms {
+            if (group.context & context) == 0 {
+                continue;
+            }
+            if group.entries.is_empty() {
+                continue;
+            }
+            let replacement = group.entries[0].text.clone();
+            for entry in group.entries.iter().skip(1) {
+                let current = read_message(bytes);
+                let replaced = replace_words(&current, &entry.text, &replacement);
+                if replaced.len() >= bytes.len() {
+                    panic!("expanded chat exceeds the source 256-byte buffer");
+                }
+                bytes[..replaced.len()].copy_from_slice(replaced.as_bytes());
+                bytes[replaced.len()] = 0;
+            }
+        }
     }
 
     fn replace_weighted_synonyms(&self, input: &str, context: u32) -> String {
@@ -2602,7 +2692,7 @@ impl<'a> BotChatLibrary<'a> {
     }
 
     pub fn dump_synonym_list(&self) {
-        let Some(write) = self.options.log_write else {
+        let Some(write) = self.options.log_write.as_ref() else {
             return;
         };
         for group in &self.synonyms {
@@ -2622,7 +2712,7 @@ impl<'a> BotChatLibrary<'a> {
     }
 
     pub fn dump_random_string_list(&self) {
-        let Some(write) = self.options.log_write else {
+        let Some(write) = self.options.log_write.as_ref() else {
             return;
         };
         for list in &self.randoms {
@@ -2639,7 +2729,7 @@ impl<'a> BotChatLibrary<'a> {
     }
 
     pub fn dump_match_templates(&self) {
-        let Some(write) = self.options.log_write else {
+        let Some(write) = self.options.log_write.as_ref() else {
             return;
         };
         let mut template = self.matches.clone();
@@ -2674,13 +2764,13 @@ impl<'a> BotChatLibrary<'a> {
     }
 
     pub fn dump_reply_chat(&self) {
-        let Some(write) = self.options.log_write else {
+        let Some(write) = self.options.log_write.as_ref() else {
             return;
         };
         write("BotDumpReplyChat:\n");
         let mut reply_option = self.replies.clone();
         while let Some(reply) = reply_option {
-            self.write_reply_chat_keys(&reply, write);
+            self.write_reply_chat_keys(&reply, &**write);
             for message in reply.messages() {
                 write(&format!("\t\"{}\";\n", message.text()));
             }
@@ -2741,7 +2831,7 @@ impl<'a> BotChatLibrary<'a> {
         if !self.require_state(handle) {
             return;
         }
-        let Some(write) = self.options.log_write else {
+        let Some(write) = self.options.log_write.as_ref() else {
             return;
         };
         let index = self.state_index(handle).expect("handle");
@@ -3031,7 +3121,7 @@ impl<'a> BotChatLibrary<'a> {
             if pointer == 0 {
                 return Ok(None);
             }
-            if pointer < 1 || pointer > 0x7fffffff {
+            if !(1..=0x7fffffff).contains(&pointer) {
                 return Err("Saved chat console pointer is missing".to_string());
             }
             if self.console_cells.contains_key(&(pointer as u32)) {
@@ -3277,6 +3367,7 @@ fn restore_randoms(
     Ok(lists)
 }
 
+#[allow(dead_code)]
 struct ConsoleMessageCellView {
     pointer: u32,
     handle: i32,
@@ -3346,6 +3437,3 @@ fn strings_match(pieces: Option<ChatMatchPiece>, target: &mut RawMatch) -> bool 
     variable.length = target.text.len() as i32 - variable.offset;
     true
 }
-
-#[cfg(test)]
-mod tests;

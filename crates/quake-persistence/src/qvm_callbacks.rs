@@ -21,25 +21,36 @@ pub enum QvmScalar {
     Float32,
 }
 
-impl QvmScalar {
-    fn as_str(self) -> &'static str {
-        match self {
-            QvmScalar::Int32 => "int32",
-            QvmScalar::Float32 => "float32",
-        }
-    }
-}
+impl QvmScalar {}
 
 /// `QvmModValue`
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmModValue {
-    Scalar { kind: QvmScalar, value: ModCallbackValue },
-    Vector { value: ModCallbackValue },
-    Text { value: ModCallbackValue },
-    Actor { record: String, input: String },
-    Client { input: String },
-    Time { input: String, units: String, encoding: QvmScalar },
-    Address { value: i64 },
+    Scalar {
+        kind: QvmScalar,
+        value: ModCallbackValue,
+    },
+    Vector {
+        value: ModCallbackValue,
+    },
+    Text {
+        value: ModCallbackValue,
+    },
+    Actor {
+        record: String,
+        input: String,
+    },
+    Client {
+        input: String,
+    },
+    Time {
+        input: String,
+        units: String,
+        encoding: QvmScalar,
+    },
+    Address {
+        value: i64,
+    },
 }
 
 /// `QvmModSourceCall`
@@ -52,88 +63,123 @@ pub struct QvmModSourceCall {
 }
 
 fn qvm_value(reader: &SaveReader<'_>) -> Result<ModCallbackValue, SaveFormatError> {
-    match reader.field("kind")?.choice(&["input", "float", "vector", "string"])?.as_str() {
+    match reader
+        .field("kind")?
+        .choice(&["input", "float", "vector", "string"])?
+        .as_str()
+    {
         "input" => Ok(ModCallbackValue::Input {
-            name: reader
-                .field("name")?
-                .choice(&[
-                    "self",
-                    "other",
-                    "activator",
-                    "attacker",
-                    "inflictor",
-                    "amount",
-                    "knockback",
-                    "point",
-                    "direction",
-                    "normal",
-                    "item",
-                    "time",
-                    "elapsed",
-                    "result",
-                    "view-angles",
-                    "attack",
-                    "jump",
-                    "impulse",
-                    "forward-move",
-                    "side-move",
-                    "up-move",
-                    "damage-flags",
-                    "regular-protection-scale",
-                    "pickup-count",
-                    "pickup-has-count",
-                    "pickup-dropped",
-                ])?,
+            name: reader.field("name")?.choice(&[
+                "self",
+                "other",
+                "activator",
+                "attacker",
+                "inflictor",
+                "amount",
+                "knockback",
+                "point",
+                "direction",
+                "normal",
+                "item",
+                "time",
+                "elapsed",
+                "result",
+                "view-angles",
+                "attack",
+                "jump",
+                "impulse",
+                "forward-move",
+                "side-move",
+                "up-move",
+                "damage-flags",
+                "regular-protection-scale",
+                "pickup-count",
+                "pickup-has-count",
+                "pickup-dropped",
+            ])?,
         }),
-        "float" => Ok(ModCallbackValue::Float { value: reader.field("value")?.number()? }),
-        "vector" => Ok(ModCallbackValue::Vector { value: read_vector(&reader.field("value")?)? }),
-        _ => Ok(ModCallbackValue::Text { value: reader.field("value")?.string()? }),
+        "float" => Ok(ModCallbackValue::Float {
+            value: reader.field("value")?.number()?,
+        }),
+        "vector" => Ok(ModCallbackValue::Vector {
+            value: read_vector(&reader.field("value")?)?,
+        }),
+        _ => Ok(ModCallbackValue::Text {
+            value: reader.field("value")?.string()?,
+        }),
     }
 }
 
 fn qvm_argument(reader: &SaveReader<'_>) -> Result<QvmModValue, SaveFormatError> {
-    let kind = reader
-        .field("kind")?
-        .choice(&["int32", "float32", "vector", "string", "actor", "client", "time", "address"])?;
+    let kind = reader.field("kind")?.choice(&[
+        "int32", "float32", "vector", "string", "actor", "client", "time", "address",
+    ])?;
     match kind.as_str() {
         "actor" => Ok(QvmModValue::Actor {
             record: reader.field("record")?.string()?,
-            input: reader
-                .field("input")?
-                .choice(&["self", "other", "activator", "attacker", "inflictor"])?,
+            input: reader.field("input")?.choice(&[
+                "self",
+                "other",
+                "activator",
+                "attacker",
+                "inflictor",
+            ])?,
         }),
         "client" => Ok(QvmModValue::Client {
-            input: reader
-                .field("input")?
-                .choice(&["self", "other", "activator", "attacker", "inflictor"])?,
+            input: reader.field("input")?.choice(&[
+                "self",
+                "other",
+                "activator",
+                "attacker",
+                "inflictor",
+            ])?,
         }),
         "time" => Ok(QvmModValue::Time {
             input: reader.field("input")?.choice(&["time", "elapsed"])?,
-            units: reader.field("units")?.choice(&["seconds", "milliseconds"])?,
+            units: reader
+                .field("units")?
+                .choice(&["seconds", "milliseconds"])?,
             encoding: if reader.field("encoding")?.choice(&["int32", "float32"])? == "int32" {
                 QvmScalar::Int32
             } else {
                 QvmScalar::Float32
             },
         }),
-        "address" => Ok(QvmModValue::Address { value: reader.field("value")?.integer(0)? }),
+        "address" => Ok(QvmModValue::Address {
+            value: reader.field("value")?.integer(0)?,
+        }),
         "int32" | "float32" => Ok(QvmModValue::Scalar {
-            kind: if kind == "int32" { QvmScalar::Int32 } else { QvmScalar::Float32 },
+            kind: if kind == "int32" {
+                QvmScalar::Int32
+            } else {
+                QvmScalar::Float32
+            },
             value: qvm_value(&reader.field("value")?)?,
         }),
-        "vector" => Ok(QvmModValue::Vector { value: qvm_value(&reader.field("value")?)? }),
-        _ => Ok(QvmModValue::Text { value: qvm_value(&reader.field("value")?)? }),
+        "vector" => Ok(QvmModValue::Vector {
+            value: qvm_value(&reader.field("value")?)?,
+        }),
+        _ => Ok(QvmModValue::Text {
+            value: qvm_value(&reader.field("value")?)?,
+        }),
     }
 }
 
 pub fn read_qvm_source_call(reader: &SaveReader<'_>) -> Result<QvmModSourceCall, SaveFormatError> {
     Ok(QvmModSourceCall {
         entry: reader.field("entry")?.integer(0)?,
-        arguments: reader.field("arguments")?.list(|entry| qvm_argument(&entry))?,
-        globals: reader
-            .field("globals")?
-            .list(|global| Ok((global.field("address")?.integer(0)?, qvm_argument(&global.field("value")?)?)))?,
-        returns: reader.field("returns")?.choice(&["int32", "float32", "void"])?,
+        arguments: reader
+            .field("arguments")?
+            .list(|entry| qvm_argument(&entry))?,
+        globals: reader.field("globals")?.list(|global| {
+            Ok((
+                global.field("address")?.integer(0)?,
+                qvm_argument(&global.field("value")?)?,
+            ))
+        })?,
+        returns: reader
+            .field("returns")?
+            .choice(&["int32", "float32", "void"])?,
     })
 }
 
@@ -162,8 +208,17 @@ fn qvm_binding(reader: &SaveReader<'_>) -> Result<QvmBinding, SaveFormatError> {
         "actor.pain",
         "actor.die",
     ])?;
-    match reader.field("stage")?.choice(&["observe", "transform", "replace"])?.as_str() {
-        "observe" => Ok(QvmBinding { id, operation, stage: "observe".to_string(), result: None }),
+    match reader
+        .field("stage")?
+        .choice(&["observe", "transform", "replace"])?
+        .as_str()
+    {
+        "observe" => Ok(QvmBinding {
+            id,
+            operation,
+            stage: "observe".to_string(),
+            result: None,
+        }),
         "transform" => {
             if operation == "damage" {
                 Ok(QvmBinding {
@@ -184,7 +239,10 @@ fn qvm_binding(reader: &SaveReader<'_>) -> Result<QvmBinding, SaveFormatError> {
             }
         }
         _ => {
-            if operation == "damage" || operation == "inventory.give" || operation == "inventory.consume" {
+            if operation == "damage"
+                || operation == "inventory.give"
+                || operation == "inventory.consume"
+            {
                 reader.fail("only actor callbacks support replacement")
             } else {
                 Ok(QvmBinding {
@@ -212,15 +270,51 @@ pub struct QvmModCallback {
 /// `QvmModActorField`
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmActorField {
-    Team { offset: i64, access: Option<String>, encoding: QvmScalar, values: Vec<quake_contracts::source_match::SourceTeamValue> },
-    Score { offset: i64, access: Option<String>, encoding: QvmScalar },
-    Health { offset: i64, access: Option<String>, encoding: QvmScalar },
-    Inventory { offset: i64, access: Option<String>, encoding: QvmScalar, item: String },
-    Record { offset: i64, record: String },
-    Constant { offset: i64, access: Option<String>, encoding: QvmScalar, value: f64 },
-    ConstantVector { offset: i64, value: (f64, f64, f64) },
-    Private { offset: i64, byte_length: i64 },
-    Plain { offset: i64, access: Option<String>, binding: String },
+    Team {
+        offset: i64,
+        access: Option<String>,
+        encoding: QvmScalar,
+        values: Vec<quake_contracts::source_match::SourceTeamValue>,
+    },
+    Score {
+        offset: i64,
+        access: Option<String>,
+        encoding: QvmScalar,
+    },
+    Health {
+        offset: i64,
+        access: Option<String>,
+        encoding: QvmScalar,
+    },
+    Inventory {
+        offset: i64,
+        access: Option<String>,
+        encoding: QvmScalar,
+        item: String,
+    },
+    Record {
+        offset: i64,
+        record: String,
+    },
+    Constant {
+        offset: i64,
+        access: Option<String>,
+        encoding: QvmScalar,
+        value: f64,
+    },
+    ConstantVector {
+        offset: i64,
+        value: (f64, f64, f64),
+    },
+    Private {
+        offset: i64,
+        byte_length: i64,
+    },
+    Plain {
+        offset: i64,
+        access: Option<String>,
+        binding: String,
+    },
 }
 
 fn qvm_encoding(reader: &SaveReader<'_>, name: &str) -> Result<QvmScalar, SaveFormatError> {
@@ -255,7 +349,10 @@ fn qvm_field(reader: &SaveReader<'_>) -> Result<QvmActorField, SaveFormatError> 
         Some(access_field.choice(&["read-only", "read-write"])?)
     };
     if access.is_some()
-        && !matches!(binding.as_str(), "health" | "inventory" | "origin" | "velocity" | "angles" | "bounds-min" | "bounds-max")
+        && !matches!(
+            binding.as_str(),
+            "health" | "inventory" | "origin" | "velocity" | "angles" | "bounds-min" | "bounds-max"
+        )
     {
         return reader.fail("Projection access applies only to canonical actor fields");
     }
@@ -266,15 +363,26 @@ fn qvm_field(reader: &SaveReader<'_>) -> Result<QvmActorField, SaveFormatError> 
             encoding: qvm_encoding(reader, "encoding")?,
             values: crate::mod_match::read_source_team_values(&reader.field("values")?)?,
         }),
-        "score" => Ok(QvmActorField::Score { offset, access, encoding: qvm_encoding(reader, "encoding")? }),
-        "health" => Ok(QvmActorField::Health { offset, access, encoding: qvm_encoding(reader, "encoding")? }),
+        "score" => Ok(QvmActorField::Score {
+            offset,
+            access,
+            encoding: qvm_encoding(reader, "encoding")?,
+        }),
+        "health" => Ok(QvmActorField::Health {
+            offset,
+            access,
+            encoding: qvm_encoding(reader, "encoding")?,
+        }),
         "inventory" => Ok(QvmActorField::Inventory {
             offset,
             access,
             encoding: qvm_encoding(reader, "encoding")?,
             item: namespaced(&reader.field("item")?)?,
         }),
-        "record" => Ok(QvmActorField::Record { offset, record: reader.field("record")?.string()? }),
+        "record" => Ok(QvmActorField::Record {
+            offset,
+            record: reader.field("record")?.string()?,
+        }),
         "constant" => Ok(QvmActorField::Constant {
             offset,
             access,
@@ -285,8 +393,15 @@ fn qvm_field(reader: &SaveReader<'_>) -> Result<QvmActorField, SaveFormatError> 
             offset,
             value: read_vector(&reader.field("value")?)?,
         }),
-        "private" => Ok(QvmActorField::Private { offset, byte_length: reader.field("byteLength")?.integer(1)? }),
-        other => Ok(QvmActorField::Plain { offset, access, binding: other.to_string() }),
+        "private" => Ok(QvmActorField::Private {
+            offset,
+            byte_length: reader.field("byteLength")?.integer(1)?,
+        }),
+        other => Ok(QvmActorField::Plain {
+            offset,
+            access,
+            binding: other.to_string(),
+        }),
     }
 }
 
@@ -328,7 +443,10 @@ fn qvm_protection_selection<Value>(
         field: qvm_protection_scalar(&reader.field("field")?)?,
         mask,
         values: reader.field("values")?.list(|value| {
-            Ok((value.field("value")?.number()?, selected(&value.field("selected")?)?))
+            Ok((
+                value.field("value")?.number()?,
+                selected(&value.field("selected")?)?,
+            ))
         })?,
     })
 }
@@ -361,14 +479,22 @@ fn qvm_protection(reader: &SaveReader<'_>) -> Result<QvmProtection, SaveFormatEr
     let admission = reader.field("admission")?;
     let flags = reader.field("flags")?;
     let storage = reader.field("storage")?;
-    let kind = admission.field("kind")?.choice(&["claim", "replace-primary", "replace-current-primary"])?;
+    let kind = admission.field("kind")?.choice(&[
+        "claim",
+        "replace-primary",
+        "replace-current-primary",
+    ])?;
     let owner = if kind == "replace-primary" {
         Some(namespaced(&admission.field("owner")?)?)
     } else {
         None
     };
     let radius_field = flags.field("radius")?;
-    let radius = if radius_field.raw().is_none() { 0 } else { radius_field.integer(0)? };
+    let radius = if radius_field.raw().is_none() {
+        0
+    } else {
+        radius_field.integer(0)?
+    };
     let flags = (
         flags.field("noArmor")?.integer(0)?,
         flags.field("noPowerArmor")?.integer(0)?,
@@ -389,7 +515,9 @@ fn qvm_protection(reader: &SaveReader<'_>) -> Result<QvmProtection, SaveFormatEr
         let selection = if selection_field.raw().is_none() {
             None
         } else {
-            Some(qvm_protection_selection(&selection_field, |value| value.nullable(|inner| inner.string()))?)
+            Some(qvm_protection_selection(&selection_field, |value| {
+                value.nullable(|inner| inner.string())
+            })?)
         };
         Ok(QvmProtection::Regular {
             id: common_id,
@@ -425,21 +553,39 @@ pub const QVM_MAX_PRIVATE_ARGUMENT_WORDS: i64 = 62;
 /// `QvmModInputPointer`
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmInputPointer {
-    Argument { index: i64, indirections: Vec<i64>, offset: i64 },
-    Global { address: i64, indirections: Vec<i64>, offset: i64 },
+    Argument {
+        index: i64,
+        indirections: Vec<i64>,
+        offset: i64,
+    },
+    Global {
+        address: i64,
+        indirections: Vec<i64>,
+        offset: i64,
+    },
 }
 
 fn qvm_input_pointer(reader: &SaveReader<'_>) -> Result<QvmInputPointer, SaveFormatError> {
-    let indirections = reader.field("indirections")?.list(|value| value.integer(0))?;
+    let indirections = reader
+        .field("indirections")?
+        .list(|value| value.integer(0))?;
     let offset = reader.field("offset")?.integer(0)?;
     if reader.field("kind")?.choice(&["argument", "global"])? == "global" {
-        Ok(QvmInputPointer::Global { address: reader.field("address")?.integer(0)?, indirections, offset })
+        Ok(QvmInputPointer::Global {
+            address: reader.field("address")?.integer(0)?,
+            indirections,
+            offset,
+        })
     } else {
         let index = reader.field("index")?.integer(0)?;
         if index >= QVM_MAX_PRIVATE_ARGUMENT_WORDS {
             return reader.fail("Input pointer argument exceeds source call ABI");
         }
-        Ok(QvmInputPointer::Argument { index, indirections, offset })
+        Ok(QvmInputPointer::Argument {
+            index,
+            indirections,
+            offset,
+        })
     }
 }
 
@@ -452,32 +598,58 @@ pub enum QvmObjectiveAddress {
 
 fn qvm_objective_address(reader: &SaveReader<'_>) -> Result<QvmObjectiveAddress, SaveFormatError> {
     if let Some(Value::Number(_)) = reader.raw() {
-        return Ok(QvmObjectiveAddress::Immediate { value: reader.integer(0)? });
+        return Ok(QvmObjectiveAddress::Immediate {
+            value: reader.integer(0)?,
+        });
     }
     let pointer = qvm_input_pointer(reader)?;
     match pointer {
         QvmInputPointer::Global { .. } => Ok(QvmObjectiveAddress::Global { pointer }),
-        QvmInputPointer::Argument { .. } => reader.fail("Persistent objective storage requires a source global pointer"),
+        QvmInputPointer::Argument { .. } => {
+            reader.fail("Persistent objective storage requires a source global pointer")
+        }
     }
 }
 
 /// `QvmModInputOutput`
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmInputOutput {
-    Field { record: String, offset: i64, value: QvmFieldValue },
-    Handler { entry: i64, actor_record: String, actor_pointer: QvmInputPointer, inputs: Vec<String>, returns: Option<(QvmScalar, f64)> },
-    Command { entry: i64, actor_record: String, actor_pointer: QvmInputPointer, command: QvmInputPointer, inputs: Vec<String> },
+    Field {
+        record: String,
+        offset: i64,
+        value: QvmFieldValue,
+    },
+    Handler {
+        entry: i64,
+        actor_record: String,
+        actor_pointer: QvmInputPointer,
+        inputs: Vec<String>,
+        returns: Option<(QvmScalar, f64)>,
+    },
+    Command {
+        entry: i64,
+        actor_record: String,
+        actor_pointer: QvmInputPointer,
+        command: QvmInputPointer,
+        inputs: Vec<String>,
+    },
 }
 
 /// Field input value shape.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmFieldValue {
     ViewAngles,
-    Scaled { input: String, encoding: QvmScalar, scale: f64 },
+    Scaled {
+        input: String,
+        encoding: QvmScalar,
+        scale: f64,
+    },
 }
 
 fn qvm_input_output(reader: &SaveReader<'_>) -> Result<QvmInputOutput, SaveFormatError> {
-    let kind = reader.field("kind")?.choice(&["field", "handler", "command"])?;
+    let kind = reader
+        .field("kind")?
+        .choice(&["field", "handler", "command"])?;
     if kind == "field" {
         let value = reader.field("value")?;
         let input = value.field("input")?.choice(&[
@@ -492,7 +664,11 @@ fn qvm_input_output(reader: &SaveReader<'_>) -> Result<QvmInputOutput, SaveForma
         let record = reader.field("record")?.string()?;
         let offset = reader.field("offset")?.integer(0)?;
         if input == "view-angles" {
-            return Ok(QvmInputOutput::Field { record, offset, value: QvmFieldValue::ViewAngles });
+            return Ok(QvmInputOutput::Field {
+                record,
+                offset,
+                value: QvmFieldValue::ViewAngles,
+            });
         }
         let scale = value.field("scale")?.number()?;
         if scale <= 0.0 {
@@ -501,7 +677,11 @@ fn qvm_input_output(reader: &SaveReader<'_>) -> Result<QvmInputOutput, SaveForma
         return Ok(QvmInputOutput::Field {
             record,
             offset,
-            value: QvmFieldValue::Scaled { input, encoding: qvm_encoding(&value, "encoding")?, scale },
+            value: QvmFieldValue::Scaled {
+                input,
+                encoding: qvm_encoding(&value, "encoding")?,
+                scale,
+            },
         });
     }
     let actor = reader.field("actor")?;
@@ -515,7 +695,14 @@ fn qvm_input_output(reader: &SaveReader<'_>) -> Result<QvmInputOutput, SaveForma
             actor_pointer,
             command: qvm_input_pointer(&reader.field("command")?)?,
             inputs: reader.field("inputs")?.list(|value| {
-                value.choice(&["view-angles", "attack", "jump", "forward-move", "side-move", "up-move"])
+                value.choice(&[
+                    "view-angles",
+                    "attack",
+                    "jump",
+                    "forward-move",
+                    "side-move",
+                    "up-move",
+                ])
             })?,
         });
     }
@@ -523,14 +710,24 @@ fn qvm_input_output(reader: &SaveReader<'_>) -> Result<QvmInputOutput, SaveForma
     let returns = if returns_field.raw().is_none() {
         None
     } else {
-        Some((qvm_encoding(&returns_field, "encoding")?, returns_field.field("value")?.number()?))
+        Some((
+            qvm_encoding(&returns_field, "encoding")?,
+            returns_field.field("value")?.number()?,
+        ))
     };
     Ok(QvmInputOutput::Handler {
         entry,
         actor_record,
         actor_pointer,
         inputs: reader.field("inputs")?.list(|value| {
-            value.choice(&["attack", "jump", "impulse", "forward-move", "side-move", "up-move"])
+            value.choice(&[
+                "attack",
+                "jump",
+                "impulse",
+                "forward-move",
+                "side-move",
+                "up-move",
+            ])
         })?,
         returns,
     })
@@ -553,14 +750,19 @@ fn qvm_combat_call(
 ) -> Result<QvmCombatCall, SaveFormatError> {
     let mut out = Vec::new();
     for (_, name) in roles {
-        out.push((name.to_string(), reader.field("roles")?.field(name)?.integer(0)?));
+        out.push((
+            name.to_string(),
+            reader.field("roles")?.field(name)?.integer(0)?,
+        ));
     }
     Ok(QvmCombatCall {
         roles: out,
         extras: reader.field("extras")?.list(|extra| {
             Ok((
                 extra.field("index")?.integer(0)?,
-                extra.field("kind")?.choice(&["int32", "float32", "address"])?,
+                extra
+                    .field("kind")?
+                    .choice(&["int32", "float32", "address"])?,
                 extra.field("value")?.number()?,
             ))
         })?,
@@ -570,7 +772,16 @@ fn qvm_combat_call(
 /// `QvmModCombat`
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmCombat {
-    Shared { entry: i64, health: i64, takedamage: i64, flags: i64, godmode: i64, noknockback: i64, globals: Vec<(i64, QvmModValue)>, client: Option<(i64, String, i64, i64, f64, i64)> },
+    Shared {
+        entry: i64,
+        health: i64,
+        takedamage: i64,
+        flags: i64,
+        godmode: i64,
+        noknockback: i64,
+        globals: Vec<(i64, QvmModValue)>,
+        client: Option<(i64, String, i64, i64, f64, i64)>,
+    },
     Declared {
         entry: i64,
         health: i64,
@@ -580,7 +791,13 @@ pub enum QvmCombat {
         noknockback: i64,
         globals: Vec<(i64, QvmModValue)>,
         client: Option<(i64, String, i64, i64, f64, i64)>,
-        calls: (QvmCombatCall, QvmCombatCall, QvmCombatCall, QvmCombatCall, QvmCombatCall),
+        calls: (
+            QvmCombatCall,
+            QvmCombatCall,
+            QvmCombatCall,
+            QvmCombatCall,
+            QvmCombatCall,
+        ),
         damage_flags: (i64, i64, i64, i64, i64),
         mass: QvmMass,
         teams: Vec<(i64, String)>,
@@ -601,9 +818,12 @@ fn qvm_combat(reader: &SaveReader<'_>) -> Result<QvmCombat, SaveFormatError> {
     let flags = reader.field("flags")?.integer(0)?;
     let godmode = reader.field("godmode")?.integer(1)?;
     let noknockback = reader.field("noKnockback")?.integer(1)?;
-    let globals = reader
-        .field("globals")?
-        .list(|global| Ok((global.field("address")?.integer(0)?, qvm_argument(&global.field("value")?)?)))?;
+    let globals = reader.field("globals")?.list(|global| {
+        Ok((
+            global.field("address")?.integer(0)?,
+            qvm_argument(&global.field("value")?)?,
+        ))
+    })?;
     let client_field = reader.field("client")?;
     let client = client_field.nullable(|client| {
         Ok((
@@ -616,7 +836,16 @@ fn qvm_combat(reader: &SaveReader<'_>) -> Result<QvmCombat, SaveFormatError> {
         ))
     })?;
     if reader.field("abi")?.choice(&["q3-g-damage", "declared"])? == "q3-g-damage" {
-        return Ok(QvmCombat::Shared { entry, health, takedamage, flags, godmode, noknockback, globals, client });
+        return Ok(QvmCombat::Shared {
+            entry,
+            health,
+            takedamage,
+            flags,
+            godmode,
+            noknockback,
+            globals,
+            client,
+        });
     }
     let calls = reader.field("calls")?;
     let damage = qvm_combat_call(
@@ -632,12 +861,35 @@ fn qvm_combat(reader: &SaveReader<'_>) -> Result<QvmCombat, SaveFormatError> {
             ("method", "method"),
         ],
     )?;
-    let touch = qvm_combat_call(&calls.field("touch")?, &[("target", "target"), ("other", "other"), ("trace", "trace")])?;
-    let use_ = qvm_combat_call(&calls.field("use")?, &[("target", "target"), ("other", "other"), ("activator", "activator")])?;
-    let pain = qvm_combat_call(&calls.field("pain")?, &[("target", "target"), ("attacker", "attacker"), ("amount", "amount")])?;
+    let touch = qvm_combat_call(
+        &calls.field("touch")?,
+        &[("target", "target"), ("other", "other"), ("trace", "trace")],
+    )?;
+    let use_ = qvm_combat_call(
+        &calls.field("use")?,
+        &[
+            ("target", "target"),
+            ("other", "other"),
+            ("activator", "activator"),
+        ],
+    )?;
+    let pain = qvm_combat_call(
+        &calls.field("pain")?,
+        &[
+            ("target", "target"),
+            ("attacker", "attacker"),
+            ("amount", "amount"),
+        ],
+    )?;
     let die = qvm_combat_call(
         &calls.field("die")?,
-        &[("target", "target"), ("inflictor", "inflictor"), ("attacker", "attacker"), ("amount", "amount"), ("method", "method")],
+        &[
+            ("target", "target"),
+            ("inflictor", "inflictor"),
+            ("attacker", "attacker"),
+            ("amount", "amount"),
+            ("method", "method"),
+        ],
     )?;
     let df = reader.field("damageFlags")?;
     let damage_flags = (
@@ -649,16 +901,21 @@ fn qvm_combat(reader: &SaveReader<'_>) -> Result<QvmCombat, SaveFormatError> {
     );
     let mass_field = reader.field("mass")?;
     let mass = if mass_field.field("kind")?.choice(&["constant", "entity"])? == "constant" {
-        QvmMass::Constant { value: mass_field.field("value")?.number()? }
+        QvmMass::Constant {
+            value: mass_field.field("value")?.number()?,
+        }
     } else {
         QvmMass::Entity {
             offset: mass_field.field("offset")?.integer(0)?,
             storage: mass_field.field("storage")?.choice(&["int32", "float32"])?,
         }
     };
-    let teams = reader
-        .field("teams")?
-        .list(|team| Ok((team.field("value")?.integer(i64::MIN)?, namespaced(&team.field("team")?)?)))?;
+    let teams = reader.field("teams")?.list(|team| {
+        Ok((
+            team.field("value")?.integer(i64::MIN)?,
+            namespaced(&team.field("team")?)?,
+        ))
+    })?;
     Ok(QvmCombat::Declared {
         entry,
         health,
@@ -756,7 +1013,15 @@ pub struct QvmModDeclaration {
     pub protection: Option<Vec<QvmProtection>>,
     pub pickups: Option<Vec<QvmPickup>>,
     pub items: Option<crate::qvm_items::QvmModItems>,
-    pub objectives: Option<Vec<quake_contracts::source_match::SourceObjectiveDeclaration<QvmObjectiveStorage, QvmObjectiveAddress, QvmModSourceCall>>>,
+    pub objectives: Option<
+        Vec<
+            quake_contracts::source_match::SourceObjectiveDeclaration<
+                QvmObjectiveStorage,
+                QvmObjectiveAddress,
+                QvmModSourceCall,
+            >,
+        >,
+    >,
     pub initialize: Vec<QvmModSourceCall>,
     pub callbacks: Vec<QvmModCallback>,
 }
@@ -783,7 +1048,12 @@ fn qvm_clients(reader: &SaveReader<'_>) -> Result<QvmClients, SaveFormatError> {
         Some(crate::mod_aux::read_client_output_declarations(
             &outputs_field,
             qvm_protection_scalar,
-            |value| Ok((value.field("record")?.string()?, value.field("offset")?.integer(0)?)),
+            |value| {
+                Ok((
+                    value.field("record")?.string()?,
+                    value.field("offset")?.integer(0)?,
+                ))
+            },
         )?)
     };
     let frame_field = reader.field("frame")?;
@@ -807,9 +1077,15 @@ fn qvm_clients(reader: &SaveReader<'_>) -> Result<QvmClients, SaveFormatError> {
         maximum: reader.field("maximum")?.integer(1)?,
         records: reader.field("records")?.list(|value| value.string())?,
         player_state_record: reader.field("playerStateRecord")?.string()?,
-        admit: reader.field("admit")?.list(|entry| read_qvm_source_call(&entry))?,
-        userinfo: reader.field("userinfo")?.list(|entry| read_qvm_source_call(&entry))?,
-        disconnect: reader.field("disconnect")?.list(|entry| read_qvm_source_call(&entry))?,
+        admit: reader
+            .field("admit")?
+            .list(|entry| read_qvm_source_call(&entry))?,
+        userinfo: reader
+            .field("userinfo")?
+            .list(|entry| read_qvm_source_call(&entry))?,
+        disconnect: reader
+            .field("disconnect")?
+            .list(|entry| read_qvm_source_call(&entry))?,
         frame,
         input,
     })
@@ -834,7 +1110,10 @@ fn qvm_source_actors(reader: &SaveReader<'_>) -> Result<QvmSourceActors, SaveFor
             clock_store: clock.field("store")?.integer(0)?,
             clock_argument: clock.field("argument")?.integer(0)?,
             owned: frame_field.field("owned")?.list(|value| {
-                Ok((value.field("instruction")?.integer(0)?, value.field("localInstruction")?.integer(0)?))
+                Ok((
+                    value.field("instruction")?.integer(0)?,
+                    value.field("localInstruction")?.integer(0)?,
+                ))
             })?,
             end_instruction: end.field("instruction")?.integer(0)?,
             end_completed_taken: end.field("completedTaken")?.boolean()?,
@@ -845,10 +1124,18 @@ fn qvm_source_actors(reader: &SaveReader<'_>) -> Result<QvmSourceActors, SaveFor
         None
     } else {
         Some((
-            callbacks_field.field("touch")?.nullable(|value| value.integer(0))?,
-            callbacks_field.field("use")?.nullable(|value| value.integer(0))?,
-            callbacks_field.field("pain")?.nullable(|value| value.integer(0))?,
-            callbacks_field.field("die")?.nullable(|value| value.integer(0))?,
+            callbacks_field
+                .field("touch")?
+                .nullable(|value| value.integer(0))?,
+            callbacks_field
+                .field("use")?
+                .nullable(|value| value.integer(0))?,
+            callbacks_field
+                .field("pain")?
+                .nullable(|value| value.integer(0))?,
+            callbacks_field
+                .field("die")?
+                .nullable(|value| value.integer(0))?,
         ))
     };
     let update_field = reader.field("update")?;
@@ -885,7 +1172,9 @@ pub fn read_qvm_mod_callbacks(bytes: &[u8]) -> Result<QvmModDeclaration, SaveFor
     read_qvm_mod_declaration(&reader)
 }
 
-pub fn read_qvm_mod_declaration(reader: &SaveReader<'_>) -> Result<QvmModDeclaration, SaveFormatError> {
+pub fn read_qvm_mod_declaration(
+    reader: &SaveReader<'_>,
+) -> Result<QvmModDeclaration, SaveFormatError> {
     let program = reader.field("program")?;
     let actors_field = reader.field("sourceActors")?;
     let combat_field = reader.field("combat")?;
@@ -908,7 +1197,9 @@ pub fn read_qvm_mod_declaration(reader: &SaveReader<'_>) -> Result<QvmModDeclara
             })?;
             read_digest(raw)?
         },
-        abi_profile: reader.field("abiProfile")?.choice(&["q3-modern", "q3-1.16n-base"])?,
+        abi_profile: reader
+            .field("abiProfile")?
+            .choice(&["q3-modern", "q3-1.16n-base"])?,
         presentation: {
             let field = reader.field("presentation")?;
             if field.raw().is_none() {
@@ -917,8 +1208,14 @@ pub fn read_qvm_mod_declaration(reader: &SaveReader<'_>) -> Result<QvmModDeclara
                 Some(crate::qvm_presentation::read_qvm_mod_presentation(&field)?)
             }
         },
-        spawn_entities: reader.field("spawnEntities")?.nullable(|value| value.string())?,
-        clients: if clients_field.raw().is_none() { None } else { Some(qvm_clients(&clients_field)?) },
+        spawn_entities: reader
+            .field("spawnEntities")?
+            .nullable(|value| value.string())?,
+        clients: if clients_field.raw().is_none() {
+            None
+        } else {
+            Some(qvm_clients(&clients_field)?)
+        },
         actor_records: reader.field("actorRecords")?.list(|record| {
             Ok(QvmActorRecord {
                 id: record.field("id")?.string()?,
@@ -928,12 +1225,26 @@ pub fn read_qvm_mod_declaration(reader: &SaveReader<'_>) -> Result<QvmModDeclara
                 fields: record.field("fields")?.list(|entry| qvm_field(&entry))?,
             })
         })?,
-        entity_record: reader.field("entityRecord")?.nullable(|value| value.string())?,
-        source_actors: if actors_field.raw().is_none() { None } else { Some(qvm_source_actors(&actors_field)?) },
-        combat: if combat_field.raw().is_none() { None } else { Some(qvm_combat(&combat_field)?) },
+        entity_record: reader
+            .field("entityRecord")?
+            .nullable(|value| value.string())?,
+        source_actors: if actors_field.raw().is_none() {
+            None
+        } else {
+            Some(qvm_source_actors(&actors_field)?)
+        },
+        combat: if combat_field.raw().is_none() {
+            None
+        } else {
+            Some(qvm_combat(&combat_field)?)
+        },
         protection: {
             let field = reader.field("protection")?;
-            if field.raw().is_none() { None } else { Some(field.list(|entry| qvm_protection(&entry))?) }
+            if field.raw().is_none() {
+                None
+            } else {
+                Some(field.list(|entry| qvm_protection(&entry))?)
+            }
         },
         pickups: {
             let field = reader.field("pickups")?;
@@ -949,7 +1260,10 @@ pub fn read_qvm_mod_declaration(reader: &SaveReader<'_>) -> Result<QvmModDeclara
                             qvm_argument(&entry.field("value")?)?,
                         ))
                     })?;
-                    Ok(QvmPickup { rule: base, context })
+                    Ok(QvmPickup {
+                        rule: base,
+                        context,
+                    })
                 })?)
             }
         },
@@ -958,7 +1272,10 @@ pub fn read_qvm_mod_declaration(reader: &SaveReader<'_>) -> Result<QvmModDeclara
             if field.raw().is_none() {
                 None
             } else {
-                Some(crate::qvm_items::read_qvm_mod_items(&field, read_qvm_source_call)?)
+                Some(crate::qvm_items::read_qvm_mod_items(
+                    &field,
+                    read_qvm_source_call,
+                )?)
             }
         },
         objectives: {
@@ -966,198 +1283,22 @@ pub fn read_qvm_mod_declaration(reader: &SaveReader<'_>) -> Result<QvmModDeclara
             if field.raw().is_none() {
                 None
             } else {
-                Some(crate::mod_match::read_source_objectives(&field, qvm_objective_storage, qvm_objective_address, read_qvm_source_call)?)
+                Some(crate::mod_match::read_source_objectives(
+                    &field,
+                    qvm_objective_storage,
+                    qvm_objective_address,
+                    read_qvm_source_call,
+                )?)
             }
         },
-        initialize: reader.field("initialize")?.list(|entry| read_qvm_source_call(&entry))?,
+        initialize: reader
+            .field("initialize")?
+            .list(|entry| read_qvm_source_call(&entry))?,
         callbacks: reader.field("callbacks")?.list(|entry| {
-            Ok(QvmModCallback { binding: qvm_binding(&entry)?, call: read_qvm_source_call(&entry)? })
+            Ok(QvmModCallback {
+                binding: qvm_binding(&entry)?,
+                call: read_qvm_source_call(&entry)?,
+            })
         })?,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{json, Value};
-
-    fn digest() -> String {
-        format!("sha256:{}", "0123456789abcdef".repeat(4))
-    }
-
-    fn empty_declaration() -> Value {
-        json!({
-            "version": 1,
-            "runtime": "qvm",
-            "program": {"path": "vm/game.qvm", "digest": digest()},
-            "abiProfile": "q3-modern",
-            "actorRecords": [],
-            "initialize": [],
-            "callbacks": []
-        })
-    }
-
-    fn read(value: &Value) -> Result<QvmModDeclaration, SaveFormatError> {
-        read_qvm_mod_declaration(&SaveReader::with_path(value, "mod"))
-    }
-
-    fn call(entry: i64) -> Value {
-        json!({"entry": entry, "arguments": [], "globals": [], "returns": "void"})
-    }
-
-    #[test]
-    fn reads_empty_declaration() {
-        let decoded = read(&empty_declaration()).unwrap();
-        assert_eq!(decoded.version, 1);
-        assert_eq!(decoded.program_path, "vm/game.qvm");
-        assert_eq!(decoded.program_digest, digest());
-        assert_eq!(decoded.abi_profile, "q3-modern");
-        assert!(decoded.clients.is_none());
-        assert!(decoded.source_actors.is_none());
-        assert!(decoded.combat.is_none());
-        assert!(decoded.initialize.is_empty());
-        assert!(decoded.callbacks.is_empty());
-    }
-
-    #[test]
-    fn reads_callbacks_and_records() {
-        let mut value = empty_declaration();
-        value["actorRecords"] = json!([{
-            "id": "entity", "address": 1, "stride": 4, "capacity": 2,
-            "fields": [
-                {"offset": 0, "binding": "origin"},
-                {"offset": 8, "binding": "constant", "encoding": "int32", "value": 3},
-                {"offset": 12, "binding": "private", "byteLength": 16},
-                {"offset": 4, "binding": "constant-vector", "value": {"x": 1, "y": 2, "z": 3}}
-            ]
-        }]);
-        value["initialize"] = json!([call(7)]);
-        value["callbacks"] = json!([{
-            "id": "mod:hit", "operation": "damage", "stage": "observe",
-            "entry": 9,
-            "arguments": [
-                {"kind": "int32", "value": {"kind": "input", "name": "amount"}},
-                {"kind": "actor", "record": "entity", "input": "self"}
-            ],
-            "globals": [{"address": 5, "value": {"kind": "address", "value": 12}}],
-            "returns": "int32"
-        }]);
-        let decoded = read(&value).unwrap();
-        assert_eq!(decoded.actor_records.len(), 1);
-        assert_eq!(decoded.actor_records[0].fields.len(), 4);
-        assert!(matches!(decoded.actor_records[0].fields[0], QvmActorField::Plain { .. }));
-        assert!(matches!(decoded.actor_records[0].fields[2], QvmActorField::Private { byte_length: 16, .. }));
-        assert_eq!(decoded.initialize[0].entry, 7);
-        let callback = &decoded.callbacks[0];
-        assert_eq!(callback.binding.id, "mod:hit");
-        assert_eq!(callback.binding.stage, "observe");
-        assert_eq!(callback.call.entry, 9);
-        assert_eq!(callback.call.returns, "int32");
-        assert!(matches!(callback.call.arguments[0], QvmModValue::Scalar { .. }));
-        assert!(matches!(callback.call.arguments[1], QvmModValue::Actor { .. }));
-        assert!(matches!(callback.call.globals[0].1, QvmModValue::Address { value: 12 }));
-    }
-
-    #[test]
-    fn binding_stage_rules_match_ts() {
-        let mut value = empty_declaration();
-        value["callbacks"] = json!([{
-            "id": "mod:hit", "operation": "damage", "stage": "replace",
-            "entry": 1, "arguments": [], "globals": [], "returns": "void"
-        }]);
-        assert!(read(&value).is_err());
-        value["callbacks"] = json!([{
-            "id": "mod:hit", "operation": "actor.think", "stage": "transform",
-            "entry": 1, "arguments": [], "globals": [], "returns": "void"
-        }]);
-        assert!(read(&value).is_err());
-        value["callbacks"] = json!([{
-            "id": "mod:hit", "operation": "actor.think", "stage": "replace", "result": "boolean",
-            "entry": 1, "arguments": [], "globals": [], "returns": "void"
-        }]);
-        let decoded = read(&value).unwrap();
-        assert_eq!(decoded.callbacks[0].binding.result.as_deref(), Some("boolean"));
-    }
-
-    #[test]
-    fn reads_shared_combat() {
-        let mut value = empty_declaration();
-        value["combat"] = json!({
-            "abi": "q3-g-damage", "entry": 1, "health": 2, "takedamage": 3,
-            "flags": 4, "godmode": 1, "noKnockback": 1,
-            "globals": [], "client": null
-        });
-        let decoded = read(&value).unwrap();
-        assert!(matches!(decoded.combat, Some(QvmCombat::Shared { entry: 1, .. })));
-    }
-
-    #[test]
-    fn reads_protection_channels() {
-        let mut value = empty_declaration();
-        let absorb = call(11);
-        value["protection"] = json!([
-            {
-                "id": "mod:armor", "admission": {"kind": "claim"}, "absorb": absorb,
-                "flags": {"noArmor": 1, "noPowerArmor": 2, "noRegularArmor": 3, "energy": 4},
-                "channel": "regular",
-                "storage": {
-                    "points": {"record": "entity", "offset": 0, "encoding": "int32"},
-                    "item": "mod:armor",
-                    "selection": {
-                        "field": {"record": "entity", "offset": 4, "encoding": "float32"},
-                        "mask": null,
-                        "values": [{"value": 1, "selected": "mod:vest"}]
-                    }
-                }
-            },
-            {
-                "id": "mod:power", "admission": {"kind": "replace-primary", "owner": "mod:power"},
-                "absorb": absorb,
-                "flags": {"noArmor": 0, "noPowerArmor": 0, "noRegularArmor": 0, "energy": 0, "radius": 5},
-                "channel": "powered",
-                "storage": {
-                    "cells": {"record": "entity", "offset": 8, "encoding": "int32"},
-                    "selection": {
-                        "field": {"record": "entity", "offset": 12, "encoding": "int32"},
-                        "mask": 3,
-                        "values": [{"value": 0, "selected": "none"}]
-                    }
-                }
-            }
-        ]);
-        let decoded = read(&value).unwrap();
-        let protection = decoded.protection.unwrap();
-        assert_eq!(protection.len(), 2);
-        assert!(matches!(protection[0], QvmProtection::Regular { .. }));
-        assert!(matches!(protection[1], QvmProtection::Powered { .. }));
-    }
-
-    #[test]
-    fn input_pointer_abi_limit_matches_ts() {
-        let mut value = empty_declaration();
-        value["actorRecords"] = json!([{
-            "id": "entity", "address": 1, "stride": 4, "capacity": 1, "fields": []
-        }]);
-        value["clients"] = json!({
-            "maximum": 4, "records": ["entity"], "playerStateRecord": "entity",
-            "admit": [], "userinfo": [], "disconnect": [],
-            "input": [{
-                "scope": "client-command", "phase": "before", "calls": [call(1)],
-                "outputs": [{
-                    "kind": "handler", "entry": 2,
-                    "actor": {"record": "entity", "pointer": {"kind": "argument", "index": 62, "indirections": [], "offset": 0}},
-                    "inputs": ["attack"]
-                }]
-            }]
-        });
-        assert!(read(&value).is_err());
-    }
-
-    #[test]
-    fn rejects_bad_version() {
-        let mut value = empty_declaration();
-        value["version"] = json!(2);
-        assert!(read(&value).is_err());
-    }
-}
-

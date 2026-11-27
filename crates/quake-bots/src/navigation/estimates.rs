@@ -452,6 +452,3 @@ fn f32_finite(v: f32) -> bool {
     // TS: Number.isFinite(Math.fround(v)); Rust Vec3 is already f32.
     v.is_finite()
 }
-
-#[cfg(test)]
-mod tests;

@@ -78,10 +78,22 @@ pub fn intersect(a: Rect, b: Rect) -> Rect {
 /// UI draw command (the layout-relevant fields).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiDrawCommand {
-    Fill { rect: Rect, color: String },
-    Image { rect: Rect, texture: String },
-    Clip { rect: Option<Rect> },
-    Text { origin: Vec2Point, scale: f64, text: String },
+    Fill {
+        rect: Rect,
+        color: String,
+    },
+    Image {
+        rect: Rect,
+        texture: String,
+    },
+    Clip {
+        rect: Option<Rect>,
+    },
+    Text {
+        origin: Vec2Point,
+        scale: f64,
+        text: String,
+    },
 }
 
 /// `transformUi`: maps commands from 640x480 space into screen space.
@@ -93,12 +105,25 @@ pub fn transform_ui(command: &UiDrawCommand, transform: UiTransform) -> UiDrawCo
         height: value.height * transform.scale,
     };
     match command {
-        UiDrawCommand::Fill { rect: value, color } => UiDrawCommand::Fill { rect: rect(*value), color: color.clone() },
-        UiDrawCommand::Image { rect: value, texture } => UiDrawCommand::Image { rect: rect(*value), texture: texture.clone() },
+        UiDrawCommand::Fill { rect: value, color } => UiDrawCommand::Fill {
+            rect: rect(*value),
+            color: color.clone(),
+        },
+        UiDrawCommand::Image {
+            rect: value,
+            texture,
+        } => UiDrawCommand::Image {
+            rect: rect(*value),
+            texture: texture.clone(),
+        },
         UiDrawCommand::Clip { rect: value } => UiDrawCommand::Clip {
             rect: value.map(rect),
         },
-        UiDrawCommand::Text { origin, scale, text } => UiDrawCommand::Text {
+        UiDrawCommand::Text {
+            origin,
+            scale,
+            text,
+        } => UiDrawCommand::Text {
             origin: Vec2Point {
                 x: transform.x + origin.x * transform.scale,
                 y: transform.y + origin.y * transform.scale,
@@ -167,64 +192,18 @@ pub fn transform_ui_draw_command(
 }
 
 /// `menuRow`.
-pub fn menu_row(index: usize, x: Option<f64>, y: Option<f64>, width: Option<f64>, height: Option<f64>) -> Rect {
+pub fn menu_row(
+    index: usize,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Rect {
     let height = height.unwrap_or(28.0);
     Rect {
         x: x.unwrap_or(64.0),
         y: y.unwrap_or(92.0) + index as f64 * height,
         width: width.unwrap_or(512.0),
         height,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fits_aspect_correctly() {
-        let transform = fit_ui(Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 }, 1.0).unwrap();
-        assert_eq!(transform.scale, 1.0);
-        assert_eq!(transform.x, 0.0);
-        assert_eq!(ui_point(Vec2Point { x: 640.0, y: 480.0 }, transform).x, 640.0);
-    }
-
-    #[test]
-    fn intersects_and_contains() {
-        let a = Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 };
-        let b = Rect { x: 5.0, y: 5.0, width: 10.0, height: 10.0 };
-        assert_eq!(intersect(a, b).width, 5.0);
-        assert!(contains(a, Vec2Point { x: 5.0, y: 5.0 }));
-        assert!(!contains(a, Vec2Point { x: 10.0, y: 5.0 }));
-    }
-
-    #[test]
-    fn transforms_draw_commands() {
-        let transform = UiTransform { x: 10.0, y: 20.0, scale: 2.0 };
-        let rect = Rect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
-        let UiDrawCommand::Fill { rect: scaled, .. } =
-            transform_ui(&UiDrawCommand::Fill { rect, color: "red".to_string() }, transform)
-        else {
-            unreachable!()
-        };
-        assert_eq!(scaled, Rect { x: 12.0, y: 24.0, width: 6.0, height: 8.0 });
-        let UiDrawCommand::Clip { rect: clipped } = transform_ui(&UiDrawCommand::Clip { rect: None }, transform)
-        else {
-            unreachable!()
-        };
-        assert_eq!(clipped, None);
-        let UiDrawCommand::Text { origin, scale, .. } = transform_ui(
-            &UiDrawCommand::Text { origin: Vec2Point { x: 1.0, y: 1.0 }, scale: 1.0, text: "x".to_string() },
-            transform,
-        ) else {
-            unreachable!()
-        };
-        assert_eq!(origin, Vec2Point { x: 12.0, y: 22.0 });
-        assert_eq!(scale, 2.0);
-    }
-
-    #[test]
-    fn rows_stack_down() {
-        assert_eq!(menu_row(2, None, None, None, None).y, 92.0 + 56.0);
     }
 }

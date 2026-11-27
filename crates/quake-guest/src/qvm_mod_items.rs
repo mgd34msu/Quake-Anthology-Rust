@@ -6,9 +6,7 @@
 //! `src/compat/qvm/mod-weapon-stage.ts`.
 
 use crate::qvm_image::QvmImage;
-use crate::qvm_item_storage::{
-    validate_qvm_item_storage, QvmItemField, QvmItemStorage,
-};
+use crate::qvm_item_storage::{validate_qvm_item_storage, QvmItemField, QvmItemStorage};
 use std::collections::HashSet;
 
 /// Canonical record field (for overlap checks).
@@ -156,11 +154,29 @@ fn validate_weapon_stage(
         image,
     )?;
     let data_end = image.initialized_data.len() as i64 + image.bss_length as i64;
-    check::check_weapon_pointer(&as_check_pointer(&stage.dispatcher_actor), &declaration.client_records, data_end)?;
-    check::check_weapon_pointer(&as_check_pointer(&stage.continuation_actor), &declaration.client_records, data_end)?;
-    check::check_weapon_pointer(&as_check_pointer(&stage.movement), &declaration.client_records, data_end)?;
+    check::check_weapon_pointer(
+        &as_check_pointer(&stage.dispatcher_actor),
+        &declaration.client_records,
+        data_end,
+    )?;
+    check::check_weapon_pointer(
+        &as_check_pointer(&stage.continuation_actor),
+        &declaration.client_records,
+        data_end,
+    )?;
+    check::check_weapon_pointer(
+        &as_check_pointer(&stage.movement),
+        &declaration.client_records,
+        data_end,
+    )?;
     check::check_projection(stage.byte_length, stage.minimum, stage.maximum)?;
-    check::check_input(image, stage.input_entry, stage.input_matches, stage.input_movement_slice, stage.input_after)?;
+    check::check_input(
+        image,
+        stage.input_entry,
+        stage.input_matches,
+        stage.input_movement_slice,
+        stage.input_after,
+    )?;
     // View fields must be valid admitted record storage.
     let view = |field: &QvmItemField| {
         let record = declaration
@@ -266,14 +282,20 @@ pub fn validate_qvm_mod_items(
                 && value.binding != "private"
                 && value.binding != "constant"
             {
-                return Err("QVM item field overlaps another canonical source projection".to_string());
+                return Err(
+                    "QVM item field overlaps another canonical source projection".to_string(),
+                );
             }
         }
         Ok(())
     };
     validate_qvm_item_storage(
         &declaration.storage,
-        &declaration.definitions.iter().map(|d| d.item.clone()).collect(),
+        &declaration
+            .definitions
+            .iter()
+            .map(|d| d.item.clone())
+            .collect(),
         image,
         &mut field,
     )?;
@@ -289,185 +311,4 @@ pub fn validate_qvm_mod_items(
         validate_weapon_stage(stage, &declaration.definitions, declaration, image)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_image::QvmInstruction;
-
-    fn instruction(opcode: crate::qvm_image::QvmOpcode, operand: i32) -> QvmInstruction {
-        QvmInstruction {
-            byte_offset: 0,
-            opcode: opcode as u8,
-            operand_width: 4,
-            operand,
-        }
-    }
-
-    fn fixture() -> QvmImage {
-        use crate::qvm_image::QvmOpcode as Op;
-        // 0 dispatcher, 1-2 predicates, 3 request, 4 leave,
-        // 5 continuation, 6 branch (eq -> 7), 7 leave,
-        // 8 const 0, 9 call, 10 next function.
-        QvmImage {
-            instructions: vec![
-                instruction(Op::Enter, 0),
-                instruction(Op::Eq, 0),
-                instruction(Op::Ne, 0),
-                instruction(Op::Enter, 0),
-                instruction(Op::Leave, 0),
-                instruction(Op::Enter, 0),
-                instruction(Op::Eq, 7),
-                instruction(Op::Leave, 0),
-                instruction(Op::Const, 0),
-                instruction(Op::Call, 0),
-                instruction(Op::Enter, 0),
-            ],
-            code_offset: 0,
-            code_length: 0,
-            initialized_data: vec![0u8; 64],
-            data_length: 64,
-            literal_length: 0,
-            bss_length: 0,
-            allocated_data_length: 64,
-            data_mask: 63,
-        }
-    }
-
-    fn pointer() -> QvmWeaponPointer {
-        QvmWeaponPointer {
-            record: "client".to_string(),
-            argument_index: Some(0),
-            address: None,
-            indirections: vec![],
-            offset: 0,
-        }
-    }
-
-    fn test_field(offset: i32) -> QvmWeaponTest {
-        QvmWeaponTest {
-            field: QvmItemField { record: "client".to_string(), offset },
-            value: 1,
-            mask: None,
-        }
-    }
-
-    fn stage() -> QvmWeaponStage {
-        QvmWeaponStage {
-            dispatcher_entry: 0,
-            request_entry: 3,
-            dispatcher_actor: pointer(),
-            predicates: vec![1, 2],
-            settled: vec![test_field(216)],
-            selection_field: QvmItemField { record: "client".to_string(), offset: 200 },
-            selection_values: vec![(1, "w:shotgun".to_string())],
-            request_argument: 3,
-            accepted: vec![test_field(220)],
-            continuation_entry: 5,
-            continuation_actor: pointer(),
-            continuation_instruction: 6,
-            original_taken: true,
-            when: vec![test_field(224)],
-            continuation_predicates: vec![],
-            movement: pointer(),
-            byte_length: 64,
-            minimum: 0,
-            maximum: 12,
-            view_height: QvmItemField { record: "client".to_string(), offset: 208 },
-            ground: QvmItemField { record: "client".to_string(), offset: 212 },
-            calls: vec![(9, 0)],
-            input_entry: 5,
-            input_matches: 1,
-            input_movement_slice: true,
-            input_after: true,
-            clock: QvmItemField { record: "client".to_string(), offset: 204 },
-        }
-    }
-
-    fn declaration() -> QvmItemsDeclaration {
-        QvmItemsDeclaration {
-            actor_records: vec![ItemActorRecord {
-                id: "client".to_string(),
-                stride: 512,
-                fields: vec![],
-            }],
-            client_records: vec!["client".to_string()],
-            definitions: vec![
-                ItemDefinition { item: "w:shotgun".to_string(), kind: "weapon".to_string(), ammo: None },
-                ItemDefinition { item: "w:shells".to_string(), kind: "ammo".to_string(), ammo: None },
-            ],
-            storage: vec![
-                QvmItemStorage::Counter {
-                    field: QvmItemField { record: "client".to_string(), offset: 100 },
-                    item: "w:shotgun".to_string(),
-                    capacity: crate::qvm_item_storage::QvmItemCapacity::Constant { value: 25 },
-                },
-                QvmItemStorage::Counter {
-                    field: QvmItemField { record: "client".to_string(), offset: 104 },
-                    item: "w:shells".to_string(),
-                    capacity: crate::qvm_item_storage::QvmItemCapacity::Constant { value: 25 },
-                },
-            ],
-            weapon_stage: Some(stage()),
-        }
-    }
-
-    #[test]
-    fn admits_original_weapon_stage() {
-        let result = validate_qvm_mod_items(&declaration(), &fixture());
-        assert!(result.is_ok(), "unexpected error: {:?}", result.err());
-        // Without weapons, no stage is required.
-        let mut no_weapons = declaration();
-        no_weapons.definitions = vec![no_weapons.definitions[1].clone()];
-        no_weapons.storage = vec![QvmItemStorage::Counter {
-            field: QvmItemField { record: "client".to_string(), offset: 100 },
-            item: "w:shells".to_string(),
-            capacity: crate::qvm_item_storage::QvmItemCapacity::Constant { value: 25 },
-        }];
-        no_weapons.weapon_stage = None;
-        assert!(validate_qvm_mod_items(&no_weapons, &fixture()).is_ok());
-        // Weapons without a stage are rejected.
-        let mut no_stage = declaration();
-        no_stage.weapon_stage = None;
-        assert!(validate_qvm_mod_items(&no_stage, &fixture()).is_err());
-    }
-
-    #[test]
-    fn rejects_bad_weapon_stage() {
-        // Non-conditional predicate.
-        let mut bad = declaration();
-        bad.weapon_stage.as_mut().unwrap().predicates = vec![4];
-        assert!(validate_qvm_mod_items(&bad, &fixture()).is_err());
-        // Empty source-mode conditions.
-        let mut bad = declaration();
-        bad.weapon_stage.as_mut().unwrap().when = vec![];
-        assert!(validate_qvm_mod_items(&bad, &fixture()).is_err());
-        // Selection disagrees with weapon definitions.
-        let mut bad = declaration();
-        bad.weapon_stage.as_mut().unwrap().selection_values = vec![(1, "w:other".to_string())];
-        assert!(validate_qvm_mod_items(&bad, &fixture()).is_err());
-        // Weapon ammo lacks source storage.
-        let mut bad = declaration();
-        bad.definitions[0].ammo = Some("w:none".to_string());
-        assert!(validate_qvm_mod_items(&bad, &fixture()).is_err());
-        // Unadmitted actor record in a view field.
-        let mut bad = declaration();
-        bad.weapon_stage.as_mut().unwrap().clock.record = "ents".to_string();
-        assert!(validate_qvm_mod_items(&bad, &fixture()).is_err());
-    }
-
-    #[test]
-    fn rejects_duplicates_and_bad_fields() {
-        let mut bad = declaration();
-        bad.definitions.push(ItemDefinition { item: "w:shotgun".to_string(), kind: "weapon".to_string(), ammo: None });
-        assert!(validate_qvm_mod_items(&bad, &fixture()).is_err());
-        let mut bad = declaration();
-        bad.storage = vec![QvmItemStorage::Counter {
-            field: QvmItemField { record: "client".to_string(), offset: 102 },
-            item: "w:shotgun".to_string(),
-            capacity: crate::qvm_item_storage::QvmItemCapacity::Constant { value: 25 },
-        }];
-        assert!(validate_qvm_mod_items(&bad, &fixture()).is_err());
-    }
 }

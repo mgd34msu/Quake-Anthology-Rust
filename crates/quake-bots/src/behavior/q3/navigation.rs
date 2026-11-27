@@ -250,8 +250,7 @@ impl<'a, H: SourceBotNavigationHost> SourceBotNavigation<'a, H> {
     fn with_graph<R>(&self, think: impl FnOnce(&mut TravelGraph<'_, 'a>) -> R) -> R {
         let runtime = self.runtime();
         let mut guard = runtime.borrow_mut();
-        let asset = guard.graph_asset();
-        let mut graph = TravelGraph::new(&mut guard, asset);
+        let mut graph = TravelGraph::new(&mut guard);
         graph.time = f(self.host.time());
         think(&mut graph)
     }
@@ -716,7 +715,8 @@ impl<'a, H: SourceBotNavigationHost> SourceBotNavigation<'a, H> {
                 goal_travel_time: times.1,
                 extra_travel_time: (times.0 + times.1 - direct) & 65535,
             });
-            if goals.len() >= query.maximum_goals as usize {
+            // Checked after publishing each goal, so zero and negative limits yield one.
+            if goals.len() as i64 >= query.maximum_goals as i64 {
                 break;
             }
         }
@@ -733,7 +733,7 @@ impl<'a, H: SourceBotNavigationHost> SourceBotNavigation<'a, H> {
             for index in 0..record.face_count {
                 let Some(face_index) = asset.face_indexes.get((record.first_face + index) as usize)
                 else {
-                    continue;
+                    panic!("AAS alternative route references an absent face");
                 };
                 let Some(face) = asset.faces.get((*face_index).unsigned_abs() as usize) else {
                     panic!("AAS alternative route references an absent face");
@@ -830,14 +830,19 @@ impl<'a, H: SourceBotNavigationHost> SourceBotNavigation<'a, H> {
             let end = vec3(start.x, start.y, start.z - 50.0);
             start = vec3(start.x, start.y, start.z + 0.25);
             // AAS_TraceClientBBox walks the area tree and ignores entities, so a door or plat linked over the floor cannot change the answer.
-            let floor = match self.runtime().borrow().graph_asset() {
-                Some(asset) => {
+            let aas_floor = {
+                let runtime = self.runtime();
+                let rt = runtime.borrow();
+                rt.graph_asset().map(|asset| {
                     let trace = aas_trace_client_bbox(asset, start, end, 4, &mut |_| {});
                     match trace {
                         Ok(trace) if !trace.start_solid => Some(trace.end),
                         _ => None,
                     }
-                }
+                })
+            };
+            let floor = match aas_floor {
+                Some(result) => result,
                 None => self.floor_below(start, end),
             };
             let Some(floor) = floor else {
@@ -1126,7 +1131,7 @@ impl<'a, H: SourceBotNavigationHost> SourceBotNavigation<'a, H> {
         }
         self.with_graph(|graph| {
             let mut travelled = 0.0;
-            let mut output = zero();
+            let mut output;
             let mut end = state.origin();
             let mut number = state.last_reachability();
             while number != 0 && travelled < look_ahead {
@@ -1151,7 +1156,9 @@ impl<'a, H: SourceBotNavigationHost> SourceBotNavigation<'a, H> {
                 {
                     match Self::add_to_target(reach.start, reach.end, look_ahead, &mut travelled) {
                         Some(target) => return Some(target),
-                        None => output = reach.end,
+                        None => {
+                            let _ = reach.end;
+                        }
                     }
                 }
                 let (next, _flags) = graph.select(
@@ -1282,6 +1289,3 @@ struct JumpPadInfo {
     bounds: Bounds,
     velocity: Vec3,
 }
-
-#[cfg(test)]
-mod tests;

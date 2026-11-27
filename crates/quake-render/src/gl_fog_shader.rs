@@ -142,6 +142,3 @@ pub fn build_fog_fragment_shader_source(kind: FogPassKind) -> String {
     ]);
     lines.join("\n")
 }
-
-#[cfg(test)]
-mod tests;

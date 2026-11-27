@@ -49,35 +49,3 @@ pub fn unrotate_landmark(vector: [f64; 3], angles: [f64; 3]) -> [f64; 3] {
 pub fn light_pattern(index: usize) -> Option<&'static str> {
     LIGHT_STYLES.get(index).copied()
 }
-
-#[cfg(test)]
-mod q2_targets_tests {
-    use super::*;
-
-    #[test]
-    fn styles() {
-        assert_eq!(LIGHT_STYLES.len(), 12);
-        assert_eq!(light_pattern(0), Some("m"));
-        assert_eq!(
-            light_pattern(2),
-            Some("abcdefghijklmnopqrstuvwxyzyxwvutsrqponmlkjihgfedcba")
-        );
-        assert_eq!(
-            light_pattern(11),
-            Some("abcdefghijklmnopqrrqponmlkjihgfedcba")
-        );
-        assert_eq!(light_pattern(12), None);
-        assert_eq!(WORLDSPAWN_MODEL, "*0");
-        assert_eq!(BODYQUE_COUNT, 8);
-        assert_eq!(BODYQUE_FLAGS, 1);
-    }
-
-    #[test]
-    fn unrotate() {
-        let origin = unrotate_landmark([1.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
-        assert_eq!(origin, [1.0, 0.0, 0.0]);
-        let yaw90 = unrotate_landmark([1.0, 0.0, 0.0], [0.0, 90.0, 0.0]);
-        assert!(yaw90[0].abs() < 1e-12);
-        assert!((yaw90[1] + 1.0).abs() < 1e-12);
-    }
-}

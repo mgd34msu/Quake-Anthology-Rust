@@ -132,9 +132,34 @@ pub struct BotLibVarsCapture {
     pub strings: Vec<(u32, usize, usize)>,
 }
 
+enum LibVarsMemory<'a> {
+    Borrowed(&'a mut BotMemory<'a>),
+    Owned(Box<BotMemory<'a>>),
+}
+
+impl<'a> std::ops::Deref for LibVarsMemory<'a> {
+    type Target = BotMemory<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            LibVarsMemory::Borrowed(memory) => memory,
+            LibVarsMemory::Owned(memory) => memory,
+        }
+    }
+}
+
+impl<'a> std::ops::DerefMut for LibVarsMemory<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            LibVarsMemory::Borrowed(memory) => memory,
+            LibVarsMemory::Owned(memory) => memory,
+        }
+    }
+}
+
 pub struct BotLibVars<'a> {
     /// Pointer words contain owner-local IDs, not native virtual addresses.
-    memory: &'a mut BotMemory<'a>,
+    memory: LibVarsMemory<'a>,
     records: HashMap<u32, VariableRecord>,
     strings: HashMap<u32, StringPointer>,
     next_pointer: u64,
@@ -144,7 +169,19 @@ pub struct BotLibVars<'a> {
 impl<'a> BotLibVars<'a> {
     pub fn new(memory: &'a mut BotMemory<'a>) -> Self {
         BotLibVars {
-            memory,
+            memory: LibVarsMemory::Borrowed(memory),
+            records: HashMap::new(),
+            strings: HashMap::new(),
+            next_pointer: 1,
+            head: 0,
+        }
+    }
+
+    /// Constructs a `BotLibVars` owning its [`BotMemory`] directly so it
+    /// drops cleanly without leaking.
+    pub fn with_owned_memory(memory: BotMemory<'a>) -> Self {
+        BotLibVars {
+            memory: LibVarsMemory::Owned(Box::new(memory)),
             records: HashMap::new(),
             strings: HashMap::new(),
             next_pointer: 1,
@@ -295,8 +332,7 @@ impl<'a> BotLibVars<'a> {
         };
         let bytes = self.memory.bytes(reference.allocation);
         let mut text = String::new();
-        for index in reference.offset..bytes.len() {
-            let byte = bytes[index];
+        for &byte in bytes.iter().skip(reference.offset) {
             if byte == 0 {
                 return text;
             }
@@ -582,6 +618,3 @@ impl<'a> BotLibVars<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

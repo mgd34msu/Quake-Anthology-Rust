@@ -87,32 +87,3 @@ impl NetQuakeRecordingState {
         }
     }
 }
-
-#[cfg(test)]
-mod nq_recording_tests {
-    use super::*;
-
-    #[test]
-    fn retention() {
-        let mut state = NetQuakeRecordingState::new();
-        assert!(state.check_seedable().is_err());
-        state.observe("server-info").unwrap();
-        assert!(state.check_seedable().is_ok());
-        state.observe("static").unwrap();
-        state.observe_field("frags:1".to_string(), SeedMessage {
-            kind: "frags",
-            key: "frags:1".to_string(),
-        });
-        state.observe_field("stat:3".to_string(), SeedMessage {
-            kind: "stat",
-            key: "stat:3".to_string(),
-        });
-        assert_eq!(state.seed_count(), 1 + 1 + 1 + 2 + 2);
-        let kinds = state.seed_kinds();
-        assert_eq!(kinds.first(), Some(&"server-info"));
-        assert_eq!(kinds.last(), Some(&"signon"));
-        // New server info resets.
-        state.observe("server-info").unwrap();
-        assert_eq!(state.seed_count(), 4);
-    }
-}

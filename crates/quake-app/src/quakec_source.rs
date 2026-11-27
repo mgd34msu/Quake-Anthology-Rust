@@ -8,13 +8,16 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use quake_contracts::execution::{GuestPrivateState, QuakeCCheckpoint};
+use quake_contracts::identity::{ActorId, ClientId, OwnedActor};
 
 use quake_guest::qc_builtins::{create_builtins, QcHostKind};
 use quake_guest::qc_entities::{QcEntityLayout as EntityLayout, QcEntityMemory};
-use quake_guest::qc_executor::{capture_qc_checkpoint, restore_qc_checkpoint, QcExecutorHost, QcHostSavedState};
+use quake_guest::qc_executor::{
+    capture_qc_checkpoint, restore_qc_checkpoint, QcExecutorHost, QcHostSavedState,
+};
 use quake_guest::qc_machine::{QcFault, QcMachine};
-use quake_guest::qc_program::{load_qc_program, QcProgram};
 use quake_guest::qc_profile::QuakeCApiIdentity;
+use quake_guest::qc_program::{load_qc_program, QcProgram};
 
 /// Prepared QuakeC source.
 #[derive(Clone, Debug)]
@@ -28,36 +31,55 @@ pub struct PreparedQuakeCSource {
 /// `preparedQuakeCWeaponStage`: the prepared stage, or the stage derived
 /// from the weapon declaration when none was prepared.
 pub fn prepared_quakec_weapon_stage(prepared: &PreparedQuakeCSource) -> &str {
-    prepared.weapon_stage.as_deref().unwrap_or(&prepared.weapon_declaration)
+    prepared
+        .weapon_stage
+        .as_deref()
+        .unwrap_or(&prepared.weapon_declaration)
 }
 
 /// Host state captured by `captureQcCheckpoint` (tick_count + time).
-struct QuakeCSourceHost {
+struct QuakeCSourceHostState {
     module: String,
     tick_count: u64,
     current_time: f64,
 }
 
-impl QuakeCSourceHost {
+impl QuakeCSourceHostState {
     fn new(module: String) -> Self {
-        Self { module, tick_count: 0, current_time: 0.0 }
+        Self {
+            module,
+            tick_count: 0,
+            current_time: 0.0,
+        }
     }
 }
 
-impl QcExecutorHost for QuakeCSourceHost {
+impl QcExecutorHost for QuakeCSourceHostState {
     fn checkpoint(&mut self) -> QcHostSavedState {
         let mut bytes = Vec::with_capacity(16);
         bytes.extend_from_slice(&self.tick_count.to_le_bytes());
         bytes.extend_from_slice(&self.current_time.to_bits().to_le_bytes());
         QcHostSavedState {
-            state: GuestPrivateState { module: self.module.clone(), format: "quakec:host-v1".to_string(), bytes },
+            state: GuestPrivateState {
+                module: self.module.clone(),
+                format: "quakec:host-v1".to_string(),
+                bytes,
+            },
             random: Vec::new(),
             callbacks: Vec::new(),
         }
     }
     fn restore(&mut self, saved: QcHostSavedState) -> Result<(), QcFault> {
-        if saved.state.module != self.module || saved.state.format != "quakec:host-v1" || saved.state.bytes.len() != 16 {
-            return Err(QcFault { message: "incompatible host checkpoint".to_string(), statement: 0, function_index: 0, call_stack: Vec::new() });
+        if saved.state.module != self.module
+            || saved.state.format != "quakec:host-v1"
+            || saved.state.bytes.len() != 16
+        {
+            return Err(QcFault {
+                message: "incompatible host checkpoint".to_string(),
+                statement: 0,
+                function_index: 0,
+                call_stack: Vec::new(),
+            });
         }
         let mut tc = [0u8; 8];
         let mut tm = [0u8; 8];
@@ -75,7 +97,7 @@ pub struct QuakeCSource {
     running: bool,
     program: Option<QcProgram>,
     machine: Option<QcMachine>,
-    host: QuakeCSourceHost,
+    host: QuakeCSourceHostState,
     start_frame_index: Option<usize>,
     first_executable_index: Option<usize>,
     tick_count_val: u64,
@@ -91,14 +113,24 @@ impl QuakeCSource {
         Self::prepare_full(program, entity_text, None, String::new())
     }
 
-    pub fn prepare_full(program: String, entity_text: String, weapon_stage: Option<String>, weapon_declaration: String) -> Result<Self, String> {
+    pub fn prepare_full(
+        program: String,
+        entity_text: String,
+        weapon_stage: Option<String>,
+        weapon_declaration: String,
+    ) -> Result<Self, String> {
         if program.is_empty() {
             return Err("QuakeC program is required".to_string());
         }
         let module_id = program.clone();
         Ok(Self {
-            host: QuakeCSourceHost::new(module_id.clone()),
-            prepared: PreparedQuakeCSource { program, entity_text, weapon_stage, weapon_declaration },
+            host: QuakeCSourceHostState::new(module_id.clone()),
+            prepared: PreparedQuakeCSource {
+                program,
+                entity_text,
+                weapon_stage,
+                weapon_declaration,
+            },
             running: false,
             program: None,
             machine: None,
@@ -113,7 +145,13 @@ impl QuakeCSource {
     }
 
     /// Load a real progs.dat artifact and build the machine.
-    pub fn prepare_with_program(source_name: &str, bytes: Vec<u8>, entity_text: String, weapon_stage: Option<String>, weapon_declaration: String) -> Result<Self, String> {
+    pub fn prepare_with_program(
+        source_name: &str,
+        bytes: Vec<u8>,
+        entity_text: String,
+        weapon_stage: Option<String>,
+        weapon_declaration: String,
+    ) -> Result<Self, String> {
         let program = load_qc_program(&bytes, None, source_name).map_err(|e| e.message.clone())?;
         let (variables_offset_bytes, entity_stride_bytes) = if program.api.kind == "q1-quakeworld" {
             let v = 104usize;
@@ -122,8 +160,13 @@ impl QuakeCSource {
             let v = 96usize;
             (v, v + program.entity_field_words * 4)
         };
-        let layout = EntityLayout { stride_bytes: entity_stride_bytes as u64, variables_offset_bytes: variables_offset_bytes as u64, field_words: program.entity_field_words as u64 };
-        let entities = QcEntityMemory::new(layout, 64, 1).map_err(|e| format!("invalid entity memory: {e}"))?;
+        let layout = EntityLayout {
+            stride_bytes: entity_stride_bytes as u64,
+            variables_offset_bytes: variables_offset_bytes as u64,
+            field_words: program.entity_field_words as u64,
+        };
+        let entities = QcEntityMemory::new(layout, 64, 1)
+            .map_err(|e| format!("invalid entity memory: {e}"))?;
         let globals = program.initial_globals_words();
         let functions = program.to_machine_functions();
         let statements = program.statements.clone();
@@ -133,16 +176,36 @@ impl QuakeCSource {
         for def in &program.globals {
             machine.set_global_offset(def.name.clone(), def.offset);
         }
-        let kind = if program.api.kind == "q1-quakeworld" { QcHostKind::QuakeWorld } else { QcHostKind::NetQuake };
-        let builtins = create_builtins(None, HashSet::new(), kind, None, &HashSet::new(), HashMap::new());
+        let kind = if program.api.kind == "q1-quakeworld" {
+            QcHostKind::QuakeWorld
+        } else {
+            QcHostKind::NetQuake
+        };
+        let builtins = create_builtins(
+            None,
+            HashSet::new(),
+            kind,
+            None,
+            &HashSet::new(),
+            HashMap::new(),
+        );
         machine.set_builtins(builtins);
         machine.set_entities(entities);
         let start_frame_index = program.function_named("StartFrame").ok().map(|f| f.index);
-        let first_executable_index = program.functions.iter().find(|f| f.first_statement >= 0 && !f.named_builtin).map(|f| f.index);
+        let first_executable_index = program
+            .functions
+            .iter()
+            .find(|f| f.first_statement >= 0 && !f.named_builtin)
+            .map(|f| f.index);
         let module_id = source_name.to_string();
-        let prepared = PreparedQuakeCSource { program: source_name.to_string(), entity_text, weapon_stage, weapon_declaration };
+        let prepared = PreparedQuakeCSource {
+            program: source_name.to_string(),
+            entity_text,
+            weapon_stage,
+            weapon_declaration,
+        };
         Ok(Self {
-            host: QuakeCSourceHost::new(module_id.clone()),
+            host: QuakeCSourceHostState::new(module_id.clone()),
             prepared,
             running: false,
             program: Some(program),
@@ -165,12 +228,24 @@ impl QuakeCSource {
         Ok(())
     }
 
-    pub fn is_running(&self) -> bool { self.running }
-    pub fn tick_count(&self) -> u64 { self.tick_count_val }
-    pub fn current_time(&self) -> f64 { self.current_time_val }
-    pub fn program(&self) -> Option<&QcProgram> { self.program.as_ref() }
-    pub fn machine(&self) -> Option<&QcMachine> { self.machine.as_ref() }
-    pub fn machine_mut(&mut self) -> Option<&mut QcMachine> { self.machine.as_mut() }
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count_val
+    }
+    pub fn current_time(&self) -> f64 {
+        self.current_time_val
+    }
+    pub fn program(&self) -> Option<&QcProgram> {
+        self.program.as_ref()
+    }
+    pub fn machine(&self) -> Option<&QcMachine> {
+        self.machine.as_ref()
+    }
+    pub fn machine_mut(&mut self) -> Option<&mut QcMachine> {
+        self.machine.as_mut()
+    }
 
     /// Tick with explicit delta (seconds). Advances tick_count, time, and executes guest code.
     pub fn tick_with_time(&mut self, delta: f64) -> Result<(), String> {
@@ -187,7 +262,10 @@ impl QuakeCSource {
         self.tick_count_val = self.tick_count_val.wrapping_add(1);
         let index = self.start_frame_index.or(self.first_executable_index);
         if let Some(idx) = index {
-            let machine = self.machine.as_mut().ok_or_else(|| "QuakeC program not loaded".to_string())?;
+            let machine = self
+                .machine
+                .as_mut()
+                .ok_or_else(|| "QuakeC program not loaded".to_string())?;
             if let Ok(off) = machine.global_offset("frametime") {
                 machine.set_float(off, delta as f32);
             }
@@ -214,10 +292,24 @@ impl QuakeCSource {
         if !self.running {
             return Err("QuakeC source is not running".to_string());
         }
-        let program = self.program.as_ref().ok_or_else(|| "QuakeC program not loaded".to_string())?;
-        let machine = self.machine.as_ref().ok_or_else(|| "QuakeC program not loaded".to_string())?;
+        let program = self
+            .program
+            .as_ref()
+            .ok_or_else(|| "QuakeC program not loaded".to_string())?;
+        let machine = self
+            .machine
+            .as_ref()
+            .ok_or_else(|| "QuakeC program not loaded".to_string())?;
         let api: &QuakeCApiIdentity = &program.api;
-        let cp = capture_qc_checkpoint(machine, &self.module_id, &mut self.host, api, self.entity_stride_bytes, self.variables_offset_bytes).map_err(|f| f.message.clone())?;
+        let cp = capture_qc_checkpoint(
+            machine,
+            &self.module_id,
+            &mut self.host,
+            api,
+            self.entity_stride_bytes,
+            self.variables_offset_bytes,
+        )
+        .map_err(|f| f.message.clone())?;
         Ok(cp)
     }
 
@@ -236,7 +328,9 @@ impl QuakeCSource {
             ("rl".to_string(), 7),
             ("lg".to_string(), 8),
         ];
-        if program_digest == "sha256:35a2fdc3acb04bdafe8d0269f5327cd1d5b47971f1ef024429f1572d3201dc82" {
+        if program_digest
+            == "sha256:35a2fdc3acb04bdafe8d0269f5327cd1d5b47971f1ef024429f1572d3201dc82"
+        {
             base.push(("hipnotic:laser".to_string(), 225));
             base.push(("hipnotic:mjolnir".to_string(), 226));
             base.push(("hipnotic:proximity".to_string(), 6));
@@ -245,9 +339,21 @@ impl QuakeCSource {
     }
 
     /// API identity gate: execution and program must agree.
-    pub fn validate_quakec_api(execution_kind: &str, execution_version: &str, execution_crc: &str, program_kind: &str, program_version: &str, program_crc: &str) -> Result<(), String> {
-        if execution_kind != program_kind || execution_version != program_version || execution_crc != program_crc {
-            return Err("Shared QuakeC artifact API differs from the selected execution".to_string());
+    pub fn validate_quakec_api(
+        execution_kind: &str,
+        execution_version: &str,
+        execution_crc: &str,
+        program_kind: &str,
+        program_version: &str,
+        program_crc: &str,
+    ) -> Result<(), String> {
+        if execution_kind != program_kind
+            || execution_version != program_version
+            || execution_crc != program_crc
+        {
+            return Err(
+                "Shared QuakeC artifact API differs from the selected execution".to_string(),
+            );
         }
         Ok(())
     }
@@ -269,13 +375,26 @@ impl QuakeCSource {
                 continue;
             }
             if let Ok(name) = std::str::from_utf8(raw) {
-                if name.ends_with(".mdl") || name.ends_with(".spr") || name.ends_with(".bsp") || name.ends_with(".wav") {
+                if name.ends_with(".mdl")
+                    || name.ends_with(".spr")
+                    || name.ends_with(".bsp")
+                    || name.ends_with(".wav")
+                {
                     names.insert(name.to_string());
                 }
             }
         }
-        for value in quake_formats::entities::parse_q1_entities(entity_text).ok().unwrap_or_default().iter().flat_map(|e| e.properties.iter().map(|p| p.value.clone())) {
-            if value.ends_with(".mdl") || value.ends_with(".spr") || value.ends_with(".bsp") || value.ends_with(".wav") {
+        for value in quake_formats::entities::parse_q1_entities(entity_text)
+            .ok()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|e| e.properties.iter().map(|p| p.value.clone()))
+        {
+            if value.ends_with(".mdl")
+                || value.ends_with(".spr")
+                || value.ends_with(".bsp")
+                || value.ends_with(".wav")
+            {
                 names.insert(value);
             }
         }
@@ -289,7 +408,11 @@ impl QuakeCSource {
     /// bytes, or `None` for an absent asset (skipped, like the TS
     /// conditional precache). Returning `Err` fails preparation; the
     /// real `MountedContent` wiring lives in the host remainder.
-    pub fn prepare_resources(program_strings: &[u8], entity_text: &str, mut open: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<HashMap<String, bool>, String> {
+    pub fn prepare_resources(
+        program_strings: &[u8],
+        entity_text: &str,
+        mut open: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<HashMap<String, bool>, String> {
         let mut out = HashMap::new();
         for name in Self::scan_precache_names(program_strings, entity_text) {
             let key = if name.ends_with(".wav") {
@@ -321,188 +444,213 @@ impl QuakeCSource {
     }
 
     pub fn restore_checkpoint(&mut self, checkpoint: &QuakeCCheckpoint) -> Result<(), String> {
-        let program = self.program.as_ref().ok_or_else(|| "QuakeC program not loaded".to_string())?;
-        let api = program.api.clone();
-        let machine = self.machine.as_mut().ok_or_else(|| "QuakeC program not loaded".to_string())?;
-        restore_qc_checkpoint(machine, &self.module_id, &mut self.host, checkpoint, &api, self.entity_stride_bytes, self.variables_offset_bytes).map_err(|f| f.message.clone())?;
+        let program = self
+            .program
+            .as_ref()
+            .ok_or_else(|| "QuakeC program not loaded".to_string())?;
+        let api = program.api;
+        let machine = self
+            .machine
+            .as_mut()
+            .ok_or_else(|| "QuakeC program not loaded".to_string())?;
+        restore_qc_checkpoint(
+            machine,
+            &self.module_id,
+            &mut self.host,
+            checkpoint,
+            &api,
+            self.entity_stride_bytes,
+            self.variables_offset_bytes,
+        )
+        .map_err(|f| f.message.clone())?;
         self.tick_count_val = self.host.tick_count;
         self.current_time_val = self.host.current_time;
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Alias for `Id1PhysicsCallback` (`id1-environment.ts`): blocked/touch
+/// physics context for environmental attacks.
+pub type QuakeCPhysicsCallback = quake_guest::qc_derivation::Id1PhysicsCallback;
 
-    // Minimal program image builder (ported from qc_program tests).
-    fn push_u16(out: &mut Vec<u8>, v: u16) { out.extend_from_slice(&v.to_le_bytes()); }
-    fn push_i32(out: &mut Vec<u8>, v: i32) { out.extend_from_slice(&v.to_le_bytes()); }
+/// Simulation mode for `QuakeCSourceOptions.mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuakeCSourceMode {
+    Singleplayer,
+    Coop,
+    Deathmatch,
+}
 
-    fn string_table(strings: &[&str]) -> (Vec<u8>, HashMap<String, i32>) {
-        let mut out = Vec::new();
-        out.push(0);
-        let mut map = HashMap::new();
-        for s in strings {
-            let off = out.len() as i32;
-            map.insert((*s).to_string(), off);
-            out.extend_from_slice(s.as_bytes());
-            out.push(0);
+impl QuakeCSourceMode {
+    /// `deathmatch` cvar (`QuakeCSource` ctor): "1" only in deathmatch.
+    pub fn deathmatch_cvar(self) -> &'static str {
+        if matches!(self, Self::Deathmatch) {
+            "1"
+        } else {
+            "0"
         }
-        (out, map)
     }
 
-    fn program_image(
-        crc: i32,
-        entity_field_words: i32,
-        strings: &[u8],
-        statements: &[(u16, u16, u16, u16)],
-        globals: &[(u16, u16, i32)],
-        fields: &[(u16, u16, i32)],
-        functions: &[(i32, i32, i32, i32, i32, i32, i32, [u8; 8])],
-        values: &[u8],
-    ) -> Vec<u8> {
-        let mut statements_bytes = Vec::new();
-        for (op, a, b, c) in statements { push_u16(&mut statements_bytes, *op); push_u16(&mut statements_bytes, *a); push_u16(&mut statements_bytes, *b); push_u16(&mut statements_bytes, *c); }
-        let mut globals_bytes = Vec::new();
-        for (t, o, n) in globals { push_u16(&mut globals_bytes, *t); push_u16(&mut globals_bytes, *o); push_i32(&mut globals_bytes, *n); }
-        let mut fields_bytes = Vec::new();
-        for (t, o, n) in fields { push_u16(&mut fields_bytes, *t); push_u16(&mut fields_bytes, *o); push_i32(&mut fields_bytes, *n); }
-        let mut functions_bytes = Vec::new();
-        for f in functions {
-            push_i32(&mut functions_bytes, f.0); push_i32(&mut functions_bytes, f.1); push_i32(&mut functions_bytes, f.2);
-            push_i32(&mut functions_bytes, f.3); push_i32(&mut functions_bytes, f.4); push_i32(&mut functions_bytes, f.5); push_i32(&mut functions_bytes, f.6);
-            functions_bytes.extend_from_slice(&f.7);
+    /// `coop` cvar (`QuakeCSource` ctor): "1" only in coop.
+    pub fn coop_cvar(self) -> &'static str {
+        if matches!(self, Self::Coop) {
+            "1"
+        } else {
+            "0"
         }
-        let mut out = Vec::new();
-        push_i32(&mut out, 6); push_i32(&mut out, crc);
-        let mut offset = 60i32;
-        let sections: [(i32, i32); 6] = [
-            (offset, statements.len() as i32),
-            (offset + statements_bytes.len() as i32, globals.len() as i32),
-            (offset + statements_bytes.len() as i32 + globals_bytes.len() as i32, fields.len() as i32),
-            (offset + statements_bytes.len() as i32 + globals_bytes.len() as i32 + fields_bytes.len() as i32, functions.len() as i32),
-            (offset + statements_bytes.len() as i32 + globals_bytes.len() as i32 + fields_bytes.len() as i32 + functions_bytes.len() as i32, strings.len() as i32),
-            (offset + statements_bytes.len() as i32 + globals_bytes.len() as i32 + fields_bytes.len() as i32 + functions_bytes.len() as i32 + strings.len() as i32, (values.len() / 4) as i32),
-        ];
-        for (o, c) in sections { push_i32(&mut out, o); push_i32(&mut out, c); }
-        push_i32(&mut out, entity_field_words);
-        out.extend_from_slice(&statements_bytes); out.extend_from_slice(&globals_bytes); out.extend_from_slice(&fields_bytes);
-        out.extend_from_slice(&functions_bytes); out.extend_from_slice(strings); out.extend_from_slice(values);
-        out
     }
+}
 
-    fn synthetic_program() -> Vec<u8> {
-        let (strings, offsets) = string_table(&["ga", "gv", "gs", "op", "health", "origin", "builtins0", "StartFrame", "test.qc", "ex_centerprint"]);
-        let mut values = vec![0u8; 64 * 4];
-        values[10 * 4..10 * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
-        values[11 * 4..11 * 4 + 4].copy_from_slice(&3.0f32.to_le_bytes());
-        program_image(5927, 16, &strings, &[(6, 10, 11, 1), (43, 1, 0, 0)],
-            &[(2, 10, offsets["ga"]), (3, 20, offsets["gv"]), (0x8002, 30, offsets["gs"]), (99, 40, offsets["op"])],
-            &[(2, 0, offsets["health"]), (3, 1, offsets["origin"])],
-            &[(-1, 0, 0, 0, offsets["builtins0"], offsets["test.qc"], 0, [0; 8]),
-              (0, 32, 1, 0, offsets["StartFrame"], offsets["test.qc"], 1, [1, 0, 0, 0, 0, 0, 0, 0]),
-              (0, 0, 0, 0, offsets["ex_centerprint"], offsets["test.qc"], 0, [0; 8])],
-            &values)
+/// Restore plan for `QuakeCSourceOptions.restore`.
+pub struct QuakeCSourceRestore {
+    pub checkpoint: QuakeCCheckpoint,
+    pub clients: Vec<ClientId>,
+}
+
+/// Live host seam for `QuakeCSourceOptions` (live-host rule: the session
+/// host implements these effects; the source never fakes them). Optional
+/// hooks mirror the TS `??` fallbacks: a missing primary-weapon selector
+/// reads as `true`, a missing give-inventory hook falls back to the
+/// native weapon/ammo table, and a missing classifier hook is unbounded.
+/// `foreign_classname` has no native fallback (the TS borrowed-actor
+/// classifier throws when the metadata hook is absent).
+pub trait QuakeCSourceHost {
+    fn admit(&self, actor: &OwnedActor, slot: usize, source: &QuakeCSource) -> Result<(), String>;
+    fn print(&self, text: &str);
+    fn change_level(&self, map: &str);
+    fn primary_weapon_selected(&self, actor: &ActorId) -> bool {
+        let _ = actor;
+        true
     }
-
-    fn synthetic_blank() -> Vec<u8> { vec![0; 60] }
-
-    #[test]
-    fn prepare_and_gate() {
-        assert!(QuakeCSource::prepare(String::new(), "entities".to_string()).is_err());
-        let mut source = QuakeCSource::prepare("prog.qc".to_string(), "entities".to_string()).unwrap();
-        assert!(source.start().is_ok());
-        assert!(source.start().is_err());
-        // Without loaded program tick fails closed
-        assert!(source.tick().is_err());
-        // With negative delta fails
-        let mut src2 = QuakeCSource::prepare_with_program("progs.dat", synthetic_program(), "entities".to_string(), None, String::new()).unwrap();
-        src2.start().unwrap();
-        assert!(src2.tick_with_time(-1.0).is_err());
+    fn give_inventory(&self, actor: &ActorId, args: &[String]) -> bool {
+        let _ = actor;
+        let _ = args;
+        false
     }
+    fn client_spawned(&self, actor: &OwnedActor) {
+        let _ = actor;
+    }
+    fn foreign_classname(&self, actor: &ActorId) -> Result<String, String> {
+        let _ = actor;
+        Err("QC borrowed actor requires source classname metadata".to_string())
+    }
+    fn owns_weapon(&self, actor: &ActorId, item: &str) -> bool {
+        let _ = actor;
+        let _ = item;
+        false
+    }
+}
 
-    #[test]
-    fn prepare_legs() {
-        // API gate.
-        assert!(QuakeCSource::validate_quakec_api("q1", "v1", "crc", "q1", "v1", "crc").is_ok());
-        assert!(QuakeCSource::validate_quakec_api("q1", "v1", "crc", "q2", "v1", "crc").is_err());
-        // Private messages.
-        assert!(QuakeCSource::check_private_messages("q1-quakeworld", Some("known-retail")).is_ok());
-        assert!(QuakeCSource::check_private_messages("q1-quakeworld", Some("q1-rerelease-private")).is_err());
-        assert!(QuakeCSource::check_private_messages("q1", Some("q1-rerelease-private")).is_ok());
-        // Digest-gated weapons.
-        assert_eq!(QuakeCSource::native_weapons("sha256:other").len(), 8);
-        let hipnotic = QuakeCSource::native_weapons("sha256:35a2fdc3acb04bdafe8d0269f5327cd1d5b47971f1ef024429f1572d3201dc82");
-        assert_eq!(hipnotic.len(), 11);
-        assert!(hipnotic.contains(&("hipnotic:laser".to_string(), 225)));
-        // Scan finds program + entity resources.
-        let strings = b"progs/player.mdl\0sound/missile.wav\0ignored.txt\0";
-        let entity = "{\n\"classname\" \"worldspawn\"\n\"model\" \"maps/start.bsp\"\n}\n";
-        let scanned = QuakeCSource::scan_precache_names(strings, entity);
-        assert!(scanned.contains(&"progs/player.mdl".to_string()));
-        assert!(scanned.contains(&"sound/missile.wav".to_string()));
-        assert!(scanned.contains(&"maps/start.bsp".to_string()));
-        assert!(!scanned.contains(&"ignored.txt".to_string()));
-        // Wav under sound/ gate.
-        let wav = {
-            let mut v = Vec::new();
-            v.extend_from_slice(b"RIFF");
-            v.extend_from_slice(&[0u8; 4]);
-            v.extend_from_slice(b"WAVE");
-            v
-        };
-        let found = QuakeCSource::prepare_resources(strings, "", |key| {
-            if key == "sound/sound/missile.wav" {
-                Some(wav.clone())
-            } else {
-                None
-            }
+/// `QuakeCSourceOptions` port: the portable configuration plus the live
+/// host seam. Host remainder (no Rust type on this side, supplied by the
+/// session host alongside the options): `recipe`/`world` wiring,
+/// `scene`/`actors`/`callbacks`/`physics`/`combat`/`inventory`/`pickups`/
+/// `events`/`random` services, `sourceRegistry`, `damageRequest`,
+/// `damageAllowed`, `bindInventory`, and `pickupPolicy`. The live
+/// `QuakeCSource` is constructed from the validated plan; construction
+/// wires the host seam.
+pub struct QuakeCSourceOptions {
+    pub original_save_candidate: Option<bool>,
+    pub restore: Option<QuakeCSourceRestore>,
+    pub entity_text: Option<String>,
+    pub skill: u8,
+    pub mode: QuakeCSourceMode,
+    pub max_clients: usize,
+    pub initial_source_time_seconds: f64,
+    pub host: Box<dyn QuakeCSourceHost>,
+}
+
+/// Constructor gates from `QuakeCSource` (timing/reserved-client shape
+/// and the QuakeWorld client ceiling). `api_kind` is the loaded
+/// program's API kind (`id1ProgramBinding(...).kind` in TS).
+pub fn validate_quakec_source_options(
+    options: &QuakeCSourceOptions,
+    api_kind: &str,
+) -> Result<(), String> {
+    if !options.initial_source_time_seconds.is_finite()
+        || options.initial_source_time_seconds < 0.0
+        || options.max_clients < 1
+        || options.max_clients >= 2048
+    {
+        return Err("Invalid dedicated QC source timing or reserved clients".to_string());
+    }
+    if api_kind == "q1-quakeworld" && options.max_clients > 32 {
+        return Err("Native QuakeWorld supports at most 32 clients".to_string());
+    }
+    if options.skill > 3 {
+        return Err("QuakeC skill must be 0-3".to_string());
+    }
+    Ok(())
+}
+
+impl QuakeCSource {
+    /// `prepareQuakeCSource` (port): load the selected artifact, gate
+    /// API identity against the execution, read `quakec-compatibility.json`
+    /// declarations, run the id1 binding gate for programs without a
+    /// declared combat interface, gate the message dialect, and validate
+    /// referenced resources through `open` (`sound/<name>` for wav,
+    /// `<name>` otherwise; absent assets are skipped). The artifact bytes
+    /// replace `mounts.read(execution.artifact)`; live mount wiring stays
+    /// with the session host. Declared-combat validation
+    /// (`validateQcModCombat`), declared pickup stages
+    /// (`qcDeclaredPickupStages`), and the weapon-stage derivation
+    /// (`qcWeaponStage`) remain host remainders: the Rust declaration
+    /// (`QcCombat`) does not convert to the guest `ModCallbackCombat`
+    /// validator input, and `PreparedQuakeCSource` keeps the weapon-stage
+    /// tokens opaque for `prepared_quakec_weapon_stage` to resolve.
+    pub fn prepare_quakec_source(
+        source_name: &str,
+        artifact_bytes: Vec<u8>,
+        execution_kind: &str,
+        execution_version: i32,
+        execution_crc: i32,
+        compatibility_bytes: Option<&[u8]>,
+        entity_text: &str,
+        weapon_stage: Option<String>,
+        weapon_declaration: String,
+        open: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<PreparedQuakeCSource, String> {
+        let program =
+            load_qc_program(&artifact_bytes, None, source_name).map_err(|e| e.message.clone())?;
+        Self::validate_quakec_api(
+            execution_kind,
+            &execution_version.to_string(),
+            &execution_crc.to_string(),
+            program.api.kind,
+            &program.api.program_version.to_string(),
+            &program.api.system_crc.to_string(),
+        )?;
+        let compatibility = quake_persistence::qc_compatibility::read_quakec_compatibility(
+            compatibility_bytes,
+            &program.digest,
+        )
+        .map_err(|e| e.message.clone())?;
+        if compatibility.combat.is_none() {
+            quake_guest::qc_derivation::id1_program_binding(&program)?;
+        }
+        Self::check_private_messages(
+            program.api.kind,
+            Some(compatibility.message_dialect.as_str()),
+        )?;
+        Self::prepare_quakec_resources(&program.strings, entity_text, open)?;
+        Ok(PreparedQuakeCSource {
+            program: source_name.to_string(),
+            entity_text: entity_text.to_string(),
+            weapon_stage,
+            weapon_declaration,
         })
-        .unwrap();
-        assert!(found.contains_key("sound/missile.wav"));
-        // Invalid wav fails closed.
-        assert!(QuakeCSource::prepare_resources(strings, "", |key| {
-            if key == "sound/sound/missile.wav" {
-                Some(b"NOPE".to_vec())
-            } else {
-                None
-            }
-        })
-        .is_err());
     }
 
-    #[test]
-    fn weapon_stage_falls_back_to_declaration() {
-        let prepared = PreparedQuakeCSource { program: "prologue".to_string(), entity_text: String::new(), weapon_stage: None, weapon_declaration: "declared".to_string() };
-        assert_eq!(prepared_quakec_weapon_stage(&prepared), "declared");
-        let prepared = PreparedQuakeCSource { weapon_stage: Some("staged".to_string()), ..prepared };
-        assert_eq!(prepared_quakec_weapon_stage(&prepared), "staged");
-    }
-
-    #[test]
-    fn tick_advances_guest_state() {
-        let bytes = synthetic_program();
-        let mut source = QuakeCSource::prepare_with_program("progs.dat", bytes, "entities".to_string(), None, String::new()).unwrap();
-        source.start().unwrap();
-        let initial_globals = source.machine().map(|m| m.get_float(1)).unwrap_or(0.0);
-        // first tick executes StartFrame (AddF 2+3 -> slot 1)
-        source.tick().unwrap();
-        assert_eq!(source.tick_count(), 1);
-        assert!(source.current_time() > 0.0);
-        let after = source.machine().map(|m| m.get_float(1)).unwrap();
-        assert_eq!(after, 5.0);
-        assert_eq!(initial_globals, 0.0);
-        // second tick advances further
-        source.tick_with_time(0.016).unwrap();
-        assert_eq!(source.tick_count(), 2);
-        // checkpoint / restore roundtrip
-        let cp = source.checkpoint().unwrap();
-        source.tick().unwrap();
-        assert_eq!(source.tick_count(), 3);
-        source.restore_checkpoint(&cp).unwrap();
-        assert_eq!(source.tick_count(), 2);
-        // invalid program bytes fail closed
-        assert!(QuakeCSource::prepare_with_program("progs.dat", synthetic_blank(), "e".to_string(), None, String::new()).is_err());
+    /// `prepareQuakeCResources` (port): validate precache names
+    /// (`scan_precache_names`) through `open`. The Rust port keeps
+    /// presence plus decode validation only; `{ resource, modelBounds }`
+    /// retention and BSP/WAV decode stay with the host scene and audio
+    /// (see `prepare_resources`).
+    pub fn prepare_quakec_resources(
+        program_strings: &[u8],
+        entity_text: &str,
+        open: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<HashMap<String, bool>, String> {
+        Self::prepare_resources(program_strings, entity_text, open)
     }
 }

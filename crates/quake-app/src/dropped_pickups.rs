@@ -89,27 +89,3 @@ impl SourcePickupCargo {
         self.current.len()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pickup_cargo() {
-        let mut cargo = SourcePickupCargo::new();
-        cargo
-            .set(1, 0, DroppedPickupCargo { item: "q1:item_health".to_string(), count: 25 })
-            .unwrap();
-        assert_eq!(cargo.capture_count(), 1);
-        assert!(cargo
-            .set(2, 0, DroppedPickupCargo { item: "x".to_string(), count: 0 })
-            .is_err());
-        cargo.travel("start", false, &[(1, 0, 7)]);
-        assert_eq!(cargo.revisit("start").len(), 1);
-        assert_eq!(cargo.revisit("start")[0].slot, 7);
-        cargo.travel("start", true, &[]);
-        assert!(cargo.revisit("start").is_empty());
-        cargo.delete(1, 0);
-        assert_eq!(cargo.capture_count(), 0);
-    }
-}

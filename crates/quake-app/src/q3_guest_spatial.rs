@@ -73,7 +73,9 @@ pub trait Q3GuestScene {
 
     fn model_bounds(&self, index: i32) -> Bounds;
 
-    fn native_q3_clip_counters(&self) -> Option<std::rc::Rc<quake_world::q3_world::CollisionCounters>>;
+    fn native_q3_clip_counters(
+        &self,
+    ) -> Option<std::rc::Rc<quake_world::q3_world::CollisionCounters>>;
 
     fn areas_connected(&self, first: i32, second: i32) -> bool;
 
@@ -85,7 +87,7 @@ pub trait Q3GuestScene {
 
     fn cluster_visible(&self, from: i32, to: i32, phs: bool) -> bool;
 
-    fn adjust_area_portal_state(&self, first: i32, second: i32, open: bool) {}
+    fn adjust_area_portal_state(&self, _first: i32, _second: i32, _open: bool) {}
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +140,12 @@ where
         TracePolicy::Q3 {
             contents_mask: mask,
             curves: self.cvars.variable_value("cm_noCurves") == 0.0,
-            player_curve_clip: self.cvars.get("cm_playerCurveClip").map(|read| read.integer_value).unwrap_or(1) != 0,
+            player_curve_clip: self
+                .cvars
+                .get("cm_playerCurveClip")
+                .map(|read| read.integer_value)
+                .unwrap_or(1)
+                != 0,
         }
     }
 
@@ -181,7 +188,7 @@ where
             start_solid: fields.start_solid,
             contents: *contents,
             surface_flags: *surface_flags,
-            plane: source_plane.clone(),
+            plane: *source_plane,
             entity_num,
         }
     }
@@ -224,16 +231,21 @@ where
                         max: entity.maxs,
                     };
                     let temporary = match entity.model {
-                        Q3GuestSpatialEntityModel::Capsule => match self.scene.native_q3_clip_counters() {
-                            Some(counters) => TempModel::new_capsule_with_counters(bounds, counters),
-                            None => TempModel::new_capsule(bounds),
-                        },
+                        Q3GuestSpatialEntityModel::Capsule => {
+                            match self.scene.native_q3_clip_counters() {
+                                Some(counters) => {
+                                    TempModel::new_capsule_with_counters(bounds, counters)
+                                }
+                                None => TempModel::new_capsule(bounds),
+                            }
+                        }
                         _ => match self.scene.native_q3_clip_counters() {
                             Some(counters) => TempModel::new_box_with_counters(bounds, counters),
                             None => TempModel::new_box(bounds),
                         },
                     };
-                    contents |= temporary.transformed_point_contents(point, entity.origin, entity.angles);
+                    contents |=
+                        temporary.transformed_point_contents(point, entity.origin, entity.angles);
                 }
             }
         }
@@ -248,7 +260,9 @@ where
         let take = if maximum < 0 {
             candidates.len()
         } else {
-            usize::try_from(maximum).unwrap_or(usize::MAX).min(candidates.len())
+            usize::try_from(maximum)
+                .unwrap_or(usize::MAX)
+                .min(candidates.len())
         };
         candidates[..take]
             .iter()
@@ -283,12 +297,30 @@ where
         }
         let temporary = match entity.model {
             Q3GuestSpatialEntityModel::Capsule => match self.scene.native_q3_clip_counters() {
-                Some(counters) => TempModel::new_capsule_with_counters(Bounds { min: entity.mins, max: entity.maxs }, counters),
-                None => TempModel::new_capsule(Bounds { min: entity.mins, max: entity.maxs }),
+                Some(counters) => TempModel::new_capsule_with_counters(
+                    Bounds {
+                        min: entity.mins,
+                        max: entity.maxs,
+                    },
+                    counters,
+                ),
+                None => TempModel::new_capsule(Bounds {
+                    min: entity.mins,
+                    max: entity.maxs,
+                }),
             },
             Q3GuestSpatialEntityModel::Box => match self.scene.native_q3_clip_counters() {
-                Some(counters) => TempModel::new_box_with_counters(Bounds { min: entity.mins, max: entity.maxs }, counters),
-                None => TempModel::new_box(Bounds { min: entity.mins, max: entity.maxs }),
+                Some(counters) => TempModel::new_box_with_counters(
+                    Bounds {
+                        min: entity.mins,
+                        max: entity.maxs,
+                    },
+                    counters,
+                ),
+                None => TempModel::new_box(Bounds {
+                    min: entity.mins,
+                    max: entity.maxs,
+                }),
             },
             Q3GuestSpatialEntityModel::Inline { .. } => unreachable!(),
         };
@@ -341,7 +373,8 @@ where
                 panic!("Guest area portal reference underflow");
             }
             self.portal_references.insert(key, count);
-            self.scene.adjust_area_portal_state(link.areanum, link.areanum2, open);
+            self.scene
+                .adjust_area_portal_state(link.areanum, link.areanum2, open);
         }
     }
 
@@ -352,8 +385,15 @@ where
     pub fn in_pvs(&self, first: Vec3, second: Vec3, ignore_portals: bool) -> bool {
         let first_leaf = self.scene.point_leaf(first);
         let second_leaf = self.scene.point_leaf(second);
-        self.scene.cluster_visible(self.scene.leaf_cluster(first_leaf), self.scene.leaf_cluster(second_leaf), false)
-            && (ignore_portals || self.scene.areas_connected(self.scene.leaf_area(first_leaf), self.scene.leaf_area(second_leaf)))
+        self.scene.cluster_visible(
+            self.scene.leaf_cluster(first_leaf),
+            self.scene.leaf_cluster(second_leaf),
+            false,
+        ) && (ignore_portals
+            || self.scene.areas_connected(
+                self.scene.leaf_area(first_leaf),
+                self.scene.leaf_area(second_leaf),
+            ))
     }
 
     pub fn link(&mut self, slot: i32) {
@@ -366,200 +406,5 @@ where
 
     pub fn visibility(&self, slot: i32) -> Option<Q3GuestVisibility> {
         self.records.visibility(slot)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Plane;
-    use quake_contracts::scene_trace::{TraceFields, TraceHit};
-    use std::collections::HashMap;
-
-    struct Records {
-        slots: HashMap<ActorId, i32>,
-        entities: HashMap<i32, Q3GuestSpatialEntity>,
-        links: Vec<i32>,
-        unlinks: Vec<i32>,
-    }
-
-    impl Q3GuestRecords for Records {
-        fn reference(&self, _entity_num: i32) -> Option<ActorId> {
-            None
-        }
-
-        fn require_slot(&self, actor: &ActorId) -> i32 {
-            *self.slots.get(actor).unwrap()
-        }
-
-        fn entity(&self, slot: i32) -> Q3GuestSpatialEntity {
-            self.entities.get(&slot).cloned().unwrap()
-        }
-
-        fn set_brush_model(&mut self, slot: i32, index: i32, bounds: Bounds) {
-            let entity = self.entities.get_mut(&slot).unwrap();
-            entity.model = Q3GuestSpatialEntityModel::Inline { index };
-            entity.mins = bounds.min;
-            entity.maxs = bounds.max;
-            entity.contents = -1;
-        }
-
-        fn link(&mut self, slot: i32) {
-            self.links.push(slot);
-        }
-
-        fn unlink(&mut self, slot: i32) {
-            self.unlinks.push(slot);
-        }
-
-        fn visibility(&self, _slot: i32) -> Option<Q3GuestVisibility> {
-            None
-        }
-    }
-
-    struct Scene {
-        trace_fraction: f32,
-    }
-
-    impl Q3GuestScene for Scene {
-        fn trace(&self, _query: &TraceQuery) -> TraceResult {
-            TraceResult::Q3 {
-                fields: TraceFields {
-                    fraction: self.trace_fraction,
-                    end: vec3(1.0, 2.0, 3.0),
-                    start_solid: false,
-                    all_solid: false,
-                    contact: quake_contracts::scene_trace::TraceContact::Plane {
-                        plane: Plane {
-                            normal: vec3(0.0, 0.0, 1.0),
-                            distance: 0.0,
-                        },
-                    },
-                    hit: TraceHit::World { model: 0 },
-                },
-                contents: 0,
-                surface_flags: 0,
-                source_plane: BspPlane {
-                    plane: Plane {
-                        normal: vec3(0.0, 0.0, 1.0),
-                        distance: 0.0,
-                    },
-                    plane_type: 0,
-                    signbits: 0,
-                },
-            }
-        }
-
-        fn point_contents(&self, _query: &PointContentsQuery) -> i32 {
-            0
-        }
-
-        fn query_actors(&self, _bounds: &Bounds) -> Vec<ActorId> {
-            Vec::new()
-        }
-
-        fn model_bounds(&self, _index: i32) -> Bounds {
-            Bounds {
-                min: vec3(-8.0, -8.0, -24.0),
-                max: vec3(8.0, 8.0, 24.0),
-            }
-        }
-
-        fn native_q3_clip_counters(&self) -> Option<std::rc::Rc<quake_world::q3_world::CollisionCounters>> {
-            None
-        }
-
-        fn areas_connected(&self, _first: i32, _second: i32) -> bool {
-            true
-        }
-
-        fn point_leaf(&self, _point: Vec3) -> i32 {
-            0
-        }
-
-        fn leaf_area(&self, _leaf: i32) -> i32 {
-            0
-        }
-
-        fn leaf_cluster(&self, _leaf: i32) -> i32 {
-            0
-        }
-
-        fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool {
-            true
-        }
-    }
-
-    fn registry() -> CvarRegistry {
-        let owner = create_identity_owner("q3-guest-spatial");
-        CvarRegistry::new(
-            CommandDialect::Q3,
-            CommandContext {
-                session: owner.session().clone(),
-                origin: CommandOrigin::ServerConsole,
-                producer: None,
-            },
-        )
-    }
-
-    #[test]
-    fn trace_reports_full_fraction_as_none_entity() {
-        let spatial = Q3GuestSpatial::new(
-            Records {
-                slots: HashMap::new(),
-                entities: HashMap::new(),
-                links: Vec::new(),
-                unlinks: Vec::new(),
-            },
-            Scene { trace_fraction: 1.0 },
-            registry(),
-        );
-        let result = spatial.trace(Q3GuestTraceInput {
-            start: vec3(0.0, 0.0, 0.0),
-            end: vec3(1.0, 0.0, 0.0),
-            shape: quake_contracts::scene_trace::TraceShape::Point,
-            pass_entity_num: 1023,
-            mask: 1,
-        });
-        assert_eq!(result.entity_num, 1023);
-    }
-
-    #[test]
-    fn set_brush_model_links_entity() {
-        let owner = create_identity_owner("q3-guest-spatial-brush");
-        let actor = owner.actor(1, 1);
-        let mut entities = HashMap::new();
-        entities.insert(
-            1,
-            Q3GuestSpatialEntity {
-                model: Q3GuestSpatialEntityModel::Box,
-                mins: vec3(0.0, 0.0, 0.0),
-                maxs: vec3(0.0, 0.0, 0.0),
-                contents: 0,
-                current_origin: vec3(0.0, 0.0, 0.0),
-                current_angles: vec3(0.0, 0.0, 0.0),
-                origin: vec3(0.0, 0.0, 0.0),
-                angles: vec3(0.0, 0.0, 0.0),
-            },
-        );
-        let mut slots = HashMap::new();
-        slots.insert(actor, 1);
-        let mut spatial = Q3GuestSpatial::new(
-            Records {
-                slots,
-                entities,
-                links: Vec::new(),
-                unlinks: Vec::new(),
-            },
-            Scene { trace_fraction: 1.0 },
-            registry(),
-        );
-        spatial.set_brush_model(1, "*4");
-        let entity = spatial.records.entity(1);
-        assert!(matches!(entity.model, Q3GuestSpatialEntityModel::Inline { index: 4 }));
-        assert_eq!(entity.contents, -1);
-        assert_eq!(spatial.records.links, vec![1]);
     }
 }

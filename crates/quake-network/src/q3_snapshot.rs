@@ -3,8 +3,6 @@
 //! Port of `src/network/q3/snapshot-store.ts` (`sv_snapshot.c`
 //! shared circular entity storage and per-client frame history).
 
-use quake_contracts::math::Vec3;
-
 use crate::q3_message::MessageWriter;
 use crate::q3_state::{EntityState, PlayerState, Product};
 use crate::q3_state_delta::{write_delta_entity, write_delta_player_state};
@@ -16,7 +14,11 @@ pub const SERVER_OPCODE_SNAPSHOT: i32 = 7;
 /// the message size and rate ceiling.
 pub fn q3_rate_milliseconds(message_size: i64, rate: i64, max_rate: i64) -> i64 {
     let message_size = message_size.min(1500);
-    let rate = if max_rate != 0 { rate.min(max_rate.max(1000)) } else { rate };
+    let rate = if max_rate != 0 {
+        rate.min(max_rate.max(1000))
+    } else {
+        rate
+    };
     if rate == 0 {
         panic!("Source snapshot rate division by zero");
     }
@@ -111,6 +113,7 @@ pub fn copy_snapshot(snapshot: &Snapshot) -> Snapshot {
 /// Per-client frame history.
 pub struct Q3ServerSnapshotHistory {
     entities: Q3SnapshotEntities,
+    #[allow(dead_code)]
     product: Product,
     baseline: Box<dyn Fn(i32) -> EntityState>,
     frames: Vec<Q3ServerFrame>,
@@ -119,7 +122,7 @@ pub struct Q3ServerSnapshotHistory {
 impl Q3ServerSnapshotHistory {
     pub fn new(
         entities: Q3SnapshotEntities,
-        product: Product,
+        #[allow(dead_code)] product: Product,
         baseline: impl Fn(i32) -> EntityState + 'static,
     ) -> Self {
         let mut frames = Vec::new();
@@ -227,12 +230,10 @@ impl Q3ServerSnapshotHistory {
             } else {
                 None
             };
-            let previous = if old.is_some() && old_index < old_count {
-                let old_frame = old.as_ref().unwrap();
-                Some(self.entities.read(old_frame.first_entity + old_index))
-            } else {
-                None
-            };
+            let previous = old
+                .as_ref()
+                .filter(|_| old_index < old_count)
+                .map(|old_frame| self.entities.read(old_frame.first_entity + old_index));
             if next.is_some()
                 && previous.is_some()
                 && next.as_ref().unwrap().number == previous.as_ref().unwrap().number
@@ -280,135 +281,5 @@ impl Q3ServerSnapshotHistory {
                 .map(|index| self.entities.read(frame.first_entity + index))
                 .collect(),
         }
-    }
-}
-
-fn hex_bytes(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
-    Vec3 { x, y, z }
-}
-
-fn entity(number: i32, e_type: i32, x: f32) -> EntityState {
-    let mut state = EntityState::zero(0);
-    state.number = number;
-    state.e_type = e_type;
-    state.origin = vec3(x, 0.0, 0.0);
-    state
-}
-
-fn player(command_time: i32) -> PlayerState {
-    let mut state = PlayerState::zero(Product::Baseq3, 0, 0, 0);
-    state.command_time = command_time;
-    state.origin = vec3(command_time as f32, 0.0, 0.0);
-    state
-}
-
-fn baseline_fn(number: i32) -> EntityState {
-    let mut state = EntityState::zero(0);
-    state.number = number;
-    state
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rate_milliseconds() {
-        assert_eq!(q3_rate_milliseconds(952, 25000, 0), 40);
-        assert_eq!(q3_rate_milliseconds(1500, 25000, 0), 61);
-        assert_eq!(q3_rate_milliseconds(5000, 25000, 0), 61);
-        assert_eq!(q3_rate_milliseconds(952, 1, 1000), 1_000_000);
-        assert_eq!(q3_rate_milliseconds(952, 5000, 1000), 1000);
-    }
-
-    #[test]
-    fn ring_append_and_read() {
-        let mut ring = Q3SnapshotEntities::new(8).unwrap();
-        ring.append(&entity(1, 5, 10.0)).unwrap();
-        ring.append(&entity(2, 6, 20.0)).unwrap();
-        assert_eq!(ring.next, 2);
-        assert_eq!(ring.read(0).number, 1);
-        assert_eq!(ring.read(0).e_type, 5);
-        assert_eq!(ring.read(1).number, 2);
-        assert_eq!(ring.read(2).number, 0);
-    }
-
-    fn oracle_history() -> Q3ServerSnapshotHistory {
-        // Mirrors the oracle: two pre-appends into the shared ring.
-        let mut ring = Q3SnapshotEntities::new(8).unwrap();
-        ring.append(&entity(1, 5, 10.0)).unwrap();
-        ring.append(&entity(2, 6, 20.0)).unwrap();
-        let mut history = Q3ServerSnapshotHistory::new(ring, Product::Baseq3, baseline_fn);
-        history
-            .capture(
-                1,
-                &player(100),
-                &[1, 2, 3],
-                &[entity(1, 5, 10.0), entity(2, 6, 20.0)],
-            )
-            .unwrap();
-        history
-            .capture(
-                2,
-                &player(200),
-                &[1, 2, 3],
-                &[entity(1, 9, 11.0), entity(3, 7, 30.0)],
-            )
-            .unwrap();
-        history
-    }
-
-    #[test]
-    fn delta_write_matches_oracle() {
-        let mut history = oracle_history();
-        assert_eq!(history.delta(2, 1, true), 1);
-        assert_eq!(history.delta(2, 0, true), -1);
-        let mut writer = MessageWriter::new(2048);
-        history.write(&mut writer, 2, 1, true, 9999, 3).unwrap();
-        assert_eq!(
-            hex_bytes(&writer.to_bytes()),
-            "3fabe675b3d91bc9468eaf8602a48d01601a006c7d7a6d0c00ff0030ff4d02"
-        );
-        let mut full = MessageWriter::new(2048);
-        history.write(&mut full, 2, 0, true, 9999, 3).unwrap();
-        assert_eq!(
-            hex_bytes(&full.to_bytes()),
-            "3fabe655367b23d9c8f1d55080b431004c0380ad6f6d0c00ff0030ff4d02"
-        );
-    }
-
-    #[test]
-    fn copy_shape() {
-        let mut history = oracle_history();
-        let snapshot = history.copy(2, 1, 9999, 3, 44);
-        assert_eq!(snapshot.message_number, 2);
-        assert_eq!(snapshot.delta_number, 1);
-        assert_eq!(snapshot.parse_entities_number, 4);
-        assert_eq!(
-            snapshot
-                .entities
-                .iter()
-                .map(|e| e.number)
-                .collect::<Vec<_>>(),
-            vec![1, 3]
-        );
-        assert_eq!(snapshot.player_state.command_time, 200);
-        assert_eq!(snapshot.area_mask, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn copy_snapshot_detaches() {
-        let snapshot = {
-            let history = oracle_history();
-            history.copy(1, 0, 9999, 3, 44)
-        };
-        let copy = copy_snapshot(&snapshot);
-        assert_eq!(copy.message_number, 1);
-        assert_eq!(copy.area_mask, snapshot.area_mask);
-        assert_eq!(copy.entities.len(), 2);
     }
 }

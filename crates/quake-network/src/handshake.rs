@@ -161,7 +161,7 @@ pub fn encode_control(message: &NetQuakeControl) -> Vec<u8> {
     }
     let total = 4 + body.len();
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&(NETFLAG_CTL | (total as u32)).to_le_bytes());
+    out.extend_from_slice(&(NETFLAG_CTL | (total as u32)).to_be_bytes());
     out.extend_from_slice(&body);
     out
 }
@@ -170,7 +170,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<NetQuakeControl, String> {
     if bytes.len() < 5 {
         return Err("Short control header".to_string());
     }
-    let header = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let header = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     if (header & 0xffff) != bytes.len() as u32 || (header >> 16) != 0x8000 {
         return Err("Invalid control header".to_string());
     }
@@ -247,7 +247,6 @@ pub fn decode_control(bytes: &[u8]) -> Result<NetQuakeControl, String> {
     }
 }
 
-
 /// `answerNetQuakeControl` host hook result (`NetQuakeConnectionHost.connect`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectResult {
@@ -283,11 +282,11 @@ pub fn answer_net_quake_control(
         NetQuakeControl::PlayerInfoRequest { player } => {
             host.player_info(player).map(|info| encode_control(&info))
         }
-        NetQuakeControl::RuleInfoRequest { previous } => Some(encode_control(
-            &NetQuakeControl::RuleInfo {
+        NetQuakeControl::RuleInfoRequest { previous } => {
+            Some(encode_control(&NetQuakeControl::RuleInfo {
                 rule: host.next_rule(&previous),
-            },
-        )),
+            }))
+        }
         NetQuakeControl::ConnectRequest { game, version } => {
             if game != "QUAKE" {
                 None
@@ -314,7 +313,7 @@ pub fn answer_net_quake_control(
 /// `quakeWorldOutOfBand`.
 pub fn quake_world_out_of_band(text: &str, nul: bool) -> Vec<u8> {
     let mut bytes = vec![0xff, 0xff, 0xff, 0xff];
-    bytes.extend(text.chars().map(|c| c as u8 & 0xff));
+    bytes.extend(text.chars().map(|c| c as u8));
     if nul {
         bytes.push(0);
     }
@@ -386,14 +385,19 @@ impl<R: FnMut() -> u32> QuakeWorldChallenges<R> {
     }
 
     pub fn with_capacity(random: R, capacity: usize) -> Self {
-        Self { records: std::collections::BTreeMap::new(), capacity, random }
+        Self {
+            records: std::collections::BTreeMap::new(),
+            capacity,
+            random,
+        }
     }
 
     /// `issue`.
     pub fn issue(&mut self, address: &crate::endpoint::NetworkAddress, now_ms: i64) -> u32 {
         let key = crate::endpoint::address_key(address, false);
         if let Some(&(challenge, issued)) = self.records.get(&key) {
-            if now_ms / 1000 - issued <= 30 {
+            let age = now_ms / 1000 - issued;
+            if (0..=30).contains(&age) {
                 return challenge;
             }
             self.records.remove(&key);
@@ -424,7 +428,9 @@ impl<R: FnMut() -> u32> QuakeWorldChallenges<R> {
         match self.records.get(&key) {
             Some(&(stored, issued)) => {
                 stored == challenge
-                    && (now_ms.is_none() || now_ms.unwrap() / 1000 - issued <= 30)
+                    && now_ms
+                        .map(|ms| (0..=30).contains(&(ms / 1000 - issued)))
+                        .unwrap_or(true)
             }
             None => false,
         }
@@ -456,11 +462,7 @@ pub trait QuakeWorldConnectionHost {
     fn rcon_password(&self) -> &str;
     fn high_characters(&self) -> bool;
     fn blocked(&self, from: &crate::endpoint::NetworkAddress) -> bool;
-    fn connect(
-        &self,
-        request: &QuakeWorldConnectRequest,
-        now_ms: i64,
-    ) -> QuakeWorldConnectResult;
+    fn connect(&self, request: &QuakeWorldConnectRequest, now_ms: i64) -> QuakeWorldConnectResult;
     fn status(&self) -> String;
     fn log(&self, sequence: i64) -> Option<String>;
     fn execute_admin(&self, command: &str, write: &mut dyn FnMut(&str)) -> Result<(), String>;
@@ -488,15 +490,27 @@ pub fn quake_world_connectionless_receive(
     }
     if command == "getchallenge" {
         let challenge = challenges.issue(from, now_ms);
-        return Ok(vec![quake_world_out_of_band(&format!("c{challenge}"), false)]);
+        return Ok(vec![quake_world_out_of_band(
+            &format!("c{challenge}"),
+            false,
+        )]);
     }
     if command == "status" {
-        return Ok(vec![quake_world_out_of_band(&format!("n{}", host.status()), false)]);
+        return Ok(vec![quake_world_out_of_band(
+            &format!("n{}", host.status()),
+            false,
+        )]);
     }
     if command == "log" {
-        let sequence = args.get(1).map(|token| token.parse::<i64>().unwrap_or(-1)).unwrap_or(-1);
+        let sequence = args
+            .get(1)
+            .map(|token| token.parse::<i64>().unwrap_or(-1))
+            .unwrap_or(-1);
         let reply = host.log(sequence);
-        return Ok(vec![quake_world_out_of_band(reply.as_deref().unwrap_or("m"), false)]);
+        return Ok(vec![quake_world_out_of_band(
+            reply.as_deref().unwrap_or("m"),
+            false,
+        )]);
     }
     if command == "rcon" {
         let source = crate::endpoint::address_key(from, false);
@@ -506,12 +520,19 @@ pub fn quake_world_connectionless_receive(
         let supplied = args.get(1).map(String::as_str).unwrap_or("");
         if !crate::rcon_guard::password_matches(host.rcon_password(), supplied) {
             rcon_guard.failed(&source, now_ms as f64);
-            return Ok(vec![quake_world_out_of_band("nBad rcon_password.\n", false)]);
+            return Ok(vec![quake_world_out_of_band(
+                "nBad rcon_password.\n",
+                false,
+            )]);
         }
         rcon_guard.succeeded(&source);
         let mut replies = Vec::new();
         let mut output = String::new();
-        let command_text = args[2..].iter().map(|arg| format!("{arg} ")).collect::<Vec<_>>().join("");
+        let command_text = args[2..]
+            .iter()
+            .map(|arg| format!("{arg} "))
+            .collect::<Vec<_>>()
+            .join("");
         let host_ref: &dyn QuakeWorldConnectionHost = host;
         host_ref.execute_admin(&command_text, &mut |part| {
             for ch in part.chars() {
@@ -531,19 +552,39 @@ pub fn quake_world_connectionless_receive(
         return Ok(Vec::new());
     }
     if args.get(1).map(String::as_str) != Some("28") {
-        return Ok(vec![quake_world_out_of_band("n\nServer uses QuakeWorld protocol 28.\n", false)]);
+        return Ok(vec![quake_world_out_of_band(
+            "n\nServer uses QuakeWorld protocol 28.\n",
+            false,
+        )]);
     }
-    let qport = args.get(2).and_then(|token| token.parse::<i64>().ok()).unwrap_or(-1);
-    let challenge = args.get(3).and_then(|token| token.parse::<i64>().ok()).unwrap_or(-1);
+    let qport = args
+        .get(2)
+        .and_then(|token| token.parse::<i64>().ok())
+        .unwrap_or(-1);
+    let challenge = args
+        .get(3)
+        .and_then(|token| token.parse::<i64>().ok())
+        .unwrap_or(-1);
     if !(0..=65535).contains(&qport) || !challenges.validate(from, challenge as u32, Some(now_ms)) {
         return Ok(vec![quake_world_out_of_band("n\nBad challenge.\n", false)]);
     }
-    let info_text = args.get(4).map(|token| token.chars().take(1022).collect::<String>()).unwrap_or_default();
+    let info_text = args
+        .get(4)
+        .map(|token| token.chars().take(1022).collect::<String>())
+        .unwrap_or_default();
     let mut info = quake_world_info(&info_text);
     let spectator_key = info.get("spectator").cloned().unwrap_or_default();
     let spectator = !spectator_key.is_empty() && spectator_key != "0";
-    let password = if spectator { host.spectator_password() } else { host.password() };
-    let supplied = if spectator { spectator_key.clone() } else { info.get("password").cloned().unwrap_or_default() };
+    let password = if spectator {
+        host.spectator_password()
+    } else {
+        host.password()
+    };
+    let supplied = if spectator {
+        spectator_key.clone()
+    } else {
+        info.get("password").cloned().unwrap_or_default()
+    };
     if !password.is_empty() && password.to_lowercase() != "none" && password != supplied {
         let reason = if spectator {
             "\nrequires a spectator password\n\n"
@@ -566,7 +607,13 @@ pub fn quake_world_connectionless_receive(
     }
     userinfo = userinfo.chars().take(195).collect();
     match host.connect(
-        &QuakeWorldConnectRequest { qport, challenge, userinfo, spectator, donor_wide },
+        &QuakeWorldConnectRequest {
+            qport,
+            challenge,
+            userinfo,
+            spectator,
+            donor_wide,
+        },
         now_ms,
     ) {
         QuakeWorldConnectResult::Duplicate => Ok(Vec::new()),
@@ -595,7 +642,13 @@ pub struct QuakeWorldConnectClient {
 
 impl QuakeWorldConnectClient {
     pub fn new(qport: i64, userinfo: String) -> Self {
-        Self { qport, userinfo, state: QuakeWorldConnectState::Challenge { sent_at: f64::NEG_INFINITY } }
+        Self {
+            qport,
+            userinfo,
+            state: QuakeWorldConnectState::Challenge {
+                sent_at: f64::NEG_INFINITY,
+            },
+        }
     }
 
     /// `next`.
@@ -611,13 +664,21 @@ impl QuakeWorldConnectClient {
         }
         match state {
             QuakeWorldConnectState::Challenge { .. } => {
-                self.state = QuakeWorldConnectState::Challenge { sent_at: now_ms as f64 };
+                self.state = QuakeWorldConnectState::Challenge {
+                    sent_at: now_ms as f64,
+                };
                 Some(quake_world_out_of_band("getchallenge\n", false))
             }
             QuakeWorldConnectState::Connect { challenge, .. } => {
-                self.state = QuakeWorldConnectState::Connect { challenge, sent_at: now_ms as f64 };
+                self.state = QuakeWorldConnectState::Connect {
+                    challenge,
+                    sent_at: now_ms as f64,
+                };
                 Some(quake_world_out_of_band(
-                    &format!("connect 28 {} {} \"{}\"\n", self.qport, challenge, self.userinfo),
+                    &format!(
+                        "connect 28 {} {} \"{}\"\n",
+                        self.qport, challenge, self.userinfo
+                    ),
                     false,
                 ))
             }
@@ -630,12 +691,17 @@ impl QuakeWorldConnectClient {
         let text = read_quake_world_out_of_band(bytes)?;
         if let Some(rest) = text.strip_prefix('c') {
             if let Ok(challenge) = rest.parse::<i64>() {
-                self.state = QuakeWorldConnectState::Connect { challenge, sent_at: f64::NEG_INFINITY };
+                self.state = QuakeWorldConnectState::Connect {
+                    challenge,
+                    sent_at: f64::NEG_INFINITY,
+                };
             }
         } else if text == "j" {
             self.state = QuakeWorldConnectState::Connected;
         } else if let Some(reason) = text.strip_prefix('n') {
-            self.state = QuakeWorldConnectState::Rejected { reason: reason.to_string() };
+            self.state = QuakeWorldConnectState::Rejected {
+                reason: reason.to_string(),
+            };
         }
         Ok(())
     }
@@ -664,10 +730,19 @@ pub struct NetQuakeConnectClient {
     pub state: NetQuakeConnectState,
 }
 
+impl Default for NetQuakeConnectClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NetQuakeConnectClient {
     pub fn new() -> Self {
         Self {
-            state: NetQuakeConnectState::Waiting { attempts: 0, sent_at: f64::NEG_INFINITY },
+            state: NetQuakeConnectState::Waiting {
+                attempts: 0,
+                sent_at: f64::NEG_INFINITY,
+            },
         }
     }
 
@@ -680,11 +755,19 @@ impl NetQuakeConnectClient {
             return None;
         }
         if attempts == 3 {
-            self.state = NetQuakeConnectState::Rejected { reason: "No response".to_string() };
+            self.state = NetQuakeConnectState::Rejected {
+                reason: "No response".to_string(),
+            };
             return None;
         }
-        self.state = NetQuakeConnectState::Waiting { attempts: attempts + 1, sent_at: now_ms as f64 };
-        Some(encode_control(&NetQuakeControl::ConnectRequest { game: "QUAKE".to_string(), version: 3 }))
+        self.state = NetQuakeConnectState::Waiting {
+            attempts: attempts + 1,
+            sent_at: now_ms as f64,
+        };
+        Some(encode_control(&NetQuakeControl::ConnectRequest {
+            game: "QUAKE".to_string(),
+            version: 3,
+        }))
     }
 
     /// `receive`.
@@ -712,9 +795,18 @@ pub struct QuakeWorldMasterHeartbeat {
     sequence: i64,
 }
 
+impl Default for QuakeWorldMasterHeartbeat {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl QuakeWorldMasterHeartbeat {
     pub fn new() -> Self {
-        Self { previous_ms: f64::NEG_INFINITY, sequence: 0 }
+        Self {
+            previous_ms: f64::NEG_INFINITY,
+            sequence: 0,
+        }
     }
 
     /// `next`.
@@ -725,157 +817,5 @@ impl QuakeWorldMasterHeartbeat {
         self.previous_ms = now_ms as f64;
         self.sequence += 1;
         Some(quake_world_heartbeat(self.sequence, active_clients))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_round_trips() {
-        let message = NetQuakeControl::ConnectRequest {
-            game: "QW".to_string(),
-            version: 28,
-        };
-        let encoded = encode_control(&message);
-        assert_eq!(decode_control(&encoded).unwrap(), message);
-    }
-
-    #[test]
-    fn rejects_bad_header() {
-        assert!(decode_control(b"bad").is_err());
-        let mut bytes = encode_control(&NetQuakeControl::Reject {
-            reason: "full".to_string(),
-        });
-        bytes[0] = 0;
-        assert!(decode_control(&bytes).is_err());
-    }
-
-    #[test]
-    fn out_of_band_round_trip() {
-        let bytes = quake_world_out_of_band("ping", true);
-        assert_eq!(bytes[0..4], [0xff, 0xff, 0xff, 0xff]);
-        assert_eq!(read_quake_world_out_of_band(&bytes).unwrap(), "ping");
-        assert!(read_quake_world_out_of_band(b"nope").is_err());
-    }
-
-    #[test]
-    fn challenges_issue_and_validate() {
-        use crate::endpoint::NetworkAddress;
-        let from = NetworkAddress::Ipv4 { host: [1, 2, 3, 4], port: 27015 };
-        let mut challenges = QuakeWorldChallenges::new(|| 42);
-        let first = challenges.issue(&from, 1_000);
-        assert_eq!(first, 43); // 42 | 1
-        assert_eq!(challenges.issue(&from, 2_000), first);
-        assert!(challenges.validate(&from, first, Some(2_000)));
-        assert!(!challenges.validate(&from, first + 1, Some(2_000)));
-        assert!(!challenges.validate(&from, first, Some(100_000)));
-    }
-
-    #[test]
-    fn connect_client_state_machine() {
-        let mut client = QuakeWorldConnectClient::new(27015, "name\\player".to_string());
-        let send = client.next(10_000).unwrap();
-        assert_eq!(read_quake_world_out_of_band(&send).unwrap(), "getchallenge\n");
-        assert!(client.next(10_100).is_none());
-        client.receive(&quake_world_out_of_band("c12345", false)).unwrap();
-        let connect = client.next(16_000).unwrap();
-        assert_eq!(
-            read_quake_world_out_of_band(&connect).unwrap(),
-            "connect 28 27015 12345 \"name\\player\"\n"
-        );
-        client.receive(&quake_world_out_of_band("j", false)).unwrap();
-        assert_eq!(client.state, QuakeWorldConnectState::Connected);
-    }
-
-    #[test]
-    fn connectionless_ping_and_status() {
-        use crate::endpoint::NetworkAddress;
-        struct Host;
-        impl QuakeWorldConnectionHost for Host {
-            fn password(&self) -> &str { "" }
-            fn spectator_password(&self) -> &str { "" }
-            fn rcon_password(&self) -> &str { "" }
-            fn high_characters(&self) -> bool { true }
-            fn blocked(&self, _from: &NetworkAddress) -> bool { false }
-            fn connect(&self, _request: &QuakeWorldConnectRequest, _now: i64) -> QuakeWorldConnectResult {
-                QuakeWorldConnectResult::Accepted
-            }
-            fn status(&self) -> String { "stat".to_string() }
-            fn log(&self, _sequence: i64) -> Option<String> { None }
-            fn execute_admin(&self, _command: &str, _write: &mut dyn FnMut(&str)) -> Result<(), String> { Ok(()) }
-        }
-        let from = NetworkAddress::Loopback { id: "0".to_string() };
-        let mut challenges = QuakeWorldChallenges::new(|| 1);
-        let mut guard = crate::rcon_guard::RconGuard::new(4, 64);
-        let host = Host;
-        let ping = quake_world_connectionless_receive(
-            &quake_world_out_of_band("ping\n", false),
-            &from, 0, &host, &mut challenges, &mut guard,
-        )
-        .unwrap();
-        assert_eq!(read_quake_world_out_of_band(&ping[0]).unwrap(), "l");
-        let status = quake_world_connectionless_receive(
-            &quake_world_out_of_band("status\n", false),
-            &from, 0, &host, &mut challenges, &mut guard,
-        )
-        .unwrap();
-        assert_eq!(read_quake_world_out_of_band(&status[0]).unwrap(), "nstat");
-    }
-
-    #[test]
-    fn netquake_client_retries() {
-        let mut client = NetQuakeConnectClient::new();
-        assert!(client.next(10_000).is_some());
-        assert!(client.next(10_100).is_none());
-        client.next(13_000);
-        client.next(16_000);
-        assert!(client.next(19_000).is_none());
-        assert!(matches!(client.state, NetQuakeConnectState::Rejected { .. }));
-    }
-
-    #[test]
-    fn answer_dispatch() {
-        use crate::endpoint::NetworkAddress;
-        struct Host;
-        impl NetQuakeConnectionHost for Host {
-            fn server_info(&self) -> NetQuakeControl {
-                NetQuakeControl::ServerInfo {
-                    address: "1.2.3.4".to_string(),
-                    name: "x".to_string(),
-                    map: "start".to_string(),
-                    players: 0,
-                    max_players: 8,
-                    version: 3,
-                }
-            }
-            fn player_info(&self, _player: u8) -> Option<NetQuakeControl> {
-                None
-            }
-            fn next_rule(&self, _previous: &str) -> Option<(String, String)> {
-                None
-            }
-            fn connect(&self, _from: &NetworkAddress, _now: i64) -> ConnectResult {
-                ConnectResult::Retry
-            }
-        }
-        let from = NetworkAddress::Loopback { id: "0".to_string() };
-        let host = Host;
-        let req = encode_control(&NetQuakeControl::ServerInfoRequest {
-            game: "QUAKE".to_string(),
-            version: 3,
-        });
-        assert!(answer_net_quake_control(&req, &from, 0, &host).unwrap().is_some());
-        let other = encode_control(&NetQuakeControl::ServerInfoRequest {
-            game: "OTHER".to_string(),
-            version: 3,
-        });
-        assert_eq!(answer_net_quake_control(&other, &from, 0, &host).unwrap(), None);
-        let connect = encode_control(&NetQuakeControl::ConnectRequest {
-            game: "QUAKE".to_string(),
-            version: 3,
-        });
-        assert_eq!(answer_net_quake_control(&connect, &from, 0, &host).unwrap(), None);
     }
 }

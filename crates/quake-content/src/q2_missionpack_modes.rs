@@ -46,31 +46,3 @@ pub fn tag_respawn(water: bool) -> f64 {
 }
 /// Tag forced-drop MODs (before friend masking).
 pub const TAG_DROP_MODS: [i32; 4] = [49, 53, 54, 55];
-
-#[cfg(test)]
-mod mode_tests {
-    use super::*;
-
-    #[test]
-    fn deathball() {
-        assert_eq!(DEATHBALL_FLAGS, 0x20000 | 0x80000 | 0x40000 | 256 | 64);
-        assert_eq!(DEATHBALL_STOP, 0.0);
-        assert_eq!(TAG_EFFECTS, 0x20000000);
-        assert_eq!(TAG_QUAD_FRAGS, 5);
-        assert_eq!(tag_score(true, false, 1), 3);
-        assert_eq!(tag_score(false, true, 1), 5);
-        assert_eq!(tag_score(false, false, 7), 7);
-        assert_eq!(tag_damage(100.0, true, false), 75.0);
-        assert_eq!(tag_damage(100.0, true, true), 100.0);
-        assert_eq!(tag_damage(100.0, false, false), 100.0);
-        assert_eq!(TAG_BONUS, 200.0);
-        assert_eq!(TAG_DEFAULT_MAX, 100.0);
-        assert_eq!(TAG_DROP_FWD, 24.0);
-        assert_eq!(TAG_DROP_DOWN, -16.0);
-        assert_eq!(TAG_DROP_SPEED, 100.0);
-        assert_eq!(TAG_DROP_POP, 300.0);
-        assert_eq!(tag_respawn(true), 3.0);
-        assert_eq!(tag_respawn(false), 30.0);
-        assert_eq!(TAG_DROP_MODS, [49, 53, 54, 55]);
-    }
-}

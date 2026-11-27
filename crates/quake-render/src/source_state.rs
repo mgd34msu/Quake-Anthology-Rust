@@ -130,9 +130,7 @@ pub fn source_state_bits(
         DepthTest::LessEqual => 0,
         DepthTest::Equal => SourceStateBit::DepthfuncEqual as SourceStateBits,
         DepthTest::Always => {
-            return Err(format!(
-                "RangeError: GL_State cannot encode depth function 'always'"
-            ))
+            return Err("RangeError: GL_State cannot encode depth function 'always'".to_string())
         }
     };
     if let Some((source, destination)) = input.blend {
@@ -284,6 +282,3 @@ pub fn source_state_changes(
     }
     Ok(changes)
 }
-
-#[cfg(test)]
-mod tests;

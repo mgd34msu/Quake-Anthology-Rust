@@ -11,11 +11,14 @@
 //! `CM_UP` bit exactly like `q2repro`.
 
 use crate::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
-use crate::q2_constants::{CM_ANGLE1, CM_ANGLE2, CM_ANGLE3, CM_BUTTONS, CM_FORWARD, CM_IMPULSE, CM_SIDE, CM_UP};
+use crate::q2_constants::{
+    CM_ANGLE1, CM_ANGLE2, CM_ANGLE3, CM_BUTTONS, CM_FORWARD, CM_IMPULSE, CM_SIDE, CM_UP,
+};
 use crate::q2_message::{
     check_message_read, create_message, message_bytes, msg_read_byte, msg_read_long,
     msg_read_short, msg_read_string, msg_write_byte, msg_write_long, Q2SzBuf, Q2Usercmd,
 };
+use crate::q2_rerelease_codec::ClcBatchMoveError;
 use crate::q2_wire::Q2WireCodec;
 
 /// One batch-move frame (`ClcBatchMoveFrameT`).
@@ -38,10 +41,21 @@ pub enum Q2ClientEvent {
     Nop,
     Userinfo(String),
     Command(String),
-    UserinfoDelta { name: String, value: String },
-    Setting { index: i16, value: i16 },
-    Move { last_frame: i32, commands: [Q2Usercmd; 3] },
-    BatchMove { batch: BatchMove },
+    UserinfoDelta {
+        name: String,
+        value: String,
+    },
+    Setting {
+        index: i16,
+        value: i16,
+    },
+    Move {
+        last_frame: i32,
+        commands: [Q2Usercmd; 3],
+    },
+    BatchMove {
+        batch: BatchMove,
+    },
 }
 
 /// One decoded client record (`Q2ClientRecord`).
@@ -89,7 +103,11 @@ fn read_delta_usercmd(
         }
         Q2ChannelProtocolKind::R1q2 => {
             let from_r1 = crate::q2_r1_codec::R1Q2Usercmd {
-                angles: [from.angles[0] as i32, from.angles[1] as i32, from.angles[2] as i32],
+                angles: [
+                    from.angles[0] as i32,
+                    from.angles[1] as i32,
+                    from.angles[2] as i32,
+                ],
                 forwardmove: from.forwardmove,
                 sidemove: from.sidemove,
                 upmove: from.upmove,
@@ -101,10 +119,19 @@ fn read_delta_usercmd(
             let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
             let mut reader = crate::coord::MessageReader::new(&remaining);
             let mut out = crate::q2_r1_codec::R1Q2Usercmd::default();
-            crate::q2_r1_codec::read_r1q2_delta_usercmd(&mut reader, &from_r1, &mut out, minor_version);
+            crate::q2_r1_codec::read_r1q2_delta_usercmd(
+                &mut reader,
+                &from_r1,
+                &mut out,
+                minor_version,
+            );
             buf.readcount += reader.offset;
             Ok(Q2Usercmd {
-                angles: [out.angles[0] as i16, out.angles[1] as i16, out.angles[2] as i16],
+                angles: [
+                    out.angles[0] as i16,
+                    out.angles[1] as i16,
+                    out.angles[2] as i16,
+                ],
                 forwardmove: out.forwardmove,
                 sidemove: out.sidemove,
                 upmove: out.upmove,
@@ -119,7 +146,7 @@ fn read_delta_usercmd(
             let bits = buf.data.get(buf.readcount).copied().unwrap_or(0) as i32;
             if bits & CM_UP != 0 {
                 return Err(
-                    "q2repro (1038) non-batched movement has reserved CM_UP bit".to_string(),
+                    "q2repro (1038) non-batched movement has reserved CM_UP bit".to_string()
                 );
             }
             Ok(crate::q2_message::msg_read_delta_usercmd(buf, from))
@@ -193,7 +220,7 @@ pub fn read_q2_client_messages(
                     selected_seat = msg_read_byte(buf) - 1;
                     if selected_seat < 0 || selected_seat >= seats {
                         return Err(
-                            "Q2 connection does not own the selected split player".to_string(),
+                            "Q2 connection does not own the selected split player".to_string()
                         );
                     }
                 }
@@ -222,14 +249,22 @@ pub fn read_q2_client_messages(
                 let has_checksum = clc_move_has_checksum(protocol);
                 let checksum = if has_checksum { msg_read_byte(buf) } else { 0 };
                 let checksum_start = buf.readcount;
-                let seat_count = if kind == Q2ChannelProtocolKind::Kex { seats } else { 1 };
+                let seat_count = if kind == Q2ChannelProtocolKind::Kex {
+                    seats
+                } else {
+                    1
+                };
                 // lastFrame precedes the per-seat triples.
                 let last_frame = msg_read_long(buf);
                 for seat in 0..seat_count {
                     let default_cmd = Q2Usercmd::default();
-                    let lightlevel =
-                        if kind == Q2ChannelProtocolKind::Kex { msg_read_byte(buf) } else { 0 };
-                    let oldest = read_delta_usercmd(kind, buf, &default_cmd, protocol.version as i32)?;
+                    let lightlevel = if kind == Q2ChannelProtocolKind::Kex {
+                        msg_read_byte(buf)
+                    } else {
+                        0
+                    };
+                    let oldest =
+                        read_delta_usercmd(kind, buf, &default_cmd, protocol.version as i32)?;
                     let old = read_delta_usercmd(kind, buf, &oldest, protocol.version as i32)?;
                     let mut current = read_delta_usercmd(kind, buf, &old, protocol.version as i32)?;
                     if kind == Q2ChannelProtocolKind::Kex {
@@ -284,7 +319,8 @@ pub fn read_q2_client_messages(
                     return Err("Multiple Q2 move commands in one packet".to_string());
                 }
                 moved = true;
-                let batch = read_batch_move(buf, op == 10, raw as i32 >> 5, kind)?;
+                let batch =
+                    read_batch_move(buf, op == 10, raw >> 5, kind).map_err(|e| e.to_string())?;
                 Q2ClientEvent::BatchMove { batch }
             }
             other => return Err(format!("Unknown Q2 client opcode {other}")),
@@ -362,7 +398,11 @@ fn write_delta_usercmd(
         }
         Q2ChannelProtocolKind::R1q2 => {
             let from_r1 = crate::q2_r1_codec::R1Q2Usercmd {
-                angles: [from.angles[0] as i32, from.angles[1] as i32, from.angles[2] as i32],
+                angles: [
+                    from.angles[0] as i32,
+                    from.angles[1] as i32,
+                    from.angles[2] as i32,
+                ],
                 forwardmove: from.forwardmove,
                 sidemove: from.sidemove,
                 upmove: from.upmove,
@@ -372,7 +412,11 @@ fn write_delta_usercmd(
                 lightlevel: from.lightlevel,
             };
             let cmd_r1 = crate::q2_r1_codec::R1Q2Usercmd {
-                angles: [cmd.angles[0] as i32, cmd.angles[1] as i32, cmd.angles[2] as i32],
+                angles: [
+                    cmd.angles[0] as i32,
+                    cmd.angles[1] as i32,
+                    cmd.angles[2] as i32,
+                ],
                 forwardmove: cmd.forwardmove,
                 sidemove: cmd.sidemove,
                 upmove: cmd.upmove,
@@ -424,14 +468,21 @@ struct BitReader<'a> {
 
 impl BitReader<'_> {
     fn new(buf: &mut Q2SzBuf) -> BitReader<'_> {
-        BitReader { buf, bitbuf: 0, left: 0 }
+        BitReader {
+            buf,
+            bitbuf: 0,
+            left: 0,
+        }
     }
 
-    fn fill(&mut self, bits: u32) -> Result<(), String> {
+    fn fill(&mut self, bits: u32) -> Result<(), ClcBatchMoveError> {
         while self.left < bits {
             let byte = msg_read_byte(self.buf);
             if byte < 0 {
-                return Err("clc batch move: truncated message".to_string());
+                return Err(ClcBatchMoveError::new(
+                    "clc batch move: truncated message (bitreader ran past end of buffer)"
+                        .to_string(),
+                ));
             }
             self.bitbuf |= (byte as u32) << self.left;
             self.left += 8;
@@ -439,7 +490,7 @@ impl BitReader<'_> {
         Ok(())
     }
 
-    fn unsigned(&mut self, bits: u32) -> Result<u32, String> {
+    fn unsigned(&mut self, bits: u32) -> Result<u32, ClcBatchMoveError> {
         self.fill(bits)?;
         let value = self.bitbuf & ((1u32 << bits) - 1);
         self.bitbuf >>= bits;
@@ -447,14 +498,14 @@ impl BitReader<'_> {
         Ok(value)
     }
 
-    fn signed(&mut self, bits: u32) -> Result<i32, String> {
+    fn signed(&mut self, bits: u32) -> Result<i32, ClcBatchMoveError> {
         let value = self.unsigned(bits)? as i32;
         let sign_bit = 1i32 << (bits - 1);
         Ok((value ^ sign_bit) - sign_bit)
     }
 }
 
-fn batch_angle_component(br: &mut BitReader, prev_angle: i32) -> Result<i32, String> {
+fn batch_angle_component(br: &mut BitReader, prev_angle: i32) -> Result<i32, ClcBatchMoveError> {
     if br.unsigned(1)? != 0 {
         Ok(prev_angle + br.signed(8)?)
     } else {
@@ -478,17 +529,22 @@ fn seed_from_prev(prev: Option<&Q2Usercmd>) -> Q2Usercmd {
 }
 
 /// Q2PRO batch decode (`decodeQ2ProBatchCmd`).
-fn decode_batch_cmd_q2pro(br: &mut BitReader, prev: Option<&Q2Usercmd>) -> Result<Q2Usercmd, String> {
+fn decode_batch_cmd_q2pro(
+    br: &mut BitReader,
+    prev: Option<&Q2Usercmd>,
+) -> Result<Q2Usercmd, ClcBatchMoveError> {
     let mut cmd = seed_from_prev(prev);
     if br.unsigned(1)? == 0 {
         return Ok(cmd);
     }
     let bits = br.unsigned(8)? as i32;
     if bits & CM_ANGLE1 != 0 {
-        cmd.angles[0] = batch_angle_component(br, prev.map(|p| p.angles[0] as i32).unwrap_or(0))? as i16;
+        cmd.angles[0] =
+            batch_angle_component(br, prev.map(|p| p.angles[0] as i32).unwrap_or(0))? as i16;
     }
     if bits & CM_ANGLE2 != 0 {
-        cmd.angles[1] = batch_angle_component(br, prev.map(|p| p.angles[1] as i32).unwrap_or(0))? as i16;
+        cmd.angles[1] =
+            batch_angle_component(br, prev.map(|p| p.angles[1] as i32).unwrap_or(0))? as i16;
     }
     if bits & CM_ANGLE3 != 0 {
         cmd.angles[2] = br.signed(16)? as i16;
@@ -518,17 +574,19 @@ fn decode_batch_cmd_q2pro(br: &mut BitReader, prev: Option<&Q2Usercmd>) -> Resul
 fn decode_batch_cmd_rerelease(
     br: &mut BitReader,
     prev: Option<&Q2Usercmd>,
-) -> Result<Q2Usercmd, String> {
+) -> Result<Q2Usercmd, ClcBatchMoveError> {
     let mut cmd = seed_from_prev(prev);
     if br.unsigned(1)? == 0 {
         return Ok(cmd);
     }
     let bits = br.unsigned(8)? as i32;
     if bits & CM_ANGLE1 != 0 {
-        cmd.angles[0] = batch_angle_component(br, prev.map(|p| p.angles[0] as i32).unwrap_or(0))? as i16;
+        cmd.angles[0] =
+            batch_angle_component(br, prev.map(|p| p.angles[0] as i32).unwrap_or(0))? as i16;
     }
     if bits & CM_ANGLE2 != 0 {
-        cmd.angles[1] = batch_angle_component(br, prev.map(|p| p.angles[1] as i32).unwrap_or(0))? as i16;
+        cmd.angles[1] =
+            batch_angle_component(br, prev.map(|p| p.angles[1] as i32).unwrap_or(0))? as i16;
     }
     if bits & CM_ANGLE3 != 0 {
         cmd.angles[2] = br.signed(16)? as i16;
@@ -540,10 +598,10 @@ fn decode_batch_cmd_rerelease(
         cmd.sidemove = br.signed(10)?;
     }
     if bits & CM_UP != 0 {
-        return Err(
+        return Err(ClcBatchMoveError::new(
             "clc_q2pro_move_batched (1038): CM_UP bit set -- q2repro's own decoder rejects this"
                 .to_string(),
-        );
+        ));
     }
     if bits & CM_BUTTONS != 0 {
         cmd.buttons = br.unsigned(8)? as i32;
@@ -562,21 +620,27 @@ fn read_batch_move(
     nodelta: bool,
     _opcode_extra: i32,
     kind: Q2ChannelProtocolKind,
-) -> Result<BatchMove, String> {
+) -> Result<BatchMove, ClcBatchMoveError> {
     let lastframe = if nodelta { -1 } else { msg_read_long(buf) };
     let num_dups = msg_read_byte(buf);
     if num_dups < 0 {
-        return Err("truncated message (num_dups)".to_string());
+        return Err(ClcBatchMoveError::new(
+            "truncated message (num_dups)".to_string(),
+        ));
     }
     if (num_dups as usize) >= 4 - 1 {
-        return Err("num_dups out of range".to_string());
+        return Err(ClcBatchMoveError::new("num_dups out of range".to_string()));
     }
     let _lightlevel = msg_read_byte(buf);
     if _lightlevel < 0 {
-        return Err("truncated message (lightlevel)".to_string());
+        return Err(ClcBatchMoveError::new(
+            "truncated message (lightlevel)".to_string(),
+        ));
     }
-    let rerelease =
-        matches!(kind, Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic);
+    let rerelease = matches!(
+        kind,
+        Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic
+    );
     let mut br = BitReader::new(buf);
     let mut frames = Vec::new();
     let mut prev: Option<Q2Usercmd> = None;
@@ -594,7 +658,11 @@ fn read_batch_move(
         }
         frames.push(BatchMoveFrame { cmds });
     }
-    Ok(BatchMove { lastframe, num_dups, frames })
+    Ok(BatchMove {
+        lastframe,
+        num_dups,
+        frames,
+    })
 }
 
 /// LSB-first bit writer (`BitWriter`).
@@ -606,7 +674,11 @@ struct BitWriter<'a> {
 
 impl BitWriter<'_> {
     fn new(buf: &mut Q2SzBuf) -> BitWriter<'_> {
-        BitWriter { buf, bitbuf: 0, left: 0 }
+        BitWriter {
+            buf,
+            bitbuf: 0,
+            left: 0,
+        }
     }
 
     fn unsigned(&mut self, value: u32, bits: u32) -> Result<(), String> {
@@ -634,7 +706,11 @@ impl BitWriter<'_> {
     }
 }
 
-fn encode_batch_cmd_q2pro(bw: &mut BitWriter, cmd: &Q2Usercmd, prev: Option<&Q2Usercmd>) -> Result<(), String> {
+fn encode_batch_cmd_q2pro(
+    bw: &mut BitWriter,
+    cmd: &Q2Usercmd,
+    prev: Option<&Q2Usercmd>,
+) -> Result<(), String> {
     let from = prev.cloned().unwrap_or_default();
     let mut bits: i32 = 0;
     if cmd.angles[0] != from.angles[0] {
@@ -670,7 +746,10 @@ fn encode_batch_cmd_q2pro(bw: &mut BitWriter, cmd: &Q2Usercmd, prev: Option<&Q2U
         let delta = value - prev_value;
         let small = (-128..=127).contains(&delta);
         bw.unsigned(if small { 1 } else { 0 }, 1)?;
-        bw.signed(if small { delta } else { value }, if small { 8 } else { 16 })
+        bw.signed(
+            if small { delta } else { value },
+            if small { 8 } else { 16 },
+        )
     };
     if bits & CM_ANGLE1 != 0 {
         angle(bw, cmd.angles[0] as i32, from.angles[0] as i32)?;
@@ -699,7 +778,11 @@ fn encode_batch_cmd_q2pro(bw: &mut BitWriter, cmd: &Q2Usercmd, prev: Option<&Q2U
     Ok(())
 }
 
-fn encode_batch_cmd_rerelease(bw: &mut BitWriter, cmd: &Q2Usercmd, prev: Option<&Q2Usercmd>) -> Result<(), String> {
+fn encode_batch_cmd_rerelease(
+    bw: &mut BitWriter,
+    cmd: &Q2Usercmd,
+    prev: Option<&Q2Usercmd>,
+) -> Result<(), String> {
     bw.unsigned(1, 1)?;
     let mut bits: i32 = CM_IMPULSE;
     let p0 = prev.map(|p| p.angles[0] as i32).unwrap_or(0);

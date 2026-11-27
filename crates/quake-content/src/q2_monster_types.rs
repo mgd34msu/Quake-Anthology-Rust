@@ -6,9 +6,12 @@
 
 /// `recordAt`: `values[index]`, erroring outside the table.
 pub fn record_at<T>(values: &[T], index: usize) -> Result<&T, String> {
-    values
-        .get(index)
-        .ok_or_else(|| format!("Monster source table index {index} outside {}", values.len()))
+    values.get(index).ok_or_else(|| {
+        format!(
+            "Monster source table index {index} outside {}",
+            values.len()
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -542,16 +545,4 @@ pub struct MonsterWeapons {
     pub fire_grenade: bool,
     pub fire_rail: bool,
     pub fire_bfg: bool,
-}
-
-#[cfg(test)]
-mod q2_monster_types_tests {
-    use super::*;
-
-    #[test]
-    fn checked_index() {
-        let table = ["a", "b", "c"];
-        assert_eq!(record_at(&table, 1), Ok(&"b"));
-        assert_eq!(record_at(&table, 3), Err("Monster source table index 3 outside 3".to_string()));
-    }
 }

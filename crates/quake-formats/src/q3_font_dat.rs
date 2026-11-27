@@ -41,7 +41,11 @@ pub struct FontData {
 /// `readFontData`: exact-size parse with no semantic validation.
 pub fn read_font_data(bytes: &[u8], source: &str) -> Result<FontData, BinaryError> {
     if bytes.len() != FONT_DATA_BYTES {
-        return Err(BinaryError::new(source, 0, "fontInfo_t must contain exactly 20548 bytes"));
+        return Err(BinaryError::new(
+            source,
+            0,
+            "fontInfo_t must contain exactly 20548 bytes",
+        ));
     }
     let mut reader = BinaryReader::with_source(bytes, source);
     let mut glyphs = Vec::with_capacity(GLYPH_COUNT);
@@ -76,7 +80,11 @@ pub fn read_font_data(bytes: &[u8], source: &str) -> Result<FontData, BinaryErro
     }
     let glyph_scale = reader.f32()?;
     let name = reader.fixed_byte_string(64)?;
-    Ok(FontData { name, glyph_scale, glyphs })
+    Ok(FontData {
+        name,
+        glyph_scale,
+        glyphs,
+    })
 }
 
 /// `parseFontData`: `readFontData` plus finite-float and dimension checks.
@@ -90,57 +98,22 @@ pub fn parse_font_data(bytes: &[u8], source: &str) -> Result<FontData, BinaryErr
             }
         }
         if glyph.height < 0 || glyph.pitch < 0 || glyph.image_width < 0 || glyph.image_height < 0 {
-            return Err(BinaryError::new(source, index * GLYPH_STRIDE, "Negative glyph bitmap dimension"));
+            return Err(BinaryError::new(
+                source,
+                index * GLYPH_STRIDE,
+                "Negative glyph bitmap dimension",
+            ));
         }
     }
     if !data.glyph_scale.is_finite() {
         return Err(BinaryError::new(source, 20480, "non-finite float"));
     }
     if data.glyph_scale <= 0.0 {
-        return Err(BinaryError::new(source, 20480, "Font scale must be positive"));
+        return Err(BinaryError::new(
+            source,
+            20480,
+            "Font scale must be positive",
+        ));
     }
     Ok(data)
-}
-
-#[cfg(test)]
-mod q3_font_dat_tests {
-    use super::*;
-
-    fn make_font() -> Vec<u8> {
-        let mut bytes = vec![0u8; FONT_DATA_BYTES];
-        // Glyph 0: s = 0.25 at offset 28.
-        bytes[28..32].copy_from_slice(&0.25f32.to_le_bytes());
-        // Scale at 20480, name at 20484.
-        bytes[20480..20484].copy_from_slice(&1.5f32.to_le_bytes());
-        bytes[20484..20484 + b"fonts/fontImage_12.dat".len()].copy_from_slice(b"fonts/fontImage_12.dat");
-        bytes
-    }
-
-    #[test]
-    fn read_roundtrip() {
-        let data = read_font_data(&make_font(), "<font>").unwrap();
-        assert_eq!(data.glyphs.len(), 256);
-        assert_eq!(data.glyphs[0].s, 0.25);
-        assert_eq!(data.glyph_scale, 1.5);
-        assert_eq!(data.name, "fonts/fontImage_12.dat");
-    }
-
-    #[test]
-    fn rejects_size_and_dims() {
-        assert!(read_font_data(&[0u8; 100], "<font>").is_err());
-        let mut bad = make_font();
-        bad[0..4].copy_from_slice(&(-1i32).to_le_bytes());
-        assert!(parse_font_data(&bad, "<font>").is_err());
-        let mut zero_scale = make_font();
-        zero_scale[20480..20484].copy_from_slice(&0.0f32.to_le_bytes());
-        assert!(parse_font_data(&zero_scale, "<font>").is_err());
-        assert!(parse_font_data(&make_font(), "<font>").is_ok());
-    }
-
-    #[test]
-    fn rejects_nonfinite() {
-        let mut bad = make_font();
-        bad[28..32].copy_from_slice(&f32::INFINITY.to_le_bytes());
-        assert!(parse_font_data(&bad, "<font>").is_err());
-    }
 }

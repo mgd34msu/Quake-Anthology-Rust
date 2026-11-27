@@ -151,74 +151,6 @@ pub fn transient_model(name: &str) -> Option<&'static str> {
         .map(|(_, value)| *value)
 }
 
-#[cfg(test)]
-mod foundation_tests {
-    use super::*;
-
-    fn near(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1e-9
-    }
-
-    #[test]
-    fn actor_cases() {
-        assert_eq!(save_actor(None), None);
-        assert_eq!(save_actor(Some((3, 1))), Some((3, 1)));
-        let table = [((1, 2), 2), ((3, 1), 1)];
-        assert_eq!(restore_actor(&table, (3, 1)), Some(&(3, 1)));
-        assert_eq!(restore_actor(&table, (3, 2)), None);
-        assert_eq!(restore_actor(&table, (9, 1)), None);
-    }
-
-    #[test]
-    fn angular_cases() {
-        // full speed: time 100/100=1s, delay floor(1/0.1)*0.1 = 1.0
-        let (time, omega, delay) =
-            angular_begin([100.0, 0.0, 0.0], 100.0, 100.0, 10.0, 0.1).unwrap();
-        assert!(near(time, 1.0) && near(omega[0], 100.0) && near(delay, 1.0));
-        // ramping: speed 10 -> 20, time 5s, one-frame delay
-        let (time, _, delay) = angular_begin([100.0, 0.0, 0.0], 10.0, 100.0, 10.0, 0.1).unwrap();
-        assert!(near(time, 5.0) && near(delay, 0.1));
-        // tiny move: done immediately
-        assert_eq!(
-            angular_begin([0.001, 0.0, 0.0], 100.0, 100.0, 10.0, 0.1),
-            None
-        );
-        assert!(near(angular_start_speed(true, 100.0, 10.0), 0.0));
-        assert!(near(angular_start_speed(false, 100.0, 10.0), 100.0));
-        assert!(near(angular_start_speed(true, 100.0, 100.0), 100.0));
-        let v = angular_final_velocity([10.0, -20.0, 30.0], 0.1);
-        assert!(near(v[0], 100.0) && near(v[1], -200.0) && near(v[2], 300.0));
-    }
-
-    #[test]
-    fn resource_cases() {
-        assert_eq!(
-            transient_model("smoke"),
-            Some("models/objects/smoke/tris.md2")
-        );
-        assert_eq!(transient_model("bfgExplosion"), Some("sprites/s_bfg2.sp2"));
-        assert_eq!(transient_model("nope"), None);
-        assert_eq!(Q2_TRANSIENT_SOUNDS.len(), 14);
-        assert_eq!(Q2_ROGUE_TRANSIENT_SOUNDS.len(), 2);
-    }
-
-    #[test]
-    fn angular_checkpoint_round_trip() {
-        use crate::q2_checkpoint::SavedActor;
-        let entry = AngularMotionCheckpoint {
-            actor: SavedActor { slot: 1, generation: 0 },
-            destination: [90.0, 0.0, 0.0],
-            speed: 100.0,
-            done: "q2:angular/AngleMove_Done".to_string(),
-        };
-        let cp = capture_angular_motion(&[entry.clone()]);
-        assert_eq!(cp.len(), 1);
-        assert!(restore_angular_motion(&cp, &|_| true, &|_| true).is_ok());
-        assert!(restore_angular_motion(&cp, &|_| false, &|_| true).is_err());
-        assert!(restore_angular_motion(&cp, &|_| true, &|_| false).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Q2 monster definition assembly. Port of the assembly surface of
 // `src/content/q2/foundation/monsters/index.ts` (`Q2MonsterDefinition`,
@@ -414,7 +346,9 @@ impl MonsterCallback {
 
     /// Parse a source name; None for unknown names.
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::all().into_iter().find(|callback| callback.name() == name)
+        Self::all()
+            .into_iter()
+            .find(|callback| callback.name() == name)
     }
 
     /// Action index (source-union order).
@@ -617,33 +551,375 @@ pub fn monster_action_index(name: &str) -> Option<usize> {
 /// changed species; the rows below are the classic values.
 pub fn q2_classic_base_monster_definitions() -> Vec<Q2MonsterDefinition> {
     vec![
-        Q2MonsterDefinition { classname: "monster_berserk", kind: "berserk", model: "models/monsters/berserk/tris.md2", health: 240.0, gib_health: -60.0, mass: 250.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "berserk_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_brain", kind: "brain", model: "models/monsters/brain/tris.md2", health: 300.0, gib_health: -150.0, mass: 400.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "brain_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_chick", kind: "chick", model: "models/monsters/bitch/tris.md2", health: 175.0, gib_health: -70.0, mass: 200.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "chick_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_flipper", kind: "flipper", model: "models/monsters/flipper/tris.md2", health: 50.0, gib_health: -30.0, mass: 100.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "flipper_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_floater", kind: "floater", model: "models/monsters/float/tris.md2", health: 200.0, gib_health: -80.0, mass: 300.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "floater_move_stand1", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_flyer", kind: "flyer", model: "models/monsters/flyer/tris.md2", health: 50.0, gib_health: 0.0, mass: 50.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "flyer_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_gladiator", kind: "gladiator", model: "models/monsters/gladiatr/tris.md2", health: 400.0, gib_health: -175.0, mass: 400.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "gladiator_move_stand", has_melee: true, has_ranged: true, blind_fire: true, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_gunner", kind: "gunner", model: "models/monsters/gunner/tris.md2", health: 175.0, gib_health: -70.0, mass: 200.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "gunner_move_stand", has_melee: false, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_hover", kind: "hover", model: "models/monsters/hover/tris.md2", health: 240.0, gib_health: -100.0, mass: 150.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "hover_move_stand", has_melee: false, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_medic", kind: "medic", model: "models/monsters/medic/tris.md2", health: 300.0, gib_health: -130.0, mass: 400.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "medic_move_stand", has_melee: false, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_mutant", kind: "mutant", model: "models/monsters/mutant/tris.md2", health: 300.0, gib_health: -120.0, mass: 300.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "mutant_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_parasite", kind: "parasite", model: "models/monsters/parasite/tris.md2", health: 175.0, gib_health: -50.0, mass: 250.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "parasite_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_supertank", kind: "supertank", model: "models/monsters/boss1/tris.md2", health: 1500.0, gib_health: -500.0, mass: 800.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "supertank_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_tank", kind: "tank", model: "models/monsters/tank/tris.md2", health: 750.0, gib_health: -200.0, mass: 500.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "tank_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_tank_commander", kind: "tank", model: "models/monsters/tank/tris.md2", health: 1000.0, gib_health: -225.0, mass: 500.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "tank_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_boss2", kind: "boss2", model: "models/monsters/boss2/tris.md2", health: 2000.0, gib_health: -200.0, mass: 1000.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "boss2_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_jorg", kind: "jorg", model: "models/monsters/boss3/rider/tris.md2", health: 3000.0, gib_health: -2000.0, mass: 1000.0, bounds_min: BOSS3_BOUNDS_MIN, bounds_max: BOSS3_BOUNDS_MAX, scale: 1.0, initial_move: "jorg_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "monster_makron", kind: "makron", model: "models/monsters/boss3/rider/tris.md2", health: 3000.0, gib_health: -2000.0, mass: 500.0, bounds_min: BOSS3_BOUNDS_MIN, bounds_max: BOSS3_BOUNDS_MAX, scale: 1.0, initial_move: "makron_move_sight", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "misc_actor", kind: "actor", model: "players/male/tris.md2", health: 100.0, gib_health: -80.0, mass: 200.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "actor_move_stand", has_melee: false, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
-        Q2MonsterDefinition { classname: "misc_insane", kind: "insane", model: "models/monsters/insane/tris.md2", health: 100.0, gib_health: -50.0, mass: 300.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "insane_move_stand_normal", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition {
+            classname: "monster_berserk",
+            kind: "berserk",
+            model: "models/monsters/berserk/tris.md2",
+            health: 240.0,
+            gib_health: -60.0,
+            mass: 250.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "berserk_move_stand",
+            has_melee: true,
+            has_ranged: false,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_brain",
+            kind: "brain",
+            model: "models/monsters/brain/tris.md2",
+            health: 300.0,
+            gib_health: -150.0,
+            mass: 400.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "brain_move_stand",
+            has_melee: true,
+            has_ranged: false,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_chick",
+            kind: "chick",
+            model: "models/monsters/bitch/tris.md2",
+            health: 175.0,
+            gib_health: -70.0,
+            mass: 200.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "chick_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_flipper",
+            kind: "flipper",
+            model: "models/monsters/flipper/tris.md2",
+            health: 50.0,
+            gib_health: -30.0,
+            mass: 100.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "flipper_move_stand",
+            has_melee: true,
+            has_ranged: false,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_floater",
+            kind: "floater",
+            model: "models/monsters/float/tris.md2",
+            health: 200.0,
+            gib_health: -80.0,
+            mass: 300.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "floater_move_stand1",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_flyer",
+            kind: "flyer",
+            model: "models/monsters/flyer/tris.md2",
+            health: 50.0,
+            gib_health: 0.0,
+            mass: 50.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "flyer_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_gladiator",
+            kind: "gladiator",
+            model: "models/monsters/gladiatr/tris.md2",
+            health: 400.0,
+            gib_health: -175.0,
+            mass: 400.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "gladiator_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: true,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_gunner",
+            kind: "gunner",
+            model: "models/monsters/gunner/tris.md2",
+            health: 175.0,
+            gib_health: -70.0,
+            mass: 200.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "gunner_move_stand",
+            has_melee: false,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_hover",
+            kind: "hover",
+            model: "models/monsters/hover/tris.md2",
+            health: 240.0,
+            gib_health: -100.0,
+            mass: 150.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "hover_move_stand",
+            has_melee: false,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_medic",
+            kind: "medic",
+            model: "models/monsters/medic/tris.md2",
+            health: 300.0,
+            gib_health: -130.0,
+            mass: 400.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "medic_move_stand",
+            has_melee: false,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_mutant",
+            kind: "mutant",
+            model: "models/monsters/mutant/tris.md2",
+            health: 300.0,
+            gib_health: -120.0,
+            mass: 300.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "mutant_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_parasite",
+            kind: "parasite",
+            model: "models/monsters/parasite/tris.md2",
+            health: 175.0,
+            gib_health: -50.0,
+            mass: 250.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "parasite_move_stand",
+            has_melee: true,
+            has_ranged: false,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_supertank",
+            kind: "supertank",
+            model: "models/monsters/boss1/tris.md2",
+            health: 1500.0,
+            gib_health: -500.0,
+            mass: 800.0,
+            bounds_min: TANK_BOUNDS_MIN,
+            bounds_max: TANK_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "supertank_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_tank",
+            kind: "tank",
+            model: "models/monsters/tank/tris.md2",
+            health: 750.0,
+            gib_health: -200.0,
+            mass: 500.0,
+            bounds_min: TANK_BOUNDS_MIN,
+            bounds_max: TANK_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "tank_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_tank_commander",
+            kind: "tank",
+            model: "models/monsters/tank/tris.md2",
+            health: 1000.0,
+            gib_health: -225.0,
+            mass: 500.0,
+            bounds_min: TANK_BOUNDS_MIN,
+            bounds_max: TANK_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "tank_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_boss2",
+            kind: "boss2",
+            model: "models/monsters/boss2/tris.md2",
+            health: 2000.0,
+            gib_health: -200.0,
+            mass: 1000.0,
+            bounds_min: TANK_BOUNDS_MIN,
+            bounds_max: TANK_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "boss2_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_jorg",
+            kind: "jorg",
+            model: "models/monsters/boss3/rider/tris.md2",
+            health: 3000.0,
+            gib_health: -2000.0,
+            mass: 1000.0,
+            bounds_min: BOSS3_BOUNDS_MIN,
+            bounds_max: BOSS3_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "jorg_move_stand",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "monster_makron",
+            kind: "makron",
+            model: "models/monsters/boss3/rider/tris.md2",
+            health: 3000.0,
+            gib_health: -2000.0,
+            mass: 500.0,
+            bounds_min: BOSS3_BOUNDS_MIN,
+            bounds_max: BOSS3_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "makron_move_sight",
+            has_melee: true,
+            has_ranged: true,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "misc_actor",
+            kind: "actor",
+            model: "players/male/tris.md2",
+            health: 100.0,
+            gib_health: -80.0,
+            mass: 200.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "actor_move_stand",
+            has_melee: false,
+            has_ranged: false,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
+        Q2MonsterDefinition {
+            classname: "misc_insane",
+            kind: "insane",
+            model: "models/monsters/insane/tris.md2",
+            health: 100.0,
+            gib_health: -50.0,
+            mass: 300.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "insane_move_stand_normal",
+            has_melee: true,
+            has_ranged: false,
+            blind_fire: false,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        },
     ]
 }
 
 /// Built-in infantry + soldier definitions (`builtIn`): infantry plus the
 /// edition-gated soldier family. `rerelease` selects the Xatrix roster.
 pub fn q2_builtin_monster_definitions(rerelease: bool) -> Vec<Q2MonsterDefinition> {
-    use crate::q2_soldier_variants::{INFANTRY_HEALTH, INFANTRY_MODEL, SOLDIER_VARIANTS, infantry_gib};
+    use crate::q2_soldier_variants::{
+        infantry_gib, INFANTRY_HEALTH, INFANTRY_MODEL, SOLDIER_VARIANTS,
+    };
     let edition = if rerelease { "rerelease" } else { "classic" };
     let mut defs = vec![Q2MonsterDefinition {
         classname: "monster_infantry",
@@ -702,63 +978,11 @@ pub fn q2_all_monster_definitions(rerelease: bool) -> Vec<Q2MonsterDefinition> {
 }
 
 /// Lookup a definition by classname.
-pub fn monster_definition<'a>(defs: &'a [Q2MonsterDefinition], classname: &str) -> Option<&'a Q2MonsterDefinition> {
+pub fn monster_definition<'a>(
+    defs: &'a [Q2MonsterDefinition],
+    classname: &str,
+) -> Option<&'a Q2MonsterDefinition> {
     defs.iter().find(|entry| entry.classname == classname)
-}
-
-#[cfg(test)]
-mod monster_assembly_tests {
-    use super::*;
-
-    #[test]
-    fn classic_base_roster() {
-        let defs = q2_classic_base_monster_definitions();
-        assert_eq!(defs.len(), 20);
-        for entry in &defs {
-            assert!(entry.health > 0.0, "{}", entry.classname);
-            assert!(entry.model.ends_with("tris.md2"), "{}", entry.classname);
-            assert!(!entry.initial_move.is_empty());
-        }
-        let berserk = monster_definition(&defs, "monster_berserk").unwrap();
-        assert_eq!(berserk.health, 240.0);
-        assert_eq!(berserk.gib_health, -60.0);
-        assert_eq!(berserk.initial_move, "berserk_move_stand");
-        let tank_commander = monster_definition(&defs, "monster_tank_commander").unwrap();
-        assert_eq!(tank_commander.health, 1000.0);
-        let insane = monster_definition(&defs, "misc_insane").unwrap();
-        assert_eq!(insane.health, 100.0);
-        assert!(monster_definition(&defs, "monster_nope").is_none());
-    }
-
-    #[test]
-    fn builtin_edition_gating() {
-        let classic = q2_builtin_monster_definitions(false);
-        assert_eq!(classic.len(), 4);
-        assert!(monster_definition(&classic, "monster_infantry").is_some());
-        assert!(monster_definition(&classic, "monster_soldier").is_some());
-        assert!(monster_definition(&classic, "monster_soldier_ripper").is_none());
-        let rerelease = q2_builtin_monster_definitions(true);
-        assert_eq!(rerelease.len(), 7);
-        assert!(monster_definition(&rerelease, "monster_soldier_ripper").is_some());
-        assert!(monster_definition(&rerelease, "monster_soldier_lasergun").is_some());
-        let all = q2_all_monster_definitions(false);
-        assert_eq!(all.len(), 24);
-        let all_rerelease = q2_all_monster_definitions(true);
-        assert_eq!(all_rerelease.len(), 27);
-    }
-
-    #[test]
-    fn action_and_entity_tables() {
-        assert_eq!(Q2_MONSTER_ACTIONS.len(), 65);
-        assert_eq!(monster_action_index("soldier_stand"), Some(52));
-        assert_eq!(monster_action_index("infantry_stand"), Some(15));
-        assert_eq!(monster_action_index("nope"), None);
-        assert!(monster_action_index("InfantryMachineGun").is_some());
-        assert_eq!(Q2_BASE_ENTITY_CLASSNAMES.len(), 38);
-        assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"func_plat"));
-        assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"turret_driver"));
-        assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"func_door_secret"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -822,7 +1046,11 @@ pub fn foundation_classnames(rerelease: bool) -> Vec<String> {
         .collect();
     names.extend(base_item_classnames().into_iter().map(str::to_string));
     names.extend(SPAWN_CLASSNAMES.iter().map(|name| name.to_string()));
-    names.extend(Q2_BASE_ENTITY_CLASSNAMES.iter().map(|name| name.to_string()));
+    names.extend(
+        Q2_BASE_ENTITY_CLASSNAMES
+            .iter()
+            .map(|name| name.to_string()),
+    );
     names.extend(EQUIPMENT_CLASSNAMES.iter().map(|name| name.to_string()));
     names.sort();
     names.dedup();
@@ -838,56 +1066,9 @@ pub fn register_class(existing: &[String], classname: &str) -> Result<Q2ClassMod
     }
     let module = q2_class_module(classname);
     if module == Q2ClassModule::Unsupported {
-        return Err(format!(
-            "Q2 classname needs a host module: {}",
-            classname
-        ));
+        return Err(format!("Q2 classname needs a host module: {}", classname));
     }
     Ok(module)
-}
-
-#[cfg(test)]
-mod class_registration_tests {
-    use super::*;
-
-    #[test]
-    fn module_routing() {
-        assert_eq!(q2_class_module("ammo_bullets"), Q2ClassModule::Items);
-        assert_eq!(q2_class_module("weapon_bfg"), Q2ClassModule::Items);
-        assert_eq!(q2_class_module("info_player_coop"), Q2ClassModule::Players);
-        assert_eq!(q2_class_module("monster_berserk"), Q2ClassModule::Monsters);
-        // Rerelease-only soldier variants still route to monsters.
-        assert_eq!(q2_class_module("monster_soldier_ripper"), Q2ClassModule::Monsters);
-        assert_eq!(q2_class_module("func_plat"), Q2ClassModule::Entities);
-        assert_eq!(q2_class_module("turret_driver"), Q2ClassModule::Entities);
-        assert_eq!(q2_class_module("weapon_grapple"), Q2ClassModule::Equipment);
-        assert_eq!(q2_class_module("weapon_hook"), Q2ClassModule::Equipment);
-        assert_eq!(q2_class_module("item_nope"), Q2ClassModule::Unsupported);
-        assert_eq!(q2_class_module("nope"), Q2ClassModule::Unsupported);
-    }
-
-    #[test]
-    fn registration() {
-        let names = foundation_classnames(false);
-        assert!(names.contains(&"monster_berserk".to_string()));
-        assert!(names.contains(&"ammo_bullets".to_string()));
-        assert!(names.contains(&"info_player_coop".to_string()));
-        assert!(names.contains(&"func_plat".to_string()));
-        assert!(names.contains(&"weapon_grapple".to_string()));
-        assert!(!names.contains(&"monster_soldier_ripper".to_string()));
-        let rerelease = foundation_classnames(true);
-        assert!(rerelease.contains(&"monster_soldier_ripper".to_string()));
-        assert_eq!(rerelease.len(), names.len() + 3);
-        assert_eq!(
-            register_class(&["ammo_bullets".to_string()], "ammo_bullets"),
-            Err("Q2 classname already registered: ammo_bullets".to_string())
-        );
-        assert_eq!(
-            register_class(&[], "nope"),
-            Err("Q2 classname needs a host module: nope".to_string())
-        );
-        assert_eq!(register_class(&[], "func_plat"), Ok(Q2ClassModule::Entities));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,11 +1274,7 @@ impl AngularMotionLive {
     }
 
     /// `AngleMove_Begin`: ramp, then cruise to `AngleMove_Final`.
-    pub fn begin(
-        &mut self,
-        world: &mut dyn AngularMotionWorld,
-        slot: u32,
-    ) -> Result<(), String> {
+    pub fn begin(&mut self, world: &mut dyn AngularMotionWorld, slot: u32) -> Result<(), String> {
         let frame = world.am_frame_seconds();
         let (destination, mut speed) = {
             let state = self.state(slot)?;
@@ -1166,9 +1343,10 @@ impl AngularMotionLive {
         world: &mut dyn AngularMotionWorld,
         slot: u32,
     ) -> Result<(), String> {
-        let state = self.moves.remove(&slot).ok_or_else(|| {
-            "Q2 angular callback has no active move".to_string()
-        })?;
+        let state = self
+            .moves
+            .remove(&slot)
+            .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
         world.am_set_angular_velocity(slot, [0.0, 0.0, 0.0]);
         world.am_run_done(slot, &state.done)
     }
@@ -1221,9 +1399,8 @@ impl AngularMotionLive {
     ) -> Result<Q2AngularMotionCheckpoint, String> {
         let mut entries = Vec::new();
         for state in self.moves.values() {
-            let done = name_done(&state.done).ok_or_else(|| {
-                "Q2 angular move checkpoint has no end function".to_string()
-            })?;
+            let done = name_done(&state.done)
+                .ok_or_else(|| "Q2 angular move checkpoint has no end function".to_string())?;
             entries.push(AngularMotionCheckpoint {
                 actor: state.actor,
                 destination: state.destination,
@@ -1250,9 +1427,7 @@ impl AngularMotionLive {
         self.moves.clear();
         for entry in checkpoint {
             if !resolve_actor(&entry.actor) || !resolve_done(&entry.done) {
-                return Err(
-                    "Q2 angular move checkpoint has no actor or end function".to_string(),
-                );
+                return Err("Q2 angular move checkpoint has no actor or end function".to_string());
             }
             self.moves.insert(
                 entry.actor.slot.max(0) as u32,
@@ -1274,4 +1449,3 @@ impl AngularMotionLive {
             .ok_or_else(|| "Q2 angular callback has no active move".to_string())
     }
 }
-

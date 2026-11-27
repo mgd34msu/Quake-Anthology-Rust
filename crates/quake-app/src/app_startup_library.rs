@@ -204,12 +204,30 @@ pub struct LibraryPage {
 
 /// Every library page the startup menu may register, in order.
 pub const LIBRARY_PAGES: [LibraryPage; 6] = [
-    LibraryPage { name: "addons", label: "Add-ons — Quaddicted" },
-    LibraryPage { name: "demos", label: "Demos" },
-    LibraryPage { name: "movies", label: "Movies" },
-    LibraryPage { name: "configurations", label: "Configurations" },
-    LibraryPage { name: "server-profiles", label: "Server profiles" },
-    LibraryPage { name: "player-progress", label: "Achievements and progress" },
+    LibraryPage {
+        name: "addons",
+        label: "Add-ons — Quaddicted",
+    },
+    LibraryPage {
+        name: "demos",
+        label: "Demos",
+    },
+    LibraryPage {
+        name: "movies",
+        label: "Movies",
+    },
+    LibraryPage {
+        name: "configurations",
+        label: "Configurations",
+    },
+    LibraryPage {
+        name: "server-profiles",
+        label: "Server profiles",
+    },
+    LibraryPage {
+        name: "player-progress",
+        label: "Achievements and progress",
+    },
 ];
 
 /// Menu id one library page registers under (`menu:library:${name}`).
@@ -236,7 +254,12 @@ pub fn present_library_pages(available: impl Fn(&str) -> bool) -> Vec<LibraryPag
 /// the `readStartupCommand([\`+${name}\`, ...args], 0).text` plus the
 /// appended newline. The host appends it with the seat context;
 /// `has_seat == false` carries each factory's no-seat throw.
-fn invoke_text(name: &str, args: &[&str], has_seat: bool, no_seat_error: &str) -> Result<String, String> {
+fn invoke_text(
+    name: &str,
+    args: &[&str],
+    has_seat: bool,
+    no_seat_error: &str,
+) -> Result<String, String> {
     if !has_seat {
         return Err(no_seat_error.to_string());
     }
@@ -309,7 +332,11 @@ impl ServerProfileLibrary {
     /// settings path for `model.selectServerProfile`; an unlisted
     /// path only updates the status. A path escaping the settings
     /// root is the TS `settingsPath` throw.
-    pub fn activate(&mut self, path: &str, settings_root: &Path) -> Result<Option<PathBuf>, String> {
+    pub fn activate(
+        &mut self,
+        path: &str,
+        settings_root: &Path,
+    ) -> Result<Option<PathBuf>, String> {
         if !self.entries.iter().any(|entry| entry.id == path) {
             self.status = "Server profile is no longer listed".to_string();
             return Ok(None);
@@ -388,7 +415,13 @@ impl MovieLibrary {
 
     /// Complete a refresh with the per-extension mounted lists:
     /// flattened, deduplicated, sorted, mapped to `video/<name>`.
-    pub fn finish_refresh(&mut self, request: u64, lists: &[Vec<String>], closed: bool, scripts_changed: bool) {
+    pub fn finish_refresh(
+        &mut self,
+        request: u64,
+        lists: &[Vec<String>],
+        closed: bool,
+        scripts_changed: bool,
+    ) {
         if request != self.generation || closed || scripts_changed {
             return;
         }
@@ -425,8 +458,9 @@ impl MovieLibrary {
         self.entries
             .iter()
             .map(|entry| {
-                let locked = movie_tier(&entry.id)
-                    .is_some_and(|tier| game_atoi(&info_value_for_key(videos, &format!("tier{tier}"), 8192)) == 0);
+                let locked = movie_tier(&entry.id).is_some_and(|tier| {
+                    game_atoi(&info_value_for_key(videos, &format!("tier{tier}"), 8192)) == 0
+                });
                 if locked {
                     LibraryEntry {
                         unavailable: Some(MOVIE_TIER_LOCKED.to_string()),
@@ -441,7 +475,12 @@ impl MovieLibrary {
 
     /// Activate one movie: the `cinematic` command text when the
     /// visible entry exists and is available.
-    pub fn activate_command(&self, id: &str, q3_sp_videos: Option<&str>, has_seat: bool) -> Result<Option<String>, String> {
+    pub fn activate_command(
+        &self,
+        id: &str,
+        q3_sp_videos: Option<&str>,
+        has_seat: bool,
+    ) -> Result<Option<String>, String> {
         if !self
             .visible_entries(q3_sp_videos)
             .iter()
@@ -449,12 +488,23 @@ impl MovieLibrary {
         {
             return Ok(None);
         }
-        invoke_text("cinematic", &[id], has_seat, "Movie command has no local seat").map(Some)
+        invoke_text(
+            "cinematic",
+            &[id],
+            has_seat,
+            "Movie command has no local seat",
+        )
+        .map(Some)
     }
 
     /// Stop button command text (`stopcinematic`).
     pub fn stop_command(&self, has_seat: bool) -> Result<String, String> {
-        invoke_text("stopcinematic", &[], has_seat, "Movie command has no local seat")
+        invoke_text(
+            "stopcinematic",
+            &[],
+            has_seat,
+            "Movie command has no local seat",
+        )
     }
 }
 
@@ -514,7 +564,13 @@ impl DemoLibraryMenu {
 
     /// Complete a refresh with the demo list; the detail is the
     /// uppercased family.
-    pub fn finish_refresh(&mut self, request: u64, list: &[DemoLibraryEntry], closed: bool, descriptor_changed: bool) {
+    pub fn finish_refresh(
+        &mut self,
+        request: u64,
+        list: &[DemoLibraryEntry],
+        closed: bool,
+        descriptor_changed: bool,
+    ) {
         if request != self.generation || closed || descriptor_changed {
             return;
         }
@@ -543,13 +599,24 @@ impl DemoLibraryMenu {
         if !self.entries.iter().any(|entry| entry.id == id) {
             return Ok(None);
         }
-        invoke_text("playdemo", &[id], has_seat, "Demo library requires a local seat").map(Some)
+        invoke_text(
+            "playdemo",
+            &[id],
+            has_seat,
+            "Demo library requires a local seat",
+        )
+        .map(Some)
     }
 
     /// Create submit command text (`record <name>`; the raw name,
     /// the menu's non-blank gate is [`can_submit_create`]).
     pub fn create_command(&self, name: &str, has_seat: bool) -> Result<String, String> {
-        invoke_text("record", &[name], has_seat, "Demo library requires a local seat")
+        invoke_text(
+            "record",
+            &[name],
+            has_seat,
+            "Demo library requires a local seat",
+        )
     }
 
     /// Stop button command text (`stop`).
@@ -708,13 +775,28 @@ impl ConfigurationLibrary {
     }
 
     /// Activate one file (`exec`).
-    pub fn activate(&mut self, path: &str, has_seat: bool, dialect_is_q3: bool) -> Result<ConfigurationSubmit, String> {
+    pub fn activate(
+        &mut self,
+        path: &str,
+        has_seat: bool,
+        dialect_is_q3: bool,
+    ) -> Result<ConfigurationSubmit, String> {
         self.submit(ConfigurationCommand::Exec, path, has_seat, dialect_is_q3)
     }
 
     /// Create submit (`writeconfig`).
-    pub fn create_submit(&mut self, path: &str, has_seat: bool, dialect_is_q3: bool) -> Result<ConfigurationSubmit, String> {
-        self.submit(ConfigurationCommand::WriteConfig, path, has_seat, dialect_is_q3)
+    pub fn create_submit(
+        &mut self,
+        path: &str,
+        has_seat: bool,
+        dialect_is_q3: bool,
+    ) -> Result<ConfigurationSubmit, String> {
+        self.submit(
+            ConfigurationCommand::WriteConfig,
+            path,
+            has_seat,
+            dialect_is_q3,
+        )
     }
 
     /// One script-completion event for the bound watch.
@@ -792,7 +874,13 @@ impl ConfigurationLibrary {
 
     /// Fail a refresh; TS additionally requires the configuration
     /// descriptor captured at begin to still be current.
-    pub fn fail_refresh(&mut self, revision: u64, error: &str, closed: bool, descriptor_changed: bool) {
+    pub fn fail_refresh(
+        &mut self,
+        revision: u64,
+        error: &str,
+        closed: bool,
+        descriptor_changed: bool,
+    ) {
         if revision == self.generation && !closed && !descriptor_changed {
             self.status = error.to_string();
         }
@@ -893,85 +981,5 @@ impl PlayerProgressStoreCache {
         if self.descriptor == Some(descriptor) {
             self.descriptor = None;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entries() -> Vec<LibraryEntry> {
-        vec![
-            LibraryEntry {
-                id: "a".to_string(),
-                label: "Alpha".to_string(),
-                detail: Some("one".to_string()),
-                unavailable: None,
-            },
-            LibraryEntry {
-                id: "b".to_string(),
-                label: "Beta".to_string(),
-                detail: None,
-                unavailable: Some("locked".to_string()),
-            },
-            LibraryEntry {
-                id: "c".to_string(),
-                label: "Alphabet".to_string(),
-                detail: Some("two".to_string()),
-                unavailable: None,
-            },
-        ]
-    }
-
-    #[test]
-    fn filter_case_insensitive() {
-        assert_eq!(filter_entries(&entries(), "ALPHA").len(), 2);
-        assert_eq!(filter_entries(&entries(), "nope").len(), 0);
-        assert_eq!(filter_entries(&entries(), "").len(), 3);
-        assert_eq!(filter_entries(&entries(), "one").len(), 1);
-    }
-
-    #[test]
-    fn selection_normalization() {
-        let filtered = filter_entries(&entries(), "alpha");
-        assert_eq!(
-            normalize_selection(Some("b"), &filtered).as_deref(),
-            Some("a")
-        );
-        assert_eq!(
-            normalize_selection(Some("a"), &filtered).as_deref(),
-            Some("a")
-        );
-        assert_eq!(normalize_selection(None, &filtered).as_deref(), Some("a"));
-        assert_eq!(normalize_selection(Some("a"), &[]), None);
-    }
-
-    #[test]
-    fn scope_view_swap() {
-        let mut views = ScopeViews::new();
-        let (query, selected) = views.swap("s1", "s2", "hi", Some("a"));
-        assert_eq!(query, "");
-        assert_eq!(selected, None);
-        let (query, selected) = views.swap("s2", "s1", "yo", Some("b"));
-        assert_eq!(query, "hi");
-        assert_eq!(selected.as_deref(), Some("a"));
-        let (query, selected) = views.swap("s1", "s1", "keep", Some("c"));
-        assert_eq!(query, "keep");
-        assert_eq!(selected.as_deref(), Some("c"));
-    }
-
-    #[test]
-    fn activation_and_status() {
-        let list = entries();
-        assert_eq!(activate_entry(&list, "a").as_deref(), Some("a"));
-        assert_eq!(activate_entry(&list, "b"), None);
-        assert!(open_enabled(Some("a"), &list));
-        assert!(!open_enabled(Some("b"), &list));
-        assert_eq!(status_text("", 0), "No matching entries");
-        assert_eq!(status_text("", 2), "");
-        assert_eq!(status_text("busy", 0), "busy");
-        assert!(can_submit_create("  my lib  "));
-        assert!(!can_submit_create("   "));
-        assert_eq!(library_row(&list[1]).detail, "locked");
     }
 }

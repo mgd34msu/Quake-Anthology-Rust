@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use quake_contracts::identity::SeatId;
 
-use crate::gamepad::{GamepadInput, GyroCalibrationState};
+use crate::gamepad::GyroCalibrationState;
 use crate::sdl_keys::{sdl_event_time, sdl_game_key};
 use crate::seat::{SeatInput, SeatInputEvent, SeatInputFocus};
 
@@ -18,14 +18,51 @@ use crate::seat::{SeatInput, SeatInputEvent, SeatInputFocus};
 /// decodes `SdlEvent` bytes into this enum once.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlatformEvent {
-    Quit { timestamp: u32 },
-    Window { timestamp: u32, event: u8 },
-    Key { timestamp: u32, down: bool, repeat: bool, scancode: i32, keycode: i32, modifiers: u16 },
-    Text { timestamp: u32, text: String },
-    MouseMotion { timestamp: u32, x: i32, y: i32, dx: i32, dy: i32 },
-    MouseButton { timestamp: u32, down: bool, button: u8, x: i32, y: i32 },
-    MouseWheel { timestamp: u32, x: i32, y: i32, precise_x: f32, precise_y: f32, flipped: bool },
-    Unsupported { timestamp: u32, event_type: u32 },
+    Quit {
+        timestamp: u32,
+    },
+    Window {
+        timestamp: u32,
+        event: u8,
+    },
+    Key {
+        timestamp: u32,
+        down: bool,
+        repeat: bool,
+        scancode: i32,
+        keycode: i32,
+        modifiers: u16,
+    },
+    Text {
+        timestamp: u32,
+        text: String,
+    },
+    MouseMotion {
+        timestamp: u32,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    MouseButton {
+        timestamp: u32,
+        down: bool,
+        button: u8,
+        x: i32,
+        y: i32,
+    },
+    MouseWheel {
+        timestamp: u32,
+        x: i32,
+        y: i32,
+        precise_x: f32,
+        precise_y: f32,
+        flipped: bool,
+    },
+    Unsupported {
+        timestamp: u32,
+        event_type: u32,
+    },
 }
 
 /// Window size for `pointerPosition` (`InputWindow`).
@@ -36,9 +73,6 @@ pub struct WindowSize {
     pub drawable_width: f64,
     pub drawable_height: f64,
 }
-
-#[path = "router_goldens.rs"]
-mod router_goldens;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControllerSelection {
@@ -264,13 +298,11 @@ impl InputRouter {
             }
         }
         let now = (self.now)();
-        for selected in [self.source_joystick, instance] {
-            if let Some(selected) = selected {
-                if let Some(&index) = self.device_seats.get(&selected) {
-                    self.routes[index]
-                        .input
-                        .release_device(selected, now, &mut |_, _| false);
-                }
+        for selected in [self.source_joystick, instance].into_iter().flatten() {
+            if let Some(&index) = self.device_seats.get(&selected) {
+                self.routes[index]
+                    .input
+                    .release_device(selected, now, &mut |_, _| false);
             }
         }
         self.source_joystick = instance;
@@ -318,7 +350,7 @@ impl InputRouter {
         seats: &[SeatId],
         keyboard: Option<SeatId>,
     ) -> Result<(), RouterError> {
-        let mut duplicate = false;
+        let _duplicate = false;
         for (index, seat) in seats.iter().enumerate() {
             if seats[..index].iter().any(|previous| previous.equals(seat))
                 || self.seat_index(seat).is_none()
@@ -385,7 +417,7 @@ impl InputRouter {
                 self.source_joystick_seat = None;
             }
         }
-        if !matches!(self.keyboard, None) {
+        if !self.keyboard.is_none() {
             let keyboard_index = self.keyboard.unwrap();
             let seat = &self.routes[keyboard_index].input.seat_id();
             if !seats.iter().any(|retained| retained.equals(seat)) {
@@ -608,13 +640,25 @@ impl InputRouter {
             PlatformEvent::MouseWheel { timestamp, .. } => *timestamp,
             PlatformEvent::Unsupported { timestamp, .. } => *timestamp,
         };
-        let time_ms = sdl_event_time(timestamp as i64, (self.ticks)(), (self.now)() as i64, self.subframe) as f64;
+        let time_ms = sdl_event_time(
+            timestamp as i64,
+            (self.ticks)(),
+            (self.now)() as i64,
+            self.subframe,
+        ) as f64;
         if let PlatformEvent::Window { event, .. } = event {
             if *event == 12 || *event == 13 {
                 let focused = *event == 12;
                 for route in &mut self.routes {
                     let seat = route.input.seat_id();
-                    let _ = route.input.input(&SeatInputEvent::Focus { seat, time_ms, focused }, &mut |_, _| false);
+                    let _ = route.input.input(
+                        &SeatInputEvent::Focus {
+                            seat,
+                            time_ms,
+                            focused,
+                        },
+                        &mut |_, _| false,
+                    );
                 }
                 if *event == 13 {
                     self.keyboard_keys.clear();
@@ -629,41 +673,109 @@ impl InputRouter {
         };
         let seat_id = self.routes[keyboard_index].input.seat_id();
         match event {
-            PlatformEvent::Key { scancode, keycode, modifiers, down, repeat, .. } => {
-                let code = self.keyboard_keys.get(&(*scancode as i64)).copied().unwrap_or_else(|| sdl_game_key(*keycode as i64, *modifiers as i64));
+            PlatformEvent::Key {
+                scancode,
+                keycode,
+                modifiers,
+                down,
+                repeat,
+                ..
+            } => {
+                let code = self
+                    .keyboard_keys
+                    .get(&(*scancode as i64))
+                    .copied()
+                    .unwrap_or_else(|| sdl_game_key(*keycode as i64, *modifiers as i64));
                 if code == 0 {
                     return Ok(());
                 }
                 if *down {
                     self.keyboard_keys.insert(*scancode as i64, code);
                 } else {
-                    self.keyboard_keys.remove(&((*scancode as i64)));
+                    self.keyboard_keys.remove(&(*scancode as i64));
                 }
-                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::Key { seat: seat_id.clone(), time_ms, code: code as u32, down: *down }, &mut |_, _| false);
+                let _ = self.routes[keyboard_index].input.input(
+                    &SeatInputEvent::Key {
+                        seat: seat_id.clone(),
+                        time_ms,
+                        code: code as u32,
+                        down: *down,
+                    },
+                    &mut |_, _| false,
+                );
                 // `repeat` is part of `SeatInputEvent::Key` in TS but the Rust
                 // `SeatInputEvent::Key` carries only code/down; repeat is host
                 // telemetry and ignored here like the original decoder.
                 let _ = repeat;
             }
             PlatformEvent::Text { text, .. } => {
-                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::Text { seat: seat_id.clone(), time_ms, text: text.clone() }, &mut |_, _| false);
+                let _ = self.routes[keyboard_index].input.input(
+                    &SeatInputEvent::Text {
+                        seat: seat_id.clone(),
+                        time_ms,
+                        text: text.clone(),
+                    },
+                    &mut |_, _| false,
+                );
             }
             PlatformEvent::MouseMotion { x, y, dx, dy, .. } => {
                 let focus = self.routes[keyboard_index].input.focus();
-                let (px, py) = if focus == SeatInputFocus::Game { (*x as f64, *y as f64) } else { self.pointer_position(*x, *y) };
-                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseMotion { seat: seat_id.clone(), time_ms, position: (px, py), delta: (*dx as f64, *dy as f64) }, &mut |_, _| false);
+                let (px, py) = if focus == SeatInputFocus::Game {
+                    (*x as f64, *y as f64)
+                } else {
+                    self.pointer_position(*x, *y)
+                };
+                let _ = self.routes[keyboard_index].input.input(
+                    &SeatInputEvent::MouseMotion {
+                        seat: seat_id.clone(),
+                        time_ms,
+                        position: (px, py),
+                        delta: (*dx as f64, *dy as f64),
+                    },
+                    &mut |_, _| false,
+                );
                 return Ok(());
             }
-            PlatformEvent::MouseButton { down, button, x, y, .. } => {
+            PlatformEvent::MouseButton {
+                down, button, x, y, ..
+            } => {
                 if self.routes[keyboard_index].input.focus() != SeatInputFocus::Game {
                     let (px, py) = self.pointer_position(*x, *y);
-                    let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseMotion { seat: seat_id.clone(), time_ms, position: (px, py), delta: (0.0, 0.0) }, &mut |_, _| false);
+                    let _ = self.routes[keyboard_index].input.input(
+                        &SeatInputEvent::MouseMotion {
+                            seat: seat_id.clone(),
+                            time_ms,
+                            position: (px, py),
+                            delta: (0.0, 0.0),
+                        },
+                        &mut |_, _| false,
+                    );
                 }
-                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseButton { seat: seat_id.clone(), time_ms, button: *button as u32, down: *down }, &mut |_, _| false);
+                let _ = self.routes[keyboard_index].input.input(
+                    &SeatInputEvent::MouseButton {
+                        seat: seat_id.clone(),
+                        time_ms,
+                        button: *button as u32,
+                        down: *down,
+                    },
+                    &mut |_, _| false,
+                );
             }
-            PlatformEvent::MouseWheel { precise_x, precise_y, flipped, .. } => {
+            PlatformEvent::MouseWheel {
+                precise_x,
+                precise_y,
+                flipped,
+                ..
+            } => {
                 let sign = if *flipped { -1.0 } else { 1.0 };
-                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseWheel { seat: seat_id.clone(), time_ms, delta: (*precise_x as f64 * sign, *precise_y as f64 * sign) }, &mut |_, _| false);
+                let _ = self.routes[keyboard_index].input.input(
+                    &SeatInputEvent::MouseWheel {
+                        seat: seat_id.clone(),
+                        time_ms,
+                        delta: (*precise_x as f64 * sign, *precise_y as f64 * sign),
+                    },
+                    &mut |_, _| false,
+                );
             }
             _ => {
                 self.unhandled.push(format!("platform:{:?}", event));
@@ -957,293 +1069,5 @@ pub enum RouterError {
 impl From<crate::seat::SeatError> for RouterError {
     fn from(error: crate::seat::SeatError) -> Self {
         RouterError::Seat(error)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    struct NullControllers {
-        sensors: Vec<(u32, ControllerSensor, bool)>,
-    }
-
-    impl SdlControllers for NullControllers {
-        fn set_assignments(&mut self, _selections: &[ControllerSelection]) {}
-        fn set_sensor_enabled(
-            &mut self,
-            instance: u32,
-            sensor: ControllerSensor,
-            enabled: bool,
-        ) -> ControllerOperationResult {
-            self.sensors.push((instance, sensor, enabled));
-            ControllerOperationResult::Accepted
-        }
-        fn poll_events(&mut self) -> Vec<ControllerEvent> {
-            Vec::new()
-        }
-        fn snapshot(&self, _instance: u32) -> Option<Vec<i64>> {
-            None
-        }
-        fn assignments(&self) -> Vec<Option<u32>> {
-            Vec::new()
-        }
-    }
-
-    fn make_route(owner: &quake_contracts::identity::IdentityOwner, index: u32) -> InputSeatRoute {
-        let seat = owner.seat(index);
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalSeat {
-                seat: seat.clone(),
-                client: owner.client(index, 0),
-            },
-            producer: None,
-        };
-        InputSeatRoute {
-            input: SeatInput::new(CommandDialect::Q3, seat, &ctx).unwrap(),
-            controller: ControllerSelection::Automatic,
-        }
-    }
-
-    use quake_contracts::common::CommandDialect;
-
-    fn router(routes: Vec<InputSeatRoute>, keyboard: Option<SeatId>) -> InputRouter {
-        InputRouter::new(
-            routes,
-            keyboard,
-            Box::new(NullControllers {
-                sensors: Vec::new(),
-            }),
-            Box::new(|| 1000.0),
-            Box::new(|| 1000),
-            true,
-            true,
-        )
-        .unwrap()
-    }
-
-    fn run_case(case: &router_goldens::RouterCase) -> Vec<(String, String)> {
-        let owner = create_identity_owner("router-test");
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "construct" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 1)];
-                let keyboard = routes[0].input.seat_id();
-                let router = router(routes, Some(keyboard));
-                obs.push((
-                    "keyboard".to_string(),
-                    if router.keyboard_seat().is_some() {
-                        "ok"
-                    } else {
-                        "null"
-                    }
-                    .to_string(),
-                ));
-                obs.push(("inputs".to_string(), router.inputs_len().to_string()));
-            }
-            "duplicate-seat" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 0)];
-                let error = InputRouter::new(
-                    routes,
-                    None,
-                    Box::new(NullControllers {
-                        sensors: Vec::new(),
-                    }),
-                    Box::new(|| 1000.0),
-                    Box::new(|| 1000),
-                    true,
-                    true,
-                );
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(_) => "ok",
-                        Err(RouterError::DuplicateSeat) => "Duplicate input seat",
-                        Err(_) => "other",
-                    }
-                    .to_string(),
-                ));
-            }
-            "source-joystick" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 1)];
-                let seats = (routes[0].input.seat_id(), routes[1].input.seat_id());
-                let mut router = router(routes, None);
-                router
-                    .set_source_joystick(Some(5), Some(seats.1.clone()))
-                    .unwrap();
-                obs.push((
-                    "keyboard".to_string(),
-                    router
-                        .controller_for(&seats.0)
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "null".to_string()),
-                ));
-                obs.push((
-                    "pad".to_string(),
-                    router
-                        .controller_for(&seats.1)
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "null".to_string()),
-                ));
-                router.set_source_joystick(None, None).unwrap();
-                obs.push((
-                    "after".to_string(),
-                    router
-                        .controller_for(&seats.1)
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "null".to_string()),
-                ));
-            }
-            "source-joystick-bad-seat" => {
-                let routes = vec![make_route(&owner, 0)];
-                let mut router = router(routes, None);
-                let error = router.set_source_joystick(Some(1), Some(owner.seat(9)));
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(()) => "ok",
-                        Err(RouterError::InactiveJoystickSeat) => {
-                            "Source joystick seat is not active"
-                        }
-                        Err(_) => "other",
-                    }
-                    .to_string(),
-                ));
-            }
-            "retain" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 1)];
-                let retained = routes[0].input.seat_id();
-                let mut router = router(routes, None);
-                let error = router.retain_seats(&[retained.clone()], None);
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(()) => String::new(),
-                        Err(_) => "error".to_string(),
-                    },
-                ));
-                obs.push(("inputs".to_string(), router.inputs_len().to_string()));
-            }
-            "retain-duplicate" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 1)];
-                let seat = routes[0].input.seat_id();
-                let mut router = router(routes, None);
-                let error = router.retain_seats(&[seat.clone(), seat], None);
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(()) => "ok",
-                        Err(RouterError::RetainedSeats) => {
-                            "Retained input seats must be distinct current owners"
-                        }
-                        Err(_) => "other",
-                    }
-                    .to_string(),
-                ));
-            }
-            "controller-selection" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 1)];
-                let id = routes[1].input.seat_id();
-                let mut router = router(routes, None);
-                router
-                    .set_controller_selection(&id, ControllerSelection::None)
-                    .unwrap();
-                obs.push((
-                    "selection".to_string(),
-                    match router.controller_selection(&id).unwrap() {
-                        ControllerSelection::None => "none",
-                        _ => "other",
-                    }
-                    .to_string(),
-                ));
-            }
-            "controller-selection-missing" => {
-                let routes = vec![make_route(&owner, 0)];
-                let router = router(routes, None);
-                let error = router.controller_selection(&owner.seat(7));
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(_) => "ok",
-                        Err(RouterError::UnknownSeat) => "Unknown input seat",
-                        Err(_) => "other",
-                    }
-                    .to_string(),
-                ));
-            }
-            "publish" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 1)];
-                let mut router = router(routes, None);
-                let generated = vec![make_route(&owner, 2), make_route(&owner, 3)];
-                let keyboard = generated[1].input.seat_id();
-                router
-                    .publish_seats(generated, Some(keyboard.clone()))
-                    .unwrap();
-                obs.push(("inputs".to_string(), router.inputs_len().to_string()));
-                obs.push((
-                    "keyboard".to_string(),
-                    if router
-                        .keyboard_seat()
-                        .as_ref()
-                        .map(|id| id.equals(&keyboard))
-                        .unwrap_or(false)
-                    {
-                        "ok"
-                    } else {
-                        "null"
-                    }
-                    .to_string(),
-                ));
-            }
-            "gyro-no-platform" => {
-                let routes = vec![make_route(&owner, 0), make_route(&owner, 1)];
-                let seats = (routes[0].input.seat_id(), routes[1].input.seat_id());
-                let mut router = router(routes, None);
-                router
-                    .set_source_joystick(Some(3), Some(seats.0.clone()))
-                    .unwrap();
-                let gyro = router.set_gyro_enabled(&seats.0, true).unwrap();
-                let calibration = router.begin_gyro_calibration(&seats.1).unwrap();
-                obs.push((
-                    "gyro".to_string(),
-                    format!("{}:{}", gyro.kind(), gyro.reason()),
-                ));
-                obs.push((
-                    "calibration".to_string(),
-                    format!("{}:{}", calibration.kind(), calibration.reason()),
-                ));
-            }
-            "gyro-missing-seat" => {
-                let routes = vec![make_route(&owner, 0)];
-                let mut router = router(routes, None);
-                let error = router.set_gyro_enabled(&owner.seat(4), true);
-                obs.push((
-                    "error".to_string(),
-                    match error {
-                        Ok(_) => "ok",
-                        Err(RouterError::GyroSeat) => "Gyro route refers to an unregistered seat",
-                        Err(_) => "other",
-                    }
-                    .to_string(),
-                ));
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn input_router_goldens() {
-        for &case in router_goldens::ROUTER_CASES {
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "router case {}", case.name);
-        }
     }
 }

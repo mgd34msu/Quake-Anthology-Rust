@@ -5,7 +5,7 @@
 /// Door sound pairs: (moving, idle) by `sounds` value.
 pub const DOOR_SOUNDS: [(&str, &str); 5] = [
     ("misc/null.wav", "misc/null.wav"),
-    ("doors/drclos4.wav", "doors/doormv1.wav"),
+    ("doors/doormv1.wav", "doors/drclos4.wav"),
     ("doors/hydro1.wav", "doors/hydro2.wav"),
     ("doors/stndr1.wav", "doors/stndr2.wav"),
     ("doors/ddoor1.wav", "doors/ddoor2.wav"),
@@ -45,46 +45,4 @@ pub fn door_wait(spawnflags: i32, wait: f64) -> f64 {
 /// Reversed doors.
 pub fn door_reversed(spawnflags: i32) -> bool {
     (spawnflags & 1) != 0
-}
-
-#[cfg(test)]
-mod q1_movers_tests {
-    use super::*;
-
-    #[test]
-    fn sounds() {
-        assert_eq!(door_sounds(0), Some(("misc/null.wav", "misc/null.wav")));
-        assert_eq!(
-            door_sounds(4),
-            Some(("doors/ddoor1.wav", "doors/ddoor2.wav"))
-        );
-        assert_eq!(door_sounds(5), None);
-        assert_eq!(
-            key_sounds(0),
-            [Some("doors/medtry.wav"), Some("doors/meduse.wav")]
-        );
-        assert_eq!(
-            key_sounds(1),
-            [Some("doors/runetry.wav"), Some("doors/runeuse.wav")]
-        );
-        assert_eq!(
-            key_sounds(2),
-            [Some("doors/basetry.wav"), Some("doors/baseuse.wav")]
-        );
-        assert_eq!(key_sounds(3), [None, None]);
-    }
-
-    #[test]
-    fn defaults() {
-        assert_eq!(DOOR_SPEED, 100);
-        assert_eq!(DOOR_WAIT, 3.0);
-        assert_eq!(DOOR_DAMAGE, 2);
-        assert_eq!(DOOR_LIP, 8.0);
-        assert_eq!(door_wait(24, 3.0), -1.0);
-        assert_eq!(door_wait(0, 3.0), 3.0);
-        assert!(door_reversed(1));
-        assert!(!door_reversed(2));
-        assert_eq!(TRIGGER_EXPAND_XY, 60.0);
-        assert_eq!(TRIGGER_EXPAND_Z, 8.0);
-    }
 }

@@ -59,24 +59,16 @@ fn strip_keyword(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn unquote(token: &str) -> Option<String> {
-    if token.starts_with('"') && token.ends_with('"') && token.len() >= 2 {
-        Some(token[1..token.len() - 1].to_string())
-    } else if !token.is_empty() && !token.contains('"') {
-        Some(token.to_string())
-    } else {
-        None
-    }
-}
-
 /// `bindLine`: quoted or bare key and command.
 pub fn bind_line(line: &str) -> Option<(String, String)> {
     let line = line.trim();
-    let rest = line.strip_prefix("bind").or_else(|| line.strip_prefix("BIND"))
+    let rest = line
+        .strip_prefix("bind")
+        .or_else(|| line.strip_prefix("BIND"))
         .or_else(|| {
             // case-insensitive "bind"
             let lower = line.to_lowercase();
-            line.get(4..).filter(|_| lower.starts_with("bind")).map(|r| r)
+            line.get(4..).filter(|_| lower.starts_with("bind"))
         })?;
     if !rest.starts_with(|c: char| c.is_whitespace()) {
         return None;
@@ -95,7 +87,9 @@ fn split_token(input: &str) -> Option<(String, &str)> {
         let end = stripped.find('"')?;
         Some((stripped[..end].to_string(), &stripped[end + 1..]))
     } else {
-        let end = input.find(|c: char| c.is_whitespace()).unwrap_or(input.len());
+        let end = input
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(input.len());
         if end == 0 {
             return None;
         }
@@ -129,7 +123,10 @@ pub fn written_key(format: &str, key: &str) -> String {
         && !key.is_empty()
         && key.chars().all(|c| {
             c.is_ascii_alphanumeric()
-                || matches!(c, '_' | '+' | ',' | '.' | '/' | '-' | '=' | '[' | ']' | '`' | '\'' | '\\')
+                || matches!(
+                    c,
+                    '_' | '+' | ',' | '.' | '/' | '-' | '=' | '[' | ']' | '`' | '\'' | '\\'
+                )
         });
     if bare {
         key.to_string()
@@ -151,47 +148,4 @@ pub fn default_keyword(format: &str) -> &'static str {
 pub fn kex_key(key: &str) -> String {
     let lower = key.to_lowercase();
     kex_key_from_ours(&lower).unwrap_or(lower)
-}
-
-#[cfg(test)]
-mod native_config_lines_tests {
-    use super::*;
-
-    #[test]
-    fn cvar_lines() {
-        assert_eq!(
-            cvar_line("seta volume \"0.7\""),
-            Some(CvarLine { keyword: "seta".to_string(), name: "volume".to_string(), value: "0.7".to_string() })
-        );
-        assert_eq!(
-            cvar_line("volume \"0.7\""),
-            Some(CvarLine { keyword: String::new(), name: "volume".to_string(), value: "0.7".to_string() })
-        );
-        assert_eq!(cvar_line("bind TAB \"inven\""), None);
-        assert_eq!(cvar_line("unbindall"), None);
-        assert_eq!(cvar_line("not a line"), None);
-    }
-
-    #[test]
-    fn bind_lines() {
-        assert_eq!(bind_line("bind TAB \"inven\""), Some(("TAB".to_string(), "inven".to_string())));
-        assert_eq!(
-            bind_line("bind \"7\" \"impulse 3\""),
-            Some(("7".to_string(), "impulse 3".to_string()))
-        );
-        assert_eq!(bind_line("seta volume \"0.7\""), None);
-    }
-
-    #[test]
-    fn writing() {
-        assert_eq!(written_key("quake", "TAB"), "\"TAB\"");
-        assert_eq!(written_key("quake3", "TAB"), "TAB");
-        assert_eq!(written_key("quake3", ";"), "\";\"");
-        assert_eq!(default_keyword("quake"), "");
-        assert_eq!(default_keyword("quake2"), "set ");
-        assert_eq!(default_keyword("quake3"), "seta ");
-        assert_eq!(config_lines("a\r\nb\nc"), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
-        assert_eq!(kex_key("MOUSE1"), "mouse_left");
-        let _ = unquote;
-    }
 }

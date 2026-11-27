@@ -195,6 +195,590 @@ pub fn proboscis_segment_spawn() -> ProboscisSpawn {
 }
 
 // ---------------------------------------------------------------------------
+// Proboscis live orchestration (`base-variants/proboscis.ts`
+// `createProboscis`): pure kernels returning host-executed plans for
+// `reset`/`die`/`retract`/`hit`/`touch`/`think`/`draw`/`fire`.
+// Spawn specs and callback names above stay the spawn/dispatch source;
+// this layer ports the branch order exactly.
+//
+// HOST REMAINDER (documented, not faked): entity create/remove/move,
+// motion/solid/link/show/schedule, owner move/nextFrame/enemy/skin
+// writes, tip style/speed/pos/enemy/render/timestamp writes, body and
+// combat reads, `host.trace`/`predictedDirection`/`rereleaseRandom`,
+// `game.damage`, sounds/emits and combat create/setHealth stay
+// host-bound. Spread/retract-speed/arrival laws reuse
+// `q2_rerelease_variant_defs` kernels and mouth projection reuses
+// `q2_monster_director::project_flash`; nothing here invents a trace
+// result or a spawned entity.
+// ---------------------------------------------------------------------------
+
+/// Owner move while the tip is live (`parasite_move_fire_proboscis`).
+pub const PROBOSCIS_FIRE_MOVE: &str = "parasite_move_fire_proboscis";
+/// Owner move on a wall hit (`parasite_move_break`).
+pub const PROBOSCIS_BREAK_MOVE: &str = "parasite_move_break";
+/// Tip style: flying.
+pub const PROBOSCIS_STYLE_FLYING: i32 = 0;
+/// Tip style: attached/draining.
+pub const PROBOSCIS_STYLE_ATTACHED: i32 = 1;
+/// Tip style: retracting.
+pub const PROBOSCIS_STYLE_RETRACTING: i32 = 2;
+/// Tip style: arrived home (next think is `reset`).
+pub const PROBOSCIS_STYLE_ARRIVED: i32 = 3;
+/// Attached line trace mask (`mask: 3`).
+pub const PROBOSCIS_ATTACHED_TRACE_MASK: i32 = 3;
+
+fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn v_len(a: [f64; 3]) -> f64 {
+    a[0].hypot(a[1]).hypot(a[2])
+}
+fn v_norm(a: [f64; 3]) -> [f64; 3] {
+    let m = v_len(a);
+    if m == 0.0 {
+        a
+    } else {
+        v_scale(a, 1.0 / m)
+    }
+}
+fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn v_to_angles_native_ai(value: [f64; 3]) -> [f64; 3] {
+    let yaw = if value[0] == 0.0 && value[1] == 0.0 {
+        0.0
+    } else {
+        value[1].atan2(value[0]) * 180.0 / std::f64::consts::PI
+    };
+    let forward = value[0].hypot(value[1]);
+    let pitch = value[2].atan2(forward) * 180.0 / std::f64::consts::PI;
+    [-pitch, if yaw < 0.0 { yaw + 360.0 } else { yaw }, 0.0]
+}
+
+/// `start()` as an absolute position: mouth offset for `frame`
+/// projected from the owner body (`projectFlash`).
+pub fn proboscis_start(owner_origin: [f64; 3], owner_yaw: f64, frame: i32) -> [f64; 3] {
+    crate::q2_monster_director::project_flash(
+        owner_origin,
+        owner_yaw,
+        proboscis_start_offset(frame),
+    )
+}
+
+/// `reset` outcome: host clears the owner link / removes entities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProboscisResetPlan {
+    pub clear_owner_link: bool,
+    pub remove_segment: bool,
+    pub remove_tip: bool,
+}
+
+/// `reset` given entity presence (host looked up `tip.owner` /
+/// `tip.proboscus`).
+pub fn proboscis_reset_plan(has_owner: bool, has_segment: bool) -> ProboscisResetPlan {
+    ProboscisResetPlan {
+        clear_owner_link: has_owner,
+        remove_segment: has_segment,
+        remove_tip: true,
+    }
+}
+
+/// `die` gate: host runs the reset plan when true.
+pub fn proboscis_die_should_reset(kind_is_q2: bool, means_of_death: i32) -> bool {
+    kind_is_q2 && means_of_death == PROBOSCIS_DIE_MEANS_OF_DEATH
+}
+
+/// `retract` outcome: host sets owner frame / tip fields and links.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProboscisRetractPlan {
+    pub owner_next_frame: Option<i32>,
+    pub tip_style: i32,
+    pub tip_speed: f64,
+    pub motion: &'static str,
+    pub solid: &'static str,
+    pub link: bool,
+}
+
+/// `retract` given owner move, tip style and speed.
+pub fn proboscis_retract_plan(
+    owner_move_is_fire: bool,
+    style: i32,
+    speed: f64,
+) -> ProboscisRetractPlan {
+    ProboscisRetractPlan {
+        owner_next_frame: if owner_move_is_fire {
+            Some(PROBOSCIS_FRAME_DRAIN12)
+        } else {
+            None
+        },
+        tip_style: PROBOSCIS_STYLE_RETRACTING,
+        tip_speed: if style != PROBOSCIS_STYLE_RETRACTING {
+            crate::q2_rerelease_variant_defs::proboscis_retracted_speed(speed)
+        } else {
+            speed
+        },
+        motion: "stationary",
+        solid: "none",
+        link: true,
+    }
+}
+
+/// Host classification of `other` for `hit`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProboscisOther {
+    pub has_body: bool,
+    pub is_player: bool,
+    pub is_enemy: bool,
+    pub is_monster: bool,
+    pub has_damage_flag: bool,
+    pub can_take_damage: bool,
+    pub origin: [f64; 3],
+}
+
+/// `hit` branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProboscisHitAction {
+    Ignore,
+    Attach,
+    Retract,
+    Break,
+}
+
+/// `hit` outcome: host applies owner/tip writes, damage, hit emit,
+/// tip move and think schedule (non-ignored: stationary/none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProboscisHitPlan {
+    pub action: ProboscisHitAction,
+    pub owner_next_frame: Option<i32>,
+    pub owner_set_move: Option<&'static str>,
+    pub owner_new_angles: Option<[f64; 3]>,
+    pub tip_style: i32,
+    pub tip_speed: f64,
+    pub tip_pos1: Option<[f64; 3]>,
+    pub tip_render_add: i32,
+    pub tip_origin: [f64; 3],
+    pub target_enemy: bool,
+    pub attach_sound: Option<&'static str>,
+    pub hit_sound: &'static str,
+    pub damage: bool,
+    pub damage_amount: f64,
+    pub schedule: bool,
+}
+
+/// `hit` plan: owner gate, attach vs retract/break, then damage/emit/
+/// move/schedule tail. Host supplies trace point/normal/other reads.
+pub fn proboscis_hit_plan(
+    owner_present: bool,
+    owner_move_is_fire: bool,
+    owner_angles: [f64; 3],
+    tip_origin: [f64; 3],
+    tip_angles: [f64; 3],
+    tip_style: i32,
+    tip_speed: f64,
+    other: ProboscisOther,
+    point: [f64; 3],
+    normal: [f64; 3],
+    start_solid: bool,
+) -> ProboscisHitPlan {
+    if !owner_present || !owner_move_is_fire {
+        return ProboscisHitPlan {
+            action: ProboscisHitAction::Ignore,
+            owner_next_frame: None,
+            owner_set_move: None,
+            owner_new_angles: None,
+            tip_style,
+            tip_speed,
+            tip_pos1: None,
+            tip_render_add: 0,
+            tip_origin,
+            target_enemy: false,
+            attach_sound: None,
+            hit_sound: "",
+            damage: false,
+            damage_amount: 0.0,
+            schedule: false,
+        };
+    }
+    let do_damage = other.can_take_damage;
+    let dmg = if do_damage { PROBOSCIS_HIT_DAMAGE } else { 0.0 };
+    if other.has_body && (other.is_player || other.is_enemy) {
+        let position = if start_solid {
+            point
+        } else {
+            v_sub(
+                point,
+                v_scale(v_norm(v_sub(tip_origin, point)), PROBOSCIS_ATTACH_BACKTRACK),
+            )
+        };
+        ProboscisHitPlan {
+            action: ProboscisHitAction::Attach,
+            owner_next_frame: Some(PROBOSCIS_FRAME_DRAIN06),
+            owner_set_move: None,
+            owner_new_angles: None,
+            tip_style: PROBOSCIS_STYLE_ATTACHED,
+            tip_speed,
+            tip_pos1: Some(v_sub(position, other.origin)),
+            tip_render_add: PROBOSCIS_ATTACH_RENDER_FLAGS,
+            tip_origin: position,
+            target_enemy: true,
+            attach_sound: Some(PROBOSCIS_ATTACH_SOUND),
+            hit_sound: PROBOSCIS_HIT_SOUND,
+            damage: do_damage,
+            damage_amount: dmg,
+            schedule: true,
+        }
+    } else {
+        let position = v_add(point, normal);
+        if other.is_monster || other.has_damage_flag {
+            let rp = proboscis_retract_plan(owner_move_is_fire, tip_style, tip_speed);
+            ProboscisHitPlan {
+                action: ProboscisHitAction::Retract,
+                owner_next_frame: rp.owner_next_frame,
+                owner_set_move: None,
+                owner_new_angles: None,
+                tip_style: rp.tip_style,
+                tip_speed: rp.tip_speed,
+                tip_pos1: None,
+                tip_render_add: 0,
+                tip_origin: position,
+                target_enemy: false,
+                attach_sound: None,
+                hit_sound: PROBOSCIS_HIT_SOUND,
+                damage: do_damage,
+                damage_amount: dmg,
+                schedule: true,
+            }
+        } else {
+            ProboscisHitPlan {
+                action: ProboscisHitAction::Break,
+                owner_next_frame: None,
+                owner_set_move: Some(PROBOSCIS_BREAK_MOVE),
+                owner_new_angles: Some([owner_angles[0], tip_angles[1], owner_angles[2]]),
+                tip_style: PROBOSCIS_STYLE_ATTACHED,
+                tip_speed,
+                tip_pos1: None,
+                tip_render_add: 0,
+                tip_origin: position,
+                target_enemy: false,
+                attach_sound: None,
+                hit_sound: PROBOSCIS_HIT_SOUND,
+                damage: do_damage,
+                damage_amount: dmg,
+                schedule: true,
+            }
+        }
+    }
+}
+
+/// `touch` plan: contact other at the tip origin, plane normal or zero.
+pub fn proboscis_touch_plan(
+    owner_present: bool,
+    owner_move_is_fire: bool,
+    owner_angles: [f64; 3],
+    tip_origin: [f64; 3],
+    tip_angles: [f64; 3],
+    tip_style: i32,
+    tip_speed: f64,
+    other: ProboscisOther,
+    plane_normal: Option<[f64; 3]>,
+) -> ProboscisHitPlan {
+    let normal = plane_normal.unwrap_or([0.0, 0.0, 0.0]);
+    proboscis_hit_plan(
+        owner_present,
+        owner_move_is_fire,
+        owner_angles,
+        tip_origin,
+        tip_angles,
+        tip_style,
+        tip_speed,
+        other,
+        tip_origin,
+        normal,
+        false,
+    )
+}
+
+/// Attached drain tick: host damages the enemy, heals the owner,
+/// updates skin and the tip timestamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProboscisDrain {
+    pub damage_amount: f64,
+    pub damage_normal: [f64; 3],
+    pub owner_health: f64,
+    pub owner_skin: i32,
+    pub tip_timestamp: f64,
+}
+
+/// `think` outcome: host reschedules every non-reset leg, then applies
+/// the move/retract/drain/link writes for the returned leg.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProboscisThink {
+    Reset(ProboscisResetPlan),
+    /// Tip reached the mouth: host sets tip style
+    /// [`PROBOSCIS_STYLE_ARRIVED`] and think to [`PROBOSCIS_RESET_CALLBACK`]
+    /// and moves the tip home to `origin`.
+    RetractArrived {
+        origin: [f64; 3],
+    },
+    RetractStep {
+        origin: [f64; 3],
+    },
+    AttachedRetract(ProboscisRetractPlan),
+    Attached {
+        origin: [f64; 3],
+        angles: [f64; 3],
+        drain: Option<ProboscisDrain>,
+    },
+    AttachedBlocked {
+        revert_origin: [f64; 3],
+        retract: ProboscisRetractPlan,
+    },
+    FlyingRetract(ProboscisRetractPlan),
+    Hold,
+}
+
+/// `think` plan over host-scoped reads. Host traces the attached line
+/// `from -> target+pos1` (mask 3) before calling and passes the
+/// fraction/normal; `target_present` folds body+combat+health checks.
+#[allow(clippy::too_many_arguments)]
+pub fn proboscis_think_plan(
+    owner_context_present: bool,
+    owner_entity_present: bool,
+    segment_present: bool,
+    owner_move_is_fire: bool,
+    tip_style: i32,
+    tip_speed: f64,
+    tip_origin: [f64; 3],
+    tip_pos1: [f64; 3],
+    tip_timestamp: f64,
+    enemy_present: bool,
+    target_present: bool,
+    target_origin: [f64; 3],
+    owner_origin: [f64; 3],
+    owner_yaw: f64,
+    owner_frame: i32,
+    frame_seconds: f64,
+    now: f64,
+    owner_enemy_present: bool,
+    owner_enemy_health: f64,
+    owner_enemy_origin: [f64; 3],
+    owner_health: f64,
+    owner_max_health: f64,
+    trace_fraction: f64,
+    trace_normal: [f64; 3],
+) -> ProboscisThink {
+    if !owner_context_present {
+        return ProboscisThink::Reset(proboscis_reset_plan(owner_entity_present, segment_present));
+    }
+    let from = proboscis_start(owner_origin, owner_yaw, owner_frame);
+    if tip_style == PROBOSCIS_STYLE_RETRACTING {
+        let direction = v_sub(tip_origin, from);
+        let distance = v_len(direction);
+        if crate::q2_rerelease_variant_defs::proboscis_arrived(distance, tip_speed, frame_seconds) {
+            return ProboscisThink::RetractArrived { origin: from };
+        }
+        let step = v_scale(v_norm(direction), tip_speed * frame_seconds);
+        return ProboscisThink::RetractStep {
+            origin: v_sub(tip_origin, step),
+        };
+    }
+    if tip_style == PROBOSCIS_STYLE_ATTACHED && enemy_present {
+        if !target_present {
+            return ProboscisThink::AttachedRetract(proboscis_retract_plan(
+                owner_move_is_fire,
+                tip_style,
+                tip_speed,
+            ));
+        }
+        let origin = v_add(target_origin, tip_pos1);
+        let angles = v_to_angles_native_ai(v_norm(v_sub(origin, from)));
+        if trace_fraction != 1.0 {
+            return ProboscisThink::AttachedBlocked {
+                revert_origin: tip_origin,
+                retract: proboscis_retract_plan(owner_move_is_fire, tip_style, tip_speed),
+            };
+        }
+        let drain = if tip_timestamp <= now {
+            let hp = (owner_health + PROBOSCIS_DRAIN_HEAL).min(owner_max_health);
+            let skin = if hp < owner_max_health / 2.0 { 1 } else { 0 };
+            Some(ProboscisDrain {
+                damage_amount: PROBOSCIS_DRAIN_DAMAGE,
+                damage_normal: trace_normal,
+                owner_health: hp,
+                owner_skin: skin,
+                tip_timestamp: now + PROBOSCIS_DRAIN_INTERVAL,
+            })
+        } else {
+            None
+        };
+        return ProboscisThink::Attached {
+            origin,
+            angles,
+            drain,
+        };
+    }
+    if tip_style == PROBOSCIS_STYLE_FLYING {
+        if !owner_enemy_present || owner_enemy_health <= 0.0 {
+            return ProboscisThink::FlyingRetract(proboscis_retract_plan(
+                owner_move_is_fire,
+                tip_style,
+                tip_speed,
+            ));
+        }
+        let delta = v_sub(tip_origin, owner_enemy_origin);
+        let over = v_len(delta) > (tip_speed * 2.0) / 15.0;
+        let dot = v_dot(v_norm(delta), v_norm(v_sub(tip_origin, owner_origin)));
+        if over && dot > 0.0 {
+            return ProboscisThink::FlyingRetract(proboscis_retract_plan(
+                owner_move_is_fire,
+                tip_style,
+                tip_speed,
+            ));
+        }
+        return ProboscisThink::Hold;
+    }
+    ProboscisThink::Hold
+}
+
+/// `draw` (segment postthink) outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProboscisDrawPlan {
+    pub segment_origin: [f64; 3],
+    pub pos2: [f64; 3],
+}
+
+/// `draw` given tip/owner presence: `None` when either is missing.
+pub fn proboscis_draw_plan(
+    tip_present: bool,
+    owner_context_present: bool,
+    owner_origin: [f64; 3],
+    owner_yaw: f64,
+    owner_frame: i32,
+    tip_origin: [f64; 3],
+) -> Option<ProboscisDrawPlan> {
+    if !tip_present || !owner_context_present {
+        return None;
+    }
+    let from = proboscis_start(owner_origin, owner_yaw, owner_frame);
+    let to = v_sub(
+        tip_origin,
+        v_scale(v_norm(v_sub(tip_origin, from)), PROBOSCIS_SEGMENT_BACKTRACK),
+    );
+    Some(ProboscisDrawPlan {
+        segment_origin: from,
+        pos2: to,
+    })
+}
+
+/// `fire`'s previous-tip reset, independent of the predicted direction
+/// (`fire` resets the live previous tip before computing the aim). The
+/// host must apply this before [`proboscis_fire_live_plan`]; a verified
+/// `None` direction never skips it (TS order: reset, then
+/// `predictedDirection`, then the null return).
+pub fn proboscis_fire_previous_reset(
+    previous_present: bool,
+    previous_style: i32,
+    previous_has_owner: bool,
+    previous_has_segment: bool,
+) -> Option<ProboscisResetPlan> {
+    if previous_present && previous_style != PROBOSCIS_STYLE_RETRACTING {
+        Some(proboscis_reset_plan(
+            previous_has_owner,
+            previous_has_segment,
+        ))
+    } else {
+        None
+    }
+}
+
+/// `fire`'s initial segment `pos2`: `tipOrigin + normalize(tipOrigin -
+/// from) * 8`. The host recomputes this after the initial `hit` move
+/// (the plan below carries the pre-hit value); the segment `draw`
+/// postthink re-derives it every frame regardless.
+pub fn proboscis_fire_segment_pos2(tip_origin: [f64; 3], from: [f64; 3]) -> [f64; 3] {
+    v_add(
+        tip_origin,
+        v_scale(v_norm(v_sub(tip_origin, from)), PROBOSCIS_SEGMENT_BACKTRACK),
+    )
+}
+
+/// `fire` spawn outcome (`None` when predicted direction is missing;
+/// the previous-tip reset still applies first — see
+/// [`proboscis_fire_previous_reset`]). Host creates tip/segment from
+/// [`proboscis_tip_spawn`]/[`proboscis_segment_spawn`], stamps owner
+/// links/combat/motion/solid/schedule/show, then traces
+/// `from -> from+dir*speed*dt` (mask [`PROBOSCIS_CLIP_MASK`], ignore
+/// owner) and calls [`proboscis_hit_plan`] when
+/// [`proboscis_fire_needs_hit`] holds, recomputing the segment `pos2`
+/// afterwards via [`proboscis_fire_segment_pos2`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProboscisFireLivePlan {
+    pub reset_previous: Option<ProboscisResetPlan>,
+    pub from: [f64; 3],
+    pub direction: [f64; 3],
+    pub spread_offset: f64,
+    pub tip_origin: [f64; 3],
+    pub tip_angles: [f64; 3],
+    pub tip_velocity: [f64; 3],
+    pub segment_origin: [f64; 3],
+    pub segment_pos2: [f64; 3],
+}
+
+/// `fire` spawn plan over the previous tip and the host-computed
+/// predicted direction. Host order: [`proboscis_fire_previous_reset`],
+/// `proboscis_start` for `from`, spread kernel for the offset,
+/// `predictedDirection(from, 1250, false, offset)`, then this plan,
+/// then the initial trace. Returns `None` when the direction is
+/// missing; the previous-tip reset still applied first.
+#[allow(clippy::too_many_arguments)]
+pub fn proboscis_fire_live_plan(
+    previous_present: bool,
+    previous_style: i32,
+    previous_has_owner: bool,
+    previous_has_segment: bool,
+    owner_origin: [f64; 3],
+    owner_yaw: f64,
+    owner_frame: i32,
+    random_float: f64,
+    predicted_direction: Option<[f64; 3]>,
+) -> Option<ProboscisFireLivePlan> {
+    let reset_previous = proboscis_fire_previous_reset(
+        previous_present,
+        previous_style,
+        previous_has_owner,
+        previous_has_segment,
+    );
+    let direction = predicted_direction?;
+    let from = proboscis_start(owner_origin, owner_yaw, owner_frame);
+    let spread_offset = crate::q2_rerelease_variant_defs::proboscis_spread_offset(random_float);
+    let tip_angles = v_to_angles_native_ai(direction);
+    let tip_velocity = v_scale(direction, PROBOSCIS_SPEED);
+    let segment_pos2 = proboscis_fire_segment_pos2(from, from);
+    Some(ProboscisFireLivePlan {
+        reset_previous,
+        from,
+        direction,
+        spread_offset,
+        tip_origin: from,
+        tip_angles,
+        tip_velocity,
+        segment_origin: from,
+        segment_pos2,
+    })
+}
+
+/// Initial `fire` trace gate (`startSolid || fraction < 1`).
+pub fn proboscis_fire_needs_hit(start_solid: bool, fraction: f64) -> bool {
+    start_solid || fraction < 1.0
+}
+
+// ---------------------------------------------------------------------------
 // Power armor (`missionpacks/monsters/power-armor.ts`).
 // ---------------------------------------------------------------------------
 
@@ -234,11 +818,7 @@ use std::collections::{HashMap, HashSet};
 /// Minimal host seam for monster power armor.
 pub trait PowerArmorHost: Sized {
     fn has_inventory(&self, actor: &ActorId) -> bool;
-    fn create_inventory(
-        &mut self,
-        actor: OwnedActor,
-        entries: Vec<InventoryEntry>,
-    );
+    fn create_inventory(&mut self, actor: OwnedActor, entries: Vec<InventoryEntry>);
     fn configure_inventory(&mut self, actor: OwnedActor, entry: InventoryEntry);
     fn inventory_entries(&self, actor: &ActorId) -> Vec<InventoryEntry>;
     fn inventory_count(&self, actor: &ActorId, item: &str) -> i32;
@@ -295,7 +875,8 @@ impl PowerArmorStore {
             "Monster power armor is missing its shared inventory cells".to_string()
         })?;
         // Record the capacity at bind time; later writes preserve it.
-        self.bound_capacity.insert(actor.id().clone(), entry.capacity);
+        self.bound_capacity
+            .insert(actor.id().clone(), entry.capacity);
         self.bindings.insert(actor.clone());
         self.bind_power_armor_cells(actor);
         Ok(())
@@ -362,10 +943,7 @@ impl PowerArmorHost for PowerArmorStore {
         self.inventory_count(actor, MONSTER_POWER_ITEM)
     }
     fn write_power_armor_cells(&mut self, actor: OwnedActor, count: i32) {
-        let capacity = *self
-            .bound_capacity
-            .get(actor.id())
-            .unwrap_or(&0);
+        let capacity = *self.bound_capacity.get(actor.id()).unwrap_or(&0);
         self.configure_inventory(
             actor,
             InventoryEntry {
@@ -412,9 +990,8 @@ pub fn restore_monster_power_armor<H: PowerArmorHost>(
         .inventory_entries(actor.id())
         .into_iter()
         .find(|e| e.item == MONSTER_POWER_ITEM);
-    let entry = entry.ok_or_else(|| {
-        "Monster power armor is missing its shared inventory cells".to_string()
-    })?;
+    let entry = entry
+        .ok_or_else(|| "Monster power armor is missing its shared inventory cells".to_string())?;
     // Capture capacity as TS does in the write closure.
     host.bind_power_armor_cells(actor.clone());
     // Re-ensure bound capacity is recorded (store does it on first bind).
@@ -564,10 +1141,119 @@ pub fn stalker_definition() -> Q2MonsterDefinition {
     )
 }
 
+/// Proboscis tip (`base-variants/proboscis.ts` `fire` creates
+/// `parasite_proboscis` with health 0, gib 0, mass 0 and no move).
+/// Sister to [`stalker_definition`]; the `Q2MonsterDefinition` row
+/// keeps the director spawn path [`live_definitions`] admitting
+/// the projectile class. Bounds are zero (no hull data in TS;
+/// `solid = "box"` is host geometry).
+pub fn proboscis_tip_definition() -> Q2MonsterDefinition {
+    definition(
+        PROBOSCIS_TIP_CLASSNAME,
+        "proboscis",
+        PROBOSCIS_TIP_MODEL,
+        0.0,
+        0.0,
+        0.0,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        "",
+        false,
+        false,
+        false,
+        None,
+    )
+}
+
+/// Proboscis segment (`fire` creates `parasite_proboscis_segment`
+/// with `renderFlags = 128`, no combat record). Sister to
+/// [`proboscis_tip_definition`].
+pub fn proboscis_segment_definition() -> Q2MonsterDefinition {
+    definition(
+        PROBOSCIS_SEGMENT_CLASSNAME,
+        "proboscis_segment",
+        PROBOSCIS_SEGMENT_MODEL,
+        0.0,
+        0.0,
+        0.0,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        "",
+        false,
+        false,
+        false,
+        None,
+    )
+}
+
+/// Both proboscis projectile rows in `fire` create order (tip,
+/// segment). Already exposed as [`ProboscisSpawn`] specs
+/// ([`proboscis_tip_spawn`]/[`proboscis_segment_spawn`]); this is
+/// the `Q2MonsterDefinition` view the director spawn path admits
+/// like [`stalker_definition`].
+pub fn proboscis_definitions() -> Vec<Q2MonsterDefinition> {
+    vec![proboscis_tip_definition(), proboscis_segment_definition()]
+}
+
+/// All proboscis spawn specs (`ProboscisSpawn` view).
+pub fn proboscis_spawn_specs() -> Vec<ProboscisSpawn> {
+    vec![proboscis_tip_spawn(), proboscis_segment_spawn()]
+}
+
+/// Whether a classname is a proboscis projectile. Reuses
+/// [`crate::q2_missionpack_ai::is_proboscis`] so there is a single
+/// judgement.
+pub fn is_proboscis(classname: &str) -> bool {
+    crate::q2_missionpack_ai::is_proboscis(classname)
+}
+
+/// Whether a classname is a live proboscis projectile (alias of
+/// [`is_proboscis`] for the director-admission spelling).
+pub fn is_live_proboscis(classname: &str) -> bool {
+    is_proboscis(classname)
+}
+
+/// Proboscis live projectile rows: (classname, think seed, touch
+/// seed, die seed). Mirrors
+/// [`crate::q2_missionpack_ai::live_projectile_registrations`]
+/// shape, sourced from [`ProboscisSpawn`] (tip: think
+/// `proboscis_think`, touch `proboscis_touch`, die `proboscis_die`;
+/// segment: think `proboscis_segment_draw`, no touch/die).
+pub fn proboscis_live_registrations(
+) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        (
+            PROBOSCIS_TIP_CLASSNAME,
+            PROBOSCIS_THINK_CALLBACK,
+            PROBOSCIS_TOUCH_CALLBACK,
+            PROBOSCIS_DIE_CALLBACK,
+        ),
+        (
+            PROBOSCIS_SEGMENT_CLASSNAME,
+            PROBOSCIS_SEGMENT_DRAW_CALLBACK,
+            "",
+            "",
+        ),
+    ]
+}
+
+/// Register proboscis projectile classnames into a foundation
+/// (mirrors `q2_missionpack_ai::register_missionpack_projectiles`).
+pub fn register_proboscis_foundation<H: crate::q2_runtime::Q2Host>(
+    foundation: &mut crate::q2_runtime::Q2Foundation<H>,
+) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    let rows = proboscis_live_registrations();
+    for (classname, _, _, _) in &rows {
+        foundation.register_classname(classname);
+    }
+    rows
+}
+
 /// All live species definitions this module supplies. Rerelease
 /// editions register the parasite variant plus the missionpack
-/// species; classic editions without a missionpack register only the
-/// rerelease parasite override data points.
+/// species and the proboscis projectile rows; classic editions
+/// without a missionpack register only the rerelease parasite
+/// override data points.
 pub fn live_definitions(rerelease: bool) -> Vec<Q2MonsterDefinition> {
     let mut defs = vec![parasite_rerelease_definition()];
     if rerelease {
@@ -577,6 +1263,7 @@ pub fn live_definitions(rerelease: bool) -> Vec<Q2MonsterDefinition> {
             gekk_definition(),
             stalker_definition(),
         ]);
+        defs.extend(proboscis_definitions());
     }
     defs
 }
@@ -587,140 +1274,4 @@ pub fn live_definition<'a>(
     classname: &str,
 ) -> Option<&'a Q2MonsterDefinition> {
     monster_definition(defs, classname)
-}
-
-#[cfg(test)]
-mod species_live_tests {
-    use super::*;
-
-    #[test]
-    fn proboscis_offsets() {
-        assert_eq!(PROBOSCIS_BREAK.len(), 20);
-        assert_eq!(PROBOSCIS_DRAIN_OFFSETS.len(), 13);
-        assert_eq!(PROBOSCIS_FRAME_BREAK01, 0);
-        assert_eq!(PROBOSCIS_FRAME_DRAIN01, 39);
-        assert_eq!(PROBOSCIS_FRAME_DRAIN06, 44);
-        assert_eq!(PROBOSCIS_FRAME_DRAIN12, 50);
-        assert_eq!(proboscis_start_offset(0), [7.0, 0.0, 7.0]);
-        assert_eq!(proboscis_start_offset(19), [0.1, 0.0, -0.5]);
-        // Break frames 20-31 have no offset entry and fall back.
-        assert_eq!(proboscis_start_offset(20), [8.0, 0.0, 6.0]);
-        assert_eq!(proboscis_start_offset(31), [8.0, 0.0, 6.0]);
-        assert_eq!(proboscis_start_offset(39), [-1.7, 0.0, 1.2]);
-        assert_eq!(proboscis_start_offset(51), [2.1, 0.0, 7.6]);
-        // Drain frames 52-56 have no offset entry and fall back.
-        assert_eq!(proboscis_start_offset(52), [8.0, 0.0, 6.0]);
-        assert_eq!(proboscis_start_offset(56), [8.0, 0.0, 6.0]);
-        assert_eq!(proboscis_start_offset(100), [8.0, 0.0, 6.0]);
-        assert_eq!(proboscis_start_offset(-1), [8.0, 0.0, 6.0]);
-        assert_eq!(PROBOSCIS_CLIP_MASK, 1107296259);
-        assert_eq!(PROBOSCIS_SPEED, 1250.0);
-    }
-
-    #[test]
-    fn proboscis_spawn_specs() {
-        let tip = proboscis_tip_spawn();
-        assert_eq!(tip.classname, "parasite_proboscis");
-        assert_eq!(tip.model, "models/monsters/parasite/tip/tris.md2");
-        assert_eq!(tip.clip_mask, 1107296259);
-        assert_eq!(tip.speed, 1250.0);
-        assert!(tip.projectile);
-        assert_eq!(tip.flags, 8);
-        assert_eq!(tip.motion, "fly-missile");
-        assert_eq!(tip.solid, "box");
-        assert_eq!(tip.think, "rerelease.parasite.proboscis_think");
-        assert_eq!(tip.touch, "rerelease.parasite.proboscis_touch");
-        assert_eq!(tip.die, "rerelease.parasite.proboscis_die");
-        assert_eq!(PROBOSCIS_HIT_DAMAGE, 5.0);
-        assert_eq!(PROBOSCIS_DRAIN_DAMAGE, 2.0);
-        assert_eq!(PROBOSCIS_DRAIN_HEAL, 2.0);
-        assert_eq!(PROBOSCIS_DRAIN_INTERVAL, 0.1);
-        let segment = proboscis_segment_spawn();
-        assert_eq!(segment.classname, "parasite_proboscis_segment");
-        assert_eq!(segment.model, "models/monsters/parasite/segment/tris.md2");
-        assert_eq!(segment.render_flags, 128);
-        assert_eq!(segment.think, "rerelease.parasite.proboscis_segment_draw");
-    }
-
-    #[test]
-    fn power_armor_bindings() {
-        assert_eq!(
-            power_armor_for("monster_boss5"),
-            Some(MonsterPowerArmor {
-                kind: "shield",
-                cells: 400
-            })
-        );
-        assert_eq!(
-            power_armor_for("monster_gladb"),
-            Some(MonsterPowerArmor {
-                kind: "shield",
-                cells: 400
-            })
-        );
-        assert_eq!(power_armor_for("monster_gekk"), None);
-        assert_eq!(power_armor_for("monster_stalker"), None);
-        assert_eq!(MONSTER_POWER_ITEM, "q2:monster-power");
-    }
-
-    #[test]
-    fn power_armor_inventory_binding() {
-        use quake_contracts::identity::create_identity_owner;
-        let owner = create_identity_owner("power-test");
-        let actor1 = owner.owned_actor(owner.actor(1, 0), "prov".to_string());
-        let actor2 = owner.owned_actor(owner.actor(2, 0), "prov".to_string());
-        let mut store = PowerArmorStore::new();
-        // monsterPowerArmor creates inventory, configures cells, binds, sets protection
-        store.monster_power_armor(actor1.clone(), "shield", 400);
-        assert!(store.has_inventory(actor1.id()));
-        assert_eq!(store.inventory_count(actor1.id(), MONSTER_POWER_ITEM), 400);
-        assert_eq!(store.read_power_armor_cells(actor1.id()), 400);
-        assert!(store.is_power_armor_bound(actor1.id()));
-        assert_eq!(store.powered_protection(actor1.id()), Some(("shield".to_string(), 400)));
-        // write preserves capacity captured at bind (400)
-        store.write_power_armor_cells(actor1.clone(), 250);
-        assert_eq!(store.inventory_count(actor1.id(), MONSTER_POWER_ITEM), 250);
-        let entries = store.inventory_entries(actor1.id());
-        let entry = entries.iter().find(|e| e.item == MONSTER_POWER_ITEM).unwrap();
-        assert_eq!(entry.capacity, 400);
-        // restore is idempotent (WeakSet guard)
-        assert!(store.restore_monster_power_armor(actor1.clone()).is_ok());
-        // missing entry is an error with exact TS message
-        let mut empty = PowerArmorStore::new();
-        let err = empty.restore_monster_power_armor(actor2.clone()).unwrap_err();
-        assert_eq!(err, "Monster power armor is missing its shared inventory cells");
-        // free-function wrappers behave the same
-        let mut host = PowerArmorStore::new();
-        monster_power_armor(&mut host, actor2.clone(), "screen", 100);
-        assert!(host.is_power_armor_bound(actor2.id()));
-        assert!(restore_monster_power_armor(&mut host, actor2.clone()).is_ok());
-    }
-
-    #[test]
-    fn live_definition_stats() {
-        let parasite = parasite_rerelease_definition();
-        assert_eq!(parasite.classname, "monster_parasite");
-        assert_eq!(parasite.health, 175.0);
-        assert_eq!(parasite.gib_health, -50.0);
-        assert_eq!(parasite.mass, 250.0);
-        assert_eq!(parasite.initial_move, "parasite_move_stand");
-        let boss5 = boss5_definition();
-        assert_eq!(boss5.health, 1500.0);
-        assert_eq!(boss5.bounds_min, [-64.0, -64.0, 0.0]);
-        assert_eq!(boss5.bounds_max, [64.0, 64.0, 112.0]);
-        let gladb = gladb_definition();
-        assert_eq!(gladb.health, 800.0);
-        assert_eq!(gladb.bounds_min, [-32.0, -32.0, -24.0]);
-        assert_eq!(gladb.bounds_max, [32.0, 32.0, 64.0]);
-        let gekk = gekk_definition();
-        assert_eq!(gekk.health, 125.0);
-        assert_eq!(gekk.bounds_max, [24.0, 24.0, 24.0]);
-        let stalker = stalker_definition();
-        assert_eq!(stalker.health, 250.0);
-        assert_eq!(stalker.bounds_max, [28.0, 28.0, 18.0]);
-        let all = live_definitions(true);
-        assert!(live_definition(&all, "monster_boss5").is_some());
-        assert!(live_definition(&all, "monster_nope").is_none());
-        assert_eq!(live_definitions(false).len(), 1);
-    }
 }

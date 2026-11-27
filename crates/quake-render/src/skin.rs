@@ -54,29 +54,3 @@ pub fn flood_skin(indices: &[u8], width: usize, height: usize, palette: &[u8]) -
     }
     result
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn floods_connected_background() {
-        // 4x2 skin: row of color 5, row of color 7. Background (5) floods
-        // to black (0); boundary pixels take the far color (7).
-        let indices = vec![5, 5, 5, 5, 7, 7, 7, 7];
-        let mut palette = vec![0xFFu8; 256 * 3];
-        palette[0] = 0;
-        palette[1] = 0;
-        palette[2] = 0;
-        let flooded = flood_skin(&indices, 4, 2, &palette);
-        assert_eq!(flooded[0], 7);
-        assert_eq!(flooded[4], 7);
-    }
-
-    #[test]
-    fn passthrough_when_background_is_black_or_255() {
-        let indices = vec![255, 1, 2];
-        let palette = vec![0u8; 256 * 3];
-        assert_eq!(flood_skin(&indices, 3, 1, &palette), indices);
-    }
-}

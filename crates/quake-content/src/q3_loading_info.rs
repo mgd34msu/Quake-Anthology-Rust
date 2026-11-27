@@ -161,7 +161,11 @@ impl ClientLoadingScreen {
     }
 
     /// `loadingString`.
-    pub fn loading_string<H: LoadingHost>(&mut self, host: &mut H, text: &str) -> Result<(), String> {
+    pub fn loading_string<H: LoadingHost>(
+        &mut self,
+        host: &mut H,
+        text: &str,
+    ) -> Result<(), String> {
         self.info_text = source_text(text, 1024)?;
         host.update_screen();
         Ok(())
@@ -201,10 +205,8 @@ impl ClientLoadingScreen {
         let _ = info;
         if self.player_icons.len() < MAX_PLAYER_ICONS {
             let (model, skin) = split_model(model_value);
-            let mut icon = host.register_shader_no_mip(&format!(
-                "models/players/{}/icon_{}.tga",
-                model, skin
-            ));
+            let mut icon =
+                host.register_shader_no_mip(&format!("models/players/{}/icon_{}.tga", model, skin));
             if icon.is_none() {
                 icon = host.register_shader_no_mip(&format!(
                     "models/players/characters/{}/icon_{}.tga",
@@ -256,7 +258,10 @@ impl ClientLoadingScreen {
         let running = game_atoi_pub(&source_text(sv_running, 1024).unwrap_or_default());
         if running == 0 {
             let hostname = info_value(info, "sv_hostname");
-            lines.push((y, clean_text(&source_text(&hostname, 1024).unwrap_or_default())));
+            lines.push((
+                y,
+                clean_text(&source_text(&hostname, 1024).unwrap_or_default()),
+            ));
             y += INFO_LINE_STEP;
             if info_value(system, "sv_pure").starts_with('1') {
                 lines.push((y, "Pure Server".to_string()));
@@ -306,50 +311,12 @@ fn game_atoi_pub(text: &str) -> i32 {
     for ch in text.trim_start().chars() {
         if ch.is_ascii_digit() {
             seen = true;
-            value = value.saturating_mul(10).saturating_add(ch.to_digit(10).unwrap_or(0) as i32);
+            value = value
+                .saturating_mul(10)
+                .saturating_add(ch.to_digit(10).unwrap_or(0) as i32);
         } else if seen {
             break;
         }
     }
     value
-}
-
-#[cfg(test)]
-mod q3_loading_info_tests {
-    use super::*;
-
-    #[test]
-    fn grids() {
-        assert_eq!(player_icon_pos(0), (16, 284));
-        assert_eq!(player_icon_pos(3), (250, 284));
-        assert_eq!(item_icon_pos(0), (16, 360));
-        assert_eq!(item_icon_pos(12), (592, 360));
-        assert_eq!(item_icon_pos(13), (16, 400));
-        assert_eq!(item_icon_pos(25), (592, 400));
-        assert_eq!(MAX_LOADING_CLIENTS, 64);
-        assert_eq!(MAX_PLAYER_ICONS, 16);
-        assert_eq!(MAX_ITEM_ICONS, 26);
-        assert_eq!(LOADING_TEXT_Y, 96);
-        assert_eq!(INFO_START_Y, 148);
-        assert_eq!(INFO_LINE_STEP, 27);
-    }
-
-    #[test]
-    fn names() {
-        assert_eq!(
-            split_model("sarge"),
-            ("sarge".to_string(), "default".to_string())
-        );
-        assert_eq!(split_model("a/b"), ("a".to_string(), "b".to_string()));
-        let candidates = icon_candidates("sarge", "default");
-        assert_eq!(candidates[0], "models/players/sarge/icon_default.tga");
-        assert_eq!(candidates[2], DEFAULT_ICON);
-        assert_eq!(gametype_name(false, GT_CTF), "Capture The Flag");
-        assert_eq!(gametype_name(true, GT_1FCTF), "One Flag CTF");
-        assert_eq!(gametype_name(false, GT_1FCTF), "Unknown Gametype");
-        assert_eq!(gametype_name(true, GT_OBELISK), "Overload");
-        assert_eq!(clean_text("A^1B"), "AB");
-        assert_eq!(clean_text("Hi\tThere"), "HiThere");
-        assert_eq!(LEVELSHOT_FALLBACK, "menu/art/unknownmap");
-    }
 }

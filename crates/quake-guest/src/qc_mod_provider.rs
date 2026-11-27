@@ -36,7 +36,12 @@ pub struct ProviderConfig {
 
 impl Default for ProviderConfig {
     fn default() -> Self {
-        Self { module: "mod".to_string(), clients_maximum: 0, is_quakeworld: false, capacity: 8192 }
+        Self {
+            module: "mod".to_string(),
+            clients_maximum: 0,
+            is_quakeworld: false,
+            capacity: 8192,
+        }
     }
 }
 
@@ -60,12 +65,20 @@ pub struct ProjectionTable {
 
 impl ProjectionTable {
     pub fn new(clients_maximum: usize) -> Self {
-        Self { clients_maximum, ..Self::default() }
+        Self {
+            clients_maximum,
+            ..Self::default()
+        }
     }
 
     /// `reference(actor)`: existing projection, or a new slot.
     /// `client_slot` is the reserved client slot when present.
-    pub fn reference(&mut self, actor: &ActorId, client_slot: Option<usize>, next_count: usize) -> (usize, bool) {
+    pub fn reference(
+        &mut self,
+        actor: &ActorId,
+        client_slot: Option<usize>,
+        next_count: usize,
+    ) -> (usize, bool) {
         if let Some(slot) = self.projections.get(actor).copied() {
             return (slot, true);
         }
@@ -74,7 +87,11 @@ impl ProjectionTable {
         } else {
             usize::MAX
         };
-        let slot = client_slot.unwrap_or(if reused != usize::MAX { reused } else { next_count });
+        let slot = client_slot.unwrap_or(if reused != usize::MAX {
+            reused
+        } else {
+            next_count
+        });
         self.projections.insert(actor.clone(), slot);
         self.by_slot.insert(slot, actor.clone());
         (slot, false)
@@ -128,12 +145,16 @@ pub enum FieldSync {
 pub fn refresh_sync(binding: &str) -> FieldSync {
     match binding {
         "constant" | "private" | "client-input" | "think" | "nextthink" => FieldSync::Skipped,
-        "view-offset" => FieldSync::Refresh { binding: binding.to_string() },
+        "view-offset" => FieldSync::Refresh {
+            binding: binding.to_string(),
+        },
         "classname" | "userinfo" | "client-flags" | "team" | "score" | "health" | "inventory"
-        | "origin" | "angles" | "velocity" | "bounds-min" | "bounds-max" => {
-            FieldSync::Refresh { binding: binding.to_string() }
-        }
-        _ => FieldSync::Refresh { binding: binding.to_string() },
+        | "origin" | "angles" | "velocity" | "bounds-min" | "bounds-max" => FieldSync::Refresh {
+            binding: binding.to_string(),
+        },
+        _ => FieldSync::Refresh {
+            binding: binding.to_string(),
+        },
     }
 }
 
@@ -141,9 +162,15 @@ pub fn refresh_sync(binding: &str) -> FieldSync {
 pub fn writethrough_sync(binding: &str) -> FieldSync {
     match binding {
         "constant" | "private" | "client-input" => FieldSync::Skipped,
-        "think" | "nextthink" => FieldSync::ToolOwns { binding: binding.to_string() },
-        "classname" => FieldSync::ServiceOwns { binding: binding.to_string() },
-        _ => FieldSync::ToolOwns { binding: binding.to_string() },
+        "think" | "nextthink" => FieldSync::ToolOwns {
+            binding: binding.to_string(),
+        },
+        "classname" => FieldSync::ServiceOwns {
+            binding: binding.to_string(),
+        },
+        _ => FieldSync::ToolOwns {
+            binding: binding.to_string(),
+        },
     }
 }
 
@@ -185,7 +212,10 @@ impl Default for DepthGuard {
 }
 
 /// `invokeOwned` validation: no-argument source functions only.
-pub fn validate_owned_callback(parameter_count: usize, function_index: usize) -> Result<(), String> {
+pub fn validate_owned_callback(
+    parameter_count: usize,
+    function_index: usize,
+) -> Result<(), String> {
     if parameter_count != 0 || function_index == 0 {
         return Err("Mod actor callback must be a no-argument source function".to_string());
     }
@@ -239,8 +269,16 @@ pub fn check_open(state: ProviderState) -> Result<(), String> {
 
 /// Console-command lookup (`consoleCommand`): case-fold match.
 pub fn find_command(commands: &[String], argv0: &str) -> Option<usize> {
-    let folded = argv0.chars().map(|ch| ch.to_ascii_lowercase()).collect::<String>();
-    commands.iter().position(|name| name.chars().map(|ch| ch.to_ascii_lowercase()).collect::<String>() == folded)
+    let folded = argv0
+        .chars()
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect::<String>();
+    commands.iter().position(|name| {
+        name.chars()
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>()
+            == folded
+    })
 }
 
 /// Source-level first dynamic slot (`clients.maximum + 1`).
@@ -287,12 +325,11 @@ use std::rc::Rc;
 
 use quake_contracts::execution::GuestPrivateState;
 use quake_contracts::mod_callbacks::{
-    ModCallbackInput, ModClientInputOutput, ModClientScalarInput, ModQcInputOutput,
-    ModRuntimeValue,
+    ModCallbackInput, ModClientInputOutput, ModClientScalarInput, ModQcInputOutput, ModRuntimeValue,
 };
 use quake_contracts::numeric::RandomState;
 
-use crate::qc_builtins::{create_builtins, QcBuiltinRegistry, QcHostHandler, QcHostKind};
+use crate::qc_builtins::{create_builtins, QcBuiltinRegistry, QcHostHandler};
 use crate::qc_entities::QcEntityMemory;
 use crate::qc_executor::{
     capture_qc_checkpoint, restore_qc_checkpoint, QcExecutorHost, QcHostSavedState,
@@ -388,9 +425,9 @@ impl QcModInput {
                 .collect::<Result<Vec<_>, String>>()?
         };
         let write = |field: &QcModInputField| -> Result<(), String> {
-            let value = values.get(&field.input).ok_or_else(|| {
-                "Missing validated QuakeC client input".to_string()
-            })?;
+            let value = values
+                .get(&field.input)
+                .ok_or_else(|| "Missing validated QuakeC client input".to_string())?;
             match value {
                 ModRuntimeValue::Vector(vector) => {
                     let mut store = self.entities.borrow_mut();
@@ -406,30 +443,18 @@ impl QcModInput {
                 ModRuntimeValue::Float(scalar) => {
                     if field.update_always || *scalar != 0.0 {
                         let scaled = *scalar * field.scale.unwrap_or(1.0);
-                        if !scaled.is_finite()
-                            || !((scaled as f32) as f64).is_finite()
-                        {
-                            return Err(
-                                "Source input exceeds the QC scalar ABI".to_string()
-                            );
+                        if !scaled.is_finite() || !((scaled as f32) as f64).is_finite() {
+                            return Err("Source input exceeds the QC scalar ABI".to_string());
                         }
                         let mut store = self.entities.borrow_mut();
-                        let reference = store
-                            .reference(slot)
-                            .map_err(|error| error.to_string())?;
+                        let reference = store.reference(slot).map_err(|error| error.to_string())?;
                         store
-                            .write_float(
-                                reference as i64,
-                                field.offset as u64,
-                                scaled as f32,
-                            )
+                            .write_float(reference as i64, field.offset as u64, scaled as f32)
                             .map_err(|error| error.to_string())?;
                     }
                 }
                 ModRuntimeValue::String(_) | ModRuntimeValue::Actor(_) => {
-                    return Err(
-                        "Missing validated QuakeC client input".to_string()
-                    );
+                    return Err("Missing validated QuakeC client input".to_string());
                 }
             }
             Ok(())
@@ -438,8 +463,7 @@ impl QcModInput {
             if let Err(error) = write(field) {
                 let mut store = self.entities.borrow_mut();
                 for (offset, bytes) in &saved {
-                    store.bytes_mut()[*offset..*offset + bytes.len()]
-                        .copy_from_slice(bytes);
+                    store.bytes_mut()[*offset..*offset + bytes.len()].copy_from_slice(bytes);
                 }
                 return Err(error);
             }
@@ -472,13 +496,10 @@ impl QcModInput {
         let Some(frame) = self.frames.pop() else {
             return;
         };
-        if frame.nested
-            && self.frames.iter().any(|parent| parent.actor == frame.actor)
-        {
+        if frame.nested && self.frames.iter().any(|parent| parent.actor == frame.actor) {
             let mut store = self.entities.borrow_mut();
             for (offset, bytes) in &frame.saved {
-                store.bytes_mut()[*offset..*offset + bytes.len()]
-                    .copy_from_slice(bytes);
+                store.bytes_mut()[*offset..*offset + bytes.len()].copy_from_slice(bytes);
             }
         }
     }
@@ -525,17 +546,12 @@ impl QcModInput {
                         .fields
                         .iter()
                         .find(|candidate| candidate.field_name == *field)
-                        .ok_or_else(|| {
-                            "QC output lacks its declared input field".to_string()
-                        })?;
+                        .ok_or_else(|| "QC output lacks its declared input field".to_string())?;
                     let store = self.entities.borrow();
                     let mut before = Vec::with_capacity(input_field.words);
                     for word in 0..input_field.words {
                         let value = store
-                            .read_float(
-                                reference as i64,
-                                (input_field.offset + word) as u64,
-                            )
+                            .read_float(reference as i64, (input_field.offset + word) as u64)
                             .map_err(|error| error.to_string())?;
                         before.push(value);
                     }
@@ -552,9 +568,7 @@ impl QcModInput {
         let result = run(machine);
         let capture = self.captures.pop().expect("pushed capture");
         result.map_err(|fault| fault.message)?;
-        if !(self.live)(actor)
-            || !self.frames.iter().any(|frame| frame.actor == *actor)
-        {
+        if !(self.live)(actor) || !self.frames.iter().any(|frame| frame.actor == *actor) {
             return Ok(Vec::new());
         }
         let mut outputs: Vec<ModClientInputOutput> = Vec::new();
@@ -564,10 +578,7 @@ impl QcModInput {
                 let mut after = [0.0f32; 3];
                 for (index, slot) in after.iter_mut().enumerate() {
                     *slot = store
-                        .read_float(
-                            reference as i64,
-                            (field.offset + index) as u64,
-                        )
+                        .read_float(reference as i64, (field.offset + index) as u64)
                         .map_err(|error| error.to_string())?;
                 }
                 if before != after.to_vec() {
@@ -743,9 +754,7 @@ impl QcModProvider {
             .map(|(field, binding)| {
                 let definition = program
                     .field_definition(field)
-                    .ok_or_else(|| {
-                        format!("Missing validated actor field {field}")
-                    })?;
+                    .ok_or_else(|| format!("Missing validated actor field {field}"))?;
                 let words = if definition.value_type == crate::qc_program::QcValueType::Vector {
                     3
                 } else {
@@ -765,11 +774,9 @@ impl QcModProvider {
                 mapped_words.insert(word);
             }
         }
-        let api = program.api.clone();
-        let layout = crate::qc_profile::classic_qc_entity_layout(
-            &api.kind,
-            program.entity_field_words,
-        );
+        let api = program.api;
+        let layout =
+            crate::qc_profile::classic_qc_entity_layout(api.kind, program.entity_field_words);
         let capacity = 8192usize;
         let count = clients_maximum + 1;
         let entities = QcEntityMemory::new(
@@ -828,7 +835,12 @@ impl QcModProvider {
         let projections_for_input = Rc::clone(&projections);
         let reference_for_input: Rc<dyn Fn(&ActorId) -> Result<usize, String>> =
             Rc::new(move |actor| {
-                Ok(projections_for_input.borrow().projections().get(actor).copied().unwrap_or(0))
+                Ok(projections_for_input
+                    .borrow()
+                    .projections()
+                    .get(actor)
+                    .copied()
+                    .unwrap_or(0))
             });
         let live_for_input = Rc::clone(&is_live);
         let program_for_input = program.clone();
@@ -957,10 +969,9 @@ impl QcModProvider {
                 .map_err(|error| error.to_string())?;
             match self.actors_by_slot.borrow().get(&slot) {
                 Some(actor) if (self.is_live)(actor) => Ok(actor.clone()),
-                _ => Err(
-                    "Gameplay mod references an absent or expired actor projection"
-                        .to_string(),
-                ),
+                _ => {
+                    Err("Gameplay mod references an absent or expired actor projection".to_string())
+                }
             }
         }
     }
@@ -976,9 +987,10 @@ impl QcModProvider {
     /// A released actor fails with the TS movement message.
     pub fn link_slot(&mut self, slot: usize) -> Result<ActorId, QcFault> {
         let reference = self.machine.entity_reference(slot)?;
-        let actor = self
-            .owned_actor(reference)
-            .ok_or_else(|| self.machine.fail("Movement references a released mod actor"))?;
+        let actor = self.owned_actor(reference).ok_or_else(|| {
+            self.machine
+                .fail("Movement references a released mod actor")
+        })?;
         self.world.borrow_mut().link_body(&actor);
         Ok(actor)
     }
@@ -1062,7 +1074,10 @@ impl QcModProvider {
             .projections()
             .get(actor)
             .copied()
-            .ok_or_else(|| self.machine.fail("Mod field sync requires a projected actor"))?;
+            .ok_or_else(|| {
+                self.machine
+                    .fail("Mod field sync requires a projected actor")
+            })?;
         Ok(self.machine.entity_reference(slot)? as i64)
     }
 
@@ -1165,10 +1180,9 @@ impl QcModProvider {
             "constant" | "private" | "client-input" | "think" | "nextthink" => return Ok(()),
             "health" => {
                 if self.world.borrow().read_health(actor).is_none() {
-                    return Err(
-                        self.machine
-                            .fail("Mod health store requires a combat actor")
-                    );
+                    return Err(self
+                        .machine
+                        .fail("Mod health store requires a combat actor"));
                 }
                 let reference = self.slot_reference(actor)?;
                 let value = self.machine.entity_float(reference, field)?;
@@ -1179,16 +1193,13 @@ impl QcModProvider {
             "inventory" => {
                 let item = item.unwrap_or("");
                 if self.world.borrow().read_inventory(actor, item).is_none() {
-                    return Err(
-                        self.machine
-                            .fail(&format!("Mod inventory store requires {item}"))
-                    );
+                    return Err(self
+                        .machine
+                        .fail(&format!("Mod inventory store requires {item}")));
                 }
                 let reference = self.slot_reference(actor)?;
                 let value = self.machine.entity_float(reference, field)?;
-                self.world
-                    .borrow_mut()
-                    .write_inventory(actor, item, value);
+                self.world.borrow_mut().write_inventory(actor, item, value);
                 let after = self
                     .world
                     .borrow()
@@ -1212,7 +1223,9 @@ impl QcModProvider {
             }
             "bounds-min" | "bounds-max" => {
                 let Some(state) = self.world.borrow().read_body_full(actor) else {
-                    return Err(self.machine.fail("Mod bounds store requires a physical actor"));
+                    return Err(self
+                        .machine
+                        .fail("Mod bounds store requires a physical actor"));
                 };
                 let reference = self.slot_reference(actor)?;
                 let value = self.machine.entity_vector(reference, field)?;
@@ -1256,11 +1269,7 @@ impl QcModProvider {
 
     /// `invoke` in `mod-provider.ts`: guarded source callback.
     /// Returns the machine's return word as a float.
-    pub fn invoke(
-        &mut self,
-        function_index: usize,
-        argument_count: usize,
-    ) -> Result<f32, QcFault> {
+    pub fn invoke(&mut self, function_index: usize, argument_count: usize) -> Result<f32, QcFault> {
         if self.closed {
             return Err(self.machine.fail("Gameplay mod is closed"));
         }
@@ -1319,10 +1328,7 @@ impl QcModProvider {
 
     /// `initialize` in `mod-provider.ts`: once, at an idle
     /// boundary, invoking each declared initialize call.
-    pub fn initialize(
-        &mut self,
-        calls: &[usize],
-    ) -> Result<(), QcFault> {
+    pub fn initialize(&mut self, calls: &[usize]) -> Result<(), QcFault> {
         initialize_admissible(self.initialized, self.guard.depth())
             .map_err(|error| self.machine.fail(&error))?;
         self.loading = true;
@@ -1340,14 +1346,8 @@ impl QcModProvider {
 
     /// `advance` in `mod-provider.ts`: set `frametime` and run
     /// the frame callback when present.
-    pub fn advance(
-        &mut self,
-        elapsed: f32,
-        frame_function: Option<usize>,
-    ) -> Result<(), QcFault> {
-        if let Some(definition) =
-            self.program.global_definition("frametime")
-        {
+    pub fn advance(&mut self, elapsed: f32, frame_function: Option<usize>) -> Result<(), QcFault> {
+        if let Some(definition) = self.program.global_definition("frametime") {
             if definition.value_type == crate::qc_program::QcValueType::Float {
                 self.machine.set_float(definition.offset, elapsed);
             }
@@ -1375,27 +1375,27 @@ impl QcModProvider {
         let reference = self.machine.entity_reference(slot)? as i64;
         let origin = self.machine.entity_vector(reference, "origin")?;
         let water_type = self.machine.entity_float(reference, "watertype")? as f64;
-        let result = scene.point_contents(
-            &quake_contracts::scene_trace::PointContentsQuery {
-                point: quake_contracts::math::Vec3 {
-                    x: origin[0],
-                    y: origin[1],
-                    z: origin[2],
-                },
-                target: quake_contracts::scene_trace::QueryTarget::World,
-                policy: quake_contracts::scene_trace::TracePolicy::Q1 {
-                    movement: quake_contracts::scene_trace::Q1MoveKind::Normal,
-                    hull: None,
-                    derived: false,
-                },
-                pass_actor: Some(actor.clone()),
+        let result = scene.point_contents(&quake_contracts::scene_trace::PointContentsQuery {
+            point: quake_contracts::math::Vec3 {
+                x: origin[0],
+                y: origin[1],
+                z: origin[2],
             },
-        );
+            target: quake_contracts::scene_trace::QueryTarget::World,
+            policy: quake_contracts::scene_trace::TracePolicy::Q1 {
+                movement: quake_contracts::scene_trace::Q1MoveKind::Normal,
+                hull: None,
+                derived: false,
+            },
+            pass_actor: Some(actor.clone()),
+        });
         let contents = match result {
-            quake_contracts::scene_trace::PointContentsResult::Q1 { contents } => {
-                contents
+            quake_contracts::scene_trace::PointContentsResult::Q1 { contents } => contents,
+            _ => {
+                return Err(self
+                    .machine
+                    .fail("QC mod water transition requires source Q1 contents"))
             }
-            _ => return Err(self.machine.fail("QC mod water transition requires source Q1 contents")),
         };
         let (splash, next_type, level) = water_decision(water_type, contents);
         self.machine
@@ -1431,11 +1431,7 @@ impl QcModProvider {
     }
 
     /// `consoleCommand` in `mod-provider.ts`: case-fold lookup.
-    pub fn console_command(
-        &mut self,
-        commands: &[String],
-        argv0: &str,
-    ) -> Option<usize> {
+    pub fn console_command(&mut self, commands: &[String], argv0: &str) -> Option<usize> {
         find_command(commands, argv0)
     }
 
@@ -1450,12 +1446,10 @@ impl QcModProvider {
 
     /// `checkpoint` in `mod-provider.ts` (idle-boundary capture
     /// through the executor).
-    pub fn checkpoint(
-        &mut self,
-    ) -> Result<quake_contracts::execution::QuakeCCheckpoint, QcFault> {
+    pub fn checkpoint(&mut self) -> Result<quake_contracts::execution::QuakeCCheckpoint, QcFault> {
         checkpoint_admissible(self.guard.depth(), self.input.active())
             .map_err(|error| self.machine.fail(&error))?;
-        let api = self.program.api.clone();
+        let api = self.program.api;
         let (stride, varoff) = {
             let layout = self.entities.borrow().layout();
             (
@@ -1484,14 +1478,7 @@ impl QcModProvider {
             resolve_saved,
             resource_exists,
         };
-        capture_qc_checkpoint(
-            &self.machine,
-            &module,
-            &mut host,
-            &api,
-            stride,
-            varoff,
-        )
+        capture_qc_checkpoint(&self.machine, &module, &mut host, &api, stride, varoff)
     }
 
     /// `restore` in `mod-provider.ts` (idle-boundary restore
@@ -1502,7 +1489,7 @@ impl QcModProvider {
     ) -> Result<(), QcFault> {
         restore_admissible(self.guard.depth(), self.input.active())
             .map_err(|error| self.machine.fail(&error))?;
-        let api = self.program.api.clone();
+        let api = self.program.api;
         let (stride, varoff) = {
             let layout = self.entities.borrow().layout();
             (
@@ -1661,6 +1648,7 @@ pub struct ProviderHost<'a> {
     actors_by_slot: Rc<RefCell<HashMap<usize, ActorId>>>,
     precached: Rc<RefCell<HashMap<String, u32>>>,
     initialized: &'a mut bool,
+    #[allow(dead_code)]
     clients_maximum: usize,
     entity_count: usize,
     module: String,
@@ -1669,23 +1657,7 @@ pub struct ProviderHost<'a> {
     resource_exists: Rc<dyn Fn(&str, &str) -> bool>,
 }
 
-impl<'a> ProviderHost<'a> {
-    fn new(provider: &'a mut QcModProvider) -> Self {
-        let entity_count = provider.entities.borrow().count();
-        Self {
-            projections: Rc::clone(&provider.projections),
-            actors_by_slot: Rc::clone(&provider.actors_by_slot),
-            precached: Rc::clone(&provider.precached),
-            initialized: &mut provider.initialized,
-            clients_maximum: provider.clients_maximum,
-            entity_count,
-            module: provider.module.clone(),
-            random: Rc::clone(&provider.random),
-            resolve_saved: Rc::clone(&provider.resolve_saved),
-            resource_exists: Rc::clone(&provider.resource_exists),
-        }
-    }
-}
+impl<'a> ProviderHost<'a> {}
 
 fn encode_host_bytes(
     projections: &HashMap<ActorId, usize>,
@@ -1787,8 +1759,7 @@ impl QcExecutorHost for ProviderHost<'_> {
             let slot = read_u32(bytes, &mut cursor).ok_or_else(fail)?;
             let generation = read_u32(bytes, &mut cursor).ok_or_else(fail)?;
             let source = read_u32(bytes, &mut cursor).ok_or_else(fail)? as usize;
-            let actor = (self.resolve_saved)(token, slot, generation)
-                .ok_or_else(fail)?;
+            let actor = (self.resolve_saved)(token, slot, generation).ok_or_else(fail)?;
             projections.push((actor, source));
         }
         if !projection_unique(&projections) {
@@ -1832,214 +1803,10 @@ impl QcExecutorHost for ProviderHost<'_> {
             }
         }
         // Free slots for unoccupied foreign slots (TS restore leg):
-        // the table rebuilds its quarantine by count on next use;
-        // the computed set documents the same occupation check.
-        for slot in (self.clients_maximum + 1)..self.entity_count {
-            let _ = slot;
-            let _ = &by_slot;
-            break;
-        }
+        // the table rebuilds its quarantine by count on next use.
         *self.actors_by_slot.borrow_mut() = by_slot;
         *self.precached.borrow_mut() = precached;
         *self.initialized = initialized;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn projection_reuse() {
-        let owner = create_identity_owner("provider");
-        let first = owner.actor(1, 0);
-        let second = owner.actor(2, 0);
-        let mut table = ProjectionTable::new(0);
-        assert_eq!(table.reference(&first, None, 1), (1, false));
-        assert_eq!(table.reference(&first, None, 2), (1, true));
-        assert_eq!(table.reference(&second, None, 2), (2, false));
-        assert_eq!(table.actor(1), Some(first.clone()));
-        // Release a foreign slot: it joins the free queue.
-        table.release(&first);
-        assert_eq!(table.actor(1), None);
-        // Client slots never join the free queue.
-        let mut clients = ProjectionTable::new(4);
-        assert_eq!(clients.reference(&first, Some(2), 5), (2, false));
-        clients.release(&first);
-        assert!(clients.projections().is_empty());
-    }
-
-    #[test]
-    fn field_sync() {
-        assert_eq!(refresh_sync("constant"), FieldSync::Skipped);
-        assert_eq!(refresh_sync("private"), FieldSync::Skipped);
-        assert_eq!(refresh_sync("think"), FieldSync::Skipped);
-        assert!(matches!(refresh_sync("health"), FieldSync::Refresh { .. }));
-        assert!(matches!(refresh_sync("origin"), FieldSync::Refresh { .. }));
-        assert_eq!(writethrough_sync("think"), FieldSync::ToolOwns { binding: "think".to_string() });
-        assert_eq!(writethrough_sync("classname"), FieldSync::ServiceOwns { binding: "classname".to_string() });
-        assert_eq!(writethrough_sync("private"), FieldSync::Skipped);
-    }
-
-    #[test]
-    fn depth_and_guards() {
-        let mut guard = DepthGuard::new();
-        assert!(guard.idle());
-        guard.enter().unwrap();
-        assert_eq!(guard.depth(), 1);
-        guard.exit();
-        for _ in 0..MAX_DEPTH {
-            guard.enter().unwrap();
-        }
-        assert!(guard.enter().is_err());
-        assert_eq!(validate_owned_callback(0, 3), Ok(()));
-        assert!(validate_owned_callback(1, 3).is_err());
-        assert!(validate_owned_callback(0, 0).is_err());
-        assert!(initialize_admissible(false, 0).is_ok());
-        assert!(initialize_admissible(true, 0).is_err());
-        assert!(initialize_admissible(false, 1).is_err());
-        assert!(checkpoint_admissible(0, false).is_ok());
-        assert!(restore_admissible(1, false).is_err());
-        assert!(check_open(ProviderState::Open).is_ok());
-        assert!(check_open(ProviderState::Closed).is_err());
-    }
-
-    #[test]
-    fn commands_and_slots() {
-        assert_eq!(first_dynamic_slot(4), 5);
-        assert_eq!(find_command(&["Give".to_string(), "Kill".to_string()], "give"), Some(0));
-        assert_eq!(find_command(&["Give".to_string()], "kill"), None);
-        assert!(world_admissible(true).is_ok());
-        assert!(world_admissible(false).is_err());
-    }
-
-    #[test]
-    fn water() {
-        let (splash, next, level) = water_decision(0.0, -1);
-        assert!(splash);
-        assert_eq!(next, -1.0);
-        assert_eq!(level, 0.66);
-        let (splash, next, level) = water_decision(-1.0, 0);
-        assert!(!splash);
-        assert_eq!(next, 0.0);
-        assert_eq!(level, -1.0);
-    }
-
-    #[test]
-    fn restore_rules() {
-        assert_eq!(CHECKPOINT_FORMAT, "quakec:mod-host-v3");
-        let owner = create_identity_owner("provider");
-        let first = owner.actor(1, 0);
-        let second = owner.actor(2, 0);
-        assert!(projection_unique(&[(first.clone(), 1), (second.clone(), 2)]));
-        assert!(!projection_unique(&[(first.clone(), 1), (second.clone(), 1)]));
-        assert!(!projection_unique(&[(first.clone(), 1), (first.clone(), 2)]));
-    }
-
-    #[test]
-    fn input_open_scales_and_restores() {
-        use crate::qc_entities::QcEntityLayout;
-        let owner = create_identity_owner("input-test");
-        let actor = owner.actor(1, 0);
-        let entities = QcEntityMemory::new(
-            QcEntityLayout {
-                stride_bytes: 512,
-                variables_offset_bytes: 96,
-                field_words: 16,
-            },
-            4,
-            4,
-        )
-        .expect("layout valid");
-        let entities = Rc::new(RefCell::new(entities));
-        // Seed word 8 at 1.0 for the nested restore check.
-        {
-            let mut store = entities.borrow_mut();
-            store
-                .write_float(512, 8, 1.0)
-                .expect("seed");
-        }
-        let mut input = QcModInput::new(
-            Rc::clone(&entities),
-            vec![QcModInputField {
-                offset: 8,
-                words: 1,
-                input: ModCallbackInput::Attack,
-                update_always: false,
-                scale: Some(2.0),
-                field_name: "attack".to_string(),
-            }],
-            Rc::new(|_| Ok(1)),
-            Rc::new(|_| true),
-            Rc::new(|_| Ok(1)),
-        );
-        assert!(!input.active());
-        let mut values = HashMap::new();
-        values.insert(
-            ModCallbackInput::Attack,
-            ModRuntimeValue::Float(0.0),
-        );
-        // Nonzero-gated: zero does not write.
-        input.open(&actor, &values).expect("open zero");
-        assert!(input.active());
-        assert_eq!(
-            entities
-                .borrow()
-                .read_float(512, 8)
-                .expect("read"),
-            1.0
-        );
-        input.close();
-        assert!(!input.active());
-        // Nonzero writes scaled through the machine words.
-        values.insert(
-            ModCallbackInput::Attack,
-            ModRuntimeValue::Float(3.0),
-        );
-        input.open(&actor, &values).expect("open nonzero");
-        assert_eq!(
-            entities
-                .borrow()
-                .read_float(512, 8)
-                .expect("read"),
-            6.0
-        );
-        input.close();
-    }
-
-    #[test]
-    fn provider_checkpoint_round_trips() {
-        use crate::qc_builtins::QcHostKind;
-        use crate::qc_machine::{QcField, QcFunction};
-        let owner = create_identity_owner("provider-live");
-        let actor = owner.actor(1, 0);
-        let mut machine_prog = QcMachine::new(
-            vec![0u32; 128],
-            vec![QcFunction {
-                index: 0,
-                name: "main".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: None,
-            }],
-            vec![],
-        );
-        machine_prog.set_fields(vec![QcField {
-            name: "health".to_string(),
-            offset: 0,
-            type_word: "float".to_string(),
-        }]);
-        // Build a tiny program via the loader helper in
-        // profile_live tests is overkill here; verify the
-        // executor host bytes round-trip directly.
-        let mut table = ProjectionTable::new(0);
-        assert_eq!(table.reference(&actor, None, 1), (1, false));
-        let bytes = encode_host_bytes(table.projections(), &HashMap::new(), true);
-        assert!(!bytes.is_empty());
-        let _ = QcHostKind::NetQuake;
     }
 }

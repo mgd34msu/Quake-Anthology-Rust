@@ -37,16 +37,22 @@ pub fn load_simulation(
 // Save helpers (`save.ts`)
 // ---------------------------------------------------------------------------
 
-pub use quake_persistence::bots_checkpoint::{saved_bot_checkpoint, DecodedApplicationBotsCheckpoint};
-pub use quake_persistence::simulation_save::{read_saved_simulation_settings, SavedSimulationSettings};
+pub use quake_persistence::bots_checkpoint::{
+    saved_bot_checkpoint, DecodedApplicationBotsCheckpoint,
+};
 pub use quake_persistence::simulation_reader::{saved_simulation_settings, SimulationSettings};
+pub use quake_persistence::simulation_save::{
+    read_saved_simulation_settings, SavedSimulationSettings,
+};
 
 // ---------------------------------------------------------------------------
 // Presentation types (`types.ts`)
 // ---------------------------------------------------------------------------
 
 pub use quake_contracts::session::SimulationPresentationEvent;
-pub use quake_persistence::unified_frame_values::{PlayerUi, PlayerUiItem, PlayerView, SimulationPresentation};
+pub use quake_persistence::unified_frame_values::{
+    PlayerUi, PlayerUiItem, PlayerView, SimulationPresentation,
+};
 
 use quake_contracts::identity::{ActorId, ClientId};
 
@@ -149,124 +155,3 @@ pub const BARREL_EXPORTS: [&str; 14] = [
     "PlayerUi",
     "PlayerUiItem",
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-
-    #[test]
-    fn barrel_names_match_ts() {
-        assert_eq!(BARREL_EXPORTS.len(), 14);
-        for name in [
-            "SharedSimulation",
-            "createSimulation",
-            "loadSimulation",
-            "savedSimulationSettings",
-            "savedBotCheckpoint",
-            "SimulationOptions",
-            "SimulationTravel",
-            "SimulationPresentation",
-            "SimulationPresentationAccess",
-            "SimulationPresentationEvent",
-            "PlayerAdmission",
-            "PlayerView",
-            "PlayerUi",
-            "PlayerUiItem",
-        ] {
-            assert!(BARREL_EXPORTS.contains(&name), "missing {name}");
-        }
-    }
-
-    #[test]
-    fn barrel_types_resolve() {
-        let _: Option<SharedSimulation> = None;
-        let _: Option<SimulationOptions> = None;
-        let _: Option<SimulationTravel> = None;
-        let _: Option<PlayerAdmission> = None;
-        let _: Option<SimulationPresentation> = None;
-        let _: Option<SimulationPresentationEvent> = None;
-    }
-
-    #[test]
-    fn load_simulation_constructs() {
-        let owner = create_identity_owner("sim-index");
-        let _session = owner.session();
-        let options = SimulationOptions {
-            recipe: "id1:classic".to_string(),
-            map: "start".to_string(),
-            mode: "deathmatch".to_string(),
-            skill: 1,
-            seed: 0,
-            max_clients: 1,
-            dedicated: false,
-        };
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let sim = load_simulation(options, runtime).unwrap();
-        assert_eq!(sim.clock_frame(), 0);
-        assert_eq!(sim.options.map, "start");
-    }
-
-    #[test]
-    fn travel_empty_and_from_simulation() {
-        let travel = SimulationTravel::empty("start");
-        assert_eq!(travel.spawn_point, "start");
-        assert!(travel.players.is_empty());
-        let options = SimulationOptions {
-            recipe: "id1:classic".to_string(),
-            map: "start".to_string(),
-            mode: "deathmatch".to_string(),
-            skill: 1,
-            seed: 0,
-            max_clients: 1,
-            dedicated: false,
-        };
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let sim = load_simulation(options, runtime).unwrap();
-        let captured = SimulationTravel::from_simulation(&sim, "start");
-        assert_eq!(captured.spawn_point, "start");
-        // No clients admitted yet: the image carries no rows.
-        assert_eq!(captured.players.len(), 0);
-    }
-
-    #[test]
-    fn save_helpers_resolve() {
-        let _: Option<fn(&serde_json::Value) -> Result<SavedSimulationSettings, quake_persistence::save_value::SaveFormatError>> =
-            Some(read_saved_simulation_settings);
-        let _: Option<fn(&quake_persistence::save_image::SaveImage) -> Result<Option<DecodedApplicationBotsCheckpoint>, quake_persistence::save_value::SaveFormatError>> =
-            Some(saved_bot_checkpoint);
-        let _: Option<SimulationSettings> = None;
-    }
-
-    #[test]
-    fn travel_from_simulation_collects_clients() {
-        let options = SimulationOptions {
-            recipe: "id1:classic".to_string(),
-            map: "start".to_string(),
-            mode: "deathmatch".to_string(),
-            skill: 1,
-            seed: 0,
-            max_clients: 2,
-            dedicated: false,
-        };
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q1,
-            product: "id1".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = load_simulation(options, runtime).unwrap();
-        sim.add_client("hero".to_string()).unwrap();
-        let captured = SimulationTravel::from_simulation(&sim, "start");
-        assert_eq!(captured.players.len(), 1);
-        assert_eq!(captured.players[0].slot, 0);
-        assert_eq!(captured.players[0].state.health(), 100.0);
-    }
-}

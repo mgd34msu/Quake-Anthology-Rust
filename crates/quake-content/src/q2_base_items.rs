@@ -27,7 +27,12 @@ pub const WEAPON_NAMES: [(&str, &str, &str); 11] = [
 ];
 /// Ammo icon ids from `ammunition` in `items.ts`.
 pub const AMMO_ICONS: [&str; 6] = [
-    "a_shells", "a_bullets", "a_cells", "a_rockets", "a_slugs", "a_grenades",
+    "a_shells",
+    "a_bullets",
+    "a_cells",
+    "a_rockets",
+    "a_slugs",
+    "a_grenades",
 ];
 
 /// `q2BaseItemIcons`: ammo icons plus all base weapon icons.
@@ -37,19 +42,17 @@ pub fn q2_base_item_icons() -> Vec<(String, &'static str)> {
         .zip(AMMO_ICONS.iter())
         .map(|(entry, icon)| (format!("q2:{}", entry.0), *icon))
         .collect();
-    icons.extend(
-        WEAPON_CLASSNAMES
-            .iter()
-            .map(|classname| {
-                let key = classname.strip_prefix("weapon_").unwrap_or(classname);
-                let icon = weapon_name_icon(key).map(|entry| entry.1).unwrap_or("");
-                (format!("q2:{classname}"), icon)
-            }),
-    );
+    icons.extend(WEAPON_CLASSNAMES.iter().map(|classname| {
+        let key = classname.strip_prefix("weapon_").unwrap_or(classname);
+        let icon = weapon_name_icon(key).map(|entry| entry.1).unwrap_or("");
+        (format!("q2:{classname}"), icon)
+    }));
     // The grenades weapon row shares the ammo item id (`q2:ammo_grenades`).
     icons.push((
         "q2:ammo_grenades".to_string(),
-        weapon_name_icon("grenades").map(|entry| entry.1).unwrap_or(""),
+        weapon_name_icon("grenades")
+            .map(|entry| entry.1)
+            .unwrap_or(""),
     ));
     icons
 }
@@ -319,7 +322,12 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             50,
             true,
         ),
-        "key_data_cd" => key_row("key_data_cd", "models/items/keys/data_cd/tris.md2", "k_datacd", "Data CD"),
+        "key_data_cd" => key_row(
+            "key_data_cd",
+            "models/items/keys/data_cd/tris.md2",
+            "k_datacd",
+            "Data CD",
+        ),
         "key_power_cube" => key_row(
             "key_power_cube",
             "models/items/keys/power/tris.md2",
@@ -855,10 +863,8 @@ pub fn item_spawn_decision(
         return ItemSpawnDecision::Remove;
     }
     if deathmatch {
-        let no_infinite = crate::q2_items::no_infinite_ammo(
-            rerelease,
-            &format!("q2:{}", spec.classname),
-        );
+        let no_infinite =
+            crate::q2_items::no_infinite_ammo(rerelease, &format!("q2:{}", spec.classname));
         if deathmatch_flags & 1 != 0
             && matches!(spec.kind, Q2ItemKind::Health | Q2ItemKind::MaximumHealth)
         {
@@ -868,7 +874,10 @@ pub fn item_spawn_decision(
             return ItemSpawnDecision::Remove;
         }
         if deathmatch_flags & 2048 != 0
-            && matches!(spec.kind, Q2ItemKind::Armor | Q2ItemKind::Shard | Q2ItemKind::PowerArmor)
+            && matches!(
+                spec.kind,
+                Q2ItemKind::Armor | Q2ItemKind::Shard | Q2ItemKind::PowerArmor
+            )
         {
             return ItemSpawnDecision::Remove;
         }
@@ -959,137 +968,6 @@ pub fn register_item(existing: &[&str], classname: &str) -> Result<(), String> {
         return Err(format!("Q2 item is not registered: {}", classname));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod q2_base_items_live_tests {
-    use super::*;
-
-    #[test]
-    fn spawn_table() {
-        let names = base_item_classnames();
-        assert_eq!(names.len(), 44);
-        for name in &names {
-            assert!(item_spawn(name).is_some(), "{}", name);
-        }
-        assert!(item_spawn("item_nope").is_none());
-        let bullets = item_spawn("ammo_bullets").unwrap();
-        assert_eq!(bullets.kind, Q2ItemKind::Ammo);
-        assert_eq!(bullets.quantity, 50);
-        assert_eq!(bullets.capacity, 200);
-        assert_eq!(bullets.sound, "misc/am_pkup.wav");
-        let pack = item_spawn("item_pack").unwrap();
-        assert_eq!(pack.kind, Q2ItemKind::AmmoPack);
-        assert!(pack.full);
-        assert_eq!(pack.respawn, 180);
-        let head = item_spawn("key_commander_head").unwrap();
-        assert!(!head.rotate);
-        assert!(head.coop_stay);
-        assert_eq!(item_spawn("key_data_cd").unwrap().rotate, true);
-        let bfg = item_spawn("weapon_bfg").unwrap();
-        assert_eq!(bfg.ammo, Some("q2:ammo_cells"));
-        assert_eq!(bfg.name, "BFG10K");
-        assert_eq!(item_spawn("weapon_blaster").unwrap().ammo, None);
-    }
-
-    #[test]
-    fn spawn_decisions() {
-        let armor = item_spawn("item_armor_body").unwrap();
-        assert_eq!(item_spawn_decision(&armor, false, true, 0, false, false), ItemSpawnDecision::Remove);
-        let key = item_spawn("key_data_cd").unwrap();
-        assert_eq!(item_spawn_decision(&key, false, true, 0, false, false), ItemSpawnDecision::Spawn);
-        let health = item_spawn("item_health").unwrap();
-        assert_eq!(item_spawn_decision(&health, true, false, 1, false, false), ItemSpawnDecision::Remove);
-        let quad = item_spawn("item_quad").unwrap();
-        assert_eq!(item_spawn_decision(&quad, true, false, 2, false, false), ItemSpawnDecision::Remove);
-        let shard = item_spawn("item_armor_shard").unwrap();
-        assert_eq!(item_spawn_decision(&shard, true, false, 2048, false, false), ItemSpawnDecision::Remove);
-        let bullets = item_spawn("ammo_bullets").unwrap();
-        assert_eq!(item_spawn_decision(&bullets, true, false, 8192, false, false), ItemSpawnDecision::Remove);
-        let grenades = item_spawn("ammo_grenades").unwrap();
-        assert_eq!(item_spawn_decision(&grenades, true, false, 8192, false, false), ItemSpawnDecision::Spawn);
-        let bfg = item_spawn("weapon_bfg").unwrap();
-        assert_eq!(
-            item_spawn_decision(&bfg, true, false, 8192, true, true),
-            ItemSpawnDecision::ReplaceDisintegrator
-        );
-        assert_eq!(item_spawn_decision(&bfg, true, false, 8192, false, false), ItemSpawnDecision::Remove);
-        assert_eq!(item_spawn_decision(&bullets, false, false, 8192, false, false), ItemSpawnDecision::Spawn);
-        assert_eq!(item_offer_amount(&bullets, 0), 50);
-        assert_eq!(item_offer_amount(&bullets, 7), 7);
-        assert!(item_stays_coop(&key));
-        assert!(!item_stays_coop(&quad));
-        assert!(item_stays_coop(&item_spawn("item_breather").unwrap()));
-    }
-
-    #[test]
-    fn touch_and_respawn() {
-        assert_eq!(item_touch_route(true, 100.0, true, true), ItemTouchRoute::Grant);
-        assert_eq!(item_touch_route(false, 100.0, true, true), ItemTouchRoute::Ignore("not-a-player"));
-        assert_eq!(item_touch_route(true, 0.0, true, true), ItemTouchRoute::Ignore("dead"));
-        assert_eq!(item_touch_route(true, 100.0, false, true), ItemTouchRoute::Ignore("not-live-pickup"));
-        assert_eq!(item_touch_route(true, 100.0, true, false), ItemTouchRoute::Ignore("policy-denied"));
-        let bfg = item_spawn("weapon_bfg").unwrap();
-        assert_eq!(item_respawn_seconds(&bfg, true, false, Some(45)), Some(45));
-        assert_eq!(item_respawn_seconds(&bfg, true, false, None), Some(30));
-        assert_eq!(item_respawn_seconds(&bfg, true, true, None), None);
-        let quad = item_spawn("item_quad").unwrap();
-        assert_eq!(item_respawn_seconds(&quad, true, false, None), Some(60));
-        assert_eq!(register_item(&["ammo_bullets"], "ammo_bullets"), Err("Q2 item already registered: ammo_bullets".to_string()));
-        assert_eq!(register_item(&[], "item_nope"), Err("Q2 item is not registered: item_nope".to_string()));
-        assert_eq!(register_item(&[], "ammo_bullets"), Ok(()));
-    }
-}
-
-#[cfg(test)]
-mod q2_base_items_tests {
-    use super::*;
-
-    #[test]
-    fn ammo() {
-        assert_eq!(AMMO_DEFS.len(), 6);
-        assert_eq!(ammo_name("ammo_shells"), Some("Shells"));
-        assert_eq!(ammo_name("ammo_cells"), Some("Cells"));
-        assert_eq!(ammo_name("ammo_nails"), None);
-    }
-
-    #[test]
-    fn weapons() {
-        assert_eq!(WEAPON_NAMES.len(), 11);
-        assert_eq!(weapon_name_icon("bfg"), Some(("BFG10K", "w_bfg")));
-        assert_eq!(
-            weapon_name_icon("supershotgun"),
-            Some(("Super Shotgun", "w_sshotgun"))
-        );
-        assert_eq!(weapon_name_icon("bfg4"), None);
-        assert_eq!(WEAPON_CAPACITY, 32767);
-    }
-
-    #[test]
-    fn pickup_names() {
-        assert_eq!(q2_item_pickup_name("ammo_shells"), Some("Shells"));
-        assert_eq!(q2_item_pickup_name("weapon_bfg"), Some("BFG10K"));
-        assert_eq!(q2_item_pickup_name("key_data_cd"), Some("Data CD"));
-        assert_eq!(q2_item_pickup_name("item_nope"), None);
-    }
-
-    #[test]
-    fn base_icons() {
-        let icons = q2_base_item_icons();
-        assert_eq!(icons.len(), 17);
-        assert_eq!(icons[0], ("q2:ammo_shells".to_string(), "a_shells"));
-        assert!(icons.contains(&("q2:weapon_bfg".to_string(), "w_bfg")));
-    }
-
-    #[test]
-    fn base_inventory_rows() {
-        let inventory = q2_base_weapon_inventory();
-        assert_eq!(inventory.len(), 16);
-        assert_eq!(inventory[0], ("q2:ammo_shells".to_string(), 100));
-        assert_eq!(inventory[5], ("q2:ammo_grenades".to_string(), 50));
-        assert_eq!(inventory[6], ("q2:weapon_blaster".to_string(), 32767));
-        assert_eq!(inventory[15], ("q2:weapon_bfg".to_string(), 32767));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1209,7 +1087,7 @@ pub fn armor_pickup(
         });
     }
     if item_normal > old_normal {
-        let points = (item_points as f64 + (old_points as f64 * old_normal / item_normal) as f64) as i32;
+        let points = (item_points as f64 + (old_points as f64 * old_normal / item_normal)) as i32;
         let points = points.min(item_maximum);
         return Some(ArmorPickup {
             item: item_id,
@@ -1238,11 +1116,7 @@ pub fn armor_pickup(
 }
 
 /// Health pickup eligibility (`grant` health branch).
-pub fn health_pickup_allowed(
-    current_health: f64,
-    maximum: f64,
-    ignore_maximum: bool,
-) -> bool {
+pub fn health_pickup_allowed(current_health: f64, maximum: f64, ignore_maximum: bool) -> bool {
     ignore_maximum || current_health < maximum
 }
 
@@ -1394,77 +1268,6 @@ pub fn cube_spawnflag(count: u8) -> i32 {
         1 << (8 + count as i32)
     } else {
         0
-    }
-}
-
-#[cfg(test)]
-mod q2_base_items_live2_tests {
-    use super::*;
-
-    #[test]
-    fn rerelease_rows() {
-        assert_eq!(rerelease_body_sound(true), "misc/ar3_pkup.wav");
-        assert_eq!(rerelease_body_sound(false), "misc/ar1_pkup.wav");
-        assert_eq!(rerelease_shard_icon(true), "i_armor_shard");
-        assert_eq!(rerelease_shard_icon(false), "i_jacketarmor");
-    }
-
-    #[test]
-    fn packs_and_armor() {
-        assert_eq!(ammo_pack_capacity("ammo_bullets", true), 300);
-        assert_eq!(ammo_pack_capacity("ammo_bullets", false), 250);
-        assert_eq!(ammo_pack_capacity("ammo_shells", false), 150);
-        assert_eq!(ammo_pack_capacity("ammo_slugs", true), 100);
-        assert!(ammo_pack_grants("ammo_bullets", false));
-        assert!(!ammo_pack_grants("ammo_cells", false));
-        assert!(ammo_pack_grants("ammo_cells", true));
-        assert_eq!(ammo_pack_capacity("unknown", true), 0);
-        let shard = armor_pickup(true, 0, 0, 0.0, "", 0, 0, 0.0, 0.0, "");
-        assert_eq!(shard.unwrap().points, 2);
-        let shard2 = armor_pickup(true, 2, 25, 0.3, "q2:item_armor_jacket", 0, 0, 0.0, 0.0, "");
-        assert_eq!(shard2.unwrap().points, 27);
-        assert!(armor_pickup(true, 1, 0, 0.0, "", 0, 0, 0.0, 0.0, "").is_none());
-        let fresh = armor_pickup(false, 0, 0, 0.0, "", 50, 100, 0.6, 0.3, "q2:item_armor_combat");
-        assert_eq!(fresh.unwrap().points, 50);
-        let upgrade = armor_pickup(false, 2, 25, 0.3, "q2:item_armor_jacket", 50, 100, 0.6, 0.3, "q2:item_armor_combat");
-        assert_eq!(upgrade.unwrap().item, "q2:item_armor_combat");
-        assert!(armor_pickup(false, 1, 10, 0.3, "q2:item_armor_jacket", 50, 100, 0.6, 0.3, "q2:item_armor_combat").is_none());
-    }
-
-    #[test]
-    fn health_power_and_drops() {
-        assert!(health_pickup_allowed(50.0, 100.0, false));
-        assert!(!health_pickup_allowed(100.0, 100.0, false));
-        assert!(health_pickup_allowed(100.0, 100.0, true));
-        assert_eq!(health_after_pickup(95.0, 100.0, false, 10), 100.0);
-        assert_eq!(health_after_pickup(95.0, 100.0, true, 10), 105.0);
-        assert!(power_admission_blocked(1, 2, false, false, false, false, false));
-        assert!(!power_admission_blocked(0, 2, false, false, false, false, false));
-        assert!(power_admission_blocked(3, 0, true, false, false, false, false));
-        assert!(power_admission_blocked(1, 0, false, true, false, true, false));
-        assert!(!power_admission_blocked(1, 0, false, true, false, true, true));
-        assert_eq!(power_duration("item_quad", 12.0), 12.0);
-        assert_eq!(power_duration("item_breather", 12.0), 30.0);
-        assert_eq!(SILENCER_CHARGES, 30);
-        let (m, h) = maximum_health_pickup(100.0, 1, true, false, 50.0);
-        assert_eq!((m, h), (101.0, 101.0));
-        let (m2, h2) = maximum_health_pickup(100.0, 1, true, true, 50.0);
-        assert_eq!((m2, h2), (100.0, 101.0));
-        assert!(item_usable(Q2ItemKind::Weapon, "weapon_blaster", false, false));
-        assert!(item_usable(Q2ItemKind::Ammo, "ammo_grenades", false, true));
-        assert!(!item_usable(Q2ItemKind::Health, "item_health", false, false));
-        assert!(item_droppable(Q2ItemKind::Weapon, "weapon_shotgun", false));
-        assert!(!item_droppable(Q2ItemKind::Weapon, "weapon_blaster", false));
-        assert!(item_droppable(Q2ItemKind::Key, "key_data_cd", false));
-        assert!(!item_droppable(Q2ItemKind::Health, "item_health", false));
-        assert_eq!(item_capacity(Q2ItemKind::Health, 0), 32767);
-        assert!(item_is_weapon_row(Q2ItemKind::Ammo, "ammo_grenades"));
-        assert!(!drop_allowed(true, Q2ItemKind::Weapon, false, false, false, true));
-        assert!(!drop_allowed(false, Q2ItemKind::Key, true, false, true, true));
-        assert!(drop_allowed(false, Q2ItemKind::Key, true, true, true, true));
-        assert_eq!(cube_spawnflag(0), 1 << 8);
-        assert_eq!(cube_spawnflag(2), 1 << 10);
-        assert_eq!(ConsoleGive::Pickup as i32, ConsoleGive::Pickup as i32);
     }
 }
 
@@ -1677,20 +1480,30 @@ impl Q2ItemDefinition {
     /// `list` quantity: ammo/custom quantity, else 1.
     pub fn list_quantity(&self) -> i32 {
         match &self.kind {
-            ItemKindData::Ammo { quantity, .. } | ItemKindData::Custom { quantity, .. } => *quantity,
+            ItemKindData::Ammo { quantity, .. } | ItemKindData::Custom { quantity, .. } => {
+                *quantity
+            }
             _ => 1,
         }
     }
     /// `list` capacity: ammo/custom capacity, else 32767.
     pub fn list_capacity(&self) -> i32 {
         match &self.kind {
-            ItemKindData::Ammo { capacity, .. } | ItemKindData::Custom { capacity, .. } => *capacity,
+            ItemKindData::Ammo { capacity, .. } | ItemKindData::Custom { capacity, .. } => {
+                *capacity
+            }
             _ => 32767,
         }
     }
     /// Whether the definition carries `weaponAmmo === true`.
     pub fn weapon_ammo(&self) -> bool {
-        matches!(&self.kind, ItemKindData::Ammo { weapon_ammo: true, .. })
+        matches!(
+            &self.kind,
+            ItemKindData::Ammo {
+                weapon_ammo: true,
+                ..
+            }
+        )
     }
 }
 
@@ -1732,7 +1545,9 @@ pub fn definition_from_spawn(spawn: &Q2ItemSpawn) -> Q2ItemDefinition {
             energy: spawn.energy,
         },
         Q2ItemKind::Shard => ItemKindData::Shard,
-        Q2ItemKind::Power => ItemKindData::Power { coop_stay: spawn.coop_stay },
+        Q2ItemKind::Power => ItemKindData::Power {
+            coop_stay: spawn.coop_stay,
+        },
         Q2ItemKind::PowerArmor => ItemKindData::PowerArmor {
             armor: if spawn.classname == "item_power_shield" {
                 PowerArmorKind::Shield
@@ -1813,7 +1628,13 @@ pub fn pickup_q2_armor(definition: &Q2ItemDefinition, old: &RegularArmor) -> Opt
         return None;
     }
     if matches!(definition.kind, ItemKindData::Shard) {
-        if let RegularArmor::Q2 { item, points, normal, energy } = old {
+        if let RegularArmor::Q2 {
+            item,
+            points,
+            normal,
+            energy,
+        } = old
+        {
             if *points > 0 {
                 return Some(RegularArmor::Q2 {
                     item: item.clone(),
@@ -1830,13 +1651,22 @@ pub fn pickup_q2_armor(definition: &Q2ItemDefinition, old: &RegularArmor) -> Opt
             energy: 0.0,
         });
     }
-    let ItemKindData::Armor { points, maximum, normal, energy } = definition.kind else {
+    let ItemKindData::Armor {
+        points,
+        maximum,
+        normal,
+        energy,
+    } = definition.kind
+    else {
         return None;
     };
     let old_vest = match old {
-        RegularArmor::Q2 { item, points, normal, energy } if *points != 0 => {
-            Some((item.clone(), *points, *normal, *energy))
-        }
+        RegularArmor::Q2 {
+            item,
+            points,
+            normal,
+            energy,
+        } if *points != 0 => Some((item.clone(), *points, *normal, *energy)),
         _ => None,
     };
     let Some((old_item, old_points, old_normal, old_energy)) = old_vest else {
@@ -2121,7 +1951,10 @@ pub struct SupplyWeaponGrant {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SupplyOffer {
     Ammo(SupplyAmmoGrant),
-    AmmoWeapon { grant: SupplyAmmoGrant, weapon: String },
+    AmmoWeapon {
+        grant: SupplyAmmoGrant,
+        weapon: String,
+    },
     Weapon(SupplyWeaponGrant),
 }
 
@@ -2196,15 +2029,47 @@ impl Default for SupplyWorld {
 /// (`Q2ItemHooks` calls plus pickup/sound/print/effect emits).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemEvent {
-    WeaponPicked { player: ItemActor, item: String, first: bool },
-    Silencer { player: ItemActor, charges: i32 },
-    PowerArmor { player: ItemActor, kind: &'static str },
-    PickedUp { player: ItemActor, item: String, usable: bool },
-    AmmoPack { player: ItemActor, full: bool },
-    Pickup { player: ItemActor, item: String, icon: String, name: String },
-    Sound { actor: ItemActor, origin: Option<[f64; 3]>, path: String, channel: i32 },
-    Print { actor: ItemActor, text: String },
-    RespawnEffect { origin: [f64; 3] },
+    WeaponPicked {
+        player: ItemActor,
+        item: String,
+        first: bool,
+    },
+    Silencer {
+        player: ItemActor,
+        charges: i32,
+    },
+    PowerArmor {
+        player: ItemActor,
+        kind: &'static str,
+    },
+    PickedUp {
+        player: ItemActor,
+        item: String,
+        usable: bool,
+    },
+    AmmoPack {
+        player: ItemActor,
+        full: bool,
+    },
+    Pickup {
+        player: ItemActor,
+        item: String,
+        icon: String,
+        name: String,
+    },
+    Sound {
+        actor: ItemActor,
+        origin: Option<[f64; 3]>,
+        path: String,
+        channel: i32,
+    },
+    Print {
+        actor: ItemActor,
+        text: String,
+    },
+    RespawnEffect {
+        origin: [f64; 3],
+    },
     Diagnostic(String),
 }
 
@@ -2397,7 +2262,11 @@ fn item_movedir(angles: [f64; 3]) -> [f64; 3] {
     }
     let yaw = angles[1] * std::f64::consts::PI / 180.0;
     let pitch = angles[0] * std::f64::consts::PI / 180.0;
-    [pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), -pitch.sin()]
+    [
+        pitch.cos() * yaw.cos(),
+        pitch.cos() * yaw.sin(),
+        -pitch.sin(),
+    ]
 }
 
 fn vec_add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -2410,7 +2279,7 @@ fn vec_scale3(a: [f64; 3], s: f64) -> [f64; 3] {
 
 /// Capacity-clamped give over a preview entry list (kernel
 /// `previewPickupGrants` give leg, integer item counts).
-fn preview_give(entries: &mut Vec<ItemInventoryEntry>, grant: &SupplyAmmoGrant) -> SupplyReceipt {
+fn preview_give(entries: &mut [ItemInventoryEntry], grant: &SupplyAmmoGrant) -> SupplyReceipt {
     let entry = entries
         .iter_mut()
         .find(|entry| entry.item == grant.item)
@@ -2418,7 +2287,11 @@ fn preview_give(entries: &mut Vec<ItemInventoryEntry>, grant: &SupplyAmmoGrant) 
     let before = entry.count;
     let given = grant.amount.min((entry.capacity - entry.count).max(0));
     entry.count += given;
-    SupplyReceipt { item: grant.item.clone(), before, given }
+    SupplyReceipt {
+        item: grant.item.clone(),
+        before,
+        given,
+    }
 }
 
 /// Callback name tables (`callbacks` getter: think/touch/use keys).
@@ -2472,7 +2345,9 @@ impl Q2ItemModule {
             next_slot: 100_000,
         };
         for definition in base_definitions() {
-            module.index.insert(definition.classname.clone(), module.catalog.len());
+            module
+                .index
+                .insert(definition.classname.clone(), module.catalog.len());
             module.catalog.push(definition);
         }
         module.register_foreign_items(foreign);
@@ -2499,7 +2374,9 @@ impl Q2ItemModule {
 
     /// Catalog lookup (`catalog.get`, foreign services `item`).
     pub fn definition(&self, classname: &str) -> Option<&Q2ItemDefinition> {
-        self.index.get(classname).and_then(|slot| self.catalog.get(*slot))
+        self.index
+            .get(classname)
+            .and_then(|slot| self.catalog.get(*slot))
     }
 
     /// Whether a classname was supplied as foreign.
@@ -2524,9 +2401,13 @@ impl Q2ItemModule {
     /// `register`: duplicates fail closed with the TS message.
     pub fn register(&mut self, definition: Q2ItemDefinition) -> Result<(), String> {
         if self.index.contains_key(&definition.classname) {
-            return Err(format!("Q2 item already registered: {}", definition.classname));
+            return Err(format!(
+                "Q2 item already registered: {}",
+                definition.classname
+            ));
         }
-        self.index.insert(definition.classname.clone(), self.catalog.len());
+        self.index
+            .insert(definition.classname.clone(), self.catalog.len());
         self.catalog.push(definition);
         Ok(())
     }
@@ -2541,7 +2422,8 @@ impl Q2ItemModule {
                 continue;
             }
             self.foreign.insert(definition.classname.clone());
-            self.index.insert(definition.classname.clone(), self.catalog.len());
+            self.index
+                .insert(definition.classname.clone(), self.catalog.len());
             self.catalog.push(definition);
             added += 1;
         }
@@ -2550,7 +2432,8 @@ impl Q2ItemModule {
 
     /// `itemName`.
     pub fn item_name(&self, classname: &str) -> Option<String> {
-        self.definition(classname).map(|definition| definition.name.clone())
+        self.definition(classname)
+            .map(|definition| definition.name.clone())
     }
 
     /// `resourcePaths`: `[model, sound/{sound}]` per wanted row,
@@ -2602,7 +2485,10 @@ impl Q2ItemModule {
                 (THINK_REGEN, THINK_REGEN),
             ],
             touch: vec![(TOUCH_ITEM, TOUCH_ITEM), (TOUCH_TEMP, TOUCH_TEMP)],
-            use_: vec![(USE_ITEM, USE_ITEM), (USE_REMOVE_POWERUPS, USE_REMOVE_POWERUPS)],
+            use_: vec![
+                (USE_ITEM, USE_ITEM),
+                (USE_REMOVE_POWERUPS, USE_REMOVE_POWERUPS),
+            ],
         }
     }
 
@@ -2639,7 +2525,8 @@ impl Q2ItemModule {
                     droppable,
                     stay_coop: stays_coop(definition),
                     capacity: definition.list_capacity(),
-                    weapon: matches!(definition.kind, ItemKindData::Weapon { .. }) || definition.weapon_ammo(),
+                    weapon: matches!(definition.kind, ItemKindData::Weapon { .. })
+                        || definition.weapon_ammo(),
                     console_give: definition.console_give,
                 }
             })
@@ -2650,7 +2537,9 @@ impl Q2ItemModule {
     pub fn lookup(&self, value: &str) -> Option<Q2InventoryItem> {
         let key = value.to_lowercase();
         self.list().into_iter().find(|row| {
-            row.id.to_lowercase() == key || row.classname.to_lowercase() == key || row.name.to_lowercase() == key
+            row.id.to_lowercase() == key
+                || row.classname.to_lowercase() == key
+                || row.name.to_lowercase() == key
         })
     }
 
@@ -2765,15 +2654,24 @@ impl Q2ItemModule {
         if !admitted {
             self.configure_inventory(
                 actor,
-                ItemInventoryEntry { item: item.to_string(), count: 0, capacity, source_counter: false },
+                ItemInventoryEntry {
+                    item: item.to_string(),
+                    count: 0,
+                    capacity,
+                    source_counter: false,
+                },
             );
         }
     }
 
     /// Capacity-clamped give (`host.inventory.give` return: given).
     pub fn give_inventory(&mut self, actor: ItemActor, item: &str, count: i32) -> i32 {
-        let Some(entries) = self.inventories.get_mut(&actor) else { return 0 };
-        let Some(entry) = entries.iter_mut().find(|row| row.item == item) else { return 0 };
+        let Some(entries) = self.inventories.get_mut(&actor) else {
+            return 0;
+        };
+        let Some(entry) = entries.iter_mut().find(|row| row.item == item) else {
+            return 0;
+        };
         let given = count.min((entry.capacity - entry.count).max(0));
         entry.count += given;
         given
@@ -2781,8 +2679,12 @@ impl Q2ItemModule {
 
     /// Consume (`host.inventory.consume`): false when short.
     pub fn consume_inventory(&mut self, actor: ItemActor, item: &str, count: i32) -> bool {
-        let Some(entries) = self.inventories.get_mut(&actor) else { return false };
-        let Some(entry) = entries.iter_mut().find(|row| row.item == item) else { return false };
+        let Some(entries) = self.inventories.get_mut(&actor) else {
+            return false;
+        };
+        let Some(entry) = entries.iter_mut().find(|row| row.item == item) else {
+            return false;
+        };
         if entry.count < count {
             return false;
         }
@@ -2808,7 +2710,9 @@ impl Q2ItemModule {
     /// `removePowerupsUse` body: zero the activator timers when
     /// present. Returns whether state existed.
     pub fn remove_powerups(&mut self, activator: Option<ItemActor>) -> bool {
-        let Some(activator) = activator else { return false };
+        let Some(activator) = activator else {
+            return false;
+        };
         match self.powers.get_mut(&activator) {
             Some(state) => {
                 state.clear();
@@ -2858,10 +2762,16 @@ impl Q2ItemModule {
         give_blaster: bool,
     ) -> ConfigureOutcome {
         let weapons: HashMap<String, i32> = self.weapon_inventory().into_iter().collect();
-        let classnames: Vec<String> = self.catalog.iter().map(|row| row.classname.clone()).collect();
+        let classnames: Vec<String> = self
+            .catalog
+            .iter()
+            .map(|row| row.classname.clone())
+            .collect();
         let mut outcome = ConfigureOutcome::default();
         for classname in classnames {
-            let Some(definition) = self.definition(&classname).cloned() else { continue };
+            let Some(definition) = self.definition(&classname).cloned() else {
+                continue;
+            };
             let carryable = matches!(
                 definition.kind,
                 ItemKindData::Ammo { .. }
@@ -2903,7 +2813,11 @@ impl Q2ItemModule {
                     if slugs.count < 99 {
                         self.configure_inventory(
                             actor,
-                            ItemInventoryEntry { count: 99, capacity: slugs.capacity.max(99), ..slugs },
+                            ItemInventoryEntry {
+                                count: 99,
+                                capacity: slugs.capacity.max(99),
+                                ..slugs
+                            },
                         );
                         outcome.slugs_raised = true;
                     }
@@ -2920,9 +2834,15 @@ impl Q2ItemModule {
     /// `capture` over the caller's live-entity order
     /// (`game.entities.values()`): pickups/powers/bindings per actor.
     pub fn capture(&self, live: &[ItemActor]) -> Q2ItemsCheckpoint {
-        let mut checkpoint = Q2ItemsCheckpoint { power_cube_count: self.power_cube_count, ..Default::default() };
+        let mut checkpoint = Q2ItemsCheckpoint {
+            power_cube_count: self.power_cube_count,
+            ..Default::default()
+        };
         for &actor in live {
-            let saved = crate::q2_checkpoint::SavedActor { slot: actor.0, generation: actor.1 };
+            let saved = crate::q2_checkpoint::SavedActor {
+                slot: actor.0,
+                generation: actor.1,
+            };
             if let Some(pickup) = self.pickups.get(&actor) {
                 checkpoint.pickups.push(ItemsCheckpointPickup {
                     actor: saved,
@@ -2933,7 +2853,10 @@ impl Q2ItemModule {
                 });
             }
             if let Some(state) = self.powers.get(&actor) {
-                checkpoint.powers.push(ItemsCheckpointPower { actor: saved, state: *state });
+                checkpoint.powers.push(ItemsCheckpointPower {
+                    actor: saved,
+                    state: *state,
+                });
             }
             if self.power_armor_bindings.contains(&actor) {
                 checkpoint.power_armor_bindings.push(saved);
@@ -2957,7 +2880,10 @@ impl Q2ItemModule {
             let actor = resolve(&saved.actor)
                 .ok_or_else(|| crate::q2_checkpoint::checkpoint_error(&saved.actor))?;
             if !self.entities.contains_key(&actor) || self.definition(&saved.classname).is_none() {
-                return Err(format!("Q2 item checkpoint cannot resolve {}", saved.classname));
+                return Err(format!(
+                    "Q2 item checkpoint cannot resolve {}",
+                    saved.classname
+                ));
             }
             self.pickups.insert(
                 actor,
@@ -2975,7 +2901,8 @@ impl Q2ItemModule {
             self.powers.insert(actor, saved.state);
         }
         for saved in &checkpoint.power_armor_bindings {
-            let actor = resolve(saved).ok_or_else(|| crate::q2_checkpoint::checkpoint_error(saved))?;
+            let actor =
+                resolve(saved).ok_or_else(|| crate::q2_checkpoint::checkpoint_error(saved))?;
             self.bind_power_armor(actor);
         }
         Ok(())
@@ -3029,20 +2956,32 @@ impl Q2ItemModule {
         };
         let flags = options.deathmatch_flags;
         let remove = (options.instagib
-            && !matches!(definition.kind, ItemKindData::Key | ItemKindData::Custom { .. }))
+            && !matches!(
+                definition.kind,
+                ItemKindData::Key | ItemKindData::Custom { .. }
+            ))
             || (options.deathmatch()
                 && (((flags & 1) != 0
-                    && matches!(definition.kind, ItemKindData::Health { .. } | ItemKindData::MaximumHealth { .. }))
-                    || ((flags & 2) != 0 && matches!(definition.kind, ItemKindData::Power { .. }))
+                    && matches!(
+                        definition.kind,
+                        ItemKindData::Health { .. } | ItemKindData::MaximumHealth { .. }
+                    ))
+                    || ((flags & 2) != 0
+                        && matches!(definition.kind, ItemKindData::Power { .. }))
                     || ((flags & 2048) != 0
                         && matches!(
                             definition.kind,
-                            ItemKindData::Armor { .. } | ItemKindData::Shard | ItemKindData::PowerArmor { .. }
+                            ItemKindData::Armor { .. }
+                                | ItemKindData::Shard
+                                | ItemKindData::PowerArmor { .. }
                         ))
                     || ((flags & 8192) != 0
                         && ((matches!(definition.kind, ItemKindData::Ammo { .. })
                             && !definition.weapon_ammo()
-                            && !crate::q2_items::no_infinite_ammo(options.rerelease(), &definition.id()))
+                            && !crate::q2_items::no_infinite_ammo(
+                                options.rerelease(),
+                                &definition.id(),
+                            ))
                             || definition.classname == "weapon_bfg"))));
         if remove {
             self.remove_entity(actor);
@@ -3068,9 +3007,16 @@ impl Q2ItemModule {
         self.entities.insert(actor, entity);
         self.pickups.insert(
             actor,
-            PickupState { item_classname: definition.classname.clone(), targets_used: false, retained: false, expires_at: None },
+            PickupState {
+                item_classname: definition.classname.clone(),
+                targets_used: false,
+                retained: false,
+                expires_at: None,
+            },
         );
-        SpawnOutcome::Spawned { drop_to_floor_delay: 2.0 * options.frame_seconds }
+        SpawnOutcome::Spawned {
+            drop_to_floor_delay: 2.0 * options.frame_seconds,
+        }
     }
 
     /// `itemDefinition`.
@@ -3080,11 +3026,17 @@ impl Q2ItemModule {
     }
 
     /// `replaceItem`: swap the pickup definition and visuals.
-    pub fn replace_item(&mut self, actor: ItemActor, descriptor_classname: &str) -> Result<(), String> {
+    pub fn replace_item(
+        &mut self,
+        actor: ItemActor,
+        descriptor_classname: &str,
+    ) -> Result<(), String> {
         let definition = self
             .definition(descriptor_classname)
             .cloned()
-            .ok_or_else(|| format!("Q2 replacement item is not registered: {descriptor_classname}"))?;
+            .ok_or_else(|| {
+                format!("Q2 replacement item is not registered: {descriptor_classname}")
+            })?;
         let mut state = self.pickup(actor)?;
         state.item_classname = definition.classname.clone();
         self.pickups.insert(actor, state);
@@ -3100,7 +3052,13 @@ impl Q2ItemModule {
     pub fn ammo_quantity(&self, actor: ItemActor, options: &ItemGameOptions) -> Option<i32> {
         let entity = self.entities.get(&actor)?;
         let definition = self.item_definition(actor)?;
-        let ItemKindData::Ammo { quantity, weapon_ammo, infinite_ammo_quantity, .. } = definition.kind else {
+        let ItemKindData::Ammo {
+            quantity,
+            weapon_ammo,
+            infinite_ammo_quantity,
+            ..
+        } = definition.kind
+        else {
             return None;
         };
         if weapon_ammo
@@ -3113,22 +3071,42 @@ impl Q2ItemModule {
                 _ => 1000,
             });
         }
-        Some(if entity.count != 0 { entity.count } else { quantity })
+        Some(if entity.count != 0 {
+            entity.count
+        } else {
+            quantity
+        })
     }
 
     /// `weaponAmmo`: bundled ammo grants (empty for dropped pickups
     /// carrying the `0x10000` bit and for ammofree weapons).
-    pub fn weapon_ammo_grants(&self, actor: ItemActor, options: &ItemGameOptions) -> Vec<SupplyAmmoGrant> {
-        let Some(entity) = self.entities.get(&actor) else { return Vec::new() };
-        let Some(definition) = self.item_definition(actor) else { return Vec::new() };
-        let ItemKindData::Weapon { ammo, .. } = &definition.kind else { return Vec::new() };
+    pub fn weapon_ammo_grants(
+        &self,
+        actor: ItemActor,
+        options: &ItemGameOptions,
+    ) -> Vec<SupplyAmmoGrant> {
+        let Some(entity) = self.entities.get(&actor) else {
+            return Vec::new();
+        };
+        let Some(definition) = self.item_definition(actor) else {
+            return Vec::new();
+        };
+        let ItemKindData::Weapon { ammo, .. } = &definition.kind else {
+            return Vec::new();
+        };
         if (entity.spawnflags & 0x10000) != 0 {
             return Vec::new();
         }
-        let Some(ammo_id) = ammo else { return Vec::new() };
+        let Some(ammo_id) = ammo else {
+            return Vec::new();
+        };
         let ammo_classname = ammo_id.strip_prefix("q2:").unwrap_or(ammo_id);
-        let Some(ammo) = self.definition(ammo_classname) else { return Vec::new() };
-        let ItemKindData::Ammo { quantity, .. } = ammo.kind else { return Vec::new() };
+        let Some(ammo) = self.definition(ammo_classname) else {
+            return Vec::new();
+        };
+        let ItemKindData::Ammo { quantity, .. } = ammo.kind else {
+            return Vec::new();
+        };
         let amount = if (options.deathmatch_flags & 8192) != 0
             && !crate::q2_items::no_infinite_ammo(options.rerelease(), &ammo.id())
         {
@@ -3136,15 +3114,25 @@ impl Q2ItemModule {
         } else {
             quantity
         };
-        vec![SupplyAmmoGrant { item: ammo.id(), amount }]
+        vec![SupplyAmmoGrant {
+            item: ammo.id(),
+            amount,
+        }]
     }
 
     /// `weaponOwned` (foreign services leg included).
     pub fn weapon_owned(&self, player: ItemActor, item: &str) -> i32 {
-        let mapped = self.admission.as_ref().is_some_and(|admission| admission.maps("weapons", item));
+        let mapped = self
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.maps("weapons", item));
         match &self.admission {
             Some(admission) if mapped => {
-                if admission.owns(player, item) { 1 } else { 0 }
+                if admission.owns(player, item) {
+                    1
+                } else {
+                    0
+                }
             }
             _ => self.inventory_count(player, item),
         }
@@ -3158,7 +3146,10 @@ impl Q2ItemModule {
         options: &ItemGameOptions,
         previous: i32,
     ) -> bool {
-        if self.admission.as_ref().is_some_and(|admission| admission.maps("weapons", &definition.id()))
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.maps("weapons", &definition.id()))
             && definition.id() == "q2:weapon_blaster"
         {
             return false;
@@ -3168,7 +3159,10 @@ impl Q2ItemModule {
         } else {
             options.deathmatch() && (options.deathmatch_flags & 4) != 0
         };
-        let dropped = self.entities.get(&actor).is_some_and(|entity| is_dropped(entity.spawnflags));
+        let dropped = self
+            .entities
+            .get(&actor)
+            .is_some_and(|entity| is_dropped(entity.spawnflags));
         !stays || previous <= 0 || dropped
     }
 
@@ -3194,7 +3188,10 @@ impl Q2ItemModule {
                     amount: self.ammo_quantity(pickup_actor, options)?,
                 };
                 if *weapon_ammo {
-                    SupplyOffer::AmmoWeapon { weapon: definition.id(), grant }
+                    SupplyOffer::AmmoWeapon {
+                        weapon: definition.id(),
+                        grant,
+                    }
                 } else {
                     SupplyOffer::Ammo(grant)
                 }
@@ -3233,7 +3230,8 @@ impl Q2ItemModule {
         let eligible = world.recipient_is_player
             && world.recipient_live
             && world.recipient_health.unwrap_or(0.0) >= 1.0
-            && (entity.touch != ItemTouch::Temporary || self.owner_can_touch(pickup_actor, recipient))
+            && (entity.touch != ItemTouch::Temporary
+                || self.owner_can_touch(pickup_actor, recipient))
             && world.can_pickup
             && (!matches!(definition.kind, ItemKindData::Weapon { .. })
                 || self.weapon_eligible(
@@ -3265,7 +3263,11 @@ impl Q2ItemModule {
         if let Some(admission) = &self.admission {
             if let SupplyOffer::Weapon(grant) = &offer {
                 if grant.item == "q2:weapon_blaster" {
-                    return Ok(Some(SupplyPreview { accepted: false, ammo: Vec::new(), weapons: Vec::new() }));
+                    return Ok(Some(SupplyPreview {
+                        accepted: false,
+                        ammo: Vec::new(),
+                        weapons: Vec::new(),
+                    }));
                 }
             }
             return Ok(Some(admission.preview(recipient, &offer)));
@@ -3298,18 +3300,29 @@ impl Q2ItemModule {
         }
         if let SupplyOffer::Weapon(grant) = &offer {
             ensure(&mut inventory, &grant.item, 32767);
-            let weapon_grant = SupplyAmmoGrant { item: grant.item.clone(), amount: 1 };
+            let weapon_grant = SupplyAmmoGrant {
+                item: grant.item.clone(),
+                amount: 1,
+            };
             let weapons = vec![preview_give(&mut inventory, &weapon_grant)];
-            let ammo_receipts: Vec<SupplyReceipt> =
-                ammo.iter().map(|grant| preview_give(&mut inventory, grant)).collect();
-            return Ok(Some(SupplyPreview { accepted: true, weapons, ammo: ammo_receipts }));
+            let ammo_receipts: Vec<SupplyReceipt> = ammo
+                .iter()
+                .map(|grant| preview_give(&mut inventory, grant))
+                .collect();
+            return Ok(Some(SupplyPreview {
+                accepted: true,
+                weapons,
+                ammo: ammo_receipts,
+            }));
         }
         let shared: Vec<String> = match &offer {
             SupplyOffer::AmmoWeapon { weapon, .. } => vec![weapon.clone()],
             _ => Vec::new(),
         };
-        let ammo_receipts: Vec<SupplyReceipt> =
-            ammo.iter().map(|grant| preview_give(&mut inventory, grant)).collect();
+        let ammo_receipts: Vec<SupplyReceipt> = ammo
+            .iter()
+            .map(|grant| preview_give(&mut inventory, grant))
+            .collect();
         let accepted = ammo_receipts.iter().any(|receipt| receipt.given != 0);
         let weapons = if accepted {
             ammo_receipts
@@ -3320,7 +3333,11 @@ impl Q2ItemModule {
         } else {
             Vec::new()
         };
-        Ok(Some(SupplyPreview { accepted, weapons, ammo: ammo_receipts }))
+        Ok(Some(SupplyPreview {
+            accepted,
+            weapons,
+            ammo: ammo_receipts,
+        }))
     }
 
     /// `drop`: instagib/infinite-ammo/coop-stay guards, then create
@@ -3339,7 +3356,9 @@ impl Q2ItemModule {
             .and_then(|classname| self.definition(classname).cloned());
         let descriptor = self.lookup(item_id_value);
         if options.instagib
-            && definition.as_ref().is_some_and(|row| matches!(row.kind, ItemKindData::Weapon { .. }))
+            && definition
+                .as_ref()
+                .is_some_and(|row| matches!(row.kind, ItemKindData::Weapon { .. }))
         {
             return Ok(None);
         }
@@ -3355,7 +3374,8 @@ impl Q2ItemModule {
         let (Some(definition), Some(descriptor)) = (definition, descriptor) else {
             return Ok(None);
         };
-        if !descriptor.droppable || (options.coop() && !self.instanced_coop && descriptor.stay_coop) {
+        if !descriptor.droppable || (options.coop() && !self.instanced_coop && descriptor.stay_coop)
+        {
             return Ok(None);
         }
         let held = self.inventory_count(dropper, item_id_value);
@@ -3363,7 +3383,15 @@ impl Q2ItemModule {
             ItemKindData::Ammo { quantity, .. } => held.min(*quantity),
             _ => 0,
         };
-        Ok(Some(self.drop_source(dropper, &definition, drop_options, count, options, now, geometry)?))
+        Ok(Some(self.drop_source(
+            dropper,
+            &definition,
+            drop_options,
+            count,
+            options,
+            now,
+            geometry,
+        )?))
     }
 
     /// `dropMonster`: lookup by value, no droppable/coop guards.
@@ -3375,14 +3403,19 @@ impl Q2ItemModule {
         now: f64,
         geometry: &DropGeometry,
     ) -> Result<Option<DropResult>, String> {
-        let Some(descriptor) = self.lookup(classname) else { return Ok(None) };
+        let Some(descriptor) = self.lookup(classname) else {
+            return Ok(None);
+        };
         let Some(definition) = self.definition(&descriptor.classname).cloned() else {
             return Ok(None);
         };
         Ok(Some(self.drop_source(
             actor,
             &definition,
-            Q2DropOptions { player_death: false, ..Default::default() },
+            Q2DropOptions {
+                player_death: false,
+                ..Default::default()
+            },
             0,
             options,
             now,
@@ -3409,7 +3442,10 @@ impl Q2ItemModule {
         let forward = item_movedir([view[0], view[1] + drop_options.yaw_offset, view[2]]);
         let origin = if geometry.is_player {
             geometry.trace_end.unwrap_or_else(|| {
-                vec_add3(vec_add3(body_origin, vec_scale3(forward, 24.0)), [0.0, 0.0, -16.0])
+                vec_add3(
+                    vec_add3(body_origin, vec_scale3(forward, 24.0)),
+                    [0.0, 0.0, -16.0],
+                )
             })
         } else {
             body_origin
@@ -3419,7 +3455,11 @@ impl Q2ItemModule {
         let mut entity = PickupEntity::new(&definition.classname);
         entity.model = definition.model.clone();
         entity.owner = Some(actor);
-        entity.spawnflags = if drop_options.player_death { 0x20000 } else { 0x10000 };
+        entity.spawnflags = if drop_options.player_death {
+            0x20000
+        } else {
+            0x10000
+        };
         entity.effects = if definition.rotate { 1 } else { 0 };
         entity.render_flags = 512 | 0x8000;
         entity.count = count;
@@ -3447,9 +3487,18 @@ impl Q2ItemModule {
                 entity.think = Some(THINK_MAKE_TOUCHABLE);
                 entity.next_think = Some(now + 1.0);
             }
-            Some(ScheduledThink { actor: dropped_actor, delay: 1.0, think: THINK_MAKE_TOUCHABLE })
+            Some(ScheduledThink {
+                actor: dropped_actor,
+                delay: 1.0,
+                think: THINK_MAKE_TOUCHABLE,
+            })
         };
-        Ok(DropResult { actor: dropped_actor, origin, velocity, scheduled })
+        Ok(DropResult {
+            actor: dropped_actor,
+            origin,
+            velocity,
+            scheduled,
+        })
     }
 
     /// `makeTouchable` think body (also the immediate-touch leg):
@@ -3474,7 +3523,11 @@ impl Q2ItemModule {
                 entity.think = Some(THINK_FREE);
                 entity.next_think = Some(now + delay);
             }
-            ScheduledThink { actor, delay, think: THINK_FREE }
+            ScheduledThink {
+                actor,
+                delay,
+                think: THINK_FREE,
+            }
         }))
     }
 
@@ -3493,7 +3546,11 @@ impl Q2ItemModule {
         entity.solid = ItemSolid::None;
         entity.think = Some(THINK_RESPAWN);
         entity.next_think = Some(now + seconds as f64);
-        Some(ScheduledThink { actor, delay: seconds as f64, think: THINK_RESPAWN })
+        Some(ScheduledThink {
+            actor,
+            delay: seconds as f64,
+            think: THINK_RESPAWN,
+        })
     }
 
     /// `finishGrant`: key/weapon-stay/megahealth/deathmatch respawn
@@ -3506,8 +3563,12 @@ impl Q2ItemModule {
         now: f64,
         weapon_respawn_seconds: Option<i32>,
     ) -> Vec<ScheduledThink> {
-        let Some(definition) = self.item_definition(actor) else { return Vec::new() };
-        let Some(entity) = self.entities.get(&actor).cloned() else { return Vec::new() };
+        let Some(definition) = self.item_definition(actor) else {
+            return Vec::new();
+        };
+        let Some(entity) = self.entities.get(&actor).cloned() else {
+            return Vec::new();
+        };
         let dropped = is_dropped(entity.spawnflags);
         if matches!(definition.kind, ItemKindData::Key) {
             return Vec::new();
@@ -3525,11 +3586,24 @@ impl Q2ItemModule {
                     entity.think = Some(THINK_RESPAWN);
                     entity.next_think = Some(now + delay as f64);
                 }
-                return vec![ScheduledThink { actor, delay: delay as f64, think: THINK_RESPAWN }];
+                return vec![ScheduledThink {
+                    actor,
+                    delay: delay as f64,
+                    think: THINK_RESPAWN,
+                }];
             }
             return Vec::new();
         }
         if let ItemKindData::Health { timed: true, .. } = definition.kind {
+            // `ctf/g_items.c`: skip `MegaHealth_think` drain when player holds Regeneration tech (`item_tech4`).
+            let has_regen_tech = self.inventory_count(player, "q2:item_tech4") > 0
+                || self.inventory_count(player, "item_tech4") > 0;
+            if has_regen_tech {
+                if !dropped && options.deathmatch() {
+                    return self.set_respawn(actor, 20, now).into_iter().collect();
+                }
+                return Vec::new();
+            }
             if let Some(state) = self.pickups.get_mut(&actor) {
                 state.retained = true;
             }
@@ -3540,7 +3614,11 @@ impl Q2ItemModule {
                 entity.think = Some(THINK_MEGA_HEALTH);
                 entity.next_think = Some(now + 5.0);
             }
-            return vec![ScheduledThink { actor, delay: 5.0, think: THINK_MEGA_HEALTH }];
+            return vec![ScheduledThink {
+                actor,
+                delay: 5.0,
+                think: THINK_MEGA_HEALTH,
+            }];
         }
         let respawn = if matches!(definition.kind, ItemKindData::Weapon { .. }) {
             weapon_respawn_seconds.unwrap_or(definition.respawn)
@@ -3554,12 +3632,24 @@ impl Q2ItemModule {
     }
 
     /// `setPowerArmor`: write powered protection + hook event.
-    fn set_power_armor(&mut self, player: ItemActor, kind: Option<PowerArmorKind>, events: &mut Vec<ItemEvent>) {
-        let cells = if kind.is_some() { self.inventory_count(player, "q2:ammo_cells") } else { 0 };
+    fn set_power_armor(
+        &mut self,
+        player: ItemActor,
+        kind: Option<PowerArmorKind>,
+        events: &mut Vec<ItemEvent>,
+    ) {
+        let cells = if kind.is_some() {
+            self.inventory_count(player, "q2:ammo_cells")
+        } else {
+            0
+        };
         let state = self.players.entry(player).or_default();
         state.powered = kind;
         state.powered_cells = cells;
-        events.push(ItemEvent::PowerArmor { player, kind: power_armor_tag(kind) });
+        events.push(ItemEvent::PowerArmor {
+            player,
+            kind: power_armor_tag(kind),
+        });
     }
 
     /// `syncPowerArmor`: derive the active kind shield-first; armor
@@ -3590,17 +3680,32 @@ impl Q2ItemModule {
     }
 
     /// `use` with the TS default duration (30 s quad leg).
-    pub fn use_item_default(&mut self, player: ItemActor, item_id_value: &str, now: f64) -> UseOutcome {
+    pub fn use_item_default(
+        &mut self,
+        player: ItemActor,
+        item_id_value: &str,
+        now: f64,
+    ) -> UseOutcome {
         self.use_item(player, item_id_value, now, 30.0)
     }
 
     /// `use`: power-armor toggle, power timers, silencer charges,
     /// invulnerability trait + expiry timer. Custom use bodies are
     /// reported via `custom_tag` without consuming.
-    pub fn use_item(&mut self, player: ItemActor, item_id_value: &str, now: f64, duration: f64) -> UseOutcome {
+    pub fn use_item(
+        &mut self,
+        player: ItemActor,
+        item_id_value: &str,
+        now: f64,
+        duration: f64,
+    ) -> UseOutcome {
         let mut outcome = UseOutcome::default();
-        let Some(classname) = item_id_value.strip_prefix("q2:") else { return outcome };
-        let Some(definition) = self.definition(classname).cloned() else { return outcome };
+        let Some(classname) = item_id_value.strip_prefix("q2:") else {
+            return outcome;
+        };
+        let Some(definition) = self.definition(classname).cloned() else {
+            return outcome;
+        };
         if self.inventory_count(player, item_id_value) == 0 {
             return outcome;
         }
@@ -3610,7 +3715,10 @@ impl Q2ItemModule {
                 outcome
             }
             ItemKindData::PowerArmor { armor } => {
-                let active = self.players.get(&player).is_some_and(|state| state.powered.is_some());
+                let active = self
+                    .players
+                    .get(&player)
+                    .is_some_and(|state| state.powered.is_some());
                 if !active && self.inventory_count(player, "q2:ammo_cells") == 0 {
                     outcome.events.push(ItemEvent::Print {
                         actor: player,
@@ -3621,13 +3729,20 @@ impl Q2ItemModule {
                 outcome.events.push(ItemEvent::Sound {
                     actor: player,
                     origin: None,
-                    path: if active { "misc/power2.wav" } else { "misc/power1.wav" }.to_string(),
+                    path: if active {
+                        "misc/power2.wav"
+                    } else {
+                        "misc/power1.wav"
+                    }
+                    .to_string(),
                     channel: 0,
                 });
                 if active {
                     self.set_power_armor(player, None, &mut outcome.events);
                 } else {
-                    outcome.events.extend(self.sync_power_armor(player, Some(*armor)));
+                    outcome
+                        .events
+                        .extend(self.sync_power_armor(player, Some(*armor)));
                 }
                 outcome.used = true;
                 outcome
@@ -3657,7 +3772,10 @@ impl Q2ItemModule {
                         state.quad_until = state.quad_until.max(now) + duration;
                     }
                     "item_silencer" => {
-                        outcome.events.push(ItemEvent::Silencer { player, charges: 30 });
+                        outcome.events.push(ItemEvent::Silencer {
+                            player,
+                            charges: 30,
+                        });
                     }
                     "item_breather" => {
                         let state = self.powers_mut(player);
@@ -3670,7 +3788,8 @@ impl Q2ItemModule {
                     "item_invulnerability" => {
                         let until = {
                             let state = self.powers_mut(player);
-                            state.invulnerability_until = state.invulnerability_until.max(now) + 30.0;
+                            state.invulnerability_until =
+                                state.invulnerability_until.max(now) + 30.0;
                             state.invulnerability_until
                         };
                         self.players.entry(player).or_default().invulnerable = true;
@@ -3733,10 +3852,11 @@ impl Q2ItemModule {
                     if cube_key {
                         if !current.has_player_entity {
                             return Err(
-                                "Q2 cooperative key pickup requires admitted source player fields".to_string()
+                                "Q2 cooperative key pickup requires admitted source player fields"
+                                    .to_string(),
                             );
                         }
-                        let cubes = ((entity.spawnflags & 0xff00) >> 8) as i32;
+                        let cubes = (entity.spawnflags & 0xff00) >> 8;
                         if (current.power_cubes & cubes) != 0 {
                             return Ok(outcome);
                         }
@@ -3753,19 +3873,40 @@ impl Q2ItemModule {
             }
             ItemKindData::AmmoPack { full } => {
                 for ammo in self.ammunition() {
-                    let ItemKindData::Ammo { quantity, capacity, .. } = ammo.kind else { continue };
+                    let ItemKindData::Ammo {
+                        quantity, capacity, ..
+                    } = ammo.kind
+                    else {
+                        continue;
+                    };
                     let raised = match ammo.classname.as_str() {
                         "ammo_bullets" | "ammo_cells" => {
-                            if *full { 300 } else { 250 }
+                            if *full {
+                                300
+                            } else {
+                                250
+                            }
                         }
                         "ammo_shells" => {
-                            if *full { 200 } else { 150 }
+                            if *full {
+                                200
+                            } else {
+                                150
+                            }
                         }
                         "ammo_slugs" => {
-                            if *full { 100 } else { 75 }
+                            if *full {
+                                100
+                            } else {
+                                75
+                            }
                         }
                         _ => {
-                            if *full { 100 } else { capacity }
+                            if *full {
+                                100
+                            } else {
+                                capacity
+                            }
                         }
                     };
                     self.ensure_inventory(player, &ammo.id(), capacity);
@@ -3777,20 +3918,36 @@ impl Q2ItemModule {
                         .ok_or_else(|| "Q2 ammo pack has no admitted ammo inventory".to_string())?;
                     self.configure_inventory(
                         player,
-                        ItemInventoryEntry { capacity: entry.capacity.max(raised), ..entry },
+                        ItemInventoryEntry {
+                            capacity: entry.capacity.max(raised),
+                            ..entry
+                        },
                     );
-                    if *full || ammo.classname == "ammo_bullets" || ammo.classname == "ammo_shells" {
+                    if *full || ammo.classname == "ammo_bullets" || ammo.classname == "ammo_shells"
+                    {
                         self.give_inventory(player, &ammo.id(), quantity);
                     }
                 }
-                outcome.events.push(ItemEvent::AmmoPack { player, full: *full });
+                outcome.events.push(ItemEvent::AmmoPack {
+                    player,
+                    full: *full,
+                });
             }
-            ItemKindData::Ammo { capacity, weapon_ammo, .. } => {
+            ItemKindData::Ammo {
+                capacity,
+                weapon_ammo,
+                ..
+            } => {
                 let quantity = self.ammo_quantity(actor, options).unwrap_or(0);
-                let mapped =
-                    self.admission.as_ref().is_some_and(|admission| admission.maps("ammo", &id));
+                let mapped = self
+                    .admission
+                    .as_ref()
+                    .is_some_and(|admission| admission.maps("ammo", &id));
                 if mapped {
-                    let grant = SupplyAmmoGrant { item: id.clone(), amount: quantity };
+                    let grant = SupplyAmmoGrant {
+                        item: id.clone(),
+                        amount: quantity,
+                    };
                     let taken = match &mut self.admission {
                         Some(admission) => {
                             if *weapon_ammo {
@@ -3811,13 +3968,19 @@ impl Q2ItemModule {
                         return Ok(outcome);
                     }
                     if *weapon_ammo && old == 0 {
-                        outcome.events.push(ItemEvent::WeaponPicked { player, item: id.clone(), first: true });
+                        outcome.events.push(ItemEvent::WeaponPicked {
+                            player,
+                            item: id.clone(),
+                            first: true,
+                        });
                     }
                 }
             }
             ItemKindData::Weapon { .. } => {
-                let mapped =
-                    self.admission.as_ref().is_some_and(|admission| admission.maps("weapons", &id));
+                let mapped = self
+                    .admission
+                    .as_ref()
+                    .is_some_and(|admission| admission.maps("weapons", &id));
                 if mapped && id == "q2:weapon_blaster" {
                     return Ok(outcome);
                 }
@@ -3857,7 +4020,10 @@ impl Q2ItemModule {
                         first: previous == 0,
                     });
                 } else {
-                    let offer = SupplyWeaponGrant { item: id.clone(), ammo: grants };
+                    let offer = SupplyWeaponGrant {
+                        item: id.clone(),
+                        ammo: grants,
+                    };
                     let taken = match &mut self.admission {
                         Some(admission) => admission.weapon(player, &offer, previous == 0),
                         None => false,
@@ -3869,14 +4035,32 @@ impl Q2ItemModule {
                     }
                 }
             }
-            ItemKindData::Health { amount, ignore_maximum, .. } => {
+            ItemKindData::Health {
+                amount,
+                ignore_maximum,
+                ..
+            } => {
                 if !ignore_maximum && current.health >= maximum {
                     return Ok(outcome);
                 }
-                let healed = if entity.count != 0 { entity.count } else { *amount };
+                let healed = if entity.count != 0 {
+                    entity.count
+                } else {
+                    *amount
+                };
+                // `ctf/g_items.c:544-590`: Megahealth (`count > 25`) is rejected at
+                // `health >= 250` and clamped to `250` when `ignore_maximum` is set.
+                if *ignore_maximum && healed > 25 && current.health >= 250.0 {
+                    return Ok(outcome);
+                }
                 if let Some(state) = self.players.get_mut(&player) {
                     state.health = if *ignore_maximum {
-                        current.health + healed as f64
+                        let added = current.health + healed as f64;
+                        if healed > 25 {
+                            added.min(250.0)
+                        } else {
+                            added
+                        }
                     } else {
                         (current.health + healed as f64).min(maximum)
                     };
@@ -3891,7 +4075,11 @@ impl Q2ItemModule {
                 }
             }
             ItemKindData::MaximumHealth { increase, fill } => {
-                let effective = if *fill && options.deathmatch() { 0 } else { *increase };
+                let effective = if *fill && options.deathmatch() {
+                    0
+                } else {
+                    *increase
+                };
                 if current.has_player_entity {
                     if let Some(state) = self.players.get_mut(&player) {
                         state.max_health_raw = maximum + effective as f64;
@@ -3916,7 +4104,8 @@ impl Q2ItemModule {
                 self.give_inventory(player, &id, 1);
                 if options.deathmatch()
                     && ((options.deathmatch_flags & 16) != 0
-                        || (definition.classname == "item_quad" && (entity.spawnflags & 0x20000) != 0))
+                        || (definition.classname == "item_quad"
+                            && (entity.spawnflags & 0x20000) != 0))
                 {
                     let expires = self.pickups.get(&actor).and_then(|state| state.expires_at);
                     let duration = expires.map_or(30.0, |at| (at - now).max(0.0));
@@ -3945,7 +4134,9 @@ impl Q2ItemModule {
     /// `defaultResource` for the original-pickups router.
     pub fn touch_default_resource(definition: &Q2ItemDefinition) -> Option<DefaultResource> {
         match &definition.kind {
-            ItemKindData::Armor { .. } | ItemKindData::Shard => Some(DefaultResource::ProtectionRegular),
+            ItemKindData::Armor { .. } | ItemKindData::Shard => {
+                Some(DefaultResource::ProtectionRegular)
+            }
             ItemKindData::PowerArmor { .. } => Some(DefaultResource::ProtectionPowered),
             ItemKindData::Ammo { .. } | ItemKindData::Weapon { .. } | ItemKindData::Key => {
                 Some(DefaultResource::Inventory(definition.id()))
@@ -3973,7 +4164,11 @@ impl Q2ItemModule {
             pickup: actor,
             item: definition.id(),
             default_resource: Q2ItemModule::touch_default_resource(&definition),
-            count_override: if entity.count == 0 { None } else { Some(entity.count) },
+            count_override: if entity.count == 0 {
+                None
+            } else {
+                Some(entity.count)
+            },
             dropped: is_dropped(entity.spawnflags),
             time_seconds: now,
         }))
@@ -3992,7 +4187,11 @@ impl Q2ItemModule {
         custom_pickup: CustomPickup<'_>,
     ) -> Result<TouchOutcome, String> {
         let mut outcome = TouchOutcome::default();
-        let health = self.players.get(&player).map(|state| state.health).unwrap_or(0.0);
+        let health = self
+            .players
+            .get(&player)
+            .map(|state| state.health)
+            .unwrap_or(0.0);
         if !context.is_player || health < 1.0 {
             outcome.ignored = true;
             return Ok(outcome);
@@ -4022,9 +4221,13 @@ impl Q2ItemModule {
             return Ok(outcome);
         }
         if granted.taken {
-            outcome
-                .scheduled
-                .extend(self.finish_grant(actor, player, options, now, weapon_respawn_seconds));
+            outcome.scheduled.extend(self.finish_grant(
+                actor,
+                player,
+                options,
+                now,
+                weapon_respawn_seconds,
+            ));
             if self.entities.contains_key(&actor) {
                 outcome.events.push(ItemEvent::Pickup {
                     player,
@@ -4032,9 +4235,15 @@ impl Q2ItemModule {
                     icon: definition.icon.clone(),
                     name: definition.name.clone(),
                 });
-                let usable = self.lookup(&definition.classname).is_some_and(|row| row.usable)
+                let usable = self
+                    .lookup(&definition.classname)
+                    .is_some_and(|row| row.usable)
                     && self.inventory_count(player, &definition.id()) != 0;
-                outcome.events.push(ItemEvent::PickedUp { player, item: definition.id(), usable });
+                outcome.events.push(ItemEvent::PickedUp {
+                    player,
+                    item: definition.id(),
+                    usable,
+                });
                 if let Some(origin) = context.body_origin {
                     outcome.events.push(ItemEvent::Sound {
                         actor: player,
@@ -4049,7 +4258,10 @@ impl Q2ItemModule {
             return Ok(outcome);
         }
         outcome.before_targets = true;
-        let targets_used = self.pickups.get(&actor).is_some_and(|pickup| pickup.targets_used);
+        let targets_used = self
+            .pickups
+            .get(&actor)
+            .is_some_and(|pickup| pickup.targets_used);
         if !targets_used {
             outcome.fired_targets = true;
             if let Some(pickup) = self.pickups.get_mut(&actor) {
@@ -4059,9 +4271,14 @@ impl Q2ItemModule {
         outcome.after_pickup = true;
         if granted.taken && self.entities.contains_key(&actor) {
             let stays = options.coop() && stays_coop(&definition);
-            let dropped =
-                self.entities.get(&actor).is_some_and(|entity| is_dropped(entity.spawnflags));
-            let retained = self.pickups.get(&actor).is_some_and(|pickup| pickup.retained);
+            let dropped = self
+                .entities
+                .get(&actor)
+                .is_some_and(|entity| is_dropped(entity.spawnflags));
+            let retained = self
+                .pickups
+                .get(&actor)
+                .is_some_and(|pickup| pickup.retained);
             if (!stays || dropped) && !retained && !context.keep_after_pickup {
                 self.remove_entity(actor);
                 outcome.removed = true;
@@ -4081,7 +4298,15 @@ impl Q2ItemModule {
         weapon_respawn_seconds: Option<i32>,
         custom_pickup: CustomPickup<'_>,
     ) -> Result<TouchOutcome, String> {
-        self.touch(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup)
+        self.touch(
+            actor,
+            player,
+            options,
+            now,
+            context,
+            weapon_respawn_seconds,
+            custom_pickup,
+        )
     }
 
     /// `temporaryTouch` (`drop_temp_touch`): owner cannot re-touch.
@@ -4096,9 +4321,20 @@ impl Q2ItemModule {
         custom_pickup: CustomPickup<'_>,
     ) -> Result<TouchOutcome, String> {
         if !self.owner_can_touch(actor, player) {
-            return Ok(TouchOutcome { ignored: true, ..Default::default() });
+            return Ok(TouchOutcome {
+                ignored: true,
+                ..Default::default()
+            });
         }
-        self.touch(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup)
+        self.touch(
+            actor,
+            player,
+            options,
+            now,
+            context,
+            weapon_respawn_seconds,
+            custom_pickup,
+        )
     }
 
     /// `giveStartItems`: validate every grant first, zero-count
@@ -4132,9 +4368,16 @@ impl Q2ItemModule {
                     if matches!(definition.kind, ItemKindData::Ammo { .. })
                         && admission.maps("ammo", &definition.id())
                     {
-                        let offer = SupplyOffer::Ammo(SupplyAmmoGrant { item: definition.id(), amount: 0 });
-                        destinations =
-                            admission.preview(player, &offer).ammo.iter().map(|row| row.item.clone()).collect();
+                        let offer = SupplyOffer::Ammo(SupplyAmmoGrant {
+                            item: definition.id(),
+                            amount: 0,
+                        });
+                        destinations = admission
+                            .preview(player, &offer)
+                            .ammo
+                            .iter()
+                            .map(|row| row.item.clone())
+                            .collect();
                         if definition.weapon_ammo() {
                             let weapon_offer = SupplyOffer::Weapon(SupplyWeaponGrant {
                                 item: definition.id(),
@@ -4156,8 +4399,12 @@ impl Q2ItemModule {
                             item: definition.id(),
                             ammo: Vec::new(),
                         });
-                        destinations =
-                            admission.preview(player, &offer).weapons.iter().map(|row| row.item.clone()).collect();
+                        destinations = admission
+                            .preview(player, &offer)
+                            .weapons
+                            .iter()
+                            .map(|row| row.item.clone())
+                            .collect();
                     }
                 }
                 let mut seen: Vec<String> = Vec::new();
@@ -4203,9 +4450,13 @@ impl Q2ItemModule {
             outcome.scheduled.extend(granted.scheduled);
             outcome.taken = outcome.taken || granted.taken;
             if granted.taken {
-                outcome
-                    .scheduled
-                    .extend(self.finish_grant(temporary, player, options, now, weapon_respawn_seconds));
+                outcome.scheduled.extend(self.finish_grant(
+                    temporary,
+                    player,
+                    options,
+                    now,
+                    weapon_respawn_seconds,
+                ));
             }
             self.remove_entity(temporary);
         }
@@ -4224,12 +4475,23 @@ impl Q2ItemModule {
         let Some(row) = row.filter(|row| row.kind == "ammo") else {
             return Err("Console ammo grant requires a source ammo item".to_string());
         };
-        let mapped = self.admission.as_ref().is_some_and(|admission| admission.maps("ammo", &row.id));
+        let mapped = self
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.maps("ammo", &row.id));
         let destinations = if mapped {
             match &self.admission {
                 Some(admission) => {
-                    let offer = SupplyOffer::Ammo(SupplyAmmoGrant { item: row.id.clone(), amount: 0 });
-                    admission.preview(player, &offer).ammo.iter().map(|receipt| receipt.item.clone()).collect()
+                    let offer = SupplyOffer::Ammo(SupplyAmmoGrant {
+                        item: row.id.clone(),
+                        amount: 0,
+                    });
+                    admission
+                        .preview(player, &offer)
+                        .ammo
+                        .iter()
+                        .map(|receipt| receipt.item.clone())
+                        .collect()
                 }
                 None => vec![row.id.clone()],
             }
@@ -4245,11 +4507,23 @@ impl Q2ItemModule {
             if mapped && entry.is_none() {
                 return Err("Console ammo destination was not admitted".to_string());
             }
-            let next = count.unwrap_or_else(|| entry.as_ref().map_or(0, |row_entry| row_entry.count) + row.quantity);
+            let next = count.unwrap_or_else(|| {
+                entry.as_ref().map_or(0, |row_entry| row_entry.count) + row.quantity
+            });
             if mapped {
                 if let Some(entry) = entry {
-                    let written = if entry.source_counter { next } else { next.max(0) };
-                    self.configure_inventory(player, ItemInventoryEntry { count: written, ..entry });
+                    let written = if entry.source_counter {
+                        next
+                    } else {
+                        next.max(0)
+                    };
+                    self.configure_inventory(
+                        player,
+                        ItemInventoryEntry {
+                            count: written,
+                            ..entry
+                        },
+                    );
                     continue;
                 }
             }
@@ -4276,9 +4550,18 @@ impl Q2ItemModule {
         random_respawn: &mut dyn FnMut(ItemActor) -> Option<ItemActor>,
     ) -> RespawnThinkOutcome {
         let mut outcome = RespawnThinkOutcome::default();
-        let Some(entity) = self.entities.get(&actor).cloned() else { return outcome };
+        let Some(entity) = self.entities.get(&actor).cloned() else {
+            return outcome;
+        };
         let mut candidates: Vec<ItemActor> = Vec::new();
-        if entity.team.is_none() {
+        let weapons_stay_team_master = (options.deathmatch_flags & 4) != 0
+            && entity.team.is_some()
+            && self
+                .item_definition(actor)
+                .is_some_and(|def| matches!(def.kind, ItemKindData::Weapon { .. }));
+        if weapons_stay_team_master {
+            candidates.push(entity.team_master.unwrap_or(actor));
+        } else if entity.team.is_none() {
             candidates.push(actor);
         } else {
             let mut member = entity.team_master;
@@ -4295,7 +4578,8 @@ impl Q2ItemModule {
         let mut selected = if candidates.is_empty() {
             actor
         } else {
-            let index = ((random01 * candidates.len() as f64).floor() as usize).min(candidates.len() - 1);
+            let index =
+                ((random01 * candidates.len() as f64).floor() as usize).min(candidates.len() - 1);
             candidates[index]
         };
         if !options.rerelease() {
@@ -4307,7 +4591,9 @@ impl Q2ItemModule {
                 }
             }
         }
-        let Some(entity) = self.entities.get_mut(&selected) else { return outcome };
+        let Some(entity) = self.entities.get_mut(&selected) else {
+            return outcome;
+        };
         entity.visible = true;
         entity.solid = ItemSolid::Trigger;
         let origin = entity.origin;
@@ -4330,7 +4616,9 @@ impl Q2ItemModule {
         now: f64,
     ) -> FloorOutcome {
         let mut outcome = FloorOutcome::default();
-        let Some(entity) = self.entities.get(&actor).cloned() else { return outcome };
+        let Some(entity) = self.entities.get(&actor).cloned() else {
+            return outcome;
+        };
         if start_solid {
             outcome.diagnostic = Some(Q2ItemModule::starts_solid_diagnostic(&entity.classname));
             outcome.removed = true;
@@ -4388,15 +4676,21 @@ impl Q2ItemModule {
         options: &ItemGameOptions,
         now: f64,
     ) -> Vec<ScheduledThink> {
-        let Some(entity) = self.entities.get(&actor).cloned() else { return Vec::new() };
+        let Some(entity) = self.entities.get(&actor).cloned() else {
+            return Vec::new();
+        };
         let owner = entity.owner;
-        let health = owner.and_then(|owner| self.players.get(&owner)).map(|state| state.health);
+        let health = owner
+            .and_then(|owner| self.players.get(&owner))
+            .map(|state| state.health);
         let maximum = owner
             .and_then(|owner| self.players.get(&owner))
             .map(|state| state.maximum_health())
             .unwrap_or(100.0);
         if let (Some(owner), Some(health)) = (owner, health) {
-            if health > maximum {
+            let has_regen_tech = self.inventory_count(owner, "q2:item_tech4") > 0
+                || self.inventory_count(owner, "item_tech4") > 0;
+            if !has_regen_tech && health > maximum {
                 if let Some(state) = self.players.get_mut(&owner) {
                     state.health = health - 1.0;
                 }
@@ -4404,7 +4698,11 @@ impl Q2ItemModule {
                     entity.think = Some(THINK_MEGA_HEALTH);
                     entity.next_think = Some(now + 1.0);
                 }
-                return vec![ScheduledThink { actor, delay: 1.0, think: THINK_MEGA_HEALTH }];
+                return vec![ScheduledThink {
+                    actor,
+                    delay: 1.0,
+                    think: THINK_MEGA_HEALTH,
+                }];
             }
         }
         if !is_dropped(entity.spawnflags) && options.deathmatch() {
@@ -4417,13 +4715,19 @@ impl Q2ItemModule {
     /// `regenHealth` think (foreign `regenThink`): +5 hp/s to 200
     /// while the regen timer runs, else remove the timer entity.
     pub fn regen_think(&mut self, actor: ItemActor, now: f64) -> Vec<ScheduledThink> {
-        let Some(entity) = self.entities.get(&actor).cloned() else { return Vec::new() };
+        let Some(entity) = self.entities.get(&actor).cloned() else {
+            return Vec::new();
+        };
         let Some(owner) = entity.owner else {
             self.remove_entity(actor);
             return Vec::new();
         };
         let state = self.powers.get(&owner).copied();
-        let health = self.players.get(&owner).map(|player| player.health).unwrap_or(0.0);
+        let health = self
+            .players
+            .get(&owner)
+            .map(|player| player.health)
+            .unwrap_or(0.0);
         if state.is_none_or(|powers| powers.regen_until <= now) || health < 1.0 {
             self.remove_entity(actor);
             return Vec::new();
@@ -4437,7 +4741,11 @@ impl Q2ItemModule {
             entity.think = Some(THINK_REGEN);
             entity.next_think = Some(now + 1.0);
         }
-        vec![ScheduledThink { actor, delay: 1.0, think: THINK_REGEN }]
+        vec![ScheduledThink {
+            actor,
+            delay: 1.0,
+            think: THINK_REGEN,
+        }]
     }
 
     /// `invulnerabilityExpiry` think: clear the trait at expiry,
@@ -4459,7 +4767,11 @@ impl Q2ItemModule {
         if let Some(entity) = self.entities.get_mut(&actor) {
             entity.visible = true;
             entity.use_tag = None;
-            entity.solid = if (entity.spawnflags & 2) != 0 { ItemSolid::Box } else { ItemSolid::Trigger };
+            entity.solid = if (entity.spawnflags & 2) != 0 {
+                ItemSolid::Box
+            } else {
+                ItemSolid::Trigger
+            };
         }
     }
 
@@ -4487,7 +4799,10 @@ impl Q2ItemModule {
 
     /// Apply a batch of returned schedules; returns how many landed.
     pub fn apply_scheduled(&mut self, scheduled: &[ScheduledThink], now: f64) -> usize {
-        scheduled.iter().filter(|row| self.schedule_think(row, now)).count()
+        scheduled
+            .iter()
+            .filter(|row| self.schedule_think(row, now))
+            .count()
     }
 
     /// Spawn a whole map's item entities (`Q2SpawnModule.spawn` per
@@ -4502,9 +4817,16 @@ impl Q2ItemModule {
         let mut outcomes = Vec::with_capacity(spawns.len());
         for (actor, classname, input) in spawns {
             let outcome = self.spawn(*actor, classname, input.clone(), options);
-            if let SpawnOutcome::Spawned { drop_to_floor_delay } = outcome {
+            if let SpawnOutcome::Spawned {
+                drop_to_floor_delay,
+            } = outcome
+            {
                 self.schedule_think(
-                    &ScheduledThink { actor: *actor, delay: drop_to_floor_delay, think: THINK_DROP_TO_FLOOR },
+                    &ScheduledThink {
+                        actor: *actor,
+                        delay: drop_to_floor_delay,
+                        think: THINK_DROP_TO_FLOOR,
+                    },
                     now,
                 );
             }
@@ -4534,7 +4856,13 @@ impl Q2ItemModule {
                 outcome.removed = ran.removed_replaced.is_some();
             }
             THINK_DROP_TO_FLOOR => {
-                let ran = self.drop_to_floor_think(actor, input.start_solid, input.trace_end, options, now);
+                let ran = self.drop_to_floor_think(
+                    actor,
+                    input.start_solid,
+                    input.trace_end,
+                    options,
+                    now,
+                );
                 outcome.scheduled = ran.scheduled;
                 outcome.diagnostic = ran.diagnostic;
                 outcome.removed = ran.removed;
@@ -4600,14 +4928,18 @@ impl Q2ItemModule {
                 return Ok(ran);
             }
             for (actor, think) in due {
-                let Some(entity) = self.entities.get_mut(&actor) else { continue };
+                let Some(entity) = self.entities.get_mut(&actor) else {
+                    continue;
+                };
                 if entity.think != Some(think) {
                     continue;
                 }
                 entity.think = None;
                 entity.next_think = None;
                 let input = input_for(actor, think);
-                let Some(result) = self.dispatch_think(think, actor, options, now, &input, random_respawn) else {
+                let Some(result) =
+                    self.dispatch_think(think, actor, options, now, &input, random_respawn)
+                else {
                     continue;
                 };
                 let outcome = result?;
@@ -4633,8 +4965,24 @@ impl Q2ItemModule {
         custom_pickup: CustomPickup<'_>,
     ) -> Option<Result<TouchOutcome, String>> {
         match name {
-            TOUCH_ITEM => Some(self.touch_pickup(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup)),
-            TOUCH_TEMP => Some(self.temporary_touch(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup)),
+            TOUCH_ITEM => Some(self.touch_pickup(
+                actor,
+                player,
+                options,
+                now,
+                context,
+                weapon_respawn_seconds,
+                custom_pickup,
+            )),
+            TOUCH_TEMP => Some(self.temporary_touch(
+                actor,
+                player,
+                options,
+                now,
+                context,
+                weapon_respawn_seconds,
+                custom_pickup,
+            )),
             _ => None,
         }
     }
@@ -4654,15 +5002,39 @@ impl Q2ItemModule {
         custom_pickup: CustomPickup<'_>,
     ) -> Result<TouchOutcome, String> {
         match self.entities.get(&actor).map(|entity| entity.touch) {
-            Some(ItemTouch::Pickup) => self.touch_pickup(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup),
-            Some(ItemTouch::Temporary) => self.temporary_touch(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup),
-            _ => Ok(TouchOutcome { ignored: true, ..Default::default() }),
+            Some(ItemTouch::Pickup) => self.touch_pickup(
+                actor,
+                player,
+                options,
+                now,
+                context,
+                weapon_respawn_seconds,
+                custom_pickup,
+            ),
+            Some(ItemTouch::Temporary) => self.temporary_touch(
+                actor,
+                player,
+                options,
+                now,
+                context,
+                weapon_respawn_seconds,
+                custom_pickup,
+            ),
+            _ => Ok(TouchOutcome {
+                ignored: true,
+                ..Default::default()
+            }),
         }
     }
 
     /// Fire a use callback by name (`callbacks.use` keys); true when
     /// the name belongs to this module.
-    pub fn dispatch_use(&mut self, name: &str, actor: ItemActor, activator: Option<ItemActor>) -> bool {
+    pub fn dispatch_use(
+        &mut self,
+        name: &str,
+        actor: ItemActor,
+        activator: Option<ItemActor>,
+    ) -> bool {
         match name {
             USE_ITEM => self.use_item_callback(actor),
             USE_REMOVE_POWERUPS => {

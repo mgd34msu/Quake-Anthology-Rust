@@ -87,13 +87,33 @@ pub struct Q3MotionResult {
 /// angles through `q3ViewAngles` with the intermission types.
 pub fn update_view_angles(state: &mut Q3Motion, command: &Q3Command) {
     let (angles, delta) = crate::q3_view::q3_view_angles(
-        [command.angles.x as f64, command.angles.y as f64, command.angles.z as f64],
-        [state.delta_angles.x as f64, state.delta_angles.y as f64, state.delta_angles.z as f64],
-        [state.view_angles.x as f64, state.view_angles.y as f64, state.view_angles.z as f64],
+        [
+            command.angles.x as f64,
+            command.angles.y as f64,
+            command.angles.z as f64,
+        ],
+        [
+            state.delta_angles.x as f64,
+            state.delta_angles.y as f64,
+            state.delta_angles.z as f64,
+        ],
+        [
+            state.view_angles.x as f64,
+            state.view_angles.y as f64,
+            state.view_angles.z as f64,
+        ],
         state.health as f64,
         state.pm_type,
         &[5, 6],
     );
-    state.view_angles = Vec3 { x: angles[0] as f32, y: angles[1] as f32, z: angles[2] as f32 };
-    state.delta_angles = Vec3 { x: delta[0] as f32, y: delta[1] as f32, z: delta[2] as f32 };
+    state.view_angles = Vec3 {
+        x: angles[0] as f32,
+        y: angles[1] as f32,
+        z: angles[2] as f32,
+    };
+    state.delta_angles = Vec3 {
+        x: delta[0] as f32,
+        y: delta[1] as f32,
+        z: delta[2] as f32,
+    };
 }

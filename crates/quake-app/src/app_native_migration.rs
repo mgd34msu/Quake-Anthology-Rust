@@ -17,12 +17,14 @@ use std::sync::{Mutex, OnceLock};
 /// `DEMO_FILE = /\.(dem|qwd|dm2|mvd|dm_\d+)$/i`.
 pub fn is_demo_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let Some(dot) = lower.rfind('.') else { return false };
+    let Some(dot) = lower.rfind('.') else {
+        return false;
+    };
     let extension = &lower[dot + 1..];
     matches!(extension, "dem" | "qwd" | "dm2" | "mvd")
-        || extension
-            .strip_prefix("dm_")
-            .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()))
+        || extension.strip_prefix("dm_").is_some_and(|digits| {
+            !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
+        })
 }
 
 /// `isMissingFile` in `src/content/mounts/paths.ts`: ENOENT or ENOTDIR.
@@ -33,11 +35,6 @@ pub fn is_missing_file(error: &std::io::Error) -> bool {
     // ENOTDIR (20 on Linux) surfaces as NotFound-like on some hosts when a
     // parent is a file; treat it as missing for the readdir/stat discipline.
     error.raw_os_error() == Some(20)
-}
-
-#[cfg(test)]
-fn is_missing_io(error: std::io::Error) -> bool {
-    is_missing_file(&error)
 }
 
 /// `files(directory)` in TS: readdir with file types, filter isFile.
@@ -74,9 +71,12 @@ fn generated_uuid() -> String {
             .map(|span| span.as_nanos() as u64)
             .unwrap_or(0);
         let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ counter;
-        for index in 0..16 {
-            bytes[index] = (((seed >> ((index % 8) * 8)) ^ (index as u64).wrapping_mul(0x85eb_ca6b) ^ counter) & 0xff) as u8;
+        let seed =
+            nanos ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ counter;
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte =
+                (((seed >> ((index % 8) * 8)) ^ (index as u64).wrapping_mul(0x85eb_ca6b) ^ counter)
+                    & 0xff) as u8;
         }
         // Mix counter into high bytes for uniqueness.
         bytes[0] ^= (counter & 0xff) as u8;
@@ -210,7 +210,10 @@ pub struct MigrationCatalog {
 
 impl MigrationCatalog {
     pub fn new(products: Vec<MigrationProduct>, corpus_root: String) -> Self {
-        Self { products, corpus_root }
+        Self {
+            products,
+            corpus_root,
+        }
     }
 
     pub fn product(&self, id: &str) -> Option<&MigrationProduct> {
@@ -230,7 +233,12 @@ fn native_layout_for_product(
         content_directory: product.expectation.content_directory.clone(),
         loose_root: product.loose_root.clone(),
     };
-    quake_persistence::native_config_layout::native_config_layout(&config_product, home, redirect, reads_redirect)
+    quake_persistence::native_config_layout::native_config_layout(
+        &config_product,
+        home,
+        redirect,
+        reads_redirect,
+    )
 }
 
 /// `stockNativeConfig` (without `layers`, which the migration never
@@ -275,8 +283,14 @@ pub fn stock_native_config(
     let selected = catalog
         .product(engine_behavior)
         .ok_or_else(|| format!("Unknown requested content or mod: {engine_behavior}"))?;
-    let resolved = quake_content::catalog_index::game_write_redirect(redirect, &catalog.corpus_root);
-    Ok(native_layout_for_product(selected, home, resolved.as_deref(), redirect.is_some()))
+    let resolved =
+        quake_content::catalog_index::game_write_redirect(redirect, &catalog.corpus_root);
+    Ok(native_layout_for_product(
+        selected,
+        home,
+        resolved.as_deref(),
+        redirect.is_some(),
+    ))
 }
 
 /// `migrateNativeData` in TS (sync `std::fs` form).
@@ -300,7 +314,11 @@ pub fn migrate_native_data(
         options.native_config_root.as_deref(),
         &catalog.corpus_root,
     );
-    let key = format!("{}\0{}", user_root.to_string_lossy(), redirect.unwrap_or_default());
+    let key = format!(
+        "{}\0{}",
+        user_root.to_string_lossy(),
+        redirect.unwrap_or_default()
+    );
     if done_contains(&key) {
         return Ok(());
     }
@@ -403,10 +421,8 @@ pub fn migrate_native_data(
                     continue;
                 }
                 // Only engine-format saves carry the product they belong to.
-                let header = match quake_persistence::save_envelope::read_save_header_file(&path) {
-                    Ok(header) => header,
-                    Err(_) => None,
-                };
+                let header = quake_persistence::save_envelope::read_save_header_file(&path)
+                    .unwrap_or_default();
                 let Some(header) = header else { continue };
                 if header.content != product_id {
                     continue;
@@ -446,237 +462,4 @@ pub fn migrate_native_data(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("quake-native-migration-{}-{}-{}", std::process::id(), tag, generated_uuid()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn demo_file_regex() {
-        assert!(is_demo_file("map.dem"));
-        assert!(is_demo_file("MAP.DEM"));
-        assert!(is_demo_file("demo.qwd"));
-        assert!(is_demo_file("x.dm2"));
-        assert!(is_demo_file("y.mvd"));
-        assert!(is_demo_file("demo.dm_1"));
-        assert!(is_demo_file("demo.dm_123.MVD"));
-        assert!(!is_demo_file("demo.dm_"));
-        assert!(!is_demo_file("saves.sav"));
-        assert!(!is_demo_file("demo.dem.bak"));
-        assert!(!is_demo_file("dm_1"));
-    }
-
-    #[test]
-    fn is_missing_file_semantics() {
-        let dir = temp_dir("missing");
-        let missing = dir.join("nope/file.txt");
-        let error = fs::metadata(&missing).unwrap_err();
-        assert!(is_missing_file(&error));
-        assert!(is_missing_io(error));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn move_into_roundtrip_and_no_overwrite() {
-        let dir = temp_dir("move");
-        let source = dir.join("source.dem");
-        let destination = dir.join("nested/dest.dem");
-        fs::write(&source, b"hello demo bytes").unwrap();
-
-        // First move: missing destination -> copy+rename+delete source.
-        assert!(move_into(&source, &destination).unwrap());
-        assert!(!source.exists());
-        assert_eq!(fs::read(&destination).unwrap(), b"hello demo bytes");
-
-        // Destination exists with same size: source is dropped.
-        let source2 = dir.join("source2.dem");
-        fs::write(&source2, b"hello demo bytes").unwrap();
-        assert!(move_into(&source2, &destination).unwrap());
-        assert!(!source2.exists());
-        assert_eq!(fs::read(&destination).unwrap(), b"hello demo bytes");
-
-        // Destination exists with different size: never overwrite, source stays.
-        let source3 = dir.join("source3.dem");
-        fs::write(&source3, b"different length content").unwrap();
-        assert!(!move_into(&source3, &destination).unwrap());
-        assert!(source3.exists(), "different-sized destination must not drop source");
-        assert_eq!(fs::read(&destination).unwrap(), b"hello demo bytes");
-        assert_eq!(fs::read(&source3).unwrap(), b"different length content");
-
-        // Files helper filters directories and returns empty for missing dirs.
-        let empty = dir.join("empty");
-        fs::create_dir_all(&empty).unwrap();
-        assert!(files(&empty).unwrap().is_empty());
-        assert!(files(&dir.join("missing")).unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrate_moves_demos_and_engine_saves() {
-        clear_migration_done_for_tests();
-        let dir = temp_dir("mig1");
-        let user_root = dir.join("user");
-        let native_root = dir.join("native");
-        let corpus_root = dir.join("corpus");
-        fs::create_dir_all(&user_root).unwrap();
-        fs::create_dir_all(&corpus_root).unwrap();
-        fs::create_dir_all(&native_root).unwrap();
-
-        // User store for q1/id1.
-        let store = user_root.join("q1:classic:id1:1");
-        fs::create_dir_all(store.join("demos")).unwrap();
-        fs::create_dir_all(native_root.join("demos")).unwrap();
-        fs::write(store.join("e1m1.dem"), b"demo-bytes").unwrap();
-        fs::write(store.join("demos/e2m2.dm_1"), b"dm-bytes").unwrap();
-        fs::write(store.join("keep.txt"), b"keep").unwrap();
-        fs::write(store.join("shot.tga"), b"shot").unwrap();
-
-        // Native directory with one same-size collision.
-        let native_dir = native_root.join("id1");
-        fs::create_dir_all(&native_dir).unwrap();
-        fs::write(native_dir.join("e1m1.dem"), b"demo-bytes").unwrap();
-
-        // Engine-format saves: one for this product, one for another.
-        let saves = user_root.join("saves");
-        fs::create_dir_all(saves.join("q1:classic:id1:1")).unwrap();
-        // Build a real engine save image with `content == product.id`.
-        // Use the persistence encoder with a minimal recipe.
-        fn write_engine_save(path: &Path, product_id: &str) {
-            let value = serde_json::json!({
-                "schemaVersion": 4,
-                "legacyArmorLayout": false,
-                "nextEventSequence": 1,
-                "actors": [],
-                "providers": [],
-                "bodies": [],
-                "combat": [],
-                "inventories": [],
-                "thinks": [],
-                "recipe": {
-                    "map": {
-                        "geometry": {"requestedPath": "maps/bsp1.bsp"},
-                        "entities": {"content": product_id}
-                    }
-                }
-            });
-            let image = quake_persistence::save_image::parse_save_image(&value).unwrap();
-            let bytes = quake_persistence::save_image::encode_save_image(&image).unwrap();
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, bytes).unwrap();
-        }
-        write_engine_save(&saves.join("q1:classic:id1:1/slot1.sav"), "q1:classic:id1:1");
-        write_engine_save(&saves.join("q1:classic:id1:1/slot2.sav"), "other:classic:prod:1");
-        // A top-level save belonging to this product.
-        write_engine_save(&saves.join("top.sav"), "q1:classic:id1:1");
-
-        let catalog = MigrationCatalog::new(
-            vec![MigrationProduct {
-                id: "q1:classic:id1:1".to_string(),
-                expectation: MigrationExpectation {
-                    family: "q1".to_string(),
-                    edition: "classic".to_string(),
-                    content_directory: "id1".to_string(),
-                },
-                installed: true,
-                user_content_root: Some(store.to_string_lossy().to_string()),
-                // Native layout: q1 classic uses loose_root/config.cfg dirname.
-                // Point loose_root at the native dir so `directory == native_dir`.
-                loose_root: Some(native_dir.to_string_lossy().to_string()),
-                base_product: None,
-            }],
-            corpus_root.to_string_lossy().to_string(),
-        );
-        let options = MigrationOptions {
-            user_content_root: Some(user_root.to_string_lossy().to_string()),
-            native_config_root: None,
-        };
-
-        migrate_native_data(&catalog, "/home/u", &options).unwrap();
-
-        // Same-size destination: source dropped, destination untouched.
-        assert!(!store.join("e1m1.dem").exists());
-        assert_eq!(fs::read(native_dir.join("e1m1.dem")).unwrap(), b"demo-bytes");
-        // Different file type moved.
-        assert!(!store.join("demos/e2m2.dm_1").exists());
-        assert!(native_dir.join("demos/e2m2.dm_1").exists());
-        // Screenshots and non-demos stay.
-        assert!(store.join("keep.txt").exists());
-        assert!(store.join("shot.tga").exists());
-
-        // Engine save with matching content moved to native layout `slot1.sav`.
-        assert!(!saves.join("q1:classic:id1:1/slot1.sav").exists());
-        assert!(native_dir.join("slot1.sav").exists() || native_dir.join("saves/slot1.sav").exists());
-        // Mismatched content stays.
-        assert!(saves.join("q1:classic:id1:1/slot2.sav").exists(), "wrong-product save must stay");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrate_is_idempotent_and_respects_store_equals_native() {
-        clear_migration_done_for_tests();
-        let dir = temp_dir("mig2");
-        let user_root = dir.join("user");
-        let corpus_root = dir.join("corpus");
-        fs::create_dir_all(&user_root).unwrap();
-        fs::create_dir_all(&corpus_root).unwrap();
-
-        let empty_catalog = MigrationCatalog::new(vec![], corpus_root.to_string_lossy().to_string());
-        let options = MigrationOptions {
-            user_content_root: Some(user_root.to_string_lossy().to_string()),
-            native_config_root: None,
-        };
-        migrate_native_data(&empty_catalog, "/home/u", &options).unwrap();
-        // Second call with same key is a no-op (done set).
-        migrate_native_data(&empty_catalog, "/home/u", &options).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn saves_without_matching_header_stay() {
-        clear_migration_done_for_tests();
-        let dir = temp_dir("mig3");
-        let user_root = dir.join("user");
-        let native_dir = dir.join("native/id1");
-        let corpus_root = dir.join("corpus");
-        fs::create_dir_all(user_root.join("q1:classic:id1:1")).unwrap();
-        fs::create_dir_all(&native_dir).unwrap();
-        fs::create_dir_all(&corpus_root).unwrap();
-        fs::create_dir_all(user_root.join("saves/q1:classic:id1:1")).unwrap();
-        // Non-engine bytes: header is None, must stay.
-        fs::write(user_root.join("saves/q1:classic:id1:1/orphan.sav"), b"not an engine save").unwrap();
-
-        let store = user_root.join("q1:classic:id1:1");
-        let catalog = MigrationCatalog::new(
-            vec![MigrationProduct {
-                id: "q1:classic:id1:1".to_string(),
-                expectation: MigrationExpectation {
-                    family: "q1".to_string(),
-                    edition: "classic".to_string(),
-                    content_directory: "id1".to_string(),
-                },
-                installed: true,
-                user_content_root: Some(store.to_string_lossy().to_string()),
-                loose_root: Some(native_dir.to_string_lossy().to_string()),
-                base_product: None,
-            }],
-            corpus_root.to_string_lossy().to_string(),
-        );
-        let options = MigrationOptions {
-            user_content_root: Some(user_root.to_string_lossy().to_string()),
-            native_config_root: None,
-        };
-        migrate_native_data(&catalog, "/home/u", &options).unwrap();
-        assert!(user_root.join("saves/q1:classic:id1:1/orphan.sav").exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

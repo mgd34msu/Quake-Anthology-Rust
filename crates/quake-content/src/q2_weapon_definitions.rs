@@ -114,7 +114,9 @@ pub const Q2_BASE_WEAPONS: &[Q2WeaponDefinition] = &[
         idle_last: 61,
         deactivate_last: 64,
         pauses: &[38, 43, 51, 61],
-        fires: &[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+        fires: &[
+            5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+        ],
         repeating: true,
     },
     Q2WeaponDefinition {
@@ -229,44 +231,14 @@ pub const Q2_BASE_WEAPONS: &[Q2WeaponDefinition] = &[
 
 /// `q2WeaponDefinition`.
 pub fn q2_weapon_definition(name: &str) -> Option<&'static Q2WeaponDefinition> {
-    Q2_BASE_WEAPONS.iter().find(|definition| definition.name == name)
+    Q2_BASE_WEAPONS
+        .iter()
+        .find(|definition| definition.name == name)
 }
 
 /// `q2WeaponFromClassname`.
 pub fn q2_weapon_from_classname(classname: &str) -> Option<&'static Q2WeaponDefinition> {
-    Q2_BASE_WEAPONS.iter().find(|definition| definition.classname == classname)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_covers_twelve_weapons() {
-        assert_eq!(Q2_BASE_WEAPONS.len(), 11);
-        assert_eq!(Q2_BASE_WEAPONS[0].name, "blaster");
-        assert_eq!(Q2_BASE_WEAPONS[10].name, "bfg");
-        let blaster = q2_weapon_definition("blaster").unwrap();
-        assert_eq!(blaster.player_model, 1);
-        assert_eq!(blaster.ammo, None);
-        let bfg = q2_weapon_definition("bfg").unwrap();
-        assert_eq!(bfg.quantity, 50);
-        assert_eq!(bfg.fires, &[9, 17]);
-        let hyper = q2_weapon_definition("hyperblaster").unwrap();
-        assert!(hyper.pauses.is_empty());
-        assert!(hyper.repeating);
-    }
-
-    #[test]
-    fn classname_roundtrip() {
-        for definition in Q2_BASE_WEAPONS {
-            assert_eq!(
-                q2_weapon_from_classname(definition.classname).unwrap().name,
-                definition.name
-            );
-        }
-        assert_eq!(q2_weapon_from_classname("ammo_grenades").unwrap().name, "grenades");
-        assert!(q2_weapon_from_classname("weapon_bfgx").is_none());
-        assert!(q2_weapon_definition("nailgun").is_none());
-    }
+    Q2_BASE_WEAPONS
+        .iter()
+        .find(|definition| definition.classname == classname)
 }

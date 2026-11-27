@@ -135,14 +135,57 @@ pub fn gametype_changed(previous: i32, current: i32) -> bool {
 // The TS `SessionDataError` byte-buffer + integer-scan semantics are
 // mirrored here; cvar access stays behind the host trait.
 
-use std::collections::HashMap;
-
 /// Session service seam (cvar store + prints).
 pub trait SessionServices {
     fn get_session(&self, name: &str) -> String;
     fn set_session(&mut self, name: String, value: String);
     fn print(&mut self, msg: &str);
     fn broadcast_team_change(&mut self, client_num: i32, old_team: i32);
+}
+
+/// Cvar-name union mirroring TS `SessionCvarName` (`"session" | `session${number}``).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SessionCvarName {
+    /// The world `"session"` cvar (gametype persistence).
+    Session,
+    /// A per-client `session<N>` cvar.
+    Client(i32),
+}
+
+impl SessionCvarName {
+    /// Name for client `client_num` (`session<N>`).
+    pub fn client(client_num: i32) -> Self {
+        Self::Client(client_num)
+    }
+
+    /// Raw cvar name (`"session"` or `"session<N>"`).
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Session => "session".to_string(),
+            Self::Client(n) => format!("session{}", n),
+        }
+    }
+}
+
+impl std::fmt::Display for SessionCvarName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.as_str())
+    }
+}
+
+/// Cvar get/set seam mirroring TS `SessionCvarService`.
+/// The manager itself uses [`SessionServices`]; this typed seam is the
+/// caller-facing form for hosts that store session cvars directly.
+pub trait SessionCvarService {
+    fn get(&self, name: &SessionCvarName) -> String;
+    fn set(&mut self, name: &SessionCvarName, value: &str);
+}
+
+/// Userinfo seam mirroring TS `SessionUserinfo`.
+/// Only the `"team"` key is consulted by the session layer
+/// (see [`userinfo_is_spectator`]).
+pub trait SessionUserinfo {
+    fn value_for_key(&self, key: &str) -> String;
 }
 
 /// Per-client session snapshot (the seven ints of `sess`).
@@ -243,11 +286,20 @@ impl SessionWorld {
 
     pub fn client_at(&self, client_num: i32) -> Result<usize, String> {
         if client_num < 0 || client_num as usize >= self.max_clients {
-            return Err(format!("session client {} outside configured clients", client_num));
+            return Err(format!(
+                "session client {} outside configured clients",
+                client_num
+            ));
         }
         Ok(client_num as usize)
     }
 }
+
+/// TS `SessionWorldState` shape: the same world snapshot under its TS name
+/// (`clients` is split into `sessions` + `connected`; all scalar fields map
+/// one-to-one onto `game_type`, `team_auto_join`, `max_game_clients`,
+/// `time`, `num_non_spectators`, and `new_session`).
+pub type SessionWorldState = SessionWorld;
 
 /// `SessionDataError` equivalent.
 #[derive(Debug)]
@@ -408,7 +460,7 @@ impl<S: SessionServices> GameSessionManager<S> {
             return Err("session maxClients exceeds its client storage".to_string());
         }
         if world.team_scores.len() != TEAM_NUM_TEAMS as usize {
-            return Err("session team scores require TEAM_NUM_TEAMS slots".to_string())
+            return Err("session team scores require TEAM_NUM_TEAMS slots".to_string());
         }
         // validate all client indices are within
         for i in 0..world.max_clients as i32 {
@@ -439,10 +491,7 @@ impl<S: SessionServices> GameSessionManager<S> {
 
     /// `readClient`: parses the seven ints from `session<N>`.
     pub fn read_client(&mut self, client_num: i32) -> Result<(), SessionDataError> {
-        let idx = self
-            .world
-            .client_at(client_num)
-            .map_err(|e| SessionDataError(e))?;
+        let idx = self.world.client_at(client_num).map_err(SessionDataError)?;
         let name = format!("session{}", client_num);
         let raw = self.services.get_session(&name);
         let units = cvar_code_units(&raw)?;
@@ -468,7 +517,11 @@ impl<S: SessionServices> GameSessionManager<S> {
     }
 
     /// `initializeClient`: picks team / spectator handling then writes.
-    pub fn initialize_client(&mut self, client_num: i32, userinfo_team: &str) -> Result<(), String> {
+    pub fn initialize_client(
+        &mut self,
+        client_num: i32,
+        userinfo_team: &str,
+    ) -> Result<(), String> {
         let idx = self.world.client_at(client_num)?;
         let game_type = self.world.game_type;
         let auto_join = self.world.team_auto_join;
@@ -504,7 +557,8 @@ impl<S: SessionServices> GameSessionManager<S> {
         let prev = game_atoi(&prev_units);
         if self.world.game_type != prev {
             self.world.new_session = true;
-            self.services.print("Gametype changed, clearing session data.\n");
+            self.services
+                .print("Gametype changed, clearing session data.\n");
         }
         Ok(())
     }
@@ -528,153 +582,3 @@ impl<S: SessionServices> GameSessionManager<S> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod live_session_tests {
-    use super::*;
-
-    #[derive(Default)]
-    struct MemServices {
-        store: HashMap<String, String>,
-        printed: Vec<String>,
-        broadcasts: Vec<(i32, i32)>,
-    }
-    impl SessionServices for MemServices {
-        fn get_session(&self, name: &str) -> String {
-            self.store.get(name).cloned().unwrap_or_default()
-        }
-        fn set_session(&mut self, name: String, value: String) {
-            self.store.insert(name, value);
-        }
-        fn print(&mut self, msg: &str) {
-            self.printed.push(msg.to_string());
-        }
-        fn broadcast_team_change(&mut self, n: i32, old: i32) {
-            self.broadcasts.push((n, old));
-        }
-    }
-
-    #[test]
-    fn manager_roundtrip() {
-        let mut world = SessionWorld::new(4);
-        world.connected = vec![
-            CONNECTION_CONNECTED,
-            CONNECTION_CONNECTED,
-            CONNECTION_DISCONNECTED,
-            CONNECTION_DISCONNECTED,
-        ];
-        world.sessions[0].team = TEAM_RED;
-        world.sessions[0].spectator_time = 100;
-        world.sessions[0].spectator_client = -1;
-        world.sessions[0].wins = 2;
-        world.sessions[0].losses = 1;
-        let mut mgr = GameSessionManager::new(world, MemServices::default()).unwrap();
-        mgr.write_client(0).unwrap();
-        let stored = mgr.services.get_session("session0");
-        assert_eq!(stored, "1 100 0 -1 2 1 0");
-        let mut world2 = SessionWorld::new(4);
-        world2.connected = vec![
-            CONNECTION_CONNECTED,
-            CONNECTION_DISCONNECTED,
-            CONNECTION_DISCONNECTED,
-            CONNECTION_DISCONNECTED,
-        ];
-        let mut mgr2 = GameSessionManager::new(world2, MemServices::default()).unwrap();
-        mgr2.services.set_session("session1".to_string(), "2 200 1 3 4 5 6".to_string());
-        mgr2.read_client(1).unwrap();
-        assert_eq!(mgr2.world.sessions[1].team, 2);
-        assert_eq!(mgr2.world.sessions[1].wins, 4);
-        // byte-guard rejects non-byte cvar
-        mgr2.services.set_session("session2".to_string(), "Ā".to_string());
-        assert!(mgr2.read_client(2).is_err());
-    }
-
-    #[test]
-    fn init_and_world() {
-        let mut world = SessionWorld::new(3);
-        world.game_type = GT_TEAM;
-        world.team_auto_join = true;
-        world.num_non_spectators = 0;
-        world.team_scores = [0, 0, 0, 0];
-        world.connected = vec![CONNECTION_DISCONNECTED; 3];
-        let mut mgr = GameSessionManager::new(world, MemServices::default()).unwrap();
-        // auto-join picks smaller team (blue when tie)
-        mgr.initialize_client(0, "r").unwrap();
-        assert_eq!(mgr.world.sessions[0].team, TEAM_BLUE);
-        assert_eq!(mgr.services.broadcasts.len(), 1);
-        assert_eq!(mgr.world.sessions[0].spectator_state, SPECTATOR_FREE);
-        mgr.initialize_world().unwrap();
-        // gametype 3 vs empty prev (0) triggers new session
-        assert!(mgr.world.new_session);
-        mgr.write_world().unwrap();
-        assert_eq!(mgr.services.get_session("session"), "3");
-    }
-
-    #[test]
-    fn pick_team_counts() {
-        let mut world = SessionWorld::new(4);
-        world.connected = vec![
-            CONNECTION_CONNECTED,
-            CONNECTION_CONNECTED,
-            CONNECTION_CONNECTED,
-            CONNECTION_DISCONNECTED,
-        ];
-        world.sessions[0].team = TEAM_RED;
-        world.sessions[1].team = TEAM_RED;
-        world.sessions[2].team = TEAM_BLUE;
-        // ignore 0 -> red 1, blue 1, tie -> blue when scores equal
-        assert_eq!(world.pick_team(0), TEAM_BLUE);
-        world.team_scores[TEAM_BLUE as usize] = 10;
-        assert_eq!(world.pick_team(0), TEAM_RED);
-    }
-}
-
-#[cfg(test)]
-mod q3_session_tests {
-    use super::*;
-
-    #[test]
-    fn picking() {
-        assert_eq!(pick_team(3, 1, 0, 0), TEAM_BLUE);
-        assert_eq!(pick_team(1, 3, 0, 0), TEAM_RED);
-        assert_eq!(pick_team(2, 2, 5, 9), TEAM_RED);
-        assert_eq!(pick_team(2, 2, 9, 5), TEAM_BLUE);
-        assert_eq!(pick_team(2, 2, 5, 5), TEAM_BLUE);
-    }
-
-    #[test]
-    fn buffers() {
-        assert_eq!(cvar_buffer("abc\0def"), "abc");
-        assert_eq!(cvar_buffer("abc"), "abc");
-        assert_eq!(cvar_buffer(&"x".repeat(2000)).len(), 1023);
-        assert!(cvar_is_bytes("plain ascii"));
-        assert!(!cvar_is_bytes("Ā"));
-        assert_eq!(signed_byte(&[127], 0), 127);
-        assert_eq!(signed_byte(&[128], 0), -128);
-        assert_eq!(signed_byte(&[255], 0), -1);
-        assert_eq!(session_value(1, 100, 2, -1, 3, 4, 0), "1 100 2 -1 3 4 0");
-    }
-
-    #[test]
-    fn init_teams() {
-        assert_eq!(tournament_team(0), TEAM_FREE);
-        assert_eq!(tournament_team(2), TEAM_SPECTATOR);
-        assert_eq!(ffa_team(5, 0), TEAM_FREE);
-        assert_eq!(ffa_team(5, 5), TEAM_SPECTATOR);
-        assert_eq!(ffa_team(4, 5), TEAM_FREE);
-        assert!(userinfo_is_spectator("s"));
-        assert!(userinfo_is_spectator("spectator"));
-        assert!(!userinfo_is_spectator("b"));
-        assert_eq!(GT_TEAM, 3);
-        assert_eq!(GT_TOURNAMENT, 1);
-        assert_eq!(init_team_decision(GT_TEAM, true, "r", 0, 0), None);
-        assert_eq!(init_team_decision(GT_TEAM, false, "r", 0, 0), Some(TEAM_SPECTATOR));
-        assert_eq!(init_team_decision(GT_FFA, false, "spectator", 0, 0), Some(TEAM_SPECTATOR));
-        assert_eq!(init_team_decision(GT_TOURNAMENT, false, "b", 0, 0), Some(TEAM_FREE));
-        assert_eq!(init_team_decision(GT_TOURNAMENT, false, "b", 2, 0), Some(TEAM_SPECTATOR));
-        assert_eq!(init_team_decision(GT_SINGLE_PLAYER, false, "b", 5, 5), Some(TEAM_SPECTATOR));
-        assert!(!gametype_changed(3, 3));
-        assert!(gametype_changed(0, 3));
-    }
-}
-

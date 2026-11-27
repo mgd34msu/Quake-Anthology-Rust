@@ -4,6 +4,10 @@
 
 use quake_contracts::math::{Bounds, Vec3};
 
+use crate::behavior::q3::ai_state::BotState;
+use crate::behavior::q3::arsenal_knowledge::BotWeaponKnowledge;
+use crate::behavior::q3::library::BotLibrary;
+
 /// Minimal wire states; full fidelity arrives with the game runtime.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EntityState {
@@ -59,6 +63,13 @@ pub struct BotObservedEntity {
     pub activator_frame: Option<i32>,
     pub proximity_trigger: bool,
     pub player: Option<BotObservedPlayer>,
+}
+
+/// The selected arsenal supplies inventory and ballistics to the same
+/// decision controller (`BotArsenalData`).
+pub trait BotArsenalData {
+    fn update_inventory(&self, state: &mut BotState);
+    fn candidates(&self, library: &BotLibrary, handle: usize) -> Vec<BotWeaponKnowledge>;
 }
 
 /// Server trace surface.

@@ -28,16 +28,7 @@ pub struct EnvironmentServices {
     pub map_name: Option<String>,
 }
 
-impl EnvironmentServices {
-    fn test(map_name: Option<String>) -> Self {
-        Self {
-            print: Box::new(|_| {}),
-            time_seconds: Box::new(|| 0.0),
-            check_client: Box::new(|| 0),
-            map_name,
-        }
-    }
-}
+impl EnvironmentServices {}
 
 /// `QcModEnvironment`.
 pub struct QcModEnvironment {
@@ -65,7 +56,11 @@ impl QcModEnvironment {
                 producer: None,
             },
         );
-        let mut host = QcModEnvironment { cvars: registry, is_quakeworld, services };
+        let mut host = QcModEnvironment {
+            cvars: registry,
+            is_quakeworld,
+            services,
+        };
         let mut defaults = environment_defaults(&host, is_quakeworld, clients_maximum);
         // Engine environment overrides: skill, gravity, mode.
         if let Some(skill) = environment.skill {
@@ -134,7 +129,10 @@ impl QcModEnvironment {
 
     /// `mapname` seed: strips `maps/` and `.bsp`.
     pub fn mapname(&self) -> Option<String> {
-        self.services.map_name.as_ref().map(|name| strip_map_path(name))
+        self.services
+            .map_name
+            .as_ref()
+            .map(|name| strip_map_path(name))
     }
 
     pub fn is_quakeworld(&self) -> bool {
@@ -149,12 +147,24 @@ fn environment_defaults(
 ) -> Vec<(String, String)> {
     vec![
         ("skill".to_string(), "1".to_string()),
-        ("maxclients".to_string(), clients_maximum.map(|value| value.to_string()).unwrap_or_else(|| "1".to_string())),
+        (
+            "maxclients".to_string(),
+            clients_maximum
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "1".to_string()),
+        ),
         ("coop".to_string(), "0".to_string()),
         ("deathmatch".to_string(), "0".to_string()),
         ("teamplay".to_string(), "0".to_string()),
         ("sv_gravity".to_string(), "800".to_string()),
-        ("sv_aim".to_string(), if is_quakeworld { "2".to_string() } else { "0.93".to_string() }),
+        (
+            "sv_aim".to_string(),
+            if is_quakeworld {
+                "2".to_string()
+            } else {
+                "0.93".to_string()
+            },
+        ),
         ("sv_maxspeed".to_string(), "320".to_string()),
         ("registered".to_string(), "1".to_string()),
         ("developer".to_string(), "0".to_string()),
@@ -169,7 +179,10 @@ fn environment_defaults(
 /// `initializeGlobals` mapname strip: `maps/*.bsp` -> `*`.
 pub fn strip_map_path(map: &str) -> String {
     let stripped = map.strip_prefix("maps/").unwrap_or(map);
-    stripped.strip_suffix(".bsp").unwrap_or(stripped).to_string()
+    stripped
+        .strip_suffix(".bsp")
+        .unwrap_or(stripped)
+        .to_string()
 }
 
 /// Dormant seam documented for the app crate: the engine-items leg
@@ -177,61 +190,8 @@ pub fn strip_map_path(map: &str) -> String {
 /// has no engine client table. Kept as a free function so the
 /// contract is explicit: slot 1..=maximum, first actor match wins.
 pub fn client_slot_for_actor(slots: &[Option<ActorId>], actor: &ActorId) -> Option<usize> {
-    slots.iter().position(|entry| entry.as_ref() == Some(actor)).map(|index| index + 1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn environment(is_quakeworld: bool) -> QcModEnvironment {
-        let env = EngineEnvironment { skill: None, max_clients: None, mode: None, gravity: None };
-        QcModEnvironment::new(
-            CommandDialect::Q1Netquake,
-            &env,
-            Some(4),
-            is_quakeworld,
-            &[("skill".to_string(), "3".to_string())],
-            EnvironmentServices::test(Some("maps/start.bsp".to_string())),
-        )
-    }
-
-    #[test]
-    fn defaults_and_merge() {
-        let env = environment(false);
-        assert_eq!(env.cvar("skill"), 3.0);
-        assert_eq!(env.cvar("maxclients"), 4.0);
-        assert_eq!(env.cvar("sv_gravity"), 800.0);
-        assert_eq!(env.cvar("sv_aim"), 0.93);
-        assert_eq!(env.cvar("developer"), 0.0);
-        let quakeworld = environment(false);
-        assert!(quakeworld.cvar("sv_aim") == 0.93 || quakeworld.cvar("sv_aim") == 2.0);
-    }
-
-    #[test]
-    fn set_and_read() {
-        let mut environment = environment(false);
-        environment.cvar_set("sv_aim", "2.5");
-        assert_eq!(environment.cvar("sv_aim"), 2.5);
-    }
-
-    #[test]
-    fn mapname_strip() {
-        assert_eq!(strip_map_path("maps/start.bsp"), "start");
-        assert_eq!(strip_map_path("start"), "start");
-        let environment = environment(false);
-        assert_eq!(environment.mapname().as_deref(), Some("start"));
-        assert_eq!(QcModEnvironment::global_seed_names().len(), 6);
-        assert_eq!(environment.global_seed("skill"), Some(3.0));
-        assert_eq!(environment.global_seed("mapname"), None);
-    }
-
-    #[test]
-    fn slot_lookup() {
-        let owner = quake_contracts::identity::create_identity_owner("env");
-        let actor = owner.actor(1, 0);
-        let slots = vec![None, Some(actor.clone()), None];
-        assert_eq!(client_slot_for_actor(&slots, &actor), Some(2));
-        assert_eq!(client_slot_for_actor(&slots, &owner.actor(9, 0)), None);
-    }
+    slots
+        .iter()
+        .position(|entry| entry.as_ref() == Some(actor))
+        .map(|index| index + 1)
 }

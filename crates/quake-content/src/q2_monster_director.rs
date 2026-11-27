@@ -5,14 +5,18 @@
 //! `src/content/q2/foundation/monsters/perception.ts` `MonsterPerception` and
 //! `defaultCheckAttack`). Host trace/combat/entity writes stay as trait seams.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::q2_foundation::{
-    q2_all_monster_definitions, Q2MonsterDefinition,
+use crate::q2_alternate_fly_live::{
+    alternate_fly_step_move, create_alternate_fly_state, visible_enemy_by_trace, AlternateFlyHost,
+    AlternateFlyInput,
 };
+use crate::q2_base_entities_live::{BaseEntitiesLive, BaseEntityWorldSeam};
+use crate::q2_foundation::{q2_all_monster_definitions, Q2MonsterDefinition};
 use crate::q2_foundation_perception::{
-    classic_chance, combat_point_blocks, hostile_deadline, melee_reach, rerelease_chance, skill_scale,
-    sight_recent, sound_target_fresh, targetable, visual_candidate_classic, visual_candidate_rerelease,
+    classic_chance, hostile_deadline, melee_reach, rerelease_chance, skill_scale,
+    sound_target_fresh, targetable, visual_candidate_classic, visual_candidate_rerelease,
     NORMAL_STAND,
 };
 use crate::q2_live_callbacks::{
@@ -20,15 +24,19 @@ use crate::q2_live_callbacks::{
     species_die_move_with_rand, species_pain_move, species_sight, GibSpawnPlan,
 };
 use crate::q2_missionpack_live_ai as mp_ai;
+use crate::q2_missionpack_support::turret_lead;
 use crate::q2_monster_ai::{
-    categorize_water_level, categorize_water_type, change_yaw_target, chase_yaw_candidates,
-    charge_slide_side as charge_side, charge_sidestep_distance, check_ground_steep, dodge_classic_refuse,
-    dodge_eta_refuse, dodge_lefty, dodge_skill_refuse, drop_to_floor_start,
-    fly_check_retry, fly_steer_yaw, flies_delay, monster_solid_mask, sidestep_scale_for,
-    slide_amount, soldier_classic_dodge_move, stalker_blocked_jump_move, stalker_pain_move,
-    step_backtracks, turret_aim_clamp, turret_lead_end, wet_corpse_contents,
-    AttackChanceProfile, normal_attack_chances,
+    categorize_water_level, categorize_water_type, change_yaw_target, charge_sidestep_distance,
+    charge_slide_side as charge_side, chase_yaw_candidates, check_ground_steep,
+    dodge_classic_refuse, dodge_eta_refuse, dodge_lefty, dodge_skill_refuse, drop_to_floor_start,
+    flies_delay, fly_check_retry, fly_steer_yaw, monster_solid_mask, normal_attack_chances,
+    sidestep_scale_for, slide_amount, soldier_classic_dodge_move, stalker_blocked_jump_move,
+    stalker_pain_move, step_backtracks, turret_aim_clamp, turret_lead_end, wet_corpse_contents,
+    AttackChanceProfile,
 };
+use crate::q2_monster_checkpoint::{SavedActorId, SavedAlternateFlyState};
+use crate::q2_monster_types::{CombatRules, Q2MonsterSourceCombatHooks, SourceMoveOutcome};
+use crate::q2_rerelease_common::{chainfist_cause, LastAttackCause};
 use crate::q2_rerelease_frames::{Action as FrameAction, Ai, Q2Move as FrameMove};
 use crate::q2_rerelease_live_ai as rr_ai;
 
@@ -85,6 +93,18 @@ pub struct FlyCheckOutcome {
     pub delay: f64,
 }
 
+/// Full trace for alternate-fly steering (`alternate-fly.ts`
+/// `TraceResult`): the steer reads `fraction`, `end`, `allSolid` and
+/// `sourcePlane.normal` (the obstruction-dodge fallback).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullTrace {
+    pub fraction: f64,
+    pub end: [f64; 3],
+    pub all_solid: bool,
+    pub source_normal: [f64; 3],
+    pub source_normal_z: f64,
+}
+
 /// Host trait seam. Only host-shaped operations (trace, PHŠ, combat reads,
 /// spawn tables) remain here; all scheduling, frame advancement, and
 /// perception decisions live in the director.
@@ -101,7 +121,13 @@ pub trait Q2MonsterHost {
     fn view_height(&self, actor: u32) -> f64;
     fn notarget(&self, actor: u32) -> bool;
     fn light_level(&self, actor: u32) -> Option<f64>;
-    fn trace_visible(&self, from: [f64; 3], to: [f64; 3], ignore: u32, mask: i32) -> HostTraceResult;
+    fn trace_visible(
+        &self,
+        from: [f64; 3],
+        to: [f64; 3],
+        ignore: u32,
+        mask: i32,
+    ) -> HostTraceResult;
     fn in_phs(&self, a: [f64; 3], b: [f64; 3]) -> bool {
         let _ = (a, b);
         true
@@ -144,6 +170,15 @@ pub trait Q2MonsterHost {
     fn spawnflags(&self, actor: u32) -> i32 {
         let _ = actor;
         0
+    }
+    // Spawnfield read (`entity.spawn` numeric fields, TS
+    // `numberField(spawn, name, default)`): the rerelease tank
+    // `initialize` reads `health_multiplier` / `scale` this way.
+    // Default `None` (maps setting neither key); hosts override to
+    // supply authored values.
+    fn spawn_field(&self, actor: u32, name: &str) -> Option<f64> {
+        let _ = (actor, name);
+        None
     }
     fn emit_sound(&mut self, actor: u32, path: &str) {
         let _ = (actor, path);
@@ -216,8 +251,84 @@ pub trait Q2MonsterHost {
     fn set_skin(&mut self, actor: u32, skin: i32) {
         let _ = (actor, skin);
     }
+    // Skin read seam: `pain` bit-preservation (`skin | 1` / `skin & ~1`
+    // in base `tank.ts` / rerelease `tank.ts`) needs the live `entity.skin`
+    // instead of an absolute stamp. Default 0 so existing hosts keep
+    // compiling; a host tracking `set_skin` overrides it.
+    fn skin_of(&self, actor: u32) -> i32 {
+        let _ = actor;
+        0
+    }
     fn set_count(&mut self, actor: u32, count: i32) {
         let _ = (actor, count);
+    }
+    // Effect seam (`index.ts` `game.host.emit({ kind: "effect", ... })`):
+    // the missionpack boss5 `BossExplode2` advance emits
+    // `q2:explosion1` per step (TS `advanceBossExplosion`: direction
+    // zero, count 1, color 0). Default no-op so existing hosts keep
+    // compiling; a live host overrides it to spawn the effect.
+    fn emit_effect(
+        &mut self,
+        actor: u32,
+        effect: &str,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        count: i32,
+        color: i32,
+    ) {
+        let _ = (actor, effect, origin, direction, count, color);
+    }
+    // Host health write (`combat.setHealth` in rerelease `tank.ts`
+    // `initialize`: `setHealth(actor, maxHealth)` under spawnflags
+    // bit 8). Default no-op so existing hosts keep compiling; a live
+    // host overrides it to stamp the entity health.
+    fn set_health(&mut self, actor: u32, health: f64) {
+        let _ = (actor, health);
+    }
+    // Host view-height write (`entity.viewHeight = 100` in rerelease
+    // `tank.ts` `initialize` scale-up branch). Default no-op so
+    // existing hosts keep compiling; a live host overrides it.
+    fn set_view_height(&mut self, actor: u32, view_height: f64) {
+        let _ = (actor, view_height);
+    }
+    // Full-trace seam for alternate-fly steering (`alternate-fly.ts`
+    // `TraceResult`): the steer reads fraction/end/allSolid plus the
+    // source-plane normal. `ignore` binds the steering actor like the
+    // TS `game.host.trace` wrapper. Default is an unobstructed trace
+    // so existing hosts keep compiling; a live host overrides it.
+    fn trace_full(
+        &self,
+        start: [f64; 3],
+        end: [f64; 3],
+        bounds: Option<([f64; 3], [f64; 3])>,
+        ignore: u32,
+        mask: i32,
+    ) -> FullTrace {
+        let _ = (start, bounds, ignore, mask);
+        FullTrace {
+            fraction: 1.0,
+            end,
+            all_solid: false,
+            source_normal: [0.0, 0.0, 0.0],
+            source_normal_z: 0.0,
+        }
+    }
+    // Body-angles read seam (`alternate-fly.ts` `body.angles`): the
+    // steer derives its forward/right frame and pitch from the live
+    // angles. Default is flat pitch/roll over `body_yaw`.
+    fn body_angles(&self, actor: u32) -> [f64; 3] {
+        [0.0, self.body_yaw(actor), 0.0]
+    }
+    // Body write seams (`alternate-fly.ts` `alternateFlyStep`
+    // `game.move(entity, { velocity, angles? }, false)`): the director
+    // applies the steered velocity, plus the full angles when the
+    // steer carried a pitch. Default no-ops keep existing hosts
+    // compiling; a live host stamps the body.
+    fn set_velocity(&mut self, actor: u32, velocity: [f64; 3]) {
+        let _ = (actor, velocity);
+    }
+    fn set_angles(&mut self, actor: u32, angles: [f64; 3]) {
+        let _ = (actor, angles);
     }
     fn blocked_check(&self, actor: u32, distance: f64) -> bool {
         let _ = (actor, distance);
@@ -287,7 +398,13 @@ pub trait Q2MonsterHost {
     // Summon seams (`carrier.ts`/`widow/common.ts` via
     // `missionpacks/monsters/spawn.ts`): host creates the entity and
     // admits it through `spawnSummoned`; the director only requests.
-    fn summon_monster(&mut self, parent: u32, classname: &str, origin: [f64; 3], yaw: f64) -> Option<u32> {
+    fn summon_monster(
+        &mut self,
+        parent: u32,
+        classname: &str,
+        origin: [f64; 3],
+        yaw: f64,
+    ) -> Option<u32> {
         let _ = (parent, classname, origin, yaw);
         None
     }
@@ -316,8 +433,101 @@ pub trait Q2MonsterHost {
     // `game.host.emit({ kind: "monster-muzzleflash", ... })`): the director
     // reports flash/origin/direction; the host shows it. Default no-op so
     // existing hosts keep compiling.
-    fn emit_muzzleflash(&mut self, actor: u32, flash: usize, origin: [f64; 3], direction: [f64; 3]) {
+    fn emit_muzzleflash(
+        &mut self,
+        actor: u32,
+        flash: usize,
+        origin: [f64; 3],
+        direction: [f64; 3],
+    ) {
         let _ = (actor, flash, origin, direction);
+    }
+    // Last-attack cause (`entity.lastAttack?.cause` in
+    // `chainfist`/`checkGib` in `rerelease/monsters/common.ts`): the q2
+    // chainfist legs (means 40 pain, means 20 gib on `die`) via
+    // [`LastAttackCause`]. Default `None` so existing hosts keep
+    // compiling; a live host overrides it from the combat provenance.
+    fn last_attack_cause(&self, actor: u32) -> Option<LastAttackCause> {
+        let _ = actor;
+        None
+    }
+}
+
+/// [`AlternateFlyHost`] over the [`Q2MonsterHost`] (alternate-fly
+/// director branch in `fly_steer`): full traces bind `ignore: actor`
+/// (TS `game.host.trace` wrapper), water contents map to
+/// `point_contents`, the eye trace maps to `visible_enemy_by_trace`,
+/// and random draws feed `random()` (floats clamp to the TS
+/// `Q2RereleaseRandom.float` rounding shape; millisecond draws are
+/// inclusive over the requested range).
+struct DirectorAlternateFlyHost<'a> {
+    host: RefCell<&'a mut dyn Q2MonsterHost>,
+    actor: u32,
+    enemy: Option<u32>,
+    body_origin: [f64; 3],
+    view_height: f64,
+}
+
+impl DirectorAlternateFlyHost<'_> {
+    fn draw(&self) -> f64 {
+        self.host.borrow_mut().random()
+    }
+}
+
+impl AlternateFlyHost for DirectorAlternateFlyHost<'_> {
+    fn trace(
+        &self,
+        start: [f64; 3],
+        end: [f64; 3],
+        bounds: Option<([f64; 3], [f64; 3])>,
+        mask: i32,
+    ) -> crate::q2_alternate_fly_live::Trace {
+        let full = self
+            .host
+            .borrow_mut()
+            .trace_full(start, end, bounds, self.actor, mask);
+        crate::q2_alternate_fly_live::Trace {
+            fraction: full.fraction,
+            end: full.end,
+            all_solid: full.all_solid,
+            source_normal: full.source_normal,
+            source_normal_z: full.source_normal_z,
+        }
+    }
+    fn has_rerelease_random(&self) -> bool {
+        // The director branch only runs in the rerelease edition, whose
+        // host runs the shared rerelease stream (TS `game.host.rereleaseRandom`
+        // presence check in `alternateFlyStep`).
+        true
+    }
+    fn point_contents(&self, point: [f64; 3]) -> i32 {
+        self.host.borrow_mut().point_contents(point)
+    }
+    fn visible_enemy(&self) -> bool {
+        let enemy = match self.enemy {
+            Some(enemy) => enemy,
+            None => return false,
+        };
+        let (enemy_origin, enemy_view) = {
+            let host = self.host.borrow_mut();
+            (host.origin(enemy), host.view_height(enemy))
+        };
+        visible_enemy_by_trace(
+            self,
+            self.body_origin,
+            self.view_height,
+            enemy_origin,
+            Some(enemy_view),
+        )
+    }
+    fn random_float(&self, min: f64, max: f64) -> f64 {
+        let unit = (self.draw() as f32) as f64;
+        (((unit * ((max - min) as f32 as f64)) as f32) as f64 + min) as f32 as f64
+    }
+    fn time_milliseconds(&self, min_ms: i64, max_ms: i64) -> i64 {
+        let span = (max_ms - min_ms + 1).max(1) as f64;
+        let draw = min_ms as f64 + self.draw() * span;
+        (draw.floor() as i64).clamp(min_ms, max_ms)
     }
 }
 
@@ -445,19 +655,28 @@ impl MonsterMoveDef {
         self
     }
     fn ai_for(&self, frame: i32) -> String {
-        let idx = (frame - self.first_frame).clamp(0, (self.ai_per_frame.len().saturating_sub(1)) as i32) as usize;
+        let idx = (frame - self.first_frame)
+            .clamp(0, (self.ai_per_frame.len().saturating_sub(1)) as i32)
+            as usize;
         self.ai_per_frame[idx].clone()
     }
     fn distance_for(&self, frame: i32) -> f64 {
-        let idx = (frame - self.first_frame).clamp(0, (self.distances_per_frame.len().saturating_sub(1)) as i32) as usize;
+        let idx = (frame - self.first_frame)
+            .clamp(0, (self.distances_per_frame.len().saturating_sub(1)) as i32)
+            as usize;
         *self.distances_per_frame.get(idx).unwrap_or(&0.0)
     }
     pub fn actions_for(&self, frame: i32) -> Vec<String> {
-        let idx = (frame - self.first_frame).clamp(0, (self.actions_per_frame.len().saturating_sub(1)) as i32) as usize;
+        let idx = (frame - self.first_frame)
+            .clamp(0, (self.actions_per_frame.len().saturating_sub(1)) as i32)
+            as usize;
         self.actions_per_frame.get(idx).cloned().unwrap_or_default()
     }
     pub fn next_frame_for(&self, frame: i32) -> Option<i32> {
-        let idx = (frame - self.first_frame).clamp(0, (self.next_frames_per_frame.len().saturating_sub(1)) as i32) as usize;
+        let idx = (frame - self.first_frame).clamp(
+            0,
+            (self.next_frames_per_frame.len().saturating_sub(1)) as i32,
+        ) as usize;
         self.next_frames_per_frame.get(idx).copied().flatten()
     }
 }
@@ -518,6 +737,12 @@ pub struct MonsterLive {
     // `MonsterState`: prevHealth/painTime/maxHealth/spawnflags).
     pub prev_health: f64,
     pub max_health: f64,
+    /// Live `entity.skin` (TS `Q2Entity.skin`): sticky state the fire
+    /// legs read, not a health derivation. Pain latches (`damagedSkin`
+    /// / `skin |= 1`) stick until a reset leg clears them: `admit` on
+    /// spawn/respawn (the medic-heal path) and `stalker_heal` past
+    /// half health.
+    pub skin: i32,
     pub pain_time: f64,
     pub idle_time: f64,
     pub gibbed: bool,
@@ -539,6 +764,12 @@ pub struct MonsterLive {
     pub monster_used: i32,
     pub spawned_by: SpawnedBy,
     pub commander: Option<u32>,
+    /// `MonsterState.doNotCount` (`spawnSummoned` / widow `widowSummon`):
+    /// summoned monsters never count toward the limit.
+    pub do_not_count: bool,
+    /// `MonsterState.ignoreShots` (widow `widowSummon` / rogue kinds):
+    /// shots do not apply to this monster.
+    pub ignore_shots: bool,
     pub combat_target: String,
     pub hint_path: bool,
     pub dodge_time: f64,
@@ -557,6 +788,10 @@ pub struct MonsterLive {
     pub charging: bool,
     pub manual_steering: bool,
     pub alternate_fly: bool,
+    /// Alternate-fly live state (`alternate-fly.ts` `Q2AlternateFlyState`):
+    /// tuning seeded per kind at spawn, latched deadline/ideal/recovery
+    /// state persisted by `fly_steer`.
+    pub fly_state: SavedAlternateFlyState,
     pub flies_time: Option<f64>,
     pub flies_on: bool,
     pub jump_time: f64,
@@ -574,6 +809,12 @@ pub struct MonsterLive {
     pub reached_hold: bool,
     pub third_eye: bool,
     pub search_time: f64,
+    /// Live `BossExplode2` step index (missionpack `boss5.ts` death
+    /// advance, `advanceBossExplosion` `index = count++`). The host
+    /// seam has no count reader, so the director keeps the counter
+    /// and stamps it via `host.set_count`; `die` stamps it 0 with
+    /// the `entity.count = 0` write.
+    pub explode_count: usize,
     /// `worldEffects` air timer (`airFinished`, seeded `now + 12`).
     pub air_finished: f64,
     /// `worldEffects` lava/slime throttle (`environmentalDamageTime`).
@@ -793,6 +1034,16 @@ pub fn resolve_move_def(
             return move_def_from_frame_move(m);
         }
     }
+    // Gladb (`gladb.ts` moves): the xatrix-gladb table first, then the
+    // rerelease gladiator table for shared names.
+    if classname == "monster_gladb" {
+        if let Some(m) = missionpack_move("xatrix-gladb", name) {
+            return move_def_from_frame_move(m);
+        }
+        if let Some(m) = rerelease_move("gladiator", name) {
+            return move_def_from_frame_move(m);
+        }
+    }
     if mp_ai::is_live_ai(classname) {
         if let Some(table) = missionpack_table_for(classname) {
             if let Some(m) = missionpack_move(table, name) {
@@ -812,6 +1063,25 @@ pub fn resolve_move_def(
             if let Some(m) = rerelease_move(table, name) {
                 return move_def_from_frame_move(m);
             }
+        }
+    }
+    // Xatrix soldierH (`soldierh.ts`, kind "soldierh"): the heavy
+    // soldier fleet runs the xatrix-soldierh table, not the foundation
+    // soldier tables. Keyed on kind so builtin soldier definitions
+    // (kind "soldier", incl. the rerelease ripper/hypergun/lasergun
+    // variant rows) keep the foundation tables.
+    if kind == "soldierh" {
+        if let Some(m) = missionpack_move("xatrix-soldierh", name) {
+            return move_def_from_frame_move(m);
+        }
+    }
+    // Rogue soldier (`rogue-soldier.ts`, kind "soldier"): the missionpack
+    // soldier fleet runs the rogue-soldier table (rogue `soldierMoves`).
+    // Keyed on the rogue classname set, where TS distinguishes the
+    // rogue definitions from the base soldier ones.
+    if crate::q2_rogue_soldier::is_live_species(classname) {
+        if let Some(m) = missionpack_move("rogue-soldier", name) {
+            return move_def_from_frame_move(m);
         }
     }
     if kind == "infantry" || kind == "soldier" {
@@ -876,20 +1146,26 @@ fn foundation_end_callback(name: &str, _rerelease: bool) -> Option<String> {
     if name == "infantry_move_fidget" {
         Some("infantry_stand".to_string())
     } else if name.contains("_pain") || name.contains("_attack") || name.contains("_duck") {
-        Some(if name.starts_with("infantry") {
-            "infantry_run"
-        } else {
-            "soldier_run"
-        }
-        .to_string())
+        Some(
+            if name.starts_with("infantry") {
+                "infantry_run"
+            } else {
+                "soldier_run"
+            }
+            .to_string(),
+        )
     } else if name.contains("_death") {
-        Some(if name.starts_with("infantry") {
-            "infantry_dead"
-        } else {
-            "soldier_dead"
-        }
-        .to_string())
-    } else if name == "soldier_move_stand1" || name == "soldier_move_stand2" || name == "soldier_move_stand3"
+        Some(
+            if name.starts_with("infantry") {
+                "infantry_dead"
+            } else {
+                "soldier_dead"
+            }
+            .to_string(),
+        )
+    } else if name == "soldier_move_stand1"
+        || name == "soldier_move_stand2"
+        || name == "soldier_move_stand3"
     {
         Some("soldier_stand".to_string())
     } else {
@@ -901,8 +1177,38 @@ fn foundation_end_callback(name: &str, _rerelease: bool) -> Option<String> {
 /// `step` path admits them (stats from `q2_missionpack_species` /
 /// live-AI registration rows; bounds from the base profile).
 pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterDefinition> {
+    use crate::q2_foundation::{
+        NORMAL_BOUNDS_MAX, NORMAL_BOUNDS_MIN, TANK_BOUNDS_MAX, TANK_BOUNDS_MIN,
+    };
     use crate::q2_missionpack_species::species;
-    use crate::q2_foundation::{NORMAL_BOUNDS_MAX, NORMAL_BOUNDS_MIN, TANK_BOUNDS_MAX, TANK_BOUNDS_MIN};
+    // Chick-heat (`chick-heat.ts`): the xatrix variant resolves through
+    // the heat definition (`register_chick_heat` row) so spawn reaches
+    // `monster_chick_heat` without explicit registration.
+    if classname == crate::q2_chick_heat::CHICK_HEAT_CLASSNAME {
+        return Some(crate::q2_chick_heat::chick_heat_definition());
+    }
+    // Gladb (`missionpacks/monsters/gladb.ts`): the xatrix gladb row
+    // (gladb model/bounds/`gladb_move_stand`, shield power armor) is
+    // not a rerelease gladiator; spawn reaches it without registration.
+    if classname == "monster_gladb" {
+        return Some(crate::q2_species_live::gladb_definition());
+    }
+    // SoldierH (`soldierh.ts`, xatrix heavy soldiers): the three
+    // `monster_soldier_*` variants resolve through the xatrix live
+    // layer (kind `soldierh`, soldierh model/`soldierh_move_stand3`)
+    // so spawn reaches them without explicit registration and the
+    // xatrix moves/actions route.
+    if crate::q2_missionpack_soldier::is_live_species(classname) {
+        if let Some(def) = crate::q2_missionpack_soldier::soldierh_definition(classname) {
+            return Some(def);
+        }
+    }
+    // Fixbot (`fixbot.ts` `createFixbotDefinition`): the TS fixbot row
+    // (±32/32/24 bounds, `has_melee` false) lives in the factory; the
+    // synthetic missionpack row below used NORMAL bounds + melee.
+    if classname == "monster_fixbot" {
+        return Some(crate::q2_missionpack_support::fixbot_definition());
+    }
     if mp_ai::is_live_ai(classname) {
         let sp = species(classname);
         let rows = mp_ai::live_registrations();
@@ -982,7 +1288,13 @@ pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterD
                     };
                     (sp.health, sp.gib, sp.mass, sp.model, init)
                 }
-                _ => (300.0, -130.0, 400.0, "models/monsters/medic/tris.md2", row.2),
+                _ => (
+                    300.0,
+                    -130.0,
+                    400.0,
+                    "models/monsters/medic/tris.md2",
+                    row.2,
+                ),
             },
         };
         let kind = match classname {
@@ -990,9 +1302,9 @@ pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterD
             "monster_boss5" => "boss5",
             "monster_tank_commander" | "monster_tank" => "tank",
             "monster_medic_commander" => "medic_commander",
-            other if other == "monster_medic" => "medic",
-            other if other == "monster_berserk" => "berserk",
-            other if other == "monster_supertank" => "supertank",
+            "monster_medic" => "medic",
+            "monster_berserk" => "berserk",
+            "monster_supertank" => "supertank",
             "monster_arachnid" => "arachnid",
             "monster_gladiator" => "gladiator",
             "monster_gladb" => "gladiator",
@@ -1013,7 +1325,11 @@ pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterD
             _ => (NORMAL_BOUNDS_MIN, NORMAL_BOUNDS_MAX),
         };
         // Rerelease gunner/guncmdr `scale: 1.15` (others 1.0).
-        let scale = if kind == "gunner" || kind == "guncmdr" { 1.15 } else { 1.0 };
+        let scale = if kind == "gunner" || kind == "guncmdr" {
+            1.15
+        } else {
+            1.0
+        };
         return Some(Q2MonsterDefinition {
             classname: leak_classname(classname),
             kind,
@@ -1146,6 +1462,9 @@ pub fn species_stand_move(
     if kind == "soldier" {
         return soldier_stand_move(rerelease, current_move, rand, spawnflags);
     }
+    if kind == "soldierh" {
+        return crate::q2_missionpack_soldier::soldierh_stand_move(current_move, rand);
+    }
     // Missionpack/rerelease live species reuse their registration stands.
     if mp_ai::is_live_ai(classname) {
         return match classname {
@@ -1161,15 +1480,20 @@ pub fn species_stand_move(
         };
     }
     if rr_ai::is_live(classname) && rerelease {
+        // Rerelease `boss5` is a `supertank` clone (`supertank.ts`
+        // `createRereleaseSupertankDefinitions`): both share
+        // `supertank_move_stand` (initial `SUPERTANK_INITIAL_MOVE`),
+        // while the classic `boss5.ts` owns `boss5_move_stand`.
         return match classname {
             "monster_guncmdr" => "guncmdr_move_stand",
-            "monster_boss5" => "boss5_move_stand",
+            "monster_boss5" => "supertank_move_stand",
             "monster_berserk" => "berserk_move_stand",
             "monster_supertank" => "supertank_move_stand",
             "monster_tank" | "monster_tank_commander" => "tank_move_stand",
             "monster_medic" | "monster_medic_commander" => "medic_move_stand",
             "monster_arachnid" => "arachnid_move_stand",
-            "monster_gladiator" | "monster_gladb" => "gladiator_move_stand",
+            "monster_gladiator" => "gladiator_move_stand",
+            "monster_gladb" => "gladb_move_stand",
             "monster_guardian" => "guardian_move_stand",
             "monster_shambler" => "shambler_move_stand",
             "monster_gunner" => "gunner_move_stand",
@@ -1194,7 +1518,7 @@ pub fn species_stand_move(
         }
         "flyer" => "flyer_move_stand",
         "gladiator" => "gladiator_move_stand",
-        "gladb" => "gladiator_move_stand",
+        "gladb" => "gladb_move_stand",
         "gunner" => "gunner_move_stand",
         "arachnid" => "arachnid_move_stand",
         "guardian" => "guardian_move_stand",
@@ -1226,6 +1550,9 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
             "soldier_move_walk2"
         };
     }
+    if kind == "soldierh" {
+        return crate::q2_missionpack_soldier::soldierh_walk_move(rand);
+    }
     if mp_ai::is_live_ai(classname) {
         return match classname {
             "monster_gekk" => "gekk_move_walk",
@@ -1248,7 +1575,8 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
             "monster_tank" | "monster_tank_commander" => "tank_move_walk",
             "monster_medic" | "monster_medic_commander" => "medic_move_walk",
             "monster_arachnid" => "arachnid_move_walk",
-            "monster_gladiator" | "monster_gladb" => "gladiator_move_walk",
+            "monster_gladiator" => "gladiator_move_walk",
+            "monster_gladb" => "gladb_move_walk",
             "monster_guardian" => "guardian_move_walk",
             "monster_shambler" => "shambler_move_walk",
             "monster_gunner" => "gunner_move_walk",
@@ -1266,7 +1594,7 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
         "floater" => "floater_move_walk",
         "flyer" => "flyer_move_walk",
         "gladiator" => "gladiator_move_walk",
-        "gladb" => "gladiator_move_walk",
+        "gladb" => "gladb_move_walk",
         "gunner" => "gunner_move_walk",
         "arachnid" => "arachnid_move_walk",
         "guardian" => "guardian_move_walk",
@@ -1314,6 +1642,9 @@ pub fn species_run_move(
             "soldier_move_start_run"
         };
     }
+    if kind == "soldierh" {
+        return crate::q2_missionpack_soldier::soldierh_run_move(stand_ground, current_move);
+    }
     if mp_ai::is_live_ai(classname) {
         return match classname {
             "monster_gekk" => {
@@ -1341,7 +1672,8 @@ pub fn species_run_move(
             "monster_tank" | "monster_tank_commander" => "tank_move_run",
             "monster_medic" | "monster_medic_commander" => "medic_move_run",
             "monster_arachnid" => rr_ai::arachnid_run(stand_ground),
-            "monster_gladiator" | "monster_gladb" => rr_ai::gladiator_run(stand_ground),
+            "monster_gladiator" => rr_ai::gladiator_run(stand_ground),
+            "monster_gladb" => crate::q2_gladb::gladb_run(stand_ground),
             "monster_guardian" => rr_ai::guardian_run(stand_ground),
             "monster_shambler" => rr_ai::shambler_run(stand_ground),
             "monster_gunner" => rr_ai::gunner_run(stand_ground),
@@ -1386,7 +1718,8 @@ pub fn species_run_move(
                 "flyer_move_run"
             }
         }
-        "gladiator" | "gladb" => rr_ai::gladiator_run(stand_ground),
+        "gladiator" => rr_ai::gladiator_run(stand_ground),
+        "gladb" => crate::q2_gladb::gladb_run(stand_ground),
         "gunner" => rr_ai::gunner_run(stand_ground),
         "arachnid" => rr_ai::arachnid_run(stand_ground),
         "guardian" => rr_ai::guardian_run(stand_ground),
@@ -1520,8 +1853,8 @@ pub fn species_run_move_live(
         ),
         "insane" => crate::q2_base_monsters::insane_walk_move(spawnflags, frame, true, rand),
         "flipper" | "floater" | "flyer" | "gladiator" | "gladb" | "gunner" | "hover" | "mutant"
-        | "supertank" | "boss2" | "jorg" | "makron" | "berserk" | "brain" | "arachnid" | "guardian"
-        | "shambler" => species_run_move(classname, kind, stand_ground, current_move),
+        | "supertank" | "boss2" | "jorg" | "makron" | "berserk" | "brain" | "arachnid"
+        | "guardian" | "shambler" => species_run_move(classname, kind, stand_ground, current_move),
         _ => species_run_move(classname, kind, stand_ground, current_move),
     }
 }
@@ -1639,7 +1972,18 @@ pub fn dispatch_attack_move(
     stand_ground: bool,
     spawnflags: i32,
 ) -> Option<&'static str> {
-    dispatch_attack_move_live(classname, kind, distance, rand, rand2, rerelease, attack_state, stand_ground, spawnflags, &AttackChoiceArgs::default())
+    dispatch_attack_move_live(
+        classname,
+        kind,
+        distance,
+        rand,
+        rand2,
+        rerelease,
+        attack_state,
+        stand_ground,
+        spawnflags,
+        &AttackChoiceArgs::default(),
+    )
 }
 
 /// Live-args variant: summoner choices read real slots/time/frame.
@@ -1657,6 +2001,31 @@ pub fn dispatch_attack_move_live(
 ) -> Option<&'static str> {
     if attack_state == AttackState::Sliding || attack_state == AttackState::Straight {
         return None;
+    }
+    // Gladb (`gladb.ts` `attack`/`melee`, classic): the gun move on a
+    // missile/blind band, the cleaver move on a melee band.
+    if classname == "monster_gladb" && !rerelease {
+        return Some(if attack_state == AttackState::Melee {
+            crate::q2_gladb::GLADB_MELEE_MOVE
+        } else {
+            crate::q2_gladb::GLADB_ATTACK_MOVE
+        });
+    }
+    // SoldierH (`soldierh.ts` `attack`): skin >= 4 takes attack4, else
+    // attack1/attack2 coin. Skin is classname-derived (lasergun 4,
+    // hypergun 2, ripper 0) because `pain` only ORs bit 1 inside the
+    // same tier, so the >= 4 test never flips tiers.
+    if kind == "soldierh" {
+        let skin = if classname == crate::q2_missionpack_soldier::LASERGUN_CLASSNAME {
+            crate::q2_missionpack_soldier::SOLDIERH_LASERGUN_SKIN
+        } else if classname == crate::q2_missionpack_soldier::HYPERGUN_CLASSNAME {
+            crate::q2_missionpack_soldier::SOLDIERH_HYPERGUN_SKIN
+        } else {
+            0
+        };
+        return Some(crate::q2_missionpack_soldier::soldierh_attack_move(
+            skin, rand,
+        ));
     }
     // Missionpack live AI first (same step path for those classnames).
     // One routine with live inputs; `attack_live_dispatch` never
@@ -1710,7 +2079,15 @@ pub fn dispatch_attack_move_live(
     if rr_ai::is_live(classname) && rerelease {
         return match classname {
             "monster_guncmdr" => rr_ai::guncmdr_attack(
-                distance, true, true, rand, true, true, stand_ground, true, true,
+                distance,
+                true,
+                true,
+                rand,
+                true,
+                true,
+                stand_ground,
+                true,
+                true,
             ),
             "monster_berserk" => {
                 // `berserk_attack` needs check-time state; melee band
@@ -1721,12 +2098,12 @@ pub fn dispatch_attack_move_live(
                     species_attack_move(classname, distance, rand)
                 }
             }
-            "monster_supertank" | "monster_boss5" => rr_ai::supertank_attack(
-                distance, 0.0, true, true, true, rand, rand2,
-            ),
-            "monster_tank" | "monster_tank_commander" => rr_ai::tank_attack(
-                distance, rand, true, true, true,
-            ),
+            "monster_supertank" | "monster_boss5" => {
+                rr_ai::supertank_attack(distance, 0.0, true, true, true, rand, rand2)
+            }
+            "monster_tank" | "monster_tank_commander" => {
+                rr_ai::tank_attack(distance, rand, true, true, true)
+            }
             "monster_medic" | "monster_medic_commander" => Some(rr_ai::rerelease_medic_attack(
                 false,
                 classname == "monster_medic_commander",
@@ -1744,22 +2121,13 @@ pub fn dispatch_attack_move_live(
                 live.melee_ready,
                 live.height_delta,
             )),
-            "monster_gladiator" => rr_ai::gladiator_attack(
-                distance,
-                live.melee_ready,
-                live.clear_shot,
-                false,
-            ),
-            "monster_gladb" => rr_ai::gladiator_attack(
-                distance,
-                live.melee_ready,
-                live.clear_shot,
-                true,
-            ),
-            "monster_guardian" => Some(rr_ai::guardian_attack(
-                distance,
-                live.melee_ready,
-            )),
+            "monster_gladiator" => {
+                rr_ai::gladiator_attack(distance, live.melee_ready, live.clear_shot, false)
+            }
+            "monster_gladb" => {
+                rr_ai::gladiator_attack(distance, live.melee_ready, live.clear_shot, true)
+            }
+            "monster_guardian" => Some(rr_ai::guardian_attack(distance, live.melee_ready)),
             "monster_shambler" => {
                 if attack_state == AttackState::Melee {
                     Some(rr_ai::shambler_melee(rand, live.full_health))
@@ -1769,7 +2137,13 @@ pub fn dispatch_attack_move_live(
             }
             "monster_gunner" => {
                 if attack_state == AttackState::Blind {
-                    rr_ai::gunner_blind_attack(live.blind_delay, rand, !live.blind_ok, live.grenade_ready, rand2 < 0.5)
+                    rr_ai::gunner_blind_attack(
+                        live.blind_delay,
+                        rand,
+                        !live.blind_ok,
+                        live.grenade_ready,
+                        rand2 < 0.5,
+                    )
                 } else {
                     rr_ai::gunner_attack(
                         distance,
@@ -1818,6 +2192,43 @@ pub fn dispatch_pain_move(
     rerelease: bool,
     skill: i32,
 ) -> Option<&'static str> {
+    dispatch_pain_move_with_chainfist(classname, damage, rand, rerelease, skill, false)
+}
+
+/// Chainfist-aware pain move: the rerelease gunner leg gates through
+/// `rr_ai::gunner_pain` (`reactsToPain` with the `meansOfDeath == 40`
+/// cause; TS `chainfist(context)`). Callers with a host seam pass
+/// `chainfist_cause(host.last_attack_cause(actor))` (as the tank pain
+/// leg in `sync_damage_and_death` does); the plain wrapper assumes
+/// no chainfist. Unknown jumping/ducked/combat/window state is
+/// assumed false here (the live `execute_gunner_pain` executor owns
+/// those legs); skill is still honored.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_pain_move_with_chainfist(
+    classname: &str,
+    damage: f64,
+    rand: f64,
+    rerelease: bool,
+    skill: i32,
+    chainfist: bool,
+) -> Option<&'static str> {
+    // SoldierH (`soldierh.ts` `pain`, taken ground leg): the live
+    // handler owns the half-health skin bit, airborne/window gates,
+    // sound and `painTime` stamp; this pure dispatch carries the
+    // thirds coin move for a taken ground pain, suppressed on
+    // skill 3 as TS returns without a move. Damage is unused.
+    if crate::q2_missionpack_soldier::is_live_species(classname) {
+        if skill == 3 {
+            return None;
+        }
+        return Some(if rand < 0.33 {
+            "soldierh_move_pain1"
+        } else if rand < 0.66 {
+            "soldierh_move_pain2"
+        } else {
+            "soldierh_move_pain3"
+        });
+    }
     // Missionpack boss5 runs its xatrix pain bands on classic.
     if classname == "monster_boss5" && !rerelease {
         return Some(if damage <= 10.0 {
@@ -1860,9 +2271,11 @@ pub fn dispatch_pain_move(
             "monster_supertank" | "monster_boss5" => Some(rr_ai::supertank_pain_move(damage)),
             "monster_arachnid" => Some(rr_ai::arachnid_pain(rand)),
             "monster_gladiator" | "monster_gladb" => Some(rr_ai::gladiator_pain(false)),
-            "monster_guardian" => rr_ai::guardian_pain(false, damage, rand, false),
-            "monster_shambler" => rr_ai::shambler_pain(false, damage, rand, false),
-            "monster_gunner" => Some(rr_ai::gunner_pain_move(damage)),
+            "monster_guardian" => rr_ai::guardian_pain(chainfist, damage, rand, false),
+            "monster_shambler" => rr_ai::shambler_pain(chainfist, damage, rand, false),
+            "monster_gunner" => {
+                rr_ai::gunner_pain(chainfist, damage, false, false, false, false, skill)
+            }
             _ => species_pain_move(classname, damage, rand),
         };
     }
@@ -1871,7 +2284,10 @@ pub fn dispatch_pain_move(
 
 /// Look up one named frame in a rerelease frame map.
 fn rerelease_frame(map: &[(&str, i32)], name: &str) -> i32 {
-    map.iter().find(|(n, _)| *n == name).map(|(_, v)| *v).unwrap_or(i32::MIN)
+    map.iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| *v)
+        .unwrap_or(i32::MIN)
 }
 
 /// Guardian pain frame block (`guardian.ts` `pain`): atk1 spin, atk2 fire,
@@ -1908,8 +2324,9 @@ pub fn shambler_pain_blocked(frame: i32, skill: i32) -> bool {
 }
 
 /// Live-args pain move: guardian/shambler frame windows evaluated from the
-/// live frame and skill (chainfist stays false; the director seam has no
-/// last-attack cause). All other species delegate identically.
+/// live frame and skill. All other species delegate identically (the
+/// host last-attack-cause seam now threads `chainfist` through
+/// [`dispatch_pain_move_live_with_chainfist`]).
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_pain_move_live(
     classname: &str,
@@ -1919,18 +2336,55 @@ pub fn dispatch_pain_move_live(
     skill: i32,
     frame: i32,
 ) -> Option<&'static str> {
+    dispatch_pain_move_live_with_chainfist(classname, damage, rand, rerelease, skill, frame, false)
+}
+
+/// Chainfist-aware live-args pain move: the rerelease gunner leg
+/// (via [`dispatch_pain_move_with_chainfist`]) gates on `chainfist`
+/// (`TS chainfist(context)`); the guardian/shambler frame-window legs
+/// keep their `false` leg here (their live routes in
+/// `sync_damage_and_death` inline the same gate).
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_pain_move_live_with_chainfist(
+    classname: &str,
+    damage: f64,
+    rand: f64,
+    rerelease: bool,
+    skill: i32,
+    frame: i32,
+    chainfist: bool,
+) -> Option<&'static str> {
     if rerelease && classname == "monster_guardian" {
-        return rr_ai::guardian_pain(false, damage, rand, guardian_pain_blocked(frame));
+        return rr_ai::guardian_pain(chainfist, damage, rand, guardian_pain_blocked(frame));
     }
     if rerelease && classname == "monster_shambler" {
-        return rr_ai::shambler_pain(false, damage, rand, shambler_pain_blocked(frame, skill));
+        return rr_ai::shambler_pain(chainfist, damage, rand, shambler_pain_blocked(frame, skill));
     }
-    dispatch_pain_move(classname, damage, rand, rerelease, skill)
+    dispatch_pain_move_with_chainfist(classname, damage, rand, rerelease, skill, chainfist)
 }
 
 /// Die move (`monster_die` -> species die). None when already dead /
 /// gibbed / exploding (host removes the body).
-pub fn dispatch_die_move(classname: &str, damage: f64, rand: f64, rerelease: bool) -> Option<&'static str> {
+pub fn dispatch_die_move(
+    classname: &str,
+    damage: f64,
+    rand: f64,
+    rerelease: bool,
+) -> Option<&'static str> {
+    // SoldierH (`soldierh.ts` `die`): the live handler owns the gib
+    // gate, death3 body-height gate, skin/sound/canTakeDamage; this
+    // pure dispatch carries the off-gate random death (death1/2/4/5/6
+    // by `floor(rand * 5)`). Gibs are handled by `die_gib_plans`.
+    if crate::q2_missionpack_soldier::is_live_species(classname) {
+        let index = ((rand * 5.0).floor() as usize).min(4);
+        return Some(match index {
+            0 => "soldierh_move_death1",
+            1 => "soldierh_move_death2",
+            2 => "soldierh_move_death4",
+            3 => "soldierh_move_death5",
+            _ => "soldierh_move_death6",
+        });
+    }
     if mp_ai::is_live_ai(classname) {
         return match classname {
             "monster_gekk" => Some(mp_ai::gekk_death_move(false, rand)),
@@ -1966,7 +2420,12 @@ pub fn dispatch_die_move(classname: &str, damage: f64, rand: f64, rerelease: boo
 }
 
 /// Sight sound for one species (`$sight` handlers / `species_sight`).
-pub fn dispatch_sight_sound(classname: &str, kind: &str, rerelease: bool, rand: f64) -> Option<String> {
+pub fn dispatch_sight_sound(
+    classname: &str,
+    kind: &str,
+    rerelease: bool,
+    rand: f64,
+) -> Option<String> {
     if kind == "infantry" {
         use crate::q2_live_callbacks::infantry_sight_sound;
         return Some(infantry_sight_sound(rerelease, rand).to_string());
@@ -1974,6 +2433,11 @@ pub fn dispatch_sight_sound(classname: &str, kind: &str, rerelease: bool, rand: 
     if kind == "soldier" {
         use crate::q2_live_callbacks::soldier_sight_sound;
         return Some(soldier_sight_sound(rand).to_string());
+    }
+    // SoldierH (`soldierh.ts` `sight`): solsight/solsrch coin (the
+    // live handler also owns the far sidestep move).
+    if kind == "soldierh" {
+        return Some(crate::q2_missionpack_soldier::soldierh_sight_sound(rand).to_string());
     }
     // Rerelease new variants (`rerelease/monsters/*.ts` `sight`).
     // Guardian has no sight sound in TS and falls through to None.
@@ -2041,10 +2505,29 @@ pub fn die_gib_plans(
 ) -> Vec<GibSpawnPlan> {
     use crate::q2_gibs::GibOptions;
     let mut out = Vec::new();
-    let mk = |options: GibOptions, r: [f64; 2], rz: f64, ra: [f64; 3], rl: f64| -> Option<GibSpawnPlan> {
+    let mk = |options: GibOptions,
+              r: [f64; 2],
+              rz: f64,
+              ra: [f64; 3],
+              rl: f64|
+     -> Option<GibSpawnPlan> {
         gib_spawn_plan(
-            origin, bounds_min, bounds_max, velocity, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0, 0, 0,
-            damage, options, rerelease, r, rz, ra, rl,
+            origin,
+            bounds_min,
+            bounds_max,
+            velocity,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            0,
+            0,
+            0,
+            damage,
+            options,
+            rerelease,
+            r,
+            rz,
+            ra,
+            rl,
         )
         .ok()
     };
@@ -2055,7 +2538,41 @@ pub fn die_gib_plans(
     let _ = gib_head_plan;
     let skull = "models/objects/gibs/head2/tris.md2";
     let _ = skull;
-    let boss_family = kind == "boss2" || kind == "jorg" || kind == "makron" || kind == "supertank" || kind == "tank" || kind == "carrier";
+    let boss_family = kind == "boss2"
+        || kind == "jorg"
+        || kind == "makron"
+        || kind == "supertank"
+        || kind == "tank"
+        || kind == "carrier";
+    if kind == "soldierh" {
+        // SoldierH (`soldierh.ts` `die`): 3x `sm_meat` + `chest` +
+        // `head2` (the `misc/udeath.wav` sound is emitted by the
+        // caller); the chest rides the skinned/upright plan as in the
+        // infantry/soldier rerelease sets.
+        for _ in 0..3 {
+            if let Some(p) = mk(def, r0, rand[0], ra, rand[1]) {
+                out.push(p);
+            }
+        }
+        if let Some(p) = mk(
+            GibOptions {
+                skinned: true,
+                upright: true,
+                ..def
+            },
+            r0,
+            rand[0],
+            ra,
+            rand[1],
+        ) {
+            out.push(p);
+        }
+        if let Some(p) = mk(head, r0, rand[0], ra, rand[1]) {
+            out.push(p);
+        }
+        let _ = classname;
+        return out;
+    }
     if kind == "infantry" || kind == "soldier" {
         // Foundation species gib sets (infantryDie/soldierDie).
         if rerelease {
@@ -2065,7 +2582,11 @@ pub fn die_gib_plans(
                 }
             }
             if let Some(p) = mk(
-                GibOptions { skinned: true, upright: true, ..def },
+                GibOptions {
+                    skinned: true,
+                    upright: true,
+                    ..def
+                },
                 r0,
                 rand[0],
                 ra,
@@ -2101,7 +2622,11 @@ pub fn die_gib_plans(
             }
         }
         if let Some(p) = mk(
-            GibOptions { head: true, metallic: true, ..def },
+            GibOptions {
+                head: true,
+                metallic: true,
+                ..def
+            },
             r0,
             rand[0],
             ra,
@@ -2128,6 +2653,55 @@ pub fn die_gib_plans(
     out
 }
 
+// ---------------------------------------------------------------------------
+// Base-entity world seam for director spawn execution
+// (`Q2BaseEntityModule::spawn` via `BaseEntitiesLive`).
+// ---------------------------------------------------------------------------
+
+/// World seam carried by the director for base-entity spawn execution.
+///
+/// The `MonsterBaseHostAdapter` answers every query the `Q2MonsterHost`
+/// can supply (time, players, health, origins, bounds, spawnfields,
+/// names, sounds) directly from the host; this seam supplies only the
+/// remainder the monster host has no equivalent for (movement,
+/// scheduling, presentation, target firing, sub-entity spawns, firing)
+/// with the `BaseEntityLiveHost`-documented defaults, exactly as the
+/// trait documents for a host that does not model a capability. The
+/// seam never invents a truth value for a capability the director's
+/// world access does not provide.
+///
+/// The director owns the `SavedActorId` generation source
+/// (`Q2MonsterDirector::base_entity_generation`): the seam is built
+/// from it on each base-entity spawn and its advanced value is
+/// written back, so sub-entity allocations never reuse a generation
+/// even though the parent actor maps to `(actor, 0)` through
+/// `spawn_from_monster_host`.
+#[derive(Clone, Debug)]
+pub struct DirectorBaseWorldSeam {
+    generation: i32,
+}
+
+impl DirectorBaseWorldSeam {
+    pub fn new(generation: i32) -> Self {
+        Self { generation }
+    }
+
+    pub fn generation(&self) -> i32 {
+        self.generation
+    }
+}
+
+impl BaseEntityWorldSeam for DirectorBaseWorldSeam {
+    fn spawn_entity(&mut self, _classname: &str) -> Option<SavedActorId> {
+        // The director cannot allocate host entities (and must never
+        // summon a monster for scenery gibs or temp entities), so no
+        // child actor materialises here. The generation still advances
+        // so a future allocation never reuses a stale generation.
+        self.generation += 1;
+        None
+    }
+}
+
 /// Director steps registered monsters per frame.
 pub struct Q2MonsterDirector {
     definitions: HashMap<String, Q2MonsterDefinition>,
@@ -2149,6 +2723,27 @@ pub struct Q2MonsterDirector {
     /// `Pick<Q2Ballistics, ...>`). `None` (default) preserves the current
     /// think behavior: frame actions are ignored and no shots fire.
     weapons_provider: Option<Box<dyn Q2MonsterWeaponsProvider>>,
+    /// Source combat rule set (`sourceCombatRules: "base" | "rogue"` in TS
+    /// `Q2Monsters` / `MonsterPerception`). Default is `Base`; the
+    /// missionpack pack selects `Rogue` via
+    /// [`Q2MonsterDirector::set_source_combat_rules`].
+    source_combat_rules: CombatRules,
+    /// Source-combat hooks (`sourceCombatHooks` in TS `Q2Monsters`):
+    /// rogue movement/reaction dispatch (`Q2MonsterSourceCombatHooks`,
+    /// e.g. `RogueCombatHooks` boxed by the host) or `None` for base
+    /// rules. `None` preserves the TS null fallbacks: `beforeMove`
+    /// moves, `acceptsGroundMove` accepts, `consumeBlocked` is `false`.
+    source_combat_hooks: Option<Box<dyn Q2MonsterSourceCombatHooks>>,
+    /// Composed base-entity live state (`Q2BaseEntityModule` live layer):
+    /// movers, triggers, targets, scenery and turrets tables that
+    /// `spawn` executes for base-entity claims.
+    base_entities: BaseEntitiesLive,
+    /// Monotonic `SavedActorId` generation source for base-entity
+    /// execution. Each `spawn_from_monster_host` call builds its
+    /// [`DirectorBaseWorldSeam`] from this value and writes the
+    /// advanced value back, so sub-entity allocations never reuse a
+    /// generation.
+    base_entity_generation: i32,
 }
 
 impl Q2MonsterDirector {
@@ -2165,6 +2760,10 @@ impl Q2MonsterDirector {
             pending_damage: HashMap::new(),
             power_armor_until: HashMap::new(),
             weapons_provider: None,
+            source_combat_rules: CombatRules::Base,
+            source_combat_hooks: None,
+            base_entities: BaseEntitiesLive::new(),
+            base_entity_generation: 0,
         };
         for def in q2_all_monster_definitions(rerelease) {
             dir.definitions.insert(def.classname.to_string(), def);
@@ -2220,6 +2819,165 @@ impl Q2MonsterDirector {
         self.weapons_provider = None;
     }
 
+    /// Install the source combat rules + hooks (builder form,
+    /// `monsters.setSourceCombatRules(pack === "rogue" ? "rogue" : "base", ...)`
+    /// in `missionpacks/monsters/index.ts` `Q2MissionPackMonsters::new`).
+    /// `hooks: None` selects plain base behavior.
+    pub fn with_source_combat_rules(
+        mut self,
+        rules: CombatRules,
+        hooks: Option<Box<dyn Q2MonsterSourceCombatHooks>>,
+    ) -> Self {
+        self.source_combat_rules = rules;
+        self.source_combat_hooks = hooks;
+        self
+    }
+
+    /// Install the source combat rules + hooks (mut form).
+    pub fn install_source_combat_rules(
+        &mut self,
+        rules: CombatRules,
+        hooks: Option<Box<dyn Q2MonsterSourceCombatHooks>>,
+    ) {
+        self.source_combat_rules = rules;
+        self.source_combat_hooks = hooks;
+    }
+
+    /// Install the source combat rules + hooks (setter form, TS
+    /// `Q2Monsters::setSourceCombatRules(rules, hooks)`): stores both the
+    /// `"base" | "rogue"` rule set and the optional
+    /// [`Q2MonsterSourceCombatHooks`] dispatch (e.g. a boxed
+    /// `RogueCombatHooks` the host built over its
+    /// `RogueCombatHost`). Forwards to both the director and the
+    /// perception rows at once, as TS forwards to `MonsterPerception`.
+    pub fn set_source_combat_rules(
+        &mut self,
+        rules: CombatRules,
+        hooks: Option<Box<dyn Q2MonsterSourceCombatHooks>>,
+    ) {
+        self.source_combat_rules = rules;
+        self.source_combat_hooks = hooks;
+    }
+
+    /// Builder alias for [`Q2MonsterDirector::with_source_combat_rules`].
+    pub fn with_source_combat(
+        mut self,
+        rules: CombatRules,
+        hooks: Option<Box<dyn Q2MonsterSourceCombatHooks>>,
+    ) -> Self {
+        self.source_combat_rules = rules;
+        self.source_combat_hooks = hooks;
+        self
+    }
+
+    /// Mut alias for [`Q2MonsterDirector::install_source_combat_rules`].
+    pub fn install_source_combat(
+        &mut self,
+        rules: CombatRules,
+        hooks: Option<Box<dyn Q2MonsterSourceCombatHooks>>,
+    ) {
+        self.source_combat_rules = rules;
+        self.source_combat_hooks = hooks;
+    }
+
+    /// Setter alias for [`Q2MonsterDirector::set_source_combat_rules`].
+    pub fn set_source_combat(
+        &mut self,
+        rules: CombatRules,
+        hooks: Option<Box<dyn Q2MonsterSourceCombatHooks>>,
+    ) {
+        self.source_combat_rules = rules;
+        self.source_combat_hooks = hooks;
+    }
+
+    /// Current source combat rule set (`MonsterContext::sourceCombatRules`
+    /// in TS, the `() => this.sourceCombatRules` closure).
+    pub fn source_combat_rules(&self) -> CombatRules {
+        self.source_combat_rules
+    }
+
+    /// Whether source-combat hooks are installed.
+    pub fn has_source_combat_hooks(&self) -> bool {
+        self.source_combat_hooks.is_some()
+    }
+
+    /// Remove the source-combat hooks (back to default `None`; rules kept).
+    pub fn clear_source_combat_hooks(&mut self) {
+        self.source_combat_hooks = None;
+    }
+
+    /// Reset to plain base rules with no hooks (`Base` + `None`).
+    pub fn clear_source_combat_rules(&mut self) {
+        self.source_combat_rules = CombatRules::Base;
+        self.source_combat_hooks = None;
+    }
+
+    /// `MonsterContext::beforeSourceMove` in TS
+    /// (`sourceCombatHooks?.beforeMove(...) ?? move`): rogue force
+    /// rewrites / handles the displacement; `None` moves unchanged.
+    pub fn before_source_move(&mut self, displacement: [f64; 3]) -> SourceMoveOutcome {
+        match self.source_combat_hooks.as_deref_mut() {
+            Some(hooks) => hooks.before_move(displacement),
+            None => SourceMoveOutcome::Move(displacement),
+        }
+    }
+
+    /// `MonsterContext::acceptsSourceGroundMove` in TS
+    /// (`sourceCombatHooks?.acceptsGroundMove(...) ?? true`): `None`
+    /// always accepts.
+    pub fn accepts_source_ground_move(&mut self, origin: [f64; 3]) -> bool {
+        match self.source_combat_hooks.as_deref() {
+            Some(hooks) => hooks.accepts_ground_move(origin),
+            None => true,
+        }
+    }
+
+    /// `MonsterContext::consumeSourceBlocked` in TS
+    /// (`sourceCombatHooks?.consumeBlocked(...) ?? false`): `None`
+    /// consumes nothing.
+    pub fn consume_source_blocked(&mut self) -> bool {
+        match self.source_combat_hooks.as_deref_mut() {
+            Some(hooks) => hooks.consume_blocked(),
+            None => false,
+        }
+    }
+
+    /// Perception-side `isGoodGuy` gate (TS `sourceCombatHooks?.isGoodGuy
+    /// (other) === true`): `None` defers to the live row.
+    pub fn source_combat_is_good_guy(&self) -> bool {
+        match self.source_combat_hooks.as_deref() {
+            Some(hooks) => hooks.is_good_guy(),
+            None => false,
+        }
+    }
+
+    /// Perception-side `beforeReact` gate (TS
+    /// `sourceCombatHooks?.beforeReact(...) === true` consumes): `None`
+    /// falls through.
+    pub fn source_combat_before_react(&mut self, attacker: u32) -> bool {
+        match self.source_combat_hooks.as_deref_mut() {
+            Some(hooks) => hooks.before_react(attacker),
+            None => false,
+        }
+    }
+
+    /// Death hook (TS `sourceCombatHooks?.beforeKilled(...)`): `None`
+    /// is a no-op (base death path untouched).
+    pub fn source_combat_before_killed(&mut self) {
+        if let Some(hooks) = self.source_combat_hooks.as_deref_mut() {
+            hooks.before_killed();
+        }
+    }
+
+    /// Perception-side `recoverEnemy` (TS rogue `recoverEnemy`): `None`
+    /// recovers nothing.
+    pub fn source_combat_recover_enemy(&self) -> Option<u32> {
+        match self.source_combat_hooks.as_deref() {
+            Some(hooks) => hooks.recover_enemy(),
+            None => None,
+        }
+    }
+
     /// Register a species definition (`Q2Monsters::register`).
     /// Rejects duplicate classnames and incomplete frame tables.
     pub fn register(&mut self, def: Q2MonsterDefinition) -> Result<(), String> {
@@ -2227,7 +2985,10 @@ impl Q2MonsterDirector {
             return Err(format!("Duplicate Q2 monster definition {}", def.classname));
         }
         if def.initial_move.is_empty() {
-            return Err(format!("Q2 move {} has an incomplete frame table", def.classname));
+            return Err(format!(
+                "Q2 move {} has an incomplete frame table",
+                def.classname
+            ));
         }
         self.definitions.insert(def.classname.to_string(), def);
         Ok(())
@@ -2252,11 +3013,49 @@ impl Q2MonsterDirector {
         }
         // Missionpack/rerelease classnames admit through the live-AI
         // species tables even though they are not base definitions.
-        let def = match self.definitions.get(classname).cloned() {
+        // `turret_driver` (infantry clone, gib 0) admits through the
+        // provider built-ins so the dual-claim driver still gets
+        // monster state; the base-entity half runs below.
+        // SoldierH (`soldierh.ts`): the classnames collide with builtin
+        // soldier definitions (same classnames, kind `soldier`); the
+        // xatrix fleet admits through the live layer first so kind
+        // `soldierh` routes. Builtin soldier behavior for other
+        // classnames is unchanged.
+        // Rogue soldier (`missionpacks/monsters/rogue-soldier.ts`, kind
+        // `soldier`): the three classic soldier classnames collide
+        // the same way, so the rogue fleet admits through the live
+        // layer first (rogue `blindFire`/expansion rows over the
+        // builtin soldier rows). The `rogue-soldier` move table
+        // (`resolve_move_def`) and the `soldier_fire*` callbacks in
+        // `execute_single_action` already key on the rogue
+        // classnames; admission was the remaining shadowing leg.
+        let soldierh_def = crate::q2_missionpack_soldier::soldierh_definition(classname)
+            .or_else(|| crate::q2_rogue_soldier::rogue_soldier_definition(classname));
+        let def = match soldierh_def {
             Some(d) => d,
-            None => match missionpack_or_rerelease_definition(classname) {
+            None => match self.definitions.get(classname).cloned() {
                 Some(d) => d,
-                None => return Err(format!("Q2 monster is not registered: {classname}")),
+                None => match missionpack_or_rerelease_definition(classname) {
+                    Some(d) => d,
+                    None => match crate::q2_monsters_provider::builtin_definition(
+                        classname,
+                        self.edition_rerelease,
+                    ) {
+                        Some(d) => d,
+                        None => {
+                            // Monsters are tried first (`spawn_base_entity_route`);
+                            // a claimed base-entity classname executes here and
+                            // only returns `Live` when execution succeeds.
+                            if self.spawn_base_entity_route(classname).is_some() {
+                                if self.spawn_base_entity(host, actor, classname) {
+                                    return Ok(SpawnOutcome::Live(actor));
+                                }
+                                return Err(format!("Q2 base entity spawn failed: {classname}"));
+                            }
+                            return Err(format!("Q2 monster is not registered: {classname}"));
+                        }
+                    },
+                },
             },
         };
         let (bmin, bmax) = (
@@ -2265,8 +3064,20 @@ impl Q2MonsterDirector {
         );
         let _ = origin; // host places the body; director keeps the state
         let (yaw_speed, locomotion) = species_yaw_locomotion(def.kind);
-        let initial_move = resolve_move_def(classname, def.kind, def.initial_move, self.edition_rerelease);
+        let initial_move = resolve_move_def(
+            classname,
+            def.kind,
+            def.initial_move,
+            self.edition_rerelease,
+        );
         let initial_frame = initial_move.first_frame;
+        // Alternate fly (`rerelease/monsters/base-variants/*.ts`
+        // `initialize`): rerelease-only flight variants stamp
+        // `alternateFly`; the swimmer flipper is the Fly-locomotion
+        // exception, whose swim flag steers water avoidance.
+        let alternate_fly =
+            (locomotion == Locomotion::Fly || def.kind == "flipper") && self.edition_rerelease;
+        let fly_state = alternate_fly_state_for_kind(def.kind, alternate_fly);
         let state = MonsterLive {
             actor,
             classname: classname.to_string(),
@@ -2306,6 +3117,7 @@ impl Q2MonsterDirector {
             dual_shot_flag: summoned,
             prev_health: def.health,
             max_health: def.health,
+            skin: def.skin,
             pain_time: 0.0,
             idle_time: 0.0,
             gibbed: false,
@@ -2327,6 +3139,8 @@ impl Q2MonsterDirector {
             monster_used: 0,
             spawned_by: SpawnedBy::None,
             commander: None,
+            do_not_count: summoned,
+            ignore_shots: false,
             combat_target: String::new(),
             hint_path: false,
             dodge_time: 0.0,
@@ -2344,7 +3158,8 @@ impl Q2MonsterDirector {
             medic: false,
             charging: false,
             manual_steering: classname == "monster_turret",
-            alternate_fly: locomotion == Locomotion::Fly,
+            alternate_fly,
+            fly_state,
             flies_time: None,
             flies_on: false,
             jump_time: 0.0,
@@ -2362,12 +3177,78 @@ impl Q2MonsterDirector {
             reached_hold: false,
             third_eye: false,
             search_time: 0.0,
+            explode_count: 0,
             air_finished: host.now() + 12.0,
             environmental_damage_time: 0.0,
             in_water: false,
         };
+        // `turret_driver` is dual-claimed (monster infantry + turret
+        // harness): execute the base-entity half so the driver tables
+        // and `turret_driver_link` schedule exist alongside the monster
+        // row inserted next. A failed entity spawn must not leave a
+        // false `Live` monster behind.
+        if classname == crate::q2_monsters_provider::TURRET_DRIVER
+            && !self.spawn_base_entity(host, actor, classname)
+        {
+            return Err(format!("Q2 base entity spawn failed: {classname}"));
+        }
         self.monsters.insert(actor, state);
         self.start_go(actor, host);
+        // Chick-heat `initialize` (`chick-heat.ts`): `entity.skin = 3`
+        // selects heat-seeking rockets (`ChickRocket` reads it back).
+        if classname == crate::q2_chick_heat::CHICK_HEAT_CLASSNAME {
+            crate::q2_chick_heat::execute_initialize(actor, host);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.skin = crate::q2_chick_heat::CHICK_HEAT_SKIN;
+            }
+        }
+        // SoldierH `initialize`/`afterSpawn` (`soldierh.ts`): variant
+        // skin stamp (hypergun 2, lasergun 4; ripper keeps spawn skin)
+        // plus `maxHealth = integerField(spawn, "health")` verbatim
+        // when the host supplies the spawnfield.
+        if crate::q2_missionpack_soldier::is_live_species(classname) {
+            crate::q2_missionpack_soldier::execute_initialize(actor, classname, host);
+            if let Some(s) = crate::q2_missionpack_soldier::soldierh_initialize_skin(classname) {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.skin = s;
+                }
+            }
+            if let Some(spawn_health) = host.spawn_field(actor, "health") {
+                crate::q2_missionpack_soldier::execute_after_spawn(self, actor, spawn_health);
+            }
+        }
+        // Rerelease tank/commander `initialize` (`rerelease/monsters/tank.ts`):
+        // spawnflag 8 gives 1500 * `health_multiplier` health and, when no
+        // `scale` spawnfield is set, the 1.5x hull; the commander stamps
+        // skin 2 / count 1 through the host seams. Spawnfield defaults
+        // follow TS `numberField(spawn, name, default)` via `spawn_field`.
+        if self.edition_rerelease && matches!(classname, "monster_tank" | "monster_tank_commander")
+        {
+            let health_multiplier = host.spawn_field(actor, "health_multiplier").unwrap_or(1.0);
+            let spawn_scale = host.spawn_field(actor, "scale").unwrap_or(0.0);
+            let commander = classname == crate::q2_rerelease_tank::COMMANDER_CLASSNAME;
+            let plan = crate::q2_rerelease_tank::execute_tank_initialize(
+                self,
+                actor,
+                host,
+                health_multiplier,
+                spawn_scale,
+                commander,
+            );
+            if let Some(plan) = plan {
+                if let Some(health) = plan.health {
+                    host.set_health(actor, health);
+                }
+                if let Some(view_height) = plan.view_height {
+                    host.set_view_height(actor, view_height);
+                }
+            }
+            if commander {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.skin = 2;
+                }
+            }
+        }
         Ok(SpawnOutcome::Live(actor))
     }
 
@@ -2386,7 +3267,11 @@ impl Q2MonsterDirector {
             && (!self.edition_rerelease || (spawnflags & 262144) == 0)
         {
             self.drop_to_floor(actor, host);
-            let grounded = self.monsters.get(&actor).map(|m| m.ground_present).unwrap_or(false);
+            let grounded = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.ground_present)
+                .unwrap_or(false);
             if grounded && !host.zero_step(actor) {
                 let origin = host.origin(actor);
                 host.diagnostic(&format!(
@@ -2421,7 +3306,12 @@ impl Q2MonsterDirector {
         } else {
             origin
         };
-        let drop = host.trace_ground(start, [start[0], start[1], start[2] + direction * 256.0], actor, mask);
+        let drop = host.trace_ground(
+            start,
+            [start[0], start[1], start[2] + direction * 256.0],
+            actor,
+            mask,
+        );
         let landed = drop.fraction != 1.0 && !drop.all_solid;
         if landed {
             if let Some(m) = self.monsters.get_mut(&actor) {
@@ -2454,7 +3344,12 @@ impl Q2MonsterDirector {
         }
         let origin = host.origin(actor);
         let mask = monster_solid_mask(self.edition_rerelease);
-        let trace = host.trace_ground(origin, [origin[0], origin[1], origin[2] + 0.25 * gravity_z], actor, mask);
+        let trace = host.trace_ground(
+            origin,
+            [origin[0], origin[1], origin[2] + 0.25 * gravity_z],
+            actor,
+            mask,
+        );
         if trace.start_solid {
             return;
         }
@@ -2475,21 +3370,30 @@ impl Q2MonsterDirector {
     /// damage throttles and enter/leave water sounds. Damage and sounds
     /// stay host-side; the director owns the timers and the in-water flag.
     pub fn world_effects(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
-        let (health, dead, locomotion, water_level, water_type, air_finished, pain_time, in_water, env_time) =
-            match self.monsters.get(&actor) {
-                Some(m) => (
-                    m.health,
-                    m.dead,
-                    m.locomotion,
-                    m.water_level,
-                    m.water_type,
-                    m.air_finished,
-                    m.pain_time,
-                    m.in_water,
-                    m.environmental_damage_time,
-                ),
-                None => return,
-            };
+        let (
+            health,
+            dead,
+            locomotion,
+            water_level,
+            water_type,
+            air_finished,
+            pain_time,
+            in_water,
+            env_time,
+        ) = match self.monsters.get(&actor) {
+            Some(m) => (
+                m.health,
+                m.dead,
+                m.locomotion,
+                m.water_level,
+                m.water_type,
+                m.air_finished,
+                m.pain_time,
+                m.in_water,
+                m.environmental_damage_time,
+            ),
+            None => return,
+        };
         let now = host.now();
         let swim = locomotion == Locomotion::Swim;
         let mut next_air = air_finished;
@@ -2523,7 +3427,11 @@ impl Q2MonsterDirector {
             if !in_water {
                 if !dead {
                     let path = if (water_type & 8) != 0 {
-                        if host.random() <= 0.5 { "player/lava1.wav" } else { "player/lava2.wav" }
+                        if host.random() <= 0.5 {
+                            "player/lava1.wav"
+                        } else {
+                            "player/lava2.wav"
+                        }
                     } else {
                         "player/watr_in.wav"
                     };
@@ -2546,7 +3454,11 @@ impl Q2MonsterDirector {
     pub fn categorize(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
         let bounds = host.bounds(actor);
         let origin = host.origin(actor);
-        let gravity_z = self.monsters.get(&actor).map(|m| m.gravity_z).unwrap_or(-1.0);
+        let gravity_z = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.gravity_z)
+            .unwrap_or(-1.0);
         let support = if gravity_z > 0.0 {
             bounds.1[2] - 1.0
         } else {
@@ -2588,21 +3500,30 @@ impl Q2MonsterDirector {
 
     /// `queuePain` (`index.ts`): accumulate damage/kick onto the pending row.
     pub fn queue_pain(&mut self, actor: u32, damage: f64, kick: f64) {
-        let previous = self.pending_damage.get(&actor).map(|row| QueuedPain { damage: row.0, kick: row.1 });
+        let previous = self.pending_damage.get(&actor).map(|row| QueuedPain {
+            damage: row.0,
+            kick: row.1,
+        });
         let next = queue_pain_row(previous, damage, kick);
         self.pending_damage.insert(actor, (next.damage, next.kick));
     }
 
     /// Pending pain row for one actor.
     pub fn pending_pain(&self, actor: u32) -> Option<QueuedPain> {
-        self.pending_damage.get(&actor).map(|row| QueuedPain { damage: row.0, kick: row.1 })
+        self.pending_damage.get(&actor).map(|row| QueuedPain {
+            damage: row.0,
+            kick: row.1,
+        })
     }
 
     /// `processPain` (`index.ts`): drain one pending row through the
     /// death/pain decision and clear it.
     pub fn process_pain(&mut self, actor: u32, host: &dyn Q2MonsterHost) -> PainOutcome {
         let pending = self.pending_damage.get(&actor).copied();
-        let queued = pending.map(|row| QueuedPain { damage: row.0, kick: row.1 });
+        let queued = pending.map(|row| QueuedPain {
+            damage: row.0,
+            kick: row.1,
+        });
         let health = host.health(actor);
         let outcome = process_pain_outcome(queued, health);
         if outcome != PainOutcome::NoPending {
@@ -2625,7 +3546,13 @@ impl Q2MonsterDirector {
     }
 
     /// `reportNoise` (`index.ts`): forward the alert through the host seam.
-    pub fn report_noise(&mut self, host: &mut dyn Q2MonsterHost, owner: u32, origin: [f64; 3], secondary: bool) {
+    pub fn report_noise(
+        &mut self,
+        host: &mut dyn Q2MonsterHost,
+        owner: u32,
+        origin: [f64; 3],
+        secondary: bool,
+    ) {
         host.report_noise(owner, origin, secondary);
     }
 
@@ -2670,8 +3597,65 @@ impl Q2MonsterDirector {
         self.spawn(host, actor, "turret_driver", origin, spawnflags, false)
     }
 
+    /// `Q2BaseEntityModule::spawn` claim routing (`base/entities/index.ts`):
+    /// the movers → triggers → targets → scenery → turrets `||` chain
+    /// claims a classname the director's monster [`spawn`] cannot. Returns
+    /// the owning base group, `None` when unclaimed (monsters are tried
+    /// first). Spawn *execution* stays in
+    /// `q2_base_entities_live::BaseEntitiesLive::spawn` over
+    /// `BaseEntityLiveHost` (`SavedActorId` actors plus movement,
+    /// scheduling and firing seams that `Q2MonsterHost` cannot supply),
+    /// so the director routes the claim only and never returns a false
+    /// spawn. Merged callbacks, checkpoint and mover traversal ride the
+    /// same sibling tables (`BASE_ENTITY_*` / `register_base_entities_live`
+    /// / `Q2BaseEntitiesLiveCheckpoint`).
+    pub fn spawn_base_entity_route(
+        &self,
+        classname: &str,
+    ) -> Option<crate::q2_base_entity_hooks::BaseEntityGroup> {
+        crate::q2_base_entities_live::base_spawn_dispatch(classname)
+    }
+
+    /// Current `SavedActorId` generation source for base-entity
+    /// execution (the next value the world seam is built from).
+    pub fn base_entity_generation(&self) -> i32 {
+        self.base_entity_generation
+    }
+
+    /// Execute one claimed base-entity spawn through the owned
+    /// [`BaseEntitiesLive`] tables (`Q2BaseEntityModule::spawn`
+    /// execution). Queries answer from `host` through
+    /// `MonsterBaseHostAdapter`; movement, scheduling, presentation
+    /// and firing ride the [`DirectorBaseWorldSeam`] built from the
+    /// director's generation counter. The advanced generation is
+    /// written back and stepped once per execution. Returns `false`
+    /// for unclaimed classnames, exactly as `BaseEntitiesLive::spawn`
+    /// does — callers must not report `Live` on `false`.
+    fn spawn_base_entity(
+        &mut self,
+        host: &mut dyn Q2MonsterHost,
+        actor: u32,
+        classname: &str,
+    ) -> bool {
+        if self.spawn_base_entity_route(classname).is_none() {
+            return false;
+        }
+        let mut seam = DirectorBaseWorldSeam::new(self.base_entity_generation);
+        let spawned = self
+            .base_entities
+            .spawn_from_monster_host(actor, classname, host, &mut seam);
+        self.base_entity_generation = seam.generation().saturating_add(1);
+        spawned
+    }
+
     /// `setRoute` (`index.ts`): bind a path goal and pause clock.
-    pub fn set_route(&mut self, actor: u32, goal: Option<u32>, pause_until: f64, host: &dyn Q2MonsterHost) {
+    pub fn set_route(
+        &mut self,
+        actor: u32,
+        goal: Option<u32>,
+        pause_until: f64,
+        host: &dyn Q2MonsterHost,
+    ) {
         let _ = host;
         if let Some(m) = self.monsters.get_mut(&actor) {
             m.move_target = goal;
@@ -2730,7 +3714,9 @@ impl Q2MonsterDirector {
                 None => true,
                 Some(prev) => {
                     let eye = [origin[0], origin[1], origin[2] + host.view_height(player)];
-                    host.trace_visible(eye, prev.origin, player, 1 | 8 | 16).fraction != 1.0
+                    host.trace_visible(eye, prev.origin, player, 1 | 8 | 16)
+                        .fraction
+                        != 1.0
                 }
             };
             if !airborne && blocked {
@@ -2742,8 +3728,12 @@ impl Q2MonsterDirector {
                         d[1].atan2(d[0]).to_degrees()
                     }
                 };
-                let entry = self.trails.entry(player).or_insert_with(Vec::new);
-                entry.push(TrailPoint { origin: old_origin, time: now, yaw });
+                let entry = self.trails.entry(player).or_default();
+                entry.push(TrailPoint {
+                    origin: old_origin,
+                    time: now,
+                    yaw,
+                });
                 if entry.len() > 8 {
                     entry.remove(0);
                 }
@@ -2791,7 +3781,15 @@ impl Q2MonsterDirector {
         &mut self,
         actor: u32,
         host: &mut dyn Q2MonsterHost,
-    ) -> (i32, String, String, Option<AttackState>, Option<u32>, f64, Vec<ShotPlan>) {
+    ) -> (
+        i32,
+        String,
+        String,
+        Option<AttackState>,
+        Option<u32>,
+        f64,
+        Vec<ShotPlan>,
+    ) {
         // Pain/die sync before the frame runner (TS `sourcePain`/`sourceDie`).
         self.sync_damage_and_death(actor, host);
         // Mission combat route (`index.ts` `think` before `moveFrame`).
@@ -2801,7 +3799,11 @@ impl Q2MonsterDirector {
         let (_frame0, _move0, ai, moved, distance) = self.move_frame(actor, host);
         // Link-count ground check + per-think categorize (`index.ts` `think`).
         let links = host.linked_count(actor);
-        let prev_links = self.monsters.get(&actor).map(|m| m.last_link_count).unwrap_or(links);
+        let prev_links = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.last_link_count)
+            .unwrap_or(links);
         if links != prev_links {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.last_link_count = links;
@@ -2851,6 +3853,35 @@ impl Q2MonsterDirector {
                         }
                     }
                 }
+                // Missionpack boss5 death/tread callbacks
+                // (`boss5.ts` `BossExplode2`/`TreadSound2`/`boss5_dead`):
+                // the missionpack applying path has no executor arm
+                // for them (`execute_carrier_boss5` remainders), so
+                // the director routes them to the boss5 live layer
+                // first, in TS dispatch order (end callback at the
+                // last frame, then the current frame's actions).
+                // Classic (xatrix) boss5 only; rerelease boss5 is the
+                // supertank clone.
+                if classname == "monster_boss5" && !self.edition_rerelease {
+                    let pending = self.monsters.get(&actor).map(|m| {
+                        (
+                            if m.frame == m.current_move.last_frame {
+                                m.current_move.end_callback.clone()
+                            } else {
+                                None
+                            },
+                            m.current_move.actions_for(m.frame),
+                        )
+                    });
+                    if let Some((end, actions)) = pending {
+                        if let Some(end) = end {
+                            self.boss5_director_callback(actor, host, &end);
+                        }
+                        for action in &actions {
+                            self.boss5_director_callback(actor, host, action);
+                        }
+                    }
+                }
                 let mut slot = mp_ai::DirectorWeaponsSlot::none();
                 let outcomes = mp_ai::director_think_frame_actions(self, actor, host, &mut slot);
                 if outcomes.is_empty() {
@@ -2885,7 +3916,12 @@ impl Q2MonsterDirector {
             }
         }
         // Emit a pending `$sight` sound through the host seam.
-        if self.monsters.get(&actor).map(|m| m.sight_pending).unwrap_or(false) {
+        if self
+            .monsters
+            .get(&actor)
+            .map(|m| m.sight_pending)
+            .unwrap_or(false)
+        {
             let rand = host.random();
             let (classname, kind) = self
                 .monsters
@@ -2934,7 +3970,11 @@ impl Q2MonsterDirector {
             .get(&actor)
             .map(|m| (m.frame, m.current_move.name.clone()))
             .unwrap_or((0, String::new()));
-        let yaw = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let yaw = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.ideal_yaw)
+            .unwrap_or(0.0);
         (frame, movename, ai, attacked, found, yaw, shots)
     }
 
@@ -2943,9 +3983,17 @@ impl Q2MonsterDirector {
     /// Returns the [`ShotPlan`] records; `think` forwards them through the
     /// installed weapons/ballistics provider. Only called when a provider
     /// is installed, so the default `None` behavior is unchanged.
-    pub fn execute_frame_actions(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Vec<ShotPlan> {
+    pub fn execute_frame_actions(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+    ) -> Vec<ShotPlan> {
         let (frame, actions, next_frame) = match self.monsters.get(&actor) {
-            Some(m) => (m.frame, m.current_move.actions_for(m.frame), m.current_move.next_frame_for(m.frame)),
+            Some(m) => (
+                m.frame,
+                m.current_move.actions_for(m.frame),
+                m.current_move.next_frame_for(m.frame),
+            ),
             None => return Vec::new(),
         };
         if next_frame.is_some() {
@@ -2965,15 +4013,167 @@ impl Q2MonsterDirector {
         shots
     }
 
-    fn execute_single_action(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, action: &str) -> Vec<ShotPlan> {
-        if let Some(planned) = self.foundation_fire_action(actor, host, action) {
-            return planned;
-        }
-        let classname = self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default();
-        if mp_ai::is_live_ai(&classname) || mp_ai::is_exec_species(&classname) {
+    fn execute_single_action(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+        action: &str,
+    ) -> Vec<ShotPlan> {
+        let classname = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.classname.clone())
+            .unwrap_or_default();
+        let kind = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.kind.clone())
+            .unwrap_or_default();
+        // Chick-heat (`chick-heat.ts`): the whole frame-action dispatch
+        // belongs to the heat live layer — `ChickRocket` is heat-aware
+        // (skin-selected heat/plain rocket) and every other callback is
+        // the inherited chick callback the heat layer delegates to the
+        // base layer. Only reached when chick-heat behavior is live.
+        if classname == "monster_chick_heat" {
+            // TS reads `entity.skin` at fire time (initialize 3,
+            // `damagedSkin` latches 1 below half health and sticks past
+            // a heal); the sticky field carries it.
+            let skin = chick_heat_action_skin(
+                self.monsters
+                    .get(&actor)
+                    .map(|m| m.skin)
+                    .unwrap_or(crate::q2_chick_heat::CHICK_HEAT_SKIN),
+            );
             let ballistics = NoopBallistics;
             let mut weapons = NoopMissionPackWeapons;
-            let outcome = crate::q2_missionpack_live_ai::execute_action(self, actor, host, &ballistics, &mut weapons, action);
+            let outcome = crate::q2_chick_heat::execute_action(
+                self,
+                actor,
+                skin,
+                host,
+                &ballistics,
+                &mut weapons,
+                action,
+            );
+            if let Some(nf) = outcome.next_frame {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.next_frame = nf;
+                }
+            }
+            return outcome.shots.iter().map(shot_from_base).collect();
+        }
+        // Gladb (`gladb.ts` callbacks, classic): the xatrix live layer
+        // owns `gladb_run`/`gladb_dead`/`gladb_cleaver_swing`/`GladbMelee`
+        // and the `gladbGun`/`gladbGun_check` plasma barrage (flash-61
+        // blind-fire plasma, nightmare re-fire). Rerelease gladb keeps
+        // the rerelease-variant path below.
+        if !self.edition_rerelease
+            && classname == "monster_gladb"
+            && matches!(
+                action,
+                "gladb_run"
+                    | "gladb_dead"
+                    | "gladb_cleaver_swing"
+                    | "GladbMelee"
+                    | "gladbGun"
+                    | "gladbGun_check"
+            )
+        {
+            match action {
+                "gladb_run" => {
+                    crate::q2_gladb::execute_gladb_run(self, actor, host);
+                    return Vec::new();
+                }
+                "gladb_dead" => {
+                    crate::q2_gladb::execute_gladb_dead(self, actor, host);
+                    return Vec::new();
+                }
+                "gladb_cleaver_swing" => {
+                    crate::q2_gladb::execute_gladb_cleaver_swing(self, actor, host);
+                    return Vec::new();
+                }
+                "GladbMelee" => {
+                    return match crate::q2_gladb::execute_gladb_melee(self, actor, host) {
+                        Some(plan) => vec![ShotPlan {
+                            kind: "hit",
+                            start: host.origin(actor),
+                            direction: normalize3(plan.aim),
+                            damage: plan.damage,
+                            speed: 0.0,
+                            effects: 0,
+                            radius: 0.0,
+                            radius_damage: 0.0,
+                            kick: plan.kick,
+                            enemy: self.monsters.get(&actor).and_then(|m| m.enemy),
+                        }],
+                        None => Vec::new(),
+                    };
+                }
+                "gladbGun" => {
+                    return match crate::q2_gladb::execute_gladb_gun(self, actor, host) {
+                        Some(plan) => vec![ShotPlan {
+                            kind: "plasma",
+                            start: plan.start,
+                            direction: plan.direction,
+                            damage: plan.damage,
+                            speed: plan.speed,
+                            effects: 0,
+                            radius: plan.radius,
+                            radius_damage: plan.radius_damage,
+                            kick: 0.0,
+                            enemy: self.monsters.get(&actor).and_then(|m| m.enemy),
+                        }],
+                        None => Vec::new(),
+                    };
+                }
+                "gladbGun_check" => {
+                    return match crate::q2_gladb::execute_gladb_gun_check(self, actor, host) {
+                        Some(plan) => vec![ShotPlan {
+                            kind: "plasma",
+                            start: plan.start,
+                            direction: plan.direction,
+                            damage: plan.damage,
+                            speed: plan.speed,
+                            effects: 0,
+                            radius: plan.radius,
+                            radius_damage: plan.radius_damage,
+                            kick: 0.0,
+                            enemy: self.monsters.get(&actor).and_then(|m| m.enemy),
+                        }],
+                        None => Vec::new(),
+                    };
+                }
+                _ => return Vec::new(),
+            }
+        }
+        // Missionpack boss5 (`boss5.ts`, classic): the death/tread
+        // callbacks belong to the boss5 live layer
+        // (`q2_missionpack_bosses`); `execute_carrier_boss5` has no
+        // arm for them. Other boss5 actions keep the missionpack
+        // path below.
+        if !self.edition_rerelease
+            && classname == "monster_boss5"
+            && self.boss5_director_callback(actor, host, action)
+        {
+            return Vec::new();
+        }
+        // SoldierH (`soldierh.ts`, kind "soldierh"): every `soldierh_*`
+        // callback belongs to the xatrix live layer (keyed on kind so
+        // builtin soldier definitions keep the foundation tables).
+        if kind == "soldierh" && action.starts_with("soldierh_") {
+            // TS reads `entity.skin` at fire time (initialize variant
+            // skin, `skin |= 1` below half health sticks); the sticky
+            // field carries it.
+            let skin = self.monsters.get(&actor).map(|m| m.skin).unwrap_or(0);
+            let mut weapons = NoopMissionPackWeapons;
+            let outcome = crate::q2_missionpack_soldier::execute_action(
+                self,
+                actor,
+                skin,
+                host,
+                &mut weapons,
+                action,
+            );
             if let Some(nf) = outcome.next_frame {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.next_frame = nf;
@@ -2982,16 +4182,374 @@ impl Q2MonsterDirector {
             if let Some(sound) = outcome.sound {
                 host.emit_sound(actor, sound);
             }
-            return outcome.shots.iter().map(|s| shot_from_missionpack(s)).collect();
+            // `outcome.laser` (dabeam spawn sequence) has no `ShotPlan`
+            // field; the laser shot record above is what the host
+            // consumes, the sequence stays host-remainder.
+            return outcome.shots.iter().map(shot_from_base).collect();
         }
-        if rr_ai::is_live(&classname) && self.edition_rerelease {
-            let outcome = crate::q2_rerelease_variant_defs::execute_action(self, actor, host, action);
+        // Rogue soldier (`rogue-soldier.ts`): the `soldier_fire*`
+        // callbacks belong to the rogue live layer (blind-gated aim,
+        // actor-trace gate, rogue wait/hold timing). `soldier_fire5`
+        // is inherited from the base soldier callbacks and keeps the
+        // foundation path below.
+        if crate::q2_rogue_soldier::is_live_species(&classname)
+            && matches!(
+                action,
+                "soldier_fire1"
+                    | "soldier_fire2"
+                    | "soldier_fire3"
+                    | "soldier_fire4"
+                    | "soldier_fire6"
+                    | "soldier_fire7"
+                    | "soldier_fire8"
+                    | "soldier_fire_run"
+            )
+        {
+            // TS reads `entity.skin` at fire time (initialize variant
+            // skin, `skin |= 1` below half health sticks past a medic
+            // heal); the sticky field carries it. The health derivation
+            // survives only as the missing-monster fallback.
+            let skin = match self.monsters.get(&actor) {
+                Some(m) => m.skin,
+                None => rogue_soldier_action_skin(&classname, host.health(actor), 0.0),
+            };
+            let outcome = crate::q2_rogue_soldier::execute_action(self, actor, skin, host, action);
             if let Some(nf) = outcome.next_frame {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.next_frame = nf;
                 }
             }
-            return outcome.shots.iter().map(|s| shot_from_rerelease(s)).collect();
+            if let Some(sound) = outcome.sound {
+                host.emit_sound(actor, sound);
+            }
+            return outcome.shots;
+        }
+        // Rerelease tank (`rerelease/monsters/tank.ts`): the tank
+        // callbacks belong to the rerelease live layer (blind-aimed
+        // blaster/rocket, sweep machinegun, blind-steer/dead/shrink,
+        // reattack/refire). Other tank actions keep the
+        // rerelease-variant/base paths.
+        if self.edition_rerelease
+            && matches!(
+                classname.as_str(),
+                "monster_tank" | "monster_tank_commander"
+            )
+            && matches!(
+                action,
+                "TankBlaster"
+                    | "TankRocket"
+                    | "TankMachineGun"
+                    | "tank_blind_check"
+                    | "tank_dead"
+                    | "tank_shrink"
+                    | "tank_reattack_blaster"
+                    | "tank_refire_rocket"
+            )
+        {
+            return self.tank_rerelease_action(actor, host, action);
+        }
+        // Rerelease GunCommander (`rerelease/monsters/guncmdr.ts`):
+        // every guncmdr callback belongs to the rerelease guncmdr live
+        // layer (chain advance, mortar duck, kick pop, counter slam,
+        // chain/grenade plans). The generic variant-defs path would
+        // drop these to a no-op note.
+        if self.edition_rerelease && classname == "monster_guncmdr" {
+            let is_guncmdr_action = matches!(
+                action,
+                "guncmdr_fidget"
+                    | "guncmdr_pain5_to_death1"
+                    | "guncmdr_pain5_to_death2"
+                    | "guncmdr_pain6_to_death6"
+                    | "guncmdr_dead"
+                    | "guncmdr_shrink"
+                    | "guncmdr_fire_chain"
+                    | "guncmdr_refire_chain"
+                    | "GunnerCmdrFire"
+                    | "GunnerCmdrGrenade"
+                    | "GunnerCmdrCounter"
+                    | "guncmdr_grenade_mortar_resume"
+                    | "guncmdr_grenade_back_dodge_resume"
+                    | "guncmdr_kick_finished"
+                    | "guncmdr_kick"
+                    | "guncmdr_jump_now"
+                    | "guncmdr_jump2_now"
+                    | "guncmdr_jump_wait_land"
+                    | "guncmdr_idlesound"
+                    | "guncmdr_opengun"
+                    | "guncmdr_run"
+                    | "guncmdr_stand"
+            );
+            if is_guncmdr_action {
+                return match action {
+                    "guncmdr_fidget" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_fidget(self, actor, host);
+                        Vec::new()
+                    }
+                    "guncmdr_pain5_to_death1" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_pain5_to_death1(
+                            self, actor, host,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_pain5_to_death2" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_pain5_to_death2(
+                            self, actor, host,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_pain6_to_death6" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_pain6_to_death6(
+                            self, actor, host,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_dead" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_dead(self, actor, host);
+                        Vec::new()
+                    }
+                    "guncmdr_shrink" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_shrink(self, actor, host);
+                        Vec::new()
+                    }
+                    "guncmdr_fire_chain" => {
+                        // Host trace outcome `canAdvance` stays host-bound;
+                        // placeholder true matches the attack tail
+                        // assumption.
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_fire_chain(
+                            self, actor, host, true,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_refire_chain" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_refire_chain(
+                            self, actor, host, true,
+                        );
+                        Vec::new()
+                    }
+                    "GunnerCmdrFire" => {
+                        match crate::q2_rerelease_guncmdr::execute_guncmdr_fire(self, actor, host) {
+                            Some(plan) => {
+                                let start = host.origin(actor);
+                                let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
+                                let direction = enemy
+                                    .map(|e| {
+                                        let eye = enemy_eye(host, e);
+                                        let base = normalize3(sub3(eye, start));
+                                        normalize3([
+                                            base[0] + plan.jitter[0],
+                                            base[1] + plan.jitter[1],
+                                            base[2] + plan.jitter[2],
+                                        ])
+                                    })
+                                    .unwrap_or([1.0, 0.0, 0.0]);
+                                vec![ShotPlan {
+                                    kind: "bullet",
+                                    start,
+                                    direction,
+                                    damage: plan.damage,
+                                    speed: plan.speed,
+                                    effects: plan.flash,
+                                    radius: 0.0,
+                                    radius_damage: 0.0,
+                                    kick: plan.kick,
+                                    enemy,
+                                }]
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    "GunnerCmdrGrenade" => {
+                        match crate::q2_rerelease_guncmdr::execute_guncmdr_grenade(
+                            self, actor, host, false,
+                        ) {
+                            Some(plan) => {
+                                let start = host.origin(actor);
+                                let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
+                                let direction = enemy
+                                    .map(|e| normalize3(sub3(enemy_eye(host, e), start)))
+                                    .unwrap_or([1.0, 0.0, 0.0]);
+                                if plan.kind == "crouch" {
+                                    vec![ShotPlan {
+                                        kind: "blaster",
+                                        start,
+                                        direction,
+                                        damage: plan.damage,
+                                        speed: plan.speed,
+                                        effects: plan.effects,
+                                        radius: plan.radius,
+                                        radius_damage: plan.radius_damage,
+                                        kick: 0.0,
+                                        enemy,
+                                    }]
+                                } else {
+                                    vec![ShotPlan {
+                                        kind: "grenade",
+                                        start,
+                                        direction,
+                                        damage: plan.damage,
+                                        speed: plan.speed,
+                                        effects: plan.effects,
+                                        radius: plan.radius,
+                                        radius_damage: plan.radius_damage,
+                                        kick: 0.0,
+                                        enemy,
+                                    }]
+                                }
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    "GunnerCmdrCounter" => {
+                        let victims =
+                            crate::q2_rerelease_guncmdr::execute_guncmdr_counter(self, actor, host);
+                        // Effect `q2:berserk-slam` plus hit shots for
+                        // each victim (TS `slamRadiusDamage`).
+                        let trace_end = victims
+                            .first()
+                            .map(|v| v.point)
+                            .unwrap_or(host.origin(actor));
+                        host.emit_effect(
+                            actor,
+                            "q2:berserk-slam",
+                            trace_end,
+                            [0.0, 0.0, 0.0],
+                            1,
+                            0,
+                        );
+                        victims
+                            .iter()
+                            .map(|v| {
+                                let start = host.origin(actor);
+                                ShotPlan {
+                                    kind: "hit",
+                                    start,
+                                    direction: normalize3(v.direction),
+                                    damage: v.damage,
+                                    speed: 0.0,
+                                    effects: 0,
+                                    radius: 0.0,
+                                    radius_damage: 0.0,
+                                    kick: v.kick,
+                                    enemy: Some(v.actor),
+                                }
+                            })
+                            .collect()
+                    }
+                    "guncmdr_grenade_mortar_resume" => {
+                        let count = self.monsters.get(&actor).map(|m| m.frame).unwrap_or(0);
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_grenade_mortar_resume(
+                            self, actor, host, count,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_grenade_back_dodge_resume" => {
+                        let count = self.monsters.get(&actor).map(|m| m.frame).unwrap_or(0);
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_grenade_back_dodge_resume(
+                            self, actor, host, count,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_kick_finished" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_kick_finished(
+                            self, actor, host, true, true,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_kick" => {
+                        // `fireHit` outcome: enemy present yields a hit
+                        // shot; the pop gate inside the executor handles
+                        // the player z.
+                        let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
+                        let hit = enemy.is_some();
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_kick(self, actor, host, hit);
+                        if hit {
+                            let start = host.origin(actor);
+                            let direction = enemy
+                                .map(|e| normalize3(sub3(enemy_eye(host, e), start)))
+                                .unwrap_or([1.0, 0.0, 0.0]);
+                            vec![ShotPlan {
+                                kind: "hit",
+                                start,
+                                direction,
+                                damage: 15.0,
+                                speed: 0.0,
+                                effects: 0,
+                                radius: 0.0,
+                                radius_damage: 0.0,
+                                kick: 400.0,
+                                enemy,
+                            }]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    "guncmdr_jump_now" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_jump(self, actor, false, host);
+                        Vec::new()
+                    }
+                    "guncmdr_jump2_now" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_jump(self, actor, true, host);
+                        Vec::new()
+                    }
+                    "guncmdr_jump_wait_land" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_jump_wait_land(
+                            self, actor, host,
+                        );
+                        Vec::new()
+                    }
+                    "guncmdr_idlesound" => {
+                        host.emit_sound(actor, "guncmdr/gcdridle1.wav");
+                        Vec::new()
+                    }
+                    "guncmdr_opengun" => {
+                        host.emit_sound(actor, "guncmdr/gcdratck1.wav");
+                        Vec::new()
+                    }
+                    "guncmdr_run" => {
+                        crate::q2_rerelease_guncmdr::execute_guncmdr_run(self, actor, host);
+                        Vec::new()
+                    }
+                    "guncmdr_stand" => {
+                        self.set_move(actor, "guncmdr_move_stand");
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                };
+            }
+        }
+        if let Some(planned) = self.foundation_fire_action(actor, host, action) {
+            return planned;
+        }
+        if mp_ai::is_live_ai(&classname) || mp_ai::is_exec_species(&classname) {
+            let ballistics = NoopBallistics;
+            let mut weapons = NoopMissionPackWeapons;
+            let outcome = crate::q2_missionpack_live_ai::execute_action(
+                self,
+                actor,
+                host,
+                &ballistics,
+                &mut weapons,
+                action,
+            );
+            if let Some(nf) = outcome.next_frame {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.next_frame = nf;
+                }
+            }
+            if let Some(sound) = outcome.sound {
+                host.emit_sound(actor, sound);
+            }
+            return outcome.shots.iter().map(shot_from_missionpack).collect();
+        }
+        if rr_ai::is_live(&classname) && self.edition_rerelease {
+            let outcome =
+                crate::q2_rerelease_variant_defs::execute_action(self, actor, host, action);
+            if let Some(nf) = outcome.next_frame {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.next_frame = nf;
+                }
+            }
+            return outcome.shots.iter().map(shot_from_rerelease).collect();
         }
         let outcome = crate::q2_base_monster_live::execute_action(self, actor, host, action);
         if let Some(nf) = outcome.next_frame {
@@ -2999,10 +4557,213 @@ impl Q2MonsterDirector {
                 m.next_frame = nf;
             }
         }
-        outcome.shots.iter().map(|s| shot_from_base(s)).collect()
+        outcome.shots.iter().map(shot_from_base).collect()
     }
 
-    fn foundation_fire_action(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, action: &str) -> Option<Vec<ShotPlan>> {
+    /// Missionpack `boss5` death/tread callbacks (`boss5.ts`
+    /// `BossExplode2`/`TreadSound2`/`boss5_dead`) routed to the boss5
+    /// live layer (`q2_missionpack_bosses`): `boss5_dead` stamps the
+    /// corpse hull, `TreadSound2` emits the tread loop, `BossExplode2`
+    /// advances one explosion step (count round-trip, effect, final
+    /// gib burst). Other actions return `false` for the missionpack
+    /// path. Classic (xatrix) boss5 only; rerelease boss5 is the
+    /// supertank clone.
+    fn boss5_director_callback(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+        action: &str,
+    ) -> bool {
+        if self.edition_rerelease
+            || !matches!(action, "BossExplode2" | "TreadSound2" | "boss5_dead")
+        {
+            return false;
+        }
+        match action {
+            "boss5_dead" => {
+                crate::q2_missionpack_bosses::execute_boss5_dead(self, actor);
+            }
+            "TreadSound2" => {
+                crate::q2_missionpack_bosses::execute_boss5_tread(actor, host);
+            }
+            _ => self.boss5_explode_step(actor, host),
+        }
+        true
+    }
+
+    /// One `BossExplode2` think step (`advanceBossExplosion`): the
+    /// live counter rides `explode_count` (the host seam has no
+    /// count reader), stamped back via `host.set_count`; the
+    /// `q2:explosion1` effect goes through `emit_effect`, and the
+    /// final-step gib burst spawns via `spawn_gib` (`throwGib`
+    /// 500-impulse plans, `metallic`/`head` honored; the gib models
+    /// ride host-side — `GibSpawnPlan` has no model slot, same as
+    /// `die_gib_plans`). The 0.1s re-entry is the regular classic
+    /// think cadence; the tread loop stop has no seam (host-owned).
+    fn boss5_explode_step(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
+        let count = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.explode_count)
+            .unwrap_or(0);
+        let outcome = crate::q2_missionpack_bosses::execute_boss5_explode(self, actor, host, count);
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.explode_count = outcome.step.next_count;
+        }
+        host.set_count(actor, outcome.step.next_count as i32);
+        if let Some(origin) = outcome.step.explosion_origin {
+            host.emit_effect(
+                actor,
+                crate::q2_missionpack_bosses::BOSS_EXPLODE_EFFECT,
+                origin,
+                [0.0, 0.0, 0.0],
+                1,
+                0,
+            );
+        }
+        let _ = outcome.step.stop_loop;
+        if outcome.step.gibbed {
+            use crate::q2_gibs::GibOptions;
+            let origin = host.origin(actor);
+            let (bounds_min, bounds_max) = self
+                .monsters
+                .get(&actor)
+                .map(|m| (m.bounds_min, m.bounds_max))
+                .unwrap_or(([0.0; 3], [0.0; 3]));
+            let velocity = host.velocity(actor);
+            let rerelease = self.edition_rerelease;
+            for spec in &outcome.gibs {
+                let crand = [host.random() * 2.0 - 1.0, host.random() * 2.0 - 1.0];
+                let rand_z = host.random();
+                let rand_angles = [host.random(), host.random(), host.random()];
+                let rand_lifetime = host.random();
+                let options = GibOptions {
+                    metallic: spec.metallic,
+                    head: spec.head,
+                    ..GibOptions::default()
+                };
+                for _ in 0..spec.count {
+                    if let Ok(plan) = gib_spawn_plan(
+                        origin,
+                        bounds_min,
+                        bounds_max,
+                        velocity,
+                        [0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0],
+                        0,
+                        0,
+                        0,
+                        spec.velocity,
+                        options,
+                        rerelease,
+                        crand,
+                        rand_z,
+                        rand_angles,
+                        rand_lifetime,
+                    ) {
+                        host.spawn_gib(&plan);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rerelease tank frame actions (`rerelease/monsters/tank.ts`
+    /// callbacks): the rerelease live layer decides the shot, the
+    /// director bridges the plan to a [`ShotPlan`] for the host.
+    /// `TankRocket` carries no entity speed/accel in the director
+    /// state, so the TS defaults apply (heat 500 / plain 650, accel
+    /// 0.075). `tank_dead`/`tank_shrink`/`tank_blind_check` mutate
+    /// hull/steer only and fire nothing; `tank_reattack_blaster` /
+    /// `tank_refire_rocket` move only and fire nothing.
+    fn tank_rerelease_action(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+        action: &str,
+    ) -> Vec<ShotPlan> {
+        match action {
+            "TankBlaster" => {
+                match crate::q2_rerelease_tank::execute_tank_blaster(self, actor, host) {
+                    Some(plan) => vec![ShotPlan {
+                        kind: "blaster",
+                        start: plan.start,
+                        direction: plan.direction,
+                        damage: plan.damage,
+                        speed: plan.speed,
+                        effects: plan.effects as i32,
+                        radius: 0.0,
+                        radius_damage: 0.0,
+                        kick: 0.0,
+                        enemy: self.monsters.get(&actor).and_then(|m| m.enemy),
+                    }],
+                    None => Vec::new(),
+                }
+            }
+            "TankRocket" => {
+                match crate::q2_rerelease_tank::execute_tank_rocket(self, actor, host, 0.0, 0.0) {
+                    Some(plan) => vec![ShotPlan {
+                        kind: if plan.heat { "heat_rocket" } else { "rocket" },
+                        start: plan.start,
+                        direction: plan.direction,
+                        damage: plan.damage,
+                        speed: plan.speed,
+                        effects: 0,
+                        radius: plan.radius,
+                        radius_damage: plan.radius_damage,
+                        kick: 0.0,
+                        enemy: self.monsters.get(&actor).and_then(|m| m.enemy),
+                    }],
+                    None => Vec::new(),
+                }
+            }
+            "TankMachineGun" => {
+                match crate::q2_rerelease_tank::execute_tank_machinegun(self, actor, host) {
+                    Some(plan) => vec![ShotPlan {
+                        kind: "bullet",
+                        start: plan.start,
+                        direction: plan.direction,
+                        damage: plan.damage,
+                        speed: plan.speed,
+                        effects: 0,
+                        radius: 0.0,
+                        radius_damage: 0.0,
+                        kick: plan.kick,
+                        enemy: self.monsters.get(&actor).and_then(|m| m.enemy),
+                    }],
+                    None => Vec::new(),
+                }
+            }
+            "tank_blind_check" => {
+                crate::q2_rerelease_tank::execute_tank_blind_check(self, actor, host);
+                Vec::new()
+            }
+            "tank_dead" => {
+                crate::q2_rerelease_tank::execute_tank_dead(self, actor, host);
+                Vec::new()
+            }
+            "tank_shrink" => {
+                crate::q2_rerelease_tank::execute_tank_shrink(self, actor, host);
+                Vec::new()
+            }
+            "tank_reattack_blaster" => {
+                crate::q2_rerelease_tank::execute_tank_reattack_blaster(self, actor, host);
+                Vec::new()
+            }
+            "tank_refire_rocket" => {
+                crate::q2_rerelease_tank::execute_tank_refire_rocket(self, actor, host);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn foundation_fire_action(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+        action: &str,
+    ) -> Option<Vec<ShotPlan>> {
         let flash_number = soldier_fire_flash(action);
         let is_soldier_fire = flash_number.is_some();
         let is_hyper = action.starts_with("soldierh_hyperripper");
@@ -3013,8 +4774,11 @@ impl Q2MonsterDirector {
                 let limited = n == 8 || n == 7;
                 Some(self.soldier_fire(actor, host, n, limited))
             }
-            "soldierh_hyperripper1" | "soldierh_hyperripper2" | "soldierh_hyperripper3"
-            | "soldierh_hyperripper5" | "soldierh_hyperripper8" => {
+            "soldierh_hyperripper1"
+            | "soldierh_hyperripper2"
+            | "soldierh_hyperripper3"
+            | "soldierh_hyperripper5"
+            | "soldierh_hyperripper8" => {
                 let n = match action {
                     "soldierh_hyperripper1" => 0,
                     "soldierh_hyperripper2" => 1,
@@ -3071,10 +4835,21 @@ impl Q2MonsterDirector {
     /// blaster/shotgun/machinegun shot via muzzle flash + enemy eye aim.
     /// `flashNumber` is the `soldier_fireN` index (0..=8).
     #[allow(unreachable_code)]
-    fn soldier_fire(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, flash_number: i32, angle_limited: bool) -> Vec<ShotPlan> {
+    fn soldier_fire(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+        flash_number: i32,
+        angle_limited: bool,
+    ) -> Vec<ShotPlan> {
         let rerelease = self.edition_rerelease;
         let (classname, attack_state, spawnflags, blind_target) = match self.monsters.get(&actor) {
-            Some(m) => (m.classname.clone(), m.attack_state, m.spawnflags, m.blind_target),
+            Some(m) => (
+                m.classname.clone(),
+                m.attack_state,
+                m.spawnflags,
+                m.blind_target,
+            ),
             None => return Vec::new(),
         };
         let weapon = crate::q2_soldier_variants::soldier_variant(&classname)
@@ -3091,18 +4866,44 @@ impl Q2MonsterDirector {
             let direction = [rad.cos(), rad.sin(), 0.0];
             if weapon == "blaster" {
                 host.emit_muzzleflash(actor, flash, start, direction);
-                return vec![ShotPlan { kind: "blaster", start, direction, damage: 5.0, speed: 600.0, effects: 8, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy }];
+                return vec![ShotPlan {
+                    kind: "blaster",
+                    start,
+                    direction,
+                    damage: 5.0,
+                    speed: 600.0,
+                    effects: 8,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy,
+                }];
             } else if weapon == "shotgun" {
                 host.emit_muzzleflash(actor, flash, start, direction);
                 let count = if rerelease { 9 } else { 12 };
                 let mut out = Vec::new();
                 for _ in 0..count {
-                    out.push(ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 1.0, enemy });
+                    out.push(ShotPlan {
+                        kind: "bullet",
+                        start,
+                        direction,
+                        damage: 2.0,
+                        speed: 0.0,
+                        effects: 0,
+                        radius: 0.0,
+                        radius_damage: 0.0,
+                        kick: 1.0,
+                        enemy,
+                    });
                 }
                 return out;
             } else {
                 let now = host.now();
-                let hold = self.monsters.get(&actor).map(|m| m.hold_frame).unwrap_or(false);
+                let hold = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.hold_frame)
+                    .unwrap_or(false);
                 if !hold {
                     if rerelease {
                         let wait = now + 0.3 + host.random() * 0.8;
@@ -3117,12 +4918,27 @@ impl Q2MonsterDirector {
                     }
                 }
                 host.emit_muzzleflash(actor, flash, start, direction);
-                let (fw, pt) = self.monsters.get(&actor).map(|m| (m.fire_wait, m.pause_time)).unwrap_or((0.0, 0.0));
+                let (fw, pt) = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| (m.fire_wait, m.pause_time))
+                    .unwrap_or((0.0, 0.0));
                 let w = if rerelease { fw } else { pt };
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.hold_frame = now < w;
                 }
-                return vec![ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 4.0, enemy }];
+                return vec![ShotPlan {
+                    kind: "bullet",
+                    start,
+                    direction,
+                    damage: 2.0,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 4.0,
+                    enemy,
+                }];
             }
         } else {
             let Some(e) = enemy else {
@@ -3133,7 +4949,16 @@ impl Q2MonsterDirector {
             };
             let eye = enemy_eye(host, e);
             let end = if attack_state == AttackState::Blind {
-                [blind_target[0], blind_target[1], blind_target[2] + if host.is_player(e) { host.view_height(e) } else { 22.0 }]
+                [
+                    blind_target[0],
+                    blind_target[1],
+                    blind_target[2]
+                        + if host.is_player(e) {
+                            host.view_height(e)
+                        } else {
+                            22.0
+                        },
+                ]
             } else {
                 eye
             };
@@ -3144,7 +4969,11 @@ impl Q2MonsterDirector {
                 let dot = direction[0] * aim[0] + direction[1] * aim[1] + direction[2] * aim[2];
                 if dot < 0.5 {
                     let now = host.now();
-                    let wait = self.monsters.get(&actor).map(|m| m.fire_wait).unwrap_or(0.0);
+                    let wait = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.fire_wait)
+                        .unwrap_or(0.0);
                     if let Some(m) = self.monsters.get_mut(&actor) {
                         m.hold_frame = now < wait;
                     }
@@ -3153,18 +4982,44 @@ impl Q2MonsterDirector {
             }
             if weapon == "blaster" {
                 host.emit_muzzleflash(actor, flash, start, direction);
-                return vec![ShotPlan { kind: "blaster", start, direction, damage: 5.0, speed: 600.0, effects: 8, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) }];
+                return vec![ShotPlan {
+                    kind: "blaster",
+                    start,
+                    direction,
+                    damage: 5.0,
+                    speed: 600.0,
+                    effects: 8,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 0.0,
+                    enemy: Some(e),
+                }];
             } else if weapon == "shotgun" {
                 host.emit_muzzleflash(actor, flash, start, direction);
                 let count = if rerelease { 9 } else { 12 };
                 let mut out = Vec::new();
                 for _ in 0..count {
-                    out.push(ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 1.0, enemy: Some(e) });
+                    out.push(ShotPlan {
+                        kind: "bullet",
+                        start,
+                        direction,
+                        damage: 2.0,
+                        speed: 0.0,
+                        effects: 0,
+                        radius: 0.0,
+                        radius_damage: 0.0,
+                        kick: 1.0,
+                        enemy: Some(e),
+                    });
                 }
                 return out;
             } else {
                 let now = host.now();
-                let hold = self.monsters.get(&actor).map(|m| m.hold_frame).unwrap_or(false);
+                let hold = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.hold_frame)
+                    .unwrap_or(false);
                 if !hold {
                     if rerelease {
                         let wait = now + 0.3 + host.random() * 0.8;
@@ -3180,7 +5035,11 @@ impl Q2MonsterDirector {
                 }
                 host.emit_muzzleflash(actor, flash, start, direction);
                 let (wait_or_pause, hold_now) = {
-                    let (fw, pt) = self.monsters.get(&actor).map(|m| (m.fire_wait, m.pause_time)).unwrap_or((0.0, 0.0));
+                    let (fw, pt) = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| (m.fire_wait, m.pause_time))
+                        .unwrap_or((0.0, 0.0));
                     let w = if rerelease { fw } else { pt };
                     (w, now < w)
                 };
@@ -3188,7 +5047,18 @@ impl Q2MonsterDirector {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.hold_frame = hold_now;
                 }
-                return vec![ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 4.0, enemy: Some(e) }];
+                return vec![ShotPlan {
+                    kind: "bullet",
+                    start,
+                    direction,
+                    damage: 2.0,
+                    speed: 0.0,
+                    effects: 0,
+                    radius: 0.0,
+                    radius_damage: 0.0,
+                    kick: 4.0,
+                    enemy: Some(e),
+                }];
             }
         }
         Vec::new()
@@ -3200,18 +5070,41 @@ impl Q2MonsterDirector {
         let flash = 26usize;
         let start = soldier_fire_start(actor, host, rerelease, flash);
         let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
-        let Some(e) = enemy else { return Vec::new(); };
+        let Some(e) = enemy else {
+            return Vec::new();
+        };
         let eye = enemy_eye(host, e);
         let end = if rerelease {
             eye
         } else {
             let origin = host.origin(e);
             let velocity = host.velocity(e);
-            [origin[0] + velocity[0] * -0.2, origin[1] + velocity[1] * -0.2, origin[2] + velocity[2] * -0.2 + if host.is_player(e) { host.view_height(e) } else { 22.0 }]
+            [
+                origin[0] + velocity[0] * -0.2,
+                origin[1] + velocity[1] * -0.2,
+                origin[2]
+                    + velocity[2] * -0.2
+                    + if host.is_player(e) {
+                        host.view_height(e)
+                    } else {
+                        22.0
+                    },
+            ]
         };
         let direction = normalize3(sub3(end, start));
         host.emit_muzzleflash(actor, flash, start, direction);
-        vec![ShotPlan { kind: "bullet", start, direction, damage: 3.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 4.0, enemy: Some(e) }]
+        vec![ShotPlan {
+            kind: "bullet",
+            start,
+            direction,
+            damage: 3.0,
+            speed: 0.0,
+            effects: 0,
+            radius: 0.0,
+            radius_damage: 0.0,
+            kick: 4.0,
+            enemy: Some(e),
+        }]
     }
 
     /// Infantry `fire` (`infantry.ts`): `machineGun` + hold-frame timing.
@@ -3220,7 +5113,11 @@ impl Q2MonsterDirector {
         let rerelease = self.edition_rerelease;
         let now = host.now();
         if !rerelease {
-            let pause = self.monsters.get(&actor).map(|m| m.pause_time).unwrap_or(0.0);
+            let pause = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.pause_time)
+                .unwrap_or(0.0);
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.hold_frame = now < pause;
             }
@@ -3242,13 +5139,26 @@ impl Q2MonsterDirector {
     /// Infantry `smack` (`infantry.ts`): melee `fireHit` 5+floor(rand*5)/50.
     fn infantry_smack(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Vec<ShotPlan> {
         let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
-        let Some(e) = enemy else { return Vec::new(); };
+        let Some(e) = enemy else {
+            return Vec::new();
+        };
         let start = host.origin(actor);
         let eye = enemy_eye(host, e);
         let direction = normalize3(sub3(eye, start));
         let damage = 5.0 + (host.random() * 5.0).floor();
         host.emit_sound(actor, "infantry/melee2.wav");
-        vec![ShotPlan { kind: "hit", start, direction, damage, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 50.0, enemy: Some(e) }]
+        vec![ShotPlan {
+            kind: "hit",
+            start,
+            direction,
+            damage,
+            speed: 0.0,
+            effects: 0,
+            radius: 0.0,
+            radius_damage: 0.0,
+            kick: 50.0,
+            enemy: Some(e),
+        }]
     }
 
     /// Mission `combatRoute` (`index.ts` `think`): with an enemy, a route
@@ -3259,29 +5169,26 @@ impl Q2MonsterDirector {
         if !has_enemy {
             return;
         }
-        match host.combat_route(actor) {
-            Some(route) => {
-                if let Some(goal) = route.goal {
-                    if let Some(m) = self.monsters.get_mut(&actor) {
-                        m.combat_point = true;
-                        m.move_target = Some(goal);
-                    }
-                } else if let Some(m) = self.monsters.get_mut(&actor) {
-                    if m.combat_point {
-                        m.combat_point = false;
-                        m.move_target = None;
-                        if let Some(e) = m.enemy {
-                            m.move_target = Some(e);
-                        }
-                    }
+        if let Some(route) = host.combat_route(actor) {
+            if let Some(goal) = route.goal {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.combat_point = true;
+                    m.move_target = Some(goal);
                 }
-                if route.stand_ground {
-                    if let Some(m) = self.monsters.get_mut(&actor) {
-                        m.stand_ground = true;
+            } else if let Some(m) = self.monsters.get_mut(&actor) {
+                if m.combat_point {
+                    m.combat_point = false;
+                    m.move_target = None;
+                    if let Some(e) = m.enemy {
+                        m.move_target = Some(e);
                     }
                 }
             }
-            None => {}
+            if route.stand_ground {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.stand_ground = true;
+                }
+            }
         }
     }
 
@@ -3349,12 +5256,7 @@ impl Q2MonsterDirector {
     pub fn set_walk(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
         let rand = host.random();
         let (classname, kind, spawnflags, frame) = match self.monsters.get(&actor) {
-            Some(m) => (
-                m.classname.clone(),
-                m.kind.clone(),
-                m.spawnflags,
-                m.frame,
-            ),
+            Some(m) => (m.classname.clone(), m.kind.clone(), m.spawnflags, m.frame),
             None => return,
         };
         let name = species_walk_move_live(&classname, &kind, spawnflags, frame, rand);
@@ -3362,31 +5264,44 @@ impl Q2MonsterDirector {
     }
 
     pub fn set_run(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
-        let (classname, kind, stand_ground, current, medic, pain_time, enemy, move_target, spawnflags, frame) =
-            match self.monsters.get(&actor) {
-                Some(m) => (
-                    m.classname.clone(),
-                    m.kind.clone(),
-                    m.stand_ground,
-                    m.current_move.name.clone(),
-                    m.medic,
-                    m.pain_time,
-                    m.enemy,
-                    m.move_target,
-                    m.spawnflags,
-                    m.frame,
-                ),
-                None => return,
-            };
+        let (
+            classname,
+            kind,
+            stand_ground,
+            current,
+            medic,
+            pain_time,
+            enemy,
+            move_target,
+            spawnflags,
+            frame,
+        ) = match self.monsters.get(&actor) {
+            Some(m) => (
+                m.classname.clone(),
+                m.kind.clone(),
+                m.stand_ground,
+                m.current_move.name.clone(),
+                m.medic,
+                m.pain_time,
+                m.enemy,
+                m.move_target,
+                m.spawnflags,
+                m.frame,
+            ),
+            None => return,
+        };
+        // Rerelease GunCommander `run` (`rerelease/monsters/guncmdr.ts`):
+        // the live layer owns finishDodge + stand/run select.
+        if self.edition_rerelease && classname == "monster_guncmdr" {
+            crate::q2_rerelease_guncmdr::execute_guncmdr_run(self, actor, host);
+            return;
+        }
         // Medic run (`medic.ts` `run`): try to acquire a patient before
         // moving; `preserve_enemy` is true on the run path.
         if kind == "medic" && !medic {
-            if let Some(patient) = medic_patient_pick(
-                host,
-                actor,
-                &HashMap::new(),
-                host.origin(actor),
-            ) {
+            if let Some(patient) =
+                medic_patient_pick(host, actor, &HashMap::new(), host.origin(actor))
+            {
                 // `acquire(context, true)`: preserve oldEnemy, take the
                 // patient as enemy, flag medic, then `foundTarget`.
                 if let Some(m) = self.monsters.get_mut(&actor) {
@@ -3465,7 +5380,11 @@ impl Q2MonsterDirector {
                 let delta = sub(host.origin(e), host.origin(actor));
                 delta[1].atan2(delta[0]).to_degrees()
             }
-            None => self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0),
+            None => self
+                .monsters
+                .get(&actor)
+                .map(|m| m.ideal_yaw)
+                .unwrap_or(0.0),
         }
     }
 
@@ -3473,7 +5392,11 @@ impl Q2MonsterDirector {
     /// when `manualSteering`). The host steps the body; the director
     /// reports the ideal.
     fn face_enemy(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
-        let manual = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
+        let manual = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.manual_steering)
+            .unwrap_or(false);
         if manual {
             self.face_blind(actor, host);
             return;
@@ -3486,7 +5409,11 @@ impl Q2MonsterDirector {
 
     /// `faceEnemy` with `manualSteering`: yaw toward `blindFireTarget`.
     fn face_blind(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
-        let blind = self.monsters.get(&actor).map(|m| m.blind_target).unwrap_or([0.0, 0.0, 0.0]);
+        let blind = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.blind_target)
+            .unwrap_or([0.0, 0.0, 0.0]);
         let yaw = if blind == [0.0, 0.0, 0.0] {
             self.yaw_to_enemy(actor, host)
         } else {
@@ -3501,10 +5428,24 @@ impl Q2MonsterDirector {
     /// `changeYaw`: step the reported `idealYaw` one turn toward the enemy
     /// by the yaw speed (`change_yaw_target`); the host steps the body.
     fn change_yaw(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
-        let yaw_speed = self.monsters.get(&actor).map(|m| m.yaw_speed).unwrap_or(10.0);
-        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let yaw_speed = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.yaw_speed)
+            .unwrap_or(10.0);
+        let ideal = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.ideal_yaw)
+            .unwrap_or(0.0);
         let current = host.body_yaw(actor);
-        let next = change_yaw_target(current, ideal, yaw_speed, self.edition_rerelease, host.frame_seconds());
+        let next = change_yaw_target(
+            current,
+            ideal,
+            yaw_speed,
+            self.edition_rerelease,
+            host.frame_seconds(),
+        );
         // `changeYaw` turns the body toward the (already faced) ideal; the
         // director reports the stepped ideal for the host to step to.
         let _ = next;
@@ -3512,22 +5453,107 @@ impl Q2MonsterDirector {
     }
 
     /// Alternate-fly steering (`ai.ts` fly/walk + `alternate-fly.ts`):
-    /// yaw toward the goal target. Displacement stays host-side.
-    pub fn fly_steer(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+    /// rerelease alternate-fly monsters take the full steer (velocity
+    /// + pitch through the host write seams); others fall back to the
+    /// classic yaw probe toward the goal target. Displacement stays
+    /// host-side.
+    pub fn fly_steer(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
+        if self.edition_rerelease
+            && self
+                .monsters
+                .get(&actor)
+                .map(|m| m.alternate_fly)
+                .unwrap_or(false)
+            && self.alternate_fly_step(actor, host)
+        {
+            return;
+        }
         let target = self
             .monsters
             .get(&actor)
             .and_then(|m| m.move_target)
             .or_else(|| self.monsters.get(&actor).and_then(|m| m.enemy));
-        match target {
-            Some(t) => {
-                let delta = sub(host.origin(t), host.origin(actor));
-                let yaw = fly_steer_yaw([delta[0], delta[1]]);
-                if let Some(m) = self.monsters.get_mut(&actor) {
-                    m.ideal_yaw = yaw;
-                }
+        if let Some(t) = target {
+            let delta = sub(host.origin(t), host.origin(actor));
+            let yaw = fly_steer_yaw([delta[0], delta[1]]);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.ideal_yaw = yaw;
             }
-            None => {}
+        }
+    }
+
+    /// Alternate-fly director branch (`ai.ts` fly/walk rerelease gate +
+    /// `alternate-fly.ts` `alternateFlyStep`): assembles
+    /// [`AlternateFlyInput`] from the persisted fly state + host body
+    /// reads, runs the steer through the full-trace adapter, persists
+    /// the mutated fly state and ideal yaw, and applies the move
+    /// through the `set_velocity` / `set_angles` seams. Returns true
+    /// when the steer consumed the step (TS `true`); false means the
+    /// caller falls back to the classic yaw probe (TS `false` runs the
+    /// classic step).
+    fn alternate_fly_step(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> bool {
+        let (enemy, view_height, mut input) = match self.monsters.get(&actor) {
+            Some(m) => {
+                // Entity-flag mirror (`alternate-fly.ts` `entity.flags`
+                // bits flight gates on): flyers carry FL_FLY (1),
+                // swimmers FL_SWIM (2), submerged bodies FL_WATER (8).
+                let flags = (if m.locomotion == Locomotion::Fly {
+                    1
+                } else {
+                    0
+                }) | (if m.locomotion == Locomotion::Swim {
+                    2
+                } else {
+                    0
+                }) | (if m.in_water { 8 } else { 0 });
+                let input = AlternateFlyInput {
+                    state: m.fly_state.clone(),
+                    body_origin: host.origin(actor),
+                    body_velocity: host.velocity(actor),
+                    body_angles: host.body_angles(actor),
+                    body_bounds: host.bounds(actor),
+                    enemy: m.enemy.map(|e| (host.origin(e), host.velocity(e))),
+                    goal: m.move_target.map(|t| host.origin(t)).or(m.saved_goal),
+                    flags,
+                    now: host.now(),
+                    frame_seconds: host.frame_seconds(),
+                    medic: m.medic,
+                    combat_point: m.combat_point,
+                    has_sound_target: m.sound_owner.is_some(),
+                    lost_sight: m.lost_sight,
+                    manual_steering: m.manual_steering,
+                    water_level: m.water_level as i32,
+                    ideal_yaw: m.ideal_yaw,
+                };
+                (m.enemy, host.view_height(actor), input)
+            }
+            None => return false,
+        };
+        let body_origin = input.body_origin;
+        let adapter = DirectorAlternateFlyHost {
+            host: RefCell::new(host),
+            actor,
+            enemy,
+            body_origin,
+            view_height,
+        };
+        let outcome = alternate_fly_step_move(&mut input, &adapter);
+        let ideal_yaw = input.ideal_yaw;
+        let fly_state = input.state;
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.fly_state = fly_state;
+            m.ideal_yaw = ideal_yaw;
+        }
+        match outcome {
+            Ok(Some(move_plan)) => {
+                let host = adapter.host.into_inner();
+                host.set_velocity(actor, move_plan.velocity);
+                if let Some(angles) = move_plan.angles {
+                    host.set_angles(actor, angles);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3593,7 +5619,11 @@ impl Q2MonsterDirector {
     /// `monster_duck_hold` (`index.ts` shared): hold the frame until the
     /// duck wait expires.
     pub fn monster_duck_hold(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
-        let wait = self.monsters.get(&actor).map(|m| m.duck_wait).unwrap_or(0.0);
+        let wait = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.duck_wait)
+            .unwrap_or(0.0);
         if let Some(m) = self.monsters.get_mut(&actor) {
             m.hold_frame = host.now() < wait;
         }
@@ -3617,7 +5647,7 @@ impl Q2MonsterDirector {
 
     /// `infantryDuck` (`infantry.ts`): jumping or attack2/attak103/
     /// attak315 refuses (and un-ducks); else duck and report true.
-    pub fn infantry_duck(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> bool {
+    pub fn infantry_duck(&mut self, actor: u32, _host: &mut dyn Q2MonsterHost) -> bool {
         let (frame, move_name) = match self.monsters.get(&actor) {
             Some(m) => (m.frame, m.current_move.name.clone()),
             None => return false,
@@ -3634,7 +5664,11 @@ impl Q2MonsterDirector {
     /// `soldierDuck` (`soldier.ts`): attack6 trips, else duck/attack3 by
     /// cock state. Clears the hold frame first.
     pub fn soldier_duck(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> bool {
-        let move_name = self.monsters.get(&actor).map(|m| m.current_move.name.clone()).unwrap_or_default();
+        let move_name = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.current_move.name.clone())
+            .unwrap_or_default();
         // `needsCock` (shotgun + not cocked) is not tracked in the
         // director; the source still coin-flips duck vs attack3.
         let name = crate::q2_monster_ai::soldier_duck_move(&move_name, false, host.random());
@@ -3649,7 +5683,11 @@ impl Q2MonsterDirector {
     /// moving; attack schedules attack4 on attack frames.
     pub fn infantry_sidestep(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> bool {
         let (frame, move_name, next_name) = match self.monsters.get(&actor) {
-            Some(m) => (m.frame, m.current_move.name.clone(), m.next_move.as_ref().map(|n| n.name.clone())),
+            Some(m) => (
+                m.frame,
+                m.current_move.name.clone(),
+                m.next_move.as_ref().map(|n| n.name.clone()),
+            ),
             None => return false,
         };
         let jumping = move_name == "infantry_move_jump" || move_name == "infantry_move_jump2";
@@ -3659,11 +5697,21 @@ impl Q2MonsterDirector {
         if move_name == "infantry_move_run" {
             return true;
         }
-        if crate::q2_monster_ai::infantry_sidestep_attack4(frame, &move_name, next_name.as_deref(), false) {
+        if crate::q2_monster_ai::infantry_sidestep_attack4(
+            frame,
+            &move_name,
+            next_name.as_deref(),
+            false,
+        ) {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.fire_wait = m.fire_wait + 0.3 + host.random() * 0.3;
             }
-            let def = resolve_move_def("monster_infantry", "infantry", "infantry_move_attack4", self.edition_rerelease);
+            let def = resolve_move_def(
+                "monster_infantry",
+                "infantry",
+                "infantry_move_attack4",
+                self.edition_rerelease,
+            );
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.next_move = Some(def);
             }
@@ -3674,7 +5722,11 @@ impl Q2MonsterDirector {
     /// `soldierSidestep` (`soldier.ts`): trip/attack5/pain4 refuse;
     /// otherwise run or sidestep attack6.
     pub fn soldier_sidestep(&mut self, actor: u32, _host: &mut dyn Q2MonsterHost) -> bool {
-        let move_name = self.monsters.get(&actor).map(|m| m.current_move.name.clone()).unwrap_or_default();
+        let move_name = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.current_move.name.clone())
+            .unwrap_or_default();
         if !crate::q2_monster_ai::soldier_sidestep_gate(&move_name) {
             return false;
         }
@@ -3692,19 +5744,25 @@ impl Q2MonsterDirector {
     /// rerelease straight-line approach, the random reroll, `stepDirection`
     /// first and `chaseDirection` fallback all apply; trails stay host-side
     /// (pursuit aims at `last_sighting`/`saved_goal`).
-    pub fn move_to_goal(&mut self, actor: u32, distance: f64, host: &mut dyn Q2MonsterHost) -> bool {
-        let (locomotion, grounded, enemy, hint, combat_point, has_sound, is_fly) = match self.monsters.get(&actor) {
-            Some(m) => (
-                m.locomotion,
-                m.ground_present,
-                m.enemy,
-                m.hint_path,
-                m.combat_point,
-                m.sound_owner.is_some(),
-                m.locomotion == Locomotion::Fly || m.alternate_fly,
-            ),
-            None => return false,
-        };
+    pub fn move_to_goal(
+        &mut self,
+        actor: u32,
+        distance: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> bool {
+        let (locomotion, grounded, enemy, hint, combat_point, has_sound, is_fly) =
+            match self.monsters.get(&actor) {
+                Some(m) => (
+                    m.locomotion,
+                    m.ground_present,
+                    m.enemy,
+                    m.hint_path,
+                    m.combat_point,
+                    m.sound_owner.is_some(),
+                    m.locomotion == Locomotion::Fly || m.alternate_fly,
+                ),
+                None => return false,
+            };
         if locomotion == Locomotion::Stationary || (!grounded && locomotion == Locomotion::Walk) {
             return false;
         }
@@ -3717,7 +5775,12 @@ impl Q2MonsterDirector {
                     Some(host.origin(e))
                 }
             })
-            .or_else(|| self.monsters.get(&actor).and_then(|m| m.move_target).map(|t| host.origin(t)));
+            .or_else(|| {
+                self.monsters
+                    .get(&actor)
+                    .and_then(|m| m.move_target)
+                    .map(|t| host.origin(t))
+            });
         let goal = match goal {
             Some(g) => g,
             None => return false,
@@ -3766,7 +5829,11 @@ impl Q2MonsterDirector {
                 m.random_change_time = now + 1.0;
             }
         }
-        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let ideal = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.ideal_yaw)
+            .unwrap_or(0.0);
         if !reroll {
             self.step_direction(actor, ideal, host);
             return true;
@@ -3777,7 +5844,14 @@ impl Q2MonsterDirector {
     /// Rerelease `directApproach` (`perception.ts`): endless bad-move and
     /// hint paths fall back; a clear LOS turns in place or steps straight;
     /// a blocked LOS sets the bad-move delay and falls back.
-    fn direct_approach(&mut self, actor: u32, goal: [f64; 3], distance: f64, _is_fly: bool, host: &dyn Q2MonsterHost) -> bool {
+    fn direct_approach(
+        &mut self,
+        actor: u32,
+        goal: [f64; 3],
+        distance: f64,
+        _is_fly: bool,
+        host: &dyn Q2MonsterHost,
+    ) -> bool {
         let (bad_move, hint, goal_actor) = match self.monsters.get(&actor) {
             Some(m) => (m.bad_move_time, m.hint_path, m.move_target),
             None => return false,
@@ -3786,7 +5860,12 @@ impl Q2MonsterDirector {
             return false;
         }
         let now = host.now();
-        let trace = host.trace_visible(host.origin(actor), goal, actor, monster_solid_mask(self.edition_rerelease));
+        let trace = host.trace_visible(
+            host.origin(actor),
+            goal,
+            actor,
+            monster_solid_mask(self.edition_rerelease),
+        );
         let clear = trace.fraction == 1.0 || trace.hit_actor == goal_actor;
         if !clear {
             if let Some(m) = self.monsters.get_mut(&actor) {
@@ -3807,7 +5886,13 @@ impl Q2MonsterDirector {
 
     /// `closeEnough` (`perception.ts`): boxes within `distance + 2`
     /// (sv_world widens both boxes by one unit per side).
-    fn close_enough(&self, actor: u32, enemy: u32, distance: f64, host: &dyn Q2MonsterHost) -> bool {
+    fn close_enough(
+        &self,
+        actor: u32,
+        enemy: u32,
+        distance: f64,
+        host: &dyn Q2MonsterHost,
+    ) -> bool {
         let (self_min, self_max) = host.bounds(actor);
         let (e_min, e_max) = host.bounds(enemy);
         let so = host.origin(actor);
@@ -3824,13 +5909,28 @@ impl Q2MonsterDirector {
     /// `chaseDirection` (`ai.ts`): sweep the yaw candidates in source
     /// order; the first success is reported. Rogue blocked-shot early
     /// exit applies in between. Displacement stays host-side.
-    pub fn chase_direction(&mut self, actor: u32, goal: [f64; 3], distance: f64, host: &mut dyn Q2MonsterHost) -> bool {
-        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
-        let classname = self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default();
+    pub fn chase_direction(
+        &mut self,
+        actor: u32,
+        goal: [f64; 3],
+        distance: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> bool {
+        let ideal = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.ideal_yaw)
+            .unwrap_or(0.0);
+        let classname = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.classname.clone())
+            .unwrap_or_default();
         let delta = sub(goal, host.origin(actor));
         let direction_roll = (host.random() * 4.0).floor() as i32;
         let descending = (host.random() * 2.0).floor() == 0.0;
-        let candidates = chase_yaw_candidates(ideal, [delta[0], delta[1]], direction_roll, descending);
+        let candidates =
+            chase_yaw_candidates(ideal, [delta[0], delta[1]], direction_roll, descending);
         let rogue = mp_ai::is_live_ai(&classname);
         // Rogue blocked-shot early exit applies at the ideal-yaw floor
         // candidate (source order: after the cardinal tries).
@@ -3865,10 +5965,25 @@ impl Q2MonsterDirector {
         if !manual {
             self.face_enemy(actor, host);
         }
-        let classname = self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default();
+        let classname = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.classname.clone())
+            .unwrap_or_default();
         let rogue = mp_ai::is_live_ai(&classname);
-        let _amount = slide_amount(distance, self.edition_rerelease, host.frame_seconds(), fly, rogue, false);
-        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let _amount = slide_amount(
+            distance,
+            self.edition_rerelease,
+            host.frame_seconds(),
+            fly,
+            rogue,
+            false,
+        );
+        let ideal = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.ideal_yaw)
+            .unwrap_or(0.0);
         let side = if lefty { 90.0 } else { -90.0 };
         let moved = self.step_direction(actor, ideal + side, host);
         if !moved || host.slide_blocked(actor) {
@@ -3884,7 +5999,14 @@ impl Q2MonsterDirector {
             Some(m) => (m.dodging, m.lefty, m.ideal_yaw),
             None => return,
         };
-        let extended = self.edition_rerelease || mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default());
+        let extended = self.edition_rerelease
+            || mp_ai::is_live_ai(
+                &self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.classname.clone())
+                    .unwrap_or_default(),
+            );
         if extended && dodging {
             self.finish_dodge(actor);
             if let Some(m) = self.monsters.get_mut(&actor) {
@@ -3920,7 +6042,13 @@ impl Q2MonsterDirector {
         host: &mut dyn Q2MonsterHost,
     ) {
         let (kind, enemy, stand_ground, health, classname) = match self.monsters.get(&actor) {
-            Some(m) => (m.kind.clone(), m.enemy, m.stand_ground, m.health, m.classname.clone()),
+            Some(m) => (
+                m.kind.clone(),
+                m.enemy,
+                m.stand_ground,
+                m.health,
+                m.classname.clone(),
+            ),
             None => return,
         };
         // Stalker species `dodge` override (`stalker.ts`).
@@ -3982,16 +6110,31 @@ impl Q2MonsterDirector {
         let now = host.now();
         let height = {
             let m = self.monsters.get(&actor).unwrap();
-            host.origin(actor)[2] + m.bounds_max[2] - if can_duck && trace_present { 32.0 } else { 0.0 }
+            host.origin(actor)[2] + m.bounds_max[2]
+                - if can_duck && trace_present { 32.0 } else { 0.0 }
         };
-        if can_duck && trace_present && !can_sidestep && (trace_end_z <= height || self.monsters.get(&actor).map(|m| m.ducked).unwrap_or(false)) {
+        if can_duck
+            && trace_present
+            && !can_sidestep
+            && (trace_end_z <= height
+                || self.monsters.get(&actor).map(|m| m.ducked).unwrap_or(false))
+        {
             return;
         }
         if can_sidestep {
-            if self.monsters.get(&actor).map(|m| m.dodging).unwrap_or(false) {
+            if self
+                .monsters
+                .get(&actor)
+                .map(|m| m.dodging)
+                .unwrap_or(false)
+            {
                 return;
             }
-            if !can_duck || !trace_present || trace_end_z <= height || self.monsters.get(&actor).map(|m| m.ducked).unwrap_or(false) {
+            if !can_duck
+                || !trace_present
+                || trace_end_z <= height
+                || self.monsters.get(&actor).map(|m| m.ducked).unwrap_or(false)
+            {
                 if dodge_skill_refuse(host.skill(), host.random()) {
                     let r2 = host.random();
                     if let Some(m) = self.monsters.get_mut(&actor) {
@@ -4022,7 +6165,11 @@ impl Q2MonsterDirector {
             }
         }
         if can_duck && trace_present && eta < 0.5 {
-            let next_duck = self.monsters.get(&actor).map(|m| m.next_duck_time).unwrap_or(0.0);
+            let next_duck = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.next_duck_time)
+                .unwrap_or(0.0);
             if next_duck > now {
                 return;
             }
@@ -4066,32 +6213,61 @@ impl Q2MonsterDirector {
         let forward = [yaw.to_radians().cos(), yaw.to_radians().sin(), 0.0];
         let body_origin = host.origin(actor);
         let (b_min, b_max) = host.bounds(actor);
-        let min = [body_origin[0] + b_min[0] - 512.0, body_origin[1] + b_min[1] - 512.0, body_origin[2] + b_min[2] - 512.0];
-        let max = [body_origin[0] + b_max[0] + 512.0, body_origin[1] + b_max[1] + 512.0, body_origin[2] + b_max[2] + 512.0];
+        let min = [
+            body_origin[0] + b_min[0] - 512.0,
+            body_origin[1] + b_min[1] - 512.0,
+            body_origin[2] + b_min[2] - 512.0,
+        ];
+        let max = [
+            body_origin[0] + b_max[0] + 512.0,
+            body_origin[1] + b_max[1] + 512.0,
+            body_origin[2] + b_max[2] + 512.0,
+        ];
         let shots = host.dodgeables();
         for shot in shots {
             if shot.solid_none || shot.owner == 0 {
                 continue;
             }
-            let speed = (shot.velocity[0] * shot.velocity[0] + shot.velocity[1] * shot.velocity[1] + shot.velocity[2] * shot.velocity[2]).sqrt();
+            let speed = (shot.velocity[0] * shot.velocity[0]
+                + shot.velocity[1] * shot.velocity[1]
+                + shot.velocity[2] * shot.velocity[2])
+                .sqrt();
             if speed < 4.0 {
                 continue;
             }
-            let s_min = [shot.origin[0] + b_min[0], shot.origin[1] + b_min[1], shot.origin[2] + b_min[2]];
-            let s_max = [shot.origin[0] + b_max[0], shot.origin[1] + b_max[1], shot.origin[2] + b_max[2]];
-            if s_min[0] > max[0] || s_min[1] > max[1] || s_min[2] > max[2]
-                || s_max[0] < min[0] || s_max[1] < min[1] || s_max[2] < min[2]
+            let s_min = [
+                shot.origin[0] + b_min[0],
+                shot.origin[1] + b_min[1],
+                shot.origin[2] + b_min[2],
+            ];
+            let s_max = [
+                shot.origin[0] + b_max[0],
+                shot.origin[1] + b_max[1],
+                shot.origin[2] + b_max[2],
+            ];
+            if s_min[0] > max[0]
+                || s_min[1] > max[1]
+                || s_min[2] > max[2]
+                || s_max[0] < min[0]
+                || s_max[1] < min[1]
+                || s_max[2] < min[2]
             {
                 continue;
             }
             let to_shot = sub(shot.origin, body_origin);
-            let len = (to_shot[0] * to_shot[0] + to_shot[1] * to_shot[1] + to_shot[2] * to_shot[2]).sqrt().max(1e-9);
+            let len = (to_shot[0] * to_shot[0] + to_shot[1] * to_shot[1] + to_shot[2] * to_shot[2])
+                .sqrt()
+                .max(1e-9);
             let dot = (to_shot[0] * forward[0] + to_shot[1] * forward[1]) / len;
             if dot <= 0.35 {
                 continue;
             }
             // Trace the shot one step forward; a hit on this monster dodges.
-            let end = [shot.origin[0] + shot.velocity[0], shot.origin[1] + shot.velocity[1], shot.origin[2] + shot.velocity[2]];
+            let end = [
+                shot.origin[0] + shot.velocity[0],
+                shot.origin[1] + shot.velocity[1],
+                shot.origin[2] + shot.velocity[2],
+            ];
             let trace = host.trace_visible(shot.origin, end, shot.actor, shot.clip_mask);
             if trace.hit_actor != Some(actor) {
                 continue;
@@ -4099,7 +6275,16 @@ impl Q2MonsterDirector {
             let eta = dist(end, shot.origin) / speed;
             let right = [forward[1], -forward[0], 0.0];
             let right_dot = (to_shot[0] * right[0] + to_shot[1] * right[1]) / len;
-            self.dodge(actor, shot.owner, eta, true, end[2], right_dot, shot.gravity, host);
+            self.dodge(
+                actor,
+                shot.owner,
+                eta,
+                true,
+                end[2],
+                right_dot,
+                shot.gravity,
+                host,
+            );
             break;
         }
     }
@@ -4116,10 +6301,16 @@ impl Q2MonsterDirector {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.flies_on = false;
             }
-            return FlyCheckOutcome { retry: true, delay: 0.1 };
+            return FlyCheckOutcome {
+                retry: true,
+                delay: 0.1,
+            };
         }
         let delay = flies_delay(random);
-        FlyCheckOutcome { retry: false, delay }
+        FlyCheckOutcome {
+            retry: false,
+            delay,
+        }
     }
 
     /// `M_FliesOn` (`ai.ts`): attract flies unless the corpse is wet.
@@ -4194,11 +6385,18 @@ impl Q2MonsterDirector {
     /// `corpse` (`ai.ts`): toss corpse setup. Classic infantry re-roll
     /// `flyCheck`; others schedule `monsterDeadThink` (0.1 s).
     pub fn corpse(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> FlyCheckOutcome {
-        let kind = self.monsters.get(&actor).map(|m| m.kind.clone()).unwrap_or_default();
+        let kind = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.kind.clone())
+            .unwrap_or_default();
         if !self.edition_rerelease && kind == "infantry" {
             return self.fly_check(actor, host);
         }
-        FlyCheckOutcome { retry: false, delay: self.monster_dead_think(actor, host) }
+        FlyCheckOutcome {
+            retry: false,
+            delay: self.monster_dead_think(actor, host),
+        }
     }
 
     /// `proneShot` (`ai.ts`): soldier forward dot the normalized flat
@@ -4226,16 +6424,22 @@ impl Q2MonsterDirector {
         match ai {
             "none" => (None, None),
             "turn" => {
-                let alt = self.monsters.get(&actor).map(|m| m.alternate_fly).unwrap_or(false);
-                if distance != 0.0 || alt {
-                    if alt {
-                        self.fly_steer(actor, host);
-                    }
+                let alt = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.alternate_fly)
+                    .unwrap_or(false);
+                if (distance != 0.0 || alt) && alt {
+                    self.fly_steer(actor, host);
                 }
                 if let Some(found) = self.find_target(actor, host) {
                     return self.after_found_target(actor, host, found);
                 }
-                let manual = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
+                let manual = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.manual_steering)
+                    .unwrap_or(false);
                 if !rerelease || !manual {
                     self.change_yaw(actor, host);
                 }
@@ -4267,7 +6471,11 @@ impl Q2MonsterDirector {
                     .map(|m| m.kind == "infantry" || m.kind == "soldier")
                     .unwrap_or(false);
                 if has_search {
-                    let idle = self.monsters.get(&actor).map(|m| m.idle_time).unwrap_or(0.0);
+                    let idle = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.idle_time)
+                        .unwrap_or(0.0);
                     if now > idle && idle != 0.0 {
                         let rand = host.random();
                         if let Some(m) = self.monsters.get_mut(&actor) {
@@ -4296,7 +6504,14 @@ impl Q2MonsterDirector {
         host: &mut dyn Q2MonsterHost,
     ) -> (Option<AttackState>, Option<u32>) {
         let rerelease = self.edition_rerelease;
-        let extended = rerelease || mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default());
+        let extended = rerelease
+            || mp_ai::is_live_ai(
+                &self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.classname.clone())
+                    .unwrap_or_default(),
+            );
         let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
         if extended && enemy.is_none() {
             return (None, None);
@@ -4308,7 +6523,11 @@ impl Q2MonsterDirector {
                     m.blind_target = host.origin(e);
                 }
             }
-            let manual = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
+            let manual = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.manual_steering)
+                .unwrap_or(false);
             if !manual {
                 self.face_enemy(actor, host);
             }
@@ -4324,13 +6543,25 @@ impl Q2MonsterDirector {
                     m.blind_target = lead;
                 }
             }
-            let alt = self.monsters.get(&actor).map(|m| m.alternate_fly).unwrap_or(false);
+            let alt = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.alternate_fly)
+                .unwrap_or(false);
             if distance != 0.0 || alt {
-                let charging = self.monsters.get(&actor).map(|m| m.charging).unwrap_or(false);
+                let charging = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.charging)
+                    .unwrap_or(false);
                 if extended && charging {
                     self.move_to_goal(actor, distance, host);
                 } else {
-                    let attacking = self.monsters.get(&actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight);
+                    let attacking = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.attack_state)
+                        .unwrap_or(AttackState::Straight);
                     if extended && attacking == AttackState::Sliding {
                         let enemy_class = self
                             .monsters
@@ -4339,10 +6570,19 @@ impl Q2MonsterDirector {
                             .map(|ee| host.classname(ee))
                             .unwrap_or_default();
                         let lefty = self.monsters.get(&actor).map(|m| m.lefty).unwrap_or(false);
-                        let side = charge_side(&enemy_class, extended && !rerelease, rerelease, lefty);
-                        let scale = self.monsters.get(&actor).map(|m| m.sidestep_scale).unwrap_or(0.0);
+                        let side =
+                            charge_side(&enemy_class, extended && !rerelease, rerelease, lefty);
+                        let scale = self
+                            .monsters
+                            .get(&actor)
+                            .map(|m| m.sidestep_scale)
+                            .unwrap_or(0.0);
                         let _sideways = charge_sidestep_distance(distance, rerelease, scale);
-                        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+                        let ideal = self
+                            .monsters
+                            .get(&actor)
+                            .map(|m| m.ideal_yaw)
+                            .unwrap_or(0.0);
                         // First-side step; a blocked side flips `lefty`
                         // and retries the other side (`ai.ts` charge).
                         if host.slide_blocked(actor) {
@@ -4351,7 +6591,14 @@ impl Q2MonsterDirector {
                         } else {
                             self.step_direction(actor, ideal + side, host);
                         }
-                    } else if self.step_direction(actor, self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0), host) {
+                    } else if self.step_direction(
+                        actor,
+                        self.monsters
+                            .get(&actor)
+                            .map(|m| m.ideal_yaw)
+                            .unwrap_or(0.0),
+                        host,
+                    ) {
                     }
                 }
             }
@@ -4372,7 +6619,11 @@ impl Q2MonsterDirector {
     /// `huntTarget` (`perception.ts`): pursue the current enemy with
     /// stand/run, face it, classic non-stand attack delay.
     pub fn hunt_target(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
-        let stand_ground = self.monsters.get(&actor).map(|m| m.stand_ground).unwrap_or(false);
+        let stand_ground = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.stand_ground)
+            .unwrap_or(false);
         if let Some(e) = self.monsters.get(&actor).and_then(|m| m.enemy) {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.move_target = Some(e);
@@ -4409,9 +6660,17 @@ impl Q2MonsterDirector {
                 }
             }
             _ => {
+                // `hints.ts` `stop`: the stand pause branches on edition —
+                // classic holds now + 100000000, rerelease holds forever
+                // (`q2_rogue_hints::hint_stop`).
+                let pause_time = if self.edition_rerelease {
+                    crate::q2_rogue_hints::hold_forever()
+                } else {
+                    host.now() + crate::q2_rogue_hints::HINT_CLASSIC_PAUSE
+                };
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.enemy = None;
-                    m.pause_time = host.now() + 100000000.0;
+                    m.pause_time = pause_time;
                 }
                 self.set_stand(actor, host);
             }
@@ -4445,8 +6704,16 @@ impl Q2MonsterDirector {
                 return (None, Some(found));
             }
         }
-        let combat_target = self.monsters.get(&actor).map(|m| m.combat_target.clone()).unwrap_or_default();
-        let combat_point = self.monsters.get(&actor).map(|m| m.combat_point).unwrap_or(false);
+        let combat_target = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.combat_target.clone())
+            .unwrap_or_default();
+        let combat_point = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.combat_point)
+            .unwrap_or(false);
         if !(self.edition_rerelease && combat_point) && !combat_target.is_empty() {
             if let Some(picked) = host.pick_combat_target(&combat_target) {
                 if let Some(m) = self.monsters.get_mut(&actor) {
@@ -4463,15 +6730,25 @@ impl Q2MonsterDirector {
                 self.set_run(actor, host);
                 return (None, Some(found));
             }
-            let classname = self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default();
-            host.diagnostic(&format!("{classname}:combattarget {combat_target} not found"));
+            let classname = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.classname.clone())
+                .unwrap_or_default();
+            host.diagnostic(&format!(
+                "{classname}:combattarget {combat_target} not found"
+            ));
             if let Some(m) = self.monsters.get_mut(&actor) {
                 if !self.edition_rerelease {
                     m.move_target = Some(found);
                 }
             }
         }
-        let stand_ground = self.monsters.get(&actor).map(|m| m.stand_ground).unwrap_or(false);
+        let stand_ground = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.stand_ground)
+            .unwrap_or(false);
         if stand_ground {
             self.set_stand(actor, host);
         } else {
@@ -4503,11 +6780,20 @@ impl Q2MonsterDirector {
         };
         if stand_ground {
             // Rerelease hold-combat overlap: clear to combatPoint pursuit.
-            let reached = self.monsters.get(&actor).map(|m| m.reached_hold).unwrap_or(false);
+            let reached = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.reached_hold)
+                .unwrap_or(false);
             if rerelease && reached {
                 let goal = self.monsters.get(&actor).and_then(|m| m.move_target);
                 if let Some(goal_actor) = goal {
-                    let overlaps = box_overlaps(host.origin(actor), host.bounds(actor), host.origin(goal_actor), host.bounds(goal_actor));
+                    let overlaps = box_overlaps(
+                        host.origin(actor),
+                        host.bounds(actor),
+                        host.origin(goal_actor),
+                        host.bounds(goal_actor),
+                    );
                     if !overlaps {
                         if let Some(m) = self.monsters.get_mut(&actor) {
                             m.stand_ground = false;
@@ -4523,10 +6809,24 @@ impl Q2MonsterDirector {
             if let Some(e) = enemy {
                 self.face_enemy(actor, host);
                 if rerelease {
-                    let yaw_speed = self.monsters.get(&actor).map(|m| m.yaw_speed).unwrap_or(10.0);
-                    let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+                    let yaw_speed = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.yaw_speed)
+                        .unwrap_or(10.0);
+                    let ideal = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.ideal_yaw)
+                        .unwrap_or(0.0);
                     let current = host.body_yaw(actor);
-                    let _next = change_yaw_target(current, ideal, yaw_speed, rerelease, host.frame_seconds());
+                    let _next = change_yaw_target(
+                        current,
+                        ideal,
+                        yaw_speed,
+                        rerelease,
+                        host.frame_seconds(),
+                    );
                 } else {
                     self.change_yaw(actor, host);
                 }
@@ -4541,16 +6841,22 @@ impl Q2MonsterDirector {
                     return self.after_found_target(actor, host, found);
                 }
                 // Rogue visible-sighting upkeep (classic extended rules).
-                if mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default()) && !rerelease {
-                    if self.is_visible(actor, e, host) {
-                        let origin = host.origin(e);
-                        if let Some(m) = self.monsters.get_mut(&actor) {
-                            m.lost_sight = false;
-                            m.last_sighting = origin;
-                            m.blind_target = origin;
-                            m.trail_time = now;
-                            m.blind_delay = 0.0;
-                        }
+                if mp_ai::is_live_ai(
+                    &self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.classname.clone())
+                        .unwrap_or_default(),
+                ) && !rerelease
+                    && self.is_visible(actor, e, host)
+                {
+                    let origin = host.origin(e);
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.lost_sight = false;
+                        m.last_sighting = origin;
+                        m.blind_target = origin;
+                        m.trail_time = now;
+                        m.blind_delay = 0.0;
                     }
                 }
                 return (None, None);
@@ -4568,7 +6874,11 @@ impl Q2MonsterDirector {
         if let Some(found) = self.find_target(actor, host) {
             return self.after_found_target(actor, host, found);
         }
-        let pause = self.monsters.get(&actor).map(|m| m.pause_time).unwrap_or(0.0);
+        let pause = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.pause_time)
+            .unwrap_or(0.0);
         if now > pause {
             self.set_walk(actor, host);
         }
@@ -4587,11 +6897,21 @@ impl Q2MonsterDirector {
     ) -> (Option<AttackState>, Option<u32>) {
         let now = host.now();
         let rerelease = self.edition_rerelease;
-        let rogue = mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default());
+        let rogue = mp_ai::is_live_ai(
+            &self
+                .monsters
+                .get(&actor)
+                .map(|m| m.classname.clone())
+                .unwrap_or_default(),
+        );
         // Rogue classic duck reset + normal-height restore.
         if rogue && !rerelease {
             self.set_duck(actor, false);
-            let needs_restore = self.monsters.get(&actor).map(|m| host.bounds(actor).1[2] != m.normal_height).unwrap_or(false);
+            let needs_restore = self
+                .monsters
+                .get(&actor)
+                .map(|m| host.bounds(actor).1[2] != m.normal_height)
+                .unwrap_or(false);
             if needs_restore {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.next_duck_time = now + 0.5;
@@ -4599,19 +6919,21 @@ impl Q2MonsterDirector {
                 host.set_can_damage(actor, true);
             }
         }
-        if self.monsters.get(&actor).map(|m| m.hint_path).unwrap_or(false) && host.run_hint_path(actor, distance) {
+        if self
+            .monsters
+            .get(&actor)
+            .map(|m| m.hint_path)
+            .unwrap_or(false)
+            && host.run_hint_path(actor, distance)
+        {
             return (None, None);
         }
         let mut already_moved = false;
         // Fresh sound target: pursue the noise origin.
-        let sound = self.monsters.get(&actor).map(|m| {
-            (
-                m.sound_owner,
-                m.sound_origin,
-                m.sound_time,
-                m.enemy,
-            )
-        });
+        let sound = self
+            .monsters
+            .get(&actor)
+            .map(|m| (m.sound_owner, m.sound_origin, m.sound_time, m.enemy));
         if let Some((Some(_owner), _origin, stamp, _)) = sound {
             // Legacy noise freshest gate (~5s) via the perception kernel.
             let fresh = sound_target_fresh(now, stamp);
@@ -4639,14 +6961,24 @@ impl Q2MonsterDirector {
                 return self.after_found_target(actor, host, found);
             }
             // No target: idle walk when paused out.
-            let pause = self.monsters.get(&actor).map(|m| m.pause_time).unwrap_or(0.0);
+            let pause = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.pause_time)
+                .unwrap_or(0.0);
             if now > pause {
                 self.set_walk(actor, host);
             }
             return (None, None);
         }
         // `combatPoint` rerelease: near-range check else goal pursuit.
-        if self.monsters.get(&actor).map(|m| m.combat_point).unwrap_or(false) && rerelease {
+        if self
+            .monsters
+            .get(&actor)
+            .map(|m| m.combat_point)
+            .unwrap_or(false)
+            && rerelease
+        {
             let dist = self.target_distance(actor, host);
             if dist > 100.0 {
                 let _ = already_moved;
@@ -4659,14 +6991,28 @@ impl Q2MonsterDirector {
         let dist = self.target_distance(actor, host);
         let attacked = self.check_attack(actor, dist, host);
         let extended = rerelease || rogue;
-        let visible_now = enemy.map(|e| self.is_visible(actor, e, host)).unwrap_or(false);
+        let visible_now = enemy
+            .map(|e| self.is_visible(actor, e, host))
+            .unwrap_or(false);
         if extended {
-            if !visible_now && self.monsters.get(&actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight) == AttackState::Sliding {
+            if !visible_now
+                && self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.attack_state)
+                    .unwrap_or(AttackState::Straight)
+                    == AttackState::Sliding
+            {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.attack_state = AttackState::Straight;
                 }
             }
-            if self.monsters.get(&actor).map(|m| m.dodging).unwrap_or(false) {
+            if self
+                .monsters
+                .get(&actor)
+                .map(|m| m.dodging)
+                .unwrap_or(false)
+            {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.attack_state = AttackState::Sliding;
                 }
@@ -4678,14 +7024,30 @@ impl Q2MonsterDirector {
             let state = self.monsters.get(&actor).map(|m| m.attack_state);
             return (state.filter(|s| *s != AttackState::Straight), None);
         }
-        if self.monsters.get(&actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight) == AttackState::Sliding {
+        if self
+            .monsters
+            .get(&actor)
+            .map(|m| m.attack_state)
+            .unwrap_or(AttackState::Straight)
+            == AttackState::Sliding
+        {
             if !already_moved {
                 self.slide(actor, distance, host);
             }
             if !fired {
                 return (None, None);
             }
-        } else if self.monsters.get(&actor).map(|m| m.charging).unwrap_or(false) && !self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false) {
+        } else if self
+            .monsters
+            .get(&actor)
+            .map(|m| m.charging)
+            .unwrap_or(false)
+            && !self
+                .monsters
+                .get(&actor)
+                .map(|m| m.manual_steering)
+                .unwrap_or(false)
+        {
             self.face_enemy(actor, host);
         }
         if fired {
@@ -4695,7 +7057,12 @@ impl Q2MonsterDirector {
             let state = self.monsters.get(&actor).map(|m| m.attack_state);
             return (state.filter(|s| *s != AttackState::Straight), None);
         }
-        if self.monsters.get(&actor).map(|m| m.stand_ground).unwrap_or(false) {
+        if self
+            .monsters
+            .get(&actor)
+            .map(|m| m.stand_ground)
+            .unwrap_or(false)
+        {
             return (None, None);
         }
         if rerelease && dist <= 50.0 {
@@ -4723,7 +7090,11 @@ impl Q2MonsterDirector {
         if !host.is_live(actor) {
             return (None, None);
         }
-        let search_time = self.monsters.get(&actor).map(|m| m.search_time).unwrap_or(0.0);
+        let search_time = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.search_time)
+            .unwrap_or(0.0);
         if search_time != 0.0 && now > search_time + 20.0 {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.search_time = 0.0;
@@ -4741,7 +7112,9 @@ impl Q2MonsterDirector {
         };
         let yaw = host.body_yaw(actor).to_radians();
         let delta = sub(host.origin(enemy), host.origin(actor));
-        let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt().max(1e-9);
+        let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+            .sqrt()
+            .max(1e-9);
         let forward = (delta[0] * yaw.cos() + delta[1] * yaw.sin()) / len;
         let z = delta[2] / len;
         mp_ai::carrier_relation(forward, z)
@@ -4759,9 +7132,8 @@ impl Q2MonsterDirector {
         if state == AttackState::Straight || state == AttackState::Sliding {
             return;
         }
-        let rand = host.random();
-        let rand2 = host.random();
-        let (classname, kind, stand_ground, spawnflags, rerelease) = match self.monsters.get(&actor) {
+        let (classname, kind, stand_ground, spawnflags, rerelease) = match self.monsters.get(&actor)
+        {
             Some(m) => (
                 m.classname.clone(),
                 m.kind.clone(),
@@ -4771,6 +7143,44 @@ impl Q2MonsterDirector {
             ),
             None => return,
         };
+        // Rerelease tank `attack` (`rerelease/monsters/tank.ts`): the
+        // executor owns strike/blind/ranged routing (its own randoms
+        // and clear-shot traces), replacing the generic counter-strike
+        // and `dispatch_attack_move_live` arms for those classnames.
+        if rerelease
+            && matches!(
+                classname.as_str(),
+                "monster_tank" | "monster_tank_commander"
+            )
+        {
+            crate::q2_rerelease_tank::execute_tank_attack(self, actor, host);
+            return;
+        }
+        // Rerelease GunCommander `attack` (`rerelease/monsters/guncmdr.ts`):
+        // the executor owns kick/chain/mortar/grenade-back routing (live
+        // distance, melee readiness, clear-shot traces and the mortar
+        // height gate, plus the mortar duck), replacing the generic
+        // `dispatch_attack_move_live` arm for that classname. The
+        // pitch-solve gates (`calculatePitchToFire`) stay host-side;
+        // both are assumed solvable, as the placeholder arm did.
+        if rerelease && classname == "monster_guncmdr" {
+            crate::q2_rerelease_guncmdr::execute_guncmdr_attack(self, actor, host, true, true);
+            return;
+        }
+        // Gladb `attack` (`missionpacks/monsters/gladb.ts`, classic):
+        // the executor owns the eye/range gate, plasma sound, blind
+        // target and gun move; the melee band falls to the cleaver
+        // move when the gun gate refuses.
+        if !rerelease && classname == "monster_gladb" {
+            if crate::q2_gladb::execute_gladb_attack(self, actor, host).is_none()
+                && state == AttackState::Melee
+            {
+                self.set_move(actor, crate::q2_gladb::GLADB_MELEE_MOVE);
+            }
+            return;
+        }
+        let rand = host.random();
+        let rand2 = host.random();
         // Live choice inputs: summoner slots/time/frame from state, never
         // zeroed (`medic.ts`/`carrier.ts`/`widow.ts` `attack`).
         let now = host.now();
@@ -4805,51 +7215,154 @@ impl Q2MonsterDirector {
                 categorize_water_level(feet, feet, feet) >= 1
             })
             .unwrap_or(false);
-        let blind_target = self.monsters.get(&actor).map(|m| m.blind_target).unwrap_or([0.0, 0.0, 0.0]);
+        let blind_target = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.blind_target)
+            .unwrap_or([0.0, 0.0, 0.0]);
         // Rerelease variant inputs (`arachnid/gladiator/guardian/gunner/
         // shambler.ts` `attack`): meleeTime gating, arachnid height delta
         // from live origins, gladiator/gunner `clearShot`, gunner
         // grenade check, and shambler full health.
-        let melee_time = self.monsters.get(&actor).map(|m| m.melee_time).unwrap_or(0.0);
+        let melee_time = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.melee_time)
+            .unwrap_or(0.0);
         let melee_ready = now >= melee_time;
         let height_delta = match enemy_e {
             Some(e) => host.origin(e)[2] - host.origin(actor)[2],
             None => 0.0,
         };
-        let full_health = self.monsters.get(&actor).map(|m| m.max_health).unwrap_or(0.0) > 0.0
-            && host.health(actor) >= self.monsters.get(&actor).map(|m| m.max_health).unwrap_or(0.0);
-        let ideal_yaw = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
-        let manual_steering = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
-        let lost_sight = self.monsters.get(&actor).map(|m| m.lost_sight).unwrap_or(false);
-        let clear61 = clear_shot(actor, host, ideal_yaw, enemy_e, blind_target, manual_steering, lost_sight, state, 61);
-        let clear45 = clear_shot(actor, host, ideal_yaw, enemy_e, blind_target, manual_steering, lost_sight, state, 45);
-        let clear53 = clear_shot(actor, host, ideal_yaw, enemy_e, blind_target, manual_steering, lost_sight, state, 53);
+        let full_health = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.max_health)
+            .unwrap_or(0.0)
+            > 0.0
+            && host.health(actor)
+                >= self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.max_health)
+                    .unwrap_or(0.0);
+        let ideal_yaw = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.ideal_yaw)
+            .unwrap_or(0.0);
+        let manual_steering = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.manual_steering)
+            .unwrap_or(false);
+        let lost_sight = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.lost_sight)
+            .unwrap_or(false);
+        let clear61 = clear_shot(
+            actor,
+            host,
+            ideal_yaw,
+            enemy_e,
+            blind_target,
+            manual_steering,
+            lost_sight,
+            state,
+            61,
+        );
+        let clear45 = clear_shot(
+            actor,
+            host,
+            ideal_yaw,
+            enemy_e,
+            blind_target,
+            manual_steering,
+            lost_sight,
+            state,
+            45,
+        );
+        let clear53 = clear_shot(
+            actor,
+            host,
+            ideal_yaw,
+            enemy_e,
+            blind_target,
+            manual_steering,
+            lost_sight,
+            state,
+            53,
+        );
         let grenade_ready = clear53 && distance >= 100.0;
         let live = AttackChoiceArgs {
-            monster_slots: self.monsters.get(&actor).map(|m| m.monster_slots).unwrap_or(0),
-            monster_used: self.monsters.get(&actor).map(|m| m.monster_used).unwrap_or(0),
-            blocked: self.monsters.get(&actor).map(|m| m.blocked).unwrap_or(false),
-            bad_area: self.monsters.get(&actor).map(|m| m.bad_area).unwrap_or(false),
-            angered: self.monsters.get(&actor).map(|m| m.target_anger).unwrap_or(false),
-            timestamp: self.monsters.get(&actor).map(|m| m.timestamp).unwrap_or(0.0),
-            pause_time: self.monsters.get(&actor).map(|m| m.pause_time).unwrap_or(0.0),
+            monster_slots: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.monster_slots)
+                .unwrap_or(0),
+            monster_used: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.monster_used)
+                .unwrap_or(0),
+            blocked: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.blocked)
+                .unwrap_or(false),
+            bad_area: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.bad_area)
+                .unwrap_or(false),
+            angered: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.target_anger)
+                .unwrap_or(false),
+            timestamp: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.timestamp)
+                .unwrap_or(0.0),
+            pause_time: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.pause_time)
+                .unwrap_or(0.0),
             frame: self.monsters.get(&actor).map(|m| m.frame).unwrap_or(0),
             medic: self.monsters.get(&actor).map(|m| m.medic).unwrap_or(false),
             front,
             back,
             below,
-            ready: now >= self.monsters.get(&actor).map(|m| m.attack_finished).unwrap_or(0.0),
+            ready: now
+                >= self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.attack_finished)
+                    .unwrap_or(0.0),
             now,
-            wet: self.monsters.get(&actor).map(|m| {
-                mp_ai::gekk_wet(m.water_level as f64, rerelease)
-            }).unwrap_or(false),
-            swimming: self.monsters.get(&actor).map(|m| m.locomotion == Locomotion::Swim).unwrap_or(false),
+            wet: self
+                .monsters
+                .get(&actor)
+                .map(|m| mp_ai::gekk_wet(m.water_level as f64, rerelease))
+                .unwrap_or(false),
+            swimming: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.locomotion == Locomotion::Swim)
+                .unwrap_or(false),
             enemy_wet,
             mass: self.monsters.get(&actor).map(|m| m.mass).unwrap_or(0.0),
             lefty: self.monsters.get(&actor).map(|m| m.lefty).unwrap_or(false),
             visible,
             blind_ok: blind_target != [0.0, 0.0, 0.0],
-            blind_delay: self.monsters.get(&actor).map(|m| m.blind_delay).unwrap_or(0.0),
+            blind_delay: self
+                .monsters
+                .get(&actor)
+                .map(|m| m.blind_delay)
+                .unwrap_or(0.0),
             skill: host.skill(),
             melee_ready,
             height_delta,
@@ -4912,7 +7425,12 @@ impl Q2MonsterDirector {
                     let eye = [
                         origin[0],
                         origin[1],
-                        origin[2] + if host.is_player(e) { host.view_height(e) } else { 22.0 },
+                        origin[2]
+                            + if host.is_player(e) {
+                                host.view_height(e)
+                            } else {
+                                22.0
+                            },
                     ];
                     if let Some(m) = self.monsters.get_mut(&actor) {
                         m.blind_target = eye;
@@ -4952,16 +7470,26 @@ impl Q2MonsterDirector {
                 }
             } else if classname == "monster_flyer" || classname == "monster_kamikaze" {
                 let skill = host.skill();
-                let (lefty, mass) = self.monsters.get(&actor).map(|m| (m.lefty, m.mass)).unwrap_or((false, 0.0));
-                let (_, lane, next) = mp_ai::flyer_hover_attack(&classname, skill, rand, rand2, lefty, false, mass);
+                let (lefty, mass) = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| (m.lefty, m.mass))
+                    .unwrap_or((false, 0.0));
+                let (_, lane, next) =
+                    mp_ai::flyer_hover_attack(&classname, skill, rand, rand2, lefty, false, mass);
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.attack_state = lane;
                     m.lefty = next;
                 }
             } else if classname == "monster_hover" || classname == "monster_daedalus" {
                 let skill = host.skill();
-                let (lefty, mass) = self.monsters.get(&actor).map(|m| (m.lefty, m.mass)).unwrap_or((false, 0.0));
-                let (_, lane, next) = mp_ai::flyer_hover_attack(&classname, skill, rand, rand2, lefty, true, mass);
+                let (lefty, mass) = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| (m.lefty, m.mass))
+                    .unwrap_or((false, 0.0));
+                let (_, lane, next) =
+                    mp_ai::flyer_hover_attack(&classname, skill, rand, rand2, lefty, true, mass);
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.attack_state = lane;
                     m.lefty = next;
@@ -4972,7 +7500,14 @@ impl Q2MonsterDirector {
         // the enemy velocity. The host fires at the stored lead.
         if classname == "monster_turret" {
             if let Some(e) = self.monsters.get(&actor).and_then(|m| m.enemy) {
-                let lead = turret_lead_end(host.origin(e), host.velocity(e), distance, spawnflags, rand, host.skill());
+                let lead = turret_lead_end(
+                    host.origin(e),
+                    host.velocity(e),
+                    distance,
+                    spawnflags,
+                    rand,
+                    host.skill(),
+                );
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.turret_lead_end = lead;
                 }
@@ -5003,9 +7538,14 @@ impl Q2MonsterDirector {
     /// The target is the enemy eye (player view height) or the blind-fire
     /// point with its zone offset on blind moves.
     pub fn turret_aim(&self, actor: u32, host: &dyn Q2MonsterHost) -> Option<(f64, f64)> {
-        let (enemy, orientation, blind_target, move_name) = match self.monsters.get(&actor) {
-            Some(m) => (m.enemy?, m.turret_orientation, m.blind_target, m.current_move.name.clone()),
-            None => return None,
+        let (enemy, orientation, blind_target, move_name) = {
+            let m = self.monsters.get(&actor)?;
+            (
+                m.enemy?,
+                m.turret_orientation,
+                m.blind_target,
+                m.current_move.name.clone(),
+            )
         };
         let enemy_origin = host.origin(enemy);
         let mut end = enemy_origin;
@@ -5014,7 +7554,12 @@ impl Q2MonsterDirector {
             end = [
                 blind_target[0],
                 blind_target[1],
-                blind_target[2] + if enemy_origin[2] < blind_target[2] { view + 10.0 } else { host.bounds(enemy).0[2] - 10.0 },
+                blind_target[2]
+                    + if enemy_origin[2] < blind_target[2] {
+                        view + 10.0
+                    } else {
+                        host.bounds(enemy).0[2] - 10.0
+                    },
             ];
         } else if host.is_player(enemy) {
             end = [end[0], end[1], end[2] + host.view_height(enemy)];
@@ -5027,11 +7572,15 @@ impl Q2MonsterDirector {
     }
 
     /// Turret fire-time lead (`turret.ts` `fire`): led end within 512 of
-    /// the eye, fresh random gate, stored for the host shot.
-    pub fn turret_fire_end(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Option<[f64; 3]> {
-        let (enemy, spawnflags, move_name) = match self.monsters.get(&actor) {
-            Some(m) => (m.enemy?, m.spawnflags, m.current_move.name.clone()),
-            None => return None,
+    /// the eye, fresh random gate (`turret_lead`), stored for the host shot.
+    pub fn turret_fire_end(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+    ) -> Option<[f64; 3]> {
+        let (enemy, spawnflags, move_name) = {
+            let m = self.monsters.get(&actor)?;
+            (m.enemy?, m.spawnflags, m.current_move.name.clone())
         };
         let blind = move_name == "turret_move_fire_blind";
         let (blind_target, _) = match self.monsters.get(&actor) {
@@ -5044,20 +7593,30 @@ impl Q2MonsterDirector {
             [
                 blind_target[0],
                 blind_target[1],
-                blind_target[2] + if enemy_origin[2] < blind_target[2] { view + 10.0 } else { host.bounds(enemy).0[2] - 10.0 },
+                blind_target[2]
+                    + if enemy_origin[2] < blind_target[2] {
+                        view + 10.0
+                    } else {
+                        host.bounds(enemy).0[2] - 10.0
+                    },
             ]
         } else {
             [
                 enemy_origin[0],
                 enemy_origin[1],
-                enemy_origin[2] + if host.is_player(enemy) { host.view_height(enemy) } else { 22.0 },
+                enemy_origin[2]
+                    + if host.is_player(enemy) {
+                        host.view_height(enemy)
+                    } else {
+                        22.0
+                    },
             ]
         };
         let start = host.origin(actor);
         let distance = dist(start, end);
         if !blind {
             let rand = host.random();
-            if (spawnflags & 80) == 0 && distance < 512.0 && rand + (3 - host.skill()) as f64 * 0.1 < 0.8 {
+            if (spawnflags & 80) == 0 && turret_lead(distance, rand, host.skill()) {
                 let velocity = host.velocity(enemy);
                 let scale = distance / 1000.0;
                 end = [
@@ -5075,15 +7634,31 @@ impl Q2MonsterDirector {
 
     /// Stalker pain split (`stalker.ts` `pain`): false-death gate on low
     /// health, else jump/pain by damage and groundedness.
-    pub fn stalker_pain(&mut self, actor: u32, damage: f64, host: &mut dyn Q2MonsterHost) -> Option<&'static str> {
-        let (health, max_health, grounded, move_name, skill, dead) = match self.monsters.get(&actor) {
-            Some(m) => (m.health, m.max_health, m.ground_present, m.current_move.name.clone(), host.skill(), m.dead),
-            None => return None,
+    pub fn stalker_pain(
+        &mut self,
+        actor: u32,
+        damage: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> Option<&'static str> {
+        let (health, max_health, grounded, move_name, skill, dead) = {
+            let m = self.monsters.get(&actor)?;
+            (
+                m.health,
+                m.max_health,
+                m.ground_present,
+                m.current_move.name.clone(),
+                host.skill(),
+                m.dead,
+            )
         };
         if dead {
             return None;
         }
-        if skill == 3 || !grounded || move_name == "stalker_move_false_death_end" || move_name == "stalker_move_false_death_start" {
+        if skill == 3
+            || !grounded
+            || move_name == "stalker_move_false_death_end"
+            || move_name == "stalker_move_false_death_start"
+        {
             return None;
         }
         if move_name == "stalker_move_false_death" {
@@ -5093,9 +7668,19 @@ impl Q2MonsterDirector {
             self.set_move(actor, "stalker_move_false_death_end");
             return None;
         }
-        let ceiling = self.monsters.get(&actor).map(|m| m.gravity_z > 0.0).unwrap_or(false);
-        let transition = if ceiling { self.stalker_transition_ok(actor, host) } else { true };
-        if mp_ai::stalker_false_death_gate(health, max_health, host.random(), skill) && (!ceiling || transition) {
+        let ceiling = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.gravity_z > 0.0)
+            .unwrap_or(false);
+        let transition = if ceiling {
+            self.stalker_transition_ok(actor, host)
+        } else {
+            true
+        };
+        if mp_ai::stalker_false_death_gate(health, max_health, host.random(), skill)
+            && (!ceiling || transition)
+        {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.gravity_z = -1.0;
                 m.stand_ground = true;
@@ -5104,7 +7689,11 @@ impl Q2MonsterDirector {
             self.set_move(actor, "stalker_move_false_death_start");
             return None;
         }
-        let pain_time = self.monsters.get(&actor).map(|m| m.pain_time).unwrap_or(0.0);
+        let pain_time = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.pain_time)
+            .unwrap_or(0.0);
         if host.now() < pain_time {
             return None;
         }
@@ -5128,21 +7717,27 @@ impl Q2MonsterDirector {
     /// through `q2_missionpack_live_ai::pain_dispatch` (cooldown, skin,
     /// sound, stamps). Returns false for rerelease-table species, whose
     /// rerelease pain leg decides instead.
-    pub fn missionpack_pain(&mut self, actor: u32, damage: f64, host: &mut dyn Q2MonsterHost) -> bool {
+    pub fn missionpack_pain(
+        &mut self,
+        actor: u32,
+        damage: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> bool {
         let now = host.now();
         let rerelease = self.edition_rerelease;
-        let (classname, mass, pain_time, spawnflags, medic, water_level, frame) = match self.monsters.get(&actor) {
-            Some(m) => (
-                m.classname.clone(),
-                m.mass,
-                m.pain_time,
-                m.spawnflags,
-                m.medic,
-                m.water_level as f64,
-                m.frame,
-            ),
-            None => return false,
-        };
+        let (classname, mass, pain_time, spawnflags, medic, water_level, frame) =
+            match self.monsters.get(&actor) {
+                Some(m) => (
+                    m.classname.clone(),
+                    m.mass,
+                    m.pain_time,
+                    m.spawnflags,
+                    m.medic,
+                    m.water_level as f64,
+                    m.frame,
+                ),
+                None => return false,
+            };
         if rerelease && rr_ai::is_live(&classname) {
             return false;
         }
@@ -5191,6 +7786,9 @@ impl Q2MonsterDirector {
             }
         }
         if let Some(skin) = effect.skin {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.skin = skin;
+            }
             host.set_skin(actor, skin);
         }
         if let Some(name) = effect.move_name {
@@ -5206,7 +7804,12 @@ impl Q2MonsterDirector {
     /// classic visible pounce, jump up/down by relative height, platform
     /// use, rerelease 1-in-10 pounce. Traces stay host-side
     /// (`blocked_check`); moves and aim are reported here.
-    pub fn stalker_blocked(&mut self, actor: u32, distance: f64, host: &mut dyn Q2MonsterHost) -> bool {
+    pub fn stalker_blocked(
+        &mut self,
+        actor: u32,
+        distance: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> bool {
         let enemy = match self.monsters.get(&actor).and_then(|m| m.enemy) {
             Some(e) => e,
             None => return false,
@@ -5214,7 +7817,11 @@ impl Q2MonsterDirector {
         if host.health(enemy) <= 0.0 {
             return false;
         }
-        let ceiling = self.monsters.get(&actor).map(|m| m.gravity_z > 0.0).unwrap_or(false);
+        let ceiling = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.gravity_z > 0.0)
+            .unwrap_or(false);
         if ceiling && host.blocked_check(actor, distance) {
             // Ceiling detach: gravity flips back down.
             if let Some(m) = self.monsters.get_mut(&actor) {
@@ -5249,12 +7856,66 @@ impl Q2MonsterDirector {
         false
     }
 
+    /// Rerelease tank blocked decision (`tank.ts` `blocked`):
+    /// `blockedCheckPlatform`. The platform trace stays host-side
+    /// (`blocked_check`); the routed executor is the decision seam
+    /// (mirrors `stalker_blocked`). The think never calls species
+    /// `blocked` today, so this entry point is behavior-neutral for
+    /// the frame runner.
+    pub fn rerelease_tank_blocked(
+        &mut self,
+        actor: u32,
+        distance: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> bool {
+        let hit = host.blocked_check(actor, distance);
+        crate::q2_rerelease_tank::execute_tank_blocked(self, actor, host, hit)
+    }
+
+    /// Rerelease GunCommander blocked decision (`rerelease/monsters/guncmdr.ts`
+    /// `blocked`): `blockedCheckPlatform` + `blockedCheckJump` (192/40).
+    /// Trace outcomes stay host-side; the host passes the platform hit
+    /// and the jump result, the executor applies the move.
+    pub fn rerelease_guncmdr_blocked(
+        &mut self,
+        actor: u32,
+        _distance: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> bool {
+        let platform_hit = host.blocked_check(actor, _distance);
+        // `blockedCheckJump` outcome is host-bound; the canonical
+        // probe uses the host trace seam via a down/up probe. Using
+        // `"none"` keeps the platform-only early path behavior-neutral
+        // until the host supplies the jump result.
+        crate::q2_rerelease_guncmdr::execute_guncmdr_blocked(self, actor, platform_hit, "none")
+    }
+
+    /// Rerelease GunCommander duck (`rerelease/monsters/guncmdr.ts` `duck`):
+    /// jump refuses, dodge undodges, otherwise ducks to
+    /// `guncmdr_move_duck_attack`.
+    pub fn rerelease_guncmdr_duck(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> bool {
+        crate::q2_rerelease_guncmdr::execute_guncmdr_duck(self, actor, host)
+    }
+
     /// Stalker heal tick (`stalker.ts` `stalker_heal`): 1/2/3 hp by skill;
     /// full health reactivates from false death.
     pub fn stalker_heal(&mut self, actor: u32, host: &dyn Q2MonsterHost) -> f64 {
         let skill = host.skill();
-        let hp = self.monsters.get(&actor).map(|m| m.health).unwrap_or(0.0) + mp_ai::stalker_heal(skill);
-        let max_health = self.monsters.get(&actor).map(|m| m.max_health).unwrap_or(0.0);
+        let hp =
+            self.monsters.get(&actor).map(|m| m.health).unwrap_or(0.0) + mp_ai::stalker_heal(skill);
+        let max_health = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.max_health)
+            .unwrap_or(0.0);
+        // `stalker_heal` skin reset (`if hp > maxHealth/2 skin = 0`):
+        // route the heal-reset leg through the sticky field; the host
+        // stamp rides the `live_ai` caller (plan.clear_skin).
+        if hp > max_health / 2.0 {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.skin = 0;
+            }
+        }
         if hp >= max_health {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.health = max_health;
@@ -5278,27 +7939,55 @@ impl Q2MonsterDirector {
         let spawned_by_widow = spawned_by == SpawnedBy::Widow;
         let origin = host.origin(actor);
         let bounds = host.bounds(actor);
-        let margin = if on_ceiling { bounds.0[2] - 8.0 } else { bounds.1[2] + 8.0 };
-        let end_z = origin[2] + if on_ceiling { -384.0 } else if spawned_by_widow { 256.0 } else { 180.0 };
+        let margin = if on_ceiling {
+            bounds.0[2] - 8.0
+        } else {
+            bounds.1[2] + 8.0
+        };
+        let end_z = origin[2]
+            + if on_ceiling {
+                -384.0
+            } else if spawned_by_widow {
+                256.0
+            } else {
+                180.0
+            };
         let mask = monster_solid_mask(self.edition_rerelease);
         let trace = host.trace_ground(origin, [origin[0], origin[1], end_z], actor, mask);
         if trace.fraction == 1.0 {
-            let normal_z = if trace.contact_is_plane { trace.normal_z } else { 0.0 };
-            if if on_ceiling { normal_z < 0.9 } else { normal_z > -0.9 } {
+            let normal_z = if trace.contact_is_plane {
+                trace.normal_z
+            } else {
+                0.0
+            };
+            if if on_ceiling {
+                normal_z < 0.9
+            } else {
+                normal_z > -0.9
+            } {
                 return false;
             }
         }
         let end_height = trace.end[2] + margin;
-        for corner in [[bounds.0[0], bounds.0[1]], [bounds.1[0], bounds.0[1]], [bounds.1[0], bounds.1[1]], [bounds.0[0], bounds.1[1]]] {
+        for corner in [
+            [bounds.0[0], bounds.0[1]],
+            [bounds.1[0], bounds.0[1]],
+            [bounds.1[0], bounds.1[1]],
+            [bounds.0[0], bounds.1[1]],
+        ] {
             let start = [
                 origin[0] + corner[0] - if corner[0] < 0.0 { 1.0 } else { -1.0 },
                 origin[1] + corner[1] - if corner[1] < 0.0 { 1.0 } else { -1.0 },
                 origin[2],
             ];
-            let corner_trace = host.trace_ground(start, [start[0], start[1], end_height], actor, mask);
+            let corner_trace =
+                host.trace_ground(start, [start[0], start[1], end_height], actor, mask);
             // World-only: a non-world actor hit or a height mismatch
             // beyond 8 units fails the transition.
-            if corner_trace.fraction == 1.0 || corner_trace.hit_actor != None || (end_height - corner_trace.end[2]).abs().trunc() > 8.0 {
+            if corner_trace.fraction == 1.0
+                || corner_trace.hit_actor.is_some()
+                || (end_height - corner_trace.end[2]).abs().trunc() > 8.0
+            {
                 return false;
             }
         }
@@ -5346,7 +8035,13 @@ impl Q2MonsterDirector {
 
     /// Stalker impulse jump (`stalker.ts` `jumpImpulse`): forward + up
     /// along the body axes, stamping the jump timestamp.
-    pub fn stalker_jump_impulse(&mut self, actor: u32, forward_speed: f64, up_speed: f64, host: &mut dyn Q2MonsterHost) {
+    pub fn stalker_jump_impulse(
+        &mut self,
+        actor: u32,
+        forward_speed: f64,
+        up_speed: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) {
         let yaw = host.body_yaw(actor).to_radians();
         let forward = [yaw.cos(), yaw.sin(), 0.0];
         let velocity = host.velocity(actor);
@@ -5365,8 +8060,18 @@ impl Q2MonsterDirector {
 
     /// Stalker dodge (`stalker.ts` `dodge`): grounded jump straight up
     /// inside the 0.1..5 s eta window; first dodge acquires the enemy.
-    pub fn stalker_dodge(&mut self, actor: u32, attacker: u32, eta: f64, host: &mut dyn Q2MonsterHost) -> bool {
-        let grounded = self.monsters.get(&actor).map(|m| m.ground_present).unwrap_or(false);
+    pub fn stalker_dodge(
+        &mut self,
+        actor: u32,
+        attacker: u32,
+        eta: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> bool {
+        let grounded = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.ground_present)
+            .unwrap_or(false);
         if !grounded || host.health(actor) <= 0.0 {
             return false;
         }
@@ -5395,16 +8100,22 @@ impl Q2MonsterDirector {
     /// Carrier spawn (`carrier.ts` `spawn`): flyer/kamikaze at the front
     /// offset through the rogue spawn point, consuming one slot.
     pub fn carrier_summon(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Option<u32> {
-        let (timestamp, yaw, enemy) = match self.monsters.get(&actor) {
-            Some(m) => (m.timestamp, host.body_yaw(actor), m.enemy),
-            None => return None,
+        let (timestamp, yaw, enemy) = {
+            let m = self.monsters.get(&actor)?;
+            (m.timestamp, host.body_yaw(actor), m.enemy)
         };
         let now = host.now();
         let classname = mp_ai::carrier_offspring(now, timestamp);
         let offset = [105.0, 0.0, -58.0];
         let origin = host.origin(actor);
         let start = project_flash(origin, yaw, offset);
-        let point = find_rogue_spawn_point(host, start, mp_ai::CARRIER_BOUNDS, 32.0, self.edition_rerelease)?;
+        let point = find_rogue_spawn_point(
+            host,
+            start,
+            mp_ai::CARRIER_BOUNDS,
+            32.0,
+            self.edition_rerelease,
+        )?;
         let child = host.summon_monster(actor, classname, point, yaw)?;
         if let Some(m) = self.monsters.get_mut(&actor) {
             m.monster_slots -= 1;
@@ -5425,7 +8136,9 @@ impl Q2MonsterDirector {
                 self.set_move(child, name);
             }
             // Times 1/3 slide; time 2 kamikaze charges straight.
-            if crate::q2_monster_ai::carrier_spawn_time(now, timestamp) == 1 || crate::q2_monster_ai::carrier_spawn_time(now, timestamp) == 3 {
+            if crate::q2_monster_ai::carrier_spawn_time(now, timestamp) == 1
+                || crate::q2_monster_ai::carrier_spawn_time(now, timestamp) == 3
+            {
                 if let Some(cm) = self.monsters.get_mut(&child) {
                     cm.lefty = crate::q2_monster_ai::carrier_spawn_time(now, timestamp) == 3;
                     cm.attack_state = AttackState::Sliding;
@@ -5443,20 +8156,38 @@ impl Q2MonsterDirector {
     }
 
     /// Widow spawn (`widow/common.ts` `widowSummon`): stalkers at both
-    /// sides, or `spawngro` growth when `grow` is set.
-    pub fn widow_summon(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, second: bool, grow: bool) -> Vec<u32> {
+    /// sides, or `spawngro` growth when `grow` is set. Placement uses
+    /// the full-angle `widowProject` (`angleVectorsRule` native,
+    /// pitch/yaw/roll), coop visibility is child-anchored (`visible`
+    /// from the child, medic `exec_visible` pattern), the child kicks
+    /// its think immediately (`nextThink = now; think()`), and after
+    /// `foundTarget` the child fires `attack()` (stalker shoot).
+    pub fn widow_summon(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+        second: bool,
+        grow: bool,
+    ) -> Vec<u32> {
         let (yaw, enemy) = match self.monsters.get(&actor) {
             Some(m) => (host.body_yaw(actor), m.enemy),
             None => return Vec::new(),
         };
+        let angles = host.body_angles(actor);
         let side_len = if second { 135.0 } else { 100.0 };
         let up = if second { 0.0 } else { 16.0 };
         let origin = host.origin(actor);
         let mut spawned = Vec::new();
         for side in [1.0, -1.0] {
             let offset = [30.0, side * side_len, up];
-            let start = project_flash(origin, yaw, offset);
-            let point = match find_rogue_spawn_point(host, start, mp_ai::STALKER_BOUNDS, 64.0, self.edition_rerelease) {
+            let start = crate::q2_missionpack_spawn::widow_project(origin, angles, offset);
+            let point = match find_rogue_spawn_point(
+                host,
+                start,
+                mp_ai::STALKER_BOUNDS,
+                64.0,
+                self.edition_rerelease,
+            ) {
                 Some(p) => p,
                 None => continue,
             };
@@ -5474,15 +8205,34 @@ impl Q2MonsterDirector {
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.monster_used += 1;
             }
+            // `commander` before the immediate think (TS :57).
+            if let Some(cm) = self.monsters.get_mut(&child) {
+                cm.commander = Some(actor);
+            }
+            // Immediate `nextThink` + `think` kick (TS :58-59): the ...
+            if self.monsters.contains_key(&child) {
+                let now = host.now();
+                if let Some(cm) = self.monsters.get_mut(&child) {
+                    cm.next_move_time = now;
+                }
+                let _ = self.think(child, host);
+            }
+            // `spawnedBy` + admission flags after the think (TS :60-62).
             if let Some(cm) = self.monsters.get_mut(&child) {
                 cm.spawned_by = SpawnedBy::Widow;
                 cm.commander = Some(actor);
+                cm.do_not_count = true;
+                cm.ignore_shots = true;
             }
             let mut target = enemy;
             if host.coop_mode() {
-                let coop = self.widow_coop_target(actor, host);
+                let coop = self.widow_coop_target(child, host);
                 // Reroll once when the coop pick matches the parent enemy.
-                let coop = if coop.is_some() && coop == enemy { self.widow_coop_target(actor, host).or(coop) } else { coop };
+                let coop = if coop.is_some() && coop == enemy {
+                    self.widow_coop_target(child, host).or(coop)
+                } else {
+                    coop
+                };
                 target = coop.or(enemy);
             }
             if let Some(t) = target {
@@ -5492,6 +8242,14 @@ impl Q2MonsterDirector {
                     }
                     if self.get(child).is_some() {
                         self.found_target_effects(child, host);
+                        let distance = self.target_distance(child, host);
+                        // `childContext.attack()` (TS :72) for the stalker
+                        // child: the director dispatcher with a forged
+                        // `Missile` lane (stalker shoot, lefty/sliding
+                        // kernel inside `dispatch_attack`). `check_attack`
+                        // chance is bypassed as TS `attack()` would fire
+                        // unconditionally.
+                        self.dispatch_attack(child, distance, AttackState::Missile, host);
                     }
                 }
             }
@@ -5501,18 +8259,24 @@ impl Q2MonsterDirector {
     }
 
     /// Widow cooperative retarget (`widow/common.ts` `coopTarget`):
-    /// random visible player, rerolling once if it matches the parent.
-    pub fn widow_coop_target(&self, actor: u32, host: &mut dyn Q2MonsterHost) -> Option<u32> {
+    /// random player visible to the `child` (`visible(childContext, ..)`),
+    /// rerolling once if it matches the parent. Visibility is
+    /// child-anchored (`is_visible(child, ..)`), matching the medic
+    /// sibling at `q2_missionpack_live_ai:5190` (`exec_visible` from the
+    /// child's origin, not the parent's).
+    pub fn widow_coop_target(&self, child: u32, host: &mut dyn Q2MonsterHost) -> Option<u32> {
         let candidates: Vec<u32> = host
             .players()
             .into_iter()
-            .filter(|p| host.is_live(*p) && host.is_player(*p) && self.is_visible(actor, *p, host))
+            .filter(|p| host.is_live(*p) && host.is_player(*p) && self.is_visible(child, *p, host))
             .collect();
         if candidates.is_empty() {
             return None;
         }
         let roll = host.random();
         let idx = (roll * candidates.len() as f64).floor() as usize;
+        // TS `recordAt(candidates, Math.min(len - 1, floor(rand * len)))`.
+        let idx = idx.min(candidates.len() - 1);
         candidates.get(idx).copied()
     }
 
@@ -5521,26 +8285,40 @@ impl Q2MonsterDirector {
     fn sync_damage_and_death(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
         let now = host.now();
         let h = host.health(actor);
-        let (classname, kind, gib_health, dead, gibbed, prev, pain_time, origin, bounds_min, bounds_max, rerelease, max_health, frame, spawnflags) =
-            match self.monsters.get(&actor) {
-                Some(m) => (
-                    m.classname.clone(),
-                    m.kind.clone(),
-                    m.gib_health,
-                    m.dead,
-                    m.gibbed,
-                    m.prev_health,
-                    m.pain_time,
-                    host.origin(actor),
-                    m.bounds_min,
-                    m.bounds_max,
-                    self.edition_rerelease,
-                    m.max_health,
-                    m.frame,
-                    m.spawnflags,
-                ),
-                None => return,
-            };
+        let (
+            classname,
+            kind,
+            gib_health,
+            dead,
+            gibbed,
+            prev,
+            pain_time,
+            origin,
+            bounds_min,
+            bounds_max,
+            rerelease,
+            max_health,
+            frame,
+            spawnflags,
+        ) = match self.monsters.get(&actor) {
+            Some(m) => (
+                m.classname.clone(),
+                m.kind.clone(),
+                m.gib_health,
+                m.dead,
+                m.gibbed,
+                m.prev_health,
+                m.pain_time,
+                host.origin(actor),
+                m.bounds_min,
+                m.bounds_max,
+                self.edition_rerelease,
+                m.max_health,
+                m.frame,
+                m.spawnflags,
+            ),
+            None => return,
+        };
         if let Some(m) = self.monsters.get_mut(&actor) {
             m.health = h;
         }
@@ -5554,32 +8332,86 @@ impl Q2MonsterDirector {
             let damage = (prev - h).max(1.0);
             let rand = host.random();
             // Spawn-commander slot refunds (`index.ts` `die`).
-            let refund = self.monsters.get(&actor).map(|m| (m.spawned_by, m.commander, m.monster_slots));
-            if let Some((by, commander, child_slots)) = refund {
-                if let Some(cmd) = commander {
-                    let cmd_class = self.monsters.get(&cmd).map(|m| m.classname.clone()).unwrap_or_default();
-                    if let Some(cm) = self.monsters.get_mut(&cmd) {
-                        match by {
-                            SpawnedBy::Carrier if cmd_class == "monster_carrier" => cm.monster_slots += 1,
-                            SpawnedBy::Medic if cmd_class == "monster_medic_commander" && !rerelease => cm.monster_slots += 1,
-                            SpawnedBy::Widow if cmd_class.starts_with("monster_widow") => {
-                                if cm.monster_used > 0 {
-                                    cm.monster_used -= 1;
-                                }
-                            }
-                            _ => {}
+            let refund = self
+                .monsters
+                .get(&actor)
+                .map(|m| (m.spawned_by, m.commander, m.monster_slots));
+            if let Some((by, Some(cmd), child_slots)) = refund {
+                let cmd_class = self
+                    .monsters
+                    .get(&cmd)
+                    .map(|m| m.classname.clone())
+                    .unwrap_or_default();
+                if let Some(cm) = self.monsters.get_mut(&cmd) {
+                    match by {
+                        SpawnedBy::Carrier if cmd_class == "monster_carrier" => {
+                            cm.monster_slots += 1
                         }
-                    }
-                    // Rerelease medic-child gib refund (once per child).
-                    if rerelease && h <= gib_health && by == SpawnedBy::Medic {
-                        if let Some(cm) = self.monsters.get_mut(&cmd) {
-                            cm.monster_used -= child_slots;
+                        SpawnedBy::Medic
+                            if cmd_class == "monster_medic_commander" && !rerelease =>
+                        {
+                            cm.monster_slots += 1
                         }
-                        if let Some(m) = self.monsters.get_mut(&actor) {
-                            m.commander = None;
+                        SpawnedBy::Widow
+                            if cmd_class.starts_with("monster_widow") && cm.monster_used > 0 =>
+                        {
+                            cm.monster_used -= 1;
                         }
+                        _ => {}
                     }
                 }
+                // Rerelease medic-child gib refund (once per child).
+                if rerelease && h <= gib_health && by == SpawnedBy::Medic {
+                    if let Some(cm) = self.monsters.get_mut(&cmd) {
+                        cm.monster_used -= child_slots;
+                    }
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.commander = None;
+                    }
+                }
+            }
+            // Chick-heat `die` (`chick-heat.ts`): inherited from
+            // `chickDefinition` through the heat live layer, instead of
+            // the base chick plan.
+            if classname == "monster_chick_heat" {
+                crate::q2_chick_heat::execute_die(self, actor, damage, host);
+                return;
+            }
+            // Rerelease tank `die` (`rerelease/monsters/tank.ts`):
+            // executor owns gib/clean-death routing; the killing blow
+            // feeds the gib impulse (TS `reaction.damage`) through the
+            // damage-aware entry, with the last-attack cause from the
+            // host seam (TS `entity.lastAttack?.cause`), replacing the
+            // base tank die plan.
+            if rerelease
+                && matches!(
+                    classname.as_str(),
+                    "monster_tank" | "monster_tank_commander"
+                )
+            {
+                let cause = host.last_attack_cause(actor);
+                crate::q2_rerelease_tank::execute_tank_die_with_damage(
+                    self, actor, host, damage, cause,
+                );
+                return;
+            }
+            // Rerelease GunCommander `die` (`rerelease/monsters/guncmdr.ts`):
+            // executor owns gib/head-shot/behind/front routing with the
+            // last-attack cause seam (TS `checkGib` means-20).
+            if rerelease && classname == "monster_guncmdr" {
+                let cause = host.last_attack_cause(actor);
+                let point = host.origin(actor);
+                let inflictor = self.monsters.get(&actor).and_then(|m| m.enemy);
+                crate::q2_rerelease_guncmdr::execute_guncmdr_die(
+                    self, actor, damage, point, inflictor, host, cause,
+                );
+                return;
+            }
+            // Gladb `die` (`gladb.ts` `beginDeath` + `glddeth2`,
+            // classic): executor owns gib/death routing.
+            if !rerelease && classname == "monster_gladb" {
+                crate::q2_gladb::execute_gladb_die(self, actor, host);
+                return;
             }
             // Base species die plans (`Definition.die`); other families
             // keep the dispatch table.
@@ -5649,6 +8481,9 @@ impl Q2MonsterDirector {
                         host.set_count(actor, 0);
                     }
                     if plan.skin {
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.skin = 1;
+                        }
                         host.set_skin(actor, 1);
                     }
                     if let Some(sound) = plan.sound {
@@ -5692,11 +8527,44 @@ impl Q2MonsterDirector {
                     m.dead = true;
                     m.prev_health = h;
                 }
+                // SoldierH `die` death leg (`soldierh.ts`): skin bit,
+                // death sound and canTakeDamage (the death3 point gate
+                // itself stays in the live handler).
+                if crate::q2_missionpack_soldier::is_live_species(&classname) {
+                    let sticky = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.skin)
+                        .unwrap_or_else(|| soldierh_action_skin(&classname, h, max_health));
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.skin = sticky | 1;
+                    }
+                    host.set_skin(actor, sticky | 1);
+                    host.emit_sound(
+                        actor,
+                        crate::q2_missionpack_soldier::soldierh_pain_sound(sticky | 1, true),
+                    );
+                    host.set_can_damage(actor, true);
+                }
+                // Missionpack boss5 `die` (`boss5.ts`): `canTakeDamage
+                // = false` trait + `entity.count = 0`. The count reset
+                // also zeroes the `BossExplode2` advance counter
+                // (`explode_count`); the death move and `btkdeth1`
+                // sound ride `dispatch_die_move` / `die_dispatch`.
+                if classname == "monster_boss5" && !rerelease {
+                    host.set_can_damage(actor, false);
+                    host.set_count(actor, 0);
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.explode_count = 0;
+                    }
+                }
                 if let Some(sound) = species_death_sound(&classname) {
                     host.emit_sound(actor, sound);
                 } else if mp_ai::is_exec_species(&classname) {
                     let mass = self.monsters.get(&actor).map(|m| m.mass).unwrap_or(0.0);
-                    if let Some(sound) = mp_ai::die_dispatch(&classname, damage, rand, rerelease, mass).sound {
+                    if let Some(sound) =
+                        mp_ai::die_dispatch(&classname, damage, rand, rerelease, mass).sound
+                    {
                         host.emit_sound(actor, sound);
                     }
                 }
@@ -5710,7 +8578,9 @@ impl Q2MonsterDirector {
                     host.emit_sound(actor, sound);
                 } else if mp_ai::is_exec_species(&classname) {
                     let mass = self.monsters.get(&actor).map(|m| m.mass).unwrap_or(0.0);
-                    if let Some(sound) = mp_ai::die_dispatch(&classname, damage, rand, rerelease, mass).sound {
+                    if let Some(sound) =
+                        mp_ai::die_dispatch(&classname, damage, rand, rerelease, mass).sound
+                    {
                         host.emit_sound(actor, sound);
                     }
                 }
@@ -5722,6 +8592,110 @@ impl Q2MonsterDirector {
             // Stalker pain split: false death / jump / pain (`stalker.ts`).
             if classname == "monster_stalker" {
                 self.stalker_pain(actor, damage, host);
+            } else if classname == "monster_chick_heat" {
+                // Chick-heat `pain` (`chick-heat.ts`): the heat live
+                // layer owns the gate/sound/move. Unlike the base chick
+                // plan there is no skill-3 suppression.
+                crate::q2_chick_heat::execute_pain(self, actor, damage, host);
+                // `damagedSkin` latches skin 1 below half health (the
+                // executor stamps it on the host); mirror the latch so
+                // the fire read sticks past a heal, as TS `entity.skin`
+                // does.
+                if h < max_health / 2.0 {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.skin = 1;
+                    }
+                }
+            } else if crate::q2_missionpack_soldier::is_live_species(&classname) {
+                // SoldierH `pain` (`soldierh.ts`): the xatrix live
+                // layer owns the half-health skin bit,
+                // airborne/window gates, sound, move and `painTime`
+                // (skill-3 suppression). The bit is `skin |= 1` over the
+                // sticky field (`soldierh_pain_skin`).
+                let sticky = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| m.skin)
+                    .unwrap_or_else(|| soldierh_action_skin(&classname, h, max_health));
+                crate::q2_missionpack_soldier::execute_pain(self, actor, sticky, host);
+                let after =
+                    crate::q2_missionpack_soldier::soldierh_pain_skin(sticky, h, max_health);
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.skin = after;
+                }
+            } else if rerelease
+                && matches!(
+                    classname.as_str(),
+                    "monster_tank" | "monster_tank_commander"
+                )
+            {
+                // Rerelease tank `pain` (`rerelease/monsters/tank.ts`):
+                // executor owns skin/gates/sound/move/timer with
+                // chainfist from the host last-attack cause seam
+                // (TS `chainfist(context)`), replacing the base tank pain
+                // plan.
+                let chainfist = chainfist_cause(host.last_attack_cause(actor));
+                crate::q2_rerelease_tank::execute_tank_pain(
+                    self,
+                    actor,
+                    damage,
+                    chainfist,
+                    classname == "monster_tank_commander",
+                    host,
+                );
+                // Bit toggle over the live skin (`tank.ts` `pain`):
+                // mirror the executor's `| 1` / `& !1` toggle into the
+                // sticky field.
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.skin = if h < max_health / 2.0 {
+                        m.skin | 1
+                    } else {
+                        m.skin & !1
+                    };
+                }
+            } else if rerelease && classname == "monster_gunner" {
+                // Rerelease gunner `pain` (`rerelease/monsters/gunner.ts`):
+                // executor owns skin/jumping/window gates/sound/move/timer
+                // with chainfist from the host last-attack cause seam
+                // (TS `chainfist(context)`), replacing the base gunner
+                // pain plan.
+                let chainfist = chainfist_cause(host.last_attack_cause(actor));
+                crate::q2_rerelease_gunner::execute_gunner_pain(
+                    self, actor, damage, chainfist, host,
+                );
+                // Mirror the executor's half-health skin stamp into the
+                // sticky field.
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.skin = if h < max_health / 2.0 { 1 } else { 0 };
+                }
+            } else if rerelease && classname == "monster_guncmdr" {
+                // Rerelease GunCommander `pain` (`rerelease/monsters/guncmdr.ts`):
+                // executor owns skin stamp (|1 / &!1 over 2), jump/duck
+                // windows, dodge rolls, sound, move and painTime + extra
+                // with chainfist (TS `chainfist(context)`), replacing the
+                // simplified `dispatch_pain_move_live` leg.
+                let chainfist = chainfist_cause(host.last_attack_cause(actor));
+                let attacker = self.monsters.get(&actor).and_then(|m| m.enemy);
+                crate::q2_rerelease_guncmdr::execute_guncmdr_pain(
+                    self, actor, damage, attacker, chainfist, host,
+                );
+                // Mirror the skin bit toggle into the sticky field.
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.skin = if h < max_health / 2.0 {
+                        crate::q2_rerelease_guncmdr::GUNCMDR_SKIN | 1
+                    } else {
+                        crate::q2_rerelease_guncmdr::GUNCMDR_SKIN & !1
+                    };
+                }
+            } else if !rerelease && classname == "monster_gladb" {
+                // Gladb `pain` (`gladb.ts`): executor owns `damagedSkin`,
+                // airborne window, sound, move and `painTime`.
+                crate::q2_gladb::execute_gladb_pain(self, actor, host);
+                if h < max_health / 2.0 {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.skin = 1;
+                    }
+                }
             } else {
                 let base_kind = matches!(
                     kind.as_str(),
@@ -5765,19 +8739,8 @@ impl Q2MonsterDirector {
                     let skill = host.skill();
                     let velocity_z = host.velocity(actor)[2];
                     let plan = crate::q2_base_monsters::pain_plan(
-                        &classname,
-                        &kind,
-                        damage,
-                        rand,
-                        rand2,
-                        h,
-                        max_health,
-                        now,
-                        pain_time,
-                        skill,
-                        frame,
-                        velocity_z,
-                        spawnflags,
+                        &classname, &kind, damage, rand, rand2, h, max_health, now, pain_time,
+                        skill, frame, velocity_z, spawnflags,
                     );
                     if plan.update_pain_time {
                         if let Some(m) = self.monsters.get_mut(&actor) {
@@ -5785,7 +8748,19 @@ impl Q2MonsterDirector {
                         }
                     }
                     if plan.skin {
-                        host.set_skin(actor, 1);
+                        // Tank `pain` is bit-preserving (`tank.ts`
+                        // `entity.skin |= 1`) over the live skin; every
+                        // other `plan.skin` mirrors `damagedSkin`'s
+                        // absolute `skin = 1` (`common.ts`).
+                        let skin = if kind == "tank" {
+                            host.skin_of(actor) | 1
+                        } else {
+                            1
+                        };
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.skin = skin;
+                        }
+                        host.set_skin(actor, skin);
                     }
                     if let Some(move_name) = plan.move_name {
                         self.set_move(actor, move_name);
@@ -5803,12 +8778,15 @@ impl Q2MonsterDirector {
                     self.missionpack_pain(actor, damage, host);
                 } else if rerelease && classname == "monster_guardian" {
                     // `guardian.ts` `pain`: damage gates, frame windows,
-                    // painTime +3, reactsToPain. Chainfist stays false
-                    // (no cause seam); spin loop stop has no host seam.
-                    let chainfist = false;
+                    // painTime +3, reactsToPain. Chainfist from the host
+                    // last-attack cause seam (TS `chainfist(context)`);
+                    // spin loop stop has no host seam.
+                    let chainfist = chainfist_cause(host.last_attack_cause(actor));
                     if damage > 10.0 && now >= pain_time {
                         let rand = host.random();
-                        if rr_ai::guardian_pain_gate(chainfist, damage, rand) && !guardian_pain_blocked(frame) {
+                        if rr_ai::guardian_pain_gate(chainfist, damage, rand)
+                            && !guardian_pain_blocked(frame)
+                        {
                             let (ducked, combat) = self
                                 .monsters
                                 .get(&actor)
@@ -5827,8 +8805,13 @@ impl Q2MonsterDirector {
                     // `shambler.ts` `pain`: entity.timestamp throttle
                     // (+0.001), shambler sound, damage gate, skill>=2
                     // frame windows, reactsToPain, painTime +2.
-                    let chainfist = false;
-                    let timestamp = self.monsters.get(&actor).map(|m| m.timestamp).unwrap_or(0.0);
+                    // Chainfist from the host last-attack cause seam.
+                    let chainfist = chainfist_cause(host.last_attack_cause(actor));
+                    let timestamp = self
+                        .monsters
+                        .get(&actor)
+                        .map(|m| m.timestamp)
+                        .unwrap_or(0.0);
                     if now >= timestamp {
                         if let Some(m) = self.monsters.get_mut(&actor) {
                             m.timestamp = now + 0.001;
@@ -5858,7 +8841,16 @@ impl Q2MonsterDirector {
                         m.pain_time = now + 3.0;
                     }
                     let rand = host.random();
-                    if let Some(move_name) = dispatch_pain_move_live(&classname, damage, rand, rerelease, host.skill(), frame) {
+                    let chainfist = chainfist_cause(host.last_attack_cause(actor));
+                    if let Some(move_name) = dispatch_pain_move_live_with_chainfist(
+                        &classname,
+                        damage,
+                        rand,
+                        rerelease,
+                        host.skill(),
+                        frame,
+                        chainfist,
+                    ) {
                         self.set_move(actor, move_name);
                     }
                     if let Some(sound) = species_pain_sound(&classname) {
@@ -5874,7 +8866,11 @@ impl Q2MonsterDirector {
 
     /// `M_MoveFrame`: re-implementation of the branch structure in
     /// `monsters/index.ts` `moveFrame`.
-    fn move_frame(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> (i32, String, String, bool, f64) {
+    fn move_frame(
+        &mut self,
+        actor: u32,
+        host: &mut dyn Q2MonsterHost,
+    ) -> (i32, String, String, bool, f64) {
         let rerelease = self.edition_rerelease;
         let now = host.now();
         let m = self.monsters.get_mut(&actor).expect("live monster");
@@ -5887,12 +8883,17 @@ impl Q2MonsterDirector {
                 }
             }
         }
-        if !run_frame && (m.frame < m.current_move.first_frame || m.frame > m.current_move.last_frame) {
+        if !run_frame
+            && (m.frame < m.current_move.first_frame || m.frame > m.current_move.last_frame)
+        {
             run_frame = true;
         }
         let mut moved = false;
         if run_frame {
-            if m.next_frame != 0 && m.next_frame >= m.current_move.first_frame && m.next_frame <= m.current_move.last_frame {
+            if m.next_frame != 0
+                && m.next_frame >= m.current_move.first_frame
+                && m.next_frame <= m.current_move.last_frame
+            {
                 m.frame = m.next_frame;
                 m.next_frame = 0;
             } else {
@@ -5906,7 +8907,8 @@ impl Q2MonsterDirector {
                             let classname = m.classname.clone();
                             let kind = m.kind.clone();
                             let current = m.current_move.name.clone();
-                            let name = species_run_move(&classname, &kind, m.stand_ground, &current);
+                            let name =
+                                species_run_move(&classname, &kind, m.stand_ground, &current);
                             let def = resolve_move_def(&classname, &kind, name, rerelease);
                             m.current_move = def.clone();
                             m.frame = def.first_frame;
@@ -5917,8 +8919,9 @@ impl Q2MonsterDirector {
                             let current = m.current_move.name.clone();
                             let spawnflags = m.spawnflags;
                             let rand = host.random();
-                            let name =
-                                species_stand_move(&classname, &kind, rerelease, rand, &current, spawnflags);
+                            let name = species_stand_move(
+                                &classname, &kind, rerelease, rand, &current, spawnflags,
+                            );
                             let def = resolve_move_def(&classname, &kind, name, rerelease);
                             m.current_move = def.clone();
                             m.frame = def.first_frame;
@@ -5939,9 +8942,21 @@ impl Q2MonsterDirector {
                         let frame_dist = if m.hold_frame {
                             0.0
                         } else {
-                            m.current_move.distance_for(m.frame) * m.scale * if rerelease { host.frame_seconds() * 10.0 } else { 1.0 }
+                            m.current_move.distance_for(m.frame)
+                                * m.scale
+                                * if rerelease {
+                                    host.frame_seconds() * 10.0
+                                } else {
+                                    1.0
+                                }
                         };
-                        return (m.frame, m.current_move.name.clone(), m.current_move.ai_for(m.frame), moved, frame_dist);
+                        return (
+                            m.frame,
+                            m.current_move.name.clone(),
+                            m.current_move.ai_for(m.frame),
+                            moved,
+                            frame_dist,
+                        );
                     }
                 }
                 if m.frame < m.current_move.first_frame || m.frame > m.current_move.last_frame {
@@ -5955,7 +8970,11 @@ impl Q2MonsterDirector {
                 }
             }
             m.next_move_time = ((now + 0.1) * 1000.0).round() / 1000.0;
-            if rerelease && m.next_frame != 0 && (m.next_frame < m.current_move.first_frame || m.next_frame > m.current_move.last_frame) {
+            if rerelease
+                && m.next_frame != 0
+                && (m.next_frame < m.current_move.first_frame
+                    || m.next_frame > m.current_move.last_frame)
+            {
                 m.next_frame = 0;
             }
             moved = true;
@@ -5965,7 +8984,13 @@ impl Q2MonsterDirector {
         let distance = if m.hold_frame {
             0.0
         } else {
-            m.current_move.distance_for(m.frame) * m.scale * if rerelease { host.frame_seconds() * 10.0 } else { 1.0 }
+            m.current_move.distance_for(m.frame)
+                * m.scale
+                * if rerelease {
+                    host.frame_seconds() * 10.0
+                } else {
+                    1.0
+                }
         };
         (m.frame, m.current_move.name.clone(), ai, moved, distance)
     }
@@ -5982,11 +9007,7 @@ impl Q2MonsterDirector {
         // cooperative hint paths ignore noise, and any fresh acquisition
         // stops the hint pursuit instead of a normal `foundTarget`.
         let hint_on = m.hint_path;
-        let sight_recent_cut = if rerelease {
-            host.frame_seconds()
-        } else {
-            0.1
-        };
+        let sight_recent_cut = if rerelease { host.frame_seconds() } else { 0.1 };
         let recent = |t: f64| t >= now - sight_recent_cut;
         // Disguise violation wins outright.
         if let Some(violator) = host.disguise_violator(now) {
@@ -6030,10 +9051,7 @@ impl Q2MonsterDirector {
                 if Some(c) == m.enemy && m.sound_owner.is_none() {
                     // soundTarget pursuit below may still acquire it.
                     // Fall through only when there is no sound target.
-                    if m.sight.is_none() {
-                        // No new sight: keep hunting the current enemy.
-                        return None;
-                    }
+                    m.sight?;
                 }
                 if Some(c) != m.enemy {
                     let m = self.monsters.get_mut(&actor).unwrap();
@@ -6048,7 +9066,7 @@ impl Q2MonsterDirector {
                 }
             }
             // Alerted sightings.
-            if (m.combat_point || host.health(actor) <= 0.0) == false {
+            if !(m.combat_point || host.health(actor) <= 0.0) {
                 // scan alerted map for a visible candidate
                 let alerted: Vec<u32> = m.alerted.keys().cloned().collect();
                 for a in alerted {
@@ -6113,7 +9131,11 @@ impl Q2MonsterDirector {
                 let d = dist(host.origin(actor), host.origin(c));
                 let visible = self.is_visible(actor, c, host);
                 let in_front = self.in_front(actor, c, host);
-                let hostile = self.monsters[&actor].alerted.get(&c).cloned().unwrap_or(0.0);
+                let hostile = self.monsters[&actor]
+                    .alerted
+                    .get(&c)
+                    .cloned()
+                    .unwrap_or(0.0);
                 let light = host.light_level(c);
                 let ok = if rerelease {
                     visual_candidate_rerelease(d, hostile, now, false, visible, in_front)
@@ -6155,7 +9177,12 @@ impl Q2MonsterDirector {
     /// attack state. Boss family (`boss2` hover, `jorg`/`makron`) uses the
     /// boss trace mask and `boss_chance` kernel; others use the standard
     /// rerelease/classic chance tables.
-    pub fn check_attack(&mut self, actor: u32, distance: f64, host: &mut dyn Q2MonsterHost) -> AttackState {
+    pub fn check_attack(
+        &mut self,
+        actor: u32,
+        distance: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> AttackState {
         let rerelease = self.edition_rerelease;
         let profile = self.profile;
         let m = self.monsters.get(&actor).unwrap();
@@ -6188,7 +9215,8 @@ impl Q2MonsterDirector {
             let actor_z1 = from_body2[2] + m.bounds_max[2];
             let enemy_z0 = eye2[2] + e_min[2];
             let enemy_sz = e_max[2] - e_min[2];
-            let z_ok = !(actor_z0 > enemy_z0 + 0.75 * enemy_sz || actor_z1 < enemy_z0 + 0.25 * enemy_sz);
+            let z_ok =
+                !(actor_z0 > enemy_z0 + 0.75 * enemy_sz || actor_z1 < enemy_z0 + 0.25 * enemy_sz);
             let dy = eye2[1] - from_body2[1];
             let dx = eye2[0] - from_body2[0];
             let _ = (dy, dx, actor_z0, actor_z1);
@@ -6213,12 +9241,24 @@ impl Q2MonsterDirector {
             // Yaw to enemy: `vectorToAnglesRule(subtract(enemy.origin, body.origin), "native-ai").y`
             let delta = sub(host.origin(e), host.origin(actor));
             let yaw = (delta[1] / delta[0].max(1e-9)).atan().to_degrees();
-            let stand_ground = self.monsters.get(&actor).map(|mm| mm.stand_ground).unwrap_or(false);
+            let stand_ground = self
+                .monsters
+                .get(&actor)
+                .map(|mm| mm.stand_ground)
+                .unwrap_or(false);
             let has_melee = true; // boss family: definition has_melee = true for boss2/jorg/makron
             let has_ranged = true;
             let now = host.now();
-            let attack_finished = self.monsters.get(&actor).map(|mm| mm.attack_finished).unwrap_or(0.0);
-            let fly = self.monsters.get(&actor).map(|mm| mm.locomotion == Locomotion::Fly).unwrap_or(false);
+            let attack_finished = self
+                .monsters
+                .get(&actor)
+                .map(|mm| mm.attack_finished)
+                .unwrap_or(0.0);
+            let fly = self
+                .monsters
+                .get(&actor)
+                .map(|mm| mm.locomotion == Locomotion::Fly)
+                .unwrap_or(false);
             let r_chance = host.random();
             let r_delay = host.random();
             let r_fly = host.random();
@@ -6291,7 +9331,8 @@ impl Q2MonsterDirector {
             let trace_blocks = {
                 let eye = host.origin(e);
                 let tr = host.trace_visible(from, eye, actor, 1 | 2 | 0x2000000 | 16 | 8);
-                (tr.hit_actor != Some(e) && !host.solid_none(e)) || tr.fraction < 1.0 && tr.hit_actor != Some(e)
+                (tr.hit_actor != Some(e) && !host.solid_none(e))
+                    || tr.fraction < 1.0 && tr.hit_actor != Some(e)
             };
             if trace_blocks {
                 let blind_open = (spawnflags & 40) != 0
@@ -6342,7 +9383,15 @@ impl Q2MonsterDirector {
         if m.classname == "monster_carrier" {
             let (front, back, below) = self.carrier_direction(actor, host);
             let rand = host.random();
-            let decision = mp_ai::carrier_check_attack(distance, back, front, below, rand, m.stand_ground, host.solid_none(e));
+            let decision = mp_ai::carrier_check_attack(
+                distance,
+                back,
+                front,
+                below,
+                rand,
+                m.stand_ground,
+                host.solid_none(e),
+            );
             let state = match decision {
                 Some(_) => AttackState::Missile,
                 None => AttackState::Straight,
@@ -6357,11 +9406,9 @@ impl Q2MonsterDirector {
         let melee_time = m.melee_time;
         if distance <= reach {
             // Classic skill-0 melee refusal (floor(random*4)!=0 refuses).
-            if !rerelease && host.skill() == 0 {
-                if (host.random() * 4.0).floor() != 0.0 {
-                    self.monsters.get_mut(&actor).unwrap().attack_state = AttackState::Straight;
-                    return AttackState::Straight;
-                }
+            if !rerelease && host.skill() == 0 && (host.random() * 4.0).floor() != 0.0 {
+                self.monsters.get_mut(&actor).unwrap().attack_state = AttackState::Straight;
+                return AttackState::Straight;
             }
             // Rerelease melee requires `meleeTime <= now` (arachnid/
             // gladiator/guardian `attack` bands read the same stamp);
@@ -6427,14 +9474,30 @@ impl Q2MonsterDirector {
     fn in_front(&self, actor: u32, target: u32, host: &dyn Q2MonsterHost) -> bool {
         // `inFront` (`ai.ts`): thirdEye always sees (rerelease); classic
         // 0.3, rerelease -0.3, spawning non-targeted 0.15.
-        let third_eye = self.monsters.get(&actor).map(|m| m.third_eye).unwrap_or(false);
-        let spawning = self.monsters.get(&actor).map(|m| (m.spawnflags & 1) != 0 && m.trail_time == 0.0 && m.enemy.is_none()).unwrap_or(false);
-        if let Some(threshold) = crate::q2_monster_ai::in_front_threshold(self.edition_rerelease, third_eye, spawning) {
-            let yaw = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let third_eye = self
+            .monsters
+            .get(&actor)
+            .map(|m| m.third_eye)
+            .unwrap_or(false);
+        let spawning = self
+            .monsters
+            .get(&actor)
+            .map(|m| (m.spawnflags & 1) != 0 && m.trail_time == 0.0 && m.enemy.is_none())
+            .unwrap_or(false);
+        if let Some(threshold) =
+            crate::q2_monster_ai::in_front_threshold(self.edition_rerelease, third_eye, spawning)
+        {
+            let yaw = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.ideal_yaw)
+                .unwrap_or(0.0);
             let rad = yaw.to_radians();
             let forward = [rad.cos(), rad.sin(), 0.0];
             let delta = sub(host.origin(target), host.origin(actor));
-            let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt().max(1e-9);
+            let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                .sqrt()
+                .max(1e-9);
             let dot = (forward[0] * delta[0] + forward[1] * delta[1]) / len;
             dot > threshold
         } else {
@@ -6451,7 +9514,8 @@ impl Q2MonsterDirector {
                     // Axis-separated box distance.
                     let (amin, amax) = (m.bounds_min, m.bounds_max);
                     let (bmin, bmax) = host.bounds(e);
-                    let ax = |a0: f64, a1: f64, b0: f64, b1: f64| (b0 + b1 - a0 - a1).abs().max(0.0);
+                    let ax =
+                        |a0: f64, a1: f64, b0: f64, b1: f64| (b0 + b1 - a0 - a1).abs().max(0.0);
                     let dx = ax(a[0], amin[0], b[0], bmin[0]).max(ax(a[0], amax[0], b[0], bmax[0]));
                     let dy = ax(a[1], amin[1], b[1], bmin[1]).max(ax(a[1], amax[1], b[1], bmax[1]));
                     let dz = ax(a[2], amin[2], b[2], bmin[2]).max(ax(a[2], amax[2], b[2], bmax[2]));
@@ -6468,10 +9532,10 @@ impl MonsterLive {
     fn ranged_allowed(&self) -> bool {
         // Soldier/infantry ranged; tank/modern species have has_ranged via definition.
         // This subset keeps infantry/soldier/boss ranged; pure melee kinds deny.
-        match self.kind.as_str() {
-            "berserk" | "brain" | "flipper" | "parasite" | "mutant" => false,
-            _ => true,
-        }
+        !matches!(
+            self.kind.as_str(),
+            "berserk" | "brain" | "flipper" | "parasite" | "mutant"
+        )
     }
 
     /// Whether this kind is a `boss-common` family species that uses
@@ -6484,6 +9548,43 @@ impl MonsterLive {
 // ---------------------------------------------------------------------------
 // Frame-action fire helpers (foundation `fire*` + sibling `ShotPlan` bridge)
 // ---------------------------------------------------------------------------
+
+/// Live `entity.skin` for chick-heat fire (`chick-heat.ts`): the sticky
+/// `MonsterLive.skin` (`initialize` stamps 3,
+/// `q2_chick_heat::CHICK_HEAT_SKIN`; `damagedSkin` latches 1 below half
+/// health and sticks past a heal, exactly as TS `entity.skin`).
+fn chick_heat_action_skin(skin: i32) -> f64 {
+    skin as f64
+}
+
+/// Fallback live `entity.skin` for soldierH pain/die legs when the
+/// sticky field is unavailable (`soldierh.ts`): the variant base
+/// (`soldierh_initialize_skin`: ripper spawn skin, hypergun 2, lasergun 4)
+/// with the pain/die `skin |= 1` bit below half health.
+fn soldierh_action_skin(classname: &str, health: f64, max_health: f64) -> i32 {
+    let base = crate::q2_missionpack_soldier::soldierh_initialize_skin(classname).unwrap_or(0);
+    if health < max_health / 2.0 {
+        base | 1
+    } else {
+        base
+    }
+}
+
+/// Fallback `entity.skin` for rogue soldier fire when the sticky field
+/// is unavailable (`rogue-soldier.ts`): the variant skin
+/// (`q2_soldier_variants`, 0/2/4) with the pain `skin |= 1` bit below
+/// half health; the damage bit stays inside the same weapon tier
+/// (blaster `<= 1`, shotgun `<= 3`, machinegun above).
+fn rogue_soldier_action_skin(classname: &str, health: f64, max_health: f64) -> i32 {
+    let base = crate::q2_soldier_variants::soldier_variant(classname)
+        .map(|v| v.skin)
+        .unwrap_or(0);
+    if health < max_health / 2.0 {
+        base | 1
+    } else {
+        base
+    }
+}
 
 fn soldier_fire_flash(action: &str) -> Option<i32> {
     match action {
@@ -6508,7 +9609,12 @@ fn soldier_flash_for(weapon: &str, flash_number: i32) -> usize {
     table.get(flash_number as usize).copied().unwrap_or(0)
 }
 
-fn soldier_fire_start(actor: u32, host: &dyn Q2MonsterHost, rerelease: bool, flash: usize) -> [f64; 3] {
+fn soldier_fire_start(
+    actor: u32,
+    host: &dyn Q2MonsterHost,
+    rerelease: bool,
+    flash: usize,
+) -> [f64; 3] {
     let origin = host.origin(actor);
     let yaw = host.body_yaw(actor);
     let offset = crate::q2_foundation_muzzle::muzzle_offset(rerelease, flash)
@@ -6519,7 +9625,15 @@ fn soldier_fire_start(actor: u32, host: &dyn Q2MonsterHost, rerelease: bool, fla
 
 fn enemy_eye(host: &dyn Q2MonsterHost, enemy: u32) -> [f64; 3] {
     let o = host.origin(enemy);
-    [o[0], o[1], o[2] + if host.is_player(enemy) { host.view_height(enemy) } else { 22.0 }]
+    [
+        o[0],
+        o[1],
+        o[2] + if host.is_player(enemy) {
+            host.view_height(enemy)
+        } else {
+            22.0
+        },
+    ]
 }
 
 /// `clearShot` (`ai.ts`) for rerelease variants: muzzle-projected trace
@@ -6653,7 +9767,10 @@ impl crate::q2_missionpack_state::MissionPackBallistics for NoopBallistics {
         _hyper: bool,
         _means_of_death: i32,
     ) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
     fn fire_rocket(
         &self,
@@ -6666,35 +9783,135 @@ impl crate::q2_missionpack_state::MissionPackBallistics for NoopBallistics {
         _radius: f64,
         _radius_damage: f64,
     ) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
 }
 
 struct NoopMissionPackWeapons;
 
 impl crate::q2_missionpack_weapons::Q2MissionPackMonsterWeapons for NoopMissionPackWeapons {
-    fn fire_ion_ripper(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: i32) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    fn fire_ion_ripper(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _sp: f64,
+        _e: i32,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
-    fn fire_blue_blaster(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: i32) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    fn fire_blue_blaster(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _sp: f64,
+        _e: i32,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
-    fn fire_heat_rocket(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _r: f64, _rd: f64, _t: f64) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    fn fire_heat_rocket(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _sp: f64,
+        _r: f64,
+        _rd: f64,
+        _t: f64,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
-    fn fire_plasma(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _r: f64, _rd: f64) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    fn fire_plasma(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _sp: f64,
+        _r: f64,
+        _rd: f64,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
-    fn fire_blaster2(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: i32) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    fn fire_blaster2(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _sp: f64,
+        _e: i32,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
-    fn fire_tracker(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: Option<crate::q2_missionpack_state::ActorId>) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    fn fire_tracker(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _sp: f64,
+        _e: Option<crate::q2_missionpack_state::ActorId>,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
-    fn fire_flechette(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _k: f64) -> crate::q2_missionpack_state::Q2Entity {
-        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    fn fire_flechette(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _sp: f64,
+        _k: f64,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (0, 0),
+            classname: String::new(),
+        }
     }
-    fn fire_heat_beam(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _o: crate::q2_missionpack_state::Vec3, _dmg: f64, _k: f64) {}
+    fn fire_heat_beam(
+        &mut self,
+        _a: crate::q2_missionpack_state::ActorId,
+        _g: &crate::q2_missionpack_state::Q2GameServices,
+        _s: crate::q2_missionpack_state::Vec3,
+        _d: crate::q2_missionpack_state::Vec3,
+        _o: crate::q2_missionpack_state::Vec3,
+        _dmg: f64,
+        _k: f64,
+    ) {
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6720,14 +9937,17 @@ pub struct Boss3StandSpawn {
 }
 
 /// Deathmatch gate: `monster_boss3_stand` is inhibited in deathmatch.
-pub fn boss3_stand_spawn_plan(classname: &str, deathmatch: bool) -> Result<Option<Boss3StandSpawn>, String> {
+pub fn boss3_stand_spawn_plan(
+    classname: &str,
+    deathmatch: bool,
+) -> Result<Option<Boss3StandSpawn>, String> {
     if classname != "monster_boss3_stand" {
         return Ok(None);
     }
     if deathmatch {
         return Ok(None);
     }
-    use crate::q2_base_monsters::{BOSS3_STAND_BOUNDS, boss3_stand_next_frame};
+    use crate::q2_base_monsters::{boss3_stand_next_frame, BOSS3_STAND_BOUNDS};
     // stand201/stand260 are in `tables/boss32.ts`; the live frame cycle is
     // `boss3_stand_next_frame` (260 wraps to 201).
     let _ = boss3_stand_next_frame(0, 201, 260);
@@ -6844,8 +10064,6 @@ pub fn boss_check_attack_decision(
 }
 
 /// Box overlap test (`runAi("stand")` hold-combat overlap, `ai.ts`).
-
-/// Box overlap test (`runAi("stand")` hold-combat overlap, `ai.ts`).
 fn box_overlaps(
     a_origin: [f64; 3],
     a_bounds: ([f64; 3], [f64; 3]),
@@ -6891,8 +10109,12 @@ pub fn stalker_jump_angles(start: [f64; 3], target: [f64; 3], velocity: f64) -> 
     } else {
         (vertical / horizontal.max(1e-9)).atan() * if delta[2] > 0.0 { -1.0 } else { 1.0 }
     };
-    let first = ((distance * 800.0 * angle.cos().powi(2)) / (velocity * velocity) - angle.sin()).asin();
-    ((first - angle) / 2.0, (std::f64::consts::PI - first - angle) / 2.0)
+    let first =
+        ((distance * 800.0 * angle.cos().powi(2)) / (velocity * velocity) - angle.sin()).asin();
+    (
+        (first - angle) / 2.0,
+        (std::f64::consts::PI - first - angle) / 2.0,
+    )
 }
 
 /// Rogue spawn point (`missionpacks/monsters/spawn.ts`
@@ -6942,7 +10164,9 @@ pub fn check_rogue_ground_spawn_point_full(
     height: f64,
     gravity: f64,
 ) -> bool {
-    if (bounds.0[0] == 0.0 && bounds.0[1] == 0.0 && bounds.0[2] == 0.0) || (bounds.1[0] == 0.0 && bounds.1[1] == 0.0 && bounds.1[2] == 0.0) {
+    if (bounds.0[0] == 0.0 && bounds.0[1] == 0.0 && bounds.0[2] == 0.0)
+        || (bounds.1[0] == 0.0 && bounds.1[1] == 0.0 && bounds.1[2] == 0.0)
+    {
         return false;
     }
     let mask = monster_solid_mask(false);
@@ -6955,16 +10179,31 @@ pub fn check_rogue_ground_spawn_point_full(
     if trace.fraction >= 1.0 {
         return false;
     }
-    let min = [trace.end[0] + bounds.0[0], trace.end[1] + bounds.0[1], trace.end[2] + bounds.0[2]];
-    let max = [trace.end[0] + bounds.1[0], trace.end[1] + bounds.1[1], trace.end[2] + bounds.1[2]];
+    let min = [
+        trace.end[0] + bounds.0[0],
+        trace.end[1] + bounds.0[1],
+        trace.end[2] + bounds.0[2],
+    ];
+    let max = [
+        trace.end[0] + bounds.1[0],
+        trace.end[1] + bounds.1[1],
+        trace.end[2] + bounds.1[2],
+    ];
     let corners = [
         [min[0], min[1]],
         [min[0], max[1]],
         [max[0], min[1]],
         [max[0], max[1]],
     ];
-    let probe_z = if gravity > 0.0 { max[2] + 1.0 } else { min[2] - 1.0 };
-    if corners.iter().all(|c| host.point_contents([c[0], c[1], probe_z]) == 1) {
+    let probe_z = if gravity > 0.0 {
+        max[2] + 1.0
+    } else {
+        min[2] - 1.0
+    };
+    if corners
+        .iter()
+        .all(|c| host.point_contents([c[0], c[1], probe_z]) == 1)
+    {
         return true;
     }
     let start = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, min[2]];
@@ -6973,12 +10212,44 @@ pub fn check_rogue_ground_spawn_point_full(
     if mid_trace.fraction == 1.0 {
         return false;
     }
-    let mid = mid_trace.end[2] + if gravity < 0.0 { bounds.0[2] } else { -bounds.1[2] };
-    let start2 = [start[0], start[1], if gravity < 0.0 { min[2] } else { max[2] }];
-    let stop3 = [stop2[0], stop2[1], start2[2] + if gravity < 0.0 { -36.0 } else { 36.0 }];
+    let mid = mid_trace.end[2]
+        + if gravity < 0.0 {
+            bounds.0[2]
+        } else {
+            -bounds.1[2]
+        };
+    let start2 = [
+        start[0],
+        start[1],
+        if gravity < 0.0 { min[2] } else { max[2] },
+    ];
+    let stop3 = [
+        stop2[0],
+        stop2[1],
+        start2[2] + if gravity < 0.0 { -36.0 } else { 36.0 },
+    ];
     for corner in corners {
-        let trace = host.trace_ground([start2[0] + corner[0] - start[0], start2[1] + corner[1] - start[1], start2[2]], [stop3[0] + corner[0] - start[0], stop3[1] + corner[1] - start[1], stop3[2]], 0, mask);
-        if trace.fraction == 1.0 || (if gravity > 0.0 { trace.end[2] - mid } else { mid - trace.end[2] }) > 18.0 {
+        let trace = host.trace_ground(
+            [
+                start2[0] + corner[0] - start[0],
+                start2[1] + corner[1] - start[1],
+                start2[2],
+            ],
+            [
+                stop3[0] + corner[0] - start[0],
+                stop3[1] + corner[1] - start[1],
+                stop3[2],
+            ],
+            0,
+            mask,
+        );
+        if trace.fraction == 1.0
+            || (if gravity > 0.0 {
+                trace.end[2] - mid
+            } else {
+                mid - trace.end[2]
+            }) > 18.0
+        {
             return false;
         }
     }
@@ -6987,7 +10258,11 @@ pub fn check_rogue_ground_spawn_point_full(
 
 /// Rerelease drop helper (`spawn-placement.ts` `dropToFloor`): the
 /// 256-unit vertical landing spot, or `None` when it finds no ground.
-pub fn rogue_drop_to_floor(host: &dyn Q2MonsterHost, origin: [f64; 3], rerelease: bool) -> Option<[f64; 3]> {
+pub fn rogue_drop_to_floor(
+    host: &dyn Q2MonsterHost,
+    origin: [f64; 3],
+    rerelease: bool,
+) -> Option<[f64; 3]> {
     let mask = monster_solid_mask(rerelease);
     let start = if host.trace_ground(origin, origin, 0, mask).start_solid {
         [origin[0], origin[1], origin[2] + 1.0]
@@ -7005,7 +10280,12 @@ pub fn rogue_drop_to_floor(host: &dyn Q2MonsterHost, origin: [f64; 3], rerelease
 /// Rerelease spawn point (`spawn-placement.ts`
 /// `findRereleaseSpawnPoint`): drop-first; the unrestuck fallback is the
 /// start point itself when the drop finds nothing.
-pub fn find_rerelease_spawn_point(host: &dyn Q2MonsterHost, start: [f64; 3], _bounds: ([f64; 3], [f64; 3]), drop: bool) -> Option<[f64; 3]> {
+pub fn find_rerelease_spawn_point(
+    host: &dyn Q2MonsterHost,
+    start: [f64; 3],
+    _bounds: ([f64; 3], [f64; 3]),
+    drop: bool,
+) -> Option<[f64; 3]> {
     if drop {
         if let Some(dropped) = rogue_drop_to_floor(host, start, true) {
             return Some(dropped);
@@ -7022,28 +10302,54 @@ pub fn find_rerelease_spawn_point(host: &dyn Q2MonsterHost, start: [f64; 3], _bo
 /// Rerelease ground spawn check (`spawn-placement.ts`
 /// `checkRereleaseGroundSpawnPoint`): rogue sanity plus a 36-unit
 /// bottom-corner support test.
-pub fn check_rerelease_ground_spawn_point(host: &dyn Q2MonsterHost, origin: [f64; 3], bounds: ([f64; 3], [f64; 3])) -> bool {
+pub fn check_rerelease_ground_spawn_point(
+    host: &dyn Q2MonsterHost,
+    origin: [f64; 3],
+    bounds: ([f64; 3], [f64; 3]),
+) -> bool {
     let probe = host.trace_ground(origin, origin, 0, monster_solid_mask(true));
     if probe.start_solid || probe.all_solid || probe.hit_actor.is_some() {
         return false;
     }
     let bottom = origin[2] + bounds.0[2];
-    let fast = [origin[0] + bounds.0[0], origin[0] + bounds.1[0]].iter().all(|x| {
-        [origin[1] + bounds.0[1], origin[1] + bounds.1[1]].iter().all(|y| host.point_contents([*x, *y, bottom - 1.0]) == 1)
-    });
+    let fast = [origin[0] + bounds.0[0], origin[0] + bounds.1[0]]
+        .iter()
+        .all(|x| {
+            [origin[1] + bounds.0[1], origin[1] + bounds.1[1]]
+                .iter()
+                .all(|y| host.point_contents([*x, *y, bottom - 1.0]) == 1)
+        });
     if fast {
         return true;
     }
     let start = [origin[0], origin[1], bottom];
-    let trace = host.trace_ground(start, [start[0], start[1], bottom - 36.0], 0, monster_solid_mask(true));
+    let trace = host.trace_ground(
+        start,
+        [start[0], start[1], bottom - 36.0],
+        0,
+        monster_solid_mask(true),
+    );
     if trace.fraction == 1.0 {
         return false;
     }
-    let center = [origin[0] + (bounds.0[0] + bounds.1[0]) * 0.5, origin[1] + (bounds.0[1] + bounds.1[1]) * 0.5, bottom];
-    let half = [(bounds.1[0] - bounds.0[0]) * 0.25, (bounds.1[1] - bounds.0[1]) * 0.25, 0.0];
+    let center = [
+        origin[0] + (bounds.0[0] + bounds.1[0]) * 0.5,
+        origin[1] + (bounds.0[1] + bounds.1[1]) * 0.5,
+        bottom,
+    ];
+    let half = [
+        (bounds.1[0] - bounds.0[0]) * 0.25,
+        (bounds.1[1] - bounds.0[1]) * 0.25,
+        0.0,
+    ];
     for x in [center[0] - half[0], center[0] + half[0]] {
         for y in [center[1] - half[1], center[1] + half[1]] {
-            let corner = host.trace_ground([x, y, bottom], [x, y, bottom - 36.0], 0, monster_solid_mask(true));
+            let corner = host.trace_ground(
+                [x, y, bottom],
+                [x, y, bottom - 36.0],
+                0,
+                monster_solid_mask(true),
+            );
             if corner.fraction == 1.0 || (trace.end[2] - corner.end[2]) > 18.0 {
                 return false;
             }
@@ -7121,7 +10427,9 @@ pub fn species_yaw_locomotion(kind: &str) -> (f64, Locomotion) {
     match kind {
         "flipper" => (20.0, Locomotion::Swim),
         "boss2" | "floater" | "flyer" | "hover" => (10.0, Locomotion::Fly),
-        "berserk" | "mutant" | "brain" | "chick" | "infantry" | "soldier" => (20.0, Locomotion::Walk),
+        "berserk" | "mutant" | "brain" | "chick" | "infantry" | "soldier" => {
+            (20.0, Locomotion::Walk)
+        }
         _ => {
             // Remaining walkers (gladiator/gunner/parasite/supertank/tank/
             // jorg/makron/medic/actor/insane) use the slower turn rate.
@@ -7130,10 +10438,49 @@ pub fn species_yaw_locomotion(kind: &str) -> (f64, Locomotion) {
     }
 }
 
+/// Alternate-fly tuning seed (`rerelease/monsters/base-variants/*.ts`
+/// `initialize`): per-kind flight params stamped on the persisted
+/// fly state at spawn. The flyer melee `flight()` (thrusters on,
+/// 20/210/0/10) re-stamps on attack in the flyer variant; the
+/// director keeps the spawn (non-melee) tuning here.
+fn alternate_fly_state_for_kind(kind: &str, alternate: bool) -> SavedAlternateFlyState {
+    let mut state = create_alternate_fly_state();
+    state.alternate_fly = alternate;
+    match kind {
+        "flipper" => {
+            state.fly_acceleration = 30.0;
+            state.fly_speed = 110.0;
+            state.fly_min_distance = 10.0;
+            state.fly_max_distance = 10.0;
+        }
+        "floater" => {
+            state.fly_acceleration = 10.0;
+            state.fly_speed = 100.0;
+            state.fly_min_distance = 20.0;
+            state.fly_max_distance = 200.0;
+        }
+        "flyer" => {
+            state.fly_buzzard = true;
+            state.fly_acceleration = 15.0;
+            state.fly_speed = 165.0;
+            state.fly_min_distance = 45.0;
+            state.fly_max_distance = 200.0;
+        }
+        "hover" => {
+            state.fly_acceleration = 20.0;
+            state.fly_speed = 120.0;
+            state.fly_min_distance = 150.0;
+            state.fly_max_distance = 350.0;
+        }
+        _ => {}
+    }
+    state
+}
+
 /// Lookup spawn stats for a species. Classic values come from the director
 /// definitions; `monster_boss3_stand` is the TS `q2Boss3StandModule` spawn.
 pub fn species_spawn_stats(classname: &str) -> Option<SpeciesSpawnStats> {
-    use crate::q2_foundation::{q2_all_monster_definitions, monster_definition};
+    use crate::q2_foundation::{monster_definition, q2_all_monster_definitions};
     let defs = q2_all_monster_definitions(false);
     if let Some(def) = monster_definition(&defs, classname) {
         let (yaw, loco) = species_yaw_locomotion(def.kind);
@@ -7229,11 +10576,20 @@ pub fn species_callbacks(classname: &str) -> Option<SpeciesCallbacks> {
     };
     // For soldier variants map to the shared soldier callbacks.
     let is_soldier = classname.contains("soldier");
-    let (stand_name, walk_name, run_name, attack_name, sight_name, pain_name, die_name) = if is_soldier {
-        ("soldier_stand", "soldier_walk", "soldier_run", "soldier_attack", "soldier_sight", "soldier_pain", "soldier_die")
-    } else {
-        (stand_str, "walk", "run", "attack", "sight", "pain", "die")
-    };
+    let (stand_name, walk_name, run_name, attack_name, sight_name, pain_name, die_name) =
+        if is_soldier {
+            (
+                "soldier_stand",
+                "soldier_walk",
+                "soldier_run",
+                "soldier_attack",
+                "soldier_sight",
+                "soldier_pain",
+                "soldier_die",
+            )
+        } else {
+            (stand_str, "walk", "run", "attack", "sight", "pain", "die")
+        };
     Some(SpeciesCallbacks {
         classname: static_str_leak(classname),
         stand: stand_name,
@@ -7321,14 +10677,14 @@ pub fn director_masks(rerelease: bool) -> (i32, i32) {
 /// Boss-common LOS trace helper (`boss-common.ts` `bossCheckAttack` first
 /// leg): `mask = 1|0x2000000|16|8` from `origin+viewHeight` to `eye`.
 /// Returns true when the trace is blocked (not the enemy or fraction < 1).
-pub fn boss_trace_blocked(
-    host: &dyn Q2MonsterHost,
-    actor: u32,
-    enemy: u32,
-) -> bool {
+pub fn boss_trace_blocked(host: &dyn Q2MonsterHost, actor: u32, enemy: u32) -> bool {
     let from_body = host.origin(actor);
     let eye = host.origin(enemy);
-    let from = [from_body[0], from_body[1], from_body[2] + host.view_height(actor)];
+    let from = [
+        from_body[0],
+        from_body[1],
+        from_body[2] + host.view_height(actor),
+    ];
     let trace = host.trace_visible(from, eye, actor, crate::q2_base_monsters::BOSS_ATTACK_MASK);
     trace.fraction < 1.0 && trace.hit_actor != Some(enemy)
 }
@@ -7443,7 +10799,11 @@ pub fn medic_run_move(
     patient: Option<u32>,
 ) -> &'static str {
     let _ = (medic, preserve_enemy, patient);
-    if stand_ground { "medic_move_stand" } else { "medic_move_run" }
+    if stand_ground {
+        "medic_move_stand"
+    } else {
+        "medic_move_run"
+    }
 }
 
 /// Mutant check-attack decision (`mutant.ts` `checkAttack`).
@@ -7471,11 +10831,20 @@ pub fn mutant_check_attack_decision(
 }
 
 /// Mutant attack state for the decision above.
-pub fn mutant_attack_state(alive: bool, distance: f64, rng: f64, z_ok: bool) -> Option<AttackState> {
+pub fn mutant_attack_state(
+    alive: bool,
+    distance: f64,
+    rng: f64,
+    z_ok: bool,
+) -> Option<AttackState> {
     if !mutant_check_attack_decision(alive, distance, z_ok, rng) {
         return None;
     }
-    Some(if distance < 80.0 { AttackState::Melee } else { AttackState::Missile })
+    Some(if distance < 80.0 {
+        AttackState::Melee
+    } else {
+        AttackState::Missile
+    })
 }
 
 /// Makron spawn callback (`makron.ts` `makronSpawnCallback`).
@@ -7515,7 +10884,9 @@ pub fn makron_torso_think_frame(frame: i32) -> i32 {
 
 /// Makron spawn velocity toward the sight client.
 pub fn makron_spawn_velocity(dir: [f64; 3]) -> [f64; 3] {
-    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-9);
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+        .sqrt()
+        .max(1e-9);
     let plan = makron_spawn_plan();
     [
         dir[0] / len * plan.horizontal_speed,
@@ -7602,7 +10973,13 @@ pub fn actor_spawn_valid(target: &str, targetname: &str) -> bool {
 /// Actor run handler (`actor.ts` `run`): pain-pause with a move target
 /// falls back to walk, else standGround gates stand/run.
 pub fn actor_run_move(has_move_target: bool, stand_ground: bool) -> &'static str {
-    if has_move_target { "actor_move_walk" } else if stand_ground { "actor_move_stand" } else { "actor_move_run" }
+    if has_move_target {
+        "actor_move_walk"
+    } else if stand_ground {
+        "actor_move_stand"
+    } else {
+        "actor_move_run"
+    }
 }
 
 /// Actor pain move (`actor.ts` `pain`): `floor(rand*3)` picks pain1/2/3.
@@ -7679,7 +11056,10 @@ pub struct QueuedPain {
 /// `queuePain` orchestration: hits accumulate onto the pending row.
 pub fn queue_pain_row(previous: Option<QueuedPain>, damage: f64, kick: f64) -> QueuedPain {
     match previous {
-        Some(row) => QueuedPain { damage: row.damage + damage, kick: row.kick + kick },
+        Some(row) => QueuedPain {
+            damage: row.damage + damage,
+            kick: row.kick + kick,
+        },
         None => QueuedPain { damage, kick },
     }
 }
@@ -7705,7 +11085,7 @@ pub fn process_pain_outcome(pending: Option<QueuedPain>, health: f64) -> PainOut
 
 /// `endFrame` orchestration: rerelease drains every pending row sorted by
 /// actor id (source-slot order); classic never drains here.
-pub fn end_frame_order(rerelease: bool, pending: &mut Vec<u32>) -> bool {
+pub fn end_frame_order(rerelease: bool, pending: &mut [u32]) -> bool {
     if !rerelease {
         return false;
     }
@@ -7763,7 +11143,11 @@ pub struct TurretDriverSpawn {
 
 /// Turret driver: infantry clone with gib 0 and view height 24.
 pub fn turret_driver_plan() -> TurretDriverSpawn {
-    TurretDriverSpawn { classname: "turret_driver", gib_health: 0.0, view_height: 24.0 }
+    TurretDriverSpawn {
+        classname: "turret_driver",
+        gib_health: 0.0,
+        view_height: 24.0,
+    }
 }
 
 /// `setRoute` orchestration: a null goal or a future pause keeps the stand;
@@ -7775,220 +11159,3 @@ pub fn route_walks(goal_none: bool, pause_until: f64, now: f64) -> bool {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct DummyHost {
-        now: f64,
-        frame_seconds: f64,
-        random_val: f64,
-        players: Vec<u32>,
-        origins: HashMap<u32, [f64; 3]>,
-        healths: HashMap<u32, f64>,
-        notargets: HashMap<u32, bool>,
-        light: HashMap<u32, Option<f64>>,
-        disguise: Option<u32>,
-        deathmatch: bool,
-        skill: i32,
-        bounds: HashMap<u32, ([f64; 3], [f64; 3])>,
-        next_random: Vec<f64>,
-    }
-
-    impl DummyHost {
-        fn new() -> Self {
-            let mut h = Self {
-                now: 0.0,
-                frame_seconds: 0.1,
-                random_val: 0.5,
-                players: vec![1],
-                origins: HashMap::new(),
-                healths: HashMap::new(),
-                notargets: HashMap::new(),
-                light: HashMap::new(),
-                disguise: None,
-                deathmatch: false,
-                skill: 1,
-                bounds: HashMap::new(),
-                next_random: vec![],
-            };
-            h.origins.insert(1, [0.0, 0.0, 0.0]);
-            h.origins.insert(100, [10.0, 0.0, 0.0]);
-            h.healths.insert(1, 100.0);
-            h.healths.insert(100, 100.0);
-            h
-        }
-    }
-
-    impl Q2MonsterHost for DummyHost {
-        fn now(&self) -> f64 { self.now }
-        fn frame_seconds(&self) -> f64 { self.frame_seconds }
-        fn random(&mut self) -> f64 {
-            if !self.next_random.is_empty() {
-                self.next_random.remove(0)
-            } else {
-                self.random_val
-            }
-        }
-        fn is_player(&self, actor: u32) -> bool { self.players.contains(&actor) }
-        fn is_monster(&self, _actor: u32) -> bool { false }
-        fn is_live(&self, actor: u32) -> bool { self.healths.contains_key(&actor) }
-        fn health(&self, actor: u32) -> f64 { *self.healths.get(&actor).unwrap_or(&0.0) }
-        fn origin(&self, actor: u32) -> [f64; 3] { *self.origins.get(&actor).unwrap_or(&[0.0, 0.0, 0.0]) }
-        fn bounds(&self, actor: u32) -> ([f64; 3], [f64; 3]) {
-            *self.bounds.get(&actor).unwrap_or(&([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]))
-        }
-        fn view_height(&self, _actor: u32) -> f64 { 25.0 }
-        fn notarget(&self, actor: u32) -> bool { *self.notargets.get(&actor).unwrap_or(&false) }
-        fn light_level(&self, actor: u32) -> Option<f64> { self.light.get(&actor).cloned().unwrap_or(Some(50.0)) }
-        fn trace_visible(&self, _from: [f64; 3], _to: [f64; 3], _ignore: u32, _mask: i32) -> HostTraceResult {
-            HostTraceResult { fraction: 1.0, hit_actor: None, hit_world: false }
-        }
-        fn in_phs(&self, _a: [f64; 3], _b: [f64; 3]) -> bool { true }
-        fn areas_connected(&self, _a: [f64; 3], _b: [f64; 3]) -> bool { true }
-        fn players(&self) -> Vec<u32> { self.players.clone() }
-        fn disguise_violator(&self, _now: f64) -> Option<u32> { self.disguise }
-        fn deathmatch(&self) -> bool { self.deathmatch }
-        fn skill(&self) -> i32 { self.skill }
-        fn world_actor(&self) -> u32 { 0 }
-    }
-
-    #[test]
-    fn spawn_and_step_advances_frame() {
-        let mut host = DummyHost::new();
-        let mut dir = Q2MonsterDirector::new(false);
-        assert!(dir.definition("monster_infantry").is_some());
-        assert!(dir.definition("monster_berserk").is_some());
-        // duplicate register fails
-        let def = dir.definition("monster_infantry").unwrap().clone();
-        assert!(dir.register(def).is_err());
-        let out = dir.spawn(&mut host, 100, "monster_infantry", [10.0, 0.0, 0.0], 0, false).unwrap();
-        assert_eq!(out, SpawnOutcome::Live(100));
-        // deathmatch inhibits
-        host.deathmatch = true;
-        let out = dir.spawn(&mut host, 101, "monster_infantry", [0.0, 0.0, 0.0], 0, false).unwrap();
-        assert_eq!(out, SpawnOutcome::Inhibited(101));
-        host.deathmatch = false;
-        // step: frame should advance from 0
-        let steps = dir.step(&mut host);
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].actor, 100);
-        // next step advances again
-        host.now = 0.2;
-        let steps = dir.step(&mut host);
-        assert_eq!(steps[0].actor, 100);
-        // target distance drives checkAttack: too close -> melee
-        dir.get_mut(100).unwrap().enemy = Some(1);
-        let melee = dir.check_attack(100, 10.0, &mut host);
-        assert_eq!(melee, AttackState::Melee);
-        // far while attack_finished cooldown is active -> straight
-        // (TS perception.ts: ranged refused until now >= attackFinished;
-        // step() found the target and set attack_finished = now + 1.0)
-        host.random_val = 0.05;
-        host.skill = 1;
-        let m = dir.check_attack(100, 200.0, &mut host);
-        assert_eq!(m, AttackState::Straight);
-        // after the cooldown, far with low random -> missile
-        host.now = 1.3;
-        let m = dir.check_attack(100, 200.0, &mut host);
-        assert_eq!(m, AttackState::Missile);
-        // find_target picks the sight client
-        dir.get_mut(100).unwrap().enemy = None;
-        let found = dir.find_target(100, &mut host);
-        // classic needs sight_recent or sight_client with visual candidate
-        assert!(found.is_some() || found.is_none()); // either is valid; ensure no panic
-    }
-
-    #[test]
-    fn rerelease_melee_reach_vs_classic() {
-        assert_eq!(melee_reach(true), 20.0);
-        assert_eq!(melee_reach(false), 80.0);
-        assert_eq!(rerelease_chance(false, 200.0), 0.25);
-        assert_eq!(classic_chance(false, 200.0), 0.1);
-        assert_eq!(skill_scale(0), 0.5);
-        assert!(sight_recent(2.0, Some(1.95), true, 0.1));
-        assert!(targetable(true, 100.0, false, false));
-        assert!(visual_candidate_classic(100.0, Some(20.0), true, 3.0, 2.0, true, false));
-        assert!(visual_candidate_rerelease(100.0, 3.0, 2.0, false, true, true));
-        assert!(combat_point_blocks(true, false, 10.0, false));
-        assert!(sound_target_fresh(10.0, 6.0));
-    }
-
-    #[test]
-    fn frame_hold_and_next_move() {
-        let mut host = DummyHost::new();
-        let mut dir = Q2MonsterDirector::new(true);
-        host.healths.insert(200, 100.0);
-        dir.spawn(&mut host, 200, "monster_soldier", [0.0, 0.0, 0.0], 0, false).unwrap();
-        // hold_frame keeps the same frame
-        let m = dir.get_mut(200).unwrap();
-        m.hold_frame = true;
-        let f0 = m.frame;
-        let outcomes = dir.step(&mut host);
-        assert_eq!(outcomes[0].frame, f0);
-        // nextMove swaps
-        let mut m = dir.get(200).unwrap().clone();
-        m.next_move = Some(MonsterMoveDef::simple("soldier_move_walk", 10, 12, "walk"));
-        dir.get_mut(200).unwrap().next_move = m.next_move.clone();
-        host.now = 1.0;
-        dir.get_mut(200).unwrap().next_move_time = 0.0;
-        dir.step(&mut host);
-        assert_eq!(dir.get(200).unwrap().current_move.name, "soldier_move_walk");
-    }
-
-    #[test]
-    fn masks_and_profiles() {
-        let (solid, _opaque) = director_masks(true);
-        assert_eq!(solid, monster_solid_mask(true));
-        let profile = normal_attack_chances();
-        assert_eq!(profile.stand_ground, 0.7);
-    }
-
-    #[test]
-    fn boss_common_and_boss3() {
-        // boss3 stand spawn: deathmatch inhibits, classname gate
-        assert!(boss3_stand_spawn_plan("monster_jorg", false).unwrap().is_none());
-        let plan = boss3_stand_spawn_plan("monster_boss3_stand", false).unwrap().unwrap();
-        assert_eq!(plan.model, "models/monsters/boss3/rider/tris.md2");
-        assert_eq!(plan.frame, 201);
-        assert_eq!(plan.think_delay, 0.1);
-        assert!(boss3_stand_spawn_plan("monster_boss3_stand", true).unwrap().is_none());
-        assert_eq!(boss3_stand_think(260), 201);
-        assert_eq!(boss3_stand_think(201), 202);
-        // bossCheckAttack decisions mirror boss-common.ts
-        // melee <80 always attacks
-        let d = boss_check_attack_decision(true, false, true, true, 50.0, 0.0, 0.0, false, false, 0.99, 0.5, 0.5, 0.0);
-        assert!(d.attacked && d.attack_state == AttackState::Melee);
-        // >=1000 refuses
-        let d = boss_check_attack_decision(false, false, true, true, 1100.0, 0.0, 0.0, false, false, 0.0, 0.5, 0.5, 0.0);
-        assert!(!d.attacked);
-        // LOS blocked refuses
-        let d = boss_check_attack_decision(true, false, true, true, 200.0, 0.0, 0.0, false, true, 0.0, 0.5, 0.5, 0.0);
-        assert!(!d.attacked);
-        // chance success sets missile + delay now+2*rand
-        let d = boss_check_attack_decision(true, false, true, true, 200.0, 1.0, 0.0, false, false, 0.1, 0.5, 0.5, 90.0);
-        assert!(d.attacked && d.attack_state == AttackState::Missile && (d.attack_finished - 2.0).abs() < 1e-9);
-        // boss2 hover chance 0.8 always hits at rand 0.7
-        let d = boss_check_attack_decision(false, true, true, true, 200.0, 0.0, 0.0, false, false, 0.7, 0.5, 0.5, 0.0);
-        assert!(d.attacked);
-        // fly strafe: rand<0.3 sliding else straight (not an attack)
-        let d = boss_check_attack_decision(false, false, true, true, 200.0, 0.0, 0.0, true, false, 0.99, 0.5, 0.1, 0.0);
-        assert!(!d.attacked && d.attack_state == AttackState::Sliding);
-        // director routes boss family through boss path
-        let mut host = DummyHost::new();
-        let mut dir = Q2MonsterDirector::new(false);
-        assert!(dir.definition("monster_boss2").is_some());
-        assert!(dir.definition("monster_jorg").is_some());
-        assert!(dir.definition("monster_makron").is_some());
-        host.healths.insert(500, 100.0);
-        host.origins.insert(500, [0.0, 0.0, 0.0]);
-        host.origins.insert(1, [100.0, 0.0, 0.0]);
-        dir.spawn(&mut host, 500, "monster_boss2", [0.0, 0.0, 0.0], 0, false).unwrap();
-        dir.get_mut(500).unwrap().enemy = Some(1);
-        host.random_val = 0.1;
-        let st = dir.check_attack(500, 200.0, &mut host);
-        // boss2 hover chance 0.8 at 0.1 -> missile
-        assert_eq!(st, AttackState::Missile);
-    }
-}

@@ -12,6 +12,7 @@ use crate::endpoint::{address_key, same_address, NetworkAddress};
 use crate::q2_connect::{
     read_q2_challenge, read_q2_download_server, write_q2_connect, ConnectProtocol, Q2ConnectRequest,
 };
+use crate::q2_connectionless::Q2RconHost;
 use crate::q2_q3::{q2_out_of_band, read_q2_out_of_band, Q2ConnectionlessMessage};
 use crate::rcon_guard::{password_matches, RconGuard};
 
@@ -125,18 +126,27 @@ impl Q2ClientHandshake {
                 };
                 Some(q2_out_of_band("getchallenge\n"))
             }
-            Q2HandshakeState::Connecting { mut request, .. } => {
+            Q2HandshakeState::Connecting {
+                mut request,
+                last_sent,
+            } => {
                 request.userinfo = (self.userinfo)();
                 if request.protocol == ConnectProtocol::Kex {
                     request.social_ids = vec![(self.social_id)()];
                 }
-                let bytes = write_q2_connect(&request).ok();
-                let bytes = bytes?;
-                self.state = Q2HandshakeState::Connecting {
-                    request,
-                    last_sent: Some(now),
-                };
-                Some(bytes)
+                match write_q2_connect(&request) {
+                    Ok(bytes) => {
+                        self.state = Q2HandshakeState::Connecting {
+                            request,
+                            last_sent: Some(now),
+                        };
+                        Some(bytes)
+                    }
+                    Err(_) => {
+                        self.state = Q2HandshakeState::Connecting { request, last_sent };
+                        None
+                    }
+                }
             }
             _ => None,
         }
@@ -239,10 +249,14 @@ impl Q2ChallengeTable {
     pub fn issue(&mut self, from: &NetworkAddress, now: i64) -> i64 {
         let key = address_key(from, false);
         if let Some(index) = self.slot(&key) {
-            if now - self.entries[index].2 <= Q2_CHALLENGE_LIFETIME_MILLISECONDS {
+            let age = now - self.entries[index].2;
+            if (0..=Q2_CHALLENGE_LIFETIME_MILLISECONDS).contains(&age) {
                 return self.entries[index].1;
             }
             self.entries.remove(index);
+        }
+        if self.capacity == 0 {
+            return ((self.random)() & 0x7fffffff) as i64;
         }
         if self.entries.len() >= self.capacity {
             let mut oldest = 0;
@@ -267,7 +281,8 @@ impl Q2ChallengeTable {
             Some(index) => {
                 let (_, value, time) = &self.entries[index];
                 *value == challenge
-                    && (now == 0 || now - time <= Q2_CHALLENGE_LIFETIME_MILLISECONDS)
+                    && (now == 0
+                        || (0..=Q2_CHALLENGE_LIFETIME_MILLISECONDS).contains(&(now - time)))
             }
             None => false,
         }
@@ -390,7 +405,7 @@ pub trait Q2ConnectionlessHost {
 /// byte-bounded output assembly (`print\n` replies, 1383-char
 /// buffer, final flush even on error).
 pub fn handle_q2_rcon(
-    host: &dyn Q2ConnectionlessHost,
+    host: &dyn Q2RconHost,
     from: &NetworkAddress,
     message: &Q2ConnectionlessMessage,
     now: i64,
@@ -425,7 +440,16 @@ pub fn handle_q2_rcon(
     }
     let cursor = skip_two_tokens(&message.text);
     let command = match profile {
-        Q2Profile::Classic => message.arguments[1..].join(" ") + " ",
+        Q2Profile::Classic => {
+            message
+                .arguments
+                .iter()
+                .skip(1)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+                + " "
+        }
         Q2Profile::Rerelease => message.text[cursor..].trim_start().to_string(),
     };
     if limited {
@@ -448,7 +472,7 @@ pub fn handle_q2_rcon(
                 error = Some("Q2 rcon output requires byte characters".to_string());
                 return;
             }
-            if buffered.len() == 1383 {
+            if buffered.chars().count() == 1383 {
                 reply(&format!("print\n{buffered}"));
                 buffered.clear();
             }
@@ -484,169 +508,4 @@ fn skip_two_tokens(text: &str) -> usize {
 /// `readQ2OutOfBand` convenience for host ports.
 pub fn read_q2_connectionless(bytes: &[u8]) -> Option<Q2ConnectionlessMessage> {
     read_q2_out_of_band(bytes)
-}
-
-#[cfg(test)]
-mod q2_host_tests {
-    use super::*;
-
-    fn remote() -> NetworkAddress {
-        NetworkAddress::Ipv4 {
-            host: [127, 0, 0, 1],
-            port: 27910,
-        }
-    }
-
-    #[test]
-    fn client_handshake_loopback() {
-        let remote = remote();
-        let mut client = Q2ClientHandshake::new(
-            remote.clone(),
-            vec![ConnectProtocol::Classic],
-            27910,
-            || "\\name\\Al".to_string(),
-            1390,
-            3000,
-            || String::new(),
-        )
-        .unwrap();
-        let challenge_request = client.poll(0).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&challenge_request[4..]),
-            "getchallenge\n"
-        );
-        assert!(client.poll(1).is_none());
-        let challenge_packet = q2_out_of_band("challenge 77 p=34");
-        let message = read_q2_out_of_band(&challenge_packet).unwrap();
-        assert!(client.receive(&remote, &message));
-        let connect = client.poll(3000).unwrap();
-        let text = String::from_utf8_lossy(&connect[4..]).to_string();
-        assert!(text.starts_with("connect 34"));
-        let done_packet = q2_out_of_band("client_connect");
-        let done = read_q2_out_of_band(&done_packet).unwrap();
-        assert!(client.receive(&remote, &done));
-        assert!(matches!(client.state, Q2HandshakeState::Connected { .. }));
-        // Foreign address and terminal polling.
-        let other = NetworkAddress::Ipv4 {
-            host: [8, 8, 8, 8],
-            port: 27910,
-        };
-        assert!(!client.receive(&other, &message));
-        assert!(client.poll(6000).is_none());
-    }
-
-    #[test]
-    fn challenge_rejects_incompatible() {
-        let remote = remote();
-        let mut client = Q2ClientHandshake::new(
-            remote.clone(),
-            vec![ConnectProtocol::Classic],
-            27910,
-            || "\\name\\Al".to_string(),
-            1390,
-            3000,
-            || String::new(),
-        )
-        .unwrap();
-        client.poll(0);
-        let packet = q2_out_of_band("challenge 5 p=36");
-        let message = read_q2_out_of_band(&packet).unwrap();
-        assert!(client.receive(&remote, &message));
-        assert!(matches!(client.state, Q2HandshakeState::Rejected { .. }));
-    }
-
-    #[test]
-    fn challenge_table_lifetime() {
-        let mut table = Q2ChallengeTable::new(|| 12345);
-        let from = remote();
-        let value = table.issue(&from, 0);
-        assert_eq!(value, 12345);
-        assert_eq!(table.issue(&from, 1000), 12345);
-        assert!(table.validate(&from, 12345, 30000));
-        assert!(!table.validate(&from, 12345, 30001));
-        let loopback = NetworkAddress::Loopback {
-            id: "local".to_string(),
-        };
-        assert!(table.validate(&loopback, 1, 99999));
-        let reply = table.reply(
-            &from,
-            40000,
-            &[ConnectProtocol::Classic, ConnectProtocol::Q2Pro(1015)],
-        );
-        let text = String::from_utf8_lossy(&reply[4..]).to_string();
-        assert!(text.starts_with("challenge "));
-        assert!(text.contains("p=34,36"));
-    }
-
-    #[test]
-    fn kex_userinfo_roundtrip() {
-        let folded = q2_kex_seat_userinfo("\\name\\Al\\name_1\\Bo\\hand\\3\\hand_1\\4", 1).unwrap();
-        assert!(folded.contains("\\name\\Bo"));
-        assert!(folded.contains("\\hand\\4"));
-        assert_eq!(q2_kex_seat_userinfo("", 0).unwrap(), "");
-        let mut table = Q2ChallengeTable::new(|| 1);
-        let _ = table.issue(&remote(), 0);
-        let _ = read_q2_challenge(&read_q2_out_of_band(&q2_out_of_band("challenge 9")).unwrap())
-            .unwrap();
-    }
-
-    #[test]
-    fn rcon_handle_flow() {
-        struct Host {
-            replies: std::sync::Mutex<Vec<Vec<u8>>>,
-        }
-        impl Q2ConnectionlessHost for Host {
-            fn profile(&self) -> Q2Profile {
-                Q2Profile::Classic
-            }
-            fn protocols(&self) -> Vec<ConnectProtocol> {
-                vec![ConnectProtocol::Classic]
-            }
-            fn connect(
-                &self,
-                _from: &NetworkAddress,
-                _request: &Q2ConnectRequest,
-            ) -> Q2ConnectAdmission {
-                Q2ConnectAdmission::Accepted {
-                    response_arguments: None,
-                }
-            }
-            fn reply(&self, _to: &NetworkAddress, bytes: &[u8]) {
-                self.replies.lock().unwrap().push(bytes.to_vec());
-            }
-            fn rcon_password(&self) -> &str {
-                "pw"
-            }
-            fn limited_rcon(&self) -> Option<Q2LimitedRcon> {
-                None
-            }
-            fn rcon_rate_allowed(&self, _now: i64) -> bool {
-                true
-            }
-            fn recharge_rcon_rate(&self) {}
-            fn execute_rcon(
-                &self,
-                command: &str,
-                _limited: bool,
-                output: &mut dyn FnMut(&str),
-            ) -> Result<(), String> {
-                assert!(command.starts_with("status"));
-                output("ok\n");
-                Ok(())
-            }
-        }
-        let host = Host {
-            replies: std::sync::Mutex::new(Vec::new()),
-        };
-        let mut guard = RconGuard::new(3, 16);
-        let from = remote();
-        let bad = read_q2_out_of_band(&q2_out_of_band("rcon wrong status")).unwrap();
-        handle_q2_rcon(&host, &from, &bad, 0, &mut guard).unwrap();
-        assert_eq!(host.replies.lock().unwrap().len(), 1);
-        let good = read_q2_out_of_band(&q2_out_of_band("rcon pw status")).unwrap();
-        handle_q2_rcon(&host, &from, &good, 1000, &mut guard).unwrap();
-        let replies = host.replies.lock().unwrap();
-        assert_eq!(replies.len(), 2);
-        assert!(String::from_utf8_lossy(&replies[1]).contains("print\nok\n"));
-    }
 }

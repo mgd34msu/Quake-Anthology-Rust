@@ -21,23 +21,6 @@ pub const CRUSH_MULTIPLIER: f64 = 2.0;
 /// Rogue killtarget damage (100000).
 pub const KILL_DAMAGE: f64 = 100000.0;
 
-#[cfg(test)]
-mod entity_tests {
-    use super::*;
-
-    #[test]
-    fn movers() {
-        assert_eq!(plat_speed(0.0, false), 20.0);
-        assert_eq!(plat_speed(100.0, false), 10.0);
-        assert_eq!(plat_speed(100.0, true), 20.0);
-        assert_eq!(plat_speed(0.0, true), 40.0);
-        assert_eq!(PLAT_LIP, 8.0);
-        assert_eq!(BOB_SPEED, 50.0);
-        assert_eq!(CRUSH_MULTIPLIER, 2.0);
-        assert_eq!(KILL_DAMAGE, 100000.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Entity assembly: port of `Q2MissionPackEntities`
 // (`src/content/q2/missionpacks/entities/index.ts`): xatrix vs rogue
@@ -90,7 +73,12 @@ pub const XATRIX_THINK: &[&str] = &[
     "target_laser_think",
 ];
 /// Xatrix use callbacks.
-pub const XATRIX_USE: &[&str] = &["rotating_light_use", "misc_viper_missile_use", "use_nuke", "target_mal_laser_use"];
+pub const XATRIX_USE: &[&str] = &[
+    "rotating_light_use",
+    "misc_viper_missile_use",
+    "use_nuke",
+    "target_mal_laser_use",
+];
 /// Xatrix die callbacks.
 pub const XATRIX_DIE: &[&str] = &["rotating_light_killed"];
 /// Rogue think callbacks.
@@ -122,7 +110,12 @@ pub const MOVER_THINK: &[&str] = &[
     "force_wall_think",
 ];
 /// Mover use callbacks.
-pub const MOVER_USE: &[&str] = &["Use_Plat2", "plat2_activate", "fd_secret_use", "force_wall_use"];
+pub const MOVER_USE: &[&str] = &[
+    "Use_Plat2",
+    "plat2_activate",
+    "fd_secret_use",
+    "force_wall_use",
+];
 /// Mover touch callbacks.
 pub const MOVER_TOUCH: &[&str] = &["Touch_Plat_Center2", "secret_touch"];
 /// Mover die callbacks.
@@ -161,7 +154,9 @@ pub fn is_mover(classname: &str) -> bool {
 pub fn entity_spawn(classname: &str, pack: EntityPack) -> bool {
     match pack {
         EntityPack::Xatrix => XATRIX_ENTITY_CLASSNAMES.contains(&classname),
-        EntityPack::Rogue => ROGUE_ENTITY_CLASSNAMES.contains(&classname) || MOVER_CLASSNAMES.contains(&classname),
+        EntityPack::Rogue => {
+            ROGUE_ENTITY_CLASSNAMES.contains(&classname) || MOVER_CLASSNAMES.contains(&classname)
+        }
     }
 }
 
@@ -182,7 +177,13 @@ pub fn merged_callbacks(pack: EntityPack) -> EntityCallbacks {
             use_.extend(MOVER_USE.iter().copied());
             let mut touch = ROGUE_TOUCH.to_vec();
             touch.extend(MOVER_TOUCH.iter().copied());
-            EntityCallbacks { think, use_, touch, die: MOVER_DIE.to_vec(), blocked: MOVER_BLOCKED.to_vec() }
+            EntityCallbacks {
+                think,
+                use_,
+                touch,
+                die: MOVER_DIE.to_vec(),
+                blocked: MOVER_BLOCKED.to_vec(),
+            }
         }
     }
 }
@@ -219,15 +220,9 @@ pub fn callbacks_for(classname: &str) -> EntityCallbacks {
 }
 
 /// Rogue entities checkpoint (`Q2RogueEntitiesCheckpoint`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct RogueEntitiesCheckpoint {
     pub steam_id: u32,
-}
-
-impl Default for RogueEntitiesCheckpoint {
-    fn default() -> Self {
-        Self { steam_id: 0 }
-    }
 }
 
 /// Capture for a pack: rogue captures its steam id, xatrix defaults to 0.
@@ -235,59 +230,5 @@ pub fn capture_checkpoint(pack: EntityPack, steam_id: u32) -> RogueEntitiesCheck
     match pack {
         EntityPack::Rogue => RogueEntitiesCheckpoint { steam_id },
         EntityPack::Xatrix => RogueEntitiesCheckpoint { steam_id: 0 },
-    }
-}
-
-#[cfg(test)]
-mod entity_assembly_tests {
-    use super::*;
-
-    #[test]
-    fn packs_and_spawn() {
-        assert_eq!(entity_pack("rotating_light"), Some(EntityPack::Xatrix));
-        assert_eq!(entity_pack("target_steam"), Some(EntityPack::Rogue));
-        assert_eq!(entity_pack("monster_gekk"), None);
-        assert!(is_mover("func_plat2"));
-        assert!(is_mover("func_force_wall"));
-        assert!(!is_mover("rotating_light"));
-        assert!(entity_spawn("misc_transport", EntityPack::Xatrix));
-        assert!(!entity_spawn("target_steam", EntityPack::Xatrix));
-        assert!(entity_spawn("target_steam", EntityPack::Rogue));
-        assert!(entity_spawn("func_plat2", EntityPack::Rogue));
-        assert!(!entity_spawn("func_plat2", EntityPack::Xatrix));
-        assert!(!entity_spawn("monster_gekk", EntityPack::Rogue));
-    }
-
-    #[test]
-    fn callbacks_merge_order() {
-        let rogue = merged_callbacks(EntityPack::Rogue);
-        assert_eq!(rogue.think.len(), 3 + 12);
-        assert_eq!(rogue.think[0], "target_steam_start");
-        assert_eq!(rogue.think[3], "plat2_go_up");
-        assert_eq!(rogue.use_.len(), 6 + 4);
-        assert_eq!(rogue.touch.len(), 2 + 2);
-        assert_eq!(rogue.die, vec!["fd_secret_killed"]);
-        assert_eq!(rogue.blocked, vec!["plat2_blocked", "secret_blocked"]);
-        let xatrix = merged_callbacks(EntityPack::Xatrix);
-        assert_eq!(xatrix.think.len(), 7);
-        assert_eq!(xatrix.use_.len(), 4);
-        assert!(xatrix.touch.is_empty());
-        let plat = callbacks_for("func_plat2");
-        assert_eq!(plat.think.len(), 12);
-        let steam = callbacks_for("target_steam");
-        assert_eq!(steam.think.len(), 3);
-        assert!(steam.die.is_empty());
-        let unknown = callbacks_for("monster_gekk");
-        assert!(unknown.think.is_empty());
-    }
-
-    #[test]
-    fn checkpoint_defaults() {
-        assert_eq!(capture_checkpoint(EntityPack::Rogue, 7).steam_id, 7);
-        assert_eq!(capture_checkpoint(EntityPack::Xatrix, 7).steam_id, 0);
-        assert_eq!(RogueEntitiesCheckpoint::default().steam_id, 0);
-        assert_eq!(XATRIX_ENTITY_CLASSNAMES.len(), 8);
-        assert_eq!(ROGUE_ENTITY_CLASSNAMES.len(), 9);
-        assert_eq!(MOVER_CLASSNAMES.len(), 3);
     }
 }

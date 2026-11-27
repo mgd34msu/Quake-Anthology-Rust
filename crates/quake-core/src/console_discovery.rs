@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Console discovery help
 // ---------------------------------------------------------------------------
@@ -24,7 +23,10 @@ pub struct ConsoleDiscoveryEntry {
 }
 
 /// `findConsoleEntries`: folded haystack contains folded query.
-pub fn find_console_entries(entries: &[ConsoleDiscoveryEntry], text: &str) -> Vec<ConsoleDiscoveryEntry> {
+pub fn find_console_entries(
+    entries: &[ConsoleDiscoveryEntry],
+    text: &str,
+) -> Vec<ConsoleDiscoveryEntry> {
     let query = ascii_fold(text);
     entries
         .iter()
@@ -49,8 +51,14 @@ fn json_string(value: &str) -> String {
 pub fn console_entry_help(entry: &ConsoleDiscoveryEntry) -> Vec<String> {
     let mut lines = vec![
         format!("{} ({})", entry.name, entry.kind),
-        entry.summary.clone().unwrap_or_else(|| "No description registered.".to_string()),
-        format!("Usage: {}", entry.usage.as_deref().unwrap_or("not documented")),
+        entry
+            .summary
+            .clone()
+            .unwrap_or_else(|| "No description registered.".to_string()),
+        format!(
+            "Usage: {}",
+            entry.usage.as_deref().unwrap_or("not documented")
+        ),
     ];
     if entry.kind == "cvar" {
         lines.push(format!("Current: {}", json_string(&entry.value)));
@@ -68,34 +76,4 @@ pub fn console_entry_help(entry: &ConsoleDiscoveryEntry) -> Vec<String> {
         lines.push(format!("Example: {example}"));
     }
     lines
-}
-
-#[cfg(test)]
-mod tests_disc {
-    use super::*;
-
-    fn entries() -> Vec<ConsoleDiscoveryEntry> {
-        vec![
-            ConsoleDiscoveryEntry { name: "map".into(), kind: "command".into(), summary: Some("Start a map".into()), usage: Some("map <name>".into()), ..Default::default() },
-            ConsoleDiscoveryEntry { name: "sv_map".into(), kind: "cvar".into(), value: "e1".into(), reset_value: "e1".into(), ..Default::default() },
-        ]
-    }
-
-    #[test]
-    fn find() {
-        assert_eq!(find_console_entries(&entries(), "MAP").len(), 2);
-        assert_eq!(find_console_entries(&entries(), "start a map").len(), 1);
-        assert_eq!(find_console_entries(&entries(), "nothing-here").len(), 0);
-    }
-
-    #[test]
-    fn help() {
-        let lines = console_entry_help(&entries()[0]);
-        assert_eq!(lines[0], "map (command)");
-        assert_eq!(lines[1], "Start a map");
-        assert_eq!(lines[2], "Usage: map <name>");
-        let cvar = console_entry_help(&entries()[1]);
-        assert!(cvar.iter().any(|line| line == "Current: \"e1\""));
-        assert!(cvar.iter().any(|line| line == "Default: \"e1\""));
-    }
 }

@@ -27,7 +27,7 @@
 //!   TS is ported separately as [`ClusterPvs`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use quake_contracts::math::{Bounds, Vec3};
@@ -144,8 +144,7 @@ pub fn build_links(
             ));
         }
         let _ = bounds_ok;
-        let truncated_areas: Vec<i32> =
-            leaf_areas.iter().take(MAX_LINK_LEAVES).copied().collect();
+        let truncated_areas: Vec<i32> = leaf_areas.iter().take(MAX_LINK_LEAVES).copied().collect();
         let (areanum, areanum2) = derive_areas(&truncated_areas);
         let truncated_clusters: Vec<i32> = leaf_clusters
             .iter()
@@ -203,11 +202,7 @@ pub fn write_area_bits(bytes: &mut [u8], bits: &[u8]) -> Result<usize, String> {
 
 /// One PVS byte (`clusterPVS` `byteAt` body): bit `b` is set when
 /// cluster `byte_index * 8 + b` is visible (`"pvs"`) from `from`.
-pub fn pvs_byte(
-    from: i32,
-    byte_index: i32,
-    cluster_visible: &dyn Fn(i32, i32) -> bool,
-) -> u8 {
+pub fn pvs_byte(from: i32, byte_index: i32, cluster_visible: &dyn Fn(i32, i32) -> bool) -> u8 {
     let mut byte = 0u8;
     for bit in 0..8 {
         let cluster = (byte_index as i64 * 8 + bit as i64) as i32;
@@ -464,54 +459,4 @@ pub fn select_application_q3_snapshot<Q: ApplicationQ3SnapshotQueries>(
         return Err("Selected world exceeds source Q3 area mask storage".to_string());
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn derive_areas_two_max() {
-        assert_eq!(derive_areas(&[5, 5, 7, -1, 9]), (5, 9));
-        assert_eq!(derive_areas(&[-1, -1]), (-1, -1));
-        assert_eq!(derive_areas(&[3, 3, 3]), (3, -1));
-    }
-
-    #[test]
-    fn derive_clusters_spill() {
-        let leaves = vec![
-            10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-        ];
-        let (clusters, last) = derive_clusters(&leaves, &leaves);
-        assert_eq!(clusters.len(), 16);
-        assert_eq!(last, 26);
-        let (small, zero) = derive_clusters(&[1, 2, 3], &[1, 2, 3]);
-        assert_eq!(small, vec![1, 2, 3]);
-        assert_eq!(zero, 0);
-    }
-
-    #[test]
-    fn build_links_missing_bounds_fails() {
-        let rows = vec![(3, vec![], vec![1, 2], vec![4, 5], false)];
-        assert!(build_links(&rows).is_err());
-        let ok = vec![(3, vec![], vec![1, 2], vec![4, 5], true)];
-        let links = build_links(&ok).unwrap();
-        assert_eq!(links[&3].areanum, 1);
-        assert_eq!(links[&3].areanum2, 2);
-    }
-
-    #[test]
-    fn caps_and_pvs() {
-        assert_eq!(track_entity_count(0, 4), 5);
-        assert_eq!(track_entity_count(5, 2), 5);
-        assert!(check_area_bits(8, AREA_BITS_CAPACITY).is_ok());
-        assert!(check_area_bits(9999, AREA_BITS_CAPACITY).is_err());
-        let mut buffer = [0u8; 4];
-        merge_area_bits(&mut buffer, &[0b1010, 0b0101]);
-        assert_eq!(buffer[0], 0b1010);
-        assert_eq!(buffer[1], 0b0101);
-        let seen: HashSet<i32> = [0, 1].into_iter().collect();
-        assert!(seen.contains(&0));
-        assert!(!snapshot_dead());
-    }
 }

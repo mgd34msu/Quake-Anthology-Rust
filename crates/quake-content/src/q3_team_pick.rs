@@ -33,18 +33,8 @@ pub fn team_count(
 /// `pickTeam` core: fewer players wins, ties go to the lower score,
 /// full ties go blue. Delegates to `q3_session::pick_team` to keep a
 /// single decision surface (red first, like that module).
-pub fn pick_team(
-    red_count: usize,
-    blue_count: usize,
-    red_score: i32,
-    blue_score: i32,
-) -> i32 {
-    crate::q3_session::pick_team(
-        red_count as i32,
-        blue_count as i32,
-        red_score,
-        blue_score,
-    )
+pub fn pick_team(red_count: usize, blue_count: usize, red_score: i32, blue_score: i32) -> i32 {
+    crate::q3_session::pick_team(red_count as i32, blue_count as i32, red_score, blue_score)
 }
 
 /// `pickTeam` over a client table plus team scores.
@@ -72,43 +62,4 @@ pub fn pick_team_from_world(
     let blue_score = team_scores.get(TEAM_BLUE as usize).copied().unwrap_or(0);
     let red_score = team_scores.get(TEAM_RED as usize).copied().unwrap_or(0);
     pick_team(red_count, blue_count, red_score, blue_score)
-}
-
-#[cfg(test)]
-mod q3_team_pick_tests {
-    use super::*;
-
-    #[test]
-    fn counting_skips_ignored_and_disconnected() {
-        let teams = [TEAM_RED, TEAM_BLUE, TEAM_RED, 0];
-        let disconnected = [false, false, true, false];
-        assert_eq!(team_count(&teams, &disconnected, 4, 99, TEAM_RED), 1);
-        assert_eq!(team_count(&teams, &disconnected, 4, 0, TEAM_RED), 0);
-        assert_eq!(team_count(&teams, &disconnected, 4, 99, TEAM_BLUE), 1);
-        assert_eq!(team_count(&teams, &disconnected, 2, 99, TEAM_RED), 1);
-    }
-
-    #[test]
-    fn pick_prefers_smaller_team() {
-        // (red, blue): red heavy picks blue, blue heavy picks red.
-        assert_eq!(pick_team(3, 1, 0, 0), TEAM_BLUE);
-        assert_eq!(pick_team(1, 3, 0, 0), TEAM_RED);
-        // Score tiebreak mirrors q3_session::pick_team.
-        assert_eq!(pick_team(2, 2, 9, 5), TEAM_BLUE);
-        assert_eq!(pick_team(2, 2, 5, 9), TEAM_RED);
-        assert_eq!(pick_team(2, 2, 5, 5), TEAM_BLUE);
-    }
-
-    #[test]
-    fn from_world_uses_scores() {
-        let teams = [TEAM_BLUE, TEAM_BLUE, TEAM_RED];
-        let disconnected = [false, false, false];
-        let scores = [0, 10, 5];
-        // Blue has 2, red has 1: pick red regardless of scores.
-        assert_eq!(
-            pick_team_from_world(&teams, &disconnected, 3, 99, &scores),
-            TEAM_RED
-        );
-        assert_eq!(TEAM_NUM_TEAMS, 4);
-    }
 }

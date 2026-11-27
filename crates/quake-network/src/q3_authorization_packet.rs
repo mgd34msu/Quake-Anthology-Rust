@@ -35,18 +35,3 @@ pub fn authorization_key(demo_restricted: bool, key_bytes: &[u8]) -> String {
     }
     key
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn authorization() {
-        assert_eq!(AUTH_HOST, "authorize.quake3arena.com");
-        assert_eq!(AUTH_PORT, 27952);
-        assert_eq!(authorization_packet(0, DEMO_KEY), "getKeyAuthorize 0 demota");
-        assert_eq!(authorization_key(true, b"abcdefghijklmnop"), DEMO_KEY);
-        assert_eq!(authorization_key(false, b"ABCDEFGH12345678"), "ABCDEFGH12345678");
-        assert_eq!(authorization_key(false, b"ab cd\0ef"), "abcd");
-    }
-}

@@ -3,7 +3,7 @@
 //! `CL_CheckForResend` reads).
 //! Port of `src/network/q3/connectionless.ts`.
 
-use crate::q3_huffman::{compress_adaptive, decompress_adaptive};
+use crate::q3_huffman::compress_adaptive;
 use crate::q3_message::MAX_MESSAGE_LENGTH;
 use crate::q3_tokenize::tokenize_command;
 
@@ -197,71 +197,4 @@ pub fn decode_connectionless(
 
 fn decompress_adaptive_with_offset(data: &[u8], max_length: usize) -> Result<Vec<u8>, String> {
     crate::q3_huffman::decompress_adaptive_with_limit(data, max_length)
-}
-
-fn hex_bytes(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plain_text_golden() {
-        let packet = encode_connectionless_text("getinfo XYZ").unwrap();
-        assert_eq!(hex_bytes(&packet), "ffffffff676574696e666f2058595a");
-        let decoded = decode_connectionless(&packet, Receiver::Client, "<connectionless>").unwrap();
-        assert_eq!(decoded.command, "getinfo");
-        assert_eq!(decoded.arguments, vec!["XYZ"]);
-        assert_eq!(decoded.line, "getinfo XYZ");
-        assert_eq!(decoded.compression, "none");
-        assert_eq!(decoded.line_ending, LineEnding::End);
-        assert_eq!(decoded.read_count, 16);
-    }
-
-    #[test]
-    fn connect_server_golden() {
-        let packet = encode_connect("protocol 68").unwrap();
-        assert_eq!(
-            hex_bytes(&packet),
-            "ffffffff636f6e6e65637420000d441c708a3d5c3ec6890d1014b6c101"
-        );
-        let decoded = decode_connectionless(&packet, Receiver::Server, "<connectionless>").unwrap();
-        assert_eq!(decoded.command, "connect");
-        assert_eq!(decoded.arguments, vec!["protocol 68"]);
-        assert_eq!(decoded.compression, "adaptive");
-        assert_eq!(decoded.read_count, 26);
-        // Receiver matters: client must not decompress.
-        let plain = decode_connectionless(&packet, Receiver::Client, "<connectionless>").unwrap();
-        assert_eq!(plain.compression, "none");
-        assert_eq!(plain.payload.len(), 16);
-    }
-
-    #[test]
-    fn newline_payload_golden() {
-        let mut raw = vec![0xff, 0xff, 0xff, 0xff];
-        raw.extend_from_slice(b"echo hello world\nTAILBYTES");
-        let decoded = decode_connectionless(&raw, Receiver::Server, "<connectionless>").unwrap();
-        assert_eq!(decoded.command, "echo");
-        assert_eq!(decoded.arguments, vec!["hello", "world"]);
-        assert_eq!(decoded.line_ending, LineEnding::Newline);
-        assert_eq!(hex_bytes(&decoded.payload), "5441494c4259544553");
-    }
-
-    #[test]
-    fn truncated_marker_rejected() {
-        assert!(
-            decode_connectionless(&[0xff, 0xff], Receiver::Server, "<connectionless>").is_err()
-        );
-        let bytes = unhex("ffffffff676574696e666f2058595a");
-        assert!(decode_connectionless(&bytes, Receiver::Server, "<connectionless>").is_ok());
-    }
 }

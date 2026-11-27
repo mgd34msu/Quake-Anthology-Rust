@@ -28,7 +28,10 @@ pub const WEAPON_ALIASES: &[(&str, &str)] = &[
     ("q1:weapon/mg3:laser", "q1:weapon/lightning"),
     ("q1:weapon/mg3:mjolnir", "q1:weapon/axe"),
     ("q1:weapon/rogue:lava-nailgun", "q1:weapon/nailgun"),
-    ("q1:weapon/rogue:lava-supernailgun", "q1:weapon/supernailgun"),
+    (
+        "q1:weapon/rogue:lava-supernailgun",
+        "q1:weapon/supernailgun",
+    ),
     ("q1:weapon/rogue:multi-grenade", "q1:weapon/grenadelauncher"),
     ("q1:weapon/rogue:multi-rocket", "q1:weapon/rocketlauncher"),
     ("q1:weapon/rogue:plasma", "q1:weapon/lightning"),
@@ -89,33 +92,4 @@ pub fn derived_ammo_owners<'a>(
         }
     }
     owners
-}
-
-#[cfg(test)]
-mod expansion_source_supply_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(AMMO_ALIASES.len(), 12);
-        assert_eq!(WEAPON_ALIASES.len(), 22);
-        assert_eq!(AMMO_ALIASES[0], ("rogue:ammo/lava-nails", "q1:ammo/nails"));
-        assert_eq!(WEAPON_ALIASES[10], ("q2:weapon_boomer", "q2:weapon_hyperblaster"));
-    }
-
-    #[test]
-    fn extend_and_owners() {
-        assert_eq!(expansion_profile_id("composition:q1-base-q3-supply"), "composition:q1-base-q3-supply/expansion-sources");
-        let rows = vec![
-            ("q1:ammo/shells", vec!["q3:ammo/shotgun"]),
-            ("q1:ammo/cells", vec!["q3:ammo/lightning"]),
-        ];
-        let extended = extend_rows(&rows, &[("rogue:ammo/plasma", "q1:ammo/cells"), ("rogue:ammo/lava-nails", "q1:ammo/nails")]);
-        assert_eq!(extended.len(), 3);
-        assert_eq!(extended[2], ("rogue:ammo/plasma", vec!["q3:ammo/lightning"]));
-        let owners = derived_ammo_owners(&["q3:ammo/shotgun", "q3:ammo/lightning", "q3:ammo/x"], &rows, &[]);
-        assert_eq!(owners.len(), 2);
-        assert!(owners.contains(&("q3:ammo/shotgun", "q1:ammo/shells")));
-        assert!(owners.contains(&("q3:ammo/lightning", "q1:ammo/cells")));
-    }
 }

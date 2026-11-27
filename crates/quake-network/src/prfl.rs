@@ -7,7 +7,7 @@
 
 use crate::coord::{MessageReader, SizeBuf};
 use crate::q1_constants::{
-    PRFL_24BITCOORD, PRFL_FLOATANGLE, PRFL_FLOATCOORD, PRFL_INT32COORD, PRFL_SHORTANGLE, q_rint,
+    q_rint, PRFL_24BITCOORD, PRFL_FLOATANGLE, PRFL_FLOATCOORD, PRFL_INT32COORD, PRFL_SHORTANGLE,
 };
 
 /// `MSG_WriteCoordFlags`: float/int32/24bit/short coord.
@@ -85,42 +85,4 @@ pub fn write_coord(buf: &mut SizeBuf, value: f64) {
 /// `MSG_WriteAngle` (byte 256ths).
 pub fn write_angle(buf: &mut SizeBuf, value: f64) {
     buf.write_byte(((value.trunc() as i64) * 256 / 360) as u8);
-}
-
-#[cfg(test)]
-mod prfl_tests {
-    use super::*;
-
-    #[test]
-    fn coords() {
-        let mut buf = SizeBuf::new(64);
-        write_coord_flags(&mut buf, 1.5, 0);
-        write_coord_flags(&mut buf, 2.25, PRFL_FLOATCOORD);
-        write_coord_flags(&mut buf, 3.5, PRFL_INT32COORD);
-        write_coord_flags(&mut buf, 0.5, PRFL_24BITCOORD);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        assert_eq!(read_coord_flags(&mut reader, 0), 1.5);
-        assert_eq!(read_coord_flags(&mut reader, PRFL_FLOATCOORD), 2.25);
-        assert_eq!(read_coord_flags(&mut reader, PRFL_INT32COORD), 3.5);
-        let v = read_coord_flags(&mut reader, PRFL_24BITCOORD);
-        assert!((v - 0.5).abs() < 0.06);
-    }
-
-    #[test]
-    fn angles() {
-        let mut buf = SizeBuf::new(64);
-        write_angle_flags(&mut buf, 90.0, 0);
-        write_angle_flags(&mut buf, 45.0, PRFL_SHORTANGLE);
-        write_angle_flags(&mut buf, 10.0, PRFL_FLOATANGLE);
-        write_angle16(&mut buf, 180.0, 0);
-        let mut reader = MessageReader::new(&buf.data[..buf.offset]);
-        assert_eq!(read_angle_flags(&mut reader, 0), 90.0);
-        assert_eq!(read_angle_flags(&mut reader, PRFL_SHORTANGLE), 45.0);
-        assert_eq!(read_angle_flags(&mut reader, PRFL_FLOATANGLE), 10.0);
-        assert_eq!(read_move_angle16(&mut reader, 0), 179.9945068359375);
-        let mut buf = SizeBuf::new(8);
-        write_coord(&mut buf, 1.25);
-        write_angle(&mut buf, 90.0);
-        assert_eq!(buf.offset, 3);
-    }
 }

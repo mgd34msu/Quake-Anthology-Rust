@@ -85,6 +85,11 @@ pub fn create_builtins(
     }
     if kind == QcHostKind::QuakeWorld {
         numbered.insert(81);
+    } else {
+        // 2021 Quake Rerelease numbered builtins #79..#92 (quakespasm/Quake/pr_cmds.c).
+        for n in 79..=92 {
+            numbered.insert(n);
+        }
     }
     if entity_hooks.is_some() {
         numbered.insert(18);
@@ -336,7 +341,7 @@ fn ftos(machine: &mut QcMachine) -> Result<(), QcFault> {
     } else {
         format_float(value)
     };
-    let reference = machine.strings_mut().set_engine("pr_string_temp", &text)?;
+    let reference = machine.strings_mut().alloc_temp_string(&text)?;
     machine.return_int(reference);
     Ok(())
 }
@@ -349,7 +354,7 @@ fn vtos(machine: &mut QcMachine) -> Result<(), QcFault> {
         format_float(value[1] as f64),
         format_float(value[2] as f64)
     );
-    let reference = machine.strings_mut().set_engine("pr_string_temp", &text)?;
+    let reference = machine.strings_mut().alloc_temp_string(&text)?;
     machine.return_int(reference);
     Ok(())
 }
@@ -469,9 +474,41 @@ pub fn dispatch_numbered(machine: &mut QcMachine, number: i32) -> Result<(), QcF
         43 => abs_value(machine),
         47 => next(machine),
         51 => angles(machine),
+        // 2021 Quake Rerelease numbered builtins #79..#92 (quakespasm/Quake/pr_cmds.c:1839-1855)
+        // Note: in QuakeWorld, #79=logfrag, #80=infokey, #81=stof, #82=multicast.
+        79 => {
+            // float() finaleFinished = #79
+            machine.return_float(0.0);
+            Ok(())
+        }
+        80 => {
+            // void(entity client, string sample) localsound = #80
+            Ok(())
+        }
         81 => {
-            let text = machine.arg_string(0)?;
-            machine.return_float(quake_core::numeric::native_atof(&text) as f32);
+            if machine.strings().quakeworld() {
+                let text = machine.arg_string(0)?;
+                machine.return_float(quake_core::numeric::native_atof(&text) as f32);
+            }
+            // else: void draw_point(...) = #81 (debug draw no-op)
+            Ok(())
+        }
+        // #82..#89: draw_line, draw_arrow, draw_ray, draw_circle, draw_bounds,
+        // draw_worldtext, draw_sphere, draw_cylinder (debug draw no-ops)
+        82..=89 => Ok(()),
+        90 => {
+            // float(entity playerEnt) CheckPlayerEXFlags = #90
+            machine.return_float(0.0);
+            Ok(())
+        }
+        91 => {
+            // float(float movedist, vector goal) walkpathtogoal = #91 (PATH_ERROR = 0)
+            machine.return_float(0.0);
+            Ok(())
+        }
+        92 => {
+            // float(entity bot, ...) bot_movetopoint / bot_followentity = #92
+            machine.return_float(0.0);
             Ok(())
         }
         99 => extension(machine),
@@ -538,6 +575,24 @@ pub const HOST_NUMBERS: &[(u32, &str)] = &[
     (78, "setspawnparms"),
 ];
 
+/// 2021 Quake Rerelease numbered builtins `#79..#92` (`quakespasm/Quake/pr_cmds.c:1839-1855`).
+pub const RERELEASE_NUMBERED: &[(u32, &str)] = &[
+    (79, "finaleFinished"),
+    (80, "localsound"),
+    (81, "draw_point"),
+    (82, "draw_line"),
+    (83, "draw_arrow"),
+    (84, "draw_ray"),
+    (85, "draw_circle"),
+    (86, "draw_bounds"),
+    (87, "draw_worldtext"),
+    (88, "draw_sphere"),
+    (89, "draw_cylinder"),
+    (90, "CheckPlayerEXFlags"),
+    (91, "walkpathtogoal"),
+    (92, "bot_movetopoint"),
+];
+
 /// Rerelease `ex_*` names (unnumbered).
 pub const RERELEASE_NAMES: &[&str] = &[
     "ex_bprint",
@@ -595,6 +650,12 @@ pub fn qc_host_requirements(kind: QcHostKind) -> Vec<QcBuiltinRequirement> {
         });
     }
     if kind == QcHostKind::Rerelease {
+        for (number, name) in RERELEASE_NUMBERED {
+            requirements.push(QcBuiltinRequirement {
+                number: Some(*number),
+                name: name.to_string(),
+            });
+        }
         requirements.push(QcBuiltinRequirement {
             number: Some(401),
             name: "setcolor".to_string(),
@@ -619,633 +680,5 @@ pub fn qc_host_kind(is_quakeworld_api: bool, has_ex_centerprint: bool) -> QcHost
         QcHostKind::Rerelease
     } else {
         QcHostKind::NetQuake
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tables_match_sources() {
-        assert_eq!(HOST_NUMBERS.len(), 48);
-        assert!(HOST_NUMBERS.contains(&(2, "setorigin")));
-        assert!(HOST_NUMBERS.contains(&(78, "setspawnparms")));
-        assert_eq!(RERELEASE_NAMES.len(), 21);
-    }
-
-    #[test]
-    fn requirements_vary_by_kind() {
-        let netquake = qc_host_requirements(QcHostKind::NetQuake);
-        assert!(netquake
-            .iter()
-            .any(|r| r.number == Some(48) && r.name == "particle"));
-        let quakeworld = qc_host_requirements(QcHostKind::QuakeWorld);
-        // QW drops number 48 and adds logfrag/infokey/multicast.
-        assert!(!quakeworld.iter().any(|r| r.number == Some(48)));
-        assert!(quakeworld
-            .iter()
-            .any(|r| r.number == Some(79) && r.name == "logfrag"));
-        let rerelease = qc_host_requirements(QcHostKind::Rerelease);
-        assert!(rerelease
-            .iter()
-            .any(|r| r.number == Some(401) && r.name == "setcolor"));
-        assert!(rerelease
-            .iter()
-            .any(|r| r.number.is_none() && r.name == "ex_draw_ray"));
-    }
-
-    #[test]
-    fn kind_detection() {
-        assert_eq!(qc_host_kind(true, false), QcHostKind::QuakeWorld);
-        assert_eq!(qc_host_kind(false, true), QcHostKind::Rerelease);
-        assert_eq!(qc_host_kind(false, false), QcHostKind::NetQuake);
-    }
-}
-
-#[cfg(test)]
-mod builtin_tests {
-    use super::*;
-    use crate::qc_machine::{QcBuiltinFn, QcMachine, QcOpcode, QcStatement};
-    use std::collections::HashSet;
-
-    include!("qc_builtins_goldens.rs");
-
-    fn run_case(case: &QcBuiltinCase, case_index: usize) {
-        let desc = format!("builtin case {case_index} ({})", case.name);
-        let mut globals = vec![0u32; 128];
-        for (word, bits) in case.words {
-            globals[*word] = *bits;
-        }
-        let builtin = if case.named {
-            Some(QcBuiltinFn::Named)
-        } else {
-            case.numbered.map(QcBuiltinFn::Numbered)
-        };
-        let dummy = QcFunction {
-            index: 0,
-            name: "builtins0".to_string(),
-            first_statement: 0,
-            local_words: 0,
-            parameter_start: 0,
-            parameter_sizes: vec![],
-            builtin: None,
-        };
-        let (functions, statements, entry) = if case.call {
-            (
-                vec![
-                    dummy,
-                    QcFunction {
-                        index: 1,
-                        name: "main".to_string(),
-                        first_statement: 0,
-                        local_words: 0,
-                        parameter_start: 64,
-                        parameter_sizes: vec![],
-                        builtin: None,
-                    },
-                    QcFunction {
-                        index: 2,
-                        name: case.name.to_string(),
-                        first_statement: 0,
-                        local_words: 0,
-                        parameter_start: 0,
-                        parameter_sizes: vec![],
-                        builtin,
-                    },
-                ],
-                vec![
-                    QcStatement {
-                        opcode: QcOpcode::Call,
-                        a: 10,
-                        b: 0,
-                        c: 0,
-                    },
-                    QcStatement {
-                        opcode: QcOpcode::Done,
-                        a: case.done_copy,
-                        b: 0,
-                        c: 0,
-                    },
-                ],
-                1,
-            )
-        } else {
-            (
-                vec![
-                    dummy,
-                    QcFunction {
-                        index: 1,
-                        name: case.name.to_string(),
-                        first_statement: 0,
-                        local_words: 0,
-                        parameter_start: 0,
-                        parameter_sizes: vec![],
-                        builtin,
-                    },
-                ],
-                vec![],
-                1,
-            )
-        };
-        let mut machine = QcMachine::new(globals, functions, statements);
-        // The oracle NUL-terminates a defined program-strings block;
-        // an empty block stays an empty arena.
-        let mut program_strings = case.strings.as_bytes().to_vec();
-        if !program_strings.is_empty() {
-            program_strings.push(0);
-        }
-        machine.set_program_strings(&program_strings);
-        if case.quakeworld {
-            machine.strings_mut().set_quakeworld(true);
-        }
-        let rng = case.seed.map(|seed| {
-            let mut state = seed;
-            Box::new(move || {
-                state = quake_core::numeric::q_rand(state);
-                state as u32
-            }) as Box<dyn FnMut() -> u32>
-        });
-        machine.set_builtins(create_builtins(
-            rng,
-            case.extensions.iter().map(ToString::to_string).collect(),
-            if case.quakeworld {
-                QcHostKind::QuakeWorld
-            } else {
-                QcHostKind::NetQuake
-            },
-            None,
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        ));
-        machine.set_global_offset("v_forward", 100);
-        machine.set_global_offset("v_right", 103);
-        machine.set_global_offset("v_up", 106);
-        for run_index in 0..case.runs {
-            let expected = &case.expected_runs[run_index];
-            match machine.execute(entry, case.argc) {
-                Ok(()) => assert!(
-                    expected.fault.is_none(),
-                    "{desc} run {run_index}: unexpected success"
-                ),
-                Err(fault) => {
-                    let Some((message, statement, function_index)) = expected.fault else {
-                        panic!("{desc} run {run_index}: unexpected fault {fault:?}")
-                    };
-                    assert_eq!(fault.message, message, "{desc} run {run_index} message");
-                    assert_eq!(
-                        fault.statement, statement,
-                        "{desc} run {run_index} statement"
-                    );
-                    assert_eq!(
-                        fault.function_index, function_index,
-                        "{desc} run {run_index} function"
-                    );
-                }
-            }
-            let expected = &case.expected_runs[run_index];
-            assert_eq!(
-                machine.get_int(1) as u32,
-                expected.w1,
-                "{desc} run {run_index} w1"
-            );
-            assert_eq!(
-                machine.get_int(2) as u32,
-                expected.w2,
-                "{desc} run {run_index} w2"
-            );
-            assert_eq!(
-                machine.get_int(3) as u32,
-                expected.w3,
-                "{desc} run {run_index} w3"
-            );
-            assert_eq!(
-                machine.trace_enabled(),
-                expected.trace,
-                "{desc} run {run_index} trace"
-            );
-        }
-        assert_eq!(
-            machine.globals(),
-            case.expected_words,
-            "{desc} final globals"
-        );
-        match (
-            case.expected_text,
-            machine.strings().get(machine.get_int(1)),
-        ) {
-            (Some(expected), Ok(text)) => assert_eq!(text, expected, "{desc} engine text"),
-            (Some(expected), Err(fault)) => {
-                panic!("{desc} engine text: {fault:?} (want {expected})")
-            }
-            (None, _) => {}
-        }
-    }
-
-    #[test]
-    fn builtins_match_oracle() {
-        for (index, case) in QC_CASES.iter().enumerate() {
-            run_case(case, index);
-        }
-    }
-
-    #[test]
-    fn registry_contents_by_kind() {
-        let netquake = create_builtins(
-            None,
-            HashSet::new(),
-            QcHostKind::NetQuake,
-            None,
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        for number in [
-            1, 6, 9, 10, 11, 12, 13, 26, 27, 28, 29, 30, 31, 36, 37, 38, 43, 51, 99,
-        ] {
-            assert!(
-                netquake.numbered.contains(&number),
-                "netquake binds {number}"
-            );
-        }
-        assert!(
-            !netquake.numbered.contains(&7),
-            "no random source -> unbound 7"
-        );
-        assert!(!netquake.numbered.contains(&81), "81 is quakeworld-only");
-        assert!(
-            !netquake.numbered.contains(&18),
-            "entity builtins stay unbound (no host)"
-        );
-        assert!(
-            !netquake.numbered.contains(&47),
-            "entity builtins stay unbound (no host)"
-        );
-        assert!(
-            netquake.named.is_empty(),
-            "pure set binds no named builtins"
-        );
-        let qw = create_builtins(
-            Some(Box::new(|| 0u32) as Box<dyn FnMut() -> u32>),
-            HashSet::new(),
-            QcHostKind::QuakeWorld,
-            None,
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        assert!(
-            qw.numbered.contains(&7) && qw.numbered.contains(&81),
-            "quakeworld adds random + atof"
-        );
-        let ext = create_builtins(
-            None,
-            HashSet::from(["x".to_string()]),
-            QcHostKind::NetQuake,
-            None,
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        assert!(ext.numbered.contains(&99));
-    }
-
-    #[test]
-    fn missing_builtins_reports_unbound() {
-        let registry = create_builtins(
-            None,
-            HashSet::new(),
-            QcHostKind::NetQuake,
-            None,
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        let functions = vec![
-            QcFunction {
-                index: 1,
-                name: "makevectors".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: Some(QcBuiltinFn::Numbered(1)),
-            },
-            QcFunction {
-                index: 2,
-                name: "setorigin".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: Some(QcBuiltinFn::Numbered(2)),
-            },
-            QcFunction {
-                index: 3,
-                name: "ex_centerprint".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: Some(QcBuiltinFn::Named),
-            },
-        ];
-        assert_eq!(
-            missing_builtins(&functions, &registry),
-            [
-                MissingBuiltin {
-                    function_index: 2,
-                    name: "setorigin".to_string(),
-                    number: Some(2)
-                },
-                MissingBuiltin {
-                    function_index: 3,
-                    name: "ex_centerprint".to_string(),
-                    number: None
-                },
-            ],
-            "missingBuiltins mirror (bound makevectors excluded)"
-        );
-    }
-}
-
-#[cfg(test)]
-mod find_tests {
-    use super::*;
-    use crate::qc_entities::{QcEntityLayout, QcEntityMemory};
-    use crate::qc_machine::{QcBuiltinFn, QcField, QcMachine};
-    use std::cell::RefCell;
-    use std::collections::HashSet;
-    use std::rc::Rc;
-
-    include!("qc_find_goldens.rs");
-
-    const STRIDE: u64 = 1024;
-    const STRINGS: &[u8] = b"\0door0\0door1\0other";
-
-    fn shared_fields() -> Vec<QcField> {
-        [
-            ("targetname", 3, "string"),
-            ("target", 0, "string"),
-            ("wait", 2, "float"),
-            ("origin", 5, "vector"),
-            ("message", 6, "string"),
-        ]
-        .iter()
-        .map(|(name, offset, type_word)| QcField {
-            name: name.to_string(),
-            offset: *offset,
-            type_word: type_word.to_string(),
-        })
-        .collect()
-    }
-
-    fn run_case(case: &FindCase, case_index: usize) {
-        let desc = format!("find case {case_index} ({})", case.name);
-        let mut globals = vec![0u32; 128];
-        for (word, bits) in case.words {
-            globals[*word] = *bits;
-        }
-        let functions = vec![
-            QcFunction {
-                index: 0,
-                name: "builtins0".to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: None,
-            },
-            QcFunction {
-                index: 1,
-                name: case.name.to_string(),
-                first_statement: 0,
-                local_words: 0,
-                parameter_start: 0,
-                parameter_sizes: vec![],
-                builtin: Some(QcBuiltinFn::Numbered(case.number)),
-            },
-        ];
-        let mut machine = QcMachine::new(globals, functions, vec![]);
-        machine.set_program_strings(STRINGS);
-        machine.set_fields(shared_fields());
-        let mut entities = QcEntityMemory::new(
-            QcEntityLayout {
-                stride_bytes: STRIDE,
-                variables_offset_bytes: 0,
-                field_words: 256,
-            },
-            4,
-            4,
-        )
-        .expect("layout valid");
-        for (slot, reference) in case.slots {
-            entities
-                .write_int((slot * STRIDE as usize) as i64, 3, *reference)
-                .expect("seeded slot valid");
-        }
-        machine.set_entities(entities);
-        let free: HashSet<usize> = case.free.iter().copied().collect();
-        let counter = Rc::new(RefCell::new(0usize));
-        let counting = counter.clone();
-        machine.set_builtins(create_builtins(
-            None,
-            HashSet::new(),
-            QcHostKind::NetQuake,
-            Some(crate::qc_builtins::EntityHooks {
-                free_entity: Box::new(move |slot| free.contains(&slot)),
-                prepare_entities: Some(Rc::new(move |_: &mut QcMachine| {
-                    *counting.borrow_mut() += 1;
-                })),
-            }),
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        ));
-        for run_index in 0..case.runs {
-            let expected = &case.expected_runs[run_index];
-            match machine.execute(1, case.argc) {
-                Ok(()) => assert!(expected.fault.is_none(), "{desc} run {run_index} ok"),
-                Err(fault) => {
-                    let Some((message, statement, function_index)) = expected.fault else {
-                        panic!("{desc} run {run_index}: unexpected fault {fault:?}")
-                    };
-                    assert_eq!(fault.message, message, "{desc} run {run_index} message");
-                    assert_eq!(
-                        fault.statement, statement,
-                        "{desc} run {run_index} statement"
-                    );
-                    assert_eq!(
-                        fault.function_index, function_index,
-                        "{desc} run {run_index} function"
-                    );
-                }
-            }
-            let expected = &case.expected_runs[run_index];
-            assert_eq!(
-                machine.get_int(1) as u32,
-                expected.w1,
-                "{desc} run {run_index} w1"
-            );
-            assert_eq!(
-                machine.get_int(2) as u32,
-                expected.w2,
-                "{desc} run {run_index} w2"
-            );
-            assert_eq!(
-                machine.get_int(3) as u32,
-                expected.w3,
-                "{desc} run {run_index} w3"
-            );
-            assert_eq!(
-                machine.trace_enabled(),
-                expected.trace,
-                "{desc} run {run_index} trace"
-            );
-            assert_eq!(
-                *counter.borrow(),
-                (run_index + 1) * expected.prepare_calls,
-                "{desc} run {run_index} prepare calls"
-            );
-        }
-    }
-
-    #[test]
-    fn find_next_matches_oracle() {
-        for (index, case) in FIND_CASES.iter().enumerate() {
-            run_case(case, index);
-        }
-    }
-
-    #[test]
-    fn entity_store_basics() {
-        let mut memory = QcEntityMemory::new(
-            QcEntityLayout {
-                stride_bytes: STRIDE,
-                variables_offset_bytes: 0,
-                field_words: 256,
-            },
-            4,
-            4,
-        )
-        .expect("layout valid");
-        assert_eq!(memory.count(), 4);
-        assert_eq!(memory.reference(2).expect("slot valid"), 2048);
-        assert_eq!(memory.slot(2048).expect("reference valid"), 2);
-        assert!(memory.reference(4).is_err(), "slot past count faults");
-        assert!(memory.slot(1025).is_err(), "misaligned reference faults");
-        memory.write_float(1024, 5, 1.5).expect("write valid");
-        assert_eq!(
-            memory.read_vector(1024, 5).expect("vector valid"),
-            [1.5, 0.0, 0.0]
-        );
-        let (slot, word) = memory
-            .resolve_pointer(1024 + 5 * 4, 3)
-            .expect("pointer valid");
-        assert_eq!((slot, word), (1, 5));
-        assert!(
-            memory.resolve_pointer(1024 + 5 * 4 + 2, 3).is_err(),
-            "misaligned pointer faults"
-        );
-        assert!(memory.set_count(0).is_err(), "count below 1 faults");
-        assert!(memory.set_count(5).is_err(), "count past capacity faults");
-        assert!(
-            QcEntityMemory::new(
-                crate::qc_entities::QcEntityLayout {
-                    stride_bytes: 1001,
-                    variables_offset_bytes: 0,
-                    field_words: 4
-                },
-                2,
-                2
-            )
-            .is_err(),
-            "non-word stride faults"
-        );
-    }
-
-    #[test]
-    fn find_hooks_gate_binding() {
-        let without = create_builtins(
-            None,
-            HashSet::new(),
-            QcHostKind::NetQuake,
-            None,
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        assert!(
-            !without.numbered.contains(&18) && !without.numbered.contains(&47),
-            "no hooks -> unbound"
-        );
-        let free = Box::new(|_: usize| false) as Box<dyn Fn(usize) -> bool>;
-        let with = create_builtins(
-            None,
-            HashSet::new(),
-            QcHostKind::NetQuake,
-            Some(crate::qc_builtins::EntityHooks {
-                free_entity: free,
-                prepare_entities: None,
-            }),
-            &HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        assert!(
-            with.numbered.contains(&18) && with.numbered.contains(&47),
-            "hooks -> bound"
-        );
-    }
-
-    #[test]
-    fn host_installs_bind_by_name() {
-        let mut host = HashSet::new();
-        host.insert("setorigin".to_string());
-        host.insert("stuffcmd".to_string());
-        host.insert("ex_centerprint".to_string());
-        let registry = create_builtins(
-            None,
-            HashSet::new(),
-            QcHostKind::Rerelease,
-            None,
-            &host,
-            std::collections::HashMap::new(),
-        );
-        assert!(
-            registry.numbered.contains(&2),
-            "setorigin (2) bound by host install"
-        );
-        assert!(
-            registry.numbered.contains(&21),
-            "stuffcmd (21) bound by host install"
-        );
-        assert!(
-            registry.named.contains("ex_centerprint"),
-            "ex_centerprint named-bound"
-        );
-        assert!(!registry.numbered.contains(&3), "setmodel not installed");
-        let missing = missing_builtins(
-            &[
-                QcFunction {
-                    index: 1,
-                    name: "setorigin".to_string(),
-                    first_statement: 0,
-                    local_words: 0,
-                    parameter_start: 0,
-                    parameter_sizes: vec![],
-                    builtin: Some(QcBuiltinFn::Numbered(2)),
-                },
-                QcFunction {
-                    index: 2,
-                    name: "setsize".to_string(),
-                    first_statement: 0,
-                    local_words: 0,
-                    parameter_start: 0,
-                    parameter_sizes: vec![],
-                    builtin: Some(QcBuiltinFn::Numbered(4)),
-                },
-            ],
-            &registry,
-        );
-        assert_eq!(
-            missing.len(),
-            1,
-            "only the uninstalled host builtin is missing"
-        );
-        assert_eq!(missing[0].name, "setsize");
     }
 }

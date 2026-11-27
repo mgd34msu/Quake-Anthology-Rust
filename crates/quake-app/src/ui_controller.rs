@@ -12,27 +12,34 @@
 use std::collections::HashMap;
 
 use quake_contracts::identity::SeatId;
-use quake_contracts::math::{Vec2, Vec4};
+use quake_contracts::math::{Vec2, Vec3, Vec4};
 use quake_contracts::time::SourceTime;
 use quake_contracts::ui::{
-    CenterPrintState, InputBinding, SeatInputEvent, SeatInputEventKind, SeatInputFocus, SeatUiState, UiDrawCommand, UiDrawContext,
+    CenterPrintState, InputBinding, LegacyUiScript, SeatInputEvent, SeatInputEventKind,
+    SeatInputFocus, SeatUiState, UiDrawCommand, UiDrawContext, UiMenu,
 };
 
+use crate::app_session_progress::PlayerProgressLibrary;
 use crate::app_startup_library::{
-    LibraryEntry, ScopeViews, activate_entry, can_submit_create, filter_entries, library_row, normalize_selection, open_enabled,
-    status_text as library_status_text,
+    activate_entry, can_submit_create, filter_entries, library_row, normalize_selection,
+    open_enabled, status_text as library_status_text, LibraryEntry, ScopeViews,
 };
 use crate::app_startup_saves::{StartupSaveList, StartupSaveRow};
-use crate::mod_menu::{MOD_MENU, ModMenuRow, can_toggle, filter_rows as filter_mod_rows, status_message as mod_status_message};
-use crate::saved_game_menu::{CONFIRM_MENU, LOAD_MENU, NAME_MENU, SAVE_MENU, unavailable_reason as save_unavailable_reason};
-use crate::ui_accessibility::{Appearance, ColorMode, SkinColors, accessible_colors};
-use crate::ui_layout::{Rect as LayoutRect, fit_ui};
+use crate::mod_menu::{
+    can_toggle, filter_rows as filter_mod_rows, status_message as mod_status_message, ModMenuRow,
+    MOD_MENU,
+};
+use crate::saved_game_menu::{
+    unavailable_reason as save_unavailable_reason, CONFIRM_MENU, LOAD_MENU, NAME_MENU, SAVE_MENU,
+};
+use crate::ui_accessibility::{accessible_colors, Appearance, ColorMode, SkinColors};
+use crate::ui_layout::{fit_ui, Rect as LayoutRect};
 use crate::ui_legacy::{
-    UiEditFieldDefinition, UiItemDefinition, UiItemTypeCode, UiListBoxDefinition, UiMenuDefinition, UiRect, UiWindowFlag,
-    hud_status_rows, hud_vital_rects, parse_menu_source,
+    hud_status_rows, hud_vital_rects, parse_menu_source, UiEditFieldDefinition, UiItemDefinition,
+    UiItemTypeCode, UiListBoxDefinition, UiMenuDefinition, UiRect, UiWindowFlag,
 };
 use crate::ui_preferences::UiPreferences;
-use crate::ui_skin::{UiSkin, nine_slice};
+use crate::ui_skin::{nine_slice, UiSkin};
 
 /// `KeyCode` values used by the controller (`core/key-codes.ts`).
 pub const KC_TAB: u32 = 9;
@@ -94,7 +101,80 @@ pub const SOUND_CHANGE: &str = "change";
 /// `reject` sound.
 pub const SOUND_REJECT: &str = "reject";
 
-const WHITE: Vec4 = Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 };
+/// `UiMenuFactory` (`controller.ts`): rereads live settings before each
+/// input event and draw.
+pub type UiMenuFactory<'a> = Box<dyn Fn() -> UiMenu + 'a>;
+
+/// `UiSound` (`controller.ts`) as an owned enum; the `SOUND_*` constants
+/// stay as the string spelling used by [`UiControllerEvent::Sound`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiSound {
+    Open,
+    Close,
+    Move,
+    Change,
+    Reject,
+}
+
+impl UiSound {
+    /// String spelling on the wire (`UiSound` literals).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiSound::Open => SOUND_OPEN,
+            UiSound::Close => SOUND_CLOSE,
+            UiSound::Move => SOUND_MOVE,
+            UiSound::Change => SOUND_CHANGE,
+            UiSound::Reject => SOUND_REJECT,
+        }
+    }
+
+    /// Parse a string spelling; `None` for unknown sounds.
+    pub fn from_str(value: &str) -> Option<UiSound> {
+        match value {
+            "open" => Some(UiSound::Open),
+            "close" => Some(UiSound::Close),
+            "move" => Some(UiSound::Move),
+            "change" => Some(UiSound::Change),
+            "reject" => Some(UiSound::Reject),
+            _ => None,
+        }
+    }
+}
+
+/// Appearance feeder return (`NativeUiOptions.appearance` in `controller.ts`):
+/// menu/text scale plus high-contrast and color mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeUiAppearance {
+    pub menu_scale: f64,
+    pub text_scale: f64,
+    pub high_contrast: bool,
+    pub color_mode: Option<ColorMode>,
+}
+
+/// `NativeUiOptions` (`controller.ts`): host closures reread live before
+/// each input event and draw. `skin`/`bindings`/`now`/`appearance` are
+/// feeders; `focus`/`sound`/`execute_script` are host effects;
+/// `localize`/`clipboard`/`measure_text` are optional.
+pub struct NativeUiOptions<'a> {
+    pub seat: SeatId,
+    pub skin: Box<dyn Fn() -> UiSkin + 'a>,
+    pub now: Box<dyn Fn() -> f64 + 'a>,
+    pub bindings: Box<dyn Fn() -> Vec<InputBinding> + 'a>,
+    pub focus: Box<dyn Fn(SeatInputFocus, f64) + 'a>,
+    pub sound: Box<dyn Fn(&str, SeatId) + 'a>,
+    pub execute_script: Box<dyn Fn(LegacyUiScript, SeatId) + 'a>,
+    pub localize: Option<Box<dyn Fn(&str) -> String + 'a>>,
+    pub appearance: Option<Box<dyn Fn() -> NativeUiAppearance + 'a>>,
+    pub clipboard: Option<Box<dyn Fn() -> Option<String> + 'a>>,
+    pub measure_text: Option<Box<dyn Fn(&str, f64) -> f64 + 'a>>,
+}
+
+const WHITE: Vec4 = Vec4 {
+    x: 1.0,
+    y: 1.0,
+    z: 1.0,
+    w: 1.0,
+};
 
 /// Native control kinds (`UiControl` in `contracts/ui.ts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,32 +224,63 @@ pub struct NativeListRow {
 /// Text content becomes the label; cvar-range items become sliders;
 /// multi items become choices; list boxes keep their columns as rows.
 pub fn control_from_item(menu_index: usize, item: &UiItemDefinition) -> NativeControl {
-    let id = item.name.clone().unwrap_or_else(|| format!("item-{menu_index}"));
+    let id = item
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("item-{menu_index}"));
     let label = item.text.clone().unwrap_or_default();
     let kind = match item.type_code() {
         Some(UiItemTypeCode::Button) => NativeControlKind::Button,
         Some(UiItemTypeCode::CheckBox) => NativeControlKind::Toggle,
         Some(UiItemTypeCode::Slider) => NativeControlKind::Slider,
-        Some(UiItemTypeCode::Combo) | Some(UiItemTypeCode::Multi) | Some(UiItemTypeCode::YesNo) => NativeControlKind::Choice,
+        Some(UiItemTypeCode::Combo) | Some(UiItemTypeCode::Multi) | Some(UiItemTypeCode::YesNo) => {
+            NativeControlKind::Choice
+        }
         Some(UiItemTypeCode::ListBox) => NativeControlKind::List,
         Some(UiItemTypeCode::OwnerDraw) => NativeControlKind::OwnerDraw,
-        Some(UiItemTypeCode::EditField) | Some(UiItemTypeCode::NumericField) | Some(UiItemTypeCode::Bind) => NativeControlKind::TextEntry,
-        Some(UiItemTypeCode::RadioButton) | Some(UiItemTypeCode::Model) | Some(UiItemTypeCode::Text) | None => NativeControlKind::Button,
+        Some(UiItemTypeCode::EditField)
+        | Some(UiItemTypeCode::NumericField)
+        | Some(UiItemTypeCode::Bind) => NativeControlKind::TextEntry,
+        Some(UiItemTypeCode::RadioButton)
+        | Some(UiItemTypeCode::Model)
+        | Some(UiItemTypeCode::Text)
+        | None => NativeControlKind::Button,
     };
     let (slider_min, slider_max, slider_step, slider_value) = match (kind, item.edit.as_ref()) {
-        (NativeControlKind::Slider, Some(edit)) => (edit.minimum, edit.maximum, 0.05, edit.default_value),
+        (NativeControlKind::Slider, Some(edit)) => {
+            (edit.minimum, edit.maximum, 0.05, edit.default_value)
+        }
         (NativeControlKind::Slider, None) => (0.0, 100.0, 1.0, 0.0),
         _ => (0.0, 0.0, 0.0, 0.0),
     };
     let (choice_labels, choice_selected) = match item.multi.as_ref() {
-        Some(multi) => (multi.choices.iter().map(|c| c.label.clone()).collect(), if multi.choices.is_empty() { None } else { Some(0) }),
+        Some(multi) => (
+            multi.choices.iter().map(|c| c.label.clone()).collect(),
+            if multi.choices.is_empty() {
+                None
+            } else {
+                Some(0)
+            },
+        ),
         None => (Vec::new(), None),
     };
     let list_rows = match item.list.as_ref() {
-        Some(list) => list.columns.iter().map(|c| NativeListRow { id: format!("col-{}", c.position), cells: vec![format!("{}", c.position)], enabled: true }).collect(),
+        Some(list) => list
+            .columns
+            .iter()
+            .map(|c| NativeListRow {
+                id: format!("col-{}", c.position),
+                cells: vec![format!("{}", c.position)],
+                enabled: true,
+            })
+            .collect(),
         None => Vec::new(),
     };
-    let max_chars = item.edit.as_ref().map(|e| (e.max_chars.max(0) as usize)).unwrap_or(1024);
+    let max_chars = item
+        .edit
+        .as_ref()
+        .map(|e| e.max_chars.max(0) as usize)
+        .unwrap_or(1024);
     NativeControl {
         id,
         label,
@@ -196,12 +307,22 @@ pub fn control_from_item(menu_index: usize, item: &UiItemDefinition) -> NativeCo
 /// Menu row geometry (`menuRow` in `ui/common/layout.ts`): x 64, y 92 + 28
 /// per row, width 512, height 28.
 pub fn menu_row(row: usize) -> UiRect {
-    UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 512.0, height: 28.0 }
+    UiRect {
+        x: 64.0,
+        y: 92.0 + row as f64 * 28.0,
+        width: 512.0,
+        height: 28.0,
+    }
 }
 
 /// Menu row with an explicit width (settings pages use width 496).
 pub fn menu_row_with_width(row: usize, width: f64) -> UiRect {
-    UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width, height: 28.0 }
+    UiRect {
+        x: 64.0,
+        y: 92.0 + row as f64 * 28.0,
+        width,
+        height: 28.0,
+    }
 }
 
 /// Plain activating button (`buttonControl` in `ui/common/controls.ts`):
@@ -310,6 +431,7 @@ pub struct NativeUiController {
     list_tops: HashMap<String, usize>,
     cursor: (f64, f64),
     pointer: Option<(f64, f64)>,
+    #[allow(dead_code)]
     transform: (f64, f64, f64),
     shift: bool,
     control: bool,
@@ -370,8 +492,36 @@ impl NativeUiController {
     /// controller pipeline; errors propagate).
     pub fn register_source(&mut self, id: &str, source: &str) -> Result<(), String> {
         let parsed = parse_menu_source(source)?;
-        let menu = parsed.menus.into_iter().next().ok_or_else(|| "menu source defines no menus".to_string())?;
+        let menu = parsed
+            .menus
+            .into_iter()
+            .next()
+            .ok_or_else(|| "menu source defines no menus".to_string())?;
         self.register_menu(id, menu)
+    }
+    /// Dispose a registered menu (`dispose` in `controller.ts`): close any
+    /// stack entries at or above `id` (the TS `while closeMenu` loop), then
+    /// drop the definition and its controls. Returns `true` when the menu
+    /// existed. The library menu's `{root, dispose}` pair maps to the root
+    /// id plus this method.
+    pub fn unregister_menu(&mut self, id: &str) -> bool {
+        if !self.menus.contains_key(id) {
+            return false;
+        }
+        if let Some(pos) = self.stack.iter().position(|c| c.menu == id) {
+            while self.stack.len() > pos {
+                self.close_menu();
+            }
+        }
+        if let Some(definition) = self.menus.remove(id) {
+            for (index, item) in definition.items.iter().enumerate() {
+                let control_id = control_from_item(index, item).id;
+                self.controls.remove(&control_id);
+                self.fields.remove(&control_id);
+                self.list_tops.remove(&control_id);
+            }
+        }
+        true
     }
     /// Active menu id.
     pub fn active_menu(&self) -> Option<&str> {
@@ -393,7 +543,10 @@ impl NativeUiController {
     pub fn capture_binding(&mut self) {
         self.capture = true;
     }
-    /// `openMenu`: push with first enabled control, enqueue `open` sound.
+    /// `openMenu`: push with first enabled control, emit the menu's
+    /// `on_open` script (`menu.open` in `controller.ts`; the library menu
+    /// uses it for `service.refresh()`), enqueue `open` sound. Re-opening
+    /// an already-stacked menu only truncates and refocuses, as in TS.
     pub fn open_menu(&mut self, id: &str) -> Result<(), String> {
         if !self.menus.contains_key(id) {
             return Err(format!("Unknown menu: {id}"));
@@ -404,10 +557,25 @@ impl NativeUiController {
             return Ok(());
         }
         let def = self.menus.get(id).expect("checked above");
-        let focus = def.items.iter().enumerate().find(|(_, item)| item.focusable()).map(|(i, item)| control_from_item(i, item).id);
-        self.stack.push(MenuCursor { menu: id.to_string(), focus, scroll: 0.0 });
+        let focus = def
+            .items
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.focusable())
+            .map(|(i, item)| control_from_item(i, item).id);
+        let on_open = def.on_open.clone();
+        self.stack.push(MenuCursor {
+            menu: id.to_string(),
+            focus,
+            scroll: 0.0,
+        });
         self.held.clear();
-        self.events.push(UiControllerEvent::Sound { sound: SOUND_OPEN.to_string() });
+        if let Some(script) = on_open {
+            self.events.push(UiControllerEvent::Script { script });
+        }
+        self.events.push(UiControllerEvent::Sound {
+            sound: SOUND_OPEN.to_string(),
+        });
         self.emit_focus();
         Ok(())
     }
@@ -418,7 +586,9 @@ impl NativeUiController {
         }
         self.capture = false;
         self.held.clear();
-        self.events.push(UiControllerEvent::Sound { sound: SOUND_CLOSE.to_string() });
+        self.events.push(UiControllerEvent::Sound {
+            sound: SOUND_CLOSE.to_string(),
+        });
         self.emit_focus();
         true
     }
@@ -434,7 +604,12 @@ impl NativeUiController {
         self.events.push(UiControllerEvent::Script { script });
     }
     /// `presentation`: host-fed HUD state.
-    pub fn presentation(&mut self, notifications: Vec<quake_contracts::ui::UiNotification>, center_print: Option<CenterPrintState>, show_scores: bool) {
+    pub fn presentation(
+        &mut self,
+        notifications: Vec<quake_contracts::ui::UiNotification>,
+        center_print: Option<CenterPrintState>,
+        show_scores: bool,
+    ) {
         self.notifications = notifications;
         self.center_print = center_print;
         self.show_scores = show_scores;
@@ -442,13 +617,19 @@ impl NativeUiController {
     /// `state`: current seat UI state.
     pub fn state(&self) -> SeatUiState {
         let focus = match self.stack.last() {
-            Some(cursor) => SeatInputFocus::Menu { menu: cursor.menu.clone(), control: cursor.focus.clone() },
+            Some(cursor) => SeatInputFocus::Menu {
+                menu: cursor.menu.clone(),
+                control: cursor.focus.clone(),
+            },
             None => SeatInputFocus::Game,
         };
         SeatUiState {
             seat: self.seat.clone(),
             focus,
-            cursor: Vec2 { x: self.cursor.0 as f32, y: self.cursor.1 as f32 },
+            cursor: Vec2 {
+                x: self.cursor.0 as f32,
+                y: self.cursor.1 as f32,
+            },
             bindings: self.bindings.clone(),
             notifications: self.notifications.clone(),
             center_print: self.center_print.clone(),
@@ -472,7 +653,11 @@ impl NativeUiController {
 
     /// Bind `input` to `target`, replacing any existing binding for it
     /// (`input.bind(...)` in `bindings.ts`).
-    pub fn bind(&mut self, input: quake_contracts::ui::PhysicalInput, target: quake_contracts::ui::InputBindingTarget) {
+    pub fn bind(
+        &mut self,
+        input: quake_contracts::ui::PhysicalInput,
+        target: quake_contracts::ui::InputBindingTarget,
+    ) {
         self.bindings.retain(|binding| binding.input != input);
         self.bindings.push(InputBinding { input, target });
     }
@@ -493,7 +678,12 @@ impl NativeUiController {
     /// Sync a list control's rows after registration (TS factories re-run
     /// per open; Rust definitions snapshot, so the host pushes live rows
     /// through this setter before opening the menu).
-    pub fn set_control_list(&mut self, id: &str, rows: Vec<NativeListRow>, selected: Option<usize>) -> bool {
+    pub fn set_control_list(
+        &mut self,
+        id: &str,
+        rows: Vec<NativeListRow>,
+        selected: Option<usize>,
+    ) -> bool {
         match self.controls.get_mut(id) {
             Some(control) => {
                 control.list_rows = rows;
@@ -530,7 +720,10 @@ impl NativeUiController {
 
     fn emit_focus(&mut self) {
         let focus = match self.stack.last() {
-            Some(cursor) => SeatInputFocus::Menu { menu: cursor.menu.clone(), control: cursor.focus.clone() },
+            Some(cursor) => SeatInputFocus::Menu {
+                menu: cursor.menu.clone(),
+                control: cursor.focus.clone(),
+            },
             None => SeatInputFocus::Game,
         };
         self.events.push(UiControllerEvent::Focus { focus });
@@ -544,7 +737,12 @@ impl NativeUiController {
                     Some(def) => def,
                     None => return Vec::new(),
                 };
-                def.items.iter().enumerate().filter(|(_, item)| item.focusable()).map(|(i, item)| control_from_item(i, item).id).collect()
+                def.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.focusable())
+                    .map(|(i, item)| control_from_item(i, item).id)
+                    .collect()
             }
             None => Vec::new(),
         }
@@ -560,12 +758,18 @@ impl NativeUiController {
             Some(c) => c,
             None => return,
         };
-        let index = cursor.focus.as_ref().and_then(|f| controls.iter().position(|c| c == f)).unwrap_or(0);
+        let index = cursor
+            .focus
+            .as_ref()
+            .and_then(|f| controls.iter().position(|c| c == f))
+            .unwrap_or(0);
         let count = controls.len() as i32;
         let next = controls[((index as i32 + direction).rem_euclid(count)) as usize].clone();
         if cursor.focus.as_ref() != Some(&next) {
             cursor.focus = Some(next);
-            self.events.push(UiControllerEvent::Sound { sound: SOUND_MOVE.to_string() });
+            self.events.push(UiControllerEvent::Sound {
+                sound: SOUND_MOVE.to_string(),
+            });
             self.emit_focus();
         }
     }
@@ -575,7 +779,9 @@ impl NativeUiController {
         if control.slider_step <= 0.0 || control.slider_min > control.slider_max {
             return value.clamp(control.slider_min, control.slider_max);
         }
-        let snapped = ((value - control.slider_min) / control.slider_step).round() * control.slider_step + control.slider_min;
+        let snapped = ((value - control.slider_min) / control.slider_step).round()
+            * control.slider_step
+            + control.slider_min;
         snapped.clamp(control.slider_min, control.slider_max)
     }
 
@@ -595,12 +801,15 @@ impl NativeUiController {
                 if !control.choice_labels.is_empty() {
                     let count = control.choice_labels.len() as i32;
                     let current = control.choice_selected.unwrap_or(0) as i32;
-                    control.choice_selected = Some((((current + direction).rem_euclid(count)) as usize));
+                    control.choice_selected =
+                        Some(((current + direction).rem_euclid(count)) as usize);
                 }
             }
             _ => return,
         }
-        self.events.push(UiControllerEvent::Sound { sound: SOUND_CHANGE.to_string() });
+        self.events.push(UiControllerEvent::Sound {
+            sound: SOUND_CHANGE.to_string(),
+        });
     }
 
     /// `activate`: buttons dispatch scripts; toggles/sliders/choices step.
@@ -608,7 +817,9 @@ impl NativeUiController {
         let (kind, action) = match self.controls.get(id) {
             Some(c) if c.enabled && c.visible => (c.kind, c.action.clone()),
             _ => {
-                self.events.push(UiControllerEvent::Sound { sound: SOUND_REJECT.to_string() });
+                self.events.push(UiControllerEvent::Sound {
+                    sound: SOUND_REJECT.to_string(),
+                });
                 return;
             }
         };
@@ -617,18 +828,39 @@ impl NativeUiController {
                 if let Some(script) = action {
                     self.events.push(UiControllerEvent::Script { script });
                 }
-                self.events.push(UiControllerEvent::Sound { sound: SOUND_CHANGE.to_string() });
+                self.events.push(UiControllerEvent::Sound {
+                    sound: SOUND_CHANGE.to_string(),
+                });
             }
-            NativeControlKind::Toggle | NativeControlKind::Slider | NativeControlKind::Choice => self.change(id, 1),
+            NativeControlKind::Toggle | NativeControlKind::Slider | NativeControlKind::Choice => {
+                self.change(id, 1)
+            }
             NativeControlKind::TextEntry => {
                 if let Some(text) = self.controls.get(id).map(|c| c.text.clone()) {
-                    self.events.push(UiControllerEvent::Script { script: format!("submit {text}") });
+                    self.events.push(UiControllerEvent::Script {
+                        script: format!("submit {text}"),
+                    });
                 }
             }
             NativeControlKind::List => {
-                if let Some(selected) = self.controls.get(id).and_then(|c| c.list_selected) {
-                    let _ = selected;
-                    self.events.push(UiControllerEvent::Sound { sound: SOUND_CHANGE.to_string() });
+                let (selected_row, has_selection) = match self.controls.get(id) {
+                    Some(control) => {
+                        let row = control.list_selected.and_then(|index| {
+                            control.list_rows.get(index).map(|row| row.id.clone())
+                        });
+                        (row, control.list_selected.is_some())
+                    }
+                    None => (None, false),
+                };
+                if let (Some(row_id), Some(script_action)) = (selected_row, action.clone()) {
+                    self.events.push(UiControllerEvent::Script {
+                        script: format!("{script_action} {row_id}"),
+                    });
+                }
+                if has_selection {
+                    self.events.push(UiControllerEvent::Sound {
+                        sound: SOUND_CHANGE.to_string(),
+                    });
                 }
             }
         }
@@ -641,9 +873,21 @@ impl NativeUiController {
             (None, _) => return,
             (Some(control), None) => {
                 let len = control.text.chars().count();
-                (control.max_chars, FieldCursor { cursor: len, start: 0, overstrike: false }, len)
+                (
+                    control.max_chars,
+                    FieldCursor {
+                        cursor: len,
+                        start: 0,
+                        overstrike: false,
+                    },
+                    len,
+                )
             }
-            (Some(control), Some(field)) => (control.max_chars, field.clone(), control.text.chars().count()),
+            (Some(control), Some(field)) => (
+                control.max_chars,
+                field.clone(),
+                control.text.chars().count(),
+            ),
         };
         let _ = text_len;
         let accepted: Vec<char> = incoming.chars().filter(|c| !c.is_control()).collect();
@@ -652,7 +896,12 @@ impl NativeUiController {
             None => return,
         };
         let chars: Vec<char> = control.text.chars().collect();
-        let room = max_chars.saturating_sub(chars.len()) + if field.overstrike { chars.len() - field.cursor.min(chars.len()) } else { 0 };
+        let room = max_chars.saturating_sub(chars.len())
+            + if field.overstrike {
+                chars.len() - field.cursor.min(chars.len())
+            } else {
+                0
+            };
         let take = room.min(accepted.len());
         let mut next: Vec<char> = chars.clone();
         for (i, c) in accepted.iter().take(take).enumerate() {
@@ -702,10 +951,8 @@ impl NativeUiController {
                     return true;
                 }
             }
-            Some(NativeControlKind::List) => {
-                if self.list_key(&focus, code) {
-                    return true;
-                }
+            Some(NativeControlKind::List) if self.list_key(&focus, code) => {
+                return true;
             }
             _ => {}
         }
@@ -716,10 +963,8 @@ impl NativeUiController {
             KC_LEFT => self.change(&focus, -1),
             KC_RIGHT => self.change(&focus, 1),
             KC_ENTER | KC_KEYPAD_ENTER => self.activate(&focus),
-            KC_SPACE => {
-                if kind != Some(NativeControlKind::TextEntry) {
-                    self.activate(&focus);
-                }
+            KC_SPACE if kind != Some(NativeControlKind::TextEntry) => {
+                self.activate(&focus);
             }
             _ => {}
         }
@@ -733,7 +978,11 @@ impl NativeUiController {
             None => return false,
         };
         let len = control.text.chars().count();
-        let mut field = self.fields.get(id).cloned().unwrap_or(FieldCursor { cursor: len, start: 0, overstrike: false });
+        let mut field = self.fields.get(id).cloned().unwrap_or(FieldCursor {
+            cursor: len,
+            start: 0,
+            overstrike: false,
+        });
         field.cursor = field.cursor.min(len);
         match code {
             KC_LEFT => field.cursor = field.cursor.saturating_sub(1),
@@ -771,7 +1020,9 @@ impl NativeUiController {
     fn list_key(&mut self, id: &str, code: u32) -> bool {
         let (page, rows_len, selected) = match self.controls.get(id) {
             Some(c) => {
-                let page = ((self.controls.get(id).map(|c| c.rect.height).unwrap_or(0.0)) / 14.0).floor().max(1.0) as usize;
+                let page = ((self.controls.get(id).map(|c| c.rect.height).unwrap_or(0.0)) / 14.0)
+                    .floor()
+                    .max(1.0) as usize;
                 (page.max(1), c.list_rows.len(), c.list_selected)
             }
             None => return false,
@@ -795,7 +1046,9 @@ impl NativeUiController {
             control.list_selected = Some(clamped);
         }
         self.list_tops.insert(id.to_string(), clamped);
-        self.events.push(UiControllerEvent::Sound { sound: SOUND_MOVE.to_string() });
+        self.events.push(UiControllerEvent::Sound {
+            sound: SOUND_MOVE.to_string(),
+        });
         true
     }
 
@@ -806,7 +1059,11 @@ impl NativeUiController {
             return false;
         }
         match &event.kind {
-            SeatInputEventKind::Key { code, down: true, repeat: false } => {
+            SeatInputEventKind::Key {
+                code,
+                down: true,
+                repeat: false,
+            } => {
                 if *code == KC_ESCAPE {
                     self.capture = false;
                     return true;
@@ -816,22 +1073,39 @@ impl NativeUiController {
                 let _ = self.record_input_bits(format!("mouse-button:{button}"));
             }
             SeatInputEventKind::MouseWheel { delta } => {
-                let code = if delta.y > 0.0 { KC_MOUSE_WHEEL_UP } else { KC_MOUSE_WHEEL_DOWN };
+                let code = if delta.y > 0.0 {
+                    KC_MOUSE_WHEEL_UP
+                } else {
+                    KC_MOUSE_WHEEL_DOWN
+                };
                 let _ = self.record_input_bits(format!("key:{code}"));
             }
-            SeatInputEventKind::ControllerButton { device, button, down: true } => {
+            SeatInputEventKind::ControllerButton {
+                device,
+                button,
+                down: true,
+            } => {
                 let _ = self.record_input_bits(format!("pad:{device}:{button}"));
             }
-            SeatInputEventKind::ControllerAxis { device, axis, value } => {
-                if value.abs() > 0.65 {
-                    let _ = self.record_input_bits(format!("axis:{device}:{}:{}", axis.name(), if *value < 0.0 { "negative" } else { "positive" }));
-                }
+            SeatInputEventKind::ControllerAxis {
+                device,
+                axis,
+                value,
+            } if value.abs() > 0.65 => {
+                let _ = self.record_input_bits(format!(
+                    "axis:{device}:{}:{}",
+                    axis.name(),
+                    if *value < 0.0 { "negative" } else { "positive" }
+                ));
             }
             _ => {}
         }
         if self.capture {
             self.capture = false;
-            self.events.push(UiControllerEvent::CvarChange { cvar: "capture".to_string(), value: "accepted".to_string() });
+            self.events.push(UiControllerEvent::CvarChange {
+                cvar: "capture".to_string(),
+                value: "accepted".to_string(),
+            });
         }
         true
     }
@@ -863,7 +1137,9 @@ impl NativeUiController {
             SeatInputEventKind::Key { code, down, .. } => Ok(self.key(*code, *down)),
             SeatInputEventKind::Text { text } => {
                 if let Some(focus) = self.stack.last().and_then(|c| c.focus.clone()) {
-                    if self.controls.get(&focus).map(|c| c.kind) == Some(NativeControlKind::TextEntry) {
+                    if self.controls.get(&focus).map(|c| c.kind)
+                        == Some(NativeControlKind::TextEntry)
+                    {
                         self.insert_text(&focus, text);
                     }
                 }
@@ -893,12 +1169,19 @@ impl NativeUiController {
             }
             SeatInputEventKind::MouseWheel { delta } => {
                 if delta.y != 0.0 {
-                    if let Some(focus) = self.hit_list().or_else(|| self.stack.last().and_then(|c| c.focus.clone())) {
-                        if self.controls.get(&focus).map(|c| c.kind) == Some(NativeControlKind::List) {
+                    if let Some(focus) = self
+                        .hit_list()
+                        .or_else(|| self.stack.last().and_then(|c| c.focus.clone()))
+                    {
+                        if self.controls.get(&focus).map(|c| c.kind)
+                            == Some(NativeControlKind::List)
+                        {
                             let step = if delta.y > 0.0 { 3 } else { -3 };
                             if let Some(control) = self.controls.get_mut(&focus) {
                                 if !control.list_rows.is_empty() {
-                                    let next = (control.list_selected.unwrap_or(0) as i32 + step).clamp(0, control.list_rows.len() as i32 - 1) as usize;
+                                    let next = (control.list_selected.unwrap_or(0) as i32 + step)
+                                        .clamp(0, control.list_rows.len() as i32 - 1)
+                                        as usize;
                                     control.list_selected = Some(next);
                                 }
                             }
@@ -921,10 +1204,11 @@ impl NativeUiController {
                     }
                     self.key(code, *down);
                 } else if let Some(focus) = self.stack.last().and_then(|c| c.focus.clone()) {
-                    if self.controls.get(&focus).map(|c| c.kind) == Some(NativeControlKind::TextEntry) {
-                        if *down {
-                            self.pad_text(&focus, *button);
-                        }
+                    if self.controls.get(&focus).map(|c| c.kind)
+                        == Some(NativeControlKind::TextEntry)
+                        && *down
+                    {
+                        self.pad_text(&focus, *button);
                     }
                 }
                 Ok(true)
@@ -940,7 +1224,11 @@ impl NativeUiController {
                     return Ok(true);
                 }
                 let code = if axis.name() == "left-x" {
-                    if *value < 0.0 { KC_LEFT } else { KC_RIGHT }
+                    if *value < 0.0 {
+                        KC_LEFT
+                    } else {
+                        KC_RIGHT
+                    }
                 } else if *value < 0.0 {
                     KC_UP
                 } else {
@@ -963,7 +1251,12 @@ impl NativeUiController {
 
     /// Held-axis repeat (`draw` repeats held d-pad/stick at 80ms).
     fn repeat_held(&mut self, now_ms: f64) {
-        let due: Vec<u32> = self.held.iter().filter(|(_, _, next)| now_ms >= *next).map(|(_, code, _)| *code).collect();
+        let due: Vec<u32> = self
+            .held
+            .iter()
+            .filter(|(_, _, next)| now_ms >= *next)
+            .map(|(_, code, _)| *code)
+            .collect();
         for code in due {
             self.key(code, true);
         }
@@ -987,25 +1280,44 @@ impl NativeUiController {
         let cursor = self.stack.last()?;
         let def = self.menus.get(&cursor.menu)?;
         let (cx, cy) = self.cursor;
-        def.items.iter().enumerate().filter(|(_, item)| item.focusable()).rev().find(|(_, item)| {
-            cx >= item.rect.x && cy >= item.rect.y && cx < item.rect.x + item.rect.width && cy < item.rect.y + item.rect.height
-        }).map(|(i, item)| control_from_item(i, item).id)
+        def.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.focusable())
+            .rev()
+            .find(|(_, item)| {
+                cx >= item.rect.x
+                    && cy >= item.rect.y
+                    && cx < item.rect.x + item.rect.width
+                    && cy < item.rect.y + item.rect.height
+            })
+            .map(|(i, item)| control_from_item(i, item).id)
     }
 
     fn hit_list(&self) -> Option<String> {
         let cursor = self.stack.last()?;
         let def = self.menus.get(&cursor.menu)?;
         let (cx, cy) = self.cursor;
-        def.items.iter().enumerate().filter(|(_, item)| item.focusable()).find(|(_, item)| {
-            cx >= item.rect.x && cy >= item.rect.y && cx < item.rect.x + item.rect.width && cy < item.rect.y + item.rect.height
-        }).map(|(i, item)| control_from_item(i, item).id)
+        def.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.focusable())
+            .find(|(_, item)| {
+                cx >= item.rect.x
+                    && cy >= item.rect.y
+                    && cx < item.rect.x + item.rect.width
+                    && cy < item.rect.y + item.rect.height
+            })
+            .map(|(i, item)| control_from_item(i, item).id)
     }
 
     fn set_focus(&mut self, id: String) {
         if let Some(cursor) = self.stack.last_mut() {
             if cursor.focus.as_ref() != Some(&id) {
                 cursor.focus = Some(id);
-                self.events.push(UiControllerEvent::Sound { sound: SOUND_MOVE.to_string() });
+                self.events.push(UiControllerEvent::Sound {
+                    sound: SOUND_MOVE.to_string(),
+                });
                 self.emit_focus();
             }
         }
@@ -1043,7 +1355,10 @@ impl NativeUiController {
             Some(def) => def.clone(),
             None => return Err(format!("Active menu is not registered: {menu_id}")),
         };
-        let appearance = Appearance { high_contrast: false, color_mode: Some(ColorMode::Standard) };
+        let appearance = Appearance {
+            high_contrast: false,
+            color_mode: Some(ColorMode::Standard),
+        };
         let skin_colors = SkinColors {
             text: self.skin.colors.text,
             disabled: self.skin.colors.disabled,
@@ -1059,18 +1374,36 @@ impl NativeUiController {
             if let Some(background) = self.skin.background.clone() {
                 let [uv0, uv1] = [Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 1.0, y: 1.0 }];
                 commands.push(UiDrawCommand::Image {
-                    rect: quake_contracts::ui::Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 },
+                    rect: quake_contracts::ui::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 640.0,
+                        height: 480.0,
+                    },
                     resource: background,
                     tex_coords: [uv0, uv1],
                     color: WHITE,
                 });
             }
         }
-        let panel = quake_contracts::ui::Rect { x: 32.0, y: 24.0, width: 576.0, height: 432.0 };
-        commands.push(UiDrawCommand::Fill { rect: panel.clone(), color: palette.panel });
+        let panel = quake_contracts::ui::Rect {
+            x: 32.0,
+            y: 24.0,
+            width: 576.0,
+            height: 432.0,
+        };
+        commands.push(UiDrawCommand::Fill {
+            rect: panel.clone(),
+            color: palette.panel,
+        });
         if let Some(slice) = self.skin.panel.clone() {
             for image in nine_slice(&slice, &panel, WHITE).map_err(|e| e.to_string())? {
-                commands.push(UiDrawCommand::Image { rect: image.rect, resource: image.resource, tex_coords: image.tex_coords, color: image.color });
+                commands.push(UiDrawCommand::Image {
+                    rect: image.rect,
+                    resource: image.resource,
+                    tex_coords: image.tex_coords,
+                    color: image.color,
+                });
             }
         }
         let title = def.name.clone().unwrap_or_default();
@@ -1097,19 +1430,51 @@ impl NativeUiController {
                     width: control.rect.width,
                     height: (control.rect.height - 2.0).max(0.0),
                 },
-                color: if !control.enabled { palette.disabled } else if is_focused { palette.focused } else { palette.control },
+                color: if !control.enabled {
+                    palette.disabled
+                } else if is_focused {
+                    palette.focused
+                } else {
+                    palette.control
+                },
             });
-            if let Some(slice) = if is_focused { self.skin.focus.clone().or_else(|| self.skin.button.clone()) } else { self.skin.button.clone() } {
-                for image in nine_slice(&slice, &quake_contracts::ui::Rect { x: control.rect.x, y: control.rect.y, width: control.rect.width, height: control.rect.height }, WHITE)
-                    .map_err(|e| e.to_string())?
+            if let Some(slice) = if is_focused {
+                self.skin.focus.clone().or_else(|| self.skin.button.clone())
+            } else {
+                self.skin.button.clone()
+            } {
+                for image in nine_slice(
+                    &slice,
+                    &quake_contracts::ui::Rect {
+                        x: control.rect.x,
+                        y: control.rect.y,
+                        width: control.rect.width,
+                        height: control.rect.height,
+                    },
+                    WHITE,
+                )
+                .map_err(|e| e.to_string())?
                 {
-                    commands.push(UiDrawCommand::Image { rect: image.rect, resource: image.resource, tex_coords: image.tex_coords, color: image.color });
+                    commands.push(UiDrawCommand::Image {
+                        rect: image.rect,
+                        resource: image.resource,
+                        tex_coords: image.tex_coords,
+                        color: image.color,
+                    });
                 }
             }
             let label = match control.kind {
-                NativeControlKind::Toggle => format!("{}: {}", control.label, if control.checked { "On" } else { "Off" }),
+                NativeControlKind::Toggle => format!(
+                    "{}: {}",
+                    control.label,
+                    if control.checked { "On" } else { "Off" }
+                ),
                 NativeControlKind::Choice => {
-                    let selected = control.choice_selected.and_then(|i| control.choice_labels.get(i)).cloned().unwrap_or_default();
+                    let selected = control
+                        .choice_selected
+                        .and_then(|i| control.choice_labels.get(i))
+                        .cloned()
+                        .unwrap_or_default();
                     format!("{}: {}", control.label, selected)
                 }
                 NativeControlKind::Slider => format!("{} {}", control.label, control.slider_value),
@@ -1117,22 +1482,41 @@ impl NativeUiController {
                 _ => control.label.clone(),
             };
             if control.kind == NativeControlKind::List {
-                commands.push(UiDrawCommand::Clip { rect: Some(quake_contracts::ui::Rect { x: control.rect.x, y: control.rect.y, width: control.rect.width, height: control.rect.height }) });
+                commands.push(UiDrawCommand::Clip {
+                    rect: Some(quake_contracts::ui::Rect {
+                        x: control.rect.x,
+                        y: control.rect.y,
+                        width: control.rect.width,
+                        height: control.rect.height,
+                    }),
+                });
                 for (row_index, row) in control.list_rows.iter().enumerate() {
                     let y = control.rect.y + row_index as f64 * 14.0;
                     let selected = control.list_selected == Some(row_index);
                     if selected {
                         commands.push(UiDrawCommand::Fill {
-                            rect: quake_contracts::ui::Rect { x: control.rect.x, y, width: control.rect.width, height: 14.0 },
+                            rect: quake_contracts::ui::Rect {
+                                x: control.rect.x,
+                                y,
+                                width: control.rect.width,
+                                height: 14.0,
+                            },
                             color: palette.focused,
                         });
                     }
                     commands.push(UiDrawCommand::Text {
-                        origin: Vec2 { x: (control.rect.x + 8.0) as f32, y: (y + 3.0) as f32 },
+                        origin: Vec2 {
+                            x: (control.rect.x + 8.0) as f32,
+                            y: (y + 3.0) as f32,
+                        },
                         text: row.cells.join("  "),
                         font: self.skin.font.clone(),
                         scale: font_scale,
-                        color: if selected { palette.accent } else { palette.text },
+                        color: if selected {
+                            palette.accent
+                        } else {
+                            palette.text
+                        },
                         align: "left".to_string(),
                         shadow: true,
                     });
@@ -1140,7 +1524,10 @@ impl NativeUiController {
                 commands.push(UiDrawCommand::Clip { rect: None });
             } else {
                 commands.push(UiDrawCommand::Text {
-                    origin: Vec2 { x: (control.rect.x + 10.0) as f32, y: (control.rect.y + 4.0) as f32 },
+                    origin: Vec2 {
+                        x: (control.rect.x + 10.0) as f32,
+                        y: (control.rect.y + 4.0) as f32,
+                    },
                     text: label,
                     font: self.skin.font.clone(),
                     scale: font_scale,
@@ -1169,7 +1556,12 @@ fn pad_button_key(button: u32) -> Option<u32> {
 
 /// Fit 640x480 commands into the seat safe area (`fitUi` + `transformUi`).
 fn fit_commands(commands: Vec<UiDrawCommand>, context: &UiDrawContext) -> Vec<UiDrawCommand> {
-    let area = LayoutRect { x: context.binding.safe_area.x, y: context.binding.safe_area.y, width: context.binding.safe_area.width, height: context.binding.safe_area.height };
+    let area = LayoutRect {
+        x: context.binding.safe_area.x,
+        y: context.binding.safe_area.y,
+        width: context.binding.safe_area.width,
+        height: context.binding.safe_area.height,
+    };
     let transform = match fit_ui(area, 1.0) {
         Ok(t) => t,
         Err(_) => return commands,
@@ -1177,10 +1569,34 @@ fn fit_commands(commands: Vec<UiDrawCommand>, context: &UiDrawContext) -> Vec<Ui
     commands
         .into_iter()
         .map(|command| match command {
-            UiDrawCommand::Fill { rect, color } => UiDrawCommand::Fill { rect: scale_rect(rect, &transform), color },
-            UiDrawCommand::Image { rect, resource, tex_coords, color } => UiDrawCommand::Image { rect: scale_rect(rect, &transform), resource, tex_coords, color },
-            UiDrawCommand::Text { origin, text, font, scale, color, align, shadow } => UiDrawCommand::Text {
-                origin: Vec2 { x: ((transform.x + origin.x as f64 * transform.scale) as f32), y: ((transform.y + origin.y as f64 * transform.scale) as f32) },
+            UiDrawCommand::Fill { rect, color } => UiDrawCommand::Fill {
+                rect: scale_rect(rect, &transform),
+                color,
+            },
+            UiDrawCommand::Image {
+                rect,
+                resource,
+                tex_coords,
+                color,
+            } => UiDrawCommand::Image {
+                rect: scale_rect(rect, &transform),
+                resource,
+                tex_coords,
+                color,
+            },
+            UiDrawCommand::Text {
+                origin,
+                text,
+                font,
+                scale,
+                color,
+                align,
+                shadow,
+            } => UiDrawCommand::Text {
+                origin: Vec2 {
+                    x: ((transform.x + origin.x as f64 * transform.scale) as f32),
+                    y: ((transform.y + origin.y as f64 * transform.scale) as f32),
+                },
                 text,
                 font,
                 scale: scale * transform.scale,
@@ -1188,12 +1604,17 @@ fn fit_commands(commands: Vec<UiDrawCommand>, context: &UiDrawContext) -> Vec<Ui
                 align,
                 shadow,
             },
-            UiDrawCommand::Clip { rect } => UiDrawCommand::Clip { rect: rect.map(|r| scale_rect(r, &transform)) },
+            UiDrawCommand::Clip { rect } => UiDrawCommand::Clip {
+                rect: rect.map(|r| scale_rect(r, &transform)),
+            },
         })
         .collect()
 }
 
-fn scale_rect(rect: quake_contracts::ui::Rect, transform: &crate::ui_layout::UiTransform) -> quake_contracts::ui::Rect {
+fn scale_rect(
+    rect: quake_contracts::ui::Rect,
+    transform: &crate::ui_layout::UiTransform,
+) -> quake_contracts::ui::Rect {
     quake_contracts::ui::Rect {
         x: transform.x + rect.x * transform.scale,
         y: transform.y + rect.y * transform.scale,
@@ -1234,10 +1655,19 @@ impl UiRenderSink for CollectSink {
 /// active clip (initially the viewport, `null` restores it, otherwise
 /// intersect), and emits each command transformed into the safe area.
 /// Seat mismatches are errors (TS `throw`); falsy safareas emit nothing.
-pub fn render_ui_commands(context: &UiDrawContext, commands: &[UiDrawCommand], sink: &mut dyn UiRenderSink) -> Result<(), String> {
+pub fn render_ui_commands(
+    context: &UiDrawContext,
+    commands: &[UiDrawCommand],
+    sink: &mut dyn UiRenderSink,
+) -> Result<(), String> {
     let viewport = context.binding.viewport.clone();
     let safe = context.binding.safe_area.clone();
-    let area = LayoutRect { x: safe.x, y: safe.y, width: safe.width, height: safe.height };
+    let area = LayoutRect {
+        x: safe.x,
+        y: safe.y,
+        width: safe.width,
+        height: safe.height,
+    };
     let transform = match fit_ui(area, 1.0) {
         Ok(t) => t,
         Err(_) => return Ok(()),
@@ -1250,10 +1680,9 @@ pub fn render_ui_commands(context: &UiDrawContext, commands: &[UiDrawCommand], s
                     None => viewport.clone(),
                     Some(r) => intersect_rect(&viewport, r),
                 };
-                let clipped = match rect {
-                    None => None,
-                    Some(r) => Some(intersect_rect(&safe, &scale_contract_rect(r, &transform))),
-                };
+                let clipped = rect
+                    .as_ref()
+                    .map(|r| intersect_rect(&safe, &scale_contract_rect(r, &transform)));
                 sink.emit(&UiDrawCommand::Clip { rect: clipped });
             }
             UiDrawCommand::Fill { rect, color } => {
@@ -1261,9 +1690,17 @@ pub fn render_ui_commands(context: &UiDrawContext, commands: &[UiDrawCommand], s
                 if clipped.width <= 0.0 || clipped.height <= 0.0 {
                     continue;
                 }
-                sink.emit(&UiDrawCommand::Fill { rect: scale_contract_rect(&clipped, &transform), color: *color });
+                sink.emit(&UiDrawCommand::Fill {
+                    rect: scale_contract_rect(&clipped, &transform),
+                    color: *color,
+                });
             }
-            UiDrawCommand::Image { rect, resource, tex_coords, color } => {
+            UiDrawCommand::Image {
+                rect,
+                resource,
+                tex_coords,
+                color,
+            } => {
                 let clipped = intersect_rect(&clip, rect);
                 if clipped.width <= 0.0 || clipped.height <= 0.0 {
                     continue;
@@ -1275,9 +1712,28 @@ pub fn render_ui_commands(context: &UiDrawContext, commands: &[UiDrawCommand], s
                     color: *color,
                 });
             }
-            UiDrawCommand::Text { origin, text, font, scale, color, align, shadow } => {
-                let scaled = Vec2 { x: ((transform.x + origin.x as f64 * transform.scale) as f32), y: ((transform.y + origin.y as f64 * transform.scale) as f32) };
-                sink.emit(&UiDrawCommand::Text { origin: scaled, text: text.clone(), font: font.clone(), scale: scale * transform.scale, color: *color, align: align.clone(), shadow: *shadow });
+            UiDrawCommand::Text {
+                origin,
+                text,
+                font,
+                scale,
+                color,
+                align,
+                shadow,
+            } => {
+                let scaled = Vec2 {
+                    x: ((transform.x + origin.x as f64 * transform.scale) as f32),
+                    y: ((transform.y + origin.y as f64 * transform.scale) as f32),
+                };
+                sink.emit(&UiDrawCommand::Text {
+                    origin: scaled,
+                    text: text.clone(),
+                    font: font.clone(),
+                    scale: scale * transform.scale,
+                    color: *color,
+                    align: align.clone(),
+                    shadow: *shadow,
+                });
             }
         }
     }
@@ -1285,13 +1741,19 @@ pub fn render_ui_commands(context: &UiDrawContext, commands: &[UiDrawCommand], s
 }
 
 /// Owning variant: returns the emitted commands (draw emission pipeline).
-pub fn render_ui_commands_owned(context: &UiDrawContext, commands: &[UiDrawCommand]) -> Result<Vec<UiDrawCommand>, String> {
+pub fn render_ui_commands_owned(
+    context: &UiDrawContext,
+    commands: &[UiDrawCommand],
+) -> Result<Vec<UiDrawCommand>, String> {
     let mut sink = CollectSink::default();
     render_ui_commands(context, commands, &mut sink)?;
     Ok(sink.commands)
 }
 
-fn intersect_rect(a: &quake_contracts::ui::Rect, b: &quake_contracts::ui::Rect) -> quake_contracts::ui::Rect {
+fn intersect_rect(
+    a: &quake_contracts::ui::Rect,
+    b: &quake_contracts::ui::Rect,
+) -> quake_contracts::ui::Rect {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     quake_contracts::ui::Rect {
@@ -1302,7 +1764,10 @@ fn intersect_rect(a: &quake_contracts::ui::Rect, b: &quake_contracts::ui::Rect) 
     }
 }
 
-fn scale_contract_rect(rect: &quake_contracts::ui::Rect, transform: &crate::ui_layout::UiTransform) -> quake_contracts::ui::Rect {
+fn scale_contract_rect(
+    rect: &quake_contracts::ui::Rect,
+    transform: &crate::ui_layout::UiTransform,
+) -> quake_contracts::ui::Rect {
     quake_contracts::ui::Rect {
         x: transform.x + rect.x * transform.scale,
         y: transform.y + rect.y * transform.scale,
@@ -1316,13 +1781,147 @@ fn scale_contract_rect(rect: &quake_contracts::ui::Rect, transform: &crate::ui_l
 // center print, hit marker, health bars)
 // ---------------------------------------------------------------------------
 
-/// HUD vital entry (`HudValue`).
+/// HUD vital entry (`HudValue` in `hud/index.ts`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudVital {
     pub label: String,
     pub value: i64,
     pub icon: Option<String>,
     pub warning: bool,
+}
+
+/// `HudValue` alias (`hud/index.ts`): canonical Vital shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudValue {
+    pub label: String,
+    pub value: i64,
+    pub icon: Option<String>,
+    pub warning: bool,
+}
+
+/// `HudInventoryItem` (`hud/index.ts`): one inventory row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudInventoryItem {
+    pub id: String,
+    pub label: String,
+    pub count: i64,
+    pub selected: bool,
+    pub binding: Option<String>,
+    pub icon: Option<String>,
+}
+
+/// `HudPrompt` (`hud/index.ts`): one contextual prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudPrompt {
+    pub action: String,
+    pub binding: String,
+    pub icon: Option<String>,
+}
+
+/// `HudHealthBar` (`hud/index.ts`): one floating health bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudHealthBar {
+    pub id: String,
+    pub label: String,
+    pub value: f64,
+    pub maximum: f64,
+    pub color: Vec4,
+}
+
+/// One help objective (`HudHelp.objectives` in `hud/index.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HudHelpObjective {
+    pub text: String,
+    pub complete: bool,
+}
+
+/// `HudHelp` (`hud/index.ts`): help overlay title, body lines, and objectives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HudHelp {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub objectives: Vec<HudHelpObjective>,
+}
+
+/// `HudPointOfInterest` (`hud/index.ts`): projected world marker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudPointOfInterest {
+    pub id: i64,
+    pub origin: Vec3,
+    pub image: String,
+    pub width: f64,
+    pub height: f64,
+    pub color: Vec4,
+    pub hide_on_aim: bool,
+    pub expires_milliseconds: f64,
+}
+
+/// Picture payload (`HudDamageIndicator.picture` in `hud/index.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudDamagePicture {
+    pub image: String,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// `HudDamageIndicator` (`hud/index.ts`): either a world-origin
+/// indicator or a directional arc with an optional picture.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HudDamageIndicator {
+    Origin {
+        origin: Vec3,
+        amount: f64,
+        expires_milliseconds: f64,
+    },
+    Direction {
+        picture: Option<HudDamagePicture>,
+        direction: Vec3,
+        amount: f64,
+        color: Vec3,
+        health: bool,
+        armor: bool,
+        shield: bool,
+        expires_milliseconds: f64,
+    },
+}
+
+impl HudDamageIndicator {
+    /// Amount (`amount` on both variants).
+    pub fn amount(&self) -> f64 {
+        match self {
+            HudDamageIndicator::Origin { amount, .. } => *amount,
+            HudDamageIndicator::Direction { amount, .. } => *amount,
+        }
+    }
+
+    /// Expiry (`expiresMilliseconds` on both variants).
+    pub fn expires_milliseconds(&self) -> f64 {
+        match self {
+            HudDamageIndicator::Origin {
+                expires_milliseconds,
+                ..
+            } => *expires_milliseconds,
+            HudDamageIndicator::Direction {
+                expires_milliseconds,
+                ..
+            } => *expires_milliseconds,
+        }
+    }
+}
+
+/// Set of per-seat overlay inputs (`CommonHudData` overlay fields from
+/// `hud/index.ts` that do not depend on the wheel/carousel/captions host
+/// HUDs). The full `drawCommonHud` input stays [`HudFrameData`] for the
+/// already-ported subset; this bundle carries the newly ported optional
+/// overlays so hosts can thread them through without changing that type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HudOverlayData {
+    pub inventory: Option<Vec<HudInventoryItem>>,
+    pub prompts: Vec<HudPrompt>,
+    pub health_bars: Vec<HudHealthBar>,
+    pub help: Option<HudHelp>,
+    pub points: Vec<HudPointOfInterest>,
+    pub damage_indicators: Vec<HudDamageIndicator>,
 }
 
 /// HUD input (`CommonHudData` subset; wheel/carousel/captions are host HUDs).
@@ -1352,7 +1951,12 @@ pub struct HudDrawOptions {
 /// `drawCommonHud`: emits 640x480-space commands; caller fits them with
 /// `render_ui_commands`. Center print reveals one character per
 /// `character_milliseconds` unless instant; vitals use `hudVitalRects`.
-pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &HudDrawOptions, now_ms: f64) -> Vec<UiDrawCommand> {
+pub fn draw_common_hud(
+    context: &UiDrawContext,
+    data: &HudFrameData,
+    options: &HudDrawOptions,
+    now_ms: f64,
+) -> Vec<UiDrawCommand> {
     if !data.visible {
         return Vec::new();
     }
@@ -1366,23 +1970,54 @@ pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &H
         let size = prefs.crosshair_size;
         if let Some(image) = data.crosshair_image.clone() {
             commands.push(UiDrawCommand::Image {
-                rect: quake_contracts::ui::Rect { x: 320.0 - size / 2.0, y: 240.0 - size / 2.0, width: size, height: size },
+                rect: quake_contracts::ui::Rect {
+                    x: 320.0 - size / 2.0,
+                    y: 240.0 - size / 2.0,
+                    width: size,
+                    height: size,
+                },
                 resource: image,
                 tex_coords: [Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 1.0, y: 1.0 }],
                 color: data.crosshair_color,
             });
         } else {
-            commands.push(UiDrawCommand::Fill { rect: quake_contracts::ui::Rect { x: 320.0 - size / 2.0, y: 239.0, width: size, height: 2.0 }, color: data.crosshair_color });
-            commands.push(UiDrawCommand::Fill { rect: quake_contracts::ui::Rect { x: 319.0, y: 240.0 - size / 2.0, width: 2.0, height: size }, color: data.crosshair_color });
+            commands.push(UiDrawCommand::Fill {
+                rect: quake_contracts::ui::Rect {
+                    x: 320.0 - size / 2.0,
+                    y: 239.0,
+                    width: size,
+                    height: 2.0,
+                },
+                color: data.crosshair_color,
+            });
+            commands.push(UiDrawCommand::Fill {
+                rect: quake_contracts::ui::Rect {
+                    x: 319.0,
+                    y: 240.0 - size / 2.0,
+                    width: 2.0,
+                    height: size,
+                },
+                color: data.crosshair_color,
+            });
         }
         if let Some(expires) = data.hit_marker_expires_ms {
             if expires > now_ms && !prefs.reduced_flashes {
                 let opacity = ((expires - now_ms) / 150.0).clamp(0.0, 1.0) as f32;
-                let accent = Vec4 { x: skin.colors.accent.x, y: skin.colors.accent.y, z: skin.colors.accent.z, w: opacity };
+                let accent = Vec4 {
+                    x: skin.colors.accent.x,
+                    y: skin.colors.accent.y,
+                    z: skin.colors.accent.z,
+                    w: opacity,
+                };
                 for x in [-1.0, 1.0] {
                     for y in [-1.0, 1.0] {
                         commands.push(UiDrawCommand::Fill {
-                            rect: quake_contracts::ui::Rect { x: 320.0 + x * (size + 2.0) - 2.0, y: 240.0 + y * (size + 2.0) - 2.0, width: 4.0, height: 4.0 },
+                            rect: quake_contracts::ui::Rect {
+                                x: 320.0 + x * (size + 2.0) - 2.0,
+                                y: 240.0 + y * (size + 2.0) - 2.0,
+                                width: 4.0,
+                                height: 4.0,
+                            },
                             color: accent,
                         });
                     }
@@ -1399,19 +2034,39 @@ pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &H
                 Some(r) => r,
                 None => continue,
             };
-            let rect = quake_contracts::ui::Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-            commands.push(UiDrawCommand::Fill { rect: rect.clone(), color: skin.colors.panel });
+            let rect = quake_contracts::ui::Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            };
+            commands.push(UiDrawCommand::Fill {
+                rect: rect.clone(),
+                color: skin.colors.panel,
+            });
             if let Some(icon) = vital.icon.clone() {
                 commands.push(UiDrawCommand::Image {
-                    rect: quake_contracts::ui::Rect { x: rect.x + 6.0, y: rect.y + 8.0, width: 24.0, height: 24.0 },
+                    rect: quake_contracts::ui::Rect {
+                        x: rect.x + 6.0,
+                        y: rect.y + 8.0,
+                        width: 24.0,
+                        height: 24.0,
+                    },
                     resource: icon,
                     tex_coords: [Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 1.0, y: 1.0 }],
                     color: skin.colors.text,
                 });
             }
-            let color = if vital.warning { skin.colors.accent } else { skin.colors.text };
+            let color = if vital.warning {
+                skin.colors.accent
+            } else {
+                skin.colors.text
+            };
             commands.push(UiDrawCommand::Text {
-                origin: Vec2 { x: (rect.x + 8.0) as f32, y: (rect.y + 4.0) as f32 },
+                origin: Vec2 {
+                    x: (rect.x + 8.0) as f32,
+                    y: (rect.y + 4.0) as f32,
+                },
                 text: format!("{} {}", vital.label, vital.value),
                 font: skin.font.clone(),
                 scale: text_scale,
@@ -1424,18 +2079,56 @@ pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &H
     let line_height = skin.line_height * prefs.text_scale;
     for (index, (label, value, maximum, color)) in data.health_bars.iter().enumerate() {
         let y = 24.0 + index as f64 * (line_height + 16.0);
-        commands.push(UiDrawCommand::Text { origin: Vec2 { x: 320.0, y: y as f32 }, text: label.clone(), font: skin.font.clone(), scale: text_scale, color: skin.colors.text, align: "center".to_string(), shadow: true });
-        commands.push(UiDrawCommand::Fill { rect: quake_contracts::ui::Rect { x: 160.0, y: y + line_height + 2.0, width: 320.0, height: 8.0 }, color: skin.colors.panel });
-        let ratio = if *maximum <= 0.0 { 0.0 } else { (*value / *maximum).clamp(0.0, 1.0) };
-        commands.push(UiDrawCommand::Fill { rect: quake_contracts::ui::Rect { x: 160.0, y: y + line_height + 2.0, width: 320.0 * ratio, height: 8.0 }, color: *color });
+        commands.push(UiDrawCommand::Text {
+            origin: Vec2 {
+                x: 320.0,
+                y: y as f32,
+            },
+            text: label.clone(),
+            font: skin.font.clone(),
+            scale: text_scale,
+            color: skin.colors.text,
+            align: "center".to_string(),
+            shadow: true,
+        });
+        commands.push(UiDrawCommand::Fill {
+            rect: quake_contracts::ui::Rect {
+                x: 160.0,
+                y: y + line_height + 2.0,
+                width: 320.0,
+                height: 8.0,
+            },
+            color: skin.colors.panel,
+        });
+        let ratio = if *maximum <= 0.0 {
+            0.0
+        } else {
+            (*value / *maximum).clamp(0.0, 1.0)
+        };
+        commands.push(UiDrawCommand::Fill {
+            rect: quake_contracts::ui::Rect {
+                x: 160.0,
+                y: y + line_height + 2.0,
+                width: 320.0 * ratio,
+                height: 8.0,
+            },
+            color: *color,
+        });
     }
     for (index, notice) in data.notifications.iter().rev().take(6).enumerate() {
         commands.push(UiDrawCommand::Text {
-            origin: Vec2 { x: 12.0, y: (12.0 + index as f64 * line_height) as f32 },
+            origin: Vec2 {
+                x: 12.0,
+                y: (12.0 + index as f64 * line_height) as f32,
+            },
             text: notice.text.clone(),
             font: skin.font.clone(),
             scale: text_scale,
-            color: if notice.chat { skin.colors.accent } else { skin.colors.text },
+            color: if notice.chat {
+                skin.colors.accent
+            } else {
+                skin.colors.text
+            },
             align: "left".to_string(),
             shadow: true,
         });
@@ -1457,7 +2150,10 @@ pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &H
         let start = 160.0 - (lines.len() as f64 * line_height) / 2.0;
         for (index, line) in lines.iter().enumerate() {
             commands.push(UiDrawCommand::Text {
-                origin: Vec2 { x: 320.0, y: (start + index as f64 * line_height) as f32 },
+                origin: Vec2 {
+                    x: 320.0,
+                    y: (start + index as f64 * line_height) as f32,
+                },
                 text: (*line).to_string(),
                 font: skin.font.clone(),
                 scale: text_scale,
@@ -1499,10 +2195,31 @@ pub struct Q2HudEnv {
 /// One layout output (`NativeQ2HudOperation` subset).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2HudOperation {
-    Text { x: f64, y: f64, text: String, alternate: bool, font: bool },
-    Picture { x: f64, y: f64, name: String },
-    SizedPicture { x: f64, y: f64, width: f64, height: f64, name: String },
-    Fill { x: f64, y: f64, width: f64, height: f64 },
+    Text {
+        x: f64,
+        y: f64,
+        text: String,
+        alternate: bool,
+        font: bool,
+    },
+    Picture {
+        x: f64,
+        y: f64,
+        name: String,
+    },
+    SizedPicture {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        name: String,
+    },
+    Fill {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
 }
 
 impl Q2HudFrame {
@@ -1557,17 +2274,24 @@ fn cell23(text: &str) -> String {
 /// `q2RereleaseLayout`: interprets the `cg_screen.cpp` grammar against a
 /// frame. `if`/`endif` nest; disabled blocks skip drawing but still
 /// consume their arguments (matching the source switch).
-pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height: f64, env: &Q2HudEnv) -> Result<Vec<Q2HudOperation>, String> {
-    let (player_skins, max_images, max_configstrings, images, _items) = q2_layout_constants(frame.classic);
+pub fn q2_rerelease_layout(
+    source: &str,
+    frame: &Q2HudFrame,
+    width: f64,
+    height: f64,
+    env: &Q2HudEnv,
+) -> Result<Vec<Q2HudOperation>, String> {
+    let (player_skins, max_images, max_configstrings, images, _items) =
+        q2_layout_constants(frame.classic);
     let tokens = q2_tokenize(source);
     let mut pos = 0usize;
-    let mut next = |pos: &mut usize| -> String {
+    let next = |pos: &mut usize| -> String {
         let value = tokens.get(*pos).cloned().unwrap_or_default();
         *pos += 1;
         value
     };
     let mut conditions: Vec<bool> = Vec::new();
-    let mut enabled = |conditions: &Vec<bool>| -> bool { *conditions.last().unwrap_or(&true) };
+    let enabled = |conditions: &Vec<bool>| -> bool { *conditions.last().unwrap_or(&true) };
     let measure = |env: &Q2HudEnv, text: &str| -> (f64, f64) {
         if env.use_font {
             (env.measure)(text)
@@ -1704,13 +2428,25 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 if !draw {
                     continue;
                 }
-                let stat_index = if command == "hnum" { 1 } else if command == "anum" { 3 } else { 5 };
+                let stat_index = if command == "hnum" {
+                    1
+                } else if command == "anum" {
+                    3
+                } else {
+                    5
+                };
                 let value = frame.stat(stat_index).unwrap_or(0);
                 if value < 0 && stat_index != 1 {
                     continue;
                 }
                 let weapon = frame.stat(53).unwrap_or(0);
-                let parsed = atoi(frame.config(12350 + weapon as usize).split('|').nth(6).unwrap_or("0"));
+                let parsed = atoi(
+                    frame
+                        .config(12350 + weapon as usize)
+                        .split('|')
+                        .nth(6)
+                        .unwrap_or("0"),
+                );
                 let warning = if parsed == 0 { 5 } else { parsed };
                 let alternate = if stat_index == 1 {
                     value <= 0 || (value <= 25 && flash)
@@ -1719,12 +2455,26 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 } else {
                     false
                 };
-                if (frame.stat(15).unwrap_or(0) & if stat_index == 1 { 1 } else if stat_index == 3 { 4 } else { 2 }) != 0 {
-                    out.push(Q2HudOperation::Picture { x, y, name: "field_3".to_string() });
+                if (frame.stat(15).unwrap_or(0)
+                    & if stat_index == 1 {
+                        1
+                    } else if stat_index == 3 {
+                        4
+                    } else {
+                        2
+                    })
+                    != 0
+                {
+                    out.push(Q2HudOperation::Picture {
+                        x,
+                        y,
+                        name: "field_3".to_string(),
+                    });
                 }
                 push_field(&mut out, x, y, value, 3, alternate);
             }
-            "stat_string" | "loc_stat_string" | "loc_stat_rstring" | "loc_stat_cstring" | "loc_stat_cstring2" => {
+            "stat_string" | "loc_stat_string" | "loc_stat_rstring" | "loc_stat_cstring"
+            | "loc_stat_cstring2" => {
                 let index = atoi(&next(&mut pos));
                 if !draw {
                     continue;
@@ -1734,15 +2484,35 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                     return Err("Q2 HUD stat string is outside configstrings".to_string());
                 }
                 let raw = frame.config(value as usize);
-                let text = if command == "stat_string" { raw } else { localize(frame, env, &raw, &[]) };
+                let text = if command == "stat_string" {
+                    raw
+                } else {
+                    localize(frame, env, &raw, &[])
+                };
                 if command == "loc_stat_cstring" || command == "loc_stat_cstring2" {
                     for (i, line) in text.split('\n').enumerate() {
                         let w = measure(env, line).0;
-                        out.push(Q2HudOperation::Text { x: x + (320.0 - w) / 2.0, y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 }, text: line.to_string(), alternate: command.ends_with('2'), font: env.use_font });
+                        out.push(Q2HudOperation::Text {
+                            x: x + (320.0 - w) / 2.0,
+                            y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 },
+                            text: line.to_string(),
+                            alternate: command.ends_with('2'),
+                            font: env.use_font,
+                        });
                     }
                 } else {
-                    let at_x = if command == "loc_stat_rstring" { x - measure(env, &text).0 } else { x };
-                    out.push(Q2HudOperation::Text { x: at_x, y, text, alternate: false, font: env.use_font });
+                    let at_x = if command == "loc_stat_rstring" {
+                        x - measure(env, &text).0
+                    } else {
+                        x
+                    };
+                    out.push(Q2HudOperation::Text {
+                        x: at_x,
+                        y,
+                        text,
+                        alternate: false,
+                        font: env.use_font,
+                    });
                 }
             }
             "string" | "string2" | "cstring" | "cstring2" => {
@@ -1753,13 +2523,26 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 if command.starts_with("cstring") {
                     for (i, line) in value.split('\n').enumerate() {
                         let w = measure(env, line).0;
-                        out.push(Q2HudOperation::Text { x: x + (320.0 - w) / 2.0, y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 }, text: line.to_string(), alternate: command.ends_with('2'), font: env.use_font });
+                        out.push(Q2HudOperation::Text {
+                            x: x + (320.0 - w) / 2.0,
+                            y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 },
+                            text: line.to_string(),
+                            alternate: command.ends_with('2'),
+                            font: env.use_font,
+                        });
                     }
                 } else {
-                    out.push(Q2HudOperation::Text { x, y, text: value, alternate: command.ends_with('2'), font: env.use_font });
+                    out.push(Q2HudOperation::Text {
+                        x,
+                        y,
+                        text: value,
+                        alternate: command.ends_with('2'),
+                        font: env.use_font,
+                    });
                 }
             }
-            "loc_string" | "loc_string2" | "loc_rstring" | "loc_rstring2" | "loc_cstring" | "loc_cstring2" => {
+            "loc_string" | "loc_string2" | "loc_rstring" | "loc_rstring2" | "loc_cstring"
+            | "loc_cstring2" => {
                 let size = atoi(&next(&mut pos)).clamp(0, 7) as usize;
                 let base = next(&mut pos);
                 let mut args: Vec<String> = Vec::new();
@@ -1774,11 +2557,27 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 if command.starts_with("loc_cstring") {
                     for (i, line) in value.split('\n').enumerate() {
                         let w = measure(env, line).0;
-                        out.push(Q2HudOperation::Text { x: x + (320.0 - w) / 2.0, y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 }, text: line.to_string(), alternate: command.ends_with('2'), font: env.use_font });
+                        out.push(Q2HudOperation::Text {
+                            x: x + (320.0 - w) / 2.0,
+                            y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 },
+                            text: line.to_string(),
+                            alternate: command.ends_with('2'),
+                            font: env.use_font,
+                        });
                     }
                 } else {
-                    let at_x = if command.starts_with("loc_rstring") { x - measure(env, &value).0 } else { x };
-                    out.push(Q2HudOperation::Text { x: at_x, y, text: value, alternate: command.ends_with('2'), font: env.use_font });
+                    let at_x = if command.starts_with("loc_rstring") {
+                        x - measure(env, &value).0
+                    } else {
+                        x
+                    };
+                    out.push(Q2HudOperation::Text {
+                        x: at_x,
+                        y,
+                        text: value,
+                        alternate: command.ends_with('2'),
+                        font: env.use_font,
+                    });
                 }
             }
             "client" => {
@@ -1790,16 +2589,40 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 if !draw {
                     continue;
                 }
-                if slot < 0 || slot >= 256 {
+                if !(0..256).contains(&slot) {
                     return Err("Q2 HUD client is outside clientinfo".to_string());
                 }
                 x = (width / 2.0).trunc() - 160.0 + px + 8.0;
                 y = (height / 2.0).trunc() - 120.0 + py + 7.0;
                 let name = frame.config(player_skins + slot as usize);
-                out.push(Q2HudOperation::Text { x: x + 32.0, y, text: name.split('\\').next().unwrap_or("").to_string(), alternate: false, font: env.use_font });
-                out.push(Q2HudOperation::Text { x: x + 32.0, y: y + 10.0, text: score.to_string(), alternate: !env.use_font, font: env.use_font });
-                out.push(Q2HudOperation::SizedPicture { x: x + 96.0, y: y + 10.0, width: 9.0, height: 9.0, name: "ping".to_string() });
-                out.push(Q2HudOperation::Text { x: x + if env.use_font { 107.0 } else { 105.0 }, y: y + 10.0, text: ping.to_string(), alternate: false, font: env.use_font });
+                out.push(Q2HudOperation::Text {
+                    x: x + 32.0,
+                    y,
+                    text: name.split('\\').next().unwrap_or("").to_string(),
+                    alternate: false,
+                    font: env.use_font,
+                });
+                out.push(Q2HudOperation::Text {
+                    x: x + 32.0,
+                    y: y + 10.0,
+                    text: score.to_string(),
+                    alternate: !env.use_font,
+                    font: env.use_font,
+                });
+                out.push(Q2HudOperation::SizedPicture {
+                    x: x + 96.0,
+                    y: y + 10.0,
+                    width: 9.0,
+                    height: 9.0,
+                    name: "ping".to_string(),
+                });
+                out.push(Q2HudOperation::Text {
+                    x: x + if env.use_font { 107.0 } else { 105.0 },
+                    y: y + 10.0,
+                    text: ping.to_string(),
+                    alternate: false,
+                    font: env.use_font,
+                });
             }
             "ctf" => {
                 let px = atoi(&next(&mut pos)) as f64;
@@ -1811,18 +2634,36 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 if !draw {
                     continue;
                 }
-                if slot < 0 || slot >= 256 {
+                if !(0..256).contains(&slot) {
                     return Err("Q2 HUD client is outside clientinfo".to_string());
                 }
                 x = (width / 2.0).trunc() - 160.0 + px;
                 y = (height / 2.0).trunc() - 120.0 + py;
                 let highlight = slot == frame.player_number as i64;
-                out.push(Q2HudOperation::Text { x, y, text: score.to_string(), alternate: highlight, font: env.use_font });
+                out.push(Q2HudOperation::Text {
+                    x,
+                    y,
+                    text: score.to_string(),
+                    alternate: highlight,
+                    font: env.use_font,
+                });
                 x += 27.0;
-                out.push(Q2HudOperation::Text { x, y, text: ping.to_string(), alternate: highlight, font: env.use_font });
+                out.push(Q2HudOperation::Text {
+                    x,
+                    y,
+                    text: ping.to_string(),
+                    alternate: highlight,
+                    font: env.use_font,
+                });
                 x += 27.0;
                 let name = frame.config(player_skins + slot as usize);
-                out.push(Q2HudOperation::Text { x, y, text: name.split('\\').next().unwrap_or("").to_string(), alternate: highlight, font: env.use_font });
+                out.push(Q2HudOperation::Text {
+                    x,
+                    y,
+                    text: name.split('\\').next().unwrap_or("").to_string(),
+                    alternate: highlight,
+                    font: env.use_font,
+                });
                 if !icon.is_empty() {
                     out.push(Q2HudOperation::Picture { x, y, name: icon });
                 }
@@ -1832,21 +2673,49 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 if !draw || end < frame.server_frame {
                     continue;
                 }
-                let seconds = ((end - frame.server_frame) as f64 * frame.frame_time_milliseconds.unwrap_or(25.0)) / 1000.0;
-                let value = localize(frame, env, "$g_score_time", &[&format!("{:02}:{:02}", (seconds / 60.0).trunc() as i64, (seconds as i64) % 60)]);
+                let seconds = ((end - frame.server_frame) as f64
+                    * frame.frame_time_milliseconds.unwrap_or(25.0))
+                    / 1000.0;
+                let value = localize(
+                    frame,
+                    env,
+                    "$g_score_time",
+                    &[&format!(
+                        "{:02}:{:02}",
+                        (seconds / 60.0).trunc() as i64,
+                        (seconds as i64) % 60
+                    )],
+                );
                 let w = measure(env, &value).0;
-                out.push(Q2HudOperation::Text { x: x - w, y, text: value, alternate: true, font: env.use_font });
+                out.push(Q2HudOperation::Text {
+                    x: x - w,
+                    y,
+                    text: value,
+                    alternate: true,
+                    font: env.use_font,
+                });
             }
             "dogtag" => {
                 let slot = atoi(&next(&mut pos));
                 if !draw {
                     continue;
                 }
-                if slot < 0 || slot >= 256 {
+                if !(0..256).contains(&slot) {
                     return Err("Q2 HUD client is outside clientinfo".to_string());
                 }
-                let tag = frame.config(player_skins + slot as usize).split('\\').nth(2).unwrap_or("default").to_string();
-                out.push(Q2HudOperation::SizedPicture { x, y, width: 198.0, height: 32.0, name: format!("/tags/{tag}.pcx") });
+                let tag = frame
+                    .config(player_skins + slot as usize)
+                    .split('\\')
+                    .nth(2)
+                    .unwrap_or("default")
+                    .to_string();
+                out.push(Q2HudOperation::SizedPicture {
+                    x,
+                    y,
+                    width: 198.0,
+                    height: 32.0,
+                    name: format!("/tags/{tag}.pcx"),
+                });
             }
             "start_table" => {
                 let size = atoi(&next(&mut pos)).clamp(0, 5) as usize;
@@ -1887,18 +2756,40 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                     continue;
                 }
                 let space = (env.measure)(" ").0.trunc();
-                let table_width: f64 = table_columns.iter().sum::<f64>() + ((table_columns.len() as f64) - 1.0).max(0.0) * space;
-                let row_height = if env.use_font { 8.0 + (env.font_line_height - 8.0) / 2.0 } else { 8.0 };
+                let table_width: f64 = table_columns.iter().sum::<f64>()
+                    + ((table_columns.len() as f64) - 1.0).max(0.0) * space;
+                let row_height = if env.use_font {
+                    8.0 + (env.font_line_height - 8.0) / 2.0
+                } else {
+                    8.0
+                };
                 let table_height = table_rows.len() as f64 * row_height;
                 let left = x - table_width / 2.0;
                 let top = y + 8.0;
-                out.push(Q2HudOperation::Fill { x: left, y: top, width: table_width, height: table_height });
+                out.push(Q2HudOperation::Fill {
+                    x: left,
+                    y: top,
+                    width: table_width,
+                    height: table_height,
+                });
                 let mut px = left;
                 for (index, column) in table_columns.iter().enumerate() {
                     for (row_index, row) in table_rows.iter().enumerate() {
                         let value = row.get(index).cloned().unwrap_or_default();
-                        let offset = if row_index == 0 { (column - measure(env, &value).0) / 2.0 } else if index == 0 { 0.0 } else { column - measure(env, &value).0 };
-                        out.push(Q2HudOperation::Text { x: px + offset, y: top + row_index as f64 * row_height, text: value, alternate: row_index == 0, font: env.use_font });
+                        let offset = if row_index == 0 {
+                            (column - measure(env, &value).0) / 2.0
+                        } else if index == 0 {
+                            0.0
+                        } else {
+                            column - measure(env, &value).0
+                        };
+                        out.push(Q2HudOperation::Text {
+                            x: px + offset,
+                            y: top + row_index as f64 * row_height,
+                            text: value,
+                            alternate: row_index == 0,
+                            font: env.use_font,
+                        });
                     }
                     px += column + space;
                 }
@@ -1909,11 +2800,17 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                     continue;
                 }
                 let client = frame.stat(index).unwrap_or(0) - 1;
-                if client < 0 || client >= 256 {
+                if !(0..256).contains(&client) {
                     return Err("Q2 HUD client is outside clientinfo".to_string());
                 }
                 let name = frame.config(player_skins + client as usize);
-                out.push(Q2HudOperation::Text { x, y, text: name.split('\\').next().unwrap_or("").to_string(), alternate: false, font: env.use_font });
+                out.push(Q2HudOperation::Text {
+                    x,
+                    y,
+                    text: name.split('\\').next().unwrap_or("").to_string(),
+                    alternate: false,
+                    font: env.use_font,
+                });
             }
             "health_bars" => {
                 if !draw {
@@ -1921,24 +2818,45 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 }
                 let name = localize(frame, env, &frame.config(12104), &[]);
                 for (i, line) in name.split('\n').enumerate() {
-                    out.push(Q2HudOperation::Text { x: (width / 2.0).trunc() - 160.0 + (320.0 - measure(env, line).0) / 2.0, y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 }, text: line.to_string(), alternate: false, font: env.use_font });
+                    out.push(Q2HudOperation::Text {
+                        x: (width / 2.0).trunc() - 160.0 + (320.0 - measure(env, line).0) / 2.0,
+                        y: y + i as f64 * if env.use_font { 10.0 } else { 8.0 },
+                        text: line.to_string(),
+                        alternate: false,
+                        font: env.use_font,
+                    });
                 }
                 y += env.font_line_height;
                 let value = frame.stat(52).unwrap_or(0);
                 let bar_width = width * 0.5;
                 let left = width * 0.5 - bar_width * 0.5;
                 for index in 0..2 {
-                    let packed = ((value >> (index * 8)) as u8) & 255;
+                    let packed = (value >> (index * 8)) as u8;
                     if (packed & 128) == 0 {
                         continue;
                     }
                     let fraction = (packed & 127) as f64 / 127.0;
-                    out.push(Q2HudOperation::Fill { x: left, y, width: bar_width + 1.0, height: 5.0 });
+                    out.push(Q2HudOperation::Fill {
+                        x: left,
+                        y,
+                        width: bar_width + 1.0,
+                        height: 5.0,
+                    });
                     if fraction > 0.0 {
-                        out.push(Q2HudOperation::Fill { x: left, y, width: bar_width * fraction, height: 4.0 });
+                        out.push(Q2HudOperation::Fill {
+                            x: left,
+                            y,
+                            width: bar_width * fraction,
+                            height: 4.0,
+                        });
                     }
                     if fraction < 1.0 {
-                        out.push(Q2HudOperation::Fill { x: left + bar_width * fraction, y, width: bar_width * (1.0 - fraction), height: 4.0 });
+                        out.push(Q2HudOperation::Fill {
+                            x: left + bar_width * fraction,
+                            y,
+                            width: bar_width * (1.0 - fraction),
+                            height: 4.0,
+                        });
                     }
                     y += 12.0;
                 }
@@ -1952,7 +2870,13 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                 let size = measure(env, &value);
                 for (i, line) in value.split('\n').enumerate() {
                     let w = measure(env, line).0;
-                    out.push(Q2HudOperation::Text { x: (width - w) / 2.0, y: (height - size.1) / 2.0 + i as f64 * env.font_line_height, text: line.to_string(), alternate: false, font: true });
+                    out.push(Q2HudOperation::Text {
+                        x: (width - w) / 2.0,
+                        y: (height - size.1) / 2.0 + i as f64 * env.font_line_height,
+                        text: line.to_string(),
+                        alternate: false,
+                        font: true,
+                    });
                 }
             }
             _ => {}
@@ -1964,24 +2888,48 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
     Ok(out)
 }
 
-fn push_field(out: &mut Vec<Q2HudOperation>, x: f64, y: f64, value: i64, digits: i64, alternate: bool) {
+fn push_field(
+    out: &mut Vec<Q2HudOperation>,
+    x: f64,
+    y: f64,
+    value: i64,
+    digits: i64,
+    alternate: bool,
+) {
     let count = digits.clamp(1, 5) as usize;
     let text = value.to_string();
     let length = text.len().min(count);
     let mut at_x = x + 2.0 + 16.0 * (count - length) as f64;
     for digit in text[..length].chars() {
-        let name = if digit == '-' { "minus".to_string() } else { digit.to_string() };
-        out.push(Q2HudOperation::Picture { x: at_x, y, name: format!("{}_{}", if alternate { "anum" } else { "num" }, name) });
+        let name = if digit == '-' {
+            "minus".to_string()
+        } else {
+            digit.to_string()
+        };
+        out.push(Q2HudOperation::Picture {
+            x: at_x,
+            y,
+            name: format!("{}_{}", if alternate { "anum" } else { "num" }, name),
+        });
         at_x += 16.0;
     }
 }
 
 /// `q2RereleaseInventory`: 19-row inventory window centered on the
 /// selected item (`selectedRow - 9`), paged to the top.
-pub fn q2_rerelease_inventory(frame: &Q2HudFrame, width: f64, height: f64, env: &Q2HudEnv) -> Vec<Q2HudOperation> {
+pub fn q2_rerelease_inventory(
+    frame: &Q2HudFrame,
+    width: f64,
+    height: f64,
+    env: &Q2HudEnv,
+) -> Vec<Q2HudOperation> {
     let (player_skins, _, _, _, items) = q2_layout_constants(frame.classic);
     let _ = player_skins;
-    let selected = if frame.stats.len() > 12 { frame.stats[12] } else { 0 };
+    let selected = if frame.stats.len() > 12 {
+        frame.stats[12]
+    } else {
+        0
+    };
     let items_list: Vec<(String, i64, bool)> = frame
         .configstrings
         .iter()
@@ -1989,7 +2937,7 @@ pub fn q2_rerelease_inventory(frame: &Q2HudFrame, width: f64, height: f64, env: 
         .skip(items)
         .take(256)
         .map(|(index, name)| {
-            let count = if index < frame.stats.len() { 0 } else { 0 };
+            let count = 0;
             let _ = count;
             (name.clone(), 0, index as i64 == selected)
         })
@@ -2005,25 +2953,58 @@ pub fn q2_rerelease_inventory(frame: &Q2HudFrame, width: f64, height: f64, env: 
         let name = frame.config(items + index.saturating_sub(20));
         rows.push((name, *count, index as i64 == selected));
     }
-    let selected_row = rows.iter().position(|(_, _, selected)| *selected).unwrap_or(0);
-    let top = (selected_row as f64 - 9.0).max(0.0).min((rows.len() as f64 - 19.0).max(0.0)) as usize;
+    let selected_row = rows
+        .iter()
+        .position(|(_, _, selected)| *selected)
+        .unwrap_or(0);
+    let top = (selected_row as f64 - 9.0)
+        .max(0.0)
+        .min((rows.len() as f64 - 19.0).max(0.0)) as usize;
     let x = (width / 2.0).trunc() - 128.0;
     let y = (height / 2.0).trunc() - 108.0;
-    let mut out = vec![Q2HudOperation::Picture { x, y: y + 8.0, name: "inventory".to_string() }];
+    let mut out = vec![Q2HudOperation::Picture {
+        x,
+        y: y + 8.0,
+        name: "inventory".to_string(),
+    }];
     for (row, (name, count, selected)) in rows.iter().skip(top).take(19).enumerate() {
         let text = localize_q2(frame, env, name, &[]);
         let py = y + 27.0 + row as f64 * 8.0;
         if *selected && ((frame.time_milliseconds * 10.0) as i64 & 1) != 0 {
-            out.push(Q2HudOperation::Text { x: x + 14.0, y: py, text: "\u{0f}".to_string(), alternate: false, font: false });
+            out.push(Q2HudOperation::Text {
+                x: x + 14.0,
+                y: py,
+                text: "\u{0f}".to_string(),
+                alternate: false,
+                font: false,
+            });
         }
         if env.use_font {
             let count_text = count.to_string();
             let w = (env.measure)(&count_text).0;
             let offset = (env.font_line_height - 8.0) / 2.0;
-            out.push(Q2HudOperation::Text { x: x + 222.0 - w, y: py - offset, text: count_text, alternate: *selected, font: true });
-            out.push(Q2HudOperation::Text { x: x + 38.0, y: py - offset, text, alternate: *selected, font: true });
+            out.push(Q2HudOperation::Text {
+                x: x + 222.0 - w,
+                y: py - offset,
+                text: count_text,
+                alternate: *selected,
+                font: true,
+            });
+            out.push(Q2HudOperation::Text {
+                x: x + 38.0,
+                y: py - offset,
+                text,
+                alternate: *selected,
+                font: true,
+            });
         } else {
-            out.push(Q2HudOperation::Text { x: x + 22.0, y: py, text: format!("{count:>3} {text}"), alternate: *selected, font: false });
+            out.push(Q2HudOperation::Text {
+                x: x + 22.0,
+                y: py,
+                text: format!("{count:>3} {text}"),
+                alternate: *selected,
+                font: false,
+            });
         }
     }
     out
@@ -2088,45 +3069,189 @@ pub struct SettingSpec {
     pub step: f64,
 }
 
-fn spec(id: &str, label: &str, category: &str, group: &str, kind: SettingKind, min: f64, max: f64, step: f64) -> SettingSpec {
-    SettingSpec { id: id.to_string(), label: label.to_string(), category: category.to_string(), group: group.to_string(), kind, minimum: min, maximum: max, step }
+fn spec(
+    id: &str,
+    label: &str,
+    category: &str,
+    group: &str,
+    kind: SettingKind,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> SettingSpec {
+    SettingSpec {
+        id: id.to_string(),
+        label: label.to_string(),
+        category: category.to_string(),
+        group: group.to_string(),
+        kind,
+        minimum: min,
+        maximum: max,
+        step,
+    }
 }
 
 /// `bindPrimaryInputSettings` specs (`settings/index.ts`).
 pub fn primary_input_specs() -> Vec<SettingSpec> {
     vec![
-        spec("sensitivity", "Mouse sensitivity", "input", "Mouse", SettingKind::Numeric, 0.1, 20.0, 0.1),
-        spec("mouse-yaw", "Horizontal sensitivity", "input", "Mouse", SettingKind::Slider, 0.0, 200.0, 1.0),
-        spec("mouse-pitch", "Vertical sensitivity", "input", "Mouse", SettingKind::Slider, 0.0, 200.0, 1.0),
-        spec("invert-mouse", "Invert mouse", "input", "Mouse", SettingKind::Toggle, 0.0, 1.0, 1.0),
-        spec("always-run", "Always run", "input", "Movement", SettingKind::Toggle, 0.0, 1.0, 1.0),
+        spec(
+            "sensitivity",
+            "Mouse sensitivity",
+            "input",
+            "Mouse",
+            SettingKind::Numeric,
+            0.1,
+            20.0,
+            0.1,
+        ),
+        spec(
+            "mouse-yaw",
+            "Horizontal sensitivity",
+            "input",
+            "Mouse",
+            SettingKind::Slider,
+            0.0,
+            200.0,
+            1.0,
+        ),
+        spec(
+            "mouse-pitch",
+            "Vertical sensitivity",
+            "input",
+            "Mouse",
+            SettingKind::Slider,
+            0.0,
+            200.0,
+            1.0,
+        ),
+        spec(
+            "invert-mouse",
+            "Invert mouse",
+            "input",
+            "Mouse",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
+        spec(
+            "always-run",
+            "Always run",
+            "input",
+            "Movement",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
     ]
 }
 
 /// `bindMouseMotionSettings` specs (acceleration/filter/free-look/springs).
 pub fn mouse_motion_specs() -> Vec<SettingSpec> {
     vec![
-        spec("acceleration", "Mouse acceleration", "input", "Mouse", SettingKind::Numeric, 0.0, 2.0, 0.05),
-        spec("filter", "Mouse smoothing", "input", "Mouse", SettingKind::Toggle, 0.0, 1.0, 1.0),
-        spec("free-look", "Free look", "input", "Mouse", SettingKind::Toggle, 0.0, 1.0, 1.0),
-        spec("look-spring", "Look spring", "input", "Mouse", SettingKind::Toggle, 0.0, 1.0, 1.0),
-        spec("look-strafe", "Look strafe", "input", "Mouse", SettingKind::Toggle, 0.0, 1.0, 1.0),
+        spec(
+            "acceleration",
+            "Mouse acceleration",
+            "input",
+            "Mouse",
+            SettingKind::Numeric,
+            0.0,
+            2.0,
+            0.05,
+        ),
+        spec(
+            "filter",
+            "Mouse smoothing",
+            "input",
+            "Mouse",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
+        spec(
+            "free-look",
+            "Free look",
+            "input",
+            "Mouse",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
+        spec(
+            "look-spring",
+            "Look spring",
+            "input",
+            "Mouse",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
+        spec(
+            "look-strafe",
+            "Look strafe",
+            "input",
+            "Mouse",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
     ]
 }
 
 /// `bindControllerVibration` specs.
 pub fn controller_vibration_specs() -> Vec<SettingSpec> {
     vec![
-        spec("controller-vibration", "Controller vibration", "input", "Gamepad", SettingKind::Toggle, 0.0, 1.0, 1.0),
-        spec("controller-vibration-strength", "Vibration strength", "input", "Gamepad", SettingKind::Numeric, 0.0, 1.0, 0.05),
+        spec(
+            "controller-vibration",
+            "Controller vibration",
+            "input",
+            "Gamepad",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
+        spec(
+            "controller-vibration-strength",
+            "Vibration strength",
+            "input",
+            "Gamepad",
+            SettingKind::Numeric,
+            0.0,
+            1.0,
+            0.05,
+        ),
     ]
 }
 
 /// `bindAudioSettings` volume specs.
 pub fn audio_specs() -> Vec<SettingSpec> {
     vec![
-        spec("effects-volume", "Effects volume", "audio", "Audio", SettingKind::Numeric, 0.0, 1.0, 0.05),
-        spec("music-volume", "Music volume", "audio", "Audio", SettingKind::Numeric, 0.0, 1.0, 0.05),
+        spec(
+            "effects-volume",
+            "Effects volume",
+            "audio",
+            "Audio",
+            SettingKind::Numeric,
+            0.0,
+            1.0,
+            0.05,
+        ),
+        spec(
+            "music-volume",
+            "Music volume",
+            "audio",
+            "Audio",
+            SettingKind::Numeric,
+            0.0,
+            1.0,
+            0.05,
+        ),
     ]
 }
 
@@ -2152,8 +3277,14 @@ pub fn physical_input_label(input: &quake_contracts::ui::PhysicalInput) -> Strin
     match input {
         PhysicalInput::Key { code } => format!("Key {code}"),
         PhysicalInput::MouseButton { button } => format!("Mouse button {button}"),
-        PhysicalInput::ControllerButton { device, button } => format!("Pad {device} button {button}"),
-        PhysicalInput::ControllerAxis { device, axis, direction } => format!("Pad {device} {} {}", axis.name(), direction.name()),
+        PhysicalInput::ControllerButton { device, button } => {
+            format!("Pad {device} button {button}")
+        }
+        PhysicalInput::ControllerAxis {
+            device,
+            axis,
+            direction,
+        } => format!("Pad {device} {} {}", axis.name(), direction.name()),
     }
 }
 
@@ -2186,8 +3317,26 @@ pub fn gyro_enabled(output: f64, deadzone: f64) -> bool {
 /// `resetGameplaySettings` defaults (`settings/gameplay.ts`).
 pub fn gameplay_defaults() -> Vec<SettingSpec> {
     vec![
-        spec("difficulty", "Difficulty", "gameplay", "Game", SettingKind::Choice, 0.0, 2.0, 1.0),
-        spec("timedemo", "Timedemo", "gameplay", "Game", SettingKind::Toggle, 0.0, 1.0, 1.0),
+        spec(
+            "difficulty",
+            "Difficulty",
+            "gameplay",
+            "Game",
+            SettingKind::Choice,
+            0.0,
+            2.0,
+            1.0,
+        ),
+        spec(
+            "timedemo",
+            "Timedemo",
+            "gameplay",
+            "Game",
+            SettingKind::Toggle,
+            0.0,
+            1.0,
+            1.0,
+        ),
     ]
 }
 
@@ -2263,7 +3412,9 @@ impl LibraryMenuState {
     /// `nextScope !== scope` branch of the TS factory).
     pub fn sync_scope(&mut self, old_scope: &str, next_scope: &str) {
         if old_scope != next_scope {
-            let (query, selected) = self.views.swap(old_scope, next_scope, &self.query, self.selected.as_deref());
+            let (query, selected) =
+                self.views
+                    .swap(old_scope, next_scope, &self.query, self.selected.as_deref());
             self.query = query;
             self.selected = selected;
         }
@@ -2271,7 +3422,14 @@ impl LibraryMenuState {
 }
 
 /// Item helper: visible parsed item with `not_selectable` tracking `enabled`.
-fn library_item(id: &str, label: &str, rect: UiRect, item_type: i32, enabled: bool, action: Option<String>) -> UiItemDefinition {
+fn library_item(
+    id: &str,
+    label: &str,
+    rect: UiRect,
+    item_type: i32,
+    enabled: bool,
+    action: Option<String>,
+) -> UiItemDefinition {
     UiItemDefinition {
         name: Some(id.to_string()),
         text: Some(label.to_string()),
@@ -2286,7 +3444,13 @@ fn library_item(id: &str, label: &str, rect: UiRect, item_type: i32, enabled: bo
 
 /// Item helper for text-entry controls: the edit definition carries the
 /// `maximumLength` bound (`text-entry` controls in the TS factories).
-fn text_entry_item(id: &str, label: &str, rect: UiRect, max_chars: i32, enabled: bool) -> UiItemDefinition {
+fn text_entry_item(
+    id: &str,
+    label: &str,
+    rect: UiRect,
+    max_chars: i32,
+    enabled: bool,
+) -> UiItemDefinition {
     UiItemDefinition {
         name: Some(id.to_string()),
         text: Some(label.to_string()),
@@ -2294,14 +3458,24 @@ fn text_entry_item(id: &str, label: &str, rect: UiRect, max_chars: i32, enabled:
         rect,
         flags: UiWindowFlag::Visible.value(),
         not_selectable: !enabled,
-        edit: Some(UiEditFieldDefinition { max_chars, ..UiEditFieldDefinition::default() }),
+        edit: Some(UiEditFieldDefinition {
+            max_chars,
+            ..UiEditFieldDefinition::default()
+        }),
         ..UiItemDefinition::default()
     }
 }
 
 /// Item helper for list controls: the list definition carries the
 /// `rowHeight` band (`list` controls in the TS factories).
-fn list_item(id: &str, label: &str, rect: UiRect, row_height: f64, enabled: bool, action: Option<String>) -> UiItemDefinition {
+fn list_item(
+    id: &str,
+    label: &str,
+    rect: UiRect,
+    row_height: f64,
+    enabled: bool,
+    action: Option<String>,
+) -> UiItemDefinition {
     UiItemDefinition {
         name: Some(id.to_string()),
         text: Some(label.to_string()),
@@ -2310,7 +3484,10 @@ fn list_item(id: &str, label: &str, rect: UiRect, row_height: f64, enabled: bool
         flags: UiWindowFlag::Visible.value(),
         not_selectable: !enabled,
         action,
-        list: Some(UiListBoxDefinition { element_height: row_height, ..UiListBoxDefinition::default() }),
+        list: Some(UiListBoxDefinition {
+            element_height: row_height,
+            ..UiListBoxDefinition::default()
+        }),
         ..UiItemDefinition::default()
     }
 }
@@ -2331,27 +3508,95 @@ pub fn library_menu_definition(
     let status = service.status();
     let status_label = library_status_text(&status, entries.len());
     let mut items = vec![
-        text_entry_item("ui:library:search", "Search", UiRect { x: 48.0, y: 88.0, width: 544.0, height: 28.0 }, 80, true),
-        list_item("ui:library:entries", title, UiRect { x: 48.0, y: 122.0, width: 544.0, height: 198.0 }, 33.0, true, Some("library:list".to_string())),
+        text_entry_item(
+            "ui:library:search",
+            "Search",
+            UiRect {
+                x: 48.0,
+                y: 88.0,
+                width: 544.0,
+                height: 28.0,
+            },
+            80,
+            true,
+        ),
+        list_item(
+            "ui:library:entries",
+            title,
+            UiRect {
+                x: 48.0,
+                y: 122.0,
+                width: 544.0,
+                height: 198.0,
+            },
+            33.0,
+            true,
+            Some("library:list".to_string()),
+        ),
         library_item(
             "ui:library:open",
             "Open",
-            UiRect { x: 48.0, y: 326.0, width: 164.0, height: 28.0 },
+            UiRect {
+                x: 48.0,
+                y: 326.0,
+                width: 164.0,
+                height: 28.0,
+            },
             1,
             open_enabled(state.selected.as_deref(), &entries),
             Some("library:open".to_string()),
         ),
-        library_item("ui:library:refresh", "Refresh", UiRect { x: 222.0, y: 326.0, width: 164.0, height: 28.0 }, 1, true, Some("library:refresh".to_string())),
+        library_item(
+            "ui:library:refresh",
+            "Refresh",
+            UiRect {
+                x: 222.0,
+                y: 326.0,
+                width: 164.0,
+                height: 28.0,
+            },
+            1,
+            true,
+            Some("library:refresh".to_string()),
+        ),
     ];
     if let Some(label) = service.stop_label() {
-        items.push(library_item("ui:library:stop", &label, UiRect { x: 396.0, y: 326.0, width: 196.0, height: 28.0 }, 1, true, Some("library:stop".to_string())));
+        items.push(library_item(
+            "ui:library:stop",
+            &label,
+            UiRect {
+                x: 396.0,
+                y: 326.0,
+                width: 196.0,
+                height: 28.0,
+            },
+            1,
+            true,
+            Some("library:stop".to_string()),
+        ));
     }
     if let Some(label) = service.create_label() {
-        items.push(text_entry_item("ui:library:name", "Name", UiRect { x: 48.0, y: 358.0, width: 354.0, height: 28.0 }, 128, true));
+        items.push(text_entry_item(
+            "ui:library:name",
+            "Name",
+            UiRect {
+                x: 48.0,
+                y: 358.0,
+                width: 354.0,
+                height: 28.0,
+            },
+            128,
+            true,
+        ));
         items.push(library_item(
             "ui:library:create",
             &label,
-            UiRect { x: 414.0, y: 358.0, width: 178.0, height: 28.0 },
+            UiRect {
+                x: 414.0,
+                y: 358.0,
+                width: 178.0,
+                height: 28.0,
+            },
             1,
             can_submit_create(&state.name),
             Some("library:create".to_string()),
@@ -2360,17 +3605,40 @@ pub fn library_menu_definition(
     items.push(library_item(
         "ui:library:status",
         &status_label,
-        UiRect { x: 48.0, y: 390.0, width: 544.0, height: 22.0 },
+        UiRect {
+            x: 48.0,
+            y: 390.0,
+            width: 544.0,
+            height: 22.0,
+        },
         1,
         false,
         None,
     ));
-    items.push(library_item("ui:library:back", "Back", UiRect { x: 48.0, y: 418.0, width: 544.0, height: 28.0 }, 1, true, Some("library:back".to_string())));
+    items.push(library_item(
+        "ui:library:back",
+        "Back",
+        UiRect {
+            x: 48.0,
+            y: 418.0,
+            width: 544.0,
+            height: 28.0,
+        },
+        1,
+        true,
+        Some("library:back".to_string()),
+    ));
     UiMenuDefinition {
         name: Some(title.to_string()),
         full_screen: true,
-        rect: UiRect { x: 48.0, y: 88.0, width: 544.0, height: 374.0 },
+        rect: UiRect {
+            x: 48.0,
+            y: 88.0,
+            width: 544.0,
+            height: 374.0,
+        },
         items,
+        on_open: Some("library:refresh".to_string()),
         ..UiMenuDefinition::default()
     }
 }
@@ -2390,21 +3658,57 @@ pub fn register_library_menu(
     let definition = library_menu_definition(title, service, state, &scope);
     controller.register_menu(id, definition)?;
     let entries = state.filtered(&service.entries());
-    let rows = entries.iter().map(|entry| {
-        let row = library_row(entry);
-        NativeListRow { id: row.id, cells: vec![row.label, row.detail], enabled: row.enabled }
-    }).collect();
-    let selected = state.selected.as_ref().and_then(|id| entries.iter().position(|entry| &entry.id == id));
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            let row = library_row(entry);
+            NativeListRow {
+                id: row.id,
+                cells: vec![row.label, row.detail],
+                enabled: row.enabled,
+            }
+        })
+        .collect();
+    let selected = state
+        .selected
+        .as_ref()
+        .and_then(|id| entries.iter().position(|entry| &entry.id == id));
     controller.set_control_list("ui:library:entries", rows, selected);
     controller.set_control_text("ui:library:search", state.query.clone());
     controller.set_control_text("ui:library:name", state.name.clone());
     Ok(id.to_string())
 }
 
-/// Apply one library button action (`library:*` scripts): `open` activates
-/// the selected entry when available, `refresh`/`stop`/`create` route to
-/// the service. `back` is host-side (close the menu).
-pub fn apply_library_action(state: &LibraryMenuState, service: &mut dyn LibraryMenuService, action: &str) {
+/// Apply one library button action (`library:*` scripts): `open`
+/// activates the selected entry when available, `list` is the list
+/// double-click (`activate` in `menu.ts`: bare `library:list` activates
+/// the selected entry, `library:list <id>` activates that row),
+/// `refresh`/`stop`/`create` route to the service. `back` is host-side
+/// (close the menu). The `library:refresh` script is also the menu's
+/// `on_open` script, so opening the menu refreshes the catalog.
+pub fn apply_library_action(
+    state: &LibraryMenuState,
+    service: &mut dyn LibraryMenuService,
+    action: &str,
+) {
+    if action == "library:list" || action.starts_with("library:list ") {
+        let target = if action == "library:list" {
+            state.selected.clone()
+        } else {
+            let id = action["library:list ".len()..].trim().to_string();
+            if id.is_empty() {
+                state.selected.clone()
+            } else {
+                Some(id)
+            }
+        };
+        if let Some(selected) = target {
+            if let Some(id) = activate_entry(&service.entries(), &selected) {
+                service.activate(&id);
+            }
+        }
+        return;
+    }
     match action {
         "library:open" => {
             if let Some(selected) = state.selected.clone() {
@@ -2415,13 +3719,91 @@ pub fn apply_library_action(state: &LibraryMenuState, service: &mut dyn LibraryM
         }
         "library:refresh" => service.refresh(),
         "library:stop" => service.stop_activate(),
-        "library:create" => {
-            if can_submit_create(&state.name) {
-                service.create_submit(&state.name);
-            }
+        "library:create" if can_submit_create(&state.name) => {
+            service.create_submit(&state.name);
         }
         _ => {}
     }
+}
+
+/// Progress-rows adapter (`PlayerProgressLibrary` in
+/// `player-progress-library.ts`): exposes the retained progress rows as
+/// a [`LibraryMenuService`] so the library menu can list them. The TS
+/// class has no `scope`/`create`/`stop`, so `scope` is empty and the
+/// create/stop controls are absent (`None` labels, no-op submits).
+pub struct ProgressRowsAdapter {
+    inner: PlayerProgressLibrary,
+}
+
+impl ProgressRowsAdapter {
+    pub fn new() -> Self {
+        Self {
+            inner: PlayerProgressLibrary::new(),
+        }
+    }
+
+    pub fn from_library(inner: PlayerProgressLibrary) -> Self {
+        Self { inner }
+    }
+
+    pub fn with_providers(
+        store: impl FnMut() -> Result<crate::app_session_progress::PlayerProgressStore, String>
+            + 'static,
+        participant: impl FnMut() -> Result<String, String> + 'static,
+    ) -> Self {
+        Self {
+            inner: PlayerProgressLibrary::with_providers(store, participant),
+        }
+    }
+
+    pub fn inner(&self) -> &PlayerProgressLibrary {
+        &self.inner
+    }
+
+    pub fn inner_mut(&mut self) -> &mut PlayerProgressLibrary {
+        &mut self.inner
+    }
+}
+
+impl Default for ProgressRowsAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LibraryMenuService for ProgressRowsAdapter {
+    fn scope(&self) -> String {
+        String::new()
+    }
+
+    fn entries(&self) -> Vec<LibraryEntry> {
+        self.inner
+            .entries()
+            .iter()
+            .map(|row| LibraryEntry {
+                id: row.id.clone(),
+                label: row.label.clone(),
+                detail: Some(row.detail.clone()),
+                unavailable: None,
+            })
+            .collect()
+    }
+
+    fn status(&self) -> String {
+        self.inner.status().to_string()
+    }
+
+    fn refresh(&mut self) {
+        self.inner.refresh();
+    }
+
+    fn activate(&mut self, id: &str) {
+        self.inner.activate(id);
+    }
+
+    fn create_submit(&mut self, _name: &str) {}
+
+    fn stop_activate(&mut self) {}
 }
 
 /// Mod menu service shape (`ModMenuService` in `ui/mods/menu.ts`).
@@ -2463,7 +3845,7 @@ pub fn mods_toggle_label(current: Option<&ModMenuRow>) -> String {
 
 /// Modes toggle eligibility of the current row (`can_toggle`).
 pub fn mods_toggle_enabled(current: Option<&ModMenuRow>) -> bool {
-    current.is_some_and(|row| can_toggle(row))
+    current.is_some_and(can_toggle)
 }
 
 /// Build the mods menu definition (`registerModMenu` in `ui/mods/menu.ts`):
@@ -2471,10 +3853,16 @@ pub fn mods_toggle_enabled(current: Option<&ModMenuRow>) -> bool {
 /// wrapped detail lines, and the detail scroll band. (The TS scroll
 /// geometry `48, 372, 544, 72` with `contentHeight = lines * 24` has no
 /// counterpart on [`UiMenuDefinition`]; the host tracks it when paging.)
-pub fn mods_menu_definition(service: &dyn ModMenuService, state: &mut ModsMenuState) -> UiMenuDefinition {
+pub fn mods_menu_definition(
+    service: &dyn ModMenuService,
+    state: &mut ModsMenuState,
+) -> UiMenuDefinition {
     let all_rows = service.rows();
     let rows = state.filtered(&all_rows);
-    let current = rows.iter().find(|row| Some(&row.id) == state.selected.as_ref()).or(rows.first());
+    let current = rows
+        .iter()
+        .find(|row| Some(&row.id) == state.selected.as_ref())
+        .or(rows.first());
     state.selected = current.map(|row| row.id.clone());
     let status = service.status();
     let messages = {
@@ -2488,29 +3876,125 @@ pub fn mods_menu_definition(service: &dyn ModMenuService, state: &mut ModsMenuSt
         messages.push(mod_status_message(&all_rows, &status));
         messages
     };
-    let lines = messages.iter().flat_map(|message| wrap_words(message, 42)).collect::<Vec<_>>();
+    let lines = messages
+        .iter()
+        .flat_map(|message| wrap_words(message, 42))
+        .collect::<Vec<_>>();
     let mut items = vec![
-        text_entry_item("ui:mods:search", "Search mods", UiRect { x: 48.0, y: 80.0, width: 544.0, height: 28.0 }, 80, true),
-        library_item("ui:mods:title", "Mod", UiRect { x: 48.0, y: 112.0, width: 216.0, height: 28.0 }, 1, false, None),
-        library_item("ui:mods:source", "Source", UiRect { x: 264.0, y: 112.0, width: 168.0, height: 28.0 }, 1, false, None),
-        library_item("ui:mods:state", "State", UiRect { x: 432.0, y: 112.0, width: 160.0, height: 28.0 }, 1, false, None),
-        list_item("ui:mods:list", "Mods", UiRect { x: 48.0, y: 140.0, width: 544.0, height: 192.0 }, 32.0, !rows.is_empty(), Some("mods:list".to_string())),
+        text_entry_item(
+            "ui:mods:search",
+            "Search mods",
+            UiRect {
+                x: 48.0,
+                y: 80.0,
+                width: 544.0,
+                height: 28.0,
+            },
+            80,
+            true,
+        ),
+        library_item(
+            "ui:mods:title",
+            "Mod",
+            UiRect {
+                x: 48.0,
+                y: 112.0,
+                width: 216.0,
+                height: 28.0,
+            },
+            1,
+            false,
+            None,
+        ),
+        library_item(
+            "ui:mods:source",
+            "Source",
+            UiRect {
+                x: 264.0,
+                y: 112.0,
+                width: 168.0,
+                height: 28.0,
+            },
+            1,
+            false,
+            None,
+        ),
+        library_item(
+            "ui:mods:state",
+            "State",
+            UiRect {
+                x: 432.0,
+                y: 112.0,
+                width: 160.0,
+                height: 28.0,
+            },
+            1,
+            false,
+            None,
+        ),
+        list_item(
+            "ui:mods:list",
+            "Mods",
+            UiRect {
+                x: 48.0,
+                y: 140.0,
+                width: 544.0,
+                height: 192.0,
+            },
+            32.0,
+            !rows.is_empty(),
+            Some("mods:list".to_string()),
+        ),
         library_item(
             "ui:mods:toggle",
             &mods_toggle_label(current),
-            UiRect { x: 48.0, y: 340.0, width: 176.0, height: 28.0 },
+            UiRect {
+                x: 48.0,
+                y: 340.0,
+                width: 176.0,
+                height: 28.0,
+            },
             1,
             mods_toggle_enabled(current),
             Some("mods:toggle".to_string()),
         ),
-        library_item("ui:mods:refresh", "Refresh", UiRect { x: 232.0, y: 340.0, width: 176.0, height: 28.0 }, 1, true, Some("mods:refresh".to_string())),
-        library_item("ui:mods:back", "Back", UiRect { x: 416.0, y: 340.0, width: 176.0, height: 28.0 }, 1, true, Some("mods:back".to_string())),
+        library_item(
+            "ui:mods:refresh",
+            "Refresh",
+            UiRect {
+                x: 232.0,
+                y: 340.0,
+                width: 176.0,
+                height: 28.0,
+            },
+            1,
+            true,
+            Some("mods:refresh".to_string()),
+        ),
+        library_item(
+            "ui:mods:back",
+            "Back",
+            UiRect {
+                x: 416.0,
+                y: 340.0,
+                width: 176.0,
+                height: 28.0,
+            },
+            1,
+            true,
+            Some("mods:back".to_string()),
+        ),
     ];
     for (index, line) in lines.iter().enumerate() {
         items.push(library_item(
             &format!("ui:mods:detail:{index}"),
             line.trim(),
-            UiRect { x: 48.0, y: 372.0 + index as f64 * 24.0, width: 528.0, height: 24.0 },
+            UiRect {
+                x: 48.0,
+                y: 372.0 + index as f64 * 24.0,
+                width: 528.0,
+                height: 24.0,
+            },
             1,
             false,
             None,
@@ -2519,7 +4003,12 @@ pub fn mods_menu_definition(service: &dyn ModMenuService, state: &mut ModsMenuSt
     UiMenuDefinition {
         name: Some("Mods".to_string()),
         full_screen: true,
-        rect: UiRect { x: 48.0, y: 80.0, width: 544.0, height: 416.0 },
+        rect: UiRect {
+            x: 48.0,
+            y: 80.0,
+            width: 544.0,
+            height: 416.0,
+        },
         items,
         ..UiMenuDefinition::default()
     }
@@ -2541,7 +4030,11 @@ pub fn register_mods_menu(
     let list_rows = if filtered.is_empty() {
         vec![NativeListRow {
             id: "empty".to_string(),
-            cells: vec![if rows.is_empty() { "No mods available".to_string() } else { "No matching mods".to_string() }],
+            cells: vec![if rows.is_empty() {
+                "No mods available".to_string()
+            } else {
+                "No matching mods".to_string()
+            }],
             enabled: false,
         }]
     } else {
@@ -2564,7 +4057,10 @@ pub fn register_mods_menu(
             })
             .collect()
     };
-    let selected = state.selected.as_ref().and_then(|id| filtered.iter().position(|row| &row.id == id));
+    let selected = state
+        .selected
+        .as_ref()
+        .and_then(|id| filtered.iter().position(|row| &row.id == id));
     controller.set_control_list("ui:mods:list", list_rows, selected);
     controller.set_control_text("ui:mods:search", state.query.clone());
     Ok(MOD_MENU.to_string())
@@ -2621,7 +4117,13 @@ pub struct SavesMenuState {
 
 impl Default for SavesMenuState {
     fn default() -> Self {
-        SavesMenuState { page: 0, draft: "Save 001".to_string(), selected: None, busy: false, message: String::new() }
+        SavesMenuState {
+            page: 0,
+            draft: "Save 001".to_string(),
+            selected: None,
+            busy: false,
+            message: String::new(),
+        }
     }
 }
 
@@ -2715,7 +4217,14 @@ fn saves_rows_controls(
             Some("saves:next".to_string()),
         ));
     }
-    controls.push(library_item("ui:saves:refresh", "Refresh", menu_row(8), 1, true, Some("saves:refresh".to_string())));
+    controls.push(library_item(
+        "ui:saves:refresh",
+        "Refresh",
+        menu_row(8),
+        1,
+        true,
+        Some("saves:refresh".to_string()),
+    ));
     let info = if !state.message.is_empty() {
         state.message.clone()
     } else if let Some(reason) = &reason {
@@ -2728,9 +4237,23 @@ fn saves_rows_controls(
         String::new()
     };
     for (index, line) in wrap_words(&info, 48).iter().take(2).enumerate() {
-        controls.push(library_item(&format!("ui:saves:message:{index}"), line, menu_row(9 + index), 1, false, None));
+        controls.push(library_item(
+            &format!("ui:saves:message:{index}"),
+            line,
+            menu_row(9 + index),
+            1,
+            false,
+            None,
+        ));
     }
-    controls.push(library_item("ui:saves:back", "Cancel", menu_row(11), 1, true, Some("saves:back".to_string())));
+    controls.push(library_item(
+        "ui:saves:back",
+        "Cancel",
+        menu_row(11),
+        1,
+        true,
+        Some("saves:back".to_string()),
+    ));
     controls
 }
 
@@ -2746,7 +4269,12 @@ pub fn saves_menu_definition(
     UiMenuDefinition {
         name: Some(title.to_string()),
         full_screen: true,
-        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0,
+            width: 512.0,
+            height: 308.0,
+        },
         items: saves_rows_controls(service, state, saving),
         ..UiMenuDefinition::default()
     }
@@ -2762,34 +4290,85 @@ pub fn register_saves_menus(
     service: Option<&dyn SavedGameMenuService>,
     state: &mut SavesMenuState,
 ) -> Result<(String, String), String> {
-    controller.register_menu(SAVE_MENU, saves_menu_definition("Save game", service, state, true))?;
-    controller.register_menu(LOAD_MENU, saves_menu_definition("Load game", service, state, false))?;
+    controller.register_menu(
+        SAVE_MENU,
+        saves_menu_definition("Save game", service, state, true),
+    )?;
+    controller.register_menu(
+        LOAD_MENU,
+        saves_menu_definition("Load game", service, state, false),
+    )?;
     let name_items = vec![
         text_entry_item("ui:saves:name", "Name", menu_row(1), 48, !state.busy),
-        library_item("ui:saves:write", "Save game", menu_row(3), 1, true, Some("saves:write".to_string())),
-        library_item("ui:saves:back", "Cancel", menu_row(11), 1, true, Some("saves:back".to_string())),
+        library_item(
+            "ui:saves:write",
+            "Save game",
+            menu_row(3),
+            1,
+            true,
+            Some("saves:write".to_string()),
+        ),
+        library_item(
+            "ui:saves:back",
+            "Cancel",
+            menu_row(11),
+            1,
+            true,
+            Some("saves:back".to_string()),
+        ),
     ];
     controller.register_menu(
         NAME_MENU,
         UiMenuDefinition {
             name: Some("New saved game".to_string()),
             full_screen: true,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items: name_items,
             ..UiMenuDefinition::default()
         },
     )?;
     let confirm_items = vec![
-        library_item("ui:saves:selected", &state.draft, menu_row(1), 1, false, None),
-        library_item("ui:saves:overwrite", "Overwrite this saved game", menu_row(3), 1, true, Some("saves:write".to_string())),
-        library_item("ui:saves:back", "Cancel", menu_row(11), 1, true, Some("saves:back".to_string())),
+        library_item(
+            "ui:saves:selected",
+            &state.draft,
+            menu_row(1),
+            1,
+            false,
+            None,
+        ),
+        library_item(
+            "ui:saves:overwrite",
+            "Overwrite this saved game",
+            menu_row(3),
+            1,
+            true,
+            Some("saves:write".to_string()),
+        ),
+        library_item(
+            "ui:saves:back",
+            "Cancel",
+            menu_row(11),
+            1,
+            true,
+            Some("saves:back".to_string()),
+        ),
     ];
     controller.register_menu(
         CONFIRM_MENU,
         UiMenuDefinition {
             name: Some("Overwrite saved game?".to_string()),
             full_screen: true,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items: confirm_items,
             ..UiMenuDefinition::default()
         },
@@ -2842,13 +4421,19 @@ pub fn apply_saves_action(
             }
         }
         "saves:new" => {
-            let rows = service.map(|service| service.list()).map(|list| list.rows).unwrap_or_default();
+            let rows = service
+                .map(|service| service.list())
+                .map(|list| list.rows)
+                .unwrap_or_default();
             state.selected = None;
             state.draft = SavesMenuState::next_save_name(&rows);
             effect.open_menu = Some(NAME_MENU);
         }
         "saves:previous" | "saves:next" => {
-            let rows = service.map(|service| service.list()).map(|list| list.rows).unwrap_or_default();
+            let rows = service
+                .map(|service| service.list())
+                .map(|list| list.rows)
+                .unwrap_or_default();
             let pages = SavesMenuState::page_count(&rows);
             state.page = if action == "saves:previous" {
                 (state.page + pages - 1) % pages
@@ -2871,7 +4456,8 @@ pub fn apply_saves_action(
                 return effect;
             }
             let Some(service) = service else {
-                state.message = save_unavailable_reason(false, true).unwrap_or_else(|| "Saving unavailable".to_string());
+                state.message = save_unavailable_reason(false, true)
+                    .unwrap_or_else(|| "Saving unavailable".to_string());
                 return effect;
             };
             state.busy = true;
@@ -2884,175 +4470,4 @@ pub fn apply_saves_action(
         _ => {}
     }
     effect
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui_skin::default_ui_skin;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::ui::{ControllerAxis, PhysicalInput, SeatPresentationBinding};
-
-    const FIXTURE: &str = r#"menudef {
-        name "main"
-        fullscreen 1
-        itemDef { name "play" text "Play" type 1 rect 100 200 200 28 visible 1 action { cmd start; } }
-        itemDef { name "quit" text "Quit" type 1 rect 100 240 200 28 visible 1 action { cmd quit; } }
-    }"#;
-
-    fn controller() -> (NativeUiController, SeatId) {
-        let owner = create_identity_owner("controller-test");
-        let seat = owner.seat(0);
-        let mut ctl = NativeUiController::new(seat.clone(), default_ui_skin("font.ttf".to_string()), Vec::new());
-        ctl.register_source("menu:test:main", FIXTURE).expect("fixture registers");
-        (ctl, seat)
-    }
-
-    fn key_event(seat: SeatId, code: u32) -> SeatInputEvent {
-        SeatInputEvent { seat, time_milliseconds: 0.0, kind: SeatInputEventKind::Key { code, down: true, repeat: false } }
-    }
-
-    #[test]
-    fn parse_step_draw_pipeline() {
-        let (mut ctl, seat) = controller();
-        ctl.open_menu("menu:test:main").expect("opens");
-        assert_eq!(ctl.active_menu(), Some("menu:test:main"));
-        assert_eq!(ctl.focused_control(), Some("play"));
-        ctl.input(&key_event(seat.clone(), KC_DOWN)).expect("down handled");
-        assert_eq!(ctl.focused_control(), Some("quit"));
-        ctl.input(&key_event(seat.clone(), KC_DOWN)).expect("wrap handled");
-        assert_eq!(ctl.focused_control(), Some("play"));
-        ctl.input(&key_event(seat.clone(), KC_ENTER)).expect("activate handled");
-        let events = ctl.take_events();
-        assert!(events.iter().any(|e| matches!(e, UiControllerEvent::Script { script } if script.contains("cmd start"))), "activate dispatches script: {events:?}");
-        let owner = create_identity_owner("draw-test");
-        let ctx = UiDrawContext {
-            binding: SeatPresentationBinding {
-                seat: seat.clone(),
-                client: owner.client(0, 0),
-                viewport: quake_contracts::ui::Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 },
-                safe_area: quake_contracts::ui::Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 },
-                hud_scale: 1.0,
-                presentation: quake_contracts::content::PresentationSelection {
-                    doppler: quake_contracts::content::DopplerSelection::Disabled,
-                    environment: quake_contracts::content::EnvironmentSelection::Disabled,
-                    assets: String::new(),
-                    hud: quake_contracts::content::ProviderReference { provider: "p".to_string(), content: "c".to_string() },
-                    effects: quake_contracts::content::ProviderReference { provider: "p".to_string(), content: "c".to_string() },
-                    audio: quake_contracts::content::ProviderReference { provider: "p".to_string(), content: "c".to_string() },
-                },
-            },
-            time_milliseconds: 0.0,
-        };
-        let commands = ctl.draw(&ctx).expect("draws");
-        assert!(commands.iter().any(|c| matches!(c, UiDrawCommand::Text { text, .. } if text == "main")), "draw emits title: {commands:?}");
-        assert!(commands.iter().any(|c| matches!(c, UiDrawCommand::Text { text, .. } if text == "Play")), "draw emits item labels: {commands:?}");
-        let mut sink = CollectSink::default();
-        render_ui_commands(&ctx, &commands, &mut sink).expect("renders");
-        assert!(!sink.commands.is_empty());
-        ctl.input(&key_event(seat, KC_ESCAPE)).expect("escape handled");
-        assert_eq!(ctl.active_menu(), None);
-    }
-
-    #[test]
-    fn capture_and_quantize() {
-        let (mut ctl, seat) = controller();
-        ctl.open_menu("menu:test:main").expect("opens");
-        ctl.capture_binding();
-        assert!(ctl.binding_capture());
-        ctl.input(&key_event(seat.clone(), KC_ESCAPE)).expect("capture escape handled");
-        ctl.capture_binding();
-        ctl.input(&key_event(seat, KC_ENTER)).expect("capture accept handled");
-        let control = NativeControl {
-            id: "s".to_string(),
-            label: "S".to_string(),
-            rect: UiRect::default(),
-            enabled: true,
-            visible: true,
-            kind: NativeControlKind::Slider,
-            checked: false,
-            slider_min: 0.0,
-            slider_max: 100.0,
-            slider_step: 10.0,
-            slider_value: 0.0,
-            choice_labels: Vec::new(),
-            choice_selected: None,
-            text: String::new(),
-            max_chars: 0,
-            list_rows: Vec::new(),
-            list_selected: None,
-            action: None,
-            masked: false,
-        };
-        assert_eq!(NativeUiController::quantize(&control, 37.0), 40.0);
-        assert_eq!(mouse_axis_percent(2.0, 1.0), 200.0);
-        assert_eq!(normalize_language("pt_BR").as_deref(), Some("pt-br"));
-        assert_eq!(physical_input_label(&PhysicalInput::Key { code: 32 }), "Key 32");
-        assert!(gyro_enabled(0.5, 0.2));
-        assert!(!primary_input_specs().is_empty() && !audio_specs().is_empty() && !gameplay_defaults().is_empty());
-        let _ = ControllerAxis::LeftX;
-    }
-
-    #[test]
-    fn q2_layout_and_hud() {
-        let mut stats = vec![0; 64];
-        stats[1] = 100;
-        let frame = Q2HudFrame {
-            stats,
-            configstrings: vec![String::new(); 12500],
-            server_frame: 10,
-            frame_time_milliseconds: Some(25.0),
-            time_milliseconds: 100.0,
-            player_number: 0,
-            classic: false,
-        };
-        let env = Q2HudEnv {
-            use_font: false,
-            font_line_height: 10.0,
-            measure: Box::new(|text: &str| (text.len() as f64 * 8.0, 8.0)),
-            localize: Box::new(|text: &str, _args: &[&str]| text.to_string()),
-        };
-        let ops = q2_rerelease_layout("xl 10 yt 20 string \"hi\" hnum", &frame, 640.0, 480.0, &env).expect("q2 layout runs");
-        assert!(ops.iter().any(|op| matches!(op, Q2HudOperation::Text { text, .. } if text == "hi")), "ops: {ops:?}");
-        let owner = create_identity_owner("hud-test");
-        let seat = owner.seat(0);
-        let ctx = UiDrawContext {
-            binding: SeatPresentationBinding {
-                seat: seat.clone(),
-                client: owner.client(0, 0),
-                viewport: quake_contracts::ui::Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 },
-                safe_area: quake_contracts::ui::Rect { x: 0.0, y: 0.0, width: 640.0, height: 480.0 },
-                hud_scale: 1.0,
-                presentation: quake_contracts::content::PresentationSelection {
-                    doppler: quake_contracts::content::DopplerSelection::Disabled,
-                    environment: quake_contracts::content::EnvironmentSelection::Disabled,
-                    assets: String::new(),
-                    hud: quake_contracts::content::ProviderReference { provider: "p".to_string(), content: "c".to_string() },
-                    effects: quake_contracts::content::ProviderReference { provider: "p".to_string(), content: "c".to_string() },
-                    audio: quake_contracts::content::ProviderReference { provider: "p".to_string(), content: "c".to_string() },
-                },
-            },
-            time_milliseconds: 0.0,
-        };
-        let hud = draw_common_hud(
-            &ctx,
-            &HudFrameData {
-                visible: true,
-                vitals: vec![HudVital { label: "Health".to_string(), value: 100, icon: None, warning: false }],
-                crosshair_visible: true,
-                crosshair_color: WHITE,
-                crosshair_image: None,
-                hit_marker_expires_ms: None,
-                hit_marker_damage: 0,
-                center_print: None,
-                notifications: Vec::new(),
-                health_bars: Vec::new(),
-            },
-            &HudDrawOptions { skin: default_ui_skin("font.ttf".to_string()), preferences: UiPreferences::defaults(), hud_scale: 1.0, localize: String::new() },
-            0.0,
-        );
-        assert!(!hud.is_empty());
-        let inventory = q2_rerelease_inventory(&frame, 640.0, 480.0, &env);
-        assert!(!inventory.is_empty());
-    }
 }

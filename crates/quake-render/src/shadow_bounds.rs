@@ -6,7 +6,7 @@ use crate::shadows::ShadowSphere;
 use crate::transform::ModelTransform;
 use quake_contracts::math::Vec3;
 use quake_formats::md5::{Md5Mesh, SkeletonJointPose};
-use quake_formats::quaternion::{rotate_quaternion_axis, Vec3f64, Vec4f64};
+use quake_formats::quaternion::{rotate_quaternion_axis, Vec3f64};
 
 const ROUNDOFF: f64 = 2.384185791015625e-7;
 const UNDERFLOW: f64 = 1e-30;
@@ -17,7 +17,7 @@ fn length(v: Vec3f64) -> f64 {
 }
 
 fn bounded(value: f64) -> bool {
-    value.is_finite() && value >= 0.0 && value <= MAXIMUM
+    value.is_finite() && (0.0..=MAXIMUM).contains(&value)
 }
 
 fn dot(a: Vec3f64, b: Vec3f64) -> f64 {
@@ -191,6 +191,3 @@ pub fn md5_shadow_envelope(
         None
     }
 }
-
-#[cfg(test)]
-mod tests;

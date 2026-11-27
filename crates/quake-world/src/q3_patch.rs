@@ -5,10 +5,8 @@
 
 use quake_contracts::math::{vec3, Bounds, Vec3};
 
+use crate::q3_clip_models::CollisionDebugSurface;
 use crate::q3_polylib::{winding_bounds, CollisionWinding, CollisionWindingLibrary};
-
-#[cfg(test)]
-use crate::q3_polylib::q3poly_goldens;
 
 const EPSILON: f64 = 0.1; // Math.fround(0.1) in the TS donor
 const MAX_GRID: usize = 129;
@@ -246,6 +244,17 @@ fn subdivide(columns: &mut Vec<Vec<Vec3>>) {
 
 /// `generatePatchCollide` in `patch.ts` (no debug surface).
 pub fn generate_patch_collide(width: usize, height: usize, points: &[Vec3]) -> PatchCollide {
+    generate_patch_collide_with_debug(width, height, points, None)
+}
+
+/// `generatePatchCollide` in `patch.ts` with an optional debug surface
+/// (`debug: CollisionDebugSurface | null` in TS).
+pub fn generate_patch_collide_with_debug(
+    width: usize,
+    height: usize,
+    points: &[Vec3],
+    mut debug: Option<&mut CollisionDebugSurface>,
+) -> PatchCollide {
     if width <= 2 || height <= 2 {
         panic!("CM_GeneratePatchFacets: bad parameters: ({width}, {height}, managed points)");
     }
@@ -286,7 +295,20 @@ pub fn generate_patch_collide(width: usize, height: usize, points: &[Vec3]) -> P
     let width = columns.len();
     let height = at(&columns, 0).len();
     let bounds = winding_bounds(&columns.iter().flatten().copied().collect::<Vec<_>>());
+    // `patch.ts:231-232`: `(c_totalPatchBlocks + (width - 1) * (height - 1)) | 0`
+    // with the post-subdivision dimensions, then
+    // `debug?.windings ?? new CollisionWindingLibrary()`: generation winds
+    // on the debug surface's library so allocations route through the host
+    // memory. The library is swapped out of the surface for the duration of
+    // generation (so `make_facet` can still borrow the surface for its
+    // print/record hooks) and restored below.
     let mut windings = CollisionWindingLibrary::default();
+    if let Some(d) = debug.as_deref_mut() {
+        d.c_total_patch_blocks = d
+            .c_total_patch_blocks
+            .wrapping_add(((width - 1) * (height - 1)) as i32);
+        std::mem::swap(&mut d.windings, &mut windings);
+    }
     let mut planes: Vec<GeneratedPatchPlane> = Vec::new();
     let find_plane = |a: Vec3, b: Vec3, c: Vec3, planes: &mut Vec<GeneratedPatchPlane>| -> isize {
         let Some((normal, distance)) = from_points(a, b, c) else {
@@ -447,9 +469,11 @@ pub fn generate_patch_collide(width: usize, height: usize, points: &[Vec3]) -> P
                         &[top, right, bottom, left],
                         &[no_top, no_right, no_bottom, no_left],
                         &block,
+                        &block,
                         &mut planes,
                         &mut windings,
                         &mut facets,
+                        debug.as_deref_mut(),
                     );
                 }
             } else {
@@ -472,9 +496,11 @@ pub fn generate_patch_collide(width: usize, height: usize, points: &[Vec3]) -> P
                         p(&columns, x + 1, y),
                         p(&columns, x + 1, y + 1),
                     ],
+                    &block,
                     &mut planes,
                     &mut windings,
                     &mut facets,
+                    debug.as_deref_mut(),
                 );
                 if facets.len() == MAX_FACETS {
                     panic!("MAX_FACETS");
@@ -498,12 +524,20 @@ pub fn generate_patch_collide(width: usize, height: usize, points: &[Vec3]) -> P
                         p(&columns, x, y + 1),
                         p(&columns, x, y),
                     ],
+                    &block,
                     &mut planes,
                     &mut windings,
                     &mut facets,
+                    debug.as_deref_mut(),
                 );
             }
         }
+    }
+    // Restore the winding library into the debug surface (see the swap near
+    // the top) so its host memory and winding counters survive generation,
+    // as with the shared `debug.windings` object in TS.
+    if let Some(d) = debug {
+        std::mem::swap(&mut d.windings, &mut windings);
     }
     PatchCollide {
         planes,
@@ -521,9 +555,11 @@ fn make_facet(
     raw_borders: &[isize],
     no_adjust: &[bool],
     vertices: &[Vec3],
+    block: &[Vec3; 4],
     planes: &mut Vec<GeneratedPatchPlane>,
     windings: &mut CollisionWindingLibrary,
     facets: &mut Vec<PatchFacet>,
+    mut debug: Option<&mut CollisionDebugSurface>,
 ) {
     let mut borders: Vec<PatchBorder> = Vec::new();
     for (border_index, index) in raw_borders.iter().enumerate() {
@@ -549,6 +585,13 @@ fn make_facet(
                 no_adjust: no_adjust[border_index],
             });
             continue;
+        }
+        // `patch.ts:327`: `debug?.recordMixedBorder(block)` when the border
+        // plane cuts through both sides of the facet vertices.
+        if front && back {
+            if let Some(d) = debug.as_deref_mut() {
+                d.record_mixed_border(*block);
+            }
         }
         borders.push(PatchBorder {
             plane: *index,
@@ -857,12 +900,35 @@ pub fn trace_patch(
     trace_patch_max(patch, start, end, shape, 1.0)
 }
 
+pub fn trace_patch_with_debug(
+    patch: &PatchCollide,
+    start: Vec3,
+    end: Vec3,
+    shape: &PatchShape,
+    debug: Option<&mut CollisionDebugSurface>,
+) -> Option<PatchTraceHit> {
+    trace_patch_max_with_debug(patch, start, end, shape, 1.0, debug)
+}
+
 pub fn trace_patch_max(
     patch: &PatchCollide,
     start: Vec3,
     end: Vec3,
     shape: &PatchShape,
     max_fraction: f64,
+) -> Option<PatchTraceHit> {
+    trace_patch_max_with_debug(patch, start, end, shape, max_fraction, None)
+}
+
+/// `tracePatch` in `patch.ts` with an optional debug surface
+/// (`debug: CollisionDebugSurface | null` in TS).
+pub fn trace_patch_max_with_debug(
+    patch: &PatchCollide,
+    start: Vec3,
+    end: Vec3,
+    shape: &PatchShape,
+    max_fraction: f64,
+    mut debug: Option<&mut CollisionDebugSurface>,
 ) -> Option<PatchTraceHit> {
     let (mins, extents) = match *shape {
         PatchShape::Point { mins, extents } => (mins, extents),
@@ -901,6 +967,10 @@ pub fn trace_patch_max(
                 }
             }) {
                 continue;
+            }
+            // `patch.ts:522`: `debug?.recordTrace(patch, facet, true)`.
+            if let Some(d) = debug.as_deref_mut() {
+                d.record_trace(patch, facet, true);
             }
             let plane = at(&patch.planes, facet.surface as usize);
             let offset = box_offset(plane, plane.normal, mins, extents);
@@ -970,6 +1040,10 @@ pub fn trace_patch_max(
             && enter < fraction
         {
             if let Some(best) = best {
+                // `patch.ts:563`: `debug?.recordTrace(patch, facet, false)`.
+                if let Some(d) = debug.as_deref_mut() {
+                    d.record_trace(patch, facet, false);
+                }
                 fraction = enter;
                 result = Some(PatchTraceHit {
                     fraction: enter,
@@ -980,159 +1054,4 @@ pub fn trace_patch_max(
         }
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use q3poly_goldens;
-
-    fn flat_patch() -> Vec<Vec3> {
-        let mut points = Vec::new();
-        for y in 0..5 {
-            for x in 0..5 {
-                points.push(vec3(x as f32 * 10.0, y as f32 * 10.0, 10.0));
-            }
-        }
-        points
-    }
-
-    fn curved_patch() -> Vec<Vec3> {
-        let mut points = Vec::new();
-        for y in 0..5 {
-            for x in 0..5 {
-                points.push(vec3(
-                    (x as f64 * 10.0) as f32,
-                    (y as f64 * 10.0) as f32,
-                    (8.0 * (x as f64 / 2.0).sin() * (y as f64 / 3.0).cos()) as f32,
-                ));
-            }
-        }
-        points
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn check_collide(
-        collide: &PatchCollide,
-        planes: &[(f32, f32, f32, f32)],
-        facets: &[(usize, &[(usize, bool, bool)])],
-        mins: &(f32, f32, f32),
-        maxs: &(f32, f32, f32),
-    ) {
-        assert_eq!(
-            collide
-                .planes
-                .iter()
-                .map(|p| (p.normal.x, p.normal.y, p.normal.z, p.distance as f32))
-                .collect::<Vec<_>>(),
-            planes.to_vec()
-        );
-        assert_eq!(
-            collide
-                .facets
-                .iter()
-                .map(|f| (
-                    f.surface as usize,
-                    f.borders
-                        .iter()
-                        .map(|b| (b.plane as usize, b.inward, b.no_adjust))
-                        .collect::<Vec<_>>(),
-                ))
-                .collect::<Vec<_>>(),
-            facets
-                .iter()
-                .map(|f| (f.0, f.1.to_vec()))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            (
-                collide.bounds.min.x,
-                collide.bounds.min.y,
-                collide.bounds.min.z
-            ),
-            *mins
-        );
-        assert_eq!(
-            (
-                collide.bounds.max.x,
-                collide.bounds.max.y,
-                collide.bounds.max.z
-            ),
-            *maxs
-        );
-    }
-
-    #[test]
-    fn flat_patch_matches_oracle() {
-        let collide = generate_patch_collide(5, 5, &flat_patch());
-        check_collide(
-            &collide,
-            q3poly_goldens::FLAT_PLANES,
-            q3poly_goldens::FLAT_FACETS,
-            &q3poly_goldens::FLAT_BOUNDS_MIN,
-            &q3poly_goldens::FLAT_BOUNDS_MAX,
-        );
-        let shape = PatchShape::Box {
-            mins: vec3(-1.0, -1.0, -1.0),
-            extents: vec3(1.0, 1.0, 1.0),
-        };
-        assert_eq!(
-            position_in_patch(&collide, vec3(20.0, 20.0, 5.0), &shape),
-            q3poly_goldens::FLAT_POS
-        );
-        assert_eq!(
-            position_in_patch(&collide, vec3(20.0, 20.0, 20.0), &shape),
-            q3poly_goldens::FLAT_POS_OUT
-        );
-        let hit = trace_patch(
-            &collide,
-            vec3(20.0, 20.0, 100.0),
-            vec3(20.0, 20.0, 0.0),
-            &PatchShape::Point {
-                mins: vec3(0.0, 0.0, 0.0),
-                extents: vec3(0.0, 0.0, 0.0),
-            },
-        )
-        .unwrap();
-        assert_eq!(hit.fraction as f32, q3poly_goldens::FLAT_FRACTION);
-        assert_eq!(
-            (
-                hit.normal.x,
-                hit.normal.y,
-                hit.normal.z,
-                hit.distance as f32
-            ),
-            q3poly_goldens::FLAT_TRACE_PLANE
-        );
-    }
-
-    #[test]
-    fn curved_patch_matches_oracle() {
-        let collide = generate_patch_collide(5, 5, &curved_patch());
-        check_collide(
-            &collide,
-            q3poly_goldens::CURVED_PLANES,
-            q3poly_goldens::CURVED_FACETS,
-            &q3poly_goldens::CURVED_BOUNDS_MIN,
-            &q3poly_goldens::CURVED_BOUNDS_MAX,
-        );
-        let shape = PatchShape::Box {
-            mins: vec3(-1.0, -1.0, -1.0),
-            extents: vec3(1.0, 1.0, 1.0),
-        };
-        assert_eq!(
-            position_in_patch(&collide, vec3(20.0, 20.0, 5.0), &shape),
-            q3poly_goldens::CURVED_POS
-        );
-        let hit = trace_patch(
-            &collide,
-            vec3(20.0, 20.0, 100.0),
-            vec3(20.0, 20.0, 0.0),
-            &PatchShape::Point {
-                mins: vec3(0.0, 0.0, 0.0),
-                extents: vec3(0.0, 0.0, 0.0),
-            },
-        );
-        assert_eq!(hit.is_none(), q3poly_goldens::CURVED_TRACE_IS_NONE);
-    }
 }

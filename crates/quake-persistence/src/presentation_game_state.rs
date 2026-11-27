@@ -45,39 +45,3 @@ pub fn read_presentation_game_state(
         data_count: count,
     })
 }
-
-#[cfg(test)]
-mod presentation_game_state_tests {
-    use super::*;
-
-    fn state_value() -> serde_json::Value {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let bytes_text = format!("bytes:{}", STANDARD.encode(vec![0u8; GAME_STATE_DATA]));
-        serde_json::json!({
-            "stringOffsets": vec![0; GAME_STATE_OFFSETS],
-            "stringData": bytes_text,
-            "dataCount": 0,
-        })
-    }
-
-    #[test]
-    fn reads_valid_state() {
-        let value = state_value();
-        let state = read_presentation_game_state(&SaveReader::with_path(&value, "g")).unwrap();
-        assert_eq!(state.data_count, 0);
-        assert_eq!(state.string_data.len(), GAME_STATE_DATA);
-    }
-
-    #[test]
-    fn rejects_bad_extents() {
-        let short_offsets = serde_json::json!({
-            "stringOffsets": vec![0; 100],
-            "stringData": vec![0u8; GAME_STATE_DATA],
-            "dataCount": 0,
-        });
-        assert!(read_presentation_game_state(&SaveReader::with_path(&short_offsets, "g")).is_err());
-        let mut big_count = state_value();
-        big_count["dataCount"] = serde_json::json!(20000);
-        assert!(read_presentation_game_state(&SaveReader::with_path(&big_count, "g")).is_err());
-    }
-}

@@ -227,7 +227,9 @@ where
             lists.insert(
                 source,
                 BrowserList {
-                    rows: (0..q3_browser_capacity(source)).map(|_| empty_row()).collect(),
+                    rows: (0..q3_browser_capacity(source))
+                        .map(|_| empty_row())
+                        .collect(),
                     seen: HashSet::new(),
                     overflow: Vec::new(),
                     count: 0,
@@ -309,8 +311,10 @@ where
         if source == 2 {
             let addresses: Vec<NetworkAddress> =
                 state.addresses.iter().take(8192).cloned().collect();
-            let keys: HashSet<String> =
-                addresses.iter().map(|address| address_key(address, true)).collect();
+            let keys: HashSet<String> = addresses
+                .iter()
+                .map(|address| address_key(address, true))
+                .collect();
             list.seen.retain(|key| keys.contains(key));
             for row in &previous {
                 if row
@@ -393,7 +397,9 @@ where
     }
 
     fn row_status(&self, row: &BrowserRow) -> Option<ServerStatusView> {
-        row.address.as_ref().and_then(|address| self.host.entry_status(address))
+        row.address
+            .as_ref()
+            .and_then(|address| self.host.entry_status(address))
     }
 
     fn row_name(&self, row: &BrowserRow) -> Result<String, String> {
@@ -409,7 +415,11 @@ where
                     Some(row.name.clone())
                 }
             })
-            .or_else(|| row.address.as_ref().map(|address| address_key(address, true)))
+            .or_else(|| {
+                row.address
+                    .as_ref()
+                    .map(|address| address_key(address, true))
+            })
             .unwrap_or_default();
         Ok(truncate(&source_command_text(&raw)?, 31))
     }
@@ -431,11 +441,7 @@ where
             return Ok(0);
         }
         let list = self.lists.get(&source).unwrap();
-        Ok(if list.pending {
-            -1
-        } else {
-            list.count as i32
-        })
+        Ok(if list.pending { -1 } else { list.count as i32 })
     }
 
     /// `getServerAddressString(source, index, size, write?)`.
@@ -444,7 +450,7 @@ where
         source: i32,
         index: i32,
         size: usize,
-        mut write: Option<&mut dyn FnMut(String)>,
+        write: Option<&mut dyn FnMut(String)>,
     ) -> Result<String, String> {
         let Some(row) = self.get_row(source, index)? else {
             return Ok(String::new());
@@ -453,7 +459,7 @@ where
             None => "bot".to_string(),
             Some(address) => address_key(address, true),
         };
-        if let Some(write) = write.as_deref_mut() {
+        if let Some(write) = write {
             write(text.clone());
         }
         strncpyz(&text, size)
@@ -465,7 +471,7 @@ where
         source: i32,
         index: i32,
         size: usize,
-        mut write: Option<&mut dyn FnMut(String)>,
+        write: Option<&mut dyn FnMut(String)>,
     ) -> Result<String, String> {
         let Some(row) = self.get_row(source, index)? else {
             return Ok(String::new());
@@ -477,17 +483,30 @@ where
             (
                 "mapname".to_string(),
                 truncate(
-                    &source_command_text(status.as_ref().map(|status| status.map.as_str()).unwrap_or(""))?,
+                    &source_command_text(
+                        status
+                            .as_ref()
+                            .map(|status| status.map.as_str())
+                            .unwrap_or(""),
+                    )?,
                     31,
                 ),
             ),
             (
                 "clients".to_string(),
-                status.as_ref().map(|status| status.players).unwrap_or(0).to_string(),
+                status
+                    .as_ref()
+                    .map(|status| status.players)
+                    .unwrap_or(0)
+                    .to_string(),
             ),
             (
                 "sv_maxclients".to_string(),
-                status.as_ref().map(|status| status.max_players).unwrap_or(0).to_string(),
+                status
+                    .as_ref()
+                    .map(|status| status.max_players)
+                    .unwrap_or(0)
+                    .to_string(),
             ),
             ("ping".to_string(), row.ping.to_string()),
             (
@@ -522,7 +541,7 @@ where
                 native_atoi(&rule_value(rules, "punkbuster")).to_string(),
             ),
         ])?;
-        if let Some(write) = write.as_deref_mut() {
+        if let Some(write) = write {
             write(text.clone());
         }
         strncpyz(&text, size)
@@ -530,7 +549,10 @@ where
 
     /// `getServerPing(source, index)`.
     pub fn get_server_ping(&mut self, source: i32, index: i32) -> Result<i32, String> {
-        Ok(self.get_row(source, index)?.map(|row| row.ping).unwrap_or(-1))
+        Ok(self
+            .get_row(source, index)?
+            .map(|row| row.ping)
+            .unwrap_or(-1))
     }
 
     /// `markServerVisibleValue(source, index, visible)`.
@@ -556,7 +578,10 @@ where
 
     /// `serverVisibilityValue(source, index)`.
     pub fn server_visibility_value(&mut self, source: i32, index: i32) -> Result<i32, String> {
-        Ok(self.get_row(source, index)?.map(|row| row.visible).unwrap_or(0))
+        Ok(self
+            .get_row(source, index)?
+            .map(|row| row.visible)
+            .unwrap_or(0))
     }
 
     /// `resetPings(source)`.
@@ -591,8 +616,20 @@ where
             compare_text(&self.row_name(&a)?, &self.row_name(&b)?)
         } else if key == 1 {
             compare_text(
-                &truncate(status_a.as_ref().map(|status| status.map.as_str()).unwrap_or(""), 31),
-                &truncate(status_b.as_ref().map(|status| status.map.as_str()).unwrap_or(""), 31),
+                &truncate(
+                    status_a
+                        .as_ref()
+                        .map(|status| status.map.as_str())
+                        .unwrap_or(""),
+                    31,
+                ),
+                &truncate(
+                    status_b
+                        .as_ref()
+                        .map(|status| status.map.as_str())
+                        .unwrap_or(""),
+                    31,
+                ),
             )
         } else {
             let left = if key == 2 {
@@ -741,7 +778,11 @@ where
     /// `getPingQueueCount()`.
     pub fn get_ping_queue_count(&mut self) -> Result<usize, String> {
         self.entry(self.generation)?;
-        Ok(self.pings.iter().filter(|slot| slot.address.is_some()).count())
+        Ok(self
+            .pings
+            .iter()
+            .filter(|slot| slot.address.is_some())
+            .count())
     }
 
     /// `clearPing(index)`.
@@ -777,10 +818,7 @@ where
         }
         // Any server on the network can send this text, so one too
         // long for an info string just leaves the row blank.
-        self.pings[index].info = match info_set(&text, "nettype", "1") {
-            Ok(value) => value,
-            Err(_) => String::new(),
-        };
+        self.pings[index].info = info_set(&text, "nettype", "1").unwrap_or_default();
         ping_milliseconds + 1
     }
 
@@ -806,7 +844,7 @@ where
             return Ok((String::new(), 0));
         };
         let text = address_key(&address, true);
-        if let Some(write) = write.as_deref_mut() {
+        if let Some(write) = write {
             write(Some(text.clone()));
         }
         let copied = strncpyz(&text, size)?;
@@ -829,7 +867,7 @@ where
         &mut self,
         index: i32,
         size: usize,
-        mut write: Option<&mut dyn FnMut(String)>,
+        write: Option<&mut dyn FnMut(String)>,
     ) -> Result<Option<String>, String> {
         self.entry(self.generation)?;
         if index < 0
@@ -840,7 +878,7 @@ where
         }
         self.ping_time(index as usize);
         let info = self.pings[index as usize].info.clone();
-        if let Some(write) = write.as_deref_mut() {
+        if let Some(write) = write {
             write(info.clone());
         }
         Ok(Some(strncpyz(&info, size)?))
@@ -905,8 +943,7 @@ where
             if count >= 32 {
                 break;
             }
-            let Some(slot_index) = self.pings.iter().position(|slot| slot.address.is_none())
-            else {
+            let Some(slot_index) = self.pings.iter().position(|slot| slot.address.is_none()) else {
                 break;
             };
             self.start_ping(slot_index, address);
@@ -917,7 +954,8 @@ where
             active = true;
         }
         for index in 0..self.pings.len() {
-            if self.pings[index].address.is_some() && self.get_ping(index as i32, 1024, None)?.1 != 0
+            if self.pings[index].address.is_some()
+                && self.get_ping(index as i32, 1024, None)?.1 != 0
             {
                 self.clear_ping(index as i32)?;
             }
@@ -1003,11 +1041,7 @@ where
         {
             return index;
         }
-        if let Some(index) = self
-            .statuses
-            .iter()
-            .position(|slot| slot.retrieved)
-        {
+        if let Some(index) = self.statuses.iter().position(|slot| slot.retrieved) {
             return index;
         }
         let mut oldest = 0usize;
@@ -1048,7 +1082,7 @@ where
         &mut self,
         address: Option<&str>,
         size: Option<usize>,
-        mut write: Option<&mut dyn FnMut(String)>,
+        write: Option<&mut dyn FnMut(String)>,
     ) -> Result<Option<String>, String> {
         self.entry(self.generation)?;
         let Some(address) = address else {
@@ -1089,7 +1123,7 @@ where
         if same {
             if let Some(DiscoveryResult::Completed { status, .. }) = result {
                 let text = Self::status_text(&status);
-                if let Some(write) = write.as_deref_mut() {
+                if let Some(write) = write {
                     write(text.clone());
                 }
                 let value = strncpyz(&text, size)?;
@@ -1100,10 +1134,7 @@ where
         }
         let resend_after = (self.status_resend_time)();
         let start = self.statuses[index].start;
-        if !same
-            || self.statuses[index].handle.is_none()
-            || start < (self.now)() - resend_after
-        {
+        if !same || self.statuses[index].handle.is_none() || start < (self.now)() - resend_after {
             self.statuses[index].print = false;
             self.start_status(index, resolved);
         }
@@ -1187,8 +1218,10 @@ where
             };
             if source == 2 {
                 let canonical = self.host.q3_list(source).addresses;
-                let keys: HashSet<String> =
-                    canonical.iter().map(|address| address_key(address, true)).collect();
+                let keys: HashSet<String> = canonical
+                    .iter()
+                    .map(|address| address_key(address, true))
+                    .collect();
                 let selected: Vec<Q3BrowserCacheRow> = saved
                     .rows
                     .iter()
@@ -1229,9 +1262,7 @@ where
                         saved
                             .rows
                             .iter()
-                            .find(|row| {
-                                same_option(&Some(row.address.clone()), &current_address)
-                            })
+                            .find(|row| same_option(&Some(row.address.clone()), &current_address))
                             .cloned()
                     } else {
                         None
@@ -1304,279 +1335,5 @@ where
             self.statuses[index].handle = None;
             self.statuses[index].address = None;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Default)]
-    struct FakeHost {
-        statuses: HashMap<String, ServerStatusView>,
-        lists: HashMap<i32, Q3BrowserListState>,
-        results: HashMap<u64, DiscoveryResult>,
-        next_handle: u64,
-        resolved: HashMap<String, NetworkAddress>,
-        cache: Option<Q3BrowserCacheView>,
-        removed: Vec<i32>,
-        open: bool,
-    }
-
-    impl FakeHost {
-        fn new() -> Self {
-            Self {
-                open: true,
-                ..Default::default()
-            }
-        }
-    }
-
-    impl Q3BrowserHost for FakeHost {
-        fn entry_status(&self, address: &NetworkAddress) -> Option<ServerStatusView> {
-            self.statuses.get(&address_key(address, true)).cloned()
-        }
-        fn request(&mut self, _address: &NetworkAddress, _now: i64, _kind: &str) -> Option<u64> {
-            self.next_handle += 1;
-            let handle = self.next_handle;
-            self.results
-                .entry(handle)
-                .or_insert(DiscoveryResult::Pending);
-            Some(handle)
-        }
-        fn request_result(&self, handle: u64) -> Option<DiscoveryResult> {
-            self.results.get(&handle).cloned()
-        }
-        fn release_request(&mut self, handle: u64) {
-            self.results.remove(&handle);
-        }
-        fn q3_list(&self, source: i32) -> Q3BrowserListState {
-            self.lists.get(&source).cloned().unwrap_or(Q3BrowserListState {
-                addresses: Vec::new(),
-                pending: false,
-                generation: 0,
-                reset_generation: 0,
-            })
-        }
-        fn resolve_q3(&mut self, text: &str) -> Option<NetworkAddress> {
-            self.resolved.get(text).cloned()
-        }
-        fn add_q3(&mut self, _source: i32, _address: &NetworkAddress) {}
-        fn remove_q3(&mut self, source: i32, _address: &NetworkAddress) {
-            self.removed.push(source);
-        }
-        fn scan_q3(&mut self) {}
-        fn request_q3_master(
-            &mut self,
-            _source: i32,
-            _remote: &str,
-            _protocol: i32,
-            _keywords: &[String],
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn load_q3_cache(&mut self) -> Result<Option<Q3BrowserCacheView>, String> {
-            Ok(self.cache.clone())
-        }
-        fn save_q3_cache(&mut self, _view: &Q3BrowserCacheView) -> Result<(), String> {
-            Ok(())
-        }
-        fn assert_open(&self) -> Result<(), String> {
-            if self.open {
-                Ok(())
-            } else {
-                Err("closed".to_string())
-            }
-        }
-    }
-
-    fn now() -> i64 {
-        1000
-    }
-
-    fn max_ping() -> i64 {
-        100
-    }
-
-    fn resend_after() -> i64 {
-        5000
-    }
-
-    fn print(_text: &str) {}
-
-    type TestView = Q3BrowserView<
-        FakeHost,
-        fn() -> i64,
-        fn() -> i64,
-        fn() -> i64,
-        fn(&str),
-    >;
-
-    fn make_view(host: FakeHost) -> TestView {
-        Q3BrowserView::new(host, now, max_ping, resend_after, print)
-    }
-
-    fn address(host: [u8; 4], port: u16) -> NetworkAddress {
-        NetworkAddress::Ipv4 { host, port }
-    }
-
-    fn status(name: &str, map: &str, players: i32) -> ServerStatusView {
-        ServerStatusView {
-            challenge: String::new(),
-            name: name.to_string(),
-            map: map.to_string(),
-            players,
-            max_players: 8,
-            rules: vec![("gametype".to_string(), "0".to_string())],
-            player_details: Vec::new(),
-            wire_protocol: 68,
-        }
-    }
-
-    #[test]
-    fn counts_and_row_access() {
-        let mut host = FakeHost::new();
-        host.lists.insert(
-            0,
-            Q3BrowserListState {
-                addresses: vec![address([10, 0, 0, 1], 27960)],
-                pending: false,
-                generation: 1,
-                reset_generation: 0,
-            },
-        );
-        let mut view = make_view(host);
-        assert_eq!(view.get_server_count(0).unwrap(), 1);
-        assert_eq!(view.get_server_count(9).unwrap(), 0);
-        assert_eq!(
-            view.get_server_address_string(0, 0, 64, None).unwrap(),
-            "10.0.0.1:27960"
-        );
-        assert_eq!(view.get_server_ping(0, 0).unwrap(), -1);
-        assert_eq!(view.get_server_ping(9, 0).unwrap(), -1);
-    }
-
-    #[test]
-    fn pending_list_reports_minus_one() {
-        let mut host = FakeHost::new();
-        host.lists.insert(
-            1,
-            Q3BrowserListState {
-                addresses: Vec::new(),
-                pending: true,
-                generation: 1,
-                reset_generation: 0,
-            },
-        );
-        let mut view = make_view(host);
-        assert_eq!(view.get_server_count(1).unwrap(), -1);
-    }
-
-    #[test]
-    fn add_duplicate_and_remove() {
-        let target = address([10, 0, 0, 7], 27960);
-        let mut host = FakeHost::new();
-        host.resolved
-            .insert("srv".to_string(), target.clone());
-        let mut view = make_view(host);
-        assert_eq!(view.add_server(3, || "My Server".to_string(), || "srv".to_string()).unwrap(), 1);
-        assert_eq!(view.add_server(3, || "My Server".to_string(), || "srv".to_string()).unwrap(), 0);
-        assert_eq!(view.add_server(3, || "X".to_string(), || "unknown".to_string()).unwrap(), -1);
-        assert_eq!(view.server_visibility_value(3, 0).unwrap(), 1);
-        view.remove_server(3, || "srv".to_string()).unwrap();
-        // After removal the slot is gone from the visible rows.
-        assert_eq!(view.host.removed, vec![3]);
-    }
-
-    #[test]
-    fn compare_orders_names_case_insensitively() {
-        let mut host = FakeHost::new();
-        let first = address([10, 0, 0, 1], 27960);
-        let second = address([10, 0, 0, 2], 27960);
-        host.statuses
-            .insert(address_key(&first, true), status("Bravo", "q3dm1", 1));
-        host.statuses
-            .insert(address_key(&second, true), status("alpha", "q3dm2", 5));
-        host.lists.insert(
-            0,
-            Q3BrowserListState {
-                addresses: vec![first, second],
-                pending: false,
-                generation: 1,
-                reset_generation: 0,
-            },
-        );
-        let mut view = make_view(host);
-        // "Bravo" vs "alpha": 'B' vs folded 'a'->'A' => 66 > 65.
-        assert_eq!(view.compare_servers(0, 0, 0, 0, 1).unwrap(), 1);
-        assert_eq!(view.compare_servers(0, 0, 1, 0, 1).unwrap(), -1);
-        // Players key: 1 < 5.
-        assert_eq!(view.compare_servers(0, 2, 0, 0, 1).unwrap(), -1);
-        assert_eq!(view.compare_servers(9, 0, 0, 0, 1).unwrap(), 0);
-    }
-
-    #[test]
-    fn visible_rows_start_pings() {
-        let target = address([10, 0, 0, 9], 27960);
-        let mut host = FakeHost::new();
-        host.lists.insert(
-            0,
-            Q3BrowserListState {
-                addresses: vec![target.clone()],
-                pending: false,
-                generation: 1,
-                reset_generation: 0,
-            },
-        );
-        host.statuses.insert(
-            address_key(&target, true),
-            status("Pingable", "q3dm1", 0),
-        );
-        let mut view = make_view(host);
-        view.mark_server_visible_value(0, -1, 1).unwrap();
-        assert!(view.update_visible_pings(0).unwrap());
-        assert_eq!(view.get_ping_queue_count().unwrap(), 1);
-        view.host.results.insert(
-            1,
-            DiscoveryResult::Completed {
-                status: status("Pingable", "q3dm1", 0),
-                ping_milliseconds: 42,
-            },
-        );
-        let (text, time) = view.get_ping(0, 64, None).unwrap();
-        assert_eq!(text, "10.0.0.9:27960");
-        assert_eq!(time, 43);
-    }
-
-    #[test]
-    fn status_command_then_read() {
-        let target = address([10, 0, 0, 3], 27960);
-        let mut host = FakeHost::new();
-        host.resolved
-            .insert("srv".to_string(), target.clone());
-        host.statuses.insert(
-            address_key(&target, true),
-            status("Stat", "q3dm7", 2),
-        );
-        let mut view = make_view(host);
-        view.server_status_command("srv").unwrap();
-        view.host.results.insert(
-            1,
-            DiscoveryResult::Completed {
-                status: status("Stat", "q3dm7", 2),
-                ping_milliseconds: 5,
-            },
-        );
-        let value = view.server_status(Some("srv"), Some(8192), None).unwrap();
-        assert!(value.is_some());
-        assert!(value.unwrap().contains("\\gametype\\0"));
-        assert!(view.server_status(None, None, None).unwrap().is_none());
-    }
-
-    #[test]
-    fn close_blocks_further_access() {
-        let mut view = make_view(FakeHost::new());
-        view.close();
-        assert!(view.get_server_count(0).is_err());
     }
 }

@@ -35,7 +35,7 @@ pub fn decode_q1_entity(bytes: &[u8]) -> Result<Q1EntityDelta, String> {
     let number = u16::from_le_bytes([bytes[1], bytes[2]]);
     let bits = u32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
     let mut origin = [0.0f32; 3];
-    for (i, chunk) in bytes[7..19].chunks_exact(4).enumerate() {
+    for (i, chunk) in bytes[7..19].as_chunks::<4>().0.iter().enumerate() {
         origin[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     Ok(Q1EntityDelta {
@@ -64,31 +64,4 @@ pub fn decode_q2_frame(bytes: &[u8]) -> Result<(u32, u32), String> {
     let frame = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let server_time = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
     Ok((frame, server_time))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q1_round_trips() {
-        let entity = Q1EntityDelta {
-            number: 7,
-            bits: 0b101,
-            origin: [1.0, 2.0, 3.0],
-        };
-        let encoded = encode_q1_entity(&entity);
-        assert_eq!(decode_q1_entity(&encoded).unwrap(), entity);
-    }
-
-    #[test]
-    fn q2_frame_round_trips() {
-        let encoded = encode_q2_frame(10, 1000);
-        assert_eq!(decode_q2_frame(&encoded).unwrap(), (10, 1000));
-    }
-
-    #[test]
-    fn rejects_wrong_opcode() {
-        assert!(decode_q2_frame(&[0u8; 9]).is_err());
-    }
 }

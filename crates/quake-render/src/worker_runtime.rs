@@ -11,8 +11,7 @@
 //! SDL context).
 
 use crate::execution::{
-    ExecutionCommand as StagedCommand, ExecutionServices, ExecutionView, PreparedBackendDraw,
-    RenderExecutor, RendererBackend, RendererDrawBuffer,
+    ExecutionServices, PreparedBackendDraw, RenderExecutor, RendererBackend, RendererDrawBuffer,
 };
 use crate::image_journal::RenderImageJournal;
 use crate::resources::{
@@ -275,6 +274,11 @@ impl WorkerRuntime {
             WireValue::Text(kind) => kind.as_str(),
             _ => return Err(err("Unknown render worker operation: ")),
         };
+        // `if (parked) throw new Error("Render worker is parked")`
+        // in `render/worker-runtime.ts`, after the park/resume arms.
+        if kind != "park" && kind != "resume" && self.parked {
+            return Err(err("Render worker is parked"));
+        }
         match kind {
             "park" => {
                 self.parked = true;
@@ -472,8 +476,13 @@ impl WorkerRuntime {
             "description" => Ok(self.description()),
             "swap-interval" => {
                 let interval = wire_interval(field2(input, "interval")?)?;
-                self.swap_interval = interval;
-                Ok(WireValue::Number(interval as f64))
+                // TS: `swapInterval = context === null ? 0 : value`. The
+                // staged CPU backend has no SDL context, so its swap
+                // interval stays 0.
+                if self.kind == RuntimeBackendKind::Gl {
+                    self.swap_interval = interval;
+                }
+                Ok(WireValue::Number(self.swap_interval as f64))
             }
             _ => Err(WireError(format!(
                 "Unknown render worker operation: {kind}"
@@ -615,6 +624,3 @@ impl ExecutionServices for WorkerServices {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

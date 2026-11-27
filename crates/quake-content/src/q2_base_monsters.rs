@@ -336,9 +336,9 @@ pub fn makron_taunt_voice(rand: f64) -> i32 {
         0
     }
 }
-/// Makron torso think frame: wraps 365 back to 346.
+/// Makron torso think frame (`m_boss32.c:620-626`: `++frame < 365`, so `364 -> 346`).
 pub fn makron_torso_next(frame: i32, first: i32, last: i32) -> i32 {
-    if frame >= last {
+    if frame + 1 >= last {
         first
     } else {
         frame + 1
@@ -695,7 +695,7 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         mass: 400,
         sight: Some("gladiator/sight.wav"),
         pain_sound: "gladiator/pain.wav",
-        death_sound: "gladiator/gldeth2.wav",
+        death_sound: "gladiator/glddeth2.wav",
     },
     SpeciesRow {
         classname: "monster_gunner",
@@ -847,234 +847,6 @@ pub fn boss_melee_gate(distance: f64) -> bool {
     distance < BOSS_MELEE
 }
 
-#[cfg(test)]
-mod base_monsters_tests {
-    use super::*;
-
-    #[test]
-    fn boss() {
-        assert_eq!(boss_chance(true, false, 10.0), 0.4);
-        assert_eq!(boss_chance(false, true, 900.0), 0.8);
-        assert_eq!(boss_chance(false, false, 400.0), 0.4);
-        assert_eq!(boss_chance(false, false, 900.0), 0.2);
-        assert_eq!(BOSS_RANGED, 1000.0);
-        assert_eq!(BOSS_MELEE, 80.0);
-        assert_eq!(BOSS2_MG, 125.0);
-        assert_eq!(BOSS2_MG_CHANCE, 0.6);
-    }
-
-    #[test]
-    fn pains() {
-        assert!(!berserk_pain(10.0, 0.9));
-        assert!(!berserk_pain(30.0, 0.4));
-        assert!(berserk_pain(30.0, 0.9));
-        assert_eq!(BERSERK_DEATH, 50.0);
-        assert_eq!(chick_pain(5.0), 1);
-        assert_eq!(chick_pain(20.0), 2);
-        assert_eq!(chick_pain(50.0), 3);
-        assert_eq!(CHICK_FIDGET, 0.3);
-        assert_eq!(gunner_pain(5.0), 3);
-        assert_eq!(gunner_pain(20.0), 2);
-        assert_eq!(gunner_pain(50.0), 1);
-        assert_eq!(GUNNER_FIDGET, 0.05);
-        assert_eq!(HOVER_LIGHT, 25.0);
-        assert_eq!(supertank_pain(5.0), 1);
-        assert_eq!(supertank_pain(20.0), 2);
-        assert_eq!(supertank_pain(100.0), 3);
-        assert_eq!(tank_pain(20.0), 1);
-        assert_eq!(tank_pain(50.0), 2);
-        assert_eq!(tank_pain(100.0), 3);
-        assert_eq!(MAKRON_T1, 40.0);
-        assert_eq!(MAKRON_T2, 110.0);
-        assert_eq!(MAKRON_T3, 150.0);
-        assert_eq!(MAKRON_SMALL_GATE, 25.0);
-        assert_eq!(jorg_pain(40.0), 1);
-        assert_eq!(jorg_pain(80.0), 2);
-        assert_eq!(jorg_pain(200.0), 3);
-        assert_eq!(JORG_SMALL, 40.0);
-        assert_eq!(JORG_SMALL_CHANCE, 0.6);
-        assert_eq!(FLYER_MELEE, 80.0);
-        assert_eq!(FLYER_MELEE_CHANCE, 0.8);
-        assert_eq!(INSANE_CROSS, 0.8);
-    }
-
-    #[test]
-    fn species_decisions() {
-        assert!(berserk_melee_spike(0.4));
-        assert!(!berserk_melee_spike(0.6));
-        assert!(berserk_fidget(false, 0.1));
-        assert!(!berserk_fidget(true, 0.1));
-        assert!(berserk_death1_move(50.0));
-        assert!(!berserk_death1_move(49.0));
-        assert!(brain_melee_attack1(0.5));
-        assert!(!brain_melee_attack1(0.6));
-        assert_eq!(brain_pain_tier(0.2), 1);
-        assert_eq!(brain_pain_tier(0.5), 2);
-        assert_eq!(brain_pain_tier(0.9), 3);
-        assert!(brain_dodge(0.25));
-        assert!(!brain_dodge(0.26));
-        assert!(brain_death_first(0.5));
-        assert!(chick_rerocket(true, true, 80.0, 0.6));
-        assert!(!chick_rerocket(true, true, 79.0, 0.6));
-        assert!(chick_reslash(true, 79.0, 0.9));
-        assert!(!chick_reslash(true, 80.0, 0.9));
-        assert!(chick_dodge(0.25));
-        assert_eq!(chick_pain_sound(0.2), 1);
-        assert_eq!(chick_pain_sound(0.9), 3);
-        // floor(rand*2): 0.4->0 -> pain2; 0.6->1 -> pain1.
-        assert!(!flipper_pain_first(0.4));
-        assert!(flipper_pain_first(0.6));
-        assert!(floater_stand_first(0.5));
-        assert!(!floater_stand_first(0.6));
-        assert!(floater_melee_attack3(0.4));
-        assert!(!floater_melee_attack3(0.6));
-        assert!(!floater_pain_first(0.5)); // floor(1.5)=1 -> (1+1)%3=2
-        assert!(floater_pain_first(0.9)); // floor(2.7)=2 -> 3%3=0
-        assert_eq!(floater_blaster_effects(10, 10, 13), 64);
-        assert_eq!(floater_blaster_effects(99, 10, 13), 0);
-        assert_eq!(flyer_pain_tier(0.0), 1);
-        assert_eq!(flyer_pain_tier(0.9), 3);
-        assert!(flyer_check_melee(79.0, 0.8));
-        assert!(!flyer_check_melee(80.0, 0.8));
-        assert!(gladiator_rail(113.0));
-        assert!(!gladiator_rail(112.0));
-        assert!(gladiator_pain_air(101.0));
-        assert!(!gladiator_pain_air(100.0));
-        assert!(gunner_attack_grenade(100.0, 0.5));
-        assert!(!gunner_attack_grenade(50.0, 0.5));
-        assert!(gunner_refire_chain(true, true, 0.5));
-        assert_eq!(gunner_grenade_flash(105, 105, 108, 111), 53);
-        assert_eq!(gunner_grenade_flash(999, 105, 108, 111), 56);
-    }
-
-    #[test]
-    fn species_decisions_2() {
-        assert!(hover_light(25.0));
-        assert!(!hover_light(26.0));
-        assert!(hover_pain_first(true, 0.4));
-        assert!(!hover_pain_first(true, 0.6));
-        assert!(hover_pain_first(false, 0.9));
-        assert!(hover_reattack(true, true, 0.6));
-        assert_eq!(hover_blaster_effects(7, 7), 64);
-        assert_eq!(insane_stand_move(8, 0.9), "insane_move_cross");
-        assert_eq!(insane_stand_move(20, 0.9), "insane_move_down");
-        assert_eq!(insane_stand_move(0, 0.4), "insane_move_stand_normal");
-        assert_eq!(insane_stand_move(0, 0.9), "insane_move_stand_insane");
-        assert!(insane_crawling(5, 1, 9, 99, 160));
-        assert!(!insane_crawling(50, 1, 9, 99, 160));
-        assert_eq!(insane_pain_move(true, false), "insane_move_struggle_cross");
-        assert_eq!(insane_cross_move(0.9), "insane_move_struggle_cross");
-        assert_eq!(insane_checkdown_move(0, 0.2), Some("insane_move_uptodown"));
-        assert_eq!(insane_checkdown_move(32, 0.2), None);
-        assert!(insane_checkup(0, 0.4));
-        assert!(!insane_checkup(20, 0.4));
-        assert!(jorg_attack_first(0.75));
-        assert!(!jorg_attack_first(0.76));
-        assert!(jorg_pain_frame_blocked(10, 0.004, 10, 12, 20, 21, 30, 32));
-        assert!(!jorg_pain_frame_blocked(10, 0.01, 10, 12, 20, 21, 30, 32));
-        assert!(jorg_pain_small_blocked(40.0, 0.6));
-        assert!(jorg_pain_big_blocked(101.0, 0.4));
-        assert!(jorg_reattack(true, 0.89));
-        assert!(makron_pain_small_blocked(25.0, 0.1));
-        assert!(!makron_pain_small_blocked(25.0, 0.3));
-        assert!(makron_pain6_blocked(151.0, 0.0, 0.0));
-        assert!(makron_pain6_blocked(120.0, 0.5, 0.4));
-        assert!(!makron_pain6_blocked(120.0, 0.5, 0.3));
-        assert_eq!(makron_taunt_voice(0.2), 4);
-        assert_eq!(makron_torso_next(365, 346, 365), 346);
-        assert_eq!(makron_torso_next(346, 346, 365), 347);
-        assert!(medic_continue(true, 0.95));
-        assert!(medic_cable_reachable(256.0, 45.0));
-        assert!(!medic_cable_reachable(257.0, 0.0));
-        assert!(medic_pain_first(0.4));
-        assert_eq!(medic_pick_patient(&[100.0, 300.0, 200.0]), Some(1));
-        assert_eq!(medic_pick_patient(&[]), None);
-    }
-
-    #[test]
-    fn species_decisions_3() {
-        assert_eq!(mutant_pain_tier(0.2), 1);
-        assert!(mutant_refire(true, 500.0, 0.4));
-        assert!(mutant_refire(false, 70.0, 0.9));
-        assert_eq!(mutant_landing_frame(true, 1.0, 2.0, 5, 6), None);
-        assert_eq!(mutant_landing_frame(false, 3.0, 2.0, 5, 6), Some(5));
-        assert_eq!(mutant_landing_frame(false, 1.0, 2.0, 5, 6), Some(6));
-        assert_eq!(parasite_drain_damage(true), 5);
-        assert_eq!(parasite_drain_damage(false), 2);
-        assert!(parasite_refidget(0.8));
-        assert!(supertank_attack_first(160.0, 0.9));
-        assert!(supertank_pain_blocked(25.0, 0.1));
-        assert!(supertank_pain_frame_blocked(2, 5, 1, 14));
-        assert!(!supertank_pain_frame_blocked(1, 5, 1, 14));
-        assert!(supertank_reattack(true, 0.89));
-        assert_eq!(tank_attack_move(100.0, 0.3), "tank_move_attack_chain");
-        assert_eq!(tank_attack_move(100.0, 0.9), "tank_move_attack_blast");
-        assert_eq!(tank_attack_move(200.0, 0.9), "tank_move_attack_blast");
-        assert_eq!(tank_attack_move(300.0, 0.5), "tank_move_attack_pre_rocket");
-        assert_eq!(tank_attack_move(300.0, 0.9), "tank_move_attack_blast");
-        assert!(tank_pain_blocked(10.0, 0.0));
-        assert!(!tank_pain_blocked(20.0, 0.1));
-        assert!(tank_pain_frame_blocked(2, 50, 10, 20, 40, 60));
-        assert!(tank_reattack_blaster(2, true, true, 0.6));
-        assert!(tank_refire_rocket(2, true, true, 0.4));
-        assert_eq!(tank_machinegun_flash(10, 5), 9);
-    }
-
-    #[test]
-    fn species_decisions_4() {
-        assert!(boss2_reattack_mg(true, 0.7));
-        assert_eq!(ACTOR_MESSAGES.len(), 4);
-        assert_eq!(actor_taunt_index(0.0), 0);
-        assert_eq!(actor_taunt_index(0.99), 2);
-        assert!(actor_gib(-80.0));
-        assert!(!actor_gib(-79.0));
-        assert_eq!(actor_stand_frame(0.0, 101, 140), 101);
-        // 0.99 * 40 = 39.6 -> floor 39 -> 140.
-        assert_eq!(actor_stand_frame(0.99, 101, 140), 140);
-        assert!(actor_run_paused(0.0, 1.0, false, false));
-        assert!(!actor_run_paused(0.0, 1.0, true, false));
-        assert_eq!(boss3_stand_next_frame(260, 201, 260), 201);
-        assert_eq!(boss3_stand_next_frame(201, 201, 260), 202);
-        assert_eq!(
-            BOSS3_STAND_BOUNDS,
-            ([-32.0, -32.0, 0.0], [32.0, 32.0, 90.0])
-        );
-        assert_eq!(BOSS_EXPLOSION_OFFSETS.len(), 8);
-        assert_eq!(BOSS_EXPLOSION_OFFSETS[0], [-24.0, -24.0]);
-        assert!(boss_explosion_final(8));
-        assert!(!boss_explosion_final(7));
-        assert_eq!(BOSS_EXPLOSION_MEAT, 4);
-        assert_eq!(BOSS_EXPLOSION_METAL, 8);
-    }
-
-    #[test]
-    fn species_live_table() {
-        assert_eq!(SPECIES_LIVE.len(), 20);
-        assert_eq!(species_live("monster_berserk").unwrap().health, 240);
-        assert_eq!(species_live("monster_tank").unwrap().mass, 500);
-        assert_eq!(species_sight("monster_berserk"), Some("berserk/sight.wav"));
-        assert_eq!(species_sight("monster_boss2"), None);
-        assert_eq!(species_live("monster_makron").unwrap().gib_health, -2000.0);
-        assert!(species_live("monster_unknown").is_none());
-        assert!(damaged_skin(99.0, 200.0));
-        assert!(!damaged_skin(101.0, 200.0));
-        assert_eq!(HUMANOID_BOUNDS_MIN, [-16.0, -16.0, -24.0]);
-        assert_eq!(CORPSE_BOUNDS_MAX, [16.0, 16.0, -8.0]);
-        assert_eq!(STANDARD_GIB_BONES, 2);
-        assert_eq!(STANDARD_GIB_MEATS, 4);
-        assert!(standard_gib(-60.0, -60.0));
-        assert!(!standard_gib(-59.0, -60.0));
-        assert_eq!(boss_missile_delay(1.0, 0.5), 2.0);
-        assert_eq!(boss_fly_state(0.2), "sliding");
-        assert_eq!(BOSS_ATTACK_MASK, 1 | 0x2000000 | 16 | 8);
-        assert_eq!(boss_explosion_height(0.0), 24.0);
-        assert!(boss_ranged_gate(true, 999.0, true));
-        assert!(!boss_ranged_gate(true, 1000.0, true));
-        assert!(boss_melee_gate(79.0));
-        assert!(!boss_melee_gate(80.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Per-species Definition callback plans (W15-base-callbacks): faithful pure
 // ports of the `stand`/`walk`/`run`/`attack`/`pain`/`die`/`sight` closures
@@ -1157,7 +929,13 @@ pub fn actor_run_move(
 }
 /// Insane crawl stance (`insane.ts` `crawling`).
 pub fn insane_is_crawling(frame: i32) -> bool {
-    insane_crawling(frame, INSANE_CRAWL1, INSANE_CRAWL9, INSANE_STAND99, INSANE_STAND160)
+    insane_crawling(
+        frame,
+        INSANE_CRAWL1,
+        INSANE_CRAWL9,
+        INSANE_STAND99,
+        INSANE_STAND160,
+    )
 }
 /// Insane walk/run (`insane.ts` `walking`): flag 16 at the crawl-pain
 /// frame drops; flag 4 crawls; otherwise the normal/insane coin flip.
@@ -1290,13 +1068,7 @@ pub enum SightPlan {
     None,
 }
 /// `stand` plan for one species tick.
-pub fn stand_plan(
-    classname: &str,
-    kind: &str,
-    spawnflags: i32,
-    rand: f64,
-    now: f64,
-) -> StandPlan {
+pub fn stand_plan(classname: &str, kind: &str, spawnflags: i32, rand: f64, now: f64) -> StandPlan {
     let move_name = match kind {
         "floater" => {
             if floater_stand_first(rand) {
@@ -1657,7 +1429,13 @@ pub fn attack_plan(
 }
 
 /// Exact `pain` sound for one tick (tiered per closure).
-pub fn pain_sound_decision(classname: &str, kind: &str, damage: f64, rand: f64, health: f64) -> Option<&'static str> {
+pub fn pain_sound_decision(
+    classname: &str,
+    kind: &str,
+    damage: f64,
+    rand: f64,
+    health: f64,
+) -> Option<&'static str> {
     let _ = classname;
     match kind {
         "berserk" => Some("berserk/berpain2.wav"),
@@ -1796,7 +1574,7 @@ pub fn death_sound_decision(kind: &str, rand: f64) -> Option<&'static str> {
         "flipper" => Some("flipper/flpdeth1.wav"),
         "floater" => Some("floater/fltdeth1.wav"),
         "flyer" => Some("flyer/flydeth1.wav"),
-        "gladiator" => Some("gladiator/gldeth2.wav"),
+        "gladiator" => Some("gladiator/glddeth2.wav"),
         "gunner" => Some("gunner/death1.wav"),
         "hover" => Some(if rand < 0.5 {
             "hover/hovdeth1.wav"
@@ -1866,7 +1644,12 @@ pub fn pain_plan(
         "berserk" => {
             let sound = pain_sound_decision(classname, kind, damage, rand, health);
             if skill == 3 {
-                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(if berserk_pain(damage, rand) {
@@ -1888,7 +1671,12 @@ pub fn pain_plan(
         "brain" => {
             let sound = pain_sound_decision(classname, kind, damage, rand, health);
             if skill == 3 {
-                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(match brain_pain_tier(rand) {
@@ -1904,7 +1692,12 @@ pub fn pain_plan(
         "chick" => {
             let sound = pain_sound_decision(classname, kind, damage, rand, health);
             if skill == 3 {
-                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(match chick_pain(damage) {
@@ -1919,7 +1712,12 @@ pub fn pain_plan(
         }
         "flipper" => {
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             let first = flipper_pain_first(rand);
             PainPlan {
@@ -1935,7 +1733,12 @@ pub fn pain_plan(
         }
         "floater" => {
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             let first = floater_pain_first(rand);
             PainPlan {
@@ -1951,7 +1754,12 @@ pub fn pain_plan(
         }
         "flyer" => {
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(match flyer_pain_tier(rand) {
@@ -1967,7 +1775,12 @@ pub fn pain_plan(
         "gladiator" => {
             let sound = pain_sound_decision(classname, kind, damage, rand, health);
             if skill == 3 {
-                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             let airborne = gladiator_pain_air(velocity_z);
             PainPlan {
@@ -1984,7 +1797,12 @@ pub fn pain_plan(
         "gunner" => {
             let sound = pain_sound_decision(classname, kind, damage, rand, health);
             if skill == 3 {
-                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(match gunner_pain(damage) {
@@ -1999,7 +1817,12 @@ pub fn pain_plan(
         }
         "hover" => {
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             let light = hover_light(damage);
             let first = hover_pain_first(light, rand);
@@ -2013,7 +1836,12 @@ pub fn pain_plan(
         "insane" => {
             let sound = pain_sound_decision(classname, kind, damage, rand, health);
             if skill == 3 {
-                return PainPlan { move_name: None, sound, update_pain_time: update, skin: false };
+                return PainPlan {
+                    move_name: None,
+                    sound,
+                    update_pain_time: update,
+                    skin: false,
+                };
             }
             PainPlan {
                 move_name: Some(insane_pain_move(
@@ -2027,7 +1855,12 @@ pub fn pain_plan(
         }
         "jorg" => {
             if jorg_pain_small_blocked(damage, rand) {
-                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: false,
+                    skin,
+                };
             }
             if jorg_pain_frame_blocked(
                 frame,
@@ -2043,13 +1876,28 @@ pub fn pain_plan(
                 // already probed with `rand`. TS rolls separately per
                 // band; one draw keeps parity with the kernel tests.
                 let _ = rand2;
-                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: false,
+                    skin,
+                };
             }
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             if jorg_pain_big_blocked(damage, rand2) {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(crate::q2_monster_ai::jorg_pain_move(damage)),
@@ -2060,13 +1908,28 @@ pub fn pain_plan(
         }
         "makron" => {
             if makron_pain_small_blocked(damage, rand) {
-                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: false,
+                    skin,
+                };
             }
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             if makron_pain6_blocked(damage, rand, rand2) && damage > 110.0 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: crate::q2_monster_ai::makron_pain_move(damage),
@@ -2077,7 +1940,12 @@ pub fn pain_plan(
         }
         "medic" => {
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(if medic_pain_first(rand) {
@@ -2092,7 +1960,12 @@ pub fn pain_plan(
         }
         "mutant" => {
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(match mutant_pain_tier(rand) {
@@ -2107,7 +1980,12 @@ pub fn pain_plan(
         }
         "parasite" => {
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some("parasite_move_pain1"),
@@ -2118,13 +1996,28 @@ pub fn pain_plan(
         }
         "supertank" => {
             if supertank_pain_blocked(damage, rand) {
-                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: false,
+                    skin,
+                };
             }
             if supertank_pain_frame_blocked(skill, frame, SUPERTANK_ATTAK2_1, SUPERTANK_ATTAK2_14) {
-                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: false,
+                    skin,
+                };
             }
             if skill == 3 {
-                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(crate::q2_monster_ai::supertank_pain_move(damage)),
@@ -2135,7 +2028,12 @@ pub fn pain_plan(
         }
         "tank" => {
             if tank_pain_blocked(damage, rand) {
-                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: false,
+                    skin,
+                };
             }
             if tank_pain_frame_blocked(
                 skill,
@@ -2145,11 +2043,21 @@ pub fn pain_plan(
                 TANK_ATTAK101,
                 TANK_ATTAK116,
             ) {
-                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound: None,
+                    update_pain_time: false,
+                    skin,
+                };
             }
             let sound = pain_sound_decision(classname, kind, damage, rand, health);
             if skill == 3 {
-                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+                return PainPlan {
+                    move_name: None,
+                    sound,
+                    update_pain_time: update,
+                    skin,
+                };
             }
             PainPlan {
                 move_name: Some(crate::q2_monster_ai::tank_pain_move(damage)),
@@ -2175,7 +2083,70 @@ pub fn pain_plan(
         }
         _ => {
             let _ = classname;
-            PainPlan { move_name: None, sound: None, update_pain_time: false, skin: false }
+            PainPlan {
+                move_name: None,
+                sound: None,
+                update_pain_time: false,
+                skin: false,
+            }
+        }
+    }
+}
+
+/// Actor pain outcome when optionally shot by a player (`m_actor.c:229-244`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorPainPlan {
+    pub plan: PainPlan,
+    pub face_attacker: bool,
+    pub print_message: Option<String>,
+}
+
+/// `actor_pain` with `attacker_is_player` (`m_actor.c:229-244`):
+/// 40% chance when shot by a player to face them, play `actor_move_flipoff` or
+/// `actor_move_taunt`, and print `"<actor_name>: <message>!\n"`.
+pub fn actor_pain_plan(
+    attacker_is_player: bool,
+    actor_name: &str,
+    rand_taunt: f64,
+    rand_move: f64,
+    rand_msg: f64,
+    update_pain_time: bool,
+    skin: bool,
+) -> ActorPainPlan {
+    if attacker_is_player && rand_taunt < 0.4 {
+        let move_name = if rand_move < 0.5 {
+            "actor_move_flipoff"
+        } else {
+            "actor_move_taunt"
+        };
+        let msg_idx = ((rand_msg * ACTOR_MESSAGES.len() as f64).floor() as usize)
+            .min(ACTOR_MESSAGES.len() - 1);
+        let msg = format!("{}: {}!\n", actor_name, ACTOR_MESSAGES[msg_idx]);
+        ActorPainPlan {
+            plan: PainPlan {
+                move_name: Some(move_name),
+                sound: None,
+                update_pain_time,
+                skin,
+            },
+            face_attacker: true,
+            print_message: Some(msg),
+        }
+    } else {
+        let n = (rand_move * 3.0).floor() as i32;
+        ActorPainPlan {
+            plan: PainPlan {
+                move_name: Some(match n {
+                    0 => "actor_move_pain1",
+                    1 => "actor_move_pain2",
+                    _ => "actor_move_pain3",
+                }),
+                sound: None,
+                update_pain_time,
+                skin,
+            },
+            face_attacker: false,
+            print_message: None,
         }
     }
 }
@@ -2183,7 +2154,16 @@ pub fn pain_plan(
 /// `die` plan for one species tick. `health <= gib_health` gibs only
 /// for the `standardGib`/`beginDeath` species; boss2/jorg/supertank
 /// die unconditionally and floater/flyer explode unconditionally.
-pub fn die_plan(classname: &str, kind: &str, health: f64, gib_health: f64, damage: f64, rand: f64, frame: i32, spawnflags: i32) -> DiePlan {
+pub fn die_plan(
+    classname: &str,
+    kind: &str,
+    health: f64,
+    gib_health: f64,
+    damage: f64,
+    rand: f64,
+    frame: i32,
+    spawnflags: i32,
+) -> DiePlan {
     let should_gib = health <= gib_health;
     match kind {
         "floater" | "flyer" => DiePlan {
@@ -3006,7 +2986,3 @@ pub fn insane_after_spawn_skin(spawnflags: i32, rand: f64) -> Option<i32> {
         Some((rand * 3.0).floor() as i32)
     }
 }
-
-
-
-

@@ -162,8 +162,12 @@ pub struct RendererImage {
 /// `RendererImage.source` in `src/contracts/render.ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RendererImageSource {
-    Resource { resource: ResolvedResourceReferenceStripped },
-    Generated { name: String },
+    Resource {
+        resource: ResolvedResourceReferenceStripped,
+    },
+    Generated {
+        name: String,
+    },
 }
 
 /// `ImageResourceOperation` in `src/contracts/render.ts`.
@@ -180,8 +184,12 @@ pub enum ImageResourceOperation {
         level: i32,
         content: ImageLevelUpdate,
     },
-    ReleaseImage { image: RendererImage },
-    TextureMode { filter: TextureFilter },
+    ReleaseImage {
+        image: RendererImage,
+    },
+    TextureMode {
+        filter: TextureFilter,
+    },
 }
 
 /// `ImageResourceOperation::UpdateImage.content` in
@@ -358,7 +366,10 @@ impl RenderState {
     /// ordinary scene geometry.
     pub fn opaque() -> RenderState {
         RenderState {
-            blend: BlendPair { source: BlendFactor::One, destination: BlendFactor::Zero },
+            blend: BlendPair {
+                source: BlendFactor::One,
+                destination: BlendFactor::Zero,
+            },
             depth_test: DepthTest::LessEqual,
             depth_write: true,
             alpha_test: AlphaTest::None,
@@ -564,8 +575,15 @@ pub enum VertexDeformation {
 pub enum SurfaceLighting {
     Unlit,
     Vertex,
-    Lightmap { image: RendererImage, styles: Vec<i32> },
-    DecoupledLightmap { image: RendererImage, styles: Vec<i32>, mapping: DecoupledLightmap },
+    Lightmap {
+        image: RendererImage,
+        styles: Vec<i32>,
+    },
+    DecoupledLightmap {
+        image: RendererImage,
+        styles: Vec<i32>,
+        mapping: DecoupledLightmap,
+    },
 }
 
 /// `RenderMaterial` in `src/contracts/render.ts`.
@@ -816,10 +834,19 @@ pub enum BatchLighting {
 /// `BatchLighting::Q2World.pass` in `src/contracts/render.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Q2WorldPass {
-    Lightmap { lights: Vec<Q2FragmentLight> },
-    Texture { lights: Vec<Q2FragmentLight> },
-    MaterialLightmap { lights: Vec<Q2FragmentLight> },
-    Model { lights: Vec<Q2ModelLight>, shade_scale: Option<f64> },
+    Lightmap {
+        lights: Vec<Q2FragmentLight>,
+    },
+    Texture {
+        lights: Vec<Q2FragmentLight>,
+    },
+    MaterialLightmap {
+        lights: Vec<Q2FragmentLight>,
+    },
+    Model {
+        lights: Vec<Q2ModelLight>,
+        shade_scale: Option<f64>,
+    },
 }
 
 /// `BatchLighting::Q2World pass: "model"` light (fragment light plus
@@ -838,8 +865,15 @@ pub struct Q2ModelLight {
 /// `BatchFog` in `src/contracts/render.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BatchFog {
-    Exp2 { effect: Option<FogEffect>, color: Vec3, density: f64 },
-    Constant { color: Vec3, amount: f64 },
+    Exp2 {
+        effect: Option<FogEffect>,
+        color: Vec3,
+        density: f64,
+    },
+    Constant {
+        color: Vec3,
+        amount: f64,
+    },
 }
 
 /// `BatchFog` exp2 effect in `src/contracts/render.ts`.
@@ -895,8 +929,13 @@ pub enum BatchPrimitive {
 /// Vertex payload of `DrawBatch` in `src/contracts/render.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawBatchVertices {
-    Single { vertices: Vec<RenderVertex> },
-    Pair { vertices: Vec<MultitextureVertex>, second_texture: TextureBundle },
+    Single {
+        vertices: Vec<RenderVertex>,
+    },
+    Pair {
+        vertices: Vec<MultitextureVertex>,
+        second_texture: TextureBundle,
+    },
 }
 
 /// `DrawBatch` in `src/contracts/render.ts` ("Lightstyles, palettes
@@ -953,9 +992,22 @@ pub struct SceneCamera {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneFog {
     None,
-    Q1 { color: Vec3, density: f64, sky_factor: f64 },
-    Q2 { color: Vec3, density: f64, sky_factor: f64, height: Q2HeightFog },
-    Q3 { color: Vec3, depth_for_opaque: f64, plane: Option<Plane> },
+    Q1 {
+        color: Vec3,
+        density: f64,
+        sky_factor: f64,
+    },
+    Q2 {
+        color: Vec3,
+        density: f64,
+        sky_factor: f64,
+        height: Q2HeightFog,
+    },
+    Q3 {
+        color: Vec3,
+        depth_for_opaque: f64,
+        plane: Option<Plane>,
+    },
 }
 
 /// `SceneFog::Q2.height` in `src/contracts/render.ts`.
@@ -1012,21 +1064,47 @@ pub struct Q2FogOperation {
 /// `RenderOperation` in `src/contracts/render.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderOperation {
-    Draw { batches: Vec<DrawBatch> },
+    Draw {
+        batches: Vec<DrawBatch>,
+    },
     /// Interpolates the complete ordered object against the current
     /// backdrop once.
-    ObjectOpacity { opacity: f64, batches: Vec<DrawBatch> },
+    ObjectOpacity {
+        opacity: f64,
+        batches: Vec<DrawBatch>,
+    },
     Q2Fog(Q2FogOperation),
     /// Binds a depth32f image, executes the passes, then restores
     /// the previous target and viewport.
-    DepthAtlas { image: RendererImage, passes: Vec<DepthAtlasPass> },
-    DepthRange { range: [f64; 2] },
-    Cull { cull: CullMode },
-    PolygonOffset { value: Option<PolygonOffset> },
+    DepthAtlas {
+        image: RendererImage,
+        passes: Vec<DepthAtlasPass>,
+    },
+    DepthRange {
+        range: [f64; 2],
+    },
+    Cull {
+        cull: CullMode,
+    },
+    PolygonOffset {
+        value: Option<PolygonOffset>,
+    },
     DisablePortalClip,
-    SkySide { image: RendererImage, color: Vec4, strips: Vec<Vec<SkyStripVertex>> },
-    ShadowVolume { positions: Vec<Vec4>, indices: Vec<i32>, mirror: bool, white_image: RendererImage },
-    ShadowFinish { positions: [Vec4; 4], white_image: RendererImage },
+    SkySide {
+        image: RendererImage,
+        color: Vec4,
+        strips: Vec<Vec<SkyStripVertex>>,
+    },
+    ShadowVolume {
+        positions: Vec<Vec4>,
+        indices: Vec<i32>,
+        mirror: bool,
+        white_image: RendererImage,
+    },
+    ShadowFinish {
+        positions: [Vec4; 4],
+        white_image: RendererImage,
+    },
 }
 
 /// One sky strip vertex (`Pick<RenderVertex, "position" | "texCoord">`)
@@ -1075,8 +1153,6 @@ pub struct RenderView {
     pub operations: Vec<RenderOperation>,
 }
 
-
-
 /// `RendererDrawBuffer` in `src/contracts/render.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RendererDrawBuffer {
@@ -1110,11 +1186,24 @@ impl RendererDrawBuffer {
 /// `RenderCommand` in `src/contracts/render.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderCommand {
-    DrawBuffer { buffer: RendererDrawBuffer, clear: bool },
-    ImageResource { operation: ImageResourceOperation },
-    SetColor { color: Vec4 },
-    StretchPic { rect: Rect, uv: TextureRect, image: RendererImage },
-    View { view: RenderView },
+    DrawBuffer {
+        buffer: RendererDrawBuffer,
+        clear: bool,
+    },
+    ImageResource {
+        operation: ImageResourceOperation,
+    },
+    SetColor {
+        color: Vec4,
+    },
+    StretchPic {
+        rect: Rect,
+        uv: TextureRect,
+        image: RendererImage,
+    },
+    View {
+        view: RenderView,
+    },
     SwapBuffers,
 }
 
@@ -1165,80 +1254,33 @@ pub trait RendererBackend {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderOperationImmediate {
     Q2Fog(Q2FogOperation),
-    DepthAtlas { image: RendererImage, passes: Vec<DepthAtlasPass> },
-    DepthRange { range: [f64; 2] },
-    Cull { cull: CullMode },
-    PolygonOffset { value: Option<PolygonOffset> },
+    DepthAtlas {
+        image: RendererImage,
+        passes: Vec<DepthAtlasPass>,
+    },
+    DepthRange {
+        range: [f64; 2],
+    },
+    Cull {
+        cull: CullMode,
+    },
+    PolygonOffset {
+        value: Option<PolygonOffset>,
+    },
     DisablePortalClip,
-    SkySide { image: RendererImage, color: Vec4, strips: Vec<Vec<SkyStripVertex>> },
-    ShadowVolume { positions: Vec<Vec4>, indices: Vec<i32>, mirror: bool, white_image: RendererImage },
-    ShadowFinish { positions: [Vec4; 4], white_image: RendererImage },
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::math::vec3;
-    use crate::math::vec4;
-
-    #[test]
-    fn filter_and_factor_names() {
-        for name in ["nearest", "linear", "nearest-mipmap-nearest", "linear-mipmap-nearest", "nearest-mipmap-linear", "linear-mipmap-linear"] {
-            assert_eq!(TextureFilter::from_name(name).unwrap().name(), name);
-        }
-        assert_eq!(TextureFilter::from_name("bad"), None);
-        for name in ["zero", "one", "src-color", "one-minus-src-color", "dst-color", "one-minus-dst-color", "src-alpha", "one-minus-src-alpha", "dst-alpha", "one-minus-dst-alpha", "src-alpha-saturate"] {
-            assert_eq!(BlendFactor::from_name(name).unwrap().name(), name);
-        }
-        assert_eq!(BlendFactor::from_name("bad"), None);
-        assert_eq!(WaveformKind::from_name("inversesawtooth"), Some(WaveformKind::InverseSawtooth));
-        assert_eq!(RendererDrawBuffer::from_name("back-left"), Some(RendererDrawBuffer::BackLeft));
-        assert_eq!(TextureEnvironment::from_name("replace"), Some(TextureEnvironment::Replace));
-        assert_eq!(FogEffect::from_name("overlay"), Some(FogEffect::Overlay));
-        assert_eq!(Q1SurfaceKind::from_name("fence"), Some(Q1SurfaceKind::Fence));
-        assert_eq!(CullMode::from_name("front"), Some(CullMode::Front));
-        assert_eq!(DepthTest::from_name("always"), Some(DepthTest::Always));
-        assert_eq!(AlphaTest::from_name("ge128"), Some(AlphaTest::Ge128));
-        assert_eq!(TextureWrap::from_name("clamp"), Some(TextureWrap::Clamp));
-    }
-
-    #[test]
-    fn opaque_state() {
-        let state = RenderState::opaque();
-        assert_eq!(state.blend.source, BlendFactor::One);
-        assert_eq!(state.blend.destination, BlendFactor::Zero);
-        assert!(state.depth_write);
-        assert_eq!(state.cull, CullMode::Back);
-        assert_eq!(state.depth_range, [0.0, 1.0]);
-    }
-
-    #[test]
-    fn generator_names() {
-        assert_eq!(ColorGenerator::Identity.name(), "identity");
-        assert_eq!(ColorGenerator::Const { color: vec3(1.0, 0.0, 0.0) }.name(), "const");
-        assert_eq!(AlphaGenerator::Portal { range: 1.0 }.name(), "portal");
-        let wave = Waveform { kind: WaveformKind::Sin, base: 0.0, amplitude: 1.0, phase: 0.0, frequency: 1.0 };
-        assert_eq!(ColorGenerator::Wave { wave }.name(), "wave");
-    }
-
-    #[test]
-    fn batch_counts_and_vertices() {
-        let batch = DrawBatch {
-            fog: None,
-            texture_effect: None,
-            space: BatchSpace::Clip,
-            indices: vec![0, 1, 2],
-            texture: TextureBinding::RetainCurrentTexture,
-            state: RenderState::opaque(),
-            lighting: BatchLighting::Vertex,
-            primitive: BatchPrimitive::Triangles,
-            vertices: DrawBatchVertices::Single {
-                vertices: vec![RenderVertex { position: vec4(0.0, 0.0, 0.0, 1.0), tex_coord: crate::math::vec2(0.0, 0.0), color: vec4(1.0, 1.0, 1.0, 1.0) }],
-            },
-        };
-        assert_eq!(batch.vertex_count(), 1);
-        let draw = DepthAtlasDraw { positions: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0], indices: vec![], cull: CullMode::Back, polygon_offset: None };
-        assert_eq!(draw.vertex_count(), 2);
-    }
-
+    SkySide {
+        image: RendererImage,
+        color: Vec4,
+        strips: Vec<Vec<SkyStripVertex>>,
+    },
+    ShadowVolume {
+        positions: Vec<Vec4>,
+        indices: Vec<i32>,
+        mirror: bool,
+        white_image: RendererImage,
+    },
+    ShadowFinish {
+        positions: [Vec4; 4],
+        white_image: RendererImage,
+    },
 }

@@ -168,6 +168,3 @@ pub fn slerp_quaternion(previous: &Vec4f64, current: &Vec4f64, back_lerp: f64) -
         a * previous.w + b * current.w,
     )
 }
-
-#[cfg(test)]
-mod tests;

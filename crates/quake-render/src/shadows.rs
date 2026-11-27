@@ -730,15 +730,17 @@ pub struct SceneLight {
     pub profile: SceneLightProfile,
 }
 
-/// `eligibleShadowLight` in `render/scene/shadows.ts`.
+/// `eligibleShadowLight` in `render/scene/shadows.ts`: q2 profile, positive
+/// radius, and either a cast shadow or a cone.
 pub fn eligible_shadow_light(light: &SceneLight) -> bool {
-    matches!(
-        light.profile,
-        SceneLightProfile::Q2 {
-            shadow: Q2SceneShadow::Cast { .. },
-            ..
-        }
-    ) || (light.profile_q2_cone() && light.radius > 0.0)
+    light.radius > 0.0
+        && (matches!(
+            light.profile,
+            SceneLightProfile::Q2 {
+                shadow: Q2SceneShadow::Cast { .. },
+                ..
+            }
+        ) || light.profile_q2_cone())
 }
 
 impl SceneLight {
@@ -1206,6 +1208,3 @@ impl StaticShadowWorld {
         computed
     }
 }
-
-#[cfg(test)]
-mod tests;

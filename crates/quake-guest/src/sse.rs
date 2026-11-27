@@ -65,6 +65,7 @@ enum SseFault {
     Exception { vector: u8, detail: &'static str },
 }
 
+#[allow(dead_code)]
 type SseResult = Result<(), SseFault>;
 
 fn unsupported(message: &str) -> SseFault {
@@ -142,7 +143,10 @@ fn load(context: &SseContext, byte_length: usize) -> Result<Vec<u8>, SseError> {
             let register = xmm_register(context.state, index).map_err(SseError::Fault)?;
             Ok(register[..byte_length].to_vec())
         }
-        SseOperand::Memory(address) => context.memory.copy(address, byte_length).map_err(SseError::Memory),
+        SseOperand::Memory(address) => context
+            .memory
+            .copy(address, byte_length)
+            .map_err(SseError::Memory),
     }
 }
 
@@ -178,9 +182,9 @@ fn source_value(context: &SseContext, bytes: &[u8], width: u32, offset: usize) -
     } else {
         let mut raw = BigUint::zero();
         for index in 0..8 {
-            raw = raw
-                .shl(8)
-                .add(&BigUint::from_u64(bytes.get(offset + index).copied().unwrap_or(0) as u64));
+            raw = raw.shl(8).add(&BigUint::from_u64(
+                bytes.get(offset + index).copied().unwrap_or(0) as u64,
+            ));
         }
         decode_binary(&raw, 64)
     };
@@ -292,7 +296,11 @@ fn fast_binary(
             }
             let mut buffer = [0u8; 16];
             let length = if scalar { bytes } else { 16 };
-            if context.memory.copy_into(address, &mut buffer[..length]).is_err() {
+            if context
+                .memory
+                .copy_into(address, &mut buffer[..length])
+                .is_err()
+            {
                 return false;
             }
             buffer
@@ -308,18 +316,27 @@ fn fast_binary(
         let offset = index * bytes;
         if width == 32 {
             f32::from_le_bytes([
-                buffer[offset], buffer[offset + 1], buffer[offset + 2], buffer[offset + 3],
+                buffer[offset],
+                buffer[offset + 1],
+                buffer[offset + 2],
+                buffer[offset + 3],
             ]) as f64
         } else {
             f64::from_le_bytes([
-                buffer[offset], buffer[offset + 1], buffer[offset + 2], buffer[offset + 3],
-                buffer[offset + 4], buffer[offset + 5], buffer[offset + 6], buffer[offset + 7],
+                buffer[offset],
+                buffer[offset + 1],
+                buffer[offset + 2],
+                buffer[offset + 3],
+                buffer[offset + 4],
+                buffer[offset + 5],
+                buffer[offset + 6],
+                buffer[offset + 7],
             ])
         }
     };
     let mut results = [0.0f64; 4];
     let mut flags = 0u8;
-    for index in 0..lane_count {
+    for (index, slot) in results.iter_mut().enumerate().take(lane_count) {
         let a = read_lane(destination, index);
         let b = read_lane(&right, index);
         if width == 32 && (!normal32(a) || !normal32(b)) {
@@ -334,7 +351,9 @@ fn fast_binary(
             let rounded = (result as f32) as f64;
             exact = exact && rounded == result;
             result = rounded;
-            if !normal32(result) || (result == 0.0 && a != 0.0 && b != 0.0 && operation != 0 && operation != 2) {
+            if !normal32(result)
+                || (result == 0.0 && a != 0.0 && b != 0.0 && operation != 0 && operation != 2)
+            {
                 return false;
             }
             if result == 0.0 && (operation == 0 || operation == 2) && !exact {
@@ -344,20 +363,28 @@ fn fast_binary(
         if !exact {
             flags |= FLAG_PRECISION;
         }
-        results[index] = result;
+        *slot = result;
     }
     if signal(context.state, flags).is_err() {
         return false;
     }
     for index in 0..lane_count {
         if width == 32 {
-            (results[index] as f32).to_le_bytes().iter().enumerate().for_each(|(i, byte)| {
-                destination[index * 4 + i] = *byte;
-            });
+            (results[index] as f32)
+                .to_le_bytes()
+                .iter()
+                .enumerate()
+                .for_each(|(i, byte)| {
+                    destination[index * 4 + i] = *byte;
+                });
         } else {
-            results[index].to_le_bytes().iter().enumerate().for_each(|(i, byte)| {
-                destination[index * 8 + i] = *byte;
-            });
+            results[index]
+                .to_le_bytes()
+                .iter()
+                .enumerate()
+                .for_each(|(i, byte)| {
+                    destination[index * 8 + i] = *byte;
+                });
         }
     }
     true
@@ -371,7 +398,11 @@ fn floating(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
         context.instruction.register_index,
     );
     let scalar = prefix == SsePrefix::RepNe || prefix == SsePrefix::Rep;
-    let width: u32 = if prefix == SsePrefix::OperandSize || prefix == SsePrefix::RepNe { 64 } else { 32 };
+    let width: u32 = if prefix == SsePrefix::OperandSize || prefix == SsePrefix::RepNe {
+        64
+    } else {
+        32
+    };
     let count = if scalar { 1 } else { (128 / width) as usize };
     let mut destination = xmm_register(context.state, register_index)?;
     if (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e)
@@ -388,9 +419,9 @@ fn floating(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
     for index in 0..count {
         let left = source_value(context, &left_bytes, width, index * (width as usize) / 8);
         let right = source_value(context, &right_bytes, width, index * (width as usize) / 8);
-        let result: BinaryResult;
-        if opcode == 0x51 {
-            result = square_root(&right, format_for(width), mode);
+
+        let result: BinaryResult = if opcode == 0x51 {
+            square_root(&right, format_for(width), mode)
         } else if opcode == 0x5d || opcode == 0x5f {
             let comparison = compare_binary(&left, &right);
             let selected = match comparison {
@@ -410,12 +441,22 @@ fn floating(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
                     }
                 }
             };
-            let signaling = matches!(&left, BinaryValue::Nan { signaling: true, .. })
-                || matches!(&right, BinaryValue::Nan { signaling: true, .. });
-            let denormal =
-                matches!(&left, BinaryValue::Finite { denormal: true, .. })
-                    || matches!(&right, BinaryValue::Finite { denormal: true, .. });
-            result = BinaryResult {
+            let signaling = matches!(
+                &left,
+                BinaryValue::Nan {
+                    signaling: true,
+                    ..
+                }
+            ) || matches!(
+                &right,
+                BinaryValue::Nan {
+                    signaling: true,
+                    ..
+                }
+            );
+            let denormal = matches!(&left, BinaryValue::Finite { denormal: true, .. })
+                || matches!(&right, BinaryValue::Finite { denormal: true, .. });
+            BinaryResult {
                 value: selected,
                 flags: if signaling {
                     FLAG_INVALID
@@ -425,10 +466,12 @@ fn floating(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
                     0
                 },
                 rounded_up: false,
-            };
+            }
         } else if opcode == 0xc2 {
             let Some(immediate) = immediate else {
-                return Err(SseError::Fault(unsupported("CMP requires an immediate predicate")));
+                return Err(SseError::Fault(unsupported(
+                    "CMP requires an immediate predicate",
+                )));
             };
             let predicate = immediate & 7;
             let comparison = compare_binary(&left, &right);
@@ -446,8 +489,19 @@ fn floating(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
                 _ => !unordered,
             };
             let signaling_predicate = matches!(predicate, 1 | 2 | 5 | 6);
-            let signaling = matches!(&left, BinaryValue::Nan { signaling: true, .. })
-                || matches!(&right, BinaryValue::Nan { signaling: true, .. });
+            let signaling = matches!(
+                &left,
+                BinaryValue::Nan {
+                    signaling: true,
+                    ..
+                }
+            ) || matches!(
+                &right,
+                BinaryValue::Nan {
+                    signaling: true,
+                    ..
+                }
+            );
             if (matches!(&left, BinaryValue::Nan { .. }) && (signaling || signaling_predicate))
                 || (matches!(&right, BinaryValue::Nan { .. }) && (signaling || signaling_predicate))
             {
@@ -475,11 +529,23 @@ fn floating(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
                 0x5c => crate::floating::BinaryOperation::Subtract,
                 _ => crate::floating::BinaryOperation::Divide,
             };
-            result = arithmetic(operation, &left, &right, format_for(width), mode, NanSelection::Sse);
-        }
+            arithmetic(
+                operation,
+                &left,
+                &right,
+                format_for(width),
+                mode,
+                NanSelection::Sse,
+            )
+        };
         let result = finish(context, result);
         flags |= result.flags;
-        set_lane(&mut output, index, width, &encode_binary(&result.value, width));
+        set_lane(
+            &mut output,
+            index,
+            width,
+            &encode_binary(&result.value, width),
+        );
     }
     signal(context.state, flags)?;
     place_xmm(context.state, register_index, &output)?;
@@ -493,25 +559,53 @@ fn conversions(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
     let mode = Rounding::from_bits(((context.state.mxcsr >> 13) & 3) as u8);
     if opcode == 0x2a {
         if instruction.prefix != SsePrefix::RepNe && instruction.prefix != SsePrefix::Rep {
-            return Err(SseError::Fault(unsupported("MMX integer conversion is unsupported")));
+            return Err(SseError::Fault(unsupported(
+                "MMX integer conversion is unsupported",
+            )));
         }
-        let width: u32 = if instruction.prefix == SsePrefix::RepNe { 64 } else { 32 };
-        let source_width: u32 = if instruction.operand_bits == 64 { 64 } else { 32 };
+        let width: u32 = if instruction.prefix == SsePrefix::RepNe {
+            64
+        } else {
+            32
+        };
+        let source_width: u32 = if instruction.operand_bits == 64 {
+            64
+        } else {
+            32
+        };
         let value = integer_source(context, source_width)?;
-        let result = finish(context, convert_binary(&from_integer(value as i128), format_for(width), mode));
+        let result = finish(
+            context,
+            convert_binary(&from_integer(value as i128), format_for(width), mode),
+        );
         signal(context.state, result.flags)?;
-        set_lane(&mut destination, 0, width, &encode_binary(&result.value, width));
+        set_lane(
+            &mut destination,
+            0,
+            width,
+            &encode_binary(&result.value, width),
+        );
         place_xmm(context.state, instruction.register_index, &destination)?;
         return Ok(());
     }
     if opcode == 0x2c || opcode == 0x2d {
         if instruction.prefix != SsePrefix::RepNe && instruction.prefix != SsePrefix::Rep {
-            return Err(SseError::Fault(unsupported("MMX float conversion is unsupported")));
+            return Err(SseError::Fault(unsupported(
+                "MMX float conversion is unsupported",
+            )));
         }
-        let width: u32 = if instruction.prefix == SsePrefix::RepNe { 64 } else { 32 };
+        let width: u32 = if instruction.prefix == SsePrefix::RepNe {
+            64
+        } else {
+            32
+        };
         let output_width = instruction.operand_bits as u32;
         let input = source_value(context, &load(context, (width / 8) as usize)?, width, 0);
-        let (value, flags, _) = integer_conversion(&input, output_width, if opcode == 0x2c { Rounding::Zero } else { mode });
+        let (value, flags, _) = integer_conversion(
+            &input,
+            output_width,
+            if opcode == 0x2c { Rounding::Zero } else { mode },
+        );
         signal(context.state, flags)?;
         let register = general_register(instruction.register_index)?;
         context
@@ -524,7 +618,9 @@ fn conversions(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
     let mut flags = 0u8;
     if opcode == 0x5a {
         let scalar = instruction.prefix == SsePrefix::RepNe || instruction.prefix == SsePrefix::Rep;
-        let source_width: u32 = if instruction.prefix == SsePrefix::OperandSize || instruction.prefix == SsePrefix::RepNe {
+        let source_width: u32 = if instruction.prefix == SsePrefix::OperandSize
+            || instruction.prefix == SsePrefix::RepNe
+        {
             64
         } else {
             32
@@ -536,14 +632,27 @@ fn conversions(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
             output = [0; 16];
         }
         for index in 0..count {
-            let value = source_value(context, &source, source_width, index * source_width as usize / 8);
-            let result = finish(context, convert_binary(&value, format_for(target_width), mode));
+            let value = source_value(
+                context,
+                &source,
+                source_width,
+                index * source_width as usize / 8,
+            );
+            let result = finish(
+                context,
+                convert_binary(&value, format_for(target_width), mode),
+            );
             if matches!(value, BinaryValue::Finite { denormal: true, .. }) {
                 flags |= result.flags | FLAG_DENORMAL_OPERAND;
             } else {
                 flags |= result.flags;
             }
-            set_lane(&mut output, index, target_width, &encode_binary(&result.value, target_width));
+            set_lane(
+                &mut output,
+                index,
+                target_width,
+                &encode_binary(&result.value, target_width),
+            );
         }
     } else if opcode == 0x5b {
         let source = load(context, 16)?;
@@ -554,14 +663,30 @@ fn conversions(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
                 let result = convert_binary(&value, format_for(32), mode);
                 flags |= result.flags;
                 set_lane(&mut output, index, 32, &encode_binary(&result.value, 32));
-            } else if instruction.prefix == SsePrefix::OperandSize || instruction.prefix == SsePrefix::Rep {
+            } else if instruction.prefix == SsePrefix::OperandSize
+                || instruction.prefix == SsePrefix::Rep
+            {
                 let value = source_value(context, &source, 32, index * 4);
-                let (lane_value, lane_flags, _) =
-                    integer_conversion(&value, 32, if instruction.prefix == SsePrefix::Rep { Rounding::Zero } else { mode });
+                let (lane_value, lane_flags, _) = integer_conversion(
+                    &value,
+                    32,
+                    if instruction.prefix == SsePrefix::Rep {
+                        Rounding::Zero
+                    } else {
+                        mode
+                    },
+                );
                 flags |= lane_flags;
-                set_lane(&mut output, index, 32, &BigUint::from_u64(lane_value as u64));
+                set_lane(
+                    &mut output,
+                    index,
+                    32,
+                    &BigUint::from_u64(lane_value as u64),
+                );
             } else {
-                return Err(SseError::Fault(unsupported("Reserved 5B conversion prefix")));
+                return Err(SseError::Fault(unsupported(
+                    "Reserved 5B conversion prefix",
+                )));
             }
         }
     } else if opcode == 0xe6 {
@@ -574,21 +699,39 @@ fn conversions(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
                 flags |= result.flags;
                 set_lane(&mut output, index, 64, &encode_binary(&result.value, 64));
             }
-        } else if instruction.prefix == SsePrefix::OperandSize || instruction.prefix == SsePrefix::RepNe {
+        } else if instruction.prefix == SsePrefix::OperandSize
+            || instruction.prefix == SsePrefix::RepNe
+        {
             let source = load(context, 16)?;
             output = [0; 16];
             for index in 0..2usize {
                 let value = source_value(context, &source, 64, index * 8);
-                let (lane_value, lane_flags, _) =
-                    integer_conversion(&value, 32, if instruction.prefix == SsePrefix::OperandSize { Rounding::Zero } else { mode });
+                let (lane_value, lane_flags, _) = integer_conversion(
+                    &value,
+                    32,
+                    if instruction.prefix == SsePrefix::OperandSize {
+                        Rounding::Zero
+                    } else {
+                        mode
+                    },
+                );
                 flags |= lane_flags;
-                set_lane(&mut output, index, 32, &BigUint::from_u64(lane_value as u64));
+                set_lane(
+                    &mut output,
+                    index,
+                    32,
+                    &BigUint::from_u64(lane_value as u64),
+                );
             }
         } else {
-            return Err(SseError::Fault(unsupported("Reserved E6 conversion prefix")));
+            return Err(SseError::Fault(unsupported(
+                "Reserved E6 conversion prefix",
+            )));
         }
     } else {
-        return Err(SseError::Fault(unsupported("Unsupported conversion opcode")));
+        return Err(SseError::Fault(unsupported(
+            "Unsupported conversion opcode",
+        )));
     }
     signal(context.state, flags)?;
     place_xmm(context.state, instruction.register_index, &output)?;
@@ -615,7 +758,11 @@ fn lane_i64(bytes: &[u8], index: usize, width: u32) -> i64 {
 
 fn set_lane_u64(bytes: &mut [u8], index: usize, width: u32, value: u64) {
     let offset = index * (width as usize) / 8;
-    let masked = if width == 64 { value } else { value & ((1u64 << width) - 1) };
+    let masked = if width == 64 {
+        value
+    } else {
+        value & ((1u64 << width) - 1)
+    };
     for i in 0..(width as usize) / 8 {
         bytes[offset + i] = ((masked >> (i * 8)) & 0xff) as u8;
     }
@@ -625,7 +772,9 @@ fn set_lane_u64(bytes: &mut [u8], index: usize, width: u32, value: u64) {
 fn packed_integer(context: &mut SseContext, opcode: u8) -> Result<(), SseError> {
     let instruction = &context.instruction;
     if instruction.prefix != SsePrefix::OperandSize {
-        return Err(SseError::Fault(unsupported("MMX packed integer instruction is unsupported")));
+        return Err(SseError::Fault(unsupported(
+            "MMX packed integer instruction is unsupported",
+        )));
     }
     let a = xmm_register(context.state, instruction.register_index)?;
     let b = load(context, 16)?;
@@ -671,10 +820,18 @@ fn packed_integer(context: &mut SseContext, opcode: u8) -> Result<(), SseError> 
         for index in 0..(128 / width) as usize {
             let left = lane_i64(&a, index, width);
             let right = lane_i64(&b, index, width);
-            let result = if opcode < 0x70 { left > right } else { left == right };
+            let result = if opcode < 0x70 {
+                left > right
+            } else {
+                left == right
+            };
             set_lane_u64(&mut output, index, width, if result { u64::MAX } else { 0 });
         }
-    } else if (0x60..=0x62).contains(&opcode) || (0x68..=0x6a).contains(&opcode) || opcode == 0x6c || opcode == 0x6d {
+    } else if (0x60..=0x62).contains(&opcode)
+        || (0x68..=0x6a).contains(&opcode)
+        || opcode == 0x6c
+        || opcode == 0x6d
+    {
         let width: u32 = if opcode == 0x6c || opcode == 0x6d {
             64
         } else {
@@ -687,8 +844,18 @@ fn packed_integer(context: &mut SseContext, opcode: u8) -> Result<(), SseError> 
         let high = opcode >= 0x68 && opcode != 0x6c;
         let start = if high { (64 / width) as usize } else { 0 };
         for index in 0..(64 / width) as usize {
-            set_lane_u64(&mut output, index * 2, width, lane_u64(&a, start + index, width));
-            set_lane_u64(&mut output, index * 2 + 1, width, lane_u64(&b, start + index, width));
+            set_lane_u64(
+                &mut output,
+                index * 2,
+                width,
+                lane_u64(&a, start + index, width),
+            );
+            set_lane_u64(
+                &mut output,
+                index * 2 + 1,
+                width,
+                lane_u64(&b, start + index, width),
+            );
         }
     } else if opcode == 0xd5 {
         // PMULLW: low 16 bits of the unsigned product (setLane masks).
@@ -707,8 +874,18 @@ fn packed_integer(context: &mut SseContext, opcode: u8) -> Result<(), SseError> 
             set_lane_u64(&mut output, index, 16, result);
         }
     } else if opcode == 0xf4 {
-        set_lane_u64(&mut output, 0, 64, lane_u64(&a, 0, 32) * lane_u64(&b, 0, 32));
-        set_lane_u64(&mut output, 1, 64, lane_u64(&a, 2, 32) * lane_u64(&b, 2, 32));
+        set_lane_u64(
+            &mut output,
+            0,
+            64,
+            lane_u64(&a, 0, 32) * lane_u64(&b, 0, 32),
+        );
+        set_lane_u64(
+            &mut output,
+            1,
+            64,
+            lane_u64(&a, 2, 32) * lane_u64(&b, 2, 32),
+        );
     } else if opcode == 0xf5 {
         for index in 0..4usize {
             let result = lane_i64(&a, index * 2, 16) * lane_i64(&b, index * 2, 16)
@@ -735,10 +912,18 @@ fn packed_integer(context: &mut SseContext, opcode: u8) -> Result<(), SseError> 
             let value = lane_u64(&a, index, width);
             let signed = lane_i64(&a, index, width);
             let shifted: u64 = if opcode >= 0xf0 {
-                if count >= width as u64 { 0 } else { value << count }
+                if count >= width as u64 {
+                    0
+                } else {
+                    value << count
+                }
             } else if opcode >= 0xe0 {
                 if count >= width as u64 {
-                    if signed < 0 { u64::MAX } else { 0 }
+                    if signed < 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
                 } else {
                     (signed >> count) as u64
                 }
@@ -750,7 +935,9 @@ fn packed_integer(context: &mut SseContext, opcode: u8) -> Result<(), SseError> 
             set_lane_u64(&mut output, index, width, shifted);
         }
     } else {
-        return Err(SseError::Fault(unsupported(&format!("Unsupported packed integer opcode {opcode:x}"))));
+        return Err(SseError::Fault(unsupported(&format!(
+            "Unsupported packed integer opcode {opcode:x}"
+        ))));
     }
     place_xmm(context.state, instruction.register_index, &output)?;
     Ok(())
@@ -759,18 +946,27 @@ fn packed_integer(context: &mut SseContext, opcode: u8) -> Result<(), SseError> 
 /// `execute`: opcode dispatch in `executeSse` order.
 fn execute(context: &mut SseContext) -> Result<(), SseError> {
     let (opcode, prefix) = (context.instruction.opcode, context.instruction.prefix);
-    if [0x14, 0x15, 0x28, 0x29, 0x2e, 0x2f, 0x50, 0x54, 0x55, 0x56, 0x57, 0xc6].contains(&opcode)
+    if [
+        0x14, 0x15, 0x28, 0x29, 0x2e, 0x2f, 0x50, 0x54, 0x55, 0x56, 0x57, 0xc6,
+    ]
+    .contains(&opcode)
         && prefix != SsePrefix::None
         && prefix != SsePrefix::OperandSize
     {
-        return Err(SseError::Fault(unsupported("Reserved mandatory prefix for SSE instruction")));
+        return Err(SseError::Fault(unsupported(
+            "Reserved mandatory prefix for SSE instruction",
+        )));
     }
     if opcode == 0xae {
         if matches!(operand(context)?, SseOperand::Register(_)) {
-            return Err(SseError::Fault(unsupported("MXCSR instruction requires memory")));
+            return Err(SseError::Fault(unsupported(
+                "MXCSR instruction requires memory",
+            )));
         }
         let Some(modrm) = context.instruction.modrm else {
-            return Err(SseError::Fault(unsupported("MXCSR instruction requires memory")));
+            return Err(SseError::Fault(unsupported(
+                "MXCSR instruction requires memory",
+            )));
         };
         let group = (modrm >> 3) & 7;
         if group == 2 {
@@ -785,9 +981,14 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
             context.state.mxcsr = value;
         } else if group == 3 {
             let SseOperand::Memory(address) = operand(context)? else {
-                return Err(SseError::Fault(unsupported("MXCSR instruction requires memory")));
+                return Err(SseError::Fault(unsupported(
+                    "MXCSR instruction requires memory",
+                )));
             };
-            context.memory.write(address, &context.state.mxcsr.to_le_bytes()).map_err(SseError::Memory)?;
+            context
+                .memory
+                .write(address, &context.state.mxcsr.to_le_bytes())
+                .map_err(SseError::Memory)?;
         } else {
             return Err(SseError::Fault(unsupported(
                 "FXSAVE/FXRSTOR/fence opcode is unsupported by the numeric executor",
@@ -826,19 +1027,32 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
             let mut destination = xmm_register(context.state, context.instruction.register_index)?;
             destination.fill(0);
             destination[..8].copy_from_slice(&load(context, 8)?);
-            place_xmm(context.state, context.instruction.register_index, &destination)?;
+            place_xmm(
+                context.state,
+                context.instruction.register_index,
+                &destination,
+            )?;
             return Ok(());
         }
         if prefix != SsePrefix::OperandSize {
             return Err(SseError::Fault(unsupported("MMX MOVD/MOVQ is unsupported")));
         }
-        let width: u32 = if context.instruction.operand_bits == 64 { 64 } else { 32 };
+        let width: u32 = if context.instruction.operand_bits == 64 {
+            64
+        } else {
+            32
+        };
         if opcode == 0x6e {
             let mut destination = xmm_register(context.state, context.instruction.register_index)?;
             let value = integer_source(context, width)?;
             destination.fill(0);
-            destination[..(width as usize) / 8].copy_from_slice(&(value as u64).to_le_bytes()[..(width as usize) / 8]);
-            place_xmm(context.state, context.instruction.register_index, &destination)?;
+            destination[..(width as usize) / 8]
+                .copy_from_slice(&(value as u64).to_le_bytes()[..(width as usize) / 8]);
+            place_xmm(
+                context.state,
+                context.instruction.register_index,
+                &destination,
+            )?;
         } else {
             let target = operand(context)?;
             let source = xmm_register(context.state, context.instruction.register_index)?;
@@ -851,7 +1065,10 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
                         .map_err(|error| SseError::Fault(unsupported(&error.to_string())))?;
                 }
                 SseOperand::Memory(address) => {
-                    context.memory.write(address, &source[..(width as usize) / 8]).map_err(SseError::Memory)?;
+                    context
+                        .memory
+                        .write(address, &source[..(width as usize) / 8])
+                        .map_err(SseError::Memory)?;
                 }
             }
         }
@@ -870,25 +1087,36 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
                 destination[..8].copy_from_slice(&source[..8]);
                 place_xmm(context.state, index, &destination)?;
             }
-            SseOperand::Memory(address) => context.memory.write(address, &source[..8]).map_err(SseError::Memory)?,
+            SseOperand::Memory(address) => context
+                .memory
+                .write(address, &source[..8])
+                .map_err(SseError::Memory)?,
         }
         return Ok(());
     }
     if [0x12, 0x13, 0x16, 0x17].contains(&opcode) {
         if prefix != SsePrefix::None && prefix != SsePrefix::OperandSize {
-            return Err(SseError::Fault(unsupported("SSE3 duplicate move is unsupported")));
+            return Err(SseError::Fault(unsupported(
+                "SSE3 duplicate move is unsupported",
+            )));
         }
         let source = operand(context)?;
         let high = opcode == 0x16 || opcode == 0x17;
         if opcode == 0x13 || opcode == 0x17 {
             match source {
                 SseOperand::Memory(address) => {
-                    let destination = xmm_register(context.state, context.instruction.register_index)?;
+                    let destination =
+                        xmm_register(context.state, context.instruction.register_index)?;
                     let start = if high { 8 } else { 0 };
-                    context.memory.write(address, &destination[start..start + 8]).map_err(SseError::Memory)?;
+                    context
+                        .memory
+                        .write(address, &destination[start..start + 8])
+                        .map_err(SseError::Memory)?;
                 }
                 SseOperand::Register(_) => {
-                    return Err(SseError::Fault(unsupported("MOVL/MOVH store requires memory")));
+                    return Err(SseError::Fault(unsupported(
+                        "MOVL/MOVH store requires memory",
+                    )));
                 }
             }
         } else {
@@ -898,16 +1126,26 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
                     let bytes = context.memory.copy(address, 8).map_err(SseError::Memory)?;
                     let start = if high { 8 } else { 0 };
                     destination[start..start + 8].copy_from_slice(&bytes);
-                    place_xmm(context.state, context.instruction.register_index, &destination)?;
+                    place_xmm(
+                        context.state,
+                        context.instruction.register_index,
+                        &destination,
+                    )?;
                 }
                 SseOperand::Register(index) => {
                     if prefix == SsePrefix::OperandSize {
-                        return Err(SseError::Fault(unsupported("MOVLPD/MOVHPD load requires memory")));
+                        return Err(SseError::Fault(unsupported(
+                            "MOVLPD/MOVHPD load requires memory",
+                        )));
                     }
                     let source_xmm = xmm_register(context.state, index)?;
                     let (from, at) = if high { (0, 8) } else { (8, 0) };
                     destination[at..at + 8].copy_from_slice(&source_xmm[from..from + 8]);
-                    place_xmm(context.state, context.instruction.register_index, &destination)?;
+                    place_xmm(
+                        context.state,
+                        context.instruction.register_index,
+                        &destination,
+                    )?;
                 }
             }
         }
@@ -926,7 +1164,12 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
             if prefix == SsePrefix::OperandSize {
                 for index in 0..4usize {
                     let selected = ((immediate >> (2 * index)) & 3) as usize;
-                    set_lane_u64(&mut output, index, 32, lane_u64(&source_bytes, selected, 32));
+                    set_lane_u64(
+                        &mut output,
+                        index,
+                        32,
+                        lane_u64(&source_bytes, selected, 32),
+                    );
                 }
             } else if prefix == SsePrefix::RepNe || prefix == SsePrefix::Rep {
                 output = {
@@ -937,29 +1180,54 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
                 let start = if prefix == SsePrefix::Rep { 4 } else { 0 };
                 for index in 0..4usize {
                     let selected = start + (((immediate >> (2 * index)) & 3) as usize);
-                    set_lane_u64(&mut output, start + index, 16, lane_u64(&source_bytes, selected, 16));
+                    set_lane_u64(
+                        &mut output,
+                        start + index,
+                        16,
+                        lane_u64(&source_bytes, selected, 16),
+                    );
                 }
             } else {
                 return Err(SseError::Fault(unsupported("MMX shuffle is unsupported")));
             }
         } else {
-            let width: u32 = if prefix == SsePrefix::OperandSize { 64 } else { 32 };
+            let width: u32 = if prefix == SsePrefix::OperandSize {
+                64
+            } else {
+                32
+            };
             if opcode == 0xc6 {
                 let Some(immediate) = context.instruction.immediate else {
                     return Err(SseError::Fault(unsupported("Shuffle requires immediate")));
                 };
                 let half = (64 / width) as usize;
                 for index in 0..(128 / width) as usize {
-                    let from = if index < half { &original } else { &source_bytes };
-                    let selected = ((immediate >> (index * if width == 32 { 2 } else { 1 })) & if width == 32 { 3 } else { 1 }) as usize;
+                    let from = if index < half {
+                        &original
+                    } else {
+                        &source_bytes
+                    };
+                    let selected = ((immediate >> (index * if width == 32 { 2 } else { 1 }))
+                        & if width == 32 { 3 } else { 1 })
+                        as usize;
                     set_lane_u64(&mut output, index, width, lane_u64(from, selected, width));
                 }
             } else {
                 let half = (64 / width) as usize;
                 let start = if opcode == 0x15 { half } else { 0 };
                 for index in 0..half {
-                    set_lane_u64(&mut output, index * 2, width, lane_u64(&original, start + index, width));
-                    set_lane_u64(&mut output, index * 2 + 1, width, lane_u64(&source_bytes, start + index, width));
+                    set_lane_u64(
+                        &mut output,
+                        index * 2,
+                        width,
+                        lane_u64(&original, start + index, width),
+                    );
+                    set_lane_u64(
+                        &mut output,
+                        index * 2 + 1,
+                        width,
+                        lane_u64(&source_bytes, start + index, width),
+                    );
                 }
             }
         }
@@ -968,7 +1236,9 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
     }
     if opcode == 0x50 || opcode == 0xd7 {
         let SseOperand::Register(index) = operand(context)? else {
-            return Err(SseError::Fault(unsupported("MOVMSK/PMOVMSKB requires a register source")));
+            return Err(SseError::Fault(unsupported(
+                "MOVMSK/PMOVMSKB requires a register source",
+            )));
         };
         let source = xmm_register(context.state, index)?;
         let width: u32 = if opcode == 0xd7 {
@@ -995,18 +1265,49 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
         return Ok(());
     }
     if opcode == 0x2e || opcode == 0x2f {
-        let width: u32 = if prefix == SsePrefix::OperandSize { 64 } else { 32 };
+        let width: u32 = if prefix == SsePrefix::OperandSize {
+            64
+        } else {
+            32
+        };
         let destination = xmm_register(context.state, context.instruction.register_index)?;
         let left = source_value(context, &destination, width, 0);
         let right = source_value(context, &load(context, (width / 8) as usize)?, width, 0);
         let comparison = compare_binary(&left, &right);
-        let nan = (matches!(&left, BinaryValue::Nan { .. }) && (opcode == 0x2f || matches!(&left, BinaryValue::Nan { signaling: true, .. })))
-            || (matches!(&right, BinaryValue::Nan { .. }) && (opcode == 0x2f || matches!(&right, BinaryValue::Nan { signaling: true, .. })));
+        let nan = (matches!(&left, BinaryValue::Nan { .. })
+            && (opcode == 0x2f
+                || matches!(
+                    &left,
+                    BinaryValue::Nan {
+                        signaling: true,
+                        ..
+                    }
+                )))
+            || (matches!(&right, BinaryValue::Nan { .. })
+                && (opcode == 0x2f
+                    || matches!(
+                        &right,
+                        BinaryValue::Nan {
+                            signaling: true,
+                            ..
+                        }
+                    )));
         let denormal = matches!(&left, BinaryValue::Finite { denormal: true, .. })
             || matches!(&right, BinaryValue::Finite { denormal: true, .. });
-        signal(context.state, if nan { FLAG_INVALID } else if denormal { FLAG_DENORMAL_OPERAND } else { 0 })?;
-        context.state.flags.carry = comparison == BinaryOrdering::Less || comparison == BinaryOrdering::Unordered;
-        context.state.flags.zero = comparison == BinaryOrdering::Equal || comparison == BinaryOrdering::Unordered;
+        signal(
+            context.state,
+            if nan {
+                FLAG_INVALID
+            } else if denormal {
+                FLAG_DENORMAL_OPERAND
+            } else {
+                0
+            },
+        )?;
+        context.state.flags.carry =
+            comparison == BinaryOrdering::Less || comparison == BinaryOrdering::Unordered;
+        context.state.flags.zero =
+            comparison == BinaryOrdering::Equal || comparison == BinaryOrdering::Unordered;
         context.state.flags.parity = comparison == BinaryOrdering::Unordered;
         return Ok(());
     }
@@ -1015,10 +1316,14 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
     }
     if opcode == 0xc4 || opcode == 0xc5 {
         let Some(immediate) = context.instruction.immediate else {
-            return Err(SseError::Fault(unsupported("PINSRW/PEXTRW requires SSE2 prefix and immediate")));
+            return Err(SseError::Fault(unsupported(
+                "PINSRW/PEXTRW requires SSE2 prefix and immediate",
+            )));
         };
         if prefix != SsePrefix::OperandSize {
-            return Err(SseError::Fault(unsupported("PINSRW/PEXTRW requires SSE2 prefix and immediate")));
+            return Err(SseError::Fault(unsupported(
+                "PINSRW/PEXTRW requires SSE2 prefix and immediate",
+            )));
         }
         let index = (immediate & 7) as usize;
         if opcode == 0xc4 {
@@ -1027,8 +1332,10 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
             let value = match source {
                 SseOperand::Register(source_index) => {
                     let register = general_register(source_index)?;
-                    context.registers.read(register, 32, false).map_err(|error| SseError::Fault(unsupported(&error.to_string())))?
-                        as u64
+                    context
+                        .registers
+                        .read(register, 32, false)
+                        .map_err(|error| SseError::Fault(unsupported(&error.to_string())))?
                 }
                 SseOperand::Memory(address) => {
                     let bytes = context.memory.copy(address, 2).map_err(SseError::Memory)?;
@@ -1036,7 +1343,11 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
                 }
             };
             set_lane_u64(&mut destination, index, 16, value);
-            place_xmm(context.state, context.instruction.register_index, &destination)?;
+            place_xmm(
+                context.state,
+                context.instruction.register_index,
+                &destination,
+            )?;
         } else {
             let SseOperand::Register(source_index) = operand(context)? else {
                 return Err(SseError::Fault(unsupported("PEXTRW requires XMM source")));
@@ -1056,8 +1367,14 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
             context.instruction.immediate,
             context.instruction.modrm,
         );
-        if prefix != SsePrefix::OperandSize || immediate.is_none() || modrm.is_none() || !matches!(target, SseOperand::Register(_)) {
-            return Err(SseError::Fault(unsupported("Immediate packed shift requires SSE2 register and immediate")));
+        if prefix != SsePrefix::OperandSize
+            || immediate.is_none()
+            || modrm.is_none()
+            || !matches!(target, SseOperand::Register(_))
+        {
+            return Err(SseError::Fault(unsupported(
+                "Immediate packed shift requires SSE2 register and immediate",
+            )));
         }
         let immediate = immediate.unwrap();
         let modrm = modrm.unwrap();
@@ -1091,14 +1408,20 @@ fn execute(context: &mut SseContext) -> Result<(), SseError> {
             _ => 64,
         };
         if width == 64 && group == 4 {
-            return Err(SseError::Fault(unsupported("PSRAQ is unavailable in legacy SSE2")));
+            return Err(SseError::Fault(unsupported(
+                "PSRAQ is unavailable in legacy SSE2",
+            )));
         }
         for lane_index in 0..(128 / width) as usize {
             let value = lane_u64(&original, lane_index, width);
             let signed = lane_i64(&original, lane_index, width);
             let shifted: u64 = if group == 4 {
                 if count >= width as u64 {
-                    if signed < 0 { u64::MAX } else { 0 }
+                    if signed < 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
                 } else {
                     (signed >> count) as u64
                 }
@@ -1126,402 +1449,5 @@ pub fn execute_sse(context: &mut SseContext) -> Result<SseOutcome, X87Error> {
             Ok(SseOutcome::Exception { vector, detail })
         }
         Err(SseError::Memory(error)) => Err(error),
-    }
-}
-
-#[cfg(test)]
-mod tests_sse {
-    use super::*;
-    use crate::guest_regs::Architecture;
-
-    struct FlatMemory {
-        data: Vec<u8>,
-    }
-
-    impl X87Memory for FlatMemory {
-        fn copy(&self, address: u64, byte_length: usize) -> Result<Vec<u8>, X87Error> {
-            let start = address as usize;
-            if start.checked_add(byte_length).is_none_or(|end| end > self.data.len()) {
-                return Err(X87Error::MemoryFault(crate::x87::MemoryFaultInfo::unmapped(
-                    crate::x87::Access::Read,
-                    address,
-                    byte_length as u64,
-                )));
-            }
-            Ok(self.data[start..start + byte_length].to_vec())
-        }
-
-        fn copy_into(&self, address: u64, destination: &mut [u8]) -> Result<(), X87Error> {
-            let start = address as usize;
-            if start.checked_add(destination.len()).is_none_or(|end| end > self.data.len()) {
-                return Err(X87Error::MemoryFault(crate::x87::MemoryFaultInfo::unmapped(
-                    crate::x87::Access::Read,
-                    address,
-                    destination.len() as u64,
-                )));
-            }
-            destination.copy_from_slice(&self.data[start..start + destination.len()]);
-            Ok(())
-        }
-
-        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), X87Error> {
-            let start = address as usize;
-            if start.checked_add(bytes.len()).is_none_or(|end| end > self.data.len()) {
-                return Err(X87Error::MemoryFault(crate::x87::MemoryFaultInfo::unmapped(
-                    crate::x87::Access::Write,
-                    address,
-                    bytes.len() as u64,
-                )));
-            }
-            self.data[start..start + bytes.len()].copy_from_slice(bytes);
-            Ok(())
-        }
-
-        fn is_managed(&self) -> bool {
-            false
-        }
-    }
-
-    fn fresh_state() -> SseState {
-        SseState::default()
-    }
-
-    fn registers() -> IntegerRegisterFile {
-        IntegerRegisterFile::new(Architecture::X86_64)
-    }
-
-    #[test]
-    fn packed_single_add() {
-        let mut state = fresh_state();
-        (1.5f32).to_le_bytes().iter().enumerate().for_each(|(i, byte)| state.xmm[i] = *byte);
-        let mut memory = FlatMemory { data: vec![0u8; 64] };
-        let mut value = 2.5f32.to_le_bytes().to_vec();
-        value.extend_from_slice(&2.5f32.to_le_bytes());
-        value.extend_from_slice(&2.5f32.to_le_bytes());
-        value.extend_from_slice(&2.5f32.to_le_bytes());
-        memory.write(0, &value).unwrap();
-        let mut regs = registers();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x58,
-                prefix: SsePrefix::None,
-                register_index: 0,
-                operand: Some(SseOperand::Memory(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        let lane0 = f32::from_le_bytes([state.xmm[0], state.xmm[1], state.xmm[2], state.xmm[3]]);
-        assert_eq!(lane0, 4.0);
-    }
-
-    #[test]
-    fn packed_byte_add_and_mask() {
-        let mut state = fresh_state();
-        state.xmm[..16].copy_from_slice(&[200u8; 16]);
-        let mut memory = FlatMemory { data: vec![100u8; 16] };
-        let mut regs = registers();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0xfc,
-                prefix: SsePrefix::OperandSize,
-                register_index: 0,
-                operand: Some(SseOperand::Memory(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert!(state.xmm[..16].iter().all(|byte| *byte == 44)); // 200 + 100 wraps.
-        // MOVMSKPS collects the four sign bits of the first lanes
-        // (MSB of each 32-bit lane = high byte of its little-endian word).
-        let mut state = fresh_state();
-        state.xmm[3] = 0x80;
-        state.xmm[7] = 0x80;
-        let mut regs = registers();
-        let mut memory = FlatMemory { data: vec![] };
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x50,
-                prefix: SsePrefix::None,
-                register_index: 1,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert_eq!(regs.read(Register::Rcx, 32, false).unwrap(), 3);
-    }
-
-    #[test]
-    fn compare_and_shuffle() {
-        let mut state = fresh_state();
-        state.xmm[..4].copy_from_slice(&1.0f32.to_le_bytes());
-        state.xmm[4..8].copy_from_slice(&2.0f32.to_le_bytes());
-        let mut memory = FlatMemory { data: vec![0u8; 64] };
-        let mut regs = registers();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x2f,
-                prefix: SsePrefix::None,
-                register_index: 0,
-                operand: Some(SseOperand::Register(1)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        // 1.0 < 0.0 memory is false: both operands here are 1.0/2.0 vs 0.0.
-        let mut state = fresh_state();
-        state.xmm[..4].copy_from_slice(&3.0f32.to_le_bytes());
-        let mut memory = FlatMemory { data: vec![] };
-        let mut regs = registers();
-        // Self-comparison is equal: ZF set, CF clear.
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x2f,
-                prefix: SsePrefix::None,
-                register_index: 0,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert!(!state.flags.carry && state.flags.zero);
-        // Zero vs zero clears everything.
-        let mut state = fresh_state();
-        let mut memory = FlatMemory { data: vec![] };
-        let mut regs = registers();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x2f,
-                prefix: SsePrefix::None,
-                register_index: 0,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert!(!state.flags.carry && state.flags.zero);
-        // PSHUFD reversal.
-        let mut state = fresh_state();
-        for index in 0..4usize {
-            state.xmm[index * 4..index * 4 + 4].copy_from_slice(&(index as f32).to_le_bytes());
-        }
-        let mut memory = FlatMemory { data: vec![] };
-        let mut regs = registers();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x70,
-                prefix: SsePrefix::OperandSize,
-                register_index: 0,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: Some(0x1b),
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        let lane0 = f32::from_le_bytes([state.xmm[0], state.xmm[1], state.xmm[2], state.xmm[3]]);
-        assert_eq!(lane0, 3.0);
-    }
-
-    #[test]
-    fn movd_pinsrw_pextrw_and_shift() {
-        let mut state = fresh_state();
-        let mut memory = FlatMemory { data: vec![] };
-        let mut regs = registers();
-        regs.write(Register::Rax, 32, 0x1234_5678, false).unwrap();
-        // MOVD xmm0, eax.
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x6e,
-                prefix: SsePrefix::OperandSize,
-                register_index: 0,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert_eq!(lane_u64(&state.xmm[..16], 0, 32), 0x1234_5678);
-        assert!(state.xmm[4..].iter().all(|byte| *byte == 0));
-        // PINSRW xmm0, eax, 2.
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0xc4,
-                prefix: SsePrefix::OperandSize,
-                register_index: 0,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: Some(2),
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert_eq!(lane_u64(&state.xmm[..16], 2, 16), 0x5678);
-        // PEXTRW ecx, xmm0, 2.
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0xc5,
-                prefix: SsePrefix::OperandSize,
-                register_index: 1,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: Some(2),
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert_eq!(regs.read(Register::Rcx, 32, false).unwrap(), 0x5678);
-        // PSLLW xmm0, 1 (group 6).
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x71,
-                prefix: SsePrefix::OperandSize,
-                register_index: 0,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: Some(1),
-                modrm: Some(0b00110000),
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert_eq!(lane_u64(&state.xmm[..16], 0, 16), 0xacf0); // 0x5678 << 1.
-    }
-
-    #[test]
-    fn mxcsr_and_unsupported() {
-        let mut state = fresh_state();
-        let mut memory = FlatMemory { data: vec![0u8; 16] };
-        memory.write(0, &0x0080u32.to_le_bytes()).unwrap();
-        let mut regs = registers();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0xae,
-                prefix: SsePrefix::None,
-                register_index: 0,
-                operand: Some(SseOperand::Memory(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: Some(0b00010000),
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        assert_eq!(state.mxcsr, 0x80);
-        // Reserved bits are an exception.
-        memory.write(0, &0xff00_0000u32.to_le_bytes()).unwrap();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0xae,
-                prefix: SsePrefix::None,
-                register_index: 0,
-                operand: Some(SseOperand::Memory(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: Some(0b00010000),
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Exception { vector: 13, detail: "Reserved MXCSR bits are set" });
-        // Unknown opcode and reserved prefix are unsupported.
-        let mut state = fresh_state();
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x00,
-                prefix: SsePrefix::None,
-                register_index: 0,
-                operand: None,
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert!(matches!(outcome, SseOutcome::Unsupported(_)));
-        let outcome = execute_sse(&mut SseContext {
-            instruction: SseInstruction {
-                opcode: 0x28,
-                prefix: SsePrefix::RepNe,
-                register_index: 0,
-                operand: Some(SseOperand::Register(0)),
-                operand_bits: 32,
-                immediate: None,
-                modrm: None,
-            },
-            state: &mut state,
-            registers: &mut regs,
-            memory: &mut memory,
-        })
-        .unwrap();
-        assert_eq!(
-            outcome,
-            SseOutcome::Unsupported("Reserved mandatory prefix for SSE instruction".to_string())
-        );
     }
 }

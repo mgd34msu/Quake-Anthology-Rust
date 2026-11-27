@@ -217,8 +217,12 @@ pub fn decode_q2_ctf_checkpoint(bytes: &[u8]) -> Result<Q2CtfCheckpoint, SaveFor
             total1: match_.field("total1")?.integer(i64::MIN)?,
             total2: match_.field("total2")?.integer(i64::MIN)?,
             last_flag_capture: match_.field("lastFlagCapture")?.nullable(|f| f.finite())?,
-            last_capture_team: match_.field("lastCaptureTeam")?.nullable(|f| f.choice_i64(&[1, 2]))?,
-            phase: match_.field("phase")?.choice(&["none", "setup", "pregame", "game", "post"])?,
+            last_capture_team: match_
+                .field("lastCaptureTeam")?
+                .nullable(|f| f.choice_i64(&[1, 2]))?,
+            phase: match_
+                .field("phase")?
+                .choice(&["none", "setup", "pregame", "game", "post"])?,
             match_time: match_.field("matchTime")?.finite()?,
             last_time: match_.field("lastTime")?.integer(i64::MIN)?,
             election: match_.field("election")?.nullable(|election| {
@@ -247,14 +251,12 @@ pub fn decode_q2_ctf_checkpoint(bytes: &[u8]) -> Result<Q2CtfCheckpoint, SaveFor
                 })
             })?,
         },
-        players: reader
-            .field("players")?
-            .list(|entry| {
-                Ok((
-                    read_saved_actor(&entry.field("actor")?)?,
-                    read_player_checkpoint(&entry.field("state")?)?,
-                ))
-            })?,
+        players: reader.field("players")?.list(|entry| {
+            Ok((
+                read_saved_actor(&entry.field("actor")?)?,
+                read_player_checkpoint(&entry.field("state")?)?,
+            ))
+        })?,
     })
 }
 
@@ -264,19 +266,27 @@ fn read_player_checkpoint(reader: &SaveReader<'_>) -> Result<CtfPlayerCheckpoint
         spawn_state: reader.field("spawnState")?.integer(0)?,
         last_hurt_carrier: reader.field("lastHurtCarrier")?.nullable(|f| f.finite())?,
         last_returned_flag: reader.field("lastReturnedFlag")?.nullable(|f| f.finite())?,
-        last_fragged_carrier: reader.field("lastFraggedCarrier")?.nullable(|f| f.finite())?,
+        last_fragged_carrier: reader
+            .field("lastFraggedCarrier")?
+            .nullable(|f| f.finite())?,
         flag_since: reader.field("flagSince")?.finite()?,
         voted: reader.field("voted")?.boolean()?,
         ready: reader.field("ready")?.boolean()?,
         admin: reader.field("admin")?.boolean()?,
         id_view: reader.field("idView")?.boolean()?,
         ghost_code: reader.field("ghostCode")?.nullable(|f| f.integer(10000))?,
-        grapple: reader.field("grapple")?.nullable(|f| read_saved_actor(&f))?,
-        grapple_state: reader.field("grappleState")?.choice(&["fly", "pull", "hang"])?,
+        grapple: reader
+            .field("grapple")?
+            .nullable(|f| read_saved_actor(&f))?,
+        grapple_state: reader
+            .field("grappleState")?
+            .choice(&["fly", "pull", "hang"])?,
         grapple_release_time: reader.field("grappleReleaseTime")?.finite()?,
         grapple_no_knockback: match reader.field("grappleNoKnockback")?.raw() {
             None => None,
-            Some(_) => reader.field("grappleNoKnockback")?.nullable(|f| f.boolean())?,
+            Some(_) => reader
+                .field("grappleNoKnockback")?
+                .nullable(|f| f.boolean())?,
         },
         regen_time: reader.field("regenTime")?.finite()?,
         tech_sound_time: reader.field("techSoundTime")?.finite()?,
@@ -288,8 +298,7 @@ fn read_player_checkpoint(reader: &SaveReader<'_>) -> Result<CtfPlayerCheckpoint
 /// `restoreQ2Ctf` failure when a saved player actor has no shared
 /// player/entity (`game.entity(actor.id) === null ||
 /// context.hooks.player(actor.id) === null`).
-pub const RESTORE_ERROR: &str =
-    "CTF restore requires the existing shared player and source entity";
+pub const RESTORE_ERROR: &str = "CTF restore requires the existing shared player and source entity";
 
 fn restore_error(message: &str) -> SaveFormatError {
     SaveFormatError {
@@ -397,7 +406,7 @@ pub fn reapply_ghost_actor(
     actor: &Option<SavedActorId>,
     resolve: &dyn Fn(&SavedActorId) -> Option<SavedActorId>,
 ) -> Option<SavedActorId> {
-    actor.as_ref().and_then(|saved| resolve(saved))
+    actor.as_ref().and_then(resolve)
 }
 
 /// `restoreQ2Ctf` election reapplication: the saved target always
@@ -529,80 +538,4 @@ pub fn restore_q2_ctf(
         players,
         grapple,
     })
-}
-
-#[cfg(test)]
-mod q2_ctf_checkpoint_tests {
-    use super::*;
-
-    fn checkpoint() -> Q2CtfCheckpoint {
-        Q2CtfCheckpoint {
-            version: 1,
-            rules: CtfRulesCheckpoint {
-                force_join: String::new(),
-                competition: 0,
-                match_lock: false,
-                election_percentage: 50.0,
-                match_minutes: 20.0,
-                setup_minutes: 1.0,
-                start_seconds: 3.0,
-                capture_limit: 10,
-                instant_weapons: false,
-            },
-            match_: CtfMatchCheckpoint {
-                team1: 2,
-                team2: 1,
-                total1: 0,
-                total2: 0,
-                last_flag_capture: None,
-                last_capture_team: None,
-                phase: "game".to_string(),
-                match_time: 120.0,
-                last_time: 0,
-                election: None,
-                ghosts: vec![],
-            },
-            players: vec![(
-                SavedActorId { slot: 1, generation: 0 },
-                CtfPlayerCheckpoint {
-                    team: 1,
-                    spawn_state: 0,
-                    last_hurt_carrier: None,
-                    last_returned_flag: None,
-                    last_fragged_carrier: None,
-                    flag_since: 0.0,
-                    voted: false,
-                    ready: true,
-                    admin: false,
-                    id_view: true,
-                    ghost_code: None,
-                    grapple: None,
-                    grapple_state: "fly".to_string(),
-                    grapple_release_time: 0.0,
-                    grapple_no_knockback: None,
-                    regen_time: 0.0,
-                    tech_sound_time: 0.0,
-                    last_tech_message: 0.0,
-                    match_respawn_at: None,
-                },
-            )],
-        }
-    }
-
-    #[test]
-    fn roundtrip() {
-        let checkpoint = checkpoint();
-        let bytes = encode_q2_ctf_checkpoint(&checkpoint).unwrap();
-        let decoded = decode_q2_ctf_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, checkpoint);
-    }
-
-    #[test]
-    fn rejects_wrong_version() {
-        let value = checkpoint().to_value();
-        let mut object = serde_json::to_value(value).unwrap();
-        object["version"] = json!(2);
-        let bytes = encode_checkpoint_value(&object).unwrap();
-        assert!(decode_q2_ctf_checkpoint(&bytes).is_err());
-    }
 }

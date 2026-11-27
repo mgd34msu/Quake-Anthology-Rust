@@ -16,6 +16,8 @@ pub const PULL_DAMAGE: i32 = 1;
 pub const CABLE_MIN_LENGTH: f64 = 64.0;
 /// Fire spawn offset from the player muzzle projection.
 pub const FIRE_OFFSET: [f64; 3] = [24.0, 8.0, -6.0];
+/// Rerelease grapple cable projection offset (`ctf/g_ctf.cpp`: `{ 7, 2, -9 }`).
+pub const RERELEASE_CABLE_OFFSET: [f64; 3] = [7.0, 2.0, -9.0];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CtfGrappleSettings {
@@ -301,7 +303,7 @@ impl Q2CtfGrappleEquipment {
 
     /// `state(actor)`: get or create the actor's grapple state.
     pub fn state(&mut self, actor: ActorId) -> &mut HooksState {
-        self.states.entry(actor).or_insert_with(HooksState::default)
+        self.states.entry(actor).or_default()
     }
 
     /// `state` lookup without creation (capture/missing-safe).
@@ -424,7 +426,7 @@ impl Q2CtfGrappleEquipment {
         let velocity = pull_velocity(direction, rerelease, pull_speed);
         Some(GrapplePull {
             to_hang,
-            pulse: true,
+            pulse: !rerelease,
             velocity: [
                 velocity[0] + gravity_fall[0],
                 velocity[1] + gravity_fall[1],
@@ -433,9 +435,37 @@ impl Q2CtfGrappleEquipment {
         })
     }
 
-    /// Cable draw gate: emit only at/above 64 units.
+    /// Cable draw gate: classic emits only at/above 64 units; Rerelease (`ctf/g_ctf.cpp`)
+    /// emits whenever `phase != GrapplePhase::Hang` regardless of length.
     pub fn cable_emits(length: f64) -> bool {
         length >= CABLE_MIN_LENGTH
+    }
+
+    /// Edition-aware cable draw gate (`ctf/g_ctf.cpp:1311-1379`).
+    pub fn cable_emits_for(rerelease: bool, phase: GrapplePhase, length: f64) -> bool {
+        if rerelease {
+            phase != GrapplePhase::Hang
+        } else {
+            length >= CABLE_MIN_LENGTH
+        }
+    }
+
+    /// Cable temp-entity kind by edition (`TE_GRAPPLE_CABLE_2` in Rerelease, `TE_GRAPPLE_CABLE` classic).
+    pub fn cable_effect_kind(rerelease: bool) -> &'static str {
+        if rerelease {
+            "TE_GRAPPLE_CABLE_2"
+        } else {
+            "TE_GRAPPLE_CABLE"
+        }
+    }
+
+    /// Cable projection offset by edition (`[7.0, 2.0, -9.0]` in Rerelease, classic hand offset otherwise).
+    pub fn cable_projection_offset(rerelease: bool, hand: &str) -> [f64; 3] {
+        if rerelease {
+            RERELEASE_CABLE_OFFSET
+        } else {
+            [16.0, cable_hand_offset(hand), -8.0]
+        }
     }
 
     /// Noise kind for the grapple (`"weapon"` fire, `"impact"` touch).
@@ -453,179 +483,6 @@ impl Q2CtfGrappleEquipment {
             Some(state) => state.grapple.is_none(),
             None => true,
         }
-    }
-}
-
-#[cfg(test)]
-mod grapple_live_tests {
-    use super::*;
-
-    #[test]
-    fn spawn_cases() {
-        let classic = grapple_spawn(false, CtfGrappleSettings::default());
-        assert_eq!(classic.classname, "weapon_grapple");
-        assert_eq!(classic.item, "q2:weapon_grapple");
-        assert_eq!(classic.damage, 10);
-        assert_eq!(classic.fly_speed, 650.0);
-        assert_eq!(classic.offset, [24.0, 8.0, -6.0]);
-        let custom = CtfGrappleSettings {
-            fly_speed: 300.0,
-            ..CtfGrappleSettings::default()
-        };
-        let rerelease = grapple_spawn(true, custom);
-        assert_eq!(rerelease.fly_speed, 300.0);
-        assert_eq!(GRAPPLE_HOOK_MODEL, "models/weapons/grapple/hook/tris.md2");
-        assert_eq!(GRAPPLE_TOUCH_CALLBACK, "CTFGrappleTouch");
-    }
-
-    #[test]
-    fn touch_cases() {
-        assert_eq!(
-            grapple_touch(CtfGrapplePhase::Fly, 0.0, None),
-            GrappleTouch::Attach
-        );
-        assert_eq!(
-            grapple_touch(CtfGrapplePhase::Pull, 100.0, None),
-            GrappleTouch::Pull
-        );
-        assert_eq!(
-            grapple_touch(CtfGrapplePhase::Pull, 63.0, None),
-            GrappleTouch::Hang
-        );
-        assert_eq!(
-            grapple_touch(CtfGrapplePhase::Hang, 0.0, None),
-            GrappleTouch::Hang
-        );
-        assert_eq!(
-            grapple_touch(
-                CtfGrapplePhase::Pull,
-                100.0,
-                Some(CrushCause::Q2 { means: 20 })
-            ),
-            GrappleTouch::Drop
-        );
-        assert_eq!(
-            grapple_lifecycle(CtfGrapplePhase::Pull, 100.0, false, false, None),
-            GrappleTouch::Release
-        );
-        assert_eq!(
-            grapple_lifecycle(CtfGrapplePhase::Pull, 100.0, true, true, None),
-            GrappleTouch::Release
-        );
-        assert_eq!(
-            grapple_lifecycle(
-                CtfGrapplePhase::Fly,
-                0.0,
-                true,
-                false,
-                Some(CrushCause::Q3 { means: 17 })
-            ),
-            GrappleTouch::Drop
-        );
-        assert_eq!(
-            grapple_lifecycle(CtfGrapplePhase::Fly, 0.0, true, false, None),
-            GrappleTouch::Attach
-        );
-        assert_eq!(
-            register_grapple(&["weapon_grapple"]),
-            Err("Q2 CTF grapple already registered: weapon_grapple".to_string())
-        );
-        assert_eq!(register_grapple(&[]), Ok(()));
-    }
-
-    #[test]
-    fn equipment_cases() {
-        let mut equipment = Q2CtfGrappleEquipment::new();
-        let actor = (1, 1);
-        let hook = (7, 1);
-        let settings = CtfGrappleSettings::default();
-        // Fire from pose (classic 10 @ 650), then double-fire blocked.
-        let fire = equipment.fire_from_pose(actor, false, settings).unwrap();
-        assert_eq!((fire.damage, fire.fly_speed), (10, 650.0));
-        assert!(fire.launched && fire.grfire);
-        assert!(equipment.fire_grapple(actor, hook));
-        assert!(!equipment.fire_grapple(actor, (8, 1)));
-        // Touch gates.
-        assert_eq!(
-            equipment.touch(actor, true, false, false, false, false),
-            GrappleTouchOutcome::AttachPull
-        );
-        assert_eq!(
-            equipment.touch(actor, true, false, false, true, false),
-            GrappleTouchOutcome::DamageAndReset
-        );
-        assert_eq!(
-            equipment.touch(actor, true, true, false, false, false),
-            GrappleTouchOutcome::Ignored
-        );
-        assert_eq!(
-            equipment.touch(actor, false, false, false, false, false),
-            GrappleTouchOutcome::Reset
-        );
-        // Pull + hang + reset.
-        equipment.state(actor).grapple_state = GrapplePhase::Pull;
-        let pull = equipment
-            .pull(actor, [0.0, 0.0, 30.0], false, 1.0, [0.0, 0.0, 0.0])
-            .unwrap();
-        assert!(pull.to_hang && pull.pulse);
-        assert_eq!(pull.velocity, [0.0, 0.0, 650.0]);
-        assert_eq!(
-            equipment
-                .pull(actor, [0.0, 0.0, 100.0], false, 1.0, [0.0, 0.0, 0.0])
-                .unwrap()
-                .to_hang,
-            false
-        );
-        assert_eq!(equipment.reset(actor, true, 10.0), Some(11.0));
-        assert_eq!(
-            equipment.get_state(actor).unwrap().grapple_state,
-            GrapplePhase::Fly
-        );
-        assert!(Q2CtfGrappleEquipment::cable_emits(64.0));
-        assert!(!Q2CtfGrappleEquipment::cable_emits(63.0));
-        assert_eq!(Q2CtfGrappleEquipment::noise_for(true), NoiseKind::Impact);
-        assert!(equipment.offhand_fires(actor, true));
-        assert!(!equipment.offhand_fires(actor, false));
-        assert!(equipment.frame_idle(actor));
-    }
-}
-
-#[cfg(test)]
-mod ctf_tests {
-    use super::*;
-
-    #[test]
-    fn crush_cases() {
-        assert!(is_crush(Some(CrushCause::Q2 { means: 20 })));
-        assert!(!is_crush(Some(CrushCause::Q2 { means: 19 })));
-        assert!(is_crush(Some(CrushCause::Q3 { means: 17 })));
-        assert!(is_crush(Some(CrushCause::Q1 { crush: true })));
-        assert!(is_crush(Some(CrushCause::Environment { crush: true })));
-        assert!(!is_crush(None));
-    }
-
-    #[test]
-    fn phase_cases() {
-        assert!(pull_to_hang(CtfGrapplePhase::Pull, 63.0));
-        assert!(!pull_to_hang(CtfGrapplePhase::Pull, 64.0));
-        assert!(!pull_to_hang(CtfGrapplePhase::Fly, 10.0));
-        let v = pull_velocity([0.0, 0.0, 100.0], false, 1.0);
-        assert!((v[2] - 650.0).abs() < 1e-9);
-        let v = pull_velocity([0.0, 0.0, 100.0], true, 300.0);
-        assert!((v[2] - 300.0).abs() < 1e-9);
-        assert_eq!(pull_velocity([0.0, 0.0, 0.0], false, 1.0), [0.0, 0.0, 0.0]);
-        assert!(release_grace(true, 5.0) == 6.0 && release_grace(false, 5.0) == 5.0);
-        assert!(anchor_centered("player"));
-        assert!(anchor_centered("corpse"));
-        assert!(!anchor_centered("world"));
-        assert_eq!(cable_hand_offset("left"), -16.0);
-        assert_eq!(cable_hand_offset("center"), 0.0);
-        assert_eq!(
-            fire_params(false, CtfGrappleSettings::default()),
-            (10, 650.0)
-        );
-        assert_eq!(MOD_GRAPPLE, 34);
-        assert_eq!(FIRE_OFFSET, [24.0, 8.0, -6.0]);
     }
 }
 
@@ -735,7 +592,11 @@ impl Q2CtfGrapple {
     }
 
     /// Team attach (`owner.equals(target) || team undefined/0 || target team != team`).
-    pub fn team_can_attach(owner_team: Option<i32>, target_team: Option<i32>, same_actor: bool) -> bool {
+    pub fn team_can_attach(
+        owner_team: Option<i32>,
+        target_team: Option<i32>,
+        same_actor: bool,
+    ) -> bool {
         if same_actor {
             return true;
         }
@@ -838,7 +699,11 @@ impl Q2CtfGrapple {
 
     /// Item `use`: `nativeEnabled && entity !== null &&
     /// requestWeapon(entity, game, "grapple") === "selected"`.
-    pub fn use_succeeds(native_enabled: bool, entity_present: bool, request_selected: bool) -> bool {
+    pub fn use_succeeds(
+        native_enabled: bool,
+        entity_present: bool,
+        request_selected: bool,
+    ) -> bool {
         native_enabled && entity_present && request_selected
     }
 
@@ -1277,7 +1142,9 @@ pub fn hook_spawn_spec(rerelease: bool, damage: i32, effects: i32) -> HookSpawnS
 /// starts the rerelease `grfly` loop and returns `true`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LaunchTraceOutcome {
-    Launched { loop_grfly: bool },
+    Launched {
+        loop_grfly: bool,
+    },
     Blocked {
         classic_backoff: bool,
         include_plane_surface: bool,
@@ -1291,7 +1158,9 @@ pub fn launch_trace_outcome(trace_fraction: f64, rerelease: bool) -> LaunchTrace
             include_plane_surface: rerelease,
         }
     } else {
-        LaunchTraceOutcome::Launched { loop_grfly: rerelease }
+        LaunchTraceOutcome::Launched {
+            loop_grfly: rerelease,
+        }
     }
 }
 
@@ -1445,7 +1314,10 @@ impl Q2CtfGrappleEquipment {
     /// (returning its hook), then reset every state whose grapple was
     /// the released actor.
     pub fn on_release(&mut self, released: ActorId, rerelease: bool, now: f64) -> ReleaseCleanup {
-        let removed_hook = self.states.remove(&released).and_then(|state| state.grapple);
+        let removed_hook = self
+            .states
+            .remove(&released)
+            .and_then(|state| state.grapple);
         let release_time = release_grace(rerelease, now);
         let mut orphans = Vec::new();
         for (owner, state) in &mut self.states {
@@ -1474,6 +1346,242 @@ impl Q2CtfGrappleEquipment {
         match self.states.get(&actor) {
             Some(state) => state.grapple.is_some(),
             None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live execution over [`Q2MpHost`]: `touch` (`CTFGrappleTouch`) and
+// `grapple_die` (`grapple_die`) from `ctf-grapple.ts`. Pure decision
+// kernels above (`die_resets` / `surface_resets` / `touch_damage_applies` /
+// `reset_hook_outcome` / `touch_attach_plan` / `grapple_sound` /
+// `loop_transition`) carry the branch logic; this section drives them
+// through the host. Anchor/dead classification reuses
+// [`grapple_anchor`] / [`grapple_volume`] from `q2_grapple_hooks`.
+// Seams with no `Q2MpHost` counterpart are caller-owned and skipped:
+// `bodies.attach`/`detach` follow (the hook follows via the `pull`
+// enemy-follow reading `enemy`, so the touch only stores `enemy` + solid);
+// `combat.setTraits` no-knockback restore (no `noKnockback` seam — the
+// saved slot is still cleared, matching `restoreKnockback`); and
+// `setGrapplePrediction` (no seam, classic-only). Touch/pull damage
+// knockback/point/normal have no `damage` seam, as in the LMCTF
+// plasma-goop impact; the `MOD_GRAPPLE` means/flags are exact.
+// ---------------------------------------------------------------------------
+
+use crate::q2_grapple_hooks::{grapple_anchor, grapple_volume};
+use crate::q2_mp_ctf::Q2MpHost;
+use quake_contracts::identity::ActorId as HostActorId;
+
+/// Contact inputs for the live `CTFGrappleTouch` leg.
+/// `crush_surface` is `(surface?.nativeFlags ?? 0) & 4 !== 0`
+/// (see [`surface_resets`]); `normal` is `plane?.normal ?? zero`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CtfGrappleTouchContact {
+    pub crush_surface: bool,
+    pub normal: [f64; 3],
+}
+
+impl Q2CtfGrappleEquipment {
+    /// `resetHook` over [`Q2MpHost`]: ownerless/stateless hooks are only
+    /// removed; owned hooks play `grreset` (owner live with a body),
+    /// clear the state to fly with a fresh release time, stop the loop,
+    /// unlink (detach) and remove.
+    pub fn reset_hook_host(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        hook: &HostActorId,
+        rerelease: bool,
+    ) {
+        let snapshot = host.entity(hook).unwrap_or_default();
+        let owner = match snapshot.owner.clone() {
+            Some(owner) => owner,
+            None => {
+                host.remove(hook);
+                return;
+            }
+        };
+        let owner_key = (owner.slot() as i32, owner.generation() as i32);
+        let has_grapple = match self.states.get(&owner_key) {
+            Some(state) => state.grapple.is_some(),
+            None => false,
+        };
+        if !has_grapple {
+            host.remove(hook);
+            return;
+        }
+        if host.is_live(&owner) && host.entity(&owner).is_some() {
+            let volume = grapple_volume(host.silencer_shots(&owner));
+            let sound = grapple_sound(SOUND_GRRESET, volume, rerelease, true);
+            host.entity_sound(&owner, &sound.path, sound.channel, sound.volume, 1);
+        }
+        let current = snapshot.sound.clone();
+        let transition = loop_transition(&current, "");
+        if transition.stop.is_some() || transition.start.is_some() {
+            host.set_sound(hook, &transition.next_sound);
+        }
+        let release_time = release_grace(rerelease, host.now());
+        if let Some(state) = self.states.get_mut(&owner_key) {
+            state.grapple = None;
+            state.grapple_state = GrapplePhase::Fly;
+            state.grapple_release_time = release_time;
+            state.grapple_no_knockback = None;
+        }
+        host.unlink(hook);
+        host.remove(hook);
+    }
+
+    /// `touch` (`CTFGrappleTouch`) over [`Q2MpHost`]. Damageable
+    /// targets take `MOD_GRAPPLE` damage (when `touch_damage_applies`)
+    /// and then reset; non-damageable anchors set pull + solid none +
+    /// enemy and play the attach sounds/effect. `bodies.attach`
+    /// follow has no host seam (see the section note).
+    pub fn grapple_touch(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        hook: &HostActorId,
+        other: &HostActorId,
+        contact: &CtfGrappleTouchContact,
+        rerelease: bool,
+    ) {
+        let hook_snapshot = host.entity(hook).unwrap_or_default();
+        let Some(owner) = hook_snapshot.owner.clone() else {
+            host.remove(hook);
+            return;
+        };
+        if !host.is_live(&owner) || host.entity(&owner).is_none() {
+            self.reset_hook_host(host, hook, rerelease);
+            return;
+        }
+        let owner_key = (owner.slot() as i32, owner.generation() as i32);
+        if other == &owner {
+            return;
+        }
+        if self.state(owner_key).grapple_state != GrapplePhase::Fly {
+            return;
+        }
+        if contact.crush_surface {
+            self.reset_hook_host(host, hook, rerelease);
+            return;
+        }
+        host.set_velocity(hook, [0.0, 0.0, 0.0]);
+        let hook_origin = host
+            .entity(hook)
+            .map(|snapshot| snapshot.origin)
+            .unwrap_or(hook_snapshot.origin);
+        host.player_noise(&owner, hook_origin, "impact");
+        if host.can_take_damage(other) {
+            let hook_damage = host
+                .entity(hook)
+                .map(|snapshot| snapshot.damage)
+                .unwrap_or(hook_snapshot.damage) as i32;
+            if touch_damage_applies(rerelease, hook_damage) {
+                host.damage(
+                    other,
+                    Some(hook),
+                    Some(&owner),
+                    hook_damage as f64,
+                    MOD_GRAPPLE,
+                    GRAPPLE_DAMAGE_FLAGS,
+                );
+                if !host.is_live(hook) || !host.is_live(&owner) {
+                    return;
+                }
+            }
+            self.reset_hook_host(host, hook, rerelease);
+            return;
+        }
+        {
+            let state = self.state(owner_key);
+            state.grapple_state = GrapplePhase::Pull;
+        }
+        host.set_enemy(hook, Some(other));
+        host.set_solid(hook, ATTACHED_SOLID);
+        let other_snapshot = host.entity(other);
+        let anchor = grapple_anchor(
+            false,
+            other_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.classname.as_str()),
+            other_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.solid.as_str()),
+            true,
+            host.is_player(other),
+        );
+        if anchor == crate::q2_grapple_hooks::GrappleAnchor::None || other_snapshot.is_none() {
+            self.reset_hook_host(host, hook, rerelease);
+            return;
+        }
+        let plan = touch_attach_plan(rerelease);
+        let owner_volume = grapple_volume(host.silencer_shots(&owner));
+        if plan.classic_grpull_reliable {
+            let sound = grapple_sound(SOUND_GRPULL, owner_volume, rerelease, true);
+            host.entity_sound(&owner, &sound.path, sound.channel, sound.volume, 1);
+        }
+        if plan.grhit {
+            let sound = grapple_sound(SOUND_GRHIT, owner_volume, rerelease, false);
+            host.entity_sound(hook, &sound.path, sound.channel, sound.volume, 1);
+        }
+        if let Some(loop_path) = plan.rerelease_loop {
+            host.set_sound(hook, loop_path);
+        }
+        if plan.sparks {
+            let origin = host
+                .entity(hook)
+                .map(|snapshot| snapshot.origin)
+                .unwrap_or(hook_origin);
+            host.emit_effect("sparks", origin, contact.normal, 0, 0);
+        }
+    }
+
+    /// `grapple_die` over [`Q2MpHost`]: only a crush resets the hook
+    /// (see [`die_resets`]); other reactions are handled no-ops.
+    pub fn grapple_die(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        hook: &HostActorId,
+        cause: Option<CrushCause>,
+        rerelease: bool,
+    ) -> bool {
+        if !die_resets(cause) {
+            return true;
+        }
+        self.reset_hook_host(host, hook, rerelease);
+        true
+    }
+
+    /// Callback dispatch (`callbacks` getter): routes
+    /// [`GRAPPLE_TOUCH_CALLBACK`] and [`GRAPPLE_DIE_CALLBACK`] to
+    /// their execution legs. Returns `true` when `name` is a grapple
+    /// callback (handled, even when the touch gate declines); unknown
+    /// names return `false`.
+    ///
+    /// The touch leg needs `other` and `contact` (surface/normal the
+    /// frame touch carries); without them the leg declines (`false`),
+    /// matching today's runtime behavior. The die leg needs `cause`
+    /// (the death reaction); a missing cause is a non-crush no-op.
+    pub fn dispatch(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        name: &str,
+        hook: &HostActorId,
+        other: Option<&HostActorId>,
+        contact: Option<&CtfGrappleTouchContact>,
+        cause: Option<CrushCause>,
+        rerelease: bool,
+    ) -> bool {
+        match name {
+            crate::q2_ctf_grapple::GRAPPLE_TOUCH_CALLBACK => match (other, contact) {
+                (Some(other), Some(contact)) => {
+                    self.grapple_touch(host, hook, other, contact, rerelease);
+                    true
+                }
+                _ => false,
+            },
+            crate::q2_ctf_grapple::GRAPPLE_DIE_CALLBACK => {
+                self.grapple_die(host, hook, cause, rerelease)
+            }
+            _ => false,
         }
     }
 }

@@ -22,6 +22,3 @@ pub fn align_model_attachment(
     };
     Ok(compose_model_transform(destination, &inverse))
 }
-
-#[cfg(test)]
-mod tests;

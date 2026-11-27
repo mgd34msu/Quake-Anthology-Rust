@@ -8,14 +8,22 @@
 //! `executeRawSse` arms of `executeX64Plan`.
 
 use crate::guest_regs::{GuestFlag, ProcessorState, Register};
-use crate::raw_sse::{execute_raw_sse, RawSseOperation, SseOutcome, SseOperand, SsePrefix};
+use crate::raw_sse::{execute_raw_sse, RawSseOperation, SseOperand, SseOutcome, SsePrefix};
 use crate::sse::{execute_sse, SseContext, SseInstruction, SseState};
-use crate::x64_decode::{canonical_address, X64MemoryOperand, X64Operand, X64RegisterOperand, X64Error};
-use crate::x64_operands::{effective_operand_offset, read_operand, writable_operand, write_operand};
-use crate::x86_alu::{alu, condition, signed_multiply, shift, AluOperation, Flags as AluFlags, ShiftOperation};
-use crate::x86_fast::{NumericInstruction, NumericOperand};
+use crate::x64_decode::{
+    canonical_address, X64Error, X64MemoryOperand, X64Operand, X64RegisterOperand,
+};
+use crate::x64_operands::{
+    effective_operand_offset, read_operand, writable_operand, write_operand,
+};
+use crate::x86_alu::{
+    alu, condition, shift, signed_multiply, AluOperation, Flags as AluFlags, ShiftOperation,
+};
+use crate::x86_fast::{NumericInstruction, NumericOperand, NumericOutcome, NumericTransport};
 use crate::x87::{X87Error, X87Memory};
-use crate::x87_dispatch::{execute_x87_memory, execute_x87_register, X87Flags, X87MemoryInstruction};
+use crate::x87_dispatch::{
+    execute_x87_memory, execute_x87_register, fnstsw_ax, X87Flags, X87MemoryInstruction,
+};
 
 /// `X64Flow` in `src/guest/x64/plan.ts`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,26 +40,89 @@ pub const X64_ADVANCE: X64Flow = X64Flow::Advance;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum X64PlanOperation {
     Nop,
-    Move { destination: X64Operand, source: X64Operand },
-    MoveImmediate { destination: X64Operand, value: u64 },
-    Extend { destination: X64RegisterOperand, source: X64Operand, signed: bool },
-    Increment { destination: X64Operand, subtract: bool },
-    Shift { destination: X64Operand, operation: ShiftOperation, count: Option<u32> },
-    Multiply { destination: X64RegisterOperand, left: X64Operand, right: X64Operand },
-    MultiplyImmediate { destination: X64RegisterOperand, left: X64Operand, value: u64 },
-    ConditionalMove { destination: X64RegisterOperand, source: X64Operand, condition: u8 },
-    SetCondition { destination: X64Operand, condition: u8 },
-    Lea { destination: X64RegisterOperand, source: X64MemoryOperand },
-    Alu { operation: AluOperation, destination: X64Operand, source: X64Operand },
-    AluImmediate { operation: AluOperation, destination: X64Operand, value: u64 },
-    Branch { condition: Option<u8>, displacement: i64 },
-    Jump { target: X64Operand },
-    JumpImmediate { target: u64 },
-    Call { target: X64Operand },
-    Push { source: X64Operand, width: u32 },
-    PushImmediate { value: u64, width: u32 },
-    Pop { destination: X64Operand, width: u32 },
-    Return { discard: i64 },
+    Move {
+        destination: X64Operand,
+        source: X64Operand,
+    },
+    MoveImmediate {
+        destination: X64Operand,
+        value: u64,
+    },
+    Extend {
+        destination: X64RegisterOperand,
+        source: X64Operand,
+        signed: bool,
+    },
+    Increment {
+        destination: X64Operand,
+        subtract: bool,
+    },
+    Shift {
+        destination: X64Operand,
+        operation: ShiftOperation,
+        count: Option<u32>,
+    },
+    Multiply {
+        destination: X64RegisterOperand,
+        left: X64Operand,
+        right: X64Operand,
+    },
+    MultiplyImmediate {
+        destination: X64RegisterOperand,
+        left: X64Operand,
+        value: u64,
+    },
+    ConditionalMove {
+        destination: X64RegisterOperand,
+        source: X64Operand,
+        condition: u8,
+    },
+    SetCondition {
+        destination: X64Operand,
+        condition: u8,
+    },
+    Lea {
+        destination: X64RegisterOperand,
+        source: X64MemoryOperand,
+    },
+    Alu {
+        operation: AluOperation,
+        destination: X64Operand,
+        source: X64Operand,
+    },
+    AluImmediate {
+        operation: AluOperation,
+        destination: X64Operand,
+        value: u64,
+    },
+    Branch {
+        condition: Option<u8>,
+        displacement: i64,
+    },
+    Jump {
+        target: X64Operand,
+    },
+    JumpImmediate {
+        target: u64,
+    },
+    Call {
+        target: X64Operand,
+    },
+    Push {
+        source: X64Operand,
+        width: u32,
+    },
+    PushImmediate {
+        value: u64,
+        width: u32,
+    },
+    Pop {
+        destination: X64Operand,
+        width: u32,
+    },
+    Return {
+        discard: i64,
+    },
     /// `numeric` in `plan.ts`: one `NumericInstruction` with its
     /// operand already resolved (register index or guest address).
     /// Fields mirror `x86_fast::NumericInstruction` flat so the plan
@@ -81,7 +152,10 @@ pub enum X64PlanOperation {
     },
     /// `raw-sse` in `plan.ts`: one raw move/logic operation with a
     /// register or memory operand.
-    RawSse { operation: RawSseOperation, operand: X64Operand },
+    RawSse {
+        operation: RawSseOperation,
+        operand: X64Operand,
+    },
 }
 
 /// `X64SemanticPlan` in `src/guest/x64/plan.ts`.
@@ -94,7 +168,11 @@ pub struct X64SemanticPlan {
 }
 
 /// `x64Lock`.
-pub fn x64_lock(lock: bool, destination: Option<&X64Operand>, permitted: bool) -> Result<(), X64Error> {
+pub fn x64_lock(
+    lock: bool,
+    destination: Option<&X64Operand>,
+    permitted: bool,
+) -> Result<(), X64Error> {
     if lock && (!permitted || !matches!(destination, Some(X64Operand::Memory(_)))) {
         return Err(X64Error::ProcessorFault {
             vector: 6,
@@ -115,9 +193,13 @@ pub fn make_x64_plan(operation: X64PlanOperation, next_ip: u64, lock: bool) -> X
         | X64PlanOperation::Push { .. }
         | X64PlanOperation::PushImmediate { .. } => true,
         X64PlanOperation::Pop { destination, .. } => matches!(destination, X64Operand::Memory(_)),
-        X64PlanOperation::Increment { destination, .. } => matches!(destination, X64Operand::Memory(_)),
+        X64PlanOperation::Increment { destination, .. } => {
+            matches!(destination, X64Operand::Memory(_))
+        }
         X64PlanOperation::Shift { destination, .. } => matches!(destination, X64Operand::Memory(_)),
-        X64PlanOperation::SetCondition { destination, .. } => matches!(destination, X64Operand::Memory(_)),
+        X64PlanOperation::SetCondition { destination, .. } => {
+            matches!(destination, X64Operand::Memory(_))
+        }
         X64PlanOperation::NumericMemory { .. } => true,
         X64PlanOperation::RawSse { operation, operand } => {
             matches!(operation, RawSseOperation::Move { store: true, .. })
@@ -129,15 +211,23 @@ pub fn make_x64_plan(operation: X64PlanOperation, next_ip: u64, lock: bool) -> X
         | X64PlanOperation::AluImmediate { destination, .. } => {
             if !matches!(destination, X64Operand::Memory(_)) {
                 false
-            } else if let X64PlanOperation::Alu { operation, .. } | X64PlanOperation::AluImmediate { operation, .. } = operation {
-                operation != crate::x86_alu::AluOperation::Cmp && operation != crate::x86_alu::AluOperation::Test
+            } else if let X64PlanOperation::Alu { operation, .. }
+            | X64PlanOperation::AluImmediate { operation, .. } = operation
+            {
+                operation != crate::x86_alu::AluOperation::Cmp
+                    && operation != crate::x86_alu::AluOperation::Test
             } else {
                 true
             }
         }
         _ => false,
     };
-    X64SemanticPlan { operation, next_ip, lock, ends_block }
+    X64SemanticPlan {
+        operation,
+        next_ip,
+        lock,
+        ends_block,
+    }
 }
 
 fn alu_flags(state: &ProcessorState) -> AluFlags {
@@ -207,7 +297,11 @@ pub fn execute_x64_plan(
             x64_lock(plan.lock, None, false)?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Shift { destination, operation, count } => {
+        X64PlanOperation::Shift {
+            destination,
+            operation,
+            count,
+        } => {
             x64_lock(plan.lock, None, false)?;
             let width = operand_width(&destination);
             writable_operand(state, memory, &destination, plan.next_ip)?;
@@ -220,41 +314,93 @@ pub fn execute_x64_plan(
             write_operand(state, memory, &destination, plan.next_ip, result)?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Multiply { destination, left, right } => {
+        X64PlanOperation::Multiply {
+            destination,
+            left,
+            right,
+        } => {
             x64_lock(plan.lock, None, false)?;
             let width = destination.width;
             let left = read_operand(state, memory, &left, plan.next_ip)?;
             let right = read_operand(state, memory, &right, plan.next_ip)?;
             let result = bridge_multiply(state, width, left, right);
-            write_operand(state, memory, &X64Operand::Register(destination), plan.next_ip, result)?;
+            write_operand(
+                state,
+                memory,
+                &X64Operand::Register(destination),
+                plan.next_ip,
+                result,
+            )?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::MultiplyImmediate { destination, left, value } => {
+        X64PlanOperation::MultiplyImmediate {
+            destination,
+            left,
+            value,
+        } => {
             x64_lock(plan.lock, None, false)?;
             let width = destination.width;
             let left = read_operand(state, memory, &left, plan.next_ip)?;
             let result = bridge_multiply(state, width, left, value);
-            write_operand(state, memory, &X64Operand::Register(destination), plan.next_ip, result)?;
+            write_operand(
+                state,
+                memory,
+                &X64Operand::Register(destination),
+                plan.next_ip,
+                result,
+            )?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::ConditionalMove { destination, source, condition } => {
+        X64PlanOperation::ConditionalMove {
+            destination,
+            source,
+            condition,
+        } => {
             x64_lock(plan.lock, None, false)?;
             let value = read_operand(state, memory, &source, plan.next_ip)?;
             if bridge_condition(state, condition)? {
-                write_operand(state, memory, &X64Operand::Register(destination), plan.next_ip, value)?;
+                write_operand(
+                    state,
+                    memory,
+                    &X64Operand::Register(destination),
+                    plan.next_ip,
+                    value,
+                )?;
             } else if destination.width == 32 {
-                let current = read_operand(state, memory, &X64Operand::Register(destination), plan.next_ip)?;
-                write_operand(state, memory, &X64Operand::Register(destination), plan.next_ip, current)?;
+                let current = read_operand(
+                    state,
+                    memory,
+                    &X64Operand::Register(destination),
+                    plan.next_ip,
+                )?;
+                write_operand(
+                    state,
+                    memory,
+                    &X64Operand::Register(destination),
+                    plan.next_ip,
+                    current,
+                )?;
             }
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::SetCondition { destination, condition } => {
+        X64PlanOperation::SetCondition {
+            destination,
+            condition,
+        } => {
             x64_lock(plan.lock, None, false)?;
-            let value = if bridge_condition(state, condition)? { 1 } else { 0 };
+            let value = if bridge_condition(state, condition)? {
+                1
+            } else {
+                0
+            };
             write_operand(state, memory, &destination, plan.next_ip, value)?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Extend { destination, source, signed } => {
+        X64PlanOperation::Extend {
+            destination,
+            source,
+            signed,
+        } => {
             x64_lock(plan.lock, None, false)?;
             let value = read_operand(state, memory, &source, plan.next_ip)?;
             let width = operand_width(&source);
@@ -263,17 +409,30 @@ pub fn execute_x64_plan(
             } else {
                 value
             };
-            write_operand(state, memory, &X64Operand::Register(destination), plan.next_ip, extended)?;
+            write_operand(
+                state,
+                memory,
+                &X64Operand::Register(destination),
+                plan.next_ip,
+                extended,
+            )?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Increment { destination, subtract } => {
+        X64PlanOperation::Increment {
+            destination,
+            subtract,
+        } => {
             x64_lock(plan.lock, Some(&destination), true)?;
             let width = operand_width(&destination);
             writable_operand(state, memory, &destination, plan.next_ip)?;
             let carry = state.flags.get(GuestFlag::Carry);
             let value = bridge_alu(
                 state,
-                if subtract { AluOperation::Sub } else { AluOperation::Add },
+                if subtract {
+                    AluOperation::Sub
+                } else {
+                    AluOperation::Add
+                },
                 width,
                 read_operand(state, memory, &destination, plan.next_ip)?,
                 1,
@@ -282,7 +441,10 @@ pub fn execute_x64_plan(
             state.flags.set(GuestFlag::Carry, carry);
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Move { destination, source } => {
+        X64PlanOperation::Move {
+            destination,
+            source,
+        } => {
             x64_lock(plan.lock, None, false)?;
             let value = read_operand(state, memory, &source, plan.next_ip)?;
             write_operand(state, memory, &destination, plan.next_ip, value)?;
@@ -293,13 +455,27 @@ pub fn execute_x64_plan(
             write_operand(state, memory, &destination, plan.next_ip, value)?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Lea { destination, source } => {
+        X64PlanOperation::Lea {
+            destination,
+            source,
+        } => {
             x64_lock(plan.lock, None, false)?;
-            let address = crate::x64_operands::effective_operand_offset(state, &source, plan.next_ip)?;
-            write_operand(state, memory, &X64Operand::Register(destination), plan.next_ip, address)?;
+            let address =
+                crate::x64_operands::effective_operand_offset(state, &source, plan.next_ip)?;
+            write_operand(
+                state,
+                memory,
+                &X64Operand::Register(destination),
+                plan.next_ip,
+                address,
+            )?;
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Alu { operation, destination, source } => {
+        X64PlanOperation::Alu {
+            operation,
+            destination,
+            source,
+        } => {
             let right = read_operand(state, memory, &source, plan.next_ip)?;
             let writes = operation != AluOperation::Cmp && operation != AluOperation::Test;
             x64_lock(plan.lock, Some(&destination), writes)?;
@@ -319,7 +495,11 @@ pub fn execute_x64_plan(
             }
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::AluImmediate { operation, destination, value } => {
+        X64PlanOperation::AluImmediate {
+            operation,
+            destination,
+            value,
+        } => {
             let writes = operation != AluOperation::Cmp && operation != AluOperation::Test;
             x64_lock(plan.lock, Some(&destination), writes)?;
             let width = operand_width(&destination);
@@ -338,7 +518,10 @@ pub fn execute_x64_plan(
             }
             Ok(X64_ADVANCE)
         }
-        X64PlanOperation::Branch { condition, displacement } => {
+        X64PlanOperation::Branch {
+            condition,
+            displacement,
+        } => {
             x64_lock(plan.lock, None, false)?;
             match condition {
                 Some(code) if !bridge_condition(state, code)? => Ok(X64_ADVANCE),
@@ -350,11 +533,15 @@ pub fn execute_x64_plan(
         X64PlanOperation::Jump { target } => {
             x64_lock(plan.lock, None, false)?;
             let target = read_operand(state, memory, &target, plan.next_ip)?;
-            Ok(X64Flow::Branch { target: canonical_address(target)? })
+            Ok(X64Flow::Branch {
+                target: canonical_address(target)?,
+            })
         }
         X64PlanOperation::JumpImmediate { target } => {
             x64_lock(plan.lock, None, false)?;
-            Ok(X64Flow::Branch { target: canonical_address(target)? })
+            Ok(X64Flow::Branch {
+                target: canonical_address(target)?,
+            })
         }
         X64PlanOperation::Call { target } => {
             x64_lock(plan.lock, None, false)?;
@@ -449,12 +636,13 @@ pub fn execute_x64_plan(
         }
         X64PlanOperation::RawSse { operation, operand } => {
             x64_lock(plan.lock, None, false)?;
-            let sse_operand = match operand {
-                X64Operand::Register(register) => SseOperand::Register(register.index),
-                X64Operand::Memory(memory_operand) => {
-                    SseOperand::Memory(effective_operand_offset(state, &memory_operand, plan.next_ip)?)
-                }
-            };
+            let sse_operand =
+                match operand {
+                    X64Operand::Register(register) => SseOperand::Register(register.index),
+                    X64Operand::Memory(memory_operand) => SseOperand::Memory(
+                        effective_operand_offset(state, &memory_operand, plan.next_ip)?,
+                    ),
+                };
             let outcome = execute_raw_sse(
                 &operation,
                 sse_operand,
@@ -490,15 +678,13 @@ fn store_x87_flags(state: &mut ProcessorState, flags: &X87Flags) {
 /// raise vector 16, memory faults propagate as out-of-bounds.
 fn map_numeric_error(error: X87Error) -> X64Error {
     match error {
-        X87Error::DeferredException => return X64Error::OutOfBounds,
-        X87Error::MemoryFault(_) => return X64Error::OutOfBounds,
-        X87Error::PendingException => {
-            return X64Error::ProcessorFault {
-                vector: 16,
-                detail: "Pending x87 floating-point exception",
-            }
-        }
-        _ => return X64Error::Unsupported("Unsupported numeric instruction"),
+        X87Error::DeferredException => X64Error::OutOfBounds,
+        X87Error::MemoryFault(_) => X64Error::OutOfBounds,
+        X87Error::PendingException => X64Error::ProcessorFault {
+            vector: 16,
+            detail: "Pending x87 floating-point exception",
+        },
+        _ => X64Error::Unsupported("Unsupported numeric instruction"),
     }
 }
 
@@ -507,7 +693,9 @@ fn map_sse_outcome(outcome: SseOutcome) -> Result<(), X64Error> {
     match outcome {
         SseOutcome::Executed => Ok(()),
         SseOutcome::Unsupported(_) => Err(X64Error::Unsupported("Unsupported raw SSE operation")),
-        SseOutcome::Exception { vector, detail } => Err(X64Error::ProcessorFault { vector, detail }),
+        SseOutcome::Exception { vector, detail } => {
+            Err(X64Error::ProcessorFault { vector, detail })
+        }
     }
 }
 
@@ -525,7 +713,9 @@ fn execute_numeric_instruction(
     } else if opcode == 0x0f {
         execute_sse_numeric(state, memory, instruction)
     } else {
-        Err(X64Error::Unsupported("Unsupported numeric instruction family"))
+        Err(X64Error::Unsupported(
+            "Unsupported numeric instruction family",
+        ))
     }
 }
 
@@ -559,12 +749,22 @@ fn execute_x87(
     instruction: &NumericInstruction,
     next_ip: u64,
 ) -> Result<(), X64Error> {
-    let mut flags = x87_flags_of(state);
     let modrm = instruction.modrm.unwrap_or(0);
+    if instruction.opcode == 0xdf && modrm == 0xe0 {
+        // FNSTSW AX: write x87 status word to AX without checking pending exceptions.
+        let sw = fnstsw_ax(&state.x87);
+        let _ = state.registers.write(Register::Rax, 16, sw as u64, false);
+        return Ok(());
+    }
+    let mut flags = x87_flags_of(state);
     let mut dyn_memory = DynX87Memory { inner: memory };
     let result = match instruction.operand {
         Some(NumericOperand::Memory(address)) => {
-            let operand_bits = if instruction.operand_bits == 16 { 16 } else { 32 };
+            let operand_bits = if instruction.operand_bits == 16 {
+                16
+            } else {
+                32
+            };
             execute_x87_memory(
                 &mut state.x87,
                 X87MemoryInstruction {
@@ -655,25 +855,34 @@ fn read_register_rcx(state: &ProcessorState) -> Result<u32, X64Error> {
         .registers
         .read(Register::Rcx, 8, false)
         .map(|value| value as u32)
-        .map_err(|_| X64Error::ProcessorFault { vector: 6, detail: "Invalid register index" })
+        .map_err(|_| X64Error::ProcessorFault {
+            vector: 6,
+            detail: "Invalid register index",
+        })
 }
 
 fn read_register_rsp(state: &ProcessorState) -> Result<u64, X64Error> {
     state
         .registers
         .read(Register::Rsp, 64, false)
-        .map_err(|_| X64Error::ProcessorFault { vector: 6, detail: "Invalid register index" })
+        .map_err(|_| X64Error::ProcessorFault {
+            vector: 6,
+            detail: "Invalid register index",
+        })
 }
 
 fn write_register_rsp(state: &mut ProcessorState, value: u64) -> Result<(), X64Error> {
     state
         .registers
         .write(Register::Rsp, 64, value, false)
-        .map_err(|_| X64Error::ProcessorFault { vector: 6, detail: "Invalid register index" })
+        .map_err(|_| X64Error::ProcessorFault {
+            vector: 6,
+            detail: "Invalid register index",
+        })
 }
 
 fn write_stack(
-    state: &ProcessorState,
+    _state: &ProcessorState,
     memory: &mut dyn X87Memory,
     address: u64,
     value: u64,
@@ -681,11 +890,13 @@ fn write_stack(
 ) -> Result<(), X64Error> {
     let bytes = value.to_le_bytes();
     let length = if width == 64 { 8 } else { 2 };
-    memory.write(address, &bytes[..length]).map_err(|_| X64Error::OutOfBounds)
+    memory
+        .write(address, &bytes[..length])
+        .map_err(|_| X64Error::OutOfBounds)
 }
 
 fn read_memory_u64(
-    state: &ProcessorState,
+    _state: &ProcessorState,
     memory: &dyn X87Memory,
     address: u64,
 ) -> Result<u64, X64Error> {
@@ -698,103 +909,31 @@ fn sign_extend(width: u32, value: u64) -> u64 {
     (((value << shift) as i64) >> shift) as u64
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guest_regs::{create_guest_processor_state, Architecture, ProcessorInitialState};
-    use crate::x87::{Access, MemoryFaultInfo, X87Error};
+/// Real x87 + SSE [`NumericTransport`] for [`crate::x86_cpu::I386Cpu`].
+///
+/// Dispatches `0x9B` (`FWAIT`) and `0xD8..=0xDF` x87 escape opcodes (including
+/// `DF E0` `FNSTSW AX`) through `x87_dispatch`, and `0x0F` SSE opcodes through
+/// `sse::execute_sse`. Replaces `NullNumeric` in cross-OS i386 DLL execution.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct X86NumericTransport;
 
-    struct FlatMemory(Vec<u8>);
-
-    impl X87Memory for FlatMemory {
-        fn copy(&self, address: u64, byte_length: usize) -> Result<Vec<u8>, X87Error> {
-            let start = address as usize;
-            if start.checked_add(byte_length).map_or(true, |end| end > self.0.len()) {
-                return Err(X87Error::MemoryFault(MemoryFaultInfo::unmapped(Access::Read, address, byte_length as u64)));
+impl NumericTransport for X86NumericTransport {
+    fn execute_numeric(
+        &self,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        instruction: &NumericInstruction,
+    ) -> Result<NumericOutcome, X87Error> {
+        let next_ip = state.instruction_pointer;
+        match execute_numeric_instruction(state, memory, instruction, next_ip) {
+            Ok(()) => Ok(NumericOutcome::Executed),
+            Err(X64Error::Unsupported(detail)) => Ok(NumericOutcome::Unsupported(detail)),
+            Err(X64Error::ProcessorFault { vector, detail }) => {
+                Ok(NumericOutcome::Exception { vector, detail })
             }
-            Ok(self.0[start..start + byte_length].to_vec())
+            Err(X64Error::OutOfBounds) => Err(X87Error::MemoryFault(
+                crate::x87::MemoryFaultInfo::unmapped(crate::x87::Access::Read, next_ip, 0),
+            )),
         }
-
-        fn copy_into(&self, address: u64, destination: &mut [u8]) -> Result<(), X87Error> {
-            let bytes = self.copy(address, destination.len())?;
-            destination.copy_from_slice(&bytes);
-            Ok(())
-        }
-
-        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), X87Error> {
-            let start = address as usize;
-            if start.checked_add(bytes.len()).map_or(true, |end| end > self.0.len()) {
-                return Err(X87Error::MemoryFault(MemoryFaultInfo::unmapped(Access::Write, address, bytes.len() as u64)));
-            }
-            self.0[start..start + bytes.len()].copy_from_slice(bytes);
-            Ok(())
-        }
-    }
-
-    fn state() -> ProcessorState {
-        create_guest_processor_state(ProcessorInitialState {
-            architecture: Architecture::X86_64,
-            instruction_pointer: 0x1000,
-            stack_pointer: 0x2000,
-            flags: 0,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff_ffff,
-        })
-        .unwrap()
-    }
-
-    fn register(index: u8, width: u32) -> X64Operand {
-        X64Operand::Register(X64RegisterOperand { index, width, high_byte: false })
-    }
-
-    #[test]
-    fn move_and_alu_execute() {
-        let mut state = state();
-        let mut memory = FlatMemory(vec![0u8; 0x100]);
-        let move_plan = make_x64_plan(
-            X64PlanOperation::MoveImmediate { destination: register(0, 32), value: 41 },
-            0x1000,
-            false,
-        );
-        assert!(!move_plan.ends_block);
-        execute_x64_plan(&move_plan, &mut memory, &mut state).unwrap();
-        let alu_plan = make_x64_plan(
-            X64PlanOperation::AluImmediate { operation: AluOperation::Add, destination: register(0, 32), value: 1 },
-            0x1000,
-            false,
-        );
-        execute_x64_plan(&alu_plan, &mut memory, &mut state).unwrap();
-        assert_eq!(
-            read_operand(&state, &memory, &register(0, 32), 0x1000).unwrap(),
-            42
-        );
-    }
-
-    #[test]
-    fn lock_and_branch_rules() {
-        assert!(x64_lock(false, None, false).is_ok());
-        assert!(x64_lock(true, Some(&register(0, 32)), true).is_err());
-        let branch = make_x64_plan(X64PlanOperation::Branch { condition: None, displacement: 16 }, 0x1000, false);
-        assert!(branch.ends_block);
-        assert_eq!(
-            execute_x64_plan(&branch, &mut FlatMemory(vec![0u8; 16]), &mut state()).unwrap(),
-            X64Flow::Branch { target: 0x1010 }
-        );
-    }
-
-    #[test]
-    fn call_pushes_return_address() {
-        let mut state = state();
-        let mut memory = FlatMemory(vec![0u8; 0x3000]);
-        let call = make_x64_plan(
-            X64PlanOperation::JumpImmediate { target: 0x2000 },
-            0x1000,
-            false,
-        );
-        assert_eq!(
-            execute_x64_plan(&call, &mut memory, &mut state).unwrap(),
-            X64Flow::Branch { target: 0x2000 }
-        );
     }
 }

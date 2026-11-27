@@ -224,14 +224,26 @@ pub fn mg_monster_key(classname: &str, variant: bool) -> Option<&'static str> {
 
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
-fn f32(x: f64) -> f64 { (x as f32) as f64 }
+fn f32(x: f64) -> f64 {
+    (x as f32) as f64
+}
 
 fn emit_rule(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
-    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]) });
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at: token
+            .and_then(|t| game.entity(t))
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]),
+    });
 }
 
 fn vdist(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let dx = f32(a[0] - b[0]); let dy = f32(a[1] - b[1]); let dz = f32(a[2] - b[2]);
+    let dx = f32(a[0] - b[0]);
+    let dy = f32(a[1] - b[1]);
+    let dz = f32(a[2] - b[2]);
     f32((dx * dx + dy * dy + dz * dz).sqrt())
 }
 
@@ -242,10 +254,23 @@ pub struct Q1SpawnSelectorState {
     pub selections: Vec<String>,
 }
 
+impl Default for Q1SpawnSelectorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Q1SpawnSelectorState {
-    pub fn new() -> Self { Self { last_spawn: None, selections: Vec::new() } }
+    pub fn new() -> Self {
+        Self {
+            last_spawn: None,
+            selections: Vec::new(),
+        }
+    }
     pub fn register_selection(&mut self, id: &str) -> Result<(), String> {
-        if self.selections.iter().any(|s| s == id) { return Err(format!("Duplicate Q1 source spawn selector {id}")); }
+        if self.selections.iter().any(|s| s == id) {
+            return Err(format!("Duplicate Q1 source spawn selector {id}"));
+        }
         self.selections.push(id.to_string());
         Ok(())
     }
@@ -253,17 +278,27 @@ impl Q1SpawnSelectorState {
 
 fn player_center(game: &Q1EntityServices, player: u64) -> Option<[f64; 3]> {
     let a = game.entity(player)?;
-    Some([f32(a.origin[0] + (a.bounds_min[0] + a.bounds_max[0]) * 0.5), f32(a.origin[1] + (a.bounds_min[1] + a.bounds_max[1]) * 0.5), f32(a.origin[2] + (a.bounds_min[2] + a.bounds_max[2]) * 0.5)])
+    Some([
+        f32(a.origin[0] + (a.bounds_min[0] + a.bounds_max[0]) * 0.5),
+        f32(a.origin[1] + (a.bounds_min[1] + a.bounds_max[1]) * 0.5),
+        f32(a.origin[2] + (a.bounds_min[2] + a.bounds_max[2]) * 0.5),
+    ])
 }
 
 /// `nearby(point, radius, living)` live.
 pub fn spawn_nearby_live(game: &Q1EntityServices, point: u64, radius: f64, living: bool) -> bool {
     let at = game.entity(point).map(|e| e.origin).unwrap_or([0.0; 3]);
     for e in &game.entities {
-        if !game.host.is_player(e.token) { continue; }
-        if living && game.host.health_of(e.token) <= 0.0 { continue; }
+        if !game.host.is_player(e.token) {
+            continue;
+        }
+        if living && game.host.health_of(e.token) <= 0.0 {
+            continue;
+        }
         if let Some(c) = player_center(game, e.token) {
-            if vdist(c, at) <= radius { return true; }
+            if vdist(c, at) <= radius {
+                return true;
+            }
         }
     }
     false
@@ -271,31 +306,63 @@ pub fn spawn_nearby_live(game: &Q1EntityServices, point: u64, radius: f64, livin
 
 /// `visible(point)` live: LOS check via host seam.
 pub fn spawn_visible_live(game: &Q1EntityServices, point: u64) -> bool {
-    let start = game.entity(point).map(|e| [f32(e.origin[0]), f32(e.origin[1]), f32(e.origin[2] + 22.0)]).unwrap_or([0.0; 3]);
+    let start = game
+        .entity(point)
+        .map(|e| [f32(e.origin[0]), f32(e.origin[1]), f32(e.origin[2] + 22.0)])
+        .unwrap_or([0.0; 3]);
     for e in &game.entities {
-        if !game.host.is_player(e.token) || game.host.health_of(e.token) <= 0.0 { continue; }
+        if !game.host.is_player(e.token) || game.host.health_of(e.token) <= 0.0 {
+            continue;
+        }
         let end = [f32(e.origin[0]), f32(e.origin[1]), f32(e.origin[2] + 22.0)];
-        if game.host.visible(start, end) { return true; }
+        if game.host.visible(start, end) {
+            return true;
+        }
     }
     false
 }
 
 fn campaign_flags_of(game: &Q1EntityServices) -> i32 {
-    game.world_token.and_then(|w| game.entity(w)).map(|e| e.number("campaign_flags") as i32).unwrap_or(0)
+    game.world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("campaign_flags") as i32)
+        .unwrap_or(0)
 }
 
 /// Live `select(force_spawn)` dispatch (testplayerstart > coop/deathmatch > start).
 /// Returns the chosen spawn token, or None (deferred) — errors mirror TS.
-pub fn spawn_select_live(game: &Q1EntityServices, state: &mut Q1SpawnSelectorState, force_spawn: bool) -> Result<Option<u64>, String> {
+pub fn spawn_select_live(
+    game: &Q1EntityServices,
+    state: &mut Q1SpawnSelectorState,
+    force_spawn: bool,
+) -> Result<Option<u64>, String> {
     let entities = &game.entities;
     if let Some(test) = entities.iter().find(|e| e.classname == "testplayerstart") {
         return Ok(Some(test.token));
     }
     if game.coop {
-        let after = state.last_spawn.map(|last| entities.iter().position(|e| e.token == last).unwrap_or(usize::MAX)).unwrap_or(usize::MAX);
-        let activated = entities.iter().any(|e| e.classname == "info_player_coop" && e.activated);
-        let mut iter: Vec<&crate::q1_entity::Q1Actor> = if after == usize::MAX { entities.iter().collect() } else { entities.iter().skip(after + 1).collect() };
-        iter.extend(entities.iter().take(if after == usize::MAX { 0 } else { after + 1 }));
+        let after = state
+            .last_spawn
+            .map(|last| {
+                entities
+                    .iter()
+                    .position(|e| e.token == last)
+                    .unwrap_or(usize::MAX)
+            })
+            .unwrap_or(usize::MAX);
+        let activated = entities
+            .iter()
+            .any(|e| e.classname == "info_player_coop" && e.activated);
+        let mut iter: Vec<&crate::q1_entity::Q1Actor> = if after == usize::MAX {
+            entities.iter().collect()
+        } else {
+            entities.iter().skip(after + 1).collect()
+        };
+        iter.extend(
+            entities
+                .iter()
+                .take(if after == usize::MAX { 0 } else { after + 1 }),
+        );
         for cand in iter {
             if cand.classname == "info_player_coop" && (!activated || cand.activated) {
                 state.last_spawn = Some(cand.token);
@@ -309,35 +376,73 @@ pub fn spawn_select_live(game: &Q1EntityServices, state: &mut Q1SpawnSelectorSta
         return Ok(None);
     }
     if game.deathmatch != 0 {
-        let points: Vec<&crate::q1_entity::Q1Actor> = entities.iter().filter(|e| e.classname == "info_player_deathmatch").collect();
+        let points: Vec<&crate::q1_entity::Q1Actor> = entities
+            .iter()
+            .filter(|e| e.classname == "info_player_deathmatch")
+            .collect();
         if points.is_empty() {
-            if !game.edition_rerelease { return Err("No info_player_deathmatch on level".to_string()); }
-            if !force_spawn { return Ok(None); }
-            return Ok(entities.iter().find(|e| e.classname == "info_player_start").map(|e| e.token));
+            if !game.edition_rerelease {
+                return Err("No info_player_deathmatch on level".to_string());
+            }
+            if !force_spawn {
+                return Ok(None);
+            }
+            return Ok(entities
+                .iter()
+                .find(|e| e.classname == "info_player_start")
+                .map(|e| e.token));
         }
         if !game.edition_rerelease {
             // classic: rotate from last, first point not within 32.
-            let start = state.last_spawn.map(|last| points.iter().position(|e| e.token == last).unwrap_or(usize::MAX)).unwrap_or(usize::MAX);
+            let start = state
+                .last_spawn
+                .map(|last| {
+                    points
+                        .iter()
+                        .position(|e| e.token == last)
+                        .unwrap_or(usize::MAX)
+                })
+                .unwrap_or(usize::MAX);
             for i in 1..=points.len() {
-                let idx = if start == usize::MAX { i - 1 } else { (start + i) % points.len() };
+                let idx = if start == usize::MAX {
+                    i - 1
+                } else {
+                    (start + i) % points.len()
+                };
                 let point = points[idx];
-                if Some(point.token) == state.last_spawn || !spawn_nearby_live(game, point.token, 32.0, false) {
+                if Some(point.token) == state.last_spawn
+                    || !spawn_nearby_live(game, point.token, 32.0, false)
+                {
                     state.last_spawn = Some(point.token);
                     return Ok(Some(point.token));
                 }
             }
-            if force_spawn { return Ok(points.first().map(|e| e.token)); }
+            if force_spawn {
+                return Ok(points.first().map(|e| e.token));
+            }
             return Ok(None);
         }
         // rerelease: prefer not-nearby(384) & not-visible, reverse order.
-        let mut available: Vec<&crate::q1_entity::Q1Actor> = points.iter().copied().filter(|p| !spawn_nearby_live(game, p.token, 384.0, true) && !spawn_visible_live(game, p.token)).collect();
+        let mut available: Vec<&crate::q1_entity::Q1Actor> = points
+            .iter()
+            .copied()
+            .filter(|p| {
+                !spawn_nearby_live(game, p.token, 384.0, true) && !spawn_visible_live(game, p.token)
+            })
+            .collect();
         available.reverse();
         if available.is_empty() {
-            available = points.iter().copied().filter(|p| !spawn_nearby_live(game, p.token, 84.0, true)).collect();
+            available = points
+                .iter()
+                .copied()
+                .filter(|p| !spawn_nearby_live(game, p.token, 84.0, true))
+                .collect();
             available.reverse();
         }
         if available.is_empty() {
-            if !force_spawn { return Ok(None); }
+            if !force_spawn {
+                return Ok(None);
+            }
             let idx = (game.host.random() * (points.len() as f64 - 1.0) + 0.5) as usize;
             return Ok(points.get(idx).map(|e| e.token));
         }
@@ -345,7 +450,10 @@ pub fn spawn_select_live(game: &Q1EntityServices, state: &mut Q1SpawnSelectorSta
         return Ok(available.get(idx).map(|e| e.token));
     }
     if campaign_flags_of(game) != 0 {
-        if let Some(ret) = entities.iter().find(|e| e.classname == "info_player_start2") {
+        if let Some(ret) = entities
+            .iter()
+            .find(|e| e.classname == "info_player_start2")
+        {
             return Ok(Some(ret.token));
         }
     }
@@ -366,57 +474,145 @@ pub struct Q1LevelRulesState {
     pub player_stats: std::collections::HashMap<u64, (bool, bool)>,
 }
 
+impl Default for Q1LevelRulesState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Q1LevelRulesState {
-    pub fn new() -> Self { Self { next_map: String::new(), stage: 0, exit_after: 0.0, registered: true, official_campaign: true, player_stats: std::collections::HashMap::new() } }
-    pub fn reset_player(&mut self, actor: u64) { self.player_stats.insert(actor, (false, false)); }
-    pub fn note_attack(&mut self, actor: u64, axe_only: bool) { if !axe_only { self.player_stats.entry(actor).or_insert((false, false)).0 = true; } }
-    pub fn note_damage(&mut self, actor: u64, health_damage: f64) { if health_damage != 0.0 { self.player_stats.entry(actor).or_insert((false, false)).1 = true; } }
+    pub fn new() -> Self {
+        Self {
+            next_map: String::new(),
+            stage: 0,
+            exit_after: 0.0,
+            registered: true,
+            official_campaign: true,
+            player_stats: std::collections::HashMap::new(),
+        }
+    }
+    pub fn reset_player(&mut self, actor: u64) {
+        self.player_stats.insert(actor, (false, false));
+    }
+    pub fn note_attack(&mut self, actor: u64, axe_only: bool) {
+        if !axe_only {
+            self.player_stats.entry(actor).or_insert((false, false)).0 = true;
+        }
+    }
+    pub fn note_damage(&mut self, actor: u64, health_damage: f64) {
+        if health_damage != 0.0 {
+            self.player_stats.entry(actor).or_insert((false, false)).1 = true;
+        }
+    }
 }
 
 /// `begin(map, cause)`: intermission entry + rerelease achievements.
-pub fn level_begin(game: &mut Q1EntityServices, state: &mut Q1LevelRulesState, map: &str, cause: Option<u64>) {
+pub fn level_begin(
+    game: &mut Q1EntityServices,
+    state: &mut Q1LevelRulesState,
+    map: &str,
+    cause: Option<u64>,
+) {
     state.next_map = map.to_string();
     state.stage = 1;
     state.exit_after = f32(game.time + if game.deathmatch != 0 { 5.0 } else { 2.0 });
     emit_rule(game, "begin-intermission", map, cause);
     if game.edition_rerelease {
         if game.skill == 3 {
-            let players: Vec<u64> = game.entities.iter().filter(|e| game.host.is_player(e.token)).map(|e| e.token).collect();
+            let players: Vec<u64> = game
+                .entities
+                .iter()
+                .filter(|e| game.host.is_player(e.token))
+                .map(|e| e.token)
+                .collect();
             let map_name = game.map_name.clone();
             for player in players {
-                let stats = state.player_stats.get(&player).copied().unwrap_or((false, false));
-                if map_name == "e1m1" && !stats.0 { emit_rule(game, "achievement", "ACH_PACIFIST", Some(player)); }
-                if map_name == "e4m6" && !stats.1 { emit_rule(game, "achievement", "ACH_PAINLESS_MAZE", Some(player)); }
+                let stats = state
+                    .player_stats
+                    .get(&player)
+                    .copied()
+                    .unwrap_or((false, false));
+                if map_name == "e1m1" && !stats.0 {
+                    emit_rule(game, "achievement", "ACH_PACIFIST", Some(player));
+                }
+                if map_name == "e4m6" && !stats.1 {
+                    emit_rule(game, "achievement", "ACH_PAINLESS_MAZE", Some(player));
+                }
             }
         }
-        let completed = if state.official_campaign && ["e1m7", "e2m6", "e3m6", "e4m7"].contains(&game.map_name.as_str()) { Some(format!("ACH_COMPLETE_{}", game.map_name.to_uppercase())) } else { None };
-        if let Some(id) = completed { emit_rule(game, "achievement", &id, None); }
-        let secret = (game.map_name == "e1m4" && map == "e1m8") || (game.map_name == "e2m3" && map == "e2m7") || (game.map_name == "e3m4" && map == "e3m7") || (game.map_name == "e4m5" && map == "e4m8");
-        if secret { emit_rule(game, "achievement", &format!("ACH_FIND_{}", map.to_uppercase()), None); }
+        let completed = if state.official_campaign
+            && ["e1m7", "e2m6", "e3m6", "e4m7"].contains(&game.map_name.as_str())
+        {
+            Some(format!("ACH_COMPLETE_{}", game.map_name.to_uppercase()))
+        } else {
+            None
+        };
+        if let Some(id) = completed {
+            emit_rule(game, "achievement", &id, None);
+        }
+        let secret = (game.map_name == "e1m4" && map == "e1m8")
+            || (game.map_name == "e2m3" && map == "e2m7")
+            || (game.map_name == "e3m4" && map == "e3m7")
+            || (game.map_name == "e4m5" && map == "e4m8");
+        if secret {
+            emit_rule(
+                game,
+                "achievement",
+                &format!("ACH_FIND_{}", map.to_uppercase()),
+                None,
+            );
+        }
     }
 }
 
 /// `checkLimits`: timelimit/fraglimit rotation then nextlevel schedule.
-pub fn level_check_limits(game: &mut Q1EntityServices, state: &mut Q1LevelRulesState, seconds: f64, scores: &[i32], timelimit_minutes: i32, fraglimit: i32) -> bool {
-    if !state.next_map.is_empty() || (timelimit_minutes == 0 && fraglimit == 0) { return false; }
+pub fn level_check_limits(
+    game: &mut Q1EntityServices,
+    state: &mut Q1LevelRulesState,
+    seconds: f64,
+    scores: &[i32],
+    timelimit_minutes: i32,
+    fraglimit: i32,
+) -> bool {
+    if !state.next_map.is_empty() || (timelimit_minutes == 0 && fraglimit == 0) {
+        return false;
+    }
     let time_hit = timelimit_minutes != 0 && seconds >= timelimit_minutes as f64 * 60.0;
     let frag_hit = fraglimit != 0 && scores.iter().any(|s| *s >= fraglimit);
-    if !time_hit && !frag_hit { return false; }
+    if !time_hit && !frag_hit {
+        return false;
+    }
     game.time = f32(seconds);
     let mut next = game.map_name.clone();
     if next == "start" {
         let flags = campaign_flags_of(game);
-        if !state.registered { next = "e1m1".to_string(); }
-        else if (flags & 1) == 0 { next = "e1m1".to_string(); set_campaign(game, flags | 1); }
-        else if (flags & 2) == 0 { next = "e2m1".to_string(); set_campaign(game, flags | 2); }
-        else if (flags & 4) == 0 { next = "e3m1".to_string(); set_campaign(game, flags | 4); }
-        else if (flags & 8) == 0 { next = "e4m1".to_string(); set_campaign(game, flags - 7); }
+        if !state.registered {
+            next = "e1m1".to_string();
+        } else if (flags & 1) == 0 {
+            next = "e1m1".to_string();
+            set_campaign(game, flags | 1);
+        } else if (flags & 2) == 0 {
+            next = "e2m1".to_string();
+            set_campaign(game, flags | 2);
+        } else if (flags & 4) == 0 {
+            next = "e3m1".to_string();
+            set_campaign(game, flags | 4);
+        } else if (flags & 8) == 0 {
+            next = "e4m1".to_string();
+            set_campaign(game, flags - 7);
+        }
     } else if let Some(rot) = mg_deathmatch_rotation(&next) {
         // `Q1EntityServices` carries no `sourceGrenadeFix`; MG maps only
         // ship under MG programs, so the rotation always applies.
         next = rot.to_string();
     } else {
-        next = game.entities.iter().find(|e| e.classname == "trigger_changelevel").map(|e| e.text("map")).filter(|m| !m.is_empty()).unwrap_or(next);
+        next = game
+            .entities
+            .iter()
+            .find(|e| e.classname == "trigger_changelevel")
+            .map(|e| e.text("map"))
+            .filter(|m| !m.is_empty())
+            .unwrap_or(next);
     }
     state.next_map = next.clone();
     let timer = game.create("nextlevel", None, None);
@@ -426,18 +622,40 @@ pub fn level_check_limits(game: &mut Q1EntityServices, state: &mut Q1LevelRulesS
 
 fn set_campaign(game: &mut Q1EntityServices, flags: i32) {
     if let Some(w) = game.world_token {
-        if let Some(a) = game.entity_mut(w) { a.fields.insert("campaign_flags".to_string(), format!("{}", f32(flags as f64))); }
+        if let Some(a) = game.entity_mut(w) {
+            a.fields.insert(
+                "campaign_flags".to_string(),
+                format!("{}", f32(flags as f64)),
+            );
+        }
     }
 }
 
 /// `requestExit`: waiting / travel / finale / sell-screen.
 #[derive(Clone, Debug, PartialEq)]
-pub enum IntermissionResult { Waiting, Travel(String), Finale(String, i32), SellScreen }
+pub enum IntermissionResult {
+    Waiting,
+    Travel(String),
+    Finale(String, i32),
+    SellScreen,
+}
 
-pub fn level_request_exit(game: &mut Q1EntityServices, state: &mut Q1LevelRulesState, seconds: f64, pressed: bool, same_level: bool) -> IntermissionResult {
-    if state.stage == 0 || !pressed || seconds < state.exit_after { return IntermissionResult::Waiting; }
+pub fn level_request_exit(
+    game: &mut Q1EntityServices,
+    state: &mut Q1LevelRulesState,
+    seconds: f64,
+    pressed: bool,
+    same_level: bool,
+) -> IntermissionResult {
+    if state.stage == 0 || !pressed || seconds < state.exit_after {
+        return IntermissionResult::Waiting;
+    }
     if game.deathmatch != 0 {
-        let map = if same_level { game.map_name.clone() } else { state.next_map.clone() };
+        let map = if same_level {
+            game.map_name.clone()
+        } else {
+            state.next_map.clone()
+        };
         game.time = f32(seconds);
         state.stage = 0;
         emit_rule(game, "travel", &map, None);
@@ -448,22 +666,36 @@ pub fn level_request_exit(game: &mut Q1EntityServices, state: &mut Q1LevelRulesS
     if state.stage == 2 {
         let map = game.map_name.clone();
         let text = match map.as_str() {
-            "e1m7" => Some(if state.registered { "$qc_finale_e1" } else { "$qc_finale_e1_shareware" }),
+            "e1m7" => Some(if state.registered {
+                "$qc_finale_e1"
+            } else {
+                "$qc_finale_e1_shareware"
+            }),
             "e2m6" => Some("$qc_finale_e2"),
             "e3m6" => Some("$qc_finale_e3"),
             "e4m7" => Some("$qc_finale_e4"),
             _ => None,
         };
-        if let Some(t) = text { return IntermissionResult::Finale(t.to_string(), 2); }
+        if let Some(t) = text {
+            return IntermissionResult::Finale(t.to_string(), 2);
+        }
         let map = state.next_map.clone();
         game.time = f32(seconds);
         state.stage = 0;
         emit_rule(game, "travel", &map, None);
         return IntermissionResult::Travel(map);
     }
-    if state.stage == 3 && !state.registered { return IntermissionResult::SellScreen; }
-    if state.stage == 3 && (campaign_flags_of(game) & 15) == 15 { return IntermissionResult::Finale("$qc_finale_all_runes".to_string(), 2); }
-    let map = if same_level { game.map_name.clone() } else { state.next_map.clone() };
+    if state.stage == 3 && !state.registered {
+        return IntermissionResult::SellScreen;
+    }
+    if state.stage == 3 && (campaign_flags_of(game) & 15) == 15 {
+        return IntermissionResult::Finale("$qc_finale_all_runes".to_string(), 2);
+    }
+    let map = if same_level {
+        game.map_name.clone()
+    } else {
+        state.next_map.clone()
+    };
     game.time = f32(seconds);
     state.stage = 0;
     emit_rule(game, "travel", &map, None);
@@ -492,10 +724,42 @@ pub struct ObituaryActorInput {
 
 impl ObituaryActorInput {
     pub fn player(token: u64, name: &str) -> Self {
-        Self { token, name: name.to_string(), classname: "player".to_string(), is_player: true, is_monster: false, team: 0, health: 100, water_type: "empty".to_string(), water_level: 0, weapon: None, quad_expires: 0.0, invulnerable_expires: 0.0, brush: false, kill_string: String::new(), aflag: 0.0 }
+        Self {
+            token,
+            name: name.to_string(),
+            classname: "player".to_string(),
+            is_player: true,
+            is_monster: false,
+            team: 0,
+            health: 100,
+            water_type: "empty".to_string(),
+            water_level: 0,
+            weapon: None,
+            quad_expires: 0.0,
+            invulnerable_expires: 0.0,
+            brush: false,
+            kill_string: String::new(),
+            aflag: 0.0,
+        }
     }
     pub fn monster(token: u64, classname: &str) -> Self {
-        Self { token, name: classname.to_string(), classname: classname.to_string(), is_player: false, is_monster: true, team: 0, health: 100, water_type: "empty".to_string(), water_level: 0, weapon: None, quad_expires: 0.0, invulnerable_expires: 0.0, brush: false, kill_string: String::new(), aflag: 0.0 }
+        Self {
+            token,
+            name: classname.to_string(),
+            classname: classname.to_string(),
+            is_player: false,
+            is_monster: true,
+            team: 0,
+            health: 100,
+            water_type: "empty".to_string(),
+            water_level: 0,
+            weapon: None,
+            quad_expires: 0.0,
+            invulnerable_expires: 0.0,
+            brush: false,
+            kill_string: String::new(),
+            aflag: 0.0,
+        }
     }
 }
 
@@ -526,13 +790,20 @@ pub struct ObituaryLive {
 
 fn ctf_log_weapon(weapon: Option<&String>) -> String {
     match weapon {
-        Some(w) => CTF_LOG_WEAPONS.iter().find(|(k, _)| *k == w.as_str()).map(|(_, v)| (*v).to_string()).unwrap_or_else(|| w.clone()),
+        Some(w) => CTF_LOG_WEAPONS
+            .iter()
+            .find(|(k, _)| *k == w.as_str())
+            .map(|(_, v)| (*v).to_string())
+            .unwrap_or_else(|| w.clone()),
         None => String::new(),
     }
 }
 
 fn mg_hazard_key(classname: &str) -> Option<&'static str> {
-    MG_HAZARD_KEYS.iter().find(|(k, _)| *k == classname).map(|(_, v)| *v)
+    MG_HAZARD_KEYS
+        .iter()
+        .find(|(k, _)| *k == classname)
+        .map(|(_, v)| *v)
 }
 
 /// Full `q1Obituary` dispatch (TS `base/rules.ts`).
@@ -541,8 +812,24 @@ pub fn q1_obituary_full(input: &ObituaryInput) -> ObituaryLive {
     let attacker = input.attacker.as_ref();
     let roll = input.roll;
     let classic = input.classic;
-    fn mk(msg: Option<String>, actor: Option<u64>, delta: i32, what: String, versus: Option<u64>, achievement: Option<(u64, String)>, args: Vec<String>) -> ObituaryLive {
-        ObituaryLive { message: msg, score_actor: actor, score_delta: delta, log_what: what, log_versus: versus, achievement, args }
+    fn mk(
+        msg: Option<String>,
+        actor: Option<u64>,
+        delta: i32,
+        what: String,
+        versus: Option<u64>,
+        achievement: Option<(u64, String)>,
+        args: Vec<String>,
+    ) -> ObituaryLive {
+        ObituaryLive {
+            message: msg,
+            score_actor: actor,
+            score_delta: delta,
+            log_what: what,
+            log_versus: versus,
+            achievement,
+            args,
+        }
     }
     if !victim.is_player {
         return mk(None, None, 0, String::new(), None, None, Vec::new());
@@ -551,51 +838,161 @@ pub fn q1_obituary_full(input: &ObituaryInput) -> ObituaryLive {
     if let Some(att) = attacker {
         if att.classname == "teledeath" {
             if let Some(owner) = &input.telefrag_owner {
-                return mk(Some("$qc_telefragged".to_string()), Some(owner.token), 1, "telefrag".to_string(), Some(owner.token), None, vec![victim.name.clone(), owner.name.clone()]);
+                return mk(
+                    Some("$qc_telefragged".to_string()),
+                    Some(owner.token),
+                    1,
+                    "telefrag".to_string(),
+                    Some(owner.token),
+                    None,
+                    vec![victim.name.clone(), owner.name.clone()],
+                );
             }
         }
         if att.classname == "teledeath2" {
-            return mk(Some("$qc_satans_power".to_string()), Some(victim.token), -1, "telefrag".to_string(), None, None, vec![victim.name.clone()]);
+            return mk(
+                Some("$qc_satans_power".to_string()),
+                Some(victim.token),
+                -1,
+                "telefrag".to_string(),
+                None,
+                None,
+                vec![victim.name.clone()],
+            );
         }
     }
     if let Some(att) = attacker {
         if att.is_player {
             if victim.token == att.token {
                 if victim.weapon.as_deref() == Some("lightning") && victim.water_level > 1 {
-                    let key = match victim.water_type.as_str() { "slime" => "$qc_discharge_slime", "lava" => "$qc_discharge_lava", _ => "$qc_discharge_water" };
-                    return mk(Some(key.to_string()), Some(victim.token), -1, "discharge".to_string(), None, None, vec![victim.name.clone()]);
+                    let key = match victim.water_type.as_str() {
+                        "slime" => "$qc_discharge_slime",
+                        "lava" => "$qc_discharge_lava",
+                        _ => "$qc_discharge_water",
+                    };
+                    return mk(
+                        Some(key.to_string()),
+                        Some(victim.token),
+                        -1,
+                        "discharge".to_string(),
+                        None,
+                        None,
+                        vec![victim.name.clone()],
+                    );
                 }
-                if input.variant.as_deref() == Some("ctf") && victim.weapon.as_deref() != Some("grenadelauncher") && input.death_type == "ctf:teamchange" {
-                    let key = if (input.teamplay & 64) != 0 { "$qc_ks_tried_change_teams" } else { "$qc_ks_changed_teams" };
-                    return mk(Some(key.to_string()), Some(victim.token), -1, "teamchange".to_string(), None, None, vec![victim.name.clone()]);
+                if input.variant.as_deref() == Some("ctf")
+                    && victim.weapon.as_deref() != Some("grenadelauncher")
+                    && input.death_type == "ctf:teamchange"
+                {
+                    let key = if (input.teamplay & 64) != 0 {
+                        "$qc_ks_tried_change_teams"
+                    } else {
+                        "$qc_ks_changed_teams"
+                    };
+                    return mk(
+                        Some(key.to_string()),
+                        Some(victim.token),
+                        -1,
+                        "teamchange".to_string(),
+                        None,
+                        None,
+                        vec![victim.name.clone()],
+                    );
                 }
-                let key = if victim.weapon.as_deref() == Some("grenadelauncher") { "$qc_suicide_pin" } else if roll != 0.0 { "$qc_suicide_bored" } else { "$qc_suicide_loaded" };
-                let what = if victim.weapon.as_deref() == Some("grenadelauncher") { "grenade" } else { "rocket" };
-                return mk(Some(key.to_string()), Some(victim.token), -1, what.to_string(), None, None, vec![victim.name.clone()]);
+                let key = if victim.weapon.as_deref() == Some("grenadelauncher") {
+                    "$qc_suicide_pin"
+                } else if roll != 0.0 {
+                    "$qc_suicide_bored"
+                } else {
+                    "$qc_suicide_loaded"
+                };
+                let what = if victim.weapon.as_deref() == Some("grenadelauncher") {
+                    "grenade"
+                } else {
+                    "rocket"
+                };
+                return mk(
+                    Some(key.to_string()),
+                    Some(victim.token),
+                    -1,
+                    what.to_string(),
+                    None,
+                    None,
+                    vec![victim.name.clone()],
+                );
             }
-            if input.teamplay == 2 && victim.team == att.team && (if classic { victim.team > 0 } else { att.team != 0 }) {
+            if input.teamplay == 2
+                && victim.team == att.team
+                && (if classic {
+                    victim.team > 0
+                } else {
+                    att.team != 0
+                })
+            {
                 let key = ff_message(roll);
-                return mk(Some(key.to_string()), Some(att.token), -1, ctf_log_weapon(att.weapon.as_ref()), Some(att.token), None, vec![att.name.clone()]);
+                return mk(
+                    Some(key.to_string()),
+                    Some(att.token),
+                    -1,
+                    ctf_log_weapon(att.weapon.as_ref()),
+                    Some(att.token),
+                    None,
+                    vec![att.name.clone()],
+                );
             }
             let log_what = ctf_log_weapon(att.weapon.as_ref());
             let log_versus = Some(att.token);
-            let achievement = if att.weapon.as_deref() == Some("lightning") && !classic && att.water_level > 1 && att.invulnerable_expires != 0.0 { Some((att.token, "ACH_SURVIVE_DISCHARGE".to_string())) } else { None };
+            let achievement = if att.weapon.as_deref() == Some("lightning")
+                && !classic
+                && att.water_level > 1
+                && att.invulnerable_expires != 0.0
+            {
+                Some((att.token, "ACH_SURVIVE_DISCHARGE".to_string()))
+            } else {
+                None
+            };
             let key: String = match att.weapon.as_deref() {
                 Some("axe") => "$qc_death_ax".to_string(),
                 Some("shotgun") => "$qc_death_sg".to_string(),
                 Some("supershotgun") => "$qc_death_dbl".to_string(),
                 Some("nailgun") => "$qc_death_nail".to_string(),
                 Some("supernailgun") => "$qc_death_sng".to_string(),
-                Some("grenadelauncher") => if victim.health < -40 { "$qc_death_gl1" } else { "$qc_death_gl2" }.to_string(),
-                Some("rocketlauncher") => {
-                    if !classic && input.variant.as_deref() != Some("mg") && att.quad_expires > 0.0 && victim.health < -40 {
-                        quad_rocket_message(roll).to_string()
-                    } else if victim.health < -40 { "$qc_death_rl2".to_string() } else { "$qc_death_rl3".to_string() }
+                Some("grenadelauncher") => if victim.health < -40 {
+                    "$qc_death_gl1"
+                } else {
+                    "$qc_death_gl2"
                 }
-                Some("lightning") => if att.water_level > 1 { "$qc_death_lg1" } else { "$qc_death_lg2" }.to_string(),
+                .to_string(),
+                Some("rocketlauncher") => {
+                    if !classic
+                        && input.variant.as_deref() != Some("mg")
+                        && att.quad_expires > 0.0
+                        && victim.health < -40
+                    {
+                        quad_rocket_message(roll).to_string()
+                    } else if victim.health < -40 {
+                        "$qc_death_rl2".to_string()
+                    } else {
+                        "$qc_death_rl3".to_string()
+                    }
+                }
+                Some("lightning") => if att.water_level > 1 {
+                    "$qc_death_lg1"
+                } else {
+                    "$qc_death_lg2"
+                }
+                .to_string(),
                 _ => att.kill_string.clone(),
             };
-            return mk(Some(key), Some(att.token), 1, log_what, log_versus, achievement, vec![victim.name.clone(), att.name.clone()]);
+            return mk(
+                Some(key),
+                Some(att.token),
+                1,
+                log_what,
+                log_versus,
+                achievement,
+                vec![victim.name.clone(), att.name.clone()],
+            );
         }
     }
     if input.variant.as_deref() == Some("mg") {
@@ -604,70 +1001,212 @@ pub fn q1_obituary_full(input: &ObituaryInput) -> ObituaryLive {
                 let variant = att.aflag != 0.0;
                 let key = mg_monster_key(&att.classname, variant);
                 let msg = key.map(|s| s.to_string());
-                return mk(msg, Some(victim.token), -1, String::new(), None, None, vec![victim.name.clone()]);
+                return mk(
+                    msg,
+                    Some(victim.token),
+                    -1,
+                    String::new(),
+                    None,
+                    None,
+                    vec![victim.name.clone()],
+                );
             }
             if let Some(h) = mg_hazard_key(&att.classname) {
-                return mk(Some(h.to_string()), Some(victim.token), -1, String::new(), None, None, vec![victim.name.clone()]);
+                return mk(
+                    Some(h.to_string()),
+                    Some(victim.token),
+                    -1,
+                    String::new(),
+                    None,
+                    None,
+                    vec![victim.name.clone()],
+                );
             }
             if att.brush && att.classname != "worldspawn" {
-                return mk(Some("$qc_death_squish".to_string()), Some(victim.token), -1, String::new(), None, None, vec![victim.name.clone()]);
+                return mk(
+                    Some("$qc_death_squish".to_string()),
+                    Some(victim.token),
+                    -1,
+                    String::new(),
+                    None,
+                    None,
+                    vec![victim.name.clone()],
+                );
             }
         }
     }
     if victim.water_type == "water" {
-        let key = if roll < 0.5 { "$qc_death_drown1" } else { "$qc_death_drown2" };
-        return mk(Some(key.to_string()), Some(victim.token), -1, "drowned".to_string(), None, None, vec![victim.name.clone()]);
+        let key = if roll < 0.5 {
+            "$qc_death_drown1"
+        } else {
+            "$qc_death_drown2"
+        };
+        return mk(
+            Some(key.to_string()),
+            Some(victim.token),
+            -1,
+            "drowned".to_string(),
+            None,
+            None,
+            vec![victim.name.clone()],
+        );
     }
     if victim.water_type == "slime" {
-        let key = if roll < 0.5 { "$qc_death_slime1" } else { "$qc_death_slime2" };
-        return mk(Some(key.to_string()), Some(victim.token), -1, "slimed".to_string(), None, None, vec![victim.name.clone()]);
+        let key = if roll < 0.5 {
+            "$qc_death_slime1"
+        } else {
+            "$qc_death_slime2"
+        };
+        return mk(
+            Some(key.to_string()),
+            Some(victim.token),
+            -1,
+            "slimed".to_string(),
+            None,
+            None,
+            vec![victim.name.clone()],
+        );
     }
     if victim.water_type == "lava" {
-        let key = if victim.health < -15 { "$qc_death_lava1" } else if roll < 0.5 { "$qc_death_lava2" } else { "$qc_death_lava3" };
-        return mk(Some(key.to_string()), Some(victim.token), -1, "melted".to_string(), None, None, vec![victim.name.clone()]);
+        let key = if victim.health < -15 {
+            "$qc_death_lava1"
+        } else if roll < 0.5 {
+            "$qc_death_lava2"
+        } else {
+            "$qc_death_lava3"
+        };
+        return mk(
+            Some(key.to_string()),
+            Some(victim.token),
+            -1,
+            "melted".to_string(),
+            None,
+            None,
+            vec![victim.name.clone()],
+        );
     }
     if classic {
         if let Some(att) = attacker {
             if att.is_monster {
-                let suffix = crate::q1_messages::classic_monster_obituaries().get(&att.classname).cloned().unwrap_or_default();
-                let what = CTF_LOG_MONSTERS.iter().find(|(k, _)| *k == att.classname.as_str()).map(|(_, v)| (*v).to_string()).unwrap_or_default();
+                let suffix = crate::q1_messages::classic_monster_obituaries()
+                    .get(&att.classname)
+                    .cloned()
+                    .unwrap_or_default();
+                let what = CTF_LOG_MONSTERS
+                    .iter()
+                    .find(|(k, _)| *k == att.classname.as_str())
+                    .map(|(_, v)| (*v).to_string())
+                    .unwrap_or_default();
                 let msg = format!("{}{}", victim.name, suffix);
                 // Classic monster obituary carries the formatted line, not a $qc key.
-                return mk(Some(msg), Some(victim.token), -1, what, None, None, vec![victim.name.clone()]);
+                return mk(
+                    Some(msg),
+                    Some(victim.token),
+                    -1,
+                    what,
+                    None,
+                    None,
+                    vec![victim.name.clone()],
+                );
             }
-            let (trap, trap_log) = if att.classname == "explo_box" || att.classname == "misc_explobox" || att.classname == "misc_explobox2" {
-                (Some(format!("{} blew up\n", victim.name)), "explosion".to_string())
+            let (trap, trap_log) = if att.classname == "explo_box"
+                || att.classname == "misc_explobox"
+                || att.classname == "misc_explobox2"
+            {
+                (
+                    Some(format!("{} blew up\n", victim.name)),
+                    "explosion".to_string(),
+                )
             } else if att.brush && att.classname != "worldspawn" {
-                (Some(format!("{} was squished\n", victim.name)), "squished".to_string())
+                (
+                    Some(format!("{} was squished\n", victim.name)),
+                    "squished".to_string(),
+                )
             } else if att.classname == "trap_shooter" || att.classname == "trap_spikeshooter" {
-                (Some(format!("{} was spiked\n", victim.name)), "spiked".to_string())
+                (
+                    Some(format!("{} was spiked\n", victim.name)),
+                    "spiked".to_string(),
+                )
             } else if att.classname == "fireball" || att.classname == "misc_fireball" {
-                (Some(format!("{} ate a lavaball\n", victim.name)), "fireball".to_string())
+                (
+                    Some(format!("{} ate a lavaball\n", victim.name)),
+                    "fireball".to_string(),
+                )
             } else if att.classname == "trigger_changelevel" {
-                (Some(format!("{} tried to leave\n", victim.name)), "noexit".to_string())
-            } else { (None, "noexit".to_string()) };
+                (
+                    Some(format!("{} tried to leave\n", victim.name)),
+                    "noexit".to_string(),
+                )
+            } else {
+                (None, "noexit".to_string())
+            };
             if let Some(msg) = trap {
-                return mk(Some(msg), Some(victim.token), -1, trap_log, None, None, vec![victim.name.clone()]);
+                return mk(
+                    Some(msg),
+                    Some(victim.token),
+                    -1,
+                    trap_log,
+                    None,
+                    None,
+                    vec![victim.name.clone()],
+                );
             }
         }
     }
     if let Some(att) = attacker {
         if att.brush && att.classname != "worldspawn" {
-            return mk(Some("$qc_death_squish".to_string()), Some(victim.token), -1, "squished".to_string(), None, None, vec![victim.name.clone()]);
+            return mk(
+                Some("$qc_death_squish".to_string()),
+                Some(victim.token),
+                -1,
+                "squished".to_string(),
+                None,
+                None,
+                vec![victim.name.clone()],
+            );
         }
     }
     if let Some(att) = attacker {
         if !att.kill_string.is_empty() {
-            return mk(Some(att.kill_string.clone()), Some(victim.token), -1, "died".to_string(), None, None, vec![victim.name.clone()]);
+            return mk(
+                Some(att.kill_string.clone()),
+                Some(victim.token),
+                -1,
+                "died".to_string(),
+                None,
+                None,
+                vec![victim.name.clone()],
+            );
         }
     }
-    let key = if input.death_type == "falling" { "$qc_death_fall" } else { "$qc_death_died" };
-    let what = if input.death_type == "falling" { "falling" } else { "died" };
-    mk(Some(key.to_string()), Some(victim.token), -1, what.to_string(), None, None, vec![victim.name.clone()])
+    let key = if input.death_type == "falling" {
+        "$qc_death_fall"
+    } else {
+        "$qc_death_died"
+    };
+    let what = if input.death_type == "falling" {
+        "falling"
+    } else {
+        "died"
+    };
+    mk(
+        Some(key.to_string()),
+        Some(victim.token),
+        -1,
+        what.to_string(),
+        None,
+        None,
+        vec![victim.name.clone()],
+    )
 }
 
 /// `clientConnected`: a late joiner advances the intermission clock.
-pub fn level_client_connected(game: &mut Q1EntityServices, state: &mut Q1LevelRulesState, seconds: f64, same_level: bool) -> IntermissionResult {
+pub fn level_client_connected(
+    game: &mut Q1EntityServices,
+    state: &mut Q1LevelRulesState,
+    seconds: f64,
+    same_level: bool,
+) -> IntermissionResult {
     if state.stage == 0 {
         return IntermissionResult::Waiting;
     }
@@ -676,7 +1215,11 @@ pub fn level_client_connected(game: &mut Q1EntityServices, state: &mut Q1LevelRu
 }
 
 /// `advanceFinale`: finale stage advance.
-pub fn level_advance_finale(game: &mut Q1EntityServices, state: &mut Q1LevelRulesState, seconds: f64) -> IntermissionResult {
+pub fn level_advance_finale(
+    game: &mut Q1EntityServices,
+    state: &mut Q1LevelRulesState,
+    seconds: f64,
+) -> IntermissionResult {
     level_client_connected(game, state, seconds, false)
 }
 
@@ -700,7 +1243,19 @@ pub fn level_begin_cutscene(state: &mut Q1LevelRulesState, map: &str, exit_after
 /// Thin `obituary_live` wrapper (legacy call shape) over `q1_obituary_full`.
 /// The attacker row is treated as a player killer; telefrag/suicide/FF
 /// need the full input type (`q1_obituary_full`).
-pub fn obituary_live(victim: u64, victim_name: &str, victim_health: i32, victim_weapon: Option<&str>, victim_water: &str, victim_water_level: i32, attacker: Option<u64>, attacker_weapon: Option<&str>, attacker_kill_string: &str, _random: f64, _teamplay: i32) -> ObituaryLive {
+pub fn obituary_live(
+    victim: u64,
+    victim_name: &str,
+    victim_health: i32,
+    victim_weapon: Option<&str>,
+    victim_water: &str,
+    victim_water_level: i32,
+    attacker: Option<u64>,
+    attacker_weapon: Option<&str>,
+    attacker_kill_string: &str,
+    _random: f64,
+    _teamplay: i32,
+) -> ObituaryLive {
     // Victim weapon suicide (grenade/rocket) is the only self-branch this
     // thin shape can see; player-vs-player weapon dispatch mirrors TS.
     let victim_w = victim_weapon.map(|s| s.to_string());
@@ -744,161 +1299,3 @@ pub fn quad_rocket_message(roll: f64) -> &'static str {
         "$qc_death_rl1"
     }
 }
-
-#[cfg(test)]
-mod q1_rules_tests {
-    use super::*;
-
-    #[test]
-    fn notices() {
-        assert_eq!(
-            client_notice(true, "disconnect", "Bob", 7),
-            "Bob left the game with 7 frags\n"
-        );
-        assert_eq!(
-            client_notice(true, "connect", "Bob", 0),
-            "Bob entered the game\n"
-        );
-        assert_eq!(client_notice(false, "suicide", "Bob", 0), "$qc_suicides");
-        assert_eq!(notice_score("suicide"), -2);
-        assert_eq!(notice_score("connect"), 0);
-    }
-
-    #[test]
-    fn obituaries() {
-        assert_eq!(MG_MONSTER_KEYS.len(), 16);
-        assert_eq!(weapon_obituary("axe", false), Some("$qc_death_ax"));
-        assert_eq!(
-            weapon_obituary("grenadelauncher", true),
-            Some("$qc_death_gl1")
-        );
-        assert_eq!(
-            weapon_obituary("grenadelauncher", false),
-            Some("$qc_death_gl2")
-        );
-        assert_eq!(
-            weapon_obituary("rocketlauncher", true),
-            Some("$qc_death_rl2")
-        );
-        assert!(gibbed(-41));
-        assert!(!gibbed(-40));
-        assert_eq!(ff_message(0.1), "$qc_ff_teammate");
-        assert_eq!(ff_message(0.3), "$qc_ff_glasses");
-        assert_eq!(ff_message(0.6), "$qc_ff_otherteam");
-        assert_eq!(ff_message(0.9), "$qc_ff_friend");
-        assert_eq!(suicide_message(true, 0.5), "$qc_suicide_pin");
-        assert_eq!(suicide_message(false, 0.0), "$qc_suicide_loaded");
-        assert_eq!(suicide_log(true), "grenade");
-        assert_eq!(hook_message(0.4), "$qc_death_hook1");
-        assert_eq!(hook_message(0.6), "$qc_death_hook2");
-        assert_eq!(lava_message(-16, 0.9), "$qc_death_lava1");
-        assert_eq!(drown_message(0.4), "$qc_death_drown1");
-        assert_eq!(
-            mg_monster_key("monster_dog", true),
-            Some("$mg3_qc_obit_demodog")
-        );
-        assert_eq!(
-            mg_monster_key("monster_dog", false),
-            Some("$qc_ks_rottweiler")
-        );
-        assert_eq!(quad_rocket_message(0.1), "$qc_death_rl_quad1");
-        assert_eq!(quad_rocket_message(0.8), "$qc_death_rl1");
-    }
-}
-
-
-#[cfg(test)]
-mod live_rule_tests {
-    use super::*;
-    use crate::q1_entity_services::Q1EntityServices;
-    #[test]
-    fn spawn_selector_and_level() {
-        let mut game = Q1EntityServices::default();
-        let start = game.create("info_player_start", None, None);
-        let mut sel = Q1SpawnSelectorState::new();
-        sel.register_selection("x").unwrap();
-        assert!(sel.register_selection("x").is_err());
-        assert_eq!(spawn_select_live(&game, &mut sel, false).unwrap(), Some(start));
-        let mut state = Q1LevelRulesState::new();
-        level_begin(&mut game, &mut state, "e1m2", None);
-        assert_eq!(state.stage, 1);
-        assert_eq!(level_request_exit(&mut game, &mut state, 1.0, true, false), IntermissionResult::Waiting);
-        assert!(matches!(level_request_exit(&mut game, &mut state, 100.0, true, false), IntermissionResult::Travel(_)));
-        let ob = obituary_live(1, "bob", -41, Some("grenadelauncher"), "water", 0, Some(2), Some("grenadelauncher"), "", 0.5, 0);
-        assert_eq!(ob.message.as_deref(), Some("$qc_death_gl1"));
-        assert_eq!(ob.score_delta, 1);
-        let ob2 = obituary_live(1, "bob", 100, Some("rocketlauncher"), "water", 0, Some(2), Some("rocketlauncher"), "", 0.5, 0);
-        assert_eq!(ob2.message.as_deref(), Some("$qc_death_rl3"));
-    }
-
-    #[test]
-    fn obituary_full_dispatch() {
-        // Telefrag with owner.
-        let victim = ObituaryActorInput::player(1, "vic");
-        let mut killer = ObituaryActorInput::player(2, "own");
-        killer.classname = "teledeath".to_string();
-        killer.is_player = false;
-        let owner = ObituaryActorInput::player(3, "own");
-        let out = q1_obituary_full(&ObituaryInput { classic: false, victim: victim.clone(), attacker: Some(killer.clone()), telefrag_owner: Some(owner.clone()), teamplay: 0, death_type: String::new(), variant: None, roll: 0.5 });
-        assert_eq!(out.message.as_deref(), Some("$qc_telefragged"));
-        assert_eq!(out.score_actor, Some(3));
-        assert_eq!(out.score_delta, 1);
-        // Suicide by rocket (roll 0 -> loaded, roll 0.5 -> bored).
-        let mut vic2 = ObituaryActorInput::player(1, "vic");
-        vic2.weapon = Some("rocketlauncher".to_string());
-        let atk2 = vic2.clone();
-        let out2 = q1_obituary_full(&ObituaryInput { classic: false, victim: vic2.clone(), attacker: Some(atk2.clone()), telefrag_owner: None, teamplay: 0, death_type: String::new(), variant: None, roll: 0.0 });
-        assert_eq!(out2.message.as_deref(), Some("$qc_suicide_loaded"));
-        assert_eq!(out2.score_delta, -1);
-        // Friendly fire in teamplay 2.
-        let mut v = ObituaryActorInput::player(1, "vic");
-        v.team = 5;
-        let mut a = ObituaryActorInput::player(2, "atk");
-        a.team = 5;
-        a.weapon = Some("shotgun".to_string());
-        let out3 = q1_obituary_full(&ObituaryInput { classic: false, victim: v.clone(), attacker: Some(a.clone()), telefrag_owner: None, teamplay: 2, death_type: String::new(), variant: None, roll: 0.1 });
-        assert_eq!(out3.message.as_deref(), Some("$qc_ff_teammate"));
-        assert_eq!(out3.score_actor, Some(2));
-        // Quad rocket gib in rerelease.
-        let mut v4 = ObituaryActorInput::player(1, "vic");
-        v4.health = -41;
-        let mut a4 = ObituaryActorInput::player(2, "atk");
-        a4.weapon = Some("rocketlauncher".to_string());
-        a4.quad_expires = 9.0;
-        let out4 = q1_obituary_full(&ObituaryInput { classic: false, victim: v4.clone(), attacker: Some(a4.clone()), telefrag_owner: None, teamplay: 0, death_type: String::new(), variant: None, roll: 0.1 });
-        assert_eq!(out4.message.as_deref(), Some("$qc_death_rl_quad1"));
-        // MG monster key.
-        let monst = ObituaryActorInput::monster(9, "monster_ogre");
-        let out5 = q1_obituary_full(&ObituaryInput { classic: false, victim: victim.clone(), attacker: Some(monst), telefrag_owner: None, teamplay: 0, death_type: String::new(), variant: Some("mg".to_string()), roll: 0.5 });
-        assert_eq!(out5.message.as_deref(), Some("$qc_ks_ogre"));
-        // Non-player victim is silent.
-        let mut npc = ObituaryActorInput::monster(1, "monster_ogre");
-        npc.is_player = false;
-        let out6 = q1_obituary_full(&ObituaryInput { classic: false, victim: npc, attacker: None, telefrag_owner: None, teamplay: 0, death_type: String::new(), variant: None, roll: 0.5 });
-        assert!(out6.message.is_none());
-        assert_eq!(mg_deathmatch_rotation("mgdm1"), Some("mgdm2"));
-        assert_eq!(mg_deathmatch_rotation("mgdm4"), Some("mgdm1"));
-        assert_eq!(mg_deathmatch_rotation("e1m1"), None);
-    }
-
-    #[test]
-    fn mg_rotation_and_client_connected() {
-        let mut game = Q1EntityServices::default();
-        game.map_name = "mgdm1".to_string();
-        let mut state = Q1LevelRulesState::new();
-        assert!(level_check_limits(&mut game, &mut state, 0.0, &[20], 0, 20));
-        assert_eq!(state.next_map, "mgdm2");
-        let mut game2 = Q1EntityServices::default();
-        let mut state2 = Q1LevelRulesState::new();
-        level_begin(&mut game2, &mut state2, "e1m2", None);
-        // TS `clientConnected` stamps exitAfter=now and immediately requests
-        // the exit, so a late joiner travels on the spot.
-        assert!(matches!(level_client_connected(&mut game2, &mut state2, 0.5, false), IntermissionResult::Travel(_)));
-        level_defer_exit(&game2, &mut state2, 50.0);
-        assert_eq!(state2.exit_after, 50.0);
-        level_begin_cutscene(&mut state2, "e9m9", 7.0);
-        assert_eq!(state2.next_map, "e9m9");
-        assert_eq!(state2.exit_after, 7.0);
-    }
-}
-

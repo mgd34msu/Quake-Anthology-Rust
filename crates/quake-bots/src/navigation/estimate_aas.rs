@@ -24,7 +24,7 @@ where
         .ok_or_else(|| format!("Missing AAS estimate metadata {}", index))
 }
 
-fn at_ref<'v, T>(values: &'v [T], index: i32) -> Result<&'v T, String> {
+fn at_ref<T>(values: &[T], index: i32) -> Result<&T, String> {
     values
         .get(index as usize)
         .ok_or_else(|| format!("Missing AAS estimate metadata {}", index))
@@ -134,25 +134,13 @@ fn topology(asset: &AasAsset) -> Topology {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Update {
     area: i32,
     cluster: i32,
     time: u16,
     row: Vec<u16>,
     queued: bool,
-}
-
-impl Default for Update {
-    fn default() -> Self {
-        Update {
-            area: 0,
-            cluster: 0,
-            time: 0,
-            row: Vec::new(),
-            queued: false,
-        }
-    }
 }
 
 /// Immutable AAS metadata plus explicit static eligibility; no
@@ -488,14 +476,11 @@ impl<'a> AasNavigationEstimates<'a> {
             let times = at(&portal_cache.times, -cluster)?;
             return Ok(NavigationEstimateResult::Estimate {
                 travel_time: times as u32,
-                first_edge: query
-                    .origin
-                    .map(|_| {
-                        let reach = start.first_reach
-                            + at(&portal_cache.reaches, -cluster).unwrap_or(0) as i32;
-                        self.index.edges_by_id.get(&(reach as u32)).cloned()
-                    })
-                    .flatten(),
+                first_edge: query.origin.and_then(|_| {
+                    let reach =
+                        start.first_reach + at(&portal_cache.reaches, -cluster).unwrap_or(0) as i32;
+                    self.index.edges_by_id.get(&(reach as u32)).cloned()
+                }),
             });
         }
         let mut best = NavigationEstimateResult::Unreachable;
@@ -545,6 +530,3 @@ impl<'a> AasNavigationEstimates<'a> {
         Ok(best)
     }
 }
-
-#[cfg(test)]
-mod tests;

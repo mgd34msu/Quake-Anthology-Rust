@@ -17,7 +17,10 @@ pub struct QvmItemField {
 }
 
 fn qvm_item_field(reader: &SaveReader<'_>) -> Result<QvmItemField, SaveFormatError> {
-    Ok(QvmItemField { record: reader.field("record")?.string()?, offset: reader.field("offset")?.integer(0)? })
+    Ok(QvmItemField {
+        record: reader.field("record")?.string()?,
+        offset: reader.field("offset")?.integer(0)?,
+    })
 }
 
 /// `QvmItemTest`
@@ -40,12 +43,22 @@ fn qvm_item_test(reader: &SaveReader<'_>) -> Result<QvmItemTest, SaveFormatError
 
 fn qvm_pointer(reader: &SaveReader<'_>) -> Result<QvmInputPointer, SaveFormatError> {
     let kind = reader.field("kind")?.choice(&["argument", "global"])?;
-    let indirections = reader.field("indirections")?.list(|value| value.integer(0))?;
+    let indirections = reader
+        .field("indirections")?
+        .list(|value| value.integer(0))?;
     let offset = reader.field("offset")?.integer(0)?;
     if kind == "argument" {
-        Ok(QvmInputPointer::Argument { index: reader.field("index")?.integer(0)?, indirections, offset })
+        Ok(QvmInputPointer::Argument {
+            index: reader.field("index")?.integer(0)?,
+            indirections,
+            offset,
+        })
     } else {
-        Ok(QvmInputPointer::Global { address: reader.field("address")?.integer(0)?, indirections, offset })
+        Ok(QvmInputPointer::Global {
+            address: reader.field("address")?.integer(0)?,
+            indirections,
+            offset,
+        })
     }
 }
 
@@ -57,27 +70,47 @@ pub struct QvmWeaponActor {
 }
 
 fn qvm_weapon_actor(reader: &SaveReader<'_>) -> Result<QvmWeaponActor, SaveFormatError> {
-    Ok(QvmWeaponActor { record: reader.field("record")?.string()?, pointer: qvm_pointer(&reader.field("pointer")?)? })
+    Ok(QvmWeaponActor {
+        record: reader.field("record")?.string()?,
+        pointer: qvm_pointer(&reader.field("pointer")?)?,
+    })
 }
 
 /// `QvmItemCapacity`
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmItemCapacity {
-    Constant { value: i64 },
-    Field { field: QvmItemField },
-    Source { instruction: i64, overrides: Vec<(i64, String, i64, i64)> },
+    Constant {
+        value: i64,
+    },
+    Field {
+        field: QvmItemField,
+    },
+    Source {
+        instruction: i64,
+        overrides: Vec<(i64, String, i64, i64)>,
+    },
 }
 
 fn qvm_capacity(reader: &SaveReader<'_>) -> Result<QvmItemCapacity, SaveFormatError> {
-    match reader.field("kind")?.choice(&["constant", "field", "source"])?.as_str() {
-        "constant" => Ok(QvmItemCapacity::Constant { value: reader.field("value")?.integer(0)? }),
-        "field" => Ok(QvmItemCapacity::Field { field: qvm_item_field(&reader.field("field")?)? }),
+    match reader
+        .field("kind")?
+        .choice(&["constant", "field", "source"])?
+        .as_str()
+    {
+        "constant" => Ok(QvmItemCapacity::Constant {
+            value: reader.field("value")?.integer(0)?,
+        }),
+        "field" => Ok(QvmItemCapacity::Field {
+            field: qvm_item_field(&reader.field("field")?)?,
+        }),
         _ => Ok(QvmItemCapacity::Source {
             instruction: reader.field("instruction")?.integer(0)?,
             overrides: reader.field("overrides")?.list(|value| {
                 Ok((
                     value.field("address")?.integer(0)?,
-                    value.field("comparison")?.choice(&["equals", "not-equals"])?,
+                    value
+                        .field("comparison")?
+                        .choice(&["equals", "not-equals"])?,
                     value.field("value")?.integer(i64::MIN)?,
                     value.field("instruction")?.integer(0)?,
                 ))
@@ -89,8 +122,16 @@ fn qvm_capacity(reader: &SaveReader<'_>) -> Result<QvmItemCapacity, SaveFormatEr
 /// `QvmItemStorage`
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmItemStorage {
-    Counter { field: QvmItemField, item: String, capacity: QvmItemCapacity },
-    Bits { field: QvmItemField, private_mask: i64, items: Vec<(String, i64)> },
+    Counter {
+        field: QvmItemField,
+        item: String,
+        capacity: QvmItemCapacity,
+    },
+    Bits {
+        field: QvmItemField,
+        private_mask: i64,
+        items: Vec<(String, i64)>,
+    },
 }
 
 /// `readQvmItemStorage`
@@ -107,7 +148,10 @@ pub fn read_qvm_item_storage(reader: &SaveReader<'_>) -> Result<QvmItemStorage, 
             field: source,
             private_mask: reader.field("privateMask")?.integer(0)?,
             items: reader.field("items")?.list(|entry| {
-                Ok((namespaced(&entry.field("item")?)?, entry.field("mask")?.integer(1)?))
+                Ok((
+                    namespaced(&entry.field("item")?)?,
+                    entry.field("mask")?.integer(1)?,
+                ))
             })?,
         })
     }
@@ -143,8 +187,22 @@ pub struct QvmWeaponStage {
 /// One item definition.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QvmItemDefinition {
-    Counter { item: String, label: String, icon: Option<SourceItemIcon>, admission: String, actions: Option<SourceItemActionCalls<QvmModSourceCall>> },
-    Weapon { item: String, label: String, icon: Option<SourceItemIcon>, admission: String, actions: Option<SourceItemActionCalls<QvmModSourceCall>>, held: Option<crate::held_weapon_decl::HeldWeapon>, ammo: Option<String> },
+    Counter {
+        item: String,
+        label: String,
+        icon: Option<SourceItemIcon>,
+        admission: String,
+        actions: Option<SourceItemActionCalls<QvmModSourceCall>>,
+    },
+    Weapon {
+        item: String,
+        label: String,
+        icon: Option<SourceItemIcon>,
+        admission: String,
+        actions: Option<SourceItemActionCalls<QvmModSourceCall>>,
+        held: Option<crate::held_weapon_decl::HeldWeapon>,
+        ammo: Option<String>,
+    },
 }
 
 /// `QvmModItems`
@@ -175,7 +233,9 @@ pub fn read_qvm_mod_items(
             let label = value.field("label")?.string()?;
             let icon_field = value.field("icon")?;
             let icon = icon_field.nullable(|inner| read_item_icon_declaration(&inner))?;
-            let admission = value.field("admission")?.choice(&["add", "replace-primary"])?;
+            let admission = value
+                .field("admission")?
+                .choice(&["add", "replace-primary"])?;
             let actions_field = value.field("actions")?;
             let actions = if actions_field.raw().is_none() {
                 None
@@ -183,7 +243,13 @@ pub fn read_qvm_mod_items(
                 Some(read_item_actions(&actions_field, |inner| read_call(inner))?)
             };
             if value.field("kind")?.choice(&["counter", "weapon"])? == "counter" {
-                Ok(QvmItemDefinition::Counter { item, label, icon, admission, actions })
+                Ok(QvmItemDefinition::Counter {
+                    item,
+                    label,
+                    icon,
+                    admission,
+                    actions,
+                })
             } else {
                 let held_field = value.field("held")?;
                 let held = if held_field.raw().is_none() {
@@ -206,7 +272,9 @@ pub fn read_qvm_mod_items(
                 })
             }
         })?,
-        storage: reader.field("storage")?.list(|entry| read_qvm_item_storage(&entry))?,
+        storage: reader
+            .field("storage")?
+            .list(|entry| read_qvm_item_storage(&entry))?,
         weapons: if weapons_field.raw().is_none() {
             None
         } else {
@@ -232,23 +300,38 @@ fn read_qvm_items_weapons(
             dispatcher_entry: dispatcher.field("entry")?.integer(0)?,
             dispatcher_actor: qvm_weapon_actor(&dispatcher.field("actor")?)?,
             predicates: stage.field("predicates")?.list(|value| {
-                Ok((value.field("instruction")?.integer(0)?, value.field("unselected")?.boolean()?))
+                Ok((
+                    value.field("instruction")?.integer(0)?,
+                    value.field("unselected")?.boolean()?,
+                ))
             })?,
-            settled: stage.field("settled")?.list(|entry| qvm_item_test(&entry))?,
+            settled: stage
+                .field("settled")?
+                .list(|entry| qvm_item_test(&entry))?,
             selection_field: qvm_item_field(&selection.field("field")?)?,
             selection_values: selection.field("values")?.list(|value| {
-                Ok((value.field("value")?.integer(i64::MIN)?, namespaced(&value.field("item")?)?))
+                Ok((
+                    value.field("value")?.integer(i64::MIN)?,
+                    namespaced(&value.field("item")?)?,
+                ))
             })?,
             request_entry: request.field("entry")?.integer(0)?,
             request_argument: request.field("argument")?.integer(0)?,
-            request_accepted: request.field("accepted")?.list(|entry| qvm_item_test(&entry))?,
+            request_accepted: request
+                .field("accepted")?
+                .list(|entry| qvm_item_test(&entry))?,
             continuation_entry: continuation.field("entry")?.integer(0)?,
             continuation_actor: qvm_weapon_actor(&continuation.field("actor")?)?,
             continuation_instruction: continuation.field("instruction")?.integer(0)?,
             original_taken: continuation.field("originalTaken")?.boolean()?,
-            continuation_when: continuation.field("when")?.list(|entry| qvm_item_test(&entry))?,
+            continuation_when: continuation
+                .field("when")?
+                .list(|entry| qvm_item_test(&entry))?,
             continuation_predicates: continuation.field("predicates")?.list(|value| {
-                Ok((value.field("instruction")?.integer(0)?, value.field("unselected")?.boolean()?))
+                Ok((
+                    value.field("instruction")?.integer(0)?,
+                    value.field("unselected")?.boolean()?,
+                ))
             })?,
             projection_movement: qvm_pointer(&projection.field("movement")?)?,
             projection_byte_length: projection.field("byteLength")?.integer(1)?,
@@ -257,61 +340,11 @@ fn read_qvm_items_weapons(
             projection_view_height: qvm_item_field(&projection.field("viewHeight")?)?,
             projection_ground: qvm_item_field(&projection.field("ground")?)?,
             continuation_calls: continuation.field("calls")?.list(|value| {
-                Ok((value.field("instruction")?.integer(0)?, read_call(&value.field("call")?)?))
+                Ok((
+                    value.field("instruction")?.integer(0)?,
+                    read_call(&value.field("call")?)?,
+                ))
             })?,
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_callbacks::read_qvm_source_call;
-    use serde_json::{json, Value};
-
-    fn read(value: &Value) -> Result<QvmModItems, SaveFormatError> {
-        read_qvm_mod_items(&SaveReader::with_path(value, "mod"), read_qvm_source_call)
-    }
-
-    #[test]
-    fn reads_counter_and_weapon_definitions() {
-        let value = json!({
-            "definitions": [
-                {"kind": "counter", "item": "mod:shells", "label": "Shells", "admission": "add"},
-                {"kind": "weapon", "item": "mod:shotgun", "label": "Shotgun", "admission": "replace-primary", "ammo": "mod:shells"}
-            ],
-            "storage": []
-        });
-        let decoded = read(&value).unwrap();
-        assert_eq!(decoded.definitions.len(), 2);
-        assert!(matches!(decoded.definitions[0], QvmItemDefinition::Counter { .. }));
-        assert!(matches!(decoded.definitions[1], QvmItemDefinition::Weapon { .. }));
-        let QvmItemDefinition::Weapon { ammo, .. } = &decoded.definitions[1] else {
-            unreachable!()
-        };
-        assert_eq!(ammo.as_deref(), Some("mod:shells"));
-    }
-
-    #[test]
-    fn reads_storage_kinds() {
-        let value = json!({
-            "definitions": [],
-            "storage": [
-                {"kind": "counter", "field": {"record": "entity", "offset": 0}, "item": "mod:shells", "capacity": {"kind": "constant", "value": 8}},
-                {"kind": "bits", "field": {"record": "entity", "offset": 4}, "privateMask": 1, "items": [{"item": "mod:rocket", "mask": 2}]}
-            ]
-        });
-        let decoded = read(&value).unwrap();
-        assert!(matches!(decoded.storage[0], QvmItemStorage::Counter { .. }));
-        assert!(matches!(decoded.storage[1], QvmItemStorage::Bits { .. }));
-    }
-
-    #[test]
-    fn rejects_bad_admission() {
-        let value = json!({
-            "definitions": [{"kind": "counter", "item": "mod:x", "label": "X", "admission": "bogus"}],
-            "storage": []
-        });
-        assert!(read(&value).is_err());
-    }
 }

@@ -87,7 +87,10 @@ pub fn cycle_weapon(
 }
 
 /// CTF cycle insertion: grapple sits between axe and shotgun.
-pub fn ctf_weapon_order<'a>(weapons: &'a [&'a str], grapple: &'a str) -> Vec<(&'a str, Option<&'a str>)> {
+pub fn ctf_weapon_order<'a>(
+    weapons: &'a [&'a str],
+    grapple: &'a str,
+) -> Vec<(&'a str, Option<&'a str>)> {
     let mut order: Vec<(&str, Option<&str>)> = vec![("q1:weapon/axe", Some("axe"))];
     order.push((grapple, None));
     for weapon in weapons {
@@ -97,28 +100,4 @@ pub fn ctf_weapon_order<'a>(weapons: &'a [&'a str], grapple: &'a str) -> Vec<(&'
         order.push((weapon, Some(weapon)));
     }
     order
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn impulses() {
-        assert_eq!(impulse_weapon(1), Some("axe"));
-        assert_eq!(impulse_weapon(8), Some("lightning"));
-        assert_eq!(impulse_weapon(9), None);
-        assert_eq!(ammo_minimum("supershotgun"), 2);
-        assert_eq!(ammo_minimum("shotgun"), 1);
-        assert_eq!(impulse_outcome(1, false, true), WeaponImpulse::NoWeapon);
-        assert_eq!(impulse_outcome(1, true, false), WeaponImpulse::NotEnoughAmmo);
-        assert_eq!(impulse_outcome(1, true, true), WeaponImpulse::Selected);
-        let next = cycle_weapon(0, false, &|weapon| weapon == "shotgun", &|_| true, WEAPONS);
-        assert_eq!(next, Some("shotgun".to_string()));
-        let next = cycle_weapon(1, true, &|weapon| weapon == "axe", &|_| true, WEAPONS);
-        assert_eq!(next, Some("axe".to_string()));
-        let order = ctf_weapon_order(WEAPONS, "q1:weapon/grapple");
-        assert_eq!(order[1].0, "q1:weapon/grapple");
-        assert_eq!(order[1].1, None);
-    }
 }

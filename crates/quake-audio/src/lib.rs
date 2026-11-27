@@ -3,8 +3,8 @@
 //! Port of `src/audio/` (wav + mixer subset).
 
 pub mod engine;
-pub mod geometry;
 pub mod environments;
+pub mod geometry;
 pub mod mixer;
 pub mod music;
 pub mod output;
@@ -25,5 +25,7 @@ pub use reverb::{EfxReverbParams, StereoReverb, UnderwaterFilter};
 pub use vorbis::{parse_vorbis_header, VorbisHeader};
 
 pub mod cinematic_routing;
+
+pub mod realtime;
 
 pub mod sound_bank;

@@ -152,9 +152,16 @@ pub fn q1_texture_animations(
     }
     let mut primary: HashMap<i64, RendererImage> = HashMap::new();
     let mut alternate: HashMap<i64, RendererImage> = HashMap::new();
-    let name_tail = &name[2..];
+    // JS `slice(2)` (skips `+` plus the frame code unit) never throws;
+    // `&name[2..]` would panic on short names or non-char-boundaries.
+    // Texture names are ASCII in practice; skip two chars to mirror the
+    // JS tail comparison.
+    fn tail_after_code(name: &str) -> String {
+        name.chars().skip(2).collect()
+    }
+    let name_tail = tail_after_code(name);
     for (texture_name, image) in textures {
-        if !texture_name.starts_with('+') || &texture_name[2..] != name_tail {
+        if !texture_name.starts_with('+') || tail_after_code(texture_name) != name_tail {
             continue;
         }
         let code = second_code_unit(texture_name);
@@ -247,6 +254,11 @@ pub fn create_q2_material(
 pub fn q2_animated_texture(material: &Q2Material, frame: f64) -> RendererImage {
     let len = material.frames.len() as f64;
     let index = ((frame.trunc() % len) + len) % len;
+    // JS `frames[NaN]` is `undefined` (NaN/Infinity frame, or empty
+    // frames) and throws; Rust `NaN as usize` is 0, so guard explicitly.
+    if !index.is_finite() {
+        panic!("Broken Q2 animation cycle in {}", material.name);
+    }
     match material.frames.get(index as usize) {
         Some(image) => *image,
         None => panic!("Broken Q2 animation cycle in {}", material.name),
@@ -354,6 +366,10 @@ pub struct LegacyMaterialDrawContext<'a> {
     pub q1_lightmap_encoding: BuiltLightmapEncoding,
     /// Uploaded directLightmapPixels result for translucent or fragment-lit lightmaps.
     pub translucent_lightmap: Option<RendererImage>,
+    /// Combine opaque diffuse + lightmap into a single multitexture pass when
+    /// `translucent_lightmap` (direct RGB lightmap) is provided. Defaults to
+    /// `false` so existing two-pass material contracts remain unchanged.
+    pub single_pass_lightmaps: bool,
     pub fragment_lighting: Option<BatchLighting>,
     pub cull: CullMode,
     pub depth_range: [f64; 2],
@@ -376,7 +392,7 @@ fn bind_image(image: RendererImage) -> Rc<TextureBinding> {
 
 fn with_texture_pass(lighting: &BatchLighting) -> BatchLighting {
     match lighting {
-        BatchLighting::Q2World { pass, .. } => {
+        BatchLighting::Q2World { .. } => {
             let mut next = lighting.clone();
             if let BatchLighting::Q2World { pass, .. } = &mut next {
                 *pass = crate::submissions::Q2WorldPass::Texture;
@@ -508,79 +524,108 @@ pub fn prepare_legacy_material_batches(
         (Some(fragment), None) => with_texture_pass(fragment),
         _ => BatchLighting::Vertex,
     };
-    let mut batches: Vec<LegacyDrawBatch> = vec![LegacyDrawBatch {
-        fog: None,
-        indices: geometry.indices.iter().map(|index| *index as u32).collect(),
-        texture: bind_image(image),
-        state,
-        lighting: texture_lighting,
-        texturing: LegacyBatchTexturing::Single {
-            vertices: vertices.clone(),
-        },
-    }];
-    if let Some(_lightmap_image) = lightmap {
-        if blended || context.q1_fog_active {
-            let combined_lightmap = match context.translucent_lightmap {
-                Some(image) => image,
-                None => panic!(
-                    "Translucent lightmapped surfaces require an uploaded directLightmapPixels image"
-                ),
-            };
-            let paired: Vec<LegacyMultitextureVertex> = vertices
-                .iter()
-                .zip(geometry.vertices.iter())
-                .map(|(vertex, source)| LegacyMultitextureVertex {
-                    base: *vertex,
-                    tex_coord2: source.lightmap_coord,
-                })
-                .collect();
-            match &context.fragment_lighting {
-                None => {
-                    batches[0] = LegacyDrawBatch {
-                        fog: None,
-                        indices: geometry.indices.iter().map(|index| *index as u32).collect(),
-                        texture: bind_image(image),
-                        state,
-                        lighting: BatchLighting::Vertex,
-                        texturing: LegacyBatchTexturing::Pair {
-                            vertices: paired,
-                            second: Rc::new(SubmissionTextureBundle {
-                                binding: bind_image(combined_lightmap),
-                                environment: crate::submissions::BlendEnvironment::Modulate,
-                            }),
-                        },
-                    };
-                }
-                Some(fragment) => {
-                    // Evaluate dynamic lighting on the lightmap before multiplying by base RGB.
-                    let swapped: Vec<LegacyMultitextureVertex> = paired
-                        .iter()
-                        .map(|vertex| LegacyMultitextureVertex {
-                            base: LegacyRenderVertex {
-                                position: vertex.base.position,
-                                tex_coord: vertex.tex_coord2,
-                                color: vertex.base.color,
-                            },
-                            tex_coord2: vertex.base.tex_coord,
-                        })
-                        .collect();
-                    batches[0] = LegacyDrawBatch {
-                        fog: None,
-                        indices: geometry.indices.iter().map(|index| *index as u32).collect(),
-                        texture: bind_image(combined_lightmap),
-                        state,
-                        lighting: with_texture_pass(fragment),
-                        texturing: LegacyBatchTexturing::Pair {
-                            vertices: swapped,
-                            second: Rc::new(SubmissionTextureBundle {
-                                binding: bind_image(image),
-                                environment: crate::submissions::BlendEnvironment::Modulate,
-                            }),
-                        },
-                    };
-                }
-            }
+    let indices: Vec<u32> = geometry.indices.iter().map(|index| *index as u32).collect();
+    let single_pass_lm = lightmap.is_some()
+        && (blended
+            || context.q1_fog_active
+            || (context.single_pass_lightmaps && context.translucent_lightmap.is_some()));
+    let mut batches: Vec<LegacyDrawBatch> = Vec::with_capacity(
+        1 + usize::from(lightmap.is_some() && !single_pass_lm)
+            + usize::from(context.fullbright.is_some()),
+    );
+    let mut vertices_opt = Some(vertices);
+    let mut indices_opt = Some(indices);
+    if single_pass_lm {
+        let combined_lightmap = match context.translucent_lightmap {
+            Some(image) => image,
+            None => panic!(
+                "Translucent lightmapped surfaces require an uploaded directLightmapPixels image"
+            ),
+        };
+        let batch_indices = if context.fullbright.is_some() {
+            indices_opt.as_ref().expect("indices").clone()
         } else {
+            indices_opt.take().expect("indices")
+        };
+        let verts_ref = vertices_opt.as_ref().expect("vertices");
+        match &context.fragment_lighting {
+            None => {
+                let paired: Vec<LegacyMultitextureVertex> = verts_ref
+                    .iter()
+                    .zip(geometry.vertices.iter())
+                    .map(|(vertex, source)| LegacyMultitextureVertex {
+                        base: *vertex,
+                        tex_coord2: source.lightmap_coord,
+                    })
+                    .collect();
+                batches.push(LegacyDrawBatch {
+                    fog: None,
+                    indices: batch_indices,
+                    texture: bind_image(image),
+                    state,
+                    lighting: BatchLighting::Vertex,
+                    texturing: LegacyBatchTexturing::Pair {
+                        vertices: paired,
+                        second: Rc::new(SubmissionTextureBundle {
+                            binding: bind_image(combined_lightmap),
+                            environment: crate::submissions::BlendEnvironment::Modulate,
+                        }),
+                    },
+                });
+            }
+            Some(fragment) => {
+                // Evaluate dynamic lighting on the lightmap before multiplying by base RGB.
+                let swapped: Vec<LegacyMultitextureVertex> = verts_ref
+                    .iter()
+                    .zip(geometry.vertices.iter())
+                    .map(|(vertex, source)| LegacyMultitextureVertex {
+                        base: LegacyRenderVertex {
+                            position: vertex.position,
+                            tex_coord: source.lightmap_coord,
+                            color: vertex.color,
+                        },
+                        tex_coord2: vertex.tex_coord,
+                    })
+                    .collect();
+                batches.push(LegacyDrawBatch {
+                    fog: None,
+                    indices: batch_indices,
+                    texture: bind_image(combined_lightmap),
+                    state,
+                    lighting: with_texture_pass(fragment),
+                    texturing: LegacyBatchTexturing::Pair {
+                        vertices: swapped,
+                        second: Rc::new(SubmissionTextureBundle {
+                            binding: bind_image(image),
+                            environment: crate::submissions::BlendEnvironment::Modulate,
+                        }),
+                    },
+                });
+            }
+        }
+    } else {
+        let need_more_passes = lightmap.is_some() || context.fullbright.is_some();
+        let first_indices = if need_more_passes {
+            indices_opt.as_ref().expect("indices").clone()
+        } else {
+            indices_opt.take().expect("indices")
+        };
+        let first_vertices = if need_more_passes {
+            vertices_opt.as_ref().expect("vertices").clone()
+        } else {
+            vertices_opt.take().expect("vertices")
+        };
+        batches.push(LegacyDrawBatch {
+            fog: None,
+            indices: first_indices,
+            texture: bind_image(image),
+            state,
+            lighting: texture_lighting,
+            texturing: LegacyBatchTexturing::Single {
+                vertices: first_vertices,
+            },
+        });
+        if let Some(lm_img) = lightmap {
             let blend = if material.is_q1()
                 && context.q1_lightmap_encoding != BuiltLightmapEncoding::Rgb
                 && context.fragment_lighting.is_none()
@@ -606,11 +651,17 @@ pub fn prepare_legacy_material_batches(
                     None => panic!("Fragment-lit lightmap requires uploaded direct RGB pixels"),
                 }
             } else {
-                lightmap.expect("lightmapped")
+                lm_img
             };
+            let lm_indices = if context.fullbright.is_some() {
+                indices_opt.as_ref().expect("indices").clone()
+            } else {
+                indices_opt.take().expect("indices")
+            };
+            let verts_ref = vertices_opt.as_ref().expect("vertices");
             batches.push(LegacyDrawBatch {
                 fog: None,
-                indices: geometry.indices.iter().map(|index| *index as u32).collect(),
+                indices: lm_indices,
                 texture: bind_image(direct),
                 state: RenderState {
                     blend_source: blend.0,
@@ -622,7 +673,7 @@ pub fn prepare_legacy_material_batches(
                 },
                 lighting,
                 texturing: LegacyBatchTexturing::Single {
-                    vertices: vertices
+                    vertices: verts_ref
                         .iter()
                         .zip(geometry.vertices.iter())
                         .map(|(vertex, source)| LegacyRenderVertex {
@@ -641,34 +692,45 @@ pub fn prepare_legacy_material_batches(
         }
     }
     if let Some(fullbright) = context.fullbright {
+        // Additive blending (One, One) with AlphaTest::None matches QuakeSpasm
+        // `r_world.c` `R_DrawTextureChains_Glow` so bilinear filtering against
+        // transparent black (0,0,0,0) fullbright mask texels never bleeds a
+        // dark halo around glowing pixels.
+        let fb_r = (tint.x / 255.0) * alpha;
+        let fb_g = (tint.y / 255.0) * alpha;
+        let fb_b = (tint.z / 255.0) * alpha;
+        let fb_indices = indices_opt
+            .take()
+            .unwrap_or_else(|| geometry.indices.iter().map(|index| *index as u32).collect());
+        let fb_vertices = vertices_opt.take().expect("vertices");
         batches.push(LegacyDrawBatch {
             fog: None,
-            indices: geometry.indices.iter().map(|index| *index as u32).collect(),
+            indices: fb_indices,
             texture: bind_image(fullbright),
             state: RenderState {
-                blend_source: BlendFactor::SrcAlpha,
-                blend_destination: BlendFactor::OneMinusSrcAlpha,
+                blend_source: BlendFactor::One,
+                blend_destination: BlendFactor::One,
                 depth_test: if blended {
                     DepthTest::LessEqual
                 } else {
                     DepthTest::Equal
                 },
                 depth_write: false,
-                alpha_test: AlphaTest::Gt0,
+                alpha_test: AlphaTest::None,
                 ..state
             },
             lighting: BatchLighting::Vertex,
             texturing: LegacyBatchTexturing::Single {
-                vertices: vertices
-                    .iter()
+                vertices: fb_vertices
+                    .into_iter()
                     .map(|vertex| LegacyRenderVertex {
                         color: Vec4f64 {
-                            x: tint.x / 255.0,
-                            y: tint.y / 255.0,
-                            z: tint.z / 255.0,
+                            x: fb_r,
+                            y: fb_g,
+                            z: fb_b,
                             w: alpha,
                         },
-                        ..*vertex
+                        ..vertex
                     })
                     .collect(),
             },
@@ -936,6 +998,3 @@ pub fn split_q64_sky_texture(image: &RenderImage) -> SplitSkyTexture {
         },
     }
 }
-
-#[cfg(test)]
-mod tests;

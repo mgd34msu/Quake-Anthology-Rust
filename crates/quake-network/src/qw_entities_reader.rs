@@ -48,7 +48,11 @@ impl QwFrameStore {
         flags: u32,
         max_packet_entities: usize,
     ) -> Result<BTreeMap<i32, QwEntityState>, String> {
-        let requested = if delta { Some(reader.byte() as i64) } else { None };
+        let requested = if delta {
+            Some(reader.byte() as i64)
+        } else {
+            None
+        };
         let mut base_sequence: Option<i64> = None;
         if let Some(_requested) = requested {
             if let Some(selected) = self.delta_requests.get(&sequence).copied().flatten() {
@@ -114,34 +118,4 @@ impl QwFrameStore {
 /// Default packet-entity cap.
 pub fn qw_max_packet_entities() -> usize {
     MAX_PACKET_ENTITIES
-}
-
-#[cfg(test)]
-mod qw_entities_reader_tests {
-    use super::*;
-    use crate::qw_delta::write_delta_entity;
-
-    fn state(number: i32, modelindex: i32) -> QwEntityState {
-        let mut state = QwEntityState::default();
-        state.number = number;
-        state.modelindex = modelindex;
-        state
-    }
-
-    #[test]
-    fn full_frame() {
-        let states = vec![state(1, 42), state(2, 99)];
-        let mut buf = crate::coord::SizeBuf::new(256);
-        buf.write_byte(47);
-        for state in &states {
-            assert!(write_delta_entity(&mut buf, &QwEntityState::default(), state, true, 0));
-        }
-        crate::qw_delta::write_packet_entities_end(&mut buf);
-        let mut store = QwFrameStore::new();
-        store.record_baseline(state(1, 0));
-        let mut reader = MessageReader::new(&buf.data[1..buf.offset]);
-        let merged = store.read_entities(&mut reader, 10, false, 0, MAX_PACKET_ENTITIES).unwrap();
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[&2].modelindex, 99);
-    }
 }

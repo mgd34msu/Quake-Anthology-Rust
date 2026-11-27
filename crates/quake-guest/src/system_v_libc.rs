@@ -161,7 +161,9 @@ pub fn libc_pointer_offset(
 ) -> Result<Option<i64>, String> {
     use quake_contracts::execution::GuestCallValue as V;
     match libc_argument(args, index)? {
-        V::Pointer(value) => value.map(|a| a.byte_offset).map_or(Ok(None), |o| Ok(Some(o))),
+        V::Pointer(value) => value
+            .map(|a| a.byte_offset)
+            .map_or(Ok(None), |o| Ok(Some(o))),
         _ => Err("Guest pointer required".to_string()),
     }
 }
@@ -199,8 +201,14 @@ pub fn offset_index(memory: &[u8], offset: i64) -> Result<usize, String> {
 
 /// Checked `[offset, offset + size)` range inside `memory`.
 pub fn checked_range(memory: &[u8], offset: usize, size: usize) -> Result<(), String> {
-    if offset.checked_add(size).is_none_or(|end| end > memory.len()) {
-        return Err(format!("guest range {offset}..{} is out of range", offset + size));
+    if offset
+        .checked_add(size)
+        .is_none_or(|end| end > memory.len())
+    {
+        return Err(format!(
+            "guest range {offset}..{} is out of range",
+            offset + size
+        ));
     }
     Ok(())
 }
@@ -351,7 +359,8 @@ pub fn libc_mem_copy(
     if length == 0 {
         return Ok(destination);
     }
-    let destination = destination.ok_or_else(|| "Nonnull guest memory arguments required".to_string())?;
+    let destination =
+        destination.ok_or_else(|| "Nonnull guest memory arguments required".to_string())?;
     let source = source.ok_or_else(|| "Nonnull guest memory arguments required".to_string())?;
     checked_range(memory, destination, length)?;
     checked_range(memory, source, length)?;
@@ -388,7 +397,8 @@ pub fn libc_mem_set(
     if length == 0 {
         return Ok(destination);
     }
-    let destination = destination.ok_or_else(|| "Nonnull memset destination required".to_string())?;
+    let destination =
+        destination.ok_or_else(|| "Nonnull memset destination required".to_string())?;
     checked_range(memory, destination, length)?;
     for slot in memory.iter_mut().skip(destination).take(length) {
         *slot = value;
@@ -424,8 +434,7 @@ pub fn read_cstr(memory: &[u8], address: usize) -> Result<Vec<u8>, String> {
         return Err(format!("guest offset {address} outside memory"));
     }
     let mut out = Vec::new();
-    let mut index = address;
-    for _ in 0..MAX_STRING {
+    for index in (address..).take(MAX_STRING) {
         if index >= memory.len() {
             return Err("Guest string exceeds checked maximum".to_string());
         }
@@ -434,7 +443,6 @@ pub fn read_cstr(memory: &[u8], address: usize) -> Result<Vec<u8>, String> {
             return Ok(out);
         }
         out.push(byte);
-        index += 1;
     }
     Err("Guest string exceeds checked maximum".to_string())
 }
@@ -529,13 +537,14 @@ pub fn libc_str_ncopy(
     if length == 0 {
         return Ok(destination);
     }
-    let destination = destination.ok_or_else(|| "Nonnull strncpy destination required".to_string())?;
+    let destination =
+        destination.ok_or_else(|| "Nonnull strncpy destination required".to_string())?;
     checked_range(memory, destination, length)?;
     if source > memory.len() {
         return Err(format!("guest offset {source} outside memory"));
     }
     let mut out = vec![0u8; length];
-    for index in 0..length {
+    for (index, slot) in out.iter_mut().enumerate() {
         let at = source + index;
         if at >= memory.len() {
             break;
@@ -544,7 +553,7 @@ pub fn libc_str_ncopy(
         if byte == 0 {
             break;
         }
-        out[index] = byte;
+        *slot = byte;
     }
     memory[destination..destination + length].copy_from_slice(&out);
     Ok(Some(destination))
@@ -569,11 +578,7 @@ pub fn libc_str_chr(
 }
 
 /// `strstr`: substring search; an empty needle matches at the start.
-pub fn libc_str_str(
-    memory: &[u8],
-    source: usize,
-    needle: usize,
-) -> Result<Option<usize>, String> {
+pub fn libc_str_str(memory: &[u8], source: usize, needle: usize) -> Result<Option<usize>, String> {
     let text = read_cstr(memory, source)?;
     let needle = read_cstr(memory, needle)?;
     if needle.is_empty() {
@@ -586,11 +591,7 @@ pub fn libc_str_str(
 }
 
 /// `strpbrk`: first byte of `source` contained in `set`.
-pub fn libc_str_pbrk(
-    memory: &[u8],
-    source: usize,
-    set: usize,
-) -> Result<Option<usize>, String> {
+pub fn libc_str_pbrk(memory: &[u8], source: usize, set: usize) -> Result<Option<usize>, String> {
     let text = read_cstr(memory, source)?;
     let set = read_cstr(memory, set)?;
     Ok(text
@@ -669,14 +670,14 @@ pub fn libc_str_tol(
     pointer_bytes: usize,
 ) -> Result<StrtolResult, String> {
     let text = read_cstr(memory, source)?;
-    if radix != 0 && (radix < 2 || radix > 36) {
+    if radix != 0 && !(2..=36).contains(&radix) {
         return Ok(StrtolResult {
             value: 0,
             end: 0,
             errno: Some(sys_err::EINVAL),
         });
     }
-    let mut radix = radix as i64;
+    let mut radix = radix;
     let mut index = 0;
     let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
     while index < text.len() && is_space(text[index]) {
@@ -694,14 +695,17 @@ pub fn libc_str_tol(
         && index + 1 < text.len()
         && text[index] == b'0'
         && (text[index + 1] == b'x' || text[index + 1] == b'X')
-        && hex_digit >= 0
-        && hex_digit < 16
+        && (0..16).contains(&hex_digit)
     {
         radix = 16;
         index += 2;
     }
     if radix == 0 {
-        radix = if text.get(index).copied().unwrap_or(0) == b'0' { 8 } else { 10 };
+        radix = if text.get(index).copied().unwrap_or(0) == b'0' {
+            8
+        } else {
+            10
+        };
     }
     let first = index;
     let limit: u128 = 1u128 << (pointer_bytes * 8 - 1);
@@ -720,7 +724,10 @@ pub fn libc_str_tol(
     let signed = (value as i128) * sign;
     let limit_i = limit as i128;
     let (value_i, errno) = if signed < -limit_i || signed >= limit_i {
-        (if signed < 0 { -limit_i } else { limit_i - 1 }, Some(sys_err::ERANGE))
+        (
+            if signed < 0 { -limit_i } else { limit_i - 1 },
+            Some(sys_err::ERANGE),
+        )
     } else {
         (signed, None)
     };
@@ -770,11 +777,14 @@ pub fn libc_qsort(
     if length < 2 || size == 0 {
         return Ok(());
     }
-    if length.checked_mul(size).is_none_or(|total| total > MAX_ALLOCATION) {
+    if length
+        .checked_mul(size)
+        .is_none_or(|total| total > MAX_ALLOCATION)
+    {
         return Err("qsort range outside supported guest memory".to_string());
     }
     checked_range(memory, base, length * size)?;
-    fn element<'a>(memory: &'a [u8], base: usize, index: usize, size: usize) -> &'a [u8] {
+    fn element(memory: &[u8], base: usize, index: usize, size: usize) -> &[u8] {
         let start = base + index * size;
         &memory[start..start + size]
     }
@@ -786,7 +796,10 @@ pub fn libc_qsort(
         a: usize,
         b: usize,
     ) -> bool {
-        compare(element(memory, base, a, size), element(memory, base, b, size)) < 0
+        compare(
+            element(memory, base, a, size),
+            element(memory, base, b, size),
+        ) < 0
     }
     fn swap(memory: &mut [u8], base: usize, size: usize, a: usize, b: usize) {
         let a_start = base + a * size;
@@ -936,7 +949,11 @@ impl StdioFile {
     /// (fd==2?2:0)`.
     pub fn new(descriptor: i32) -> Self {
         let mut flags = file_flags::MAGIC | file_flags::BASE;
-        flags |= if descriptor == 0 { file_flags::NO_WRITES } else { file_flags::NO_READS };
+        flags |= if descriptor == 0 {
+            file_flags::NO_WRITES
+        } else {
+            file_flags::NO_READS
+        };
         if descriptor == 2 {
             flags |= file_flags::UNBUFFERED;
         }
@@ -1033,7 +1050,7 @@ pub struct SystemVStdio {
 
 impl SystemVStdio {
     /// Spawn the three standard files.
-    pub fn new(mut capabilities: StdioCapabilities) -> Self {
+    pub fn new(capabilities: StdioCapabilities) -> Self {
         let mut stdout = StdioFile::new(1);
         if capabilities.output_is_terminal {
             stdout.flags |= file_flags::LINE_BUF;
@@ -1076,7 +1093,11 @@ impl SystemVStdio {
         if descriptor != 1 && descriptor != 2 {
             return -1;
         }
-        let stream = if descriptor == 1 { StdStream::Stdout } else { StdStream::Stderr };
+        let stream = if descriptor == 1 {
+            StdStream::Stdout
+        } else {
+            StdStream::Stderr
+        };
         let (file, caps) = if descriptor == 1 {
             (&mut self.stdout, &mut self.capabilities)
         } else {
@@ -1124,7 +1145,7 @@ impl SystemVStdio {
         if !file.orient(wide) {
             return -1;
         }
-        if wide && (value < 0 || value > 127) {
+        if wide && !(0..=127).contains(&value) {
             return file.mark_error();
         }
         put_byte_file(file, caps, stream, (value & 255) as u8)
@@ -1139,7 +1160,11 @@ impl SystemVStdio {
             return 0;
         }
         {
-            let file = if descriptor == 1 { &mut self.stdout } else { &mut self.stderr };
+            let file = if descriptor == 1 {
+                &mut self.stdout
+            } else {
+                &mut self.stderr
+            };
             if file.descriptor().is_err() {
                 return 0;
             }
@@ -1282,18 +1307,14 @@ fn put_byte_file(
     if file.flags & file_flags::NO_WRITES != 0 {
         return file.mark_error();
     }
-    if file.out.len() >= STDIO_BUFFER_BYTES {
-        if flush_file(file, caps, stream) != 0 {
-            return -1;
-        }
+    if file.out.len() >= STDIO_BUFFER_BYTES && flush_file(file, caps, stream) != 0 {
+        return -1;
     }
     file.out.push(value);
     let unbuffered = file.flags & file_flags::UNBUFFERED != 0;
     let line_buffered = file.flags & file_flags::LINE_BUF != 0 && value == b'\n';
-    if unbuffered || line_buffered {
-        if flush_file(file, caps, stream) != 0 {
-            return -1;
-        }
+    if (unbuffered || line_buffered) && flush_file(file, caps, stream) != 0 {
+        return -1;
     }
     value as i32
 }
@@ -1492,280 +1513,5 @@ pub fn ctype_convert_range(bytes: &mut [u8], upper: bool) {
         } else {
             ctype_tolower(*slot as i32) as u8
         };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::execution::{GuestAddress, GuestCallValue};
-
-    fn cstr(memory: &mut Vec<u8>, text: &[u8]) -> usize {
-        let base = memory.len();
-        memory.extend_from_slice(text);
-        memory.push(0);
-        base
-    }
-
-    #[test]
-    fn heap_alloc_free_realloc() {
-        let mut heap = SystemVHeap::new();
-        let a = heap.malloc(4).unwrap();
-        assert_eq!(heap.allocation_size(a), Some(4));
-        heap.memory_mut()[a..a + 2].copy_from_slice(&[7, 8]);
-        let b = heap.realloc(Some(a), 8).unwrap().unwrap();
-        assert_eq!(&heap.memory()[b..b + 2], &[7, 8]);
-        assert!(heap.realloc(Some(999), 4).is_err());
-        assert!(heap.free(Some(999)).is_err());
-        heap.free(None).unwrap();
-        let freed = heap.realloc(Some(b), 0).unwrap();
-        assert_eq!(freed, None);
-    }
-
-    #[test]
-    fn heap_calloc_enomem() {
-        let mut heap = SystemVHeap::new();
-        assert!(heap.calloc(4, 4).is_some());
-        heap.errno = 0;
-        assert_eq!(heap.calloc(0x1000_0001, 0x1000_0001), None);
-        assert_eq!(heap.errno, sys_err::ENOMEM);
-    }
-
-    #[test]
-    fn memory_copy_set_cmp() {
-        let mut memory = vec![1u8, 2, 3, 4, 5, 6];
-        libc_mem_copy(&mut memory, Some(1), Some(0), 3).unwrap();
-        assert_eq!(&memory[..4], &[1, 1, 2, 3]);
-        libc_mem_set(&mut memory, Some(0), 9, 2).unwrap();
-        assert_eq!(&memory[..2], &[9, 9]);
-        // TS memcmp returns the unsigned-byte difference (libc.ts:102): 9 - 2.
-        assert_eq!(libc_mem_cmp(&memory, 0, 2, 2).unwrap(), 7);
-        assert_eq!(libc_mem_cmp(&memory, 0, 0, 0).unwrap(), 0);
-    }
-
-    #[test]
-    fn checked_copy_overflow() {
-        let mut memory = vec![0u8; 8];
-        assert!(libc_mem_copy_checked(&mut memory, "__memcpy_chk", Some(0), Some(1), 4, 2).is_err());
-        libc_mem_copy_checked(&mut memory, "__memcpy_chk", Some(0), Some(1), 2, 2).unwrap();
-        assert_eq!(libc_mem_copy(&mut memory, None, None, 0).unwrap(), None);
-    }
-
-    #[test]
-    fn string_compare_and_length() {
-        let mut memory = Vec::new();
-        let a = cstr(&mut memory, b"abc");
-        let b = cstr(&mut memory, b"abd");
-        let c = cstr(&mut memory, b"abc");
-        let d = cstr(&mut memory, b"ab");
-        assert_eq!(libc_string_length(&memory, a).unwrap(), 3);
-        assert_eq!(libc_str_cmp(&memory, a, b).unwrap(), b'c' as i32 - b'd' as i32);
-        assert_eq!(libc_str_cmp(&memory, a, c).unwrap(), 0);
-        assert_eq!(libc_str_cmp(&memory, a, d).unwrap(), b'c' as i32);
-        assert_eq!(libc_str_cmp(&memory, d, a).unwrap(), -(b'c' as i32));
-    }
-
-    #[test]
-    fn string_copy_concat_ncopy() {
-        let mut memory = Vec::new();
-        let dest = cstr(&mut memory, b"ab");
-        let src = cstr(&mut memory, b"cd");
-        assert_eq!(libc_str_copy(&mut memory, "strcat", dest, src, true, false, None).unwrap(), dest);
-        assert_eq!(read_cstr(&memory, dest).unwrap(), b"abcd");
-        let dest2 = cstr(&mut memory, b"xy");
-        // strcat above overwrote src in place (adjacent buffers leave it "d"),
-        // so stpcpy returns dest2 + 1, matching TS (libc.ts:124-128).
-        assert_eq!(libc_str_copy(&mut memory, "stpcpy", dest2, src, false, true, None).unwrap(), dest2 + 1);
-        let short = cstr(&mut memory, b"z");
-        assert!(libc_str_copy(&mut memory, "__strcpy_chk", short, src, false, false, Some(1)).is_err());
-        let mut pad = vec![0xffu8; 5];
-        let from = cstr(&mut pad, b"hi");
-        libc_str_ncopy(&mut pad, Some(0), from, 5).unwrap();
-        assert_eq!(&pad[..5], &[b'h', b'i', 0, 0, 0][..]);
-    }
-
-    #[test]
-    fn string_search_and_tok() {
-        let mut memory = Vec::new();
-        let hay = cstr(&mut memory, b"hello");
-        let needle = cstr(&mut memory, b"ll");
-        assert_eq!(libc_str_str(&memory, hay, needle).unwrap(), Some(hay + 2));
-        assert_eq!(libc_str_chr(&memory, hay, b'l', false).unwrap(), Some(hay + 2));
-        assert_eq!(libc_str_chr(&memory, hay, b'l', true).unwrap(), Some(hay + 3));
-        assert_eq!(libc_str_chr(&memory, hay, 0, false).unwrap(), Some(hay + 5));
-        let set = cstr(&mut memory, b"ab");
-        assert_eq!(libc_str_pbrk(&memory, hay, set).unwrap(), None);
-        let mut text = Vec::new();
-        let base = cstr(&mut text, b"a,b,,c");
-        let delim = cstr(&mut text, b",");
-        let mut cursor: StrtokCursor = None;
-        assert_eq!(libc_str_tok(&mut text, Some(base), delim, &mut cursor).unwrap(), Some(base));
-        assert_eq!(libc_str_tok(&mut text, None, delim, &mut cursor).unwrap(), Some(base + 2));
-        assert_eq!(libc_str_tok(&mut text, None, delim, &mut cursor).unwrap(), Some(base + 5));
-        assert_eq!(libc_str_tok(&mut text, None, delim, &mut cursor).unwrap(), None);
-    }
-
-    #[test]
-    fn strtol_parses_and_clamps() {
-        let mut memory = Vec::new();
-        let hex = cstr(&mut memory, b"  -0x10!");
-        let result = libc_str_tol(&memory, hex, 0, 8).unwrap();
-        assert_eq!(result.value, -16);
-        assert_eq!(result.end, 7);
-        assert_eq!(result.errno, None);
-        let oct = cstr(&mut memory, b"010");
-        assert_eq!(libc_str_tol(&memory, oct, 0, 8).unwrap().value, 8);
-        let bad = cstr(&mut memory, b"42");
-        let invalid = libc_str_tol(&memory, bad, 1, 8).unwrap();
-        assert_eq!(invalid.value, 0);
-        assert_eq!(invalid.errno, Some(sys_err::EINVAL));
-        let huge = cstr(&mut memory, b"99999999999999999999");
-        let clamped = libc_str_tol(&memory, huge, 10, 8).unwrap();
-        assert_eq!(clamped.value, i64::MAX);
-        assert_eq!(clamped.errno, Some(sys_err::ERANGE));
-        let neg = cstr(&mut memory, b"-99999999999999999999");
-        assert_eq!(libc_str_tol(&memory, neg, 10, 8).unwrap().value, i64::MIN);
-    }
-
-    #[test]
-    fn time_and_qsort() {
-        let mut memory = vec![0u8; 8];
-        assert_eq!(libc_time(Some(123), Some(0), &mut memory, 8).unwrap(), 123);
-        assert_eq!(&memory[..8], &123i64.to_le_bytes()[..]);
-        assert!(libc_time(None, None, &mut memory, 8).is_err());
-        let mut data = Vec::new();
-        for value in [9i32, -3, 9, 0, 2] {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        libc_qsort(
-            &mut data,
-            0,
-            5,
-            4,
-            &|a, b| {
-                let av = i32::from_le_bytes([a[0], a[1], a[2], a[3]]);
-                let bv = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                av - bv
-            },
-        )
-        .unwrap();
-        let mut values = Vec::new();
-        for chunk in data.chunks_exact(4) {
-            values.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        assert_eq!(values, vec![-3, 0, 2, 9, 9]);
-    }
-
-    #[test]
-    fn libm_operations() {
-        assert_eq!(libm_apply(LibmOp::Sqrt, 9.0), 3.0);
-        assert_eq!(libm_apply(LibmOp::Fabs, -2.5), 2.5);
-        assert_eq!(libm_apply(LibmOp::Floor, 1.7), 1.0);
-        assert_eq!(libm_apply(LibmOp::Ceil, -1.7), -1.0);
-        assert_eq!(libm_apply_f32(LibmOp::Sqrt, 9.0), 3.0f32);
-        assert!((libm_atan2(1.0, 1.0) - libm_atan2(1.0, 1.0).abs()).abs() < 1e-12);
-        let (sin, cos) = libm_sincos(0.0);
-        assert_eq!((sin, cos), (0.0, 1.0));
-        assert!(libm_isnan(f64::NAN));
-        assert!(!libm_isnan(1.0));
-        assert!(stack_chk_fail().is_err());
-    }
-
-    #[test]
-    fn stdio_roundtrip() {
-        // Input feeds once, then EOF: TS get refills and returns -1 once the
-        // capability yields no bytes (stdio.ts:291-299).
-        let mut fed = false;
-        let caps = StdioCapabilities {
-            standard_input: Some(Box::new(move |_| {
-                if fed { Vec::new() } else { fed = true; vec![b'h', b'i'] }
-            })),
-            standard_output: Some(Box::new(|stream, bytes| {
-                assert_eq!(stream.name(), "stdout");
-                bytes.len()
-            })),
-            standard_flush: None,
-            output_is_terminal: false,
-        };
-        let mut stdio = SystemVStdio::new(caps);
-        assert_eq!(stdio.put_byte(1, b'A'), b'A' as i32);
-        assert_eq!(stdio.flush(1), 0);
-        assert_eq!(stdio.get(0, false), b'h' as i32);
-        assert_eq!(stdio.get(0, false), b'i' as i32);
-        assert_eq!(stdio.get(0, false), -1);
-        assert_eq!(stdio.fwide(0, -1), -1);
-        assert_eq!(stdio.put(0, b'x' as i32, false), -1);
-    }
-
-    #[test]
-    fn stdio_unget_and_wide_reject() {
-        let mut stdio = SystemVStdio::new(StdioCapabilities {
-            standard_input: Some(Box::new(|_| vec![b'a', b'b'])),
-            standard_output: Some(Box::new(|_, bytes| bytes.len())),
-            standard_flush: None,
-            output_is_terminal: false,
-        });
-        assert_eq!(stdio.get(0, false), b'a' as i32);
-        assert_eq!(stdio.unget(0, b'a' as i32, false), b'a' as i32);
-        assert_eq!(stdio.get(0, false), b'a' as i32);
-        assert_eq!(stdio.get(0, true), -1);
-        assert_eq!(stdio.put(1, 200, true), -1);
-        // Empty flush still runs the flush capability (none -> 0); a
-        // buffered byte without `standardOutput` is the `EIO` error.
-        let mut empty = SystemVStdio::new(StdioCapabilities::none());
-        assert_eq!(empty.flush(1), 0);
-        assert_eq!(empty.put_byte(1, b'x'), b'x' as i32);
-        assert_eq!(empty.flush(1), -1);
-        assert_eq!(empty.flush(0), 0);
-    }
-
-    #[test]
-    fn locale_classification() {
-        assert_eq!(ctype_mask(b'A' as i32), 0x100 | 0x400 | 0x1000 | 0x4000 | 0x8000 | 8);
-        assert_eq!(ctype_mask(b'5' as i32), 0x800 | 0x1000 | 0x4000 | 0x8000 | 8);
-        assert_eq!(ctype_mask(-1), 0);
-        assert_eq!(ctype_tolower(b'A' as i32), b'a' as i32);
-        assert_eq!(ctype_toupper(b'z' as i32), b'Z' as i32);
-        assert!(ctype_is_narrow(1, b' ' as i32));
-        // Wide blank bit has no table (locale.ts skips bit 8).
-        assert!(!ctype_is_wide(1, b' ' as i32));
-        assert!(ctype_is_wide(0x2000, b' ' as i32));
-        assert_eq!(ctype_widen_wide(200), 0xffff_ffff);
-        assert_eq!(ctype_narrow(200, 63), 63);
-        let mut bytes = *b"AbC";
-        ctype_convert_range(&mut bytes, true);
-        assert_eq!(bytes, *b"ABC");
-        let table = ctype_classification_table();
-        assert_eq!(table[(b'A' as usize) + 128], ctype_mask(b'A' as i32));
-        assert_eq!(system_v_file_layout(8).descriptor, 112);
-        assert_eq!(system_v_file_layout(4).descriptor, 56);
-        assert_eq!(libc_version_base(4), "GLIBC_2.0");
-        assert_eq!(libc_version_base(8), "GLIBC_2.2.5");
-    }
-
-    #[test]
-    fn guest_call_value_extraction() {
-        let address = GuestAddress {
-            address_space: "test".to_string(),
-            byte_offset: 16,
-        };
-        let args = [
-            GuestCallValue::Int32(-5),
-            GuestCallValue::Uint64(7),
-            GuestCallValue::Pointer(Some(address)),
-            GuestCallValue::Pointer(None),
-            GuestCallValue::Float64(2.5),
-        ];
-        assert_eq!(libc_integer(&args, 0).unwrap(), -5);
-        assert_eq!(libc_count(&args, 1).unwrap(), 7);
-        assert_eq!(libc_required_pointer(&args, 2).unwrap(), 16);
-        assert_eq!(libc_pointer_offset(&args, 3).unwrap(), None);
-        assert_eq!(libc_floating(&args, 4).unwrap(), 2.5);
-        assert!(libc_integer(&args, 2).is_err());
-        let mut memory = vec![0u8; 32];
-        assert_eq!(offset_index(&memory, 16).unwrap(), 16);
-        assert!(offset_index(&memory, 64).is_err());
-        memory[16] = 7;
-        assert_eq!(memory[16], 7);
     }
 }

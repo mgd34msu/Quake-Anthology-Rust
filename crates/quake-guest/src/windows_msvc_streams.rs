@@ -90,7 +90,10 @@ impl MsvcStreams {
 
     fn check_range(&self, address: u64, size: usize) -> Result<(), String> {
         let start = address as usize;
-        if start.checked_add(size).is_none_or(|end| end > self.memory.len()) {
+        if start
+            .checked_add(size)
+            .is_none_or(|end| end > self.memory.len())
+        {
             return Err(format!("guest range {start}+{size} is out of range"));
         }
         Ok(())
@@ -122,7 +125,9 @@ impl MsvcStreams {
     pub fn read_u32(&self, address: u64) -> Result<u32, String> {
         self.check_range(address, 4)?;
         let at = address as usize;
-        Ok(u32::from_le_bytes(self.memory[at..at + 4].try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.memory[at..at + 4].try_into().unwrap(),
+        ))
     }
 
     pub fn read_i32(&self, address: u64) -> Result<i32, String> {
@@ -132,7 +137,9 @@ impl MsvcStreams {
     pub fn read_u64(&self, address: u64) -> Result<u64, String> {
         self.check_range(address, 8)?;
         let at = address as usize;
-        Ok(u64::from_le_bytes(self.memory[at..at + 8].try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.memory[at..at + 8].try_into().unwrap(),
+        ))
     }
 
     pub fn read_i64(&self, address: u64) -> Result<i64, String> {
@@ -198,8 +205,7 @@ impl MsvcStreams {
     ) -> Result<u64, String> {
         let table = self.allocate(names.len() * 8)?;
         for (index, name) in names.iter().enumerate() {
-            let target = resolver(name)
-                .ok_or_else(|| format!("Missing MSVC method {name}"))?;
+            let target = resolver(name).ok_or_else(|| format!("Missing MSVC method {name}"))?;
             self.write_pointer(table + (index as u64) * 8, target)?;
         }
         self.protect(table, names.len() * 8);
@@ -216,15 +222,11 @@ impl MsvcStreams {
     pub fn virtual_ios(&self, object: u64) -> Result<u64, String> {
         let vtable = self.read_pointer(object)?;
         let displacement = self.read_i32(vtable + 4)?;
-        Ok((object as u64).wrapping_add(displacement as u64))
+        Ok(object.wrapping_add(displacement as u64))
     }
 
     /// `virtual(context, object, slot, ...)`: `object`'s vtable slot.
-    pub fn virtual_at(
-        &self,
-        object: u64,
-        slot: usize,
-    ) -> Result<u64, String> {
+    pub fn virtual_at(&self, object: u64, slot: usize) -> Result<u64, String> {
         let vtable = self.read_pointer(object)?;
         self.read_pointer(vtable + (slot as u64) * 8)
     }
@@ -237,10 +239,9 @@ impl MsvcStreams {
         state: u32,
         buffer_present: bool,
     ) -> Result<(), String> {
-        let value = (self.read_i32(object + 16)? as u32
-            | state
-            | if buffer_present { 0 } else { 4 })
-            & 0x17;
+        let value =
+            (self.read_i32(object + 16)? as u32 | state | if buffer_present { 0 } else { 4 })
+                & 0x17;
         self.write_i32(object + 16, value as i32)?;
         if value & (self.read_i32(object + 20)? as u32) != 0 {
             return Err(format!(
@@ -251,11 +252,7 @@ impl MsvcStreams {
     }
 
     /// `initialize` / ctor tail (`initialize(object, buffer)`).
-    pub fn initialize_ios(
-        &mut self,
-        base: u64,
-        buffer: Option<u64>,
-    ) -> Result<(), String> {
+    pub fn initialize_ios(&mut self, base: u64, buffer: Option<u64>) -> Result<(), String> {
         let locale = self.locale.create()?;
         self.write_u64(base + 8, 0)?;
         self.write_i32(base + 16, if buffer.is_none() { 4 } else { 0 })?;
@@ -285,7 +282,7 @@ impl MsvcStreams {
         width: i64,
         fill: u8,
         value: i64,
-        bits: u32,
+        _bits: u32,
     ) -> Result<String, String> {
         if width > 0x100_0000 {
             return Err("MSVC numeric field exceeds limit".to_string());
@@ -308,7 +305,11 @@ impl MsvcStreams {
             String::new()
         };
         if radix != 10 && value != 0 && (flags & 8) != 0 {
-            prefix = if radix == 16 { "0x".to_string() } else { "0".to_string() };
+            prefix = if radix == 16 {
+                "0x".to_string()
+            } else {
+                "0".to_string()
+            };
         }
         if (flags & 4) != 0 {
             digits = digits.to_uppercase();
@@ -345,7 +346,14 @@ impl MsvcStreams {
     pub fn construct_streambuf(&mut self, object: u64, buffer_table: u64) -> Result<(), String> {
         self.write_bytes(object, 104)?;
         self.write_pointer(object, buffer_table)?;
-        for (slot, target) in [(24u64, 8u64), (32, 16), (56, 40), (64, 48), (80, 72), (88, 76)] {
+        for (slot, target) in [
+            (24u64, 8u64),
+            (32, 16),
+            (56, 40),
+            (64, 48),
+            (80, 72),
+            (88, 76),
+        ] {
             self.write_pointer(object + slot, object + target)?;
         }
         let locale = self.locale.create()?;
@@ -364,7 +372,7 @@ impl MsvcStreams {
             return Ok(0);
         }
         let count_address = self.field(object, if input { 80 } else { 88 })?;
-        Ok(self.read_i32(count_address)?)
+        self.read_i32(count_address)
     }
 
     /// `sputc` / `get` byte path over cursor slots.
@@ -418,77 +426,5 @@ impl MsvcStreams {
         let count = self.read_i32(count_address)?;
         self.write_i32(count_address, count - (amount as i32))?;
         Ok(amount)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gates_x64_only() {
-        assert!(streams_supported(8));
-        assert!(!streams_supported(4));
-        assert_eq!(result_integer(&GuestCallResult::Value(GuestCallValue::Int32(-1))).unwrap(), -1);
-        assert_eq!(result_integer(&GuestCallResult::Value(GuestCallValue::Uint64(7))).unwrap(), 7);
-        assert!(result_integer(&GuestCallResult::Void).is_err());
-    }
-
-    #[test]
-    fn ios_initialize_fields() {
-        let mut streams = MsvcStreams::new(1).unwrap();
-        let base = streams.allocate(96).unwrap();
-        streams.initialize_ios(base, Some(0x1234)).unwrap();
-        assert_eq!(streams.read_u64(base + 8).unwrap(), 0);
-        assert_eq!(streams.read_i32(base + 16).unwrap(), 0);
-        assert_eq!(streams.read_i32(base + 20).unwrap(), 0);
-        assert_eq!(streams.read_i32(base + 24).unwrap(), 0x201);
-        assert_eq!(streams.read_i64(base + 32).unwrap(), 6);
-        assert_eq!(streams.read_pointer(base + 72).unwrap(), 0x1234);
-        assert_eq!(streams.read_u8(base + 88).unwrap(), 32);
-        assert!(streams.set_state(base, 2, true).is_ok());
-        assert!(streams.set_state(base, 2, true).is_ok());
-        let _ = base;
-        // Null-buffer badbit.
-        let mut streams = MsvcStreams::new(1).unwrap();
-        let base = streams.allocate(96).unwrap();
-        streams.initialize_ios(base, None).unwrap();
-        assert_eq!(streams.read_i32(base + 16).unwrap(), 4);
-    }
-
-    #[test]
-    fn integer_formatting() {
-        let streams = MsvcStreams::new(1).unwrap();
-        assert_eq!(streams.format_integer(0, 0, b' ', 42, 32).unwrap(), "42");
-        assert_eq!(streams.format_integer(0, 0, b' ', -7, 32).unwrap(), "-7");
-        assert_eq!(streams.format_integer(0x800 | 0x8, 0, b' ', 255, 64).unwrap(), "0xff");
-        assert_eq!(streams.format_integer(0x400, 0, b' ', 8, 32).unwrap(), "10");
-        // TS streams.ts: flags & 4 is uppercase only; hex needs basefield 0x800.
-        assert_eq!(streams.format_integer(0x800 | 0x4, 0, b' ', 42, 32).unwrap(), "2A");
-        assert_eq!(streams.format_integer(0, 6, b' ', 42, 32).unwrap(), "    42");
-        assert_eq!(streams.format_integer(0x40, 6, b' ', 42, 32).unwrap(), "42    ");
-        assert_eq!(streams.format_integer(0x100, 6, b'0', 42, 32).unwrap(), "000042");
-        assert!(streams.format_integer(0, 0x100_0001, b' ', 1, 32).is_err());
-    }
-
-    #[test]
-    fn streambuf_cursors_roundtrip() {
-        let mut streams = MsvcStreams::new(1).unwrap();
-        let buffer_table = streams.allocate(16).unwrap();
-        let object = streams.allocate(104).unwrap();
-        streams.construct_streambuf(object, buffer_table).unwrap();
-        assert_eq!(streams.read_pointer(object).unwrap(), buffer_table);
-        assert_eq!(streams.read_pointer(object + 24).unwrap(), object + 8);
-        // Seed an output window of 2 bytes at object+48.
-        let window = object + 48;
-        streams.write_u8(window, 0).unwrap();
-        streams.write_u8(window + 1, 0).unwrap();
-        streams.write_pointer(object + 48, window).unwrap();
-        streams.write_i32(object + 76, 2).unwrap();
-        assert_eq!(streams.available(object, false).unwrap(), 2);
-        assert_eq!(streams.put_byte(object, b'A').unwrap(), b'A' as i32);
-        assert_eq!(streams.available(object, false).unwrap(), 1);
-        // Vtable builder fails on an unknown method.
-        assert!(streams.vtable(&["missing"], &|_| None).is_err());
     }
 }

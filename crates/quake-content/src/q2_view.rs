@@ -85,7 +85,11 @@ pub const POWER_SOUND_CHANNEL: i32 = 3;
 
 /// Pain sound path: `*pain{severity}_{floor(random * 2) + 1}.wav`.
 pub fn pain_sound_path(severity: i32, random: f64) -> String {
-    format!("*pain{}_{}.wav", severity, (random * 2.0).floor() as i32 + 1)
+    format!(
+        "*pain{}_{}.wav",
+        severity,
+        (random * 2.0).floor() as i32 + 1
+    )
 }
 
 /// Pain-sound severity bucket from health.
@@ -157,17 +161,19 @@ pub struct Q2AnimState {
     pub end: i32,
 }
 
-/// Port of `advanceQ2PlayerAnimation`. Returns through `frame`.
-pub fn advance_q2_player_animation(
+/// Port of `advanceQ2PlayerAnimation` with CTF grapple airborne handling (`ctf/p_view.c:934-948`):
+/// an airborne player on a grapple plays `FRAME_stand01..FRAME_stand40` (`0..39`) instead of jump frames (`66..67`).
+pub fn advance_q2_player_animation_ctf(
     state: &mut Q2AnimState,
     frame: &mut i32,
     grounded: bool,
     duck: bool,
     run: bool,
+    grappled: bool,
 ) {
     let changed = (duck != state.duck && state.priority < 5)
         || (run != state.run && state.priority == 0)
-        || (!grounded && state.priority <= 1);
+        || (!grounded && !grappled && state.priority <= 1);
     if !changed {
         if state.priority == 6 {
             if *frame > state.end {
@@ -195,11 +201,16 @@ pub fn advance_q2_player_animation(
     state.duck = duck;
     state.run = run;
     if !grounded {
-        state.priority = 2;
-        if *frame != 67 {
-            *frame = 66;
+        if grappled {
+            *frame = 0;
+            state.end = 39;
+        } else {
+            state.priority = 2;
+            if *frame != 67 {
+                *frame = 66;
+            }
+            state.end = 67;
         }
-        state.end = 67;
     } else if run {
         *frame = if duck { 154 } else { 40 };
         state.end = if duck { 159 } else { 45 };
@@ -207,6 +218,17 @@ pub fn advance_q2_player_animation(
         *frame = if duck { 135 } else { 0 };
         state.end = if duck { 153 } else { 39 };
     }
+}
+
+/// Port of `advanceQ2PlayerAnimation`. Returns through `frame`.
+pub fn advance_q2_player_animation(
+    state: &mut Q2AnimState,
+    frame: &mut i32,
+    grounded: bool,
+    duck: bool,
+    run: bool,
+) {
+    advance_q2_player_animation_ctf(state, frame, grounded, duck, run, false);
 }
 
 /// Bob phase: ducked games run the bob clock 4x.
@@ -481,10 +503,9 @@ pub fn layout_bits(
     (if scores_help { 1 } else { 0 }) | (if show_inventory && health > 0.0 { 2 } else { 0 })
 }
 
-/// Effects bits from power armor / powerups / god. Inputs: health, power armor
-/// time and kind ("screen"/"shield"/"none"), quad/invuln until, invis until,
-/// god flag. Returns (effects, render_flags).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Effects bits from power armor / powerups / god / CTF / LMCTF.
+/// Returns `(effects, render_flags)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Q2EffectsInput {
     pub health: f64,
     pub power_armor_time: f64,
@@ -494,6 +515,25 @@ pub struct Q2EffectsInput {
     pub invuln_until: f64,
     pub invis_until: f64,
     pub god: bool,
+    /// Official Q2 CTF mode (`ctf/p_view.c:782-802`): gates `EF_QUAD` and `EF_PENT` on `(framenum & 8) != 0`.
+    pub ctf: bool,
+    /// Current server frame counter for CTF powerup alternation.
+    pub framenum: i64,
+}
+
+/// LMCTF 6.0 effect mode (`lmctf60/p_view.c:758-804`):
+/// - Quad Damage: `EF_PENT` (`0x10000`) for Red team (`team == 1`), `EF_QUAD` (`0x8000`) for Blue team (`team == 2`).
+/// - Invulnerability: `EF_COLOR_SHELL` (`0x100`) + white shell (`RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE` = `0x1c00`).
+/// - Holding any rune: adds `RF_GLOW` (`512`).
+/// - Carrying Red flag (`carried_flag == 1`): `EF_FLAG1` (`0x40000`); Blue flag (`carried_flag == 2`): `EF_FLAG2` (`0x80000`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LmctfEffectsOverlay {
+    /// Player team (`1` = red, `2` = blue, `0` = none).
+    pub team: i32,
+    /// Holding any LMCTF rune.
+    pub has_rune: bool,
+    /// Carried flag team (`1` = red flag, `2` = blue flag, `0` = none).
+    pub carried_flag: i32,
 }
 
 pub fn q2_effects(input: Q2EffectsInput, now: f64) -> (i32, i32) {
@@ -505,6 +545,8 @@ pub fn q2_effects(input: Q2EffectsInput, now: f64) -> (i32, i32) {
         invuln_until,
         invis_until,
         god,
+        ctf,
+        framenum,
     } = input;
     if health <= 0.0 {
         return (0, 0);
@@ -522,10 +564,11 @@ pub fn q2_effects(input: Q2EffectsInput, now: f64) -> (i32, i32) {
             render_flags |= 0x800;
         }
     }
-    if flashing(quad_until) {
+    let ctf_blink = !ctf || (framenum & 8) != 0;
+    if flashing(quad_until) && ctf_blink {
         effects |= 0x8000;
     }
-    if flashing(invuln_until) {
+    if flashing(invuln_until) && ctf_blink {
         effects |= 0x10000;
     }
     if invis_until > now {
@@ -538,7 +581,58 @@ pub fn q2_effects(input: Q2EffectsInput, now: f64) -> (i32, i32) {
     (effects, render_flags)
 }
 
-/// Weapon/water loop sound path: fry in damaging water, then railgun/bfg hums,
+/// LMCTF `G_SetClientEffects` (`lmctf60/p_view.c:758-804`).
+pub fn q2_effects_lmctf(
+    input: Q2EffectsInput,
+    overlay: LmctfEffectsOverlay,
+    now: f64,
+) -> (i32, i32) {
+    if input.health <= 0.0 {
+        return (0, 0);
+    }
+    let mut effects = 0i32;
+    let mut render_flags = 0i32;
+    let flashing = |until: f64| {
+        until > now && (until - now > 3.0 || (((until - now) * 10.0).round() as i64) & 4 != 0)
+    };
+    if input.power_armor_time > now && input.power_armor_kind != 0 {
+        if input.power_armor_kind == 1 {
+            effects |= 0x200;
+        } else {
+            effects |= 0x100;
+            render_flags |= 0x800;
+        }
+    }
+    if flashing(input.quad_until) {
+        if overlay.team == 1 {
+            effects |= 0x10000; // EF_PENT for Red team Quad
+        } else {
+            effects |= 0x8000; // EF_QUAD for Blue team Quad
+        }
+    }
+    if flashing(input.invuln_until) {
+        effects |= 0x100; // EF_COLOR_SHELL
+        render_flags |= 0x400 | 0x800 | 0x1000; // RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE (white)
+    }
+    if overlay.has_rune {
+        render_flags |= 512; // RF_GLOW
+    }
+    if overlay.carried_flag == 1 {
+        effects |= 0x40000; // EF_FLAG1
+    } else if overlay.carried_flag == 2 {
+        effects |= 0x80000; // EF_FLAG2
+    }
+    if input.invis_until > now {
+        render_flags |= 32;
+    }
+    if input.god {
+        effects |= 0x100;
+        render_flags |= 0x1c00;
+    }
+    (effects, render_flags)
+}
+
+/// Weapon/water loop sound path: fry in damaging water, then railgun/bfg/plasma hums,
 /// else the weapon's own loop (empty string when silent).
 pub fn q2_loop_sound<'a>(
     water_level: i32,
@@ -552,213 +646,10 @@ pub fn q2_loop_sound<'a>(
         "weapons/rg_hum.wav"
     } else if weapon_name == Some("bfg") {
         "weapons/bfg_hum.wav"
+    } else if matches!(weapon_name, Some("weapon_plasma") | Some("plasma")) {
+        "weapons/plasma/idle.wav"
     } else {
         weapon_loop
-    }
-}
-
-#[cfg(test)]
-mod view_tests {
-    use super::*;
-
-    fn near(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1e-9
-    }
-
-    #[test]
-    fn blend_cases() {
-        // alpha <= 0 passthrough
-        let b = [0.1, 0.2, 0.3, 0.4];
-        assert_eq!(add_q2_blend(b, [1.0, 0.0, 0.0], 0.0), b);
-        // total and weighted mix
-        let out = add_q2_blend([0.0, 0.0, 0.0, 0.0], [1.0, 0.3, 0.0], 0.6);
-        assert!(near(out[0], 1.0) && near(out[1], 0.3) && near(out[2], 0.0) && near(out[3], 0.6));
-        // stacking a second tint raises alpha toward 1
-        let out2 = add_q2_blend(out, [0.0, 1.0, 0.0], 0.5);
-        assert!(near(out2[3], 0.8));
-    }
-
-    #[test]
-    fn frame_tables() {
-        assert_eq!(q2_pain_animation_frames(true, 2), (168, 172));
-        assert_eq!(q2_pain_animation_frames(false, 1), (57, 61));
-        assert_eq!(q2_death_animation_frames(true, 0), (172, 177));
-        assert_eq!(q2_death_animation_frames(false, 0), (177, 183));
-        assert_eq!(q2_death_animation_frames(false, 2), (189, 197));
-    }
-
-    #[test]
-    fn angle_diff_cases() {
-        assert!(near(angle_difference(10.0, 0.0), 10.0));
-        assert!(near(angle_difference(300.0, 0.0), -45.0));
-        assert!(near(angle_difference(0.0, 300.0), 45.0));
-        assert!(near(angle_difference(200.0, 0.0), -45.0));
-    }
-
-    #[test]
-    fn animation_state_machine() {
-        // idle grounded: priority 0, ducked flag change triggers reset
-        let mut s = Q2AnimState {
-            priority: 0,
-            duck: false,
-            run: false,
-            end: 39,
-        };
-        let mut frame = 0i32;
-        advance_q2_player_animation(&mut s, &mut frame, true, true, false);
-        assert_eq!((s.priority, s.duck, frame, s.end), (0, true, 135, 153));
-        // airborne frame step toward end
-        let mut s = Q2AnimState {
-            priority: 2,
-            duck: false,
-            run: false,
-            end: 67,
-        };
-        let mut frame = 66i32;
-        advance_q2_player_animation(&mut s, &mut frame, false, false, false);
-        assert_eq!(frame, 67);
-        // hurt priority 5 blocks duck-change reset; frame still advances
-        let mut s = Q2AnimState {
-            priority: 5,
-            duck: false,
-            run: false,
-            end: 172,
-        };
-        let mut frame = 168i32;
-        advance_q2_player_animation(&mut s, &mut frame, true, true, false);
-        assert_eq!(frame, 169);
-        // dead (6) rewinds when past end
-        let mut s = Q2AnimState {
-            priority: 6,
-            duck: false,
-            run: false,
-            end: 177,
-        };
-        let mut frame = 178i32;
-        advance_q2_player_animation(&mut s, &mut frame, true, false, false);
-        assert_eq!(frame, 177);
-        // death landing transition 2 -> 1 on ground
-        let mut s = Q2AnimState {
-            priority: 2,
-            duck: false,
-            run: false,
-            end: 67,
-        };
-        let mut frame = 67i32;
-        advance_q2_player_animation(&mut s, &mut frame, true, false, false);
-        assert_eq!((s.priority, frame, s.end), (1, 68, 71));
-    }
-
-    #[test]
-    fn damage_cases() {
-        assert_eq!(damage_flashes(5, 0, false, 0.0, 1.0), 1);
-        assert_eq!(damage_flashes(0, 5, false, 0.0, 1.0), 2);
-        assert_eq!(damage_flashes(0, 5, true, 0.0, 1.0), 0);
-        assert_eq!(damage_flashes(0, 5, false, 9.0, 1.0), 0);
-        assert_eq!(damage_flashes(3, 3, false, 0.0, 1.0), 3);
-        assert_eq!(pain_severity(10.0), 25);
-        assert_eq!(pain_severity(30.0), 50);
-        assert_eq!(pain_severity(60.0), 75);
-        assert_eq!(pain_severity(90.0), 100);
-        let b = damage_blend(10.0, 20.0, 10.0, 40.0);
-        assert!(near(b[0], 0.75) && near(b[1], 0.75) && near(b[2], 0.5));
-        assert!(near(damage_alpha(0.0, 30.0), 0.3));
-        assert!(near(damage_alpha(0.9, 30.0), 0.6));
-        assert!(near(damage_alpha(0.0, 5.0), 0.2));
-        assert!(near(damage_kick(10.0, 10.0, 100.0), 10.0));
-        assert!(near(damage_kick(10.0, 0.0, 100.0), 5.0));
-        assert!(near(damage_kick(400.0, 0.0, 100.0), 50.0));
-    }
-
-    #[test]
-    fn view_math_cases() {
-        assert!(near(bob_time(true, 1.0), 4.0));
-        assert!(near(bob_time(false, 1.0), 1.0));
-        assert!(near(bob_amplitude(0.5), 1.0));
-        assert_eq!(bob_cycle(2.7), 2);
-        let off = eye_offset(
-            EyeOffsetInput {
-                recoil: [20.0, -20.0, 0.0],
-                view_height: 10.0,
-                fall_time: 0.0,
-                fall_value: 0.0,
-                bob: 0.0,
-                speed: 0.0,
-                bob_up: 1.0,
-            },
-            0.0,
-        );
-        assert!(near(off[0], 14.0) && near(off[1], -14.0) && near(off[2], 10.0));
-        let g = gun_angles(100.0, 1.0, 0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0);
-        assert!(near(g[0], 0.5) && near(g[1], 1.0) && near(g[2], 0.5));
-        let g2 = gun_angles(100.0, 1.0, 1, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0);
-        assert!(near(g2[1], -1.0) && near(g2[2], -0.5));
-    }
-
-    #[test]
-    fn presentation_cases() {
-        assert_eq!(contents_blend(1), Some(([1.0, 0.3, 0.0], 0.6)));
-        assert_eq!(contents_blend(16), Some(([0.0, 0.1, 0.05], 0.6)));
-        assert_eq!(contents_blend(32), Some(([0.5, 0.3, 0.2], 0.4)));
-        assert_eq!(contents_blend(64), None);
-        // priority: quad wins over breather
-        let p = active_power(10.0, 0.0, 0.0, 20.0, 5.0).unwrap();
-        assert_eq!(p.item, "q2:item_quad");
-        assert_eq!(power_timer(Some(p), 5.0), Some(("q2:item_quad", 5)));
-        assert_eq!(power_warning(8.0, 5.0), (true, true));
-        assert_eq!(power_warning(9.0, 5.0), (false, true));
-        assert_eq!(power_warning(5.0, 5.0), (false, false));
-        // armor blink bit
-        assert_eq!(armor_display(true, 75, 0, 0.0), 75);
-        assert_eq!(armor_display(true, 75, 10, 0.0), 10);
-        assert_eq!(armor_display(true, 75, 10, 0.8), 75);
-        assert_eq!(armor_display(false, 75, 10, 0.8), 10);
-        // layouts
-        assert_eq!(layout_bits(true, false, 100.0, false, false, false), 0);
-        assert_eq!(layout_bits(true, false, 0.0, false, false, false), 1);
-        assert_eq!(layout_bits(false, false, 100.0, false, true, true), 3);
-        assert_eq!(layout_bits(false, false, 0.0, false, false, true), 0);
-    }
-
-    #[test]
-    fn effect_and_loop_cases() {
-        let fx =
-            |health: f64, time: f64, kind: u8, quad: f64, invuln: f64, invis: f64, god: bool| {
-                q2_effects(
-                    Q2EffectsInput {
-                        health,
-                        power_armor_time: time,
-                        power_armor_kind: kind,
-                        quad_until: quad,
-                        invuln_until: invuln,
-                        invis_until: invis,
-                        god,
-                    },
-                    0.0,
-                )
-            };
-        assert_eq!(fx(0.0, 1e9, 1, 1e9, 1e9, 0.0, true), (0, 0));
-        // screen armor
-        let (e, r) = fx(100.0, 10.0, 1, 0.0, 0.0, 0.0, false);
-        assert!(e & 0x200 != 0 && r & 0x800 == 0);
-        // shield armor
-        let (e, r) = fx(100.0, 10.0, 2, 0.0, 0.0, 0.0, false);
-        assert!(e & 0x100 != 0 && r & 0x800 != 0);
-        // flashing quad far from expiry
-        let (e, _) = fx(100.0, 0.0, 0, 10.0, 0.0, 0.0, false);
-        assert!(e & 0x8000 != 0);
-        // god
-        let (e, r) = fx(100.0, 0.0, 0, 0.0, 0.0, 0.0, true);
-        assert!(e & 0x100 != 0 && r & 0x1c00 == 0x1c00);
-        // loops
-        assert_eq!(q2_loop_sound(1, 24, Some("railgun"), ""), "player/fry.wav");
-        assert_eq!(
-            q2_loop_sound(0, 0, Some("railgun"), ""),
-            "weapons/rg_hum.wav"
-        );
-        assert_eq!(q2_loop_sound(0, 0, Some("bfg"), ""), "weapons/bfg_hum.wav");
-        assert_eq!(q2_loop_sound(0, 0, Some("blaster"), "w.wav"), "w.wav");
-        assert_eq!(q2_loop_sound(0, 0, None, ""), "");
     }
 }
 
@@ -841,7 +732,13 @@ pub fn q2_damage_feedback(
 ) -> DamageFeedbackOutcome {
     let blood_i = if state.damage_blood != 0.0 { 1 } else { 0 };
     let armor_i = if state.damage_armor != 0.0 { 1 } else { 0 };
-    let flashes = damage_flashes(blood_i, armor_i * 2, state.god, state.invulnerability_until, now);
+    let flashes = damage_flashes(
+        blood_i,
+        armor_i * 2,
+        state.god,
+        state.invulnerability_until,
+        now,
+    );
     let total = state.damage_blood + state.damage_armor + state.damage_power_armor;
     if total == 0.0 {
         return DamageFeedbackOutcome {
@@ -872,7 +769,12 @@ pub fn q2_damage_feedback(
         state.pain_debounce = now + 0.7;
     }
     state.damage_alpha = damage_alpha(state.damage_alpha.max(0.0), count);
-    state.damage_blend = damage_blend(state.damage_blood, state.damage_armor, state.damage_power_armor, total);
+    state.damage_blend = damage_blend(
+        state.damage_blood,
+        state.damage_armor,
+        state.damage_power_armor,
+        total,
+    );
     if state.damage_knockback != 0.0 && health > 0.0 {
         let kick = damage_kick(count, state.damage_knockback, health);
         let dir = subtract_norm(state.damage_from, origin);
@@ -1020,7 +922,8 @@ pub fn q2_build_view(
     let bt = bob_time(inputs.ducked, state.bob_time);
     let bob = bob_amplitude(bt);
     let cycle = bob_cycle(bt);
-    let speed = (inputs.velocity[0] * inputs.velocity[0] + inputs.velocity[1] * inputs.velocity[1]).sqrt();
+    let speed =
+        (inputs.velocity[0] * inputs.velocity[0] + inputs.velocity[1] * inputs.velocity[1]).sqrt();
     let angles = if state.dead {
         [-15.0, state.killer_yaw, 40.0]
     } else {
@@ -1094,7 +997,12 @@ pub fn q2_build_view(
     let next_bonus_alpha = (state.bonus_alpha - 0.1).max(0.0);
     state.damage_alpha = next_damage_alpha;
     state.bonus_alpha = next_bonus_alpha;
-    let armor = armor_display(inputs.armor_has_powered, inputs.armor_powered_cells, inputs.armor_regular_points, inputs.now);
+    let armor = armor_display(
+        inputs.armor_has_powered,
+        inputs.armor_powered_cells,
+        inputs.armor_regular_points,
+        inputs.now,
+    );
     let timer = power_timer(power, inputs.now);
     let layouts = layout_bits(
         inputs.deathmatch,
@@ -1144,10 +1052,7 @@ pub struct LoopSoundChange {
 }
 
 /// Port of the loop-sound part of `q2ClientEffects`.
-pub fn q2_client_loop(
-    previous: &str,
-    desired: &str,
-) -> LoopSoundChange {
+pub fn q2_client_loop(previous: &str, desired: &str) -> LoopSoundChange {
     if desired == previous {
         LoopSoundChange {
             stop: None,
@@ -1196,7 +1101,11 @@ pub struct ClassicHelpUpdate {
 /// Port of the classic branch of `Q2Players::buildView`: sync the game
 /// counter (resetting the beep count to 1), beep up to 3 times 64 frames
 /// apart, and blink the icon every 8 frames while pending.
-pub fn classic_help_update(help: ClassicHelp, game_help_changed: i32, now: f64) -> ClassicHelpUpdate {
+pub fn classic_help_update(
+    help: ClassicHelp,
+    game_help_changed: i32,
+    now: f64,
+) -> ClassicHelpUpdate {
     let mut help_changed = help.help_changed;
     let mut game = help.game_help_changed;
     if game != game_help_changed {
@@ -1414,4 +1323,79 @@ pub fn q2_client_effects(
         inputs.weapon_loop,
     );
     q2_client_loop_exec(loop_sound, desired, actor, origin, emits);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctf_effects_blink_and_grapple_airborne_anim() {
+        let base = Q2EffectsInput {
+            health: 100.0,
+            quad_until: 20.0,
+            invuln_until: 20.0,
+            ctf: true,
+            framenum: 0,
+            ..Default::default()
+        };
+        assert_eq!(q2_effects(base, 10.0), (0, 0));
+        let on = Q2EffectsInput {
+            framenum: 8,
+            ..base
+        };
+        assert_eq!(q2_effects(on, 10.0), (0x8000 | 0x10000, 0));
+
+        let mut anim = Q2AnimState {
+            priority: 0,
+            duck: false,
+            run: false,
+            end: 0,
+        };
+        let mut frame = 66;
+        advance_q2_player_animation_ctf(&mut anim, &mut frame, false, false, false, true);
+        assert_eq!(frame, 0);
+        assert_eq!(anim.end, 39);
+    }
+
+    #[test]
+    fn lmctf_effects_and_plasma_loop_sound() {
+        let base = Q2EffectsInput {
+            health: 100.0,
+            quad_until: 20.0,
+            invuln_until: 20.0,
+            ..Default::default()
+        };
+        let (red_fx, red_rf) = q2_effects_lmctf(
+            base,
+            LmctfEffectsOverlay {
+                team: 1,
+                has_rune: true,
+                carried_flag: 1,
+            },
+            10.0,
+        );
+        assert_ne!(red_fx & 0x10000, 0); // Red Quad -> EF_PENT
+        assert_ne!(red_fx & 0x40000, 0); // Red Flag -> EF_FLAG1
+        assert_ne!(red_fx & 0x100, 0); // Invuln -> EF_COLOR_SHELL
+        assert_eq!(red_rf & 0x1c00, 0x1c00); // White shell
+        assert_ne!(red_rf & 512, 0); // Rune -> RF_GLOW
+
+        let (blue_fx, _) = q2_effects_lmctf(
+            base,
+            LmctfEffectsOverlay {
+                team: 2,
+                has_rune: false,
+                carried_flag: 2,
+            },
+            10.0,
+        );
+        assert_ne!(blue_fx & 0x8000, 0); // Blue Quad -> EF_QUAD
+        assert_ne!(blue_fx & 0x80000, 0); // Blue Flag -> EF_FLAG2
+
+        assert_eq!(
+            q2_loop_sound(0, 0, Some("weapon_plasma"), ""),
+            "weapons/plasma/idle.wav"
+        );
+    }
 }

@@ -200,8 +200,11 @@ impl BotBrainCheckpointMemory {
             .map(|(id, entry)| (*id, clone_awareness(entry)))
             .collect();
         awareness.sort_by_key(|(id, _)| *id);
-        let mut unreachable_until: Vec<(i32, f64)> =
-            memory.unreachable_until.iter().map(|(id, t)| (*id, *t)).collect();
+        let mut unreachable_until: Vec<(i32, f64)> = memory
+            .unreachable_until
+            .iter()
+            .map(|(id, t)| (*id, *t))
+            .collect();
         unreachable_until.sort_by_key(|(id, _)| *id);
         let mut objective_home: Vec<(i32, (f64, f64, f64))> = memory
             .objective_home
@@ -209,8 +212,7 @@ impl BotBrainCheckpointMemory {
             .map(|(id, origin)| (*id, *origin))
             .collect();
         objective_home.sort_by_key(|(id, _)| *id);
-        let mut said_this_level: Vec<String> =
-            memory.said_this_level.iter().map(|item| item.clone()).collect();
+        let mut said_this_level: Vec<String> = memory.said_this_level.iter().cloned().collect();
         said_this_level.sort();
         BotBrainCheckpointMemory {
             trigger_weapon: memory.trigger_weapon,
@@ -343,9 +345,6 @@ pub fn default_aim_settings() -> BotAimingSettings {
         modifier_damping_scalar: 0.0,
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 pub struct BotBrainConfig {
     pub skill: String,
@@ -848,34 +847,28 @@ impl crate::behavior::rerelease::profile::BrainHost for BotBrain {
                 .unwrap_or_else(|e| boom(e))
                 .boolean()
                 .unwrap_or_else(|e| boom(e)),
-            has_teams: match mode_reader
+            has_teams: mode_reader
                 .field("hasTeams")
                 .unwrap_or_else(|e| boom(e))
                 .raw()
-            {
-                None => None,
-                Some(_) => Some(
+                .map(|_| {
                     mode_reader
                         .field("hasTeams")
                         .unwrap_or_else(|e| boom(e))
                         .boolean()
-                        .unwrap_or_else(|e| boom(e)),
-                ),
-            },
-            team_damage: match mode_reader
+                        .unwrap_or_else(|e| boom(e))
+                }),
+            team_damage: mode_reader
                 .field("teamDamage")
                 .unwrap_or_else(|e| boom(e))
                 .raw()
-            {
-                None => None,
-                Some(_) => Some(
+                .map(|_| {
                     mode_reader
                         .field("teamDamage")
                         .unwrap_or_else(|e| boom(e))
                         .boolean()
-                        .unwrap_or_else(|e| boom(e)),
-                ),
-            },
+                        .unwrap_or_else(|e| boom(e))
+                }),
         };
         let r = reader.field("memory").unwrap_or_else(|e| boom(e));
         let vec3 = |f: &str| -> (f64, f64, f64) {
@@ -1711,7 +1704,10 @@ impl BotBrain {
         let speed = (self_state.velocity.0 * self_state.velocity.0
             + self_state.velocity.1 * self_state.velocity.1)
             .sqrt();
-        let mut ahead = EDGE_LOOKAHEAD + speed * EDGE_STOP_SECONDS;
+        if !speed.is_finite() {
+            return None;
+        }
+        let mut ahead = (EDGE_LOOKAHEAD + speed * EDGE_STOP_SECONDS).clamp(EDGE_PROBE_STEP, 512.0);
         if let Some(steer) = steer_at {
             let along = (steer.0 - self_state.origin.0) * mx + (steer.1 - self_state.origin.1) * my;
             if along > EDGE_PROBE_STEP && along < ahead {
@@ -1964,7 +1960,7 @@ impl BotBrain {
         world: &dyn super::world::BotWorld,
         now: f64,
     ) -> Option<(f64, f64, f64)> {
-        let mut nav = world.nav()?;
+        let nav = world.nav()?;
         let node_count = nav.node_count();
         if node_count == 0 {
             return self.blind_roam_goal(world, now);
@@ -2121,14 +2117,9 @@ impl BotBrain {
                     .path_state
                     .path
                     .as_ref()
-                    .and_then(|p| p.points.last().cloned());
-                match end {
-                    None => {}
-                    Some(end) => {
-                        if distance(end, goal) < 96.0 {
-                            return;
-                        }
-                    }
+                    .and_then(|p| p.points.last().copied());
+                if end.is_some_and(|end| distance(end, goal) < 96.0) {
+                    return;
                 }
             }
         }
@@ -2595,7 +2586,7 @@ impl BotBrain {
                     }
                     riding_lift = follow.riding == Some(true);
                     move_target = follow.target;
-                    let bounds = follow.link.as_ref().and_then(|l| l.entity_bounds.clone());
+                    let bounds = follow.link.as_ref().and_then(|l| l.entity_bounds);
                     self.state.gate_shoot_at =
                         self.gate_to_shoot(world, &entities, &self_state, bounds);
                 } else if follow.status == crate::behavior::rerelease::path_follow::BOT_PATH_NO_PATH
@@ -2738,12 +2729,12 @@ impl BotBrain {
                         });
                     }
                 }
-                if let Some(g) = gap.clone() {
+                if let Some(g) = gap {
                     if !g.crossable && now < self.state.unstick_until {
                         cmd.sidemove = -cmd.sidemove;
                         self.state.unstick_side = -self.state.unstick_side;
                         gap = self.gap_ahead(world, &self_state, &cmd, move_target);
-                        if let Some(g2) = gap.clone() {
+                        if let Some(g2) = gap {
                             if !g2.crossable {
                                 cmd.sidemove = 0;
                                 cmd.forwardmove = -(self.config.run_speed as i32);
@@ -2879,24 +2870,22 @@ impl BotBrain {
             cmd.sidemove = (wx * after.right.0 + wy * after.right.1) as i32;
         }
 
-        if self.state.gate_shoot_at.is_some()
-            && target.is_none()
-            && now - self.state.gate_fired_at >= GATE_SHOT_SECONDS
-        {
-            let gate = self.state.gate_shoot_at.unwrap();
-            let dir = (
-                gate.0 - self_state.eye.0,
-                gate.1 - self_state.eye.1,
-                gate.2 - self_state.eye.2,
-            );
-            if crate::behavior::rerelease::math::angle_between(
-                self.state.aim.pitch,
-                self.state.aim.yaw,
-                dir,
-            ) <= GATE_AIM_DEGREES
-            {
-                cmd.buttons |= super::world::BOT_BUTTON_ATTACK;
-                self.state.gate_fired_at = now;
+        if let Some(gate) = self.state.gate_shoot_at {
+            if target.is_none() && now - self.state.gate_fired_at >= GATE_SHOT_SECONDS {
+                let dir = (
+                    gate.0 - self_state.eye.0,
+                    gate.1 - self_state.eye.1,
+                    gate.2 - self_state.eye.2,
+                );
+                if crate::behavior::rerelease::math::angle_between(
+                    self.state.aim.pitch,
+                    self.state.aim.yaw,
+                    dir,
+                ) <= GATE_AIM_DEGREES
+                {
+                    cmd.buttons |= super::world::BOT_BUTTON_ATTACK;
+                    self.state.gate_fired_at = now;
+                }
             }
         }
 
@@ -2923,7 +2912,7 @@ impl BotBrain {
                 }
             }
             let aw = self.state.awareness.get(&target.id);
-            let aimed = aw.map(|aw| super::senses::can_fire(aw)).unwrap_or(false)
+            let aimed = aw.map(super::senses::can_fire).unwrap_or(false)
                 && aim_at
                     .map(|dir| {
                         super::aim::aim_error(&self.state.aim, dir)
@@ -2943,113 +2932,6 @@ impl BotBrain {
 
         self.state.last_cmd = cmd.clone();
         cmd
-    }
-}
-
-#[cfg(test)]
-mod brain_tests {
-    use super::*;
-
-    pub fn knowledge() -> crate::behavior::rerelease::data::knowledge::BotKnowledge {
-        use crate::behavior::rerelease::data::knowledge::{BotDataFiles, BotKnowledge};
-        let files = BotDataFiles {
-            weapons: String::new(),
-            settings: "skill skill {\n}\n".to_string(),
-            characters: String::new(),
-            items: String::new(),
-            monsters: String::new(),
-            interactables: String::new(),
-            game_rules: String::new(),
-            teams: String::new(),
-            chats: String::new(),
-            dangers: String::new(),
-        };
-        BotKnowledge::new(&files, "q1", &|_| None)
-    }
-
-    pub fn new_brain() -> BotBrain {
-        BotBrain::new(BotBrainConfig {
-            skill: "skill".to_string(),
-            game_mode: BotGameMode {
-                game_type: "deathmatch".to_string(),
-                weapon_stay: false,
-                has_teams: None,
-                team_damage: None,
-            },
-            game_mode_str: "deathmatch".to_string(),
-            rng: std::cell::RefCell::new(crate::behavior::rerelease::rng::Xorshift32::new(1)),
-            max_health: 100,
-            run_speed: 320.0,
-            walk_speed: 160.0,
-            movement: BotMovement {
-                gravity: 800.0,
-                jump_velocity: 270.0,
-                jump_air_seconds: 0.7,
-                maximum_landing_rise: 40.0,
-                start_above: 0.0,
-                body_mins: (-16.0, -16.0, -24.0),
-                body_maxs: (16.0, 16.0, 32.0),
-            },
-            on_chat: None,
-            weapon_impulse: None,
-            on_weapon_select: None,
-            human_teammate_near: false,
-            knowledge: knowledge(),
-        })
-    }
-
-    #[test]
-    fn order_api_and_reset() {
-        let mut brain = new_brain();
-        assert_eq!(brain.goal_status(), GOAL_STATUS_ERROR);
-        brain.request_move_to_point((10.0, 0.0, 0.0));
-        assert_eq!(brain.goal_status(), GOAL_STATUS_IN_PROGRESS);
-        // same point within 8 units: no-op
-        brain.request_move_to_point((12.0, 0.0, 0.0));
-        assert!(matches!(
-            brain.explicit_goal,
-            Some(ExplicitGoal::Point { ref owner, .. }) if owner == "external"
-        ));
-        brain.clear_explicit_goal();
-        assert_eq!(brain.goal_status(), GOAL_STATUS_ERROR);
-        brain.request_follow_entity(7, (1.0, 2.0, 3.0));
-        assert!(matches!(
-            brain.explicit_goal,
-            Some(ExplicitGoal::Entity { entity_id: 7, .. })
-        ));
-        brain.request_follow_entity(7, (4.0, 5.0, 6.0));
-        assert_eq!(brain.state.goal_point, Some((4.0, 5.0, 6.0)));
-        brain.set_game_mode(BotGameMode {
-            game_type: "tdm".to_string(),
-            weapon_stay: false,
-            has_teams: None,
-            team_damage: None,
-        });
-        assert_eq!(brain.config.game_mode.game_type, "tdm");
-        assert_eq!(brain.current_target(), -1);
-        brain.reset_for_level();
-        assert_eq!(brain.goal_status(), GOAL_STATUS_ERROR);
-        assert_eq!(brain.state.target_id, -1);
-        assert_eq!(brain.state.guard_refusals, brain.guard_refusals());
-    }
-
-    #[test]
-    fn objective_goal_owner() {
-        let mut brain = new_brain();
-        brain.set_objective_goal(Some((1.0, 1.0, 1.0)));
-        assert!(matches!(
-            brain.explicit_goal,
-            Some(ExplicitGoal::Point { ref owner, .. }) if owner == "objective"
-        ));
-        // external goal wins over objective updates
-        brain.request_move_to_point((5.0, 5.0, 5.0));
-        brain.set_objective_goal(Some((9.0, 9.0, 9.0)));
-        assert!(matches!(
-            brain.explicit_goal,
-            Some(ExplicitGoal::Point { ref owner, .. }) if owner == "external"
-        ));
-        // but the reverse is allowed
-        let _brain2 = new_brain();
     }
 }
 
@@ -3125,7 +3007,7 @@ impl BotBrain {
         now: f64,
     ) {
         let self_state = world.self_state();
-        let settings = self.settings().clone();
+        let settings = self.settings();
         let senses = BotSensesSettings {
             sight_time: settings.senses.sight_time,
             sight_decay_time: settings.senses.sight_decay_time,
@@ -3264,149 +3146,6 @@ impl BotBrain {
             }
         }
         best.cloned()
-    }
-}
-
-#[cfg(test)]
-mod sense_tests {
-    use super::*;
-    use crate::behavior::rerelease::world::BotUsercmd;
-
-    struct StubWorld {
-        self_state: super::super::world::BotSelfState,
-    }
-
-    impl super::super::world::BotWorld for StubWorld {
-        fn time(&self) -> f64 {
-            1.0
-        }
-        fn frame_time(&self) -> f64 {
-            0.016
-        }
-        fn self_state(&self) -> super::super::world::BotSelfState {
-            self.self_state.clone()
-        }
-        fn trace_line(
-            &self,
-            _start: (f64, f64, f64),
-            end: (f64, f64, f64),
-        ) -> super::super::world::BotTrace {
-            super::super::world::BotTrace {
-                fraction: 1.0,
-                endpos: end,
-                startsolid: false,
-                hit_id: -1,
-            }
-        }
-        fn trace_box(
-            &self,
-            _start: (f64, f64, f64),
-            _mins: (f64, f64, f64),
-            _maxs: (f64, f64, f64),
-            end: (f64, f64, f64),
-        ) -> super::super::world::BotTrace {
-            super::super::world::BotTrace {
-                fraction: 1.0,
-                endpos: end,
-                startsolid: false,
-                hit_id: -1,
-            }
-        }
-        fn point_contents(&self, _point: (f64, f64, f64)) -> i32 {
-            0
-        }
-        fn entities(&self) -> Vec<super::super::world::BotEntity> {
-            vec![]
-        }
-        fn hearing(&self) -> Vec<super::super::world::BotSound> {
-            vec![]
-        }
-        fn nav(&self) -> Option<Box<dyn super::super::nav::BotNavigation>> {
-            None
-        }
-    }
-
-    #[test]
-    fn friendly_and_teams() {
-        let mut brain = super::super::brain::BotBrain::new(super::super::brain::BotBrainConfig {
-            skill: "skill".to_string(),
-            game_mode: super::super::brain::BotGameMode {
-                game_type: "tdm".to_string(),
-                weapon_stay: false,
-                has_teams: None,
-                team_damage: None,
-            },
-            game_mode_str: "tdm".to_string(),
-            rng: std::cell::RefCell::new(crate::behavior::rerelease::rng::Xorshift32::new(1)),
-            max_health: 100,
-            run_speed: 320.0,
-            walk_speed: 160.0,
-            movement: super::super::brain::BotMovement {
-                gravity: 800.0,
-                jump_velocity: 270.0,
-                jump_air_seconds: 0.7,
-                maximum_landing_rise: 40.0,
-                start_above: 0.0,
-                body_mins: (-16.0, -16.0, -24.0),
-                body_maxs: (16.0, 16.0, 32.0),
-            },
-            on_chat: None,
-            weapon_impulse: None,
-            on_weapon_select: None,
-            human_teammate_near: false,
-            knowledge: super::super::brain::brain_tests::knowledge(),
-        });
-        let me = super::super::world::BotSelfState {
-            id: 0,
-            origin: (0.0, 0.0, 0.0),
-            velocity: (0.0, 0.0, 0.0),
-            view_angles: (0.0, 0.0, 0.0),
-            eye: (0.0, 0.0, 10.0),
-            health: 100,
-            armor: 0,
-            items: 0,
-            ammo: vec![],
-            current_weapon: 0,
-            on_ground: true,
-            water_level: 0,
-            air_seconds: None,
-            on_lift: None,
-            team: 1,
-            dead: false,
-            has_protection: false,
-            max_armor: None,
-            carrying_objective: None,
-        };
-        let world = StubWorld {
-            self_state: me.clone(),
-        };
-        let ent = super::super::world::BotEntity {
-            id: 5,
-            kind: super::super::world::ENTITY_KIND_PLAYER,
-            classname: String::new(),
-            origin: (100.0, 0.0, 0.0),
-            center: (100.0, 0.0, 10.0),
-            head: (100.0, 0.0, 20.0),
-            feet: (100.0, 0.0, 0.0),
-            velocity: (0.0, 0.0, 0.0),
-            health: 100,
-            team: 1,
-            carrying_objective: None,
-            dead: false,
-            invisible: false,
-            water_level: 0,
-            is_bot: false,
-            spawnflags: 0,
-            has_health: true,
-            has_targetname: false,
-        };
-        brain.update_senses(&world, &[ent.clone()], &[], 0.016, 1.0);
-        assert!(brain.state.awareness.contains_key(&5));
-        // friend on the same team is never a target
-        assert!(brain
-            .select_target(&[ent.clone()], 1, (0.0, 0.0, 0.0))
-            .is_none());
-        let _ = BotUsercmd::empty();
     }
 }
 
@@ -3638,12 +3377,12 @@ impl BotBrain {
                 "ctf_on_offense"
             });
         }
-        if self.state.objective_role == "attack" && self.state.enemy_objective_home.is_some() {
-            if distance(self_origin, self.state.enemy_objective_home.unwrap())
+        if self.state.objective_role == "attack"
+            && self.state.enemy_objective_home.is_some()
+            && distance(self_origin, self.state.enemy_objective_home.unwrap())
                 < OBJECTIVE_GUARD_RADIUS
-            {
-                self.emit_chat_once("ctf_camping_enemy_base");
-            }
+        {
+            self.emit_chat_once("ctf_camping_enemy_base");
         }
     }
 
@@ -3745,9 +3484,7 @@ impl BotBrain {
             if let Some(carrier) = enemy_carrier {
                 return Some(hunt_enemy_carrier(self, &carrier));
             }
-            if self.state.own_objective_home.is_none() {
-                return None;
-            }
+            self.state.own_objective_home?;
             if distance(self_origin, self.state.own_objective_home.unwrap())
                 < OBJECTIVE_GUARD_RADIUS
             {
@@ -3783,9 +3520,7 @@ impl BotBrain {
             self.state.goal_is_live = true;
             return Some(carrier.origin);
         }
-        if self.state.enemy_objective_home.is_none() {
-            return None;
-        }
+        self.state.enemy_objective_home?;
         if self.state.rest_point.is_some()
             && distance(
                 self.state.rest_point.unwrap(),

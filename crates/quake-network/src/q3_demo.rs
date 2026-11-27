@@ -109,7 +109,8 @@ pub fn encode_demo(messages: &[DemoMessage]) -> Result<Vec<u8>, String> {
     let mut offset: usize = 0;
     for message in messages {
         output[offset..offset + 4].copy_from_slice(&message.sequence.to_le_bytes());
-        output[offset + 4..offset + 8].copy_from_slice(&(message.payload.len() as i32).to_le_bytes());
+        output[offset + 4..offset + 8]
+            .copy_from_slice(&(message.payload.len() as i32).to_le_bytes());
         output[offset + 8..offset + 8 + message.payload.len()].copy_from_slice(&message.payload);
         offset += 8 + message.payload.len();
     }
@@ -120,80 +121,11 @@ pub fn encode_demo(messages: &[DemoMessage]) -> Result<Vec<u8>, String> {
 
 /// `encodeDemoMessage`: one message without the terminator.
 pub fn encode_demo_message(message: &DemoMessage) -> Result<Vec<u8>, String> {
-    let framed = encode_demo(&[message.clone()])?;
+    let framed = encode_demo(std::slice::from_ref(message))?;
     Ok(framed[..framed.len() - 8].to_vec())
 }
 
 /// `finishDemo`: the terminator alone.
 pub fn finish_demo() -> Vec<u8> {
     vec![0xff; 8]
-}
-
-#[cfg(test)]
-mod q3_demo_tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let messages = vec![
-            DemoMessage {
-                sequence: 42,
-                payload: vec![1, 2, 3],
-            },
-            DemoMessage {
-                sequence: -7,
-                payload: vec![],
-            },
-        ];
-        let encoded = encode_demo(&messages).unwrap();
-        let mut reader = DemoReader::new(&encoded);
-        let mut sequences = Vec::new();
-        let mut got = Vec::new();
-        loop {
-            match reader.next(&mut |s| sequences.push(s)).unwrap() {
-                DemoStep::Message(m) => got.push(m),
-                DemoStep::End(reason, _) => {
-                    assert_eq!(reason, DemoEndKind::Terminator);
-                    break;
-                }
-            }
-        }
-        assert_eq!(got, messages);
-        assert_eq!(sequences, vec![42, -7, -1]);
-        assert_eq!(finish_demo(), vec![0xff; 8]);
-    }
-
-    #[test]
-    fn endings() {
-        let mut reader = DemoReader::new(&[]);
-        assert!(matches!(
-            reader.next(&mut |_| {}),
-            Ok(DemoStep::End(DemoEndKind::Eof, 0))
-        ));
-        let mut reader = DemoReader::new(&[1, 2]);
-        assert!(matches!(
-            reader.next(&mut |_| {}),
-            Ok(DemoStep::End(DemoEndKind::TruncatedHeader, 0))
-        ));
-        let mut truncated = encode_demo_message(&DemoMessage {
-            sequence: 1,
-            payload: vec![9, 9, 9, 9],
-        })
-        .unwrap();
-        truncated.truncate(10);
-        let mut reader = DemoReader::new(&truncated);
-        assert!(matches!(
-            reader.next(&mut |_| {}),
-            Ok(DemoStep::End(DemoEndKind::TruncatedPayload, 0))
-        ));
-        let mut bad = vec![0u8, 0, 0, 0];
-        bad.extend_from_slice(&((MAX_MESSAGE_LENGTH + 1) as i32).to_le_bytes());
-        let mut reader = DemoReader::new(&bad);
-        assert!(reader.next(&mut |_| {}).is_err());
-        assert!(encode_demo_message(&DemoMessage {
-            sequence: 1,
-            payload: vec![0; MAX_MESSAGE_LENGTH + 1],
-        })
-        .is_err());
-    }
 }

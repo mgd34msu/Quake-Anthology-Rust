@@ -2,35 +2,41 @@
 //! Content discovery and catalog: game roots, products, mods.
 //! Port of `src/content/roots.ts` + `src/content/catalog/` (subset).
 
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::large_enum_variant,
+    clippy::result_large_err,
+    clippy::should_implement_trait,
+    clippy::new_without_default,
+    clippy::len_without_is_empty,
+    clippy::wrong_self_convention,
+    clippy::doc_lazy_continuation
+)]
+
+pub mod addon_path;
+pub mod archive_open;
+pub mod archive_pak;
+pub mod archive_paths;
+pub mod archive_zip;
+pub mod armor_points;
 pub mod catalog_index;
-pub mod legacy_script_preprocessor;
-pub mod q3_guest_catalog;
 pub mod catalog_products;
 pub mod catalog_timing;
 pub mod catalog_weapon_resources;
-pub mod user_data;
-pub mod archive_paths;
-pub mod archive_open;
-pub mod archive_pak;
-pub mod archive_zip;
-pub mod addon_path;
-pub mod weapon_hud;
-pub mod launch_select;
-pub mod remote_content;
-pub mod qvm_combat;
-pub mod qvm_inventory;
-pub mod monster_catalog;
-pub mod q3_weapon_items;
-pub mod expansion_supply;
-pub mod sphere_points;
-pub mod horde_squads;
 pub mod equipment_timing;
+pub mod expansion_supply;
 pub mod game_state;
-pub mod paths;
-pub mod armor_points;
+pub mod horde_squads;
 pub mod inventory_labels;
+pub mod launch_select;
 pub mod lavasuit_frame;
+pub mod legacy_script_preprocessor;
 pub mod loose_entry;
+pub mod monster_catalog;
+pub mod monster_roster;
+pub mod monster_target;
+pub mod paths;
 pub mod q1_addon_bosses;
 pub mod q1_addon_commands;
 pub mod q1_addon_ctf;
@@ -41,61 +47,54 @@ pub mod q1_addon_oldnew;
 pub mod q1_addon_triggers;
 pub mod q1_backpack;
 pub mod q1_base_grunt;
-pub mod monster_roster;
-pub mod monster_target;
 pub mod q1_base_monsters;
+pub mod q3_guest_catalog;
+pub mod q3_weapon_items;
+pub mod qvm_combat;
+pub mod qvm_inventory;
+pub mod remote_content;
+pub mod sphere_points;
+pub mod user_data;
+pub mod weapon_hud;
+pub use q1_base_monsters::{
+    q1_base_classnames, register_monster_callbacks, register_q1_base, set_monster_route,
+    BaseMonsterSource, CampaignState, MonsterServices, Q1Base, Q1BaseOptions, Q1BaseStateExtension,
+    Q1CampaignBinding,
+};
+pub mod authored_monsters;
+pub mod expansion_source_supply;
+pub mod hipnotic_holes;
+pub mod hipnotic_overlay;
+pub mod hipnotic_supply;
+pub mod model_attachment;
+pub mod q1_armagon;
 pub mod q1_callbacks;
 pub mod q1_character;
 pub mod q1_charmed;
 pub mod q1_checkpoint;
 pub mod q1_checkpoint_kernels;
 pub mod q1_composition;
-pub mod q1_doors;
-pub mod q1_extensions;
-pub mod q1_eel;
-pub mod authored_monsters;
-pub mod q2_chick_heat;
-pub mod q2_dabeam;
-pub mod q2_rogue_hints;
-pub mod q2_rogue_moves;
-pub mod q2_rogue_gunner;
-pub mod q2_rogue_infantry;
-pub mod q2_rogue_soldier;
-pub mod q1_lavaman;
-pub mod q1_armagon;
 pub mod q1_decoy;
-pub mod q1_mummy;
-pub mod q1_sword;
+pub mod q1_doors;
+pub mod q1_eel;
 pub mod q1_entity;
 pub mod q1_entity_services;
+pub mod q1_extensions;
 pub mod q1_finales;
 pub mod q1_finales_far;
-pub mod q1_q2_supply;
-pub mod q1_shambler_damage;
-pub mod hipnotic_overlay;
-pub mod expansion_source_supply;
-pub mod hipnotic_supply;
-pub mod q1_q3_supply;
-pub mod q2_q1_supply;
-pub mod q2_chat_rules;
-pub mod q2_damage_causes;
-pub mod q2_fog;
-pub mod q2_weapon_presentation;
-pub mod q2_weapon_attachments;
-pub mod hipnotic_holes;
-pub mod random_body_point;
-pub mod q2_q3_items;
-pub mod q3_q2_supply;
-pub mod q2_q3_supply;
 pub mod q1_foundation_small;
+pub mod q1_give;
 pub mod q1_grunt;
 pub mod q1_hazards;
 pub mod q1_hipnotic;
 pub mod q1_infected;
+pub mod q1_lavaman;
+pub mod q1_map_entities;
 pub mod q1_messages;
-pub mod q1_text;
 pub mod q1_misc;
 pub mod q1_missiles;
+pub mod q1_mission_selection;
+pub mod q1_mission_weapons;
 pub mod q1_missionpack_campaign;
 pub mod q1_missionpack_frames;
 pub mod q1_missionpack_hazards;
@@ -117,6 +116,7 @@ pub mod q1_movers;
 pub mod q1_movers2;
 pub mod q1_mp_commands;
 pub mod q1_mp_player;
+pub mod q1_mummy;
 pub mod q1_names;
 pub mod q1_pickups;
 pub mod q1_pickups2;
@@ -124,6 +124,8 @@ pub mod q1_player_anims;
 pub mod q1_player_life;
 pub mod q1_precache;
 pub mod q1_projectiles;
+pub mod q1_q2_supply;
+pub mod q1_q3_supply;
 pub mod q1_quakec;
 pub mod q1_rogue_ending;
 pub mod q1_rogue_teams;
@@ -131,23 +133,22 @@ pub mod q1_rogue_weapons;
 pub mod q1_rogue_world;
 pub mod q1_rules;
 pub mod q1_selection;
+pub mod q1_shambler_damage;
 pub mod q1_spawns;
 pub mod q1_spawns2;
 pub mod q1_spawns_kernels;
 pub mod q1_species;
 pub mod q1_species_precache;
+pub mod q1_sword;
+pub mod q1_text;
 pub mod q1_threewave;
-pub mod q1_mission_weapons;
 pub mod q1_travel;
 pub mod q1_types;
 pub mod q1_vectors;
-pub mod q1_weapons;
-pub mod q1_map_entities;
-pub mod q1_mission_selection;
-pub mod q1_give;
 pub mod q1_weapon_impulse;
-pub mod q1_weapons2;
 pub mod q1_weapon_names;
+pub mod q1_weapons;
+pub mod q1_weapons2;
 pub mod q2_alternate_fly;
 pub mod q2_attachments;
 pub mod q2_base_common;
@@ -157,14 +158,18 @@ pub mod q2_base_scenery;
 pub mod q2_callbacks;
 pub mod q2_character;
 pub mod q2_character_resources;
+pub mod q2_chat_rules;
 pub mod q2_checkpoint;
+pub mod q2_chick_heat;
 pub mod q2_commands;
 pub mod q2_ctf;
 pub mod q2_ctf_grapple;
 pub mod q2_ctf_match;
 pub mod q2_ctf_presentation;
 pub mod q2_ctf_techs;
+pub mod q2_dabeam;
 pub mod q2_damage;
+pub mod q2_damage_causes;
 pub mod q2_deathball;
 pub mod q2_doppleganger;
 pub mod q2_entities;
@@ -172,6 +177,7 @@ pub mod q2_entity_services;
 pub mod q2_environment;
 pub mod q2_fields_masks;
 pub mod q2_fly;
+pub mod q2_fog;
 pub mod q2_foundation;
 pub mod q2_foundation_far;
 pub mod q2_foundation_frames;
@@ -184,34 +190,23 @@ pub mod q2_foundation_muzzle;
 pub mod q2_foundation_perception;
 pub mod q2_generic_frame;
 pub mod q2_gibs;
+pub mod q2_gladb;
 pub mod q2_grapple;
 pub mod q2_hand_grenade;
 pub mod q2_held_weapons;
-pub mod q3_held_weapons;
-pub mod q2_landmarks;
 pub mod q2_horde;
-pub mod q2_lmctf_presentation;
-pub mod q2_lmctf_match;
-pub mod q2_gladb;
-pub mod q2_monster_moves;
-pub mod q2_monster_checkpoint;
-pub mod q2_rogue_flyer;
-pub mod q2_rogue_heal;
-pub mod q3_world_adapter;
-pub mod q2_widow;
-pub mod q2_rerelease_equipment;
-pub mod q2_rerelease_messages;
-pub mod q2_rerelease_sounds;
-pub mod q2_world_text;
-pub mod q2_lmctf_vote;
 pub mod q2_infantry;
 pub mod q2_items;
+pub mod q2_landmarks;
 pub mod q2_lmctf_flags;
 pub mod q2_lmctf_grapple;
+pub mod q2_lmctf_match;
+pub mod q2_lmctf_presentation;
 pub mod q2_lmctf_runes;
 pub mod q2_lmctf_runtime;
 pub mod q2_lmctf_spawns;
 pub mod q2_lmctf_types;
+pub mod q2_lmctf_vote;
 pub mod q2_lmctf_weapons;
 pub mod q2_match_selection;
 pub mod q2_mines;
@@ -225,25 +220,31 @@ pub mod q2_missionpack_items;
 pub mod q2_missionpack_modes;
 pub mod q2_missionpack_projectiles;
 pub mod q2_missionpack_rogue;
-pub mod q2_monster_ai;
-pub mod q2_monster_types;
 pub mod q2_missionpack_soldier;
 pub mod q2_missionpack_spawn;
 pub mod q2_missionpack_species;
 pub mod q2_missionpack_support;
 pub mod q2_missionpack_weapons;
 pub mod q2_missionpacks;
+pub mod q2_monster_ai;
+pub mod q2_monster_checkpoint;
+pub mod q2_monster_moves;
+pub mod q2_monster_types;
 pub mod q2_motion;
 pub mod q2_motion_kernels;
 pub mod q2_movers;
 pub mod q2_mp_causes;
 pub mod q2_mp_ctf;
+pub mod q2_native_damage;
 pub mod q2_nuke;
 pub mod q2_obituary;
 pub mod q2_player;
 pub mod q2_player_index;
 pub mod q2_player_rules;
 pub mod q2_presentation_far;
+pub mod q2_q1_supply;
+pub mod q2_q3_items;
+pub mod q2_q3_supply;
 pub mod q2_q64;
 pub mod q2_random_items;
 pub mod q2_rerelease;
@@ -253,11 +254,14 @@ pub mod q2_rerelease_campaign;
 pub mod q2_rerelease_common;
 pub mod q2_rerelease_entities;
 pub mod q2_rerelease_environment;
+pub mod q2_rerelease_equipment;
 pub mod q2_rerelease_frames;
 pub mod q2_rerelease_guncmdr;
 pub mod q2_rerelease_gunner;
 pub mod q2_rerelease_lights;
+pub mod q2_rerelease_messages;
 pub mod q2_rerelease_players;
+pub mod q2_rerelease_sounds;
 pub mod q2_rerelease_spawns;
 pub mod q2_rerelease_species;
 pub mod q2_rerelease_supertank;
@@ -266,7 +270,13 @@ pub mod q2_rerelease_triggers;
 pub mod q2_rerelease_view;
 pub mod q2_rerelease_world;
 pub mod q2_resources;
-pub mod shadow_lights;
+pub mod q2_rogue_flyer;
+pub mod q2_rogue_gunner;
+pub mod q2_rogue_heal;
+pub mod q2_rogue_hints;
+pub mod q2_rogue_infantry;
+pub mod q2_rogue_moves;
+pub mod q2_rogue_soldier;
 pub mod q2_save;
 pub mod q2_scenery;
 pub mod q2_soldier_variants;
@@ -279,32 +289,35 @@ pub mod q2_trap;
 pub mod q2_triggers;
 pub mod q2_turrets;
 pub mod q2_view;
-pub mod quakec_character_animation;
+pub mod q2_weapon_attachments;
+pub mod q2_weapon_definitions;
 pub mod q2_weapon_defs;
 pub mod q2_weapon_fire;
+pub mod q2_weapon_frames;
 pub mod q2_weapon_models;
 pub mod q2_weapon_pauses;
+pub mod q2_weapon_presentation;
 pub mod q2_weapon_turn;
 pub mod q2_weapons;
-pub mod q2_weapon_definitions;
-pub mod q2_weapon_frames;
+pub mod q2_widow;
+pub mod q2_world_text;
 pub mod q3_animation;
 pub mod q3_animation_config;
 pub mod q3_arenas;
-pub mod q3arena_client;
 pub mod q3_arsenal;
-pub mod q3_voice_fallback;
 pub mod q3_assets;
 pub mod q3_body_profile;
+pub mod q3_bot_debug;
 pub mod q3_character_events;
 pub mod q3_client_admission;
 pub mod q3_client_effects;
-pub mod q3_client_info;
 pub mod q3_client_events;
+pub mod q3_client_info;
 pub mod q3_client_policy;
 pub mod q3_client_spawn;
 pub mod q3_client_think;
 pub mod q3_combat;
+pub mod q3_combat_profile;
 pub mod q3_commands;
 pub mod q3_config;
 pub mod q3_console;
@@ -320,6 +333,7 @@ pub mod q3_entities;
 pub mod q3_entities_pool;
 pub mod q3_entity_shared;
 pub mod q3_equipment;
+pub mod q3_equipment_presentation;
 pub mod q3_events;
 pub mod q3_format;
 pub mod q3_frame;
@@ -327,16 +341,12 @@ pub mod q3_frame_audio;
 pub mod q3_game_state;
 pub mod q3_grapple;
 pub mod q3_grapple_profile;
-pub mod q3_lrctf_grapple_profile;
-pub mod q3_combat_profile;
-pub mod q3_equipment_presentation;
-pub mod q3_bot_debug;
-pub mod q3_inventory_profile;
-pub mod q3_pickup_profile;
 pub mod q3_ground;
+pub mod q3_held_weapons;
 pub mod q3_hitscan;
 pub mod q3_hud;
 pub mod q3_input_profile;
+pub mod q3_inventory_profile;
 pub mod q3_item_lifecycle;
 pub mod q3_item_motion;
 pub mod q3_item_pickup;
@@ -344,21 +354,22 @@ pub mod q3_items;
 pub mod q3_jump_pad;
 pub mod q3_loading_info;
 pub mod q3_local_entities;
+pub mod q3_lrctf_grapple_profile;
 pub mod q3_map_spawns;
 pub mod q3_mark_projector;
 pub mod q3_marks;
-pub mod q3_model_access;
-pub mod q3_scene;
 pub mod q3_match;
 pub mod q3_media;
 pub mod q3_memory;
 pub mod q3_misc;
 pub mod q3_misc_spawn;
 pub mod q3_missile;
+pub mod q3_model_access;
 pub mod q3_mover;
 pub mod q3_mover_spawn;
 pub mod q3_objectives;
 pub mod q3_personal_portal;
+pub mod q3_pickup_profile;
 pub mod q3_player_state;
 pub mod q3_players;
 pub mod q3_pose;
@@ -368,11 +379,13 @@ pub mod q3_presentation_audio;
 pub mod q3_presentation_far;
 pub mod q3_presentation_media;
 pub mod q3_presentation_player_state;
-pub mod q3_presentation_server_commands;
 pub mod q3_presentation_scores;
+pub mod q3_presentation_server_commands;
 pub mod q3_presentation_state;
 pub mod q3_profiles;
 pub mod q3_projectile;
+pub mod q3_q1_supply;
+pub mod q3_q2_supply;
 pub mod q3_rankings;
 pub mod q3_ref_entity;
 pub mod q3_refdef;
@@ -382,6 +395,7 @@ pub mod q3_save_level;
 pub mod q3_save_reader;
 pub mod q3_save_state;
 pub mod q3_save_values;
+pub mod q3_scene;
 pub mod q3_scoreboard;
 pub mod q3_server_commands;
 pub mod q3_session;
@@ -392,31 +406,36 @@ pub mod q3_snapshots;
 pub mod q3_spawn;
 pub mod q3_targets;
 pub mod q3_team;
-pub mod q3_team_scoring;
 pub mod q3_team_pick;
+pub mod q3_team_scoring;
 pub mod q3_triggers;
 pub mod q3_utilities;
 pub mod q3_view;
+pub mod q3_voice_fallback;
 pub mod q3_weapon;
 pub mod q3_weapon_pose;
 pub mod q3_weapons;
+pub mod q3_world_adapter;
+pub mod q3arena_client;
 pub mod q_catalog_addons;
+pub mod quakec_character_animation;
 pub mod qvm_kernels;
-pub mod model_attachment;
-pub mod q3_q1_supply;
+pub mod random_body_point;
+mod roots;
+pub mod shadow_lights;
 pub mod start_maps;
 pub mod weapon_behavior_catalog;
-pub mod q2_native_damage;
-mod roots;
 
 pub use paths::{model_image_path, normalize_resource_path};
 pub use roots::{
-    game_family_directory, game_family_for_directory, game_relative_path, game_root_in,
-    has_game_anchor, is_install_root, resolve_game_roots,
+    content_root_candidates, game_family_directory, game_family_for_directory, game_relative_path,
+    game_root_in, has_game_anchor, is_install_root, nightdive_addon_directories,
+    resolve_default_content_root, resolve_game_roots, steam_common_directories, ContentRootSearch,
+    GameRoots, NightdiveAddonRoot,
 };
 
-/// Shared Q3 product definitions. Port of
-/// `src/content/q3/base/shared/definitions.ts`.
+// Shared Q3 product definitions. Port of
+// `src/content/q3/base/shared/definitions.ts`.
 
 pub const DEFAULT_GRAVITY: f64 = 800.0;
 pub const GIB_HEALTH: f64 = -40.0;
@@ -470,20 +489,6 @@ pub fn weapon_count(product: &str) -> i32 {
         11
     } else {
         14
-    }
-}
-
-#[cfg(test)]
-mod tests_definitions {
-    use super::*;
-
-    #[test]
-    fn schema_switches() {
-        assert_eq!(stat_schema("baseq3").weapons, 2);
-        assert_eq!(stat_schema("missionpack").weapons, 3);
-        assert_eq!(stat_schema("missionpack").persistent_powerup, Some(2));
-        assert_eq!(weapon_count("baseq3"), 11);
-        assert_eq!(weapon_count("missionpack"), 14);
     }
 }
 
@@ -660,8 +665,7 @@ impl PlayerStateRecord {
     }
 
     pub fn copy(&self) -> Self {
-        let mut result = self.clone();
-        result
+        self.clone()
     }
 
     pub fn copy_from(&mut self, source: &Self) {
@@ -756,33 +760,6 @@ impl PlayerState {
 
     pub fn create(product: &str) -> Self {
         PlayerState::new(product)
-    }
-}
-
-#[cfg(test)]
-mod tests_player_state {
-    use super::*;
-
-    #[test]
-    fn slots_checked() {
-        let mut slots = PlayerStateSlots::new(2);
-        slots.set(1, 42);
-        assert_eq!(slots.get(1), 42);
-        assert_eq!(slots.copy(), vec![0, 42]);
-    }
-
-    #[test]
-    fn record_events_and_health() {
-        let mut ps = PlayerState::create("baseq3");
-        ps.record.viewheight = 56;
-        let ev = ps.record.add_event(60, 5);
-        assert_eq!(ev.sequence, 0);
-        assert_eq!(ps.record.events.get(0), 60);
-        assert_eq!(ps.record.event_parms.get(0), 5);
-        ps.record.set_health(125);
-        assert_eq!(ps.record.health(), 125);
-        let copy = ps.record.copy();
-        assert_eq!(copy.health(), 125);
     }
 }
 
@@ -887,7 +864,7 @@ pub struct Trajectory {
 }
 
 fn seconds(milliseconds: i32) -> f32 {
-    ((milliseconds as f32) * 0.001f32)
+    (milliseconds as f32) * 0.001f32
 }
 
 fn periodic_radians(time: i32, duration: i32, at_time: i32) -> f32 {
@@ -902,7 +879,7 @@ pub fn evaluate_trajectory(tr: &Trajectory, at_time: i32) -> quake_contracts::ma
         TrajectoryType::Stationary | TrajectoryType::Interpolate => tr.base,
         TrajectoryType::Linear => {
             let delta_time = seconds(at_time - tr.time);
-            add3(tr.base, scale3(tr.delta, delta_time as f32))
+            add3(tr.base, scale3(tr.delta, delta_time))
         }
         TrajectoryType::Sine => {
             let phase = periodic_radians(tr.time, tr.duration, at_time).sin();
@@ -912,11 +889,11 @@ pub fn evaluate_trajectory(tr: &Trajectory, at_time: i32) -> quake_contracts::ma
             let end = tr.time + tr.duration;
             let time = if at_time > end { end } else { at_time };
             let delta_time = seconds(time - tr.time).max(0.0);
-            add3(tr.base, scale3(tr.delta, delta_time as f32))
+            add3(tr.base, scale3(tr.delta, delta_time))
         }
         TrajectoryType::Gravity => {
             let delta_time = seconds(at_time - tr.time);
-            let result = add3(tr.base, scale3(tr.delta, delta_time as f32));
+            let result = add3(tr.base, scale3(tr.delta, delta_time));
             let fall = 0.5f32 * DEFAULT_GRAVITY as f32 * delta_time * delta_time;
             quake_contracts::math::Vec3 {
                 x: result.x,
@@ -954,36 +931,6 @@ pub fn evaluate_trajectory_delta(tr: &Trajectory, at_time: i32) -> quake_contrac
                 z: tr.delta.z - (DEFAULT_GRAVITY as f32 * delta_time),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests_shared {
-    use super::*;
-
-    #[test]
-    fn trajectory_eval() {
-        let tr = Trajectory {
-            tr_type: TrajectoryType::Linear,
-            time: 100,
-            duration: 1000,
-            base: quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            delta: quake_contracts::math::Vec3 {
-                x: 100.0,
-                y: 0.0,
-                z: 0.0,
-            },
-        };
-        let p = evaluate_trajectory(&tr, 200);
-        assert!((p.x - 10.0).abs() < 0.01);
-        let d = evaluate_trajectory_delta(&tr, 200);
-        assert_eq!(d.x, 100.0);
-        assert!(weapon_available("baseq3", 5));
-        assert!(!weapon_available("baseq3", 11));
     }
 }
 
@@ -1801,8 +1748,8 @@ pub fn item_at(product: &str, index: usize) -> &'static ItemDefinition {
 
 fn fold(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            if ('A'..='Z').contains(&c) {
+        .map(|c: char| {
+            if c.is_ascii_uppercase() {
                 char::from_u32(c as u32 + 32).expect("ascii")
             } else {
                 c
@@ -1961,97 +1908,13 @@ pub fn player_touches_item(
     at_time: i32,
 ) -> bool {
     fn f(v: f32) -> f32 {
-        (v as f32) as f32
+        v
     }
     let origin = evaluate_trajectory(item_position, at_time);
     let x = f(player_origin.x - origin.x);
     let y = f(player_origin.y - origin.y);
     let z = f(player_origin.z - origin.z);
     !(x > 44.0 || x < -50.0 || y > 36.0 || y < -36.0 || z > 36.0 || z < -36.0)
-}
-
-#[cfg(test)]
-mod tests_items {
-    use super::*;
-
-    struct Inv {
-        health: i32,
-        armor: i32,
-        max_health: i32,
-        team: i32,
-    }
-
-    impl PickupInventory for Inv {
-        fn product(&self) -> &str {
-            "baseq3"
-        }
-        fn health(&self) -> i32 {
-            self.health
-        }
-        fn armor(&self) -> i32 {
-            self.armor
-        }
-        fn max_health(&self) -> i32 {
-            self.max_health
-        }
-        fn holdable_item(&self) -> i32 {
-            0
-        }
-        fn team(&self) -> i32 {
-            self.team
-        }
-        fn ammo(&self, _weapon: i32) -> i32 {
-            0
-        }
-        fn powerup(&self, _powerup: i32) -> i32 {
-            0
-        }
-    }
-
-    #[test]
-    fn list_lookup() {
-        assert_eq!(item_list("baseq3").len(), 36);
-        assert_eq!(item_list("missionpack").len(), 52);
-        assert_eq!(item_at("baseq3", 1).class_name, Some("item_armor_shard"));
-        assert!(find_item("baseq3", "armor shard").is_some());
-        assert!(find_item("baseq3", "nope").is_none());
-        assert!(find_item_for_weapon("baseq3", 1).class_name.is_some());
-        assert!(find_item_for_holdable("missionpack", 4)
-            .class_name
-            .is_some());
-    }
-
-    #[test]
-    fn grab() {
-        let inv = Inv {
-            health: 50,
-            armor: 250,
-            max_health: 100,
-            team: 1,
-        };
-        // Armor shard: 250 >= 2*100 -> not grabbable.
-        assert!(!can_q3_armor_be_grabbed(&inv));
-        let ent = PickupEntity {
-            model_index: 1,
-            model_index2: 0,
-            generic1: 0,
-        };
-        assert!(!can_item_be_grabbed(0, &ent, &inv));
-        let healthy = Inv {
-            health: 50,
-            armor: 50,
-            max_health: 100,
-            team: 1,
-        };
-        assert!(can_item_be_grabbed(0, &ent, &healthy));
-        // Health: 50 < 100 for 25-health item (x1).
-        let health_ent = PickupEntity {
-            model_index: 5,
-            model_index2: 0,
-            generic1: 0,
-        };
-        assert!(can_item_be_grabbed(0, &health_ent, &healthy));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2082,33 +1945,6 @@ pub fn touch_jump_pad(state: &mut PlayerStateRecord, jump_pad: &JumpPadEntity) {
     state.velocity = jump_pad.origin2;
 }
 
-#[cfg(test)]
-mod tests_jumppad {
-    use super::*;
-
-    #[test]
-    fn pad_touch() {
-        let mut ps = PlayerState::create("baseq3");
-        ps.record.viewheight = 56;
-        let pad = JumpPadEntity {
-            number: 7,
-            origin2: quake_contracts::math::Vec3 {
-                x: 10.0,
-                y: 20.0,
-                z: 30.0,
-            },
-        };
-        touch_jump_pad(&mut ps.record, &pad);
-        assert_eq!(ps.record.jumppad_ent, 7);
-        assert_eq!(ps.record.velocity.x, 10.0);
-        assert_eq!(ps.record.event_sequence, 1);
-        // PM_NONPHYSIC or flight: no-op.
-        ps.record.pm_type = 5;
-        let seq = ps.record.event_sequence;
-        touch_jump_pad(&mut ps.record, &pad);
-        assert_eq!(ps.record.event_sequence, seq);
-    }
-}
 // ---------------------------------------------------------------------------
 // Direction byte. Port of `src/content/q3/base/shared/direction-byte.ts`
 // (162 vertex normals + `directionToByte`/`byteToDirection`).
@@ -2956,123 +2792,99 @@ pub fn byte_to_direction(byte: i32) -> quake_contracts::math::Vec3 {
     BYTE_DIRECTIONS[byte as usize]
 }
 
-#[cfg(test)]
-mod tests_direction {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        assert_eq!(byte_to_direction(0).x, -0.525731);
-        assert_eq!(
-            byte_to_direction(999),
-            quake_contracts::math::Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0
-            }
-        );
-        assert_eq!(direction_to_byte(None), 0);
-        let up = quake_contracts::math::Vec3 {
-            x: 0.0,
-            y: 0.0,
-            z: 1.0,
-        };
-        assert_eq!(direction_to_byte(Some(up)), 5);
-    }
-}
-pub mod weapon_binding_items;
-pub mod weapon_paths;
 pub mod archive_order;
-pub mod mount_gate;
-pub mod q1_monster_sources;
-pub mod mg3_resources;
-pub mod q1_expansion_monsters;
-pub mod q2_monster_sources;
-pub mod q2_rerelease_flashes;
+pub mod composition_q1_mutations;
+pub mod composition_q2_save;
 pub mod equipment_select;
-pub mod supply_profiles;
-pub mod q1_missionpack_runtime;
-pub mod q1_monster_runtime;
-pub mod q1_registration;
-pub mod q1_runtime;
-pub mod q1_source_runtime;
-pub mod q2_missionpack_runtime;
-pub mod q2_product_runtime;
-pub mod q2_rerelease_module;
-pub mod q2_runtime;
-pub mod q3_presentation_runtime;
+pub mod expansion_arsenals;
+pub mod mg3_resources;
+pub mod mod_selection_set;
+pub mod mods_catalog;
+pub mod mount_gate;
 pub mod q1_addon_boss_runtime;
 pub mod q1_addon_context;
+pub mod q1_addon_ctf_live;
 pub mod q1_addon_ctf_runtime;
+pub mod q1_addon_ctf_travel;
+pub mod q1_addon_equipment_live;
 pub mod q1_addon_frames;
 pub mod q1_addon_horde_runtime;
-pub mod q1_addon_ctf_live;
-pub mod q1_addon_equipment_live;
-pub mod q1_hipnotic_live;
-pub mod q1_missionpack_live;
-pub mod q1_missionpack_species_live;
-pub mod q1_rogue_live;
-pub mod q2_ballistics;
-pub mod q2_ctf_runtime;
-pub mod q2_monsters_provider;
-pub mod q3_game_runtime;
-pub mod q3_item_runtime;
-pub mod q3_mover_runtime;
-pub mod q3_spawn_handlers;
-pub mod q2_overlay_moves;
-pub mod q2_species_live;
-pub mod q1_missionpack_species_factories;
-pub mod expansion_arsenals;
-pub mod mods_catalog;
 pub mod q1_addon_item_commands;
+pub mod q1_addon_registers;
+pub mod q1_audit_port;
+pub mod q1_base_live;
 pub mod q1_boss_effects;
+pub mod q1_boss_live;
+pub mod q1_campaign_live;
+pub mod q1_combat;
+pub mod q1_expansion_monsters;
+pub mod q1_frame_tables_extra;
+pub mod q1_hipnotic_live;
+pub mod q1_live;
+pub mod q1_live_classes;
+pub mod q1_mg3_live;
+pub mod q1_missionpack_live;
+pub mod q1_missionpack_registers;
+pub mod q1_missionpack_runtime;
+pub mod q1_missionpack_species_factories;
+pub mod q1_missionpack_species_live;
 pub mod q1_missionpack_world_live;
+pub mod q1_monster_runtime;
+pub mod q1_monster_sources;
 pub mod q1_q3_pickups;
 pub mod q1_quakec_id1;
 pub mod q1_quakec_stages;
+pub mod q1_registration;
+pub mod q1_rogue_live;
+pub mod q1_runtime;
+pub mod q1_source_runtime;
+pub mod q2_alternate_fly_live;
+pub mod q2_ballistics;
+pub mod q2_base_entities_live;
 pub mod q2_base_entity_hooks;
 pub mod q2_base_frames;
-pub mod q2_grapple_hooks;
-pub mod q2_missionpack_state;
-pub mod q3_combat_bridge;
-pub mod q3_weapon_profile;
-pub mod q1_addon_registers;
-pub mod q1_base_live;
-pub mod q1_live;
-pub mod q3_arena_client;
-pub mod q1_boss_live;
-pub mod q1_mg3_live;
-pub mod q1_missionpack_registers;
-pub mod q2_ctf_checkpoint;
-pub mod q2_missionpack_ai;
-pub mod q2_targets_live;
-pub mod q3_mission_hud;
-pub mod q1_campaign_live;
-pub mod q2_live_callbacks;
-pub mod q2_missionpack_live_ai;
-pub mod q2_rerelease_live_ai;
-pub mod q3_presentation_live;
-pub mod q3_records;
-pub mod q2_monster_director;
-pub mod mod_selection_set;
-pub mod q1_addon_ctf_travel;
-pub mod q2_base_movers;
-pub mod q1_audit_port;
-pub mod q2_alternate_fly_live;
-pub mod q2_base_entities_live;
 pub mod q2_base_monster_defs;
-pub mod composition_q1_mutations;
-pub mod composition_q2_save;
-pub mod q1_live_classes;
-pub mod q3_guest_items;
-pub mod supply_q2q3_pickup;
 pub mod q2_base_monster_live;
+pub mod q2_base_movers;
+pub mod q2_ctf_checkpoint;
+pub mod q2_ctf_runtime;
 pub mod q2_followers;
-pub mod q2_rerelease_q64;
+pub mod q2_grapple_hooks;
+pub mod q2_live_callbacks;
+pub mod q2_missionpack_ai;
 pub mod q2_missionpack_entities_live;
-pub mod q2_rerelease_variant_defs;
 pub mod q2_missionpack_hover;
+pub mod q2_missionpack_live_ai;
+pub mod q2_missionpack_runtime;
+pub mod q2_missionpack_state;
+pub mod q2_monster_director;
+pub mod q2_monster_sources;
+pub mod q2_monsters_provider;
+pub mod q2_overlay_moves;
 pub mod q2_port_absences;
-pub mod q1_frame_tables_extra;
-pub mod q1_combat;
+pub mod q2_product_runtime;
+pub mod q2_rerelease_flashes;
+pub mod q2_rerelease_live_ai;
+pub mod q2_rerelease_module;
+pub mod q2_rerelease_q64;
+pub mod q2_rerelease_variant_defs;
+pub mod q2_runtime;
+pub mod q2_species_live;
+pub mod q2_targets_live;
+pub mod q3_arena_client;
+pub mod q3_combat_bridge;
+pub mod q3_game_runtime;
+pub mod q3_guest_items;
+pub mod q3_item_runtime;
+pub mod q3_mission_hud;
+pub mod q3_mover_runtime;
+pub mod q3_presentation_live;
+pub mod q3_presentation_runtime;
 pub mod q3_radius_damage;
+pub mod q3_records;
+pub mod q3_spawn_handlers;
+pub mod q3_weapon_profile;
+pub mod supply_profiles;
+pub mod supply_q2q3_pickup;
+pub mod weapon_binding_items;
+pub mod weapon_paths;

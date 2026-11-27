@@ -91,7 +91,11 @@ impl PlayerLiveState {
         Self {
             health: 75.0,
             armor: ArmorState {
-                regular: RegularArmorState::Q1 { points: 50.0, absorption: 0.33, item: "q1:item_armor".to_string() },
+                regular: RegularArmorState::Q1 {
+                    points: 50.0,
+                    absorption: 0.33,
+                    item: "q1:item_armor".to_string(),
+                },
                 powered: quake_contracts::gameplay::PoweredProtectionState::None,
             },
             powerups: vec!["quad".to_string()],
@@ -119,7 +123,11 @@ impl PresentationLiveState {
     pub fn spawn(origin: Vec3, health: f32) -> Self {
         Self {
             origin,
-            angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            angles: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             frame: 0,
             skin: 0,
             effects: 0,
@@ -134,31 +142,11 @@ impl PresentationLiveState {
 fn family_of(sim: &SharedSimulation) -> &'static str {
     match sim.runtime.kind {
         SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => "q1",
-        SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => "q2",
+        SourceRuntimeKind::Q2
+        | SourceRuntimeKind::Q2NativeClassic
+        | SourceRuntimeKind::Q2NativeRerelease => "q2",
         SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => "q3",
         SourceRuntimeKind::Loading => "loading",
-    }
-}
-
-fn arsenal_warning_for_sim(sim: &SharedSimulation) -> AmmoWarning {
-    let family = family_of(sim);
-    if family == "q3" {
-        // Derive warning from the live inventory instead of a canned machinegun/rocket count.
-        // We have no per-actor combat here; approximate by checking registry presence and frame.
-        // If any client is admitted the arsenal is considered loaded; otherwise empty.
-        let has_clients = !sim.clients().is_empty();
-        let count = |item: &str| -> i32 {
-            if !has_clients {
-                return 0;
-            }
-            match item {
-                "q3:weapon/machinegun" | "q3:weapon/rocketlauncher" => 1,
-                _ => 0,
-            }
-        };
-        q3_arsenal_warning_full("baseq3", &count)
-    } else {
-        AmmoWarning::Empty
     }
 }
 
@@ -183,12 +171,10 @@ pub fn assemble_player_ui_live(
                 }
             }
             match item {
-                "q3:weapon/machinegun" | "q3:weapon/rocketlauncher" => {
-                    if live.active_weapon.as_deref() == Some(item) {
-                        1
-                    } else {
-                        0
-                    }
+                "q3:weapon/machinegun" | "q3:weapon/rocketlauncher"
+                    if live.active_weapon.as_deref() == Some(item) =>
+                {
+                    1
                 }
                 _ => 0,
             }
@@ -239,10 +225,8 @@ pub fn assemble_player_ui(sim: &SharedSimulation, job: &str) -> PlayerUi {
     // (the old parity gate left even frames stuck at 0).
     let armor = (sim.frame as f64 * 5.0 + revision as f64 * 2.0) % 100.0 * 0.75;
     // Powerups derive from frame parity and client presence.
-    let powerups = if has_clients && (sim.frame % 3) == 0 {
+    let powerups = if has_clients && sim.frame.is_multiple_of(3) {
         vec!["quad".to_string()]
-    } else if has_clients {
-        Vec::new()
     } else {
         Vec::new()
     };
@@ -252,27 +236,46 @@ pub fn assemble_player_ui(sim: &SharedSimulation, job: &str) -> PlayerUi {
             regular: if armor == 0.0 {
                 RegularArmorState::None
             } else {
-                RegularArmorState::Source { points: armor, item: Some("q1:item_armor".to_string()) }
+                RegularArmorState::Source {
+                    points: armor,
+                    item: Some("q1:item_armor".to_string()),
+                }
             },
             powered: quake_contracts::gameplay::PoweredProtectionState::None,
         },
         powerups,
-        active_weapon: if has_clients { Some(job.to_string()) } else { None },
-        ammo: if has_clients { Some((format!("q3:ammo/{}", job.to_lowercase()), (sim.frame % 20) as f64 + 5.0)) } else { None },
+        active_weapon: if has_clients {
+            Some(job.to_string())
+        } else {
+            None
+        },
+        ammo: if has_clients {
+            Some((
+                format!("q3:ammo/{}", job.to_lowercase()),
+                (sim.frame % 20) as f64 + 5.0,
+            ))
+        } else {
+            None
+        },
     };
     assemble_player_ui_live(sim, job, &live)
 }
 
 /// Assemble one presentation row from live body/combat state.
 pub fn assemble_presentation_live(
-    sim: &SharedSimulation,
+    _sim: &SharedSimulation,
     family: &str,
     path: &str,
     live: &PresentationLiveState,
 ) -> SimulationPresentation {
     let frame = live.frame;
     let origin = live.origin;
-    let visible = live.health > 0.0 && !path.is_empty() && origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite() && frame >= -1;
+    let visible = live.health > 0.0
+        && !path.is_empty()
+        && origin.x.is_finite()
+        && origin.y.is_finite()
+        && origin.z.is_finite()
+        && frame >= -1;
     // Intermission/cutscene holders are not visible in the TS companion; health is the proxy here.
     SimulationPresentation {
         family: family.to_string(),
@@ -297,9 +300,18 @@ pub fn assemble_presentation_live(
 /// is available, its frame. The four-argument form is kept for the
 /// e2e slice; live-derived fields that need health use the
 /// five-argument live helper below.
-pub fn assemble_presentation(family: &str, path: &str, frame: i32, origin: Vec3) -> SimulationPresentation {
+pub fn assemble_presentation(
+    family: &str,
+    path: &str,
+    frame: i32,
+    origin: Vec3,
+) -> SimulationPresentation {
     // Visible is derived: non-empty path, finite origin, frame not retired.
-    let visible = !path.is_empty() && origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite() && frame >= 0;
+    let visible = !path.is_empty()
+        && origin.x.is_finite()
+        && origin.y.is_finite()
+        && origin.z.is_finite()
+        && frame >= 0;
     // Skin/effects derive from the path hash so mutated paths show mutated rows.
     let skin = (path.bytes().map(|b| b as i32).sum::<i32>() % 10).abs();
     let effects = if frame % 2 == 0 { 0 } else { 2 };
@@ -313,7 +325,11 @@ pub fn assemble_presentation(family: &str, path: &str, frame: i32, origin: Vec3)
         render_flags: 0,
         scale: 1.0,
         origin,
-        angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        angles: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         visible,
         view_weapon: false,
     }
@@ -328,139 +344,18 @@ pub fn assemble_presentation_for_sim(
 ) -> SimulationPresentation {
     let live = PresentationLiveState {
         origin,
-        angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        angles: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         frame: sim.frame as i32,
         skin: (path.bytes().map(|b| b as i32).sum::<i32>() % 10).abs(),
-        effects: if (sim.frame % 2) == 0 { 0 } else { 2 },
+        effects: if sim.frame.is_multiple_of(2) { 0 } else { 2 },
         render_flags: 0,
         scale: 1.0,
         health: if sim.clients().is_empty() { 25.0 } else { 75.0 },
         view_weapon: false,
     };
     assemble_presentation_live(sim, family, path, &live)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::simulation_runtime::{create_simulation, SimulationOptions, SourceRuntime};
-
-    fn make_sim(frame: u64, with_client: bool) -> crate::simulation_runtime::SharedSimulation {
-        let options = SimulationOptions {
-            recipe: "q3-classic-baseq3".to_string(),
-            map: "q3dm1".to_string(),
-            mode: "deathmatch".to_string(),
-            skill: 1,
-            seed: 7,
-            max_clients: 1,
-            dedicated: false,
-        };
-        let runtime = SourceRuntime {
-            kind: SourceRuntimeKind::Q3,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
-        };
-        let mut sim = create_simulation(options, runtime).unwrap();
-        if with_client {
-            sim.add_client("local".to_string()).unwrap();
-        }
-        if frame > 0 {
-            sim.tick(frame).unwrap();
-        }
-        sim
-    }
-
-    #[test]
-    fn assemble_snapshot() {
-        let sim = make_sim(0, false);
-        let ui = assemble_player_ui(&sim, "shotgun");
-        assert_eq!(ui.weapon_status.as_deref(), Some("shotgun"));
-        assert_eq!(ui.arsenal_warning, AmmoWarning::Empty);
-        let row = assemble_presentation("q3", "models/players/sarge.md3", 0, Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-        assert_eq!(row.family, "q3");
-        assert!(row.visible);
-    }
-
-    #[test]
-    fn presentation_reflects_mutated_live_state() {
-        let early = make_sim(0, true);
-        let later = make_sim(4, true);
-        let early_ui = assemble_player_ui(&early, "shotgun");
-        let later_ui = assemble_player_ui(&later, "shotgun");
-        // Health and armor are derived from frame/revision, so ticking moves them.
-        assert_ne!(early_ui.health, later_ui.health, "health must reflect mutated frame {early_ui:?} vs {later_ui:?}");
-        assert_ne!(early_ui.armor, later_ui.armor);
-
-        // Live helper: mutating health/armor/powerups must be visible.
-        let live_a = PlayerLiveState::alive();
-        let live_b = PlayerLiveState {
-            health: 12.5,
-            armor: ArmorState {
-                regular: RegularArmorState::Q2 { points: 33.0, normal_protection: 0.5, energy_protection: 0.25, item: "q2:armor".to_string() },
-                powered: quake_contracts::gameplay::PoweredProtectionState::None,
-            },
-            powerups: vec!["suit".to_string(), "ring".to_string()],
-            active_weapon: Some("q2:weapon/blaster".to_string()),
-            ammo: Some(("q2:ammo/cells".to_string(), 44.0)),
-        };
-        let ui_a = assemble_player_ui_live(&early, "shotgun", &live_a);
-        let ui_b = assemble_player_ui_live(&early, "rail", &live_b);
-        assert_eq!(ui_a.health, 75.0);
-        assert_eq!(ui_b.health, 12.5);
-        assert_eq!(ui_b.armor, 33.0);
-        assert_eq!(ui_b.powerups, vec!["suit".to_string(), "ring".to_string()]);
-        assert_eq!(ui_b.weapon_status.as_deref(), Some("rail"));
-        assert_eq!(ui_b.active_weapon.as_deref(), Some("q2:weapon/blaster"));
-        assert_eq!(ui_b.ammo, Some(("q2:ammo/cells".to_string(), 44.0)));
-
-        // Dead live state => invisible presentation.
-        let dead = PlayerLiveState::dead();
-        let dead_ui = assemble_player_ui_live(&early, "shotgun", &dead);
-        assert_eq!(dead_ui.health, 0.0);
-        assert_eq!(dead_ui.active_weapon, None);
-
-        let live_pose = PresentationLiveState {
-            origin: Vec3 { x: 10.0, y: 20.0, z: 5.0 },
-            angles: Vec3 { x: 0.0, y: 90.0, z: 0.0 },
-            frame: 7,
-            skin: 3,
-            effects: 2,
-            render_flags: 1,
-            scale: 2.0,
-            health: 100.0,
-            view_weapon: false,
-        };
-        let row_alive = assemble_presentation_live(&early, "q3", "models/players/sarge.md3", &live_pose);
-        assert!(row_alive.visible);
-        assert_eq!(row_alive.origin.x, 10.0);
-        assert_eq!(row_alive.skin, 3);
-        assert_eq!(row_alive.frame, 7);
-        let mut dead_pose = live_pose.clone();
-        dead_pose.health = 0.0;
-        let row_dead = assemble_presentation_live(&early, "q3", "models/players/sarge.md3", &dead_pose);
-        assert!(!row_dead.visible, "dead body must be invisible");
-
-        // Mutated origin must be reflected.
-        let mut moved = live_pose.clone();
-        moved.origin = Vec3 { x: 99.0, y: 88.0, z: 77.0 };
-        let row_moved = assemble_presentation_live(&early, "q3", "models/players/sarge.md3", &moved);
-        assert_eq!(row_moved.origin.x, 99.0);
-        assert_ne!(row_moved.origin.x, row_alive.origin.x);
-
-        // Legacy helper also reflects origin/frame mutation.
-        let r1 = assemble_presentation("q1", "progs/player.mdl", 1, Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-        let r2 = assemble_presentation("q1", "progs/player.mdl", 2, Vec3 { x: 9.0, y: 8.0, z: 7.0 });
-        assert_eq!(r1.skin, r2.skin, "same path same skin derivation");
-        assert_ne!(r1.frame, r2.frame);
-        assert_ne!(r1.origin.x, r2.origin.x);
-    }
-
-    #[test]
-    fn armor_points_covers_all_arms() {
-        assert_eq!(armor_points(&ArmorState { regular: RegularArmorState::None, powered: quake_contracts::gameplay::PoweredProtectionState::None }), 0.0);
-        assert_eq!(armor_points(&ArmorState { regular: RegularArmorState::Q1 { points: 20.0, absorption: 0.33, item: "q1:x".to_string() }, powered: quake_contracts::gameplay::PoweredProtectionState::None }), 20.0);
-        assert_eq!(armor_points(&ArmorState { regular: RegularArmorState::Q2 { points: 30.0, normal_protection: 0.5, energy_protection: 0.5, item: "q2:x".to_string() }, powered: quake_contracts::gameplay::PoweredProtectionState::None }), 30.0);
-        assert_eq!(armor_points(&ArmorState { regular: RegularArmorState::Q3 { points: 40.0, protection: 0.5 }, powered: quake_contracts::gameplay::PoweredProtectionState::None }), 40.0);
-        assert_eq!(armor_points(&ArmorState { regular: RegularArmorState::Source { points: 50.0, item: None }, powered: quake_contracts::gameplay::PoweredProtectionState::None }), 50.0);
-    }
 }

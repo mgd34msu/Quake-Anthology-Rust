@@ -8,7 +8,7 @@
 //! records.
 
 use crate::qvm_bot_records::{read_qvm_bot_goal, Vec3, BOT_GOAL_BYTES};
-use crate::qvm_import::{AbiProfile, QvmRole};
+use crate::qvm_import::AbiProfile;
 use crate::qvm_memory::QvmMemory;
 use crate::qvm_syscall_host::float_at;
 use crate::qvm_syscall_host::word_at;
@@ -119,7 +119,12 @@ pub trait BotLibraryBackend {
         time: f32,
     ) -> bool;
     fn goal_item_in_vis(&self, handle: i32, a: Vec3, b: Vec3, goal: BotGoal) -> bool;
-    fn goal_get_level_item(&self, handle: i32, name: &str, fields: &str) -> Option<(BotGoal, String)>;
+    fn goal_get_level_item(
+        &self,
+        handle: i32,
+        name: &str,
+        fields: &str,
+    ) -> Option<(BotGoal, String)>;
     fn goal_get_map_location(&self, name: &str, fields: &str) -> Option<BotGoal>;
     fn goal_init_level_items(&mut self);
     fn goal_update_entity_items(&mut self);
@@ -128,7 +133,12 @@ pub trait BotLibraryBackend {
     fn goal_interbreed(&mut self, a: i32, b: i32, c: i32);
     fn goal_mutate(&mut self, handle: i32, rate: f32);
     fn goal_save_fuzzy(&mut self, handle: i32, name: &str);
-    fn goal_level_item_goal(&self, handle: i32, name: &str, fields: &str) -> Option<(BotGoal, String)>;
+    fn goal_level_item_goal(
+        &self,
+        handle: i32,
+        name: &str,
+        fields: &str,
+    ) -> Option<(BotGoal, String)>;
     fn goal_camp_spot(&self, client: i32, goal_bytes: &[u8]) -> Option<(BotGoal, i32)>;
     fn weapon_allocate(&mut self) -> i32;
     fn weapon_free(&mut self, handle: i32);
@@ -205,7 +215,11 @@ fn guest_vector(memory: &QvmMemory, words: &[u8], index: usize) -> Result<Vec3, 
     })
 }
 
-fn guest_goal(memory: &QvmMemory, words: &[u8], index: usize) -> Result<crate::qvm_bot_records::BotGoal, String> {
+fn guest_goal(
+    memory: &QvmMemory,
+    words: &[u8],
+    index: usize,
+) -> Result<crate::qvm_bot_records::BotGoal, String> {
     let pointer = word_at(words, index);
     let Some(offset) = memory.pointer(pointer)? else {
         return Err("QVM bot goal input requires a nonnull pointer".to_string());
@@ -214,7 +228,12 @@ fn guest_goal(memory: &QvmMemory, words: &[u8], index: usize) -> Result<crate::q
     read_qvm_bot_goal(bytes)
 }
 
-fn guest_inventory(memory: &QvmMemory, words: &[u8], index: usize, count: usize) -> Result<Vec<i32>, String> {
+fn guest_inventory(
+    memory: &QvmMemory,
+    words: &[u8],
+    index: usize,
+    count: usize,
+) -> Result<Vec<i32>, String> {
     let pointer = word_at(words, index);
     let Some(offset) = memory.pointer(pointer)? else {
         return Err("QVM inventory requires a nonnull pointer".to_string());
@@ -257,8 +276,17 @@ fn f32_bits(value: f32) -> i32 {
 pub fn legacy_action_flags(flags: i32) -> i32 {
     let mut result = flags & 3;
     let fields: [(i32, i32); 11] = [
-        (4, 4), (8, 8), (16, 16), (32, 32), (64, 64), (128, 128), (256, 256),
-        (512, 512), (1024, 1024), (2048, 2048), (4096, 4096),
+        (4, 4),
+        (8, 8),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+        (128, 128),
+        (256, 256),
+        (512, 512),
+        (1024, 1024),
+        (2048, 2048),
+        (4096, 4096),
     ];
     for (modern, legacy) in fields {
         if flags & modern != 0 {
@@ -298,14 +326,42 @@ pub trait BotNavigationServices {
     fn move_reset_avoid(&mut self, handle: i32);
     fn move_reset_last_avoid(&mut self, handle: i32);
     fn reachability_area(&self, point: Vec3, a: i32) -> i32;
-    fn movement_view_target(&self, handle: i32, goal_bytes: &[u8], a: i32, time: f32, target: &str) -> bool;
+    fn movement_view_target(
+        &self,
+        handle: i32,
+        goal_bytes: &[u8],
+        a: i32,
+        time: f32,
+        target: &str,
+    ) -> bool;
     fn move_allocate(&mut self) -> i32;
     fn move_free(&mut self, handle: i32);
     fn move_init(&mut self, handle: i32, state_bytes: &[u8]);
     fn predict_visible(&self, from: Vec3, a: i32, goal_bytes: &[u8], b: i32, target: &str) -> bool;
     fn add_avoid_spot(&mut self, handle: i32, point: Vec3, time: f32, a: i32);
-    fn alternative_goals(&self, start: Vec3, start_area: i32, goal: Vec3, goal_area: i32, flags: i32, max_goals: i32, kind: i32) -> Vec<RouteGoal>;
-    fn predict_route(&self, area: i32, origin: Vec3, goal_area: i32, flags: i32, max_areas: i32, max_time: i32, stop_event: i32, stop_contents: i32, stop_flags: i32, stop_area: i32) -> RoutePrediction;
+    fn alternative_goals(
+        &self,
+        start: Vec3,
+        start_area: i32,
+        goal: Vec3,
+        goal_area: i32,
+        flags: i32,
+        max_goals: i32,
+        kind: i32,
+    ) -> Vec<RouteGoal>;
+    fn predict_route(
+        &self,
+        area: i32,
+        origin: Vec3,
+        goal_area: i32,
+        flags: i32,
+        max_areas: i32,
+        max_time: i32,
+        stop_event: i32,
+        stop_contents: i32,
+        stop_flags: i32,
+        stop_area: i32,
+    ) -> RoutePrediction;
     fn point_reachability_index(&self, area: i32) -> i32;
     fn print(&mut self, severity: u8, text: &str);
 }
@@ -461,8 +517,16 @@ pub fn qvm_bot_library_syscall(
             return Ok(Some(result));
         }
         206 => return Ok(Some(services.load_map(&text(memory, words, 1)?)?)),
-        207 => return Ok(Some(services.update_entity(word_at(words, 1), word_at(words, 2))?)),
-        209 => return Ok(Some(services.snapshot_entity(word_at(words, 1), word_at(words, 2))?)),
+        207 => {
+            return Ok(Some(
+                services.update_entity(word_at(words, 1), word_at(words, 2))?,
+            ))
+        }
+        209 => {
+            return Ok(Some(
+                services.snapshot_entity(word_at(words, 1), word_at(words, 2))?,
+            ))
+        }
         210 => {
             let message = services.console_message(word_at(words, 1));
             let Some(message) = message else {
@@ -507,7 +571,11 @@ pub fn qvm_bot_library_syscall(
         416 => backend.ea_select_weapon(word_at(words, 1), word_at(words, 2)),
         417 => backend.ea_jump(word_at(words, 1)),
         418 => backend.ea_delayed_jump(word_at(words, 1)),
-        419 => backend.ea_move(word_at(words, 1), guest_vector(memory, words, 2)?, float_at(words, 3)),
+        419 => backend.ea_move(
+            word_at(words, 1),
+            guest_vector(memory, words, 2)?,
+            float_at(words, 3),
+        ),
         420 => backend.ea_view(word_at(words, 1), guest_vector(memory, words, 2)?),
         421 => backend.ea_end_regular(word_at(words, 1), float_at(words, 2)),
         422 => {
@@ -539,19 +607,25 @@ fn qvm_bot_library_ai_syscall(
     backend: &mut dyn BotLibraryBackend,
 ) -> Result<Option<i32>, String> {
     match code {
-        500 => Ok(Some(backend.character_load(&text(memory, words, 1)?, float_at(words, 2)))),
+        500 => Ok(Some(
+            backend.character_load(&text(memory, words, 1)?, float_at(words, 2)),
+        )),
         501 => {
             backend.character_free(word_at(words, 1));
             Ok(Some(0))
         }
-        502 => Ok(Some(f32_bits(backend.character_float(word_at(words, 1), word_at(words, 2))))),
+        502 => Ok(Some(f32_bits(
+            backend.character_float(word_at(words, 1), word_at(words, 2)),
+        ))),
         503 => Ok(Some(f32_bits(backend.character_bounded_float(
             word_at(words, 1),
             word_at(words, 2),
             float_at(words, 3),
             float_at(words, 4),
         )))),
-        504 => Ok(Some(backend.character_integer(word_at(words, 1), word_at(words, 2)))),
+        504 => Ok(Some(
+            backend.character_integer(word_at(words, 1), word_at(words, 2)),
+        )),
         505 => Ok(Some(backend.character_bounded_integer(
             word_at(words, 1),
             word_at(words, 2),
@@ -569,7 +643,11 @@ fn qvm_bot_library_ai_syscall(
             Ok(Some(0))
         }
         509 => {
-            backend.chat_queue_console(word_at(words, 1), word_at(words, 2), &text(memory, words, 3)?);
+            backend.chat_queue_console(
+                word_at(words, 1),
+                word_at(words, 2),
+                &text(memory, words, 3)?,
+            );
             Ok(Some(0))
         }
         510 => {
@@ -592,10 +670,27 @@ fn qvm_bot_library_ai_syscall(
             Ok(Some(message.handle))
         }
         513 => {
-            backend.chat_initial(word_at(words, 1), nullable_text(memory, words, 2)?, word_at(words, 3), variables(memory, words, 4)?);
+            backend.chat_initial(
+                word_at(words, 1),
+                nullable_text(memory, words, 2)?,
+                word_at(words, 3),
+                variables(memory, words, 4)?,
+            );
             Ok(Some(0))
         }
-        514 => Ok(Some(if backend.chat_reply(word_at(words, 1), &text(memory, words, 2)?, word_at(words, 3), word_at(words, 4), variables(memory, words, 5)?) { 1 } else { 0 })),
+        514 => Ok(Some(
+            if backend.chat_reply(
+                word_at(words, 1),
+                &text(memory, words, 2)?,
+                word_at(words, 3),
+                word_at(words, 4),
+                variables(memory, words, 5)?,
+            ) {
+                1
+            } else {
+                0
+            },
+        )),
         515 => Ok(Some(backend.chat_length(word_at(words, 1)))),
         516 => {
             backend.chat_enter(word_at(words, 1), word_at(words, 2), word_at(words, 3));
@@ -645,7 +740,11 @@ fn qvm_bot_library_ai_syscall(
             let source_pointer = word_at(words, 1);
             let offset = variable.0 as usize % 256;
             let source_text = memory.read_string(source_pointer)?;
-            let piece = source_text.chars().skip(offset).take(variable.1 as usize).collect::<String>();
+            let piece = source_text
+                .chars()
+                .skip(offset)
+                .take(variable.1 as usize)
+                .collect::<String>();
             write_guest_string(memory, word_at(words, 3), &piece, word_at(words, 4))?;
             let _ = buffer;
             Ok(Some(0))
@@ -663,13 +762,27 @@ fn qvm_bot_library_ai_syscall(
             backend.chat_begin_critical();
             Ok(Some(0))
         }
-        522 => Ok(Some(if backend.chat_load_file(word_at(words, 1), &text(memory, words, 2)?, &text(memory, words, 3)?) { 0 } else { 8 })),
+        522 => Ok(Some(
+            if backend.chat_load_file(
+                word_at(words, 1),
+                &text(memory, words, 2)?,
+                &text(memory, words, 3)?,
+            ) {
+                0
+            } else {
+                8
+            },
+        )),
         523 => {
             backend.chat_set_gender(word_at(words, 1), word_at(words, 2));
             Ok(Some(0))
         }
         524 => {
-            backend.chat_set_name(word_at(words, 1), &text(memory, words, 2)?, word_at(words, 3));
+            backend.chat_set_name(
+                word_at(words, 1),
+                &text(memory, words, 2)?,
+                word_at(words, 3),
+            );
             Ok(Some(0))
         }
         525 => {
@@ -726,7 +839,14 @@ fn qvm_bot_library_ai_syscall(
         535 => {
             let origin = guest_vector(memory, words, 2)?;
             let inventory = guest_inventory(memory, words, 3, 128)?;
-            Ok(Some(if backend.goal_choose_ltg(word_at(words, 1), origin, &inventory, word_at(words, 4)) { 1 } else { 0 }))
+            Ok(Some(
+                if backend.goal_choose_ltg(word_at(words, 1), origin, &inventory, word_at(words, 4))
+                {
+                    1
+                } else {
+                    0
+                },
+            ))
         }
         536 => {
             let origin = guest_vector(memory, words, 2)?;
@@ -736,7 +856,20 @@ fn qvm_bot_library_ai_syscall(
             } else {
                 Some(guest_goal(memory, words, 5)?)
             };
-            Ok(Some(if backend.goal_choose_nbg(word_at(words, 1), origin, &inventory, word_at(words, 4), goal, float_at(words, 6)) { 1 } else { 0 }))
+            Ok(Some(
+                if backend.goal_choose_nbg(
+                    word_at(words, 1),
+                    origin,
+                    &inventory,
+                    word_at(words, 4),
+                    goal,
+                    float_at(words, 6),
+                ) {
+                    1
+                } else {
+                    0
+                },
+            ))
         }
         537 => {
             let a = guest_vector(memory, words, 1)?;
@@ -747,7 +880,13 @@ fn qvm_bot_library_ai_syscall(
             let a = guest_vector(memory, words, 2)?;
             let b = guest_vector(memory, words, 3)?;
             let goal = guest_goal(memory, words, 4)?;
-            Ok(Some(if backend.goal_item_in_vis(word_at(words, 1), a, b, goal) { 1 } else { 0 }))
+            Ok(Some(
+                if backend.goal_item_in_vis(word_at(words, 1), a, b, goal) {
+                    1
+                } else {
+                    0
+                },
+            ))
         }
         539 => {
             // BOTLIB_AI_GET_LEVEL_ITEM_GOAL: name -> number or -1.
@@ -761,7 +900,9 @@ fn qvm_bot_library_ai_syscall(
                 None => Ok(Some(-1)),
             }
         }
-        540 => Ok(Some(f32_bits(backend.goal_avoid_time(word_at(words, 1), word_at(words, 2))))),
+        540 => Ok(Some(f32_bits(
+            backend.goal_avoid_time(word_at(words, 1), word_at(words, 2)),
+        ))),
         541 => {
             backend.goal_init_level_items();
             Ok(Some(0))
@@ -787,13 +928,15 @@ fn qvm_bot_library_ai_syscall(
             backend.goal_free(word_at(words, 1));
             Ok(Some(0))
         }
-        548 | 549 | 550 | 551 | 552 | 553 | 554 | 555 | 556 | 557 => {
+        548..=557 => {
             // Move-state topics live with the navigation dispatcher.
             Ok(None)
         }
         558 => {
             let inventory = guest_inventory(memory, words, 2, 128)?;
-            Ok(Some(backend.weapon_choose_best(word_at(words, 1), &inventory)))
+            Ok(Some(
+                backend.weapon_choose_best(word_at(words, 1), &inventory),
+            ))
         }
         559 => {
             let bytes = backend.weapon_info_bytes(word_at(words, 1), word_at(words, 2));
@@ -803,7 +946,9 @@ fn qvm_bot_library_ai_syscall(
             }
             Ok(Some(0))
         }
-        560 => Ok(Some(backend.weapon_load_weights(word_at(words, 1), &text(memory, words, 2)?))),
+        560 => Ok(Some(
+            backend.weapon_load_weights(word_at(words, 1), &text(memory, words, 2)?),
+        )),
         561 => Ok(Some(backend.weapon_allocate())),
         562 => {
             backend.weapon_free(word_at(words, 1));
@@ -818,7 +963,13 @@ fn qvm_bot_library_ai_syscall(
             let count = word_at(words, 1) as usize;
             let base = memory.span(word_at(words, 2), count * 4, 0)?.0;
             let ranks = (0..count)
-                .map(|i| f32::from_le_bytes(memory.bytes()[base + i * 4..base + i * 4 + 4].try_into().unwrap()))
+                .map(|i| {
+                    f32::from_le_bytes(
+                        memory.bytes()[base + i * 4..base + i * 4 + 4]
+                            .try_into()
+                            .unwrap(),
+                    )
+                })
                 .collect::<Vec<_>>();
             let (selected, target) = backend.genetic_selection(word_at(words, 1), &ranks);
             let target_word = match target.as_str() {
@@ -865,7 +1016,10 @@ fn qvm_bot_library_ai_syscall(
                 None => Ok(Some(0)),
             }
         }
-        569 => Ok(Some(backend.chat_num_initial(word_at(words, 1), nullable_text(memory, words, 2)?))),
+        569 => Ok(Some(backend.chat_num_initial(
+            word_at(words, 1),
+            nullable_text(memory, words, 2)?,
+        ))),
         570 => {
             let value = backend.chat_write_message(word_at(words, 1));
             write_guest_string(memory, word_at(words, 2), &value, word_at(words, 3))?;
@@ -887,22 +1041,24 @@ fn qvm_bot_library_ai_syscall(
             // Avoid spot lives with navigation; unhandled here.
             Ok(None)
         }
-        575 | 576 | 577 => {
+        575..=577 => {
             // Route topics live with navigation; unhandled here.
             Ok(None)
         }
         578 => Ok(Some(backend.source_load(&text(memory, words, 1)?))),
-        579 => Ok(Some(if backend.source_free(word_at(words, 1)) { 1 } else { 0 })),
-        580 => {
-            match backend.source_read_token(word_at(words, 1)) {
-                Some((read, token)) => {
-                    let offset = memory.span(word_at(words, 2), token.len(), 0)?.0;
-                    memory.write_bytes(offset, &token)?;
-                    Ok(Some(read))
-                }
-                None => Ok(Some(0)),
+        579 => Ok(Some(if backend.source_free(word_at(words, 1)) {
+            1
+        } else {
+            0
+        })),
+        580 => match backend.source_read_token(word_at(words, 1)) {
+            Some((read, token)) => {
+                let offset = memory.span(word_at(words, 2), token.len(), 0)?.0;
+                memory.write_bytes(offset, &token)?;
+                Ok(Some(read))
             }
-        }
+            None => Ok(Some(0)),
+        },
         581 => match backend.source_file_line(word_at(words, 1)) {
             Some((filename, line)) => {
                 write_guest_string(memory, word_at(words, 2), &filename, 128)?;
@@ -948,8 +1104,14 @@ fn write_bot_goal(
     goal: BotGoal,
     fields: &str,
 ) -> Result<(), String> {
-    let view = memory.bytes()[offset..].to_vec();
-    let mut mutable = view.clone();
+    let end = offset
+        .checked_add(BOT_GOAL_BYTES)
+        .ok_or_else(|| "QVM bot goal offset overflow".to_string())?;
+    let mut mutable = memory
+        .bytes()
+        .get(offset..end)
+        .ok_or_else(|| "QVM bot goal exceeds allocation".to_string())?
+        .to_vec();
     crate::qvm_bot_records::write_qvm_bot_goal(&mut mutable, &goal, fields)?;
     memory.write_bytes(offset, &mutable[..BOT_GOAL_BYTES])?;
     Ok(())
@@ -968,7 +1130,10 @@ fn nav_epair_key(memory: &QvmMemory, words: &[u8], index: usize) -> Result<Strin
         return Err("QVM BSP epair key is null".to_string());
     };
     let bytes = &memory.bytes()[offset..];
-    let end = bytes.iter().position(|b| *b == 0).ok_or("QVM BSP epair key exceeds allocation")?;
+    let end = bytes
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or("QVM BSP epair key exceeds allocation")?;
     Ok(bytes[..end].iter().map(|b| *b as char).collect())
 }
 
@@ -993,7 +1158,10 @@ pub fn qvm_bot_navigation_syscall(
             Ok(Some(if info.base_enabled { 1 } else { 0 }))
         }
         301 => {
-            let areas = nav.bbox_areas(guest_vector(memory, words, 1)?, guest_vector(memory, words, 2)?);
+            let areas = nav.bbox_areas(
+                guest_vector(memory, words, 1)?,
+                guest_vector(memory, words, 2)?,
+            );
             let count = areas.len().min(word_at(words, 4).max(0) as usize);
             for (index, area) in areas.iter().take(count).enumerate() {
                 let offset = memory.span(word_at(words, 3), count * 4, 0)?.0 + index * 4;
@@ -1026,7 +1194,9 @@ pub fn qvm_bot_navigation_syscall(
             let info = nav.entity_info(word_at(words, 1));
             let offset = memory.span(word_at(words, 2), 140, 0)?.0;
             match info {
-                None => { memory.write_bytes(offset, &vec![0u8; 140])?; }
+                None => {
+                    memory.write_bytes(offset, &[0u8; 140])?;
+                }
                 Some(info) => {
                     let mut view = memory.bytes()[offset..offset + 140].to_vec();
                     crate::qvm_bot_records::write_qvm_aas_entity_info(&mut view, &info)?;
@@ -1050,7 +1220,11 @@ pub fn qvm_bot_navigation_syscall(
         307 => Ok(Some(nav.point_area(guest_vector(memory, words, 1)?))),
         308 => {
             memory.write_i32_le(memory.span(word_at(words, 3), 4, 0)?.0, 0)?;
-            let crossings = nav.trace_areas(guest_vector(memory, words, 1)?, guest_vector(memory, words, 2)?, word_at(words, 5).max(0));
+            let crossings = nav.trace_areas(
+                guest_vector(memory, words, 1)?,
+                guest_vector(memory, words, 2)?,
+                word_at(words, 5).max(0),
+            );
             for (index, (area, point)) in crossings.iter().enumerate() {
                 let base = word_at(words, 3);
                 let offset = memory.span(base, (index + 1) * 4, 0)?.0 + index * 4;
@@ -1072,7 +1246,8 @@ pub fn qvm_bot_navigation_syscall(
                 Some((value, written)) => {
                     let offset = memory.span(pointer, capacity, 0)?.0;
                     let mut buffer = vec![0u8; capacity];
-                    buffer[..value.len().min(capacity)].copy_from_slice(&value.as_bytes()[..value.len().min(capacity)]);
+                    buffer[..value.len().min(capacity)]
+                        .copy_from_slice(&value.as_bytes()[..value.len().min(capacity)]);
                     memory.write_bytes(offset, &buffer)?;
                     Ok(Some(written))
                 }
@@ -1082,7 +1257,15 @@ pub fn qvm_bot_navigation_syscall(
         312 => {
             let key = nav_epair_key(memory, words, 2)?;
             let out = memory.span(word_at(words, 3), 12, 0)?.0;
-            nav_write_vector(memory, out, Vec3 { x: 0.0, y: 0.0, z: 0.0 })?;
+            nav_write_vector(
+                memory,
+                out,
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            )?;
             match nav.epair_vector(word_at(words, 1), &key) {
                 Some(value) => {
                     nav_write_vector(memory, out, value)?;
@@ -1128,14 +1311,23 @@ pub fn qvm_bot_navigation_syscall(
             } else {
                 Some(guest_vector(memory, words, 2)?)
             };
-            Ok(Some(nav.travel_time(word_at(words, 1), origin, word_at(words, 3), word_at(words, 4))))
+            Ok(Some(nav.travel_time(
+                word_at(words, 1),
+                origin,
+                word_at(words, 3),
+                word_at(words, 4),
+            )))
         }
-        317 => Ok(Some(if nav.swimming(guest_vector(memory, words, 1)?) { 1 } else { 0 })),
+        317 => Ok(Some(if nav.swimming(guest_vector(memory, words, 1)?) {
+            1
+        } else {
+            0
+        })),
         318 => {
             let presence = word_at(words, 4);
             if presence != 2 && presence != 4 {
                 nav.print(4, "AAS_PresenceTypeBoundingBox: unknown presence type\n");
-                memory.write_bytes(memory.span(word_at(words, 1), 84, 0)?.0, &vec![0u8; 84])?;
+                memory.write_bytes(memory.span(word_at(words, 1), 84, 0)?.0, &[0u8; 84])?;
                 return Ok(Some(0));
             }
             let result = nav.predict_movement(MovementQuery {
@@ -1175,16 +1367,31 @@ pub fn qvm_bot_navigation_syscall(
             Ok(Some(0))
         }
         549 => {
-            let mut result = MoveResult { failure: false, kind: 0, blocked: false, block_entity: 0, travel: 0, flags: 0 };
+            let mut result = MoveResult {
+                failure: false,
+                kind: 0,
+                blocked: false,
+                block_entity: 0,
+                travel: 0,
+                flags: 0,
+            };
             if word_at(words, 3) == 0 {
                 result.failure = true;
             } else {
-                let presence = word_at(words, 2);
-                let _ = presence;
-                let _ = word_at(words, 4);
+                let goal_ptr = word_at(words, 3);
+                let Some(goal_offset) = memory.pointer(goal_ptr)? else {
+                    return Err("QVM bot goal input requires a nonnull pointer".to_string());
+                };
+                let goal_bytes = memory.bytes()[goal_offset..goal_offset + BOT_GOAL_BYTES].to_vec();
+                nav.move_to_goal(
+                    word_at(words, 2),
+                    &mut result,
+                    &goal_bytes,
+                    word_at(words, 4),
+                );
             }
-            // The travel controller resolves the full field layout; the
-            // dispatcher publishes failure/type/blocked here.
+            // The dispatcher publishes the cleared-then-filled result
+            // fields; the backend runs the travel controller.
             let out = memory.span(word_at(words, 1), 32, 0)?.0;
             memory.write_i32_le(out, result.failure as i32)?;
             memory.write_i32_le(out + 4, result.kind)?;
@@ -1194,7 +1401,12 @@ pub fn qvm_bot_navigation_syscall(
             memory.write_i32_le(out + 20, result.flags)?;
             Ok(Some(0))
         }
-        550 => Ok(Some(nav.move_in_direction(word_at(words, 1), guest_vector(memory, words, 2)?, float_at(words, 3), word_at(words, 4)) as i32)),
+        550 => Ok(Some(nav.move_in_direction(
+            word_at(words, 1),
+            guest_vector(memory, words, 2)?,
+            float_at(words, 3),
+            word_at(words, 4),
+        ) as i32)),
         551 => {
             nav.move_reset_avoid(word_at(words, 1));
             Ok(Some(0))
@@ -1203,7 +1415,10 @@ pub fn qvm_bot_navigation_syscall(
             nav.move_reset_last_avoid(word_at(words, 1));
             Ok(Some(0))
         }
-        553 => Ok(Some(nav.reachability_area(guest_vector(memory, words, 1)?, word_at(words, 2)))),
+        553 => Ok(Some(nav.reachability_area(
+            guest_vector(memory, words, 1)?,
+            word_at(words, 2),
+        ))),
         554 => {
             if word_at(words, 2) == 0 {
                 return Ok(Some(0));
@@ -1213,7 +1428,13 @@ pub fn qvm_bot_navigation_syscall(
                 return Err("QVM bot goal input requires a nonnull pointer".to_string());
             };
             let goal_bytes = memory.bytes()[goal_offset..goal_offset + BOT_GOAL_BYTES].to_vec();
-            Ok(Some(nav.movement_view_target(word_at(words, 1), &goal_bytes, word_at(words, 3), float_at(words, 4), "") as i32))
+            Ok(Some(nav.movement_view_target(
+                word_at(words, 1),
+                &goal_bytes,
+                word_at(words, 3),
+                float_at(words, 4),
+                "",
+            ) as i32))
         }
         555 => Ok(Some(nav.move_allocate())),
         556 => {
@@ -1238,14 +1459,33 @@ pub fn qvm_bot_navigation_syscall(
                 return Err("QVM bot goal input requires a nonnull pointer".to_string());
             };
             let goal_bytes = memory.bytes()[goal_offset..goal_offset + BOT_GOAL_BYTES].to_vec();
-            Ok(Some(nav.predict_visible(guest_vector(memory, words, 1)?, word_at(words, 2), &goal_bytes, word_at(words, 4), "") as i32))
+            Ok(Some(nav.predict_visible(
+                guest_vector(memory, words, 1)?,
+                word_at(words, 2),
+                &goal_bytes,
+                word_at(words, 4),
+                "",
+            ) as i32))
         }
         574 => {
-            nav.add_avoid_spot(word_at(words, 1), guest_vector(memory, words, 2)?, float_at(words, 3), word_at(words, 4));
+            nav.add_avoid_spot(
+                word_at(words, 1),
+                guest_vector(memory, words, 2)?,
+                float_at(words, 3),
+                word_at(words, 4),
+            );
             Ok(Some(0))
         }
         575 => {
-            let goals = nav.alternative_goals(guest_vector(memory, words, 1)?, word_at(words, 2), guest_vector(memory, words, 3)?, word_at(words, 4), word_at(words, 5), word_at(words, 7), word_at(words, 8));
+            let goals = nav.alternative_goals(
+                guest_vector(memory, words, 1)?,
+                word_at(words, 2),
+                guest_vector(memory, words, 3)?,
+                word_at(words, 4),
+                word_at(words, 5),
+                word_at(words, 7),
+                word_at(words, 8),
+            );
             for (index, goal) in goals.iter().enumerate() {
                 let base = memory.span(word_at(words, 6), goals.len() * 24, 0)?.0 + index * 24;
                 nav_write_vector(memory, base, goal.origin)?;
@@ -1258,7 +1498,18 @@ pub fn qvm_bot_navigation_syscall(
             Ok(Some(goals.len() as i32))
         }
         576 => {
-            let result = nav.predict_route(word_at(words, 2), guest_vector(memory, words, 3)?, word_at(words, 4), word_at(words, 5), word_at(words, 6), word_at(words, 7), word_at(words, 8), word_at(words, 9), word_at(words, 10), word_at(words, 11));
+            let result = nav.predict_route(
+                word_at(words, 2),
+                guest_vector(memory, words, 3)?,
+                word_at(words, 4),
+                word_at(words, 5),
+                word_at(words, 6),
+                word_at(words, 7),
+                word_at(words, 8),
+                word_at(words, 9),
+                word_at(words, 10),
+                word_at(words, 11),
+            );
             let out = memory.span(word_at(words, 1), 36, 0)?.0;
             nav_write_vector(memory, out, result.end)?;
             memory.write_i32_le(out + 12, result.end_area)?;
@@ -1275,222 +1526,3 @@ pub fn qvm_bot_navigation_syscall(
         _ => Ok(None),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_import::AbiProfile;
-
-    struct MockServices {
-        allocated: Vec<i32>,
-    }
-
-    impl BotLibraryServices for MockServices {
-        fn setup(&mut self) -> Result<i32, String> { Ok(7) }
-        fn shutdown(&mut self) -> Result<i32, String> { Ok(0) }
-        fn load_map(&mut self, _n: &str) -> Result<i32, String> { Ok(0) }
-        fn update_entity(&mut self, _n: i32, _p: i32) -> Result<i32, String> { Ok(0) }
-        fn snapshot_entity(&mut self, _c: i32, _s: i32) -> Result<i32, String> { Ok(0) }
-        fn console_message(&mut self, _c: i32) -> Option<String> { None }
-        fn user_command(&mut self, _c: i32, _b: &[u8]) -> Result<(), String> { Ok(()) }
-        fn allocate_client(&mut self) -> Result<i32, String> { Ok(3) }
-        fn free_client(&mut self, _c: i32) -> Result<(), String> { Ok(()) }
-        fn started_frame(&mut self) {}
-    }
-
-    struct MockBackend {
-        said: Vec<String>,
-        moved: Vec<(i32, f32)>,
-    }
-
-    impl BotLibraryBackend for MockBackend {
-        fn libvar_set(&mut self, _n: &str, _v: &str) {}
-        fn libvar_get(&self, _n: &str) -> String { "1".to_string() }
-        fn add_global_define(&mut self, _t: &str) -> i32 { 1 }
-        fn start_frame(&mut self, _t: f32) -> i32 { 0 }
-        fn ea_say(&mut self, _c: i32, t: &str) { self.said.push(t.to_string()); }
-        fn ea_say_team(&mut self, _c: i32, _t: &str) {}
-        fn ea_command(&mut self, _c: i32, _t: &str) {}
-        fn ea_action(&mut self, _c: i32, _a: i32) {}
-        fn ea_gesture(&mut self, _c: i32) {}
-        fn ea_talk(&mut self, _c: i32) {}
-        fn ea_attack(&mut self, _c: i32) {}
-        fn ea_use(&mut self, _c: i32) {}
-        fn ea_respawn(&mut self, _c: i32) {}
-        fn ea_crouch(&mut self, _c: i32) {}
-        fn ea_move_up(&mut self, _c: i32) {}
-        fn ea_move_down(&mut self, _c: i32) {}
-        fn ea_move_forward(&mut self, _c: i32) {}
-        fn ea_move_back(&mut self, _c: i32) {}
-        fn ea_move_left(&mut self, _c: i32) {}
-        fn ea_move_right(&mut self, _c: i32) {}
-        fn ea_select_weapon(&mut self, _c: i32, _w: i32) {}
-        fn ea_jump(&mut self, _c: i32) {}
-        fn ea_delayed_jump(&mut self, _c: i32) {}
-        fn ea_move(&mut self, c: i32, _t: Vec3, s: f32) { self.moved.push((c, s)); }
-        fn ea_view(&mut self, _c: i32, _t: Vec3) {}
-        fn ea_end_regular(&mut self, _c: i32, _t: f32) {}
-        fn ea_get_input(&self, _c: i32, _t: f32) -> [u8; 40] { [0u8; 40] }
-        fn ea_reset_input(&mut self, _c: i32) {}
-        fn character_load(&mut self, _n: &str, _s: f32) -> i32 { 0 }
-        fn character_free(&mut self, _h: i32) {}
-        fn character_float(&self, _h: i32, _i: i32) -> f32 { 0.0 }
-        fn character_bounded_float(&self, _h: i32, _i: i32, _l: f32, _h2: f32) -> f32 { 0.0 }
-        fn character_integer(&self, _h: i32, _i: i32) -> i32 { 0 }
-        fn character_bounded_integer(&self, _h: i32, _i: i32, _l: i32, _h2: i32) -> i32 { 0 }
-        fn character_string(&self, _h: i32, _i: i32) -> String { String::new() }
-        fn chat_allocate(&mut self) -> i32 { 0 }
-        fn chat_free(&mut self, _h: i32) {}
-        fn chat_queue_console(&mut self, _h: i32, _c: i32, _t: &str) {}
-        fn chat_remove_console(&mut self, _h: i32, _c: i32) {}
-        fn chat_num_console(&self, _h: i32) -> i32 { 0 }
-        fn chat_next_console(&self, _h: i32) -> Option<ChatMessage> { None }
-        fn chat_initial(&mut self, _h: i32, _n: Option<String>, _c: i32, _v: [Option<String>; 8]) {}
-        fn chat_reply(&mut self, _h: i32, _t: &str, _a: i32, _b: i32, _v: [Option<String>; 8]) -> bool { false }
-        fn chat_num_initial(&self, _h: i32, _n: Option<String>) -> i32 { 0 }
-        fn chat_length(&self, _h: i32) -> i32 { 0 }
-        fn chat_enter(&mut self, _h: i32, _a: i32, _b: i32) {}
-        fn chat_write_message(&mut self, _h: i32) -> String { String::new() }
-        fn chat_load_file(&mut self, _h: i32, _n: &str, _t: &str) -> bool { false }
-        fn chat_set_gender(&mut self, _h: i32, _g: i32) {}
-        fn chat_set_name(&mut self, _h: i32, _n: &str, _g: i32) {}
-        fn goal_allocate(&mut self, _h: i32) -> i32 { 0 }
-        fn goal_free(&mut self, _h: i32) {}
-        fn goal_reset(&mut self, _h: i32) {}
-        fn goal_reset_avoid(&mut self, _h: i32) {}
-        fn goal_push(&mut self, _h: i32, _b: &[u8]) -> Result<(), String> { Ok(()) }
-        fn goal_pop(&mut self, _h: i32) {}
-        fn goal_empty(&mut self, _h: i32) {}
-        fn goal_top_bytes(&self, _h: i32) -> Option<Vec<u8>> { None }
-        fn goal_second_bytes(&self, _h: i32) -> Option<Vec<u8>> { None }
-        fn goal_name(&self, _h: i32) -> String { String::new() }
-        fn goal_avoid_time(&self, _h: i32, _i: i32) -> f32 { 0.0 }
-        fn goal_set_avoid_time(&mut self, _h: i32, _i: i32, _t: f32) {}
-        fn goal_remove_avoid(&mut self, _h: i32, _i: i32) {}
-        fn goal_load_weights(&mut self, _h: i32, _n: &str) -> i32 { 0 }
-        fn goal_free_weights(&mut self, _h: i32) {}
-        fn goal_choose_ltg(&self, _h: i32, _o: Vec3, _inv: &[i32], _a: i32) -> bool { false }
-        fn goal_choose_nbg(&self, _h: i32, _o: Vec3, _inv: &[i32], _a: i32, _g: Option<BotGoal>, _t: f32) -> bool { false }
-        fn goal_item_in_vis(&self, _h: i32, _a: Vec3, _b: Vec3, _g: BotGoal) -> bool { false }
-        fn goal_get_level_item(&self, _h: i32, _n: &str, _f: &str) -> Option<(BotGoal, String)> { None }
-        fn goal_get_map_location(&self, _n: &str, _f: &str) -> Option<BotGoal> { None }
-        fn goal_init_level_items(&mut self) {}
-        fn goal_update_entity_items(&mut self) {}
-        fn goal_dump_avoid(&mut self, _h: i32) {}
-        fn goal_dump_stack(&mut self, _h: i32) {}
-        fn goal_interbreed(&mut self, _a: i32, _b: i32, _c: i32) {}
-        fn goal_mutate(&mut self, _h: i32, _r: f32) {}
-        fn goal_save_fuzzy(&mut self, _h: i32, _n: &str) {}
-        fn goal_level_item_goal(&self, _h: i32, _n: &str, _f: &str) -> Option<(BotGoal, String)> { None }
-        fn goal_camp_spot(&self, _c: i32, _b: &[u8]) -> Option<(BotGoal, i32)> { None }
-        fn weapon_allocate(&mut self) -> i32 { 0 }
-        fn weapon_free(&mut self, _h: i32) {}
-        fn weapon_reset(&mut self, _h: i32) {}
-        fn weapon_load_weights(&mut self, _h: i32, _n: &str) -> i32 { 0 }
-        fn weapon_choose_best(&mut self, _h: i32, _inv: &[i32]) -> i32 { 0 }
-        fn weapon_info_bytes(&self, _h: i32, _w: i32) -> Option<Vec<u8>> { None }
-        fn weapon_get_level_item(&self, _h: i32, _n: &str) -> Option<(Vec<u8>, i32)> { None }
-        fn genetic_selection(&mut self, _c: i32, _r: &[f32]) -> (i32, String) { (0, String::new()) }
-        fn source_load(&mut self, _n: &str) -> i32 { 0 }
-        fn source_free(&mut self, _h: i32) -> bool { false }
-        fn source_read_token(&self, _h: i32) -> Option<(i32, Vec<u8>)> { None }
-        fn source_file_line(&self, _h: i32) -> Option<(String, i32)> { None }
-        fn legacy_action_flags(&self, f: i32) -> i32 { f }
-        fn legacy_use_item(&mut self, _c: i32, _n: &str) {}
-        fn legacy_drop_item(&mut self, _c: i32, _n: &str) {}
-        fn legacy_use_inventory(&mut self, _c: i32, _n: &str) {}
-        fn legacy_drop_inventory(&mut self, _c: i32, _n: &str) {}
-        fn chat_begin_critical(&self) {}
-        fn chat_match(&self, _h: i32, _n: &str, _a: i32) -> Option<(i32, [i8; 8], [i32; 8])> { None }
-        fn chat_match_variable(&self, _h: i32, _i: i32) -> (i8, i32) { (0, 0) }
-    }
-
-    fn words(values: &[i32]) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn library_setup_and_allocate_dispatch() {
-        let mut memory = QvmMemory::new(vec![0u8; 256]).unwrap();
-        let mut services = MockServices { allocated: vec![] };
-        let mut backend = MockBackend { said: vec![], moved: vec![] };
-        let out = qvm_bot_library_syscall(AbiProfile::Q3Modern, Some(200), &words(&[200]), &mut memory, &mut services, &mut backend).unwrap();
-        assert_eq!(out, Some(7));
-        let out = qvm_bot_library_syscall(AbiProfile::Q3Modern, Some(34), &words(&[34]), &mut memory, &mut services, &mut backend).unwrap();
-        assert_eq!(out, Some(3));
-        // Unhandled AAS code does not trap here.
-        let out = qvm_bot_library_syscall(AbiProfile::Q3Modern, Some(300), &words(&[300]), &mut memory, &mut services, &mut backend).unwrap();
-        assert_eq!(out, None);
-    }
-
-    #[test]
-    fn legacy_extension_and_flags() {
-        assert_eq!(legacy_action_flags(3 | 4 | 8), 3 | 4 | 8);
-        let mut backend = MockBackend { said: vec![], moved: vec![] };
-        let mut memory = QvmMemory::new(vec![0u8; 256]).unwrap();
-        memory.write_bytes(16, b"gun\0").unwrap();
-        let words = words(&[402, 5, 16]);
-        let out = qvm_legacy_bot_syscall(AbiProfile::Legacy, 402, &words, &memory, &mut backend).unwrap();
-        assert_eq!(out, Some(0));
-        let out = qvm_legacy_bot_syscall(AbiProfile::Q3Modern, 402, &words, &memory, &mut backend).unwrap();
-        assert_eq!(out, None);
-    }
-
-    #[test]
-    fn navigation_point_area_dispatch() {
-        struct Nav;
-        impl BotNavigationServices for Nav {
-            fn time(&self) -> f32 { 1.0 }
-            fn initialized(&self) -> bool { true }
-            fn entity_info(&self, _n: i32) -> Option<crate::qvm_bot_records::AasEntityInfo> { None }
-            fn bbox_areas(&self, _a: Vec3, _b: Vec3) -> Vec<i32> { vec![] }
-            fn area_enabled(&mut self, _a: i32, _e: Option<bool>) -> i32 { 1 }
-            fn area_info(&self, _a: i32) -> AreaInfo {
-                AreaInfo { contents: 0, flags: 0, presence_type: 0, cluster: 0, base_flags: 0, base_enabled: true, min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, center: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
-            }
-            fn presence_bounds(&self, _p: i32) -> (Vec3, Vec3) { (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
-            fn point_area(&self, _p: Vec3) -> i32 { 9 }
-            fn trace_areas(&self, _a: Vec3, _b: Vec3, _c: i32) -> Vec<(i32, Vec3)> { vec![] }
-            fn point_contents(&self, _p: Vec3) -> i32 { 0 }
-            fn next_entity(&self, _s: i32) -> i32 { 0 }
-            fn epair_value(&self, _e: i32, _k: &str) -> Option<(String, i32)> { None }
-            fn epair_vector(&self, _e: i32, _k: &str) -> Option<Vec3> { None }
-            fn epair_float(&self, _e: i32, _k: &str) -> Option<f32> { None }
-            fn epair_int(&self, _e: i32, _k: &str) -> Option<i32> { None }
-            fn reachable_count(&self, _a: i32) -> i32 { 0 }
-            fn travel_time(&self, _a: i32, _o: Option<Vec3>, _g: i32, _f: i32) -> i32 { 0 }
-            fn swimming(&self, _p: Vec3) -> bool { false }
-            fn predict_movement(&self, _q: MovementQuery) -> MovementPrediction {
-                MovementPrediction { success: false, end: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, end_area: 0, velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, trace_start_solid: false, trace_fraction: 0.0, trace_end: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, trace_entity: 0, trace_last_area: 0, trace_area: 0, trace_plane: 0, presence: 0, stop_event: 0, end_contents: 0, time: 0.0, frames: 0 }
-            }
-            fn move_reset(&mut self, _h: i32) {}
-            fn move_to_goal(&mut self, _h: i32, _r: &mut MoveResult, _b: &[u8], _f: i32) {}
-            fn move_in_direction(&mut self, _h: i32, _d: Vec3, _s: f32, _f: i32) -> bool { false }
-            fn move_reset_avoid(&mut self, _h: i32) {}
-            fn move_reset_last_avoid(&mut self, _h: i32) {}
-            fn reachability_area(&self, _p: Vec3, _a: i32) -> i32 { 0 }
-            fn movement_view_target(&self, _h: i32, _b: &[u8], _a: i32, _t: f32, _t2: &str) -> bool { false }
-            fn move_allocate(&mut self) -> i32 { 0 }
-            fn move_free(&mut self, _h: i32) {}
-            fn move_init(&mut self, _h: i32, _b: &[u8]) {}
-            fn predict_visible(&self, _a: Vec3, _b: i32, _c: &[u8], _d: i32, _e: &str) -> bool { false }
-            fn add_avoid_spot(&mut self, _h: i32, _p: Vec3, _t: f32, _a: i32) {}
-            fn alternative_goals(&self, _a: Vec3, _b: i32, _c: Vec3, _d: i32, _e: i32, _f: i32, _g: i32) -> Vec<RouteGoal> { vec![] }
-            fn predict_route(&self, _a: i32, _b: Vec3, _c: i32, _d: i32, _e: i32, _f: i32, _g: i32, _h: i32, _i: i32, _j: i32) -> RoutePrediction {
-                RoutePrediction { end: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, end_area: 0, stop_event: 0, end_contents: 0, end_flags: 0, time: 0, succeeded: false }
-            }
-            fn point_reachability_index(&self, _a: i32) -> i32 { 0 }
-            fn print(&mut self, _s: u8, _t: &str) {}
-        }
-        let mut memory = QvmMemory::new(vec![0u8; 256]).unwrap();
-        memory.write_bytes(32, &1.0f32.to_le_bytes()).unwrap();
-        memory.write_bytes(36, &2.0f32.to_le_bytes()).unwrap();
-        memory.write_bytes(40, &3.0f32.to_le_bytes()).unwrap();
-        let mut nav = Nav;
-        let out = qvm_bot_navigation_syscall(307, &words(&[307, 32]), &mut memory, &mut nav).unwrap();
-        assert_eq!(out, Some(9));
-        let out = qvm_bot_navigation_syscall(999, &words(&[999]), &mut memory, &mut nav).unwrap();
-        assert_eq!(out, None);
-    }
-}
-

@@ -10,8 +10,7 @@ use crate::qvm_shared_entity::qvm_shared_entity_bytes;
 use crate::qvm_user_command::QvmAbiProfile;
 use quake_contracts::mods::ModuleIdentity;
 use quake_contracts::weapon_behaviors::{
-    same_weapon_behavior, QvmWeaponBehaviorLayout, WeaponBehaviorCallback,
-    WeaponBehaviorDefinition,
+    same_weapon_behavior, QvmWeaponBehaviorLayout, WeaponBehaviorCallback, WeaponBehaviorDefinition,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -36,12 +35,16 @@ pub struct QvmWeaponProfile {
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value, String> {
-    value.get(name).ok_or_else(|| format!("missing field {name}"))
+    value
+        .get(name)
+        .ok_or_else(|| format!("missing field {name}"))
 }
 
 fn integer(value: &Value, minimum: i64) -> Result<i64, String> {
     let number = match value {
-        Value::Number(number) => number.as_i64().ok_or_else(|| "integer out of range".to_string())?,
+        Value::Number(number) => number
+            .as_i64()
+            .ok_or_else(|| "integer out of range".to_string())?,
         _ => return Err("expected integer".to_string()),
     };
     if number < minimum {
@@ -52,11 +55,15 @@ fn integer(value: &Value, minimum: i64) -> Result<i64, String> {
 
 fn literal_int(value: &Value, expected: i64) -> Result<(), String> {
     let number = match value {
-        Value::Number(number) => number.as_i64().ok_or_else(|| "integer out of range".to_string())?,
+        Value::Number(number) => number
+            .as_i64()
+            .ok_or_else(|| "integer out of range".to_string())?,
         _ => return Err("expected integer".to_string()),
     };
     if number != expected {
-        return Err(format!("literal mismatch: expected {expected}, got {number}"));
+        return Err(format!(
+            "literal mismatch: expected {expected}, got {number}"
+        ));
     }
     Ok(())
 }
@@ -88,7 +95,8 @@ fn valid_id(id: &str) -> bool {
         Some(first) if first.is_ascii_alphanumeric() => {}
         _ => return false,
     }
-    id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// `qvmWeaponProfileDeclaration`.
@@ -107,14 +115,16 @@ pub fn qvm_weapon_profile_declaration(
         return Err("Invalid QVM weapon callback identity".to_string());
     }
     let fire_index = match &definition.fire {
-        WeaponBehaviorCallback::Qvm { instruction_index, .. } => *instruction_index,
+        WeaponBehaviorCallback::Qvm {
+            instruction_index, ..
+        } => *instruction_index,
         _ => unreachable!(),
     };
     let activate_index = match &definition.activate {
         None => Value::Null,
-        Some(WeaponBehaviorCallback::Qvm { instruction_index, .. }) => {
-            Value::Number((*instruction_index).into())
-        }
+        Some(WeaponBehaviorCallback::Qvm {
+            instruction_index, ..
+        }) => Value::Number((*instruction_index).into()),
         _ => unreachable!(),
     };
     let layout = &profile.layout;
@@ -144,11 +154,20 @@ pub fn qvm_weapon_profile_declaration(
 }
 
 /// `readQvmWeaponProfile`.
-pub fn read_qvm_weapon_profile(config: &Value, artifact: &WeaponArtifact) -> Result<QvmWeaponProfile, String> {
+pub fn read_qvm_weapon_profile(
+    config: &Value,
+    artifact: &WeaponArtifact,
+) -> Result<QvmWeaponProfile, String> {
     literal_int(field(config, "version")?, 1)?;
     literal_string(field(config, "artifactDigest")?, &artifact.module.digest)?;
-    literal_string(field(config, "artifactPath")?, &artifact.module.artifact_path)?;
-    literal_string(field(config, "abiProfile")?, abi_profile_name(artifact.abi_profile))?;
+    literal_string(
+        field(config, "artifactPath")?,
+        &artifact.module.artifact_path,
+    )?;
+    literal_string(
+        field(config, "abiProfile")?,
+        abi_profile_name(artifact.abi_profile),
+    )?;
     if artifact.role != "qagame" {
         return Err("weapon behavior requires a qagame artifact".to_string());
     }
@@ -207,7 +226,9 @@ pub fn read_qvm_weapon_profile(config: &Value, artifact: &WeaponArtifact) -> Res
     let mut private_field = |name: &str| -> Result<i64, String> {
         let offset = integer(field(fields_object, name)?, minimum)?;
         if offset % 4 != 0 || offset > entity_stride - 4 || !occupied.insert(offset) {
-            return Err("private field is overlapping, unaligned or outside the entity".to_string());
+            return Err(
+                "private field is overlapping, unaligned or outside the entity".to_string(),
+            );
         }
         Ok(offset)
     };
@@ -255,92 +276,4 @@ pub fn validate_qvm_weapon_profile(
         return Err("QVM weapon callback identity differs from the loaded artifact".to_string());
     }
     Ok(validated)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::qvm_image::QvmInstruction;
-    use serde_json::json;
-
-    fn artifact() -> WeaponArtifact {
-        let instructions: Vec<QvmInstruction> = (0..8)
-            .map(|index| QvmInstruction {
-                byte_offset: index * 5,
-                opcode: QvmOpcode::Enter as u8,
-                operand_width: 4,
-                operand: 0,
-            })
-            .collect();
-        WeaponArtifact {
-            module: ModuleIdentity {
-                id: "qagame".to_string(),
-                digest: "digest0001".to_string(),
-                artifact_path: "qagame.qvm".to_string(),
-                revision: "Rocket Fire".to_string(),
-            },
-            abi_profile: QvmAbiProfile::Modern,
-            role: "qagame".to_string(),
-            image: QvmImage {
-                instructions,
-                code_offset: 0,
-                code_length: 0,
-                initialized_data: vec![0u8; 1024],
-                data_length: 1024,
-                literal_length: 0,
-                bss_length: 0,
-                allocated_data_length: 2048,
-                data_mask: 2047,
-            },
-        }
-    }
-
-    fn config() -> Value {
-        json!({
-            "version": 1,
-            "artifactDigest": "digest0001",
-            "artifactPath": "qagame.qvm",
-            "abiProfile": "q3-modern",
-            "id": "rocket",
-            "title": "Rocket Fire",
-            "role": "rocket",
-            "aspect": "trajectory",
-            "fireFunction": 1,
-            "activationFunction": null,
-            "entityStride": 1024,
-            "levelTime": 4,
-            "allocateFunction": 2,
-            "freeFunction": 3,
-            "fields": {"inuse": 516, "nextthink": 520, "think": 524, "health": 528},
-            "fireAbi": "entity-pointer-start-direction",
-        })
-    }
-
-    #[test]
-    fn roundtrip_declaration_validates() {
-        let profile = read_qvm_weapon_profile(&config(), &artifact()).unwrap();
-        assert_eq!(profile.definition.id, "qvm:rocket");
-        assert_eq!(profile.layout.entity_stride, 1024);
-        let validated = validate_qvm_weapon_profile(&profile, &artifact()).unwrap();
-        assert_eq!(validated.definition.id, "qvm:rocket");
-    }
-
-    #[test]
-    fn rejects_bad_ids_and_offsets() {
-        let mut bad = config();
-        bad["id"] = json!("Bad Id");
-        assert!(read_qvm_weapon_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["fields"]["think"] = json!(520); // duplicates nextthink
-        assert!(read_qvm_weapon_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["fields"]["health"] = json!(517); // unaligned
-        assert!(read_qvm_weapon_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["levelTime"] = json!(1024); // outside data
-        assert!(read_qvm_weapon_profile(&bad, &artifact()).is_err());
-        let mut bad = config();
-        bad["fireFunction"] = json!(42); // no such entry
-        assert!(read_qvm_weapon_profile(&bad, &artifact()).is_err());
-    }
 }

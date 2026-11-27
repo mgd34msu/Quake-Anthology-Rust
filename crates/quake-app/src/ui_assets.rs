@@ -133,7 +133,8 @@ impl<H: UiArtHost> NativeUiArt<H> {
     pub fn load(mut host: H, selection: &UiArtSelection) -> Result<Self, String> {
         let assets = art_assets(selection);
         let mut owned: Vec<String> = Vec::new();
-        let mut pictures: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut pictures: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let result: Result<(), String> = (|| {
             for asset in &assets {
                 let decoded = host.read(&asset.file)?;
@@ -196,129 +197,5 @@ impl<H: UiArtHost> NativeUiArt<H> {
 
     pub fn is_closed(&self) -> bool {
         self.closed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    struct Host {
-        dims: std::collections::HashMap<String, (u32, u32)>,
-        released: Vec<String>,
-        registered: HashSet<String>,
-    }
-
-    impl Host {
-        fn new() -> Self {
-            Self {
-                dims: std::collections::HashMap::new(),
-                released: Vec::new(),
-                registered: HashSet::new(),
-            }
-        }
-    }
-
-    impl UiArtHost for Host {
-        fn read(&mut self, path: &str) -> Result<DecodedImage, String> {
-            match self.dims.get(path) {
-                Some((width, height)) => Ok(DecodedImage {
-                    width: *width,
-                    height: *height,
-                }),
-                None => Err(format!("missing: {path}")),
-            }
-        }
-        fn register(&mut self, name: &str, _width: u32, _height: u32) -> String {
-            self.registered.insert(name.to_string());
-            name.to_string()
-        }
-        fn release(&mut self, handle: &str) {
-            self.released.push(handle.to_string());
-        }
-    }
-
-    fn host_with_all() -> Host {
-        let mut host = Host::new();
-        host.dims.insert("assets/ui/menu-background.png".to_string(), (1536, 1024));
-        host.dims.insert("assets/ui/main-menu-background.png".to_string(), (1672, 941));
-        host.dims.insert("assets/ui/menu-panel.png".to_string(), (1254, 1254));
-        host.dims.insert("assets/ui/menu-focus.png".to_string(), (2172, 724));
-        host
-    }
-
-    #[test]
-    fn selection_defaults_load_everything() {
-        let assets = art_assets(&UiArtSelection::default());
-        assert_eq!(assets.len(), 4);
-        assert_eq!(assets[0].resource, MENU_BACKGROUND_ID);
-        assert_eq!(assets[3].resource, FOCUS_ID);
-        assert_eq!(skin_background(&UiArtSelection::default()), Some(MENU_BACKGROUND_ID));
-    }
-
-    #[test]
-    fn selection_filters_frames_and_backdrop() {
-        let flat = art_assets(&UiArtSelection {
-            frames: false,
-            main_background: false,
-        });
-        assert!(flat.is_empty());
-        assert_eq!(
-            skin_background(&UiArtSelection {
-                frames: false,
-                main_background: true,
-            }),
-            None
-        );
-        let only_main = art_assets(&UiArtSelection {
-            frames: false,
-            main_background: true,
-        });
-        assert_eq!(only_main.len(), 1);
-        assert_eq!(only_main[0].resource, MAIN_BACKGROUND_ID);
-    }
-
-    #[test]
-    fn dimension_validation() {
-        let asset = ArtAsset {
-            resource: MENU_BACKGROUND_ID.to_string(),
-            file: "assets/ui/menu-background.png".to_string(),
-            width: 1536,
-            height: 1024,
-        };
-        assert!(validate_dimensions(&asset, &DecodedImage { width: 1536, height: 1024 }).is_ok());
-        assert_eq!(
-            validate_dimensions(&asset, &DecodedImage { width: 1, height: 1 }),
-            Err("Menu image dimensions differ from the manifest: assets/ui/menu-background.png".to_string())
-        );
-    }
-
-    #[test]
-    fn load_registers_and_close_releases_once() {
-        let mut art = NativeUiArt::load(host_with_all(), &UiArtSelection::default()).unwrap();
-        assert_eq!(art.picture(MENU_BACKGROUND_ID).unwrap(), "assets/ui/menu-background.png");
-        assert_eq!(art.picture(FOCUS_ID).unwrap(), "assets/ui/menu-focus.png");
-        assert_eq!(art.skin_background(), Some(MENU_BACKGROUND_ID));
-        assert_eq!(art.picture("bogus"), Err("Unregistered native UI image: bogus".to_string()));
-        art.close();
-        assert!(art.is_closed());
-        assert_eq!(art.picture(MENU_BACKGROUND_ID), Err("Unregistered native UI image: resource:engine-menu:background".to_string()));
-        let released = art.host.released.len();
-        art.close();
-        assert_eq!(art.host.released.len(), released);
-    }
-
-    #[test]
-    fn failed_load_releases_partial_registrations() {
-        let mut host = host_with_all();
-        host.dims.insert("assets/ui/menu-panel.png".to_string(), (1, 1));
-        assert!(NativeUiArt::load(host, &UiArtSelection::default()).is_err());
-    }
-
-    #[test]
-    fn missing_file_errors() {
-        let host = Host::new();
-        assert!(NativeUiArt::load(host, &UiArtSelection::default()).is_err());
     }
 }

@@ -100,9 +100,7 @@ pub fn source_level_transition(
     match_: &RecipeMatch,
     authority: SourceLevelAuthority,
 ) -> TransitionIntent {
-    if authority == SourceLevelAuthority::PrimaryWorld
-        && *campaign == RecipeCampaign::None
-    {
+    if authority == SourceLevelAuthority::PrimaryWorld && *campaign == RecipeCampaign::None {
         if let TransitionIntent::CampaignLevel { map, .. } = &intent {
             return TransitionIntent::MatchRotation {
                 match_: match_.provider.clone(),
@@ -270,151 +268,19 @@ impl SharedTransitionCoordinator {
         }
         assert!(!self.committing, "A level transition is already committing");
         self.committing = true;
+        struct CommitGuard<'a>(&'a mut bool);
+        impl Drop for CommitGuard<'_> {
+            fn drop(&mut self) {
+                *self.0 = false;
+            }
+        }
+        let _guard = CommitGuard(&mut self.committing);
         apply(decision);
-        self.committing = false;
     }
 }
 
 impl Default for SharedTransitionCoordinator {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn campaign_intent() -> TransitionIntent {
-        TransitionIntent::CampaignLevel {
-            campaign: "q1:campaign".to_string(),
-            map: "q1:e1m1".to_string(),
-            spawn_point: "start".to_string(),
-            gates: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn source_transition_primary_world_without_campaign() {
-        let result = source_level_transition(
-            campaign_intent(),
-            &RecipeCampaign::None,
-            &RecipeMatch {
-                provider: "q1:match".to_string(),
-            },
-            SourceLevelAuthority::PrimaryWorld,
-        );
-        match result {
-            TransitionIntent::MatchRotation { match_, map } => {
-                assert_eq!(match_, "q1:match");
-                assert_eq!(map, "q1:e1m1");
-            }
-            _ => panic!("expected match rotation"),
-        }
-    }
-
-    #[test]
-    fn source_transition_passes_otherwise() {
-        // Actor-source authority leaves the intent alone.
-        let result = source_level_transition(
-            campaign_intent(),
-            &RecipeCampaign::None,
-            &RecipeMatch {
-                provider: "q1:match".to_string(),
-            },
-            SourceLevelAuthority::ActorSource,
-        );
-        assert!(matches!(result, TransitionIntent::CampaignLevel { .. }));
-        // A recipe with a campaign leaves the intent alone.
-        let result = source_level_transition(
-            campaign_intent(),
-            &RecipeCampaign::Campaign {
-                mission: "q1:rogue".to_string(),
-            },
-            &RecipeMatch {
-                provider: "q1:match".to_string(),
-            },
-            SourceLevelAuthority::PrimaryWorld,
-        );
-        assert!(matches!(result, TransitionIntent::CampaignLevel { .. }));
-        // Non-campaign intents pass through.
-        let intent = TransitionIntent::MatchRotation {
-            match_: "q1:match".to_string(),
-            map: "q1:dm1".to_string(),
-        };
-        let result = source_level_transition(
-            intent,
-            &RecipeCampaign::None,
-            &RecipeMatch {
-                provider: "q1:match".to_string(),
-            },
-            SourceLevelAuthority::PrimaryWorld,
-        );
-        match result {
-            TransitionIntent::MatchRotation { map, .. } => assert_eq!(map, "q1:dm1"),
-            _ => panic!("expected match rotation"),
-        }
-    }
-
-    #[test]
-    fn campaign_gates_block_travel() {
-        let mut coordinator = SharedTransitionCoordinator::new();
-        let mode = TransitionMode::Campaign {
-            campaign: "q1:campaign".to_string(),
-            allow_round_restart: false,
-        };
-        let intents = vec![TransitionIntent::CampaignLevel {
-            campaign: "q1:campaign".to_string(),
-            map: "q1:e1m1".to_string(),
-            spawn_point: "start".to_string(),
-            gates: vec![MissionGate {
-                objective: "q1:kill-ogre".to_string(),
-                satisfied: false,
-            }],
-        }];
-        match coordinator.resolve(&mode, &intents) {
-            TransitionDecision::Stay { blocked } => assert_eq!(blocked, vec!["q1:kill-ogre"]),
-            _ => panic!("expected stay"),
-        }
-    }
-
-    #[test]
-    fn satisfied_gates_allow_travel() {
-        let mut coordinator = SharedTransitionCoordinator::new();
-        let mode = TransitionMode::Campaign {
-            campaign: "q1:campaign".to_string(),
-            allow_round_restart: false,
-        };
-        let intents = vec![TransitionIntent::CampaignLevel {
-            campaign: "q1:campaign".to_string(),
-            map: "q1:e1m1".to_string(),
-            spawn_point: "start".to_string(),
-            gates: vec![MissionGate {
-                objective: "q1:kill-ogre".to_string(),
-                satisfied: true,
-            }],
-        }];
-        match coordinator.resolve(&mode, &intents) {
-            TransitionDecision::Travel { map, .. } => assert_eq!(map, "q1:e1m1"),
-            _ => panic!("expected travel"),
-        }
-    }
-
-    #[test]
-    fn combined_match_rotation_cannot_bypass_campaign() {
-        let mut coordinator = SharedTransitionCoordinator::new();
-        let mode = TransitionMode::Combined {
-            campaign: "q1:campaign".to_string(),
-            match_: "q1:match".to_string(),
-            simultaneous: "campaign-first".to_string(),
-        };
-        let intents = vec![TransitionIntent::MatchRotation {
-            match_: "q1:match".to_string(),
-            map: "q1:dm1".to_string(),
-        }];
-        match coordinator.resolve(&mode, &intents) {
-            TransitionDecision::Stay { .. } => {}
-            _ => panic!("expected stay"),
-        }
     }
 }

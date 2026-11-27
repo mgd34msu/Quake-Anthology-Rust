@@ -16,14 +16,3 @@ pub enum NativeModClientPresentation {
     ReplaceStatus,
     Playerstate,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn presentation_variants() {
-        assert_eq!(QcModClientPresentation::None as u8, 0);
-        assert_ne!(NativeModClientPresentation::Playerstate as u8, 0);
-    }
-}

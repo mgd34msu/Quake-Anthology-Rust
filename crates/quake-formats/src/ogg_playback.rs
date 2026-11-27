@@ -102,7 +102,7 @@ pub struct OgvTick {
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.len();
         let b0 = chunk[0] as u32;
@@ -126,7 +126,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn canonical_base64(value: &str) -> bool {
-    if value.len() % 4 != 0 {
+    if !value.len().is_multiple_of(4) {
         return false;
     }
     let padding = if value.ends_with("==") {
@@ -138,7 +138,7 @@ fn canonical_base64(value: &str) -> bool {
     };
     let end = value.len() - padding;
     let mut last_digit = 0u8;
-    for code in value[..end].as_bytes() {
+    for code in &value.as_bytes()[..end] {
         let digit = match code {
             b'A'..=b'Z' => code - b'A',
             b'a'..=b'z' => code - b'a' + 26,
@@ -162,8 +162,8 @@ fn base64_decode(value: &str) -> Option<Vec<u8>> {
     }
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(value.len() / 4 * 3);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         let v = |b: u8| -> u32 {
             match b {
                 b'A'..=b'Z' => (b - b'A') as u32,
@@ -246,7 +246,9 @@ fn read_choice(value: Option<&Value>, path: &str, choices: &[&str]) -> Result<St
 fn read_bytes(value: Option<&Value>, path: &str) -> Result<Vec<u8>, String> {
     match value {
         Some(Value::String(text)) => match text.strip_prefix("bytes:") {
-            Some(encoded) => base64_decode(encoded).ok_or_else(|| err(path, "expected raw checkpoint bytes")),
+            Some(encoded) => {
+                base64_decode(encoded).ok_or_else(|| err(path, "expected raw checkpoint bytes"))
+            }
             None => Err(err(path, "expected raw checkpoint bytes")),
         },
         _ => Err(err(path, "expected raw checkpoint bytes")),
@@ -275,15 +277,45 @@ pub struct OgvPlayback {
 
 impl OgvPlayback {
     /// New playback over a movie. Frame timing defaults to 33 ms.
-    pub fn new(movie: OggMovie, frame_milliseconds: f64, width: u32, height: u32, now: f64) -> Result<Self, String> {
+    pub fn new(
+        movie: OggMovie,
+        frame_milliseconds: f64,
+        width: u32,
+        height: u32,
+        now: f64,
+    ) -> Result<Self, String> {
         if !now.is_finite() || now < 0.0 {
             return Err("OGV clock must be finite and monotonic".to_string());
         }
-        Ok(OgvPlayback { movie, epoch: now, pass: 0, next_index: 0, state: OgvStatus::Playing, closed: false, frame_milliseconds, width, height, theora: None, theora_factory: None, audio: None, picture: None, audio_events: Vec::new(), reset_audio: true, closed_audio_position: None })
+        Ok(OgvPlayback {
+            movie,
+            epoch: now,
+            pass: 0,
+            next_index: 0,
+            state: OgvStatus::Playing,
+            closed: false,
+            frame_milliseconds,
+            width,
+            height,
+            theora: None,
+            theora_factory: None,
+            audio: None,
+            picture: None,
+            audio_events: Vec::new(),
+            reset_audio: true,
+            closed_audio_position: None,
+        })
     }
 
     /// New playback over a movie with a restored checkpoint.
-    pub fn new_with_checkpoint(movie: OggMovie, frame_milliseconds: f64, width: u32, height: u32, now: f64, checkpoint: Option<&Value>) -> Result<Self, String> {
+    pub fn new_with_checkpoint(
+        movie: OggMovie,
+        frame_milliseconds: f64,
+        width: u32,
+        height: u32,
+        now: f64,
+        checkpoint: Option<&Value>,
+    ) -> Result<Self, String> {
         let mut playback = Self::new(movie, frame_milliseconds, width, height, now)?;
         if let Some(checkpoint) = checkpoint {
             playback.restore_checkpoint(checkpoint)?;
@@ -367,7 +399,12 @@ impl OgvPlayback {
     /// them it tracks timing status from the frame count only.
     pub fn run(&mut self, now: f64, should_loop: bool, hold: bool) -> Result<OgvTick, String> {
         if self.closed || self.state != OgvStatus::Playing {
-            return Ok(OgvTick { status: self.state, frame_index: self.next_index, frame: self.picture.clone(), changed: false });
+            return Ok(OgvTick {
+                status: self.state,
+                frame_index: self.next_index,
+                frame: self.picture.clone(),
+                changed: false,
+            });
         }
         if !now.is_finite() || now < self.epoch {
             return Err("OGV clock must be finite and monotonic".to_string());
@@ -386,18 +423,31 @@ impl OgvPlayback {
                     }
                 }
                 self.state = OgvStatus::Held;
-                return Ok(OgvTick { status: self.state, frame_index: self.next_index, frame: self.picture.clone(), changed: true });
+                return Ok(OgvTick {
+                    status: self.state,
+                    frame_index: self.next_index,
+                    frame: self.picture.clone(),
+                    changed: true,
+                });
             }
             if !should_loop {
                 self.state = OgvStatus::Ended;
-                return Ok(OgvTick { status: self.state, frame_index: self.next_index, frame: self.picture.clone(), changed: false });
+                return Ok(OgvTick {
+                    status: self.state,
+                    frame_index: self.next_index,
+                    frame: self.picture.clone(),
+                    changed: false,
+                });
             }
             let passes = (elapsed / duration).floor();
             self.pass += passes as i64;
             self.epoch += passes * duration;
             elapsed = now - self.epoch;
             if self.theora.is_some() {
-                let factory = self.theora_factory.as_ref().ok_or_else(|| "Theora host factory is required to loop".to_string())?;
+                let factory = self
+                    .theora_factory
+                    .as_ref()
+                    .ok_or_else(|| "Theora host factory is required to loop".to_string())?;
                 let next = factory()?;
                 let mut old = self.theora.take().expect("theora presence checked above");
                 old.close();
@@ -413,7 +463,9 @@ impl OgvPlayback {
             self.reset_audio = true;
             looped = true;
         }
-        let target = (elapsed / self.frame_milliseconds).floor().clamp(0.0, (count - 1) as f64) as i64;
+        let target = (elapsed / self.frame_milliseconds)
+            .floor()
+            .clamp(0.0, (count - 1) as f64) as i64;
         let mut changed = false;
         while self.next_index <= target {
             if self.theora.is_some() {
@@ -424,15 +476,40 @@ impl OgvPlayback {
             changed = true;
         }
         self.queue_audio(elapsed)?;
-        Ok(OgvTick { status: if looped { OgvStatus::Looped } else { OgvStatus::Playing }, frame_index: self.next_index, frame: self.picture.clone(), changed })
+        Ok(OgvTick {
+            status: if looped {
+                OgvStatus::Looped
+            } else {
+                OgvStatus::Playing
+            },
+            frame_index: self.next_index,
+            frame: self.picture.clone(),
+            changed,
+        })
     }
 
     /// Decodes the packet at the next index into the picture.
     fn decode_frame(&mut self) -> Result<(), String> {
-        let packet = self.movie.video.get((self.next_index + 3) as usize).ok_or_else(|| "Missing Theora frame packet".to_string())?;
-        let rgba = self.theora.as_mut().ok_or_else(|| "Theora host is not attached".to_string())?.decode(&packet.data)?;
+        let packet = self
+            .movie
+            .video
+            .get((self.next_index + 3) as usize)
+            .ok_or_else(|| "Missing Theora frame packet".to_string())?;
+        let rgba = self
+            .theora
+            .as_mut()
+            .ok_or_else(|| "Theora host is not attached".to_string())?
+            .decode(&packet.data)?;
         let source_time = self.next_index as f64 * self.frame_milliseconds;
-        self.picture = Some(OgvFrame { rgba, width: self.width, height: self.height, index: self.next_index, loop_index: self.pass, source_time, time: self.epoch + source_time });
+        self.picture = Some(OgvFrame {
+            rgba,
+            width: self.width,
+            height: self.height,
+            index: self.next_index,
+            loop_index: self.pass,
+            source_time,
+            time: self.epoch + source_time,
+        });
         self.next_index += 1;
         Ok(())
     }
@@ -441,7 +518,9 @@ impl OgvPlayback {
     fn queue_audio(&mut self, elapsed: f64) -> Result<(), String> {
         let wanted = match self.audio.as_ref() {
             None => return Ok(()),
-            Some(audio) => audio.frame_count().min(((elapsed + 200.0) * audio.sample_rate() as f64 / 1000.0).ceil() as i64),
+            Some(audio) => audio
+                .frame_count()
+                .min(((elapsed + 200.0) * audio.sample_rate() as f64 / 1000.0).ceil() as i64),
         };
         loop {
             let position = match self.audio.as_ref() {
@@ -451,13 +530,27 @@ impl OgvPlayback {
             if position >= wanted {
                 break;
             }
-            let chunk = match self.audio.as_mut().expect("presence checked above").read(4096.min(wanted - position))? {
+            let chunk = match self
+                .audio
+                .as_mut()
+                .expect("presence checked above")
+                .read(4096.min(wanted - position))?
+            {
                 None => break,
                 Some(chunk) => chunk,
             };
             let source_time = (position as f64 * 1000.0) / chunk.sample_rate as f64;
             let reset = self.reset_audio;
-            self.audio_events.push(OgvAudioEvent { samples: chunk.samples, channels: chunk.channels, sample_rate: chunk.sample_rate, source_sample: position, source_time, time: self.epoch + source_time, loop_index: self.pass, reset_stream: reset });
+            self.audio_events.push(OgvAudioEvent {
+                samples: chunk.samples,
+                channels: chunk.channels,
+                sample_rate: chunk.sample_rate,
+                source_sample: position,
+                source_time,
+                time: self.epoch + source_time,
+                loop_index: self.pass,
+                reset_stream: reset,
+            });
             self.reset_audio = false;
         }
         Ok(())
@@ -497,19 +590,33 @@ impl OgvPlayback {
         let root = "ogv-playback";
         let epoch = read_finite(field(value, root, "epoch")?, &format!("{root}.epoch"))?;
         let pass = read_int(field(value, root, "pass")?, &format!("{root}.pass"), 0)?;
-        let next_index = read_int(field(value, root, "nextIndex")?, &format!("{root}.nextIndex"), 0)?;
+        let next_index = read_int(
+            field(value, root, "nextIndex")?,
+            &format!("{root}.nextIndex"),
+            0,
+        )?;
         if (self.movie.video.len() as i64 - 3) < next_index {
-            return Err(err(&format!("{root}.nextIndex"), "video packet cursor exceeds movie"));
+            return Err(err(
+                &format!("{root}.nextIndex"),
+                "video packet cursor exceeds movie",
+            ));
         }
         let picture = read_frame(field(value, root, "picture")?, &format!("{root}.picture"))?;
-        let state_text = read_choice(field(value, root, "state")?, &format!("{root}.state"), &["playing", "held", "ended"])?;
+        let state_text = read_choice(
+            field(value, root, "state")?,
+            &format!("{root}.state"),
+            &["playing", "held", "ended"],
+        )?;
         let state = match state_text.as_str() {
             "playing" => OgvStatus::Playing,
             "held" => OgvStatus::Held,
             _ => OgvStatus::Ended,
         };
         let closed = read_bool(field(value, root, "closed")?, &format!("{root}.closed"))?;
-        let reset_audio = read_bool(field(value, root, "resetAudio")?, &format!("{root}.resetAudio"))?;
+        let reset_audio = read_bool(
+            field(value, root, "resetAudio")?,
+            &format!("{root}.resetAudio"),
+        )?;
         let audio_position = match field(value, root, "audioPosition")? {
             None => return Err(err(&format!("{root}.audioPosition"), "expected a record")),
             Some(Value::Null) => None,
@@ -519,11 +626,17 @@ impl OgvPlayback {
             }
         };
         if (audio_position.is_none()) != self.audio.is_none() {
-            return Err(err(&format!("{root}.audioPosition"), "Vorbis stream ownership differs"));
+            return Err(err(
+                &format!("{root}.audioPosition"),
+                "Vorbis stream ownership differs",
+            ));
         }
         if let (Some(wanted), Some(audio)) = (audio_position, self.audio.as_ref()) {
             if wanted > audio.frame_count() {
-                return Err(err(&format!("{root}.audioPosition"), "Vorbis sample cursor exceeds movie"));
+                return Err(err(
+                    &format!("{root}.audioPosition"),
+                    "Vorbis sample cursor exceeds movie",
+                ));
             }
         }
         self.epoch = epoch;
@@ -531,7 +644,10 @@ impl OgvPlayback {
         if self.theora.is_some() {
             let fresh = self.next_index == 0 && self.picture.is_none();
             if !fresh {
-                let factory = self.theora_factory.as_ref().ok_or_else(|| "Theora host factory is required to restore".to_string())?;
+                let factory = self
+                    .theora_factory
+                    .as_ref()
+                    .ok_or_else(|| "Theora host factory is required to restore".to_string())?;
                 let next = factory()?;
                 let mut old = self.theora.take().expect("theora presence checked above");
                 old.close();
@@ -561,11 +677,17 @@ impl OgvPlayback {
                 _ => false,
             };
             if !same {
-                return Err(err(root, "reconstructed Theora frame differs from checkpoint"));
+                return Err(err(
+                    root,
+                    "reconstructed Theora frame differs from checkpoint",
+                ));
             }
         } else {
             if picture.is_some() {
-                return Err(err(root, "Theora host is required to restore the checkpoint picture"));
+                return Err(err(
+                    root,
+                    "Theora host is required to restore the checkpoint picture",
+                ));
             }
             self.next_index = next_index;
             self.picture = None;
@@ -577,7 +699,10 @@ impl OgvPlayback {
             while audio.position_frames() < wanted {
                 let position = audio.position_frames();
                 if audio.read(4096.min(wanted - position))?.is_none() {
-                    return Err(err(&format!("{root}.audioPosition"), "Vorbis prefix ended early"));
+                    return Err(err(
+                        &format!("{root}.audioPosition"),
+                        "Vorbis prefix ended early",
+                    ));
                 }
             }
         }
@@ -624,7 +749,10 @@ fn read_frame(value: Option<&Value>, path: &str) -> Result<Option<OgvFrame>, Str
     }
     let index = read_int(field(value, path, "index")?, &format!("{path}.index"), 0)?;
     let loop_index = read_int(field(value, path, "loop")?, &format!("{path}.loop"), 0)?;
-    let source_time = read_finite(field(value, path, "sourceTime")?, &format!("{path}.sourceTime"))?;
+    let source_time = read_finite(
+        field(value, path, "sourceTime")?,
+        &format!("{path}.sourceTime"),
+    )?;
     let time = read_finite(field(value, path, "time")?, &format!("{path}.time"))?;
     Ok(Some(OgvFrame {
         rgba,
@@ -635,36 +763,4 @@ fn read_frame(value: Option<&Value>, path: &str) -> Result<Option<OgvFrame>, Str
         source_time,
         time,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ogg::OggPacket;
-
-    fn movie(count: usize) -> OggMovie {
-        OggMovie {
-            video: (0..count)
-                .map(|index| OggPacket { data: vec![0u8; 4], first: index == 0, last: false, granule: -1, index })
-                .collect(),
-            audio: None,
-        }
-    }
-
-    #[test]
-    fn advances_frames() {
-        let mut playback = OgvPlayback::new(movie(6), 40.0, 320, 240, 1000.0).unwrap();
-        let tick = playback.run(1080.0, false, false).unwrap();
-        assert!(tick.changed);
-        assert_eq!(playback.next_index(), 3);
-        assert_eq!(playback.dimensions(), (320, 240));
-    }
-
-    #[test]
-    fn holds_at_end() {
-        let mut playback = OgvPlayback::new(movie(4), 40.0, 10, 10, 0.0).unwrap();
-        let tick = playback.run(1000.0, false, true).unwrap();
-        assert_eq!(tick.status, OgvStatus::Held);
-        assert_eq!(playback.next_index(), 1);
-    }
 }

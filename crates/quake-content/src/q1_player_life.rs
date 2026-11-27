@@ -9,8 +9,10 @@ pub const GIB_THRESHOLD: i32 = -40;
 /// Death view z.
 pub const DEATH_VIEW: [f64; 3] = [0.0, 0.0, -8.0];
 pub const GIB_VIEW: [f64; 3] = [0.0, 0.0, 8.0];
-/// Fall damage gate.
-pub const FALL_GATE: f64 = -300.0;
+/// Landing sound gate (`client.qc`: `jump_flag < -300`).
+pub const LAND_SOUND_GATE: f64 = -300.0;
+/// Fall damage gate (`client.qc`: `jump_flag < -650`).
+pub const FALL_GATE: f64 = -650.0;
 /// Fall damage amount.
 pub const FALL_DAMAGE: usize = 5;
 /// Pain window.
@@ -55,44 +57,15 @@ pub fn death_variant(rand: f64) -> usize {
 }
 
 #[cfg(test)]
-mod q1_player_life_tests {
+mod parity_tests {
     use super::*;
 
     #[test]
-    fn gibs() {
-        assert_eq!(GIB_CLAMP_HEALTH, -99);
-        assert_eq!(GIB_THRESHOLD, -40);
-        assert_eq!(clamp_health(-200), -99);
-        assert_eq!(clamp_health(-50), -50);
-        assert!(is_gib(-41));
-        assert!(!is_gib(-40));
-        assert_eq!(DEATH_VIEW, [0.0, 0.0, -8.0]);
-        assert_eq!(GIB_VIEW, [0.0, 0.0, 8.0]);
-    }
-
-    #[test]
-    fn falls() {
-        assert_eq!(FALL_GATE, -300.0);
-        assert_eq!(FALL_DAMAGE, 5);
-        assert!(fall_damage(-301.0, true, true));
-        assert!(!fall_damage(-300.0, true, true));
-        assert!(!fall_damage(-301.0, false, true));
-        assert!(!fall_damage(-301.0, true, false));
-        assert_eq!(PAIN_WINDOW, 0.5);
-        assert_eq!(pain_until(10.0), 10.5);
-        assert_eq!(PAIN_COUNT, 6);
-        assert_eq!(DEATH_AXE_FRAME, 41);
-        assert_eq!(DEATH_AXE_COUNT, 9);
-        assert_eq!(DEATH_VARIANTS, 6);
-        assert_eq!(SLIDE_REDUCE, 20.0);
-    }
-
-    #[test]
-    fn rolls() {
-        assert_eq!(pain_index(0.0), 1);
-        assert_eq!(pain_index(0.99), 6);
-        assert_eq!(death_index(0.0), 1);
-        assert_eq!(death_index(0.99), 5);
-        assert_eq!(death_variant(0.99), 5);
+    fn fall_damage_requires_speed_below_minus_650() {
+        assert_eq!(LAND_SOUND_GATE, -300.0);
+        assert_eq!(FALL_GATE, -650.0);
+        assert!(!fall_damage(-350.0, true, true));
+        assert!(!fall_damage(-650.0, true, true));
+        assert!(fall_damage(-651.0, true, true));
     }
 }

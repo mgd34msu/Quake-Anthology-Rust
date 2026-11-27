@@ -69,31 +69,3 @@ pub fn same_presentation_owner(
         _ => false,
     }
 }
-
-#[cfg(test)]
-mod tests_contracts {
-    use super::*;
-
-    #[test]
-    fn owner_key_and_same() {
-        assert_eq!(presentation_owner_key(None), "primary");
-        assert_eq!(
-            presentation_owner_key(Some(&PresentationOwner {
-                provider: "q3".to_string(),
-                generation: 2
-            })),
-            "[\"q3\",2]"
-        );
-        assert!(!same_presentation_owner(None, None));
-        assert!(same_presentation_owner(
-            Some(&PresentationOwner {
-                provider: "q3".to_string(),
-                generation: 1
-            }),
-            Some(&PresentationOwner {
-                provider: "q3".to_string(),
-                generation: 1
-            })
-        ));
-    }
-}

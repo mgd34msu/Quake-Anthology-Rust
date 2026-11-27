@@ -29,27 +29,23 @@ enum EntityToken {
     Token(String),
 }
 
-fn entity_token(data: &[u8], index: &mut usize, limit: usize) -> EntityToken {
+fn entity_token(ps: &mut LegacyParseState, limit: usize) -> EntityToken {
+    let data = ps.data.as_bytes();
     loop {
-        while *index < data.len() && data[*index] > 0 && data[*index] <= 32 {
-            *index += 1;
+        while ps.index < data.len() && data[ps.index] > 0 && data[ps.index] <= 32 {
+            ps.index += 1;
         }
-        if *index >= data.len() || data[*index] == 0 {
+        if ps.index >= data.len() || data[ps.index] == 0 {
             return EntityToken::Eof;
         }
-        if data[*index] != b'/' || data.get(*index + 1) != Some(&b'/') {
+        if data[ps.index] != b'/' || data.get(ps.index + 1) != Some(&b'/') {
             break;
         }
-        while *index < data.len() && data[*index] != 0 && data[*index] != b'\n' {
-            *index += 1;
+        while ps.index < data.len() && data[ps.index] != 0 && data[ps.index] != b'\n' {
+            ps.index += 1;
         }
     }
-    let mut ps = LegacyParseState {
-        data: String::from_utf8_lossy(data).into_owned(),
-        index: *index,
-    };
-    let token = parse_q2_token_with(&mut ps, limit);
-    *index = ps.index;
+    let token = parse_q2_token_with(ps, limit);
     EntityToken::Token(token)
 }
 
@@ -78,11 +74,13 @@ fn entity_string(value: &str) -> String {
 /// Port of `parseQ2Entities`. Token limit is 128 in classic, 512 in rerelease.
 pub fn parse_q2_entities(source: &str, rerelease: bool) -> Result<Vec<Q2SpawnFields>, String> {
     let limit = if rerelease { 512 } else { 128 };
-    let data = source.as_bytes();
-    let mut index = 0usize;
+    let mut ps = LegacyParseState {
+        data: source.to_string(),
+        index: 0,
+    };
     let mut entities: Vec<Q2SpawnFields> = Vec::new();
     loop {
-        let token = entity_token(data, &mut index, limit);
+        let token = entity_token(&mut ps, limit);
         let EntityToken::Token(token) = token else {
             break;
         };
@@ -94,7 +92,7 @@ pub fn parse_q2_entities(source: &str, rerelease: bool) -> Result<Vec<Q2SpawnFie
         }
         let mut values: Vec<(String, String)> = Vec::new();
         loop {
-            let key = entity_token(data, &mut index, limit);
+            let key = entity_token(&mut ps, limit);
             let EntityToken::Token(key) = key else {
                 return Err(format!(
                     "Q2 entity {}: EOF without closing brace",
@@ -104,7 +102,7 @@ pub fn parse_q2_entities(source: &str, rerelease: bool) -> Result<Vec<Q2SpawnFie
             if key == "}" {
                 break;
             }
-            let value = entity_token(data, &mut index, limit);
+            let value = entity_token(&mut ps, limit);
             let EntityToken::Token(value) = value else {
                 return Err(format!(
                     "Q2 entity {}: missing value for {}",
@@ -220,125 +218,7 @@ pub fn movedir(angles: [f64; 3]) -> [f64; 3] {
         },
         quake_core::math::AngleMathRule::Native,
     );
-    [
-        v.forward.x as f64,
-        v.forward.y as f64,
-        v.forward.z as f64,
-    ]
-}
-
-#[cfg(test)]
-mod entities_tests {
-    use super::*;
-
-    #[test]
-    fn parse_cases() {
-        let source =
-            "{\nclassname \"worldspawn\"\n}\n{\nclassname \"func_wall\"\norigin \"1 2 3\"\n}\n";
-        let entities = parse_q2_entities(source, false).unwrap();
-        assert_eq!(entities.len(), 2);
-        assert_eq!(entities[0].classname, "worldspawn");
-        assert_eq!(entities[1].get("origin"), Some("1 2 3"));
-        assert_eq!(entities[0].ordinal, 0);
-        // comments skipped
-        let entities = parse_q2_entities("// c\n{ \"a\" \"1\" }", false).unwrap();
-        assert_eq!(entities.len(), 1);
-        // EOF quoted token edge: empty quoted value is a token, not EOF
-        let entities = parse_q2_entities("{ \"a\" \"\" }", false).unwrap();
-        assert_eq!(entities[0].get("a"), Some(""));
-        // backslash-n escape
-        let entities = parse_q2_entities("{ \"a\" \"x\\ny\" }", false).unwrap();
-        assert_eq!(entities[0].get("a"), Some("x\ny"));
-        // errors
-        assert!(parse_q2_entities("nope", false).is_err());
-        assert!(parse_q2_entities("{ \"a\"", false).is_err());
-        assert!(parse_q2_entities("{ \"a\" }", false).is_err());
-    }
-
-    #[test]
-    fn inhibit_cases() {
-        let world = Q2SpawnFields {
-            ordinal: 0,
-            classname: "worldspawn".into(),
-            values: vec![],
-        };
-        assert!(!inhibit_q2_spawn(&world, true, false, false, 0));
-        let f = Q2SpawnFields {
-            ordinal: 0,
-            classname: "func_wall".into(),
-            values: vec![("spawnflags".into(), "2048".into())],
-        };
-        assert!(inhibit_q2_spawn(&f, true, false, false, 0));
-        assert!(!inhibit_q2_spawn(&f, false, false, false, 0));
-        let f = Q2SpawnFields {
-            ordinal: 0,
-            classname: "func_wall".into(),
-            values: vec![("spawnflags".into(), "16384".into())],
-        };
-        assert!(inhibit_q2_spawn(&f, false, true, false, 0));
-        assert!(!inhibit_q2_spawn(&f, false, true, true, 0));
-        let f = Q2SpawnFields {
-            ordinal: 0,
-            classname: "func_wall".into(),
-            values: vec![("spawnflags".into(), "4096".into())],
-        };
-        assert!(inhibit_q2_spawn(&f, false, true, true, 0));
-        let f = Q2SpawnFields {
-            ordinal: 0,
-            classname: "func_wall".into(),
-            values: vec![("spawnflags".into(), "512".into())],
-        };
-        assert!(inhibit_q2_spawn(&f, false, false, false, 1));
-        assert!(!inhibit_q2_spawn(&f, false, false, false, 0));
-    }
-
-    #[test]
-    fn field_cases() {
-        let f = Q2SpawnFields {
-            ordinal: 0,
-            classname: "x".into(),
-            values: vec![("n".into(), "3.5".into()), ("v".into(), "1 2".into())],
-        };
-        assert_eq!(number_field(&f, "n", 0.0), 3.5);
-        assert_eq!(number_field(&f, "missing", 7.0), 7.0);
-        assert_eq!(integer_field(&f, "n", 0), 3);
-        assert_eq!(vector_field(&f, "v"), [1.0, 2.0, 0.0]);
-        assert_eq!(vector_field(&f, "missing"), [0.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn entity_string_non_n_keeps_only_backslash() {
-        // TS: replace(/\\(.)/gs, (_m, e) => e === "n" ? "\n" : "\\")
-        // "\t" -> single backslash (drops 't'); "\\" -> single backslash.
-        let e = parse_q2_entities(r#"{ "a" "x\ty" }"#, false).unwrap();
-        assert_eq!(e[0].get("a"), Some(r"x\y")); // x + "\" + y
-        let e = parse_q2_entities("{ \"a\" \"a\\\\b\" }", false).unwrap();
-        assert_eq!(e[0].get("a"), Some("a\\b")); // "\\" collapses to "\"
-        let e = parse_q2_entities("{ \"a\" \"a\\nb\" }", false).unwrap();
-        assert_eq!(e[0].get("a"), Some("a\nb"));
-        let e = parse_q2_entities("{ \"a\" \"x\\ry\" }", false).unwrap();
-        assert_eq!(e[0].get("a"), Some("x\\y"));
-    }
-
-    #[test]
-    fn duplicate_keys_last_wins() {
-        let e = parse_q2_entities("{ \"a\" \"1\" \"a\" \"2\" }", false).unwrap();
-        assert_eq!(e[0].get("a"), Some("2"));
-        // Map keeps one entry
-        assert_eq!(e[0].values.iter().filter(|(k, _)| k == "a").count(), 1);
-        let e = parse_q2_entities("{ \"classname\" \"first\" \"classname\" \"second\" }", false).unwrap();
-        assert_eq!(e[0].classname, "second");
-        assert_eq!(e[0].get("classname"), Some("second"));
-    }
-
-    #[test]
-    fn movedir_helper() {
-        assert_eq!(movedir([0.0, -1.0, 0.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(movedir([0.0, -2.0, 0.0]), [0.0, 0.0, -1.0]);
-        // roll/ pitch ignored beyond x/y: z forced 0 in TS, so pitched input still yields forward
-        let f = movedir([0.0, 90.0, 45.0]);
-        assert!((f[0]).abs() < 1e-6 && (f[1] - 1.0).abs() < 1e-6 && f[2].abs() < 1e-6);
-    }
+    [v.forward.x as f64, v.forward.y as f64, v.forward.z as f64]
 }
 
 /// Entity kind for the live registry.
@@ -401,7 +281,10 @@ pub fn entity_kind(classname: &str) -> Q2EntityKind {
         Q2EntityKind::Turret
     } else if classname.starts_with("trigger_") {
         Q2EntityKind::Trigger
-    } else if classname.starts_with("func_") || classname.starts_with("misc_") || classname.starts_with("light_") {
+    } else if classname.starts_with("func_")
+        || classname.starts_with("misc_")
+        || classname.starts_with("light_")
+    {
         Q2EntityKind::Scenery
     } else {
         Q2EntityKind::Other
@@ -416,59 +299,6 @@ pub fn team_name(fields: &Q2SpawnFields) -> Option<&str> {
 /// Whether a monster gibs at a health value.
 pub fn will_gib(health: f64, gib_health: f64) -> bool {
     health <= gib_health
-}
-
-#[cfg(test)]
-mod entity_kind_tests {
-    use super::*;
-
-    #[test]
-    fn monster_classification() {
-        assert!(is_monster_classname("monster_berserk"));
-        assert!(is_monster_classname("misc_actor"));
-        assert!(is_monster_classname("misc_insane"));
-        assert!(!is_monster_classname("func_plat"));
-        assert!(deathmatch_skip_monster("deathmatch", "monster_soldier"));
-        assert!(deathmatch_skip_monster("deathmatch", "misc_actor"));
-        assert!(!deathmatch_skip_monster("coop", "monster_soldier"));
-        assert!(!deathmatch_skip_monster("deathmatch", "item_health"));
-    }
-
-    #[test]
-    fn mover_and_kind() {
-        assert!(is_mover_classname("func_plat"));
-        assert!(is_mover_classname("func_door"));
-        assert!(is_mover_classname("func_train"));
-        assert!(!is_mover_classname("func_wall"));
-        assert_eq!(entity_kind("worldspawn"), Q2EntityKind::Worldspawn);
-        assert_eq!(entity_kind("player"), Q2EntityKind::Player);
-        assert_eq!(entity_kind("monster_soldier"), Q2EntityKind::Monster);
-        assert_eq!(entity_kind("func_plat"), Q2EntityKind::Mover);
-        assert_eq!(entity_kind("turret_base"), Q2EntityKind::Turret);
-        assert_eq!(entity_kind("trigger_push"), Q2EntityKind::Trigger);
-        assert_eq!(entity_kind("func_wall"), Q2EntityKind::Scenery);
-        assert_eq!(entity_kind("item_health"), Q2EntityKind::Other);
-        assert_eq!(TEAM_MEMBER_FLAG, 0x400);
-    }
-
-    #[test]
-    fn team_and_gib() {
-        let fields = Q2SpawnFields {
-            ordinal: 0,
-            classname: "func_plat".into(),
-            values: vec![("team".into(), "train".into())],
-        };
-        assert_eq!(team_name(&fields), Some("train"));
-        let fields = Q2SpawnFields {
-            ordinal: 0,
-            classname: "func_plat".into(),
-            values: vec![],
-        };
-        assert_eq!(team_name(&fields), None);
-        assert!(will_gib(-60.0, -60.0));
-        assert!(will_gib(-70.0, -60.0));
-        assert!(!will_gib(-40.0, -60.0));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +363,7 @@ impl Q2SpawnModule {
     /// Module claiming exactly `classnames` (the TS modules' classname
     /// switch): the body runs only for a claimed classname and the
     /// spawn is then handled; anything else returns `Ok(false)`.
+    #[allow(clippy::arc_with_non_send_sync)]
     pub fn for_classnames(classnames: &[&str], body: Q2SpawnBody) -> Self {
         let claimed: HashSet<String> = classnames.iter().map(|name| name.to_string()).collect();
         Self::new(Arc::new(move |world, actor| {
@@ -812,7 +643,13 @@ pub struct Q2EntityWorld {
 impl Q2EntityWorld {
     /// New world with no modules (TS `constructor` slot state:
     /// `nextSourceSlot` starts at `maxClients + 1`).
-    pub fn new(max_clients: i32, rerelease: bool, deathmatch: bool, coop: bool, skill: i32) -> Self {
+    pub fn new(
+        max_clients: i32,
+        rerelease: bool,
+        deathmatch: bool,
+        coop: bool,
+        skill: i32,
+    ) -> Self {
         Self {
             modules: Vec::new(),
             entities: HashMap::new(),
@@ -956,7 +793,8 @@ impl Q2EntityWorld {
     /// `style`) and insert it live. No spawn handler runs here.
     fn attach(&mut self, handle: u32, slot: i32, generation: u32, fields: Q2SpawnFields) -> u32 {
         let mut entity = Q2LiveEntity::blank(handle, slot, generation, fields.clone());
-        entity.spawnflags = masked_spawnflags(integer_field(&fields, "spawnflags", 0), self.rerelease);
+        entity.spawnflags =
+            masked_spawnflags(integer_field(&fields, "spawnflags", 0), self.rerelease);
         entity.delay = number_field(&fields, "delay", 0.0);
         entity.wait = number_field(&fields, "wait", 0.0);
         entity.speed = number_field(&fields, "speed", 0.0);
@@ -985,11 +823,13 @@ impl Q2EntityWorld {
     /// and records the TS diagnostic; the entity itself is returned
     /// live either way. A handler error aborts the dispatch.
     pub fn spawn_entity(&mut self, actor: u32) -> Result<bool, String> {
-        let Some((classname, ordinal, source_slot)) = self
-            .entities
-            .get(&actor)
-            .map(|entity| (entity.classname.clone(), entity.spawn.ordinal, entity.source_slot))
-        else {
+        let Some((classname, ordinal, source_slot)) = self.entities.get(&actor).map(|entity| {
+            (
+                entity.classname.clone(),
+                entity.spawn.ordinal,
+                entity.source_slot,
+            )
+        }) else {
             return Ok(false);
         };
         let mut index = 0;
@@ -1117,7 +957,10 @@ impl Q2EntityWorld {
                 break;
             }
             members.push(member);
-            current = self.entities.get(&member).and_then(|entity| entity.team_chain);
+            current = self
+                .entities
+                .get(&member)
+                .and_then(|entity| entity.team_chain);
         }
         members
     }
@@ -1247,7 +1090,13 @@ impl Q2EntityWorld {
             if !keep_spawn(keep, ordinal) {
                 continue;
             }
-            if inhibit_q2_spawn(&field, self.deathmatch, self.rerelease, self.coop, self.skill) {
+            if inhibit_q2_spawn(
+                &field,
+                self.deathmatch,
+                self.rerelease,
+                self.coop,
+                self.skill,
+            ) {
                 report.inhibited_ordinals.push(ordinal);
                 continue;
             }

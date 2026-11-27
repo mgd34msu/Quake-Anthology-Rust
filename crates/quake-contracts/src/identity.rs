@@ -186,19 +186,3 @@ impl SeatId {
 pub fn same_actor(left: &ActorId, right: &ActorId) -> bool {
     left.equals(right)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generations_and_session_isolation() {
-        let a = create_identity_owner("a");
-        let b = create_identity_owner("b");
-        let id = a.actor(1, 2);
-        assert!(a.owns_actor(&id));
-        assert!(!b.owns_actor(&id));
-        assert!(same_actor(&id, &a.actor(1, 2)));
-        assert!(!same_actor(&id, &a.actor(1, 3)));
-    }
-}

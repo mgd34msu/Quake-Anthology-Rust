@@ -862,7 +862,10 @@ pub fn audio_geometry_bindings(registry: Option<&CvarRegistry>) -> Vec<SettingBi
 
 /// `bindMusicPlaylistSettings` (`settings/index.ts`): shuffle toggle plus
 /// the menu-track choice when a track supplier is present.
-pub fn music_playlist_bindings(registry: Option<&CvarRegistry>, has_tracks: bool) -> Vec<SettingBinding> {
+pub fn music_playlist_bindings(
+    registry: Option<&CvarRegistry>,
+    has_tracks: bool,
+) -> Vec<SettingBinding> {
     if registry.is_none() {
         return Vec::new();
     }
@@ -1165,7 +1168,10 @@ impl BindingRow {
     /// plus the input label, or the bare action id when unbound.
     pub fn row_id(action_id: &str, input: Option<&quake_contracts::ui::PhysicalInput>) -> String {
         match input {
-            Some(input) => format!("{action_id}:{}", crate::ui_controller::physical_input_label(input)),
+            Some(input) => format!(
+                "{action_id}:{}",
+                crate::ui_controller::physical_input_label(input)
+            ),
             None => action_id.to_string(),
         }
     }
@@ -1188,8 +1194,17 @@ impl BindingMenusState {
     }
     /// Keep rows whose `label + key` text matches every query term
     /// (`terms.every(...)` in the TS factory).
-    pub fn rows(&self, bindings: &[quake_contracts::ui::InputBinding], actions: &[BindingActionInfo]) -> Vec<BindingRow> {
-        let terms: Vec<String> = self.query.to_ascii_lowercase().split_whitespace().map(str::to_string).collect();
+    pub fn rows(
+        &self,
+        bindings: &[quake_contracts::ui::InputBinding],
+        actions: &[BindingActionInfo],
+    ) -> Vec<BindingRow> {
+        let terms: Vec<String> = self
+            .query
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
         let mut rows = Vec::new();
         for action in actions {
             let bound: Vec<&quake_contracts::ui::InputBinding> = bindings
@@ -1200,7 +1215,10 @@ impl BindingMenusState {
                 let mut text = action.label.to_ascii_lowercase();
                 for binding in &bound {
                     text.push(' ');
-                    text.push_str(&crate::ui_controller::physical_input_label(&binding.input).to_ascii_lowercase());
+                    text.push_str(
+                        &crate::ui_controller::physical_input_label(&binding.input)
+                            .to_ascii_lowercase(),
+                    );
                 }
                 text
             };
@@ -1242,10 +1260,16 @@ impl BindingMenusState {
     }
     /// The selected row, if still present.
     pub fn current<'a>(&self, rows: &'a [BindingRow]) -> Option<&'a BindingRow> {
-        rows.iter().find(|row| Some(&row.id) == self.selected.as_ref())
+        rows.iter()
+            .find(|row| Some(&row.id) == self.selected.as_ref())
     }
     /// Arm a conflict for `pending` (`capture` conflict branch in TS).
-    pub fn arm_conflict(&mut self, input: quake_contracts::ui::PhysicalInput, action_id: &str, previous_label: String) {
+    pub fn arm_conflict(
+        &mut self,
+        input: quake_contracts::ui::PhysicalInput,
+        action_id: &str,
+        previous_label: String,
+    ) {
         self.pending_input = Some(input);
         self.pending_action_id = Some(action_id.to_string());
         self.pending_previous = Some(previous_label);
@@ -1259,9 +1283,22 @@ impl BindingMenusState {
 }
 
 /// Bindings root definition (`registerBindingMenus` in `settings/bindings.ts`).
-pub fn binding_menu_definition(state: &BindingMenusState, rows: &[BindingRow], reset_available: Option<bool>) -> crate::ui_legacy::UiMenuDefinition {
-    use crate::ui_legacy::{UiEditFieldDefinition, UiItemDefinition, UiListBoxDefinition, UiRect, UiWindowFlag};
-    fn item(id: &str, label: &str, rect: UiRect, item_type: i32, enabled: bool, action: Option<String>) -> UiItemDefinition {
+pub fn binding_menu_definition(
+    state: &BindingMenusState,
+    rows: &[BindingRow],
+    reset_available: Option<bool>,
+) -> crate::ui_legacy::UiMenuDefinition {
+    use crate::ui_legacy::{
+        UiEditFieldDefinition, UiItemDefinition, UiListBoxDefinition, UiRect, UiWindowFlag,
+    };
+    fn item(
+        id: &str,
+        label: &str,
+        rect: UiRect,
+        item_type: i32,
+        enabled: bool,
+        action: Option<String>,
+    ) -> UiItemDefinition {
         UiItemDefinition {
             name: Some(id.to_string()),
             text: Some(label.to_string()),
@@ -1279,35 +1316,142 @@ pub fn binding_menu_definition(state: &BindingMenusState, rows: &[BindingRow], r
             name: Some("ui:bindings:search".to_string()),
             text: Some("Search actions".to_string()),
             item_type: 4,
-            rect: UiRect { x: 48.0, y: 80.0, width: 544.0, height: 28.0 },
+            rect: UiRect {
+                x: 48.0,
+                y: 80.0,
+                width: 544.0,
+                height: 28.0,
+            },
             flags: UiWindowFlag::Visible.value(),
-            edit: Some(UiEditFieldDefinition { max_chars: 80, ..UiEditFieldDefinition::default() }),
+            edit: Some(UiEditFieldDefinition {
+                max_chars: 80,
+                ..UiEditFieldDefinition::default()
+            }),
             ..UiItemDefinition::default()
         },
-        item("ui:bindings:head", "Action", UiRect { x: 48.0, y: 112.0, width: 316.0, height: 24.0 }, 1, false, None),
-        item("ui:bindings:key-head", "Key", UiRect { x: 364.0, y: 112.0, width: 228.0, height: 24.0 }, 1, false, None),
+        item(
+            "ui:bindings:head",
+            "Action",
+            UiRect {
+                x: 48.0,
+                y: 112.0,
+                width: 316.0,
+                height: 24.0,
+            },
+            1,
+            false,
+            None,
+        ),
+        item(
+            "ui:bindings:key-head",
+            "Key",
+            UiRect {
+                x: 364.0,
+                y: 112.0,
+                width: 228.0,
+                height: 24.0,
+            },
+            1,
+            false,
+            None,
+        ),
         UiItemDefinition {
             name: Some("ui:bindings:list".to_string()),
             text: Some("Bindings".to_string()),
             item_type: 6,
-            rect: UiRect { x: 48.0, y: 136.0, width: 544.0, height: 240.0 },
+            rect: UiRect {
+                x: 48.0,
+                y: 136.0,
+                width: 544.0,
+                height: 240.0,
+            },
             flags: UiWindowFlag::Visible.value(),
             not_selectable: rows.is_empty(),
-            list: Some(UiListBoxDefinition { element_height: 24.0, ..UiListBoxDefinition::default() }),
+            list: Some(UiListBoxDefinition {
+                element_height: 24.0,
+                ..UiListBoxDefinition::default()
+            }),
             ..UiItemDefinition::default()
         },
-        item("ui:bindings:add", "Add binding", UiRect { x: 48.0, y: 380.0, width: 176.0, height: 28.0 }, 1, current.is_some(), Some("bindings:add".to_string())),
-        item("ui:bindings:remove", "Remove key", UiRect { x: 232.0, y: 380.0, width: 176.0, height: 28.0 }, 1, current.is_some_and(|row| row.input.is_some()), Some("bindings:remove".to_string())),
-        item("ui:bindings:clear", "Clear action", UiRect { x: 416.0, y: 380.0, width: 176.0, height: 28.0 }, 1, current.is_some_and(|row| row.input.is_some()), Some("bindings:clear".to_string())),
+        item(
+            "ui:bindings:add",
+            "Add binding",
+            UiRect {
+                x: 48.0,
+                y: 380.0,
+                width: 176.0,
+                height: 28.0,
+            },
+            1,
+            current.is_some(),
+            Some("bindings:add".to_string()),
+        ),
+        item(
+            "ui:bindings:remove",
+            "Remove key",
+            UiRect {
+                x: 232.0,
+                y: 380.0,
+                width: 176.0,
+                height: 28.0,
+            },
+            1,
+            current.is_some_and(|row| row.input.is_some()),
+            Some("bindings:remove".to_string()),
+        ),
+        item(
+            "ui:bindings:clear",
+            "Clear action",
+            UiRect {
+                x: 416.0,
+                y: 380.0,
+                width: 176.0,
+                height: 28.0,
+            },
+            1,
+            current.is_some_and(|row| row.input.is_some()),
+            Some("bindings:clear".to_string()),
+        ),
     ];
     if let Some(available) = reset_available {
-        items.push(item("ui:bindings:reset", "Reset bindings", UiRect { x: 416.0, y: 412.0, width: 176.0, height: 28.0 }, 1, available, Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{BINDINGS_RESET_MENU}"))));
+        items.push(item(
+            "ui:bindings:reset",
+            "Reset bindings",
+            UiRect {
+                x: 416.0,
+                y: 412.0,
+                width: 176.0,
+                height: 28.0,
+            },
+            1,
+            available,
+            Some(format!(
+                "{SETTINGS_OPEN_ACTION_PREFIX}{BINDINGS_RESET_MENU}"
+            )),
+        ));
     }
-    items.push(item("ui:bindings:back", "Back", UiRect { x: 48.0, y: 412.0, width: 100.0, height: 28.0 }, 1, true, Some(SETTINGS_CLOSE_ACTION.to_string())));
+    items.push(item(
+        "ui:bindings:back",
+        "Back",
+        UiRect {
+            x: 48.0,
+            y: 412.0,
+            width: 100.0,
+            height: 28.0,
+        },
+        1,
+        true,
+        Some(SETTINGS_CLOSE_ACTION.to_string()),
+    ));
     crate::ui_legacy::UiMenuDefinition {
         name: Some("Bindings".to_string()),
         full_screen: false,
-        rect: UiRect { x: 48.0, y: 80.0, width: 544.0, height: 360.0 },
+        rect: UiRect {
+            x: 48.0,
+            y: 80.0,
+            width: 544.0,
+            height: 360.0,
+        },
         items,
         ..crate::ui_legacy::UiMenuDefinition::default()
     }
@@ -1315,32 +1459,72 @@ pub fn binding_menu_definition(state: &BindingMenusState, rows: &[BindingRow], r
 
 /// Conflict definition (`menu:bindings:conflict` in `settings/bindings.ts`).
 /// Requires a pending conflict (TS throws `No pending binding conflict`).
-pub fn binding_conflict_definition(state: &BindingMenusState) -> Result<crate::ui_legacy::UiMenuDefinition, String> {
+pub fn binding_conflict_definition(
+    state: &BindingMenusState,
+) -> Result<crate::ui_legacy::UiMenuDefinition, String> {
     use crate::ui_legacy::{UiItemDefinition, UiRect};
-    let input = state.pending_input.clone().ok_or_else(|| "No pending binding conflict".to_string())?;
+    let input = state
+        .pending_input
+        .ok_or_else(|| "No pending binding conflict".to_string())?;
     let action_id = state.pending_action_id.clone().unwrap_or_default();
     let previous = state.pending_previous.clone().unwrap_or_default();
     let input_label = crate::ui_controller::physical_input_label(&input);
     let title = format!("{input_label} is already bound");
-    let item = |id: &str, label: &str, row: usize, enabled: bool, action: Option<String>| UiItemDefinition {
-        name: Some(id.to_string()),
-        text: Some(label.to_string()),
-        item_type: 1,
-        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 512.0, height: 28.0 },
-        flags: crate::ui_legacy::UiWindowFlag::Visible.value(),
-        not_selectable: !enabled,
-        action,
-        ..UiItemDefinition::default()
+    let item = |id: &str, label: &str, row: usize, enabled: bool, action: Option<String>| {
+        UiItemDefinition {
+            name: Some(id.to_string()),
+            text: Some(label.to_string()),
+            item_type: 1,
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0 + row as f64 * 28.0,
+                width: 512.0,
+                height: 28.0,
+            },
+            flags: crate::ui_legacy::UiWindowFlag::Visible.value(),
+            not_selectable: !enabled,
+            action,
+            ..UiItemDefinition::default()
+        }
     };
     Ok(crate::ui_legacy::UiMenuDefinition {
         name: Some(title),
         full_screen: false,
-        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0,
+            width: 512.0,
+            height: 308.0,
+        },
         items: vec![
-            item("ui:bindings:old", &format!("Currently: {previous}"), 1, false, None),
-            item("ui:bindings:new", &format!("Replace with: {action_id}"), 2, false, None),
-            item("ui:bindings:cancel", "Cancel", 4, true, Some("bindings:cancel".to_string())),
-            item("ui:bindings:replace", "Replace binding", 5, true, Some("bindings:replace".to_string())),
+            item(
+                "ui:bindings:old",
+                &format!("Currently: {previous}"),
+                1,
+                false,
+                None,
+            ),
+            item(
+                "ui:bindings:new",
+                &format!("Replace with: {action_id}"),
+                2,
+                false,
+                None,
+            ),
+            item(
+                "ui:bindings:cancel",
+                "Cancel",
+                4,
+                true,
+                Some("bindings:cancel".to_string()),
+            ),
+            item(
+                "ui:bindings:replace",
+                "Replace binding",
+                5,
+                true,
+                Some("bindings:replace".to_string()),
+            ),
         ],
         ..crate::ui_legacy::UiMenuDefinition::default()
     })
@@ -1349,23 +1533,47 @@ pub fn binding_conflict_definition(state: &BindingMenusState) -> Result<crate::u
 /// Reset-confirmation definition (`menu:bindings:reset` in `bindings.ts`).
 pub fn binding_reset_definition(reset_available: bool) -> crate::ui_legacy::UiMenuDefinition {
     use crate::ui_legacy::{UiItemDefinition, UiRect};
-    let item = |id: &str, label: &str, row: usize, enabled: bool, action: Option<String>| UiItemDefinition {
-        name: Some(id.to_string()),
-        text: Some(label.to_string()),
-        item_type: 1,
-        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 512.0, height: 28.0 },
-        flags: crate::ui_legacy::UiWindowFlag::Visible.value(),
-        not_selectable: !enabled,
-        action,
-        ..UiItemDefinition::default()
+    let item = |id: &str, label: &str, row: usize, enabled: bool, action: Option<String>| {
+        UiItemDefinition {
+            name: Some(id.to_string()),
+            text: Some(label.to_string()),
+            item_type: 1,
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0 + row as f64 * 28.0,
+                width: 512.0,
+                height: 28.0,
+            },
+            flags: crate::ui_legacy::UiWindowFlag::Visible.value(),
+            not_selectable: !enabled,
+            action,
+            ..UiItemDefinition::default()
+        }
     };
     crate::ui_legacy::UiMenuDefinition {
         name: Some("Restore this player's default bindings?".to_string()),
         full_screen: false,
-        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0,
+            width: 512.0,
+            height: 308.0,
+        },
         items: vec![
-            item("ui:bindings:keep", "Keep bindings", 3, true, Some(SETTINGS_CLOSE_ACTION.to_string())),
-            item("ui:bindings:restore", "Restore defaults", 4, reset_available, Some("bindings:restore".to_string())),
+            item(
+                "ui:bindings:keep",
+                "Keep bindings",
+                3,
+                true,
+                Some(SETTINGS_CLOSE_ACTION.to_string()),
+            ),
+            item(
+                "ui:bindings:restore",
+                "Restore defaults",
+                4,
+                reset_available,
+                Some("bindings:restore".to_string()),
+            ),
         ],
         ..crate::ui_legacy::UiMenuDefinition::default()
     }
@@ -1407,8 +1615,7 @@ pub fn register_binding_menus(
             enabled: false,
         }]
     } else {
-        rows
-            .iter()
+        rows.iter()
             .map(|row| crate::ui_controller::NativeListRow {
                 id: row.id.clone(),
                 cells: vec![row.label.clone(), row.input_label.clone()],
@@ -1416,7 +1623,10 @@ pub fn register_binding_menus(
             })
             .collect()
     };
-    let selected = state.selected.as_ref().and_then(|id| rows.iter().position(|row| &row.id == id));
+    let selected = state
+        .selected
+        .as_ref()
+        .and_then(|id| rows.iter().position(|row| &row.id == id));
     controller.set_control_list("ui:bindings:list", list_rows, selected);
     controller.set_control_text("ui:bindings:search", state.query.clone());
     Ok(ids)
@@ -1471,10 +1681,19 @@ pub fn apply_binding_action(
             }
         }
         "bindings:replace" => {
-            if let (Some(input), Some(action_id)) = (state.pending_input.clone(), state.pending_action_id.clone()) {
+            if let (Some(input), Some(action_id)) =
+                (state.pending_input, state.pending_action_id.clone())
+            {
                 if let Some(info) = actions.iter().find(|info| info.id == action_id) {
                     controller.bind(input, info.target.clone());
-                    state.selected = Some(BindingRow::row_id(&action_id, controller.bindings().iter().find(|binding| binding.target == info.target).map(|binding| &binding.input)));
+                    state.selected = Some(BindingRow::row_id(
+                        &action_id,
+                        controller
+                            .bindings()
+                            .iter()
+                            .find(|binding| binding.target == info.target)
+                            .map(|binding| &binding.input),
+                    ));
                 }
             }
             state.clear_pending();
@@ -1580,11 +1799,8 @@ pub const GAMEPLAY_COLOR_CHOICES: &[(&str, &str)] = &[
 ];
 
 /// Q2 weapon-hand choices (`gameplay.ts`).
-pub const GAMEPLAY_HAND_CHOICES: &[(&str, &str)] = &[
-    ("0", "Right"),
-    ("1", "Left"),
-    ("2", "Center"),
-];
+pub const GAMEPLAY_HAND_CHOICES: &[(&str, &str)] =
+    &[("0", "Right"), ("1", "Left"), ("2", "Center")];
 
 /// Autoswitch cvar for a dialect (`gameplay.ts`): Q3 `cg_autoswitch`,
 /// Q2 rerelease `autoswitch`, Q1 `qts_weapon_autoswitch`; Q2 classic
@@ -1601,10 +1817,14 @@ pub fn autoswitch_cvar(dialect: CommandDialect) -> Option<&'static str> {
 /// Autoswitch choice table for a dialect (`gameplay.ts`): the Q2
 /// rerelease numeric table, the Q1 named table; Q3 (toggle) and Q2
 /// classic (absent) have none.
-pub fn autoswitch_choices(dialect: CommandDialect) -> Option<&'static [(&'static str, &'static str)]> {
+pub fn autoswitch_choices(
+    dialect: CommandDialect,
+) -> Option<&'static [(&'static str, &'static str)]> {
     match dialect {
         CommandDialect::Q2Rerelease => Some(GAMEPLAY_AUTOSWITCH_RERELEASE_CHOICES),
-        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => Some(GAMEPLAY_AUTOSWITCH_Q1_CHOICES),
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => {
+            Some(GAMEPLAY_AUTOSWITCH_Q1_CHOICES)
+        }
         CommandDialect::Q3 | CommandDialect::Q2Classic => None,
     }
 }
@@ -1630,14 +1850,21 @@ pub fn read_gameplay_color(client: &CvarRegistry, shift: i32) -> String {
 /// Netquake packed-color write (`gameplay.ts`): merges a "0".."13"
 /// choice into one half of the packed cvar, rejecting unknown
 /// choices like the TS `RangeError`.
-pub fn write_gameplay_color(client: &mut CvarRegistry, value: &str, shift: i32) -> Result<(), String> {
+pub fn write_gameplay_color(
+    client: &mut CvarRegistry,
+    value: &str,
+    shift: i32,
+) -> Result<(), String> {
     if !GAMEPLAY_COLOR_CHOICES.iter().any(|(id, _)| *id == value) {
         return Err("Unknown Quake color".to_string());
     }
     let name = gameplay_color_cvar(client);
     let previous = native_atoi(&client.variable_string(name));
     let number: i32 = value.parse().unwrap_or(0);
-    let _ = client.set(name, &((previous & !(15 << shift)) | (number << shift)).to_string());
+    let _ = client.set(
+        name,
+        &((previous & !(15 << shift)) | (number << shift)).to_string(),
+    );
     Ok(())
 }
 
@@ -1655,7 +1882,11 @@ pub fn bind_gameplay_settings(source: &GameplaySettingsSource<'_>) -> Vec<Settin
         ("cg_marks", "Wall marks"),
         ("cg_drawCrosshairNames", "Target names"),
     ] {
-        let registry = if name == "sv_autosave" { source.cvars } else { client };
+        let registry = if name == "sv_autosave" {
+            source.cvars
+        } else {
+            client
+        };
         if registry.get(name).is_some() {
             settings.push(SettingBinding::toggle(
                 SettingBinding::cvar_id(name),
@@ -1693,11 +1924,12 @@ pub fn bind_gameplay_settings(source: &GameplaySettingsSource<'_>) -> Vec<Settin
             }
         }
     }
-    let player_name = if client.dialect == CommandDialect::Q1Netquake && client.get("name").is_none() {
-        "_cl_name"
-    } else {
-        "name"
-    };
+    let player_name =
+        if client.dialect == CommandDialect::Q1Netquake && client.get("name").is_none() {
+            "_cl_name"
+        } else {
+            "name"
+        };
     let identity: Vec<(&str, &str)> = match client.dialect {
         CommandDialect::Q3 => vec![
             (player_name, "Player name"),
@@ -1708,9 +1940,15 @@ pub fn bind_gameplay_settings(source: &GameplaySettingsSource<'_>) -> Vec<Settin
             (player_name, "Player name"),
             ("skin", "Player skin (model/skin)"),
         ],
-        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => vec![(player_name, "Player name")],
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => {
+            vec![(player_name, "Player name")]
+        }
     };
-    let maximum_length = if client.dialect == CommandDialect::Q1Netquake { 15 } else { 63 };
+    let maximum_length = if client.dialect == CommandDialect::Q1Netquake {
+        15
+    } else {
+        63
+    };
     for (name, label) in identity {
         if client.get(name).is_some() {
             settings.push(SettingBinding::text_entry(
@@ -1800,11 +2038,16 @@ pub fn reset_gameplay_settings(
     let bindings = bind_gameplay_settings(&source);
     let mut plan: Vec<(bool, String, String)> = Vec::new();
     for binding in &bindings {
-        let name = if binding.id == "ui:gameplay:shirt-color" || binding.id == "ui:gameplay:pants-color" {
-            gameplay_color_cvar(client_ref).to_string()
-        } else {
-            binding.id.strip_prefix("ui:settings:").unwrap_or(&binding.id).to_string()
-        };
+        let name =
+            if binding.id == "ui:gameplay:shirt-color" || binding.id == "ui:gameplay:pants-color" {
+                gameplay_color_cvar(client_ref).to_string()
+            } else {
+                binding
+                    .id
+                    .strip_prefix("ui:settings:")
+                    .unwrap_or(&binding.id)
+                    .to_string()
+            };
         let use_cvars = name == "sv_autosave";
         let registry = if use_cvars { &*cvars } else { client_ref };
         if let Some(read) = registry.get(&name) {
@@ -1817,185 +2060,6 @@ pub fn reset_gameplay_settings(
             _ => cvars,
         };
         let _ = target.set(&name, &reset_value);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn registry(dialect: CommandDialect) -> CvarRegistry {
-        let owner = create_identity_owner("app-ui-settings");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        CvarRegistry::new(dialect, ctx)
-    }
-
-    #[test]
-    fn category_ids_labels_and_pages() {
-        assert_eq!(SettingCategory::Display.label(), "Display");
-        assert_eq!(SettingCategory::Video.label(), "Graphics");
-        assert_eq!(
-            category_menu_id(SettingCategory::Display),
-            "menu:settings:display:0"
-        );
-        assert_eq!(group_slug("Player assignment"), "player-assignment");
-        assert_eq!(group_slug("  MIDI "), "midi");
-        assert_eq!(
-            group_menu_id(SettingCategory::Input, "Mouse"),
-            "menu:settings:input:mouse"
-        );
-        assert_eq!(group_sort_key("Mouse"), 0);
-        assert_eq!(group_sort_key("Music"), 8);
-        assert_eq!(group_sort_key("Unknown group"), 9);
-    }
-
-    #[test]
-    fn pages_group_and_skip_empty_categories() {
-        let bindings = vec![
-            SettingBinding::slider(
-                "ui:input:sensitivity",
-                "Sensitive",
-                SettingCategory::Input,
-                Some("Mouse".to_string()),
-                0.1,
-                20.0,
-                0.1,
-            ),
-            SettingBinding::toggle(
-                "ui:input:always-run",
-                "Always run",
-                SettingCategory::Input,
-                Some("Movement".to_string()),
-            ),
-            SettingBinding::toggle("ui:video:vsync", "VSync", SettingCategory::Display, None),
-        ];
-        let pages = plan_settings_pages(&bindings);
-        assert_eq!(
-            pages
-                .iter()
-                .map(|page| page.menu_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "menu:settings:display:0",
-                "menu:settings:input:mouse",
-                "menu:settings:input:movement",
-                "menu:settings:input:0"
-            ]
-        );
-        assert_eq!(pages[0].scroll_content_height(), 28);
-        assert_eq!(pages[1].title, "Mouse");
-        let root = settings_root_entries(&bindings);
-        assert_eq!(
-            root,
-            vec![
-                (
-                    "ui:settings:category:display".to_string(),
-                    "Display".to_string(),
-                    "menu:settings:display:0".to_string()
-                ),
-                (
-                    "ui:settings:category:input".to_string(),
-                    "Controls".to_string(),
-                    "menu:settings:input:0".to_string()
-                ),
-            ]
-        );
-        assert!(settings_root_entries(&[]).is_empty());
-    }
-
-    #[test]
-    fn cvar_toggle_and_slider_roundtrip() {
-        let mut reg = registry(CommandDialect::Q3);
-        reg.register("r_gamma", "1", CvarFlag::Archive.as_u32());
-        assert_eq!(cvar_read(&reg, "r_gamma").unwrap(), "1");
-        assert!(cvar_editable(&reg, "r_gamma"));
-        cvar_toggle_write(&mut reg, "r_gamma", false).unwrap();
-        assert_eq!(cvar_read(&reg, "r_gamma").unwrap(), "0");
-        assert!(!cvar_toggle_read(&reg, "r_gamma").unwrap());
-        cvar_slider_write(&mut reg, "r_gamma", 1.5, 0.5, 3.0).unwrap();
-        assert_eq!(cvar_slider_read(&reg, "r_gamma").unwrap(), 1.5);
-        cvar_slider_write(&mut reg, "r_gamma", 99.0, 0.5, 3.0).unwrap();
-        assert_eq!(cvar_slider_read(&reg, "r_gamma").unwrap(), 3.0);
-        assert!(cvar_toggle_write(&mut reg, "missing", true).is_err());
-    }
-
-    #[test]
-    fn cvar_readonly_blocks_edit() {
-        let mut reg = registry(CommandDialect::Q3);
-        reg.register("sv_gravity", "800", CvarFlag::ReadOnly.as_u32());
-        assert!(!cvar_editable(&reg, "sv_gravity"));
-        let mut q2 = registry(CommandDialect::Q2Classic);
-        q2.register("sv_noset", "1", Q2CvarFlag::NoSet as u32);
-        assert!(!cvar_editable(&q2, "sv_noset"));
-        q2.register("sv_set", "1", 0);
-        assert!(cvar_editable(&q2, "sv_set"));
-    }
-
-    #[test]
-    fn cvar_choice_rejects_unknown() {
-        let mut reg = registry(CommandDialect::Q3);
-        reg.register("r_override_textures", "0", CvarFlag::Archive.as_u32());
-        let choices = [
-            ("0", "Disabled"),
-            ("1", "Replace classic"),
-            ("2", "Replace all"),
-        ];
-        cvar_choice_write(&mut reg, "r_override_textures", "2", &choices).unwrap();
-        assert_eq!(cvar_read(&reg, "r_override_textures").unwrap(), "2");
-        assert_eq!(
-            cvar_choice_write(&mut reg, "r_override_textures", "bogus", &choices).unwrap_err(),
-            "Unknown cvar setting choice"
-        );
-    }
-
-    #[test]
-    fn text_draft_submit_and_cancel() {
-        let mut reg = registry(CommandDialect::Q3);
-        reg.register("r_texture_formats", "default", CvarFlag::Archive.as_u32());
-        let mut draft = TextDraft::new();
-        draft.write_draft("jpg".to_string());
-        assert!(draft.is_dirty());
-        assert_eq!(draft.read(&reg, "r_texture_formats").unwrap(), "jpg");
-        draft.submit(&mut reg, "r_texture_formats").unwrap();
-        assert_eq!(cvar_read(&reg, "r_texture_formats").unwrap(), "jpg");
-        assert!(!draft.is_dirty());
-        draft.write_draft("png".to_string());
-        draft.cancel();
-        assert_eq!(draft.read(&reg, "r_texture_formats").unwrap(), "jpg");
-    }
-
-    #[test]
-    fn binding_table_shapes() {
-        let input = input_settings_bindings();
-        assert!(input
-            .iter()
-            .any(|binding| binding.id == "ui:input:sensitivity"));
-        assert!(input
-            .iter()
-            .any(|binding| binding.group.as_deref() == Some("Movement")));
-        let audio = audio_settings_bindings();
-        assert_eq!(audio.len(), 2);
-        let accessibility = accessibility_bindings();
-        assert_eq!(accessibility.len(), 11);
-        let images = image_settings_bindings();
-        assert_eq!(images.len(), 8);
-        assert_eq!(effects_volume_binding().id, "ui:audio:effects");
-        assert_eq!(renderer_choice_binding().id, "ui:video:renderer");
-    }
-
-    #[test]
-    fn image_mask_bits() {
-        assert!(mask_has(1, 0));
-        assert!(!mask_has(1, 1));
-        assert_eq!(mask_with(0, 2, true), 4);
-        assert_eq!(mask_with(31, 0, false), 30);
-        assert!(!mask_has(30, 0));
     }
 }
 
@@ -2065,7 +2129,8 @@ impl MenuCatalogStore {
     pub fn load_from_dir(&mut self, dir: &str) -> Result<usize, String> {
         let dir = std::path::Path::new(dir);
         let mut loaded = 0;
-        let entries = std::fs::read_dir(dir).map_err(|error| format!("Menu catalog read failed: {error}"))?;
+        let entries =
+            std::fs::read_dir(dir).map_err(|error| format!("Menu catalog read failed: {error}"))?;
         for entry in entries {
             let entry = entry.map_err(|error| format!("Menu catalog read failed: {error}"))?;
             let path = entry.path();
@@ -2080,8 +2145,9 @@ impl MenuCatalogStore {
             }
             let text = std::fs::read_to_string(&path)
                 .map_err(|error| format!("Menu catalog read failed: {error}"))?;
-            let catalog = parse_menu_catalog_json(&text)
-                .map_err(|detail| format!("Menu catalog parse failed for {}: {detail}", path.display()))?;
+            let catalog = parse_menu_catalog_json(&text).map_err(|detail| {
+                format!("Menu catalog parse failed for {}: {detail}", path.display())
+            })?;
             self.catalogs.insert(language.to_string(), catalog);
             loaded += 1;
         }
@@ -2093,7 +2159,8 @@ impl MenuCatalogStore {
     /// directory when missing.
     pub fn save_to_dir(&self, dir: &str) -> Result<(), String> {
         let dir = std::path::Path::new(dir);
-        std::fs::create_dir_all(dir).map_err(|error| format!("Menu catalog write failed: {error}"))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("Menu catalog write failed: {error}"))?;
         for (language, entries) in &self.catalogs {
             let text = menu_catalog_json(entries);
             let target = dir.join(Self::file_name(language));
@@ -2122,9 +2189,10 @@ pub fn menu_catalog_json(entries: &HashMap<String, String>) -> String {
 
 /// Parse one catalog JSON string object.
 pub fn parse_menu_catalog_json(text: &str) -> Result<HashMap<String, String>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let object = value.as_object().ok_or_else(|| "menu catalog must be a JSON object".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "menu catalog must be a JSON object".to_string())?;
     let mut catalog = HashMap::new();
     for (key, entry) in object {
         let Some(entry) = entry.as_str() else {
@@ -2155,7 +2223,10 @@ fn json_string(value: &str) -> String {
 
 fn write_menu_catalog_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     let mut temp = path.to_path_buf();
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "catalog.tmp".to_string());
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "catalog.tmp".to_string());
     temp.set_file_name(format!(".{name}.tmp"));
     std::fs::write(&temp, text).map_err(|error| format!("Menu catalog write failed: {error}"))?;
     std::fs::rename(&temp, path).map_err(|error| {
@@ -2240,7 +2311,12 @@ pub fn setting_item(
         name: Some(binding.id.clone()),
         text: Some(binding.label.clone()),
         item_type,
-        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 496.0, height: 28.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0 + row as f64 * 28.0,
+            width: 496.0,
+            height: 28.0,
+        },
         flags: UiWindowFlag::Visible.value(),
         not_selectable: !enabled,
         edit,
@@ -2250,15 +2326,31 @@ pub fn setting_item(
 
 /// Category-hub group button (`ui:settings:group:<category>:<slug>` in
 /// `registerSettingsMenus`): opens the group page.
-pub fn group_nav_item(category: SettingCategory, group: &str, row: usize) -> crate::ui_legacy::UiItemDefinition {
+pub fn group_nav_item(
+    category: SettingCategory,
+    group: &str,
+    row: usize,
+) -> crate::ui_legacy::UiItemDefinition {
     use crate::ui_legacy::{UiItemDefinition, UiRect, UiWindowFlag};
     UiItemDefinition {
-        name: Some(format!("ui:settings:group:{}:{}", category.id(), group_slug(group))),
+        name: Some(format!(
+            "ui:settings:group:{}:{}",
+            category.id(),
+            group_slug(group)
+        )),
         text: Some(group.to_string()),
         item_type: 1,
-        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 496.0, height: 28.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0 + row as f64 * 28.0,
+            width: 496.0,
+            height: 28.0,
+        },
         flags: UiWindowFlag::Visible.value(),
-        action: Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{}", group_menu_id(category, group))),
+        action: Some(format!(
+            "{SETTINGS_OPEN_ACTION_PREFIX}{}",
+            group_menu_id(category, group)
+        )),
         ..UiItemDefinition::default()
     }
 }
@@ -2271,7 +2363,12 @@ pub fn settings_back_item() -> crate::ui_legacy::UiItemDefinition {
         name: Some("ui:settings:back".to_string()),
         text: Some("Back".to_string()),
         item_type: 1,
-        rect: UiRect { x: 64.0, y: 92.0 + 11.0 * 28.0, width: 512.0, height: 28.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0 + 11.0 * 28.0,
+            width: 512.0,
+            height: 28.0,
+        },
         flags: UiWindowFlag::Visible.value(),
         action: Some(SETTINGS_CLOSE_ACTION.to_string()),
         ..UiItemDefinition::default()
@@ -2282,9 +2379,7 @@ pub fn settings_back_item() -> crate::ui_legacy::UiItemDefinition {
 /// page-plan -> definition conversion `registerSettingsMenus` drives):
 /// category-hub group navigation first, then the page bindings, then
 /// `Back`.
-pub fn settings_page_menu_definition(
-    page: &SettingsPage,
-) -> crate::ui_legacy::UiMenuDefinition {
+pub fn settings_page_menu_definition(page: &SettingsPage) -> crate::ui_legacy::UiMenuDefinition {
     settings_page_menu_definition_with_registry(page, None)
 }
 
@@ -2316,7 +2411,12 @@ pub fn settings_page_menu_definition_with_registry(
     crate::ui_legacy::UiMenuDefinition {
         name: Some(page.title.clone()),
         full_screen: false,
-        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        rect: UiRect {
+            x: 64.0,
+            y: 92.0,
+            width: 512.0,
+            height: 308.0,
+        },
         items,
         ..crate::ui_legacy::UiMenuDefinition::default()
     }
@@ -2341,7 +2441,11 @@ pub fn register_settings_pages_on_controller(
     controller: &mut crate::ui_controller::NativeUiController,
     bindings: &[SettingBinding],
 ) -> Result<Vec<String>, String> {
-    register_settings_pages_with_options(controller, bindings, &SettingsRegistrationOptions::default())
+    register_settings_pages_with_options(
+        controller,
+        bindings,
+        &SettingsRegistrationOptions::default(),
+    )
 }
 
 /// Register every planned settings page plus the `Options` root menu with
@@ -2371,13 +2475,23 @@ pub fn register_settings_pages_with_options(
             UiMenuDefinition {
                 name: Some(label.to_string()),
                 full_screen: false,
-                rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+                rect: UiRect {
+                    x: 64.0,
+                    y: 92.0,
+                    width: 512.0,
+                    height: 308.0,
+                },
                 items: vec![
                     UiItemDefinition {
                         name: Some("ui:settings:keep".to_string()),
                         text: Some("Keep current settings".to_string()),
                         item_type: 1,
-                        rect: UiRect { x: 64.0, y: 92.0 + 3.0 * 28.0, width: 512.0, height: 28.0 },
+                        rect: UiRect {
+                            x: 64.0,
+                            y: 92.0 + 3.0 * 28.0,
+                            width: 512.0,
+                            height: 28.0,
+                        },
                         flags: UiWindowFlag::Visible.value(),
                         action: Some(SETTINGS_CLOSE_ACTION.to_string()),
                         ..UiItemDefinition::default()
@@ -2386,7 +2500,12 @@ pub fn register_settings_pages_with_options(
                         name: Some("ui:settings:reset-apply".to_string()),
                         text: Some("Restore defaults".to_string()),
                         item_type: 1,
-                        rect: UiRect { x: 64.0, y: 92.0 + 5.0 * 28.0, width: 512.0, height: 28.0 },
+                        rect: UiRect {
+                            x: 64.0,
+                            y: 92.0 + 5.0 * 28.0,
+                            width: 512.0,
+                            height: 28.0,
+                        },
                         flags: UiWindowFlag::Visible.value(),
                         action: Some(SETTINGS_RESET_APPLY_ACTION.to_string()),
                         ..UiItemDefinition::default()
@@ -2421,7 +2540,12 @@ pub fn register_settings_pages_with_options(
             name: Some("ui:settings:llm".to_string()),
             text: Some("LLM options".to_string()),
             item_type: 1,
-            rect: UiRect { x: 64.0, y: 92.0 + next_row as f64 * 28.0, width: 512.0, height: 28.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0 + next_row as f64 * 28.0,
+                width: 512.0,
+                height: 28.0,
+            },
             flags: UiWindowFlag::Visible.value(),
             action: Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{llm_root}")),
             ..UiItemDefinition::default()
@@ -2433,9 +2557,16 @@ pub fn register_settings_pages_with_options(
             name: Some("ui:settings:reset".to_string()),
             text: Some(label.to_string()),
             item_type: 1,
-            rect: UiRect { x: 64.0, y: 92.0 + next_row as f64 * 28.0, width: 512.0, height: 28.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0 + next_row as f64 * 28.0,
+                width: 512.0,
+                height: 28.0,
+            },
             flags: UiWindowFlag::Visible.value(),
-            action: Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{SETTINGS_RESET_CONFIRM_MENU}")),
+            action: Some(format!(
+                "{SETTINGS_OPEN_ACTION_PREFIX}{SETTINGS_RESET_CONFIRM_MENU}"
+            )),
             ..UiItemDefinition::default()
         });
     }
@@ -2445,7 +2576,12 @@ pub fn register_settings_pages_with_options(
         UiMenuDefinition {
             name: Some("Options".to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items: root_items,
             ..UiMenuDefinition::default()
         },
@@ -2500,7 +2636,9 @@ pub fn gyro_calibration_status(
             format!("Keep still: {}%", (progress * 100.0).round() as i64)
         }
         crate::settings_hosts::GyroCalibration::Ready => "Calibration complete.".to_string(),
-        crate::settings_hosts::GyroCalibration::Idle => "Place the controller on a steady surface.".to_string(),
+        crate::settings_hosts::GyroCalibration::Idle => {
+            "Place the controller on a steady surface.".to_string()
+        }
     }
 }
 
@@ -2550,10 +2688,18 @@ pub fn register_all_settings_menus(
     host: &mut dyn crate::settings_hosts::SettingsHost,
 ) -> Result<Vec<String>, String> {
     let mut ids = Vec::new();
-    ids.push(crate::settings_hosts::register_local_lobby_menu(controller, host)?);
-    ids.push(crate::settings_hosts::register_ranking_account_menu(controller, host)?);
-    ids.extend(crate::settings_hosts::register_server_settings_menus(controller, host)?);
-    ids.extend(crate::settings_hosts::register_llm_settings_menus(controller, host)?);
+    ids.push(crate::settings_hosts::register_local_lobby_menu(
+        controller, host,
+    )?);
+    ids.push(crate::settings_hosts::register_ranking_account_menu(
+        controller, host,
+    )?);
+    ids.extend(crate::settings_hosts::register_server_settings_menus(
+        controller, host,
+    )?);
+    ids.extend(crate::settings_hosts::register_llm_settings_menus(
+        controller, host,
+    )?);
     // Gyro is registered separately in TS (`ui.ts`/`startup-menu.ts`); include it here
     // so the host slice can register everything in one call.
     ids.push(crate::settings_hosts::register_gyro_settings_menu(

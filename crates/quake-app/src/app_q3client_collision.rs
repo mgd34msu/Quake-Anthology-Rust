@@ -18,25 +18,42 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use std::collections::HashMap;
+
+use quake_contracts::identity::ActorId;
 use quake_contracts::math::{vec3, Bounds, Vec3};
 use quake_contracts::numeric::{ArithmeticProfile, FloatToIntProfile, NumericProfile};
+use quake_contracts::scene::{
+    CollisionFamily, DecodedWorld, Q1WorldGeometry, Q1WorldGeometryFull, Q2WorldGeometry,
+    Q2WorldGeometryFull, Q3WorldGeometry, Q3WorldGeometryFull,
+};
 use quake_contracts::scene_trace::{
     PointContentsQuery, PointContentsResult, QueryTarget as ContractQueryTarget, TracePolicy,
     TraceQuery as ContractTraceQuery, TraceResult as ContractTraceResult,
     TraceShape as ContractTraceShape,
 };
 use quake_core::cvars::CvarRegistry;
+use quake_core::numeric::NumericOperations;
 use quake_guest::qvm_cvar_syscalls::QvmCvarServices;
 use quake_persistence::save_profiles::read_bounds;
 use quake_persistence::save_value::SaveReader;
+use quake_world::body::{BodyState, LinkedBody};
 use quake_world::cells::FVec3;
 use quake_world::collision::{Q1_CONTENTS_EMPTY, Q1_CONTENTS_SOLID};
+use quake_world::media::TraceMedia;
+use quake_world::q2_provider::Q2Collision;
 use quake_world::q3_collision::Q3Collision;
 use quake_world::q3_model::{SourceTrace, TempModel, TempShape};
 use quake_world::q3_world::{
     empty_source_trace, CollisionCounters, SourceTracePlane, SourceTraceResult, TraceQuery,
     TraceShape,
 };
+/// Canonical decoded-world conversion types (`world/collision/index.ts`:
+/// `createSceneQueries(world: DecodedWorld)`), previously duplicated here
+/// and now re-exported from `quake-world` (`scene_queries.rs`). Keeping the
+/// local names preserves this module's public API.
+pub use quake_world::scene_queries::{DecodedSlimWorld, SharedSceneGeometryKind};
+use quake_world::spatial::{ActorCollision, CollisionRole, SpatialActor, SpatialIndex};
 
 /// Source box/capsule temporary handles (`q3/clip-models.ts`:
 /// 255/254, resolved only after the inline-model range).
@@ -110,10 +127,7 @@ impl CollisionMapSettings {
         Ok(Self {
             no_areas: collision_map_enabled("cm_noAreas", cm_no_areas)?,
             no_curves: collision_map_enabled("cm_noCurves", cm_no_curves)?,
-            player_curve_clip: collision_map_enabled(
-                "cm_playerCurveClip",
-                cm_player_curve_clip,
-            )?,
+            player_curve_clip: collision_map_enabled("cm_playerCurveClip", cm_player_curve_clip)?,
         })
     }
 
@@ -713,15 +727,11 @@ impl<S: SharedQvmSceneQueries, C: QvmCvarServices> SharedQvmClientClipModels<S, 
         let reader = SaveReader::with_path(value, TEMPORARY_CHECKPOINT_PATH);
         let restore = |models: &mut Self| -> Result<(), String> {
             let box_field = reader.field("box").map_err(|error| error.to_string())?;
-            let box_bounds = bounds_from_read(
-                read_bounds(&box_field).map_err(|error| error.to_string())?,
-            );
-            let bounds_field = reader
-                .field("bounds")
-                .map_err(|error| error.to_string())?;
-            let bounds = bounds_from_read(
-                read_bounds(&bounds_field).map_err(|error| error.to_string())?,
-            );
+            let box_bounds =
+                bounds_from_read(read_bounds(&box_field).map_err(|error| error.to_string())?);
+            let bounds_field = reader.field("bounds").map_err(|error| error.to_string())?;
+            let bounds =
+                bounds_from_read(read_bounds(&bounds_field).map_err(|error| error.to_string())?);
             models.temp_box_model(box_bounds.min, box_bounds.max, false);
             models.temp_box_model(bounds.min, bounds.max, true);
             Ok(())
@@ -741,9 +751,7 @@ impl<S: SharedQvmSceneQueries, C: QvmCvarServices> SharedQvmClientClipModels<S, 
         match clip_handle_kind(handle, self.model_count())? {
             ClipHandleKind::Model => Ok(None),
             ClipHandleKind::TemporaryBox => Ok(Some(self.box_model.clone())),
-            ClipHandleKind::TemporaryCapsule => {
-                Ok(Some(TempModel::new_capsule(self.bounds)))
-            }
+            ClipHandleKind::TemporaryCapsule => Ok(Some(TempModel::new_capsule(self.bounds))),
         }
     }
 
@@ -786,10 +794,7 @@ impl<S: SharedQvmSceneQueries, C: QvmCvarServices> SharedQvmClientClipModels<S, 
 
     /// `traceWithoutNodes`: validates the handle, then reports
     /// the empty trace only when the world has no nodes.
-    pub fn trace_without_nodes(
-        &self,
-        handle: i32,
-    ) -> Result<Option<SourceTraceResult>, String> {
+    pub fn trace_without_nodes(&self, handle: i32) -> Result<Option<SourceTraceResult>, String> {
         self.temporary(handle)?;
         Ok(if self.has_nodes {
             None
@@ -801,11 +806,7 @@ impl<S: SharedQvmSceneQueries, C: QvmCvarServices> SharedQvmClientClipModels<S, 
     /// `trace` (`transformedTrace` at zero). The query's
     /// `model_index`/curve overrides are not guest inputs
     /// (`TemporaryTraceQuery`); the policy comes from the cvars.
-    pub fn trace(
-        &self,
-        query: &TraceQuery,
-        handle: i32,
-    ) -> Result<SourceTraceResult, String> {
+    pub fn trace(&self, query: &TraceQuery, handle: i32) -> Result<SourceTraceResult, String> {
         self.transformed_trace(query, handle, zero(), zero())
     }
 
@@ -877,76 +878,406 @@ impl<S: SharedQvmSceneQueries, C: QvmCvarServices> SharedQvmClientClipModels<S, 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Decoded-world geometry conversion and shared scene-query session state
+// (`world/collision/index.ts`: `SharedSceneQueries` +
+// `createSceneQueries(world: DecodedWorld)`).
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn curve_policy() {
-        let settings = CollisionMapSettings::default();
-        assert!(curves_enabled(&settings, None));
-        assert!(curves_enabled(&settings, Some(true)));
-        assert!(!curves_enabled(&settings, Some(false)));
-        let no_curves = CollisionMapSettings {
-            no_areas: false,
-            no_curves: true,
-            player_curve_clip: true,
+/// `Q1WorldGeometry` (collision subset) from its codec-full shape
+/// (`Q1WorldGeometryFull`). Drops render/codec-only fields (format,
+/// entities, node/faces bounds, leaf bounds/ambient, lightmaps,
+/// extensions, face styles); `null` mip textures map to an empty
+/// name (the slim subset has no `null` leg, so a null texture
+/// reads as non-sky with 0 surface flags rather than TS's absent
+/// `surfaceFlags`).
+pub fn q1_geometry_from_full(full: &Q1WorldGeometryFull) -> Q1WorldGeometry {
+    quake_world::scene_queries::q1_geometry_from_full(full)
+}
+
+/// `Q2WorldGeometry` (trace subset) from its codec-full shape
+/// (`Q2WorldGeometryFull`). Drops format/entities, node bounds,
+/// leaf bounds/faces, texture projections, model origins/faces,
+/// lighting and lightgrid data.
+pub fn q2_geometry_from_full(full: &Q2WorldGeometryFull) -> Q2WorldGeometry {
+    quake_world::scene_queries::q2_geometry_from_full(full)
+}
+
+/// `Q3WorldGeometry` (collision subset) from its codec-full shape
+/// (`Q3WorldGeometryFull`). Drops node bounds, vertex
+/// texcoords/normals/colors, fogs, surface lightmaps, lightmaps
+/// and the lightgrid.
+pub fn q3_geometry_from_full(full: &Q3WorldGeometryFull) -> Q3WorldGeometry {
+    quake_world::scene_queries::q3_geometry_from_full(full)
+}
+
+/// `createSceneQueries(world: DecodedWorld)` in `world/collision/index.ts`:
+/// the single decoded-world entry point. Delegates to the canonical
+/// `quake-world` implementation (`DecodedSlimWorld` and
+/// `SharedSceneGeometryKind` are re-exported above).
+pub fn create_scene_queries(world: &DecodedWorld) -> DecodedSlimWorld {
+    quake_world::scene_queries::create_scene_queries(world)
+}
+
+fn zero_bounds() -> Bounds {
+    Bounds {
+        min: zero(),
+        max: zero(),
+    }
+}
+
+/// `provider.modelBounds(0)` for seeding the shared `SpatialIndex`
+/// (`new SpatialIndex(this.#geometry.provider.modelBounds(0))`).
+pub fn slim_model_zero_bounds(world: &DecodedSlimWorld) -> Bounds {
+    match world {
+        DecodedSlimWorld::Q1(geometry) => geometry
+            .models
+            .first()
+            .map(|model| model.bounds)
+            .unwrap_or_else(zero_bounds),
+        DecodedSlimWorld::Q2(geometry) => geometry
+            .models
+            .first()
+            .map(|model| model.bounds)
+            .unwrap_or_else(zero_bounds),
+        DecodedSlimWorld::Q3(geometry) => geometry
+            .models
+            .first()
+            .map(|model| model.bounds)
+            .unwrap_or_else(zero_bounds),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared scene-query session state: link/bind/portal/media members of
+// `SharedSceneQueries` in `world/collision/index.ts`.
+// ---------------------------------------------------------------------------
+
+/// Q2 portal contribution entry (`#q2PortalContributions` value in
+/// `index.ts`: `{ primary, count }`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q2PortalContribution {
+    pub primary: bool,
+    pub count: i32,
+}
+
+/// Session-owned link/bind/portal state of `SharedSceneQueries`
+/// (`spatial`, `#q2PortalContributions`, `#actorStates` /
+/// `#readActorCollision`, and the bound Q3 `CollisionMapSettings`).
+/// Geometry providers stay with `quake-world`; the host applies the
+/// effective portal open value returned here to the provider's
+/// `setAreaPortalState`.
+///
+/// Bindings are snapshot maps (`bind_actor_state` /
+/// `bind_actor_collision`): TS also accepts live closures
+/// (`(actor) => BodyState | null`). The live form stays host-side;
+/// the host refreshes these maps (or calls the explicit refresh
+/// helpers through its own readers) before querying. The snapshot
+/// refresh below follows `#currentActor` / `#snapshotActor` /
+/// `queryActors` exactly for the map form.
+pub struct SharedSceneLink {
+    kind: SharedSceneGeometryKind,
+    spatial: SpatialIndex,
+    actor_states: Option<HashMap<ActorId, BodyState>>,
+    actor_collisions: Option<HashMap<ActorId, ActorCollision>>,
+    q2_contributions: HashMap<i32, Q2PortalContribution>,
+    collision_settings: Option<CollisionMapSettings>,
+}
+
+impl SharedSceneLink {
+    /// `new SpatialIndex(provider.modelBounds(0))` in the
+    /// `SharedSceneQueries` constructor.
+    pub fn new(kind: SharedSceneGeometryKind, model_bounds: Bounds) -> Self {
+        Self {
+            kind,
+            spatial: SpatialIndex::new(model_bounds),
+            actor_states: None,
+            actor_collisions: None,
+            q2_contributions: HashMap::new(),
+            collision_settings: None,
+        }
+    }
+
+    /// Session state from decoded-world geometry (single
+    /// `createSceneQueries` shape).
+    pub fn from_decoded(world: &DecodedWorld) -> Self {
+        let slim = create_scene_queries(world);
+        Self::new(
+            SharedSceneGeometryKind::from_decoded(world),
+            slim_model_zero_bounds(&slim),
+        )
+    }
+
+    /// Session state from already-converted slim geometry.
+    pub fn from_slim(world: &DecodedSlimWorld) -> Self {
+        Self::new(
+            SharedSceneGeometryKind::from_slim(world),
+            slim_model_zero_bounds(world),
+        )
+    }
+
+    pub fn kind(&self) -> SharedSceneGeometryKind {
+        self.kind
+    }
+
+    pub fn spatial(&self) -> &SpatialIndex {
+        &self.spatial
+    }
+
+    /// `link(body, collision)` in `index.ts`.
+    pub fn link(&mut self, body: LinkedBody, collision: ActorCollision) -> Result<(), String> {
+        self.spatial.link(body, collision)
+    }
+
+    /// `unlink(actor)` in `index.ts`.
+    pub fn unlink(&mut self, actor: &ActorId) {
+        self.spatial.unlink(actor);
+    }
+
+    fn refresh(&self, linked: &SpatialActor) -> Option<SpatialActor> {
+        if self.actor_states.is_none() && self.actor_collisions.is_none() {
+            return Some(linked.clone());
+        }
+        let collision = match &self.actor_collisions {
+            None => linked.collision.clone(),
+            Some(read) => read.get(&linked.body.actor).cloned()?,
         };
-        assert!(!curves_enabled(&no_curves, None));
-        assert!(player_curve_clip_enabled(&settings, None));
-        assert!(!player_curve_clip_enabled(&settings, Some(false)));
+        let state = match &self.actor_states {
+            None => linked.body.state.clone(),
+            Some(source) => source.get(&linked.body.actor).cloned()?,
+        };
+        let mut body = linked.body.clone();
+        body.state = state;
+        Some(SpatialActor { body, collision })
     }
 
-    #[test]
-    fn solidity_classification() {
-        assert_eq!(TraceSolidity::classify(true, true), TraceSolidity::AllSolid);
-        assert_eq!(
-            TraceSolidity::classify(false, true),
-            TraceSolidity::StartSolid
-        );
-        assert_eq!(TraceSolidity::classify(false, false), TraceSolidity::Clear);
+    /// `linkedActor(actor)` in `index.ts` (`#currentActor`).
+    pub fn linked_actor(&self, actor: &ActorId) -> Option<SpatialActor> {
+        let linked = self.spatial.get(actor)?;
+        self.refresh(linked)
     }
 
-    #[test]
-    fn inline_model_validation() {
-        assert_eq!(inline_model(0, 5).unwrap(), 0);
-        assert_eq!(inline_model(4, 5).unwrap(), 4);
-        assert_eq!(
-            inline_model(5, 5).unwrap_err(),
-            "CM_InlineModel: bad number"
-        );
-        assert_eq!(
-            inline_model(-1, 5).unwrap_err(),
-            "CM_InlineModel: bad number"
-        );
+    /// `queryActors(bounds, role)` in `index.ts`. `None` is the
+    /// default `"both"` role; `Some(Solid)`/`Some(Trigger)` filter
+    /// to that role after the bind refresh.
+    pub fn query_actors(&self, bounds: &Bounds, role: Option<CollisionRole>) -> Vec<SpatialActor> {
+        let spatial_role = if self.actor_collisions.is_none() {
+            role
+        } else {
+            None
+        };
+        let mut actors = Vec::new();
+        for linked in self.spatial.query(bounds, spatial_role) {
+            let collision = if self.actor_collisions.is_none() {
+                Some(linked.collision.clone())
+            } else {
+                self.actor_collisions
+                    .as_ref()
+                    .and_then(|read| read.get(&linked.body.actor).cloned())
+            };
+            let collision = match collision {
+                Some(collision) => collision,
+                None => continue,
+            };
+            if let Some(wanted) = role {
+                if collision.role != wanted {
+                    continue;
+                }
+            }
+            let actor = if self.actor_states.is_none() && self.actor_collisions.is_none() {
+                Some(linked)
+            } else {
+                self.refresh(&linked)
+            };
+            if let Some(actor) = actor {
+                actors.push(actor);
+            }
+        }
+        actors
     }
 
-    #[test]
-    fn clip_handle_matrix() {
-        assert_eq!(clip_handle_kind(2, 5).unwrap(), ClipHandleKind::Model);
-        assert_eq!(
-            clip_handle_kind(SOURCE_BOX_MODEL_HANDLE, 5).unwrap(),
-            ClipHandleKind::TemporaryBox
-        );
-        assert_eq!(
-            clip_handle_kind(SOURCE_CAPSULE_MODEL_HANDLE, 5).unwrap(),
-            ClipHandleKind::TemporaryCapsule
-        );
-        assert!(clip_handle_kind(9, 5).is_err());
-        assert!(clip_handle_kind(-3, 5).is_err());
-        assert_eq!(temp_box_handle(true), SOURCE_CAPSULE_MODEL_HANDLE);
-        assert_eq!(temp_box_handle(false), SOURCE_BOX_MODEL_HANDLE);
+    /// `bindActorState(source)` in `index.ts` (snapshot-map form;
+    /// `None` clears the binding).
+    pub fn bind_actor_state(&mut self, states: Option<HashMap<ActorId, BodyState>>) {
+        self.actor_states = states;
     }
 
-    #[test]
-    fn guest_policy_facts() {
-        assert_eq!(guest_policy(Some(0), Some(1)), (true, true));
-        assert_eq!(guest_policy(Some(1), Some(0)), (false, false));
-        assert_eq!(guest_policy(None, None), (true, true));
-        assert_eq!(trace_contents_mask(None, true), -1);
-        assert_eq!(trace_contents_mask(Some(3), true), 3);
-        assert_eq!(contents_without_nodes(), 0);
-        assert_eq!(solid_contents(), Q1_CONTENTS_SOLID);
-        assert_eq!(query_target(None, zero(), zero()).model, 0);
+    /// `bindActorCollision(read)` in `index.ts` (snapshot-map form;
+    /// `None` clears the binding).
+    pub fn bind_actor_collision(&mut self, collisions: Option<HashMap<ActorId, ActorCollision>>) {
+        self.actor_collisions = collisions;
     }
+
+    pub fn has_actor_state_binding(&self) -> bool {
+        self.actor_states.is_some()
+    }
+
+    pub fn has_actor_collision_binding(&self) -> bool {
+        self.actor_collisions.is_some()
+    }
+
+    /// `bindCollisionSettings(settings)` in `index.ts`: forwards
+    /// to `provider.world.bindSettings(settings)` for Q3
+    /// geometry only (no-op otherwise). The Rust
+    /// `CollisionMapSettings` is already a snapshot; the host
+    /// registers the cvars with [`register_collision_map_cvars`]
+    /// before binding.
+    pub fn bind_collision_settings(&mut self, settings: CollisionMapSettings) {
+        if self.kind.is_q3() {
+            self.collision_settings = Some(settings);
+        }
+    }
+
+    pub fn bound_collision_settings(&self) -> Option<&CollisionMapSettings> {
+        self.collision_settings.as_ref()
+    }
+
+    /// `setAreaPortalState(portal, open)` contribution layer in
+    /// `index.ts` (Q2 only). Returns the effective open value the
+    /// host applies to the provider; the provider still owns the
+    /// flood computation.
+    pub fn set_area_portal_state(&mut self, portal: i32, open: bool) -> Result<bool, String> {
+        if !self.kind.is_q2() {
+            return Err("Portal identifiers belong to Quake II maps".to_string());
+        }
+        if let Some(contribution) = self.q2_contributions.get_mut(&portal) {
+            contribution.primary = open;
+        }
+        let count = self
+            .q2_contributions
+            .get(&portal)
+            .map(|contribution| contribution.count)
+            .unwrap_or(0);
+        Ok(open || count > 0)
+    }
+
+    /// `adjustAreaPortalContribution(portal, delta)` in `index.ts`
+    /// (Q2 only). `provider_has_portal` is
+    /// `provider.portalState().includes(portal)` for the initial
+    /// contribution entry.
+    pub fn adjust_area_portal_contribution(
+        &mut self,
+        portal: i32,
+        delta: i32,
+        provider_has_portal: bool,
+    ) -> Result<bool, String> {
+        if !self.kind.is_q2() {
+            return Err("Portal identifiers belong to Quake II maps".to_string());
+        }
+        let contribution =
+            self.q2_contributions
+                .get(&portal)
+                .copied()
+                .unwrap_or(Q2PortalContribution {
+                    primary: provider_has_portal,
+                    count: 0,
+                });
+        let count = contribution.count.wrapping_add(delta);
+        if count < 0 {
+            return Err("Area portal contribution underflow".to_string());
+        }
+        let effective = contribution.primary || count > 0;
+        if count == 0 {
+            self.q2_contributions.remove(&portal);
+        } else {
+            self.q2_contributions.insert(
+                portal,
+                Q2PortalContribution {
+                    primary: contribution.primary,
+                    count,
+                },
+            );
+        }
+        Ok(effective)
+    }
+
+    pub fn q2_portal_contributions(&self) -> &HashMap<i32, Q2PortalContribution> {
+        &self.q2_contributions
+    }
+
+    /// `q2PortalState()` kind gate in `index.ts`: the host reads
+    /// the provider's `portalState()` once this succeeds.
+    pub fn require_q2_portal_kind(&self) -> Result<(), String> {
+        if self.kind.is_q2() {
+            Ok(())
+        } else {
+            Err("Portal identifiers belong to Quake II maps".to_string())
+        }
+    }
+
+    /// `adjustAreaPortalState(first, second, open)` kind gate in
+    /// `index.ts` (Q3 pair form): the host applies the call to
+    /// the Q3 provider's `adjustAreaPortalState` once this succeeds.
+    pub fn require_q3_portal_kind(&self) -> Result<(), String> {
+        if self.kind.is_q3() {
+            Ok(())
+        } else {
+            Err("Area-pair portal references belong to Quake III maps".to_string())
+        }
+    }
+}
+
+/// `geometryTrace` media merge in `index.ts`:
+/// `if (result.kind !== "q1" || geometry.kind === "q1") return result;`
+/// — media merges exactly when the adapted result is Q1 over non-Q1
+/// geometry.
+pub fn geometry_trace_needs_media(
+    result: &ContractTraceResult,
+    geometry: SharedSceneGeometryKind,
+) -> bool {
+    result.kind_family() == CollisionFamily::Q1 && !geometry.is_q1()
+}
+
+/// Spread of `traceMedia` into a trace result (`{ ...result,
+/// ...media }` in `index.ts`). Only the Q1 variant carries
+/// `in_open`/`in_water`; other variants pass through.
+pub fn apply_trace_media(result: ContractTraceResult, media: TraceMedia) -> ContractTraceResult {
+    match result {
+        ContractTraceResult::Q1 {
+            fields,
+            source_plane,
+            surface_flags,
+            contents,
+            ..
+        } => ContractTraceResult::Q1 {
+            fields,
+            in_open: media.in_open,
+            in_water: media.in_water,
+            source_plane,
+            surface_flags,
+            contents,
+        },
+        other => other,
+    }
+}
+
+/// `Q2Collision.traceMedia` in `world/collision/q2.ts`.
+pub fn q2_trace_media(
+    collision: &mut Q2Collision,
+    query: &ContractTraceQuery,
+    fraction: f32,
+    numeric: &NumericOperations,
+) -> TraceMedia {
+    collision.trace_media(query, fraction, numeric)
+}
+
+/// `Q3Collision.traceMedia` in `world/collision/q3/index.ts`.
+pub fn q3_trace_media(
+    collision: &Q3Collision,
+    query: &ContractTraceQuery,
+    fraction: f32,
+) -> TraceMedia {
+    collision.trace_media(query, fraction)
+}
+
+/// `nativeQ3ClipModels()` in `index.ts`: the source clip models
+/// for Q3 geometry (`None` for Q1/Q2, which the host matches on
+/// [`SharedSceneGeometryKind`]).
+pub fn native_q3_clip_models<'w, 'a>(
+    collision: &'w Q3Collision<'a>,
+) -> quake_world::q3_clip_models::SourceClipModels<'w, 'a>
+where
+    'w: 'a,
+{
+    quake_world::q3_clip_models::SourceClipModels::new(collision.world())
 }

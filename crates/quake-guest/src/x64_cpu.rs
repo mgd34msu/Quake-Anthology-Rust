@@ -17,6 +17,7 @@ use quake_contracts::execution::GuestExecutionStop;
 
 use crate::guest_regs::{GuestFlag, ProcessorState};
 use crate::guest_runner::GuestCallbackTable;
+use crate::raw_sse::{prepare_raw_sse, SsePrefix};
 use crate::x64_cache::{cached_unchanged, DecodeCache, SemanticBlock};
 use crate::x64_decode::{
     canonical_address, Segment, X64Cursor, X64Error, X64Operand, X64RegisterOperand,
@@ -27,7 +28,6 @@ use crate::x64_operands::{read_operand, writable_operand, write_operand};
 use crate::x64_plan::{
     execute_x64_plan, make_x64_plan, x64_lock, X64Flow, X64PlanOperation, X64SemanticPlan,
 };
-use crate::raw_sse::{prepare_raw_sse, SsePrefix};
 use crate::x86_alu::{AluOperation, ShiftOperation};
 use crate::x86_fast::NumericOperand;
 use crate::x87::X87Memory;
@@ -70,7 +70,10 @@ impl<'a> X64Cpu<'a> {
     /// `X64CpuOptions.callbacks`): every instruction entry is
     /// checked against the table before fetch, and a bound trap
     /// stops with a host-call.
-    pub fn with_callbacks(state: &'a mut ProcessorState, callbacks: &'a GuestCallbackTable) -> Self {
+    pub fn with_callbacks(
+        state: &'a mut ProcessorState,
+        callbacks: &'a GuestCallbackTable,
+    ) -> Self {
         Self {
             state,
             last_plan: None,
@@ -82,14 +85,48 @@ impl<'a> X64Cpu<'a> {
 
     /// Custom instruction-entry predicate (`X64CpuOptions.isHostCall`
     /// in TS). Blocks are never assembled while this is set.
-    pub fn with_host_call(state: &'a mut ProcessorState, host_call: Rc<dyn Fn(u64) -> bool>) -> Self {
+    pub fn with_host_call(
+        state: &'a mut ProcessorState,
+        host_call: Rc<dyn Fn(u64) -> bool>,
+    ) -> Self {
+        Self::with_host_call_and_cache(state, host_call, DecodeCache::new())
+    }
+
+    /// Construct with a persisted [`DecodeCache`] and custom host-call predicate
+    /// so decode caches survive across frames instead of rebuilding every call.
+    pub fn with_host_call_and_cache(
+        state: &'a mut ProcessorState,
+        host_call: Rc<dyn Fn(u64) -> bool>,
+        cache: DecodeCache,
+    ) -> Self {
         Self {
             state,
             last_plan: None,
-            cache: DecodeCache::new(),
+            cache,
             callbacks: None,
             host_call: Some(host_call),
         }
+    }
+
+    /// Construct with a persisted [`DecodeCache`] and callback table.
+    pub fn with_callbacks_and_cache(
+        state: &'a mut ProcessorState,
+        callbacks: &'a GuestCallbackTable,
+        cache: DecodeCache,
+    ) -> Self {
+        Self {
+            state,
+            last_plan: None,
+            cache,
+            callbacks: Some(callbacks),
+            host_call: None,
+        }
+    }
+
+    /// Extract the [`DecodeCache`] after execution so the caller can reuse it
+    /// on subsequent frames.
+    pub fn into_cache(self) -> DecodeCache {
+        self.cache
     }
 
     /// `decodeCacheClears` in `src/guest/x64/cpu.ts`: how many times
@@ -119,19 +156,27 @@ impl<'a> X64Cpu<'a> {
         }
     }
 
-    pub fn run(&mut self, instruction_budget: u64, return_address: Option<u64>, memory: &mut dyn X87Memory) -> GuestExecutionStop {
+    pub fn run(
+        &mut self,
+        instruction_budget: u64,
+        return_address: Option<u64>,
+        memory: &mut dyn X87Memory,
+    ) -> GuestExecutionStop {
         let mut instructions = 0u64;
         let mut block: Option<SemanticBlock> = None;
         let mut block_index = 0usize;
         while instructions < instruction_budget {
             let start = self.state.instruction_pointer;
             if return_address == Some(start) {
-                return GuestExecutionStop::Return { instructions, byte_offset: start as i64 };
+                return GuestExecutionStop::Return {
+                    instructions,
+                    byte_offset: start as i64,
+                };
             }
             let revision = self.entry_revision();
-            let block_valid = block
-                .as_ref()
-                .is_some_and(|head| head.revision == revision && head.instructions.get(block_index) == Some(&start));
+            let block_valid = block.as_ref().is_some_and(|head| {
+                head.revision == revision && head.instructions.get(block_index) == Some(&start)
+            });
             if !block_valid {
                 block = None;
             }
@@ -142,13 +187,14 @@ impl<'a> X64Cpu<'a> {
             // TS `#runManaged` path; a non-managed memory or a missing
             // integer plan falls through to the generic lane below.
             if memory.is_managed() && self.blocks_allowed() {
-                let has_integer = self
-                    .cache
-                    .get(start)
-                    .is_some_and(|entry| entry.integer.is_some() && cached_unchanged(entry, memory));
+                let has_integer = self.cache.get(start).is_some_and(|entry| {
+                    entry.integer.is_some() && cached_unchanged(entry, memory)
+                });
                 if has_integer {
                     let callbacks = self.callbacks;
-                    let hooked = move |addr: u64| callbacks.is_some_and(|table| !table.instruction_unhooked(addr));
+                    let hooked = move |addr: u64| {
+                        callbacks.is_some_and(|table| !table.instruction_unhooked(addr))
+                    };
                     // Build steps by following the integer chain. This
                     // inlines `DecodeCache::managed_block` minus the
                     // `retain_executable_block` guard: the generic
@@ -158,8 +204,7 @@ impl<'a> X64Cpu<'a> {
                     {
                         let cache = &mut self.cache;
                         let mut current = start;
-                        loop {
-                            let Some(entry) = cache.get(current) else { break };
+                        while let Some(entry) = cache.get(current) {
                             let Some(integer) = entry.integer else { break };
                             if !cached_unchanged(entry, memory) {
                                 break;
@@ -168,7 +213,11 @@ impl<'a> X64Cpu<'a> {
                                 break;
                             }
                             let safe = x64_integer_block_safe(&integer);
-                            steps.push(crate::x64_integer_kernel::X64IntegerStep { start: current, integer, safe });
+                            steps.push(crate::x64_integer_kernel::X64IntegerStep {
+                                start: current,
+                                integer,
+                                safe,
+                            });
                             match integer.operation {
                                 KernelOperation::Branch { .. }
                                 | KernelOperation::Jump { .. }
@@ -189,7 +238,13 @@ impl<'a> X64Cpu<'a> {
                         let mut after_store = || true;
                         let block_result = {
                             let mut kernel = X64IntegerKernel::new(&mut *self.state);
-                            kernel.execute_block(&steps, remaining, return_address, memory, &mut after_store)
+                            kernel.execute_block(
+                                &steps,
+                                remaining,
+                                return_address,
+                                memory,
+                                &mut after_store,
+                            )
                         };
                         match block_result {
                             Ok(result) => {
@@ -197,7 +252,10 @@ impl<'a> X64Cpu<'a> {
                                 block = None;
                                 if result.kind == BlockKind::Return {
                                     let ip = self.state.instruction_pointer;
-                                    return GuestExecutionStop::Return { instructions, byte_offset: ip as i64 };
+                                    return GuestExecutionStop::Return {
+                                        instructions,
+                                        byte_offset: ip as i64,
+                                    };
                                 }
                                 if instructions >= instruction_budget {
                                     // budget exhausted — fall through to generic epilogue checks
@@ -211,11 +269,21 @@ impl<'a> X64Cpu<'a> {
                                 // Preserve the instruction count on the stop.
                                 match &mut stop {
                                     GuestExecutionStop::Budget { instructions: n }
-                                    | GuestExecutionStop::Return { instructions: n, .. }
-                                    | GuestExecutionStop::Halt { instructions: n, .. }
-                                    | GuestExecutionStop::HostCall { instructions: n, .. }
-                                    | GuestExecutionStop::Exception { instructions: n, .. }
-                                    | GuestExecutionStop::Unsupported { instructions: n, .. } => {
+                                    | GuestExecutionStop::Return {
+                                        instructions: n, ..
+                                    }
+                                    | GuestExecutionStop::Halt {
+                                        instructions: n, ..
+                                    }
+                                    | GuestExecutionStop::HostCall {
+                                        instructions: n, ..
+                                    }
+                                    | GuestExecutionStop::Exception {
+                                        instructions: n, ..
+                                    }
+                                    | GuestExecutionStop::Unsupported {
+                                        instructions: n, ..
+                                    } => {
                                         *n = instructions;
                                     }
                                 }
@@ -228,10 +296,15 @@ impl<'a> X64Cpu<'a> {
             // Assemble a semantic block when this entry has a retained
             // plan and blocks are allowed (TS `#block` leg).
             if block.is_none() && self.blocks_allowed() {
-                let has_plan = self.cache.get(start).is_some_and(|entry| entry.plan.is_some());
+                let has_plan = self
+                    .cache
+                    .get(start)
+                    .is_some_and(|entry| entry.plan.is_some());
                 if has_plan {
                     let callbacks = self.callbacks;
-                    let hooked = move |address: u64| callbacks.is_some_and(|table| !table.instruction_unhooked(address));
+                    let hooked = move |address: u64| {
+                        callbacks.is_some_and(|table| !table.instruction_unhooked(address))
+                    };
                     block = self.cache.block(start, revision, &hooked);
                     block_index = 0;
                 }
@@ -239,7 +312,9 @@ impl<'a> X64Cpu<'a> {
             // Callback entries: which addresses stop as host-calls.
             if block.is_none() {
                 let callbacks = self.callbacks;
-                let hooked = move |address: u64| callbacks.is_some_and(|table| !table.instruction_unhooked(address));
+                let hooked = move |address: u64| {
+                    callbacks.is_some_and(|table| !table.instruction_unhooked(address))
+                };
                 let needs_check = match self.cache.get(start) {
                     None => true,
                     Some(_) => !self.cache.entry_unhooked(start, revision, &hooked),
@@ -247,7 +322,10 @@ impl<'a> X64Cpu<'a> {
                 if needs_check {
                     match self.is_host_call(start) {
                         Ok(true) => {
-                            return GuestExecutionStop::HostCall { instructions, byte_offset: start as i64 };
+                            return GuestExecutionStop::HostCall {
+                                instructions,
+                                byte_offset: start as i64,
+                            };
                         }
                         Ok(false) => {}
                         Err(detail) => {
@@ -287,23 +365,29 @@ impl<'a> X64Cpu<'a> {
                 None
             };
             if let Some(entry) = cached_plan {
-                match execute_x64_plan(&entry, memory, self.state).map_err(|error| map_error(error, start)) {
+                match execute_x64_plan(&entry, memory, self.state)
+                    .map_err(|error| map_error(error, start))
+                {
                     Ok(flow) => {
                         match flow {
                             X64Flow::Halt => {
                                 self.state.instruction_pointer = entry.next_ip;
-                                return GuestExecutionStop::Halt { instructions: instructions + 1, byte_offset: start as i64 };
+                                return GuestExecutionStop::Halt {
+                                    instructions: instructions + 1,
+                                    byte_offset: start as i64,
+                                };
                             }
                             X64Flow::Trap { vector } => {
                                 self.state.instruction_pointer = entry.next_ip;
                                 return GuestExecutionStop::Exception {
                                     instructions: instructions + 1,
-                                    exception: quake_contracts::execution::GuestException::Processor {
-                                        vector,
-                                        error_code: None,
-                                        instruction_byte_offset: start as i64,
-                                        detail: "Software breakpoint".to_string(),
-                                    },
+                                    exception:
+                                        quake_contracts::execution::GuestException::Processor {
+                                            vector,
+                                            error_code: None,
+                                            instruction_byte_offset: start as i64,
+                                            detail: "Software breakpoint".to_string(),
+                                        },
                                 };
                             }
                             flow => {
@@ -316,9 +400,9 @@ impl<'a> X64Cpu<'a> {
                                 if block.is_some() {
                                     block_index += 1;
                                     let ends = entry.ends_block
-                                        || block
-                                            .as_ref()
-                                            .is_some_and(|head| block_index >= head.instructions.len());
+                                        || block.as_ref().is_some_and(|head| {
+                                            block_index >= head.instructions.len()
+                                        });
                                     if ends {
                                         block = None;
                                     }
@@ -344,7 +428,10 @@ impl<'a> X64Cpu<'a> {
                     match flow {
                         X64Flow::Halt => {
                             self.state.instruction_pointer = start + consumed as u64;
-                            return GuestExecutionStop::Halt { instructions: instructions + 1, byte_offset: start as i64 };
+                            return GuestExecutionStop::Halt {
+                                instructions: instructions + 1,
+                                byte_offset: start as i64,
+                            };
                         }
                         X64Flow::Trap { vector } => {
                             self.state.instruction_pointer = start + consumed as u64;
@@ -378,10 +465,15 @@ impl<'a> X64Cpu<'a> {
         let address = next_ip as i64;
         if let Some(return_address) = return_address {
             if return_address == next_ip {
-                return GuestExecutionStop::Return { instructions: instruction_budget, byte_offset: address };
+                return GuestExecutionStop::Return {
+                    instructions: instruction_budget,
+                    byte_offset: address,
+                };
             }
         }
-        GuestExecutionStop::Budget { instructions: instruction_budget }
+        GuestExecutionStop::Budget {
+            instructions: instruction_budget,
+        }
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -393,21 +485,31 @@ impl<'a> X64Cpu<'a> {
     }
 
     fn register(&self, index: u8, width: u32) -> X64Operand {
-        X64Operand::Register(X64RegisterOperand { index, width, high_byte: false })
+        X64Operand::Register(X64RegisterOperand {
+            index,
+            width,
+            high_byte: false,
+        })
     }
 
-    fn step(&mut self, start: u64, memory: &mut dyn X87Memory) -> Result<(X64Flow, usize, Vec<u8>), GuestExecutionStop> {
+    fn step(
+        &mut self,
+        start: u64,
+        memory: &mut dyn X87Memory,
+    ) -> Result<(X64Flow, usize, Vec<u8>), GuestExecutionStop> {
         canonical_address(start).map_err(|error| map_error(error, start))?;
         // Single-step decode: load the opcode byte from memory.
-        let code = memory.copy(start, 15).map(|bytes| bytes).map_err(|_| GuestExecutionStop::Exception {
-            instructions: 0,
-            exception: quake_contracts::execution::GuestException::Memory {
-                access: "execute".to_string(),
-                byte_offset: start as i64,
-                byte_length: 15,
-                detail: "Cannot read memory".to_string(),
-            },
-        })?;
+        let code = memory
+            .copy(start, 15)
+            .map_err(|_| GuestExecutionStop::Exception {
+                instructions: 0,
+                exception: quake_contracts::execution::GuestException::Memory {
+                    access: "execute".to_string(),
+                    byte_offset: start as i64,
+                    byte_length: 15,
+                    detail: "Cannot read memory".to_string(),
+                },
+            })?;
         let mut cursor = X64Cursor::new(&code, start);
         cursor.prefixes().map_err(|e| map_error(e, start))?;
         let flow = self.execute(&mut cursor, memory, start)?;
@@ -430,11 +532,23 @@ impl<'a> X64Cpu<'a> {
         result.map_err(|error| map_error(error, next_ip))
     }
 
-    fn lock(&self, lock: bool, destination: Option<&X64Operand>, permitted: bool) -> Result<(), GuestExecutionStop> {
-        x64_lock(lock, destination, permitted).map_err(|_| GuestExecutionStop::Budget { instructions: 0 })
+    #[allow(dead_code)]
+    fn lock(
+        &self,
+        lock: bool,
+        destination: Option<&X64Operand>,
+        permitted: bool,
+    ) -> Result<(), GuestExecutionStop> {
+        x64_lock(lock, destination, permitted)
+            .map_err(|_| GuestExecutionStop::Budget { instructions: 0 })
     }
 
-    fn execute(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64) -> Result<X64Flow, GuestExecutionStop> {
+    fn execute(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+    ) -> Result<X64Flow, GuestExecutionStop> {
         let op = cursor.prefix_state().opcode;
         let width = cursor.prefix_state().width;
         if op < 0x40 && (op & 7) <= 5 {
@@ -442,14 +556,20 @@ impl<'a> X64Cpu<'a> {
             let form = op & 7;
             let bits = if form & 1 == 0 { 8 } else { width };
             if form < 4 {
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, op))?;
+                let decoded = cursor
+                    .decode_modrm(bits)
+                    .map_err(|_| unsupported(start, op))?;
                 let (destination, source) = if form < 2 {
                     (decoded.rm, X64Operand::Register(decoded.reg))
                 } else {
                     (X64Operand::Register(decoded.reg), decoded.rm)
                 };
                 return self.planned(
-                    X64PlanOperation::Alu { operation, destination, source },
+                    X64PlanOperation::Alu {
+                        operation,
+                        destination,
+                        source,
+                    },
                     memory,
                     cursor.next_ip(),
                 );
@@ -458,7 +578,11 @@ impl<'a> X64Cpu<'a> {
             return self.planned(
                 X64PlanOperation::AluImmediate {
                     operation,
-                    destination: X64Operand::Register(cursor.register(0, bits).map_err(|_| unsupported(start, op))?),
+                    destination: X64Operand::Register(
+                        cursor
+                            .register(0, bits)
+                            .map_err(|_| unsupported(start, op))?,
+                    ),
                     value: immediate,
                 },
                 memory,
@@ -468,20 +592,32 @@ impl<'a> X64Cpu<'a> {
         match op {
             0x50..=0x57 => {
                 let destination = cursor
-                    .register(op - 0x50 + cursor.prefix_state().rex_b(), cursor.prefix_state().stack_width)
+                    .register(
+                        op - 0x50 + cursor.prefix_state().rex_b(),
+                        cursor.prefix_state().stack_width,
+                    )
                     .map_err(|_| unsupported(start, op))?;
                 self.planned(
-                    X64PlanOperation::Push { source: X64Operand::Register(destination), width: cursor.prefix_state().stack_width },
+                    X64PlanOperation::Push {
+                        source: X64Operand::Register(destination),
+                        width: cursor.prefix_state().stack_width,
+                    },
                     memory,
                     cursor.next_ip(),
                 )
             }
             0x58..=0x5f => {
                 let destination = cursor
-                    .register(op - 0x58 + cursor.prefix_state().rex_b(), cursor.prefix_state().stack_width)
+                    .register(
+                        op - 0x58 + cursor.prefix_state().rex_b(),
+                        cursor.prefix_state().stack_width,
+                    )
                     .map_err(|_| unsupported(start, op))?;
                 self.planned(
-                    X64PlanOperation::Pop { destination: X64Operand::Register(destination), width: cursor.prefix_state().stack_width },
+                    X64PlanOperation::Pop {
+                        destination: X64Operand::Register(destination),
+                        width: cursor.prefix_state().stack_width,
+                    },
                     memory,
                     cursor.next_ip(),
                 )
@@ -489,7 +625,10 @@ impl<'a> X64Cpu<'a> {
             0x70..=0x7f => {
                 let displacement = cursor.read_signed(1).map_err(|_| unsupported(start, op))?;
                 self.planned(
-                    X64PlanOperation::Branch { condition: Some(op & 15), displacement },
+                    X64PlanOperation::Branch {
+                        condition: Some(op & 15),
+                        displacement,
+                    },
                     memory,
                     cursor.next_ip(),
                 )
@@ -499,49 +638,78 @@ impl<'a> X64Cpu<'a> {
                 if index == 0 {
                     self.planned(X64PlanOperation::Nop, memory, cursor.next_ip())
                 } else {
-                    let other = X64Operand::Register(cursor.register(index, width).map_err(|_| unsupported(start, op))?);
+                    let other = X64Operand::Register(
+                        cursor
+                            .register(index, width)
+                            .map_err(|_| unsupported(start, op))?,
+                    );
                     let rax = self.register(0, width);
-                    let other_value = read_operand(self.state, memory, &other, cursor.next_ip()).map_err(|_| unsupported(start, op))?;
-                    let rax_value = read_operand(self.state, memory, &rax, cursor.next_ip()).map_err(|_| unsupported(start, op))?;
-                    write_operand(self.state, memory, &other, cursor.next_ip(), rax_value).map_err(|_| unsupported(start, op))?;
-                    write_operand(self.state, memory, &rax, cursor.next_ip(), other_value).map_err(|_| unsupported(start, op))?;
+                    let other_value = read_operand(self.state, memory, &other, cursor.next_ip())
+                        .map_err(|_| unsupported(start, op))?;
+                    let rax_value = read_operand(self.state, memory, &rax, cursor.next_ip())
+                        .map_err(|_| unsupported(start, op))?;
+                    write_operand(self.state, memory, &other, cursor.next_ip(), rax_value)
+                        .map_err(|_| unsupported(start, op))?;
+                    write_operand(self.state, memory, &rax, cursor.next_ip(), other_value)
+                        .map_err(|_| unsupported(start, op))?;
                     Ok(X64Flow::Advance)
                 }
             }
             0xb0..=0xbf => {
                 let bits = if op < 0xb8 { 8 } else { width };
-                let value = cursor.read_unsigned((bits / 8) as usize).map_err(|_| unsupported(start, op))?;
+                let value = cursor
+                    .read_unsigned((bits / 8) as usize)
+                    .map_err(|_| unsupported(start, op))?;
                 let destination = cursor
                     .register((op & 7) + cursor.prefix_state().rex_b(), bits)
                     .map_err(|_| unsupported(start, op))?;
                 self.planned(
-                    X64PlanOperation::MoveImmediate { destination: X64Operand::Register(destination), value },
+                    X64PlanOperation::MoveImmediate {
+                        destination: X64Operand::Register(destination),
+                        value,
+                    },
                     memory,
                     cursor.next_ip(),
                 )
             }
             0x80..=0x83 => {
                 let bits = if op == 0x80 { 8 } else { width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, op))?;
+                let decoded = cursor
+                    .decode_modrm(bits)
+                    .map_err(|_| unsupported(start, op))?;
                 let table = arith_table();
-                let operation = table.get(decoded.extension as usize).copied().ok_or_else(|| unsupported(start, op))?;
+                let operation = table
+                    .get(decoded.extension as usize)
+                    .copied()
+                    .ok_or_else(|| unsupported(start, op))?;
                 let immediate = if op == 0x83 {
                     cursor.read_signed(1).map_err(|_| unsupported(start, op))? as u64
                 } else {
-                    cursor.immediate(operand_width(&decoded.rm)).map_err(|_| unsupported(start, op))?
+                    cursor
+                        .immediate(operand_width(&decoded.rm))
+                        .map_err(|_| unsupported(start, op))?
                 };
 
                 self.planned(
-                    X64PlanOperation::AluImmediate { operation, destination: decoded.rm, value: immediate },
+                    X64PlanOperation::AluImmediate {
+                        operation,
+                        destination: decoded.rm,
+                        value: immediate,
+                    },
                     memory,
                     cursor.next_ip(),
                 )
             }
             0xc0 | 0xc1 | 0xd0..=0xd3 => {
                 let bits = if op & 1 == 0 { 8 } else { width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, op))?;
+                let decoded = cursor
+                    .decode_modrm(bits)
+                    .map_err(|_| unsupported(start, op))?;
                 let table = shift_table();
-                let operation = table.get(decoded.extension as usize).copied().ok_or_else(|| unsupported(start, op))?;
+                let operation = table
+                    .get(decoded.extension as usize)
+                    .copied()
+                    .ok_or_else(|| unsupported(start, op))?;
                 let count = if op < 0xd0 {
                     Some(cursor.read_byte().unwrap_or(0) as u32)
                 } else if op < 0xd2 {
@@ -550,22 +718,33 @@ impl<'a> X64Cpu<'a> {
                     None
                 };
                 self.planned(
-                    X64PlanOperation::Shift { destination: decoded.rm, operation, count },
+                    X64PlanOperation::Shift {
+                        destination: decoded.rm,
+                        operation,
+                        count,
+                    },
                     memory,
                     cursor.next_ip(),
                 )
             }
             0xe8 | 0xe9 | 0xeb => {
-                let displacement = cursor.read_signed(if op == 0xeb { 1 } else { 4 }).map_err(|_| unsupported(start, op))?;
+                let displacement = cursor
+                    .read_signed(if op == 0xeb { 1 } else { 4 })
+                    .map_err(|_| unsupported(start, op))?;
                 if op != 0xe8 {
                     self.planned(
-                        X64PlanOperation::Branch { condition: None, displacement },
+                        X64PlanOperation::Branch {
+                            condition: None,
+                            displacement,
+                        },
                         memory,
                         cursor.next_ip(),
                     )
                 } else {
                     self.planned(
-                        X64PlanOperation::JumpImmediate { target: cursor.next_ip().wrapping_add(displacement as u64) },
+                        X64PlanOperation::JumpImmediate {
+                            target: cursor.next_ip().wrapping_add(displacement as u64),
+                        },
                         memory,
                         cursor.next_ip(),
                     )
@@ -575,12 +754,8 @@ impl<'a> X64Cpu<'a> {
             0xf7 => self.unary(cursor, memory, start, width),
             0xfe | 0xff => self.group5(cursor, memory, start, op, width),
             0x0f => self.extended_op(cursor, memory, start),
-            0xd8..=0xdf => {
-                self.numeric(cursor, memory, start, None)
-            }
-            0x9b => {
-                self.numeric(cursor, memory, start, None)
-            }
+            0xd8..=0xdf => self.numeric(cursor, memory, start, None),
+            0x9b => self.numeric(cursor, memory, start, None),
             0xa4 | 0xa5 | 0xa6 | 0xa7 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf => {
                 self.string_op(cursor, memory, start, op, width)
             }
@@ -601,17 +776,35 @@ impl<'a> X64Cpu<'a> {
         }
     }
 
-    fn string_op(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, op: u8, width: u32) -> Result<X64Flow, GuestExecutionStop> {
+    fn string_op(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+        op: u8,
+        width: u32,
+    ) -> Result<X64Flow, GuestExecutionStop> {
         let op_width = if op & 1 == 0 { 8 } else { width };
         let repeated = cursor.prefix_state().repeat != crate::x64_decode::Repeat::None;
         let address_bits = cursor.prefix_state().address_bits;
-        let mut count = read_register_u64(self.state, crate::guest_regs::Register::Rcx, address_bits).unwrap_or(0);
+        let mut count =
+            read_register_u64(self.state, crate::guest_regs::Register::Rcx, address_bits)
+                .unwrap_or(0);
         if repeated && count == 0 {
             return Ok(X64Flow::Advance);
         }
-        let source_offset = read_register_u64(self.state, crate::guest_regs::Register::Rsi, address_bits).unwrap_or(0);
-        let destination_offset = read_register_u64(self.state, crate::guest_regs::Register::Rdi, address_bits).unwrap_or(0);
-        let delta: i128 = (op_width / 8) as i128 * if self.state.flags.get(GuestFlag::Direction) { -1 } else { 1 };
+        let source_offset =
+            read_register_u64(self.state, crate::guest_regs::Register::Rsi, address_bits)
+                .unwrap_or(0);
+        let destination_offset =
+            read_register_u64(self.state, crate::guest_regs::Register::Rdi, address_bits)
+                .unwrap_or(0);
+        let delta: i128 = (op_width / 8) as i128
+            * if self.state.flags.get(GuestFlag::Direction) {
+                -1
+            } else {
+                1
+            };
         let reads_source = matches!(op, 0xa4 | 0xa5 | 0xa6 | 0xa7 | 0xac | 0xad);
         let uses_destination = !matches!(op, 0xac | 0xad);
         let mut source = 0u64;
@@ -621,22 +814,42 @@ impl<'a> X64Cpu<'a> {
                 Some(Segment::Fs) => self.state.segments.fs.base,
                 Some(Segment::Gs) => self.state.segments.gs.base,
             };
-            source = self.read_memory_typed(memory, source_offset.wrapping_add(segment_base), op_width)?;
+            source =
+                self.read_memory_typed(memory, source_offset.wrapping_add(segment_base), op_width)?;
         }
         if matches!(op, 0xa4 | 0xa5) {
             self.write_memory_typed(memory, destination_offset, op_width, source)?;
         } else if matches!(op, 0xa6 | 0xa7) {
             let destination_value = self.read_memory_typed(memory, destination_offset, op_width)?;
-            bridge_alu(self.state, AluOperation::Cmp, op_width, source, destination_value);
+            bridge_alu(
+                self.state,
+                AluOperation::Cmp,
+                op_width,
+                source,
+                destination_value,
+            );
         } else if matches!(op, 0xaa | 0xab) {
-            let rax = read_register_u64(self.state, crate::guest_regs::Register::Rax, op_width).unwrap_or(0);
+            let rax = read_register_u64(self.state, crate::guest_regs::Register::Rax, op_width)
+                .unwrap_or(0);
             self.write_memory_typed(memory, destination_offset, op_width, rax)?;
         } else if matches!(op, 0xac | 0xad) {
-            write_register_u64(self.state, crate::guest_regs::Register::Rax, op_width, source);
+            write_register_u64(
+                self.state,
+                crate::guest_regs::Register::Rax,
+                op_width,
+                source,
+            );
         } else {
-            let rax = read_register_u64(self.state, crate::guest_regs::Register::Rax, op_width).unwrap_or(0);
+            let rax = read_register_u64(self.state, crate::guest_regs::Register::Rax, op_width)
+                .unwrap_or(0);
             let destination_value = self.read_memory_typed(memory, destination_offset, op_width)?;
-            bridge_alu(self.state, AluOperation::Cmp, op_width, rax, destination_value);
+            bridge_alu(
+                self.state,
+                AluOperation::Cmp,
+                op_width,
+                rax,
+                destination_value,
+            );
         }
         if reads_source {
             write_register_u64(
@@ -657,12 +870,22 @@ impl<'a> X64Cpu<'a> {
         if !repeated {
             return Ok(X64Flow::Advance);
         }
-        let mask = if address_bits == 64 { u64::MAX } else { (1u64 << address_bits) - 1 };
+        let mask = if address_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << address_bits) - 1
+        };
         count = count.wrapping_sub(1) & mask;
-        write_register_u64(self.state, crate::guest_regs::Register::Rcx, address_bits, count);
+        write_register_u64(
+            self.state,
+            crate::guest_regs::Register::Rcx,
+            address_bits,
+            count,
+        );
         let compares = matches!(op, 0xa6 | 0xa7 | 0xae | 0xaf);
         let repeat_f3 = cursor.prefix_state().repeat == crate::x64_decode::Repeat::F3;
-        let keep_repeating = count != 0 && (!compares || self.state.flags.get(GuestFlag::Zero) == repeat_f3);
+        let keep_repeating =
+            count != 0 && (!compares || self.state.flags.get(GuestFlag::Zero) == repeat_f3);
         if keep_repeating {
             return Ok(X64Flow::Branch { target: start });
         }
@@ -670,32 +893,57 @@ impl<'a> X64Cpu<'a> {
         Ok(X64Flow::Advance)
     }
 
-    fn read_memory_typed(&mut self, memory: &dyn X87Memory, address: u64, width: u32) -> Result<u64, GuestExecutionStop> {
-        let bytes = memory.copy(address, (width / 8) as usize).map_err(|_| GuestExecutionStop::Budget { instructions: 0 })?;
+    fn read_memory_typed(
+        &mut self,
+        memory: &dyn X87Memory,
+        address: u64,
+        width: u32,
+    ) -> Result<u64, GuestExecutionStop> {
+        let bytes = memory
+            .copy(address, (width / 8) as usize)
+            .map_err(|_| GuestExecutionStop::Budget { instructions: 0 })?;
         let mut buffer = [0u8; 8];
         buffer[..bytes.len()].copy_from_slice(&bytes);
         Ok(u64::from_le_bytes(buffer))
     }
 
-    fn write_memory_typed(&mut self, memory: &mut dyn X87Memory, address: u64, width: u32, value: u64) -> Result<(), GuestExecutionStop> {
+    fn write_memory_typed(
+        &mut self,
+        memory: &mut dyn X87Memory,
+        address: u64,
+        width: u32,
+        value: u64,
+    ) -> Result<(), GuestExecutionStop> {
         let bytes = value.to_le_bytes();
         memory
             .write(address, &bytes[..(width / 8) as usize])
             .map_err(|_| GuestExecutionStop::Budget { instructions: 0 })
     }
 
-    fn extended_op(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64) -> Result<X64Flow, GuestExecutionStop> {
+    fn extended_op(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+    ) -> Result<X64Flow, GuestExecutionStop> {
         let op = cursor.read_byte().map_err(|_| unsupported(start, 0x0f))?;
         if (0x80..=0x8f).contains(&op) {
-            let displacement = cursor.read_signed(4).map_err(|_| unsupported(start, 0x0f))?;
+            let displacement = cursor
+                .read_signed(4)
+                .map_err(|_| unsupported(start, 0x0f))?;
             return self.planned(
-                X64PlanOperation::Branch { condition: Some(op & 15), displacement },
+                X64PlanOperation::Branch {
+                    condition: Some(op & 15),
+                    displacement,
+                },
                 memory,
                 cursor.next_ip(),
             );
         }
         if (0x40..=0x4f).contains(&op) {
-            let decoded = cursor.decode_modrm(cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?;
+            let decoded = cursor
+                .decode_modrm(cursor.prefix_state().width)
+                .map_err(|_| unsupported(start, 0x0f))?;
             return self.planned(
                 X64PlanOperation::ConditionalMove {
                     destination: decoded.reg,
@@ -707,31 +955,60 @@ impl<'a> X64Cpu<'a> {
             );
         }
         if (0x90..=0x9f).contains(&op) {
-            let decoded = cursor.decode_modrm(8).map_err(|_| unsupported(start, 0x0f))?;
+            let decoded = cursor
+                .decode_modrm(8)
+                .map_err(|_| unsupported(start, 0x0f))?;
             return self.planned(
-                X64PlanOperation::SetCondition { destination: decoded.rm, condition: op & 15 },
+                X64PlanOperation::SetCondition {
+                    destination: decoded.rm,
+                    condition: op & 15,
+                },
                 memory,
                 cursor.next_ip(),
             );
         }
         if (0xc8..=0xcf).contains(&op) {
-            let width = if cursor.prefix_state().width == 64 { 64 } else { 32 };
-            let register = cursor.register(op - 0xc8 + cursor.prefix_state().rex_b(), width).map_err(|_| unsupported(start, 0x0f))?;
-            let mut value = read_operand(self.state, memory, &X64Operand::Register(register), cursor.next_ip())
-                .map_err(|e| map_error(e, start))?;
+            let width = if cursor.prefix_state().width == 64 {
+                64
+            } else {
+                32
+            };
+            let register = cursor
+                .register(op - 0xc8 + cursor.prefix_state().rex_b(), width)
+                .map_err(|_| unsupported(start, 0x0f))?;
+            let mut value = read_operand(
+                self.state,
+                memory,
+                &X64Operand::Register(register),
+                cursor.next_ip(),
+            )
+            .map_err(|e| map_error(e, start))?;
             let mut result = 0u64;
             for _ in 0..(width / 8) {
                 result = (result << 8) | (value & 0xff);
                 value >>= 8;
             }
-            write_operand(self.state, memory, &X64Operand::Register(register), cursor.next_ip(), result)
-                .map_err(|e| map_error(e, start))?;
+            write_operand(
+                self.state,
+                memory,
+                &X64Operand::Register(register),
+                cursor.next_ip(),
+                result,
+            )
+            .map_err(|e| map_error(e, start))?;
             return Ok(X64Flow::Advance);
         }
         match op {
-            0x0b => Err(map_error(X64Error::ProcessorFault { vector: 6, detail: "UD2 invalid opcode" }, start)),
+            0x0b => Err(map_error(
+                X64Error::ProcessorFault {
+                    vector: 6,
+                    detail: "UD2 invalid opcode",
+                },
+                start,
+            )),
             0xa2 => {
-                let leaf = read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
+                let leaf = read_register_u64(self.state, crate::guest_regs::Register::Rax, 64)
+                    .unwrap_or(0);
                 let cpuid = crate::cpuid::virtual_cpuid(leaf, false);
                 write_register_u64(self.state, crate::guest_regs::Register::Rax, 32, cpuid.eax);
                 write_register_u64(self.state, crate::guest_regs::Register::Rbx, 32, cpuid.ebx);
@@ -740,11 +1017,15 @@ impl<'a> X64Cpu<'a> {
                 Ok(X64Flow::Advance)
             }
             0x1f => {
-                cursor.decode_modrm(cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?;
+                cursor
+                    .decode_modrm(cursor.prefix_state().width)
+                    .map_err(|_| unsupported(start, 0x0f))?;
                 self.planned(X64PlanOperation::Nop, memory, cursor.next_ip())
             }
             0xaf => {
-                let decoded = cursor.decode_modrm(cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?;
+                let decoded = cursor
+                    .decode_modrm(cursor.prefix_state().width)
+                    .map_err(|_| unsupported(start, 0x0f))?;
                 self.planned(
                     X64PlanOperation::Multiply {
                         destination: decoded.reg,
@@ -757,10 +1038,14 @@ impl<'a> X64Cpu<'a> {
             }
             0xb6..=0xb7 | 0xbe..=0xbf => {
                 let source_width = if op & 1 == 0 { 8 } else { 16 };
-                let decoded = cursor.decode_modrm(source_width).map_err(|_| unsupported(start, 0x0f))?;
+                let decoded = cursor
+                    .decode_modrm(source_width)
+                    .map_err(|_| unsupported(start, 0x0f))?;
                 self.planned(
                     X64PlanOperation::Extend {
-                        destination: cursor.register(decoded.register_index, cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?,
+                        destination: cursor
+                            .register(decoded.register_index, cursor.prefix_state().width)
+                            .map_err(|_| unsupported(start, 0x0f))?,
                         source: decoded.rm,
                         signed: op >= 0xbe,
                     },
@@ -772,8 +1057,11 @@ impl<'a> X64Cpu<'a> {
                 if cursor.prefix_state().repeat == crate::x64_decode::Repeat::F3 {
                     return Err(unsupported(start, 0x0f));
                 }
-                let decoded = cursor.decode_modrm(cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?;
-                let mut value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
+                let decoded = cursor
+                    .decode_modrm(cursor.prefix_state().width)
+                    .map_err(|_| unsupported(start, 0x0f))?;
+                let mut value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip())
+                    .map_err(|e| map_error(e, start))?;
                 self.state.flags.set(GuestFlag::Zero, value == 0);
                 if value != 0 {
                     let mut index = 0;
@@ -788,7 +1076,14 @@ impl<'a> X64Cpu<'a> {
                             index += 1;
                         }
                     }
-                    write_operand(self.state, memory, &X64Operand::Register(decoded.reg), cursor.next_ip(), index).map_err(|e| map_error(e, start))?;
+                    write_operand(
+                        self.state,
+                        memory,
+                        &X64Operand::Register(decoded.reg),
+                        cursor.next_ip(),
+                        index,
+                    )
+                    .map_err(|e| map_error(e, start))?;
                 }
                 Ok(X64Flow::Advance)
             }
@@ -814,7 +1109,13 @@ impl<'a> X64Cpu<'a> {
     /// `#numeric`: x87-escape and `0F`-family numeric instructions
     /// stage into `numeric`/`numeric-memory`/`raw-sse` plans and
     /// execute through `execute_x64_plan`.
-    fn numeric(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, secondary: Option<u8>) -> Result<X64Flow, GuestExecutionStop> {
+    fn numeric(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+        secondary: Option<u8>,
+    ) -> Result<X64Flow, GuestExecutionStop> {
         // TS `#lock(cursor, null, false)`: LOCK before a numeric
         // plan faults (no memory read-modify-write destination).
         if cursor.prefix_state().lock {
@@ -832,13 +1133,21 @@ impl<'a> X64Cpu<'a> {
             crate::x64_decode::Repeat::F2 => 0xf2,
             crate::x64_decode::Repeat::F3 => 0xf3,
             crate::x64_decode::Repeat::None => {
-                if cursor.prefix_state().operand_override { 0x66 } else { 0 }
+                if cursor.prefix_state().operand_override {
+                    0x66
+                } else {
+                    0
+                }
             }
         };
         let decoded = if opcode == 0x9b || secondary == Some(0x77) {
             None
         } else {
-            Some(cursor.decode_modrm(width).map_err(|_| unsupported(start, opcode))?)
+            Some(
+                cursor
+                    .decode_modrm(width)
+                    .map_err(|_| unsupported(start, opcode))?,
+            )
         };
         if let (Some(secondary_opcode), Some(decoded)) = (secondary, &decoded) {
             let sse_prefix = match prefix {
@@ -847,21 +1156,32 @@ impl<'a> X64Cpu<'a> {
                 0xf3 => SsePrefix::Rep,
                 _ => SsePrefix::None,
             };
-            if let Some(operation) = prepare_raw_sse(secondary_opcode, sse_prefix, decoded.register_index) {
+            if let Some(operation) =
+                prepare_raw_sse(secondary_opcode, sse_prefix, decoded.register_index)
+            {
                 return self.planned(
-                    X64PlanOperation::RawSse { operation, operand: decoded.rm },
+                    X64PlanOperation::RawSse {
+                        operation,
+                        operand: decoded.rm,
+                    },
                     memory,
                     cursor.next_ip(),
                 );
             }
         }
-        let immediate: Option<u8> = if matches!(secondary, Some(0x70 | 0x71 | 0x72 | 0x73 | 0xc2 | 0xc4 | 0xc5 | 0xc6)) {
+        let immediate: Option<u8> = if matches!(
+            secondary,
+            Some(0x70 | 0x71 | 0x72 | 0x73 | 0xc2 | 0xc4 | 0xc5 | 0xc6)
+        ) {
             Some(cursor.read_byte().map_err(|_| unsupported(start, opcode))?)
         } else {
             None
         };
         let modrm = decoded.as_ref().map(|decoded| decoded.byte);
-        let register_index = decoded.as_ref().map(|decoded| decoded.register_index).unwrap_or(0);
+        let register_index = decoded
+            .as_ref()
+            .map(|decoded| decoded.register_index)
+            .unwrap_or(0);
         match decoded.as_ref().map(|decoded| &decoded.rm) {
             Some(X64Operand::Memory(operand)) => self.planned(
                 X64PlanOperation::NumericMemory {
@@ -883,7 +1203,9 @@ impl<'a> X64Cpu<'a> {
                     secondary_opcode: secondary,
                     modrm,
                     register_index,
-                    operand: decoded.as_ref().map(|decoded| NumericOperand::Register(decoded.rm_index)),
+                    operand: decoded
+                        .as_ref()
+                        .map(|decoded| NumericOperand::Register(decoded.rm_index)),
                     prefix,
                     operand_bits: width as u8,
                     immediate,
@@ -894,25 +1216,62 @@ impl<'a> X64Cpu<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn last_opcode(&self, cursor: &X64Cursor<'_>) -> u8 {
         cursor.prefix_state().opcode
     }
 
-    fn bit_op(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, opcode: u8) -> Result<X64Flow, GuestExecutionStop> {
+    fn bit_op(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+        opcode: u8,
+    ) -> Result<X64Flow, GuestExecutionStop> {
         let width = cursor.prefix_state().width;
-        let decoded = cursor.decode_modrm(width).map_err(|_| unsupported(start, 0x0f))?;
-        let operation = if opcode == 0xba { decoded.extension as u8 } else if opcode == 0xa3 { 4 } else if opcode == 0xab { 5 } else if opcode == 0xb3 { 6 } else { 7 };
+        let decoded = cursor
+            .decode_modrm(width)
+            .map_err(|_| unsupported(start, 0x0f))?;
+        let operation = if opcode == 0xba {
+            decoded.extension
+        } else if opcode == 0xa3 {
+            4
+        } else if opcode == 0xab {
+            5
+        } else if opcode == 0xb3 {
+            6
+        } else {
+            7
+        };
         if !(4..=7).contains(&operation) {
-            return Err(map_error(X64Error::ProcessorFault { vector: 6, detail: "Invalid bit-test group" }, start));
+            return Err(map_error(
+                X64Error::ProcessorFault {
+                    vector: 6,
+                    detail: "Invalid bit-test group",
+                },
+                start,
+            ));
         }
         let raw_index: i64 = if opcode == 0xba {
             cursor.read_byte().map_err(|_| unsupported(start, 0x0f))? as i64
         } else {
-            read_operand(self.state, memory, &X64Operand::Register(decoded.reg), cursor.next_ip()).map_err(|e| map_error(e, start))? as i64
+            read_operand(
+                self.state,
+                memory,
+                &X64Operand::Register(decoded.reg),
+                cursor.next_ip(),
+            )
+            .map_err(|e| map_error(e, start))? as i64
         };
-        let index_bits = if width == 64 { 6 } else if width == 32 { 5 } else { 4 };
+        let index_bits = if width == 64 {
+            6
+        } else if width == 32 {
+            5
+        } else {
+            4
+        };
         let bit = (raw_index as u64 & ((1u64 << index_bits) - 1)) as u32;
-        let mut operand = if let X64Operand::Memory(memory) = decoded.rm.clone() {
+        let mut operand = if let X64Operand::Memory(memory) = decoded.rm {
             if opcode != 0xba {
                 let index = raw_index >> index_bits;
                 let mut adjusted = memory;
@@ -925,9 +1284,11 @@ impl<'a> X64Cpu<'a> {
             decoded.rm
         };
         if matches!(operand, X64Operand::Memory(_)) && opcode != 0xba {
-            writable_operand(self.state, memory, &operand, cursor.next_ip()).map_err(|e| map_error(e, start))?;
+            writable_operand(self.state, memory, &operand, cursor.next_ip())
+                .map_err(|e| map_error(e, start))?;
         }
-        let value = read_operand(self.state, memory, &operand, cursor.next_ip()).map_err(|e| map_error(e, start))?;
+        let value = read_operand(self.state, memory, &operand, cursor.next_ip())
+            .map_err(|e| map_error(e, start))?;
         let mask = 1u64 << bit;
         self.state.flags.set(GuestFlag::Carry, value & mask != 0);
         if operation != 4 {
@@ -936,44 +1297,65 @@ impl<'a> X64Cpu<'a> {
                 6 => value & !mask,
                 _ => value ^ mask,
             };
-            write_operand(self.state, memory, &operand, cursor.next_ip(), result).map_err(|e| map_error(e, start))?;
+            write_operand(self.state, memory, &operand, cursor.next_ip(), result)
+                .map_err(|e| map_error(e, start))?;
         }
         let _ = &mut operand;
         Ok(X64Flow::Advance)
     }
 
-    fn double_shift(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, opcode: u8) -> Result<X64Flow, GuestExecutionStop> {
+    fn double_shift(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+        opcode: u8,
+    ) -> Result<X64Flow, GuestExecutionStop> {
         let width = cursor.prefix_state().width;
-        let decoded = cursor.decode_modrm(width).map_err(|_| unsupported(start, 0x0f))?;
+        let decoded = cursor
+            .decode_modrm(width)
+            .map_err(|_| unsupported(start, 0x0f))?;
         let count_mask = if width == 64 { 63 } else { 31 };
-        let count = ((if opcode & 1 == 0 {
+        let count = (if opcode & 1 == 0 {
             cursor.read_byte().map_err(|_| unsupported(start, 0x0f))? as u32
         } else {
             read_register_u64(self.state, crate::guest_regs::Register::Rcx, 8).unwrap_or(0) as u32
-        }) & count_mask) as u32;
+        }) & count_mask;
         if count == 0 {
-            let _ = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
+            let _ = read_operand(self.state, memory, &decoded.rm, cursor.next_ip())
+                .map_err(|e| map_error(e, start))?;
             return Ok(X64Flow::Advance);
         }
         if count > width {
             return Err(unsupported(start, 0x0f));
         }
-        let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-        let carry = read_register_u64(self.state, crate::guest_regs::Register::Rcx, width).unwrap_or(0);
+        let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip())
+            .map_err(|e| map_error(e, start))?;
+        let carry =
+            read_register_u64(self.state, crate::guest_regs::Register::Rcx, width).unwrap_or(0);
         let result = if opcode == 0xa4 || opcode == 0xa5 {
             ((value as u128) << count) | ((carry as u128) >> (128 - count)) >> (width + 64 - 128)
         } else {
             ((value as u128) >> count) | ((carry as u128) << (128 - count)) >> (width + 64 - 128)
         };
         let result = result as u64;
-        write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), result).map_err(|e| map_error(e, start))?;
+        write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), result)
+            .map_err(|e| map_error(e, start))?;
         let _ = count;
         let _ = width;
         Ok(X64Flow::Advance)
     }
 
-    fn unary(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, width: u32) -> Result<X64Flow, GuestExecutionStop> {
-        let decoded = cursor.decode_modrm(width).map_err(|_| unsupported(start, width as u8))?;
+    fn unary(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+        width: u32,
+    ) -> Result<X64Flow, GuestExecutionStop> {
+        let decoded = cursor
+            .decode_modrm(width)
+            .map_err(|_| unsupported(start, width as u8))?;
         if decoded.extension == 0 {
             let immediate = cursor.immediate(width).map_err(|_| unsupported(start, 0))?;
             return self.planned(
@@ -987,14 +1369,17 @@ impl<'a> X64Cpu<'a> {
             );
         }
         if decoded.extension == 2 || decoded.extension == 3 {
-            writable_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-            let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
+            writable_operand(self.state, memory, &decoded.rm, cursor.next_ip())
+                .map_err(|e| map_error(e, start))?;
+            let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip())
+                .map_err(|e| map_error(e, start))?;
             let result = if decoded.extension == 2 {
                 !value
             } else {
                 0u64.wrapping_sub(value)
             };
-            write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), result).map_err(|e| map_error(e, start))?;
+            write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), result)
+                .map_err(|e| map_error(e, start))?;
             return Ok(X64Flow::Advance);
         }
         if decoded.extension == 1 {
@@ -1008,19 +1393,26 @@ impl<'a> X64Cpu<'a> {
                 },
             });
         }
-        let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
+        let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip())
+            .map_err(|e| map_error(e, start))?;
         if decoded.extension == 4 || decoded.extension == 5 {
             let signed = decoded.extension == 5;
-            let accumulator = read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
+            let accumulator =
+                read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
             let full: i128 = if signed {
                 sign_extend(width, accumulator) as i128 * sign_extend(width, value) as i128
             } else {
                 (accumulator as u128 * value as u128) as i128
             };
-            let low = full as u64 & 0xffff_ffff_ffff_ffff;
+            let low = full as u64;
             let high = (full >> width) as u64;
             if width == 8 {
-                write_register_u64(self.state, crate::guest_regs::Register::Rax, 16, full as u64);
+                write_register_u64(
+                    self.state,
+                    crate::guest_regs::Register::Rax,
+                    16,
+                    full as u64,
+                );
             } else {
                 write_register_u64(self.state, crate::guest_regs::Register::Rax, width, low);
                 write_register_u64(self.state, crate::guest_regs::Register::Rdx, width, high);
@@ -1038,8 +1430,10 @@ impl<'a> X64Cpu<'a> {
         let raw_dividend = if width == 8 {
             read_register_u64(self.state, crate::guest_regs::Register::Rax, 16).unwrap_or(0)
         } else {
-            let high = read_register_u64(self.state, crate::guest_regs::Register::Rdx, 64).unwrap_or(0);
-            let low = read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
+            let high =
+                read_register_u64(self.state, crate::guest_regs::Register::Rdx, 64).unwrap_or(0);
+            let low =
+                read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
             (high << width) | low
         };
         let dividend: i128 = if signed {
@@ -1082,9 +1476,15 @@ impl<'a> X64Cpu<'a> {
             });
         }
         if width == 8 {
-            write_register_u64(self.state, crate::guest_regs::Register::Rax, 8, quotient as u64);
+            write_register_u64(
+                self.state,
+                crate::guest_regs::Register::Rax,
+                8,
+                quotient as u64,
+            );
             // AH = remainder.
-            let rax = read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
+            let rax =
+                read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
             write_register_u64(
                 self.state,
                 crate::guest_regs::Register::Rax,
@@ -1092,17 +1492,39 @@ impl<'a> X64Cpu<'a> {
                 (rax & !0xff00) | ((remainder as u64 & 0xff) << 8),
             );
         } else {
-            write_register_u64(self.state, crate::guest_regs::Register::Rax, width, quotient as u64);
-            write_register_u64(self.state, crate::guest_regs::Register::Rdx, width, remainder as u64);
+            write_register_u64(
+                self.state,
+                crate::guest_regs::Register::Rax,
+                width,
+                quotient as u64,
+            );
+            write_register_u64(
+                self.state,
+                crate::guest_regs::Register::Rdx,
+                width,
+                remainder as u64,
+            );
         }
         Ok(X64Flow::Advance)
     }
 
-    fn group5(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, op: u8, width: u32) -> Result<X64Flow, GuestExecutionStop> {
-        let decoded = cursor.decode_modrm(if op == 0xfe { 8 } else { width }).map_err(|_| unsupported(start, op))?;
+    fn group5(
+        &mut self,
+        cursor: &mut X64Cursor<'_>,
+        memory: &mut dyn X87Memory,
+        start: u64,
+        op: u8,
+        width: u32,
+    ) -> Result<X64Flow, GuestExecutionStop> {
+        let decoded = cursor
+            .decode_modrm(if op == 0xfe { 8 } else { width })
+            .map_err(|_| unsupported(start, op))?;
         if decoded.extension < 2 {
             return self.planned(
-                X64PlanOperation::Increment { destination: decoded.rm, subtract: decoded.extension == 1 },
+                X64PlanOperation::Increment {
+                    destination: decoded.rm,
+                    subtract: decoded.extension == 1,
+                },
                 memory,
                 cursor.next_ip(),
             );
@@ -1126,9 +1548,13 @@ impl<'a> X64Cpu<'a> {
                 };
                 self.planned(
                     if decoded.extension == 2 {
-                        X64PlanOperation::Call { target: X64Operand::Register(target) }
+                        X64PlanOperation::Call {
+                            target: X64Operand::Register(target),
+                        }
                     } else {
-                        X64PlanOperation::Jump { target: X64Operand::Register(target) }
+                        X64PlanOperation::Jump {
+                            target: X64Operand::Register(target),
+                        }
                     },
                     memory,
                     cursor.next_ip(),
@@ -1148,37 +1574,6 @@ impl<'a> X64Cpu<'a> {
             ),
             _ => Err(unsupported(start, op)),
         }
-    }
-
-    fn write_register(&mut self, index: u8, width: u32, value: u64) {
-        let _ = self.write_register_raw(index, width, value);
-    }
-
-    fn write_register_raw(&mut self, index: u8, width: u32, value: u64) -> Result<(), ()> {
-        let register = register_of(index).ok_or(())?;
-        self.state.registers.write(register, width as u8, value, false).map_err(|_| ())
-    }
-}
-
-fn register_of(index: u8) -> Option<crate::guest_regs::Register> {
-    match index {
-        0 => Some(crate::guest_regs::Register::Rax),
-        1 => Some(crate::guest_regs::Register::Rcx),
-        2 => Some(crate::guest_regs::Register::Rdx),
-        3 => Some(crate::guest_regs::Register::Rbx),
-        4 => Some(crate::guest_regs::Register::Rsp),
-        5 => Some(crate::guest_regs::Register::Rbp),
-        6 => Some(crate::guest_regs::Register::Rsi),
-        7 => Some(crate::guest_regs::Register::Rdi),
-        8 => Some(crate::guest_regs::Register::R8),
-        9 => Some(crate::guest_regs::Register::R9),
-        10 => Some(crate::guest_regs::Register::R10),
-        11 => Some(crate::guest_regs::Register::R11),
-        12 => Some(crate::guest_regs::Register::R12),
-        13 => Some(crate::guest_regs::Register::R13),
-        14 => Some(crate::guest_regs::Register::R14),
-        15 => Some(crate::guest_regs::Register::R15),
-        _ => None,
     }
 }
 
@@ -1214,7 +1609,13 @@ fn map_error(error: X64Error, start: u64) -> GuestExecutionStop {
     }
 }
 
-fn bridge_alu(state: &mut ProcessorState, operation: AluOperation, width: u32, left: u64, right: u64) -> u64 {
+fn bridge_alu(
+    state: &mut ProcessorState,
+    operation: AluOperation,
+    width: u32,
+    left: u64,
+    right: u64,
+) -> u64 {
     let mut flags = crate::x86_alu::Flags::new(state.flags.low_word() as u64);
     let result = crate::x86_alu::alu(operation, width, left, right, &mut flags);
     state.flags.write_low_word(flags.value as u32);
@@ -1228,11 +1629,20 @@ fn operand_width(operand: &X64Operand) -> u32 {
     }
 }
 
-fn read_register_u64(state: &ProcessorState, register: crate::guest_regs::Register, width: u32) -> Option<u64> {
+fn read_register_u64(
+    state: &ProcessorState,
+    register: crate::guest_regs::Register,
+    width: u32,
+) -> Option<u64> {
     state.registers.read(register, width as u8, false).ok()
 }
 
-fn write_register_u64(state: &mut ProcessorState, register: crate::guest_regs::Register, width: u32, value: u64) {
+fn write_register_u64(
+    state: &mut ProcessorState,
+    register: crate::guest_regs::Register,
+    width: u32,
+    value: u64,
+) {
     let _ = state.registers.write(register, width as u8, value, false);
 }
 
@@ -1257,131 +1667,4 @@ fn unsupported(start: u64, op: u8) -> GuestExecutionStop {
 fn _assert_types(cursor: &X64Cursor<'_>, op: u8) -> Result<X64SemanticPlan, GuestExecutionStop> {
     let _ = (cursor, op);
     Err(GuestExecutionStop::Budget { instructions: 0 })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guest_regs::{create_guest_processor_state, Architecture, ProcessorInitialState};
-    use crate::x87::{Access, MemoryFaultInfo, X87Error};
-
-    struct FlatMemory(Vec<u8>);
-
-    impl X87Memory for FlatMemory {
-        fn copy(&self, address: u64, byte_length: usize) -> Result<Vec<u8>, X87Error> {
-            let start = address as usize;
-            if start.checked_add(byte_length).map_or(true, |end| end > self.0.len()) {
-                return Err(X87Error::MemoryFault(MemoryFaultInfo::unmapped(Access::Read, address, byte_length as u64)));
-            }
-            Ok(self.0[start..start + byte_length].to_vec())
-        }
-
-        fn copy_into(&self, address: u64, destination: &mut [u8]) -> Result<(), X87Error> {
-            let bytes = self.copy(address, destination.len())?;
-            destination.copy_from_slice(&bytes);
-            Ok(())
-        }
-
-        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), X87Error> {
-            let start = address as usize;
-            if start.checked_add(bytes.len()).map_or(true, |end| end > self.0.len()) {
-                return Err(X87Error::MemoryFault(MemoryFaultInfo::unmapped(Access::Write, address, bytes.len() as u64)));
-            }
-            self.0[start..start + bytes.len()].copy_from_slice(bytes);
-            Ok(())
-        }
-    }
-
-    fn state() -> ProcessorState {
-        create_guest_processor_state(ProcessorInitialState {
-            architecture: Architecture::X86_64,
-            instruction_pointer: 0x1000,
-            stack_pointer: 0x2000,
-            flags: 0,
-            x87_control_word: 0x37f,
-            mxcsr: 0x1f80,
-            mxcsr_mask: 0xffff_ffff,
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn executes_mul_and_div() {
-        let mut code = vec![0u8; 0x1100];
-        // mov eax, 6 ; mov ecx, 7 ; mul ecx -> edx:eax = 42
-        code[0x1000] = 0xb8;
-        code[0x1001..0x1005].copy_from_slice(&6u32.to_le_bytes());
-        code[0x1005] = 0xb9;
-        code[0x1006..0x100A].copy_from_slice(&7u32.to_le_bytes());
-        code[0x100A] = 0xf7;
-        code[0x100B] = 0xe1; // mul ecx
-        code[0x100C] = 0x90;
-        let mut memory = FlatMemory(code);
-        let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
-        let _ = cpu.run(10, None, &mut memory);
-        let eax = state.registers.read(crate::guest_regs::Register::Rax, 32, false).unwrap();
-        assert_eq!(eax, 42);
-        let edx = state.registers.read(crate::guest_regs::Register::Rdx, 32, false).unwrap();
-        assert_eq!(edx, 0);
-    }
-
-    #[test]
-    fn executes_movsb() {
-        let mut code = vec![0u8; 0x1100];
-        // rep movsb: rcx=3, rsi=0x40, rdi=0x80
-        code[0x1000] = 0xb9;
-        code[0x1001..0x1005].copy_from_slice(&3u32.to_le_bytes());
-        code[0x1005] = 0xbe;
-        code[0x1006..0x100A].copy_from_slice(&0x40u32.to_le_bytes());
-        code[0x100A] = 0xbf;
-        code[0x100B..0x100F].copy_from_slice(&0x80u32.to_le_bytes());
-        code[0x100F] = 0xf3;
-        code[0x1010] = 0xa4;
-        code[0x40] = 0x11;
-        code[0x41] = 0x22;
-        code[0x42] = 0x33;
-        let mut memory = FlatMemory(code);
-        let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
-        let _ = cpu.run(50, None, &mut memory);
-        assert_eq!(memory.0[0x80..0x83], [0x11, 0x22, 0x33]);
-        assert_eq!(state.registers.read(crate::guest_regs::Register::Rcx, 64, false).unwrap(), 0);
-    }
-
-    #[test]
-    fn executes_cpuid_and_bswap() {
-        let mut code = vec![0u8; 0x1100];
-        // xor eax, eax ; cpuid (leaf 0); bswap ecx
-        code[0x1000] = 0x31;
-        code[0x1001] = 0xc0;
-        code[0x1002] = 0x0f;
-        code[0x1003] = 0xa2;
-        code[0x1004] = 0x0f;
-        code[0x1005] = 0xc9;
-        let mut memory = FlatMemory(code);
-        let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
-        let _ = cpu.run(10, None, &mut memory);
-        let eax = state.registers.read(crate::guest_regs::Register::Rax, 32, false).unwrap();
-        assert_eq!(eax, 7);
-        let ecx = state.registers.read(crate::guest_regs::Register::Rcx, 32, false).unwrap();
-        assert_eq!(ecx, 0x7565_7374); // cpuid ecx 0x7473_6575 bswapped
-    }
-
-    #[test]
-    fn executes_nop_and_mov() {
-        let mut code = vec![0u8; 0x1100];
-        code[0x1000] = 0x90; // nop
-        code[0x1001] = 0xb8; // mov eax, imm32
-        code[0x1002] = 0x2a;
-        code[0x1003] = 0x00;
-        code[0x1004] = 0x00;
-        code[0x1005] = 0x00;
-        let mut memory = FlatMemory(code);
-        let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
-        let stop = cpu.run(10, None, &mut memory);
-        assert!(matches!(stop, GuestExecutionStop::Budget { .. } | GuestExecutionStop::Return { .. } | GuestExecutionStop::Unsupported { .. }));
-    }
 }

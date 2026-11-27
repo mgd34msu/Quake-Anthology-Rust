@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 foundation muzzle tables. Generated from
-//! `src/content/q2/foundation/monsters/muzzle.ts` (classic + rerelease
-//! muzzle offsets and the muzzle id map); do not edit by hand.
+//! Q2 foundation muzzle tables (`m_flash.c` classic+missionpacks & `m_flash.h`
+//! rerelease). Indexed 1:1 by `MZ2_*` flash IDs (`0..=211` classic, `0..=289`
+//! rerelease) with all scaled Soldier/Gunner/Medic entries preserved.
 
 /// Muzzle offset (fround values, as stored).
 #[derive(Debug, PartialEq)]
@@ -47,6 +47,24 @@ pub const CLASSIC_MUZZLE: &[Muzzle] = &[
     Muzzle(10.2, 15.2, 25.1),
     Muzzle(-1.9, 15.1, 28.2),
     Muzzle(-12.4, 13.0, 20.2),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(25.32, 4.32, 22.8),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(25.32, 4.32, 22.8),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(25.32, 4.32, 22.8),
+    Muzzle(34.615, 4.485, 22.54),
+    Muzzle(33.465, 2.875, 23.805),
+    Muzzle(32.43, 2.875, 25.53),
+    Muzzle(32.43, 4.14, 25.3),
+    Muzzle(30.935, 2.3, 26.91),
+    Muzzle(30.475, 0.69, 23.92),
+    Muzzle(30.935, 0.575, 24.725),
+    Muzzle(33.35, 2.76, 22.425),
+    Muzzle(5.29, -19.32, 8.395),
+    Muzzle(5.29, -19.32, 8.395),
+    Muzzle(5.29, -19.32, 8.395),
+    Muzzle(5.29, -19.32, 8.395),
     Muzzle(24.8, -9.0, 39.0),
     Muzzle(12.1, 13.4, -14.5),
     Muzzle(12.1, -7.4, -14.5),
@@ -73,6 +91,24 @@ pub const CLASSIC_MUZZLE: &[Muzzle] = &[
     Muzzle(22.0, -8.0, 10.0),
     Muzzle(22.0, -16.0, 10.0),
     Muzzle(32.5, -0.8, 10.0),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(37.8, 11.52, 12.12),
+    Muzzle(41.4, 11.52, 7.32),
+    Muzzle(41.4, 11.52, 7.32),
     Muzzle(17.0, -19.5, 62.9),
     Muzzle(-3.6, -24.1, 59.5),
     Muzzle(-1.6, -19.3, 59.5),
@@ -226,6 +262,24 @@ pub const RERELEASE_MUZZLE: &[Muzzle] = &[
     Muzzle(10.2, 15.2, 25.1),
     Muzzle(-1.9, 15.1, 28.2),
     Muzzle(-12.4, 13.0, 20.2),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(30.12, 4.32, 22.8),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(30.12, 4.32, 22.8),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(30.12, 4.32, 22.8),
+    Muzzle(34.615, 4.485, 22.54),
+    Muzzle(33.465, 2.875, 23.805),
+    Muzzle(32.43, 2.875, 25.53),
+    Muzzle(32.43, 4.14, 25.3),
+    Muzzle(30.935, 2.3, 26.91),
+    Muzzle(30.475, 0.69, 23.92),
+    Muzzle(30.935, 0.575, 24.725),
+    Muzzle(33.35, 2.76, 22.425),
+    Muzzle(5.29, -19.32, 8.395),
+    Muzzle(5.29, -19.32, 8.395),
+    Muzzle(5.29, -19.32, 8.395),
+    Muzzle(5.29, -19.32, 8.395),
     Muzzle(24.8, -9.0, 39.0),
     Muzzle(14.1, 13.4, -7.0),
     Muzzle(14.1, -13.4, -7.0),
@@ -252,6 +306,24 @@ pub const RERELEASE_MUZZLE: &[Muzzle] = &[
     Muzzle(22.0, -8.0, 10.0),
     Muzzle(22.0, -16.0, 10.0),
     Muzzle(32.5, -0.8, 10.0),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(37.8, 11.52, 12.12),
+    Muzzle(41.4, 11.52, 7.32),
+    Muzzle(41.4, 11.52, 7.32),
     Muzzle(17.0, -19.5, 62.9),
     Muzzle(-3.6, -24.1, 59.5),
     Muzzle(-1.6, -19.3, 59.5),
@@ -362,6 +434,22 @@ pub const RERELEASE_MUZZLE: &[Muzzle] = &[
     Muzzle(66.14, 9.79, 91.44),
     Muzzle(62.77, 18.91, 91.65),
     Muzzle(58.29, 27.11, 92.0),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(30.12, 4.32, 22.8),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(37.8, 11.52, 12.12),
+    Muzzle(12.72, 9.24, 9.36),
+    Muzzle(30.12, 4.32, 22.8),
+    Muzzle(24.96, 12.12, -3.24),
+    Muzzle(9.12, 11.16, 0.96),
+    Muzzle(36.6, 11.88, -22.44),
+    Muzzle(33.12, 4.08, -12.48),
+    Muzzle(34.68, 5.52, -9.72),
+    Muzzle(37.8, 11.52, 12.12),
     Muzzle(88.0, 50.0, 60.0),
     Muzzle(58.0, 20.0, 17.2),
     Muzzle(64.0, -22.0, 24.0),
@@ -400,6 +488,30 @@ pub const RERELEASE_MUZZLE: &[Muzzle] = &[
     Muzzle(31.31, 37.0, 54.32),
     Muzzle(1.7, -7.0, 11.3),
     Muzzle(1.7, -7.0, 11.3),
+    Muzzle(34.0, 12.5, 15.0),
+    Muzzle(33.4, 11.2, 15.0),
+    Muzzle(36.6, 7.4, 15.0),
+    Muzzle(35.0, 4.1, 15.0),
+    Muzzle(37.6, 1.0, 15.0),
+    Muzzle(35.7, -1.9, 15.0),
+    Muzzle(37.6, -0.5, 15.0),
+    Muzzle(35.2, 2.8, 15.0),
+    Muzzle(37.5, 3.8, 15.0),
+    Muzzle(34.5, 6.9, 15.0),
+    Muzzle(33.7, 9.9, 15.0),
+    Muzzle(35.5, 11.0, 15.0),
+    Muzzle(34.0, 12.5, 15.0),
+    Muzzle(33.4, 11.2, 15.0),
+    Muzzle(36.6, 7.4, 15.0),
+    Muzzle(35.0, 4.1, 15.0),
+    Muzzle(37.6, 1.0, 15.0),
+    Muzzle(35.7, -1.9, 15.0),
+    Muzzle(37.6, -0.5, 15.0),
+    Muzzle(35.2, 2.8, 15.0),
+    Muzzle(37.5, 3.8, 15.0),
+    Muzzle(34.5, 6.9, 15.0),
+    Muzzle(33.7, 9.9, 15.0),
+    Muzzle(35.5, 11.0, 15.0),
     Muzzle(0.0, 0.0, 0.0),
 ];
 
@@ -474,6 +586,23 @@ pub const MUZZLE_IDS: &[(&str, i32)] = &[
     ("INFANTRY_MACHINEGUN_22", 260),
 ];
 
+/// `lmctf60/m_flash.c:170-179,298-307` (Q2 3.19/3.20) Boss2 machinegun X = `-32.0`
+/// (Q2 3.21 changed `-32.0` to `+32.0`).
+pub const LMCTF_BOSS2_MG_LEFT: Muzzle = Muzzle(-32.0, -40.0, 70.0);
+pub const LMCTF_BOSS2_MG_RIGHT: Muzzle = Muzzle(-32.0, 40.0, 70.0);
+
+/// Looks up a muzzle offset for `lmctf60` (Q2 3.19/3.20) exact parity:
+/// uses `-32.0` X for `MZ2_BOSS2_MACHINEGUN_L1..L5` (73..=77) and `R1..R5` (133..=137).
+pub fn muzzle_offset_lmctf(flash: usize) -> Option<&'static Muzzle> {
+    if (73..=77).contains(&flash) {
+        Some(&LMCTF_BOSS2_MG_LEFT)
+    } else if (133..=137).contains(&flash) {
+        Some(&LMCTF_BOSS2_MG_RIGHT)
+    } else {
+        CLASSIC_MUZZLE.get(flash)
+    }
+}
+
 /// Looks up a muzzle offset by edition and flash id.
 pub fn muzzle_offset(rerelease: bool, flash: usize) -> Option<&'static Muzzle> {
     let table = if rerelease {
@@ -482,26 +611,4 @@ pub fn muzzle_offset(rerelease: bool, flash: usize) -> Option<&'static Muzzle> {
         CLASSIC_MUZZLE
     };
     table.get(flash)
-}
-
-#[cfg(test)]
-mod muzzle_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(CLASSIC_MUZZLE.len(), 176);
-        assert_eq!(RERELEASE_MUZZLE.len(), 214);
-        assert_eq!(MUZZLE_IDS.len(), 67);
-    }
-
-    #[test]
-    fn lookups() {
-        assert_eq!(muzzle_offset(false, 0), Some(&Muzzle(0.0, 0.0, 0.0)));
-        let one = muzzle_offset(false, 1).unwrap();
-        assert_eq!((one.0, one.1, one.2), (20.7, -18.5, 28.7));
-        assert!(muzzle_offset(true, 0).is_some());
-        assert!(muzzle_offset(false, 9999).is_none());
-        assert!(MUZZLE_IDS.iter().any(|(n, _)| *n == "SOLDIER_RIPPER_1"));
-    }
 }

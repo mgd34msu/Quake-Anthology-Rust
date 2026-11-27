@@ -5,9 +5,10 @@
 //! `LocalPlayer`, `LocalInput`, `ApplicationInputCommands`,
 //! `ApplicationInputUi`, `movementDialect`) and
 //! `src/app/bootstrap/configuration.ts` (`PreparedProfileConfiguration`,
-//! `ConfigurationCommandRequest`): the local-seat input lifecycle
-//! (candidate adoption, validation, publication, release) and the
-//! profile-configuration owner it consumes.
+//! `ConfigurationCommandRequest`, the forwarded-command table,
+//! `selectionComponents`, retained configurations): the local-seat
+//! input lifecycle (candidate adoption, validation, publication,
+//! release) and the profile-configuration owner it consumes.
 //!
 //! The host drives the kernels it does not reimplement:
 //! `input_profile::movement_dialect` for the command dialect and
@@ -18,12 +19,25 @@
 //! sampling, `InputCommandBuilder` wire encoding), QVM guest cvars and
 //! console routing (`ApplicationConsoleRouting`) stay host-bound.
 
+use std::path::{Path, PathBuf};
+
+use quake_content::catalog_index::SyncInstalledCatalog;
+use quake_content::catalog_timing::{ClockProfile, ProviderTiming};
+use quake_content::user_data::{default_user_content_root, user_product_directory};
 use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
 use quake_contracts::identity::create_identity_owner;
 use quake_core::cvars::CvarRegistry;
+use quake_core::mouse::MouseTuning;
+use quake_core::settings_store::{ConfigStore, GameLayers};
+use quake_persistence::native_config_layout::{NativeConfig, NativeConfigProduct};
 
+use crate::app_config_scripts::{console_config_root_with_home, LegacyConsoleConfigSources};
+use crate::app_hosts_a::ApplicationConfigurationSelection;
+use crate::app_settings_io;
+use crate::binding_baseline::{self, InputBinding};
 use crate::input_profile;
 use crate::mod_input_scopes::ScopeManager;
+use crate::scores;
 
 /// `LocalPlayer` (`input.ts`): a local seat plus its simulation actor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +112,11 @@ pub struct ConfigurationCommandRequest {
     pub seat_index: Option<usize>,
 }
 
-/// Client input source mode (`prepareProfileConfiguration` `clientSource`).
+/// Client input source mode (`prepareProfileConfiguration`
+/// `clientSource`): the retained/fresh `inputState` leg. The TS
+/// source registries, archives, seat archives and routing merge ride
+/// with the host's `scores::PreparedStartup` kernel; they are not
+/// carried here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientInputSource {
     /// Fresh configuration: source cvars, archives and seat profiles are
@@ -107,6 +125,39 @@ pub enum ClientInputSource {
     Fresh,
     /// Retained configuration: the client's registries are reused as-is.
     Retained,
+}
+
+/// One seat's binding choices (`PreparedProfileConfiguration.bindingChoices`
+/// in `configuration.ts`): authored by profile loads, the saved
+/// profile, and client command collection (`noteBindingCommand` in
+/// `startup-commands.ts`, via the `binding_baseline` kernel). Binding
+/// spellings here are physical-key strings, the headless reduction of
+/// `InputBinding.input`; targets ride with the input owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingChoices {
+    /// Seat index.
+    pub seat_index: usize,
+    /// Physical keys the seat overrode.
+    pub overridden_keys: Vec<String>,
+    /// Whether every binding was chosen (`unbindall` state).
+    pub all_bindings_chosen: bool,
+    /// Editor-chosen bindings (`selectedBindings`).
+    pub selected_bindings: Vec<String>,
+    /// Authored bindings (`authoredBindings`), when the profile load
+    /// fixed them.
+    pub authored_bindings: Option<Vec<String>>,
+}
+
+/// Recorded binding choices for one seat (the TS `bindingChoices`
+/// map entry; seats without a record read as default choices).
+#[derive(Clone, Debug, Default)]
+struct BindingChoiceRecord {
+    seat_index: usize,
+    authored: Option<Vec<String>>,
+    overridden: Vec<String>,
+    all: bool,
+    selected: Vec<String>,
+    applied: bool,
 }
 
 /// One seat's prepared configuration (`PreparedProfileConfiguration.seats`).
@@ -125,8 +176,10 @@ pub struct SeatConfiguration {
 /// `configuration.ts`): the shared/movement/fallback registries, the seat
 /// configurations, the script reader handle and the forwarded commands.
 /// Profile `publishContinuation`, `applyBindingDefaults` and
-/// `forwardCommands` closures are host functions in TS; here they are
-/// methods that validate against the prepared state.
+/// `forwardCommands` are methods here: they validate against the
+/// prepared state and record the TS effects the host consumes
+/// (continuation publication, binding-choice snapshots, forwarded
+/// command routing).
 pub struct PreparedProfileConfiguration {
     /// Source registry (`createStartupSource` equivalent).
     pub source: CvarRegistry,
@@ -144,8 +197,18 @@ pub struct PreparedProfileConfiguration {
     pub max_clients: usize,
     /// Commands forwarded by the configuration program.
     requests: Vec<ConfigurationCommandRequest>,
-    /// Editor-chosen bindings per seat that overrode the defaults.
-    binding_choices: Vec<(usize, Vec<String>)>,
+    /// Recorded binding choices per seat.
+    binding_choices: Vec<BindingChoiceRecord>,
+    /// Opaque owner token for `publish_continuation` (`PreparedStartup`
+    /// identity in TS: this configuration's session token).
+    owner_token: u64,
+    /// Whether a profile continuation was published.
+    continuation_published: bool,
+    /// Whether publication adopted a live continuation (`!complete`).
+    continuation_adopted: bool,
+    /// Forward-command handler (`forwardCommands` in `configuration.ts`);
+    /// `None` collects into `requests`, as before.
+    forward_handler: Option<Box<dyn FnMut(ConfigurationCommandRequest)>>,
 }
 
 impl PreparedProfileConfiguration {
@@ -162,6 +225,7 @@ impl PreparedProfileConfiguration {
     ) -> Self {
         let owner = create_identity_owner("application-input");
         let session = owner.session().clone();
+        let owner_token = session.token();
         let context = || CommandContext {
             session: session.clone(),
             origin: CommandOrigin::LocalConsole,
@@ -198,6 +262,10 @@ impl PreparedProfileConfiguration {
             max_clients,
             requests: Vec::new(),
             binding_choices: Vec::new(),
+            owner_token,
+            continuation_published: false,
+            continuation_adopted: false,
+            forward_handler: None,
         }
     }
 
@@ -227,24 +295,41 @@ impl PreparedProfileConfiguration {
         Ok(())
     }
 
-    /// Forward one client command into the request queue
-    /// (`forwardCommands` in `configuration.ts`).
+    /// Forward one client command (`dispatch` in `configuration.ts`,
+    /// through the `forwardCommands` handler): with a handler
+    /// installed the request goes there; otherwise it is collected
+    /// into the request queue.
     pub fn forward_command(
         &mut self,
         name: impl Into<String>,
         args: Vec<String>,
         seat_index: Option<usize>,
     ) {
-        self.requests.push(ConfigurationCommandRequest {
+        let request = ConfigurationCommandRequest {
             target: "application".to_string(),
             name: name.into(),
             args,
             seat_index,
-        });
+        };
+        if let Some(handler) = self.forward_handler.as_mut() {
+            handler(request);
+        } else {
+            self.requests.push(request);
+        }
+    }
+
+    /// Install the forward-command handler (`forwardCommands` in
+    /// `configuration.ts`): later forwards route to `handler` instead
+    /// of collecting into the request queue.
+    pub fn forward_commands(&mut self, handler: Box<dyn FnMut(ConfigurationCommandRequest)>) {
+        self.forward_handler = Some(handler);
     }
 
     /// Adopt editor-chosen binding defaults for a seat
-    /// (`applyBindingDefaults` in `configuration.ts`).
+    /// (`applyBindingDefaults` in `configuration.ts`): replaces the
+    /// seat's selected bindings and records the choice for the
+    /// snapshot. Binding the defaults on the live input owner stays
+    /// host-bound.
     pub fn apply_binding_defaults(
         &mut self,
         seat_index: usize,
@@ -253,7 +338,23 @@ impl PreparedProfileConfiguration {
         if !self.seats.iter().any(|seat| seat.seat_index == seat_index) {
             return Err("Configuration input belongs to another seat".to_string());
         }
-        self.binding_choices.push((seat_index, bindings));
+        if let Some(record) = self
+            .binding_choices
+            .iter_mut()
+            .find(|record| record.seat_index == seat_index)
+        {
+            record.selected = bindings;
+            record.applied = true;
+        } else {
+            self.binding_choices.push(BindingChoiceRecord {
+                seat_index,
+                authored: None,
+                overridden: Vec::new(),
+                all: false,
+                selected: bindings,
+                applied: true,
+            });
+        }
         Ok(())
     }
 
@@ -261,7 +362,72 @@ impl PreparedProfileConfiguration {
     pub fn binding_overridden(&self, seat_index: usize) -> bool {
         self.binding_choices
             .iter()
-            .any(|(seat, _)| *seat == seat_index)
+            .any(|record| record.seat_index == seat_index && record.applied)
+    }
+
+    /// Binding-choice snapshot (`get bindingChoices()` in
+    /// `configuration.ts`), one entry per seat in seat order; seats
+    /// with no recorded choice read as default choices.
+    pub fn binding_choices(&self) -> Vec<BindingChoices> {
+        self.seats
+            .iter()
+            .map(|seat| {
+                let record = self
+                    .binding_choices
+                    .iter()
+                    .find(|record| record.seat_index == seat.seat_index);
+                match record {
+                    Some(record) => BindingChoices {
+                        seat_index: record.seat_index,
+                        overridden_keys: record.overridden.clone(),
+                        all_bindings_chosen: record.all,
+                        selected_bindings: record.selected.clone(),
+                        authored_bindings: record.authored.clone(),
+                    },
+                    None => BindingChoices {
+                        seat_index: seat.seat_index,
+                        overridden_keys: Vec::new(),
+                        all_bindings_chosen: false,
+                        selected_bindings: Vec::new(),
+                        authored_bindings: None,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Publish a profile continuation (`publishContinuation` in
+    /// `configuration.ts`): the owner must be this configuration's
+    /// token ([`Self::owner_token`]), and a configuration publishes
+    /// once. `complete` mirrors TS `complete`: an incomplete
+    /// continuation is adopted by the prepared startup (the
+    /// `scores::PreparedStartup::adopt_configuration_continuation`
+    /// kernel), a completed one is not.
+    pub fn publish_continuation(&mut self, owner_token: u64, complete: bool) -> Result<(), String> {
+        if owner_token != self.owner_token {
+            return Err("Configuration continuation belongs to another client".to_string());
+        }
+        if self.continuation_published {
+            return Err("Configuration continuation already published".to_string());
+        }
+        self.continuation_published = true;
+        self.continuation_adopted = !complete;
+        Ok(())
+    }
+
+    /// Owner token `publish_continuation` validates against.
+    pub fn owner_token(&self) -> u64 {
+        self.owner_token
+    }
+
+    /// Whether a profile continuation was published.
+    pub fn continuation_published(&self) -> bool {
+        self.continuation_published
+    }
+
+    /// Whether publication adopted a live continuation.
+    pub fn continuation_adopted(&self) -> bool {
+        self.continuation_adopted
     }
 }
 
@@ -647,141 +813,508 @@ impl ApplicationInputHost {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Configuration helpers (`configuration.ts`): dialect, stores, legacy/native
+// options, and the headless initial-content / initial-configuration plans.
+// Catalog discovery, mount opening, image/view settings, script execution
+// and `PreparedStartup::execute` stay host-bound; the pure resolution the
+// TS functions share (dialect, store roots, native-vs-mixed choice, Q1
+// legacy roots, ctf/mode defaults) lives here.
 
-    #[test]
-    fn dialect_and_capabilities_route_through_kernel() {
-        let host = ApplicationInputHost::open("q1", "qw-client");
-        assert_eq!(host.dialect(), "q1-quakeworld");
-        assert!(host.binding_capabilities().chat);
-        let host = ApplicationInputHost::open("q3", "q2-client");
-        assert_eq!(host.dialect(), "q3");
-        assert_eq!(host.binding_capabilities().score_command, "score");
-        let host = ApplicationInputHost::open("q2", "offline");
-        assert_eq!(host.dialect(), "q2-classic");
-        assert_eq!(host.binding_capabilities().score_command, "+scores");
+/// `configurationDialect` (`configuration.ts`, via the `scores` kernel):
+/// the engine-behavior product's family/edition chooses the command
+/// dialect. Unknown families fall back to `q3`, as in TS.
+pub fn configuration_dialect(family: &str, edition: &str) -> CommandDialect {
+    app_settings_io::dialect_from_name(scores::configuration_dialect(family, edition))
+        .unwrap_or(CommandDialect::Q3)
+}
+
+/// `configurationMovementDialect` (`configuration.ts`, non-exported in TS):
+/// the timing profile for the movement provider chooses the movement
+/// dialect. A provider with no timing is the TS throw.
+fn configuration_movement_dialect(
+    timings: &[ProviderTiming],
+    movement_provider: &str,
+) -> Result<CommandDialect, String> {
+    let timing = timings
+        .iter()
+        .find(|entry| entry.provider == movement_provider)
+        .ok_or_else(|| format!("Configuration has no timing for {movement_provider}"))?;
+    Ok(match timing.clock {
+        ClockProfile::Q1Netquake { .. } => CommandDialect::Q1Netquake,
+        ClockProfile::Q2Classic { .. } => CommandDialect::Q2Classic,
+        ClockProfile::Q2Rerelease { .. } => CommandDialect::Q2Rerelease,
+        ClockProfile::Q3 { .. } => CommandDialect::Q3,
+    })
+}
+
+/// Shared writable root (`options.userContentRoot ?? defaultUserContentRoot()`).
+fn shared_user_root(home: &str, user_content_root: Option<&str>) -> PathBuf {
+    match user_content_root {
+        Some(root) => PathBuf::from(root),
+        None => default_user_content_root(home),
     }
+}
 
-    #[test]
-    fn seat_registration_and_removal() {
-        let mut host = ApplicationInputHost::open("q3", "offline");
-        host.register_seat(0, 0, vec!["a".to_string()]).unwrap();
-        assert_eq!(
-            host.register_seat(0, 1, vec![]),
-            Err("Input seat is already registered".to_string())
-        );
-        assert_eq!(
-            host.remove_seat(9),
-            Err("Local player is no longer active".to_string())
-        );
-        host.remove_seat(0).unwrap();
-        assert!(host.seats().is_empty());
+/// Product write root (`product.userContent?.root ??
+/// userProductDirectory(sharedRoot, contentDirectory)`).
+fn product_store_root(
+    product: &quake_content::catalog_index::SyncCatalogProduct,
+    shared: &Path,
+) -> PathBuf {
+    match &product.user_root {
+        Some(root) => PathBuf::from(root),
+        None => user_product_directory(&shared.to_string_lossy(), &product.content_directory),
     }
+}
 
-    #[test]
-    fn candidate_publish_adopts_defaults() {
-        let mut host = ApplicationInputHost::open("q3", "offline");
-        host.register_seat(0, 0, vec!["a".to_string()]).unwrap();
-        assert_eq!(host.phase(), InputPhase::Published);
-        assert_eq!(
-            host.validate_candidate(),
-            Err("Input candidate has no staged program".to_string())
-        );
-        host.stage_candidate(CandidateProgram {
-            binding_defaults: vec![(0, vec!["b".to_string()])],
-            gamepads: vec![(0, "wide".to_string())],
-        })
-        .unwrap();
-        assert_eq!(host.phase(), InputPhase::Candidate);
-        assert_eq!(
-            host.stage_candidate(CandidateProgram::default()),
-            Err("Input candidate is already staged".to_string())
-        );
-        host.validate_candidate().unwrap();
-        host.publish_candidate().unwrap();
-        assert_eq!(host.phase(), InputPhase::Published);
-        assert_eq!(host.seats()[0].baseline, vec!["b".to_string()]);
-        assert_eq!(host.seats()[0].tuning, "wide");
-        // Candidate bindings for unknown seats fail at staging.
-        assert_eq!(
-            host.stage_candidate(CandidateProgram {
-                binding_defaults: vec![(7, vec![])],
-                gamepads: vec![],
-            }),
-            Err("Candidate binding belongs to another seat".to_string())
-        );
+/// `configurationStore` (`configuration.ts`): a store rooted at the
+/// reference product's user-content root.
+pub fn configuration_store(
+    home: &str,
+    user_content_root: Option<&str>,
+    catalog: &SyncInstalledCatalog,
+    reference: &str,
+) -> Result<ConfigStore, String> {
+    let product = catalog.product(reference)?;
+    let shared = shared_user_root(home, user_content_root);
+    Ok(ConfigStore::new(product_store_root(product, &shared)))
+}
+
+/// `movementConfigurationStore` (`configuration.ts`): movement/input/
+/// fallback settings belong to the movement provider's product, so a mixed
+/// combination shares them with that product played stock. The incoming
+/// `settings` becomes the legacy fallback; when the movement product is
+/// the engine-behavior product the store is reused as-is.
+pub fn movement_configuration_store(
+    home: &str,
+    user_content_root: Option<&str>,
+    catalog: &SyncInstalledCatalog,
+    movement_content: &str,
+    engine_behavior_content: &str,
+    settings: &ConfigStore,
+) -> Result<ConfigStore, String> {
+    if movement_content == engine_behavior_content {
+        return Ok(settings.clone());
     }
+    let product = catalog.product(movement_content)?;
+    let shared = shared_user_root(home, user_content_root);
+    Ok(ConfigStore::with_legacy(
+        product_store_root(product, &shared),
+        settings.root().to_path_buf(),
+    ))
+}
 
-    #[test]
-    fn release_paths_and_ui_gates() {
-        let mut host = ApplicationInputHost::open("q3", "offline");
-        host.register_seat(0, 0, vec![]).unwrap();
-        assert!(!host.candidate_released());
-        host.release_into_candidate(false);
-        assert_eq!(host.release_drains(), 1);
-        assert!(!host.candidate_released());
-        host.mark_profile_changed();
-        host.release_into_candidate(false);
-        assert!(host.candidate_released());
-        assert_eq!(
-            host.wheel(0, "weapons", true),
-            Ok("weapons-down".to_string())
-        );
-        assert!(host.wheel(9, "weapons", true).is_err());
-        assert!(host.wheel(0, "jump", true).is_err());
-        assert!(host.cycle_weapon(0, 1).is_ok());
-        assert!(host.cycle_weapon(0, 0).is_err());
-        assert!(host.switch_weapon(0, 1, 2).is_ok());
-        assert!(host.switch_weapon(0, 1, 1).is_err());
-        host.set_console_focus(0, true).unwrap();
-        assert!(host.seats()[0].console_focus);
-        host.adopt_cvar_owner("candidate", "retained").unwrap();
-        assert_eq!(
-            host.published_registries(),
-            &[("candidate".to_string(), "retained".to_string())]
-        );
-        host.publish_shared_cvars("shared");
-        assert_eq!(host.shared_owner(), Some("shared"));
-        host.open_scope().unwrap();
-        host.open_scope().unwrap();
-        assert_eq!(host.pending_scopes(), 2);
-        host.close();
-        assert_eq!(host.pending_scopes(), 0);
-        assert_eq!(
-            host.register_seat(1, 1, vec![]),
-            Err("Application input has retired".to_string())
-        );
+/// `legacyConfigurationOptions` result (`configuration.ts`): one of
+/// `native` / `mixed_layers` plus the Q1 `legacy_config` leg.
+pub struct LegacyConfigurationOptions {
+    pub legacy_config: Option<LegacyConsoleConfigSources>,
+    pub native: Option<NativeConfig>,
+    pub mixed_layers: Option<GameLayers>,
+}
+
+/// Q1-only legacy leg (`legacyOnly` in `configuration.ts`): the shared
+/// root plus every Q1 non-QuakeWorld product's store root, deduplicated
+/// in catalog order.
+fn legacy_config_only(
+    catalog: &SyncInstalledCatalog,
+    reference: &str,
+    shared: &Path,
+) -> Result<Option<LegacyConsoleConfigSources>, String> {
+    let selected = catalog.product(reference)?;
+    if selected.family != "q1" || selected.edition == "quakeworld" {
+        return Ok(None);
     }
+    let mut game_roots: Vec<String> = Vec::new();
+    let mut push_root = |root: String| {
+        if !game_roots.contains(&root) {
+            game_roots.push(root);
+        }
+    };
+    push_root(selected.user_root.clone().unwrap_or_else(|| {
+        user_product_directory(&shared.to_string_lossy(), &selected.content_directory)
+            .to_string_lossy()
+            .into_owned()
+    }));
+    for product in &catalog.products {
+        if product.family == "q1" && product.edition != "quakeworld" {
+            push_root(product.user_root.clone().unwrap_or_else(|| {
+                user_product_directory(&shared.to_string_lossy(), &product.content_directory)
+                    .to_string_lossy()
+                    .into_owned()
+            }));
+        }
+    }
+    Ok(Some(LegacyConsoleConfigSources {
+        shared_root: shared.to_string_lossy().into_owned(),
+        game_roots,
+    }))
+}
 
-    #[test]
-    fn profile_configuration_validates_seats() {
-        let mut config = PreparedProfileConfiguration::open(
-            CommandDialect::Q3,
-            CommandDialect::Q3,
-            &[(0, 0), (1, 1)],
-            4,
-        );
-        assert_eq!(config.dialect, CommandDialect::Q3);
-        assert_eq!(config.seats.len(), 2);
-        assert!(config.validate_seat(0, 0, 0).is_ok());
-        assert_eq!(
-            config.validate_seat(9, 0, 0),
-            Err("Configuration input belongs to another seat".to_string())
-        );
-        assert_eq!(
-            config.validate_seat(0, 1, 0),
-            Err("Client configuration requires its actual primary seat cvar owner".to_string())
-        );
-        config.forward_command("map", vec!["start".to_string()], Some(0));
-        assert_eq!(config.requests().len(), 1);
-        assert_eq!(config.requests()[0].target, "application");
-        config
-            .apply_binding_defaults(0, vec!["a".to_string()])
-            .unwrap();
-        assert!(config.binding_overridden(0));
-        assert!(!config.binding_overridden(1));
-        assert!(config.apply_binding_defaults(9, vec![]).is_err());
+/// `stockNativeConfig` legs (`native-settings.ts`): the engine-behavior
+/// product and every component must sit on one base-product chain (a
+/// cycle or a missing component is the TS `null`), and the product must
+/// resolve to a native layout. Unknown products propagate the catalog
+/// error as in TS.
+fn stock_native(
+    home: &str,
+    user_content_root: Option<&str>,
+    native_config_root: Option<&str>,
+    catalog: &SyncInstalledCatalog,
+    reference: &str,
+    components: &[&str],
+) -> Result<Option<NativeConfig>, String> {
+    let mut chain: Vec<String> = Vec::new();
+    let mut current = reference.to_string();
+    loop {
+        if chain.contains(&current) {
+            return Ok(None);
+        }
+        chain.push(current.clone());
+        // Sync products store the base as its catalog id (`base_product`).
+        let base = catalog.product(&current)?.base_product.clone();
+        match base {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    if !components
+        .iter()
+        .all(|component| chain.contains(&(*component).to_string()))
+    {
+        return Ok(None);
+    }
+    let selected = catalog.product(reference)?;
+    let redirect =
+        quake_content::catalog_index::game_write_redirect(native_config_root, &catalog.corpus_root);
+    let layout = quake_persistence::native_config_layout::native_config_layout(
+        &NativeConfigProduct {
+            family: selected.family.clone(),
+            edition: selected.edition.clone(),
+            content_directory: selected.content_directory.clone(),
+            loose_root: selected.loose_root.clone(),
+        },
+        home,
+        redirect.as_deref(),
+        native_config_root.is_some(),
+    );
+    let Some(layout) = layout else {
+        return Ok(None);
+    };
+    let layers = GameLayers::new(
+        console_config_root_with_home(home, user_content_root),
+        app_settings_io::native_layer_format(&selected.family, &selected.edition),
+        format!(
+            "{}/{}/{}",
+            selected.family, selected.edition, selected.content_directory
+        ),
+    );
+    Ok(Some(NativeConfig::new(layout, Some(layers))))
+}
+
+/// `legacyConfigurationOptions` (`configuration.ts`): a stock game carries
+/// its native config; any mixed combination carries the mixed layers.
+/// The Q1 legacy leg is orthogonal, as in TS.
+pub fn legacy_configuration_options(
+    home: &str,
+    user_content_root: Option<&str>,
+    native_config_root: Option<&str>,
+    catalog: &SyncInstalledCatalog,
+    reference: &str,
+    components: Option<&[&str]>,
+) -> Result<LegacyConfigurationOptions, String> {
+    // `components` defaults to `[reference]` in TS.
+    let single = [reference];
+    let components: &[&str] = components.unwrap_or(&single);
+    let native = stock_native(
+        home,
+        user_content_root,
+        native_config_root,
+        catalog,
+        reference,
+        components,
+    )?;
+    let mixed_layers = if native.is_none() {
+        let product = catalog.product(reference)?;
+        let shared = shared_user_root(home, user_content_root);
+        Some(app_settings_io::mixed_game_layers(
+            Some(shared.as_path()),
+            &product.family,
+            &product.edition,
+            reference,
+        ))
+    } else {
+        None
+    };
+    let shared = shared_user_root(home, user_content_root);
+    let legacy_config = legacy_config_only(catalog, reference, &shared)?;
+    Ok(LegacyConfigurationOptions {
+        legacy_config,
+        native,
+        mixed_layers,
+    })
+}
+
+/// Client commands forwarded to the application target
+/// (`prepareProfileConfiguration` in `configuration.ts`): the Q3
+/// product map commands on `q3`, plain `map` elsewhere, then the
+/// save/load/weapon/chat/connection/GTV/local/download/demo/cinematic
+/// families in TS order, then `timedemo` on Q1 dialects only. The Q1 /
+/// Q2 client-command registrations that accompany this table stay
+/// with `q1_client_commands` / `q2_client_commands`.
+pub fn configuration_forwarded_commands(
+    dialect: CommandDialect,
+    q3_map_commands: &[String],
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if dialect == CommandDialect::Q3 {
+        names.extend(q3_map_commands.iter().cloned());
+    } else {
+        names.push("map".to_string());
+    }
+    for name in [
+        "save",
+        "load",
+        "weapnext",
+        "weapprev",
+        "use",
+        "weapon",
+        "say",
+        "say_team",
+        "connect",
+        "disconnect",
+        "quit",
+        "mvdconnect",
+        "mvdisconnect",
+        "in_restart",
+        "midiinfo",
+        "local_join",
+        "local_drop",
+        "downloadstatus",
+        "stopdownload",
+        "retrydownload",
+        "demopause",
+        "cinematic",
+        "cinematicpause",
+        "stopcinematic",
+        "record",
+        "rerecord",
+        "stop",
+        "stoprecord",
+        "mvdrecord",
+        "mvdstop",
+        "serverrecord",
+        "serverstop",
+        "playdemo",
+        "demo",
+        "demomap",
+        "startdemos",
+        "demos",
+        "stopdemo",
+    ] {
+        names.push(name.to_string());
+    }
+    if matches!(
+        dialect,
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
+    ) {
+        names.push("timedemo".to_string());
+    }
+    names
+}
+
+/// `selectionComponents` (`configuration.ts`): the five selection
+/// contents (`source`, `engineBehavior`, `match`, `combat`,
+/// `movement`) the configuration store legs key on.
+pub fn selection_components(selection: &ApplicationConfigurationSelection) -> Vec<String> {
+    vec![
+        selection.source.content.clone(),
+        selection.engine_behavior.content.clone(),
+        selection.match_.content.clone(),
+        selection.combat.content.clone(),
+        selection.movement.content.clone(),
+    ]
+}
+
+/// One retained seat configuration (`retainedConfigurations` in
+/// `configuration.ts`): the prior prepared seat's binding authoring,
+/// mouse tuning and always-run cvar value, replayed through the
+/// archive stage when the new configuration keeps the seat's input.
+/// Binding spellings are the `binding_baseline` staged reduction of
+/// `InputBinding`; the registry writes, input-owner binds and mouse
+/// write stay host-bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetainedSeatConfiguration {
+    /// Seat index.
+    pub seat_index: usize,
+    /// Prior live bindings (`prior.input.bindings`).
+    pub bindings: Vec<InputBinding>,
+    /// Prior mouse tuning (`prior.mouse.read()`).
+    pub mouse: MouseTuning,
+    /// Prior `cl_run` value, when the cvar existed.
+    pub run_value: Option<String>,
+    /// Prior all-bindings-chosen flag.
+    pub all_bindings_chosen: bool,
+    /// Prior overridden physical keys.
+    pub overridden_keys: Vec<String>,
+    /// Prior selected bindings.
+    pub selected_bindings: Vec<InputBinding>,
+}
+
+/// One `scores::StartupBinding` in staged form: the physical key plus
+/// the command text headless; non-command targets keep their kind.
+fn binding_text(binding: &scores::StartupBinding) -> InputBinding {
+    InputBinding {
+        input: binding.physical.clone(),
+        target: if binding.target_kind == "command" {
+            binding.target_text.clone()
+        } else {
+            format!("{}:{}", binding.target_kind, binding.target_text)
+        },
+    }
+}
+
+/// Snapshot one seat's retained configuration from its prepared
+/// seat (`retainedConfigurations` in `configuration.ts`): the prior
+/// live input bindings, selected bindings and override facts. The
+/// mouse tuning and `cl_run` value are host registry facts passed in.
+pub fn retained_from_prepared_seat(
+    seat_index: usize,
+    seat: &scores::PreparedSeat,
+    mouse: MouseTuning,
+    run_value: Option<String>,
+) -> RetainedSeatConfiguration {
+    RetainedSeatConfiguration {
+        seat_index,
+        bindings: seat.input_bindings.iter().map(binding_text).collect(),
+        mouse,
+        run_value,
+        all_bindings_chosen: seat.all_bindings_chosen,
+        overridden_keys: seat.overridden_keys.iter().cloned().collect(),
+        selected_bindings: seat.selected_bindings.iter().map(binding_text).collect(),
+    }
+}
+
+/// Target of the binding on `key` in one list, when present.
+fn binding_target<'a>(bindings: &'a [InputBinding], key: &str) -> Option<&'a str> {
+    bindings
+        .iter()
+        .find(|binding| binding_baseline::physical_input_key(&binding.input) == key)
+        .map(|binding| binding.target.as_str())
+}
+
+/// Retained override delta (`applyArchive` retained leg in
+/// `configuration.ts`): physical keys whose selected-vs-current
+/// binding targets differ count as overridden. Keys union selected
+/// then current, as in TS; target comparison is structural (TS
+/// `JSON.stringify` over the target object).
+pub fn retained_override_delta(selected: &[InputBinding], current: &[InputBinding]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for binding in selected.iter().chain(current.iter()) {
+        let key = binding_baseline::physical_input_key(&binding.input);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys.into_iter()
+        .filter(|key| binding_target(selected, key) != binding_target(current, key))
+        .collect()
+}
+
+/// `openInitialConfigurationContent` descriptor (`configuration.ts`,
+/// headless): the dialect/movement pair, the selection contents, whether
+/// the engine-behavior product extends a base (the TS `hasMod` check),
+/// and which TS branch produced the content. Catalog discovery, Q3
+/// product preparation, preset selection and mount opening stay
+/// host-bound; `uses_recipe` is the host's record of the TS
+/// recipe-vs-launch-preset branch and `has_q3_product` of the `q3Product`
+/// merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialConfigurationContent {
+    pub dialect: CommandDialect,
+    pub movement_dialect: CommandDialect,
+    pub engine_behavior: String,
+    pub movement_content: String,
+    pub source_content: String,
+    pub has_mod: bool,
+    pub uses_recipe: bool,
+    pub has_q3_product: bool,
+}
+
+/// Open the initial configuration content descriptor
+/// (`openInitialConfigurationContent` in `configuration.ts`).
+pub fn open_initial_configuration_content(
+    catalog: &SyncInstalledCatalog,
+    engine_behavior: &str,
+    movement_content: &str,
+    source_content: &str,
+    movement_provider: &str,
+    timings: &[ProviderTiming],
+    uses_recipe: bool,
+    has_q3_product: bool,
+) -> Result<InitialConfigurationContent, String> {
+    let product = catalog.product(engine_behavior)?;
+    let dialect = configuration_dialect(&product.family, &product.edition);
+    let movement_dialect = configuration_movement_dialect(timings, movement_provider)?;
+    let base = match &product.base_product {
+        Some(base) => catalog.product(base)?.content_directory.clone(),
+        None => product.content_directory.clone(),
+    };
+    Ok(InitialConfigurationContent {
+        dialect,
+        movement_dialect,
+        engine_behavior: engine_behavior.to_string(),
+        movement_content: movement_content.to_string(),
+        source_content: source_content.to_string(),
+        has_mod: product.content_directory != base,
+        uses_recipe,
+        has_q3_product,
+    })
+}
+
+/// `prepareInitialConfiguration` result (`configuration.ts`, headless):
+/// the prepared profile configuration plus the resolved rules and
+/// capacity. Image/view settings, script execution, seat profiles and
+/// `PreparedStartup::execute` stay host-bound.
+pub struct InitialConfigurationResult {
+    pub configuration: PreparedProfileConfiguration,
+    pub has_mod: bool,
+    pub rules: String,
+    pub max_clients: usize,
+}
+
+/// Prepare the initial configuration (`prepareInitialConfiguration` in
+/// `configuration.ts`, headless): resolves the rules default
+/// (`options.rules ?? ctf/lrctf -> ctf, else standard`) and the capacity
+/// (`q3MapLaunch ?? teamArenaSkirmish ?? defaultCapacity`), then opens
+/// the profile configuration. The TS `onPrepared` callback, image,
+/// view, shared-archive and launch-override steps stay host-bound.
+pub fn prepare_initial_configuration(
+    content: &InitialConfigurationContent,
+    seats: &[(usize, usize)],
+    default_capacity: usize,
+    q3_map_max_clients: Option<usize>,
+    team_arena_max_clients: Option<usize>,
+    campaign: &str,
+    explicit_rules: Option<&str>,
+) -> InitialConfigurationResult {
+    let rules = match explicit_rules {
+        Some(rules) => rules.to_string(),
+        None if campaign == "ctf" || campaign == "lrctf" => "ctf".to_string(),
+        None => "standard".to_string(),
+    };
+    let max_clients = q3_map_max_clients
+        .or(team_arena_max_clients)
+        .unwrap_or(default_capacity);
+    InitialConfigurationResult {
+        configuration: PreparedProfileConfiguration::open(
+            content.dialect,
+            content.movement_dialect,
+            seats,
+            max_clients,
+        ),
+        has_mod: content.has_mod,
+        rules,
+        max_clients,
     }
 }

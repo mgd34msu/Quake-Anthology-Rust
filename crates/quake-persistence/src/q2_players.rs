@@ -9,7 +9,9 @@ use crate::q1_foundation::read_saved_actor;
 use crate::q2_foundation::{read_q2_attack_checkpoint, Q2AttackCheckpoint};
 use crate::save_image::SavedActorId;
 use crate::save_profiles::read_vector;
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader,
+};
 
 /// Player carry state.
 #[derive(Clone, Debug, PartialEq)]
@@ -197,7 +199,9 @@ fn read_carry(reader: &SaveReader<'_>) -> Result<Q2PlayerCarry, SaveFormatError>
         health: reader.field("health")?.number()?,
         maximum_health: reader.field("maximumHealth")?.number()?,
         armor: read_armor(&reader.field("armor")?)?,
-        inventory: reader.field("inventory")?.list(|entry| read_inventory_entry(&entry))?,
+        inventory: reader
+            .field("inventory")?
+            .list(|entry| read_inventory_entry(&entry))?,
         weapon: reader.field("weapon")?.nullable(|v| v.string())?,
         selected_item: reader.field("selectedItem")?.nullable(|v| namespaced(&v))?,
         score: reader.field("score")?.number()?,
@@ -291,7 +295,9 @@ pub fn read_q2_player_state_checkpoint(
         userinfo: s("userinfo")?,
         name: s("name")?,
         skin: s("skin")?,
-        gender: reader.field("gender")?.choice(&["male", "female", "neutral"])?,
+        gender: reader
+            .field("gender")?
+            .choice(&["male", "female", "neutral"])?,
         fov: n("fov")?,
         hand: reader.field("hand")?.choice(&["right", "left", "center"])?,
         spectator: b("spectator")?,
@@ -348,7 +354,9 @@ pub fn read_q2_player_state_checkpoint(
         show_help: b("showHelp")?,
         help_changed: optional_number(reader, "helpChanged")?,
         game_help_changed: optional_number(reader, "gameHelpChanged")?,
-        chase_target: reader.field("chaseTarget")?.nullable(|v| read_saved_actor(&v))?,
+        chase_target: reader
+            .field("chaseTarget")?
+            .nullable(|v| read_saved_actor(&v))?,
         coop_respawn: reader.field("coopRespawn")?.nullable(|v| read_carry(&v))?,
         flood_times: reader.field("floodTimes")?.list(|value| value.number())?,
         flood_lock_until: n("floodLockUntil")?,
@@ -433,7 +441,9 @@ pub fn encode_q2_character_checkpoint(
 }
 
 /// Decode a q2-character checkpoint.
-pub fn decode_q2_character_checkpoint(bytes: &[u8]) -> Result<Q2CharacterCheckpoint, SaveFormatError> {
+pub fn decode_q2_character_checkpoint(
+    bytes: &[u8],
+) -> Result<Q2CharacterCheckpoint, SaveFormatError> {
     let value = decode_checkpoint_value(bytes)?;
     read_q2_character_checkpoint(&SaveReader::with_path(&value, "q2-character"))
 }
@@ -487,8 +497,14 @@ fn q2_players_value(checkpoint: &Q2PlayersCheckpoint) -> serde_json::Value {
     fn intermission(intermission: &Q2PlayerIntermission) -> Value {
         match intermission {
             Q2PlayerIntermission::Playing => json!({"kind": "playing"}),
-            Q2PlayerIntermission::Intermission { map, started, exit, landmark } => {
-                let mut value = json!({"kind": "intermission", "map": map, "started": started, "exit": exit});
+            Q2PlayerIntermission::Intermission {
+                map,
+                started,
+                exit,
+                landmark,
+            } => {
+                let mut value =
+                    json!({"kind": "intermission", "map": map, "started": started, "exit": exit});
                 value["landmark"] = match landmark {
                     Some(landmark) => json!({
                         "player": actor(&landmark.player),
@@ -540,7 +556,7 @@ fn q2_players_value(checkpoint: &Q2PlayersCheckpoint) -> serde_json::Value {
             "damageFrom": vec3(&state.damage_from),
             "damageBlend": vec3(&state.damage_blend),
         });
-        let mut rest = json!({
+        let rest = json!({
             "damageAlpha": state.damage_alpha,
             "bonusAlpha": state.bonus_alpha,
             "damagePitch": state.damage_pitch,
@@ -582,7 +598,10 @@ fn q2_players_value(checkpoint: &Q2PlayersCheckpoint) -> serde_json::Value {
             "floodTimes": state.flood_times,
             "floodLockUntil": state.flood_lock_until,
         });
-        value.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
         value
     }
     json!({
@@ -671,7 +690,7 @@ fn q2_character_value(checkpoint: &Q2CharacterCheckpoint) -> serde_json::Value {
             "damageRoll": state.damage_roll,
             "damageTime": state.damage_time,
         });
-        let mut tail = json!({
+        let tail = json!({
             "powerArmorTime": state.power_armor_time,
             "fallTime": state.fall_time,
             "fallValue": state.fall_value,
@@ -718,7 +737,10 @@ fn q2_character_value(checkpoint: &Q2CharacterCheckpoint) -> serde_json::Value {
             "floodTimes": state.flood_times,
             "floodLockUntil": state.flood_lock_until,
         });
-        inside.as_object_mut().unwrap().extend(tail.as_object().unwrap().clone());
+        inside
+            .as_object_mut()
+            .unwrap()
+            .extend(tail.as_object().unwrap().clone());
         inside
     }
     let entity = &checkpoint.entity;
@@ -751,56 +773,4 @@ fn q2_character_value(checkpoint: &Q2CharacterCheckpoint) -> serde_json::Value {
             "visible": entity.visible,
         }),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn test_vector() -> serde_json::Value {
-        json!({"x": 0.0, "y": 0.0, "z": 0.0})
-    }
-
-    fn state_value() -> serde_json::Value {
-        serde_json::from_str(r#"{"slot":0,"enteredAt":0.0,"useQ2Weapons":true,"useQ2Inventory":true,"spawnInventory":[],"userinfo":"","name":"player","skin":"male","gender":"male","fov":90.0,"hand":"right","spectator":false,"requestedSpectator":false,"connected":true,"dead":false,"gibbed":false,"noclip":false,"god":false,"notarget":false,"score":0.0,"ping":0.0,"respawnTime":0.0,"airFinished":0.0,"nextDrownTime":0.0,"drownDamage":0.0,"oldWaterLevel":0.0,"breatherSound":0.0,"painDebounce":0.0,"damageBlood":0.0,"damageArmor":0.0,"damagePowerArmor":0.0,"damageKnockback":0.0,"damageFrom":{"x":0.0,"y":0.0,"z":0.0},"damageBlend":{"x":0.0,"y":0.0,"z":0.0},"damageAlpha":0.0,"bonusAlpha":0.0,"damagePitch":0.0,"damageRoll":0.0,"damageTime":0.0,"powerArmorTime":0.0,"fallTime":0.0,"fallValue":0.0,"landmarkFreeFall":false,"landmarkNoiseTime":0.0,"oldVelocity":{"x":0.0,"y":0.0,"z":0.0},"oldViewAngles":{"x":0.0,"y":0.0,"z":0.0},"killerYaw":0.0,"buttons":0.0,"latchedButtons":0.0,"weaponThunk":false,"bobTime":0.0,"bobMove":0.0,"event":"","animationPriority":0.0,"animationEnd":0.0,"animationDuck":false,"animationRun":false,"loopSound":"","selectedItem":null,"showScores":false,"showInventory":false,"showHelp":false,"chaseTarget":null,"coopRespawn":null,"floodTimes":[],"floodLockUntil":0.0}"#).unwrap()
-    }
-
-    fn rules_value() -> serde_json::Value {
-        serde_json::from_str(r#"{"password":"","spectatorPassword":"","maxSpectators":8.0,"cheats":false,"timeLimitMinutes":0.0,"fragLimit":0.0,"mapList":[],"nextMap":"","spawnPoint":"","floodMessages":0.0,"floodSeconds":0.0,"floodWaitSeconds":0.0,"rollSpeed":0.0,"rollAngle":0.0,"runPitch":0.0,"runRoll":0.0,"bobUp":0.0,"bobPitch":0.0,"bobRoll":0.0,"gunOffset":{"x":0.0,"y":0.0,"z":0.0}}"#).unwrap()
-    }
-
-    #[test]
-    fn players_round_trip() {
-        let value: serde_json::Value = serde_json::from_str(r#"{"version":1,"corpseIndex":0,"deathAnimation":0.0,"painAnimation":0.0,"rules":{},"intermission":{"kind":"playing"},"players":[]}"#).unwrap();
-        let mut value = value;
-        value["rules"] = rules_value();
-        let parsed = read_q2_players_checkpoint(&SaveReader::with_path(&value, "q2-players")).unwrap();
-        assert_eq!(parsed.intermission, Q2PlayerIntermission::Playing);
-        let bytes = encode_q2_players_checkpoint(&parsed).unwrap();
-        let decoded = decode_q2_players_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, parsed);
-    }
-
-    #[test]
-    fn defaults_and_character() {
-        let mut state = state_value();
-        assert!(state.get("helpChanged").is_none());
-        let parsed = read_q2_player_state_checkpoint(&SaveReader::with_path(&state, "state")).unwrap();
-        assert_eq!(parsed.help_changed, 0.0);
-        assert_eq!(parsed.jump_held, false);
-        state["helpChanged"] = json!(3.0);
-        let parsed = read_q2_player_state_checkpoint(&SaveReader::with_path(&state, "state")).unwrap();
-        assert_eq!(parsed.help_changed, 3.0);
-
-        let mut character: serde_json::Value = serde_json::from_str(r#"{"version":1,"painIndex":0.0,"deathIndex":0.0,"state":{},"rules":{},"lastAttack":null,"entity":{}}"#).unwrap();
-        character["state"] = state_value();
-        character["rules"] = rules_value();
-        character["entity"] = serde_json::from_str(r#"{"model":"players/male/tris.md2","model2":"","model3":"","model4":"","skin":0.0,"frame":0.0,"oldFrame":0.0,"scale":1.0,"effects":0.0,"renderFlags":0.0,"flags":0.0,"serverFlags":0.0,"viewHeight":0.0,"maxHealth":100.0,"sound":"","visible":true}"#).unwrap();
-        let parsed = read_q2_character_checkpoint(&SaveReader::with_path(&character, "q2-character")).unwrap();
-        assert_eq!(parsed.entity.max_health, 100.0);
-        let bytes = encode_q2_character_checkpoint(&parsed).unwrap();
-        let decoded = decode_q2_character_checkpoint(&bytes).unwrap();
-        assert_eq!(decoded, parsed);
-    }
 }

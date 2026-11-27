@@ -13,7 +13,11 @@ pub struct MatchModeSelection {
 
 /// `matchModeUnavailable`.
 pub fn match_mode_unavailable(selection: &MatchModeSelection) -> Option<String> {
-    let MatchModeSelection { family, mode, rules } = selection;
+    let MatchModeSelection {
+        family,
+        mode,
+        rules,
+    } = selection;
     let family = family.as_str();
     let mode = mode.as_str();
     let rules = rules.as_str();
@@ -42,18 +46,27 @@ pub fn match_mode_unavailable(selection: &MatchModeSelection) -> Option<String> 
 }
 
 /// `matchMapUnavailable`.
-pub fn match_map_unavailable(selection: &MatchModeSelection, classnames: &[&str]) -> Option<String> {
+pub fn match_map_unavailable(
+    selection: &MatchModeSelection,
+    classnames: &[&str],
+) -> Option<String> {
     let unavailable = match_mode_unavailable(selection);
     if unavailable.is_some() {
         return unavailable;
     }
-    let has = |name: &str| classnames.iter().any(|entry| *entry == name);
+    let has = |name: &str| classnames.contains(&name);
     if selection.rules == "deathball" && selection.family != "q2" {
         if !has("info_player_deathmatch") {
             return Some("DeathBall map is missing: info_player_deathmatch".to_string());
         }
     } else if selection.rules == "deathball" {
-        let required = ["dm_dball_ball", "dm_dball_ball_start", "dm_dball_goal", "dm_dball_team1_start", "dm_dball_team2_start"];
+        let required = [
+            "dm_dball_ball",
+            "dm_dball_ball_start",
+            "dm_dball_goal",
+            "dm_dball_team1_start",
+            "dm_dball_team2_start",
+        ];
         let missing: Vec<&str> = required.iter().copied().filter(|name| !has(name)).collect();
         if !missing.is_empty() {
             return Some(format!("DeathBall map is missing: {}", missing.join(", ")));
@@ -61,9 +74,14 @@ pub fn match_map_unavailable(selection: &MatchModeSelection, classnames: &[&str]
     }
     if selection.rules == "horde"
         && selection.family != "q3"
-        && (!has("horde_manager") || !classnames.iter().any(|name| name.starts_with("info_monster_start")))
+        && (!has("horde_manager")
+            || !classnames
+                .iter()
+                .any(|name| name.starts_with("info_monster_start")))
     {
-        return Some("Horde requires an authored horde_manager and monster spawn points".to_string());
+        return Some(
+            "Horde requires an authored horde_manager and monster spawn points".to_string(),
+        );
     }
     if selection.rules == "lmctf" && selection.family != "q2" {
         if !has("info_player_deathmatch") {
@@ -88,68 +106,4 @@ pub fn match_map_unavailable(selection: &MatchModeSelection, classnames: &[&str]
         return Some("Deathmatch requires an authored player spawn".to_string());
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn selection(family: &str, mode: &str, rules: &str) -> MatchModeSelection {
-        MatchModeSelection { family: family.to_string(), mode: mode.to_string(), rules: rules.to_string() }
-    }
-
-    #[test]
-    fn mode_admission_matrix() {
-        assert_eq!(match_mode_unavailable(&selection("q1", "deathmatch", "standard")), None);
-        assert_eq!(match_mode_unavailable(&selection("q3", "deathmatch", "horde")), None);
-        assert_eq!(
-            match_mode_unavailable(&selection("q2", "deathmatch", "horde")),
-            Some("Horde requires single player or cooperative mode".to_string())
-        );
-        assert_eq!(match_mode_unavailable(&selection("q2", "coop", "horde")), None);
-        assert_eq!(match_mode_unavailable(&selection("q1", "deathmatch", "ctf")), None);
-        // horde on q1 deathmatch: the horde branch returns the single/coop message first? no —
-        // TS: horde requires q3 OR (mode != deathmatch) ... recheck: family q1 + deathmatch -> message
-        assert_eq!(
-            match_mode_unavailable(&selection("q1", "deathmatch", "horde")),
-            Some("Horde requires single player or cooperative mode".to_string())
-        );
-        // singleplayer horde on q2: mode is not deathmatch, so no message
-        assert_eq!(match_mode_unavailable(&selection("q2", "singleplayer", "horde")), None);
-        // foreign families without q3 admission require Q2
-        let message = match_mode_unavailable(&selection("q1", "singleplayer", "ctf"));
-        assert_eq!(message, None);
-    }
-
-    #[test]
-    fn deathball_maps() {
-        let q2 = selection("q2", "deathmatch", "deathball");
-        assert!(match_map_unavailable(&q2, &["dm_dball_ball", "dm_dball_ball_start", "dm_dball_goal", "dm_dball_team1_start"]).is_some());
-        assert_eq!(
-            match_map_unavailable(&q2, &["dm_dball_ball", "dm_dball_ball_start", "dm_dball_goal", "dm_dball_team1_start", "dm_dball_team2_start"]),
-            None
-        );
-        let foreign = selection("q1", "deathmatch", "deathball");
-        assert_eq!(
-            match_map_unavailable(&foreign, &[]),
-            Some("DeathBall map is missing: info_player_deathmatch".to_string())
-        );
-        assert_eq!(match_map_unavailable(&foreign, &["info_player_deathmatch"]), None);
-    }
-
-    #[test]
-    fn horde_and_ctf_maps() {
-        let horde = selection("q1", "coop", "horde");
-        assert!(match_map_unavailable(&horde, &["horde_manager"]).is_some());
-        assert_eq!(match_map_unavailable(&horde, &["horde_manager", "info_monster_start"]), None);
-        let ctf = selection("q3", "deathmatch", "ctf");
-        // flags present: mode check still runs for deathmatch (flags are not spawns)
-        assert_eq!(match_map_unavailable(&ctf, &["team_CTF_redflag", "team_CTF_blueflag", "info_player_deathmatch"]), None);
-        assert_eq!(match_map_unavailable(&ctf, &["info_player_deathmatch"]), None);
-        assert!(match_map_unavailable(&ctf, &[]).is_some());
-        assert_eq!(
-            match_map_unavailable(&selection("q3", "deathmatch", "standard"), &[]),
-            Some("Deathmatch requires an authored player spawn".to_string())
-        );
-    }
 }

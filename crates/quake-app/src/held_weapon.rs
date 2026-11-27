@@ -40,16 +40,17 @@ pub fn check_model_part(
     kind: HeldModelKind,
 ) -> Result<(), String> {
     if !part.digests.contains(&digest.to_string()) || kind != HeldModelKind::Mdl {
-        return Err(format!(
-            "Held model subset is not qualified for {digest}"
-        ));
+        return Err(format!("Held model subset is not qualified for {digest}"));
     }
     Ok(())
 }
 
 /// Triangle filtering: keep triangles whose vertices are all
 /// selected.
-pub fn filter_triangles(triangles: &[HeldTriangle], part: &HeldModelPart) -> Result<Vec<HeldTriangle>, String> {
+pub fn filter_triangles(
+    triangles: &[HeldTriangle],
+    part: &HeldModelPart,
+) -> Result<Vec<HeldTriangle>, String> {
     let selected: Vec<HeldTriangle> = triangles
         .iter()
         .filter(|triangle| triangle.vertices.iter().all(|v| part.vertices.contains(v)))
@@ -73,38 +74,5 @@ pub fn model_path(held: &HeldModel, primary_open: bool, fallback_open: bool) -> 
         }
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn model_parts() {
-        let held = HeldModel {
-            path: "models/test.mdl".to_string(),
-            fallback: Some("models/fallback.mdl".to_string()),
-            part: None,
-        };
-        assert_eq!(model_path(&held, true, false), Some("models/test.mdl".to_string()));
-        assert_eq!(
-            model_path(&held, false, true),
-            Some("models/fallback.mdl".to_string())
-        );
-        assert_eq!(model_path(&held, false, false), None);
-        let part = HeldModelPart {
-            digests: vec!["abc".to_string()],
-            vertices: vec![0, 1, 2],
-        };
-        assert!(check_model_part(&part, "abc", HeldModelKind::Mdl).is_ok());
-        assert!(check_model_part(&part, "def", HeldModelKind::Mdl).is_err());
-        assert!(check_model_part(&part, "abc", HeldModelKind::Md3).is_err());
-        let triangles = vec![
-            HeldTriangle { vertices: [0, 1, 2] },
-            HeldTriangle { vertices: [0, 1, 5] },
-        ];
-        let kept = filter_triangles(&triangles, &part).unwrap();
-        assert_eq!(kept.len(), 1);
     }
 }

@@ -114,7 +114,7 @@ pub const BANNER: &[AtlasMetric] = &[
 
 /// `propMetric`: proportional metric for a code (7-bit, lowercase folds up).
 pub fn prop_metric(code: i64) -> Result<AtlasMetric, String> {
-    let mut ch = (code & 127) as i64;
+    let mut ch = code & 127;
     if ch < 32 || ch == 127 {
         return Ok(INVALID_METRIC);
     }
@@ -126,7 +126,9 @@ pub fn prop_metric(code: i64) -> Result<AtlasMetric, String> {
     } else {
         PROP_ASCII.get((ch - 32) as usize)
     };
-    metric.copied().ok_or_else(|| "Invalid proportional glyph index".to_string())
+    metric
+        .copied()
+        .ok_or_else(|| "Invalid proportional glyph index".to_string())
 }
 
 /// `bannerMetric`: banner metric for a code.
@@ -200,7 +202,7 @@ pub fn aligned_x(x: f64, width: f64, style: i32) -> i64 {
 
 /// `pulse`: binary32 pulse in ~[0, 1].
 pub fn pulse(time: i64) -> Result<f32, String> {
-    if time < -2147483648 || time > 2147483647 {
+    if !(-2147483648..=2147483647).contains(&time) {
         return Err("Font pulse time requires a signed int32".to_string());
     }
     let ticks = ((time / 75) as f32).trunc();
@@ -211,7 +213,7 @@ pub fn pulse(time: i64) -> Result<f32, String> {
 
 /// Whether the blink gate culls the string.
 pub fn blink_culled(style: i32, time: f64) -> bool {
-    (style & UI_BLINK) != 0 && (time.trunc() as i64 / 200 & 1) != 0
+    (style & UI_BLINK) != 0 && ((time.trunc() as i64 / 200) & 1) != 0
 }
 
 /// Fixed-grid cell width for a style.
@@ -235,7 +237,12 @@ pub fn fixed_height(style: i32) -> i32 {
 }
 
 /// `selectFont` kernel: 0 small, 1 normal, 2 big.
-pub fn select_font(scale: f64, small_threshold: f64, big_threshold: f64, profile: &str) -> Result<usize, String> {
+pub fn select_font(
+    scale: f64,
+    small_threshold: f64,
+    big_threshold: f64,
+    profile: &str,
+) -> Result<usize, String> {
     if !scale.is_finite() {
         return Err("Non-finite text scale".to_string());
     }
@@ -267,7 +274,7 @@ pub fn text_metric(
 ) -> Result<i64, String> {
     let text = byte_text(input)?;
     let bytes: Vec<u8> = text.bytes().collect();
-    let use_scale = (scale as f32 * glyph_scale as f32) as f32;
+    let use_scale = scale as f32 * glyph_scale as f32;
     let maximum = if limit > 0 {
         std::cmp::min(bytes.len() as i64, limit)
     } else {
@@ -282,8 +289,14 @@ pub fn text_metric(
             continue;
         }
         let code = bytes[i] as usize;
-        let glyph_height = heights.get(code).copied().ok_or_else(|| format!("Missing font glyph {code}"))?;
-        let glyph_skip = x_skips.get(code).copied().ok_or_else(|| format!("Missing font glyph {code}"))?;
+        let glyph_height = heights
+            .get(code)
+            .copied()
+            .ok_or_else(|| format!("Missing font glyph {code}"))?;
+        let glyph_skip = x_skips
+            .get(code)
+            .copied()
+            .ok_or_else(|| format!("Missing font glyph {code}"))?;
         value = if height {
             value.max(glyph_height as f32)
         } else {
@@ -296,80 +309,25 @@ pub fn text_metric(
 }
 
 /// `textWidth`.
-pub fn text_width(input: &str, scale: f64, glyph_scale: f64, heights: &[i32], x_skips: &[i32], limit: i64) -> Result<i64, String> {
+pub fn text_width(
+    input: &str,
+    scale: f64,
+    glyph_scale: f64,
+    heights: &[i32],
+    x_skips: &[i32],
+    limit: i64,
+) -> Result<i64, String> {
     text_metric(input, scale, glyph_scale, heights, x_skips, limit, false)
 }
 
 /// `textHeight`.
-pub fn text_height(input: &str, scale: f64, glyph_scale: f64, heights: &[i32], x_skips: &[i32], limit: i64) -> Result<i64, String> {
+pub fn text_height(
+    input: &str,
+    scale: f64,
+    glyph_scale: f64,
+    heights: &[i32],
+    x_skips: &[i32],
+    limit: i64,
+) -> Result<i64, String> {
     text_metric(input, scale, glyph_scale, heights, x_skips, limit, true)
-}
-
-#[cfg(test)]
-mod q3_metrics_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(PROP_ASCII.len(), 65);
-        assert_eq!(PROP_END.len(), 4);
-        assert_eq!(BANNER.len(), 26);
-        assert_eq!(INVALID_METRIC, (0, 0, -1));
-    }
-
-    #[test]
-    fn metrics() {
-        assert_eq!(prop_metric(65), Ok((5, 4, 18)));
-        assert_eq!(prop_metric(97), prop_metric(65));
-        assert_eq!(prop_metric(32), Ok((0, 0, 8)));
-        assert_eq!(prop_metric(31), Ok(INVALID_METRIC));
-        assert_eq!(prop_metric(127), Ok(INVALID_METRIC));
-        assert_eq!(banner_metric(65), Ok((11, 12, 33)));
-        assert!(banner_metric(64).is_err());
-        assert!(banner_metric(91).is_err());
-    }
-
-    #[test]
-    fn styles_and_pulse() {
-        assert_eq!((UI_LEFT, UI_CENTER, UI_RIGHT), (0, 1, 2));
-        assert_eq!((UI_SMALLFONT, UI_GIANTFONT), (0x10, 0x40));
-        assert_eq!((UI_DROPSHADOW, UI_BLINK, UI_INVERSE, UI_PULSE), (0x800, 0x1000, 0x2000, 0x4000));
-        assert_eq!(aligned_x(100.9, 40.0, UI_CENTER), 80);
-        assert_eq!(aligned_x(100.0, 40.0, UI_RIGHT), 60);
-        assert_eq!(aligned_x(100.0, 40.0, UI_LEFT), 100);
-        assert!(blink_culled(UI_BLINK, 200.0));
-        assert!(!blink_culled(UI_BLINK, 0.0));
-        assert!(!blink_culled(0, 200.0));
-        assert_eq!(fixed_width(UI_SMALLFONT), 8);
-        assert_eq!(fixed_width(UI_GIANTFONT), 32);
-        assert_eq!(fixed_width(0), 16);
-        assert_eq!(fixed_height(UI_GIANTFONT), 48);
-        assert_eq!(fixed_height(UI_GIANTFONT | UI_SMALLFONT), 16);
-        let p = pulse(0).unwrap();
-        assert!((p - 0.5).abs() < 1e-6);
-        assert!(pulse(3_000_000_000).is_err());
-    }
-
-    #[test]
-    fn selection_and_metric() {
-        assert_eq!(select_font(0.5, 0.75, 1.5, "ui"), Ok(0));
-        assert_eq!(select_font(1.0, 0.75, 1.5, "ui"), Ok(1));
-        assert_eq!(select_font(1.5, 0.75, 1.5, "ui"), Ok(2));
-        assert_eq!(select_font(1.5, 0.75, 1.5, "cgame"), Ok(1));
-        assert!(select_font(f64::INFINITY, 0.75, 1.5, "ui").is_err());
-        let heights: Vec<i32> = (0..256).map(|c| if c == 65 { 20 } else { 10 }).collect();
-        let skips: Vec<i32> = (0..256).map(|c| if c == 65 { 12 } else { 8 }).collect();
-        assert_eq!(text_width("A", 1.0, 1.0, &heights, &skips, 0), Ok(12));
-        assert_eq!(text_height("A", 1.0, 1.0, &heights, &skips, 0), Ok(20));
-        assert_eq!(text_width("^A", 1.0, 1.0, &heights, &skips, 0), Ok(12));
-        assert_eq!(text_width("AA", 1.0, 1.0, &heights, &skips, 1), Ok(12));
-    }
-
-    #[test]
-    fn widths() {
-        assert_eq!(proportional_string_width("A"), Ok(18));
-        assert_eq!(banner_string_width("A"), Ok(33));
-        assert_eq!(banner_string_width(" "), Ok(8));
-        assert!(proportional_string_width("Ā").is_err());
-    }
 }

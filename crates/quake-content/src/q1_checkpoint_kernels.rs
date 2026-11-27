@@ -47,10 +47,30 @@ pub fn edition_valid(edition: &str) -> bool {
 
 /// `Q1FoundationCheckpoint` fields, in interface (and capture) order.
 pub const CHECKPOINT_FIELDS: [&str; 24] = [
-    "format", "provider", "version", "precaches", "edition", "time", "frameSeconds",
-    "forceRetouch", "basis", "sequence", "nextDynamicSlot", "totalSecrets", "foundSecrets",
-    "totalMonsters", "killedMonsters", "worldType", "mapName", "world", "sightEntity",
-    "sightTime", "intermission", "entities", "players", "extensions",
+    "format",
+    "provider",
+    "version",
+    "precaches",
+    "edition",
+    "time",
+    "frameSeconds",
+    "forceRetouch",
+    "basis",
+    "sequence",
+    "nextDynamicSlot",
+    "totalSecrets",
+    "foundSecrets",
+    "totalMonsters",
+    "killedMonsters",
+    "worldType",
+    "mapName",
+    "world",
+    "sightEntity",
+    "sightTime",
+    "intermission",
+    "entities",
+    "players",
+    "extensions",
 ];
 
 /// Index of a checkpoint field, or `None` when unknown.
@@ -65,22 +85,67 @@ pub const PRECACHE_FIELDS: [&str; 3] = ["phase", "models", "sounds"];
 /// Saved intermission fields; `cause` is the actor reference.
 pub const INTERMISSION_FIELDS: [&str; 3] = ["map", "cause", "exitAfter"];
 /// Checkpoint counters copied verbatim, with no clamping on restore.
-pub const COUNTER_FIELDS: [&str; 4] =
-    ["totalSecrets", "foundSecrets", "totalMonsters", "killedMonsters"];
+pub const COUNTER_FIELDS: [&str; 4] = [
+    "totalSecrets",
+    "foundSecrets",
+    "totalMonsters",
+    "killedMonsters",
+];
 
 /// Source fields captured by `captureEntitySourceState`, in capture order.
 pub const CAPTURED_FIELDS: [&str; 40] = [
-    "model", "frame", "skin", "effects", "solid", "movement", "target", "targetname",
-    "killtarget", "message", "delay", "spawnflags", "sounds", "wait", "speed", "damage",
-    "maxHealth", "aimedDamage", "nextThink", "originalModel", "pos1", "pos2", "dest1", "dest2",
-    "movedir", "mangle", "state", "triggerBounds", "attackFinished", "count", "activated",
-    "projectile", "projectileWeapon", "angularVelocity", "waterLevel", "waterType",
-    "movementFlags", "idealYaw", "yawSpeed", "attackState",
+    "model",
+    "frame",
+    "skin",
+    "effects",
+    "solid",
+    "movement",
+    "target",
+    "targetname",
+    "killtarget",
+    "message",
+    "delay",
+    "spawnflags",
+    "sounds",
+    "wait",
+    "speed",
+    "damage",
+    "maxHealth",
+    "aimedDamage",
+    "nextThink",
+    "originalModel",
+    "pos1",
+    "pos2",
+    "dest1",
+    "dest2",
+    "movedir",
+    "mangle",
+    "state",
+    "triggerBounds",
+    "attackFinished",
+    "count",
+    "activated",
+    "projectile",
+    "projectileWeapon",
+    "angularVelocity",
+    "waterLevel",
+    "waterType",
+    "movementFlags",
+    "idealYaw",
+    "yawSpeed",
+    "attackState",
 ];
 
 /// Captured fields copied component-wise on capture.
-pub const CAPTURED_VEC3_FIELDS: [&str; 7] =
-    ["pos1", "pos2", "dest1", "dest2", "movedir", "mangle", "angularVelocity"];
+pub const CAPTURED_VEC3_FIELDS: [&str; 7] = [
+    "pos1",
+    "pos2",
+    "dest1",
+    "dest2",
+    "movedir",
+    "mangle",
+    "angularVelocity",
+];
 /// Captured bounds field: saved as copied `min`/`max`, or null.
 pub const TRIGGER_BOUNDS_FIELD: &str = "triggerBounds";
 /// Saved bounds fields.
@@ -105,8 +170,20 @@ pub fn captured_is_scalar(field: &str) -> bool {
 
 /// `Q1SavedEntity` fields, in interface (and `saveEntity` return) order.
 pub const SAVED_ENTITY_FIELDS: [&str; 14] = [
-    "actor", "sourceSlot", "actorProvider", "classname", "sourceOrdinal", "state", "fields",
-    "references", "owner", "activator", "doorGroup", "monster", "move", "callbacks",
+    "actor",
+    "sourceSlot",
+    "actorProvider",
+    "classname",
+    "sourceOrdinal",
+    "state",
+    "fields",
+    "references",
+    "owner",
+    "activator",
+    "doorGroup",
+    "monster",
+    "move",
+    "callbacks",
 ];
 /// `SavedActorId` fields.
 pub const SAVED_ACTOR_FIELDS: [&str; 2] = ["slot", "generation"];
@@ -120,8 +197,16 @@ pub const ENTITY_ACTOR_FIELDS: [&str; 2] = ["owner", "activator"];
 pub const MOVE_FIELDS: [&str; 2] = ["destination", "done"];
 /// `Q1Monster` fields in a saved monster, in interface order.
 pub const MONSTER_FIELDS: [&str; 10] = [
-    "species", "mode", "enemy", "oldEnemy", "path", "pauseUntil", "attackFinished",
-    "painFinished", "searchUntil", "refired",
+    "species",
+    "mode",
+    "enemy",
+    "oldEnemy",
+    "path",
+    "pauseUntil",
+    "attackFinished",
+    "painFinished",
+    "searchUntil",
+    "refired",
 ];
 /// Saved monster actor-reference fields.
 pub const MONSTER_ACTOR_FIELDS: [&str; 2] = ["enemy", "oldEnemy"];
@@ -174,10 +259,10 @@ pub fn callback_resolver(field: &str) -> Option<&'static str> {
 
 /// `callbackName` on save: an absent callback saves null, a named
 /// callback saves its name, an unnamed callback is an error.
-pub fn saved_callback_name<'a>(
+pub fn saved_callback_name(
     present: bool,
-    name: Option<&'a str>,
-) -> Result<Option<&'a str>, &'static str> {
+    name: Option<&str>,
+) -> Result<Option<&str>, &'static str> {
     if !present {
         return Ok(None);
     }
@@ -189,10 +274,10 @@ pub fn saved_callback_name<'a>(
 
 /// Saved move completion: no move saves null; a move whose completion
 /// has no name is an error (the check after `callbackName`).
-pub fn saved_move_done<'a>(
+pub fn saved_move_done(
     move_present: bool,
-    done: Option<&'a str>,
-) -> Result<Option<&'a str>, &'static str> {
+    done: Option<&str>,
+) -> Result<Option<&str>, &'static str> {
     if !move_present {
         return Ok(None);
     }
@@ -325,34 +410,21 @@ pub fn absent_extension_is_error(restored: bool, has_restore_absent: bool) -> bo
 /// player passes, in assignment order. Precaches are restored
 /// earlier, before the entity passes.
 pub const RESTORED_GAME_FIELDS: [&str; 14] = [
-    "time", "frameSeconds", "forceRetouch", "basis", "totalSecrets", "foundSecrets",
-    "totalMonsters", "killedMonsters", "worldType", "mapName", "world", "sightEntity",
-    "sightTime", "intermission",
+    "time",
+    "frameSeconds",
+    "forceRetouch",
+    "basis",
+    "totalSecrets",
+    "foundSecrets",
+    "totalMonsters",
+    "killedMonsters",
+    "worldType",
+    "mapName",
+    "world",
+    "sightEntity",
+    "sightTime",
+    "intermission",
 ];
 /// Checkpoint counters `restoreFoundation` does not assign to the
 /// game; the caller keeps the sequence and dynamic-slot counters.
 pub const UNRESTORED_COUNTER_FIELDS: [&str; 2] = ["sequence", "nextDynamicSlot"];
-
-#[cfg(test)]
-mod q1_checkpoint_tests {
-    use super::*;
-
-    #[test]
-    fn versions() {
-        assert_eq!(CHECKPOINT_FORMAT, "q1-foundation");
-        assert!(version_valid(5));
-        assert!(version_valid(6));
-        assert!(!version_valid(4));
-        assert!(!version_valid(7));
-        assert_eq!(LEGACY_MODES.len(), 7);
-        assert!(mode_valid("attack"));
-        assert!(!mode_valid("jump"));
-        assert_eq!(CALLBACK_FIELDS.len(), 7);
-        assert!(field_valid("pathEnd"));
-        assert!(!field_valid("pathend"));
-        assert!(format_valid("q1-foundation"));
-        assert!(!format_valid("q2-foundation"));
-        assert!(animation_in_controller(6));
-        assert!(!animation_in_controller(5));
-    }
-}

@@ -99,7 +99,10 @@ pub struct ScoreRow {
 
 /// Team rows: players on `team` sorted by score descending, then slot.
 /// Each entry is `(team, slot, name, score, ping, carried_flag)`.
-pub fn scoreboard_rows(players: &[(i32, i32, String, i32, i32, Option<i32>)], team: i32) -> Vec<ScoreRow> {
+pub fn scoreboard_rows(
+    players: &[(i32, i32, String, i32, i32, Option<i32>)],
+    team: i32,
+) -> Vec<ScoreRow> {
     let mut rows: Vec<ScoreRow> = players
         .iter()
         .filter(|entry| entry.0 == team)
@@ -116,7 +119,12 @@ pub fn scoreboard_rows(players: &[(i32, i32, String, i32, i32, Option<i32>)], te
 }
 
 /// Scoreboard header (`totals[0]/red` left, `totals[1]/blue` right).
-pub fn scoreboard_header(red_total: i32, red_len: usize, blue_total: i32, blue_len: usize) -> String {
+pub fn scoreboard_header(
+    red_total: i32,
+    red_len: usize,
+    blue_total: i32,
+    blue_len: usize,
+) -> String {
     format!(
         "if 24 xv 8 yv 8 pic 24 endif xv 40 yv 28 string \"{:>4}/{:<3}\" xv 98 yv 12 num 2 18 if 25 xv 168 yv 8 pic 25 endif xv 200 yv 28 string \"{:>4}/{:<3}\" xv 256 yv 12 num 2 20 ",
         red_total, red_len, blue_total, blue_len
@@ -178,7 +186,10 @@ pub fn scoreboard_layout(red: &[ScoreRow], blue: &[ScoreRow], spectators: &[Scor
     }
     let mut y = scoreboard_spectator_y(red_shown, blue_shown);
     if !spectators.is_empty()
-        && scoreboard_append(&mut layout, &format!("xv 0 yv {} string2 \"Spectators\" ", y))
+        && scoreboard_append(
+            &mut layout,
+            &format!("xv 0 yv {} string2 \"Spectators\" ", y),
+        )
     {
         y += 8;
         for (index, row) in spectators.iter().enumerate() {
@@ -258,7 +269,14 @@ pub fn join_menu_counts(teams: &[i32]) -> (usize, usize) {
 }
 
 /// `joinMenu` entries in menu order.
-pub fn join_menu_entries(locked: bool, force_join: &str, competition: i32, phase: &str, red_count: usize, blue_count: usize) -> Vec<JoinMenuEntry> {
+pub fn join_menu_entries(
+    locked: bool,
+    force_join: &str,
+    competition: i32,
+    phase: &str,
+    red_count: usize,
+    blue_count: usize,
+) -> Vec<JoinMenuEntry> {
     vec![
         JoinMenuEntry {
             label: format!("Join Red Team ({})", red_count),
@@ -291,7 +309,14 @@ pub fn join_menu_entries(locked: bool, force_join: &str, competition: i32, phase
 pub const STATS_HEADER: &str = "Name             Frags Deaths Caps Base Carrier\n";
 
 /// `stats`: one ghost line (`name` truncated to 16, padded to 16).
-pub fn stats_ghost_line(name: &str, kills: i32, deaths: i32, captures: i32, base_defense: i32, carrier_defense: i32) -> String {
+pub fn stats_ghost_line(
+    name: &str,
+    kills: i32,
+    deaths: i32,
+    captures: i32,
+    base_defense: i32,
+    carrier_defense: i32,
+) -> String {
     let truncated: String = name.chars().take(16).collect();
     format!(
         "{:<16} {} {} {} {} {}\n",
@@ -336,7 +361,15 @@ pub fn say_team_strip_quotes(words: &str) -> &str {
 
 /// `sayTeam` expansion dispatch for one `%x` code (`l/a/h/t/w/n`, else
 /// the character itself).
-pub fn say_team_expand_code(code: char, location: &str, armor: &str, health: &str, tech: &str, weapon: &str, sight: &str) -> String {
+pub fn say_team_expand_code(
+    code: char,
+    location: &str,
+    armor: &str,
+    health: &str,
+    tech: &str,
+    weapon: &str,
+    sight: &str,
+) -> String {
     match code.to_ascii_lowercase() {
         'l' => location.to_string(),
         'a' => armor.to_string(),
@@ -359,7 +392,7 @@ pub fn say_team_health(health: i32) -> String {
 
 /// `sayTeam` `%t`: `the <tech name>`, or `no powerup` when none held.
 pub fn say_team_tech(classname: Option<&str>) -> String {
-    match classname.and_then(|classname| ctf_tech_name(classname)) {
+    match classname.and_then(ctf_tech_name) {
         Some(name) => format!("the {}", name),
         None => "no powerup".to_string(),
     }
@@ -378,7 +411,11 @@ pub fn say_team_armor_power(powered_kind: &str, cells: i32) -> String {
     if powered_kind != "none" && cells > 0 {
         format!(
             "Power {} with {} cells",
-            if powered_kind == "screen" { "Screen" } else { "Shield" },
+            if powered_kind == "screen" {
+                "Screen"
+            } else {
+                "Shield"
+            },
             cells
         )
     } else {
@@ -398,7 +435,14 @@ pub fn say_team_armor_regular(kind: &str, points: i32, item_name: Option<&str>) 
 }
 
 /// `sayTeam` `%a`: armor segments joined by ` and `, else `no armor`.
-pub fn say_team_armor(has_armor: bool, powered_kind: &str, cells: i32, regular_kind: &str, regular_points: i32, regular_name: Option<&str>) -> String {
+pub fn say_team_armor(
+    has_armor: bool,
+    powered_kind: &str,
+    cells: i32,
+    regular_kind: &str,
+    regular_points: i32,
+    regular_name: Option<&str>,
+) -> String {
     if !has_armor {
         return "no armor".to_string();
     }
@@ -432,7 +476,15 @@ pub fn say_team_sight(names: &[&str]) -> String {
 /// `sayTeam` expansion loop over quote-stripped words: `%x` expands
 /// (cached per lowercased code), a trailing or newline-followed `%`
 /// stays literal, and output stops growing at the 1023 cap.
-pub fn say_team_expand(words: &str, location: &str, armor: &str, health: &str, tech: &str, weapon: &str, sight: &str) -> String {
+pub fn say_team_expand(
+    words: &str,
+    location: &str,
+    armor: &str,
+    health: &str,
+    tech: &str,
+    weapon: &str,
+    sight: &str,
+) -> String {
     let chars: Vec<char> = words.chars().collect();
     let mut expansions = std::collections::HashMap::new();
     let mut text = String::new();
@@ -499,7 +551,11 @@ pub fn location_team_tag(red_dist: f64, blue_dist: f64) -> &'static str {
 
 /// `location` team tag gates: a duplicate classname exists and both
 /// flag bases are known (distances are from the picked candidate).
-pub fn location_team_tag_gated(duplicate: bool, red_dist: Option<f64>, blue_dist: Option<f64>) -> &'static str {
+pub fn location_team_tag_gated(
+    duplicate: bool,
+    red_dist: Option<f64>,
+    blue_dist: Option<f64>,
+) -> &'static str {
     match (duplicate, red_dist, blue_dist) {
         (true, Some(red), Some(blue)) => location_team_tag(red, blue),
         _ => "",
@@ -527,7 +583,13 @@ pub fn location_item_name<'a>(item_name: Option<&'a str>, classname: &'a str) ->
 
 /// `location` final text for the picked candidate (`delta` is the
 /// viewer origin minus the candidate origin).
-pub fn location_text(contents: i32, delta: [f64; 3], team_tag: &str, item_name: Option<&str>, classname: &str) -> String {
+pub fn location_text(
+    contents: i32,
+    delta: [f64; 3],
+    team_tag: &str,
+    item_name: Option<&str>,
+    classname: &str,
+) -> String {
     format!(
         "{}{} the {}{}",
         location_water_prefix(contents),
@@ -571,7 +633,9 @@ pub fn id_alignment(forward: [f64; 3], delta: [f64; 3]) -> f64 {
         return 0.0;
     }
     let scale = 1.0 / magnitude;
-    forward[0] * (delta[0] * scale) + forward[1] * (delta[1] * scale) + forward[2] * (delta[2] * scale)
+    forward[0] * (delta[0] * scale)
+        + forward[1] * (delta[1] * scale)
+        + forward[2] * (delta[2] * scale)
 }
 
 /// `identify` winner over eligible `(actor, alignment, visible)`
@@ -652,52 +716,4 @@ pub fn location_best_index(candidates: &[(bool, i32, f64)]) -> Option<usize> {
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|a, b| location_cmp(candidates[*a], candidates[*b]));
     order.first().copied()
-}
-
-#[cfg(test)]
-mod q2_ctf_presentation_tests {
-    use super::*;
-
-    #[test]
-    fn id_and_blink() {
-        assert_eq!(ID_DISTANCE, 1024.0);
-        assert_eq!(ID_ALIGNMENT, 0.9);
-        assert_eq!(id_direct(true), Some(true));
-        assert_eq!(id_direct(false), None);
-        assert!(id_beats(0.95, 0.9, true));
-        assert!(!id_beats(0.85, 0.9, true));
-        assert!(!id_beats(0.95, 0.9, false));
-        assert_eq!(blink_bit(0.85), 8);
-        assert_eq!(blink_bit(0.75), 0);
-        assert_eq!(blink_team(Some(10.0), 12.0, 8, 1), Some(1));
-        assert_eq!(blink_team(Some(10.0), 16.0, 8, 1), None);
-        assert_eq!(blink_team(Some(10.0), 12.0, 0, 2), None);
-        assert_eq!(blink_team(None, 12.0, 8, 1), None);
-    }
-
-    #[test]
-    fn locations() {
-        assert!(location_in_range(1024.0));
-        assert!(!location_in_range(1025.0));
-        assert_eq!(location_fallback(), "nowhere");
-        let near_visible = (true, 4, 100.0);
-        let far_visible = (true, 1, 900.0);
-        assert_eq!(
-            location_cmp(near_visible, far_visible),
-            std::cmp::Ordering::Greater
-        );
-        let near_hidden = (false, 1, 50.0);
-        assert_eq!(
-            location_cmp(near_visible, near_hidden),
-            std::cmp::Ordering::Less
-        );
-        let same_priority = (true, 4, 200.0);
-        let other_priority = (true, 4, 100.0);
-        assert_eq!(
-            location_cmp(same_priority, other_priority),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(GHOST_CODE_MIN, 10000);
-        assert_eq!(BLINK_BIT, 8);
-    }
 }

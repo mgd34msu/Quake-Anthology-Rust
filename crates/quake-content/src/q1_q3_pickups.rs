@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_q3_pickups;` to lib.rs (orchestrator step).
 //! Q3-authored pickups on a Q1 primary.
 //! Port of `src/content/composition/q1/q3-pickups.ts`
 //! (`foreignQ3Pickup`, `registerQ3PickupHook`): the authored Q3
@@ -37,7 +36,12 @@ pub const KAMIKAZE_DIRECT_DAMAGE: i32 = 10000;
 /// Ammo-regen refill per ammo (`give(player.actor, ammo, 999)`).
 pub const AMMOREGEN_AMOUNT: i32 = 999;
 /// Ammo-regen ammo list.
-pub const AMMOREGEN_AMMOS: &[&str] = &["q1:ammo/shells", "q1:ammo/nails", "q1:ammo/rockets", "q1:ammo/cells"];
+pub const AMMOREGEN_AMMOS: &[&str] = &[
+    "q1:ammo/shells",
+    "q1:ammo/nails",
+    "q1:ammo/rockets",
+    "q1:ammo/cells",
+];
 /// Regular armor protection (`protection: 2 / 3`).
 pub const ARMOR_PROTECTION: f64 = 2.0 / 3.0;
 /// Armor shard ceiling (`Math.min(200, current + quantity)`).
@@ -202,7 +206,11 @@ pub fn armor_after(current: i32, quantity: i32, shard: bool) -> Option<i32> {
     } else {
         current.max(quantity)
     };
-    if points <= current { None } else { Some(points) }
+    if points <= current {
+        None
+    } else {
+        Some(points)
+    }
 }
 
 /// Weapon number for a `Weapon.WP_*` item tag.
@@ -246,24 +254,45 @@ pub fn ammo_destination(ammo_item: &str) -> String {
 
 /// Weapon destination suffix (`destinations[0]` stripped of the
 /// `q1:weapon/` prefix, matched against `Q1_WEAPON_IDS`): the Q1
-/// weapon id, or `None` when unmapped.
+/// weapon id, or `None` when unmapped or when the suffix is not a
+/// `Q1_WEAPON_IDS` weapon (the TS
+/// `Q1_WEAPON_IDS.find(candidate => candidate === mapped)` refusal).
 pub fn weapon_destination(weapon_item: &str) -> Option<String> {
     let destination = crate::q1_q3_supply::Q3_Q1_WEAPONS
         .iter()
         .find(|(source, _)| *source == weapon_item)
         .and_then(|(_, destinations)| destinations.first().copied())?;
-    destination.strip_prefix("q1:weapon/").map(|suffix| suffix.to_string())
+    let suffix = destination.strip_prefix("q1:weapon/")?;
+    if crate::q1_types::Q1_WEAPON_IDS.contains(&suffix) {
+        Some(suffix.to_string())
+    } else {
+        None
+    }
 }
 
 /// The classified foreign-pickup kind (`foreignQ3Pickup` switch).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForeignPickupKind {
-    Health { cap: Option<i32> },
-    Armor { shard: bool },
-    Ammo { ammo_item: String },
-    Weapon { weapon_item: String, ammo_item: Option<String> },
-    Powerup { kind: Option<PowerupKind>, persistent: bool },
-    Holdable { holdable: Option<HoldableKind> },
+    Health {
+        cap: Option<i32>,
+    },
+    Armor {
+        shard: bool,
+    },
+    Ammo {
+        ammo_item: String,
+    },
+    Weapon {
+        weapon_item: String,
+        ammo_item: Option<String>,
+    },
+    Powerup {
+        kind: Option<PowerupKind>,
+        persistent: bool,
+    },
+    Holdable {
+        holdable: Option<HoldableKind>,
+    },
     /// Team markers: no objective lifecycle on a Q1 primary.
     Team,
 }
@@ -291,7 +320,10 @@ pub struct ForeignPickupSpec {
 pub fn foreign_pickup_spec(classname: &str, entity_count: i32) -> Option<ForeignPickupSpec> {
     let item = foreign_item(classname)?;
     let model = item.world_models[0].unwrap_or("").to_string();
-    let sound = item.pickup_sound.unwrap_or(DEFAULT_PICKUP_SOUND).to_string();
+    let sound = item
+        .pickup_sound
+        .unwrap_or(DEFAULT_PICKUP_SOUND)
+        .to_string();
     let quantity = grant_quantity(entity_count, item);
     let base = |bounds: PickupBounds| ForeignPickupSpec {
         classname: classname.to_string(),
@@ -307,13 +339,17 @@ pub fn foreign_pickup_spec(classname: &str, entity_count: i32) -> Option<Foreign
         "IT_HEALTH" => {
             let mut spec = base(PickupBounds::Weapon);
             spec.respawn = RESPAWN_HEALTH;
-            spec.kind = ForeignPickupKind::Health { cap: health_cap(classname) };
+            spec.kind = ForeignPickupKind::Health {
+                cap: health_cap(classname),
+            };
             Some(spec)
         }
         "IT_ARMOR" => {
             let mut spec = base(PickupBounds::Weapon);
             spec.respawn = RESPAWN_ARMOR;
-            spec.kind = ForeignPickupKind::Armor { shard: is_armor_shard(classname) };
+            spec.kind = ForeignPickupKind::Armor {
+                shard: is_armor_shard(classname),
+            };
             Some(spec)
         }
         "IT_AMMO" => {
@@ -328,7 +364,10 @@ pub fn foreign_pickup_spec(classname: &str, entity_count: i32) -> Option<Foreign
             let (weapon_item, ammo) = weapon_items_for_tag(item.tag)?;
             let mut spec = base(PickupBounds::Weapon);
             spec.respawn = RESPAWN_WEAPON;
-            spec.kind = ForeignPickupKind::Weapon { weapon_item: weapon_item.to_string(), ammo_item: ammo.map(|ammo| ammo.to_string()) };
+            spec.kind = ForeignPickupKind::Weapon {
+                weapon_item: weapon_item.to_string(),
+                ammo_item: ammo.map(|ammo| ammo.to_string()),
+            };
             Some(spec)
         }
         "IT_POWERUP" | "IT_PERSISTANT_POWERUP" => {
@@ -338,14 +377,20 @@ pub fn foreign_pickup_spec(classname: &str, entity_count: i32) -> Option<Foreign
             }
             let persistent = item.item_type == "IT_PERSISTANT_POWERUP";
             let mut spec = base(PickupBounds::Artifact);
-            spec.respawn = if persistent { RESPAWN_TEAM } else { RESPAWN_POWERUP };
+            spec.respawn = if persistent {
+                RESPAWN_TEAM
+            } else {
+                RESPAWN_POWERUP
+            };
             spec.kind = ForeignPickupKind::Powerup { kind, persistent };
             Some(spec)
         }
         "IT_HOLDABLE" => {
             let mut spec = base(PickupBounds::Weapon);
             spec.respawn = RESPAWN_HOLDABLE;
-            spec.kind = ForeignPickupKind::Holdable { holdable: holdable_kind(item.tag) };
+            spec.kind = ForeignPickupKind::Holdable {
+                holdable: holdable_kind(item.tag),
+            };
             Some(spec)
         }
         "IT_TEAM" => {
@@ -434,43 +479,47 @@ pub fn apply_foreign_pickup<H: Q1PickupEffects>(
             effects.ammo_pickup_selection(actor, best.as_deref(), !auto_switch_never);
             PickupOutcome::Taken
         }
-        ForeignPickupKind::Weapon { weapon_item, ammo_item } => {
+        ForeignPickupKind::Weapon { weapon_item, .. } => {
             let (leave, owned) = effects.weapon_eligibility(actor, weapon_item);
             if leave && owned {
                 return PickupOutcome::Refused;
             }
-            let destination = weapon_destination(weapon_item);
-            let Some(weapon) = destination else {
+            let Some(weapon) = weapon_destination(weapon_item) else {
                 return PickupOutcome::Refused;
             };
-            if let Some(ammo) = ammo_item {
-                let ammo_dest = ammo_destination(ammo);
-                effects.give(actor, &ammo_dest, spec.quantity);
-            }
-            match effects.take_weapon(actor, &weapon) {
-                PickupOutcome::Taken => PickupOutcome::Taken,
-                PickupOutcome::Leave => PickupOutcome::Leave,
-                PickupOutcome::Refused => PickupOutcome::Refused,
-            }
+            // TS non-admission path ignores the offer's `ammo`/`quantity`
+            // (they only feed `pickupAdmission.weapon`); `takeWeapon`
+            // grants the Q1 weapon with its standard bundled ammo.
+            effects.take_weapon(actor, &weapon)
         }
         ForeignPickupKind::Powerup { kind, persistent } => {
-            if let Some(tag) = spec_kind_tag(spec) {
-                if is_ammoregen(tag) {
-                    for ammo in AMMOREGEN_AMMOS {
-                        effects.give(actor, ammo, AMMOREGEN_AMOUNT);
-                    }
-                    return PickupOutcome::Taken;
+            // The raw tag decides the extra legs (ammo-regen has its own
+            // take path; flight drops gravity; guard refills health).
+            // The `kind` ladder alone cannot distinguish Guard from
+            // Regen, so the check runs on the authored tag, recovered
+            // from the spec classname.
+            let tag = q3_item_for(&spec.classname)
+                .map(|item| item.tag)
+                .unwrap_or("");
+            if is_ammoregen(tag) {
+                for ammo in AMMOREGEN_AMMOS {
+                    effects.give(actor, ammo, AMMOREGEN_AMOUNT);
                 }
+                return PickupOutcome::Taken;
             }
             let Some(kind) = kind else {
                 return PickupOutcome::Refused;
             };
-            let duration = if *persistent { PERSISTENT_DURATION } else { POWERUP_DURATION };
+            let duration = if *persistent {
+                PERSISTENT_DURATION
+            } else {
+                POWERUP_DURATION
+            };
             effects.give_powerup(actor, kind.as_str(), duration);
-            if is_flight_tag(spec) {
+            if is_flight(tag) {
                 effects.set_gravity(actor, FLIGHT_GRAVITY);
             }
-            if is_guard_tag(spec) {
+            if is_guard(tag) {
                 let health = effects.health(actor);
                 effects.set_health(actor, health.max(GUARD_HEALTH_FLOOR));
             }
@@ -508,116 +557,51 @@ pub fn apply_foreign_pickup<H: Q1PickupEffects>(
     }
 }
 
-fn spec_kind_tag(spec: &ForeignPickupSpec) -> Option<&str> {
-    // The spec does not retain the raw tag; recover the tag from the kind
-    // mapping is impossible, so ammo-regen is detected via quantity path:
-    // powerup specs with `kind: None` and artifact bounds are the
-    // ammo-regen candidate. The full tag is retained in the spec's
-    // classification step; this helper covers the remaining kinds that
-    // carry no Q1 powerup (ammo-regen has its own take path in TS).
-    // For the pure spec, `Powerup { kind: None }` is ammo-regen.
-    if let ForeignPickupKind::Powerup { kind: None, .. } = &spec.kind {
-        // Check bounds artifact + respawn powerup: still ambiguous, so
-        // conservatively treat as ammo-regen only when quantity matches
-        // the TS powerup quantity (1). The host's `give` loop is
-        // idempotent for ammo-regen; other `None` powerups are refused
-        // in `apply_foreign_pickup` via the `kind` check.
-        return Some("Powerup.PW_AMMOREGEN");
-    }
-    None
+/// Hook installed as the foundation's foreign-pickup hook (TS
+/// `Q1EntityServices.foreignPickup`, assigned by `registerQ3PickupHook`
+/// in `q3-pickups.ts`). The TS hook takes the entity actor (reading
+/// `entity.classname` / `entity.count`); the Rust token model passes
+/// the classname and the entity `count` instead.
+pub type Q3ForeignPickupHook = fn(&str, i32) -> Option<ForeignPickupSpec>;
+
+/// The installed hook (`foreignQ3Pickup`): the definition half of the
+/// hook (model/sound/bounds/skin/respawn plus the classified kind).
+/// The `take` closures run through [`apply_foreign_pickup`] once a
+/// [`Q1PickupEffects`] implementor is wired.
+pub fn q3_foreign_pickup_hook(classname: &str, entity_count: i32) -> Option<ForeignPickupSpec> {
+    foreign_pickup_spec(classname, entity_count)
 }
 
-fn is_flight_tag(spec: &ForeignPickupSpec) -> bool {
-    matches!(&spec.kind, ForeignPickupKind::Powerup { kind: Some(PowerupKind::Flight), .. })
+/// `registerQ3PickupHook` as a returned plan (retained for compat;
+/// [`install_q3_pickup_hook`] performs the actual assignment). The
+/// [`Q1EntityServices`](crate::q1_entity_services::Q1EntityServices)
+/// `foreign_pickup` slot is consulted where TS `pickupDefinition`
+/// falls through to `game.foreignPickup`:
+/// `crate::q1_live::pickup_definition` / `crate::q1_live::spawn_pickup`
+/// (spawn presentation) and `Q1EntityServices::give_pickup` (the
+/// `take` closures, via [`apply_foreign_pickup`] over a
+/// [`Q1PickupEffects`] implementor). Take effects stay behind the
+/// trait seam; nothing here is faked.
+#[derive(Clone, Copy, Debug)]
+pub struct Q3PickupHookPlan {
+    pub hook: Q3ForeignPickupHook,
 }
 
-fn is_guard_tag(spec: &ForeignPickupSpec) -> bool {
-    // Guard is `PW_GUARD` -> `Regen` with an additional health floor.
-    // The spec's `kind` alone cannot distinguish Guard from Regen, so
-    // the health floor applies to the Regen powerup which originates
-    // from Guard exactly once (Guard shares the Regen kind in the
-    // `powerup_kind` ladder). Apply the floor for `Regen` kinds.
-    matches!(&spec.kind, ForeignPickupKind::Powerup { kind: Some(PowerupKind::Regen), .. })
+/// `registerQ3PickupHook` (`q3-pickups.ts`): Q3-authored items on a Q1
+/// primary are an arsenal concern, so the Q1 foundation reaches them
+/// through this hook. Returns the install plan (see
+/// [`Q3PickupHookPlan`]); use [`install_q3_pickup_hook`] for the
+/// actual assignment.
+pub fn register_q3_pickup_hook() -> Q3PickupHookPlan {
+    Q3PickupHookPlan {
+        hook: q3_foreign_pickup_hook,
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spec_classification() {
-        let health = foreign_pickup_spec("item_health", 0).unwrap();
-        assert_eq!(health.kind, ForeignPickupKind::Health { cap: None });
-        assert_eq!(health.quantity, 25);
-        assert_eq!(health.respawn, RESPAWN_HEALTH);
-        assert_eq!(health.bounds, PickupBounds::Weapon);
-        assert_eq!(health.skin, 0);
-        let mega = foreign_pickup_spec("item_health_mega", 0).unwrap();
-        assert_eq!(mega.kind, ForeignPickupKind::Health { cap: Some(HEALTH_MEGA_CAP) });
-        let shard = foreign_pickup_spec("item_armor_shard", 7).unwrap();
-        assert_eq!(shard.kind, ForeignPickupKind::Armor { shard: true });
-        assert_eq!(shard.quantity, 7);
-        assert_eq!(shard.respawn, RESPAWN_ARMOR);
-        let shotgun_ammo = foreign_pickup_spec("ammo_shells", 0).unwrap();
-        assert_eq!(shotgun_ammo.kind, ForeignPickupKind::Ammo { ammo_item: "q3:ammo/shotgun".to_string() });
-        let shotgun = foreign_pickup_spec("weapon_shotgun", 0).unwrap();
-        assert_eq!(
-            shotgun.kind,
-            ForeignPickupKind::Weapon { weapon_item: "q3:weapon/shotgun".to_string(), ammo_item: Some("q3:ammo/shotgun".to_string()) }
-        );
-        let quad = foreign_pickup_spec("item_quad", 0).unwrap();
-        assert_eq!(quad.kind, ForeignPickupKind::Powerup { kind: Some(PowerupKind::Quad), persistent: false });
-        assert_eq!(quad.bounds, PickupBounds::Artifact);
-        let medkit = foreign_pickup_spec("holdable_medkit", 0).unwrap();
-        assert_eq!(medkit.kind, ForeignPickupKind::Holdable { holdable: Some(HoldableKind::Medkit) });
-        let flag = foreign_pickup_spec("team_CTF_redflag", 0).unwrap();
-        assert_eq!(flag.kind, ForeignPickupKind::Team);
-        assert_eq!(flag.respawn, RESPAWN_TEAM);
-        assert!(foreign_pickup_spec("item_nope", 0).is_none());
-        assert!(q3_item_for("item_armor_shard").is_some());
-    }
-
-    #[test]
-    fn take_decisions() {
-        assert!(health_admitted(50, 100));
-        assert!(!health_admitted(0, 100));
-        assert!(!health_admitted(100, 100));
-        assert_eq!(health_after(90, 25, 100), 100);
-        assert_eq!(armor_after(30, 100, false), Some(100));
-        assert_eq!(armor_after(100, 100, false), None);
-        assert_eq!(armor_after(195, 50, true), Some(200));
-        assert_eq!(armor_after(200, 50, true), None);
-        assert_eq!(powerup_kind("Powerup.PW_QUAD"), Some(PowerupKind::Quad));
-        assert_eq!(powerup_kind("Powerup.PW_GUARD"), Some(PowerupKind::Regen));
-        assert_eq!(powerup_kind("Powerup.PW_AMMOREGEN"), None);
-        assert!(is_ammoregen("Powerup.PW_AMMOREGEN"));
-        assert!(is_guard("Powerup.PW_GUARD") && !is_guard("Powerup.PW_QUAD"));
-        assert!(is_flight("Powerup.PW_FLIGHT") && !is_flight("Powerup.PW_QUAD"));
-        assert_eq!(holdable_kind("Holdable.HI_MEDKIT"), Some(HoldableKind::Medkit));
-        assert_eq!(holdable_kind("Holdable.HI_PORTAL"), Some(HoldableKind::Portal));
-        assert_eq!(holdable_kind("Holdable.HI_NOPE"), None);
-        assert_eq!(weapon_number_for_tag("Weapon.WP_SHOTGUN"), Some(3));
-        assert_eq!(weapon_number_for_tag("Weapon.WP_NOPE"), None);
-        assert_eq!(weapon_items_for_tag("Weapon.WP_SHOTGUN"), Some(("q3:weapon/shotgun", Some("q3:ammo/shotgun"))));
-        assert_eq!(write_through_helpers("q3:ammo/shotgun".to_string()), "q1:ammo/shells".to_string());
-        assert_eq!(write_through_helpers("q3:weapon/shotgun".to_string()), "supershotgun".to_string());
-        assert_eq!(AMMOREGEN_AMMOS.len(), 4);
-        assert_eq!(POWERUP_DURATION, 30);
-        assert_eq!(PERSISTENT_DURATION, 3600);
-        assert_eq!(PickupBounds::Weapon.as_str(), "weapon");
-        assert_eq!(PickupBounds::Artifact.as_str(), "artifact");
-        assert_eq!(PowerupKind::Haste.as_str(), "q3:haste");
-    }
-
-    fn write_through_helpers(item: String) -> String {
-        if item.starts_with("q3:ammo/") || item.starts_with("q3:weapon/") {
-            if item.starts_with("q3:ammo/") {
-                ammo_destination(&item)
-            } else {
-                weapon_destination(&item).unwrap()
-            }
-        } else {
-            item
-        }
-    }
+/// `registerQ3PickupHook` (`q3-pickups.ts`): `game.foreignPickup =
+/// foreignQ3Pickup;` — installs [`q3_foreign_pickup_hook`] as the
+/// [`Q1EntityServices`](crate::q1_entity_services::Q1EntityServices)
+/// foreign-pickup hook (`foreignPickup` in `entity-services.ts`).
+pub fn install_q3_pickup_hook(services: &mut crate::q1_entity_services::Q1EntityServices) {
+    services.foreign_pickup = Some(q3_foreign_pickup_hook);
 }

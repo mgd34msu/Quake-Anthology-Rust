@@ -27,9 +27,9 @@ use quake_contracts::movement::{
     WeaponStepResult,
 };
 use quake_contracts::protocol::UserCommand;
-use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
 use quake_persistence::recipe::ProviderReference;
 use quake_persistence::unified_frame_values::{AmmoEntry, PlayerUiItem, WeaponHudStatus};
+use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
 
 use crate::sim_strategy_types::PrimaryWeaponHandoff;
 
@@ -71,7 +71,11 @@ impl Q3SelectedArsenal {
         let missionpack = match product.as_str() {
             "baseq3" => false,
             "missionpack" => true,
-            _ => return Err(format!("Selected Q3 arsenal has an unsupported product: {product}")),
+            _ => {
+                return Err(format!(
+                    "Selected Q3 arsenal has an unsupported product: {product}"
+                ))
+            }
         };
         let inventory_items: HashSet<String> = Q3_WEAPON_ITEMS
             .iter()
@@ -155,11 +159,7 @@ impl Q3SelectedArsenal {
             return Err("Selected Q3 arsenal already admitted".to_string());
         }
         let defaults = loadout.unwrap_or_else(|| {
-            q3_spawn_loadout(
-                self.provider.clone(),
-                self.missionpack,
-                team_deathmatch,
-            )
+            q3_spawn_loadout(self.provider.clone(), self.missionpack, team_deathmatch)
         });
         if defaults.provider != self.provider {
             return Err("Selected Q3 starter belongs to a different arsenal".to_string());
@@ -180,10 +180,7 @@ impl Q3SelectedArsenal {
                 });
             }
         }
-        let arsenal = ArsenalState {
-            ammo,
-            ..defaults
-        };
+        let arsenal = ArsenalState { ammo, ..defaults };
         let runtime = q3_spawn_arsenal_runtime(self.missionpack, max_health, 0);
         self.players.insert(
             actor,
@@ -304,16 +301,15 @@ impl Q3SelectedArsenal {
         let definition = item_list(&self.product)
             .iter()
             .find(|entry| entry.tag == held);
-        let matches = definition.map_or(false, |entry| {
-            entry.class_name.map_or(false, |class| format!("q3:{class}") == item)
+        let matches = definition.is_some_and(|entry| {
+            entry
+                .class_name
+                .is_some_and(|class| format!("q3:{class}") == item)
         });
         if !matches {
             return Ok(false);
         }
-        self.players
-            .get_mut(&actor)
-            .unwrap()
-            .pending_use = Some(item.to_string());
+        self.players.get_mut(&actor).unwrap().pending_use = Some(item.to_string());
         Ok(true)
     }
 
@@ -350,7 +346,7 @@ impl Q3SelectedArsenal {
             if self.count(actor, entry.item) <= 0 {
                 continue;
             }
-            let ammo_ok = entry.ammo.map_or(true, |ammo| {
+            let ammo_ok = entry.ammo.is_none_or(|ammo| {
                 before
                     .iter()
                     .find(|(item, _)| item == ammo)
@@ -470,7 +466,7 @@ impl Q3SelectedArsenal {
             UserCommand::Q1Netquake(command) => (command.buttons, 0),
             UserCommand::Q1Quakeworld(command) => (command.milliseconds, 0),
             UserCommand::Q2Classic(command) => (command.buttons, 0),
-            UserCommand::Q2Rerelease(command) => (command.buttons as f64, 0),
+            UserCommand::Q2Rerelease(command) => (command.buttons, 0),
         };
         let _ = command_weapon;
         let attack = (buttons as i64 & 1) != 0;
@@ -516,7 +512,7 @@ impl Q3SelectedArsenal {
         if !matches!(result.arsenal.state, WeaponState::Q3 { .. }) {
             return Err("Selected Q3 step returned a foreign arsenal".to_string());
         }
-        let mut player = self
+        let player = self
             .players
             .get_mut(&actor)
             .ok_or_else(|| "Actor has no selected Q3 arsenal".to_string())?;
@@ -553,7 +549,13 @@ impl Q3SelectedArsenal {
         intent_weapon: Option<&str>,
         intent_use_holdable: bool,
     ) -> Result<WeaponStepResult, String> {
-        self.step(actor, input, intent_provider, intent_weapon, intent_use_holdable)
+        self.step(
+            actor,
+            input,
+            intent_provider,
+            intent_weapon,
+            intent_use_holdable,
+        )
     }
 
     /// `remove`: drops the continuation.
@@ -599,7 +601,9 @@ impl Q3SelectedArsenal {
         supply_profile: Option<String>,
     ) -> Result<(), String> {
         if checkpoint.supply_profile != supply_profile {
-            return Err("Saved pickup supply differs from selected arsenal composition".to_string());
+            return Err(
+                "Saved pickup supply differs from selected arsenal composition".to_string(),
+            );
         }
         if checkpoint.arsenal.provider != self.provider
             || !matches!(checkpoint.arsenal.state, WeaponState::Q3 { .. })
@@ -644,9 +648,9 @@ impl Q3SelectedArsenal {
             WeaponState::Q3 { source_weapon, .. } => source_weapon,
             _ => return Err("Selected Q3 player has foreign arsenal state".to_string()),
         };
-        let item = item_list(&self.product)
-            .iter()
-            .find(|entry| entry.item_type == quake_content::ItemType::Weapon && entry.tag == number);
+        let item = item_list(&self.product).iter().find(|entry| {
+            entry.item_type == quake_content::ItemType::Weapon && entry.tag == number
+        });
         let path = item.and_then(|entry| entry.world_models.iter().copied().flatten().next());
         Ok(path.map(|path| (path.to_string(), 0)))
     }
@@ -737,7 +741,10 @@ impl std::fmt::Debug for Q3HostCallbacks {
             .field("equipment_read", &self.equipment_read.is_some())
             .field("equipment_consume", &self.equipment_consume.is_some())
             .field("equipment_advance", &self.equipment_advance.is_some())
-            .field("equipment_end_command", &self.equipment_end_command.is_some())
+            .field(
+                "equipment_end_command",
+                &self.equipment_end_command.is_some(),
+            )
             .field("fire", &self.fire.is_some())
             .field("use_holdable", &self.use_holdable.is_some())
             .field("firing_delay", &self.firing_delay.is_some())
@@ -812,7 +819,11 @@ pub fn resolve_q3_controls(
 impl Q3SelectedArsenal {
     /// `read` over the session table: admitted ammo comes from the
     /// table entries for this family, the state stays local.
-    pub fn read_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable) -> Result<ArsenalState, String> {
+    pub fn read_table(
+        &self,
+        owned: &OwnedActor,
+        inventory: &SharedInventoryTable,
+    ) -> Result<ArsenalState, String> {
         let actor = owned.id().slot();
         let player = self.require(actor)?;
         let ammo = inventory
@@ -833,7 +844,12 @@ impl Q3SelectedArsenal {
     }
 
     /// `select` over the session table: ownership is the table count.
-    pub fn select_table(&mut self, owned: &OwnedActor, inventory: &SharedInventoryTable, item: &str) -> bool {
+    pub fn select_table(
+        &mut self,
+        owned: &OwnedActor,
+        inventory: &SharedInventoryTable,
+        item: &str,
+    ) -> bool {
         let actor = owned.id().slot();
         let weapon = Q3_WEAPON_ITEMS
             .iter()
@@ -858,7 +874,12 @@ impl Q3SelectedArsenal {
     /// `ui` over a count closure (the `weaponStatus` grid without a
     /// shared table): full items grid + HUD status + ammo entry +
     /// five-second warning.
-    pub fn ui(&self, actor: u32, count: &dyn Fn(&str) -> f64, source: ProviderReference) -> Result<Q3SelectedUi, String> {
+    pub fn ui(
+        &self,
+        actor: u32,
+        count: &dyn Fn(&str) -> f64,
+        source: ProviderReference,
+    ) -> Result<Q3SelectedUi, String> {
         let arsenal = self.read(actor)?;
         let weapon = q3_weapon_item(match arsenal.state {
             WeaponState::Q3 { source_weapon, .. } => source_weapon,
@@ -866,7 +887,11 @@ impl Q3SelectedArsenal {
         });
         let weapon_status = crate::weapon_status::q3_weapon_status(
             arsenal.active_weapon.as_deref(),
-            if self.missionpack { "missionpack" } else { "baseq3" },
+            if self.missionpack {
+                "missionpack"
+            } else {
+                "baseq3"
+            },
             count,
             ProviderReference {
                 provider: source.provider.clone(),
@@ -875,25 +900,40 @@ impl Q3SelectedArsenal {
         );
         let count_i32 = |item: &str| count(item) as i32;
         let warning = crate::weapon_status::q3_arsenal_warning_full(
-            if self.missionpack { "missionpack" } else { "baseq3" },
+            if self.missionpack {
+                "missionpack"
+            } else {
+                "baseq3"
+            },
             &count_i32,
         );
         let ammo = weapon.and_then(|entry| entry.ammo).map(|ammo| AmmoEntry {
             item: ammo.to_string(),
             count: count(ammo),
         });
-        let product = if self.missionpack { "missionpack" } else { "baseq3" };
+        let product = if self.missionpack {
+            "missionpack"
+        } else {
+            "baseq3"
+        };
         let items: Vec<PlayerUiItem> = Q3_WEAPON_ITEMS
             .iter()
             .filter(|entry| self.missionpack || entry.weapon <= 10)
             .map(|entry| {
                 let label = item_list(product)
                     .iter()
-                    .find(|item| item.item_type == quake_content::ItemType::Weapon && item.tag == entry.weapon)
+                    .find(|item| {
+                        item.item_type == quake_content::ItemType::Weapon
+                            && item.tag == entry.weapon
+                    })
                     .and_then(|item| item.pickup_name)
                     .map(str::to_string)
-                    .unwrap_or_else(|| crate::weapon_status::display_name(entry.item.strip_prefix("q3:weapon/").unwrap_or(entry.item)));
-                let ammo_count = entry.ammo.map(|ammo| count(ammo));
+                    .unwrap_or_else(|| {
+                        crate::weapon_status::display_name(
+                            entry.item.strip_prefix("q3:weapon/").unwrap_or(entry.item),
+                        )
+                    });
+                let ammo_count = entry.ammo.map(count);
                 PlayerUiItem {
                     id: entry.item.to_string(),
                     label,
@@ -916,7 +956,12 @@ impl Q3SelectedArsenal {
     }
 
     /// `ui` over the session table (the runtime `arsenalState` grid).
-    pub fn ui_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable, source: ProviderReference) -> Result<Q3SelectedUi, String> {
+    pub fn ui_table(
+        &self,
+        owned: &OwnedActor,
+        inventory: &SharedInventoryTable,
+        source: ProviderReference,
+    ) -> Result<Q3SelectedUi, String> {
         let actor = owned.id().slot();
         let count = |item: &str| inventory.count(owned.id(), item);
         self.ui(actor, &count, source)
@@ -962,7 +1007,11 @@ impl Q3SelectedArsenal {
     }
 
     /// `ownsHoldableInput` with the host equipment seam.
-    pub fn owns_holdable_input_hosted(&self, actor: u32, host: &Q3HostCallbacks) -> Result<bool, String> {
+    pub fn owns_holdable_input_hosted(
+        &self,
+        actor: u32,
+        host: &Q3HostCallbacks,
+    ) -> Result<bool, String> {
         if !host.owns_holdables {
             return Ok(false);
         }
@@ -976,7 +1025,12 @@ impl Q3SelectedArsenal {
     }
 
     /// `useItem` with the host equipment seam.
-    pub fn use_item_hosted(&mut self, actor: u32, item: &str, host: &Q3HostCallbacks) -> Result<bool, String> {
+    pub fn use_item_hosted(
+        &mut self,
+        actor: u32,
+        item: &str,
+        host: &Q3HostCallbacks,
+    ) -> Result<bool, String> {
         if !host.owns_holdables {
             return Ok(false);
         }
@@ -1067,7 +1121,9 @@ impl Q3SelectedArsenal {
                 let class = item_list(&self.product)
                     .get(holdable as usize)
                     .and_then(|entry| entry.class_name);
-                class.map(|class| pending == format!("q3:{class}")).unwrap_or(false)
+                class
+                    .map(|class| pending == format!("q3:{class}"))
+                    .unwrap_or(false)
             })
             .unwrap_or(false);
         let effective_use = if !host.owns_holdables {
@@ -1093,18 +1149,25 @@ impl Q3SelectedArsenal {
             gauntlet_hit: input.gauntlet_hit,
         };
         let runtime = self.require(actor)?.runtime.clone();
-        let firing_delay_fn = host.firing_delay.as_ref().map(|delay| {
-            let actor = actor;
-            move |milliseconds: i32| delay(actor, milliseconds as i64) as i32
-        });
-        let result = step_q3_arsenal(&kernel_input, &runtime, &effective_controls, firing_delay_fn.as_ref().map(|delay| delay as &dyn Fn(i32) -> i32))?;
+        let firing_delay_fn = host
+            .firing_delay
+            .as_ref()
+            .map(|delay| move |milliseconds: i32| delay(actor, milliseconds as i64) as i32);
+        let result = step_q3_arsenal(
+            &kernel_input,
+            &runtime,
+            &effective_controls,
+            firing_delay_fn
+                .as_ref()
+                .map(|delay| delay as &dyn Fn(i32) -> i32),
+        )?;
         // Advance: elapsed + fractional clock.
         let elapsed_ms = input.frame.elapsed.to_milliseconds();
         let milliseconds = (elapsed_ms + runtime.fractional_milliseconds).trunc() as i64;
         if let Some(advance) = host.equipment_advance.as_deref_mut() {
             advance(actor, milliseconds);
         }
-        let mut player = self
+        let player = self
             .players
             .get_mut(&actor)
             .ok_or_else(|| "Actor has no selected Q3 arsenal".to_string())?;
@@ -1203,7 +1266,11 @@ impl Q3SelectedArsenal {
             .unwrap_or(200.0);
         inventory.configure(
             owned,
-            quake_world::gameplay::InventoryEntry::stack(item.to_string(), count.max(0.0), capacity.max(count.max(0.0))),
+            quake_world::gameplay::InventoryEntry::stack(
+                item.to_string(),
+                count.max(0.0),
+                capacity.max(count.max(0.0)),
+            ),
         )?;
         if let Some(player) = self.players.get_mut(&actor) {
             let entry = player
@@ -1253,8 +1320,8 @@ impl Q3SelectedArsenal {
         }
         let player = self.players.get_mut(&actor).unwrap();
         let mut runtime = q3_request_weapon_resume(player.runtime.clone());
-        let requested = item
-            .and_then(|item| Q3_WEAPON_ITEMS.iter().find(|entry| entry.item == item));
+        let requested =
+            item.and_then(|item| Q3_WEAPON_ITEMS.iter().find(|entry| entry.item == item));
         if let Some(entry) = requested {
             let _ = q3_request_weapon(&mut runtime, entry.weapon);
         }

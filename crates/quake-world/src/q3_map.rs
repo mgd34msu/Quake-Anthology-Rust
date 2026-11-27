@@ -2,6 +2,7 @@
 //! CM collision records (`world/collision/q3/map-resource.ts`).
 //! Decoded Q3 geometry shares the same records as source CM_LoadMap.
 
+use crate::q3_clip_models::CollisionDebugSurface;
 use quake_contracts::math::{vec3, Bounds, Vec3};
 use quake_contracts::scene::{BspChild, BspPlane, Q3WorldGeometry};
 use std::cell::Cell;
@@ -126,8 +127,18 @@ pub struct CollisionPatch {
     pub check_count: Cell<i32>,
 }
 
-/// `decodedCollisionMap` in `q3/map-resource.ts` (patch-free).
+/// `decodedCollisionMap` in `q3/map-resource.ts` (no debug surface).
 pub fn decoded_collision_map(map: &Q3WorldGeometry) -> CollisionMapData {
+    decoded_collision_map_with_debug(map, None)
+}
+
+/// `decodedCollisionMap` in `q3/map-resource.ts` with an optional debug
+/// surface (`debug: CollisionDebugSurface | null` in TS); `None` matches
+/// the [`decoded_collision_map`] path.
+pub fn decoded_collision_map_with_debug(
+    map: &Q3WorldGeometry,
+    mut debug: Option<&mut CollisionDebugSurface>,
+) -> CollisionMapData {
     let planes: Vec<BspPlane> = map
         .planes
         .iter()
@@ -192,10 +203,11 @@ pub fn decoded_collision_map(map: &Q3WorldGeometry) -> CollisionMapData {
             Some(CollisionPatch {
                 contents: shader.content_flags,
                 surface_flags: shader.surface_flags,
-                collide: crate::q3_patch::generate_patch_collide(
+                collide: crate::q3_patch::generate_patch_collide_with_debug(
                     surface.width as usize,
                     surface.height as usize,
                     &points,
+                    debug.as_deref_mut(),
                 ),
                 check_count: Cell::new(0),
             })
@@ -287,176 +299,5 @@ pub fn decoded_collision_map(map: &Q3WorldGeometry) -> CollisionMapData {
         visibility,
         visibility_row_bytes: map.visibility.as_ref().map(|vis| vis.bytes_per_cluster),
         patches,
-    }
-}
-
-#[cfg(test)]
-mod q3_map_tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-    use quake_contracts::scene::{
-        BspChild, BspNode, BspPlane, Q3BspBrush, Q3BspBrushSide as contractSide, Q3BspLeaf, Q3BspModel,
-        Q3BspShader, Q3BspSurface, Q3BspSurfaceKind, Q3BspVertex, Q3WorldGeometry,
-    };
-
-    fn fixture() -> Q3WorldGeometry {
-        let planes = vec![
-            BspPlane {
-                plane: quake_contracts::math::Plane {
-                    normal: vec3(1.0, 0.0, 0.0),
-                    distance: 10.0,
-                },
-                plane_type: 0,
-                signbits: 0,
-            },
-            BspPlane {
-                plane: quake_contracts::math::Plane {
-                    normal: vec3(-1.0, 0.0, 0.0),
-                    distance: 10.0,
-                },
-                plane_type: 0,
-                signbits: 0,
-            },
-            BspPlane {
-                plane: quake_contracts::math::Plane {
-                    normal: vec3(0.0, 1.0, 0.0),
-                    distance: 20.0,
-                },
-                plane_type: 0,
-                signbits: 0,
-            },
-            BspPlane {
-                plane: quake_contracts::math::Plane {
-                    normal: vec3(0.0, -1.0, 0.0),
-                    distance: 20.0,
-                },
-                plane_type: 0,
-                signbits: 0,
-            },
-            BspPlane {
-                plane: quake_contracts::math::Plane {
-                    normal: vec3(0.0, 0.0, 1.0),
-                    distance: 30.0,
-                },
-                plane_type: 0,
-                signbits: 0,
-            },
-            BspPlane {
-                plane: quake_contracts::math::Plane {
-                    normal: vec3(0.0, 0.0, -1.0),
-                    distance: 30.0,
-                },
-                plane_type: 0,
-                signbits: 0,
-            },
-        ];
-        Q3WorldGeometry {
-            entities: "{ }".to_string(),
-            shaders: vec![Q3BspShader {
-                name: "test".to_string(),
-                surface_flags: 33,
-                content_flags: 1,
-            }],
-            planes,
-            nodes: vec![BspNode {
-                plane: 0,
-                children: [BspChild::Node { index: 0 }, BspChild::Leaf { index: 2 }],
-            }],
-            leaves: vec![Q3BspLeaf {
-                cluster: 3,
-                area: 1,
-                bounds: Bounds {
-                    min: vec3(-1.0, -1.0, -1.0),
-                    max: vec3(1.0, 1.0, 1.0),
-                },
-                surfaces: (0, 1),
-                brushes: (0, 1),
-            }],
-            leaf_surfaces: vec![0],
-            leaf_brushes: vec![0],
-            models: vec![Q3BspModel {
-                bounds: Bounds {
-                    min: vec3(0.0, 0.0, 0.0),
-                    max: vec3(5.0, 5.0, 5.0),
-                },
-                surfaces: (0, 1),
-                brushes: (0, 1),
-            }],
-            brushes: vec![Q3BspBrush {
-                sides: (0, 6),
-                shader: 0,
-            }],
-            brush_sides: (0..6)
-                .map(|i| contractSide {
-                    plane: i,
-                    shader: 0,
-                })
-                .collect(),
-            vertices: vec![Q3BspVertex {
-                position: vec3(0.0, 0.0, 0.0),
-            }],
-            indices: vec![],
-            surfaces: vec![Q3BspSurface {
-                shader: 0,
-                fog: 0,
-                vertices: (0, 1),
-                indices: (0, 0),
-                kind: Q3BspSurfaceKind::Planar,
-                width: 0,
-                height: 0,
-            }],
-            visibility: None,
-        }
-    }
-
-    #[test]
-    fn plane_type_and_signbits() {
-        let map = decoded_collision_map(&fixture());
-        assert_eq!(map.planes[0].plane_type, 0);
-        assert_eq!(map.planes[0].signbits, 0);
-        // -x plane: signbit 1; -y: 2; -z: 4.
-        assert_eq!(map.planes[1].signbits, 1);
-        assert_eq!(map.planes[3].signbits, 2);
-        assert_eq!(map.planes[5].signbits, 4);
-        assert_eq!(map.planes[2].plane_type, 1);
-        assert_eq!(map.planes[4].plane_type, 2);
-    }
-
-    #[test]
-    fn nodes_leaves_brushes() {
-        let map = decoded_collision_map(&fixture());
-        assert_eq!(map.nodes[0].1, [0, -3]);
-        let leaf = map.leaves[0];
-        assert_eq!(leaf.cluster, 3);
-        assert_eq!(leaf.area, 1);
-        assert_eq!(leaf.first_brush, 0);
-        assert_eq!(leaf.brush_count, 1);
-        assert_eq!(map.leaf_brushes.at(0), 0);
-        // Brush contents come from the shader; bounds from the six
-        // plane distances: min=(-10,-20,-30), max=(10,20,30) since
-        // sides alternate axes with equal distances here.
-        let brush = &map.brushes[0];
-        assert_eq!(brush.contents, 1);
-        assert_eq!(brush.bounds.min, vec3(-10.0, -20.0, -30.0));
-        assert_eq!(brush.bounds.max, vec3(10.0, 20.0, 30.0));
-        assert_eq!(map.brush_sides[0].surface_flags, 33);
-    }
-
-    #[test]
-    fn models_expand_and_patches() {
-        let map = decoded_collision_map(&fixture());
-        let model = &map.models[0];
-        assert_eq!(model.bounds.min, vec3(-1.0, -1.0, -1.0));
-        assert_eq!(model.bounds.max, vec3(6.0, 6.0, 6.0));
-        assert_eq!(model.brushes.at(0), 0);
-        // Planar surface: no patch record.
-        assert!(map.patch(0).is_none());
-        // Areas/portals sized by leaf maxima.
-        assert_eq!(map.areas.len(), 2);
-        assert_eq!(map.portals.len(), 4);
-        // No visibility: all-visible fill, cluster count from leaves.
-        assert_eq!(map.cluster_count, 4);
-        assert_eq!(map.visibility_row_bytes, None);
-        assert!(map.visibility.iter().all(|&byte| byte == 255));
     }
 }

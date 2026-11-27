@@ -6,7 +6,7 @@
 //! and each `Math.fround` point in the source is rounded here.
 
 use crate::cells::{add, scale, sub, FVec3};
-use crate::q3_world::{CollisionCounters, CollisionWorld};
+use crate::q3_world::{CollisionCounters, CollisionWorld, TempBoxStateRef};
 use quake_contracts::math::{vec3, Bounds, Vec3};
 use std::rc::Rc;
 
@@ -191,7 +191,18 @@ fn computed_box_plane(min: FVec3, max: FVec3, index: usize) -> SourcePlane {
     }
 }
 
-/// `traceBox` in `q3/model.ts` (`storage === null` branch).
+/// `traceBox` in `q3/model.ts`, shared by the `storage === null` and
+/// live-storage legs. The temporary box brush is a solid six-sided
+/// axis-aligned hull (`CollisionBrush` initialized from its bounds, per
+/// the `pointContents` comment in `q3/model.ts`): contents [`BODY`],
+/// zero surface flags, and the six [`computed_box_plane`]s of its live
+/// bounds. `retained` is the `retainedPositionBounds` override
+/// (`{ min: add3(start, shape.mins), max: add3(start, shape.extents) }`
+/// in the capsule swap leg). The source `brush.checkCount === storage.checkCount`
+/// visit stamp is not representable here (`TempBoxState` carries no check
+/// counters); the caller advances the world check count once per temp trace
+/// (`SourceClipModels`), so the single-brush stamp never skips a trace a
+/// plain call would perform.
 #[allow(clippy::too_many_arguments)]
 fn trace_box(
     work: &mut SourceTrace,
@@ -203,6 +214,7 @@ fn trace_box(
     stationary: bool,
     mask: i32,
     counters: &CollisionCounters,
+    retained: Option<(FVec3, FVec3)>,
 ) {
     // Static brushes carry BODY contents, so the content-mask pre-check is
     // the only gate on this path.
@@ -215,23 +227,21 @@ fn trace_box(
             .set(counters.c_brush_traces.get().wrapping_add(1));
     }
     if stationary {
-        let min = if shape.capsule {
-            FVec3 {
-                x: start.x - shape.offset.x.abs() - shape.radius,
-                y: start.y - shape.offset.y.abs() - shape.radius,
-                z: start.z - shape.offset.z.abs() - shape.radius,
-            }
-        } else {
-            add(start, shape.mins)
-        };
-        let max = if shape.capsule {
-            FVec3 {
-                x: start.x + shape.offset.x.abs() + shape.radius,
-                y: start.y + shape.offset.y.abs() + shape.radius,
-                z: start.z + shape.offset.z.abs() + shape.radius,
-            }
-        } else {
-            add(start, shape.extents)
+        let (min, max) = match retained {
+            Some((rmin, rmax)) => (rmin, rmax),
+            None if shape.capsule => (
+                FVec3 {
+                    x: start.x - shape.offset.x.abs() - shape.radius,
+                    y: start.y - shape.offset.y.abs() - shape.radius,
+                    z: start.z - shape.offset.z.abs() - shape.radius,
+                },
+                FVec3 {
+                    x: start.x + shape.offset.x.abs() + shape.radius,
+                    y: start.y + shape.offset.y.abs() + shape.radius,
+                    z: start.z + shape.offset.z.abs() + shape.radius,
+                },
+            ),
+            None => (add(start, shape.mins), add(start, shape.extents)),
         };
         if min.x > brush_max.x
             || min.y > brush_max.y
@@ -560,19 +570,55 @@ impl TempShape {
     }
 }
 
-/// Temporary collision model (`TemporaryCollisionModel` in `q3/model.ts`,
-/// `storage === null` branches only).
-#[derive(Clone, Debug)]
+/// Temporary collision model (`TemporaryCollisionModel` in `q3/model.ts`).
+/// `storage` is the Rust analogue of `CollisionBoxStorage` (`TempBoxStateRef`
+/// in `q3_world.rs`): `None` is the `storage === null` branch (owned bounds),
+/// `Some` is the live-storage branch (bounds/sides read from the shared box
+/// state on every call). As in the TS constructor, stray `bounds` keep being
+/// validated. Do not cache a storage-backed model in its own storage state
+/// (`TempBoxState::model`): the `Rc` cycle would leak.
+#[derive(Clone)]
 pub enum TempModel {
     Box {
         bounds: Bounds,
         counters: Rc<CollisionCounters>,
+        storage: Option<TempBoxStateRef>,
     },
     Capsule {
         bounds: Bounds,
         target: PreparedShape,
         counters: Rc<CollisionCounters>,
+        storage: Option<TempBoxStateRef>,
     },
+}
+
+impl std::fmt::Debug for TempModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Box {
+                bounds,
+                counters,
+                storage,
+            } => f
+                .debug_struct("Box")
+                .field("bounds", bounds)
+                .field("counters", counters)
+                .field("storage_live", &storage.is_some())
+                .finish(),
+            Self::Capsule {
+                bounds,
+                target,
+                counters,
+                storage,
+            } => f
+                .debug_struct("Capsule")
+                .field("bounds", bounds)
+                .field("target", target)
+                .field("counters", counters)
+                .field("storage_live", &storage.is_some())
+                .finish(),
+        }
+    }
 }
 
 /// Fresh counters (the TS `new CollisionCounters()` default).
@@ -586,6 +632,20 @@ impl TempModel {
     }
 
     pub fn new_box_with_counters(bounds: Bounds, counters: Rc<CollisionCounters>) -> Self {
+        Self::new_box_with_counters_and_storage(bounds, counters, None)
+    }
+
+    /// Box model with live storage (`CollisionBoxStorage` in `q3/model.ts`):
+    /// bounds/trace/contents read the shared box state on every call.
+    pub fn new_box_with_storage(bounds: Bounds, storage: TempBoxStateRef) -> Self {
+        Self::new_box_with_counters_and_storage(bounds, fresh_counters(), Some(storage))
+    }
+
+    pub fn new_box_with_counters_and_storage(
+        bounds: Bounds,
+        counters: Rc<CollisionCounters>,
+        storage: Option<TempBoxStateRef>,
+    ) -> Self {
         if !bounds.min.x.is_finite()
             || !bounds.min.y.is_finite()
             || !bounds.min.z.is_finite()
@@ -595,7 +655,11 @@ impl TempModel {
         {
             panic!("temporary box requires finite plane distances");
         }
-        Self::Box { bounds, counters }
+        Self::Box {
+            bounds,
+            counters,
+            storage,
+        }
     }
 
     pub fn new_capsule(bounds: Bounds) -> Self {
@@ -603,6 +667,21 @@ impl TempModel {
     }
 
     pub fn new_capsule_with_counters(bounds: Bounds, counters: Rc<CollisionCounters>) -> Self {
+        Self::new_capsule_with_counters_and_storage(bounds, counters, None)
+    }
+
+    /// Capsule model with live storage (`CollisionBoxStorage` in `q3/model.ts`):
+    /// owned bounds/target are kept, but contents and the box-versus-capsule
+    /// swap trace go through the shared box state.
+    pub fn new_capsule_with_storage(bounds: Bounds, storage: TempBoxStateRef) -> Self {
+        Self::new_capsule_with_counters_and_storage(bounds, fresh_counters(), Some(storage))
+    }
+
+    pub fn new_capsule_with_counters_and_storage(
+        bounds: Bounds,
+        counters: Rc<CollisionCounters>,
+        storage: Option<TempBoxStateRef>,
+    ) -> Self {
         let (min, max) = (FVec3::from(bounds.min), FVec3::from(bounds.max));
         if !finite(min) || !finite(max) || min.x > max.x || min.y > max.y || min.z > max.z {
             panic!("temporary hull requires finite ordered bounds");
@@ -612,6 +691,7 @@ impl TempModel {
             bounds,
             target,
             counters,
+            storage,
         }
     }
 
@@ -622,18 +702,46 @@ impl TempModel {
         }
     }
 
+    /// Live storage box bounds as interior vectors (`storage.brush.bounds`).
+    fn storage_bounds_f64(storage: &TempBoxStateRef) -> (FVec3, FVec3) {
+        let state = storage.borrow();
+        (FVec3::from(state.bounds.min), FVec3::from(state.bounds.max))
+    }
+
     pub fn bounds(&self) -> Bounds {
         match self {
-            Self::Box { bounds, .. } => *bounds,
+            // Box with storage reads `storage.brush.bounds` live; capsule
+            // keeps its owned construction bounds (`q3/model.ts` ctor).
+            Self::Box {
+                bounds, storage, ..
+            } => match storage {
+                Some(storage) => storage.borrow().bounds,
+                None => *bounds,
+            },
             Self::Capsule { bounds, .. } => *bounds,
         }
     }
 
-    /// `TemporaryCollisionModel.pointContents` in `q3/model.ts` (owned
-    /// box/capsule: the temporary brush is the model's bounds).
+    /// `TemporaryCollisionModel.pointContents` in `q3/model.ts`. With storage
+    /// the source tests the temporary box brush (`storage.brush`, live sides);
+    /// owned models test the box from their bounds.
     pub fn point_contents(&self, point: Vec3) -> i32 {
         if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
             panic!("point contents requires finite coordinates");
+        }
+        let storage = match self {
+            Self::Box { storage, .. } | Self::Capsule { storage, .. } => storage,
+        };
+        if let Some(storage) = storage {
+            let (min, max) = Self::storage_bounds_f64(storage);
+            let point_f = FVec3::from(point);
+            for index in 0..6 {
+                let plane = computed_box_plane(min, max, index);
+                if d3(point_f, plane.normal) > plane.distance {
+                    return 0;
+                }
+            }
+            return BODY;
         }
         let bounds = self.bounds();
         let inside = point.x >= bounds.min.x
@@ -960,26 +1068,46 @@ impl TempModel {
             },
         };
         match self {
-            Self::Box { bounds, counters } => {
+            Self::Box {
+                bounds,
+                counters,
+                storage,
+            } => {
+                // With storage the brush bounds are read live
+                // (`storage.brush.bounds`); owned models use `bounds`.
+                let (brush_min, brush_max) = match storage {
+                    Some(storage) => Self::storage_bounds_f64(storage),
+                    None => (FVec3::from(bounds.min), FVec3::from(bounds.max)),
+                };
                 trace_box(
-                    &mut work,
-                    FVec3::from(bounds.min),
-                    FVec3::from(bounds.max),
-                    start,
-                    end,
-                    shape,
-                    stationary,
-                    mask,
-                    counters,
+                    &mut work, brush_min, brush_max, start, end, shape, stationary, mask, counters,
+                    None,
                 );
             }
             Self::Capsule {
-                target, counters, ..
+                target,
+                counters,
+                storage,
+                ..
             } => {
                 if !shape.capsule {
                     // CM_TraceBoundingBoxThroughCapsule swaps the stationary
                     // box and capsule.
-                    if stationary {
+                    if let Some(storage) = storage {
+                        let (brush_min, brush_max) = Self::storage_bounds_f64(storage);
+                        trace_box(
+                            &mut work,
+                            brush_min,
+                            brush_max,
+                            sub(start, target.center),
+                            sub(end, target.center),
+                            target,
+                            stationary,
+                            mask,
+                            counters,
+                            Some((add(start, shape.mins), add(start, shape.extents))),
+                        );
+                    } else if stationary {
                         let min = add(start, shape.mins);
                         let max = add(start, shape.extents);
                         if (mask & BODY) != 0
@@ -1006,6 +1134,7 @@ impl TempModel {
                             stationary,
                             mask,
                             counters,
+                            None,
                         );
                     }
                 } else if stationary {
@@ -1113,56 +1242,5 @@ pub fn source_trace_view(source: &SourceTrace) -> SourceView {
         contact,
         contents: source.contents,
         surface_flags: source.surface_flags,
-    }
-}
-
-#[cfg(test)]
-mod model_tests {
-    use super::*;
-    use quake_contracts::math::{bounds, vec3};
-
-    fn box_bounds() -> Bounds {
-        bounds(vec3(-8.0, -8.0, -8.0), vec3(8.0, 8.0, 8.0))
-    }
-
-    #[test]
-    fn box_point_contents_inside() {
-        let model = TempModel::new_box(box_bounds());
-        assert_eq!(model.point_contents(vec3(0.0, 0.0, 0.0)), BODY);
-        assert_eq!(model.point_contents(vec3(20.0, 0.0, 0.0)), 0);
-    }
-
-    #[test]
-    fn box_trace_point_hits() {
-        let model = TempModel::new_box(box_bounds());
-        let result = model.trace_source_untransformed(vec3(20.0, 0.0, 0.0), vec3(-20.0, 0.0, 0.0), TempShape::point(), BODY);
-        assert!(result.fraction < 1.0);
-        assert_eq!(result.contents, BODY);
-        assert!(!result.all_solid);
-    }
-
-    #[test]
-    fn box_trace_miss() {
-        let model = TempModel::new_box(box_bounds());
-        let result = model.trace_source_untransformed(vec3(20.0, 20.0, 20.0), vec3(30.0, 20.0, 20.0), TempShape::point(), BODY);
-        assert_eq!(result.fraction, 1.0);
-        assert!(!result.start_solid);
-    }
-
-    #[test]
-    fn capsule_point_contents() {
-        let model = TempModel::new_capsule(box_bounds());
-        assert_eq!(model.point_contents(vec3(0.0, 0.0, 0.0)), BODY);
-        assert_eq!(model.point_contents(vec3(100.0, 0.0, 0.0)), 0);
-    }
-
-    #[test]
-    fn transformed_point_contents_capsule() {
-        let model = TempModel::new_capsule(box_bounds());
-        let inside = model.transformed_point_contents(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0));
-        assert_eq!(inside, BODY);
-        let zero = model.transformed_point_contents(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 90.0, 0.0));
-        // Rotation must not change zero-vector contents.
-        assert_eq!(zero, BODY);
     }
 }

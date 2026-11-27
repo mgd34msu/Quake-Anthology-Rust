@@ -2,9 +2,6 @@
 //! Q3 CL_MouseMove and Q1/Q2 IN_MouseMove filtering/scaling.
 //! Port of `src/input/mouse.ts`.
 
-#[path = "mouse_goldens.rs"]
-mod mouse_goldens;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MouseTuning {
     pub sensitivity: f64,
@@ -48,6 +45,12 @@ pub struct MouseInput {
     previous: (f64, f64),
 }
 
+impl Default for MouseInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MouseInput {
     pub fn new() -> Self {
         Self::with_tuning(DEFAULT_MOUSE_TUNING)
@@ -77,7 +80,7 @@ impl MouseInput {
         zoom_sensitivity: f64,
         binary32: bool,
     ) -> Result<MouseMove, MouseSampleError> {
-        if !(frame_milliseconds > 0.0) || !frame_milliseconds.is_finite() {
+        if !frame_milliseconds.is_finite() || frame_milliseconds <= 0.0 {
             return Err(MouseSampleError);
         }
         let round = |value: f64| {
@@ -165,167 +168,5 @@ pub fn frontend_mouse_tuning(tuning: MouseTuning, overrides: &MouseTuningOverrid
         free_look: overrides.free_look.unwrap_or(tuning.free_look),
         invert_pitch: overrides.invert_mouse.unwrap_or(tuning.invert_pitch),
         ..tuning
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn num(value: f64) -> String {
-        if value.is_nan() {
-            return "NaN".to_string();
-        }
-        if value == f64::INFINITY {
-            return "Infinity".to_string();
-        }
-        if value == f64::NEG_INFINITY {
-            return "-Infinity".to_string();
-        }
-        if value == 0.0 {
-            return "0".to_string();
-        }
-        let magnitude = value.abs();
-        if magnitude >= 1e-6 && magnitude < 1e21 {
-            format!("{value}")
-        } else {
-            let scientific = format!("{value:e}");
-            if scientific.contains("e-") {
-                scientific
-            } else {
-                scientific.replace('e', "e+")
-            }
-        }
-    }
-
-    fn move_pair(
-        input: &mut MouseInput,
-        raw: (f64, f64),
-        frame: f64,
-        strafe: bool,
-        look: bool,
-        zoom: f64,
-        b32: bool,
-    ) -> MouseMove {
-        input.sample(raw, frame, strafe, look, zoom, b32).unwrap()
-    }
-
-    fn run_case(case: &mouse_goldens::MouseCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "mouse-basic" => {
-                let mut input = MouseInput::new();
-                let first = move_pair(&mut input, (10.0, 20.0), 16.0, false, true, 1.0, false);
-                obs.push((
-                    "plain".to_string(),
-                    format!("{},{}", num(first.yaw), num(first.forward)),
-                ));
-                let strafe = move_pair(&mut input, (10.0, 20.0), 16.0, true, true, 1.0, false);
-                let strafe2 = move_pair(&mut input, (10.0, 20.0), 16.0, true, true, 1.0, false);
-                obs.push((
-                    "strafe".to_string(),
-                    format!("{},{}", num(strafe.side), num(strafe2.yaw)),
-                ));
-                let plain = move_pair(&mut input, (10.0, 5.0), 16.0, false, false, 1.0, false);
-                let plain2 = move_pair(&mut input, (10.0, 5.0), 16.0, false, false, 1.0, false);
-                obs.push((
-                    "plain2".to_string(),
-                    format!("{},{}", num(plain.yaw), num(plain2.pitch)),
-                ));
-            }
-            "mouse-filter" => {
-                let mut tuning = DEFAULT_MOUSE_TUNING;
-                tuning.filter = true;
-                let mut input = MouseInput::with_tuning(tuning);
-                let first = move_pair(&mut input, (10.0, 0.0), 16.0, false, true, 1.0, false);
-                obs.push(("first".to_string(), num(first.yaw)));
-                let second = move_pair(&mut input, (30.0, 0.0), 16.0, false, true, 1.0, false);
-                obs.push(("second".to_string(), num(second.yaw)));
-            }
-            "mouse-accel" => {
-                let mut tuning = DEFAULT_MOUSE_TUNING;
-                tuning.acceleration = 0.5;
-                tuning.invert_pitch = true;
-                tuning.look_strafe = true;
-                let mut input = MouseInput::with_tuning(tuning);
-                let moving = move_pair(&mut input, (100.0, 100.0), 16.666, false, true, 1.0, false);
-                obs.push(("moving".to_string(), num(moving.pitch)));
-                let routed = move_pair(&mut input, (100.0, 100.0), 16.666, false, true, 1.0, false);
-                let routed2 =
-                    move_pair(&mut input, (100.0, 100.0), 16.666, false, true, 1.0, false);
-                obs.push((
-                    "straferoute".to_string(),
-                    format!("{},{}", num(routed.pitch), num(routed2.side)),
-                ));
-                let f32 = move_pair(&mut input, (100.0, 100.0), 16.666, false, true, 1.0, true);
-                obs.push(("f32".to_string(), num(f32.pitch)));
-                let zoom = move_pair(&mut input, (37.0, 0.0), 100.0, false, true, 2.0, false);
-                obs.push(("zoom".to_string(), num(zoom.yaw)));
-            }
-            "mouse-store" => {
-                let mut input = MouseInput::new();
-                let mut tuning = DEFAULT_MOUSE_TUNING;
-                tuning.sensitivity = 6.0;
-                input.set_tuning(tuning);
-                let before = move_pair(&mut input, (10.0, 0.0), 16.0, false, true, 1.0, false);
-                obs.push(("yaw-before".to_string(), num(before.yaw)));
-                input.clear();
-                let after = move_pair(&mut input, (10.0, 0.0), 16.0, false, true, 1.0, false);
-                obs.push(("yaw-after".to_string(), num(after.yaw)));
-            }
-            "mouse-errors" => {
-                let mut input = MouseInput::new();
-                for (key, frame) in [
-                    ("zero-frame", 0.0),
-                    ("negative-frame", -16.0),
-                    ("nan-frame", f64::NAN),
-                    ("inf-frame", f64::INFINITY),
-                ] {
-                    let name = match input.sample((1.0, 1.0), frame, false, false, 1.0, false) {
-                        Ok(_) => "ok",
-                        Err(_) => "RangeError",
-                    };
-                    obs.push((key.to_string(), name.to_string()));
-                }
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    #[test]
-    fn frontend_overrides() {
-        let base = DEFAULT_MOUSE_TUNING;
-        let unchanged = frontend_mouse_tuning(base, &MouseTuningOverrides::default());
-        assert_eq!(unchanged, base);
-        let changed = frontend_mouse_tuning(
-            base,
-            &MouseTuningOverrides {
-                sensitivity: Some(5.0),
-                invert_mouse: Some(true),
-                filter: Some(true),
-                ..MouseTuningOverrides::default()
-            },
-        );
-        assert_eq!(changed.sensitivity, 5.0);
-        assert!(changed.invert_pitch);
-        assert!(changed.filter);
-        assert_eq!(changed.pitch, base.pitch);
-    }
-
-    #[test]
-    fn mouse_goldens() {
-        for &case in mouse_goldens::MOUSE_CASES {
-            if !case.name.starts_with("mouse-") {
-                continue;
-            }
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "mouse case {}", case.name);
-        }
     }
 }

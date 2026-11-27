@@ -7,8 +7,19 @@
 //!
 //! Divergences: `byte` truncation yields 255 (TS yields -1); both are
 //! covered by the `badread` flag checked by `finish`.
-//! `string` stops at NUL or implicit end (TS also skips QP newlines in
-//! `quakeworld` mode, not ported).
+//! `string` stops at NUL or implicit end; QuakeWorld newline skipping
+//! is in `string_quakeworld`.
+//! Throwing `bytes`/`finish` paths return `q2_message::PacketError`
+//! (`"Truncated message" at byte {offset}`); the `String`/`Vec`
+//! wrappers delegate to them and preserve prior behavior.
+//! Writer overflow: the TS `SizeBuf::reserve` throws `RangeError`
+//! (`"Invalid message write size"` / `"Quake message overflow"`);
+//! the infallible `write_*` signatures panic with the same messages
+//! (cf. `q2_message::Q2SzBuf`, which returns `ComError` instead).
+//! With `allowoverflow` the cursor resets to 0 and `overflowed`
+//! is set, matching the TS reset semantics.
+
+use crate::q2_message::PacketError;
 
 pub const PRFL_SHORTANGLE: u32 = 1 << 1;
 pub const PRFL_FLOATANGLE: u32 = 1 << 2;
@@ -24,27 +35,54 @@ fn q_rint(x: f32) -> i32 {
     }
 }
 
-/// Growable message buffer with the `reserve` cursor from `SizeBuf`.
+/// Fixed-capacity message buffer (`SizeBuf` in `message.ts`).
+/// `data` is allocated at `maxsize` and never grows; `offset` is the
+/// TS `cursize`. Overflow semantics match `SizeBuf::reserve`.
 pub struct SizeBuf {
     pub data: Vec<u8>,
     pub offset: usize,
+    pub maxsize: usize,
+    pub allowoverflow: bool,
+    pub overflowed: bool,
 }
 
 impl SizeBuf {
     pub fn new(capacity: usize) -> Self {
+        Self::new_with_overflow(capacity, false)
+    }
+
+    /// `new SizeBuf(maxsize, allowoverflow)` in `message.ts`.
+    pub fn new_with_overflow(capacity: usize, allowoverflow: bool) -> Self {
         Self {
             data: vec![0u8; capacity],
             offset: 0,
+            maxsize: capacity,
+            allowoverflow,
+            overflowed: false,
         }
     }
 
     pub fn clear(&mut self) {
         self.offset = 0;
+        self.overflowed = false;
     }
 
     fn reserve(&mut self, length: usize) -> usize {
-        if self.offset + length > self.data.len() {
-            self.data.resize((self.offset + length) * 2, 0);
+        // TS: `length > maxsize` throws "Invalid message write size"
+        // (negative/non-integer counts are unrepresentable in `usize`).
+        if length > self.maxsize {
+            panic!("Invalid message write size");
+        }
+        // TS: `cursize + length > maxsize` throws "Quake message
+        // overflow" unless `allowoverflow`, in which case the cursor
+        // resets to 0 and `overflowed` is set. Written as
+        // `offset > maxsize - length` to avoid any `usize` overflow.
+        if self.offset > self.maxsize - length {
+            if !self.allowoverflow {
+                panic!("Quake message overflow");
+            }
+            self.offset = 0;
+            self.overflowed = true;
         }
         let at = self.offset;
         self.offset += length;
@@ -54,6 +92,11 @@ impl SizeBuf {
     pub fn write_byte(&mut self, value: u8) {
         let at = self.reserve(1);
         self.data[at] = value;
+    }
+
+    /// `MSG_WriteChar` in `message.ts`: alias of a single byte write.
+    pub fn write_char(&mut self, value: u8) {
+        self.write_byte(value);
     }
 
     pub fn write_short(&mut self, value: i16) {
@@ -119,6 +162,18 @@ impl SizeBuf {
     }
 }
 
+/// `SZ_Write` in `message.ts`: bulk copy into a `SizeBuf`.
+/// The TS `length > data.length` range error is unrepresentable:
+/// Rust callers pass the already-sliced `data`, whose length IS the
+/// copy length. Overflow follows [`SizeBuf::reserve`] (fixed
+/// capacity: panic `"Invalid message write size"` when the copy
+/// alone exceeds `maxsize`, `"Quake message overflow"` past the end
+/// without `allowoverflow`, reset + `overflowed` otherwise).
+pub fn sz_write(buf: &mut SizeBuf, data: &[u8]) {
+    let at = buf.reserve(data.len());
+    buf.data[at..at + data.len()].copy_from_slice(data);
+}
+
 /// Cursor reader with `badread` truncation tracking.
 pub struct MessageReader<'a> {
     data: &'a [u8],
@@ -143,16 +198,35 @@ impl<'a> MessageReader<'a> {
         self.data.len()
     }
 
-    /// Bulk read (`MSG_ReadData`); sets `badread` on truncation.
-    pub fn read_data(&mut self, length: usize) -> Vec<u8> {
+    /// `remaining` getter in `message.ts`: `max(0, len - offset)`.
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.offset)
+    }
+
+    /// `MessageReader.bytes(length)` in `message.ts`: returns a copy
+    /// of the next `length` bytes or a `PacketError`.
+    /// A failed take leaves `offset` unchanged, so the error carries
+    /// the current offset. Negative/non-integer counts (TS
+    /// `"Invalid byte count"`) are unrepresentable with `usize`;
+    /// only the `"Truncated message"` path is reachable.
+    pub fn bytes(&mut self, length: usize) -> Result<Vec<u8>, PacketError> {
         match self.take(length) {
-            Some(at) => self.data[at..at + length].to_vec(),
-            None => Vec::new(),
+            Some(at) => Ok(self.data[at..at + length].to_vec()),
+            None => Err(PacketError::new(
+                "Truncated message".to_string(),
+                self.offset,
+            )),
         }
     }
 
+    /// Bulk read (`MSG_ReadData`); sets `badread` on truncation.
+    /// Delegates to `bytes`; a truncated read yields `Vec::new()`.
+    pub fn read_data(&mut self, length: usize) -> Vec<u8> {
+        self.bytes(length).unwrap_or_default()
+    }
+
     fn take(&mut self, length: usize) -> Option<usize> {
-        if self.offset + length > self.data.len() {
+        if length > self.data.len().saturating_sub(self.offset) {
             self.badread = true;
             return None;
         }
@@ -207,11 +281,20 @@ impl<'a> MessageReader<'a> {
     }
 
     pub fn string(&mut self, limit: usize) -> String {
+        self.string_quakeworld(limit, false)
+    }
+
+    /// `String(limit, quakeworld)` in `message.ts`: when `quakeworld`
+    /// is true, LF bytes (10) are skipped.
+    pub fn string_quakeworld(&mut self, limit: usize, quakeworld: bool) -> String {
         let mut text = String::new();
         while text.len() < limit {
             let byte = self.byte();
             if byte == 0 || self.badread {
                 break;
+            }
+            if quakeworld && byte == 10 {
+                continue;
             }
             text.push(byte as char);
         }
@@ -248,47 +331,24 @@ impl<'a> MessageReader<'a> {
         }
     }
 
-    pub fn finish(&self) -> Result<(), String> {
+    /// `MessageReader.finish()` in `message.ts` returning
+    /// `q2_message::PacketError`: `"Truncated message"` at the
+    /// current offset when `badread`.
+    pub fn finish_checked(&self) -> Result<(), PacketError> {
         if self.badread {
-            Err("Truncated message".to_string())
+            Err(PacketError::new(
+                "Truncated message".to_string(),
+                self.offset,
+            ))
         } else {
             Ok(())
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn coord_round_trips() {
-        let mut buf = SizeBuf::new(16);
-        buf.write_coord(8.0);
-        buf.write_coord(-2.5);
-        let mut reader = MessageReader::new(buf.bytes());
-        assert_eq!(reader.coord(), 8.0);
-        assert_eq!(reader.coord(), -2.5);
-        assert!(reader.finish().is_ok());
-    }
-
-    #[test]
-    fn angle_and_flags_round_trip() {
-        let mut buf = SizeBuf::new(32);
-        buf.write_angle(90.0);
-        buf.write_coord_flags(1.5, PRFL_FLOATCOORD);
-        buf.write_angle_flags(90.0, PRFL_SHORTANGLE);
-        let mut reader = MessageReader::new(buf.bytes());
-        assert_eq!(reader.angle(), 90.0);
-        assert_eq!(reader.coord_flags(PRFL_FLOATCOORD), 1.5);
-        assert_eq!(reader.angle_flags(PRFL_SHORTANGLE), 90.0);
-    }
-
-    #[test]
-    fn truncation_flags_badread() {
-        let mut reader = MessageReader::new(&[1, 2]);
-        assert_eq!(reader.short(), 0x0201);
-        assert_eq!(reader.short(), -1);
-        assert!(reader.finish().is_err());
+    /// String-error wrapper over `finish_checked`; the error string is
+    /// `PacketError.message` (`"Truncated message"`), without the
+    /// Display suffix, to preserve prior behavior.
+    pub fn finish(&self) -> Result<(), String> {
+        self.finish_checked().map_err(|error| error.message)
     }
 }

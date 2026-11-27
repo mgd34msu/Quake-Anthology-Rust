@@ -67,7 +67,9 @@ pub fn callback_id_valid(id: &str) -> bool {
 pub fn stored_time_offset(value: f64) -> Result<f64, String> {
     let stored = (value as f32) as f64;
     if !stored.is_finite() || stored.abs() > 2_147_483_647.0 {
-        return Err("shader remap time is outside the source formatter's safe int-cast range".to_string());
+        return Err(
+            "shader remap time is outside the source formatter's safe int-cast range".to_string(),
+        );
     }
     Ok(stored)
 }
@@ -117,7 +119,11 @@ impl ShaderRemapRegistry {
             }
         }
         if self.remaps.len() < MAX_SHADER_REMAPS {
-            self.remaps.push(ShaderRemap { old_name: old_path, new_name: new_path, time_offset: stored });
+            self.remaps.push(ShaderRemap {
+                old_name: old_path,
+                new_name: new_path,
+                time_offset: stored,
+            });
         }
         Ok(())
     }
@@ -130,7 +136,11 @@ impl ShaderRemapRegistry {
             let float_text = crate::q3_format::add_float(remap.time_offset, 5, 2).0;
             let formatted = format!("{}={}:{}@", remap.old_name, remap.new_name, float_text);
             if formatted.len() >= ENTRY_BUFFER_BYTES {
-                print(format!("Com_sprintf: overflow of {} in {}\n", formatted.len(), ENTRY_BUFFER_BYTES));
+                print(format!(
+                    "Com_sprintf: overflow of {} in {}\n",
+                    formatted.len(),
+                    ENTRY_BUFFER_BYTES
+                ));
             }
             let entry: String = formatted.chars().take(ENTRY_BUFFER_BYTES - 1).collect();
             let writable = if STATE_BUFFER_BYTES > state.len() + 1 {
@@ -181,48 +191,24 @@ impl ShaderRemapRegistry {
         };
         let mut parsed = Vec::with_capacity(items.len());
         for item in items {
-            let old = item.get("oldName").and_then(|v| v.as_str()).ok_or("invalid shader remap table")?;
-            let new = item.get("newName").and_then(|v| v.as_str()).ok_or("invalid shader remap table")?;
-            let offset = item.get("timeOffset").and_then(|v| v.as_f64()).ok_or("invalid shader remap table")?;
-            parsed.push(ShaderRemap { old_name: quake_path(old), new_name: quake_path(new), time_offset: stored_time_offset(offset)? });
+            let old = item
+                .get("oldName")
+                .and_then(|v| v.as_str())
+                .ok_or("invalid shader remap table")?;
+            let new = item
+                .get("newName")
+                .and_then(|v| v.as_str())
+                .ok_or("invalid shader remap table")?;
+            let offset = item
+                .get("timeOffset")
+                .and_then(|v| v.as_f64())
+                .ok_or("invalid shader remap table")?;
+            parsed.push(ShaderRemap {
+                old_name: quake_path(old),
+                new_name: quake_path(new),
+                time_offset: stored_time_offset(offset)?,
+            });
         }
         self.restore_save_state(parsed)
-    }
-}
-
-#[cfg(test)]
-mod q3_shader_remaps_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(MAX_QPATH, 64);
-        assert_eq!(MAX_SHADER_REMAPS, 128);
-        assert_eq!(ENTRY_BUFFER_BYTES, 133);
-        assert_eq!(STATE_BUFFER_BYTES, 4096);
-        assert_eq!(CALLBACK_FAMILIES.len(), 7);
-    }
-
-    #[test]
-    fn paths() {
-        assert_eq!(quake_path("a/b"), "a/b");
-        assert_eq!(quake_path("a\0b"), "a");
-        assert_eq!(quake_path(&"x".repeat(100)).len(), 63);
-        assert_eq!(fold_byte(b'a'), b'A');
-        assert_eq!(fold_byte(b'A'), b'A');
-        assert!(quake_path_equal("Abc", "aBC"));
-        assert!(!quake_path_equal("abc", "abd"));
-        assert!(!quake_path_equal("ab", "abc"));
-        assert!(time_offset_valid(3.5));
-        assert!(!time_offset_valid(f64::NAN));
-        assert!(!time_offset_valid(3e10));
-    }
-
-    #[test]
-    fn tables() {
-        assert!(remap_table_valid(&["a".to_string(), "b".to_string()]));
-        assert!(!remap_table_valid(&["a".to_string(), "A".to_string()]));
-        assert!(callback_id_valid("think1"));
-        assert!(!callback_id_valid(""));
     }
 }

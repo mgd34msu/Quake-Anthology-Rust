@@ -135,15 +135,18 @@ pub fn expected_record_count(
     has_rerelease: bool,
     has_match: bool,
 ) -> usize {
-    required_schemas(has_armory, &vec!["pack"; expansions], has_rerelease, has_match).len()
+    required_schemas(
+        has_armory,
+        &vec!["pack"; expansions],
+        has_rerelease,
+        has_match,
+    )
+    .len()
 }
 
 /// One record per required schema, version 1, no unknown schema
 /// (`Missing or incompatible Q2 source checkpoint {schema}` in TS).
-pub fn validate_record_matrix(
-    records: &[Q2SaveRecord],
-    required: &[String],
-) -> Result<(), String> {
+pub fn validate_record_matrix(records: &[Q2SaveRecord], required: &[String]) -> Result<(), String> {
     for schema in required {
         let mut matches = 0usize;
         for record in records {

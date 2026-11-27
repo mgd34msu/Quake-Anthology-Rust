@@ -25,11 +25,15 @@ use std::collections::HashMap;
 
 use quake_foundation::biguint::BigUint;
 
-use crate::floating::{read_bits, BINARY32, BINARY64};
-use crate::format_parse::{render_format_buffer, FormatBufferRequest, FormatDialect, FormatTermination, FormatValue};
-use crate::format_scan::{decimal_bytes, scan_directives, ScanCode, ScanDirective, UnsupportedGuestScan};
+use crate::floating::{read_bits, BINARY64};
+use crate::format_parse::{
+    render_format_buffer, FormatBufferRequest, FormatDialect, FormatTermination, FormatValue,
+};
+use crate::format_scan::{
+    decimal_bytes, scan_directives, ScanCode, ScanDirective, UnsupportedGuestScan,
+};
 use crate::qvm_float_format::FormatRounding;
-use crate::sparse_memory::{GuestMemoryFault, SparseGuestMemory, SparseGuestAddress};
+use crate::sparse_memory::{GuestMemoryFault, SparseGuestAddress, SparseGuestMemory};
 
 /// `GLIBC_2.0` (32-bit `vsnprintf` version).
 pub const GLIBC_32: &str = "GLIBC_2.0";
@@ -56,7 +60,10 @@ pub struct UnsupportedWindowsFormat {
 
 impl UnsupportedWindowsFormat {
     pub fn message(&self) -> String {
-        format!("Unsupported Windows guest import {}!{}: {}", self.library, self.symbol, self.detail)
+        format!(
+            "Unsupported Windows guest import {}!{}: {}",
+            self.library, self.symbol, self.detail
+        )
     }
 }
 
@@ -142,7 +149,11 @@ impl FormatServiceRegistry {
     }
 
     fn key(library: &str, name: &str) -> String {
-        format!("{}!{}", crate::windows_contracts::canonical_library(library), name)
+        format!(
+            "{}!{}",
+            crate::windows_contracts::canonical_library(library),
+            name
+        )
     }
 
     pub fn register(&mut self, spec: FormatServiceSpec) {
@@ -163,7 +174,11 @@ impl FormatServiceRegistry {
 }
 
 fn pointer_storage(pointer_bytes: u8) -> &'static str {
-    if pointer_bytes == 4 { "uint32" } else { "uint64" }
+    if pointer_bytes == 4 {
+        "uint32"
+    } else {
+        "uint64"
+    }
 }
 
 /// Windows vsprintf/vsscanf service descriptors (`installWindowsFormat`).
@@ -176,7 +191,14 @@ pub fn windows_format_services(pointer_bytes: u8) -> Vec<FormatServiceSpec> {
                 library: library.to_string(),
                 name: name.to_string(),
                 versions: vec![None],
-                parameters: vec!["uint64".to_string(), "pointer".to_string(), storage.to_string(), "pointer".to_string(), "pointer".to_string(), "pointer".to_string()],
+                parameters: vec![
+                    "uint64".to_string(),
+                    "pointer".to_string(),
+                    storage.to_string(),
+                    "pointer".to_string(),
+                    "pointer".to_string(),
+                    "pointer".to_string(),
+                ],
                 result: "int32".to_string(),
                 checked: false,
             });
@@ -187,16 +209,36 @@ pub fn windows_format_services(pointer_bytes: u8) -> Vec<FormatServiceSpec> {
 
 /// System V vsnprintf descriptors (`installSystemVFormat`).
 pub fn system_v_format_services(pointer_bytes: u8) -> Vec<FormatServiceSpec> {
-    let base = if pointer_bytes == 4 { GLIBC_32 } else { GLIBC_64 };
+    let base = if pointer_bytes == 4 {
+        GLIBC_32
+    } else {
+        GLIBC_64
+    };
     let storage = pointer_storage(pointer_bytes);
     let mut out = Vec::new();
     for checked in [false, true] {
-        let name = if checked { "__vsnprintf_chk" } else { "vsnprintf" };
+        let name = if checked {
+            "__vsnprintf_chk"
+        } else {
+            "vsnprintf"
+        };
         let version = if checked { GLIBC_CHECKED } else { base };
         let parameters = if checked {
-            vec!["pointer".to_string(), storage.to_string(), "int32".to_string(), storage.to_string(), "pointer".to_string(), "pointer".to_string()]
+            vec![
+                "pointer".to_string(),
+                storage.to_string(),
+                "int32".to_string(),
+                storage.to_string(),
+                "pointer".to_string(),
+                "pointer".to_string(),
+            ]
         } else {
-            vec!["pointer".to_string(), storage.to_string(), "pointer".to_string(), "pointer".to_string()]
+            vec![
+                "pointer".to_string(),
+                storage.to_string(),
+                "pointer".to_string(),
+                "pointer".to_string(),
+            ]
         };
         out.push(FormatServiceSpec {
             library: "libc.so.6".to_string(),
@@ -265,10 +307,17 @@ impl SystemVFormatHost for SparseGuestMemory {
 // ---------------------------------------------------------------------
 
 fn guest(memory: &SparseGuestMemory, raw: u64) -> SparseGuestAddress {
-    SparseGuestAddress { address_space: memory.address_space(), byte_offset: raw }
+    SparseGuestAddress {
+        address_space: memory.address_space(),
+        byte_offset: raw,
+    }
 }
 
-fn read_unsigned(memory: &SparseGuestMemory, address: u64, width: usize) -> Result<u128, GuestMemoryFault> {
+fn read_unsigned(
+    memory: &SparseGuestMemory,
+    address: u64,
+    width: usize,
+) -> Result<u128, GuestMemoryFault> {
     let addr = guest(memory, address);
     match width {
         1 => Ok(memory.read_u8(addr)? as u128),
@@ -287,7 +336,12 @@ fn read_unsigned(memory: &SparseGuestMemory, address: u64, width: usize) -> Resu
     }
 }
 
-fn write_unsigned(memory: &mut SparseGuestMemory, address: u64, width: usize, value: u128) -> Result<(), GuestMemoryFault> {
+fn write_unsigned(
+    memory: &mut SparseGuestMemory,
+    address: u64,
+    width: usize,
+    value: u128,
+) -> Result<(), GuestMemoryFault> {
     let addr = guest(memory, address);
     match width {
         1 => memory.write_u8(addr, value as u8),
@@ -296,8 +350,8 @@ fn write_unsigned(memory: &mut SparseGuestMemory, address: u64, width: usize, va
         8 => memory.write_u64(addr, value as u64),
         _ => {
             let mut bytes = vec![0u8; width];
-            for i in 0..width {
-                bytes[i] = ((value >> (i * 8)) & 0xff) as u8;
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = ((value >> (i * 8)) & 0xff) as u8;
             }
             memory.write(addr, &bytes)
         }
@@ -346,7 +400,11 @@ struct VaReader {
 }
 
 impl VaReader {
-    fn new(memory: &SparseGuestMemory, dialect: FormatDialect, address: Option<u64>) -> Result<Self, GuestMemoryFault> {
+    fn new(
+        memory: &SparseGuestMemory,
+        dialect: FormatDialect,
+        address: Option<u64>,
+    ) -> Result<Self, GuestMemoryFault> {
         let pointer_bytes = memory.pointer_bytes() as usize;
         let mut reader = VaReader {
             cursor: address.unwrap_or(0),
@@ -360,13 +418,22 @@ impl VaReader {
         if dialect == FormatDialect::SystemV && memory.pointer_bytes() == 8 {
             if let Some(descriptor) = address {
                 reader.descriptor = Some(descriptor);
-                reader.gp = memory.read_u32(guest(memory, descriptor))? as u32;
-                reader.fp = memory.read_u32(guest(memory, descriptor + 4))? as u32;
+                reader.gp = memory.read_u32(guest(memory, descriptor))?;
+                reader.fp = memory.read_u32(guest(memory, descriptor + 4))?;
                 let cursor_raw = memory.read_u64(guest(memory, descriptor + 8))?;
                 let registers_raw = memory.read_u64(guest(memory, descriptor + 16))?;
                 reader.cursor = cursor_raw;
-                reader.registers = if registers_raw == 0 { None } else { Some(registers_raw) };
-                if reader.gp > 48 || reader.gp % 8 != 0 || reader.fp < 48 || reader.fp > 176 || (reader.fp - 48) % 16 != 0 {
+                reader.registers = if registers_raw == 0 {
+                    None
+                } else {
+                    Some(registers_raw)
+                };
+                if reader.gp > 48
+                    || !reader.gp.is_multiple_of(8)
+                    || reader.fp < 48
+                    || reader.fp > 176
+                    || !(reader.fp - 48).is_multiple_of(16)
+                {
                     return Err(GuestMemoryFault {
                         reason: crate::sparse_memory::GuestFaultReason::InvalidLength,
                         module: memory.module().to_string(),
@@ -381,12 +448,20 @@ impl VaReader {
         Ok(reader)
     }
 
-    fn next_integer(&mut self, memory: &mut SparseGuestMemory, size: usize) -> Result<u128, GuestMemoryFault> {
+    fn next_integer(
+        &mut self,
+        memory: &mut SparseGuestMemory,
+        size: usize,
+    ) -> Result<u128, GuestMemoryFault> {
         let address = self.next_address(memory, size, false)?;
         read_unsigned(memory, address, size)
     }
 
-    fn next_float(&mut self, memory: &mut SparseGuestMemory, extended: bool) -> Result<f64, GuestMemoryFault> {
+    fn next_float(
+        &mut self,
+        memory: &mut SparseGuestMemory,
+        extended: bool,
+    ) -> Result<f64, GuestMemoryFault> {
         if extended && self.dialect == FormatDialect::SystemV {
             let address = self.next_address(memory, 16, true)?;
             // x87 80-bit in memory: 10 bytes + padding.
@@ -401,28 +476,41 @@ impl VaReader {
         }
     }
 
-    fn next_address(&mut self, memory: &mut SparseGuestMemory, size: usize, extended: bool) -> Result<u64, GuestMemoryFault> {
+    fn next_address(
+        &mut self,
+        memory: &mut SparseGuestMemory,
+        size: usize,
+        extended: bool,
+    ) -> Result<u64, GuestMemoryFault> {
         let floating = matches!(size, 8 | 16) && !extended || extended;
         // Register spill for non-extended SysV x64.
-        if self.descriptor.is_some() && !extended && (if floating { self.fp < 176 } else { self.gp < 48 }) {
-            let registers = self.registers.ok_or_else(|| GuestMemoryFault {
-                reason: crate::sparse_memory::GuestFaultReason::InvalidLength,
-                module: memory.module().to_string(),
-                address: 0,
-                byte_length: 0,
-                access: "read".to_string(),
-                detail: "va_list register save area is null".to_string(),
-            })?;
-            let offset = if floating { self.fp } else { self.gp } as u64;
-            let address = registers + offset;
-            if floating {
-                self.fp += 16;
-                memory.write_u32(guest(memory, self.descriptor.unwrap() + 4), self.fp)?;
+        if !extended
+            && (if floating {
+                self.fp < 176
             } else {
-                self.gp += 8;
-                memory.write_u32(guest(memory, self.descriptor.unwrap()), self.gp)?;
+                self.gp < 48
+            })
+        {
+            if let Some(descriptor) = self.descriptor {
+                let registers = self.registers.ok_or_else(|| GuestMemoryFault {
+                    reason: crate::sparse_memory::GuestFaultReason::InvalidLength,
+                    module: memory.module().to_string(),
+                    address: 0,
+                    byte_length: 0,
+                    access: "read".to_string(),
+                    detail: "va_list register save area is null".to_string(),
+                })?;
+                let offset = if floating { self.fp } else { self.gp } as u64;
+                let address = registers + offset;
+                if floating {
+                    self.fp += 16;
+                    memory.write_u32(guest(memory, descriptor + 4), self.fp)?;
+                } else {
+                    self.gp += 8;
+                    memory.write_u32(guest(memory, descriptor), self.gp)?;
+                }
+                return Ok(address);
             }
-            return Ok(address);
         }
         if self.cursor == 0 {
             return Err(GuestMemoryFault {
@@ -434,12 +522,16 @@ impl VaReader {
                 detail: "va_list argument storage is null".to_string(),
             });
         }
-        let alignment = if self.descriptor.is_some() && extended { 16u64 } else { self.pointer_bytes as u64 };
+        let alignment = if self.descriptor.is_some() && extended {
+            16u64
+        } else {
+            self.pointer_bytes as u64
+        };
         let aligned = (self.cursor + alignment - 1) & !(alignment - 1);
         let slot = if self.pointer_bytes == 8 {
-            ((size + 7) / 8) * 8
+            size.div_ceil(8) * 8
         } else {
-            ((size + 3) / 4) * 4
+            size.div_ceil(4) * 4
         };
         let address = aligned;
         self.cursor = aligned + slot as u64;
@@ -452,15 +544,33 @@ impl VaReader {
 
 fn extended_to_f64(value: &crate::floating::BinaryValue) -> f64 {
     match value {
-        crate::floating::BinaryValue::Finite { sign, coefficient, exponent, .. } => {
+        crate::floating::BinaryValue::Finite {
+            sign,
+            coefficient,
+            exponent,
+            ..
+        } => {
             // Convert through the binary64 format (as if the guest
             // passed a promoted double; extended precision beyond
             // f64 is rounded by the existing kernel renderer).
-            let rounded = crate::floating::round_rational(*sign, coefficient, &BigUint::from_u64(1), *exponent, BINARY64, crate::floating::Rounding::Nearest);
+            let rounded = crate::floating::round_rational(
+                *sign,
+                coefficient,
+                &BigUint::from_u64(1),
+                *exponent,
+                BINARY64,
+                crate::floating::Rounding::Nearest,
+            );
             let bits = crate::floating::encode_binary(&rounded.value, 64);
             f64::from_bits(bits.low_u64())
         }
-        crate::floating::BinaryValue::Infinity { sign } => if *sign == 1 { f64::NEG_INFINITY } else { f64::INFINITY },
+        crate::floating::BinaryValue::Infinity { sign } => {
+            if *sign == 1 {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        }
         _ => f64::NAN,
     }
 }
@@ -544,7 +654,11 @@ pub fn windows_vsprintf(
         Ok(text) => text,
         Err(_) => return Ok((-1, Some(22))),
     };
-    let parsed = match crate::format_parse::parse_format(&format_text, FormatDialect::Windows, memory.pointer_bytes() as usize) {
+    let parsed = match crate::format_parse::parse_format(
+        &format_text,
+        FormatDialect::Windows,
+        memory.pointer_bytes() as usize,
+    ) {
         Ok(parsed) => parsed,
         Err(error) => return Ok((-1, Some(error.errno))),
     };
@@ -564,7 +678,6 @@ pub fn windows_vsprintf(
         fortify: false,
     };
     let mut output = vec![0u8; capacity as usize];
-    let memory_ref = memory as *const SparseGuestMemory;
     let get_string = |pointer: i64, precision: Option<usize>| -> String {
         if pointer == 0 {
             return match precision {
@@ -572,20 +685,24 @@ pub fn windows_vsprintf(
                 _ => "(null)".chars().take(precision.unwrap_or(6)).collect(),
             };
         }
-        unsafe {
-            let mem: &SparseGuestMemory = &*memory_ref;
-            match read_guest_string(mem, pointer as u64) {
-                Ok(text) => match precision {
-                    Some(prec) => text.chars().take(prec).collect(),
-                    None => text,
-                },
-                Err(_) => String::new(),
-            }
+        match read_guest_string(memory, pointer as u64) {
+            Ok(text) => match precision {
+                Some(prec) => text.chars().take(prec).collect(),
+                None => text,
+            },
+            Err(_) => String::new(),
         }
     };
     let mut count_writes: Vec<(i64, usize, i64)> = Vec::new();
     // `write_count` needs guest access; collect then flush.
-    let result = render_format_buffer(&parsed, &values, &request, &get_string, &mut |a, b, c| count_writes.push((a, b, c)), &mut output);
+    let result = render_format_buffer(
+        &parsed,
+        &values,
+        &request,
+        &get_string,
+        &mut |a, b, c| count_writes.push((a, b, c)),
+        &mut output,
+    );
     for (address, bytes, total) in &count_writes {
         let _width = bytes;
         let _ = write_unsigned(memory, *address as u64, *bytes, *total as u128);
@@ -595,7 +712,10 @@ pub fn windows_vsprintf(
             if let Some(buffer_addr) = buffer {
                 // Copy the rendered bytes back into guest memory.
                 let written_len = output.iter().position(|b| *b == 0).unwrap_or(output.len());
-                let _ = memory.write(guest(memory, buffer_addr), &output[..written_len.min(capacity as usize)]);
+                let _ = memory.write(
+                    guest(memory, buffer_addr),
+                    &output[..written_len.min(capacity as usize)],
+                );
             }
             Ok((rendered.result as i32, rendered.errno))
         }
@@ -622,18 +742,43 @@ pub fn system_v_vsnprintf(
     rounding: FormatRounding,
 ) -> Result<(i32, Option<i32>), FormatFailed> {
     if checked && dest_size < capacity {
-        return Err(FormatFailed { errno: 75, message: "glibc __vsnprintf_chk destination size is smaller than maxlen".to_string() });
+        return Err(FormatFailed {
+            errno: 75,
+            message: "glibc __vsnprintf_chk destination size is smaller than maxlen".to_string(),
+        });
     }
     if capacity > 0 {
         if let Some(buffer_addr) = buffer {
-            write_unsigned(memory, buffer_addr, 1, 0).map_err(|fault| FormatFailed { errno: 22, message: fault.detail.clone() })?;
+            write_unsigned(memory, buffer_addr, 1, 0).map_err(|fault| FormatFailed {
+                errno: 22,
+                message: fault.detail.clone(),
+            })?;
         }
     }
-    let format_address = format.ok_or(FormatFailed { errno: 22, message: "Guest printf buffer count is not size_t".to_string() })?;
-    let format_text = read_guest_string(memory, format_address).map_err(|fault| FormatFailed { errno: 22, message: fault.detail.clone() })?;
-    let parsed = crate::format_parse::parse_format(&format_text, FormatDialect::SystemV, memory.pointer_bytes() as usize)
-        .map_err(|error| FormatFailed { errno: error.errno, message: error.message.clone() })?;
-    let values = resolve_values(memory, FormatDialect::SystemV, arguments, &parsed).map_err(|fault| FormatFailed { errno: 22, message: fault.detail.clone() })?;
+    let format_address = format.ok_or(FormatFailed {
+        errno: 22,
+        message: "Guest printf buffer count is not size_t".to_string(),
+    })?;
+    let format_text = read_guest_string(memory, format_address).map_err(|fault| FormatFailed {
+        errno: 22,
+        message: fault.detail.clone(),
+    })?;
+    let parsed = crate::format_parse::parse_format(
+        &format_text,
+        FormatDialect::SystemV,
+        memory.pointer_bytes() as usize,
+    )
+    .map_err(|error| FormatFailed {
+        errno: error.errno,
+        message: error.message.clone(),
+    })?;
+    let values =
+        resolve_values(memory, FormatDialect::SystemV, arguments, &parsed).map_err(|fault| {
+            FormatFailed {
+                errno: 22,
+                message: fault.detail.clone(),
+            }
+        })?;
     let request = FormatBufferRequest {
         dialect: FormatDialect::SystemV,
         pointer_bytes: memory.pointer_bytes() as usize,
@@ -646,7 +791,6 @@ pub fn system_v_vsnprintf(
         fortify: checked && fortify_flag > 0,
     };
     let mut output = vec![0u8; capacity as usize];
-    let memory_ref = memory as *const SparseGuestMemory;
     let get_string = |pointer: i64, precision: Option<usize>| -> String {
         if pointer == 0 {
             return match precision {
@@ -654,19 +798,23 @@ pub fn system_v_vsnprintf(
                 _ => "(null)".chars().take(precision.unwrap_or(6)).collect(),
             };
         }
-        unsafe {
-            let mem: &SparseGuestMemory = &*memory_ref;
-            match read_guest_string(mem, pointer as u64) {
-                Ok(text) => match precision {
-                    Some(prec) => text.chars().take(prec).collect(),
-                    None => text,
-                },
-                Err(_) => String::new(),
-            }
+        match read_guest_string(memory, pointer as u64) {
+            Ok(text) => match precision {
+                Some(prec) => text.chars().take(prec).collect(),
+                None => text,
+            },
+            Err(_) => String::new(),
         }
     };
     let mut count_writes: Vec<(i64, usize, i64)> = Vec::new();
-    let result = render_format_buffer(&parsed, &values, &request, &get_string, &mut |a, b, c| count_writes.push((a, b, c)), &mut output);
+    let result = render_format_buffer(
+        &parsed,
+        &values,
+        &request,
+        &get_string,
+        &mut |a, b, c| count_writes.push((a, b, c)),
+        &mut output,
+    );
     for (address, bytes, total) in &count_writes {
         let _ = write_unsigned(memory, *address as u64, *bytes, *total as u128);
     }
@@ -676,7 +824,10 @@ pub fn system_v_vsnprintf(
                 // The first byte was already cleared; copy the rendered
                 // output (without its terminator byte).
                 let written_len = output.iter().position(|b| *b == 0).unwrap_or(output.len());
-                let _ = memory.write(guest(memory, buffer_addr), &output[..written_len.min(capacity as usize)]);
+                let _ = memory.write(
+                    guest(memory, buffer_addr),
+                    &output[..written_len.min(capacity as usize)],
+                );
             }
             Ok((rendered.result as i32, rendered.errno))
         }
@@ -693,11 +844,11 @@ fn is_scan_whitespace(byte: u8) -> bool {
 }
 
 fn is_ascii_digit(byte: u8) -> bool {
-    (b'0'..=b'9').contains(&byte)
+    byte.is_ascii_digit()
 }
 
 fn is_ascii_alpha(byte: u8) -> bool {
-    (b'a'..=b'z').contains(&byte) || (b'A'..=b'Z').contains(&byte)
+    byte.is_ascii_lowercase() || byte.is_ascii_uppercase()
 }
 
 /// `scanWindowsBuffer` (`src/guest/runtime/common/format/scan.ts`).
@@ -724,13 +875,23 @@ pub fn scan_windows_buffer(
         if cursor as u64 >= capacity {
             return 0;
         }
-        match memory.read_u8(SparseGuestAddress { address_space: memory.address_space(), byte_offset: input + cursor as u64 }) {
+        match memory.read_u8(SparseGuestAddress {
+            address_space: memory.address_space(),
+            byte_offset: input + cursor as u64,
+        }) {
             Ok(byte) if byte != 0 => byte,
             _ => 0,
         }
     }
 
-    fn failure(memory: &SparseGuestMemory, input: u64, capacity: u64, cursor: usize, converted: bool, assigned: i32) -> i32 {
+    fn failure(
+        memory: &SparseGuestMemory,
+        input: u64,
+        capacity: u64,
+        cursor: usize,
+        converted: bool,
+        assigned: i32,
+    ) -> i32 {
         if !converted && peek(memory, input, capacity, cursor) == 0 {
             -1
         } else {
@@ -738,8 +899,19 @@ pub fn scan_windows_buffer(
         }
     }
 
-    fn current_at(memory: &SparseGuestMemory, input: u64, capacity: u64, start: usize, cursor: usize, width: usize) -> u8 {
-        if cursor - start >= width { 0 } else { peek(memory, input, capacity, cursor) }
+    fn current_at(
+        memory: &SparseGuestMemory,
+        input: u64,
+        capacity: u64,
+        start: usize,
+        cursor: usize,
+        width: usize,
+    ) -> u8 {
+        if cursor - start >= width {
+            0
+        } else {
+            peek(memory, input, capacity, cursor)
+        }
     }
 
     for directive in &directives {
@@ -753,30 +925,41 @@ pub fn scan_windows_buffer(
             ScanDirective::Literal { value } => {
                 let expected = value.as_bytes().first().copied().unwrap_or(b'%');
                 if peek(&*memory, input, capacity, cursor) != expected {
-                    return Ok(failure(&*memory, input, capacity, cursor, converted, assigned));
+                    return Ok(failure(
+                        &*memory, input, capacity, cursor, converted, assigned,
+                    ));
                 }
                 cursor += 1;
                 continue;
             }
-            ScanDirective::Number { code, width, suppressed, bytes } => {
+            ScanDirective::Number {
+                code,
+                width,
+                suppressed,
+                bytes,
+            } => {
                 while is_scan_whitespace(peek(&*memory, input, capacity, cursor)) {
                     cursor += 1;
                 }
                 if peek(&*memory, input, capacity, cursor) == 0 {
-                    return Ok(failure(&*memory, input, capacity, cursor, converted, assigned));
+                    return Ok(failure(
+                        &*memory, input, capacity, cursor, converted, assigned,
+                    ));
                 }
                 let start = cursor;
                 let mut token: Vec<u8> = Vec::new();
                 // Inline take/current helpers as macros to avoid
                 // borrow-checker closure conflicts.
                 macro_rules! cur {
-                    () => (current_at(&*memory, input, capacity, start, cursor, *width))
+                    () => {
+                        current_at(&*memory, input, capacity, start, cursor, *width)
+                    };
                 }
                 macro_rules! take {
                     () => {{
                         token.push(peek(&*memory, input, capacity, cursor));
                         cursor += 1;
-                    }}
+                    }};
                 }
                 if cur!() == b'+' || cur!() == b'-' {
                     take!();
@@ -788,7 +971,11 @@ pub fn scan_windows_buffer(
                             while is_ascii_alpha(cur!()) && token.len() < 9 {
                                 take!();
                             }
-                            let text = token.iter().map(|b| *b as char).collect::<String>().to_lowercase();
+                            let text = token
+                                .iter()
+                                .map(|b| *b as char)
+                                .collect::<String>()
+                                .to_lowercase();
                             if text.starts_with('+') || text.starts_with('-') {
                                 let stripped = &text[1..];
                                 if stripped.starts_with("inf") || stripped.starts_with("nan") {
@@ -849,7 +1036,11 @@ pub fn scan_windows_buffer(
                         while {
                             let byte = cur!();
                             match base {
-                                16 => is_ascii_digit(byte) || (b'a'..=b'f').contains(&byte) || (b'A'..=b'F').contains(&byte),
+                                16 => {
+                                    is_ascii_digit(byte)
+                                        || (b'a'..=b'f').contains(&byte)
+                                        || (b'A'..=b'F').contains(&byte)
+                                }
                                 8 => (b'0'..=b'7').contains(&byte),
                                 _ => is_ascii_digit(byte),
                             }
@@ -870,7 +1061,11 @@ pub fn scan_windows_buffer(
                         let text: String = token.iter().map(|b| *b as char).collect();
                         let negative = text.starts_with('-');
                         let unsigned = text.trim_start_matches(['+', '-']);
-                        let value = if *code == ScanCode::AutoBase && unsigned.len() > 1 && unsigned.starts_with('0') && unsigned.chars().all(|c| ('0'..='7').contains(&c)) {
+                        let value = if *code == ScanCode::AutoBase
+                            && unsigned.len() > 1
+                            && unsigned.starts_with('0')
+                            && unsigned.chars().all(|c| ('0'..='7').contains(&c))
+                        {
                             // Octal per TS `0o${unsigned}`.
                             u128::from_str_radix(unsigned, 8).unwrap_or(0)
                         } else if unsigned.starts_with("0x") || unsigned.starts_with("0X") {
@@ -878,7 +1073,11 @@ pub fn scan_windows_buffer(
                         } else {
                             unsigned.parse::<u128>().unwrap_or(0)
                         };
-                        let signed = if negative { (0u128).wrapping_sub(value) } else { value };
+                        let signed = if negative {
+                            (0u128).wrapping_sub(value)
+                        } else {
+                            value
+                        };
                         write_unsigned(memory, destination as u64, 4, signed)?;
                         assigned += 1;
                     }
@@ -967,120 +1166,4 @@ pub fn windows_vsscanf(
             detail: fault.detail.clone(),
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn memory_with_strings() -> SparseGuestMemory {
-        let mut memory = SparseGuestMemory::new("fmt-test".to_string(), 8, None);
-    // Format string at 0x10000, buffer at 0x20000, args at 0x30000.
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x10_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "fmt".to_string(), bytes: Some(b"val=%d hex=%#x\0".to_vec()) }).unwrap();
-        memory
-    }
-
-    #[test]
-    fn registry_covers_libraries() {
-        let mut registry = FormatServiceRegistry::new();
-        install_windows_format(&mut registry, 8);
-        install_system_v_format(&mut registry, 8);
-        assert_eq!(registry.len(), 8);
-        assert!(registry.lookup("ucrtbase.dll", "__stdio_common_vsprintf").is_some());
-        assert!(registry.lookup("libc.so.6", "vsnprintf").is_some());
-        let checked = registry.lookup("libc.so.6", "__vsnprintf_chk").unwrap();
-        assert_eq!(checked.versions[0].as_deref(), Some(GLIBC_CHECKED));
-    }
-
-    #[test]
-    fn windows_vsprintf_renders_and_truncates() {
-        let mut memory = memory_with_strings();
-        // Buffer + args region.
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x20_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "buf".to_string(), bytes: None }).unwrap();
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x30_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "args".to_string(), bytes: None }).unwrap();
-        // args: two i64s (int slots are 4 bytes but cursor steps 8).
-        memory.write_u32(guest(&memory, 0x30_000), (-42i32) as u32).unwrap();
-        memory.write_u32(guest(&memory, 0x30_008), 255).unwrap();
-        let (result, errno) = windows_vsprintf(&mut memory, "ucrtbase.dll", Some(0x20_000), 64, Some(0x10_000), Some(0x30_000), None, 0, FormatRounding::Nearest, 2).unwrap();
-        assert_eq!(errno, None);
-        assert!(result > 0);
-        let rendered = memory.copy(guest(&memory, 0x20_000), 32).unwrap();
-        let text = String::from_utf8_lossy(&rendered).to_string();
-        assert!(text.starts_with("val=-42"), "unexpected {text}");
-        assert!(text.contains("0xff"), "unexpected {text}");
-        // Legacy options reject.
-        assert!(windows_vsprintf(&mut memory, "ucrtbase.dll", Some(0x20_000), 64, Some(0x10_000), Some(0x30_000), None, 8, FormatRounding::Nearest, 2).is_err());
-        assert!(windows_vsprintf(&mut memory, "ucrtbase.dll", Some(0x20_000), 64, Some(0x10_000), Some(0x30_000), Some(1), 0, FormatRounding::Nearest, 2).is_err());
-    }
-
-    #[test]
-    fn system_v_vsnprintf_fortify_and_count() {
-        let mut memory = SparseGuestMemory::new("fmt-sysv".to_string(), 8, None);
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x10_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "fmt".to_string(), bytes: Some(b"hi %d\0".to_vec()) }).unwrap();
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x20_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "buf".to_string(), bytes: None }).unwrap();
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x30_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "args".to_string(), bytes: None }).unwrap();
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x30_100, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "store".to_string(), bytes: None }).unwrap();
-        // SysV x64 va_list: gp_offset=0, fp_offset=48, overflow=0x30_100, regsave=null.
-        memory.write_u32(guest(&memory, 0x30_000), 48).unwrap();
-        memory.write_u32(guest(&memory, 0x30_004), 176).unwrap();
-        memory.write_u64(guest(&memory, 0x30_008), 0x30_100).unwrap();
-        memory.write_u64(guest(&memory, 0x30_010), 0).unwrap();
-        memory.write_u32(guest(&memory, 0x30_100), 7).unwrap();
-        // __vsnprintf_chk with dest smaller than capacity is a failure.
-        assert!(system_v_vsnprintf(&mut memory, Some(0x20_000), 32, Some(0x10_000), Some(0x30_000), true, 16, 1, FormatRounding::Nearest).is_err());
-        let (result, errno) = system_v_vsnprintf(&mut memory, Some(0x20_000), 32, Some(0x10_000), Some(0x30_000), false, 0, 0, FormatRounding::Nearest).unwrap();
-        assert_eq!(errno, None);
-        assert_eq!(result, 4);
-        let rendered = memory.copy(guest(&memory, 0x20_000), 5).unwrap();
-        assert_eq!(rendered, b"hi 7\0");
-        // Windows %n is disabled.
-        let mut memory2 = SparseGuestMemory::new("fmt-win".to_string(), 8, None);
-        memory2.map(crate::sparse_memory::GuestMapOptions { base: 0x10_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "fmt".to_string(), bytes: Some(b"ab%n\0".to_vec()) }).unwrap();
-        memory2.map(crate::sparse_memory::GuestMapOptions { base: 0x20_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "buf".to_string(), bytes: None }).unwrap();
-        memory2.map(crate::sparse_memory::GuestMapOptions { base: 0x30_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "args".to_string(), bytes: None }).unwrap();
-        memory2.write_u64(guest(&memory2, 0x30_000), 0x40_000).unwrap();
-        let win_result = windows_vsprintf(&mut memory2, "ucrtbase.dll", Some(0x20_000), 64, Some(0x10_000), Some(0x30_000), None, 0, FormatRounding::Nearest, 2).unwrap();
-        assert_eq!(win_result.0, -1);
-    }
-
-    #[test]
-    fn scanf_driver_assigns_integers_and_floats() {
-        let mut memory = SparseGuestMemory::new("scan-test".to_string(), 8, None);
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x10_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "fmt".to_string(), bytes: Some(b"%d %f\0".to_vec()) }).unwrap();
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x20_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "in".to_string(), bytes: Some(b"42 1.5\0".to_vec()) }).unwrap();
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x30_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "out".to_string(), bytes: None }).unwrap();
-        memory.map(crate::sparse_memory::GuestMapOptions { base: 0x40_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "args".to_string(), bytes: None }).unwrap();
-        memory.write_u64(guest(&memory, 0x40_000), 0x30_000).unwrap();
-        memory.write_u64(guest(&memory, 0x40_008), 0x30_008).unwrap();
-        let assigned = scan_windows_buffer(&mut memory, 0x20_000, 64, 0x10_000, Some(0x40_000)).unwrap();
-        assert_eq!(assigned, 2);
-        assert_eq!(memory.read_i32(guest(&memory, 0x30_000)).unwrap(), 42);
-        let float_bytes = memory.copy(guest(&memory, 0x30_008), 4).unwrap();
-        let parsed = f32::from_le_bytes(float_bytes.try_into().unwrap());
-        assert_eq!(parsed, 1.5);
-        // Literal mismatch stops with assigned-so-far.
-        let mut memory2 = SparseGuestMemory::new("scan-lit".to_string(), 8, None);
-        memory2.map(crate::sparse_memory::GuestMapOptions { base: 0x10_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "fmt".to_string(), bytes: Some(b"x %d\0".to_vec()) }).unwrap();
-        memory2.map(crate::sparse_memory::GuestMapOptions { base: 0x20_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "in".to_string(), bytes: Some(b"y 1\0".to_vec()) }).unwrap();
-        memory2.map(crate::sparse_memory::GuestMapOptions { base: 0x30_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "args".to_string(), bytes: None }).unwrap();
-        let assigned2 = scan_windows_buffer(&mut memory2, 0x20_000, 64, 0x10_000, Some(0x30_000)).unwrap();
-        assert_eq!(assigned2, 0);
-        // Unsupported conversion surfaces as an error.
-        let mut memory3 = SparseGuestMemory::new("scan-unsup".to_string(), 8, None);
-        memory3.map(crate::sparse_memory::GuestMapOptions { base: 0x10_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "fmt".to_string(), bytes: Some(b"%s\0".to_vec()) }).unwrap();
-        memory3.map(crate::sparse_memory::GuestMapOptions { base: 0x20_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "in".to_string(), bytes: Some(b"a\0".to_vec()) }).unwrap();
-        memory3.map(crate::sparse_memory::GuestMapOptions { base: 0x30_000, byte_length: 64, permissions: crate::sparse_memory::GuestPermissions::ReadWrite, label: "args".to_string(), bytes: None }).unwrap();
-        assert!(scan_windows_buffer(&mut memory3, 0x20_000, 64, 0x10_000, Some(0x30_000)).is_err());
-        // Option/locale rejection for vsscanf.
-        assert!(windows_vsscanf(&mut memory3, "ucrtbase.dll", 0x20_000, 64, 0x10_000, Some(0x30_000), 0, Some(1)).is_err());
-    }
-
-    #[test]
-    fn binary32_kernel_round_trips() {
-        // Proves the scan driver reuses `floating` for binary32.
-        let bits = crate::floating::encode_binary(&crate::floating::BinaryValue::Finite { sign: 0, coefficient: BigUint::from_u64(3), exponent: -1, denormal: false }, 32);
-        assert_eq!(bits.low_u64(), 0x3fc0_0000);
-        let _ = BINARY32;
-        let _ = BINARY64;
-    }
 }

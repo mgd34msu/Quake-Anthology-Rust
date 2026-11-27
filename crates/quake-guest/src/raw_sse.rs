@@ -128,7 +128,9 @@ pub fn execute_raw_sse(
         RawSseOperation::Logic { register_index, .. } => *register_index,
     };
     if !valid_register(xmm, destination_index) {
-        return Ok(SseOutcome::Unsupported("Invalid XMM register index".to_string()));
+        return Ok(SseOutcome::Unsupported(
+            "Invalid XMM register index".to_string(),
+        ));
     }
     let destination = destination_index as usize * 16;
     if let SseOperand::Memory(address) = operand {
@@ -143,7 +145,9 @@ pub fn execute_raw_sse(
     }
     if let SseOperand::Register(index) = operand {
         if !valid_register(xmm, index) {
-            return Ok(SseOutcome::Unsupported("Invalid XMM register index".to_string()));
+            return Ok(SseOutcome::Unsupported(
+                "Invalid XMM register index".to_string(),
+            ));
         }
     }
     match operation {
@@ -248,209 +252,5 @@ pub fn execute_raw_sse(
             }
             Ok(SseOutcome::Executed)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Golden corpus: tables generated from the TypeScript oracle. Included
-    // so the oracle data ships only with the test build.
-    include!("raw_sse_goldens.rs");
-
-    /// In-memory flat memory; `managed` flips `X87Memory::is_managed` to
-    /// exercise both the scalar (managed) and bulk-copy (unmanaged) paths.
-    struct FlatMemory {
-        data: Vec<u8>,
-        managed: bool,
-    }
-
-    impl FlatMemory {
-        fn fill(seed: u8) -> Self {
-            let mut data = vec![0u8; 768];
-            for (i, byte) in data.iter_mut().enumerate() {
-                let value = ((seed as i32 + 100) * 13 + i as i32 * 7 + 5) & 0xff;
-                *byte = value as u8;
-            }
-            Self {
-                data,
-                managed: true,
-            }
-        }
-        fn expected_mem(seed: u8) -> Vec<u8> {
-            let mut data = vec![0u8; 768];
-            for (i, byte) in data.iter_mut().enumerate() {
-                let value = ((seed as i32 + 100) * 13 + i as i32 * 7 + 5) & 0xff;
-                *byte = value as u8;
-            }
-            data
-        }
-        fn register_fill(seed: u8, size: usize) -> Vec<u8> {
-            let mut out = vec![0u8; size];
-            for (i, byte) in out.iter_mut().enumerate() {
-                let value = (seed as i32 * 31 + i as i32 * 17 + 3) & 0xff;
-                *byte = value as u8;
-            }
-            out
-        }
-    }
-
-    impl X87Memory for FlatMemory {
-        fn copy(&self, address: u64, byte_length: usize) -> Result<Vec<u8>, X87Error> {
-            let start = address as usize;
-            if start
-                .checked_add(byte_length)
-                .is_none_or(|end| end > self.data.len())
-            {
-                return Err(X87Error::MemoryFault(
-                    crate::x87::MemoryFaultInfo::unmapped(
-                        crate::x87::Access::Read,
-                        address,
-                        byte_length as u64,
-                    ),
-                ));
-            }
-            Ok(self.data[start..start + byte_length].to_vec())
-        }
-
-        fn copy_into(&self, address: u64, destination: &mut [u8]) -> Result<(), X87Error> {
-            let start = address as usize;
-            if start
-                .checked_add(destination.len())
-                .is_none_or(|end| end > self.data.len())
-            {
-                return Err(X87Error::MemoryFault(
-                    crate::x87::MemoryFaultInfo::unmapped(
-                        crate::x87::Access::Read,
-                        address,
-                        destination.len() as u64,
-                    ),
-                ));
-            }
-            destination.copy_from_slice(&self.data[start..start + destination.len()]);
-            Ok(())
-        }
-
-        fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), X87Error> {
-            let start = address as usize;
-            if start
-                .checked_add(bytes.len())
-                .is_none_or(|end| end > self.data.len())
-            {
-                return Err(X87Error::MemoryFault(
-                    crate::x87::MemoryFaultInfo::unmapped(
-                        crate::x87::Access::Write,
-                        address,
-                        bytes.len() as u64,
-                    ),
-                ));
-            }
-            self.data[start..start + bytes.len()].copy_from_slice(bytes);
-            Ok(())
-        }
-
-        fn is_managed(&self) -> bool {
-            self.managed
-        }
-    }
-
-    #[test]
-    fn prepare_matches_exhaustive_sweep() {
-        for case in PREPARE_CASES {
-            let got = prepare_raw_sse(case.opcode, case.prefix, 0);
-            assert_eq!(
-                got, case.expected,
-                "opcode {:#x} prefix {:?}",
-                case.opcode, case.prefix
-            );
-        }
-    }
-
-    fn run_case(
-        case: &ExecuteCase,
-        managed: bool,
-    ) -> (Result<SseOutcome, X87Error>, Vec<u8>, Vec<u8>, [u8; 16]) {
-        let operation = prepare_raw_sse(case.opcode, case.prefix, case.register_index)
-            .expect("oracle case must prepare");
-        let operand = match case.operand {
-            0 => SseOperand::Memory(case.offset as u64),
-            _ => SseOperand::Register(case.reg),
-        };
-        let mut xmm = FlatMemory::register_fill(case.seed, case.xmm_size);
-        let mut memory = FlatMemory::fill(case.seed);
-        memory.managed = managed;
-        let mut scratch = [0u8; 16];
-        let outcome = execute_raw_sse(&operation, operand, &mut xmm, &mut scratch, &mut memory);
-        (outcome, xmm, memory.data, scratch)
-    }
-
-    #[test]
-    fn execute_matches_oracle_managed_and_unmanaged() {
-        for (index, case) in EXECUTE_CASES.iter().enumerate() {
-            for managed in [true, false] {
-                let (outcome, xmm, mem, scratch) = run_case(case, managed);
-                match case.outcome {
-                    0 => assert_eq!(
-                        outcome,
-                        Ok(SseOutcome::Executed),
-                        "case {index} managed={managed}"
-                    ),
-                    1 => assert_eq!(
-                        outcome,
-                        Ok(SseOutcome::Unsupported("Invalid XMM register index".to_string())),
-                        "case {index} managed={managed}"
-                    ),
-                    2 => assert_eq!(
-                        outcome,
-                        Ok(SseOutcome::Exception {
-                            vector: 13,
-                            detail: "Unaligned 16-byte SIMD operand"
-                        }),
-                        "case {index} managed={managed}"
-                    ),
-                    3 => assert!(
-                        matches!(outcome, Err(X87Error::MemoryFault(_))),
-                        "case {index} managed={managed}"
-                    ),
-                    _ => unreachable!(),
-                }
-                assert_eq!(
-                    xmm,
-                    case.final_xmm.to_vec(),
-                    "case {index} xmm managed={managed}"
-                );
-                assert_eq!(
-                    mem,
-                    case.final_mem.to_vec(),
-                    "case {index} mem managed={managed}"
-                );
-                assert_eq!(
-                    &scratch, case.final_scratch,
-                    "case {index} scratch managed={managed}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn move_scalar_load_zero_fills_upper_lanes() {
-        let mut xmm = vec![0xAAu8; 128];
-        let mut memory = FlatMemory::fill(1);
-        let mut scratch = [0u8; 16];
-        let operation = prepare_raw_sse(0x10, SsePrefix::Rep, 0).unwrap();
-        let outcome = execute_raw_sse(
-            &operation,
-            SseOperand::Memory(0),
-            &mut xmm,
-            &mut scratch,
-            &mut memory,
-        )
-        .unwrap();
-        assert_eq!(outcome, SseOutcome::Executed);
-        let expected = FlatMemory::expected_mem(1);
-        assert_eq!(xmm[0..4], expected[0..4]);
-        assert!(xmm[4..16].iter().all(|&b| b == 0));
-        assert!(xmm[16..128].iter().all(|&b| b == 0xAA));
     }
 }

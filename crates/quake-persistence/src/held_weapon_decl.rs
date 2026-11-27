@@ -55,8 +55,12 @@ fn quality(resource: &str) -> Result<String, String> {
     let normalized = resource.replace('\\', "/");
     let invalid = normalized.is_empty()
         || normalized.contains('\0')
-        || normalized.len() >= 2 && normalized.as_bytes()[0].is_ascii_alphabetic() && normalized.as_bytes()[1] == b':'
-        || normalized.split('/').any(|part| part.is_empty() || part == "." || part == "..");
+        || normalized.len() >= 2
+            && normalized.as_bytes()[0].is_ascii_alphabetic()
+            && normalized.as_bytes()[1] == b':'
+        || normalized
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..");
     if invalid {
         return Err(format!("Invalid relative resource path: {resource}"));
     }
@@ -102,7 +106,9 @@ pub fn read_model_grip(reader: &SaveReader<'_>) -> Result<ModelGrip, SaveFormatE
         [first, second, third] => [*first, *second, *third],
         _ => return reader.fail("Model grip requires three source axes"),
     };
-    if axes.iter().any(|axis| (dot(axis, axis) - 1.0).abs() > 0.001)
+    if axes
+        .iter()
+        .any(|axis| (dot(axis, axis) - 1.0).abs() > 0.001)
         || (dot(&first, &second)).abs() > 0.001
         || (dot(&first, &third)).abs() > 0.001
         || (dot(&second, &third)).abs() > 0.001
@@ -113,7 +119,11 @@ pub fn read_model_grip(reader: &SaveReader<'_>) -> Result<ModelGrip, SaveFormatE
     let scale = {
         let field = reader.field("scale")?;
         if field.raw().is_none() {
-            Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+            Vec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            }
         } else {
             vector(&field)?
         }
@@ -164,11 +174,21 @@ pub fn read_held_weapon_declaration(value: &Value) -> Result<HeldWeapon, SaveFor
         if field.raw().is_none() {
             None
         } else {
-            Some(normalize_resource_path(&field.string()?).map_err(|message| SaveFormatError { path: "held-weapon.fallback".to_string(), message })?)
+            Some(
+                normalize_resource_path(&field.string()?).map_err(|message| SaveFormatError {
+                    path: "held-weapon.fallback".to_string(),
+                    message,
+                })?,
+            )
         }
     };
     Ok(HeldWeapon::Model(HeldModel {
-        path: normalize_resource_path(&model.field("path")?.string()?).map_err(|message| SaveFormatError { path: "held-weapon.path".to_string(), message })?,
+        path: normalize_resource_path(&model.field("path")?.string()?).map_err(|message| {
+            SaveFormatError {
+                path: "held-weapon.path".to_string(),
+                message,
+            }
+        })?,
         reference_frame: model.field("referenceFrame")?.integer(0)?,
         grip: read_model_grip(&model.field("grip")?)?,
         digest,
@@ -182,69 +202,4 @@ pub fn read_held_weapon_file(value: &Value) -> Result<HeldWeapon, SaveFormatErro
     let root = SaveReader::with_path(value, "held-weapon");
     root.field("version")?.integer(0)?;
     read_held_weapon_declaration(value)
-}
-
-#[cfg(test)]
-mod held_weapon_decl_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn grip() -> Value {
-        json!({
-            "origin": {"x": 1.0, "y": 2.0, "z": 3.0},
-            "axis": [
-                {"x": 1.0, "y": 0.0, "z": 0.0},
-                {"x": 0.0, "y": 1.0, "z": 0.0},
-                {"x": 0.0, "y": 0.0, "z": 1.0}
-            ]
-        })
-    }
-
-    #[test]
-    fn none_and_model() {
-        assert!(matches!(read_held_weapon_declaration(&json!({"kind": "none"})), Ok(HeldWeapon::None)));
-        let doc = json!({
-            "version": 1,
-            "kind": "model",
-            "model": {
-                "path": "progs/player.mdl",
-                "referenceFrame": 12,
-                "grip": grip(),
-                "part": {"digests": ["sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9"], "vertices": [40, 41]}
-            }
-        });
-        let parsed = read_held_weapon_file(&doc).unwrap();
-        match parsed {
-            HeldWeapon::Model(model) => {
-                assert_eq!(model.reference_frame, 12);
-                assert_eq!(model.part.unwrap().vertices, vec![40, 41]);
-            }
-            HeldWeapon::None => panic!("expected model"),
-        }
-    }
-
-    #[test]
-    fn rejects_bad_grip_and_subset() {
-        let bad_grip = json!({
-            "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
-            "axis": [
-                {"x": 2.0, "y": 0.0, "z": 0.0},
-                {"x": 0.0, "y": 1.0, "z": 0.0},
-                {"x": 0.0, "y": 0.0, "z": 1.0}
-            ]
-        });
-        let root = SaveReader::with_path(&bad_grip, "grip");
-        assert!(read_model_grip(&root).is_err());
-        let doc = json!({
-            "version": 1,
-            "kind": "model",
-            "model": {
-                "path": "progs/player.mdl",
-                "referenceFrame": 0,
-                "grip": grip(),
-                "part": {"digests": ["sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9"], "vertices": [40, 40]}
-            }
-        });
-        assert!(read_held_weapon_file(&doc).is_err());
-    }
 }

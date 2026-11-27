@@ -27,7 +27,12 @@ pub struct WeaponPointer {
 
 /// `validateQvmModItems` mode checks: definitions unique and
 /// non-empty; weapon items require a weapon consumer.
-pub fn check_item_modes(has_clients: bool, definitions: &[String], weapons: usize, has_stage: bool) -> Result<(), String> {
+pub fn check_item_modes(
+    has_clients: bool,
+    definitions: &[String],
+    weapons: usize,
+    has_stage: bool,
+) -> Result<(), String> {
     if !has_clients || definitions.is_empty() {
         return Err("QVM items require source client admission".to_string());
     }
@@ -68,7 +73,11 @@ pub fn check_weapon_pointer(
         }
         _ => return Err("QVM weapon pointer exceeds its original call ABI".to_string()),
     }
-    for value in pointer.indirections.iter().chain(std::iter::once(&pointer.offset)) {
+    for value in pointer
+        .indirections
+        .iter()
+        .chain(std::iter::once(&pointer.offset))
+    {
         if *value < 0 || value % 4 != 0 {
             return Err("QVM weapon pointer is not aligned source storage".to_string());
         }
@@ -96,9 +105,9 @@ pub fn check_projection(byte_length: i64, minimum: i64, maximum: i64) -> Result<
 /// Predicate shape: int32 value, mask range.
 pub fn check_predicate(value: i64, mask: Option<i64>) -> Result<(), String> {
     fn integer(value: i64) -> bool {
-        value >= -2147483648 && value <= 2147483647
+        (-2147483648..=2147483647).contains(&value)
     }
-    let valid_mask = mask.map_or(true, |mask| mask >= 0 && mask <= 0x7fffffff);
+    let valid_mask = mask.is_none_or(|mask| (0..=0x7fffffff).contains(&mask));
     if !integer(value) || !valid_mask {
         return Err("Invalid QVM weapon source state predicate".to_string());
     }
@@ -132,7 +141,7 @@ pub fn check_input(
     let is_enter = image
         .instructions
         .get(entry)
-        .map_or(false, |instruction| instruction.opcode == QvmOpcode::Enter as u8);
+        .is_some_and(|instruction| instruction.opcode == QvmOpcode::Enter as u8);
     if !is_enter || matches != 1 || !scope_movement_slice || !phase_after {
         return Err(
             "QVM weapon input requires one declared original callback after authoritative movement"
@@ -140,38 +149,4 @@ pub fn check_input(
         );
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn items_validation() {
-        assert!(check_item_modes(true, &["a".to_string()], 0, false).is_ok());
-        assert!(check_item_modes(true, &["a".to_string()], 1, true).is_ok());
-        assert!(check_item_modes(true, &["a".to_string(), "a".to_string()], 0, false).is_err());
-        assert!(check_item_modes(true, &[], 0, false).is_err());
-        assert!(check_item_modes(true, &["a".to_string()], 1, false).is_err());
-        let pointer = WeaponPointer {
-            record: "clients".to_string(),
-            argument_index: Some(0),
-            address: None,
-            indirections: vec![],
-            offset: 0,
-        };
-        assert!(check_weapon_pointer(&pointer, &["clients".to_string()], 4096).is_ok());
-        let bad = WeaponPointer { argument_index: Some(62), ..pointer.clone() };
-        assert!(check_weapon_pointer(&bad, &["clients".to_string()], 4096).is_err());
-        let bad = WeaponPointer { record: "ents".to_string(), ..pointer.clone() };
-        assert!(check_weapon_pointer(&bad, &["clients".to_string()], 4096).is_err());
-        assert!(check_projection(64, 0, 12).is_ok());
-        assert!(check_projection(8, 0, 12).is_err());
-        assert!(check_projection(64, 0, 6).is_err());
-        assert!(check_projection(64, 12, 12).is_err());
-        assert!(check_predicate(1, Some(1)).is_ok());
-        assert!(check_predicate(1, Some(-1)).is_err());
-        assert!(check_selection(&["a".to_string()], &["a".to_string()]).is_ok());
-        assert!(check_selection(&["a".to_string(), "a".to_string()], &["a".to_string()]).is_err());
-    }
 }

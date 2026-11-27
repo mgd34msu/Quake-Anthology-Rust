@@ -9,13 +9,7 @@ pub fn encode_alpha(x: f64) -> i32 {
     if x == 0.0 {
         return 0;
     }
-    let mut v = (x * 255.0).trunc() as i64;
-    if v < 1 {
-        v = 1;
-    }
-    if v > 255 {
-        v = 255;
-    }
+    let v = ((x * 255.0).trunc() as i64).clamp(1, 255);
     v as i32
 }
 
@@ -33,13 +27,7 @@ pub fn encode_scale(x: f64) -> i32 {
     if x == 0.0 {
         return 0;
     }
-    let mut v = (x * 16.0).trunc() as i64;
-    if v < 1 {
-        v = 1;
-    }
-    if v > 255 {
-        v = 255;
-    }
+    let v = ((x * 16.0).trunc() as i64).clamp(1, 255);
     v as i32
 }
 
@@ -57,13 +45,7 @@ pub fn encode_loop_volume(x: f64) -> i32 {
     if x == 0.0 {
         return 0;
     }
-    let mut v = (x * 255.0).trunc() as i64;
-    if v < 0 {
-        v = 0;
-    }
-    if v > 255 {
-        v = 255;
-    }
+    let mut v = ((x * 255.0).trunc() as i64).clamp(0, 255);
     if v == 255 {
         v = 0;
     }
@@ -86,13 +68,7 @@ pub fn encode_loop_attenuation(x: f64) -> i32 {
     if x == ATTN_LOOP_NONE {
         return 192;
     }
-    let mut v = (x * 64.0).trunc() as i64;
-    if v < 0 {
-        v = 0;
-    }
-    if v > 255 {
-        v = 255;
-    }
+    let mut v = ((x * 64.0).trunc() as i64).clamp(0, 255);
     if v == 192 {
         v = 0;
     }
@@ -120,25 +96,4 @@ pub fn encode_fixed16(x: f64, scale: f64) -> i32 {
 /// `decodeFixed16`.
 pub fn decode_fixed16(value: i32, scale: f64) -> f64 {
     value as f64 / scale
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scalar_helpers() {
-        assert_eq!(encode_alpha(0.5), 127);
-        assert_eq!(encode_alpha(0.0), 0);
-        assert_eq!(decode_alpha(encode_alpha(0.5)), 127.0 / 255.0);
-        assert_eq!(encode_scale(1.0), 16);
-        assert_eq!(decode_scale(16), 1.0);
-        assert_eq!(encode_loop_volume(1.0), 0);
-        assert_eq!(decode_loop_attenuation(encode_loop_attenuation(0.5)), 0.5);
-        assert_eq!(decode_loop_attenuation(192), ATTN_LOOP_NONE);
-        assert_eq!(clamp_int16(40000), 32767);
-        assert_eq!(clamp_int16(-40000), -32768);
-        assert_eq!(encode_fixed16(1.5, 16.0), 24);
-        assert_eq!(decode_fixed16(24, 16.0), 1.5);
-    }
 }

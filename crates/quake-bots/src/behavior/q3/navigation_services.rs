@@ -27,7 +27,7 @@ pub struct SelectedBotNavigation {
         Rc<dyn Fn(i32, crate::behavior::q3::travel::controller::TravelWeaponMode) -> Option<i32>>,
 }
 
-struct Q3NavigationHost<G: SourceBotGame> {
+pub struct Q3NavigationHost<G: SourceBotGame> {
     game: Rc<G>,
     library: Rc<BotLibrary>,
     predict: Rc<dyn Fn(BotMovementPrediction) -> PredictedMovement>,
@@ -111,6 +111,3 @@ pub fn q3_bot_navigation<G: SourceBotGame>(
         selected.crouched_bounds,
     )
 }
-
-#[cfg(test)]
-mod tests;

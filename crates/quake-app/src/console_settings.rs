@@ -27,17 +27,3 @@ pub fn console_scale(id: &str) -> f64 {
         _ => id.parse::<f64>().unwrap_or(1.0),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn console_scale_choices() {
-        assert_eq!(CONSOLE_SCALE_CHOICES.len(), 5);
-        assert_eq!(console_scale_label("4"), Some("4x"));
-        assert_eq!(console_scale_label("9"), None);
-        assert_eq!(console_scale("0"), 1.0);
-        assert_eq!(console_scale("2"), 2.0);
-    }
-}

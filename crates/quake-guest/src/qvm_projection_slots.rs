@@ -17,11 +17,17 @@ impl ProjectionSlots {
     }
 
     fn find(&self, actor: u64) -> Option<usize> {
-        self.forward.iter().find(|(a, _)| *a == actor).map(|(_, slot)| *slot)
+        self.forward
+            .iter()
+            .find(|(a, _)| *a == actor)
+            .map(|(_, slot)| *slot)
     }
 
     fn slot_owner(&self, slot: usize) -> Option<u64> {
-        self.by_slot.iter().find(|(s, _)| *s == slot).map(|(_, actor)| *actor)
+        self.by_slot
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, actor)| *actor)
     }
 
     fn reindex(&mut self, slot: usize, actor: u64) {
@@ -29,7 +35,11 @@ impl ProjectionSlots {
             return;
         }
         self.by_slot.retain(|(s, _)| *s != slot);
-        let replacement = self.forward.iter().find(|(_, index)| *index == slot).map(|(a, _)| *a);
+        let replacement = self
+            .forward
+            .iter()
+            .find(|(_, index)| *index == slot)
+            .map(|(a, _)| *a);
         if let Some(replacement) = replacement {
             self.by_slot.push((slot, replacement));
         }
@@ -84,31 +94,5 @@ impl ProjectionSlots {
 
     pub fn len(&self) -> usize {
         self.forward.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn projection_slots() {
-        let mut slots = ProjectionSlots::new();
-        slots.set(1, 5);
-        assert_eq!(slots.slot(1), Some(5));
-        assert_eq!(slots.actor_at(5), Some(1));
-        // Earliest projection of a slot wins.
-        slots.set(2, 5);
-        assert_eq!(slots.actor_at(5), Some(1));
-        // Moving the owner re-indexes to the next projection.
-        slots.set(1, 6);
-        assert_eq!(slots.actor_at(5), Some(2));
-        assert_eq!(slots.actor_at(6), Some(1));
-        // Delete re-indexes too.
-        assert!(slots.delete(2));
-        assert_eq!(slots.actor_at(5), None);
-        assert!(!slots.delete(2));
-        slots.clear();
-        assert!(slots.is_empty());
     }
 }

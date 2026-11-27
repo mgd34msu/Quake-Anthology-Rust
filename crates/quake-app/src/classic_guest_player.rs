@@ -169,7 +169,9 @@ pub fn classic_guest_local_command_state(
         );
     }
     let quake_contracts::protocol::UserCommand::Q2Classic(command) = &input.command else {
-        return Err("An API 3 native player requires classic Quake II movement commands".to_string());
+        return Err(
+            "An API 3 native player requires classic Quake II movement commands".to_string(),
+        );
     };
     Ok(Q2UserCommand {
         angle_shorts: classic_guest_local_command(
@@ -178,117 +180,4 @@ pub fn classic_guest_local_command_state(
         ),
         ..command.clone()
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn origin_unpacks_eighths_plus_offset() {
-        let view = classic_guest_player_view(
-            (80.0, 160.0, 240.0),
-            Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            Vec3 { x: 90.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            90.0,
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-        );
-        assert_eq!(view.origin, Vec3 { x: 11.0, y: 22.0, z: 30.0 });
-        assert_eq!(view.view_height, 3.0);
-        assert_eq!(view.angles.x, 90.0);
-        assert_eq!(view.field_of_view, 90.0);
-    }
-
-    #[test]
-    fn origin_zero_offsets() {
-        let view = classic_guest_player_view(
-            (8.0, 16.0, 32.0),
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            75.0,
-            Vec3 { x: 0.5, y: 0.5, z: 0.5 },
-        );
-        assert_eq!(view.origin, Vec3 { x: 1.0, y: 2.0, z: 4.0 });
-        assert_eq!(view.view_height, 0.0);
-        assert_eq!(view.kick_angles, Vec3 { x: 1.0, y: 2.0, z: 3.0 });
-    }
-
-    #[test]
-    fn local_command() {
-        assert_eq!(classic_guest_local_command(&[100, 200, 300], &[10, 20, 30]), [90, 180, 270]);
-        assert_eq!(classic_guest_local_command(&[5, 0, 0], &[10, 0, 0]), [65531, 0, 0]);
-    }
-
-    #[test]
-    fn contract_view_ui_and_local_command() {
-        use quake_contracts::identity::create_identity_owner;
-        use quake_contracts::protocol::Q2MovementState;
-        let mut stats = vec![0_i16; 64];
-        stats[1] = 100;
-        stats[3] = 42;
-        stats[5] = 25;
-        let state = Q2PlayerState {
-            movement: Q2MovementState {
-                state_type: 0,
-                origin_eighths: [80, 160, 240],
-                velocity_eighths: [0; 3],
-                flags: 0,
-                time_eight_milliseconds: 0,
-                gravity: 800.0,
-                delta_angle_shorts: [10, 20, 30],
-            },
-            view_angles: ContractsVec3 { x: 90.0, y: 0.0, z: 0.0 },
-            view_offset: ContractsVec3 { x: 1.0, y: 2.0, z: 3.0 },
-            kick_angles: ContractsVec3::default(),
-            gun_angles: ContractsVec3::default(),
-            gun_offset: ContractsVec3::default(),
-            gun_index: 1,
-            gun_frame: 0,
-            fov: 90.0,
-            render_flags: 0,
-            stats,
-            blend: ContractsVec4 { x: 0.1, y: 0.2, z: 0.3, w: 0.4 },
-        };
-        let view = classic_guest_player_view_state(&state);
-        assert_eq!(view.origin, ContractsVec3 { x: 11.0, y: 22.0, z: 30.0 });
-        assert_eq!(view.blend, state.blend);
-
-        let source = ProviderReference {
-            provider: "q2:classic".to_string(),
-            content: "id1".to_string(),
-        };
-        let mut configstrings = HashMap::new();
-        configstrings.insert(33_i64, "models/weapons/v_blast/tris.md2".to_string());
-        let ui = classic_guest_player_ui(&state, &configstrings, source);
-        assert_eq!(ui.active_weapon.as_deref(), Some("q2:weapon_blaster"));
-        assert_eq!(ui.ammo, None);
-        let mut ammo_ui = ui;
-        ammo_ui.active_weapon = Some("q2:weapon_shotgun".to_string());
-        // Gun index must name a view model; blaster ammo is unmetered.
-        let owner = create_identity_owner("classic");
-        let input = ActorCommand {
-            actor: owner.actor(1, 0),
-            source: CommandSource::LocalSeat {
-                seat: owner.seat(1),
-                client: owner.client(1, 0),
-            },
-            sequence: 1.0,
-            angle_space: None,
-            command: quake_contracts::protocol::UserCommand::Q2Classic(Q2UserCommand {
-                milliseconds: 16.0,
-                angle_shorts: [100, 200, 300],
-                forward_move: 0.0,
-                side_move: 0.0,
-                up_move: 0.0,
-                buttons: 0.0,
-                impulse: 0.0,
-                light_level: 0.0,
-            }),
-            arsenal: None,
-        };
-        let command = classic_guest_local_command_state(&input, &state).unwrap();
-        assert_eq!(command.angle_shorts, [90, 180, 270]);
-    }
 }

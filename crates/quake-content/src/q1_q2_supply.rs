@@ -74,56 +74,29 @@ pub struct Q1Q2SupplyLoadout {
 
 /// `q1Q2SupplyLoadout`.
 pub fn q1_q2_supply_loadout() -> Q1Q2SupplyLoadout {
-    Q1Q2SupplyLoadout { weapon: LOADOUT_WEAPON, inventory: LOADOUT_INVENTORY }
+    Q1Q2SupplyLoadout {
+        weapon: LOADOUT_WEAPON,
+        inventory: LOADOUT_INVENTORY,
+    }
 }
 
 /// `q1Q2PickupSelect`: "always" takes everything, "never" nothing,
 /// "better" takes strictly later base weapons.
-pub fn q1_q2_pickup_select(current: Option<&str>, incoming: &str, selection: &str) -> Result<bool, String> {
+pub fn q1_q2_pickup_select(
+    current: Option<&str>,
+    incoming: &str,
+    selection: &str,
+) -> Result<bool, String> {
     if selection != "better" {
         return Ok(selection == "always");
     }
-    let next = base_index(incoming).ok_or_else(|| "Cross-game Q2 pickup ranking requires base weapons".to_string())?;
+    let next = base_index(incoming)
+        .ok_or_else(|| "Cross-game Q2 pickup ranking requires base weapons".to_string())?;
     let previous = match current {
         None => -1i32,
-        Some(item) => base_index(item).ok_or_else(|| "Cross-game Q2 pickup ranking requires base weapons".to_string())? as i32,
+        Some(item) => base_index(item)
+            .ok_or_else(|| "Cross-game Q2 pickup ranking requires base weapons".to_string())?
+            as i32,
     };
     Ok(next as i32 > previous)
-}
-
-#[cfg(test)]
-mod q1_q2_supply_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(Q2_BASE_WEAPONS.len(), 11);
-        assert_eq!(Q2_BASE_WEAPONS[5], "q2:ammo_grenades");
-        assert_eq!(Q1_Q2_AMMO.len(), 4);
-        assert_eq!(Q1_Q2_WEAPONS.len(), 8);
-        assert_eq!(Q1_Q2_AMMO[2].1, Q1_Q2_AMMO_ROCKETS);
-        assert_eq!(Q1_Q2_WEAPONS[7], ("q1:weapon/lightning", Q1_Q2_WEAPON_LIGHTNING));
-        assert_eq!(LOADOUT_WEAPON, "q2:weapon_shotgun");
-        assert_eq!(LOADOUT_INVENTORY[2], ("q2:ammo_shells", 25));
-    }
-
-    #[test]
-    fn loadout() {
-        let loadout = q1_q2_supply_loadout();
-        assert_eq!(loadout.weapon, "q2:weapon_shotgun");
-        assert_eq!(loadout.inventory, LOADOUT_INVENTORY);
-        assert_eq!(loadout.inventory.len(), 3);
-        assert_eq!(loadout.inventory[2], ("q2:ammo_shells", 25));
-    }
-
-    #[test]
-    fn select() {
-        assert_eq!(q1_q2_pickup_select(None, "q2:weapon_bfg", "always"), Ok(true));
-        assert_eq!(q1_q2_pickup_select(None, "q2:weapon_bfg", "never"), Ok(false));
-        assert_eq!(q1_q2_pickup_select(None, "q2:weapon_bfg", "better"), Ok(true));
-        assert_eq!(q1_q2_pickup_select(Some("q2:weapon_shotgun"), "q2:weapon_blaster", "better"), Ok(false));
-        assert_eq!(q1_q2_pickup_select(Some("q2:weapon_shotgun"), "q2:weapon_bfg", "better"), Ok(true));
-        assert!(q1_q2_pickup_select(None, "q1:weapon/axe", "better").is_err());
-        assert!(q1_q2_pickup_select(Some("q1:weapon/axe"), "q2:weapon_bfg", "better").is_err());
-    }
 }

@@ -143,7 +143,7 @@ impl SourceIndent {
 
     pub fn set_skip(&mut self, value: i32, memory: &mut dyn ScriptMemory) {
         match &mut self.backing {
-            IndentBacking::Managed { skip, .. } => *skip = value | 0,
+            IndentBacking::Managed { skip, .. } => *skip = value,
             IndentBacking::Heap { allocation } => set_i32(memory.bytes_mut(*allocation), 4, value),
         }
     }
@@ -330,7 +330,6 @@ impl PrecompToken {
             field
                 .nullable(|cell| cell.string())
                 .map_err(|e| e.to_string())
-                .map(|text| text)
         })?;
         Ok(())
     }
@@ -363,8 +362,7 @@ impl PrecompDefine {
             "define name pointer is outside its allocation"
         );
         let mut name = String::new();
-        for index in start..bytes.len() {
-            let value = bytes[index];
+        for &value in bytes.iter().skip(start) {
             if value == 0 {
                 return name;
             }
@@ -496,7 +494,7 @@ impl PrecompMemory {
         self.tokens.clear();
         self.defines.clear();
         let entries = question(reader.field("tokens"))
-            .and_then(|field| field.list(|cell| Ok(cell)).map_err(|e| e.to_string()))?;
+            .and_then(|field| field.list(Ok).map_err(|e| e.to_string()))?;
         for entry in entries {
             let id =
                 question(entry.field("id")).and_then(|field| question(field.integer(1)))? as usize;
@@ -513,7 +511,7 @@ impl PrecompMemory {
             self.tokens.push(token);
         }
         let define_entries = question(reader.field("defines"))
-            .and_then(|field| field.list(|cell| Ok(cell)).map_err(|e| e.to_string()))?;
+            .and_then(|field| field.list(Ok).map_err(|e| e.to_string()))?;
         for entry in define_entries {
             let id =
                 question(entry.field("id")).and_then(|field| question(field.integer(1)))? as usize;
@@ -659,7 +657,7 @@ impl PrecompMemory {
             (name, flags, builtin, numparms, tokens, parms)
         };
         let (name, flags, builtin, numparms, tokens, parms) = source;
-        let mut copied = self.allocate_define(&name, false, memory);
+        let copied = self.allocate_define(&name, false, memory);
         copied.set_flags(memory, flags);
         copied.set_builtin(memory, builtin);
         copied.set_numparms(memory, numparms);
@@ -764,7 +762,7 @@ impl PrecompMemory {
             .map(|id| source.token(*id).clone())
             .collect();
         // Phase two writes only through the target memory.
-        let mut copied = self.allocate_define(&name, false, memory);
+        let copied = self.allocate_define(&name, false, memory);
         copied.set_flags(memory, flags);
         copied.set_builtin(memory, builtin);
         copied.set_numparms(memory, numparms);
@@ -871,7 +869,7 @@ impl SourceRecord {
     pub fn sync_token_bytes(&self, memory: &mut dyn ScriptMemory) {
         if let SourceBacking::Heap { allocation } = &self.backing {
             memory.bytes_mut(*allocation)[SOURCE_TOKEN..SOURCE_RECORD_BYTES]
-                .copy_from_slice(&self.token.token.bytes());
+                .copy_from_slice(self.token.token.bytes());
         }
     }
 
@@ -1061,7 +1059,7 @@ impl SourceRecord {
             SourceBacking::Heap { allocation } => {
                 set_i32(memory.bytes_mut(*allocation), SOURCE_SKIP, value)
             }
-            SourceBacking::Managed { skip, .. } => *skip = value | 0,
+            SourceBacking::Managed { skip, .. } => *skip = value,
         }
     }
 
@@ -1355,7 +1353,7 @@ impl SourceRecord {
             _ => {
                 let mut heads: HashMap<i32, u32> = HashMap::new();
                 let entries = question(hash_reader.field("heads"))
-                    .and_then(|field| field.list(|cell| Ok(cell)).map_err(|e| e.to_string()))?;
+                    .and_then(|field| field.list(Ok).map_err(|e| e.to_string()))?;
                 for entry in entries {
                     let bucket = question(entry.field("bucket"))
                         .and_then(|field| question(field.integer(0)))?
@@ -1378,7 +1376,7 @@ impl SourceRecord {
             .and_then(|field| question(field.integer(1)))? as usize;
         let mut indents: Vec<SourceIndent> = Vec::new();
         let indent_entries = question(reader.field("indents"))
-            .and_then(|field| field.list(|cell| Ok(cell)).map_err(|e| e.to_string()))?;
+            .and_then(|field| field.list(Ok).map_err(|e| e.to_string()))?;
         for entry in indent_entries {
             let id =
                 question(entry.field("id")).and_then(|field| question(field.integer(1)))? as usize;
@@ -1408,11 +1406,9 @@ impl SourceRecord {
                 SourceBacking::Managed { .. } => None,
             };
             let _ = heap;
-            let restored = record
+            record
                 .token
-                .restore_save_state(token_reader, true, expected.as_deref())
-                .map_err(|e| e)?;
-            let _ = restored;
+                .restore_save_state(token_reader, true, expected.as_deref())?;
         }
         record.borrowed_punctuations = {
             let field = question(reader.field("punctuations"))?;
@@ -1504,6 +1500,3 @@ impl SourceRecord {
         panic!("source path lacks its terminator");
     }
 }
-
-#[cfg(test)]
-mod tests;

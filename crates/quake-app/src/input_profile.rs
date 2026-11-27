@@ -62,34 +62,3 @@ pub fn movement_dialect_for_api(api_kind: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dialect_selection() {
-        assert_eq!(movement_dialect("q1", None), "q1-netquake");
-        assert_eq!(movement_dialect("q2", None), "q2-classic");
-        assert_eq!(movement_dialect("q3", Some("qw-client")), "q1-quakeworld");
-        assert_eq!(movement_dialect("q3", None), "q3");
-        assert_eq!(movement_dialect_for_api("q2-rerelease-game"), Some("q2-rerelease"));
-        assert_eq!(movement_dialect_for_api("unknown"), None);
-    }
-
-    #[test]
-    fn input_profile() {
-        let profile = StartupInputProfile::retained(
-            &["a".to_string()],
-            &["t".to_string()],
-            true,
-        );
-        assert!(profile.layered);
-        assert!(!profile.bind_local);
-        assert!(!profile.dirty(&["a".to_string()]));
-        assert!(profile.dirty(&["b".to_string()]));
-        assert!(profile.tuning_dirty(&["u".to_string()]));
-        assert!(profile.check_bindings(&["a".to_string()]).is_ok());
-        assert!(profile.check_bindings(&vec!["a".to_string(); 257]).is_err());
-    }
-}

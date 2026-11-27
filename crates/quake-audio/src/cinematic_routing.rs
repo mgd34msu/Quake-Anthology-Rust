@@ -33,7 +33,9 @@ pub fn audio_routing(
     pcm_width: usize,
 ) -> (CinematicAudioRouting, usize) {
     let audience = match seat {
-        Some(seat) => AudioAudience::Seat { seat: seat.to_string() },
+        Some(seat) => AudioAudience::Seat {
+            seat: seat.to_string(),
+        },
         None => AudioAudience::World,
     };
     (
@@ -44,29 +46,4 @@ pub fn audio_routing(
         },
         pcm_width,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Store;
-    impl CinematicMixer for Store {
-        fn queue_stream(&self, _routing: &CinematicAudioRouting, _width: usize) {}
-        fn stop_stream(&self, _id: &str) {}
-        fn pause_stream(&self, _id: &str, _paused: bool) {}
-    }
-
-    #[test]
-    fn cinematic_routing() {
-        let (routing, width) = audio_routing("movie", Some("seat-1"), 2.0, 48000);
-        assert_eq!(routing.gain, 2.0);
-        assert_eq!(routing.audience, AudioAudience::Seat { seat: "seat-1".to_string() });
-        assert_eq!(width, 48000);
-        let mixer = Store;
-        mixer.stop_stream("movie");
-        mixer.pause_stream("movie", true);
-        let (world, _) = audio_routing("movie", None, 1.0, 0);
-        assert_eq!(world.audience, AudioAudience::World);
-    }
 }

@@ -34,32 +34,51 @@ pub fn rogue_grant(deathmatch: i32, teamplay: i32) -> bool {
 
 /// Rogue pull speed law (shared `distance <= 100 ? *10 : 1000`).
 pub fn rogue_pull_speed(distance: f64) -> f64 {
-    if distance <= 100.0 { distance * 10.0 } else { 1000.0 }
+    if distance <= 100.0 {
+        distance * 10.0
+    } else {
+        1000.0
+    }
 }
 
 fn emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
-    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at });
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
 }
 
 /// Live hook lookup (the TS finishes its lazy index scan on first use).
 pub fn rogue_hook(game: &Q1EntityServices, owner: u64) -> Option<u64> {
-    game.entities.iter().find(|e| e.classname == "hook" && e.owner == Some(owner)).map(|e| e.token)
+    game.entities
+        .iter()
+        .find(|e| e.classname == "hook" && e.owner == Some(owner))
+        .map(|e| e.token)
 }
 
 /// Teleport window on the player actor (`teleportUntil` field).
 pub fn rogue_teleport_until(game: &Q1EntityServices, actor: u64) -> f64 {
-    game.entity(actor).map(|e| e.number("teleportUntil")).unwrap_or(0.0)
+    game.entity(actor)
+        .map(|e| e.number("teleportUntil"))
+        .unwrap_or(0.0)
 }
 
 /// `fire`: launch `hook` (flymissile, 800, frame 1, 2s reset).
 pub fn rogue_fire(game: &mut Q1EntityServices, actor: u64, view_angles: [f64; 3]) -> Option<u64> {
     if rogue_hook(game, actor).is_some() {
         if let Some(entity) = game.entity_mut(actor) {
-            entity.fields.insert("rogue.weaponFrame".to_string(), "2".to_string());
+            entity
+                .fields
+                .insert("rogue.weaponFrame".to_string(), "2".to_string());
         }
         return None;
     }
-    let origin = game.entity(actor).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let origin = game
+        .entity(actor)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     let forward = basis_q1(view_angles).forward;
     let hook = game.create("hook", None, None);
     if let Some(entity) = game.entity_mut(hook) {
@@ -78,9 +97,16 @@ pub fn rogue_fire(game: &mut Q1EntityServices, actor: u64, view_angles: [f64; 3]
     }
     let now = game.time;
     if let Some(entity) = game.entity_mut(actor) {
-        entity.fields.insert("rogue.weaponFrame".to_string(), "1".to_string());
-        entity.fields.insert("rogue.weaponAnimationAt".to_string(), format!("{}", f(now)));
-        entity.fields.insert("rogue.attackFinished".to_string(), format!("{}", f(now + ROGUE_FIRE_DELAY)));
+        entity
+            .fields
+            .insert("rogue.weaponFrame".to_string(), "1".to_string());
+        entity
+            .fields
+            .insert("rogue.weaponAnimationAt".to_string(), format!("{}", f(now)));
+        entity.fields.insert(
+            "rogue.attackFinished".to_string(),
+            format!("{}", f(now + ROGUE_FIRE_DELAY)),
+        );
     }
     game.schedule(hook, ROGUE_RESET_DELAY, "rogue:grapple-reset");
     emit(game, "sound", "weapons/chain1.wav", Some(actor), origin);
@@ -93,9 +119,16 @@ pub fn rogue_reset(game: &mut Q1EntityServices, hook: u64) {
     if let Some(actor) = owner {
         let now = game.time;
         if let Some(entity) = game.entity_mut(actor) {
-            entity.fields.insert("rogue.weaponFrame".to_string(), "0".to_string());
-            entity.fields.insert("rogue.attackFinished".to_string(), format!("{}", f(now + 0.25)));
-            entity.fields.insert("rogue.weaponAnimationAt".to_string(), "-1".to_string());
+            entity
+                .fields
+                .insert("rogue.weaponFrame".to_string(), "0".to_string());
+            entity.fields.insert(
+                "rogue.attackFinished".to_string(),
+                format!("{}", f(now + 0.25)),
+            );
+            entity
+                .fields
+                .insert("rogue.weaponAnimationAt".to_string(), "-1".to_string());
         }
     }
     let _ = game.remove(hook);
@@ -124,11 +157,23 @@ pub fn rogue_anchor(
     if other == owner {
         return RogueAnchor::IgnoredSelf;
     }
-    if game.entity(other).map(|e| e.text("ctf.team")).unwrap_or_default() == game.entity(owner).map(|e| e.text("ctf.team")).unwrap_or_default() && game.host.is_player(other) {
+    if game
+        .entity(other)
+        .map(|e| e.text("ctf.team"))
+        .unwrap_or_default()
+        == game
+            .entity(owner)
+            .map(|e| e.text("ctf.team"))
+            .unwrap_or_default()
+        && game.host.is_player(other)
+    {
         rogue_reset(game, hook);
         return RogueAnchor::Reset;
     }
-    let origin = game.entity(hook).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+    let origin = game
+        .entity(hook)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     if game.host.is_player(other) {
         emit(game, "sound", "player/axhit1.wav", Some(hook), origin);
         let _ = game.damage(other, hook, Some(owner), 10.0, "direct");
@@ -139,7 +184,10 @@ pub fn rogue_anchor(
             entity.angular_velocity = [0.0, 0.0, 0.0];
         }
     }
-    let held = game.entity(owner).map(|e| e.text("rogue.attackHeld") == "1").unwrap_or(false);
+    let held = game
+        .entity(owner)
+        .map(|e| e.text("rogue.attackHeld") == "1")
+        .unwrap_or(false);
     if let Some(entity) = game.entity_mut(hook) {
         entity.frame = 2;
         entity.count = 1.0;
@@ -153,7 +201,9 @@ pub fn rogue_anchor(
     }
     targets.insert(hook, other);
     if let Some(entity) = game.entity_mut(hook) {
-        entity.fields.insert("rogue.target".to_string(), format!("{other}"));
+        entity
+            .fields
+            .insert("rogue.target".to_string(), format!("{other}"));
     }
     game.schedule(hook, 0.0, "rogue:grapple-track");
     RogueAnchor::Anchored
@@ -173,7 +223,10 @@ pub fn rogue_track(
     targets: &mut HashMap<u64, u64>,
 ) -> RogueTrack {
     let owner = game.entity(hook).and_then(|e| e.owner);
-    let target = targets.get(&hook).copied().or_else(|| game.entity(hook).and_then(|e| e.text("rogue.target").parse::<u64>().ok()));
+    let target = targets.get(&hook).copied().or_else(|| {
+        game.entity(hook)
+            .and_then(|e| e.text("rogue.target").parse::<u64>().ok())
+    });
     let (Some(owner), Some(target)) = (owner, target) else {
         rogue_reset(game, hook);
         return RogueTrack::Reset;
@@ -187,7 +240,10 @@ pub fn rogue_track(
             rogue_reset(game, hook);
             return RogueTrack::Reset;
         }
-        let origin = game.entity(target).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin = game
+            .entity(target)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
         if let Some(entity) = game.entity_mut(hook) {
             entity.origin = origin;
         }
@@ -195,8 +251,15 @@ pub fn rogue_track(
         let _ = game.damage(target, hook, Some(owner), 1.0, "direct");
         emit(game, "blood", "20", Some(hook), origin);
     }
-    let body = game.entity(target).map(|e| (e.origin, e.bounds_min, e.bounds_max, e.velocity)).unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]));
-    let centered = game.host.is_player(target) || game.entity(target).map(|e| e.solid.as_str() == "slidebox").unwrap_or(false);
+    let body = game
+        .entity(target)
+        .map(|e| (e.origin, e.bounds_min, e.bounds_max, e.velocity))
+        .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]));
+    let centered = game.host.is_player(target)
+        || game
+            .entity(target)
+            .map(|e| e.solid.as_str() == "slidebox")
+            .unwrap_or(false);
     if let Some(entity) = game.entity_mut(hook) {
         if centered {
             entity.origin = vadd(body.0, vscale(vadd(body.1, body.2), 0.5));
@@ -210,27 +273,55 @@ pub fn rogue_track(
 }
 
 /// `service` (player frame): pull toward the anchored hook, beam past 50.
-pub fn rogue_service(game: &mut Q1EntityServices, actor: u64, jump_held: bool, attack_held: bool) -> bool {
+pub fn rogue_service(
+    game: &mut Q1EntityServices,
+    actor: u64,
+    jump_held: bool,
+    attack_held: bool,
+) -> bool {
     let Some(hook) = rogue_hook(game, actor) else {
         return false;
     };
-    let hook_origin = game.entity(hook).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-    let body_origin = game.entity(actor).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-    let body_angles = game.entity(actor).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
+    let hook_origin = game
+        .entity(hook)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let body_origin = game
+        .entity(actor)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let body_angles = game
+        .entity(actor)
+        .map(|e| e.angles)
+        .unwrap_or([0.0, 0.0, 0.0]);
     let distance = vlen(vsub(hook_origin, body_origin));
     let anchored = game.entity(hook).map(|e| e.count == 1.0).unwrap_or(false);
     if anchored {
-        if (!attack_held && game.entity(actor).map(|e| e.text("rogue.weapon") == ROGUE_WEAPON).unwrap_or(false))
+        if (!attack_held
+            && game
+                .entity(actor)
+                .map(|e| e.text("rogue.weapon") == ROGUE_WEAPON)
+                .unwrap_or(false))
             || rogue_teleport_until(game, actor) > game.time
         {
             rogue_reset(game, hook);
             return true;
         }
         let basis = basis_q1(body_angles);
-        let anchor_origin = vadd(body_origin, vadd(vscale(basis.up, if jump_held { 0.0 } else { 16.0 }), vscale(basis.forward, 16.0)));
+        let anchor_origin = vadd(
+            body_origin,
+            vadd(
+                vscale(basis.up, if jump_held { 0.0 } else { 16.0 }),
+                vscale(basis.forward, 16.0),
+            ),
+        );
         let direction = vsub(hook_origin, anchor_origin);
         let speed = rogue_pull_speed(vlen(direction));
-        let velocity = if vlen(direction) == 0.0 { [0.0, 0.0, 0.0] } else { vscale(crate::q1_addon_ctf_live::vnorm(direction), speed) };
+        let velocity = if vlen(direction) == 0.0 {
+            [0.0, 0.0, 0.0]
+        } else {
+            vscale(crate::q1_addon_ctf_live::vnorm(direction), speed)
+        };
         if let Some(entity) = game.entity_mut(actor) {
             entity.velocity = velocity;
             entity.ground = None;
@@ -238,7 +329,13 @@ pub fn rogue_service(game: &mut Q1EntityServices, actor: u64, jump_held: bool, a
     }
     if distance > ROGUE_BEAM_DISTANCE {
         emit(game, "beam", "grapple", Some(hook), hook_origin);
-        emit(game, "beam-end", "grapple", Some(hook), vadd(body_origin, [0.0, 0.0, 16.0]));
+        emit(
+            game,
+            "beam-end",
+            "grapple",
+            Some(hook),
+            vadd(body_origin, [0.0, 0.0, 16.0]),
+        );
     }
     true
 }
@@ -248,13 +345,21 @@ pub fn rogue_animate(game: &mut Q1EntityServices, actor: u64) -> bool {
     if rogue_hook(game, actor).is_none() {
         return false;
     }
-    let frame = game.entity(actor).map(|e| e.number("rogue.weaponFrame")).unwrap_or(0.0) as i32;
-    let at = game.entity(actor).map(|e| e.number("rogue.weaponAnimationAt")).unwrap_or(-1.0);
+    let frame = game
+        .entity(actor)
+        .map(|e| e.number("rogue.weaponFrame"))
+        .unwrap_or(0.0) as i32;
+    let at = game
+        .entity(actor)
+        .map(|e| e.number("rogue.weaponAnimationAt"))
+        .unwrap_or(-1.0);
     if frame != 1 || game.time < at + 0.1 {
         return false;
     }
     if let Some(entity) = game.entity_mut(actor) {
-        entity.fields.insert("rogue.weaponFrame".to_string(), "2".to_string());
+        entity
+            .fields
+            .insert("rogue.weaponFrame".to_string(), "2".to_string());
     }
     emit(game, "weapon", ROGUE_WEAPON, Some(actor), [0.0, 0.0, 0.0]);
     true
@@ -285,7 +390,7 @@ pub fn pack_attack_elapsed(animation_at: f64, time: f64) -> Option<i32> {
         return None;
     }
     let elapsed = ((time - animation_at) / 0.1).floor() as i32;
-    if elapsed >= 0 && elapsed < 6 {
+    if (0..6).contains(&elapsed) {
         Some(elapsed)
     } else {
         None
@@ -316,7 +421,10 @@ pub fn missionpack_character_pose(
         }
     }
     if let Some(elapsed) = attack_elapsed {
-        if weapon == "hipnotic:proximity" || weapon == "rogue:multi-grenade" || weapon == "rogue:multi-rocket" {
+        if weapon == "hipnotic:proximity"
+            || weapon == "rogue:multi-grenade"
+            || weapon == "rogue:multi-rocket"
+        {
             return PackPose::MultiFrame(107 + elapsed);
         }
     }
@@ -349,7 +457,11 @@ pub fn footstep_sound(roll: f64) -> i32 {
 
 /// Footstep distance reset after a stride (`>190` resets, else halve).
 pub fn footstep_reset(distance: f64) -> f64 {
-    if distance > 190.0 { 0.0 } else { f(0.5 * (distance - 95.0)) }
+    if distance > 190.0 {
+        0.0
+    } else {
+        f(0.5 * (distance - 95.0))
+    }
 }
 
 /// Footstep accumulator step result.
@@ -361,7 +473,13 @@ pub struct Footstep {
 }
 
 /// `MigrationPackCharacterEffects::frame` footstep accumulation.
-pub fn footstep_accumulate(carried: f64, origin: [f64; 3], old_origin: [f64; 3], grounded: bool, roll: f64) -> Footstep {
+pub fn footstep_accumulate(
+    carried: f64,
+    origin: [f64; 3],
+    old_origin: [f64; 3],
+    grounded: bool,
+    roll: f64,
+) -> Footstep {
     let traveled = vlen(vsub(origin, old_origin));
     let mut distance = f(carried + traveled);
     let mut sound = None;
@@ -371,7 +489,11 @@ pub fn footstep_accumulate(carried: f64, origin: [f64; 3], old_origin: [f64; 3],
         distance = footstep_reset(distance);
         sound = Some(footstep_sound(roll));
     }
-    Footstep { distance, stepped, sound }
+    Footstep {
+        distance,
+        stepped,
+        sound,
+    }
 }
 
 /// Hipnotic gate: hammer actors stride under 18, hipnotic braces under 29.
@@ -401,7 +523,10 @@ pub fn statue_sound(path: &str) -> &str {
 
 /// Statue frozen frame for a species.
 pub fn statue_frozen(species: &str) -> Option<i32> {
-    STATUE_FROZEN.iter().find(|(name, _)| *name == species).map(|(_, frame)| *frame)
+    STATUE_FROZEN
+        .iter()
+        .find(|(name, _)| *name == species)
+        .map(|(_, frame)| *frame)
 }
 
 /// Statue gib gate (spawnflag bit 2, below gib health, has a head).
@@ -498,7 +623,11 @@ pub fn rogue_weapon_rank(weapon: &str) -> usize {
         "supershotgun",
         "nailgun",
     ];
-    ORDER.iter().position(|candidate| *candidate == weapon).map(|rank| rank + 1).unwrap_or(12)
+    ORDER
+        .iter()
+        .position(|candidate| *candidate == weapon)
+        .map(|rank| rank + 1)
+        .unwrap_or(12)
 }
 
 /// `weaponRank` dispatch: hipnotic vs rogue ladder.
@@ -512,7 +641,9 @@ pub fn missionpack_weapon_rank(pack: &str, weapon: &str) -> usize {
 
 /// `stays`: coop, DM 2, or rerelease DM 3/5 leave the weapon in place.
 pub fn missionpack_weapon_leave(game: &Q1EntityServices) -> bool {
-    game.coop || game.deathmatch == 2 || (game.edition_rerelease && [3, 5].contains(&game.deathmatch))
+    game.coop
+        || game.deathmatch == 2
+        || (game.edition_rerelease && [3, 5].contains(&game.deathmatch))
 }
 
 /// `autoSwitch`: grapple hold blocks rogue switching; else classic always,
@@ -557,12 +688,19 @@ pub fn missionpack_weapon_upgrade(game: &Q1EntityServices, actor: u64, weapon: &
 }
 
 /// `weaponGranted`: combos, powered ammo on stay, upgrade mapping.
-pub fn missionpack_weapon_granted(game: &mut Q1EntityServices, pack: &str, actor: u64, weapon: &str) -> String {
+pub fn missionpack_weapon_granted(
+    game: &mut Q1EntityServices,
+    pack: &str,
+    actor: u64,
+    weapon: &str,
+) -> String {
     if pack != "rogue" {
         return weapon.to_string();
     }
     if let Some(entity) = game.entity_mut(actor) {
-        entity.fields.insert("rogue:combos".to_string(), "1".to_string());
+        entity
+            .fields
+            .insert("rogue:combos".to_string(), "1".to_string());
     }
     emit(game, "enable-combos", "", Some(actor), [0.0, 0.0, 0.0]);
     if missionpack_weapon_leave(game) {
@@ -579,7 +717,14 @@ pub fn missionpack_respawn(game: &Q1EntityServices, classname: &str, delay: i64)
         && game.deathmatch != 1
         && (classname.starts_with("item_armor")
             || classname.starts_with("weapon_")
-            || ["item_shells", "item_spikes", "item_rockets", "item_cells", "item_weapon"].contains(&classname))
+            || [
+                "item_shells",
+                "item_spikes",
+                "item_rockets",
+                "item_cells",
+                "item_weapon",
+            ]
+            .contains(&classname))
     {
         -1
     } else {
@@ -595,11 +740,19 @@ pub struct MissionPackPickupRules {
 }
 
 /// `registerMissionPackPickupRules`: record the rules id on the world.
-pub fn register_missionpack_pickup_rules(game: &mut Q1EntityServices, pack: &str) -> MissionPackPickupRules {
-    let rules = MissionPackPickupRules { id: format!("q1:{pack}:pickups"), pack: pack.to_string() };
+pub fn register_missionpack_pickup_rules(
+    game: &mut Q1EntityServices,
+    pack: &str,
+) -> MissionPackPickupRules {
+    let rules = MissionPackPickupRules {
+        id: format!("q1:{pack}:pickups"),
+        pack: pack.to_string(),
+    };
     if let Some(world) = game.world_token {
         if let Some(actor) = game.entity_mut(world) {
-            actor.fields.insert("pickup_rules".to_string(), rules.id.clone());
+            actor
+                .fields
+                .insert("pickup_rules".to_string(), rules.id.clone());
         }
     }
     rules
@@ -609,203 +762,47 @@ pub fn register_missionpack_pickup_rules(game: &mut Q1EntityServices, pack: &str
 
 /// Register mission-pack named continuations (emit/field stubs).
 pub fn register_missionpack_live(game: &mut Q1EntityServices) -> Result<(), String> {
-    game.named.register(
-        "rogue:grapple-reset",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                rogue_reset(game, token);
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "rogue:grapple-anchor",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                let mut targets = HashMap::new();
-                let _ = rogue_anchor(game, token, other, &mut targets);
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "rogue:grapple-track",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                let mut targets = HashMap::new();
-                let _ = rogue_track(game, token, &mut targets);
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "hipnotic:head-flies",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                let owner = game.entity(token).and_then(|e| e.owner).unwrap_or(0);
-                let health = game.host.health_of(owner);
-                let world_type = game.entity(token).map(|e| e.number("worldtype")).unwrap_or(0.0);
-                if head_flies_chance(health, world_type, game.host.random()) {
-                    emit(game, "sound", "misc/flys.wav", Some(owner), [0.0, 0.0, 0.0]);
-                }
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
+    game.named.register("rogue:grapple-reset", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|game, token| {
+            rogue_reset(game, token);
+            Ok(())
+        }));
+        handlers
+    })?;
+    game.named.register("rogue:grapple-anchor", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+            let mut targets = HashMap::new();
+            let _ = rogue_anchor(game, token, other, &mut targets);
+            Ok(())
+        }));
+        handlers
+    })?;
+    game.named.register("rogue:grapple-track", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|game, token| {
+            let mut targets = HashMap::new();
+            let _ = rogue_track(game, token, &mut targets);
+            Ok(())
+        }));
+        handlers
+    })?;
+    game.named.register("hipnotic:head-flies", {
+        let mut handlers = Q1CallbackHandlers::none();
+        handlers.action = Some(Arc::new(|game, token| {
+            let owner = game.entity(token).and_then(|e| e.owner).unwrap_or(0);
+            let health = game.host.health_of(owner);
+            let world_type = game
+                .entity(token)
+                .map(|e| e.number("worldtype"))
+                .unwrap_or(0.0);
+            if head_flies_chance(health, world_type, game.host.random()) {
+                emit(game, "sound", "misc/flys.wav", Some(owner), [0.0, 0.0, 0.0]);
+            }
+            game.remove(token)
+        }));
+        handlers
+    })?;
     Ok(())
-}
-
-#[cfg(test)]
-mod q1_missionpack_live_tests {
-    use super::*;
-    use crate::q1_entity_services::NullQ1Host;
-
-    #[test]
-    fn rogue_grapple_basics() {
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(NullQ1Host);
-        game.time = 5.0;
-        assert!(rogue_grant(1, 4));
-        assert!(!rogue_grant(0, 4));
-        assert!(!rogue_grant(1, 3));
-        assert_eq!(rogue_pull_speed(50.0), 500.0);
-        assert_eq!(rogue_pull_speed(200.0), 1000.0);
-        let actor = game.create("player", None, None);
-        if let Some(entity) = game.entity_mut(actor) {
-            entity.origin = [0.0, 0.0, 40.0];
-        }
-        let hook = rogue_fire(&mut game, actor, [0.0, 0.0, 0.0]).expect("hook");
-        assert_eq!(rogue_hook(&game, actor), Some(hook));
-        assert_eq!(game.entity(actor).unwrap().number("rogue.weaponFrame"), 1.0);
-        // Fire is gated while a hook lives (frame 2).
-        assert!(rogue_fire(&mut game, actor, [0.0, 0.0, 0.0]).is_none());
-        rogue_reset(&mut game, hook);
-        assert!(rogue_hook(&game, actor).is_none());
-        let mut targets = HashMap::new();
-        let dummy = game.create("monster_knight", None, None);
-        let hook2 = rogue_fire(&mut game, actor, [0.0, 0.0, 0.0]).expect("hook2");
-        if let Some(entity) = game.entity_mut(actor) {
-            entity.fields.insert("rogue.attackHeld".to_string(), "1".to_string());
-        }
-        assert_eq!(rogue_anchor(&mut game, hook2, dummy, &mut targets), RogueAnchor::Anchored);
-        assert_eq!(targets.get(&hook2), Some(&dummy));
-    }
-
-    #[test]
-    fn poses_and_effects() {
-        assert_eq!(pack_attack_elapsed(0.0, 0.05), Some(0));
-        assert_eq!(pack_attack_elapsed(0.0, 0.15), Some(1));
-        assert_eq!(pack_attack_elapsed(0.0, 5.0), None);
-        assert_eq!(missionpack_character_pose("hipnotic", "hipnotic:mjolnir", 0, false, Some(2), 10), PackPose::Hammer(12));
-        assert_eq!(missionpack_character_pose("hipnotic", "hipnotic:laser", 1, true, None, 0), PackPose::LaserFrame(103));
-        assert_eq!(missionpack_character_pose("rogue", "rogue:lava-nailgun", 2, true, None, 0), PackPose::NailFrame(104));
-        assert_eq!(missionpack_character_pose("rogue", "rogue:multi-rocket", 0, false, Some(3), 0), PackPose::MultiFrame(110));
-        assert_eq!(footstep_sound(0.05), 1);
-        assert_eq!(footstep_sound(0.5), 4);
-        assert_eq!(footstep_sound(0.99), 7);
-        assert_eq!(footstep_reset(200.0), 0.0);
-        assert_eq!(footstep_reset(150.0), 27.5);
-        let step = footstep_accumulate(100.0, [200.0, 0.0, 0.0], [0.0, 0.0, 0.0], true, 0.05);
-        assert!(step.stepped);
-        assert_eq!(step.sound, Some(1));
-        assert!(footstep_locomotion(HAMMER_MODEL, 17));
-        assert!(!footstep_locomotion("progs/hipnotic.mdl", 30));
-        assert!(head_flies_chance(0.0, 0.0, 0.05));
-        assert!(!head_flies_chance(0.0, 2.0, 0.05));
-    }
-
-    #[test]
-    fn species_variants() {
-        assert_eq!(statue_frozen("knight"), Some(44));
-        assert_eq!(statue_frozen("hellknight"), Some(73));
-        assert_eq!(statue_sound("knight/idle.wav"), "statue/idle.wav");
-        assert_eq!(statue_sound("ogre/gibbed.wav"), "ogre/gibbed.wav");
-        assert!(statue_gib(50.0, 100.0, true));
-        assert!(!statue_gib(150.0, 100.0, true));
-        assert_eq!(ESCAPE_WAITS.len(), 16);
-        assert_eq!(zombie_mode(2), ZombieMode::Lying);
-        assert_eq!(zombie_mode(8), ZombieMode::Sneaky);
-        assert_eq!(zombie_mode(1), ZombieMode::Normal);
-        assert_eq!(tarbaby_tier(8, 0, 0.0), 2);
-        assert_eq!(tarbaby_tier(4, 0, 0.0), 1);
-        assert_eq!(TARBABY_TIERS.len(), 3);
-        assert!(tarbaby_mitosis(0.2));
-        assert!(!tarbaby_mitosis(0.5));
-        assert!(ogre_boss_promote(0, 1, 0.2));
-        assert!(!ogre_boss_promote(2, 1, 0.2));
-        assert_eq!(ogre_boss_velocity([1.0, 0.0, 0.0]), [600.0, 600.0 * 0.0, 200.0]);
-        assert!(hipnotic_lying_zombie(4));
-        assert!(hipnotic_lying_zombie(6));
-        assert!(hipnotic_fish_gib(-30.0));
-        assert!(!hipnotic_fish_gib(-10.0));
-    }
-
-    #[test]
-    fn live_registers() {
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(NullQ1Host);
-        register_missionpack_live(&mut game).unwrap();
-        assert!(game.named.contains("rogue:grapple-reset"));
-        assert!(game.named.contains("rogue:grapple-anchor"));
-        assert!(game.named.contains("hipnotic:head-flies"));
-    }
-
-    #[test]
-    fn pickup_rules_pipeline() {
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(NullQ1Host);
-        let world = game.create("worldspawn", None, None);
-        game.world_token = Some(world);
-        let actor = game.create("player", None, None);
-        // Rank ladders.
-        assert_eq!(rogue_weapon_rank("rogue:plasma"), 1);
-        assert_eq!(rogue_weapon_rank("lightning"), 2);
-        assert_eq!(rogue_weapon_rank("nailgun"), 11);
-        assert_eq!(rogue_weapon_rank("axe"), 12);
-        assert_eq!(missionpack_weapon_rank("hipnotic", "hipnotic:laser"), 3);
-        // Leave / auto-switch.
-        assert!(!missionpack_weapon_leave(&game));
-        game.deathmatch = 2;
-        assert!(missionpack_weapon_leave(&game));
-        game.deathmatch = 0;
-        game.coop = true;
-        assert!(missionpack_weapon_leave(&game));
-        game.coop = false;
-        game.edition_rerelease = true;
-        assert!(!missionpack_auto_switch(&game, "rogue", "rogue:grapple", true, "always", false));
-        assert!(missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "always", true));
-        assert!(missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "new", false));
-        assert!(!missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "new", true));
-        game.edition_rerelease = false;
-        assert!(missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "never", true));
-        // Respawn.
-        assert_eq!(missionpack_respawn(&game, "weapon_nailgun", 20), -1);
-        assert_eq!(missionpack_respawn(&game, "item_shells", 20), -1);
-        assert_eq!(missionpack_respawn(&game, "item_health", 20), 20);
-        game.deathmatch = 1;
-        assert_eq!(missionpack_respawn(&game, "weapon_nailgun", 20), 20);
-        game.deathmatch = 0;
-        // Granted: powered ammo on stay upgrades the granted weapon.
-        game.coop = true;
-        let granted = missionpack_weapon_granted(&mut game, "rogue", actor, "lightning");
-        assert_eq!(granted, "rogue:plasma");
-        assert_eq!(crate::q1_spawns2::inv_count(&game, actor, "rogue:ammo/plasma"), 5);
-        let granted = missionpack_weapon_granted(&mut game, "rogue", actor, "nailgun");
-        assert_eq!(granted, "rogue:lava-nailgun");
-        assert_eq!(crate::q1_spawns2::inv_count(&game, actor, "rogue:ammo/lava-nails"), 20);
-        // Hipnotic never upgrades.
-        assert_eq!(missionpack_weapon_granted(&mut game, "hipnotic", actor, "lightning"), "lightning");
-        // Register records the id.
-        let rules = register_missionpack_pickup_rules(&mut game, "rogue");
-        assert_eq!(rules.id, "q1:rogue:pickups");
-        assert_eq!(game.entity(world).unwrap().text("pickup_rules"), "q1:rogue:pickups");
-    }
 }

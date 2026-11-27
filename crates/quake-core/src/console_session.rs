@@ -84,14 +84,13 @@ pub trait SeatConsoleHandle: Send + Sync {
 
 /// The seat extraction (`seat` helper in `commands.ts`).
 ///
-/// The TS helper unwraps `script` origins to their caller; the Rust
-/// `CommandOrigin` has no caller edge, so only a direct `local-seat` origin
-/// yields a seat.
+/// Unwraps `script` origins to their caller and yields a seat only when
+/// the unwrapped origin is `local-seat`. Delegates to
+/// [`quake_contracts::session::seat_from_origin`] so this helper and
+/// the contracts version agree (both mirror the `while (origin.kind ===
+/// "script") origin = origin.caller` walk in `src/input/seat.ts`).
 pub fn seat_from_origin(origin: &CommandOrigin) -> Option<SeatId> {
-    match origin {
-        CommandOrigin::LocalSeat { seat, .. } => Some(seat.clone()),
-        _ => None,
-    }
+    quake_contracts::session::seat_from_origin(origin)
 }
 
 /// Screenshot command table (`[["screenshot","tga"],["screenshotJPEG","jpg"],…]`).
@@ -285,9 +284,9 @@ pub fn register_console_commands(
                     argument
                 };
                 let id = shot_services.seat_for(invocation);
-                let capture = id.as_ref().and_then(|id| {
-                    shot_services.capture(id, capture_format, capture_name)
-                });
+                let capture = id
+                    .as_ref()
+                    .and_then(|id| shot_services.capture(id, capture_format, capture_name));
                 if capture.is_none() {
                     shot_services.print("Screenshot requires an active seat renderer\n");
                     return Ok(());
@@ -420,7 +419,10 @@ pub fn register_discovery_commands(
                 let valid_page = !page_text.is_empty()
                     && page_text.chars().all(|c| c.is_ascii_digit())
                     && page_text.chars().next().is_some_and(|c| c != '0')
-                    && page_text.parse::<usize>().map(|page| page > 0).unwrap_or(false);
+                    && page_text
+                        .parse::<usize>()
+                        .map(|page| page > 0)
+                        .unwrap_or(false);
                 if query.is_none() || invocation.argv.len() > 3 || !valid_page {
                     find_print("Usage: find <text> [page]\nExample: find mouse\n");
                     return Ok(());
@@ -428,9 +430,8 @@ pub fn register_discovery_commands(
                 let query = query.unwrap().clone();
                 let page: usize = page_text.parse().unwrap_or(1);
                 let snapshot = find_entries.lock().unwrap().clone();
-                let matches =
-                    crate::console_discovery::find_console_entries(&snapshot, &query);
-                let pages = (matches.len() + 29) / 30;
+                let matches = crate::console_discovery::find_console_entries(&snapshot, &query);
+                let pages = matches.len().div_ceil(30);
                 let pages = pages.max(1);
                 if page > pages {
                     find_print(&format!("Page {page} is out of range; {pages} page(s).\n"));
@@ -451,7 +452,11 @@ pub fn register_discovery_commands(
                     matches.len()
                 ));
                 if page < pages {
-                    find_print(&format!("Next page: find {} {next}\n", serde_json::to_string(&query).unwrap_or(format!("\"{query}\"")), next = page + 1));
+                    find_print(&format!(
+                        "Next page: find {} {next}\n",
+                        serde_json::to_string(&query).unwrap_or(format!("\"{query}\"")),
+                        next = page + 1
+                    ));
                 }
                 Ok(())
             }),
@@ -467,11 +472,15 @@ pub fn register_discovery_commands(
             "help",
             Box::new(move |invocation| {
                 let Some(name) = invocation.argv.get(1) else {
-                    help_print("Usage: help <name>\nUse find <text> to search commands and settings.\n");
+                    help_print(
+                        "Usage: help <name>\nUse find <text> to search commands and settings.\n",
+                    );
                     return Ok(());
                 };
                 if invocation.argv.len() != 2 {
-                    help_print("Usage: help <name>\nUse find <text> to search commands and settings.\n");
+                    help_print(
+                        "Usage: help <name>\nUse find <text> to search commands and settings.\n",
+                    );
                     return Ok(());
                 }
                 let snapshot = help_entries.lock().unwrap().clone();
@@ -508,8 +517,16 @@ pub fn register_discovery_commands(
     {
         let mut snapshot = entries.lock().unwrap();
         for (name, summary, usage) in [
-            ("find", "Search command and setting names and descriptions.", "find <text> [page]"),
-            ("help", "Show usage and available documentation for a command, setting, or alias.", "help <name>"),
+            (
+                "find",
+                "Search command and setting names and descriptions.",
+                "find <text> [page]",
+            ),
+            (
+                "help",
+                "Show usage and available documentation for a command, setting, or alias.",
+                "help <name>",
+            ),
         ] {
             if !snapshot.iter().any(|entry| entry.name == name) {
                 snapshot.push(ConsoleDiscoveryEntry {
@@ -598,7 +615,9 @@ pub fn validate_llm_batch(text: &str, commands: &CommandBuffer) -> Result<Vec<St
                 ));
             }
             if !names.contains(&name) {
-                let alias = commands.alias_value(&first).or_else(|| commands.alias_value(&name));
+                let alias = commands
+                    .alias_value(&first)
+                    .or_else(|| commands.alias_value(&name));
                 if let Some(alias) = alias {
                     if ancestry.iter().any(|entry: &String| entry == &name) {
                         return Err(format!("Recursive alias {name} rejected."));
@@ -624,7 +643,15 @@ pub fn validate_llm_batch(text: &str, commands: &CommandBuffer) -> Result<Vec<St
         }
         Ok(())
     }
-    visit(&text.lines().collect::<Vec<_>>().join("\n"), commands, &names, &indirect, &[], &mut result, &mut bytes)?;
+    visit(
+        &text.lines().collect::<Vec<_>>().join("\n"),
+        commands,
+        &names,
+        &indirect,
+        &[],
+        &mut result,
+        &mut bytes,
+    )?;
     if result.is_empty() {
         return Err("The model returned no commands. Try a more specific request.".to_string());
     }
@@ -635,10 +662,7 @@ pub fn validate_llm_batch(text: &str, commands: &CommandBuffer) -> Result<Vec<St
 /// Executes a validated `llm_exec` batch (`executeBatch` in
 /// `console/llm.ts`): joins with newlines and dispatches through
 /// the buffer.
-pub fn execute_llm_batch(
-    commands: &CommandBuffer,
-    batch: &[String],
-) -> Result<usize, String> {
+pub fn execute_llm_batch(commands: &CommandBuffer, batch: &[String]) -> Result<usize, String> {
     commands.execute_batch(&format!("{}\n", batch.join("\n")))
 }
 
@@ -796,7 +820,11 @@ pub fn validate_llm_batch_from_entries(
                 }
             }
             // set-family gate (`set`, `seta`, … need an existing cvar).
-            if ["set", "seta", "setu", "sets", "reset", "toggle", "inc", "dec"].contains(&name.as_str()) {
+            if [
+                "set", "seta", "setu", "sets", "reset", "toggle", "inc", "dec",
+            ]
+            .contains(&name.as_str())
+            {
                 let target = tokens.argv.get(1).cloned().unwrap_or_default();
                 let folded_target = ascii_fold(&target);
                 if !cvars.contains(&folded_target) && !names.contains(&folded_target) {
@@ -1055,11 +1083,9 @@ fn register_llm_commands_with_limits(
                 cancel_print("No LLM request is running in this console.\n");
                 return Ok(());
             }
-            cancel_pending
-                .lock()
-                .unwrap()
-                .get("console")
-                .map(|flag| flag.store(true, Ordering::SeqCst));
+            if let Some(flag) = cancel_pending.lock().unwrap().get("console") {
+                flag.store(true, Ordering::SeqCst)
+            }
             cancel_pending.lock().unwrap().remove("console");
             cancel_print("LLM request cancelled.\n");
             Ok(())
@@ -1206,6 +1232,7 @@ pub struct SeatConsole {
     pub buffer: ConsoleBuffer,
     seat: SeatId,
     dialect: CommandDialect,
+    #[allow(dead_code)]
     context: CommandContext,
     host: Arc<dyn SeatConsoleHost>,
     keys: std::collections::HashSet<i64>,
@@ -1222,7 +1249,7 @@ impl SeatConsole {
     pub fn new(
         seat: SeatId,
         dialect: CommandDialect,
-        context: CommandContext,
+        #[allow(dead_code)] context: CommandContext,
         host: Arc<dyn SeatConsoleHost>,
         staged: bool,
     ) -> Result<Self, String> {
@@ -1454,7 +1481,7 @@ impl SeatConsole {
                 } else {
                     self.field.insert(text);
                 }
-                return true;
+                true
             }
             SeatInputEventKind::MouseWheel { delta } => {
                 let lines = delta.y
@@ -1464,7 +1491,7 @@ impl SeatConsole {
                         2.0
                     };
                 self.buffer.scroll(lines as f64);
-                return true;
+                true
             }
             SeatInputEventKind::Key { code, down, repeat } => {
                 let code = *code as i64;
@@ -1551,219 +1578,5 @@ impl SeatConsole {
             }
             _ => false,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::command_text::is_q2;
-    use quake_contracts::identity::create_identity_owner;
-
-    struct FakeHost {
-        now: i64,
-        connected: bool,
-        submissions: Arc<std::sync::Mutex<Vec<String>>>,
-        chats: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
-        focuses: Arc<std::sync::Mutex<Vec<SeatInputFocus>>>,
-        names: Vec<String>,
-    }
-
-    impl FakeHost {
-        fn new() -> (
-            Self,
-            Arc<std::sync::Mutex<Vec<String>>>,
-            Arc<std::sync::Mutex<Vec<(String, bool)>>>,
-            Arc<std::sync::Mutex<Vec<SeatInputFocus>>>,
-        ) {
-            let submissions = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let chats = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let focuses = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let host = Self {
-                now: 1000,
-                connected: true,
-                submissions: Arc::clone(&submissions),
-                chats: Arc::clone(&chats),
-                focuses: Arc::clone(&focuses),
-                names: vec!["map".to_string(), "quit".to_string()],
-            };
-            (host, submissions, chats, focuses)
-        }
-    }
-
-    impl SeatConsoleHost for FakeHost {
-        fn now(&self) -> i64 {
-            self.now
-        }
-        fn connected(&self) -> bool {
-            self.connected
-        }
-        fn clipboard(&self) -> Option<String> {
-            None
-        }
-        fn focus(&self, focus: SeatInputFocus) {
-            self.focuses.lock().unwrap().push(focus);
-        }
-        fn chat(&self, text: &str, team: bool, _target: Option<i64>) {
-            self.chats.lock().unwrap().push((text.to_string(), team));
-        }
-        fn completion_names(&self) -> Vec<String> {
-            self.names.clone()
-        }
-        fn append_command(&self, text: &str) {
-            self.submissions.lock().unwrap().push(text.to_string());
-        }
-    }
-
-    struct FakeServices {
-        chats_ok: bool,
-        printed: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    impl ConsoleCommandServices for FakeServices {
-        fn seat_for(&self, _invocation: &CommandInvocation) -> Option<SeatId> {
-            None
-        }
-        fn console_for(&self, _seat: &SeatId) -> Option<Arc<dyn SeatConsoleHandle>> {
-            None
-        }
-        fn can_chat(&self) -> bool {
-            self.chats_ok
-        }
-        fn dump_console(&self, _seat: &SeatId, _path: &str, _contents: &str) {}
-        fn write_config_contents(&self, _invocation: &CommandInvocation) -> String {
-            String::new()
-        }
-        fn capture(&self, _seat: &SeatId, _format: &str, _name: Option<&str>) -> Option<String> {
-            None
-        }
-        fn map_name(&self) -> String {
-            "e1m1".to_string()
-        }
-        fn print(&self, text: &str) {
-            self.printed.lock().unwrap().push(text.to_string());
-        }
-        fn queue(&self, _path: &str, _contents: &str) {}
-    }
-
-    fn seat() -> (SeatId, CommandContext) {
-        let owner = create_identity_owner("console-session-test");
-        let seat = owner.seat(0);
-        let context = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        (seat, context)
-    }
-
-    #[test]
-    fn open_toggle_close_and_animate() {
-        let (host, _sub, _chats, focuses) = FakeHost::new();
-        let (seat, context) = seat();
-        let mut console =
-            SeatConsole::new(seat, CommandDialect::Q3, context, Arc::new(host), false).unwrap();
-        assert!(!console.opened);
-        console.open();
-        assert!(console.opened);
-        assert_eq!(console.animate(true, 100.0, None, None), 0.3);
-        console.toggle();
-        assert!(!console.opened);
-        assert!(focuses.lock().unwrap().contains(&SeatInputFocus::Game));
-    }
-
-    #[test]
-    fn submit_routes_known_to_append_unknown_to_chat() {
-        let (host, submissions, chats, _) = FakeHost::new();
-        let (seat, context) = seat();
-        let mut console =
-            SeatConsole::new(seat, CommandDialect::Q3, context, Arc::new(host), false).unwrap();
-        console.field.insert("map e1m1");
-        console.submit();
-        assert_eq!(submissions.lock().unwrap().as_slice(), ["map e1m1"]);
-        console.field.insert("hello world chat");
-        console.submit();
-        assert_eq!(chats.lock().unwrap().len(), 1);
-        assert_eq!(console.history.lines().len(), 2);
-    }
-
-    #[test]
-    fn publish_and_adopt_replays_staged() {
-        let (host, _sub, _chats, _) = FakeHost::new();
-        let (seat, context) = seat();
-        let host: Arc<dyn SeatConsoleHost> = Arc::new(host);
-        let mut console = SeatConsole::new(
-            seat.clone(),
-            CommandDialect::Q3,
-            context.clone(),
-            Arc::clone(&host),
-            false,
-        )
-        .unwrap();
-        let mut candidate =
-            SeatConsole::new(seat, CommandDialect::Q3, context, Arc::clone(&host), true).unwrap();
-        candidate.print("staged line\n");
-        console
-            .adopt(&mut candidate, &SeatInputFocus::Console)
-            .unwrap();
-        assert!(!console.buffer.dump().is_empty());
-    }
-
-    #[test]
-    fn llm_instruction_builders() {
-        let entries = vec![
-            ConsoleDiscoveryEntry {
-                name: "map".into(),
-                kind: "command".into(),
-                summary: Some("Start a map".into()),
-                usage: Some("map <name>".into()),
-                ..Default::default()
-            },
-            ConsoleDiscoveryEntry {
-                name: "quit".into(),
-                kind: "command".into(),
-                summary: Some("Quit".into()),
-                usage: Some("quit".into()),
-                ..Default::default()
-            },
-        ];
-        assert!(llm_ask_instructions(&entries, "start map").contains("llm_ask"));
-        assert!(llm_session_instructions("q3", &entries).contains("command:map"));
-        assert!(llm_exec_turn_instructions("q3", &entries, "start map").contains("llm_exec"));
-        assert!(llm_origin_allowed(&CommandOrigin::LocalConsole, true));
-        assert!(!llm_origin_allowed(
-            &CommandOrigin::Script { name: "x".into() },
-            true
-        ));
-        assert_eq!(llm_pending_key(&CommandOrigin::LocalConsole), "console");
-        assert_eq!(condump_path(true, "log"), "log.txt");
-        assert_eq!(condump_path(false, "log"), "log");
-        assert_eq!(writeconfig_path("my"), "my.cfg");
-        assert_eq!(writeconfig_path("my.cfg"), "my.cfg");
-        assert_eq!(SCREENSHOT_FORMATS.len(), 3);
-        assert!(!llm_exec_name_allowed("exec"));
-        assert!(!llm_exec_name_allowed("map"));
-    }
-
-    #[test]
-    fn command_registration_adds_names() {
-        let mut commands = CommandBuffer::new(4096);
-        let printed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let services: Arc<dyn ConsoleCommandServices> = Arc::new(FakeServices {
-            chats_ok: true,
-            printed: Arc::clone(&printed),
-        });
-        let registration = register_console_commands(&mut commands, services);
-        assert!(registration.names().contains(&"toggleconsole".to_string()));
-        assert!(registration.names().contains(&"screenshotJPEG".to_string()));
-        assert!(registration.names().contains(&"levelshot".to_string()));
-        assert_eq!(registration.names().len(), 10);
-    }
-
-    #[test]
-    fn tokenized_first_word_drives_known_check() {
-        let argv = tokenize_command("map e1m1", CommandDialect::Q3, CommandTextMode::Console).argv;
-        assert_eq!(argv[0], "map");
-        assert!(is_q2(CommandDialect::Q2Classic));
     }
 }

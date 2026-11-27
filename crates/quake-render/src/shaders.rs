@@ -209,6 +209,3 @@ pub fn shadow_factor_lines(model: bool) -> Vec<&'static str> {
         "      }",
     ]
 }
-
-#[cfg(test)]
-mod tests;

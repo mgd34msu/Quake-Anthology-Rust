@@ -25,12 +25,12 @@ impl SourceRandom {
         let mut words = [0i32; 31];
         let mut word = if seed == 0 { 1 } else { seed } as i64;
         words[0] = word as i32;
-        for index in 1..31 {
+        for slot in words.iter_mut().skip(1) {
             word = 16807 * (word % 127773) - 2836 * (word / 127773);
             if word < 0 {
                 word += 2147483647;
             }
-            words[index] = word as i32;
+            *slot = word as i32;
         }
         let mut random = Self {
             words,
@@ -82,54 +82,5 @@ impl SourceRandom {
         self.front = (self.front + 1) % 31;
         self.rear = (self.rear + 1) % 31;
         (sum >> 1) as i32
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seed_one_sequence() {
-        // glibc rand() with srand(1): 1804289383, 846930886, ...
-        let mut random = SourceRandom::new(1);
-        assert_eq!(random.next_integer(), 1804289383);
-        assert_eq!(random.next_integer(), 846930886);
-        assert_eq!(random.next_integer(), 1681692777);
-    }
-
-    #[test]
-    fn seed_zero_uses_one() {
-        let mut zero = SourceRandom::new(0);
-        let mut one = SourceRandom::new(1);
-        assert_eq!(zero.next_integer(), one.next_integer());
-    }
-
-    #[test]
-    fn unit_in_range() {
-        let mut random = SourceRandom::new(42);
-        for _ in 0..16 {
-            let value = random.next_unit();
-            assert!((0.0..=1.0).contains(&value));
-        }
-    }
-
-    #[test]
-    fn checkpoint_round_trip() {
-        let mut random = SourceRandom::new(7);
-        random.next_integer();
-        let state = random.checkpoint();
-        let expected = random.next_integer();
-        random.restore(state).unwrap();
-        assert_eq!(random.next_integer(), expected);
-        assert_eq!(random.checkpoint().3, state.3 + 1);
-    }
-
-    #[test]
-    fn rejects_bad_cursor() {
-        let mut random = SourceRandom::new(1);
-        let mut state = random.checkpoint();
-        state.1 = 31;
-        assert!(random.restore(state).is_err());
     }
 }

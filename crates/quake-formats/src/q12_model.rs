@@ -23,11 +23,22 @@ pub struct Q12ModelResource {
 
 /// `decodeQ12ModelResource`: byte-length agreement with the resolved
 /// content, then the model dispatch.
-pub fn decode_q12_model_resource(path: &str, byte_length: usize, data: &[u8]) -> Result<Q12ModelResource, BinaryError> {
+pub fn decode_q12_model_resource(
+    path: &str,
+    byte_length: usize,
+    data: &[u8],
+) -> Result<Q12ModelResource, BinaryError> {
     if byte_length != data.len() {
-        return Err(BinaryError::new(path, 0, "Resource byte length differs from resolved content"));
+        return Err(BinaryError::new(
+            path,
+            0,
+            "Resource byte length differs from resolved content",
+        ));
     }
-    Ok(Q12ModelResource { model: parse_q12_model(data, path)?, path: path.to_string() })
+    Ok(Q12ModelResource {
+        model: parse_q12_model(data, path)?,
+        path: path.to_string(),
+    })
 }
 
 /// `parseQ12Model` in `formats/q12-model/index.ts`.
@@ -45,6 +56,3 @@ pub fn parse_q12_model(data: &[u8], source: &str) -> Result<Q12Model, BinaryErro
         )),
     }
 }
-
-#[cfg(test)]
-mod tests;

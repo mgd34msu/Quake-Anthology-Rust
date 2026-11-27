@@ -125,6 +125,3 @@ pub fn sort_draw_surfs(range: &mut impl SortRange) -> Result<(), String> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

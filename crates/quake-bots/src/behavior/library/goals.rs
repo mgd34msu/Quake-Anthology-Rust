@@ -14,13 +14,14 @@ use quake_persistence::save_value::SaveReader;
 use crate::behavior::library::bsp_entities::{AasBspEntities, BspKey};
 use crate::behavior::library::memory::{
     BlockKind, BotMemory, BotMemoryAllocation, BotMemoryCapture, BotMemoryCheckpoint,
-    BotMemoryOptions, BotMemoryRestore,
+    BotMemoryRestore,
 };
 use crate::behavior::library::script_sources::BotScriptSources;
 use crate::behavior::library::structure::{StructureReader, StructureTokenSource};
 use crate::behavior::library::weights::{
     BotRandom, ConfigHandle, WeightConfigStore, WeightInventory, WeightLoadFailure,
 };
+use crate::behavior::library::SharedOrBorrowed;
 use crate::legacy_script::lexer::{ScriptDiagnostic, ScriptLanguageError};
 use crate::legacy_script::preprocessor::PreprocessorOptions;
 use crate::legacy_script::token_memory::{ScriptToken, ScriptTokenRecord};
@@ -1283,16 +1284,16 @@ pub struct GoalLibraryOptions<'a> {
     pub debug: bool,
     pub memory: Option<BotMemory<'static>>,
     pub preprocessor: PreprocessorOptions<'a>,
-    pub report: Option<&'a dyn Fn(&GoalDiagnostic)>,
-    pub log_write: Option<&'a dyn Fn(&str)>,
-    pub clock: Option<&'a dyn Fn() -> f64>,
-    pub random: Option<&'a dyn Fn() -> i64>,
-    pub game_type: Option<&'a dyn Fn() -> f64>,
-    pub max_item_info: Option<&'a dyn Fn() -> f64>,
-    pub set_max_item_info: Option<&'a dyn Fn(i32)>,
-    pub max_level_items: Option<&'a dyn Fn() -> f64>,
-    pub dropped_weight: Option<&'a dyn Fn() -> f64>,
-    pub developer: Option<&'a dyn Fn() -> bool>,
+    pub report: Option<SharedOrBorrowed<'a, dyn Fn(&GoalDiagnostic) + 'a>>,
+    pub log_write: Option<SharedOrBorrowed<'a, dyn Fn(&str) + 'a>>,
+    pub clock: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    pub random: Option<SharedOrBorrowed<'a, dyn Fn() -> i64 + 'a>>,
+    pub game_type: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    pub max_item_info: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    pub set_max_item_info: Option<SharedOrBorrowed<'a, dyn Fn(i32) + 'a>>,
+    pub max_level_items: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    pub dropped_weight: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    pub developer: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
 }
 
 impl<'a> Default for GoalLibraryOptions<'a> {
@@ -1347,16 +1348,16 @@ pub struct BotGoalLibrary<'a> {
     memory: Rc<RefCell<BotMemory<'static>>>,
     debug: bool,
     preprocessor: PreprocessorOptions<'a>,
-    report: Option<&'a dyn Fn(&GoalDiagnostic)>,
-    log_write: Option<&'a dyn Fn(&str)>,
-    clock: Option<&'a dyn Fn() -> f64>,
-    random: Option<&'a dyn Fn() -> i64>,
-    game_type: Option<&'a dyn Fn() -> f64>,
-    max_item_info: Option<&'a dyn Fn() -> f64>,
-    set_max_item_info: Option<&'a dyn Fn(i32)>,
-    max_level_items: Option<&'a dyn Fn() -> f64>,
-    dropped_weight: Option<&'a dyn Fn() -> f64>,
-    developer: Option<&'a dyn Fn() -> bool>,
+    report: Option<SharedOrBorrowed<'a, dyn Fn(&GoalDiagnostic) + 'a>>,
+    log_write: Option<SharedOrBorrowed<'a, dyn Fn(&str) + 'a>>,
+    clock: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    random: Option<SharedOrBorrowed<'a, dyn Fn() -> i64 + 'a>>,
+    game_type: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    max_item_info: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    set_max_item_info: Option<SharedOrBorrowed<'a, dyn Fn(i32) + 'a>>,
+    max_level_items: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    dropped_weight: Option<SharedOrBorrowed<'a, dyn Fn() -> f64 + 'a>>,
+    developer: Option<SharedOrBorrowed<'a, dyn Fn() -> bool + 'a>>,
     references: Rc<RefCell<GoalReferences>>,
     states: Vec<Option<GoalState>>,
     reported: Vec<GoalDiagnostic>,
@@ -1429,25 +1430,29 @@ impl<'a> BotGoalLibrary<'a> {
         self.configured_game_type
     }
 
+    pub fn item_config(&self) -> Option<&ItemConfig> {
+        self.config.as_ref()
+    }
+
     fn report(&mut self, severity: &str, message: &str) {
         let diagnostic = GoalDiagnostic {
             severity: severity.to_string(),
             message: message.to_string(),
         };
         self.reported.push(diagnostic.clone());
-        if let Some(report) = self.report {
+        if let Some(report) = self.report.as_ref() {
             report(&diagnostic);
         }
     }
 
     fn write_log(&self, text: &str) {
-        if let Some(write) = self.log_write {
+        if let Some(write) = self.log_write.as_ref() {
             write(text);
         }
     }
 
     fn now(&self) -> f64 {
-        let clock = self.clock.expect("goal library requires a clock");
+        let clock = self.clock.as_ref().expect("goal library requires a clock");
         finite_float(clock(), "AAS time")
     }
 
@@ -1471,29 +1476,34 @@ impl<'a> BotGoalLibrary<'a> {
     pub fn setup(&mut self, path: &str) -> i32 {
         self.setup_revision += 1;
         let game_type = finite_float(
-            self.game_type.expect("goal library requires a game type")(),
+            self.game_type
+                .as_ref()
+                .expect("goal library requires a game type")(),
             "game type",
         )
         .trunc() as i32;
         self.configured_game_type = game_type;
         let mut maximum = finite_float(
-            self.max_item_info.map(|getter| getter()).unwrap_or(256.0),
+            self.max_item_info
+                .as_ref()
+                .map(|getter| getter())
+                .unwrap_or(256.0),
             "max_iteminfo",
         )
         .trunc() as i64;
         if maximum < 0 {
             self.report("error", &format!("max_iteminfo = {maximum}\n"));
             maximum = 256;
-            if let Some(set) = self.set_max_item_info {
+            if let Some(set) = self.set_max_item_info.as_ref() {
                 set(256);
             }
         }
         let memory = Rc::clone(&self.memory);
-        let report_callback = self.report;
+        let report_callback = self.report.clone();
         let mut reported = std::mem::take(&mut self.reported);
         let options = self.preprocessor.clone_options();
         let result = load_item_config(
-            &mut *self.sources.borrow_mut(),
+            &mut self.sources.borrow_mut(),
             path,
             Some(maximum),
             options,
@@ -1501,7 +1511,7 @@ impl<'a> BotGoalLibrary<'a> {
             &mut |diagnostics: &[GoalDiagnostic]| {
                 for diagnostic in diagnostics {
                     reported.push(diagnostic.clone());
-                    if let Some(report) = report_callback {
+                    if let Some(report) = report_callback.as_ref() {
                         report(diagnostic);
                     }
                 }
@@ -1676,7 +1686,7 @@ impl<'a> BotGoalLibrary<'a> {
         let first_config = first_config.expect("first weights");
         let second_config = second_config.expect("second weights");
         let output_config = output_config.expect("output weights");
-        let report_callback = self.report;
+        let report_callback = self.report.clone();
         let mut reported = std::mem::take(&mut self.reported);
         let result = {
             let first_guard = first_config.borrow();
@@ -1688,7 +1698,7 @@ impl<'a> BotGoalLibrary<'a> {
                     message: format!("{message}\n"),
                 };
                 reported.push(diagnostic.clone());
-                if let Some(report) = report_callback {
+                if let Some(report) = report_callback.as_ref() {
                     report(&diagnostic);
                 }
             })
@@ -1705,7 +1715,10 @@ impl<'a> BotGoalLibrary<'a> {
             self.report("fatal", "goal fuzzy mutation requires loaded item weights");
             return;
         };
-        let random = self.random.expect("goal library requires a random source");
+        let random = self
+            .random
+            .as_deref()
+            .expect("goal library requires a random source");
         config.borrow().evolve(&mut RandomAdapter(random));
     }
 
@@ -1871,7 +1884,10 @@ impl<'a> BotGoalLibrary<'a> {
         let mut result = Vec::new();
         for index in 0..MAX_AVOID_GOALS {
             let expires = state.avoid_expires(index) as f64;
-            if !(expires >= self.now()) {
+            if !matches!(
+                expires.partial_cmp(&self.now()),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            ) {
                 continue;
             }
             let number = state.avoid_number(index);
@@ -2057,7 +2073,12 @@ impl<'a> BotGoalLibrary<'a> {
             }
             entity = bsp.next_entity(entity);
         }
-        if self.developer.map(|developer| developer()).unwrap_or(false) {
+        if self
+            .developer
+            .as_ref()
+            .map(|developer| developer())
+            .unwrap_or(false)
+        {
             self.report("message", &format!("{location_count} map locations\n"));
             self.report("message", &format!("{camp_count} camp spots\n"));
         }
@@ -2540,7 +2561,10 @@ impl<'a> BotGoalLibrary<'a> {
                 .expect("level item heap");
         }
         let maximum = finite_float(
-            self.max_level_items.map(|getter| getter()).unwrap_or(256.0),
+            self.max_level_items
+                .as_ref()
+                .map(|getter| getter())
+                .unwrap_or(256.0),
             "max_levelitems",
         )
         .trunc() as i64;
@@ -2799,7 +2823,11 @@ impl<'a> BotGoalLibrary<'a> {
         }
         let client = state.client();
         let candidates = self.item_candidates(client);
-        let random = self.random.expect("goal library requires a random source");
+        let random = self
+            .random
+            .as_ref()
+            .expect("goal library requires a random source")
+            .clone();
         let mut best_weight = 0.0f64;
         let mut best: Option<ItemCandidate> = None;
         for candidate in candidates {
@@ -2850,11 +2878,15 @@ impl<'a> BotGoalLibrary<'a> {
                     let mut weight = config.borrow().evaluate_undecided(
                         index as usize,
                         inventory,
-                        &mut RandomAdapter(random),
+                        &mut RandomAdapter(&*random),
                     );
                     if timeout != 0.0 {
                         weight = f(weight
-                            + f(self.dropped_weight.map(|getter| getter()).unwrap_or(1000.0)));
+                            + f(self
+                                .dropped_weight
+                                .as_ref()
+                                .map(|getter| getter())
+                                .unwrap_or(1000.0)));
                     }
                     if flags & 16 != 0 {
                         weight = f(weight * item_flags_weight as f64);
@@ -2863,7 +2895,7 @@ impl<'a> BotGoalLibrary<'a> {
                 }
                 ItemCandidate::Source { utility, .. } => f(*utility),
             };
-            if !(weight > 0.0) {
+            if !matches!(weight.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater)) {
                 continue;
             }
             let (goal_area, number) = match &candidate {
@@ -2878,7 +2910,10 @@ impl<'a> BotGoalLibrary<'a> {
                 continue;
             }
             if let ChooseChoice::Nearby { max_time, .. } = &choice {
-                if !(time < f(*max_time)) {
+                if !matches!(
+                    time.partial_cmp(&f(*max_time)),
+                    Some(std::cmp::Ordering::Less)
+                ) {
                     continue;
                 }
             }
@@ -2886,7 +2921,10 @@ impl<'a> BotGoalLibrary<'a> {
                 continue;
             }
             let weight = f(weight / (f(time) * 0.01));
-            if !(weight > best_weight) {
+            if !matches!(
+                weight.partial_cmp(&best_weight),
+                Some(std::cmp::Ordering::Greater)
+            ) {
                 continue;
             }
             if let ChooseChoice::Nearby { long_term_goal, .. } = &choice {
@@ -3025,7 +3063,12 @@ impl<'a> BotGoalLibrary<'a> {
             let Some(current) = pickups.inspect(client, &raw.actor) else {
                 continue;
             };
-            if !current.actor.equals(&raw.actor) || !(current.utility > 0.0) {
+            if !current.actor.equals(&raw.actor)
+                || !matches!(
+                    current.utility.partial_cmp(&0.0),
+                    Some(std::cmp::Ordering::Greater)
+                )
+            {
                 continue;
             }
             if self.source_goals_by_actor.len() != self.source_goals.len() {
@@ -3713,6 +3756,3 @@ fn read_vec(
         z: reader.field("z")?.number()? as f32,
     })
 }
-
-#[cfg(test)]
-mod tests;

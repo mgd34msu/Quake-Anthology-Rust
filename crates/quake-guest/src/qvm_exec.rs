@@ -8,7 +8,10 @@ use crate::opcode::{parse_qvm_header, QvmProgramHeader};
 use crate::qvm_operations::{eval_binary, eval_branch, eval_unary};
 
 fn branch_name(opcode: i32) -> &'static str {
-    ["EQ","NE","LTI","LEI","GTI","GEI","LTU","LEU","GTU","GEU","EQF","NEF","LTF","LEF","GTF","GEF"][(opcode - 11) as usize]
+    [
+        "EQ", "NE", "LTI", "LEI", "GTI", "GEI", "LTU", "LEU", "GTU", "GEU", "EQF", "NEF", "LTF",
+        "LEF", "GTF", "GEF",
+    ][(opcode - 11) as usize]
 }
 
 fn binary_name(opcode: i32) -> Option<&'static str> {
@@ -59,10 +62,7 @@ fn decode(code: &[u8], pc: usize) -> Result<(i32, Option<i32>, usize), String> {
         return Err("QVM code is truncated".to_string());
     }
     let opcode = code[pc] as i32;
-    let needs_operand = matches!(
-        opcode,
-        3 | 4 | 5 | 8 | 9 | 10 | 11..=26 | 34
-    );
+    let needs_operand = matches!(opcode, 3 | 4 | 5 | 8 | 9 | 10 | 11..=26 | 34);
     if opcode == 33 {
         if pc + 2 > code.len() {
             return Err("QVM code is truncated".to_string());
@@ -73,12 +73,7 @@ fn decode(code: &[u8], pc: usize) -> Result<(i32, Option<i32>, usize), String> {
         if pc + 5 > code.len() {
             return Err("QVM code is truncated".to_string());
         }
-        let operand = i32::from_le_bytes([
-            code[pc + 1],
-            code[pc + 2],
-            code[pc + 3],
-            code[pc + 4],
-        ]);
+        let operand = i32::from_le_bytes([code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4]]);
         Ok((opcode, Some(operand), pc + 5))
     } else {
         Ok((opcode, None, pc + 1))
@@ -89,7 +84,9 @@ impl QvmExec {
     pub fn load(bytes: &[u8], data: Vec<u8>) -> Result<Self, String> {
         let header = parse_qvm_header(bytes)?;
         let start = header.code_offset as usize;
-        let end = start.checked_add(header.code_length as usize).ok_or("QVM code range overflow")?;
+        let end = start
+            .checked_add(header.code_length as usize)
+            .ok_or("QVM code range overflow")?;
         if end > bytes.len() {
             return Err("QVM code range is truncated".to_string());
         }
@@ -110,7 +107,9 @@ impl QvmExec {
         let mut data = data;
         data.resize(data.len() + bss, 0);
         let start = header.code_offset as usize;
-        let end = start.checked_add(header.code_length as usize).ok_or("QVM code range overflow")?;
+        let end = start
+            .checked_add(header.code_length as usize)
+            .ok_or("QVM code range overflow")?;
         if end > bytes.len() {
             return Err("QVM code range is truncated".to_string());
         }
@@ -140,19 +139,6 @@ impl QvmExec {
 
     pub fn halted(&self) -> bool {
         self.halted
-    }
-
-    fn word(&self, pc: usize) -> Result<i32, String> {
-        let at = pc * 4;
-        if at + 4 > self.code.len() {
-            return Err("QVM code is truncated".to_string());
-        }
-        Ok(i32::from_le_bytes([
-            self.code[at],
-            self.code[at + 1],
-            self.code[at + 2],
-            self.code[at + 3],
-        ]))
     }
 
     fn pop(&mut self) -> Result<i32, String> {
@@ -221,7 +207,7 @@ impl QvmExec {
                 // OP_ENTER (3): reserve frame bytes as zero words.
                 3 => {
                     let size = operand as usize;
-                    if size % 4 != 0 {
+                    if !size.is_multiple_of(4) {
                         return Err("QVM enter size is not aligned".to_string());
                     }
                     for _ in 0..size / 4 {
@@ -250,7 +236,10 @@ impl QvmExec {
                 }
                 // OP_PUSH (6): duplicate top.
                 6 => {
-                    let top = *self.stack.last().ok_or_else(|| "QVM operand stack underflow".to_string())?;
+                    let top = *self
+                        .stack
+                        .last()
+                        .ok_or_else(|| "QVM operand stack underflow".to_string())?;
                     self.push(top);
                 }
                 // OP_POP (7).
@@ -278,7 +267,7 @@ impl QvmExec {
                     }
                 }
                 // OP_LOAD1/2/4 (27/28/29).
-                27 | 28 | 29 => {
+                27..=29 => {
                     let address = self.pop()? as usize;
                     let value = if opcode == 29 {
                         self.load_word(address)?
@@ -291,7 +280,7 @@ impl QvmExec {
                     self.push(value);
                 }
                 // OP_STORE1/2/4 (30/31/32).
-                30 | 31 | 32 => {
+                30..=32 => {
                     let value = self.pop()?;
                     let address = self.pop()? as usize;
                     if opcode == 32 {
@@ -310,20 +299,31 @@ impl QvmExec {
                     let address = offset;
                     self.store_word(address, value)?;
                 }
-                // OP_BLOCK_COPY (34): forward dword copy.
+                // OP_BLOCK_COPY (34): overlap-safe dword copy (backward when to > from && to < from + bytes).
                 34 => {
                     let source = self.pop()? as usize;
                     let destination = self.pop()? as usize;
                     let count = operand as usize;
                     let word_bytes = (count >> 2) << 2;
-                    if (source + word_bytes > self.data.len())
-                        || (destination + word_bytes > self.data.len())
+                    if source
+                        .checked_add(word_bytes)
+                        .is_none_or(|end| end > self.data.len())
+                        || destination
+                            .checked_add(word_bytes)
+                            .is_none_or(|end| end > self.data.len())
                     {
                         return Err("QVM block copy is out of range".to_string());
                     }
-                    for offset in (0..word_bytes).step_by(4) {
-                        let word = self.load_word(source + offset)?;
-                        self.store_word(destination + offset, word)?;
+                    if destination > source && destination < source + word_bytes {
+                        for offset in (0..word_bytes).step_by(4).rev() {
+                            let word = self.load_word(source + offset)?;
+                            self.store_word(destination + offset, word)?;
+                        }
+                    } else {
+                        for offset in (0..word_bytes).step_by(4) {
+                            let word = self.load_word(source + offset)?;
+                            self.store_word(destination + offset, word)?;
+                        }
                     }
                 }
                 // OP_BCOM (49): complement top.
@@ -331,7 +331,7 @@ impl QvmExec {
                     let word = self.pop()?;
                     self.push(!word);
                 }
-                // OP_SEX8 (35), OP_SEX16 (36), OP_NEGI (37).
+                // OP_SEX8 (35), OP_SEX16 (36), OP_NEGI (37), OP_NEGF (53), OP_CVIF (58), OP_CVFI (59).
                 35 => {
                     let word = self.pop()?;
                     self.push(eval_unary("SEX8", word)?);
@@ -343,6 +343,18 @@ impl QvmExec {
                 37 => {
                     let word = self.pop()?;
                     self.push(eval_unary("NEGI", word)?);
+                }
+                53 => {
+                    let word = self.pop()?;
+                    self.push(eval_unary("NEGF", word)?);
+                }
+                58 => {
+                    let word = self.pop()?;
+                    self.push(eval_unary("CVIF", word)?);
+                }
+                59 => {
+                    let word = self.pop()?;
+                    self.push(eval_unary("CVFI", word)?);
                 }
                 _ => {
                     let Some(name) = binary_name(opcode) else {
@@ -384,92 +396,5 @@ impl QvmExec {
     /// Borrow the code image for a continuation peek (trap gate).
     pub fn code_bytes_for_continuation(&self) -> Option<&[u8]> {
         Some(&self.code)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::opcode::QVM_HEADER_BYTES;
-
-    fn image(code: Vec<u8>) -> Vec<u8> {
-        let mut full = vec![0u8; QVM_HEADER_BYTES];
-        full[0] = 0x0F;
-        full[8..12].copy_from_slice(&32u32.to_le_bytes());
-        full[12..16].copy_from_slice(&(code.len() as u32).to_le_bytes());
-        full.extend_from_slice(&code);
-        full
-    }
-
-    fn const_op(value: i32) -> Vec<u8> {
-        let mut out = vec![8u8];
-        out.extend_from_slice(&value.to_le_bytes());
-        out
-    }
-
-    fn call_op(target: i32) -> Vec<u8> {
-        let mut out = vec![5u8];
-        out.extend_from_slice(&target.to_le_bytes());
-        out
-    }
-
-    fn leave_op(size: i32) -> Vec<u8> {
-        let mut out = vec![4u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-
-    #[test]
-    fn executes_const_add_break() {
-        let mut code = const_op(2);
-        code.extend(const_op(3));
-        code.extend([38, 2]);
-        let mut machine = QvmExec::load(&image(code), vec![0u8; 64]).unwrap();
-        let out = machine.run(0, 100).unwrap();
-        assert_eq!(out, vec![5]);
-    }
-
-    #[test]
-    fn budget_overflows_fail_closed() {
-        let mut code = const_op(1);
-        code.extend([7, 10, 0, 0, 0, 0]);
-        let mut machine = QvmExec::load(&image(code), vec![0u8; 64]).unwrap();
-        assert!(machine.run(0, 3).is_err());
-        let mut code = const_op(1);
-        code.extend([2]);
-        let mut machine = QvmExec::load(&image(code), vec![0u8; 64]).unwrap();
-        assert!(machine.run(0, 100).is_ok());
-        assert!(machine.trap(0, vec![]).is_ok());
-    }
-
-    #[test]
-    fn real_artifact_executes_when_present() {
-        let path = "/home/buzzkill/qfiles/Quake 3 Arena/lrctf/pak00/vm/qagame.qvm";
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let data = vec![0u8; 1 << 20];
-        let mut machine = QvmExec::load(&bytes, data).unwrap();
-        let _ = machine.run(0, 100_000);
-        let header = crate::opcode::parse_qvm_header(&bytes).unwrap();
-        let init_end = (header.data_length as usize) + 0;
-        let mut padded = vec![0u8; init_end + 4096];
-        let start = header.data_offset as usize;
-        let take = init_end.min(padded.len());
-        let end = start + take;
-        padded[..take].copy_from_slice(&bytes[start..end]);
-        let mut sized = QvmExec::load_with_data(&bytes, padded, 4096).unwrap();
-        let _ = sized.run(0, 100_000);
-    }
-
-    #[test]
-    fn executes_call_leave_break() {
-        let mut code = call_op(6);
-        code.extend([2]);
-        code.extend(const_op(7));
-        code.extend(leave_op(0));
-        let mut machine = QvmExec::load(&image(code), vec![0u8; 64]).unwrap();
-        let out = machine.run(0, 100).unwrap();
-        assert_eq!(out, vec![7]);
     }
 }

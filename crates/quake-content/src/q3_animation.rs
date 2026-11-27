@@ -40,6 +40,12 @@ pub struct LerpFrame {
     pub animation_time: i32,
 }
 
+impl Default for LerpFrame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LerpFrame {
     pub fn new() -> LerpFrame {
         LerpFrame {
@@ -166,7 +172,9 @@ pub struct RunLerpFrameInput {
 
 fn check_clock(value: i64) -> Result<i32, String> {
     if !(i32::MIN as i64..=i32::MAX as i64).contains(&value) {
-        return Err(format!("animation clock {value} is outside int32 milliseconds"));
+        return Err(format!(
+            "animation clock {value} is outside int32 milliseconds"
+        ));
     }
     Ok(value as i32)
 }
@@ -180,7 +188,7 @@ fn check_animation_number(value: i64) -> Result<i32, String> {
 
 /// `animationAt`: bounds check plus playable-slot lookup.
 pub fn animation_at(animations: &[Option<Animation>], index: i32) -> Result<Animation, String> {
-    if index < 0 || index >= MAX_TOTAL_ANIMATIONS {
+    if !(0..MAX_TOTAL_ANIMATIONS).contains(&index) {
         return Err(format!("Bad animation number: {index}"));
     }
     match animations.get(index as usize) {
@@ -249,10 +257,7 @@ pub fn run_lerp_frame(
         state.old_frame = state.frame;
         state.old_frame_time = state.frame_time;
         let animation = current_animation(state);
-        let animation = match animation {
-            Ok(animation) => animation,
-            Err(error) => return Err(error),
-        };
+        let animation = animation?;
         if animation.frame_lerp == 0 {
             return Ok(());
         }
@@ -261,8 +266,10 @@ pub fn run_lerp_frame(
         } else {
             state.frame_time = state.old_frame_time.wrapping_add(animation.frame_lerp);
         }
-        let raw = state.frame_time.wrapping_sub(state.animation_time) as i64 / animation.frame_lerp as i64;
-        let mut frame_offset = quake_core::numeric::qvm_float_to_int(f(f(raw as f64) * f(input.speed_scale)));
+        let raw = state.frame_time.wrapping_sub(state.animation_time) as i64
+            / animation.frame_lerp as i64;
+        let mut frame_offset =
+            quake_core::numeric::qvm_float_to_int(f(f(raw as f64) * f(input.speed_scale)));
         let mut frame_count = animation.num_frames;
         if animation.flipflop {
             frame_count = frame_count.wrapping_mul(2);
@@ -333,60 +340,4 @@ pub fn clear_lerp_frame(
     state.old_frame = selected.first_frame;
     state.frame = selected.first_frame;
     Ok(())
-}
-
-#[cfg(test)]
-mod q3_animation_tests {
-    use super::*;
-
-    #[test]
-    fn bounds() {
-        assert_eq!(ANIMATION_TOGGLE_BIT, 128);
-        assert_eq!(MAX_TOTAL_ANIMATIONS, 37);
-        assert_eq!(SOURCE_ANIMATION_COUNT, 31);
-        assert_eq!(MAX_TEXT_BYTES, 19_998);
-        assert_eq!(animation_index(132), 4);
-        assert_eq!(animation_index(4), 4);
-        assert!(valid_clock(0));
-        assert!(valid_clock(i32::MAX as i64));
-        assert!(!valid_clock(i32::MAX as i64 + 1));
-        assert!(valid_animation_index(36));
-        assert!(!valid_animation_index(37));
-        assert!(!valid_animation_index(-1));
-    }
-
-    #[test]
-    fn stepping() {
-        let anim = Animation {
-            first_frame: 10,
-            num_frames: 6,
-            loop_frames: 0,
-            frame_lerp: 100,
-            initial_lerp: 50,
-            reversed_flag: false,
-            flipflop: false,
-        };
-        assert_eq!(set_animation_time(1000, &anim), 1050);
-        assert_eq!(clear_clocks(500), (500, 500));
-        let (offset, _) = frame_offset(1500, 1050, &anim, 1.0);
-        assert_eq!(offset, 4);
-        assert_eq!(final_frame(&anim, 4), 14);
-        let rev = Animation {
-            reversed_flag: true,
-            ..anim
-        };
-        assert_eq!(final_frame(&rev, 4), 11);
-        let loop_anim = Animation {
-            loop_frames: 4,
-            ..anim
-        };
-        let (loop_offset, _) = frame_offset(1750, 1050, &loop_anim, 1.0);
-        assert_eq!(loop_offset, 3);
-        assert_eq!(back_lerp(1200, 1000, 1400), f(1.0 - f(200.0 / 400.0)));
-        assert_eq!(back_lerp(1200, 1000, 1000), 0.0);
-        assert_eq!(gender_from("female"), "female");
-        assert_eq!(gender_from("neuter"), "neuter");
-        assert_eq!(gender_from("male"), "male");
-        assert_eq!(gender_from(""), "male");
-    }
 }

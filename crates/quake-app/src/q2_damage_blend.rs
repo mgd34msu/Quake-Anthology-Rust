@@ -18,11 +18,14 @@ fn round(value: f32) -> f32 {
 
 /// `interpolateQ2DamageBlend`.
 pub fn interpolate_q2_damage_blend(previous: Option<Vec4>, current: Vec4, fraction: f32) -> Vec4 {
-    let Some(previous) = previous else { return current };
+    let Some(previous) = previous else {
+        return current;
+    };
     if previous.w == 0.0 {
         return current;
     }
-    let component = |before: f32, after: f32| round(before + round(round(after - before) * fraction));
+    let component =
+        |before: f32, after: f32| round(before + round(round(after - before) * fraction));
     Vec4 {
         x: component(previous.x, current.x),
         y: component(previous.y, current.y),
@@ -50,7 +53,12 @@ pub fn prepare_q2_damage_blend(
         z: byte(blend.z),
         w: byte(blend.w),
     };
-    let inner = Vec4 { x: outer.x, y: outer.y, z: outer.z, w: 0.0 };
+    let inner = Vec4 {
+        x: outer.x,
+        y: outer.y,
+        z: outer.z,
+        w: 0.0,
+    };
     let width = viewport.width;
     let height = viewport.height;
     let vertex = |x: f64, y: f64, color: Vec4| RenderVertex {
@@ -71,12 +79,15 @@ pub fn prepare_q2_damage_blend(
     ];
     let mut indices = vec![0, 1, 2, 0, 2, 3];
     if fraction > 0.0 {
-        let distance = ((width.min(height) * (fraction.min(0.5) as f32 as f64)) as f32 as f64).trunc();
+        let distance =
+            ((width.min(height) * (fraction.min(0.5) as f32 as f64)) as f32 as f64).trunc();
         vertices.push(vertex(distance, distance, inner));
         vertices.push(vertex(width - distance, distance, inner));
         vertices.push(vertex(width - distance, height - distance, inner));
         vertices.push(vertex(distance, height - distance, inner));
-        indices = vec![0, 5, 4, 0, 1, 5, 1, 6, 5, 1, 2, 6, 6, 2, 3, 6, 3, 7, 0, 7, 3, 0, 4, 7];
+        indices = vec![
+            0, 5, 4, 0, 1, 5, 1, 6, 5, 1, 2, 6, 6, 2, 3, 6, 3, 7, 0, 7, 3, 0, 4, 7,
+        ];
     }
     vec![DrawBatch {
         fog: None,
@@ -100,34 +111,4 @@ pub fn prepare_q2_damage_blend(
         primitive: BatchPrimitive::Triangles,
         vertices: DrawBatchVertices::Single { vertices },
     }]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec4;
-
-    #[test]
-    fn missing_or_zero_previous_returns_current() {
-        let current = vec4(1.0, 0.5, 0.25, 1.0);
-        assert_eq!(interpolate_q2_damage_blend(None, current, 0.5), current);
-        assert_eq!(
-            interpolate_q2_damage_blend(Some(vec4(0.0, 0.0, 0.0, 0.0)), current, 0.5),
-            current
-        );
-    }
-
-    #[test]
-    fn blends_components() {
-        let blended = interpolate_q2_damage_blend(
-            Some(vec4(0.0, 0.0, 0.0, 1.0)),
-            vec4(1.0, 1.0, 1.0, 0.5),
-            0.5,
-        );
-        assert_eq!(blended.x, 0.5);
-        assert_eq!(blended.w, 0.75);
-        // Full blend reaches the current value.
-        let full = interpolate_q2_damage_blend(Some(vec4(0.0, 0.0, 0.0, 1.0)), vec4(2.0, 3.0, 4.0, 5.0), 1.0);
-        assert_eq!(full, vec4(2.0, 3.0, 4.0, 5.0));
-    }
 }

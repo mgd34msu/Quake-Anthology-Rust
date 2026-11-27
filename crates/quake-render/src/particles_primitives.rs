@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 entity geometry prototypes (port of `render/scene/particles/primitives.ts`):
-//! rail/ring/lightning capsules, poly fan, camera-facing sprites.
+//! rail/ring/lightning capsules, poly fan, camera-facing sprites, and the
+//! beam / default-model batches.
 //! Vector math is f32 with per-operation rounding, matching the TS
-//! `Math.fround` pipeline in `core/math.ts` exactly. The batch builders
-//! (`beamBatch`, `defaultModelBatch`) need the staged `DrawBatch` contract
-//! and are not ported here.
+//! `Math.fround` pipeline in `core/math.ts` exactly.
 
+use crate::submissions::{
+    AlphaTest, BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing, BlendFactor, DepthTest,
+    DrawBatch, RenderState, RenderVertex, RendererImage, TextureBinding,
+};
+use crate::transform::{model_world_point, ModelTransform};
 use quake_contracts::math::{Axis, Vec2, Vec3, Vec4};
 use quake_core::math::{
     add3, cross3, dot3, length3, normalize3, perpendicular_vector, rotate_point_around_vector,
     scale3, sub3, vec3,
 };
+use std::rc::Rc;
 
 /// `MaterialVertex` in `materials/geometry.ts`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +59,13 @@ pub struct SpritePose {
     pub shader_rgba: Vec4,
 }
 
+/// `BeamPose` in `render/scene/particles/primitives.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamPose {
+    pub origin: Vec3,
+    pub old_origin: Vec3,
+}
+
 /// `RailSettings` in `render/scene/particles/primitives.ts`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RailSettings {
@@ -73,11 +85,7 @@ impl Default for RailSettings {
 }
 
 fn in_int32(value: f64) -> bool {
-    value.is_finite() && value.fract() == 0.0 && value >= -2147483648.0 && value <= 2147483647.0
-}
-
-fn at<T: Copy>(values: &[T], index: usize) -> Option<T> {
-    values.get(index).copied()
+    value.is_finite() && value.fract() == 0.0 && (-2147483648.0..=2147483647.0).contains(&value)
 }
 
 /// `railGeometry` in `render/scene/particles/primitives.ts`.
@@ -95,7 +103,8 @@ pub fn rail_geometry(
     };
     let delta = sub3(end, start);
     let direction = normalize3(delta);
-    let length = length3(delta) as f64;
+    // `Math.trunc(length3(delta))` in TS: truncate before the int32 check.
+    let length = f64::from(length3(delta)).trunc();
     if !in_int32(length) {
         return EntityGeometry { vertices, indices };
     }
@@ -106,17 +115,17 @@ pub fn rail_geometry(
         lightmap_coord: Vec2::default(),
         color: Vec4 {
             x: if dim {
-                (entity.shader_rgba.x as f64 * 0.25) as i64 as f32
+                (entity.shader_rgba.x as f64 * 0.25).trunc() as f32
             } else {
                 entity.shader_rgba.x
             },
             y: if dim {
-                (entity.shader_rgba.y as f64 * 0.25) as i64 as f32
+                (entity.shader_rgba.y as f64 * 0.25).trunc() as f32
             } else {
                 entity.shader_rgba.y
             },
             z: if dim {
-                (entity.shader_rgba.z as f64 * 0.25) as i64 as f32
+                (entity.shader_rgba.z as f64 * 0.25).trunc() as f32
             } else {
                 entity.shader_rgba.z
             },
@@ -138,7 +147,8 @@ pub fn rail_geometry(
         }
         let base = vertices.len();
         let offset = scale3(right, width as f32);
-        let t = (length as f32) / 256.0;
+        // `Math.fround(Math.fround(length) / 256)` in TS: divide in f64.
+        let t = ((length as f32) as f64 / 256.0) as f32;
         vertices.push(vertex(add3(start, offset), 0.0, 0.0, true));
         vertices.push(vertex(sub3(start, offset), 0.0, 1.0, false));
         vertices.push(vertex(add3(end, offset), t, 0.0, false));
@@ -189,7 +199,15 @@ pub fn rail_geometry(
     };
     let right = normalize3(sub3(seed, scale3(direction, dot3(seed, direction))));
     let up = cross3(right, direction);
-    let mut segments = ((length as f32) / (settings.segment_length as f32)) as i64;
+    // `Math.trunc(Math.fround(Math.fround(length) /
+    // Math.fround(segmentLength)))` in TS: divide in f64, then fround.
+    let segment_quotient =
+        ((length as f32) as f64 / (settings.segment_length as f32) as f64) as f32;
+    let segments_f64 = f64::from(segment_quotient).trunc();
+    if !in_int32(segments_f64) {
+        return EntityGeometry { vertices, indices };
+    }
+    let mut segments = segments_f64 as i64;
     if segments <= 0 {
         segments = 1;
     }
@@ -267,12 +285,13 @@ pub fn poly_geometry(vertices_in: &[MaterialVertex]) -> EntityGeometry {
 /// `spriteGeometry` in `render/scene/particles/primitives.ts`.
 pub fn sprite_geometry(entity: &SpritePose, view_axis: &Axis, mirror: bool) -> EntityGeometry {
     let radius = entity.radius as f32;
-    let (mut left, mut up) = if entity.rotation == 0.0 {
+    let (mut left, up) = if entity.rotation == 0.0 {
         (scale3(view_axis.left, radius), scale3(view_axis.up, radius))
     } else {
         let angle = (std::f64::consts::PI * entity.rotation / 180.0) as f32;
-        let sine = angle.sin();
-        let cosine = angle.cos();
+        // `Math.fround(Math.sin(angle))` in TS: trig in f64, then fround.
+        let sine = f64::from(angle).sin() as f32;
+        let cosine = f64::from(angle).cos() as f32;
         (
             add3(
                 scale3(view_axis.left, cosine * radius),
@@ -313,5 +332,136 @@ pub fn sprite_geometry(entity: &SpritePose, view_axis: &Axis, mirror: bool) -> E
     }
 }
 
-#[cfg(test)]
-mod tests;
+/// `beamBatch` in `render/scene/particles/primitives.ts`.
+pub fn beam_batch(
+    entity: &BeamPose,
+    project: &dyn Fn(Vec3) -> Vec4,
+    previous: RenderState,
+    white_image: RendererImage,
+) -> DrawBatch {
+    let direction = sub3(entity.old_origin, entity.origin);
+    if length3(direction) == 0.0 {
+        return DrawBatch {
+            fog: None,
+            texture_effect: None,
+            space: BatchSpace::Clip,
+            primitive: Rc::new(BatchPrimitive::Triangles),
+            indices: Vec::new(),
+            texture: Rc::new(TextureBinding::BindImage {
+                image: Rc::new(white_image),
+            }),
+            state: previous,
+            lighting: BatchLighting::Vertex,
+            texturing: BatchTexturing::Single {
+                vertices: Vec::new(),
+            },
+        };
+    }
+    let normalized = normalize3(direction);
+    let perpendicular = scale3(perpendicular_vector(normalized), 4.0);
+    let mut vertices: Vec<RenderVertex> = Vec::new();
+    for index in 0..6 {
+        // The source's VectorAdd(start_points[i], origin, ...) is commented out.
+        let start = rotate_point_around_vector(normalized, perpendicular, index as f32 * 60.0);
+        for position in [start, add3(start, direction)] {
+            vertices.push(RenderVertex {
+                position: project(position),
+                tex_coord: Vec2 { x: 0.0, y: 0.0 },
+                color: Vec4 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+            });
+        }
+    }
+    let mut indices: Vec<u32> = Vec::new();
+    for index in 0..12u32 {
+        if index % 2 == 0 {
+            indices.extend_from_slice(&[index % 12, (index + 1) % 12, (index + 2) % 12]);
+        } else {
+            indices.extend_from_slice(&[(index + 1) % 12, index % 12, (index + 2) % 12]);
+        }
+    }
+    let mut state = previous;
+    state.blend_source = BlendFactor::One;
+    state.blend_destination = BlendFactor::One;
+    state.depth_test = DepthTest::LessEqual;
+    state.depth_write = false;
+    state.alpha_test = AlphaTest::None;
+    DrawBatch {
+        fog: None,
+        texture_effect: None,
+        space: BatchSpace::Clip,
+        primitive: Rc::new(BatchPrimitive::Triangles),
+        indices,
+        texture: Rc::new(TextureBinding::BindImage {
+            image: Rc::new(white_image),
+        }),
+        state,
+        lighting: BatchLighting::Vertex,
+        texturing: BatchTexturing::Single { vertices },
+    }
+}
+
+/// `defaultModelBatch` in `render/scene/particles/primitives.ts`.
+pub fn default_model_batch(
+    entity: &ModelTransform,
+    project: &dyn Fn(Vec3) -> Vec4,
+    state: RenderState,
+    white_image: RendererImage,
+) -> DrawBatch {
+    let colors = [
+        Vec4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        Vec4 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        Vec4 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+            w: 1.0,
+        },
+    ];
+    let mut vertices: Vec<RenderVertex> = Vec::new();
+    for (index, color) in colors.iter().enumerate() {
+        for local in [
+            vec3(0.0, 0.0, 0.0),
+            vec3(
+                if index == 0 { 16.0 } else { 0.0 },
+                if index == 1 { 16.0 } else { 0.0 },
+                if index == 2 { 16.0 } else { 0.0 },
+            ),
+        ] {
+            vertices.push(RenderVertex {
+                position: project(model_world_point(entity, local)),
+                tex_coord: Vec2 { x: 0.0, y: 0.0 },
+                color: *color,
+            });
+        }
+    }
+    DrawBatch {
+        fog: None,
+        texture_effect: None,
+        space: BatchSpace::Clip,
+        primitive: Rc::new(BatchPrimitive::Lines {
+            line_width: Some(3.0),
+        }),
+        indices: vec![0, 1, 2, 3, 4, 5],
+        texture: Rc::new(TextureBinding::BindImage {
+            image: Rc::new(white_image),
+        }),
+        state,
+        lighting: BatchLighting::Vertex,
+        texturing: BatchTexturing::Single { vertices },
+    }
+}

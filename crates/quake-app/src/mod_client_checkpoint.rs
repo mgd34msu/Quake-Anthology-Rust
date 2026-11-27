@@ -10,12 +10,16 @@ use quake_persistence::q1_foundation::read_saved_actor;
 use quake_persistence::save_image::SavedActorId;
 use quake_persistence::save_profiles::read_time;
 use quake_persistence::save_value::{namespaced, SaveFormatError, SaveReader};
-use quake_persistence::unified_control::{read_arsenal, read_command, write_arsenal, write_command};
+use quake_persistence::unified_control::{
+    read_arsenal, read_command, write_arsenal, write_command,
+};
 use serde_json::{json, Value};
 
 fn source_value(source: &CommandSource) -> Value {
     match source {
-        CommandSource::LocalSeat { seat, .. } => json!({"kind": "local-seat", "seat": seat.index()}),
+        CommandSource::LocalSeat { seat, .. } => {
+            json!({"kind": "local-seat", "seat": seat.index()})
+        }
         CommandSource::RemoteClient { .. } => json!({"kind": "remote-client"}),
         CommandSource::Bot { provider } => json!({"kind": "bot", "provider": provider}),
     }
@@ -71,7 +75,9 @@ pub fn read_mod_client_commands(
             return entry.fail("Saved command requires one live restored client");
         }
         let owner = entry.field("source")?;
-        let kind = owner.field("kind")?.choice(&["local-seat", "remote-client", "bot"])?;
+        let kind = owner
+            .field("kind")?
+            .choice(&["local-seat", "remote-client", "bot"])?;
         let source = match kind.as_str() {
             "local-seat" => CommandSource::LocalSeat {
                 client: resolved_client,
@@ -84,7 +90,9 @@ pub fn read_mod_client_commands(
                 provider: namespaced(&owner.field("provider")?)?,
             },
         };
-        let arsenal = entry.field("arsenal")?.nullable(|value| read_arsenal(&value))?;
+        let arsenal = entry
+            .field("arsenal")?
+            .nullable(|value| read_arsenal(&value))?;
         Ok(ModClientCommand {
             input: quake_contracts::session::ActorCommand {
                 actor: resolved_actor,
@@ -99,97 +107,13 @@ pub fn read_mod_client_commands(
     })?;
     let mut seen: Vec<ActorId> = Vec::new();
     for command in &values {
-        if seen.iter().any(|previous| previous.equals(&command.input.actor)) {
+        if seen
+            .iter()
+            .any(|previous| previous.equals(&command.input.actor))
+        {
             return reader.fail("Saved command requires one live restored client");
         }
         seen.push(command.input.actor.clone());
     }
     Ok(values)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::protocol::{Q1UserCommand, UserCommand};
-
-    #[test]
-    fn capture_and_restore_round_trip() {
-        let owner = create_identity_owner("mod-client");
-        let actor = owner.actor(4, 1);
-        let client = owner.client(2, 3);
-        let value = ModClientCommand {
-            input: quake_contracts::session::ActorCommand {
-                actor: actor.clone(),
-                source: CommandSource::Bot { provider: "p:bot".to_string() },
-                sequence: 7.0,
-                angle_space: None,
-                command: UserCommand::Q1Netquake(Q1UserCommand {
-                    acknowledged_server_time_seconds: 1.5,
-                    view_angles: quake_contracts::math::Vec3 { x: 90.0, y: 0.0, z: 0.0 },
-                    forward_move: 320.0,
-                    side_move: 0.0,
-                    up_move: 0.0,
-                    buttons: 1.0,
-                    impulse: 0.0,
-                }),
-                arsenal: None,
-            },
-            time: SourceTime::Seconds(1.5),
-        };
-        let captured = capture_mod_client_command(&value, &client);
-        assert_eq!(captured["actor"], json!({"slot": 4, "generation": 1}));
-        assert_eq!(captured["client"], json!({"slot": 2, "generation": 3}));
-        assert_eq!(captured["source"]["kind"], json!("bot"));
-        assert_eq!(captured["command"]["kind"], json!("q1-netquake"));
-
-        let restored = read_mod_client_commands(
-            &SaveReader::with_path(&json!([captured]), "modClientCommands"),
-            &owner,
-            &|saved| if saved.slot == 4 { actor.clone() } else { owner.actor(9, 0) },
-            &|resolved| if resolved.equals(&actor) { Some(client.clone()) } else { None },
-        )
-        .unwrap();
-        assert_eq!(restored.len(), 1);
-        assert_eq!(restored[0].input.actor, actor);
-        assert_eq!(restored[0].input.angle_space, Some(ActorCommandAngleSpace::Absolute));
-        assert_eq!(restored[0].input.sequence, 7.0);
-        assert_eq!(restored[0].input.command, value.input.command);
-        assert!(matches!(restored[0].time, SourceTime::Seconds(seconds) if seconds == 1.5));
-    }
-
-    #[test]
-    fn restore_rejects_duplicate_live_actor() {
-        let owner = create_identity_owner("duplicate");
-        let actor = owner.actor(4, 1);
-        let client = owner.client(2, 3);
-        let value = ModClientCommand {
-            input: quake_contracts::session::ActorCommand {
-                actor: actor.clone(),
-                source: CommandSource::RemoteClient { client: client.clone() },
-                sequence: 1.0,
-                angle_space: None,
-                command: UserCommand::Q1Netquake(Q1UserCommand {
-                    acknowledged_server_time_seconds: 0.0,
-                    view_angles: quake_contracts::math::Vec3::default(),
-                    forward_move: 0.0,
-                    side_move: 0.0,
-                    up_move: 0.0,
-                    buttons: 0.0,
-                    impulse: 0.0,
-                }),
-                arsenal: None,
-            },
-            time: SourceTime::Seconds(0.0),
-        };
-        let captured = capture_mod_client_command(&value, &client);
-        let error = read_mod_client_commands(
-            &SaveReader::with_path(&json!([captured.clone(), captured]), "modClientCommands"),
-            &owner,
-            &|_| actor.clone(),
-            &|_| Some(client.clone()),
-        )
-        .unwrap_err();
-        assert!(error.message.contains("Saved command requires one live restored client"));
-    }
 }

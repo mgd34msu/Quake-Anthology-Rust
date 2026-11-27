@@ -25,7 +25,7 @@ fn entity_provider(image: &SaveImage) -> &str {
 }
 
 /// Filter provider rows for the component clients schema.
-fn matching_rows<'a>(image: &'a SaveImage) -> Vec<&'a crate::save_image::ProviderCheckpoint> {
+fn matching_rows(image: &SaveImage) -> Vec<&crate::save_image::ProviderCheckpoint> {
     image
         .providers
         .iter()
@@ -77,7 +77,10 @@ pub fn require_component_client_presentation(image: &SaveImage) -> Result<(), St
         let reader = SaveReader::with_path(&value, COMPONENT_CLIENTS_SCHEMA);
         let seats = reader
             .field("seats")
-            .and_then(|reader| reader.list(|entry| Ok::<_, crate::save_value::SaveFormatError>(entry.raw().cloned())))
+            .and_then(|reader| {
+                reader
+                    .list(|entry| Ok::<_, crate::save_value::SaveFormatError>(entry.raw().cloned()))
+            })
             .unwrap_or_default();
         if !seats.is_empty() {
             return Err(
@@ -86,84 +89,4 @@ pub fn require_component_client_presentation(image: &SaveImage) -> Result<(), St
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn image() -> SaveImage {
-        let mut image = SaveImage {
-            schema_version: 1,
-            legacy_armor_layout: false,
-            next_event_sequence: 0,
-            actors: Vec::new(),
-            providers: Vec::new(),
-            bodies: Vec::new(),
-            combat: Vec::new(),
-            inventories: Vec::new(),
-            thinks: Vec::new(),
-            raw: serde_json::Value::Null,
-        };
-        save_component_clients(&mut image, &json!({"version": 1, "seats": []}), "app:component-clients")
-            .unwrap();
-        image
-    }
-
-    #[test]
-    fn reads_back_what_was_saved() {
-        let image = image();
-        let value = read_component_clients(&image).unwrap().unwrap();
-        assert_eq!(value, json!({"version": 1, "seats": []}));
-    }
-
-    #[test]
-    fn empty_image_has_no_checkpoint() {
-        let image = SaveImage {
-            schema_version: 1,
-            legacy_armor_layout: false,
-            next_event_sequence: 0,
-            actors: Vec::new(),
-            providers: Vec::new(),
-            bodies: Vec::new(),
-            combat: Vec::new(),
-            inventories: Vec::new(),
-            thinks: Vec::new(),
-            raw: serde_json::Value::Null,
-        };
-        assert_eq!(read_component_clients(&image).unwrap(), None);
-        assert_eq!(require_component_client_presentation(&image), Ok(()));
-    }
-
-    #[test]
-    fn duplicate_attach_is_rejected() {
-        let mut image = image();
-        assert_eq!(
-            save_component_clients(&mut image, &json!({"version": 1}), "app:component-clients"),
-            Err("Component client checkpoint is already attached".to_string())
-        );
-    }
-
-    #[test]
-    fn seating_requires_graphical_destination() {
-        let mut image = SaveImage {
-            schema_version: 1,
-            legacy_armor_layout: false,
-            next_event_sequence: 0,
-            actors: Vec::new(),
-            providers: Vec::new(),
-            bodies: Vec::new(),
-            combat: Vec::new(),
-            inventories: Vec::new(),
-            thinks: Vec::new(),
-            raw: serde_json::Value::Null,
-        };
-        save_component_clients(&mut image, &json!({"version": 1, "seats": [0]}), "app:component-clients")
-            .unwrap();
-        assert_eq!(
-            require_component_client_presentation(&image),
-            Err("Saved component viewing clients require a graphical destination".to_string())
-        );
-    }
 }

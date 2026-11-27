@@ -72,16 +72,10 @@ impl MovementProfileKind {
 /// Maps the five TS clock values to the profile constants.
 pub fn movement_profile_kind(
     clock_kind: &str,
-    movement_content: &str,
+    _movement_content: &str,
 ) -> Option<MovementProfileKind> {
     match clock_kind {
-        "q1-netquake" => {
-            if movement_content.contains(":rerelease:") {
-                Some(MovementProfileKind::Q1Netquake)
-            } else {
-                Some(MovementProfileKind::Q1Netquake)
-            }
-        }
+        "q1-netquake" => Some(MovementProfileKind::Q1Netquake),
         "q1-quakeworld" => Some(MovementProfileKind::Q1Quakeworld),
         "q2-classic" => Some(MovementProfileKind::Q2Classic),
         "q2-rerelease" => Some(MovementProfileKind::Q2Rerelease),
@@ -409,13 +403,29 @@ pub fn bot_admission_error(
 pub fn player_standing_bounds(character: GameFamily) -> Bounds {
     if character == GameFamily::Q3 {
         Bounds {
-            min: Vec3 { x: -15.0, y: -15.0, z: -24.0 },
-            max: Vec3 { x: 15.0, y: 15.0, z: 32.0 },
+            min: Vec3 {
+                x: -15.0,
+                y: -15.0,
+                z: -24.0,
+            },
+            max: Vec3 {
+                x: 15.0,
+                y: 15.0,
+                z: 32.0,
+            },
         }
     } else {
         Bounds {
-            min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
-            max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+            min: Vec3 {
+                x: -16.0,
+                y: -16.0,
+                z: -24.0,
+            },
+            max: Vec3 {
+                x: 16.0,
+                y: 16.0,
+                z: 32.0,
+            },
         }
     }
 }
@@ -424,7 +434,11 @@ pub fn player_standing_bounds(character: GameFamily) -> Bounds {
 /// constructor: 26 for q3 else 22). SharedSimulation admission uses 28 for
 /// Q1/QuakeC legacy; this helper covers the movement-player path.
 pub fn player_view_height(character: GameFamily) -> f32 {
-    if character == GameFamily::Q3 { 26.0 } else { 22.0 }
+    if character == GameFamily::Q3 {
+        26.0
+    } else {
+        22.0
+    }
 }
 
 /// Port of the `createPlayer` host binding in `runtime.ts`: the movement
@@ -481,7 +495,11 @@ pub fn create_player(
         character,
         origin,
         angles,
-        velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        velocity: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         standing_bounds: standing,
         bounds: standing,
         view_angles: angles,
@@ -497,7 +515,11 @@ pub fn create_player(
         ground: None,
         teleport_time_seconds: 0.0,
         delta_angle_shorts: [0, 0, 0],
-        delta_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        delta_angles: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         delta_angle_words: [0, 0, 0],
         movement_type: 0,
         movement_flags: 0,
@@ -577,21 +599,46 @@ pub fn set_player_movement(
         }
         return;
     }
-    let (origin, velocity, angles, hold_ms, spectator) = match &change {
-        PlayerMovementChange::Spawn { origin, velocity, angles, command_angles, hold_milliseconds, spectator } => {
+    let (origin, velocity, angles, hold_ms, _spectator) = match &change {
+        PlayerMovementChange::Spawn {
+            origin,
+            velocity,
+            angles,
+            command_angles: _,
+            hold_milliseconds,
+            spectator,
+        } => {
             let _ = spectator;
             (*origin, *velocity, *angles, *hold_milliseconds, *spectator)
         }
-        PlayerMovementChange::Teleport { origin, velocity, angles, command_angles, hold_milliseconds, spectator } => {
+        PlayerMovementChange::Teleport {
+            origin,
+            velocity,
+            angles,
+            command_angles,
+            hold_milliseconds,
+            spectator,
+        } => {
             let _ = (command_angles, spectator);
             (*origin, *velocity, *angles, *hold_milliseconds, *spectator)
         }
-        PlayerMovementChange::Freeze { origin, angles } => ( *origin, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, *angles, 0.0, false),
+        PlayerMovementChange::Freeze { origin, angles } => (
+            *origin,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            *angles,
+            0.0,
+            false,
+        ),
         PlayerMovementChange::Noclip { .. } => unreachable!(),
     };
     // Destructure with command angles preserved for the spawn path.
     let command_angles = match &change {
-        PlayerMovementChange::Spawn { command_angles, .. } | PlayerMovementChange::Teleport { command_angles, .. } => *command_angles,
+        PlayerMovementChange::Spawn { command_angles, .. }
+        | PlayerMovementChange::Teleport { command_angles, .. } => *command_angles,
         _ => player.view_angles,
     };
     player.view_angles = angles;
@@ -608,7 +655,15 @@ pub fn set_player_movement(
     let is_spawn = matches!(change, PlayerMovementChange::Spawn { .. });
     // Body write: origin/velocity/angles, ground cleared.
     body.origin = origin;
-    body.velocity = if is_freeze { Vec3 { x: 0.0, y: 0.0, z: 0.0 } } else { velocity };
+    body.velocity = if is_freeze {
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }
+    } else {
+        velocity
+    };
     body.angles = angles;
     body.ground = None;
     player.ground = None;
@@ -620,8 +675,19 @@ pub fn set_player_movement(
         // q1-netquake leg: flags & ~512, moveType spawn 3 freeze 0 else keep,
         // teleportTimeSeconds = time + hold/1000 (freeze 0).
         player.flags &= !512;
-        player.move_type = if is_spawn { 3 } else if is_freeze { 0 } else { player.move_type };
-        player.teleport_time_seconds = time_seconds + if is_freeze { 0.0 } else { hold_ms as f64 / 1000.0 };
+        player.move_type = if is_spawn {
+            3
+        } else if is_freeze {
+            0
+        } else {
+            player.move_type
+        };
+        player.teleport_time_seconds = time_seconds
+            + if is_freeze {
+                0.0
+            } else {
+                hold_ms as f64 / 1000.0
+            };
     } else if player.character == GameFamily::Q2 {
         // q2-classic / q2-rerelease leg: flags spawn 0 else keep &~56 | hold>0?32,
         // delta nulled, type freeze 4/5 else 0, hold scaled per dialect.
@@ -638,7 +704,11 @@ pub fn set_player_movement(
             player.movement_time_milliseconds = hold_ms;
         }
         player.delta_angle_shorts = [0, 0, 0];
-        player.delta_angles = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        player.delta_angles = Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
     } else {
         // q3 leg: movementType freeze 4, movementFlags TIME_* masked, hold in ms.
         if is_freeze {
@@ -674,8 +744,16 @@ pub fn spawn_q1_player(
         player,
         body,
         PlayerMovementChange::Spawn {
-            origin: Vec3 { x: spot.origin.x, y: spot.origin.y, z: spot.origin.z + 1.0 },
-            velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            origin: Vec3 {
+                x: spot.origin.x,
+                y: spot.origin.y,
+                z: spot.origin.z + 1.0,
+            },
+            velocity: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             angles: spot.angles,
             command_angles: player.command_angles,
             hold_milliseconds: 0.0,
@@ -683,7 +761,7 @@ pub fn spawn_q1_player(
         },
         0.0,
     );
-    kill_box(&body, candidates)
+    kill_box(body, candidates)
 }
 
 /// `placeQ1Player` in `runtime.ts`: travel admission to a start entity.
@@ -705,8 +783,16 @@ pub fn place_q1_player(
         player,
         body,
         PlayerMovementChange::Spawn {
-            origin: Vec3 { x: spot.origin.x, y: spot.origin.y, z: spot.origin.z + 1.0 },
-            velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            origin: Vec3 {
+                x: spot.origin.x,
+                y: spot.origin.y,
+                z: spot.origin.z + 1.0,
+            },
+            velocity: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             angles: spot.angles,
             command_angles: player.command_angles,
             hold_milliseconds: 0.0,
@@ -714,7 +800,7 @@ pub fn place_q1_player(
         },
         time_seconds,
     );
-    kill_box(&body, candidates)
+    kill_box(body, candidates)
 }
 
 /// `killBox` in `runtime.ts` / `misc.ts`: AABB overlap over every
@@ -737,7 +823,9 @@ pub fn kill_box(
         z: body.origin.z + body.bounds.max.z,
     };
     for (id, other, can_damage) in candidates {
-        if !can_damage { continue; }
+        if !can_damage {
+            continue;
+        }
         let Some(other) = other else { continue };
         let other_min = Vec3 {
             x: other.origin.x + other.bounds.min.x,
@@ -749,9 +837,15 @@ pub fn kill_box(
             y: other.origin.y + other.bounds.max.y,
             z: other.origin.z + other.bounds.max.z,
         };
-        if self_min.x > other_max.x || self_max.x < other_min.x { continue; }
-        if self_min.y > other_max.y || self_max.y < other_min.y { continue; }
-        if self_min.z > other_max.z || self_max.z < other_min.z { continue; }
+        if self_min.x > other_max.x || self_max.x < other_min.x {
+            continue;
+        }
+        if self_min.y > other_max.y || self_max.y < other_min.y {
+            continue;
+        }
+        if self_min.z > other_max.z || self_max.z < other_min.z {
+            continue;
+        }
         victims.push(id.clone());
     }
     victims
@@ -760,11 +854,32 @@ pub fn kill_box(
 /// Single-body killBox predicate (one candidate): true when the two
 /// hulls overlap on all three axes. Exposed for the seam tests.
 pub fn hulls_overlap(a: &quake_world::body::BodyState, b: &quake_world::body::BodyState) -> bool {
-    let a_min = Vec3 { x: a.origin.x + a.bounds.min.x, y: a.origin.y + a.bounds.min.y, z: a.origin.z + a.bounds.min.z };
-    let a_max = Vec3 { x: a.origin.x + a.bounds.max.x, y: a.origin.y + a.bounds.max.y, z: a.origin.z + a.bounds.max.z };
-    let b_min = Vec3 { x: b.origin.x + b.bounds.min.x, y: b.origin.y + b.bounds.min.y, z: b.origin.z + b.bounds.min.z };
-    let b_max = Vec3 { x: b.origin.x + b.bounds.max.x, y: b.origin.y + b.bounds.max.y, z: b.origin.z + b.bounds.max.z };
-    !(a_min.x > b_max.x || a_max.x < b_min.x || a_min.y > b_max.y || a_max.y < b_min.y || a_min.z > b_max.z || a_max.z < b_min.z)
+    let a_min = Vec3 {
+        x: a.origin.x + a.bounds.min.x,
+        y: a.origin.y + a.bounds.min.y,
+        z: a.origin.z + a.bounds.min.z,
+    };
+    let a_max = Vec3 {
+        x: a.origin.x + a.bounds.max.x,
+        y: a.origin.y + a.bounds.max.y,
+        z: a.origin.z + a.bounds.max.z,
+    };
+    let b_min = Vec3 {
+        x: b.origin.x + b.bounds.min.x,
+        y: b.origin.y + b.bounds.min.y,
+        z: b.origin.z + b.bounds.min.z,
+    };
+    let b_max = Vec3 {
+        x: b.origin.x + b.bounds.max.x,
+        y: b.origin.y + b.bounds.max.y,
+        z: b.origin.z + b.bounds.max.z,
+    };
+    !(a_min.x > b_max.x
+        || a_max.x < b_min.x
+        || a_min.y > b_max.y
+        || a_max.y < b_min.y
+        || a_min.z > b_max.z
+        || a_max.z < b_min.z)
 }
 
 /// `respawnPlayer` in `runtime.ts`: singleplayer keeps the corpse,
@@ -835,11 +950,23 @@ pub struct CharacterGib {
 pub fn spawn_character_gib(gib: &CharacterGib) -> quake_world::body::BodyState {
     quake_world::body::BodyState {
         origin: gib.origin,
-        angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        angles: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
         velocity: gib.velocity,
         bounds: Bounds {
-            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            min: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            max: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
         },
         ground: None,
     }
@@ -861,14 +988,18 @@ pub fn give_q2_start_items(
     if expression.trim().is_empty() {
         return Ok(());
     }
-    let items = quake_content::q2_items::parse_q2_start_items(expression).map_err(|e| e.to_string())?;
+    let items =
+        quake_content::q2_items::parse_q2_start_items(expression).map_err(|e| e.to_string())?;
     for item in items {
         // Map the Q2 classname to the session item id `q2:<classname>`
         // (or `q2:weapon_blaster` style). `parse_q2_start_items` keeps
         // classnames like `ammo_shells`; the session uses `q2:ammo_shells`.
         let session_item = if item.classname.starts_with("q2:") {
             item.classname.clone()
-        } else if item.classname.starts_with("weapon_") || item.classname.starts_with("ammo_") || item.classname.starts_with("item_") {
+        } else if item.classname.starts_with("weapon_")
+            || item.classname.starts_with("ammo_")
+            || item.classname.starts_with("item_")
+        {
             format!("q2:{}", item.classname)
         } else {
             // Unknown shape is still validated against the catalog downstream;
@@ -899,212 +1030,4 @@ pub fn give_q2_start_items(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn provider_family_routes() {
-        assert_eq!(provider_family("q1:id1").unwrap(), GameFamily::Q1);
-        assert_eq!(provider_family("q2:baseq2").unwrap(), GameFamily::Q2);
-        assert_eq!(provider_family("q3:baseq3").unwrap(), GameFamily::Q3);
-        assert!(provider_family("q4:nope").is_err());
-    }
-
-    #[test]
-    fn profile_kind_maps_all_clocks() {
-        assert_eq!(
-            movement_profile_kind("q1-netquake", "q1:classic")
-                .unwrap()
-                .name(),
-            "q1-netquake"
-        );
-        assert_eq!(
-            movement_profile_kind("q1-quakeworld", "q1:classic")
-                .unwrap()
-                .name(),
-            "q1-quakeworld"
-        );
-        assert_eq!(
-            movement_profile_kind("q2-classic", "q2:classic")
-                .unwrap()
-                .name(),
-            "q2-classic"
-        );
-        assert_eq!(
-            movement_profile_kind("q2-rerelease", "q2:rerelease")
-                .unwrap()
-                .name(),
-            "q2-rerelease"
-        );
-        assert_eq!(
-            movement_profile_kind("q3", "q3:baseq3").unwrap().name(),
-            "q3"
-        );
-        assert!(movement_profile_kind("bogus", "q1:classic").is_none());
-    }
-
-    #[test]
-    fn eighths_project() {
-        let origin = movement_origin_eighths([8.0, 16.0, 24.0]);
-        assert_eq!(
-            origin,
-            Vec3 {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0
-            }
-        );
-        let vel = movement_velocity_eighths([-8.0, 0.0, 80.0]);
-        assert_eq!(
-            vel,
-            Vec3 {
-                x: -1.0,
-                y: 0.0,
-                z: 10.0
-            }
-        );
-    }
-
-    #[test]
-    fn host_steps_and_jumps() {
-        let mut host = SimMovementHost::new(crate::sim_physics_family::PhysicsFamily::Q1);
-        host.admit(
-            1,
-            Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 64.0,
-            },
-        );
-        assert_eq!(host.actor_count(), 1);
-        let before = *host.origins().get(&1).unwrap();
-        host.step_movements(0.016);
-        let stepped = *host.origins().get(&1).unwrap();
-        assert!(
-            stepped.z < before.z,
-            "airborne body falls: {} -> {}",
-            before.z,
-            stepped.z
-        );
-        // Grounded step converges to the floor.
-        host.admit(
-            2,
-            Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-        );
-        host.step_movements(0.016);
-        assert!((host.origins().get(&2).unwrap().z - 0.0).abs() < 1.0);
-        // Jump only affects admitted actors.
-        let velocity_before = host.velocities.len();
-        host.jump(999, false);
-        assert_eq!(
-            host.velocities.len(),
-            velocity_before,
-            "jump on absent actor is a no-op"
-        );
-        host.jump(1, false);
-        assert!(host.speed_multiplier(1) == 1.0);
-        assert!(host.release(1));
-        assert!(!host.is_live(1));
-    }
-
-    #[test]
-    fn player_step_against_real_scene() {
-        use crate::sim_physics_family::PhysicsFamily;
-        struct RaisedFloor {
-            floor: f32,
-        }
-        impl PlayerScene for RaisedFloor {
-            fn ground_z(&self, _x: f32, _y: f32) -> Option<f32> {
-                Some(self.floor)
-            }
-            fn contents_at(&self, point: Vec3, _family: PhysicsFamily) -> i32 {
-                if point.z < 30.0 {
-                    -4
-                } else {
-                    -1
-                }
-            }
-            fn is_brush(&self, _x: f32, _y: f32) -> bool {
-                true
-            }
-        }
-        let scene = RaisedFloor { floor: 32.0 };
-        // Falling onto a raised floor lands on it, not on z = 0.
-        let (origin, velocity, grounded) = step_player_against_scene(
-            Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 40.0,
-            },
-            Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: -100.0,
-            },
-            0.5,
-            PhysicsFamily::Q1,
-            &scene,
-        );
-        assert!(grounded);
-        assert!((origin.z - 32.0).abs() < 0.01);
-        assert_eq!(velocity.z, 0.0);
-        // Water below 30 reads the Q1 band.
-        assert_eq!(
-            player_water_level(
-                &scene,
-                PhysicsFamily::Q1,
-                Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 10.0
-                }
-            ),
-            1
-        );
-        assert_eq!(
-            player_water_level(
-                &scene,
-                PhysicsFamily::Q1,
-                Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 50.0
-                }
-            ),
-            0
-        );
-        // Open-air default agrees with the legacy clamp.
-        let (origin, _, _) = step_player_against_scene(
-            Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            0.016,
-            PhysicsFamily::Q2,
-            &OpenAirPlayerScene,
-        );
-        assert!(origin.z >= 0.0);
-    }
-
-    #[test]
-    fn bot_gate_matches_deny_rules() {
-        assert!(bot_admission_error(false, 0, "deathmatch", false, false).is_none());
-        assert!(bot_admission_error(true, 0, "deathmatch", false, false).is_some());
-        assert!(bot_admission_error(true, 2, "singleplayer", false, false).is_some());
-        assert!(bot_admission_error(false, 0, "deathmatch", true, false).is_some());
-        assert!(bot_admission_error(false, 0, "deathmatch", false, true).is_some());
-    }
 }

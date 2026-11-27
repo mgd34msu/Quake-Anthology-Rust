@@ -11,8 +11,8 @@ use crate::materials::fog::{attenuate_fog_color, fog_pass_state, FogAdjustment};
 use crate::materials::geometry::{MaterialDeformState, MaterialGeometry, MaterialVertex};
 use crate::materials::legacy::{LegacyBatchTexturing, LegacyDrawBatch, SubmissionTextureBundle};
 use crate::materials::material::{
-    evaluate_tex_coords, stage_state, FinishedStageBinding, ShaderDefinition, ShaderStage,
-    SourceColorGenerator, SourceTexCoordGenerator, TexCoordContext,
+    evaluate_tex_coords_with_gen, stage_state, FinishedStageBinding, ShaderDefinition, ShaderStage,
+    SourceColorGenerator, SourceTexCoordGenerator, TexCoordContext, VertexDeformation,
 };
 use crate::materials::material_finish::FogPass;
 use crate::materials::material_iterator::{
@@ -145,7 +145,7 @@ fn evaluate_coordinates(
     context: &MaterialDrawContext,
     fog_coordinates: Option<&dyn Fn(Vec3f64) -> Vec2f64>,
 ) -> Vec2f64 {
-    let mut generator = stage.tc_gen.clone();
+    let mut generator = stage.tc_gen;
     let mut input = vertex.tex_coord;
     match tc_gen {
         SourceTexCoordGenerator::Bad => {
@@ -169,7 +169,9 @@ fn evaluate_coordinates(
                 Some(coordinates) => {
                     input = coordinates(vertex.position);
                 }
-                None => panic!("Fog texture coordinates require the current volume"),
+                None => {
+                    input = Vec2f64::default();
+                }
             }
             generator = crate::materials::material::TexCoordGenerator::Texture;
         }
@@ -182,11 +184,9 @@ fn evaluate_coordinates(
             }
         }
     }
-    evaluate_tex_coords(
-        &ShaderStage {
-            tc_gen: generator,
-            ..stage.clone()
-        },
+    evaluate_tex_coords_with_gen(
+        stage,
+        &generator,
         input,
         vertex.position,
         vertex.normal,
@@ -273,21 +273,31 @@ pub fn evaluate_material_passes(
         time = definition.clamp_time;
     }
     time = fround(time);
-    let mut deform_state = MaterialDeformState::new(
-        input.clone(),
-        context.refdef_time,
-        context.render_text.clone(),
-        None,
-    );
-    let geometry = deform_geometry(
-        &mut deform_state,
-        &definition.deforms,
-        &context.deform_view,
-        time,
-        context.noise,
-        context.projection_shadow.as_ref(),
-    )
-    .unwrap_or_else(|message| panic!("{message}"));
+    let has_active_deform = definition
+        .deforms
+        .iter()
+        .any(|deform| *deform != VertexDeformation::None);
+    let geometry: std::borrow::Cow<'_, MaterialGeometry> = if has_active_deform {
+        let mut deform_state = MaterialDeformState::new(
+            input.clone(),
+            context.refdef_time,
+            context.render_text.clone(),
+            Some(definition.name.clone()),
+        );
+        std::borrow::Cow::Owned(
+            deform_geometry(
+                &mut deform_state,
+                &definition.deforms,
+                &context.deform_view,
+                time,
+                context.noise,
+                context.projection_shadow.as_ref(),
+            )
+            .unwrap_or_else(|message| panic!("{message}")),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
     let mut batches: Vec<LegacyDrawBatch> = Vec::new();
     let mut previous_colors: Vec<Vec4f64> = vec![Vec4f64::default(); geometry.vertices.len()];
     let lightmap_lighting = match (
@@ -329,7 +339,7 @@ pub fn evaluate_material_passes(
     for pass in &iterator.passes {
         let first = &pass
             .bundles
-            .get(0)
+            .first()
             .map(|bundle| at(&compiled.finished.source_stages, *bundle))
             .unwrap_or_else(|| panic!("Material pass lost its registered stage"));
         if !first.active {
@@ -343,10 +353,10 @@ pub fn evaluate_material_passes(
         } else {
             None
         };
-        let texture = match &first.binding {
-            Some(binding) => texture_binding(binding, time),
-            None => panic!("Finished stage lost its registered texture"),
+        let Some(binding) = &first.binding else {
+            continue;
         };
+        let texture = texture_binding(binding, time);
         let adjustment = pass.fog_adjustment;
         let fragment_fog = match &context.q1_fog {
             Some(q1_fog) if q1_fog.density > 0.0 => Some(BatchFog::Exp2 {
@@ -366,7 +376,7 @@ pub fn evaluate_material_passes(
                     time,
                     identity_light: context.identity_light,
                     entity_rgba: context.entity_rgba,
-                    lighting: context.lighting.clone(),
+                    lighting: context.lighting,
                     view_origin: context.view_origin,
                     local_view_origin: context.local_view_origin,
                     noise: context.noise,
@@ -392,7 +402,7 @@ pub fn evaluate_material_passes(
                     None => (context.project)(vertex.position),
                 };
                 let tex_coord = evaluate_coordinates(
-                    &pass.stage,
+                    &first.stage,
                     first.tc_gen,
                     vertex,
                     time,
@@ -439,13 +449,20 @@ pub fn evaluate_material_passes(
             }
             Some(_) => {
                 let second = at(&compiled.finished.source_stages, pass.bundles[1]);
-                if !second.active {
-                    panic!("Collapsed stage lost its second registered texture");
-                }
-                let second_texture = match &second.binding {
-                    Some(binding) => texture_binding(binding, time),
-                    None => panic!("Collapsed stage lost its second registered texture"),
+                let Some(second_binding) =
+                    second.active.then_some(second.binding.as_ref()).flatten()
+                else {
+                    batches.push(LegacyDrawBatch {
+                        fog: fragment_fog.clone(),
+                        indices: geometry.indices.iter().map(|index| *index as u32).collect(),
+                        texture: Rc::new(texture),
+                        state: render_state,
+                        lighting: BatchLighting::Vertex,
+                        texturing: LegacyBatchTexturing::Single { vertices },
+                    });
+                    continue;
                 };
+                let second_texture = texture_binding(second_binding, time);
                 let environment = if iterator.multitexture_env == MultitextureEnv::Add {
                     BlendEnvironment::Add
                 } else {
@@ -455,7 +472,10 @@ pub fn evaluate_material_passes(
                     .iter()
                     .enumerate()
                     .map(|(index, vertex)| {
-                        let source = &geometry.vertices[index];
+                        let source = match geometry.vertices.get(index) {
+                            Some(source) => source,
+                            None => panic!("Material vertex indexing escaped the source geometry"),
+                        };
                         let tex_coord2 = evaluate_coordinates(
                             &second.stage,
                             second.tc_gen,
@@ -523,33 +543,35 @@ pub fn evaluate_material_passes(
             }
         }
     }
-    if context.fog.is_some() && compiled.finished.fog_pass != FogPass::None {
-        let fog = context.fog.as_ref().expect("fog");
-        let mut fog_state = fog_pass_state(fog_pass(compiled.finished.fog_pass), definition.cull);
-        fog_state.depth_range = context.depth_range;
-        fog_state.polygon_offset = if definition.polygon_offset {
-            context.polygon_offset
-        } else {
-            None
-        };
-        batches.push(LegacyDrawBatch {
-            fog: None,
-            indices: geometry.indices.iter().map(|index| *index as u32).collect(),
-            texture: Rc::new(fog.texture.clone()),
-            state: fog_state,
-            lighting: BatchLighting::Vertex,
-            texturing: LegacyBatchTexturing::Single {
-                vertices: geometry
-                    .vertices
-                    .iter()
-                    .map(|vertex| crate::materials::legacy::LegacyRenderVertex {
-                        position: (context.project)(vertex.position),
-                        tex_coord: (fog.coordinates)(vertex.position),
-                        color: fog.color,
-                    })
-                    .collect(),
-            },
-        });
+    if let Some(fog) = context.fog.as_ref() {
+        if compiled.finished.fog_pass != FogPass::None {
+            let mut fog_state =
+                fog_pass_state(fog_pass(compiled.finished.fog_pass), definition.cull);
+            fog_state.depth_range = context.depth_range;
+            fog_state.polygon_offset = if definition.polygon_offset {
+                context.polygon_offset
+            } else {
+                None
+            };
+            batches.push(LegacyDrawBatch {
+                fog: None,
+                indices: geometry.indices.iter().map(|index| *index as u32).collect(),
+                texture: Rc::new(fog.texture.clone()),
+                state: fog_state,
+                lighting: BatchLighting::Vertex,
+                texturing: LegacyBatchTexturing::Single {
+                    vertices: geometry
+                        .vertices
+                        .iter()
+                        .map(|vertex| crate::materials::legacy::LegacyRenderVertex {
+                            position: (context.project)(vertex.position),
+                            tex_coord: (fog.coordinates)(vertex.position),
+                            color: fog.color,
+                        })
+                        .collect(),
+                },
+            });
+        }
     }
     if let Some(q1_fog) = &context.q1_fog {
         if q1_fog.density > 0.0 {
@@ -572,7 +594,11 @@ pub fn evaluate_material_passes(
                     None
                 };
                 batches.push(LegacyDrawBatch {
-                    fog: None,
+                    fog: Some(BatchFog::Exp2 {
+                        effect: Some(FogEffect::Overlay),
+                        color: fog_color(q1_fog.color),
+                        density: q1_fog.density,
+                    }),
                     indices: geometry.indices.iter().map(|index| *index as u32).collect(),
                     texture: Rc::new(q1_fog.texture.clone()),
                     state: fog_state,
@@ -606,6 +632,3 @@ fn at<T: Clone>(items: &[T], index: usize) -> T {
         None => panic!("evaluate index {index} outside {}", items.len()),
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -47,15 +47,15 @@ use std::rc::Rc;
 use quake_content::model_attachment::{
     read_model_attachment, ModelAttachment, ModelGrip as ContentModelGrip,
 };
+use quake_content::q2_attachments::{apply_joint_grip, apply_mesh_grip, mesh_relative_grip};
 use quake_content::q2_weapon_attachments::{
     q2_weapon_attachment_unified, AttachmentAnchor, GripTransform, UnifiedAttachment,
 };
-use quake_content::q2_attachments::{apply_joint_grip, apply_mesh_grip, mesh_relative_grip};
 use quake_content::q3_held_weapons::{HandGrip, Q3_WEAPON_HAND_GRIP};
 use quake_contracts::math::{Axis, Vec3, Vec4};
 use quake_contracts::scene::{
-    DecodedModel, Md5Model, Md5SkinSelection, ModelPose, ModelTag, ModelTransform,
-    ModelVertex, Q2AliasModel, SceneEntity, SceneFlagsKind, SkeletonJointPose, SpriteModel,
+    DecodedModel, Md5Model, Md5SkinSelection, ModelPose, ModelTag, ModelTransform, ModelVertex,
+    Q2AliasModel, SceneEntity, SceneFlagsKind, SkeletonJointPose, SpriteModel,
 };
 use quake_core::math::{cross3, dot3, length3, scale3, sub3, vec3};
 use quake_formats::md3::{interpolate_md3_tags, Md3Tag};
@@ -107,8 +107,13 @@ pub fn held_alias_kind(model: &DecodedModel) -> Option<HeldAliasKind> {
 /// Attachment anchor (`ModelAttachmentDefinition` kind union).
 #[derive(Clone, Debug, PartialEq)]
 pub enum HeldAttachmentKind {
-    Joint { name: String },
-    Mesh { reference_frame: i32, vertices: [i32; 3] },
+    Joint {
+        name: String,
+    },
+    Mesh {
+        reference_frame: i32,
+        vertices: [i32; 3],
+    },
 }
 
 /// Attachment definition (`ModelAttachmentDefinition` in
@@ -179,16 +184,19 @@ pub fn definition_from_sidecar(attachment: &ModelAttachment) -> HeldAttachmentDe
             grip: model_transform_from_content_grip(grip),
             kind: HeldAttachmentKind::Joint { name: name.clone() },
         },
-        ModelAttachment::Mesh { digest, grip, reference_frame, vertices } => {
-            HeldAttachmentDefinition {
-                digest: digest.clone(),
-                grip: model_transform_from_content_grip(grip),
-                kind: HeldAttachmentKind::Mesh {
-                    reference_frame: *reference_frame,
-                    vertices: *vertices,
-                },
-            }
-        }
+        ModelAttachment::Mesh {
+            digest,
+            grip,
+            reference_frame,
+            vertices,
+        } => HeldAttachmentDefinition {
+            digest: digest.clone(),
+            grip: model_transform_from_content_grip(grip),
+            kind: HeldAttachmentKind::Mesh {
+                reference_frame: *reference_frame,
+                vertices: *vertices,
+            },
+        },
     }
 }
 
@@ -202,7 +210,10 @@ pub fn definition_from_q2_attachment(attachment: &UnifiedAttachment) -> HeldAtta
             AttachmentAnchor::Joint { joint_name } => HeldAttachmentKind::Joint {
                 name: (*joint_name).to_string(),
             },
-            AttachmentAnchor::Mesh { reference_frame, vertices } => HeldAttachmentKind::Mesh {
+            AttachmentAnchor::Mesh {
+                reference_frame,
+                vertices,
+            } => HeldAttachmentKind::Mesh {
                 reference_frame: *reference_frame as i32,
                 vertices: [vertices[0] as i32, vertices[1] as i32, vertices[2] as i32],
             },
@@ -422,9 +433,11 @@ pub fn repair_frames(entity: &SceneEntity) -> Result<RepairedFrames, String> {
                 fallback: false,
             });
         }
-        ModelPose::Frame { frame, previous_frame, back_lerp } => {
-            (*frame, *previous_frame, *back_lerp)
-        }
+        ModelPose::Frame {
+            frame,
+            previous_frame,
+            back_lerp,
+        } => (*frame, *previous_frame, *back_lerp),
     };
     // The TS integer checks are vacuous for the contracts `i32`
     // frame fields; only the back-lerp finiteness check remains.
@@ -432,11 +445,17 @@ pub fn repair_frames(entity: &SceneEntity) -> Result<RepairedFrames, String> {
         return Err("Invalid scene model pose".to_string());
     }
     if entity.flags.kind == SceneFlagsKind::Q2 && entity.flags.bits & 128 != 0 {
-        return Ok(RepairedFrames { frame, previous_frame, back_lerp, fallback: false });
+        return Ok(RepairedFrames {
+            frame,
+            previous_frame,
+            back_lerp,
+            fallback: false,
+        });
     }
     if let DecodedModel::Md5(model) = &entity.model {
-        if let Md5SkinSelection::Q2Md2Replacement { source_frame_count, .. } =
-            &model.skin_selection
+        if let Md5SkinSelection::Q2Md2Replacement {
+            source_frame_count, ..
+        } = &model.skin_selection
         {
             let count = *source_frame_count;
             let fallback =
@@ -448,7 +467,11 @@ pub fn repair_frames(entity: &SceneEntity) -> Result<RepairedFrames, String> {
             return Ok(RepairedFrames {
                 frame,
                 previous_frame,
-                back_lerp: if frame == previous_frame { 0.0 } else { back_lerp },
+                back_lerp: if frame == previous_frame {
+                    0.0
+                } else {
+                    back_lerp
+                },
                 fallback,
             });
         }
@@ -550,15 +573,27 @@ pub fn interpolate_scene_md2(
                 (move_x
                     + previous.position[0] * back_x
                     + vertex.position[0] * front_x
-                    + if shell { f64::from(normal.x) * 4.0 } else { 0.0 }) as f32,
+                    + if shell {
+                        f64::from(normal.x) * 4.0
+                    } else {
+                        0.0
+                    }) as f32,
                 (move_y
                     + previous.position[1] * back_y
                     + vertex.position[1] * front_y
-                    + if shell { f64::from(normal.y) * 4.0 } else { 0.0 }) as f32,
+                    + if shell {
+                        f64::from(normal.y) * 4.0
+                    } else {
+                        0.0
+                    }) as f32,
                 (move_z
                     + previous.position[2] * back_z
                     + vertex.position[2] * front_z
-                    + if shell { f64::from(normal.z) * 4.0 } else { 0.0 }) as f32,
+                    + if shell {
+                        f64::from(normal.z) * 4.0
+                    } else {
+                        0.0
+                    }) as f32,
             ),
         });
     }
@@ -599,16 +634,22 @@ pub fn sample_md5_pose(
                 z: f64::from(value.z),
                 w: f64::from(value.w),
             };
-            let orientation =
-                slerp_quaternion(&widened(old.orientation), &widened(joint.orientation), back_lerp);
+            let orientation = slerp_quaternion(
+                &widened(old.orientation),
+                &widened(joint.orientation),
+                back_lerp,
+            );
             Ok(SkeletonJointPose {
                 position: vec3(
                     (f64::from(old.position.x) * back_lerp
-                        + f64::from(joint.position.x) * (1.0 - back_lerp)) as f32,
+                        + f64::from(joint.position.x) * (1.0 - back_lerp))
+                        as f32,
                     (f64::from(old.position.y) * back_lerp
-                        + f64::from(joint.position.y) * (1.0 - back_lerp)) as f32,
+                        + f64::from(joint.position.y) * (1.0 - back_lerp))
+                        as f32,
                     (f64::from(old.position.z) * back_lerp
-                        + f64::from(joint.position.z) * (1.0 - back_lerp)) as f32,
+                        + f64::from(joint.position.z) * (1.0 - back_lerp))
+                        as f32,
                 ),
                 orientation: Vec4 {
                     x: orientation.x as f32,
@@ -646,7 +687,11 @@ pub fn interpolate_held_md3_tags(
         axes: tag.axis.clone(),
     };
     let tag = interpolate_md3_tags(&staged(start), &staged(end), name, fraction)?;
-    Ok(ModelTag { name: tag.name, origin: tag.origin, axis: tag.axes })
+    Ok(ModelTag {
+        name: tag.name,
+        origin: tag.origin,
+        axis: tag.axes,
+    })
 }
 
 /// `modelAttachmentTag` in `transform.ts`: only named tags or
@@ -662,7 +707,11 @@ pub fn model_attachment_tag(
     match (&entity.model, &entity.pose) {
         (
             DecodedModel::Q3Mesh(model),
-            ModelPose::Frame { frame, previous_frame, back_lerp },
+            ModelPose::Frame {
+                frame,
+                previous_frame,
+                back_lerp,
+            },
         ) => {
             let find = |wanted: i32| {
                 if wanted < 0 || model.frames.is_empty() {
@@ -706,35 +755,35 @@ pub fn model_attachment_tag(
                         )
                     })
                     .collect(),
-                ModelPose::Frame { frame, previous_frame, back_lerp } => {
-                    sample_md5_pose(model, *frame, *previous_frame, *back_lerp)?
-                        .iter()
-                        .map(|joint| {
-                            (
-                                Vec3f64 {
-                                    x: f64::from(joint.position.x),
-                                    y: f64::from(joint.position.y),
-                                    z: f64::from(joint.position.z),
-                                },
-                                Vec4f64 {
-                                    x: f64::from(joint.orientation.x),
-                                    y: f64::from(joint.orientation.y),
-                                    z: f64::from(joint.orientation.z),
-                                    w: f64::from(joint.orientation.w),
-                                },
-                                joint.scale,
-                            )
-                        })
-                        .collect()
-                }
+                ModelPose::Frame {
+                    frame,
+                    previous_frame,
+                    back_lerp,
+                } => sample_md5_pose(model, *frame, *previous_frame, *back_lerp)?
+                    .iter()
+                    .map(|joint| {
+                        (
+                            Vec3f64 {
+                                x: f64::from(joint.position.x),
+                                y: f64::from(joint.position.y),
+                                z: f64::from(joint.position.z),
+                            },
+                            Vec4f64 {
+                                x: f64::from(joint.orientation.x),
+                                y: f64::from(joint.orientation.y),
+                                z: f64::from(joint.orientation.z),
+                                w: f64::from(joint.orientation.w),
+                            },
+                            joint.scale,
+                        )
+                    })
+                    .collect(),
             };
             let Some((position, orientation, scale)) = joints.get(index) else {
                 return Ok(None);
             };
             let tag = joint_attachment_tag(name, *orientation, *position, *scale);
-            let narrow = |value: Vec3f64| {
-                vec3(value.x as f32, value.y as f32, value.z as f32)
-            };
+            let narrow = |value: Vec3f64| vec3(value.x as f32, value.y as f32, value.z as f32);
             Ok(Some(HeldModelTag {
                 name: tag.name,
                 origin: narrow(tag.origin),
@@ -793,7 +842,10 @@ pub fn create_model_grip(
                 )))
             }))
         }
-        HeldAttachmentKind::Mesh { reference_frame, vertices } => {
+        HeldAttachmentKind::Mesh {
+            reference_frame,
+            vertices,
+        } => {
             let DecodedModel::Q2Alias { model: source, .. } = &reference.model else {
                 return Err("Mesh attachment requires its declared MD2 source".to_string());
             };
@@ -815,8 +867,12 @@ pub fn create_model_grip(
                     })
                     .collect::<Result<_, _>>()?;
             }
-            let positions = &at(&trimmed.frames, *reference_frame, "attachment reference frame")?
-                .vertices;
+            let positions = &at(
+                &trimmed.frames,
+                *reference_frame,
+                "attachment reference frame",
+            )?
+            .vertices;
             let relative = mesh_relative_grip(
                 [
                     at(positions, 0, "attachment vertex")?.position,
@@ -894,7 +950,10 @@ pub struct NativeHeldWeapons<A: NativeHeldAssets> {
 impl<A: NativeHeldAssets> NativeHeldWeapons<A> {
     /// Construct with an empty grip cache.
     pub fn new(assets: A) -> Self {
-        Self { assets, grips: HashMap::new() }
+        Self {
+            assets,
+            grips: HashMap::new(),
+        }
     }
 
     /// Borrow the asset seam.
@@ -911,11 +970,7 @@ impl<A: NativeHeldAssets> NativeHeldWeapons<A> {
     /// `{content}/{resource-id}`; the sidecar wins when present
     /// (its parse errors propagate), otherwise the built-in Q2
     /// table by digest, otherwise no grip.
-    fn grip(
-        &mut self,
-        content: &str,
-        entity: &SceneEntity,
-    ) -> Result<Option<HeldGrip>, String> {
+    fn grip(&mut self, content: &str, entity: &SceneEntity) -> Result<Option<HeldGrip>, String> {
         let key = grip_key(content, &entity.resource.id);
         if let Some(existing) = self.grips.get(&key) {
             return existing.clone();

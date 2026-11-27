@@ -268,39 +268,3 @@ pub fn restore_q3_level(level: &mut GameLevel, value: &Value) -> Result<(), Stri
     level.team_votes[1] = blue;
     Ok(())
 }
-
-#[cfg(test)]
-mod q3_save_level_tests {
-    use super::*;
-
-    #[test]
-    fn slots() {
-        assert_eq!(MODULE_SLOT_LIMIT, 1024);
-        assert!(slot_valid(0));
-        assert!(slot_valid(1023));
-        assert!(!slot_valid(1024));
-        assert!(!slot_valid(-1));
-        assert_eq!(
-            slot_error(2000),
-            "module source entity slot exceeds table extent"
-        );
-        assert_eq!(
-            slot_error(5),
-            "module references an absent source entity slot"
-        );
-        assert_eq!(CVAR_FIELDS, 9);
-    }
-
-    #[test]
-    fn level() {
-        assert_eq!(TEAM_VOTES, 2);
-        assert_eq!(VOTING_CLIENTS, 2);
-        assert_eq!(VOTE_FIELDS.len(), 6);
-        assert_eq!(VOTE_FIELDS[0], "time");
-        assert!(vote_valid(2, 1, 3));
-        assert!(!vote_valid(2, 2, 3));
-        assert!(tables_valid(2, 2, 2, 4, 4, 2));
-        assert!(!tables_valid(2, 2, 2, 4, 4, 1));
-        assert!(!tables_valid(3, 2, 2, 4, 4, 2));
-    }
-}

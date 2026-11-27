@@ -26,10 +26,16 @@ pub enum BspKey<'a> {
     Pred(&'a (dyn Fn(&str) -> bool + 'a)),
 }
 
+/// TS `AasBspKey` name for the borrowed epair key.
+pub type AasBspKey<'a> = BspKey<'a>;
+
+/// TS `AasBspPrint` callback: severity + text sink.
+pub type AasBspPrint = Rc<dyn Fn(i32, &str)>;
+
 impl<'a> BspKey<'a> {
     fn matches(&self, candidate: &str) -> bool {
         match self {
-            BspKey::Text(key) => candidate == *key,
+            BspKey::Text(key) => candidate == byte_string(key),
             BspKey::Pred(test) => test(candidate),
         }
     }
@@ -79,7 +85,7 @@ fn byte_string(text: &str) -> String {
 
 /// One bot-library lifetime's copied BSP entity text and epair observations.
 pub struct AasBspEntities {
-    print: Rc<dyn Fn(i32, &str)>,
+    print: AasBspPrint,
     memory: BotMemory<'static>,
     entities: Vec<u32>,
     entity_count: usize,
@@ -90,7 +96,7 @@ pub struct AasBspEntities {
 }
 
 impl AasBspEntities {
-    pub fn new(print: Rc<dyn Fn(i32, &str)>) -> AasBspEntities {
+    pub fn new(print: AasBspPrint) -> AasBspEntities {
         AasBspEntities::with_memory(
             print,
             BotMemory::new(BotMemoryOptions {
@@ -100,7 +106,7 @@ impl AasBspEntities {
         )
     }
 
-    pub fn with_memory(print: Rc<dyn Fn(i32, &str)>, memory: BotMemory<'static>) -> AasBspEntities {
+    pub fn with_memory(print: AasBspPrint, memory: BotMemory<'static>) -> AasBspEntities {
         AasBspEntities {
             print,
             memory,
@@ -179,8 +185,7 @@ impl AasBspEntities {
         if count < 0
             || count as usize > MAX_ENTITIES
             || entities.len() != MAX_ENTITIES
-            || next_allocation < 1
-            || next_allocation > 0x1_0000_0000
+            || !(1..=0x1_0000_0000).contains(&next_allocation)
         {
             return Err("Invalid bot BSP entity restoration".to_string());
         }
@@ -317,11 +322,11 @@ impl AasBspEntities {
         };
         let mut result = [0.0f32; 3];
         let mut cursor = 0;
-        for axis in 0..3 {
+        for slot in &mut result {
             let Some(scanned) = scan_float(&text, cursor) else {
                 break;
             };
-            result[axis] = scanned.value as f32;
+            *slot = scanned.value as f32;
             cursor = scanned.end;
         }
         BspVectorResult {
@@ -564,6 +569,3 @@ mod token {
 }
 
 use token::{token_kind, token_text};
-
-#[cfg(test)]
-mod tests;

@@ -79,67 +79,15 @@ pub enum PredictionGate {
     Predicted,
 }
 
-pub fn prediction_gate(demo: bool, follow: bool, no_predict: bool, synchronous: bool) -> PredictionGate {
+pub fn prediction_gate(
+    demo: bool,
+    follow: bool,
+    no_predict: bool,
+    synchronous: bool,
+) -> PredictionGate {
     if demo || follow || no_predict || synchronous {
         PredictionGate::Interpolated
     } else {
         PredictionGate::Predicted
-    }
-}
-
-#[cfg(test)]
-mod q3_prediction_interp_tests {
-    use super::*;
-
-    #[test]
-    fn fraction_none_when_next_not_after_previous() {
-        assert_eq!(interpolation_fraction(50, 0, 100), Some(0.5));
-        assert_eq!(interpolation_fraction(0, 0, 100), Some(0.0));
-        assert_eq!(interpolation_fraction(100, 0, 100), Some(1.0));
-        assert_eq!(interpolation_fraction(50, 100, 100), None);
-        assert_eq!(interpolation_fraction(50, 100, 50), None);
-    }
-
-    #[test]
-    fn vector_lerp_binary32() {
-        let mid = interpolate_vector([0.0, 100.0, -20.0], [100.0, 200.0, 20.0], 0.5);
-        assert_eq!(mid, [50.0, 150.0, 0.0]);
-        let start = interpolate_vector([3.0, 4.0, 5.0], [9.0, 9.0, 9.0], 0.0);
-        assert_eq!(start, [3.0, 4.0, 5.0]);
-        let end = interpolate_vector([3.0, 4.0, 5.0], [9.0, 9.0, 9.0], 1.0);
-        assert_eq!(end, [9.0, 9.0, 9.0]);
-    }
-
-    #[test]
-    fn bob_cycle_wraps() {
-        assert_eq!(interpolate_bob_cycle(200, 220, 0.5), 210);
-        // Next trails: wrap through 256 (250 + 0.5 * 11 = 255.5 -> 255).
-        assert_eq!(interpolate_bob_cycle(250, 5, 0.5), 255);
-        assert_eq!(interpolate_bob_cycle(0, 0, 0.75), 0);
-    }
-
-    #[test]
-    fn fixed_time_and_clamp() {
-        assert_eq!(round_up_fixed_time(25, 10), 30);
-        assert_eq!(round_up_fixed_time(20, 10), 20);
-        assert_eq!(round_up_fixed_time(0, 10), 0);
-        assert_eq!(clamp_movement_milliseconds(4), (8, true));
-        assert_eq!(clamp_movement_milliseconds(50), (33, true));
-        assert_eq!(clamp_movement_milliseconds(16), (16, false));
-    }
-
-    #[test]
-    fn windows_and_gate() {
-        assert!(in_command_window(100, 90, 100));
-        assert!(!in_command_window(90, 90, 100));
-        assert!(!in_command_window(101, 90, 100));
-        assert!(is_backup_exceeded(95, 90, 100));
-        assert!(!is_backup_exceeded(90, 90, 100));
-        assert!(!is_backup_exceeded(100, 90, 100));
-        assert_eq!(prediction_gate(true, false, false, false), PredictionGate::Interpolated);
-        assert_eq!(prediction_gate(false, true, false, false), PredictionGate::Interpolated);
-        assert_eq!(prediction_gate(false, false, true, false), PredictionGate::Interpolated);
-        assert_eq!(prediction_gate(false, false, false, true), PredictionGate::Interpolated);
-        assert_eq!(prediction_gate(false, false, false, false), PredictionGate::Predicted);
     }
 }

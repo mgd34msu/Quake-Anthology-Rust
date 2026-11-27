@@ -110,12 +110,7 @@ pub fn configure_count(
 }
 
 /// `setCount` in `commands.ts`: same growth rule, written unconditionally.
-pub fn set_count(
-    host: &mut impl CompositionQ1Host,
-    item: &str,
-    count: usize,
-    capacity: usize,
-) {
+pub fn set_count(host: &mut impl CompositionQ1Host, item: &str, count: usize, capacity: usize) {
     configure_count(host, item, count, capacity);
 }
 
@@ -184,7 +179,8 @@ pub fn q1_ctf_weapon_cycle<H: CompositionQ1Host>(
         .unwrap_or(0);
     let len = order.len();
     for step in 1..=len {
-        let index = ((current as i32 + if reverse { -(step as i32) } else { step as i32 }
+        let index = ((current as i32
+            + if reverse { -(step as i32) } else { step as i32 }
             + (len as i32) * 2)
             % (len as i32)) as usize;
         let (item, weapon) = order[index].clone();
@@ -372,10 +368,7 @@ pub fn give_q1_inventory<H: CompositionQ1Host>(
         return Ok(None);
     }
     if let Some(shorthand) = ammo_shorthand(&input) {
-        let available: Vec<String> = weapons
-            .iter()
-            .filter_map(|w| host.weapon_ammo(w))
-            .collect();
+        let available: Vec<String> = weapons.iter().filter_map(|w| host.weapon_ammo(w)).collect();
         if !available.iter().any(|a| a == shorthand) {
             host.message(&format!("Ammo {input} is unavailable in this arsenal\n"));
             return Ok(None);
@@ -408,7 +401,7 @@ pub fn give_q1_inventory<H: CompositionQ1Host>(
 }
 
 fn normalize_name(name: &str) -> String {
-    name.replace(' ', "").replace('_', "")
+    name.replace([' ', '_'], "")
 }
 
 fn find_named_weapon<H: CompositionQ1Host>(
@@ -419,9 +412,7 @@ fn find_named_weapon<H: CompositionQ1Host>(
 ) -> Option<String> {
     let hipnotic = weapons.iter().any(|w| w == "hipnotic:laser");
     let last = args.last();
-    let named_input = if args.len() > 1
-        && last.is_some_and(|v| is_integer(v))
-    {
+    let named_input = if args.len() > 1 && last.is_some_and(|v| is_integer(v)) {
         args[..args.len() - 1].join(" ").to_ascii_lowercase()
     } else {
         args.join(" ").to_ascii_lowercase()

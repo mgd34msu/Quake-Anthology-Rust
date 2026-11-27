@@ -25,8 +25,20 @@ pub struct BspVertex {
 }
 
 impl BspVertex {
-    pub fn new(position: Vec3, normal: Vec3, tex_coord: Vec2, lightmap_coord: Vec2, color: Vec4) -> Self {
-        Self { position, normal, tex_coord, lightmap_coord, color }
+    pub fn new(
+        position: Vec3,
+        normal: Vec3,
+        tex_coord: Vec2,
+        lightmap_coord: Vec2,
+        color: Vec4,
+    ) -> Self {
+        Self {
+            position,
+            normal,
+            tex_coord,
+            lightmap_coord,
+            color,
+        }
     }
 }
 
@@ -72,7 +84,9 @@ impl std::fmt::Debug for PatchAllocation {
 /// `PatchAllocator` (`allocate(length)`).
 pub trait PatchAllocator {
     fn allocate_patch(&mut self, bytes: usize) -> PatchAllocation;
-    fn next_address(&self) -> usize { 0 }
+    fn next_address(&self) -> usize {
+        0
+    }
 }
 
 /// Diagnostic allocator: fresh zeroed `Vec<u8>` per block (`Uint8Array`).
@@ -85,9 +99,15 @@ impl PatchAllocator for DiagnosticPatchAllocator {
     fn allocate_patch(&mut self, bytes: usize) -> PatchAllocation {
         let addr = self.next;
         self.next = self.next.wrapping_add(bytes.max(1));
-        PatchAllocation { bytes: vec![0u8; bytes], address: addr, freed: false }
+        PatchAllocation {
+            bytes: vec![0u8; bytes],
+            address: addr,
+            freed: false,
+        }
     }
-    fn next_address(&self) -> usize { self.next }
+    fn next_address(&self) -> usize {
+        self.next
+    }
 }
 
 /// `PatchMemoryProfile` (`diagnostic` vs source-zone).
@@ -97,9 +117,15 @@ pub enum PatchMemoryProfile {
 }
 
 impl PatchMemoryProfile {
-    pub fn diagnostic() -> Self { Self::Diagnostic(DiagnosticPatchAllocator::default()) }
-    pub fn source_zone(allocator: Box<dyn PatchAllocator>) -> Self { Self::SourceZone(allocator) }
-    pub fn is_diagnostic(&self) -> bool { matches!(self, Self::Diagnostic(_)) }
+    pub fn diagnostic() -> Self {
+        Self::Diagnostic(DiagnosticPatchAllocator::default())
+    }
+    pub fn source_zone(allocator: Box<dyn PatchAllocator>) -> Self {
+        Self::SourceZone(allocator)
+    }
+    pub fn is_diagnostic(&self) -> bool {
+        matches!(self, Self::Diagnostic(_))
+    }
 }
 
 /// Binary block (`PatchBlock` in TS: `bytes` + `view` + `address`).
@@ -111,7 +137,9 @@ pub struct PatchBlock {
 
 impl PatchBlock {
     #[allow(dead_code)]
-    fn new(bytes: Vec<u8>, address: usize) -> Self { Self { bytes, address } }
+    fn new(bytes: Vec<u8>, address: usize) -> Self {
+        Self { bytes, address }
+    }
     fn view_u8(&self, offset: usize) -> u8 {
         // `view.getUint8` at byte offset.
         self.bytes.get(offset).copied().unwrap_or(0)
@@ -122,7 +150,7 @@ impl PatchBlock {
         i32::from_le_bytes([b(0) as u8, b(1) as u8, b(2) as u8, b(3) as u8])
     }
     fn view_f32(&self, offset: usize) -> f32 {
-        let b = |o: usize| self.bytes.get(offset + o).copied().unwrap_or(0) as u8;
+        let b = |o: usize| self.bytes.get(offset + o).copied().unwrap_or(0);
         f32::from_le_bytes([b(0), b(1), b(2), b(3)])
     }
     fn put_i32(&mut self, offset: usize, value: i32) {
@@ -215,8 +243,15 @@ fn temporary_block(profile: &mut PatchMemoryProfile, length: usize) -> Temporary
     match profile {
         PatchMemoryProfile::Diagnostic(allocator) => {
             let alloc = allocator.allocate_patch(length);
-            let block = PatchBlock { bytes: vec![0u8; length], address: alloc.address };
-            TemporaryBlock { block, freed: false, alloc: Some(alloc) }
+            let block = PatchBlock {
+                bytes: vec![0u8; length],
+                address: alloc.address,
+            };
+            TemporaryBlock {
+                block,
+                freed: false,
+                alloc: Some(alloc),
+            }
         }
         PatchMemoryProfile::SourceZone(allocator) => {
             let alloc = allocator.allocate_patch(length);
@@ -224,8 +259,15 @@ fn temporary_block(profile: &mut PatchMemoryProfile, length: usize) -> Temporary
             // block's vec as the live storate and mirror the address. The
             // allocation's vec stays the owner for zeroing semantics (TS
             // `temporaryBlock` returns `allocation.bytes` directly).
-            let block = PatchBlock { bytes: vec![0u8; length], address: alloc.address };
-            TemporaryBlock { block, freed: false, alloc: Some(alloc) }
+            let block = PatchBlock {
+                bytes: vec![0u8; length],
+                address: alloc.address,
+            };
+            TemporaryBlock {
+                block,
+                freed: false,
+                alloc: Some(alloc),
+            }
         }
     }
 }
@@ -247,15 +289,27 @@ fn put_vec3(block: &mut PatchBlock, offset: usize, value: Vec3) {
 fn read_vertex(block: &PatchBlock, offset: usize) -> BspVertex {
     let position = read_vec3(block, offset);
     let normal = read_vec3(block, offset + 28);
-    let tex_coord = Vec2 { x: block.view_f32(offset + 12), y: block.view_f32(offset + 16) };
-    let lightmap_coord = Vec2 { x: block.view_f32(offset + 20), y: block.view_f32(offset + 24) };
+    let tex_coord = Vec2 {
+        x: block.view_f32(offset + 12),
+        y: block.view_f32(offset + 16),
+    };
+    let lightmap_coord = Vec2 {
+        x: block.view_f32(offset + 20),
+        y: block.view_f32(offset + 24),
+    };
     let color = Vec4 {
         x: block.view_u8(offset + 40) as f32,
         y: block.view_u8(offset + 41) as f32,
         z: block.view_u8(offset + 42) as f32,
         w: block.view_u8(offset + 43) as f32,
     };
-    BspVertex { position, normal, tex_coord, lightmap_coord, color }
+    BspVertex {
+        position,
+        normal,
+        tex_coord,
+        lightmap_coord,
+        color,
+    }
 }
 
 fn put_vertex(block: &mut PatchBlock, offset: usize, value: &BspVertex) {
@@ -294,12 +348,26 @@ pub struct AllocatedPatchMesh {
 }
 
 impl AllocatedPatchMesh {
-    pub fn new(block: PatchBlock, width_block: PatchBlock, height_block: PatchBlock, indices: Vec<i64>) -> Self {
-        Self { block, width_block, height_block, indices }
+    pub fn new(
+        block: PatchBlock,
+        width_block: PatchBlock,
+        height_block: PatchBlock,
+        indices: Vec<i64>,
+    ) -> Self {
+        Self {
+            block,
+            width_block,
+            height_block,
+            indices,
+        }
     }
 
-    pub fn width(&self) -> i64 { self.block.view_i32(76) as i64 }
-    pub fn height(&self) -> i64 { self.block.view_i32(80) as i64 }
+    pub fn width(&self) -> i64 {
+        self.block.view_i32(76) as i64
+    }
+    pub fn height(&self) -> i64 {
+        self.block.view_i32(80) as i64
+    }
 
     pub fn vertices(&self) -> Vec<BspVertex> {
         let count = (self.width() * self.height()) as usize;
@@ -318,27 +386,49 @@ impl AllocatedPatchMesh {
         read_errors(&self.height_block, self.height() as usize)
     }
 
-    pub fn indices(&self) -> &[i64] { &self.indices }
+    pub fn indices(&self) -> &[i64] {
+        &self.indices
+    }
 
-    pub fn lod_origin(&self) -> Vec3 { read_vec3(&self.block, 52) }
+    pub fn lod_origin(&self) -> Vec3 {
+        read_vec3(&self.block, 52)
+    }
 
-    pub fn lod_radius(&self) -> f32 { self.block.view_f32(64) }
-    pub fn set_lod_radius(&mut self, value: f32) { self.block.put_f32(64, value); }
+    pub fn lod_radius(&self) -> f32 {
+        self.block.view_f32(64)
+    }
+    pub fn set_lod_radius(&mut self, value: f32) {
+        self.block.put_f32(64, value);
+    }
 
-    pub fn lod_fixed(&self) -> i32 { self.block.view_i32(68) }
-    pub fn set_lod_fixed(&mut self, value: i32) { self.block.put_i32(68, value); }
+    pub fn lod_fixed(&self) -> i32 {
+        self.block.view_i32(68)
+    }
+    pub fn set_lod_fixed(&mut self, value: i32) {
+        self.block.put_i32(68, value);
+    }
 
-    pub fn lod_stitched(&self) -> bool { self.block.view_i32(72) != 0 }
-    pub fn set_lod_stitched(&mut self, value: bool) { self.block.put_i32(72, if value { 1 } else { 0 }); }
+    pub fn lod_stitched(&self) -> bool {
+        self.block.view_i32(72) != 0
+    }
+    pub fn set_lod_stitched(&mut self, value: bool) {
+        self.block.put_i32(72, if value { 1 } else { 0 });
+    }
 
     pub fn set_lod_volume(&mut self, origin: Vec3, radius: f32) {
         put_vec3(&mut self.block, 52, origin);
         self.set_lod_radius(radius);
     }
 
-    pub fn block_bytes(&self) -> &[u8] { &self.block.bytes }
-    pub fn width_block_bytes(&self) -> &[u8] { &self.width_block.bytes }
-    pub fn height_block_bytes(&self) -> &[u8] { &self.height_block.bytes }
+    pub fn block_bytes(&self) -> &[u8] {
+        &self.block.bytes
+    }
+    pub fn width_block_bytes(&self) -> &[u8] {
+        &self.width_block.bytes
+    }
+    pub fn height_block_bytes(&self) -> &[u8] {
+        &self.height_block.bytes
+    }
 }
 
 /// `TemporaryPatchMesh` (`CL_RefMalloc` TAG_RENDERER zone until hunk move).
@@ -354,15 +444,25 @@ pub struct TemporaryPatchMesh {
 impl TemporaryPatchMesh {
     /// `TemporaryPatchMesh.create(mesh, profile)`.
     pub fn create(mesh: &PatchMeshInput, profile: PatchMemoryProfile) -> Self {
-        let (mut prof, grid, width_alloc, height_alloc) = allocate_triplet(profile, mesh.width, mesh.height);
+        let (prof, grid, width_alloc, height_alloc) =
+            allocate_triplet(profile, mesh.width, mesh.height);
         let _ = &prof; // profile ownership kept for `moveToHunk` call string;
-        let mut grid_block = PatchBlock { bytes: vec![0u8; 92 + (mesh.width * mesh.height * 44) as usize], address: 0 };
+        let mut grid_block = PatchBlock {
+            bytes: vec![0u8; 92 + (mesh.width * mesh.height * 44) as usize],
+            address: 0,
+        };
         // Seed type and bounds before filling vertices (TS fills zero first).
         grid_block.put_i32(0, 3);
         // width / height error blocks
-        let mut width_block = PatchBlock { bytes: vec![0u8; mesh.width as usize * 4], address: width_alloc.address() };
+        let mut width_block = PatchBlock {
+            bytes: vec![0u8; mesh.width as usize * 4],
+            address: width_alloc.address(),
+        };
         put_errors(&mut width_block, &mesh.width_lod_error);
-        let mut height_block = PatchBlock { bytes: vec![0u8; mesh.height as usize * 4], address: height_alloc.address() };
+        let mut height_block = PatchBlock {
+            bytes: vec![0u8; mesh.height as usize * 4],
+            address: height_alloc.address(),
+        };
         put_errors(&mut height_block, &mesh.height_lod_error);
         // store error addresses at 84/88 (the `address` half of the seam).
         grid_block.put_i32(84, width_block.address as i32);
@@ -370,19 +470,45 @@ impl TemporaryPatchMesh {
         grid_block.put_i32(76, mesh.width as i32);
         grid_block.put_i32(80, mesh.height as i32);
         // Bounds sweep with 99999 sentinels.
-        let mut minimum = Vec3 { x: 99999.0, y: 99999.0, z: 99999.0 };
-        let mut maximum = Vec3 { x: -99999.0, y: -99999.0, z: -99999.0 };
+        let mut minimum = Vec3 {
+            x: 99999.0,
+            y: 99999.0,
+            z: 99999.0,
+        };
+        let mut maximum = Vec3 {
+            x: -99999.0,
+            y: -99999.0,
+            z: -99999.0,
+        };
         for y in 0..mesh.height {
             for x in 0..mesh.width {
                 let index = (y * mesh.width + x) as usize;
-                let point = mesh.vertices.get(index).copied().unwrap_or(BspVertex { position: Vec3::default(), normal: Vec3::default(), tex_coord: Vec2::default(), lightmap_coord: Vec2::default(), color: Vec4::default() });
+                let point = mesh.vertices.get(index).copied().unwrap_or(BspVertex {
+                    position: Vec3::default(),
+                    normal: Vec3::default(),
+                    tex_coord: Vec2::default(),
+                    lightmap_coord: Vec2::default(),
+                    color: Vec4::default(),
+                });
                 put_vertex(&mut grid_block, 92 + index * 44, &point);
-                if point.position.x < minimum.x { minimum.x = point.position.x; }
-                if point.position.y < minimum.y { minimum.y = point.position.y; }
-                if point.position.z < minimum.z { minimum.z = point.position.z; }
-                if point.position.x > maximum.x { maximum.x = point.position.x; }
-                if point.position.y > maximum.y { maximum.y = point.position.y; }
-                if point.position.z > maximum.z { maximum.z = point.position.z; }
+                if point.position.x < minimum.x {
+                    minimum.x = point.position.x;
+                }
+                if point.position.y < minimum.y {
+                    minimum.y = point.position.y;
+                }
+                if point.position.z < minimum.z {
+                    minimum.z = point.position.z;
+                }
+                if point.position.x > maximum.x {
+                    maximum.x = point.position.x;
+                }
+                if point.position.y > maximum.y {
+                    maximum.y = point.position.y;
+                }
+                if point.position.z > maximum.z {
+                    maximum.z = point.position.z;
+                }
             }
         }
         put_vec3(&mut grid_block, 12, minimum);
@@ -392,7 +518,10 @@ impl TemporaryPatchMesh {
             y: (minimum.y + maximum.y) * 0.5,
             z: (minimum.z + maximum.z) * 0.5,
         };
-        let radius = ((minimum.x - origin.x).powi(2) + (minimum.y - origin.y).powi(2) + (minimum.z - origin.z).powi(2)).sqrt();
+        let radius = ((minimum.x - origin.x).powi(2)
+            + (minimum.y - origin.y).powi(2)
+            + (minimum.z - origin.z).powi(2))
+        .sqrt();
         put_vec3(&mut grid_block, 36, origin);
         grid_block.put_f32(48, radius);
         // The diagnostic / source-zone allocations are kept alive for `free`;
@@ -400,9 +529,21 @@ impl TemporaryPatchMesh {
         // Mirror the live blocks into the TemporaryBlocks so `bytes()` reads
         // the filled state.
         let (profile_diag, profile_source) = destructure_profile(prof);
-        let mut grid = TemporaryBlock { block: grid_block, freed: false, alloc: grid.alloc };
-        let mut width = TemporaryBlock { block: width_block, freed: false, alloc: width_alloc.alloc };
-        let mut height = TemporaryBlock { block: height_block, freed: false, alloc: height_alloc.alloc };
+        let grid = TemporaryBlock {
+            block: grid_block,
+            freed: false,
+            alloc: grid.alloc,
+        };
+        let width = TemporaryBlock {
+            block: width_block,
+            freed: false,
+            alloc: width_alloc.alloc,
+        };
+        let height = TemporaryBlock {
+            block: height_block,
+            freed: false,
+            alloc: height_alloc.alloc,
+        };
         // Ensure alloc handles reflect the block addresses (diagnostic bumps).
         let _ = grid.address();
         let _ = width.address();
@@ -432,18 +573,25 @@ impl TemporaryPatchMesh {
     }
 
     /// `TemporaryPatchMesh::moveToHunk` (pinned `tr_bsp.c` self-copy bug).
-    pub fn move_to_hunk(&mut self, allocate: &mut dyn FnMut(&str, usize) -> PatchBlock) -> AllocatedPatchMesh {
+    pub fn move_to_hunk(
+        &mut self,
+        allocate: &mut dyn FnMut(&str, usize) -> PatchBlock,
+    ) -> AllocatedPatchMesh {
         let grid_bytes = self.grid.bytes().to_vec();
         let width_bytes = self.width_alloc.bytes().to_vec();
         // Height is pinned to zero in the hunk (self-copy of the old array).
         let height_bytes = vec![0u8; (self.height() * 4) as usize];
         let mut grid_block = allocate("R_MovePatchSurfacesToHunk:grid", grid_bytes.len());
         grid_block.bytes.copy_from_slice(&grid_bytes);
-        let mut width_block = allocate("R_MovePatchSurfacesToHunk:widthLodError", width_bytes.len());
+        let mut width_block =
+            allocate("R_MovePatchSurfacesToHunk:widthLodError", width_bytes.len());
         width_block.bytes.copy_from_slice(&width_bytes);
         let width_addr = width_block.address as i32;
         grid_block.put_i32(84, width_addr);
-        let mut height_block = allocate("R_MovePatchSurfacesToHunk:heightLodError", height_bytes.len());
+        let height_block = allocate(
+            "R_MovePatchSurfacesToHunk:heightLodError",
+            height_bytes.len(),
+        );
         // The height block stays zeroed (pinned self-copy reads the freed
         // source; the new hunk array is never filled).
         let height_addr = height_block.address as i32;
@@ -472,8 +620,12 @@ impl TemporaryPatchMesh {
     }
 
     // Accessors mirror `AllocatedPatchMesh` (the superclass surface).
-    pub fn width(&self) -> i64 { self.grid.view().view_i32(76) as i64 }
-    pub fn height(&self) -> i64 { self.grid.view().view_i32(80) as i64 }
+    pub fn width(&self) -> i64 {
+        self.grid.view().view_i32(76) as i64
+    }
+    pub fn height(&self) -> i64 {
+        self.grid.view().view_i32(80) as i64
+    }
     pub fn vertices(&self) -> Vec<BspVertex> {
         let count = (self.width() * self.height()) as usize;
         let block = self.grid.view();
@@ -483,23 +635,52 @@ impl TemporaryPatchMesh {
         }
         out
     }
-    pub fn width_lod_error(&self) -> Vec<f32> { read_errors(self.width_alloc.view(), self.width() as usize) }
-    pub fn height_lod_error(&self) -> Vec<f32> { read_errors(self.height_alloc.view(), self.height() as usize) }
-    pub fn indices(&self) -> &[i64] { &self.indices }
-    pub fn lod_origin(&self) -> Vec3 { read_vec3(self.grid.view(), 52) }
-    pub fn lod_radius(&self) -> f32 { self.grid.view().view_f32(64) }
-    pub fn set_lod_radius(&mut self, v: f32) { self.grid.view_mut().put_f32(64, v); }
-    pub fn lod_fixed(&self) -> i32 { self.grid.view().view_i32(68) }
-    pub fn set_lod_fixed(&mut self, v: i32) { self.grid.view_mut().put_i32(68, v); }
-    pub fn lod_stitched(&self) -> bool { self.grid.view().view_i32(72) != 0 }
-    pub fn set_lod_stitched(&mut self, v: bool) { self.grid.view_mut().put_i32(72, if v { 1 } else { 0 }); }
+    pub fn width_lod_error(&self) -> Vec<f32> {
+        read_errors(self.width_alloc.view(), self.width() as usize)
+    }
+    pub fn height_lod_error(&self) -> Vec<f32> {
+        read_errors(self.height_alloc.view(), self.height() as usize)
+    }
+    pub fn indices(&self) -> &[i64] {
+        &self.indices
+    }
+    pub fn lod_origin(&self) -> Vec3 {
+        read_vec3(self.grid.view(), 52)
+    }
+    pub fn lod_radius(&self) -> f32 {
+        self.grid.view().view_f32(64)
+    }
+    pub fn set_lod_radius(&mut self, v: f32) {
+        self.grid.view_mut().put_f32(64, v);
+    }
+    pub fn lod_fixed(&self) -> i32 {
+        self.grid.view().view_i32(68)
+    }
+    pub fn set_lod_fixed(&mut self, v: i32) {
+        self.grid.view_mut().put_i32(68, v);
+    }
+    pub fn lod_stitched(&self) -> bool {
+        self.grid.view().view_i32(72) != 0
+    }
+    pub fn set_lod_stitched(&mut self, v: bool) {
+        self.grid.view_mut().put_i32(72, if v { 1 } else { 0 });
+    }
     pub fn set_lod_volume(&mut self, origin: Vec3, radius: f32) {
         put_vec3(self.grid.view_mut(), 52, origin);
         self.set_lod_radius(radius);
     }
 }
 
-fn allocate_triplet(profile: PatchMemoryProfile, width: i64, height: i64) -> (PatchMemoryProfile, TemporaryBlock, TemporaryBlock, TemporaryBlock) {
+fn allocate_triplet(
+    profile: PatchMemoryProfile,
+    width: i64,
+    height: i64,
+) -> (
+    PatchMemoryProfile,
+    TemporaryBlock,
+    TemporaryBlock,
+    TemporaryBlock,
+) {
     let mut profile = profile;
     let grid = temporary_block(&mut profile, 92 + (width * height * 44) as usize);
     let width_alloc = temporary_block(&mut profile, (width * 4) as usize);
@@ -507,7 +688,12 @@ fn allocate_triplet(profile: PatchMemoryProfile, width: i64, height: i64) -> (Pa
     (profile, grid, width_alloc, height_alloc)
 }
 
-fn destructure_profile(profile: PatchMemoryProfile) -> (Option<DiagnosticPatchAllocator>, Option<Box<dyn PatchAllocator>>) {
+fn destructure_profile(
+    profile: PatchMemoryProfile,
+) -> (
+    Option<DiagnosticPatchAllocator>,
+    Option<Box<dyn PatchAllocator>>,
+) {
     match profile {
         PatchMemoryProfile::Diagnostic(a) => (Some(a), None),
         PatchMemoryProfile::SourceZone(a) => (None, Some(a)),
@@ -523,4 +709,3 @@ pub fn patch_grid_block_bytes(width: i64, height: i64) -> usize {
 pub fn patch_error_block_bytes(count: i64) -> usize {
     (count * 4) as usize
 }
-

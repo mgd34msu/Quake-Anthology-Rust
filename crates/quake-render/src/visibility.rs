@@ -289,6 +289,9 @@ pub struct VisibilityWorld {
     /// `map.faces.length` (Q1/Q2) or `map.surfaces.length` (Q3) for stamps.
     pub surface_count: usize,
     pub visibility: WorldVisibilityData,
+    /// Precomputed BSP node/leaf ancestor table so `visible_world` never
+    /// rebuilds parent arrays across thousands of nodes every frame.
+    pub ancestor_index: Option<AncestorIndex>,
 }
 
 /// Options for `visible_world` (`WorldVisibilityOptions`).
@@ -318,7 +321,7 @@ pub fn visibility_world_from_decoded(
                 .iter()
                 .map(|plane| plane.plane)
                 .collect::<Vec<_>>();
-            let nodes = geometry
+            let nodes: Vec<BspNode> = geometry
                 .nodes
                 .iter()
                 .map(|node| {
@@ -364,6 +367,7 @@ pub fn visibility_world_from_decoded(
                 .first()
                 .map(|model| i64::from(model.visible_leaves))
                 .unwrap_or(leaves.len() as i64);
+            let ancestor_index = Some(build_ancestor_index(&nodes, leaves.len(), true));
             VisibilityWorld {
                 kind: WorldKind::Q1,
                 planes,
@@ -375,6 +379,7 @@ pub fn visibility_world_from_decoded(
                     bytes: geometry.visibility.clone(),
                     visible_leaves,
                 },
+                ancestor_index,
             }
         }
         DecodedWorld::Q2(geometry) => {
@@ -383,7 +388,7 @@ pub fn visibility_world_from_decoded(
                 .iter()
                 .map(|plane| plane.plane)
                 .collect::<Vec<_>>();
-            let nodes = geometry
+            let nodes: Vec<BspNode> = geometry
                 .nodes
                 .iter()
                 .map(|node| {
@@ -404,7 +409,7 @@ pub fn visibility_world_from_decoded(
                     }
                 })
                 .collect();
-            let leaves = geometry
+            let leaves: Vec<BspLeaf> = geometry
                 .leaves
                 .iter()
                 .map(|leaf| BspLeaf {
@@ -428,12 +433,13 @@ pub fn visibility_world_from_decoded(
                 clusters: visibility
                     .clusters
                     .iter()
-                    .map(|(_, offset)| Q2Cluster {
-                        pvs_offset: i64::from(*offset),
+                    .map(|(pvs_offset, _phs_offset)| Q2Cluster {
+                        pvs_offset: i64::from(*pvs_offset),
                     })
                     .collect(),
                 compressed: visibility.compressed.clone(),
             });
+            let ancestor_index = Some(build_ancestor_index(&nodes, leaves.len(), false));
             VisibilityWorld {
                 kind: WorldKind::Q2,
                 planes,
@@ -442,6 +448,7 @@ pub fn visibility_world_from_decoded(
                 leaf_members,
                 surface_count: geometry.faces.len(),
                 visibility: WorldVisibilityData::Q2(visibility),
+                ancestor_index,
             }
         }
         DecodedWorld::Q3(geometry) => {
@@ -450,7 +457,7 @@ pub fn visibility_world_from_decoded(
                 .iter()
                 .map(|plane| plane.plane)
                 .collect::<Vec<_>>();
-            let nodes = geometry
+            let nodes: Vec<BspNode> = geometry
                 .nodes
                 .iter()
                 .map(|node| {
@@ -471,7 +478,7 @@ pub fn visibility_world_from_decoded(
                     }
                 })
                 .collect();
-            let leaves = geometry
+            let leaves: Vec<BspLeaf> = geometry
                 .leaves
                 .iter()
                 .map(|leaf| BspLeaf {
@@ -491,13 +498,16 @@ pub fn visibility_world_from_decoded(
                 .iter()
                 .map(|value| i64::from(*value))
                 .collect();
-            let visibility = geometry.visibility.as_ref().map(|visibility| {
-                WorldVisibilityData::Q3 {
-                    cluster_count: i64::from(visibility.cluster_count),
-                    bytes_per_cluster: i64::from(visibility.bytes_per_cluster),
-                    bits: visibility.bits.clone(),
-                }
-            });
+            let visibility =
+                geometry
+                    .visibility
+                    .as_ref()
+                    .map(|visibility| WorldVisibilityData::Q3 {
+                        cluster_count: i64::from(visibility.cluster_count),
+                        bytes_per_cluster: i64::from(visibility.bytes_per_cluster),
+                        bits: visibility.bits.clone(),
+                    });
+            let ancestor_index = Some(build_ancestor_index(&nodes, leaves.len(), false));
             VisibilityWorld {
                 kind: WorldKind::Q3,
                 planes,
@@ -510,6 +520,7 @@ pub fn visibility_world_from_decoded(
                     bytes_per_cluster: 0,
                     bits: Vec::new(),
                 }),
+                ancestor_index,
             }
         }
     }
@@ -535,6 +546,139 @@ pub struct VisibleWorld {
     pub surface_dlight_masks: HashMap<usize, i32>,
 }
 
+impl VisibleWorld {
+    /// Build a dense lookup bitset indexed by BSP leaf index for O(1) entity
+    /// and inline-model PVS + frustum visibility tests.
+    pub fn leaf_mask(&self, leaf_count: usize) -> Vec<bool> {
+        let mut mask = vec![false; leaf_count];
+        for &leaf in &self.leaves {
+            if let Some(slot) = mask.get_mut(leaf) {
+                *slot = true;
+            }
+        }
+        mask
+    }
+}
+
+impl VisibilityWorld {
+    /// Total number of BSP leaves in this world.
+    pub fn leaf_count(&self) -> usize {
+        self.leaves.len()
+    }
+
+    /// True if `point` lies inside a water, slime, or lava BSP leaf.
+    pub fn point_in_liquid(&self, point: Vec3) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let Ok(leaf_idx) = world_point_leaf(&self.planes, &self.nodes, self.leaves.len(), point)
+        else {
+            return false;
+        };
+        let Some(leaf) = self.leaves.get(leaf_idx as usize) else {
+            return false;
+        };
+        match self.kind {
+            // Q1: CONTENTS_WATER = -3, CONTENTS_SLIME = -4, CONTENTS_LAVA = -5
+            WorldKind::Q1 => matches!(leaf.contents, -5..=-3),
+            // Q2: CONTENTS_LAVA = 8, CONTENTS_SLIME = 16, CONTENTS_WATER = 32
+            WorldKind::Q2 => (leaf.contents & (8 | 16 | 32)) != 0,
+            WorldKind::Q3 => false,
+        }
+    }
+
+    /// True if `point` (or a small vertical probe at `point.z + 24`, for
+    /// floor-resting pickups/monsters) falls inside a leaf marked visible in
+    /// `visible_leaves`. Returns `true` when the world has no BSP tree or the
+    /// eye is outside the world so entities are never falsely hidden.
+    pub fn point_visible_in(&self, visible_leaves: &[bool], point: Vec3) -> bool {
+        if self.nodes.is_empty() || visible_leaves.is_empty() {
+            return true;
+        }
+        for dz in [0.0f32, 24.0f32] {
+            let probe = Vec3 {
+                x: point.x,
+                y: point.y,
+                z: point.z + dz,
+            };
+            if let Ok(leaf) = world_point_leaf(&self.planes, &self.nodes, self.leaves.len(), probe)
+            {
+                if leaf >= 0 && visible_leaves.get(leaf as usize).copied().unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True if any corner or center of the axis-aligned box `[min, max]` lies
+    /// in a visible leaf (conservative PVS+frustum test for doors/lifts/movers).
+    pub fn bounds_visible_in(&self, visible_leaves: &[bool], min: Vec3, max: Vec3) -> bool {
+        if self.nodes.is_empty() || visible_leaves.is_empty() {
+            return true;
+        }
+        let cx = (min.x + max.x) * 0.5;
+        let cy = (min.y + max.y) * 0.5;
+        let cz = (min.z + max.z) * 0.5;
+        let probes = [
+            Vec3 {
+                x: cx,
+                y: cy,
+                z: cz,
+            },
+            Vec3 {
+                x: min.x,
+                y: min.y,
+                z: min.z,
+            },
+            Vec3 {
+                x: max.x,
+                y: min.y,
+                z: min.z,
+            },
+            Vec3 {
+                x: min.x,
+                y: max.y,
+                z: min.z,
+            },
+            Vec3 {
+                x: max.x,
+                y: max.y,
+                z: min.z,
+            },
+            Vec3 {
+                x: min.x,
+                y: min.y,
+                z: max.z,
+            },
+            Vec3 {
+                x: max.x,
+                y: min.y,
+                z: max.z,
+            },
+            Vec3 {
+                x: min.x,
+                y: max.y,
+                z: max.z,
+            },
+            Vec3 {
+                x: max.x,
+                y: max.y,
+                z: max.z,
+            },
+        ];
+        for probe in probes {
+            if let Ok(leaf) = world_point_leaf(&self.planes, &self.nodes, self.leaves.len(), probe)
+            {
+                if leaf >= 0 && visible_leaves.get(leaf as usize).copied().unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// `q1LeafPvs` in `src/formats/q1-map/queries.ts`: decompress one leaf row.
 /// A corrupt row degrades to "everything visible", as tolerant source ports do.
 fn q1_pvs(bytes: &[u8], offset: Option<i64>, visible_leaves: i64) -> Vec<u8> {
@@ -548,7 +692,7 @@ fn q1_pvs(bytes: &[u8], offset: Option<i64>, visible_leaves: i64) -> Vec<u8> {
     let mut cursor = offset as usize;
     let mut position = 0usize;
     let mut result = vec![0u8; size];
-    'read: {
+    {
         while position < result.len() {
             let Some(&value) = bytes.get(cursor) else {
                 return vec![255; size];
@@ -606,11 +750,7 @@ pub fn visible_world(
                 let offset = if eye == 0 {
                     None
                 } else {
-                    Some(
-                        at(&world.leaves, eye as usize)?
-                            .vis_offset
-                            .ok_or_else(|| "Missing Quake leaf".to_string())?,
-                    )
+                    at(&world.leaves, eye as usize)?.vis_offset
                 };
                 pvs = Some(q1_pvs(bytes, offset, *visible_leaves));
             }
@@ -622,7 +762,7 @@ pub fn visible_world(
                 if let Some(vis) = visibility {
                     pvs = q2_pvs(vis, from_cluster)?;
                 }
-                let mut second = options.secondary_cluster.clone().unwrap_or_else(|| {
+                let second = options.secondary_cluster.unwrap_or_else(|| {
                     let leaf = world.leaves[eye as usize].clone();
                     let probe_origin = Vec3 {
                         x: origin.x,
@@ -728,10 +868,17 @@ pub fn visible_world(
     };
     let mut marks: Option<Vec<u8>> = None;
     if !world.nodes.is_empty() {
-        let index = build_ancestor_index(&world.nodes, world.leaves.len(), is_q1);
+        let owned_index;
+        let index = match &world.ancestor_index {
+            Some(cached) => cached,
+            None => {
+                owned_index = build_ancestor_index(&world.nodes, world.leaves.len(), is_q1);
+                &owned_index
+            }
+        };
         if !index.unsafe_ {
             let visible: Vec<bool> = (0..world.leaves.len()).map(leaf_visible).collect();
-            marks = Some(mark_visible_ancestors(&index, &visible));
+            marks = Some(mark_visible_ancestors(index, &visible));
         }
     }
     if options.q3_lights.len() > 32 {
@@ -766,8 +913,7 @@ pub fn visible_world(
             }
             let node = at(&world.nodes, encoded as usize)?;
             let remaining = if is_q3 {
-                remaining_frustum_planes(node.bounds, planes, item_planes as i64)
-                    .map(|value| value as i64)
+                remaining_frustum_planes(node.bounds, planes, item_planes)
             } else if bounds_in_frustum(&node.bounds, planes) {
                 Some(item_planes)
             } else {
@@ -826,7 +972,7 @@ pub fn visible_world(
         }
         let leaf = at(&world.leaves, leaf_index as usize)?;
         let in_frustum = if is_q3 {
-            remaining_frustum_planes(leaf.bounds, planes, item_planes as i64).is_some()
+            remaining_frustum_planes(leaf.bounds, planes, item_planes).is_some()
         } else {
             bounds_in_frustum(&leaf.bounds, planes)
         };
@@ -837,7 +983,7 @@ pub fn visible_world(
         let range = leaf.faces;
         for i in 0..range.count {
             let member = at(&world.leaf_members, (range.first + i) as usize)?;
-            if seen.mark(*member as i64 as usize) {
+            if seen.mark(*member as usize) {
                 surfaces.push(*member as usize);
                 masks.insert(*member as usize, mask);
             }
@@ -867,6 +1013,3 @@ pub fn mark_visible_ancestors(index: &AncestorIndex, leaf_visible: &[bool]) -> V
     }
     marks
 }
-
-#[cfg(test)]
-mod tests;

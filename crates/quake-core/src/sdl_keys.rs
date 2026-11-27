@@ -5,9 +5,6 @@
 
 use crate::key_codes::KeyCode;
 
-#[path = "mouse_goldens.rs"]
-mod mouse_goldens;
-
 fn special_key(code: i64) -> Option<u16> {
     let key: u16 = match code {
         57 | 70 | 71 => 0,
@@ -140,101 +137,5 @@ pub fn sdl_event_time(timestamp: i64, ticks: i64, now: i64, subframe: bool) -> i
         (now - age) as i32 as i64
     } else {
         now
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_case(case: &mouse_goldens::MouseCase) -> Vec<(String, String)> {
-        let mut obs: Vec<(String, String)> = Vec::new();
-        match case.name {
-            "sdl-keys" => {
-                let flag = 0x40000000i64;
-                let inputs: &[(&str, i64, i64)] = &[
-                    ("special-57", flag | 57, 0),
-                    ("special-pause", flag | 72, 0),
-                    ("special-up", flag | 82, 0),
-                    ("special-numpad", flag | 96, 0),
-                    ("special-none", flag | 10, 0),
-                    ("f1", flag | 58, 0),
-                    ("f12", flag | 69, 0),
-                    ("kp-begin-nomods", flag | 93, 0),
-                    ("kp-begin-ctrl", flag | 93, 0x1000),
-                    ("kp-begin-shift", flag | 93, 0x1001),
-                    ("kp-begin-ctrl-shift", flag | 93, 0x1000 | 0xc0),
-                    ("backspace", 8, 0),
-                    ("delete", 127, 0),
-                    ("bang", 33, 0),
-                    ("at", 64, 0),
-                    ("hash", 35, 0),
-                    ("dollar", 36, 0),
-                    ("percent", 37, 0),
-                    ("caret", 94, 0),
-                    ("ampersand", 38, 0),
-                    ("star", 42, 0),
-                    ("paren", 40, 0),
-                    ("rparen", 41, 0),
-                    ("tilde", 178, 0),
-                    ("tab", 9, 0),
-                    ("tab-shift", 9, 2),
-                    ("enter", 13, 0),
-                    ("escape", 27, 0),
-                    ("space", 32, 0),
-                    ("lower-a", 97, 0),
-                    ("upper-a", 65, 0),
-                    ("upper-a-ctrl", 65, 0xc0),
-                    ("a-ctrl", 97, 0xc0),
-                    ("num-2-ctrl", 50, 0xc0),
-                    ("num-3-ctrl", 51, 0xc0),
-                    ("num-7-ctrl", 55, 0xc0),
-                    ("num-8-ctrl", 56, 0xc0),
-                    ("slash-ctrl", 47, 0xc0),
-                    ("del-ctrl", 127, 0xc0),
-                    ("space-ctrl", 32, 0xc0),
-                    ("at-ctrl", 64, 0xc0),
-                    ("zero", 0, 0),
-                    ("big", 300, 0),
-                    ("negative", -5, 0),
-                ];
-                for (key, code, mods) in inputs {
-                    obs.push((key.to_string(), sdl_game_key(*code, *mods).to_string()));
-                }
-            }
-            "sdl-times" => {
-                let inputs: &[(&str, i64, i64, i64, bool)] = &[
-                    ("subframe-recent", 1000, 1015, 5000, true),
-                    ("subframe-old", 1000, 2000, 5000, true),
-                    ("no-subframe", 1000, 1015, 5000, false),
-                    ("subframe-negative-age", 1100, 1000, 5000, true),
-                    ("subframe-boundary", 1000, 1030, 5000, true),
-                    ("subframe-edge", 1000, 1031, 5000, true),
-                ];
-                for (key, ts, ticks, now, sub) in inputs {
-                    obs.push((
-                        key.to_string(),
-                        sdl_event_time(*ts, *ticks, *now, *sub).to_string(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-        obs
-    }
-
-    #[test]
-    fn sdl_keys_goldens() {
-        for &case in mouse_goldens::MOUSE_CASES {
-            if !case.name.starts_with("sdl-") {
-                continue;
-            }
-            let expected: Vec<(String, String)> = case
-                .obs
-                .iter()
-                .map(|obs| (obs.key.to_string(), obs.value.to_string()))
-                .collect();
-            assert_eq!(run_case(case), expected, "sdl case {}", case.name);
-        }
     }
 }

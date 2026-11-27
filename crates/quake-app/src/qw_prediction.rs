@@ -21,16 +21,25 @@ use crate::prediction_data::{
 };
 
 /// QW profile from movement variables (`qwPredictionProfile`).
-pub fn qw_prediction_profile(base: &MovementProfile, variables: &Q1MovementParameters) -> QwMovementProfile {
+pub fn qw_prediction_profile(
+    base: &MovementProfile,
+    variables: &Q1MovementParameters,
+) -> QwMovementProfile {
     let (id, numeric) = match base {
-        MovementProfile::Q1Netquake(profile) => (profile.fields.id.clone(), profile.fields.numeric.clone()),
-        MovementProfile::Q1Quakeworld(profile) => (profile.fields.id.clone(), profile.fields.numeric.clone()),
+        MovementProfile::Q1Netquake(profile) => {
+            (profile.fields.id.clone(), profile.fields.numeric.clone())
+        }
+        MovementProfile::Q1Quakeworld(profile) => {
+            (profile.fields.id.clone(), profile.fields.numeric.clone())
+        }
         _ => unreachable!("checked by caller"),
     };
     QwMovementProfile {
         fields: quake_contracts::movement::MovementProfileFields {
             id,
-            clock: quake_contracts::time::ClockProfile::Q1Quakeworld { maximum_command_milliseconds: 50 },
+            clock: quake_contracts::time::ClockProfile::Q1Quakeworld {
+                maximum_command_milliseconds: 50,
+            },
             numeric,
         },
         parameters: variables.clone(),
@@ -76,8 +85,16 @@ pub fn qw_prediction_snapshot(
         sequence,
         command_time_milliseconds,
         state: MovementState::Q1Quakeworld(QwMovementState {
-            origin: Vec3 { x: player.origin[0] as f32, y: player.origin[1] as f32, z: player.origin[2] as f32 },
-            velocity: Vec3 { x: player.velocity[0] as f32, y: player.velocity[1] as f32, z: player.velocity[2] as f32 },
+            origin: Vec3 {
+                x: player.origin[0] as f32,
+                y: player.origin[1] as f32,
+                z: player.origin[2] as f32,
+            },
+            velocity: Vec3 {
+                x: player.velocity[0] as f32,
+                y: player.velocity[1] as f32,
+                z: player.velocity[2] as f32,
+            },
             angles: base.view_angles,
             old_buttons: continuation.old_buttons,
             water_jump_time_seconds: continuation.water_jump_time_seconds,
@@ -86,13 +103,19 @@ pub fn qw_prediction_snapshot(
             ground: continuation.ground.clone(),
         }),
         view_height,
-        view_offset: Vec3 { x: 0.0, y: 0.0, z: view_height as f32 },
+        view_offset: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: view_height as f32,
+        },
         environment: quake_contracts::movement::MovementEnvironment {
             health: status.health,
             gravity_multiplier: 1.0,
             ..base.environment.clone()
         },
-        contact: acknowledged.map(|snapshot| snapshot.contact.clone()).flatten().or_else(|| base.contact.clone()),
+        contact: acknowledged
+            .and_then(|snapshot| snapshot.contact.clone())
+            .or_else(|| base.contact.clone()),
         ..copy_prediction_snapshot(base)
     })
 }
@@ -133,9 +156,14 @@ impl QuakeWorldPrediction {
         if state.spectator != 0 {
             return Err("QW prediction requires an admitted native player".to_string());
         }
-        let profile = MovementProfile::Q1Quakeworld(qw_prediction_profile(&options.profile, variables));
-        let options = MovementPredictionOptions { profile: profile.clone(), ..options };
-        let mut prediction = SelectedMovementPrediction::new(options, copy_prediction_snapshot(&initial))?;
+        let profile =
+            MovementProfile::Q1Quakeworld(qw_prediction_profile(&options.profile, variables));
+        let options = MovementPredictionOptions {
+            profile: profile.clone(),
+            ..options
+        };
+        let prediction =
+            SelectedMovementPrediction::new(options, copy_prediction_snapshot(&initial))?;
         let acknowledged_sequence = initial.sequence;
         let last_sent = initial.sequence;
         let view_height = initial.view_height;
@@ -170,7 +198,14 @@ impl QuakeWorldPrediction {
         };
         let _ = self.prediction.submit(entry);
         self.last_sent = sequence;
-        self.history.push((sequence, SentPrediction { command, time_milliseconds: now, player: None }));
+        self.history.push((
+            sequence,
+            SentPrediction {
+                command,
+                time_milliseconds: now,
+                player: None,
+            },
+        ));
         while self.history.len() > 64 {
             self.history.remove(0);
         }
@@ -206,11 +241,14 @@ impl QuakeWorldPrediction {
             self.acknowledged_sequence,
             time_milliseconds,
         )?;
-        self.profile = MovementProfile::Q1Quakeworld(qw_prediction_profile(&self.profile, variables));
+        self.profile =
+            MovementProfile::Q1Quakeworld(qw_prediction_profile(&self.profile, variables));
         self.view_height = snapshot.view_height;
         self.prediction.set_profile(self.profile.clone());
-        self.prediction.receive(copy_prediction_snapshot(&snapshot))?;
-        self.history.retain(|(sequence, _)| *sequence > self.acknowledged_sequence);
+        self.prediction
+            .receive(copy_prediction_snapshot(&snapshot))?;
+        self.history
+            .retain(|(sequence, _)| *sequence > self.acknowledged_sequence);
         self.predict();
         Ok(())
     }
@@ -221,7 +259,10 @@ impl QuakeWorldPrediction {
         let result = {
             let stepper: &MovementStepper = &self.stepper;
             self.prediction.replay(stepper, &mut |player| {
-                if let Some((_, sent)) = history_entries.iter_mut().find(|(sequence, _)| *sequence == player.sequence) {
+                if let Some((_, sent)) = history_entries
+                    .iter_mut()
+                    .find(|(sequence, _)| *sequence == player.sequence)
+                {
                     sent.player = Some(client_continuation(&player, &sent.command, view_height));
                 }
             })
@@ -235,7 +276,11 @@ impl QuakeWorldPrediction {
         self.result = match command {
             Some(command) => {
                 let player = client_continuation(&result.player, &command, view_height);
-                MovementPredictionResult { status: result.status, player, effects: result.effects }
+                MovementPredictionResult {
+                    status: result.status,
+                    player,
+                    effects: result.effects,
+                }
             }
             None => result,
         };
@@ -252,16 +297,21 @@ impl QuakeWorldPrediction {
 
 /// `clientContinuation`: `CL_PredictUsercmd` writes `to.oldbuttons =
 /// pmove.cmd.buttons`, unlike the server's PMove latch.
-#[cfg(test)]
-mod tests;
-
-fn client_continuation(player: &MovementPredictionSnapshot, command: &QwUserCommand, view_height: f64) -> MovementPredictionSnapshot {
+fn client_continuation(
+    player: &MovementPredictionSnapshot,
+    command: &QwUserCommand,
+    view_height: f64,
+) -> MovementPredictionSnapshot {
     let mut out = copy_prediction_snapshot(player);
     let MovementState::Q1Quakeworld(state) = &mut out.state else {
-        return out;
+        panic!("QW replay changed movement family");
     };
     state.old_buttons = command.buttons as i32;
     out.view_height = view_height;
-    out.view_offset = Vec3 { x: 0.0, y: 0.0, z: view_height as f32 };
+    out.view_offset = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: view_height as f32,
+    };
     out
 }

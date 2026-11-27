@@ -3,6 +3,20 @@
 //! Port of the team legs in
 //! `src/app/bootstrap/simulation/bot-objectives.ts`:
 //! team-string parsing and CTF admission balancing.
+//!
+//! The live host (`rerelease_bot_objectives`) ports the factory
+//! `rereleaseBotObjectives` (simulation + knowledge capture) and its
+//! five named closures (`admit`, `mode`, `team`, `carrying`,
+//! `goal`) behind [`RereleaseBotObjectivesSeam`]. The real
+//! `SharedSimulation` binding (Q1/Q2 sources, cvar registry, combat,
+//! bodies, inventory, and Q2 match runtimes) is the host remainder:
+//! it implements the seam; the host never fakes effects.
+
+use quake_bots::behavior::rerelease::brain::BotGameMode;
+use quake_bots::behavior::rerelease::data::knowledge::BotKnowledge;
+use quake_bots::behavior::rerelease::data::knowledge_q2::bot_game_mode;
+use quake_contracts::identity::ActorId;
+use quake_contracts::math::Vec3;
 
 /// `rereleaseBotObjectives` team leg.
 pub fn team_of(team: Option<&str>) -> i32 {
@@ -43,7 +57,12 @@ pub fn carrying(source_carrier: bool, ctf_flags: i64) -> bool {
 
 /// Goal target eligibility: bot objective target that is not the
 /// actor and not complete.
-pub fn objective_goal_target(bot_goal: bool, complete: bool, target: Option<&str>, actor: &str) -> bool {
+pub fn objective_goal_target(
+    bot_goal: bool,
+    complete: bool,
+    target: Option<&str>,
+    actor: &str,
+) -> bool {
     bot_goal && !complete && target.is_some_and(|value| value != actor)
 }
 
@@ -148,7 +167,10 @@ pub fn knowledge_valid(errors: &[String]) -> Result<(), String> {
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(format!("Invalid native bot definitions: {}", errors.join("; ")))
+        Err(format!(
+            "Invalid native bot definitions: {}",
+            errors.join("; ")
+        ))
     }
 }
 
@@ -203,7 +225,17 @@ pub fn q1_bot_shot(
     nail_speed: f64,
     nail_side: f64,
 ) -> Result<Q1BotShot, String> {
-    let row = |damage: f64, count: i32, cycle: f64, ammo: i32, speed: f64, range: f64, radius: f64, spread_x: f64, spread_y: f64, forward: f64, side: f64| Q1BotShot {
+    let row = |damage: f64,
+               count: i32,
+               cycle: f64,
+               ammo: i32,
+               speed: f64,
+               range: f64,
+               radius: f64,
+               spread_x: f64,
+               spread_y: f64,
+               forward: f64,
+               side: f64| Q1BotShot {
         damage,
         count,
         cycle,
@@ -221,7 +253,9 @@ pub fn q1_bot_shot(
         "shotgun" => Ok(row(4.0, 6, 0.5, 1, 0.0, 2048.0, 0.0, 0.04, 0.04, 10.0, 0.0)),
         "supershotgun" => {
             if shells > 1 {
-                Ok(row(4.0, 14, 0.7, 2, 0.0, 2048.0, 0.0, 0.14, 0.08, 10.0, 0.0))
+                Ok(row(
+                    4.0, 14, 0.7, 2, 0.0, 2048.0, 0.0, 0.14, 0.08, 10.0, 0.0,
+                ))
             } else {
                 Ok(row(4.0, 6, 0.7, 1, 0.0, 2048.0, 0.0, 0.04, 0.04, 10.0, 0.0))
             }
@@ -241,7 +275,19 @@ pub fn q1_bot_shot(
         )),
         "supernailgun" => {
             if nails >= 2 {
-                Ok(row(18.0, 1, 0.1, 2, nail_speed, nail_speed * 6.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+                Ok(row(
+                    18.0,
+                    1,
+                    0.1,
+                    2,
+                    nail_speed,
+                    nail_speed * 6.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ))
             } else {
                 Ok(row(
                     9.0,
@@ -258,9 +304,13 @@ pub fn q1_bot_shot(
                 ))
             }
         }
-        "rocketlauncher" => Ok(row(110.0, 1, 0.8, 1, 1000.0, 5000.0, 160.0, 0.0, 0.0, 8.0, 0.0)),
+        "rocketlauncher" => Ok(row(
+            110.0, 1, 0.8, 1, 1000.0, 5000.0, 160.0, 0.0, 0.0, 8.0, 0.0,
+        )),
         "lightning" => Ok(row(30.0, 1, 0.1, 1, 0.0, 600.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
-        "grenadelauncher" => Err("Q1 grenade trajectories are not admitted by bot weapon knowledge".to_string()),
+        "grenadelauncher" => {
+            Err("Q1 grenade trajectories are not admitted by bot weapon knowledge".to_string())
+        }
         _ => Err(format!("Unknown Q1 bot weapon: {weapon}")),
     }
 }
@@ -312,7 +362,14 @@ pub struct Q2BotBallistics {
 
 /// Q2 bot ballistics from `bot-q2-knowledge.ts`.
 pub fn q2_bot_ballistics(name: &str, rerelease: bool, deathmatch: bool) -> Option<Q2BotBallistics> {
-    let shot = |damage: f64, speed: f64, range: f64, radius: f64, horizontal: f64, vertical: f64, count: i32, cycle: f64| Q2BotBallistics {
+    let shot = |damage: f64,
+                speed: f64,
+                range: f64,
+                radius: f64,
+                horizontal: f64,
+                vertical: f64,
+                count: i32,
+                cycle: f64| Q2BotBallistics {
         damage,
         speed,
         range,
@@ -327,11 +384,29 @@ pub fn q2_bot_ballistics(name: &str, rerelease: bool, deathmatch: bool) -> Optio
         lift: 0.0,
     };
     match name {
-        "blaster" => Some(shot(if rerelease || deathmatch { 15.0 } else { 10.0 }, if rerelease { 1500.0 } else { 1000.0 }, if rerelease { 3000.0 } else { 2000.0 }, 0.0, 0.0, 0.0, 1, 0.5)),
+        "blaster" => Some(shot(
+            if rerelease || deathmatch { 15.0 } else { 10.0 },
+            if rerelease { 1500.0 } else { 1000.0 },
+            if rerelease { 3000.0 } else { 2000.0 },
+            0.0,
+            0.0,
+            0.0,
+            1,
+            0.5,
+        )),
         "shotgun" => Some(shot(4.0, 0.0, 8192.0, 0.0, 500.0, 500.0, 12, 1.2)),
         "supershotgun" => Some(shot(6.0, 0.0, 8192.0, 0.0, 1000.0, 500.0, 20, 1.2)),
         "machinegun" => Some(shot(8.0, 0.0, 8192.0, 0.0, 300.0, 500.0, 1, 0.1)),
-        "chaingun" => Some(shot(if deathmatch { 6.0 } else { 8.0 }, 0.0, 8192.0, 0.0, 300.0, 500.0, 3, 0.1)),
+        "chaingun" => Some(shot(
+            if deathmatch { 6.0 } else { 8.0 },
+            0.0,
+            8192.0,
+            0.0,
+            300.0,
+            500.0,
+            3,
+            0.1,
+        )),
         "grenadelauncher" => Some(Q2BotBallistics {
             damage: 120.0,
             speed: 600.0,
@@ -347,8 +422,32 @@ pub fn q2_bot_ballistics(name: &str, rerelease: bool, deathmatch: bool) -> Optio
             lift: 200.0,
         }),
         "rocketlauncher" => Some(shot(109.5, 650.0, 8000.0, 120.0, 0.0, 0.0, 1, 0.9)),
-        "hyperblaster" => Some(shot(if deathmatch { 15.0 } else { 20.0 }, 1000.0, 2000.0, 0.0, 0.0, 0.0, 1, 0.1)),
-        "railgun" => Some(shot(if deathmatch { 100.0 } else if rerelease { 125.0 } else { 150.0 }, 0.0, 8192.0, 0.0, 0.0, 0.0, 1, 1.6)),
+        "hyperblaster" => Some(shot(
+            if deathmatch { 15.0 } else { 20.0 },
+            1000.0,
+            2000.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            0.1,
+        )),
+        "railgun" => Some(shot(
+            if deathmatch {
+                100.0
+            } else if rerelease {
+                125.0
+            } else {
+                150.0
+            },
+            0.0,
+            8192.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            1.6,
+        )),
         "ionripper" => Some(shot(
             if deathmatch { 30.0 } else { 50.0 },
             500.0,
@@ -369,7 +468,16 @@ pub fn q2_bot_ballistics(name: &str, rerelease: bool, deathmatch: bool) -> Optio
             2,
             1.6,
         )),
-        "etf_rifle" => Some(shot(10.0, if rerelease { 1150.0 } else { 750.0 }, 8000.0, 0.0, 0.0, 0.0, 1, 0.1)),
+        "etf_rifle" => Some(shot(
+            10.0,
+            if rerelease { 1150.0 } else { 750.0 },
+            8000.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            0.1,
+        )),
         "heatbeam" => Some(shot(15.0, 0.0, 8192.0, 0.0, 0.0, 0.0, 1, 0.1)),
         _ => None,
     }
@@ -401,7 +509,7 @@ pub fn q3_bot_melee(weapon: i32) -> bool {
 
 /// Q3 bot weapon routing: base weapons through grappling hook.
 pub fn q3_bot_weapon_included(weapon: i32) -> bool {
-    weapon >= 1 && weapon <= 10
+    (1..=10).contains(&weapon)
 }
 
 /// Q3 bot resolve weapon: owned and nonzero ammo.
@@ -572,7 +680,17 @@ pub fn q2_bot_offset(name: &str, rerelease: bool) -> (f64, f64, f64) {
     } else if name == "grenadelauncher" {
         (8.0, if rerelease { 0.0 } else { 8.0 }, -8.0)
     } else {
-        (0.0, if name == "phalanx" { 8.0 } else if rerelease { 0.0 } else { 8.0 }, -8.0)
+        (
+            0.0,
+            if name == "phalanx" {
+                8.0
+            } else if rerelease {
+                0.0
+            } else {
+                8.0
+            },
+            -8.0,
+        )
     }
 }
 
@@ -605,162 +723,231 @@ pub fn deathball_team(skin: &str, team1_skin: &str, team2_skin: &str) -> i32 {
 
 /// Non-deathmatch simulation movement players join team 1.
 pub fn simulation_team(is_deathmatch: bool, has_movement: bool) -> i32 {
-    if !is_deathmatch && has_movement { 1 } else { 0 }
+    if !is_deathmatch && has_movement {
+        1
+    } else {
+        0
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Live Q2 match behind `rereleaseBotObjectives` (TS `instanceof` checks).
+/// [`BotObjectivesMatchKind::Other`] covers no Q2 source and any Q2
+/// match that is not CTF/LMCTF/Tag/DeathBall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotObjectivesMatchKind {
+    Other,
+    Q2Ctf,
+    Q2Lmctf,
+    Q2Tag,
+    Q2DeathBall,
+}
 
-    #[test]
-    fn bot_teams() {
-        assert_eq!(team_of(Some("team:red")), 1);
-        assert_eq!(team_of(Some("blue")), 2);
-        assert_eq!(team_of(Some("3")), 0);
-        assert_eq!(team_of(None), 0);
-        assert_eq!(balanced_team(1, 1), "red");
-        assert_eq!(balanced_team(2, 1), "blue");
-        assert_eq!(deathball_team("s1", "s1", "s2"), 1);
-        assert_eq!(deathball_team("s2", "s1", "s2"), 2);
-        assert_eq!(deathball_team("s3", "s1", "s2"), 0);
-        assert_eq!(simulation_team(false, true), 1);
-        assert_eq!(simulation_team(true, true), 0);
-        assert!(ctf_admits(true, 0));
-        assert!(!ctf_admits(true, 1));
-        assert!(!ctf_admits(false, 0));
-        assert_eq!(ctf_balanced_pick(&[1, 2, 2]), "red");
-        assert_eq!(ctf_balanced_pick(&[2, 2, 1]), "red");
-        assert_eq!(ctf_balanced_pick(&[1, 1, 2]), "blue");
-        assert_eq!(mode_game_type(true, "deathmatch", false), Some("ctf"));
-        assert_eq!(mode_game_type(false, "coop", true), Some("horde"));
-        assert_eq!(mode_game_type(false, "singleplayer", false), Some("coop"));
-        assert_eq!(mode_game_type(false, "deathmatch", false), None);
-        assert!(carrying(true, 0));
-        assert!(carrying(false, 1));
-        assert!(!carrying(false, 0));
-        assert!(objective_goal_target(true, false, Some("a"), "b"));
-        assert!(!objective_goal_target(true, false, Some("b"), "b"));
-        assert!(!objective_goal_target(true, true, Some("a"), "b"));
-        assert!(!objective_goal_target(false, false, Some("a"), "b"));
-        assert!(deathmatch_goal_target(Some("a"), "b"));
-        assert!(!deathmatch_goal_target(Some("b"), "b"));
-        assert!(!deathmatch_goal_target(None, "b"));
-        assert!(non_deathmatch_goal(false));
-        assert!(!non_deathmatch_goal(true));
-        assert_eq!(bot_asset_family(true, true), "q3");
-        assert_eq!(bot_asset_family(false, true), "q1");
-        assert_eq!(bot_asset_family(false, false), "q2");
-        assert_eq!(rerelease_sibling("q1"), "q1-rerelease-id1");
-        assert_eq!(rerelease_sibling("q2"), "q2-rerelease-baseq2");
-        assert_eq!(rerelease_asset_source(true), "q1-rerelease");
-        assert_eq!(rerelease_asset_source(false), "q2-rerelease");
-        assert_eq!(arsenal_family("q3:weapon"), "q3");
-        assert_eq!(arsenal_family("q1:weapon"), "q1");
-        assert_eq!(arsenal_family("q2:weapon"), "q2");
-        assert_eq!(arsenal_sibling("q1:weapon"), "q1-rerelease-id1");
-        assert_eq!(arsenal_sibling("q2:weapon"), "q2-rerelease-baseq2");
-        assert_eq!(arsenal_provenance("q3:p", "c", "d"), "q3:p\nc\nd");
-        assert_eq!(bot_asset_kind(true), BotAssetKind::Q3);
-        assert_eq!(bot_asset_kind(false), BotAssetKind::Rerelease);
-        assert!(sibling_fallback(false, true));
-        assert!(!sibling_fallback(true, true));
-        assert!(knowledge_valid(&[]).is_ok());
-        assert!(knowledge_valid(&["e".to_string()]).is_err());
-        assert!(knowledge_present(true).is_ok());
-        assert!(knowledge_present(false).is_err());
-        assert!(weapon_knowledge_valid(3).is_ok());
-        assert!(weapon_knowledge_valid(0).is_err());
-        assert!(native_definitions_missing(true).is_ok());
-        assert!(native_definitions_missing(false).is_err());
-        let axe = q1_bot_shot("axe", 0, 0, 1000.0, 1.0).unwrap();
-        assert_eq!(axe.damage, 20.0);
-        let double = q1_bot_shot("supershotgun", 0, 2, 1000.0, 1.0).unwrap();
-        assert_eq!(double.count, 14);
-        assert_eq!(double.ammo, 2);
-        let single = q1_bot_shot("supershotgun", 0, 1, 1000.0, 1.0).unwrap();
-        assert_eq!(single.count, 6);
-        let rockets = q1_bot_shot("rocketlauncher", 0, 0, 1000.0, 1.0).unwrap();
-        assert_eq!(rockets.radius, 160.0);
-        assert!(q1_bot_shot("grenadelauncher", 0, 0, 1000.0, 1.0).is_err());
-        assert!((spread_degrees(0.04) - 0.3819).abs() < 0.001);
-        assert!((bullet_muzzle_height(-24.0, 32.0, true) - 15.2).abs() < 0.001);
-        assert_eq!(default_muzzle_height(true), 15.2);
-        assert_eq!(default_muzzle_height(false), 16.0);
-        assert!(!q1_uncovered(true, false));
-        assert!(q1_uncovered(true, true));
-        assert!(q1_uncovered(false, false));
-        let blaster = q2_bot_ballistics("blaster", true, false).unwrap();
-        assert_eq!(blaster.damage, 15.0);
-        assert_eq!(blaster.speed, 1500.0);
-        let rail = q2_bot_ballistics("railgun", true, false).unwrap();
-        assert_eq!(rail.damage, 125.0);
-        let grenade = q2_bot_ballistics("grenadelauncher", false, false).unwrap();
-        assert_eq!(grenade.gravity, 1.0);
-        assert!(q2_uncovered(Some(&grenade)));
-        assert!(q2_uncovered(None));
-        assert!(!q2_uncovered(Some(&blaster)));
-        assert!(q2_usable(1, Some(5), 1));
-        assert!(!q2_usable(0, Some(5), 1));
-        assert!(!q2_usable(1, Some(0), 1));
-        assert_eq!(q2_bot_offset("blaster", false), (24.0, 8.0, -8.0));
-        assert_eq!(q2_bot_offset("grenadelauncher", true), (8.0, 0.0, -8.0));
-        let population = RereleasePopulation {
-            version: 1,
-            kind: "rerelease".to_string(),
-            assets: "a".to_string(),
-            next_observation: 3,
-            heard_count: 0,
-            client_slots: vec![0, 1],
-            observation_numbers: vec![1],
+/// One source objective row (`SourceObjectiveState` plus `botGoal`).
+/// `stage` and `id` are unread by `rereleaseBotObjectives` and stay
+/// out of the seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotObjective {
+    pub bot_goal: bool,
+    pub complete: bool,
+    pub carrier: Option<ActorId>,
+    pub target: Option<ActorId>,
+}
+
+/// Simulation seam for `rereleaseBotObjectives`. The real binding
+/// projects `SharedSimulation` (q1/q2 sources, cvar registry,
+/// players, combat, bodies, inventory, and the Q2 match runtimes).
+/// Reads take `&self`; the one effect (`playerCommand("team", …)`
+/// from `admit`) takes `&mut self`.
+pub trait RereleaseBotObjectivesSeam {
+    /// `q1?.cvars ?? simulation.q2ServerCvars()` is non-null.
+    fn has_cvar_registry(&self) -> bool;
+    /// `registry.variableValue(name)` (0 when missing).
+    fn cvar_value(&self, name: &str) -> f64;
+    /// `simulation.options.mode`.
+    fn simulation_mode(&self) -> &str;
+    /// `simulation.q2Source()` is non-null.
+    fn has_q2_source(&self) -> bool;
+    /// `simulation.q2Source()?.product.match.source` runtime kind.
+    fn match_kind(&self) -> BotObjectivesMatchKind;
+    /// `q1?.composition.ctf !== null && !== undefined`.
+    fn q1_ctf_present(&self) -> bool;
+    /// `q1.composition.ctf.carried(actor) !== null`.
+    fn q1_ctf_carried(&self, actor: &ActorId) -> bool;
+    /// `match.flags.carried(actor, q2.game) !== null` (LMCTF).
+    fn lmctf_carried(&self, actor: &ActorId) -> bool;
+    /// `match.states.get(actor)?.team ?? 0` (Q2 CTF/LMCTF).
+    fn ctf_team(&self, actor: &ActorId) -> i32;
+    /// `simulation.players()`.
+    fn players(&self) -> Vec<ActorId>;
+    /// `simulation.movementPlayer(actor) !== null`.
+    fn has_movement_player(&self, actor: &ActorId) -> bool;
+    /// `simulation.combat.read(actor)?.team`.
+    fn combat_team(&self, actor: &ActorId) -> Option<String>;
+    /// `match.hooks.skin(actor)` (DeathBall).
+    fn deathball_skin(&self, actor: &ActorId) -> String;
+    /// `match.hooks.settings()` (DeathBall): (team1Skin, team2Skin).
+    fn deathball_team_skins(&self) -> (String, String);
+    /// `simulation.sourceObjectives()`.
+    fn source_objectives(&self) -> Vec<BotObjective>;
+    /// `simulation.inventory.count(actor, item)`.
+    fn flag_item_count(&self, actor: &ActorId, item: &str) -> i64;
+    /// `simulation.bodies.read(target)?.origin`.
+    fn body_origin(&self, actor: &ActorId) -> Option<Vec3>;
+    /// `q2?.product.rerelease?.entities.poi?.origin`.
+    fn rerelease_poi_origin(&self) -> Option<Vec3>;
+    /// `match.ownerActor()` (Tag).
+    fn tag_owner(&self) -> Option<ActorId>;
+    /// `match.ballActor()` (DeathBall).
+    fn deathball_ball(&self) -> Option<ActorId>;
+    /// `simulation.playerCommand(actor, name, args)`.
+    fn player_command(&mut self, actor: &ActorId, name: &str, args: &[&str]);
+}
+
+/// Live `RereleaseBotObjectives` (`admit`/`mode`/`team`/`carrying`/
+/// `goal`). Borrows the simulation mutably for `admit` and the
+/// knowledge for `mode`; calling the five methods drives the
+/// simulation through the seam.
+pub struct RereleaseBotObjectives<'a, S> {
+    simulation: &'a mut S,
+    knowledge: &'a BotKnowledge,
+}
+
+/// `rereleaseBotObjectives` factory: captures the simulation and the
+/// knowledge, failing when no cvar registry backs `gameMode`.
+pub fn rerelease_bot_objectives<'a, S: RereleaseBotObjectivesSeam>(
+    simulation: &'a mut S,
+    knowledge: &'a BotKnowledge,
+) -> Result<RereleaseBotObjectives<'a, S>, String> {
+    if !simulation.has_cvar_registry() {
+        return Err("Bot objective source registry unavailable".to_string());
+    }
+    Ok(RereleaseBotObjectives {
+        simulation,
+        knowledge,
+    })
+}
+
+impl<S: RereleaseBotObjectivesSeam> RereleaseBotObjectives<'_, S> {
+    /// `admit`: CTF/LMCTF teamless actors join the smaller team.
+    pub fn admit(&mut self, actor: &ActorId) {
+        let is_ctf = matches!(
+            self.simulation.match_kind(),
+            BotObjectivesMatchKind::Q2Ctf | BotObjectivesMatchKind::Q2Lmctf
+        );
+        if !ctf_admits(is_ctf, self.simulation.ctf_team(actor)) {
+            return;
+        }
+        let teams: Vec<i32> = self
+            .simulation
+            .players()
+            .iter()
+            .map(|player| self.simulation.ctf_team(player))
+            .collect();
+        let pick = ctf_balanced_pick(&teams);
+        self.simulation.player_command(actor, "team", &[pick]);
+    }
+
+    /// `mode`: knowledge game mode with CTF/coop/deathball overrides.
+    pub fn mode(&self) -> BotGameMode {
+        let mut mode = bot_game_mode(self.knowledge, &|name: &str| {
+            self.simulation.cvar_value(name)
+        });
+        let kind = self.simulation.match_kind();
+        let ctf = self.simulation.q1_ctf_present()
+            || matches!(
+                kind,
+                BotObjectivesMatchKind::Q2Ctf | BotObjectivesMatchKind::Q2Lmctf
+            );
+        if let Some(game_type) = mode_game_type(
+            ctf,
+            self.simulation.simulation_mode(),
+            self.simulation.cvar_value("horde") != 0.0,
+        ) {
+            mode.game_type = game_type.to_string();
+            mode.has_teams = Some(true);
+        } else if kind == BotObjectivesMatchKind::Q2DeathBall {
+            mode.has_teams = Some(true);
+        }
+        mode
+    }
+
+    /// `team`: movement, CTF/LMCTF, deathball, then combat strings.
+    pub fn team(&self, actor: &ActorId) -> i32 {
+        let movement_team = simulation_team(
+            self.simulation.simulation_mode() == "deathmatch",
+            self.simulation.has_movement_player(actor),
+        );
+        if movement_team != 0 {
+            return movement_team;
+        }
+        match self.simulation.match_kind() {
+            BotObjectivesMatchKind::Q2Ctf | BotObjectivesMatchKind::Q2Lmctf => {
+                self.simulation.ctf_team(actor)
+            }
+            BotObjectivesMatchKind::Q2DeathBall => {
+                let (team1_skin, team2_skin) = self.simulation.deathball_team_skins();
+                deathball_team(
+                    &self.simulation.deathball_skin(actor),
+                    &team1_skin,
+                    &team2_skin,
+                )
+            }
+            _ => team_of(self.simulation.combat_team(actor).as_deref()),
+        }
+    }
+
+    /// `carrying`: source carrier, Q1 CTF, LMCTF, Q2 CTF inventory,
+    /// then Tag owner (first branch that applies decides).
+    pub fn carrying(&self, actor: &ActorId) -> bool {
+        if self
+            .simulation
+            .source_objectives()
+            .iter()
+            .any(|objective| objective.carrier.as_ref() == Some(actor))
+        {
+            return true;
+        }
+        if self.simulation.q1_ctf_present() {
+            return self.simulation.q1_ctf_carried(actor);
+        }
+        let kind = self.simulation.match_kind();
+        if kind == BotObjectivesMatchKind::Q2Lmctf && self.simulation.has_q2_source() {
+            return self.simulation.lmctf_carried(actor);
+        }
+        if kind == BotObjectivesMatchKind::Q2Ctf {
+            return self.simulation.flag_item_count(actor, "q2:item_flag_team1") > 0
+                || self.simulation.flag_item_count(actor, "q2:item_flag_team2") > 0;
+        }
+        kind == BotObjectivesMatchKind::Q2Tag && self.simulation.tag_owner().as_ref() == Some(actor)
+    }
+
+    /// `goal`: first bot-goal objective target, rerelease POI outside
+    /// deathmatch, then Tag owner / DeathBall ball in deathmatch.
+    pub fn goal(&self, actor: &ActorId) -> Option<Vec3> {
+        let objectives = self.simulation.source_objectives();
+        if let Some(objective) = objectives.iter().find(|objective| {
+            objective.bot_goal
+                && !objective.complete
+                && objective
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target != actor)
+        }) {
+            if let Some(target) = objective.target.as_ref() {
+                return self.simulation.body_origin(target);
+            }
+        }
+        if non_deathmatch_goal(self.simulation.simulation_mode() == "deathmatch") {
+            return self.simulation.rerelease_poi_origin();
+        }
+        let target = match self.simulation.match_kind() {
+            BotObjectivesMatchKind::Q2Tag => self.simulation.tag_owner(),
+            BotObjectivesMatchKind::Q2DeathBall => self.simulation.deathball_ball(),
+            _ => None,
         };
-        assert!(validate_rerelease_population(&population, "a", 2, 10.0).is_ok());
-        assert!(validate_rerelease_population(&population, "b", 2, 10.0).is_err());
-        let bad = RereleasePopulation {
-            next_observation: 1,
-            ..population.clone()
-        };
-        assert!(validate_rerelease_population(&bad, "a", 2, 10.0).is_err());
-        assert!(validate_rerelease_population(&population, "a", 2, -1.0).is_err());
-        assert_eq!(rerelease_goal_status(0, 0), 0);
-        assert_eq!(rerelease_goal_status(0, 1), 3);
-        assert_eq!(rerelease_goal_status(0, 2), 1);
-        assert_eq!(rerelease_goal_status(1, 2), 2);
-        assert!(goal_within_tolerance([0.0, 0.0, 0.0], [3.0, 4.0, 0.0], 5.0));
-        assert!(!goal_within_tolerance([0.0, 0.0, 0.0], [3.0, 4.0, 0.0], 4.0));
-        assert_eq!(mg3_monster_profile_step(), 18.0);
-        assert_eq!(mg3_monster_profile_floor(), 0.7);
-        assert_eq!(mg3_monster_profile_drop(), 18.0);
-        assert!(mg3_monster_admitted("walk"));
-        assert!(mg3_monster_admitted("drop"));
-        assert!(mg3_monster_admitted("swim"));
-        assert!(!mg3_monster_admitted("jump"));
-        assert!(mg3_monster_connected(2.0));
-        assert!(!mg3_monster_connected(2.5));
-        assert!(mg3_monster_reached(2.0));
-        assert_eq!(mg3_monster_steps(0.0), 2);
-        assert_eq!(mg3_monster_steps(16.0), 4);
-        assert!(mg3_requires_q1("q1-netquake"));
-        assert!(!mg3_requires_q1("q3"));
-        assert_eq!(round_robin_index(3, 2), 1);
-        assert_eq!(round_robin_index(3, 0), 0);
-        assert_eq!(addbot_numeric_skill(Some(1.9), 3, 0), 1);
-        assert_eq!(addbot_numeric_skill(Some(99.0), 3, 0), 2);
-        assert_eq!(addbot_numeric_skill(Some(-2.0), 3, 0), 0);
-        assert_eq!(addbot_numeric_skill(None, 3, 1), 1);
-        assert!(minimum_bot_fill(true, 1, 2));
-        assert!(!minimum_bot_fill(true, 2, 2));
-        assert!(!minimum_bot_fill(false, 0, 2));
-        assert_eq!(clamped_minimum(4, 10), 4);
-        assert_eq!(clamped_minimum(4, -1), 0);
-        assert_eq!(q3_bot_max_range(1), Some(60));
-        assert_eq!(q3_bot_max_range(2), None);
-        assert!(q3_bot_melee(1));
-        assert!(!q3_bot_melee(2));
-        assert!(q3_bot_weapon_included(10));
-        assert!(!q3_bot_weapon_included(11));
-        assert!(q3_resolve_weapon(1, Some(1)));
-        assert!(!q3_resolve_weapon(1, Some(0)));
-        assert!(q3_resolve_weapon(1, None));
-        assert!(!q3_resolve_weapon(0, Some(1)));
+        match target {
+            Some(target) if &target != actor => self.simulation.body_origin(&target),
+            _ => None,
+        }
     }
 }

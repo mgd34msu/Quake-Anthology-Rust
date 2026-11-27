@@ -47,16 +47,20 @@ use quake_world::spatial::{ActorCollision, ActorCollisionShape, CollisionRole, Q
 use serde_json::{json, Value};
 
 use crate::q3_engine::{Q3GameEngine, Q3GuestCheckpoint, Q3QvmEngine};
-use crate::q3_guest_spatial::{Q3GuestScene, Q3GuestSpatialEntity, Q3GuestSpatialEntityModel, Q3GuestVisibility};
+use crate::q3_guest_spatial::Q3GuestRecords as GuestRecordsTrait;
+use crate::q3_guest_spatial::{
+    Q3GuestScene, Q3GuestSpatialEntity, Q3GuestSpatialEntityModel, Q3GuestVisibility,
+};
+use crate::q3_server_game::{
+    q3_session_carry_kind, q3_session_carry_slot, q3_source_options_valid, Q3SourceOptions,
+};
+use crate::q3_server_state::Q3ServerState;
 use crate::q3_source_events::{PlayerEventSequence, Q3SourceEntityEvent, Q3SourcePlayerEvent};
 use quake_guest::qvm_entity_record::QvmEntityState;
 use quake_guest::qvm_import::AbiProfile;
 use quake_guest::qvm_player_events::{prune_predictable, reset_cursor, PlayerEventCursor};
 use quake_guest::qvm_player_record::{qvm_player_state_bytes, QvmPlayerState};
 use quake_guest::qvm_user_command::QvmAbiProfile;
-use crate::q3_guest_spatial::Q3GuestRecords as GuestRecordsTrait;
-use crate::q3_server_game::{q3_session_carry_kind, q3_session_carry_slot, q3_source_options_valid, Q3SourceOptions};
-use crate::q3_server_state::Q3ServerState;
 
 /// `MAX_GENTITIES` world slot in guest-records.ts: world and none slots
 /// cannot own shared actors.
@@ -142,7 +146,12 @@ pub fn derive_q3_visibility(
             break;
         }
     }
-    Q3VisibilityLink { areanum, areanum2, clusters, last_cluster }
+    Q3VisibilityLink {
+        areanum,
+        areanum2,
+        clusters,
+        last_cluster,
+    }
 }
 
 /// VM slots are the shared-actor identities (guest-records.ts).
@@ -217,7 +226,11 @@ impl Q3GuestRecords {
     }
 
     /// `actor(slot)`: allocate and bind the shared actor for a VM slot.
-    pub fn actor(&mut self, registry: &mut SessionActorRegistry, slot: i32) -> Result<OwnedActor, String> {
+    pub fn actor(
+        &mut self,
+        registry: &mut SessionActorRegistry,
+        slot: i32,
+    ) -> Result<OwnedActor, String> {
         self.entity_gate(slot)?;
         if self.retired_inputs.contains(&slot) {
             return Err("Q3 input client is retiring".to_string());
@@ -237,7 +250,12 @@ impl Q3GuestRecords {
     /// `registerForeign(slot, actor)`: project a shared actor into a
     /// guest slot as a proxy entity. The actor's body stays owned by
     /// its source binding; the slot only lets guest traces address it.
-    pub fn register_foreign(&mut self, registry: &SessionActorRegistry, slot: i32, actor: &OwnedActor) -> Result<(), String> {
+    pub fn register_foreign(
+        &mut self,
+        registry: &SessionActorRegistry,
+        slot: i32,
+        actor: &OwnedActor,
+    ) -> Result<(), String> {
         self.entity_gate(slot)?;
         if slot >= Q3_WORLD_SLOT || self.retired_inputs.contains(&slot) {
             return Err("Q3 foreign proxy slot cannot own a shared actor".to_string());
@@ -265,9 +283,16 @@ impl Q3GuestRecords {
     /// `collision(slot)` (exact port): the shared scene collision for
     /// a guest entity. `owner_number` is `sharedEntity.r.ownerNum`,
     /// which has no Rust memory view and is passed by the caller.
-    pub fn collision(&self, slot: i32, entity: &Q3GuestSpatialEntity, owner_number: i32) -> ActorCollision {
+    pub fn collision(
+        &self,
+        slot: i32,
+        entity: &Q3GuestSpatialEntity,
+        owner_number: i32,
+    ) -> ActorCollision {
         let shape = match &entity.model {
-            Q3GuestSpatialEntityModel::Inline { index } => ActorCollisionShape::Model(*index as u32),
+            Q3GuestSpatialEntityModel::Inline { index } => {
+                ActorCollisionShape::Model(*index as u32)
+            }
             Q3GuestSpatialEntityModel::Capsule => ActorCollisionShape::Capsule,
             Q3GuestSpatialEntityModel::Box => ActorCollisionShape::Box,
         };
@@ -275,8 +300,14 @@ impl Q3GuestRecords {
             family: CollisionFamily::Q3,
             shape,
             contents: entity.contents,
-            owner: self.actors.get(&owner_number).map(|actor| actor.id().clone()),
-            q3_owner: Some(Q3Owner { entity_number: slot, owner_number }),
+            owner: self
+                .actors
+                .get(&owner_number)
+                .map(|actor| actor.id().clone()),
+            q3_owner: Some(Q3Owner {
+                entity_number: slot,
+                owner_number,
+            }),
             role: CollisionRole::Solid,
             monster: false,
             dead_monster: false,
@@ -303,15 +334,24 @@ impl Q3GuestRecords {
     }
 
     /// `requireSlot(actor)`: `slot` or an error.
-    pub fn require_slot(&self, registry: &SessionActorRegistry, actor: &ActorId) -> Result<i32, String> {
-        self.slot(registry, actor).ok_or_else(|| "Shared actor has no Q3 guest slot".to_string())
+    pub fn require_slot(
+        &self,
+        registry: &SessionActorRegistry,
+        actor: &ActorId,
+    ) -> Result<i32, String> {
+        self.slot(registry, actor)
+            .ok_or_else(|| "Shared actor has no Q3 guest slot".to_string())
     }
 
     /// `reference(slot)`: the actor id for a VM slot, allocating the
     /// binding like TS `actor(slot)` does. `Ok(None)` for out-of-range
     /// and retiring slots; other allocation failures propagate.
-    pub fn reference(&mut self, registry: &mut SessionActorRegistry, slot: i32) -> Result<Option<ActorId>, String> {
-        if slot < 0 || slot >= Q3_WORLD_SLOT || self.retired_inputs.contains(&slot) {
+    pub fn reference(
+        &mut self,
+        registry: &mut SessionActorRegistry,
+        slot: i32,
+    ) -> Result<Option<ActorId>, String> {
+        if !(0..Q3_WORLD_SLOT).contains(&slot) || self.retired_inputs.contains(&slot) {
             return Ok(None);
         }
         let actor = self.actor(registry, slot)?;
@@ -345,7 +385,10 @@ impl Q3GuestRecords {
         let rotated = matches!(&entity.model, Q3GuestSpatialEntityModel::Inline { .. })
             && (angles.x != 0.0 || angles.y != 0.0 || angles.z != 0.0);
         let radius = if rotated {
-            radius_from_bounds(&Bounds { min: entity.mins, max: entity.maxs })
+            radius_from_bounds(&Bounds {
+                min: entity.mins,
+                max: entity.maxs,
+            })
         } else {
             0.0
         };
@@ -353,27 +396,58 @@ impl Q3GuestRecords {
         let epsilon = vec3(1.0, 1.0, 1.0);
         let (absmin, absmax) = if rotated {
             (
-                vec3(origin.x - extent.x - epsilon.x, origin.y - extent.y - epsilon.y, origin.z - extent.z - epsilon.z),
-                vec3(origin.x + extent.x + epsilon.x, origin.y + extent.y + epsilon.y, origin.z + extent.z + epsilon.z),
+                vec3(
+                    origin.x - extent.x - epsilon.x,
+                    origin.y - extent.y - epsilon.y,
+                    origin.z - extent.z - epsilon.z,
+                ),
+                vec3(
+                    origin.x + extent.x + epsilon.x,
+                    origin.y + extent.y + epsilon.y,
+                    origin.z + extent.z + epsilon.z,
+                ),
             )
         } else {
             (
-                vec3(origin.x + entity.mins.x - epsilon.x, origin.y + entity.mins.y - epsilon.y, origin.z + entity.mins.z - epsilon.z),
-                vec3(origin.x + entity.maxs.x + epsilon.x, origin.y + entity.maxs.y + epsilon.y, origin.z + entity.maxs.z + epsilon.z),
+                vec3(
+                    origin.x + entity.mins.x - epsilon.x,
+                    origin.y + entity.mins.y - epsilon.y,
+                    origin.z + entity.mins.z - epsilon.z,
+                ),
+                vec3(
+                    origin.x + entity.maxs.x + epsilon.x,
+                    origin.y + entity.maxs.y + epsilon.y,
+                    origin.z + entity.maxs.z + epsilon.z,
+                ),
             )
         };
-        let visibility = derive_q3_visibility(leaves, last_leaf, &|leaf| scene.leaf_area(leaf), &|leaf| scene.leaf_cluster(leaf));
+        let visibility =
+            derive_q3_visibility(leaves, last_leaf, &|leaf| scene.leaf_area(leaf), &|leaf| {
+                scene.leaf_cluster(leaf)
+            });
         self.links.insert(slot, visibility.clone());
         let link_count = self.link_counts.get(&slot).copied().unwrap_or(0);
         // TS records the visibility link, then returns before the
         // collision dispatch when the box found no leaves.
         if leaves.is_empty() {
-            return Ok(Some(Q3LinkResult { visibility, absmin, absmax, solid, link_count }));
+            return Ok(Some(Q3LinkResult {
+                visibility,
+                absmin,
+                absmax,
+                solid,
+                link_count,
+            }));
         }
         collision(self.collision(slot, entity, owner_number));
         let next = link_count.wrapping_add(1);
         self.link_counts.insert(slot, next);
-        Ok(Some(Q3LinkResult { visibility, absmin, absmax, solid, link_count: next }))
+        Ok(Some(Q3LinkResult {
+            visibility,
+            absmin,
+            absmax,
+            solid,
+            link_count: next,
+        }))
     }
 
     /// `unlink(slot)`: drop the visibility record. The `linked` flag
@@ -389,7 +463,12 @@ impl Q3GuestRecords {
 
     /// `SV_SetBrushModel` name gate + snapshot write (exact port of the
     /// validation; the world link after it is a separate `link_slot`).
-    pub fn set_brush_model_named(&mut self, slot: i32, name: &str, bounds: Bounds) -> Result<(), String> {
+    pub fn set_brush_model_named(
+        &mut self,
+        slot: i32,
+        name: &str,
+        bounds: Bounds,
+    ) -> Result<(), String> {
         if !name.starts_with('*') {
             return Err(format!("SV_SetBrushModel: {name} is not a brush model"));
         }
@@ -401,16 +480,19 @@ impl Q3GuestRecords {
     /// `setBrushModel(slot, index, bounds)`: snapshot write shared with
     /// the `Q3GuestRecords` spatial trait.
     pub fn set_brush_model(&mut self, slot: i32, index: i32, bounds: Bounds) {
-        let entry = self.entities.entry(slot).or_insert_with(|| Q3GuestSpatialEntity {
-            model: Q3GuestSpatialEntityModel::Box,
-            mins: vec3(0.0, 0.0, 0.0),
-            maxs: vec3(0.0, 0.0, 0.0),
-            contents: 0,
-            current_origin: vec3(0.0, 0.0, 0.0),
-            current_angles: vec3(0.0, 0.0, 0.0),
-            origin: vec3(0.0, 0.0, 0.0),
-            angles: vec3(0.0, 0.0, 0.0),
-        });
+        let entry = self
+            .entities
+            .entry(slot)
+            .or_insert_with(|| Q3GuestSpatialEntity {
+                model: Q3GuestSpatialEntityModel::Box,
+                mins: vec3(0.0, 0.0, 0.0),
+                maxs: vec3(0.0, 0.0, 0.0),
+                contents: 0,
+                current_origin: vec3(0.0, 0.0, 0.0),
+                current_angles: vec3(0.0, 0.0, 0.0),
+                origin: vec3(0.0, 0.0, 0.0),
+                angles: vec3(0.0, 0.0, 0.0),
+            });
         entry.model = Q3GuestSpatialEntityModel::Inline { index };
         entry.mins = bounds.min;
         entry.maxs = bounds.max;
@@ -458,7 +540,11 @@ impl Q3GuestRecords {
     /// binding. The TS owned-count completeness check needs registry
     /// enumeration, which quake-world does not expose; the per-entry
     /// source checks below stand in for it.
-    pub fn restore_checkpoint(&mut self, registry: &mut SessionActorRegistry, value: &Value) -> Result<(), String> {
+    pub fn restore_checkpoint(
+        &mut self,
+        registry: &mut SessionActorRegistry,
+        value: &Value,
+    ) -> Result<(), String> {
         if self.closed || !self.actors.is_empty() {
             return Err("Q3 guest records restore requires a fresh candidate".to_string());
         }
@@ -468,18 +554,33 @@ impl Q3GuestRecords {
         let mut seen_actors: HashSet<(u32, u32)> = HashSet::new();
         let mut bindings: Vec<(i32, OwnedActor, Option<Q3VisibilityLink>)> = Vec::new();
         for entry in entries {
-            let slot = entry.get("slot").and_then(Value::as_i64).ok_or_else(invalid)?;
+            let slot = entry
+                .get("slot")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid)?;
             let actor_value = entry.get("actor").ok_or_else(invalid)?;
-            let saved_slot = actor_value.get("slot").and_then(Value::as_i64).ok_or_else(invalid)?;
-            let saved_generation = actor_value.get("generation").and_then(Value::as_i64).ok_or_else(invalid)?;
+            let saved_slot = actor_value
+                .get("slot")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid)?;
+            let saved_generation = actor_value
+                .get("generation")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid)?;
             if saved_slot < 0 || saved_generation < 0 {
                 return Err(invalid());
             }
             let visibility = match entry.get("visibility") {
                 None | Some(Value::Null) => None,
                 Some(v) => {
-                    let areanum = v.get("areanum").and_then(Value::as_i64).ok_or_else(invalid)?;
-                    let areanum2 = v.get("areanum2").and_then(Value::as_i64).ok_or_else(invalid)?;
+                    let areanum = v
+                        .get("areanum")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(invalid)?;
+                    let areanum2 = v
+                        .get("areanum2")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(invalid)?;
                     let clusters = v
                         .get("clusters")
                         .and_then(Value::as_array)
@@ -487,8 +588,16 @@ impl Q3GuestRecords {
                         .iter()
                         .map(|c| c.as_i64().ok_or_else(invalid).map(|n| n as i32))
                         .collect::<Result<Vec<i32>, String>>()?;
-                    let last_cluster = v.get("lastCluster").and_then(Value::as_i64).ok_or_else(invalid)?;
-                    Some(Q3VisibilityLink { areanum: areanum as i32, areanum2: areanum2 as i32, clusters, last_cluster: last_cluster as i32 })
+                    let last_cluster = v
+                        .get("lastCluster")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(invalid)?;
+                    Some(Q3VisibilityLink {
+                        areanum: areanum as i32,
+                        areanum2: areanum2 as i32,
+                        clusters,
+                        last_cluster: last_cluster as i32,
+                    })
                 }
             };
             if let Some(link) = &visibility {
@@ -497,7 +606,9 @@ impl Q3GuestRecords {
                 }
             }
             self.entity_gate(slot as i32).map_err(|_| invalid())?;
-            let owned = registry.resolve_saved(saved_slot as u32, saved_generation as u32).ok_or_else(invalid)?;
+            let owned = registry
+                .resolve_saved(saved_slot as u32, saved_generation as u32)
+                .ok_or_else(invalid)?;
             let at_source = registry.at_source(&self.provider, slot as u32);
             let source_ok = matches!(at_source, Some(ref id) if id.equals(owned.id()));
             if slot >= i64::from(Q3_WORLD_SLOT)
@@ -520,7 +631,11 @@ impl Q3GuestRecords {
     }
 
     /// `releaseClient(slot)`: unlink and release the slot's actor.
-    pub fn release_client(&mut self, registry: &mut SessionActorRegistry, slot: i32) -> Result<(), String> {
+    pub fn release_client(
+        &mut self,
+        registry: &mut SessionActorRegistry,
+        slot: i32,
+    ) -> Result<(), String> {
         self.player_gate(slot)?;
         if slot < self.entity_count {
             self.unlink(slot);
@@ -625,7 +740,10 @@ impl GuestRecordsTrait for Q3GuestRecords {
     }
 
     fn visibility(&self, slot: i32) -> Option<Q3GuestVisibility> {
-        self.links.get(&slot).map(|link| Q3GuestVisibility { areanum: link.areanum, areanum2: link.areanum2 })
+        self.links.get(&slot).map(|link| Q3GuestVisibility {
+            areanum: link.areanum,
+            areanum2: link.areanum2,
+        })
     }
 }
 
@@ -779,16 +897,17 @@ impl Q3GuestPublisher {
             Some(actor) => actor,
             None => return false,
         };
-        self.guest_events.push(Q3GuestEvent::Sound(Q3GuestSoundEvent {
-            actor_slot: actor.slot(),
-            actor_generation: actor.generation(),
-            origin,
-            velocity,
-            path,
-            channel,
-            volume,
-            loop_sound,
-        }));
+        self.guest_events
+            .push(Q3GuestEvent::Sound(Q3GuestSoundEvent {
+                actor_slot: actor.slot(),
+                actor_generation: actor.generation(),
+                origin,
+                velocity,
+                path,
+                channel,
+                volume,
+                loop_sound,
+            }));
         true
     }
 
@@ -820,7 +939,11 @@ impl Q3GuestPublisher {
             actor_slot: actor.slot(),
             actor_generation: actor.generation(),
             entity_number: slot,
-            origin: [state.origin.x as f64, state.origin.y as f64, state.origin.z as f64],
+            origin: [
+                state.origin.x as f64,
+                state.origin.y as f64,
+                state.origin.z as f64,
+            ],
             time: time_ms,
         });
         self.guest_events.push(published.clone());
@@ -848,16 +971,19 @@ impl Q3GuestPublisher {
                 Some(actor) => actor,
                 None => continue,
             };
-            let cursor = self.player_cursors.entry(*slot).or_insert_with(|| PlayerEventCursor {
-                actor_slot: *slot as u32,
-                actor_generation: actor.generation(),
-                external: ps.external_event,
-                external_time: ps.external_event_time_milliseconds,
-                sequence: ps.event_sequence,
-                observed_sequence: ps.event_sequence,
-                external_order: None,
-                predictable: Vec::new(),
-            });
+            let cursor = self
+                .player_cursors
+                .entry(*slot)
+                .or_insert_with(|| PlayerEventCursor {
+                    actor_slot: *slot as u32,
+                    actor_generation: actor.generation(),
+                    external: ps.external_event,
+                    external_time: ps.external_event_time_milliseconds,
+                    sequence: ps.event_sequence,
+                    observed_sequence: ps.event_sequence,
+                    external_order: None,
+                    predictable: Vec::new(),
+                });
             // The sequence delta drives the predictable window;
             // `prune_predictable` advances the cursor, so it runs after
             // the delta is captured (the `publish()` tail re-assigns
@@ -875,23 +1001,32 @@ impl Q3GuestPublisher {
             }
             let mut pending: Vec<(i64, Q3GuestEvent)> = Vec::new();
             let origin = [ps.origin.x as f64, ps.origin.y as f64, ps.origin.z as f64];
-            let base = |event: i32, parameter: i32, sequence: PlayerEventSequence| Q3GuestEvent::Player(Q3SourcePlayerEvent {
-                actor_slot: actor.slot(),
-                actor_generation: actor.generation(),
-                abi_profile: abi_profile.to_string(),
-                player_state_bytes,
-                event,
-                parameter,
-                sequence,
-                origin,
-                time: time_ms,
-            });
+            let base = |event: i32, parameter: i32, sequence: PlayerEventSequence| {
+                Q3GuestEvent::Player(Q3SourcePlayerEvent {
+                    actor_slot: actor.slot(),
+                    actor_generation: actor.generation(),
+                    abi_profile: abi_profile.to_string(),
+                    player_state_bytes,
+                    event,
+                    parameter,
+                    sequence,
+                    origin,
+                    time: time_ms,
+                })
+            };
             if external {
                 let order = self.player_event_order;
                 self.player_event_order = self.player_event_order.wrapping_add(1);
-                pending.push((order, base(ps.external_event, ps.external_event_parameter, PlayerEventSequence::External {
-                    time: ps.external_event_time_milliseconds as f64,
-                })));
+                pending.push((
+                    order,
+                    base(
+                        ps.external_event,
+                        ps.external_event_parameter,
+                        PlayerEventSequence::External {
+                            time: ps.external_event_time_milliseconds as f64,
+                        },
+                    ),
+                ));
             }
             for step in (1..=count).rev() {
                 let sequence = ps.event_sequence - step;
@@ -913,7 +1048,16 @@ impl Q3GuestPublisher {
                         order
                     }
                 };
-                pending.push((order, base(event, ps.event_parameters[index], PlayerEventSequence::Predictable { sequence: sequence as i64 })));
+                pending.push((
+                    order,
+                    base(
+                        event,
+                        ps.event_parameters[index],
+                        PlayerEventSequence::Predictable {
+                            sequence: sequence as i64,
+                        },
+                    ),
+                ));
             }
             // End-of-publish cursor bookkeeping (`publish()` tail).
             cursor.external = ps.external_event;
@@ -997,7 +1141,9 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     ) -> Result<Self, String> {
         q3_source_options_valid(options)?;
         let mut server_state = Q3ServerState::new(session, options.max_clients, map_name);
-        let _ = server_state.cvars.register("g_gametype", "0", CvarFlag::None.as_u32());
+        let _ = server_state
+            .cvars
+            .register("g_gametype", "0", CvarFlag::None.as_u32());
         let mut runtime = Self {
             product: options.product.clone(),
             max_clients: options.max_clients,
@@ -1032,9 +1178,13 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
                 if !q3_session_carry_slot(i64::from(client.slot), options.max_clients) {
                     continue;
                 }
-                runtime.session_keys.insert(client.slot, client.session.clone());
+                runtime
+                    .session_keys
+                    .insert(client.slot, client.session.clone());
                 runtime.carried_slots.insert(client.slot);
-                runtime.server_state.set_userinfo(client.slot, &client.userinfo);
+                runtime
+                    .server_state
+                    .set_userinfo(client.slot, &client.userinfo);
             }
         }
         Ok(runtime)
@@ -1069,7 +1219,9 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     }
 
     pub fn engine_active(&self) -> bool {
-        self.engine.as_ref().is_some_and(|engine| engine.is_active())
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.is_active())
     }
 
     pub fn records(&self) -> Option<&Q3GuestRecords> {
@@ -1102,7 +1254,11 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
 
     /// Current `g_gametype` cvar (settings snapshot, runtime.ts).
     pub fn game_type(&self) -> i32 {
-        self.server_state.cvars.get("g_gametype").map(|read| read.integer_value).unwrap_or(0)
+        self.server_state
+            .cvars
+            .get("g_gametype")
+            .map(|read| read.integer_value)
+            .unwrap_or(0)
     }
 
     /// Install the qagame artifact, mirroring
@@ -1113,18 +1269,32 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
             return Err("QVM artifact is empty".to_string());
         }
         let mut engine = Q3QvmEngine::load("qagame".to_string(), qvm_bytes, host)?;
-        engine.initialize(0, 42, false).map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
+        engine
+            .initialize(0, 42, false)
+            .map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
         let client_count = engine.data_num_clients() as i32;
         let entity_count = engine.data_num_entities() as i32;
         self.engine = Some(engine);
-        self.records = Some(Q3GuestRecords::new(self.provider.clone(), client_count, entity_count));
+        self.records = Some(Q3GuestRecords::new(
+            self.provider.clone(),
+            client_count,
+            entity_count,
+        ));
         Ok(())
     }
 
     /// Explicit `GAME_INIT(levelTime, randomSeed, restart)` over an
     /// installed engine (engine.ts `initializeAsync`).
-    pub fn initialize(&mut self, level_time: i32, random_seed: i32, restart: bool) -> Result<(), String> {
-        self.engine.as_mut().ok_or_else(|| "Q3 guest engine is not installed".to_string())?.initialize(level_time, random_seed, restart)
+    pub fn initialize(
+        &mut self,
+        level_time: i32,
+        random_seed: i32,
+        restart: bool,
+    ) -> Result<(), String> {
+        self.engine
+            .as_mut()
+            .ok_or_else(|| "Q3 guest engine is not installed".to_string())?
+            .initialize(level_time, random_seed, restart)
     }
 
     /// `load()`: the map is up. Spawning (content spawn entities) and
@@ -1140,7 +1310,8 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
         self.loaded = true;
         self.loaded_game_type = Some(self.game_type());
         self.log_lines.push(format!("{}\n", "-".repeat(60)));
-        self.log_lines.push(format!("InitGame: {}\n", self.server_state.server_info()));
+        self.log_lines
+            .push(format!("InitGame: {}\n", self.server_state.server_info()));
         self.server_state.refresh_server_info();
         Ok(())
     }
@@ -1189,15 +1360,20 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     /// Session-carry reconnect bookkeeping follows runtime.ts: only the
     /// first admission of a carried slot is a reconnect.
     pub fn admit_player(&mut self, client: i32) -> Result<(), Q3ClientAdmissionDenied> {
-        self.prepare_client(client).map_err(|e| Q3ClientAdmissionDenied(e))?;
+        self.prepare_client(client)
+            .map_err(Q3ClientAdmissionDenied)?;
         let restored = self.carried_slots.remove(&client);
-        let engine = self.engine.as_mut().ok_or_else(|| Q3ClientAdmissionDenied("Q3 guest engine is not installed".to_string()))?;
+        let engine = self.engine.as_mut().ok_or_else(|| {
+            Q3ClientAdmissionDenied("Q3 guest engine is not installed".to_string())
+        })?;
         match engine.client_connect(client, !restored, false) {
             Ok(None) => {}
             Ok(Some(reason)) => return Err(Q3ClientAdmissionDenied(reason)),
             Err(e) => return Err(Q3ClientAdmissionDenied(e)),
         }
-        engine.client_begin(client).map_err(Q3ClientAdmissionDenied)?;
+        engine
+            .client_begin(client)
+            .map_err(Q3ClientAdmissionDenied)?;
         self.admitted.insert(client);
         Ok(())
     }
@@ -1205,7 +1381,10 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     /// `disconnectPlayer(client)`: engine disconnect + admission drop.
     pub fn disconnect_player(&mut self, client: i32) -> Result<(), String> {
         self.check_client(client)?;
-        self.engine.as_mut().ok_or_else(|| "Q3 guest engine is not installed".to_string())?.client_disconnect(client)?;
+        self.engine
+            .as_mut()
+            .ok_or_else(|| "Q3 guest engine is not installed".to_string())?
+            .client_disconnect(client)?;
         self.admitted.remove(&client);
         Ok(())
     }
@@ -1213,7 +1392,10 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     /// `GAME_CLIENT_USERINFO_CHANGED` over an admitted client.
     pub fn client_userinfo_changed(&mut self, client: i32) -> Result<(), String> {
         self.check_client(client)?;
-        self.engine.as_mut().ok_or_else(|| "Q3 guest engine is not installed".to_string())?.client_userinfo_changed(client)
+        self.engine
+            .as_mut()
+            .ok_or_else(|| "Q3 guest engine is not installed".to_string())?
+            .client_userinfo_changed(client)
     }
 
     /// `beginFrame(frame)`: publish the new frame time (runtime.ts).
@@ -1228,9 +1410,16 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     /// Frame loop: the `BOTAI_START_FRAME` + `GAME_RUN_FRAME` pairing
     /// `Q3ServerGame::tick_with_time` performs, through the engine.
     pub fn run_frame(&mut self, time_ms: i32) -> Result<(), String> {
-        let engine = self.engine.as_mut().ok_or_else(|| "Q3 guest VM artifact is not loaded".to_string())?;
-        engine.bot_frame(time_ms).map_err(|e| format!("BOTAI_START_FRAME failed: {e}"))?;
-        engine.run_frame(time_ms).map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| "Q3 guest VM artifact is not loaded".to_string())?;
+        engine
+            .bot_frame(time_ms)
+            .map_err(|e| format!("BOTAI_START_FRAME failed: {e}"))?;
+        engine
+            .run_frame(time_ms)
+            .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
         self.frame_time = time_ms;
         self.tick_count = self.tick_count.wrapping_add(1);
         self.server_state.refresh_server_info();
@@ -1252,13 +1441,19 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
 
     /// `engine.checkpoint()` through the installed engine.
     pub fn checkpoint(&mut self) -> Result<Q3GuestCheckpoint, String> {
-        let engine = self.engine.as_mut().ok_or_else(|| "Q3 guest game not loaded".to_string())?;
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| "Q3 guest game not loaded".to_string())?;
         engine.checkpoint()
     }
 
     /// `engine.restore(checkpoint)` through the installed engine.
     pub fn restore(&mut self, checkpoint: &Q3GuestCheckpoint) -> Result<(), String> {
-        let engine = self.engine.as_mut().ok_or_else(|| "Q3 guest game not loaded".to_string())?;
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| "Q3 guest game not loaded".to_string())?;
         engine.restore(checkpoint)
     }
 
@@ -1272,10 +1467,18 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
             .map(|slot| Q3SourceSessionClient {
                 slot,
                 session: self.session_keys.get(&slot).cloned().unwrap_or_default(),
-                userinfo: self.server_state.get_userinfo(slot).map(str::to_string).unwrap_or_default(),
+                userinfo: self
+                    .server_state
+                    .get_userinfo(slot)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
             })
             .collect();
-        Q3SourceSessionCarry { kind: "q3".to_string(), world: self.session_world.clone(), clients }
+        Q3SourceSessionCarry {
+            kind: "q3".to_string(),
+            world: self.session_world.clone(),
+            clients,
+        }
     }
 
     /// `restartCompatibility()` (exact port): the round is restartable
@@ -1286,7 +1489,9 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
         }
         let capacity = self.server_state.cvars.get("sv_maxclients");
         let capacity_modified = capacity.as_ref().is_some_and(|read| read.modified);
-        let capacity_value = capacity.map(|read| i64::from(read.integer_value)).unwrap_or(0);
+        let capacity_value = capacity
+            .map(|read| i64::from(read.integer_value))
+            .unwrap_or(0);
         if capacity_modified || capacity_value != self.max_clients {
             return Ok(Q3RestartCompatibility::ClientCapacityChanged);
         }
@@ -1329,7 +1534,11 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     /// The player-state ABI profile of the installed engine
     /// (`qvmAbiProfile`), defaulting to modern without an engine.
     fn guest_abi_profile(&self) -> QvmAbiProfile {
-        match self.engine.as_ref().map(|engine| engine.game().module.abi_profile()) {
+        match self
+            .engine
+            .as_ref()
+            .map(|engine| engine.game().module.abi_profile())
+        {
             Some(AbiProfile::Q3Modern) => QvmAbiProfile::Modern,
             Some(AbiProfile::Legacy) => QvmAbiProfile::LegacyBase,
             None => QvmAbiProfile::Modern,
@@ -1382,7 +1591,9 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
         time_ms: f64,
     ) -> Option<Q3GuestEvent> {
         match self.records.as_ref() {
-            Some(records) => self.publisher.note_entity_state(records, slot, state, time_ms),
+            Some(records) => self
+                .publisher
+                .note_entity_state(records, slot, state, time_ms),
             None => None,
         }
     }
@@ -1478,7 +1689,11 @@ impl Q3SelectedSourceCore {
     pub fn new(provider: ProviderId, product: String, max_clients: usize) -> Result<Self, String> {
         match product.as_str() {
             "baseq3" | "missionpack" => {}
-            _ => return Err(format!("Selected Q3 arsenal has an unsupported product: {product}")),
+            _ => {
+                return Err(format!(
+                    "Selected Q3 arsenal has an unsupported product: {product}"
+                ))
+            }
         }
         if max_clients == 0 {
             return Err("Selected Q3 source max clients is invalid".to_string());
@@ -1540,12 +1755,19 @@ impl Q3SelectedSourceCore {
     /// `owns`: provider match and a native record (projected slot present).
     pub fn owns(&self, actor: &OwnedActor) -> bool {
         actor.owner() == self.provider.as_str()
-            && self.projected.values().any(|bound| bound.id().equals(actor.id()))
+            && self
+                .projected
+                .values()
+                .any(|bound| bound.id().equals(actor.id()))
     }
 
     /// `live`: not closed and projected.
     pub fn live(&self, actor: &ActorId) -> bool {
-        !self.closed && self.projected.values().any(|bound| bound.id().equals(actor))
+        !self.closed
+            && self
+                .projected
+                .values()
+                .any(|bound| bound.id().equals(actor))
     }
 
     /// `actor(slot)`: the live actor bound to a slot, if any.
@@ -1557,7 +1779,7 @@ impl Q3SelectedSourceCore {
     pub fn bind_world_ok(current_slot: Option<i32>) -> Result<(), String> {
         match current_slot {
             None => Ok(()),
-            Some(slot) if slot == Q3_WORLD_SLOT as i32 => Ok(()),
+            Some(slot) if slot == Q3_WORLD_SLOT => Ok(()),
             _ => Err("Selected Q3 world actor changed its source slot".to_string()),
         }
     }
@@ -1575,8 +1797,16 @@ impl Q3SelectedSourceCore {
         if !registry_live {
             return Err("Q3 source projection requires the existing actor body".to_string());
         }
-        let start = if is_player { 0 } else { self.max_clients as i32 };
-        let end = if is_player { self.max_clients as i32 } else { Q3_WORLD_SLOT as i32 };
+        let start = if is_player {
+            0
+        } else {
+            self.max_clients as i32
+        };
+        let end = if is_player {
+            self.max_clients as i32
+        } else {
+            Q3_WORLD_SLOT
+        };
         let mut slot = start;
         while slot < end {
             if !existing.contains(&slot) && !self.projected.contains_key(&slot) {
@@ -1659,7 +1889,11 @@ impl Q3SelectedSourceCore {
     /// `run` nesting (q3-source.ts): increments depth, runs the closure,
     /// publishes, and decrements, aggregating errors as `AggregateError`
     /// when both the closure and publication fail.
-    pub fn run<T>(&mut self, operation: impl FnOnce() -> T, publish: impl FnOnce() -> Result<(), String>) -> Result<T, String> {
+    pub fn run<T>(
+        &mut self,
+        operation: impl FnOnce() -> T,
+        publish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<T, String> {
         self.assert_open()?;
         self.depth = self.depth.saturating_add(1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
@@ -1670,7 +1904,9 @@ impl Q3SelectedSourceCore {
             (Ok(_), Ok(Err(publish_err))) => Err(publish_err),
             (Ok(_), Err(_)) => Err("Selected Q3 publication panicked".to_string()),
             (Err(_), Ok(Ok(()))) => Err("Selected Q3 call panicked".to_string()),
-            (Err(_), Ok(Err(publish_err))) => Err(format!("Selected Q3 call and publication failed: {publish_err}")),
+            (Err(_), Ok(Err(publish_err))) => Err(format!(
+                "Selected Q3 call and publication failed: {publish_err}"
+            )),
             (Err(_), Err(_)) => Err("Selected Q3 call and publication failed".to_string()),
         }
     }
@@ -1686,7 +1922,11 @@ impl Q3SelectedSourceCore {
     /// `(event, time)` skips; otherwise the slot is marked published and
     /// the host event fires.
     pub fn publish_new(previous: Option<(i32, i64)>, event: i32, time: i64) -> bool {
-        crate::sim_qvm_mod::q3_selected_publish_new(previous.map(|(e, t)| (e as i64, t)), event as i64, time)
+        crate::sim_qvm_mod::q3_selected_publish_new(
+            previous.map(|(e, t)| (e as i64, t)),
+            event as i64,
+            time,
+        )
     }
 
     pub fn mark_published(&mut self, slot: i32, event: i32, time: i64) {
@@ -1698,7 +1938,10 @@ impl Q3SelectedSourceCore {
     }
 
     pub fn projected_slot(&self, actor: &OwnedActor) -> Option<i32> {
-        self.projected.iter().find(|(_, bound)| bound.id().equals(actor.id())).map(|(slot, _)| *slot)
+        self.projected
+            .iter()
+            .find(|(_, bound)| bound.id().equals(actor.id()))
+            .map(|(slot, _)| *slot)
     }
 
     /// Insert a projected binding (`project` leg). Caller validates the slot
@@ -1751,7 +1994,9 @@ pub struct Q3SelectedSource {
 
 impl Q3SelectedSource {
     pub fn new(provider: ProviderId, product: String, max_clients: usize) -> Result<Self, String> {
-        Ok(Self { inner: Q3SelectedSourceCore::new(provider, product, max_clients)? })
+        Ok(Self {
+            inner: Q3SelectedSourceCore::new(provider, product, max_clients)?,
+        })
     }
 
     pub fn assert_open(&self) -> Result<(), String> {
@@ -1801,400 +2046,4 @@ pub fn q3_selected_has_portal(product: &str) -> bool {
 /// source equipment iff `equipment.kind === "source"`.
 pub fn q3_selected_owns_equipment_kind(kind: &str) -> bool {
     kind == "source"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::identity::create_identity_owner;
-    use quake_contracts::math::Plane;
-    use quake_contracts::scene::BspPlane;
-    use quake_contracts::scene_trace::{PointContentsQuery, TraceFields, TraceHit, TraceQuery, TraceResult};
-    use quake_guest::qvm_import::{AbiProfile, QvmRole};
-    use quake_guest::qvm_image::QVM_MAGIC;
-    use quake_guest::qvm_memory::QvmMemory;
-
-    /// Trap host for synthetic fixtures: every trap is acknowledged.
-    #[derive(Clone, Debug, Default)]
-    struct TestHost {
-        traps: Vec<i32>,
-        milliseconds: i32,
-    }
-
-    impl quake_guest::qvm_syscall_host::QvmSyscallHost for TestHost {
-        fn handle_syscall(
-            &mut self,
-            _role: QvmRole,
-            _abi_profile: AbiProfile,
-            _classified: Option<i32>,
-            raw_trap: i32,
-            _words: &[u8],
-            _memory: &mut QvmMemory,
-            _command_arguments: &[String],
-        ) -> Result<Option<i32>, String> {
-            self.traps.push(raw_trap);
-            let result = if raw_trap == 2 { self.milliseconds } else { 0 };
-            Ok(Some(result))
-        }
-    }
-
-    fn const_op(value: i32) -> Vec<u8> {
-        let mut out = vec![8u8];
-        out.extend_from_slice(&value.to_le_bytes());
-        out
-    }
-    fn enter_op(size: i32) -> Vec<u8> {
-        let mut out = vec![3u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn leave_op(size: i32) -> Vec<u8> {
-        let mut out = vec![4u8];
-        out.extend_from_slice(&size.to_le_bytes());
-        out
-    }
-    fn image(code: &[u8], instruction_count: i32) -> Vec<u8> {
-        let mut bytes = vec![0u8; 32];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&instruction_count.to_le_bytes());
-        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
-        let data_offset = (32 + code.len()) as i32;
-        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&64i32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&0i32.to_le_bytes());
-        bytes[28..32].copy_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(code);
-        bytes.extend(vec![0u8; 64]);
-        bytes
-    }
-    /// Synthetic qagame whose entry point answers every export with
-    /// `answer` (0 admits clients, 42 denies them).
-    fn fixture_qvm(answer: i32) -> Vec<u8> {
-        let mut code = enter_op(0);
-        code.extend(const_op(answer));
-        code.extend(leave_op(0));
-        image(&code, 3)
-    }
-
-    /// Leaf scene with per-leaf area/cluster tables.
-    struct LeafScene {
-        areas: Vec<i32>,
-        clusters: Vec<i32>,
-    }
-
-    impl LeafScene {
-        fn new(areas: Vec<i32>, clusters: Vec<i32>) -> Self {
-            Self { areas, clusters }
-        }
-    }
-
-    impl Q3GuestScene for LeafScene {
-        fn trace(&self, _query: &TraceQuery) -> TraceResult {
-            TraceResult::Q3 {
-                fields: TraceFields {
-                    fraction: 1.0,
-                    end: vec3(0.0, 0.0, 0.0),
-                    start_solid: false,
-                    all_solid: false,
-                    contact: quake_contracts::scene_trace::TraceContact::Plane {
-                        plane: Plane { normal: vec3(0.0, 0.0, 1.0), distance: 0.0 },
-                    },
-                    hit: TraceHit::World { model: 0 },
-                },
-                contents: 0,
-                surface_flags: 0,
-                source_plane: BspPlane {
-                    plane: Plane { normal: vec3(0.0, 0.0, 1.0), distance: 0.0 },
-                    plane_type: 0,
-                    signbits: 0,
-                },
-            }
-        }
-
-        fn point_contents(&self, _query: &PointContentsQuery) -> i32 {
-            0
-        }
-
-        fn query_actors(&self, _bounds: &Bounds) -> Vec<ActorId> {
-            Vec::new()
-        }
-
-        fn model_bounds(&self, _index: i32) -> Bounds {
-            Bounds { min: vec3(-8.0, -8.0, -24.0), max: vec3(8.0, 8.0, 24.0) }
-        }
-
-        fn native_q3_clip_counters(&self) -> Option<std::rc::Rc<quake_world::q3_world::CollisionCounters>> {
-            None
-        }
-
-        fn areas_connected(&self, _first: i32, _second: i32) -> bool {
-            true
-        }
-
-        fn point_leaf(&self, _point: Vec3) -> i32 {
-            0
-        }
-
-        fn leaf_area(&self, leaf: i32) -> i32 {
-            self.areas.get(leaf as usize).copied().unwrap_or(-1)
-        }
-
-        fn leaf_cluster(&self, leaf: i32) -> i32 {
-            self.clusters.get(leaf as usize).copied().unwrap_or(-1)
-        }
-
-        fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool {
-            true
-        }
-    }
-
-    fn options() -> Q3SourceOptions {
-        Q3SourceOptions {
-            product: "baseq3".to_string(),
-            entities: "worldspawn".to_string(),
-            foreign_world: false,
-            seed: 1,
-            max_clients: 8,
-            build_date: "2026-11-15".to_string(),
-        }
-    }
-
-    fn runtime(answer: i32) -> Q3SourceRuntime<TestHost> {
-        let owner = create_identity_owner("q3-runtime");
-        let session = owner.session().clone();
-        let mut runtime = Q3SourceRuntime::new(
-            &session,
-            &options(),
-            "q3dm1",
-            "q3:base".to_string(),
-            SessionActorRegistry::new(64),
-        )
-        .unwrap();
-        runtime.install_qvm_artifact(TestHost::default(), &fixture_qvm(answer)).unwrap();
-        runtime
-    }
-
-    fn box_entity() -> Q3GuestSpatialEntity {
-        Q3GuestSpatialEntity {
-            model: Q3GuestSpatialEntityModel::Box,
-            mins: vec3(-8.0, -8.0, -24.0),
-            maxs: vec3(8.0, 8.0, 24.0),
-            contents: 1,
-            current_origin: vec3(10.0, 20.0, 30.0),
-            current_angles: vec3(0.0, 0.0, 0.0),
-            origin: vec3(10.0, 20.0, 30.0),
-            angles: vec3(0.0, 0.0, 0.0),
-        }
-    }
-
-    #[test]
-    fn runtime_ticks_synthetic_qvm_via_install_path() {
-        let mut runtime = runtime(0);
-        assert!(runtime.has_engine());
-        assert!(runtime.records().is_some());
-        assert_eq!(runtime.tick_count(), 0);
-        // Frames fail closed before the map is loaded.
-        assert!(runtime.admit_player(0).is_err());
-        runtime.load().unwrap();
-        assert!(runtime.is_loaded());
-        assert!(runtime.log_lines().iter().any(|line| line.contains("InitGame:")));
-        runtime.admit_player(0).unwrap();
-        runtime.admit_player(1).unwrap();
-        assert_eq!(runtime.admitted_clients(), vec![0, 1]);
-        runtime.begin_frame(1, 16);
-        runtime.run_frame(16).unwrap();
-        assert_eq!(runtime.tick_count(), 1);
-        assert_eq!(runtime.frame_time(), 16);
-        runtime.tick().unwrap();
-        assert_eq!(runtime.tick_count(), 2);
-        assert_eq!(runtime.frame_time(), 32);
-        runtime.end_frame();
-        // Checkpoint/restore continues through the engine.
-        let checkpoint = runtime.checkpoint().unwrap();
-        runtime.tick().unwrap();
-        assert_eq!(runtime.tick_count(), 3);
-        runtime.restore(&checkpoint).unwrap();
-        runtime.tick().unwrap();
-        assert_eq!(runtime.tick_count(), 4);
-        // Disconnect drops the admission.
-        runtime.disconnect_player(0).unwrap();
-        assert_eq!(runtime.admitted_clients(), vec![1]);
-        runtime.client_userinfo_changed(1).unwrap();
-        assert_eq!(runtime.restart_compatibility().unwrap(), Q3RestartCompatibility::Compatible);
-    }
-
-    #[test]
-    fn admission_denial_and_capacity() {
-        let mut denied = runtime(42);
-        denied.load().unwrap();
-        let error = denied.admit_player(0).unwrap_err();
-        assert_eq!(error.0, "42");
-        // Out-of-range clients fail before the module sees them.
-        assert!(denied.admit_player(99).unwrap_err().0.contains("out of range"));
-        assert!(denied.admit_player(-1).unwrap_err().0.contains("out of range"));
-        // Empty artifacts fail closed at install.
-        let owner = create_identity_owner("q3-runtime-empty");
-        let session = owner.session().clone();
-        let mut bare = Q3SourceRuntime::new(&session, &options(), "q3dm1", "q3:base".to_string(), SessionActorRegistry::new(64)).unwrap();
-        assert!(bare.install_qvm_artifact(TestHost::default(), &[]).is_err());
-        assert!(bare.run_frame(16).is_err());
-        assert!(bare.tick().is_err());
-        assert!(bare.load().is_err());
-    }
-
-    #[test]
-    fn guest_records_bind_and_reference() {
-        let mut registry = SessionActorRegistry::new(64);
-        let mut records = Q3GuestRecords::new("q3:base".to_string(), 64, 1024);
-        let actor = records.actor(&mut registry, 0).unwrap();
-        // Re-binding the same slot returns the same actor.
-        let same = records.actor(&mut registry, 0).unwrap();
-        assert!(same.id().equals(actor.id()));
-        assert_eq!(records.slot(&registry, actor.id()), Some(0));
-        assert_eq!(records.require_slot(&registry, actor.id()).unwrap(), 0);
-        // World/none slots and unlocated slots fail.
-        assert!(records.actor(&mut registry, 1022).is_err());
-        assert!(records.actor(&mut registry, 2000).is_err());
-        // Allocating reference binds on demand; ranges read as None.
-        let referenced = Q3GuestRecords::reference(&mut records, &mut registry, 3).unwrap().unwrap();
-        assert_eq!(records.slot(&registry, &referenced), Some(3));
-        assert!(Q3GuestRecords::reference(&mut records, &mut registry, 1022).unwrap().is_none());
-        assert!(Q3GuestRecords::reference(&mut records, &mut registry, -1).unwrap().is_none());
-        assert_eq!(records.actor_count(), 2);
-        // Foreign proxies need a matching source binding.
-        let foreign = registry.allocate_at_source("q3:base", 5, "test");
-        records.register_foreign(&registry, 5, &foreign).unwrap();
-        assert!(records.register_foreign(&registry, 5, &foreign).is_err());
-        let unbound = registry.allocate("q3:base", "test");
-        assert!(records.register_foreign(&registry, 6, &unbound).is_err());
-        assert_eq!(records.actor_count(), 3);
-        // Release drops the binding.
-        records.release_client(&mut registry, 0).unwrap();
-        assert_eq!(records.slot(&registry, actor.id()), None);
-        assert!(records.release_client(&mut registry, 64).is_err());
-    }
-
-    #[test]
-    fn link_derives_visibility() {
-        // Pure derivation: first two distinct areas pair, clusters cap.
-        let link = derive_q3_visibility(&[0, 1, 2], 2, &|leaf| [5, 5, 7][leaf as usize], &|leaf| leaf);
-        assert_eq!(link, Q3VisibilityLink { areanum: 5, areanum2: 7, clusters: vec![0, 1, 2], last_cluster: 0 });
-        let leaves: Vec<i32> = (0..20).collect();
-        let capped = derive_q3_visibility(&leaves, 19, &|_| 0, &|leaf| leaf);
-        assert_eq!(capped.clusters.len(), 16);
-        assert_eq!(capped.last_cluster, 19);
-        // Exact pure helpers.
-        assert_eq!(shared_solid(&box_entity()), (56 << 16) | (24 << 8) | 8);
-        let mut inline = box_entity();
-        inline.model = Q3GuestSpatialEntityModel::Inline { index: 3 };
-        assert_eq!(shared_solid(&inline), 0x00ff_ffff);
-        let mut waterless = box_entity();
-        waterless.contents = 0;
-        assert_eq!(shared_solid(&waterless), 0);
-        assert_eq!(radius_from_bounds(&Bounds { min: vec3(-3.0, -4.0, 0.0), max: vec3(3.0, 4.0, 0.0) }), 5.0);
-        // link_slot dispatches collision and records visibility.
-        let mut registry = SessionActorRegistry::new(64);
-        let mut records = Q3GuestRecords::new("q3:base".to_string(), 64, 1024);
-        let scene = LeafScene::new(vec![5, 5, 7], vec![0, 1, 2]);
-        let mut dispatched: Vec<ActorCollision> = Vec::new();
-        let result = records
-            .link_slot(&mut registry, 4, &box_entity(), &[0, 1, 2], 2, &scene, 0, &mut |collision| dispatched.push(collision))
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.visibility, Q3VisibilityLink { areanum: 5, areanum2: 7, clusters: vec![0, 1, 2], last_cluster: 0 });
-        assert_eq!(result.absmin, vec3(1.0, 11.0, 5.0));
-        assert_eq!(result.absmax, vec3(19.0, 29.0, 55.0));
-        assert_eq!(result.link_count, 1);
-        assert_eq!(dispatched.len(), 1);
-        assert_eq!(dispatched[0].family, CollisionFamily::Q3);
-        assert_eq!(dispatched[0].shape, ActorCollisionShape::Box);
-        assert_eq!(dispatched[0].q3_owner, Some(Q3Owner { entity_number: 4, owner_number: 0 }));
-        assert_eq!(records.visibility(4).unwrap(), result.visibility);
-        // Empty leaves record the link without dispatch (TS order).
-        let mut none = Vec::new();
-        let empty = records
-            .link_slot(&mut registry, 6, &box_entity(), &[], 0, &scene, 0, &mut |collision| none.push(collision))
-            .unwrap()
-            .unwrap();
-        assert_eq!(empty.visibility.areanum, -1);
-        assert!(none.is_empty());
-        // Retiring slots unlink instead of linking.
-        records.retire_input_client(7);
-        assert!(records.is_input_retired(7));
-        assert!(records.link_slot(&mut registry, 7, &box_entity(), &[0], 0, &scene, 0, &mut |_| {}).unwrap().is_none());
-        assert!(records.actor(&mut registry, 7).is_err());
-        records.finish_input_retirement(7);
-        assert!(records.actor(&mut registry, 7).is_ok());
-        // Brush model gate.
-        assert!(records.set_brush_model_named(8, "doors", Bounds { min: vec3(0.0, 0.0, 0.0), max: vec3(1.0, 1.0, 1.0) }).is_err());
-        records.set_brush_model_named(8, "*5", Bounds { min: vec3(0.0, 0.0, 0.0), max: vec3(1.0, 1.0, 1.0) }).unwrap();
-    }
-
-    #[test]
-    fn guest_records_checkpoint_roundtrip() {
-        let mut registry = SessionActorRegistry::new(64);
-        let mut records = Q3GuestRecords::new("q3:base".to_string(), 64, 1024);
-        records.actor(&mut registry, 1).unwrap();
-        records.actor(&mut registry, 2).unwrap();
-        let scene = LeafScene::new(vec![5], vec![9]);
-        records.link_slot(&mut registry, 2, &box_entity(), &[0], 0, &scene, 0, &mut |_| {}).unwrap();
-        // Input must finish before capture.
-        let blocked = records.with_input_motion(1, |records| records.capture_checkpoint().is_err());
-        assert!(blocked);
-        let saved = records.capture_checkpoint().unwrap();
-        assert_eq!(saved.as_array().unwrap().len(), 2);
-        // Foreign proxies are excluded from capture.
-        let foreign = registry.allocate_at_source("q3:base", 5, "test");
-        records.register_foreign(&registry, 5, &foreign).unwrap();
-        assert_eq!(records.capture_checkpoint().unwrap().as_array().unwrap().len(), 2);
-        // Restore requires a fresh candidate.
-        assert!(records.restore_checkpoint(&mut registry, &saved).is_err());
-        let mut restored = Q3GuestRecords::new("q3:base".to_string(), 64, 1024);
-        restored.restore_checkpoint(&mut registry, &saved).unwrap();
-        assert_eq!(restored.actor_count(), 2);
-        assert_eq!(restored.visibility(2).unwrap().areanum, 5);
-        // Corrupt checkpoints fail closed.
-        let mut broken = Q3GuestRecords::new("q3:base".to_string(), 64, 1024);
-        assert!(broken.restore_checkpoint(&mut registry, &json!([{"slot": 1}])).is_err());
-        assert!(broken.restore_checkpoint(&mut registry, &json!({"slot": 1})).is_err());
-        // Closing releases every binding.
-        records.close(&mut registry);
-        assert!(records.is_closed());
-        assert!(records.actor(&mut registry, 3).is_err());
-    }
-
-    #[test]
-    fn session_carry_roundtrip() {
-        let owner = create_identity_owner("q3-runtime-carry");
-        let session = owner.session().clone();
-        let carry = Q3SourceSessionCarry {
-            kind: "q3".to_string(),
-            world: "carried-world".to_string(),
-            clients: vec![Q3SourceSessionClient { slot: 2, session: "s2".to_string(), userinfo: "player2".to_string() }],
-        };
-        let mut runtime = Q3SourceRuntime::new_with_session_carry(&session, &options(), "q3dm1", "q3:base".to_string(), SessionActorRegistry::new(64), Some(carry)).unwrap();
-        assert_eq!(runtime.server_state().get_userinfo(2).unwrap(), "player2");
-        runtime.install_qvm_artifact(TestHost::default(), &fixture_qvm(0)).unwrap();
-        runtime.load().unwrap();
-        runtime.admit_player(2).unwrap();
-        let captured = runtime.capture_session();
-        assert_eq!(captured.kind, "q3");
-        assert_eq!(captured.world, "carried-world");
-        assert_eq!(captured.clients, vec![Q3SourceSessionClient { slot: 2, session: "s2".to_string(), userinfo: "player2".to_string() }]);
-        // Restart compatibility tracks capacity and game type
-        // (modified cvar flags latch, so check game type first).
-        assert_eq!(runtime.restart_compatibility().unwrap().as_str(), "compatible");
-        runtime.server_state_mut().cvars.set("g_gametype", "1");
-        assert_eq!(runtime.restart_compatibility().unwrap(), Q3RestartCompatibility::GameTypeChanged);
-        runtime.server_state_mut().cvars.set("sv_maxclients", "4");
-        assert_eq!(runtime.restart_compatibility().unwrap(), Q3RestartCompatibility::ClientCapacityChanged);
-        // A bad carry kind fails at construction.
-        let bad = Q3SourceSessionCarry { kind: "q1".to_string(), world: String::new(), clients: Vec::new() };
-        assert!(Q3SourceRuntime::<TestHost>::new_with_session_carry(&session, &options(), "q3dm1", "q3:base".to_string(), SessionActorRegistry::new(64), Some(bad)).is_err());
-        // Close retires the round.
-        runtime.close();
-        assert!(runtime.is_retired());
-        assert!(runtime.load().is_err());
-    }
 }

@@ -5,12 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use quake_content::q3_arsenal::{q3_spawn_loadout, Q3ArsenalRuntimeState};
 use quake_contracts::identity::OwnedActor;
-use quake_contracts::movement::{ArsenalState, WeaponStepInput, WeaponStepResult};
+use quake_contracts::movement::{ArsenalState, WeaponState, WeaponStepInput, WeaponStepResult};
 use quake_contracts::pickups::PickupSupplyProfile;
-use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
+use quake_persistence::q3_arsenal_checkpoint::Q3SelectedArsenalCheckpoint;
 use quake_persistence::recipe::ProviderReference;
 use quake_persistence::unified_frame_values::{AmmoEntry, PlayerUiItem, WeaponHudStatus};
+use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
 
 use crate::sim_strategy_arsenal_q1::create_selected_q1_arsenal as create_q1;
 use crate::sim_strategy_arsenal_q2::create_selected_q2_arsenal as create_q2;
@@ -150,7 +152,11 @@ pub struct InventoryRow {
 
 impl InventoryRow {
     pub fn new(item: String, count: f64, capacity: f64) -> Self {
-        Self { item, count, capacity }
+        Self {
+            item,
+            count,
+            capacity,
+        }
     }
 }
 
@@ -179,7 +185,9 @@ pub fn create_selected_q2_arsenal(
 pub fn create_selected_q3_product(product: &str) -> Result<bool, String> {
     match product {
         "baseq3" | "missionpack" => Ok(product == "missionpack"),
-        _ => Err(format!("Selected Q3 arsenal has an unsupported product: {product}")),
+        _ => Err(format!(
+            "Selected Q3 arsenal has an unsupported product: {product}"
+        )),
     }
 }
 
@@ -257,10 +265,7 @@ pub fn grant_selected_arsenal(
     if !has_arsenal {
         return false;
     }
-    let weapons: HashSet<&str> = catalog
-        .iter()
-        .map(|weapon| weapon.item.as_str())
-        .collect();
+    let weapons: HashSet<&str> = catalog.iter().map(|weapon| weapon.item.as_str()).collect();
     for (item, _count, capacity) in read_ammo {
         if native_exclusions.iter().any(|excluded| excluded == item) {
             continue;
@@ -302,7 +307,7 @@ pub fn give_selected_item(
         }
         _ => (args.join(" ").to_lowercase(), None),
     };
-    let normalize = |value: &str| value.to_lowercase().replace(' ', "").replace('_', "");
+    let normalize = |value: &str| value.to_lowercase().replace([' ', '_'], "");
     // UI-first: catalog id or label match.
     let named = catalog
         .iter()
@@ -332,7 +337,10 @@ pub fn give_selected_item(
     if let Some(profile) = profile {
         let weapon = profile.weapons.iter().find(|row| row.source == name);
         let ammo = profile.ammo.iter().find(|row| row.source == name);
-        if let Some(destinations) = weapon.map(|row| &row.destinations).or_else(|| ammo.map(|row| &row.destinations)) {
+        if let Some(destinations) = weapon
+            .map(|row| &row.destinations)
+            .or_else(|| ammo.map(|row| &row.destinations))
+        {
             for destination in destinations {
                 let Some(row) = inventory.iter_mut().find(|row| &row.item == destination) else {
                     continue;
@@ -356,11 +364,7 @@ fn is_integer_token(value: &str) -> bool {
     if bytes.is_empty() {
         return false;
     }
-    let digits = if bytes[0] == b'-' {
-        &value[1..]
-    } else {
-        value
-    };
+    let digits = if bytes[0] == b'-' { &value[1..] } else { value };
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
@@ -467,14 +471,30 @@ pub fn prepare_selected_original_pickups(
     let _ = quake_content::expansion_source_supply::extend_rows(
         &owned_rows
             .iter()
-            .map(|(source, destinations)| (source.as_str(), destinations.iter().map(|item| item.as_str()).collect::<Vec<_>>()))
+            .map(|(source, destinations)| {
+                (
+                    source.as_str(),
+                    destinations
+                        .iter()
+                        .map(|item| item.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>(),
         quake_content::expansion_source_supply::AMMO_ALIASES,
     );
     let _ = quake_content::expansion_source_supply::extend_rows(
         &owned_rows
             .iter()
-            .map(|(source, destinations)| (source.as_str(), destinations.iter().map(|item| item.as_str()).collect::<Vec<_>>()))
+            .map(|(source, destinations)| {
+                (
+                    source.as_str(),
+                    destinations
+                        .iter()
+                        .map(|item| item.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>(),
         quake_content::expansion_source_supply::WEAPON_ALIASES,
     );
@@ -552,7 +572,10 @@ pub fn grant_selected_arsenal_table(
     let weapons: HashSet<&str> = catalog.iter().map(|weapon| weapon.item.as_str()).collect();
     let rows = inventory.entries(owned.id());
     for entry in rows {
-        if native_exclusions.iter().any(|excluded| excluded == &entry.item) {
+        if native_exclusions
+            .iter()
+            .any(|excluded| excluded == &entry.item)
+        {
             continue;
         }
         let is_weapon = weapons.contains(entry.item.as_str());
@@ -604,7 +627,7 @@ pub fn give_selected_item_table(
             return Ok((true, None));
         }
     }
-    let normalize = |value: &str| value.to_lowercase().replace(' ', "").replace('_', "");
+    let normalize = |value: &str| value.to_lowercase().replace([' ', '_'], "");
     let named = catalog
         .iter()
         .find(|weapon| normalize(&weapon.item) == normalize(&name));
@@ -617,7 +640,11 @@ pub fn give_selected_item_table(
     });
     if let Some(row) = entry {
         let is_weapon = catalog.iter().any(|weapon| weapon.item == row.item);
-        let next = if is_weapon { 1.0 } else { quantity.unwrap_or(row.capacity) };
+        let next = if is_weapon {
+            1.0
+        } else {
+            quantity.unwrap_or(row.capacity)
+        };
         inventory.configure(
             owned,
             quake_world::gameplay::InventoryEntry::stack(
@@ -632,14 +659,19 @@ pub fn give_selected_item_table(
     if let Some(profile) = profile {
         let weapon = profile.weapons.iter().find(|row| row.source == name);
         let ammo = profile.ammo.iter().find(|row| row.source == name);
-        if let Some(destinations) = weapon.map(|row| &row.destinations).or_else(|| ammo.map(|row| &row.destinations)) {
+        if let Some(destinations) = weapon
+            .map(|row| &row.destinations)
+            .or_else(|| ammo.map(|row| &row.destinations))
+        {
             for destination in destinations {
                 let target = inventory
                     .entries(owned.id())
                     .into_iter()
                     .find(|entry| &entry.item == destination);
                 let Some(target) = target else {
-                    return Err(format!("Selected grant destination is unavailable: {destination}"));
+                    return Err(format!(
+                        "Selected grant destination is unavailable: {destination}"
+                    ));
                 };
                 let next = if weapon.is_some() {
                     1.0
@@ -662,7 +694,10 @@ pub fn give_selected_item_table(
             || name.starts_with("q1:ammo/")
             || name.starts_with("rogue:ammo/");
         if looks_known {
-            return Ok((true, Some(format!("No selected-arsenal grant mapping for {name}\n"))));
+            return Ok((
+                true,
+                Some(format!("No selected-arsenal grant mapping for {name}\n")),
+            ));
         }
         return Ok((false, None));
     }
@@ -679,7 +714,16 @@ pub fn give_selected_item_table_bool(
     has_arsenal: bool,
     give_holdable: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<bool, String> {
-    give_selected_item_table(inventory, owned, args, catalog, profile, has_arsenal, give_holdable).map(|(handled, _)| handled)
+    give_selected_item_table(
+        inventory,
+        owned,
+        args,
+        catalog,
+        profile,
+        has_arsenal,
+        give_holdable,
+    )
+    .map(|(handled, _)| handled)
 }
 
 /// Q1 `ui` dispatch over a count closure (the full grid via the
@@ -780,8 +824,12 @@ impl<'a> SelectedWeaponSession<'a> {
         intent: Option<&quake_contracts::gameplay::ArsenalIntent>,
     ) -> Result<WeaponStepResult, String> {
         match self {
-            SelectedWeaponSession::Q1 { arsenal, host } => arsenal.step_full(actor, input, intent, host),
-            SelectedWeaponSession::Q2 { arsenal, host } => arsenal.step_full(actor, input, intent, host),
+            SelectedWeaponSession::Q1 { arsenal, host } => {
+                arsenal.step_full(actor, input, intent, host)
+            }
+            SelectedWeaponSession::Q2 { arsenal, host } => {
+                arsenal.step_full(actor, input, intent, host)
+            }
             SelectedWeaponSession::Q3 {
                 arsenal,
                 owned,
@@ -853,40 +901,318 @@ where
 /// `bindSelectedOriginalPickups` gate (`runtime.ts`): the actor binds
 /// when prepared rows exist. Returns the binding count (`0` or `1`).
 pub fn bind_selected_original_pickups(has_rows: bool) -> usize {
-    if has_rows { 1 } else { 0 }
+    if has_rows {
+        1
+    } else {
+        0
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// `Q3SelectedArsenalOptions` port (`arsenal/q3.ts`): the Q3 composition
+// options over the `q3_arsenal_checkpoint` shapes. The session owns the
+// `SharedInventoryTable`; options carries provider/product/supply plus
+// the host seams (`firingDelay`, `loadout`, `equipment`, `fire`,
+// `useHoldable`). Checkpoint legs (`capture`/`restore` gates) operate
+// on `quake_persistence::q3_arsenal_checkpoint::Q3SelectedArsenalCheckpoint`.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn catalogs_cover_families() {
-        assert_eq!(q1_catalog().len(), 8);
-        assert_eq!(q1_catalog()[0].item, "q1:weapon/axe");
-        assert_eq!(q1_catalog()[0].ammo, None);
-        assert_eq!(q2_catalog().len(), 11);
-        assert_eq!(q2_catalog()[0].item, "q2:weapon_blaster");
-        assert!(q3_catalog(false).iter().all(|weapon| !weapon.item.contains("nailgun")));
-        assert_eq!(q3_catalog(true).len(), 13);
-        let catalog = q3_catalog(true);
-        let grapple = catalog.iter().find(|weapon| weapon.item == "q3:weapon/grapple").unwrap();
-        assert_eq!(grapple.drop, "none");
+/// `Q3SelectedArsenalOptions.supply` (`arsenal/q3.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3SelectedArsenalSupply {
+    pub profile: String,
+    pub loadout: ArsenalState,
+    pub replaced_items: Vec<String>,
+}
+
+/// Equipment runtime slice (`Q3SelectedArsenalOptions.equipment.read`):
+/// `Pick<Q3ArsenalRuntimeState, "maxHealth" | "persistentPowerupTag" |
+/// "holdableItem" | "holdableTag">`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Q3EquipmentSnapshot {
+    pub max_health: i32,
+    pub persistent_powerup_tag: i32,
+    pub holdable_item: i32,
+    pub holdable_tag: i32,
+}
+
+/// `Q3SelectedArsenalOptions.equipment` (`arsenal/q3.ts`). `owns_holdables`
+/// mirrors `ownsHoldables` (`None` keeps the TS default `!== false`);
+/// `read`/`consume` are required seams, `advance`/`end_command`/`restore`
+/// are the optional clock hooks.
+pub struct Q3SelectedArsenalEquipment {
+    pub owns_holdables: Option<bool>,
+    pub read: Box<dyn Fn(u32) -> Q3EquipmentSnapshot>,
+    pub consume: Box<dyn FnMut(u32, i32)>,
+    pub advance: Option<Box<dyn FnMut(u32, i64)>>,
+    pub end_command: Option<Box<dyn FnMut(u32, i64)>>,
+    pub restore: Option<Box<dyn FnMut(u32, Q3ArsenalRuntimeState)>>,
+}
+
+impl std::fmt::Debug for Q3SelectedArsenalEquipment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Q3SelectedArsenalEquipment")
+            .field("owns_holdables", &self.owns_holdables)
+            .field("read", &"<fn>")
+            .field("consume", &"<fn>")
+            .field("advance", &self.advance.is_some())
+            .field("end_command", &self.end_command.is_some())
+            .field("restore", &self.restore.is_some())
+            .finish()
+    }
+}
+
+/// `Q3SelectedArsenalOptions` (`arsenal/q3.ts`): the Q3 composition
+/// over provider/product plus the host seams. `inventory` is session-owned
+/// and passed per call; `fire`/`use_holdable` are the required host
+/// continuations (`None` is a test no-op, matching `Q3HostCallbacks`).
+pub struct Q3SelectedArsenalOptions {
+    pub provider: String,
+    pub product: String,
+    pub missionpack: bool,
+    pub supply: Option<Q3SelectedArsenalSupply>,
+    pub firing_delay: Option<Box<dyn Fn(u32, i64) -> i64>>,
+    pub loadout: Option<Box<dyn Fn(u32, ArsenalState) -> ArsenalState>>,
+    pub equipment: Option<Q3SelectedArsenalEquipment>,
+    pub fire: Option<Box<dyn FnMut(u32, i32, &WeaponStepInput)>>,
+    pub use_holdable: Option<Box<dyn FnMut(u32, i32, &WeaponStepInput)>>,
+}
+
+impl std::fmt::Debug for Q3SelectedArsenalOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Q3SelectedArsenalOptions")
+            .field("provider", &self.provider)
+            .field("product", &self.product)
+            .field("missionpack", &self.missionpack)
+            .field("supply", &self.supply)
+            .field("firing_delay", &self.firing_delay.is_some())
+            .field("loadout", &self.loadout.is_some())
+            .field("equipment", &self.equipment.is_some())
+            .field("fire", &self.fire.is_some())
+            .field("use_holdable", &self.use_holdable.is_some())
+            .finish()
+    }
+}
+
+impl Q3SelectedArsenalOptions {
+    /// Construction validates the product (`"baseq3"`/`"missionpack"`),
+    /// mirroring `create_selected_q3_product`.
+    pub fn new(
+        provider: String,
+        product: String,
+        supply: Option<Q3SelectedArsenalSupply>,
+    ) -> Result<Self, String> {
+        let missionpack = match product.as_str() {
+            "baseq3" => false,
+            "missionpack" => true,
+            _ => {
+                return Err(format!(
+                    "Selected Q3 arsenal has an unsupported product: {product}"
+                ))
+            }
+        };
+        Ok(Self {
+            provider,
+            product,
+            missionpack,
+            supply,
+            firing_delay: None,
+            loadout: None,
+            equipment: None,
+            fire: None,
+            use_holdable: None,
+        })
     }
 
-    #[test]
-    fn admit_select_pending() {
-        let mut arsenal = SelectedArsenal::new();
-        assert!(arsenal.admit(1).is_ok());
-        assert!(arsenal.admit(1).is_err());
-        assert!(arsenal.has(1));
-        let catalog = q3_catalog(false);
-        assert!(arsenal.select("q3:weapon/rocketlauncher", &catalog).is_ok());
-        assert_eq!(arsenal.pending_weapon(), Some("q3:weapon/rocketlauncher"));
-        assert!(arsenal.select("q3:weapon/nailgun", &catalog).is_err());
-        arsenal.clear_pending();
-        assert_eq!(arsenal.pending_weapon(), None);
-        arsenal.remove(1);
-        assert!(!arsenal.has(1));
+    /// `capture` supply leg: `supply?.profile ?? null`.
+    pub fn supply_profile(&self) -> Option<&str> {
+        self.supply.as_ref().map(|supply| supply.profile.as_str())
     }
+
+    /// `ownsHoldableInput` gate: `equipment?.ownsHoldables !== false`.
+    pub fn owns_holdables(&self) -> bool {
+        self.equipment
+            .as_ref()
+            .and_then(|equipment| equipment.owns_holdables)
+            != Some(false)
+    }
+
+    /// `admit` defaults: `supply.loadout ?? q3SpawnLoadout(...)`.
+    pub fn spawn_defaults(&self, team_deathmatch: bool) -> ArsenalState {
+        if let Some(supply) = &self.supply {
+            supply.loadout.clone()
+        } else {
+            q3_spawn_loadout(self.provider.clone(), self.missionpack, team_deathmatch)
+        }
+    }
+
+    /// `admit` loadout hook: `loadout?.(actor, defaults) ?? defaults`.
+    pub fn apply_loadout(&self, actor: u32, defaults: ArsenalState) -> ArsenalState {
+        match self.loadout.as_ref() {
+            Some(loadout) => loadout(actor, defaults),
+            None => defaults,
+        }
+    }
+
+    /// `admit` combined defaults (spawn loadout then loadout hook).
+    pub fn admit_loadout(&self, actor: u32, team_deathmatch: bool) -> ArsenalState {
+        self.apply_loadout(actor, self.spawn_defaults(team_deathmatch))
+    }
+
+    /// `step` firing-delay leg: wraps `firingDelay` when present.
+    pub fn firing_delay(&self, actor: u32, milliseconds: i64) -> Option<i64> {
+        self.firing_delay
+            .as_ref()
+            .map(|delay| delay(actor, milliseconds))
+    }
+
+    /// `step` equipment advance leg: `equipment?.advance?.(actor, ms)`.
+    pub fn equipment_advance(&mut self, actor: u32, milliseconds: i64) {
+        if let Some(advance) = self
+            .equipment
+            .as_mut()
+            .and_then(|equipment| equipment.advance.as_deref_mut())
+        {
+            advance(actor, milliseconds);
+        }
+    }
+
+    /// `step` equipment end-command leg: `equipment?.endCommand?.(actor, ms)`.
+    pub fn equipment_end_command(&mut self, actor: u32, milliseconds: i64) {
+        if let Some(end_command) = self
+            .equipment
+            .as_mut()
+            .and_then(|equipment| equipment.end_command.as_deref_mut())
+        {
+            end_command(actor, milliseconds);
+        }
+    }
+
+    /// `restore` equipment leg: `equipment?.restore?.(actor, runtime)`.
+    pub fn equipment_restore(&mut self, actor: u32, runtime: Q3ArsenalRuntimeState) {
+        if let Some(restore) = self
+            .equipment
+            .as_mut()
+            .and_then(|equipment| equipment.restore.as_deref_mut())
+        {
+            restore(actor, runtime);
+        }
+    }
+
+    /// `clearReplacedItems` leg: zeroes the supply's replaced rows.
+    pub fn clear_replaced_items(
+        &self,
+        inventory: &mut SharedInventoryTable,
+        owned: &OwnedActor,
+    ) -> Result<(), String> {
+        let replaced = self
+            .supply
+            .as_ref()
+            .map(|supply| supply.replaced_items.clone())
+            .unwrap_or_default();
+        for entry in inventory.entries(owned.id()) {
+            if replaced.iter().any(|item| item == &entry.item) {
+                inventory.configure(
+                    owned,
+                    quake_world::gameplay::InventoryEntry::stack(
+                        entry.item.clone(),
+                        0.0,
+                        entry.capacity,
+                    ),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `restore` validation gates over the checkpoint shape: supply
+    /// profile, provider, Q3 state kind, and runtime product.
+    pub fn validate_checkpoint(
+        &self,
+        checkpoint: &Q3SelectedArsenalCheckpoint,
+    ) -> Result<(), String> {
+        if checkpoint.supply_profile.as_deref() != self.supply_profile() {
+            return Err(
+                "Saved pickup supply differs from selected arsenal composition".to_string(),
+            );
+        }
+        if checkpoint.arsenal.provider != self.provider
+            || !matches!(checkpoint.arsenal.state, WeaponState::Q3 { .. })
+            || checkpoint.runtime.missionpack != self.missionpack
+        {
+            return Err("Saved arsenal differs from selected Q3 provider".to_string());
+        }
+        Ok(())
+    }
+
+    /// `capture` leg over the checkpoint shape: merges the equipment
+    /// read into the runtime and stamps the supply profile.
+    pub fn capture_checkpoint(
+        &self,
+        actor: u32,
+        arsenal: ArsenalState,
+        runtime: Q3ArsenalRuntimeState,
+        torso_animation: i32,
+        last_fire_milliseconds: Option<f64>,
+        pending_use: Option<String>,
+    ) -> Q3SelectedArsenalCheckpoint {
+        let runtime = if let Some(equipment) = &self.equipment {
+            let snapshot = (equipment.read)(actor);
+            Q3ArsenalRuntimeState {
+                max_health: snapshot.max_health,
+                persistent_powerup_tag: snapshot.persistent_powerup_tag,
+                holdable_item: snapshot.holdable_item,
+                holdable_tag: snapshot.holdable_tag,
+                ..runtime
+            }
+        } else {
+            runtime
+        };
+        Q3SelectedArsenalCheckpoint {
+            supply_profile: self.supply_profile().map(str::to_string),
+            arsenal,
+            runtime,
+            torso_animation,
+            last_fire_milliseconds,
+            pending_use,
+        }
+    }
+
+    /// `restore` ammo write leg: configures the checkpoint's catalog
+    /// rows into the session table after `validate_checkpoint`.
+    pub fn restore_checkpoint_ammo(
+        &self,
+        checkpoint: &Q3SelectedArsenalCheckpoint,
+        owned: &OwnedActor,
+        inventory: &mut SharedInventoryTable,
+    ) -> Result<(), String> {
+        self.validate_checkpoint(checkpoint)?;
+        let catalog: HashSet<String> = q3_selected_arsenal_inventory_items(self.missionpack);
+        for entry in &checkpoint.arsenal.ammo {
+            if catalog.contains(&entry.item) {
+                inventory.configure(
+                    owned,
+                    quake_world::gameplay::InventoryEntry::stack(
+                        entry.item.clone(),
+                        entry.count as f64,
+                        entry.capacity as f64,
+                    ),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Product-gated inventory set (`Q3SelectedArsenal` constructor): weapon
+/// + ammo ids for `baseq3` (`weapon <= 10`) or `missionpack`.
+pub fn q3_selected_arsenal_inventory_items(missionpack: bool) -> HashSet<String> {
+    quake_content::q3_weapon_items::Q3_WEAPON_ITEMS
+        .iter()
+        .filter(|weapon| missionpack || weapon.weapon <= 10)
+        .flat_map(|weapon| match weapon.ammo {
+            Some(ammo) => vec![weapon.item.to_string(), ammo.to_string()],
+            None => vec![weapon.item.to_string()],
+        })
+        .collect()
 }

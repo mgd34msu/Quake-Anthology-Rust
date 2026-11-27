@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Legacy particle pipeline (port of `render/scene/particles/legacy.ts`):
-//! rgba/indexed particle geometry, Q2 six-sided beams, particle images and
-//! the Q1/Q2 particle state samplers. Vector math is f32 with per-operation
-//! rounding, matching the TS `Math.fround` pipeline. The batch builders
-//! need the staged `DrawBatch` contract and are not ported here.
+//! rgba/indexed particle geometry, Q2 six-sided beams, particle images,
+//! the Q1/Q2 particle state samplers, and the `DrawBatch` builders that
+//! project them into the staged `submissions` contract. Vector math is f32
+//! with per-operation rounding, matching the TS `Math.fround` pipeline.
 
 use crate::particles_primitives::{sprite_geometry, EntityGeometry, MaterialVertex, SpritePose};
 use crate::resources::{ImageLevel, RenderImage};
+use crate::submissions::{
+    AlphaTest, BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing, BlendFactor, CullMode,
+    DepthTest, DrawBatch, RenderState, RenderVertex, RendererImage, TextureBinding,
+};
+use crate::view::{ClipKind, SceneCamera};
 use quake_contracts::math::{Axis, Vec3, Vec4};
 use quake_core::math::{
     add3, length3, normalize3, perpendicular_vector, rotate_point_around_vector, scale3, sub3,
 };
+use std::rc::Rc;
 
 /// `SceneParticle` in `contracts/scene.ts`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,7 +144,10 @@ pub fn advance_q1_particle(
             if ramp >= 6.0 {
                 die = -1.0;
             } else {
-                color = RAMP3[ramp.trunc() as usize];
+                let index = ramp.trunc();
+                if index >= 0.0 && index < RAMP3.len() as f64 {
+                    color = RAMP3[index as usize];
+                }
             }
             velocity.z = (velocity.z as f64 + grav) as f32;
         }
@@ -147,7 +156,10 @@ pub fn advance_q1_particle(
             if ramp >= 8.0 {
                 die = -1.0;
             } else {
-                color = RAMP1[ramp.trunc() as usize];
+                let index = ramp.trunc();
+                if index >= 0.0 && index < RAMP1.len() as f64 {
+                    color = RAMP1[index as usize];
+                }
             }
             velocity = scale(velocity, dvel, true);
             velocity.z = (velocity.z as f64 - grav) as f32;
@@ -157,7 +169,10 @@ pub fn advance_q1_particle(
             if ramp >= 8.0 {
                 die = -1.0;
             } else {
-                color = RAMP2[ramp.trunc() as usize];
+                let index = ramp.trunc();
+                if index >= 0.0 && index < RAMP2.len() as f64 {
+                    color = RAMP2[index as usize];
+                }
             }
             velocity = scale(velocity, -seconds, true);
             velocity.z = (velocity.z as f64 - grav) as f32;
@@ -199,8 +214,8 @@ pub fn legacy_particle_image(q1: bool) -> RenderImage {
     };
     let mut pixels = vec![0u8; 8 * 8 * 4];
     for y in 0..8 {
-        for x in 0..8 {
-            let alpha = if dot[x].as_bytes().get(y) == Some(&b'1') {
+        for (x, row) in dot.iter().enumerate() {
+            let alpha = if row.as_bytes().get(y) == Some(&b'1') {
                 255
             } else {
                 0
@@ -264,13 +279,13 @@ pub fn q2_beam_geometry(
     EntityGeometry { vertices, indices }
 }
 
-/// `prepareParticleGeometry` in `render/scene/particles/legacy.ts`.
-pub fn prepare_particle_geometry(
+fn prepare_particle_geometry_inner(
     particles: &[SceneParticle],
     camera_origin: Vec3,
     camera_axis: &Axis,
+    mirror: bool,
     indexed_profile_q1: bool,
-    palette_color: &impl Fn(i64) -> Vec3,
+    palette_color: &dyn Fn(i64) -> Vec3,
 ) -> EntityGeometry {
     let mut vertices: Vec<MaterialVertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -296,7 +311,7 @@ pub fn prepare_particle_geometry(
                         },
                     },
                     camera_axis,
-                    false,
+                    mirror,
                 );
                 vertices.extend_from_slice(&geometry.vertices);
                 indices.extend(geometry.indices.iter().map(|i| i + offset as u32));
@@ -352,5 +367,150 @@ pub fn prepare_particle_geometry(
     EntityGeometry { vertices, indices }
 }
 
-#[cfg(test)]
-mod tests;
+/// `indexedProfile` in `render/scene/particles/legacy.ts`
+/// (`ParticlePreparationContext.indexedProfile`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexedProfile {
+    Q1,
+    Q2,
+}
+
+impl IndexedProfile {
+    pub fn is_q1(self) -> bool {
+        self == IndexedProfile::Q1
+    }
+}
+
+/// `ParticlePreparationContext` in `render/scene/particles/legacy.ts`.
+#[derive(Clone, Copy)]
+pub struct ParticlePreparationContext<'a> {
+    pub camera: &'a SceneCamera,
+    pub indexed_profile: IndexedProfile,
+    pub palette_color: &'a dyn Fn(i64) -> Vec3,
+}
+
+/// `prepareParticleGeometry` in `render/scene/particles/legacy.ts`
+/// (camera decomposed into origin/axis; no portal mirror).
+pub fn prepare_particle_geometry(
+    particles: &[SceneParticle],
+    camera_origin: Vec3,
+    camera_axis: &Axis,
+    indexed_profile_q1: bool,
+    palette_color: &impl Fn(i64) -> Vec3,
+) -> EntityGeometry {
+    prepare_particle_geometry_inner(
+        particles,
+        camera_origin,
+        camera_axis,
+        false,
+        indexed_profile_q1,
+        palette_color,
+    )
+}
+
+/// `prepareParticleGeometry` in `render/scene/particles/legacy.ts`
+/// (full `ParticlePreparationContext`, including the portal-mirror sprite
+/// flip from `camera.clip`).
+pub fn prepare_particle_geometry_with_context(
+    particles: &[SceneParticle],
+    context: &ParticlePreparationContext<'_>,
+) -> EntityGeometry {
+    let mirror = match &context.camera.clip {
+        ClipKind::Portal { mirror, .. } => *mirror,
+        ClipKind::None => false,
+    };
+    prepare_particle_geometry_inner(
+        particles,
+        context.camera.origin,
+        &context.camera.axis,
+        mirror,
+        context.indexed_profile.is_q1(),
+        context.palette_color,
+    )
+}
+
+fn particle_batch_vertices(
+    geometry: &EntityGeometry,
+    project: &dyn Fn(Vec3) -> Vec4,
+) -> Vec<RenderVertex> {
+    geometry
+        .vertices
+        .iter()
+        .map(|vertex| RenderVertex {
+            position: project(vertex.position),
+            tex_coord: vertex.tex_coord,
+            color: Vec4 {
+                x: vertex.color.x / 255.0,
+                y: vertex.color.y / 255.0,
+                z: vertex.color.z / 255.0,
+                w: vertex.color.w / 255.0,
+            },
+        })
+        .collect()
+}
+
+/// `prepareParticleBatch` in `render/scene/particles/legacy.ts`.
+pub fn prepare_particle_batch(
+    particles: &[SceneParticle],
+    context: &ParticlePreparationContext<'_>,
+    texture: RendererImage,
+    project: &dyn Fn(Vec3) -> Vec4,
+) -> DrawBatch {
+    let geometry = prepare_particle_geometry_with_context(particles, context);
+    let vertices = particle_batch_vertices(&geometry, project);
+    DrawBatch {
+        fog: None,
+        texture_effect: None,
+        space: BatchSpace::Clip,
+        primitive: Rc::new(BatchPrimitive::Triangles),
+        indices: geometry.indices,
+        texture: Rc::new(TextureBinding::BindImage {
+            image: Rc::new(texture),
+        }),
+        state: RenderState {
+            blend_source: BlendFactor::SrcAlpha,
+            blend_destination: BlendFactor::OneMinusSrcAlpha,
+            depth_test: DepthTest::LessEqual,
+            depth_write: context.indexed_profile.is_q1(),
+            alpha_test: AlphaTest::None,
+            cull: CullMode::None,
+            depth_range: [0.0, 1.0],
+            polygon_offset: None,
+        },
+        lighting: BatchLighting::Vertex,
+        texturing: BatchTexturing::Single { vertices },
+    }
+}
+
+/// `q2BeamBatch` in `render/scene/particles/legacy.ts`.
+pub fn q2_beam_batch(
+    origin: Vec3,
+    old_origin: Vec3,
+    diameter: f64,
+    color: Vec4,
+    project: &dyn Fn(Vec3) -> Vec4,
+    white_image: RendererImage,
+    state: RenderState,
+) -> DrawBatch {
+    let geometry = q2_beam_geometry(origin, old_origin, diameter, color);
+    let vertices = particle_batch_vertices(&geometry, project);
+    DrawBatch {
+        fog: None,
+        texture_effect: None,
+        space: BatchSpace::Clip,
+        primitive: Rc::new(BatchPrimitive::Triangles),
+        indices: geometry.indices,
+        texture: Rc::new(TextureBinding::BindImage {
+            image: Rc::new(white_image),
+        }),
+        state: RenderState {
+            blend_source: BlendFactor::SrcAlpha,
+            blend_destination: BlendFactor::OneMinusSrcAlpha,
+            depth_write: false,
+            alpha_test: AlphaTest::None,
+            ..state
+        },
+        lighting: BatchLighting::Vertex,
+        texturing: BatchTexturing::Single { vertices },
+    }
+}

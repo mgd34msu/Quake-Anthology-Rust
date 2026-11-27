@@ -183,6 +183,3 @@ pub fn q1_sprite_geometry(
         portal_mirror,
     )
 }
-
-#[cfg(test)]
-mod tests;

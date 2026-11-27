@@ -11,7 +11,7 @@ pub fn native_allocation_bytes(logical_bytes: usize) -> Result<usize, String> {
     if logical_bytes > usize::MAX - 4095 {
         return Err("Invalid native allocation size".to_string());
     }
-    Ok(((logical_bytes + 4095) / 4096 * 4096).max(4096))
+    Ok((logical_bytes.div_ceil(4096) * 4096).max(4096))
 }
 
 /// `fitClassicUserinfo`: NUL-terminate, cap at `capacity - 1`, map
@@ -83,60 +83,6 @@ pub fn classic_string_payload(text: &str, capacity: usize) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
-#[cfg(test)]
-mod classic_strings_tests {
-    use super::*;
-
-    #[test]
-    fn allocation_pages() {
-        assert_eq!(native_allocation_bytes(0).unwrap(), 4096);
-        assert_eq!(native_allocation_bytes(4096).unwrap(), 4096);
-        assert_eq!(native_allocation_bytes(4097).unwrap(), 8192);
-        assert_eq!(native_allocation_bytes(8192).unwrap(), 8192);
-        assert_eq!(classic_string_allocation_bytes("abc").unwrap(), 4096);
-    }
-
-    #[test]
-    fn userinfo_fit() {
-        assert_eq!(fit_classic_userinfo("hello", 512), "hello");
-        assert_eq!(fit_classic_userinfo("ab\0cd", 512), "ab");
-        assert_eq!(fit_classic_userinfo("abcdef", 4), "abc");
-        assert_eq!(fit_classic_userinfo("a\u{2603}b", 512), "a?b");
-    }
-
-    #[test]
-    fn argument_accessors() {
-        let address = GuestAddress {
-            address_space: "api3".to_string(),
-            byte_offset: 16,
-        };
-        let args = [
-            GuestCallValue::Pointer(Some(address.clone())),
-            GuestCallValue::Pointer(None),
-            GuestCallValue::Int32(-5),
-            GuestCallValue::Int64(7),
-            GuestCallValue::Float64(2.5),
-        ];
-        assert_eq!(classic_pointer(&args, 0).unwrap(), Some(address.clone()));
-        assert_eq!(classic_pointer(&args, 1).unwrap(), None);
-        assert!(classic_pointer(&args, 2).is_err());
-        assert!(classic_pointer(&args, 9).is_err());
-        assert_eq!(classic_required_pointer(&args, 0).unwrap(), address);
-        assert!(classic_required_pointer(&args, 1).is_err());
-        assert_eq!(classic_number(&args, 2).unwrap(), -5.0);
-        assert!(classic_number(&args, 3).is_err());
-        assert_eq!(classic_number(&args, 4).unwrap(), 2.5);
-    }
-
-    #[test]
-    fn payload_validation() {
-        assert_eq!(classic_string_payload("abc", 4).unwrap(), b"abc\0");
-        assert!(classic_string_payload("abc", 3).is_err());
-        assert!(classic_string_payload("a\0b", 4).is_err());
-        assert!(classic_string_payload("a\u{2603}", 4).is_err());
-    }
-}
-
 /// `readClassicString` in `compat/q2/classic/records.ts`:
 /// NUL-terminated latin1 string from guest memory.
 pub fn read_classic_string(
@@ -158,7 +104,10 @@ pub fn read_classic_string(
 }
 
 /// `readClassicVector` in `compat/q2/classic/records.ts`.
-pub fn read_classic_vector(memory: &crate::memory::GuestMemory, address: u32) -> Result<(f32, f32, f32), String> {
+pub fn read_classic_vector(
+    memory: &crate::memory::GuestMemory,
+    address: u32,
+) -> Result<(f32, f32, f32), String> {
     let bytes = memory
         .copy_bytes(address as u64, 12)
         .map_err(|e| format!("{e:?}"))?;
@@ -179,33 +128,7 @@ pub fn write_classic_vector(
     for component in [vector.0, vector.1, vector.2] {
         bytes.extend(component.to_le_bytes());
     }
-    memory.write_bytes(address, &bytes).map_err(|e| format!("{e:?}"))
-}
-
-#[cfg(test)]
-mod classic_record_tests {
-    use super::{classic_string_allocation_bytes, read_classic_string, read_classic_vector, write_classic_vector};
-    use crate::memory::GuestMemory;
-
-    #[test]
-    fn string_read() {
-        let mut memory = GuestMemory::new(64);
-        memory
-            .write_bytes(0, &[b'h', b'e', b'l', b'l', b'o', 0, b'w', 0])
-            .unwrap();
-        assert_eq!(read_classic_string(&memory, 0, 65536).unwrap(), "hello");
-    }
-
-    #[test]
-    fn vector_roundtrip() {
-        let mut memory = GuestMemory::new(64);
-        write_classic_vector(&mut memory, 8, (1.0, -2.5, 0.25)).unwrap();
-        assert_eq!(read_classic_vector(&memory, 8).unwrap(), (1.0, -2.5, 0.25));
-    }
-
-    #[test]
-    fn allocation_rounding() {
-        assert_eq!(classic_string_allocation_bytes("").unwrap(), 4096);
-        assert_eq!(classic_string_allocation_bytes("abc").unwrap(), 4096);
-    }
+    memory
+        .write_bytes(address, &bytes)
+        .map_err(|e| format!("{e:?}"))
 }

@@ -2,8 +2,44 @@
 //! Dynamic light contributions (`materials/q2-lighting.ts`): q2repro's
 //! calc_dynamic_lights through the reference port.
 
-use crate::lighting::Q2FragmentLight;
+use crate::lighting::{Q2Cone, Q2FragmentLight};
 use crate::vmath::Vec3f64;
+
+/// `DynamicLightSample` in `materials/q2-lighting.ts`: the
+/// `Q2FragmentLight` without `shadow` (TS `Omit<Q2FragmentLight, "shadow">`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicLightSample {
+    pub origin: Vec3f64,
+    pub radius: f64,
+    /// A negative red channel retains Q2's fullbright sentinel.
+    pub color: Vec3f64,
+    pub scale: f64,
+    pub cone: Option<Q2Cone>,
+}
+
+impl From<&Q2FragmentLight> for DynamicLightSample {
+    fn from(light: &Q2FragmentLight) -> Self {
+        DynamicLightSample {
+            origin: light.origin,
+            radius: light.radius,
+            color: light.color,
+            scale: light.scale,
+            cone: light.cone.clone(),
+        }
+    }
+}
+
+impl From<Q2FragmentLight> for DynamicLightSample {
+    fn from(light: Q2FragmentLight) -> Self {
+        DynamicLightSample {
+            origin: light.origin,
+            radius: light.radius,
+            color: light.color,
+            scale: light.scale,
+            cone: light.cone,
+        }
+    }
+}
 
 /// `pointLightFalloff` in `materials/q2-lighting.ts`.
 pub fn point_light_falloff(distance: f64, radius: f64) -> f64 {
@@ -47,6 +83,9 @@ pub fn calc_dynamic_light_contribution_into(
     position: Vec3f64,
     normal: Vec3f64,
 ) {
+    // TS takes only the shadow-free `DynamicLightSample`; `Q2FragmentLight`
+    // is that sample plus `shadow`, so everything below reads the sample.
+    let light = DynamicLightSample::from(light);
     let light_x = if light.cone.is_some() {
         light.origin.x
     } else {

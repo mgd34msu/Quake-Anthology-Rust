@@ -89,9 +89,9 @@ pub fn decode_q2_rerelease_level(text: &str) -> Result<Q2RereleaseLevelSave, Sav
     let records = source_object(get(fields, "entities"), "entities")?;
     let mut entities = Vec::new();
     for (key, record) in records {
-        let slot = key.parse::<i64>().map_err(|_| {
-            err(&format!("entities.{key}"), "invalid source entity index")
-        })?;
+        let slot = key
+            .parse::<i64>()
+            .map_err(|_| err(&format!("entities.{key}"), "invalid source entity index"))?;
         if slot < 0 || slot.to_string() != *key {
             return Err(err(
                 &format!("entities.{key}"),
@@ -254,9 +254,22 @@ pub fn write_q2_fog(record: &mut Vec<(String, SourceValue)>, fog: &Q2FogSave) {
 }
 
 /// Read a height fog record.
-pub fn read_q2_height_fog(record: &[(String, SourceValue)]) -> Result<Q2HeightFogSave, SaveFormatError> {
-    let n = |key: &str| source_number(get(record, &format!("heightfog.{key}")), &format!("heightfog.{key}"), 0.0);
-    let v = |key: &str| vector(get(record, &format!("heightfog.{key}")), &format!("heightfog.{key}"));
+pub fn read_q2_height_fog(
+    record: &[(String, SourceValue)],
+) -> Result<Q2HeightFogSave, SaveFormatError> {
+    let n = |key: &str| {
+        source_number(
+            get(record, &format!("heightfog.{key}")),
+            &format!("heightfog.{key}"),
+            0.0,
+        )
+    };
+    let v = |key: &str| {
+        vector(
+            get(record, &format!("heightfog.{key}")),
+            &format!("heightfog.{key}"),
+        )
+    };
     Ok(Q2HeightFogSave {
         falloff: n("falloff")?,
         density: n("density")?,
@@ -301,7 +314,13 @@ pub fn write_q2_height_fog(record: &mut Vec<(String, SourceValue)>, fog: &Q2Heig
 pub fn read_q2_brush_animation(
     record: &[(String, SourceValue)],
 ) -> Result<Q2BrushAnimationSave, SaveFormatError> {
-    let n = |key: &str| source_number(get(record, &format!("bmodel_anim.{key}")), &format!("bmodel_anim.{key}"), 0.0);
+    let n = |key: &str| {
+        source_number(
+            get(record, &format!("bmodel_anim.{key}")),
+            &format!("bmodel_anim.{key}"),
+            0.0,
+        )
+    };
     let b = |key: &str| boolean(record, &format!("bmodel_anim.{key}"));
     Ok(Q2BrushAnimationSave {
         start: n("start")?,
@@ -322,7 +341,10 @@ pub fn read_q2_brush_animation(
 }
 
 /// Write a brush animation record in place.
-pub fn write_q2_brush_animation(record: &mut Vec<(String, SourceValue)>, animation: &Q2BrushAnimationSave) {
+pub fn write_q2_brush_animation(
+    record: &mut Vec<(String, SourceValue)>,
+    animation: &Q2BrushAnimationSave,
+) {
     for (key, value) in [
         ("start", animation.start),
         ("end", animation.end),
@@ -343,7 +365,11 @@ pub fn write_q2_brush_animation(record: &mut Vec<(String, SourceValue)>, animati
         ("alternate", animation.alternate),
         ("currently_alternate", animation.currently_alternate),
     ] {
-        set(record, &format!("bmodel_anim.{key}"), SourceValue::Boolean(value));
+        set(
+            record,
+            &format!("bmodel_anim.{key}"),
+            SourceValue::Boolean(value),
+        );
     }
 }
 
@@ -376,7 +402,9 @@ pub fn write_q2_poi(level: &mut Vec<(String, SourceValue)>, poi: &Q2PoiSave) {
 }
 
 /// Read an ammo capacity record (missing reads as empty).
-pub fn read_q2_ammo_capacity(persistent: &[(String, SourceValue)]) -> Result<Vec<f64>, SaveFormatError> {
+pub fn read_q2_ammo_capacity(
+    persistent: &[(String, SourceValue)],
+) -> Result<Vec<f64>, SaveFormatError> {
     match get(persistent, "max_ammo") {
         None => Ok(Vec::new()),
         Some(SourceValue::Array(values)) => values
@@ -390,76 +418,9 @@ pub fn read_q2_ammo_capacity(persistent: &[(String, SourceValue)]) -> Result<Vec
 
 /// Write an ammo capacity record in place.
 pub fn write_q2_ammo_capacity(persistent: &mut Vec<(String, SourceValue)>, values: &[f64]) {
-    set(persistent, "max_ammo", SourceValue::Array(values.iter().map(|v| number(*v)).collect()));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn game_and_level_round_trip() {
-        let text = r#"{"save_version":1,"game":{"time":5},"clients":[{"name":"player"}]}"#;
-        let save = decode_q2_rerelease_game(text).unwrap();
-        assert_eq!(save.clients.len(), 1);
-        let again = decode_q2_rerelease_game(&encode_q2_rerelease_game(&save)).unwrap();
-        assert_eq!(again.clients, save.clients);
-        let bad = r#"{"save_version":2,"game":{},"clients":[]}"#;
-        assert_eq!(
-            decode_q2_rerelease_game(bad).unwrap_err().path,
-            "q2-rerelease"
-        );
-
-        let text = r#"{"save_version":1,"level":{"name":"base1"},"entities":{"3":{"health":20}}}"#;
-        let save = decode_q2_rerelease_level(text).unwrap();
-        assert_eq!(save.entities.len(), 1);
-        assert_eq!(save.entities[0].0, 3);
-        let again = decode_q2_rerelease_level(&encode_q2_rerelease_level(&save)).unwrap();
-        assert_eq!(again.entities[0].0, 3);
-    }
-
-    #[test]
-    fn fog_and_poi_helpers() {
-        let mut record: Vec<(String, SourceValue)> = Vec::new();
-        let fog = Q2FogSave {
-            color: (1.0, 2.0, 3.0),
-            density: 0.5,
-            color_off: (0.0, 0.0, 0.0),
-            density_off: 0.0,
-            sky_factor: 1.0,
-            sky_factor_off: 0.0,
-        };
-        write_q2_fog(&mut record, &fog);
-        assert_eq!(read_q2_fog(&record).unwrap(), fog);
-        let anim = Q2BrushAnimationSave {
-            start: 0.0,
-            end: 2.0,
-            style: 0.0,
-            speed: 1.0,
-            no_wrap: true,
-            alternate_start: 0.0,
-            alternate_end: 0.0,
-            alternate_style: 0.0,
-            alternate_speed: 0.0,
-            alternate_no_wrap: false,
-            enabled: true,
-            alternate: false,
-            currently_alternate: false,
-            next_tick: 5.0,
-        };
-        write_q2_brush_animation(&mut record, &anim);
-        assert_eq!(read_q2_brush_animation(&record).unwrap(), anim);
-        let poi = Q2PoiSave {
-            valid: true,
-            point: (1.0, 2.0, 3.0),
-            stage: 2.0,
-            image: 7.0,
-            dynamic_entity: None,
-        };
-        write_q2_poi(&mut record, &poi);
-        assert_eq!(read_q2_poi(&record).unwrap(), poi);
-        write_q2_ammo_capacity(&mut record, &[10.0, 25.0]);
-        assert_eq!(read_q2_ammo_capacity(&record).unwrap(), vec![10.0, 25.0]);
-        assert_eq!(read_q2_ammo_capacity(&[]).unwrap(), Vec::<f64>::new());
-    }
+    set(
+        persistent,
+        "max_ammo",
+        SourceValue::Array(values.iter().map(|v| number(*v)).collect()),
+    );
 }

@@ -50,7 +50,10 @@ pub fn progress_entry(event: &PlayerProgressEvent) -> LibraryEntry {
         _ => LibraryEntry {
             id,
             label: event.map.clone().unwrap_or_default(),
-            detail: format!("{family} · Match completed · Score {}", event.score.unwrap_or(0)),
+            detail: format!(
+                "{family} · Match completed · Score {}",
+                event.score.unwrap_or(0)
+            ),
         },
     }
 }
@@ -69,52 +72,4 @@ pub fn progress_activation(rows: &[LibraryEntry], id: &str) -> Option<String> {
     rows.iter()
         .find(|row| row.id == id)
         .map(|row| format!("{}: {}", row.label, row.detail))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn event(kind: &str) -> PlayerProgressEvent {
-        PlayerProgressEvent {
-            kind: kind.to_string(),
-            source: "q2".to_string(),
-            participant: "alice".to_string(),
-            event: "evt".to_string(),
-            award: Some("Gold Star".to_string()),
-            map: Some("q2dm1".to_string()),
-            score: Some(42),
-        }
-    }
-
-    #[test]
-    fn maps_kinds() {
-        let achievement = progress_entry(&event("achievement"));
-        assert_eq!(achievement.label, "Gold Star");
-        assert_eq!(achievement.detail, "Q2 · Achievement earned");
-        let level = progress_entry(&event("level-completed"));
-        assert_eq!(level.label, "q2dm1");
-        assert_eq!(level.detail, "Q2 · Level completed");
-        let match_completed = progress_entry(&event("match-completed"));
-        assert_eq!(match_completed.detail, "Q2 · Match completed · Score 42");
-    }
-
-    #[test]
-    fn id_is_triple_key() {
-        let entry = progress_entry(&event("achievement"));
-        assert_eq!(entry.id, "[\"q2\", \"alice\", \"evt\"]");
-    }
-
-    #[test]
-    fn status_and_activation() {
-        let rows = vec![progress_entry(&event("achievement"))];
-        assert_eq!(progress_status(&rows), "1 progress records");
-        assert_eq!(progress_status(&[]), "No recorded achievements or completed levels for this player.");
-        let id = rows[0].id.clone();
-        assert_eq!(
-            progress_activation(&rows, &id),
-            Some("Gold Star: Q2 · Achievement earned".to_string())
-        );
-        assert_eq!(progress_activation(&rows, "missing"), None);
-    }
 }

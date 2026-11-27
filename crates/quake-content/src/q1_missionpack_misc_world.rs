@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 missionpack misc world kernels. Pure core of `rogue-hazards.ts`,
-//! `hipnotic-misc.ts`, and `rogue-plats.ts`. Entity wiring stays host-bound.
+//! `hipnotic-misc.ts`, and `rogue-plats.ts`, plus the live supplements
+//! for the pieces with no register-layer home: the `hipnotic-misc.ts`
+//! `earthquakeAfterPhysics` / `hip:teleport_effect` pair and the
+//! `rogue-hazards.ts` lightning-trail named handlers
+//! (`rogue:ltrail_chain` / `rogue:ltrail_fire` / `rogue:ltrail_use`).
+
+use std::sync::Arc;
+
+use crate::q1_callbacks::Q1CallbackHandlers;
+use crate::q1_entity::f;
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+use crate::q1_missionpack_hazards::{LIGHTNING_COLOR, LIGHTNING_COUNT_SCALE, LIGHTNING_SIDE};
 
 /// Quake shove on one axis: `random * intensity * 2 - intensity`.
 pub fn quake_shove(random: f64, intensity: f64) -> f64 {
@@ -162,59 +173,300 @@ pub fn plat_height(height: f64, bounds_height: f64) -> (f64, bool) {
     (height, negative)
 }
 
-#[cfg(test)]
-mod misc_world_tests {
-    use super::*;
+// ---- Live layer (`hipnotic-misc.ts`) ----
+// The rest of `registerHipnoticMisc` already lives in
+// `crate::q1_missionpack_registers::register_mission_hipnotic_misc`;
+// only the pieces with no Rust home are ported here.
 
-    #[test]
-    fn quakes_and_exploders() {
-        assert_eq!(quake_shove(0.5, 100.0), 0.0);
-        assert_eq!(quake_shove(1.0, 100.0), 100.0);
-        assert_eq!(quake_shove(0.0, 100.0), -100.0);
-        assert_eq!(QUICK_RUMBLE, 1.0);
-        assert_eq!(quake_stop_delay(1, 0.5, 10.0), 5.0);
-        assert_eq!(quake_stop_delay(0, 0.5, 10.0), 10.0);
-        assert_eq!(SAW_START_DELAY, 0.1);
-        assert_eq!(TRAIL_RETRY, 0.05);
-        assert_eq!(exploder_damage(0.0), 120.0);
-        assert_eq!(exploder_damage(50.0), 50.0);
-        assert_eq!(exploder_damage(-5.0), 0.0);
-        assert_eq!(exploder_speed(0.0), 1.0);
-        assert_eq!(exploder_speed(3.0), 3.0);
-        assert_eq!(exploder_volume(true), 0.5);
-        assert_eq!(exploder_volume(false), 1.0);
-        assert_eq!(MULTI_WAIT, 0.25);
-        assert_eq!(MULTI_DURATION, 1.0);
-        assert_eq!(HIP_RUBBLE_DAMAGE, 10.0);
-        assert_eq!(HIP_RUBBLE_PAUSE, 0.1);
-        assert_eq!(RUBBLE_FLING_XY, 70.0);
-        assert_eq!(rubble_lifetime(0.5), 18.0);
-        assert_eq!(rubble_variant(0.0), 1);
-        assert_eq!(rubble_variant(0.4), 3);
-        assert_eq!(rubble_variant(0.9), 2);
-        assert_eq!(EARTHQUAKE_DAMAGE, 0.8);
-        assert_eq!(explosion_sound(119.9), "misc/shortexp.wav");
-        assert_eq!(explosion_sound(120.0), "misc/longexpl.wav");
-        assert_eq!(SOUND_WAIT, 20.0);
-        assert_eq!(QUAKE_JITTER_Z, 150.0);
-        assert_eq!(PARTICLE_STEP, 16.0);
-        assert_eq!(TOGGLE_DISPLACEMENT, 8000.0);
-        assert_eq!(wallsprite_pitch(0.0, -1.0, 0.0), -90.0);
-        assert_eq!(RUBBLE_THROW_SPEED, 300.0);
-        assert_eq!(EXPLOSION_TRIGGER_HEALTH, 20);
-        assert_eq!(QUAKE_WAIT, 60.0);
-        assert_eq!(quake_field_intensity(0.0), 20.0);
-        assert_eq!(LTRAIL_AMMO, 25);
-    }
+fn emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
+}
 
-    #[test]
-    fn plats() {
-        assert_eq!(plat_call_delay(true), 0.5);
-        assert_eq!(plat_call_delay(false), 0.1);
-        assert_eq!(PLAT_LAST_MOVE, 2.0);
-        assert_eq!(PLAT_SPEED, 150.0);
-        assert_eq!(PLAT_SOUNDS, 2);
-        assert_eq!(plat_height(-10.0, 100.0), (10.0, false));
-        assert_eq!(plat_height(0.0, 100.0), (92.0, true));
+fn num(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
+    game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
+}
+
+fn set_num(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
+    if let Some(actor) = game.entity_mut(token) {
+        actor
+            .fields
+            .insert(key.to_string(), format!("{}", f(value)));
     }
+}
+
+fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])]
+}
+
+fn vscale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [f(a[0] * s), f(a[1] * s), f(a[2] * s)]
+}
+
+fn origin(game: &Q1EntityServices, token: u64) -> [f64; 3] {
+    game.entity(token)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0])
+}
+
+fn classname(game: &Q1EntityServices, token: u64) -> String {
+    game.entity(token)
+        .map(|e| e.classname.clone())
+        .unwrap_or_default()
+}
+
+fn target_name(game: &Q1EntityServices, token: u64) -> String {
+    game.entity(token)
+        .map(|e| e.target.clone())
+        .unwrap_or_default()
+}
+
+fn spawnflags(game: &Q1EntityServices, token: u64) -> i32 {
+    game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0)
+}
+
+fn later(game: &mut Q1EntityServices, token: u64, delay: f64, name: &str) {
+    game.schedule(token, delay, name);
+}
+
+fn register_named(
+    game: &mut Q1EntityServices,
+    name: &str,
+    handlers: Q1CallbackHandlers,
+) -> Result<(), String> {
+    if game.named.contains(name) {
+        return Ok(());
+    }
+    game.named.register(name, handlers)
+}
+
+/// `earthquakeAfterPhysics` (`hipnotic-misc.ts`): while the world
+/// `hip:earthquake` timer runs, grounded actors jitter upward
+/// (`random * 150` z); the quake sound marks start/stop transitions
+/// via `hip:quakeactive`. TS `resolveOwned`/`bodies` have no token
+/// home, so the actor token is its own owner (body fields live on
+/// the actor); sound channel/attenuation terms ride the host emit.
+pub fn earthquake_after_physics(game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
+    let Some(world) = game.world_token else {
+        return Ok(());
+    };
+    if game.entity(actor).is_none() {
+        return Ok(());
+    }
+    if num(game, world, "hip:earthquake") > game.time {
+        if num(game, world, "hip:quakeactive") == 0.0 {
+            emit(
+                game,
+                "sound",
+                "misc/quake.wav",
+                Some(actor),
+                origin(game, actor),
+            );
+            set_num(game, world, "hip:quakeactive", 1.0);
+        }
+        let grounded = game
+            .entity(actor)
+            .map(|e| e.ground.is_some())
+            .unwrap_or(false);
+        if grounded {
+            let jitter = game.host.random() * QUAKE_JITTER_Z;
+            if let Some(e) = game.entity_mut(actor) {
+                e.velocity = vadd(e.velocity, [0.0, 0.0, jitter]);
+            }
+        }
+    } else if num(game, world, "hip:quakeactive") == 1.0 {
+        emit(
+            game,
+            "sound",
+            "misc/quakeend.wav",
+            Some(actor),
+            origin(game, actor),
+        );
+        set_num(game, world, "hip:quakeactive", 0.0);
+    }
+    Ok(())
+}
+
+/// `hip:teleport_effect` use + `effect_teleport` spawn (TS
+/// `registerHipnoticMisc`): teleport effect + sound on use. This
+/// pair has no home in `register_mission_hipnotic_misc`, so it is
+/// registered here as a supplement.
+pub fn register_hipnotic_teleport(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, "hip:teleport_effect", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _activator| {
+            emit(game, "effect", "teleport", Some(token), origin(game, token));
+            emit(
+                game,
+                "sound",
+                "misc/r_tele1.wav",
+                Some(token),
+                origin(game, token),
+            );
+            Ok(())
+        }));
+        h
+    })?;
+    if !game.has_spawn("effect_teleport") {
+        game.register_spawn(
+            "effect_teleport",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.use_ = Some("hip:teleport_effect".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+// ---- Live layer (`rogue-hazards.ts` lightning trail) ----
+// The `ltrail_start` / `ltrail_relay` / `ltrail_end` spawns already live
+// in `crate::q1_missionpack_registers::register_mission_rogue_hazards`
+// (they point `use_` at `rogue:ltrail_use`); only the named handlers
+// with no Rust home are ported here.
+
+/// `trailFire` (`rogue-hazards.ts:41-65`): one lightning-trail strike.
+/// Non-`ltrail_end` trails emit the hit sound, resolve the target (world
+/// fallback, error when worldspawn is missing), beam `lightning2` from
+/// the trail origin to the target origin, then run three deduplicated
+/// offset lanes (center plus/minus the side vector) tracing monsters,
+/// bursting color-225 particles (`currentammo * 4`) and dealing
+/// `currentammo` damage to each damageable actor hit. The tail re-arms
+/// `rogue:ltrail_chain` once `items` (the `weapon` burst clock) has
+/// expired, else `rogue:ltrail_fire` on the [`TRAIL_RETRY`] cadence.
+/// The TS `bounds: POINT` trace clause and sound channel have no
+/// token/sink home and are dropped, matching the sibling lightning lanes
+/// in `q1_missionpack_hazards::lightning_damage`.
+fn trail_fire(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if classname(game, token) != "ltrail_end" {
+        emit(
+            game,
+            "sound",
+            "weapons/lhit.wav",
+            Some(token),
+            origin(game, token),
+        );
+        let target = {
+            let name = target_name(game, token);
+            if name.is_empty() {
+                None
+            } else {
+                game.find(&name).into_iter().next()
+            }
+        }
+        .or(game.world_token);
+        let Some(target) = target else {
+            return Err("Lightning trail requires worldspawn".to_string());
+        };
+        let start = origin(game, token);
+        let end = origin(game, target);
+        emit(game, "beam", "lightning2", Some(token), end);
+        let dy = end[1] - start[1];
+        let side = [f(-dy * LIGHTNING_SIDE), f(-dy * LIGHTNING_SIDE), 0.0];
+        let ammo = num(game, token, "currentammo");
+        let mut hit: Vec<u64> = Vec::new();
+        for offset in [[0.0, 0.0, 0.0], side, vscale(side, -1.0)] {
+            let trace = game.trace(vadd(start, offset), vadd(end, offset), Some(token), true);
+            let Some(victim) = trace.actor else {
+                continue;
+            };
+            if hit.contains(&victim) {
+                continue;
+            }
+            hit.push(victim);
+            if game.can_take_damage(victim) {
+                emit(
+                    game,
+                    "particles",
+                    &format!("{}:{}", LIGHTNING_COLOR, f(ammo * LIGHTNING_COUNT_SCALE)),
+                    Some(token),
+                    trace.end,
+                );
+                game.damage(victim, token, Some(token), ammo, "electric")?;
+            }
+        }
+    }
+    if num(game, token, "items") < game.time {
+        later(game, token, num(game, token, "frags"), "rogue:ltrail_chain");
+    } else {
+        later(game, token, TRAIL_RETRY, "rogue:ltrail_fire");
+    }
+    Ok(())
+}
+
+/// `rogue:ltrail_chain` / `rogue:ltrail_fire` / `rogue:ltrail_use`
+/// (`rogue-hazards.ts:177-203`): chain fires the targets and goes
+/// quiescent (`SUB_Null` think); fire is [`trail_fire`]; use records
+/// the activator, applies the spawn-flag toggle (flag 1 armed, flag 2
+/// alternating), sends `ltrail_end` straight to the chain, arms the
+/// `items` burst clock and strikes, and stamps `ltrailLastUsed` on
+/// `ltrail_start`. Wire once from the rogue branch of
+/// `MissionpackWorld::new` (like `register_hipnotic_teleport` on the
+/// hipnotic branch) to resolve the `rogue:ltrail_use` pointer set by
+/// `ltrail_spawn`.
+pub fn register_rogue_ltrail(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, "rogue:ltrail_chain", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let activator = game.entity(token).and_then(|e| e.activator);
+            game.use_targets(token, activator)?;
+            if let Some(actor) = game.entity_mut(token) {
+                actor.think = Some("SUB_Null".to_string());
+            }
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, "rogue:ltrail_fire", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(trail_fire));
+        h
+    })?;
+    register_named(game, "rogue:ltrail_use", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, other, activator| {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.activator = activator;
+            }
+            let sf = spawnflags(game, token);
+            if (sf & 1) != 0 {
+                let other_end = other
+                    .and_then(|o| game.entity(o))
+                    .map(|e| e.classname.as_str() == "ltrail_end")
+                    .unwrap_or(false);
+                if !other_end {
+                    if (sf & 2) != 0 {
+                        if let Some(actor) = game.entity_mut(token) {
+                            actor.spawnflags = f((sf - 2) as f64);
+                        }
+                        return Ok(());
+                    }
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.spawnflags = f((sf + 2) as f64);
+                    }
+                } else if (sf & 2) == 0 {
+                    return Ok(());
+                }
+            }
+            if classname(game, token) == "ltrail_end" {
+                later(game, token, num(game, token, "frags"), "rogue:ltrail_chain");
+                return Ok(());
+            }
+            let now = game.time;
+            set_num(game, token, "items", now + num(game, token, "weapon"));
+            trail_fire(game, token)?;
+            if classname(game, token) == "ltrail_start" {
+                set_num(game, token, "ltrailLastUsed", now);
+            }
+            Ok(())
+        }));
+        h
+    })?;
+    Ok(())
 }

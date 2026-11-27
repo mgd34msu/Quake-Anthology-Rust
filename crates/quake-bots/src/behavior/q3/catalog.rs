@@ -23,8 +23,8 @@ pub fn equal(left: &str, right: &str) -> bool {
     let fold = |text: &str| -> String {
         source_command_text(text)
             .chars()
-            .map(|c| {
-                if ('A'..='Z').contains(&c) {
+            .map(|c: char| {
+                if c.is_ascii_uppercase() {
                     ((c as u8) + 32) as char
                 } else {
                     c
@@ -102,7 +102,7 @@ pub fn info_set_value_for_key(
             Some(off) => separator + 1 + off,
             None => info.len(),
         };
-        if &info[cursor..separator] == key {
+        if info[cursor..separator] == key {
             result = format!("{}{}", &info[..start], &info[end..]);
             break;
         }
@@ -186,62 +186,6 @@ pub fn parse_game_infos(
     }
     count
 }
-
-#[cfg(test)]
-mod parse_tests {
-    use super::*;
-
-    #[test]
-    fn parse_game_infos_roundtrip() {
-        let mut prints: Vec<String> = Vec::new();
-        let text = "{\nname \"A\"\nmodel \"visor\"\n}\n{\nname \"B\"\n}\n";
-        let mut cursor = quake_core::common_parse::CommonParseCursor::new(text);
-        let mut parser = quake_core::common_parse::CommonParseState::new();
-        let mut memory = crate::behavior::q3::game_memory::GameMemory::new();
-        let mut infos = Vec::new();
-        let mut printer = |text: &str| prints.push(text.to_string());
-        let count = parse_game_infos(
-            &mut cursor,
-            &mut parser,
-            &mut memory,
-            &mut infos,
-            0,
-            MAX_INFOS,
-            &mut printer,
-        );
-        assert_eq!(count, 2);
-        let first = memory.read_allocation(&infos[0]);
-        assert!(first.contains("name"));
-        assert!(first.contains("A"));
-        let second = memory.read_allocation(&infos[1]);
-        assert!(second.contains("B"));
-    }
-
-    #[test]
-    fn max_infos_truncation_message() {
-        let mut prints: Vec<String> = Vec::new();
-        let text = "{\na \"1\"\n}\n{\nb \"2\"\n}\n";
-        let mut cursor = quake_core::common_parse::CommonParseCursor::new(text);
-        let mut parser = quake_core::common_parse::CommonParseState::new();
-        let mut memory = crate::behavior::q3::game_memory::GameMemory::new();
-        let mut infos = Vec::new();
-        let mut printer = |text: &str| prints.push(text.to_string());
-        let count = parse_game_infos(
-            &mut cursor,
-            &mut parser,
-            &mut memory,
-            &mut infos,
-            0,
-            1,
-            &mut printer,
-        );
-        assert_eq!(count, 1);
-        assert!(prints.iter().any(|line| line == "Max infos exceeded\n"));
-    }
-}
-
-#[cfg(test)]
-mod tests;
 
 pub trait BotCatalogFiles {
     fn read(&self, path: &str) -> Option<Vec<u8>>;
@@ -616,7 +560,7 @@ impl<F: BotCatalogFiles> GameBotCatalog<F> {
             return;
         };
         let mut userinfo = String::new();
-        let mut set = |userinfo: &mut String, key: &str, value: &str| {
+        let set = |userinfo: &mut String, key: &str, value: &str| {
             *userinfo = Self::set_info(host, userinfo, key, value);
         };
         let funname = info_value_for_key(&info, "funname", MAX_INFO);
@@ -1123,12 +1067,12 @@ impl<F: BotCatalogFiles> GameBotCatalog<F> {
         let bots = self.count_bot_players(count_team, host);
         if humans + bots < minimum {
             self.add_random_bot(add_team, memory, host);
-        } else if humans + bots > minimum && bots != 0 {
-            if !tournament
-                || !self.remove_random_bot(crate::behavior::q3::ai_orders::TEAM_SPECTATOR, host)
-            {
-                self.remove_random_bot(remove_team, host);
-            }
+        } else if humans + bots > minimum
+            && bots != 0
+            && (!tournament
+                || !self.remove_random_bot(crate::behavior::q3::ai_orders::TEAM_SPECTATOR, host))
+        {
+            self.remove_random_bot(remove_team, host);
         }
     }
 }

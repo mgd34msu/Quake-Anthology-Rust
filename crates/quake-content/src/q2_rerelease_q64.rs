@@ -205,7 +205,11 @@ pub fn eye_radius(radius: f64) -> f64 {
 
 /// `func_eye` speed: `(speed || 45) * frameSeconds`.
 pub fn eye_speed(speed: f64, frame_seconds: f64) -> f64 {
-    (if speed == 0.0 { EYE_SPEED_DEFAULT } else { speed }) * frame_seconds
+    (if speed == 0.0 {
+        EYE_SPEED_DEFAULT
+    } else {
+        speed
+    }) * frame_seconds
 }
 
 /// `func_eye` vision cone (`vision_cone || 0.5`).
@@ -276,7 +280,12 @@ pub fn eye_world_point(body_origin: [f64; 3], body_angles: [f64; 3], offset: [f6
 }
 
 /// `func_eye` wanted angles when tracking: look from the eye at the target.
-pub fn eye_wanted_tracking(body_origin: [f64; 3], body_angles: [f64; 3], offset: [f64; 3], target_origin: [f64; 3]) -> [f64; 3] {
+pub fn eye_wanted_tracking(
+    body_origin: [f64; 3],
+    body_angles: [f64; 3],
+    offset: [f64; 3],
+    target_origin: [f64; 3],
+) -> [f64; 3] {
     let eye = eye_world_point(body_origin, body_angles, offset);
     native_vector_to_angles(vec_normalize(vec_sub(target_origin, eye)))
 }
@@ -342,7 +351,10 @@ pub fn camera_fraction(remaining: f64, distance: f64) -> f64 {
 
 /// Camera interpolated origin (`body + (target - body) * fraction`).
 pub fn camera_origin(body_origin: [f64; 3], target_origin: [f64; 3], fraction: f64) -> [f64; 3] {
-    vec_add(body_origin, vec_scale(vec_sub(target_origin, body_origin), fraction))
+    vec_add(
+        body_origin,
+        vec_scale(vec_sub(target_origin, body_origin), fraction),
+    )
 }
 
 /// Camera/dummy alpha from a fraction (`max(1/255, fraction)`).
@@ -396,4 +408,281 @@ pub fn dummy_alpha(remaining: f64, duration: f64) -> f64 {
 /// Dummy removal gate: source gone or fade state missing.
 pub fn dummy_removed(has_source: bool, has_state: bool) -> bool {
     !has_source || !has_state
+}
+
+/// `func_spinning` retarget gate: `timestamp <= now`.
+pub fn spinning_retarget_gate(timestamp: f64, now: f64) -> bool {
+    timestamp <= now
+}
+
+/// `func_spinning` retarget deadline: `now + 1 + random * 5`.
+pub fn spinning_retarget_timestamp(now: f64, random: f64) -> f64 {
+    now + spinning_retarget_delay(random)
+}
+
+/// `func_spinning` sign flip: `random < 0.5 ? -value : value`.
+pub fn spinning_signed(value: f64, random: f64) -> f64 {
+    if random < 0.5 {
+        -value
+    } else {
+        value
+    }
+}
+
+/// `func_spinning` retarget `movedir`: per-axis
+/// `decel + component_random * (speed - decel)` with an independent sign
+/// draw per axis (component draws first, then sign draws, TS order).
+pub fn spinning_movedir(
+    decel: f64,
+    speed: f64,
+    component_randoms: [f64; 3],
+    sign_randoms: [f64; 3],
+) -> [f64; 3] {
+    let component = |axis: usize| spinning_component(decel, speed, component_randoms[axis]);
+    [
+        spinning_signed(component(0), sign_randoms[0]),
+        spinning_signed(component(1), sign_randoms[1]),
+        spinning_signed(component(2), sign_randoms[2]),
+    ]
+}
+
+/// `func_spinning` angular velocity step toward `movedir` by `accel`.
+pub fn spinning_angular_velocity(current: [f64; 3], wanted: [f64; 3], accel: f64) -> [f64; 3] {
+    [
+        spinning_step(current[0], wanted[0], accel),
+        spinning_step(current[1], wanted[1], accel),
+        spinning_step(current[2], wanted[2], accel),
+    ]
+}
+
+/// `func_eye` player validity gate: connected with a readable body.
+pub fn eye_player_valid(connected: bool, has_target: bool) -> bool {
+    connected && has_target
+}
+
+/// `func_eye` abort gate: the eye is no longer live after the one-shot use.
+pub fn eye_aborted(is_live: bool) -> bool {
+    !is_live
+}
+
+/// `func_eye` `eyeSetup` target gate: present keeps the computed
+/// `eye_position`; absent only emits the bad-target diagnostic.
+pub fn eye_setup_uses_target(target_found: bool) -> bool {
+    target_found
+}
+
+/// `func_eye` wanted angles: tracking angles while tracking, neutral
+/// angles once idle past `wait`, otherwise hold the current angles.
+pub fn eye_wanted(
+    body_angles: [f64; 3],
+    neutral_angles: [f64; 3],
+    tracking: bool,
+    tracking_wanted: [f64; 3],
+    timestamp: f64,
+    now: f64,
+) -> [f64; 3] {
+    if tracking {
+        tracking_wanted
+    } else if eye_returns_neutral(timestamp, now) {
+        neutral_angles
+    } else {
+        body_angles
+    }
+}
+
+/// `func_eye` move angles: `turn` pitch/yaw toward `wanted`, roll held.
+pub fn eye_turn_angles(body_angles: [f64; 3], wanted: [f64; 3], speed: f64) -> [f64; 3] {
+    [
+        q64_turn(body_angles[0], wanted[0], speed),
+        q64_turn(body_angles[1], wanted[1], speed),
+        body_angles[2],
+    ]
+}
+
+/// `lookAt` with the missing-target fallback (`return previous`).
+pub fn look_at_or(previous: [f64; 3], origin: [f64; 3], target: Option<[f64; 3]>) -> [f64; 3] {
+    match target {
+        Some(target_origin) => look_at(origin, target_origin),
+        None => previous,
+    }
+}
+
+/// `target_camera` use target gate: an empty `target` returns undefined.
+pub fn camera_activate_target(target: &str) -> bool {
+    !target.is_empty()
+}
+
+/// `target_camera` dummy gate: activator exists and is a player.
+pub fn camera_dummy_gate(has_source: bool, is_player: bool) -> bool {
+    has_source && is_player
+}
+
+/// `target_camera_dummy` fresh state (`fading = false`, zero timers).
+pub fn dummy_initial_state() -> DummyState {
+    DummyState {
+        fading: false,
+        fade_duration: 0.0,
+        fade_remaining: 0.0,
+    }
+}
+
+/// `target_camera` cancel gate: skipped or the leg target is gone.
+pub fn camera_cancel_gate(skip: bool, has_target: bool) -> bool {
+    skip || !has_target
+}
+
+/// `target_camera` killtarget gate: fires `killtarget` on cancel.
+pub fn camera_uses_killtarget(killtarget: &str) -> bool {
+    !killtarget.is_empty()
+}
+
+/// `target_camera` leg-arrival gate: `remaining <= 0`.
+pub fn camera_leg_complete(remaining: f64) -> bool {
+    remaining <= 0.0
+}
+
+/// `target_camera` next-leg gate: the arrived target names a successor.
+pub fn camera_has_next(target: &str) -> bool {
+    !target.is_empty()
+}
+
+/// `target_camera` fade-leg start: `fading` with both timers at `wait`.
+pub fn camera_fade_started(wait: f64) -> DummyState {
+    DummyState {
+        fading: true,
+        fade_duration: wait,
+        fade_remaining: wait,
+    }
+}
+
+/// `target_camera` dummy alpha gate: dummy exists and is fading.
+pub fn camera_dummy_alpha_gate(has_dummy: bool, fading: bool) -> bool {
+    has_dummy && fading
+}
+
+/// `target_camera_dummy` grounded flag (`ground !== null`).
+pub fn dummy_grounded(has_ground: bool) -> bool {
+    has_ground
+}
+
+// ---------------------------------------------------------------------------
+// Live state + checkpoint (`Q2RereleaseQ64::capture`/`restore`). The
+// checkpoint type itself (`Q2RereleaseQ64Checkpoint` in
+// `q2_missionpack_state`, also the `q64` leg of
+// `Q2RereleaseModuleCheckpoint` there) is reused, not duplicated here.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+use crate::q2_checkpoint::{checkpoint_error, SavedActor};
+use crate::q2_missionpack_state::{
+    ActorId, Q2RereleaseQ64Checkpoint, Q64CameraState, Q64DummyState, Q64EyeState,
+};
+
+/// Live Q64 state (`Q2RereleaseQ64` eye/camera/dummy maps).
+#[derive(Clone, Debug, Default)]
+pub struct Q2RereleaseQ64State {
+    pub eyes: HashMap<ActorId, EyeState>,
+    pub cameras: HashMap<ActorId, CameraState>,
+    pub dummies: HashMap<ActorId, DummyState>,
+}
+
+impl Q2RereleaseQ64State {
+    /// `capture()`: deep-copies the eye/camera/dummy maps with saved actor
+    /// ids (`structuredClone` legs; the state values are `Copy`).
+    pub fn capture(&self) -> Q2RereleaseQ64Checkpoint {
+        let mut checkpoint = Q2RereleaseQ64Checkpoint {
+            eyes: Vec::new(),
+            cameras: Vec::new(),
+            dummies: Vec::new(),
+        };
+        for (actor, state) in &self.eyes {
+            checkpoint.eyes.push((
+                SavedActor {
+                    slot: actor.0,
+                    generation: actor.1,
+                },
+                Q64EyeState {
+                    neutral_angles: state.neutral_angles,
+                    eye_position: state.eye_position,
+                    vision_cone: state.vision_cone,
+                },
+            ));
+        }
+        for (actor, state) in &self.cameras {
+            checkpoint.cameras.push((
+                SavedActor {
+                    slot: actor.0,
+                    generation: actor.1,
+                },
+                Q64CameraState {
+                    remaining: state.remaining,
+                    distance: state.distance,
+                    speed: state.speed,
+                    angles: state.angles,
+                },
+            ));
+        }
+        for (actor, state) in &self.dummies {
+            checkpoint.dummies.push((
+                SavedActor {
+                    slot: actor.0,
+                    generation: actor.1,
+                },
+                Q64DummyState {
+                    fade_remaining: state.fade_remaining,
+                    fade_duration: state.fade_duration,
+                    fading: state.fading,
+                },
+            ));
+        }
+        checkpoint
+    }
+
+    /// `restore(game, checkpoint)`: clears, then re-admits each saved
+    /// actor through `restoreQ2Actor` (`resolve` fails the whole restore).
+    pub fn restore(
+        &mut self,
+        checkpoint: &Q2RereleaseQ64Checkpoint,
+        resolve: &impl Fn(&SavedActor) -> Option<ActorId>,
+    ) -> Result<(), String> {
+        self.eyes.clear();
+        self.cameras.clear();
+        self.dummies.clear();
+        for (saved, state) in &checkpoint.eyes {
+            let actor = resolve(saved).ok_or_else(|| checkpoint_error(saved))?;
+            self.eyes.insert(
+                actor,
+                EyeState {
+                    neutral_angles: state.neutral_angles,
+                    eye_position: state.eye_position,
+                    vision_cone: state.vision_cone,
+                },
+            );
+        }
+        for (saved, state) in &checkpoint.cameras {
+            let actor = resolve(saved).ok_or_else(|| checkpoint_error(saved))?;
+            self.cameras.insert(
+                actor,
+                CameraState {
+                    remaining: state.remaining,
+                    distance: state.distance,
+                    speed: state.speed,
+                    angles: state.angles,
+                },
+            );
+        }
+        for (saved, state) in &checkpoint.dummies {
+            let actor = resolve(saved).ok_or_else(|| checkpoint_error(saved))?;
+            self.dummies.insert(
+                actor,
+                DummyState {
+                    fading: state.fading,
+                    fade_duration: state.fade_duration,
+                    fade_remaining: state.fade_remaining,
+                },
+            );
+        }
+        Ok(())
+    }
 }

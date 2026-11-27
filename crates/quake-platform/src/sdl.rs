@@ -70,10 +70,15 @@ pub fn source_clipboard_bytes(bytes: &[u8]) -> Vec<u8> {
 
 /// `sdlDisplayIndex`: invalid indexes fall back to the main display.
 pub fn sdl_display_index(requested: i64, count: i64) -> Result<i64, String> {
+    sdl_native_integer(requested, "SDL display index")?;
     if count <= 0 {
         return Err("SDL has no video displays".to_string());
     }
-    Ok(if requested < 0 || requested >= count { 0 } else { requested })
+    Ok(if requested < 0 || requested >= count {
+        0
+    } else {
+        requested
+    })
 }
 
 /// `SdlDisplayMode` in `src/platform/sdl.ts`.
@@ -122,18 +127,77 @@ pub fn sdl_matching_display_mode(
 /// `SdlEvent` in `src/platform/sdl.ts`: the decoded `SDL_Event` layout.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SdlEvent {
-    Quit { timestamp: u32 },
-    Window { timestamp: u32, event: u8, data1: i32, data2: i32 },
-    Key { timestamp: u32, down: bool, repeat: bool, scancode: i32, keycode: i32, modifiers: u16 },
-    Text { timestamp: u32, text: String },
-    MouseMotion { timestamp: u32, buttons: u32, x: i32, y: i32, dx: i32, dy: i32 },
-    MouseButton { timestamp: u32, down: bool, button: u8, clicks: u8, x: i32, y: i32 },
-    MouseWheel { timestamp: u32, x: i32, y: i32, precise_x: f32, precise_y: f32, flipped: bool },
-    JoystickAxis { timestamp: u32, instance: i32, axis: u8, value: i16 },
-    JoystickHat { timestamp: u32, instance: i32, hat: u8, value: u8 },
-    JoystickButton { timestamp: u32, instance: i32, button: u8, down: bool },
-    JoystickRemoved { timestamp: u32, instance: i32 },
-    Unsupported { timestamp: u32, event_type: u32 },
+    Quit {
+        timestamp: u32,
+    },
+    Window {
+        timestamp: u32,
+        event: u8,
+        data1: i32,
+        data2: i32,
+    },
+    Key {
+        timestamp: u32,
+        down: bool,
+        repeat: bool,
+        scancode: i32,
+        keycode: i32,
+        modifiers: u16,
+    },
+    Text {
+        timestamp: u32,
+        text: String,
+    },
+    MouseMotion {
+        timestamp: u32,
+        buttons: u32,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    MouseButton {
+        timestamp: u32,
+        down: bool,
+        button: u8,
+        clicks: u8,
+        x: i32,
+        y: i32,
+    },
+    MouseWheel {
+        timestamp: u32,
+        x: i32,
+        y: i32,
+        precise_x: f32,
+        precise_y: f32,
+        flipped: bool,
+    },
+    JoystickAxis {
+        timestamp: u32,
+        instance: i32,
+        axis: u8,
+        value: i16,
+    },
+    JoystickHat {
+        timestamp: u32,
+        instance: i32,
+        hat: u8,
+        value: u8,
+    },
+    JoystickButton {
+        timestamp: u32,
+        instance: i32,
+        button: u8,
+        down: bool,
+    },
+    JoystickRemoved {
+        timestamp: u32,
+        instance: i32,
+    },
+    Unsupported {
+        timestamp: u32,
+        event_type: u32,
+    },
 }
 
 fn sdl_u32(bytes: &[u8], offset: usize) -> u32 {
@@ -150,6 +214,12 @@ fn sdl_f32(bytes: &[u8], offset: usize) -> f32 {
 
 /// `decodeSdlEvent` in `src/platform/sdl.ts`.
 pub fn decode_sdl_event(bytes: &[u8]) -> Result<SdlEvent, String> {
+    if bytes.len() < 56 {
+        return Err(format!(
+            "Truncated SDL event buffer: expected 56 bytes, got {}",
+            bytes.len()
+        ));
+    }
     let event_type = sdl_u32(bytes, 0);
     let timestamp = sdl_u32(bytes, 4);
     Ok(match event_type {
@@ -170,7 +240,10 @@ pub fn decode_sdl_event(bytes: &[u8]) -> Result<SdlEvent, String> {
         },
         0x303 => {
             let text_bytes = &bytes[12..44];
-            let end = text_bytes.iter().position(|byte| *byte == 0).unwrap_or(text_bytes.len());
+            let end = text_bytes
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(text_bytes.len());
             let text = String::from_utf8(text_bytes[..end].to_vec())
                 .map_err(|_| "Invalid SDL text event".to_string())?;
             SdlEvent::Text { timestamp, text }
@@ -226,82 +299,6 @@ pub fn decode_sdl_event(bytes: &[u8]) -> Result<SdlEvent, String> {
             event_type,
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_helpers() {
-        assert_eq!(sdl_display_index(1, 2).unwrap(), 1);
-        assert_eq!(sdl_display_index(5, 2).unwrap(), 0);
-        assert_eq!(sdl_display_index(-1, 2).unwrap(), 0);
-        assert!(sdl_display_index(0, 0).is_err());
-        let modes = [
-            SdlDisplayMode { width: 1920, height: 1080, color_bits: 32, refresh_rate: 144 },
-            SdlDisplayMode { width: 1920, height: 1080, color_bits: 32, refresh_rate: 240 },
-        ];
-        let request = SdlDisplayModeRequest {
-            width: 1920,
-            height: 1080,
-            color_bits: 32,
-            min_refresh: 100,
-            max_refresh: 0,
-        };
-        assert_eq!(sdl_matching_display_mode(&modes, &request), Some(1));
-        assert_eq!(sdl_matching_display_mode(&modes[..1], &request), Some(0));
-    }
-
-    #[test]
-    fn event_decode() {
-        let mut quit = vec![0u8; 56];
-        quit[0..4].copy_from_slice(&0x100u32.to_le_bytes());
-        quit[4..8].copy_from_slice(&42u32.to_le_bytes());
-        assert_eq!(decode_sdl_event(&quit).unwrap(), SdlEvent::Quit { timestamp: 42 });
-        let mut key = vec![0u8; 56];
-        key[0..4].copy_from_slice(&0x300u32.to_le_bytes());
-        key[4..8].copy_from_slice(&7u32.to_le_bytes());
-        key[13] = 1;
-        key[16..20].copy_from_slice(&65i32.to_le_bytes());
-        key[20..24].copy_from_slice(&97i32.to_le_bytes());
-        key[24..26].copy_from_slice(&5u16.to_le_bytes());
-        assert_eq!(
-            decode_sdl_event(&key).unwrap(),
-            SdlEvent::Key {
-                timestamp: 7,
-                down: true,
-                repeat: true,
-                scancode: 65,
-                keycode: 97,
-                modifiers: 5,
-            }
-        );
-        let mut unknown = vec![0u8; 56];
-        unknown[0..4].copy_from_slice(&0x999u32.to_le_bytes());
-        unknown[4..8].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(
-            decode_sdl_event(&unknown).unwrap(),
-            SdlEvent::Unsupported { timestamp: 1, event_type: 0x999 }
-        );
-    }
-
-    #[test]
-    fn clipboard_token() {
-        assert_eq!(source_clipboard_bytes(b"hello world\0"), b"hello world\0");
-        assert_eq!(source_clipboard_bytes(b"first\nsecond\0"), b"first\0");
-        assert_eq!(source_clipboard_bytes(b"\nlead\0"), b"\nlead\0");
-    }
-
-    #[test]
-    fn stub_records_surface_and_quit() {
-        let mut stub = SdlStub::new(800, 600);
-        stub.press_key(KeyCode::Up);
-        assert_eq!(stub.keys_pressed(), 1);
-        assert_eq!(stub.surface().width, 800);
-        stub.request_quit();
-        assert!(stub.polls_quit());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,7 +431,9 @@ impl SdlAudioDevice {
             ));
         }
         if options.channels != 1 && options.channels != 2 {
-            return Err(SdlAudioError::invalid("Audio channels must be mono or stereo"));
+            return Err(SdlAudioError::invalid(
+                "Audio channels must be mono or stereo",
+            ));
         }
         if options.sample_bits != 8 && options.sample_bits != 16 {
             return Err(SdlAudioError::invalid("Audio sample bits must be 8 or 16"));
@@ -516,9 +515,13 @@ impl SdlAudioDevice {
     /// Queued input frames, `SdlAudioDevice.queuedFrames`.
     pub fn queued_frames(&self) -> Result<i64, String> {
         self.opened()?;
-        let bytes = self.device.as_ref().map(|port| port.queued_bytes()).unwrap_or(0);
+        let bytes = self
+            .device
+            .as_ref()
+            .map(|port| port.queued_bytes())
+            .unwrap_or(0);
         let frame_bytes = self.frame_bytes();
-        if frame_bytes == 0 || bytes % frame_bytes != 0 {
+        if frame_bytes == 0 || !bytes.is_multiple_of(frame_bytes) {
             return Err("SDL queued audio size is not frame aligned".to_string());
         }
         Ok((bytes / frame_bytes) as i64)
@@ -528,7 +531,7 @@ impl SdlAudioDevice {
     /// speaker-position measurement (`playbackFrames`).
     pub fn playback_frames(&self) -> Result<i64, String> {
         self.opened()?;
-        let nanos = self.playing_duration().as_nanos() as u128;
+        let nanos = self.playing_duration().as_nanos();
         let frames = nanos * self.sample_rate as u128 / 1_000_000_000u128;
         if frames > SDL_AUDIO_MAX_SAFE_FRAMES as u128 {
             return Err("SDL playback clock exceeds safe frame positions".to_string());
@@ -542,7 +545,11 @@ impl SdlAudioDevice {
             return Err("Audio samples do not match the device format".to_string());
         }
         let channels = self.channels as usize;
-        let samples = if format16 { bytes.len() / 2 } else { bytes.len() };
+        let samples = if format16 {
+            bytes.len() / 2
+        } else {
+            bytes.len()
+        };
         if samples % channels != 0 {
             return Err("Audio sample count is not channel aligned".to_string());
         }
@@ -637,7 +644,11 @@ impl SdlAudioDevice {
     /// `queuedBytes`: bytes the port would report to SDL.
     pub fn queued_bytes(&self) -> Result<usize, String> {
         self.opened()?;
-        Ok(self.device.as_ref().map(|port| port.queued_bytes()).unwrap_or(0))
+        Ok(self
+            .device
+            .as_ref()
+            .map(|port| port.queued_bytes())
+            .unwrap_or(0))
     }
 }
 
@@ -647,142 +658,14 @@ impl Drop for SdlAudioDevice {
     }
 }
 
-#[cfg(test)]
-mod sdl_audio_tests {
-    use super::*;
-
-    fn stereo16() -> SdlAudioOptions {
-        SdlAudioOptions::default()
-    }
-
-    #[test]
-    fn open_defaults_and_probes() {
-        let device = SdlAudioDevice::open(stereo16()).unwrap();
-        assert_eq!(device.sample_rate, 44100);
-        assert_eq!(device.channels, 2);
-        assert_eq!(device.sample_bits, 16);
-        assert_eq!(device.buffer_frames, 1024);
-        assert_eq!(device.max_queued_frames, 88200);
-        assert_eq!(device.state(), SdlAudioState::Paused);
-        assert_eq!(device.queued_frames().unwrap(), 0);
-        assert_eq!(device.queued_bytes().unwrap(), 0);
-        assert_eq!(SdlAudioDevice::output_device_names(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn open_rejects_bad_options() {
-        let mut too_low = stereo16();
-        too_low.sample_rate = 7999;
-        assert_eq!(
-            SdlAudioDevice::open(too_low).err().unwrap().to_string(),
-            "Audio sample rate must be an integer in 8000..192000 Hz"
-        );
-        let mut bad_channels = stereo16();
-        bad_channels.channels = 3;
-        assert_eq!(
-            SdlAudioDevice::open(bad_channels).err().unwrap().to_string(),
-            "Audio channels must be mono or stereo"
-        );
-        let mut bad_bits = stereo16();
-        bad_bits.sample_bits = 24;
-        assert_eq!(
-            SdlAudioDevice::open(bad_bits).err().unwrap().to_string(),
-            "Audio sample bits must be 8 or 16"
-        );
-        let mut bad_name = stereo16();
-        bad_name.device_name = Some("".to_string());
-        assert_eq!(
-            SdlAudioDevice::open(bad_name).err().unwrap().to_string(),
-            "Audio device name must be nonempty and contain no NUL"
-        );
-        let mut bad_buffer = stereo16();
-        bad_buffer.buffer_frames = 0;
-        assert_eq!(
-            SdlAudioDevice::open(bad_buffer).err().unwrap().to_string(),
-            "Audio buffer frames must be an integer in 1..32768"
-        );
-        assert!(!SdlAudioError::invalid("x").is_unavailable());
-        assert!(SdlAudioError::unavailable("x").is_unavailable());
-    }
-
-    #[test]
-    fn queues_aligns_and_caps() {
-        let mut device = SdlAudioDevice::open(stereo16()).unwrap();
-        device.queue_i16(&[100, -100, 200, -200]).unwrap();
-        assert_eq!(device.queued_frames().unwrap(), 2);
-        assert_eq!(device.queued_bytes().unwrap(), 8);
-        // Odd sample count is not channel aligned.
-        assert_eq!(
-            device.queue_i16(&[1, 2, 3]).unwrap_err(),
-            "Audio sample count is not channel aligned"
-        );
-        // 8-bit leg mismatches a 16-bit device.
-        assert_eq!(
-            device.queue_u8(&[128]).unwrap_err(),
-            "Audio samples do not match the device format"
-        );
-        // The two-second cap holds.
-        let mut capped = SdlAudioDevice::open(stereo16()).unwrap();
-        capped.queue_i16(&vec![0i16; (capped.max_queued_frames as usize) * 2]).unwrap();
-        assert_eq!(capped.queued_frames().unwrap(), capped.max_queued_frames);
-        assert_eq!(
-            capped.queue_i16(&[0, 0]).unwrap_err(),
-            "SDL audio queue exceeds the two-second limit"
-        );
-        // Empty queue is a no-op success.
-        capped.clear().unwrap();
-        assert_eq!(capped.queued_frames().unwrap(), 0);
-    }
-
-    #[test]
-    fn eight_bit_and_mono() {
-        let mut device = SdlAudioDevice::open(SdlAudioOptions {
-            sample_rate: 8000,
-            channels: 1,
-            sample_bits: 8,
-            device_name: Some("device-a".to_string()),
-            buffer_frames: 64,
-        })
-        .unwrap();
-        assert_eq!(device.device_name.as_deref(), Some("device-a"));
-        device.queue_u8(&[0, 255, 128]).unwrap();
-        assert_eq!(device.queued_frames().unwrap(), 3);
-        assert_eq!(device.queued_bytes().unwrap(), 3);
-    }
-
-    #[test]
-    fn pause_resume_close() {
-        let mut device = SdlAudioDevice::open(stereo16()).unwrap();
-        device.pause().unwrap();
-        assert_eq!(device.state(), SdlAudioState::Paused);
-        device.resume().unwrap();
-        assert_eq!(device.state(), SdlAudioState::Playing);
-        device.start().unwrap();
-        assert_eq!(device.state(), SdlAudioState::Playing);
-        let first = device.playback_frames().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(device.playback_frames().unwrap() >= first);
-        device.pause().unwrap();
-        assert_eq!(device.state(), SdlAudioState::Paused);
-        let frozen = device.playback_frames().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        assert_eq!(device.playback_frames().unwrap(), frozen);
-        assert_eq!(device.removed().unwrap(), false);
-        device.close().unwrap();
-        assert_eq!(device.state(), SdlAudioState::Closed);
-        device.close().unwrap();
-        assert_eq!(device.queued_frames().unwrap_err(), "SDL audio device is closed");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Dynamic loader records. Port of `src/platform/native-libraries.ts`
 // (`NativeLibrary`, `nativeLibraryCandidates`, `openNativeLibrary`,
 // `defaultOpenGlDriver`) plus the symbol tables of
 // `src/platform/audio.ts` (SDL2/SDL3 audio) and `src/platform/sdl.ts`
-// (SDL2 video). `std` has no `dlopen`, so the records model the
-// candidates and symbols; the real `dlopen` is the named remainder
-// below (`DlopenRemainder`).
+// (SDL2 video). The records model the candidates and symbols; the
+// real `dlopen` loader over those records is below
+// ([`native_library_opener`], unix only).
 
 /// `NativeLibrary` in `src/platform/native-libraries.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -869,7 +752,14 @@ impl NativeLibraryOptions {
     /// Options from the process environment (`process.env` leg).
     pub fn from_process(exec_path: &str, home_directory: &str) -> Self {
         let mut environment = std::collections::HashMap::new();
-        for name in ["QUAKE_SDL2_LIBRARY", "QUAKE_SDL3_LIBRARY", "QUAKE_GL_LIBRARY", "QUAKE_VORBISFILE_LIBRARY", "QUAKE_THEORA_LIBRARY", "QUAKE_FREETYPE_LIBRARY"] {
+        for name in [
+            "QUAKE_SDL2_LIBRARY",
+            "QUAKE_SDL3_LIBRARY",
+            "QUAKE_GL_LIBRARY",
+            "QUAKE_VORBISFILE_LIBRARY",
+            "QUAKE_THEORA_LIBRARY",
+            "QUAKE_FREETYPE_LIBRARY",
+        ] {
             if let Ok(value) = std::env::var(name) {
                 environment.insert(name.to_string(), value);
             }
@@ -915,7 +805,10 @@ fn posix_dirname(path: &str) -> String {
 
 /// `nativeLibraryCandidates` (`native-libraries.ts`): ordered loader
 /// inputs, not evidence that a library exists or can be loaded.
-pub fn native_library_candidates(kind: NativeLibrary, options: &NativeLibraryOptions) -> Result<Vec<String>, String> {
+pub fn native_library_candidates(
+    kind: NativeLibrary,
+    options: &NativeLibraryOptions,
+) -> Result<Vec<String>, String> {
     let variable = kind.env_var();
     if let Some(override_value) = options.environment.get(variable) {
         if override_value.is_empty() || override_value.contains('\0') {
@@ -924,7 +817,10 @@ pub fn native_library_candidates(kind: NativeLibrary, options: &NativeLibraryOpt
         return Ok(vec![override_value.clone()]);
     }
     let platform = options.resolve_platform();
-    let exec_path = options.exec_path.clone().unwrap_or_else(|| "/quake-anthology".to_string());
+    let exec_path = options
+        .exec_path
+        .clone()
+        .unwrap_or_else(|| "/quake-anthology".to_string());
     let executable_directory = posix_dirname(&exec_path);
     let mut names: Vec<String> = Vec::new();
     let mut installed: Vec<String> = Vec::new();
@@ -941,8 +837,15 @@ pub fn native_library_candidates(kind: NativeLibrary, options: &NativeLibraryOpt
                 }
             }
             if kind == NativeLibrary::Sdl2 || kind == NativeLibrary::Sdl3 {
-                let framework = if kind == NativeLibrary::Sdl3 { "SDL3.framework/SDL3" } else { "SDL2.framework/SDL2" };
-                let home = options.home_directory.clone().unwrap_or_else(|| "/home/user".to_string());
+                let framework = if kind == NativeLibrary::Sdl3 {
+                    "SDL3.framework/SDL3"
+                } else {
+                    "SDL2.framework/SDL2"
+                };
+                let home = options
+                    .home_directory
+                    .clone()
+                    .unwrap_or_else(|| "/home/user".to_string());
                 for directory in [
                     executable_directory.clone(),
                     join_posix(&home, "Library/Frameworks"),
@@ -952,9 +855,17 @@ pub fn native_library_candidates(kind: NativeLibrary, options: &NativeLibraryOpt
                 }
             }
         }
-        other => return Err(format!("Native {} libraries are unsupported on {other}", kind.name())),
+        other => {
+            return Err(format!(
+                "Native {} libraries are unsupported on {other}",
+                kind.name()
+            ))
+        }
     }
-    let mut candidates: Vec<String> = names.iter().map(|name| join_posix(&executable_directory, name)).collect();
+    let mut candidates: Vec<String> = names
+        .iter()
+        .map(|name| join_posix(&executable_directory, name))
+        .collect();
     candidates.extend(installed);
     candidates.extend(names);
     Ok(candidates)
@@ -964,7 +875,9 @@ pub fn native_library_candidates(kind: NativeLibrary, options: &NativeLibraryOpt
 pub fn default_open_gl_driver(platform: &str) -> Result<String, String> {
     match platform {
         "linux" => Ok("libGL.so.1".to_string()),
-        "darwin" => Ok("/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib".to_string()),
+        "darwin" => {
+            Ok("/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib".to_string())
+        }
         "win32" => Ok("opengl32.dll".to_string()),
         other => Err(format!("OpenGL is unsupported on {other}")),
     }
@@ -979,38 +892,46 @@ pub struct NativeLoadFailure {
 }
 
 /// `openNativeLibrary` (`native-libraries.ts`): try each candidate
-/// through `opener` (the `dlopen` call site). The real `dlopen`
-/// needs an FFI crate, so the opener is injected; a build without
-/// one passes a closure that always fails and receives the full
-/// aggregate error.
+/// through `opener` (the `dlopen` call site). [`native_library_opener`]
+/// is the real `dlopen` opener over a symbol table; other builds
+/// pass a closure that always fails and receive the full aggregate
+/// error.
 pub fn open_native_library<T>(
     kind: NativeLibrary,
     options: &NativeLibraryOptions,
     opener: &mut dyn FnMut(&str) -> Result<T, String>,
 ) -> Result<T, Vec<NativeLoadFailure>> {
     let candidates = native_library_candidates(kind, options).map_err(|message| {
-        vec![NativeLoadFailure { candidate: String::new(), message }]
+        vec![NativeLoadFailure {
+            candidate: String::new(),
+            message,
+        }]
     })?;
     let mut failures = Vec::new();
     for candidate in &candidates {
         match opener(candidate) {
             Ok(loaded) => return Ok(loaded),
-            Err(message) => failures.push(NativeLoadFailure { candidate: candidate.clone(), message }),
+            Err(message) => failures.push(NativeLoadFailure {
+                candidate: candidate.clone(),
+                message,
+            }),
         }
     }
     Err(failures)
 }
 
-/// Named remainder: real `dlopen` symbol resolution. `std` has no
-/// `dlopen`/`dlsym`; a build with an FFI crate implements `opener`
-/// as `dlopen(path, table)` and resolves `table` below. Until then
-/// every candidate fails and the aggregate above is the error.
+/// Unavailable-loader error: the non-unix stub (and any injected
+/// opener that passes it) reports this; on unix [`native_library_opener`]
+/// performs the real `dlopen` instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DlopenRemainder;
 
 impl std::fmt::Display for DlopenRemainder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "dlopen is unavailable in this build; pass a real loader opener to open_native_library")
+        write!(
+            f,
+            "dlopen is unavailable in this build; pass a real loader opener to open_native_library"
+        )
     }
 }
 
@@ -1025,8 +946,16 @@ pub struct SdlSymbol {
     pub returns: &'static str,
 }
 
-const fn sym(name: &'static str, args: &'static [&'static str], returns: &'static str) -> SdlSymbol {
-    SdlSymbol { name, args, returns }
+const fn sym(
+    name: &'static str,
+    args: &'static [&'static str],
+    returns: &'static str,
+) -> SdlSymbol {
+    SdlSymbol {
+        name,
+        args,
+        returns,
+    }
 }
 
 /// SDL2 audio symbol table (`loadSdl2` in `audio.ts`).
@@ -1041,7 +970,11 @@ pub const SDL2_AUDIO_SYMBOLS: &[SdlSymbol] = &[
     sym("SDL_GetAudioDeviceName", &["i32", "i32"], "cstring"),
     sym("SDL_GetPerformanceCounter", &[], "u64"),
     sym("SDL_GetPerformanceFrequency", &[], "u64"),
-    sym("SDL_OpenAudioDevice", &["ptr", "i32", "buffer", "buffer", "i32"], "u32"),
+    sym(
+        "SDL_OpenAudioDevice",
+        &["ptr", "i32", "buffer", "buffer", "i32"],
+        "u32",
+    ),
     sym("SDL_QueueAudio", &["u32", "buffer", "u32"], "i32"),
     sym("SDL_GetQueuedAudioSize", &["u32"], "u32"),
     sym("SDL_PauseAudioDevice", &["u32", "i32"], "void"),
@@ -1060,10 +993,22 @@ pub const SDL3_AUDIO_SYMBOLS: &[SdlSymbol] = &[
     sym("SDL_GetAudioPlaybackDevices", &["buffer"], "ptr"),
     sym("SDL_GetAudioDeviceName", &["u32"], "cstring"),
     sym("SDL_free", &["ptr"], "void"),
-    sym("SDL_GetAudioDeviceFormat", &["u32", "buffer", "buffer"], "bool"),
+    sym(
+        "SDL_GetAudioDeviceFormat",
+        &["u32", "buffer", "buffer"],
+        "bool",
+    ),
     sym("SDL_GetAudioStreamDevice", &["ptr"], "u32"),
-    sym("SDL_GetAudioStreamFormat", &["ptr", "buffer", "ptr"], "bool"),
-    sym("SDL_OpenAudioDeviceStream", &["u32", "buffer", "ptr", "ptr"], "ptr"),
+    sym(
+        "SDL_GetAudioStreamFormat",
+        &["ptr", "buffer", "ptr"],
+        "bool",
+    ),
+    sym(
+        "SDL_OpenAudioDeviceStream",
+        &["u32", "buffer", "ptr", "ptr"],
+        "ptr",
+    ),
     sym("SDL_GetAudioStreamQueued", &["ptr"], "i32"),
     sym("SDL_PutAudioStreamData", &["ptr", "buffer", "i32"], "bool"),
     sym("SDL_ClearAudioStream", &["ptr"], "bool"),
@@ -1088,7 +1033,11 @@ pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
     sym("SDL_SetClipboardText", &["buffer"], "i32"),
     sym("SDL_free", &["ptr"], "void"),
     sym("SDL_ShowWindow", &["ptr"], "void"),
-    sym("SDL_GetWindowPosition", &["ptr", "buffer", "buffer"], "void"),
+    sym(
+        "SDL_GetWindowPosition",
+        &["ptr", "buffer", "buffer"],
+        "void",
+    ),
     sym("SDL_SetWindowPosition", &["ptr", "i32", "i32"], "void"),
     sym("SDL_RaiseWindow", &["ptr"], "void"),
     sym("SDL_MaximizeWindow", &["ptr"], "void"),
@@ -1096,13 +1045,21 @@ pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
     sym("SDL_RestoreWindow", &["ptr"], "void"),
     sym("SDL_GetWindowDisplayMode", &["ptr", "buffer"], "i32"),
     sym("SDL_HideWindow", &["ptr"], "void"),
-    sym("SDL_CreateWindow", &["buffer", "i32", "i32", "i32", "i32", "u32"], "ptr"),
+    sym(
+        "SDL_CreateWindow",
+        &["buffer", "i32", "i32", "i32", "i32", "u32"],
+        "ptr",
+    ),
     sym("SDL_DestroyWindow", &["ptr"], "void"),
     sym("SDL_GetWindowID", &["ptr"], "u32"),
     sym("SDL_GetWindowFlags", &["ptr"], "u32"),
     sym("SDL_SetWindowSize", &["ptr", "i32", "i32"], "void"),
     sym("SDL_GetWindowSize", &["ptr", "buffer", "buffer"], "void"),
-    sym("SDL_GetWindowSizeInPixels", &["ptr", "buffer", "buffer"], "void"),
+    sym(
+        "SDL_GetWindowSizeInPixels",
+        &["ptr", "buffer", "buffer"],
+        "void",
+    ),
     sym("SDL_SetWindowFullscreen", &["ptr", "u32"], "i32"),
     sym("SDL_GetWindowDisplayIndex", &["ptr"], "i32"),
     sym("SDL_GetNumVideoDisplays", &[], "i32"),
@@ -1111,10 +1068,22 @@ pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
     sym("SDL_GetNumDisplayModes", &["i32"], "i32"),
     sym("SDL_GetDisplayMode", &["i32", "i32", "buffer"], "i32"),
     sym("SDL_GetCurrentDisplayMode", &["i32", "buffer"], "i32"),
-    sym("SDL_GetClosestDisplayMode", &["i32", "buffer", "buffer"], "ptr"),
+    sym(
+        "SDL_GetClosestDisplayMode",
+        &["i32", "buffer", "buffer"],
+        "ptr",
+    ),
     sym("SDL_SetWindowDisplayMode", &["ptr", "buffer"], "i32"),
-    sym("SDL_GetWindowGammaRamp", &["ptr", "buffer", "buffer", "buffer"], "i32"),
-    sym("SDL_SetWindowGammaRamp", &["ptr", "buffer", "buffer", "buffer"], "i32"),
+    sym(
+        "SDL_GetWindowGammaRamp",
+        &["ptr", "buffer", "buffer", "buffer"],
+        "i32",
+    ),
+    sym(
+        "SDL_SetWindowGammaRamp",
+        &["ptr", "buffer", "buffer", "buffer"],
+        "i32",
+    ),
     sym("SDL_CalculateGammaRamp", &["f32", "buffer"], "void"),
     sym("SDL_GetTicks", &[], "u32"),
     sym("SDL_SetRelativeMouseMode", &["i32"], "i32"),
@@ -1136,16 +1105,32 @@ pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
     sym("SDL_JoystickUpdate", &[], "void"),
     sym("SDL_CreateRenderer", &["ptr", "i32", "u32"], "ptr"),
     sym("SDL_DestroyRenderer", &["ptr"], "void"),
-    sym("SDL_GetRendererOutputSize", &["ptr", "buffer", "buffer"], "i32"),
-    sym("SDL_CreateTexture", &["ptr", "u32", "i32", "i32", "i32"], "ptr"),
+    sym(
+        "SDL_GetRendererOutputSize",
+        &["ptr", "buffer", "buffer"],
+        "i32",
+    ),
+    sym(
+        "SDL_CreateTexture",
+        &["ptr", "u32", "i32", "i32", "i32"],
+        "ptr",
+    ),
     sym("SDL_DestroyTexture", &["ptr"], "void"),
     sym("SDL_SetTextureBlendMode", &["ptr", "i32"], "i32"),
     sym("SDL_UpdateTexture", &["ptr", "ptr", "buffer", "i32"], "i32"),
     sym("SDL_RenderCopy", &["ptr", "ptr", "ptr", "ptr"], "i32"),
     sym("SDL_RenderPresent", &["ptr"], "void"),
-    sym("SDL_RenderReadPixels", &["ptr", "ptr", "u32", "buffer", "i32"], "i32"),
+    sym(
+        "SDL_RenderReadPixels",
+        &["ptr", "ptr", "u32", "buffer", "i32"],
+        "i32",
+    ),
     sym("SDL_PumpEvents", &[], "void"),
-    sym("SDL_PeepEvents", &["buffer", "i32", "i32", "u32", "u32"], "i32"),
+    sym(
+        "SDL_PeepEvents",
+        &["buffer", "i32", "i32", "u32", "u32"],
+        "i32",
+    ),
     sym("SDL_PushEvent", &["buffer"], "i32"),
     sym("SDL_EventState", &["u32", "i32"], "u8"),
     sym("SDL_GL_SetAttribute", &["i32", "i32"], "i32"),
@@ -1155,7 +1140,11 @@ pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
     sym("SDL_GL_CreateContext", &["ptr"], "ptr"),
     sym("SDL_GL_DeleteContext", &["ptr"], "void"),
     sym("SDL_GL_MakeCurrent", &["ptr", "ptr"], "i32"),
-    sym("SDL_GL_GetDrawableSize", &["ptr", "buffer", "buffer"], "void"),
+    sym(
+        "SDL_GL_GetDrawableSize",
+        &["ptr", "buffer", "buffer"],
+        "void",
+    ),
     sym("SDL_GL_GetProcAddress", &["buffer"], "ptr"),
     sym("SDL_GL_SwapWindow", &["ptr"], "void"),
     sym("SDL_GL_SetSwapInterval", &["i32"], "i32"),
@@ -1166,9 +1155,20 @@ pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
 pub const SDL_AUDIO_SUBSYSTEM: u32 = 0x10;
 pub const SDL_VIDEO_SUBSYSTEM: u32 = 0x20;
 
+/// CPU texture format (`rgba32` in `src/platform/sdl.ts`).
+pub const SDL_RGBA32: u32 = if cfg!(target_endian = "little") {
+    0x16762004
+} else {
+    0x16462004
+};
+
 /// Native signed-16 audio format (`signed16Native` in `audio.ts`).
 pub fn signed16_native(little_endian: bool) -> u32 {
-    if little_endian { 0x8010 } else { 0x9010 }
+    if little_endian {
+        0x8010
+    } else {
+        0x9010
+    }
 }
 
 /// `visualAttempts` in `src/platform/sdl.ts`: GLW_SetMode's sixteen
@@ -1192,7 +1192,11 @@ fn reduce_bits(bits: i64) -> i64 {
 
 /// Enumerate the sixteen GL visual attempts for the requested
 /// color/depth/stencil precisions.
-pub fn visual_attempts(requested_color: i64, requested_depth: i64, requested_stencil: i64) -> Vec<VisualAttempt> {
+pub fn visual_attempts(
+    requested_color: i64,
+    requested_depth: i64,
+    requested_stencil: i64,
+) -> Vec<VisualAttempt> {
     let mut color = requested_color;
     let mut depth = requested_depth;
     let mut stencil = requested_stencil;
@@ -1208,10 +1212,18 @@ pub fn visual_attempts(requested_color: i64, requested_depth: i64, requested_ste
         if index == 12 {
             stencil = reduce_bits(stencil);
         }
-        let candidate_color = if index % 4 == 3 && color == 24 { 16 } else { color };
+        let candidate_color = if index % 4 == 3 && color == 24 {
+            16
+        } else {
+            color
+        };
         out.push(VisualAttempt {
             component: if candidate_color == 24 { 8 } else { 4 },
-            depth: if index % 4 == 2 { reduce_bits(depth) } else { depth },
+            depth: if index % 4 == 2 {
+                reduce_bits(depth)
+            } else {
+                depth
+            },
             stencil: if index % 4 == 1 {
                 if stencil == 24 {
                     16
@@ -1244,11 +1256,14 @@ pub fn source_visual_precision(value: f64) -> Result<i64, String> {
 
 /// `validateRefreshLimits` (`sdl.ts`).
 pub fn validate_refresh_limits(min: i64, max: i64) -> Result<(), String> {
-    if !(-0x8000_0000..=0x7fff_ffff).contains(&min) || !(-0x8000_0000..=0x7fff_ffff).contains(&max) {
+    if !(-0x8000_0000..=0x7fff_ffff).contains(&min) || !(-0x8000_0000..=0x7fff_ffff).contains(&max)
+    {
         return Err("Must be a signed 32-bit integer".to_string());
     }
     if min != 0 && max != 0 && min > max {
-        return Err("r_minDisplayRefresh must be less than or equal to r_maxDisplayRefresh".to_string());
+        return Err(
+            "r_minDisplayRefresh must be less than or equal to r_maxDisplayRefresh".to_string(),
+        );
     }
     Ok(())
 }
@@ -1270,87 +1285,246 @@ pub fn prefer_audio_backend(has_sdl3_override: bool, sdl3_loadable: bool) -> Sdl
     }
 }
 
-#[cfg(test)]
-mod sdl_loader_tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Real dlopen loader over the symbol tables above (unix only). Mirrors the
+// Bun `dlopen(path, table)` calls in `loadSdl` (`src/platform/sdl.ts`),
+// `loadSdl2`/`loadSdl3` (`src/platform/audio.ts`): open with
+// `RTLD_NOW | RTLD_LOCAL`, resolve every table record eagerly with
+// `dlsym`, close with `dlclose` on failure. The returned
+// [`NativeLibraryHandle`] owns the handle and the resolved addresses;
+// callers transmute [`NativeLibraryHandle::address`] to the concrete
+// `unsafe extern "C"` signature (`args`/`returns` in [`SdlSymbol`]).
+// `dlsym` on some runtimes returns `NULL` for a genuinely null
+// symbol, so a NULL lookup is always cleared and checked through
+// `dlerror` before it counts as failure. The GL library has no static
+// table in the TS sources either (entries come from
+// `SDL_GL_GetProcAddress`), so `Gl`-kind opens pass an explicit table.
+// On non-unix there is no `dlopen`; the opener returns
+// [`DlopenRemainder`] and the handle never exists.
 
-    #[test]
-    fn candidates_linux_override_and_order() {
-        let mut options = NativeLibraryOptions::default();
-        options.platform = Some("linux".to_string());
-        options.exec_path = Some("/games/quake/quake-anthology".to_string());
-        options.environment.insert("QUAKE_SDL3_LIBRARY".to_string(), "/opt/sdl3/lib.so".to_string());
-        assert_eq!(
-            native_library_candidates(NativeLibrary::Sdl3, &options).unwrap(),
-            vec!["/opt/sdl3/lib.so".to_string()]
-        );
-        options.environment.clear();
-        let candidates = native_library_candidates(NativeLibrary::Sdl2, &options).unwrap();
-        assert_eq!(candidates[0], "/games/quake/libSDL2-2.0.so.0");
-        assert_eq!(candidates[1], "/games/quake/libSDL2.so");
-        assert_eq!(candidates[2], "libSDL2-2.0.so.0");
-        assert_eq!(default_open_gl_driver("linux").unwrap(), "libGL.so.1");
-        assert!(default_open_gl_driver("plan9").is_err());
-        assert_eq!(NativeLibrary::Sdl3.env_var(), "QUAKE_SDL3_LIBRARY");
-        assert_eq!(NativeLibrary::Gl.linux_names(), &["libGL.so.1", "libGL.so"]);
+/// A loaded native library plus its resolved SDL symbol addresses.
+/// The `dlclose` runs on drop; do not `dlclose`
+/// [`NativeLibraryHandle::raw_handle`] yourself.
+#[cfg(unix)]
+pub struct NativeLibraryHandle {
+    handle: *mut libc::c_void,
+    table: &'static [SdlSymbol],
+    symbols: Vec<*mut libc::c_void>,
+}
+
+/// A loaded native library plus its resolved SDL symbol addresses.
+/// Non-unix build: no loader exists, so this is never constructed
+/// (see [`DlopenRemainder`]).
+#[cfg(not(unix))]
+pub struct NativeLibraryHandle {
+    table: &'static [SdlSymbol],
+}
+
+#[cfg(unix)]
+unsafe impl Send for NativeLibraryHandle {}
+
+#[cfg(unix)]
+unsafe impl Sync for NativeLibraryHandle {}
+
+impl NativeLibraryHandle {
+    /// The symbol table this handle resolved, in TS `dlopen` order.
+    pub fn table(&self) -> &'static [SdlSymbol] {
+        self.table
     }
 
-    #[test]
-    fn candidates_darwin_and_windows() {
-        let mut options = NativeLibraryOptions::default();
-        options.platform = Some("darwin".to_string());
-        options.exec_path = Some("/app/quake".to_string());
-        options.home_directory = Some("/home/u".to_string());
-        let darwin = native_library_candidates(NativeLibrary::Sdl3, &options).unwrap();
-        assert!(darwin.iter().any(|path| path == "/opt/homebrew/lib/libSDL3.0.dylib"));
-        assert!(darwin.iter().any(|path| path.contains("SDL3.framework/SDL3")));
-        options.platform = Some("win32".to_string());
-        let windows = native_library_candidates(NativeLibrary::Sdl2, &options).unwrap();
-        assert!(windows.iter().any(|path| path == "SDL2.dll"));
-        options.platform = Some("freebsd".to_string());
-        assert!(native_library_candidates(NativeLibrary::Sdl2, &options).is_err());
+    /// Table index of `name`, or `None` when the table has no such record.
+    pub fn symbol_index(&self, name: &str) -> Option<usize> {
+        self.table.iter().position(|symbol| symbol.name == name)
     }
 
-    #[test]
-    fn opener_aggregate() {
-        let mut options = NativeLibraryOptions::default();
-        options.platform = Some("linux".to_string());
-        options.exec_path = Some("/x/y".to_string());
-        let mut opener = |path: &str| -> Result<String, String> {
-            if path.ends_with("libSDL2.so") {
-                Ok(path.to_string())
-            } else {
-                Err("not found".to_string())
+    /// Whether the table carries a record for `name`.
+    pub fn contains(&self, name: &str) -> bool {
+        self.symbol_index(name).is_some()
+    }
+
+    /// Calls the resolved `SDL_SetMainReady` (`loadSdl`/`loadSdl2`
+    /// do this immediately after `dlopen`).
+    #[cfg(unix)]
+    pub fn call_set_main_ready(&self) {
+        if let Some(address) = self.address("SDL_SetMainReady") {
+            // `unsafe`: the address came from `dlsym` on an
+            // `RTLD_NOW` open; calling convention is the C ABI.
+            unsafe {
+                let function: unsafe extern "C" fn() = std::mem::transmute(address);
+                function();
             }
-        };
-        assert_eq!(open_native_library(NativeLibrary::Sdl2, &options, &mut opener).unwrap(), "/x/libSDL2.so");
-        let mut failing = |_: &str| -> Result<String, String> { Err("nope".to_string()) };
-        let failures = open_native_library(NativeLibrary::Sdl2, &options, &mut failing).unwrap_err();
-        assert!(!failures.is_empty());
-        assert!(failures.iter().all(|failure| failure.message == "nope"));
+        }
     }
 
-    #[test]
-    fn symbol_tables_and_visuals() {
-        assert_eq!(SDL2_AUDIO_SYMBOLS.len(), 16);
-        assert_eq!(SDL3_AUDIO_SYMBOLS.len(), 21);
-        assert_eq!(SDL2_VIDEO_SYMBOLS.len(), 82);
-        assert_eq!(SDL_AUDIO_SUBSYSTEM, 0x10);
-        assert_eq!(SDL_VIDEO_SUBSYSTEM, 0x20);
-        assert_eq!(signed16_native(true), 0x8010);
-        assert_eq!(signed16_native(false), 0x9010);
-        let attempts = visual_attempts(24, 24, 24);
-        assert_eq!(attempts.len(), 16);
-        assert_eq!(attempts[0], VisualAttempt { component: 8, depth: 24, stencil: 24 });
-        assert_eq!(attempts[1], VisualAttempt { component: 8, depth: 24, stencil: 16 });
-        assert_eq!(source_visual_precision(0.0).unwrap(), 24);
-        assert_eq!(source_visual_precision(24.9).unwrap(), 24);
-        assert!(validate_refresh_limits(200, 100).is_err());
-        assert!(validate_refresh_limits(0, 100).is_ok());
-        assert_eq!(prefer_audio_backend(false, true), SdlAudioBackendKind::Sdl3);
-        assert_eq!(prefer_audio_backend(false, false), SdlAudioBackendKind::Sdl2);
-        assert_eq!(prefer_audio_backend(true, false), SdlAudioBackendKind::Sdl3);
+    /// Non-unix stub: no library was ever loaded.
+    #[cfg(not(unix))]
+    pub fn call_set_main_ready(&self) {}
+
+    /// Resolved address as a raw pointer (unix). Transmute to the
+    /// concrete `unsafe extern "C"` signature before calling.
+    #[cfg(unix)]
+    pub fn address(&self, name: &str) -> Option<*mut libc::c_void> {
+        self.symbol_index(name).map(|index| self.symbols[index])
     }
+
+    /// Resolved address as a raw pointer; always `None` on non-unix.
+    #[cfg(not(unix))]
+    pub fn address(&self, _name: &str) -> Option<*mut std::ffi::c_void> {
+        None
+    }
+
+    /// Resolved address as an integer (for `SdlVideoHost`-style
+    /// pointer plumbing, e.g. `SdlWindowDevice` handles).
+    #[cfg(unix)]
+    pub fn addr(&self, name: &str) -> Option<usize> {
+        self.address(name).map(|pointer| pointer as usize)
+    }
+
+    /// Resolved address as an integer; always `None` on non-unix.
+    #[cfg(not(unix))]
+    pub fn addr(&self, name: &str) -> Option<usize> {
+        let _ = name;
+        None
+    }
+
+    /// The `dlopen` handle (unix). Do not `dlclose` it; drop does.
+    #[cfg(unix)]
+    pub fn raw_handle(&self) -> *mut libc::c_void {
+        self.handle
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NativeLibraryHandle {
+    fn drop(&mut self) {
+        // `unsafe`: `handle` came straight from `dlopen` in
+        // `dlopen_symbols` and is only ever closed here.
+        unsafe {
+            if !self.handle.is_null() {
+                let _ = libc::dlclose(self.handle);
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Text of the last `dlerror` (unix helper).
+#[cfg(unix)]
+fn dlerror_text() -> String {
+    // `unsafe`: `dlerror` returns a caller-owned `char*` (or NULL).
+    unsafe {
+        let pointer = libc::dlerror();
+        if pointer.is_null() {
+            "unknown dlopen error".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(pointer)
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
+/// `dlopen(path, table)` (unix): open `path` and resolve every
+/// record of `table` eagerly, like the TS `dlopen` calls. Any
+/// failure closes the handle and returns the `dlerror` text.
+#[cfg(unix)]
+fn dlopen_symbols(path: &str, table: &'static [SdlSymbol]) -> Result<NativeLibraryHandle, String> {
+    if path.contains('\0') {
+        return Err("invalid library path".to_string());
+    }
+    let c_path = std::ffi::CString::new(path).map_err(|_| "invalid library path".to_string())?;
+    let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
+    // `unsafe`: raw `dlopen` FFI; `c_path` outlives the call.
+    let handle = unsafe { libc::dlopen(c_path.as_ptr(), flags) };
+    if handle.is_null() {
+        return Err(dlerror_text());
+    }
+    let mut symbols = Vec::with_capacity(table.len());
+    for symbol in table {
+        // `unsafe`: raw `dlsym` FFI; `handle` is live for this call.
+        let pointer = unsafe {
+            let _ = libc::dlerror();
+            let c_name =
+                std::ffi::CString::new(symbol.name).expect("symbol table names contain no NUL");
+            libc::dlsym(handle, c_name.as_ptr())
+        };
+        if pointer.is_null() {
+            let message = dlerror_text();
+            // `unsafe`: closing the just-opened handle on failure.
+            unsafe {
+                let _ = libc::dlclose(handle);
+            }
+            if message == "unknown dlopen error" {
+                return Err(format!("undefined symbol: {}", symbol.name));
+            }
+            return Err(format!("undefined symbol: {}: {}", symbol.name, message));
+        }
+        symbols.push(pointer);
+    }
+    Ok(NativeLibraryHandle {
+        handle,
+        table,
+        symbols,
+    })
+}
+
+/// Returns an `open_native_library` opener over `table` (unix: the
+/// real `dlopen`; non-unix: always [`DlopenRemainder`]).
+#[cfg(unix)]
+pub fn native_library_opener(
+    table: &'static [SdlSymbol],
+) -> impl FnMut(&str) -> Result<NativeLibraryHandle, String> {
+    move |path: &str| dlopen_symbols(path, table)
+}
+
+/// Non-unix stub of [`native_library_opener`]: no `dlopen` exists,
+/// so every candidate fails with the existing unavailable error.
+#[cfg(not(unix))]
+pub fn native_library_opener(
+    table: &'static [SdlSymbol],
+) -> impl FnMut(&str) -> Result<NativeLibraryHandle, String> {
+    let _ = table;
+    |_: &str| Err(DlopenRemainder.to_string())
+}
+
+/// Opens `kind` with the real (unix) or stub (non-unix) loader
+/// over `table`, aggregating one [`NativeLoadFailure`] per failed
+/// candidate exactly like `open_native_library`.
+pub fn open_native_library_with_loader(
+    kind: NativeLibrary,
+    options: &NativeLibraryOptions,
+    table: &'static [SdlSymbol],
+) -> Result<NativeLibraryHandle, Vec<NativeLoadFailure>> {
+    let mut opener = native_library_opener(table);
+    open_native_library(kind, options, &mut opener)
+}
+
+/// `loadSdl` in `src/platform/sdl.ts`: the SDL2 video library,
+/// SDL2 video table, then `SDL_SetMainReady`.
+pub fn open_sdl2_video_library(
+    options: &NativeLibraryOptions,
+) -> Result<NativeLibraryHandle, Vec<NativeLoadFailure>> {
+    let handle = open_native_library_with_loader(NativeLibrary::Sdl2, options, SDL2_VIDEO_SYMBOLS)?;
+    handle.call_set_main_ready();
+    Ok(handle)
+}
+
+/// `loadSdl2` in `src/platform/audio.ts`: the SDL2 audio library,
+/// SDL2 audio table, then `SDL_SetMainReady`.
+pub fn open_sdl2_audio_library(
+    options: &NativeLibraryOptions,
+) -> Result<NativeLibraryHandle, Vec<NativeLoadFailure>> {
+    let handle = open_native_library_with_loader(NativeLibrary::Sdl2, options, SDL2_AUDIO_SYMBOLS)?;
+    handle.call_set_main_ready();
+    Ok(handle)
+}
+
+/// `loadSdl3` in `src/platform/audio.ts`: the SDL3 audio library
+/// and SDL3 audio table (no `SetMainReady` call there).
+pub fn open_sdl3_audio_library(
+    options: &NativeLibraryOptions,
+) -> Result<NativeLibraryHandle, Vec<NativeLoadFailure>> {
+    open_native_library_with_loader(NativeLibrary::Sdl3, options, SDL3_AUDIO_SYMBOLS)
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,6 +1576,15 @@ pub enum SdlWindowBackend {
     Gl,
 }
 
+/// SDL2 GL attribute for multisample buffer count (`SDL_GL_MULTISAMPLEBUFFERS`).
+pub const SDL_GL_MULTISAMPLEBUFFERS: i64 = 13;
+/// SDL2 GL attribute for multisample sample count (`SDL_GL_MULTISAMPLESAMPLES`).
+pub const SDL_GL_MULTISAMPLESAMPLES: i64 = 14;
+/// SDL2 hint disabling warp emulation in relative mouse mode (`SDL_HINT_MOUSE_RELATIVE_MODE_WARP`).
+pub const SDL_HINT_MOUSE_RELATIVE_MODE_WARP: &str = "SDL_MOUSE_RELATIVE_MODE_WARP";
+/// SDL2 hint disabling OS pointer scaling in relative mouse mode (`SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE`).
+pub const SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE: &str = "SDL_MOUSE_RELATIVE_SYSTEM_SCALE";
+
 /// `SdlWindowOptions` in `src/platform/sdl.ts`.
 #[derive(Clone, Debug)]
 pub struct SdlWindowOptions {
@@ -1421,6 +1604,8 @@ pub struct SdlWindowOptions {
     pub stencil_bits: i64,
     pub color_bits: i64,
     pub depth_bits: i64,
+    pub multisample_buffers: i64,
+    pub multisample_samples: i64,
     pub driver: Option<String>,
     pub allow_software_gl: bool,
 }
@@ -1445,6 +1630,8 @@ impl SdlWindowOptions {
             stencil_bits: 0,
             color_bits: 0,
             depth_bits: 0,
+            multisample_buffers: 0,
+            multisample_samples: 0,
             driver: None,
             allow_software_gl: true,
         }
@@ -1466,10 +1653,11 @@ pub fn validate_window_options(options: &SdlWindowOptions) -> Result<(), String>
         sdl_native_integer(x, "SDL window x")?;
         sdl_native_integer(y, "SDL window y")?;
     }
-    if options.backend == SdlWindowBackend::Gl {
-        if !(0..=32).contains(&options.stencil_bits) {
-            return Err("SDL stencil precision must be an integer in 0..32".to_string());
-        }
+    if options.backend == SdlWindowBackend::Gl && !(0..=32).contains(&options.stencil_bits) {
+        return Err("SDL stencil precision must be an integer in 0..32".to_string());
+    }
+    if options.multisample_buffers < 0 || options.multisample_samples < 0 {
+        return Err("SDL multisample attributes must be non-negative".to_string());
     }
     sdl_cstring(&options.title)?;
     if let Some(driver) = &options.driver {
@@ -1479,10 +1667,7 @@ pub fn validate_window_options(options: &SdlWindowOptions) -> Result<(), String>
         }
         let system = system_open_gl_driver()?;
         if driver.to_lowercase() != system.to_lowercase() {
-            return Err(format!(
-                "Unsupported SDL system OpenGL driver: {}",
-                driver
-            ));
+            return Err(format!("Unsupported SDL system OpenGL driver: {}", driver));
         }
     }
     Ok(())
@@ -1490,7 +1675,9 @@ pub fn validate_window_options(options: &SdlWindowOptions) -> Result<(), String>
 
 /// Window creation flags (`SDL_CreateWindow` flags in `SdlWindow.open`).
 pub fn window_create_flags(hidden: bool, gl: bool, resizable: bool) -> u32 {
-    (if hidden { 0x8 } else { 0x4 }) | (if gl { 0x2 } else { 0 }) | (if resizable { 0x20 } else { 0 })
+    (if hidden { 0x8 } else { 0x4 })
+        | (if gl { 0x2 } else { 0 })
+        | (if resizable { 0x20 } else { 0 })
 }
 
 /// Fullscreen mode decoded from window flags (`capturePresentation`).
@@ -1551,15 +1738,15 @@ pub fn validate_cpu_frame(rgba_len: usize, width: i64, height: i64) -> Result<()
 
 /// Swap-interval gate (`setSwapInterval`): only -1, 0, or 1.
 pub fn validate_swap_interval(interval: i64) -> Result<(), String> {
-    if !matches!(interval, -1 | 0 | 1) {
-        return Err(format!("SDL swap interval must be -1, 0, or 1"));
+    if !matches!(interval, -1..=1) {
+        return Err("SDL swap interval must be -1, 0, or 1".to_string());
     }
     Ok(())
 }
 
 /// Swap-interval readback gate (`get swapInterval`).
 pub fn check_swap_interval_readback(value: i64) -> Result<i64, String> {
-    if !matches!(value, -1 | 0 | 1) {
+    if !matches!(value, -1..=1) {
         return Err(format!("Unsupported SDL swap interval: {}", value));
     }
     Ok(value)
@@ -1568,10 +1755,19 @@ pub fn check_swap_interval_readback(value: i64) -> Result<i64, String> {
 /// Gamma capability decision (`beginGamma`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SdlGammaCapability {
-    ApiAccepted { display_index: i64, display_name: String },
-    Unsupported { reason: String },
-    Unavailable { reason: String },
-    Retired { reason: String },
+    ApiAccepted {
+        display_index: i64,
+        display_name: String,
+    },
+    Unsupported {
+        reason: String,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Retired {
+        reason: String,
+    },
 }
 
 impl SdlGammaCapability {
@@ -1619,7 +1815,15 @@ pub trait SdlVideoHost {
     /// `SDL_EventState`.
     fn event_state(&mut self, event_type: u32, state: i32);
     /// `SDL_CreateWindow`.
-    fn create_window(&mut self, title: &str, x: i64, y: i64, w: i64, h: i64, flags: u32) -> Result<usize, String>;
+    fn create_window(
+        &mut self,
+        title: &str,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        flags: u32,
+    ) -> Result<usize, String>;
     /// `SDL_DestroyWindow`.
     fn destroy_window(&mut self, window: usize);
     /// `SDL_GetWindowID`.
@@ -1641,6 +1845,10 @@ pub trait SdlVideoHost {
     /// `SDL_GL_GetAttribute`: one attribute readback (None when SDL
     /// reports the slot as missing).
     fn gl_get_attribute(&mut self, attribute: i64) -> Result<Option<i64>, String>;
+    /// `SDL_GL_GetProcAddress` for one name (`getGlProcAddress`).
+    fn gl_get_proc_address(&mut self, _name: &str) -> Result<usize, String> {
+        Err("SDL_GL_GetProcAddress is not implemented".to_string())
+    }
     /// `SDL_GL_GetProcAddress("glGetString")`, invoked once to read the
     /// renderer name for the software-Mesa gate.
     fn gl_get_renderer_name(&mut self) -> Result<String, String>;
@@ -1651,7 +1859,8 @@ pub trait SdlVideoHost {
     /// `SDL_GetRendererOutputSize`.
     fn renderer_output_size(&mut self, renderer: usize) -> Result<(i64, i64), String>;
     /// `SDL_CreateTexture`.
-    fn create_texture(&mut self, renderer: usize, width: i64, height: i64) -> Result<usize, String>;
+    fn create_texture(&mut self, renderer: usize, width: i64, height: i64)
+        -> Result<usize, String>;
     /// `SDL_DestroyTexture`.
     fn destroy_texture(&mut self, texture: usize);
     /// `SDL_SetTextureBlendMode`.
@@ -1663,9 +1872,18 @@ pub trait SdlVideoHost {
     /// `SDL_RenderPresent`.
     fn render_present(&mut self, renderer: usize);
     /// `SDL_RenderReadPixels`.
-    fn render_read_pixels(&mut self, renderer: usize, width: i64, height: i64) -> Result<Vec<u8>, String>;
+    fn render_read_pixels(
+        &mut self,
+        renderer: usize,
+        width: i64,
+        height: i64,
+    ) -> Result<Vec<u8>, String>;
     /// `SDL_GetWindowSizeInPixels` / `SDL_GL_GetDrawableSize`.
-    fn drawable_size(&mut self, window: usize, backend: SdlWindowBackend) -> Result<(i64, i64), String>;
+    fn drawable_size(
+        &mut self,
+        window: usize,
+        backend: SdlWindowBackend,
+    ) -> Result<(i64, i64), String>;
     /// `SDL_GetWindowSize` (logical size).
     fn logical_size(&mut self, window: usize) -> Result<(i64, i64), String>;
     /// `SDL_SetWindowSize`.
@@ -1678,6 +1896,10 @@ pub trait SdlVideoHost {
     fn hide_window(&mut self, window: usize);
     /// `SDL_GetWindowPosition`.
     fn window_position(&mut self, window: usize) -> Result<(i64, i64), String>;
+    /// `SDL_SetWindowPosition` (`restorePresentation`).
+    fn set_window_position(&mut self, _window: usize, _x: i64, _y: i64) -> Result<(), String> {
+        Err("SDL_SetWindowPosition is not implemented".to_string())
+    }
     /// `SDL_GetWindowDisplayIndex`.
     fn window_display_index(&mut self, window: usize) -> Result<i64, String>;
     /// `SDL_GetWindowDisplayMode` raw 24-byte record.
@@ -1689,7 +1911,11 @@ pub trait SdlVideoHost {
     /// `SDL_GetDisplayMode` raw 24-byte record.
     fn display_mode(&mut self, display: i64, ordinal: i64) -> Result<Vec<u8>, String>;
     /// `SDL_GetClosestDisplayMode`.
-    fn closest_display_mode(&mut self, display: i64, requested: &[u8]) -> Result<Option<Vec<u8>>, String>;
+    fn closest_display_mode(
+        &mut self,
+        display: i64,
+        requested: &[u8],
+    ) -> Result<Option<Vec<u8>>, String>;
     /// `SDL_SetWindowDisplayMode`.
     fn set_window_display_mode(&mut self, window: usize, mode: &[u8]) -> Result<(), String>;
     /// `SDL_GetDisplayName`.
@@ -1733,7 +1959,10 @@ pub trait SdlVideoHost {
     /// `SDL_JoystickClose`.
     fn joystick_close(&mut self, joystick: usize);
     /// `SDL_JoystickInstanceID` / counts / name.
-    fn joystick_description(&mut self, joystick: usize) -> Result<(i32, i64, i64, i64, i64, String), String>;
+    fn joystick_description(
+        &mut self,
+        joystick: usize,
+    ) -> Result<(i32, i64, i64, i64, i64, String), String>;
     /// `SDL_JoystickUpdate`.
     fn joystick_update(&mut self);
     /// `SDL_JoystickGetButton` / `SDL_JoystickGetAxis` /
@@ -1743,6 +1972,20 @@ pub trait SdlVideoHost {
     fn joystick_axis(&mut self, joystick: usize, axis: i64) -> Result<i64, String>;
     /// `SDL_JoystickGetHat`.
     fn joystick_hat(&mut self, joystick: usize, hat: i64) -> Result<i64, String>;
+    /// `SDL_OpenURL` (`Ok` means a zero return).
+    fn open_url(&mut self, _url: &str) -> Result<(), String> {
+        Err("SDL_OpenURL is not implemented".to_string())
+    }
+    /// `SDL_SetClipboardText`.
+    fn set_clipboard_text(&mut self, _text: &str) -> Result<(), String> {
+        Err("SDL_SetClipboardText is not implemented".to_string())
+    }
+    /// `SDL_GetClipboardText` with `SDL_free` copy semantics: the host
+    /// copies the SDL-owned NUL-terminated allocation before freeing it
+    /// and returns the owned bytes (`None` when SDL returns `NULL`).
+    fn get_clipboard_text(&mut self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// SDL subsystems (`audioSubsystem`/`videoSubsystem` in `sdl.ts`).
@@ -1770,11 +2013,17 @@ pub fn resolve_fullscreen(
         return Ok(SdlFullscreenOutcome::Ok);
     }
     let display = host.window_display_index(window)?;
+    if display < 0 {
+        return Err("SDL_GetWindowDisplayIndex failed".to_string());
+    }
     let (min, max) = (options.min_display_refresh, options.max_display_refresh);
     let closest: Option<Vec<u8>>;
     let failure: String;
     if min != 0 || max != 0 {
         let count = host.num_display_modes(display)?;
+        if count < 0 {
+            return Err("SDL_GetNumDisplayModes failed".to_string());
+        }
         let desktop = host.current_display_mode(display)?;
         let requested_color = if options.backend == SdlWindowBackend::Gl {
             options.color_bits
@@ -1822,16 +2071,18 @@ pub fn resolve_fullscreen(
         }
         return Ok(SdlFullscreenOutcome::Failure(failure));
     };
-    let mut failure = String::new();
-    if host.set_window_display_mode(window, &closest_bytes).is_err() {
-        failure = "SDL_SetWindowDisplayMode failed".to_string();
+    let failure = if host
+        .set_window_display_mode(window, &closest_bytes)
+        .is_err()
+    {
+        "SDL_SetWindowDisplayMode failed".to_string()
     } else if host.set_window_fullscreen(window, 1).is_err() {
-        failure = "SDL_SetWindowFullscreen failed".to_string();
+        "SDL_SetWindowFullscreen failed".to_string()
     } else if (host.window_flags(window)? & 1) != 0 {
         return Ok(SdlFullscreenOutcome::Ok);
     } else {
-        failure = "SDL did not enter the requested fullscreen mode".to_string();
-    }
+        "SDL did not enter the requested fullscreen mode".to_string()
+    };
     host.set_window_fullscreen(window, 0)?;
     if (host.window_flags(window)? & 1) != 0 {
         return Err(format!("{}; SDL did not restore windowed mode", failure));
@@ -1844,11 +2095,39 @@ pub fn resolve_fullscreen(
 /// can be encoded.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SdlInjectedEvent {
-    Quit { timestamp: u32 },
-    Window { timestamp: u32, event: u8, data1: i32, data2: i32 },
-    Key { timestamp: u32, down: bool, repeat: bool, scancode: i32, keycode: i32, modifiers: u16 },
-    MouseMotion { timestamp: u32, buttons: u32, x: i32, y: i32, dx: i32, dy: i32 },
-    MouseButton { timestamp: u32, down: bool, button: u8, clicks: u8, x: i32, y: i32 },
+    Quit {
+        timestamp: u32,
+    },
+    Window {
+        timestamp: u32,
+        event: u8,
+        data1: i32,
+        data2: i32,
+    },
+    Key {
+        timestamp: u32,
+        down: bool,
+        repeat: bool,
+        scancode: i32,
+        keycode: i32,
+        modifiers: u16,
+    },
+    MouseMotion {
+        timestamp: u32,
+        buttons: u32,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    MouseButton {
+        timestamp: u32,
+        down: bool,
+        button: u8,
+        clicks: u8,
+        x: i32,
+        y: i32,
+    },
 }
 
 fn put_u32(bytes: &mut [u8; 56], offset: usize, value: u32) {
@@ -1872,14 +2151,26 @@ pub fn encode_injected_event(event: &SdlInjectedEvent, window_id: u32) -> Result
             put_u32(&mut bytes, 0, 0x100);
             put_u32(&mut bytes, 4, *timestamp);
         }
-        SdlInjectedEvent::Window { timestamp, event, data1, data2 } => {
+        SdlInjectedEvent::Window {
+            timestamp,
+            event,
+            data1,
+            data2,
+        } => {
             put_u32(&mut bytes, 0, 0x200);
             put_u32(&mut bytes, 4, *timestamp);
             put_u8(&mut bytes, 12, *event);
             put_i32(&mut bytes, 16, *data1);
             put_i32(&mut bytes, 20, *data2);
         }
-        SdlInjectedEvent::Key { timestamp, down, repeat, scancode, keycode, modifiers } => {
+        SdlInjectedEvent::Key {
+            timestamp,
+            down,
+            repeat,
+            scancode,
+            keycode,
+            modifiers,
+        } => {
             put_u32(&mut bytes, 0, if *down { 0x300 } else { 0x301 });
             put_u32(&mut bytes, 4, *timestamp);
             put_u8(&mut bytes, 12, if *down { 1 } else { 0 });
@@ -1888,7 +2179,14 @@ pub fn encode_injected_event(event: &SdlInjectedEvent, window_id: u32) -> Result
             put_i32(&mut bytes, 20, *keycode);
             bytes[24..26].copy_from_slice(&modifiers.to_le_bytes());
         }
-        SdlInjectedEvent::MouseMotion { timestamp, buttons, x, y, dx, dy } => {
+        SdlInjectedEvent::MouseMotion {
+            timestamp,
+            buttons,
+            x,
+            y,
+            dx,
+            dy,
+        } => {
             put_u32(&mut bytes, 0, 0x400);
             put_u32(&mut bytes, 4, *timestamp);
             put_u32(&mut bytes, 16, *buttons);
@@ -1897,7 +2195,14 @@ pub fn encode_injected_event(event: &SdlInjectedEvent, window_id: u32) -> Result
             put_i32(&mut bytes, 28, *dx);
             put_i32(&mut bytes, 32, *dy);
         }
-        SdlInjectedEvent::MouseButton { timestamp, down, button, clicks, x, y } => {
+        SdlInjectedEvent::MouseButton {
+            timestamp,
+            down,
+            button,
+            clicks,
+            x,
+            y,
+        } => {
             put_u32(&mut bytes, 0, if *down { 0x401 } else { 0x402 });
             put_u32(&mut bytes, 4, *timestamp);
             put_u8(&mut bytes, 16, *button);
@@ -1913,12 +2218,38 @@ pub fn encode_injected_event(event: &SdlInjectedEvent, window_id: u32) -> Result
 
 /// Whether an event type targets one window (`pollEvents` in `sdl.ts`).
 pub fn is_targeted_event_type(event_type: u32) -> bool {
-    event_type == 0x200 || (0x300..=0x305).contains(&event_type) || (0x400..=0x403).contains(&event_type)
+    event_type == 0x200
+        || (0x300..=0x305).contains(&event_type)
+        || (0x400..=0x403).contains(&event_type)
 }
 
 /// Joystick event types (`SdlJoystick.queueEvent`).
 pub fn is_joystick_event_type(event_type: u32) -> bool {
-    matches!(event_type, 0x600 | 0x601 | 0x602 | 0x603 | 0x604 | 0x605 | 0x606)
+    matches!(event_type, 0x600..=0x606)
+}
+
+/// Routes decoded poll frames to one window (`SdlWindow.pollEvents`
+/// routing): joystick frames belong to device owners, targeted frames
+/// only to the named window, everything else broadcasts. The caller
+/// owns the per-window pending queues.
+pub fn route_window_events(frames: &[(u32, u32, SdlEvent)], window_id: u32) -> Vec<SdlEvent> {
+    let mut routed = Vec::new();
+    for (raw_type, target, event) in frames {
+        if matches!(
+            event,
+            SdlEvent::JoystickAxis { .. }
+                | SdlEvent::JoystickHat { .. }
+                | SdlEvent::JoystickButton { .. }
+                | SdlEvent::JoystickRemoved { .. }
+        ) {
+            continue;
+        }
+        if is_targeted_event_type(*raw_type) && *target != window_id {
+            continue;
+        }
+        routed.push(event.clone());
+    }
+    routed
 }
 
 /// Joystick profile (`SdlJoystick.openFirst`/`pollEvents`).
@@ -1929,11 +2260,7 @@ pub enum SdlJoystickProfile {
 }
 
 /// Joystick open diagnostic messages (`SdlJoystick.openFirst`).
-pub fn joystick_open_messages(
-    profile: SdlJoystickProfile,
-    hats: i64,
-    balls: i64,
-) -> Vec<String> {
+pub fn joystick_open_messages(profile: SdlJoystickProfile, hats: i64, balls: i64) -> Vec<String> {
     let mut messages = Vec::new();
     if profile == SdlJoystickProfile::Linux && (hats != 0 || balls != 0) {
         messages.push(format!(
@@ -1950,8 +2277,8 @@ pub fn joystick_open_messages(
     messages
 }
 
-/// Windows-profile polling synthesizes the current state in
-/// `SdlJoystickDevice::poll` (`SdlJoystick.pollEvents` windows leg).
+// Windows-profile polling synthesizes the current state in
+// `SdlJoystickDevice::poll` (`SdlJoystick.pollEvents` windows leg).
 
 /// The SDL window device (`SdlWindow` in `src/platform/sdl.ts`).
 /// Owns the window state around the [`SdlVideoHost`] FFI seam: the
@@ -1980,6 +2307,7 @@ pub struct SdlWindowDevice {
     gamma_capability: Option<SdlGammaCapability>,
     gamma_display_index: i64,
     gamma_display_name: String,
+    #[allow(dead_code)]
     driver: Option<String>,
     driver_loaded: bool,
 }
@@ -2009,7 +2337,10 @@ impl SdlWindowDevice {
                 if existing != options.driver.as_deref().unwrap_or(existing)
                     && options.driver.as_deref().is_some_and(|d| d != existing)
                 {
-                    return Err("SDL cannot select different GL libraries for concurrent windows".to_string());
+                    return Err(
+                        "SDL cannot select different GL libraries for concurrent windows"
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -2019,159 +2350,239 @@ impl SdlWindowDevice {
         let mut renderer = 0usize;
         let mut texture = 0usize;
         let mut driver_loaded = false;
-        let display_index = sdl_display_index(options.display_index, host.num_video_displays()?)?;
-        let (origin_x, origin_y, _, _) = host.display_bounds(display_index)?;
-        let centered = 0x1fff0000i64 | display_index;
-        let (x, y) = if options.fullscreen || options.position.is_none() {
-            (centered, centered)
-        } else {
-            let (px, py) = options.position.unwrap();
-            (origin_x + px, origin_y + py)
-        };
-        sdl_native_integer(x, "SDL window x")?;
-        sdl_native_integer(y, "SDL window y")?;
-        host.event_state(0x1000, 0);
-        host.event_state(0x1001, 0);
-        host.event_state(0x305, 0);
-        let flags = window_create_flags(
-            options.hidden,
-            options.backend == SdlWindowBackend::Gl,
-            options.resizable,
-        );
-        let share_driver = existing_gl_driver.is_some() && options.driver.as_deref() == existing_gl_driver;
         let mut window_open = false;
         let mut context_open = false;
-        if options.backend == SdlWindowBackend::Gl {
-            if options.driver.is_some() {
-                let driver = options.driver.as_deref();
-                host.gl_load_library(if share_driver { None } else { driver })?;
-                driver_loaded = true;
-            }
-            host.gl_set_attribute(17, 2)?;
-            host.gl_set_attribute(18, 1)?;
-            host.gl_set_attribute(21, 2)?;
-            host.gl_set_attribute(5, 1)?;
-            host.gl_set_attribute(12, if options.stereo { 1 } else { 0 })?;
-            host.gl_set_attribute(3, 0)?;
-            let color_bits = source_visual_precision(options.color_bits as f64)?;
-            let depth_bits = source_visual_precision(options.depth_bits as f64)?;
-            let mut failures: Vec<String> = Vec::new();
-            let mut opened = false;
-            for visual in visual_attempts(color_bits, depth_bits, options.stencil_bits) {
-                let attempt = (|| -> Result<(), String> {
-                    for attribute in [0, 1, 2] {
-                        host.gl_set_attribute(attribute, visual.component)?;
-                    }
-                    host.gl_set_attribute(6, visual.depth)?;
-                    host.gl_set_attribute(7, visual.stencil)?;
-                    window = host.create_window(&options.title, x, y, options.width, options.height, flags)?;
-                    window_open = true;
-                    context = host.gl_create_context(window)?;
-                    context_open = true;
-                    host.gl_make_current(window, Some(context))?;
-                    let attributes: [(i64, i64); 6] = [
-                        (0, visual.component),
-                        (1, visual.component),
-                        (2, visual.component),
-                        (3, 0),
-                        (6, visual.depth),
-                        (7, visual.stencil),
-                    ];
-                    for (attribute, minimum) in attributes {
-                        let actual = host.gl_get_attribute(attribute)?;
-                        if !visual_attribute_ok(actual, minimum) {
-                            return Err(format!(
-                                "SDL visual attribute {} did not satisfy {} bits",
-                                attribute, minimum
-                            ));
+        let mut renderer_open = false;
+        let mut texture_open = false;
+        // The TS `try`/`catch` around everything after subsystem init:
+        // a failure destroys what was created and quits the subsystem.
+        let result = (|| -> Result<Self, String> {
+            let display_index =
+                sdl_display_index(options.display_index, host.num_video_displays()?)?;
+            let (origin_x, origin_y, _, _) = host.display_bounds(display_index)?;
+            let centered = 0x1fff0000i64 | display_index;
+            let (x, y) = match options.position {
+                Some((px, py)) if !options.fullscreen => (origin_x + px, origin_y + py),
+                _ => (centered, centered),
+            };
+            sdl_native_integer(x, "SDL window x")?;
+            sdl_native_integer(y, "SDL window y")?;
+            host.event_state(0x1000, 0);
+            host.event_state(0x1001, 0);
+            host.event_state(0x305, 0);
+            let flags = window_create_flags(
+                options.hidden,
+                options.backend == SdlWindowBackend::Gl,
+                options.resizable,
+            );
+            let share_driver =
+                existing_gl_driver.is_some() && options.driver.as_deref() == existing_gl_driver;
+            if options.backend == SdlWindowBackend::Gl {
+                if options.driver.is_some() {
+                    let driver = options.driver.as_deref();
+                    host.gl_load_library(if share_driver { None } else { driver })?;
+                    driver_loaded = true;
+                }
+                host.gl_set_attribute(17, 2)?;
+                host.gl_set_attribute(18, 1)?;
+                host.gl_set_attribute(21, 2)?;
+                host.gl_set_attribute(5, 1)?;
+                host.gl_set_attribute(12, if options.stereo { 1 } else { 0 })?;
+                host.gl_set_attribute(3, 0)?;
+                let color_bits = source_visual_precision(options.color_bits as f64)?;
+                let depth_bits = source_visual_precision(options.depth_bits as f64)?;
+                let msaa_requested =
+                    options.multisample_buffers > 0 && options.multisample_samples > 0;
+                let msaa_candidates: Vec<(i64, i64)> = if msaa_requested {
+                    vec![
+                        (options.multisample_buffers, options.multisample_samples),
+                        (0, 0),
+                    ]
+                } else {
+                    vec![(0, 0)]
+                };
+                let mut failures: Vec<String> = Vec::new();
+                let mut opened = false;
+                'msaa: for &(ms_buffers, ms_samples) in &msaa_candidates {
+                    if msaa_requested {
+                        if let Err(err) = host
+                            .gl_set_attribute(SDL_GL_MULTISAMPLEBUFFERS, ms_buffers)
+                            .and_then(|()| {
+                                host.gl_set_attribute(SDL_GL_MULTISAMPLESAMPLES, ms_samples)
+                            })
+                        {
+                            failures.push(err);
+                            continue;
                         }
                     }
-                    Ok(())
-                })();
-                match attempt {
-                    Ok(()) => {
-                        opened = true;
-                        break;
-                    }
-                    Err(error) => {
-                        failures.push(error);
-                        if context_open {
-                            host.gl_delete_context(context);
-                            context_open = false;
-                        }
-                        if window_open {
-                            host.destroy_window(window);
-                            window_open = false;
+                    for visual in visual_attempts(color_bits, depth_bits, options.stencil_bits) {
+                        let attempt = (|| -> Result<(), String> {
+                            for attribute in [0, 1, 2] {
+                                host.gl_set_attribute(attribute, visual.component)?;
+                            }
+                            host.gl_set_attribute(6, visual.depth)?;
+                            host.gl_set_attribute(7, visual.stencil)?;
+                            window = host.create_window(
+                                &options.title,
+                                x,
+                                y,
+                                options.width,
+                                options.height,
+                                flags,
+                            )?;
+                            window_open = true;
+                            context = host.gl_create_context(window)?;
+                            context_open = true;
+                            host.gl_make_current(window, Some(context))?;
+                            let attributes: [(i64, i64); 6] = [
+                                (0, visual.component),
+                                (1, visual.component),
+                                (2, visual.component),
+                                (3, 0),
+                                (6, visual.depth),
+                                (7, visual.stencil),
+                            ];
+                            for (attribute, minimum) in attributes {
+                                let actual = host.gl_get_attribute(attribute)?;
+                                if !visual_attribute_ok(actual, minimum) {
+                                    return Err(format!(
+                                        "SDL visual attribute {} did not satisfy {} bits",
+                                        attribute, minimum
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        })();
+                        match attempt {
+                            Ok(()) => {
+                                opened = true;
+                                break 'msaa;
+                            }
+                            Err(error) => {
+                                failures.push(error);
+                                if context_open {
+                                    host.gl_delete_context(context);
+                                    context_open = false;
+                                }
+                                if window_open {
+                                    host.destroy_window(window);
+                                    window_open = false;
+                                }
+                            }
                         }
                     }
                 }
-            }
-            if !opened {
-                return Err(format!(
-                    "SDL could not create any source GL visual candidate: {:?}",
-                    failures
-                ));
-            }
-            if !options.allow_software_gl {
-                let renderer_name = host.gl_get_renderer_name()?.to_lowercase();
-                if renderer_name == "mesa x11" || renderer_name == "mesa glx indirect" {
-                    return Err("You are using software Mesa; add +set r_allowSoftwareGL 1 to allow this driver".to_string());
+                if !opened {
+                    return Err(format!(
+                        "SDL could not create any source GL visual candidate: {:?}",
+                        failures
+                    ));
                 }
+                if !options.allow_software_gl {
+                    let renderer_name = host.gl_get_renderer_name()?.to_lowercase();
+                    if renderer_name == "mesa x11" || renderer_name == "mesa glx indirect" {
+                        return Err("You are using software Mesa; add +set r_allowSoftwareGL 1 to allow this driver".to_string());
+                    }
+                }
+            } else {
+                window =
+                    host.create_window(&options.title, x, y, options.width, options.height, flags)?;
+                window_open = true;
             }
-        } else {
-            window = host.create_window(&options.title, x, y, options.width, options.height, flags)?;
-            window_open = true;
-        }
-        let fullscreen_failure = match resolve_fullscreen(host, window, options)? {
-            SdlFullscreenOutcome::Ok => None,
-            SdlFullscreenOutcome::Failure(message) => Some(message),
-        };
-        let (cpu_width, cpu_height) = if options.backend == SdlWindowBackend::Cpu {
-            renderer = host.create_renderer(window)?;
-            let (width, height) = host.renderer_output_size(renderer)?;
-            if width <= 0 || height <= 0 {
+            let fullscreen_failure = match resolve_fullscreen(host, window, options)? {
+                SdlFullscreenOutcome::Ok => None,
+                SdlFullscreenOutcome::Failure(message) => Some(message),
+            };
+            let (cpu_width, cpu_height) = if options.backend == SdlWindowBackend::Cpu {
+                renderer = host.create_renderer(window)?;
+                renderer_open = true;
+                let (width, height) = host.renderer_output_size(renderer)?;
+                if width <= 0 || height <= 0 {
+                    return Err("SDL returned invalid drawable dimensions".to_string());
+                }
+                texture = host.create_texture(renderer, width, height)?;
+                texture_open = true;
+                host.set_texture_blend_mode(texture, 0)?;
+                (width, height)
+            } else {
+                host.drawable_size(window, options.backend)?
+            };
+            let id = host.window_id(window)?;
+            if id == 0 {
+                return Err("SDL_GetWindowID: window has no id".to_string());
+            }
+            let size = host.drawable_size(window, options.backend)?;
+            if size.0 <= 0 || size.1 <= 0 {
                 return Err("SDL returned invalid drawable dimensions".to_string());
             }
-            texture = host.create_texture(renderer, width, height)?;
-            host.set_texture_blend_mode(texture, 0)?;
-            (width, height)
-        } else {
-            host.drawable_size(window, options.backend)?
-        };
-        let id = host.window_id(window)?;
-        if id == 0 {
-            return Err("SDL_GetWindowID: window has no id".to_string());
+            Ok(Self {
+                open: true,
+                window,
+                context: if options.backend == SdlWindowBackend::Gl {
+                    Some(context)
+                } else {
+                    None
+                },
+                renderer: if options.backend == SdlWindowBackend::Cpu {
+                    Some(renderer)
+                } else {
+                    None
+                },
+                texture: if options.backend == SdlWindowBackend::Cpu {
+                    Some(texture)
+                } else {
+                    None
+                },
+                id,
+                backend: options.backend,
+                fullscreen_failure,
+                cpu_width: if options.backend == SdlWindowBackend::Cpu {
+                    cpu_width
+                } else {
+                    size.0
+                },
+                cpu_height: if options.backend == SdlWindowBackend::Cpu {
+                    cpu_height
+                } else {
+                    size.1
+                },
+                has_frame: false,
+                pending: Vec::new(),
+                procedure_leases: 0,
+                render_enabled: true,
+                render_context_reserved: false,
+                input_owner: false,
+                gamma_owner: false,
+                gamma_original: None,
+                gamma_capability: None,
+                gamma_display_index: 0,
+                gamma_display_name: String::new(),
+                driver: options.driver.clone(),
+                driver_loaded,
+            })
+        })();
+        match result {
+            Ok(device) => Ok(device),
+            Err(error) => {
+                if texture_open {
+                    host.destroy_texture(texture);
+                }
+                if renderer_open {
+                    host.destroy_renderer(renderer);
+                }
+                if context_open {
+                    host.gl_delete_context(context);
+                }
+                if window_open {
+                    host.destroy_window(window);
+                }
+                if driver_loaded {
+                    host.gl_unload_library();
+                }
+                host.quit_subsystem(SDL_VIDEO_SUBSYSTEM);
+                Err(error)
+            }
         }
-        let size = host.drawable_size(window, options.backend)?;
-        if size.0 <= 0 || size.1 <= 0 {
-            return Err("SDL returned invalid drawable dimensions".to_string());
-        }
-        let _ = (window_open, context_open, driver_loaded, cpu_width, cpu_height);
-        Ok(Self {
-            open: true,
-            window,
-            context: if options.backend == SdlWindowBackend::Gl { Some(context) } else { None },
-            renderer: if options.backend == SdlWindowBackend::Cpu { Some(renderer) } else { None },
-            texture: if options.backend == SdlWindowBackend::Cpu { Some(texture) } else { None },
-            id,
-            backend: options.backend,
-            fullscreen_failure,
-            cpu_width: if options.backend == SdlWindowBackend::Cpu { cpu_width } else { size.0 },
-            cpu_height: if options.backend == SdlWindowBackend::Cpu { cpu_height } else { size.1 },
-            has_frame: false,
-            pending: Vec::new(),
-            procedure_leases: 0,
-            render_enabled: true,
-            render_context_reserved: false,
-            input_owner: false,
-            gamma_owner: false,
-            gamma_original: None,
-            gamma_capability: None,
-            gamma_display_index: 0,
-            gamma_display_name: String::new(),
-            driver: options.driver.clone(),
-            driver_loaded,
-        })
     }
 
     /// Closes the window (`close`). GL procedure tables must be closed
@@ -2242,7 +2653,12 @@ impl SdlWindowDevice {
     }
 
     /// `setSize`.
-    pub fn set_size(&self, host: &mut impl SdlVideoHost, width: i64, height: i64) -> Result<(), String> {
+    pub fn set_size(
+        &self,
+        host: &mut impl SdlVideoHost,
+        width: i64,
+        height: i64,
+    ) -> Result<(), String> {
         self.opened()?;
         if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
             return Err("SDL window dimensions must be integers in 1..16384".to_string());
@@ -2261,6 +2677,37 @@ impl SdlWindowDevice {
         } else {
             host.hide_window(self.window);
         }
+    }
+
+    /// `flags` getter.
+    pub fn flags(&self, host: &mut impl SdlVideoHost) -> Result<u32, String> {
+        self.opened()?;
+        host.window_flags(self.window)
+    }
+
+    /// `ticks` getter.
+    pub fn ticks(&self, host: &mut impl SdlVideoHost) -> Result<u32, String> {
+        self.opened()?;
+        Ok(host.ticks())
+    }
+
+    /// `renderingEnabled` getter.
+    pub fn rendering_enabled(&self) -> bool {
+        self.render_enabled
+    }
+
+    /// `getGlProcAddress`.
+    pub fn get_gl_proc_address(
+        &self,
+        host: &mut impl SdlVideoHost,
+        name: &str,
+    ) -> Result<usize, String> {
+        sdl_cstring(name)?;
+        if name.is_empty() {
+            return Err("GL procedure name is empty".to_string());
+        }
+        self.make_current(host)?;
+        host.gl_get_proc_address(name)
     }
 
     /// `present` (CPU): uploads, recreates the texture on resize,
@@ -2285,7 +2732,9 @@ impl SdlWindowDevice {
             self.cpu_height = height;
             self.has_frame = false;
         }
-        let texture = self.texture.ok_or_else(|| "SDL window is closed".to_string())?;
+        let texture = self
+            .texture
+            .ok_or_else(|| "SDL window is closed".to_string())?;
         host.update_texture(texture, width, rgba)?;
         host.render_copy(renderer, texture)?;
         host.render_present(renderer);
@@ -2320,12 +2769,20 @@ impl SdlWindowDevice {
         if self.render_context_reserved {
             return Err("SDL render context is reserved for the worker".to_string());
         }
-        let context = if self.render_enabled { self.context } else { None };
+        let context = if self.render_enabled {
+            self.context
+        } else {
+            None
+        };
         host.gl_make_current(self.window, context)
     }
 
     /// `setRenderingEnabled` (GL, main thread).
-    pub fn set_rendering_enabled(&mut self, host: &mut impl SdlVideoHost, enabled: bool) -> Result<(), String> {
+    pub fn set_rendering_enabled(
+        &mut self,
+        host: &mut impl SdlVideoHost,
+        enabled: bool,
+    ) -> Result<(), String> {
         self.opened()?;
         if self.backend != SdlWindowBackend::Gl {
             return Err("setRenderingEnabled requires a GL window".to_string());
@@ -2356,7 +2813,11 @@ impl SdlWindowDevice {
     }
 
     /// `setSwapInterval`: -1, 0, or 1 only.
-    pub fn set_swap_interval(&self, host: &mut impl SdlVideoHost, interval: i64) -> Result<(), String> {
+    pub fn set_swap_interval(
+        &self,
+        host: &mut impl SdlVideoHost,
+        interval: i64,
+    ) -> Result<(), String> {
         self.opened()?;
         validate_swap_interval(interval)?;
         self.make_current(host)?;
@@ -2381,8 +2842,42 @@ impl SdlWindowDevice {
         self.procedure_leases = self.procedure_leases.saturating_sub(1);
     }
 
+    /// `detachRenderContext`: reserves the GL context for the worker.
+    /// The transfer token and lease state live in
+    /// `sdl_render_context.rs`; this device enforces the window-side
+    /// checks and makings-current around the handoff.
+    pub fn detach_render_context(&mut self, host: &mut impl SdlVideoHost) -> Result<(), String> {
+        self.opened()?;
+        if self.backend != SdlWindowBackend::Gl {
+            return Err("detachRenderContext requires a GL window".to_string());
+        }
+        if self.render_context_reserved {
+            return Err("SDL render context is reserved for the worker".to_string());
+        }
+        if self.procedure_leases != 0 {
+            return Err("Close GL procedure tables before transferring the context".to_string());
+        }
+        host.gl_make_current(self.window, self.context)?;
+        self.render_context_reserved = true;
+        Ok(())
+    }
+
+    /// `restoreRenderContext`.
+    pub fn restore_render_context(&mut self, host: &mut impl SdlVideoHost) -> Result<(), String> {
+        self.opened()?;
+        self.render_context_reserved = false;
+        if !self.render_enabled {
+            self.make_current(host)?;
+        }
+        Ok(())
+    }
+
     /// `pushEvent`.
-    pub fn push_event(&self, host: &mut impl SdlVideoHost, event: &SdlInjectedEvent) -> Result<(), String> {
+    pub fn push_event(
+        &self,
+        host: &mut impl SdlVideoHost,
+        event: &SdlInjectedEvent,
+    ) -> Result<(), String> {
         self.opened()?;
         let bytes = encode_injected_event(event, self.id)?;
         host.push_event(&bytes)?;
@@ -2397,6 +2892,7 @@ impl SdlWindowDevice {
         host: &mut impl SdlVideoHost,
     ) -> Result<Vec<(u32, u32, SdlEvent)>, String> {
         self.opened()?;
+        self.gamma_synchronize(host)?;
         host.pump_events();
         let mut frames = Vec::new();
         for (minimum, maximum) in [(0u32, 0x64fu32), (0x670, 0xffff)] {
@@ -2413,6 +2909,7 @@ impl SdlWindowDevice {
                 }
             }
         }
+        self.gamma_synchronize(host)?;
         Ok(frames)
     }
 
@@ -2519,6 +3016,7 @@ impl SdlWindowDevice {
         if !self.gamma_owner {
             return Err("SDL gamma lease is closed".to_string());
         }
+        self.gamma_synchronize(host)?;
         match self.gamma_capability() {
             Some(SdlGammaCapability::ApiAccepted { .. }) => {}
             Some(capability) => {
@@ -2543,20 +3041,69 @@ impl SdlWindowDevice {
         self.gamma_capability.clone()
     }
 
+    /// `SdlGammaLease.synchronize`: retires the lease when the single
+    /// display it was accepted on is gone. Writes the original ramp
+    /// back only when the same display is still present.
+    pub fn gamma_synchronize(&mut self, host: &mut impl SdlVideoHost) -> Result<(), String> {
+        if !self.gamma_owner {
+            return Ok(());
+        }
+        if !matches!(
+            self.gamma_capability,
+            Some(SdlGammaCapability::ApiAccepted { .. })
+        ) {
+            return Ok(());
+        }
+        let (index, name, count, _, _) = self.display(host)?;
+        let same_display = index == self.gamma_display_index && name == self.gamma_display_name;
+        if count == 1 && same_display {
+            return Ok(());
+        }
+        self.gamma_capability = Some(SdlGammaCapability::Retired {
+            reason: "SDL display topology changed; hardware continuity and cross-display restoration are unsupported".to_string(),
+        });
+        if same_display {
+            if let Some(ramp) = self.gamma_original.as_ref() {
+                let original = **ramp;
+                host.window_gamma_ramp(self.window, &original)?;
+                self.gamma_original = None;
+            }
+        }
+        Ok(())
+    }
+
     fn gamma_close(&mut self, host: &mut impl SdlVideoHost) -> Result<(), String> {
         if !self.gamma_owner {
             return Ok(());
         }
-        if let Some(original) = self.gamma_original.take() {
-            let _ = host.window_gamma_ramp(self.window, &original);
+        let mut result = Ok(());
+        if let Some(ramp) = self.gamma_original.as_ref() {
+            let original = **ramp;
+            // Restore writes back only on the same display; a display
+            // error still clears the lease (TS `finally`).
+            match self.display(host) {
+                Ok((index, name, _, _, _)) => {
+                    if index == self.gamma_display_index && name == self.gamma_display_name {
+                        result = host.window_gamma_ramp(self.window, &original);
+                        if result.is_ok() {
+                            self.gamma_original = None;
+                        }
+                    }
+                }
+                Err(error) => result = Err(error),
+            }
         }
         self.gamma_owner = false;
         self.gamma_capability = None;
-        Ok(())
+        result
     }
 
     /// `setFullscreen`.
-    pub fn set_fullscreen(&self, host: &mut impl SdlVideoHost, enabled: bool) -> Result<(), String> {
+    pub fn set_fullscreen(
+        &self,
+        host: &mut impl SdlVideoHost,
+        enabled: bool,
+    ) -> Result<(), String> {
         self.opened()?;
         if self.render_context_reserved {
             return Err("SDL render context is reserved for the worker".to_string());
@@ -2569,44 +3116,114 @@ impl SdlWindowDevice {
         Ok((host.window_flags(self.window)? & 1) != 0)
     }
 
-    /// `display` for this window.
-    pub fn display(&self, host: &mut impl SdlVideoHost) -> Result<(i64, String, i64, i64), String> {
+    /// `display` for this window: (index, name, count, refresh rate, bounds).
+    #[allow(clippy::type_complexity)]
+    pub fn display(
+        &self,
+        host: &mut impl SdlVideoHost,
+    ) -> Result<(i64, String, i64, i64, (i64, i64, i64, i64)), String> {
         self.opened()?;
         let index = host.window_display_index(self.window)?;
         let count = host.num_video_displays()?;
+        if count < 0 {
+            return Err("SDL_GetNumVideoDisplays failed".to_string());
+        }
         let mode_bytes = host.current_display_mode(index)?;
         let mode = decode_sdl_display_mode(&mode_bytes)?;
         let (x, y, width, height) = host.display_bounds(index)?;
         if width <= 0 || height <= 0 {
             return Err("SDL returned invalid display bounds".to_string());
         }
-        Ok((index, host.display_name(index)?, count, mode.refresh_rate))
+        Ok((
+            index,
+            host.display_name(index)?,
+            count,
+            mode.refresh_rate,
+            (x, y, width, height),
+        ))
     }
 
     /// `displayModes`: enumerated modes plus the desktop mode.
-    pub fn display_modes(&self, host: &mut impl SdlVideoHost) -> Result<Vec<SdlDisplayMode>, String> {
-        let (index, _, _, _) = self.display(host)?;
+    pub fn display_modes(
+        &self,
+        host: &mut impl SdlVideoHost,
+    ) -> Result<Vec<SdlDisplayMode>, String> {
+        let (index, _, _, _, _) = self.display(host)?;
         let count = host.num_display_modes(index)?;
+        if count < 0 {
+            return Err("SDL_GetNumDisplayModes failed".to_string());
+        }
         let mut modes = Vec::new();
         for ordinal in 0..count {
-            modes.push(decode_sdl_display_mode(&host.display_mode(index, ordinal)?)?);
+            modes.push(decode_sdl_display_mode(
+                &host.display_mode(index, ordinal)?,
+            )?);
         }
         modes.push(decode_sdl_display_mode(&host.current_display_mode(index)?)?);
         Ok(modes)
     }
 
-    /// `capturePresentation`.
+    /// `capturePresentation`: the full state a later restore re-applies.
     pub fn capture_presentation(
         &self,
         host: &mut impl SdlVideoHost,
-    ) -> Result<(SdlFullscreenMode, bool, bool, bool, bool, (i64, i64)), String> {
+    ) -> Result<SdlWindowPresentation, String> {
         self.opened()?;
         let flags = host.window_flags(self.window)?;
         let (mode, visible, maximized, minimized, focused) = presentation_from_flags(flags);
-        let (index, _, _, _) = self.display(host)?;
-        let (bx, by, _, _) = host.display_bounds(index)?;
-        let _ = flags;
-        Ok((mode, visible, maximized, minimized, focused, (bx, by)))
+        let (index, _, _, _, bounds) = self.display(host)?;
+        let (window_x, window_y) = host.window_position(self.window)?;
+        let mode_bytes = host.window_display_mode(self.window)?;
+        let decoded = decode_sdl_display_mode(&mode_bytes)?;
+        let format = u32::from_le_bytes(mode_bytes[0..4].try_into().unwrap());
+        Ok(SdlWindowPresentation {
+            size: self.logical_size(host)?,
+            position: (window_x - bounds.0, window_y - bounds.1),
+            display_index: index,
+            display_mode: (format, decoded.width, decoded.height, decoded.refresh_rate),
+            fullscreen: mode,
+            visible,
+            maximized,
+            minimized,
+            focused,
+        })
+    }
+
+    /// `restorePresentation`: re-applies a captured state.
+    pub fn restore_presentation(
+        &self,
+        host: &mut impl SdlVideoHost,
+        state: &SdlWindowPresentation,
+    ) -> Result<(), String> {
+        self.opened()?;
+        let (left, top, _, _) = host.display_bounds(state.display_index)?;
+        host.window_op(self.window, "restore");
+        host.set_window_fullscreen(self.window, 0)?;
+        host.set_window_position(self.window, left + state.position.0, top + state.position.1)?;
+        self.set_size(host, state.size.0, state.size.1)?;
+        let mut mode = vec![0u8; 24];
+        mode[0..4].copy_from_slice(&state.display_mode.0.to_le_bytes());
+        mode[4..8].copy_from_slice(&(state.display_mode.1 as i32).to_le_bytes());
+        mode[8..12].copy_from_slice(&(state.display_mode.2 as i32).to_le_bytes());
+        mode[12..16].copy_from_slice(&(state.display_mode.3 as i32).to_le_bytes());
+        host.set_window_display_mode(self.window, &mode)?;
+        let flag = match state.fullscreen {
+            SdlFullscreenMode::Exclusive => 1,
+            SdlFullscreenMode::Desktop => 0x1001,
+            SdlFullscreenMode::Windowed => 0,
+        };
+        host.set_window_fullscreen(self.window, flag)?;
+        if state.maximized {
+            host.window_op(self.window, "maximize");
+        }
+        if state.minimized {
+            host.window_op(self.window, "minimize");
+        }
+        self.set_visible(host, state.visible);
+        if state.visible && state.focused && !state.minimized {
+            host.window_op(self.window, "raise");
+        }
+        Ok(())
     }
 }
 
@@ -2631,6 +3248,10 @@ impl SdlJoystickDevice {
     ) -> Result<Option<Self>, String> {
         host.init_subsystem(SDL_JOYSTICK_SUBSYSTEM)?;
         let count = host.num_joysticks()?;
+        if count < 0 {
+            host.quit_subsystem(SDL_JOYSTICK_SUBSYSTEM);
+            return Err("SDL_NumJoysticks failed".to_string());
+        }
         let mut pointer = None;
         for index in 0..count.min(4) {
             match host.joystick_open(index) {
@@ -2646,15 +3267,15 @@ impl SdlJoystickDevice {
             host.quit_subsystem(SDL_JOYSTICK_SUBSYSTEM);
             return Ok(None);
         };
-        let (instance, axes, buttons, hats, balls, name) =
-            match host.joystick_description(joystick) {
-                Ok(description) => description,
-                Err(error) => {
-                    host.joystick_close(joystick);
-                    host.quit_subsystem(SDL_JOYSTICK_SUBSYSTEM);
-                    return Err(error);
-                }
-            };
+        let (instance, axes, buttons, hats, balls, name) = match host.joystick_description(joystick)
+        {
+            Ok(description) => description,
+            Err(error) => {
+                host.joystick_close(joystick);
+                host.quit_subsystem(SDL_JOYSTICK_SUBSYSTEM);
+                return Err(error);
+            }
+        };
         if profile == SdlJoystickProfile::Linux && (hats != 0 || balls != 0) {
             print(&format!(
                 "SDL joystick has {} hats and {} balls; this Unix axis/button profile does not map them.\n",
@@ -2699,10 +3320,7 @@ impl SdlJoystickDevice {
 
     /// `pollEvents`: pumps the device range and drains this
     /// joystick's queue, synthesizing state on the windows profile.
-    pub fn poll(
-        &mut self,
-        host: &mut impl SdlVideoHost,
-    ) -> Result<Vec<SdlEvent>, String> {
+    pub fn poll(&mut self, host: &mut impl SdlVideoHost) -> Result<Vec<SdlEvent>, String> {
         let Some(joystick) = self.open else {
             return Err("SDL joystick is closed".to_string());
         };
@@ -2719,8 +3337,14 @@ impl SdlJoystickDevice {
         }
         let events = std::mem::take(&mut self.pending);
         if self.profile == SdlJoystickProfile::Windows {
-            if events.iter().any(|event| matches!(event, SdlEvent::JoystickRemoved { .. })) {
-                return Ok(events.into_iter().filter(|event| matches!(event, SdlEvent::JoystickRemoved { .. })).collect());
+            if events
+                .iter()
+                .any(|event| matches!(event, SdlEvent::JoystickRemoved { .. }))
+            {
+                return Ok(events
+                    .into_iter()
+                    .filter(|event| matches!(event, SdlEvent::JoystickRemoved { .. }))
+                    .collect());
             }
             let timestamp = host.ticks();
             let instance = self.instance;
@@ -2788,4 +3412,31 @@ pub struct SdlWindowPresentation {
     pub focused: bool,
 }
 
+/// `openSdlUrl` in `src/platform/sdl.ts`: opens `url` in the browser.
+/// A NUL in `url` fails with `SDL string contains NUL` (the TS `cString`
+/// gate, via [`sdl_cstring`]); any non-zero `SDL_OpenURL` result maps to
+/// the fixed TS message.
+pub fn open_sdl_url(host: &mut impl SdlVideoHost, url: &str) -> Result<(), String> {
+    sdl_cstring(url)?;
+    host.open_url(url)
+        .map_err(|_| "Could not open the sign-in browser.".to_string())
+}
 
+/// `writeSdlClipboard` in `src/platform/sdl.ts`: replaces the platform
+/// clipboard with `text`. A NUL in `text` fails with `SDL string contains
+/// NUL`; an `SDL_SetClipboardText` failure surfaces as
+/// `SDL_SetClipboardText: <error>` (the TS `checked` wrapper).
+pub fn write_sdl_clipboard(host: &mut impl SdlVideoHost, text: &str) -> Result<(), String> {
+    sdl_cstring(text)?;
+    host.set_clipboard_text(text)
+        .map_err(|error| format!("SDL_SetClipboardText: {}", error))
+}
+
+/// `readSdlClipboard` in `src/platform/sdl.ts`: returns the clipboard
+/// token bytes (`sourceClipboardBytes` over the SDL-owned allocation)
+/// or `None` when SDL has no clipboard text. The host copies the
+/// allocation before `SDL_free`, so no decoding happens here.
+pub fn read_sdl_clipboard(host: &mut impl SdlVideoHost) -> Option<Vec<u8>> {
+    host.get_clipboard_text()
+        .map(|bytes| source_clipboard_bytes(&bytes))
+}

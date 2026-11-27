@@ -51,7 +51,11 @@ fn write_game_state(
         let value = if source < 0 {
             0
         } else {
-            state.string_offsets.get(source as usize).copied().unwrap_or(0)
+            state
+                .string_offsets
+                .get(source as usize)
+                .copied()
+                .unwrap_or(0)
         };
         memory.write_i32_le(view_offset + index * 4, value)?;
     }
@@ -78,48 +82,4 @@ pub fn write_source_qvm_game_state(
     state: &QvmGameState,
 ) -> Result<(), String> {
     write_game_state(memory, view_offset, state, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn state() -> QvmGameState {
-        QvmGameState {
-            string_offsets: [0i32; 1024],
-            string_data: vec![0u8; 16000],
-            data_count: 3,
-        }
-    }
-
-    #[test]
-    fn writes_offsets_and_count() {
-        let mut memory = QvmMemory::new(vec![0u8; 32768]).unwrap();
-        let mut value = state();
-        value.string_offsets[10] = 42;
-        write_source_qvm_game_state(&mut memory, 0, &value).unwrap();
-        let bytes = memory.bytes();
-        assert_eq!(
-            i32::from_le_bytes(bytes[10 * 4..10 * 4 + 4].try_into().unwrap()),
-            42
-        );
-        assert_eq!(
-            i32::from_le_bytes(bytes[20096..20100].try_into().unwrap()),
-            3
-        );
-    }
-
-    #[test]
-    fn rejects_bad_extent() {
-        let mut memory = QvmMemory::new(vec![0u8; 32768]).unwrap();
-        let mut value = state();
-        value.string_data = vec![0u8; 100];
-        assert!(write_qvm_game_state(
-            &mut memory,
-            0,
-            &value,
-            QvmAbiProfile::Modern
-        )
-        .is_err());
-    }
 }

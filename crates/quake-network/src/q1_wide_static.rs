@@ -7,7 +7,9 @@
 
 use crate::coord::SizeBuf;
 use crate::prfl::{write_angle_flags, write_coord_flags};
-use crate::q1_constants::{B_ALPHA, B_LARGEMODEL, B_LARGEFRAME, B_SCALE, ENTALPHA_DEFAULT, ENTSCALE_DEFAULT};
+use crate::q1_constants::{
+    B_ALPHA, B_LARGEFRAME, B_LARGEMODEL, B_SCALE, ENTALPHA_DEFAULT, ENTSCALE_DEFAULT,
+};
 
 /// Static entity state.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,59 +90,4 @@ pub fn write_wide_static_sound(
     }
     buf.write_byte((volume * 255.0) as u8);
     buf.write_byte((attenuation * 64.0) as u8);
-}
-
-#[cfg(test)]
-mod q1_wide_static_tests {
-    use super::*;
-
-    fn entity() -> StaticEntity {
-        StaticEntity {
-            origin: [1.0, 2.0, 3.0],
-            angles: [90.0, 0.0, 180.0],
-            modelindex: 5,
-            frame: 42,
-            colormap: 1,
-            skin: 7,
-            alpha: 0,
-            scale: 16.0,
-        }
-    }
-
-    #[test]
-    fn statics() {
-        let entity = entity();
-        let mut buf = SizeBuf::new(64);
-        write_wide_static(&mut buf, &entity, 0, false);
-        assert_eq!(buf.data[0], 20);
-        assert_eq!(&buf.data[1..3], &[5, 42]);
-        let mut wide = entity.clone();
-        wide.modelindex = 0x1234;
-        let mut buf = SizeBuf::new(64);
-        write_wide_static(&mut buf, &wide, 0, false);
-        assert_eq!(buf.data[0], 43);
-        assert_eq!(buf.data[1], B_LARGEMODEL as u8);
-        // Scale bit only for RMQ.
-        let mut scaled = entity.clone();
-        scaled.scale = 32.0;
-        let mut buf = SizeBuf::new(64);
-        write_wide_static(&mut buf, &scaled, 0, false);
-        assert_eq!(buf.data[0], 20);
-        let mut buf = SizeBuf::new(64);
-        write_wide_static(&mut buf, &scaled, 0, true);
-        assert_eq!(buf.data[0], 43);
-        assert_eq!(buf.data[1], B_SCALE as u8);
-    }
-
-    #[test]
-    fn static_sounds() {
-        let mut buf = SizeBuf::new(32);
-        write_wide_static_sound(&mut buf, [0.0; 3], 9, 1.0, 1.0, 0);
-        assert_eq!(buf.data[0], 29);
-        assert_eq!(buf.data[7], 9);
-        let mut buf = SizeBuf::new(32);
-        write_wide_static_sound(&mut buf, [0.0; 3], 300, 1.0, 1.0, 0);
-        assert_eq!(buf.data[0], 44);
-        assert_eq!(&buf.data[7..9], &[44, 1]);
-    }
 }

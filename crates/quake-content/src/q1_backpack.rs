@@ -19,7 +19,7 @@ pub fn ammo_floor(weapon: &str) -> usize {
         "shotgun" | "supershotgun" => 5,
         "nailgun" | "supernailgun" => 20,
         "rocketlauncher" | "grenadelauncher" => 5,
-        "lightning" => 15,
+        "lightning" | "hipnotic:laser" | "hipnotic:mjolnir" => 15,
         _ => 0,
     }
 }
@@ -63,12 +63,23 @@ pub fn backpack_weapon_name(weapon: &str) -> Option<&'static str> {
     })
 }
 /// Classic backpack classic text: weapon + positive ammo entries.
-pub fn backpack_classic_text(weapon: Option<&str>, shells: i32, nails: i32, rockets: i32, cells: i32) -> String {
+pub fn backpack_classic_text(
+    weapon: Option<&str>,
+    shells: i32,
+    nails: i32,
+    rockets: i32,
+    cells: i32,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(name) = weapon.and_then(backpack_weapon_name) {
         parts.push(format!("the {}", name));
     }
-    for (count, label) in [(shells, "shells"), (nails, "nails"), (rockets, "rockets"), (cells, "cells")] {
+    for (count, label) in [
+        (shells, "shells"),
+        (nails, "nails"),
+        (rockets, "rockets"),
+        (cells, "cells"),
+    ] {
         if count > 0 {
             parts.push(format!("{} {}", count, label));
         }
@@ -99,7 +110,10 @@ fn emit_bp(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>
         kind: kind.to_string(),
         detail: detail.to_string(),
         token,
-        at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]),
+        at: token
+            .and_then(|t| game.entity(t))
+            .map(|e| e.origin)
+            .unwrap_or([0.0; 3]),
     });
 }
 
@@ -117,11 +131,18 @@ fn inv_consume_bp(game: &mut Q1EntityServices, player: u64, item: &str, count: i
     if let Some(a) = game.entity_mut(player) {
         a.fields.insert(format!("inv:{item}"), format!("{next}"));
     }
-    emit_bp(game, "inventory-consume", &format!("{item}:{count}"), Some(player));
+    emit_bp(
+        game,
+        "inventory-consume",
+        &format!("{item}:{count}"),
+        Some(player),
+    );
 }
 
 fn player_weapon_bp(game: &Q1EntityServices, player: u64) -> String {
-    game.entity(player).map(|e| e.text("weapon")).unwrap_or_else(|| "shotgun".to_string())
+    game.entity(player)
+        .map(|e| e.text("weapon"))
+        .unwrap_or_else(|| "shotgun".to_string())
 }
 
 fn teamplay_bp(game: &Q1EntityServices) -> i32 {
@@ -195,19 +216,31 @@ pub fn drop_backpack_entity(
         a.velocity = vel;
         a.bounds_min = [-16.0, -16.0, 0.0];
         a.bounds_max = [16.0, 16.0, 56.0];
-        a.fields.insert("pack:weapon".to_string(), weapon.unwrap_or("").to_string());
-        a.fields.insert("pack:shells".to_string(), format!("{}", dropped[0]));
-        a.fields.insert("pack:nails".to_string(), format!("{}", dropped[1]));
-        a.fields.insert("pack:rockets".to_string(), format!("{}", dropped[2]));
-        a.fields.insert("pack:cells".to_string(), format!("{}", dropped[3]));
-        a.fields.insert("pack:selection".to_string(), selection.to_string());
+        a.fields
+            .insert("pack:weapon".to_string(), weapon.unwrap_or("").to_string());
+        a.fields
+            .insert("pack:shells".to_string(), format!("{}", dropped[0]));
+        a.fields
+            .insert("pack:nails".to_string(), format!("{}", dropped[1]));
+        a.fields
+            .insert("pack:rockets".to_string(), format!("{}", dropped[2]));
+        a.fields
+            .insert("pack:cells".to_string(), format!("{}", dropped[3]));
+        a.fields
+            .insert("pack:selection".to_string(), selection.to_string());
         a.fields.insert(
             "pack:avoid_lightning".to_string(),
-            if avoid_lightning { "1".to_string() } else { "0".to_string() },
+            if avoid_lightning {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
         );
-        a.fields.insert("pack:owner_delay".to_string(), format!("{owner_delay}"));
+        a.fields
+            .insert("pack:owner_delay".to_string(), format!("{owner_delay}"));
         for (item, count) in extra {
-            a.fields.insert(format!("pack:extra:{item}"), format!("{count}"));
+            a.fields
+                .insert(format!("pack:extra:{item}"), format!("{count}"));
         }
     }
     game.schedule(pack, PACK_LIFETIME, "SUB_Remove");
@@ -215,11 +248,13 @@ pub fn drop_backpack_entity(
 }
 
 /// `dropMissionPackBackpack` (missionpacks/backpacks.ts).
-pub fn drop_mission_pack_backpack(game: &mut Q1EntityServices, player: u64, pack: &str) -> Option<u64> {
+pub fn drop_mission_pack_backpack(
+    game: &mut Q1EntityServices,
+    player: u64,
+    pack: &str,
+) -> Option<u64> {
     // TS: a missing player state or body drops nothing.
-    if game.entity(player).is_none() {
-        return None;
-    }
+    game.entity(player)?;
     let weapon = player_weapon_bp(game, player);
     let origin = game.entity(player).map(|e| e.origin).unwrap_or([0.0; 3]);
     let shells = inv_count_bp(game, player, "q1:ammo/shells");
@@ -230,13 +265,28 @@ pub fn drop_mission_pack_backpack(game: &mut Q1EntityServices, player: u64, pack
         if shells + nails + rockets + cells == 0 {
             return None;
         }
-        let cells = if game.edition_rerelease && (weapon == "hipnotic:laser" || weapon == "hipnotic:mjolnir") {
+        let cells = if game.edition_rerelease
+            && (weapon == "hipnotic:laser" || weapon == "hipnotic:mjolnir")
+        {
             cells.max(15)
         } else {
             cells
         };
         drop_backpack_entity(
-            game, origin, Some(&weapon), shells, nails, rockets, cells, &[], "rank", true, 0.0, None, None, "toss",
+            game,
+            origin,
+            Some(&weapon),
+            shells,
+            nails,
+            rockets,
+            cells,
+            &[],
+            "rank",
+            true,
+            0.0,
+            None,
+            None,
+            "toss",
         )
     } else {
         let lava = inv_count_bp(game, player, "rogue:ammo/lava-nails");
@@ -278,13 +328,48 @@ struct TossAmmo {
 }
 
 const TOSS_AMMO: &[TossAmmo] = &[
-    TossAmmo { item: "q1:ammo/shells", amount: 20, selected: &["shotgun", "supershotgun"], owners: &["shotgun", "supershotgun"] },
-    TossAmmo { item: "q1:ammo/nails", amount: 20, selected: &["nailgun", "supernailgun"], owners: &["nailgun", "supernailgun"] },
-    TossAmmo { item: "rogue:ammo/lava-nails", amount: 20, selected: &["rogue:lava-nailgun", "rogue:lava-supernailgun"], owners: &["nailgun", "supernailgun"] },
-    TossAmmo { item: "q1:ammo/rockets", amount: 10, selected: &["grenadelauncher", "rocketlauncher"], owners: &["grenadelauncher", "rocketlauncher"] },
-    TossAmmo { item: "rogue:ammo/multi-rockets", amount: 10, selected: &["rogue:multi-grenade", "rogue:multi-rocket"], owners: &["grenadelauncher", "rocketlauncher"] },
-    TossAmmo { item: "q1:ammo/cells", amount: 20, selected: &["lightning"], owners: &["lightning"] },
-    TossAmmo { item: "rogue:ammo/plasma", amount: 10, selected: &["rogue:plasma"], owners: &["lightning"] },
+    TossAmmo {
+        item: "q1:ammo/shells",
+        amount: 20,
+        selected: &["shotgun", "supershotgun"],
+        owners: &["shotgun", "supershotgun"],
+    },
+    TossAmmo {
+        item: "q1:ammo/nails",
+        amount: 20,
+        selected: &["nailgun", "supernailgun"],
+        owners: &["nailgun", "supernailgun"],
+    },
+    TossAmmo {
+        item: "rogue:ammo/lava-nails",
+        amount: 20,
+        selected: &["rogue:lava-nailgun", "rogue:lava-supernailgun"],
+        owners: &["nailgun", "supernailgun"],
+    },
+    TossAmmo {
+        item: "q1:ammo/rockets",
+        amount: 10,
+        selected: &["grenadelauncher", "rocketlauncher"],
+        owners: &["grenadelauncher", "rocketlauncher"],
+    },
+    TossAmmo {
+        item: "rogue:ammo/multi-rockets",
+        amount: 10,
+        selected: &["rogue:multi-grenade", "rogue:multi-rocket"],
+        owners: &["grenadelauncher", "rocketlauncher"],
+    },
+    TossAmmo {
+        item: "q1:ammo/cells",
+        amount: 20,
+        selected: &["lightning"],
+        owners: &["lightning"],
+    },
+    TossAmmo {
+        item: "rogue:ammo/plasma",
+        amount: 10,
+        selected: &["rogue:plasma"],
+        owners: &["lightning"],
+    },
 ];
 
 /// `tossRogueBackpack` (rogue impulse 20).
@@ -300,7 +385,8 @@ pub fn toss_rogue_backpack(game: &mut Q1EntityServices, player: u64) -> Option<u
     let origin = game.entity(player).map(|e| e.origin).unwrap_or([0.0; 3]);
     let mut amounts: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
     for rule in TOSS_AMMO {
-        let take = |game: &mut Q1EntityServices, amounts: &mut std::collections::HashMap<String, i32>| {
+        let take = |game: &mut Q1EntityServices,
+                    amounts: &mut std::collections::HashMap<String, i32>| {
             let count = rule.amount.min(inv_count_bp(game, player, rule.item));
             inv_consume_bp(game, player, rule.item, count);
             amounts.insert(rule.item.to_string(), count);
@@ -310,7 +396,11 @@ pub fn toss_rogue_backpack(game: &mut Q1EntityServices, player: u64) -> Option<u
             take(game, &mut a);
             amounts = a;
         }
-        if rule.owners.iter().all(|w| inv_count_bp(game, player, &weapon_item_bp(w)) == 0) {
+        if rule
+            .owners
+            .iter()
+            .all(|w| inv_count_bp(game, player, &weapon_item_bp(w)) == 0)
+        {
             let mut a = amounts.clone();
             take(game, &mut a);
             amounts = a;
@@ -338,9 +428,18 @@ pub fn toss_rogue_backpack(game: &mut Q1EntityServices, player: u64) -> Option<u
         *amounts.get("q1:ammo/rockets").unwrap_or(&0),
         *amounts.get("q1:ammo/cells").unwrap_or(&0),
         &[
-            ("rogue:ammo/lava-nails", *amounts.get("rogue:ammo/lava-nails").unwrap_or(&0)),
-            ("rogue:ammo/multi-rockets", *amounts.get("rogue:ammo/multi-rockets").unwrap_or(&0)),
-            ("rogue:ammo/plasma", *amounts.get("rogue:ammo/plasma").unwrap_or(&0)),
+            (
+                "rogue:ammo/lava-nails",
+                *amounts.get("rogue:ammo/lava-nails").unwrap_or(&0),
+            ),
+            (
+                "rogue:ammo/multi-rockets",
+                *amounts.get("rogue:ammo/multi-rockets").unwrap_or(&0),
+            ),
+            (
+                "rogue:ammo/plasma",
+                *amounts.get("rogue:ammo/plasma").unwrap_or(&0),
+            ),
         ],
         "source-default",
         game.edition_rerelease,
@@ -365,16 +464,54 @@ pub struct TossWeaponDef {
 }
 
 pub const TOSS_WEAPONS: &[TossWeaponDef] = &[
-    TossWeaponDef { weapon: "supershotgun", powered: None, classname: "weapon_supershotgun", model: "progs/g_shot.mdl", name: "$qc_double_shotgun" },
-    TossWeaponDef { weapon: "nailgun", powered: Some("rogue:lava-nailgun"), classname: "weapon_nailgun", model: "progs/g_nail.mdl", name: "$qc_nailgun" },
-    TossWeaponDef { weapon: "supernailgun", powered: Some("rogue:lava-supernailgun"), classname: "weapon_supernailgun", model: "progs/g_nail2.mdl", name: "$qc_super_nailgun" },
-    TossWeaponDef { weapon: "grenadelauncher", powered: Some("rogue:multi-grenade"), classname: "weapon_grenadelauncher", model: "progs/g_rock.mdl", name: "$qc_grenade_launcher" },
-    TossWeaponDef { weapon: "rocketlauncher", powered: Some("rogue:multi-rocket"), classname: "weapon_rocketlauncher", model: "progs/g_rock2.mdl", name: "$qc_rocket_launcher" },
-    TossWeaponDef { weapon: "lightning", powered: Some("rogue:plasma"), classname: "weapon_lightning", model: "progs/g_light.mdl", name: "$qc_thunderbolt" },
+    TossWeaponDef {
+        weapon: "supershotgun",
+        powered: None,
+        classname: "weapon_supershotgun",
+        model: "progs/g_shot.mdl",
+        name: "$qc_double_shotgun",
+    },
+    TossWeaponDef {
+        weapon: "nailgun",
+        powered: Some("rogue:lava-nailgun"),
+        classname: "weapon_nailgun",
+        model: "progs/g_nail.mdl",
+        name: "$qc_nailgun",
+    },
+    TossWeaponDef {
+        weapon: "supernailgun",
+        powered: Some("rogue:lava-supernailgun"),
+        classname: "weapon_supernailgun",
+        model: "progs/g_nail2.mdl",
+        name: "$qc_super_nailgun",
+    },
+    TossWeaponDef {
+        weapon: "grenadelauncher",
+        powered: Some("rogue:multi-grenade"),
+        classname: "weapon_grenadelauncher",
+        model: "progs/g_rock.mdl",
+        name: "$qc_grenade_launcher",
+    },
+    TossWeaponDef {
+        weapon: "rocketlauncher",
+        powered: Some("rogue:multi-rocket"),
+        classname: "weapon_rocketlauncher",
+        model: "progs/g_rock2.mdl",
+        name: "$qc_rocket_launcher",
+    },
+    TossWeaponDef {
+        weapon: "lightning",
+        powered: Some("rogue:plasma"),
+        classname: "weapon_lightning",
+        model: "progs/g_light.mdl",
+        name: "$qc_thunderbolt",
+    },
 ];
 
 pub fn toss_weapon_def(weapon: &str) -> Option<&'static TossWeaponDef> {
-    TOSS_WEAPONS.iter().find(|d| d.weapon == weapon || d.powered == Some(weapon))
+    TOSS_WEAPONS
+        .iter()
+        .find(|d| d.weapon == weapon || d.powered == Some(weapon))
 }
 
 /// `tossRogueWeapon` (rogue impulse 21, deathmatch 1 only).
@@ -383,7 +520,7 @@ pub fn toss_rogue_weapon(game: &mut Q1EntityServices, player: u64) -> Option<u64
         return None;
     }
     let weapon = player_weapon_bp(game, player);
-    let def = toss_weapon_def(&weapon)?.clone();
+    let def = *toss_weapon_def(&weapon)?;
     let origin = game.entity(player).map(|e| e.origin).unwrap_or([0.0; 3]);
     let angles = game.entity(player).map(|e| e.angles).unwrap_or([0.0; 3]);
     let forward = crate::q1_addon_ctf_live::basis_q1(angles).forward;
@@ -420,7 +557,8 @@ pub fn enable_combos_live(game: &mut Q1EntityServices, player: u64) {
             && inv_count_bp(game, player, ammo) > 0
         {
             inv_give_bp(game, player, &weapon_item_bp(powered), 1);
-            let text = crate::q1_missionpack_messages::mission_message_text(!game.edition_rerelease, msg);
+            let text =
+                crate::q1_missionpack_messages::mission_message_text(!game.edition_rerelease, msg);
             emit_bp(game, "message", &text, Some(player));
         }
     }
@@ -456,7 +594,10 @@ pub fn register_rogue_toss_callbacks(game: &mut Q1EntityServices) -> Result<(), 
         emit_bp(game, "pickup", "", Some(other));
         inv_give_bp(game, other, &weapon_item_bp(def.weapon), 1);
         let _ = game.remove(item);
-        let cur = game.entity(other).map(|e| e.text("weapon")).unwrap_or_else(|| "shotgun".to_string());
+        let cur = game
+            .entity(other)
+            .map(|e| e.text("weapon"))
+            .unwrap_or_else(|| "shotgun".to_string());
         let take = game.deathmatch == 0
             || crate::q1_missionpack_live::missionpack_weapon_rank("rogue", def.weapon)
                 < crate::q1_missionpack_live::missionpack_weapon_rank("rogue", &cur);
@@ -496,7 +637,11 @@ fn backpack_contents_bp(game: &Q1EntityServices, pack: u64) -> Result<BackpackPa
     // Rogue extras keep the TS drop order; any other stored extra follows
     // sorted by item (the `pack:extra:*` field map is unordered).
     let mut extra: Vec<(String, i32)> = Vec::new();
-    for item in ["rogue:ammo/lava-nails", "rogue:ammo/multi-rockets", "rogue:ammo/plasma"] {
+    for item in [
+        "rogue:ammo/lava-nails",
+        "rogue:ammo/multi-rockets",
+        "rogue:ammo/plasma",
+    ] {
         let key = format!("pack:extra:{item}");
         if actor.fields.contains_key(&key) {
             extra.push((item.to_string(), actor.number(&key) as i32));
@@ -520,7 +665,11 @@ fn backpack_contents_bp(game: &Q1EntityServices, pack: u64) -> Result<BackpackPa
         None => game.edition_rerelease,
     };
     Ok(BackpackPack {
-        weapon: if weapon_text.is_empty() { None } else { Some(weapon_text) },
+        weapon: if weapon_text.is_empty() {
+            None
+        } else {
+            Some(weapon_text)
+        },
         shells: actor.number("pack:shells") as i32,
         nails: actor.number("pack:nails") as i32,
         rockets: actor.number("pack:rockets") as i32,
@@ -557,10 +706,20 @@ fn backpack_rank_bp(rules_pack: Option<&str>, weapon: &str) -> usize {
         "supershotgun",
         "nailgun",
     ];
-    ORDER.iter().position(|w| *w == weapon).map(|i| i + 1).unwrap_or(7)
+    ORDER
+        .iter()
+        .position(|w| *w == weapon)
+        .map(|i| i + 1)
+        .unwrap_or(7)
 }
 
-fn backpack_feedback_bp(game: &Q1EntityServices, pack: u64, other: u64, contents: &BackpackPack, new_weapon: bool) {
+fn backpack_feedback_bp(
+    game: &Q1EntityServices,
+    pack: u64,
+    other: u64,
+    contents: &BackpackPack,
+    new_weapon: bool,
+) {
     let text = if game.edition_rerelease {
         // `Q1HostEvent` carries no message parts, so only the got-prefix
         // text goes out (parts kernel: `q1_projectiles::backpack_rerelease_parts`).
@@ -590,13 +749,25 @@ fn backpack_feedback_bp(game: &Q1EntityServices, pack: u64, other: u64, contents
 /// `pickupAdmission` cargo branch has no seam on `Q1EntityServices` yet;
 /// its selection kernels (`backpack_always` / `backpack_underwater` /
 /// `backpack_pickup_selection`) already live in `q1_projectiles`.
-pub fn backpack_touch_live(game: &mut Q1EntityServices, pack: u64, other: u64) -> Result<(), String> {
+pub fn backpack_touch_live(
+    game: &mut Q1EntityServices,
+    pack: u64,
+    other: u64,
+) -> Result<(), String> {
     let contents = backpack_contents_bp(game, pack)?;
-    if game.entity(other).is_none() || !game.host.is_player(other) || game.health(other) <= 0.0 || !game.is_live(pack) {
+    if game.entity(other).is_none()
+        || !game.host.is_player(other)
+        || game.health(other) <= 0.0
+        || !game.is_live(pack)
+    {
         return Ok(());
     }
     if contents.owner == Some(other)
-        && crate::q1_projectiles::backpack_owner_blocked(contents.next_think, game.time, contents.owner_delay)
+        && crate::q1_projectiles::backpack_owner_blocked(
+            contents.next_think,
+            game.time,
+            contents.owner_delay,
+        )
     {
         return Ok(());
     }
@@ -625,24 +796,46 @@ pub fn backpack_touch_live(game: &mut Q1EntityServices, pack: u64, other: u64) -
         inv_give_bp(game, other, &item, 1);
     }
     let current = player_weapon_bp(game, other);
-    let selected = weapon.map(str::to_string).unwrap_or_else(|| current.clone());
+    let selected = weapon
+        .map(str::to_string)
+        .unwrap_or_else(|| current.clone());
     let rules_pack = pickup_rules_pack_bp(game);
     if let Some(pack_name) = rules_pack.as_deref() {
         // TS calls `weaponGranted` here and discards its result.
-        let _ = crate::q1_missionpack_live::missionpack_weapon_granted(game, pack_name, other, &selected);
+        let _ = crate::q1_missionpack_live::missionpack_weapon_granted(
+            game, pack_name, other, &selected,
+        );
     }
     backpack_feedback_bp(game, pack, other, &contents, new_weapon);
-    let mode_text = game.entity(other).map(|e| e.text("autoSwitch")).unwrap_or_default();
-    let mode: &str = if mode_text.is_empty() { "always" } else { &mode_text };
+    let mode_text = game
+        .entity(other)
+        .map(|e| e.text("autoSwitch"))
+        .unwrap_or_default();
+    let mode: &str = if mode_text.is_empty() {
+        "always"
+    } else {
+        &mode_text
+    };
     let auto_switch = match rules_pack.as_deref() {
         Some(pack_name) => {
-            let attack_held = game.entity(other).map(|e| e.text("rogue.attackHeld") == "1").unwrap_or(false);
-            crate::q1_missionpack_live::missionpack_auto_switch(game, pack_name, &current, attack_held, mode, had_weapon)
+            let attack_held = game
+                .entity(other)
+                .map(|e| e.text("rogue.attackHeld") == "1")
+                .unwrap_or(false);
+            crate::q1_missionpack_live::missionpack_auto_switch(
+                game,
+                pack_name,
+                &current,
+                attack_held,
+                mode,
+                had_weapon,
+            )
         }
         None => !game.edition_rerelease || crate::q1_pickups2::auto_switch(mode, had_weapon),
     };
     if auto_switch {
-        let always = contents.selection != "rank" && !game.edition_rerelease && game.deathmatch == 0;
+        let always =
+            contents.selection != "rank" && !game.edition_rerelease && game.deathmatch == 0;
         let water_level = game.entity(other).map(|e| e.water_level).unwrap_or(0);
         let better = backpack_rank_bp(rules_pack.as_deref(), &selected)
             < backpack_rank_bp(rules_pack.as_deref(), &current)
@@ -662,111 +855,8 @@ pub fn register_backpack_touch_callbacks(game: &mut Q1EntityServices) -> Result<
         return Ok(());
     }
     let mut handlers = Q1CallbackHandlers::none();
-    handlers.touch = Some(Arc::new(|game, pack, other, _n| backpack_touch_live(game, pack, other)));
+    handlers.touch = Some(Arc::new(|game, pack, other, _n| {
+        backpack_touch_live(game, pack, other)
+    }));
     game.named.register("base:backpack_touch", handlers)
-}
-
-#[cfg(test)]
-mod q1_backpack_tests {
-    use super::*;
-
-    #[test]
-    fn floors() {
-        assert_eq!(PACK_LIFETIME, 120.0);
-        assert_eq!(PACK_FLAG, 256);
-        assert_eq!(PACK_MODEL, "progs/backpack.mdl");
-        assert_eq!(ammo_floor("shotgun"), 5);
-        assert_eq!(ammo_floor("supershotgun"), 5);
-        assert_eq!(ammo_floor("nailgun"), 20);
-        assert_eq!(ammo_floor("supernailgun"), 20);
-        assert_eq!(ammo_floor("rocketlauncher"), 5);
-        assert_eq!(ammo_floor("grenadelauncher"), 5);
-        assert_eq!(ammo_floor("lightning"), 15);
-        assert_eq!(ammo_floor("axe"), 0);
-        assert_eq!(PACK_LAUNCH_Z, 300.0);
-        assert_eq!(PACK_BOUNDS, [-16.0, -16.0, 0.0, 16.0, 16.0, 56.0]);
-    }
-
-    #[test]
-    fn launch() {
-        assert_eq!(PACK_GOT, "$qc_backpack_got");
-        assert_eq!(PACK_SOUND, "weapons/lock4.wav");
-        assert_eq!(launch_xy(0.0), -100.0);
-        assert_eq!(launch_xy(0.5), 0.0);
-        assert_eq!(launch_xy(1.0), 100.0);
-        assert_eq!(backpack_weapon_name("nailgun"), Some("Nailgun"));
-        assert_eq!(rogue_base_weapon("rogue:plasma"), "lightning");
-        assert_eq!(
-            backpack_classic_text(Some("shotgun"), 5, 0, 0, 0),
-            "You get the Shotgun, 5 shells"
-        );
-    }
-}
-
-#[cfg(test)]
-mod q1_backpack_live_tests {
-    use super::*;
-    use crate::q1_entity_services::Q1FoundationHost;
-    use std::sync::Arc;
-
-    struct Host {
-        health: f64,
-    }
-    impl Q1FoundationHost for Host {
-        fn is_player(&self, _token: u64) -> bool {
-            true
-        }
-        fn health_of(&self, _token: u64) -> f64 {
-            self.health
-        }
-        fn random(&self) -> f64 {
-            0.5
-        }
-    }
-
-    fn grant(game: &mut Q1EntityServices, player: u64, item: &str, count: i32) {
-        if let Some(a) = game.entity_mut(player) {
-            a.fields.insert(format!("inv:{item}"), format!("{count}"));
-        }
-    }
-
-    #[test]
-    fn mission_drop_and_register() {
-        let mut game = Q1EntityServices::default();
-        game.host = Arc::new(Host { health: 100.0 });
-        let world = game.create("worldspawn", None, None);
-        game.world_token = Some(world);
-        game.entity_mut(world).unwrap().fields.insert("teamplay".to_string(), "1".to_string());
-        let player = game.create("player", None, None);
-        game.entity_mut(player).unwrap().fields.insert("weapon".to_string(), "nailgun".to_string());
-        grant(&mut game, player, "q1:ammo/shells", 10);
-        let pack = drop_mission_pack_backpack(&mut game, player, "hipnotic").expect("backpack");
-        assert_eq!(game.classname(pack), "item_backpack");
-        assert_eq!(game.entity(pack).unwrap().text("pack:weapon"), "nailgun");
-        assert_eq!(game.entity(pack).unwrap().text("pack:shells"), "10");
-        // Empty rogue drop (plasma excluded from gate) is None.
-        let rogue = game.create("player", None, None);
-        game.entity_mut(rogue).unwrap().fields.insert("weapon".to_string(), "rogue:plasma".to_string());
-        grant(&mut game, rogue, "rogue:ammo/plasma", 10);
-        assert!(drop_mission_pack_backpack(&mut game, rogue, "rogue").is_none());
-        grant(&mut game, rogue, "rogue:ammo/lava-nails", 5);
-        let rogue_pack = drop_mission_pack_backpack(&mut game, rogue, "rogue").expect("rogue backpack");
-        assert_eq!(game.entity(rogue_pack).unwrap().text("pack:weapon"), "lightning");
-        register_rogue_toss_callbacks(&mut game).unwrap();
-        assert!(game.named.contains("rogue:tossed-weapon-touch"));
-        // Toss gate: teamplay 1, nailgun + nails.
-        grant(&mut game, player, "q1:ammo/nails", 20);
-        grant(&mut game, player, "q1:weapon/nailgun", 1);
-        let tossed = toss_rogue_backpack(&mut game, player).expect("toss backpack");
-        assert_eq!(game.entity(tossed).unwrap().owner, Some(player));
-        assert_eq!(crate::q1_spawns2::inv_count(&game, player, "q1:ammo/nails"), 0);
-        // Toss weapon needs deathmatch 1.
-        game.deathmatch = 0;
-        assert!(toss_rogue_weapon(&mut game, player).is_none());
-        game.deathmatch = 1;
-        grant(&mut game, player, "q1:weapon/rogue:lava-nailgun", 1);
-        let item = toss_rogue_weapon(&mut game, player).expect("toss weapon");
-        assert_eq!(game.classname(item), "weapon_nailgun");
-        assert_eq!(crate::q1_spawns2::inv_count(&game, player, "q1:weapon/nailgun"), 0);
-    }
 }

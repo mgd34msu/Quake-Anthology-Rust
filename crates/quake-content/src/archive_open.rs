@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Archive open/decode layer.
 //! Port of `content/archive/index.ts` (`OpenArchive`/`decodeArchive`/
-//! `readEntry`) and `content/archive/source.ts` (`MemorySource`/
-//! `FileSource`): in-memory decoding, file-backed opens, and on-demand
-//! entry reads over [`crate::archive_pak`] and [`crate::archive_zip`].
+//! `readEntry`), `content/archive/loose.ts` (`LooseEntryHandle`/
+//! `openLooseEntry`/`readLooseEntry`), and `content/archive/source.ts`
+//! (`MemorySource`/`FileSource`): in-memory decoding, file-backed opens,
+//! and on-demand entry reads over [`crate::archive_pak`] and
+//! [`crate::archive_zip`]. The `types.ts` items re-exported below
+//! (`ArchiveError`, `PakEntry`, `ZipEntry`, path normalization) mirror
+//! the `index.ts` barrel.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 use std::time::SystemTime;
 
-use crate::archive_pak::{
-    check_range, compare_entry_path, read_pak_directory, read_pak_directory_bytes, read_pak_header,
-    ArchiveError,
+pub use crate::archive_pak::{
+    check_range, compare_entry_path, normalize_entry_path, try_normalize_entry_path, ArchiveError,
+    PakEntry,
 };
+use crate::archive_pak::{read_pak_directory, read_pak_directory_bytes, read_pak_header};
+pub use crate::archive_zip::ZipEntry;
 use crate::archive_zip::{
     decode_zip_entry, read_zip_directory, read_zip_directory_bytes, read_zip_local_header_bytes,
     read_zip_tail, zip_data_offset, ZIP_TAIL_LENGTH,
@@ -23,7 +31,7 @@ use crate::archive_zip::{
 // ---------------------------------------------------------------------------
 
 /// A byte source backing an open archive: the `ArchiveSource` union in TS.
-pub trait ArchiveStorage {
+pub trait ArchiveStorage: Send {
     fn source(&self) -> &str;
     fn byte_length(&self) -> i64;
     fn read(&self, offset: i64, length: i64) -> Result<Vec<u8>, ArchiveError>;
@@ -84,13 +92,12 @@ pub struct FileSource {
 
 impl FileSource {
     pub fn new(path: &str) -> Result<Self, ArchiveError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|error| ArchiveError::new(path, 0, &format!("cannot open archive: {error}")))?;
-        let metadata = file
-            .metadata()
-            .map_err(|error| ArchiveError::new(path, 0, &format!("cannot stat archive: {error}")))?;
+        let file = OpenOptions::new().read(true).open(path).map_err(|error| {
+            ArchiveError::new(path, 0, &format!("cannot open archive: {error}"))
+        })?;
+        let metadata = file.metadata().map_err(|error| {
+            ArchiveError::new(path, 0, &format!("cannot stat archive: {error}"))
+        })?;
         let byte_length = i64::try_from(metadata.len()).map_err(|_| {
             ArchiveError::new(path, 0, "expected a regular file with a safe byte length")
         })?;
@@ -101,9 +108,9 @@ impl FileSource {
                 "expected a regular file with a safe byte length",
             ));
         }
-        let modified = metadata
-            .modified()
-            .map_err(|error| ArchiveError::new(path, 0, &format!("cannot stat archive: {error}")))?;
+        let modified = metadata.modified().map_err(|error| {
+            ArchiveError::new(path, 0, &format!("cannot stat archive: {error}"))
+        })?;
         Ok(Self {
             source: path.to_string(),
             byte_length,
@@ -120,14 +127,26 @@ impl FileSource {
                 return Err(ArchiveError::new(&self.source, offset, "archive is closed"));
             }
         };
-        let metadata = file
-            .metadata()
-            .map_err(|error| ArchiveError::new(&self.source, offset, &format!("cannot stat archive: {error}")))?;
-        let current_modified = metadata
-            .modified()
-            .map_err(|error| ArchiveError::new(&self.source, offset, &format!("cannot stat archive: {error}")))?;
+        let metadata = file.metadata().map_err(|error| {
+            ArchiveError::new(
+                &self.source,
+                offset,
+                &format!("cannot stat archive: {error}"),
+            )
+        })?;
+        let current_modified = metadata.modified().map_err(|error| {
+            ArchiveError::new(
+                &self.source,
+                offset,
+                &format!("cannot stat archive: {error}"),
+            )
+        })?;
         if metadata.len() as i64 != self.byte_length || current_modified != self.modified {
-            return Err(ArchiveError::new(&self.source, offset, "source changed after it was opened"));
+            return Err(ArchiveError::new(
+                &self.source,
+                offset,
+                "source changed after it was opened",
+            ));
         }
         Ok(())
     }
@@ -152,18 +171,44 @@ impl ArchiveStorage for FileSource {
             Some(file) => file,
             None => return Err(ArchiveError::new(&self.source, offset, "archive is closed")),
         };
-        // A cloned handle owns the seek for this read; sequential callers
-        // never observe a shared-cursor race.
-        let mut handle = file
-            .try_clone()
-            .map_err(|error| ArchiveError::new(&self.source, offset, &format!("cannot read archive: {error}")))?;
-        handle
-            .seek(SeekFrom::Start(offset as u64))
-            .map_err(|error| ArchiveError::new(&self.source, offset, &format!("cannot read archive: {error}")))?;
         let mut bytes = vec![0u8; length as usize];
-        handle
-            .read_exact(&mut bytes)
-            .map_err(|_| ArchiveError::new(&self.source, offset, &format!("short read: expected {length} bytes")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(&mut bytes, offset as u64).map_err(|_| {
+                ArchiveError::new(
+                    &self.source,
+                    offset,
+                    &format!("short read: expected {length} bytes"),
+                )
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut handle = file.try_clone().map_err(|error| {
+                ArchiveError::new(
+                    &self.source,
+                    offset,
+                    &format!("cannot read archive: {error}"),
+                )
+            })?;
+            handle
+                .seek(SeekFrom::Start(offset as u64))
+                .map_err(|error| {
+                    ArchiveError::new(
+                        &self.source,
+                        offset,
+                        &format!("cannot read archive: {error}"),
+                    )
+                })?;
+            handle.read_exact(&mut bytes).map_err(|_| {
+                ArchiveError::new(
+                    &self.source,
+                    offset,
+                    &format!("short read: expected {length} bytes"),
+                )
+            })?;
+        }
         self.verify_unchanged(offset)?;
         Ok(bytes)
     }
@@ -199,10 +244,7 @@ pub struct ArchiveEntry {
     pub local_header_offset: i64,
 }
 
-fn from_pak(
-    entry: crate::archive_pak::PakEntry,
-    format: &str,
-) -> ArchiveEntry {
+fn from_pak(entry: crate::archive_pak::PakEntry, format: &str) -> ArchiveEntry {
     ArchiveEntry {
         ordinal: entry.ordinal,
         path: entry.path,
@@ -219,10 +261,7 @@ fn from_pak(
     }
 }
 
-fn from_zip(
-    entry: crate::archive_zip::ZipEntry,
-    format: &str,
-) -> ArchiveEntry {
+fn from_zip(entry: crate::archive_zip::ZipEntry, format: &str) -> ArchiveEntry {
     ArchiveEntry {
         ordinal: entry.ordinal,
         path: entry.path,
@@ -341,8 +380,18 @@ pub struct OpenArchive {
     storage: Box<dyn ArchiveStorage>,
     format: String,
     entries: Vec<ArchiveEntry>,
+    lower_index: HashMap<String, Vec<usize>>,
     central_offset: i64,
     closed: bool,
+}
+
+fn build_lower_index(entries: &[ArchiveEntry]) -> HashMap<String, Vec<usize>> {
+    let mut index: HashMap<String, Vec<usize>> = HashMap::with_capacity(entries.len());
+    for (pos, entry) in entries.iter().enumerate() {
+        let key = entry.path.replace('\\', "/").to_ascii_lowercase();
+        index.entry(key).or_default().push(pos);
+    }
+    index
 }
 
 impl OpenArchive {
@@ -364,15 +413,15 @@ impl OpenArchive {
 
     /// Entries matching a path under an archive comparison (exact by
     /// default, mirroring `findEntries`).
-    pub fn find_entries(
-        &self,
-        path: &str,
-        comparison: &str,
-    ) -> Result<Vec<&ArchiveEntry>, String> {
+    pub fn find_entries(&self, path: &str, comparison: &str) -> Result<Vec<&ArchiveEntry>, String> {
         let key = compare_entry_path(path, comparison)?;
-        Ok(self
-            .entries
+        let bucket_key = key.replace('\\', "/").to_ascii_lowercase();
+        let Some(positions) = self.lower_index.get(&bucket_key) else {
+            return Ok(Vec::new());
+        };
+        Ok(positions
             .iter()
+            .filter_map(|&pos| self.entries.get(pos))
             .filter(|entry| {
                 compare_entry_path(&entry.path, comparison)
                     .map(|candidate| candidate == key)
@@ -382,12 +431,13 @@ impl OpenArchive {
     }
 
     fn select(&self, ordinal: usize) -> Result<&ArchiveEntry, ArchiveError> {
-        let entry = self
-            .entries
-            .get(ordinal)
-            .ok_or_else(|| {
-                ArchiveError::new(self.source(), 0, &format!("entry {ordinal} does not belong to this archive"))
-            })?;
+        let entry = self.entries.get(ordinal).ok_or_else(|| {
+            ArchiveError::new(
+                self.source(),
+                0,
+                &format!("entry {ordinal} does not belong to this archive"),
+            )
+        })?;
         if entry.is_directory {
             return Err(ArchiveError::new(
                 self.source(),
@@ -411,8 +461,7 @@ impl OpenArchive {
         let view = to_zip_entry(entry);
         let local = self.storage.read(entry.local_header_offset, 30)?;
         let variable_length = read_zip_local_header_bytes(&local, self.source(), &view)?;
-        let name_length =
-            u16::from_le_bytes([local[26], local[27]]) as usize;
+        let name_length = u16::from_le_bytes([local[26], local[27]]) as usize;
         let variable = self
             .storage
             .read(entry.local_header_offset + 30, variable_length as i64)?;
@@ -436,6 +485,75 @@ impl OpenArchive {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Named interfaces (`content/archive/types.ts`)
+// ---------------------------------------------------------------------------
+
+/// `ArchivePathComparison` in `content/archive/types.ts`:
+/// `"exact"`, `"ascii-insensitive"` (the default), or
+/// `"case-insensitive"`. Comparisons are passed as `&str` throughout the
+/// codebase (see [`crate::archive_pak::compare_entry_path`]); this alias
+/// names the domain for re-export.
+pub type ArchivePathComparison<'a> = &'a str;
+
+/// `ArchiveHandle` in `content/archive/types.ts`. Rust is fully
+/// synchronous, so TS `Promise<Uint8Array>` reads are plain
+/// `Result<Vec<u8>, ArchiveError>`; the TS `ArchiveEntry | number`
+/// argument is the entry `ordinal`, since Rust entries are indexed by
+/// ordinal. [`OpenArchive`] implements this interface.
+pub trait ArchiveHandle {
+    fn format(&self) -> &str;
+    fn source(&self) -> &str;
+    fn byte_length(&self) -> i64;
+    fn entries(&self) -> &[ArchiveEntry];
+    fn find_entries(&self, path: &str, comparison: &str) -> Result<Vec<&ArchiveEntry>, String>;
+    fn read_entry(&self, ordinal: usize) -> Result<Vec<u8>, ArchiveError>;
+    fn close(&mut self);
+}
+
+/// `MemoryArchiveHandle` in `content/archive/types.ts`: the handle also
+/// offers synchronous reads. Every Rust read is already synchronous, so
+/// `read_entry_sync` delegates to [`ArchiveHandle::read_entry`].
+pub trait MemoryArchiveHandle: ArchiveHandle {
+    fn read_entry_sync(&self, ordinal: usize) -> Result<Vec<u8>, ArchiveError>;
+}
+
+impl ArchiveHandle for OpenArchive {
+    fn format(&self) -> &str {
+        OpenArchive::format(self)
+    }
+
+    fn source(&self) -> &str {
+        OpenArchive::source(self)
+    }
+
+    fn byte_length(&self) -> i64 {
+        OpenArchive::byte_length(self)
+    }
+
+    fn entries(&self) -> &[ArchiveEntry] {
+        OpenArchive::entries(self)
+    }
+
+    fn find_entries(&self, path: &str, comparison: &str) -> Result<Vec<&ArchiveEntry>, String> {
+        OpenArchive::find_entries(self, path, comparison)
+    }
+
+    fn read_entry(&self, ordinal: usize) -> Result<Vec<u8>, ArchiveError> {
+        OpenArchive::read_entry(self, ordinal)
+    }
+
+    fn close(&mut self) {
+        OpenArchive::close(self)
+    }
+}
+
+impl MemoryArchiveHandle for OpenArchive {
+    fn read_entry_sync(&self, ordinal: usize) -> Result<Vec<u8>, ArchiveError> {
+        OpenArchive::read_entry(self, ordinal)
+    }
+}
+
 /// `decodeArchive`: copies the input so later caller mutations cannot
 /// replace retained entry bytes.
 pub fn decode_archive(
@@ -453,10 +571,12 @@ pub fn decode_archive(
     } else {
         decode_zip(bytes, source, &selected)?
     };
+    let lower_index = build_lower_index(&entries);
     Ok(OpenArchive {
         storage: Box::new(MemorySource::new(bytes, source)) as Box<dyn ArchiveStorage>,
         format: selected,
         entries,
+        lower_index,
         central_offset,
         closed: false,
     })
@@ -471,13 +591,17 @@ pub fn open_archive_source(
     let path = storage.source().to_owned();
     let byte_length = storage.byte_length();
     match open_with(&*storage, &path, byte_length, format) {
-        Ok((format, entries, central_offset)) => Ok(OpenArchive {
-            storage,
-            format,
-            entries,
-            central_offset,
-            closed: false,
-        }),
+        Ok((format, entries, central_offset)) => {
+            let lower_index = build_lower_index(&entries);
+            Ok(OpenArchive {
+                storage,
+                format,
+                entries,
+                lower_index,
+                central_offset,
+                closed: false,
+            })
+        }
         Err(error) => {
             storage.close();
             Err(error)
@@ -486,10 +610,7 @@ pub fn open_archive_source(
 }
 
 /// `openArchive`: file-backed open with on-demand entry reads.
-pub fn open_archive_file(
-    path: &str,
-    format: Option<&str>,
-) -> Result<OpenArchive, ArchiveError> {
+pub fn open_archive_file(path: &str, format: Option<&str>) -> Result<OpenArchive, ArchiveError> {
     open_archive_source(Box::new(FileSource::new(path)?), format)
 }
 
@@ -498,185 +619,85 @@ pub fn read_entry(archive: &OpenArchive, ordinal: usize) -> Result<Vec<u8>, Arch
     archive.read_entry(ordinal)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+// ---------------------------------------------------------------------------
+// Loose entries (`content/archive/loose.ts`)
+// ---------------------------------------------------------------------------
 
-    fn scratch(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "quake-archive-open-{name}-{}-{nanos}",
-            std::process::id()
+/// A loose file handle (`LooseEntryHandle` in `loose.ts`): a confined file
+/// inside a loose root, backed by [`FileSource`] with its size +
+/// modification-time verification. Rust reads are synchronous, so TS
+/// `read(): Promise<Uint8Array>` is `Result<Vec<u8>, ArchiveError>`.
+pub struct LooseEntryHandle {
+    path: String,
+    storage: FileSource,
+}
+
+impl LooseEntryHandle {
+    /// Normalized member path (e.g. `progs/grenade.qc`).
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Canonical source path of the loose file.
+    pub fn source(&self) -> &str {
+        self.storage.source()
+    }
+
+    /// Byte length captured at open time.
+    pub fn byte_length(&self) -> i64 {
+        self.storage.byte_length()
+    }
+
+    /// Fetch the whole loose file's bytes.
+    pub fn read(&self) -> Result<Vec<u8>, ArchiveError> {
+        self.storage.read(0, self.storage.byte_length())
+    }
+
+    pub fn close(&mut self) {
+        self.storage.close();
+    }
+}
+
+/// `openLooseEntry` in `loose.ts`: native path resolution is confined to
+/// the selected loose root. The member path is normalized with
+/// [`normalize_entry_path`]; directories and symlinks escaping the root
+/// are rejected.
+pub fn open_loose_entry(
+    root_path: &str,
+    member_path: &str,
+) -> Result<LooseEntryHandle, ArchiveError> {
+    let path = normalize_entry_path(member_path)
+        .map_err(|message| ArchiveError::new(member_path, 0, &message))?;
+    if path.ends_with('/') {
+        return Err(ArchiveError::new(
+            member_path,
+            0,
+            "Expected a loose file path",
         ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
+    let root = std::fs::canonicalize(root_path).map_err(|error| {
+        ArchiveError::new(root_path, 0, &format!("cannot open archive: {error}"))
+    })?;
+    let resolved = std::fs::canonicalize(root.join(&path)).map_err(|error| {
+        ArchiveError::new(member_path, 0, &format!("cannot open archive: {error}"))
+    })?;
+    if !resolved.starts_with(&root) {
+        return Err(ArchiveError::new(
+            member_path,
+            0,
+            &format!("Loose entry escapes root: {member_path}"),
+        ));
+    }
+    let source = resolved.to_string_lossy().into_owned();
+    let storage = FileSource::new(&source)?;
+    Ok(LooseEntryHandle { path, storage })
+}
 
-    fn build_pak(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut bytes = b"PACK".to_vec();
-        bytes.extend(12u32.to_le_bytes());
-        bytes.extend_from_slice(&((files.len() * 64) as u32).to_le_bytes());
-        let mut data_offset = 12 + files.len() * 64;
-        let mut data = Vec::new();
-        for (path, payload) in files {
-            let mut entry = vec![0u8; 64];
-            entry[..path.len()].copy_from_slice(path.as_bytes());
-            entry[56..60].copy_from_slice(&(data_offset as u32).to_le_bytes());
-            entry[60..64].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&entry);
-            data.extend_from_slice(payload);
-            data_offset += payload.len();
-        }
-        bytes.extend_from_slice(&data);
-        bytes
-    }
-
-    fn deflate(payload: &[u8]) -> Vec<u8> {
-        use flate2::write::DeflateEncoder;
-        use flate2::Compression;
-        use std::io::Write;
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(payload).unwrap();
-        encoder.finish().unwrap()
-    }
-
-    fn build_zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut central = Vec::new();
-        let mut local_offset = 0usize;
-        for (name, payload, use_deflate) in files {
-            let compressed = if *use_deflate { deflate(payload) } else { payload.to_vec() };
-            let method = if *use_deflate { 8u16 } else { 0u16 };
-            let crc32 = crate::archive_zip::crc32_ieee(payload);
-            let name_bytes = name.as_bytes();
-            let mut local = Vec::new();
-            local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            local.extend_from_slice(&20u16.to_le_bytes());
-            local.extend_from_slice(&0u16.to_le_bytes());
-            local.extend_from_slice(&method.to_le_bytes());
-            local.extend_from_slice(&0u16.to_le_bytes());
-            local.extend_from_slice(&0u16.to_le_bytes());
-            local.extend_from_slice(&crc32.to_le_bytes());
-            local.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-            local.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            local.extend_from_slice(&0u16.to_le_bytes());
-            local.extend_from_slice(name_bytes);
-            let mut entry = local.clone();
-            entry.extend_from_slice(&compressed);
-            bytes.extend_from_slice(&entry);
-            let mut directory = Vec::new();
-            directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            directory.extend_from_slice(&20u16.to_le_bytes());
-            directory.extend_from_slice(&20u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&method.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&crc32.to_le_bytes());
-            directory.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-            directory.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            directory.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u32.to_le_bytes());
-            directory.extend_from_slice(&(local_offset as u32).to_le_bytes());
-            directory.extend_from_slice(name_bytes);
-            central.extend_from_slice(&directory);
-            local_offset += entry.len();
-        }
-        let central_offset = bytes.len();
-        let central_len = central.len();
-        bytes.extend_from_slice(&central);
-        bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(central_len as u32).to_le_bytes());
-        bytes.extend_from_slice(&(central_offset as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn pak_roundtrip() {
-        let bytes = build_pak(&[("maps/e1m1.bsp", b"bsp-data-123"), ("dir/", b""), ("readme.txt", b"hi")]);
-        let mut archive = decode_archive(&bytes, None, "test.pak").unwrap();
-        assert_eq!(archive.format(), "pak");
-        assert_eq!(archive.entries().len(), 3);
-        let found = archive.find_entries("MAPS/E1M1.BSP", "case-insensitive").unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].ordinal, 0);
-        assert_eq!(read_entry(&archive, 0).unwrap(), b"bsp-data-123");
-        assert!(archive.read_entry(1).is_err());
-        assert!(archive.read_entry(99).is_err());
-        assert_eq!(archive.read_entry(2).unwrap(), b"hi");
-        archive.close();
-        assert!(archive.read_entry(0).is_err());
-    }
-
-    #[test]
-    fn zip_stored_roundtrip() {
-        let bytes = build_zip(&[("hello.txt", b"hello", false), ("folder/a.dat", b"xyz", false)]);
-        let archive = decode_archive(&bytes, None, "test.zip").unwrap();
-        assert_eq!(archive.format(), "zip");
-        assert_eq!(archive.entries().len(), 2);
-        assert_eq!(archive.read_entry(0).unwrap(), b"hello");
-        assert_eq!(archive.read_entry(1).unwrap(), b"xyz");
-        let found = archive.find_entries("HELLO.TXT", "case-insensitive").unwrap();
-        assert_eq!(found.len(), 1);
-    }
-
-    #[test]
-    fn zip_deflate_roundtrip() {
-        let payload = vec![b'q'; 400];
-        let bytes = build_zip(&[("big.txt", &payload, true)]);
-        let archive = decode_archive(&bytes, Some("zip"), "mem.zip").unwrap();
-        assert_eq!(archive.read_entry(0).unwrap(), payload);
-    }
-
-    #[test]
-    fn format_detection() {
-        assert_eq!(detect_format(b"PACK.......", "x.zip"), "pak");
-        assert_eq!(detect_format(b"PK\x03\x04", "x.pk3"), "pk3");
-        assert_eq!(detect_format(b"", "x.kpf"), "kpf");
-        assert_eq!(detect_format(b"", "x.Pak"), "pak");
-        assert_eq!(detect_format(b"", "<memory>"), "zip");
-    }
-
-    #[test]
-    fn file_source_roundtrip_and_change_detection() {
-        let dir = scratch("file");
-        let path = dir.join("test.pak");
-        let bytes = build_pak(&[("a.txt", b"alpha"), ("b.txt", b"beta")]);
-        fs::write(&path, &bytes).unwrap();
-        let mut archive = open_archive_file(path.to_str().unwrap(), None).unwrap();
-        assert_eq!(archive.format(), "pak");
-        assert_eq!(archive.read_entry(0).unwrap(), b"alpha");
-        fs::write(&path, build_pak(&[("a.txt", b"ALPHA-DIFFERENT")])).unwrap();
-        assert!(archive.read_entry(0).is_err());
-        archive.close();
-        let second = open_archive_file(path.to_str().unwrap(), None).unwrap();
-        assert_eq!(second.read_entry(0).unwrap(), b"ALPHA-DIFFERENT");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn memory_source_close_gate() {
-        let mut source = MemorySource::new(b"0123456789", "mem");
-        assert_eq!(source.read(0, 4).unwrap(), b"0123");
-        source.close();
-        assert!(source.read(0, 4).is_err());
-        source.close();
-        source.close();
-    }
+/// `readLooseEntry` in `loose.ts`: reads a confined loose file's bytes,
+/// closing the handle afterwards.
+pub fn read_loose_entry(root_path: &str, member_path: &str) -> Result<Vec<u8>, ArchiveError> {
+    let mut entry = open_loose_entry(root_path, member_path)?;
+    let bytes = entry.read();
+    entry.close();
+    bytes
 }

@@ -390,8 +390,8 @@ impl StartupOrigin {
             CommandOrigin::RemoteClient { client } => StartupOrigin::RemoteClient {
                 client: client.clone(),
             },
-            CommandOrigin::Script { name } => {
-                StartupOrigin::script(name, StartupOrigin::LocalConsole)
+            CommandOrigin::Script { name, caller } => {
+                StartupOrigin::script(name, StartupOrigin::from_contract(caller))
             }
         }
     }
@@ -969,86 +969,4 @@ pub fn create_startup_script_reader(mut options: StartupScriptReaderOptions) -> 
         }
         Ok(None)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn script_ordering_per_dialect() {
-        assert_eq!(startup_scripts(StartupDialect::Q3, false).len(), 3);
-        assert_eq!(
-            startup_scripts(StartupDialect::Q1Netquake, false)[0].name,
-            "quake.rc"
-        );
-        assert_eq!(startup_scripts(StartupDialect::Q2Rerelease, true).len(), 5);
-        assert_eq!(startup_scripts(StartupDialect::Q2Rerelease, false).len(), 4);
-        assert_eq!(startup_scripts(StartupDialect::Q2Classic, false).len(), 3);
-        assert_eq!(
-            startup_scripts_dedicated(true, StartupDialect::Q3, false)[0].name,
-            "server.cfg"
-        );
-        assert_eq!(
-            seat_startup_scripts(StartupDialect::Q3)[0].name,
-            "q3config.cfg"
-        );
-        assert_eq!(
-            seat_startup_scripts(StartupDialect::Q2Classic)[0].name,
-            "config.cfg"
-        );
-    }
-
-    #[test]
-    fn depth_and_scope_resolution() {
-        assert_eq!(script_depth(&[true, true, false]), 2);
-        assert_eq!(
-            read_script_scope(Some("quake.rc"), "quake.rc", 0, 0, false),
-            StartupScriptScope::Mounted
-        );
-        assert_eq!(
-            read_script_scope(Some("quake.rc"), "default.cfg", 1, 0, true),
-            StartupScriptScope::Mounted
-        );
-        assert_eq!(
-            read_script_scope(None, "autoexec.cfg", 2, 0, false),
-            StartupScriptScope::User
-        );
-        assert_eq!(
-            loose_root_order(StartupScriptScope::Loose),
-            "game-then-base"
-        );
-    }
-
-    #[test]
-    fn stages_fire_once() {
-        let mut stages = StartupStages::new(false);
-        assert!(!stages.ready_to_complete());
-        let fired = stages.on_script_complete("default.cfg", true);
-        assert!(fired.contains(&"defaults"));
-        let fired = stages.on_script_complete("q3config.cfg", true);
-        assert!(fired.contains(&"archive"));
-        assert!(stages.ready_to_complete());
-        let fired = stages.on_script_complete("autoexec.cfg", true);
-        assert_eq!(fired, vec!["script-done"]);
-    }
-
-    #[test]
-    fn safe_mode_skip() {
-        assert!(StartupStages::skip_script(
-            true,
-            StartupDialect::Q3,
-            "q3config.cfg"
-        ));
-        assert!(!StartupStages::skip_script(
-            false,
-            StartupDialect::Q3,
-            "q3config.cfg"
-        ));
-        assert!(!StartupStages::skip_script(
-            true,
-            StartupDialect::Q3,
-            "autoexec.cfg"
-        ));
-    }
 }

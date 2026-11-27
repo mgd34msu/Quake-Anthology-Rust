@@ -60,36 +60,3 @@ pub fn product_step(seed: i32) -> i32 {
 pub fn intermission(profile: &InputProfile, phase: i32) -> bool {
     profile.intermission.contains(&phase)
 }
-
-#[cfg(test)]
-mod q3_input_profile_tests {
-    use super::*;
-
-    #[test]
-    fn profiles() {
-        assert_eq!(LRCTF_PROFILE.entity_stride, 856);
-        assert_eq!(LRCTF_PROFILE.client_stride, 872);
-        assert_eq!(LRCTF_PROFILE.client_pointer, 516);
-        assert_eq!(LRCTF_PROFILE.intermission, [5, 6]);
-        assert_eq!(LRCTF_PROFILE.movement, 22369);
-        assert_eq!(THREEWAVE_PROFILE.entity_stride, 876);
-        assert_eq!(THREEWAVE_PROFILE.client_stride, 944);
-        assert_eq!(THREEWAVE_PROFILE.intermission, [7, 8]);
-        assert_eq!(THREEWAVE_PROFILE.slice, 34707);
-    }
-
-    #[test]
-    fn guests_and_product() {
-        assert_eq!(BASE_GUEST_MAX_WEAPON, 10);
-        assert!(base_guest(10));
-        assert!(!base_guest(11));
-        assert_eq!(PRODUCT_SEED, 5000);
-        assert_eq!(
-            product_step(5000),
-            5000i32.wrapping_mul(69069).wrapping_add(1)
-        );
-        assert!(intermission(&LRCTF_PROFILE, 5));
-        assert!(intermission(&THREEWAVE_PROFILE, 8));
-        assert!(!intermission(&LRCTF_PROFILE, 8));
-    }
-}

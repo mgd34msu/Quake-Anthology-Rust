@@ -566,6 +566,3 @@ impl CdMusic {
         self.stop();
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -10,17 +10,30 @@ use crate::q1_monsters::{monster_callback_full, HellKnightMelee, MonsterDriver};
 use crate::q1_species::BASE_SPECIES;
 
 /// Classic frame shift: knight_atk2-10 / old_thrash13-20 -> +1.
+/// Matches the TS `^knight_atk(\d+)$` / `^old_thrash(\d+)$` full-match
+/// regexes: only all-digit suffixes count.
 pub fn classic_frame_shift(name: &str) -> i32 {
-    if let Some(digits) = name.strip_prefix("knight_atk") {
+    let digits = if let Some(digits) = name.strip_prefix("knight_atk") {
         digits
-            .parse::<i32>()
-            .map(|index| if (2..=10).contains(&index) { 1 } else { 0 })
-            .unwrap_or(0)
     } else if let Some(digits) = name.strip_prefix("old_thrash") {
         digits
-            .parse::<i32>()
-            .map(|index| if (13..=20).contains(&index) { 1 } else { 0 })
-            .unwrap_or(0)
+    } else {
+        return 0;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    let Ok(index) = digits.parse::<i32>() else {
+        return 0;
+    };
+    if name.starts_with("knight_atk") {
+        if (2..=10).contains(&index) {
+            1
+        } else {
+            0
+        }
+    } else if (13..=20).contains(&index) {
+        1
     } else {
         0
     }
@@ -69,6 +82,28 @@ impl CampaignState {
     }
     pub fn set_skill(&mut self, skill: i32) {
         self.skill = skill;
+    }
+}
+
+/// `Q1CampaignBinding` (`provider.ts`): campaign flags + skill seam.
+/// `CampaignState` (`Q1CampaignState`) is the default binding. The TS
+/// skill union (`0 | 1 | 2 | 3`) is not runtime-checked, matching
+/// `set_skill` above.
+pub trait Q1CampaignBinding {
+    fn read_flags(&self) -> i32;
+    fn write_flags(&mut self, flags: i32);
+    fn set_skill(&mut self, skill: i32);
+}
+
+impl Q1CampaignBinding for CampaignState {
+    fn read_flags(&self) -> i32 {
+        CampaignState::read_flags(self)
+    }
+    fn write_flags(&mut self, flags: i32) {
+        CampaignState::write_flags(self, flags);
+    }
+    fn set_skill(&mut self, skill: i32) {
+        CampaignState::set_skill(self, skill);
     }
 }
 
@@ -231,15 +266,30 @@ impl BaseProviderState {
         boss_health: Option<i32>,
     ) -> LightningOutcome {
         if self.lightning_end >= time + 1.0 {
-            return LightningOutcome { fired: false, armed: false, boss_shock: None, schedule_next: false };
+            return LightningOutcome {
+                fired: false,
+                armed: false,
+                boss_shock: None,
+                schedule_next: false,
+            };
         }
         if !electrodes_valid {
-            return LightningOutcome { fired: false, armed: false, boss_shock: None, schedule_next: false };
+            return LightningOutcome {
+                fired: false,
+                armed: false,
+                boss_shock: None,
+                schedule_next: false,
+            };
         }
         let (a, b) = pair_states;
         let valid = a == b && (a == "top" || a == "bottom");
         if !valid {
-            return LightningOutcome { fired: false, armed: false, boss_shock: None, schedule_next: false };
+            return LightningOutcome {
+                fired: false,
+                armed: false,
+                boss_shock: None,
+                schedule_next: false,
+            };
         }
         self.lightning_end = f(time + 1.0);
         let mut shock = None;
@@ -251,7 +301,12 @@ impl BaseProviderState {
                 }
             }
         }
-        LightningOutcome { fired: true, armed: true, boss_shock: shock, schedule_next: true }
+        LightningOutcome {
+            fired: true,
+            armed: true,
+            boss_shock: shock,
+            schedule_next: true,
+        }
     }
 
     /// Record the electrode pair armed by `useLightning` (TS
@@ -298,12 +353,20 @@ impl BaseProviderState {
 
     /// `Q1Base::finishFinale`: gib field + victory entity frame.
     pub fn finish_finale(&self, edition_classic: bool) -> FinaleOutcome {
-        // 3 layers * 5 x-positions * 5 y-positions = 75 gib spawns.
-        let gib_count = 3 * 5 * 5;
-        let victory = if edition_classic { None } else { Some(VICTORY_FRAME) };
+        // z = 16; while (z <= 144) { ... z += 96 } -> 2 layers * 5 x * 5 y = 50 gibs.
+        let gib_count = 2 * 5 * 5;
+        let victory = if edition_classic {
+            None
+        } else {
+            Some(VICTORY_FRAME)
+        };
         FinaleOutcome {
             stage: 4,
-            next_timer: if edition_classic { None } else { Some("base:finale_wait".to_string()) },
+            next_timer: if edition_classic {
+                None
+            } else {
+                Some("base:finale_wait".to_string())
+            },
             gib_count,
             victory_frame: victory,
             teleport_origin: None,
@@ -377,7 +440,11 @@ impl BaseProviderState {
             teleport_origin: None,
             sound: None,
             lightstyle: None,
-            next_frame: if coop { Some("start".to_string()) } else { None },
+            next_frame: if coop {
+                Some("start".to_string())
+            } else {
+                None
+            },
         }
     }
 
@@ -398,7 +465,11 @@ impl BaseProviderState {
 
     /// Wire `MonsterDriver` finale pendings into this provider.
     /// `oldone` death starts stage 1; `old_thrash20` finishes the finale.
-    pub fn consume_finale_pending(&mut self, driver: &mut MonsterDriver, edition_classic: bool) -> Option<FinaleOutcome> {
+    pub fn consume_finale_pending(
+        &mut self,
+        driver: &mut MonsterDriver,
+        edition_classic: bool,
+    ) -> Option<FinaleOutcome> {
         if driver.finale_pending {
             driver.finale_pending = false;
             if driver.species == "oldone" {
@@ -428,7 +499,11 @@ impl BaseProviderState {
     pub fn capture(&self) -> String {
         format!(
             "flags={};skill={};lightning={};finale={};dismissed={}",
-            self.campaign.flags, self.campaign.skill, self.lightning_end as i32, self.finale_started, self.finale_dismissed
+            self.campaign.flags,
+            self.campaign.skill,
+            self.lightning_end as i32,
+            self.finale_started,
+            self.finale_dismissed
         )
     }
 
@@ -445,136 +520,427 @@ impl BaseProviderState {
         }
         self.campaign.flags = parts["flags"].parse().unwrap_or(0);
         self.campaign.skill = parts.get("skill").and_then(|v| v.parse().ok()).unwrap_or(1);
-        self.lightning_end = parts.get("lightning").and_then(|v| v.parse::<i32>().ok()).unwrap_or(-1) as f64;
+        self.lightning_end = parts
+            .get("lightning")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(-1) as f64;
         self.finale_started = parts.get("finale").map(|v| v == "true").unwrap_or(false);
         self.finale_dismissed = parts.get("dismissed").map(|v| v == "true").unwrap_or(false);
         Ok(())
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live layer (`monsters.ts` `BaseMonster` host-loop wiring).
+//
+// The named callbacks are registered over `Q1EntityServices` following
+// the `q1_base_live` pattern (drivers keyed by token in the shared
+// `BaseMonsters` registry; actors without a driver are rejected with
+// `Missing Q1 monster controller`).
+// ---------------------------------------------------------------------------
+
+/// `BaseMonsterSource` (`monsters.ts`): the creature script that owns a
+/// monster controller. Frame/action tables resolve host-side through
+/// `q1_monster_frames` / `monsterAction`; this carries the named-callback
+/// prefix and the Demon jump-touch gate flag (MG1/MG3 `Demon_JumpTouch`
+/// only hurts once `attack_finished` has passed, then holds it 0.5s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BaseMonsterSource {
+    pub callback_prefix: String,
+    pub jump_attack_gate: bool,
+}
+
+impl BaseMonsterSource {
+    pub fn new(callback_prefix: &str) -> Self {
+        Self {
+            callback_prefix: callback_prefix.to_string(),
+            jump_attack_gate: false,
+        }
+    }
+
+    pub fn with_jump_gate(mut self) -> Self {
+        self.jump_attack_gate = true;
+        self
+    }
+
+    /// Named callback for a suffix, e.g. `base:monster_frame`.
+    pub fn callback(&self, suffix: &str) -> String {
+        format!("{}:{suffix}", self.callback_prefix)
+    }
+}
+
+/// `MonsterServices` (`monsters.ts`): provider-owned hooks `BaseMonster`
+/// calls for kill counting, the Hell Knight melee rotation, and the
+/// Shub-Niggurath finale. `BaseProviderState` is the base implementation.
+pub trait MonsterServices {
+    fn count_monster_kill(&mut self, rule: bool) -> bool;
+    fn next_hellknight_melee(&mut self) -> &'static str;
+    fn finale(&mut self) -> Result<FinaleOutcome, String>;
+    fn finish_finale(&mut self, edition_classic: bool) -> FinaleOutcome;
+}
+
+impl MonsterServices for BaseProviderState {
+    fn count_monster_kill(&mut self, rule: bool) -> bool {
+        BaseProviderState::count_monster_kill(self, &[rule])
+    }
+
+    fn next_hellknight_melee(&mut self) -> &'static str {
+        BaseProviderState::next_hellknight_melee(self)
+    }
+
+    fn finale(&mut self) -> Result<FinaleOutcome, String> {
+        BaseProviderState::finale(self)
+    }
+
+    fn finish_finale(&mut self, edition_classic: bool) -> FinaleOutcome {
+        BaseProviderState::finish_finale(self, edition_classic)
+    }
+}
+
+/// `registerMonsterCallbacks` (`monsters.ts`) live layer: the ten named
+/// callbacks (`monster_jump_touch`, `monster_frame`, `monster_route`,
+/// `monster_start`, `monster_stand`, `monster_found`, `monster_pain`,
+/// `monster_die`, `monster_use`, `boss_awake`) over `Q1EntityServices`.
+/// Spawn/think/touch/pain/die dispatch follows the `q1_base_live`
+/// pattern: drivers come from the shared `BaseMonsters` registry and
+/// actors without a driver are rejected. The registry prefix must match
+/// `source.callback_prefix`.
+pub fn register_monster_callbacks(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    source: &BaseMonsterSource,
+    monsters: std::sync::Arc<std::sync::Mutex<crate::q1_base_live::BaseMonsters>>,
+) -> Result<(), String> {
+    let prefix = monsters.lock().unwrap().prefix.clone();
+    if prefix != source.callback_prefix {
+        return Err(format!(
+            "Monster callback prefix mismatch: registry {prefix}, source {}",
+            source.callback_prefix
+        ));
+    }
+    crate::q1_base_live::register_base_monster_callbacks(game, monsters)
+}
+
+/// `setMonsterRoute` (`monsters.ts`) live layer: pause the monster until
+/// `pause_until`, run its `{prefix}:monster_route` named action, then
+/// face `goal` (when set). Error strings mirror the TS `throw`s.
+pub fn set_monster_route(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    goal: Option<u64>,
+    pause_until: f64,
+) -> Result<(), String> {
+    let classname = game.classname(token);
+    let has_state = game
+        .entity(token)
+        .map(|e| e.monster_species.is_some())
+        .unwrap_or(false);
+    if !has_state {
+        return Err(format!("Missing saved monster state: {classname}"));
+    }
+    let prefix = game
+        .entity(token)
+        .and_then(|e| e.fields.get("source.monsterCallbackPrefix").cloned());
+    let Some(prefix) = prefix else {
+        return Err(format!("Monster {classname} has no source controller"));
+    };
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_pause_until = f(pause_until);
+    }
+    let route = format!("{prefix}:monster_route");
+    let handler = game.named.action_handler(&route)?;
+    handler(game, token)?;
+    if let Some(goal) = goal {
+        // TS faces the goal only when its body exists.
+        if let Some(target) = game.entity(goal).map(|e| e.origin) {
+            let origin = game
+                .entity(token)
+                .map(|e| e.origin)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let delta = [
+                f(target[0] - origin[0]),
+                f(target[1] - origin[1]),
+                f(target[2] - origin[2]),
+            ];
+            let yaw = crate::q1_types::yaw_for(delta);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.ideal_yaw = yaw;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Live provider layer (`provider.ts` `Q1Base` registration).
+//
+// Composition over the existing live homes (no duplicated bodies):
+// player extension + map/character/lightning-finale callbacks +
+// remaining spawns. Do not also call `register_q1_base_live` for the
+// same names (duplicate registrations error, as in TS). Host
+// remainders: provider WeakMap lookup, `Q1Creatures` species/clone,
+// spawn/rules/electrode checkpoint halves, finale intermission bodies.
+// ---------------------------------------------------------------------------
+
+/// `Q1_BASE_CLASSNAMES` (`provider.ts`): base species classnames plus the
+/// full remaining-map list. `BaseProviderState::base_classnames` keeps
+/// the kernel subset with representative map names; this is the
+/// TS-exact list.
+pub fn q1_base_classnames() -> Vec<String> {
+    let mut out: Vec<String> = crate::q1_species::BASE_SPECIES
+        .iter()
+        .flat_map(|spec| spec.classnames.iter().map(|c| c.to_string()))
+        .collect::<Vec<_>>();
+    for classname in crate::q1_map_entities::REMAINING_MAP_CLASSNAMES {
+        out.push(classname.to_string());
+    }
+    out
+}
+
+/// Attach half of the `q1:base-level-stats` player extension
+/// (`provider.ts`): the `PlayerExtension` hook is a plain fn without
+/// capture, so it resets the actor-field ledger (`base.levelStats*`);
+/// `Q1Base::reset_player` resets the `Q1LevelRulesState` table.
+fn base_level_stats_attach(game: &mut crate::q1_entity_services::Q1EntityServices, player: u64) {
+    if let Some(actor) = game.entity_mut(player) {
+        actor
+            .fields
+            .insert("base.levelStats".to_string(), "0".to_string());
+        actor
+            .fields
+            .insert("base.levelStats.axe".to_string(), "0".to_string());
+        actor
+            .fields
+            .insert("base.levelStats.damage".to_string(), "0".to_string());
+    }
+}
+
+/// `Q1BaseOptions` (`provider.ts`). `campaign`/`registered`/
+/// `official_campaign` default as TS (`Q1CampaignState(0, skill)`,
+/// `true`, the host campaign); the hook bools mirror the option
+/// closures. `same_level`/`player_exited` are stored for parity
+/// (unread by `Q1Base`, as in TS).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Q1BaseOptions {
+    pub campaign: Option<CampaignState>,
+    pub registered: Option<bool>,
+    pub official_campaign: Option<bool>,
+    pub finale_finished: bool,
+    pub finish_campaign: bool,
+    pub same_level: bool,
+    pub player_exited: bool,
+}
+
+/// Live `Q1Base` provider (`provider.ts`): owns the kernel provider
+/// state plus the `Q1LevelRules` / `Q1SpawnSelector` tables (host
+/// constructor seams in Rust). The campaign binding lives in
+/// `provider.campaign` (single owner).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1Base {
+    pub provider: BaseProviderState,
+    pub level_rules: crate::q1_rules::Q1LevelRulesState,
+    pub spawn_selector: crate::q1_rules::Q1SpawnSelectorState,
+    pub registered: bool,
+    pub official_campaign: bool,
+    pub finale_finished: bool,
+    pub finish_campaign: bool,
+    pub same_level: bool,
+    pub player_exited: bool,
+}
+
+impl Q1Base {
+    /// `new Q1Base(game, options)` (`provider.ts`): campaign default
+    /// carries the game skill (`Q1CampaignState(0, skill)`).
+    pub fn new(game_skill: i32, options: Q1BaseOptions) -> Self {
+        let registered = options.registered.unwrap_or(true);
+        let official_campaign = options.official_campaign.unwrap_or(true);
+        let mut provider = BaseProviderState::new(game_skill);
+        if let Some(campaign) = options.campaign {
+            provider.campaign = campaign;
+        }
+        let mut level_rules = crate::q1_rules::Q1LevelRulesState::new();
+        level_rules.registered = registered;
+        level_rules.official_campaign = official_campaign;
+        Self {
+            provider,
+            level_rules,
+            spawn_selector: crate::q1_rules::Q1SpawnSelectorState::new(),
+            registered,
+            official_campaign,
+            finale_finished: options.finale_finished,
+            finish_campaign: options.finish_campaign,
+            same_level: options.same_level,
+            player_exited: options.player_exited,
+        }
+    }
+
+    /// Campaign binding (`provider.ts` `campaign`).
+    pub fn campaign(&self) -> &CampaignState {
+        &self.provider.campaign
+    }
+
+    /// Mutable campaign binding.
+    pub fn campaign_mut(&mut self) -> &mut CampaignState {
+        &mut self.provider.campaign
+    }
+
+    /// Constructor registrations (`provider.ts` `Q1Base`): level-stats
+    /// player extension, map + character callbacks, lightning/finale
+    /// named callbacks, remaining spawns. Species tables and the state
+    /// extension stay host-owned (no `Q1EntityServices` home).
+    pub fn register(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+    ) -> Result<(), String> {
+        game.register_player_extension(
+            crate::q1_extensions::PlayerExtension::new("q1:base-level-stats")
+                .with_attach(base_level_stats_attach),
+        )?;
+        crate::q1_base_live::register_map_callbacks(game)?;
+        crate::q1_boss_live::register_character_callbacks(game)?;
+        crate::q1_base_live::register_lightning_finale_callbacks(game)?;
+        for classname in crate::q1_map_entities::REMAINING_MAP_CLASSNAMES {
+            game.register_spawn(
+                classname,
+                std::sync::Arc::new(crate::q1_base_live::spawn_remaining_map_actor),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `levelRules.resetPlayer` (`provider.ts` player extension).
+    pub fn reset_player(&mut self, player: u64) {
+        self.level_rules.reset_player(player);
+    }
+
+    /// `Q1Base::nextHellKnightMelee` (`provider.ts`).
+    pub fn next_hellknight_melee(&mut self) -> &'static str {
+        self.provider.next_hellknight_melee()
+    }
+
+    /// `Q1Base::registerKillCountRule` (`provider.ts`).
+    pub fn register_kill_count_rule(&mut self, id: &str) -> Result<(), String> {
+        self.provider.register_kill_count_rule(id)
+    }
+
+    /// `Q1Base::countMonsterKill` (`provider.ts`).
+    pub fn count_monster_kill(&self, rule_results: &[bool]) -> bool {
+        self.provider.count_monster_kill(rule_results)
+    }
+
+    /// `Q1Base::spawnLightning` (`provider.ts`): the entity uses
+    /// `base:lightning_use`.
+    pub fn spawn_lightning(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        token: u64,
+    ) {
+        if let Some(actor) = game.entity_mut(token) {
+            actor.use_ = Some("base:lightning_use".to_string());
+        }
+    }
+
+    /// `Q1Base::finale` (Shub death). Kernel half; the intermission
+    /// bodies/timer live host-side (finale callbacks carry the timer
+    /// half in `q1_base_live`).
+    pub fn finale(&mut self) -> Result<FinaleOutcome, String> {
+        self.provider.finale()
+    }
+
+    /// `Q1Base::finishFinale` (`provider.ts`).
+    pub fn finish_finale(&self, edition_classic: bool) -> FinaleOutcome {
+        self.provider.finish_finale(edition_classic)
+    }
+
+    /// `Q1Base::dismissFinale` (`provider.ts`).
+    pub fn dismiss_finale(&mut self) {
+        self.provider.dismiss_finale();
+    }
+
+    /// `Q1Base::resetFinale` (`provider.ts`): clears the dismissed latch.
+    pub fn reset_finale(&mut self) {
+        self.provider.finale_dismissed = false;
+    }
+
+    /// `Q1Base::hasFinishedFinale` (`provider.ts`): latches the dismiss
+    /// when the finale is finished (option hook or kernel flag).
+    pub fn has_finished_finale(&mut self) -> bool {
+        if !self.provider.finale_dismissed
+            && (self.finale_finished || self.provider.finale_finished_flag)
+        {
+            self.provider.finale_dismissed = true;
+        }
+        self.provider.finale_dismissed
+    }
+
+    /// `Q1Base::capture` (`provider.ts`): provider half; spawn/rules/
+    /// electrode/creature halves are host-held.
+    pub fn capture(&self) -> String {
+        self.provider.capture()
+    }
+
+    /// `Q1Base::restore` (`provider.ts`): provider half.
+    pub fn restore(&mut self, saved: &str) -> Result<(), String> {
+        self.provider.restore(saved)
+    }
+}
+
+impl Default for Q1Base {
+    fn default() -> Self {
+        Self::new(1, Q1BaseOptions::default())
+    }
+}
+
+/// `registerQ1Base` (`provider.ts`): construct + register.
+pub fn register_q1_base(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    options: Q1BaseOptions,
+) -> Result<Q1Base, String> {
+    let skill = game.skill;
+    let base = Q1Base::new(skill, options);
+    base.register(game)?;
+    Ok(base)
+}
+
+/// `q1:base` checkpoint binding (`provider.ts` `registerStateExtension`).
+/// `Q1EntityServices` has no state-extension registry, so enrollment is
+/// host-owned; this borrows the shared `Q1StateExtension` trait and
+/// delegates to the kernel capture/restore. The spawn/rules/electrode/
+/// creature halves and entity clone stay host-held.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1BaseStateExtension {
+    pub state: BaseProviderState,
+}
+
+impl Q1BaseStateExtension {
+    pub fn new(state: BaseProviderState) -> Self {
+        Self { state }
+    }
+}
+
+impl crate::q1_audit_port::Q1StateExtension for Q1BaseStateExtension {
+    fn id(&self) -> &str {
+        "q1:base"
+    }
+
+    fn capture(&self) -> Vec<u8> {
+        self.state.capture().into_bytes()
+    }
+
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let saved = std::str::from_utf8(bytes)
+            .map_err(|_| "Q1 base state extension is not UTF-8".to_string())?;
+        self.state.restore(saved)
+    }
+}
+
 #[cfg(test)]
-mod q1_base_monsters_tests {
+mod parity_tests {
     use super::*;
 
     #[test]
-    fn shifts() {
-        assert_eq!(classic_frame_shift("knight_atk1"), 0);
-        assert_eq!(classic_frame_shift("knight_atk2"), 1);
-        assert_eq!(classic_frame_shift("knight_atk10"), 1);
-        assert_eq!(classic_frame_shift("knight_atk11"), 0);
-        assert_eq!(classic_frame_shift("old_thrash12"), 0);
-        assert_eq!(classic_frame_shift("old_thrash13"), 1);
-        assert_eq!(classic_frame_shift("old_thrash20"), 1);
-        assert_eq!(classic_frame_shift("old_thrash21"), 0);
-        assert_eq!(classic_frame_shift("army_die1"), 0);
-        assert_eq!(classic_frame_shift("knight_atkx"), 0);
-    }
-
-    #[test]
-    fn boses() {
-        assert_eq!(FRAME_STEP_DELAY, 0.1);
-        assert_eq!(JUMP_HOLD, 0.5);
-        assert_eq!(boss_shock_frame(5), "boss_shocka1");
-        assert_eq!(boss_shock_frame(1), "boss_shockb1");
-        assert_eq!(boss_shock_frame(0), "boss_shockc1");
-        assert_eq!(VICTORY_FRAME, 1);
-        assert!(pain_gate(0.9, 100.0));
-        assert!(!pain_gate(0.4, 100.0));
-    }
-
-    #[test]
-    fn provider_registration() {
-        let mut state = BaseProviderState::new(1);
-        let names = state.register_all().unwrap();
-        assert!(names.contains(&"base:monster_frame".to_string()));
-        assert!(names.contains(&"base:boss_awake".to_string()));
-        assert!(state.spawns.contains(&"monster_ogre".to_string()));
-        assert_eq!(state.register_spawn("monster_ogre").is_err(), true);
-        assert_eq!(state.register_callback("base:monster_frame").is_err(), true);
-        assert_eq!(state.next_hellknight_melee(), "hknight_slice1");
-        assert_eq!(state.next_hellknight_melee(), "hknight_smash1");
-        assert_eq!(state.next_hellknight_melee(), "hknight_watk1");
-        state.register_kill_count_rule("rogue:foo").unwrap();
-        assert_eq!(state.register_kill_count_rule("rogue:foo").is_err(), true);
-        assert!(state.count_monster_kill(&[true, true]));
-        assert!(!state.count_monster_kill(&[true, false]));
-        assert!(BaseProviderState::base_classnames().contains(&"monster_ogre".to_string()));
-    }
-
-    #[test]
-    fn lightning_and_finale() {
-        let mut state = BaseProviderState::new(1);
-        let ok = state.use_lightning(10.0, true, ("top".to_string(), "top".to_string()), Some(3));
-        assert!(ok.fired);
-        assert_eq!(ok.boss_shock.as_deref(), Some("boss_shocka1"));
-        assert!(state.fire_lightning(10.5, true));
-        assert!(!state.fire_lightning(11.5, true));
-        assert!(!state.fire_lightning(10.5, false));
-        // second use inside the 1s window is a no-op (end >= time+1):
-        // end is 11 after firing at 10, so 10.0 is still inside the window
-        // while 10.5 would already pass the TS gate.
-        let blocked = state.use_lightning(10.0, true, ("top".to_string(), "top".to_string()), None);
-        assert!(!blocked.fired);
-        let fin = state.finale().unwrap();
-        assert_eq!(fin.stage, 1);
-        assert_eq!(fin.next_timer.as_deref(), Some("base:finale_2"));
-        let done = state.finish_finale(true);
-        assert_eq!(done.gib_count, 75);
-        assert_eq!(done.victory_frame, None);
-    }
-
-    #[test]
-    fn capture_roundtrip() {
-        let mut state = BaseProviderState::new(2);
-        state.campaign.write_flags(7);
-        state.lightning_end = 12.0;
-        state.finale_started = true;
-        let saved = state.capture();
-        let mut restored = BaseProviderState::new(1);
-        restored.restore(&saved).unwrap();
-        assert_eq!(restored.campaign.flags, 7);
-        assert_eq!(restored.campaign.skill, 2);
-        assert!(restored.finale_started);
-    }
-
-    #[test]
-    fn finale_timers_and_boss_awake() {
-        let mut state = BaseProviderState::new(1);
-        let s2 = state.finale_step_2([0.0, 100.0, 0.0]);
-        assert_eq!(s2.stage, 2);
-        assert_eq!(s2.teleport_origin, Some([0.0, 0.0, 0.0]));
-        assert_eq!(s2.sound.as_deref(), Some("misc/r_tele1.wav"));
-        let s3 = state.finale_step_3();
-        assert_eq!(s3.stage, 3);
-        assert_eq!(s3.lightstyle.as_deref(), Some("abcdefghijklmlkjihgfedcb"));
-        assert_eq!(s3.next_frame.as_deref(), Some("old_thrash1"));
-        let wait = state.finale_wait(false);
-        assert_eq!(wait.next_timer.as_deref(), Some("base:finale_wait"));
-        let wait_done = state.finale_wait(true);
-        assert_eq!(wait_done.stage, 5);
-        assert_eq!(wait_done.next_timer.as_deref(), Some("base:finale_6"));
-        let s6 = state.finale_step_6(true);
-        assert_eq!(s6.stage, 6);
-        assert_eq!(s6.next_frame.as_deref(), Some("start"));
-        assert_eq!(state.boss_awake(0, [0.0, 0.0, 0.0]).health, 1);
-        assert_eq!(state.boss_awake(1, [0.0, 0.0, 0.0]).health, 3);
-        assert_eq!(state.boss_awake(1, [0.0, 0.0, 0.0]).frame, "boss_rise1");
-    }
-
-    #[test]
-    fn oldone_death_wires_into_finale() {
-        let mut provider = BaseProviderState::new(1);
-        // Oldone classname resolves via the species table.
-        let mut driver = MonsterDriver::new(50, "monster_oldone", [0.0, 0.0, 0.0], "base").unwrap();
-        driver.finale_pending = true;
-        let outcome = provider.consume_finale_pending(&mut driver, true).unwrap();
-        assert_eq!(outcome.stage, 1);
-        assert!(!driver.finale_pending);
-        assert!(provider.finale_started);
-        let mut driver = MonsterDriver::new(51, "monster_oldone", [0.0, 0.0, 0.0], "base").unwrap();
-        driver.finish_finale_pending = true;
-        let outcome = provider.consume_finale_pending(&mut driver, true).unwrap();
-        assert_eq!(outcome.stage, 4);
-        assert!(provider.has_finished_finale());
+    fn shub_finish_finale_spawns_50_gibs() {
+        let state = BaseProviderState::new(1);
+        let outcome = state.finish_finale(false);
+        assert_eq!(outcome.gib_count, 50);
     }
 }

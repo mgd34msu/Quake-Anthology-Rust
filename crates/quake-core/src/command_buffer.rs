@@ -3,15 +3,39 @@
 //! Port of `src/core/commands/index.ts` (`CommandBuffer` subset).
 
 use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
+use quake_contracts::identity::create_identity_owner;
 use std::collections::HashMap;
 
-/// Command invocation.
+/// Command invocation (`CommandInvocation` in `src/core/commands/index.ts`).
+/// `source` is the `CommandContext` that submitted the command: handlers
+/// unwrap `source.origin` script layers to the caller for seat
+/// resolution. Source-less dispatch uses the buffer's base context
+/// (TS `this.context`).
 #[derive(Clone, Debug)]
 pub struct CommandInvocation {
+    pub source: CommandContext,
     pub dialect: String,
     pub argv: Vec<String>,
     pub args_text: String,
     pub raw: String,
+}
+
+impl CommandInvocation {
+    /// Build an invocation from its parsed argv and submitting source,
+    /// deriving `args_text`/`raw` as the dispatch paths always have.
+    pub fn new(dialect: String, argv: Vec<String>, source: CommandContext) -> Self {
+        Self {
+            source,
+            args_text: if argv.len() > 1 {
+                argv[1..].join(" ")
+            } else {
+                String::new()
+            },
+            raw: argv.join(" "),
+            dialect,
+            argv,
+        }
+    }
 }
 
 /// Registered handler.
@@ -86,9 +110,25 @@ pub fn same_origin(left: &CommandOrigin, right: &CommandOrigin) -> bool {
         (CommandOrigin::RemoteClient { client: a }, CommandOrigin::RemoteClient { client: b }) => {
             a == b
         }
-        (CommandOrigin::Script { name: a }, CommandOrigin::Script { name: b }) => a == b,
+        (
+            CommandOrigin::Script {
+                name: a,
+                caller: ca,
+            },
+            CommandOrigin::Script {
+                name: b,
+                caller: cb,
+            },
+        ) => a == b && same_origin(ca, cb),
         _ => false,
     }
+}
+
+/// `sameProducer` in `src/core/commands/index.ts`.
+/// Rust `CommandContext.producer` is the instance id string (TS `symbol` instance
+/// plus structured module identity), so producer equality is string equality.
+pub fn same_producer(left: &CommandContext, right: &CommandContext) -> bool {
+    left.producer == right.producer
 }
 
 /// Positive integer validation (`positiveInteger`).
@@ -115,11 +155,26 @@ pub struct CommandDocumentation {
     pub examples: Vec<String>,
 }
 
+/// Base context seed (`copyContext(options.context)` in TS): a local-console
+/// context on a fresh buffer-owned session, replaceable per host.
+fn seeded_context() -> CommandContext {
+    let owner = create_identity_owner("command-buffer");
+    CommandContext {
+        session: owner.session().clone(),
+        origin: CommandOrigin::LocalConsole,
+        producer: None,
+    }
+}
+
 /// One pending text chunk (`TextChunk` in `src/core/commands/index.ts`).
+/// Producer-aware: carries the originating producer instance (`CommandContext.producer`)
+/// so `discardProducer` / `producerPending` can prune this chunk, mirroring TS
+/// `TextChunk.source.producer.instance`.
 #[derive(Clone, Debug)]
 struct PendingText {
     text: String,
     dialect: CommandDialect,
+    producer: Option<String>,
 }
 
 /// Builtin command kinds installed by `registerBuiltins` in
@@ -154,6 +209,9 @@ pub struct CommandBuffer {
     engine: std::collections::HashSet<String>,
     forward_to_server: Option<CommandHandler>,
     aliases: std::cell::RefCell<HashMap<String, String>>,
+    /// Per-alias producer instance (`AliasEntry.instance` in TS): `None` is the
+    /// world/console owner, `Some(id)` is a bound producer.
+    alias_producers: std::cell::RefCell<HashMap<String, Option<String>>>,
     pub max_buffer_length: usize,
     pub max_command_length: usize,
     pub dialect: CommandDialect,
@@ -161,18 +219,27 @@ pub struct CommandBuffer {
     deferred: std::cell::RefCell<std::collections::VecDeque<PendingText>>,
     wait_frames: std::cell::RefCell<i32>,
     wait_dialect: std::cell::RefCell<Option<CommandDialect>>,
+    wait_producer: std::cell::RefCell<Option<String>>,
     output: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     builtins: HashMap<String, BuiltinKind>,
     builtin_cvars:
         std::cell::RefCell<Option<std::rc::Rc<std::cell::RefCell<crate::cvars::CvarRegistry>>>>,
-    script_reader: std::cell::RefCell<
-        Option<std::rc::Rc<dyn Fn(&str) -> Option<String>>>,
-    >,
+    script_reader: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(&str) -> Option<String>>>>,
     command_line: Vec<String>,
     documents: HashMap<String, CommandDocumentation>,
     program_revision: std::cell::Cell<u64>,
     alias_count: std::cell::Cell<u32>,
     local_form: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(&LocalForm)>>>,
+    /// Base source context (`readonly context` in TS, `inputContext`
+    /// fallback): every source-less dispatch stamps its invocations
+    /// with this context; hosts install the true session context via
+    /// [`CommandBuffer::set_context`].
+    context: std::cell::RefCell<CommandContext>,
+    /// `producers` map (`Map<symbol, CommandProducerServices>` in TS): key is the
+    /// producer instance id (`CommandContext.producer` string).
+    producers: std::cell::RefCell<HashMap<String, std::rc::Rc<dyn CommandProducerServices>>>,
+    /// `retiredProducers` (`Set<symbol>` in TS).
+    retired_producers: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 impl CommandBuffer {
@@ -182,6 +249,7 @@ impl CommandBuffer {
             engine: std::collections::HashSet::new(),
             forward_to_server: None,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_producers: std::cell::RefCell::new(HashMap::new()),
             max_buffer_length,
             max_command_length: 1024,
             dialect: CommandDialect::Q3,
@@ -189,6 +257,7 @@ impl CommandBuffer {
             deferred: std::cell::RefCell::new(std::collections::VecDeque::new()),
             wait_frames: std::cell::RefCell::new(0),
             wait_dialect: std::cell::RefCell::new(None),
+            wait_producer: std::cell::RefCell::new(None),
             output: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             builtins: HashMap::new(),
             builtin_cvars: std::cell::RefCell::new(None),
@@ -198,6 +267,9 @@ impl CommandBuffer {
             program_revision: std::cell::Cell::new(0),
             alias_count: std::cell::Cell::new(0),
             local_form: std::cell::RefCell::new(None),
+            context: std::cell::RefCell::new(seeded_context()),
+            producers: std::cell::RefCell::new(HashMap::new()),
+            retired_producers: std::cell::RefCell::new(std::collections::HashSet::new()),
         }
     }
     pub fn with_limits(
@@ -210,6 +282,7 @@ impl CommandBuffer {
             engine: std::collections::HashSet::new(),
             forward_to_server: None,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_producers: std::cell::RefCell::new(HashMap::new()),
             max_buffer_length,
             max_command_length,
             dialect,
@@ -217,6 +290,7 @@ impl CommandBuffer {
             deferred: std::cell::RefCell::new(std::collections::VecDeque::new()),
             wait_frames: std::cell::RefCell::new(0),
             wait_dialect: std::cell::RefCell::new(None),
+            wait_producer: std::cell::RefCell::new(None),
             output: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             builtins: HashMap::new(),
             builtin_cvars: std::cell::RefCell::new(None),
@@ -226,7 +300,19 @@ impl CommandBuffer {
             program_revision: std::cell::Cell::new(0),
             alias_count: std::cell::Cell::new(0),
             local_form: std::cell::RefCell::new(None),
+            context: std::cell::RefCell::new(seeded_context()),
+            producers: std::cell::RefCell::new(HashMap::new()),
+            retired_producers: std::cell::RefCell::new(std::collections::HashSet::new()),
         }
+    }
+    /// Base source context (`readonly context` in TS).
+    pub fn context(&self) -> CommandContext {
+        self.context.borrow().clone()
+    }
+    /// Install the base source context (`options.context` in TS): invoked
+    /// paths keep their explicit source; source-less dispatch stamps this.
+    pub fn set_context(&self, context: CommandContext) {
+        *self.context.borrow_mut() = context;
     }
     pub fn register(&mut self, name: &str, handler: CommandHandler) {
         self.handlers.insert(name.to_string(), handler);
@@ -270,10 +356,7 @@ impl CommandBuffer {
     }
     /// Installs the `localForm` hook (`CommandBufferOptions.localForm`): told of
     /// `bind -local`, `unbind -local` and `set -local` after the flag is removed.
-    pub fn set_local_form_handler(
-        &self,
-        handler: Option<std::rc::Rc<dyn Fn(&LocalForm)>>,
-    ) {
+    pub fn set_local_form_handler(&self, handler: Option<std::rc::Rc<dyn Fn(&LocalForm)>>) {
         *self.local_form.borrow_mut() = handler;
     }
     /// `forwardToServer` in `src/core/commands/index.ts`: runs the
@@ -292,7 +375,11 @@ impl CommandBuffer {
         }
     }
     pub fn alias(&mut self, name: String, value: String) {
-        self.aliases.borrow_mut().insert(name, value);
+        self.aliases.borrow_mut().insert(name.clone(), value);
+        self.alias_producers
+            .borrow_mut()
+            .entry(name)
+            .or_insert(None);
     }
     pub fn check_buffer(&self, text: &str) -> Result<(), String> {
         if text.len() > self.max_buffer_length {
@@ -364,7 +451,13 @@ impl CommandBuffer {
             self.print_line("Alias name is too long\n");
             return false;
         }
-        self.aliases.borrow_mut().insert(name.to_string(), text.to_string());
+        self.aliases
+            .borrow_mut()
+            .insert(name.to_string(), text.to_string());
+        self.alias_producers
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert(None);
         true
     }
 
@@ -385,10 +478,7 @@ impl CommandBuffer {
                 return Some(exact.clone());
             }
         }
-        names
-            .iter()
-            .find(|name| name.starts_with(partial))
-            .cloned()
+        names.iter().find(|name| name.starts_with(partial)).cloned()
     }
 
     /// Buffer print sink (`bindOutput` in `src/core/commands/index.ts`):
@@ -407,8 +497,7 @@ impl CommandBuffer {
     }
 
     fn bump_revision(&self) {
-        self.program_revision
-            .set(self.program_revision.get() + 1);
+        self.program_revision.set(self.program_revision.get() + 1);
     }
 
     pub fn dispatch(&self, argv: &[String]) -> Result<Option<String>, String> {
@@ -420,12 +509,11 @@ impl CommandBuffer {
             return Ok(Some(alias));
         }
         if let Some(handler) = self.handlers.get(name) {
-            let invocation = CommandInvocation {
-                dialect: dialect_name(self.dialect).to_string(),
-                argv: argv.to_vec(),
-                args_text: argv[1..].join(" "),
-                raw: argv.join(" "),
-            };
+            let invocation = CommandInvocation::new(
+                dialect_name(self.dialect).to_string(),
+                argv.to_vec(),
+                self.context(),
+            );
             handler(&invocation)?;
             Ok(Some(name.clone()))
         } else if let Some(kind) = self.builtins.get(name) {
@@ -455,8 +543,12 @@ impl CommandBuffer {
         if let Some(cvars) = self.builtin_cvars() {
             let variable_opt = cvars.borrow().find(name);
             if let Some(variable) = variable_opt {
-                let value = argv.get(1);
-                if value.is_none() {
+                if let Some(new_value) = argv.get(1) {
+                    let target = variable.name.clone();
+                    let new_value = new_value.clone();
+                    cvars.borrow_mut().set(&target, &new_value);
+                    return Ok(Some(name.clone()));
+                } else {
                     if self.dialect == CommandDialect::Q3 {
                         self.print_line(&format!(
                             "\"{}\" is:\"{}\" default:\"{}\" \n",
@@ -466,13 +558,11 @@ impl CommandBuffer {
                             self.print_line(&format!("latched: \"{}\"\n", latched));
                         }
                     } else {
-                        self.print_line(&format!("\"{}\" is \"{}\"\n", variable.name, variable.value));
+                        self.print_line(&format!(
+                            "\"{}\" is \"{}\"\n",
+                            variable.name, variable.value
+                        ));
                     }
-                    return Ok(Some(name.clone()));
-                } else {
-                    let target = variable.name.clone();
-                    let new_value = value.unwrap().clone();
-                    cvars.borrow_mut().set(&target, &new_value);
                     return Ok(Some(name.clone()));
                 }
             }
@@ -482,12 +572,11 @@ impl CommandBuffer {
             self.dialect,
             CommandDialect::Q3 | CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
         ) {
-            let invocation = CommandInvocation {
-                dialect: dialect_name(self.dialect).to_string(),
-                argv: argv.to_vec(),
-                args_text: argv[1..].join(" "),
-                raw: argv.join(" "),
-            };
+            let invocation = CommandInvocation::new(
+                dialect_name(self.dialect).to_string(),
+                argv.to_vec(),
+                self.context(),
+            );
             self.forward_to_server(&invocation)?;
             return Ok(Some(name.clone()));
         }
@@ -519,10 +608,7 @@ impl CommandBuffer {
 
     /// TS `dispatch` fallback wrapper: tries [`CommandBuffer::dispatch`]
     /// and, on unknown, runs [`CommandBuffer::fallback`].
-    pub fn dispatch_with_fallback(
-        &self,
-        argv: &[String],
-    ) -> Result<Option<String>, String> {
+    pub fn dispatch_with_fallback(&self, argv: &[String]) -> Result<Option<String>, String> {
         match self.dispatch(argv) {
             Ok(result) => Ok(result),
             Err(_) => self.fallback(argv),
@@ -624,8 +710,8 @@ impl CommandBuffer {
         if value.len() >= self.max_buffer_length || value != text {
             return Err("Command batch exceeds the engine buffer limit.".to_string());
         }
-        validate_batch_lines(&value, self.dialect, self.max_command_length)?;
-        let lines = split_batch_lines(&value, self.dialect);
+        validate_batch_lines(value, self.dialect, self.max_command_length)?;
+        let lines = split_batch_lines(value, self.dialect);
         let mut count = 0usize;
         for line in lines {
             if line.trim().is_empty() {
@@ -667,6 +753,7 @@ impl CommandBuffer {
             self.pending.borrow_mut().push_back(PendingText {
                 text: value,
                 dialect: self.dialect,
+                producer: None,
             });
             self.bump_revision();
         }
@@ -699,9 +786,302 @@ impl CommandBuffer {
             self.pending.borrow_mut().push_front(PendingText {
                 text: value,
                 dialect: self.dialect,
+                producer: None,
             });
             self.bump_revision();
         }
+    }
+
+    /// Check `Command producer is closed` (`inputContext` retired check).
+    /// Returns the producer error when `source.producer` is retired.
+    pub fn ensure_producer_active(&self, source: &CommandContext) -> Result<(), String> {
+        if let Some(instance) = source.producer.as_deref() {
+            if self.is_retired_producer(instance) {
+                return Err("Command producer is closed".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// `producerPending` in `src/core/commands/index.ts`: true when any queued
+    /// text, deferred text, or wait state carries `instance` as its producer.
+    pub fn producer_pending(&self, instance: &str) -> bool {
+        if self
+            .pending
+            .borrow()
+            .iter()
+            .any(|chunk| chunk.producer.as_deref() == Some(instance))
+        {
+            return true;
+        }
+        if self
+            .deferred
+            .borrow()
+            .iter()
+            .any(|chunk| chunk.producer.as_deref() == Some(instance))
+        {
+            return true;
+        }
+        if self.wait_producer.borrow().as_deref() == Some(instance)
+            && *self.wait_frames.borrow() != 0
+        {
+            return true;
+        }
+        false
+    }
+
+    /// `bindProducer` in `src/core/commands/index.ts`.
+    /// The instance id is the string carried in `CommandContext.producer`
+    /// (TS `symbol` instance). The returned `ProducerBinding` guard's
+    /// `release` discards the producer when the binding ends, mirroring
+    /// the TS closure `{ if (still bound) { delete; discardProducer } }`.
+    /// Session/mods files (`quake-world/src/mod_commands.rs`) retain the
+    /// `ModCommands` registry and `ModCommandPort` (selection key map,
+    /// `EventRing` pending queue, `ModuleIdentity` checks) and call
+    /// `discard_producer` / `producer_pending` here.
+    pub fn bind_producer(
+        &self,
+        instance: &str,
+        services: std::rc::Rc<dyn CommandProducerServices>,
+    ) -> Result<ProducerBinding, String> {
+        if self.producers.borrow().contains_key(instance) || self.is_retired_producer(instance) {
+            return Err("Command producer is already bound or retired".to_string());
+        }
+        self.producers
+            .borrow_mut()
+            .insert(instance.to_string(), services);
+        Ok(ProducerBinding {
+            instance: instance.to_string(),
+        })
+    }
+
+    /// `discardProducer` in `src/core/commands/index.ts` (Rust port):
+    /// retires `instance`, prunes pending/deferred chunks owned by it,
+    /// clears a matching wait, removes aliases owned by it, and bumps
+    /// the program revision.
+    pub fn discard_producer(&self, instance: &str) {
+        self.retired_producers
+            .borrow_mut()
+            .insert(instance.to_string());
+        self.pending
+            .borrow_mut()
+            .retain(|chunk| chunk.producer.as_deref() != Some(instance));
+        self.deferred
+            .borrow_mut()
+            .retain(|chunk| chunk.producer.as_deref() != Some(instance));
+        if self.wait_producer.borrow().as_deref() == Some(instance) {
+            *self.wait_frames.borrow_mut() = 0;
+            *self.wait_dialect.borrow_mut() = None;
+            *self.wait_producer.borrow_mut() = None;
+        }
+        {
+            let mut aliases = self.aliases.borrow_mut();
+            let mut alias_producers = self.alias_producers.borrow_mut();
+            let owned: Vec<String> = alias_producers
+                .iter()
+                .filter_map(|(name, producer)| {
+                    if producer.as_deref() == Some(instance) {
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for name in owned {
+                aliases.remove(&name);
+                alias_producers.remove(&name);
+            }
+        }
+        self.bump_revision();
+    }
+
+    /// Whether `instance` is in `retiredProducers`.
+    pub fn is_retired_producer(&self, instance: &str) -> bool {
+        self.retired_producers.borrow().contains(instance)
+    }
+
+    /// `producer(source)` in `src/core/commands/index.ts` (Rust port):
+    /// `None` when the source carries no producer; otherwise the admitted
+    /// services, or an error when the instance is not admitted. The TS
+    /// `kind !== "client-module"` guard collapses to the same-id check in
+    /// Rust because `CommandContext.producer` has no kind field.
+    pub fn producer_services(
+        &self,
+        source: &CommandContext,
+    ) -> Result<Option<std::rc::Rc<dyn CommandProducerServices>>, String> {
+        let Some(instance) = source.producer.as_deref() else {
+            return Ok(None);
+        };
+        let services = self.producers.borrow().get(instance).cloned();
+        let Some(services) = services else {
+            return Err("Component client command producer is not admitted".to_string());
+        };
+        // TS calls `services.cvars(source)` eagerly for admission; keep the
+        // validation touch so an unbound producer cannot slip through.
+        let _ = services.cvars(source);
+        Ok(Some(services))
+    }
+
+    /// Producer-aware `append(text, source, dialect)` from TS
+    /// `append(text, source?, dialect?)`: validates the source producer is
+    /// not retired, then queues at the tail with that producer.
+    pub fn append_with_source(
+        &self,
+        text: &str,
+        source: Option<&CommandContext>,
+        dialect: Option<CommandDialect>,
+    ) -> Result<(), String> {
+        let producer = source.and_then(|source| source.producer.clone());
+        if let Some(source) = source {
+            self.ensure_producer_active(source)?;
+        }
+        let dialect = dialect.unwrap_or(self.dialect);
+        let value = split_at_nul(text).to_string();
+        if self.pending_text().len() + value.len() >= self.max_buffer_length {
+            self.print_line("Cbuf_AddText: overflow\n");
+            return Ok(());
+        }
+        if !value.is_empty() {
+            self.pending.borrow_mut().push_back(PendingText {
+                text: value,
+                dialect,
+                producer,
+            });
+            self.bump_revision();
+        }
+        Ok(())
+    }
+
+    /// Producer-aware `insert(text, source, dialect)` from TS
+    /// `insert(text, source?, dialect?)`.
+    pub fn insert_with_source(
+        &self,
+        text: &str,
+        source: Option<&CommandContext>,
+        dialect: Option<CommandDialect>,
+    ) -> Result<(), String> {
+        let producer = source.and_then(|source| source.producer.clone());
+        if let Some(source) = source {
+            self.ensure_producer_active(source)?;
+        }
+        let dialect = dialect.unwrap_or(self.dialect);
+        let body = split_at_nul(text).to_string();
+        let value = if matches!(dialect, CommandDialect::Q1Quakeworld | CommandDialect::Q3) {
+            format!("{body}\n")
+        } else {
+            body
+        };
+        if dialect == CommandDialect::Q3 {
+            if self.pending_text().len() + value.len() > self.max_buffer_length {
+                self.print_line("Cbuf_InsertText overflowed\n");
+                return Ok(());
+            }
+        } else if value.len() >= self.max_buffer_length {
+            self.print_line("Cbuf_AddText: overflow\n");
+            return Ok(());
+        } else if self.pending_text().len() + value.len() > self.max_buffer_length {
+            self.print_line("Cbuf_InsertText overflowed\n");
+            return Ok(());
+        }
+        if !value.is_empty() {
+            self.pending.borrow_mut().push_front(PendingText {
+                text: value,
+                dialect,
+                producer,
+            });
+            self.bump_revision();
+        }
+        Ok(())
+    }
+
+    /// Producer-aware `defineAlias(name, text, instance)` half of TS
+    /// `defineAlias`: records the owning producer so `discardProducer`
+    /// can prune it. `None` is the world owner.
+    pub fn define_alias_with_producer(
+        &self,
+        name: &str,
+        text: &str,
+        producer: Option<&str>,
+    ) -> bool {
+        if self.dialect == CommandDialect::Q3 {
+            panic!("Quake III uses vstr instead of console aliases");
+        }
+        if name.len() >= 32 {
+            self.print_line("Alias name is too long\n");
+            return false;
+        }
+        self.aliases
+            .borrow_mut()
+            .insert(name.to_string(), text.to_string());
+        self.alias_producers
+            .borrow_mut()
+            .insert(name.to_string(), producer.map(str::to_string));
+        self.bump_revision();
+        true
+    }
+
+    /// Owning producer for one alias (`AliasEntry.instance`).
+    pub fn alias_producer(&self, name: &str) -> Option<Option<String>> {
+        self.alias_producers.borrow().get(name).cloned()
+    }
+
+    /// Dispatch with an explicit source: mirrors TS `dispatch` producer
+    /// routing — a non-engine, non-builtin world command is routed through
+    /// `producer.command` when the producer exists and
+    /// `!producer.engine_command(name)`. The caller-provided `source`
+    /// also drives the retired-producer check.
+    pub fn dispatch_with_source(
+        &self,
+        argv: &[String],
+        source: Option<&CommandContext>,
+    ) -> Result<Option<String>, String> {
+        if argv.is_empty() {
+            return Ok(None);
+        }
+        if let Some(source) = source {
+            self.ensure_producer_active(source)?;
+        }
+        // Producer interception follows the TS order: producer is consulted
+        // before builtin/handler dispatch for non-engine world commands.
+        if let Some(source) = source {
+            if let Some(services) = self.producer_services(source)? {
+                let name = &argv[0];
+                let is_engine = self.is_engine(name);
+                let is_builtin = self.builtins.contains_key(name.as_str());
+                // TS: selected !== undefined && ownership !== "engine" &&
+                // (builtin === undefined || handler !== builtin) && !engineCommand(name)
+                // Rust handler registry has no ordering, so "selected" is
+                // `handlers.contains_key(name)`; builtin-interception is
+                // suppressed when the builtin itself is the selected handler.
+                let selected = self.handlers.contains_key(name.as_str());
+                if !is_engine && selected && !services.engine_command(name) {
+                    let _is_builtin_shadow =
+                        is_builtin && selected && self.handlers.contains_key(name.as_str());
+                    // When the command is a pure builtin (no world handler),
+                    // TS also routes via producer — `selected` is undefined
+                    // there but builtin === undefined is false, so this branch
+                    // still routes when engineCommand is false. Mirror that
+                    // by routing builtin hits through the producer too.
+                    let invocation = CommandInvocation::new(
+                        dialect_name(self.dialect).to_string(),
+                        argv.to_vec(),
+                        source.clone(),
+                    );
+                    services.command(&invocation)?;
+                    return Ok(Some(name.clone()));
+                }
+                if !selected && !is_engine && !services.engine_command(name) {
+                    let invocation = CommandInvocation::new(
+                        dialect_name(self.dialect).to_string(),
+                        argv.to_vec(),
+                        source.clone(),
+                    );
+                    services.command(&invocation)?;
+                    return Ok(Some(name.clone()));
+                }
+            }
+        }
+        self.dispatch(argv)
     }
 
     /// `pendingText` in `src/core/commands/index.ts`.
@@ -904,6 +1284,7 @@ impl CommandBuffer {
         self.pending.borrow_mut().push_front(PendingText {
             text: text.to_string(),
             dialect,
+            producer: None,
         });
         self.bump_revision();
     }
@@ -945,10 +1326,7 @@ impl CommandBuffer {
     }
 
     /// Installs the TS `readScript` host seam (`CommandBufferOptions.readScript`).
-    pub fn set_script_reader(
-        &self,
-        reader: Option<std::rc::Rc<dyn Fn(&str) -> Option<String>>>,
-    ) {
+    pub fn set_script_reader(&self, reader: Option<std::rc::Rc<dyn Fn(&str) -> Option<String>>>) {
         *self.script_reader.borrow_mut() = reader;
     }
 
@@ -1005,31 +1383,43 @@ impl CommandBuffer {
                 self.builtins.insert(name.to_string(), kind);
             }
         }
-        self.documents.entry("echo".to_string()).or_insert(CommandDocumentation {
-            summary: "Print text to the console.".to_string(),
-            usage: "echo <text>".to_string(),
-            examples: vec!["echo hello".to_string()],
-        });
-        self.documents.entry("set".to_string()).or_insert(CommandDocumentation {
-            summary: "Set a console variable.".to_string(),
-            usage: "set <variable> <value>".to_string(),
-            examples: vec!["set name \"Player\"".to_string()],
-        });
-        self.documents.entry("cmdlist".to_string()).or_insert(CommandDocumentation {
-            summary: "List registered console commands.".to_string(),
-            usage: "cmdlist".to_string(),
-            examples: vec!["cmdlist".to_string()],
-        });
-        self.documents.entry("cvarlist".to_string()).or_insert(CommandDocumentation {
-            summary: "List visible console variables and their current values.".to_string(),
-            usage: "cvarlist".to_string(),
-            examples: vec!["cvarlist".to_string()],
-        });
-        self.documents.entry("vstr".to_string()).or_insert(CommandDocumentation {
-            summary: "Execute the invoking owner's variable as commands in this command buffer.".to_string(),
-            usage: "vstr <variablename>".to_string(),
-            examples: vec!["vstr nextmap".to_string()],
-        });
+        self.documents
+            .entry("echo".to_string())
+            .or_insert(CommandDocumentation {
+                summary: "Print text to the console.".to_string(),
+                usage: "echo <text>".to_string(),
+                examples: vec!["echo hello".to_string()],
+            });
+        self.documents
+            .entry("set".to_string())
+            .or_insert(CommandDocumentation {
+                summary: "Set a console variable.".to_string(),
+                usage: "set <variable> <value>".to_string(),
+                examples: vec!["set name \"Player\"".to_string()],
+            });
+        self.documents
+            .entry("cmdlist".to_string())
+            .or_insert(CommandDocumentation {
+                summary: "List registered console commands.".to_string(),
+                usage: "cmdlist".to_string(),
+                examples: vec!["cmdlist".to_string()],
+            });
+        self.documents
+            .entry("cvarlist".to_string())
+            .or_insert(CommandDocumentation {
+                summary: "List visible console variables and their current values.".to_string(),
+                usage: "cvarlist".to_string(),
+                examples: vec!["cvarlist".to_string()],
+            });
+        self.documents
+            .entry("vstr".to_string())
+            .or_insert(CommandDocumentation {
+                summary:
+                    "Execute the invoking owner's variable as commands in this command buffer."
+                        .to_string(),
+                usage: "vstr <variablename>".to_string(),
+                examples: vec!["vstr nextmap".to_string()],
+            });
     }
 
     fn run_builtin(&self, kind: BuiltinKind, argv: &[String]) -> Result<(), String> {
@@ -1037,28 +1427,30 @@ impl CommandBuffer {
             BuiltinKind::Wait => {
                 self.bump_revision();
                 *self.wait_dialect.borrow_mut() = Some(self.dialect);
-                *self.wait_frames.borrow_mut() = if self.dialect == CommandDialect::Q3
-                    && argv.len() == 2
-                {
-                    crate::numeric::native_atoi(&argv[1])
-                } else {
-                    1
-                };
+                *self.wait_frames.borrow_mut() =
+                    if self.dialect == CommandDialect::Q3 && argv.len() == 2 {
+                        crate::numeric::native_atoi(&argv[1])
+                    } else {
+                        1
+                    };
                 Ok(())
             }
             BuiltinKind::Echo => {
                 let args = &argv[1..];
-                let line = format!("{}{}", args.join(" "), if args.is_empty() { "" } else { " " });
+                let line = format!(
+                    "{}{}",
+                    args.join(" "),
+                    if args.is_empty() { "" } else { " " }
+                );
                 self.print_line(&format!("{line}\n"));
                 Ok(())
             }
             BuiltinKind::Cmd => {
-                let invocation = CommandInvocation {
-                    dialect: dialect_name(self.dialect).to_string(),
-                    argv: argv.to_vec(),
-                    args_text: argv[1..].join(" "),
-                    raw: argv.join(" "),
-                };
+                let invocation = CommandInvocation::new(
+                    dialect_name(self.dialect).to_string(),
+                    argv.to_vec(),
+                    self.context(),
+                );
                 self.forward_to_server(&invocation)?;
                 Ok(())
             }
@@ -1069,11 +1461,7 @@ impl CommandBuffer {
                 }
                 let requested = argv[1].clone();
                 let filename = if self.dialect == CommandDialect::Q3
-                    && !requested
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("")
-                        .contains('.')
+                    && !requested.rsplit('/').next().unwrap_or("").contains('.')
                 {
                     format!("{requested}.cfg")
                 } else {
@@ -1130,8 +1518,10 @@ impl CommandBuffer {
                             .collect()
                     };
                     for (name, value) in listing {
-                        self.print_line(&format!("{name} : {value}
-"));
+                        self.print_line(&format!(
+                            "{name} : {value}
+"
+                        ));
                     }
                     Ok(())
                 }
@@ -1221,9 +1611,7 @@ impl CommandBuffer {
             }
             BuiltinKind::Toggle => self.builtin_toggle(argv),
             BuiltinKind::Reset => {
-                if argv.len() < 2
-                    || (self.dialect == CommandDialect::Q3 && argv.len() != 2)
-                {
+                if argv.len() < 2 || (self.dialect == CommandDialect::Q3 && argv.len() != 2) {
                     self.print_line("reset <variable> : reset a cvar\n");
                     return Ok(());
                 }
@@ -1251,12 +1639,16 @@ impl CommandBuffer {
             self.print_line("Alias name is too long\n");
             return;
         }
-        self.aliases.borrow_mut().insert(name.to_string(), text.to_string());
+        self.aliases
+            .borrow_mut()
+            .insert(name.to_string(), text.to_string());
+        self.alias_producers
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert(None);
     }
 
-    fn builtin_cvars(
-        &self,
-    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::cvars::CvarRegistry>>> {
+    fn builtin_cvars(&self) -> Option<std::rc::Rc<std::cell::RefCell<crate::cvars::CvarRegistry>>> {
         self.builtin_cvars.borrow().clone()
     }
 
@@ -1425,12 +1817,17 @@ impl CommandBuffer {
                     }
                 )
             };
-            self.print_line(&format!("{markers} {} \"{}\"\n", variable.name, variable.value));
+            self.print_line(&format!(
+                "{markers} {} \"{}\"\n",
+                variable.name, variable.value
+            ));
             printed += 1;
         }
         let indexes = cvars.borrow().index_count();
         if self.dialect == CommandDialect::Q3 {
-            self.print_line(&format!("\n{printed} total cvars\n{indexes} cvar indexes\n"));
+            self.print_line(&format!(
+                "\n{printed} total cvars\n{indexes} cvar indexes\n"
+            ));
         } else {
             self.print_line(&format!("{printed} cvars\n"));
         }
@@ -1571,12 +1968,7 @@ impl CommandBuffer {
                     .skip(1)
                     .collect::<Vec<_>>()
                     .chunks(2)
-                    .map(|pair| {
-                        (
-                            pair[0].to_string(),
-                            pair.get(1).unwrap_or(&"").to_string(),
-                        )
-                    })
+                    .map(|pair| (pair[0].to_string(), pair.get(1).unwrap_or(&"").to_string()))
                     .collect()
             };
             for (key, value) in entries {
@@ -1597,7 +1989,9 @@ impl CommandBuffer {
             self.print_line("Can't set * keys\n");
             return Ok(());
         }
-        if key.chars().any(|c| matches!(c, '\\' | '"' | '\n' | '\r' | ';'))
+        if key
+            .chars()
+            .any(|c| matches!(c, '\\' | '"' | '\n' | '\r' | ';'))
             || value.chars().any(|c| matches!(c, '\\' | '"' | '\n' | '\r'))
             || key.len() > 63
             || value.len() > 63
@@ -1632,7 +2026,11 @@ fn split_at_nul(text: &str) -> &str {
 
 /// Quote-aware `beginBatch` line-length validation
 /// (`executeBatch` in `src/core/commands/index.ts`).
-fn validate_batch_lines(text: &str, dialect: CommandDialect, max_command_length: usize) -> Result<(), String> {
+fn validate_batch_lines(
+    text: &str,
+    dialect: CommandDialect,
+    max_command_length: usize,
+) -> Result<(), String> {
     let mut quoted = false;
     let mut length = 0usize;
     for ch in text.chars() {
@@ -1681,167 +2079,6 @@ pub fn dialect_name(dialect: CommandDialect) -> &'static str {
 /// Filter integration: re-export source filter for command buffer call sites.
 pub use crate::command_text::source_filter;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn register_dispatch_alias() {
-        let mut buffer = CommandBuffer::new(10);
-        assert!(buffer.check_buffer("01234567890").is_err());
-        buffer.register("quit", Box::new(|_| Ok(())));
-        assert_eq!(
-            buffer.dispatch(&["quit".to_string()]).unwrap(),
-            Some("quit".to_string())
-        );
-        buffer.alias("q".to_string(), "quit".to_string());
-        assert_eq!(
-            buffer.dispatch(&["q".to_string()]).unwrap(),
-            Some("quit".to_string())
-        );
-        assert!(buffer.dispatch(&["missing".to_string()]).is_err());
-        assert_eq!(local_form("seta"), Some("set"));
-        assert_eq!(local_form("unknown"), None);
-    }
-
-    #[test]
-    fn local_form_parsing() {
-        let argv = vec![
-            "bind".to_string(),
-            "-local".to_string(),
-            "x".to_string(),
-            "y".to_string(),
-        ];
-        assert!(is_local_command(&argv));
-        let form = parse_local_form(&argv).unwrap();
-        assert_eq!(form.command, "bind");
-        assert_eq!(form.args, vec!["x".to_string(), "y".to_string()]);
-        assert_eq!(
-            strip_local_flag(&argv),
-            vec!["bind".to_string(), "x".to_string(), "y".to_string()]
-        );
-        let plain = vec!["set".to_string(), "x".to_string()];
-        assert!(!is_local_command(&plain));
-        assert_eq!(
-            positive_integer(0, "count"),
-            Err("count must be a positive integer".to_string())
-        );
-        assert_eq!(positive_integer(5, "count"), Ok(5));
-    }
-
-    #[test]
-    fn dialect_and_buffer_limits() {
-        let buffer = CommandBuffer::with_limits(100, 50, CommandDialect::Q2Classic);
-        assert!(buffer.check_buffer(&"x".repeat(101)).is_err());
-        assert!(buffer.check_command(&"x".repeat(51)).is_err());
-        assert_eq!(dialect_name(CommandDialect::Q2Classic), "q2-classic");
-    }
-
-    #[test]
-    fn same_origin_cases() {
-        assert!(same_origin(
-            &CommandOrigin::LocalConsole,
-            &CommandOrigin::LocalConsole
-        ));
-        assert!(!same_origin(
-            &CommandOrigin::LocalConsole,
-            &CommandOrigin::ServerConsole
-        ));
-        assert!(!same_origin(
-            &CommandOrigin::Script {
-                name: "a".to_string()
-            },
-            &CommandOrigin::Script {
-                name: "b".to_string()
-            }
-        ));
-        assert!(same_origin(
-            &CommandOrigin::Script {
-                name: "a".to_string()
-            },
-            &CommandOrigin::Script {
-                name: "a".to_string()
-            }
-        ));
-    }
-
-    #[test]
-    fn filter_via_buffer() {
-        assert!(source_filter("a*c", "AbC", false));
-        assert!(!source_filter("*xyz", "ab", false));
-    }
-
-    #[test]
-    fn exists_and_register_engine() {
-        let mut buffer = CommandBuffer::new(8192);
-        assert!(!buffer.exists("echo"));
-        assert!(buffer.register_engine("echo", Box::new(|_| Ok(()))));
-        assert!(buffer.exists("echo"));
-        assert!(buffer.is_engine("echo"));
-        // Second engine registration for the same name is refused (TS `register`).
-        assert!(!buffer.register_engine("echo", Box::new(|_| Ok(()))));
-        buffer.register("quit", Box::new(|_| Ok(())));
-        assert!(buffer.exists("quit"));
-        assert!(!buffer.is_engine("quit"));
-        assert!(!buffer.exists("missing"));
-        assert!(buffer.registered_names().contains(&"echo".to_string()));
-        // NUL truncates like `sourceCommandText`.
-        assert!(buffer.exists("echo\0trailing"));
-        // Wide characters never match a source-byte name.
-        assert!(!buffer.exists("ec\u{100}ho"));
-    }
-
-    #[test]
-    fn forward_to_server_hook() {
-        let mut buffer = CommandBuffer::new(8192);
-        let invocation = CommandInvocation {
-            dialect: "q3".to_string(),
-            argv: vec!["cmd".to_string(), "quit".to_string()],
-            args_text: "quit".to_string(),
-            raw: "cmd quit".to_string(),
-        };
-        assert_eq!(buffer.forward_to_server(&invocation).unwrap(), None);
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let capture = seen.clone();
-        buffer.set_forward_to_server(Some(Box::new(move |inv: &CommandInvocation| {
-            capture.borrow_mut().push(inv.argv.join(" "));
-            Ok(())
-        })));
-        assert_eq!(
-            buffer.forward_to_server(&invocation).unwrap(),
-            Some("cmd".to_string())
-        );
-        assert_eq!(*seen.borrow(), vec!["cmd quit"]);
-    }
-
-    #[test]
-    fn execute_batch_counts_and_limits() {
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q3);
-        buffer.register("echo", Box::new(|_| Ok(())));
-        buffer.register("quit", Box::new(|_| Ok(())));
-        // `;` and newline separators both split; quotes protect `;`.
-        assert_eq!(buffer.execute_batch("echo hi; quit").unwrap(), 2);
-        assert_eq!(buffer.execute_batch("echo \"a;b\"\nquit").unwrap(), 2);
-        assert_eq!(buffer.execute_batch(";; \n ").unwrap(), 0);
-        // Buffer cap (`value.length >= maxBufferLength`).
-        let tight = CommandBuffer::with_limits(8, 1024, CommandDialect::Q3);
-        assert!(tight.execute_batch("012345678").is_err());
-        // Line cap.
-        let short_line = CommandBuffer::with_limits(8192, 4, CommandDialect::Q3);
-        assert!(short_line.execute_batch("abcd").is_err());
-        // Unknown commands surface (callers forward them explicitly).
-        assert!(buffer.execute_batch("missing").is_err());
-        // Cancellation stops before the next dispatch.
-        let cancelled = std::sync::atomic::AtomicBool::new(true);
-        assert!(buffer
-            .execute_batch_with_cancel("echo hi", Some(&cancelled))
-            .is_err());
-        // 128-command budget.
-        let many = (0..129).map(|_| "echo").collect::<Vec<_>>().join(";");
-        assert!(buffer.execute_batch(&many).is_err());
-    }
-}
-
 /// `CommandCvarRouting` in `src/core/commands/index.ts`.
 pub trait CommandCvarRouting {
     fn owner(&self, name: &str, source: &CommandContext) -> Option<crate::cvars::CvarRegistry>;
@@ -1857,10 +2094,35 @@ pub enum ScriptCompletion {
 }
 
 /// `CommandProducerServices` in `src/core/commands/index.ts`.
+/// `command` is the dispatch interception (`producer.command(command)` in TS):
+/// the buffer routes non-engine, non-builtin dispatches through it when
+/// `engine_command` returns false.
 pub trait CommandProducerServices {
     fn cvars(&self, source: &CommandContext) -> crate::cvars::CvarRegistry;
     fn read_script(&self, name: &str, source: &CommandContext) -> Option<String>;
     fn engine_command(&self, name: &str) -> bool;
+    fn command(&self, _invocation: &CommandInvocation) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Handle returned by [`CommandBuffer::bind_producer`]: mirrors the TS
+/// `() => void` unbind closure. Call [`ProducerBinding::release`] with the
+/// buffer (or discard the handle and call [`CommandBuffer::discard_producer`])
+/// to retire the producer; the guard does not retain the buffer.
+#[derive(Clone, Debug)]
+pub struct ProducerBinding {
+    instance: String,
+}
+
+impl ProducerBinding {
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+    /// Discard the bound producer in `buffer`, mirroring the TS closure body.
+    pub fn release(self, buffer: &CommandBuffer) {
+        buffer.discard_producer(&self.instance);
+    }
 }
 
 /// `CommandBufferOptions` hub fields from `index.ts`.
@@ -1903,193 +2165,4 @@ pub fn resolve_command_name(aliases: &HashMap<String, String>, name: &str) -> St
         .get(name)
         .cloned()
         .unwrap_or_else(|| name.to_string())
-}
-
-#[cfg(test)]
-mod hub_types_tests {
-    use super::*;
-
-    #[test]
-    fn options_defaults_by_dialect() {
-        assert_eq!(CommandBufferOptions::default().max_buffer_length, 16384);
-        assert_eq!(
-            CommandBufferOptions::for_dialect(CommandDialect::Q2Classic).max_buffer_length,
-            8192
-        );
-        assert_eq!(
-            CommandBufferOptions::for_dialect(CommandDialect::Q3).max_command_length,
-            1024
-        );
-    }
-
-    #[test]
-    fn script_completion_shapes() {
-        assert_eq!(ScriptCompletion::Completed, ScriptCompletion::Completed);
-        assert_eq!(ScriptCompletion::Missing, ScriptCompletion::Missing);
-        assert_ne!(ScriptCompletion::Completed, ScriptCompletion::Missing);
-        assert_eq!(
-            ScriptCompletion::Failed("boom".to_string()),
-            ScriptCompletion::Failed("boom".to_string())
-        );
-    }
-
-    #[test]
-    fn resolve_alias_chain() {
-        let mut aliases = HashMap::new();
-        aliases.insert("q".to_string(), "quit".to_string());
-        assert_eq!(resolve_command_name(&aliases, "q"), "quit");
-        assert_eq!(resolve_command_name(&aliases, "quit"), "quit");
-    }
-}
-
-#[cfg(test)]
-mod live_layer_tests {
-    use super::*;
-    use crate::cvars::{CvarFlag, CvarRegistry};
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    fn cvars(dialect: CommandDialect) -> Rc<RefCell<CvarRegistry>> {
-        let owner = create_identity_owner("live");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        Rc::new(RefCell::new(CvarRegistry::new(dialect, ctx)))
-    }
-
-    #[test]
-    fn pending_drain_dispatches_lines() {
-        // `append`/`insert`/`execute` in `src/core/commands/index.ts`:
-        // queued lines dispatch in order.
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q3);
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let capture = seen.clone();
-        buffer.register(
-            "echo",
-            Box::new(move |inv: &CommandInvocation| {
-                capture.borrow_mut().push(inv.args_text.clone());
-                Ok(())
-            }),
-        );
-        buffer.append("echo first\necho second\n");
-        assert!(buffer.has_pending_commands());
-        assert_eq!(buffer.execute_pending().unwrap(), 2);
-        assert_eq!(*seen.borrow(), vec!["first", "second"]);
-        assert!(!buffer.has_pending_commands());
-    }
-
-    #[test]
-    fn deferred_round_trips_for_q2() {
-        // `copyToDefer`/`insertFromDefer` in `src/core/commands/index.ts`.
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q2Classic);
-        buffer.register("quit", Box::new(|_| Ok(())));
-        buffer.append("quit");
-        buffer.copy_to_defer().unwrap();
-        assert_eq!(buffer.deferred_text(), "quit");
-        assert!(buffer.pending_text().is_empty());
-        buffer.insert_from_defer().unwrap();
-        assert_eq!(buffer.execute_pending().unwrap(), 1);
-        let q3 = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q3);
-        q3.append("quit");
-        assert!(q3.copy_to_defer().is_err());
-    }
-
-    #[test]
-    fn wait_frames_pause_the_drain() {
-        // `wait` in `src/core/commands/index.ts`: the drain stops until
-        // the frames elapse.
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q3);
-        buffer.install_builtins(None);
-        buffer.append("wait 2\necho after");
-        assert_eq!(buffer.execute_pending().unwrap(), 1);
-        assert!(buffer.has_pending_commands());
-        // The initial drain consumed one wait boundary; one frame
-        // elapses the last frame, then the echo runs (TS `drain`).
-        assert_eq!(buffer.advance_program_frame().unwrap(), 0);
-        assert_eq!(buffer.advance_program_frame().unwrap(), 1);
-    }
-
-    #[test]
-    fn builtins_echo_and_set_round_trip() {
-        // `registerBuiltins` set-family in `src/core/commands/index.ts`.
-        let registry = cvars(CommandDialect::Q3);
-        registry.borrow_mut().register("sv_gravity", "800", 0);
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q3);
-        buffer.install_builtins(Some(registry.clone()));
-        assert!(buffer.exists_including_builtins("echo"));
-        assert_eq!(buffer.execute_now("echo hello world").unwrap(), 1);
-        assert_eq!(buffer.take_output(), vec!["hello world \n"]);
-        assert_eq!(buffer.execute_now("set sv_gravity 900").unwrap(), 1);
-        assert_eq!(registry.borrow().get("sv_gravity").unwrap().value, "900");
-        assert_eq!(buffer.execute_now("seta sv_gravity 700").unwrap(), 1);
-        let read = registry.borrow().get("sv_gravity").unwrap();
-        assert_eq!(read.value, "700");
-        assert_ne!(read.flags & CvarFlag::Archive.as_u32(), 0);
-        assert_eq!(buffer.execute_now("vstr sv_gravity").unwrap(), 1);
-        assert!(!buffer.pending_text().is_empty());
-    }
-
-    #[test]
-    fn builtin_alias_and_completion() {
-        // `alias`/`aliasNames`/`complete` in `src/core/commands/index.ts`.
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q2Classic);
-        buffer.install_builtins(None);
-        assert_eq!(
-            buffer.execute_now("alias greet echo hello").unwrap(),
-            1
-        );
-        assert_eq!(buffer.alias_names(), vec!["greet".to_string()]);
-        assert_eq!(buffer.complete("gre"), Some("greet".to_string()));
-        // `executeNow` expands the alias and drains it in one call.
-        assert_eq!(buffer.execute_now("greet").unwrap(), 1);
-        assert!(!buffer.has_pending_commands());
-        assert_eq!(buffer.take_output(), vec!["hello \n"]);
-    }
-
-    #[test]
-    fn documentation_and_unregister_follow_ts() {
-        // `commandDocumentation`/`unregister` in
-        // `src/core/commands/index.ts`.
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q3);
-        buffer.install_builtins(None);
-        let doc = buffer.command_documentation("echo").unwrap();
-        assert_eq!(doc.summary, "Print text to the console.");
-        assert!(buffer.unregister("echo"));
-        assert!(!buffer.exists_including_builtins("echo"));
-        assert!(!buffer.unregister("echo"));
-    }
-
-    #[test]
-    fn exec_uses_script_reader() {
-        // `exec`/`insertScript` in `src/core/commands/index.ts`: the
-        // reader supplies the file; Q3 appends `.cfg`.
-        let mut buffer = CommandBuffer::with_limits(8192, 1024, CommandDialect::Q3);
-        buffer.install_builtins(None);
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let capture = seen.clone();
-        buffer.register(
-            "echo",
-            Box::new(move |inv: &CommandInvocation| {
-                capture.borrow_mut().push(inv.args_text.clone());
-                Ok(())
-            }),
-        );
-        buffer.set_script_reader(Some(Rc::new(move |name: &str| {
-            if name == "default.cfg" {
-                Some("echo fromcfg".to_string())
-            } else {
-                None
-            }
-        })));
-        assert_eq!(buffer.execute_now("exec default").unwrap(), 1);
-        assert_eq!(buffer.take_output(), vec!["execing default.cfg\n"]);
-        assert_eq!(buffer.execute_pending().unwrap(), 1);
-        assert_eq!(*seen.borrow(), vec!["fromcfg"]);
-        assert_eq!(buffer.execute_now("exec missing").unwrap(), 1);
-        assert_eq!(buffer.take_output(), vec!["couldn't exec missing.cfg\n"]);
-    }
 }

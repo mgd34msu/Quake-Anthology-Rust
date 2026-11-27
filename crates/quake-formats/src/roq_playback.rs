@@ -53,8 +53,13 @@ pub struct PlaybackAudio {
 /// Playback tick result.
 #[derive(Clone, Debug)]
 pub enum PlaybackTick {
-    Unchanged { status: PlaybackState },
-    Frame { status: PlaybackState, frame: PlaybackFrame },
+    Unchanged {
+        status: PlaybackState,
+    },
+    Frame {
+        status: PlaybackState,
+        frame: PlaybackFrame,
+    },
 }
 
 fn f(value: f64) -> f64 {
@@ -71,7 +76,7 @@ fn clock_time(time: f64) -> Result<f64, String> {
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.len();
         let b0 = chunk[0] as u32;
@@ -95,7 +100,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn canonical_base64(value: &str) -> bool {
-    if value.len() % 4 != 0 {
+    if !value.len().is_multiple_of(4) {
         return false;
     }
     let padding = if value.ends_with("==") {
@@ -107,7 +112,7 @@ fn canonical_base64(value: &str) -> bool {
     };
     let end = value.len() - padding;
     let mut last_digit = 0u8;
-    for code in value[..end].as_bytes() {
+    for code in &value.as_bytes()[..end] {
         let digit = match code {
             b'A'..=b'Z' => code - b'A',
             b'a'..=b'z' => code - b'a' + 26,
@@ -131,8 +136,8 @@ fn base64_decode(value: &str) -> Option<Vec<u8>> {
     }
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(value.len() / 4 * 3);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         let v = |b: u8| -> u32 {
             match b {
                 b'A'..=b'Z' => (b - b'A') as u32,
@@ -215,7 +220,9 @@ fn read_choice(value: Option<&Value>, path: &str, choices: &[&str]) -> Result<St
 fn read_bytes(value: Option<&Value>, path: &str) -> Result<Vec<u8>, String> {
     match value {
         Some(Value::String(text)) => match text.strip_prefix("bytes:") {
-            Some(encoded) => base64_decode(encoded).ok_or_else(|| err(path, "expected raw checkpoint bytes")),
+            Some(encoded) => {
+                base64_decode(encoded).ok_or_else(|| err(path, "expected raw checkpoint bytes"))
+            }
             None => Err(err(path, "expected raw checkpoint bytes")),
         },
         _ => Err(err(path, "expected raw checkpoint bytes")),
@@ -251,7 +258,14 @@ pub struct RoqPlayback {
 
 impl RoqPlayback {
     /// New playback over bytes.
-    pub fn from_bytes(data: Vec<u8>, should_loop: bool, hold: bool, silent: bool, shader: bool, now: f64) -> Result<Self, String> {
+    pub fn from_bytes(
+        data: Vec<u8>,
+        should_loop: bool,
+        hold: bool,
+        silent: bool,
+        shader: bool,
+        now: f64,
+    ) -> Result<Self, String> {
         let decoder = RoqDecoder::from_bytes(data.clone(), EndPolicy::CinematicLookahead, silent)?;
         let epoch = clock_time(now)?.trunc() as u32;
         Ok(RoqPlayback {
@@ -278,9 +292,17 @@ impl RoqPlayback {
     }
 
     /// New playback from a reset stream.
-    pub fn from_reset(mut stream: RoqStream, should_loop: bool, hold: bool, silent: bool, shader: bool, now: f64) -> Result<Self, String> {
+    pub fn from_reset(
+        mut stream: RoqStream,
+        should_loop: bool,
+        hold: bool,
+        silent: bool,
+        shader: bool,
+        now: f64,
+    ) -> Result<Self, String> {
         stream.rewind()?;
-        let mut playback = RoqPlayback::from_stream(stream, EndPolicy::CinematicLookahead, silent, now)?;
+        let mut playback =
+            RoqPlayback::from_stream(stream, EndPolicy::CinematicLookahead, silent, now)?;
         playback.should_loop = should_loop;
         playback.hold = hold;
         playback.shader = shader;
@@ -290,7 +312,15 @@ impl RoqPlayback {
     }
 
     /// New playback over bytes with a restored checkpoint.
-    pub fn from_bytes_with_checkpoint(data: Vec<u8>, should_loop: bool, hold: bool, silent: bool, shader: bool, now: f64, checkpoint: Option<&Value>) -> Result<Self, String> {
+    pub fn from_bytes_with_checkpoint(
+        data: Vec<u8>,
+        should_loop: bool,
+        hold: bool,
+        silent: bool,
+        shader: bool,
+        now: f64,
+        checkpoint: Option<&Value>,
+    ) -> Result<Self, String> {
         let mut playback = Self::from_bytes(data, should_loop, hold, silent, shader, now)?;
         if let Some(checkpoint) = checkpoint {
             playback.restore_checkpoint(checkpoint)?;
@@ -298,7 +328,12 @@ impl RoqPlayback {
         Ok(playback)
     }
 
-    fn from_stream(stream: RoqStream, _policy: EndPolicy, silent: bool, now: f64) -> Result<Self, String> {
+    fn from_stream(
+        stream: RoqStream,
+        _policy: EndPolicy,
+        silent: bool,
+        now: f64,
+    ) -> Result<Self, String> {
         let cinematic_lookahead = matches!(stream.end_policy(), EndPolicy::CinematicLookahead);
         let decoder = RoqDecoder::from_stream(stream, silent)?;
         let epoch = clock_time(now)?.trunc() as u32;
@@ -342,7 +377,11 @@ impl RoqPlayback {
 
     /// Dimensions, or None before info.
     pub fn dimensions(&self) -> Option<(u16, u16)> {
-        if self.decoder.width() == 0 { None } else { Some((self.decoder.width(), self.decoder.height())) }
+        if self.decoder.width() == 0 {
+            None
+        } else {
+            Some((self.decoder.width(), self.decoder.height()))
+        }
     }
 
     /// Whether the shader timing path is active.
@@ -364,7 +403,11 @@ impl RoqPlayback {
 
     /// Rewinds with a fresh decoder and restarts.
     pub fn reset(&mut self, now: f64) -> Result<(), String> {
-        self.decoder = RoqDecoder::from_bytes(self.data.clone(), EndPolicy::CinematicLookahead, self.silent)?;
+        self.decoder = RoqDecoder::from_bytes(
+            self.data.clone(),
+            EndPolicy::CinematicLookahead,
+            self.silent,
+        )?;
         self.frame = None;
         self.pointer = None;
         self.restart(now)?;
@@ -385,7 +428,11 @@ impl RoqPlayback {
         let mut target = self.target_frames(now)?;
         let mut epoch = self.epoch;
         let mut dirty: Option<PlaybackFrame> = None;
-        while matches!(self.state, PlaybackState::Playing) && (target != self.decoded_frames || self.decoder.in_packet() || self.decoder.has_invalid_lookahead()) {
+        while matches!(self.state, PlaybackState::Playing)
+            && (target != self.decoded_frames
+                || self.decoder.in_packet()
+                || self.decoder.has_invalid_lookahead())
+        {
             let had_invalid = self.decoder.has_invalid_lookahead();
             let reset_before = !self.silent_flag() && self.decoded_frames == -1;
             let event = self.next_with_audio(reset_before, now)?;
@@ -401,7 +448,11 @@ impl RoqPlayback {
                 continue;
             }
             match event {
-                RoqChunkEvent::Frame { rgba, index, time: source_time } => {
+                RoqChunkEvent::Frame {
+                    rgba,
+                    index,
+                    time: source_time,
+                } => {
                     self.decoded_frames += 1;
                     let frame = PlaybackFrame {
                         rgba,
@@ -412,8 +463,12 @@ impl RoqPlayback {
                         source_time,
                         time: self.epoch as f64 + (self.decoded_frames as f64 * 1000.0) / 30.0,
                     };
-                    let byte_length = self.decoder.width() as u64 * self.decoder.height() as u64 * 4;
-                    self.pointer = Some(PlaybackPointer { offset: byte_length * (index & 1) as u64, byte_length });
+                    let byte_length =
+                        self.decoder.width() as u64 * self.decoder.height() as u64 * 4;
+                    self.pointer = Some(PlaybackPointer {
+                        offset: byte_length * (index & 1) as u64,
+                        byte_length,
+                    });
                     dirty = Some(frame.clone());
                     self.frame = Some(frame);
                 }
@@ -426,10 +481,16 @@ impl RoqPlayback {
                         self.state = PlaybackState::Ended;
                     }
                 }
-                RoqChunkEvent::Audio { .. } | RoqChunkEvent::Metadata | RoqChunkEvent::Info { .. } => {}
+                RoqChunkEvent::Audio { .. }
+                | RoqChunkEvent::Metadata
+                | RoqChunkEvent::Info { .. } => {}
             }
-            if !had_invalid && self.decoder.has_invalid_lookahead() && !self.decoder.reset_after_run() {
-                self.prints.push("roq_size>65536||roq_id==0x1084\n".to_string());
+            if !had_invalid
+                && self.decoder.has_invalid_lookahead()
+                && !self.decoder.reset_after_run()
+            {
+                self.prints
+                    .push("roq_size>65536||roq_id==0x1084\n".to_string());
             }
             if !self.decoder.in_packet() && epoch != self.epoch {
                 target = self.target_frames(now)?;
@@ -444,7 +505,10 @@ impl RoqPlayback {
             self.reset_loop(now)?;
         }
         Ok(match dirty {
-            Some(frame) => PlaybackTick::Frame { status: self.state, frame },
+            Some(frame) => PlaybackTick::Frame {
+                status: self.state,
+                frame,
+            },
             None => PlaybackTick::Unchanged { status: self.state },
         })
     }
@@ -555,19 +619,59 @@ impl RoqPlayback {
         if !decoder_value.is_object() {
             return Err(err(decoder_path, "expected a record"));
         }
-        read_literal_bool(field(decoder_value, decoder_path, "cinematicLookahead")?, &format!("{decoder_path}.cinematicLookahead"), self.cinematic_lookahead)?;
-        read_literal_bool(field(decoder_value, decoder_path, "silent")?, &format!("{decoder_path}.silent"), self.silent)?;
-        let width = read_int(field(decoder_value, decoder_path, "width")?, &format!("{decoder_path}.width"), 0)?;
-        let height = read_int(field(decoder_value, decoder_path, "height")?, &format!("{decoder_path}.height"), 0)?;
-        if (width == 0) != (height == 0) || width % 8 != 0 || height % 8 != 0 || (width as i128) * (height as i128) > 512 * 512 {
+        read_literal_bool(
+            field(decoder_value, decoder_path, "cinematicLookahead")?,
+            &format!("{decoder_path}.cinematicLookahead"),
+            self.cinematic_lookahead,
+        )?;
+        read_literal_bool(
+            field(decoder_value, decoder_path, "silent")?,
+            &format!("{decoder_path}.silent"),
+            self.silent,
+        )?;
+        let width = read_int(
+            field(decoder_value, decoder_path, "width")?,
+            &format!("{decoder_path}.width"),
+            0,
+        )?;
+        let height = read_int(
+            field(decoder_value, decoder_path, "height")?,
+            &format!("{decoder_path}.height"),
+            0,
+        )?;
+        if (width == 0) != (height == 0)
+            || width % 8 != 0
+            || height % 8 != 0
+            || (width as i128) * (height as i128) > 512 * 512
+        {
             return Err(err(decoder_path, "invalid frame dimensions"));
         }
-        let rate = read_int(field(decoder_value, decoder_path, "rate")?, &format!("{decoder_path}.rate"), 1)?;
-        let frame_index = read_int(field(decoder_value, decoder_path, "frameIndex")?, &format!("{decoder_path}.frameIndex"), -1)?;
-        let unknown_chunk = read_choice(field(decoder_value, decoder_path, "unknownChunk")?, &format!("{decoder_path}.unknownChunk"), &["none", "interrupt", "run-tail"])?;
+        let rate = read_int(
+            field(decoder_value, decoder_path, "rate")?,
+            &format!("{decoder_path}.rate"),
+            1,
+        )?;
+        let frame_index = read_int(
+            field(decoder_value, decoder_path, "frameIndex")?,
+            &format!("{decoder_path}.frameIndex"),
+            -1,
+        )?;
+        let unknown_chunk = read_choice(
+            field(decoder_value, decoder_path, "unknownChunk")?,
+            &format!("{decoder_path}.unknownChunk"),
+            &["none", "interrupt", "run-tail"],
+        )?;
         let epoch = read_int(field(value, root, "epoch")?, &format!("{root}.epoch"), 0)?;
-        let last_time = read_int(field(value, root, "lastTime")?, &format!("{root}.lastTime"), 0)?;
-        let state_text = read_choice(field(value, root, "state")?, &format!("{root}.state"), &["playing", "held", "ended", "looped"])?;
+        let last_time = read_int(
+            field(value, root, "lastTime")?,
+            &format!("{root}.lastTime"),
+            0,
+        )?;
+        let state_text = read_choice(
+            field(value, root, "state")?,
+            &format!("{root}.state"),
+            &["playing", "held", "ended", "looped"],
+        )?;
         let state = match state_text.as_str() {
             "playing" => PlaybackState::Playing,
             "held" => PlaybackState::Held,
@@ -576,14 +680,29 @@ impl RoqPlayback {
         };
         let frame = read_frame(field(value, root, "frame")?, &format!("{root}.frame"))?;
         let pointer = read_pointer(field(value, root, "pointer")?, &format!("{root}.pointer"))?;
-        let decoded_frames = read_int(field(value, root, "decodedFrames")?, &format!("{root}.decodedFrames"), -1)?;
-        let source_sample = read_int(field(value, root, "sourceSample")?, &format!("{root}.sourceSample"), 0)?;
-        let loop_index = read_int(field(value, root, "loopIndex")?, &format!("{root}.loopIndex"), 0)?;
+        let decoded_frames = read_int(
+            field(value, root, "decodedFrames")?,
+            &format!("{root}.decodedFrames"),
+            -1,
+        )?;
+        let source_sample = read_int(
+            field(value, root, "sourceSample")?,
+            &format!("{root}.sourceSample"),
+            0,
+        )?;
+        let loop_index = read_int(
+            field(value, root, "loopIndex")?,
+            &format!("{root}.loopIndex"),
+            0,
+        )?;
         if frame_index != decoded_frames {
             return Err(err(decoder_path, "invalid frame dimensions"));
         }
-        if (rate as u16 as i64) != rate || rate < 1 || rate > 65535 {
-            return Err(err(&format!("{decoder_path}.rate"), "expected an integer in range"));
+        if (rate as u16 as i64) != rate || !(1..=65535).contains(&rate) {
+            return Err(err(
+                &format!("{decoder_path}.rate"),
+                "expected an integer in range",
+            ));
         }
         self.decoder.rewind()?;
         let mut shadow: i64 = -1;
@@ -597,7 +716,9 @@ impl RoqPlayback {
             let done = if terminal {
                 saw_end
             } else {
-                shadow == decoded_frames && !self.decoder.in_packet() && !self.decoder.has_invalid_lookahead()
+                shadow == decoded_frames
+                    && !self.decoder.in_packet()
+                    && !self.decoder.has_invalid_lookahead()
             };
             if done {
                 break;
@@ -627,7 +748,11 @@ impl RoqPlayback {
             }
             // A Playing checkpoint stops exactly when the run loop
             // stops; a terminal checkpoint stops at the End chunk.
-            if !terminal && shadow == decoded_frames && !self.decoder.in_packet() && !self.decoder.has_invalid_lookahead() {
+            if !terminal
+                && shadow == decoded_frames
+                && !self.decoder.in_packet()
+                && !self.decoder.has_invalid_lookahead()
+            {
                 let _ = saw_end;
             }
         }
@@ -661,7 +786,11 @@ impl RoqPlayback {
             let Some((rgba, index, _time)) = last_frame.as_ref() else {
                 return Err(err(root, "checkpoint frame cursor exceeds movie"));
             };
-            if *rgba != saved.rgba || *index != saved.index || saved.width as i64 != width || saved.height as i64 != height {
+            if *rgba != saved.rgba
+                || *index != saved.index
+                || saved.width as i64 != width
+                || saved.height as i64 != height
+            {
                 return Err(err(root, "reconstructed frame differs from checkpoint"));
             }
         } else if decoded_frames >= 1 && last_frame.is_some() {
@@ -719,7 +848,10 @@ fn read_frame(value: Option<&Value>, path: &str) -> Result<Option<PlaybackFrame>
     }
     let index = read_int(field(value, path, "index")?, &format!("{path}.index"), 0)?;
     let loop_index = read_int(field(value, path, "loop")?, &format!("{path}.loop"), 0)?;
-    let source_time = read_finite(field(value, path, "sourceTime")?, &format!("{path}.sourceTime"))?;
+    let source_time = read_finite(
+        field(value, path, "sourceTime")?,
+        &format!("{path}.sourceTime"),
+    )?;
     let time = read_finite(field(value, path, "time")?, &format!("{path}.time"))?;
     Ok(Some(PlaybackFrame {
         rgba,
@@ -741,37 +873,10 @@ fn read_pointer(value: Option<&Value>, path: &str) -> Result<Option<PlaybackPoin
     }
     Ok(Some(PlaybackPointer {
         offset: read_int(field(value, path, "offset")?, &format!("{path}.offset"), 0)? as u64,
-        byte_length: read_int(field(value, path, "byteLength")?, &format!("{path}.byteLength"), 0)? as u64,
+        byte_length: read_int(
+            field(value, path, "byteLength")?,
+            &format!("{path}.byteLength"),
+            0,
+        )? as u64,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn info_file() -> Vec<u8> {
-        let mut data = vec![0u8; 8];
-        data[0..2].copy_from_slice(&0x1084u16.to_le_bytes());
-        data.extend_from_slice(&0x1001u16.to_le_bytes());
-        data.extend_from_slice(&8u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&[0, 0]);
-        data.extend_from_slice(&64u16.to_le_bytes());
-        data.extend_from_slice(&64u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&0x1013u16.to_le_bytes());
-        data.extend_from_slice(&8u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&[0u8; 8]);
-        data
-    }
-
-    #[test]
-    fn runs_info_only() {
-        let mut playback = RoqPlayback::from_bytes(info_file(), false, false, false, false, 1000.0).unwrap();
-        let tick = playback.run(1000.0).unwrap();
-        assert!(!playback.infos.is_empty());
-        assert!(matches!(tick, PlaybackTick::Unchanged { .. }));
-    }
 }

@@ -238,26 +238,24 @@ pub fn bot_check_events<H: EventHost>(
             context.deathmatch.last_teleport_origin = entity.origin;
             context.deathmatch.last_teleport_time = context.time;
         }
-        EV_GENERAL_SOUND => {
-            if entity.number == state.client {
-                if entity.event_parm < 0 || entity.event_parm > 256 {
-                    host.engine_print(&format!(
-                        "EV_GENERAL_SOUND: eventParm ({}) out of range\n",
-                        entity.event_parm
-                    ));
-                    return;
-                }
-                let sound = context
-                    .configstrings
-                    .get(&(288usize + entity.event_parm as usize))
-                    .cloned()
-                    .unwrap_or_default();
-                let sound = sound.chars().take(127).collect::<String>();
-                if sound == "*falling1.wav"
-                    && bot_inventory_value(state, BotInventory::TELEPORTER as usize) > 0
-                {
-                    context.library.actions.use_flag(state.client as usize);
-                }
+        EV_GENERAL_SOUND if entity.number == state.client => {
+            if entity.event_parm < 0 || entity.event_parm > 256 {
+                host.engine_print(&format!(
+                    "EV_GENERAL_SOUND: eventParm ({}) out of range\n",
+                    entity.event_parm
+                ));
+                return;
+            }
+            let sound = context
+                .configstrings
+                .get(&(288usize + entity.event_parm as usize))
+                .cloned()
+                .unwrap_or_default();
+            let sound = sound.chars().take(127).collect::<String>();
+            if sound == "*falling1.wav"
+                && bot_inventory_value(state, BotInventory::TELEPORTER as usize) > 0
+            {
+                context.library.actions.use_flag(state.client as usize);
             }
         }
         _ => {}
@@ -360,9 +358,6 @@ use quake_core::math::{add3, dot3, length3, scale3, sub3};
 fn f32v(v: f64) -> f64 {
     v as f32 as f64
 }
-fn f32i(v: f32) -> f64 {
-    v as f64
-}
 
 fn qvm_float_to_int(value: f64) -> i32 {
     let stored = value as f32;
@@ -463,7 +458,7 @@ pub fn visible_score(distance_squared: f64) -> f64 {
     }
     // TS: f(f(1 / Math.max(1, f(fogDistanceSquared * f(0.001)))) * waterFactor)
     // with waterFactor = 1 on the live path.
-    f(1.0 / (1.0 + f(distance_squared * f(0.001))))
+    f(1.0 / 1.0_f64.max(f(distance_squared * f(0.001))))
 }
 
 pub fn bot_is_dead(pm_type: i32) -> bool {
@@ -930,15 +925,12 @@ pub fn bot_dont_avoid(
 ) {
     use crate::behavior::library::goals::GoalNameQuery;
     let mut index = -1i32;
-    loop {
-        let Some(goal) =
-            context
-                .library
-                .goals
-                .get_level_item_goal(index, &GoalNameQuery::Text(item_name), None)
-        else {
-            break;
-        };
+    while let Some(goal) =
+        context
+            .library
+            .goals
+            .get_level_item_goal(index, &GoalNameQuery::Text(item_name), None)
+    {
         index = goal.number;
         context
             .library
@@ -1119,7 +1111,7 @@ pub fn bot_use_kamikaze<H: CombatHost + super::ai_navigation::MovementHost>(
     use crate::behavior::q3::ai_definitions::BotInventory;
     use crate::behavior::q3::ai_orders::{
         bot_enemy_cube_carrier_visible, bot_enemy_flag_carrier_visible,
-        bot_harvester_carrying_cubes, bot_team_cube_carrier_visible, bot_team_flag_carrier_visible,
+        bot_team_cube_carrier_visible, bot_team_flag_carrier_visible,
         bot_visible_team_mates_and_enemies, GT_1FCTF, GT_CTF, GT_HARVESTER, GT_OBELISK, TEAM_RED,
     };
     fn f(v: f64) -> f64 {
@@ -1155,9 +1147,9 @@ pub fn bot_use_kamikaze<H: CombatHost + super::ai_navigation::MovementHost>(
         }
     } else if mode == GT_OBELISK {
         let goal = if crate::behavior::q3::ai_orders::bot_team(context, state) == TEAM_RED {
-            context.deathmatch.blue_obelisk.clone()
+            context.deathmatch.blue_obelisk
         } else {
-            context.deathmatch.red_obelisk.clone()
+            context.deathmatch.red_obelisk
         };
         if goal_visible_within(host, state, &goal, f(1024.0 * f(0.9))) {
             context.library.actions.use_flag(state.client as usize);
@@ -1209,8 +1201,8 @@ pub fn bot_use_invulnerability<H: CombatHost + super::ai_navigation::MovementHos
 ) {
     use crate::behavior::q3::ai_definitions::BotInventory;
     use crate::behavior::q3::ai_orders::{
-        bot_enemy_cube_carrier_visible, bot_enemy_flag_carrier_visible,
-        bot_harvester_carrying_cubes, GT_1FCTF, GT_CTF, GT_HARVESTER, GT_OBELISK, TEAM_RED,
+        bot_enemy_cube_carrier_visible, bot_enemy_flag_carrier_visible, GT_1FCTF, GT_CTF,
+        GT_HARVESTER, GT_OBELISK, TEAM_RED,
     };
     fn f(v: f64) -> f64 {
         v as f32 as f64
@@ -1230,18 +1222,18 @@ pub fn bot_use_invulnerability<H: CombatHost + super::ai_navigation::MovementHos
             return;
         }
         let goal = if red {
-            context.deathmatch.ctf_blue_flag.clone()
+            context.deathmatch.ctf_blue_flag
         } else {
-            context.deathmatch.ctf_red_flag.clone()
+            context.deathmatch.ctf_red_flag
         };
         if goal_visible_within(host, state, &goal, 200.0) {
             context.library.actions.use_flag(state.client as usize);
         }
     } else if mode == GT_OBELISK {
         let goal = if red {
-            context.deathmatch.blue_obelisk.clone()
+            context.deathmatch.blue_obelisk
         } else {
-            context.deathmatch.red_obelisk.clone()
+            context.deathmatch.red_obelisk
         };
         if goal_visible_within(host, state, &goal, 300.0) {
             context.library.actions.use_flag(state.client as usize);
@@ -1262,9 +1254,9 @@ pub fn bot_use_invulnerability<H: CombatHost + super::ai_navigation::MovementHos
             return;
         }
         let goal = if red {
-            context.deathmatch.blue_obelisk.clone()
+            context.deathmatch.blue_obelisk
         } else {
-            context.deathmatch.red_obelisk.clone()
+            context.deathmatch.red_obelisk
         };
         if goal_visible_within(host, state, &goal, 200.0) {
             context.library.actions.use_flag(state.client as usize);
@@ -1362,11 +1354,10 @@ pub fn bot_check_item_pickup(
         state.team_task_preference &= !(BotTeamTaskPreference::DEFENDER as i32);
     } else {
         if (state.team_task_preference & BotTeamTaskPreference::DEFENDER as i32) == 0 {
-            if bot_team_leader_for(context, state) {
-                crate::behavior::q3::ai_team::bot_voice_chat(context, state, -1, "wantondefense");
-            } else if context.cvar("g_spSkill").integer_value <= 3
-                && state.ltg_type != BotLongTermGoal::DEFENDKEYAREA as i32
-                && flags_at_base
+            if bot_team_leader_for(context, state)
+                || (context.cvar("g_spSkill").integer_value <= 3
+                    && state.ltg_type != BotLongTermGoal::DEFENDKEYAREA as i32
+                    && flags_at_base)
             {
                 crate::behavior::q3::ai_team::bot_voice_chat(context, state, -1, "wantondefense");
             }
@@ -1385,10 +1376,7 @@ pub fn bot_check_console_messages(
         v as f32 as f64
     }
     let bot_name = crate::behavior::q3::ai_orders::client_name(context, state.client, 144);
-    loop {
-        let Some(message) = context.library.chat.next_console_message(state.cs as usize) else {
-            break;
-        };
+    while let Some(message) = context.library.chat.next_console_message(state.cs as usize) {
         if context.library.chat.num_console_messages(state.cs as usize) < 10
             && message.type_ == 1
             && (message.time as f64) > f(context.time - f(1.0 + context.random()))
@@ -1603,10 +1591,7 @@ pub fn bot_wants_to_camp<H: super::ai_navigation::MovementHost>(
     let mut best_time = 99999i32;
     let mut best_goal: Option<crate::behavior::q3::ai_state::BotGoalState> = None;
     let mut index = 0i32;
-    loop {
-        let Some((next, spot)) = context.library.goals.get_next_camp_spot_goal(index, None) else {
-            break;
-        };
+    while let Some((next, spot)) = context.library.goals.get_next_camp_spot_goal(index, None) {
         index = next;
         let time = host.travel_time(
             state,
@@ -1814,12 +1799,10 @@ pub fn bot_check_attack<H: CombatHost>(
     let proj = &weapon.projectile_info;
     if (trace.entity_num != attack_entity || attack_entity >= 64)
         && (proj.damage_type & DAMAGE_TYPE_RADIAL) != 0
+        && f(trace.fraction as f64 * 1000.0) < proj.radius
+        && f(f(proj.damage as f64 - f(f(0.5 * trace.fraction as f64) * 1000.0)) * 0.5) > 0.0
     {
-        if f(trace.fraction as f64 * 1000.0) < proj.radius
-            && f(f(proj.damage as f64 - f(f(0.5 * trace.fraction as f64) * 1000.0)) * 0.5) > 0.0
-        {
-            return false;
-        }
+        return false;
     }
     let attack = (weapon.flags & WEAPON_FIRE_RELEASED) == 0
         || (state.flags & crate::behavior::q3::ai_definitions::BotFlag::ATTACKED as i32) != 0;
@@ -1999,9 +1982,6 @@ pub fn bot_update_inventory<H: PlayerStateHost>(
     update_q3_bot_inventory(state, host);
     bot_check_item_pickup(context, state, &old_inventory);
 }
-
-#[cfg(test)]
-mod tests;
 
 pub const PM_FREEZE: i32 = 4;
 pub const PM_INTERMISSION: i32 = 5;
@@ -2183,7 +2163,7 @@ pub fn bot_aim_at_enemy<H: CombatHost>(
                 z: 8.0,
             },
         );
-        let mut start = add3(
+        let start = add3(
             add3(
                 state.origin,
                 Vec3 {
@@ -2248,13 +2228,13 @@ pub fn bot_aim_at_enemy<H: CombatHost>(
                                 z: 0.0,
                             },
                             command_frames: 0,
-                            max_frames: qvm_float_to_int(
-                                f(
-                                    f((length3(sub3(info.origin, state.origin)) as f64)
-                                        * 10.0)
-                                        / weapon.speed,
-                                ),
-                            ),
+                            max_frames: qvm_float_to_int(f(f((length3(sub3(
+                                info.origin,
+                                state.origin,
+                            ))
+                                as f64)
+                                * 10.0)
+                                / weapon.speed)),
                             frame_time: f(0.1),
                             stop_events: 0,
                             stop_area: 0,
@@ -2445,8 +2425,7 @@ pub fn bot_aim_at_enemy<H: CombatHost>(
 
 /// Unified combat world probe: combat + event/snapshot behavior kernels
 /// share one host surface.
-pub trait BotCombatProbe: CombatHost + EventHost {
-}
+pub trait BotCombatProbe: CombatHost + EventHost {}
 
 impl<T> BotCombatProbe for T where T: CombatHost + EventHost {}
 

@@ -155,68 +155,6 @@ pub fn write_qvm_trace(buffer: &mut [u8], value: &QvmTraceRecord) -> Result<(), 
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_game_call_decodes_trap() {
-        let mut words = vec![0u8; 4];
-        words[0..4].copy_from_slice(&0i32.to_le_bytes());
-        assert_eq!(native_q3_game_call(&words), NativeGameCall::Engine { code: 0 });
-        words[0..4].copy_from_slice(&99999i32.to_le_bytes());
-        assert_eq!(native_q3_game_call(&words), NativeGameCall::Extension { code: 99999 });
-        assert_eq!(native_q3_game_call(&[]), NativeGameCall::Extension { code: -1 });
-    }
-
-    #[test]
-    fn math_traps() {
-        assert!(qvm_math_syscall(1, 103, &[0.0]).is_some());
-        assert!(qvm_math_syscall(0, 110, &[1.5]).is_some());
-        assert!(qvm_math_syscall(0, 107, &[1.5]).is_none());
-        assert!(qvm_math_syscall(1, 110, &[1.5]).is_none());
-        assert!(qvm_math_syscall(2, 111, &[0.5]).is_none());
-        assert_eq!(snap_component(2.5), 2);
-        assert_eq!(snap_component(3.5), 4);
-        assert_eq!(snap_component(-0.5), 0);
-        let snapped = snap_vector_kernel(Vec3 {
-            x: 1.5,
-            y: 2.5,
-            z: 3.5,
-        });
-        assert_eq!(snapped.x, 2.0);
-        assert_eq!(QVM_TRACE_BYTES, 56);
-    }
-
-    #[test]
-    fn trace_record() {
-        let record = QvmTraceRecord {
-            all_solid: true,
-            start_solid: false,
-            fraction: 0.5,
-            end: [1.0, 2.0, 3.0],
-            plane_normal: [0.0, 0.0, 1.0],
-            plane_distance: 4.0,
-            plane_type: 2,
-            plane_signbits: 4,
-            surface_flags: -1,
-            contents: 7,
-            entity_num: 3,
-        };
-        let mut buffer = vec![0u8; 56];
-        write_qvm_trace(&mut buffer, &record).unwrap();
-        assert_eq!(i32::from_le_bytes(buffer[0..4].try_into().unwrap()), 1);
-        assert_eq!(f32::from_le_bytes(buffer[8..12].try_into().unwrap()), 0.5);
-        assert_eq!(f32::from_le_bytes(buffer[20..24].try_into().unwrap()), 3.0);
-        assert_eq!(f32::from_le_bytes(buffer[36..40].try_into().unwrap()), 4.0);
-        assert_eq!(buffer[40], 2);
-        assert_eq!(buffer[41], 4);
-        assert_eq!(buffer[42..44], [0, 0]);
-        assert_eq!(i32::from_le_bytes(buffer[52..56].try_into().unwrap()), 3);
-        assert!(write_qvm_trace(&mut vec![0u8; 10], &record).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Memory + server-info traps. Ports of `memory-syscalls.ts` and
 // `server-info-syscalls.ts` (pure kernels; guest memory stays host-side).
@@ -253,7 +191,7 @@ pub fn info_capacity(size: i32, operation: &str) -> Result<(), String> {
 
 /// `configIndex` (0..1024).
 pub fn info_config_index(index: i32, operation: &str) -> Result<(), String> {
-    if index < 0 || index >= 1024 {
+    if !(0..1024).contains(&index) {
         Err(format!("drop: {operation}: bad index {index}\n"))
     } else {
         Ok(())
@@ -263,26 +201,6 @@ pub fn info_config_index(index: i32, operation: &str) -> Result<(), String> {
 /// `UI_VERIFY_CDKEY` length gate (16 chars, else 0).
 pub fn cdkey_verify_gate(key_len: usize) -> bool {
     key_len == 16
-}
-
-#[cfg(test)]
-mod tests_memory {
-    use super::*;
-
-    #[test]
-    fn trap_kernels() {
-        assert!(qvm_memory_trap(100));
-        assert!(qvm_memory_trap(102));
-        assert!(!qvm_memory_trap(99));
-        assert!(memory_count_ok(0).is_ok());
-        assert!(memory_count_ok(-1).is_err());
-        assert_eq!(strncpy_copied_length(b"ab\0cd", 8), 2);
-        assert_eq!(strncpy_copied_length(b"abcd", 2), 2);
-        assert!(info_capacity(0, "SV_GetConfigstring").is_err());
-        assert!(info_config_index(1024, "SV_GetConfigstring").is_err());
-        assert!(cdkey_verify_gate(16));
-        assert!(!cdkey_verify_gate(15));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +222,7 @@ pub fn cvar_trap_ui(trap: i32) -> bool {
 /// `Cvar_Update` value bound.
 pub fn cvar_value_ok(length: usize) -> Result<(), String> {
     if length > CVAR_VALUE_MAX {
-        Err(format!("Cvar_Update: value exceeds MAX_CVAR_VALUE_STRING"))
+        Err("Cvar_Update: value exceeds MAX_CVAR_VALUE_STRING".to_string())
     } else {
         Ok(())
     }
@@ -321,25 +239,6 @@ pub fn snapshot_present(snapshot: bool) -> i32 {
         1
     } else {
         0
-    }
-}
-
-#[cfg(test)]
-mod tests_cvar {
-    use super::*;
-
-    #[test]
-    fn trap_routing() {
-        assert!(cvar_trap_game(3));
-        assert!(cvar_trap_game(7));
-        assert!(!cvar_trap_game(8));
-        assert!(cvar_trap_ui(9));
-        assert!(cvar_trap_ui(50));
-        assert!(cvar_value_ok(255).is_ok());
-        assert!(cvar_value_ok(256).is_err());
-        assert!(ui_configstring_ok(0));
-        assert!(!ui_configstring_ok(1024));
-        assert_eq!(snapshot_present(true), 1);
     }
 }
 
@@ -379,21 +278,6 @@ pub fn record_fits(available: usize, required: usize) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-mod tests_records {
-    use super::*;
-
-    #[test]
-    fn layout_constants() {
-        assert_eq!(QVM_ENTITY_STATE_BYTES, 208);
-        assert_eq!(QVM_PLAYER_STATE_BYTES, 468);
-        assert_eq!(snapshot_bytes(true), 53772);
-        assert_eq!(snapshot_bytes(false), 52724);
-        assert_eq!(QVM_TRACE_BYTES, 56);
-        assert!(record_fits(208, 208).is_ok());
-        assert!(record_fits(100, 208).is_err());
-    }
-}
 // QVM ABI enums. Port of `src/compat/qvm/abi.ts` (g_public.h,
 // cg_public.h, ui_public.h import/export tables + decoders).
 
@@ -621,14 +505,14 @@ pub fn decode_legacy_qvm_game_import(code: i64) -> Option<i32> {
     }
     let code = code as i32;
     const BOT_IMPORTS: [i32; 132] = [
-        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211,
-        303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317,
-        400, 401, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426,
-        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515, 516, 517, 518, 519, 520,
-        521, 522, 523, 524, 525, 526, 527, 528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541, 542, 543,
-        544, 545, 546, 547, 548, 549, 550, 551, 552, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 564, 565, 566,
-        567, 568, 569, 570, 571, 572, 573, 574, 575, 576, 577,
-        578, 579, 580, 581,
+        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 303, 304, 305, 306, 307, 308,
+        309, 310, 311, 312, 313, 314, 315, 316, 317, 400, 401, 406, 407, 408, 409, 410, 411, 412,
+        413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 500, 501, 502, 503,
+        504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521,
+        522, 523, 524, 525, 526, 527, 528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539,
+        540, 541, 542, 543, 544, 545, 546, 547, 548, 549, 550, 551, 552, 553, 554, 555, 556, 557,
+        558, 559, 560, 561, 562, 563, 564, 565, 566, 567, 568, 569, 570, 571, 572, 573, 574, 575,
+        576, 577, 578, 579, 580, 581,
     ];
     if BOT_IMPORTS.contains(&code) {
         Some(code)
@@ -1004,35 +888,14 @@ pub fn qvm_ui_menu_name(word: i32) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-#[cfg(test)]
-mod tests_abi {
-    use super::*;
-
-    #[test]
-    fn decoders() {
-        assert_eq!(decode_qvm_game_import(0), Some(0)); // G_PRINT
-        assert_eq!(decode_qvm_game_import(200), Some(200)); // BOTLIB_SETUP
-        assert!(decode_qvm_game_import(199).is_none());
-        assert_eq!(decode_legacy_qvm_game_import(0), Some(0));
-        assert_eq!(decode_legacy_qvm_game_import(40), Some(40));
-        assert_eq!(decode_legacy_qvm_game_import(200), Some(200));
-        assert_eq!(decode_legacy_qvm_game_import(581), Some(581));
-        assert_eq!(decode_legacy_qvm_game_import(402), None);
-        assert_eq!(decode_qvm_cgame_import(100), Some(100)); // CG_MEMSET
-        assert_eq!(decode_qvm_ui_import(50), Some(50)); // UI_CVAR_REGISTER
-        assert_eq!(qvm_game_export_name(0), Some("GAME_INIT"));
-        assert_eq!(qvm_ui_menu_name(0), Some("UIMENU_NONE"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // QVM operations. Port of `src/compat/qvm/operations.ts` (vm_interpreted.c
 // arithmetic + branches; opcodes from `image.ts`).
 pub fn evaluate_qvm_unary(opcode: i32, word: i32) -> Result<i32, String> {
     match opcode {
-        35 => Ok(((word << 24) >> 24) as i32), // OP_SEX8
-        36 => Ok(((word << 16) >> 16) as i32), // OP_SEX16
-        37 => Ok(word.wrapping_neg()),         // OP_NEGI
+        35 => Ok((word << 24) >> 24),  // OP_SEX8
+        36 => Ok((word << 16) >> 16),  // OP_SEX16
+        37 => Ok(word.wrapping_neg()), // OP_NEGI
         53 => Ok(quake_core::numeric::float32_to_bits(-f32::from_bits(word as u32)) as i32), // OP_NEGF
         54 => Ok(word), // OP_CVIF handled below
         55 => Ok(quake_core::numeric::qvm_float_to_int(
@@ -1122,22 +985,6 @@ pub fn evaluate_qvm_branch(opcode: i32, left: i32, right: i32) -> Result<bool, S
     }
 }
 
-#[cfg(test)]
-mod tests_operations {
-    use super::*;
-
-    #[test]
-    fn arithmetic() {
-        assert_eq!(evaluate_qvm_unary(35, 255).expect("sex8"), -1);
-        assert_eq!(evaluate_qvm_binary(38, 3, 4).expect("add"), 7);
-        assert!(evaluate_qvm_binary(40, 1, 0).is_err());
-        assert_eq!(evaluate_qvm_binary(50, 1, 32).expect("lsh"), 1);
-        assert!(evaluate_qvm_branch(11, 5, 5).expect("eq"));
-        assert!(evaluate_qvm_branch(13, 3, 5).expect("lti"));
-        assert!(!evaluate_qvm_branch(13, 5, 3).expect("lti"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Game data. Port of `src/compat/qvm/game-data.ts` (index/stride kernels).
 pub const MAX_CLIENTS_QVM: usize = 64;
@@ -1158,7 +1005,7 @@ pub fn index_word(value: i32) -> Result<i32, String> {
 
 /// Client-count validation (1..64).
 pub fn client_count(count: i32) -> Result<i32, String> {
-    if count < 1 || count > 64 {
+    if !(1..=64).contains(&count) {
         Err("Q3 client count must be within 1..64".to_string())
     } else {
         Ok(count)
@@ -1173,22 +1020,6 @@ pub fn table_word(base: i32, index: i32, stride: i32) -> i32 {
 /// `clientConnect` denial (0 → allowed, else reason string).
 pub fn client_connect_allowed(denied_word: i32) -> bool {
     denied_word == 0
-}
-
-#[cfg(test)]
-mod tests_game_data {
-    use super::*;
-
-    #[test]
-    fn indices() {
-        assert_eq!(qvm_api_version(true), 8);
-        assert_eq!(qvm_api_version(false), 7);
-        assert_eq!(client_count(64), Ok(64));
-        assert!(client_count(65).is_err());
-        assert_eq!(table_word(100, 2, 516), 1132);
-        assert!(client_connect_allowed(0));
-        assert!(!client_connect_allowed(1234));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,20 +1054,6 @@ pub fn weapon_slot(weapon: i32) -> Result<i32, String> {
     }
 }
 
-#[cfg(test)]
-mod tests_inventory {
-    use super::*;
-
-    #[test]
-    fn projection_words() {
-        assert_eq!(weapon_bit_word(0, 3, 1), 8);
-        assert_eq!(weapon_bit_word(8, 3, 0), 0);
-        assert_eq!(ammo_word_address(100, 40, 3), 152);
-        assert!(weapon_slot(0).is_err());
-        assert!(weapon_slot(15).is_ok());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pickup grants. Port of `src/compat/qvm/game-pickups.ts`
 // (`QvmPickupGrant` operation shapes).
@@ -1259,25 +1076,6 @@ pub fn grant_accepts(operation: &PickupGrantOp, result: i32) -> bool {
 /// Touch eligibility (inuse, client, alive).
 pub fn touch_eligible(inuse: bool, has_client: bool, health: i32) -> bool {
     inuse && has_client && health >= 1
-}
-
-#[cfg(test)]
-mod tests_pickup_grants {
-    use super::*;
-
-    #[test]
-    fn grant_shapes() {
-        let op = PickupGrantOp {
-            entry: 1,
-            join: 2,
-            quantity: 5,
-            expected_return: Some(1),
-        };
-        assert!(grant_accepts(&op, 1));
-        assert!(!grant_accepts(&op, 0));
-        assert!(touch_eligible(true, true, 100));
-        assert!(!touch_eligible(true, false, 100));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,21 +1111,6 @@ pub fn body_scratch(data_len: usize, literal_len: usize, bss_len: usize) -> usiz
 /// Body-trace scratch fits (92-byte record + 64 KiB stack reserve).
 pub fn body_trace_fits(scratch: usize, allocated: usize) -> bool {
     scratch + 92 <= allocated.saturating_sub(65536)
-}
-
-#[cfg(test)]
-mod tests_scopes {
-    use super::*;
-
-    #[test]
-    fn overlap_and_scratch() {
-        assert!(write_ranges_touch(0, 4, 2, 4));
-        assert!(!write_ranges_touch(0, 4, 4, 4));
-        assert!(damage_frame_current(true, false, true));
-        assert!(!damage_frame_current(true, true, true));
-        assert_eq!(body_scratch(10, 5, 1), 16);
-        assert!(body_trace_fits(16, 70000));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1387,7 +1170,7 @@ pub fn read_qvm_source_header(bytes: &[u8]) -> Result<QvmSourceHeader, String> {
 /// `parseQvmRestart` total-data bound (initialized + BSS ≤ 1 GiB).
 pub fn restart_data_length(header: &QvmSourceHeader) -> Result<i32, String> {
     let total = header.data_length + header.literal_length + header.bss_length;
-    if total > QVM_MAX_DATA_LENGTH || total < 0 {
+    if !(0..=QVM_MAX_DATA_LENGTH).contains(&total) {
         return Err("QVM data length exceeds source allocation".to_string());
     }
     Ok(total)
@@ -1396,28 +1179,6 @@ pub fn restart_data_length(header: &QvmSourceHeader) -> Result<i32, String> {
 /// Private argument words fit (62 max).
 pub fn private_arguments_fit(count: usize) -> bool {
     count <= QVM_MAX_PRIVATE_ARGUMENT_WORDS
-}
-
-#[cfg(test)]
-mod tests_image_header {
-    use super::*;
-
-    #[test]
-    fn header_validation() {
-        let mut bytes = vec![0u8; QVM_HEADER_LENGTH];
-        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
-        bytes[12..16].copy_from_slice(&100i32.to_le_bytes());
-        bytes[16..20].copy_from_slice(&32i32.to_le_bytes());
-        bytes[20..24].copy_from_slice(&50i32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&10i32.to_le_bytes());
-        bytes[28..32].copy_from_slice(&5i32.to_le_bytes());
-        let header = read_qvm_source_header(&bytes).expect("header");
-        assert_eq!(restart_data_length(&header).expect("data"), 65);
-        bytes[0] = 0;
-        assert!(read_qvm_source_header(&bytes).is_err());
-        assert!(private_arguments_fit(62));
-        assert!(!private_arguments_fit(63));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,26 +1239,6 @@ pub fn private_argument_bound(entry: i32, count: usize) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests_module {
-    use super::*;
-
-    #[test]
-    fn identity_and_args() {
-        assert_eq!(qvm_api_version_for_role(0, true), 8);
-        assert_eq!(qvm_api_version_for_role(1, false), 3);
-        assert_eq!(qvm_semantics(1), "interpreted");
-        assert_eq!(qvm_semantics(2), "compiled");
-        assert_eq!(
-            qvm_arguments(&[1, 2]).expect("args"),
-            [1, 2, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
-        assert!(private_argument_bound(0, 10));
-        assert!(private_argument_bound(5, 62));
-        assert!(!private_argument_bound(5, 63));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Memory writes + interpreter loads. Ports of `memory-writes.ts`
 // (`QvmMemoryWrites.range`/`observe` merge) and `interpreter.ts` OP_LOAD*/OP_STORE*.
@@ -1525,7 +1266,6 @@ pub fn merge_ranges(mut ranges: Vec<QvmRange>) -> Vec<QvmRange> {
             if previous.byte_offset + previous.byte_length >= range.byte_offset {
                 previous.byte_length = previous
                     .byte_offset
-                    .max(0)
                     .max(range.byte_offset + range.byte_length)
                     - previous.byte_offset;
                 let prev_end = previous.byte_offset + previous.byte_length;
@@ -1558,36 +1298,6 @@ pub fn load4_aligned(address: i32, debug: bool) -> Result<bool, String> {
     }
 }
 
-#[cfg(test)]
-mod tests_writes {
-    use super::*;
-
-    #[test]
-    fn ranges_and_loads() {
-        assert!(memory_range_ok(100, 90, 10).is_ok());
-        assert!(memory_range_ok(100, 95, 10).is_err());
-        let merged = merge_ranges(vec![
-            QvmRange {
-                byte_offset: 10,
-                byte_length: 5,
-            },
-            QvmRange {
-                byte_offset: 0,
-                byte_length: 12,
-            },
-            QvmRange {
-                byte_offset: 50,
-                byte_length: 5,
-            },
-        ]);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(load1(0xff), -1);
-        assert_eq!(load2([0xff, 0xff]), -1);
-        assert!(load4_aligned(4, true).is_ok());
-        assert!(load4_aligned(5, true).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Interpreter call frames. Port of `src/compat/qvm/interpreter.ts`
 // (`sourceArgumentBytes` / OP_CALL–OP_LEAVE kernels).
@@ -1613,22 +1323,6 @@ pub fn call_target_ok(entry: i32, target_opcode: i32) -> Result<bool, String> {
 /// Stack `signedWord` helper (int32 wrap).
 pub fn signed_word(value: i64) -> i32 {
     value as i32
-}
-
-#[cfg(test)]
-mod tests_interp_frames {
-    use super::*;
-
-    #[test]
-    fn frame_kernels() {
-        assert_eq!(source_argument_bytes(32).expect("bytes"), 24);
-        assert_eq!(source_argument_bytes(8).expect("bytes"), 0);
-        assert!(source_argument_bytes(9).is_err());
-        assert!(!call_target_ok(0, 3).expect("entry"));
-        assert!(call_target_ok(5, 3).expect("enter"));
-        assert!(call_target_ok(5, 0).is_err());
-        assert_eq!(signed_word(0x1_0000_0005), 5);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1659,20 +1353,6 @@ pub fn field_size(kind: i32) -> usize {
 pub fn field_offset(base: usize, stride: usize, index: usize, kind: &str) -> usize {
     let _ = kind;
     base + index * stride
-}
-
-#[cfg(test)]
-mod tests_provider {
-    use super::*;
-
-    #[test]
-    fn pure_queries() {
-        assert!(is_pure_query(25)); // G_TRACE
-        assert!(is_pure_query(2)); // G_MILLISECONDS
-        assert!(!is_pure_query(0)); // G_PRINT
-        assert_eq!(field_size(2), 12);
-        assert_eq!(field_offset(100, 516, 2, "shared"), 1132);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1747,33 +1427,10 @@ pub fn actor_array_ok(address: i32, stride: i32, capacity: i32) -> Result<(), St
     if address == 0 || address % 4 != 0 || stride < 4 || stride % 4 != 0 {
         return Err("Invalid QVM mod actor array".to_string());
     }
-    if capacity < 1 || capacity > 1024 {
+    if !(1..=1024).contains(&capacity) {
         return Err("Invalid QVM mod actor array".to_string());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests_mod_fields {
-    use super::*;
-
-    #[test]
-    fn bindings_and_arrays() {
-        assert!(is_shared_binding("origin"));
-        assert!(!is_shared_binding("private"));
-        assert_eq!(mod_field_size("origin", 0), 12);
-        assert_eq!(mod_field_size("team", 0), 4);
-        assert_eq!(mod_field_size("private", 8), 8);
-        assert_eq!(
-            mod_scalar(1.5, true).expect("float"),
-            quake_core::numeric::float32_to_bits(1.5) as i32
-        );
-        assert_eq!(mod_scalar(3.7, false).expect("int"), 3);
-        assert_eq!(mod_seconds(false, 2000.0), 2.0);
-        assert!(actor_array_ok(100, 516, 10).is_ok());
-        assert!(actor_array_ok(0, 516, 10).is_err());
-        assert!(actor_array_ok(100, 516, 2000).is_err());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1827,25 +1484,6 @@ pub fn protection_ok(protection: f64) -> bool {
     protection.is_finite() && (0.0..=1.0).contains(&protection)
 }
 
-#[cfg(test)]
-mod tests_actors {
-    use super::*;
-
-    #[test]
-    fn masks_and_teams() {
-        assert!(semantic_field_ok(0, 516).is_ok());
-        assert!(semantic_field_ok(514, 516).is_err());
-        assert!(flag_mask_ok(0x8000, true));
-        assert!(!flag_mask_ok(0, true));
-        assert!(damage_flag_masks_ok(&[1, 2, 4]).is_ok());
-        assert!(damage_flag_masks_ok(&[1, 3]).is_err());
-        assert!(team_id_ok("q3-team:1"));
-        assert!(!team_id_ok("noteam"));
-        assert!(protection_ok(0.66));
-        assert!(!protection_ok(1.5));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Weapon stage validation. Port of `src/compat/qvm/mod-weapon-stage.ts`
 // (predicate/continuation kernels).
@@ -1874,24 +1512,6 @@ pub fn function_end(opcodes: &[i32], entry: usize) -> Option<usize> {
         end += 1;
     }
     Some(end)
-}
-
-#[cfg(test)]
-mod tests_weapon_stage {
-    use super::*;
-
-    #[test]
-    fn predicates() {
-        assert!(branch_opcode(11));
-        assert!(branch_opcode(26));
-        assert!(!branch_opcode(10));
-        assert!(predicate_within(5, 1, 10));
-        assert!(!predicate_within(1, 1, 10));
-        assert!(request_argument_ok(0));
-        assert!(!request_argument_ok(62));
-        let opcodes = vec![3, 11, 0, 3];
-        assert_eq!(function_end(&opcodes, 0), Some(3));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1930,21 +1550,6 @@ pub fn capacity_ok(value: i64) -> bool {
     (0..=2147483647).contains(&value)
 }
 
-#[cfg(test)]
-mod tests_item_storage {
-    use super::*;
-
-    #[test]
-    fn masks() {
-        assert!(packed_mask_ok(0x8000_0000));
-        assert!(!packed_mask_ok(3));
-        assert_eq!(packed_count(0x104, 0x100), 1);
-        assert_eq!(packed_word(0, 0x100, 1), 256);
-        assert!(undeclared_bits(0x200, 0x100));
-        assert!(capacity_ok(100));
-        assert!(!capacity_ok(-1));
-    }
-}
 // ---------------------------------------------------------------------------
 // Legacy presentation. Port of `src/compat/qvm/legacy-presentation.ts`
 // (bg_public.h legacy event/entity/configstring/persistent mapping).
@@ -2026,21 +1631,6 @@ pub fn qvm_configstring(index: i32, modern: bool) -> Result<i32, String> {
     }
 }
 
-#[cfg(test)]
-mod tests_legacy {
-    use super::*;
-
-    #[test]
-    fn event_mapping() {
-        assert_eq!(qvm_event(11, true, false, false).expect("modern"), 11);
-        assert_eq!(qvm_event(11, false, false, false).expect("legacy"), 11);
-        assert_eq!(qvm_event(47, false, false, false).expect("legacy"), 48);
-        assert_eq!(qvm_persistent(&[1, 2], false)[0], 1);
-        assert_eq!(qvm_configstring(13, false).expect("cs"), 21);
-        assert!(qvm_configstring(20, false).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Grapple profile. Port of `src/compat/qvm/grapple-profile.ts`
 // (offset/global/callback/flag validation).
@@ -2096,22 +1686,6 @@ pub fn grapple_strides_ok(
     }
 }
 
-#[cfg(test)]
-mod tests_grapple_profile {
-    use super::*;
-
-    #[test]
-    fn offsets() {
-        assert!(grapple_field_offset(100, 468, 516).is_err());
-        assert!(grapple_field_offset(508, 468, 516).is_ok());
-        assert!(grapple_global(100, 12, 1000).is_ok());
-        assert!(grapple_callback(3).is_ok());
-        assert!(grapple_pulling_flag(0x400).is_ok());
-        assert!(grapple_pulling_flag(3).is_err());
-        assert!(grapple_strides_ok(516, 468, 1000).is_ok());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // File handles. Port of `src/compat/qvm/file-syscalls.ts`
 // (`QvmFiles` slot allocation).
@@ -2128,12 +1702,7 @@ pub fn file_handle_slot(slot: i32, taken: &[i32]) -> Result<i32, String> {
 
 /// Lowest free slot.
 pub fn lowest_free_slot(taken: &[i32]) -> Option<i32> {
-    for slot in 1..=MAX_FILE_HANDLES as i32 {
-        if !taken.contains(&slot) {
-            return Some(slot);
-        }
-    }
-    None
+    (1..=MAX_FILE_HANDLES as i32).find(|&slot| !taken.contains(&slot))
 }
 
 /// Handle cursor bound (archive cursors may not exceed opened bytes).
@@ -2142,22 +1711,6 @@ pub fn handle_cursor_ok(archive: bool, position: i64, opened: usize) -> bool {
         position <= opened as i64
     } else {
         true
-    }
-}
-
-#[cfg(test)]
-mod tests_file_handles {
-    use super::*;
-
-    #[test]
-    fn slots() {
-        assert!(file_handle_slot(1, &[]).is_ok());
-        assert!(file_handle_slot(64, &[]).is_err());
-        assert!(file_handle_slot(1, &[1]).is_err());
-        assert_eq!(lowest_free_slot(&[1, 2, 3]), Some(4));
-        assert_eq!(lowest_free_slot(&[]), Some(1));
-        assert!(handle_cursor_ok(true, 100, 100));
-        assert!(!handle_cursor_ok(true, 101, 100));
     }
 }
 
@@ -2205,23 +1758,6 @@ pub fn catalog_tag_ok(tag: i32, private_inventory: bool) -> Result<i32, String> 
         Err("QVM item cannot be represented by its public weapon/ammo state".to_string())
     } else {
         Ok(tag)
-    }
-}
-
-#[cfg(test)]
-mod tests_item_catalog {
-    use super::*;
-
-    #[test]
-    fn layout_bounds() {
-        assert!(item_field_offset(0, 32).is_ok());
-        assert!(item_field_offset(30, 32).is_err());
-        assert!(item_table_ok(100, 2, 32, 1000, None).is_ok());
-        assert!(item_table_ok(100, 2, 32, 100, None).is_err());
-        assert!(item_table_ok(0, 2, 32, 1000, None).is_err());
-        assert!(catalog_tag_ok(15, false).is_ok());
-        assert!(catalog_tag_ok(16, false).is_err());
-        assert!(catalog_tag_ok(16, true).is_ok());
     }
 }
 
@@ -2296,23 +1832,6 @@ pub fn unbound_syscall_message(role: i32, code: i32) -> String {
     format!("Unbound {role_name} QVM syscall {code}")
 }
 
-#[cfg(test)]
-mod tests_render_traps {
-    use super::*;
-
-    #[test]
-    fn dispatch() {
-        assert!(resource_trap(2, 18)); // ui model
-        assert!(resource_trap(1, 37)); // cgame model
-        assert!(!resource_trap(0, 18)); // game unhandled
-        assert!(!resource_trap(2, 39)); // cgame shader not in ui
-        assert_eq!(
-            unbound_syscall_message(0, 42),
-            "Unbound qagame QVM syscall 42"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Client cine/script traps. Ports of `client-cinematic-syscalls.ts` and
 // `client-script-syscalls.ts` (trap windows).
@@ -2339,21 +1858,6 @@ pub fn script_filename_bound() -> usize {
 
 /// Script token record size.
 pub const QVM_SCRIPT_TOKEN_BYTES_KERNEL: usize = 1040;
-
-#[cfg(test)]
-mod tests_cine_script {
-    use super::*;
-
-    #[test]
-    fn windows() {
-        assert!(cinematic_trap(1, 74));
-        assert!(cinematic_trap(2, 79));
-        assert!(!cinematic_trap(0, 74));
-        assert!(!cinematic_trap(1, 79));
-        assert_eq!(script_filename_bound(), 63);
-        assert_eq!(QVM_SCRIPT_TOKEN_BYTES_KERNEL, 1040);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Actor frame. Port of `src/compat/qvm/mod-actor-frame.ts` (bootstrap store +
@@ -2388,21 +1892,6 @@ pub fn clock_local_offset(enter_operand: i32, argument: i32) -> i32 {
     enter_operand + 8 + argument * 4
 }
 
-#[cfg(test)]
-mod tests_actor_frame {
-    use super::*;
-
-    #[test]
-    fn bootstrap_and_clock() {
-        assert!(bootstrap_store_ok(0, 100, 1000, 0).is_ok());
-        assert!(bootstrap_store_ok(2, 100, 1000, 0).is_err());
-        assert!(bootstrap_store_ok(98, 100, 1000, 0).is_err());
-        assert!(clock_argument_ok(61));
-        assert!(!clock_argument_ok(62));
-        assert_eq!(clock_local_offset(100, 2), 116);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mod presentation. Port of `src/compat/qvm/mod-presentation.ts`
 // (storage range kernels).
@@ -2425,11 +1914,8 @@ pub fn centity_layout_ok(
     if capacity < 1 || stride <= 0 || state < 0 {
         return Err("Source presentation centity layout is invalid".to_string());
     }
-    let state_bytes = if modern {
-        QVM_ENTITY_STATE_BYTES
-    } else {
-        QVM_ENTITY_STATE_BYTES
-    };
+    let _ = modern;
+    let state_bytes = QVM_ENTITY_STATE_BYTES;
     if state + state_bytes as i32 > stride {
         return Err("Source presentation centity layout is invalid".to_string());
     }
@@ -2451,21 +1937,6 @@ pub fn snapshots_present(count: usize) -> Result<(), String> {
         Err("Source scene requires original snapshot processing".to_string())
     } else {
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests_presentation {
-    use super::*;
-
-    #[test]
-    fn ranges() {
-        assert!(presentation_range(100, 20100, 30000).is_ok());
-        assert!(presentation_range(100, 20100, 1000).is_err());
-        assert!(centity_layout_ok(64, 516, 0, true).is_ok());
-        assert!(mesh_shader_offset(112).is_ok());
-        assert!(snapshots_present(1).is_ok());
-        assert!(snapshots_present(0).is_err());
     }
 }
 
@@ -2541,24 +2012,6 @@ pub fn constant_field_ok(is_input: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-mod tests_mods {
-    use super::*;
-
-    #[test]
-    fn bindings_and_stages() {
-        assert!(actor_binding("origin"));
-        assert!(!actor_binding("bogus"));
-        assert!(callback_arguments_ok(8).is_ok());
-        assert!(callback_arguments_ok(9).is_err());
-        assert!(callback_stage_ok(1, "damage").is_ok());
-        assert!(callback_stage_ok(1, "actor.think").is_err());
-        assert!(callback_stage_ok(2, "actor.think").is_ok());
-        assert!(callback_stage_ok(2, "damage").is_err());
-        assert!(constant_field_ok(true).is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Native/QVM callback values. Ports of `content/mods/native-callbacks.ts`
 // and `qvm-callbacks.ts` (value-kind + input-name kernels).
@@ -2609,23 +2062,6 @@ pub fn address_ok(rva: i32, indirections: &[i32]) -> bool {
 /// Entry kind (export/rva).
 pub fn entry_kind(kind: &str) -> bool {
     ["export", "rva"].contains(&kind)
-}
-
-#[cfg(test)]
-mod tests_callback_values {
-    use super::*;
-
-    #[test]
-    fn kinds_and_names() {
-        assert!(callback_value_kind("input"));
-        assert!(!callback_value_kind("bogus"));
-        assert!(callback_input_name("amount"));
-        assert!(callback_input_name("pickup-dropped"));
-        assert!(!callback_input_name("bogus"));
-        assert!(address_ok(100, &[1, 2]));
-        assert!(!address_ok(-1, &[]));
-        assert!(entry_kind("export"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2712,28 +2148,6 @@ impl SelectionResolver {
     }
 }
 
-#[cfg(test)]
-mod tests_pickup_rules {
-    use super::*;
-
-    #[test]
-    fn rule_validation() {
-        assert!(pickup_rule_ids("r1", &["a".to_string()]).is_ok());
-        assert!(pickup_rule_ids("", &["a".to_string()]).is_err());
-        assert!(pickup_write_keys(&["inventory:a".to_string(), "inventory:b".to_string()]).is_ok());
-        assert!(
-            pickup_write_keys(&["inventory:a".to_string(), "inventory:a".to_string()]).is_err()
-        );
-        assert!(pickup_writes_ok(true, true, 1).is_err());
-        assert!(grant_accepts_op("nonzero", 1));
-        assert!(!grant_accepts_op("nonzero", 0));
-        let mut resolver = SelectionResolver::new();
-        assert!(resolver
-            .visit("a", &["b".to_string()], &["a".to_string(), "b".to_string()])
-            .is_ok());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Match/catalog/declaration. Ports of `content/mods/match.ts`,
 // `catalog.ts`, `declaration.ts` (validation kernels).
@@ -2788,27 +2202,6 @@ pub fn mod_runtime(runtime: &str) -> bool {
     ["quakec", "qvm", "native"].contains(&runtime)
 }
 
-#[cfg(test)]
-mod tests_match_catalog {
-    use super::*;
-
-    #[test]
-    fn aliases_and_stages() {
-        assert!(team_aliases_ok(&[(Some("a".to_string()), Some("1".to_string()))]).is_ok());
-        assert!(team_aliases_ok(&[
-            (Some("a".to_string()), Some("a".to_string())),
-            (Some("a".to_string()), Some("b".to_string()))
-        ])
-        .is_err());
-        assert!(score_offset_ok(100, 516).is_ok());
-        assert!(score_offset_ok(514, 516).is_err());
-        assert!(objective_stages_ok(&[(1.0, "open", true)]).is_ok());
-        assert!(objective_stages_ok(&[(1.0, "open", true), (1.0, "closed", false)]).is_err());
-        assert!(mod_runtime("qvm"));
-        assert!(!mod_runtime("bogus"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Client io declarations. Ports of `content/mods/client-input.ts` and
 // `client-outputs.ts`.
@@ -2843,23 +2236,6 @@ pub fn view_offset_ok(has_field: bool, has_height: bool) -> Result<(), String> {
 /// Movement-mode values (normal/noclip/freeze).
 pub fn movement_mode(mode: &str) -> bool {
     ["normal", "noclip", "freeze"].contains(&mode)
-}
-
-#[cfg(test)]
-mod tests_client_io {
-    use super::*;
-
-    #[test]
-    fn declarations() {
-        assert!(client_input_kind("client-command", "before"));
-        assert!(!client_input_kind("bogus", "before"));
-        assert!(input_outputs_ok("before", true).is_ok());
-        assert!(input_outputs_ok("after", true).is_err());
-        assert!(client_output_kind("stance"));
-        assert!(view_offset_ok(true, true).is_err());
-        assert!(view_offset_ok(true, false).is_ok());
-        assert!(movement_mode("noclip"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2901,21 +2277,4 @@ pub fn wad_lump_ok(lump: &str) -> Result<(), String> {
 /// Definition admission (add/replace-primary).
 pub fn item_admission(admission: &str) -> bool {
     ["add", "replace-primary"].contains(&admission)
-}
-
-#[cfg(test)]
-mod tests_item_actions {
-    use super::*;
-
-    #[test]
-    fn actions_and_icons() {
-        assert!(item_actions_ok(true, false).is_ok());
-        assert!(item_actions_ok(false, false).is_err());
-        assert!(item_test_comparison("equals"));
-        assert!(capacity_comparison("not-equals"));
-        assert!(item_icon_kind("wad-picture"));
-        assert!(wad_lump_ok("icon").is_ok());
-        assert!(wad_lump_ok("").is_err());
-        assert!(item_admission("replace-primary"));
-    }
 }

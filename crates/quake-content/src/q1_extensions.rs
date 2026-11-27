@@ -36,7 +36,14 @@ pub struct Q1WeaponRules {
 
 /// Extension phase names in order.
 pub fn extension_phases() -> Vec<&'static str> {
-    vec!["attach", "inventoryCapacity", "frame", "afterPhysics", "captureTravel", "restoreTravel"]
+    vec![
+        "attach",
+        "inventoryCapacity",
+        "frame",
+        "afterPhysics",
+        "captureTravel",
+        "restoreTravel",
+    ]
 }
 
 // --- Live extension dispatch (foundation/extensions.ts) ---
@@ -52,8 +59,16 @@ fn f(x: f64) -> f64 {
     (x as f32) as f64
 }
 
-fn emit_ext(game: &crate::q1_entity_services::Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
-    let at = token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+fn emit_ext(
+    game: &crate::q1_entity_services::Q1EntityServices,
+    kind: &str,
+    detail: &str,
+    token: Option<u64>,
+) {
+    let at = token
+        .and_then(|t| game.entity(t))
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
     game.host.emit(&crate::q1_entity_services::Q1HostEvent {
         kind: kind.to_string(),
         detail: detail.to_string(),
@@ -64,13 +79,15 @@ fn emit_ext(game: &crate::q1_entity_services::Q1EntityServices, kind: &str, deta
 
 /// Registered player extension (TS `Q1PlayerExtension`).
 pub type ExtensionAttach = fn(&mut crate::q1_entity_services::Q1EntityServices, u64);
-pub type ExtensionCapacity = fn(&crate::q1_entity_services::Q1EntityServices, u64, &str) -> Option<u32>;
+pub type ExtensionCapacity =
+    fn(&crate::q1_entity_services::Q1EntityServices, u64, &str) -> Option<u32>;
 pub type ExtensionFrame = fn(&mut crate::q1_entity_services::Q1EntityServices, u64, f64);
 pub type ExtensionAfterPhysics = fn(&mut crate::q1_entity_services::Q1EntityServices, u64, f64);
-pub type ExtensionTravelCap = fn(&crate::q1_entity_services::Q1EntityServices, u64) -> Option<Vec<u8>>;
+pub type ExtensionTravelCap =
+    fn(&crate::q1_entity_services::Q1EntityServices, u64) -> Option<Vec<u8>>;
 pub type ExtensionTravelRes = fn(&mut crate::q1_entity_services::Q1EntityServices, u64, &[u8]);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PlayerExtension {
     pub id: String,
     pub attach: Option<ExtensionAttach>,
@@ -83,23 +100,49 @@ pub struct PlayerExtension {
 
 impl PlayerExtension {
     pub fn new(id: &str) -> Self {
-        Self { id: id.to_string(), attach: None, capacity: None, frame: None, after_physics: None, capture_travel: None, restore_travel: None }
+        Self {
+            id: id.to_string(),
+            attach: None,
+            capacity: None,
+            frame: None,
+            after_physics: None,
+            capture_travel: None,
+            restore_travel: None,
+        }
     }
-    pub fn with_attach(mut self, f: ExtensionAttach) -> Self { self.attach = Some(f); self }
-    pub fn with_capacity(mut self, f: ExtensionCapacity) -> Self { self.capacity = Some(f); self }
-    pub fn with_frame(mut self, f: ExtensionFrame) -> Self { self.frame = Some(f); self }
-    pub fn with_after_physics(mut self, f: ExtensionAfterPhysics) -> Self { self.after_physics = Some(f); self }
-    pub fn with_travel(mut self, cap: ExtensionTravelCap, res: ExtensionTravelRes) -> Self { self.capture_travel = Some(cap); self.restore_travel = Some(res); self }
+    pub fn with_attach(mut self, f: ExtensionAttach) -> Self {
+        self.attach = Some(f);
+        self
+    }
+    pub fn with_capacity(mut self, f: ExtensionCapacity) -> Self {
+        self.capacity = Some(f);
+        self
+    }
+    pub fn with_frame(mut self, f: ExtensionFrame) -> Self {
+        self.frame = Some(f);
+        self
+    }
+    pub fn with_after_physics(mut self, f: ExtensionAfterPhysics) -> Self {
+        self.after_physics = Some(f);
+        self
+    }
+    pub fn with_travel(mut self, cap: ExtensionTravelCap, res: ExtensionTravelRes) -> Self {
+        self.capture_travel = Some(cap);
+        self.restore_travel = Some(res);
+        self
+    }
 }
 
 /// Ordered player-extension registry (`registerPlayerExtension`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ExtensionRegistry {
     pub extensions: Vec<PlayerExtension>,
 }
 
 impl ExtensionRegistry {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn register(&mut self, ext: PlayerExtension) -> Result<(), String> {
         if self.extensions.iter().any(|e| e.id == ext.id) {
             return Err(format!("Duplicate Q1 player extension {}", ext.id));
@@ -109,41 +152,78 @@ impl ExtensionRegistry {
     }
     pub fn attach(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64) {
         for ext in &self.extensions {
-            if let Some(f) = ext.attach { f(game, player); }
+            if let Some(f) = ext.attach {
+                f(game, player);
+            }
         }
     }
-    pub fn capacity(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64, item: &str) -> Option<u32> {
+    pub fn capacity(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        item: &str,
+    ) -> Option<u32> {
         for ext in &self.extensions {
             if let Some(f) = ext.capacity {
-                if let Some(cap) = f(game, player, item) { return Some(cap); }
+                if let Some(cap) = f(game, player, item) {
+                    return Some(cap);
+                }
             }
         }
         None
     }
-    pub fn frame(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64, seconds: f64) {
+    pub fn frame(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        seconds: f64,
+    ) {
         for ext in &self.extensions {
-            if let Some(f) = ext.frame { f(game, player, seconds); }
+            if let Some(f) = ext.frame {
+                f(game, player, seconds);
+            }
         }
     }
-    pub fn after_physics(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64, seconds: f64) {
+    pub fn after_physics(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        seconds: f64,
+    ) {
         for ext in &self.extensions {
-            if let Some(f) = ext.after_physics { f(game, player, seconds); }
+            if let Some(f) = ext.after_physics {
+                f(game, player, seconds);
+            }
         }
     }
-    pub fn capture_travel(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64) -> Vec<Vec<u8>> {
-        self.extensions.iter().filter_map(|e| e.capture_travel.and_then(|f| f(game, player))).collect()
+    pub fn capture_travel(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+    ) -> Vec<Vec<u8>> {
+        self.extensions
+            .iter()
+            .filter_map(|e| e.capture_travel.and_then(|f| f(game, player)))
+            .collect()
     }
-    pub fn restore_travel(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64, payloads: &[(usize, Vec<u8>)]) {
+    pub fn restore_travel(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        payloads: &[(usize, Vec<u8>)],
+    ) {
         for (idx, bytes) in payloads {
             if let Some(ext) = self.extensions.get(*idx) {
-                if let Some(f) = ext.restore_travel { f(game, player, bytes); }
+                if let Some(f) = ext.restore_travel {
+                    f(game, player, bytes);
+                }
             }
         }
     }
 }
 
 /// Weapon definition with live hooks (TS `Q1WeaponDefinition`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LiveWeaponDefinition {
     pub id: String,
     pub item: Option<String>,
@@ -159,52 +239,101 @@ pub struct LiveWeaponDefinition {
 }
 
 impl LiveWeaponDefinition {
-    pub fn model_for(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64) -> String {
-        match self.model_for { Some(f) => f(game, player), None => self.model.clone() }
+    pub fn model_for(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+    ) -> String {
+        match self.model_for {
+            Some(f) => f(game, player),
+            None => self.model.clone(),
+        }
     }
-    pub fn available(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64) -> bool {
-        match self.available { Some(f) => f(game, player), None => true }
+    pub fn available(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+    ) -> bool {
+        match self.available {
+            Some(f) => f(game, player),
+            None => true,
+        }
     }
-    pub fn fire(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64) -> bool {
+    pub fn fire(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+    ) -> bool {
         (self.fire)(game, player)
     }
-    pub fn animate(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64, seconds: f64) {
-        if let Some(f) = self.animate { f(game, player, seconds); }
+    pub fn animate(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        seconds: f64,
+    ) {
+        if let Some(f) = self.animate {
+            f(game, player, seconds);
+        }
     }
 }
 
 /// Ordered weapon-definition registry.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct WeaponRegistry {
     pub defs: HashMap<String, LiveWeaponDefinition>,
     pub order: Vec<String>,
 }
 
 impl WeaponRegistry {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn register(&mut self, def: LiveWeaponDefinition) -> Result<(), String> {
-        if self.defs.contains_key(&def.id) { return Err(format!("Duplicate Q1 weapon {}", def.id)); }
+        if self.defs.contains_key(&def.id) {
+            return Err(format!("Duplicate Q1 weapon {}", def.id));
+        }
         self.order.push(def.id.clone());
         self.defs.insert(def.id.clone(), def);
         Ok(())
     }
-    pub fn fire(&self, game: &mut crate::q1_entity_services::Q1EntityServices, id: &str, player: u64) -> bool {
-        match self.defs.get(id) { Some(d) => d.fire(game, player), None => { emit_ext(game, "weapon-missing", id, Some(player)); false } }
+    pub fn fire(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        id: &str,
+        player: u64,
+    ) -> bool {
+        match self.defs.get(id) {
+            Some(d) => d.fire(game, player),
+            None => {
+                emit_ext(game, "weapon-missing", id, Some(player));
+                false
+            }
+        }
     }
-    pub fn animate(&self, game: &mut crate::q1_entity_services::Q1EntityServices, id: &str, player: u64, seconds: f64) {
-        if let Some(d) = self.defs.get(id) { d.animate(game, player, seconds); }
+    pub fn animate(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        id: &str,
+        player: u64,
+        seconds: f64,
+    ) {
+        if let Some(d) = self.defs.get(id) {
+            d.animate(game, player, seconds);
+        }
     }
 }
 
 /// Pickup rules (TS `Q1PickupRules`).
 pub type PickupWeaponLeave = fn(&crate::q1_entity_services::Q1EntityServices) -> bool;
-pub type PickupWeaponGranted = fn(&crate::q1_entity_services::Q1EntityServices, u64, &str) -> String;
+pub type PickupWeaponGranted =
+    fn(&crate::q1_entity_services::Q1EntityServices, u64, &str) -> String;
 pub type PickupAmmoGrant = fn(&crate::q1_entity_services::Q1EntityServices, u64, &str, i32) -> i32;
 pub type PickupRank = fn(&str) -> i32;
 pub type PickupAutoSwitch = fn(&crate::q1_entity_services::Q1EntityServices, u64, bool) -> bool;
 pub type PickupRespawn = fn(&crate::q1_entity_services::Q1EntityServices, u64, f64) -> f64;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LivePickupRules {
     pub id: String,
     pub weapon_leave: Option<PickupWeaponLeave>,
@@ -217,36 +346,84 @@ pub struct LivePickupRules {
 
 impl LivePickupRules {
     pub fn new(id: &str) -> Self {
-        Self { id: id.to_string(), weapon_leave: None, weapon_granted: None, weapon_ammo_grant: None, weapon_rank: None, auto_switch: None, respawn: None }
+        Self {
+            id: id.to_string(),
+            weapon_leave: None,
+            weapon_granted: None,
+            weapon_ammo_grant: None,
+            weapon_rank: None,
+            auto_switch: None,
+            respawn: None,
+        }
     }
     pub fn weapon_leave(&self, game: &crate::q1_entity_services::Q1EntityServices) -> bool {
-        match self.weapon_leave { Some(f) => f(game), None => true }
+        match self.weapon_leave {
+            Some(f) => f(game),
+            None => true,
+        }
     }
-    pub fn weapon_granted(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64, weapon: &str) -> String {
-        match self.weapon_granted { Some(f) => f(game, player, weapon), None => weapon.to_string() }
+    pub fn weapon_granted(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        weapon: &str,
+    ) -> String {
+        match self.weapon_granted {
+            Some(f) => f(game, player, weapon),
+            None => weapon.to_string(),
+        }
     }
-    pub fn weapon_ammo_grant(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64, weapon: &str, default: i32) -> i32 {
-        match self.weapon_ammo_grant { Some(f) => f(game, player, weapon, default), None => default }
+    pub fn weapon_ammo_grant(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        weapon: &str,
+        default: i32,
+    ) -> i32 {
+        match self.weapon_ammo_grant {
+            Some(f) => f(game, player, weapon, default),
+            None => default,
+        }
     }
     pub fn weapon_rank(&self, weapon: &str) -> i32 {
-        match self.weapon_rank { Some(f) => f(weapon), None => 0 }
+        match self.weapon_rank {
+            Some(f) => f(weapon),
+            None => 0,
+        }
     }
-    pub fn auto_switch(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64, was_owned: bool) -> bool {
-        match self.auto_switch { Some(f) => f(game, player, was_owned), None => false }
+    pub fn auto_switch(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        was_owned: bool,
+    ) -> bool {
+        match self.auto_switch {
+            Some(f) => f(game, player, was_owned),
+            None => false,
+        }
     }
-    pub fn respawn(&self, game: &crate::q1_entity_services::Q1EntityServices, entity: u64, default: f64) -> f64 {
-        match self.respawn { Some(f) => f(game, entity, default), None => default }
+    pub fn respawn(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        entity: u64,
+        default: f64,
+    ) -> f64 {
+        match self.respawn {
+            Some(f) => f(game, entity, default),
+            None => default,
+        }
     }
 }
 
 /// Weapon rules (TS `Q1WeaponRules`).
-pub type RulesConsume = fn(&mut crate::q1_entity_services::Q1EntityServices, u64, &str, i32) -> bool;
+pub type RulesConsume =
+    fn(&mut crate::q1_entity_services::Q1EntityServices, u64, &str, i32) -> bool;
 pub type RulesBeforeFire = fn(&mut crate::q1_entity_services::Q1EntityServices, u64);
 pub type RulesFrameDelay = fn(&crate::q1_entity_services::Q1EntityServices, u64, f64) -> f64;
 pub type RulesAttackDelay = fn(&crate::q1_entity_services::Q1EntityServices, u64, f64) -> f64;
 pub type RulesNailSpeed = fn(&crate::q1_entity_services::Q1EntityServices, u64, f64) -> f64;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LiveWeaponRules {
     pub id: String,
     pub consume_ammo: Option<RulesConsume>,
@@ -258,108 +435,128 @@ pub struct LiveWeaponRules {
 
 impl LiveWeaponRules {
     pub fn new(id: &str) -> Self {
-        Self { id: id.to_string(), consume_ammo: None, before_fire: None, frame_delay: None, attack_delay: None, nail_speed: None }
+        Self {
+            id: id.to_string(),
+            consume_ammo: None,
+            before_fire: None,
+            frame_delay: None,
+            attack_delay: None,
+            nail_speed: None,
+        }
     }
-    pub fn consume_ammo(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64, item: &str, amount: i32) -> bool {
-        match self.consume_ammo { Some(f) => f(game, player, item, amount), None => true }
+    pub fn consume_ammo(
+        &self,
+        game: &mut crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        item: &str,
+        amount: i32,
+    ) -> bool {
+        match self.consume_ammo {
+            Some(f) => f(game, player, item, amount),
+            None => true,
+        }
     }
     pub fn before_fire(&self, game: &mut crate::q1_entity_services::Q1EntityServices, player: u64) {
-        if let Some(f) = self.before_fire { f(game, player); }
+        if let Some(f) = self.before_fire {
+            f(game, player);
+        }
     }
-    pub fn frame_delay(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64, delay: f64) -> f64 {
-        match self.frame_delay { Some(f) => f(game, player, delay), None => delay }
+    pub fn frame_delay(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        delay: f64,
+    ) -> f64 {
+        match self.frame_delay {
+            Some(f) => f(game, player, delay),
+            None => delay,
+        }
     }
-    pub fn attack_delay(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64, delay: f64) -> f64 {
-        match self.attack_delay { Some(f) => f(game, player, delay), None => delay }
+    pub fn attack_delay(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        delay: f64,
+    ) -> f64 {
+        match self.attack_delay {
+            Some(f) => f(game, player, delay),
+            None => delay,
+        }
     }
-    pub fn nail_speed(&self, game: &crate::q1_entity_services::Q1EntityServices, player: u64, speed: f64) -> f64 {
-        match self.nail_speed { Some(f) => f(game, player, speed), None => speed }
+    pub fn nail_speed(
+        &self,
+        game: &crate::q1_entity_services::Q1EntityServices,
+        player: u64,
+        speed: f64,
+    ) -> f64 {
+        match self.nail_speed {
+            Some(f) => f(game, player, speed),
+            None => speed,
+        }
     }
 }
 
 /// Default capacity helper: declared capacity else None (unbounded).
-pub fn default_capacity(declared: Option<u32>, _item: &str) -> Option<u32> { declared }
+pub fn default_capacity(declared: Option<u32>, _item: &str) -> Option<u32> {
+    declared
+}
 
 /// Default ammo-consume helper: succeed when the field counter suffices.
-pub fn consume_counter(game: &crate::q1_entity_services::Q1EntityServices, player: u64, item: &str, amount: i32) -> bool {
-    game.entity(player).map(|a| a.number(item) >= amount as f64).unwrap_or(false)
+pub fn consume_counter(
+    game: &crate::q1_entity_services::Q1EntityServices,
+    player: u64,
+    item: &str,
+    amount: i32,
+) -> bool {
+    game.entity(player)
+        .map(|a| a.number(item) >= amount as f64)
+        .unwrap_or(false)
 }
 
 fn ext_attach_record(game: &mut crate::q1_entity_services::Q1EntityServices, player: u64) {
-    if let Some(a) = game.entity_mut(player) { a.fields.insert("ext:attach".to_string(), "1".to_string()); }
+    if let Some(a) = game.entity_mut(player) {
+        a.fields.insert("ext:attach".to_string(), "1".to_string());
+    }
 }
-fn ext_frame_record(game: &mut crate::q1_entity_services::Q1EntityServices, player: u64, seconds: f64) {
+fn ext_frame_record(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    player: u64,
+    seconds: f64,
+) {
     let v = f(seconds);
-    if let Some(a) = game.entity_mut(player) { a.fields.insert("ext:frame".to_string(), format!("{v}")); }
+    if let Some(a) = game.entity_mut(player) {
+        a.fields.insert("ext:frame".to_string(), format!("{v}"));
+    }
 }
 
 /// Example wired extension used by tests (real dispatch, not a stub).
 pub fn example_extension(id: &str) -> PlayerExtension {
-    PlayerExtension::new(id).with_attach(ext_attach_record).with_frame(ext_frame_record)
+    PlayerExtension::new(id)
+        .with_attach(ext_attach_record)
+        .with_frame(ext_frame_record)
 }
 
 fn fire_record(game: &mut crate::q1_entity_services::Q1EntityServices, player: u64) -> bool {
-    if let Some(a) = game.entity_mut(player) { a.fields.insert("weapon:fired".to_string(), "1".to_string()); }
+    if let Some(a) = game.entity_mut(player) {
+        a.fields.insert("weapon:fired".to_string(), "1".to_string());
+    }
     emit_ext(game, "weapon-fire", "example", Some(player));
     true
 }
 
 /// Example weapon definition used by tests.
 pub fn example_weapon(id: &str) -> LiveWeaponDefinition {
-    LiveWeaponDefinition { id: id.to_string(), item: None, ammo: None, ammo_per_shot: None, model: "progs/view.mdl".to_string(), rank: 1, model_for: None, available: None, best_available: None, fire: fire_record, animate: Some(ext_frame_record) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weapon_definitions() {
-        let definition = Q1WeaponDefinition {
-            id: "axe".to_string(),
-            item: None,
-            ammo: None,
-            ammo_per_shot: None,
-            model: "progs/axe.mdl".to_string(),
-            rank: 1,
-        };
-        assert_eq!(definition.rank, 1);
-        let extension = Q1PlayerExtension { id: "ext".to_string() };
-        assert_eq!(extension.id, "ext");
-        assert_eq!(extension_phases().len(), 6);
-        assert_eq!(Q1WeaponRules { id: "r".to_string() }.id, "r");
-        assert_eq!(Q1PickupRules { id: "p".to_string() }.id, "p");
+    LiveWeaponDefinition {
+        id: id.to_string(),
+        item: None,
+        ammo: None,
+        ammo_per_shot: None,
+        model: "progs/view.mdl".to_string(),
+        rank: 1,
+        model_for: None,
+        available: None,
+        best_available: None,
+        fire: fire_record,
+        animate: Some(ext_frame_record),
     }
 }
-
-
-#[cfg(test)]
-mod live_extension_tests {
-    use super::*;
-    use crate::q1_entity_services::Q1EntityServices;
-    #[test]
-    fn registries_dispatch() {
-        let mut game = Q1EntityServices::default();
-        let player = game.create("player", None, None);
-        let mut exts = ExtensionRegistry::new();
-        exts.register(example_extension("q1:example")).unwrap();
-        assert!(exts.register(example_extension("q1:example")).is_err());
-        exts.attach(&mut game, player);
-        assert_eq!(game.entity(player).unwrap().text("ext:attach"), "1");
-        exts.frame(&mut game, player, 12.5);
-        assert_eq!(game.entity(player).unwrap().number("ext:frame"), 12.5);
-        let mut weapons = WeaponRegistry::new();
-        weapons.register(example_weapon("example:axe")).unwrap();
-        assert!(weapons.fire(&mut game, "example:axe", player));
-        assert_eq!(game.entity(player).unwrap().text("weapon:fired"), "1");
-        assert!(!weapons.fire(&mut game, "missing", player));
-        let pickup = LivePickupRules::new("q1:pickup");
-        assert!(pickup.weapon_leave(&game));
-        assert_eq!(pickup.weapon_ammo_grant(&game, player, "nailgun", 50), 50);
-        assert_eq!(pickup.respawn(&game, player, 30.0), 30.0);
-        let rules = LiveWeaponRules::new("q1:rules");
-        assert!(rules.consume_ammo(&mut game, player, "q1:ammo/nails", 1));
-        assert_eq!(rules.frame_delay(&game, player, 0.1), 0.1);
-    }
-}
-

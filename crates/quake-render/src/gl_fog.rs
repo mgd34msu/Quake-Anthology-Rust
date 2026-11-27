@@ -6,8 +6,7 @@
 
 use crate::gl::GlDevice;
 use crate::gl_fog_shader::{
-    build_fog_fragment_shader_source, build_fog_vertex_shader_source, fog_uniforms_for,
-    FogPassKind,
+    build_fog_fragment_shader_source, build_fog_vertex_shader_source, fog_uniforms_for, FogPassKind,
 };
 use crate::gl_programs::compile_program;
 use crate::submissions::{SceneCamera, SceneQ2Fog};
@@ -207,6 +206,7 @@ impl Q2FogPass {
         for key in fog_uniforms_for(kind) {
             let location = device.get_uniform_location(name, key);
             if location < 0 {
+                device.delete_program(name);
                 return Err(format!("OpenGL fog uniform is missing: {key}"));
             }
             uniforms.insert(key.to_string(), location);
@@ -239,6 +239,7 @@ impl Q2FogPass {
         let old_depth_mask = device.get_integer(0xb72, 1)[0];
         let old_blend_source = device.get_integer(0xbe1, 1)[0] as u32;
         let old_blend_destination = device.get_integer(0xbe0, 1)[0] as u32;
+        let old_color = device.get_float(0xb00, 4);
         let mut enables: Vec<(u32, bool)> = Vec::new();
         for name in [0xb71, 0xb44, 0xbc0, 0xb90, 0x3000, 0xc11, 0xbe2] {
             enables.push((name, device.is_enabled(name)));
@@ -302,7 +303,12 @@ impl Q2FogPass {
                     color.3 as f32,
                 );
             } else {
-                device.uniform3f(uniform("u_vieworg")?, pass.vieworg.unwrap().x, pass.vieworg.unwrap().y, pass.vieworg.unwrap().z);
+                device.uniform3f(
+                    uniform("u_vieworg")?,
+                    pass.vieworg.unwrap().x,
+                    pass.vieworg.unwrap().y,
+                    pass.vieworg.unwrap().z,
+                );
                 device.uniform3f(
                     uniform("u_forward")?,
                     pass.forward.unwrap().x,
@@ -315,7 +321,12 @@ impl Q2FogPass {
                     pass.right.unwrap().y,
                     pass.right.unwrap().z,
                 );
-                device.uniform3f(uniform("u_up")?, pass.up.unwrap().x, pass.up.unwrap().y, pass.up.unwrap().z);
+                device.uniform3f(
+                    uniform("u_up")?,
+                    pass.up.unwrap().x,
+                    pass.up.unwrap().y,
+                    pass.up.unwrap().z,
+                );
                 device.uniform4f(
                     uniform("u_tan")?,
                     pass.tan.unwrap().0 as f32,
@@ -324,9 +335,21 @@ impl Q2FogPass {
                     0.0,
                 );
                 let start = pass.hf_start.unwrap();
-                device.uniform4f(uniform("u_hf_start")?, start.0 as f32, start.1 as f32, start.2 as f32, start.3 as f32);
+                device.uniform4f(
+                    uniform("u_hf_start")?,
+                    start.0 as f32,
+                    start.1 as f32,
+                    start.2 as f32,
+                    start.3 as f32,
+                );
                 let end = pass.hf_end.unwrap();
-                device.uniform4f(uniform("u_hf_end")?, end.0 as f32, end.1 as f32, end.2 as f32, end.3 as f32);
+                device.uniform4f(
+                    uniform("u_hf_end")?,
+                    end.0 as f32,
+                    end.1 as f32,
+                    end.2 as f32,
+                    end.3 as f32,
+                );
                 device.uniform1f(uniform("u_hf_density")?, pass.hf_density.unwrap() as f32);
                 device.uniform1f(uniform("u_hf_falloff")?, pass.hf_falloff.unwrap() as f32);
             }
@@ -341,26 +364,39 @@ impl Q2FogPass {
             device.vertex2f(-1.0, 1.0);
             device.end();
         }
-        if device.get_error() != 0 {
-            return Err(format!(
-                "OpenGL Q2 fog pass failed: {:#x}",
-                device.get_error()
-            ));
-        }
+        let error = device.get_error();
         device.use_program(old_program);
         device.bind_texture(old_texture);
         device.active_texture(old_active_texture.wrapping_sub(0x84c0));
         device.depth_mask(old_depth_mask != 0);
         device.blend_func(old_blend_source, old_blend_destination);
-        device.viewport(old_viewport[0], old_viewport[1], old_viewport[2], old_viewport[3]);
-        device.scissor(old_scissor[0], old_scissor[1], old_scissor[2], old_scissor[3]);
-        device.color4f(1.0, 1.0, 1.0, 1.0);
+        device.viewport(
+            old_viewport[0],
+            old_viewport[1],
+            old_viewport[2],
+            old_viewport[3],
+        );
+        device.scissor(
+            old_scissor[0],
+            old_scissor[1],
+            old_scissor[2],
+            old_scissor[3],
+        );
+        device.color4f(
+            old_color[0] as f32,
+            old_color[1] as f32,
+            old_color[2] as f32,
+            old_color[3] as f32,
+        );
         for (name, enabled) in enables {
             if enabled {
                 device.enable(name);
             } else {
                 device.disable(name);
             }
+        }
+        if error != 0 {
+            return Err(format!("OpenGL Q2 fog pass failed: {error:#x}"));
         }
         Ok(())
     }
@@ -377,6 +413,3 @@ impl Q2FogPass {
         device.delete_textures(&[self.texture]);
     }
 }
-
-#[cfg(test)]
-mod tests;

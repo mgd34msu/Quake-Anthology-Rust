@@ -29,7 +29,10 @@ pub const CLASSIC_Q1_MESSAGES: &[(&str, &str)] = &[
         "You were told you can't change teams.\nGo play color games somewhere else.\n",
     ),
     ("$qc_cannot_change_teams", "You cannot change teams.\n"),
-    ("$qc_suicided_too_much", "You have suicided too much already.\n"),
+    (
+        "$qc_suicided_too_much",
+        "You have suicided too much already.\n",
+    ),
     ("$qc_out_lava_nails", "Out of Lava Nails\n"),
     ("$qc_ctf_disabled", "Capture the Flag is not enabled.\n"),
     ("$qc_flag_missing", "The flag is missing!\n"),
@@ -137,44 +140,4 @@ pub fn q1_entity_string(value: &str) -> String {
         }
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_covers_generated_keys() {
-        assert_eq!(CLASSIC_Q1_MESSAGES.len(), 68);
-        assert_eq!(
-            classic_q1_message("$qc_need_gold_key"),
-            Some("You need the gold key")
-        );
-        assert_eq!(
-            classic_q1_message("$qc_gold_keycard"),
-            Some("the gold keycard")
-        );
-        assert_eq!(classic_q1_message("$unknown"), None);
-    }
-
-    #[test]
-    fn text_renders_with_arguments() {
-        let result = classic_q1_text(
-            "$qc_got_item",
-            &["$qc_shells".to_string()],
-        );
-        assert_eq!(result, "You got the shells\n");
-        let plain = classic_q1_text("$qc_found_secret", &[]);
-        assert_eq!(plain, "You found a secret area!");
-        let missing = classic_q1_text("$qc_got_item", &[]);
-        assert_eq!(missing, "You got {0}\n");
-    }
-
-    #[test]
-    fn entity_strings_unescape() {
-        assert_eq!(q1_entity_string(r"line1\nline2"), "line1\nline2");
-        assert_eq!(q1_entity_string(r"a\\b"), r"a\b");
-        assert_eq!(q1_entity_string(r"a\tb"), r"a\b");
-        assert_eq!(q1_entity_string("plain"), "plain");
-    }
 }

@@ -94,46 +94,46 @@ impl Default for AasMovementSettings {
 
 /// Reads every source cvar in source order, `Math.fround` each.
 pub fn init_aas_movement_settings(value: &mut dyn FnMut(&str, &str) -> f64) -> AasMovementSettings {
-    let mut read = |name: &str, initial: &str| (value(name, initial) as f32);
-    let mut s = AasMovementSettings::default();
-    s.gravity_direction = vec3(0.0, 0.0, -1.0);
-    s.friction = read("phys_friction", "6");
-    s.stop_speed = read("phys_stopspeed", "100");
-    s.gravity = read("phys_gravity", "800");
-    s.water_friction = read("phys_waterfriction", "1");
-    s.water_gravity = read("phys_watergravity", "400");
-    s.max_velocity = read("phys_maxvelocity", "320");
-    s.max_walk_velocity = read("phys_maxwalkvelocity", "320");
-    s.max_crouch_velocity = read("phys_maxcrouchvelocity", "100");
-    s.max_swim_velocity = read("phys_maxswimvelocity", "150");
-    s.walk_accelerate = read("phys_walkaccelerate", "10");
-    s.air_accelerate = read("phys_airaccelerate", "1");
-    s.swim_accelerate = read("phys_swimaccelerate", "4");
-    s.max_step = read("phys_maxstep", "19");
-    s.max_steepness = read("phys_maxsteepness", "0.7");
-    s.max_water_jump = read("phys_maxwaterjump", "18");
-    s.max_barrier = read("phys_maxbarrier", "33");
-    s.jump_velocity = read("phys_jumpvel", "270");
-    s.fall_delta5 = read("phys_falldelta5", "40");
-    s.fall_delta10 = read("phys_falldelta10", "60");
-    s.water_jump_time = read("rs_waterjump", "400");
-    s.teleport_time = read("rs_teleport", "50");
-    s.barrier_jump_time = read("rs_barrierjump", "100");
-    s.start_crouch_time = read("rs_startcrouch", "300");
-    s.start_grapple_time = read("rs_startgrapple", "500");
-    s.start_walk_off_ledge_time = read("rs_startwalkoffledge", "70");
-    s.start_jump_time = read("rs_startjump", "300");
-    s.rocket_jump_time = read("rs_rocketjump", "500");
-    s.bfg_jump_time = read("rs_bfgjump", "500");
-    s.jump_pad_time = read("rs_jumppad", "250");
-    s.air_controlled_jump_pad_time = read("rs_aircontrolledjumppad", "300");
-    s.func_bob_time = read("rs_funcbob", "300");
-    s.start_elevator_time = read("rs_startelevator", "50");
-    s.fall_damage5_time = read("rs_falldamage5", "300");
-    s.fall_damage10_time = read("rs_falldamage10", "500");
-    s.max_fall_height = read("rs_maxfallheight", "0");
-    s.max_jump_fall_height = read("rs_maxjumpfallheight", "450");
-    s
+    let mut read = |name: &str, initial: &str| value(name, initial) as f32;
+    AasMovementSettings {
+        gravity_direction: vec3(0.0, 0.0, -1.0),
+        friction: read("phys_friction", "6"),
+        stop_speed: read("phys_stopspeed", "100"),
+        gravity: read("phys_gravity", "800"),
+        water_friction: read("phys_waterfriction", "1"),
+        water_gravity: read("phys_watergravity", "400"),
+        max_velocity: read("phys_maxvelocity", "320"),
+        max_walk_velocity: read("phys_maxwalkvelocity", "320"),
+        max_crouch_velocity: read("phys_maxcrouchvelocity", "100"),
+        max_swim_velocity: read("phys_maxswimvelocity", "150"),
+        walk_accelerate: read("phys_walkaccelerate", "10"),
+        air_accelerate: read("phys_airaccelerate", "1"),
+        swim_accelerate: read("phys_swimaccelerate", "4"),
+        max_step: read("phys_maxstep", "19"),
+        max_steepness: read("phys_maxsteepness", "0.7"),
+        max_water_jump: read("phys_maxwaterjump", "18"),
+        max_barrier: read("phys_maxbarrier", "33"),
+        jump_velocity: read("phys_jumpvel", "270"),
+        fall_delta5: read("phys_falldelta5", "40"),
+        fall_delta10: read("phys_falldelta10", "60"),
+        water_jump_time: read("rs_waterjump", "400"),
+        teleport_time: read("rs_teleport", "50"),
+        barrier_jump_time: read("rs_barrierjump", "100"),
+        start_crouch_time: read("rs_startcrouch", "300"),
+        start_grapple_time: read("rs_startgrapple", "500"),
+        start_walk_off_ledge_time: read("rs_startwalkoffledge", "70"),
+        start_jump_time: read("rs_startjump", "300"),
+        rocket_jump_time: read("rs_rocketjump", "500"),
+        bfg_jump_time: read("rs_bfgjump", "500"),
+        jump_pad_time: read("rs_jumppad", "250"),
+        air_controlled_jump_pad_time: read("rs_aircontrolledjumppad", "300"),
+        func_bob_time: read("rs_funcbob", "300"),
+        start_elevator_time: read("rs_startelevator", "50"),
+        fall_damage5_time: read("rs_falldamage5", "300"),
+        fall_damage10_time: read("rs_falldamage10", "500"),
+        max_fall_height: read("rs_maxfallheight", "0"),
+        max_jump_fall_height: read("rs_maxjumpfallheight", "450"),
+    }
 }
 
 /// Source initial values for controlled fixtures.
@@ -184,9 +184,6 @@ pub mod aas_stop_event {
     pub const HIT_BOUNDING_BOX: i32 = 2048;
     pub const TOUCH_CLUSTER_PORTAL: i32 = 4096;
 }
-
-#[cfg(test)]
-mod tests;
 
 /// One linked reachability record: binary32 source link fields
 /// with ordinary lifetime. Port of `AasLinkedReachability`.

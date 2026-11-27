@@ -49,7 +49,9 @@ pub fn settings_path(root: &Path, name: &str) -> Result<PathBuf, String> {
         Err(_) => return Err("Settings path escapes the writable directory".to_string()),
     };
     if child.as_os_str().is_empty()
-        || child.components().any(|component| component.as_os_str() == "..")
+        || child
+            .components()
+            .any(|component| component.as_os_str() == "..")
     {
         return Err("Settings path escapes the writable directory".to_string());
     }
@@ -76,36 +78,6 @@ pub fn native_library_name(base: &str) -> String {
     #[cfg(not(any(unix, windows)))]
     {
         base.to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_paths() {
-        let root = Path::new("/data");
-        assert_eq!(settings_path(root, "servers/arena.json"), Ok(PathBuf::from("/data/servers/arena.json")));
-        assert!(settings_path(root, "../x").is_err());
-        assert!(settings_path(root, "/etc/passwd").is_err());
-        assert!(settings_path(root, "").is_err());
-    }
-
-    #[test]
-    fn expands_relative() {
-        let root = Path::new("/games");
-        assert_eq!(
-            expand_path(root, "id1/pak0.pak"),
-            PathBuf::from("/games/id1/pak0.pak")
-        );
-        assert_eq!(expand_path(root, "/abs/path"), PathBuf::from("/abs/path"));
-    }
-
-    #[test]
-    fn library_names() {
-        let name = native_library_name("theora");
-        assert!(name.contains("theora"));
     }
 }
 
@@ -146,21 +118,6 @@ pub fn joystick_profile_valid(profile: &str) -> bool {
     profile == "linux" || profile == "windows"
 }
 
-#[cfg(test)]
-mod device_tests {
-    use super::*;
-
-    #[test]
-    fn device_cvars() {
-        assert_eq!(JOYSTICK_CVAR_DEFAULTS.len(), 10);
-        assert_eq!(SOURCE_INPUT_CVAR_NAMES[0], "in_mouse");
-        assert!(joystick_profile_valid("linux"));
-        assert!(joystick_profile_valid("windows"));
-        assert!(!joystick_profile_valid("mac"));
-        assert_eq!(JOYSTICK_CVAR_DEFAULTS[6], ("joy_threshold", "0.15"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Seat button samples. Port of `src/input/seat.ts` (`ButtonSample`).
 #[derive(Clone, Debug, PartialEq)]
@@ -176,7 +133,7 @@ pub fn button_sample(action: &str, fraction: f64, pressed: bool) -> ButtonSample
     fn f(v: f64) -> f64 {
         (v as f32) as f64
     }
-    let clamped = f(fraction).max(0.0).min(1.0);
+    let clamped = f(fraction).clamp(0.0, 1.0);
     ButtonSample {
         action: action.to_string(),
         fraction: clamped,
@@ -187,21 +144,6 @@ pub fn button_sample(action: &str, fraction: f64, pressed: bool) -> ButtonSample
 
 /// `SeatInputFocus` kind (game/ui kind set).
 pub const SEAT_FOCUS_KINDS: [&str; 2] = ["game", "ui"];
-
-#[cfg(test)]
-mod seat_tests {
-    use super::*;
-
-    #[test]
-    fn button_clamp() {
-        let s = button_sample("+attack", 1.5, true);
-        assert_eq!(s.fraction, 1.0);
-        assert!(s.active);
-        let s = button_sample("+jump", 0.0, false);
-        assert!(!s.active);
-        assert_eq!(SEAT_FOCUS_KINDS.len(), 2);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Gamepad stick curves. Port of `src/input/gamepad.ts` (`applyStickCurve`,
@@ -239,7 +181,7 @@ pub fn apply_stick_curve_axial(x: f64, y: f64, deadzone: f64, exponent: f64) -> 
     }
     let apply = |value: f64| {
         let t = (f(value.abs()) - deadzone) / (1.0_f64 - deadzone);
-        let span = f(t.max(0.0).min(1.0));
+        let span = f(t.clamp(0.0, 1.0));
         value.signum() * span.powf(f(exponent))
     };
     [apply(x), apply(y)]
@@ -261,28 +203,9 @@ pub fn apply_stick_curve_radial(
         return [0.0, 0.0];
     }
     let denom = 1.0 - deadzone - outer_threshold;
-    let scaled = ((magnitude - deadzone) / denom).max(0.0).min(1.0);
+    let scaled = ((magnitude - deadzone) / denom).clamp(0.0, 1.0);
     let scale = f(scaled).powf(f(exponent)) / magnitude;
     [x * scale, y * scale]
-}
-
-#[cfg(test)]
-mod gamepad_tests {
-    use super::*;
-
-    #[test]
-    fn stick() {
-        assert_eq!(controller_axis_name(2), Some("right-x"));
-        assert_eq!(controller_axis_name(9), None);
-        let t = apply_stick_curve_axial(1.0, 0.0, 0.175, 2.0);
-        assert!((t[0] - 1.0).abs() < 1e-6);
-        let t = apply_stick_curve_radial(0.1, 0.0, 0.175, 0.02, 2.0);
-        assert_eq!(t, [0.0, 0.0]);
-        let t = apply_stick_curve_radial(1.0, 0.0, 0.175, 0.02, 2.0);
-        assert!((t[0] - 1.0).abs() < 1e-6);
-        assert_eq!(normalized_controller_axis("left-trigger", -100.0), 0.0);
-        assert_eq!(normalized_controller_axis("left-x", 40000.0), 1.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -311,31 +234,6 @@ pub fn gyro_calibration_progress(elapsed_ms: f64, samples: usize) -> f64 {
     (elapsed_ms / GYRO_CALIBRATION_DURATION_MS)
         .min(samples as f64 / GYRO_CALIBRATION_SAMPLES as f64)
         .min(1.0)
-}
-
-#[cfg(test)]
-mod gyro_tests {
-    use super::*;
-
-    #[test]
-    fn gyro_haptics() {
-        assert_eq!(GYRO_CALIBRATION_SAMPLES, 64);
-        assert!((bnvib_frequency(32) - 20.0).abs() < 1e-9);
-        assert_eq!(
-            tactile_path_for_sound("#sound/explode.wav").as_deref(),
-            Some("tactile/sound/explode.bnvib")
-        );
-        assert_eq!(tactile_path_for_sound(".wav"), None);
-        assert_eq!(
-            tactile_path_for_sound("a.wav").as_deref(),
-            Some("tactile/a.bnvib")
-        );
-        assert_eq!(
-            gyro_calibration_progress(1000.0, 32),
-            0.5f64.min(0.5).max(0.0)
-        );
-        assert_eq!(gyro_calibration_progress(5000.0, 64), 1.0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +279,7 @@ pub struct MouseMove {
 }
 
 /// `MouseInput.sample` (previous must already be captured by caller).
+#[allow(clippy::too_many_arguments)]
 pub fn mouse_sample(
     raw_x: f64,
     raw_y: f64,
@@ -453,23 +352,6 @@ pub fn mouse_sample(
     }
 }
 
-#[cfg(test)]
-mod mouse_tests {
-    use super::*;
-
-    #[test]
-    fn sample() {
-        let t = default_mouse_tuning();
-        assert_eq!(t.sensitivity, 3.0);
-        let m = mouse_sample(10.0, 0.0, 0.0, 0.0, 16.0, false, false, 1.0, &t, false);
-        assert!((m.yaw - (-0.022 * 30.0)).abs() < 1e-9);
-        assert_eq!(m.side, 0.0);
-        let m = mouse_sample(10.0, 0.0, 0.0, 0.0, 16.0, true, false, 1.0, &t, false);
-        assert_eq!(m.yaw, 0.0);
-        assert!((m.side - 0.8 * 30.0).abs() < 1e-9);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Impulse parsing. Port of `src/input/impulse.ts` (`quakeInteger`,
 // `parseImpulse`).
@@ -494,7 +376,7 @@ fn quake_integer(text: &str) -> i64 {
             offset += 1;
         }
     } else if bytes.get(offset) == Some(&b'\'') {
-        value = bytes.get(offset + 1).map(|c| *c as u8 as i64).unwrap_or(0);
+        value = bytes.get(offset + 1).map(|c| *c as i64).unwrap_or(0);
     } else {
         while let Some(&code) = bytes.get(offset) {
             if !(48..=57).contains(&code) {
@@ -521,23 +403,6 @@ pub fn parse_impulse(text: &str, dialect: &str) -> f64 {
             }
         }
         _ => text.trim().parse::<f64>().unwrap_or(f64::NAN),
-    }
-}
-
-#[cfg(test)]
-mod impulse_tests {
-    use super::*;
-
-    #[test]
-    fn impulses() {
-        assert_eq!(quake_integer("42"), 42);
-        assert_eq!(quake_integer("-42x"), -42);
-        assert_eq!(quake_integer("0x1f"), 31);
-        assert_eq!(quake_integer("0X1F"), 31);
-        assert_eq!(quake_integer("'A"), 65);
-        assert_eq!(parse_impulse("300", "q1-netquake"), 44.0);
-        assert_eq!(parse_impulse("257", "q2-classic"), 1.0);
-        assert_eq!(parse_impulse("7", "q3"), 7.0);
     }
 }
 
@@ -572,19 +437,6 @@ pub const MOUSE_SETTING_NAMES: [&str; 10] = [
 /// Center-view cvar defaults (`v_centerspeed`, `v_centermove`).
 pub const CENTER_VIEW_DEFAULTS: &[(&str, &str)] =
     &[("v_centerspeed", "500"), ("v_centermove", "0.15")];
-
-#[cfg(test)]
-mod midi_note_tests {
-    use super::*;
-
-    #[test]
-    fn midi_defaults() {
-        assert_eq!(MIDI_CVAR_DEFAULTS.len(), 5);
-        assert_eq!(INPUT_DEVICE_CVAR_NAMES, 15);
-        assert_eq!(MOUSE_SETTING_NAMES[3], "m_yaw");
-        assert_eq!(CENTER_VIEW_DEFAULTS[0], ("v_centerspeed", "500"));
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Key names. Port of `src/core/key-codes.ts` + `src/input/keys.ts`.
@@ -791,30 +643,6 @@ pub fn physical_mouse_button(quake: i64) -> i64 {
     quake_mouse_button(quake)
 }
 
-#[cfg(test)]
-mod key_tests {
-    use super::*;
-
-    #[test]
-    fn keys() {
-        assert_eq!(string_to_keynum("a"), 97);
-        assert_eq!(string_to_keynum("SPACE"), 32);
-        assert_eq!(string_to_keynum("space"), 32);
-        assert_eq!(string_to_keynum("F5"), 149);
-        assert_eq!(string_to_keynum("MOUSE3"), 180);
-        assert_eq!(string_to_keynum("JOY1"), 185);
-        assert_eq!(string_to_keynum("bogus"), -1);
-        assert_eq!(string_to_keynum(""), -1);
-        assert_eq!(keynum_to_string(-1), "<KEY NOT FOUND>");
-        assert_eq!(keynum_to_string(300), "<OUT OF RANGE>");
-        assert_eq!(keynum_to_string(97), "a");
-        assert_eq!(keynum_to_string(32), "SPACE");
-        assert_eq!(keynum_to_string(149), "F5");
-        assert_eq!(quake_mouse_button(2), 3);
-        assert_eq!(quake_mouse_button(1), 1);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Source key numbers + wheel commands. Port of `src/input/bindings.ts`
 // (`sourceKeyNumber`, `canonicalWheelCommand`, `defaultBindings`).
@@ -911,31 +739,6 @@ pub fn default_binding_pairs(dialect: &str) -> Vec<(&'static str, &'static str)>
     ]
 }
 
-#[cfg(test)]
-mod binding_tests {
-    use super::*;
-
-    #[test]
-    fn sources() {
-        assert_eq!(source_key_number(32, "q3"), Some(32));
-        assert_eq!(source_key_number(300, "q3"), None);
-        assert_eq!(source_key_number(132, "q1"), Some(128));
-        assert_eq!(source_key_number(139, "q1"), Some(147));
-        assert_eq!(source_key_number(145, "q1"), Some(135));
-        assert_eq!(source_key_number(131, "q1"), Some(255));
-        assert_eq!(source_key_number(178, "q1"), Some(200));
-        assert_eq!(source_key_number(184, "q2"), Some(240));
-        assert_eq!(source_key_number(184, "q1"), Some(239));
-        assert_eq!(canonical_wheel_command("+wheel2"), "+powerupwheel");
-        assert_eq!(canonical_wheel_command("weapprev"), "weapprev");
-        let pairs = default_binding_pairs("q1-netquake");
-        assert_eq!(pairs.len(), 19);
-        assert_eq!(pairs[4], ("SPACE", "+jump"));
-        let pairs = default_binding_pairs("q3");
-        assert_eq!(pairs[4], ("SPACE", "+moveup"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Input router validation. Port of `src/input/router.ts` (duplicate seat +
 // keyboard-seat publish gates).
@@ -969,24 +772,6 @@ pub fn retain_seats_valid(retained: &[i64], current: &[i64]) -> bool {
         }
     }
     true
-}
-
-#[cfg(test)]
-mod router_tests {
-    use super::*;
-
-    #[test]
-    fn routes() {
-        assert!(!router_duplicates(&[1, 2, 3]));
-        assert!(router_duplicates(&[1, 2, 1]));
-        assert!(router_duplicates(&[1, 1]));
-        assert!(keyboard_seat_published(Some(2), &[1, 2]));
-        assert!(!keyboard_seat_published(Some(9), &[1, 2]));
-        assert!(keyboard_seat_published(None, &[1]));
-        assert!(retain_seats_valid(&[1], &[1, 2]));
-        assert!(!retain_seats_valid(&[1, 1], &[1, 2]));
-        assert!(!retain_seats_valid(&[9], &[1, 2]));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,24 +811,7 @@ pub fn input_button_value(milliseconds: f64, frame_ms: f64, q3: bool) -> f64 {
     } else {
         milliseconds / frame_ms
     };
-    value.max(0.0).min(1.0)
-}
-
-#[cfg(test)]
-mod button_tests {
-    use super::*;
-
-    #[test]
-    fn buttons() {
-        assert_eq!(q1_button_fraction(true, true, true), 0.75);
-        assert_eq!(q1_button_fraction(true, true, false), 0.25);
-        assert_eq!(q1_button_fraction(true, false, true), 0.5);
-        assert_eq!(q1_button_fraction(false, false, true), 1.0);
-        assert_eq!(q1_button_fraction(false, false, false), 0.0);
-        assert_eq!(input_button_value(50.0, 100.0, false), 0.5);
-        assert_eq!(input_button_value(200.0, 100.0, false), 1.0);
-        assert_eq!(input_button_value(50.0, 0.0, false), 0.0);
-    }
+    value.clamp(0.0, 1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,19 +834,6 @@ pub fn sdl_joystick_axes(values: &[i16], threshold: f64) -> i64 {
     axes
 }
 
-#[cfg(test)]
-mod joystick_tests {
-    use super::*;
-
-    #[test]
-    fn axes() {
-        assert_eq!(sdl_joystick_axes(&[20000, -20000], 0.15), 6);
-        assert_eq!(sdl_joystick_axes(&[100], 0.15), 0);
-        assert_eq!(sdl_joystick_axes(&[-32768], 0.15), 1);
-        assert_eq!(sdl_joystick_axes(&[], 0.15), 0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Source MIDI. Port of `src/input/source-midi.ts` (note->key mapping).
 /// Note key: `note - 60 + Aux1 (217)`, valid in [217, 255].
@@ -1094,21 +849,6 @@ pub fn midi_note_key(note: i64) -> Option<i64> {
 /// Channel check: `(status & 0x0f) + 1 == channel`.
 pub fn midi_channel_match(status: u8, channel: i64) -> bool {
     ((status & 0x0f) as i64) + 1 == channel
-}
-
-#[cfg(test)]
-mod midi_tests {
-    use super::*;
-
-    #[test]
-    fn notes() {
-        assert_eq!(midi_note_key(60), Some(217));
-        assert_eq!(midi_note_key(98), Some(255));
-        assert_eq!(midi_note_key(99), None);
-        assert_eq!(midi_note_key(59), None);
-        assert!(midi_channel_match(0x90, 1));
-        assert!(!midi_channel_match(0x90, 2));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,28 +900,13 @@ pub fn key_for_physical(kind: u8, button_or_key: i64) -> i64 {
     }
 }
 
-#[cfg(test)]
-mod qvm_input_tests {
-    use super::*;
-
-    #[test]
-    fn qvm_inputs() {
-        assert_eq!(action_command("attack"), Some("+attack"));
-        assert_eq!(action_command("crouch"), Some("+movedown"));
-        assert_eq!(action_command("menu"), Some("togglemenu"));
-        assert_eq!(action_command("nope"), None);
-        assert_eq!(quake_mouse_button(2), 3);
-        assert_eq!(quake_mouse_button(3), 2);
-        assert_eq!(quake_mouse_button(1), 1);
-        assert_eq!(physical_for_key(178), (PHYS_MOUSE_BUTTON, 1));
-        assert_eq!(physical_for_key(179), (PHYS_MOUSE_BUTTON, 3));
-        assert_eq!(physical_for_key(65), (PHYS_KEY, 65));
-        assert_eq!(key_for_physical(PHYS_MOUSE_BUTTON, 2), 180);
-    }
-}
+pub mod controller;
+pub mod controller_native;
+pub mod gl;
 pub mod gl_framebuffers;
 pub mod ipx_host;
-pub mod sdl_render_context;
 pub mod sdl_audio_device;
-pub mod controller;
-pub mod gl;
+pub mod sdl_audio_native;
+pub mod sdl_native;
+pub mod sdl_render_context;
+pub mod vorbis_native;

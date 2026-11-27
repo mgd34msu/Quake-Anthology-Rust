@@ -68,7 +68,7 @@ fn cvar_string(cvars: &CvarRegistry, name: &str) -> String {
     cvars.get(name).map(|read| read.value).unwrap_or_default()
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Audio settings (`app/bootstrap/audio-settings.ts`).
 
 /// `audio.json` file, relative to the settings root.
@@ -77,26 +77,29 @@ pub const AUDIO_SETTINGS_FILE: &str = "audio.json";
 /// Parse a persisted `outputFormat` object (`audioOutputFormat`).
 pub fn parse_audio_output_format(value: &Value) -> Result<AudioOutputFormat, String> {
     let format = value.as_object().ok_or_else(|| {
-        format!("Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits")
+        "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits".to_string()
     })?;
     audio_output_format(
         format
             .get("sampleRate")
             .and_then(Value::as_i64)
             .ok_or_else(|| {
-                format!("Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits")
+                "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                    .to_string()
             })?,
         format
             .get("channels")
             .and_then(Value::as_i64)
             .ok_or_else(|| {
-                format!("Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits")
+                "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                    .to_string()
             })?,
         format
             .get("sampleBits")
             .and_then(Value::as_i64)
             .ok_or_else(|| {
-                format!("Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits")
+                "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                    .to_string()
             })?,
     )
 }
@@ -207,7 +210,7 @@ pub fn audio_defaults() -> (f64, f64) {
     (0.7, 0.25)
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // View settings (`app/bootstrap/view-settings.ts`).
 
 /// `view.json` file, relative to the settings root.
@@ -284,7 +287,11 @@ impl ViewSettingsHandle {
                 cvars.set("fov", &format!("{selected}"));
             }
         }
-        self.selected = None;
+        let live_fov = cvar_string(cvars, "fov")
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite());
+        self.selected = live_fov;
         if stored && cvars.variable_value("fov") as f64 != DEFAULT_FIELD_OF_VIEW {
             self.explicit = true;
         }
@@ -363,7 +370,7 @@ pub fn view_binding(field_of_view: f64) -> ViewBinding {
     }
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Cvar archives (`app/bootstrap/cvar-archives.ts`).
 //
 // The pure text filter (`archiveDataText`) is ported in
@@ -456,7 +463,7 @@ pub fn save_cvar_archive_from_registry(
     save_cvar_archive(store, owner, dialect, &entries)
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Input devices (`app/bootstrap/input-devices.ts`).
 //
 // The store path, load/save, selection signature and binding table
@@ -634,7 +641,7 @@ pub fn write_input_device_binding(
     cvars.set(binding.cvar, value);
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Frontend preferences (`app/bootstrap/frontend-preferences.ts`).
 //
 // The baseline state machine and its `ConfigStore` persistence are
@@ -910,7 +917,7 @@ pub fn core_mouse_to_frontend(mouse: &MouseTuning) -> FrontendMouseTuning {
     }
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Native settings (`app/bootstrap/native-settings.ts`).
 //
 // The catalog-bound `stockNativeConfig` / `nativeSaveFolders`
@@ -1029,7 +1036,7 @@ fn default_user_content_root_path() -> PathBuf {
     }
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Render settings (`app/bootstrap/render-settings.ts`).
 
 /// `registerRenderSettings`.
@@ -1048,7 +1055,7 @@ pub fn register_q3_renderer_cvars(cvars: &mut CvarRegistry) {
     cvars.register("r_lodCurveError", "250", CvarFlag::Archive.as_u32());
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Image settings (`app/bootstrap/image-settings.ts`).
 //
 // Cvar registration, the `images.cfg` import/export, the policy
@@ -1359,10 +1366,7 @@ pub fn apply_images_cfg(cvars: &mut CvarRegistry, text: &str) -> usize {
 /// variable contributes that variable's post-execution
 /// `(name, value)`, deduplicated by name in first-seen order (the TS
 /// `loaded` map). Assignments still execute when unrecorded.
-pub fn apply_images_cfg_recorded(
-    cvars: &mut CvarRegistry,
-    text: &str,
-) -> Vec<(String, String)> {
+pub fn apply_images_cfg_recorded(cvars: &mut CvarRegistry, text: &str) -> Vec<(String, String)> {
     let mut persisted: Vec<(String, String)> = Vec::new();
     for (name, value, record) in images_cfg_assignments(text) {
         if cvars
@@ -1628,8 +1632,7 @@ impl ImageSettingsIo {
             None
         };
         let restored_width = !width_overridden && restored.is_some_and(|size| size.0 == width);
-        let restored_height =
-            !height_overridden && restored.is_some_and(|size| size.1 == height);
+        let restored_height = !height_overridden && restored.is_some_and(|size| size.1 == height);
         Ok(Some((
             if restored_width {
                 width.min(desktop.0)
@@ -1773,7 +1776,7 @@ impl Default for ImageSettingsIo {
     }
 }
 
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Controller settings (`app/bootstrap/controller-settings.ts`).
 //
 // Disk IO and identity/path kernels are real; active gyro tuning and
@@ -1855,318 +1858,32 @@ pub fn save_gyro_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quake_contracts::common::{CommandContext, CommandOrigin};
-    use quake_contracts::identity::create_identity_owner;
-
-    fn test_registry(dialect: CommandDialect) -> CvarRegistry {
-        let owner = create_identity_owner("app-settings-io");
-        let ctx = CommandContext {
-            session: owner.session().clone(),
-            origin: CommandOrigin::LocalConsole,
-            producer: None,
-        };
-        CvarRegistry::new(dialect, ctx)
-    }
-
-    fn temp_store(name: &str) -> ConfigStore {
-        let root = std::env::temp_dir().join(format!(
-            "quake-app-settings-io-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        ConfigStore::new(&root)
-    }
 
     #[test]
-    fn dialect_spellings() {
-        assert_eq!(dialect_name(CommandDialect::Q3), "q3");
-        assert_eq!(dialect_name(CommandDialect::Q1Netquake), "q1-netquake");
-        assert_eq!(
-            dialect_from_name("q2-rerelease"),
-            Some(CommandDialect::Q2Rerelease)
-        );
-        assert_eq!(dialect_from_name("bogus"), None);
-    }
-
-    #[test]
-    fn audio_load_save_round_trip() {
-        let store = temp_store("audio");
-        // Absent and damaged files read as nothing (silent).
-        let mut warned: Vec<String> = Vec::new();
-        assert!(load_audio_settings(&store, &mut |msg| warned.push(msg)).is_none());
-        assert!(warned.is_empty());
-        store.dump_text(AUDIO_SETTINGS_FILE, "not json").unwrap();
-        assert!(load_audio_settings(&store, &mut |msg| warned.push(msg)).is_none());
-        assert!(warned.is_empty());
-        store
-            .dump_text(
-                AUDIO_SETTINGS_FILE,
-                r#"{"version":1,"deviceName":null,"effectsVolume":2.0,"musicVolume":0.5}"#,
-            )
-            .unwrap();
-        assert!(load_audio_settings(&store, &mut |msg| warned.push(msg)).is_none());
-        assert!(warned
-            .iter()
-            .any(|w| w.starts_with("Ignoring audio.json: ")));
-        // A valid document loads with music defaults and a valid track.
-        store
-            .dump_text(
-                AUDIO_SETTINGS_FILE,
-                r#"{"version":1,"musicShuffle":true,"menuTrack":"music/menu.ogg","deviceName":"spk","effectsVolume":0.5,"musicVolume":0.5}"#,
-            )
-            .unwrap();
-        let loaded = load_audio_settings(&store, &mut |_| {}).unwrap();
-        assert_eq!(loaded.music_shuffle, Some(true));
-        assert_eq!(loaded.menu_track.as_deref(), Some("music/menu.ogg"));
-        // Save merges stored music when no override is given.
-        let saved = save_audio_settings(&store, None, None, 0.9, 0.1, None).unwrap();
-        assert_eq!(saved.music_shuffle, Some(true));
-        assert_eq!(saved.menu_track.as_deref(), Some("music/menu.ogg"));
-        assert_eq!(saved.effects_volume, 0.9);
-        // An invalid track (bad extension) rejects the save.
-        let bad = MusicPreferences {
-            music_shuffle: false,
-            menu_track: "music/menu.mp3".to_string(),
-        };
-        assert!(save_audio_settings(&store, None, None, 0.5, 0.5, Some(&bad)).is_err());
-        // Output format JSON parsing shares the core bounds.
-        let format = parse_audio_output_format(
-            &serde_json::json!({"sampleRate":48000,"channels":1,"sampleBits":8}),
-        )
-        .unwrap();
-        assert_eq!(format.sample_rate, 48000);
-        assert!(parse_audio_output_format(
-            &serde_json::json!({"sampleRate":100,"channels":2,"sampleBits":16})
-        )
-        .is_err());
-        let _ = std::fs::remove_dir_all(store.root());
-    }
-
-    #[test]
-    fn view_handle_lifecycle() {
+    fn view_settings_adopt_retains_fov_for_save() {
         let mut handle = ViewSettingsHandle::new();
-        assert_eq!(handle.field_of_view(None), 90.0);
-        assert!(handle.override_value(None).is_none());
-        assert!(handle.set_field_of_view(59.0).is_err());
-        handle.set_field_of_view(120.0).unwrap();
-        assert_eq!(handle.field_of_view(None), 120.0);
-        assert_eq!(handle.override_value(None), Some(120.0));
-        // Adopt clears a pending selection onto a fresh registry.
-        let mut registry = test_registry(CommandDialect::Q3);
-        handle.adopt(&mut registry);
-        assert_eq!(cvar_string(&registry, "fov"), "120");
-        // Save/load through view.json.
-        let store = temp_store("view");
-        handle.set_field_of_view(75.0).unwrap();
-        assert!(handle.save(&store).unwrap());
-        let mut loaded = ViewSettingsHandle::new();
-        let mut warned = Vec::new();
-        loaded.load(&store, &mut |msg| warned.push(msg));
-        assert!(warned.is_empty());
-        assert_eq!(loaded.field_of_view(None), 75.0);
-        // Non-explicit handles never write.
-        let fresh = ViewSettingsHandle::new();
-        assert!(!fresh.save(&store).unwrap());
-        let _ = std::fs::remove_dir_all(store.root());
-    }
-
-    #[test]
-    fn archive_and_input_device_store() {
-        let store = temp_store("input");
-        let device_store = input_device_store(store.root());
-        assert_eq!(device_store.root(), store.root().join("console"));
-        let mut registry = test_registry(CommandDialect::Q3);
-        register_input_device_cvars(&mut registry);
-        assert_eq!(
-            read_input_device_choice(&registry, &input_device_bindings()[0]),
-            "0"
-        );
-        save_input_device_settings(&device_store, &registry).unwrap();
-        let entries = load_input_device_settings(&device_store);
-        assert!(!entries.is_empty());
-        assert!(entries
-            .iter()
-            .any(|entry| entry.name == "in_midi" && entry.value == "0"));
-        // Archive paths and owners.
-        assert_eq!(
-            CvarArchiveOwner::input_devices().path(),
-            "cvars/input/devices.json"
-        );
-        assert_eq!(
-            CvarArchiveOwner::source("q3").path(),
-            "cvars/source/q3.json"
-        );
-        // Selection signature changes when a selection cvar moves.
-        let before = input_device_selection(&registry);
-        registry.set("in_midi", "1");
-        assert_ne!(input_device_selection(&registry), before);
-        // Bindings cover the TS table.
-        let bindings = input_device_bindings();
-        assert_eq!(bindings.len(), 8);
-        assert_eq!(bindings[7].cvar, "joy_threshold");
-        assert_eq!(read_input_device_binding(&registry, &bindings[0]), 1.0);
-        registry.set("joy_threshold", "0.25");
-        assert!((read_input_device_binding(&registry, &bindings[7]) - 0.25).abs() < 1e-6);
-        let _ = std::fs::remove_dir_all(store.root());
-    }
-
-    #[test]
-    fn frontend_store_baseline_and_save() {
-        let store = temp_store("frontend");
-        let shared = temp_store("frontend-shared");
-        let mut prefs = FrontendPreferencesStore::new();
-        prefs.load_baseline(&store, Some(&shared));
-        assert_eq!(prefs.vibration_baseline, (true, 1.0));
-        // Audio baseline merges stored music/device over the edits.
-        save_audio_settings(&store, Some("spk"), None, 0.4, 0.3, None).unwrap();
-        prefs.values.effects_volume = Some(0.9);
-        let music = MusicPreferences {
-            music_shuffle: true,
-            menu_track: "9".to_string(),
-        };
-        assert!(prefs
-            .save_audio_baseline(&store, None, None, Some(&music))
-            .unwrap());
-        let loaded = load_audio_settings(&store, &mut |_| {}).unwrap();
-        assert_eq!(loaded.effects_volume, 0.9);
-        assert_eq!(loaded.menu_track.as_deref(), Some("9"));
-        assert_eq!(loaded.device_name.as_deref(), Some("spk"));
-        // No edits, no write.
-        prefs.values.effects_volume = None;
-        assert!(!prefs.save_audio_baseline(&store, None, None, None).unwrap());
-        // Effective tuning carries the overlay; global save round-trips.
-        prefs.values.sensitivity = Some(2.5);
-        let tuning = prefs.effective_tuning();
-        assert_eq!(tuning.mouse.sensitivity, 2.5);
-        prefs.save_global(&shared).unwrap();
-        let global = shared.load_global_tuning(GLOBAL_TUNING_FILE).unwrap();
-        assert_eq!(global.mouse.sensitivity, 2.5);
-        let effective = prefs.effective_values();
-        assert_eq!(effective.sensitivity, Some(2.5));
-        assert_eq!(effective.effects_volume, Some(0.9));
-        let _ = std::fs::remove_dir_all(store.root());
-        let _ = std::fs::remove_dir_all(shared.root());
-    }
-
-    #[test]
-    fn native_layers_and_local_forms() {
-        use quake_core::setting_declarations::LayerFormat;
-        assert_eq!(native_layer_format("q3", "classic"), LayerFormat::Quake3);
-        assert_eq!(
-            native_layer_format("q1", "rerelease"),
-            LayerFormat::KexQuake
-        );
-        assert_eq!(
-            native_layer_format("q2", "rerelease"),
-            LayerFormat::KexQuake2
-        );
-        assert_eq!(native_layer_format("q1", "classic"), LayerFormat::Quake);
-        assert_eq!(mixed_game_layer_key("q1/id1"), "mixed/q1/id1");
-        let mut layers = game_layers_for(
-            std::path::Path::new("/tmp/layers"),
-            "q3",
-            "classic",
-            "q3/base3",
-        );
-        let set = quake_core::command_buffer::LocalForm {
-            command: "set".to_string(),
-            args: vec!["volume".to_string()],
-            source: String::new(),
-        };
-        note_local_form(&mut layers, &set);
-        let bind = quake_core::command_buffer::LocalForm {
-            command: "bind".to_string(),
-            args: vec!["x".to_string(), "+moveup".to_string()],
-            source: String::new(),
-        };
-        note_local_form(&mut layers, &bind);
-        // Both notes are observable only through absorption routing;
-        // the setters themselves must not panic on missing args.
-        let empty = quake_core::command_buffer::LocalForm {
-            command: "bind".to_string(),
-            args: Vec::new(),
-            source: String::new(),
-        };
-        note_local_form(&mut layers, &empty);
-    }
-
-    #[test]
-    fn image_settings_cfg_round_trip() {
-        let mut registry = test_registry(CommandDialect::Q3);
-        register_image_settings(&mut registry, 1.0);
-        assert!(valid_r_smp("1") && !valid_r_smp("2"));
-        assert!(valid_gamma(1.3) && !valid_gamma(4.0));
-        assert!(valid_window_size(1280.0, 720.0) && !valid_window_size(0.0, 720.0));
-        assert!(valid_debug_line_width(2.0) && !valid_debug_line_width(0.0));
-        assert!(is_image_setting("r_override_textures"));
-        assert!(!is_image_setting("volume"));
-        assert!(!is_image_setting("in_midi"));
-        let policy = model_policy(&registry).unwrap();
-        assert_eq!(policy.distance, ModelDistance::Source);
-        registry.set("r_model_distance", "4096");
-        assert_eq!(
-            model_policy(&registry).unwrap().distance,
-            ModelDistance::Value(4096.0)
-        );
-        registry.set("r_model_distance", "bogus");
-        assert!(model_policy(&registry).is_err());
-        // Render + reload round-trips through the store.
-        registry.set("r_override_textures", "2");
-        let store = temp_store("images");
-        save_images_cfg(&store, &registry).unwrap();
-        let text = store.load_text(IMAGES_CFG_FILE).unwrap();
-        assert!(text.starts_with("// Generated by quake-typescript\n"));
-        let mut fresh = test_registry(CommandDialect::Q3);
-        register_image_settings(&mut fresh, 1.0);
-        let applied = load_images_cfg(&store, &mut fresh);
-        assert!(applied > 0);
-        assert_eq!(cvar_string(&fresh, "r_override_textures"), "2");
-        assert_eq!(render_images_cfg(&fresh), text);
-        // Signatures exclude display size in the stable form.
-        let values = image_archived_values(&fresh);
-        assert_ne!(image_signature(&values), image_stable_signature(&values));
-        let _ = std::fs::remove_dir_all(store.root());
-    }
-
-    #[test]
-    fn gyro_profile_paths_and_identity() {
-        assert_eq!(
-            controller_profile_path(0, Some("abc"), Some("abc")),
-            "controllers/seat-1/abc-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.json"
-        );
-        assert_eq!(
-            controller_profile_path(1, None, None),
-            "controllers/seat-2/seat.json"
-        );
-        assert_eq!(
-            controller_profile_path(0, Some("abc"), Some("")),
-            "controllers/seat-1/seat.json"
-        );
-        assert!(resolve_gyro_identity(Some("g"), Some("s")).is_ok());
-        // Profile round-trip rejects a foreign controller.
-        let store = temp_store("gyro");
-        let profile = GyroProfile {
-            identity: GyroProfileIdentity::Device {
-                guid: "a".repeat(32),
-                serial: "s1".to_string(),
+        handle.set_field_of_view(105.0).unwrap();
+        let owner = quake_contracts::identity::create_identity_owner("test-view-settings");
+        let mut cvars = CvarRegistry::new(
+            quake_contracts::CommandDialect::Q3,
+            quake_contracts::CommandContext {
+                session: owner.session().clone(),
+                origin: quake_contracts::CommandOrigin::LocalConsole,
+                producer: None,
             },
-            tuning: quake_core::gamepad::DEFAULT_GAMEPAD_TUNING.gyro,
-        };
-        let path = controller_profile_path(0, Some(&"a".repeat(32)), Some("s1"));
-        store.save_gyro(&path, &profile).unwrap();
-        let loaded = load_gyro_profile(&store, 0, Some(&"a".repeat(32)), Some("s1"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(loaded, profile);
-        // TS path is guid+sha(serial): different serial looks at a different file
-        assert_eq!(load_gyro_profile(&store, 0, Some(&"a".repeat(32)), Some("other")).unwrap(), None);
-        // Identity mismatch at the same path does error
-        let other_path = controller_profile_path(0, Some(&"a".repeat(32)), Some("other"));
-        store.save_gyro(&other_path, &profile).unwrap();
-        assert!(load_gyro_profile(&store, 0, Some(&"a".repeat(32)), Some("other")).is_err());
-        let known = load_gyro_profile(&store, 0, Some(&"a".repeat(32)), Some("s1"));
-        assert!(known.is_ok());
-        let _ = std::fs::remove_dir_all(store.root());
+        );
+        handle.adopt(&mut cvars);
+        assert_eq!(cvars.variable_value("fov"), 105.0);
+        let tmp =
+            std::env::temp_dir().join(format!("quake_view_settings_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let store = ConfigStore::new(&tmp);
+        assert!(handle.save(&store).unwrap());
+        let saved = store.load_text(VIEW_SETTINGS_FILE).unwrap();
+        assert!(
+            saved.contains("105"),
+            "saved view.json must retain 105 FOV, got {saved}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

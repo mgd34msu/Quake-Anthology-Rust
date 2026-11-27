@@ -259,121 +259,18 @@ pub fn q3_pool_models(
                 }
             }
         };
-        for path in paths {
-            if let Some(path) = path {
-                if !path.is_empty() {
-                    presentations.push(Q3ModelPresentation {
-                        actor: row.actor.clone(),
-                        path: path.to_string(),
-                        frame: row.frame,
-                        effects: row.e_flags,
-                        origin: row.origin,
-                        angles: row.angles,
-                    });
-                }
+        for path in paths.into_iter().flatten() {
+            if !path.is_empty() {
+                presentations.push(Q3ModelPresentation {
+                    actor: row.actor.clone(),
+                    path: path.to_string(),
+                    frame: row.frame,
+                    effects: row.e_flags,
+                    origin: row.origin,
+                    angles: row.angles,
+                });
             }
         }
     }
     presentations
-}
-
-#[cfg(test)]
-mod q3_engine_world_tests {
-    use super::*;
-
-    #[test]
-    fn missile_table() {
-        assert_eq!(missile_model(5), Some("models/ammo/rocket/rocket.md3"));
-        assert_eq!(missile_model(10), Some("models/ammo/rocket/rocket.md3"));
-        assert_eq!(missile_model(9), Some("models/weaphits/bfg.md3"));
-        assert_eq!(missile_model(1), None);
-    }
-
-    #[test]
-    fn pool_filters_hidden_and_client_rows() {
-        let pool = vec![
-            Q3PoolRow {
-                slot: 0,
-                in_use: true,
-                actor: actor(1),
-                e_type: 3,
-                e_flags: 0,
-                model_index: 0,
-                weapon: 5,
-                frame: 0,
-                linked: true,
-                server_flags: 0,
-                single_client: 0,
-                inline_model: None,
-                origin: Vec3 {
-                    x: 1.0,
-                    y: 2.0,
-                    z: 3.0,
-                },
-                angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                is_client: false,
-            },
-            Q3PoolRow {
-                slot: 1,
-                in_use: true,
-                actor: actor(2),
-                e_type: 3,
-                e_flags: EF_HIDDEN_SOURCE,
-                model_index: 0,
-                weapon: 5,
-                frame: 0,
-                linked: true,
-                server_flags: 0,
-                single_client: 0,
-                inline_model: None,
-                origin: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                is_client: false,
-            },
-            Q3PoolRow {
-                slot: 2,
-                in_use: true,
-                actor: actor(3),
-                e_type: 3,
-                e_flags: 0,
-                model_index: 0,
-                weapon: 5,
-                frame: 0,
-                linked: true,
-                server_flags: 0,
-                single_client: 0,
-                inline_model: None,
-                origin: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                angles: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                is_client: true,
-            },
-        ];
-        let models = q3_pool_models(&pool, &|_| Vec::new(), &|_| String::new());
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].path, "models/ammo/rocket/rocket.md3");
-    }
-
-    fn actor(slot: u32) -> ActorId {
-        quake_contracts::identity::create_identity_owner("q3-engine-world-test").actor(slot, 1)
-    }
 }

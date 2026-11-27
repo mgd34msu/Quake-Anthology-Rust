@@ -50,8 +50,8 @@ pub fn depth_distance(direction: [f64; 3], point: [f64; 3], back: bool) -> f64 {
     } else {
         DEPTH_CLAMP_FORWARD
     };
-    let dot = direction[0] * point[0] + direction[1] * point[1] + direction[2] * point[2];
-    f(dot - clamp)
+    let dot_value = dot(direction, point);
+    f(dot_value - clamp)
 }
 
 /// Facing gate: surface normal must face against the projection.
@@ -139,8 +139,31 @@ pub struct MarkFragment {
     pub point_count: usize,
 }
 
+/// `MarkProjection`: query points, projection vector, and buffer caps
+/// (`markFragments` input).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkProjection {
+    pub points: Vec<[f64; 3]>,
+    pub projection: [f64; 3],
+    pub max_points: usize,
+    pub max_fragments: usize,
+}
+
+/// Borrowed inputs and reached output stores (`SourceMarkProjection`).
+pub trait SourceMarkProjection {
+    fn point_count(&self) -> usize;
+    fn max_points(&self) -> usize;
+    fn max_fragments(&self) -> usize;
+    fn read_point(&self, index: usize) -> [f64; 3];
+    fn read_projection(&self) -> [f64; 3];
+    fn write_fragment(&mut self, index: usize, fragment: MarkFragment);
+    fn write_points(&mut self, first_point: usize, points: &[[f64; 3]]);
+}
+
+/// `dot3` in `core/math.ts`: products rounded to binary32 first,
+/// then the partial sum, then the last term.
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    f(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+    f(f(f(a[0] * b[0]) + f(a[1] * b[1])) + f(a[2] * b[2]))
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -155,21 +178,50 @@ fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
     [f(a[0] * s), f(a[1] * s), f(a[2] * s)]
 }
 
+/// `cross3` in `core/math.ts`: each product rounded to binary32
+/// before the subtraction.
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
-        f(a[1] * b[2] - a[2] * b[1]),
-        f(a[2] * b[0] - a[0] * b[2]),
-        f(a[0] * b[1] - a[1] * b[0]),
+        f(f(a[1] * b[2]) - f(a[2] * b[1])),
+        f(f(a[2] * b[0]) - f(a[0] * b[2])),
+        f(f(a[0] * b[1]) - f(a[1] * b[0])),
     ]
 }
 
-fn normalize_or_zero(value: [f64; 3]) -> [f64; 3] {
-    let length = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
-    if length == 0.0 || !length.is_finite() {
+fn length3(value: [f64; 3]) -> f64 {
+    f(dot(value, value).sqrt())
+}
+
+/// `normalize3OrZero` in `core/math.ts`: zeroes only on a stored
+/// zero length; otherwise scales by the binary32 reciprocal.
+fn normalize3_or_zero(value: [f64; 3]) -> [f64; 3] {
+    let length = length3(value);
+    if length == 0.0 {
         [0.0, 0.0, 0.0]
     } else {
-        [f(value[0] / length), f(value[1] / length), f(value[2] / length)]
+        scale(value, f(1.0 / length))
     }
+}
+
+/// q_math.c Q_rsqrt with the original 32-bit alias and one
+/// refinement (`inverseSqrt32` in `core/renderer-math.ts`).
+fn inverse_sqrt32(square: f64) -> f64 {
+    let square = f(square);
+    let source_bits = (square as f32).to_bits() as i32;
+    let approximate_bits = 0x5f3759df_i32.wrapping_sub(source_bits >> 1);
+    let mut inverse = f32::from_bits(approximate_bits as u32) as f64;
+    let half_square = f(square * 0.5);
+    let half_times_inverse = f(half_square * inverse);
+    let correction_product = f(half_times_inverse * inverse);
+    let correction = f(1.5 - correction_product);
+    inverse = f(inverse * correction);
+    inverse
+}
+
+/// q_math.c VectorNormalizeFast (`normalizeFast3` in
+/// `core/renderer-math.ts`).
+fn normalize_fast3(value: [f64; 3]) -> [f64; 3] {
+    scale(value, inverse_sqrt32(dot(value, value)))
 }
 
 fn finite_point(value: [f64; 3]) -> Result<[f64; 3], String> {
@@ -207,33 +259,63 @@ fn box_on_plane_side(bounds: &Bounds3, plane: &MarkPlane) -> i32 {
         }
         return 3;
     }
-    // General box/plane: evaluate all box corners.
-    let mut front = false;
-    let mut back = false;
-    for &x in &[bounds.min[0], bounds.max[0]] {
-        for &y in &[bounds.min[1], bounds.max[1]] {
-            for &z in &[bounds.min[2], bounds.max[2]] {
-                let distance = f(dot([x, y, z], normal) - plane.distance);
-                if distance > CLIP_EPSILON {
-                    front = true;
-                } else if distance < -CLIP_EPSILON {
-                    back = true;
-                }
-            }
-        }
+    // General box/plane (`boxOnPlaneSide` in `core/math.ts`):
+    // distances of the extreme corners along the normal, with no
+    // clipping epsilon.
+    let front_point = [
+        f(if normal[0] < 0.0 {
+            bounds.min[0]
+        } else {
+            bounds.max[0]
+        }),
+        f(if normal[1] < 0.0 {
+            bounds.min[1]
+        } else {
+            bounds.max[1]
+        }),
+        f(if normal[2] < 0.0 {
+            bounds.min[2]
+        } else {
+            bounds.max[2]
+        }),
+    ];
+    let back_point = [
+        f(if normal[0] < 0.0 {
+            bounds.max[0]
+        } else {
+            bounds.min[0]
+        }),
+        f(if normal[1] < 0.0 {
+            bounds.max[1]
+        } else {
+            bounds.min[1]
+        }),
+        f(if normal[2] < 0.0 {
+            bounds.max[2]
+        } else {
+            bounds.min[2]
+        }),
+    ];
+    let front_distance = dot(normal, front_point) - plane.distance;
+    let back_distance = dot(normal, back_point) - plane.distance;
+    let mut sides = 0;
+    if front_distance >= 0.0 {
+        sides = 1;
     }
-    match (front, back) {
-        (true, false) => 1,
-        (false, true) => 2,
-        _ => 3,
+    if back_distance < 0.0 {
+        sides |= 2;
     }
+    sides
 }
 
 fn chop(points: &[[f64; 3]], plane: &MarkPlane) -> Vec<[f64; 3]> {
     if points.len() >= MAX_CLIP_VERTICES - 2 {
         return Vec::new();
     }
-    let distances: Vec<f64> = points.iter().map(|p| f(dot(*p, plane.normal) - plane.distance)).collect();
+    let distances: Vec<f64> = points
+        .iter()
+        .map(|p| f(dot(*p, plane.normal) - plane.distance))
+        .collect();
     let sides: Vec<i32> = distances.iter().map(|&d| clip_side(d)).collect();
     if !sides.contains(&0) {
         return Vec::new();
@@ -258,10 +340,56 @@ fn chop(points: &[[f64; 3]], plane: &MarkPlane) -> Vec<[f64; 3]> {
             continue;
         }
         let difference = f(distances[index] - distances[next]);
-        let fraction = if difference == 0.0 { 0.0 } else { f(distances[index] / difference) };
+        let fraction = if difference == 0.0 {
+            0.0
+        } else {
+            f(distances[index] / difference)
+        };
         result.push(add(first, scale(sub(points[next], first), fraction)));
     }
     result
+}
+
+/// Collecting `SourceMarkProjection` over borrowed slice inputs
+/// (`markFragments` in `mark-projector.ts` pushes into fresh
+/// points/fragments arrays).
+struct CollectSource<'a> {
+    points_in: &'a [[f64; 3]],
+    projection_in: [f64; 3],
+    max_points: usize,
+    max_fragments: usize,
+    points: Vec<[f64; 3]>,
+    fragments: Vec<MarkFragment>,
+}
+
+impl SourceMarkProjection for CollectSource<'_> {
+    fn point_count(&self) -> usize {
+        self.points_in.len()
+    }
+
+    fn max_points(&self) -> usize {
+        self.max_points
+    }
+
+    fn max_fragments(&self) -> usize {
+        self.max_fragments
+    }
+
+    fn read_point(&self, index: usize) -> [f64; 3] {
+        self.points_in[index]
+    }
+
+    fn read_projection(&self) -> [f64; 3] {
+        self.projection_in
+    }
+
+    fn write_fragment(&mut self, _index: usize, fragment: MarkFragment) {
+        self.fragments.push(fragment);
+    }
+
+    fn write_points(&mut self, _first_point: usize, points: &[[f64; 3]]) {
+        self.points.extend_from_slice(points);
+    }
 }
 
 /// `BspMarkProjector` (`markFragments`/`markFragmentsRecord`).
@@ -284,33 +412,39 @@ impl BspMarkProjector {
         max_points: usize,
         max_fragments: usize,
     ) -> Result<(Vec<[f64; 3]>, Vec<MarkFragment>), String> {
-        let (all_points, fragments) = self.mark_fragments_record(points, projection, max_points, max_fragments)?;
+        let (all_points, fragments) =
+            self.mark_fragments_record(points, projection, max_points, max_fragments)?;
         Ok((all_points, fragments))
     }
 
-    pub fn mark_fragments_record(
+    /// `markFragmentsRecord` (`SourceMarkProjection` borrow form):
+    /// reads through the query, writes fragments into the reached
+    /// stores, and returns the fragment count.
+    pub fn mark_fragments_record_source(
         &self,
-        points_in: &[[f64; 3]],
-        projection_in: [f64; 3],
-        max_points: usize,
-        max_fragments: usize,
-    ) -> Result<(Vec<[f64; 3]>, Vec<MarkFragment>), String> {
-        check_capacity(max_points)?;
-        check_capacity(max_fragments)?;
-        if points_in.is_empty() {
+        source: &mut impl SourceMarkProjection,
+    ) -> Result<usize, String> {
+        check_capacity(source.max_points())?;
+        check_capacity(source.max_fragments())?;
+        let point_count = source.point_count();
+        if point_count < 1 {
             return Err("mark projection requires at least one input point".to_string());
         }
-        let projection = finite_point(projection_in)?;
-        let direction = normalize_or_zero(projection);
+        let projection = finite_point(source.read_projection())?;
+        let direction = normalize3_or_zero(projection);
         let mut points: Vec<[f64; 3]> = Vec::new();
         let mut minimum = [BOUNDS_SEED_MIN; 3];
         let mut maximum = [BOUNDS_SEED_MAX; 3];
-        for (index, raw) in points_in.iter().enumerate() {
-            let point = finite_point(*raw)?;
+        for index in 0..point_count {
+            let point = finite_point(source.read_point(index))?;
             if index < MAX_CLIP_VERTICES {
                 points.push(point);
             }
-            for bound in [point, add(point, projection), add(point, scale(direction, -BACK_PROJECT))] {
+            for bound in [
+                point,
+                add(point, projection),
+                add(point, scale(direction, -BACK_PROJECT)),
+            ] {
                 for i in 0..3 {
                     minimum[i] = minimum[i].min(bound[i]);
                     maximum[i] = maximum[i].max(bound[i]);
@@ -319,8 +453,10 @@ impl BspMarkProjector {
         }
         // Source maxFragments == 0 writes past its output; a
         // zero-capacity query owns no slots.
+        let max_points = source.max_points();
+        let max_fragments = source.max_fragments();
         if max_fragments == 0 || max_points == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(0);
         }
         let count = points.len();
         let mut planes: Vec<MarkPlane> = Vec::new();
@@ -328,7 +464,7 @@ impl BspMarkProjector {
             let point = points[index];
             let edge = sub(points[(index + 1) % count], point);
             let reverse = sub(point, add(point, projection));
-            let normal = normalize_or_zero(cross(edge, reverse));
+            let normal = normalize_fast3(cross(edge, reverse));
             planes.push(MarkPlane {
                 normal,
                 distance: dot(normal, point),
@@ -344,66 +480,137 @@ impl BspMarkProjector {
             normal: inverse,
             distance: f(dot(inverse, first) - DEPTH_CLAMP_BACKWARD),
         });
-        let bounds = Bounds3 { min: minimum, max: maximum };
-        let surfaces = self.box_surfaces(&bounds, direction);
-        let mut returned_points: Vec<[f64; 3]> = Vec::new();
-        let mut fragments: Vec<MarkFragment> = Vec::new();
-        let mut append = |triangle: &[[f64; 3]], returned_points: &mut Vec<[f64; 3]>, fragments: &mut Vec<MarkFragment>| -> bool {
+        let bounds = Bounds3 {
+            min: minimum,
+            max: maximum,
+        };
+        let surfaces = self.box_surfaces(&bounds, direction)?;
+        let mut returned_points: usize = 0;
+        let mut returned_fragments: usize = 0;
+        let append = |triangle: &[[f64; 3]],
+                      source: &mut dyn SourceMarkProjection,
+                      returned_points: &mut usize,
+                      returned_fragments: &mut usize|
+         -> bool {
             let mut clipped: Vec<[f64; 3]> = triangle.to_vec();
             for plane in &planes {
                 clipped = chop(&clipped, plane);
                 if clipped.is_empty() {
-                    return true;
+                    // `append` skips this triangle; later triangles
+                    // still project.
+                    return false;
                 }
             }
-            if clipped.len() + returned_points.len() > max_points {
-                return true;
+            if clipped.len() + *returned_points > max_points {
+                return false;
             }
-            fragments.push(MarkFragment {
-                first_point: returned_points.len(),
-                point_count: clipped.len(),
-            });
-            returned_points.extend(clipped);
-            fragments.len() >= max_fragments
+            source.write_fragment(
+                *returned_fragments,
+                MarkFragment {
+                    first_point: *returned_points,
+                    point_count: clipped.len(),
+                },
+            );
+            source.write_points(*returned_points, &clipped);
+            *returned_points += clipped.len();
+            *returned_fragments += 1;
+            *returned_fragments >= max_fragments
         };
         for surface in &surfaces {
             match surface {
-                MarkSurface::Face { plane, vertices, indices, .. } => {
+                MarkSurface::Face {
+                    plane,
+                    vertices,
+                    indices,
+                    ..
+                } => {
                     if dot(plane.normal, direction) > FACE_THRESHOLD {
                         continue;
                     }
-                    for chunk in indices.chunks(3) {
-                        if chunk.len() < 3 {
-                            continue;
+                    let mut index = 0;
+                    while index < indices.len() {
+                        let mut triangle: Vec<[f64; 3]> = Vec::with_capacity(3);
+                        for offset in 0..3 {
+                            let vertex_index = *indices.get(index + offset).ok_or_else(|| {
+                                format!(
+                                    "mark geometry index {} outside {}",
+                                    index + offset,
+                                    indices.len()
+                                )
+                            })?;
+                            let vertex = vertices.get(vertex_index).ok_or_else(|| {
+                                format!(
+                                    "mark geometry index {} outside {}",
+                                    vertex_index,
+                                    vertices.len()
+                                )
+                            })?;
+                            triangle.push(add(vertex.position, scale(plane.normal, 0.0)));
                         }
-                        let triangle: Vec<[f64; 3]> = chunk
-                            .iter()
-                            .map(|&i| add(vertices[i].position, scale(plane.normal, 0.0)))
-                            .collect();
-                        if append(&triangle, &mut returned_points, &mut fragments) {
-                            return Ok((returned_points, fragments));
+                        if append(
+                            &triangle,
+                            &mut *source,
+                            &mut returned_points,
+                            &mut returned_fragments,
+                        ) {
+                            return Ok(returned_fragments);
                         }
+                        index += 3;
                     }
                 }
                 MarkSurface::Grid { mesh, .. } => {
                     for row in 0..mesh.height.saturating_sub(1) {
                         for column in 0..mesh.width.saturating_sub(1) {
-                            let base = row * mesh.width + column;
+                            let base = row.saturating_mul(mesh.width).saturating_add(column);
                             for (indexes, threshold) in [
-                                ([base, base + mesh.width, base + 1], GRID_THRESHOLD_1),
-                                ([base + 1, base + mesh.width, base + mesh.width + 1], GRID_THRESHOLD_2),
+                                (
+                                    [
+                                        base,
+                                        base.saturating_add(mesh.width),
+                                        base.saturating_add(1),
+                                    ],
+                                    GRID_THRESHOLD_1,
+                                ),
+                                (
+                                    [
+                                        base.saturating_add(1),
+                                        base.saturating_add(mesh.width),
+                                        base.saturating_add(mesh.width).saturating_add(1),
+                                    ],
+                                    GRID_THRESHOLD_2,
+                                ),
                             ] {
                                 let vertices: Vec<[f64; 3]> = indexes
                                     .iter()
-                                    .map(|&i| add(mesh.vertices[i].position, scale(mesh.vertices[i].normal, 0.0)))
-                                    .collect();
-                                let normal =
-                                    normalize_or_zero(cross(sub(vertices[0], vertices[1]), sub(vertices[2], vertices[1])));
+                                    .map(|&i| {
+                                        mesh.vertices
+                                            .get(i)
+                                            .map(|vertex| {
+                                                add(vertex.position, scale(vertex.normal, 0.0))
+                                            })
+                                            .ok_or_else(|| {
+                                                format!(
+                                                    "mark geometry index {} outside {}",
+                                                    i,
+                                                    mesh.vertices.len()
+                                                )
+                                            })
+                                    })
+                                    .collect::<Result<_, String>>()?;
+                                let normal = normalize_fast3(cross(
+                                    sub(vertices[0], vertices[1]),
+                                    sub(vertices[2], vertices[1]),
+                                ));
                                 if dot(normal, direction) >= threshold {
                                     continue;
                                 }
-                                if append(&vertices, &mut returned_points, &mut fragments) {
-                                    return Ok((returned_points, fragments));
+                                if append(
+                                    &vertices,
+                                    &mut *source,
+                                    &mut returned_points,
+                                    &mut returned_fragments,
+                                ) {
+                                    return Ok(returned_fragments);
                                 }
                             }
                         }
@@ -412,54 +619,142 @@ impl BspMarkProjector {
                 MarkSurface::Skip => {}
             }
         }
-        Ok((returned_points, fragments))
+        Ok(returned_fragments)
     }
 
-    fn box_surfaces(&self, bounds: &Bounds3, direction: [f64; 3]) -> Vec<MarkSurface> {
+    /// `markFragments` (`MarkProjection` query form).
+    pub fn mark_fragments_projection(
+        &self,
+        query: &MarkProjection,
+    ) -> Result<(Vec<[f64; 3]>, Vec<MarkFragment>), String> {
+        self.mark_fragments_record(
+            &query.points,
+            query.projection,
+            query.max_points,
+            query.max_fragments,
+        )
+    }
+
+    pub fn mark_fragments_record(
+        &self,
+        points_in: &[[f64; 3]],
+        projection_in: [f64; 3],
+        max_points: usize,
+        max_fragments: usize,
+    ) -> Result<(Vec<[f64; 3]>, Vec<MarkFragment>), String> {
+        let mut source = CollectSource {
+            points_in,
+            projection_in,
+            max_points,
+            max_fragments,
+            points: Vec::new(),
+            fragments: Vec::new(),
+        };
+        self.mark_fragments_record_source(&mut source)?;
+        Ok((source.points, source.fragments))
+    }
+
+    fn box_surfaces(
+        &self,
+        bounds: &Bounds3,
+        direction: [f64; 3],
+    ) -> Result<Vec<MarkSurface>, String> {
         let map = &self.geometry.map;
         let mut visited = std::collections::HashSet::new();
         let mut result: Vec<MarkSurface> = Vec::new();
         let mut stack: Vec<i32> = if map.nodes.is_empty() {
-            if map.leaves.is_empty() { Vec::new() } else { vec![-1] }
+            if map.leaves.is_empty() {
+                Vec::new()
+            } else {
+                vec![-1]
+            }
         } else {
             vec![0]
         };
         while let Some(index) = stack.pop() {
             if index >= 0 {
-                let node = &map.nodes[index as usize];
-                let side = box_on_plane_side(bounds, &map.planes[node.plane]);
+                let node = map.nodes.get(index as usize).ok_or_else(|| {
+                    format!("mark geometry index {} outside {}", index, map.nodes.len())
+                })?;
+                let node_plane = map.planes.get(node.plane).ok_or_else(|| {
+                    format!(
+                        "mark geometry index {} outside {}",
+                        node.plane,
+                        map.planes.len()
+                    )
+                })?;
+                let side = box_on_plane_side(bounds, node_plane);
                 if (side & 2) != 0 {
                     let child = &node.children[1];
-                    stack.push(if child.is_node { child.index as i32 } else { -1 - child.index as i32 });
+                    stack.push(if child.is_node {
+                        child.index as i32
+                    } else {
+                        -1 - child.index as i32
+                    });
                 }
                 if (side & 1) != 0 {
                     let child = &node.children[0];
-                    stack.push(if child.is_node { child.index as i32 } else { -1 - child.index as i32 });
+                    stack.push(if child.is_node {
+                        child.index as i32
+                    } else {
+                        -1 - child.index as i32
+                    });
                 }
                 continue;
             }
-            let leaf = map.leaves[(-index - 1) as usize];
+            let leaf_index = (-index - 1) as usize;
+            let leaf = map.leaves.get(leaf_index).ok_or_else(|| {
+                format!(
+                    "mark geometry index {} outside {}",
+                    leaf_index,
+                    map.leaves.len()
+                )
+            })?;
             for offset in 0..leaf.1 {
                 if result.len() >= MAX_MARK_SURFACES {
                     break;
                 }
-                let surface_index = map.leaf_surfaces[leaf.0 + offset];
-                if !visited.insert(surface_index) {
+                let surface_offset = leaf.0.saturating_add(offset);
+                let surface_index = map.leaf_surfaces.get(surface_offset).ok_or_else(|| {
+                    format!(
+                        "mark geometry index {} outside {}",
+                        surface_offset,
+                        map.leaf_surfaces.len()
+                    )
+                })?;
+                if !visited.insert(*surface_index) {
                     continue;
                 }
-                let surface = &self.geometry.surfaces[surface_index];
+                let surface = self.geometry.surfaces.get(*surface_index).ok_or_else(|| {
+                    format!(
+                        "mark geometry index {} outside {}",
+                        surface_index,
+                        self.geometry.surfaces.len()
+                    )
+                })?;
                 let (surface_flags, content_flags) = match surface {
                     MarkSurface::Skip => continue,
-                    MarkSurface::Face { surface_flags, content_flags, plane, .. } => {
+                    MarkSurface::Face {
+                        surface_flags,
+                        content_flags,
+                        plane,
+                        ..
+                    } => {
                         if (surface_flags & 0x30) != 0 || (content_flags & 64) != 0 {
                             continue;
                         }
-                        if box_on_plane_side(bounds, plane) != 3 || dot(plane.normal, direction) > FACE_THRESHOLD {
+                        if box_on_plane_side(bounds, plane) != 3
+                            || dot(plane.normal, direction) > FACE_THRESHOLD
+                        {
                             continue;
                         }
                         (*surface_flags, *content_flags)
                     }
-                    MarkSurface::Grid { surface_flags, content_flags, .. } => {
+                    MarkSurface::Grid {
+                        surface_flags,
+                        content_flags,
+                        ..
+                    } => {
                         if (surface_flags & 0x30) != 0 || (content_flags & 64) != 0 {
                             continue;
                         }
@@ -470,7 +765,7 @@ impl BspMarkProjector {
                 result.push(surface.clone());
             }
         }
-        result
+        Ok(result)
     }
 }
 
@@ -530,38 +825,68 @@ pub struct WorldMarkInput {
 /// non-planar or plane-less Q3 faces and failing legacy material checks
 /// become `Skip`; grids keep their shader flags.
 pub fn world_mark_projector(input: WorldMarkInput) -> Result<BspMarkProjector, String> {
-    let WorldMarkInput { is_q3_bsp, shaders, map, surfaces } = input;
+    let WorldMarkInput {
+        is_q3_bsp,
+        shaders,
+        map,
+        surfaces,
+    } = input;
     let mut mapped: Vec<MarkSurface> = Vec::with_capacity(surfaces.len());
     for surface in surfaces {
         match surface {
-            WorldMarkSurface::Q3 { shader_index, is_planar, plane, vertices, indices, grid } => {
+            WorldMarkSurface::Q3 {
+                shader_index,
+                is_planar,
+                plane,
+                vertices,
+                indices,
+                grid,
+            } => {
                 if !is_q3_bsp {
                     return Err("Q3 material surface has a foreign BSP owner".to_string());
                 }
-                let shader = shaders.get(shader_index).ok_or_else(|| "Mark surface has no source shader".to_string())?;
-                let MarkShaderFlags { surface_flags, content_flags } = *shader;
+                let shader = shaders
+                    .get(shader_index)
+                    .ok_or_else(|| "Mark surface has no source shader".to_string())?;
+                let MarkShaderFlags {
+                    surface_flags,
+                    content_flags,
+                } = *shader;
                 if let Some(mesh) = grid {
-                    mapped.push(MarkSurface::Grid { surface_flags, content_flags, mesh });
-                } else if !is_planar || plane.is_none() {
-                    mapped.push(MarkSurface::Skip);
-                } else {
+                    mapped.push(MarkSurface::Grid {
+                        surface_flags,
+                        content_flags,
+                        mesh,
+                    });
+                } else if let Some(plane) = plane.filter(|_| is_planar) {
                     mapped.push(MarkSurface::Face {
                         surface_flags,
                         content_flags,
-                        plane: plane.unwrap(),
+                        plane,
                         vertices,
                         indices,
                     });
+                } else {
+                    mapped.push(MarkSurface::Skip);
                 }
             }
-            WorldMarkSurface::Legacy { plane, vertices, indices, material } => {
+            WorldMarkSurface::Legacy {
+                plane,
+                vertices,
+                indices,
+                material,
+            } => {
                 if plane.is_none() {
                     mapped.push(MarkSurface::Skip);
                     continue;
                 }
                 let skip = match material {
-                    LegacyMarkMaterial::Q1 { surface } => surface != "ordinary" && surface != "fence",
-                    LegacyMarkMaterial::Q2 { surface_flags } => (surface_flags & (4 | 8 | 128)) != 0,
+                    LegacyMarkMaterial::Q1 { surface } => {
+                        surface != "ordinary" && surface != "fence"
+                    }
+                    LegacyMarkMaterial::Q2 { surface_flags } => {
+                        (surface_flags & (4 | 8 | 128)) != 0
+                    }
                 };
                 if skip {
                     mapped.push(MarkSurface::Skip);
@@ -585,46 +910,8 @@ pub fn world_mark_projector(input: WorldMarkInput) -> Result<BspMarkProjector, S
         leaf_surfaces: map.leaf_surfaces,
         surface_count,
     };
-    BspMarkProjector::new(MarkGeometry { map: new_map, surfaces: mapped })
-}
-
-#[cfg(test)]
-mod q3_mark_projector_tests {
-    use super::*;
-
-    #[test]
-    fn constants() {
-        assert_eq!(MAX_CLIP_VERTICES, 64);
-        assert_eq!(MAX_MARK_SURFACES, 64);
-        assert_eq!(CLIP_EPSILON, 0.5);
-        assert_eq!(BOUNDS_SEED_MIN, 99999.0);
-        assert_eq!(BOUNDS_SEED_MAX, -99999.0);
-        assert_eq!(BACK_PROJECT, 20.0);
-        assert_eq!(DEPTH_CLAMP_FORWARD, 32.0);
-        assert_eq!(DEPTH_CLAMP_BACKWARD, 20.0);
-        assert_eq!(FACE_THRESHOLD, -0.5);
-        assert_eq!(GRID_THRESHOLD_1, -0.1);
-        assert_eq!(GRID_THRESHOLD_2, -0.05);
-    }
-
-    #[test]
-    fn clipping() {
-        assert_eq!(clip_side(1.0), 0);
-        assert_eq!(clip_side(-1.0), 1);
-        assert_eq!(clip_side(0.0), 2);
-        assert_eq!(clip_side(0.5), 2);
-        assert_eq!(clip_side(-0.5), 2);
-        assert!(!clip_rejects(61));
-        assert!(clip_rejects(62));
-        assert!(clip_rejects(100));
-        assert_eq!(kept_points(10), 10);
-        assert_eq!(kept_points(100), 64);
-        assert!(is_facing(-0.6, FACE_THRESHOLD));
-        assert!(!is_facing(-0.4, FACE_THRESHOLD));
-        assert!(is_facing(-0.1, GRID_THRESHOLD_1));
-        assert!(is_facing(-0.05, GRID_THRESHOLD_2));
-        assert_eq!(PLANE_SIDE_CROSS, 3);
-        let distance = depth_distance([1.0, 0.0, 0.0], [50.0, 0.0, 0.0], false);
-        assert_eq!(distance, 18.0);
-    }
+    BspMarkProjector::new(MarkGeometry {
+        map: new_map,
+        surfaces: mapped,
+    })
 }

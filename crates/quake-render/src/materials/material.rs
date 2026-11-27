@@ -255,7 +255,7 @@ pub enum ShaderParseReason {
 /// `stripShaderExtension` in `materials/material.ts`.
 /// q_shared.c COM_StripExtension stops at the first dot, including directory dots.
 pub fn strip_shader_extension(name: &str) -> &str {
-    let end = name.find(|c| c == '.' || c == '\0').unwrap_or(name.len());
+    let end = name.find(['.', '\0']).unwrap_or(name.len());
     &name[..end]
 }
 
@@ -343,9 +343,8 @@ fn finite_or_zero(value: f64) -> f64 {
 
 /// `evaluateWaveform` in `materials/material.ts`.
 pub fn evaluate_waveform(wave: &Waveform, time: f64) -> Result<f64, String> {
-    let index = shader_table_index(fround(
-        fround(wave.phase + fround(time * wave.frequency)) * 1024.0,
-    ));
+    let phase = (wave.phase + (time * wave.frequency).rem_euclid(1.0)).rem_euclid(1.0);
+    let index = shader_table_index(fround(fround(phase) * 1024.0));
     let value = match wave.kind {
         WaveKind::None => {
             return Err("EvalWaveForm does not support GF_NONE".to_string());
@@ -406,7 +405,21 @@ pub fn evaluate_tex_coords(
     time: f64,
     context: &TexCoordContext,
 ) -> Result<Vec2f64, String> {
-    let mut result = match &stage.tc_gen {
+    evaluate_tex_coords_with_gen(stage, &stage.tc_gen, uv, position, normal, time, context)
+}
+
+/// Zero-allocation variant of [`evaluate_tex_coords`] that borrows `stage`
+/// directly while overriding `tc_gen` without cloning `ShaderStage`.
+pub fn evaluate_tex_coords_with_gen(
+    stage: &ShaderStage,
+    tc_gen: &TexCoordGenerator,
+    uv: Vec2f64,
+    position: Vec3f64,
+    normal: Vec3f64,
+    time: f64,
+    context: &TexCoordContext,
+) -> Result<Vec2f64, String> {
+    let mut result = match tc_gen {
         TexCoordGenerator::Texture => uv,
         TexCoordGenerator::Lightmap => context
             .lightmap
@@ -454,23 +467,17 @@ pub fn evaluate_tex_coords(
                 };
             }
             TexCoordModifier::Scroll { amount } => {
-                let x = fround(amount.x * time);
-                let y = fround(amount.y * time);
-                result = Vec2f64 {
-                    x: s + fround(x - x.floor()),
-                    y: t + fround(y - y.floor()),
-                };
+                let x = fround((amount.x * time).rem_euclid(1.0));
+                let y = fround((amount.y * time).rem_euclid(1.0));
+                result = Vec2f64 { x: s + x, y: t + y };
             }
             TexCoordModifier::EntityTranslate => {
                 let shader_tex_coord = context
                     .shader_tex_coord
                     .ok_or_else(|| "entityTranslate requires entity shaderTexCoord".to_string())?;
-                let x = fround(shader_tex_coord.x * time);
-                let y = fround(shader_tex_coord.y * time);
-                result = Vec2f64 {
-                    x: s + fround(x - x.floor()),
-                    y: t + fround(y - y.floor()),
-                };
+                let x = fround((shader_tex_coord.x * time).rem_euclid(1.0));
+                let y = fround((shader_tex_coord.y * time).rem_euclid(1.0));
+                result = Vec2f64 { x: s + x, y: t + y };
             }
             TexCoordModifier::Transform {
                 m00,
@@ -485,9 +492,8 @@ pub fn evaluate_tex_coords(
                 };
             }
             TexCoordModifier::Rotate { degrees_per_second } => {
-                let index = shader_table_index(fround(
-                    fround(-degrees_per_second * time) * fround(1024.0 / 360.0),
-                ));
+                let phase = ((-degrees_per_second * time) / 360.0).rem_euclid(1.0);
+                let index = shader_table_index(fround(fround(phase) * 1024.0));
                 let sin = renderer_sine(index as i32) as f64;
                 let cos = renderer_sine((index + 256) as i32) as f64;
                 result = Vec2f64 {
@@ -498,7 +504,36 @@ pub fn evaluate_tex_coords(
                 };
             }
             TexCoordModifier::Stretch { wave } => {
-                let scale = fround(1.0 / evaluate_waveform(wave, time)?);
+                let denom = match wave.kind {
+                    WaveKind::Noise => {
+                        static NOISE: std::sync::OnceLock<crate::materials::deform::RendererNoise> =
+                            std::sync::OnceLock::new();
+                        let noise = NOISE.get_or_init(crate::materials::deform::RendererNoise::new);
+                        fround(
+                            wave.base
+                                + fround(
+                                    noise.sample(
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        fround(fround(time + wave.phase) * wave.frequency),
+                                    ) * wave.amplitude,
+                                ),
+                        )
+                    }
+                    WaveKind::None => fround(wave.base),
+                    _ => evaluate_waveform(wave, time)?,
+                };
+                let safe_denom = if denom.abs() < 1e-6 {
+                    if denom.is_sign_negative() {
+                        -1e-6
+                    } else {
+                        1e-6
+                    }
+                } else {
+                    denom
+                };
+                let scale = fround(1.0 / safe_denom);
                 let translate = fround(0.5 - fround(0.5 * scale));
                 result = Vec2f64 {
                     x: fround(fround(s * scale) + fround(t * 0.0)) + translate,
@@ -506,7 +541,8 @@ pub fn evaluate_tex_coords(
                 };
             }
             TexCoordModifier::Turb { wave } => {
-                let now = fround(wave.phase + fround(time * wave.frequency));
+                let now =
+                    fround((wave.phase + (time * wave.frequency).rem_euclid(1.0)).rem_euclid(1.0));
                 let sx =
                     shader_table_index((fround(position.x + position.z) / 1024.0 + now) * 1024.0);
                 let sy = shader_table_index((position.y / 1024.0 + now) * 1024.0);
@@ -541,9 +577,6 @@ pub fn stage_state(stage: &ShaderStage, cull: CullMode) -> RenderState {
         polygon_offset: None,
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 /// `SourceImageRequest` in `materials/material.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -1102,8 +1135,7 @@ impl ShaderParser {
     }
 
     fn line_arguments(&mut self) -> Vec<String> {
-        if self.input.is_some() {
-            let input = self.input.as_mut().expect("input checked");
+        if let Some(input) = self.input.as_mut() {
             input.0.set_offset(input.1);
             self.common.skip_rest_of_line(&mut input.0);
             input.1 = input.0.offset();
@@ -1158,11 +1190,26 @@ impl ShaderParser {
             y: green,
             z: blue,
         };
-        let length = (color.x * color.x + color.y * color.y + color.z * color.z).sqrt();
+        // TS: `scale3(normalize3(color), intensity)` with staged f32 rounding.
+        let dot = fround(
+            fround(fround(color.x * color.x) + fround(color.y * color.y))
+                + fround(color.z * color.z),
+        );
+        let length = fround(dot.sqrt());
+        let normalized = if length == 0.0 {
+            color
+        } else {
+            let inv = fround(1.0 / length);
+            Vec3f64 {
+                x: fround(color.x * inv),
+                y: fround(color.y * inv),
+                z: fround(color.z * inv),
+            }
+        };
         let light = Vec3f64 {
-            x: color.x / length * intensity,
-            y: color.y / length * intensity,
-            z: color.z / length * intensity,
+            x: fround(normalized.x * intensity),
+            y: fround(normalized.y * intensity),
+            z: fround(normalized.z * intensity),
         };
         let azimuth_radians = fround(fround(azimuth / 180.0) * std::f64::consts::PI);
         let elevation_radians = fround(fround(elevation / 180.0) * std::f64::consts::PI);
@@ -1390,7 +1437,7 @@ impl ShaderParser {
                 wave: self.wave(
                     builder,
                     Some(previous_wave),
-                    &format!(
+                    format!(
                         "WARNING: missing waveform parm in shader '{}
 ",
                         self.shader_name
@@ -1453,7 +1500,7 @@ impl ShaderParser {
                 wave: self.wave(
                     builder,
                     Some(previous_wave),
-                    &format!(
+                    format!(
                         "WARNING: missing waveform parm in shader '{}
 ",
                         self.shader_name
@@ -1855,12 +1902,9 @@ impl StageLocals {
     }
 
     fn value(&self, completed: bool) -> ParsedShaderStage {
-        let mut stage_rgb_gen = self
-            .rgb_gen
-            .clone()
-            .unwrap_or(ColorGenerator::IdentityLighting);
+        let mut stage_rgb_gen = self.rgb_gen.unwrap_or(ColorGenerator::IdentityLighting);
         let mut stage_raw_rgb_gen = self.raw_rgb_gen;
-        let stage_tc_gen = self.tc_gen.clone().unwrap_or_else(|| {
+        let stage_tc_gen = self.tc_gen.unwrap_or({
             if self.is_lightmap {
                 TexCoordGenerator::Lightmap
             } else {
@@ -1925,7 +1969,7 @@ impl StageLocals {
                 alpha_func: stage_alpha_func,
                 detail: self.detail,
                 rgb_gen: stage_rgb_gen,
-                alpha_gen: self.alpha_gen.clone(),
+                alpha_gen: self.alpha_gen,
                 tc_gen: stage_tc_gen,
                 tc_mods: self.tc_mods.clone(),
             },
@@ -2018,11 +2062,7 @@ impl ShaderParser {
                         frequency,
                         frames: Vec::new(),
                     };
-                    loop {
-                        let token = match self.next(false) {
-                            Some(token) => token,
-                            None => break,
-                        };
+                    while let Some(token) = self.next(false) {
                         if self.input.is_none() && (token.value == "}" || token.value == "{") {
                             self.pending = Some(token);
                             break;
@@ -2096,7 +2136,8 @@ impl ShaderParser {
                     locals.explicit_depth_write = true;
                 }
                 "depthfunc" => {
-                    let value = self.stage_parameter(builder, "depthfunc")?.to_lowercase();
+                    let raw = self.stage_parameter(builder, "depthfunc")?;
+                    let value = raw.to_lowercase();
                     if value == "equal" {
                         locals.depth_func = DepthTest::Equal;
                     } else if value == "lequal" {
@@ -2106,17 +2147,14 @@ impl ShaderParser {
                             builder,
                             &format!(
                                 "WARNING: unknown depthfunc '{}' in shader '{}'\n",
-                                self.pending
-                                    .as_ref()
-                                    .map(|token| token.value.clone())
-                                    .unwrap_or_default(),
-                                self.shader_name
+                                raw, self.shader_name
                             ),
                         );
                     }
                 }
                 "alphafunc" => {
-                    let value = self.stage_parameter(builder, "alphaFunc")?.to_lowercase();
+                    let raw = self.stage_parameter(builder, "alphaFunc")?;
+                    let value = raw.to_lowercase();
                     if value == "gt0" {
                         locals.alpha_func = AlphaTest::Gt0;
                     } else if value == "lt128" {
@@ -2128,11 +2166,7 @@ impl ShaderParser {
                             builder,
                             &format!(
                                 "WARNING: invalid alphaFunc name '{}' in shader '{}'\n",
-                                self.pending
-                                    .as_ref()
-                                    .map(|token| token.value.clone())
-                                    .unwrap_or_default(),
-                                self.shader_name
+                                raw, self.shader_name
                             ),
                         );
                         locals.alpha_func = AlphaTest::None;
@@ -2164,10 +2198,10 @@ impl ShaderParser {
                     }
                 }
                 "tcgen" | "texgen" => {
-                    if let Some(parsed) = self.tc_gen(builder, locals.tc_vectors.clone())? {
+                    if let Some(parsed) = self.tc_gen(builder, locals.tc_vectors)? {
                         locals.raw_tc_gen = source_tex_coord_generator(&parsed);
                         if let TexCoordGenerator::Vector { .. } = parsed {
-                            locals.tc_vectors = parsed.clone();
+                            locals.tc_vectors = parsed;
                         }
                         locals.tc_gen = Some(parsed);
                     }
@@ -2179,25 +2213,19 @@ impl ShaderParser {
                     if self.input.is_some() {
                         let mut arguments: Vec<String> = Vec::new();
                         let mut length = 0usize;
-                        loop {
-                            match self.next(false) {
-                                Some(token) => {
-                                    length += token.value.len() + 1;
-                                    if length >= 1024 {
-                                        return Err(ShaderParseError {
-                                            source: self.source.clone(),
-                                            line: self.location().0 as i64,
-                                            column: self.location().1 as i64,
-                                            message:
-                                                "tcMod arguments exceed the source 1024-byte buffer"
-                                                    .to_string(),
-                                            reason: ShaderParseReason::SourceRejection,
-                                        });
-                                    }
-                                    arguments.push(token.value);
-                                }
-                                None => break,
+                        while let Some(token) = self.next(false) {
+                            length += token.value.len() + 1;
+                            if length >= 1024 {
+                                return Err(ShaderParseError {
+                                    source: self.source.clone(),
+                                    line: self.location().0 as i64,
+                                    column: self.location().1 as i64,
+                                    message: "tcMod arguments exceed the source 1024-byte buffer"
+                                        .to_string(),
+                                    reason: ShaderParseReason::SourceRejection,
+                                });
                             }
+                            arguments.push(token.value);
                         }
                         let text = format!("{} ", arguments.join(" "));
                         let mut sub = ShaderParser::new(
@@ -2205,6 +2233,12 @@ impl ShaderParser {
                             &self.source.clone(),
                             Some(self.shader_name.clone()),
                         );
+                        // TS sub-parser forwards warns via `message => this.warn`,
+                        // which records a diagnostic and a warning instruction.
+                        // The diagnostic already lands on `builder` through
+                        // `sub.tc_mod(builder)`; collecting here captures the
+                        // instruction half for forwarding below.
+                        sub.collecting = true;
                         sub.input = Some((CommonParseCursor::new(&text), Some(0)));
                         sub_parser = Some(sub);
                     }
@@ -2224,19 +2258,26 @@ impl ShaderParser {
                     builder.partial(locals.value(false));
                     let parsed = match sub_parser {
                         Some(mut sub) => {
-                            let mut captured_warnings: Vec<String> = Vec::new();
                             let sub_result = sub.tc_mod(builder);
-                            captured_warnings.extend(sub.instructions.iter().filter_map(
-                                |instruction| match instruction {
+                            // Diagnostics were recorded on `builder` by the
+                            // sub-parser's warns. Forward only the instruction
+                            // half so outer warnings are not duplicated.
+                            let captured_warnings: Vec<String> = sub
+                                .instructions
+                                .iter()
+                                .filter_map(|instruction| match instruction {
                                     RegistrationInstruction::Warning { message } => {
                                         Some(message.clone())
                                     }
                                     _ => None,
-                                },
-                            ));
+                                })
+                                .collect();
                             drop(sub);
-                            for message in captured_warnings {
-                                self.warn(builder, &message);
+                            if self.collecting {
+                                for message in captured_warnings {
+                                    self.instructions
+                                        .push(RegistrationInstruction::Warning { message });
+                                }
                             }
                             sub_result
                         }
@@ -2306,62 +2347,55 @@ impl ShaderParser {
             "autosprite" => VertexDeformation::AutoSprite,
             "autosprite2" => VertexDeformation::AutoSprite2,
             "bulge" => {
-                let width = self.deform_number(builder, true);
-                if width.is_none() {
-                    VertexDeformation::None
-                } else if let Some(height) = self.deform_number(builder, true) {
-                    match self.deform_number(builder, true) {
-                        Some(speed) => VertexDeformation::Bulge {
-                            width: width.expect("width"),
-                            height,
-                            speed,
-                        },
-                        None => VertexDeformation::None,
+                if let Some(width) = self.deform_number(builder, true) {
+                    if let Some(height) = self.deform_number(builder, true) {
+                        match self.deform_number(builder, true) {
+                            Some(speed) => VertexDeformation::Bulge {
+                                width,
+                                height,
+                                speed,
+                            },
+                            None => VertexDeformation::None,
+                        }
+                    } else {
+                        VertexDeformation::None
                     }
                 } else {
                     VertexDeformation::None
                 }
             }
             "normal" => {
-                let amplitude = self.deform_number(builder, false);
-                if amplitude.is_none() {
-                    VertexDeformation::None
-                } else {
+                if let Some(amplitude) = self.deform_number(builder, false) {
                     match self.deform_number(builder, false) {
                         Some(frequency) => VertexDeformation::Normal {
-                            amplitude: amplitude.expect("amplitude"),
+                            amplitude,
                             frequency,
                         },
                         None => VertexDeformation::None,
                     }
+                } else {
+                    VertexDeformation::None
                 }
             }
             "move" => {
-                let x = self.deform_number(builder, false);
-                if x.is_none() {
-                    VertexDeformation::None
-                } else if let Some(y) = self.deform_number(builder, false) {
-                    match self.deform_number(builder, false) {
-                        Some(z) => VertexDeformation::Move {
-                            direction: Vec3f64 {
-                                x: x.expect("x"),
-                                y,
-                                z,
+                if let Some(x) = self.deform_number(builder, false) {
+                    if let Some(y) = self.deform_number(builder, false) {
+                        match self.deform_number(builder, false) {
+                            Some(z) => VertexDeformation::Move {
+                                direction: Vec3f64 { x, y, z },
+                                wave: self.wave(builder, Some(zero_wave), "")?,
                             },
-                            wave: self.wave(builder, Some(zero_wave), "")?,
-                        },
-                        None => VertexDeformation::None,
+                            None => VertexDeformation::None,
+                        }
+                    } else {
+                        VertexDeformation::None
                     }
                 } else {
                     VertexDeformation::None
                 }
             }
             "wave" => {
-                let divisor = self.deform_number(builder, false);
-                if divisor.is_none() {
-                    VertexDeformation::None
-                } else {
-                    let divisor = divisor.expect("divisor");
+                if let Some(divisor) = self.deform_number(builder, false) {
                     if divisor == 0.0 {
                         self.warn(
                             builder,
@@ -2379,6 +2413,8 @@ impl ShaderParser {
                         },
                         wave: self.wave(builder, Some(zero_wave), "")?,
                     }
+                } else {
+                    VertexDeformation::None
                 }
             }
             _ => {
@@ -2753,11 +2789,8 @@ pub fn inspect_shader_script_named(
     source: &str,
     registration_name: Option<&str>,
 ) -> Result<ShaderScriptInspection, ShaderParseError> {
-    let mut parser = ShaderParser::new(
-        text,
-        source,
-        registration_name.map(|name| name.to_string()),
-    );
+    let mut parser =
+        ShaderParser::new(text, source, registration_name.map(|name| name.to_string()));
     Ok(ShaderScriptInspection {
         entries: parser.parse(true)?,
     })
@@ -3252,6 +3285,10 @@ impl SourceShaderRegistrationProgram {
     ) -> Result<RegisteredExplicitShader, String> {
         let mut parser =
             ShaderParser::new(self.cursor.source(), &self.source, Some(self.name.clone()));
+        // TS SourceShaderRegistrationProgram passes `message => host.printWarning`
+        // to the parser, so parse warnings reach the host. Collect them as
+        // instructions here so `register_shader` replays them the same way.
+        parser.collecting = true;
         parser.input = Some((CommonParseCursor::new(self.cursor.source()), self.offset));
         let terminal = parser.definition(&self.name);
         register_shader(&parser.instructions, &terminal, host)

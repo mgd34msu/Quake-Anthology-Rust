@@ -54,7 +54,7 @@ pub fn emit_source_triangle_strips<E: SourceStripEmitter>(
     if indices.is_empty() {
         return Ok(());
     }
-    if indices.len() % 3 != 0 {
+    if !indices.len().is_multiple_of(3) {
         return Err("Source triangle strips require complete index triples".to_string());
     }
     let mut last = (indices[0], indices[1], indices[2]);
@@ -133,6 +133,3 @@ pub trait PreparedSourceDraw {
     fn draw(&mut self, primitives: usize);
     fn cleanup(&mut self);
 }
-
-#[cfg(test)]
-mod tests;

@@ -3,7 +3,6 @@
 //! Port of `src/render/scene/models/attachment.ts`.
 
 use crate::transform::{compose_model_transform, model_local_delta, ModelTransform};
-use quake_contracts::math::Vec3;
 use quake_core::math::{scale3, vec3};
 
 /// `alignModelAttachment` in `render/scene/models/attachment.ts`: register a
@@ -24,6 +23,3 @@ pub fn align_model_attachment(
     };
     Ok(compose_model_transform(destination, &inverse))
 }
-
-#[cfg(test)]
-mod tests;

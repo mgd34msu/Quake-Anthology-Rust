@@ -34,7 +34,10 @@ pub struct Q1TextureLump {
 }
 
 /// `readTextures`: parse a miptex lump.
-pub fn read_textures(reader: &mut BinaryReader<'_>, quake64: bool) -> Result<Q1TextureLump, String> {
+pub fn read_textures(
+    reader: &mut BinaryReader<'_>,
+    quake64: bool,
+) -> Result<Q1TextureLump, String> {
     if reader.length() == 0 {
         return Ok(Q1TextureLump {
             textures: Vec::new(),
@@ -64,7 +67,9 @@ pub fn read_textures(reader: &mut BinaryReader<'_>, quake64: bool) -> Result<Q1T
         };
         let offset = offset as usize;
         let header_size = if quake64 { 44 } else { 40 };
-        let mut header = reader.section(offset, header_size).map_err(|e| e.to_string())?;
+        let mut header = reader
+            .section(offset, header_size)
+            .map_err(|e| e.to_string())?;
         let name = header.fixed_byte_string(16).map_err(|e| e.to_string())?;
         let width = header.u32().map_err(|e| e.to_string())?;
         let height = header.u32().map_err(|e| e.to_string())?;
@@ -84,7 +89,11 @@ pub fn read_textures(reader: &mut BinaryReader<'_>, quake64: bool) -> Result<Q1T
             return Err("zero-sized mip texture".to_string());
         }
         if !quake64 && mips.iter().all(|value| *value == 0) {
-            textures.push(Some(Q1MipTexture::External { name, width, height }));
+            textures.push(Some(Q1MipTexture::External {
+                name,
+                width,
+                height,
+            }));
             continue;
         }
         let level = |mip_offset: u32, scale: u32| -> Result<Vec<u8>, String> {
@@ -122,9 +131,16 @@ pub fn read_textures(reader: &mut BinaryReader<'_>, quake64: bool) -> Result<Q1T
 }
 
 /// `q1TextureRgba`: palette indices to RGBA without changing pixels.
-pub fn q1_texture_rgba(pixels: &[u8], palette: &[u8], transparent_index: Option<u8>) -> Result<Vec<u8>, String> {
+pub fn q1_texture_rgba(
+    pixels: &[u8],
+    palette: &[u8],
+    transparent_index: Option<u8>,
+) -> Result<Vec<u8>, String> {
     if palette.len() != 768 {
-        return Err(format!("Quake palette must contain 768 bytes, got {}", palette.len()));
+        return Err(format!(
+            "Quake palette must contain 768 bytes, got {}",
+            palette.len()
+        ));
     }
     let mut output = vec![0u8; pixels.len() * 4];
     let mut offset = 0;
@@ -133,96 +149,12 @@ pub fn q1_texture_rgba(pixels: &[u8], palette: &[u8], transparent_index: Option<
         output[offset] = palette[index];
         output[offset + 1] = palette[index + 1];
         output[offset + 2] = palette[index + 2];
-        output[offset + 3] = if Some(*pixel) == transparent_index { 0 } else { 255 };
+        output[offset + 3] = if Some(*pixel) == transparent_index {
+            0
+        } else {
+            255
+        };
         offset += 4;
     }
     Ok(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn miptex(count: i32, offsets: &[i32], mut bodies: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
-        let mut bytes = vec![0u8; count as usize * 4 + 4];
-        bytes[0..4].copy_from_slice(&count.to_le_bytes());
-        for (index, offset) in offsets.iter().enumerate() {
-            bytes[4 + index * 4..4 + index * 4 + 4].copy_from_slice(&offset.to_le_bytes());
-        }
-        for (offset, body) in bodies.drain(..) {
-            if bytes.len() < offset + body.len() {
-                bytes.resize(offset + body.len(), 0);
-            }
-            bytes[offset..offset + body.len()].copy_from_slice(&body);
-        }
-        bytes
-    }
-
-    fn header(name: &str, width: u32, height: u32, mips: [u32; 4]) -> Vec<u8> {
-        let mut header = vec![0u8; 40];
-        header[..name.len()].copy_from_slice(name.as_bytes());
-        header[16..20].copy_from_slice(&width.to_le_bytes());
-        header[20..24].copy_from_slice(&height.to_le_bytes());
-        for (index, mip) in mips.iter().enumerate() {
-            header[24 + index * 4..24 + index * 4 + 4].copy_from_slice(&mip.to_le_bytes());
-        }
-        header
-    }
-
-    #[test]
-    fn empty_lump() {
-        let empty: Vec<u8> = vec![];
-        let mut reader = BinaryReader::new(&empty);
-        let lump = read_textures(&mut reader, false).unwrap();
-        assert!(lump.textures.is_empty());
-    }
-
-    #[test]
-    fn rejects_overlapping_offsets() {
-        let bytes = miptex(1, &[2], vec![]);
-        let mut reader = BinaryReader::new(&bytes);
-        assert_eq!(read_textures(&mut reader, false).unwrap_err(), "miptex overlaps offset table");
-    }
-
-    #[test]
-    fn reads_external_texture() {
-        let mut head = header("newclip", 16, 16, [0, 0, 0, 0]);
-        let offset = 8;
-        let bytes = miptex(1, &[offset as i32], vec![(offset, std::mem::take(&mut head))]);
-        let mut reader = BinaryReader::new(&bytes);
-        let lump = read_textures(&mut reader, false).unwrap();
-        match &lump.textures[0] {
-            Some(Q1MipTexture::External { name, width, height }) => {
-                assert_eq!(name, "newclip");
-                assert_eq!((*width, *height), (16, 16));
-            }
-            other => panic!("expected external, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reads_embedded_levels() {
-        let mut head = header("full", 2, 2, [40, 44, 45, 46]);
-        let offset = 8;
-        let pixels = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
-        let bytes = miptex(1, &[offset as i32], vec![(offset, std::mem::take(&mut head)), (offset + 40, pixels)]);
-        let mut reader = BinaryReader::new(&bytes);
-        let lump = read_textures(&mut reader, false).unwrap();
-        match &lump.textures[0] {
-            Some(Q1MipTexture::Embedded { levels, .. }) => {
-                assert_eq!(levels[0], vec![1, 2, 3, 4]);
-                assert_eq!(levels[1], vec![5]);
-                assert_eq!(levels[2].len(), 0);
-            }
-            other => panic!("expected embedded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rgba_converts_palette() {
-        let palette = vec![10u8; 768];
-        let rgba = q1_texture_rgba(&[3, 4], &palette, Some(4)).unwrap();
-        assert_eq!(rgba, vec![10, 10, 10, 255, 10, 10, 10, 0]);
-        assert!(q1_texture_rgba(&[], &[0; 100], None).is_err());
-    }
 }

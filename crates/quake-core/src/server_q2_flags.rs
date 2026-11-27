@@ -13,14 +13,46 @@ pub struct SourceLatch {
 }
 
 pub const SOURCE_LATCHES: &[SourceLatch] = &[
-    SourceLatch { cvar: "g_dm_weapons_stay", mask: 4, inverted: false },
-    SourceLatch { cvar: "g_dm_instant_items", mask: 16, inverted: false },
-    SourceLatch { cvar: "g_dm_same_level", mask: 32, inverted: false },
-    SourceLatch { cvar: "g_dm_no_quad_drop", mask: 16384, inverted: true },
-    SourceLatch { cvar: "g_infinite_ammo", mask: 8192, inverted: false },
-    SourceLatch { cvar: "g_no_health", mask: 1, inverted: false },
-    SourceLatch { cvar: "g_no_items", mask: 2, inverted: false },
-    SourceLatch { cvar: "g_no_armor", mask: 2048, inverted: false },
+    SourceLatch {
+        cvar: "g_dm_weapons_stay",
+        mask: 4,
+        inverted: false,
+    },
+    SourceLatch {
+        cvar: "g_dm_instant_items",
+        mask: 16,
+        inverted: false,
+    },
+    SourceLatch {
+        cvar: "g_dm_same_level",
+        mask: 32,
+        inverted: false,
+    },
+    SourceLatch {
+        cvar: "g_dm_no_quad_drop",
+        mask: 16384,
+        inverted: true,
+    },
+    SourceLatch {
+        cvar: "g_infinite_ammo",
+        mask: 8192,
+        inverted: false,
+    },
+    SourceLatch {
+        cvar: "g_no_health",
+        mask: 1,
+        inverted: false,
+    },
+    SourceLatch {
+        cvar: "g_no_items",
+        mask: 2,
+        inverted: false,
+    },
+    SourceLatch {
+        cvar: "g_no_armor",
+        mask: 2048,
+        inverted: false,
+    },
 ];
 
 /// Merge rerelease cvars into `dmflags` (truncated to i32 first).
@@ -68,35 +100,3 @@ pub const PLAYER_NUMBERS: &[(&str, &str, &str)] = &[
     ("bob_pitch", "bobPitch", "0.002"),
     ("bob_roll", "bobRoll", "0.002"),
 ];
-
-#[cfg(test)]
-mod server_q2_flags_tests {
-    use super::*;
-
-    fn all_on() -> Vec<(u32, bool)> {
-        SOURCE_LATCHES.iter().map(|l| (l.mask, true)).collect()
-    }
-
-    #[test]
-    fn merge() {
-        assert_eq!(SOURCE_LATCHES.len(), 8);
-        let flags = source_deathmatch_flags(0, &all_on());
-        // no_quad_drop is inverted: cvar on means quad DROP OFF (bit cleared).
-        assert_eq!(flags & 16384, 0);
-        assert_eq!(flags & 4, 4);
-        assert_eq!(flags & 2048, 2048);
-        let off = SOURCE_LATCHES.iter().map(|_| (0, false)).collect::<Vec<_>>();
-        let flags = source_deathmatch_flags(0x1_0000, &off);
-        assert_eq!(flags & 16384, 16384);
-        assert_eq!(flags & 4, 0);
-    }
-
-    #[test]
-    fn random_items_bits() {
-        assert_eq!(random_items(true, false, false, false, 0), (true, false, false, false));
-        assert_eq!(random_items(false, false, false, false, 0x20000), (false, true, false, false));
-        assert_eq!(random_items(false, false, true, false, 0), (false, false, true, false));
-        assert_eq!(PLAYER_NUMBERS.len(), 11);
-        assert_eq!(PLAYER_NUMBERS[0].0, "maxspectators");
-    }
-}

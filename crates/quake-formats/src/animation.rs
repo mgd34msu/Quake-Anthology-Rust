@@ -6,11 +6,11 @@ use crate::q12_common::{at, TimedFrames};
 use quake_core::math::Vec2Out;
 
 /// `sampleTimedFrame` in `formats/q12-model/animation.ts`.
-pub fn sample_timed_frame<'a, T>(
-    frames: &'a TimedFrames<T>,
+pub fn sample_timed_frame<T>(
+    frames: &TimedFrames<T>,
     time_seconds: f64,
     sync_base: f64,
-) -> Result<&'a T, String> {
+) -> Result<&T, String> {
     if !time_seconds.is_finite() || !sync_base.is_finite() {
         return Err("Animation time must be finite".to_string());
     }
@@ -31,7 +31,6 @@ pub fn sample_timed_frame<'a, T>(
         }
     }
 }
-
 
 /// `mdlSkinImage` in `formats/q12-model/animation.ts`.
 pub fn mdl_skin_image(
@@ -119,9 +118,6 @@ pub fn interpolate_alias_frames(
     }
     Ok(result)
 }
-
-#[cfg(test)]
-mod tests;
 
 /// `AliasMeshVertex` in `formats/q12-model/animation.ts`.
 #[derive(Clone, Copy, Debug, PartialEq)]

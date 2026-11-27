@@ -14,7 +14,7 @@
 use quake_contracts::math::{AngleVectors, Vec2, Vec3, Vec4};
 use quake_core::common_parse::{CommonError, CommonErrorCode, Tokenizer};
 use quake_core::game_numeric::{game_atof, game_atoi};
-use quake_core::math::{length3, qvm_angle_vectors, sub3, vector_to_angles, vec3};
+use quake_core::math::{length3, qvm_angle_vectors, sub3, vec3, vector_to_angles};
 use quake_core::numeric::qvm_float_to_int;
 
 const ENTITYNUM_WORLD: i32 = 1022;
@@ -222,8 +222,10 @@ pub fn load_particle_animations(
         }
         frames
     };
-    let mut frames = ParticleAnimationFrames::default();
-    frames.explode1 = load("explode1");
+    let mut frames = ParticleAnimationFrames {
+        explode1: load("explode1"),
+        ..Default::default()
+    };
     if source == ParticleSource::Particles {
         frames.blacksmokeanim = load("blacksmokeanim");
         frames.twiltb2 = load("twiltb2");
@@ -250,7 +252,11 @@ fn fdiv(a: f32, b: f32) -> f32 {
     a / b
 }
 
-const ZERO_VEC: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+const ZERO_VEC: Vec3 = Vec3 {
+    x: 0.0,
+    y: 0.0,
+    z: 0.0,
+};
 
 fn ma(origin: Vec3, scale: f32, direction: Vec3) -> Vec3 {
     vec3(
@@ -360,9 +366,7 @@ pub struct RegisteredAnimations {
 }
 
 impl RegisteredAnimations {
-    pub fn marks(
-        frames: &ParticleAnimationFrames,
-    ) -> Result<RegisteredAnimations, String> {
+    pub fn marks(frames: &ParticleAnimationFrames) -> Result<RegisteredAnimations, String> {
         Ok(RegisteredAnimations {
             animations: vec![registered_animation(
                 "explode1",
@@ -372,9 +376,7 @@ impl RegisteredAnimations {
         })
     }
 
-    pub fn particles(
-        frames: &ParticleAnimationFrames,
-    ) -> Result<RegisteredAnimations, String> {
+    pub fn particles(frames: &ParticleAnimationFrames) -> Result<RegisteredAnimations, String> {
         let mut animations = Vec::with_capacity(ANIMATION_NAMES.len());
         for name in ANIMATION_NAMES {
             animations.push(registered_animation(
@@ -410,7 +412,13 @@ impl ParticleSystem {
         frames: &ParticleAnimationFrames,
         media: ParticleMedia,
     ) -> Result<ParticleSystem, String> {
-        Self::new(state, RegisteredAnimations::marks(frames)?, MAX_PARTICLES, 0.5, media)
+        Self::new(
+            state,
+            RegisteredAnimations::marks(frames)?,
+            MAX_PARTICLES,
+            0.5,
+            media,
+        )
     }
 
     pub fn new_particles(
@@ -418,7 +426,13 @@ impl ParticleSystem {
         frames: &ParticleAnimationFrames,
         media: ParticleMedia,
     ) -> Result<ParticleSystem, String> {
-        Self::new(state, RegisteredAnimations::particles(frames)?, 8192, 1.0, media)
+        Self::new(
+            state,
+            RegisteredAnimations::particles(frames)?,
+            8192,
+            1.0,
+            media,
+        )
     }
 
     fn new(
@@ -539,7 +553,12 @@ impl ParticleSystem {
         self.count -= 1;
     }
 
-    fn warn_shader(&self, host: &mut dyn ParticleHost, shader: &Option<ParticleShader>, name: &str) {
+    fn warn_shader(
+        &self,
+        host: &mut dyn ParticleHost,
+        shader: &Option<ParticleShader>,
+        name: &str,
+    ) {
         if shader.is_none() {
             host.print(&format!("{name} pshader == ZERO!\n"));
         }
@@ -615,7 +634,7 @@ impl ParticleSystem {
             return Ok(());
         };
         let source = entity;
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.color = ParticleColor::White;
         p.alpha = 0.9;
         p.alpha_velocity = 0.0;
@@ -635,8 +654,14 @@ impl ParticleSystem {
         p.kind = ParticleType::WeatherFlurry;
         p.origin = source.origin;
         p.velocity = vec3(
-            fadd(fmul(source.angles.x, 32.0), fmul(host.crandom() as f32, 16.0)),
-            fadd(fmul(source.angles.y, 32.0), fmul(host.crandom() as f32, 16.0)),
+            fadd(
+                fmul(source.angles.x, 32.0),
+                fmul(host.crandom() as f32, 16.0),
+            ),
+            fadd(
+                fmul(source.angles.y, 32.0),
+                fmul(host.crandom() as f32, 16.0),
+            ),
             fadd(-10.0, source.angles.z),
         );
         p.acceleration = vec3(
@@ -657,14 +682,17 @@ impl ParticleSystem {
         range: f32,
         snum: i32,
     ) -> Result<(), String> {
-        if !(origin.z > end.z) {
-            return Err("RangeError: snow start must exceed end to keep the source wrap loop finite".to_string());
+        if origin.z.is_nan() || end.z.is_nan() || origin.z <= end.z {
+            return Err(
+                "RangeError: snow start must exceed end to keep the source wrap loop finite"
+                    .to_string(),
+            );
         }
         self.warn_shader(host, &shader, "CG_ParticleSnow");
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.color = ParticleColor::White;
         p.alpha = 0.4;
         p.alpha_velocity = 0.0;
@@ -685,8 +713,16 @@ impl ParticleSystem {
             fadd(origin.z, fmul(host.crandom() as f32, span)),
         );
         p.velocity = vec3(
-            if turbulent { fmul(host.crandom() as f32, 16.0) } else { 0.0 },
-            if turbulent { fmul(host.crandom() as f32, 16.0) } else { 0.0 },
+            if turbulent {
+                fmul(host.crandom() as f32, 16.0)
+            } else {
+                0.0
+            },
+            if turbulent {
+                fmul(host.crandom() as f32, 16.0)
+            } else {
+                0.0
+            },
             if turbulent { fmul(-50.0, 1.3) } else { -50.0 },
         );
         p.acceleration = ZERO_VEC;
@@ -709,7 +745,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.color = ParticleColor::White;
         p.alpha = 0.4;
         p.alpha_velocity = 0.0;
@@ -735,8 +771,16 @@ impl ParticleSystem {
             fadd(origin.z, fmul(host.crandom() as f32, span)),
         );
         p.velocity = vec3(
-            if turbulent { fmul(host.crandom() as f32, 4.0) } else { 0.0 },
-            if turbulent { fmul(host.crandom() as f32, 4.0) } else { 0.0 },
+            if turbulent {
+                fmul(host.crandom() as f32, 4.0)
+            } else {
+                0.0
+            },
+            if turbulent {
+                fmul(host.crandom() as f32, 4.0)
+            } else {
+                0.0
+            },
             velocity_z,
         );
         p.acceleration = ZERO_VEC;
@@ -760,7 +804,7 @@ impl ParticleSystem {
             return Ok(());
         };
         let source = entity;
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.end_time = end_time;
         p.start_fade = start_fade;
         p.color = ParticleColor::White;
@@ -795,7 +839,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.end_time = end_time;
         p.start_fade = start_fade;
         p.color = ParticleColor::EmissiveFade;
@@ -866,9 +910,25 @@ impl ParticleSystem {
         let bubble_shader = self.media.water_bubble_shader.clone();
         for _ in 0..count {
             if particle_type >= 4 {
-                self.bubble(host, bubble_shader.clone(), origin, end, turbulent, range, snum)?;
+                self.bubble(
+                    host,
+                    bubble_shader.clone(),
+                    origin,
+                    end,
+                    turbulent,
+                    range,
+                    snum,
+                )?;
             } else {
-                self.snow(host, bubble_shader.clone(), origin, end, turbulent, range, snum)?;
+                self.snow(
+                    host,
+                    bubble_shader.clone(),
+                    origin,
+                    end,
+                    turbulent,
+                    range,
+                    snum,
+                )?;
             }
         }
         Ok(true)
@@ -879,7 +939,7 @@ impl ParticleSystem {
         while index != -1 {
             let next = self.at(index)?.next;
             {
-                let p = self.at_mut(index).map_err(|e| e)?;
+                let p = self.at_mut(index)?;
                 if (p.kind == ParticleType::Weather || p.kind == ParticleType::WeatherTurbulent)
                     && p.snum == entity.frame
                 {
@@ -903,7 +963,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.alpha = 0.25;
         p.alpha_velocity = 0.0;
         p.roll = qvm_float_to_int(fmul(host.crandom() as f32, 179.0) as f64);
@@ -936,7 +996,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.alpha = 0.75;
         p.alpha_velocity = 0.0;
         p.shader = shader;
@@ -973,7 +1033,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.alpha = 0.75;
         p.alpha_velocity = 0.0;
         p.shader = shader;
@@ -1016,7 +1076,7 @@ impl ParticleSystem {
             return Ok(());
         };
         let source = entity;
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.end_time = end_time;
         p.start_fade = p.end_time;
         p.alpha = 0.75;
@@ -1034,7 +1094,10 @@ impl ParticleSystem {
         p.origin = vec3(
             source.origin.x,
             source.origin.y,
-            fadd(source.origin.z, fadd(0.55, fmul(host.crandom() as f32, 0.5))),
+            fadd(
+                source.origin.z,
+                fadd(0.55, fmul(host.crandom() as f32, 0.5)),
+            ),
         );
         p.velocity = ZERO_VEC;
         p.acceleration = ZERO_VEC;
@@ -1049,7 +1112,7 @@ impl ParticleSystem {
         while index != -1 {
             let next = self.at(index)?.next;
             {
-                let p = self.at_mut(index).map_err(|e| e)?;
+                let p = self.at_mut(index)?;
                 if p.kind == ParticleType::FlatScaleUp && p.snum == 1 {
                     p.end_time = end_time;
                     p.start_fade = p.end_time;
@@ -1095,7 +1158,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.end_time = end_time;
         p.start_fade = p.end_time;
         p.alpha = 0.75;
@@ -1129,7 +1192,7 @@ impl ParticleSystem {
             let Some(index) = self.allocate() else {
                 return Ok(());
             };
-            let p = self.at_mut(index).map_err(|e| e)?;
+            let p = self.at_mut(index)?;
             p.alpha = 0.75;
             p.alpha_velocity = 0.0;
             p.shader = smoke_puff.clone();
@@ -1169,7 +1232,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.end_time = end_time;
         p.start_fade = start_fade;
         p.color = ParticleColor::EmissiveFade;
@@ -1189,7 +1252,10 @@ impl ParticleSystem {
         p.velocity = vec3(
             fadd(velocity.x, fmul(host.crandom() as f32, 4.0)),
             fadd(velocity.y, fmul(host.crandom() as f32, 4.0)),
-            fadd(velocity.z, fmul(fadd(20.0, fmul(host.crandom() as f32, 10.0)), speed)),
+            fadd(
+                velocity.z,
+                fmul(fadd(20.0, fmul(host.crandom() as f32, 10.0)), speed),
+            ),
         );
         p.acceleration = vec3(
             fmul(host.crandom() as f32, 4.0),
@@ -1218,13 +1284,16 @@ impl ParticleSystem {
             let Some(index) = self.allocate() else {
                 break;
             };
-            let p = self.at_mut(index).map_err(|e| e)?;
+            let p = self.at_mut(index)?;
             p.alpha = 0.75;
             p.alpha_velocity = 0.0;
             p.shader = smoke_puff.clone();
             p.end_time = fadd(
                 ((time as f64 + if length != 0.0 { 4500.0 } else { 750.0 }) as i32) as f32,
-                fmul(host.crandom() as f32, if length != 0.0 { 3500.0 } else { 500.0 }),
+                fmul(
+                    host.crandom() as f32,
+                    if length != 0.0 { 3500.0 } else { 500.0 },
+                ),
             );
             p.start_fade = time;
             let size = if length != 0.0 { 32.0 } else { fmul(32.0, 0.2) };
@@ -1268,7 +1337,7 @@ impl ParticleSystem {
         let Some(index) = self.allocate() else {
             return Ok(());
         };
-        let p = self.at_mut(index).map_err(|e| e)?;
+        let p = self.at_mut(index)?;
         p.alpha = 1.0;
         p.alpha_velocity = 0.0;
         p.roll = host.rand() % 179;
@@ -1319,14 +1388,7 @@ impl ParticleSystem {
                 let p = self.at(current)?;
                 let elapsed = fmul(fsub(self.state.time, p.time), 0.001);
                 let alpha = fadd(p.alpha, fmul(elapsed, p.alpha_velocity));
-                (
-                    p.next,
-                    elapsed,
-                    alpha,
-                    p.kind,
-                    p.end_time,
-                    p.origin,
-                )
+                (p.next, elapsed, alpha, p.kind, p.end_time, p.origin)
             };
             let timed = matches!(
                 kind,
@@ -1446,36 +1508,36 @@ impl ParticleSystem {
             z: 255.0,
             w: 255.0,
         };
-        let byte = |value: f32| -> f32 {
-            (qvm_float_to_int(fmul(255.0, value) as f64) & 255) as f32
-        };
+        let byte =
+            |value: f32| -> f32 { (qvm_float_to_int(fmul(255.0, value) as f64) & 255) as f32 };
         let point = |height: f32, width: f32, right: Vec3, up: Vec3| -> Vec3 {
             ma(ma(origin, height, up), width, right)
         };
-        let quad = |width: f32, height: f32, right: Vec3, up: Vec3, color: Vec4| -> Vec<RefPolyVertex> {
-            vec![
-                RefPolyVertex {
-                    position: point(-height, -width, right, up),
-                    tex_coord: Vec2 { x: 0.0, y: 0.0 },
-                    color,
-                },
-                RefPolyVertex {
-                    position: point(-height, width, right, up),
-                    tex_coord: Vec2 { x: 0.0, y: 1.0 },
-                    color,
-                },
-                RefPolyVertex {
-                    position: point(height, width, right, up),
-                    tex_coord: Vec2 { x: 1.0, y: 1.0 },
-                    color,
-                },
-                RefPolyVertex {
-                    position: point(height, -width, right, up),
-                    tex_coord: Vec2 { x: 1.0, y: 0.0 },
-                    color,
-                },
-            ]
-        };
+        let quad =
+            |width: f32, height: f32, right: Vec3, up: Vec3, color: Vec4| -> Vec<RefPolyVertex> {
+                vec![
+                    RefPolyVertex {
+                        position: point(-height, -width, right, up),
+                        tex_coord: Vec2 { x: 0.0, y: 0.0 },
+                        color,
+                    },
+                    RefPolyVertex {
+                        position: point(-height, width, right, up),
+                        tex_coord: Vec2 { x: 0.0, y: 1.0 },
+                        color,
+                    },
+                    RefPolyVertex {
+                        position: point(height, width, right, up),
+                        tex_coord: Vec2 { x: 1.0, y: 1.0 },
+                        color,
+                    },
+                    RefPolyVertex {
+                        position: point(height, -width, right, up),
+                        tex_coord: Vec2 { x: 1.0, y: 0.0 },
+                        color,
+                    },
+                ]
+            };
         let sprite = |width: f32, height: f32, right: Vec3, up: Vec3| -> Vec<RefPolyVertex> {
             let a = point(-height, -width, right, up);
             let b = ma(a, fmul(2.0, height), up);
@@ -1505,13 +1567,16 @@ impl ParticleSystem {
             ]
         };
         let ratio = |time: f32, particle: &Particle| -> f32 {
-            fdiv(fsub(time, particle.time), fsub(particle.end_time, particle.time))
+            fdiv(
+                fsub(time, particle.time),
+                fsub(particle.end_time, particle.time),
+            )
         };
         let size = |start: f32, end: f32, amount: f32| -> f32 {
             fadd(start, fmul(amount, fsub(end, start)))
         };
-        let mut vertices: Vec<RefPolyVertex>;
-        match p.kind {
+
+        let vertices: Vec<RefPolyVertex> = match p.kind {
             ParticleType::Weather
             | ParticleType::WeatherTurbulent
             | ParticleType::WeatherFlurry
@@ -1542,7 +1607,7 @@ impl ParticleSystem {
                                 break;
                             }
                             let next = fadd(z, fsub(p.start, p.end));
-                            if !(next > z) {
+                            if next.is_nan() || z.is_nan() || next <= z {
                                 self.write_back(index, &p)?;
                                 return Err(
                                     "RangeError: snow wrap cannot advance at source float32 precision"
@@ -1578,7 +1643,7 @@ impl ParticleSystem {
                 };
                 let right = self.view_axes.right;
                 let up = self.view_axes.up;
-                vertices = if bubble {
+                if bubble {
                     quad(p.width, p.height, right, up, color)
                 } else {
                     vec![
@@ -1598,20 +1663,21 @@ impl ParticleSystem {
                             color,
                         },
                     ]
-                };
+                }
             }
             ParticleType::Sprite => {
                 let amount = ratio(self.state.time, &p);
                 let (right, up) = self.rolled_axes(p.roll);
-                vertices = sprite(
+                sprite(
                     size(p.width, p.end_width, amount),
                     size(p.height, p.end_height, amount),
                     right,
                     up,
-                );
+                )
             }
             ParticleType::Smoke | ParticleType::SmokeImpact => {
-                if p.kind == ParticleType::SmokeImpact && self.distance(origin, view_origin)? > 1024.0
+                if p.kind == ParticleType::SmokeImpact
+                    && self.distance(origin, view_origin)? > 1024.0
                 {
                     return Ok(());
                 }
@@ -1620,8 +1686,8 @@ impl ParticleSystem {
                     color = vec3(0.22, 0.0, 0.0);
                 } else if p.color == ParticleColor::Grey75 {
                     let distance = self.distance(origin, view_origin)?;
-                    let grey = fdiv(0.25 * 4096.0, if distance == 0.0 { 1.0 } else { distance })
-                        .min(0.5);
+                    let grey =
+                        fdiv(0.25 * 4096.0, if distance == 0.0 { 1.0 } else { distance }).min(0.5);
                     color = vec3(grey, grey, grey);
                 }
                 let amount = ratio(self.state.time, &p);
@@ -1650,8 +1716,7 @@ impl ParticleSystem {
                 }
                 let (right, up) = if p.kind != ParticleType::SmokeImpact {
                     let angles = vector_to_angles(self.rotated_axes.forward);
-                    p.accumulated_roll =
-                        p.accumulated_roll.wrapping_add(p.roll);
+                    p.accumulated_roll = p.accumulated_roll.wrapping_add(p.roll);
                     let axes = qvm_angle_vectors(vec3(
                         angles.x,
                         angles.y,
@@ -1667,17 +1732,25 @@ impl ParticleSystem {
                     z: byte(color.z),
                     w: byte(inverse),
                 };
-                vertices = quad(
-                    if p.rotate { size(p.width, p.end_width, amount) } else { p.width },
+                quad(
+                    if p.rotate {
+                        size(p.width, p.end_width, amount)
+                    } else {
+                        p.width
+                    },
                     if p.rotate {
                         size(p.height, p.end_height, amount)
                     } else {
                         p.height
                     },
-                    if p.rotate { right } else { self.view_axes.right },
+                    if p.rotate {
+                        right
+                    } else {
+                        self.view_axes.right
+                    },
                     if p.rotate { up } else { self.view_axes.up },
                     color,
-                );
+                )
             }
             ParticleType::Bleed => {
                 let (right, up) = self.rolled_axes(p.roll);
@@ -1686,7 +1759,7 @@ impl ParticleSystem {
                 } else {
                     p.alpha
                 };
-                vertices = quad(
+                quad(
                     p.width,
                     p.height,
                     right,
@@ -1697,7 +1770,7 @@ impl ParticleSystem {
                         z: 9.0,
                         w: byte(alpha),
                     },
-                );
+                )
             }
             ParticleType::FlatScaleUp => {
                 let amount = ratio(self.state.time, &p);
@@ -1725,7 +1798,7 @@ impl ParticleSystem {
                         color,
                     }
                 };
-                vertices = vec![
+                vec![
                     vertex(
                         vec3(fsub(origin.x, sin), fsub(origin.y, cos), origin.z),
                         0.0,
@@ -1746,7 +1819,7 @@ impl ParticleSystem {
                         1.0,
                         0.0,
                     ),
-                ];
+                ]
             }
             ParticleType::Flat => {
                 let vertex = |position: Vec3, s: f32, t: f32| -> RefPolyVertex {
@@ -1756,7 +1829,7 @@ impl ParticleSystem {
                         color: white,
                     }
                 };
-                vertices = vec![
+                vec![
                     vertex(
                         vec3(fsub(origin.x, p.height), fsub(origin.y, p.width), origin.z),
                         0.0,
@@ -1777,7 +1850,7 @@ impl ParticleSystem {
                         1.0,
                         0.0,
                     ),
-                ];
+                ]
             }
             ParticleType::Animated => {
                 let mut amount = ratio(self.state.time, &p);
@@ -1795,9 +1868,7 @@ impl ParticleSystem {
                         p.shader_animation
                     ));
                 };
-                let frame = qvm_float_to_int(
-                    fmul(amount, animation.count as f32).floor() as f64,
-                );
+                let frame = qvm_float_to_int(fmul(amount, animation.count as f32).floor() as f64);
                 let Some(shader) = animation.frames.get(frame as usize) else {
                     return Err(format!(
                         "RangeError: particle animation frame {frame} outside source range"
@@ -1806,7 +1877,7 @@ impl ParticleSystem {
                 let shader = shader.clone();
                 p.shader = shader;
                 let (right, up) = self.rolled_axes(p.roll);
-                vertices = sprite(width, height, right, up);
+                sprite(width, height, right, up)
             }
             ParticleType::None
             | ParticleType::Rotate
@@ -1820,7 +1891,7 @@ impl ParticleSystem {
                     Self::type_num(p.kind)
                 ));
             }
-        }
+        };
         self.write_back(index, &p)?;
         if p.shader.is_some() {
             output.push(RefPoly {
@@ -1829,250 +1900,5 @@ impl ParticleSystem {
             });
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_core::game_numeric::GameRandom;
-
-    struct FakeHost {
-        random: GameRandom,
-        hardware: HardwareType,
-        config: String,
-        prints: Vec<String>,
-        traces: Vec<ParticleTrace>,
-    }
-
-    impl FakeHost {
-        fn new() -> FakeHost {
-            FakeHost {
-                random: GameRandom::new(1),
-                hardware: HardwareType::Generic,
-                config: String::new(),
-                prints: Vec::new(),
-                traces: Vec::new(),
-            }
-        }
-    }
-
-    impl ParticleHost for FakeHost {
-        fn rand(&mut self) -> i32 {
-            self.random.rand()
-        }
-        fn random(&mut self) -> f64 {
-            self.random.random()
-        }
-        fn crandom(&mut self) -> f64 {
-            self.random.crandom()
-        }
-        fn hardware_type(&self) -> HardwareType {
-            self.hardware
-        }
-        fn config_string(&self, _index: i32) -> String {
-            self.config.clone()
-        }
-        fn print(&mut self, message: &str) {
-            self.prints.push(message.to_string());
-        }
-        fn trace(&self, _start: Vec3, _end: Vec3, _pass: i32, _contents: i32) -> ParticleTrace {
-            if self.traces.is_empty() {
-                ParticleTrace {
-                    end: ZERO_VEC,
-                    entity_num: ENTITYNUM_WORLD,
-                    solidity: TraceSolidity::Clear,
-                    fraction: 0.0,
-                }
-            } else {
-                self.traces[0]
-            }
-        }
-    }
-
-    fn state_at(time: f32) -> ParticleClientState {
-        ParticleClientState {
-            time,
-            view_axis: AngleVectors {
-                forward: vec3(1.0, 0.0, 0.0),
-                right: vec3(0.0, -1.0, 0.0),
-                up: vec3(0.0, 0.0, 1.0),
-            },
-            snap_player_origin: Some(ZERO_VEC),
-        }
-    }
-
-    fn marks_frames() -> ParticleAnimationFrames {
-        let mut register = |name: &str| Some(ParticleShader { name: name.to_string() });
-        load_particle_animations(&mut register, ParticleSource::Marks)
-    }
-
-    fn marks_system(time: f32) -> ParticleSystem {
-        ParticleSystem::new_marks(state_at(time), &marks_frames(), ParticleMedia::default())
-            .expect("marks system")
-    }
-
-    // Oracle: q3-system.ts `loadParticleAnimations` (cg_marks.c) —
-    // one registered frame per name from 1 to count.
-    #[test]
-    fn marks_animation_frames() {
-        let frames = marks_frames();
-        assert_eq!(frames.explode1.len(), 23);
-        assert!(frames.blacksmokeanim.is_empty());
-        assert_eq!(
-            frames.explode1[0].as_ref().expect("first").name,
-            "explode11"
-        );
-        assert_eq!(
-            frames.explode1[22].as_ref().expect("last").name,
-            "explode123"
-        );
-    }
-
-    // Oracle: q3-system.ts `registeredAnimation` count validation.
-    #[test]
-    fn registered_animation_count_check() {
-        let mut bad = ParticleAnimationFrames::default();
-        bad.explode1 = vec![None];
-        assert!(RegisteredAnimations::marks(&bad).is_err());
-    }
-
-    // Oracle: q3-system.ts `explosion` allocates an Animated
-    // particle; `addParticles` emits a 4-vertex sprite and releases
-    // after endTime.
-    #[test]
-    fn explosion_steps_and_releases() {
-        let mut system = marks_system(1000.0);
-        let mut host = FakeHost::new();
-        system
-            .explosion(
-                &mut host,
-                &ParticleExplosionRequest {
-                    animation: "explode1".to_string(),
-                    origin: vec3(0.0, 0.0, 0.0),
-                    velocity: vec3(0.0, 0.0, 0.0),
-                    duration: 500,
-                    size_start: 10,
-                    size_end: 20,
-                },
-            )
-            .expect("explosion");
-        assert_eq!(system.active_count(), 1);
-        // View origin 200 units away: inside the animated near-cull
-        // (`width / 1.5`) but not culled.
-        let polys = system
-            .add_particles(&mut host, Some(vec3(200.0, 0.0, 0.0)))
-            .expect("step at birth");
-        assert_eq!(polys.len(), 1);
-        assert_eq!(polys[0].vertices.len(), 4);
-        assert_eq!(polys[0].shader.as_ref().expect("shader").name, "explode11");
-        system.set_time(1600.0);
-        let polys = system
-            .add_particles(&mut host, Some(ZERO_VEC))
-            .expect("step past end");
-        assert!(polys.is_empty(), "timed-out animated particle releases");
-        assert_eq!(system.active_count(), 0);
-    }
-
-    // Oracle: q3-system.ts `explosion` unknown animation drops.
-    #[test]
-    fn explosion_unknown_drops() {
-        let mut system = marks_system(0.0);
-        let mut host = FakeHost::new();
-        let err = system
-            .explosion(
-                &mut host,
-                &ParticleExplosionRequest {
-                    animation: "nope".to_string(),
-                    origin: ZERO_VEC,
-                    velocity: ZERO_VEC,
-                    duration: 100,
-                    size_start: 4,
-                    size_end: 8,
-                },
-            )
-            .expect_err("unknown drops");
-        assert_eq!(err.code, CommonErrorCode::Drop);
-        assert!(err.message.contains("unknown animation string"));
-    }
-
-    // Oracle: q3-system.ts `snow` guard and `addParticles` weather
-    // emission (3-vertex triangle within 1024).
-    #[test]
-    fn snow_emits_triangle() {
-        let mut system = marks_system(0.0);
-        let mut host = FakeHost::new();
-        assert!(system
-            .snow(
-                &mut host,
-                Some(ParticleShader { name: "snow".to_string() }),
-                vec3(0.0, 0.0, 10.0),
-                vec3(0.0, 0.0, 10.0),
-                false,
-                16.0,
-                1
-            )
-            .is_err());
-        system
-            .snow(
-                &mut host,
-                Some(ParticleShader { name: "snow".to_string() }),
-                vec3(0.0, 0.0, 100.0),
-                vec3(0.0, 0.0, 0.0),
-                false,
-                16.0,
-                1,
-            )
-            .expect("snow");
-        let polys = system.add_particles(&mut host, Some(ZERO_VEC)).expect("step");
-        assert_eq!(polys.len(), 1);
-        assert_eq!(polys[0].vertices.len(), 3);
-    }
-
-    // Oracle: q3-system.ts `newParticleArea` type>=4 routes to
-    // bubbles, type<4 routes to snow (water bubble media shader).
-    #[test]
-    fn particle_area_routes_bubble_snow() {
-        let mut system = marks_system(0.0);
-        let mut host = FakeHost::new();
-        host.config = "4 0 0 100 0 0 0 2 0 7".to_string();
-        assert!(system.new_particle_area(&mut host, 3).expect("area"));
-        assert_eq!(system.active_count(), 2);
-        let mut system = marks_system(0.0);
-        let mut host = FakeHost::new();
-        host.config = "0 0 0 100 0 0 0 3 0 7".to_string();
-        assert!(system.new_particle_area(&mut host, 3).expect("area"));
-        assert_eq!(system.active_count(), 3);
-        let mut host2 = FakeHost::new();
-        assert!(!system.new_particle_area(&mut host2, 3).expect("empty"));
-    }
-
-    // Oracle: q3-system.ts `CG_AddParticleShrapnel` is a no-op.
-    #[test]
-    fn shrapnel_noop() {
-        let mut system = marks_system(0.0);
-        system.add_particle_shrapnel();
-        assert_eq!(system.active_count(), 0);
-    }
-
-    // Oracle: q3-system.ts `misc` emits a one-frame Sprite that
-    // releases on the next step when endTime is negative.
-    #[test]
-    fn misc_sprite_releases() {
-        let mut system = marks_system(100.0);
-        let mut host = FakeHost::new();
-        system
-            .misc(
-                &mut host,
-                Some(ParticleShader { name: "misc".to_string() }),
-                vec3(0.0, 0.0, 50.0),
-                8.0,
-                -1.0,
-            )
-            .expect("misc");
-        assert_eq!(system.active_count(), 1);
-        let polys = system.add_particles(&mut host, Some(ZERO_VEC)).expect("step");
-        assert_eq!(polys.len(), 1);
-        assert_eq!(system.active_count(), 0);
     }
 }

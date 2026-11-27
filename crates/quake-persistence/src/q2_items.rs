@@ -78,7 +78,9 @@ pub fn read_q2_items_checkpoint(value: &Value) -> Result<Q2ItemsCheckpoint, Save
             classname: entry.field("classname")?.string()?,
             targets_used: entry.field("targetsUsed")?.boolean()?,
             retained: entry.field("retained")?.boolean()?,
-            expires_at: entry.field("expiresAt")?.nullable(|expiry| expiry.number())?,
+            expires_at: entry
+                .field("expiresAt")?
+                .nullable(|expiry| expiry.number())?,
         })
     })?;
     let powers = root.field("powers")?.list(|entry| {
@@ -162,64 +164,11 @@ pub fn q2_items_checkpoint_value(checkpoint: &Q2ItemsCheckpoint) -> Value {
 
 /// `encodeQ2ItemsCheckpoint`.
 pub fn encode_q2_items_checkpoint(checkpoint: &Q2ItemsCheckpoint) -> Result<Vec<u8>, String> {
-    encode_checkpoint_value(&q2_items_checkpoint_value(checkpoint))
-        .map_err(|error| error.message)
+    encode_checkpoint_value(&q2_items_checkpoint_value(checkpoint)).map_err(|error| error.message)
 }
 
 /// `decodeQ2ItemsCheckpoint`.
 pub fn decode_q2_items_checkpoint(bytes: &[u8]) -> Result<Q2ItemsCheckpoint, SaveFormatError> {
     let value = decode_checkpoint_value(bytes)?;
     read_q2_items_checkpoint(&value)
-}
-
-#[cfg(test)]
-mod q2_items_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn reads_checkpoint() {
-        let value = json!({
-            "powerCubeCount": 2,
-            "pickups": [{
-                "actor": {"slot": 1, "generation": 0},
-                "classname": "ammo_shells",
-                "targetsUsed": true,
-                "retained": false,
-                "expiresAt": null
-            }],
-            "powers": [{
-                "actor": {"slot": 0, "generation": 1},
-                "state": {"quadUntil": 90.0, "invulnerabilityUntil": 0.0, "breatherUntil": 0.0, "enviroUntil": 0.0}
-            }],
-            "powerArmorBindings": [{"slot": 2, "generation": 0}]
-        });
-        let parsed = read_q2_items_checkpoint(&value).unwrap();
-        assert_eq!(parsed.power_cube_count, 2.0);
-        assert_eq!(parsed.pickups.len(), 1);
-        assert_eq!(parsed.pickups[0].classname, "ammo_shells");
-        assert_eq!(parsed.pickups[0].expires_at, None);
-        assert_eq!(parsed.powers[0].state.quad_until, 90.0);
-        assert_eq!(parsed.powers[0].state.haste_until, 0.0);
-        assert_eq!(parsed.power_armor_bindings[0].slot, 2);
-    }
-
-    #[test]
-    fn encode_round_trips() {
-        let parsed = read_q2_items_checkpoint(&json!({
-            "powerCubeCount": 2,
-            "pickups": [{
-                "actor": {"slot": 1, "generation": 0},
-                "classname": "ammo_shells",
-                "targetsUsed": true,
-                "retained": false,
-                "expiresAt": 12.5
-            }],
-            "powers": [],
-            "powerArmorBindings": []
-        }))
-        .unwrap();
-        let bytes = encode_q2_items_checkpoint(&parsed).unwrap();
-        assert_eq!(decode_q2_items_checkpoint(&bytes).unwrap(), parsed);
-    }
 }

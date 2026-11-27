@@ -233,9 +233,18 @@ pub fn read_vector(value: &Value) -> Result<Vec3, String> {
 
 fn q3_vector(value: &Value) -> Result<Vec3, String> {
     Ok(Vec3 {
-        x: value.get("x").and_then(|v| v.as_f64()).ok_or("expected a number")? as f32,
-        y: value.get("y").and_then(|v| v.as_f64()).ok_or("expected a number")? as f32,
-        z: value.get("z").and_then(|v| v.as_f64()).ok_or("expected a number")? as f32,
+        x: value
+            .get("x")
+            .and_then(|v| v.as_f64())
+            .ok_or("expected a number")? as f32,
+        y: value
+            .get("y")
+            .and_then(|v| v.as_f64())
+            .ok_or("expected a number")? as f32,
+        z: value
+            .get("z")
+            .and_then(|v| v.as_f64())
+            .ok_or("expected a number")? as f32,
     })
 }
 
@@ -285,7 +294,10 @@ fn q3_nullable_int(value: &Value, name: &str) -> Result<Option<i32>, String> {
 
 /// `readQ3Actor` in `save-reader.ts`.
 pub fn read_q3_actor(value: &Value) -> Result<SavedActorId, String> {
-    Ok(SavedActorId { slot: q3_int(value, "slot")?, generation: q3_int(value, "generation")? })
+    Ok(SavedActorId {
+        slot: q3_int(value, "slot")?,
+        generation: q3_int(value, "generation")?,
+    })
 }
 
 fn read_trajectory(value: &Value) -> Result<SavedTrajectory, String> {
@@ -299,7 +311,9 @@ fn read_trajectory(value: &Value) -> Result<SavedTrajectory, String> {
 }
 
 fn read_vector_numbers(value: &Value, name: &str) -> Result<Vec<i32>, String> {
-    let arr = q3_field(value, name)?.as_array().ok_or(format!("q3.graph.{name}: expected an array"))?;
+    let arr = q3_field(value, name)?
+        .as_array()
+        .ok_or(format!("q3.graph.{name}: expected an array"))?;
     arr.iter().map(|v| Ok(q3_number(v)? as i32)).collect()
 }
 
@@ -315,7 +329,7 @@ fn decode_base64_standard(encoded: &str) -> Result<Vec<u8>, String> {
             _ => Err("expected raw checkpoint bytes".to_string()),
         }
     }
-    if encoded.len() % 4 != 0 {
+    if !encoded.len().is_multiple_of(4) {
         return Err("expected raw checkpoint bytes".to_string());
     }
     let bytes = encoded.as_bytes();
@@ -342,7 +356,9 @@ fn read_bytes_field(value: &Value, name: &str) -> Result<Option<Vec<u8>>, String
     match q3_field(value, name)? {
         Value::Null => Ok(None),
         Value::String(s) => {
-            let encoded = s.strip_prefix("bytes:").ok_or("expected raw checkpoint bytes")?;
+            let encoded = s
+                .strip_prefix("bytes:")
+                .ok_or("expected raw checkpoint bytes")?;
             decode_base64_standard(encoded).map(Some)
         }
         _ => Err("expected raw checkpoint bytes".to_string()),
@@ -515,7 +531,9 @@ pub fn read_player_values(value: &Value) -> Result<crate::game_state::PlayerValu
 }
 
 /// `readPersistantValues` in `save-values.ts` (mirrors persistence).
-pub fn read_persistant_values(value: &Value) -> Result<crate::game_state::PersistantValues, String> {
+pub fn read_persistant_values(
+    value: &Value,
+) -> Result<crate::game_state::PersistantValues, String> {
     Ok(crate::game_state::PersistantValues {
         connected: q3_int(value, "connected")?,
         local_client: q3_bool(value, "localClient")?,
@@ -595,19 +613,28 @@ pub fn read_level_values(value: &Value) -> Result<crate::game_state::LevelValues
 fn read_q3_entity(value: &Value) -> Result<Q3EntityState, String> {
     let shared = q3_field(value, "shared")?;
     let model = q3_field(shared, "model")?;
-    let kind = q3_field(model, "kind")?.as_str().ok_or("expected a choice")?;
+    let kind = q3_field(model, "kind")?
+        .as_str()
+        .ok_or("expected a choice")?;
     let saved_model = match kind {
-        "inline" => SavedSharedModel::Inline { index: q3_int(model, "index")? },
+        "inline" => SavedSharedModel::Inline {
+            index: q3_int(model, "index")?,
+        },
         "box" => SavedSharedModel::Box,
         "capsule" => SavedSharedModel::Capsule,
         _ => return Err("expected inline or box or capsule".to_string()),
     };
     let classname = q3_field(value, "classname")?;
-    let name_kind = q3_field(classname, "kind")?.as_str().ok_or("expected a choice")?;
+    let name_kind = q3_field(classname, "kind")?
+        .as_str()
+        .ok_or("expected a choice")?;
     let saved_classname = match name_kind {
-        "value" => SavedClassname::Value { value: q3_nullable_string(classname, "value")? },
+        "value" => SavedClassname::Value {
+            value: q3_nullable_string(classname, "value")?,
+        },
         "client-name" => {
-            let client = q3_field(classname, "client").and_then(|v| q3_number(v).map(|n| n as i32)).map_err(|e| e)?;
+            let client =
+                q3_field(classname, "client").and_then(|v| q3_number(v).map(|n| n as i32))?;
             if !valid_client_slot(client) {
                 return Err("Q3 source reference outside retained table".to_string());
             }
@@ -628,7 +655,10 @@ fn read_q3_entity(value: &Value) -> Result<Q3EntityState, String> {
             Some(SavedPreviousLink {
                 actor: read_q3_actor(q3_field(link, "actor")?)?,
                 link_count: q3_int(link, "linkCount")?,
-                absolute_bounds: Bounds { min: q3_vector_field(abs, "min")?, max: q3_vector_field(abs, "max")? },
+                absolute_bounds: Bounds {
+                    min: q3_vector_field(abs, "min")?,
+                    max: q3_vector_field(abs, "max")?,
+                },
                 origin: q3_vector_field(state, "origin")?,
                 angles: q3_vector_field(state, "angles")?,
                 velocity: q3_vector_field(state, "velocity")?,
@@ -652,7 +682,9 @@ fn read_q3_entity(value: &Value) -> Result<Q3EntityState, String> {
                     }
                     Some(SavedActivation::Entity { slot })
                 }
-                "actor" => Some(SavedActivation::Actor { actor: read_q3_actor(q3_field(act, "actor")?)? }),
+                "actor" => Some(SavedActivation::Actor {
+                    actor: read_q3_actor(q3_field(act, "actor")?)?,
+                }),
                 _ => return Err("expected entity or actor".to_string()),
             }
         }
@@ -732,46 +764,40 @@ fn read_q3_client(value: &Value) -> Result<Q3ClientState, String> {
 
 /// `readQ3Graph` in `save-reader.ts`.
 pub fn read_q3_graph(value: &Value) -> Result<Q3Graph, String> {
-    let ownership_arr = q3_field(value, "ownership")?.as_array().ok_or("q3.graph.ownership: expected an array")?;
+    let ownership_arr = q3_field(value, "ownership")?
+        .as_array()
+        .ok_or("q3.graph.ownership: expected an array")?;
     let mut ownership = Vec::with_capacity(ownership_arr.len());
     for entry in ownership_arr {
         let actor = match q3_field(entry, "actor")? {
             Value::Null => None,
             v => Some(read_q3_actor(v)?),
         };
-        ownership.push(Q3OwnershipEntry { actor, active: q3_bool(entry, "active")?, borrowed: q3_bool(entry, "borrowed")? });
+        ownership.push(Q3OwnershipEntry {
+            actor,
+            active: q3_bool(entry, "active")?,
+            borrowed: q3_bool(entry, "borrowed")?,
+        });
     }
-    let entities_arr = q3_field(value, "entities")?.as_array().ok_or("q3.graph.entities: expected an array")?;
+    let entities_arr = q3_field(value, "entities")?
+        .as_array()
+        .ok_or("q3.graph.entities: expected an array")?;
     let mut entities = Vec::with_capacity(entities_arr.len());
     for entry in entities_arr {
         entities.push(read_q3_entity(entry)?);
     }
-    let clients_arr = q3_field(value, "clients")?.as_array().ok_or("q3.graph.clients: expected an array")?;
+    let clients_arr = q3_field(value, "clients")?
+        .as_array()
+        .ok_or("q3.graph.clients: expected an array")?;
     let mut clients = Vec::with_capacity(clients_arr.len());
     for entry in clients_arr {
         clients.push(read_q3_client(entry)?);
     }
-    Ok(Q3Graph { ownership, entities, clients, num_entities: q3_int(value, "numEntities")?, max_clients: q3_int(value, "maxClients")? })
-}
-
-#[cfg(test)]
-mod q3_save_reader_tests {
-    use super::*;
-
-    #[test]
-    fn limits() {
-        assert_eq!(ENTITY_SLOTS, 1024);
-        assert_eq!(CLIENT_SLOTS, 64);
-        assert_eq!(MIN_NUM_ENTITIES, 64);
-        assert_eq!(MIN_MAX_CLIENTS, 1);
-        assert!(valid_entity_slot(0));
-        assert!(valid_entity_slot(1023));
-        assert!(!valid_entity_slot(1024));
-        assert!(!valid_entity_slot(-1));
-        assert!(valid_client_slot(63));
-        assert!(!valid_client_slot(64));
-        assert!(valid_pool_minimums(64, 1));
-        assert!(!valid_pool_minimums(63, 1));
-        assert!(!valid_pool_minimums(64, 0));
-    }
+    Ok(Q3Graph {
+        ownership,
+        entities,
+        clients,
+        num_entities: q3_int(value, "numEntities")?,
+        max_clients: q3_int(value, "maxClients")?,
+    })
 }

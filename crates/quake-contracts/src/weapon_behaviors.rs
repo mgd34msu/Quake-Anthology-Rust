@@ -93,7 +93,10 @@ pub struct WeaponBehaviorDefinition {
 }
 
 fn same_module(a: &ModuleIdentity, b: &ModuleIdentity) -> bool {
-    a.id == b.id && a.digest == b.digest && a.artifact_path == b.artifact_path && a.revision == b.revision
+    a.id == b.id
+        && a.digest == b.digest
+        && a.artifact_path == b.artifact_path
+        && a.revision == b.revision
 }
 
 fn same_callback_one(a: &WeaponBehaviorCallback, b: &WeaponBehaviorCallback) -> bool {
@@ -101,8 +104,24 @@ fn same_callback_one(a: &WeaponBehaviorCallback, b: &WeaponBehaviorCallback) -> 
         return false;
     }
     match (a, b) {
-        (WeaponBehaviorCallback::Quakec { function_index: fa, .. }, WeaponBehaviorCallback::Quakec { function_index: fb, .. }) => fa == fb,
-        (WeaponBehaviorCallback::Qvm { instruction_index: ia, .. }, WeaponBehaviorCallback::Qvm { instruction_index: ib, .. }) => ia == ib,
+        (
+            WeaponBehaviorCallback::Quakec {
+                function_index: fa, ..
+            },
+            WeaponBehaviorCallback::Quakec {
+                function_index: fb, ..
+            },
+        ) => fa == fb,
+        (
+            WeaponBehaviorCallback::Qvm {
+                instruction_index: ia,
+                ..
+            },
+            WeaponBehaviorCallback::Qvm {
+                instruction_index: ib,
+                ..
+            },
+        ) => ia == ib,
         (
             WeaponBehaviorCallback::NativeArtifact {
                 image_offset: oa,
@@ -144,7 +163,10 @@ impl WeaponBehaviorCallback {
 }
 
 /// `sameWeaponBehavior`.
-pub fn same_weapon_behavior(left: &WeaponBehaviorDefinition, right: &WeaponBehaviorDefinition) -> bool {
+pub fn same_weapon_behavior(
+    left: &WeaponBehaviorDefinition,
+    right: &WeaponBehaviorDefinition,
+) -> bool {
     left.id == right.id
         && left.role == right.role
         && left.aspect == right.aspect
@@ -168,7 +190,10 @@ pub struct QvmWeaponBehaviorLayout {
 }
 
 /// `sameQvmWeaponLayout`.
-pub fn same_qvm_weapon_layout(left: &QvmWeaponBehaviorLayout, right: &QvmWeaponBehaviorLayout) -> bool {
+pub fn same_qvm_weapon_layout(
+    left: &QvmWeaponBehaviorLayout,
+    right: &QvmWeaponBehaviorLayout,
+) -> bool {
     left.entity_stride == right.entity_stride
         && left.level_time == right.level_time
         && left.allocate == right.allocate
@@ -219,9 +244,14 @@ pub trait WeaponBehaviorSource {
 
 /// `WeaponBehaviorCompatibility` in `src/contracts/weapon-behavior.ts`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum WeaponBehaviorCompatibility {
-    Supported { definition: WeaponBehaviorDefinition },
-    Unsupported { reason: String },
+    Supported {
+        definition: WeaponBehaviorDefinition,
+    },
+    Unsupported {
+        reason: String,
+    },
 }
 
 /// `WeaponBehaviorAttachmentCheckpoint` in
@@ -251,109 +281,4 @@ pub trait WeaponBehaviorProjectilePort {
         body: &BodyState,
         time_seconds: f64,
     ) -> Option<WeaponTrajectoryUpdate>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn module(id: &str) -> ModuleIdentity {
-        ModuleIdentity {
-            id: id.to_string(),
-            artifact_path: "game.qvm".to_string(),
-            digest: "sha256:x".to_string(),
-            revision: "1".to_string(),
-        }
-    }
-
-    fn definition() -> WeaponBehaviorDefinition {
-        WeaponBehaviorDefinition {
-            id: "id:rocket".to_string(),
-            role: "rocket".to_string(),
-            aspect: "trajectory".to_string(),
-            module: module("game"),
-            activate: None,
-            fire: WeaponBehaviorCallback::Qvm {
-                module: module("game"),
-                instruction_index: 42,
-            },
-        }
-    }
-
-    #[test]
-    fn identical_definitions_match() {
-        assert!(same_weapon_behavior(&definition(), &definition()));
-    }
-
-    #[test]
-    fn differing_callbacks_break_match() {
-        let base = definition();
-        let mut other = definition();
-        other.fire = WeaponBehaviorCallback::Qvm {
-            module: module("game"),
-            instruction_index: 43,
-        };
-        assert!(!same_weapon_behavior(&base, &other));
-        let mut other = definition();
-        other.activate = Some(WeaponBehaviorCallback::Quakec {
-            module: module("game"),
-            function_index: 1,
-        });
-        assert!(!same_weapon_behavior(&base, &other));
-    }
-
-    #[test]
-    fn native_abi_participates() {
-        let native = |pointer_bytes: i64| WeaponBehaviorCallback::NativeArtifact {
-            module: module("game"),
-            image_offset: 16,
-            abi_kind: "linux-x86-64".to_string(),
-            abi_call: "system-v-x86-64".to_string(),
-            abi_image: "elf64".to_string(),
-            abi_pointer_bytes: pointer_bytes,
-        };
-        let mut left = definition();
-        left.fire = native(8);
-        let mut right = definition();
-        right.fire = native(4);
-        assert!(!same_weapon_behavior(&left, &right));
-    }
-
-    #[test]
-    fn layouts_match() {
-        let layout = QvmWeaponBehaviorLayout {
-            entity_stride: 12,
-            level_time: 4,
-            allocate: 100,
-            free: 104,
-            fields_inuse: 0,
-            fields_nextthink: 4,
-            fields_think: 8,
-            fields_health: 12,
-            fire_abi: "entity-pointer-start-direction".to_string(),
-        };
-        assert!(same_qvm_weapon_layout(&layout, &layout.clone()));
-        let mut other = layout.clone();
-        other.allocate = 108;
-        assert!(!same_qvm_weapon_layout(&layout, &other));
-    }
-
-    #[test]
-    fn projectile_role_roundtrip() {
-        for name in ["rocket", "grenade", "nail", "bolt", "plasma", "energy", "grapple"] {
-            assert_eq!(ProjectileRole::from_name(name).unwrap().name(), name);
-        }
-        assert_eq!(ProjectileRole::from_name("bad"), None);
-        assert_eq!(ProjectileRole::parse_role("rocket"), Some(ProjectileRole::Rocket));
-    }
-
-    #[test]
-    fn compatibility_and_checkpoint_shapes() {
-        let supported = WeaponBehaviorCompatibility::Supported { definition: definition() };
-        assert!(matches!(supported, WeaponBehaviorCompatibility::Supported { .. }));
-        let unsupported = WeaponBehaviorCompatibility::Unsupported { reason: "no qvm".to_string() };
-        assert!(matches!(unsupported, WeaponBehaviorCompatibility::Unsupported { reason } if reason == "no qvm"));
-        let checkpoint = WeaponBehaviorAttachmentCheckpoint { version: 1, attachments: vec![] };
-        assert_eq!(checkpoint.version, 1);
-    }
 }

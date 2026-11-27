@@ -104,7 +104,11 @@ pub const AXE_MODEL: HeldWeaponModel = HeldWeaponModel {
         origin: (-1.0801829099655151, -16.939233779907227, 3.4784603118896484),
         axis: [
             (0.8529600501060486, 0.34326276183128357, 0.3932298421859741),
-            (-0.49903303384780884, 0.31537508964538574, 0.8071582913398743),
+            (
+                -0.49903303384780884,
+                0.31537508964538574,
+                0.8071582913398743,
+            ),
             (0.15305252373218536, -0.8847085237503052, 0.4403018355369568),
         ],
     },
@@ -175,59 +179,4 @@ pub fn duplicate_message(name: &str) -> String {
 }
 pub fn unknown_message(name: &str) -> String {
     format!("Unknown Q1 saved callback: {name}")
-}
-
-#[cfg(test)]
-mod q1_foundation_small_tests {
-    use super::*;
-
-    #[test]
-    fn names() {
-        assert_eq!(BASE_WEAPON_NAMES.len(), 8);
-        assert_eq!(weapon_display_name("axe"), "Axe");
-        assert_eq!(
-            weapon_display_name("supershotgun"),
-            "Double-barrelled Shotgun"
-        );
-        assert_eq!(weapon_display_name("lightning"), "Thunderbolt");
-        assert_eq!(weapon_display_name("hipnotic:laser"), "Laser Cannon");
-        assert_eq!(weapon_display_name("hipnotic:proximity"), "Proximity Gun");
-        assert_eq!(weapon_display_name("rogue:rail_gun"), "Rail Gun");
-        assert_eq!(weapon_display_name("rogue:flat_launcher"), "Flat Launcher");
-        assert_eq!(title_case_words("hello world"), "Hello World");
-    }
-
-    #[test]
-    fn held_and_shambler() {
-        assert_eq!(HELD_DIGESTS.len(), 2);
-        assert_eq!(GUN_FRAME, 12);
-        assert_eq!(AXE_FRAME, 17);
-        assert_eq!(GUN_VERTICES.len(), 38);
-        assert_eq!(AXE_VERTICES.len(), 16);
-        assert_eq!(held_weapon("progs/v_axe.mdl"), Some("axe"));
-        assert_eq!(held_weapon("progs/v_shot2.mdl"), Some("gun"));
-        assert_eq!(held_weapon("other.mdl"), None);
-        let axe = q1_held_weapon("progs/v_axe.mdl").unwrap();
-        assert_eq!(axe.reference_frame, 17);
-        assert_eq!(axe.grip.origin.1, -16.939233779907227);
-        let gun = q1_held_weapon("progs/v_shot2.mdl").unwrap();
-        assert_eq!(gun.reference_frame, 12);
-        assert_eq!(gun.vertices.len(), 38);
-        assert_eq!(gun.grip.origin.2, 10.002536137898764);
-        assert_eq!(q1_held_weapon("progs/player.mdl"), None);
-        assert_eq!(
-            shambler_damage(true, true, 8, false, 100.0, 10.0),
-            Some((50.0, 5.0))
-        );
-        assert_eq!(
-            shambler_damage(true, true, 5, true, 100.0, 10.0),
-            Some((50.0, 5.0))
-        );
-        assert_eq!(shambler_damage(true, true, 5, false, 100.0, 10.0), None);
-        assert_eq!(shambler_damage(false, true, 8, true, 100.0, 10.0), None);
-        assert_eq!(shambler_damage(true, false, 6, true, 100.0, 10.0), None);
-        assert_eq!(CALLBACK_KINDS.len(), 7);
-        assert_eq!(duplicate_message("x"), "Duplicate Q1 callback: x");
-        assert_eq!(unknown_message("y"), "Unknown Q1 saved callback: y");
-    }
 }

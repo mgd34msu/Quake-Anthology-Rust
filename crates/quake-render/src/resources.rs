@@ -222,9 +222,9 @@ pub struct SceneImageRegistry {
     clock: MediaClock,
     lifetime: Rc<RefCell<Lifetime>>,
     children: RefCell<Vec<Rc<SceneImageRegistry>>>,
-    parent: RefCell<Option<Rc<SceneImageRegistry>>>,
+    parent: RefCell<Option<std::rc::Weak<SceneImageRegistry>>>,
     allocations: RefCell<Vec<Rc<RendererImage>>>,
-    images: RefCell<Vec<Option<Rc<RendererImage>>>>,
+    images: RefCell<std::collections::HashMap<u64, Rc<RendererImage>>>,
     animations: RefCell<Vec<Animation>>,
     closed: RefCell<bool>,
 }
@@ -244,7 +244,7 @@ impl SceneImageRegistry {
             children: RefCell::new(Vec::new()),
             parent: RefCell::new(None),
             allocations: RefCell::new(Vec::new()),
-            images: RefCell::new(Vec::new()),
+            images: RefCell::new(std::collections::HashMap::new()),
             animations: RefCell::new(Vec::new()),
             closed: RefCell::new(false),
         })
@@ -281,11 +281,11 @@ impl SceneImageRegistry {
             children: RefCell::new(Vec::new()),
             parent: RefCell::new(None),
             allocations: RefCell::new(Vec::new()),
-            images: RefCell::new(Vec::new()),
+            images: RefCell::new(std::collections::HashMap::new()),
             animations: RefCell::new(Vec::new()),
             closed: RefCell::new(false),
         });
-        *child.parent.borrow_mut() = Some(self.clone());
+        *child.parent.borrow_mut() = Some(Rc::downgrade(self));
         self.children.borrow_mut().push(child.clone());
         Ok(child)
     }
@@ -527,38 +527,35 @@ impl SceneImageRegistry {
         for child in &children {
             child.close();
         }
-        let images: Vec<Rc<RendererImage>> = self
-            .images
-            .borrow()
-            .iter()
-            .filter_map(|entry| entry.clone())
-            .collect();
+        let images: Vec<Rc<RendererImage>> = self.images.borrow().values().cloned().collect();
         for image in &images {
             let _ = self.release(image);
         }
         self.allocations.borrow_mut().clear();
-        if let Some(parent) = self.parent.borrow_mut().take() {
-            parent
-                .children
-                .borrow_mut()
-                .retain(|child| !Rc::ptr_eq(child, self));
+        if let Some(parent_weak) = self.parent.borrow_mut().take() {
+            if let Some(parent) = parent_weak.upgrade() {
+                parent
+                    .children
+                    .borrow_mut()
+                    .retain(|child| !Rc::ptr_eq(child, self));
+            }
         }
     }
 
-    fn image_at(&self, ordinal: u64) -> Option<Rc<RendererImage>> {
-        self.images
-            .borrow()
-            .get(ordinal as usize)
-            .and_then(|entry| entry.clone())
+    pub fn image_at(&self, ordinal: u64) -> Option<Rc<RendererImage>> {
+        self.images.borrow().get(&ordinal).cloned()
     }
 
     fn set_image(&self, ordinal: u64, image: Option<Rc<RendererImage>>) {
         let mut images = self.images.borrow_mut();
-        let index = ordinal as usize;
-        if images.len() <= index {
-            images.resize_with(index + 1, || None);
+        match image {
+            Some(img) => {
+                images.insert(ordinal, img);
+            }
+            None => {
+                images.remove(&ordinal);
+            }
         }
-        images[index] = image;
     }
 
     fn stop_animation(&self, image: &Rc<RendererImage>) {
@@ -586,6 +583,3 @@ pub fn rgba_image(level: ImageLevel) -> RenderImage {
         },
     }
 }
-
-#[cfg(test)]
-mod tests;

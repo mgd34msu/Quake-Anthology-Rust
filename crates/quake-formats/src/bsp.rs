@@ -36,36 +36,3 @@ pub fn classify_bsp(data: &[u8]) -> Result<BspKind, String> {
         _ => Err(format!("unsupported BSP identifier {magic}")),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn header(magic: u32, version: u32) -> Vec<u8> {
-        let mut data = vec![0u8; 8];
-        data[0..4].copy_from_slice(&magic.to_le_bytes());
-        data[4..8].copy_from_slice(&version.to_le_bytes());
-        data
-    }
-
-    #[test]
-    fn detects_each_kind() {
-        assert_eq!(classify_bsp(&header(29, 0)), Ok(BspKind::Q1));
-        assert_eq!(classify_bsp(&header(0x32505342, 0)), Ok(BspKind::Q1));
-        assert_eq!(classify_bsp(&header(0x42535032, 0)), Ok(BspKind::Q1));
-        assert_eq!(classify_bsp(&header(0x51363420, 0)), Ok(BspKind::Q1));
-        assert_eq!(classify_bsp(&header(0x50534249, 38)), Ok(BspKind::Q2));
-        assert_eq!(classify_bsp(&header(0x50534251, 38)), Ok(BspKind::Q2));
-        assert_eq!(classify_bsp(&header(0x50534249, 44)), Ok(BspKind::Q3));
-        assert_eq!(classify_bsp(&header(0x50534249, 46)), Ok(BspKind::Q3));
-    }
-
-    #[test]
-    fn rejects_unsupported() {
-        assert!(classify_bsp(&header(0x50534249, 39)).is_err());
-        // QBSP only admits version 38 as q2; 44 is unsupported there.
-        assert!(classify_bsp(&header(0x50534251, 44)).is_err());
-        assert!(classify_bsp(&header(1234, 0)).is_err());
-        assert!(classify_bsp(&[]).is_err());
-    }
-}

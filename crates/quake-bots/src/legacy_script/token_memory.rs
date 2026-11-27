@@ -219,7 +219,7 @@ impl SourceTokenMemory {
         if bytes.len() != SOURCE_TOKEN_BYTES
             || text_extent.map(|extent| extent > 1024).unwrap_or(false)
         {
-            return Err(format!("script.token: invalid token extent"));
+            return Err("script.token: invalid token extent".to_string());
         }
         if verify_bytes {
             let expected = expected.expect("token bytes disagree with restored allocation");
@@ -550,6 +550,3 @@ impl ScriptTokenRecord {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

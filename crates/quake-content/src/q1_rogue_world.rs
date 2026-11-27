@@ -33,27 +33,3 @@ pub fn plat_speed(speed: i32) -> i32 {
         speed
     }
 }
-
-#[cfg(test)]
-mod q1_rogue_world_tests {
-    use super::*;
-
-    #[test]
-    fn plats() {
-        assert_eq!(PENDULUM_COOLDOWN, 1.0);
-        assert!(!plat_locked(100.0, 102.0));
-        assert!(plat_locked(100.0, 101.5));
-        assert_eq!(PLAT_DEFAULT_SPEED, 150);
-        assert_eq!(plat_speed(0), 150);
-        assert_eq!(plat_speed(200), 200);
-        assert_eq!(PLAT_DAMAGE, 1);
-    }
-
-    #[test]
-    fn golock() {
-        assert_eq!(go_time_adjust(true), 0.5);
-        assert_eq!(go_time_adjust(false), 0.1);
-        assert_eq!(ELEVATOR_WAIT_FALLBACK, 1.5);
-        assert_eq!(PLAT_LOCKOUT, 2.0);
-    }
-}

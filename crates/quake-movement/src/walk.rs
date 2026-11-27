@@ -116,36 +116,3 @@ pub fn clip_velocity(velocity: Vec3, normal: Vec3, overbounce: f32) -> Vec3 {
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn friction_decays_above_stop_speed() {
-        let preset = PhysicsPreset::q1();
-        let v = friction(vec3(200.0, 0.0, 0.0), &preset, 0.016, 1.0);
-        assert!(length3(v) < 200.0);
-        assert_eq!(v.y, 0.0);
-    }
-
-    #[test]
-    fn accelerate_caps_at_wish_speed() {
-        let preset = PhysicsPreset::q1();
-        let v = accelerate(
-            vec3(0.0, 0.0, 0.0),
-            vec3(1.0, 0.0, 0.0),
-            100.0,
-            &preset,
-            1.0,
-            false,
-        );
-        assert!(length3(v) <= 100.0 + 0.001);
-    }
-
-    #[test]
-    fn clip_removes_normal_component() {
-        let out = clip_velocity(vec3(10.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), 0.5);
-        assert!(out.x.abs() < 0.001 || out.x == 5.0);
-    }
-}

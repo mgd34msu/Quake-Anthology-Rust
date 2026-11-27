@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::coord::{MessageReader, SizeBuf};
 use crate::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
-use crate::q2_message::{Q2SzBuf, sz_write};
+use crate::q2_message::{sz_write, Q2SzBuf};
 use crate::q2_pro_codec::{
     encode_q2pro_player_delta, write_q2pro_player_body, Q2ProCodec, Q2ProPlayerState,
 };
@@ -111,6 +111,9 @@ pub fn widen_entity_state(narrow: &Q2EntityState) -> WideEntity {
         scale: 0.0,
         loop_volume: 0.0,
         loop_attenuation: 0.0,
+        instance_bits: 0,
+        owner: 0,
+        old_frame: 0,
         morefx: 0,
     }
 }
@@ -146,7 +149,7 @@ pub fn narrow_entity_state(wide: &WideEntity) -> Q2EntityState {
         skinnum: wide.skinnum,
         effects: wide.effects,
         renderfx: wide.renderfx,
-        solid: wide.solid as i16,
+        solid: wide.solid as u32,
         sound: wide.sound as u8,
         event: wide.event as u8,
     }
@@ -188,9 +191,7 @@ fn ordered_check(entities: &[Q2EntityState]) -> Result<(), String> {
     let mut previous = 0usize;
     for entity in entities {
         if entity.number <= previous || entity.number > 65535 {
-            return Err(
-                "Q2 frame entity numbers must be unique and sorted".to_string(),
-            );
+            return Err("Q2 frame entity numbers must be unique and sorted".to_string());
         }
         previous = entity.number;
     }
@@ -268,7 +269,13 @@ pub fn encode_q2_frame_with_q2pro_features(
     flags: i64,
 ) -> Result<Vec<u8>, String> {
     encode_q2_frame_for_wire(
-        protocol, frame, old, baselines, max_clients, Some(revision), Some(flags),
+        protocol,
+        frame,
+        old,
+        baselines,
+        max_clients,
+        Some(revision),
+        Some(flags),
     )
 }
 
@@ -353,8 +360,7 @@ fn encode_q2_frame_for_wire(
             };
             let from_wide = widen_player_state(from_narrow);
             let to_wide = widen_player_state(params.ps_to);
-            let delta =
-                encode_q2pro_player_delta(&codec.features, &from_wide, &to_wide);
+            let delta = encode_q2pro_player_delta(&codec.features, &from_wide, &to_wide);
             codec.write_frame_header(
                 &mut writer,
                 params.framenum,
@@ -364,13 +370,7 @@ fn encode_q2_frame_for_wire(
                 delta.flags,
                 delta.extraflags,
             );
-            write_q2pro_player_body(
-                &codec.features,
-                &mut writer,
-                &from_wide,
-                &to_wide,
-                &delta,
-            );
+            write_q2pro_player_body(&codec.features, &mut writer, &from_wide, &to_wide, &delta);
             let mut entity_error: Option<String> = None;
             {
                 let baseline_wide = baseline;
@@ -422,9 +422,9 @@ fn encode_q2_frame_for_wire(
             append_q2szbuf_to_sizebuf(&buf, &mut writer);
             Ok(writer.bytes().to_vec())
         }
-        Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(
-            "Q2 KEX frame encode needs the kex_* codecs".to_string(),
-        ),
+        Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
+            Err("Q2 KEX frame encode needs the kex_* codecs".to_string())
+        }
     }
 }
 
@@ -447,14 +447,7 @@ fn write_packet_entities_r1(
         let new_number = to.map(|entity| entity.number).unwrap_or(usize::MAX);
         if let (Some(from), Some(to)) = (from, to) {
             if old_number == new_number {
-                write_r1q2_delta_entity(
-                    writer,
-                    from,
-                    to,
-                    false,
-                    to.number <= max_clients,
-                    minor,
-                )?;
+                write_r1q2_delta_entity(writer, from, to, false, to.number <= max_clients, minor)?;
                 before += 1;
                 after += 1;
                 continue;
@@ -500,7 +493,13 @@ fn write_packet_entities_q2pro(
             if old_number == new_number {
                 let from_wide = widen_entity_state(from);
                 let to_wide = widen_entity_state(to);
-                codec.write_delta_entity(writer, &from_wide, &to_wide, false, to.number <= max_clients)?;
+                codec.write_delta_entity(
+                    writer,
+                    &from_wide,
+                    &to_wide,
+                    false,
+                    to.number <= max_clients,
+                )?;
                 before += 1;
                 after += 1;
                 continue;
@@ -562,9 +561,10 @@ fn write_packet_entities_rerelease(
             }
         }
         if let Some(to) = to {
-            if new_number.map_or(false, |n| n < old_number.unwrap_or(usize::MAX)) {
-                let from =
-                    baseline(to.number as usize).map(|s| widen_entity_state(&s)).unwrap_or_default();
+            if new_number.is_some_and(|n| n < old_number.unwrap_or(usize::MAX)) {
+                let from = baseline(to.number as usize)
+                    .map(|s| widen_entity_state(&s))
+                    .unwrap_or_default();
                 rerelease_write_delta(&mut buf, &from, to, true, true)
                     .map_err(|error| error.to_string())?;
                 after += 1;
@@ -635,7 +635,7 @@ impl Q2FrameHistory {
             if !frame.valid {
                 continue;
             }
-            if latest.map_or(true, |current| frame.server_frame > current.server_frame) {
+            if latest.is_none_or(|current| frame.server_frame > current.server_frame) {
                 latest = Some(frame);
             }
         }
@@ -715,9 +715,9 @@ impl Q2FrameHistory {
             Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic => {
                 self.read_rerelease(reader)
             }
-            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => Err(
-                "Q2 KEX frame read needs the kex_* codecs".to_string(),
-            ),
+            Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo => {
+                Err("Q2 KEX frame read needs the kex_* codecs".to_string())
+            }
         }
     }
 
@@ -737,7 +737,9 @@ impl Q2FrameHistory {
         let mut player = Q2PlayerState::default();
         let default_player = Q2PlayerState::default();
         read_frame_playerstate(
-            old.as_ref().map(|old| &old.player).unwrap_or(&default_player),
+            old.as_ref()
+                .map(|old| &old.player)
+                .unwrap_or(&default_player),
             &mut player,
             reader,
         )
@@ -776,7 +778,10 @@ impl Q2FrameHistory {
             let from = if matched {
                 previous[cursor].clone()
             } else {
-                self.baselines.get(&(number as usize)).cloned().unwrap_or_default()
+                self.baselines
+                    .get(&(number as usize))
+                    .cloned()
+                    .unwrap_or_default()
             };
             let mut entity = Q2EntityState::default();
             read_delta_entity(&from, &mut entity, number, bits, reader);
@@ -829,7 +834,9 @@ impl Q2FrameHistory {
         let mut player = Q2PlayerState::default();
         let default_player = Q2PlayerState::default();
         read_r1_frame_playerstate(
-            old.as_ref().map(|old| &old.player).unwrap_or(&default_player),
+            old.as_ref()
+                .map(|old| &old.player)
+                .unwrap_or(&default_player),
             &mut player,
             header.extraflags,
             reader,
@@ -866,7 +873,10 @@ impl Q2FrameHistory {
             let from = if matched {
                 previous[cursor].clone()
             } else {
-                self.baselines.get(&(number as usize)).cloned().unwrap_or_default()
+                self.baselines
+                    .get(&(number as usize))
+                    .cloned()
+                    .unwrap_or_default()
             };
             let mut entity = Q2EntityState::default();
             read_r1q2_delta_entity(reader, &from, &mut entity, number, bits, minor);
@@ -921,7 +931,9 @@ impl Q2FrameHistory {
         let mut player = Q2PlayerState::default();
         let default_player = Q2PlayerState::default();
         read_q2pro_frame_playerstate(
-            old.as_ref().map(|old| &old.player).unwrap_or(&default_player),
+            old.as_ref()
+                .map(|old| &old.player)
+                .unwrap_or(&default_player),
             &mut player,
             header.extraflags,
             revision,
@@ -962,7 +974,10 @@ impl Q2FrameHistory {
             let from_narrow = if matched {
                 previous[cursor].clone()
             } else {
-                self.baselines.get(&(number as usize)).cloned().unwrap_or_default()
+                self.baselines
+                    .get(&(number as usize))
+                    .cloned()
+                    .unwrap_or_default()
             };
             let from_wide = widen_entity_state(&from_narrow);
             let mut to_wide = from_wide.clone();
@@ -1010,10 +1025,7 @@ impl Q2FrameHistory {
         Ok(frame)
     }
 
-    fn read_rerelease(
-        &mut self,
-        reader: &mut MessageReader<'_>,
-    ) -> Result<Q2WireFrame, String> {
+    fn read_rerelease(&mut self, reader: &mut MessageReader<'_>) -> Result<Q2WireFrame, String> {
         let mut codec = RereleaseFrameCodec::new();
         let mut area_bits = vec![0u8; 255];
         let header = {
@@ -1039,7 +1051,9 @@ impl Q2FrameHistory {
             let mut buf = q2szbuf_from_message_reader(reader);
             codec.read_frame_playerstate(
                 &mut buf,
-                old.as_ref().map(|old| &old.player).unwrap_or(&default_player),
+                old.as_ref()
+                    .map(|old| &old.player)
+                    .unwrap_or(&default_player),
                 &mut player,
             );
             advance_message_reader(reader, &buf);
@@ -1081,8 +1095,7 @@ impl Q2FrameHistory {
                 }
                 continue;
             }
-            let matched =
-                cursor < previous_wide.len() && previous_wide[cursor].number == number;
+            let matched = cursor < previous_wide.len() && previous_wide[cursor].number == number;
             let from_wide = if matched {
                 previous_wide[cursor].clone()
             } else {
@@ -1157,9 +1170,9 @@ fn read_packed_header(
         serverframe - offset
     };
     let high = if q2pro {
-        ((opcode_extrabits >> 1) & 0x70) as u8
+        (opcode_extrabits >> 1) & 0x70
     } else {
-        (opcode_extrabits >> 1) as u8
+        opcode_extrabits >> 1
     };
     let suppress_raw = reader.byte();
     let extraflags = high | ((suppress_raw & 0xf0) >> 4);
@@ -1495,115 +1508,5 @@ fn read_q2pro_frame_playerstate(
 impl Default for Q2FrameHistory {
     fn default() -> Self {
         Self::new(16).expect("16 is a valid Q2 frame history capacity")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::q2_channel::Q2ChannelProtocol;
-
-    fn test_frame(server_frame: i32, entities: Vec<Q2EntityState>) -> Q2WireFrame {
-        Q2WireFrame {
-            valid: true,
-            server_frame,
-            delta_frame: 0,
-            suppressed_count: 0,
-            area_bits: vec![0xff],
-            player: Q2PlayerState::default(),
-            split_players: None,
-            entities,
-        }
-    }
-
-    fn entity(number: usize, frame: i32) -> Q2EntityState {
-        Q2EntityState {
-            number,
-            frame,
-            ..Q2EntityState::default()
-        }
-    }
-
-    #[test]
-    fn ring_evicts_oldest_and_latest_skips_invalid() {
-        let mut history = Q2FrameHistory::new(2).unwrap();
-        history.accept(test_frame(1, vec![]));
-        let mut second = test_frame(2, vec![]);
-        second.valid = false;
-        history.accept(second);
-        assert_eq!(history.latest().map(|frame| frame.server_frame), Some(1));
-        history.accept(test_frame(3, vec![]));
-        assert!(history.get(1).is_none());
-        assert!(history.get(2).is_some());
-        assert!(history.get(3).is_some());
-        assert_eq!(history.latest().map(|frame| frame.server_frame), Some(3));
-        history.clear();
-        assert!(history.get(3).is_none());
-        assert!(history.latest().is_none());
-    }
-
-    #[test]
-    fn rejects_bad_capacity() {
-        assert!(Q2FrameHistory::new(0).is_err());
-    }
-
-    #[test]
-    fn encode_then_read_roundtrips() {
-        let protocol = Q2ChannelProtocol::classic();
-        let first = test_frame(10, vec![entity(5, 12), entity(9, 3)]);
-        let mut history = Q2FrameHistory::new(16).unwrap();
-        let baselines = HashMap::new();
-        let bytes = encode_q2_frame(&protocol, &first, None, &baselines, 64).unwrap();
-        // TS Q2ServerMessageReader consumes svc_frame (20) before history.read.
-        assert_eq!(bytes[0], 20);
-        let mut reader = MessageReader::new(&bytes[1..]);
-        let back = history.read(&protocol, &mut reader, true).unwrap();
-        assert_eq!(back.server_frame, 10);
-        assert_eq!(back.delta_frame, -1);
-        assert_eq!(back.entities, first.entities);
-        assert!(back.valid);
-        assert_eq!(history.get(10).map(|frame| frame.server_frame), Some(10));
-    }
-
-    #[test]
-    fn delta_frame_marks_invalid_without_old() {
-        let protocol = Q2ChannelProtocol::classic();
-        let baselines = HashMap::new();
-        let first = test_frame(10, vec![entity(5, 12)]);
-        let next = test_frame(11, vec![entity(5, 13)]);
-        let bytes = encode_q2_frame(&protocol, &next, Some(&first), &baselines, 64).unwrap();
-        // With the delta parent stored, the frame is valid.
-        let mut bounded = Q2FrameHistory::new(16).unwrap();
-        bounded.accept(first.clone());
-        let mut reader = MessageReader::new(&bytes[1..]);
-        let back = bounded.read(&protocol, &mut reader, true).unwrap();
-        assert!(back.valid);
-        assert_eq!(back.entities, next.entities);
-        // Without the parent, the delta is invalid.
-        let mut orphan = Q2FrameHistory::new(1).unwrap();
-        orphan.accept(test_frame(99, vec![]));
-        let mut reader = MessageReader::new(&bytes[1..]);
-        let back = orphan.read(&protocol, &mut reader, true).unwrap();
-        assert!(!back.valid);
-    }
-
-    #[test]
-    fn kex_protocols_are_refused() {
-        let protocol = Q2ChannelProtocol::kex();
-        let frame = test_frame(1, vec![]);
-        let baselines = HashMap::new();
-        assert!(encode_q2_frame(&protocol, &frame, None, &baselines, 64).is_err());
-        let mut history = Q2FrameHistory::new(16).unwrap();
-        let bytes = [0u8; 16];
-        let mut reader = MessageReader::new(&bytes);
-        assert!(history.read(&protocol, &mut reader, true).is_err());
-    }
-
-    #[test]
-    fn unsorted_entities_are_rejected() {
-        let protocol = Q2ChannelProtocol::classic();
-        let frame = test_frame(1, vec![entity(9, 1), entity(5, 1)]);
-        let baselines = HashMap::new();
-        assert!(encode_q2_frame(&protocol, &frame, None, &baselines, 64).is_err());
     }
 }

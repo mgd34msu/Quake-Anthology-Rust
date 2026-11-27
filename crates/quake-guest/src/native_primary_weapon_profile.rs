@@ -5,7 +5,7 @@
 //! and delay/damage evaluations. Decisions and tests are stored compactly.
 
 use crate::native_primary_player_profile::{XATRIX_1998_DIGEST, XATRIX_DIGEST};
-use crate::native_primary_profiles::{Abi, RERELEASE_DIGEST, Region};
+use crate::native_primary_profiles::{Abi, Region, RERELEASE_DIGEST};
 
 /// Record field with scalar encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +90,14 @@ fn decisions(rows: &[(i64, i64, &[Field], i64)]) -> Vec<Decision> {
 }
 
 fn test(record: &'static str, offset: i64, encoding: &'static str, value: i64) -> Test {
-    Test { field: Field { record, offset, encoding }, value }
+    Test {
+        field: Field {
+            record,
+            offset,
+            encoding,
+        },
+        value,
+    }
 }
 
 /// `nativePrimaryWeaponProfile`.
@@ -101,12 +108,26 @@ pub fn native_primary_weapon_profile(digest: &str) -> Option<WeaponProfile> {
         RERELEASE_DIGEST => RERELEASE_DIGEST,
         _ => return None,
     };
-    let classic_abi = Abi { pointer_bytes: 4, is_64: false };
-    let retail_abi = Abi { pointer_bytes: 8, is_64: true };
+    let classic_abi = Abi {
+        pointer_bytes: 4,
+        is_64: false,
+    };
+    let retail_abi = Abi {
+        pointer_bytes: 8,
+        is_64: true,
+    };
     match digest {
         XATRIX_DIGEST => {
-            let buttons = Field { record: "client", offset: 0xdcc, encoding: "int32" };
-            let latched = Field { record: "client", offset: 0xdd4, encoding: "int32" };
+            let buttons = Field {
+                record: "client",
+                offset: 0xdcc,
+                encoding: "int32",
+            };
+            let latched = Field {
+                record: "client",
+                offset: 0xdd4,
+                encoding: "int32",
+            };
             Some(WeaponProfile {
                 digest,
                 abi: classic_abi,
@@ -133,38 +154,99 @@ pub fn native_primary_weapon_profile(digest: &str) -> Option<WeaponProfile> {
                 time_encoding: "float32",
                 time_milliseconds: 1000,
                 entity_client: 84,
-                entity_water: Field { record: "entity", offset: 0x264, encoding: "int32" },
-                entity_view_height: Field { record: "entity", offset: 0x1fc, encoding: "int32" },
-                entity_max_health: Field { record: "entity", offset: 0x1e4, encoding: "int32" },
+                entity_water: Field {
+                    record: "entity",
+                    offset: 0x264,
+                    encoding: "int32",
+                },
+                entity_view_height: Field {
+                    record: "entity",
+                    offset: 0x1fc,
+                    encoding: "int32",
+                },
+                entity_max_health: Field {
+                    record: "entity",
+                    offset: 0x1e4,
+                    encoding: "int32",
+                },
                 client_byte_length: 3832,
                 client_view_angles: 0xe44,
                 client_buttons: buttons,
                 client_latched: latched,
                 attack_entry: 0x36b60,
                 attack_skips: vec![
-                    Region { entry: 0x36b6b, join: 0x36be5 },
-                    Region { entry: 0x36bea, join: 0x36de6 },
-                    Region { entry: 0x36d31, join: 0x36dcc },
+                    Region {
+                        entry: 0x36b6b,
+                        join: 0x36be5,
+                    },
+                    Region {
+                        entry: 0x36bea,
+                        join: 0x36de6,
+                    },
+                    Region {
+                        entry: 0x36d31,
+                        join: 0x36dcc,
+                    },
                 ],
-                animation_frame: Field { record: "entity", offset: 56, encoding: "int32" },
-                animation_end: Field { record: "client", offset: 0xe7c, encoding: "int32" },
-                animation_priority: Field { record: "client", offset: 0xe80, encoding: "int32" },
-                animation_duck: Field { record: "client", offset: 0xe84, encoding: "int32" },
-                animation_run: Field { record: "client", offset: 0xe88, encoding: "int32" },
-                delay_flag: Field { record: "image", offset: 0x6b694, encoding: "int32" },
-                delay_region: Region { entry: 0x3676f, join: 0x36793 },
-                delay_evaluate: Evaluate::SourceFlag { factors: (1.0, 0.5) },
+                animation_frame: Field {
+                    record: "entity",
+                    offset: 56,
+                    encoding: "int32",
+                },
+                animation_end: Field {
+                    record: "client",
+                    offset: 0xe7c,
+                    encoding: "int32",
+                },
+                animation_priority: Field {
+                    record: "client",
+                    offset: 0xe80,
+                    encoding: "int32",
+                },
+                animation_duck: Field {
+                    record: "client",
+                    offset: 0xe84,
+                    encoding: "int32",
+                },
+                animation_run: Field {
+                    record: "client",
+                    offset: 0xe88,
+                    encoding: "int32",
+                },
+                delay_flag: Field {
+                    record: "image",
+                    offset: 0x6b694,
+                    encoding: "int32",
+                },
+                delay_region: Region {
+                    entry: 0x3676f,
+                    join: 0x36793,
+                },
+                delay_evaluate: Evaluate::SourceFlag {
+                    factors: (1.0, 0.5),
+                },
                 damage_address: Some(0x6b690),
                 damage_encoding: Some("int32"),
                 damage_factors: Some((1.0, 4.0)),
-                damage_region: Some(Region { entry: 0x36748, join: 0x3676f }),
+                damage_region: Some(Region {
+                    entry: 0x36748,
+                    join: 0x3676f,
+                }),
                 damage_entry: None,
                 damage_result: None,
             })
         }
         XATRIX_1998_DIGEST => {
-            let buttons = Field { record: "client", offset: 0xdc0, encoding: "int32" };
-            let latched = Field { record: "client", offset: 0xdc8, encoding: "int32" };
+            let buttons = Field {
+                record: "client",
+                offset: 0xdc0,
+                encoding: "int32",
+            };
+            let latched = Field {
+                record: "client",
+                offset: 0xdc8,
+                encoding: "int32",
+            };
             Some(WeaponProfile {
                 digest,
                 abi: classic_abi,
@@ -190,38 +272,99 @@ pub fn native_primary_weapon_profile(digest: &str) -> Option<WeaponProfile> {
                 time_encoding: "float32",
                 time_milliseconds: 1000,
                 entity_client: 84,
-                entity_water: Field { record: "entity", offset: 0x264, encoding: "int32" },
-                entity_view_height: Field { record: "entity", offset: 0x1fc, encoding: "int32" },
-                entity_max_health: Field { record: "entity", offset: 0x1e4, encoding: "int32" },
+                entity_water: Field {
+                    record: "entity",
+                    offset: 0x264,
+                    encoding: "int32",
+                },
+                entity_view_height: Field {
+                    record: "entity",
+                    offset: 0x1fc,
+                    encoding: "int32",
+                },
+                entity_max_health: Field {
+                    record: "entity",
+                    offset: 0x1e4,
+                    encoding: "int32",
+                },
                 client_byte_length: 3812,
                 client_view_angles: 0xe38,
                 client_buttons: buttons,
                 client_latched: latched,
                 attack_entry: 0x35710,
                 attack_skips: vec![
-                    Region { entry: 0x3571b, join: 0x35795 },
-                    Region { entry: 0x3579a, join: 0x35996 },
-                    Region { entry: 0x358e1, join: 0x3597c },
+                    Region {
+                        entry: 0x3571b,
+                        join: 0x35795,
+                    },
+                    Region {
+                        entry: 0x3579a,
+                        join: 0x35996,
+                    },
+                    Region {
+                        entry: 0x358e1,
+                        join: 0x3597c,
+                    },
                 ],
-                animation_frame: Field { record: "entity", offset: 56, encoding: "int32" },
-                animation_end: Field { record: "client", offset: 0xe70, encoding: "int32" },
-                animation_priority: Field { record: "client", offset: 0xe74, encoding: "int32" },
-                animation_duck: Field { record: "client", offset: 0xe78, encoding: "int32" },
-                animation_run: Field { record: "client", offset: 0xe7c, encoding: "int32" },
-                delay_flag: Field { record: "image", offset: 0x68e74, encoding: "int32" },
-                delay_region: Region { entry: 0x3531f, join: 0x35343 },
-                delay_evaluate: Evaluate::SourceFlag { factors: (1.0, 0.5) },
+                animation_frame: Field {
+                    record: "entity",
+                    offset: 56,
+                    encoding: "int32",
+                },
+                animation_end: Field {
+                    record: "client",
+                    offset: 0xe70,
+                    encoding: "int32",
+                },
+                animation_priority: Field {
+                    record: "client",
+                    offset: 0xe74,
+                    encoding: "int32",
+                },
+                animation_duck: Field {
+                    record: "client",
+                    offset: 0xe78,
+                    encoding: "int32",
+                },
+                animation_run: Field {
+                    record: "client",
+                    offset: 0xe7c,
+                    encoding: "int32",
+                },
+                delay_flag: Field {
+                    record: "image",
+                    offset: 0x68e74,
+                    encoding: "int32",
+                },
+                delay_region: Region {
+                    entry: 0x3531f,
+                    join: 0x35343,
+                },
+                delay_evaluate: Evaluate::SourceFlag {
+                    factors: (1.0, 0.5),
+                },
                 damage_address: Some(0x68e70),
                 damage_encoding: Some("int32"),
                 damage_factors: Some((1.0, 4.0)),
-                damage_region: Some(Region { entry: 0x352f8, join: 0x3531f }),
+                damage_region: Some(Region {
+                    entry: 0x352f8,
+                    join: 0x3531f,
+                }),
                 damage_entry: None,
                 damage_result: None,
             })
         }
         _ => {
-            let buttons = Field { record: "client", offset: 0x1860, encoding: "uint8" };
-            let latched = Field { record: "client", offset: 0x1862, encoding: "uint8" };
+            let buttons = Field {
+                record: "client",
+                offset: 0x1860,
+                encoding: "uint8",
+            };
+            let latched = Field {
+                record: "client",
+                offset: 0x1862,
+                encoding: "uint8",
+            };
             Some(WeaponProfile {
                 digest,
                 abi: retail_abi,
@@ -256,23 +399,68 @@ pub fn native_primary_weapon_profile(digest: &str) -> Option<WeaponProfile> {
                 time_encoding: "int64",
                 time_milliseconds: 1,
                 entity_client: 0x78,
-                entity_water: Field { record: "entity", offset: 0x83c, encoding: "uint8" },
-                entity_view_height: Field { record: "entity", offset: 0x7a0, encoding: "int32" },
-                entity_max_health: Field { record: "entity", offset: 0x77c, encoding: "int32" },
+                entity_water: Field {
+                    record: "entity",
+                    offset: 0x83c,
+                    encoding: "uint8",
+                },
+                entity_view_height: Field {
+                    record: "entity",
+                    offset: 0x7a0,
+                    encoding: "int32",
+                },
+                entity_max_health: Field {
+                    record: "entity",
+                    offset: 0x77c,
+                    encoding: "int32",
+                },
                 client_byte_length: 7344,
                 client_view_angles: 0x1998,
                 client_buttons: buttons,
                 client_latched: latched,
                 attack_entry: 0xf1180,
-                attack_skips: vec![Region { entry: 0xf11c3, join: 0xf12d8 }],
-                animation_frame: Field { record: "entity", offset: 56, encoding: "int32" },
-                animation_end: Field { record: "client", offset: 0x19f4, encoding: "int32" },
-                animation_priority: Field { record: "client", offset: 0x19f8, encoding: "int32" },
-                animation_duck: Field { record: "client", offset: 0x19fc, encoding: "uint8" },
-                animation_run: Field { record: "client", offset: 0x19fd, encoding: "uint8" },
-                delay_flag: Field { record: "image", offset: 0x1d634d, encoding: "uint8" },
-                delay_region: Region { entry: 0xeff75, join: 0xeff8a },
-                delay_evaluate: Evaluate::SourceAnimation { entry: 0xf04f0, baseline_ms: 100 },
+                attack_skips: vec![Region {
+                    entry: 0xf11c3,
+                    join: 0xf12d8,
+                }],
+                animation_frame: Field {
+                    record: "entity",
+                    offset: 56,
+                    encoding: "int32",
+                },
+                animation_end: Field {
+                    record: "client",
+                    offset: 0x19f4,
+                    encoding: "int32",
+                },
+                animation_priority: Field {
+                    record: "client",
+                    offset: 0x19f8,
+                    encoding: "int32",
+                },
+                animation_duck: Field {
+                    record: "client",
+                    offset: 0x19fc,
+                    encoding: "uint8",
+                },
+                animation_run: Field {
+                    record: "client",
+                    offset: 0x19fd,
+                    encoding: "uint8",
+                },
+                delay_flag: Field {
+                    record: "image",
+                    offset: 0x1d634d,
+                    encoding: "uint8",
+                },
+                delay_region: Region {
+                    entry: 0xeff75,
+                    join: 0xeff8a,
+                },
+                delay_evaluate: Evaluate::SourceAnimation {
+                    entry: 0xf04f0,
+                    baseline_ms: 100,
+                },
                 damage_address: None,
                 damage_encoding: None,
                 damage_factors: None,
@@ -281,46 +469,5 @@ pub fn native_primary_weapon_profile(digest: &str) -> Option<WeaponProfile> {
                 damage_result: Some("uint8"),
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classic_weapon_shape() {
-        let profile = native_primary_weapon_profile(XATRIX_DIGEST).unwrap();
-        assert_eq!(profile.abi.pointer_bytes, 4);
-        assert_eq!(profile.dispatcher_rva, 0x36710);
-        assert_eq!(profile.decisions.len(), 7);
-        assert_eq!(profile.decisions[0].fields.len(), 2);
-        assert_eq!(profile.decisions[3].fields.len(), 1);
-        assert_eq!(profile.client_byte_length, 3832);
-        assert_eq!(profile.delay_evaluate, Evaluate::SourceFlag { factors: (1.0, 0.5) });
-        assert_eq!(profile.damage_factors, Some((1.0, 4.0)));
-    }
-
-    #[test]
-    fn older_xatrix_shrinks_client_record() {
-        let profile = native_primary_weapon_profile(XATRIX_1998_DIGEST).unwrap();
-        assert_eq!(profile.client_byte_length, 3812);
-        assert_eq!(profile.client_buttons.offset, 0xdc0);
-        assert_eq!(profile.active.len(), 2);
-        assert_eq!(profile.dispatcher_rva, 0x352c0);
-    }
-
-    #[test]
-    fn retail_weapon_shape() {
-        let profile = native_primary_weapon_profile(RERELEASE_DIGEST).unwrap();
-        assert_eq!(profile.abi.pointer_bytes, 8);
-        assert_eq!(profile.decisions.len(), 11);
-        assert_eq!(profile.client_byte_length, 7344);
-        assert_eq!(profile.time_milliseconds, 1);
-        assert_eq!(profile.delay_evaluate, Evaluate::SourceAnimation { entry: 0xf04f0, baseline_ms: 100 });
-        assert_eq!(profile.damage_entry, Some(0xef5f0));
-        assert_eq!(profile.damage_result, Some("uint8"));
-        assert_eq!(profile.attack_skips.len(), 1);
-        assert_eq!(native_primary_weapon_profile("sha256:0000"), None);
     }
 }

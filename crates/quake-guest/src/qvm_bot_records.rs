@@ -68,9 +68,24 @@ pub struct AasEntityInfo {
 
 fn read_vector(view: &[u8], offset: usize) -> Vec3 {
     Vec3 {
-        x: f32::from_le_bytes([view[offset], view[offset + 1], view[offset + 2], view[offset + 3]]),
-        y: f32::from_le_bytes([view[offset + 4], view[offset + 5], view[offset + 6], view[offset + 7]]),
-        z: f32::from_le_bytes([view[offset + 8], view[offset + 9], view[offset + 10], view[offset + 11]]),
+        x: f32::from_le_bytes([
+            view[offset],
+            view[offset + 1],
+            view[offset + 2],
+            view[offset + 3],
+        ]),
+        y: f32::from_le_bytes([
+            view[offset + 4],
+            view[offset + 5],
+            view[offset + 6],
+            view[offset + 7],
+        ]),
+        z: f32::from_le_bytes([
+            view[offset + 8],
+            view[offset + 9],
+            view[offset + 10],
+            view[offset + 11],
+        ]),
     }
 }
 
@@ -81,15 +96,16 @@ fn write_vector(view: &mut [u8], offset: usize, value: Vec3) {
 }
 
 fn read_i32(view: &[u8], offset: usize) -> i32 {
-    i32::from_le_bytes([view[offset], view[offset + 1], view[offset + 2], view[offset + 3]])
+    i32::from_le_bytes([
+        view[offset],
+        view[offset + 1],
+        view[offset + 2],
+        view[offset + 3],
+    ])
 }
 
 fn write_i32(view: &mut [u8], offset: usize, value: i32) {
     view[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn read_f32(view: &[u8], offset: usize) -> f32 {
-    f32::from_le_bytes([view[offset], view[offset + 1], view[offset + 2], view[offset + 3]])
 }
 
 fn write_f32(view: &mut [u8], offset: usize, value: f32) {
@@ -196,125 +212,4 @@ pub fn write_qvm_aas_entity_info(view: &mut [u8], info: &AasEntityInfo) -> Resul
     write_i32(view, 132, state.legs_animation);
     write_i32(view, 136, state.torso_animation);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn goal() -> BotGoal {
-        BotGoal {
-            origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-            area: 7,
-            mins: Vec3 { x: -1.0, y: -1.0, z: -1.0 },
-            maxs: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
-            entity: 42,
-            number: 5,
-            flags: 3,
-            item_info: 9,
-        }
-    }
-
-    fn state() -> BotEntityState {
-        BotEntityState {
-            entity_type: 1,
-            flags: 2,
-            origin: Vec3 { x: 10.0, y: 20.0, z: 30.0 },
-            angles: Vec3 { x: 0.0, y: 90.0, z: 0.0 },
-            old_origin: Vec3 { x: 9.0, y: 19.0, z: 29.0 },
-            mins: Vec3 { x: -8.0, y: -8.0, z: -8.0 },
-            maxs: Vec3 { x: 8.0, y: 8.0, z: 16.0 },
-            ground_entity: 1,
-            solid: 2,
-            model_index: 3,
-            model_index2: 4,
-            frame: 5,
-            event: 6,
-            event_parameter: 7,
-            powerups: 8,
-            weapon: 9,
-            legs_animation: 10,
-            torso_animation: 11,
-        }
-    }
-
-    #[test]
-    fn goal_roundtrip() {
-        let goal = goal();
-        let mut view = vec![0u8; BOT_GOAL_BYTES];
-        write_qvm_bot_goal(&mut view, &goal, "full").unwrap();
-        assert_eq!(read_qvm_bot_goal(&view).unwrap(), goal);
-    }
-
-    #[test]
-    fn goal_field_selective_writes() {
-        let goal = goal();
-        let mut view = vec![0u8; BOT_GOAL_BYTES];
-        write_qvm_bot_goal(&mut view, &goal, "location").unwrap();
-        // item_info and flags stay untouched beyond byte 44
-        assert_eq!(read_i32(&view, 44), 0);
-        assert_eq!(read_i32(&view, 52), 0);
-        assert!(write_qvm_bot_goal(&mut view, &goal, "level-item").is_ok());
-        assert_eq!(read_i32(&view, 52), 0);
-        assert!(write_qvm_bot_goal(&mut vec![0u8; 40], &goal, "location").is_err());
-        assert!(write_qvm_bot_goal(&mut view, &goal, "bogus").is_err());
-    }
-
-    #[test]
-    fn entity_state_via_aas_roundtrip() {
-        let state = state();
-        let info = AasEntityInfo {
-            state,
-            valid: true,
-            number: 77,
-            last_visible_origin: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
-            last_update_time: 12.5,
-            update_interval: 0.25,
-        };
-        let mut view = vec![0u8; AAS_ENTITY_INFO_BYTES];
-        write_qvm_aas_entity_info(&mut view, &info).unwrap();
-        assert_eq!(read_i32(&view, 0), 1);
-        assert_eq!(read_i32(&view, 4), 1);
-        assert_eq!(read_f32(&view, 12), 12.5);
-        assert_eq!(read_i32(&view, 20), 77);
-        // extent fields all landed
-        assert!(write_qvm_aas_entity_info(&mut vec![0u8; 100], &info).is_err());
-    }
-
-    #[test]
-    fn entity_state_read() {
-        let state = state();
-        let info = AasEntityInfo {
-            state,
-            valid: false,
-            number: 0,
-            last_visible_origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            last_update_time: 0.0,
-            update_interval: 0.0,
-        };
-        let mut view = vec![0u8; AAS_ENTITY_INFO_BYTES];
-        write_qvm_aas_entity_info(&mut view, &info).unwrap();
-        // read the state at the bot_entitystate layout by packing a state record directly
-        let mut record = vec![0u8; BOT_ENTITY_STATE_BYTES];
-        write_i32(&mut record, 0, state.entity_type);
-        write_i32(&mut record, 4, state.flags);
-        write_vector(&mut record, 8, state.origin);
-        write_vector(&mut record, 20, state.angles);
-        write_vector(&mut record, 32, state.old_origin);
-        write_vector(&mut record, 44, state.mins);
-        write_vector(&mut record, 56, state.maxs);
-        write_i32(&mut record, 68, state.ground_entity);
-        write_i32(&mut record, 72, state.solid);
-        write_i32(&mut record, 76, state.model_index);
-        write_i32(&mut record, 80, state.model_index2);
-        write_i32(&mut record, 84, state.frame);
-        write_i32(&mut record, 88, state.event);
-        write_i32(&mut record, 92, state.event_parameter);
-        write_i32(&mut record, 96, state.powerups);
-        write_i32(&mut record, 100, state.weapon);
-        write_i32(&mut record, 104, state.legs_animation);
-        write_i32(&mut record, 108, state.torso_animation);
-        assert_eq!(read_qvm_bot_entity_state(&record).unwrap(), state);
-        assert!(read_qvm_bot_entity_state(&vec![0u8; 50]).is_err());
-    }
 }

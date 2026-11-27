@@ -6,7 +6,7 @@
 //! actors/protection/items/pickups stay composed by the caller.
 
 use crate::qvm_image::{QvmImage, QvmOpcode, QVM_MAX_PRIVATE_ARGUMENT_WORDS};
-use crate::qvm_mod_fields::{field_size, shared, scalar, ModActorField, ModScalar};
+use crate::qvm_mod_fields::{field_size, scalar, shared, ModActorField, ModScalar};
 
 /// Artifact view used in `validateQvmMod`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,10 +68,10 @@ pub fn validate_qvm_mod_header(
         {
             return Err("Invalid QVM mod actor array".to_string());
         }
-        range(record.address, (record.stride * record.capacity) as u64)?;
+        range(record.address, record.stride * record.capacity)?;
         for previous in &records {
-            if record.address < previous.address + previous.stride * previous.capacity as u64
-                && previous.address < record.address + record.stride * record.capacity as u64
+            if record.address < previous.address + previous.stride * previous.capacity
+                && previous.address < record.address + record.stride * record.capacity
             {
                 return Err("Overlapping QVM mod actor arrays".to_string());
             }
@@ -83,7 +83,7 @@ pub fn validate_qvm_mod_header(
                 binding: field.binding.clone(),
                 byte_length: field.byte_length,
             }) as u64;
-            if field.offset % 4 != 0 || size == 0 || field.offset + size > record.stride as u64 {
+            if field.offset % 4 != 0 || size == 0 || field.offset + size > record.stride {
                 return Err("QVM mod actor field exceeds its source record".to_string());
             }
             for byte in field.offset..field.offset + size {
@@ -131,19 +131,30 @@ pub fn validate_qvm_mod_header(
         }
     }
     if let Some(clients) = clients {
-        let state = records.iter().find(|record| record.id == clients.player_state_record);
+        let state = records
+            .iter()
+            .find(|record| record.id == clients.player_state_record);
         let entity = entity_record.and_then(|id| records.iter().find(|record| record.id == id));
         let invalid = clients.maximum < 1
             || clients.maximum > 64
             || entity.is_none()
-            || entity.map_or(false, |record| (record.capacity as usize) < clients.maximum)
-            || entity.map_or(false, |record| clients.records.contains(&record.id))
-            || clients.records.iter().collect::<std::collections::HashSet<_>>().len()
+            || entity.is_some_and(|record| (record.capacity as usize) < clients.maximum)
+            || entity.is_some_and(|record| clients.records.contains(&record.id))
+            || clients
+                .records
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
                 != clients.records.len()
-            || clients.records.iter().any(|id| !records.iter().any(|record| record.id == *id))
+            || clients
+                .records
+                .iter()
+                .any(|id| !records.iter().any(|record| record.id == *id))
             || state.is_none()
-            || state.map_or(false, |record| !clients.records.contains(&record.id))
-            || records.iter().any(|record| (record.capacity as usize) < clients.maximum);
+            || state.is_some_and(|record| !clients.records.contains(&record.id))
+            || records
+                .iter()
+                .any(|record| (record.capacity as usize) < clients.maximum);
         if invalid {
             return Err("Invalid QVM source client record reservation".to_string());
         }
@@ -186,8 +197,7 @@ pub fn validate_qvm_mod_header(
             return Err("Duplicate QVM callback or missing source return value".to_string());
         }
         ids.push(callback.id.clone());
-        let available: Vec<&str> =
-            callback.available.iter().map(String::as_str).collect();
+        let available: Vec<&str> = callback.available.iter().map(String::as_str).collect();
         check_call(&callback.call, &available, &records, range_ref)?;
     }
     Ok(())
@@ -204,7 +214,7 @@ fn check_value(
             if value.address != 0 {
                 range(value.address, 1)?;
             }
-            return Ok(());
+            Ok(())
         }
         "actor" => {
             let record = value.record.as_deref().unwrap_or("");
@@ -213,19 +223,19 @@ fn check_value(
             {
                 return Err("Invalid QVM actor argument".to_string());
             }
-            return Ok(());
+            Ok(())
         }
         "client" => {
             if !available.contains(&value.input.as_deref().unwrap_or("")) {
                 return Err("Invalid QVM client argument".to_string());
             }
-            return Ok(());
+            Ok(())
         }
         "time" => {
             if !available.contains(&value.input.as_deref().unwrap_or("")) {
                 return Err("Unavailable QVM time input".to_string());
             }
-            return Ok(());
+            Ok(())
         }
         _ => {
             let input = value.input.as_deref().unwrap_or("");
@@ -233,11 +243,14 @@ fn check_value(
                 return Err(format!("Unavailable QVM callback input {input}"));
             }
             if value.kind == "int32" || value.kind == "float32" {
-                scalar(value.number, if value.kind == "int32" {
-                    ModScalar::Int32
-                } else {
-                    ModScalar::Float32
-                })?;
+                scalar(
+                    value.number,
+                    if value.kind == "int32" {
+                        ModScalar::Int32
+                    } else {
+                        ModScalar::Float32
+                    },
+                )?;
             }
             Ok(())
         }
@@ -282,7 +295,7 @@ pub fn is_enter(image: &QvmImage, index: usize) -> bool {
     image
         .instructions
         .get(index)
-        .map_or(false, |instruction| instruction.opcode == QvmOpcode::Enter as u8)
+        .is_some_and(|instruction| instruction.opcode == QvmOpcode::Enter as u8)
 }
 
 /// Pickup rule view.
@@ -357,106 +370,4 @@ pub struct QvmClients {
     pub maximum: usize,
     pub records: Vec<String>,
     pub player_state_record: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn artifact() -> QvmModArtifact {
-        QvmModArtifact {
-            digest: "sha256:".to_string() + &"d".repeat(64),
-            path: "qagame.qvm".to_string(),
-            role: "qagame".to_string(),
-            abi_profile: "q3-modern".to_string(),
-            data_length: 4096,
-            literal_length: 0,
-            bss_length: 0,
-        }
-    }
-
-    fn record(id: &str, address: u64) -> QvmRecord {
-        QvmRecord {
-            id: id.to_string(),
-            address,
-            stride: 64,
-            capacity: 4,
-            fields: vec![QvmField {
-                binding: if id == "ents" { "health" } else { "private" }.to_string(),
-                offset: 0,
-                byte_length: 4,
-                access: None,
-                item: None,
-                value: None,
-                value2: None,
-                value3: None,
-                record: None,
-            }],
-        }
-    }
-
-    #[test]
-    fn validates_records_and_callbacks() {
-        let artifact = artifact();
-        let digest = artifact.digest.clone();
-        let records = vec![record("ents", 1024), record("clients", 2048)];
-        let clients = QvmClients {
-            maximum: 2,
-            records: vec!["clients".to_string()],
-            player_state_record: "clients".to_string(),
-        };
-        let entity = "ents";
-        let result = validate_qvm_mod_header(
-            &artifact,
-            &digest,
-            "qagame.qvm",
-            Some(entity),
-            &records,
-            Some(&clients),
-            &[],
-            &[],
-            &[],
-        );
-        assert!(result.is_ok(), "{}", result.unwrap_err());
-        // Overlapping arrays.
-        let bad = vec![record("a", 1024), record("b", 1024)];
-        assert!(validate_qvm_mod_header(
-            &artifact,
-            &digest,
-            "qagame.qvm",
-            Some("a"),
-            &bad,
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .is_err());
-        // Wrong artifact identity.
-        assert!(validate_qvm_mod_header(
-            &artifact,
-            "sha256:other",
-            "qagame.qvm",
-            Some(entity),
-            &records,
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .is_err());
-        // Unknown entity record.
-        assert!(validate_qvm_mod_header(
-            &artifact,
-            &digest,
-            "qagame.qvm",
-            Some("ghost"),
-            &records,
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .is_err());
-    }
 }

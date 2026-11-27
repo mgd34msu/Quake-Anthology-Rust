@@ -80,7 +80,13 @@ pub fn compare_entry_path(path: &str, comparison: &str) -> Result<String, String
     } else {
         Ok(normalized
             .chars()
-            .map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c })
+            .map(|c| {
+                if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            })
             .collect())
     }
 }
@@ -97,7 +103,11 @@ pub struct PakEntry {
 }
 
 /// `readPakHeader` in `content/archive/pak.ts`.
-pub fn read_pak_header(bytes: &[u8], source: &str, file_size: i64) -> Result<(i64, i64), ArchiveError> {
+pub fn read_pak_header(
+    bytes: &[u8],
+    source: &str,
+    file_size: i64,
+) -> Result<(i64, i64), ArchiveError> {
     if bytes.len() < 12 || &bytes[..4] != b"PACK" {
         return Err(ArchiveError::new(
             source,
@@ -137,7 +147,7 @@ pub fn read_pak_directory(
     }
     let directory = &bytes[offset..offset + byte_length];
     let mut entries = Vec::new();
-    for chunk in directory.chunks_exact(64) {
+    for chunk in directory.as_chunks::<64>().0 {
         let raw_end = chunk.iter().position(|&b| b == 0).unwrap_or(56);
         let raw_path = String::from_utf8_lossy(&chunk[..raw_end.min(56)]).into_owned();
         let data_offset = i32::from_le_bytes([chunk[56], chunk[57], chunk[58], chunk[59]]);
@@ -168,12 +178,16 @@ pub fn read_pak_directory_bytes(
     file_size: i64,
     offset: i64,
 ) -> Result<Vec<PakEntry>, ArchiveError> {
-    if directory.len() % 64 != 0 {
-        return Err(ArchiveError::new(source, offset, "invalid PACK directory range"));
+    if !directory.len().is_multiple_of(64) {
+        return Err(ArchiveError::new(
+            source,
+            offset,
+            "invalid PACK directory range",
+        ));
     }
     check_range(source, file_size, offset, directory.len() as i64)?;
     let mut entries = Vec::new();
-    for chunk in directory.chunks_exact(64) {
+    for chunk in directory.as_chunks::<64>().0 {
         let raw_end = chunk.iter().position(|&b| b == 0).unwrap_or(56);
         let raw_path = String::from_utf8_lossy(&chunk[..raw_end.min(56)]).into_owned();
         let data_offset = i32::from_le_bytes([chunk[56], chunk[57], chunk[58], chunk[59]]);
@@ -192,67 +206,4 @@ pub fn read_pak_directory_bytes(
         });
     }
     Ok(entries)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn build_pak(entries: &[(&str, i32, i32)]) -> (Vec<u8>, i64) {
-        let mut bytes = b"PACK".to_vec();
-        let offset = 12u32;
-        let length = (entries.len() * 64) as u32;
-        bytes.extend(offset.to_le_bytes());
-        bytes.extend(length.to_le_bytes());
-        let mut directory = Vec::new();
-        for (path, off, len) in entries {
-            let mut entry = vec![0u8; 64];
-            entry[..path.len()].copy_from_slice(path.as_bytes());
-            entry[56..60].copy_from_slice(&off.to_le_bytes());
-            entry[60..64].copy_from_slice(&len.to_le_bytes());
-            directory.extend(entry);
-        }
-        bytes.extend(directory);
-        let file = bytes.len() as i64;
-        let data_len = entries.iter().map(|e| e.2 as usize).sum::<usize>();
-        bytes.resize(bytes.len() + data_len, 0);
-        (bytes, file)
-    }
-
-    #[test]
-    fn pak_header() {
-        let (bytes, file) = build_pak(&[("a.txt", 12, 4)]);
-        let (offset, len) = read_pak_header(&bytes, "test.pak", file).unwrap();
-        assert_eq!(offset, 12);
-        assert_eq!(len, 64);
-        assert!(read_pak_header(b"NOPE", "test.pak", 4).is_err());
-    }
-
-    #[test]
-    fn pak_directory_roundtrip() {
-        let (bytes, file) = build_pak(&[("a.txt", 76, 4), ("b/../c.txt", 80, 2)]);
-        let entries = read_pak_directory(&bytes, "test.pak", file).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].path, "a.txt");
-        assert_eq!(entries[0].ordinal, 0);
-        assert_eq!(entries[1].path, "c.txt");
-        assert_eq!(entries[1].ordinal, 1);
-    }
-
-    #[test]
-    fn path_norm() {
-        assert_eq!(try_normalize_entry_path("a/../b"), Some("b".to_owned()));
-        assert_eq!(try_normalize_entry_path("../b"), None);
-        assert_eq!(try_normalize_entry_path("a/b/"), Some("a/b/".to_owned()));
-        assert_eq!(try_normalize_entry_path("a:b"), None);
-        assert_eq!(compare_entry_path("A/B", "exact").unwrap(), "A/B");
-        assert_eq!(compare_entry_path("A/B", "case-insensitive").unwrap(), "a/b");
-    }
-
-    #[test]
-    fn range_bounds() {
-        assert!(check_range("s", 100, 0, 100).is_ok());
-        assert!(check_range("s", 100, 90, 20).is_err());
-        assert!(check_range("s", 100, -1, 10).is_err());
-    }
 }

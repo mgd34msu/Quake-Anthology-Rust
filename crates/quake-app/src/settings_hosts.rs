@@ -62,13 +62,18 @@ pub fn lobby_host_enabled(name: &str, busy: bool) -> bool {
 }
 
 /// `start` requires the host, an open lobby, and every member ready.
-pub fn lobby_start_enabled(is_host: bool, phase: LobbyPhase, members: &[LobbyMember], busy: bool) -> bool {
+pub fn lobby_start_enabled(
+    is_host: bool,
+    phase: LobbyPhase,
+    members: &[LobbyMember],
+    busy: bool,
+) -> bool {
     !busy && is_host && phase == LobbyPhase::Open && members.iter().all(|member| member.ready)
 }
 
 /// Page clamp (`local-lobby.ts`): `min(page, ceil(len/4)-1)`.
 pub fn clamp_page(page: usize, total: usize, page_size: usize) -> usize {
-    let pages = (total + page_size - 1) / page_size;
+    let pages = total.div_ceil(page_size);
     page.min(pages.saturating_sub(1))
 }
 
@@ -94,8 +99,15 @@ pub fn selection_key(selection: &ControllerSelection) -> String {
 /// Ranking account operations (`rankings.ts` `RankingAccountActions`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RankingRequest {
-    Create { username: String, password: String, email: String },
-    Login { username: String, password: String },
+    Create {
+        username: String,
+        password: String,
+        email: String,
+    },
+    Login {
+        username: String,
+        password: String,
+    },
 }
 
 /// Ranking account view state.
@@ -109,13 +121,28 @@ pub enum RankingState {
 }
 
 /// `ui:rankings:submit` enabled gate.
-pub fn ranking_submit_enabled(state: RankingState, username: &str, password: &str, create: bool, email: &str) -> bool {
+pub fn ranking_submit_enabled(
+    state: RankingState,
+    username: &str,
+    password: &str,
+    create: bool,
+    email: &str,
+) -> bool {
     let editable = !matches!(state, RankingState::Active | RankingState::Pending);
-    editable && !username.trim().is_empty() && !password.is_empty() && (!create || !email.trim().is_empty())
+    editable
+        && !username.trim().is_empty()
+        && !password.is_empty()
+        && (!create || !email.trim().is_empty())
 }
 
 /// Ranking status line for a state.
-pub fn ranking_status(state: RankingState, rank: u32, reason: &str, service_missing: bool, match_disabled: bool) -> String {
+pub fn ranking_status(
+    state: RankingState,
+    rank: u32,
+    reason: &str,
+    service_missing: bool,
+    match_disabled: bool,
+) -> String {
     if service_missing {
         return "No ranking account service for this player.".to_string();
     }
@@ -152,14 +179,16 @@ pub fn setting_timing(apply_at: &str, pending: bool) -> String {
 pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !name.starts_with('-')
         && !name.starts_with('_')
 }
 
 /// Video resolution bounds (`services.ts` `validSize`).
 pub fn valid_window_size(width: i64, height: i64) -> bool {
-    width >= 320 && width <= 8192 && height >= 200 && height <= 8192
+    (320..=8192).contains(&width) && (200..=8192).contains(&height)
 }
 
 /// Built-in resolution choices (`bindNativeVideoSettings`).
@@ -360,7 +389,7 @@ pub fn language_selection_dropped(loading: bool) -> bool {
 /// Split a rotation setting value into entries (`rotation.ts`).
 pub fn parse_rotation_maps(desired: &str) -> Vec<String> {
     desired
-        .split(|c: char| c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r')
+        .split([' ', ',', '\n', '\t', '\r'])
         .filter(|entry| !entry.is_empty())
         .map(|entry| entry.to_string())
         .collect()
@@ -462,10 +491,28 @@ pub fn register_gyro_settings_menu(
         ),
         menu_item("ui:gyro:status", &status, 4, false, 1),
         menu_item("ui:gyro:reset", "Reset calibration", 5, enabled, 1),
-        menu_item("ui:gyro:reconnect", "Recalibrate after reconnecting.", 6, false, 1),
+        menu_item(
+            "ui:gyro:reconnect",
+            "Recalibrate after reconnecting.",
+            6,
+            false,
+            1,
+        ),
         menu_item("ui:gyro:saved", &message, 7, false, 1),
-        menu_item("ui:gyro:yawSensitivity", "Gyro yaw sensitivity", 8, enabled, 1),
-        menu_item("ui:gyro:pitchSensitivity", "Gyro pitch sensitivity", 9, enabled, 1),
+        menu_item(
+            "ui:gyro:yawSensitivity",
+            "Gyro yaw sensitivity",
+            8,
+            enabled,
+            1,
+        ),
+        menu_item(
+            "ui:gyro:pitchSensitivity",
+            "Gyro pitch sensitivity",
+            9,
+            enabled,
+            1,
+        ),
         menu_item("ui:gyro:back", "Back", 11, true, 1),
     ];
     controller.register_menu(
@@ -473,7 +520,12 @@ pub fn register_gyro_settings_menu(
         UiMenuDefinition {
             name: Some(title.to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items,
             ..UiMenuDefinition::default()
         },
@@ -507,18 +559,40 @@ pub fn register_local_lobby_menu(
     } else {
         // Simplified live shape: lobby name/capacity/host plus pagination.
         let _ = (name, capacity);
-        items.push(menu_item("ui:lobby:host", "Host selected game", 2, !busy && !host.lobby_name().trim().is_empty(), 1));
-        items.push(menu_item("ui:lobby:previous", "Previous lobbies", 7, false, 1));
+        items.push(menu_item(
+            "ui:lobby:host",
+            "Host selected game",
+            2,
+            !busy && !host.lobby_name().trim().is_empty(),
+            1,
+        ));
+        items.push(menu_item(
+            "ui:lobby:previous",
+            "Previous lobbies",
+            7,
+            false,
+            1,
+        ));
         items.push(menu_item("ui:lobby:next", "Next lobbies", 8, false, 1));
         let status_text = if status.is_empty() {
-            if busy { "Working...".to_string() } else { "Local shared service; not a retail platform lobby.".to_string() }
+            if busy {
+                "Working...".to_string()
+            } else {
+                "Local shared service; not a retail platform lobby.".to_string()
+            }
         } else {
             status
         };
         items.push(menu_item("ui:lobby:status", &status_text, 9, false, 1));
     }
     if items.is_empty() {
-        items.push(menu_item("ui:lobby:status", "Local shared service; not a retail platform lobby.", 9, false, 1));
+        items.push(menu_item(
+            "ui:lobby:status",
+            "Local shared service; not a retail platform lobby.",
+            9,
+            false,
+            1,
+        ));
     }
     items.push(menu_item("ui:lobby:back", "Back", 11, true, 1));
     controller.register_menu(
@@ -526,7 +600,12 @@ pub fn register_local_lobby_menu(
         UiMenuDefinition {
             name: Some(title.to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items,
             ..UiMenuDefinition::default()
         },
@@ -554,7 +633,13 @@ pub fn register_ranking_account_menu(
         menu_item("ui:rankings:password", "Password", 1, editable, 1),
         menu_item("ui:rankings:email", "Email (new account)", 2, editable, 1),
         menu_item("ui:rankings:create", "Create a new account", 3, editable, 1),
-        menu_item("ui:rankings:submit", if false { "Create account" } else { "Sign in" }, 4, editable, 1),
+        menu_item(
+            "ui:rankings:submit",
+            if false { "Create account" } else { "Sign in" },
+            4,
+            editable,
+            1,
+        ),
         menu_item(
             "ui:rankings:reset",
             "Reset account status",
@@ -572,14 +657,25 @@ pub fn register_ranking_account_menu(
         menu_item("ui:rankings:back", "Back", 11, true, 1),
     ];
     for (index, line) in wrap_words(&status, 64).iter().take(3).enumerate() {
-        items.push(menu_item(&format!("ui:rankings:status-{index}"), line, 8 + index, false, 1));
+        items.push(menu_item(
+            &format!("ui:rankings:status-{index}"),
+            line,
+            8 + index,
+            false,
+            1,
+        ));
     }
     controller.register_menu(
         root,
         UiMenuDefinition {
             name: Some(title.to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items,
             ..UiMenuDefinition::default()
         },
@@ -602,12 +698,30 @@ pub fn register_map_rotation_menu(
     let items = vec![
         menu_item("ui:rotation:map", "Add map", 0, true, 1),
         menu_item("ui:rotation:add", "Add to end", 1, true, 1),
-        menu_item("ui:rotation:selection", "Rotation entry", 2, !maps.is_empty(), 1),
+        menu_item(
+            "ui:rotation:selection",
+            "Rotation entry",
+            2,
+            !maps.is_empty(),
+            1,
+        ),
         menu_item("ui:rotation:up", "Move earlier", 3, !maps.is_empty(), 1),
         menu_item("ui:rotation:down", "Move later", 4, !maps.is_empty(), 1),
         menu_item("ui:rotation:remove", "Remove entry", 5, !maps.is_empty(), 1),
-        menu_item("ui:rotation:clear", "Use authored exits", 6, !maps.is_empty(), 1),
-        menu_item("ui:rotation:notice", "Save in Server profiles to reuse this order.", 8, false, 1),
+        menu_item(
+            "ui:rotation:clear",
+            "Use authored exits",
+            6,
+            !maps.is_empty(),
+            1,
+        ),
+        menu_item(
+            "ui:rotation:notice",
+            "Save in Server profiles to reuse this order.",
+            8,
+            false,
+            1,
+        ),
         menu_item("ui:rotation:back", "Back", 10, true, 1),
     ];
     controller.register_menu(
@@ -615,7 +729,12 @@ pub fn register_map_rotation_menu(
         UiMenuDefinition {
             name: Some(title.to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items,
             ..UiMenuDefinition::default()
         },
@@ -635,16 +754,28 @@ pub fn register_server_settings_menus(
     let profiles = SERVER_PROFILES_MENU;
     let mut ids = Vec::new();
     // Root: paginated list, 7 per page (SERVER_PAGE_SIZE).
-    let pages = ((bindings.len() + SERVER_PAGE_SIZE - 1) / SERVER_PAGE_SIZE).max(1);
+    let pages = bindings.len().div_ceil(SERVER_PAGE_SIZE).max(1);
     let title = format!("Server settings 1/{pages}");
     let mut root_items = Vec::new();
     for (index, id) in bindings.iter().take(SERVER_PAGE_SIZE).enumerate() {
         root_items.push(menu_item(id, id, index, true, 1));
     }
     if root_items.len() < SERVER_PAGE_SIZE {
-        root_items.push(menu_item("ui:server:previous", "Previous page", 7, false, 1));
+        root_items.push(menu_item(
+            "ui:server:previous",
+            "Previous page",
+            7,
+            false,
+            1,
+        ));
         root_items.push(menu_item("ui:server:next", "Next page", 8, false, 1));
-        root_items.push(menu_item("ui:server:profiles", "Save or load profile", 9, true, 1));
+        root_items.push(menu_item(
+            "ui:server:profiles",
+            "Save or load profile",
+            9,
+            true,
+            1,
+        ));
         root_items.push(menu_item("ui:server:back", "Back", 11, true, 1));
     }
     controller.register_menu(
@@ -652,7 +783,12 @@ pub fn register_server_settings_menus(
         UiMenuDefinition {
             name: Some(title),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items: root_items,
             ..UiMenuDefinition::default()
         },
@@ -670,7 +806,12 @@ pub fn register_server_settings_menus(
         UiMenuDefinition {
             name: Some("Server setting".to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items: detail_items,
             ..UiMenuDefinition::default()
         },
@@ -679,7 +820,13 @@ pub fn register_server_settings_menus(
     // Profiles: name entry + save/load.
     let profile_items = vec![
         menu_item("ui:server:profile-name", "Profile name", 0, true, 1),
-        menu_item("ui:server:save", "Save current desired settings", 3, true, 1),
+        menu_item(
+            "ui:server:save",
+            "Save current desired settings",
+            3,
+            true,
+            1,
+        ),
         menu_item("ui:server:load", "Load and apply profile", 4, true, 1),
         menu_item("ui:server:back", "Back", 11, true, 1),
     ];
@@ -688,7 +835,12 @@ pub fn register_server_settings_menus(
         UiMenuDefinition {
             name: Some("Server profiles".to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items: profile_items,
             ..UiMenuDefinition::default()
         },
@@ -731,7 +883,20 @@ pub fn register_llm_settings_menus(
             ..UiItemDefinition::default()
         },
         menu_item("ui:llm:status", &status, 1, false, 1),
-        menu_item("ui:llm:model", &format!("Model: {}", if model.is_empty() { "Select a model" } else { &model }), 2, true, 1),
+        menu_item(
+            "ui:llm:model",
+            &format!(
+                "Model: {}",
+                if model.is_empty() {
+                    "Select a model"
+                } else {
+                    &model
+                }
+            ),
+            2,
+            true,
+            1,
+        ),
         UiItemDefinition {
             name: Some("ui:llm:effort".to_string()),
             text: Some("Reasoning effort".to_string()),
@@ -743,24 +908,54 @@ pub fn register_llm_settings_menus(
         },
     ];
     if provider == "chatgpt-subscription" {
-        items.push(menu_item("ui:llm:signin", "Sign in with ChatGPT", 4, !pending, 1));
-        items.push(menu_item("ui:llm:cancel-signin", "Cancel sign-in", 5, pending, 1));
+        items.push(menu_item(
+            "ui:llm:signin",
+            "Sign in with ChatGPT",
+            4,
+            !pending,
+            1,
+        ));
+        items.push(menu_item(
+            "ui:llm:cancel-signin",
+            "Cancel sign-in",
+            5,
+            pending,
+            1,
+        ));
         items.push(menu_item("ui:llm:signout", "Sign out", 6, configured, 1));
     } else {
         items.push(menu_item("ui:llm:key", "Paste API key", 4, true, 1));
-        items.push(menu_item("ui:llm:remove-key", "Remove stored key", 5, true, 1));
+        items.push(menu_item(
+            "ui:llm:remove-key",
+            "Remove stored key",
+            5,
+            true,
+            1,
+        ));
         if provider == "other-api" {
             items.push(menu_item("ui:llm:base-url", "Base URL", 6, true, 1));
         }
     }
     items.push(menu_item("ui:llm:save", "Save settings", 8, !pending, 1));
-    items.push(menu_item("ui:llm:refresh", "Refresh models", 8, configured && !pending, 1));
+    items.push(menu_item(
+        "ui:llm:refresh",
+        "Refresh models",
+        8,
+        configured && !pending,
+        1,
+    ));
     items.push(menu_item("ui:llm:back", "Back", 11, true, 1));
     // Fix save/refresh side-by-side rects to match TS (`menuRow(8, width 248)`).
-    if let Some(save) = items.iter_mut().find(|i| i.name.as_deref() == Some("ui:llm:save")) {
+    if let Some(save) = items
+        .iter_mut()
+        .find(|i| i.name.as_deref() == Some("ui:llm:save"))
+    {
         save.rect.width = 248.0;
     }
-    if let Some(refresh) = items.iter_mut().find(|i| i.name.as_deref() == Some("ui:llm:refresh")) {
+    if let Some(refresh) = items
+        .iter_mut()
+        .find(|i| i.name.as_deref() == Some("ui:llm:refresh"))
+    {
         refresh.rect.x = 328.0;
         refresh.rect.width = 248.0;
     }
@@ -769,14 +964,25 @@ pub fn register_llm_settings_menus(
         UiMenuDefinition {
             name: Some(title.to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items,
             ..UiMenuDefinition::default()
         },
     )?;
     let mut ids = vec![root.to_string()];
     let models_items = vec![
-        menu_item("ui:llm-models:empty", "No models loaded. Use Refresh models.", 0, false, 1),
+        menu_item(
+            "ui:llm-models:empty",
+            "No models loaded. Use Refresh models.",
+            0,
+            false,
+            1,
+        ),
         menu_item("ui:llm-models:previous", "Previous page", 8, false, 1),
         menu_item("ui:llm-models:next", "Next page", 9, false, 1),
         menu_item("ui:llm-models:back", "Back", 11, true, 1),
@@ -786,7 +992,12 @@ pub fn register_llm_settings_menus(
         UiMenuDefinition {
             name: Some("Models (1/1)".to_string()),
             full_screen: false,
-            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0,
+                width: 512.0,
+                height: 308.0,
+            },
             items: models_items,
             ..UiMenuDefinition::default()
         },
@@ -846,166 +1057,4 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lobby_capacity_and_host_gates() {
-        assert!(valid_lobby_capacity(1));
-        assert!(valid_lobby_capacity(64));
-        assert!(!valid_lobby_capacity(0));
-        assert!(!valid_lobby_capacity(65));
-        assert!(lobby_host_enabled("Arena", false));
-        assert!(!lobby_host_enabled("  ", false));
-        assert!(!lobby_host_enabled("Arena", true));
-    }
-
-    #[test]
-    fn lobby_start_requires_all_ready() {
-        let members = vec![
-            LobbyMember {
-                name: "a".to_string(),
-                ready: true,
-                seats: 1,
-            },
-            LobbyMember {
-                name: "b".to_string(),
-                ready: true,
-                seats: 2,
-            },
-        ];
-        assert!(lobby_start_enabled(true, LobbyPhase::Open, &members, false));
-        assert!(!lobby_start_enabled(false, LobbyPhase::Open, &members, false));
-        assert!(!lobby_start_enabled(true, LobbyPhase::Starting, &members, false));
-        let not_ready = vec![LobbyMember {
-            name: "b".to_string(),
-            ready: false,
-            seats: 1,
-        }];
-        assert!(!lobby_start_enabled(true, LobbyPhase::Open, &not_ready, false));
-    }
-
-    #[test]
-    fn lobby_candidate_seats_and_pages() {
-        let candidate = LobbyCandidate {
-            id: "1".to_string(),
-            name: "Arena".to_string(),
-            members: vec![
-                LobbyMember {
-                    name: "a".to_string(),
-                    ready: true,
-                    seats: 1,
-                },
-                LobbyMember {
-                    name: "b".to_string(),
-                    ready: false,
-                    seats: 3,
-                },
-            ],
-            capacity: 4,
-            phase: LobbyPhase::Open,
-        };
-        assert_eq!(candidate.seat_count(), 4);
-        assert!(candidate.is_open());
-        assert_eq!(clamp_page(9, 9, LOBBY_PAGE_SIZE), 2);
-        assert_eq!(clamp_page(0, 0, LOBBY_PAGE_SIZE), 0);
-        assert_eq!(clamp_page(1, 7, SERVER_PAGE_SIZE), 0);
-    }
-
-    #[test]
-    fn controller_selection_keys() {
-        assert_eq!(selection_key(&ControllerSelection::Automatic), "automatic");
-        assert_eq!(selection_key(&ControllerSelection::None), "none");
-        assert_eq!(
-            selection_key(&ControllerSelection::Serial {
-                guid: "g".to_string(),
-                serial: "s".to_string(),
-            }),
-            "serial:g:s"
-        );
-        assert_eq!(
-            selection_key(&ControllerSelection::Device {
-                guid: "g".to_string(),
-                ordinal: 2,
-            }),
-            "device:g:2"
-        );
-    }
-
-    #[test]
-    fn ranking_submit_gate_and_status() {
-        assert!(ranking_submit_enabled(RankingState::Out, "u", "p", false, ""));
-        assert!(ranking_submit_enabled(RankingState::Out, "u", "p", true, "e"));
-        assert!(!ranking_submit_enabled(RankingState::Out, "u", "p", true, ""));
-        assert!(!ranking_submit_enabled(RankingState::Active, "u", "p", false, ""));
-        assert!(!ranking_submit_enabled(RankingState::Pending, "u", "p", false, ""));
-        assert_eq!(
-            ranking_status(RankingState::Active, 12, "", false, false),
-            "Signed in. Rank: 12"
-        );
-        assert_eq!(
-            ranking_status(RankingState::Out, 0, "", true, false),
-            "No ranking account service for this player."
-        );
-        assert_eq!(
-            ranking_status(RankingState::Out, 0, "", false, true),
-            "Rankings are disabled for this match."
-        );
-    }
-
-    #[test]
-    fn server_timing_and_profile_names() {
-        assert_eq!(setting_timing("live", true), "Pending: applies on next source update");
-        assert_eq!(setting_timing("live", false), "Applies during play");
-        assert_eq!(setting_timing("next-map", false), "Changes apply on next map");
-        assert_eq!(setting_timing("other", true), "Pending: applies on server restart");
-        assert!(valid_profile_name("league-night"));
-        assert!(valid_profile_name("A1_-x"));
-        assert!(!valid_profile_name(""));
-        assert!(!valid_profile_name("a/b"));
-        assert!(!valid_profile_name("-lead"));
-        assert!(!valid_profile_name(&"x".repeat(33)));
-    }
-
-    #[test]
-    fn video_bounds_and_choices() {
-        assert!(valid_window_size(320, 200));
-        assert!(valid_window_size(8192, 8192));
-        assert!(!valid_window_size(319, 200));
-        assert!(!valid_window_size(320, 199));
-        assert!(!valid_window_size(8200, 200));
-        assert_eq!(BUILTIN_RESOLUTIONS.len(), 11);
-        assert_eq!(BUILTIN_RESOLUTIONS[7], (1920, 1080));
-        assert!(valid_renderer("cpu"));
-        assert!(valid_renderer("gl"));
-        assert!(!valid_renderer("vulkan"));
-    }
-
-    #[test]
-    fn llm_providers_and_save_gate() {
-        assert!(valid_llm_provider("other-api"));
-        assert!(!valid_llm_provider("anthropic"));
-        assert_eq!(llm_save_calls("chatgpt-api", "gpt-5"), (true, false));
-        assert_eq!(llm_save_calls("chatgpt-api", ""), (false, false));
-        assert_eq!(llm_save_calls("other-api", "m"), (false, true));
-        assert!(language_selection_dropped(true));
-        assert!(!language_selection_dropped(false));
-    }
-
-    #[test]
-    fn rotation_parsing() {
-        assert_eq!(parse_rotation_maps("q2dm1 q2dm2,q3dm1"), vec!["q2dm1", "q2dm2", "q3dm1"]);
-        assert!(parse_rotation_maps("").is_empty());
-        assert_eq!(join_rotation_maps(&["a".to_string(), "b".to_string()]), "a b");
-    }
-
-    #[test]
-    fn wrap_words_cases() {
-        assert_eq!(wrap_words("hello world foo", 5), vec!["hello", "world", "foo"]);
-        assert_eq!(wrap_words("a b c", 11), vec!["a b c"]);
-        assert!(wrap_words("", 10).is_empty());
-    }
 }

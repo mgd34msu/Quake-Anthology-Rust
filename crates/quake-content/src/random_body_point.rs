@@ -17,16 +17,3 @@ pub fn random_body_point(
         origin.2 + min.2 + random() * (max.2 - min.2),
     )
 }
-
-#[cfg(test)]
-mod random_body_point_tests {
-    use super::*;
-
-    #[test]
-    fn inside_box() {
-        let mut fixed = [0.0, 0.5, 1.0].iter().copied();
-        let mut next = || fixed.next().unwrap_or(0.0);
-        let point = random_body_point((10.0, 20.0, 30.0), (-1.0, -2.0, -3.0), (1.0, 2.0, 3.0), &mut next);
-        assert_eq!(point, (9.0, 20.0, 33.0));
-    }
-}

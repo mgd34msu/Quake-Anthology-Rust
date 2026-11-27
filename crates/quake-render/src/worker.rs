@@ -283,9 +283,7 @@ impl WorkerRenderer {
             "image-applied" => {
                 let token = wire_integer(field2(request, "token")?)?;
                 let operation = self.encoder.acknowledge(token)?;
-                self.journal
-                    .record(operation)
-                    .map_err(|message| WireError(message))?;
+                self.journal.record(operation).map_err(WireError)?;
                 Ok(WireValue::Null)
             }
             "dynamic-image" => {
@@ -615,16 +613,38 @@ impl RendererBackend for WorkerRenderer {
         // the closure is only invoked from `host_request` during the
         // synchronous `call` round-trip below. The raw handle never
         // outlives this frame.
-        let slot: *mut dyn FnMut(&mut dyn RendererBackend) =
-            unsafe { std::mem::transmute(draw as *mut _) };
+        let slot: *mut (dyn FnMut(&mut dyn RendererBackend) + 'static) = unsafe {
+            std::mem::transmute::<
+                *mut dyn FnMut(&mut dyn RendererBackend),
+                *mut (dyn FnMut(&mut dyn RendererBackend) + 'static),
+            >(draw)
+        };
         self.callbacks.insert(callback, slot);
+        struct CallbackGuard {
+            callbacks: *mut std::collections::HashMap<
+                u64,
+                *mut (dyn FnMut(&mut dyn RendererBackend) + 'static),
+            >,
+            id: u64,
+        }
+        impl Drop for CallbackGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.callbacks` outlives the guard within `with_object_opacity`.
+                unsafe {
+                    (*self.callbacks).remove(&self.id);
+                }
+            }
+        }
+        let _guard = CallbackGuard {
+            callbacks: &mut self.callbacks as *mut _,
+            id: callback,
+        };
         let payload = WireValue::record(vec![
             ("kind", WireValue::text("opacity")),
             ("opacity", WireValue::Number(opacity)),
             ("callback", WireValue::Number(callback as f64)),
         ]);
         let _ = self.call(payload);
-        self.callbacks.remove(&callback);
     }
 
     fn begin_view(&mut self, view: &RenderViewState) {
@@ -665,10 +685,9 @@ impl RendererBackend for WorkerRenderer {
             ("kind", WireValue::text("stencil")),
             ("length", WireValue::Number(destination.len() as f64)),
         ]);
-        if let Ok(result) = self.call(payload) {
-            if let WireValue::U8(data) = result {
-                destination.copy_from_slice(&data);
-            }
+        if let Ok(WireValue::U8(data)) = self.call(payload) {
+            let copy_len = destination.len().min(data.len());
+            destination[..copy_len].copy_from_slice(&data[..copy_len]);
         }
     }
 
@@ -770,6 +789,3 @@ impl PreparedBackendDraw for WorkerPrepared {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

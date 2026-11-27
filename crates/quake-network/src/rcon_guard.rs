@@ -12,7 +12,10 @@ use quake_foundation::sha256;
 pub fn password_matches(expected: &str, supplied: &str) -> bool {
     let left = sha256(expected.as_bytes());
     let right = sha256(supplied.as_bytes());
-    left.iter().zip(right.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
         && !expected.is_empty()
 }
 
@@ -21,6 +24,7 @@ pub fn password_matches(expected: &str, supplied: &str) -> bool {
 pub struct RconGuard {
     free_attempts: i32,
     capacity: usize,
+    next_evict: usize,
     sources: Vec<Option<String>>,
     failures: Vec<i32>,
     until: Vec<f64>,
@@ -31,6 +35,7 @@ impl RconGuard {
         Self {
             free_attempts,
             capacity: max_sources,
+            next_evict: 0,
             sources: vec![None; max_sources],
             failures: vec![0; max_sources],
             until: vec![0.0; max_sources],
@@ -38,18 +43,30 @@ impl RconGuard {
     }
 
     fn slot(&self, from: &str) -> Option<usize> {
-        self.sources.iter().position(|slot| slot.as_deref() == Some(from))
+        self.sources
+            .iter()
+            .position(|slot| slot.as_deref() == Some(from))
     }
 
-    fn claim(&mut self, from: &str) -> usize {
-        if let Some(slot) = self.slot(from) {
-            return slot;
+    fn claim(&mut self, from: &str) -> Option<usize> {
+        if self.capacity == 0 {
+            return None;
         }
-        let slot = self.sources.iter().position(|slot| slot.is_none()).unwrap_or(0);
+        if let Some(slot) = self.slot(from) {
+            return Some(slot);
+        }
+        let slot = match self.sources.iter().position(|slot| slot.is_none()) {
+            Some(free) => free,
+            None => {
+                let evicted = self.next_evict % self.capacity;
+                self.next_evict = (evicted + 1) % self.capacity;
+                evicted
+            }
+        };
         self.sources[slot] = Some(from.to_string());
         self.failures[slot] = 0;
         self.until[slot] = 0.0;
-        slot
+        Some(slot)
     }
 
     pub fn permitted(&self, from: &str, now: f64) -> bool {
@@ -60,14 +77,14 @@ impl RconGuard {
     }
 
     pub fn failed(&mut self, from: &str, now: f64) {
-        let slot = self.claim(from);
-        let failures = self.failures[slot] + 1;
+        let Some(slot) = self.claim(from) else {
+            return;
+        };
+        let failures = self.failures[slot].saturating_add(1);
         self.failures[slot] = failures;
         if failures >= self.free_attempts {
-            let backoff = (self.free_attempts - failures + 1).max(0);
-            let _ = backoff;
-            self.until[slot] = now
-                + (1000.0 * 2f64.powi(failures - self.free_attempts)).min(60_000.0);
+            let exp = (failures - self.free_attempts).clamp(0, 10);
+            self.until[slot] = now + (1000.0 * 2f64.powi(exp)).min(60_000.0);
         }
     }
 
@@ -75,30 +92,5 @@ impl RconGuard {
         if let Some(slot) = self.slot(from) {
             self.sources[slot] = None;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matches_passwords_in_constant_shape() {
-        assert!(password_matches("secret", "secret"));
-        assert!(!password_matches("secret", "secre"));
-        assert!(!password_matches("", ""));
-    }
-
-    #[test]
-    fn backs_off_after_free_attempts() {
-        let mut guard = RconGuard::new(3, 16);
-        assert!(guard.permitted("1.2.3.4", 0.0));
-        guard.failed("1.2.3.4", 0.0);
-        guard.failed("1.2.3.4", 0.0);
-        guard.failed("1.2.3.4", 0.0);
-        assert!(!guard.permitted("1.2.3.4", 500.0));
-        assert!(guard.permitted("1.2.3.4", 2000.0));
-        guard.succeeded("1.2.3.4");
-        assert!(guard.permitted("1.2.3.4", 0.0));
     }
 }

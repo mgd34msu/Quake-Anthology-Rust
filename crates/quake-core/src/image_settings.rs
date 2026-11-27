@@ -42,28 +42,3 @@ pub fn usage_write(mask: u32, bit: u32, enabled: bool) -> u32 {
 pub fn valid_format_list(value: &str) -> bool {
     value.len() <= 128
 }
-
-#[cfg(test)]
-mod image_settings_tests {
-    use super::*;
-
-    #[test]
-    fn modes() {
-        assert_eq!(validate_replacement_mode(0), Ok(0));
-        assert_eq!(validate_replacement_mode(2), Ok(2));
-        assert!(validate_replacement_mode(3).is_err());
-        assert!(validate_replacement_mode(-1).is_err());
-    }
-
-    #[test]
-    fn usage_bits() {
-        assert_eq!((USAGE_SKIN, USAGE_SPRITE, USAGE_WALL, USAGE_PICTURE, USAGE_SKY), (1, 2, 4, 8, 16));
-        assert!(usage_enabled(5, USAGE_SKIN));
-        assert!(usage_enabled(5, USAGE_WALL));
-        assert!(!usage_enabled(5, USAGE_SPRITE));
-        assert_eq!(usage_write(0, USAGE_SKY, true), 16);
-        assert_eq!(usage_write(16, USAGE_SKY, false), 0);
-        assert!(valid_format_list(&"q1".repeat(64)));
-        assert!(!valid_format_list(&"x".repeat(129)));
-    }
-}

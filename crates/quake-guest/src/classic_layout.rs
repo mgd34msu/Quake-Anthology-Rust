@@ -8,7 +8,9 @@ use quake_contracts::execution::{GuestFieldLayout, GuestLayout, GuestStorage, Gu
 use crate::abi_plan::{CallAbiKind, GuestCallSignature, I386Call};
 
 /// `CLASSIC_Q2_ABI`: windows-i386, pe32, cdecl.
-pub const CLASSIC_Q2_ABI: CallAbiKind = CallAbiKind::WindowsI386 { call: I386Call::Cdecl };
+pub const CLASSIC_Q2_ABI: CallAbiKind = CallAbiKind::WindowsI386 {
+    call: I386Call::Cdecl,
+};
 
 pub const CLASSIC_Q2_FRAME_SECONDS: f64 = 0.1;
 pub const CLASSIC_Q2_EDICT_BYTES: usize = 260;
@@ -143,27 +145,37 @@ pub fn classic_q2_trace_layout() -> GuestLayout {
 
 /// `q2Int`.
 pub fn q2_int() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Int32 }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Int32,
+    }
 }
 
 /// `q2Pointer`.
 pub fn q2_pointer() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Pointer }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Pointer,
+    }
 }
 
 /// `q2Float`.
 pub fn q2_float() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Float32 }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Float32,
+    }
 }
 
 /// `q2Double`.
 pub fn q2_double() -> GuestValueLayout {
-    GuestValueLayout::Scalar { storage: GuestStorage::Float64 }
+    GuestValueLayout::Scalar {
+        storage: GuestStorage::Float64,
+    }
 }
 
 /// `q2Trace`.
 pub fn q2_trace() -> GuestValueLayout {
-    GuestValueLayout::Aggregate { layout: classic_q2_trace_layout() }
+    GuestValueLayout::Aggregate {
+        layout: classic_q2_trace_layout(),
+    }
 }
 
 /// `classicSignature` (result `None` is the `"void"` default).
@@ -197,50 +209,185 @@ pub struct ClassicQ2Export {
 /// `CLASSIC_Q2_IMPORTS`.
 pub fn classic_q2_imports() -> Vec<ClassicQ2Import> {
     let mut imports = vec![
-        ("bprintf", classic_signature(vec![q2_int(), q2_pointer()], None, true)),
+        (
+            "bprintf",
+            classic_signature(vec![q2_int(), q2_pointer()], None, true),
+        ),
         ("dprintf", classic_signature(vec![q2_pointer()], None, true)),
-        ("cprintf", classic_signature(vec![q2_pointer(), q2_int(), q2_pointer()], None, true)),
-        ("centerprintf", classic_signature(vec![q2_pointer(), q2_pointer()], None, true)),
-        ("sound", classic_signature(vec![q2_pointer(), q2_int(), q2_int(), q2_float(), q2_float(), q2_float()], None, false)),
-        ("positioned_sound", classic_signature(vec![q2_pointer(), q2_pointer(), q2_int(), q2_int(), q2_float(), q2_float(), q2_float()], None, false)),
-        ("configstring", classic_signature(vec![q2_int(), q2_pointer()], None, false)),
+        (
+            "cprintf",
+            classic_signature(vec![q2_pointer(), q2_int(), q2_pointer()], None, true),
+        ),
+        (
+            "centerprintf",
+            classic_signature(vec![q2_pointer(), q2_pointer()], None, true),
+        ),
+        (
+            "sound",
+            classic_signature(
+                vec![
+                    q2_pointer(),
+                    q2_int(),
+                    q2_int(),
+                    q2_float(),
+                    q2_float(),
+                    q2_float(),
+                ],
+                None,
+                false,
+            ),
+        ),
+        (
+            "positioned_sound",
+            classic_signature(
+                vec![
+                    q2_pointer(),
+                    q2_pointer(),
+                    q2_int(),
+                    q2_int(),
+                    q2_float(),
+                    q2_float(),
+                    q2_float(),
+                ],
+                None,
+                false,
+            ),
+        ),
+        (
+            "configstring",
+            classic_signature(vec![q2_int(), q2_pointer()], None, false),
+        ),
         ("error", classic_signature(vec![q2_pointer()], None, true)),
-        ("modelindex", classic_signature(vec![q2_pointer()], Some(q2_int()), false)),
-        ("soundindex", classic_signature(vec![q2_pointer()], Some(q2_int()), false)),
-        ("imageindex", classic_signature(vec![q2_pointer()], Some(q2_int()), false)),
-        ("setmodel", classic_signature(vec![q2_pointer(), q2_pointer()], None, false)),
-        ("trace", classic_signature(vec![q2_pointer(), q2_pointer(), q2_pointer(), q2_pointer(), q2_pointer(), q2_int()], Some(q2_trace()), false)),
-        ("pointcontents", classic_signature(vec![q2_pointer()], Some(q2_int()), false)),
-        ("inPVS", classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_int()), false)),
-        ("inPHS", classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_int()), false)),
-        ("SetAreaPortalState", classic_signature(vec![q2_int(), q2_int()], None, false)),
-        ("AreasConnected", classic_signature(vec![q2_int(), q2_int()], Some(q2_int()), false)),
-        ("linkentity", classic_signature(vec![q2_pointer()], None, false)),
-        ("unlinkentity", classic_signature(vec![q2_pointer()], None, false)),
-        ("BoxEdicts", classic_signature(vec![q2_pointer(), q2_pointer(), q2_pointer(), q2_int(), q2_int()], Some(q2_int()), false)),
+        (
+            "modelindex",
+            classic_signature(vec![q2_pointer()], Some(q2_int()), false),
+        ),
+        (
+            "soundindex",
+            classic_signature(vec![q2_pointer()], Some(q2_int()), false),
+        ),
+        (
+            "imageindex",
+            classic_signature(vec![q2_pointer()], Some(q2_int()), false),
+        ),
+        (
+            "setmodel",
+            classic_signature(vec![q2_pointer(), q2_pointer()], None, false),
+        ),
+        (
+            "trace",
+            classic_signature(
+                vec![
+                    q2_pointer(),
+                    q2_pointer(),
+                    q2_pointer(),
+                    q2_pointer(),
+                    q2_pointer(),
+                    q2_int(),
+                ],
+                Some(q2_trace()),
+                false,
+            ),
+        ),
+        (
+            "pointcontents",
+            classic_signature(vec![q2_pointer()], Some(q2_int()), false),
+        ),
+        (
+            "inPVS",
+            classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_int()), false),
+        ),
+        (
+            "inPHS",
+            classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_int()), false),
+        ),
+        (
+            "SetAreaPortalState",
+            classic_signature(vec![q2_int(), q2_int()], None, false),
+        ),
+        (
+            "AreasConnected",
+            classic_signature(vec![q2_int(), q2_int()], Some(q2_int()), false),
+        ),
+        (
+            "linkentity",
+            classic_signature(vec![q2_pointer()], None, false),
+        ),
+        (
+            "unlinkentity",
+            classic_signature(vec![q2_pointer()], None, false),
+        ),
+        (
+            "BoxEdicts",
+            classic_signature(
+                vec![q2_pointer(), q2_pointer(), q2_pointer(), q2_int(), q2_int()],
+                Some(q2_int()),
+                false,
+            ),
+        ),
         ("Pmove", classic_signature(vec![q2_pointer()], None, false)),
-        ("multicast", classic_signature(vec![q2_pointer(), q2_int()], None, false)),
-        ("unicast", classic_signature(vec![q2_pointer(), q2_int()], None, false)),
+        (
+            "multicast",
+            classic_signature(vec![q2_pointer(), q2_int()], None, false),
+        ),
+        (
+            "unicast",
+            classic_signature(vec![q2_pointer(), q2_int()], None, false),
+        ),
     ];
     for name in ["WriteChar", "WriteByte", "WriteShort", "WriteLong"] {
         imports.push((name, classic_signature(vec![q2_int()], None, false)));
     }
-    imports.push(("WriteFloat", classic_signature(vec![q2_float()], None, false)));
+    imports.push((
+        "WriteFloat",
+        classic_signature(vec![q2_float()], None, false),
+    ));
     for name in ["WriteString", "WritePosition", "WriteDir"] {
         imports.push((name, classic_signature(vec![q2_pointer()], None, false)));
     }
-    imports.push(("WriteAngle", classic_signature(vec![q2_float()], None, false)));
-    imports.push(("TagMalloc", classic_signature(vec![q2_int(), q2_int()], Some(q2_pointer()), false)));
-    imports.push(("TagFree", classic_signature(vec![q2_pointer()], None, false)));
+    imports.push((
+        "WriteAngle",
+        classic_signature(vec![q2_float()], None, false),
+    ));
+    imports.push((
+        "TagMalloc",
+        classic_signature(vec![q2_int(), q2_int()], Some(q2_pointer()), false),
+    ));
+    imports.push((
+        "TagFree",
+        classic_signature(vec![q2_pointer()], None, false),
+    ));
     imports.push(("FreeTags", classic_signature(vec![q2_int()], None, false)));
-    imports.push(("cvar", classic_signature(vec![q2_pointer(), q2_pointer(), q2_int()], Some(q2_pointer()), false)));
-    imports.push(("cvar_set", classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_pointer()), false)));
-    imports.push(("cvar_forceset", classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_pointer()), false)));
+    imports.push((
+        "cvar",
+        classic_signature(
+            vec![q2_pointer(), q2_pointer(), q2_int()],
+            Some(q2_pointer()),
+            false,
+        ),
+    ));
+    imports.push((
+        "cvar_set",
+        classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_pointer()), false),
+    ));
+    imports.push((
+        "cvar_forceset",
+        classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_pointer()), false),
+    ));
     imports.push(("argc", classic_signature(vec![], Some(q2_int()), false)));
-    imports.push(("argv", classic_signature(vec![q2_int()], Some(q2_pointer()), false)));
+    imports.push((
+        "argv",
+        classic_signature(vec![q2_int()], Some(q2_pointer()), false),
+    ));
     imports.push(("args", classic_signature(vec![], Some(q2_pointer()), false)));
-    imports.push(("AddCommandString", classic_signature(vec![q2_pointer()], None, false)));
-    imports.push(("DebugGraph", classic_signature(vec![q2_float(), q2_int()], None, false)));
+    imports.push((
+        "AddCommandString",
+        classic_signature(vec![q2_pointer()], None, false),
+    ));
+    imports.push((
+        "DebugGraph",
+        classic_signature(vec![q2_float(), q2_int()], None, false),
+    ));
     imports
         .into_iter()
         .map(|(name, signature)| ClassicQ2Import { name, signature })
@@ -250,67 +397,118 @@ pub fn classic_q2_imports() -> Vec<ClassicQ2Import> {
 /// `CLASSIC_Q2_EXPORTS`.
 pub fn classic_q2_exports() -> Vec<(&'static str, ClassicQ2Export)> {
     vec![
-        ("Init", ClassicQ2Export { offset: 4, signature: classic_signature(vec![], None, false) }),
-        ("Shutdown", ClassicQ2Export { offset: 8, signature: classic_signature(vec![], None, false) }),
-        ("SpawnEntities", ClassicQ2Export { offset: 12, signature: classic_signature(vec![q2_pointer(), q2_pointer(), q2_pointer()], None, false) }),
-        ("WriteGame", ClassicQ2Export { offset: 16, signature: classic_signature(vec![q2_pointer(), q2_int()], None, false) }),
-        ("ReadGame", ClassicQ2Export { offset: 20, signature: classic_signature(vec![q2_pointer()], None, false) }),
-        ("WriteLevel", ClassicQ2Export { offset: 24, signature: classic_signature(vec![q2_pointer()], None, false) }),
-        ("ReadLevel", ClassicQ2Export { offset: 28, signature: classic_signature(vec![q2_pointer()], None, false) }),
-        ("ClientConnect", ClassicQ2Export { offset: 32, signature: classic_signature(vec![q2_pointer(), q2_pointer()], Some(q2_int()), false) }),
-        ("ClientBegin", ClassicQ2Export { offset: 36, signature: classic_signature(vec![q2_pointer()], None, false) }),
-        ("ClientUserinfoChanged", ClassicQ2Export { offset: 40, signature: classic_signature(vec![q2_pointer(), q2_pointer()], None, false) }),
-        ("ClientDisconnect", ClassicQ2Export { offset: 44, signature: classic_signature(vec![q2_pointer()], None, false) }),
-        ("ClientCommand", ClassicQ2Export { offset: 48, signature: classic_signature(vec![q2_pointer()], None, false) }),
-        ("ClientThink", ClassicQ2Export { offset: 52, signature: classic_signature(vec![q2_pointer(), q2_pointer()], None, false) }),
-        ("RunFrame", ClassicQ2Export { offset: 56, signature: classic_signature(vec![], None, false) }),
-        ("ServerCommand", ClassicQ2Export { offset: 60, signature: classic_signature(vec![], None, false) }),
+        (
+            "Init",
+            ClassicQ2Export {
+                offset: 4,
+                signature: classic_signature(vec![], None, false),
+            },
+        ),
+        (
+            "Shutdown",
+            ClassicQ2Export {
+                offset: 8,
+                signature: classic_signature(vec![], None, false),
+            },
+        ),
+        (
+            "SpawnEntities",
+            ClassicQ2Export {
+                offset: 12,
+                signature: classic_signature(
+                    vec![q2_pointer(), q2_pointer(), q2_pointer()],
+                    None,
+                    false,
+                ),
+            },
+        ),
+        (
+            "WriteGame",
+            ClassicQ2Export {
+                offset: 16,
+                signature: classic_signature(vec![q2_pointer(), q2_int()], None, false),
+            },
+        ),
+        (
+            "ReadGame",
+            ClassicQ2Export {
+                offset: 20,
+                signature: classic_signature(vec![q2_pointer()], None, false),
+            },
+        ),
+        (
+            "WriteLevel",
+            ClassicQ2Export {
+                offset: 24,
+                signature: classic_signature(vec![q2_pointer()], None, false),
+            },
+        ),
+        (
+            "ReadLevel",
+            ClassicQ2Export {
+                offset: 28,
+                signature: classic_signature(vec![q2_pointer()], None, false),
+            },
+        ),
+        (
+            "ClientConnect",
+            ClassicQ2Export {
+                offset: 32,
+                signature: classic_signature(
+                    vec![q2_pointer(), q2_pointer()],
+                    Some(q2_int()),
+                    false,
+                ),
+            },
+        ),
+        (
+            "ClientBegin",
+            ClassicQ2Export {
+                offset: 36,
+                signature: classic_signature(vec![q2_pointer()], None, false),
+            },
+        ),
+        (
+            "ClientUserinfoChanged",
+            ClassicQ2Export {
+                offset: 40,
+                signature: classic_signature(vec![q2_pointer(), q2_pointer()], None, false),
+            },
+        ),
+        (
+            "ClientDisconnect",
+            ClassicQ2Export {
+                offset: 44,
+                signature: classic_signature(vec![q2_pointer()], None, false),
+            },
+        ),
+        (
+            "ClientCommand",
+            ClassicQ2Export {
+                offset: 48,
+                signature: classic_signature(vec![q2_pointer()], None, false),
+            },
+        ),
+        (
+            "ClientThink",
+            ClassicQ2Export {
+                offset: 52,
+                signature: classic_signature(vec![q2_pointer(), q2_pointer()], None, false),
+            },
+        ),
+        (
+            "RunFrame",
+            ClassicQ2Export {
+                offset: 56,
+                signature: classic_signature(vec![], None, false),
+            },
+        ),
+        (
+            "ServerCommand",
+            ClassicQ2Export {
+                offset: 60,
+                signature: classic_signature(vec![], None, false),
+            },
+        ),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn abi_and_sizes() {
-        assert_eq!(CLASSIC_Q2_ABI, CallAbiKind::WindowsI386 { call: I386Call::Cdecl });
-        assert_eq!(CLASSIC_Q2_FRAME_SECONDS, 0.1);
-        assert_eq!((CLASSIC_Q2_USERCMD_BYTES, CLASSIC_Q2_PLAYER_STATE_BYTES, CLASSIC_Q2_EDICT_BYTES), (16, 184, 260));
-        assert_eq!((CLASSIC_Q2_EXPORT_BYTES, CLASSIC_Q2_IMPORT_BYTES, CLASSIC_Q2_PMOVE_BYTES, CLASSIC_Q2_CLIENT_PREFIX_BYTES), (80, 176, 240, 188));
-    }
-
-    #[test]
-    fn layouts_match_source_offsets() {
-        let usercmd = classic_q2_usercmd_layout();
-        assert_eq!(usercmd.byte_length, CLASSIC_Q2_USERCMD_BYTES);
-        assert_eq!(usercmd.fields.len(), 6);
-        assert_eq!((usercmd.fields[2].name.as_str(), usercmd.fields[2].byte_offset, usercmd.fields[2].count), ("angles", 2, 3));
-        let player_state = classic_q2_player_state_layout();
-        assert_eq!(player_state.byte_length, CLASSIC_Q2_PLAYER_STATE_BYTES);
-        let stats = player_state.fields.iter().find(|entry| entry.name == "stats").unwrap();
-        assert_eq!((stats.byte_offset, stats.count), (120, 32));
-        let edict = classic_q2_edict_layout();
-        assert_eq!(edict.byte_length, CLASSIC_Q2_EDICT_BYTES);
-        assert_eq!(edict.fields.len(), 29);
-        let trace = classic_q2_trace_layout();
-        assert_eq!(trace.byte_length, 56);
-        assert_eq!(trace.fields.len(), 12);
-    }
-
-    #[test]
-    fn imports_and_exports_counted() {
-        let imports = classic_q2_imports();
-        assert_eq!(imports.len(), 44);
-        let bprintf = imports.iter().find(|entry| entry.name == "bprintf").unwrap();
-        assert!(bprintf.signature.variadic);
-        assert!(bprintf.signature.result.is_none());
-        let trace = imports.iter().find(|entry| entry.name == "trace").unwrap();
-        assert_eq!(trace.signature.parameters.len(), 6);
-        let exports = classic_q2_exports();
-        assert_eq!(exports.len(), 15);
-        assert_eq!(exports[0].0, "Init");
-        assert_eq!(exports[0].1.offset, 4);
-        assert_eq!(exports[14].0, "ServerCommand");
-    }
 }

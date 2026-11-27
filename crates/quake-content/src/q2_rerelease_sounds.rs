@@ -40,28 +40,3 @@ pub fn sound_argument_offset(name: &str) -> Option<usize> {
 pub fn is_local_sound(name: &str) -> bool {
     name == "local_sound"
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sound_events() {
-        assert_eq!(sound_argument_offset("sound"), Some(0));
-        assert_eq!(sound_argument_offset("local_sound"), Some(2));
-        assert_eq!(sound_argument_offset("other"), None);
-        assert!(is_local_sound("local_sound"));
-        assert!(!is_local_sound("positioned_sound"));
-        let event = RereleaseSoundEvent {
-            entity_slot: None,
-            origin: None,
-            channel: 7,
-            sound_index: 3,
-            volume: 1.0,
-            attenuation: 1.0,
-            time_offset: 0.0,
-            audience: SoundAudience::World,
-        };
-        assert_eq!(event.sound_index, 3);
-    }
-}

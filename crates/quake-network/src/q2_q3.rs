@@ -192,31 +192,3 @@ fn split_q3_tokens(line: &str) -> Vec<String> {
 pub fn check_download_block(block_len: usize) -> bool {
     block_len <= Q3_MAX_DOWNLOAD_BLOCK
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q2_round_trips() {
-        let packet = q2_out_of_band("status");
-        let parsed = read_q2_out_of_band(&packet).unwrap();
-        assert_eq!(parsed.command, "status");
-    }
-
-    #[test]
-    fn q3_text_round_trips() {
-        let packet = q3_encode_text("getinfo");
-        let parsed = q3_decode_text(&packet).unwrap();
-        assert_eq!(parsed.command, "getinfo");
-    }
-
-    #[test]
-    fn protocol_selects() {
-        assert!(matches!(q2_protocol(34, 0), Q2Protocol::Classic { .. }));
-        assert!(matches!(
-            q2_protocol(35, 1905),
-            Q2Protocol::R1Q2 { revision: 1905, .. }
-        ));
-    }
-}

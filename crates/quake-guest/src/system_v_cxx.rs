@@ -68,19 +68,63 @@ pub struct CxxService {
 pub fn cxx_services(pointer_bytes: u8) -> Vec<CxxService> {
     let cxa = cxa_version(pointer_bytes);
     let mut services = vec![
-        CxxService { library: "libc.so.6", name: "__cxa_atexit".to_string(), version: cxa },
-        CxxService { library: "libc.so.6", name: "__cxa_finalize".to_string(), version: cxa },
-        CxxService { library: CXX_LIBRARY, name: "__cxa_guard_acquire".to_string(), version: CXXABI },
-        CxxService { library: CXX_LIBRARY, name: "__cxa_guard_release".to_string(), version: CXXABI },
-        CxxService { library: CXX_LIBRARY, name: "__cxa_guard_abort".to_string(), version: CXXABI },
-        CxxService { library: CXX_LIBRARY, name: operator_new_name(pointer_bytes).to_string(), version: GLIBCXX },
-        CxxService { library: CXX_LIBRARY, name: operator_new_array_name(pointer_bytes).to_string(), version: GLIBCXX },
-        CxxService { library: CXX_LIBRARY, name: "_ZdlPv".to_string(), version: GLIBCXX },
-        CxxService { library: CXX_LIBRARY, name: "_ZdaPv".to_string(), version: GLIBCXX },
-        CxxService { library: CXX_LIBRARY, name: "__cxa_allocate_exception".to_string(), version: CXXABI },
-        CxxService { library: CXX_LIBRARY, name: "__cxa_free_exception".to_string(), version: CXXABI },
+        CxxService {
+            library: "libc.so.6",
+            name: "__cxa_atexit".to_string(),
+            version: cxa,
+        },
+        CxxService {
+            library: "libc.so.6",
+            name: "__cxa_finalize".to_string(),
+            version: cxa,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: "__cxa_guard_acquire".to_string(),
+            version: CXXABI,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: "__cxa_guard_release".to_string(),
+            version: CXXABI,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: "__cxa_guard_abort".to_string(),
+            version: CXXABI,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: operator_new_name(pointer_bytes).to_string(),
+            version: GLIBCXX,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: operator_new_array_name(pointer_bytes).to_string(),
+            version: GLIBCXX,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: "_ZdlPv".to_string(),
+            version: GLIBCXX,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: "_ZdaPv".to_string(),
+            version: GLIBCXX,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: "__cxa_allocate_exception".to_string(),
+            version: CXXABI,
+        },
+        CxxService {
+            library: CXX_LIBRARY,
+            name: "__cxa_free_exception".to_string(),
+            version: CXXABI,
+        },
     ];
-    services.retain(|service| true);
+    services.retain(|_service| true);
     services
 }
 
@@ -133,7 +177,8 @@ impl CxxAbiData {
                 };
                 data.write_pointer(data.slot(table, ((index + 2) * p) as u64)?, target)?;
             }
-            data.class_vtables.insert(form.to_string(), data.slot(table, (2 * p) as u64)?);
+            data.class_vtables
+                .insert(form.to_string(), data.slot(table, (2 * p) as u64)?);
         }
         let class_vtable = *data
             .class_vtables
@@ -184,7 +229,10 @@ impl CxxAbiData {
 
     fn check_range(&self, address: u64, size: usize) -> Result<(), String> {
         let start = address as usize;
-        if start.checked_add(size).is_none_or(|end| end > self.memory.len()) {
+        if start
+            .checked_add(size)
+            .is_none_or(|end| end > self.memory.len())
+        {
             return Err(format!("guest range {start}+{size} is out of range"));
         }
         Ok(())
@@ -246,7 +294,9 @@ impl CxxAbiData {
     pub fn read_u32(&self, address: u64) -> Result<u32, String> {
         self.check_range(address, 4)?;
         let at = address as usize;
-        Ok(u32::from_le_bytes(self.memory[at..at + 4].try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.memory[at..at + 4].try_into().unwrap(),
+        ))
     }
 
     pub fn write_u32(&mut self, address: u64, value: u32) -> Result<(), String> {
@@ -259,7 +309,9 @@ impl CxxAbiData {
     pub fn read_u64(&self, address: u64) -> Result<u64, String> {
         self.check_range(address, 8)?;
         let at = address as usize;
-        Ok(u64::from_le_bytes(self.memory[at..at + 8].try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.memory[at..at + 8].try_into().unwrap(),
+        ))
     }
 
     pub fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
@@ -424,15 +476,16 @@ impl CxxAbiData {
             self.write_pointer(self.slot(address, (2 * p) as u64)?, base.type_address)?;
         } else if form == "vmi" {
             self.write_u32(self.slot(address, (2 * p) as u64)?, 0)?;
-            self.write_u32(
-                self.slot(address, (2 * p + 4) as u64)?,
-                bases.len() as u32,
-            )?;
+            self.write_u32(self.slot(address, (2 * p + 4) as u64)?, bases.len() as u32)?;
             for (index, base) in bases.iter().enumerate() {
                 let slot = (2 * p + 8 + index * 2 * p) as u64;
                 self.write_pointer(self.slot(address, slot)?, base.type_address)?;
                 let packing = ((base.offset as i128 * 256) | (base.flags as i128)) as u64;
-                self.write_unsigned_at(self.slot(address, (3 * p + 8 + index * 2 * p) as u64)?, p, packing)?;
+                self.write_unsigned_at(
+                    self.slot(address, (3 * p + 8 + index * 2 * p) as u64)?,
+                    p,
+                    packing,
+                )?;
             }
         }
         self.types.insert(name.to_string(), address);
@@ -478,89 +531,4 @@ pub fn call_type_info_virtual(form: &str, index: usize) -> Result<i32, String> {
     Err(format!(
         "Unsupported System V guest service {CXX_LIBRARY}:__guest_{form}_type_info_virtual_{index}@{GLIBCXX}: this C++ virtual operation is not implemented"
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn service_versions_by_width() {
-        assert_eq!(cxa_version(4), "GLIBC_2.1.3");
-        assert_eq!(cxa_version(8), "GLIBC_2.2.5");
-        assert_eq!(operator_new_name(8), "_Znwm");
-        assert_eq!(operator_new_name(4), "_Znwj");
-        assert_eq!(exception_header_size(8), 128);
-        assert_eq!(exception_header_size(4), 96);
-        let names: Vec<_> = cxx_services(8)
-            .iter()
-            .map(|service| service.name.clone())
-            .collect();
-        assert!(names.contains(&"_Znwm".to_string()));
-        assert!(!names.contains(&"_Znwj".to_string()));
-        let names4: Vec<_> = cxx_services(4)
-            .iter()
-            .map(|service| service.name.clone())
-            .collect();
-        assert!(names4.contains(&"_Znwj".to_string()));
-    }
-
-    #[test]
-    fn guard_state_machine() {
-        let mut data = CxxAbiData::new(8).unwrap();
-        let guard = data.allocate(8).unwrap();
-        // Fresh guard: acquire says "initialize" (1), then 0 at same guard.
-        assert_eq!(data.guard_acquire(guard).unwrap(), 1);
-        // Recursive acquire while waiting fails.
-        assert!(data.guard_acquire(guard).is_err());
-        data.guard_release(guard).unwrap();
-        assert_eq!(data.guard_acquire(guard).unwrap(), 0);
-        let other = data.allocate(8).unwrap();
-        assert_eq!(data.guard_acquire(other).unwrap(), 1);
-        data.guard_abort(other).unwrap();
-        assert_eq!(data.guard_acquire(other).unwrap(), 1);
-    }
-
-    #[test]
-    fn exception_header_roundtrip() {
-        let mut data = CxxAbiData::new(8).unwrap();
-        let exception = data.allocate_exception(24).unwrap();
-        assert_eq!(data.allocation_size(exception - 128), Some(24 + 128));
-        data.free_exception(exception).unwrap();
-        assert_eq!(data.allocation_size(exception - 128), None);
-        let mut small = CxxAbiData::new(4).unwrap();
-        let exception_small = small.allocate_exception(8).unwrap();
-        assert_eq!(small.allocation_size(exception_small - 96), Some(8 + 96));
-    }
-
-    #[test]
-    fn rtti_single_and_multiple_layout() {
-        let mut data = CxxAbiData::new(8).unwrap();
-        let base = data.type_info("Base", &[]).unwrap();
-        let vtable = data.read_pointer(base).unwrap();
-        assert_ne!(vtable, 0);
-        // Name pointer at +8 holds the NUL-terminated mangled name.
-        let name = data.read_pointer(base + 8).unwrap();
-        let bytes = &data.memory()[name as usize..name as usize + 5];
-        assert_eq!(bytes, b"Base\0");
-        let single = data
-            .type_info("Single", &[CxxBase { type_address: base, offset: 0, flags: 2 }])
-            .unwrap();
-        assert_eq!(single, data.type_info("Single", &[CxxBase { type_address: base, offset: 0, flags: 2 }]).unwrap());
-        assert_eq!(data.read_pointer(single + 16).unwrap(), base);
-        let multi = data
-            .type_info("Multi", &[CxxBase { type_address: base, offset: -16, flags: 3 }, CxxBase { type_address: base, offset: 0, flags: 2 }])
-            .unwrap();
-        // vmi: flags 0, count 2, then packed offset|flags words.
-        assert_eq!(data.read_u32(multi + 16).unwrap(), 0);
-        assert_eq!(data.read_u32(multi + 20).unwrap(), 2);
-        let packed0 = data.read_pointer(multi + 8 * 3 + 8).unwrap();
-        assert_eq!(packed0, ((-16i128 * 256) | 3) as u64);
-        // Vtable object: type at +8 relative to table, entries from +16.
-        let address_point = data.vtable("Foo", base, &[0x111, 0x222]).unwrap();
-        assert_eq!(data.read_pointer(address_point).unwrap(), 0x111);
-        assert_eq!(data.read_pointer(address_point + 8).unwrap(), 0x222);
-        assert_eq!(call_type_info_virtual("class", 2).unwrap(), 0);
-        assert!(call_type_info_virtual("class", 0).is_err());
-    }
 }

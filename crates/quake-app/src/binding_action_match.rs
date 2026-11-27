@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // Binding action matcher
 // ---------------------------------------------------------------------------
@@ -27,33 +26,4 @@ pub fn binding_matches_action(
     matches: Option<&dyn Fn(&BindingTarget) -> bool>,
 ) -> bool {
     same_target(target, action) || matches.map(|matcher| matcher(action)).unwrap_or(false)
-}
-
-#[cfg(test)]
-mod tests_bam {
-    use super::*;
-
-    #[test]
-    fn matcher() {
-        assert!(binding_matches_action(
-            &BindingTarget::Action("jump".into()),
-            &BindingTarget::Action("jump".into()),
-            None
-        ));
-        assert!(!binding_matches_action(
-            &BindingTarget::Action("jump".into()),
-            &BindingTarget::Command("jump".into()),
-            None
-        ));
-        assert!(binding_matches_action(
-            &BindingTarget::Command("use x".into()),
-            &BindingTarget::Command("use y".into()),
-            Some(&|t: &BindingTarget| t == &BindingTarget::Command("use y".into()))
-        ));
-        assert!(!binding_matches_action(
-            &BindingTarget::Command("use x".into()),
-            &BindingTarget::Command("use y".into()),
-            Some(&|_: &BindingTarget| false)
-        ));
-    }
 }

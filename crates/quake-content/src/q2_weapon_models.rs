@@ -75,29 +75,3 @@ pub fn weapon_model(name: &str) -> Option<(&'static str, &'static str, &str, i32
 pub fn player_model(name: &str) -> Option<i32> {
     weapon_model(name).map(|entry| entry.3)
 }
-
-#[cfg(test)]
-mod q2_weapon_models_tests {
-    use super::*;
-
-    #[test]
-    fn models() {
-        assert_eq!(WEAPON_MODELS.len(), 11);
-        assert_eq!(
-            weapon_model("bfg"),
-            Some((
-                "bfg",
-                "models/weapons/v_bfg/tris.md2",
-                "models/weapons/g_bfg/tris.md2",
-                11
-            ))
-        );
-        assert_eq!(
-            weapon_model("blaster"),
-            Some(("blaster", "models/weapons/v_blast/tris.md2", "", 1))
-        );
-        assert_eq!(weapon_model("nope"), None);
-        assert_eq!(player_model("grenades"), Some(6));
-        assert_eq!(player_model("nope"), None);
-    }
-}

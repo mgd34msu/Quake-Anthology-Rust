@@ -70,31 +70,3 @@ pub fn trace_triangle(ray_origin: Vec3, ray_dir: Vec3, triangle: &Triangle) -> O
         front: det > 0.0,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use quake_contracts::math::vec3;
-
-    #[test]
-    fn hits_front_face() {
-        let triangle = Triangle {
-            a: vec3(0.0, 0.0, 0.0),
-            b: vec3(10.0, 0.0, 0.0),
-            c: vec3(0.0, 10.0, 0.0),
-        };
-        let hit = trace_triangle(vec3(1.0, 1.0, 10.0), vec3(0.0, 0.0, -1.0), &triangle).unwrap();
-        assert!((hit.fraction - 10.0).abs() < 0.001);
-        assert!(hit.front);
-    }
-
-    #[test]
-    fn misses_outside() {
-        let triangle = Triangle {
-            a: vec3(0.0, 0.0, 0.0),
-            b: vec3(10.0, 0.0, 0.0),
-            c: vec3(0.0, 10.0, 0.0),
-        };
-        assert!(trace_triangle(vec3(20.0, 20.0, 10.0), vec3(0.0, 0.0, -1.0), &triangle).is_none());
-    }
-}

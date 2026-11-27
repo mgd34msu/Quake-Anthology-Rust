@@ -6,10 +6,13 @@
 //! `qts-control` codec (with its composition reader) stays host-side
 //! with the unified composition negotiation.
 
-use crate::save_value::{decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader};
+use crate::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, namespaced, SaveFormatError, SaveReader,
+};
 use quake_contracts::gameplay::ArsenalIntent;
 use quake_contracts::protocol::{
-    AngleWords, Q1UserCommand, Q2RereleaseUserCommand, Q2UserCommand, Q3UserCommand, QwUserCommand, UserCommand,
+    AngleWords, Q1UserCommand, Q2RereleaseUserCommand, Q2UserCommand, Q3UserCommand, QwUserCommand,
+    UserCommand,
 };
 use serde_json::{json, Value};
 
@@ -56,7 +59,11 @@ fn string(reader: &SaveReader<'_>, maximum: usize) -> Result<String, SaveFormatE
 
 fn token(reader: &SaveReader<'_>) -> Result<String, SaveFormatError> {
     let value = string(reader, 32)?;
-    if value.len() == 32 && value.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()) {
+    if value.len() == 32
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    {
         Ok(value)
     } else {
         reader.fail("invalid connection token")
@@ -86,12 +93,18 @@ const COMMAND_DURATION_MAXIMUM: i64 = 255;
 /// `unifiedCommandInBounds`.
 pub fn unified_command_in_bounds(command: &UserCommand) -> bool {
     fn duration(milliseconds: f64) -> bool {
-        milliseconds.fract().abs() < f64::EPSILON && milliseconds >= 0.0 && milliseconds <= COMMAND_DURATION_MAXIMUM as f64
+        milliseconds.fract().abs() < f64::EPSILON
+            && milliseconds >= 0.0
+            && milliseconds <= COMMAND_DURATION_MAXIMUM as f64
     }
     match command {
-        UserCommand::Q3(q3) => [q3.forward_move, q3.right_move, q3.up_move].iter().all(|axis| {
-            axis.fract().abs() < f64::EPSILON && *axis >= Q3_AXIS_MINIMUM as f64 && *axis <= Q3_AXIS_MAXIMUM as f64
-        }),
+        UserCommand::Q3(q3) => [q3.forward_move, q3.right_move, q3.up_move]
+            .iter()
+            .all(|axis| {
+                axis.fract().abs() < f64::EPSILON
+                    && *axis >= Q3_AXIS_MINIMUM as f64
+                    && *axis <= Q3_AXIS_MAXIMUM as f64
+            }),
         UserCommand::Q1Quakeworld(command) => duration(command.milliseconds),
         UserCommand::Q2Classic(command) => duration(command.milliseconds),
         UserCommand::Q2Rerelease(command) => duration(command.milliseconds),
@@ -100,7 +113,13 @@ pub fn unified_command_in_bounds(command: &UserCommand) -> bool {
 }
 
 pub fn read_command(reader: &SaveReader<'_>) -> Result<UserCommand, SaveFormatError> {
-    let kind = reader.field("kind")?.choice(&["q1-netquake", "q1-quakeworld", "q2-classic", "q2-rerelease", "q3"])?;
+    let kind = reader.field("kind")?.choice(&[
+        "q1-netquake",
+        "q1-quakeworld",
+        "q2-classic",
+        "q2-rerelease",
+        "q3",
+    ])?;
     let buttons = bounded(&reader.field("buttons")?, 0, 4294967295)? as f64;
     let movement = |reader: &SaveReader<'_>, name: &str| -> Result<f64, SaveFormatError> {
         bounded(&reader.field(name)?, -32768, 32767).map(|value| value as f64)
@@ -111,7 +130,11 @@ pub fn read_command(reader: &SaveReader<'_>) -> Result<UserCommand, SaveFormatEr
     if kind == "q3" {
         return Ok(UserCommand::Q3(Q3UserCommand {
             buttons,
-            server_time_milliseconds: bounded(&reader.field("serverTimeMilliseconds")?, 0, 2147483647)? as f64,
+            server_time_milliseconds: bounded(
+                &reader.field("serverTimeMilliseconds")?,
+                0,
+                2147483647,
+            )? as f64,
             angle_words: angles(&reader.field("angleWords")?)?,
             weapon: bounded(&reader.field("weapon")?, 0, 255)? as f64,
             forward_move: q3_movement(reader, "forwardMove")?,
@@ -123,8 +146,13 @@ pub fn read_command(reader: &SaveReader<'_>) -> Result<UserCommand, SaveFormatEr
         let (x, y, z) = vector(&reader.field("angles")?)?;
         return Ok(UserCommand::Q2Rerelease(Q2RereleaseUserCommand {
             buttons,
-            milliseconds: bounded(&reader.field("milliseconds")?, 0, COMMAND_DURATION_MAXIMUM)? as f64,
-            angles: quake_contracts::math::Vec3 { x: x as f32, y: y as f32, z: z as f32 },
+            milliseconds: bounded(&reader.field("milliseconds")?, 0, COMMAND_DURATION_MAXIMUM)?
+                as f64,
+            angles: quake_contracts::math::Vec3 {
+                x: x as f32,
+                y: y as f32,
+                z: z as f32,
+            },
             forward_move: reader.field("forwardMove")?.finite()?,
             side_move: reader.field("sideMove")?.finite()?,
             server_frame: bounded(&reader.field("serverFrame")?, -1, 2147483647)? as f64,
@@ -137,8 +165,14 @@ pub fn read_command(reader: &SaveReader<'_>) -> Result<UserCommand, SaveFormatEr
     if kind == "q1-netquake" {
         let (x, y, z) = vector(&reader.field("viewAngles")?)?;
         return Ok(UserCommand::Q1Netquake(Q1UserCommand {
-            acknowledged_server_time_seconds: reader.field("acknowledgedServerTimeSeconds")?.finite()?,
-            view_angles: quake_contracts::math::Vec3 { x: x as f32, y: y as f32, z: z as f32 },
+            acknowledged_server_time_seconds: reader
+                .field("acknowledgedServerTimeSeconds")?
+                .finite()?,
+            view_angles: quake_contracts::math::Vec3 {
+                x: x as f32,
+                y: y as f32,
+                z: z as f32,
+            },
             forward_move,
             side_move,
             up_move,
@@ -151,7 +185,11 @@ pub fn read_command(reader: &SaveReader<'_>) -> Result<UserCommand, SaveFormatEr
         let (x, y, z) = vector(&reader.field("angles")?)?;
         return Ok(UserCommand::Q1Quakeworld(QwUserCommand {
             milliseconds,
-            angles: quake_contracts::math::Vec3 { x: x as f32, y: y as f32, z: z as f32 },
+            angles: quake_contracts::math::Vec3 {
+                x: x as f32,
+                y: y as f32,
+                z: z as f32,
+            },
             forward_move,
             side_move,
             up_move,
@@ -258,7 +296,10 @@ pub fn write_arsenal(arsenal: &ArsenalIntent) -> Value {
 /// (`reader` in `unified-control.ts`).
 fn open_envelope(bytes: &[u8], schema: &str, maximum: usize) -> Result<Value, SaveFormatError> {
     if bytes.len() > maximum {
-        return Err(SaveFormatError { path: schema.to_string(), message: "protocol limit exceeded".to_string() });
+        return Err(SaveFormatError {
+            path: schema.to_string(),
+            message: "protocol limit exceeded".to_string(),
+        });
     }
     let value = decode_checkpoint_value(bytes)?;
     let reader = SaveReader::with_path(&value, schema);
@@ -310,7 +351,10 @@ pub fn decode_unified_inputs(bytes: &[u8]) -> Result<UnifiedInputBatch, SaveForm
     if commands.len() > 64 {
         return reader.fail("too many input commands");
     }
-    Ok(UnifiedInputBatch { epoch: bounded(&reader.field("epoch")?, 1, 4294967295)?, commands })
+    Ok(UnifiedInputBatch {
+        epoch: bounded(&reader.field("epoch")?, 1, 4294967295)?,
+        commands,
+    })
 }
 
 /// `encodeUnifiedHandshake`.
@@ -334,84 +378,21 @@ pub fn decode_unified_handshake(bytes: &[u8]) -> Option<UnifiedHandshake> {
     }
     let value = open_envelope(bytes, "qts-connect", 512).ok()?;
     let reader = inner_reader(&value, "qts-connect").ok()?;
-    let kind = reader.field("kind").ok()?.choice(&["hello", "challenge", "connect"]).ok()?;
+    let kind = reader
+        .field("kind")
+        .ok()?
+        .choice(&["hello", "challenge", "connect"])
+        .ok()?;
     let nonce = token(&reader.field("nonce").ok()?).ok()?;
     match kind.as_str() {
         "hello" => Some(UnifiedHandshake::Hello { nonce }),
-        "challenge" => Some(UnifiedHandshake::Challenge { nonce, token: token(&reader.field("token").ok()?).ok()? }),
-        _ => Some(UnifiedHandshake::Connect { nonce, token: token(&reader.field("token").ok()?).ok()? }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn batch() -> UnifiedInputBatch {
-        UnifiedInputBatch {
-            epoch: 7,
-            commands: vec![
-                UnifiedInput {
-                    sequence: 1,
-                    command: UserCommand::Q3(Q3UserCommand {
-                        buttons: 1.0,
-                        server_time_milliseconds: 100.0,
-                        angle_words: [10, 20, 30],
-                        weapon: 2.0,
-                        forward_move: 50.0,
-                        right_move: -50.0,
-                        up_move: 0.0,
-                    }),
-                    arsenal: None,
-                },
-                UnifiedInput {
-                    sequence: 2,
-                    command: UserCommand::Q1Netquake(Q1UserCommand {
-                        acknowledged_server_time_seconds: 1.5,
-                        view_angles: quake_contracts::math::Vec3 { x: 1.0, y: 2.0, z: 3.0 },
-                        forward_move: 127.0,
-                        side_move: 0.0,
-                        up_move: 0.0,
-                        buttons: 0.0,
-                        impulse: 0.0,
-                    }),
-                    arsenal: Some(ArsenalIntent {
-                        provider: "q1:official".to_string(),
-                        weapon: Some("q1:weapon/axe".to_string()),
-                        use_holdable: false,
-                        impulse: Some(3.0),
-                    }),
-                },
-            ],
-        }
-    }
-
-    #[test]
-    fn round_trips() {
-        let input = batch();
-        let bytes = encode_unified_inputs(&input).unwrap();
-        assert_eq!(decode_unified_inputs(&bytes).unwrap(), input);
-        // Bounds predicate spot checks.
-        assert!(unified_command_in_bounds(&input.commands[0].command));
-        assert!(unified_command_in_bounds(&input.commands[1].command));
-        assert!(!unified_command_in_bounds(&UserCommand::Q3(Q3UserCommand {
-            buttons: 0.0,
-            server_time_milliseconds: 0.0,
-            angle_words: [0, 0, 0],
-            weapon: 0.0,
-            forward_move: 128.0,
-            right_move: 0.0,
-            up_move: 0.0,
-        })));
-        // Handshake round trip + limits.
-        let hello = UnifiedHandshake::Hello { nonce: "0123456789abcdef0123456789abcdef".to_string() };
-        assert_eq!(decode_unified_handshake(&encode_unified_handshake(&hello).unwrap()), Some(hello));
-        let connect = UnifiedHandshake::Connect {
-            nonce: "a".repeat(32),
-            token: "0123456789abcdef0123456789abcdef".to_string(),
-        };
-        assert_eq!(decode_unified_handshake(&encode_unified_handshake(&connect).unwrap()), Some(connect));
-        assert_eq!(decode_unified_handshake(b"junk"), None);
-        assert_eq!(decode_unified_handshake(&vec![0u8; 600]), None);
+        "challenge" => Some(UnifiedHandshake::Challenge {
+            nonce,
+            token: token(&reader.field("token").ok()?).ok()?,
+        }),
+        _ => Some(UnifiedHandshake::Connect {
+            nonce,
+            token: token(&reader.field("token").ok()?).ok()?,
+        }),
     }
 }

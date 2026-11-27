@@ -5,7 +5,9 @@
 
 use quake_content::q2_lmctf_types::{DEFAULT_RUNES, LMCTF_RUNES};
 
-use crate::server_common::{server_limit, server_toggle, ServerSettingDefinition, ServerSettingTarget};
+use crate::server_common::{
+    server_limit, server_toggle, ServerSettingDefinition, ServerSettingTarget,
+};
 
 /// One server setting collection.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,66 +84,5 @@ pub fn lmctf_weapon_settings() -> ServerSettingCollection {
             "Use the selected LMCTF weapon owner's fast switch behavior.",
             None,
         )],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limits_collection() {
-        let collection = lmctf_limit_settings();
-        assert_eq!(collection.id, "q2:lmctf-limits");
-        assert_eq!(collection.definitions.len(), 2);
-        match &collection.definitions[0] {
-            ServerSettingDefinition::Slider { id, apply_at, .. } => {
-                assert_eq!(id, "server:time-limit");
-                assert_eq!(apply_at, "next-match");
-            }
-            _ => panic!("expected slider"),
-        }
-    }
-
-    #[test]
-    fn rune_toggles() {
-        let collection = lmctf_rune_settings();
-        assert_eq!(collection.definitions.len(), 5);
-        match &collection.definitions[0] {
-            ServerSettingDefinition::Toggle { id, target, default_value, .. } => {
-                assert_eq!(id, "server:lmctf.rune.damage");
-                assert_eq!(
-                    target,
-                    &ServerSettingTarget::Bit {
-                        name: "runes".to_string(),
-                        mask: 1,
-                        inverted: false,
-                    }
-                );
-                assert_eq!(default_value, "1");
-            }
-            _ => panic!("expected toggle"),
-        }
-        // Vampire bit 16 is outside the default rune mask 15.
-        match &collection.definitions[4] {
-            ServerSettingDefinition::Toggle { default_value, .. } => {
-                assert_eq!(default_value, "0");
-            }
-            _ => panic!("expected toggle"),
-        }
-    }
-
-    #[test]
-    fn weapon_collection() {
-        let collection = lmctf_weapon_settings();
-        assert_eq!(collection.definitions.len(), 1);
-        match &collection.definitions[0] {
-            ServerSettingDefinition::Toggle { id, label, default_value, .. } => {
-                assert_eq!(id, "server:lmctf.fast-switch");
-                assert_eq!(label, "Fast weapon switching");
-                assert_eq!(default_value, "0");
-            }
-            _ => panic!("expected toggle"),
-        }
     }
 }

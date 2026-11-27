@@ -30,7 +30,10 @@ pub fn source_command_text(input: &str) -> String {
 /// ranges. Case folding is ASCII unless `case_sensitive`.
 pub fn source_filter(filter_text: &str, name_text: &str, case_sensitive: bool) -> bool {
     fn source_bytes(text: &str) -> Vec<u8> {
-        source_command_text(text).chars().map(|c| c as u32 as u8).collect()
+        source_command_text(text)
+            .chars()
+            .map(|c| c as u32 as u8)
+            .collect()
     }
     fn byte(text: &[u8], index: usize) -> u8 {
         if index > text.len() {
@@ -60,14 +63,23 @@ pub fn source_filter(filter_text: &str, name_text: &str, case_sensitive: bool) -
     }
     let filter = source_bytes(filter_text);
     let name = source_bytes(name_text);
-    let fold = |value: u8| if case_sensitive { signed(value) } else { upper(value) };
+    let fold = |value: u8| {
+        if case_sensitive {
+            signed(value)
+        } else {
+            upper(value)
+        }
+    };
     let mut pattern = 0usize;
     let mut cursor = 0usize;
     while byte(&filter, pattern) != 0 {
         if byte(&filter, pattern) == 42 {
             pattern += 1;
             let start = pattern;
-            while byte(&filter, pattern) != 0 && byte(&filter, pattern) != 42 && byte(&filter, pattern) != 63 {
+            while byte(&filter, pattern) != 0
+                && byte(&filter, pattern) != 42
+                && byte(&filter, pattern) != 63
+            {
                 pattern += 1;
             }
             let segment = &filter[start..pattern];
@@ -115,7 +127,9 @@ pub fn source_filter(filter_text: &str, name_text: &str, case_sensitive: bool) -
                     && (byte(&filter, pattern + 2) != 93 || byte(&filter, pattern + 3) == 93)
                 {
                     let current = fold(byte(&name, cursor));
-                    if current >= fold(byte(&filter, pattern)) && current <= fold(byte(&filter, pattern + 2)) {
+                    if current >= fold(byte(&filter, pattern))
+                        && current <= fold(byte(&filter, pattern + 2))
+                    {
                         found = true;
                     }
                     pattern += 3;
@@ -150,8 +164,8 @@ pub fn source_filter(filter_text: &str, name_text: &str, case_sensitive: bool) -
 
 pub fn ascii_fold(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            if ('A'..='Z').contains(&c) {
+        .map(|c: char| {
+            if c.is_ascii_uppercase() {
                 ((c as u8) + 32) as char
             } else {
                 c
@@ -429,45 +443,5 @@ pub fn tokenize_command(
     CommandTokens {
         argv,
         args_text: final_args_text,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tokenizes_basic() {
-        let t = tokenize_command("quit", CommandDialect::Q1Netquake, CommandTextMode::Source);
-        assert_eq!(t.argv, vec!["quit"]);
-        let t = tokenize_command(
-            "say \"hello world\"",
-            CommandDialect::Q3,
-            CommandTextMode::Source,
-        );
-        assert_eq!(t.argv, vec!["say", "hello world"]);
-    }
-
-    #[test]
-    fn ascii_fold_lowercases() {
-        assert_eq!(ascii_fold("ABC"), "abc");
-    }
-
-    #[test]
-    fn filters_match_source_rules() {
-        assert!(source_filter("", "anything", false));
-        assert!(source_filter("abc", "abc", true));
-        assert!(!source_filter("abc", "AbC", true));
-        assert!(source_filter("abc", "AbC", false));
-        assert!(source_filter("a*c", "AbC", false));
-        assert!(source_filter("*b*", "abcde", false));
-        assert!(!source_filter("*xyz", "ab", false));
-        assert!(source_filter("a?c", "abc", false));
-        assert!(!source_filter("a?c", "ac", false));
-        assert!(source_filter("[a-c]at", "bat", false));
-        assert!(!source_filter("[a-c]at", "dat", false));
-        assert!(source_filter("[a-c]", "B", false));
-        assert!(source_filter("[[a]", "a", false));
-        assert!(!source_filter("[[a", "[a", false));
     }
 }

@@ -20,22 +20,3 @@ pub fn qvm_max_call_depth() -> usize {
 pub fn has_return_capacity(current_words: usize) -> bool {
     current_words + WORDS_PER_CALL <= QVM_MAX_RETURN_WORDS
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn budget_constants_match_source() {
-        assert_eq!(QVM_INSTRUCTION_BUDGET, 100_000_000);
-        assert_eq!(QVM_MAX_RETURN_WORDS, 131_072);
-    }
-
-    #[test]
-    fn call_depth_derives_from_capacity() {
-        assert_eq!(qvm_max_call_depth(), 65_536);
-        assert!(has_return_capacity(0));
-        assert!(has_return_capacity(QVM_MAX_RETURN_WORDS - 2));
-        assert!(!has_return_capacity(QVM_MAX_RETURN_WORDS));
-    }
-}

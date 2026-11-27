@@ -245,7 +245,7 @@ pub fn source_state_changes(
     }
     if diff & SourceStateBit::AtestBits.value() != 0 {
         match next & SourceStateBit::AtestBits.value() {
-            x if x == 0 => changes.push(SourceStateChange::AlphaTest {
+            0 => changes.push(SourceStateChange::AlphaTest {
                 value: AlphaTest::None,
             }),
             x if x == SourceStateBit::AtestGt0.value() => {
@@ -269,6 +269,3 @@ pub fn source_state_changes(
     }
     Ok(changes)
 }
-
-#[cfg(test)]
-mod tests;

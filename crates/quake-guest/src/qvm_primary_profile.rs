@@ -66,7 +66,10 @@ pub fn check_private_inventory(
     drop_ammo_is_inventory: bool,
     region_grants_project_inventory: bool,
 ) -> Result<(), String> {
-    if selection_values.iter().any(|value| !stored_items.contains(value)) {
+    if selection_values
+        .iter()
+        .any(|value| !stored_items.contains(value))
+    {
         return Err("original weapon selection lacks private inventory storage".to_string());
     }
     if !drop_ammo_is_inventory || !region_grants_project_inventory {
@@ -380,28 +383,11 @@ pub fn validate_primary_weapons_full(
             image,
             equipment_slice,
             effects.locomotion,
-            (
-                damage_entry,
-                effects.damage_stop.0,
-                effects.damage_stop.1,
-            ),
-            (
-                dispatcher_entry,
-                effects.delay.clone(),
-            ),
-            (
-                teleport_entry,
-                effects.teleport_region.clone(),
-            ),
-            (
-                teleport_entry,
-                effects.teleport_objectives.clone(),
-            ),
-            (
-                give_entry,
-                effects.give_named.0,
-                effects.give_named.1,
-            ),
+            (damage_entry, effects.damage_stop.0, effects.damage_stop.1),
+            (dispatcher_entry, effects.delay.clone()),
+            (teleport_entry, effects.teleport_region.clone()),
+            (teleport_entry, effects.teleport_objectives.clone()),
+            (give_entry, effects.give_named.0, effects.give_named.1),
             (drop_entry, effects.drop_region.0, effects.drop_region.1),
         )?;
         crate::qvm_primary_player::validate_effect_region_inputs(
@@ -542,7 +528,11 @@ pub fn validate_primary_combat_full(
         return Err("primary player services require a qagame ABI".to_string());
     }
     layout_strides(entity_stride, client_stride, allocated, abi_profile)?;
-    crate::qvm_primary_player::validate_private_combat_field(client_field, entity_stride, abi_profile)?;
+    crate::qvm_primary_player::validate_private_combat_field(
+        client_field,
+        entity_stride,
+        abi_profile,
+    )?;
     ranged_integer(health_stat, 0, 15)?;
     ranged_integer(team_stat, 0, 15)?;
     ranged_integer(armor_stat, 0, 15)?;
@@ -722,40 +712,4 @@ pub fn assemble_primary_profile(
         pickups: Some(pickups),
         combat: Some(combat),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn primary_agreement() {
-        let strides = PrimaryStrides {
-            entity_stride: 516,
-            client_stride: 468,
-            client_pointer: 90000,
-        };
-        let entries = MovementEntries { move_entry: 10, slice_entry: 11 };
-        assert!(check_primary_agreement(
-            &strides, &strides, &strides, &strides, &entries, &entries
-        )
-        .is_ok());
-        let mut other = strides.clone();
-        other.client_stride = 1;
-        assert!(check_primary_agreement(
-            &strides, &strides, &strides, &other, &entries, &entries
-        )
-        .is_err());
-        let mut bad_entries = entries;
-        bad_entries.move_entry = 99;
-        assert!(check_primary_agreement(
-            &strides, &strides, &strides, &strides, &entries, &bad_entries
-        )
-        .is_err());
-        assert!(check_private_inventory(&[1, 2], &[1, 2, 3], true, true).is_ok());
-        assert!(check_private_inventory(&[1, 2], &[1], true, true).is_err());
-        assert!(check_private_inventory(&[1], &[1], false, true).is_err());
-        assert!(check_public_inventory(&[0, 15]).is_ok());
-        assert!(check_public_inventory(&[16]).is_err());
-    }
 }

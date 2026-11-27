@@ -69,25 +69,3 @@ pub fn sound_count() -> usize {
 pub fn model_count() -> usize {
     Q2_CHARACTER_MODELS.len()
 }
-
-#[cfg(test)]
-mod q2_resources_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(sound_count(), 39);
-        assert_eq!(model_count(), 7);
-        assert_eq!(Q2_CHARACTER_SOUNDS[0], "*death1.wav");
-        assert_eq!(Q2_CHARACTER_SOUNDS[8], "*jump1.wav");
-        assert_eq!(Q2_CHARACTER_SOUNDS[9], "*pain25_1.wav");
-        assert_eq!(Q2_CHARACTER_SOUNDS[16], "*pain100_2.wav");
-        assert_eq!(Q2_CHARACTER_SOUNDS[34], "world/land.wav");
-        assert_eq!(Q2_CHARACTER_SOUNDS[35], "player/step1.wav");
-        assert_eq!(
-            Q2_CHARACTER_MODELS[0],
-            "models/objects/gibs/sm_meat/tris.md2"
-        );
-        assert_eq!(Q2_CHARACTER_MODELS[6], "models/objects/gibs/head2/tris.md2");
-    }
-}

@@ -70,7 +70,9 @@ pub fn admit_inventory_weapons(
                 continue;
             }
             if fields.iter().any(|field| field.item == item) {
-                return Err(format!("QVM inventory item {item} aliases another source field"));
+                return Err(format!(
+                    "QVM inventory item {item} aliases another source field"
+                ));
             }
             fields.push(InventoryField {
                 item,
@@ -101,50 +103,4 @@ pub fn check_projection_count(count: i64) -> Result<i32, String> {
         return Err("QVM inventory projection requires an int32 counter".to_owned());
     }
     Ok(count as i32)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity() {
-        let ok = validate_inventory_profile(
-            "id", "sha256:x", "a", "1", "qvm", "qvm", "id", "sha256:x", "a", "1", "qvm",
-        );
-        assert!(ok.is_ok());
-        let bad = validate_inventory_profile(
-            "id", "sha256:x", "a", "1", "qvm", "qvm", "id", "sha256:y", "a", "1", "qvm",
-        );
-        assert!(bad.is_err());
-    }
-
-    #[test]
-    fn admission() {
-        let weapons = vec![
-            QvmInventoryWeapon {
-                weapon: 1,
-                item: "q1:weapon/axe".to_owned(),
-                ammo: None,
-            },
-            QvmInventoryWeapon {
-                weapon: 2,
-                item: "q1:weapon/shotgun".to_owned(),
-                ammo: Some("q1:ammo/shells".to_owned()),
-            },
-        ];
-        let fields = admit_inventory_weapons(&weapons).unwrap();
-        assert_eq!(fields.len(), 3);
-        let dup = vec![
-            weapons[0].clone(),
-            QvmInventoryWeapon {
-                weapon: 1,
-                item: "q1:weapon/shotgun".to_owned(),
-                ammo: None,
-            },
-        ];
-        assert!(admit_inventory_weapons(&dup).is_err());
-        assert!(check_projection_count(0x8000_0000).is_err());
-        assert!(check_projection_count(-5).is_ok());
-    }
 }

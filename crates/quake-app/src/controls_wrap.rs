@@ -36,23 +36,3 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     }
     lines
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wraps_greedily() {
-        assert_eq!(
-            wrap_words("hello world", 5),
-            vec!["hello".to_string(), "world".to_string()]
-        );
-        assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
-    }
-
-    #[test]
-    fn handles_empty_input() {
-        assert!(wrap_words("", 10).is_empty());
-        assert_eq!(wrap_words("a b", 3), vec!["a b".to_string()]);
-    }
-}

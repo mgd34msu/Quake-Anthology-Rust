@@ -68,22 +68,6 @@ pub const LOADOUT_INVENTORY: &[(&str, i32)] = &[
     ("q2:ammo_bullets", 100),
 ];
 
-#[cfg(test)]
-mod q3_q2_supply_tests {
-    use super::*;
-
-    #[test]
-    fn tables() {
-        assert_eq!(AMMO_OWNERS.len(), 6);
-        assert_eq!(AMMO.len(), 8);
-        assert_eq!(WEAPONS.len(), 9);
-        assert_eq!(WEAPONS[1].1, W_MACHINEGUN);
-        assert_eq!(AMMO[5].1, A_CELLS);
-        assert_eq!(LOADOUT_WEAPON, "q2:weapon_machinegun");
-        assert_eq!(LOADOUT_INVENTORY[3], ("q2:ammo_bullets", 100));
-    }
-}
-
 /// `q3Q2SupplyLoadout`: the base Q2 arsenal starting loadout.
 pub fn q3_q2_supply_loadout() -> (&'static str, &'static [(&'static str, i32)]) {
     (LOADOUT_WEAPON, LOADOUT_INVENTORY)

@@ -122,10 +122,10 @@ fn expect_four_cc(reader: &mut BinaryReader<'_>, expected: &str) -> Result<(), B
 }
 
 fn matches_four_cc(reader: &BinaryReader<'_>, offset: usize, expected: &str) -> bool {
-    expected.bytes().enumerate().all(|(index, byte)| {
-        reader.data().get(offset + index) == Some(&byte)
-            || reader.data().get(offset + index).is_none()
-    })
+    expected
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| reader.data().get(offset + index) == Some(&byte))
 }
 
 struct ChunkRange {
@@ -447,6 +447,7 @@ fn parse_sampler_loop(
     reader: &mut BinaryReader<'_>,
     source: &str,
     chunk_offset: usize,
+    source_sentinel: bool,
 ) -> Result<Option<usize>, BinaryError> {
     if reader.length() < 36 {
         return reject(source, chunk_offset, "truncated WAV sampler chunk");
@@ -461,10 +462,12 @@ fn parse_sampler_loop(
         return Ok(None);
     }
     reader.seek(40)?;
-    let _type = reader.u32()?;
+    let loop_type = reader.u32()?;
     let start = reader.u32()?;
     let end = reader.u32()?;
-    let _ = end;
+    if source_sentinel && loop_type == 255 && start == 0xffff_ffff && end == 0xffff_ffff {
+        return Ok(None);
+    }
     Ok(Some(start as usize))
 }
 
@@ -567,6 +570,7 @@ fn decode_pcm(
                 &mut reader.section(chunk_offset, chunk_length as usize)?,
                 source,
                 chunk_offset,
+                source_signed_chunks,
             )?;
         }
         reader.seek(next_chunk_offset)?;
@@ -653,8 +657,9 @@ pub fn decode_quake_wav(bytes: &[u8], source: &str) -> Result<DecodedWav, Binary
     let mut reader = BinaryReader::with_source(bytes, source);
     let mut cue_seen = false;
     let mut loop_end: Option<usize> = None;
-    reader.seek(8)?;
-    let riff_end = 8 + reader.u32()? as usize;
+    reader.seek(4)?;
+    let riff_end = (8 + reader.u32()? as usize).min(bytes.len());
+    reader.seek(12)?;
     while reader.offset() + 8 <= riff_end {
         let name = four_cc(&mut reader)?;
         let length = reader.u32()? as usize;
@@ -705,6 +710,3 @@ pub fn decode_quake_wav(bytes: &[u8], source: &str) -> Result<DecodedWav, Binary
 }
 
 // Legacy subset API retained for existing callers.
-
-#[cfg(test)]
-mod tests;

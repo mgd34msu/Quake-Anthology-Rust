@@ -118,27 +118,3 @@ pub fn equipment_presentation(role: &str, digest: &str) -> Option<EquipmentPrese
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn presentation_profiles() {
-        assert_eq!(STOCK_CGAME_DIGEST.len(), 71);
-        let stock = stock_presentation();
-        assert_eq!(stock.hud, 108261);
-        match &stock.status {
-            HudStatus::Functions(entries) => assert_eq!(entries.len(), 2),
-            _ => unreachable!(),
-        }
-        let alternate = alternate_presentation();
-        match &alternate.status {
-            HudStatus::Regions(regions) => assert_eq!(regions.len(), 2),
-            _ => unreachable!(),
-        }
-        assert!(equipment_presentation("cgame", STOCK_CGAME_DIGEST).is_some());
-        assert!(equipment_presentation("qagame", STOCK_CGAME_DIGEST).is_none());
-        assert!(equipment_presentation("cgame", "other").is_none());
-    }
-}

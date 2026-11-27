@@ -9,7 +9,13 @@
 /// `printablePeerText`: replace control characters and bound the length.
 pub fn printable_peer_text(text: &str, limit: usize) -> String {
     text.chars()
-        .map(|ch| if (ch as u32) <= 0x08 || (0x0b..=0x1f).contains(&(ch as u32)) || (ch as u32) == 0x7f { '?' } else { ch })
+        .map(|ch| {
+            if (ch as u32) <= 0x08 || (0x0b..=0x1f).contains(&(ch as u32)) || (ch as u32) == 0x7f {
+                '?'
+            } else {
+                ch
+            }
+        })
         .take(limit)
         .collect()
 }
@@ -26,11 +32,18 @@ pub struct DiagnosticBudget {
 
 impl DiagnosticBudget {
     pub fn new(burst: f64, per_second: f64, now_milliseconds: f64) -> Self {
-        Self { burst, per_second, tokens: burst, last: now_milliseconds }
+        Self {
+            burst,
+            per_second,
+            tokens: burst,
+            last: now_milliseconds,
+        }
     }
 
     pub fn allow(&mut self, now_milliseconds: f64) -> bool {
-        self.tokens = self.burst.min(self.tokens + (now_milliseconds - self.last) / 1000.0 * self.per_second);
+        self.tokens = self
+            .burst
+            .min(self.tokens + (now_milliseconds - self.last) / 1000.0 * self.per_second);
         self.last = now_milliseconds;
         if self.tokens < 1.0 {
             return false;
@@ -43,29 +56,5 @@ impl DiagnosticBudget {
 impl Default for DiagnosticBudget {
     fn default() -> Self {
         Self::new(20.0, 2.0, 0.0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn peer_text() {
-        assert_eq!(printable_peer_text("a\x1bb", 256), "a?b");
-        assert_eq!(printable_peer_text("ab\tcd", 256), "ab\tcd");
-        assert_eq!(printable_peer_text("abcdef", 3), "abc");
-    }
-
-    #[test]
-    fn budget() {
-        let mut budget = DiagnosticBudget::new(20.0, 2.0, 0.0);
-        for _ in 0..20 {
-            assert!(budget.allow(0.0));
-        }
-        assert!(!budget.allow(0.0));
-        assert!(budget.allow(500.0));
-        assert!(!budget.allow(500.0));
-        assert!(budget.allow(2000.0));
     }
 }

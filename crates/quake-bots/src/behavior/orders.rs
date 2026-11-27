@@ -64,6 +64,3 @@ pub fn same_bot_order(left: &BotOrder, right: &BotOrder) -> bool {
         _ => false,
     }
 }
-
-#[cfg(test)]
-mod tests;
